@@ -59,17 +59,24 @@ GGML type — `F32`, `F16`, `BF16`, `I8`, `I16`, `I32`, `I64`, `F64`, `Q4_0`, `Q
 structurally valid blocks (simple affine min/max + grid-search encoders for fixtures/tooling, not
 llama.cpp's imatrix-quality quantizers). The only rejected GGML ids are the legacy repacked layouts
 removed from current ggml/GGUF (`Q4_0_4_4`/`4_8`/`8_8`, `IQ4_NL_4_4`/`4_8`/`8_8`), which are
-neither decodable nor encodable. `loki quantize <model> --to <type> [--output PATH] [--force]`
-(`loki-gguf/src/quantize.rs::quantize_gguf`) rewrites a GGUF into one live target type, preserves all
-metadata, copies 1-D tensors and matrices whose row length is not divisible by the target block size
-unchanged (reported in the summary), uses a serial fast path with one reused row buffer for small
-tensors and row-parallelizes larger tensors with Rayon, refuses input==output and existing output
-without `--force`, and streams the output GGUF v3. Single-type targets only (no llama.cpp multi-type
-recipes like `Q4_K_M` or imatrix calibration); source
-`general.file_type`/`general.quantization_version` metadata is left unchanged; peak RAM ≈ output
-tensor bytes (encoded tensors are held in memory until streamed; tensors whose source rows are
-misaligned to the source block size fall back to whole-tensor f32 dequantize + encode, a temporary
-~4 bytes/value spike for that tensor); IQ/ternary encoders are brute-force and slow on large models.
+neither decodable nor encodable. `loki quantize <model> --to <type|recipe> [--fallback TYPE]
+[--output PATH] [--force]` (`loki-gguf/src/quantize.rs::quantize_gguf`) rewrites a GGUF into one
+live target type or a mixed Loki heuristic recipe (`q4_k_m`, `q4_k_s`, `q5_k_m`, `q5_k_s`, `q3_k_m`,
+`q3_k_s`; `_s` uses the base K-quant everywhere, `_m` promotes `output.weight`, `token_embd.weight`,
+and second-half `blk.<l>.attn_v.weight`/`ffn_down.weight` layers to Q6_K for Q4_K/Q5_K recipes or
+Q4_K for Q3_K). It preserves all metadata, copies 1-D and already-target tensors unchanged, uses a
+serial fast path with one reused row buffer for small tensors and row-parallelizes larger tensors
+with Rayon, refuses input==output and existing output without `--force`, and streams the output
+GGUF v3. A 2-D+ matrix whose row length or element count is not divisible by the selected block size
+is encoded with a compatible distinct live `--fallback` type (`Fallback` status/report count), kept
+unchanged and listed as incompatible, or rejected in strict library mode (`keep_incompatible(false)`,
+including when the fallback is also incompatible); fallback never applies to 1-D or already-target
+tensors. Caveats: recipes are Loki heuristics, not byte-exact llama.cpp recipes and have no imatrix
+calibration; source `general.file_type`/`general.quantization_version` metadata is left unchanged;
+peak RAM ≈ output tensor bytes (encoded tensors are held in memory until streamed; tensors whose
+source rows are misaligned to the source block size fall back to whole-tensor f32 dequantize +
+encode, a temporary ~4 bytes/value spike for that tensor); IQ/ternary encoders are brute-force and
+slow on large models.
 
 ## Feature parity table
 
@@ -169,8 +176,9 @@ Not implemented server features:
 ### CLI & tooling
 
 Implemented: `loki run`, `loki serve`, `loki download`, `loki models`, `loki devices`,
-`loki info`, `loki tokenize`, `loki chat`, `loki bench`, `loki quantize <model> --to <type>
-[--output PATH] [--force]`; global `--device auto|cpu|gpu`, `--gpu-weights f16|f32|q8_0`,
+`loki info`, `loki tokenize`, `loki chat`, `loki bench`, `loki quantize <model> --to <type|recipe>
+[--fallback <type>] [--output PATH] [--force]`; global `--device auto|cpu|gpu`,
+`--gpu-weights f16|f32|q8_0`,
 `--gpu-layers N|auto`, `--kv-type f16|int8`, `--vram-budget-mib MIB` (plus `LOKI_DEVICE`,
 `LOKI_GPU_ADAPTER`, `LOKI_GPU_WEIGHTS`, `LOKI_GPU_LAYERS`, `LOKI_KV_TYPE`, `LOKI_VRAM_BUDGET_MIB`).
 The pure-Rust planner in `loki-engine/src/planner.rs` estimates GPU weights per format (aligned
@@ -185,15 +193,18 @@ Not ported from upstream CLI/options: `.ninfer` launch files, `--spec`, upstream
 toggles (Loki's GPU flags are `--device`, `--gpu-weights f16|f32|q8_0`, `--gpu-layers N|auto`,
 `--kv-type f16|int8`, `--vram-budget-mib MIB`), WebUI flags,
 config file loading, and upstream model conversion/quantization commands (Loki has `loki quantize`
-for single-target re-encoding, not upstream's recipes/imatrix tooling).
+with single-target types and heuristic mixed recipes/fallback, not upstream's imatrix/calibration
+tooling).
 
 ## Verification
 
-- `cargo test --workspace`: 156 unit tests pass (GGUF 65, CLI 5, tokenizer 5, engine 37, registry 4,
+- `cargo test --workspace`: 162 unit tests pass (GGUF 69, CLI 7, tokenizer 5, engine 37, registry 4,
   server 40), including 16 new tests for KV cache type/GPU-dim parsing, int8 quantize/dequantize
   bounds, zero/non-finite scale safety, CPU int8 attention parity vs f16, int8 KV byte accounting,
   GPU-layer planner synthetic budgets/boundaries/format and KV-type effects, Q8_0 GPU weight byte
-  estimates, and CLI `--kv-type`/`--gpu-layers auto`/`--vram-budget-mib` parsing. Tests include
+  estimates, and CLI `--kv-type`/`--gpu-layers auto`/`--vram-budget-mib` parsing, plus 6 new tests
+  for recipe policy/layer selection, fallback precedence/validation and CLI recipe/fallback parsing.
+  Tests include
   AVX2-vs-scalar equivalence for all 28 block-quantized SIMD dot kernels (encoded random values,
   zero-scale/edge blocks) and 6 element-wise types (including tail lengths and empty rows), plus the
   batch f32 AVX2 kernel, batched matmul vs per-token parity across quant types/batch sizes (including the
@@ -204,8 +215,9 @@ for single-target re-encoding, not upstream's recipes/imatrix tooling).
   packing tests for K-quants / ternary / FP4 / IQ blocks and even-parity sign masks, Q5_K/Q6_K
   regression tests, malformed-GGUF checked-size overflow rejection, builder alignment
   metadata/`with_alignment` validation, GGUF re-quantizer tests (metadata/tensor preservation,
-  overwrite and same-path protection, row-parallel order, small/large serial-parallel parity, strict
-  incompatibility, streaming writer parity), CLI quantize target parsing, tokenizer round-trips
+  overwrite and same-path protection, row-parallel order, small/large serial-parallel parity, recipe
+  more-bits layer selection, fallback precedence/compatibility/validation, strict incompatibility,
+  streaming writer parity), CLI quantize type/recipe/fallback parsing, tokenizer round-trips
   (including streaming special-token preservation), chat/thinking/stop parsing, resumable local
   downloads, server message/block conversion, sampling validation, readiness/auth middleware,
   prompt-cache/prefill helpers, device parsing, and tool-call parser tests (streaming/non-stream
@@ -223,6 +235,16 @@ for single-target re-encoding, not upstream's recipes/imatrix tooling).
   malformed 96-byte GGUF declaring tensor dims `[2^61, 2]` as F32 (overflowing the byte-size
   calculation) is rejected with exit code 1 and `quantization error: byte size overflow for F32
   with 4611686018427387904 values`, leaving no output file (previously `capacity overflow` panic).
+  Mixed recipe + fallback smoke on `qwen2.5-0.5b-instruct` (release):
+  `quantize ... --to q4_k_m --fallback q5_0` took 0.63 s and produced 468.64 → 419.46 MiB with
+  16 tensors re-encoded to Q4_K/Q6_K (8 already target), 146 fallback Q5_0, 129 copied unchanged
+  (121 F32 norms), 0 kept incompatible. Tensor types were 12×Q4_K (`blk.0..11.ffn_down.weight`),
+  12×Q6_K (`blk.12..23.ffn_down.weight`), 146×Q5_0 (row-896 attention/gate/up including
+  `output.weight`/`token_embd.weight`) and 121×F32; CPU greedy 16 tokens produced
+  ` Paris. It is the largest city in the world. It is also the capital`. Without `--fallback`:
+  16 quantized, 129 copied, 146 kept incompatible (row length 896 not divisible by 256), file size
+  unchanged at 468.64 MiB, and the output loaded and produced ` Paris. It is the largest city in
+  Europe and the second largest in the world`.
 - **GPU backend verified on NVIDIA GeForce RTX 4080 (Vulkan, release build):** (see also the INT8
   KV and auto-planner verification below) after kernel fusion and packed f16 GPU weights —
   SmolLM2-135M ~198 tok/s decode (f16) / ~179 (f32); Qwen2.5-0.5B ~115–155 tok/s; Qwen3-0.6B

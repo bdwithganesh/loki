@@ -138,8 +138,9 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   `503 model_loading` while weights load.
 - **CLI:** `loki run | serve | download | models | info | tokenize | chat | bench | quantize`, with
   a curated catalog of small GGUF models, a resumable Hugging Face downloader, and a GGUF
-  re-quantizer (`loki quantize <model> --to <type> [--output PATH] [--force]`) covering every live
-  GGML target type.
+  re-quantizer (`loki quantize <model> --to <type|recipe> [--fallback TYPE] [--output PATH] [--force]`)
+  covering every live GGML target type plus mixed recipes (`q4_k_m`, `q4_k_s`, `q5_k_m`, `q5_k_s`,
+  `q3_k_m`, `q3_k_s`).
 
 ## Quick start
 
@@ -183,15 +184,30 @@ The binary is `target/release/loki.exe` (Windows) or `target/release/loki`.
 # Throughput benchmark
 .\target\release\loki.exe bench smollm2-135m-instruct --max-tokens 64
 
-# Re-quantize a model to another live GGML type (writes <stem>-<type>.gguf by default)
+# Re-quantize a model to another live GGML type (writes <stem>-<type|recipe>.gguf by default)
 .\target\release\loki.exe quantize smollm2-135m-instruct --to q8_0
 .\target\release\loki.exe quantize qwen2.5-0.5b-instruct --to q4_k --output .\models\qwen-q4k.gguf --force
+# Mixed Q4_K_M-style recipe; fallback encodes block-256-incompatible matrices (e.g. row 896) instead of keeping them
+.\target\release\loki.exe quantize qwen2.5-0.5b-instruct --to q4_k_m --fallback q5_0 --output .\models\qwen-q4km.gguf
 ```
 
-`loki quantize` copies all metadata, keeps 1-D tensors and matrices whose row length isn't divisible
-by the target block size unchanged (reported in the summary), and defaults to a new output file;
-`--force` overwrites. IQ/ternary encoders are brute-force and slow on large models; K-quant/Q8
-encoders are fast.
+`loki quantize` copies all metadata, defaults to a new output file, and overwrites only with
+`--force`. `--to` accepts any live GGML type or a Loki heuristic mixed recipe (`q4_k_m`, `q4_k_s`,
+`q5_k_m`, `q5_k_s`, `q3_k_m`, `q3_k_s`; case/hyphen-insensitive). `_s` recipes encode all matrices
+with `Q4_K`/`Q5_K`/`Q3_K`; `_m` recipes use the base type for ordinary matrices and promote
+`output.weight`, `token_embd.weight`, and `blk.<l>.attn_v.weight` / `blk.<l>.ffn_down.weight` for
+second-half layers (`l >= n_layer / 2`, layer count inferred from `blk.<l>.*` names) to `Q6_K`
+(for `q4_k_m`/`q5_k_m`) or `Q4_K` (for `q3_k_m`). 1-D tensors and tensors already in their selected
+type are copied unchanged. Matrices whose row length or element count is not divisible by the
+selected type's block size are kept unchanged and reported unless `--fallback <live-type>` is
+given: when the fallback type fits the tensor (and differs from the selected type), the tensor is
+encoded with that fallback (reported as a fallback count and `Fallback` status), even under strict
+library mode; otherwise it is kept, or the library errors with `keep_incompatible(false)`. Fallback
+never applies to 1-D or already-target tensors. IQ/ternary encoders are brute-force and slow on
+large models; K-quant/Q8 encoders are fast.
+
+> These recipes are sane `Q4_K_M`-style Loki policies (Loki heuristic; no imatrix calibration), not
+> byte-exact llama.cpp recipe reproductions; `general.file_type` metadata is copied from the source.
 
 Custom files can be downloaded with
 `loki download --repo owner/repo --file model.gguf [--revision main] [--output path]`.
@@ -326,6 +342,17 @@ Packed Q8_0 GPU weights (`--gpu-weights q8_0`) were verified on the RTX 4080 (Vu
 greedy output was identical to the original model (` Paris.\n\nThe capital of France...`).
 Qwen2.5-0.5B → Q4_K re-encoded 12 matrices and kept 146 matrices with row length 896 unchanged
 (not divisible by 256); the resulting mixed-type GGUF loaded and generated coherent text.
+
+Mixed recipes + fallback were verified on Qwen2.5-0.5B-Instruct (release):
+`loki quantize qwen2.5-0.5b-instruct --to q4_k_m --fallback q5_0` took 0.63 s and produced
+468.64 → 419.46 MiB with 16 tensors re-encoded to Q4_K/Q6_K (8 already target), 146 fallback
+matrices encoded to Q5_0, 129 copied unchanged (121 F32 norms) and 0 kept incompatible. The output
+contained 12×Q4_K (`blk.0..11.ffn_down.weight`), 12×Q6_K (`blk.12..23.ffn_down.weight`), 146×Q5_0
+(row-896 attention/gate/up matrices including `output.weight`/`token_embd.weight`) and 121×F32;
+CPU greedy 16 tokens produced ` Paris. It is the largest city in the world. It is also the capital`.
+Without `--fallback`: 16 quantized, 129 copied, **146 kept incompatible** (row length 896 not
+divisible by 256), file size unchanged at 468.64 MiB, and the output still loaded and produced
+` Paris. It is the largest city in Europe and the second largest in the world`.
 
 Batched GPU prompt prefill (full-GPU path, 32-token chunks) was verified on the RTX 4080 (Vulkan,
 release):
@@ -497,8 +524,13 @@ llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic
   `quant.rs` dequantizes every live type (the legacy repacked ids `Q4_0_4_4/4_8/8_8` and
   `IQ4_NL_4_4/4_8/8_8` are rejected as removed from current GGML), `quant_convert.rs::encode_f32`
   encodes every live type into structurally valid blocks, and `loki quantize` rewrites a GGUF into
-  one target type (metadata preserved, 1-D tensors and block-incompatible matrices kept unchanged
-  and reported, row-parallel re-encode). Caveats: the encoders are simple affine/grid-search
+  one target type or a mixed Loki heuristic recipe (`q4_k_m`/`q4_k_s`/`q5_k_m`/`q5_k_s`/`q3_k_m`/
+  `q3_k_s`; metadata preserved, 1-D tensors and already-target tensors copied unchanged,
+  row-parallel re-encode). A 2-D+ matrix incompatible with its selected type is kept and reported,
+  or encoded with `--fallback <live-type>` when that type fits (even under strict library mode);
+  otherwise strict mode errors. Caveats: the recipes are Loki heuristics (base K-quant everywhere;
+  `_m` promotes `output.weight`, `token_embd.weight` and second-half `attn_v`/`ffn_down` layers) —
+  not byte-exact llama.cpp recipes; the encoders are simple affine/grid-search
   tooling encoders — valid layouts, not llama.cpp's imatrix-tuned quantizers — so compression
   quality is lower on outlier-heavy blocks; IQ/ternary brute-force encoders are slow on large
   models; `general.file_type`/`general.quantization_version` metadata is copied from the source
@@ -543,10 +575,11 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (156 workspace tests) cover GGUF round-trips/bounds and size-overflow rejection,
+Unit tests (162 workspace tests) cover GGUF round-trips/bounds and size-overflow rejection,
 dequantizers and encoders for every supported quant type, builder alignment validation, the GGUF
 re-quantizer (metadata/tensor preservation, overwrite/same-path protection, row-parallel order,
-small/large serial-parallel parity, strict incompatibility), CLI target/flag parsing, AVX2-vs-scalar
+small/large serial-parallel parity, recipe type promotion, fallback precedence/validation, strict
+incompatibility), CLI target/flag/recipe/fallback parsing, AVX2-vs-scalar
 dot kernels (28 block-quant types on encoded random/edge/zero-scale blocks plus 6 element-wise types
 with tail lengths, and batch f32 dot), batched matmul vs per-token parity for several quant types,
 the low-latency parallel pool, int8 KV quantization/dequantization bounds and zero/non-finite

@@ -13,7 +13,8 @@ pub use quant::{
     tensor_byte_len, GgmlType, QuantError,
 };
 pub use quantize::{
-    quantize_gguf, IncompatibleTensor, QuantizeOptions, QuantizeReport, TensorReport, TensorStatus,
+    quantize_gguf, IncompatibleTensor, QuantRecipe, QuantTarget, QuantizeOptions, QuantizeReport,
+    TensorReport, TensorStatus,
 };
 
 use std::collections::{BTreeMap, HashMap};
@@ -68,6 +69,10 @@ pub enum GgufError {
     NotMatrix(String),
     #[error("ggml type {0:?} cannot be used as a quantization target")]
     UnsupportedQuantTarget(crate::GgmlType),
+    #[error("ggml type {0:?} cannot be used as a quantization fallback")]
+    UnsupportedQuantFallback(crate::GgmlType),
+    #[error("invalid quantization fallback: {0}")]
+    InvalidQuantFallback(String),
     #[error("input and output paths refer to the same file: {0}")]
     InputOutputSame(PathBuf),
     #[error("output file already exists: {0} (pass --force / overwrite to replace it)")]
