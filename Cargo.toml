@@ -22,6 +22,7 @@ repository = "https://github.com/loki-infer/loki"
 loki-gguf = { path = "crates/loki-gguf", version = "0.1.0" }
 loki-tokenizer = { path = "crates/loki-tokenizer", version = "0.1.0" }
 loki-engine = { path = "crates/loki-engine", version = "0.1.0" }
+loki-io = { path = "crates/loki-io", version = "0.1.0" }
 loki-registry = { path = "crates/loki-registry", version = "0.1.0" }
 loki-serve = { path = "crates/loki-serve", version = "0.1.0" }
 loki = { path = "crates/loki", version = "0.1.0" }
