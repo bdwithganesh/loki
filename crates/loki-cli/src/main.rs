@@ -10,6 +10,7 @@ use loki::engine::{
     ChatMessage, ChatOptions, Device, Engine, EngineOptions, GenerateRequest, GenerationOutput,
     GenerationStats, GpuWeightFormat, SamplingParams, StreamEvent,
 };
+use loki::gguf::{quantize_gguf, GgmlType, QuantizeOptions};
 use loki::registry;
 use loki::serve::{self, ServerConfig};
 
@@ -105,6 +106,8 @@ enum Commands {
     Chat(ChatArgs),
     /// Benchmark prompt prefill and token decode throughput.
     Bench(BenchArgs),
+    /// Re-quantize a GGUF model to another quantization type.
+    Quantize(QuantizeArgs),
 }
 
 #[derive(Args, Debug, Clone, Default)]
@@ -323,6 +326,90 @@ struct BenchArgs {
     runs: usize,
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Args, Debug)]
+struct QuantizeArgs {
+    /// Model file path, catalog id, or file name inside the models directory.
+    model: String,
+    /// Target GGML type (e.g. q8_0, q4_k, q4_0, iq4_xs, mxfp4, nvfp4, tq2_0, q1_0, f16, f32).
+    #[arg(long = "to", alias = "type", value_name = "TYPE")]
+    to: String,
+    /// Output GGUF path (default: <input stem>-<target>.gguf beside the input).
+    #[arg(long, short = 'o', value_name = "PATH")]
+    output: Option<PathBuf>,
+    /// Overwrite an existing output file.
+    #[arg(long)]
+    force: bool,
+}
+
+fn all_ggml_types() -> Vec<GgmlType> {
+    let mut types = Vec::new();
+    for id in 0u32..=42 {
+        if let Ok(ty) = GgmlType::from_u32(id) {
+            types.push(ty);
+        }
+    }
+    if let Ok(ty) = GgmlType::from_u32(143) {
+        types.push(ty);
+    }
+    types
+}
+
+fn parse_quant_type(spec: &str) -> Result<GgmlType> {
+    let normalized = spec.trim().to_ascii_lowercase().replace('-', "_");
+    let all = all_ggml_types();
+    for &ty in &all {
+        if ty.name().to_ascii_lowercase() == normalized {
+            if !ty.is_supported() {
+                bail!(
+                    "quantization target '{}' ({}) is a removed legacy GGML type and cannot be produced",
+                    spec,
+                    ty.name()
+                );
+            }
+            return Ok(ty);
+        }
+    }
+    let mut valid = Vec::new();
+    for &ty in &all {
+        if ty.is_supported() {
+            valid.push(ty.name().to_ascii_lowercase());
+        }
+    }
+    bail!(
+        "unknown quantization target '{}'. Valid targets: {} (case-insensitive; hyphens accepted in place of underscores)",
+        spec,
+        valid.join(", ")
+    )
+}
+
+fn default_quant_output(input: &Path, target: GgmlType) -> PathBuf {
+    let stem = input
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("model");
+    let filename = format!("{}-{}.gguf", stem, target.name().to_ascii_lowercase());
+    match input.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(filename),
+        _ => PathBuf::from(filename),
+    }
+}
+
+fn is_slow_bruteforce_target(target: GgmlType) -> bool {
+    matches!(
+        target,
+        GgmlType::IQ2_XXS
+            | GgmlType::IQ2_XS
+            | GgmlType::IQ3_XXS
+            | GgmlType::IQ1_S
+            | GgmlType::IQ3_S
+            | GgmlType::IQ2_S
+            | GgmlType::IQ1_M
+            | GgmlType::TQ1_0
+            | GgmlType::TQ2_0
+            | GgmlType::PTQ1_0
+    )
 }
 
 fn resolve_model(arg: &str, models_dir: &Path) -> Result<PathBuf> {
@@ -871,6 +958,91 @@ fn cmd_bench(
     Ok(())
 }
 
+fn cmd_quantize(args: QuantizeArgs, models_dir: &Path) -> Result<()> {
+    let started = Instant::now();
+    let target = parse_quant_type(&args.to)?;
+    let input = resolve_model(&args.model, models_dir)?;
+    let output = args
+        .output
+        .clone()
+        .unwrap_or_else(|| default_quant_output(&input, target));
+
+    eprintln!(
+        "Quantizing {} -> {} ({})",
+        input.display(),
+        output.display(),
+        target.name()
+    );
+    if is_slow_bruteforce_target(target) {
+        eprintln!(
+            "Note: {} uses a brute-force grid encoder and may be slow for large tensors.",
+            target.name()
+        );
+    }
+    if args.force && output.exists() {
+        eprintln!("Overwriting existing {}", output.display());
+    }
+
+    let options = QuantizeOptions {
+        target,
+        keep_incompatible: true,
+        overwrite: args.force,
+    };
+    let report = quantize_gguf(&input, &output, &options)?;
+    let elapsed = started.elapsed();
+    let pct = if report.source_tensor_bytes > 0 {
+        report.target_tensor_bytes as f64 / report.source_tensor_bytes as f64 * 100.0
+    } else {
+        0.0
+    };
+    let kept = report.kept_incompatible_count();
+    eprintln!(
+        "Done in {:.2}s: {} tensors: {} quantized to {}, {} copied unchanged ({} already {}, {} non-matrix), {} kept incompatible",
+        elapsed.as_secs_f64(),
+        report.tensor_count,
+        report.quantized,
+        target.name(),
+        report.copied,
+        report.already_target_count(),
+        target.name(),
+        report.non_matrix_count(),
+        kept
+    );
+    eprintln!(
+        "Tensor data: {} -> {} ({:.1}% of input) | file: {} -> {}",
+        registry::format_bytes(report.source_tensor_bytes),
+        registry::format_bytes(report.target_tensor_bytes),
+        pct,
+        registry::format_bytes(report.source_file_bytes),
+        registry::format_bytes(report.target_file_bytes)
+    );
+    if !report.kept_incompatible.is_empty() {
+        const MAX_LIST: usize = 24;
+        eprintln!(
+            "Kept {} tensor(s) in their original type because their rows do not fit {} blocks:",
+            report.kept_incompatible.len(),
+            target.name()
+        );
+        for k in report.kept_incompatible.iter().take(MAX_LIST) {
+            eprintln!("  - {} [{}]: {}", k.name, k.source_type.name(), k.reason);
+        }
+        if report.kept_incompatible.len() > MAX_LIST {
+            eprintln!(
+                "  ... and {} more",
+                report.kept_incompatible.len() - MAX_LIST
+            );
+        }
+    }
+    if report.quantized == 0 && report.tensor_count > 0 {
+        eprintln!(
+            "Warning: no tensors were quantized to {}; the output contains only copied/kept tensors.",
+            target.name()
+        );
+    }
+    eprintln!("Wrote {}", output.display());
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -900,5 +1072,70 @@ async fn main() -> Result<()> {
         Commands::Tokenize(args) => cmd_tokenize(args, &models_dir),
         Commands::Chat(args) => cmd_chat(args, &models_dir, device, gpu_weights, gpu_layers),
         Commands::Bench(args) => cmd_bench(args, &models_dir, device, gpu_weights, gpu_layers),
+        Commands::Quantize(args) => cmd_quantize(args, &models_dir),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quant_type_parsing_accepts_case_and_hyphens() {
+        assert_eq!(parse_quant_type("q8_0").unwrap(), GgmlType::Q8_0);
+        assert_eq!(parse_quant_type("Q8_0").unwrap(), GgmlType::Q8_0);
+        assert_eq!(parse_quant_type("q4-k").unwrap(), GgmlType::Q4_K);
+        assert_eq!(parse_quant_type("Q4_K").unwrap(), GgmlType::Q4_K);
+        assert_eq!(parse_quant_type("IQ4-XS").unwrap(), GgmlType::IQ4_XS);
+        assert_eq!(parse_quant_type("mxfp4").unwrap(), GgmlType::MXFP4);
+        assert_eq!(parse_quant_type("nvfp4").unwrap(), GgmlType::NVFP4);
+        assert_eq!(parse_quant_type("tq2_0").unwrap(), GgmlType::TQ2_0);
+        assert_eq!(parse_quant_type("PTQ1_0").unwrap(), GgmlType::PTQ1_0);
+        assert_eq!(parse_quant_type("f16").unwrap(), GgmlType::F16);
+        assert_eq!(parse_quant_type("BF16").unwrap(), GgmlType::BF16);
+        assert_eq!(parse_quant_type("f32").unwrap(), GgmlType::F32);
+    }
+
+    #[test]
+    fn quant_type_parsing_rejects_legacy_and_unknown() {
+        for legacy in [
+            "q4_0_4_4",
+            "q4-0-4-8",
+            "Q4_0_8_8",
+            "iq4_nl_4_4",
+            "IQ4_NL-4_8",
+            "iq4_nl_8_8",
+        ] {
+            let err = parse_quant_type(legacy).unwrap_err().to_string();
+            assert!(
+                err.contains("legacy"),
+                "legacy target '{legacy}' error was: {err}"
+            );
+        }
+        let err = parse_quant_type("bogus").unwrap_err().to_string();
+        assert!(err.contains("unknown quantization target"));
+        assert!(err.contains("q8_0"));
+        assert!(err.contains("q4_k"));
+        assert!(err.contains("mxfp4"));
+    }
+
+    #[test]
+    fn default_output_names() {
+        assert_eq!(
+            default_quant_output(Path::new("models/model.gguf"), GgmlType::Q8_0),
+            PathBuf::from("models/model-q8_0.gguf")
+        );
+        assert_eq!(
+            default_quant_output(Path::new("model.gguf"), GgmlType::Q4_K),
+            PathBuf::from("model-q4_k.gguf")
+        );
+    }
+
+    #[test]
+    fn brute_force_targets_are_flagged() {
+        assert!(is_slow_bruteforce_target(GgmlType::IQ2_XXS));
+        assert!(is_slow_bruteforce_target(GgmlType::TQ2_0));
+        assert!(!is_slow_bruteforce_target(GgmlType::Q8_0));
+        assert!(!is_slow_bruteforce_target(GgmlType::IQ4_XS));
     }
 }

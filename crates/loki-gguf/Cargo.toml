@@ -12,3 +12,4 @@ thiserror.workspace = true
 serde.workspace = true
 memmap2.workspace = true
 half.workspace = true
+rayon.workspace = true

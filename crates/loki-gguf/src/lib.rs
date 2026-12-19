@@ -5,17 +5,21 @@ pub mod quant;
 pub mod quant_convert;
 mod quant_simd;
 mod quant_tables;
+pub mod quantize;
 
 pub use builder::GgufBuilder;
 pub use quant::{
     dequantize_block, dequantize_row, dequantize_tensor, dot_row, f16_to_f32, f32_to_f16,
     tensor_byte_len, GgmlType, QuantError,
 };
+pub use quantize::{
+    quantize_gguf, IncompatibleTensor, QuantizeOptions, QuantizeReport, TensorReport, TensorStatus,
+};
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::ops::Deref;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use memmap2::Mmap;
 use thiserror::Error;
@@ -56,6 +60,14 @@ pub enum GgufError {
     TensorNotFound(String),
     #[error("tensor '{0}' is not a 2-D matrix")]
     NotMatrix(String),
+    #[error("ggml type {0:?} cannot be used as a quantization target")]
+    UnsupportedQuantTarget(crate::GgmlType),
+    #[error("input and output paths refer to the same file: {0}")]
+    InputOutputSame(PathBuf),
+    #[error("output file already exists: {0} (pass --force / overwrite to replace it)")]
+    OutputExists(PathBuf),
+    #[error("tensor '{name}' cannot be quantized: {reason}")]
+    IncompatibleTensor { name: String, reason: String },
 }
 
 /// A typed GGUF metadata value.
