@@ -271,12 +271,40 @@ impl Runner {
         self.forward_inner(token, pos, false)
     }
 
-    fn forward_inner(
+    /// Run the CPU-resident prefix layers `0..n_layers` for `token` at `pos`
+    /// and return the residual hidden state (`n_embd` values) before the next
+    /// layer's attention RMSNorm. Does not run the output norm/head.
+    ///
+    /// Used by hybrid CPU/GPU offload: the CPU updates the KV cache for the
+    /// prefix layers only, and the GPU continues from the returned hidden state.
+    pub fn forward_prefix_hidden(
         &mut self,
         token: u32,
         pos: usize,
-        need_logits: bool,
-    ) -> Result<(), EngineError> {
+        n_layers: usize,
+    ) -> Result<Vec<f32>, EngineError> {
+        self.validate_token_pos(token, pos)?;
+        if n_layers > self.cfg.n_layer {
+            return Err(EngineError::Inference(format!(
+                "requested {n_layers} prefix layers but the model has {}",
+                self.cfg.n_layer
+            )));
+        }
+        forward_layers(
+            self.gguf.as_ref(),
+            &self.cfg,
+            &mut self.kv,
+            &self.layers[..n_layers],
+            &self.rope_freqs,
+            self.rope_attn_factor,
+            &mut self.scratch,
+            token,
+            pos,
+        )?;
+        Ok(self.scratch.x[..self.cfg.n_embd].to_vec())
+    }
+
+    fn validate_token_pos(&self, token: u32, pos: usize) -> Result<(), EngineError> {
         if token as usize >= self.cfg.n_vocab {
             return Err(EngineError::InvalidToken(token));
         }
@@ -292,6 +320,16 @@ impl Runner {
                 capacity: self.kv.capacity,
             });
         }
+        Ok(())
+    }
+
+    fn forward_inner(
+        &mut self,
+        token: u32,
+        pos: usize,
+        need_logits: bool,
+    ) -> Result<(), EngineError> {
+        self.validate_token_pos(token, pos)?;
         forward_impl(
             self.gguf.as_ref(),
             &self.cfg,
@@ -586,20 +624,21 @@ fn attention(
     }
 }
 
+/// Embed `token` and run `layers` sequentially, updating the KV cache.
+///
+/// `layers` is always a prefix of the model's layers so the enumerate index
+/// matches the absolute layer number used in tensor names.
 #[allow(clippy::too_many_arguments)]
-fn forward_impl(
+fn forward_layers(
     gguf: &GgufFile,
     cfg: &ModelConfig,
     kv: &mut KvCache,
     layers: &[Layer1D],
-    output_norm: &[f32],
     rope_freqs: &[f32],
     rope_attn_factor: f32,
-    tied_output: bool,
     scratch: &mut Scratch,
     token: u32,
     pos: usize,
-    need_logits: bool,
 ) -> Result<(), EngineError> {
     let n_embd = cfg.n_embd;
     let embed = gguf.tensor_row_f32("token_embd.weight", token as usize)?;
@@ -689,7 +728,6 @@ fn forward_impl(
             for i in 0..kv.v_dim {
                 kv.v[v_base + i] = f16::from_f32(scratch.v[i]);
             }
-            kv.pos = pos + 1;
         }
         {
             let k_start = kv.k_layer_base(l);
@@ -808,10 +846,40 @@ fn forward_impl(
             }
         }
     }
+    kv.pos = pos + 1;
+    Ok(())
+}
 
+#[allow(clippy::too_many_arguments)]
+fn forward_impl(
+    gguf: &GgufFile,
+    cfg: &ModelConfig,
+    kv: &mut KvCache,
+    layers: &[Layer1D],
+    output_norm: &[f32],
+    rope_freqs: &[f32],
+    rope_attn_factor: f32,
+    tied_output: bool,
+    scratch: &mut Scratch,
+    token: u32,
+    pos: usize,
+    need_logits: bool,
+) -> Result<(), EngineError> {
+    forward_layers(
+        gguf,
+        cfg,
+        kv,
+        layers,
+        rope_freqs,
+        rope_attn_factor,
+        scratch,
+        token,
+        pos,
+    )?;
     if !need_logits {
         return Ok(());
     }
+    let n_embd = cfg.n_embd;
 
     // --- Output head ---
     rmsnorm(

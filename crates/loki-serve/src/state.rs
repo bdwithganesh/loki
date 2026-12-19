@@ -9,7 +9,7 @@ use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use loki_engine::{Device, Engine, EngineOptions, GenerationStats, ModelInfo};
+use loki_engine::{Device, Engine, EngineOptions, GenerationStats, GpuWeightFormat, ModelInfo};
 use serde_json::json;
 
 pub const SERVER_VERSION: &str = concat!("loki ", env!("CARGO_PKG_VERSION"));
@@ -26,6 +26,10 @@ pub struct ServerConfig {
     pub api_key: Option<String>,
     pub max_concurrency: usize,
     pub device: Device,
+    pub gpu_weights: GpuWeightFormat,
+    /// Number of transformer layers to offload to the GPU (`None` = all,
+    /// `Some(0)` = CPU only, `Some(n)` = last `n` layers + head on GPU).
+    pub gpu_layers: Option<usize>,
 }
 
 impl ServerConfig {
@@ -39,6 +43,8 @@ impl ServerConfig {
             api_key: None,
             max_concurrency: 1,
             device: Device::Auto,
+            gpu_weights: GpuWeightFormat::F16,
+            gpu_layers: None,
         }
     }
 }
@@ -402,6 +408,8 @@ pub fn spawn_model_load(
             device,
             max_slots,
             prompt_cache: true,
+            gpu_weights: state.config().gpu_weights,
+            gpu_layers: state.config().gpu_layers,
         };
         match Engine::load(&model_path, options) {
             Ok(engine) => {

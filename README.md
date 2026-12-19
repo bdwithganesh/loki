@@ -11,19 +11,31 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
 
 ## Features
 
-- **Native GGUF v1–v3** parser (mmap-backed) with validation and common quantizations:
-  `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`,
-  `Q6_K`, `IQ4_NL`, `IQ4_XS`, `I8`, `I16`, `I32`, `I64`, `F64`.
+- **Native GGUF v1–v3** parser (mmap-backed) with validation and full live GGML quantization
+  coverage: `F32`, `F16`, `BF16`, `I8`, `I16`, `I32`, `I64`, `F64`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`,
+  `Q8_0`, `Q8_1`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_K`, `IQ1_S`, `IQ1_M`, `IQ2_XXS`,
+  `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, `TQ1_0`, `TQ2_0`, `MXFP4`, `NVFP4`,
+  `Q1_0`, `Q2_0`, and `PTQ1_0`. Only the legacy repacked ids (`Q4_0_4_4`/`4_8`/`8_8`,
+  `IQ4_NL_4_4`/`4_8`/`8_8`, removed from current ggml/GGUF files) are rejected.
 - **CPU inference** with f16 KV cache and GQA, RoPE (none/linear/yarn), RMSNorm, SwiGLU, QK-norm
   (Qwen3), optional Q/K/V/O biases (Qwen2), tied embeddings, and top-k MoE routing (Qwen3-MoE /
   Mixtral). Runtime-dispatched **AVX2+FMA** dot kernels (x86_64) for Q4_0/Q4_K/Q5_0/Q6_K/Q8_0 with
   portable scalar fallbacks; Rayon is used only for large projections such as the vocabulary head.
 - **GPU inference (pure Rust, wgpu + WGSL)** for dense `llama`/`mistral`/`qwen2`/`qwen3` models:
   full transformer forward pass on the GPU (embedding, RMSNorm, projections, RoPE, KV cache,
-  attention, SwiGLU, residuals, output head), with only logits copied back for sampling. Runtime
-  backend selection via `--device auto|cpu|gpu` (default `auto` tries GPU and falls back to CPU),
-  `--device` / `LOKI_DEVICE`, `LOKI_GPU_ADAPTER=<name>` adapter selection, and `loki devices` to list
-  Vulkan/DX12/Metal adapters exposed by wgpu. MoE models currently stay on the CPU backend.
+  attention, SwiGLU, residuals, output head), with only logits copied back for sampling. Kernels are
+  fused to cut dispatches and memory traffic: gate+up+SwiGLU, scores+softmax+weighted-V attention,
+  and residual-add+RMSNorm. Runtime backend selection via `--device auto|cpu|gpu` (default `auto`
+  tries GPU and falls back to CPU), `--device` / `LOKI_DEVICE`, `LOKI_GPU_ADAPTER=<name>` adapter
+  selection, and `loki devices` to list Vulkan/DX12/Metal adapters exposed by wgpu. GPU weights are
+  stored as packed **f16 by default** (half the VRAM and bandwidth; f32 accumulation) or full f32
+  with `--gpu-weights f32`. MoE models currently stay on the CPU backend.
+- **Partial GPU layer offload (`--gpu-layers N`):** keep the last N transformer layers plus the
+  output head on the GPU and run the first `n_layer - N` layers on the CPU from mmapped weights
+  (hybrid CPU+GPU runner, one shared GPU weight copy across slots, separate per-slot CPU and GPU KV
+  caches kept in lockstep). `--gpu-layers 0` forces pure CPU; omitted or `>= n_layer` means full GPU.
+  Backend labels show `hybrid: N GPU layers (last) + M CPU layers on <adapter>`. Vector/dense
+  layers offload; MoE layers remain CPU-only.
 - **Concurrency & prompt caching:** the engine owns a pool of sequence slots (`--max-concurrency`,
   default **6** for `loki serve`; `--slots` alias). GPU slots share one uploaded copy of the model
   weights; each slot has its own KV cache and scratch buffers. CPU slots share one mmap of the GGUF
@@ -34,10 +46,10 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   `counters.reused_prompt_tokens`, `/metrics` (`loki:prefix_cache_hit_tokens_total`), and `/slots`.
   `POST /v1/cache/clear` clears all slot prefix caches.
 - **Offload tiers today:** CPU mode reads the GGUF through mmap (demand-paged from disk to RAM, with
-  shared page cache across slots); GPU mode keeps shared f32 weights and per-slot f16 KV in VRAM, with
-  automatic whole-model fallback to CPU when `--device auto` cannot allocate on the GPU. Partial
-  layer offload, quantized GPU weights, explicit RAM caches and disk expert tiers are not yet
-  implemented (tracked in `docs/PORTING.md`).
+  shared page cache across slots); GPU mode keeps shared f16 (or f32) weights and per-slot packed f16
+  KV in VRAM; `--gpu-layers N` splits layers between CPU and GPU for hybrid offload; `--device auto`
+  falls back to CPU when full/hybrid GPU initialization fails. Quantized GPU weight storage, explicit
+  host-memory caches and disk expert tiers are not yet implemented (tracked in `docs/PORTING.md`).
 - **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`.
 - **Tokenizers:** GPT-2 byte-level BPE (with GPT-2 / Llama-3 / Qwen pre-tokenizer patterns) and
   SentencePiece (`llama`) vocabularies, including streaming UTF-8-safe decode.
@@ -75,8 +87,9 @@ The binary is `target/release/loki.exe` (Windows) or `target/release/loki`.
 
 # One-shot raw completion (auto: GPU when available, otherwise CPU)
 .\target\release\loki.exe run smollm2-135m-instruct --prompt "The capital of France is" --max-tokens 32 --temperature 0
-# Force a backend
+# Force a backend (all layers on GPU, or only the last 8 layers + head on GPU)
 .\target\release\loki.exe run qwen2.5-0.5b-instruct --device gpu --prompt "The capital of France is" --max-tokens 32 --temperature 0
+.\target\release\loki.exe run qwen2.5-0.5b-instruct --device gpu --gpu-layers 8 --gpu-weights f32 --prompt "The capital of France is" --max-tokens 32 --temperature 0
 .\target\release\loki.exe run qwen3-0.6b --device cpu --prompt "The capital of France is" --max-tokens 32 --temperature 0
 
 # Chat via the embedded template
@@ -101,12 +114,16 @@ Custom files can be downloaded with
 
 ```powershell
 .\target\release\loki.exe serve smollm2-135m-instruct --port 8080 --ctx-size 2048
-# optional: --device auto|cpu|gpu   --max-concurrency 6   --api-key secret   --model-id my-model   --host 127.0.0.1
+# optional: --device auto|cpu|gpu   --gpu-weights f16|f32   --gpu-layers N
+#           --max-concurrency 6   --api-key secret   --model-id my-model   --host 127.0.0.1
 ```
 
-`loki serve` defaults to 6 concurrent slots. Each slot holds one KV cache of `--ctx-size` tokens;
-size `--ctx-size` and `--max-concurrency` together to fit VRAM/RAM (GPU KV is 2 bytes/value; CPU
-KV is f16). Requests sharing a prompt prefix on the same slot skip prefill for the cached prefix.
+Global flags (`--device`, `--gpu-weights`, `--gpu-layers`) also read `LOKI_DEVICE`,
+`LOKI_GPU_WEIGHTS`, `LOKI_GPU_LAYERS`. `loki serve` defaults to 6 concurrent slots. Each slot holds
+one KV cache of `--ctx-size` tokens; size `--ctx-size` and `--max-concurrency` together to fit
+VRAM/RAM (GPU KV is 2 bytes/value; CPU KV is f16). Requests sharing a prompt prefix on the same slot
+skip prefill for the cached prefix. With `--gpu-layers N` only the last N layers and the output head
+occupy VRAM, so larger models/contexts can fit across GPU + CPU.
 
 `GET /props` and `GET /v1/models` report the active backend (for example
 `gpu: NVIDIA GeForce RTX 4080 (Vulkan, DiscreteGpu)` or `cpu`).
@@ -137,9 +154,9 @@ curl http://127.0.0.1:8080/completion \
 | `GET /health` | `{"status":"ok","version":...}` once ready |
 | `GET /props` | llama.cpp-shaped server properties and default sampling |
 | `GET /metrics` | Prometheus text (`llamacpp:` and `loki:` series) |
-| `GET /slots` | slot occupancy (one execution lane; requests are serialized) |
+| `GET /slots` | per-slot busy state, cached prefix token count and retained flag |
 | `GET /v1/load`, `GET /stats` | load snapshot and last-generation stats |
-| `POST /v1/cache/clear` | clears retained cache (Loki keeps none; returns `409` while busy) |
+| `POST /v1/cache/clear` | clears all slot prefix caches (returns `409` while a request is running) |
 | `GET /v1/models`, `GET /v1/models/{id}` | model alias, context limits, modalities, `meta` |
 | `GET /v1/models/{id}/residency` | reports the model as `resident` (suspend unsupported) |
 | `POST /v1/chat/completions` | OpenAI chat, JSON or SSE, `stream_options.include_usage` |
@@ -173,17 +190,25 @@ Measured on Windows 11 / Ryzen 9 7950X (release build, greedy, spot measurements
 
 | Model | Arch / quant | Result |
 |---|---|---|
-| SmolLM2-135M-Instruct (bartowski Q4_K_M, 100 MiB) | `llama`, tied output, Q5_0/Q6_K/Q8_0/Q4_K | Raw completion `The capital of France is` → ` Paris. ...`; ~38 tok/s decode and ~49 tok/s prefill on CPU; **~143 tok/s decode on GPU (RTX 4080, Vulkan)**. The 135M instruct model's chat replies were weak/repetitive in testing; its raw completions and tokenizer round-trips are correct. |
-| Qwen2.5-0.5B-Instruct (official Q4_K_M, 469 MiB) | `qwen2`, Q/K/V biases, untied output, Q4_K/Q6_K | Raw and chat `What is the capital of France?` → `The capital of France is Paris.`; ~15 tok/s on CPU; **~121 tok/s decode on GPU** (64-token greedy bench, ctx 512). All server endpoint tests below pass on both CPU and GPU. |
-| Qwen3-0.6B (unsloth Q4_K_M, 378 MiB) | `qwen3`, QK-norm, explicit key/value length 128 | Raw completion `The capital of France is` → ` Paris. ...`; `--no-thinking` chat answers `The capital of France is **Paris**.`; thinking mode returns reasoning separately (CLI stderr, OpenAI `reasoning_content`, Anthropic `thinking` block) followed by the answer; ~12–15 tok/s on CPU, **~96 tok/s decode on GPU**. |
+| SmolLM2-135M-Instruct (bartowski Q4_K_M, 100 MiB) | `llama`, tied output, Q5_0/Q6_K/Q8_0/Q4_K | Raw completion `The capital of France is` → ` Paris. ...`; ~38 tok/s decode and ~49 tok/s prefill on CPU; **~198 tok/s decode on GPU f16 weights** (~179 tok/s f32), fused kernels (RTX 4080, Vulkan). The 135M instruct model's chat replies were weak/repetitive in testing; its raw completions and tokenizer round-trips are correct. |
+| Qwen2.5-0.5B-Instruct (official Q4_K_M, 469 MiB) | `qwen2`, Q/K/V biases, untied output, Q4_K/Q6_K | Raw and chat `What is the capital of France?` → `The capital of France is Paris.`; ~11–15 tok/s on CPU; **~115–155 tok/s decode on GPU** (64/128-token greedy bench, ctx 512, run-to-run variance); hybrid `--gpu-layers 8` ~18–20 tok/s, `--gpu-layers 16` ~31 tok/s. All server endpoint tests below pass on both CPU and GPU. |
+| Qwen3-0.6B (unsloth Q4_K_M, 378 MiB) | `qwen3`, QK-norm, explicit key/value length 128 | Raw completion `The capital of France is` → ` Paris. ...`; `--no-thinking` chat answers `The capital of France is **Paris**.`; thinking mode returns reasoning separately (CLI stderr, OpenAI `reasoning_content`, Anthropic `thinking` block) followed by the answer; ~12–15 tok/s on CPU, **~105–116 tok/s decode on GPU**. |
 
 GPU greedy outputs (16 tokens) for all three models were verified to match the CPU backend exactly,
-including after switching GPU KV to packed f16 pairs. GPU load times in release are ~0.8–1.7 s for
-these models. The GPU backend dequantizes weights to f32 once at load time (~4 bytes per parameter,
-so Qwen2.5-0.5B uses ~2.5 GB GPU memory for weights) and shares that single copy across all slots.
-Per-slot GPU KV uses 2 bytes/value; for example Qwen3-0.6B with 8192-token context uses ~0.94 GB KV
-per slot, so 6 slots (~5.6 GB) fit on a 16 GB RTX 4080. MoE checkpoints (`qwen3moe`, `mixtral`) fall
-back to CPU under `--device auto` and fail with a clear error under `--device gpu`.
+including after packed f16 GPU weights and kernel fusion. GPU load times in release are
+~0.8–1.7 s for these models. By default the GPU backend dequantizes weights once at load time to
+packed f16 (~2 bytes/parameter; Qwen2.5-0.5B ≈1.25 GB VRAM) and shares that single copy across all
+slots; `--gpu-weights f32` keeps full f32 (~2.5 GB for Qwen2.5-0.5B). Per-slot GPU KV uses packed
+f16 pairs (2 bytes/value); for example Qwen3-0.6B with 8192-token context uses ~0.94 GB KV per slot,
+so 6 slots (~5.6 GB) fit on a 16 GB RTX 4080. MoE checkpoints (`qwen3moe`, `mixtral`) fall back to
+CPU under `--device auto` and fail with a clear error under `--device gpu`.
+
+Partial GPU layer offload was verified on all three models: `--gpu-layers 8` with `--gpu-weights
+f32` and `f16` produced greedy output identical to the CPU and full-GPU backends; `--gpu-layers 0`
+ran pure CPU; `--gpu-layers 99` clamped to full GPU. With a 6-slot hybrid server
+(`qwen2.5-0.5b-instruct --device gpu --gpu-weights f32 --gpu-layers 8 --max-concurrency 6`), `/props`
+reported the hybrid backend and 6 slots, both completions returned HTTP 200, and the repeated prompt
+reported `cached_tokens: 4` (0 on the first call).
 
 Prompt-cache and concurrency verification (Qwen2.5-0.5B, GPU, 6 slots, ctx 1024):
 - Repeated `/v1/completions` prompt: `cached_tokens` went `0 → 4` (all but the last prompt token);
@@ -209,10 +234,10 @@ llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic
 ## Known limitations (short list)
 
 - **No CUDA backend.** The GPU path is portable wgpu/WGSL (Vulkan/DX12/Metal), supporting only dense
-  `llama`/`mistral`/`qwen2`/`qwen3` models. MoE models remain CPU-only. GPU weights are dequantized
-  to f32, there is no partial layer offload, quantized GPU weights, or multi-GPU support, and VRAM
-  usage is roughly 4 bytes/parameter plus f32 KV cache. Pure-Rust wgpu performance is far below
-  hand-tuned CUDA for large models.
+  `llama`/`mistral`/`qwen2`/`qwen3` models; MoE models remain CPU-only. GPU weights are dequantized at
+  load time to f16 (default) or f32 — there are no native quantized GPU matvec kernels yet — and
+  there is no multi-GPU support or continuous batched GPU kernels. Pure-Rust wgpu performance is
+  below hand-tuned CUDA for large models.
 - **No `.ninfer` reader and no DeepSeek-V4.1/Qwen4/Gemma4 architectures.** `C:\ninfer-all\models`
   contains `.ninfer` artifacts and a Qwen4 GGUF; none of those are loadable by Loki today.
 - **Concurrency is slot-based, not continuous batching:** up to `--max-concurrency` requests each
@@ -221,8 +246,15 @@ llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic
   or attention page sharing yet.
 - **Prompt cache is per-slot, in-memory/VRAM only:** no disk persistence across restarts, no
   cross-slot sharing, no host-memory KV images, and no eviction policy beyond overwriting a slot.
-- **No partial offload / disk expert tier yet:** GPU needs all f32 weights + slot KV in VRAM; CPU uses
-  mmap/OS page cache. There is no layer-wise `--gpu-layers`, pinned host cache, or expert disk tier.
+- **Partial offload exists, but GPU weight storage is not quantized:** `--gpu-layers N` runs the last
+  N layers + head on the GPU (f16/f32 weights in VRAM, packed f16 KV per slot) and earlier layers on
+  the CPU (mmap weights, f16 KV). The CPU runner in hybrid mode still allocates KV for all layers
+  (only prefix layers are written). There is no pinned host cache, quantized GPU weight format, or
+  expert disk tier.
+- **Quantization dequantization is complete for all live GGML types, but Loki has no GGML quantizer**
+  (`quant_convert.rs` encoders exist only for a subset used by synthetic fixtures), no CLI
+  `quantize`/convert command, and no SIMD kernels yet for the newer IQ/TQ/MXFP4/NVFP4/Q1/Q2/PTQ
+  types (they use the portable dequantize+dot path).
 - No KV quantization beyond f16 (GPU packed f16, CPU f16), slot save/restore, speculative decoding,
   LoRA, structured-output grammars, logprobs, reranking, vision/audio, Responses API, embeddings,
   multi-model router, or WebUI.
@@ -239,8 +271,9 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests cover GGUF round-trips and bounds checks, quant kernels, BPE/SPM tokenizers, sampling,
-thinking parsing, stop-prefix withholding, chat templates, and the resumable downloader.
+Unit tests (65 workspace tests) cover GGUF round-trips and bounds checks, dequantizers for every
+supported quant type, AVX2-vs-scalar dot kernels, BPE/SPM tokenizers, sampling, thinking parsing,
+stop-prefix withholding, chat templates, prompt-cache helpers, and the resumable downloader.
 
 ## License
 

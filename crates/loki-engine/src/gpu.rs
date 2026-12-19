@@ -16,7 +16,7 @@ use bytemuck::{Pod, Zeroable};
 use loki_gguf::GgufFile;
 use wgpu::util::DeviceExt;
 
-use crate::config::ModelConfig;
+use crate::config::{GpuWeightFormat, ModelConfig};
 use crate::forward::build_rope_freqs;
 use crate::weights::{layer_flags, load_optional_vector, load_vector, validate_model};
 use crate::EngineError;
@@ -98,45 +98,45 @@ struct KvParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct AttnScoresParams {
+struct GateUpParams {
+    rows: u32,
+    cols: u32,
+    in_off: u32,
+    out_off: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ResNormParams {
+    n: u32,
+    x_off: u32,
+    delta_off: u32,
+    norm_off: u32,
+    weight_off: u32,
+    eps: f32,
+    _p0: u32,
+    _p1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct AttnParams {
     q_off: u32,
     scores_off: u32,
-    head_dim: u32,
+    out_off: u32,
+    key_dim: u32,
+    value_dim: u32,
     group_size: u32,
     k_base: u32,
     k_dim: u32,
-    score_stride: u32,
-    scale: f32,
-    _p0: u32,
-    _p1: u32,
-    _p2: u32,
-    _p3: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct AttnOutParams {
-    scores_off: u32,
-    out_off: u32,
-    head_dim: u32,
-    group_size: u32,
     v_base: u32,
     v_dim: u32,
     score_stride: u32,
-    _p0: u32,
-    _p1: u32,
-    _p2: u32,
-    _p3: u32,
-    _p4: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct ElemParams {
-    n: u32,
-    a_off: u32,
-    b_off: u32,
-    out_off: u32,
+    scale: f32,
     _p0: u32,
     _p1: u32,
     _p2: u32,
@@ -163,10 +163,9 @@ enum StepKind {
     Embed { gx: u32 },
     Rope { gx: u32 },
     Kv { gx: u32 },
-    AttnScores { gx: u32 },
-    AttnOut { gx: u32 },
-    Silu { gx: u32 },
-    ResAdd { gx: u32 },
+    Attn { gx: u32 },
+    GateUp { gx: u32, gy: u32 },
+    ResNorm { gx: u32 },
 }
 
 struct Step {
@@ -179,10 +178,9 @@ struct Pipelines {
     rmsnorm: wgpu::ComputePipeline,
     rope: wgpu::ComputePipeline,
     kv: wgpu::ComputePipeline,
-    attn_scores: wgpu::ComputePipeline,
-    attn_out: wgpu::ComputePipeline,
-    silu: wgpu::ComputePipeline,
-    residual: wgpu::ComputePipeline,
+    attn: wgpu::ComputePipeline,
+    gate_up: wgpu::ComputePipeline,
+    residual_rmsnorm: wgpu::ComputePipeline,
     embed: wgpu::ComputePipeline,
 }
 
@@ -195,8 +193,6 @@ struct ActLayout {
     v: u32,
     attn: u32,
     attn_out: u32,
-    ffn_gate: u32,
-    ffn_up: u32,
     ffn_act: u32,
     ffn_out: u32,
     logits: u32,
@@ -230,6 +226,9 @@ pub(crate) struct GpuShared {
     k_layer: usize,
     v_layer: usize,
     staging_size: u64,
+    weight_f16: bool,
+    first_layer: usize,
+    num_layers: usize,
 }
 
 /// Per-sequence GPU state: KV cache, activation scratch, uniform state and bind groups.
@@ -241,7 +240,8 @@ pub struct GpuRunner {
     state_buf: wgpu::Buffer,
     staging: wgpu::Buffer,
     _params: Vec<wgpu::Buffer>,
-    embed_step: Step,
+    embed_step: Option<Step>,
+    pre_steps: Vec<Step>,
     layer_steps: Vec<Vec<Step>>,
     out_steps: Vec<Step>,
     logits_cpu: Vec<f32>,
@@ -255,11 +255,22 @@ struct Builder<'a> {
     aux: &'a wgpu::Buffer,
     state: &'a wgpu::Buffer,
     kv: &'a wgpu::Buffer,
+    dummy: &'a wgpu::Buffer,
     params: Vec<wgpu::Buffer>,
 }
 
 impl Builder<'_> {
     fn push<T: Pod>(&mut self, kind: StepKind, params: T, weight: &wgpu::Buffer) -> Step {
+        self.push2(kind, params, weight, self.dummy)
+    }
+
+    fn push2<T: Pod>(
+        &mut self,
+        kind: StepKind,
+        params: T,
+        weight: &wgpu::Buffer,
+        weight2: &wgpu::Buffer,
+    ) -> Step {
         let pbuf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -294,6 +305,10 @@ impl Builder<'_> {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: self.kv.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: weight2.as_entire_binding(),
                 },
             ],
         });
@@ -431,7 +446,17 @@ fn load_optional_aux(
 
 impl GpuShared {
     /// Create the shared GPU context, upload all weights once, and compile pipelines.
-    fn new(gguf: &GgufFile, cfg: ModelConfig, capacity: usize) -> Result<Self, String> {
+    fn new(
+        gguf: &GgufFile,
+        cfg: ModelConfig,
+        capacity: usize,
+        weight_format: GpuWeightFormat,
+        gpu_layers: usize,
+    ) -> Result<Self, String> {
+        let weight_f16 = weight_format == GpuWeightFormat::F16;
+        let total_layers = cfg.n_layer;
+        let num_layers = gpu_layers.max(1).min(total_layers);
+        let first_layer = total_layers - num_layers;
         if cfg.is_moe() {
             return Err("MoE architectures are not supported by the GPU backend yet".to_string());
         }
@@ -522,6 +547,16 @@ impl GpuShared {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -534,7 +569,11 @@ impl GpuShared {
                 &device,
                 &layout,
                 "loki-matvec",
-                include_str!("shaders/matvec.wgsl"),
+                if weight_f16 {
+                    include_str!("shaders/matvec_f16.wgsl")
+                } else {
+                    include_str!("shaders/matvec.wgsl")
+                },
             ),
             rmsnorm: make_pipeline(
                 &device,
@@ -554,35 +593,37 @@ impl GpuShared {
                 "loki-kv",
                 include_str!("shaders/kv_store.wgsl"),
             ),
-            attn_scores: make_pipeline(
+            attn: make_pipeline(
                 &device,
                 &layout,
-                "loki-attn-scores",
-                include_str!("shaders/attn_scores.wgsl"),
+                "loki-attn-fused",
+                include_str!("shaders/attn_fused.wgsl"),
             ),
-            attn_out: make_pipeline(
+            gate_up: make_pipeline(
                 &device,
                 &layout,
-                "loki-attn-out",
-                include_str!("shaders/attn_out.wgsl"),
+                "loki-gate-up-silu",
+                if weight_f16 {
+                    include_str!("shaders/gate_up_silu_f16.wgsl")
+                } else {
+                    include_str!("shaders/gate_up_silu.wgsl")
+                },
             ),
-            silu: make_pipeline(
+            residual_rmsnorm: make_pipeline(
                 &device,
                 &layout,
-                "loki-silu-mul",
-                include_str!("shaders/silu_mul.wgsl"),
-            ),
-            residual: make_pipeline(
-                &device,
-                &layout,
-                "loki-residual",
-                include_str!("shaders/residual_add.wgsl"),
+                "loki-residual-rmsnorm",
+                include_str!("shaders/residual_rmsnorm.wgsl"),
             ),
             embed: make_pipeline(
                 &device,
                 &layout,
                 "loki-embed",
-                include_str!("shaders/embed.wgsl"),
+                if weight_f16 {
+                    include_str!("shaders/embed_f16.wgsl")
+                } else {
+                    include_str!("shaders/embed.wgsl")
+                },
             ),
         };
 
@@ -596,10 +637,10 @@ impl GpuShared {
         let vocab = cfg.n_vocab;
         let n_head = cfg.n_head;
 
-        // --- 1-D helper vectors in `aux` ---
+        // --- 1-D helper vectors in `aux` (only for layers resident on the GPU) ---
         let mut aux: Vec<f32> = Vec::new();
-        let mut layer_aux: Vec<LayerAux> = Vec::with_capacity(n_layer);
-        for l in 0..n_layer {
+        let mut layer_aux: Vec<LayerAux> = Vec::with_capacity(num_layers);
+        for l in first_layer..n_layer {
             let p = |s: &str| format!("blk.{l}.{s}");
             let flags = layer_flags(gguf, l, &cfg);
             let attn_norm = push_aux(
@@ -648,13 +689,16 @@ impl GpuShared {
         let (rope_freqs, rope_attn_factor) = build_rope_freqs(&cfg);
         let rope_freq_off = push_aux(&mut aux, &rope_freqs);
 
-        // --- Weight matrices: dequantize once to f32 and upload ---
-        let mut weight_names: Vec<String> = vec!["token_embd.weight".to_string()];
+        // --- Weight matrices: only the GPU-resident layers + output head ---
         let has_output = gguf.tensor("output.weight").is_some();
+        let mut weight_names: Vec<String> = Vec::new();
+        if first_layer == 0 || !has_output {
+            weight_names.push("token_embd.weight".to_string());
+        }
         if has_output {
             weight_names.push("output.weight".to_string());
         }
-        for l in 0..n_layer {
+        for l in first_layer..n_layer {
             for suffix in [
                 "attn_q.weight",
                 "attn_k.weight",
@@ -673,30 +717,65 @@ impl GpuShared {
             let values = gguf
                 .tensor_f32(name)
                 .map_err(|e| format!("failed to dequantize '{name}' for GPU upload: {e}"))?;
-            let bytes = (values.len() as u64)
-                .checked_mul(4)
-                .ok_or_else(|| format!("tensor '{name}' size overflow"))?;
-            if bytes > max_buffer || bytes > max_binding {
-                return Err(format!(
-                    "tensor '{name}' needs {} MiB, above the GPU storage-buffer limit ({} MiB binding / {} MiB buffer)",
-                    bytes / (1024 * 1024),
-                    max_binding / (1024 * 1024),
-                    max_buffer / (1024 * 1024)
-                ));
-            }
-            let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(name),
-                contents: bytemuck::cast_slice(&values),
-                usage: wgpu::BufferUsages::STORAGE,
-            });
+            let (buf, bytes) = if weight_f16 {
+                let info = gguf
+                    .tensor(name)
+                    .ok_or_else(|| format!("tensor '{name}' missing"))?;
+                if info.dims[0] % 2 != 0 || values.len() % 2 != 0 {
+                    return Err(format!(
+                        "GPU f16 weights require even matrix widths, but '{name}' has {} columns; use --gpu-weights f32",
+                        info.dims[0]
+                    ));
+                }
+                let mut words: Vec<u32> = Vec::with_capacity(values.len() / 2);
+                for pair in values.chunks_exact(2) {
+                    let lo = half::f16::from_f32(pair[0]).to_bits() as u32;
+                    let hi = half::f16::from_f32(pair[1]).to_bits() as u32;
+                    words.push(lo | (hi << 16));
+                }
+                let bytes = (words.len() as u64) * 4;
+                if bytes > max_buffer || bytes > max_binding {
+                    return Err(format!(
+                        "tensor '{name}' needs {} MiB, above the GPU storage-buffer limit ({} MiB binding / {} MiB buffer)",
+                        bytes / (1024 * 1024),
+                        max_binding / (1024 * 1024),
+                        max_buffer / (1024 * 1024)
+                    ));
+                }
+                let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(name),
+                    contents: bytemuck::cast_slice(&words),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+                (buf, bytes)
+            } else {
+                let bytes = (values.len() as u64)
+                    .checked_mul(4)
+                    .ok_or_else(|| format!("tensor '{name}' size overflow"))?;
+                if bytes > max_buffer || bytes > max_binding {
+                    return Err(format!(
+                        "tensor '{name}' needs {} MiB, above the GPU storage-buffer limit ({} MiB binding / {} MiB buffer)",
+                        bytes / (1024 * 1024),
+                        max_binding / (1024 * 1024),
+                        max_buffer / (1024 * 1024)
+                    ));
+                }
+                let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(name),
+                    contents: bytemuck::cast_slice(&values),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+                (buf, bytes)
+            };
+            let _ = bytes;
             weight_index.insert(name.clone(), weight_buffers.len());
             weight_buffers.push(buf);
         }
-        let embed_idx = weight_index["token_embd.weight"];
+        let embed_idx = weight_index.get("token_embd.weight").copied().unwrap_or(0);
         let output_idx = if has_output {
             weight_index["output.weight"]
         } else {
-            embed_idx
+            weight_index["token_embd.weight"]
         };
 
         // --- Activation scratch layout ---
@@ -722,8 +801,6 @@ impl GpuShared {
             v: alloc(v_dim)?,
             attn: alloc(o_dim)?,
             attn_out: alloc(e)?,
-            ffn_gate: alloc(ff)?,
-            ffn_up: alloc(ff)?,
             ffn_act: alloc(ff)?,
             ffn_out: alloc(e)?,
             logits: alloc(vocab)?,
@@ -755,7 +832,7 @@ impl GpuShared {
         let v_layer = capacity
             .checked_mul(v_dim)
             .ok_or_else(|| "KV cache size overflow".to_string())?;
-        let kv_floats = n_layer
+        let kv_floats = num_layers
             .checked_mul(k_layer + v_layer)
             .ok_or_else(|| "KV cache size overflow".to_string())?;
         // KV values are stored as packed f16 pairs (2 bytes per value).
@@ -807,6 +884,9 @@ impl GpuShared {
                 }
                 staging_size
             },
+            weight_f16,
+            first_layer,
+            num_layers,
         })
     }
 
@@ -822,7 +902,6 @@ impl GpuShared {
         let v_dim = cfg.n_head_kv * cfg.value_len;
         let o_dim = cfg.o_dim();
         let ff = cfg.n_ff;
-        let n_layer = cfg.n_layer;
         let vocab = cfg.n_vocab;
         let n_head = cfg.n_head;
         let n_head_kv = cfg.n_head_kv;
@@ -835,6 +914,8 @@ impl GpuShared {
         let weight_buffers = &self.weights;
         let weight_index = &self.weight_index;
         let layer_aux = &self.layer_aux;
+        let first_layer = self.first_layer;
+        let num_layers = self.num_layers;
         let embed_idx = self.embed_idx;
         let output_idx = self.output_idx;
         let output_norm = self.output_norm;
@@ -875,104 +956,107 @@ impl GpuShared {
             aux,
             state: &state_buf,
             kv: &kv,
+            dummy: dummy_weight,
             params: Vec::new(),
         };
-        let embed_step = builder.push(
-            StepKind::Embed {
-                gx: div_ceil(e, WG),
-            },
-            EmbedParams {
-                n_embd: e as u32,
-                out_off: act_layout.x,
-                _p0: 0,
-                _p1: 0,
-                _p2: 0,
-                _p3: 0,
-                _p4: 0,
-                _p5: 0,
-            },
-            &weight_buffers[embed_idx],
-        );
+        let embed_step = if first_layer == 0 {
+            Some(builder.push(
+                StepKind::Embed {
+                    gx: div_ceil(if self.weight_f16 { e / 2 } else { e }, WG),
+                },
+                EmbedParams {
+                    n_embd: e as u32,
+                    out_off: act_layout.x,
+                    _p0: 0,
+                    _p1: 0,
+                    _p2: 0,
+                    _p3: 0,
+                    _p4: 0,
+                    _p5: 0,
+                },
+                &weight_buffers[embed_idx],
+            ))
+        } else {
+            None
+        };
 
         let kv_dim_u = kv_dim as u32;
         let v_dim_u = v_dim as u32;
         let scores_stride = capacity as u32;
         let attn_scale = 1.0 / (cfg.key_len as f32).sqrt();
-        let mut layer_steps: Vec<Vec<Step>> = Vec::with_capacity(n_layer);
 
-        for l in 0..n_layer {
+        // Initial attention RMSNorm (layer 0) before entering the layer loop.
+        let mut pre_steps = Vec::with_capacity(1);
+        pre_steps.push(builder.push(
+            StepKind::RmsNorm { gx: 1 },
+            NormParams {
+                n: e as u32,
+                in_off: act_layout.x,
+                out_off: act_layout.norm,
+                weight_off: layer_aux[0].attn_norm,
+                eps: cfg.rms_eps,
+                _p0: 0,
+                _p1: 0,
+                _p2: 0,
+            },
+            dummy_weight,
+        ));
+
+        let mut layer_steps: Vec<Vec<Step>> = Vec::with_capacity(num_layers);
+        for idx in 0..num_layers {
+            let l = first_layer + idx;
             let lp = |s: &str| format!("blk.{l}.{s}.weight");
-            let la = &layer_aux[l];
-            let mut steps: Vec<Step> = Vec::with_capacity(20);
+            let la = &layer_aux[idx];
+            let mut steps: Vec<Step> = Vec::with_capacity(12);
 
-            // Attention RMSNorm.
-            steps.push(builder.push(
-                StepKind::RmsNorm { gx: 1 },
-                NormParams {
-                    n: e as u32,
-                    in_off: act_layout.x,
-                    out_off: act_layout.norm,
-                    weight_off: la.attn_norm,
-                    eps: cfg.rms_eps,
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                },
-                dummy_weight,
+            macro_rules! matvec {
+                ($rows:expr, $cols:expr, $in_off:expr, $out_off:expr, $bias:expr, $name:expr) => {{
+                    let rows: usize = $rows;
+                    builder.push(
+                        StepKind::Matvec {
+                            gx: (rows as u32).min(65535),
+                            gy: div_ceil(rows, 65535),
+                        },
+                        MatvecParams {
+                            rows: rows as u32,
+                            cols: $cols as u32,
+                            in_off: $in_off,
+                            out_off: $out_off,
+                            bias_off: $bias,
+                            _p0: 0,
+                            _p1: 0,
+                            _p2: 0,
+                        },
+                        &weight_buffers[weight_index[&lp($name)]],
+                    )
+                }};
+            }
+
+            // Q, K, V projections from the already-normalized `norm` buffer.
+            steps.push(matvec!(
+                q_dim,
+                e,
+                act_layout.norm,
+                act_layout.q,
+                la.q_bias.unwrap_or(NO_BIAS),
+                "attn_q"
             ));
-            // Q, K, V projections.
-            steps.push(builder.push(
-                StepKind::Matvec {
-                    gx: div_ceil(q_dim, 1).min(65535),
-                    gy: div_ceil(q_dim, 65535),
-                },
-                MatvecParams {
-                    rows: q_dim as u32,
-                    cols: e as u32,
-                    in_off: act_layout.norm,
-                    out_off: act_layout.q,
-                    bias_off: la.q_bias.unwrap_or(NO_BIAS),
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                },
-                &weight_buffers[weight_index[&lp("attn_q")]],
+            steps.push(matvec!(
+                kv_dim,
+                e,
+                act_layout.norm,
+                act_layout.k,
+                la.k_bias.unwrap_or(NO_BIAS),
+                "attn_k"
             ));
-            steps.push(builder.push(
-                StepKind::Matvec {
-                    gx: div_ceil(kv_dim, 1).min(65535),
-                    gy: div_ceil(kv_dim, 65535),
-                },
-                MatvecParams {
-                    rows: kv_dim_u,
-                    cols: e as u32,
-                    in_off: act_layout.norm,
-                    out_off: act_layout.k,
-                    bias_off: la.k_bias.unwrap_or(NO_BIAS),
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                },
-                &weight_buffers[weight_index[&lp("attn_k")]],
+            steps.push(matvec!(
+                v_dim,
+                e,
+                act_layout.norm,
+                act_layout.v,
+                la.v_bias.unwrap_or(NO_BIAS),
+                "attn_v"
             ));
-            steps.push(builder.push(
-                StepKind::Matvec {
-                    gx: div_ceil(v_dim, 1).min(65535),
-                    gy: div_ceil(v_dim, 65535),
-                },
-                MatvecParams {
-                    rows: v_dim_u,
-                    cols: e as u32,
-                    in_off: act_layout.norm,
-                    out_off: act_layout.v,
-                    bias_off: la.v_bias.unwrap_or(NO_BIAS),
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                },
-                &weight_buffers[weight_index[&lp("attn_v")]],
-            ));
-            // Optional QK RMSNorm (per head).
             if let Some(weight_off) = la.q_norm {
                 steps.push(builder.push(
                     StepKind::RmsNorm { gx: n_head as u32 },
@@ -1007,7 +1091,6 @@ impl GpuShared {
                     dummy_weight,
                 ));
             }
-            // RoPE for Q and K.
             let rope_threads = (n_head + n_head_kv) * (cfg.rope_dim / 2);
             steps.push(builder.push(
                 StepKind::Rope {
@@ -1025,9 +1108,8 @@ impl GpuShared {
                 },
                 dummy_weight,
             ));
-            // Store K/V into the layer's KV slice (u32 offsets of packed f16 pairs).
-            let k_base = (l * k_layer / 2) as u32;
-            let v_base = ((n_layer * k_layer + l * v_layer) / 2) as u32;
+            let k_base = (idx * k_layer / 2) as u32;
+            let v_base = ((num_layers * k_layer + idx * v_layer) / 2) as u32;
             steps.push(builder.push(
                 StepKind::Kv {
                     gx: div_ceil(kv_dim.max(v_dim) / 2, WG),
@@ -1044,16 +1126,20 @@ impl GpuShared {
                 },
                 dummy_weight,
             ));
-            // Attention: scores/softmax then weighted V.
+            // Fused attention: scores + softmax + weighted V in one dispatch per head.
             steps.push(builder.push(
-                StepKind::AttnScores { gx: n_head as u32 },
-                AttnScoresParams {
+                StepKind::Attn { gx: n_head as u32 },
+                AttnParams {
                     q_off: act_layout.q,
                     scores_off: act_layout.scores,
-                    head_dim: cfg.key_len as u32,
+                    out_off: act_layout.attn,
+                    key_dim: cfg.key_len as u32,
+                    value_dim: cfg.value_len as u32,
                     group_size: cfg.gqa_group() as u32,
                     k_base,
                     k_dim: kv_dim_u / 2,
+                    v_base,
+                    v_dim: v_dim_u / 2,
                     score_stride: scores_stride,
                     scale: attn_scale,
                     _p0: 0,
@@ -1063,178 +1149,85 @@ impl GpuShared {
                 },
                 dummy_weight,
             ));
-            steps.push(builder.push(
-                StepKind::AttnOut { gx: n_head as u32 },
-                AttnOutParams {
-                    scores_off: act_layout.scores,
-                    out_off: act_layout.attn,
-                    head_dim: cfg.value_len as u32,
-                    group_size: cfg.gqa_group() as u32,
-                    v_base,
-                    v_dim: v_dim_u / 2,
-                    score_stride: scores_stride,
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                    _p3: 0,
-                    _p4: 0,
-                },
-                dummy_weight,
+            // Output projection.
+            steps.push(matvec!(
+                e,
+                o_dim,
+                act_layout.attn,
+                act_layout.attn_out,
+                la.o_bias.unwrap_or(NO_BIAS),
+                "attn_output"
             ));
-            // Output projection + residual.
+            // Residual add + next RMSNorm (FFN norm) fused.
             steps.push(builder.push(
-                StepKind::Matvec {
-                    gx: div_ceil(e, 1).min(65535),
-                    gy: div_ceil(e, 65535),
-                },
-                MatvecParams {
-                    rows: e as u32,
-                    cols: o_dim as u32,
-                    in_off: act_layout.attn,
-                    out_off: act_layout.attn_out,
-                    bias_off: la.o_bias.unwrap_or(NO_BIAS),
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                },
-                &weight_buffers[weight_index[&lp("attn_output")]],
-            ));
-            steps.push(builder.push(
-                StepKind::ResAdd {
-                    gx: div_ceil(e, WG),
-                },
-                ElemParams {
+                StepKind::ResNorm { gx: 1 },
+                ResNormParams {
                     n: e as u32,
-                    a_off: act_layout.x,
-                    b_off: act_layout.attn_out,
-                    out_off: act_layout.x,
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                    _p3: 0,
-                },
-                dummy_weight,
-            ));
-            // FFN RMSNorm + SwiGLU.
-            steps.push(builder.push(
-                StepKind::RmsNorm { gx: 1 },
-                NormParams {
-                    n: e as u32,
-                    in_off: act_layout.x,
-                    out_off: act_layout.norm,
+                    x_off: act_layout.x,
+                    delta_off: act_layout.attn_out,
+                    norm_off: act_layout.norm,
                     weight_off: la.ffn_norm,
                     eps: cfg.rms_eps,
                     _p0: 0,
                     _p1: 0,
-                    _p2: 0,
                 },
                 dummy_weight,
             ));
-            steps.push(builder.push(
-                StepKind::Matvec {
-                    gx: div_ceil(ff, 1).min(65535),
+            // Fused gate + up projections and SwiGLU activation.
+            steps.push(builder.push2(
+                StepKind::GateUp {
+                    gx: (ff as u32).min(65535),
                     gy: div_ceil(ff, 65535),
                 },
-                MatvecParams {
+                GateUpParams {
                     rows: ff as u32,
                     cols: e as u32,
                     in_off: act_layout.norm,
-                    out_off: act_layout.ffn_gate,
-                    bias_off: NO_BIAS,
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                },
-                &weight_buffers[weight_index[&lp("ffn_gate")]],
-            ));
-            steps.push(builder.push(
-                StepKind::Matvec {
-                    gx: div_ceil(ff, 1).min(65535),
-                    gy: div_ceil(ff, 65535),
-                },
-                MatvecParams {
-                    rows: ff as u32,
-                    cols: e as u32,
-                    in_off: act_layout.norm,
-                    out_off: act_layout.ffn_up,
-                    bias_off: NO_BIAS,
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                },
-                &weight_buffers[weight_index[&lp("ffn_up")]],
-            ));
-            steps.push(builder.push(
-                StepKind::Silu {
-                    gx: div_ceil(ff, WG),
-                },
-                ElemParams {
-                    n: ff as u32,
-                    a_off: act_layout.ffn_gate,
-                    b_off: act_layout.ffn_up,
                     out_off: act_layout.ffn_act,
                     _p0: 0,
                     _p1: 0,
                     _p2: 0,
                     _p3: 0,
                 },
-                dummy_weight,
+                &weight_buffers[weight_index[&lp("ffn_gate")]],
+                &weight_buffers[weight_index[&lp("ffn_up")]],
             ));
-            steps.push(builder.push(
-                StepKind::Matvec {
-                    gx: div_ceil(e, 1).min(65535),
-                    gy: div_ceil(e, 65535),
-                },
-                MatvecParams {
-                    rows: e as u32,
-                    cols: ff as u32,
-                    in_off: act_layout.ffn_act,
-                    out_off: act_layout.ffn_out,
-                    bias_off: NO_BIAS,
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                },
-                &weight_buffers[weight_index[&lp("ffn_down")]],
+            steps.push(matvec!(
+                e,
+                ff,
+                act_layout.ffn_act,
+                act_layout.ffn_out,
+                NO_BIAS,
+                "ffn_down"
             ));
+            let next_norm = if idx + 1 < num_layers {
+                layer_aux[idx + 1].attn_norm
+            } else {
+                output_norm
+            };
+            // Residual add + next layer attention norm (or final output norm).
             steps.push(builder.push(
-                StepKind::ResAdd {
-                    gx: div_ceil(e, WG),
-                },
-                ElemParams {
+                StepKind::ResNorm { gx: 1 },
+                ResNormParams {
                     n: e as u32,
-                    a_off: act_layout.x,
-                    b_off: act_layout.ffn_out,
-                    out_off: act_layout.x,
+                    x_off: act_layout.x,
+                    delta_off: act_layout.ffn_out,
+                    norm_off: act_layout.norm,
+                    weight_off: next_norm,
+                    eps: cfg.rms_eps,
                     _p0: 0,
                     _p1: 0,
-                    _p2: 0,
-                    _p3: 0,
                 },
                 dummy_weight,
             ));
             layer_steps.push(steps);
         }
 
-        // Output norm + logits projection.
-        let mut out_steps = Vec::with_capacity(2);
-        out_steps.push(builder.push(
-            StepKind::RmsNorm { gx: 1 },
-            NormParams {
-                n: e as u32,
-                in_off: act_layout.x,
-                out_off: act_layout.norm,
-                weight_off: output_norm,
-                eps: cfg.rms_eps,
-                _p0: 0,
-                _p1: 0,
-                _p2: 0,
-            },
-            dummy_weight,
-        ));
+        // Vocabulary projection from the final `norm` produced by the last layer.
+        let mut out_steps = Vec::with_capacity(1);
         out_steps.push(builder.push(
             StepKind::Matvec {
-                gx: div_ceil(vocab, 1).min(65535),
+                gx: (vocab as u32).min(65535),
                 gy: div_ceil(vocab, 65535),
             },
             MatvecParams {
@@ -1260,6 +1253,7 @@ impl GpuShared {
             staging,
             _params: params_keepalive,
             embed_step,
+            pre_steps,
             layer_steps,
             out_steps,
             logits_cpu: Vec::new(),
@@ -1294,6 +1288,18 @@ impl GpuRunner {
         self.pos
     }
 
+    /// Index of the first transformer layer resident on the GPU. Layers
+    /// `0..first_layer()` run on the CPU in hybrid mode; in full-GPU mode this
+    /// is `0`.
+    pub fn first_layer(&self) -> usize {
+        self.shared.first_layer
+    }
+
+    /// Number of transformer layers resident on the GPU.
+    pub fn num_layers(&self) -> usize {
+        self.shared.num_layers
+    }
+
     pub fn kv_bytes(&self) -> usize {
         self.kv_floats * 2
     }
@@ -1305,10 +1311,9 @@ impl GpuRunner {
             StepKind::Embed { gx } => (&pipelines.embed, gx, 1),
             StepKind::Rope { gx } => (&pipelines.rope, gx, 1),
             StepKind::Kv { gx } => (&pipelines.kv, gx, 1),
-            StepKind::AttnScores { gx } => (&pipelines.attn_scores, gx, 1),
-            StepKind::AttnOut { gx } => (&pipelines.attn_out, gx, 1),
-            StepKind::Silu { gx } => (&pipelines.silu, gx, 1),
-            StepKind::ResAdd { gx } => (&pipelines.residual, gx, 1),
+            StepKind::Attn { gx } => (&pipelines.attn, gx, 1),
+            StepKind::GateUp { gx, gy } => (&pipelines.gate_up, gx, gy),
+            StepKind::ResNorm { gx } => (&pipelines.residual_rmsnorm, gx, 1),
         };
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: None,
@@ -1354,11 +1359,7 @@ impl GpuRunner {
         Ok(())
     }
 
-    fn forward(&mut self, token: u32, pos: usize, need_logits: bool) -> Result<(), EngineError> {
-        let cfg = &self.shared.cfg;
-        if token as usize >= cfg.n_vocab {
-            return Err(EngineError::InvalidToken(token));
-        }
+    fn validate_pos(&self, pos: usize) -> Result<(), EngineError> {
         if pos != self.pos {
             return Err(EngineError::Inference(format!(
                 "KV cache position mismatch: expected {}, got {pos}",
@@ -1371,6 +1372,34 @@ impl GpuRunner {
                 capacity: self.shared.capacity,
             });
         }
+        Ok(())
+    }
+
+    fn encode_layers(&self, encoder: &mut wgpu::CommandEncoder, need_logits: bool) {
+        for step in &self.pre_steps {
+            Self::encode_step(encoder, &self.shared.pipelines, step);
+        }
+        for steps in &self.layer_steps {
+            for step in steps {
+                Self::encode_step(encoder, &self.shared.pipelines, step);
+            }
+        }
+        if need_logits {
+            for step in &self.out_steps {
+                Self::encode_step(encoder, &self.shared.pipelines, step);
+            }
+            let bytes = (self.shared.cfg.n_vocab * 4) as u64;
+            encoder.copy_buffer_to_buffer(
+                &self.act,
+                self.shared.act_layout.logits as u64 * 4,
+                &self.staging,
+                0,
+                bytes,
+            );
+        }
+    }
+
+    fn write_state(&self, pos: usize, token: u32) {
         let state = ForwardState {
             pos: pos as u32,
             token,
@@ -1380,31 +1409,30 @@ impl GpuRunner {
         self.shared
             .queue
             .write_buffer(&self.state_buf, 0, bytemuck::bytes_of(&state));
+    }
+
+    fn forward(&mut self, token: u32, pos: usize, need_logits: bool) -> Result<(), EngineError> {
+        let cfg = &self.shared.cfg;
+        if token as usize >= cfg.n_vocab {
+            return Err(EngineError::InvalidToken(token));
+        }
+        self.validate_pos(pos)?;
+        if self.embed_step.is_none() {
+            return Err(EngineError::Inference(
+                "GPU runner has no embedding step; use forward_from_hidden".to_string(),
+            ));
+        }
+        self.write_state(pos, token);
         let mut encoder =
             self.shared
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("loki-forward"),
                 });
-        Self::encode_step(&mut encoder, &self.shared.pipelines, &self.embed_step);
-        for steps in &self.layer_steps {
-            for step in steps {
-                Self::encode_step(&mut encoder, &self.shared.pipelines, step);
-            }
+        if let Some(embed) = &self.embed_step {
+            Self::encode_step(&mut encoder, &self.shared.pipelines, embed);
         }
-        if need_logits {
-            for step in &self.out_steps {
-                Self::encode_step(&mut encoder, &self.shared.pipelines, step);
-            }
-            let bytes = (cfg.n_vocab * 4) as u64;
-            encoder.copy_buffer_to_buffer(
-                &self.act,
-                self.shared.act_layout.logits as u64 * 4,
-                &self.staging,
-                0,
-                bytes,
-            );
-        }
+        self.encode_layers(&mut encoder, need_logits);
         self.shared.queue.submit(Some(encoder.finish()));
         self.pos = pos + 1;
         if need_logits {
@@ -1423,6 +1451,45 @@ impl GpuRunner {
     pub fn forward_token_no_logits(&mut self, token: u32, pos: usize) -> Result<(), EngineError> {
         self.forward(token, pos, false)
     }
+
+    /// Run GPU-resident layers from an externally computed hidden state (hybrid offload).
+    pub fn forward_from_hidden(
+        &mut self,
+        hidden: &[f32],
+        pos: usize,
+        need_logits: bool,
+    ) -> Result<Option<&[f32]>, EngineError> {
+        let cfg = &self.shared.cfg;
+        if hidden.len() != cfg.n_embd {
+            return Err(EngineError::Inference(format!(
+                "hidden state length {} does not match embedding width {}",
+                hidden.len(),
+                cfg.n_embd
+            )));
+        }
+        self.validate_pos(pos)?;
+        self.write_state(pos, 0);
+        self.shared.queue.write_buffer(
+            &self.act,
+            self.shared.act_layout.x as u64 * 4,
+            bytemuck::cast_slice(hidden),
+        );
+        let mut encoder =
+            self.shared
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("loki-forward-hybrid"),
+                });
+        self.encode_layers(&mut encoder, need_logits);
+        self.shared.queue.submit(Some(encoder.finish()));
+        self.pos = pos + 1;
+        if need_logits {
+            self.read_logits()?;
+            Ok(Some(&self.logits_cpu))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 /// Create one shared GPU context and `slots` independent sequences sharing the weights.
@@ -1431,8 +1498,33 @@ pub(crate) fn create_gpu_runners(
     cfg: &ModelConfig,
     capacity: usize,
     slots: usize,
+    weight_format: GpuWeightFormat,
 ) -> Result<(Vec<GpuRunner>, String), String> {
-    let shared = Arc::new(GpuShared::new(gguf, cfg.clone(), capacity)?);
+    create_gpu_runners_partial(gguf, cfg, capacity, slots, weight_format, cfg.n_layer)
+}
+
+/// Create shared partial GPU context: the last `gpu_layers` layers plus the output head.
+pub(crate) fn create_gpu_runners_partial(
+    gguf: &GgufFile,
+    cfg: &ModelConfig,
+    capacity: usize,
+    slots: usize,
+    weight_format: GpuWeightFormat,
+    gpu_layers: usize,
+) -> Result<(Vec<GpuRunner>, String), String> {
+    if gpu_layers == 0 || gpu_layers > cfg.n_layer {
+        return Err(format!(
+            "invalid partial GPU layer count {gpu_layers}: model has {} layers",
+            cfg.n_layer
+        ));
+    }
+    let shared = Arc::new(GpuShared::new(
+        gguf,
+        cfg.clone(),
+        capacity,
+        weight_format,
+        gpu_layers,
+    )?);
     let label = shared.adapter_label.clone();
     let count = slots.max(1);
     let mut runners = Vec::with_capacity(count);

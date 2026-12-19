@@ -51,6 +51,46 @@ impl std::str::FromStr for Device {
     }
 }
 
+/// Storage precision for weight matrices uploaded to the GPU backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GpuWeightFormat {
+    /// Packed f16 pairs in GPU memory (half the VRAM/bandwidth; f32 accumulation).
+    #[default]
+    F16,
+    /// Full f32 weights in GPU memory.
+    F32,
+}
+
+impl GpuWeightFormat {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            GpuWeightFormat::F16 => "f16",
+            GpuWeightFormat::F32 => "f32",
+        }
+    }
+}
+
+impl std::fmt::Display for GpuWeightFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for GpuWeightFormat {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "f16" | "fp16" | "half" => Ok(GpuWeightFormat::F16),
+            "f32" | "fp32" | "float" => Ok(GpuWeightFormat::F32),
+            other => Err(format!(
+                "invalid GPU weight format '{other}' (expected f16 or f32)"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RopeScaling {
     None,

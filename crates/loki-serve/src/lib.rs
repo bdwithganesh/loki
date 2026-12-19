@@ -86,11 +86,16 @@ pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
         config.context_size,
         config.device,
     );
+    let gpu_layers = match config.gpu_layers {
+        Some(n) => format!(", gpu layers {n}"),
+        None => String::new(),
+    };
     tracing::info!(
-        "loki serve listening on http://{local_addr} (loading {}, device {}, slots {})",
+        "loki serve listening on http://{local_addr} (loading {}, device {}, slots {}{})",
         config.model_path.display(),
         config.device,
-        config.max_concurrency.max(1)
+        config.max_concurrency.max(1),
+        gpu_layers
     );
     let app = router(state);
     let server = axum::serve(listener, app)
@@ -184,6 +189,8 @@ pub fn load_engine(
             device,
             max_slots: 1,
             prompt_cache: true,
+            gpu_weights: loki_engine::GpuWeightFormat::F16,
+            gpu_layers: None,
         },
     )
 }
@@ -206,6 +213,8 @@ mod tests {
             api_key: Some("secret".to_string()),
             max_concurrency: 1,
             device: loki_engine::Device::Auto,
+            gpu_weights: loki_engine::GpuWeightFormat::F16,
+            gpu_layers: None,
         })
     }
 

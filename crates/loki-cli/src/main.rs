@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use loki::engine::{
     ChatMessage, ChatOptions, Device, Engine, EngineOptions, GenerateRequest, GenerationOutput,
-    GenerationStats, SamplingParams, StreamEvent,
+    GenerationStats, GpuWeightFormat, SamplingParams, StreamEvent,
 };
 use loki::registry;
 use loki::serve::{self, ServerConfig};
@@ -32,6 +32,18 @@ struct Cli {
         default_value = "auto"
     )]
     device: CliDevice,
+    /// Precision for model weights stored on the GPU (f16 halves VRAM/bandwidth; f32 max precision).
+    #[arg(
+        long = "gpu-weights",
+        global = true,
+        env = "LOKI_GPU_WEIGHTS",
+        value_enum,
+        default_value = "f16"
+    )]
+    gpu_weights: CliGpuWeights,
+    /// Offload only the last N transformer layers (plus output head) to the GPU; 0 = CPU only, omit for all layers.
+    #[arg(long = "gpu-layers", global = true, env = "LOKI_GPU_LAYERS")]
+    gpu_layers: Option<usize>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -42,6 +54,22 @@ enum CliDevice {
     Auto,
     Cpu,
     Gpu,
+}
+
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
+enum CliGpuWeights {
+    #[default]
+    F16,
+    F32,
+}
+
+impl From<CliGpuWeights> for GpuWeightFormat {
+    fn from(value: CliGpuWeights) -> Self {
+        match value {
+            CliGpuWeights::F16 => GpuWeightFormat::F16,
+            CliGpuWeights::F32 => GpuWeightFormat::F32,
+        }
+    }
 }
 
 impl From<CliDevice> for Device {
@@ -320,7 +348,14 @@ fn resolve_model(arg: &str, models_dir: &Path) -> Result<PathBuf> {
     )
 }
 
-fn load_model(path: &Path, ctx: Option<usize>, device: Device, announce: bool) -> Result<Engine> {
+fn load_model(
+    path: &Path,
+    ctx: Option<usize>,
+    device: Device,
+    gpu_weights: GpuWeightFormat,
+    gpu_layers: Option<usize>,
+    announce: bool,
+) -> Result<Engine> {
     if announce {
         eprintln!("Loading {} ...", path.display());
     }
@@ -332,6 +367,8 @@ fn load_model(path: &Path, ctx: Option<usize>, device: Device, announce: bool) -
             device,
             max_slots: 1,
             prompt_cache: true,
+            gpu_weights,
+            gpu_layers,
         },
     )
     .with_context(|| format!("failed to load {}", path.display()))?;
@@ -412,9 +449,15 @@ fn generate_streaming(engine: &Engine, req: &GenerateRequest) -> Result<Generati
     Ok(output)
 }
 
-fn cmd_run(args: RunArgs, models_dir: &Path, device: Device) -> Result<()> {
+fn cmd_run(
+    args: RunArgs,
+    models_dir: &Path,
+    device: Device,
+    gpu_weights: GpuWeightFormat,
+    gpu_layers: Option<usize>,
+) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
-    let engine = load_model(&path, args.ctx_size, device, true)?;
+    let engine = load_model(&path, args.ctx_size, device, gpu_weights, gpu_layers, true)?;
     let params = args.sampling.to_params()?;
 
     let template = match &args.chat_template {
@@ -469,7 +512,13 @@ fn cmd_run(args: RunArgs, models_dir: &Path, device: Device) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_serve(args: ServeArgs, models_dir: &Path, device: Device) -> Result<()> {
+async fn cmd_serve(
+    args: ServeArgs,
+    models_dir: &Path,
+    device: Device,
+    gpu_weights: GpuWeightFormat,
+    gpu_layers: Option<usize>,
+) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
     let config = ServerConfig {
         host: args.host,
@@ -480,6 +529,8 @@ async fn cmd_serve(args: ServeArgs, models_dir: &Path, device: Device) -> Result
         api_key: args.api_key,
         max_concurrency: args.max_concurrency.max(1),
         device,
+        gpu_weights,
+        gpu_layers,
     };
     serve::serve(config).await
 }
@@ -602,7 +653,14 @@ fn cmd_info(args: InfoArgs, models_dir: &Path) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
     // Load with a 1-token cache just to validate weights; report the default
     // capacity (min(context_length, 8192)) that `run`/`serve` use.
-    let engine = load_model(&path, Some(1), Device::Cpu, false)?;
+    let engine = load_model(
+        &path,
+        Some(1),
+        Device::Cpu,
+        GpuWeightFormat::F16,
+        Some(0),
+        false,
+    )?;
     let mut info = engine.info().clone();
     let capacity = info.context_length.min(8192);
     info.context_capacity = capacity;
@@ -617,7 +675,14 @@ fn cmd_info(args: InfoArgs, models_dir: &Path) -> Result<()> {
 
 fn cmd_tokenize(args: TokenizeArgs, models_dir: &Path) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
-    let engine = load_model(&path, Some(1), Device::Cpu, false)?;
+    let engine = load_model(
+        &path,
+        Some(1),
+        Device::Cpu,
+        GpuWeightFormat::F16,
+        Some(0),
+        false,
+    )?;
     let text = match args.text {
         Some(t) => t,
         None => {
@@ -644,9 +709,15 @@ fn cmd_tokenize(args: TokenizeArgs, models_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cmd_chat(args: ChatArgs, models_dir: &Path, device: Device) -> Result<()> {
+fn cmd_chat(
+    args: ChatArgs,
+    models_dir: &Path,
+    device: Device,
+    gpu_weights: GpuWeightFormat,
+    gpu_layers: Option<usize>,
+) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
-    let engine = load_model(&path, args.ctx_size, device, true)?;
+    let engine = load_model(&path, args.ctx_size, device, gpu_weights, gpu_layers, true)?;
     let params = args.sampling.to_params()?;
     let opts = ChatOptions {
         add_generation_prompt: true,
@@ -723,12 +794,18 @@ fn cmd_chat(args: ChatArgs, models_dir: &Path, device: Device) -> Result<()> {
     Ok(())
 }
 
-fn cmd_bench(args: BenchArgs, models_dir: &Path, device: Device) -> Result<()> {
+fn cmd_bench(
+    args: BenchArgs,
+    models_dir: &Path,
+    device: Device,
+    gpu_weights: GpuWeightFormat,
+    gpu_layers: Option<usize>,
+) -> Result<()> {
     if args.runs == 0 {
         bail!("--runs must be at least 1");
     }
     let path = resolve_model(&args.model, models_dir)?;
-    let engine = load_model(&path, args.ctx_size, device, true)?;
+    let engine = load_model(&path, args.ctx_size, device, gpu_weights, gpu_layers, true)?;
     let params = SamplingParams {
         max_tokens: args.max_tokens,
         temperature: 0.0,
@@ -806,15 +883,19 @@ async fn main() -> Result<()> {
 
     let models_dir = cli.models_dir.clone();
     let device: Device = cli.device.into();
+    let gpu_weights: GpuWeightFormat = cli.gpu_weights.into();
+    let gpu_layers = cli.gpu_layers;
     match cli.command {
-        Commands::Run(args) => cmd_run(args, &models_dir, device),
-        Commands::Serve(args) => cmd_serve(args, &models_dir, device).await,
+        Commands::Run(args) => cmd_run(args, &models_dir, device, gpu_weights, gpu_layers),
+        Commands::Serve(args) => {
+            cmd_serve(args, &models_dir, device, gpu_weights, gpu_layers).await
+        }
         Commands::Download(args) => cmd_download(args, &models_dir).await,
         Commands::Models(args) => cmd_models(args, &models_dir),
         Commands::Devices(args) => cmd_devices(args),
         Commands::Info(args) => cmd_info(args, &models_dir),
         Commands::Tokenize(args) => cmd_tokenize(args, &models_dir),
-        Commands::Chat(args) => cmd_chat(args, &models_dir, device),
-        Commands::Bench(args) => cmd_bench(args, &models_dir, device),
+        Commands::Chat(args) => cmd_chat(args, &models_dir, device, gpu_weights, gpu_layers),
+        Commands::Bench(args) => cmd_bench(args, &models_dir, device, gpu_weights, gpu_layers),
     }
 }

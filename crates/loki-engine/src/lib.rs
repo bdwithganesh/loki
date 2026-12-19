@@ -10,7 +10,7 @@ pub mod sampler;
 pub mod weights;
 
 pub use chat::{render_chat_template, ChatMessage, ChatOptions, ThinkChannel, ThinkParser};
-pub use config::{Device, ModelConfig, RopeScaling, SUPPORTED_ARCHITECTURES};
+pub use config::{Device, GpuWeightFormat, ModelConfig, RopeScaling, SUPPORTED_ARCHITECTURES};
 pub use forward::{KvCache, Runner};
 pub use generate::{
     Engine, EngineOptions, FinishReason, GenerateRequest, GenerationOutput, GenerationStats,

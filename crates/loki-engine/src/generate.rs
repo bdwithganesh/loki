@@ -11,7 +11,7 @@ use loki_tokenizer::{ModelKind, Tokenizer};
 use serde::{Deserialize, Serialize};
 
 use crate::chat::{render_chat_template, ChatMessage, ChatOptions, ThinkChannel, ThinkParser};
-use crate::config::{Device, ModelConfig};
+use crate::config::{Device, GpuWeightFormat, ModelConfig};
 use crate::forward::Runner;
 use crate::sampler::{sample_token, Rng, SamplingParams};
 use crate::EngineError;
@@ -29,6 +29,15 @@ pub struct EngineOptions {
     pub max_slots: usize,
     /// Reuse matching prompt prefixes from each slot's previous KV cache.
     pub prompt_cache: bool,
+    /// Weight precision stored on the GPU (`f16` default, or `f32`).
+    pub gpu_weights: GpuWeightFormat,
+    /// Number of transformer layers to offload to the GPU.
+    ///
+    /// `None` = all layers (full GPU offload); `Some(0)` = CPU only;
+    /// `Some(n)` with `0 < n < n_layer` = hybrid, last `n` layers plus the
+    /// output head on the GPU and the first `n_layer - n` layers on the CPU;
+    /// `Some(n)` with `n >= n_layer` = full GPU offload.
+    pub gpu_layers: Option<usize>,
 }
 
 impl Default for EngineOptions {
@@ -38,6 +47,8 @@ impl Default for EngineOptions {
             device: Device::Auto,
             max_slots: 1,
             prompt_cache: true,
+            gpu_weights: GpuWeightFormat::F16,
+            gpu_layers: None,
         }
     }
 }
@@ -50,11 +61,93 @@ pub struct SlotStatus {
     pub cached_tokens: usize,
 }
 
-/// CPU or GPU execution backend behind one engine slot.
+/// Hybrid CPU/GPU execution backend for partial layer offload.
+///
+/// The first `gpu.first_layer()` transformer layers run on the CPU (mmapped
+/// GGUF weights) and the remaining layers plus the output head run on the GPU.
+/// CPU and GPU each own a KV cache slice and advance in lockstep.
+#[cfg(feature = "gpu")]
+struct HybridRunner {
+    cpu: Runner,
+    gpu: crate::gpu::GpuRunner,
+    logits: Vec<f32>,
+}
+
+#[cfg(feature = "gpu")]
+impl HybridRunner {
+    fn new(cpu: Runner, gpu: crate::gpu::GpuRunner) -> Self {
+        Self {
+            cpu,
+            gpu,
+            logits: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.cpu.reset();
+        self.gpu.reset();
+    }
+
+    fn rewind(&mut self, pos: usize) {
+        self.cpu.rewind(pos);
+        self.gpu.rewind(pos);
+    }
+
+    fn position(&self) -> usize {
+        debug_assert_eq!(self.cpu.position(), self.gpu.position());
+        self.gpu.position()
+    }
+
+    fn kv_bytes(&self) -> usize {
+        self.cpu.kv_bytes() + self.gpu.kv_bytes()
+    }
+
+    fn forward_token(&mut self, token: u32, pos: usize) -> Result<&[f32], EngineError> {
+        let hidden = self
+            .cpu
+            .forward_prefix_hidden(token, pos, self.gpu.first_layer())?;
+        let result = match self.gpu.forward_from_hidden(&hidden, pos, true) {
+            Ok(Some(logits)) => {
+                self.logits.clear();
+                self.logits.extend_from_slice(logits);
+                Ok(())
+            }
+            Ok(None) => Err(EngineError::Inference(
+                "GPU backend did not return logits".to_string(),
+            )),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
+            // Keep CPU and GPU KV positions in sync after a GPU failure.
+            self.cpu.rewind(pos);
+            return Err(e);
+        }
+        Ok(&self.logits)
+    }
+
+    fn forward_token_no_logits(&mut self, token: u32, pos: usize) -> Result<(), EngineError> {
+        let hidden = self
+            .cpu
+            .forward_prefix_hidden(token, pos, self.gpu.first_layer())?;
+        let result = self
+            .gpu
+            .forward_from_hidden(&hidden, pos, false)
+            .map(|_| ());
+        if let Err(e) = result {
+            self.cpu.rewind(pos);
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+/// CPU, full-GPU or hybrid execution backend behind one engine slot.
 enum RunnerBackend {
     Cpu(Runner),
     #[cfg(feature = "gpu")]
     Gpu(crate::gpu::GpuRunner),
+    #[cfg(feature = "gpu")]
+    Hybrid(HybridRunner),
 }
 
 impl RunnerBackend {
@@ -63,6 +156,8 @@ impl RunnerBackend {
             RunnerBackend::Cpu(r) => r.reset(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.reset(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Hybrid(h) => h.reset(),
         }
     }
 
@@ -71,6 +166,8 @@ impl RunnerBackend {
             RunnerBackend::Cpu(r) => r.rewind(pos),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.rewind(pos),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Hybrid(h) => h.rewind(pos),
         }
     }
 
@@ -79,6 +176,8 @@ impl RunnerBackend {
             RunnerBackend::Cpu(r) => r.position(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.position(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Hybrid(h) => h.position(),
         }
     }
 
@@ -87,6 +186,8 @@ impl RunnerBackend {
             RunnerBackend::Cpu(r) => r.kv_bytes(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.kv_bytes(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Hybrid(h) => h.kv_bytes(),
         }
     }
 
@@ -95,6 +196,8 @@ impl RunnerBackend {
             RunnerBackend::Cpu(r) => r.forward_token(token, pos),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.forward_token(token, pos),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Hybrid(h) => h.forward_token(token, pos),
         }
     }
 
@@ -103,6 +206,8 @@ impl RunnerBackend {
             RunnerBackend::Cpu(r) => r.forward_token_no_logits(token, pos),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.forward_token_no_logits(token, pos),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Hybrid(h) => h.forward_token_no_logits(token, pos),
         }
     }
 }
@@ -310,17 +415,52 @@ fn cpu_backends(
 
 #[cfg(feature = "gpu")]
 fn load_gpu_backends(
-    gguf: &GgufFile,
+    gguf: &Arc<GgufFile>,
     config: &ModelConfig,
     capacity: usize,
     slots: usize,
     required: bool,
+    gpu_weights: GpuWeightFormat,
+    gpu_layers: Option<usize>,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
-    match crate::gpu::create_gpu_runners(gguf, config, capacity, slots) {
-        Ok((runners, label)) => Ok((
-            runners.into_iter().map(RunnerBackend::Gpu).collect(),
-            format!("gpu: {label}"),
-        )),
+    let total_layers = config.n_layer;
+    let count = gpu_layers.unwrap_or(total_layers).min(total_layers);
+    if count == 0 {
+        return cpu_backends(gguf, config, capacity, slots);
+    }
+    let result = if count >= total_layers {
+        crate::gpu::create_gpu_runners(gguf.as_ref(), config, capacity, slots, gpu_weights).map(
+            |(runners, label)| {
+                let backends: Vec<RunnerBackend> =
+                    runners.into_iter().map(RunnerBackend::Gpu).collect();
+                (backends, format!("gpu: {label}"))
+            },
+        )
+    } else {
+        crate::gpu::create_gpu_runners_partial(
+            gguf.as_ref(),
+            config,
+            capacity,
+            slots,
+            gpu_weights,
+            count,
+        )
+        .and_then(|(gpu_runners, label)| {
+            let cpu_layers = total_layers - count;
+            let mut backends = Vec::with_capacity(gpu_runners.len());
+            for gpu in gpu_runners {
+                let cpu = Runner::new(Arc::clone(gguf), config.clone(), capacity)
+                    .map_err(|e| e.to_string())?;
+                backends.push(RunnerBackend::Hybrid(HybridRunner::new(cpu, gpu)));
+            }
+            Ok((
+                backends,
+                format!("hybrid: {count} GPU layers (last) + {cpu_layers} CPU layers on {label}"),
+            ))
+        })
+    };
+    match result {
+        Ok(v) => Ok(v),
         Err(msg) if required => Err(EngineError::Inference(format!(
             "GPU backend requested but failed to initialize: {msg}"
         ))),
@@ -330,11 +470,13 @@ fn load_gpu_backends(
 
 #[cfg(not(feature = "gpu"))]
 fn load_gpu_backends(
-    _gguf: &GgufFile,
+    _gguf: &Arc<GgufFile>,
     _config: &ModelConfig,
     _capacity: usize,
     _slots: usize,
     required: bool,
+    _gpu_weights: GpuWeightFormat,
+    _gpu_layers: Option<usize>,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let msg =
         "GPU support is not compiled in (build loki-engine with the `gpu` feature)".to_string();
@@ -353,15 +495,32 @@ fn load_backends(
     capacity: usize,
     slots: usize,
     device: Device,
+    gpu_weights: GpuWeightFormat,
+    gpu_layers: Option<usize>,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let slots = slots.max(1);
+    if gpu_layers == Some(0) {
+        return cpu_backends(gguf, config, capacity, slots);
+    }
     match device {
         Device::Cpu => cpu_backends(gguf, config, capacity, slots),
-        Device::Gpu => load_gpu_backends(gguf, config, capacity, slots, true),
-        Device::Auto => match load_gpu_backends(gguf, config, capacity, slots, false) {
-            Ok(gpu) => Ok(gpu),
-            Err(_) => cpu_backends(gguf, config, capacity, slots),
-        },
+        Device::Gpu => {
+            load_gpu_backends(gguf, config, capacity, slots, true, gpu_weights, gpu_layers)
+        }
+        Device::Auto => {
+            match load_gpu_backends(
+                gguf,
+                config,
+                capacity,
+                slots,
+                false,
+                gpu_weights,
+                gpu_layers,
+            ) {
+                Ok(gpu) => Ok(gpu),
+                Err(_) => cpu_backends(gguf, config, capacity, slots),
+            }
+        }
     }
 }
 
@@ -470,8 +629,15 @@ impl Engine {
         let stats = collect_weight_stats(&gguf);
         let chat_template = extract_template(&gguf);
         let max_slots = options.max_slots.max(1);
-        let (runners, backend_label) =
-            load_backends(&gguf, &config, capacity, max_slots, options.device)?;
+        let (runners, backend_label) = load_backends(
+            &gguf,
+            &config,
+            capacity,
+            max_slots,
+            options.device,
+            options.gpu_weights,
+            options.gpu_layers,
+        )?;
         let slot_count = runners.len();
         let kv_cache_bytes = runners[0].kv_bytes();
 
