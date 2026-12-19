@@ -64,6 +64,27 @@ struct MatvecParams {
     _p2: u32,
 }
 
+/// Params for the fused Q/K/V projection (48 bytes / 12 words).
+///
+/// Row range `0..rows_q` maps to the Q weight/bias/output, `rows_q..rows_q+rows_k`
+/// to K, and the remainder to V. `cols` is the shared input width.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct QkvParams {
+    rows_q: u32,
+    rows_k: u32,
+    rows_v: u32,
+    cols: u32,
+    in_off: u32,
+    q_out: u32,
+    k_out: u32,
+    v_out: u32,
+    q_bias: u32,
+    k_bias: u32,
+    v_bias: u32,
+    _p0: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct NormParams {
@@ -77,17 +98,18 @@ struct NormParams {
     _p2: u32,
 }
 
+/// Params for the fused Q/K per-head RMSNorm (32 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct RopeParams {
+struct QkNormParams {
+    n: u32,
     q_off: u32,
     k_off: u32,
-    n_head: u32,
-    n_head_kv: u32,
-    head_dim: u32,
-    rope_dim: u32,
-    freq_off: u32,
-    attn_factor: f32,
+    q_weight_off: u32,
+    k_weight_off: u32,
+    q_heads: u32,
+    k_heads: u32,
+    eps: f32,
 }
 
 #[repr(C)]
@@ -123,6 +145,54 @@ struct KvI8Params {
     _p1: u32,
     _p2: u32,
     _p3: u32,
+}
+
+/// Params for the fused RoPE + f16 KV-store shader (64 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct RopeKvParams {
+    q_off: u32,
+    k_off: u32,
+    n_head: u32,
+    n_head_kv: u32,
+    head_dim: u32,
+    value_len: u32,
+    rope_dim: u32,
+    freq_off: u32,
+    attn_factor: f32,
+    v_in: u32,
+    k_base: u32,
+    v_base: u32,
+    k_pairs: u32,
+    v_pairs: u32,
+    _p0: u32,
+    _p1: u32,
+}
+
+/// Params for the fused RoPE + int8 KV-store shader (80 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct RopeKvI8Params {
+    q_off: u32,
+    k_off: u32,
+    n_head: u32,
+    n_head_kv: u32,
+    head_dim: u32,
+    value_len: u32,
+    rope_dim: u32,
+    freq_off: u32,
+    attn_factor: f32,
+    v_in: u32,
+    k_base: u32,
+    v_base: u32,
+    k_scale_base: u32,
+    v_scale_base: u32,
+    k_words: u32,
+    v_words: u32,
+    capacity: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
 }
 
 /// Params for the int8 decode attention shader (64 bytes).
@@ -292,10 +362,11 @@ struct CopyLastParams {
 #[derive(Clone, Copy)]
 enum StepKind {
     Matvec { gx: u32, gy: u32 },
+    Qkv { gx: u32, gy: u32 },
     RmsNorm { gx: u32 },
+    QkNorm { gx: u32 },
     Embed { gx: u32 },
-    Rope { gx: u32 },
-    Kv { gx: u32 },
+    RopeKv { gx: u32 },
     Attn { gx: u32 },
     GateUp { gx: u32, gy: u32 },
     ResNorm { gx: u32 },
@@ -308,9 +379,10 @@ struct Step {
 
 struct Pipelines {
     matvec: wgpu::ComputePipeline,
+    qkv: wgpu::ComputePipeline,
     rmsnorm: wgpu::ComputePipeline,
-    rope: wgpu::ComputePipeline,
-    kv: wgpu::ComputePipeline,
+    qk_norm: wgpu::ComputePipeline,
+    rope_kv: wgpu::ComputePipeline,
     attn: wgpu::ComputePipeline,
     gate_up: wgpu::ComputePipeline,
     residual_rmsnorm: wgpu::ComputePipeline,
@@ -484,6 +556,17 @@ impl Builder<'_> {
         weight: &wgpu::Buffer,
         weight2: &wgpu::Buffer,
     ) -> Step {
+        self.push3(kind, params, weight, weight2, self.dummy)
+    }
+
+    fn push3<T: Pod>(
+        &mut self,
+        kind: StepKind,
+        params: T,
+        weight: &wgpu::Buffer,
+        weight2: &wgpu::Buffer,
+        weight3: &wgpu::Buffer,
+    ) -> Step {
         let pbuf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -523,6 +606,10 @@ impl Builder<'_> {
                     binding: 6,
                     resource: weight2.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: weight3.as_entire_binding(),
+                },
             ],
         });
         self.params.push(pbuf);
@@ -532,6 +619,12 @@ impl Builder<'_> {
 
 fn div_ceil(n: usize, d: usize) -> u32 {
     n.div_ceil(d) as u32
+}
+
+/// Grid `(gx, gy)` for a row-parallel decode kernel using the
+/// `row = wg.x + wg.y * 65535` convention.
+fn row_grid(rows: usize) -> (u32, u32) {
+    (rows.min(65535) as u32, div_ceil(rows, 65535))
 }
 
 fn create_instance() -> wgpu::Instance {
@@ -1425,6 +1518,16 @@ impl GpuShared {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1443,25 +1546,35 @@ impl GpuShared {
                     GpuWeightFormat::F32 => include_str!("shaders/matvec.wgsl"),
                 },
             ),
+            qkv: make_pipeline(
+                &device,
+                &layout,
+                "loki-qkv-fused",
+                match weight_format {
+                    GpuWeightFormat::F16 => include_str!("shaders/qkv_fused_f16.wgsl"),
+                    GpuWeightFormat::Q8_0 => include_str!("shaders/qkv_fused_q8.wgsl"),
+                    GpuWeightFormat::F32 => include_str!("shaders/qkv_fused.wgsl"),
+                },
+            ),
             rmsnorm: make_pipeline(
                 &device,
                 &layout,
                 "loki-rmsnorm",
                 include_str!("shaders/rmsnorm.wgsl"),
             ),
-            rope: make_pipeline(
+            qk_norm: make_pipeline(
                 &device,
                 &layout,
-                "loki-rope",
-                include_str!("shaders/rope.wgsl"),
+                "loki-qk-norm",
+                include_str!("shaders/qk_norm.wgsl"),
             ),
-            kv: make_pipeline(
+            rope_kv: make_pipeline(
                 &device,
                 &layout,
-                "loki-kv",
+                "loki-rope-kv",
                 match kv_type {
-                    KvCacheType::F16 => include_str!("shaders/kv_store.wgsl"),
-                    KvCacheType::Int8 => include_str!("shaders/kv_store_i8.wgsl"),
+                    KvCacheType::F16 => include_str!("shaders/rope_kv_store.wgsl"),
+                    KvCacheType::Int8 => include_str!("shaders/rope_kv_store_i8.wgsl"),
                 },
             ),
             attn: make_pipeline(
@@ -2101,11 +2214,9 @@ impl GpuShared {
             macro_rules! matvec {
                 ($rows:expr, $cols:expr, $in_off:expr, $out_off:expr, $bias:expr, $name:expr) => {{
                     let rows: usize = $rows;
+                    let (gx, gy) = row_grid(rows);
                     builder.push(
-                        StepKind::Matvec {
-                            gx: (rows as u32).min(65535),
-                            gy: div_ceil(rows, 65535),
-                        },
+                        StepKind::Matvec { gx, gy },
                         MatvecParams {
                             rows: rows as u32,
                             cols: $cols as u32,
@@ -2121,91 +2232,109 @@ impl GpuShared {
                 }};
             }
 
-            // Q, K, V projections from the already-normalized `norm` buffer.
-            steps.push(matvec!(
-                q_dim,
-                e,
-                act_layout.norm,
-                act_layout.q,
-                la.q_bias.unwrap_or(NO_BIAS),
-                "attn_q"
-            ));
-            steps.push(matvec!(
-                kv_dim,
-                e,
-                act_layout.norm,
-                act_layout.k,
-                la.k_bias.unwrap_or(NO_BIAS),
-                "attn_k"
-            ));
-            steps.push(matvec!(
-                v_dim,
-                e,
-                act_layout.norm,
-                act_layout.v,
-                la.v_bias.unwrap_or(NO_BIAS),
-                "attn_v"
-            ));
-            if let Some(weight_off) = la.q_norm {
-                steps.push(builder.push(
-                    StepKind::RmsNorm { gx: n_head as u32 },
-                    NormParams {
-                        n: cfg.key_len as u32,
-                        in_off: act_layout.q,
-                        out_off: act_layout.q,
-                        weight_off,
-                        eps: cfg.rms_eps,
-                        _p0: 0,
-                        _p1: 0,
-                        _p2: 0,
-                    },
-                    dummy_weight,
-                ));
-            }
-            if let Some(weight_off) = la.k_norm {
-                steps.push(builder.push(
-                    StepKind::RmsNorm {
-                        gx: n_head_kv as u32,
-                    },
-                    NormParams {
-                        n: cfg.key_len as u32,
-                        in_off: act_layout.k,
-                        out_off: act_layout.k,
-                        weight_off,
-                        eps: cfg.rms_eps,
-                        _p0: 0,
-                        _p1: 0,
-                        _p2: 0,
-                    },
-                    dummy_weight,
-                ));
-            }
-            let rope_threads = (n_head + n_head_kv) * (cfg.rope_dim / 2);
-            steps.push(builder.push(
-                StepKind::Rope {
-                    gx: div_ceil(rope_threads, WG),
+            // Fused Q/K/V projections from the already-normalized `norm` buffer.
+            let qkv_rows = q_dim + kv_dim + v_dim;
+            let (qkv_gx, qkv_gy) = row_grid(qkv_rows);
+            steps.push(builder.push3(
+                StepKind::Qkv {
+                    gx: qkv_gx,
+                    gy: qkv_gy,
                 },
-                RopeParams {
-                    q_off: act_layout.q,
-                    k_off: act_layout.k,
-                    n_head: n_head as u32,
-                    n_head_kv: n_head_kv as u32,
-                    head_dim: cfg.key_len as u32,
-                    rope_dim: cfg.rope_dim as u32,
-                    freq_off: rope_freq_off,
-                    attn_factor: rope_attn_factor,
+                QkvParams {
+                    rows_q: q_dim as u32,
+                    rows_k: kv_dim as u32,
+                    rows_v: v_dim as u32,
+                    cols: e as u32,
+                    in_off: act_layout.norm,
+                    q_out: act_layout.q,
+                    k_out: act_layout.k,
+                    v_out: act_layout.v,
+                    q_bias: la.q_bias.unwrap_or(NO_BIAS),
+                    k_bias: la.k_bias.unwrap_or(NO_BIAS),
+                    v_bias: la.v_bias.unwrap_or(NO_BIAS),
+                    _p0: 0,
                 },
-                dummy_weight,
+                &weight_buffers[weight_index[&lp("attn_q")]],
+                &weight_buffers[weight_index[&lp("attn_k")]],
+                &weight_buffers[weight_index[&lp("attn_v")]],
             ));
+            match (la.q_norm, la.k_norm) {
+                (Some(q_weight_off), Some(k_weight_off)) => {
+                    // Qwen3-style QK-norm: one dispatch over Q and K heads.
+                    steps.push(builder.push(
+                        StepKind::QkNorm {
+                            gx: (n_head + n_head_kv) as u32,
+                        },
+                        QkNormParams {
+                            n: cfg.key_len as u32,
+                            q_off: act_layout.q,
+                            k_off: act_layout.k,
+                            q_weight_off,
+                            k_weight_off,
+                            q_heads: n_head as u32,
+                            k_heads: n_head_kv as u32,
+                            eps: cfg.rms_eps,
+                        },
+                        dummy_weight,
+                    ));
+                }
+                (q_norm, k_norm) => {
+                    // Partial QK-norm (only one of Q/K norm weights present):
+                    // keep the per-projection norm steps.
+                    if let Some(weight_off) = q_norm {
+                        steps.push(builder.push(
+                            StepKind::RmsNorm { gx: n_head as u32 },
+                            NormParams {
+                                n: cfg.key_len as u32,
+                                in_off: act_layout.q,
+                                out_off: act_layout.q,
+                                weight_off,
+                                eps: cfg.rms_eps,
+                                _p0: 0,
+                                _p1: 0,
+                                _p2: 0,
+                            },
+                            dummy_weight,
+                        ));
+                    }
+                    if let Some(weight_off) = k_norm {
+                        steps.push(builder.push(
+                            StepKind::RmsNorm {
+                                gx: n_head_kv as u32,
+                            },
+                            NormParams {
+                                n: cfg.key_len as u32,
+                                in_off: act_layout.k,
+                                out_off: act_layout.k,
+                                weight_off,
+                                eps: cfg.rms_eps,
+                                _p0: 0,
+                                _p1: 0,
+                                _p2: 0,
+                            },
+                            dummy_weight,
+                        ));
+                    }
+                }
+            }
             let k_base = self.k_data_base(idx);
             let v_base = self.v_data_base(idx);
+            // Fused RoPE + KV-cache store: one workgroup per head.
             if int8_kv {
                 steps.push(builder.push(
-                    StepKind::Kv {
-                        gx: (2 * n_head_kv) as u32,
+                    StepKind::RopeKv {
+                        gx: (n_head + n_head_kv) as u32,
                     },
-                    KvI8Params {
-                        k_in: act_layout.k,
+                    RopeKvI8Params {
+                        q_off: act_layout.q,
+                        k_off: act_layout.k,
+                        n_head: n_head as u32,
+                        n_head_kv: n_head_kv as u32,
+                        head_dim: cfg.key_len as u32,
+                        value_len: cfg.value_len as u32,
+                        rope_dim: cfg.rope_dim as u32,
+                        freq_off: rope_freq_off,
+                        attn_factor: rope_attn_factor,
                         v_in: act_layout.v,
                         k_base,
                         v_base,
@@ -2213,14 +2342,10 @@ impl GpuShared {
                         v_scale_base: self.v_scale_base(idx),
                         k_words: kv_dim_u / 4,
                         v_words: v_dim_u / 4,
-                        n_head_kv: n_head_kv as u32,
-                        key_dim: cfg.key_len as u32,
-                        value_dim: cfg.value_len as u32,
                         capacity: capacity as u32,
                         _p0: 0,
                         _p1: 0,
                         _p2: 0,
-                        _p3: 0,
                     },
                     dummy_weight,
                 ));
@@ -2249,16 +2374,24 @@ impl GpuShared {
                 ));
             } else {
                 steps.push(builder.push(
-                    StepKind::Kv {
-                        gx: div_ceil(kv_dim.max(v_dim) / 2, WG),
+                    StepKind::RopeKv {
+                        gx: (n_head + n_head_kv) as u32,
                     },
-                    KvParams {
-                        k_in: act_layout.k,
+                    RopeKvParams {
+                        q_off: act_layout.q,
+                        k_off: act_layout.k,
+                        n_head: n_head as u32,
+                        n_head_kv: n_head_kv as u32,
+                        head_dim: cfg.key_len as u32,
+                        value_len: cfg.value_len as u32,
+                        rope_dim: cfg.rope_dim as u32,
+                        freq_off: rope_freq_off,
+                        attn_factor: rope_attn_factor,
                         v_in: act_layout.v,
                         k_base,
                         v_base,
-                        k_dim: kv_dim_u / 2,
-                        v_dim: v_dim_u / 2,
+                        k_pairs: kv_dim_u / 2,
+                        v_pairs: v_dim_u / 2,
                         _p0: 0,
                         _p1: 0,
                     },
@@ -2364,10 +2497,11 @@ impl GpuShared {
 
         // Vocabulary projection from the final `norm` produced by the last layer.
         let mut out_steps = Vec::with_capacity(1);
+        let (out_gx, out_gy) = row_grid(vocab);
         out_steps.push(builder.push(
             StepKind::Matvec {
-                gx: (vocab as u32).min(65535),
-                gy: div_ceil(vocab, 65535),
+                gx: out_gx,
+                gy: out_gy,
             },
             MatvecParams {
                 rows: vocab as u32,
@@ -2460,10 +2594,11 @@ impl GpuRunner {
     fn encode_step(encoder: &mut wgpu::CommandEncoder, pipelines: &Pipelines, step: &Step) {
         let (pipeline, gx, gy) = match step.kind {
             StepKind::Matvec { gx, gy } => (&pipelines.matvec, gx, gy),
+            StepKind::Qkv { gx, gy } => (&pipelines.qkv, gx, gy),
             StepKind::RmsNorm { gx } => (&pipelines.rmsnorm, gx, 1),
+            StepKind::QkNorm { gx } => (&pipelines.qk_norm, gx, 1),
             StepKind::Embed { gx } => (&pipelines.embed, gx, 1),
-            StepKind::Rope { gx } => (&pipelines.rope, gx, 1),
-            StepKind::Kv { gx } => (&pipelines.kv, gx, 1),
+            StepKind::RopeKv { gx } => (&pipelines.rope_kv, gx, 1),
             StepKind::Attn { gx } => (&pipelines.attn, gx, 1),
             StepKind::GateUp { gx, gy } => (&pipelines.gate_up, gx, gy),
             StepKind::ResNorm { gx } => (&pipelines.residual_rmsnorm, gx, 1),
@@ -2884,6 +3019,42 @@ mod tests {
             }
         }
         out
+    }
+
+    #[test]
+    fn row_grid_maps_every_row_once() {
+        for &(rows, expected_gx, expected_gy) in &[
+            (1usize, 1u32, 1u32),
+            (256, 256, 1),
+            (65534, 65534, 1),
+            (65535, 65535, 1),
+            (65536, 65535, 2),
+            (151936, 65535, 3),
+        ] {
+            let (gx, gy) = row_grid(rows);
+            assert_eq!((gx, gy), (expected_gx, expected_gy), "rows={rows}");
+            let mut hit = vec![false; rows];
+            for y in 0..gy {
+                for x in 0..gx {
+                    let row = (x + y * 65535) as usize;
+                    if row < rows {
+                        assert!(!hit[row], "row {row} visited twice");
+                        hit[row] = true;
+                    }
+                }
+            }
+            assert!(hit.into_iter().all(|seen| seen), "rows={rows}");
+        }
+    }
+
+    #[test]
+    fn fused_step_params_match_wgsl_uniform_layouts() {
+        // Uniform buffers are sized to multiples of 16 bytes so host structs
+        // and WGSL structs have identical field offsets and binding size.
+        assert_eq!(std::mem::size_of::<QkvParams>(), 48);
+        assert_eq!(std::mem::size_of::<QkNormParams>(), 32);
+        assert_eq!(std::mem::size_of::<RopeKvParams>(), 64);
+        assert_eq!(std::mem::size_of::<RopeKvI8Params>(), 80);
     }
 
     #[test]
