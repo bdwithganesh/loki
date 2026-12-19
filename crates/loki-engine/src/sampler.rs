@@ -137,6 +137,41 @@ fn argmax(logits: &[f32]) -> u32 {
     best as u32
 }
 
+/// Validate a token-id logit bias map for an engine vocabulary.
+///
+/// Biases must be finite and in `[-100, 100]` (OpenAI's range); token ids must
+/// be inside the vocabulary. Returns `EngineError::InvalidToken` for an
+/// out-of-range id and `EngineError::InvalidSampling` for an invalid bias.
+pub fn validate_logit_bias(logit_bias: &[(u32, f32)], n_vocab: usize) -> Result<(), EngineError> {
+    for &(id, bias) in logit_bias {
+        if id as usize >= n_vocab {
+            return Err(EngineError::InvalidToken(id));
+        }
+        if !bias.is_finite() || !(-100.0..=100.0).contains(&bias) {
+            return Err(EngineError::InvalidSampling(
+                "logit_bias values must be finite and in [-100, 100]".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Add token-id biases to `logits` in place.
+///
+/// This is called on the raw logits before [`crate::grammar::JsonConstraint`]
+/// masking (mask-after-bias), so a positive bias can never resurrect a token
+/// disallowed by a JSON grammar; masking sets disallowed entries to `-inf`.
+pub fn apply_logit_bias(logits: &mut [f32], logit_bias: &[(u32, f32)]) -> Result<(), EngineError> {
+    if logit_bias.is_empty() {
+        return Ok(());
+    }
+    validate_logit_bias(logit_bias, logits.len())?;
+    for &(id, bias) in logit_bias {
+        logits[id as usize] += bias;
+    }
+    Ok(())
+}
+
 /// Whether `sample_token` takes its deterministic greedy branch for `params`
 /// (`temperature <= 0` or `top_k == 1`). Such requests do not consume RNG
 /// state and are eligible for speculative decoding.
@@ -156,6 +191,24 @@ fn sanitize_and_penalize(logits: &mut [f32], counts: &[u32], params: &SamplingPa
     }
 }
 
+/// Sanitize NaN logits and apply penalties in place, producing the *effective*
+/// logits used for both sampling and log-probability reporting (after logit
+/// bias and grammar masking have already been applied by the caller).
+pub fn prepare_logits(
+    logits: &mut [f32],
+    counts: &[u32],
+    params: &SamplingParams,
+) -> Result<(), EngineError> {
+    params.validate()?;
+    if logits.is_empty() {
+        return Err(EngineError::Inference(
+            "cannot sample from empty logits".into(),
+        ));
+    }
+    sanitize_and_penalize(logits, counts, params);
+    Ok(())
+}
+
 /// Deterministic greedy selection: the exact branch `sample_token` takes when
 /// `temperature <= 0` or `top_k == 1`. Mutates `logits` in place (NaN cleanup
 /// and penalties) and never touches the RNG, so it can be used to verify
@@ -165,13 +218,7 @@ pub fn greedy_token(
     counts: &[u32],
     params: &SamplingParams,
 ) -> Result<u32, EngineError> {
-    params.validate()?;
-    if logits.is_empty() {
-        return Err(EngineError::Inference(
-            "cannot sample from empty logits".into(),
-        ));
-    }
-    sanitize_and_penalize(logits, counts, params);
+    prepare_logits(logits, counts, params)?;
     let tok = argmax(logits);
     if logits[tok as usize] == f32::NEG_INFINITY {
         return Err(EngineError::Inference("all logits are -inf".into()));
@@ -179,10 +226,10 @@ pub fn greedy_token(
     Ok(tok)
 }
 
-/// Apply penalties and sample one token from `logits`.
-pub fn sample_token(
+/// Sample from logits already prepared by [`prepare_logits`] (NaNs cleaned
+/// and penalties applied). Does not mutate `logits`.
+pub fn sample_from_prepared_logits(
     logits: &mut [f32],
-    counts: &[u32],
     params: &SamplingParams,
     rng: &mut Rng,
 ) -> Result<u32, EngineError> {
@@ -192,7 +239,6 @@ pub fn sample_token(
             "cannot sample from empty logits".into(),
         ));
     }
-    sanitize_and_penalize(logits, counts, params);
 
     if is_deterministic_greedy(params) {
         let tok = argmax(logits);
@@ -278,6 +324,117 @@ pub fn sample_token(
     Ok(candidates[candidates.len() - 1].1)
 }
 
+/// Apply penalties and sample one token from `logits`.
+pub fn sample_token(
+    logits: &mut [f32],
+    counts: &[u32],
+    params: &SamplingParams,
+    rng: &mut Rng,
+) -> Result<u32, EngineError> {
+    prepare_logits(logits, counts, params)?;
+    sample_from_prepared_logits(logits, params, rng)
+}
+
+/// Per-token log-probability capture used by the engine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TokenLogprobData {
+    /// Log-softmax probability of the chosen token under the effective logits.
+    pub logprob: f32,
+    /// Up to the requested number of most likely tokens (chosen token
+    /// guaranteed when `top_n > 0`), sorted descending by logprob with ties
+    /// broken by ascending token id; entries are `(token_id, logprob)`.
+    pub top: Vec<(u32, f32)>,
+}
+
+/// Compute the log-softmax of `logits` and the top-`top_n` token logprobs.
+///
+/// `logits` must already be the effective logits (after logit bias, grammar
+/// masking and sampler penalties). Masked `-inf` entries contribute zero mass
+/// and are never returned in `top`. `top_n == 0` returns only the chosen
+/// token's logprob and an empty top list. When `top_n > 0` the chosen token is
+/// always included in `top` (if it ranks below `top_n`, it replaces the
+/// lowest-ranked returned entry) so the list has at most `top_n` entries.
+pub fn log_softmax_top(
+    logits: &[f32],
+    chosen: u32,
+    top_n: usize,
+) -> Result<TokenLogprobData, EngineError> {
+    if logits.is_empty() {
+        return Err(EngineError::Inference(
+            "cannot compute logprobs from empty logits".into(),
+        ));
+    }
+    let chosen_idx = chosen as usize;
+    if chosen_idx >= logits.len() {
+        return Err(EngineError::InvalidToken(chosen));
+    }
+    let mut max_logit = f32::NEG_INFINITY;
+    for &l in logits {
+        if l.is_finite() && l > max_logit {
+            max_logit = l;
+        }
+    }
+    if !max_logit.is_finite() {
+        return Err(EngineError::Inference(
+            "logprobs require at least one finite logit".into(),
+        ));
+    }
+    let chosen_logit = logits[chosen_idx];
+    if !chosen_logit.is_finite() {
+        return Err(EngineError::Inference(
+            "chosen token has a non-finite logit".into(),
+        ));
+    }
+    let n = top_n.min(logits.len());
+    // `top` holds (logit, token_id) sorted best-first: higher logit, then
+    // smaller id for deterministic tie ordering.
+    let mut top: Vec<(f32, u32)> = Vec::with_capacity(n);
+    let mut sum_exp = 0.0f64;
+    for (i, &l) in logits.iter().enumerate() {
+        if !l.is_finite() {
+            continue;
+        }
+        sum_exp += ((l - max_logit) as f64).exp();
+        if n == 0 {
+            continue;
+        }
+        let id = i as u32;
+        if top.len() == n {
+            let (worst_logit, worst_id) = *top.last().expect("non-empty top");
+            if l < worst_logit || (l == worst_logit && id >= worst_id) {
+                continue;
+            }
+        }
+        let pos = top.partition_point(|&(tl, tid)| tl > l || (tl == l && tid < id));
+        top.insert(pos, (l, id));
+        if top.len() > n {
+            top.pop();
+        }
+    }
+    if !(sum_exp > 0.0) || !sum_exp.is_finite() {
+        return Err(EngineError::Inference(
+            "logprobs normalization failed (non-finite sum)".into(),
+        ));
+    }
+    let ln_sum = sum_exp.ln();
+    let to_logprob = |l: f32| -> f32 { (((l - max_logit) as f64) - ln_sum) as f32 };
+    let chosen_logprob = to_logprob(chosen_logit);
+    if n > 0 && !top.iter().any(|&(_, id)| id == chosen) {
+        if top.len() == n {
+            top.pop();
+        }
+        let pos = top.partition_point(|&(tl, tid)| {
+            tl > chosen_logit || (tl == chosen_logit && tid < chosen)
+        });
+        top.insert(pos, (chosen_logit, chosen));
+    }
+    let top_out: Vec<(u32, f32)> = top.into_iter().map(|(l, id)| (id, to_logprob(l))).collect();
+    Ok(TokenLogprobData {
+        logprob: chosen_logprob,
+        top: top_out,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,5 +516,101 @@ mod tests {
         let s = sample_token(&mut a, &counts, &params, &mut rng).unwrap();
         let mut b = base.clone();
         assert_eq!(s, greedy_token(&mut b, &[], &params).unwrap());
+    }
+
+    #[test]
+    fn log_softmax_top_matches_manual_values_masks_and_ties() {
+        let logits = vec![1.0f32, 2.0, f32::NEG_INFINITY, 2.0, -1.0];
+        let d = log_softmax_top(&logits, 1, 3).unwrap();
+        // Ties at logit 2.0 (ids 1 and 3) are ordered by ascending token id,
+        // then id 0 (logit 1.0); the masked -inf entry is excluded.
+        assert_eq!(
+            d.top.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![1, 3, 0]
+        );
+        let sum = (1.0f64 - 2.0).exp() + 1.0 + 1.0 + (-1.0f64 - 2.0).exp();
+        let expected_chosen = -(sum.ln());
+        assert!((d.logprob as f64 - expected_chosen).abs() < 1e-6);
+        assert!(d.logprob <= 0.0);
+        assert!(d.top[0].1 >= d.top[1].1);
+        assert!(d.top[1].1 >= d.top[2].1);
+        assert!((d.top[0].1 - d.top[1].1).abs() < 1e-6);
+        assert!((d.top[0].1 as f64 + sum.ln()).abs() < 1e-6);
+
+        // Masked -inf logits contribute no probability mass.
+        let with_mask = log_softmax_top(&[1.0, 2.0, f32::NEG_INFINITY], 0, 2).unwrap();
+        let without_mask = log_softmax_top(&[1.0, 2.0], 0, 2).unwrap();
+        assert!((with_mask.logprob - without_mask.logprob).abs() < 1e-6);
+        assert_eq!(
+            with_mask.top.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![1, 0]
+        );
+    }
+
+    #[test]
+    fn log_softmax_top_includes_chosen_and_supports_zero_top() {
+        let logits = [5.0f32, 4.0, 3.0];
+        // Chosen token ranks below the requested top list: it replaces the
+        // lowest-ranked entry so the list stays sorted and includes chosen.
+        let d = log_softmax_top(&logits, 2, 2).unwrap();
+        assert_eq!(
+            d.top.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![0, 2]
+        );
+        assert!(d.top[0].1 >= d.top[1].1);
+        assert!((d.top[1].1 - d.logprob).abs() < 1e-6);
+
+        // top_n = 0 returns only the chosen logprob.
+        let d0 = log_softmax_top(&logits, 1, 0).unwrap();
+        assert!(d0.top.is_empty());
+        assert!(d0.logprob <= 0.0 && d0.logprob.is_finite());
+
+        // Ties prefer the lower id; choosing the higher id forces it in.
+        let tie = [2.0f32, 2.0];
+        let dt = log_softmax_top(&tie, 0, 1).unwrap();
+        assert_eq!(dt.top[0].0, 0);
+        let dt_chosen = log_softmax_top(&tie, 1, 1).unwrap();
+        assert_eq!(dt_chosen.top[0].0, 1);
+        assert!(dt_chosen.top[0].1 <= 0.0);
+
+        // Non-finite chosen / empty logits / out-of-range ids are errors.
+        assert!(log_softmax_top(&[f32::NEG_INFINITY, 1.0], 0, 2).is_err());
+        assert!(log_softmax_top(&[], 0, 2).is_err());
+        assert!(log_softmax_top(&[1.0], 3, 2).is_err());
+    }
+
+    #[test]
+    fn logit_bias_and_penalties_define_effective_logprobs() {
+        let mut logits = vec![1.0f32, 1.0, 1.0, f32::NEG_INFINITY];
+        apply_logit_bias(&mut logits, &[(2, 3.0)]).unwrap();
+        assert_eq!(logits[2], 4.0);
+        // A large positive bias must not resurrect a masked (-inf) token:
+        // -inf + 100 remains -inf.
+        apply_logit_bias(&mut logits, &[(3, 100.0)]).unwrap();
+        assert!(logits[3] == f32::NEG_INFINITY);
+        assert!(apply_logit_bias(&mut logits, &[(0, 100.1)]).is_err());
+        assert!(apply_logit_bias(&mut logits, &[(4, 1.0)]).is_err());
+
+        // Penalties apply on top of biases in prepare_logits.
+        let counts = vec![1u32, 0, 0, 0];
+        let mut params = SamplingParams::greedy(4);
+        params.frequency_penalty = 1.0;
+        prepare_logits(&mut logits, &counts, &params).unwrap();
+        assert!((logits[0] - 0.0).abs() < 1e-6);
+        assert_eq!(logits[2], 4.0);
+        let mut rng = Rng::new(7);
+        let chosen = sample_from_prepared_logits(&mut logits, &params, &mut rng).unwrap();
+        assert_eq!(chosen, 2);
+        let lp = log_softmax_top(&logits, chosen, 2).unwrap();
+        let sum = (-4.0f64).exp() + (-3.0f64).exp() + 1.0;
+        assert!((lp.logprob as f64 + sum.ln()).abs() < 1e-5);
+        assert!(lp.logprob <= 0.0);
+        assert_eq!(lp.top[0].0, 2);
+        assert_eq!(lp.top[1].0, 1);
+
+        assert!(validate_logit_bias(&[(5, 1.0)], 4).is_err());
+        assert!(validate_logit_bias(&[(0, -100.1)], 4).is_err());
+        assert!(validate_logit_bias(&[(0, f32::NAN)], 4).is_err());
+        assert!(validate_logit_bias(&[(0, 100.0), (3, -100.0)], 4).is_ok());
     }
 }

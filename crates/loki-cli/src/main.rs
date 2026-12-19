@@ -758,6 +758,7 @@ fn generate_streaming(engine: &Engine, req: &GenerateRequest) -> Result<Generati
                     wrote_content = true;
                 }
             }
+            StreamEvent::TokenLogprob(_) => {}
             StreamEvent::Done(_) => {}
         })
         .context("generation failed")?;
@@ -822,6 +823,8 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
         params,
         parse_reasoning: !args.raw,
         json_constraint: None,
+        logit_bias: Vec::new(),
+        logprobs: None,
     };
     let output = generate_streaming(&engine, &req)?;
     print_stats(&output.stats);
@@ -1086,6 +1089,8 @@ fn cmd_chat(args: ChatArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
             params: params.clone(),
             parse_reasoning: true,
             json_constraint: None,
+            logit_bias: Vec::new(),
+            logprobs: None,
         };
         eprint!("Assistant> ");
         let _ = io::stderr().flush();
@@ -1151,6 +1156,8 @@ fn cmd_bench(args: BenchArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()>
             params: params.clone(),
             parse_reasoning: false,
             json_constraint: None,
+            logit_bias: Vec::new(),
+            logprobs: None,
         };
         let t0 = Instant::now();
         let out = engine.generate_text(&req)?;

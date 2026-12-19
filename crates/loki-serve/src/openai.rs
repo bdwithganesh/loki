@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use futures_util::stream::{self, StreamExt};
 use loki_engine::{
     ChatMessage, ChatOptions, Engine, EngineError, FinishReason, GenerateRequest, GenerationOutput,
-    GenerationStats, JsonConstraint, SamplingParams,
+    GenerationStats, JsonConstraint, LogprobsConfig, SamplingParams, TokenLogprobEntry,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -98,6 +98,8 @@ pub struct ChatCompletionRequest {
     pub logprobs: Option<bool>,
     #[serde(default)]
     pub top_logprobs: Option<i64>,
+    #[serde(default)]
+    pub logit_bias: Option<Value>,
     #[serde(default)]
     pub ignore_eos: Option<bool>,
     #[serde(default)]
@@ -315,11 +317,143 @@ fn validate_chat_request(req: &ChatCompletionRequest) -> Result<(), String> {
             return Err("n > 1 is not supported; request a single completion".to_string());
         }
     }
-    if req.logprobs == Some(true) || req.top_logprobs.unwrap_or(0) > 0 {
-        return Err("logprobs are not supported by this build".to_string());
+    if let Some(top) = req.top_logprobs {
+        if !(0..=20).contains(&top) {
+            return Err("top_logprobs must be an integer between 0 and 20".to_string());
+        }
+        if req.logprobs != Some(true) {
+            return Err("top_logprobs requires logprobs to be true".to_string());
+        }
     }
+    parse_logit_bias(req.logit_bias.as_ref())?;
     compile_response_format(req)?;
     Ok(())
+}
+
+/// Parse an OpenAI `logit_bias` JSON object (`{"<token_id>": bias, ...}`).
+/// Empty objects and null are allowed; keys must be non-negative decimal
+/// token ids and values finite numbers in `[-100, 100]`. Vocabulary bounds are
+/// checked separately once the engine/tokenizer is available.
+fn parse_logit_bias(value: Option<&Value>) -> Result<Vec<(u32, f32)>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let map = value.as_object().ok_or_else(|| {
+        "logit_bias must be a JSON object mapping token-id strings to numeric biases".to_string()
+    })?;
+    let mut out = Vec::with_capacity(map.len());
+    for (key, raw) in map {
+        if key.is_empty() || !key.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "logit_bias key '{key}' must be a non-negative integer token id string"
+            ));
+        }
+        let id: u32 = key
+            .parse()
+            .map_err(|_| format!("logit_bias token id '{key}' is out of range"))?;
+        let bias = raw
+            .as_f64()
+            .ok_or_else(|| format!("logit_bias['{key}'] must be a number"))?;
+        if !bias.is_finite() || !(-100.0..=100.0).contains(&bias) {
+            return Err(format!(
+                "logit_bias['{key}'] must be a finite number in [-100, 100]"
+            ));
+        }
+        out.push((id, bias as f32));
+    }
+    out.sort_unstable_by_key(|(id, _)| *id);
+    Ok(out)
+}
+
+fn validate_logit_bias_ids(bias: &[(u32, f32)], n_vocab: usize) -> Result<(), String> {
+    for &(id, _) in bias {
+        if id as usize >= n_vocab {
+            return Err(format!(
+                "logit_bias token id {id} is out of range for vocabulary size {n_vocab}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn chat_logprobs_top(req: &ChatCompletionRequest) -> Option<usize> {
+    if req.logprobs == Some(true) {
+        Some(req.top_logprobs.unwrap_or(0) as usize)
+    } else {
+        None
+    }
+}
+
+fn token_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn chat_logprob_entry_value(entry: &TokenLogprobEntry) -> Value {
+    let top: Vec<Value> = entry
+        .top
+        .iter()
+        .map(|t| {
+            json!({
+                "token": token_text(&t.bytes),
+                "logprob": t.logprob,
+                "bytes": &t.bytes,
+            })
+        })
+        .collect();
+    json!({
+        "token": token_text(&entry.bytes),
+        "logprob": entry.logprob,
+        "bytes": &entry.bytes,
+        "top_logprobs": top,
+    })
+}
+
+fn chat_logprobs_value(entries: &[TokenLogprobEntry]) -> Value {
+    json!({
+        "content": entries.iter().map(chat_logprob_entry_value).collect::<Vec<_>>(),
+    })
+}
+
+fn attach_chat_logprobs(chunk: &mut Value, pending: &mut Vec<Value>) {
+    if pending.is_empty() {
+        return;
+    }
+    let content = std::mem::take(pending);
+    if let Some(choice) = chunk
+        .get_mut("choices")
+        .and_then(Value::as_array_mut)
+        .and_then(|a| a.get_mut(0))
+    {
+        choice["logprobs"] = json!({"content": content});
+    }
+}
+
+fn completion_logprobs_value(entries: &[TokenLogprobEntry], text_offset_start: usize) -> Value {
+    let mut tokens = Vec::with_capacity(entries.len());
+    let mut token_logprobs = Vec::with_capacity(entries.len());
+    let mut top_logprobs = Vec::with_capacity(entries.len());
+    let mut text_offset = Vec::with_capacity(entries.len());
+    let mut offset = text_offset_start;
+    for entry in entries {
+        tokens.push(token_text(&entry.bytes));
+        token_logprobs.push(entry.logprob);
+        let mut map = Map::new();
+        for t in &entry.top {
+            map.insert(token_text(&t.bytes), json!(t.logprob));
+        }
+        top_logprobs.push(Value::Object(map));
+        text_offset.push(offset);
+        offset += entry.bytes.len();
+    }
+    json!({
+        "tokens": tokens,
+        "token_logprobs": token_logprobs,
+        "top_logprobs": top_logprobs,
+        "text_offset": text_offset,
+    })
 }
 
 fn sampling_error(msg: impl Into<String>) -> EngineError {
@@ -482,6 +616,7 @@ fn zero_output(prompt_tokens: usize, seed: u64) -> GenerationOutput {
         finish_reason: FinishReason::Length,
         stats,
         tokens: Vec::new(),
+        token_logprobs: Vec::new(),
     }
 }
 
@@ -518,6 +653,7 @@ fn chat_completion_json(
     model: &str,
     output: &GenerationOutput,
     parsed: Option<&ParsedToolCalls>,
+    include_logprobs: bool,
 ) -> Value {
     let calls = parsed.map(|p| p.calls.as_slice()).unwrap_or(&[]);
     let content = if calls.is_empty() {
@@ -559,6 +695,11 @@ fn chat_completion_json(
     } else {
         "tool_calls"
     };
+    let logprobs = if include_logprobs {
+        chat_logprobs_value(&output.token_logprobs)
+    } else {
+        Value::Null
+    };
     json!({
         "id": id,
         "object": "chat.completion",
@@ -567,7 +708,7 @@ fn chat_completion_json(
         "choices": [{
             "index": 0,
             "message": Value::Object(msg),
-            "logprobs": null,
+            "logprobs": logprobs,
             "finish_reason": finish_reason,
         }],
         "usage": usage_json(&output.stats),
@@ -624,38 +765,52 @@ fn chat_sse_stream(
         None
     };
     let mut saw_content = false;
+    let mut pending_logprobs: Vec<Value> = Vec::new();
     let rest = guarded_stream(rx, guard).flat_map(move |msg| {
         let mut events: Vec<Result<Event, Infallible>> = Vec::new();
         match msg {
+            GenMessage::Event(loki_engine::StreamEvent::TokenLogprob(entry)) => {
+                pending_logprobs.push(chat_logprob_entry_value(&entry));
+            }
             GenMessage::Event(loki_engine::StreamEvent::Delta { text, reasoning }) => {
                 if reasoning {
                     let delta = json!({"reasoning_content": text});
-                    let chunk = chat_delta_chunk(&id_rest, created, &model_rest, delta, None);
-                    events.push(Ok(Event::default().data(chunk.to_string())));
+                    push_chat_delta(
+                        &mut events,
+                        &id_rest,
+                        created,
+                        &model_rest,
+                        delta,
+                        &mut pending_logprobs,
+                    );
                 } else if let Some(parser) = parser.as_mut() {
                     saw_content = true;
                     for action in parser.feed(&text) {
                         match action {
                             StreamAction::Text(piece) => {
                                 if !piece.is_empty() {
-                                    let delta = json!({"content": piece});
-                                    let chunk = chat_delta_chunk(
+                                    push_chat_delta(
+                                        &mut events,
                                         &id_rest,
                                         created,
                                         &model_rest,
-                                        delta,
-                                        None,
+                                        json!({"content": piece}),
+                                        &mut pending_logprobs,
                                     );
-                                    events.push(Ok(Event::default().data(chunk.to_string())));
                                 }
                             }
                         }
                     }
                 } else {
                     saw_content = true;
-                    let delta = json!({"content": text});
-                    let chunk = chat_delta_chunk(&id_rest, created, &model_rest, delta, None);
-                    events.push(Ok(Event::default().data(chunk.to_string())));
+                    push_chat_delta(
+                        &mut events,
+                        &id_rest,
+                        created,
+                        &model_rest,
+                        json!({"content": text}),
+                        &mut pending_logprobs,
+                    );
                 }
             }
             GenMessage::Event(loki_engine::StreamEvent::Done(_)) => {}
@@ -667,15 +822,14 @@ fn chat_sse_stream(
                             match action {
                                 StreamAction::Text(piece) => {
                                     if !piece.is_empty() {
-                                        let delta = json!({"content": piece});
-                                        let chunk = chat_delta_chunk(
+                                        push_chat_delta(
+                                            &mut events,
                                             &id_rest,
                                             created,
                                             &model_rest,
-                                            delta,
-                                            None,
+                                            json!({"content": piece}),
+                                            &mut pending_logprobs,
                                         );
-                                        events.push(Ok(Event::default().data(chunk.to_string())));
                                     }
                                 }
                             }
@@ -685,9 +839,14 @@ fn chat_sse_stream(
                 if let Some(active) = parser.take() {
                     let finish = active.finish();
                     if !finish.text.is_empty() {
-                        let delta = json!({"content": finish.text});
-                        let chunk = chat_delta_chunk(&id_rest, created, &model_rest, delta, None);
-                        events.push(Ok(Event::default().data(chunk.to_string())));
+                        push_chat_delta(
+                            &mut events,
+                            &id_rest,
+                            created,
+                            &model_rest,
+                            json!({"content": finish.text}),
+                            &mut pending_logprobs,
+                        );
                     }
                     calls = finish.calls;
                 }
@@ -704,6 +863,15 @@ fn chat_sse_stream(
                         }]
                     });
                     let chunk = chat_delta_chunk(&id_rest, created, &model_rest, delta, None);
+                    events.push(Ok(Event::default().data(chunk.to_string())));
+                }
+                // Tokens whose text was consumed by tool markup or otherwise
+                // not emitted as a text delta still get a dedicated logprobs
+                // chunk so every generated token is represented.
+                if !pending_logprobs.is_empty() {
+                    let mut chunk =
+                        chat_delta_chunk(&id_rest, created, &model_rest, json!({}), None);
+                    attach_chat_logprobs(&mut chunk, &mut pending_logprobs);
                     events.push(Ok(Event::default().data(chunk.to_string())));
                 }
                 let finish = if calls.is_empty() {
@@ -747,6 +915,19 @@ fn chat_sse_stream(
     });
 
     sse_response(first.chain(rest))
+}
+
+fn push_chat_delta(
+    events: &mut Vec<Result<Event, Infallible>>,
+    id: &str,
+    created: i64,
+    model: &str,
+    delta: Value,
+    pending: &mut Vec<Value>,
+) {
+    let mut chunk = chat_delta_chunk(id, created, model, delta, None);
+    attach_chat_logprobs(&mut chunk, pending);
+    events.push(Ok(Event::default().data(chunk.to_string())));
 }
 
 fn chat_zero_stream(
@@ -809,6 +990,15 @@ pub async fn chat_completions(
         Ok(e) => e,
         Err(_) => return not_ready(&rid),
     };
+    let logit_bias = match parse_logit_bias(req.logit_bias.as_ref()) {
+        Ok(bias) => bias,
+        Err(msg) => return bad_request("invalid_request_error", msg, &rid),
+    };
+    if let Err(msg) = validate_logit_bias_ids(&logit_bias, engine.info().n_vocab) {
+        return bad_request("invalid_request_error", msg, &rid);
+    }
+    let logprobs_top = chat_logprobs_top(&req);
+    let include_logprobs = logprobs_top.is_some();
     let messages = match build_chat_messages(&req) {
         Ok(m) => m,
         Err(msg) => return bad_request("invalid_request_error", msg, &rid),
@@ -856,7 +1046,15 @@ pub async fn chat_completions(
         if streaming {
             return chat_zero_stream(id, created, model, out, include_usage);
         }
-        return Json(chat_completion_json(id, created, &model, &out, None)).into_response();
+        return Json(chat_completion_json(
+            id,
+            created,
+            &model,
+            &out,
+            None,
+            include_logprobs,
+        ))
+        .into_response();
     }
 
     let gen_req = GenerateRequest {
@@ -865,6 +1063,8 @@ pub async fn chat_completions(
         params,
         parse_reasoning: true,
         json_constraint,
+        logit_bias,
+        logprobs: logprobs_top.map(|top| LogprobsConfig { top }),
     };
     state.begin_request(&rid.0, prompt_ids.len());
     let (rx, guard) = spawn_generation(state.clone(), engine, gen_req);
@@ -884,6 +1084,7 @@ pub async fn chat_completions(
                     &model,
                     &out,
                     parsed.as_ref(),
+                    include_logprobs,
                 ))
                 .into_response()
             }
@@ -932,6 +1133,8 @@ pub struct CompletionRequest {
     pub echo: Option<bool>,
     #[serde(default)]
     pub logprobs: Option<i64>,
+    #[serde(default)]
+    pub logit_bias: Option<Value>,
     #[serde(default)]
     pub ignore_eos: Option<bool>,
     #[serde(default)]
@@ -991,7 +1194,14 @@ fn completion_json(
     model: &str,
     output: &GenerationOutput,
     text: &str,
+    include_logprobs: bool,
+    logprobs_offset: usize,
 ) -> Value {
+    let logprobs = if include_logprobs {
+        completion_logprobs_value(&output.token_logprobs, logprobs_offset)
+    } else {
+        Value::Null
+    };
     json!({
         "id": id,
         "object": "text_completion",
@@ -1000,7 +1210,7 @@ fn completion_json(
         "choices": [{
             "text": text,
             "index": 0,
-            "logprobs": null,
+            "logprobs": logprobs,
             "finish_reason": openai_finish_reason(output.finish_reason),
         }],
         "usage": usage_json(&output.stats),
@@ -1045,17 +1255,45 @@ fn completion_sse_stream(
     let prefix_stream = stream::iter(initial);
     let id_rest = id.clone();
     let model_rest = model.clone();
+    let mut pending_entries: Vec<TokenLogprobEntry> = Vec::new();
+    let mut stream_offset = echo_prefix.len();
     let rest = guarded_stream(rx, guard).flat_map(move |msg| {
         let mut events: Vec<Result<Event, Infallible>> = Vec::new();
         match msg {
+            GenMessage::Event(loki_engine::StreamEvent::TokenLogprob(entry)) => {
+                pending_entries.push(entry);
+            }
             GenMessage::Event(loki_engine::StreamEvent::Delta { text, .. }) => {
                 if !text.is_empty() {
-                    let chunk = completion_chunk(&id_rest, created, &model_rest, &text, None);
+                    let mut chunk = completion_chunk(&id_rest, created, &model_rest, &text, None);
+                    if !pending_entries.is_empty() {
+                        let entries = std::mem::take(&mut pending_entries);
+                        if let Some(choice) = chunk
+                            .get_mut("choices")
+                            .and_then(Value::as_array_mut)
+                            .and_then(|a| a.get_mut(0))
+                        {
+                            choice["logprobs"] = completion_logprobs_value(&entries, stream_offset);
+                        }
+                    }
+                    stream_offset += text.len();
                     events.push(Ok(Event::default().data(chunk.to_string())));
                 }
             }
             GenMessage::Event(loki_engine::StreamEvent::Done(_)) => {}
             GenMessage::Finished(Ok(output)) => {
+                if !pending_entries.is_empty() {
+                    let entries = std::mem::take(&mut pending_entries);
+                    let mut chunk = completion_chunk(&id_rest, created, &model_rest, "", None);
+                    if let Some(choice) = chunk
+                        .get_mut("choices")
+                        .and_then(Value::as_array_mut)
+                        .and_then(|a| a.get_mut(0))
+                    {
+                        choice["logprobs"] = completion_logprobs_value(&entries, stream_offset);
+                    }
+                    events.push(Ok(Event::default().data(chunk.to_string())));
+                }
                 let finish = openai_finish_reason(output.finish_reason);
                 let chunk = completion_chunk(&id_rest, created, &model_rest, "", Some(finish));
                 events.push(Ok(Event::default().data(chunk.to_string())));
@@ -1107,13 +1345,21 @@ pub async fn completions(
             );
         }
     }
-    if req.logprobs.unwrap_or(0) > 0 {
-        return bad_request(
-            "unsupported_parameter",
-            "logprobs are not supported by this build",
-            &rid,
-        );
-    }
+    let logprobs_top = match req.logprobs {
+        None => None,
+        Some(v) if (0..=20).contains(&v) => Some(v as usize),
+        Some(_) => {
+            return bad_request(
+                "invalid_request_error",
+                "logprobs must be an integer between 0 and 20",
+                &rid,
+            )
+        }
+    };
+    let logit_bias = match parse_logit_bias(req.logit_bias.as_ref()) {
+        Ok(bias) => bias,
+        Err(msg) => return bad_request("invalid_request_error", msg, &rid),
+    };
     if req
         .suffix
         .as_deref()
@@ -1133,6 +1379,10 @@ pub async fn completions(
         Ok(e) => e,
         Err(_) => return not_ready(&rid),
     };
+    if let Err(msg) = validate_logit_bias_ids(&logit_bias, engine.info().n_vocab) {
+        return bad_request("invalid_request_error", msg, &rid);
+    }
+    let include_logprobs = logprobs_top.is_some();
     let prompt_ids = match encode_prompt_value(&engine, prompt_value) {
         Ok(ids) => ids,
         Err(msg) => return bad_request("invalid_request_error", msg, &rid),
@@ -1205,7 +1455,16 @@ pub async fn completions(
             chunks.push(Ok(Event::default().data("[DONE]")));
             return sse_response(stream::iter(chunks));
         }
-        return Json(completion_json(id, created, &model, &out, &prompt_text)).into_response();
+        return Json(completion_json(
+            id,
+            created,
+            &model,
+            &out,
+            &prompt_text,
+            include_logprobs,
+            prompt_text.len(),
+        ))
+        .into_response();
     }
 
     let gen_req = GenerateRequest {
@@ -1214,6 +1473,8 @@ pub async fn completions(
         params,
         parse_reasoning: false,
         json_constraint: None,
+        logit_bias,
+        logprobs: logprobs_top.map(|top| LogprobsConfig { top }),
     };
     state.begin_request(&rid.0, prompt_ids.len());
     let (rx, guard) = spawn_generation(state.clone(), engine, gen_req);
@@ -1227,7 +1488,17 @@ pub async fn completions(
                 } else {
                     out.content.clone()
                 };
-                Json(completion_json(id, created, &model, &out, &text)).into_response()
+                let logprobs_offset = if echo { prompt_text.len() } else { 0 };
+                Json(completion_json(
+                    id,
+                    created,
+                    &model,
+                    &out,
+                    &text,
+                    include_logprobs,
+                    logprobs_offset,
+                ))
+                .into_response()
             }
             Err(err) => engine_error(&err, &rid),
         }
@@ -1393,8 +1664,18 @@ mod tests {
         assert!(validate_chat_request(&req).is_err());
         req.n = Some(1);
         req.logprobs = Some(true);
+        assert!(validate_chat_request(&req).is_ok());
+        req.top_logprobs = Some(21);
         assert!(validate_chat_request(&req).is_err());
+        req.top_logprobs = Some(-1);
+        assert!(validate_chat_request(&req).is_err());
+        req.top_logprobs = Some(20);
+        assert!(validate_chat_request(&req).is_ok());
+        req.top_logprobs = Some(0);
+        assert!(validate_chat_request(&req).is_ok());
         req.logprobs = Some(false);
+        assert!(validate_chat_request(&req).is_err()); // top_logprobs requires logprobs: true
+        req.top_logprobs = None;
         req.response_format = Some(json!({"type": "json_object"}));
         assert!(validate_chat_request(&req).is_ok());
         let c = compile_response_format(&req).unwrap().unwrap();
@@ -1520,6 +1801,7 @@ mod tests {
                 draft_tokens_accepted: 0,
             },
             tokens: Vec::new(),
+            token_logprobs: Vec::new(),
         }
     }
 
@@ -1574,7 +1856,8 @@ mod tests {
             FinishReason::Stop,
         );
         let parsed = tools::parse_tool_calls(&output.content);
-        let json = chat_completion_json("chatcmpl-1".into(), 99, "m", &output, Some(&parsed));
+        let json =
+            chat_completion_json("chatcmpl-1".into(), 99, "m", &output, Some(&parsed), false);
         assert_eq!(json["id"], "chatcmpl-1");
         assert_eq!(json["object"], "chat.completion");
         assert_eq!(json["created"], 99);
@@ -1601,7 +1884,7 @@ mod tests {
             FinishReason::Length,
         );
         let parsed = tools::parse_tool_calls(&only.content);
-        let json = chat_completion_json("id".into(), 1, "m", &only, Some(&parsed));
+        let json = chat_completion_json("id".into(), 1, "m", &only, Some(&parsed), false);
         let msg = &json["choices"][0]["message"];
         assert!(msg["content"].is_null());
         assert!(msg.get("reasoning_content").is_none());
@@ -1610,13 +1893,42 @@ mod tests {
             msg["tool_calls"][0]["function"]["arguments"],
             "{}".to_string()
         );
+
+        // Logprobs remain populated for all generated tokens even when tool
+        // markup is stripped from message.content.
+        let mut with_lp = test_output(
+            "<tool_call>{\"name\":\"ping\",\"arguments\":{}}</tool_call>",
+            "",
+            FinishReason::Stop,
+        );
+        with_lp.token_logprobs = vec![lp_entry(
+            1,
+            b"<tool_call>",
+            -0.1,
+            &[(1, b"<tool_call>", -0.1)],
+        )];
+        let parsed = tools::parse_tool_calls(&with_lp.content);
+        let json = chat_completion_json("id".into(), 1, "m", &with_lp, Some(&parsed), true);
+        assert_eq!(json["choices"][0]["finish_reason"], "tool_calls");
+        assert!(json["choices"][0]["message"]["content"].is_null());
+        assert_eq!(
+            json["choices"][0]["logprobs"]["content"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            json["choices"][0]["logprobs"]["content"][0]["token"],
+            "<tool_call>"
+        );
     }
 
     #[test]
     fn non_stream_without_tools_or_markup_is_unchanged() {
         let raw = "Hello <tool_call>{\"name\":\"x\"}</tool_call>";
         let output = test_output(raw, "", FinishReason::Stop);
-        let json = chat_completion_json("id".into(), 1, "m", &output, None);
+        let json = chat_completion_json("id".into(), 1, "m", &output, None, false);
         let msg = &json["choices"][0]["message"];
         assert_eq!(msg["content"], raw);
         assert!(msg.get("tool_calls").is_none());
@@ -1625,7 +1937,7 @@ mod tests {
         // Parsing enabled but no markup: same response.
         let plain = test_output("plain answer", "", FinishReason::Length);
         let parsed = tools::parse_tool_calls(&plain.content);
-        let json = chat_completion_json("id".into(), 1, "m", &plain, Some(&parsed));
+        let json = chat_completion_json("id".into(), 1, "m", &plain, Some(&parsed), false);
         assert_eq!(json["choices"][0]["message"]["content"], "plain answer");
         assert!(json["choices"][0]["message"]
             .as_object()
@@ -1797,5 +2109,385 @@ mod tests {
         }
         assert_eq!(text, content);
         assert_eq!(finish_reason.as_deref(), Some("stop"));
+    }
+
+    fn lp_entry(
+        token_id: u32,
+        bytes: &[u8],
+        logprob: f32,
+        top: &[(u32, &[u8], f32)],
+    ) -> TokenLogprobEntry {
+        TokenLogprobEntry {
+            token_id,
+            bytes: bytes.to_vec(),
+            logprob,
+            top: top
+                .iter()
+                .map(|&(id, bytes, logprob)| loki_engine::TokenLogprobTop {
+                    token_id: id,
+                    bytes: bytes.to_vec(),
+                    logprob,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn logit_bias_parsing_and_validation() {
+        assert!(parse_logit_bias(None).unwrap().is_empty());
+        assert!(parse_logit_bias(Some(&Value::Null)).unwrap().is_empty());
+        assert!(parse_logit_bias(Some(&json!({}))).unwrap().is_empty());
+        let parsed = parse_logit_bias(Some(&json!({"10": 2.5, "2": -100, "3": 100}))).unwrap();
+        assert_eq!(parsed, vec![(2, -100.0), (3, 100.0), (10, 2.5)]);
+
+        for bad in [
+            json!("x"),
+            json!([]),
+            json!(1),
+            json!({"x": 1}),
+            json!({"-1": 1}),
+            json!({"1.5": 1}),
+            json!({" 1": 1}),
+            json!({"": 1}),
+            json!({"999999999999999999999999": 1}),
+        ] {
+            assert!(
+                parse_logit_bias(Some(&bad)).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+        for bad_value in [
+            json!({"1": "x"}),
+            json!({"1": true}),
+            json!({"1": null}),
+            json!({"1": [1]}),
+            json!({"1": 101}),
+            json!({"1": -101}),
+        ] {
+            assert!(
+                parse_logit_bias(Some(&bad_value)).is_err(),
+                "expected rejection for {bad_value}"
+            );
+        }
+        assert!(validate_logit_bias_ids(&[(0, 1.0), (4, -1.0)], 5).is_ok());
+        let err = validate_logit_bias_ids(&[(5, 1.0)], 5).unwrap_err();
+        assert!(err.contains("out of range"));
+        assert!(err.contains("token id 5"));
+
+        // Request validation includes logit_bias syntax and top_logprobs rules.
+        let mut req = ChatCompletionRequest::default();
+        req.logit_bias = Some(json!({"0": 100}));
+        assert!(validate_chat_request(&req).is_ok());
+        req.logit_bias = Some(json!({"bad": 1}));
+        assert!(validate_chat_request(&req).is_err());
+        req.logit_bias = None;
+        req.logprobs = Some(false);
+        req.top_logprobs = Some(0);
+        assert!(validate_chat_request(&req).is_err());
+        req.logprobs = None;
+        req.top_logprobs = Some(3);
+        assert!(validate_chat_request(&req).is_err());
+    }
+
+    #[test]
+    fn chat_logprobs_response_shape() {
+        let mut output = test_output("Hi!", "", FinishReason::Stop);
+        output.token_logprobs = vec![
+            lp_entry(10, b"H", -0.1, &[(10, b"H", -0.1), (11, b"I", -1.0)]),
+            lp_entry(12, b"i!", -0.2, &[(12, b"i!", -0.2), (13, b"hi", -2.0)]),
+        ];
+        let json = chat_completion_json("id".into(), 1, "m", &output, None, true);
+        let lp = &json["choices"][0]["logprobs"];
+        let content = lp["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["token"], "H");
+        assert_eq!(content[0]["bytes"], json!([72]));
+        assert!((content[0]["logprob"].as_f64().unwrap() + 0.1).abs() < 1e-6);
+        let top = content[0]["top_logprobs"].as_array().unwrap();
+        assert_eq!(top.len(), 2);
+        assert_eq!(top[0]["token"], "H");
+        assert_eq!(top[0]["bytes"], json!([72]));
+        assert!(top[0]["logprob"].as_f64().unwrap() >= top[1]["logprob"].as_f64().unwrap());
+        assert_eq!(content[1]["token"], "i!");
+        assert_eq!(content[1]["bytes"], json!([105, 33]));
+        assert_eq!(top[0]["token"], content[0]["token"]);
+
+        // Absent/false logprobs keep the existing null field.
+        let plain = chat_completion_json("id".into(), 1, "m", &output, None, false);
+        assert!(plain["choices"][0]["logprobs"].is_null());
+    }
+
+    #[tokio::test]
+    async fn chat_logprobs_streaming_chunks_preserve_text_and_entries() {
+        let e0 = lp_entry(10, b"H", -0.1, &[(10, b"H", -0.1), (11, b"I", -1.0)]);
+        let e1 = lp_entry(12, b"i!", -0.2, &[(12, b"i!", -0.2), (13, b"hi", -2.0)]);
+        let mut output = test_output("Hi!", "", FinishReason::Stop);
+        output.token_logprobs = vec![e0.clone(), e1.clone()];
+        let messages = vec![
+            GenMessage::Event(loki_engine::StreamEvent::TokenLogprob(e0)),
+            content_delta("H", false),
+            GenMessage::Event(loki_engine::StreamEvent::TokenLogprob(e1)),
+            content_delta("i!", false),
+            GenMessage::Event(loki_engine::StreamEvent::Done(output.stats.clone())),
+            GenMessage::Finished(Ok(output)),
+        ];
+        let chunks = run_chat_stream(messages, true, false).await;
+        let mut text = String::new();
+        let mut entries = Vec::new();
+        let mut saw_done = false;
+        let mut saw_usage = false;
+        for chunk in &chunks {
+            if chunk == "[DONE]" {
+                saw_done = true;
+                continue;
+            }
+            if chunk["choices"]
+                .as_array()
+                .map(|a| a.is_empty())
+                .unwrap_or(false)
+            {
+                if chunk.get("usage").is_some() {
+                    saw_usage = true;
+                }
+                continue;
+            }
+            let choice = &chunk["choices"][0];
+            if let Some(piece) = choice["delta"]["content"].as_str() {
+                text.push_str(piece);
+            }
+            if let Some(content) = choice["logprobs"]["content"].as_array() {
+                entries.extend(content.iter().cloned());
+            }
+        }
+        assert_eq!(text, "Hi!");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["token"], "H");
+        assert_eq!(entries[1]["token"], "i!");
+        assert_eq!(entries[1]["bytes"], json!([105, 33]));
+        assert!(saw_done && saw_usage);
+
+        // Logprobs-only chunk carries entries for tokens whose text was
+        // swallowed (e.g. stripped tool markup) without altering content.
+        let markup0 = "<tool_call>";
+        let markup1 = "{\"name\":\"ping\",\"arguments\":{}}</tool_call>";
+        let e0 = lp_entry(
+            20,
+            markup0.as_bytes(),
+            -0.5,
+            &[(20, markup0.as_bytes(), -0.5)],
+        );
+        let e1 = lp_entry(
+            21,
+            markup1.as_bytes(),
+            -0.4,
+            &[(21, markup1.as_bytes(), -0.4)],
+        );
+        let mut marked = test_output(&format!("{markup0}{markup1}"), "", FinishReason::Stop);
+        marked.token_logprobs = vec![e0.clone(), e1.clone()];
+        let messages = vec![
+            GenMessage::Event(loki_engine::StreamEvent::TokenLogprob(e0)),
+            content_delta(markup0, false),
+            GenMessage::Event(loki_engine::StreamEvent::TokenLogprob(e1)),
+            content_delta(markup1, false),
+            GenMessage::Event(loki_engine::StreamEvent::Done(marked.stats.clone())),
+            GenMessage::Finished(Ok(marked)),
+        ];
+        let chunks = run_chat_stream(messages, false, true).await;
+        let mut content_text = String::new();
+        let mut entries = Vec::new();
+        let mut calls = Vec::new();
+        let mut finish = None;
+        let mut saw_dedicated = false;
+        for chunk in &chunks {
+            if chunk == "[DONE]" {
+                continue;
+            }
+            let choice = &chunk["choices"][0];
+            if let Some(piece) = choice["delta"]["content"].as_str() {
+                content_text.push_str(piece);
+            }
+            if let Some(arr) = choice["delta"]["tool_calls"].as_array() {
+                calls.extend(arr.iter().cloned());
+            }
+            if let Some(content) = choice["logprobs"]["content"].as_array() {
+                if choice["delta"]
+                    .as_object()
+                    .map(|o| o.is_empty())
+                    .unwrap_or(false)
+                {
+                    saw_dedicated = true;
+                }
+                entries.extend(content.iter().cloned());
+            }
+            if let Some(r) = choice["finish_reason"].as_str() {
+                finish = Some(r.to_string());
+            }
+        }
+        assert_eq!(content_text, "");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "ping");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["token"], markup0);
+        assert_eq!(entries[1]["token"], markup1);
+        assert!(saw_dedicated);
+        assert_eq!(finish.as_deref(), Some("tool_calls"));
+    }
+
+    #[test]
+    fn completion_logprobs_response_shape() {
+        let mut output = test_output(" Paris is", "", FinishReason::Stop);
+        output.token_logprobs = vec![
+            lp_entry(
+                100,
+                " Paris".as_bytes(),
+                -0.3,
+                &[
+                    (100, " Paris".as_bytes(), -0.3),
+                    (101, " London".as_bytes(), -1.5),
+                ],
+            ),
+            lp_entry(
+                102,
+                b" is",
+                -0.4,
+                &[(102, b" is", -0.4), (103, b" was", -2.0)],
+            ),
+        ];
+        let json = completion_json("cmpl".into(), 1, "m", &output, " Paris is", true, 0);
+        let lp = &json["choices"][0]["logprobs"];
+        assert_eq!(lp["tokens"], json!([" Paris", " is"]));
+        assert_eq!(lp["tokens"].as_array().unwrap().len(), 2);
+        assert_eq!(lp["token_logprobs"][0], json!(-0.3f32));
+        assert_eq!(lp["token_logprobs"][1], json!(-0.4f32));
+        assert_eq!(lp["text_offset"], json!([0, 6]));
+        let top = lp["top_logprobs"].as_array().unwrap();
+        assert_eq!(top.len(), 2);
+        assert!(top[0][" Paris"].as_f64().unwrap() <= 0.0);
+        assert!(top[0][" Paris"].as_f64().unwrap() > top[0][" London"].as_f64().unwrap());
+        assert!(top[1][" is"].as_f64().unwrap() <= 0.0);
+
+        // Echoed prompt shifts byte offsets but not generated token content.
+        let echoed = completion_json("cmpl".into(), 1, "m", &output, "Prompt: Paris is", true, 7);
+        assert_eq!(
+            echoed["choices"][0]["logprobs"]["text_offset"],
+            json!([7, 13])
+        );
+        let plain = completion_json("cmpl".into(), 1, "m", &output, " Paris is", false, 0);
+        assert!(plain["choices"][0]["logprobs"].is_null());
+    }
+
+    async fn run_completion_stream(
+        messages: Vec<GenMessage>,
+        include_usage: bool,
+        echo_prefix: &str,
+    ) -> Vec<Value> {
+        let (tx, rx) = tokio::sync::mpsc::channel(messages.len() + 4);
+        for msg in messages {
+            tx.send(msg).await.unwrap();
+        }
+        drop(tx);
+        let resp = completion_sse_stream(
+            rx,
+            crate::stream::CancelGuard::for_test(),
+            "cmpl-test".to_string(),
+            123,
+            "test-model".to_string(),
+            include_usage,
+            echo_prefix.to_string(),
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        let mut out = Vec::new();
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("data: ") {
+                if rest.trim() == "[DONE]" {
+                    out.push(Value::String("[DONE]".to_string()));
+                } else if let Ok(v) = serde_json::from_str::<Value>(rest) {
+                    out.push(v);
+                }
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn completion_logprobs_streaming_chunks() {
+        let e0 = lp_entry(
+            100,
+            b" Paris",
+            -0.3,
+            &[(100, b" Paris", -0.3), (101, b" London", -1.5)],
+        );
+        let e1 = lp_entry(
+            102,
+            b" is",
+            -0.4,
+            &[(102, b" is", -0.4), (103, b" was", -2.0)],
+        );
+        let mut output = test_output(" Paris is", "", FinishReason::Stop);
+        output.token_logprobs = vec![e0.clone(), e1.clone()];
+        let messages = vec![
+            GenMessage::Event(loki_engine::StreamEvent::TokenLogprob(e0)),
+            GenMessage::Event(loki_engine::StreamEvent::Delta {
+                text: " Paris".to_string(),
+                reasoning: false,
+            }),
+            GenMessage::Event(loki_engine::StreamEvent::TokenLogprob(e1)),
+            GenMessage::Event(loki_engine::StreamEvent::Delta {
+                text: " is".to_string(),
+                reasoning: false,
+            }),
+            GenMessage::Event(loki_engine::StreamEvent::Done(output.stats.clone())),
+            GenMessage::Finished(Ok(output)),
+        ];
+        let chunks = run_completion_stream(messages, true, "Prompt:").await;
+        let mut text = String::new();
+        let mut tokens = Vec::new();
+        let mut token_logprobs = Vec::new();
+        let mut offsets = Vec::new();
+        let mut saw_done = false;
+        let mut saw_usage = false;
+        let mut finish = None;
+        for chunk in &chunks {
+            if chunk == "[DONE]" {
+                saw_done = true;
+                continue;
+            }
+            if chunk["choices"]
+                .as_array()
+                .map(|a| a.is_empty())
+                .unwrap_or(false)
+            {
+                if chunk.get("usage").is_some() {
+                    saw_usage = true;
+                }
+                continue;
+            }
+            let choice = &chunk["choices"][0];
+            if let Some(piece) = choice["text"].as_str() {
+                text.push_str(piece);
+            }
+            let lp = &choice["logprobs"];
+            if let Some(arr) = lp["tokens"].as_array() {
+                tokens.extend(arr.iter().map(|v| v.as_str().unwrap().to_string()));
+            }
+            if let Some(arr) = lp["token_logprobs"].as_array() {
+                token_logprobs.extend(arr.iter().map(|v| v.as_f64().unwrap()));
+            }
+            if let Some(arr) = lp["text_offset"].as_array() {
+                offsets.extend(arr.iter().map(|v| v.as_i64().unwrap()));
+            }
+            if let Some(r) = choice["finish_reason"].as_str() {
+                finish = Some(r.to_string());
+            }
+        }
+        assert_eq!(text, "Prompt: Paris is");
+        assert_eq!(tokens, vec![" Paris".to_string(), " is".to_string()]);
+        assert_eq!(token_logprobs.len(), 2);
+        assert_eq!(offsets, vec![7, 13]);
+        assert_eq!(finish.as_deref(), Some("stop"));
+        assert!(saw_done && saw_usage);
     }
 }
