@@ -477,8 +477,11 @@ fn stop_reason(out: &GenerationOutput) -> (&'static str, Option<String>) {
 }
 
 fn anthropic_usage(stats: &loki_engine::GenerationStats) -> Value {
+    let cached = stats.cached_prompt_tokens.min(stats.prompt_tokens);
     json!({
-        "input_tokens": stats.prompt_tokens,
+        "input_tokens": stats.prompt_tokens - cached,
+        "cache_read_input_tokens": cached,
+        "cache_creation_input_tokens": 0,
         "output_tokens": stats.completion_tokens,
     })
 }
@@ -905,6 +908,7 @@ mod tests {
                 finish_reason: FinishReason::Stop,
                 seed: 7,
                 stop_sequence: Some("END".into()),
+                cached_prompt_tokens: 0,
             },
             tokens: vec![],
         };

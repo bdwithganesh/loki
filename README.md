@@ -24,6 +24,20 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   backend selection via `--device auto|cpu|gpu` (default `auto` tries GPU and falls back to CPU),
   `--device` / `LOKI_DEVICE`, `LOKI_GPU_ADAPTER=<name>` adapter selection, and `loki devices` to list
   Vulkan/DX12/Metal adapters exposed by wgpu. MoE models currently stay on the CPU backend.
+- **Concurrency & prompt caching:** the engine owns a pool of sequence slots (`--max-concurrency`,
+  default **6** for `loki serve`; `--slots` alias). GPU slots share one uploaded copy of the model
+  weights; each slot has its own KV cache and scratch buffers. CPU slots share one mmap of the GGUF
+  file. GPU KV caches store packed f16 pairs (2 bytes/value), matching CPU KV precision. Each slot
+  caches its token prefix in KV and automatically reuses the longest matching prefix on later
+  requests. Cache hits are reported in OpenAI `usage.prompt_tokens_details.cached_tokens`, Anthropic
+  `usage.cache_read_input_tokens`, llama.cpp `tokens_cached`, `/v1/load`
+  `counters.reused_prompt_tokens`, `/metrics` (`loki:prefix_cache_hit_tokens_total`), and `/slots`.
+  `POST /v1/cache/clear` clears all slot prefix caches.
+- **Offload tiers today:** CPU mode reads the GGUF through mmap (demand-paged from disk to RAM, with
+  shared page cache across slots); GPU mode keeps shared f32 weights and per-slot f16 KV in VRAM, with
+  automatic whole-model fallback to CPU when `--device auto` cannot allocate on the GPU. Partial
+  layer offload, quantized GPU weights, explicit RAM caches and disk expert tiers are not yet
+  implemented (tracked in `docs/PORTING.md`).
 - **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`.
 - **Tokenizers:** GPT-2 byte-level BPE (with GPT-2 / Llama-3 / Qwen pre-tokenizer patterns) and
   SentencePiece (`llama`) vocabularies, including streaming UTF-8-safe decode.
@@ -87,8 +101,12 @@ Custom files can be downloaded with
 
 ```powershell
 .\target\release\loki.exe serve smollm2-135m-instruct --port 8080 --ctx-size 2048
-# optional: --device auto|cpu|gpu   --api-key secret   --model-id my-model   --host 127.0.0.1
+# optional: --device auto|cpu|gpu   --max-concurrency 6   --api-key secret   --model-id my-model   --host 127.0.0.1
 ```
+
+`loki serve` defaults to 6 concurrent slots. Each slot holds one KV cache of `--ctx-size` tokens;
+size `--ctx-size` and `--max-concurrency` together to fit VRAM/RAM (GPU KV is 2 bytes/value; CPU
+KV is f16). Requests sharing a prompt prefix on the same slot skip prefill for the cached prefix.
 
 `GET /props` and `GET /v1/models` report the active backend (for example
 `gpu: NVIDIA GeForce RTX 4080 (Vulkan, DiscreteGpu)` or `cpu`).
@@ -159,12 +177,25 @@ Measured on Windows 11 / Ryzen 9 7950X (release build, greedy, spot measurements
 | Qwen2.5-0.5B-Instruct (official Q4_K_M, 469 MiB) | `qwen2`, Q/K/V biases, untied output, Q4_K/Q6_K | Raw and chat `What is the capital of France?` → `The capital of France is Paris.`; ~15 tok/s on CPU; **~121 tok/s decode on GPU** (64-token greedy bench, ctx 512). All server endpoint tests below pass on both CPU and GPU. |
 | Qwen3-0.6B (unsloth Q4_K_M, 378 MiB) | `qwen3`, QK-norm, explicit key/value length 128 | Raw completion `The capital of France is` → ` Paris. ...`; `--no-thinking` chat answers `The capital of France is **Paris**.`; thinking mode returns reasoning separately (CLI stderr, OpenAI `reasoning_content`, Anthropic `thinking` block) followed by the answer; ~12–15 tok/s on CPU, **~96 tok/s decode on GPU**. |
 
-GPU greedy outputs (16 tokens) for all three models were verified to match the CPU backend exactly.
-GPU load times in release are ~0.8–1.7 s for these models; max-KV/context is limited by VRAM because
-GPU KV entries are stored as f32. The GPU backend dequantizes weights to f32 once at load time
-(~4 bytes per parameter, so Qwen2.5-0.5B uses ~2.5 GB GPU memory for weights). MoE checkpoints
-(`qwen3moe`, `mixtral`) fall back to CPU under `--device auto` and fail with a clear error under
-`--device gpu`.
+GPU greedy outputs (16 tokens) for all three models were verified to match the CPU backend exactly,
+including after switching GPU KV to packed f16 pairs. GPU load times in release are ~0.8–1.7 s for
+these models. The GPU backend dequantizes weights to f32 once at load time (~4 bytes per parameter,
+so Qwen2.5-0.5B uses ~2.5 GB GPU memory for weights) and shares that single copy across all slots.
+Per-slot GPU KV uses 2 bytes/value; for example Qwen3-0.6B with 8192-token context uses ~0.94 GB KV
+per slot, so 6 slots (~5.6 GB) fit on a 16 GB RTX 4080. MoE checkpoints (`qwen3moe`, `mixtral`) fall
+back to CPU under `--device auto` and fail with a clear error under `--device gpu`.
+
+Prompt-cache and concurrency verification (Qwen2.5-0.5B, GPU, 6 slots, ctx 1024):
+- Repeated `/v1/completions` prompt: `cached_tokens` went `0 → 4` (all but the last prompt token);
+  `/completion` reported `tokens_cached: 4`; `/metrics` and `/v1/load` counters increased.
+- Multi-turn chat turn 2 reused 40 prompt tokens; Anthropic Messages reported
+  `cache_read_input_tokens: 35`; `POST /v1/cache/clear` reset all slot caches.
+- Six concurrent agents all returned HTTP 200 with correct per-agent replies (`okay0`…`okay5`);
+  round 2 reused 186 cached prompt tokens across the six slots and aggregated ~110 completion
+  tokens/s on a tiny 12-token-per-agent workload (~0.11 s wall). CPU 6-slot concurrency and prefix
+  reuse were also verified.
+- Qwen3-0.6B with 6 GPU slots at 8192 context loaded and ran; a repeated chat reused 18 of 19
+  prompt tokens.
 
 Server verification against Qwen2.5-0.5B (and spot checks of Qwen3 thinking output over HTTP) covered: API-key auth (`Bearer` and `x-api-key`), `health`,
 `props`, `models` + doubled `/v1/v1` prefix, tokenize/detokenize round-trips, `apply-template`,
@@ -184,10 +215,17 @@ llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic
   hand-tuned CUDA for large models.
 - **No `.ninfer` reader and no DeepSeek-V4.1/Qwen4/Gemma4 architectures.** `C:\ninfer-all\models`
   contains `.ninfer` artifacts and a Qwen4 GGUF; none of those are loadable by Loki today.
-- **One request at a time**; the engine mutex serializes generations, so `max_concurrency` is 1.
-- No prefix/context cache, host/disk offloading, KV quantization, slot save/restore, speculative
-  decoding, LoRA, structured-output grammars, logprobs, reranking, vision/audio, Responses API,
-  embeddings, multi-model router, or WebUI.
+- **Concurrency is slot-based, not continuous batching:** up to `--max-concurrency` requests each
+  run an independent sequence on their own KV/scratch buffers (GPU weights shared). GPU kernels from
+  different requests serialize through one wgpu queue; there is no fused multi-sequence batch kernel
+  or attention page sharing yet.
+- **Prompt cache is per-slot, in-memory/VRAM only:** no disk persistence across restarts, no
+  cross-slot sharing, no host-memory KV images, and no eviction policy beyond overwriting a slot.
+- **No partial offload / disk expert tier yet:** GPU needs all f32 weights + slot KV in VRAM; CPU uses
+  mmap/OS page cache. There is no layer-wise `--gpu-layers`, pinned host cache, or expert disk tier.
+- No KV quantization beyond f16 (GPU packed f16, CPU f16), slot save/restore, speculative decoding,
+  LoRA, structured-output grammars, logprobs, reranking, vision/audio, Responses API, embeddings,
+  multi-model router, or WebUI.
 - Models outside `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral` are rejected with an explicit
   `UnsupportedArchitecture` error (for example Gemma, DeepSeek, Mistral 3/5, Flint, Inkling, Qwen4).
 - Generated tool-call markup is returned as text (templates receive tool definitions, but tool calls

@@ -87,9 +87,10 @@ pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
         config.device,
     );
     tracing::info!(
-        "loki serve listening on http://{local_addr} (loading {}, device {})",
+        "loki serve listening on http://{local_addr} (loading {}, device {}, slots {})",
         config.model_path.display(),
-        config.device
+        config.device,
+        config.max_concurrency.max(1)
     );
     let app = router(state);
     let server = axum::serve(listener, app)
@@ -181,6 +182,8 @@ pub fn load_engine(
         loki_engine::EngineOptions {
             context_size,
             device,
+            max_slots: 1,
+            prompt_cache: true,
         },
     )
 }

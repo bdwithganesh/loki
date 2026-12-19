@@ -198,6 +198,9 @@ struct ServeArgs {
     /// Public model id (defaults to general.name in the GGUF).
     #[arg(long = "model-id", alias = "alias")]
     model_alias: Option<String>,
+    /// Concurrent request slots (each owns a KV cache and prompt cache).
+    #[arg(long, alias = "slots", default_value_t = 6)]
+    max_concurrency: usize,
 }
 
 #[derive(Args, Debug)]
@@ -327,6 +330,8 @@ fn load_model(path: &Path, ctx: Option<usize>, device: Device, announce: bool) -
         EngineOptions {
             context_size: ctx,
             device,
+            max_slots: 1,
+            prompt_cache: true,
         },
     )
     .with_context(|| format!("failed to load {}", path.display()))?;
@@ -366,8 +371,9 @@ fn print_stats(stats: &GenerationStats) {
         0.0
     };
     eprintln!(
-        "[prompt {} tok, {:.1} tok/s, {:.1} ms | decode {} tok, {:.2} tok/s, {:.1} ms | finish: {}, seed: {}]",
+        "[prompt {} tok ({} cached), {:.1} tok/s, {:.1} ms | decode {} tok, {:.2} tok/s, {:.1} ms | finish: {}, seed: {}]",
         stats.prompt_tokens,
+        stats.cached_prompt_tokens,
         prompt_tps,
         stats.prompt_ms,
         stats.completion_tokens,
@@ -472,7 +478,7 @@ async fn cmd_serve(args: ServeArgs, models_dir: &Path, device: Device) -> Result
         model_alias: args.model_alias,
         context_size: args.ctx_size,
         api_key: args.api_key,
-        max_concurrency: 1,
+        max_concurrency: args.max_concurrency.max(1),
         device,
     };
     serve::serve(config).await
@@ -731,6 +737,8 @@ fn cmd_bench(args: BenchArgs, models_dir: &Path, device: Device) -> Result<()> {
     params.validate()?;
     let mut results = Vec::new();
     for run in 0..args.runs {
+        // Benchmarks must always evaluate the full prompt.
+        engine.clear_prompt_cache();
         let req = GenerateRequest {
             prompt: args.prompt.clone(),
             prompt_tokens: None,

@@ -399,6 +399,7 @@ fn zero_output(prompt_tokens: usize, seed: u64) -> GenerationOutput {
         finish_reason: FinishReason::Length,
         seed,
         stop_sequence: None,
+        cached_prompt_tokens: 0,
     };
     GenerationOutput {
         content: String::new(),
@@ -414,6 +415,9 @@ fn usage_json(stats: &GenerationStats) -> Value {
         "prompt_tokens": stats.prompt_tokens,
         "completion_tokens": stats.completion_tokens,
         "total_tokens": stats.prompt_tokens + stats.completion_tokens,
+        "prompt_tokens_details": {
+            "cached_tokens": stats.cached_prompt_tokens,
+        },
     })
 }
 

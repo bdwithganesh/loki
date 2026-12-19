@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use loki_gguf::GgufFile;
@@ -19,15 +19,38 @@ use crate::EngineError;
 /// Default KV-cache capacity when `context_size` is not given explicitly.
 pub const DEFAULT_CONTEXT_CAP: usize = 8192;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct EngineOptions {
     /// KV cache capacity in tokens. Defaults to `min(model.context_length, 8192)`.
     pub context_size: Option<usize>,
     /// Compute backend: Auto (GPU when available), Cpu, or Gpu.
     pub device: Device,
+    /// Number of concurrent sequence slots (`>= 1`). Each slot owns one KV cache.
+    pub max_slots: usize,
+    /// Reuse matching prompt prefixes from each slot's previous KV cache.
+    pub prompt_cache: bool,
 }
 
-/// CPU or GPU execution backend behind the engine mutex.
+impl Default for EngineOptions {
+    fn default() -> Self {
+        Self {
+            context_size: None,
+            device: Device::Auto,
+            max_slots: 1,
+            prompt_cache: true,
+        }
+    }
+}
+
+/// Per-slot status exposed by [`Engine::slot_statuses`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SlotStatus {
+    pub id: usize,
+    pub busy: bool,
+    pub cached_tokens: usize,
+}
+
+/// CPU or GPU execution backend behind one engine slot.
 enum RunnerBackend {
     Cpu(Runner),
     #[cfg(feature = "gpu")]
@@ -43,11 +66,19 @@ impl RunnerBackend {
         }
     }
 
-    fn capacity(&self) -> usize {
+    fn rewind(&mut self, pos: usize) {
         match self {
-            RunnerBackend::Cpu(r) => r.capacity(),
+            RunnerBackend::Cpu(r) => r.rewind(pos),
             #[cfg(feature = "gpu")]
-            RunnerBackend::Gpu(g) => g.capacity(),
+            RunnerBackend::Gpu(g) => g.rewind(pos),
+        }
+    }
+
+    fn position(&self) -> usize {
+        match self {
+            RunnerBackend::Cpu(r) => r.position(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Gpu(g) => g.position(),
         }
     }
 
@@ -112,6 +143,9 @@ pub struct GenerationStats {
     /// The caller-supplied stop string that ended generation, if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_sequence: Option<String>,
+    /// Prompt tokens served from the slot's cached KV prefix instead of prefill.
+    #[serde(default)]
+    pub cached_prompt_tokens: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,10 +226,24 @@ pub struct ModelInfo {
     /// Active compute backend, e.g. `"cpu"` or `"gpu: NVIDIA GeForce RTX 4080 (Vulkan, DiscreteGpu)"`.
     #[serde(default)]
     pub backend: String,
+    /// Number of concurrent sequence slots.
+    #[serde(default)]
+    pub max_slots: usize,
+}
+
+struct SlotPool {
+    free: Vec<usize>,
+    busy: Vec<bool>,
+    /// Token prefix currently resident in each slot's KV cache.
+    cache_tokens: Vec<Vec<u32>>,
 }
 
 struct Inner {
-    runner: Mutex<RunnerBackend>,
+    slots: Vec<Mutex<RunnerBackend>>,
+    pool: Mutex<SlotPool>,
+    pool_cv: Condvar,
+    prompt_cache: bool,
+    capacity: usize,
     tokenizer: Tokenizer,
     config: ModelConfig,
     chat_template: Option<String>,
@@ -243,18 +291,36 @@ struct WeightStats {
     quantization: Vec<String>,
 }
 
+fn cpu_backends(
+    gguf: &Arc<GgufFile>,
+    config: &ModelConfig,
+    capacity: usize,
+    slots: usize,
+) -> Result<(Vec<RunnerBackend>, String), EngineError> {
+    let mut runners = Vec::with_capacity(slots);
+    for _ in 0..slots {
+        runners.push(RunnerBackend::Cpu(Runner::new(
+            Arc::clone(gguf),
+            config.clone(),
+            capacity,
+        )?));
+    }
+    Ok((runners, "cpu".to_string()))
+}
+
 #[cfg(feature = "gpu")]
-fn load_gpu_backend(
+fn load_gpu_backends(
     gguf: &GgufFile,
     config: &ModelConfig,
     capacity: usize,
+    slots: usize,
     required: bool,
-) -> Result<(RunnerBackend, String), EngineError> {
-    match crate::gpu::GpuRunner::new(gguf, config.clone(), capacity) {
-        Ok(gpu) => {
-            let label = format!("gpu: {}", gpu.adapter_label());
-            Ok((RunnerBackend::Gpu(gpu), label))
-        }
+) -> Result<(Vec<RunnerBackend>, String), EngineError> {
+    match crate::gpu::create_gpu_runners(gguf, config, capacity, slots) {
+        Ok((runners, label)) => Ok((
+            runners.into_iter().map(RunnerBackend::Gpu).collect(),
+            format!("gpu: {label}"),
+        )),
         Err(msg) if required => Err(EngineError::Inference(format!(
             "GPU backend requested but failed to initialize: {msg}"
         ))),
@@ -263,12 +329,13 @@ fn load_gpu_backend(
 }
 
 #[cfg(not(feature = "gpu"))]
-fn load_gpu_backend(
+fn load_gpu_backends(
     _gguf: &GgufFile,
     _config: &ModelConfig,
     _capacity: usize,
+    _slots: usize,
     required: bool,
-) -> Result<(RunnerBackend, String), EngineError> {
+) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let msg =
         "GPU support is not compiled in (build loki-engine with the `gpu` feature)".to_string();
     if required {
@@ -277,6 +344,24 @@ fn load_gpu_backend(
         )))
     } else {
         Err(EngineError::Inference(msg))
+    }
+}
+
+fn load_backends(
+    gguf: &Arc<GgufFile>,
+    config: &ModelConfig,
+    capacity: usize,
+    slots: usize,
+    device: Device,
+) -> Result<(Vec<RunnerBackend>, String), EngineError> {
+    let slots = slots.max(1);
+    match device {
+        Device::Cpu => cpu_backends(gguf, config, capacity, slots),
+        Device::Gpu => load_gpu_backends(gguf, config, capacity, slots, true),
+        Device::Auto => match load_gpu_backends(gguf, config, capacity, slots, false) {
+            Ok(gpu) => Ok(gpu),
+            Err(_) => cpu_backends(gguf, config, capacity, slots),
+        },
     }
 }
 
@@ -296,10 +381,81 @@ fn collect_weight_stats(gguf: &GgufFile) -> WeightStats {
     }
 }
 
+fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i < n && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
+struct SlotGuard<'a> {
+    inner: &'a Inner,
+    index: usize,
+    runner: MutexGuard<'a, RunnerBackend>,
+    cached: Vec<u32>,
+    kv_tokens: Vec<u32>,
+}
+
+impl Drop for SlotGuard<'_> {
+    fn drop(&mut self) {
+        let tokens = std::mem::take(&mut self.kv_tokens);
+        let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if self.inner.prompt_cache {
+            pool.cache_tokens[self.index] = tokens;
+        } else {
+            pool.cache_tokens[self.index].clear();
+        }
+        pool.busy[self.index] = false;
+        pool.free.push(self.index);
+        drop(pool);
+        self.inner.pool_cv.notify_one();
+    }
+}
+
+fn acquire_slot<'a>(inner: &'a Inner, prompt_ids: &[u32]) -> SlotGuard<'a> {
+    let mut pool = inner.pool.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if !pool.free.is_empty() {
+            let mut best_pos = 0usize;
+            if inner.prompt_cache {
+                let mut best_lcp = 0usize;
+                for (pos, &idx) in pool.free.iter().enumerate() {
+                    let lcp = common_prefix_len(&pool.cache_tokens[idx], prompt_ids);
+                    if lcp > best_lcp {
+                        best_lcp = lcp;
+                        best_pos = pos;
+                    }
+                }
+            }
+            let slot_idx = pool.free.remove(best_pos);
+            pool.busy[slot_idx] = true;
+            let cached = if inner.prompt_cache {
+                pool.cache_tokens[slot_idx].clone()
+            } else {
+                Vec::new()
+            };
+            drop(pool);
+            let runner = inner.slots[slot_idx]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            return SlotGuard {
+                inner,
+                index: slot_idx,
+                runner,
+                cached,
+                kv_tokens: Vec::new(),
+            };
+        }
+        pool = inner.pool_cv.wait(pool).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 impl Engine {
     pub fn load(path: impl AsRef<Path>, options: EngineOptions) -> Result<Self, EngineError> {
         let path = path.as_ref();
-        let gguf = GgufFile::open(path)?;
+        let gguf = Arc::new(GgufFile::open(path)?);
         let tokenizer = Tokenizer::from_gguf(&gguf)?;
         let config = ModelConfig::from_gguf(&gguf)?;
         if tokenizer.vocab_size() != config.n_vocab {
@@ -313,21 +469,11 @@ impl Engine {
             .unwrap_or_else(|| config.context_length.min(DEFAULT_CONTEXT_CAP));
         let stats = collect_weight_stats(&gguf);
         let chat_template = extract_template(&gguf);
-        let (runner, backend_label) = match options.device {
-            Device::Cpu => (
-                RunnerBackend::Cpu(Runner::new(gguf, config.clone(), capacity)?),
-                "cpu".to_string(),
-            ),
-            Device::Gpu => load_gpu_backend(&gguf, &config, capacity, true)?,
-            Device::Auto => match load_gpu_backend(&gguf, &config, capacity, false) {
-                Ok(gpu) => gpu,
-                Err(_) => (
-                    RunnerBackend::Cpu(Runner::new(gguf, config.clone(), capacity)?),
-                    "cpu".to_string(),
-                ),
-            },
-        };
-        let kv_cache_bytes = runner.kv_bytes();
+        let max_slots = options.max_slots.max(1);
+        let (runners, backend_label) =
+            load_backends(&gguf, &config, capacity, max_slots, options.device)?;
+        let slot_count = runners.len();
+        let kv_cache_bytes = runners[0].kv_bytes();
 
         let tokenizer_kind = match tokenizer.kind() {
             ModelKind::Bpe => "gpt2",
@@ -364,16 +510,52 @@ impl Engine {
             tokenizer_pre: tokenizer.pre_type().to_string(),
             chat_template: chat_template.is_some(),
             backend: backend_label,
+            max_slots: slot_count,
+        };
+        let slots = runners.into_iter().map(Mutex::new).collect();
+        let pool = SlotPool {
+            free: (0..slot_count).collect(),
+            busy: vec![false; slot_count],
+            cache_tokens: vec![Vec::new(); slot_count],
         };
         Ok(Self {
             inner: Arc::new(Inner {
-                runner: Mutex::new(runner),
+                slots,
+                pool: Mutex::new(pool),
+                pool_cv: Condvar::new(),
+                prompt_cache: options.prompt_cache,
+                capacity,
                 tokenizer,
                 config,
                 chat_template,
                 info,
             }),
         })
+    }
+
+    /// Per-slot busy/cache status (used by `/slots`).
+    pub fn slot_statuses(&self) -> Vec<SlotStatus> {
+        let pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
+        (0..self.inner.slots.len())
+            .map(|i| SlotStatus {
+                id: i,
+                busy: pool.busy[i],
+                cached_tokens: pool.cache_tokens[i].len(),
+            })
+            .collect()
+    }
+
+    /// Number of concurrent sequence slots.
+    pub fn max_slots(&self) -> usize {
+        self.inner.slots.len()
+    }
+
+    /// Forget every cached prompt prefix. Call while no request is running.
+    pub fn clear_prompt_cache(&self) {
+        let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
+        for tokens in pool.cache_tokens.iter_mut() {
+            tokens.clear();
+        }
     }
 
     pub fn info(&self) -> &ModelInfo {
@@ -439,15 +621,10 @@ impl Engine {
         F: FnMut(StreamEvent),
     {
         req.params.validate()?;
-        let mut runner = self
-            .inner
-            .runner
-            .lock()
-            .map_err(|_| EngineError::LockPoisoned)?;
-        runner.reset();
-        let tok = &self.inner.tokenizer;
-        let n_vocab = self.inner.config.n_vocab;
-        let capacity = runner.capacity();
+        let inner: &Inner = &self.inner;
+        let tok = &inner.tokenizer;
+        let n_vocab = inner.config.n_vocab;
+        let capacity = inner.capacity;
 
         let prompt_ids: Vec<u32> = match &req.prompt_tokens {
             Some(ids) => ids.clone(),
@@ -468,6 +645,22 @@ impl Engine {
             });
         }
 
+        let mut slot = acquire_slot(inner, &prompt_ids);
+        let runner_pos = slot.runner.position();
+        let mut reused = 0usize;
+        if inner.prompt_cache && !slot.cached.is_empty() && slot.cached.len() == runner_pos {
+            let lcp = common_prefix_len(&slot.cached, &prompt_ids);
+            reused = lcp.min(prompt_ids.len().saturating_sub(1));
+        }
+        if reused > 0 {
+            slot.runner.rewind(reused);
+            slot.kv_tokens.clear();
+            slot.kv_tokens.extend_from_slice(&prompt_ids[..reused]);
+        } else {
+            slot.runner.reset();
+            slot.kv_tokens.clear();
+        }
+
         let seed = req.params.seed.unwrap_or_else(random_seed);
         let mut rng = Rng::new(seed);
         let is_cancelled = || {
@@ -476,21 +669,25 @@ impl Engine {
                 .unwrap_or(false)
         };
 
-        // --- Prefill ---
+        // --- Prefill (reusing `reused` tokens already in the slot KV cache) ---
         let prefill_start = Instant::now();
         let mut logits: Vec<f32> = Vec::with_capacity(n_vocab);
         let mut cancelled = false;
-        for (i, &id) in prompt_ids.iter().enumerate() {
-            if i % 8 == 0 && is_cancelled() {
+        for i in reused..prompt_ids.len() {
+            if (i - reused) % 8 == 0 && is_cancelled() {
                 cancelled = true;
                 break;
             }
-            if i + 1 == prompt_ids.len() {
-                let l = runner.forward_token(id, i)?;
-                logits.extend_from_slice(l);
-            } else {
-                runner.forward_token_no_logits(id, i)?;
+            let id = prompt_ids[i];
+            {
+                if i + 1 == prompt_ids.len() {
+                    let l = slot.runner.forward_token(id, i)?;
+                    logits.extend_from_slice(l);
+                } else {
+                    slot.runner.forward_token_no_logits(id, i)?;
+                }
             }
+            slot.kv_tokens.push(id);
         }
         let prompt_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
         let prompt_tokens = prompt_ids.len();
@@ -611,10 +808,13 @@ impl Engine {
                     finish_reason = FinishReason::Cancelled;
                     break;
                 }
-                let l = runner.forward_token(next, pos)?;
+                {
+                    let l = slot.runner.forward_token(next, pos)?;
+                    logits.clear();
+                    logits.extend_from_slice(l);
+                }
+                slot.kv_tokens.push(next);
                 pos += 1;
-                logits.clear();
-                logits.extend_from_slice(l);
             }
         }
 
@@ -653,7 +853,7 @@ impl Engine {
                 }
             }
         }
-        drop(runner);
+        drop(slot);
 
         let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
         let tokens_per_second = if decode_ms > 0.0 {
@@ -670,6 +870,7 @@ impl Engine {
             finish_reason,
             seed,
             stop_sequence: matched_stop,
+            cached_prompt_tokens: reused,
         };
         on_event(StreamEvent::Done(stats.clone()));
         Ok(GenerationOutput {
@@ -768,5 +969,14 @@ mod tests {
     fn finish_reason_display() {
         assert_eq!(FinishReason::Stop.to_string(), "stop");
         assert_eq!(FinishReason::Length.as_str(), "length");
+    }
+
+    #[test]
+    fn common_prefix_len_works() {
+        assert_eq!(common_prefix_len(&[], &[1, 2]), 0);
+        assert_eq!(common_prefix_len(&[1, 2, 3], &[1, 2, 4]), 2);
+        assert_eq!(common_prefix_len(&[1, 2, 3], &[1, 2, 3]), 3);
+        assert_eq!(common_prefix_len(&[1, 2, 3], &[1, 2]), 2);
+        assert_eq!(common_prefix_len(&[5], &[6]), 0);
     }
 }

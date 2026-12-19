@@ -11,19 +11,19 @@ struct Params {
     _p1: u32,
     _p2: u32,
     _p3: u32,
-};
+}
 
 struct ForwardState {
     pos: u32,
     token: u32,
     _p0: u32,
     _p1: u32,
-};
+}
 
 @group(0) @binding(0) var<storage, read_write> act: array<f32>;
 @group(0) @binding(2) var<uniform> p: Params;
 @group(0) @binding(3) var<uniform> state: ForwardState;
-@group(0) @binding(5) var<storage, read_write> kv: array<f32>;
+@group(0) @binding(5) var<storage, read_write> kv: array<u32>;
 
 var<workgroup> red: array<f32, 256>;
 
@@ -38,7 +38,9 @@ fn main(
     let n = state.pos + 1u;
     let qbase = p.q_off + head * p.head_dim;
     let sbase = p.scores_off + head * p.score_stride;
-    let kbase = p.k_base + kvh * p.head_dim;
+    // KV rows are packed f16 pairs; k_dim is the number of u32 pairs per row.
+    let kbase = p.k_base + kvh * (p.head_dim >> 1u);
+    let d_pairs = p.head_dim >> 1u;
 
     var lmax: f32 = -3.402823e38;
     var t: u32 = lid;
@@ -47,13 +49,16 @@ fn main(
             break;
         }
         var dot: f32 = 0.0;
-        var d: u32 = 0u;
+        var dp: u32 = 0u;
         loop {
-            if (d >= p.head_dim) {
+            if (dp >= d_pairs) {
                 break;
             }
-            dot = dot + act[qbase + d] * kv[kbase + t * p.k_dim + d];
-            d = d + 1u;
+            let kk = unpack2x16float(kv[kbase + t * p.k_dim + dp]);
+            dot = dot
+                + act[qbase + 2u * dp] * kk.x
+                + act[qbase + 2u * dp + 1u] * kk.y;
+            dp = dp + 1u;
         }
         let s = dot * p.scale;
         act[sbase + t] = s;

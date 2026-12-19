@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::f64::consts::PI;
+use std::sync::Arc;
 
 use half::f16;
 use loki_gguf::quant::dot_row;
@@ -153,7 +154,7 @@ impl Scratch {
 
 /// Mutable inference state for one loaded model (weights + KV cache + scratch).
 pub struct Runner {
-    gguf: GgufFile,
+    gguf: Arc<GgufFile>,
     cfg: ModelConfig,
     kv: KvCache,
     layers: Vec<Layer1D>,
@@ -165,7 +166,11 @@ pub struct Runner {
 }
 
 impl Runner {
-    pub fn new(gguf: GgufFile, cfg: ModelConfig, capacity: usize) -> Result<Self, EngineError> {
+    pub fn new(
+        gguf: Arc<GgufFile>,
+        cfg: ModelConfig,
+        capacity: usize,
+    ) -> Result<Self, EngineError> {
         validate_model(&gguf, &cfg)?;
         let (rope_freqs, rope_attn_factor) = build_rope_freqs(&cfg);
         let kv = KvCache::new(&cfg, capacity)?;
@@ -234,6 +239,11 @@ impl Runner {
         self.kv.reset();
     }
 
+    /// Rewind the KV position to reuse a cached prefix (`pos <= current position`).
+    pub fn rewind(&mut self, pos: usize) {
+        self.kv.pos = pos.min(self.kv.pos);
+    }
+
     pub fn capacity(&self) -> usize {
         self.kv.capacity()
     }
@@ -283,7 +293,7 @@ impl Runner {
             });
         }
         forward_impl(
-            &self.gguf,
+            self.gguf.as_ref(),
             &self.cfg,
             &mut self.kv,
             &self.layers,

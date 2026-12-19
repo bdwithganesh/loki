@@ -210,6 +210,14 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
     s.push_str("# HELP loki:max_concurrency Configured execution lanes\n");
     s.push_str("# TYPE loki:max_concurrency gauge\n");
     s.push_str(&format!("loki:max_concurrency {max_concurrency}\n"));
+    s.push_str(
+        "# HELP loki:prefix_cache_hit_tokens_total Prompt tokens reused from slot prefix caches\n",
+    );
+    s.push_str("# TYPE loki:prefix_cache_hit_tokens_total counter\n");
+    s.push_str(&format!(
+        "loki:prefix_cache_hit_tokens_total {}\n",
+        state.prefix_cache_hit_tokens_total()
+    ));
     s.push_str("# HELP loki:uptime_seconds Seconds since the model became ready\n");
     s.push_str("# TYPE loki:uptime_seconds gauge\n");
     s.push_str(&format!("loki:uptime_seconds {:.3}\n", uptime));
@@ -233,23 +241,29 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
 
 pub async fn slots(State(state): State<AppState>) -> Response {
     let n_ctx = context_capacity(&state);
-    let (active, prompt_tokens, generated) = state.slot_snapshot();
+    if let Ok(engine) = state.require_engine() {
+        let arr: Vec<Value> = engine
+            .slot_statuses()
+            .into_iter()
+            .map(|s| {
+                json!({
+                    "id": s.id,
+                    "is_processing": s.busy,
+                    "n_ctx": n_ctx,
+                    "n_prompt_tokens": s.cached_tokens,
+                    "n_prompt_tokens_cache": s.cached_tokens,
+                    "n_predicted": 0,
+                    "speculative": false,
+                    "retained": s.cached_tokens > 0,
+                })
+            })
+            .collect();
+        return Json(Value::Array(arr)).into_response();
+    }
     let max = state.max_concurrency();
-    let mut arr = Vec::with_capacity(max);
-    for id in 0..max {
-        if id == 0 {
-            arr.push(json!({
-                "id": 0,
-                "is_processing": active,
-                "n_ctx": n_ctx,
-                "n_prompt_tokens": prompt_tokens,
-                "n_prompt_tokens_cache": 0,
-                "n_predicted": generated,
-                "speculative": false,
-                "retained": false,
-            }));
-        } else {
-            arr.push(json!({
+    let arr: Vec<Value> = (0..max)
+        .map(|id| {
+            json!({
                 "id": id,
                 "is_processing": false,
                 "n_ctx": n_ctx,
@@ -258,9 +272,9 @@ pub async fn slots(State(state): State<AppState>) -> Response {
                 "n_predicted": 0,
                 "speculative": false,
                 "retained": false,
-            }));
-        }
-    }
+            })
+        })
+        .collect();
     Json(Value::Array(arr)).into_response()
 }
 
@@ -346,7 +360,7 @@ pub async fn load_snapshot(State(state): State<AppState>) -> Response {
         "counters": {
             "computed_prefill_tokens": prompt_tokens,
             "committed_decode_tokens": predicted_tokens,
-            "reused_prompt_tokens": 0,
+            "reused_prompt_tokens": state.prefix_cache_hit_tokens_total(),
             "decode_rounds": decode_rounds,
         },
     }))
@@ -372,6 +386,9 @@ pub async fn clear_cache(State(state): State<AppState>) -> Response {
             Json(json!({"error": {"message": "A request is currently running.", "type": "cache_busy", "code": "cache_busy"}})),
         )
             .into_response();
+    }
+    if let Ok(engine) = state.require_engine() {
+        engine.clear_prompt_cache();
     }
     Json(json!({"model": state.model_alias(), "cleared": true})).into_response()
 }
@@ -606,7 +623,7 @@ fn llama_completion_json(
         "stopping_word": stopping_word,
         "tokens_predicted": output.stats.completion_tokens,
         "tokens_evaluated": output.stats.prompt_tokens,
-        "tokens_cached": 0,
+        "tokens_cached": output.stats.cached_prompt_tokens,
         "prompt": prompt_text,
         "generation_settings": settings,
         "has_new_line": content.contains('\n'),
@@ -823,6 +840,7 @@ pub async fn completion(
             finish_reason: FinishReason::Length,
             seed: params.seed.unwrap_or(0),
             stop_sequence: None,
+            cached_prompt_tokens: 0,
         };
         let out = GenerationOutput {
             content: String::new(),

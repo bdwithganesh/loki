@@ -14,7 +14,7 @@ pub use config::{Device, ModelConfig, RopeScaling, SUPPORTED_ARCHITECTURES};
 pub use forward::{KvCache, Runner};
 pub use generate::{
     Engine, EngineOptions, FinishReason, GenerateRequest, GenerationOutput, GenerationStats,
-    ModelInfo, StreamEvent,
+    ModelInfo, SlotStatus, StreamEvent,
 };
 pub use sampler::{sample_token, Rng, SamplingParams};
 

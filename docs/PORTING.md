@@ -15,7 +15,7 @@ used and judged honestly.
 |---|---|
 | Native file format | Upstream `.ninfer` (v3/v4) is **not** read. Loki reads **GGUF v1–v3** natively with mmap. |
 | Execution device | Upstream: custom CUDA/C++ engine with sm75–sm120a kernels and multi-GPU. Loki: **CPU** (Rayon + AVX2/FMA kernels) and a **pure-Rust GPU backend via wgpu/WGSL** (Vulkan/DX12/Metal) for dense `llama`/`mistral`/`qwen2`/`qwen3` models. Device selection: `--device auto|cpu|gpu` / `LOKI_DEVICE` / `LOKI_GPU_ADAPTER`, and `loki devices` lists adapters. MoE models are CPU-only on the GPU path. |
-| Multi-tier offload (GPU/CPU/RAM/disk) | **Not ported.** Loki has no host/disk expert or KV offloading, no partial layer offload, and no paged KV tiers. Its GPU backend requires the whole model (dequantized to f32) and KV cache to fit in VRAM; otherwise `--device auto` falls back to CPU. |
+| Multi-tier offload (GPU/CPU/RAM/disk) | **Partially ported.** CPU mode uses mmap so weights are demand-paged between disk and RAM and shared across CPU slots; GPU mode shares one f32 weight copy per process across slots with per-slot packed f16 KV; `--device auto` falls back to CPU when whole-model GPU init fails. **Not ported:** layer-wise partial GPU offload (`--gpu-layers`), quantized GPU weights, pinned host caches, expert RAM/disk tiers, paged KV tiers. |
 | Inference engine | Working dense + top-k MoE transformer forward pass, f16 KV cache, GQA, RoPE (none/linear/yarn), RMSNorm, SwiGLU, QK-norm, q/k/v/o biases, tied embeddings. |
 | Sampling | temperature, top-k, top-p, min-p, repetition/frequency/presence penalties, seeds, stop strings/token ids, `ignore_eos`. |
 | Tokenizer | GPT-2 byte-level BPE and SentencePiece (`llama`), streaming UTF-8 decode. |
@@ -65,12 +65,12 @@ GGUF quantizations supported for matrix/vector tensors (`loki-gguf/src/quant.rs`
 | GGUF loading | Partially matches llama.cpp's GGUF reader: v1–v3 metadata, aligned tensor data, mmap. |
 | CUDA kernels, tensor cores, CUDA graphs, multi-GPU, NVLink | **Not ported.** CPU forward pass plus portable wgpu/WGSL compute kernels for dense architectures only. No CUDA-specific or GSQ-RCO kernels, no Qwen4/DeepSeek-V4.1 executors. |
 | CPU SIMD/threading | Runtime-dispatched AVX2+FMA dot kernels (x86_64) for Q4_0, Q4_K, Q5_0, Q6_K, Q8_0; portable scalar/autovectorized fallback for all other supported types. Rayon parallelizes only large projections (heuristic: ≥4 MiB of weight bytes), since waking the pool costs more than a small layer matrix. |
-| KV cache quantization (`int8`, etc.) | **Not ported.** KV cache is f16. |
-| Prefix/context cache, slot save/restore persistence, host cache, disk tier | **Not ported.** `/slots` is informational; `/v1/cache/clear` is a no-op that returns `cleared: true` unless a request is running. |
+| KV cache quantization (`int8`, etc.) | **Partially ported.** CPU KV is f16; GPU KV is packed f16 pairs (2 bytes/value, matching CPU precision). No int8/fp8/fp4 KV formats. |
+| Prefix/context cache, slot save/restore persistence, host cache, disk tier | **Partially ported.** Each sequence slot keeps a KV prefix cache across requests and reuses the longest matching token prefix (reported in usage/metrics/`slots`), and `/v1/cache/clear` clears it. **Not ported:** cross-slot prefix sharing, host-memory KV images, disk KV tier, save/restore persistence, eviction policies, prompt-cache keys/markers. |
 | Speculative decoding (`mtp`, `dflash`, `dflash2`, `dspine`, draft tokens, lm-head draft) | **Not ported.** |
 | LoRA adapters, control vectors, prompt grafts | **Not ported.** |
 | Model suspend/resume (`--model-suspend`) | **Not ported.** `/v1/models/{id}/residency` reports `resident`, `suspend_supported: false`. |
-| Continuous batching / parallel slots / admission queue | **Not ported.** One global engine mutex serializes requests; one execution lane. |
+| Continuous batching / parallel slots / admission queue | **Partially ported.** Up to `--max-concurrency` (default 6 for `loki serve`) independent sequence slots with their own KV/scratch buffers run concurrently; GPU slots share one uploaded copy of the weights. Requests waiting when all slots are busy block in a slot queue. **Not ported:** fused multi-sequence batch kernels, shared/page-aligned KV pools, admission/overload responses, queue timeouts. |
 | Structured output (JSON schema, grammars, guided decoding, banned scripts/words) | **Not ported.** Requests asking for non-text `response_format`, `grammar`, or `json_schema` are rejected with `400 unsupported_parameter`. |
 | `logit_bias`, logprobs / prompt logprobs | **Not supported.** Non-zero `logit_bias` and `logprobs > 0` are rejected where handled; chat `logprobs: true` is rejected. |
 | Vision / video / audio / media URLs / embeddings | **Not ported.** Content parts of image/video/audio type are rejected with a clear text-only error. |
@@ -163,7 +163,7 @@ toggles, WebUI flags, config file loading, and model conversion/quantization com
 
 ## Verification
 
-- `cargo test --workspace`: 43 unit tests pass (GGUF 11, tokenizer 5, engine 10, registry 4,
+- `cargo test --workspace`: 44 unit tests pass (GGUF 11, tokenizer 5, engine 11, registry 4,
   server 13). Tests include AVX2-vs-scalar equivalence for all five SIMD kernels, a Q6_K signed-scale
   regression test, tokenizer round-trips (including streaming special-token preservation),
   chat/thinking/stop parsing, resumable local downloads, server message/block conversion, sampling
@@ -171,8 +171,16 @@ toggles, WebUI flags, config file loading, and model conversion/quantization com
 - **GPU backend verified on NVIDIA GeForce RTX 4080 (Vulkan, release build):** SmolLM2-135M
   ~143 tok/s decode; Qwen2.5-0.5B ~121 tok/s; Qwen3-0.6B ~96 tok/s (64-token greedy, ctx 512).
   Greedy 16-token raw outputs on all three models were byte-identical between CPU and GPU backends.
-  The full OpenAI/Anthropic/llama.cpp server test suite passed with `--device gpu`.
-  GPU load times were 0.8–1.7 s; weights are dequantized to f32 on the GPU (~2.5 GB for Qwen2.5-0.5B).
+  The full OpenAI/Anthropic/llama.cpp server test suite passed with `--device gpu` and with 6 slots.
+  GPU load times were 0.8–1.7 s; weights are dequantized to f32 on the GPU (~2.5 GB for Qwen2.5-0.5B)
+  and shared across slots; per-slot GPU KV is packed f16 (2 bytes/value).
+- **Prompt cache & 6-agent concurrency verified (Qwen2.5-0.5B, GPU, 6 slots, ctx 1024):** repeated
+  completion reused 4 cached prompt tokens; multi-turn chat reused 40; Anthropic reported
+  `cache_read_input_tokens: 35`; `/v1/cache/clear` cleared slot caches; six concurrent agents all
+  succeeded (round 2 reused 186 cached prompt tokens, ~110 completion tok/s on a tiny workload).
+  CPU 6-slot concurrency and prefix reuse also verified; Qwen3-0.6B ran with 6 slots at 8192 context.
+- If a model uses an unsupported architecture/feature/quant type, loading fails with a specific
+  error naming the missing tensor or architecture rather than producing garbage output.
 - `cargo check --workspace` is warning-free.
 - Real-model smoke tests:
   - **SmolLM2-135M-Instruct Q4_K_M** (`llama`, tied output, Q5_0/Q6_K/Q8_0/Q4_K): raw completion

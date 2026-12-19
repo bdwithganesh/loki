@@ -76,6 +76,7 @@ pub struct Counters {
     pub prompt_nanos_total: AtomicU64,
     pub predicted_nanos_total: AtomicU64,
     pub decode_rounds_total: AtomicU64,
+    pub prefix_cache_hit_tokens_total: AtomicU64,
 }
 
 impl Counters {
@@ -94,6 +95,8 @@ impl Counters {
             Ordering::Relaxed,
         );
         self.decode_rounds_total.fetch_add(1, Ordering::Relaxed);
+        self.prefix_cache_hit_tokens_total
+            .fetch_add(stats.cached_prompt_tokens as u64, Ordering::Relaxed);
     }
 
     pub fn record_failure(&self) {
@@ -333,6 +336,13 @@ impl AppState {
         self.inner.counters.record_success(stats);
     }
 
+    pub fn prefix_cache_hit_tokens_total(&self) -> u64 {
+        self.inner
+            .counters
+            .prefix_cache_hit_tokens_total
+            .load(Ordering::Relaxed)
+    }
+
     /// `(is_processing, prompt_tokens, generated_tokens)` for slot 0.
     pub fn slot_snapshot(&self) -> (bool, usize, usize) {
         match self.inner.slot.lock() {
@@ -385,10 +395,13 @@ pub fn spawn_model_load(
     device: Device,
 ) -> tokio::sync::oneshot::Receiver<String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let max_slots = state.max_concurrency();
     tokio::task::spawn_blocking(move || {
         let options = EngineOptions {
             context_size,
             device,
+            max_slots,
+            prompt_cache: true,
         };
         match Engine::load(&model_path, options) {
             Ok(engine) => {
