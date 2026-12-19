@@ -30,6 +30,13 @@ use loki_tokenizer::Tokenizer;
 use serde_json::Value;
 
 const MAX_SCHEMA_DEPTH: usize = 32;
+/// Maximum UTF-8 byte length of a property name (keys of `properties` and names in
+/// `required`). Bounds key-trie size and recursive-stack-independent path work.
+const MAX_PROPERTY_NAME_BYTES: usize = 256;
+/// Maximum canonical JSON byte length of one `enum`/`const` literal.
+const MAX_ENUM_LITERAL_BYTES: usize = 4096;
+/// Maximum total canonical bytes of all matching `enum` literals in one schema node.
+const MAX_ENUM_TOTAL_BYTES: usize = 64 * 1024;
 
 const T_OBJECT: u8 = 1 << 0;
 const T_ARRAY: u8 = 1 << 1;
@@ -82,7 +89,9 @@ struct KeyNode {
     edges: Vec<(u8, u32)>,
     terminal: Option<KeyTerminal>,
     /// Bitmask of all declared-property bits reachable from this trie node
-    /// (including `terminal`).
+    /// (including `terminal`). Maintained incrementally by `key_insert` (the
+    /// bit is OR-ed into every node along the inserted key's path), so mask
+    /// computation is iterative and never recurses over key length.
     terminals_mask: u64,
 }
 
@@ -213,20 +222,15 @@ impl Compiler {
         id
     }
 
-    fn refresh_key_masks(&mut self, node: u32) -> u64 {
-        let mut mask = self.keys[node as usize]
-            .terminal
-            .map_or(0, |term| 1u64 << term.prop_bit);
-        let edges = self.keys[node as usize].edges.clone();
-        for (_, next) in edges {
-            mask |= self.refresh_key_masks(next);
-        }
-        self.keys[node as usize].terminals_mask = mask;
-        mask
-    }
-
+    /// Insert one declared property key, OR-ing its property bit into the
+    /// `terminals_mask` of every trie node on the path (including the terminal
+    /// node). Because bits are unique per property and the trie only grows,
+    /// this yields exactly the set of property bits reachable from each node
+    /// without any post-insertion recursive traversal.
     fn key_insert(&mut self, root: u32, content: &[u8], term: KeyTerminal) {
+        let bit = 1u64 << term.prop_bit;
         let mut node = root;
+        self.keys[node as usize].terminals_mask |= bit;
         for &b in content {
             let existing = self.keys[node as usize]
                 .edges
@@ -240,6 +244,7 @@ impl Compiler {
                 self.keys[node as usize].edges.push((b, next));
                 next
             };
+            self.keys[node as usize].terminals_mask |= bit;
         }
         self.keys[node as usize].terminal = Some(term);
     }
@@ -303,7 +308,20 @@ impl Compiler {
             let map = value
                 .as_object()
                 .ok_or_else(|| "schema 'properties' must be an object".to_string())?;
+            // Reject excessive property counts before compiling children or
+            // building the key trie (same limit/message as the post-check below).
+            if types & T_OBJECT != 0 && map.len() > 64 {
+                return Err(
+                    "schemas with more than 64 properties per object are not supported".to_string(),
+                );
+            }
             for (name, child_schema) in map {
+                if name.len() > MAX_PROPERTY_NAME_BYTES {
+                    return Err(format!(
+                        "schema property name is too long ({} bytes; maximum is {MAX_PROPERTY_NAME_BYTES} bytes)",
+                        name.len()
+                    ));
+                }
                 let child = self.compile(child_schema, depth + 1)?;
                 props.push((name.clone(), child));
             }
@@ -318,14 +336,23 @@ impl Compiler {
                 let name = item
                     .as_str()
                     .ok_or_else(|| "schema 'required' must contain only strings".to_string())?;
+                if name.len() > MAX_PROPERTY_NAME_BYTES {
+                    return Err(format!(
+                        "schema 'required' name is too long ({} bytes; maximum is {MAX_PROPERTY_NAME_BYTES} bytes)",
+                        name.len()
+                    ));
+                }
                 if !required.iter().any(|existing| existing == name) {
+                    // Fail as soon as the 65th unique name appears so a large
+                    // array of duplicates cannot make deduplication quadratic.
+                    if required.len() >= 64 {
+                        return Err(
+                            "schemas with more than 64 required properties are not supported"
+                                .to_string(),
+                        );
+                    }
                     required.push(name.to_string());
                 }
-            }
-            if required.len() > 64 {
-                return Err(
-                    "schemas with more than 64 required properties are not supported".to_string(),
-                );
             }
         }
 
@@ -352,6 +379,7 @@ impl Compiler {
         };
 
         let mut enum_literals: Vec<Vec<u8>> = Vec::new();
+        let mut enum_total_bytes = 0usize;
         if let Some(value) = obj.get("enum") {
             let arr = value
                 .as_array()
@@ -362,6 +390,18 @@ impl Compiler {
             for item in arr {
                 let (kind, bytes) = primitive_info(item)?;
                 if primitive_matches(kind, types) {
+                    if bytes.len() > MAX_ENUM_LITERAL_BYTES {
+                        return Err(format!(
+                            "schema 'enum' literal is too long ({} bytes; maximum is {MAX_ENUM_LITERAL_BYTES} bytes)",
+                            bytes.len()
+                        ));
+                    }
+                    enum_total_bytes = enum_total_bytes.saturating_add(bytes.len());
+                    if enum_total_bytes > MAX_ENUM_TOTAL_BYTES {
+                        return Err(format!(
+                            "schema 'enum' literals exceed the total limit of {MAX_ENUM_TOTAL_BYTES} canonical bytes"
+                        ));
+                    }
                     enum_literals.push(bytes);
                 }
             }
@@ -381,6 +421,12 @@ impl Compiler {
                     return Err(
                         "schema 'const' value does not match its declared 'type'".to_string()
                     );
+                }
+                if bytes.len() > MAX_ENUM_LITERAL_BYTES {
+                    return Err(format!(
+                        "schema 'const' literal is too long ({} bytes; maximum is {MAX_ENUM_LITERAL_BYTES} bytes)",
+                        bytes.len()
+                    ));
                 }
                 Some(bytes)
             }
@@ -448,7 +494,6 @@ impl Compiler {
                         },
                     );
                 }
-                self.refresh_key_masks(root);
                 Some(root)
             };
             Some(ObjectSpec {
@@ -2069,5 +2114,119 @@ mod tests {
         }));
         assert!(accepts(&c, "  { \"a\" : 1 } \n\t"));
         assert!(accepts(&c, "{\n  \"a\": 1\n}"));
+    }
+
+    #[test]
+    fn rejects_oversized_property_names_required_and_enum_literals() {
+        // 30-100 KB property names must be rejected cheaply with a clear error (and the
+        // key-trie / terminal-mask update is iterative, so nothing recurses per byte).
+        for len in [MAX_PROPERTY_NAME_BYTES + 1, 4096, 100_000] {
+            let name = "a".repeat(len);
+            let mut props = serde_json::Map::new();
+            props.insert(name, json!({"type": "string"}));
+            let schema = json!({
+                "type": "object",
+                "properties": props,
+                "additionalProperties": false
+            });
+            let err = JsonConstraint::from_schema(&schema).unwrap_err();
+            assert!(err.contains("property name is too long"), "{len}: {err}");
+            assert!(
+                err.contains(&MAX_PROPERTY_NAME_BYTES.to_string()),
+                "{len}: {err}"
+            );
+        }
+        // A 256-byte name is accepted; deeper/shared prefixes exercise the incremental
+        // terminal masks maintained by key_insert.
+        let ok_name = "k".repeat(MAX_PROPERTY_NAME_BYTES);
+        let mut ok_props = serde_json::Map::new();
+        ok_props.insert(ok_name.clone(), json!({"type": "integer"}));
+        let schema = json!({
+            "type": "object",
+            "properties": ok_props,
+            "required": [ok_name.clone()],
+            "additionalProperties": false
+        });
+        let c = compile(schema);
+        assert!(accepts(&c, &format!("{{\"{ok_name}\":7}}")));
+        let prefix = "p".repeat(200);
+        let mut props = serde_json::Map::new();
+        for suffix in ["", "a", "ab", "abc", "b", "bc", "c"] {
+            props.insert(format!("{prefix}{suffix}"), json!({"type": "integer"}));
+        }
+        let shared = compile(json!({
+            "type": "object",
+            "properties": props,
+            "required": [format!("{prefix}abc")],
+            "additionalProperties": false
+        }));
+        assert!(accepts(&shared, &format!("{{\"{prefix}abc\":1}}")));
+        assert!(!accepts(&shared, &format!("{{\"{prefix}ab\":1}}"))); // missing required
+        assert!(!accepts(&shared, &format!("{{\"{prefix}abcd\":1}}"))); // undeclared key
+
+        // Long required names are rejected even when not listed in properties.
+        let long_req = "r".repeat(MAX_PROPERTY_NAME_BYTES + 1);
+        let err = JsonConstraint::from_schema(&json!({
+            "type": "object",
+            "required": [long_req]
+        }))
+        .unwrap_err();
+        assert!(err.contains("'required' name is too long"), "{err}");
+
+        // More than 64 unique required names fail early with the existing message;
+        // duplicate entries within the limit are still accepted.
+        let many_req: Vec<String> = (0..65).map(|i| format!("r{i}")).collect();
+        let err = JsonConstraint::from_schema(&json!({
+            "type": "object",
+            "required": many_req
+        }))
+        .unwrap_err();
+        assert!(err.contains("more than 64 required properties"), "{err}");
+        let ok_required = compile(json!({
+            "type": "object",
+            "properties": {"a": {"type": "integer"}},
+            "required": ["a", "a", "a"],
+            "additionalProperties": true
+        }));
+        assert!(accepts(&ok_required, r#"{"a":1}"#));
+
+        // Excessive property counts fail before trie construction.
+        let mut many_props = serde_json::Map::new();
+        for i in 0..65 {
+            many_props.insert(format!("p{i}"), json!({"type": "integer"}));
+        }
+        let err = JsonConstraint::from_schema(&json!({
+            "type": "object",
+            "properties": many_props
+        }))
+        .unwrap_err();
+        assert!(err.contains("more than 64 properties"), "{err}");
+
+        // Oversized enum/const literals and oversized total enum bytes are rejected.
+        let long_lit = "e".repeat(MAX_ENUM_LITERAL_BYTES + 1);
+        let err = JsonConstraint::from_schema(&json!({
+            "type": "string",
+            "enum": [long_lit]
+        }))
+        .unwrap_err();
+        assert!(err.contains("'enum' literal is too long"), "{err}");
+        let long_lit = "e".repeat(MAX_ENUM_LITERAL_BYTES + 1);
+        let err = JsonConstraint::from_schema(&json!({
+            "type": "string",
+            "const": long_lit
+        }))
+        .unwrap_err();
+        assert!(err.contains("'const' literal is too long"), "{err}");
+        let many_lits: Vec<String> = (0..17).map(|i| format!("{i:0>4000}")).collect();
+        let err = JsonConstraint::from_schema(&json!({
+            "type": "string",
+            "enum": many_lits
+        }))
+        .unwrap_err();
+        assert!(err.contains("'enum' literals exceed"), "{err}");
+        // Normal enums/consts still work.
+        let c = compile(json!({"type": "string", "enum": ["red", "green", "blue"]}));
+        assert!(accepts(&c, "\"green\""));
+        assert!(!accepts(&c, "\"yellow\""));
     }
 }

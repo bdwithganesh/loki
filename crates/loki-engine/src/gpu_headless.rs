@@ -71,8 +71,18 @@ fn ranked_adapters() -> Vec<(wgpu::Adapter, wgpu::AdapterInfo)> {
 ///
 /// Returns `None` when wgpu exposes no non-CPU adapter or every `request_device` fails.
 pub fn open() -> Option<HeadlessGpu> {
+    open_inner(None)
+}
+
+/// Like [`open`], but request the device with explicit `required_limits` (for example
+/// `wgpu::Limits::default()` to exercise code paths that depend on conservative device limits).
+pub fn open_with_limits(required_limits: wgpu::Limits) -> Option<HeadlessGpu> {
+    open_inner(Some(required_limits))
+}
+
+fn open_inner(required_limits: Option<wgpu::Limits>) -> Option<HeadlessGpu> {
     for (adapter, info) in ranked_adapters() {
-        let limits = adapter.limits();
+        let limits = required_limits.clone().unwrap_or_else(|| adapter.limits());
         let requested = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("loki-headless"),

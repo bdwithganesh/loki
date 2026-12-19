@@ -114,7 +114,8 @@ pub struct SlotSnapshotInfo {
     pub backend: String,
     /// Total snapshot file size in bytes (header + payload).
     pub bytes: u64,
-    /// Payload bytes (KV rows only).
+    /// Payload bytes in the snapshot file: the cached token-id table (`4 * tokens` bytes)
+    /// followed by the KV rows. Equal to `bytes - 80` and to `header.payload_len`.
     pub payload_bytes: u64,
 }
 
@@ -343,22 +344,51 @@ fn payload_bytes_dims(
 }
 
 pub(crate) fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(FNV_PRIME);
+    // FNV-1a is inherently serial per byte (each step's multiply depends on the previous
+    // step), so the only available speedup is loop-overhead removal: process eight bytes per
+    // iteration explicitly, then the tail. Output is bit-identical to the byte-at-a-time loop.
+    macro_rules! step {
+        ($byte:expr) => {{
+            hash ^= $byte as u64;
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }};
+    }
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        step!(chunk[0]);
+        step!(chunk[1]);
+        step!(chunk[2]);
+        step!(chunk[3]);
+        step!(chunk[4]);
+        step!(chunk[5]);
+        step!(chunk[6]);
+        step!(chunk[7]);
+    }
+    for &byte in chunks.remainder() {
+        step!(byte);
+    }
+    hash
+}
+
+/// FNV-1a 64 checksum over the zeroed-checksum header followed by `parts` in order.
+fn snapshot_checksum_parts(header: &SnapshotHeader, parts: &[&[u8]]) -> u64 {
+    let mut zeroed = *header;
+    zeroed.checksum = 0;
+    let hbytes = zeroed.encode();
+    let mut hash = fnv1a_update(FNV_OFFSET, &hbytes);
+    for part in parts {
+        hash = fnv1a_update(hash, part);
     }
     hash
 }
 
 fn snapshot_checksum(header: &SnapshotHeader, payload: &[u8]) -> u64 {
-    let mut zeroed = *header;
-    zeroed.checksum = 0;
-    let hbytes = zeroed.encode();
-    let hash = fnv1a_update(FNV_OFFSET, &hbytes);
-    fnv1a_update(hash, payload)
+    snapshot_checksum_parts(header, &[payload])
 }
 
-/// Serialize a complete snapshot file (header + payload) with checksum.
+/// Serialize a complete snapshot file (header + payload) with checksum. Kept as the reference
+/// implementation for tests of the streaming [`write_snapshot_parts`] path.
+#[cfg(test)]
 pub(crate) fn encode_snapshot(
     mut header: SnapshotHeader,
     payload: &[u8],
@@ -505,9 +535,54 @@ fn io_err(path: &Path, action: &str, err: std::io::Error) -> EngineError {
     EngineError::SnapshotIo(format!("failed to {action} '{}': {err}", path.display()))
 }
 
-/// Atomically write snapshot bytes to `path` via a sibling temp file
-/// (`write` + `sync_all` + rename). Parent directories are created if needed.
-pub(crate) fn write_snapshot_file(path: &Path, bytes: &[u8]) -> Result<(), EngineError> {
+/// Rename `from` over `to` without ever removing `to` first.
+///
+/// `std::fs::rename` calls `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` on Windows and `rename(2)`
+/// on Unix, so a successful call atomically replaces an existing destination. Windows can
+/// report transient sharing/lock violations while another handle briefly has the destination
+/// open; those are retried with a short backoff. On final failure the error is returned and the
+/// destination (if any) is left untouched.
+fn replace_snapshot_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    const MAX_ATTEMPTS: u32 = 12;
+    let mut delay_ms = 2u64;
+    let mut attempt = 0u32;
+    loop {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                attempt += 1;
+                if !is_transient_replace_error(&err) || attempt >= MAX_ATTEMPTS {
+                    return Err(err);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                delay_ms = (delay_ms * 2).min(50);
+            }
+        }
+    }
+}
+
+fn is_transient_replace_error(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33).
+        if matches!(err.raw_os_error(), Some(32) | Some(33)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Create a sibling temp file, fill it with `write_body`, `sync_all` it, and atomically replace
+/// `path` via [`replace_snapshot_file`]. Parent directories are created if needed. The temp file
+/// is removed on any failure and the destination is never deleted before its replacement is in
+/// place. Returns the byte count reported by `write_body`.
+fn write_temp_and_rename(
+    path: &Path,
+    write_body: impl FnOnce(&mut File) -> std::io::Result<u64>,
+) -> Result<u64, EngineError> {
     let file_name = path.file_name().ok_or_else(|| {
         EngineError::SnapshotIo(format!(
             "snapshot path '{}' has no file name",
@@ -549,30 +624,64 @@ pub(crate) fn write_snapshot_file(path: &Path, bytes: &[u8]) -> Result<(), Engin
             path.display()
         ))
     })?;
-    let result = (|| -> std::io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        match fs::rename(&tmp_path, path) {
-            Ok(()) => Ok(()),
-            Err(rename_err) => {
-                // Windows does not replace an existing destination on rename.
-                #[cfg(windows)]
-                {
-                    if path.exists() {
-                        fs::remove_file(path)?;
-                        return fs::rename(&tmp_path, path);
-                    }
-                }
-                Err(rename_err)
-            }
+    let written = match write_body(&mut file).and_then(|n| file.sync_all().map(|()| n)) {
+        Ok(n) => n,
+        Err(e) => {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(io_err(path, "write snapshot", e));
         }
-    })();
-    if let Err(e) = result {
+    };
+    drop(file);
+    if let Err(e) = replace_snapshot_file(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(io_err(path, "write snapshot", e));
     }
+    Ok(written)
+}
+
+/// Atomically write snapshot bytes to `path` via a sibling temp file
+/// (`write` + `sync_all` + rename). Parent directories are created if needed.
+#[cfg(test)]
+pub(crate) fn write_snapshot_file(path: &Path, bytes: &[u8]) -> Result<(), EngineError> {
+    write_temp_and_rename(path, |file| {
+        file.write_all(bytes)?;
+        Ok(bytes.len() as u64)
+    })?;
     Ok(())
+}
+
+/// Atomically write `header` + `parts` (payload components) to `path` without first concatenating
+/// them into one contiguous file buffer. The total length of `parts` must equal
+/// `header.payload_len`; the checksum covers the zeroed-checksum header followed by the parts in
+/// order, so the file bytes are identical to `encode_snapshot` on a concatenated payload.
+/// Returns the header (with checksum filled in) and the total file length in bytes.
+pub(crate) fn write_snapshot_parts(
+    path: &Path,
+    mut header: SnapshotHeader,
+    parts: &[&[u8]],
+) -> Result<(SnapshotHeader, u64), EngineError> {
+    let total_payload = parts
+        .iter()
+        .try_fold(0u64, |acc, part| acc.checked_add(part.len() as u64))
+        .ok_or_else(|| EngineError::InvalidSnapshot("snapshot payload size overflow".into()))?;
+    if header.payload_len != total_payload {
+        return Err(EngineError::InvalidSnapshot(format!(
+            "snapshot payload length {} does not match header {}",
+            total_payload, header.payload_len
+        )));
+    }
+    header.validate_basic()?;
+    header.checksum = snapshot_checksum_parts(&header, parts);
+    let header_bytes = header.encode();
+    let file_len = write_temp_and_rename(path, |file| {
+        file.write_all(&header_bytes)?;
+        for part in parts {
+            file.write_all(part)?;
+        }
+        Ok(HEADER_LEN as u64 + total_payload)
+    })?;
+    Ok((header, file_len))
 }
 
 /// Remove a snapshot file; a missing file is treated as already removed.
@@ -963,5 +1072,169 @@ mod tests {
             .unwrap();
         let gguf2 = GgufFile::from_bytes(b2.build().unwrap()).unwrap();
         assert_ne!(fp1, model_fingerprint(&gguf2, &cfg, 1234));
+    }
+
+    #[test]
+    fn fnv1a_unrolled_matches_bytewise_reference_and_test_vectors() {
+        let reference = |mut hash: u64, bytes: &[u8]| {
+            for &b in bytes {
+                hash ^= b as u64;
+                hash = hash.wrapping_mul(FNV_PRIME);
+            }
+            hash
+        };
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for len in 0..=257usize {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 73 + 19) as u8).collect();
+            let ours = fnv1a_update(state, &bytes);
+            assert_eq!(ours, reference(state, &bytes), "len {len}");
+            assert_eq!(
+                fnv1a_update(state, &bytes),
+                fnv1a_update(fnv1a_update(state, &bytes[..len / 2]), &bytes[len / 2..]),
+                "incremental update must match one-shot for len {len}"
+            );
+            state = ours;
+        }
+        // Published FNV-1a 64 test vectors (format/checksum compatibility).
+        assert_eq!(fnv1a_update(FNV_OFFSET, b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a_update(FNV_OFFSET, b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a_update(FNV_OFFSET, b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    fn parts_for(header: SnapshotHeader, salt: u8) -> (Vec<u8>, Vec<u8>) {
+        let tokens_len = header.tokens as usize * 4;
+        let tok: Vec<u8> = (0..tokens_len)
+            .map(|i| (i as u8).wrapping_mul(29).wrapping_add(salt))
+            .collect();
+        let kv: Vec<u8> = (0..(header.payload_len as usize - tokens_len))
+            .map(|i| (i as u8).wrapping_mul(53).wrapping_add(salt ^ 0x5a))
+            .collect();
+        (tok, kv)
+    }
+
+    #[test]
+    fn write_snapshot_parts_matches_encode_and_replaces_existing_atomically() {
+        let path = temp_path("parts.lokikv");
+        let header_a = test_header(KvCacheType::F16, 2);
+        let header_b = test_header(KvCacheType::Int8, 5);
+        // Write three snapshots to the same path (A, B, A) so every write after the first
+        // atomically replaces an existing destination on Windows and Unix.
+        for (i, header) in [header_a, header_b, header_a].into_iter().enumerate() {
+            let (tok, kv) = parts_for(header, i as u8);
+            let mut payload = tok.clone();
+            payload.extend_from_slice(&kv);
+            let reference = encode_snapshot(header, &payload).unwrap();
+
+            // Stream the KV bytes as two extra segments; the file must be byte-identical to the
+            // contiguous reference encoding.
+            let third = kv.len() / 3;
+            let (k0, k1) = kv.split_at(third);
+            let (written_header, file_len) =
+                write_snapshot_parts(&path, header, &[&tok, k0, k1]).unwrap();
+            assert_eq!(file_len as usize, reference.len());
+            assert_eq!(fs::read(&path).unwrap(), reference, "iteration {i}");
+            let sf = SnapshotFile::open(&path).unwrap();
+            assert_eq!(sf.header, written_header);
+            assert_eq!(sf.file_len, reference.len() as u64);
+            assert_eq!(sf.read_payload(&path).unwrap(), payload);
+        }
+
+        // Mismatched payload length is rejected before touching the file.
+        let before = fs::read(&path).unwrap();
+        let err = write_snapshot_parts(&path, header_a, &[&[0u8; 4]]).unwrap_err();
+        assert!(matches!(err, EngineError::InvalidSnapshot(_)));
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        // Repeated overwrites (as in autosave) leave no temp files and never remove the target.
+        for i in 0..25u8 {
+            let (tok, kv) = parts_for(header_b, i);
+            write_snapshot_parts(&path, header_b, &[&tok, &kv]).unwrap();
+            assert!(SnapshotFile::open(&path).is_ok());
+        }
+        let leftovers: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn concurrent_writers_and_readers_never_observe_missing_or_partial_snapshot() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Barrier};
+
+        let path = temp_path("concurrent.lokikv");
+        // Two complete, valid snapshot variants with different payloads and token counts.
+        let variants: Vec<(SnapshotHeader, Vec<u8>, Vec<u8>, Vec<u8>)> =
+            [(8usize, 0x11u8), (5usize, 0x42u8)]
+                .into_iter()
+                .map(|(tokens, salt)| {
+                    let header = test_header(KvCacheType::Int8, tokens);
+                    let (tok, kv) = parts_for(header, salt);
+                    let mut payload = tok.clone();
+                    payload.extend_from_slice(&kv);
+                    let file = encode_snapshot(header, &payload).unwrap();
+                    (header, tok, kv, file)
+                })
+                .collect();
+        let valid_files: Vec<Vec<u8>> = variants.iter().map(|v| v.3.clone()).collect();
+        // The destination must exist before readers start: after that it may only ever be
+        // replaced atomically, never missing or partial.
+        write_snapshot_file(&path, &valid_files[0]).unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(4));
+        let mut writers = Vec::new();
+        for writer in 0..2usize {
+            let path = path.clone();
+            let start = Arc::clone(&start);
+            let variants = variants.clone();
+            writers.push(std::thread::spawn(move || {
+                start.wait();
+                for round in 0..40usize {
+                    let (header, tok, kv, _) = &variants[(round + writer) % variants.len()];
+                    write_snapshot_parts(&path, *header, &[tok, kv]).unwrap();
+                }
+            }));
+        }
+        let mut readers = Vec::new();
+        for _ in 0..2usize {
+            let path = path.clone();
+            let stop = Arc::clone(&stop);
+            let start = Arc::clone(&start);
+            let valid_files = valid_files.clone();
+            readers.push(std::thread::spawn(move || {
+                start.wait();
+                let mut observations = 0usize;
+                while !stop.load(Ordering::Relaxed) || observations == 0 {
+                    // Single atomic read of the path as an external reader would do.
+                    let bytes = match fs::read(&path) {
+                        Ok(b) => b,
+                        Err(e) => panic!("reader observed missing/unreadable snapshot: {e}"),
+                    };
+                    assert!(
+                        valid_files.contains(&bytes),
+                        "reader observed partial or torn snapshot ({} bytes)",
+                        bytes.len()
+                    );
+                    observations += 1;
+                }
+                assert!(observations > 0);
+            }));
+        }
+        for w in writers {
+            w.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+        // Final state is a complete valid snapshot that passes the normal loader + checksum.
+        let sf = SnapshotFile::open(&path).unwrap();
+        let payload = sf.read_payload(&path).unwrap();
+        assert_eq!(payload.len() as u64, sf.header.payload_len);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

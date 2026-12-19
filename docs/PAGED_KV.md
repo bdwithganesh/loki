@@ -211,9 +211,10 @@ Outcomes:
 
 - `cargo fmt --all -- --check`: clean.
 - `cargo check --workspace --all-targets`: succeeds with zero warnings.
-- `cargo test --workspace`: **315 unit/integration tests passed** (CLI 10, engine 127, GGUF 70,
-  loki-io 49, registry 4, serve 48, tokenizer 7) plus 2 `loki-io` doctests (317 test cases).
-  Baseline before this feature was 295 + 2; the +20 engine/CLI tests are:
+- `cargo test --workspace`: **328 unit/integration tests passed** after merging master `60c9646`
+  (GGUF 70, CLI 10, tokenizer 7, engine 137, registry 4, server 51, loki-io 49) plus 2 `loki-io`
+  doctests (330 test cases). Baseline before this feature was 295 + 2; master's audit fixes add 13
+  tests and this feature adds 20 engine/CLI tests:
   - 11 `kv_page::tests` CPU tests: layout geometry/errors and canonical sizes, f16/int8
     canonical scatter/gather including tail pages, container file round-trip/bounds/mismatch
     errors, manager residency/LRU/write-back/reload and clean-eviction behavior, tight-pool
@@ -302,6 +303,40 @@ Notes:
   streamed hybrid run (`--gpu-layers 8 --kv-pool-mib 1 --kv-page-kib 256`, 4 pages of 256 KiB)
   matched baseline, as did resident hybrid `--gpu-layers 8 --kv-pool-mib 4`; hybrid
   `--speculative prompt` matched both `off` and baseline.
+
+### Post-merge audit-fix interactions (master `60c9646`)
+
+After merging master `60c9646` (audit fixes for streaming snapshots, `SlotOpGuard`, autosave
+skip/reconcile, uniform-alignment fallback, grammar schema caps, canonical `logit_bias` keys,
+Unicode-scalar completion `text_offset`, LRU `storageBarrier`, and `open_with_limits`) into
+`feat/paged-kv`, the release binary was re-verified on the RTX 4080 (Vulkan):
+
+- CLI parity: non-paged f16, resident paged pool 16, streamed paged pool 1, hybrid `--gpu-layers
+  8` paged, hybrid baseline vs paged, and int8 resident paged all produced
+  ` Paris. It is the largest city in Europe and the second largest in the world` identically to
+  the baseline binary (16 greedy tokens).
+- 6-slot eviction server (`--max-concurrency 6 --ctx-size 1024 --kv-pool-mib 8`, 6 concurrent
+  distinct prompts x 16 tokens): all outputs identical to the non-paged baseline server; `/props`
+  `kv_paging`: `evictions 2176`, `page_loads 2304`, `writebacks 2176`, `bytes_read 141557760`,
+  `bytes_written 142606336`.
+- Streamed quick server (Qwen2.5 f16 ctx 512, `--kv-pool-mib 1`, 16 tokens): output identical to
+  baseline; delta `streamed_layer_submits 384`, `page_loads 384`, `evictions 368`, `writebacks
+  368`, `bytes_read 23592960`, `bytes_written 24117248`.
+- Audit interactions under resident paged serve (`--kv-pool-mib 16 --prompt-cache-dir ...
+  --slot-save-path ...`): first request wrote a 245,920-byte auto snapshot; an identical repeat
+  returned `tokens_cached: 4` with identical text and left the auto file's SHA-256, mtime and size
+  unchanged (autosave skipped); restarting restored slot 0 with 20 cached tokens and the first
+  request returned `tokens_cached: 4` with identical output and lazy-loaded 24 pages (1,572,864
+  bytes read); manual `/slots` save (20 tokens, 245,920 bytes; `payload_bytes` 245,840), erase
+  (cached 0) and restore (cached 20) worked, and the continuation returned `tokens_cached: 4`
+  with identical output, 24 lazy page loads and reconciled the auto-persist file.
+- API/grammar fixes: `logit_bias {"01":100}` returned 400 (`canonical decimal token id without
+  leading zeros`), canonical `{"19846":100}` returned 200; a 100 KB `json_schema` property name
+  returned 400 and `/health` stayed 200; a valid JSON schema request returned 200 with
+  `finish_reason: "stop"`; non-ASCII `/v1/completions` with `logprobs: 1, echo: true` returned
+  200 with character `text_offset`s; `/props` kept existing fields and `kv_paging`.
+- Paged GPU tests under `LOKI_GPU_ADAPTER=__no_such_adapter__`: 5/5 passed with the skip
+  messages.
 
 ## Deviations from `docs/PAGED_KV_DESIGN.md`
 
