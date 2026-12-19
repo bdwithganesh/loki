@@ -400,10 +400,44 @@ requests on the same server keep speculating.
 | `loki-gguf` | GGUF parser, tensor views, quantization dequant/dot kernels, GGUF builder |
 | `loki-tokenizer` | BPE (`gpt2`) and SentencePiece (`llama`) tokenizer + streaming decoder |
 | `loki-engine` | config extraction, weight validation, CPU forward pass, wgpu GPU backend + WGSL shaders, KV cache, sampler, chat templates, generation loop |
+| `loki-io` | pure-Rust 4 KiB block I/O engine: Windows unbuffered positional I/O, MFlashKV-style two-stage batched wave pipeline, per-request statuses, multi-link scheduling |
 | `loki-registry` | curated catalog + resumable Hugging Face downloader (rustls/ring) |
 | `loki-serve` | Axum server, OpenAI/Anthropic/llama.cpp handlers, SSE streaming |
 | `loki-cli` | `loki` binary |
 | `loki` | facade crate re-exporting the library crates |
+
+### Block I/O engine (`loki-io`)
+
+`loki-io` is a dependency-free, pure-Rust storage engine adapted from
+[MFlashKV](https://github.com/MiniMax-AI/MFlashKV)'s batched I/O model to Windows
+without C++/CUDA/FFI. It opens a preallocated container file with
+`FILE_FLAG_NO_BUFFERING`, moves 4096-byte-aligned `AlignedBuffer`s through
+reusable `IoBatch`es (`block`, buffer, `count`, per-request `IoStatus`) and
+executes them on independent `IoLink`s with per-link worker pools:
+
+* `submit_batches(links, batches, op)` launches each link's first wave (up to
+  `max(queue_depth - 1, 1)` requests) and returns with those slots `Pending`;
+  `finish_batches(links, batches, op)` waits wave by wave, restores buffers and
+  writes `Success`/`IoError { os_code, message }`, halting a link's later waves
+  on the first `IoError` while other links continue. Zero count leaves a link
+  idle; `count > capacity` rejects the batch (`NotCompleted`); out-of-range
+  blocks or non-1-block buffers are never submitted (`NotCompleted`).
+* Batches and links are reused across replays by changing `count`, block
+  numbers and buffers — no per-round reallocation.
+* `AlignedFile` (preallocated container file; not a raw disk), `MemoryBlocks`
+  (in-memory) and the `BlockBackend` trait for custom backends, plus POD
+  `DeviceIoRequest`/`DeviceIoStatus`/`DeviceIoBatchHeader` mirrors for future
+  device uploads.
+* **Scope:** host-issued I/O on CPU worker threads only — no GPU-initiated
+  NVMe doorbells, kernel driver or raw physical-drive access. The GPU
+  LRU/staging component uses this crate as its page fetcher.
+* **Measured (Windows 11, Ryzen 9 7950X, 1 TB NVMe, 64 MiB container, release):**
+  4 KiB random reads scale from ~14.5k IOPS at depth 1 to ~326k IOPS at depth
+  256 (32 workers); random 4 KiB unbuffered writes from ~40k to ~672k IOPS;
+  sequential 128 MiB reads/writes reach ~206k / ~630k IOPS (~0.8 / ~2.5 GiB/s).
+  See [`crates/loki-io/README.md`](crates/loki-io/README.md) for the full
+  MFlashKV mapping table, batch semantics, benchmark table and limitations, and
+  `cargo run --release -p loki-io --example bench` to reproduce.
 
 ## Verified configurations
 
@@ -902,6 +936,17 @@ constrained JSON decoding (incremental parser/validator for JSON-object mode and
 UTF-8/escape handling across token splits, unsupported keyword/type errors, duplicate-key/comma
 pruning, structural-whitespace masking, synthetic-vocabulary greedy generation and token masks),
 and the resumable downloader.
+
+`loki-io` adds 49 integration tests and 2 doctests (51 test cases: 11
+aligned-buffer invariants and allocator/concurrency stress, 9 memory-backend
+round-trip/concurrency tests, 8 container-file tests including an OS-level check
+that `FILE_FLAG_NO_BUFFERING` rejects misaligned buffers/offsets/lengths with
+error 87, 4 device POD layout tests, and 17 engine tests covering pending
+transitions, zero/excess counts, invalid requests, fault injection in
+first/middle/last waves, multi-link independence, replay without reallocation,
+atomic host-level validation errors, backend panics, drop mid-flight, an
+orphaned batch, a 4-thread stress test and an `AlignedFile` replay round-trip),
+plus the `examples/bench.rs` benchmark.
 
 ## License
 

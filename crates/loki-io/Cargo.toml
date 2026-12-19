@@ -1,0 +1,10 @@
+[package]
+name = "loki-io"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure-Rust aligned block I/O engine for Loki: unbuffered 4 KiB positional I/O, MFlashKV-style two-stage batched wave pipeline and multi-link scheduling"
+
+[dependencies]
