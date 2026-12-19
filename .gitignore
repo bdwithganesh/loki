@@ -1,0 +1,8 @@
+/target
+/models
+*.part
+*.gguf
+!crates/**/tests/fixtures/*.gguf
+.idea/
+.vscode/
+loki.log

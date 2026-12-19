@@ -1,0 +1,882 @@
+//! llama.cpp-compatible and admin endpoints: `/health`, `/props`, `/metrics`,
+//! `/slots`, `/v1/models`, `/tokenize`, `/detokenize`, `/apply-template`,
+//! `/v1/load`, `/stats` and native `/completion`.
+
+use std::convert::Infallible;
+use std::time::Duration;
+
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{Extension, Json, Path, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use futures_util::stream::{self, StreamExt};
+use loki_engine::{
+    EngineError, FinishReason, GenerationOutput, GenerationStats, SamplingParams, StreamEvent,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::common::{bad_request, classify_engine_error, engine_error, unix_now, StopSeq};
+use crate::openai::{
+    build_chat_messages, build_chat_options, completion_sampling_params, encode_prompt_value,
+    ensure_model, ChatCompletionRequest,
+};
+use crate::state::{openai_error, AppState, RequestId, SERVER_VERSION};
+use crate::stream::{collect_generation, guarded_stream, spawn_generation, GenMessage};
+
+fn context_capacity(state: &AppState) -> usize {
+    state
+        .model_info()
+        .map(|i| i.context_capacity)
+        .or(state.config().context_size)
+        .unwrap_or(0)
+}
+
+fn model_object(state: &AppState) -> Option<Value> {
+    let info = state.model_info()?;
+    let alias = state.model_alias();
+    let n_ctx = context_capacity(state);
+    let created = unix_now() - state.uptime_seconds() as i64;
+    let ftype = info.quantization.join("+");
+    Some(json!({
+        "id": alias,
+        "object": "model",
+        "created": created,
+        "owned_by": "loki",
+        "max_model_len": n_ctx,
+        "context_window": n_ctx,
+        "context_length": n_ctx,
+        "modalities": {"vision": false},
+        "architecture": {
+            "input_modalities": ["text"],
+            "output_modalities": ["text"],
+        },
+        "meta": {
+            "n_vocab": info.n_vocab,
+            "n_ctx": n_ctx,
+            "n_ctx_train": info.context_length,
+            "n_embd": info.n_embd,
+            "n_params": info.n_params,
+            "size": info.tensor_bytes,
+            "ftype": ftype,
+        },
+        "quantization": info.quantization,
+        "architecture_name": info.architecture,
+        "n_layer": info.n_layer,
+        "n_head": info.n_head,
+        "n_head_kv": info.n_head_kv,
+        "key_length": info.key_length,
+        "value_length": info.value_length,
+        "n_expert": info.n_expert,
+        "is_moe": info.is_moe,
+        "chat_template": info.chat_template,
+    }))
+}
+
+pub async fn health(State(state): State<AppState>) -> Response {
+    Json(json!({
+        "status": "ok",
+        "version": SERVER_VERSION,
+        "model": state.model_alias(),
+    }))
+    .into_response()
+}
+
+pub async fn props(State(state): State<AppState>) -> Response {
+    let n_ctx = context_capacity(&state);
+    let defaults = SamplingParams::default();
+    let body = json!({
+        "default_generation_settings": {
+            "n_ctx": n_ctx,
+            "speculative": false,
+            "params": {
+                "n_predict": defaults.max_tokens,
+                "max_tokens": defaults.max_tokens,
+                "temperature": defaults.temperature,
+                "top_k": defaults.top_k,
+                "top_p": defaults.top_p,
+                "min_p": defaults.min_p,
+                "presence_penalty": defaults.presence_penalty,
+                "frequency_penalty": defaults.frequency_penalty,
+                "seed": -1,
+            },
+        },
+        "total_slots": state.max_concurrency(),
+        "model_alias": state.model_alias(),
+        "model_path": state.config().model_path.display().to_string(),
+        "modalities": {"vision": false, "audio": false},
+        "build_info": SERVER_VERSION,
+        "endpoint_slots": true,
+        "endpoint_props": true,
+        "endpoint_metrics": true,
+        "cors_proxy_enabled": false,
+    });
+    Json(body).into_response()
+}
+
+pub async fn metrics(State(state): State<AppState>) -> Response {
+    let (
+        requests_total,
+        requests_failed,
+        requests_processing,
+        prompt_tokens,
+        predicted_tokens,
+        prompt_nanos,
+        predicted_nanos,
+        decode_rounds,
+        active,
+        max_concurrency,
+    ) = state.counters_snapshot();
+    let prompt_seconds = prompt_nanos as f64 / 1e9;
+    let predicted_seconds = predicted_nanos as f64 / 1e9;
+    let prompt_tps = if prompt_seconds > 0.0 {
+        prompt_tokens as f64 / prompt_seconds
+    } else {
+        0.0
+    };
+    let pred_tps = if predicted_seconds > 0.0 {
+        predicted_tokens as f64 / predicted_seconds
+    } else {
+        0.0
+    };
+    let busy_slots = if decode_rounds > 0 { 1.0 } else { 0.0 };
+    let uptime = state.uptime_seconds();
+    let mut s = String::new();
+    s.push_str("# HELP llamacpp:prompt_tokens_total Prompt tokens processed by prefill\n");
+    s.push_str("# TYPE llamacpp:prompt_tokens_total counter\n");
+    s.push_str(&format!("llamacpp:prompt_tokens_total {prompt_tokens}\n"));
+    s.push_str("# HELP llamacpp:prompt_seconds_total Prefill time in seconds\n");
+    s.push_str("# TYPE llamacpp:prompt_seconds_total counter\n");
+    s.push_str(&format!(
+        "llamacpp:prompt_seconds_total {:.6}\n",
+        prompt_seconds
+    ));
+    s.push_str("# HELP llamacpp:tokens_predicted_total Tokens generated by decode\n");
+    s.push_str("# TYPE llamacpp:tokens_predicted_total counter\n");
+    s.push_str(&format!(
+        "llamacpp:tokens_predicted_total {predicted_tokens}\n"
+    ));
+    s.push_str("# HELP llamacpp:tokens_predicted_seconds_total Decode time in seconds\n");
+    s.push_str("# TYPE llamacpp:tokens_predicted_seconds_total counter\n");
+    s.push_str(&format!(
+        "llamacpp:tokens_predicted_seconds_total {:.6}\n",
+        predicted_seconds
+    ));
+    s.push_str("# HELP llamacpp:prompt_tokens_seconds Prompt processing tokens per second\n");
+    s.push_str("# TYPE llamacpp:prompt_tokens_seconds gauge\n");
+    s.push_str(&format!(
+        "llamacpp:prompt_tokens_seconds {:.4}\n",
+        prompt_tps
+    ));
+    s.push_str("# HELP llamacpp:predicted_tokens_seconds Token generation tokens per second\n");
+    s.push_str("# TYPE llamacpp:predicted_tokens_seconds gauge\n");
+    s.push_str(&format!(
+        "llamacpp:predicted_tokens_seconds {:.4}\n",
+        pred_tps
+    ));
+    s.push_str("# HELP llamacpp:n_decode_total Decode rounds executed\n");
+    s.push_str("# TYPE llamacpp:n_decode_total counter\n");
+    s.push_str(&format!("llamacpp:n_decode_total {decode_rounds}\n"));
+    s.push_str("# HELP llamacpp:n_busy_slots_per_decode Average active slots per decode\n");
+    s.push_str("# TYPE llamacpp:n_busy_slots_per_decode gauge\n");
+    s.push_str(&format!(
+        "llamacpp:n_busy_slots_per_decode {:.4}\n",
+        busy_slots
+    ));
+    s.push_str("# HELP llamacpp:kv_cache_usage_ratio Retained KV-cache share\n");
+    s.push_str("# TYPE llamacpp:kv_cache_usage_ratio gauge\n");
+    s.push_str("llamacpp:kv_cache_usage_ratio 0\n");
+    s.push_str("# HELP llamacpp:kv_cache_tokens Tokens held in the KV cache\n");
+    s.push_str("# TYPE llamacpp:kv_cache_tokens gauge\n");
+    s.push_str("llamacpp:kv_cache_tokens 0\n");
+    s.push_str("# HELP llamacpp:requests_processing Requests occupying an execution lane\n");
+    s.push_str("# TYPE llamacpp:requests_processing gauge\n");
+    s.push_str(&format!("llamacpp:requests_processing {active}\n"));
+    s.push_str("# HELP llamacpp:requests_deferred Requests waiting for admission\n");
+    s.push_str("# TYPE llamacpp:requests_deferred gauge\n");
+    s.push_str("llamacpp:requests_deferred 0\n");
+    s.push_str("# HELP loki:requests_total Completed requests\n");
+    s.push_str("# TYPE loki:requests_total counter\n");
+    s.push_str(&format!("loki:requests_total {requests_total}\n"));
+    s.push_str("# HELP loki:requests_failed_total Failed requests\n");
+    s.push_str("# TYPE loki:requests_failed_total counter\n");
+    s.push_str(&format!("loki:requests_failed_total {requests_failed}\n"));
+    s.push_str("# HELP loki:requests_processing In-flight requests\n");
+    s.push_str("# TYPE loki:requests_processing gauge\n");
+    s.push_str(&format!("loki:requests_processing {requests_processing}\n"));
+    s.push_str("# HELP loki:max_concurrency Configured execution lanes\n");
+    s.push_str("# TYPE loki:max_concurrency gauge\n");
+    s.push_str(&format!("loki:max_concurrency {max_concurrency}\n"));
+    s.push_str("# HELP loki:uptime_seconds Seconds since the model became ready\n");
+    s.push_str("# TYPE loki:uptime_seconds gauge\n");
+    s.push_str(&format!("loki:uptime_seconds {:.3}\n", uptime));
+    s.push_str("# HELP loki:model_loaded Whether the model is ready\n");
+    s.push_str("# TYPE loki:model_loaded gauge\n");
+    s.push_str("loki:model_loaded 1\n");
+
+    let mut resp = (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        s,
+    )
+        .into_response();
+    resp.headers_mut()
+        .insert("x-loki-version", HeaderValue::from_static(SERVER_VERSION));
+    resp
+}
+
+pub async fn slots(State(state): State<AppState>) -> Response {
+    let n_ctx = context_capacity(&state);
+    let (active, prompt_tokens, generated) = state.slot_snapshot();
+    let max = state.max_concurrency();
+    let mut arr = Vec::with_capacity(max);
+    for id in 0..max {
+        if id == 0 {
+            arr.push(json!({
+                "id": 0,
+                "is_processing": active,
+                "n_ctx": n_ctx,
+                "n_prompt_tokens": prompt_tokens,
+                "n_prompt_tokens_cache": 0,
+                "n_predicted": generated,
+                "speculative": false,
+                "retained": false,
+            }));
+        } else {
+            arr.push(json!({
+                "id": id,
+                "is_processing": false,
+                "n_ctx": n_ctx,
+                "n_prompt_tokens": 0,
+                "n_prompt_tokens_cache": 0,
+                "n_predicted": 0,
+                "speculative": false,
+                "retained": false,
+            }));
+        }
+    }
+    Json(Value::Array(arr)).into_response()
+}
+
+pub async fn list_models(State(state): State<AppState>) -> Response {
+    match model_object(&state) {
+        Some(obj) => Json(json!({"object": "list", "data": [obj]})).into_response(),
+        None => Json(json!({"object": "list", "data": []})).into_response(),
+    }
+}
+
+pub async fn get_model(
+    State(state): State<AppState>,
+    Extension(rid): Extension<RequestId>,
+    Path(id): Path<String>,
+) -> Response {
+    let alias = state.model_alias();
+    if id != alias {
+        return openai_error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "model_not_found",
+            format!("The model '{id}' does not exist (serving '{alias}')."),
+            &rid,
+        );
+    }
+    match model_object(&state) {
+        Some(obj) => Json(obj).into_response(),
+        None => openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            "model_not_ready",
+            "The model is not ready.",
+            &rid,
+        ),
+    }
+}
+
+pub async fn model_residency(State(state): State<AppState>) -> Response {
+    Json(json!({
+        "state": "resident",
+        "auto_resume": false,
+        "model": state.model_alias(),
+        "suspend_supported": false,
+    }))
+    .into_response()
+}
+
+pub async fn load_snapshot(State(state): State<AppState>) -> Response {
+    let (
+        _requests_total,
+        _requests_failed,
+        _processing,
+        prompt_tokens,
+        predicted_tokens,
+        _prompt_nanos,
+        _predicted_nanos,
+        decode_rounds,
+        active,
+        max_concurrency,
+    ) = state.counters_snapshot();
+    let n_ctx = context_capacity(&state);
+    Json(json!({
+        "object": "loki.load",
+        "model": state.model_alias(),
+        "uptime_seconds": state.uptime_seconds(),
+        "capacity": {
+            "max_concurrency": max_concurrency,
+            "max_pending_requests": 0,
+            "max_admitted_requests": max_concurrency,
+            "max_context": n_ctx,
+            "kv_capacity_tokens": n_ctx,
+            "kv_capacity_pages": 0,
+            "kv_page_tokens": 0,
+        },
+        "requests": {
+            "admitted": active,
+            "running": active,
+            "prefilling": 0,
+            "decode_ready": active,
+            "waiting": 0,
+            "materializing": 0,
+        },
+        "counters": {
+            "computed_prefill_tokens": prompt_tokens,
+            "committed_decode_tokens": predicted_tokens,
+            "reused_prompt_tokens": 0,
+            "decode_rounds": decode_rounds,
+        },
+    }))
+    .into_response()
+}
+
+pub async fn stats(State(state): State<AppState>) -> Response {
+    let last = state.last_stats();
+    Json(json!({
+        "object": "loki.stats",
+        "model": state.model_alias(),
+        "uptime_seconds": state.uptime_seconds(),
+        "last_generation": last,
+        "requests_processing": state.counters_snapshot().2,
+    }))
+    .into_response()
+}
+
+pub async fn clear_cache(State(state): State<AppState>) -> Response {
+    if state.counters_snapshot().2 > 0 {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": {"message": "A request is currently running.", "type": "cache_busy", "code": "cache_busy"}})),
+        )
+            .into_response();
+    }
+    Json(json!({"model": state.model_alias(), "cleared": true})).into_response()
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct TokenizeRequest {
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub parse_special: Option<bool>,
+    #[serde(default)]
+    pub with_pieces: Option<bool>,
+    #[serde(default)]
+    pub add_special: Option<bool>,
+}
+
+pub async fn tokenize(
+    State(state): State<AppState>,
+    Extension(rid): Extension<RequestId>,
+    payload: Result<Json<TokenizeRequest>, JsonRejection>,
+) -> Response {
+    let req = match payload {
+        Ok(Json(r)) => r,
+        Err(rej) => return bad_request("invalid_json", rej.body_text(), &rid),
+    };
+    let Some(text) = req.content.or(req.prompt) else {
+        return bad_request("invalid_request_error", "'content' is required", &rid);
+    };
+    let engine = match state.require_engine() {
+        Ok(e) => e,
+        Err(_) => {
+            return openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                "model_not_ready",
+                "The model is not ready.",
+                &rid,
+            )
+        }
+    };
+    let tok = engine.tokenizer();
+    let parse_special = req.parse_special.unwrap_or(true);
+    let add_special = req.add_special.unwrap_or(true);
+    let add_bos = add_special && tok.add_bos();
+    let ids = tok.encode_with_flags(&text, parse_special, add_bos, false);
+    if req.with_pieces.unwrap_or(false) {
+        let pieces: Vec<Value> = ids
+            .iter()
+            .map(|&id| json!({"id": id, "piece": tok.token(id).unwrap_or("")}))
+            .collect();
+        Json(json!({"tokens": pieces})).into_response()
+    } else {
+        Json(json!({"tokens": ids})).into_response()
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct DetokenizeRequest {
+    #[serde(default)]
+    pub tokens: Vec<u32>,
+}
+
+pub async fn detokenize(
+    State(state): State<AppState>,
+    Extension(rid): Extension<RequestId>,
+    payload: Result<Json<DetokenizeRequest>, JsonRejection>,
+) -> Response {
+    let req = match payload {
+        Ok(Json(r)) => r,
+        Err(rej) => return bad_request("invalid_json", rej.body_text(), &rid),
+    };
+    let engine = match state.require_engine() {
+        Ok(e) => e,
+        Err(_) => {
+            return openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                "model_not_ready",
+                "The model is not ready.",
+                &rid,
+            )
+        }
+    };
+    match engine.detokenize(&req.tokens, false) {
+        Ok(content) => Json(json!({"content": content})).into_response(),
+        Err(e) => engine_error(&e, &rid),
+    }
+}
+
+pub async fn apply_template(
+    State(state): State<AppState>,
+    Extension(rid): Extension<RequestId>,
+    payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
+) -> Response {
+    let req = match payload {
+        Ok(Json(r)) => r,
+        Err(rej) => return bad_request("invalid_json", rej.body_text(), &rid),
+    };
+    if let Err(resp) = ensure_model(&state, req.model.as_deref(), &rid) {
+        return resp;
+    }
+    let engine = match state.require_engine() {
+        Ok(e) => e,
+        Err(_) => {
+            return openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                "model_not_ready",
+                "The model is not ready.",
+                &rid,
+            )
+        }
+    };
+    let messages = match build_chat_messages(&req) {
+        Ok(m) => m,
+        Err(msg) => return bad_request("invalid_request_error", msg, &rid),
+    };
+    let opts = build_chat_options(&req);
+    match engine.render_chat(&messages, &opts) {
+        Ok(prompt) => Json(json!({"prompt": prompt})).into_response(),
+        Err(e) => engine_error(&e, &rid),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// llama.cpp native completion (`/completion`, `/completions`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct LlamaCompletionRequest {
+    #[serde(default)]
+    pub prompt: Option<Value>,
+    #[serde(default)]
+    pub n_predict: Option<i64>,
+    #[serde(default)]
+    pub max_tokens: Option<i64>,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default)]
+    pub top_k: Option<i64>,
+    #[serde(default)]
+    pub min_p: Option<f32>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub frequency_penalty: Option<f32>,
+    #[serde(default)]
+    pub repetition_penalty: Option<f32>,
+    #[serde(default)]
+    pub seed: Option<i64>,
+    #[serde(default)]
+    pub stop: Option<StopSeq>,
+    #[serde(default)]
+    pub stream: Option<bool>,
+    #[serde(default)]
+    pub return_tokens: Option<bool>,
+    #[serde(default)]
+    pub ignore_eos: Option<bool>,
+    #[serde(default)]
+    pub json_schema: Option<Value>,
+    #[serde(default)]
+    pub grammar: Option<String>,
+    #[serde(default)]
+    pub response_format: Option<Value>,
+    #[serde(default)]
+    pub logit_bias: Option<Value>,
+}
+
+fn timings_json(stats: &GenerationStats) -> Value {
+    let prompt_ms = stats.prompt_ms;
+    let predicted_ms = stats.decode_ms;
+    let prompt_n = stats.prompt_tokens;
+    let predicted_n = stats.completion_tokens;
+    json!({
+        "prompt_n": prompt_n,
+        "prompt_ms": prompt_ms,
+        "prompt_per_token_ms": if prompt_n > 0 { prompt_ms / prompt_n as f64 } else { 0.0 },
+        "prompt_per_second": if prompt_ms > 0.0 { prompt_n as f64 * 1000.0 / prompt_ms } else { 0.0 },
+        "predicted_n": predicted_n,
+        "predicted_ms": predicted_ms,
+        "predicted_per_token_ms": if predicted_n > 0 { predicted_ms / predicted_n as f64 } else { 0.0 },
+        "predicted_per_second": if predicted_ms > 0.0 { predicted_n as f64 * 1000.0 / predicted_ms } else { 0.0 },
+    })
+}
+
+fn generation_settings_json(params: &SamplingParams) -> Value {
+    json!({
+        "n_predict": if params.max_tokens == 0 { -1 } else { params.max_tokens as i64 },
+        "temperature": params.temperature,
+        "top_k": params.top_k,
+        "top_p": params.top_p,
+        "min_p": params.min_p,
+        "presence_penalty": params.presence_penalty,
+        "frequency_penalty": params.frequency_penalty,
+        "repetition_penalty": params.repetition_penalty,
+        "seed": params.seed.map(|s| s as i64).unwrap_or(-1),
+    })
+}
+
+fn stop_fields(output: &GenerationOutput) -> (&'static str, bool, String) {
+    match output.finish_reason {
+        FinishReason::Stop => {
+            if let Some(word) = &output.stats.stop_sequence {
+                ("word", true, word.clone())
+            } else {
+                ("eos", true, String::new())
+            }
+        }
+        FinishReason::Length => ("limit", false, String::new()),
+        FinishReason::Cancelled => ("none", false, String::new()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn llama_completion_json(
+    output: &GenerationOutput,
+    content: &str,
+    prompt_text: &str,
+    model: &str,
+    settings: &Value,
+    include_tokens: bool,
+) -> Value {
+    let (stop_type, stop, stopping_word) = stop_fields(output);
+    let mut obj = json!({
+        "content": content,
+        "stop": stop,
+        "stop_type": stop_type,
+        "stopping_word": stopping_word,
+        "tokens_predicted": output.stats.completion_tokens,
+        "tokens_evaluated": output.stats.prompt_tokens,
+        "tokens_cached": 0,
+        "prompt": prompt_text,
+        "generation_settings": settings,
+        "has_new_line": content.contains('\n'),
+        "truncated": false,
+        "id_slot": 0,
+        "model": model,
+        "timings": timings_json(&output.stats),
+    });
+    if let Some(map) = obj.as_object_mut() {
+        if include_tokens {
+            map.insert("tokens".into(), json!(output.tokens));
+        }
+    }
+    obj
+}
+
+#[derive(Clone)]
+struct LlamaStreamMeta {
+    prompt_text: String,
+    model: String,
+    settings: Value,
+}
+
+fn llama_stream(response_events: Vec<Result<Event, Infallible>>) -> Response {
+    let sse = Sse::new(stream::iter(response_events)).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(5))
+            .text("keep-alive"),
+    );
+    let mut resp = sse.into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp.headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    resp
+}
+
+fn llama_completion_sse(
+    rx: tokio::sync::mpsc::Receiver<GenMessage>,
+    guard: crate::stream::CancelGuard,
+    meta: LlamaStreamMeta,
+) -> Response {
+    let inner = Box::pin(guarded_stream(rx, guard));
+    let rest = stream::unfold((inner, meta, 0u64), |(mut inner, meta, count)| async move {
+        loop {
+            match inner.next().await {
+                None => return None,
+                Some(GenMessage::Event(StreamEvent::Delta { text, .. })) => {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let new_count = count + 1;
+                    let chunk = json!({
+                        "content": text,
+                        "tokens_predicted": new_count,
+                        "stop": false,
+                    });
+                    let ev = Ok::<Event, Infallible>(Event::default().data(chunk.to_string()));
+                    return Some((stream::iter(vec![ev]), (inner, meta, new_count)));
+                }
+                Some(GenMessage::Event(StreamEvent::Done(_))) => continue,
+                Some(GenMessage::Finished(Ok(output))) => {
+                    let full = llama_completion_json(
+                        &output,
+                        "",
+                        &meta.prompt_text,
+                        &meta.model,
+                        &meta.settings,
+                        true,
+                    );
+                    let ev = Ok(Event::default().data(full.to_string()));
+                    return Some((stream::iter(vec![ev]), (inner, meta, count)));
+                }
+                Some(GenMessage::Finished(Err(err))) => {
+                    let (_, code, msg) = classify_engine_error(&err);
+                    let chunk =
+                        json!({"error": {"message": msg, "type": "server_error", "code": code}});
+                    let ev = Ok(Event::default().data(chunk.to_string()));
+                    return Some((stream::iter(vec![ev]), (inner, meta, count)));
+                }
+            }
+        }
+    })
+    .flatten();
+    let sse = Sse::new(rest).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(5))
+            .text("keep-alive"),
+    );
+    let mut resp = sse.into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp.headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    resp
+}
+
+pub async fn completion(
+    State(state): State<AppState>,
+    Extension(rid): Extension<RequestId>,
+    payload: Result<Json<LlamaCompletionRequest>, JsonRejection>,
+) -> Response {
+    let req = match payload {
+        Ok(Json(r)) => r,
+        Err(rej) => return bad_request("invalid_json", rej.body_text(), &rid),
+    };
+    if req
+        .json_schema
+        .as_ref()
+        .map(|v| !v.is_null())
+        .unwrap_or(false)
+        || req
+            .grammar
+            .as_deref()
+            .map(|g| !g.is_empty())
+            .unwrap_or(false)
+        || req
+            .response_format
+            .as_ref()
+            .map(|v| !v.is_null())
+            .unwrap_or(false)
+    {
+        return bad_request(
+            "unsupported_parameter",
+            "structured output (grammar/json_schema/response_format) is not supported by this build",
+            &rid,
+        );
+    }
+    if let Some(bias) = &req.logit_bias {
+        let non_zero = bias
+            .as_object()
+            .map(|m| {
+                m.values()
+                    .any(|v| v.as_f64().map(|x| x != 0.0).unwrap_or(true))
+            })
+            .unwrap_or(false);
+        if non_zero {
+            return bad_request(
+                "logit_bias_not_supported",
+                "non-zero logit_bias is not supported by this build",
+                &rid,
+            );
+        }
+    }
+    let Some(prompt_value) = req.prompt.as_ref() else {
+        return bad_request("invalid_request_error", "'prompt' is required", &rid);
+    };
+    if let Value::Array(items) = prompt_value {
+        // A prompt array of strings/ids is a single mixed prompt, not several prompts.
+        let _ = items;
+    }
+    let engine = match state.require_engine() {
+        Ok(e) => e,
+        Err(_) => {
+            return openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                "model_not_ready",
+                "The model is not ready.",
+                &rid,
+            )
+        }
+    };
+    let prompt_ids = match encode_prompt_value(&engine, prompt_value) {
+        Ok(ids) => ids,
+        Err(msg) => return bad_request("invalid_request_error", msg, &rid),
+    };
+    if prompt_ids.is_empty() {
+        return engine_error(&EngineError::EmptyPrompt, &rid);
+    }
+    let capacity = engine.info().context_capacity;
+    if prompt_ids.len() > capacity {
+        return engine_error(
+            &EngineError::ContextLengthExceeded {
+                needed: prompt_ids.len(),
+                capacity,
+            },
+            &rid,
+        );
+    }
+    let limit_opt = req.n_predict.or(req.max_tokens);
+    let (params, zero) = match completion_sampling_params(
+        limit_opt,
+        req.temperature,
+        req.top_p,
+        req.top_k,
+        req.min_p,
+        req.presence_penalty,
+        req.frequency_penalty,
+        req.repetition_penalty,
+        req.seed,
+        req.stop.clone(),
+        req.ignore_eos,
+    ) {
+        Ok(v) => v,
+        Err(e) => return engine_error(&e, &rid),
+    };
+    let prompt_text = match prompt_value {
+        Value::String(s) => s.clone(),
+        _ => engine.tokenizer().decode(&prompt_ids, false),
+    };
+    let alias = state.model_alias();
+    let settings = generation_settings_json(&params);
+    let return_tokens = req.return_tokens.unwrap_or(false);
+    let streaming = req.stream.unwrap_or(false);
+
+    if zero {
+        let stats = GenerationStats {
+            prompt_tokens: prompt_ids.len(),
+            completion_tokens: 0,
+            prompt_ms: 0.0,
+            decode_ms: 0.0,
+            tokens_per_second: 0.0,
+            finish_reason: FinishReason::Length,
+            seed: params.seed.unwrap_or(0),
+            stop_sequence: None,
+        };
+        let out = GenerationOutput {
+            content: String::new(),
+            reasoning: String::new(),
+            finish_reason: FinishReason::Length,
+            stats,
+            tokens: Vec::new(),
+        };
+        state.record_success(&out.stats);
+        let full = llama_completion_json(&out, "", &prompt_text, &alias, &settings, true);
+        if streaming {
+            return llama_stream(vec![Ok(Event::default().data(full.to_string()))]);
+        }
+        let obj = llama_completion_json(&out, "", &prompt_text, &alias, &settings, return_tokens);
+        return Json(obj).into_response();
+    }
+
+    let gen_req = loki_engine::GenerateRequest {
+        prompt: String::new(),
+        prompt_tokens: Some(prompt_ids.clone()),
+        params: params.clone(),
+        parse_reasoning: false,
+    };
+    state.begin_request(&rid.0, prompt_ids.len());
+    let (rx, guard) = spawn_generation(state.clone(), engine, gen_req);
+    if streaming {
+        let meta = LlamaStreamMeta {
+            prompt_text,
+            model: alias,
+            settings,
+        };
+        llama_completion_sse(rx, guard, meta)
+    } else {
+        match collect_generation(rx, guard).await {
+            Ok(out) => {
+                let obj = llama_completion_json(
+                    &out,
+                    &out.content,
+                    &prompt_text,
+                    &alias,
+                    &settings,
+                    return_tokens,
+                );
+                Json(obj).into_response()
+            }
+            Err(e) => engine_error(&e, &rid),
+        }
+    }
+}
+
+pub async fn fallback(Extension(rid): Extension<RequestId>) -> Response {
+    openai_error(
+        StatusCode::NOT_FOUND,
+        "invalid_request_error",
+        "not_found",
+        "Unknown endpoint.",
+        &rid,
+    )
+}

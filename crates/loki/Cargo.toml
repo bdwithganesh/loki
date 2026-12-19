@@ -1,0 +1,15 @@
+[package]
+name = "loki"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Loki crate loki"
+
+[dependencies]
+ loki-gguf = { workspace = true }
+ loki-tokenizer = { workspace = true }
+ loki-engine = { workspace = true }
+ loki-registry = { workspace = true }
+ loki-serve = { workspace = true }

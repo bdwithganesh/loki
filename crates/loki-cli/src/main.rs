@@ -1,0 +1,748 @@
+use std::io::{self, BufRead, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
+use loki::engine::{
+    ChatMessage, ChatOptions, Engine, EngineOptions, GenerateRequest, GenerationOutput,
+    GenerationStats, SamplingParams, StreamEvent,
+};
+use loki::registry;
+use loki::serve::{self, ServerConfig};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "loki",
+    version,
+    about = "Loki: a pure-Rust GGUF LLM inference engine, server and CLI"
+)]
+struct Cli {
+    /// Directory holding downloaded GGUF models.
+    #[arg(long, global = true, env = "LOKI_MODELS_DIR", default_value = "models")]
+    models_dir: PathBuf,
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Run a single completion or chat request.
+    Run(RunArgs),
+    /// Start the OpenAI/Anthropic/llama.cpp-compatible HTTP server.
+    Serve(ServeArgs),
+    /// Download a catalog model or an arbitrary GGUF from Hugging Face.
+    Download(DownloadArgs),
+    /// List the built-in model catalog.
+    Models(ModelsArgs),
+    /// Print model metadata extracted from a GGUF file.
+    Info(InfoArgs),
+    /// Tokenize text with the model's tokenizer.
+    Tokenize(TokenizeArgs),
+    /// Start an interactive multi-turn chat session.
+    Chat(ChatArgs),
+    /// Benchmark prompt prefill and token decode throughput.
+    Bench(BenchArgs),
+}
+
+#[derive(Args, Debug, Clone, Default)]
+struct SamplingArgs {
+    /// Maximum number of tokens to generate.
+    #[arg(long = "max-tokens", alias = "max-new", default_value_t = 512)]
+    max_tokens: usize,
+    /// Sampling temperature (0 = greedy).
+    #[arg(long)]
+    temperature: Option<f32>,
+    /// Nucleus sampling threshold.
+    #[arg(long)]
+    top_p: Option<f32>,
+    /// Top-k sampling (0 disables).
+    #[arg(long)]
+    top_k: Option<usize>,
+    /// Min-p sampling threshold.
+    #[arg(long)]
+    min_p: Option<f32>,
+    /// Repetition penalty (1.0 disables).
+    #[arg(long)]
+    repetition_penalty: Option<f32>,
+    /// OpenAI-style frequency penalty.
+    #[arg(long)]
+    frequency_penalty: Option<f32>,
+    /// OpenAI-style presence penalty.
+    #[arg(long)]
+    presence_penalty: Option<f32>,
+    /// RNG seed for reproducible sampling.
+    #[arg(long)]
+    seed: Option<u64>,
+    /// Stop string (repeatable).
+    #[arg(long = "stop")]
+    stop: Vec<String>,
+    /// Equivalent to --temperature 0.
+    #[arg(long)]
+    greedy: bool,
+    /// Ignore the model's own EOS token.
+    #[arg(long)]
+    ignore_eos: bool,
+}
+
+impl SamplingArgs {
+    fn to_params(&self) -> Result<SamplingParams> {
+        let mut p = SamplingParams::default();
+        p.max_tokens = self.max_tokens;
+        if let Some(v) = self.temperature {
+            p.temperature = v;
+        }
+        if let Some(v) = self.top_p {
+            p.top_p = v;
+        }
+        if let Some(v) = self.top_k {
+            p.top_k = v;
+        }
+        if let Some(v) = self.min_p {
+            p.min_p = v;
+        }
+        if let Some(v) = self.repetition_penalty {
+            p.repetition_penalty = v;
+        }
+        if let Some(v) = self.frequency_penalty {
+            p.frequency_penalty = v;
+        }
+        if let Some(v) = self.presence_penalty {
+            p.presence_penalty = v;
+        }
+        if self.greedy {
+            p.temperature = 0.0;
+        }
+        p.seed = self.seed;
+        p.stop = self.stop.clone();
+        p.ignore_eos = self.ignore_eos;
+        p.validate()?;
+        Ok(p)
+    }
+}
+
+#[derive(Args, Debug)]
+struct RunArgs {
+    /// Model file path, catalog id, or file name inside the models directory.
+    model: String,
+    /// Raw text prompt (or user message when --system/--messages are used).
+    #[arg(long)]
+    prompt: Option<String>,
+    /// JSON array of chat messages: [{"role":"user","content":"..."}].
+    #[arg(long)]
+    messages: Option<String>,
+    /// Optional system prompt; makes the request a chat request.
+    #[arg(long)]
+    system: Option<String>,
+    /// Override the embedded chat template with a Jinja file.
+    #[arg(long = "chat-template", alias = "template")]
+    chat_template: Option<PathBuf>,
+    /// KV-cache capacity in tokens (default: min(model ctx, 8192)).
+    #[arg(long = "ctx-size", alias = "max-context")]
+    ctx_size: Option<usize>,
+    /// Disable thinking mode for chat templates that support it.
+    #[arg(long)]
+    no_thinking: bool,
+    /// Do not split  reasoning from content (raw output).
+    #[arg(long)]
+    raw: bool,
+    #[command(flatten)]
+    sampling: SamplingArgs,
+}
+
+#[derive(Args, Debug)]
+struct ServeArgs {
+    /// Model file path, catalog id, or file name inside the models directory.
+    model: String,
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    #[arg(long, default_value_t = 8080)]
+    port: u16,
+    /// KV-cache capacity in tokens (default: min(model ctx, 8192)).
+    #[arg(long = "ctx-size", alias = "max-context")]
+    ctx_size: Option<usize>,
+    /// Require this API key (Authorization: Bearer / x-api-key).
+    #[arg(long, env = "LOKI_API_KEY")]
+    api_key: Option<String>,
+    /// Public model id (defaults to general.name in the GGUF).
+    #[arg(long = "model-id", alias = "alias")]
+    model_alias: Option<String>,
+}
+
+#[derive(Args, Debug)]
+struct DownloadArgs {
+    /// Catalog model id (see `loki models`).
+    id: Option<String>,
+    /// Hugging Face repository (owner/name) for a custom model.
+    #[arg(long)]
+    repo: Option<String>,
+    /// File name inside the repository for a custom model.
+    #[arg(long)]
+    file: Option<String>,
+    /// Git revision/branch for custom downloads.
+    #[arg(long)]
+    revision: Option<String>,
+    /// Re-download even if the destination exists.
+    #[arg(long)]
+    force: bool,
+    /// Explicit destination file path (only with --repo/--file).
+    #[arg(long)]
+    output: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+struct ModelsArgs {
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct InfoArgs {
+    /// Model file path, catalog id, or file name inside the models directory.
+    model: String,
+}
+
+#[derive(Args, Debug)]
+struct TokenizeArgs {
+    /// Model file path, catalog id, or file name inside the models directory.
+    model: String,
+    /// Text to tokenize (reads stdin when omitted).
+    text: Option<String>,
+    /// Do not recognize special tokens in the text.
+    #[arg(long)]
+    no_parse_special: bool,
+    /// Prepend the BOS token.
+    #[arg(long)]
+    add_bos: bool,
+    /// Print token ids and their text pieces.
+    #[arg(long)]
+    pieces: bool,
+    /// Print JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
+struct ChatArgs {
+    /// Model file path, catalog id, or file name inside the models directory.
+    model: String,
+    #[arg(long)]
+    system: Option<String>,
+    #[arg(long = "ctx-size", alias = "max-context")]
+    ctx_size: Option<usize>,
+    #[arg(long)]
+    no_thinking: bool,
+    #[command(flatten)]
+    sampling: SamplingArgs,
+}
+
+#[derive(Args, Debug)]
+struct BenchArgs {
+    /// Model file path, catalog id, or file name inside the models directory.
+    model: String,
+    #[arg(long, default_value = "The capital of France is")]
+    prompt: String,
+    #[arg(long, default_value_t = 64)]
+    max_tokens: usize,
+    #[arg(long, alias = "max-context")]
+    ctx_size: Option<usize>,
+    #[arg(long, default_value_t = 1)]
+    runs: usize,
+    #[arg(long)]
+    json: bool,
+}
+
+fn resolve_model(arg: &str, models_dir: &Path) -> Result<PathBuf> {
+    let direct = PathBuf::from(arg);
+    if direct.is_file() {
+        return Ok(direct);
+    }
+    if let Some(entry) = registry::find(arg) {
+        let p = registry::model_path(models_dir, entry);
+        if p.is_file() {
+            return Ok(p);
+        }
+        bail!(
+            "catalog model '{}' is not downloaded yet; run `loki download {}` (expected {})",
+            entry.id,
+            entry.id,
+            p.display()
+        );
+    }
+    let in_dir = models_dir.join(arg);
+    if in_dir.is_file() {
+        return Ok(in_dir);
+    }
+    bail!(
+        "model '{arg}' not found: not an existing file and not a known catalog id (run `loki models`)"
+    )
+}
+
+fn load_model(path: &Path, ctx: Option<usize>, announce: bool) -> Result<Engine> {
+    if announce {
+        eprintln!("Loading {} ...", path.display());
+    }
+    let t = Instant::now();
+    let engine = Engine::load(path, EngineOptions { context_size: ctx })
+        .with_context(|| format!("failed to load {}", path.display()))?;
+    if announce {
+        let info = engine.info();
+        eprintln!(
+            "Loaded {} ({}) in {:.2}s: {} params, {} layers, vocab {}, context capacity {}",
+            info.name,
+            info.architecture,
+            t.elapsed().as_secs_f64(),
+            format_params(info.n_params),
+            info.n_layer,
+            info.n_vocab,
+            info.context_capacity
+        );
+    }
+    Ok(engine)
+}
+
+fn format_params(n: u64) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.2}B", n as f64 / 1e9)
+    } else if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1e6)
+    } else if n >= 1_000 {
+        format!("{:.1}K", n as f64 / 1e3)
+    } else {
+        n.to_string()
+    }
+}
+
+fn print_stats(stats: &GenerationStats) {
+    let prompt_tps = if stats.prompt_ms > 0.0 {
+        stats.prompt_tokens as f64 * 1000.0 / stats.prompt_ms
+    } else {
+        0.0
+    };
+    eprintln!(
+        "[prompt {} tok, {:.1} tok/s, {:.1} ms | decode {} tok, {:.2} tok/s, {:.1} ms | finish: {}, seed: {}]",
+        stats.prompt_tokens,
+        prompt_tps,
+        stats.prompt_ms,
+        stats.completion_tokens,
+        stats.tokens_per_second,
+        stats.decode_ms,
+        stats.finish_reason,
+        stats.seed
+    );
+}
+
+fn generate_streaming(engine: &Engine, req: &GenerateRequest) -> Result<GenerationOutput> {
+    let mut wrote_content = false;
+    let mut wrote_reasoning = false;
+    let output = engine
+        .generate(req, None, |ev| match ev {
+            StreamEvent::Delta { text, reasoning } => {
+                if reasoning {
+                    eprint!("{text}");
+                    let _ = io::stderr().flush();
+                    wrote_reasoning = true;
+                } else {
+                    print!("{text}");
+                    let _ = io::stdout().flush();
+                    wrote_content = true;
+                }
+            }
+            StreamEvent::Done(_) => {}
+        })
+        .context("generation failed")?;
+    if wrote_content && !output.content.ends_with('\n') {
+        println!();
+    }
+    if wrote_reasoning && !output.reasoning.ends_with('\n') {
+        eprintln!();
+    }
+    Ok(output)
+}
+
+fn cmd_run(args: RunArgs, models_dir: &Path) -> Result<()> {
+    let path = resolve_model(&args.model, models_dir)?;
+    let engine = load_model(&path, args.ctx_size, true)?;
+    let params = args.sampling.to_params()?;
+
+    let template = match &args.chat_template {
+        Some(p) => Some(
+            std::fs::read_to_string(p)
+                .with_context(|| format!("failed to read chat template {}", p.display()))?,
+        ),
+        None => None,
+    };
+    let chat_opts = ChatOptions {
+        add_generation_prompt: true,
+        enable_thinking: if args.no_thinking { Some(false) } else { None },
+        template,
+        tools: None,
+        extra: None,
+    };
+
+    let prompt = if let Some(messages_json) = &args.messages {
+        let mut msgs: Vec<ChatMessage> = serde_json::from_str(messages_json)
+            .context("--messages must be a JSON array of {role, content} objects")?;
+        if let Some(system) = &args.system {
+            if !system.is_empty() {
+                msgs.insert(0, ChatMessage::new("system", system.clone()));
+            }
+        }
+        engine.render_chat(&msgs, &chat_opts)?
+    } else if let Some(prompt) = &args.prompt {
+        if args.system.is_some() || args.chat_template.is_some() {
+            let mut msgs = Vec::new();
+            if let Some(system) = &args.system {
+                if !system.is_empty() {
+                    msgs.push(ChatMessage::new("system", system.clone()));
+                }
+            }
+            msgs.push(ChatMessage::new("user", prompt.clone()));
+            engine.render_chat(&msgs, &chat_opts)?
+        } else {
+            prompt.clone()
+        }
+    } else {
+        bail!("provide --prompt or --messages");
+    };
+
+    let req = GenerateRequest {
+        prompt,
+        prompt_tokens: None,
+        params,
+        parse_reasoning: !args.raw,
+    };
+    let output = generate_streaming(&engine, &req)?;
+    print_stats(&output.stats);
+    Ok(())
+}
+
+async fn cmd_serve(args: ServeArgs, models_dir: &Path) -> Result<()> {
+    let path = resolve_model(&args.model, models_dir)?;
+    let config = ServerConfig {
+        host: args.host,
+        port: args.port,
+        model_path: path,
+        model_alias: args.model_alias,
+        context_size: args.ctx_size,
+        api_key: args.api_key,
+        max_concurrency: 1,
+    };
+    serve::serve(config).await
+}
+
+async fn cmd_download(args: DownloadArgs, models_dir: &Path) -> Result<()> {
+    let last = Arc::new(AtomicU64::new(u64::MAX));
+    let last2 = Arc::clone(&last);
+    let progress: registry::ProgressCallback = Arc::new(move |p: registry::DownloadProgress| {
+        let percent = p.fraction().map(|f| (f * 100.0) as u64);
+        if let Some(pc) = percent {
+            if last2.swap(pc, Ordering::Relaxed) == pc {
+                return;
+            }
+        }
+        let mut stderr = io::stderr();
+        match (p.fraction(), p.total) {
+            (Some(f), Some(total)) => {
+                let _ = write!(
+                    stderr,
+                    "\rDownloading {:5.1}%  ({} / {})   ",
+                    f * 100.0,
+                    registry::format_bytes(p.downloaded),
+                    registry::format_bytes(total)
+                );
+            }
+            _ => {
+                let _ = write!(
+                    stderr,
+                    "\rDownloading {}   ",
+                    registry::format_bytes(p.downloaded)
+                );
+            }
+        }
+        let _ = stderr.flush();
+    });
+
+    let path = if args.repo.is_some() || args.file.is_some() {
+        let repo = args
+            .repo
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--repo is required with --file"))?;
+        let file = args
+            .file
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--file is required with --repo"))?;
+        if let Some(output) = &args.output {
+            let url = registry::hf_resolve_url(repo, file, args.revision.as_deref());
+            registry::download_file(&url, output, args.force, None, Some(progress)).await?
+        } else {
+            registry::download_from_repo(
+                repo,
+                file,
+                args.revision.as_deref(),
+                models_dir,
+                args.force,
+                Some(progress),
+            )
+            .await?
+        }
+    } else {
+        let id = args
+            .id
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("provide a catalog model id, or --repo and --file"))?;
+        let entry = registry::find(id)
+            .ok_or_else(|| anyhow::anyhow!("unknown catalog model '{id}' (run `loki models`)"))?;
+        registry::download_model(entry, models_dir, args.force, Some(progress)).await?
+    };
+    eprintln!();
+    println!("{}", path.display());
+    Ok(())
+}
+
+fn cmd_models(args: ModelsArgs, models_dir: &Path) -> Result<()> {
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&registry::catalog_json())?
+        );
+        return Ok(());
+    }
+    println!(
+        "{:<28} {:<8} {:<7} {:>10} {:>7}  {:<9} {}",
+        "ID", "ARCH", "QUANT", "SIZE", "CTX", "INSTALLED", "DESCRIPTION"
+    );
+    for entry in registry::catalog() {
+        let installed = registry::model_path(models_dir, entry).is_file();
+        println!(
+            "{:<28} {:<8} {:<7} {:>10} {:>7}  {:<9} {}",
+            entry.id,
+            entry.architecture,
+            entry.quantization,
+            registry::format_bytes(entry.size_bytes),
+            entry.context_length,
+            if installed { "yes" } else { "no" },
+            entry.description
+        );
+    }
+    Ok(())
+}
+
+fn cmd_info(args: InfoArgs, models_dir: &Path) -> Result<()> {
+    let path = resolve_model(&args.model, models_dir)?;
+    // Load with a 1-token cache just to validate weights; report the default
+    // capacity (min(context_length, 8192)) that `run`/`serve` use.
+    let engine = load_model(&path, Some(1), false)?;
+    let mut info = engine.info().clone();
+    let capacity = info.context_length.min(8192);
+    info.context_capacity = capacity;
+    let kv_dim = (info.n_head_kv * info.key_length + info.n_head_kv * info.value_length) as u64;
+    info.kv_cache_bytes = (info.n_layer as u64)
+        .saturating_mul(capacity as u64)
+        .saturating_mul(kv_dim)
+        .saturating_mul(2) as usize;
+    println!("{}", serde_json::to_string_pretty(&info)?);
+    Ok(())
+}
+
+fn cmd_tokenize(args: TokenizeArgs, models_dir: &Path) -> Result<()> {
+    let path = resolve_model(&args.model, models_dir)?;
+    let engine = load_model(&path, Some(1), false)?;
+    let text = match args.text {
+        Some(t) => t,
+        None => {
+            let mut buf = String::new();
+            io::stdin().read_to_string(&mut buf)?;
+            buf
+        }
+    };
+    let tok = engine.tokenizer();
+    let ids = tok.encode_with_flags(&text, !args.no_parse_special, args.add_bos, false);
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({"tokens": ids}))?
+        );
+    } else if args.pieces {
+        for id in ids {
+            println!("{}\t{}", id, tok.token(id).unwrap_or(""));
+        }
+    } else {
+        let s: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
+        println!("{}", s.join(" "));
+    }
+    Ok(())
+}
+
+fn cmd_chat(args: ChatArgs, models_dir: &Path) -> Result<()> {
+    let path = resolve_model(&args.model, models_dir)?;
+    let engine = load_model(&path, args.ctx_size, true)?;
+    let params = args.sampling.to_params()?;
+    let opts = ChatOptions {
+        add_generation_prompt: true,
+        enable_thinking: if args.no_thinking { Some(false) } else { None },
+        ..ChatOptions::default()
+    };
+    let mut messages: Vec<ChatMessage> = Vec::new();
+    if let Some(system) = &args.system {
+        if !system.is_empty() {
+            messages.push(ChatMessage::new("system", system.clone()));
+        }
+    }
+    eprintln!("Enter a message (/clear to reset, /exit to quit).");
+    let stdin = io::stdin();
+    let mut lines = stdin.lock().lines();
+    loop {
+        eprint!("You> ");
+        let _ = io::stderr().flush();
+        let Some(line) = lines.next() else {
+            break;
+        };
+        let line = line?;
+        let input = line.trim();
+        if input.is_empty() {
+            continue;
+        }
+        match input {
+            "/exit" | "/quit" | "/bye" => break,
+            "/clear" => {
+                messages.retain(|m| m.role == "system");
+                eprintln!("(history cleared)");
+                continue;
+            }
+            _ => {}
+        }
+        messages.push(ChatMessage::new("user", input.to_string()));
+        let rendered = match engine.render_chat(&messages, &opts) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("chat template error: {e}");
+                messages.pop();
+                continue;
+            }
+        };
+        let prompt_ids = engine.tokenizer().encode_raw(&rendered);
+        if prompt_ids.len() > engine.info().context_capacity {
+            eprintln!(
+                "context limit reached ({} prompt tokens > capacity {})",
+                prompt_ids.len(),
+                engine.info().context_capacity
+            );
+            messages.pop();
+            continue;
+        }
+        let req = GenerateRequest {
+            prompt: rendered,
+            prompt_tokens: Some(prompt_ids),
+            params: params.clone(),
+            parse_reasoning: true,
+        };
+        eprint!("Assistant> ");
+        let _ = io::stderr().flush();
+        match generate_streaming(&engine, &req) {
+            Ok(output) => {
+                print_stats(&output.stats);
+                messages.push(ChatMessage::new("assistant", output.content));
+            }
+            Err(e) => {
+                eprintln!("generation failed: {e}");
+                messages.pop();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_bench(args: BenchArgs, models_dir: &Path) -> Result<()> {
+    if args.runs == 0 {
+        bail!("--runs must be at least 1");
+    }
+    let path = resolve_model(&args.model, models_dir)?;
+    let engine = load_model(&path, args.ctx_size, true)?;
+    let params = SamplingParams {
+        max_tokens: args.max_tokens,
+        temperature: 0.0,
+        ..SamplingParams::default()
+    };
+    params.validate()?;
+    let mut results = Vec::new();
+    for run in 0..args.runs {
+        let req = GenerateRequest {
+            prompt: args.prompt.clone(),
+            prompt_tokens: None,
+            params: params.clone(),
+            parse_reasoning: false,
+        };
+        let t0 = Instant::now();
+        let out = engine.generate_text(&req)?;
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if args.json {
+            results.push(serde_json::json!({
+                "run": run,
+                "prompt_tokens": out.stats.prompt_tokens,
+                "completion_tokens": out.stats.completion_tokens,
+                "prompt_ms": out.stats.prompt_ms,
+                "decode_ms": out.stats.decode_ms,
+                "tokens_per_second": out.stats.tokens_per_second,
+                "wall_ms": wall_ms,
+                "finish_reason": out.stats.finish_reason,
+            }));
+        } else {
+            println!(
+                "run {}: prompt {} tok in {:.1} ms ({:.1} tok/s), decode {} tok in {:.1} ms ({:.2} tok/s), wall {:.1} ms, finish {}",
+                run + 1,
+                out.stats.prompt_tokens,
+                out.stats.prompt_ms,
+                if out.stats.prompt_ms > 0.0 {
+                    out.stats.prompt_tokens as f64 * 1000.0 / out.stats.prompt_ms
+                } else {
+                    0.0
+                },
+                out.stats.completion_tokens,
+                out.stats.decode_ms,
+                out.stats.tokens_per_second,
+                wall_ms,
+                out.stats.finish_reason
+            );
+        }
+    }
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "model": engine.info().name,
+                "architecture": engine.info().architecture,
+                "runs": results,
+            }))?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(io::stderr)
+        .with_ansi(false)
+        .try_init();
+
+    let models_dir = cli.models_dir.clone();
+    match cli.command {
+        Commands::Run(args) => cmd_run(args, &models_dir),
+        Commands::Serve(args) => cmd_serve(args, &models_dir).await,
+        Commands::Download(args) => cmd_download(args, &models_dir).await,
+        Commands::Models(args) => cmd_models(args, &models_dir),
+        Commands::Info(args) => cmd_info(args, &models_dir),
+        Commands::Tokenize(args) => cmd_tokenize(args, &models_dir),
+        Commands::Chat(args) => cmd_chat(args, &models_dir),
+        Commands::Bench(args) => cmd_bench(args, &models_dir),
+    }
+}

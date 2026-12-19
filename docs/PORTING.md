@@ -1,0 +1,204 @@
+# Porting status: `ninfer-all` → Loki
+
+Reference upstream: <https://github.com/iamwavecut/ninfer-all> at commit
+`7367b5a1adffe853d64d2d995ba090412004baf4`.
+
+Loki is a **pure-Rust** implementation (no C++, no CUDA, no FFI). Upstream is a large CUDA/C++
+engine built around its own `.ninfer` artifacts and hardware-specific kernels. Loki targets a
+different but real subset: **native GGUF loading + CPU inference + a compatible HTTP serving
+surface**. This document records what is actually implemented versus what is not, so the port can be
+used and judged honestly.
+
+## Summary
+
+| Area | Status |
+|---|---|
+| Native file format | Upstream `.ninfer` (v3/v4) is **not** read. Loki reads **GGUF v1–v3** natively with mmap. |
+| Execution device | Upstream: CUDA GPUs (sm75–sm120a, single/multi-GPU). Loki: **CPU only** via Rayon. |
+| Inference engine | Working dense + top-k MoE transformer forward pass, f16 KV cache, GQA, RoPE (none/linear/yarn), RMSNorm, SwiGLU, QK-norm, q/k/v/o biases, tied embeddings. |
+| Sampling | temperature, top-k, top-p, min-p, repetition/frequency/presence penalties, seeds, stop strings/token ids, `ignore_eos`. |
+| Tokenizer | GPT-2 byte-level BPE and SentencePiece (`llama`), streaming UTF-8 decode. |
+| Chat templates | minijinja rendering with `raise_exception` and `strftime_now`; ChatML fallback; `enable_thinking` and tool definitions passed to templates. |
+| HTTP server | OpenAI Chat/Completions, Anthropic Messages/Count Tokens, llama.cpp completion/tokenizer/props/slots/metrics, SSE, API key, readiness 503, request IDs. |
+| CLI | `run`, `serve`, `download`, `models`, `info`, `tokenize`, `chat`, `bench`. |
+| Catalog/downloads | Curated small GGUF catalog + resumable Hugging Face downloader (rustls + ring). |
+
+The test suite (`cargo test --workspace`) covers GGUF parsing/bounds, quant kernels, tokenizer
+round-trips, chat/thinking/stop parsing, sampling, and the downloader. Real-model checks are
+described in [Verification](#verification).
+
+## Architecture support
+
+Implemented (`loki-engine/src/config.rs`):
+
+- `llama`
+- `mistral`
+- `qwen2`
+- `qwen3` (per-head QK RMSNorm, explicit `attention.key_length`/`value_length`)
+- `qwen3moe` (top-k routed experts)
+- `mixtral` (top-k routed experts)
+
+Rejected at load time with `UnsupportedArchitecture` or `UnsupportedFeature`:
+
+- Gemma / Gemma 2 / Gemma 4, DeepSeek (V2/V3/V4), Mistral 3/5, Flint, Inkling 2, Muse Glimmer,
+  Qwen3.5/Qwen4 hybrid and other families in upstream's documentation.
+- Fused QKV projections (`attn_qkv.weight`).
+- Shared-expert tensors (`ffn_*_shexp.weight`).
+- Per-layer varying `attention.head_count_kv` (only uniform GQA is accepted).
+- RoPE scaling types other than `none`, `linear`, `yarn`.
+- Non-SwiGLU feed-forward variants and non-RMSNorm normalization.
+
+GGUF quantizations supported for matrix/vector tensors (`loki-gguf/src/quant.rs`):
+`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`,
+`Q6_K`, `IQ4_NL`, `IQ4_XS`, `I8`, `I16`, `I32`, `I64`, `F64`. Other GGML types (e.g. `Q8_1`,
+`Q8_K`, `IQ1/IQ2/IQ3`, `TQ1/TQ2`, `Q4_0_4_4` variants) are parsed as type ids but rejected with
+`UnsupportedTensorType` when used by a model tensor.
+
+## Feature parity table
+
+### Inference & formats
+
+| Upstream feature | Loki status |
+|---|---|
+| `.ninfer` artifact format (v3/v4) and conversion tools | **Not ported.** GGUF v1–v3 is the native format. |
+| GGUF loading | Partially matches llama.cpp's GGUF reader: v1–v3 metadata, aligned tensor data, mmap. |
+| CUDA kernels, tensor cores, CUDA graphs, multi-GPU, NVLink | **Not ported.** CPU forward pass only. |
+| CPU SIMD/threading | Runtime-dispatched AVX2+FMA dot kernels (x86_64) for Q4_0, Q4_K, Q5_0, Q6_K, Q8_0; portable scalar/autovectorized fallback for all other supported types. Rayon parallelizes only large projections (heuristic: ≥4 MiB of weight bytes), since waking the pool costs more than a small layer matrix. |
+| KV cache quantization (`int8`, etc.) | **Not ported.** KV cache is f16. |
+| Prefix/context cache, slot save/restore persistence, host cache, disk tier | **Not ported.** `/slots` is informational; `/v1/cache/clear` is a no-op that returns `cleared: true` unless a request is running. |
+| Speculative decoding (`mtp`, `dflash`, `dflash2`, `dspine`, draft tokens, lm-head draft) | **Not ported.** |
+| LoRA adapters, control vectors, prompt grafts | **Not ported.** |
+| Model suspend/resume (`--model-suspend`) | **Not ported.** `/v1/models/{id}/residency` reports `resident`, `suspend_supported: false`. |
+| Continuous batching / parallel slots / admission queue | **Not ported.** One global engine mutex serializes requests; one execution lane. |
+| Structured output (JSON schema, grammars, guided decoding, banned scripts/words) | **Not ported.** Requests asking for non-text `response_format`, `grammar`, or `json_schema` are rejected with `400 unsupported_parameter`. |
+| `logit_bias`, logprobs / prompt logprobs | **Not supported.** Non-zero `logit_bias` and `logprobs > 0` are rejected where handled; chat `logprobs: true` is rejected. |
+| Vision / video / audio / media URLs / embeddings | **Not ported.** Content parts of image/video/audio type are rejected with a clear text-only error. |
+| Reranking (`/v1/rerank`, `/rerank`) | **Not ported.** |
+| Typed decisions / System One (`/v1/systemone`, `/v1/decisions`) | **Not ported.** |
+| Responses API (`/v1/responses*`) | **Not ported.** |
+| `/v1/answer_now` | **Not ported.** |
+| Multi-model router (`/models` load/unload/sse) | **Not ported.** One model per server process. |
+| WebUI serving and `/cors-proxy` | **Not ported.** |
+| Prompt cache keys, shared prefix batching, stable prefill | **Not ported.** |
+
+### Sampling & generation
+
+| Upstream feature | Loki status |
+|---|---|
+| temperature, top_k, top_p, min_p | Implemented (top_k clamped to 64 where OpenAI-compatible; 0 disables in engine). |
+| presence/frequency/repetition penalties | Implemented. |
+| deterministic seeds | Implemented (SplitMix64). Negative/omitted request seed draws a fresh random seed reported in stats. |
+| stop strings and stop token ids | Implemented, including partial-prefix withholding while streaming. |
+| `ignore_eos` | Implemented on OpenAI Chat/Completions and llama.cpp `/completion`. |
+| Thinking/reasoning stream split (`...`, newline markers) | Implemented (`ThinkParser`). |
+| `thinking_budget` early-close guidance, reasoning-loop guard, `post_thinking` sampling, `preserve_thinking` behavior | **Not ported.** Some fields are accepted/passed as template hints only. |
+| mirostat, typical_p, tfs_z, dynatemp, xtc, DRY, dynamic temperature, `logit_bias`, `top_n_sigma` | **Not ported.** |
+| `n > 1`, `best_of` | Rejected with `400`; one completion per request. |
+| Assistant prefill (Chat Completions trailing assistant, Anthropic prefill) | Anthropic final text-only assistant message is treated as prefill; Chat Completions prefill is not special-cased. |
+| Tool-call parsing (Qwen `<tool_call>` markup, malformed recovery, code-fence handling, streaming tool deltas) | **Not ported.** Tool definitions are rendered into the chat template (`tools` variable) and Anthropic `tool_use`/`tool_result` history is converted, but generated tool-call markup is returned as ordinary text. |
+| Grammar/tool-constraint enforcement on `tool_choice` | **Not ported.** |
+
+### Tokenizer & chat templates
+
+| Upstream feature | Loki status |
+|---|---|
+| GGUF tokenizer metadata (`tokenizer.ggml.*`) | Implemented for `gpt2` (BPE) and `llama` (SentencePiece). |
+| GPT-2 byte-level BPE with merges | Implemented. |
+| Pre-tokenizer patterns | Embedded regexes chosen by `tokenizer.ggml.pre`: GPT-2, Llama-3, Qwen2/Qwen3. Other custom pre-tokenizers fall back to GPT-2 pattern. |
+| SentencePiece (UGM) tokenization | Implemented for llama-style SPM (merge/score ranking, byte-fallback tokens, added-space prefix). |
+| Streaming decode with split UTF-8 | Implemented. |
+| Jinja chat templates | Implemented via minijinja (`raise_exception`, `strftime_now`; `tojson` via minijinja `json`). Templates that depend on unsupported Jinja/Python methods may fail rendering with `Template` error. |
+| ChatML fallback when no template | Implemented. |
+| Tool templates (`tools`, `tool_choice` variables) | `tools` is passed to the template; `tool_choice` is not interpreted by the engine. |
+
+### Server endpoints
+
+Implemented (see `loki-serve/src/lib.rs` for routing):
+
+- `GET /health`, `GET /props`, `GET /metrics`, `GET /slots`, `GET /stats`, `GET /v1/load`
+- `POST /v1/cache/clear`
+- `GET /v1/models`, `GET /v1/models/{id}`, `GET /v1/models/{id}/residency`
+- `POST /v1/chat/completions` (JSON + SSE; `stream_options.include_usage`; reasoning_content)
+- `POST /v1/completions` (JSON + SSE; `echo`; stop; `stream_options.include_usage`)
+- `POST /completion`, `POST /completions` (llama.cpp shape; string/token/mixed prompt; JSON + SSE)
+- `POST /v1/messages` (Anthropic JSON + SSE with thinking/text blocks; stop sequences)
+- `POST /v1/messages/count_tokens`
+- `POST /tokenize`, `POST /detokenize` (`with_pieces`, `parse_special`, `add_special`)
+- `POST /apply-template`
+- Doubled `/v1/v1/...` aliases for `/v1/chat/completions`, `/v1/completions`, `/v1/models`,
+  `/v1/models/{id}`, `/v1/load`, `/v1/cache/clear`, `/v1/messages`, `/v1/messages/count_tokens`,
+  and `/v1/apply-template`.
+
+Middleware behavior:
+
+- Readiness gate before model load: every request gets `503` with `Retry-After: 2`; OpenAI-shape
+  `{"error":{"type":"service_unavailable","code":"model_loading",...}}` or Anthropic error envelope
+  on paths containing `/v1/messages`. After a load failure the code is `model_load_failed` and the
+  server process exits with an error.
+- Optional API key via `--api-key`; accepts `Authorization: Bearer <key>` or `x-api-key: <key>`;
+  `/health` stays unauthenticated; `OPTIONS` returns `204`.
+- `x-request-id` on all responses; `request-id` additionally on Anthropic paths and errors.
+
+Not implemented server features:
+
+- `/v1/responses*`, `/v1/rerank`, `/rerank`, `/v1/systemone`, `/v1/decisions`, `/v1/answer_now`.
+- Router `/models` lifecycle and `/models/sse`.
+- Anthropic SSE `ping` events (Loki emits standard SSE keep-alive comments every 5 seconds).
+- Slot save/restore/erase (`POST /slots/{id}?action=...` returns `404` from the fallback).
+- Usage-chunk shape options, `response_fields`, `return_progress`.
+- CORS headers (no browser WebUI); `OPTIONS` only returns `204`.
+- Request queueing/overload `429/529` (single serialized lane; requests wait on the mutex).
+
+### CLI & tooling
+
+Implemented: `loki run`, `loki serve`, `loki download`, `loki models`, `loki info`,
+`loki tokenize`, `loki chat`, `loki bench`.
+
+Not ported from upstream CLI/options: `.ninfer` launch files, `--spec`, `--kv-dtype`, `--vision`,
+`--reasoning-loop`, `--thinking-budget`, `--structured-output`, `--slot-save-path`, `--disk-kv-path`,
+`--host-cache-mib`, `--devices`, `--tensor-split`, `--flash-attn`, `--memory-plan`, `--metrics`
+toggles, WebUI flags, config file loading, and model conversion/quantization commands.
+
+## Verification
+
+- `cargo test --workspace`: 42 unit tests pass (GGUF 11, tokenizer 5, engine 9, registry 4,
+  server 13). Tests include AVX2-vs-scalar equivalence for all five SIMD kernels, a Q6_K signed-scale
+  regression test, tokenizer round-trips (including streaming special-token preservation),
+  chat/thinking/stop parsing, resumable local downloads, server message/block conversion, sampling
+  validation, and readiness/auth middleware.
+- `cargo check --workspace` is warning-free.
+- Real-model smoke tests:
+  - **SmolLM2-135M-Instruct Q4_K_M** (`llama`, tied output, Q5_0/Q6_K/Q8_0/Q4_K): raw completion
+    `The capital of France is` → ` Paris. ...`; ~38 tok/s decode, ~49 tok/s for a 40-token prefill on
+    Ryzen 9 7950X (release build, Windows 11). Its chat responses were weak/repetitive, which is a
+    limitation of the tiny instruct model (raw completions are coherent); documented in README.
+  - **Qwen2.5-0.5B-Instruct Q4_K_M** (`qwen2`, Q/K/V biases, untied output): raw and chat prompt
+    answer `The capital of France is Paris.` (~15 tok/s decode/prefill). Verified all HTTP endpoints
+    including streaming OpenAI Chat, Anthropic Messages (block lifecycle), llama.cpp `/completion`,
+    tokenizer round-trips, auth, metrics, slots/load/stats, and error shapes.
+  - **Qwen3-0.6B Q4_K_M** (unsloth, `qwen3`, QK-norm, explicit key/value length 128): raw
+    completion `The capital of France is` → ` Paris. ...`; chat with thinking disabled answers
+    `The capital of France is **Paris**.`; thinking mode emits `...` reasoning separately
+    (CLI stderr, OpenAI `reasoning_content`, Anthropic `thinking` content block) followed by the
+    answer content; ~12–15 tok/s decode.
+- The Q6_K dequantizer originally cast signed `i8` scales as `u8`, which made SmolLM2 (and any model
+  with Q6_K `ffn_down` weights) incoherent; fixed and covered by `q6_k_negative_scales_are_signed`.
+- The initial streaming decoder silently dropped all special tokens, including Qwen3's ``
+  and ``, so the reasoning parser never saw them. The decoder now emits special-token text and the
+  engine strips the markers; covered by `streaming_decoder_emits_special_token_text` and verified
+  with Qwen3 thinking output.
+- If a model uses an unsupported architecture/feature/quant type, loading fails with a specific
+  error naming the missing tensor or architecture rather than producing garbage output.
+
+## Notes on upstream compatibility
+
+- Upstream uses CUDA-specific numerics (fp16/bf16/int8 attention, custom quantization) and a
+  different KV layout. Loki computes attention in f32 with an f16 KV cache and scalar CPU kernels, so
+  token-for-token equality with upstream is not expected; greedy outputs should be coherent and
+  close for standard F16/Q4_K_M GGUFs.
+- Upstream's OpenAI/Anthropic compatibility layer is much broader (tools, media, structured output,
+  prompt caching). Loki implements the text-only subset described above and returns explicit errors
+  for unsupported request features rather than silently ignoring them where practical.
+- `loki-registry` relies on crates.io `reqwest` + `rustls` (ring provider). On Windows, HTTPS works
+  after `rustls::crypto::ring::default_provider()` is installed once (done automatically by
+  `loki_registry::install_crypto_provider`).

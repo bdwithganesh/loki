@@ -1,0 +1,181 @@
+# Loki
+
+**A pure-Rust GGUF LLM inference engine, OpenAI/Anthropic/llama.cpp-compatible server, and CLI.**
+
+Loki is an original, pure-Rust port of the concepts and serving surface of
+[`iamwavecut/ninfer-all`](https://github.com/iamwavecut/ninfer-all) (pinned reference commit
+`7367b5a1adffe853d64d2d995ba090412004baf4`). Upstream is a CUDA/C++ engine that consumes its own
+`.ninfer` format; Loki instead reads **GGUF** files natively on the CPU and has **no C++, CUDA, or
+FFI dependencies**. It is a real, working inference engine and server, but it is not a line-by-line
+port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for the exact parity map.
+
+## Features
+
+- **Native GGUF v1–v3** parser (mmap-backed) with validation and common quantizations:
+  `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`,
+  `Q6_K`, `IQ4_NL`, `IQ4_XS`, `I8`, `I16`, `I32`, `I64`, `F64`.
+- **CPU inference** with f16 KV cache and GQA, RoPE (none/linear/yarn), RMSNorm, SwiGLU, QK-norm
+  (Qwen3), optional Q/K/V/O biases (Qwen2), tied embeddings, and top-k MoE routing (Qwen3-MoE /
+  Mixtral). Runtime-dispatched **AVX2+FMA** dot kernels (x86_64) for Q4_0/Q4_K/Q5_0/Q6_K/Q8_0 with
+  portable scalar fallbacks; Rayon is used only for large projections such as the vocabulary head.
+- **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`.
+- **Tokenizers:** GPT-2 byte-level BPE (with GPT-2 / Llama-3 / Qwen pre-tokenizer patterns) and
+  SentencePiece (`llama`) vocabularies, including streaming UTF-8-safe decode.
+- **Chat:** minijinja chat templates embedded in the GGUF (ChatML fallback), `thinking` reasoning
+  parsing for Qwen3-style `...` output, and tool definitions passed to templates.
+- **Sampling:** temperature, top-k, top-p, min-p, repetition / frequency / presence penalties,
+  deterministic seeds, stop strings and stop token ids, `ignore_eos`.
+- **Server:** OpenAI `/v1/chat/completions`, `/v1/completions`; Anthropic `/v1/messages`,
+  `/v1/messages/count_tokens`; llama.cpp `/completion`, `/completions`, `/tokenize`, `/detokenize`,
+  `/apply-template`, `/props`, `/slots`, `/metrics`, `/health`, `/v1/models`, `/v1/load`, `/stats`,
+  `/v1/cache/clear`. SSE streaming with keep-alive, optional API-key auth, request-id headers, and
+  `503 model_loading` while weights load.
+- **CLI:** `loki run | serve | download | models | info | tokenize | chat | bench`, with a curated
+  catalog of small GGUF models and a resumable Hugging Face downloader.
+
+## Quick start
+
+Requirements: Rust 1.85+ and Cargo. Build with:
+
+```powershell
+cargo build --release
+```
+
+The binary is `target/release/loki.exe` (Windows) or `target/release/loki`.
+
+```powershell
+# See the built-in catalog (SmolLM2-135M, Qwen2.5-0.5B, Qwen3-0.6B, Llama-3.2-1B, TinyLlama)
+.\target\release\loki.exe models
+
+# Download a model (resumable; stored under .\models)
+.\target\release\loki.exe download smollm2-135m-instruct
+
+# One-shot raw completion
+.\target\release\loki.exe run smollm2-135m-instruct --prompt "The capital of France is" --max-tokens 32 --temperature 0
+
+# Chat via the embedded template
+.\target\release\loki.exe run qwen2.5-0.5b-instruct --prompt "Explain prefix reuse in one sentence." --max-tokens 64
+
+# Interactive chat
+.\target\release\loki.exe chat smollm2-135m-instruct
+
+# Tokenizer and metadata
+.\target\release\loki.exe info smollm2-135m-instruct
+.\target\release\loki.exe tokenize smollm2-135m-instruct "Hello world"
+
+# Throughput benchmark
+.\target\release\loki.exe bench smollm2-135m-instruct --max-tokens 64
+```
+
+Custom files can be downloaded with
+`loki download --repo owner/repo --file model.gguf [--revision main] [--output path]`.
+`--models-dir DIR` (or `LOKI_MODELS_DIR`) changes the model directory.
+
+## Server
+
+```powershell
+.\target\release\loki.exe serve smollm2-135m-instruct --port 8080 --ctx-size 2048
+# optional: --api-key secret   --model-id my-model   --host 127.0.0.1
+```
+
+The port is bound before the model finishes loading. Until ready, every request receives
+`503` with `Retry-After: 2` and an error code of `model_loading` (OpenAI shape) or an Anthropic
+error envelope on `/v1/messages*`. Poll `GET /health`.
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"my-model","messages":[{"role":"user","content":"Hi!"}],"max_tokens":32}'
+
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Count to 5."}],"stream":true,"max_tokens":32}'
+
+curl http://127.0.0.1:8080/v1/messages \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"my-model","max_tokens":32,"messages":[{"role":"user","content":"Hi!"}]}'
+
+curl http://127.0.0.1:8080/completion \
+  -d '{"prompt":"The capital of France is","n_predict":16,"temperature":0}'
+```
+
+| Method & path | Behavior |
+|---|---|
+| `GET /health` | `{"status":"ok","version":...}` once ready |
+| `GET /props` | llama.cpp-shaped server properties and default sampling |
+| `GET /metrics` | Prometheus text (`llamacpp:` and `loki:` series) |
+| `GET /slots` | slot occupancy (one execution lane; requests are serialized) |
+| `GET /v1/load`, `GET /stats` | load snapshot and last-generation stats |
+| `POST /v1/cache/clear` | clears retained cache (Loki keeps none; returns `409` while busy) |
+| `GET /v1/models`, `GET /v1/models/{id}` | model alias, context limits, modalities, `meta` |
+| `GET /v1/models/{id}/residency` | reports the model as `resident` (suspend unsupported) |
+| `POST /v1/chat/completions` | OpenAI chat, JSON or SSE, `stream_options.include_usage` |
+| `POST /v1/completions` | OpenAI legacy completions (`echo`, stop, SSE) |
+| `POST /completion`, `/completions` | llama.cpp native completion (string or token prompt, SSE) |
+| `POST /v1/messages` | Anthropic Messages (text/thinking blocks, SSE, stop sequences) |
+| `POST /v1/messages/count_tokens` | token count of the rendered Anthropic prompt |
+| `POST /tokenize`, `POST /detokenize` | tokenizer in llama.cpp shape |
+| `POST /apply-template` | renders a chat body to `{"prompt": ...}` |
+
+Every `/v1/...` path also answers under a doubled `/v1/v1/...` prefix for clients that append
+`/v1` to an OpenAI-style base URL. Responses carry `x-request-id`; Anthropic endpoints also carry
+`request-id`. `Authorization: Bearer <key>` and `x-api-key: <key>` are accepted when `--api-key`
+is configured.
+
+## Workspace
+
+| Crate | Role |
+|---|---|
+| `loki-gguf` | GGUF parser, tensor views, quantization dequant/dot kernels, GGUF builder |
+| `loki-tokenizer` | BPE (`gpt2`) and SentencePiece (`llama`) tokenizer + streaming decoder |
+| `loki-engine` | config extraction, weight validation, forward pass, KV cache, sampler, chat templates, generation loop |
+| `loki-registry` | curated catalog + resumable Hugging Face downloader (rustls/ring) |
+| `loki-serve` | Axum server, OpenAI/Anthropic/llama.cpp handlers, SSE streaming |
+| `loki-cli` | `loki` binary |
+| `loki` | facade crate re-exporting the library crates |
+
+## Verified configurations
+
+Measured on Windows 11 / Ryzen 9 7950X (release build, greedy, spot measurements):
+
+| Model | Arch / quant | Result |
+|---|---|---|
+| SmolLM2-135M-Instruct (bartowski Q4_K_M, 100 MiB) | `llama`, tied output, Q5_0/Q6_K/Q8_0/Q4_K | Raw completion `The capital of France is` → ` Paris. ...`; ~38 tok/s decode and ~49 tok/s on a 40-token prompt. The 135M instruct model's chat replies were weak/repetitive in testing; its raw completions and tokenizer round-trips are correct. |
+| Qwen2.5-0.5B-Instruct (official Q4_K_M, 469 MiB) | `qwen2`, Q/K/V biases, untied output, Q4_K/Q6_K | Raw and chat `What is the capital of France?` → `The capital of France is Paris.`; ~15 tok/s decode/prefill. All server endpoint tests below pass. |
+| Qwen3-0.6B (unsloth Q4_K_M, 378 MiB) | `qwen3`, QK-norm, explicit key/value length 128 | Raw completion `The capital of France is` → ` Paris. ...`; `--no-thinking` chat answers `The capital of France is **Paris**.`; thinking mode returns reasoning separately (CLI stderr, OpenAI `reasoning_content`, Anthropic `thinking` block) followed by the answer; ~12–15 tok/s decode. |
+
+Server verification against Qwen2.5-0.5B (and spot checks of Qwen3 thinking output over HTTP) covered: API-key auth (`Bearer` and `x-api-key`), `health`,
+`props`, `models` + doubled `/v1/v1` prefix, tokenize/detokenize round-trips, `apply-template`,
+non-stream and SSE chat completions (including `include_usage`), `/v1/completions` (`echo`),
+llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic `/v1/messages`
+(non-stream, SSE block lifecycle, stop sequences, model-label echo), `count_tokens`, error shapes
+(404 model, 400 image/JSON-mode/max_tokens=0), `/slots`, `/v1/load`, `/stats`, `/metrics`,
+`/v1/cache/clear`, `OPTIONS`, and the 404 fallback. Readiness `503 model_loading` /
+`model_load_failed` paths are covered by unit tests with a not-yet-loaded state.
+
+## Known limitations (short list)
+
+- **CPU only**; no CUDA/ROCm/Metal/Vulkan backend. Performance is far below the upstream CUDA engine.
+- **One request at a time**; the engine mutex serializes generations, so `max_concurrency` is 1.
+- No prefix/context cache, KV quantization (KV is f16), slot save/restore, speculative decoding, LoRA,
+  structured-output grammars, logprobs, reranking, vision/audio, Responses API, or WebUI.
+- Models outside `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral` are rejected with an explicit
+  `UnsupportedArchitecture` error (for example Gemma, DeepSeek, Mistral 3/5, Flint, Inkling).
+- Generated tool-call markup is returned as text (templates receive tool definitions, but tool calls
+  are not parsed into structured `tool_calls`).
+
+See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported upstream features.
+
+## Testing
+
+```powershell
+cargo test --workspace
+```
+
+Unit tests cover GGUF round-trips and bounds checks, quant kernels, BPE/SPM tokenizers, sampling,
+thinking parsing, stop-prefix withholding, chat templates, and the resumable downloader.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE). Upstream `ninfer-all` is also Apache-2.0; Loki is an independent
+reimplementation and shares no compiled code with it.

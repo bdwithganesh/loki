@@ -1,0 +1,539 @@
+//! Shared server state, readiness/auth middleware and error responses.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use loki_engine::{Engine, EngineOptions, GenerationStats, ModelInfo};
+use serde_json::json;
+
+pub const SERVER_VERSION: &str = concat!("loki ", env!("CARGO_PKG_VERSION"));
+
+/// Runtime configuration for a `loki serve` instance.
+#[derive(Debug, Clone)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    pub model_path: PathBuf,
+    /// Public model id; defaults to the GGUF `general.name` (or architecture).
+    pub model_alias: Option<String>,
+    pub context_size: Option<usize>,
+    pub api_key: Option<String>,
+    pub max_concurrency: usize,
+}
+
+impl ServerConfig {
+    pub fn new(model_path: impl Into<PathBuf>) -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 8080,
+            model_path: model_path.into(),
+            model_alias: None,
+            context_size: None,
+            api_key: None,
+            max_concurrency: 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RequestId(pub String);
+
+static REQUEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+impl RequestId {
+    pub fn new() -> Self {
+        let n = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let t = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let mixed = t ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        Self(format!("req_{:016x}{:04x}", mixed, n & 0xffff))
+    }
+}
+
+impl Default for RequestId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Default)]
+pub struct Counters {
+    pub requests_total: AtomicU64,
+    pub requests_failed_total: AtomicU64,
+    pub requests_processing: AtomicU64,
+    pub prompt_tokens_total: AtomicU64,
+    pub predicted_tokens_total: AtomicU64,
+    pub prompt_nanos_total: AtomicU64,
+    pub predicted_nanos_total: AtomicU64,
+    pub decode_rounds_total: AtomicU64,
+}
+
+impl Counters {
+    pub fn record_success(&self, stats: &GenerationStats) {
+        self.requests_total.fetch_add(1, Ordering::Relaxed);
+        self.prompt_tokens_total
+            .fetch_add(stats.prompt_tokens as u64, Ordering::Relaxed);
+        self.predicted_tokens_total
+            .fetch_add(stats.completion_tokens as u64, Ordering::Relaxed);
+        self.prompt_nanos_total.fetch_add(
+            (stats.prompt_ms.max(0.0) * 1_000_000.0) as u64,
+            Ordering::Relaxed,
+        );
+        self.predicted_nanos_total.fetch_add(
+            (stats.decode_ms.max(0.0) * 1_000_000.0) as u64,
+            Ordering::Relaxed,
+        );
+        self.decode_rounds_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_failure(&self) {
+        self.requests_total.fetch_add(1, Ordering::Relaxed);
+        self.requests_failed_total.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub struct SlotState {
+    pub active_request: Option<String>,
+    pub prompt_tokens: usize,
+    pub generated_tokens: usize,
+    pub model_alias: String,
+}
+
+struct InnerState {
+    config: ServerConfig,
+    engine: RwLock<Option<Engine>>,
+    load_error: Mutex<Option<String>>,
+    ready: AtomicBool,
+    model_alias: RwLock<String>,
+    loading_started: Instant,
+    ready_at: Mutex<Option<Instant>>,
+    pub counters: Counters,
+    pub active: AtomicUsize,
+    pub slot: Mutex<SlotState>,
+    pub last_stats: Mutex<Option<GenerationStats>>,
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    inner: Arc<InnerState>,
+}
+
+impl AppState {
+    pub fn new(config: ServerConfig) -> Self {
+        let alias = config
+            .model_alias
+            .clone()
+            .unwrap_or_else(|| "loki-model".to_string());
+        Self {
+            inner: Arc::new(InnerState {
+                config,
+                engine: RwLock::new(None),
+                load_error: Mutex::new(None),
+                ready: AtomicBool::new(false),
+                model_alias: RwLock::new(alias.clone()),
+                loading_started: Instant::now(),
+                ready_at: Mutex::new(None),
+                counters: Counters::default(),
+                active: AtomicUsize::new(0),
+                slot: Mutex::new(SlotState {
+                    active_request: None,
+                    prompt_tokens: 0,
+                    generated_tokens: 0,
+                    model_alias: alias,
+                }),
+                last_stats: Mutex::new(None),
+            }),
+        }
+    }
+
+    pub fn config(&self) -> &ServerConfig {
+        &self.inner.config
+    }
+
+    pub fn model_alias(&self) -> String {
+        self.inner
+            .model_alias
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_engine(&self, engine: Engine) {
+        let alias = self
+            .inner
+            .config
+            .model_alias
+            .clone()
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| {
+                let info = engine.info();
+                if !info.name.is_empty() {
+                    info.name.clone()
+                } else if !info.architecture.is_empty() {
+                    info.architecture.clone()
+                } else {
+                    "loki-model".to_string()
+                }
+            });
+        if let Ok(mut g) = self.inner.model_alias.write() {
+            *g = alias.clone();
+        }
+        if let Ok(mut s) = self.inner.slot.lock() {
+            s.model_alias = alias;
+        }
+        if let Ok(mut g) = self.inner.engine.write() {
+            *g = Some(engine);
+        }
+        if let Ok(mut r) = self.inner.ready_at.lock() {
+            *r = Some(Instant::now());
+        }
+        self.inner.ready.store(true, Ordering::Release);
+    }
+
+    pub fn set_error(&self, message: String) {
+        if let Ok(mut g) = self.inner.load_error.lock() {
+            *g = Some(message);
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.inner.ready.load(Ordering::Acquire)
+    }
+
+    pub fn load_error(&self) -> Option<String> {
+        self.inner.load_error.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn engine(&self) -> Option<Engine> {
+        self.inner.engine.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Engine info once loaded, without cloning the model handle.
+    pub fn with_engine<R>(&self, f: impl FnOnce(&Engine) -> R) -> Option<R> {
+        let guard = self.inner.engine.read().ok()?;
+        guard.as_ref().map(f)
+    }
+
+    pub fn require_engine(&self) -> Result<Engine, String> {
+        self.engine()
+            .ok_or_else(|| "model is not ready".to_string())
+    }
+
+    pub fn model_info(&self) -> Option<ModelInfo> {
+        self.engine().map(|e| e.info().clone())
+    }
+
+    pub fn uptime_seconds(&self) -> f64 {
+        match self.inner.ready_at.lock().ok().and_then(|g| *g) {
+            Some(t) => t.elapsed().as_secs_f64(),
+            None => 0.0,
+        }
+    }
+
+    pub fn loading_seconds(&self) -> f64 {
+        match self.inner.ready_at.lock().ok().and_then(|g| *g) {
+            Some(t) => t.duration_since(self.inner.loading_started).as_secs_f64(),
+            None => self.inner.loading_started.elapsed().as_secs_f64(),
+        }
+    }
+
+    pub fn max_concurrency(&self) -> usize {
+        self.inner.config.max_concurrency.max(1)
+    }
+
+    pub fn is_authorized(&self, req: &Request) -> bool {
+        let Some(expected) = self
+            .inner
+            .config
+            .api_key
+            .as_deref()
+            .filter(|k| !k.is_empty())
+        else {
+            return true;
+        };
+        let headers = req.headers();
+        if let Some(v) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        {
+            if let Some(token) = v
+                .strip_prefix("Bearer ")
+                .or_else(|| v.strip_prefix("bearer "))
+            {
+                if token.trim() == expected {
+                    return true;
+                }
+            }
+        }
+        if let Some(v) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+            if v.trim() == expected {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn tokenize_prompt(&self, prompt: &str) -> Option<Vec<u32>> {
+        self.with_engine(|e| e.tokenizer().encode_raw(prompt))
+    }
+
+    /// Mark a request as running on the single execution lane.
+    pub fn begin_request(&self, rid: &str, prompt_tokens: usize) {
+        self.inner
+            .counters
+            .requests_processing
+            .fetch_add(1, Ordering::Relaxed);
+        self.inner.active.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut slot) = self.inner.slot.lock() {
+            slot.active_request = Some(rid.to_string());
+            slot.prompt_tokens = prompt_tokens;
+            slot.generated_tokens = 0;
+        }
+    }
+
+    /// Publish completion counters and release the lane.
+    pub fn finish_request(&self, result: &Result<loki_engine::GenerationOutput, String>) {
+        match result {
+            Ok(out) => {
+                self.inner.counters.record_success(&out.stats);
+                if let Ok(mut slot) = self.inner.slot.lock() {
+                    slot.generated_tokens = out.stats.completion_tokens;
+                }
+                if let Ok(mut last) = self.inner.last_stats.lock() {
+                    *last = Some(out.stats.clone());
+                }
+            }
+            Err(_) => self.inner.counters.record_failure(),
+        }
+        if let Ok(mut slot) = self.inner.slot.lock() {
+            slot.active_request = None;
+        }
+        self.inner.active.fetch_sub(1, Ordering::Relaxed);
+        self.inner
+            .counters
+            .requests_processing
+            .fetch_sub(1, Ordering::Relaxed);
+    }
+
+    pub fn last_stats(&self) -> Option<GenerationStats> {
+        self.inner.last_stats.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn record_success(&self, stats: &GenerationStats) {
+        self.inner.counters.record_success(stats);
+    }
+
+    /// `(is_processing, prompt_tokens, generated_tokens)` for slot 0.
+    pub fn slot_snapshot(&self) -> (bool, usize, usize) {
+        match self.inner.slot.lock() {
+            Ok(s) => (
+                s.active_request.is_some(),
+                s.prompt_tokens,
+                s.generated_tokens,
+            ),
+            Err(_) => (false, 0, 0),
+        }
+    }
+
+    pub fn counters_snapshot(&self) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) {
+        let c = &self.inner.counters;
+        (
+            c.requests_total.load(Ordering::Relaxed),
+            c.requests_failed_total.load(Ordering::Relaxed),
+            c.requests_processing.load(Ordering::Relaxed),
+            c.prompt_tokens_total.load(Ordering::Relaxed),
+            c.predicted_tokens_total.load(Ordering::Relaxed),
+            c.prompt_nanos_total.load(Ordering::Relaxed),
+            c.predicted_nanos_total.load(Ordering::Relaxed),
+            c.decode_rounds_total.load(Ordering::Relaxed),
+            self.inner.active.load(Ordering::Relaxed) as u64,
+            self.inner.config.max_concurrency.max(1) as u64,
+        )
+    }
+}
+
+/// Wait (polling) until the background model load completes.
+pub async fn wait_ready(state: &AppState) -> Result<Engine, String> {
+    loop {
+        if state.is_ready() {
+            if let Some(e) = state.engine() {
+                return Ok(e);
+            }
+        }
+        if let Some(err) = state.load_error() {
+            return Err(err);
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Spawn the blocking model load on the Tokio blocking pool.
+pub fn spawn_model_load(
+    state: AppState,
+    model_path: PathBuf,
+    context_size: Option<usize>,
+) -> tokio::sync::oneshot::Receiver<String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let options = EngineOptions { context_size };
+        match Engine::load(&model_path, options) {
+            Ok(engine) => {
+                state.set_engine(engine);
+                // Dropping `tx` without sending signals success to the server loop.
+            }
+            Err(err) => {
+                let message = err.to_string();
+                state.set_error(message.clone());
+                let _ = tx.send(message);
+            }
+        }
+    });
+    rx
+}
+
+pub fn json_response(status: StatusCode, value: serde_json::Value) -> Response {
+    let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    let mut resp = (status, [(header::CONTENT_TYPE, "application/json")], body).into_response();
+    if let Ok(v) = HeaderValue::from_str(SERVER_VERSION) {
+        resp.headers_mut().insert("x-loki-version", v);
+    }
+    resp
+}
+
+pub fn openai_error(
+    status: StatusCode,
+    err_type: &str,
+    code: &str,
+    message: impl Into<String>,
+    rid: &RequestId,
+) -> Response {
+    let body = json!({
+        "error": {
+            "message": message.into(),
+            "type": err_type,
+            "param": null,
+            "code": code,
+        }
+    });
+    let mut resp = json_response(status, body);
+    if let Ok(v) = HeaderValue::from_str(&rid.0) {
+        resp.headers_mut().insert("x-request-id", v);
+    }
+    resp
+}
+
+pub fn anthropic_error(
+    status: StatusCode,
+    err_type: &str,
+    message: impl Into<String>,
+    rid: &RequestId,
+) -> Response {
+    let body = json!({
+        "type": "error",
+        "error": {
+            "type": err_type,
+            "message": message.into(),
+        },
+        "request_id": rid.0,
+    });
+    let mut resp = json_response(status, body);
+    if let Ok(v) = HeaderValue::from_str(&rid.0) {
+        resp.headers_mut().insert("request-id", v.clone());
+        resp.headers_mut().insert("x-request-id", v);
+    }
+    resp
+}
+
+fn is_anthropic_path(path: &str) -> bool {
+    path.contains("/v1/messages")
+}
+
+/// Global middleware: request id, readiness gate, API-key auth and version headers.
+pub async fn guard_middleware(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let rid = RequestId::new();
+    let path = req.uri().path().to_string();
+    let anthropic = is_anthropic_path(&path);
+    req.extensions_mut().insert(rid.clone());
+
+    let mut resp = if !state.is_ready() {
+        if let Some(err) = state.load_error() {
+            let msg = format!("The model failed to load: {err}");
+            if anthropic {
+                anthropic_error(StatusCode::SERVICE_UNAVAILABLE, "api_error", msg, &rid)
+            } else {
+                openai_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "service_unavailable",
+                    "model_load_failed",
+                    msg,
+                    &rid,
+                )
+            }
+        } else {
+            let msg = "The model is still loading. Retry shortly.";
+            let mut resp = if anthropic {
+                anthropic_error(StatusCode::SERVICE_UNAVAILABLE, "api_error", msg, &rid)
+            } else {
+                openai_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "service_unavailable",
+                    "model_loading",
+                    msg,
+                    &rid,
+                )
+            };
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+            resp
+        }
+    } else if path != "/health" && !state.is_authorized(&req) {
+        if anthropic {
+            anthropic_error(
+                StatusCode::UNAUTHORIZED,
+                "authentication_error",
+                "Invalid or missing API key",
+                &rid,
+            )
+        } else {
+            openai_error(
+                StatusCode::UNAUTHORIZED,
+                "authentication_error",
+                "invalid_api_key",
+                "Invalid or missing API key",
+                &rid,
+            )
+        }
+    } else if req.method() == Method::OPTIONS {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        resp.headers_mut().insert(
+            header::ALLOW,
+            HeaderValue::from_static("GET, POST, OPTIONS"),
+        );
+        resp
+    } else {
+        next.run(req).await
+    };
+
+    if let Ok(v) = HeaderValue::from_str(&rid.0) {
+        resp.headers_mut().insert("x-request-id", v.clone());
+        if anthropic {
+            resp.headers_mut().insert("request-id", v);
+        }
+    }
+    if let Ok(v) = HeaderValue::from_str(SERVER_VERSION) {
+        resp.headers_mut().insert("x-loki-version", v);
+    }
+    resp
+}

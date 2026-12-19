@@ -1,0 +1,63 @@
+//! Loki inference engine: GGUF model loading, CPU forward pass, sampling, chat.
+
+pub mod chat;
+pub mod config;
+pub mod forward;
+pub mod generate;
+pub mod sampler;
+pub mod weights;
+
+pub use chat::{render_chat_template, ChatMessage, ChatOptions, ThinkChannel, ThinkParser};
+pub use config::{ModelConfig, RopeScaling, SUPPORTED_ARCHITECTURES};
+pub use forward::{KvCache, Runner};
+pub use generate::{
+    Engine, EngineOptions, FinishReason, GenerateRequest, GenerationOutput, GenerationStats,
+    ModelInfo, StreamEvent,
+};
+pub use sampler::{sample_token, Rng, SamplingParams};
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error("GGUF error: {0}")]
+    Gguf(#[from] loki_gguf::GgufError),
+    #[error("tokenizer error: {0}")]
+    Tokenizer(#[from] loki_tokenizer::TokenizerError),
+    #[error("quantization error: {0}")]
+    Quant(#[from] loki_gguf::quant::QuantError),
+    #[error("unsupported model architecture '{0}' (supported: llama, mistral, qwen2, qwen3, qwen3moe, mixtral)")]
+    UnsupportedArchitecture(String),
+    #[error("unsupported model feature: {0}")]
+    UnsupportedFeature(String),
+    #[error("missing metadata '{0}'")]
+    MissingMetadata(String),
+    #[error("invalid metadata '{key}': {reason}")]
+    InvalidMetadata { key: String, reason: String },
+    #[error("missing tensor '{0}'")]
+    MissingTensor(String),
+    #[error("tensor '{name}' has shape [{actual}], expected [{expected}]")]
+    TensorShape {
+        name: String,
+        actual: String,
+        expected: String,
+    },
+    #[error("tensor '{name}' uses unsupported quantization type {ty}")]
+    UnsupportedTensorType { name: String, ty: String },
+    #[error("vocabulary size mismatch: tokenizer has {tokenizer} tokens but the embedding table has {embedding} rows")]
+    VocabMismatch { tokenizer: usize, embedding: usize },
+    #[error("context length exceeded: request needs {needed} positions but the KV cache holds {capacity}")]
+    ContextLengthExceeded { needed: usize, capacity: usize },
+    #[error("empty prompt")]
+    EmptyPrompt,
+    #[error("invalid sampling parameter: {0}")]
+    InvalidSampling(String),
+    #[error("invalid token id {0}")]
+    InvalidToken(u32),
+    #[error("chat template error: {0}")]
+    Template(String),
+    #[error("inference error: {0}")]
+    Inference(String),
+    #[error("model state lock was poisoned")]
+    LockPoisoned,
+}
