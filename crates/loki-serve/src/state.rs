@@ -9,7 +9,7 @@ use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use loki_engine::{Engine, EngineOptions, GenerationStats, ModelInfo};
+use loki_engine::{Device, Engine, EngineOptions, GenerationStats, ModelInfo};
 use serde_json::json;
 
 pub const SERVER_VERSION: &str = concat!("loki ", env!("CARGO_PKG_VERSION"));
@@ -25,6 +25,7 @@ pub struct ServerConfig {
     pub context_size: Option<usize>,
     pub api_key: Option<String>,
     pub max_concurrency: usize,
+    pub device: Device,
 }
 
 impl ServerConfig {
@@ -37,6 +38,7 @@ impl ServerConfig {
             context_size: None,
             api_key: None,
             max_concurrency: 1,
+            device: Device::Auto,
         }
     }
 }
@@ -380,10 +382,14 @@ pub fn spawn_model_load(
     state: AppState,
     model_path: PathBuf,
     context_size: Option<usize>,
+    device: Device,
 ) -> tokio::sync::oneshot::Receiver<String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::task::spawn_blocking(move || {
-        let options = EngineOptions { context_size };
+        let options = EngineOptions {
+            context_size,
+            device,
+        };
         match Engine::load(&model_path, options) {
             Ok(engine) => {
                 state.set_engine(engine);

@@ -11,7 +11,7 @@ use loki_tokenizer::{ModelKind, Tokenizer};
 use serde::{Deserialize, Serialize};
 
 use crate::chat::{render_chat_template, ChatMessage, ChatOptions, ThinkChannel, ThinkParser};
-use crate::config::ModelConfig;
+use crate::config::{Device, ModelConfig};
 use crate::forward::Runner;
 use crate::sampler::{sample_token, Rng, SamplingParams};
 use crate::EngineError;
@@ -23,6 +23,57 @@ pub const DEFAULT_CONTEXT_CAP: usize = 8192;
 pub struct EngineOptions {
     /// KV cache capacity in tokens. Defaults to `min(model.context_length, 8192)`.
     pub context_size: Option<usize>,
+    /// Compute backend: Auto (GPU when available), Cpu, or Gpu.
+    pub device: Device,
+}
+
+/// CPU or GPU execution backend behind the engine mutex.
+enum RunnerBackend {
+    Cpu(Runner),
+    #[cfg(feature = "gpu")]
+    Gpu(crate::gpu::GpuRunner),
+}
+
+impl RunnerBackend {
+    fn reset(&mut self) {
+        match self {
+            RunnerBackend::Cpu(r) => r.reset(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Gpu(g) => g.reset(),
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        match self {
+            RunnerBackend::Cpu(r) => r.capacity(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Gpu(g) => g.capacity(),
+        }
+    }
+
+    fn kv_bytes(&self) -> usize {
+        match self {
+            RunnerBackend::Cpu(r) => r.kv_bytes(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Gpu(g) => g.kv_bytes(),
+        }
+    }
+
+    fn forward_token(&mut self, token: u32, pos: usize) -> Result<&[f32], EngineError> {
+        match self {
+            RunnerBackend::Cpu(r) => r.forward_token(token, pos),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Gpu(g) => g.forward_token(token, pos),
+        }
+    }
+
+    fn forward_token_no_logits(&mut self, token: u32, pos: usize) -> Result<(), EngineError> {
+        match self {
+            RunnerBackend::Cpu(r) => r.forward_token_no_logits(token, pos),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Gpu(g) => g.forward_token_no_logits(token, pos),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,10 +189,13 @@ pub struct ModelInfo {
     pub tokenizer_kind: String,
     pub tokenizer_pre: String,
     pub chat_template: bool,
+    /// Active compute backend, e.g. `"cpu"` or `"gpu: NVIDIA GeForce RTX 4080 (Vulkan, DiscreteGpu)"`.
+    #[serde(default)]
+    pub backend: String,
 }
 
 struct Inner {
-    runner: Mutex<Runner>,
+    runner: Mutex<RunnerBackend>,
     tokenizer: Tokenizer,
     config: ModelConfig,
     chat_template: Option<String>,
@@ -189,6 +243,43 @@ struct WeightStats {
     quantization: Vec<String>,
 }
 
+#[cfg(feature = "gpu")]
+fn load_gpu_backend(
+    gguf: &GgufFile,
+    config: &ModelConfig,
+    capacity: usize,
+    required: bool,
+) -> Result<(RunnerBackend, String), EngineError> {
+    match crate::gpu::GpuRunner::new(gguf, config.clone(), capacity) {
+        Ok(gpu) => {
+            let label = format!("gpu: {}", gpu.adapter_label());
+            Ok((RunnerBackend::Gpu(gpu), label))
+        }
+        Err(msg) if required => Err(EngineError::Inference(format!(
+            "GPU backend requested but failed to initialize: {msg}"
+        ))),
+        Err(msg) => Err(EngineError::Inference(msg)),
+    }
+}
+
+#[cfg(not(feature = "gpu"))]
+fn load_gpu_backend(
+    _gguf: &GgufFile,
+    _config: &ModelConfig,
+    _capacity: usize,
+    required: bool,
+) -> Result<(RunnerBackend, String), EngineError> {
+    let msg =
+        "GPU support is not compiled in (build loki-engine with the `gpu` feature)".to_string();
+    if required {
+        Err(EngineError::Inference(format!(
+            "GPU backend requested but unavailable: {msg}"
+        )))
+    } else {
+        Err(EngineError::Inference(msg))
+    }
+}
+
 fn collect_weight_stats(gguf: &GgufFile) -> WeightStats {
     let mut n_params = 0u64;
     let mut tensor_bytes = 0u64;
@@ -222,7 +313,20 @@ impl Engine {
             .unwrap_or_else(|| config.context_length.min(DEFAULT_CONTEXT_CAP));
         let stats = collect_weight_stats(&gguf);
         let chat_template = extract_template(&gguf);
-        let runner = Runner::new(gguf, config.clone(), capacity)?;
+        let (runner, backend_label) = match options.device {
+            Device::Cpu => (
+                RunnerBackend::Cpu(Runner::new(gguf, config.clone(), capacity)?),
+                "cpu".to_string(),
+            ),
+            Device::Gpu => load_gpu_backend(&gguf, &config, capacity, true)?,
+            Device::Auto => match load_gpu_backend(&gguf, &config, capacity, false) {
+                Ok(gpu) => gpu,
+                Err(_) => (
+                    RunnerBackend::Cpu(Runner::new(gguf, config.clone(), capacity)?),
+                    "cpu".to_string(),
+                ),
+            },
+        };
         let kv_cache_bytes = runner.kv_bytes();
 
         let tokenizer_kind = match tokenizer.kind() {
@@ -259,6 +363,7 @@ impl Engine {
             tokenizer_kind,
             tokenizer_pre: tokenizer.pre_type().to_string(),
             chat_template: chat_template.is_some(),
+            backend: backend_label,
         };
         Ok(Self {
             inner: Arc::new(Inner {

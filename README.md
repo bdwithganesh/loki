@@ -18,6 +18,12 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   (Qwen3), optional Q/K/V/O biases (Qwen2), tied embeddings, and top-k MoE routing (Qwen3-MoE /
   Mixtral). Runtime-dispatched **AVX2+FMA** dot kernels (x86_64) for Q4_0/Q4_K/Q5_0/Q6_K/Q8_0 with
   portable scalar fallbacks; Rayon is used only for large projections such as the vocabulary head.
+- **GPU inference (pure Rust, wgpu + WGSL)** for dense `llama`/`mistral`/`qwen2`/`qwen3` models:
+  full transformer forward pass on the GPU (embedding, RMSNorm, projections, RoPE, KV cache,
+  attention, SwiGLU, residuals, output head), with only logits copied back for sampling. Runtime
+  backend selection via `--device auto|cpu|gpu` (default `auto` tries GPU and falls back to CPU),
+  `--device` / `LOKI_DEVICE`, `LOKI_GPU_ADAPTER=<name>` adapter selection, and `loki devices` to list
+  Vulkan/DX12/Metal adapters exposed by wgpu. MoE models currently stay on the CPU backend.
 - **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`.
 - **Tokenizers:** GPT-2 byte-level BPE (with GPT-2 / Llama-3 / Qwen pre-tokenizer patterns) and
   SentencePiece (`llama`) vocabularies, including streaming UTF-8-safe decode.
@@ -50,8 +56,14 @@ The binary is `target/release/loki.exe` (Windows) or `target/release/loki`.
 # Download a model (resumable; stored under .\models)
 .\target\release\loki.exe download smollm2-135m-instruct
 
-# One-shot raw completion
+# List GPU adapters visible to the wgpu backend
+.\target\release\loki.exe devices
+
+# One-shot raw completion (auto: GPU when available, otherwise CPU)
 .\target\release\loki.exe run smollm2-135m-instruct --prompt "The capital of France is" --max-tokens 32 --temperature 0
+# Force a backend
+.\target\release\loki.exe run qwen2.5-0.5b-instruct --device gpu --prompt "The capital of France is" --max-tokens 32 --temperature 0
+.\target\release\loki.exe run qwen3-0.6b --device cpu --prompt "The capital of France is" --max-tokens 32 --temperature 0
 
 # Chat via the embedded template
 .\target\release\loki.exe run qwen2.5-0.5b-instruct --prompt "Explain prefix reuse in one sentence." --max-tokens 64
@@ -75,8 +87,11 @@ Custom files can be downloaded with
 
 ```powershell
 .\target\release\loki.exe serve smollm2-135m-instruct --port 8080 --ctx-size 2048
-# optional: --api-key secret   --model-id my-model   --host 127.0.0.1
+# optional: --device auto|cpu|gpu   --api-key secret   --model-id my-model   --host 127.0.0.1
 ```
+
+`GET /props` and `GET /v1/models` report the active backend (for example
+`gpu: NVIDIA GeForce RTX 4080 (Vulkan, DiscreteGpu)` or `cpu`).
 
 The port is bound before the model finishes loading. Until ready, every request receives
 `503` with `Retry-After: 2` and an error code of `model_loading` (OpenAI shape) or an Anthropic
@@ -128,7 +143,7 @@ is configured.
 |---|---|
 | `loki-gguf` | GGUF parser, tensor views, quantization dequant/dot kernels, GGUF builder |
 | `loki-tokenizer` | BPE (`gpt2`) and SentencePiece (`llama`) tokenizer + streaming decoder |
-| `loki-engine` | config extraction, weight validation, forward pass, KV cache, sampler, chat templates, generation loop |
+| `loki-engine` | config extraction, weight validation, CPU forward pass, wgpu GPU backend + WGSL shaders, KV cache, sampler, chat templates, generation loop |
 | `loki-registry` | curated catalog + resumable Hugging Face downloader (rustls/ring) |
 | `loki-serve` | Axum server, OpenAI/Anthropic/llama.cpp handlers, SSE streaming |
 | `loki-cli` | `loki` binary |
@@ -140,9 +155,16 @@ Measured on Windows 11 / Ryzen 9 7950X (release build, greedy, spot measurements
 
 | Model | Arch / quant | Result |
 |---|---|---|
-| SmolLM2-135M-Instruct (bartowski Q4_K_M, 100 MiB) | `llama`, tied output, Q5_0/Q6_K/Q8_0/Q4_K | Raw completion `The capital of France is` → ` Paris. ...`; ~38 tok/s decode and ~49 tok/s on a 40-token prompt. The 135M instruct model's chat replies were weak/repetitive in testing; its raw completions and tokenizer round-trips are correct. |
-| Qwen2.5-0.5B-Instruct (official Q4_K_M, 469 MiB) | `qwen2`, Q/K/V biases, untied output, Q4_K/Q6_K | Raw and chat `What is the capital of France?` → `The capital of France is Paris.`; ~15 tok/s decode/prefill. All server endpoint tests below pass. |
-| Qwen3-0.6B (unsloth Q4_K_M, 378 MiB) | `qwen3`, QK-norm, explicit key/value length 128 | Raw completion `The capital of France is` → ` Paris. ...`; `--no-thinking` chat answers `The capital of France is **Paris**.`; thinking mode returns reasoning separately (CLI stderr, OpenAI `reasoning_content`, Anthropic `thinking` block) followed by the answer; ~12–15 tok/s decode. |
+| SmolLM2-135M-Instruct (bartowski Q4_K_M, 100 MiB) | `llama`, tied output, Q5_0/Q6_K/Q8_0/Q4_K | Raw completion `The capital of France is` → ` Paris. ...`; ~38 tok/s decode and ~49 tok/s prefill on CPU; **~143 tok/s decode on GPU (RTX 4080, Vulkan)**. The 135M instruct model's chat replies were weak/repetitive in testing; its raw completions and tokenizer round-trips are correct. |
+| Qwen2.5-0.5B-Instruct (official Q4_K_M, 469 MiB) | `qwen2`, Q/K/V biases, untied output, Q4_K/Q6_K | Raw and chat `What is the capital of France?` → `The capital of France is Paris.`; ~15 tok/s on CPU; **~121 tok/s decode on GPU** (64-token greedy bench, ctx 512). All server endpoint tests below pass on both CPU and GPU. |
+| Qwen3-0.6B (unsloth Q4_K_M, 378 MiB) | `qwen3`, QK-norm, explicit key/value length 128 | Raw completion `The capital of France is` → ` Paris. ...`; `--no-thinking` chat answers `The capital of France is **Paris**.`; thinking mode returns reasoning separately (CLI stderr, OpenAI `reasoning_content`, Anthropic `thinking` block) followed by the answer; ~12–15 tok/s on CPU, **~96 tok/s decode on GPU**. |
+
+GPU greedy outputs (16 tokens) for all three models were verified to match the CPU backend exactly.
+GPU load times in release are ~0.8–1.7 s for these models; max-KV/context is limited by VRAM because
+GPU KV entries are stored as f32. The GPU backend dequantizes weights to f32 once at load time
+(~4 bytes per parameter, so Qwen2.5-0.5B uses ~2.5 GB GPU memory for weights). MoE checkpoints
+(`qwen3moe`, `mixtral`) fall back to CPU under `--device auto` and fail with a clear error under
+`--device gpu`.
 
 Server verification against Qwen2.5-0.5B (and spot checks of Qwen3 thinking output over HTTP) covered: API-key auth (`Bearer` and `x-api-key`), `health`,
 `props`, `models` + doubled `/v1/v1` prefix, tokenize/detokenize round-trips, `apply-template`,
@@ -155,12 +177,19 @@ llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic
 
 ## Known limitations (short list)
 
-- **CPU only**; no CUDA/ROCm/Metal/Vulkan backend. Performance is far below the upstream CUDA engine.
+- **No CUDA backend.** The GPU path is portable wgpu/WGSL (Vulkan/DX12/Metal), supporting only dense
+  `llama`/`mistral`/`qwen2`/`qwen3` models. MoE models remain CPU-only. GPU weights are dequantized
+  to f32, there is no partial layer offload, quantized GPU weights, or multi-GPU support, and VRAM
+  usage is roughly 4 bytes/parameter plus f32 KV cache. Pure-Rust wgpu performance is far below
+  hand-tuned CUDA for large models.
+- **No `.ninfer` reader and no DeepSeek-V4.1/Qwen4/Gemma4 architectures.** `C:\ninfer-all\models`
+  contains `.ninfer` artifacts and a Qwen4 GGUF; none of those are loadable by Loki today.
 - **One request at a time**; the engine mutex serializes generations, so `max_concurrency` is 1.
-- No prefix/context cache, KV quantization (KV is f16), slot save/restore, speculative decoding, LoRA,
-  structured-output grammars, logprobs, reranking, vision/audio, Responses API, or WebUI.
+- No prefix/context cache, host/disk offloading, KV quantization, slot save/restore, speculative
+  decoding, LoRA, structured-output grammars, logprobs, reranking, vision/audio, Responses API,
+  embeddings, multi-model router, or WebUI.
 - Models outside `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral` are rejected with an explicit
-  `UnsupportedArchitecture` error (for example Gemma, DeepSeek, Mistral 3/5, Flint, Inkling).
+  `UnsupportedArchitecture` error (for example Gemma, DeepSeek, Mistral 3/5, Flint, Inkling, Qwen4).
 - Generated tool-call markup is returned as text (templates receive tool definitions, but tool calls
   are not parsed into structured `tool_calls`).
 

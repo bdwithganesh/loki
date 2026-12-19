@@ -299,7 +299,7 @@ impl Runner {
     }
 }
 
-fn build_rope_freqs(cfg: &ModelConfig) -> (Vec<f32>, f32) {
+pub(crate) fn build_rope_freqs(cfg: &ModelConfig) -> (Vec<f32>, f32) {
     let base = cfg.rope_freq_base as f64;
     let n_pairs = cfg.rope_dim / 2;
     let dim = cfg.rope_dim as f64;

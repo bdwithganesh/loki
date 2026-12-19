@@ -7,7 +7,7 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use loki::engine::{
-    ChatMessage, ChatOptions, Engine, EngineOptions, GenerateRequest, GenerationOutput,
+    ChatMessage, ChatOptions, Device, Engine, EngineOptions, GenerateRequest, GenerationOutput,
     GenerationStats, SamplingParams, StreamEvent,
 };
 use loki::registry;
@@ -23,14 +23,43 @@ struct Cli {
     /// Directory holding downloaded GGUF models.
     #[arg(long, global = true, env = "LOKI_MODELS_DIR", default_value = "models")]
     models_dir: PathBuf,
+    /// Compute device: auto (GPU when available), cpu, or gpu.
+    #[arg(
+        long,
+        global = true,
+        env = "LOKI_DEVICE",
+        value_enum,
+        default_value = "auto"
+    )]
+    device: CliDevice,
     #[command(subcommand)]
     command: Commands,
+}
+
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
+enum CliDevice {
+    #[default]
+    Auto,
+    Cpu,
+    Gpu,
+}
+
+impl From<CliDevice> for Device {
+    fn from(value: CliDevice) -> Self {
+        match value {
+            CliDevice::Auto => Device::Auto,
+            CliDevice::Cpu => Device::Cpu,
+            CliDevice::Gpu => Device::Gpu,
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Run a single completion or chat request.
     Run(RunArgs),
+    /// List GPU adapters visible to the wgpu backend.
+    Devices(DevicesArgs),
     /// Start the OpenAI/Anthropic/llama.cpp-compatible HTTP server.
     Serve(ServeArgs),
     /// Download a catalog model or an arbitrary GGUF from Hugging Face.
@@ -200,6 +229,13 @@ struct ModelsArgs {
 }
 
 #[derive(Args, Debug)]
+struct DevicesArgs {
+    /// Print machine-readable JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
 struct InfoArgs {
     /// Model file path, catalog id, or file name inside the models directory.
     model: String,
@@ -281,24 +317,31 @@ fn resolve_model(arg: &str, models_dir: &Path) -> Result<PathBuf> {
     )
 }
 
-fn load_model(path: &Path, ctx: Option<usize>, announce: bool) -> Result<Engine> {
+fn load_model(path: &Path, ctx: Option<usize>, device: Device, announce: bool) -> Result<Engine> {
     if announce {
         eprintln!("Loading {} ...", path.display());
     }
     let t = Instant::now();
-    let engine = Engine::load(path, EngineOptions { context_size: ctx })
-        .with_context(|| format!("failed to load {}", path.display()))?;
+    let engine = Engine::load(
+        path,
+        EngineOptions {
+            context_size: ctx,
+            device,
+        },
+    )
+    .with_context(|| format!("failed to load {}", path.display()))?;
     if announce {
         let info = engine.info();
         eprintln!(
-            "Loaded {} ({}) in {:.2}s: {} params, {} layers, vocab {}, context capacity {}",
+            "Loaded {} ({}) in {:.2}s: {} params, {} layers, vocab {}, context capacity {}, backend {}",
             info.name,
             info.architecture,
             t.elapsed().as_secs_f64(),
             format_params(info.n_params),
             info.n_layer,
             info.n_vocab,
-            info.context_capacity
+            info.context_capacity,
+            info.backend
         );
     }
     Ok(engine)
@@ -363,9 +406,9 @@ fn generate_streaming(engine: &Engine, req: &GenerateRequest) -> Result<Generati
     Ok(output)
 }
 
-fn cmd_run(args: RunArgs, models_dir: &Path) -> Result<()> {
+fn cmd_run(args: RunArgs, models_dir: &Path, device: Device) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
-    let engine = load_model(&path, args.ctx_size, true)?;
+    let engine = load_model(&path, args.ctx_size, device, true)?;
     let params = args.sampling.to_params()?;
 
     let template = match &args.chat_template {
@@ -420,7 +463,7 @@ fn cmd_run(args: RunArgs, models_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn cmd_serve(args: ServeArgs, models_dir: &Path) -> Result<()> {
+async fn cmd_serve(args: ServeArgs, models_dir: &Path, device: Device) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
     let config = ServerConfig {
         host: args.host,
@@ -430,6 +473,7 @@ async fn cmd_serve(args: ServeArgs, models_dir: &Path) -> Result<()> {
         context_size: args.ctx_size,
         api_key: args.api_key,
         max_concurrency: 1,
+        device,
     };
     serve::serve(config).await
 }
@@ -531,11 +575,28 @@ fn cmd_models(args: ModelsArgs, models_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn cmd_devices(args: DevicesArgs) -> Result<()> {
+    let adapters = loki::engine::gpu::list_adapters();
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&adapters)?);
+    } else if adapters.is_empty() {
+        println!("No GPU adapters detected; Loki will use the CPU backend.");
+    } else {
+        for a in adapters {
+            println!(
+                "{} | {} | {} | vendor {:#06x} device {:#06x} | {} {}",
+                a.name, a.backend, a.device_type, a.vendor, a.device, a.driver, a.driver_info
+            );
+        }
+    }
+    Ok(())
+}
+
 fn cmd_info(args: InfoArgs, models_dir: &Path) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
     // Load with a 1-token cache just to validate weights; report the default
     // capacity (min(context_length, 8192)) that `run`/`serve` use.
-    let engine = load_model(&path, Some(1), false)?;
+    let engine = load_model(&path, Some(1), Device::Cpu, false)?;
     let mut info = engine.info().clone();
     let capacity = info.context_length.min(8192);
     info.context_capacity = capacity;
@@ -550,7 +611,7 @@ fn cmd_info(args: InfoArgs, models_dir: &Path) -> Result<()> {
 
 fn cmd_tokenize(args: TokenizeArgs, models_dir: &Path) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
-    let engine = load_model(&path, Some(1), false)?;
+    let engine = load_model(&path, Some(1), Device::Cpu, false)?;
     let text = match args.text {
         Some(t) => t,
         None => {
@@ -577,9 +638,9 @@ fn cmd_tokenize(args: TokenizeArgs, models_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cmd_chat(args: ChatArgs, models_dir: &Path) -> Result<()> {
+fn cmd_chat(args: ChatArgs, models_dir: &Path, device: Device) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
-    let engine = load_model(&path, args.ctx_size, true)?;
+    let engine = load_model(&path, args.ctx_size, device, true)?;
     let params = args.sampling.to_params()?;
     let opts = ChatOptions {
         add_generation_prompt: true,
@@ -656,12 +717,12 @@ fn cmd_chat(args: ChatArgs, models_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cmd_bench(args: BenchArgs, models_dir: &Path) -> Result<()> {
+fn cmd_bench(args: BenchArgs, models_dir: &Path, device: Device) -> Result<()> {
     if args.runs == 0 {
         bail!("--runs must be at least 1");
     }
     let path = resolve_model(&args.model, models_dir)?;
-    let engine = load_model(&path, args.ctx_size, true)?;
+    let engine = load_model(&path, args.ctx_size, device, true)?;
     let params = SamplingParams {
         max_tokens: args.max_tokens,
         temperature: 0.0,
@@ -727,22 +788,25 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new("loki_serve=info,loki_engine=info,loki_cli=info")
+            }),
         )
         .with_writer(io::stderr)
         .with_ansi(false)
         .try_init();
 
     let models_dir = cli.models_dir.clone();
+    let device: Device = cli.device.into();
     match cli.command {
-        Commands::Run(args) => cmd_run(args, &models_dir),
-        Commands::Serve(args) => cmd_serve(args, &models_dir).await,
+        Commands::Run(args) => cmd_run(args, &models_dir, device),
+        Commands::Serve(args) => cmd_serve(args, &models_dir, device).await,
         Commands::Download(args) => cmd_download(args, &models_dir).await,
         Commands::Models(args) => cmd_models(args, &models_dir),
+        Commands::Devices(args) => cmd_devices(args),
         Commands::Info(args) => cmd_info(args, &models_dir),
         Commands::Tokenize(args) => cmd_tokenize(args, &models_dir),
-        Commands::Chat(args) => cmd_chat(args, &models_dir),
-        Commands::Bench(args) => cmd_bench(args, &models_dir),
+        Commands::Chat(args) => cmd_chat(args, &models_dir, device),
+        Commands::Bench(args) => cmd_bench(args, &models_dir, device),
     }
 }

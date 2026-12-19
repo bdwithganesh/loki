@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "Loki crate loki-engine"
 
+[features]
+default = ["gpu"]
+gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+
 [dependencies]
  loki-gguf = { workspace = true }
  loki-tokenizer = { workspace = true }
@@ -16,3 +20,6 @@ description = "Loki crate loki-engine"
  rayon.workspace = true
  half.workspace = true
  minijinja.workspace = true
+ wgpu = { workspace = true, optional = true }
+ pollster = { workspace = true, optional = true }
+ bytemuck = { workspace = true, optional = true }

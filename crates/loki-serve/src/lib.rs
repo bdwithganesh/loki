@@ -84,10 +84,12 @@ pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
         state.clone(),
         config.model_path.clone(),
         config.context_size,
+        config.device,
     );
     tracing::info!(
-        "loki serve listening on http://{local_addr} (loading {})",
-        config.model_path.display()
+        "loki serve listening on http://{local_addr} (loading {}, device {})",
+        config.model_path.display(),
+        config.device
     );
     let app = router(state);
     let server = axum::serve(listener, app)
@@ -136,6 +138,7 @@ pub async fn start_server(
         state.clone(),
         config.model_path.clone(),
         config.context_size,
+        config.device,
     );
     let app = router(state);
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -171,8 +174,15 @@ pub async fn start_server(
 pub fn load_engine(
     path: PathBuf,
     context_size: Option<usize>,
+    device: loki_engine::Device,
 ) -> Result<loki_engine::Engine, loki_engine::EngineError> {
-    loki_engine::Engine::load(path, loki_engine::EngineOptions { context_size })
+    loki_engine::Engine::load(
+        path,
+        loki_engine::EngineOptions {
+            context_size,
+            device,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -192,6 +202,7 @@ mod tests {
             context_size: Some(128),
             api_key: Some("secret".to_string()),
             max_concurrency: 1,
+            device: loki_engine::Device::Auto,
         })
     }
 

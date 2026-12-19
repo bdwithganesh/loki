@@ -8,6 +8,49 @@ use crate::EngineError;
 pub const SUPPORTED_ARCHITECTURES: &[&str] =
     &["llama", "mistral", "qwen2", "qwen3", "qwen3moe", "mixtral"];
 
+/// Compute backend selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Device {
+    /// Use the GPU when available and able to load the model, otherwise the CPU.
+    #[default]
+    Auto,
+    Cpu,
+    /// Require the GPU backend; fail to load if it cannot initialize.
+    Gpu,
+}
+
+impl Device {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Device::Auto => "auto",
+            Device::Cpu => "cpu",
+            Device::Gpu => "gpu",
+        }
+    }
+}
+
+impl std::fmt::Display for Device {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Device {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Device::Auto),
+            "cpu" => Ok(Device::Cpu),
+            "gpu" | "wgpu" | "vulkan" | "dx12" => Ok(Device::Gpu),
+            other => Err(format!(
+                "invalid device '{other}' (expected auto, cpu or gpu)"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RopeScaling {
     None,
@@ -393,5 +436,21 @@ impl ModelConfig {
             final_logit_softcap,
             file_type: gguf.get_u32("general.file_type"),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_parsing_and_display() {
+        assert_eq!("auto".parse::<Device>().unwrap(), Device::Auto);
+        assert_eq!("CPU".parse::<Device>().unwrap(), Device::Cpu);
+        assert_eq!("gpu".parse::<Device>().unwrap(), Device::Gpu);
+        assert_eq!("vulkan".parse::<Device>().unwrap(), Device::Gpu);
+        assert!("tpu".parse::<Device>().is_err());
+        assert_eq!(Device::Auto.to_string(), "auto");
+        assert_eq!(Device::default(), Device::Auto);
     }
 }

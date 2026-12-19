@@ -14,7 +14,8 @@ used and judged honestly.
 | Area | Status |
 |---|---|
 | Native file format | Upstream `.ninfer` (v3/v4) is **not** read. Loki reads **GGUF v1–v3** natively with mmap. |
-| Execution device | Upstream: CUDA GPUs (sm75–sm120a, single/multi-GPU). Loki: **CPU only** via Rayon. |
+| Execution device | Upstream: custom CUDA/C++ engine with sm75–sm120a kernels and multi-GPU. Loki: **CPU** (Rayon + AVX2/FMA kernels) and a **pure-Rust GPU backend via wgpu/WGSL** (Vulkan/DX12/Metal) for dense `llama`/`mistral`/`qwen2`/`qwen3` models. Device selection: `--device auto|cpu|gpu` / `LOKI_DEVICE` / `LOKI_GPU_ADAPTER`, and `loki devices` lists adapters. MoE models are CPU-only on the GPU path. |
+| Multi-tier offload (GPU/CPU/RAM/disk) | **Not ported.** Loki has no host/disk expert or KV offloading, no partial layer offload, and no paged KV tiers. Its GPU backend requires the whole model (dequantized to f32) and KV cache to fit in VRAM; otherwise `--device auto` falls back to CPU. |
 | Inference engine | Working dense + top-k MoE transformer forward pass, f16 KV cache, GQA, RoPE (none/linear/yarn), RMSNorm, SwiGLU, QK-norm, q/k/v/o biases, tied embeddings. |
 | Sampling | temperature, top-k, top-p, min-p, repetition/frequency/presence penalties, seeds, stop strings/token ids, `ignore_eos`. |
 | Tokenizer | GPT-2 byte-level BPE and SentencePiece (`llama`), streaming UTF-8 decode. |
@@ -62,7 +63,7 @@ GGUF quantizations supported for matrix/vector tensors (`loki-gguf/src/quant.rs`
 |---|---|
 | `.ninfer` artifact format (v3/v4) and conversion tools | **Not ported.** GGUF v1–v3 is the native format. |
 | GGUF loading | Partially matches llama.cpp's GGUF reader: v1–v3 metadata, aligned tensor data, mmap. |
-| CUDA kernels, tensor cores, CUDA graphs, multi-GPU, NVLink | **Not ported.** CPU forward pass only. |
+| CUDA kernels, tensor cores, CUDA graphs, multi-GPU, NVLink | **Not ported.** CPU forward pass plus portable wgpu/WGSL compute kernels for dense architectures only. No CUDA-specific or GSQ-RCO kernels, no Qwen4/DeepSeek-V4.1 executors. |
 | CPU SIMD/threading | Runtime-dispatched AVX2+FMA dot kernels (x86_64) for Q4_0, Q4_K, Q5_0, Q6_K, Q8_0; portable scalar/autovectorized fallback for all other supported types. Rayon parallelizes only large projections (heuristic: ≥4 MiB of weight bytes), since waking the pool costs more than a small layer matrix. |
 | KV cache quantization (`int8`, etc.) | **Not ported.** KV cache is f16. |
 | Prefix/context cache, slot save/restore persistence, host cache, disk tier | **Not ported.** `/slots` is informational; `/v1/cache/clear` is a no-op that returns `cleared: true` unless a request is running. |
@@ -151,8 +152,9 @@ Not implemented server features:
 
 ### CLI & tooling
 
-Implemented: `loki run`, `loki serve`, `loki download`, `loki models`, `loki info`,
-`loki tokenize`, `loki chat`, `loki bench`.
+Implemented: `loki run`, `loki serve`, `loki download`, `loki models`, `loki devices`,
+`loki info`, `loki tokenize`, `loki chat`, `loki bench`; global `--device auto|cpu|gpu`
+(and `LOKI_DEVICE`, `LOKI_GPU_ADAPTER`).
 
 Not ported from upstream CLI/options: `.ninfer` launch files, `--spec`, `--kv-dtype`, `--vision`,
 `--reasoning-loop`, `--thinking-budget`, `--structured-output`, `--slot-save-path`, `--disk-kv-path`,
@@ -161,11 +163,16 @@ toggles, WebUI flags, config file loading, and model conversion/quantization com
 
 ## Verification
 
-- `cargo test --workspace`: 42 unit tests pass (GGUF 11, tokenizer 5, engine 9, registry 4,
+- `cargo test --workspace`: 43 unit tests pass (GGUF 11, tokenizer 5, engine 10, registry 4,
   server 13). Tests include AVX2-vs-scalar equivalence for all five SIMD kernels, a Q6_K signed-scale
   regression test, tokenizer round-trips (including streaming special-token preservation),
   chat/thinking/stop parsing, resumable local downloads, server message/block conversion, sampling
-  validation, and readiness/auth middleware.
+  validation, readiness/auth middleware and device parsing.
+- **GPU backend verified on NVIDIA GeForce RTX 4080 (Vulkan, release build):** SmolLM2-135M
+  ~143 tok/s decode; Qwen2.5-0.5B ~121 tok/s; Qwen3-0.6B ~96 tok/s (64-token greedy, ctx 512).
+  Greedy 16-token raw outputs on all three models were byte-identical between CPU and GPU backends.
+  The full OpenAI/Anthropic/llama.cpp server test suite passed with `--device gpu`.
+  GPU load times were 0.8–1.7 s; weights are dequantized to f32 on the GPU (~2.5 GB for Qwen2.5-0.5B).
 - `cargo check --workspace` is warning-free.
 - Real-model smoke tests:
   - **SmolLM2-135M-Instruct Q4_K_M** (`llama`, tied output, Q5_0/Q6_K/Q8_0/Q4_K): raw completion

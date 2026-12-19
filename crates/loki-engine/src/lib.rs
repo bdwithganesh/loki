@@ -4,11 +4,13 @@ pub mod chat;
 pub mod config;
 pub mod forward;
 pub mod generate;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod sampler;
 pub mod weights;
 
 pub use chat::{render_chat_template, ChatMessage, ChatOptions, ThinkChannel, ThinkParser};
-pub use config::{ModelConfig, RopeScaling, SUPPORTED_ARCHITECTURES};
+pub use config::{Device, ModelConfig, RopeScaling, SUPPORTED_ARCHITECTURES};
 pub use forward::{KvCache, Runner};
 pub use generate::{
     Engine, EngineOptions, FinishReason, GenerateRequest, GenerationOutput, GenerationStats,
