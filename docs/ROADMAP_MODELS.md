@@ -39,3 +39,22 @@ the real files are inspected.
    16 GB VRAM (RTX 4080) with 100 GB host RAM + NVMe disk tier.
 5. Verify honestly with real greedy parity + benchmark numbers; never claim support before
    loading and running the actual files.
+
+## Future roadmap: native installers (Windows, Linux, macOS) — remember for later
+
+User note (recorded): after the core engine/model work, the plan is to **compile native
+installers for Windows, Linux, and macOS**. Keep this in mind while changing the codebase
+(avoid OS-locked assumptions, keep pure-Rust/no-FFI portability where practical).
+
+Planned packaging targets (to refine when we get there):
+
+| OS | Native installer / artifact ideas | Portability notes |
+|---|---|---|
+| **Windows** | `.msi` (WiX) and/or NSIS `.exe`, portable zip; optional winget manifest | Primary dev machine (x86_64-pc-windows-gnu/MSVC); `loki-io` uses Windows `FILE_FLAG_NO_BUFFERING` + handle pool; wgpu Vulkan/DX12. |
+| **Linux** | `.deb`, `.rpm`, `.tar.gz`, optional AppImage | `loki-io` falls back to std positional I/O on Unix (no `O_DIRECT` without libc/FFI); wgpu Vulkan. |
+| **macOS** | `.pkg` and/or `.dmg` (universal or separate arm64/x86_64), optional Homebrew formula | wgpu Metal backend; Apple Silicon needs aarch64 CPU path (AVX2 kernels are x86_64-only — add NEON/scalar fallback); `loki-io` buffered/positional fallback. |
+
+Also needed for installers: release build/signing/notarization steps (Windows Authenticode,
+Apple codesign/notarize, Linux package signing), CI matrix builds, version metadata, `loki`
+binary + bundled docs/licenses, and install-path smoke tests on each OS. Not started yet —
+only recorded as roadmap.
