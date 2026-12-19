@@ -1027,6 +1027,9 @@ mod tests {
                 seed: 7,
                 stop_sequence: Some("END".into()),
                 cached_prompt_tokens: 0,
+                speculative_rounds: 0,
+                draft_tokens_offered: 0,
+                draft_tokens_accepted: 0,
             },
             tokens: vec![],
         };
@@ -1060,6 +1063,9 @@ mod tests {
                 seed: 7,
                 stop_sequence: None,
                 cached_prompt_tokens: 0,
+                speculative_rounds: 0,
+                draft_tokens_offered: 0,
+                draft_tokens_accepted: 0,
             },
             tokens: Vec::new(),
         }

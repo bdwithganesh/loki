@@ -401,6 +401,9 @@ fn zero_output(prompt_tokens: usize, seed: u64) -> GenerationOutput {
         seed,
         stop_sequence: None,
         cached_prompt_tokens: 0,
+        speculative_rounds: 0,
+        draft_tokens_offered: 0,
+        draft_tokens_accepted: 0,
     };
     GenerationOutput {
         content: String::new(),
@@ -1340,6 +1343,9 @@ mod tests {
                 seed: 7,
                 stop_sequence: None,
                 cached_prompt_tokens: 0,
+                speculative_rounds: 0,
+                draft_tokens_offered: 0,
+                draft_tokens_accepted: 0,
             },
             tokens: Vec::new(),
         }

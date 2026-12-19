@@ -466,6 +466,7 @@ impl Runner {
                 bs,
                 &tokens[idx..idx + b],
                 pos,
+                false,
             )?;
             pos += b;
             idx += b;
@@ -480,6 +481,105 @@ impl Runner {
         } else {
             Ok(None)
         }
+    }
+
+    /// Batched speculative-verification step for dense models.
+    ///
+    /// Processes `tokens` at `start_pos..` (in chunks of up to
+    /// [`CPU_BATCH_MAX`]) and returns the vocabulary logits for **every**
+    /// input position as a row-major `[tokens.len(), n_vocab]` buffer: row `i`
+    /// is the distribution for the token following `tokens[i]`. The output
+    /// RMSNorm is applied per row and the output head (or tied embedding
+    /// matrix) runs as one batched matmul per chunk, so the vocabulary weights
+    /// are dequantized once for all rows. MoE models fall back to sequential
+    /// per-token forwards.
+    pub fn verify_batch(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<Vec<f32>, EngineError> {
+        self.validate_batch(tokens, start_pos)?;
+        let n_vocab = self.cfg.n_vocab;
+        let b_total = tokens.len();
+        if b_total == 0 {
+            return Ok(Vec::new());
+        }
+        if self.cfg.is_moe() {
+            let mut out = vec![0.0f32; b_total * n_vocab];
+            for (i, &token) in tokens.iter().enumerate() {
+                self.forward_inner(token, start_pos + i, true)?;
+                out[i * n_vocab..(i + 1) * n_vocab]
+                    .copy_from_slice(&self.scratch.logits[..n_vocab]);
+            }
+            return Ok(out);
+        }
+        let n_embd = self.cfg.n_embd;
+        let out_len = b_total.checked_mul(n_vocab).ok_or_else(|| {
+            EngineError::Inference("verification logits size overflow".to_string())
+        })?;
+        let mut out = vec![0.0f32; out_len];
+        let Runner {
+            gguf,
+            cfg,
+            kv,
+            layers,
+            output_norm,
+            rope_freqs,
+            rope_attn_factor,
+            tied_output,
+            batch_scratch,
+            ..
+        } = self;
+        if batch_scratch.is_none() {
+            *batch_scratch = Some(BatchScratch::new(cfg, kv.capacity));
+        }
+        let bs = batch_scratch.as_mut().unwrap();
+        let gguf: &GgufFile = gguf;
+        let cfg: &ModelConfig = cfg;
+        let layers: &[Layer1D] = layers;
+        let rope_freqs: &[f32] = rope_freqs;
+        let out_name = if *tied_output {
+            "token_embd.weight"
+        } else {
+            "output.weight"
+        };
+        let mut idx = 0usize;
+        let mut pos = start_pos;
+        while idx < b_total {
+            let b = (b_total - idx).min(CPU_BATCH_MAX);
+            run_batch_chunk(
+                gguf,
+                cfg,
+                kv,
+                layers,
+                rope_freqs,
+                *rope_attn_factor,
+                bs,
+                &tokens[idx..idx + b],
+                pos,
+                true,
+            )?;
+            for j in 0..b {
+                let x = &bs.x[j * n_embd..(j + 1) * n_embd];
+                let norm = &mut bs.norm[j * n_embd..(j + 1) * n_embd];
+                rmsnorm(x, output_norm, cfg.rms_eps, norm);
+            }
+            let dst = &mut out[idx * n_vocab..(idx + b) * n_vocab];
+            matmul_batch_ex(gguf, out_name, &bs.norm[..b * n_embd], b, dst, true)?;
+            if let Some(s) = cfg.logit_scale {
+                for l in dst.iter_mut() {
+                    *l *= s;
+                }
+            }
+            if let Some(cap) = cfg.final_logit_softcap {
+                for l in dst.iter_mut() {
+                    *l = cap * (*l / cap).tanh();
+                }
+            }
+            idx += b;
+            pos += b;
+        }
+        Ok(out)
     }
 
     /// Batched CPU prefix for hybrid offload: embeds `tokens`, runs layers
@@ -548,6 +648,7 @@ impl Runner {
                 bs,
                 &tokens[idx..idx + b],
                 pos,
+                false,
             )?;
             out[idx * n_embd..(idx + b) * n_embd].copy_from_slice(&bs.x[..b * n_embd]);
             idx += b;
@@ -835,6 +936,7 @@ fn matmul_batch_view(
     x: &[f32],
     batch: usize,
     out: &mut [f32],
+    prefer_reuse: bool,
 ) -> Result<(), EngineError> {
     if batch == 0 {
         return Err(EngineError::Inference(
@@ -873,16 +975,23 @@ fn matmul_batch_view(
         // Preserve the specialized decode path (and SIMD dot_row kernels).
         return matvec_view(view, row_start, x, out);
     }
-
     let cols = view.cols;
     let rb = view.row_bytes;
     let ty = view.ty;
     let bytes = view.bytes;
     let dot = select_dot_f32_fn();
+    let dequant_fast = |row: &[u8], dst: &mut [f32]| -> Result<(), EngineError> {
+        if !loki_gguf::quant::dequantize_row_simd(ty, row, dst) {
+            dequantize_row(ty, row, dst)?;
+        }
+        Ok(())
+    };
     // For small batches, fused SIMD `dot_row` kernels are still faster for the
     // types they support (their dequantization is vectorized per token); use
     // the sequential matvec path there so short prompts do not regress.
-    if batch < 8 && dot_row_uses_simd(ty) && has_avx2_fma() {
+    // Speculative verification opts into `prefer_reuse` so even a handful of
+    // candidate rows share one dequantized weight read.
+    if !prefer_reuse && batch < 8 && dot_row_uses_simd(ty) && has_avx2_fma() {
         for b in 0..batch {
             matvec_view(
                 view,
@@ -910,7 +1019,7 @@ fn matmul_batch_view(
                 |w_row, (o, dst)| -> Result<(), EngineError> {
                     let start = (row_start + o) * rb;
                     let row = &bytes[start..start + rb];
-                    dequantize_row(ty, row, w_row)?;
+                    dequant_fast(row, w_row)?;
                     for (b, slot) in dst.iter_mut().enumerate() {
                         let xb = &x[b * cols..(b + 1) * cols];
                         // SAFETY: `dot` was selected with its required CPU
@@ -942,7 +1051,7 @@ fn matmul_batch_view(
         for o in 0..rows {
             let start = (row_start + o) * rb;
             let row = &bytes[start..start + rb];
-            dequantize_row(ty, row, &mut w_row)?;
+            dequant_fast(row, &mut w_row)?;
             for b in 0..batch {
                 let xb = &x[b * cols..(b + 1) * cols];
                 // SAFETY: `dot` was selected with its required CPU features at
@@ -954,12 +1063,13 @@ fn matmul_batch_view(
     Ok(())
 }
 
-fn matmul_batch(
+fn matmul_batch_ex(
     gguf: &GgufFile,
     name: &str,
     x: &[f32],
     batch: usize,
     out: &mut [f32],
+    prefer_reuse: bool,
 ) -> Result<(), EngineError> {
     let view = mat_view(gguf, name)?;
     let expected = view
@@ -973,7 +1083,7 @@ fn matmul_batch(
             view.rows
         )));
     }
-    matmul_batch_view(&view, 0, x, batch, out)
+    matmul_batch_view(&view, 0, x, batch, out, prefer_reuse)
 }
 
 fn matvec(gguf: &GgufFile, name: &str, x: &[f32], out: &mut [f32]) -> Result<(), EngineError> {
@@ -1396,6 +1506,7 @@ fn run_batch_chunk(
     bs: &mut BatchScratch,
     tokens: &[u32],
     start_pos: usize,
+    prefer_reuse: bool,
 ) -> Result<(), EngineError> {
     debug_assert!(!cfg.is_moe());
     let batch = tokens.len();
@@ -1426,36 +1537,39 @@ fn run_batch_chunk(
             let norm = &mut bs.norm[b * n_embd..(b + 1) * n_embd];
             rmsnorm(x, &layer.attn_norm, cfg.rms_eps, norm);
         }
-        matmul_batch(
+        matmul_batch_ex(
             gguf,
             &format!("{lp}attn_q.weight"),
             &bs.norm[..batch * n_embd],
             batch,
             &mut bs.q[..batch * q_dim],
+            prefer_reuse,
         )?;
         if let Some(bias) = &layer.q_bias {
             for b in 0..batch {
                 add_in_place(&mut bs.q[b * q_dim..(b + 1) * q_dim], bias);
             }
         }
-        matmul_batch(
+        matmul_batch_ex(
             gguf,
             &format!("{lp}attn_k.weight"),
             &bs.norm[..batch * n_embd],
             batch,
             &mut bs.k[..batch * k_len],
+            prefer_reuse,
         )?;
         if let Some(bias) = &layer.k_bias {
             for b in 0..batch {
                 add_in_place(&mut bs.k[b * k_len..(b + 1) * k_len], bias);
             }
         }
-        matmul_batch(
+        matmul_batch_ex(
             gguf,
             &format!("{lp}attn_v.weight"),
             &bs.norm[..batch * n_embd],
             batch,
             &mut bs.v[..batch * v_len],
+            prefer_reuse,
         )?;
         if let Some(bias) = &layer.v_bias {
             for b in 0..batch {
@@ -1529,12 +1643,13 @@ fn run_batch_chunk(
                 &mut bs.attn[b * o_dim..(b + 1) * o_dim],
             );
         }
-        matmul_batch(
+        matmul_batch_ex(
             gguf,
             &format!("{lp}attn_output.weight"),
             &bs.attn[..batch * o_dim],
             batch,
             &mut bs.attn_out[..batch * n_embd],
+            prefer_reuse,
         )?;
         if let Some(bias) = &layer.o_bias {
             for b in 0..batch {
@@ -1551,29 +1666,32 @@ fn run_batch_chunk(
             let norm = &mut bs.norm[b * n_embd..(b + 1) * n_embd];
             rmsnorm(x, &layer.ffn_norm, cfg.rms_eps, norm);
         }
-        matmul_batch(
+        matmul_batch_ex(
             gguf,
             &format!("{lp}ffn_gate.weight"),
             &bs.norm[..batch * n_embd],
             batch,
             &mut bs.ffn_gate[..batch * ff],
+            prefer_reuse,
         )?;
-        matmul_batch(
+        matmul_batch_ex(
             gguf,
             &format!("{lp}ffn_up.weight"),
             &bs.norm[..batch * n_embd],
             batch,
             &mut bs.ffn_up[..batch * ff],
+            prefer_reuse,
         )?;
         for i in 0..batch * ff {
             bs.ffn_act[i] = silu(bs.ffn_gate[i]) * bs.ffn_up[i];
         }
-        matmul_batch(
+        matmul_batch_ex(
             gguf,
             &format!("{lp}ffn_down.weight"),
             &bs.ffn_act[..batch * ff],
             batch,
             &mut bs.ffn_out[..batch * n_embd],
+            prefer_reuse,
         )?;
         for i in 0..batch * n_embd {
             bs.x[i] += bs.ffn_out[i];
@@ -1650,7 +1768,7 @@ mod tests {
             for &batch in &[1usize, 2, 5, 8] {
                 let x = make_values(batch * cols, 2 + batch);
                 let mut out = vec![0.0f32; batch * sub_rows];
-                matmul_batch_view(&view, row_start, &x, batch, &mut out).unwrap();
+                matmul_batch_view(&view, row_start, &x, batch, &mut out, false).unwrap();
                 let mut expected = vec![0.0f32; batch * sub_rows];
                 for b in 0..batch {
                     matvec_view(
@@ -1697,7 +1815,7 @@ mod tests {
         };
         let x = make_values(batch * cols, 4);
         let mut out = vec![0.0f32; batch * sub_rows];
-        matmul_batch_view(&view, row_start, &x, batch, &mut out).unwrap();
+        matmul_batch_view(&view, row_start, &x, batch, &mut out, false).unwrap();
         // Row-wise reference using the parallel matvec path (large matrix).
         let mut expected = vec![0.0f32; batch * sub_rows];
         for b in 0..batch {
@@ -1755,14 +1873,14 @@ mod tests {
         };
         let x_ok = vec![0.0f32; 2 * cols];
         let mut out_ok = vec![0.0f32; 2 * 2];
-        assert!(matmul_batch_view(&view, 0, &x_ok, 0, &mut vec![]).is_err());
+        assert!(matmul_batch_view(&view, 0, &x_ok, 0, &mut vec![], false).is_err());
         let mut out_bad_len = vec![0.0f32; 5];
-        assert!(matmul_batch_view(&view, 0, &x_ok, 2, &mut out_bad_len).is_err());
+        assert!(matmul_batch_view(&view, 0, &x_ok, 2, &mut out_bad_len, false).is_err());
         let x_bad = vec![0.0f32; cols];
-        assert!(matmul_batch_view(&view, 0, &x_bad, 2, &mut out_ok).is_err());
+        assert!(matmul_batch_view(&view, 0, &x_bad, 2, &mut out_ok, false).is_err());
         let mut out_too_many = vec![0.0f32; 2 * 3];
-        assert!(matmul_batch_view(&view, 2, &x_ok, 2, &mut out_too_many).is_err());
+        assert!(matmul_batch_view(&view, 2, &x_ok, 2, &mut out_too_many, false).is_err());
         // Valid boundary: last two rows.
-        matmul_batch_view(&view, 2, &x_ok, 2, &mut out_ok).unwrap();
+        matmul_batch_view(&view, 2, &x_ok, 2, &mut out_ok, false).unwrap();
     }
 }

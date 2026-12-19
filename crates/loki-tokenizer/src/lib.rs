@@ -400,6 +400,67 @@ impl Tokenizer {
         &self.specials
     }
 
+    /// Check that two tokenizers share the exact same token-id mapping, so
+    /// token ids produced by one model can be fed to the other (speculative
+    /// draft models). Returns `None` when compatible, or a description of the
+    /// first mismatch found (model kind, pre-tokenizer, vocabulary size, token
+    /// string, token type or special-token table).
+    pub fn vocab_mismatch(&self, other: &Tokenizer) -> Option<String> {
+        if self.kind != other.kind {
+            return Some(format!(
+                "tokenizer model differs ({:?} vs {:?})",
+                self.kind, other.kind
+            ));
+        }
+        if self.pre_type != other.pre_type {
+            return Some(format!(
+                "pre-tokenizer differs ({:?} vs {:?})",
+                self.pre_type, other.pre_type
+            ));
+        }
+        if self.tokens.len() != other.tokens.len() {
+            return Some(format!(
+                "vocabulary size differs ({} vs {})",
+                self.tokens.len(),
+                other.tokens.len()
+            ));
+        }
+        for (id, (a, b)) in self.tokens.iter().zip(other.tokens.iter()).enumerate() {
+            if a != b {
+                return Some(format!("token {id} differs ({a:?} vs {b:?})"));
+            }
+        }
+        for (id, (a, b)) in self
+            .token_types
+            .iter()
+            .zip(other.token_types.iter())
+            .enumerate()
+        {
+            if a != b {
+                return Some(format!(
+                    "token {id} ({:?}) type differs ({a} vs {b})",
+                    self.tokens[id]
+                ));
+            }
+        }
+        if self.specials.len() != other.specials.len() {
+            return Some(format!(
+                "special token count differs ({} vs {})",
+                self.specials.len(),
+                other.specials.len()
+            ));
+        }
+        for (a, b) in self.specials.iter().zip(other.specials.iter()) {
+            if a.text != b.text || a.id != b.id || a.token_type != b.token_type {
+                return Some(format!(
+                    "special token differs ({:?} id {} type {} vs {:?} id {} type {})",
+                    a.text, a.id, a.token_type, b.text, b.id, b.token_type
+                ));
+            }
+        }
+        None
+    }
+
     pub fn special_token_id(&self, text: &str) -> Option<u32> {
         self.specials.iter().find(|s| s.text == text).map(|s| s.id)
     }

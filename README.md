@@ -53,6 +53,43 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   MB per dense slot (lazy, never allocated for MoE); MoE CPU prefill stays sequential. Hybrid
   `--gpu-layers N` batches its CPU prefix with the same kernel and runs the GPU suffix per token.
   Short-prompt CPU speed is unchanged; long-prompt prefill is ~2.2–4.4× faster (numbers below).
+- **Speculative decoding (opt-in: `--speculative off|auto|prompt|draft`):** deterministic greedy
+  requests (`temperature <= 0` or `top_k == 1`) draft tokens ahead and verify them with the target in
+  one batched forward pass. A draft is accepted only when it equals the target's greedy token under
+  the exact same logits and penalties, so output text/tokens, streaming chunks, stop tokens/strings,
+  finish reasons and usage are **identical** to non-speculative decoding; non-greedy requests take
+  the original decode loop byte-for-byte and never invoke a drafter. Drafters:
+  - `prompt` (model-agnostic): **prompt-lookup n-gram** drafter — finds the most recent earlier
+    occurrence of the last 2–4 accepted tokens (prompt + generated history, never matching the tail
+    against itself) and proposes up to K following tokens (default K = 6, `--draft-max 1..8`).
+    **Adaptive cost-based gating** measures each verification round (`batched verify + proposal`
+    time vs `accepted × single-token forward` time, with a looser margin and spike tolerance for
+    ≥75%-acceptance rounds): a 0-accepted or unprofitable round backs off for 48 non-speculative
+    tokens, doubling to 128, and drafting stops for the rest of the request after 4 consecutive
+    unproductive rounds.
+  - `draft` (or `auto` with `--draft-model`): **draft GGUF model** (path, catalog id, or file name
+    in `--models-dir`), loaded on a single CPU runner with its own KV cache and prompt-prefix reuse
+    (no VRAM competition). Loading rejects a draft model whose vocabulary size, pre-tokenizer,
+    token-by-token strings/types or special tokens differ from the target tokenizer (`draft model
+    error: ...`), so token ids always map identically. After verification the accepted drafts and the
+    correction/bonus token are fed into the draft KV cache and rejected draft rows are rewound;
+    draft-mode requests serialize on the single draft slot.
+  - `auto`: prompt-lookup, or the draft model when `--draft-model` is set. **Default is `off`**
+    because even one unproductive probe costs measurable time on short non-repetitive prompts
+    (measurements below); enable with `--speculative auto` / `LOKI_SPECULATIVE=auto`.
+  - Verification feeds the K drafts from the current position in one batched pass and returns logits
+    for every row: CPU (`Runner::verify_batch`: batched output RMSNorm + batched output-head matmul,
+    with AVX2 dequant wideners for Q4_0/Q5_0/Q8_0/Q4_K/Q6_K in the row-reuse path and
+    `prefer_reuse` row sharing even for small batches), full GPU (`GpuRunner::verify_tokens`: the
+    existing batch kernels plus a batched vocabulary-head matvec into a batch logits region and one
+    staging readback of the K rows, for f16/f32/q8_0 weights), and hybrid (`--gpu-layers N`: batched
+    CPU prefix layers + token-by-token GPU suffix rows). Rejected KV rows are discarded by rewinding
+    the target runner (and draft runner) to `pos + accepted`.
+  - Counters: `GenerationStats` / CLI stats line / `loki bench` (`speculative_rounds`,
+    `draft_tokens_offered`, `draft_tokens_accepted`), `/stats` (`last_generation`), `/metrics`
+    (`loki:speculative_rounds_total`, `loki:draft_tokens_offered_total`,
+    `loki:draft_tokens_accepted_total`), `/v1/load` counters, and `/props`
+    (`speculative`, `speculative_mode`, `draft_model`, `draft_max`).
 - **Concurrency & prompt caching:** the engine owns a pool of sequence slots (`--max-concurrency`,
   default **6** for `loki serve`; `--slots` alias). GPU slots share one uploaded copy of the model
   weights; each slot has its own KV cache and scratch buffers. CPU slots share one mmap of the GGUF
@@ -133,8 +170,16 @@ The binary is `target/release/loki.exe` (Windows) or `target/release/loki`.
 .\target\release\loki.exe info smollm2-135m-instruct
 .\target\release\loki.exe tokenize smollm2-135m-instruct "Hello world"
 
-# Throughput benchmark
+# Throughput benchmark (raw prompt, or chat: --messages '[...]' --system "...")
 .\target\release\loki.exe bench smollm2-135m-instruct --max-tokens 64
+.\target\release\loki.exe --speculative auto bench qwen2.5-0.5b-instruct --device gpu --messages '[{"role":"user","content":"Repeat exactly: ..."}]' --max-tokens 64 --temperature 0
+
+# Speculative decoding for greedy requests (opt-in; default is off)
+.\target\release\loki.exe run qwen2.5-0.5b-instruct --device gpu --speculative auto --prompt "Repeat exactly: ..." --max-tokens 64 --temperature 0
+# Draft GGUF model (must share the target's tokenizer vocabulary; SmolLM2 drafting for itself)
+.\target\release\loki.exe run smollm2-135m-instruct --device gpu --speculative draft --draft-model smollm2-135m-instruct --prompt "The capital of France is" --max-tokens 32 --temperature 0
+# Optional draft length (1-8, default 6)
+.\target\release\loki.exe run qwen2.5-0.5b-instruct --device gpu --speculative prompt --draft-max 8 --prompt "Repeat exactly: ..." --max-tokens 64 --temperature 0
 
 # Re-quantize a model to another live GGML type (writes <stem>-<type>.gguf by default)
 .\target\release\loki.exe quantize smollm2-135m-instruct --to q8_0
@@ -155,11 +200,14 @@ Custom files can be downloaded with
 ```powershell
 .\target\release\loki.exe serve smollm2-135m-instruct --port 8080 --ctx-size 2048
 # optional: --device auto|cpu|gpu   --gpu-weights f16|f32|q8_0   --gpu-layers N
+#           --speculative off|auto|prompt|draft   --draft-model PATH|ID   --draft-max N
 #           --max-concurrency 6   --api-key secret   --model-id my-model   --host 127.0.0.1
 ```
 
-Global flags (`--device`, `--gpu-weights`, `--gpu-layers`) also read `LOKI_DEVICE`,
-`LOKI_GPU_WEIGHTS`, `LOKI_GPU_LAYERS`. `loki serve` defaults to 6 concurrent slots. Each slot holds
+Global flags (`--device`, `--gpu-weights`, `--gpu-layers`, `--speculative`, `--draft-model`,
+`--draft-max`) also read `LOKI_DEVICE`, `LOKI_GPU_WEIGHTS`, `LOKI_GPU_LAYERS`, `LOKI_SPECULATIVE`,
+`LOKI_DRAFT_MODEL`, `LOKI_DRAFT_MAX`; `--draft-model` accepts a path, catalog id, or file name inside
+`--models-dir` (resolved before the server config is built). `loki serve` defaults to 6 concurrent slots. Each slot holds
 one KV cache of `--ctx-size` tokens; size `--ctx-size` and `--max-concurrency` together to fit
 VRAM/RAM (GPU KV is 2 bytes/value; CPU KV is f16). Requests sharing a prompt prefix on the same slot
 skip prefill for the cached prefix. With `--gpu-layers N` only the last N layers and the output head
@@ -306,6 +354,64 @@ f16 16.3–17.0 → 64.0–66.9 tok/s (~4×), q8_0 17.1 → 69.1 tok/s (~4×, si
 to baseline and decode still working. A 2-slot CPU server repeating a 5-token completion reported
 `cached_tokens: 0` then `4` with HTTP 200 on both calls.
 
+Speculative decoding was verified on the RTX 4080 and CPU (release build, greedy, ctx 1024):
+- **Correctness:** greedy 16-token `The capital of France is` outputs are identical between
+  `--speculative off` and `--speculative prompt` / `auto` for SmolLM2-135M, Qwen2.5-0.5B and
+  Qwen3-0.6B on `--device cpu`, GPU f16 and GPU q8_0; 64-token repeat (raw and chat) outputs are
+  identical on all three models and backends. GPU f32 was checked on Qwen2.5-0.5B (short + repeat
+  prompt, 30/30 drafts accepted, 36-token chat repeat 140.1 → 320.0 tok/s, 2.29×). Hybrid
+  `--gpu-layers 8` (f16 and f32) also matched: 12/12 drafts accepted over 2 rounds before the
+  cost-based gate backed off, 20.95 → 21.16 tok/s (hybrid verifies the CPU prefix in a batch but
+  runs the GPU suffix token-by-token, so gains are small). Draft-model self-draft (SmolLM2-135M as
+  its own draft, CPU and GPU target) is identical with 100% acceptance (2 rounds, 12/12). Edge cases
+  matched `off` exactly:
+  `max_tokens` 1–7 cutting a verified batch, stop strings (`Paris`, `It is`, `Europe`,
+  `largest city in Europe`, `HTTP`) ending inside a verified batch, immediate EOS (0 tokens,
+  `finish: stop`), greedy penalties (`frequency 0.6 / presence 0.4 / repetition 1.15`), and
+  non-greedy `temperature 0.8 --seed 42` (byte-identical output, speculation disabled, zero rounds).
+- **Server smoke** (`loki serve qwen2.5-0.5b-instruct --device gpu --models-dir E:\loki\models
+  --speculative prompt --port 18100 --ctx-size 1024 --max-concurrency 2`): `/props` reported
+  `speculative: true`, `speculative_mode: "prompt"`, `draft_max: 6`; plain `/v1/completions` and a
+  repeat-prompt `/v1/chat/completions` returned text, `usage`, `finish_reason` identical to an `off`
+  server on the same model; the repeated chat call reported `cached_tokens: 79`; SSE streaming
+  produced identical text and identical chunk boundaries (36 chunks); `/stats` `last_generation`
+  showed `speculative_rounds: 5, draft_tokens_offered: 30, draft_tokens_accepted: 30`; `/metrics`
+  and `/v1/load` accumulated the speculative counters.
+- **Draft-model compatibility:** among the three local models only SmolLM2-135M shares a tokenizer
+  vocabulary with another model (itself). Qwen2.5-0.5B + Qwen3-0.6B fails the strict check (token
+  151665 differs: `[PAD151665]` vs `<tool_response>`), and SmolLM2 + Qwen fails on vocabulary size
+  (49152 vs 151936); both report a clear `draft model error` at load. No distinct compatible
+  draft/target pair exists locally, so no draft-model speedup is claimed; self-draft is slower by
+  design (SmolLM2 16-token short prompt: CPU 46.8 → 35.9 tok/s, GPU 197.6 → 50.7 tok/s because the
+  CPU draft prefill/proposals cost as much as the target, and the cost-based gate stops drafting
+  when it is not paying).
+- **Prompt-lookup speedup** on a repeat-heavy chat request (Qwen2.5-0.5B asks the model to repeat a
+  ~60-token paragraph verbatim; 64 generated tokens, default `--draft-max 6`, 5 runs, median):
+
+  | Backend / weights | Mode | Decode tok/s | Decode ms | Rounds | Drafts offered/accepted | Avg accepted/round | Speedup |
+  |---|---|---:|---:|---:|---:|---:|---:|
+  | GPU f16 | off | 182.0 | 351.6 | – | – | – | 1.00× |
+  | GPU f16 | `prompt` (K=6) | **396.2** | 161.5 | 9 | 53 / 53 | 5.89 | **2.18×** |
+  | CPU f16 | off | 13.55 | 4724.6 | – | – | – | 1.00× |
+  | CPU f16 | `prompt` (K=6) | **26.57** | 2408.6 | 9 | 53 / 53 | 5.89 | **1.96×** |
+  | GPU q8_0 | off | 195.0 | 328.2 | – | – | – | 1.00× |
+  | GPU q8_0 | `prompt` (K=6) | **405.5** | 157.9 | 9 | 53 / 53 | 5.89 | **2.08×** |
+
+  With `--draft-max 8` the same request reached 466.2 tok/s (2.56×) on GPU f16, 30.35 tok/s (2.24×)
+  on CPU f16 and 454.8 tok/s (2.33×) on GPU q8_0. On CPU the row-reuse verification path benefits
+  from AVX2 dequant wideners (Q4_0/Q5_0/Q8_0/Q4_K/Q6_K) that keep row dequantization bit-identical
+  to the scalar path.
+- **Non-repetitive prompts** (`The city of Paris is known for`, 64 raw tokens, 5 runs, median,
+  `--speculative prompt`; `auto` equals `prompt` without a draft model): Qwen2.5-0.5B GPU f16
+  197.4 → 191.1 tok/s (−3.2%) and CPU 15.26 → 14.81 tok/s (−3.0%); Qwen3-0.6B GPU f16 154.8 → 140.6
+  tok/s (−9.1%, one unproductive 6-draft probe) and CPU 13.82 → 13.97 tok/s (+1.1%); SmolLM2-135M
+  GPU f16 174.4 → 207.1 tok/s (+18.7%: its output repeats phrases and 5 of 8 drafts were accepted
+  over 2 rounds) and CPU 46.09 → 44.67 tok/s (−3.1%). After the single unproductive probe the gate
+  backed off for the remaining tokens. A failed probe costs about one batched verification, which is
+  a larger relative share of very short CPU completions (e.g. SmolLM2 CPU 16-token
+  `The capital of France is`: ~37 → ~36 tok/s with one 2/5 round before backoff); this is why
+  speculation is **off by default**.
+
 Prompt-cache and concurrency verification (Qwen2.5-0.5B, GPU, 6 slots, ctx 1024):
 - Repeated `/v1/completions` prompt: `cached_tokens` went `0 → 4` (all but the last prompt token);
   `/completion` reported `tokens_cached: 4`; `/metrics` and `/v1/load` counters increased.
@@ -344,6 +450,19 @@ llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic
   or attention page sharing yet.
 - **Prompt cache is per-slot, in-memory/VRAM only:** no disk persistence across restarts, no
   cross-slot sharing, no host-memory KV images, and no eviction policy beyond overwriting a slot.
+- **Speculative decoding caveats:** deterministic greedy requests only (`temperature <= 0` or
+  `top_k == 1`; non-greedy requests never speculate). Batches are linear candidate chains of at most
+  8 drafts (no tree attention, medusa/EAGLE heads or verification of multiple branches). Prompt-lookup
+  only helps when text repeats earlier tokens (verbatim repeats, code edits, repetitive output); on
+  generic text the first unproductive probe adds measurable overhead, so the feature is off by
+  default. The draft-model path uses one CPU runner and one KV cache for the whole engine, so
+  concurrent draft-mode requests serialize on it (prompt lookup keeps all slots concurrent), and the
+  draft vocabulary must match the target tokenizer exactly (Qwen2.5-0.5B and Qwen3-0.6B are *not*
+  compatible). Hybrid `--gpu-layers N` verification batches only the CPU prefix and runs the GPU
+  suffix token-by-token, so its upside is smaller than full GPU/CPU speculation. Speculative
+  verification compares logits computed by the batched kernels; on the test models greedy outputs
+  matched non-speculative decoding exactly, but a near-tie whose argmax differs between batched and
+  single-token kernels (e.g. under aggressive quantization) could pick a different token.
 - **Partial offload, Q8_0 and prefill batching have caveats:** `--gpu-layers N` runs the last N
   layers + head on the GPU (f16/f32/q8_0 weights in VRAM, packed f16 KV per slot) and earlier layers
   on the CPU (mmap weights, f16 KV). The CPU runner in hybrid mode still allocates KV for all layers

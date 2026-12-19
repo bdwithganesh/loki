@@ -12,7 +12,8 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use futures_util::stream::{self, StreamExt};
 use loki_engine::{
-    EngineError, FinishReason, GenerationOutput, GenerationStats, SamplingParams, StreamEvent,
+    EngineError, FinishReason, GenerationOutput, GenerationStats, SamplingParams, SpeculativeMode,
+    StreamEvent,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -87,10 +88,33 @@ pub async fn health(State(state): State<AppState>) -> Response {
 pub async fn props(State(state): State<AppState>) -> Response {
     let n_ctx = context_capacity(&state);
     let defaults = SamplingParams::default();
+    let mode = state
+        .model_info()
+        .map(|i| i.speculative.clone())
+        .unwrap_or_else(|| state.config().speculative.as_str().to_string());
+    let spec_enabled = mode != "off";
+    let draft_model = state
+        .model_info()
+        .and_then(|i| i.draft_model.clone())
+        .or_else(|| {
+            state
+                .config()
+                .draft_model
+                .as_ref()
+                .map(|p| p.display().to_string())
+        });
+    let draft_max = state
+        .model_info()
+        .map(|i| i.draft_max)
+        .filter(|&n| n > 0)
+        .unwrap_or(state.config().draft_max);
     let body = json!({
         "default_generation_settings": {
             "n_ctx": n_ctx,
-            "speculative": false,
+            "speculative": spec_enabled,
+            "speculative_mode": mode,
+            "draft_model": draft_model,
+            "draft_max": draft_max,
             "params": {
                 "n_predict": defaults.max_tokens,
                 "max_tokens": defaults.max_tokens,
@@ -218,6 +242,24 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
         "loki:prefix_cache_hit_tokens_total {}\n",
         state.prefix_cache_hit_tokens_total()
     ));
+    s.push_str("# HELP loki:speculative_rounds_total Speculative verification rounds executed\n");
+    s.push_str("# TYPE loki:speculative_rounds_total counter\n");
+    s.push_str(&format!(
+        "loki:speculative_rounds_total {}\n",
+        state.speculative_rounds_total()
+    ));
+    s.push_str("# HELP loki:draft_tokens_offered_total Draft tokens proposed and verified\n");
+    s.push_str("# TYPE loki:draft_tokens_offered_total counter\n");
+    s.push_str(&format!(
+        "loki:draft_tokens_offered_total {}\n",
+        state.draft_tokens_offered_total()
+    ));
+    s.push_str("# HELP loki:draft_tokens_accepted_total Draft tokens accepted by the target\n");
+    s.push_str("# TYPE loki:draft_tokens_accepted_total counter\n");
+    s.push_str(&format!(
+        "loki:draft_tokens_accepted_total {}\n",
+        state.draft_tokens_accepted_total()
+    ));
     s.push_str("# HELP loki:uptime_seconds Seconds since the model became ready\n");
     s.push_str("# TYPE loki:uptime_seconds gauge\n");
     s.push_str(&format!("loki:uptime_seconds {:.3}\n", uptime));
@@ -253,7 +295,7 @@ pub async fn slots(State(state): State<AppState>) -> Response {
                     "n_prompt_tokens": s.cached_tokens,
                     "n_prompt_tokens_cache": s.cached_tokens,
                     "n_predicted": 0,
-                    "speculative": false,
+                    "speculative": state.model_info().map(|i| i.speculative != "off").unwrap_or(false),
                     "retained": s.cached_tokens > 0,
                 })
             })
@@ -270,7 +312,7 @@ pub async fn slots(State(state): State<AppState>) -> Response {
                 "n_prompt_tokens": 0,
                 "n_prompt_tokens_cache": 0,
                 "n_predicted": 0,
-                "speculative": false,
+                "speculative": state.config().speculative != SpeculativeMode::Off,
                 "retained": false,
             })
         })
@@ -362,6 +404,9 @@ pub async fn load_snapshot(State(state): State<AppState>) -> Response {
             "committed_decode_tokens": predicted_tokens,
             "reused_prompt_tokens": state.prefix_cache_hit_tokens_total(),
             "decode_rounds": decode_rounds,
+            "speculative_rounds": state.speculative_rounds_total(),
+            "draft_tokens_offered": state.draft_tokens_offered_total(),
+            "draft_tokens_accepted": state.draft_tokens_accepted_total(),
         },
     }))
     .into_response()
@@ -841,6 +886,9 @@ pub async fn completion(
             seed: params.seed.unwrap_or(0),
             stop_sequence: None,
             cached_prompt_tokens: 0,
+            speculative_rounds: 0,
+            draft_tokens_offered: 0,
+            draft_tokens_accepted: 0,
         };
         let out = GenerationOutput {
             content: String::new(),

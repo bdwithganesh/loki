@@ -91,12 +91,21 @@ pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
         Some(n) => format!(", gpu layers {n}"),
         None => String::new(),
     };
+    let draft = match (&config.draft_model, config.speculative) {
+        (Some(p), loki_engine::SpeculativeMode::Auto)
+        | (Some(p), loki_engine::SpeculativeMode::Draft) => {
+            format!(", draft model {}", p.display())
+        }
+        _ => String::new(),
+    };
     tracing::info!(
-        "loki serve listening on http://{local_addr} (loading {}, device {}, slots {}{})",
+        "loki serve listening on http://{local_addr} (loading {}, device {}, slots {}{}, speculative {}{})",
         config.model_path.display(),
         config.device,
         config.max_concurrency.max(1),
-        gpu_layers
+        gpu_layers,
+        config.speculative,
+        draft
     );
     let app = router(state);
     let server = axum::serve(listener, app)
@@ -192,6 +201,9 @@ pub fn load_engine(
             prompt_cache: true,
             gpu_weights: loki_engine::GpuWeightFormat::F16,
             gpu_layers: None,
+            speculative: loki_engine::SpeculativeMode::default(),
+            draft_model: None,
+            draft_max: loki_engine::DEFAULT_DRAFT_MAX,
         },
     )
 }
@@ -216,6 +228,9 @@ mod tests {
             device: loki_engine::Device::Auto,
             gpu_weights: loki_engine::GpuWeightFormat::F16,
             gpu_layers: None,
+            speculative: loki_engine::SpeculativeMode::default(),
+            draft_model: None,
+            draft_max: loki_engine::DEFAULT_DRAFT_MAX,
         })
     }
 
@@ -309,6 +324,33 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("bad architecture"));
+    }
+
+    #[tokio::test]
+    async fn speculative_counters_accumulate_from_generation_stats() {
+        let state = loading_state();
+        assert_eq!(state.speculative_rounds_total(), 0);
+        assert_eq!(state.draft_tokens_offered_total(), 0);
+        assert_eq!(state.draft_tokens_accepted_total(), 0);
+        let stats = loki_engine::GenerationStats {
+            prompt_tokens: 4,
+            completion_tokens: 8,
+            prompt_ms: 1.0,
+            decode_ms: 2.0,
+            tokens_per_second: 4.0,
+            finish_reason: loki_engine::FinishReason::Length,
+            seed: 1,
+            stop_sequence: None,
+            cached_prompt_tokens: 0,
+            speculative_rounds: 3,
+            draft_tokens_offered: 15,
+            draft_tokens_accepted: 11,
+        };
+        state.record_success(&stats);
+        state.record_success(&stats);
+        assert_eq!(state.speculative_rounds_total(), 6);
+        assert_eq!(state.draft_tokens_offered_total(), 30);
+        assert_eq!(state.draft_tokens_accepted_total(), 22);
     }
 
     #[test]

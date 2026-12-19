@@ -137,6 +137,48 @@ fn argmax(logits: &[f32]) -> u32 {
     best as u32
 }
 
+/// Whether `sample_token` takes its deterministic greedy branch for `params`
+/// (`temperature <= 0` or `top_k == 1`). Such requests do not consume RNG
+/// state and are eligible for speculative decoding.
+pub fn is_deterministic_greedy(params: &SamplingParams) -> bool {
+    params.temperature <= 0.0 || params.top_k == 1
+}
+
+/// Replace NaNs with `-inf` and apply repetition/frequency/presence penalties.
+fn sanitize_and_penalize(logits: &mut [f32], counts: &[u32], params: &SamplingParams) {
+    for l in logits.iter_mut() {
+        if l.is_nan() {
+            *l = f32::NEG_INFINITY;
+        }
+    }
+    if !counts.is_empty() {
+        apply_penalties(logits, counts, params);
+    }
+}
+
+/// Deterministic greedy selection: the exact branch `sample_token` takes when
+/// `temperature <= 0` or `top_k == 1`. Mutates `logits` in place (NaN cleanup
+/// and penalties) and never touches the RNG, so it can be used to verify
+/// speculative drafts row by row.
+pub fn greedy_token(
+    logits: &mut [f32],
+    counts: &[u32],
+    params: &SamplingParams,
+) -> Result<u32, EngineError> {
+    params.validate()?;
+    if logits.is_empty() {
+        return Err(EngineError::Inference(
+            "cannot sample from empty logits".into(),
+        ));
+    }
+    sanitize_and_penalize(logits, counts, params);
+    let tok = argmax(logits);
+    if logits[tok as usize] == f32::NEG_INFINITY {
+        return Err(EngineError::Inference("all logits are -inf".into()));
+    }
+    Ok(tok)
+}
+
 /// Apply penalties and sample one token from `logits`.
 pub fn sample_token(
     logits: &mut [f32],
@@ -150,16 +192,9 @@ pub fn sample_token(
             "cannot sample from empty logits".into(),
         ));
     }
-    for l in logits.iter_mut() {
-        if l.is_nan() {
-            *l = f32::NEG_INFINITY;
-        }
-    }
-    if !counts.is_empty() {
-        apply_penalties(logits, counts, params);
-    }
+    sanitize_and_penalize(logits, counts, params);
 
-    if params.temperature <= 0.0 || params.top_k == 1 {
+    if is_deterministic_greedy(params) {
         let tok = argmax(logits);
         if logits[tok as usize] == f32::NEG_INFINITY {
             return Err(EngineError::Inference("all logits are -inf".into()));
@@ -295,5 +330,34 @@ mod tests {
         p = SamplingParams::default();
         p.temperature = -1.0;
         assert!(p.validate().is_err());
+    }
+
+    #[test]
+    fn greedy_token_matches_sample_token_greedy_branch() {
+        let mut params = SamplingParams::greedy(8);
+        params.frequency_penalty = 0.5;
+        let counts = vec![1u32, 2, 0, 0];
+        let base = vec![f32::NAN, 2.0, 1.0, 1.5];
+        let mut a = base.clone();
+        let mut b = base.clone();
+        let mut rng = Rng::new(123);
+        let s = sample_token(&mut a, &counts, &params, &mut rng).unwrap();
+        let g = greedy_token(&mut b, &counts, &params).unwrap();
+        assert_eq!(s, g);
+        assert_eq!(a, b);
+
+        // top_k == 1 selects the deterministic greedy branch too.
+        let params = SamplingParams {
+            temperature: 1.0,
+            top_k: 1,
+            ..SamplingParams::default()
+        };
+        assert!(is_deterministic_greedy(&params));
+        assert!(!is_deterministic_greedy(&SamplingParams::default()));
+        let mut a = base.clone();
+        let mut rng = Rng::new(1);
+        let s = sample_token(&mut a, &counts, &params, &mut rng).unwrap();
+        let mut b = base.clone();
+        assert_eq!(s, greedy_token(&mut b, &[], &params).unwrap());
     }
 }

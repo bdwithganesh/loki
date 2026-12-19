@@ -8,7 +8,8 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use loki::engine::{
     ChatMessage, ChatOptions, Device, Engine, EngineOptions, GenerateRequest, GenerationOutput,
-    GenerationStats, GpuWeightFormat, SamplingParams, StreamEvent,
+    GenerationStats, GpuWeightFormat, SamplingParams, SpeculativeMode, StreamEvent,
+    DEFAULT_DRAFT_MAX, SPEC_MAX_DRAFTS,
 };
 use loki::gguf::{quantize_gguf, GgmlType, QuantizeOptions};
 use loki::registry;
@@ -45,6 +46,26 @@ struct Cli {
     /// Offload only the last N transformer layers (plus output head) to the GPU; 0 = CPU only, omit for all layers.
     #[arg(long = "gpu-layers", global = true, env = "LOKI_GPU_LAYERS")]
     gpu_layers: Option<usize>,
+    /// Speculative decoding for greedy requests: auto (prompt-lookup, or the draft model when --draft-model is set), off, prompt (prompt-lookup n-gram drafter), or draft (draft GGUF model, requires --draft-model).
+    #[arg(
+        long,
+        global = true,
+        env = "LOKI_SPECULATIVE",
+        value_enum,
+        default_value_t = CliSpeculative::default()
+    )]
+    speculative: CliSpeculative,
+    /// Draft GGUF model for speculative decoding: path, catalog id, or file name inside --models-dir (used by --speculative auto|draft).
+    #[arg(long = "draft-model", global = true, env = "LOKI_DRAFT_MODEL")]
+    draft_model: Option<String>,
+    /// Maximum draft tokens proposed per speculative round (1-8).
+    #[arg(
+        long = "draft-max",
+        global = true,
+        env = "LOKI_DRAFT_MAX",
+        default_value_t = DEFAULT_DRAFT_MAX
+    )]
+    draft_max: usize,
     #[command(subcommand)]
     command: Commands,
 }
@@ -55,6 +76,76 @@ enum CliDevice {
     Auto,
     Cpu,
     Gpu,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+enum CliSpeculative {
+    #[default]
+    Off,
+    Auto,
+    Prompt,
+    Draft,
+}
+
+impl From<CliSpeculative> for SpeculativeMode {
+    fn from(value: CliSpeculative) -> Self {
+        match value {
+            CliSpeculative::Off => SpeculativeMode::Off,
+            CliSpeculative::Auto => SpeculativeMode::Auto,
+            CliSpeculative::Prompt => SpeculativeMode::Prompt,
+            CliSpeculative::Draft => SpeculativeMode::Draft,
+        }
+    }
+}
+
+/// Resolved speculative-decoding configuration shared by run/serve/chat/bench.
+#[derive(Clone, Debug)]
+struct SpecArgs {
+    mode: SpeculativeMode,
+    draft_model: Option<PathBuf>,
+    draft_max: usize,
+}
+
+impl SpecArgs {
+    fn off() -> Self {
+        Self {
+            mode: SpeculativeMode::Off,
+            draft_model: None,
+            draft_max: DEFAULT_DRAFT_MAX,
+        }
+    }
+}
+
+/// Validate the global speculative flags and resolve `--draft-model` (path or
+/// catalog id) against `models_dir`.
+fn resolve_spec(
+    mode: CliSpeculative,
+    draft_model: Option<&str>,
+    draft_max: usize,
+    models_dir: &Path,
+) -> Result<SpecArgs> {
+    if draft_max == 0 || draft_max > SPEC_MAX_DRAFTS {
+        bail!("--draft-max must be between 1 and {SPEC_MAX_DRAFTS} (got {draft_max})");
+    }
+    let mode: SpeculativeMode = mode.into();
+    let draft_model = match (mode, draft_model) {
+        (SpeculativeMode::Off, _) => None,
+        (SpeculativeMode::Prompt, Some(_)) => bail!(
+            "--draft-model cannot be combined with --speculative prompt; use --speculative auto or draft"
+        ),
+        (SpeculativeMode::Draft, None) => {
+            bail!("--speculative draft requires --draft-model <path|id>")
+        }
+        (SpeculativeMode::Auto | SpeculativeMode::Draft, Some(arg)) => {
+            Some(resolve_model(arg, models_dir)?)
+        }
+        (SpeculativeMode::Auto | SpeculativeMode::Prompt, None) => None,
+    };
+    Ok(SpecArgs {
+        mode,
+        draft_model,
+        draft_max,
+    })
 }
 
 #[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
@@ -318,6 +409,15 @@ struct BenchArgs {
     model: String,
     #[arg(long, default_value = "The capital of France is")]
     prompt: String,
+    /// JSON array of chat messages: [{"role":"user","content":"..."}]; makes the benchmark a chat request.
+    #[arg(long)]
+    messages: Option<String>,
+    /// Optional system prompt; makes the request a chat request.
+    #[arg(long)]
+    system: Option<String>,
+    /// Disable thinking mode for chat templates that support it.
+    #[arg(long)]
+    no_thinking: bool,
     #[arg(long, default_value_t = 64)]
     max_tokens: usize,
     #[arg(long, alias = "max-context")]
@@ -444,6 +544,7 @@ fn load_model(
     device: Device,
     gpu_weights: GpuWeightFormat,
     gpu_layers: Option<usize>,
+    spec: &SpecArgs,
     announce: bool,
 ) -> Result<Engine> {
     if announce {
@@ -459,13 +560,20 @@ fn load_model(
             prompt_cache: true,
             gpu_weights,
             gpu_layers,
+            speculative: spec.mode,
+            draft_model: spec.draft_model.clone(),
+            draft_max: spec.draft_max,
         },
     )
     .with_context(|| format!("failed to load {}", path.display()))?;
     if announce {
         let info = engine.info();
+        let mut extra = format!(", speculative {}", info.speculative);
+        if let Some(draft) = &info.draft_model {
+            extra.push_str(&format!(" (draft {draft}, max {} drafts)", info.draft_max));
+        }
         eprintln!(
-            "Loaded {} ({}) in {:.2}s: {} params, {} layers, vocab {}, context capacity {}, backend {}",
+            "Loaded {} ({}) in {:.2}s: {} params, {} layers, vocab {}, context capacity {}, backend {}{}",
             info.name,
             info.architecture,
             t.elapsed().as_secs_f64(),
@@ -473,7 +581,8 @@ fn load_model(
             info.n_layer,
             info.n_vocab,
             info.context_capacity,
-            info.backend
+            info.backend,
+            extra
         );
     }
     Ok(engine)
@@ -497,8 +606,8 @@ fn print_stats(stats: &GenerationStats) {
     } else {
         0.0
     };
-    eprintln!(
-        "[prompt {} tok ({} cached), {:.1} tok/s, {:.1} ms | decode {} tok, {:.2} tok/s, {:.1} ms | finish: {}, seed: {}]",
+    let mut line = format!(
+        "[prompt {} tok ({} cached), {:.1} tok/s, {:.1} ms | decode {} tok, {:.2} tok/s, {:.1} ms | finish: {}, seed: {}",
         stats.prompt_tokens,
         stats.cached_prompt_tokens,
         prompt_tps,
@@ -509,6 +618,22 @@ fn print_stats(stats: &GenerationStats) {
         stats.finish_reason,
         stats.seed
     );
+    if stats.speculative_rounds > 0 {
+        let ratio = if stats.draft_tokens_offered > 0 {
+            100.0 * stats.draft_tokens_accepted as f64 / stats.draft_tokens_offered as f64
+        } else {
+            0.0
+        };
+        line.push_str(&format!(
+            " | spec: {} rounds, {}/{} drafts accepted ({:.1}%)",
+            stats.speculative_rounds,
+            stats.draft_tokens_accepted,
+            stats.draft_tokens_offered,
+            ratio
+        ));
+    }
+    line.push(']');
+    eprintln!("{line}");
 }
 
 fn generate_streaming(engine: &Engine, req: &GenerateRequest) -> Result<GenerationOutput> {
@@ -545,9 +670,18 @@ fn cmd_run(
     device: Device,
     gpu_weights: GpuWeightFormat,
     gpu_layers: Option<usize>,
+    spec: &SpecArgs,
 ) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
-    let engine = load_model(&path, args.ctx_size, device, gpu_weights, gpu_layers, true)?;
+    let engine = load_model(
+        &path,
+        args.ctx_size,
+        device,
+        gpu_weights,
+        gpu_layers,
+        spec,
+        true,
+    )?;
     let params = args.sampling.to_params()?;
 
     let template = match &args.chat_template {
@@ -608,6 +742,7 @@ async fn cmd_serve(
     device: Device,
     gpu_weights: GpuWeightFormat,
     gpu_layers: Option<usize>,
+    spec: &SpecArgs,
 ) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
     let config = ServerConfig {
@@ -621,6 +756,9 @@ async fn cmd_serve(
         device,
         gpu_weights,
         gpu_layers,
+        speculative: spec.mode,
+        draft_model: spec.draft_model.clone(),
+        draft_max: spec.draft_max,
     };
     serve::serve(config).await
 }
@@ -749,6 +887,7 @@ fn cmd_info(args: InfoArgs, models_dir: &Path) -> Result<()> {
         Device::Cpu,
         GpuWeightFormat::F16,
         Some(0),
+        &SpecArgs::off(),
         false,
     )?;
     let mut info = engine.info().clone();
@@ -771,6 +910,7 @@ fn cmd_tokenize(args: TokenizeArgs, models_dir: &Path) -> Result<()> {
         Device::Cpu,
         GpuWeightFormat::F16,
         Some(0),
+        &SpecArgs::off(),
         false,
     )?;
     let text = match args.text {
@@ -805,9 +945,18 @@ fn cmd_chat(
     device: Device,
     gpu_weights: GpuWeightFormat,
     gpu_layers: Option<usize>,
+    spec: &SpecArgs,
 ) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
-    let engine = load_model(&path, args.ctx_size, device, gpu_weights, gpu_layers, true)?;
+    let engine = load_model(
+        &path,
+        args.ctx_size,
+        device,
+        gpu_weights,
+        gpu_layers,
+        spec,
+        true,
+    )?;
     let params = args.sampling.to_params()?;
     let opts = ChatOptions {
         add_generation_prompt: true,
@@ -890,24 +1039,59 @@ fn cmd_bench(
     device: Device,
     gpu_weights: GpuWeightFormat,
     gpu_layers: Option<usize>,
+    spec: &SpecArgs,
 ) -> Result<()> {
     if args.runs == 0 {
         bail!("--runs must be at least 1");
     }
     let path = resolve_model(&args.model, models_dir)?;
-    let engine = load_model(&path, args.ctx_size, device, gpu_weights, gpu_layers, true)?;
+    let engine = load_model(
+        &path,
+        args.ctx_size,
+        device,
+        gpu_weights,
+        gpu_layers,
+        spec,
+        true,
+    )?;
     let params = SamplingParams {
         max_tokens: args.max_tokens,
         temperature: 0.0,
         ..SamplingParams::default()
     };
     params.validate()?;
+    let chat_opts = ChatOptions {
+        add_generation_prompt: true,
+        enable_thinking: if args.no_thinking { Some(false) } else { None },
+        template: None,
+        tools: None,
+        extra: None,
+    };
+    let prompt = if let Some(messages_json) = &args.messages {
+        let mut msgs: Vec<ChatMessage> = serde_json::from_str(messages_json)
+            .context("--messages must be a JSON array of {role, content} objects")?;
+        if let Some(system) = &args.system {
+            if !system.is_empty() {
+                msgs.insert(0, ChatMessage::new("system", system.clone()));
+            }
+        }
+        engine.render_chat(&msgs, &chat_opts)?
+    } else if let Some(system) = &args.system {
+        let mut msgs = Vec::new();
+        if !system.is_empty() {
+            msgs.push(ChatMessage::new("system", system.clone()));
+        }
+        msgs.push(ChatMessage::new("user", args.prompt.clone()));
+        engine.render_chat(&msgs, &chat_opts)?
+    } else {
+        args.prompt.clone()
+    };
     let mut results = Vec::new();
     for run in 0..args.runs {
         // Benchmarks must always evaluate the full prompt.
         engine.clear_prompt_cache();
         let req = GenerateRequest {
-            prompt: args.prompt.clone(),
+            prompt: prompt.clone(),
             prompt_tokens: None,
             params: params.clone(),
             parse_reasoning: false,
@@ -925,10 +1109,26 @@ fn cmd_bench(
                 "tokens_per_second": out.stats.tokens_per_second,
                 "wall_ms": wall_ms,
                 "finish_reason": out.stats.finish_reason,
+                "speculative_rounds": out.stats.speculative_rounds,
+                "draft_tokens_offered": out.stats.draft_tokens_offered,
+                "draft_tokens_accepted": out.stats.draft_tokens_accepted,
             }));
         } else {
+            let spec_info = if out.stats.speculative_rounds > 0 {
+                let avg =
+                    out.stats.draft_tokens_accepted as f64 / out.stats.speculative_rounds as f64;
+                format!(
+                    ", spec {} rounds {}/{} drafts accepted ({:.2} per round)",
+                    out.stats.speculative_rounds,
+                    out.stats.draft_tokens_accepted,
+                    out.stats.draft_tokens_offered,
+                    avg
+                )
+            } else {
+                String::new()
+            };
             println!(
-                "run {}: prompt {} tok in {:.1} ms ({:.1} tok/s), decode {} tok in {:.1} ms ({:.2} tok/s), wall {:.1} ms, finish {}",
+                "run {}: prompt {} tok in {:.1} ms ({:.1} tok/s), decode {} tok in {:.1} ms ({:.2} tok/s), wall {:.1} ms, finish {}{}",
                 run + 1,
                 out.stats.prompt_tokens,
                 out.stats.prompt_ms,
@@ -941,7 +1141,8 @@ fn cmd_bench(
                 out.stats.decode_ms,
                 out.stats.tokens_per_second,
                 wall_ms,
-                out.stats.finish_reason
+                out.stats.finish_reason,
+                spec_info
             );
         }
     }
@@ -1060,18 +1261,31 @@ async fn main() -> Result<()> {
     let device: Device = cli.device.into();
     let gpu_weights: GpuWeightFormat = cli.gpu_weights.into();
     let gpu_layers = cli.gpu_layers;
+    let resolve = |mode: CliSpeculative, draft_model: Option<&str>, draft_max: usize| {
+        resolve_spec(mode, draft_model, draft_max, &models_dir)
+    };
     match cli.command {
-        Commands::Run(args) => cmd_run(args, &models_dir, device, gpu_weights, gpu_layers),
+        Commands::Run(args) => {
+            let spec = resolve(cli.speculative, cli.draft_model.as_deref(), cli.draft_max)?;
+            cmd_run(args, &models_dir, device, gpu_weights, gpu_layers, &spec)
+        }
         Commands::Serve(args) => {
-            cmd_serve(args, &models_dir, device, gpu_weights, gpu_layers).await
+            let spec = resolve(cli.speculative, cli.draft_model.as_deref(), cli.draft_max)?;
+            cmd_serve(args, &models_dir, device, gpu_weights, gpu_layers, &spec).await
         }
         Commands::Download(args) => cmd_download(args, &models_dir).await,
         Commands::Models(args) => cmd_models(args, &models_dir),
         Commands::Devices(args) => cmd_devices(args),
         Commands::Info(args) => cmd_info(args, &models_dir),
         Commands::Tokenize(args) => cmd_tokenize(args, &models_dir),
-        Commands::Chat(args) => cmd_chat(args, &models_dir, device, gpu_weights, gpu_layers),
-        Commands::Bench(args) => cmd_bench(args, &models_dir, device, gpu_weights, gpu_layers),
+        Commands::Chat(args) => {
+            let spec = resolve(cli.speculative, cli.draft_model.as_deref(), cli.draft_max)?;
+            cmd_chat(args, &models_dir, device, gpu_weights, gpu_layers, &spec)
+        }
+        Commands::Bench(args) => {
+            let spec = resolve(cli.speculative, cli.draft_model.as_deref(), cli.draft_max)?;
+            cmd_bench(args, &models_dir, device, gpu_weights, gpu_layers, &spec)
+        }
         Commands::Quantize(args) => cmd_quantize(args, &models_dir),
     }
 }
@@ -1129,6 +1343,79 @@ mod tests {
             default_quant_output(Path::new("model.gguf"), GgmlType::Q4_K),
             PathBuf::from("model-q4_k.gguf")
         );
+    }
+
+    #[test]
+    fn speculative_flags_parse_and_resolve() {
+        let cli = Cli::try_parse_from([
+            "loki",
+            "--speculative",
+            "prompt",
+            "--draft-max",
+            "6",
+            "run",
+            "qwen2.5-0.5b-instruct",
+            "--prompt",
+            "hi",
+        ])
+        .unwrap();
+        assert_eq!(cli.speculative, CliSpeculative::Prompt);
+        assert_eq!(cli.draft_max, 6);
+        assert!(cli.draft_model.is_none());
+        let spec = resolve_spec(
+            cli.speculative,
+            cli.draft_model.as_deref(),
+            cli.draft_max,
+            Path::new("unused"),
+        )
+        .unwrap();
+        assert_eq!(spec.mode, SpeculativeMode::Prompt);
+        assert!(spec.draft_model.is_none());
+
+        let cli = Cli::try_parse_from([
+            "loki",
+            "--speculative",
+            "draft",
+            "--draft-model",
+            "smollm2-135m-instruct",
+            "run",
+            "m",
+        ])
+        .unwrap();
+        assert_eq!(cli.speculative, CliSpeculative::Draft);
+        assert_eq!(cli.draft_model.as_deref(), Some("smollm2-135m-instruct"));
+        assert_eq!(cli.draft_max, DEFAULT_DRAFT_MAX);
+
+        let cli = Cli::try_parse_from(["loki", "run", "m"]).unwrap();
+        assert_eq!(cli.speculative, CliSpeculative::Off);
+        assert_eq!(cli.draft_max, DEFAULT_DRAFT_MAX);
+        assert!(cli.draft_model.is_none());
+
+        assert!(Cli::try_parse_from(["loki", "--speculative", "bogus", "run", "m"]).is_err());
+    }
+
+    #[test]
+    fn resolve_spec_validates_flag_combinations() {
+        let dir = Path::new("nonexistent-models-dir-xyz");
+        // Draft mode requires a draft model.
+        assert!(resolve_spec(CliSpeculative::Draft, None, 5, dir).is_err());
+        // Prompt mode rejects a draft model instead of silently ignoring it.
+        assert!(resolve_spec(CliSpeculative::Prompt, Some("x.gguf"), 5, dir).is_err());
+        // Draft max must be in 1..=SPEC_MAX_DRAFTS.
+        assert!(resolve_spec(CliSpeculative::Off, None, 0, dir).is_err());
+        assert!(resolve_spec(CliSpeculative::Off, None, SPEC_MAX_DRAFTS + 1, dir).is_err());
+        // Off ignores a draft model path (no resolution attempted).
+        let spec = resolve_spec(CliSpeculative::Off, Some("missing.gguf"), 5, dir).unwrap();
+        assert_eq!(spec.mode, SpeculativeMode::Off);
+        assert!(spec.draft_model.is_none());
+        // Auto resolves the draft model path and fails clearly when missing.
+        let err = resolve_spec(CliSpeculative::Auto, Some("missing.gguf"), 5, dir).unwrap_err();
+        assert!(err.to_string().contains("not found"));
+        // Auto without a draft model is prompt-lookup.
+        let spec = resolve_spec(CliSpeculative::Auto, None, 4, dir).unwrap();
+        assert_eq!(spec.mode, SpeculativeMode::Auto);
+        assert!(spec.draft_model.is_none());
+        assert_eq!(spec.draft_max, 4);
     }
 
     #[test]

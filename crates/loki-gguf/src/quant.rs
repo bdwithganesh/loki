@@ -1048,6 +1048,21 @@ pub fn dequantize_row(ty: GgmlType, data: &[u8], out: &mut [f32]) -> Result<(), 
     Ok(())
 }
 
+/// Dequantize a contiguous row/tensor of `ty` into `out` using the AVX2
+/// wideners when available and supported for `ty`. Returns `true` on success;
+/// `false` means the caller must fall back to [`dequantize_row`]. Values are
+/// identical to the scalar path.
+pub fn dequantize_row_simd(ty: GgmlType, data: &[u8], out: &mut [f32]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::quant_simd::try_dequantize_row(ty, data, out) {
+            return true;
+        }
+    }
+    let _ = (ty, data, out);
+    false
+}
+
 /// Dequantize a full tensor into a freshly allocated vector.
 pub fn dequantize_tensor(ty: GgmlType, data: &[u8], numel: usize) -> Result<Vec<f32>, QuantError> {
     let mut out = vec![0.0f32; numel];

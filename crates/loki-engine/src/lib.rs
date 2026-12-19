@@ -7,6 +7,7 @@ pub mod generate;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod sampler;
+pub mod speculative;
 pub mod weights;
 
 pub use chat::{render_chat_template, ChatMessage, ChatOptions, ThinkChannel, ThinkParser};
@@ -16,7 +17,11 @@ pub use generate::{
     Engine, EngineOptions, FinishReason, GenerateRequest, GenerationOutput, GenerationStats,
     ModelInfo, SlotStatus, StreamEvent,
 };
-pub use sampler::{sample_token, Rng, SamplingParams};
+pub use sampler::{greedy_token, is_deterministic_greedy, sample_token, Rng, SamplingParams};
+pub use speculative::{
+    is_strong_acceptance, prompt_lookup, round_is_profitable, verify_greedy, DraftGate,
+    SpeculativeMode, VerifyOutcome, DEFAULT_DRAFT_MAX, SPEC_MAX_DRAFTS,
+};
 
 use thiserror::Error;
 
@@ -54,6 +59,10 @@ pub enum EngineError {
     EmptyPrompt,
     #[error("invalid sampling parameter: {0}")]
     InvalidSampling(String),
+    #[error("invalid speculative decoding configuration: {0}")]
+    InvalidSpeculative(String),
+    #[error("draft model error: {0}")]
+    DraftModel(String),
     #[error("invalid token id {0}")]
     InvalidToken(u32),
     #[error("chat template error: {0}")]

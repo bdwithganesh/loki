@@ -1,19 +1,23 @@
 //! High-level engine API: loading, chat rendering, generation and streaming.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use loki_gguf::GgufFile;
-use loki_tokenizer::{ModelKind, Tokenizer};
+use loki_tokenizer::{ModelKind, StreamDecoder, Tokenizer};
 use serde::{Deserialize, Serialize};
 
 use crate::chat::{render_chat_template, ChatMessage, ChatOptions, ThinkChannel, ThinkParser};
 use crate::config::{Device, GpuWeightFormat, ModelConfig};
 use crate::forward::Runner;
-use crate::sampler::{sample_token, Rng, SamplingParams};
+use crate::sampler::{greedy_token, is_deterministic_greedy, sample_token, Rng, SamplingParams};
+use crate::speculative::{
+    is_strong_acceptance, prompt_lookup, round_is_profitable, verify_greedy, DraftGate,
+    SpeculativeMode, DEFAULT_DRAFT_MAX, SPEC_MAX_DRAFTS,
+};
 use crate::EngineError;
 
 /// Default KV-cache capacity when `context_size` is not given explicitly.
@@ -38,6 +42,16 @@ pub struct EngineOptions {
     /// output head on the GPU and the first `n_layer - n` layers on the CPU;
     /// `Some(n)` with `n >= n_layer` = full GPU offload.
     pub gpu_layers: Option<usize>,
+    /// Speculative decoding mode for deterministic greedy requests.
+    /// `Auto` uses prompt-lookup drafting, or the draft GGUF model when
+    /// `draft_model` is set; `Prompt` forces prompt-lookup; `Draft` requires
+    /// `draft_model`.
+    pub speculative: SpeculativeMode,
+    /// Optional draft GGUF model used by `Auto` (when set) and `Draft` modes.
+    /// Loaded on a CPU runner with its own KV cache.
+    pub draft_model: Option<PathBuf>,
+    /// Maximum draft tokens proposed per speculative round (`1..=8`).
+    pub draft_max: usize,
 }
 
 impl Default for EngineOptions {
@@ -49,6 +63,9 @@ impl Default for EngineOptions {
             prompt_cache: true,
             gpu_weights: GpuWeightFormat::F16,
             gpu_layers: None,
+            speculative: SpeculativeMode::default(),
+            draft_model: None,
+            draft_max: DEFAULT_DRAFT_MAX,
         }
     }
 }
@@ -215,6 +232,75 @@ impl HybridRunner {
         }
         Ok(result)
     }
+
+    /// Hybrid speculative verification: run the CPU-resident prefix layers for
+    /// the whole batch at once, then run the GPU-resident suffix
+    /// token-by-token from each hidden state, collecting the logits row for
+    /// every candidate position (`[tokens.len(), n_vocab]`).
+    fn verify_tokens(&mut self, tokens: &[u32], start_pos: usize) -> Result<Vec<f32>, EngineError> {
+        let cpu_pos = self.cpu.position();
+        let gpu_pos = self.gpu.position();
+        if cpu_pos != start_pos || gpu_pos != start_pos {
+            return Err(EngineError::Inference(format!(
+                "KV cache position mismatch: expected {}, got {start_pos}",
+                cpu_pos
+            )));
+        }
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let end = start_pos
+            .checked_add(tokens.len())
+            .ok_or_else(|| EngineError::Inference("KV cache position overflow".to_string()))?;
+        let capacity = self.cpu.capacity().min(self.gpu.capacity());
+        if end > capacity {
+            return Err(EngineError::ContextLengthExceeded {
+                needed: end,
+                capacity,
+            });
+        }
+        let n_vocab = self.cpu.config().n_vocab;
+        for &token in tokens {
+            if token as usize >= n_vocab {
+                return Err(EngineError::InvalidToken(token));
+            }
+        }
+        let n_embd = self.cpu.config().n_embd;
+        let n_layers = self.gpu.first_layer();
+        let hidden = match self
+            .cpu
+            .forward_prefix_hidden_batch(tokens, start_pos, n_layers)
+        {
+            Ok(h) => h,
+            Err(e) => {
+                self.cpu.rewind(start_pos);
+                self.gpu.rewind(start_pos);
+                return Err(e);
+            }
+        };
+        let mut out = vec![0.0f32; tokens.len() * n_vocab];
+        for (j, row) in out.chunks_mut(n_vocab).enumerate() {
+            let h = &hidden[j * n_embd..(j + 1) * n_embd];
+            match self.gpu.forward_from_hidden(h, start_pos + j, true) {
+                Ok(Some(logits)) => row.copy_from_slice(logits),
+                Ok(None) => {
+                    self.cpu.rewind(start_pos);
+                    self.gpu.rewind(start_pos);
+                    return Err(EngineError::Inference(
+                        "GPU backend did not return logits".to_string(),
+                    ));
+                }
+                Err(e) => {
+                    // Roll both caches back to the batch start so the pair
+                    // stays consistent after a suffix failure.
+                    self.cpu.rewind(start_pos);
+                    self.gpu.rewind(start_pos);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// CPU, full-GPU or hybrid execution backend behind one engine slot.
@@ -304,6 +390,28 @@ impl RunnerBackend {
             RunnerBackend::Hybrid(h) => h.prefill_tokens(tokens, start_pos, need_last_logits),
         }
     }
+
+    /// Feed a batch of candidate tokens at `start_pos..` and return the
+    /// vocabulary logits for every candidate position as a row-major
+    /// `[tokens.len(), n_vocab]` buffer. On success the runner position is
+    /// `start_pos + tokens.len()`; callers rewind to the accepted prefix.
+    fn verify_tokens(&mut self, tokens: &[u32], start_pos: usize) -> Result<Vec<f32>, EngineError> {
+        match self {
+            RunnerBackend::Cpu(r) => r.verify_batch(tokens, start_pos),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Gpu(g) => {
+                if g.has_embed_step() {
+                    g.verify_tokens(tokens, start_pos)
+                } else {
+                    Err(EngineError::Inference(
+                        "GPU runner has no embedding step for speculative verification".to_string(),
+                    ))
+                }
+            }
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Hybrid(h) => h.verify_tokens(tokens, start_pos),
+        }
+    }
 }
 
 #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
@@ -365,6 +473,15 @@ pub struct GenerationStats {
     /// Prompt tokens served from the slot's cached KV prefix instead of prefill.
     #[serde(default)]
     pub cached_prompt_tokens: usize,
+    /// Number of speculative verification rounds executed for this request.
+    #[serde(default)]
+    pub speculative_rounds: usize,
+    /// Draft tokens proposed by the drafter and verified by the target.
+    #[serde(default)]
+    pub draft_tokens_offered: usize,
+    /// Draft tokens accepted by the target (verified greedy match).
+    #[serde(default)]
+    pub draft_tokens_accepted: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -448,6 +565,15 @@ pub struct ModelInfo {
     /// Number of concurrent sequence slots.
     #[serde(default)]
     pub max_slots: usize,
+    /// Effective speculative decoding mode (`off`, `prompt` or `draft`).
+    #[serde(default)]
+    pub speculative: String,
+    /// Draft GGUF model path when a draft model is loaded.
+    #[serde(default)]
+    pub draft_model: Option<String>,
+    /// Maximum draft tokens proposed per speculative round.
+    #[serde(default)]
+    pub draft_max: usize,
 }
 
 struct SlotPool {
@@ -455,6 +581,194 @@ struct SlotPool {
     busy: Vec<bool>,
     /// Token prefix currently resident in each slot's KV cache.
     cache_tokens: Vec<Vec<u32>>,
+}
+
+/// Mutable state of the optional draft GGUF model (CPU runner, own KV cache).
+struct DraftRunner {
+    runner: Runner,
+    /// Accepted token prefix currently resident in the draft KV cache.
+    /// `committed.len() == runner.position()` outside of draft proposal.
+    committed: Vec<u32>,
+    /// Draft logits for the next token after `committed`.
+    logits: Vec<f32>,
+    logits_ok: bool,
+}
+
+impl DraftRunner {
+    /// Start a request: reuse the longest cached draft prefix (when prompt
+    /// caching is enabled) and prefill the remaining prompt tokens.
+    fn begin_request(&mut self, prompt_ids: &[u32], prompt_cache: bool) -> Result<(), EngineError> {
+        let mut reused = 0usize;
+        if prompt_cache && !self.committed.is_empty() {
+            let lcp = common_prefix_len(&self.committed, prompt_ids);
+            reused = lcp
+                .min(prompt_ids.len().saturating_sub(1))
+                .min(self.runner.position());
+        }
+        self.runner.rewind(reused);
+        self.committed.truncate(reused);
+        self.logits_ok = false;
+        let tail = &prompt_ids[reused..];
+        let last = self.runner.prefill_batch(tail, reused, true)?;
+        self.committed.extend_from_slice(tail);
+        match last {
+            Some(l) => {
+                self.logits = l;
+                self.logits_ok = true;
+                Ok(())
+            }
+            None => Err(EngineError::Inference(
+                "draft model prefill did not produce logits".to_string(),
+            )),
+        }
+    }
+
+    /// Feed accepted history tokens `history[committed.len()..up_to]` into the
+    /// draft KV cache (skipped for tokens already resident).
+    fn sync_to(&mut self, history: &[u32], up_to: usize) -> Result<(), EngineError> {
+        if up_to < self.committed.len() || history.len() < up_to {
+            return Err(EngineError::Inference(format!(
+                "draft model sync out of range: committed {}, target {up_to}, history {}",
+                self.committed.len(),
+                history.len()
+            )));
+        }
+        if up_to == self.committed.len() {
+            if !self.logits_ok {
+                // Recompute the logits of the last committed token so the
+                // draft distribution corresponds to position `up_to`.
+                let pos = up_to.checked_sub(1).ok_or_else(|| {
+                    EngineError::Inference("draft model has no prompt tokens".to_string())
+                })?;
+                let tok = history[pos];
+                self.runner.rewind(pos);
+                self.committed.truncate(pos);
+                let l = self.runner.forward_token(tok, pos)?.to_vec();
+                self.committed.push(tok);
+                self.logits = l;
+                self.logits_ok = true;
+            }
+            return Ok(());
+        }
+        for i in self.committed.len()..up_to {
+            let tok = history[i];
+            let l = self.runner.forward_token(tok, i)?.to_vec();
+            self.committed.push(tok);
+            self.logits = l;
+        }
+        self.logits_ok = true;
+        Ok(())
+    }
+
+    /// Propose up to `max_drafts` greedy draft tokens starting at `pos` (the
+    /// draft must already be synced to `pos`). Every proposed draft is fed
+    /// into the draft KV cache, so accepted drafts remain resident and
+    /// rejected ones are discarded by [`DraftRunner::accept_and_rewind`].
+    fn propose(&mut self, pos: usize, max_drafts: usize) -> Result<Vec<u32>, EngineError> {
+        let params = SamplingParams::greedy(1);
+        let mut drafts = Vec::with_capacity(max_drafts);
+        for i in 0..max_drafts {
+            let draft = greedy_token(&mut self.logits, &[], &params)?;
+            drafts.push(draft);
+            let l = self.runner.forward_token(draft, pos + i)?.to_vec();
+            self.logits = l;
+        }
+        self.logits_ok = false;
+        Ok(drafts)
+    }
+
+    /// After target verification accepted `accepted_drafts` (out of the
+    /// proposed batch fed into the draft KV), commit those tokens and rewind
+    /// the draft KV past the rejected draft rows.
+    fn accept_and_rewind(&mut self, accepted_drafts: &[u32], keep: usize) {
+        debug_assert_eq!(self.committed.len() + accepted_drafts.len(), keep);
+        self.committed.extend_from_slice(accepted_drafts);
+        let keep = keep.min(self.committed.len());
+        self.committed.truncate(keep);
+        self.runner.rewind(keep);
+        self.logits_ok = false;
+    }
+
+    /// Shrink the committed draft prefix (used when generation stops before
+    /// every accepted draft was forwarded) and discard trailing draft rows.
+    fn truncate_to(&mut self, keep: usize) {
+        let keep = keep.min(self.committed.len());
+        self.committed.truncate(keep);
+        self.runner.rewind(keep);
+        self.logits_ok = false;
+    }
+}
+
+/// Shared draft model handle (single CPU runner + KV cache, mutex-protected).
+struct DraftModel {
+    runner: Mutex<DraftRunner>,
+    path: String,
+}
+
+impl DraftModel {
+    fn load(
+        path: &Path,
+        target_tokenizer: &Tokenizer,
+        target_vocab: usize,
+        capacity: usize,
+    ) -> Result<Self, EngineError> {
+        let err = |msg: String| EngineError::DraftModel(msg);
+        let gguf = Arc::new(GgufFile::open(path).map_err(|e| {
+            err(format!(
+                "failed to open draft model '{}': {e}",
+                path.display()
+            ))
+        })?);
+        let tokenizer = Tokenizer::from_gguf(&gguf).map_err(|e| {
+            err(format!(
+                "failed to load draft tokenizer '{}': {e}",
+                path.display()
+            ))
+        })?;
+        let config = ModelConfig::from_gguf(&gguf).map_err(|e| {
+            err(format!(
+                "failed to read draft model config '{}': {e}",
+                path.display()
+            ))
+        })?;
+        if tokenizer.vocab_size() != config.n_vocab {
+            return Err(err(format!(
+                "draft model '{}': tokenizer has {} tokens but the embedding table has {} rows",
+                path.display(),
+                tokenizer.vocab_size(),
+                config.n_vocab
+            )));
+        }
+        if config.n_vocab != target_vocab {
+            return Err(err(format!(
+                "draft model '{}' is incompatible with the target model: vocabulary size {} differs from target vocabulary size {}",
+                path.display(),
+                config.n_vocab,
+                target_vocab
+            )));
+        }
+        if let Some(reason) = target_tokenizer.vocab_mismatch(&tokenizer) {
+            return Err(err(format!(
+                "draft model '{}' is incompatible with the target model tokenizer: {reason}",
+                path.display()
+            )));
+        }
+        let runner = Runner::new(Arc::clone(&gguf), config, capacity).map_err(|e| {
+            err(format!(
+                "failed to initialize draft model '{}': {e}",
+                path.display()
+            ))
+        })?;
+        Ok(Self {
+            runner: Mutex::new(DraftRunner {
+                runner,
+                committed: Vec::new(),
+                logits: Vec::new(),
+                logits_ok: false,
+            }),
+            path: path.display().to_string(),
+        })
+    }
 }
 
 struct Inner {
@@ -467,6 +781,11 @@ struct Inner {
     config: ModelConfig,
     chat_template: Option<String>,
     info: ModelInfo,
+    /// Effective speculative mode (`Off`, `Prompt` or `Draft`).
+    speculative: SpeculativeMode,
+    draft_max: usize,
+    /// Draft GGUF model; present only when the effective mode is `Draft`.
+    draft: Option<Arc<DraftModel>>,
 }
 
 /// Thread-safe handle to a loaded model. Generation requests are serialized.
@@ -740,6 +1059,47 @@ impl Engine {
         let capacity = options
             .context_size
             .unwrap_or_else(|| config.context_length.min(DEFAULT_CONTEXT_CAP));
+        if options.draft_max == 0 || options.draft_max > SPEC_MAX_DRAFTS {
+            return Err(EngineError::InvalidSpeculative(format!(
+                "draft_max must be between 1 and {SPEC_MAX_DRAFTS}, got {}",
+                options.draft_max
+            )));
+        }
+        let mode = match options.speculative {
+            SpeculativeMode::Off => SpeculativeMode::Off,
+            SpeculativeMode::Auto => {
+                if options.draft_model.is_some() {
+                    SpeculativeMode::Draft
+                } else {
+                    SpeculativeMode::Prompt
+                }
+            }
+            SpeculativeMode::Prompt => {
+                if options.draft_model.is_some() {
+                    return Err(EngineError::InvalidSpeculative(
+                        "--draft-model cannot be combined with --speculative prompt; use --speculative auto or draft".to_string(),
+                    ));
+                }
+                SpeculativeMode::Prompt
+            }
+            SpeculativeMode::Draft => {
+                if options.draft_model.is_none() {
+                    return Err(EngineError::InvalidSpeculative(
+                        "--speculative draft requires --draft-model <path>".to_string(),
+                    ));
+                }
+                SpeculativeMode::Draft
+            }
+        };
+        let draft = match (mode, options.draft_model.as_deref()) {
+            (SpeculativeMode::Draft, Some(path)) => Some(Arc::new(DraftModel::load(
+                path,
+                &tokenizer,
+                config.n_vocab,
+                capacity,
+            )?)),
+            _ => None,
+        };
         let stats = collect_weight_stats(&gguf);
         let chat_template = extract_template(&gguf);
         let max_slots = options.max_slots.max(1);
@@ -791,6 +1151,9 @@ impl Engine {
             chat_template: chat_template.is_some(),
             backend: backend_label,
             max_slots: slot_count,
+            speculative: mode.as_str().to_string(),
+            draft_model: draft.as_ref().map(|d| d.path.clone()),
+            draft_max: options.draft_max,
         };
         let slots = runners.into_iter().map(Mutex::new).collect();
         let pool = SlotPool {
@@ -809,8 +1172,22 @@ impl Engine {
                 config,
                 chat_template,
                 info,
+                speculative: mode,
+                draft_max: options.draft_max,
+                draft,
             }),
         })
+    }
+
+    /// Effective speculative decoding mode configured for this engine
+    /// (`off`, `prompt` or `draft`).
+    pub fn speculative_mode(&self) -> SpeculativeMode {
+        self.inner.speculative
+    }
+
+    /// Maximum draft tokens proposed per speculative round.
+    pub fn draft_max(&self) -> usize {
+        self.inner.draft_max
     }
 
     /// Per-slot busy/cache status (used by `/slots`).
@@ -925,6 +1302,21 @@ impl Engine {
             });
         }
 
+        let limit = if req.params.max_tokens == 0 {
+            usize::MAX
+        } else {
+            req.params.max_tokens
+        }
+        .min(capacity - prompt_ids.len());
+        // Speculation only runs for deterministic greedy requests; everything
+        // else takes the original decode loop untouched.
+        let spec_mode =
+            if inner.speculative != SpeculativeMode::Off && is_deterministic_greedy(&req.params) {
+                inner.speculative
+            } else {
+                SpeculativeMode::Off
+            };
+
         let mut slot = acquire_slot(inner, &prompt_ids);
         let runner_pos = slot.runner.position();
         let mut reused = 0usize;
@@ -953,6 +1345,7 @@ impl Engine {
         let prefill_start = Instant::now();
         let mut logits: Vec<f32> = Vec::with_capacity(n_vocab);
         let mut cancelled = false;
+        let mut draft_guard: Option<MutexGuard<'_, DraftRunner>> = None;
         if is_cancelled() {
             cancelled = true;
         } else {
@@ -967,6 +1360,14 @@ impl Engine {
                 return Err(EngineError::Inference(
                     "prefill did not produce logits".to_string(),
                 ));
+            }
+            if !cancelled && limit > 1 && spec_mode == SpeculativeMode::Draft {
+                let draft = inner.draft.as_ref().ok_or_else(|| {
+                    EngineError::DraftModel("draft model is not loaded".to_string())
+                })?;
+                let mut guard = draft.runner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.begin_request(&prompt_ids, inner.prompt_cache)?;
+                draft_guard = Some(guard);
             }
         }
         let prompt_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
@@ -997,31 +1398,19 @@ impl Engine {
             counts[id as usize] = counts[id as usize].saturating_add(1);
         }
 
-        let mut decoder = tok.stream_decoder();
-        let mut parser = ThinkParser::new(req.parse_reasoning);
-        let mut content = String::new();
-        let mut reasoning = String::new();
-        let mut all_text = String::new();
-        let mut emitted_text = 0usize;
-        let mut completion_tokens = 0usize;
-        let mut stopped_by_string = false;
-        let mut matched_stop: Option<String> = None;
-        let mut generated_tokens: Vec<u32> = Vec::new();
+        let mut sink = TokenSink::new(tok, req.parse_reasoning);
         let mut finish_reason = FinishReason::Length;
-
-        let limit = if req.params.max_tokens == 0 {
-            usize::MAX
-        } else {
-            req.params.max_tokens
-        }
-        .min(capacity - prompt_ids.len());
+        let mut speculative_rounds = 0usize;
+        let mut draft_tokens_offered = 0usize;
+        let mut draft_tokens_accepted = 0usize;
 
         let decode_start = Instant::now();
         if cancelled {
             finish_reason = FinishReason::Cancelled;
         } else if limit == 0 {
             finish_reason = FinishReason::Length;
-        } else {
+        } else if spec_mode == SpeculativeMode::Off || limit < 2 {
+            // Non-speculative decode: identical to the original token loop.
             let mut pos = prompt_ids.len();
             for step in 0..limit {
                 if is_cancelled() {
@@ -1029,56 +1418,12 @@ impl Engine {
                     break;
                 }
                 let next = sample_token(&mut logits, &counts, &req.params, &mut rng)?;
-                if stop_ids.binary_search(&next).is_ok() {
-                    finish_reason = FinishReason::Stop;
-                    break;
-                }
-                completion_tokens += 1;
-                generated_tokens.push(next);
-                counts[next as usize] = counts[next as usize].saturating_add(1);
-
-                let delta = decoder.push(next);
-                let mut stop_hit = false;
-                if !delta.is_empty() {
-                    all_text.push_str(&delta);
-                    if let Some((stop_pos, _)) = find_first_stop(&all_text, &stops) {
-                        matched_stop = stops
-                            .iter()
-                            .find(|s| all_text[stop_pos..].starts_with(s.as_str()))
-                            .cloned();
-                        let target = stop_pos.max(emitted_text);
-                        if target > emitted_text {
-                            let piece = all_text[emitted_text..target].to_string();
-                            emitted_text = target;
-                            emit_segments(
-                                &mut parser,
-                                &piece,
-                                &mut content,
-                                &mut reasoning,
-                                &mut on_event,
-                            );
-                        }
-                        stop_hit = true;
-                    } else {
-                        let hold = stop_prefix_withhold(&all_text, &stops);
-                        let safe_end = all_text.len() - hold;
-                        if safe_end > emitted_text {
-                            let piece = all_text[emitted_text..safe_end].to_string();
-                            emitted_text = safe_end;
-                            emit_segments(
-                                &mut parser,
-                                &piece,
-                                &mut content,
-                                &mut reasoning,
-                                &mut on_event,
-                            );
-                        }
+                match sink.consume(next, &mut counts, &stop_ids, &stops, &mut on_event) {
+                    TokenAction::StopToken | TokenAction::StoppedByString => {
+                        finish_reason = FinishReason::Stop;
+                        break;
                     }
-                }
-                if stop_hit {
-                    stopped_by_string = true;
-                    finish_reason = FinishReason::Stop;
-                    break;
+                    TokenAction::Continue => {}
                 }
                 if step + 1 == limit {
                     finish_reason = FinishReason::Length;
@@ -1096,36 +1441,213 @@ impl Engine {
                 slot.kv_tokens.push(next);
                 pos += 1;
             }
+        } else {
+            // Speculative greedy decode. Invariant at the top of each round:
+            // `pos == slot.kv_tokens.len() == runner.position()`, the KV cache
+            // holds prompt + every emitted token, and `logits` is the target
+            // distribution for position `pos`.
+            let mode = spec_mode;
+            let mut pos = prompt_ids.len();
+            let mut gate = DraftGate::new();
+            let mut draft = draft_guard.as_mut();
+            // EMA of single-token target forward time, used by the gate to
+            // decide whether a verification round saved time.
+            let mut single_forward_ms: Option<f64> = None;
+            'decode: loop {
+                if sink.completion_tokens >= limit {
+                    finish_reason = FinishReason::Length;
+                    break 'decode;
+                }
+                if is_cancelled() {
+                    finish_reason = FinishReason::Cancelled;
+                    break 'decode;
+                }
+                let remaining = limit - sink.completion_tokens;
+                let mut drafts: Vec<u32> = Vec::new();
+                let mut drafter_start: Option<Instant> = None;
+                if remaining >= 2 && gate.allows_draft() {
+                    let k_cap = inner.draft_max.min(remaining - 1);
+                    match mode {
+                        SpeculativeMode::Prompt => {
+                            let t = Instant::now();
+                            let d = prompt_lookup(&slot.kv_tokens, k_cap);
+                            if !d.is_empty() {
+                                drafter_start = Some(t);
+                            }
+                            drafts = d;
+                        }
+                        SpeculativeMode::Draft => {
+                            let d = draft.as_deref_mut().ok_or_else(|| {
+                                EngineError::DraftModel("draft runner missing".to_string())
+                            })?;
+                            let t = Instant::now();
+                            d.sync_to(&slot.kv_tokens, pos)?;
+                            drafts = d.propose(pos, k_cap)?;
+                            drafter_start = Some(t);
+                        }
+                        _ => {}
+                    }
+                }
+                if drafts.is_empty() {
+                    // No drafts this step: ordinary greedy token.
+                    let next = sample_token(&mut logits, &counts, &req.params, &mut rng)?;
+                    match sink.consume(next, &mut counts, &stop_ids, &stops, &mut on_event) {
+                        TokenAction::StopToken | TokenAction::StoppedByString => {
+                            finish_reason = FinishReason::Stop;
+                            break 'decode;
+                        }
+                        TokenAction::Continue => {}
+                    }
+                    if sink.completion_tokens >= limit {
+                        finish_reason = FinishReason::Length;
+                        break 'decode;
+                    }
+                    if is_cancelled() {
+                        finish_reason = FinishReason::Cancelled;
+                        break 'decode;
+                    }
+                    let fwd_start = Instant::now();
+                    {
+                        let l = slot.runner.forward_token(next, pos)?;
+                        logits.clear();
+                        logits.extend_from_slice(l);
+                    }
+                    let forward_ms = fwd_start.elapsed().as_secs_f64() * 1000.0;
+                    if let Some(ema) = single_forward_ms.as_mut() {
+                        *ema = *ema * 0.7 + forward_ms * 0.3;
+                    }
+                    slot.kv_tokens.push(next);
+                    pos += 1;
+                    gate.note_single_token();
+                    continue 'decode;
+                }
+
+                // --- Verify drafts in one batched target pass ---
+                let proposed = drafts.len();
+                let round_start = drafter_start.unwrap_or_else(Instant::now);
+                let rows = slot.runner.verify_tokens(&drafts, pos)?;
+                let outcome =
+                    verify_greedy(&mut logits, &counts, &drafts, &rows, &req.params, n_vocab)?;
+                let round_compute_ms = round_start.elapsed().as_secs_f64() * 1000.0;
+                let accepted = outcome.accepted;
+                let pending = outcome.tokens;
+                debug_assert_eq!(pending.len(), accepted + 1);
+                debug_assert_eq!(&pending[..accepted], &drafts[..accepted]);
+                speculative_rounds += 1;
+                draft_tokens_offered += proposed;
+                draft_tokens_accepted += accepted;
+
+                // Keep the accepted draft rows in the KV cache; rejected rows
+                // are discarded by rewinding to `pos + accepted`.
+                slot.runner.rewind(pos + accepted);
+                slot.kv_tokens.truncate(pos);
+                slot.kv_tokens.extend_from_slice(&drafts[..accepted]);
+                if let Some(d) = draft.as_deref_mut() {
+                    d.accept_and_rewind(&drafts[..accepted], pos + accepted);
+                }
+
+                // Emit the verified tokens in order through the regular
+                // per-token stop/stream/count pipeline. Accepted drafts are
+                // already in the KV cache; only the final correction/bonus
+                // token still needs a forward pass.
+                let mut terminated_at: Option<usize> = None;
+                for (j, &tok_id) in pending.iter().enumerate() {
+                    if is_cancelled() {
+                        finish_reason = FinishReason::Cancelled;
+                        terminated_at = Some(j);
+                        break;
+                    }
+                    match sink.consume(tok_id, &mut counts, &stop_ids, &stops, &mut on_event) {
+                        TokenAction::StopToken | TokenAction::StoppedByString => {
+                            finish_reason = FinishReason::Stop;
+                            terminated_at = Some(j);
+                            break;
+                        }
+                        TokenAction::Continue => {}
+                    }
+                    if sink.completion_tokens >= limit {
+                        finish_reason = FinishReason::Length;
+                        terminated_at = Some(j);
+                        break;
+                    }
+                    if is_cancelled() {
+                        finish_reason = FinishReason::Cancelled;
+                        terminated_at = Some(j);
+                        break;
+                    }
+                }
+                if let Some(j) = terminated_at {
+                    // Like the non-speculative loop, only the tokens before
+                    // the terminating step were forwarded into the KV cache.
+                    let keep = pos + j;
+                    slot.runner.rewind(keep);
+                    slot.kv_tokens.truncate(keep);
+                    if let Some(d) = draft.as_deref_mut() {
+                        d.truncate_to(keep);
+                    }
+                    break 'decode;
+                }
+                let last_tok = pending[accepted];
+                let fwd_start = Instant::now();
+                {
+                    let l = slot.runner.forward_token(last_tok, pos + accepted)?;
+                    logits.clear();
+                    logits.extend_from_slice(l);
+                }
+                let forward_ms = fwd_start.elapsed().as_secs_f64() * 1000.0;
+                slot.kv_tokens.push(last_tok);
+                pos += accepted + 1;
+                let single_est = match single_forward_ms {
+                    Some(ema) => {
+                        let next = ema * 0.7 + forward_ms * 0.3;
+                        single_forward_ms = Some(next);
+                        next
+                    }
+                    None => {
+                        single_forward_ms = Some(forward_ms);
+                        forward_ms
+                    }
+                };
+                let productive =
+                    round_is_profitable(accepted, proposed, round_compute_ms, single_est);
+                gate.record_round(productive, is_strong_acceptance(accepted, proposed));
+            }
+        }
+        if let Some(d) = draft_guard.as_mut() {
+            // Drop any trailing rejected draft rows so the draft KV cache
+            // holds only the committed prefix.
+            let keep = d.committed.len();
+            d.truncate_to(keep);
         }
 
-        if !stopped_by_string {
-            let tail = decoder.finish();
+        if !sink.stopped_by_string {
+            let tail = sink.decoder.finish();
             if !tail.is_empty() {
-                all_text.push_str(&tail);
+                sink.all_text.push_str(&tail);
             }
         }
         // Flush text held back as a possible stop-string prefix.
-        if !stopped_by_string && emitted_text < all_text.len() {
-            let piece = all_text[emitted_text..].to_string();
+        if !sink.stopped_by_string && sink.emitted_text < sink.all_text.len() {
+            let piece = sink.all_text[sink.emitted_text..].to_string();
             emit_segments(
-                &mut parser,
+                &mut sink.parser,
                 &piece,
-                &mut content,
-                &mut reasoning,
+                &mut sink.content,
+                &mut sink.reasoning,
                 &mut on_event,
             );
         }
-        for (channel, piece) in parser.finish() {
+        for (channel, piece) in sink.parser.finish() {
             match channel {
                 ThinkChannel::Reasoning => {
-                    reasoning.push_str(&piece);
+                    sink.reasoning.push_str(&piece);
                     on_event(StreamEvent::Delta {
                         text: piece,
                         reasoning: true,
                     });
                 }
                 ThinkChannel::Content => {
-                    content.push_str(&piece);
+                    sink.content.push_str(&piece);
                     on_event(StreamEvent::Delta {
                         text: piece,
                         reasoning: false,
@@ -1133,6 +1655,14 @@ impl Engine {
                 }
             }
         }
+        let TokenSink {
+            content,
+            reasoning,
+            completion_tokens,
+            generated_tokens,
+            matched_stop,
+            ..
+        } = sink;
         drop(slot);
 
         let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
@@ -1151,6 +1681,9 @@ impl Engine {
             seed,
             stop_sequence: matched_stop,
             cached_prompt_tokens: reused,
+            speculative_rounds,
+            draft_tokens_offered,
+            draft_tokens_accepted,
         };
         on_event(StreamEvent::Done(stats.clone()));
         Ok(GenerationOutput {
@@ -1160,6 +1693,109 @@ impl Engine {
             stats,
             tokens: generated_tokens,
         })
+    }
+}
+
+enum TokenAction {
+    /// The token is a stop token id: generation stops without emitting it.
+    StopToken,
+    /// The token was emitted and completed a stop string.
+    StoppedByString,
+    /// The token was emitted and generation continues.
+    Continue,
+}
+
+/// Per-token stop/count/streaming pipeline shared by the speculative and
+/// non-speculative decode loops so streamed output, stop strings, stop tokens
+/// and completion counts are identical for the same greedy token sequence.
+struct TokenSink<'a> {
+    decoder: StreamDecoder<'a>,
+    parser: ThinkParser,
+    content: String,
+    reasoning: String,
+    all_text: String,
+    emitted_text: usize,
+    completion_tokens: usize,
+    generated_tokens: Vec<u32>,
+    stopped_by_string: bool,
+    matched_stop: Option<String>,
+}
+
+impl<'a> TokenSink<'a> {
+    fn new(tok: &'a Tokenizer, parse_reasoning: bool) -> Self {
+        Self {
+            decoder: tok.stream_decoder(),
+            parser: ThinkParser::new(parse_reasoning),
+            content: String::new(),
+            reasoning: String::new(),
+            all_text: String::new(),
+            emitted_text: 0,
+            completion_tokens: 0,
+            generated_tokens: Vec::new(),
+            stopped_by_string: false,
+            matched_stop: None,
+        }
+    }
+
+    fn consume<F: FnMut(StreamEvent)>(
+        &mut self,
+        next: u32,
+        counts: &mut [u32],
+        stop_ids: &[u32],
+        stops: &[String],
+        on_event: &mut F,
+    ) -> TokenAction {
+        if stop_ids.binary_search(&next).is_ok() {
+            return TokenAction::StopToken;
+        }
+        self.completion_tokens += 1;
+        self.generated_tokens.push(next);
+        counts[next as usize] = counts[next as usize].saturating_add(1);
+
+        let delta = self.decoder.push(next);
+        let mut stop_hit = false;
+        if !delta.is_empty() {
+            self.all_text.push_str(&delta);
+            if let Some((stop_pos, _)) = find_first_stop(&self.all_text, stops) {
+                self.matched_stop = stops
+                    .iter()
+                    .find(|s| self.all_text[stop_pos..].starts_with(s.as_str()))
+                    .cloned();
+                let target = stop_pos.max(self.emitted_text);
+                if target > self.emitted_text {
+                    let piece = self.all_text[self.emitted_text..target].to_string();
+                    self.emitted_text = target;
+                    emit_segments(
+                        &mut self.parser,
+                        &piece,
+                        &mut self.content,
+                        &mut self.reasoning,
+                        on_event,
+                    );
+                }
+                stop_hit = true;
+            } else {
+                let hold = stop_prefix_withhold(&self.all_text, stops);
+                let safe_end = self.all_text.len() - hold;
+                if safe_end > self.emitted_text {
+                    let piece = self.all_text[self.emitted_text..safe_end].to_string();
+                    self.emitted_text = safe_end;
+                    emit_segments(
+                        &mut self.parser,
+                        &piece,
+                        &mut self.content,
+                        &mut self.reasoning,
+                        on_event,
+                    );
+                }
+            }
+        }
+        if stop_hit {
+            self.stopped_by_string = true;
+            TokenAction::StoppedByString
+        } else {
+            TokenAction::Continue
+        }
     }
 }
 

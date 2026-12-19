@@ -9,7 +9,10 @@ use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use loki_engine::{Device, Engine, EngineOptions, GenerationStats, GpuWeightFormat, ModelInfo};
+use loki_engine::{
+    Device, Engine, EngineOptions, GenerationStats, GpuWeightFormat, ModelInfo, SpeculativeMode,
+    DEFAULT_DRAFT_MAX,
+};
 use serde_json::json;
 
 pub const SERVER_VERSION: &str = concat!("loki ", env!("CARGO_PKG_VERSION"));
@@ -30,6 +33,12 @@ pub struct ServerConfig {
     /// Number of transformer layers to offload to the GPU (`None` = all,
     /// `Some(0)` = CPU only, `Some(n)` = last `n` layers + head on GPU).
     pub gpu_layers: Option<usize>,
+    /// Speculative decoding mode for greedy requests (`off`, `auto`, `prompt`, `draft`).
+    pub speculative: SpeculativeMode,
+    /// Resolved path to the draft GGUF model (used by `auto`/`draft` modes).
+    pub draft_model: Option<PathBuf>,
+    /// Maximum draft tokens proposed per speculative round.
+    pub draft_max: usize,
 }
 
 impl ServerConfig {
@@ -45,6 +54,9 @@ impl ServerConfig {
             device: Device::Auto,
             gpu_weights: GpuWeightFormat::F16,
             gpu_layers: None,
+            speculative: SpeculativeMode::default(),
+            draft_model: None,
+            draft_max: DEFAULT_DRAFT_MAX,
         }
     }
 }
@@ -83,6 +95,9 @@ pub struct Counters {
     pub predicted_nanos_total: AtomicU64,
     pub decode_rounds_total: AtomicU64,
     pub prefix_cache_hit_tokens_total: AtomicU64,
+    pub speculative_rounds_total: AtomicU64,
+    pub draft_tokens_offered_total: AtomicU64,
+    pub draft_tokens_accepted_total: AtomicU64,
 }
 
 impl Counters {
@@ -103,6 +118,12 @@ impl Counters {
         self.decode_rounds_total.fetch_add(1, Ordering::Relaxed);
         self.prefix_cache_hit_tokens_total
             .fetch_add(stats.cached_prompt_tokens as u64, Ordering::Relaxed);
+        self.speculative_rounds_total
+            .fetch_add(stats.speculative_rounds as u64, Ordering::Relaxed);
+        self.draft_tokens_offered_total
+            .fetch_add(stats.draft_tokens_offered as u64, Ordering::Relaxed);
+        self.draft_tokens_accepted_total
+            .fetch_add(stats.draft_tokens_accepted as u64, Ordering::Relaxed);
     }
 
     pub fn record_failure(&self) {
@@ -349,6 +370,27 @@ impl AppState {
             .load(Ordering::Relaxed)
     }
 
+    pub fn speculative_rounds_total(&self) -> u64 {
+        self.inner
+            .counters
+            .speculative_rounds_total
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn draft_tokens_offered_total(&self) -> u64 {
+        self.inner
+            .counters
+            .draft_tokens_offered_total
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn draft_tokens_accepted_total(&self) -> u64 {
+        self.inner
+            .counters
+            .draft_tokens_accepted_total
+            .load(Ordering::Relaxed)
+    }
+
     /// `(is_processing, prompt_tokens, generated_tokens)` for slot 0.
     pub fn slot_snapshot(&self) -> (bool, usize, usize) {
         match self.inner.slot.lock() {
@@ -410,6 +452,9 @@ pub fn spawn_model_load(
             prompt_cache: true,
             gpu_weights: state.config().gpu_weights,
             gpu_layers: state.config().gpu_layers,
+            speculative: state.config().speculative,
+            draft_model: state.config().draft_model.clone(),
+            draft_max: state.config().draft_max,
         };
         match Engine::load(&model_path, options) {
             Ok(engine) => {

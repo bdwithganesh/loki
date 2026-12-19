@@ -30,6 +30,10 @@ const NO_BIAS: u32 = u32::MAX;
 const BATCH_MAX: usize = 32;
 /// Tokens processed per workgroup tile in batched matvec/gate-up kernels.
 const BATCH_TILE: usize = 8;
+/// Maximum tokens in one speculative-verification batch. Fits a single
+/// 8-token batch matvec tile and bounds the per-slot batch logits scratch and
+/// staging readback to `VERIFY_MAX * n_vocab` floats.
+const VERIFY_MAX: usize = 8;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct GpuAdapterInfo {
@@ -285,13 +289,15 @@ struct BatchOp {
 
 /// Per-slot batched-prefill scratch buffers, uniform pool and bind groups.
 struct BatchRunner {
-    _act: wgpu::Buffer,
+    act: wgpu::Buffer,
     state: wgpu::Buffer,
     tokens_buf: wgpu::Buffer,
     ops_embed: Option<BatchOp>,
     ops_pre: Vec<BatchOp>,
     layer_ops: Vec<Vec<BatchOp>>,
     ops_copy: Vec<BatchOp>,
+    ops_head: Vec<BatchOp>,
+    logits_off: u32,
     bind_groups: Vec<wgpu::BindGroup>,
     _params: wgpu::Buffer,
 }
@@ -308,6 +314,7 @@ struct BatchLayout {
     ffn_act: u32,
     ffn_out: u32,
     scores: u32,
+    logits: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -717,6 +724,7 @@ impl GpuShared {
             ffn_act: alloc(mul(BATCH_MAX, ff, "ffn_act")?)?,
             ffn_out: alloc(mul(BATCH_MAX, e, "ffn_out")?)?,
             scores: alloc(scores_len)?,
+            logits: alloc(mul(VERIFY_MAX, cfg.n_vocab, "logits")?)?,
         };
         let act_bytes = (total_floats as u64)
             .checked_mul(4)
@@ -732,7 +740,7 @@ impl GpuShared {
         let batch_act = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("loki-batch-act"),
             size: act_bytes,
-            usage: wgpu::BufferUsages::STORAGE,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         let batch_state = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1050,13 +1058,36 @@ impl GpuShared {
                 _p4: 0,
             },
         );
+        // Batched vocabulary head: one weight read for every row of the chunk.
+        // The final layer's residual RMSNorm already wrote the output-normalized
+        // hidden rows into `layout.norm` for all tokens.
+        let vocab = cfg.n_vocab;
+        let head_item = push_batch_item(
+            &mut arena,
+            stride,
+            BatchBgKey::Weight(self.output_idx),
+            BatchStepKind::Matvec {
+                gx: (vocab as u32).min(65535),
+                gy: div_ceil(vocab, 65535),
+            },
+            MatvecParams {
+                rows: vocab as u32,
+                cols: e as u32,
+                in_off: layout.norm,
+                out_off: layout.logits,
+                bias_off: NO_BIAS,
+                _p0: 0,
+                _p1: 0,
+                _p2: 0,
+            },
+        );
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("loki-batch-params"),
             contents: &arena,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let (ops_embed, ops_pre, layer_ops, ops_copy, bind_groups) = {
+        let (ops_embed, ops_pre, layer_ops, ops_copy, ops_head, bind_groups) = {
             let make_bg = |key: BatchBgKey| -> wgpu::BindGroup {
                 let (act_buf, w1, w2): (&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer) = match key {
                     BatchBgKey::Dummy => (&batch_act, &self.dummy_weight, &self.dummy_weight),
@@ -1133,17 +1164,27 @@ impl GpuShared {
                 layer_ops.push(to_ops(items));
             }
             let ops_copy = to_ops(vec![copy_item]);
-            (ops_embed, ops_pre, layer_ops, ops_copy, bind_groups)
+            let ops_head = to_ops(vec![head_item]);
+            (
+                ops_embed,
+                ops_pre,
+                layer_ops,
+                ops_copy,
+                ops_head,
+                bind_groups,
+            )
         };
 
         Ok(BatchRunner {
-            _act: batch_act,
+            act: batch_act,
             state: batch_state,
             tokens_buf: batch_tokens,
             ops_embed,
             ops_pre,
             layer_ops,
             ops_copy,
+            ops_head,
+            logits_off: layout.logits,
             bind_groups,
             _params: params_buf,
         })
@@ -1768,7 +1809,9 @@ impl GpuShared {
             k_layer,
             v_layer,
             staging_size: {
-                let staging_size = (vocab as u64) * 4;
+                // Holds one vocabulary row for decode, or up to VERIFY_MAX rows
+                // for batched speculative verification readback.
+                let staging_size = (vocab as u64) * 4 * VERIFY_MAX as u64;
                 if staging_size > max_buffer {
                     return Err("vocabulary staging buffer exceeds GPU limit".to_string());
                 }
@@ -2261,6 +2304,156 @@ impl GpuRunner {
             }
         }
         Ok(())
+    }
+
+    /// Copy back `rows` contiguous vocabulary rows from staging and apply
+    /// logit scaling/softcap to each row.
+    fn read_logits_rows(&mut self, rows: usize) -> Result<Vec<f32>, EngineError> {
+        let n_vocab = self.shared.cfg.n_vocab;
+        let floats = rows
+            .checked_mul(n_vocab)
+            .ok_or_else(|| EngineError::Inference("GPU logits row count overflow".to_string()))?;
+        let bytes = (floats * 4) as u64;
+        if bytes > self.shared.staging_size {
+            return Err(EngineError::Inference(format!(
+                "GPU logits readback of {bytes} bytes exceeds staging buffer {}",
+                self.shared.staging_size
+            )));
+        }
+        let (tx, rx) = mpsc::channel();
+        self.staging
+            .slice(..bytes)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+        let _ = self.shared.device.poll(wgpu::Maintain::Wait);
+        let res = rx
+            .recv()
+            .map_err(|_| EngineError::Inference("GPU logits map callback dropped".into()))?;
+        res.map_err(|e| EngineError::Inference(format!("GPU logits map failed: {e}")))?;
+        let mut out: Vec<f32> = vec![0.0; floats];
+        {
+            let slice = self.staging.slice(..bytes);
+            let data = slice.get_mapped_range();
+            let vals: &[f32] = bytemuck::cast_slice(&data[..bytes as usize]);
+            out.copy_from_slice(vals);
+        }
+        self.staging.unmap();
+        if let Some(s) = self.shared.cfg.logit_scale {
+            for l in out.iter_mut() {
+                *l *= s;
+            }
+        }
+        if let Some(cap) = self.shared.cfg.final_logit_softcap {
+            for l in out.iter_mut() {
+                *l = cap * (*l / cap).tanh();
+            }
+        }
+        Ok(out)
+    }
+
+    /// Batched greedy-verification step for the full-GPU runner.
+    ///
+    /// Feeds `tokens` (`1..=VERIFY_MAX`) from `start_pos` in one batch chunk,
+    /// reusing the batched embedding, transformer and vocabulary-head kernels,
+    /// and returns row-major `[tokens.len(), n_vocab]` logits: row `i` is the
+    /// distribution for the token following `tokens[i]`. On success the KV
+    /// position advances by `tokens.len()`; callers rewind to keep the accepted
+    /// prefix.
+    pub fn verify_tokens(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<Vec<f32>, EngineError> {
+        let shared = Arc::clone(&self.shared);
+        let cfg = &shared.cfg;
+        if start_pos != self.pos {
+            return Err(EngineError::Inference(format!(
+                "KV cache position mismatch: expected {}, got {start_pos}",
+                self.pos
+            )));
+        }
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        if tokens.len() > VERIFY_MAX {
+            return Err(EngineError::Inference(format!(
+                "GPU verification batch supports at most {VERIFY_MAX} tokens, got {}",
+                tokens.len()
+            )));
+        }
+        let end = start_pos
+            .checked_add(tokens.len())
+            .ok_or_else(|| EngineError::Inference("KV cache position overflow".to_string()))?;
+        if end > shared.capacity {
+            return Err(EngineError::ContextLengthExceeded {
+                needed: end,
+                capacity: shared.capacity,
+            });
+        }
+        let n_vocab = cfg.n_vocab;
+        for &token in tokens {
+            if token as usize >= n_vocab {
+                return Err(EngineError::InvalidToken(token));
+            }
+        }
+        let b = tokens.len();
+        {
+            let batch = self.batch.as_ref().ok_or_else(|| {
+                EngineError::Inference("GPU runner has no batched prefill state".to_string())
+            })?;
+            if batch.ops_head.is_empty() {
+                return Err(EngineError::Inference(
+                    "GPU runner has no batched output head".to_string(),
+                ));
+            }
+            let state = BatchState {
+                start_pos: start_pos as u32,
+                tokens: b as u32,
+                _p0: 0,
+                _p1: 0,
+            };
+            shared
+                .queue
+                .write_buffer(&batch.state, 0, bytemuck::bytes_of(&state));
+            let mut token_ids = [0u32; BATCH_MAX];
+            token_ids[..b].copy_from_slice(tokens);
+            shared
+                .queue
+                .write_buffer(&batch.tokens_buf, 0, bytemuck::cast_slice(&token_ids));
+            let mut encoder =
+                shared
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("loki-verify-batch"),
+                    });
+            if let Some(op) = &batch.ops_embed {
+                Self::encode_batch_op(&mut encoder, &shared.batch_pipelines, op, batch, b);
+            }
+            for op in &batch.ops_pre {
+                Self::encode_batch_op(&mut encoder, &shared.batch_pipelines, op, batch, b);
+            }
+            for layer in &batch.layer_ops {
+                for op in layer {
+                    Self::encode_batch_op(&mut encoder, &shared.batch_pipelines, op, batch, b);
+                }
+            }
+            for op in &batch.ops_head {
+                Self::encode_batch_op(&mut encoder, &shared.batch_pipelines, op, batch, b);
+            }
+            let bytes = (b * n_vocab * 4) as u64;
+            encoder.copy_buffer_to_buffer(
+                &batch.act,
+                batch.logits_off as u64 * 4,
+                &self.staging,
+                0,
+                bytes,
+            );
+            shared.queue.submit(Some(encoder.finish()));
+        }
+        let logits = self.read_logits_rows(b)?;
+        self.pos = start_pos + b;
+        Ok(logits)
     }
 
     fn validate_pos(&self, pos: usize) -> Result<(), EngineError> {
