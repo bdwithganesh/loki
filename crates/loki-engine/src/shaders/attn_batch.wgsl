@@ -20,7 +20,7 @@ struct Params {
 struct BatchState {
     start_pos: u32,
     tokens: u32,
-    _p0: u32,
+    kv_off: u32,
     _p1: u32,
 };
 
@@ -43,7 +43,7 @@ fn main(
     let n = state.start_pos + p.token + 1u;
     let qbase = p.q_off + head * p.key_dim;
     let sbase = p.scores_off + head * p.score_stride;
-    let kbase = p.k_base + kvh * (p.key_dim >> 1u);
+    let kbase = p.k_base + state.kv_off + kvh * (p.key_dim >> 1u);
     let d_pairs = p.key_dim >> 1u;
 
     var lmax: f32 = -3.402823e38;
@@ -115,7 +115,7 @@ fn main(
 
     let pairs = p.value_dim >> 1u;
     if (lid < pairs) {
-        let vbase = p.v_base + kvh * pairs + lid;
+        let vbase = p.v_base + state.kv_off + kvh * pairs + lid;
         var sum0: f32 = 0.0;
         var sum1: f32 = 0.0;
         var tt: u32 = 0u;

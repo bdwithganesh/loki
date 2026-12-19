@@ -145,6 +145,20 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   `usage.cache_read_input_tokens`, llama.cpp `tokens_cached`, `/v1/load`
   `counters.reused_prompt_tokens`, `/metrics` (`loki:prefix_cache_hit_tokens_total`), and `/slots`.
   `POST /v1/cache/clear` clears all slot prefix caches.
+- **Continuous multi-slot batched GPU decode (full-GPU path):** when multiple full-GPU slots decode
+  concurrently, their KV caches live in one shared pool (`slots × per-slot KV`) and their activation
+  arena is shared; a condvar coordinator coalesces each decode step from 2–8 active slots into one
+  multi-row forward (one leader encodes a single compute pass of ~195 dispatches for Qwen2.5 — the
+  same pass count as solo decode — and all rows share each weight read). Per-row metadata (token,
+  position, slot KV word offset) drives multi-row RoPE+KV-store, attention (f16 and int8 KV) and Qwen3
+  Q/K RMSNorm shaders, plus fused multi-row Q/K/V and 256-thread gate+up+SwiGLU kernels whose per-row
+  accumulation/reduction order matches solo decode, so batched greedy outputs are byte-identical to the
+  unbatched baseline. A lone active slot runs the existing solo fused path immediately; a leader waits
+  for a peer's in-flight solo step to finish so it joins the next batch, and peers that finish are aged
+  out. Batching is enabled only for full-GPU runners when `--max-concurrency > 1` and the shared KV
+  pool fits device buffer limits (`min(max_buffer_size, max_storage_buffer_binding_size)`,
+  `kv_words × slots ≤ u32::MAX`); CPU, hybrid (`--gpu-layers N|auto`), single-slot runs (CLI `run`/
+  `bench`) and oversized pools silently keep the unbatched per-slot path. Prompt caches stay per-slot.
 - **Offload tiers today:** CPU mode reads the GGUF through mmap (demand-paged from disk to RAM, with
   shared page cache across slots); GPU mode keeps shared f16, f32 or q8_0 weights and per-slot packed
   f16 or int8 KV in VRAM; `--gpu-layers N` splits layers between CPU and GPU for hybrid offload and
@@ -567,7 +581,36 @@ so medians/ranges; baseline `c8ca8ed` vs fused `a805ea7`):
 - Greedy 16-token outputs stayed identical to baseline on all 3 models × f16/f32/q8_0, hybrid 8
   f16/q8_0, INT8 KV (Qwen2.5 and Qwen3), auto-planned hybrid, and the 169-token batched-prefill
   prompt. Engine tests +2 (row-grid coverage up to the 65535 boundary, fused host/WGSL uniform
-  layout sizes); workspace 195 tests pass with grammar and speculative decoding included.
+  layout sizes); at that commit workspace 195 tests passed with grammar and speculative decoding
+  included.
+
+Continuous multi-slot batched GPU decode was verified on branch `feat/continuous-batch` (release,
+RTX 4080 Vulkan; Qwen2.5-0.5B unless noted; shared machine, medians/ranges):
+- **Solo/prefill unchanged:** 64-token ctx-512 f16 bench (3 runs × 2 interleaved): baseline median
+  234.4 tok/s (221.4–236.6) vs new 231.8 (222.7–235.3, −1.1% within noise); q8_0 +0.3%, int8 KV
+  +0.3%, f32 −0.7%; steady prompt bench ~350 tok/s both. Short-prompt output and a 157-token prompt
+  output are identical (prefill 248 → 228 ms).
+- **6-agent server** (`--max-concurrency 6 --ctx-size 1024`, six distinct prompts × 64 tokens,
+  greedy, 7 rounds; aggregate tok/s baseline → new): n=1 200.0 → 189.9 (noise; same solo path),
+  n=2 258.2 → 386.8 (1.50×), n=4 259.4 → 637.7 (2.46×), n=6 291.4 → 915.9 (3.14×; per-request
+  median latency 1296 → 415 ms, wall median 1318 → 419 ms), shared-prompt n=6 292.1 → 929.7 (3.18×,
+  `cached_tokens` 4 on all 6 slots). Every response text, finish reason, usage and completion-token
+  count was identical in all rounds for n=1/2/4/6 and the shared-prompt round; all rounds were
+  deterministic.
+- **Formats/architectures, 6 concurrent, baseline vs new identical outputs:** int8 KV 2.27× wall,
+  q8_0 2.25×, f32 1.92× (24 tokens), Qwen3-0.6B 2.14× (Q/K-norm shader), SmolLM2-135M 1.84×,
+  `--speculative prompt` 1.64–2.08× (byte-identical to `--speculative off`; `/stats` shows
+  speculative rounds), int8 + `--speculative prompt` 2.37×, auto-planned hybrid (`--gpu-layers auto
+  --vram-budget-mib 900`, 19 GPU + 5 CPU layers) 1.02× (unbatched fallback). Repeated shared 47-token
+  prompt reported `cached_tokens` 46 on all 6 slots with identical output.
+- **Interaction checks (new == baseline):** mixed max_tokens 8–64 with stop strings and a second
+  wave entering freed slots; 20 rapid sequential requests; 4 concurrent SSE streams whose concatenated
+  text equals non-stream; cancelling a long stream after 2 chunks then serving normal and concurrent
+  requests; seeded non-greedy sampling (temperature 0.7, top_p 0.9, seed 42, 4/4 byte-identical,
+  repeat deterministic except per-slot prompt-cache hits); concurrent schema-constrained JSON under
+  `--speculative prompt` (all valid, `finish_reason: "stop"`, byte-identical).
+- **Tests:** 6 new coordinator unit tests (solo fast path, convergence from an in-flight solo peer,
+  late arrival, panic/error recovery, >8-slot capping); workspace 201 tests pass.
 
 Speculative decoding was verified on the merged tree (RTX 4080 Vulkan + Ryzen 9 7950X, release,
 greedy, ctx 1024):
@@ -700,15 +743,21 @@ ctx 1024, `temperature: 0`):
   `llama`/`mistral`/`qwen2`/`qwen3` models; MoE models remain CPU-only. GPU weights are re-encoded at
   load time to packed f16 (default), f32, or per-row Q8_0 (32-value blocks with a shared f32 scale,
   9 bits/value) with dedicated WGSL kernels; GGUF blocks are not consumed directly by the GPU and
-  there is no multi-GPU support or multi-sequence batched decode/continuous batching (prompt prefill
-  is batched only on the full-GPU path). Pure-Rust wgpu performance is below hand-tuned CUDA for
-  large models.
+  there is no multi-GPU support; multi-sequence batched decode covers full-GPU slots only (see the
+  concurrency caveats below) and prompt prefill is batched only on the full-GPU path. Pure-Rust wgpu
+  performance is below hand-tuned CUDA for large models.
 - **No `.ninfer` reader and no DeepSeek-V4.1/Qwen4/Gemma4 architectures.** `C:\ninfer-all\models`
   contains `.ninfer` artifacts and a Qwen4 GGUF; none of those are loadable by Loki today.
-- **Concurrency is slot-based, not continuous batching:** up to `--max-concurrency` requests each
-  run an independent sequence on their own KV/scratch buffers (GPU weights shared). GPU kernels from
-  different requests serialize through one wgpu queue; there is no fused multi-sequence batch kernel
-  or attention page sharing yet.
+- **Continuous batching caveats:** full-GPU slots batch decode steps of up to 8 active slots into one
+  multi-row step when `--max-concurrency > 1` and the shared KV pool fits device buffer limits
+  (`pool_bytes ≤ min(max_buffer_size, max_storage_buffer_binding_size)`, `kv_words × slots ≤ u32::MAX`);
+  extra active slots beyond 8 run in additional batches. CPU and hybrid (`--gpu-layers N|auto`) slots,
+  `--max-concurrency 1`, and oversized full-GPU pools silently use the legacy unbatched per-slot paths.
+  Prompt prefill, speculative `verify_tokens` and non-decode operations are not coalesced across slots
+  (they serialize through the one wgpu queue); constrained requests decode normally through the
+  coordinator. The planner estimate does not include the shared multi-row activation arena and logits
+  staging buffers (a few MiB extra scratch, growing with context). Slots still have no cross-slot
+  prompt-cache prefix sharing, paged KV, or admission preemption.
 - **Prompt cache is per-slot, in-memory/VRAM only:** no disk persistence across restarts, no
   cross-slot sharing, no host-memory KV images, and no eviction policy beyond overwriting a slot.
 - **Speculative decoding caveats:** deterministic greedy requests only (`temperature <= 0` or
@@ -812,7 +861,7 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (195 workspace tests) cover GGUF round-trips/bounds and size-overflow rejection,
+Unit tests (201 workspace tests) cover GGUF round-trips/bounds and size-overflow rejection,
 dequantizers and encoders for every supported quant type, builder alignment validation, the GGUF
 re-quantizer (metadata/tensor preservation, overwrite/same-path protection, row-parallel order,
 small/large serial-parallel parity, recipe type promotion, fallback precedence/validation, strict
@@ -828,7 +877,8 @@ sampling, thinking parsing, stop-prefix withholding, chat templates, tool-call p
 constrained JSON decoding (incremental parser/validator for JSON-object mode and the schema subset,
 UTF-8/escape handling across token splits, unsupported keyword/type errors, duplicate-key/comma
 pruning, structural-whitespace masking, synthetic-vocabulary greedy generation and token masks),
-and the resumable downloader.
+the multi-slot decode coordinator (solo fast path, coalescing/convergence from an in-flight solo peer,
+late arrivals, panic/error recovery, >8-slot capping), and the resumable downloader.
 
 ## License
 

@@ -94,7 +94,7 @@ slow on large models.
 | Speculative decoding (`mtp`, `dflash`, `dflash2`, `dspine`, draft tokens, lm-head draft) | **Partially ported, Loki-specific.** Greedy speculative decoding via prompt-lookup n-gram drafting or an optional draft GGUF model, verified in one batched target pass (CPU, full GPU or hybrid) with exact greedy equivalence, adaptive cost-based gating and stats/metrics counters. `--speculative off|auto|prompt|draft` (default `off`), `--draft-model <path|id>`, `--draft-max N`; strict draft-tokenizer compatibility check; single CPU draft KV slot. **Not ported:** upstream's `mtp`/`dflash`/`dflash2`/`dspine`/lm-head-draft mechanisms, tree/Medusa/EAGLE drafts, GPU draft models, speculative decoding for non-greedy sampling. |
 | LoRA adapters, control vectors, prompt grafts | **Not ported.** |
 | Model suspend/resume (`--model-suspend`) | **Not ported.** `/v1/models/{id}/residency` reports `resident`, `suspend_supported: false`. |
-| Continuous batching / parallel slots / admission queue | **Partially ported.** Up to `--max-concurrency` (default 6 for `loki serve`) independent sequence slots with their own KV/scratch buffers run concurrently; GPU slots share one uploaded copy of the weights. Requests waiting when all slots are busy block in a slot queue. **Not ported:** fused multi-sequence batch kernels, shared/page-aligned KV pools, admission/overload responses, queue timeouts. |
+| Continuous batching / parallel slots / admission queue | **Partially ported (full-GPU batched decode).** Up to `--max-concurrency` (default 6 for `loki serve`) independent sequence slots with per-slot prompt caches; requests waiting when all slots are busy block in a slot queue. Full-GPU slots with `>1` slot place KV in a shared pool and coalesce decode steps of 2–8 active slots through a coordinator into one multi-row forward (single compute pass, shared weight reads, metadata-driven multi-row RoPE+KV/attention/QK-norm and fused multi-row QKV + 256-thread gate+up+SwiGLU matching solo accumulation order; greedy outputs byte-identical to unbatched). CPU/hybrid slots, single-slot runs and oversized KV pools keep the unbatched per-slot path. **Not ported:** batched CPU/hybrid decode, cross-slot prefill/verify coalescing, paged/shared-prefix KV pools, admission/overload responses, queue timeouts. |
 | Structured output (JSON schema, grammars, guided decoding, banned scripts/words) | **Partially ported (token-masked JSON object/JSON Schema subset).** `loki-engine/src/grammar.rs` exports `JsonConstraint`, `JsonState`, and `JsonTokenMasker`; the engine masks logits before every sample (greedy and sampled) using cached raw per-token byte pieces from the tokenizer (`Tokenizer::token_bytes`, matching streaming decode including SentencePiece's first-token `▁` strip) and per-grammar-state allowed-token bitsets (cache capped at 2048 entries, cleared when full). Supported schema subset: `type` (`object`/`array`/`string`/`integer`/`number`/`boolean`/`null` or a union array of these), `properties`, `required`, `additionalProperties` (boolean, default true), `items` (single schema), primitive-only `enum`/`const`; ignored annotations `title`, `description`, `$schema`, `default`, `examples`. Rejected with clear errors listing supported keywords: all other keywords (`$ref`, `$defs`, `pattern`, `format`, `anyOf`/`oneOf`/`allOf`, numeric/length/item bounds, etc.), non-primitive `enum`/`const`, non-object schemas/types, conflicting `required`/`additionalProperties:false`, >64 properties or required keys per object, nesting >32, and empty `enum`/`type` arrays. Declared property keys match their canonical JSON-encoded bytes; duplicate declared properties are pruned; commas are rejected when no further key can be emitted; extra keys (when `additionalProperties` allows) must be plain UTF-8 JSON strings without backslash escapes; `enum`/`const` use compact canonical JSON. EOS/stop tokens are masked while incomplete (allowed only at completion); standalone structural-whitespace tokens are masked to prevent indentation loops; reasoning parsing is disabled; completion stops immediately with `finish_reason: "stop"` (`length` only when the token budget truncates). JSON-object mode accepts one top-level object; schema mode accepts one top-level value matching the schema; both allow optional surrounding/embedded JSON whitespace during validation (`accepts_bytes`) and reject trailing non-whitespace. OpenAI `/v1/chat/completions` accepts `response_format` `text` (default), `json_object`, and `json_schema` (standard `json_schema.schema` wrapper with optional `name`/`strict`/`description`, or a direct schema object when `schema` is absent); streaming and non-stream both pass the compiled constraint to the engine. Constrained requests are rejected with `400 invalid_request_error` when combined with `tools`, non-empty `stop`, or `max_tokens: 0` (and the engine rejects non-empty stop strings). **Not ported:** general grammars/regex, banned scripts/words, constrained `/v1/completions`/Anthropic/llama.cpp endpoints, and schema keywords outside the subset above. Speculative decoding is disabled for constrained requests: they always take the masked non-speculative decode loop (byte-identical to `--speculative off`, zero speculative rounds), while unconstrained requests on the same server keep speculating. |
 | `logit_bias`, logprobs / prompt logprobs | **Not supported.** Non-zero `logit_bias` and `logprobs > 0` are rejected where handled; chat `logprobs: true` is rejected. |
 | Vision / video / audio / media URLs / embeddings | **Not ported.** Content parts of image/video/audio type are rejected with a clear text-only error. |
@@ -185,7 +185,9 @@ chat mode, `--json`), `loki quantize <model> --to <type|recipe> [--fallback <typ
 `LOKI_GPU_LAYERS`, `LOKI_KV_TYPE`, `LOKI_VRAM_BUDGET_MIB`, `LOKI_SPECULATIVE`, `LOKI_DRAFT_MODEL`,
 `LOKI_DRAFT_MAX`). The pure-Rust planner in `loki-engine/src/planner.rs` estimates GPU weights per
 format (aligned buffers), aux vectors, per-slot KV for the GPU layers, decode/batch scratch and 10%
-headroom; labels report the chosen layer count and breakdown. `--gpu-layers auto` with `Device::Gpu`
+headroom; labels report the chosen layer count and breakdown. The estimate does not include the
+shared multi-row activation arena/logits staging scratch allocated when full-GPU multi-slot batched
+decode is active. `--gpu-layers auto` with `Device::Gpu`
 and 0 fitting layers errors; `Device::Auto` falls back to CPU with a planner label. Speculative flags
 are resolved only for `run`/`serve`/`chat`/`bench` (`--draft-model` accepts a path, catalog id, or file
 name in `--models-dir`; the default `--speculative off` leaves decoding unchanged).
@@ -204,7 +206,7 @@ tooling).
 
 ## Verification
 
-- `cargo test --workspace`: 195 unit tests pass (GGUF 70, CLI 9, tokenizer 7, engine 64, registry 4, server 41), including 11 new tests for constrained JSON generation: 9 engine grammar
+- `cargo test --workspace`: 201 unit tests pass (GGUF 70, CLI 9, tokenizer 7, engine 70, registry 4, server 41), including 11 new tests for constrained JSON generation: 9 engine grammar
   tests (object-mode/schema subset, union types, numbers/integers, enum/const, escapes/UTF-8 split
   across token boundaries, unsupported-schema errors, duplicate/comma pruning, structural-whitespace
   masking, synthetic-vocabulary token masks and greedy generation, whitespace-padded validation)
@@ -218,7 +220,9 @@ tooling).
   productive-round reset, timing-spike tolerance, immediate backoff on weak rounds), greedy
   `greedy_token` equivalence with `sample_token`, AVX2 dequant bit-parity with scalar
   `dequantize_row` for Q4_0/Q5_0/Q8_0/Q4_K/Q6_K, CLI speculative flag parsing/validation, and server
-  speculative counter accumulation. The suite also includes 16 new tests for KV cache type/GPU-dim
+  speculative counter accumulation. Six additional engine tests cover the multi-slot decode
+  coordinator (solo fast path, batching and convergence from an in-flight solo peer, late arrival,
+  panic/error recovery, >8-slot capping). The suite also includes 16 new tests for KV cache type/GPU-dim
   parsing, int8 quantize/dequantize bounds, zero/non-finite scale safety, CPU int8 attention parity
   vs f16, int8 KV byte accounting, GPU-layer planner synthetic budgets/boundaries/format and
   KV-type effects, Q8_0 GPU weight byte estimates, and CLI
@@ -295,6 +299,24 @@ tooling).
   the 169-token batched prefill prompt. Two engine tests added (row-grid coverage to the 65535
   boundary, fused host/WGSL uniform layout sizes); old unfused `rope.wgsl`/`kv_store*.wgsl` decode
   shaders remain in the shader directory unused.
+- **Continuous multi-slot batched GPU decode verified (`feat/continuous-batch`, RTX 4080 Vulkan,
+  release):** full-GPU slots share a KV pool and activation arena; the coordinator batches 2–8 active
+  decode rows into one multi-row step (single compute pass, ~195 dispatches for Qwen2.5, fused
+  multi-row QKV + 256-thread gate+up+SwiGLU matching solo accumulation/reduction order; metadata-driven
+  RoPE+KV, f16/int8 attention and QK-norm shaders; int8 KV required matching the solo 256-thread
+  reduction order to stay bit-exact). Solo 64-token ctx-512 f16 bench stayed within noise (baseline
+  median 234.4 vs new 231.8 tok/s over 3 runs × 2; q8_0 +0.3%, int8 KV +0.3%, f32 −0.7%); short and
+  157-token prompt outputs identical, prefill ~flat (~350 tok/s steady). 6-slot server, six prompts ×
+  64 tokens, 7 rounds, aggregate baseline → new: n=2 258.2 → 386.8 tok/s, n=4 259.4 → 637.7, n=6
+  291.4 → 915.9 (3.14×; per-request median latency 1296 → 415 ms), shared-prompt n=6 292.1 → 929.7
+  (3.18×, cached 4 tokens per slot). All greedy responses (text, finish, usage) byte-identical to
+  baseline across every round; int8 KV, q8_0, f32, Qwen3-0.6B, SmolLM2-135M, `--speculative prompt`
+  (and int8+spec, identical to `--speculative off`), auto-planned hybrid (unbatched, identical),
+  mixed lengths/stop strings, streaming, cancel, rapid sequential requests, seeded sampling and
+  constrained JSON under speculation all matched baseline. Caveats: CPU/hybrid/single-slot/oversized
+  pools are unbatched; at most 8 rows per batch; prefill/verify are not coalesced across slots; the
+  planner estimate omits the shared activation arena/logits staging scratch; prompt caches remain
+  per-slot.
 - **Packed Q8_0 GPU weights verified (`--gpu-weights q8_0`, RTX 4080, Vulkan, release):** weights are
   re-encoded at load time into per-row Q8_0 blocks (32 int8 quants + f32 scale = 9 bits/value,
   ~1.78x smaller than f16, ~3.56x smaller than f32) with dedicated WGSL matvec/gate+up+SwiGLU/embed

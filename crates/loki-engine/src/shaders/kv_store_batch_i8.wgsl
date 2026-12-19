@@ -24,7 +24,7 @@ struct Params {
 struct BatchState {
     start_pos: u32,
     tokens: u32,
-    _p0: u32,
+    kv_off: u32,
     _p1: u32,
 };
 
@@ -51,8 +51,8 @@ fn main(
     let head_dim = select(p.key_dim, p.value_dim, is_v);
     let words_per_token = select(p.k_words, p.v_words, is_v);
     let in_base = select(p.k_in, p.v_in, is_v) + tok * (words_per_token * 4u) + h * head_dim;
-    let data_base = select(p.k_base, p.v_base, is_v);
-    let scale_base = select(p.k_scale_base, p.v_scale_base, is_v);
+    let data_base = select(p.k_base, p.v_base, is_v) + state.kv_off;
+    let scale_base = select(p.k_scale_base, p.v_scale_base, is_v) + state.kv_off;
 
     var amax: f32 = 0.0;
     var i: u32 = lid;

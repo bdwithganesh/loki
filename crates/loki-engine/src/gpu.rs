@@ -12,7 +12,8 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
 use loki_gguf::GgufFile;
@@ -34,6 +35,26 @@ const BATCH_TILE: usize = 8;
 /// 8-token batch matvec tile and bounds the per-slot batch logits scratch and
 /// staging readback to `VERIFY_MAX * n_vocab` floats.
 const VERIFY_MAX: usize = 8;
+
+/// Maximum independent rows (sequence slots) in one multi-slot batched decode
+/// step. Equal to one 8-token weight-reuse tile of the batch matvec kernels.
+const MD_MAX_ROWS: usize = 8;
+/// Uniform arena stride / binding size for multi-slot decode parameter blocks.
+const MD_PARAM_STRIDE: usize = 256;
+/// Per-row metadata words in the shared `md.meta` buffer: `[0..8)` tokens,
+/// `[8..16)` positions, `[16..24)` per-row KV slot base offsets (u32 words).
+const MD_META_WORDS: usize = 32;
+/// A slot counts as an active batching peer if it issued a decode step within
+/// this window.
+const COORD_RECENT_WINDOW: Duration = Duration::from_millis(50);
+/// Maximum time a leader waits to coalesce concurrently active slots that
+/// are already in the coordinator (or have just finished a solo step).
+const COORD_GRACE: Duration = Duration::from_millis(2);
+/// Upper bound on waiting for a peer that is currently executing an in-flight
+/// solo decode step outside the coordinator to finish and join the next batch.
+const COORD_SOLO_WAIT_MAX: Duration = Duration::from_millis(500);
+/// Poll interval while an expected peer is inside an in-flight solo step.
+const COORD_SOLO_POLL: Duration = Duration::from_millis(2);
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct GpuAdapterInfo {
@@ -308,7 +329,9 @@ struct EmbedParams {
 struct BatchState {
     start_pos: u32,
     tokens: u32,
-    _p0: u32,
+    /// Word offset of this sequence's slot inside the shared KV pool (batch
+    /// prefill/verify); 0 for per-runner KV buffers.
+    kv_off: u32,
     _p1: u32,
 }
 
@@ -485,6 +508,518 @@ struct ActLayout {
     scores: u32,
 }
 
+/// Parameters for the multi-slot RoPE + f16 KV-store shader (80 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MdRopeKvParams {
+    q_off: u32,
+    k_off: u32,
+    v_in: u32,
+    n_head: u32,
+    n_head_kv: u32,
+    head_dim: u32,
+    value_len: u32,
+    rope_dim: u32,
+    freq_off: u32,
+    attn_factor: f32,
+    q_stride: u32,
+    k_stride: u32,
+    v_stride: u32,
+    k_base_layer: u32,
+    v_base_layer: u32,
+    k_pairs: u32,
+    v_pairs: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+}
+
+/// Parameters for the multi-slot RoPE + int8 KV-store shader (96 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MdRopeKvI8Params {
+    q_off: u32,
+    k_off: u32,
+    v_in: u32,
+    n_head: u32,
+    n_head_kv: u32,
+    head_dim: u32,
+    value_len: u32,
+    rope_dim: u32,
+    freq_off: u32,
+    attn_factor: f32,
+    q_stride: u32,
+    k_stride: u32,
+    v_stride: u32,
+    k_base_layer: u32,
+    v_base_layer: u32,
+    k_scale_layer_base: u32,
+    v_scale_layer_base: u32,
+    k_words: u32,
+    v_words: u32,
+    capacity: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+}
+
+/// Parameters for the multi-slot f16-KV attention shader (80 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MdAttnParams {
+    q_off: u32,
+    scores_off: u32,
+    out_off: u32,
+    key_dim: u32,
+    value_dim: u32,
+    group_size: u32,
+    k_base_layer: u32,
+    k_dim: u32,
+    v_base_layer: u32,
+    v_dim: u32,
+    score_stride: u32,
+    scale: f32,
+    q_stride: u32,
+    out_stride: u32,
+    scores_row_stride: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+    _p4: u32,
+}
+
+/// Parameters for the multi-slot int8-KV attention shader (80 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MdAttnI8Params {
+    q_off: u32,
+    scores_off: u32,
+    out_off: u32,
+    key_dim: u32,
+    value_dim: u32,
+    group_size: u32,
+    k_base_layer: u32,
+    k_dim: u32,
+    v_base_layer: u32,
+    v_dim: u32,
+    score_stride: u32,
+    scale: f32,
+    k_scale_layer_base: u32,
+    v_scale_layer_base: u32,
+    q_stride: u32,
+    out_stride: u32,
+    scores_row_stride: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+}
+
+/// Parameters for the multi-slot fused Q/K RMSNorm shader (48 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MdQkNormParams {
+    n: u32,
+    q_off: u32,
+    k_off: u32,
+    q_stride: u32,
+    k_stride: u32,
+    q_weight_off: u32,
+    k_weight_off: u32,
+    q_heads: u32,
+    k_heads: u32,
+    eps: f32,
+    _p0: u32,
+    _p1: u32,
+}
+
+/// Multi-slot row-major activation arena layout (`[MD_MAX_ROWS, dim]` per region).
+#[derive(Clone, Copy)]
+struct MdLayout {
+    x: u32,
+    norm: u32,
+    q: u32,
+    k: u32,
+    v: u32,
+    attn: u32,
+    attn_out: u32,
+    ffn_act: u32,
+    ffn_out: u32,
+    scores: u32,
+    logits: u32,
+}
+
+/// Pipelines compiled against the multi-slot decode bind group layouts.
+struct MdPipelines {
+    rope_kv: wgpu::ComputePipeline,
+    attn: wgpu::ComputePipeline,
+    qk_norm: wgpu::ComputePipeline,
+    qkv: wgpu::ComputePipeline,
+    gate_up: wgpu::ComputePipeline,
+}
+
+#[derive(Clone, Copy)]
+enum MdKind {
+    Embed { gx: u32 },
+    Matvec { gx: u32, gy: u32 },
+    Qkv { gx: u32, gy: u32 },
+    GateUp { gx: u32, gy: u32 },
+    RmsNorm { gx_per_token: u32 },
+    ResNorm,
+    RopeKv { gx_heads: u32 },
+    Attn { gx_heads: u32 },
+    QkNorm { gx_heads: u32 },
+}
+
+impl MdKind {
+    fn is_special(self) -> bool {
+        matches!(
+            self,
+            MdKind::RopeKv { .. } | MdKind::Attn { .. } | MdKind::QkNorm { .. }
+        )
+    }
+}
+
+struct MdOp {
+    kind: MdKind,
+    /// Index into `MdResources::bind_groups` (or `qkv_bgs` for `MdKind::Qkv`;
+    /// unused for special pipelines, which use `MdResources::special_bg`).
+    bg: usize,
+    param_off: u32,
+}
+
+struct MdPlanItem {
+    key: BatchBgKey,
+    kind: MdKind,
+    param_off: u32,
+    /// Q/K/V weight buffer indices for `MdKind::Qkv` (one bind group per layer).
+    qkv_weights: Option<[usize; 3]>,
+}
+
+/// Shared multi-slot decode state: one activation arena, KV pool, metadata and
+/// parameter arena for all full-GPU sequence slots.
+struct MdResources {
+    act: wgpu::Buffer,
+    /// Shared KV pool: `[slot][per-slot KV words]`.
+    kv: wgpu::Buffer,
+    /// Row metadata: `[0..8)` tokens, `[8..16)` positions, `[16..24)` slot KV word offsets.
+    meta: wgpu::Buffer,
+    /// BatchState for the batch kernels (`tokens = active rows`).
+    state: wgpu::Buffer,
+    /// Logits readback staging (`MD_MAX_ROWS * n_vocab * 4` bytes).
+    staging: wgpu::Buffer,
+    _params: wgpu::Buffer,
+    pipelines: MdPipelines,
+    /// Bind group for the special multi-row shaders (md_bgl).
+    special_bg: wgpu::BindGroup,
+    /// Bind groups for the batched matvec/gate-up/embed/norm kernels (batch_bgl).
+    bind_groups: Vec<wgpu::BindGroup>,
+    /// Bind groups for the fused multi-row Q/K/V batch kernel (md_qkv_bgl).
+    qkv_bgs: Vec<wgpu::BindGroup>,
+    op_embed: Option<MdOp>,
+    ops_pre: Vec<MdOp>,
+    layers: Vec<Vec<MdOp>>,
+    ops_head: Vec<MdOp>,
+    logits_off: u32,
+}
+
+/// One queued multi-slot decode step.
+#[derive(Clone, Copy)]
+struct PendingReq {
+    token: u32,
+    pos: usize,
+    need_logits: bool,
+    seq: u64,
+}
+
+struct CoordState<T> {
+    pending: Vec<Option<PendingReq>>,
+    results: Vec<Option<Result<T, String>>>,
+    last_seen: Vec<Option<Instant>>,
+    /// Slots currently executing a solo decode step outside the coordinator
+    /// (or as the coordinator's single-row fallback). A leader with recently
+    /// active peers waits for such a step to finish so the slot can join the
+    /// next batched step instead of staying permanently out of phase.
+    solo_active: Vec<bool>,
+    leader_active: bool,
+    next_seq: u64,
+}
+
+/// Coalescing coordinator for multi-slot GPU decode steps.
+///
+/// Each calling thread registers its request and either becomes the leader
+/// (collecting concurrently queued slots into one batched step) or waits on
+/// the condvar for its result. The leader executes GPU work without holding
+/// any other runner's lock, so a waiter holding its own slot mutex can never
+/// deadlock with the leader. A single active slot runs its solo fused path
+/// immediately with no coalescing delay.
+struct CoordCore<T> {
+    state: Mutex<CoordState<T>>,
+    cv: Condvar,
+}
+
+impl<T: Send> CoordCore<T> {
+    fn new(slots: usize) -> Self {
+        let slots = slots.max(1);
+        Self {
+            state: Mutex::new(CoordState {
+                pending: vec![None; slots],
+                results: (0..slots).map(|_| None).collect(),
+                last_seen: vec![None; slots],
+                solo_active: vec![false; slots],
+                leader_active: false,
+                next_seq: 0,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, CoordState<T>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn has_recent_peer(&self, slot: usize) -> bool {
+        let st = self.lock();
+        let now = Instant::now();
+        st.last_seen.iter().enumerate().any(|(i, seen)| {
+            i != slot
+                && seen
+                    .map(|t| now.saturating_duration_since(t) < COORD_RECENT_WINDOW)
+                    .unwrap_or(false)
+        })
+    }
+
+    #[cfg(test)]
+    fn note_activity(&self, slot: usize) {
+        let mut st = self.lock();
+        if slot < st.last_seen.len() {
+            st.last_seen[slot] = Some(Instant::now());
+        }
+    }
+
+    fn begin_solo(&self, slot: usize) {
+        let mut st = self.lock();
+        if slot < st.solo_active.len() {
+            st.solo_active[slot] = true;
+            st.last_seen[slot] = Some(Instant::now());
+        }
+    }
+
+    fn end_solo(&self, slot: usize) {
+        let mut st = self.lock();
+        if slot < st.solo_active.len() {
+            st.solo_active[slot] = false;
+            st.last_seen[slot] = Some(Instant::now());
+        }
+        self.cv.notify_all();
+    }
+
+    fn next_seq(&self) -> u64 {
+        let mut st = self.lock();
+        let seq = st.next_seq;
+        st.next_seq = st.next_seq.wrapping_add(1);
+        seq
+    }
+
+    /// Run one decode step for `slot`, coalescing with concurrently active
+    /// slots when possible. `solo` runs the caller's existing single-row path
+    /// (used when no peers are active or only the caller is queued); `multi`
+    /// executes one batched step for 2..=MD_MAX_ROWS queued slots.
+    fn coordinate<FS, FM>(
+        &self,
+        slot: usize,
+        req: PendingReq,
+        solo: FS,
+        multi: FM,
+    ) -> Result<T, String>
+    where
+        FS: FnOnce() -> Result<T, String>,
+        FM: FnOnce(&[(usize, PendingReq)]) -> Result<Vec<Result<T, String>>, String>,
+    {
+        let mut st = self.lock();
+        if slot >= st.pending.len() {
+            return Err(format!("slot index {slot} out of range"));
+        }
+        st.results[slot] = None;
+        st.pending[slot] = Some(req);
+        // Advertise activity on entry so a peer finishing an in-flight solo
+        // step sees this slot as recently active and joins the coordinator.
+        st.last_seen[slot] = Some(Instant::now());
+        self.cv.notify_all();
+        loop {
+            if let Some(res) = st.results[slot].take() {
+                return res;
+            }
+            if !st.leader_active {
+                st.leader_active = true;
+                let now = Instant::now();
+                st.last_seen[slot] = Some(now);
+                let expected_peers = st
+                    .last_seen
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, seen)| {
+                        *i != slot
+                            && seen
+                                .map(|t| now.saturating_duration_since(t) < COORD_RECENT_WINDOW)
+                                .unwrap_or(false)
+                    })
+                    .count();
+                let pending_other = st
+                    .pending
+                    .iter()
+                    .enumerate()
+                    .any(|(i, p)| i != slot && p.is_some());
+                if expected_peers > 0 || pending_other {
+                    let target = (expected_peers + 1).min(MD_MAX_ROWS);
+                    let hard_deadline = now + COORD_SOLO_WAIT_MAX;
+                    let mut grace_deadline = now + COORD_GRACE;
+                    loop {
+                        let pending_count = st.pending.iter().filter(|p| p.is_some()).count();
+                        if pending_count >= target || pending_count >= MD_MAX_ROWS {
+                            break;
+                        }
+                        let now2 = Instant::now();
+                        // If an expected peer is currently running a solo step
+                        // (for example the first decoder after prefill, or a
+                        // slot that missed one batch), wait for that step to
+                        // finish and give the peer a fresh grace window to
+                        // re-enter the coordinator for its next token.
+                        let solo_peer = (0..st.solo_active.len()).any(|i| {
+                            i != slot
+                                && st.pending[i].is_none()
+                                && st.solo_active[i]
+                                && st.last_seen[i]
+                                    .map(|t| {
+                                        now2.saturating_duration_since(t) < COORD_RECENT_WINDOW
+                                    })
+                                    .unwrap_or(false)
+                        });
+                        if solo_peer && now2 < hard_deadline {
+                            st.last_seen[slot] = Some(now2);
+                            grace_deadline = (now2 + COORD_GRACE).min(hard_deadline);
+                            let wait = COORD_SOLO_POLL.min(hard_deadline - now2);
+                            let (g, _) = self
+                                .cv
+                                .wait_timeout(st, wait)
+                                .unwrap_or_else(|e| e.into_inner());
+                            st = g;
+                            continue;
+                        }
+                        if now2 >= grace_deadline {
+                            // Recently-active peers that did not arrive are
+                            // finished/cancelled; stop expecting them so
+                            // subsequent steps (and a lone remaining decoder)
+                            // run immediately.
+                            let missing: Vec<usize> = (0..st.last_seen.len())
+                                .filter(|&i| i != slot && st.pending[i].is_none())
+                                .collect();
+                            for i in missing {
+                                st.last_seen[i] = None;
+                            }
+                            break;
+                        }
+                        st.last_seen[slot] = Some(now2);
+                        let (g, _) = self
+                            .cv
+                            .wait_timeout(st, grace_deadline - now2)
+                            .unwrap_or_else(|e| e.into_inner());
+                        st = g;
+                    }
+                }
+                // Collect the batch: our own slot first, then the oldest pending peers.
+                let mut sel = Vec::with_capacity(MD_MAX_ROWS);
+                sel.push(slot);
+                let mut others: Vec<(u64, usize)> = st
+                    .pending
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| {
+                        if i != slot {
+                            p.as_ref().map(|r| (r.seq, i))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                others.sort_unstable_by_key(|&(seq, _)| seq);
+                for (_, s) in others.into_iter().take(MD_MAX_ROWS.saturating_sub(1)) {
+                    sel.push(s);
+                }
+                let mut reqs: Vec<(usize, PendingReq)> = Vec::with_capacity(sel.len());
+                for s in sel {
+                    if let Some(r) = st.pending[s].take() {
+                        reqs.push((s, r));
+                    }
+                }
+                if reqs.len() <= 1 {
+                    drop(st);
+                    let _guard = SoloGuard::new(self, slot);
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(solo));
+                    let res = match outcome {
+                        Ok(r) => r,
+                        Err(_) => Err("solo decode step panicked".to_string()),
+                    };
+                    drop(_guard);
+                    let mut st = self.lock();
+                    st.leader_active = false;
+                    st.last_seen[slot] = Some(Instant::now());
+                    self.cv.notify_all();
+                    return res;
+                }
+                drop(st);
+                let outcome =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| multi(&reqs)));
+                let results: Vec<Result<T, String>> = match outcome {
+                    Ok(Ok(rows)) if rows.len() == reqs.len() => rows,
+                    Ok(Ok(_)) => (0..reqs.len())
+                        .map(|_| Err("multi-slot batch returned wrong row count".to_string()))
+                        .collect(),
+                    Ok(Err(msg)) => (0..reqs.len()).map(|_| Err(msg.clone())).collect(),
+                    Err(_) => (0..reqs.len())
+                        .map(|_| Err("multi-slot batch panicked".to_string()))
+                        .collect(),
+                };
+                let mut st2 = self.lock();
+                let now = Instant::now();
+                for ((s, _), r) in reqs.iter().zip(results.into_iter()) {
+                    st2.results[*s] = Some(r);
+                    st2.last_seen[*s] = Some(now);
+                }
+                let own = st2.results[slot].take();
+                st2.leader_active = false;
+                self.cv.notify_all();
+                return own.unwrap_or_else(|| {
+                    Err("multi-slot batch did not produce a result for the leader".to_string())
+                });
+            } else {
+                st = self.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+}
+
+/// Drop guard that advertises a slot as executing a solo step until the step
+/// returns (or unwinds), waking any leader waiting for that slot to finish.
+struct SoloGuard<'a, T: Send> {
+    coord: &'a CoordCore<T>,
+    slot: usize,
+}
+
+impl<'a, T: Send> SoloGuard<'a, T> {
+    fn new(coord: &'a CoordCore<T>, slot: usize) -> Self {
+        coord.begin_solo(slot);
+        Self { coord, slot }
+    }
+}
+
+impl<T: Send> Drop for SoloGuard<'_, T> {
+    fn drop(&mut self) {
+        self.coord.end_solo(self.slot);
+    }
+}
+
 /// Shared immutable GPU resources for one loaded model (weights, pipelines, 1-D vectors).
 pub(crate) struct GpuShared {
     device: wgpu::Device,
@@ -521,13 +1056,28 @@ pub(crate) struct GpuShared {
     weight_format: GpuWeightFormat,
     first_layer: usize,
     num_layers: usize,
+    /// u32 words per sequence slot in the shared KV pool (per-slot KV size).
+    kv_words: usize,
+    /// Number of full-GPU sequence slots sharing this context.
+    slot_count: usize,
+    /// Multi-slot batched decode resources (full-GPU runners with >1 slot and
+    /// a shared KV pool that fits GPU buffer limits).
+    md: Option<MdResources>,
+    /// Decode-step coalescing coordinator (present iff `md` is present).
+    coord: Option<CoordCore<Vec<f32>>>,
 }
 
 /// Per-sequence GPU state: KV cache, activation scratch, uniform state and bind groups.
 pub struct GpuRunner {
     shared: Arc<GpuShared>,
     act: wgpu::Buffer,
-    _kv: wgpu::Buffer,
+    /// Per-runner KV buffer for hybrid / legacy runners; `None` when this
+    /// runner uses the shared multi-slot KV pool in `GpuShared::md`.
+    _kv_own: Option<wgpu::Buffer>,
+    slot: usize,
+    /// Word offset of this runner's slot inside the shared KV pool (0 for
+    /// per-runner KV buffers or legacy mode).
+    kv_slot_off: u32,
     pos: usize,
     state_buf: wgpu::Buffer,
     staging: wgpu::Buffer,
@@ -818,6 +1368,34 @@ fn push_batch_params<T: Pod>(arena: &mut Vec<u8>, stride: usize, params: &T) -> 
     arena.extend_from_slice(bytemuck::bytes_of(params));
     arena.resize(off + stride, 0);
     off as u32
+}
+
+fn push_md_item<T: Pod>(
+    arena: &mut Vec<u8>,
+    key: BatchBgKey,
+    kind: MdKind,
+    params: T,
+) -> MdPlanItem {
+    MdPlanItem {
+        key,
+        kind,
+        param_off: push_batch_params(arena, MD_PARAM_STRIDE, &params),
+        qkv_weights: None,
+    }
+}
+
+fn push_md_qkv_item<T: Pod>(
+    arena: &mut Vec<u8>,
+    kind: MdKind,
+    params: T,
+    qkv_weights: [usize; 3],
+) -> MdPlanItem {
+    MdPlanItem {
+        key: BatchBgKey::Dummy,
+        kind,
+        param_off: push_batch_params(arena, MD_PARAM_STRIDE, &params),
+        qkv_weights: Some(qkv_weights),
+    }
 }
 
 fn push_batch_item<T: Pod>(
@@ -1445,6 +2023,7 @@ impl GpuShared {
 
 impl GpuShared {
     /// Create the shared GPU context, upload all weights once, and compile pipelines.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         gguf: &GgufFile,
         cfg: ModelConfig,
@@ -1452,6 +2031,7 @@ impl GpuShared {
         weight_format: GpuWeightFormat,
         gpu_layers: usize,
         kv_type: KvCacheType,
+        slots: usize,
     ) -> Result<Self, String> {
         let weight_f16 = weight_format == GpuWeightFormat::F16;
         let weight_q8 = weight_format == GpuWeightFormat::Q8_0;
@@ -2089,7 +2669,7 @@ impl GpuShared {
                 max_buffer / (1024 * 1024)
             ));
         }
-        Ok(Self {
+        let mut shared = Self {
             device,
             queue,
             cfg,
@@ -2131,11 +2711,1167 @@ impl GpuShared {
             weight_format,
             first_layer,
             num_layers,
+            kv_words,
+            slot_count: slots.max(1),
+            md: None,
+            coord: None,
+        };
+        shared.try_enable_md();
+        Ok(shared)
+    }
+
+    /// Enable multi-slot batched decode when this is a full-GPU context with
+    /// more than one slot and a shared KV pool fits GPU buffer limits. Any
+    /// failure (or an oversized pool) simply leaves the engine on the legacy
+    /// per-runner KV path.
+    fn try_enable_md(&mut self) {
+        if self.first_layer != 0 || self.slot_count <= 1 || self.md.is_some() {
+            return;
+        }
+        let Some(total_words) = self.kv_words.checked_mul(self.slot_count) else {
+            return;
+        };
+        if total_words > u32::MAX as usize {
+            return;
+        }
+        let pool_bytes = (total_words as u64).saturating_mul(4);
+        let limits = self.device.limits();
+        if pool_bytes > limits.max_buffer_size
+            || pool_bytes > limits.max_storage_buffer_binding_size as u64
+        {
+            return;
+        }
+        if let Ok(md) = self.build_md_resources() {
+            self.coord = Some(CoordCore::new(self.slot_count));
+            self.md = Some(md);
+        }
+    }
+
+    /// Build the shared multi-slot decode resources (activation arena, KV
+    /// pool, metadata, uniform parameter arena, pipelines and bind groups).
+    fn build_md_resources(&self) -> Result<MdResources, String> {
+        let device = &self.device;
+        let cfg = &self.cfg;
+        let e = cfg.n_embd;
+        let q_dim = cfg.q_dim();
+        let kv_dim = cfg.kv_dim();
+        let v_dim = cfg.n_head_kv * cfg.value_len;
+        let o_dim = cfg.o_dim();
+        let ff = cfg.n_ff;
+        let vocab = cfg.n_vocab;
+        let n_head = cfg.n_head;
+        let n_head_kv = cfg.n_head_kv;
+        let capacity = self.capacity;
+        let limits = device.limits();
+        let max_buffer = limits.max_buffer_size;
+        let max_binding = limits.max_storage_buffer_binding_size as u64;
+        if self.first_layer != 0 {
+            return Err("multi-slot decode requires all layers on the GPU".to_string());
+        }
+
+        let total_words = self
+            .kv_words
+            .checked_mul(self.slot_count)
+            .ok_or_else(|| "shared KV pool size overflow".to_string())?;
+        if total_words > u32::MAX as usize {
+            return Err("shared KV pool exceeds 32-bit shader addressing".to_string());
+        }
+        let kv_pool_bytes = (total_words as u64)
+            .checked_mul(4)
+            .ok_or_else(|| "shared KV pool byte size overflow".to_string())?;
+        if kv_pool_bytes > max_buffer || kv_pool_bytes > max_binding {
+            return Err(format!(
+                "shared KV pool needs {} MiB, above GPU buffer limits",
+                kv_pool_bytes / (1024 * 1024)
+            ));
+        }
+
+        // Bind group layout for the multi-row special shaders: act, aux,
+        // params (dynamic uniform), kv pool, row metadata.
+        let md_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("loki-md-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: NonZeroU64::new(MD_PARAM_STRIDE as u64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let md_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("loki-md-layout"),
+            bind_group_layouts: &[&md_bgl],
+            push_constant_ranges: &[],
+        });
+        // Bind group layout for the fused multi-row Q/K/V batch shader:
+        // act, aux, params (dynamic uniform), state, Q/K/V weight buffers.
+        let md_qkv_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("loki-md-qkv-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: NonZeroU64::new(MD_PARAM_STRIDE as u64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let md_qkv_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("loki-md-qkv-layout"),
+            bind_group_layouts: &[&md_qkv_bgl],
+            push_constant_ranges: &[],
+        });
+        let pipelines = MdPipelines {
+            rope_kv: make_pipeline(
+                device,
+                &md_layout,
+                "loki-md-rope-kv",
+                match self.kv_type {
+                    KvCacheType::F16 => include_str!("shaders/md_rope_kv.wgsl"),
+                    KvCacheType::Int8 => include_str!("shaders/md_rope_kv_i8.wgsl"),
+                },
+            ),
+            attn: make_pipeline(
+                device,
+                &md_layout,
+                "loki-md-attn",
+                match self.kv_type {
+                    KvCacheType::F16 => include_str!("shaders/md_attn.wgsl"),
+                    KvCacheType::Int8 => include_str!("shaders/md_attn_i8.wgsl"),
+                },
+            ),
+            qk_norm: make_pipeline(
+                device,
+                &md_layout,
+                "loki-md-qk-norm",
+                include_str!("shaders/md_qk_norm.wgsl"),
+            ),
+            qkv: make_pipeline(
+                device,
+                &md_qkv_layout,
+                "loki-md-qkv",
+                match self.weight_format {
+                    GpuWeightFormat::F16 => include_str!("shaders/md_qkv_batch_f16.wgsl"),
+                    GpuWeightFormat::F32 => include_str!("shaders/md_qkv_batch_f32.wgsl"),
+                    GpuWeightFormat::Q8_0 => include_str!("shaders/md_qkv_batch_q8.wgsl"),
+                },
+            ),
+            // 256-thread multi-row gate+up+SwiGLU matching solo accumulation
+            // order (the 128-thread prefill tile kernel is not bit-identical
+            // to solo decode, which int8 KV quantization can amplify).
+            gate_up: make_pipeline(
+                device,
+                &self._batch_layout,
+                "loki-md-gate-up",
+                match self.weight_format {
+                    GpuWeightFormat::F16 => include_str!("shaders/md_gate_up_f16.wgsl"),
+                    GpuWeightFormat::F32 => include_str!("shaders/md_gate_up_f32.wgsl"),
+                    GpuWeightFormat::Q8_0 => include_str!("shaders/md_gate_up_q8.wgsl"),
+                },
+            ),
+        };
+
+        // Row-major activation arena: `[MD_MAX_ROWS, dim]` per region.
+        let mut total_floats: usize = 0;
+        let mut alloc = |n: usize| -> Result<u32, String> {
+            let off = total_floats;
+            total_floats = total_floats
+                .checked_add(n)
+                .ok_or_else(|| "multi-slot scratch size overflow".to_string())?;
+            if total_floats > u32::MAX as usize {
+                return Err("multi-slot scratch exceeds 2^32 floats".to_string());
+            }
+            Ok(off as u32)
+        };
+        let mul = |a: usize, b: usize, what: &str| -> Result<usize, String> {
+            a.checked_mul(b)
+                .ok_or_else(|| format!("multi-slot scratch overflow ({what})"))
+        };
+        let scores_len = mul(mul(MD_MAX_ROWS, n_head, "scores")?, capacity, "scores")?;
+        let layout = MdLayout {
+            x: alloc(mul(MD_MAX_ROWS, e, "x")?)?,
+            norm: alloc(mul(MD_MAX_ROWS, e, "norm")?)?,
+            q: alloc(mul(MD_MAX_ROWS, q_dim, "q")?)?,
+            k: alloc(mul(MD_MAX_ROWS, kv_dim, "k")?)?,
+            v: alloc(mul(MD_MAX_ROWS, v_dim, "v")?)?,
+            attn: alloc(mul(MD_MAX_ROWS, o_dim, "attn")?)?,
+            attn_out: alloc(mul(MD_MAX_ROWS, e, "attn_out")?)?,
+            ffn_act: alloc(mul(MD_MAX_ROWS, ff, "ffn_act")?)?,
+            ffn_out: alloc(mul(MD_MAX_ROWS, e, "ffn_out")?)?,
+            scores: alloc(scores_len)?,
+            logits: alloc(mul(MD_MAX_ROWS, vocab, "logits")?)?,
+        };
+        let act_bytes = (total_floats as u64)
+            .checked_mul(4)
+            .ok_or_else(|| "multi-slot scratch byte size overflow".to_string())?;
+        if act_bytes > max_buffer || act_bytes > max_binding {
+            return Err(format!(
+                "multi-slot activation arena needs {} MiB, above GPU limits",
+                act_bytes / (1024 * 1024)
+            ));
+        }
+        let act = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("loki-md-act"),
+            size: act_bytes,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let kv = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("loki-md-kv-pool"),
+            size: kv_pool_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let meta = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("loki-md-meta"),
+            size: (MD_META_WORDS * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let state = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("loki-md-state"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let staging_size = (MD_MAX_ROWS as u64)
+            .checked_mul(vocab as u64)
+            .and_then(|x| x.checked_mul(4))
+            .ok_or_else(|| "multi-slot staging size overflow".to_string())?;
+        if staging_size > max_buffer {
+            return Err("multi-slot logits staging exceeds GPU limit".to_string());
+        }
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("loki-md-staging"),
+            size: staging_size,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let align = limits.min_uniform_buffer_offset_alignment as usize;
+        debug_assert!(MD_PARAM_STRIDE >= align.max(64));
+        let mut arena: Vec<u8> = Vec::new();
+
+        let embed_gx = match self.weight_format {
+            GpuWeightFormat::F16 => div_ceil(e / 2, WG),
+            GpuWeightFormat::Q8_0 => div_ceil(e / 4, WG),
+            GpuWeightFormat::F32 => div_ceil(e, WG),
+        };
+        let embed_item = push_md_item(
+            &mut arena,
+            BatchBgKey::Embed,
+            MdKind::Embed { gx: embed_gx },
+            EmbedParams {
+                n_embd: e as u32,
+                out_off: layout.x,
+                _p0: 0,
+                _p1: 0,
+                _p2: 0,
+                _p3: 0,
+                _p4: 0,
+                _p5: 0,
+            },
+        );
+        let pre_item = push_md_item(
+            &mut arena,
+            BatchBgKey::Dummy,
+            MdKind::RmsNorm { gx_per_token: 1 },
+            NormParams {
+                n: e as u32,
+                in_off: layout.x,
+                out_off: layout.norm,
+                weight_off: self.layer_aux[0].attn_norm,
+                eps: cfg.rms_eps,
+                _p0: 0,
+                _p1: 0,
+                _p2: 0,
+            },
+        );
+
+        let mut layer_ops: Vec<Vec<MdPlanItem>> = Vec::with_capacity(self.num_layers);
+        for idx in 0..self.num_layers {
+            let l = idx; // first_layer == 0
+            let lp = |s: &str| format!("blk.{l}.{s}");
+            let la = &self.layer_aux[idx];
+            let mut items: Vec<MdPlanItem> = Vec::with_capacity(16);
+            macro_rules! md_matvec {
+                ($name:expr, $rows:expr, $cols:expr, $in_off:expr, $out_off:expr, $bias:expr) => {{
+                    let rows: usize = $rows;
+                    let cols: usize = $cols;
+                    let key = lp($name);
+                    let wi = *self
+                        .weight_index
+                        .get(&key)
+                        .ok_or_else(|| format!("missing GPU weight '{key}'"))?;
+                    let (gx, gy) = row_grid(rows);
+                    items.push(push_md_item(
+                        &mut arena,
+                        BatchBgKey::Weight(wi),
+                        MdKind::Matvec { gx, gy },
+                        MatvecParams {
+                            rows: rows as u32,
+                            cols: cols as u32,
+                            in_off: $in_off,
+                            out_off: $out_off,
+                            bias_off: $bias,
+                            _p0: 0,
+                            _p1: 0,
+                            _p2: 0,
+                        },
+                    ));
+                }};
+            }
+
+            let wi_q = *self
+                .weight_index
+                .get(&lp("attn_q.weight"))
+                .ok_or_else(|| format!("missing GPU weight '{}'", lp("attn_q.weight")))?;
+            let wi_k = *self
+                .weight_index
+                .get(&lp("attn_k.weight"))
+                .ok_or_else(|| format!("missing GPU weight '{}'", lp("attn_k.weight")))?;
+            let wi_v = *self
+                .weight_index
+                .get(&lp("attn_v.weight"))
+                .ok_or_else(|| format!("missing GPU weight '{}'", lp("attn_v.weight")))?;
+            let (qkv_gx, qkv_gy) = row_grid(q_dim + kv_dim + v_dim);
+            items.push(push_md_qkv_item(
+                &mut arena,
+                MdKind::Qkv {
+                    gx: qkv_gx,
+                    gy: qkv_gy,
+                },
+                QkvParams {
+                    rows_q: q_dim as u32,
+                    rows_k: kv_dim as u32,
+                    rows_v: v_dim as u32,
+                    cols: e as u32,
+                    in_off: layout.norm,
+                    q_out: layout.q,
+                    k_out: layout.k,
+                    v_out: layout.v,
+                    q_bias: la.q_bias.unwrap_or(NO_BIAS),
+                    k_bias: la.k_bias.unwrap_or(NO_BIAS),
+                    v_bias: la.v_bias.unwrap_or(NO_BIAS),
+                    _p0: 0,
+                },
+                [wi_q, wi_k, wi_v],
+            ));
+            match (la.q_norm, la.k_norm) {
+                (Some(q_weight_off), Some(k_weight_off)) => {
+                    items.push(push_md_item(
+                        &mut arena,
+                        BatchBgKey::Dummy,
+                        MdKind::QkNorm {
+                            gx_heads: (n_head + n_head_kv) as u32,
+                        },
+                        MdQkNormParams {
+                            n: cfg.key_len as u32,
+                            q_off: layout.q,
+                            k_off: layout.k,
+                            q_stride: q_dim as u32,
+                            k_stride: kv_dim as u32,
+                            q_weight_off,
+                            k_weight_off,
+                            q_heads: n_head as u32,
+                            k_heads: n_head_kv as u32,
+                            eps: cfg.rms_eps,
+                            _p0: 0,
+                            _p1: 0,
+                        },
+                    ));
+                }
+                (q_norm, k_norm) => {
+                    if let Some(weight_off) = q_norm {
+                        items.push(push_md_item(
+                            &mut arena,
+                            BatchBgKey::Dummy,
+                            MdKind::RmsNorm {
+                                gx_per_token: n_head as u32,
+                            },
+                            NormParams {
+                                n: cfg.key_len as u32,
+                                in_off: layout.q,
+                                out_off: layout.q,
+                                weight_off,
+                                eps: cfg.rms_eps,
+                                _p0: 0,
+                                _p1: 0,
+                                _p2: 0,
+                            },
+                        ));
+                    }
+                    if let Some(weight_off) = k_norm {
+                        items.push(push_md_item(
+                            &mut arena,
+                            BatchBgKey::Dummy,
+                            MdKind::RmsNorm {
+                                gx_per_token: n_head_kv as u32,
+                            },
+                            NormParams {
+                                n: cfg.key_len as u32,
+                                in_off: layout.k,
+                                out_off: layout.k,
+                                weight_off,
+                                eps: cfg.rms_eps,
+                                _p0: 0,
+                                _p1: 0,
+                                _p2: 0,
+                            },
+                        ));
+                    }
+                }
+            }
+            let k_base_layer = self.k_data_base(idx);
+            let v_base_layer = self.v_data_base(idx);
+            match self.kv_type {
+                KvCacheType::F16 => {
+                    items.push(push_md_item(
+                        &mut arena,
+                        BatchBgKey::Dummy,
+                        MdKind::RopeKv {
+                            gx_heads: (n_head + n_head_kv) as u32,
+                        },
+                        MdRopeKvParams {
+                            q_off: layout.q,
+                            k_off: layout.k,
+                            v_in: layout.v,
+                            n_head: n_head as u32,
+                            n_head_kv: n_head_kv as u32,
+                            head_dim: cfg.key_len as u32,
+                            value_len: cfg.value_len as u32,
+                            rope_dim: cfg.rope_dim as u32,
+                            freq_off: self.rope_freq_off,
+                            attn_factor: self.rope_attn_factor,
+                            q_stride: q_dim as u32,
+                            k_stride: kv_dim as u32,
+                            v_stride: v_dim as u32,
+                            k_base_layer,
+                            v_base_layer,
+                            k_pairs: (kv_dim / 2) as u32,
+                            v_pairs: (v_dim / 2) as u32,
+                            _p0: 0,
+                            _p1: 0,
+                            _p2: 0,
+                        },
+                    ));
+                    items.push(push_md_item(
+                        &mut arena,
+                        BatchBgKey::Dummy,
+                        MdKind::Attn {
+                            gx_heads: n_head as u32,
+                        },
+                        MdAttnParams {
+                            q_off: layout.q,
+                            scores_off: layout.scores,
+                            out_off: layout.attn,
+                            key_dim: cfg.key_len as u32,
+                            value_dim: cfg.value_len as u32,
+                            group_size: cfg.gqa_group() as u32,
+                            k_base_layer,
+                            k_dim: (kv_dim / 2) as u32,
+                            v_base_layer,
+                            v_dim: (v_dim / 2) as u32,
+                            score_stride: capacity as u32,
+                            scale: 1.0 / (cfg.key_len as f32).sqrt(),
+                            q_stride: q_dim as u32,
+                            out_stride: o_dim as u32,
+                            scores_row_stride: (n_head * capacity) as u32,
+                            _p0: 0,
+                            _p1: 0,
+                            _p2: 0,
+                            _p3: 0,
+                            _p4: 0,
+                        },
+                    ));
+                }
+                KvCacheType::Int8 => {
+                    items.push(push_md_item(
+                        &mut arena,
+                        BatchBgKey::Dummy,
+                        MdKind::RopeKv {
+                            gx_heads: (n_head + n_head_kv) as u32,
+                        },
+                        MdRopeKvI8Params {
+                            q_off: layout.q,
+                            k_off: layout.k,
+                            v_in: layout.v,
+                            n_head: n_head as u32,
+                            n_head_kv: n_head_kv as u32,
+                            head_dim: cfg.key_len as u32,
+                            value_len: cfg.value_len as u32,
+                            rope_dim: cfg.rope_dim as u32,
+                            freq_off: self.rope_freq_off,
+                            attn_factor: self.rope_attn_factor,
+                            q_stride: q_dim as u32,
+                            k_stride: kv_dim as u32,
+                            v_stride: v_dim as u32,
+                            k_base_layer,
+                            v_base_layer,
+                            k_scale_layer_base: self.k_scale_base(idx),
+                            v_scale_layer_base: self.v_scale_base(idx),
+                            k_words: (kv_dim / 4) as u32,
+                            v_words: (v_dim / 4) as u32,
+                            capacity: capacity as u32,
+                            _p0: 0,
+                            _p1: 0,
+                            _p2: 0,
+                            _p3: 0,
+                        },
+                    ));
+                    items.push(push_md_item(
+                        &mut arena,
+                        BatchBgKey::Dummy,
+                        MdKind::Attn {
+                            gx_heads: n_head as u32,
+                        },
+                        MdAttnI8Params {
+                            q_off: layout.q,
+                            scores_off: layout.scores,
+                            out_off: layout.attn,
+                            key_dim: cfg.key_len as u32,
+                            value_dim: cfg.value_len as u32,
+                            group_size: cfg.gqa_group() as u32,
+                            k_base_layer,
+                            k_dim: (kv_dim / 4) as u32,
+                            v_base_layer,
+                            v_dim: (v_dim / 4) as u32,
+                            score_stride: capacity as u32,
+                            scale: 1.0 / (cfg.key_len as f32).sqrt(),
+                            k_scale_layer_base: self.k_scale_base(idx),
+                            v_scale_layer_base: self.v_scale_base(idx),
+                            q_stride: q_dim as u32,
+                            out_stride: o_dim as u32,
+                            scores_row_stride: (n_head * capacity) as u32,
+                            _p0: 0,
+                            _p1: 0,
+                            _p2: 0,
+                        },
+                    ));
+                }
+            }
+            md_matvec!(
+                "attn_output.weight",
+                e,
+                o_dim,
+                layout.attn,
+                layout.attn_out,
+                la.o_bias.unwrap_or(NO_BIAS)
+            );
+            items.push(push_md_item(
+                &mut arena,
+                BatchBgKey::Dummy,
+                MdKind::ResNorm,
+                ResNormParams {
+                    n: e as u32,
+                    x_off: layout.x,
+                    delta_off: layout.attn_out,
+                    norm_off: layout.norm,
+                    weight_off: la.ffn_norm,
+                    eps: cfg.rms_eps,
+                    _p0: 0,
+                    _p1: 0,
+                },
+            ));
+            let gate_i = *self
+                .weight_index
+                .get(&lp("ffn_gate.weight"))
+                .ok_or_else(|| format!("missing GPU weight '{}'", lp("ffn_gate.weight")))?;
+            let up_i = *self
+                .weight_index
+                .get(&lp("ffn_up.weight"))
+                .ok_or_else(|| format!("missing GPU weight '{}'", lp("ffn_up.weight")))?;
+            items.push(push_md_item(
+                &mut arena,
+                BatchBgKey::GateUp(gate_i, up_i),
+                MdKind::GateUp {
+                    gx: (ff as u32).min(65535),
+                    gy: div_ceil(ff, 65535),
+                },
+                GateUpParams {
+                    rows: ff as u32,
+                    cols: e as u32,
+                    in_off: layout.norm,
+                    out_off: layout.ffn_act,
+                    _p0: 0,
+                    _p1: 0,
+                    _p2: 0,
+                    _p3: 0,
+                },
+            ));
+            md_matvec!(
+                "ffn_down.weight",
+                e,
+                ff,
+                layout.ffn_act,
+                layout.ffn_out,
+                NO_BIAS
+            );
+            let next_norm = if idx + 1 < self.num_layers {
+                self.layer_aux[idx + 1].attn_norm
+            } else {
+                self.output_norm
+            };
+            items.push(push_md_item(
+                &mut arena,
+                BatchBgKey::Dummy,
+                MdKind::ResNorm,
+                ResNormParams {
+                    n: e as u32,
+                    x_off: layout.x,
+                    delta_off: layout.ffn_out,
+                    norm_off: layout.norm,
+                    weight_off: next_norm,
+                    eps: cfg.rms_eps,
+                    _p0: 0,
+                    _p1: 0,
+                },
+            ));
+            layer_ops.push(items);
+        }
+        let (head_gx, head_gy) = row_grid(vocab);
+        let head_item = push_md_item(
+            &mut arena,
+            BatchBgKey::Weight(self.output_idx),
+            MdKind::Matvec {
+                gx: head_gx,
+                gy: head_gy,
+            },
+            MatvecParams {
+                rows: vocab as u32,
+                cols: e as u32,
+                in_off: layout.norm,
+                out_off: layout.logits,
+                bias_off: NO_BIAS,
+                _p0: 0,
+                _p1: 0,
+                _p2: 0,
+            },
+        );
+        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("loki-md-params"),
+            contents: &arena,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let special_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("loki-md-special"),
+            layout: &md_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: act.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.aux.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &params,
+                        offset: 0,
+                        size: NonZeroU64::new(MD_PARAM_STRIDE as u64),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: kv.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: meta.as_entire_binding(),
+                },
+            ],
+        });
+
+        let mut bg_map: HashMap<BatchBgKey, usize> = HashMap::new();
+        let mut bind_groups: Vec<wgpu::BindGroup> = Vec::new();
+        let make_bg = |key: BatchBgKey| -> wgpu::BindGroup {
+            let (w1, w2): (&wgpu::Buffer, &wgpu::Buffer) = match key {
+                BatchBgKey::Dummy => (&self.dummy_weight, &self.dummy_weight),
+                BatchBgKey::Embed => (&self.weights[self.embed_idx], &meta),
+                BatchBgKey::Weight(i) => (&self.weights[i], &self.dummy_weight),
+                BatchBgKey::GateUp(i, j) => (&self.weights[i], &self.weights[j]),
+                BatchBgKey::Copy => (&self.dummy_weight, &self.dummy_weight),
+            };
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("loki-md-op"),
+                layout: &self._batch_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: act.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.aux.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &params,
+                            offset: 0,
+                            size: NonZeroU64::new(MD_PARAM_STRIDE as u64),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: state.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: w1.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: kv.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: w2.as_entire_binding(),
+                    },
+                ],
+            })
+        };
+        let mut qkv_specs: Vec<[usize; 3]> = Vec::new();
+        let mut to_ops = |items: Vec<MdPlanItem>| -> Vec<MdOp> {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let bg = if let Some(weights) = item.qkv_weights {
+                    let idx = qkv_specs.len();
+                    qkv_specs.push(weights);
+                    idx
+                } else if item.kind.is_special() {
+                    0
+                } else {
+                    match bg_map.get(&item.key) {
+                        Some(&idx) => idx,
+                        None => {
+                            let idx = bind_groups.len();
+                            bind_groups.push(make_bg(item.key));
+                            bg_map.insert(item.key, idx);
+                            idx
+                        }
+                    }
+                };
+                out.push(MdOp {
+                    kind: item.kind,
+                    bg,
+                    param_off: item.param_off,
+                });
+            }
+            out
+        };
+        let op_embed = to_ops(vec![embed_item]).pop();
+        let ops_pre = to_ops(vec![pre_item]);
+        let mut layers = Vec::with_capacity(layer_ops.len());
+        for items in layer_ops {
+            layers.push(to_ops(items));
+        }
+        let ops_head = to_ops(vec![head_item]);
+        let qkv_bgs: Vec<wgpu::BindGroup> = qkv_specs
+            .iter()
+            .map(|&[wi_q, wi_k, wi_v]| {
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("loki-md-qkv"),
+                    layout: &md_qkv_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: act.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: self.aux.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &params,
+                                offset: 0,
+                                size: NonZeroU64::new(MD_PARAM_STRIDE as u64),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: state.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: self.weights[wi_q].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: self.weights[wi_k].as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: self.weights[wi_v].as_entire_binding(),
+                        },
+                    ],
+                })
+            })
+            .collect();
+        Ok(MdResources {
+            act,
+            kv,
+            meta,
+            state,
+            staging,
+            _params: params,
+            pipelines,
+            special_bg,
+            bind_groups,
+            qkv_bgs,
+            op_embed,
+            ops_pre,
+            layers,
+            ops_head,
+            logits_off: layout.logits,
         })
     }
 
+    /// Encode one multi-slot decode dispatch into a shared compute pass.
+    /// wgpu inserts the required storage barriers between dispatches within
+    /// the pass (`flush_states` before every dispatch), so opening a single
+    /// pass for the whole step keeps ordering identical while avoiding
+    /// per-pass encode overhead.
+    fn encode_md_op<'a>(
+        pass: &mut wgpu::ComputePass<'a>,
+        batch_pipes: &'a BatchPipelines,
+        md: &'a MdResources,
+        op: &MdOp,
+        rows: usize,
+    ) {
+        let special = op.kind.is_special();
+        let (pipeline, gx, gy, gz) = match op.kind {
+            MdKind::Embed { gx } => (&batch_pipes.embed, gx, rows as u32, 1),
+            MdKind::Matvec { gx, gy } => (&batch_pipes.matvec, gx, gy, div_ceil(rows, BATCH_TILE)),
+            MdKind::Qkv { gx, gy } => (&md.pipelines.qkv, gx, gy, div_ceil(rows, BATCH_TILE)),
+            MdKind::GateUp { gx, gy } => {
+                (&md.pipelines.gate_up, gx, gy, div_ceil(rows, BATCH_TILE))
+            }
+            MdKind::RmsNorm { gx_per_token } => (
+                &batch_pipes.rmsnorm,
+                (rows as u32).saturating_mul(gx_per_token),
+                1,
+                1,
+            ),
+            MdKind::ResNorm => (&batch_pipes.resnorm, rows as u32, 1, 1),
+            MdKind::RopeKv { gx_heads } => (&md.pipelines.rope_kv, gx_heads, rows as u32, 1),
+            MdKind::Attn { gx_heads } => (&md.pipelines.attn, gx_heads, rows as u32, 1),
+            MdKind::QkNorm { gx_heads } => (&md.pipelines.qk_norm, gx_heads, rows as u32, 1),
+        };
+        pass.set_pipeline(pipeline);
+        let bg = match op.kind {
+            MdKind::Qkv { .. } => &md.qkv_bgs[op.bg],
+            _ if special => &md.special_bg,
+            _ => &md.bind_groups[op.bg],
+        };
+        pass.set_bind_group(0, bg, &[op.param_off]);
+        pass.dispatch_workgroups(gx.max(1), gy.max(1), gz.max(1));
+    }
+
+    /// Read `rows` logits rows from the multi-slot staging buffer, applying
+    /// logit scale / softcap to each row.
+    fn read_md_logits(&self, md: &MdResources, rows: usize) -> Result<Vec<f32>, String> {
+        let n_vocab = self.cfg.n_vocab;
+        let floats = rows
+            .checked_mul(n_vocab)
+            .ok_or_else(|| "multi-slot logits overflow".to_string())?;
+        let bytes = (floats * 4) as u64;
+        if bytes > (MD_MAX_ROWS * n_vocab * 4) as u64 {
+            return Err("multi-slot logits readback exceeds staging".to_string());
+        }
+        let (tx, rx) = mpsc::channel();
+        md.staging
+            .slice(..bytes)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+        let _ = self.device.poll(wgpu::Maintain::Wait);
+        let res = rx
+            .recv()
+            .map_err(|_| "GPU logits map callback dropped".to_string())?;
+        res.map_err(|e| format!("GPU logits map failed: {e}"))?;
+        let mut out: Vec<f32> = vec![0.0; floats];
+        {
+            let slice = md.staging.slice(..bytes);
+            let data = slice.get_mapped_range();
+            let vals: &[f32] = bytemuck::cast_slice(&data[..bytes as usize]);
+            out.copy_from_slice(vals);
+        }
+        md.staging.unmap();
+        if let Some(s) = self.cfg.logit_scale {
+            for l in out.iter_mut() {
+                *l *= s;
+            }
+        }
+        if let Some(cap) = self.cfg.final_logit_softcap {
+            for l in out.iter_mut() {
+                *l = cap * (*l / cap).tanh();
+            }
+        }
+        Ok(out)
+    }
+
+    /// Execute one multi-slot batched decode step for `reqs` (2..=MD_MAX_ROWS
+    /// independent slots). Returns per-row logits (empty for rows that did not
+    /// request logits).
+    fn execute_multi_batch(
+        &self,
+        reqs: &[(usize, PendingReq)],
+    ) -> Result<Vec<Result<Vec<f32>, String>>, String> {
+        let md = self
+            .md
+            .as_ref()
+            .ok_or_else(|| "multi-slot decode state missing".to_string())?;
+        let rows = reqs.len();
+        if rows == 0 || rows > MD_MAX_ROWS {
+            return Err(format!("invalid multi-slot batch size {rows}"));
+        }
+        let mut meta = [0u32; MD_META_WORDS];
+        for (i, (slot, req)) in reqs.iter().enumerate() {
+            if *slot >= self.slot_count {
+                return Err(format!("slot {slot} out of range"));
+            }
+            if req.pos >= self.capacity {
+                return Err(format!(
+                    "position {} exceeds KV capacity {}",
+                    req.pos, self.capacity
+                ));
+            }
+            if req.token as usize >= self.cfg.n_vocab {
+                return Err(format!("invalid token id {}", req.token));
+            }
+            meta[i] = req.token;
+            meta[MD_MAX_ROWS + i] = req.pos as u32;
+            let off = (*slot as u32)
+                .checked_mul(self.kv_words as u32)
+                .ok_or_else(|| "slot KV offset overflow".to_string())?;
+            meta[2 * MD_MAX_ROWS + i] = off;
+        }
+        self.queue
+            .write_buffer(&md.meta, 0, bytemuck::cast_slice(&meta));
+        let state = BatchState {
+            start_pos: 0,
+            tokens: rows as u32,
+            kv_off: 0,
+            _p1: 0,
+        };
+        self.queue
+            .write_buffer(&md.state, 0, bytemuck::bytes_of(&state));
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("loki-md-decode"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("loki-md-decode-pass"),
+                timestamp_writes: None,
+            });
+            if let Some(op) = &md.op_embed {
+                Self::encode_md_op(&mut pass, &self.batch_pipelines, md, op, rows);
+            }
+            for op in &md.ops_pre {
+                Self::encode_md_op(&mut pass, &self.batch_pipelines, md, op, rows);
+            }
+            for layer in &md.layers {
+                for op in layer {
+                    Self::encode_md_op(&mut pass, &self.batch_pipelines, md, op, rows);
+                }
+            }
+            for op in &md.ops_head {
+                Self::encode_md_op(&mut pass, &self.batch_pipelines, md, op, rows);
+            }
+        }
+        let n_vocab = self.cfg.n_vocab;
+        encoder.copy_buffer_to_buffer(
+            &md.act,
+            md.logits_off as u64 * 4,
+            &md.staging,
+            0,
+            (rows * n_vocab * 4) as u64,
+        );
+        self.queue.submit(Some(encoder.finish()));
+        let all = self.read_md_logits(md, rows)?;
+        let mut out = Vec::with_capacity(rows);
+        for (i, (_, req)) in reqs.iter().enumerate() {
+            if req.need_logits {
+                out.push(Ok(all[i * n_vocab..(i + 1) * n_vocab].to_vec()));
+            } else {
+                out.push(Ok(Vec::new()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Decode step for a full-GPU runner when peer slots are recently active:
+    /// coalesce queued slots into one multi-row step, falling back to the
+    /// runner's own solo fused path when it is the only queued request.
+    fn coordinated_forward(
+        self: &Arc<Self>,
+        runner: &mut GpuRunner,
+        token: u32,
+        pos: usize,
+        need_logits: bool,
+    ) -> Result<(), EngineError> {
+        let Some(coord) = self.coord.as_ref() else {
+            return runner.forward_solo(token, pos, need_logits);
+        };
+        let slot = runner.slot;
+        if slot >= self.slot_count {
+            return runner.forward_solo(token, pos, need_logits);
+        }
+        let req = PendingReq {
+            token,
+            pos,
+            need_logits,
+            seq: coord.next_seq(),
+        };
+        let res: Result<Vec<f32>, String> = {
+            let solo = || -> Result<Vec<f32>, String> {
+                runner
+                    .forward_solo(token, pos, need_logits)
+                    .map_err(|e| e.to_string())?;
+                if need_logits {
+                    Ok(runner.logits_cpu.clone())
+                } else {
+                    Ok(Vec::new())
+                }
+            };
+            let multi =
+                |reqs: &[(usize, PendingReq)]| -> Result<Vec<Result<Vec<f32>, String>>, String> {
+                    self.execute_multi_batch(reqs)
+                };
+            coord.coordinate(slot, req, solo, multi)
+        };
+        match res {
+            Ok(logits) => {
+                if need_logits {
+                    runner.logits_cpu = logits;
+                }
+                runner.pos = pos + 1;
+                Ok(())
+            }
+            Err(msg) => Err(EngineError::Inference(msg)),
+        }
+    }
+
     /// Allocate a per-sequence KV cache and scratch buffers and build its bind groups.
-    fn create_runner(self: &Arc<Self>) -> Result<GpuRunner, String> {
+    fn create_runner(self: &Arc<Self>, slot: usize) -> Result<GpuRunner, String> {
         let device = &self.device;
         let cfg = &self.cfg;
         let capacity = self.capacity;
@@ -2172,12 +3908,26 @@ impl GpuShared {
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let kv = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("loki-kv"),
-            size: self.kv_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        // Full-GPU runners with multi-slot batching share the KV pool in
+        // `GpuShared::md`; hybrid / legacy runners keep a per-runner buffer.
+        let (kv_own, kv_slot_off) = if self.md.is_some() {
+            let off = (slot as u32)
+                .checked_mul(self.kv_words as u32)
+                .ok_or_else(|| "slot KV offset overflow".to_string())?;
+            (None, off)
+        } else {
+            let kv = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("loki-kv"),
+                size: self.kv_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            (Some(kv), 0u32)
+        };
+        let kv_ref: &wgpu::Buffer = match &kv_own {
+            Some(buf) => buf,
+            None => &self.md.as_ref().unwrap().kv,
+        };
         let state_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("loki-state"),
             size: 16,
@@ -2197,7 +3947,7 @@ impl GpuShared {
             act: &act,
             aux,
             state: &state_buf,
-            kv: &kv,
+            kv: kv_ref,
             dummy: dummy_weight,
             params: Vec::new(),
         };
@@ -2360,8 +4110,8 @@ impl GpuShared {
                     }
                 }
             }
-            let k_base = self.k_data_base(idx);
-            let v_base = self.v_data_base(idx);
+            let k_base = self.k_data_base(idx) + kv_slot_off;
+            let v_base = self.v_data_base(idx) + kv_slot_off;
             // Fused RoPE + KV-cache store: one workgroup per head.
             if int8_kv {
                 steps.push(builder.push(
@@ -2381,8 +4131,8 @@ impl GpuShared {
                         v_in: act_layout.v,
                         k_base,
                         v_base,
-                        k_scale_base: self.k_scale_base(idx),
-                        v_scale_base: self.v_scale_base(idx),
+                        k_scale_base: self.k_scale_base(idx) + kv_slot_off,
+                        v_scale_base: self.v_scale_base(idx) + kv_slot_off,
                         k_words: kv_dim_u / 4,
                         v_words: v_dim_u / 4,
                         capacity: capacity as u32,
@@ -2408,8 +4158,8 @@ impl GpuShared {
                         v_dim: v_dim_u / 4,
                         score_stride: scores_stride,
                         scale: attn_scale,
-                        k_scale_base: self.k_scale_base(idx),
-                        v_scale_base: self.v_scale_base(idx),
+                        k_scale_base: self.k_scale_base(idx) + kv_slot_off,
+                        v_scale_base: self.v_scale_base(idx) + kv_slot_off,
                         _p0: 0,
                         _p1: 0,
                     },
@@ -2560,7 +4310,7 @@ impl GpuShared {
         ));
         let params_keepalive = builder.params;
         let batch = if first_layer == 0 {
-            Some(self.create_batch_runner(&kv, &act)?)
+            Some(self.create_batch_runner(kv_ref, &act)?)
         } else {
             None
         };
@@ -2568,7 +4318,9 @@ impl GpuShared {
         Ok(GpuRunner {
             shared: Arc::clone(self),
             act,
-            _kv: kv,
+            _kv_own: kv_own,
+            slot,
+            kv_slot_off,
             pos: 0,
             state_buf,
             staging,
@@ -2794,7 +4546,7 @@ impl GpuRunner {
             let state = BatchState {
                 start_pos: start_pos as u32,
                 tokens: b as u32,
-                _p0: 0,
+                kv_off: self.kv_slot_off,
                 _p1: 0,
             };
             shared
@@ -2892,7 +4644,40 @@ impl GpuRunner {
             .write_buffer(&self.state_buf, 0, bytemuck::bytes_of(&state));
     }
 
+    /// Decode one token for a full-GPU runner. A lone active slot runs its
+    /// existing solo fused path immediately (no coalescing delay); full-GPU
+    /// runners with recently active peers enter the multi-slot coordinator so
+    /// concurrently decoding slots share one batched weight-reuse step.
     fn forward(&mut self, token: u32, pos: usize, need_logits: bool) -> Result<(), EngineError> {
+        let cfg = &self.shared.cfg;
+        if token as usize >= cfg.n_vocab {
+            return Err(EngineError::InvalidToken(token));
+        }
+        self.validate_pos(pos)?;
+        if self.embed_step.is_none() {
+            return Err(EngineError::Inference(
+                "GPU runner has no embedding step; use forward_from_hidden".to_string(),
+            ));
+        }
+        let shared = Arc::clone(&self.shared);
+        if let Some(coord) = shared.coord.as_ref() {
+            if !coord.has_recent_peer(self.slot) {
+                let _guard = SoloGuard::new(coord, self.slot);
+                return self.forward_solo(token, pos, need_logits);
+            }
+            return shared.coordinated_forward(self, token, pos, need_logits);
+        }
+        self.forward_solo(token, pos, need_logits)
+    }
+
+    /// Existing single-runner fused decode step (own activation buffer, KV in
+    /// this runner's shared-pool slot or own buffer).
+    fn forward_solo(
+        &mut self,
+        token: u32,
+        pos: usize,
+        need_logits: bool,
+    ) -> Result<(), EngineError> {
         let cfg = &self.shared.cfg;
         if token as usize >= cfg.n_vocab {
             return Err(EngineError::InvalidToken(token));
@@ -2994,7 +4779,7 @@ impl GpuRunner {
             let state = BatchState {
                 start_pos: start_pos as u32,
                 tokens: b as u32,
-                _p0: 0,
+                kv_off: self.kv_slot_off,
                 _p1: 0,
             };
             self.shared
@@ -3181,6 +4966,7 @@ pub(crate) fn create_gpu_runners_partial(
             cfg.n_layer
         ));
     }
+    let count = slots.max(1);
     let shared = Arc::new(GpuShared::new(
         gguf,
         cfg.clone(),
@@ -3188,12 +4974,12 @@ pub(crate) fn create_gpu_runners_partial(
         weight_format,
         gpu_layers,
         kv_type,
+        count,
     )?);
     let label = shared.adapter_label.clone();
-    let count = slots.max(1);
     let mut runners = Vec::with_capacity(count);
-    for _ in 0..count {
-        runners.push(shared.create_runner()?);
+    for slot in 0..count {
+        runners.push(shared.create_runner(slot)?);
     }
     Ok((runners, label))
 }
@@ -3297,5 +5083,340 @@ mod tests {
                 assert!((scale - amax).abs() <= f32::EPSILON * amax.max(1.0));
             }
         }
+    }
+
+    fn creq(seq: u64) -> PendingReq {
+        PendingReq {
+            token: seq as u32,
+            pos: 0,
+            need_logits: true,
+            seq,
+        }
+    }
+
+    #[test]
+    fn coord_single_waiter_uses_solo_path() {
+        let core = CoordCore::<u64>::new(4);
+        let r = core.coordinate(
+            1,
+            creq(1),
+            || Ok(77),
+            |_| -> Result<Vec<Result<u64, String>>, String> { Err("batch must not run".into()) },
+        );
+        assert_eq!(r, Ok(77));
+        // Solo path stamped activity so peers can detect this slot.
+        assert!(core.has_recent_peer(0));
+    }
+
+    #[test]
+    fn coord_batches_concurrent_waiters() {
+        let n = 6usize;
+        let core = std::sync::Arc::new(CoordCore::<u64>::new(n));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(n + 1));
+        let batches = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<usize>>::new()));
+        let results = std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for slot in 0..n {
+                let core = std::sync::Arc::clone(&core);
+                let barrier = std::sync::Arc::clone(&barrier);
+                let batches = std::sync::Arc::clone(&batches);
+                handles.push(s.spawn(move || {
+                    barrier.wait();
+                    core.coordinate(
+                        slot,
+                        creq(slot as u64 + 1),
+                        || Err("solo path must not run for a full batch".to_string()),
+                        |reqs| {
+                            batches
+                                .lock()
+                                .unwrap()
+                                .push(reqs.iter().map(|(s, _)| *s).collect());
+                            // Tiny delay so other waiters observe the leader's completion.
+                            std::thread::sleep(Duration::from_millis(5));
+                            Ok(reqs
+                                .iter()
+                                .map(|(s, r)| Ok(*s as u64 * 100 + r.token as u64))
+                                .collect())
+                        },
+                    )
+                }));
+            }
+            // Mark every slot as a recently active peer just before release.
+            for slot in 0..n {
+                core.note_activity(slot);
+            }
+            barrier.wait();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        for (slot, res) in results.iter().enumerate() {
+            assert_eq!(res, &Ok(slot as u64 * 100 + slot as u64 + 1));
+        }
+        let recorded = batches.lock().unwrap().clone();
+        let total: usize = recorded.iter().map(|b| b.len()).sum();
+        assert_eq!(total, n, "every slot must be processed exactly once");
+        assert!(
+            recorded.iter().any(|b| b.len() >= 2),
+            "concurrent waiters should coalesce into a multi-slot batch"
+        );
+        for b in &recorded {
+            assert!(b.len() <= MD_MAX_ROWS);
+        }
+    }
+
+    #[test]
+    fn coord_handles_late_arrival_without_deadlock() {
+        let core = std::sync::Arc::new(CoordCore::<u64>::new(2));
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let batches = std::sync::Arc::new(std::sync::Mutex::new(0usize));
+        std::thread::scope(|s| {
+            let core_a = std::sync::Arc::clone(&core);
+            let ha = s.spawn(move || {
+                core_a.coordinate(
+                    0,
+                    creq(1),
+                    || {
+                        started_tx.send(()).unwrap();
+                        go_rx.recv().unwrap();
+                        Ok(10)
+                    },
+                    |_| -> Result<Vec<Result<u64, String>>, String> { Err("no batch".into()) },
+                )
+            });
+            started_rx.recv().unwrap();
+            // Slot 1 arrives while slot 0 is still running its solo step.
+            let core_b = std::sync::Arc::clone(&core);
+            let batches_b = std::sync::Arc::clone(&batches);
+            let hb = s.spawn(move || {
+                core_b.coordinate(
+                    1,
+                    creq(2),
+                    || Ok(20),
+                    |reqs| {
+                        *batches_b.lock().unwrap() += 1;
+                        Ok(reqs.iter().map(|(s, _)| Ok(*s as u64 + 100)).collect())
+                    },
+                )
+            });
+            // Give slot 1 time to queue behind the active leader, then finish slot 0.
+            std::thread::sleep(Duration::from_millis(20));
+            go_tx.send(()).unwrap();
+            assert_eq!(ha.join().unwrap(), Ok(10));
+            let rb = hb.join().unwrap();
+            assert!(
+                rb == Ok(20) || rb == Ok(101),
+                "late waiter must finish via solo or next batch, got {rb:?}"
+            );
+        });
+        let _ = batches;
+        // Coordinator remains usable afterwards.
+        let r = core.coordinate(
+            0,
+            creq(3),
+            || Ok(30),
+            |_| -> Result<Vec<Result<u64, String>>, String> { Err("unexpected".into()) },
+        );
+        assert_eq!(r, Ok(30));
+    }
+
+    #[test]
+    fn coord_errors_and_panics_do_not_wedge() {
+        // Multi-batch error propagates to every row and releases the leader.
+        let core = std::sync::Arc::new(CoordCore::<u64>::new(2));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let results = std::thread::scope(|s| {
+            let mut hs = Vec::new();
+            for slot in 0..2usize {
+                let core = std::sync::Arc::clone(&core);
+                let barrier = std::sync::Arc::clone(&barrier);
+                hs.push(s.spawn(move || {
+                    barrier.wait();
+                    core.coordinate(
+                        slot,
+                        creq(slot as u64),
+                        || -> Result<u64, String> { Err("solo unused".into()) },
+                        |_| Err("boom".to_string()),
+                    )
+                }));
+            }
+            core.note_activity(0);
+            core.note_activity(1);
+            barrier.wait();
+            hs.into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        for r in results {
+            assert!(r.is_err());
+        }
+        let after = core.coordinate(
+            0,
+            creq(9),
+            || Ok(5),
+            |_| -> Result<Vec<Result<u64, String>>, String> { Err("unexpected".into()) },
+        );
+        assert_eq!(after, Ok(5));
+
+        // Panicking multi closure is caught, reported to all rows and releases leader.
+        let core = std::sync::Arc::new(CoordCore::<u64>::new(2));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let results = std::thread::scope(|s| {
+            let mut hs = Vec::new();
+            for slot in 0..2usize {
+                let core = std::sync::Arc::clone(&core);
+                let barrier = std::sync::Arc::clone(&barrier);
+                hs.push(s.spawn(move || {
+                    barrier.wait();
+                    core.coordinate(
+                        slot,
+                        creq(slot as u64),
+                        || -> Result<u64, String> { Err("solo unused".into()) },
+                        |_reqs| -> Result<Vec<Result<u64, String>>, String> {
+                            panic!("simulated batch panic")
+                        },
+                    )
+                }));
+            }
+            core.note_activity(0);
+            core.note_activity(1);
+            barrier.wait();
+            hs.into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        for r in results {
+            let err = r.unwrap_err();
+            assert!(err.contains("panicked"), "unexpected error: {err}");
+        }
+        let after = core.coordinate(
+            1,
+            creq(9),
+            || Ok(6),
+            |_| -> Result<Vec<Result<u64, String>>, String> { Err("unexpected".into()) },
+        );
+        assert_eq!(after, Ok(6));
+
+        // Panicking solo closure is also caught and releases the leader.
+        let core = CoordCore::<u64>::new(3);
+        let r = core.coordinate(
+            0,
+            creq(1),
+            || -> Result<u64, String> { panic!("solo panic") },
+            |_| -> Result<Vec<Result<u64, String>>, String> { Err("unexpected".into()) },
+        );
+        assert!(r.unwrap_err().contains("panicked"));
+        let after = core.coordinate(
+            0,
+            creq(2),
+            || Ok(8),
+            |_| -> Result<Vec<Result<u64, String>>, String> { Err("unexpected".into()) },
+        );
+        assert_eq!(after, Ok(8));
+    }
+
+    #[test]
+    fn coord_converges_from_inflight_solo_peer() {
+        let core = std::sync::Arc::new(CoordCore::<u64>::new(2));
+        let batches = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<usize>>::new()));
+        let results = std::thread::scope(|s| {
+            let core0 = std::sync::Arc::clone(&core);
+            let batches0 = std::sync::Arc::clone(&batches);
+            let h0 = s.spawn(move || {
+                // Slot 0 starts decoding solo before slot 1 enters the coordinator.
+                core0.begin_solo(0);
+                std::thread::sleep(Duration::from_millis(30));
+                core0.end_solo(0);
+                core0.coordinate(
+                    0,
+                    creq(1),
+                    || Ok(10),
+                    |reqs| {
+                        batches0
+                            .lock()
+                            .unwrap()
+                            .push(reqs.iter().map(|(s, _)| *s).collect());
+                        Ok(reqs.iter().map(|(s, _)| Ok(*s as u64 + 100)).collect())
+                    },
+                )
+            });
+            std::thread::sleep(Duration::from_millis(5));
+            let core1 = std::sync::Arc::clone(&core);
+            let batches1 = std::sync::Arc::clone(&batches);
+            let h1 = s.spawn(move || {
+                core1.coordinate(
+                    1,
+                    creq(2),
+                    || Ok(20),
+                    |reqs| {
+                        batches1
+                            .lock()
+                            .unwrap()
+                            .push(reqs.iter().map(|(s, _)| *s).collect());
+                        Ok(reqs.iter().map(|(s, _)| Ok(*s as u64 + 100)).collect())
+                    },
+                )
+            });
+            vec![h0.join().unwrap(), h1.join().unwrap()]
+        });
+        assert_eq!(results[0], Ok(100));
+        assert_eq!(results[1], Ok(101));
+        let recorded = batches.lock().unwrap().clone();
+        assert_eq!(
+            recorded.len(),
+            1,
+            "both slots should coalesce into one batch"
+        );
+        assert_eq!(recorded[0].len(), 2);
+    }
+
+    #[test]
+    fn coord_caps_batch_rows_and_drains_all_slots() {
+        let n = 10usize;
+        let core = std::sync::Arc::new(CoordCore::<u64>::new(n));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(n + 1));
+        let batches = std::sync::Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let results = std::thread::scope(|s| {
+            let mut hs = Vec::new();
+            for slot in 0..n {
+                let core = std::sync::Arc::clone(&core);
+                let barrier = std::sync::Arc::clone(&barrier);
+                let batches = std::sync::Arc::clone(&batches);
+                hs.push(s.spawn(move || {
+                    barrier.wait();
+                    core.coordinate(
+                        slot,
+                        creq(slot as u64),
+                        || Ok(slot as u64 * 100 + 2),
+                        |reqs| {
+                            batches.lock().unwrap().push(reqs.len());
+                            Ok(reqs.iter().map(|(s, _)| Ok(*s as u64 * 100 + 1)).collect())
+                        },
+                    )
+                }));
+            }
+            for slot in 0..n {
+                core.note_activity(slot);
+            }
+            barrier.wait();
+            hs.into_iter()
+                .map(|h| h.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        for (slot, res) in results.iter().enumerate() {
+            let v = res.as_ref().unwrap();
+            assert!(
+                *v == slot as u64 * 100 + 1 || *v == slot as u64 * 100 + 2,
+                "slot {slot} got unexpected value {v}"
+            );
+        }
+        let recorded = batches.lock().unwrap().clone();
+        for b in &recorded {
+            assert!(*b <= MD_MAX_ROWS, "batch {b} exceeds MD_MAX_ROWS");
+            assert!(*b >= 2, "multi closure only runs for >= 2 rows");
+        }
+        assert!(!recorded.is_empty());
     }
 }

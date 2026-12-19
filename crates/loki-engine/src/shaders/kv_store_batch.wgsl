@@ -12,7 +12,7 @@ struct Params {
 struct BatchState {
     start_pos: u32,
     tokens: u32,
-    _p0: u32,
+    kv_off: u32,
     _p1: u32,
 };
 
@@ -36,12 +36,12 @@ fn main(
         let koff = p.k_in + tok * (2u * p.k_pairs) + 2u * i;
         let a = act[koff];
         let b = act[koff + 1u];
-        kv[p.k_base + pos * p.k_pairs + i] = pack2x16float(vec2<f32>(a, b));
+        kv[p.k_base + state.kv_off + pos * p.k_pairs + i] = pack2x16float(vec2<f32>(a, b));
     }
     if (i < p.v_pairs) {
         let voff = p.v_in + tok * (2u * p.v_pairs) + 2u * i;
         let a = act[voff];
         let b = act[voff + 1u];
-        kv[p.v_base + pos * p.v_pairs + i] = pack2x16float(vec2<f32>(a, b));
+        kv[p.v_base + state.kv_off + pos * p.v_pairs + i] = pack2x16float(vec2<f32>(a, b));
     }
 }

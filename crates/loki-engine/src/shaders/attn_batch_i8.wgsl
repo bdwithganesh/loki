@@ -23,7 +23,7 @@ struct Params {
 struct BatchState {
     start_pos: u32,
     tokens: u32,
-    _p0: u32,
+    kv_off: u32,
     _p1: u32,
 };
 
@@ -46,8 +46,8 @@ fn main(
     let qbase = p.q_off + head * p.key_dim;
     let sbase = p.scores_off + head * p.score_stride;
     let k_words = p.key_dim >> 2u;
-    let kbase = p.k_base + kvh * k_words;
-    let kscale_base = p.k_scale_base + kvh * p.score_stride;
+    let kbase = p.k_base + state.kv_off + kvh * k_words;
+    let kscale_base = p.k_scale_base + state.kv_off + kvh * p.score_stride;
 
     var lmax: f32 = -3.402823e38;
     var t: u32 = lid;
@@ -123,8 +123,8 @@ fn main(
     storageBarrier();
 
     let v_words = p.value_dim >> 2u;
-    let vhead_base = p.v_base + kvh * v_words;
-    let vscale_base = p.v_scale_base + kvh * p.score_stride;
+    let vhead_base = p.v_base + state.kv_off + kvh * v_words;
+    let vscale_base = p.v_scale_base + state.kv_off + kvh * p.score_stride;
     var w_idx: u32 = lid;
     loop {
         if (w_idx >= v_words) {
