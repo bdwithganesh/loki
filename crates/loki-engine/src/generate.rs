@@ -125,19 +125,95 @@ impl HybridRunner {
         Ok(&self.logits)
     }
 
-    fn forward_token_no_logits(&mut self, token: u32, pos: usize) -> Result<(), EngineError> {
-        let hidden = self
-            .cpu
-            .forward_prefix_hidden(token, pos, self.gpu.first_layer())?;
-        let result = self
-            .gpu
-            .forward_from_hidden(&hidden, pos, false)
-            .map(|_| ());
-        if let Err(e) = result {
-            self.cpu.rewind(pos);
-            return Err(e);
+    /// Hybrid prompt prefill: batch the CPU-resident prefix layers in chunks,
+    /// then run the GPU-resident suffix token-by-token from each hidden state.
+    fn prefill_tokens(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        need_last_logits: bool,
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        let cpu_pos = self.cpu.position();
+        let gpu_pos = self.gpu.position();
+        if cpu_pos != start_pos || gpu_pos != start_pos {
+            return Err(EngineError::Inference(format!(
+                "KV cache position mismatch: expected {}, got {start_pos}",
+                cpu_pos
+            )));
         }
-        Ok(())
+        if tokens.is_empty() {
+            return Ok(None);
+        }
+        let end = start_pos
+            .checked_add(tokens.len())
+            .ok_or_else(|| EngineError::Inference("KV cache position overflow".to_string()))?;
+        let capacity = self.cpu.capacity().min(self.gpu.capacity());
+        if end > capacity {
+            return Err(EngineError::ContextLengthExceeded {
+                needed: end,
+                capacity,
+            });
+        }
+        let n_vocab = self.cpu.config().n_vocab;
+        for &token in tokens {
+            if token as usize >= n_vocab {
+                return Err(EngineError::InvalidToken(token));
+            }
+        }
+        let n_layers = self.gpu.first_layer();
+        let n_embd = self.cpu.config().n_embd;
+        let mut pos = start_pos;
+        let mut idx = 0usize;
+        let mut result: Option<Vec<f32>> = None;
+        while idx < tokens.len() {
+            let b = (tokens.len() - idx).min(crate::forward::CPU_BATCH_MAX);
+            let chunk = &tokens[idx..idx + b];
+            let last_chunk = idx + b == tokens.len();
+            let hidden = match self.cpu.forward_prefix_hidden_batch(chunk, pos, n_layers) {
+                Ok(h) => h,
+                Err(e) => {
+                    // Keep CPU and GPU KV positions in lockstep after an error.
+                    self.cpu.rewind(pos);
+                    self.gpu.rewind(pos);
+                    return Err(e);
+                }
+            };
+            for j in 0..b {
+                let want = need_last_logits && last_chunk && j + 1 == b;
+                let h = &hidden[j * n_embd..(j + 1) * n_embd];
+                match self.gpu.forward_from_hidden(h, pos + j, want) {
+                    Ok(Some(logits)) => {
+                        if want {
+                            result = Some(logits.to_vec());
+                        }
+                    }
+                    Ok(None) => {
+                        if want {
+                            self.cpu.rewind(pos);
+                            self.gpu.rewind(pos);
+                            return Err(EngineError::Inference(
+                                "GPU backend did not return logits".to_string(),
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        // GPU failed mid-chunk: roll both caches back to the
+                        // chunk start so the pair stays consistent.
+                        self.cpu.rewind(pos);
+                        self.gpu.rewind(pos);
+                        return Err(e);
+                    }
+                }
+            }
+            pos += b;
+            idx += b;
+        }
+        if need_last_logits && result.is_none() {
+            return Err(EngineError::Inference(
+                "GPU backend did not return logits".to_string(),
+            ));
+        }
+        Ok(result)
     }
 }
 
@@ -208,16 +284,7 @@ impl RunnerBackend {
         need_last_logits: bool,
     ) -> Result<Option<Vec<f32>>, EngineError> {
         match self {
-            RunnerBackend::Cpu(r) => {
-                prefill_sequential(tokens, start_pos, need_last_logits, |token, pos, want| {
-                    if want {
-                        Ok(Some(r.forward_token(token, pos)?.to_vec()))
-                    } else {
-                        r.forward_token_no_logits(token, pos)?;
-                        Ok(None)
-                    }
-                })
-            }
+            RunnerBackend::Cpu(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => {
                 if g.has_embed_step() {
@@ -234,20 +301,12 @@ impl RunnerBackend {
                 }
             }
             #[cfg(feature = "gpu")]
-            RunnerBackend::Hybrid(h) => {
-                prefill_sequential(tokens, start_pos, need_last_logits, |token, pos, want| {
-                    if want {
-                        Ok(Some(h.forward_token(token, pos)?.to_vec()))
-                    } else {
-                        h.forward_token_no_logits(token, pos)?;
-                        Ok(None)
-                    }
-                })
-            }
+            RunnerBackend::Hybrid(h) => h.prefill_tokens(tokens, start_pos, need_last_logits),
         }
     }
 }
 
+#[cfg_attr(not(feature = "gpu"), allow(dead_code))]
 fn prefill_sequential<F>(
     tokens: &[u32],
     start_pos: usize,

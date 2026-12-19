@@ -28,7 +28,9 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   and residual-add+RMSNorm. **Batched GPU prompt prefill (full-GPU path)** processes up to 32 prompt
   tokens per chunk with 8-token weight-reuse tiles in the batched matvec, gate+up+SwiGLU, embedding,
   RMSNorm, RoPE and KV kernels; attention still runs per token and only the last prompt token runs
-  the vocabulary head. CPU and hybrid `--gpu-layers N` runners prefill token-by-token. Runtime
+  the vocabulary head. Dense CPU prefill is also batched in 32-token chunks (row-reuse matmuls with
+  AVX2+FMA f32 dots, see below); hybrid batches its CPU prefix layers and runs the GPU suffix
+  token-by-token; MoE CPU prefill stays sequential. Runtime
   backend selection via `--device auto|cpu|gpu` (default `auto`
   tries GPU and falls back to CPU), `--device` / `LOKI_DEVICE`, `LOKI_GPU_ADAPTER=<name>` adapter
   selection, and `loki devices` to list Vulkan/DX12/Metal adapters exposed by wgpu. GPU weights are
@@ -43,6 +45,14 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   caches kept in lockstep). `--gpu-layers 0` forces pure CPU; omitted or `>= n_layer` means full GPU.
   Backend labels show `hybrid: N GPU layers (last) + M CPU layers on <adapter>`. Vector/dense
   layers offload; MoE layers remain CPU-only.
+- **Batched CPU prompt prefill:** dense CPU prefill processes up to 32 prompt tokens per chunk;
+  each weight row is dequantized once into a reusable f32 row buffer and dotted against all chunk
+  tokens (runtime AVX2+FMA f32 dot kernel with unrolled scalar fallback), parallelized across rows
+  with Rayon for large matrices. `batch == 1` and small batches (`< 8`) on quant types that already
+  have fused SIMD dequant+dot kernels use the existing per-token kernels. Batched scratch is a few
+  MB per dense slot (lazy, never allocated for MoE); MoE CPU prefill stays sequential. Hybrid
+  `--gpu-layers N` batches its CPU prefix with the same kernel and runs the GPU suffix per token.
+  Short-prompt CPU speed is unchanged; long-prompt prefill is ~2.2–4.4× faster (numbers below).
 - **Concurrency & prompt caching:** the engine owns a pool of sequence slots (`--max-concurrency`,
   default **6** for `loki serve`; `--slots` alias). GPU slots share one uploaded copy of the model
   weights; each slot has its own KV cache and scratch buffers. CPU slots share one mmap of the GGUF
@@ -286,6 +296,16 @@ release):
   returned HTTP 200. A 118-token prompt sharing 110 cached tokens also returned HTTP 200, and
   `/slots` showed the cached prefixes.
 
+Dense CPU prompt prefill (`--device cpu`, 156–164-token prompt, ctx 1024, max-tokens 8, 2 runs) was
+verified against the previous token-by-token binary: greedy outputs stayed identical and prefill
+sped up on all three models — SmolLM2-135M 33.1–34.3 → 75.6–77.5 tok/s (~2.2–2.3×); Qwen2.5-0.5B
+12.1–12.2 → 54.1–53.1 tok/s (~4.4×); Qwen3-0.6B 10.9–10.8 → 32.4–29.5 tok/s (~2.8×). Short-prompt
+CPU speed matched baseline (SmolLM2 ~153 ms vs ~155–157 ms; Qwen2.5 ~460–478 ms vs ~473–485 ms) and
+short-prompt outputs were identical. Hybrid `--gpu-layers 8` on Qwen2.5-0.5B with a long prompt:
+f16 16.3–17.0 → 64.0–66.9 tok/s (~4×), q8_0 17.1 → 69.1 tok/s (~4×, single run), outputs identical
+to baseline and decode still working. A 2-slot CPU server repeating a 5-token completion reported
+`cached_tokens: 0` then `4` with HTTP 200 on both calls.
+
 Prompt-cache and concurrency verification (Qwen2.5-0.5B, GPU, 6 slots, ctx 1024):
 - Repeated `/v1/completions` prompt: `cached_tokens` went `0 → 4` (all but the last prompt token);
   `/completion` reported `tokens_cached: 4`; `/metrics` and `/v1/load` counters increased.
@@ -327,9 +347,11 @@ llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic
 - **Partial offload, Q8_0 and prefill batching have caveats:** `--gpu-layers N` runs the last N
   layers + head on the GPU (f16/f32/q8_0 weights in VRAM, packed f16 KV per slot) and earlier layers
   on the CPU (mmap weights, f16 KV). The CPU runner in hybrid mode still allocates KV for all layers
-  (only prefix layers are written), and batched prompt prefill (32-token chunks with per-token
-  attention) is only used by the full-GPU runner — CPU and hybrid runners still prefill
-  token-by-token. Q8_0 GPU upload requires every uploaded matrix width to be a multiple of 32 (all
+  (only prefix layers are written). Batched prefill (32-token chunks) covers full-GPU, full-CPU and
+  the CPU prefix of hybrid runners; the hybrid GPU suffix and MoE CPU prefill remain token-by-token.
+  CPU batching amortizes dequantization but uses scalar `dequantize_row` per weight row (a few MB
+  extra scratch per dense slot). Q8_0 GPU upload requires every uploaded matrix width to be a
+  multiple of 32 (all
   three test models satisfy this; otherwise loading fails with a clear error suggesting f16/f32), is
   quantized on the CPU in parallel at load time (Qwen2.5-0.5B ~3.1 s vs ~8.8 s serial), and can shift
   greedy tokens on close logit ties (observed once on Qwen3-0.6B). There is no pinned host cache or
@@ -367,11 +389,12 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (96 workspace tests) cover GGUF round-trips and bounds checks, dequantizers and encoders
+Unit tests (123 workspace tests) cover GGUF round-trips and bounds checks, dequantizers and encoders
 for every supported quant type, the GGUF re-quantizer (metadata/tensor preservation, overwrite/same-
 path protection, row-parallel order, strict incompatibility), CLI target parsing, AVX2-vs-scalar dot
-kernels, BPE/SPM tokenizers, sampling, thinking parsing, stop-prefix withholding, chat templates,
-prompt-cache/prefill helpers, and the resumable downloader.
+kernels (including batch f32 dot), batched matmul vs per-token parity for several quant types,
+BPE/SPM tokenizers, sampling, thinking parsing, stop-prefix withholding, chat templates, tool-call
+parsing/SSE, prompt-cache/prefill helpers, and the resumable downloader.
 
 ## License
 

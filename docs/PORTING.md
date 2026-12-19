@@ -76,8 +76,8 @@ tensor bytes; IQ/ternary encoders are brute-force and slow on large models.
 |---|---|
 | `.ninfer` artifact format (v3/v4) and conversion tools | **Not ported.** GGUF v1–v3 is the native format. |
 | GGUF loading | Partially matches llama.cpp's GGUF reader: v1–v3 metadata, aligned tensor data, mmap. |
-| CUDA kernels, tensor cores, CUDA graphs, multi-GPU, NVLink | **Not ported.** CPU forward pass plus portable wgpu/WGSL compute kernels for dense architectures only (fused gate+up+SwiGLU, fused attention scores+softmax+V, fused residual+RMSNorm, packed f16/f32/Q8_0 GPU weights, packed f16 KV, and 32-token batched GPU prompt prefill with 8-token weight-reuse tiles on the full-GPU path). No CUDA-specific or GSQ-RCO kernels, no Qwen4/DeepSeek-V4.1 executors. |
-| CPU SIMD/threading | Runtime-dispatched AVX2+FMA dot kernels (x86_64) for Q4_0, Q4_K, Q5_0, Q6_K, Q8_0; portable scalar/autovectorized fallback for all other supported types. Rayon parallelizes only large projections (heuristic: ≥4 MiB of weight bytes), since waking the pool costs more than a small layer matrix. |
+| CUDA kernels, tensor cores, CUDA graphs, multi-GPU, NVLink | **Not ported.** CPU forward pass plus portable wgpu/WGSL compute kernels for dense architectures only (fused gate+up+SwiGLU, fused attention scores+softmax+V, fused residual+RMSNorm, packed f16/f32/Q8_0 GPU weights, packed f16 KV, 32-token batched GPU prompt prefill with 8-token weight-reuse tiles on the full-GPU path, and 32-token batched CPU prefill with row-reuse matmuls / AVX2+FMA f32 dots). No CUDA-specific or GSQ-RCO kernels, no Qwen4/DeepSeek-V4.1 executors. |
+| CPU SIMD/threading | Runtime-dispatched AVX2+FMA dot kernels (x86_64) for Q4_0, Q4_K, Q5_0, Q6_K, Q8_0; portable scalar/autovectorized fallback for all other supported types. Decode matvec parallelizes only large projections (heuristic: ≥4 MiB of weight bytes), since waking the pool costs more than a small layer matrix. Batched prefill (32-token chunks, dense models) dequantizes each weight row once into a reusable f32 buffer and dots it against all chunk tokens via a runtime AVX2+FMA f32 kernel (8-way unrolled scalar fallback), with Rayon across rows when `rows*row_bytes ≥ 4 MiB` or `rows*batch*cols*4 ≥ 32 MiB`; batches `< 8` on AVX2-fused quant types use the per-token fused SIMD kernels instead. Hybrid `--gpu-layers N` uses this for its CPU prefix; MoE CPU prefill stays sequential. |
 | KV cache quantization (`int8`, etc.) | **Partially ported.** CPU KV is f16; GPU KV is packed f16 pairs (2 bytes/value, matching CPU precision). No int8/fp8/fp4 KV formats. |
 | Prefix/context cache, slot save/restore persistence, host cache, disk tier | **Partially ported.** Each sequence slot keeps a KV prefix cache across requests and reuses the longest matching token prefix (reported in usage/metrics/`slots`), and `/v1/cache/clear` clears it. **Not ported:** cross-slot prefix sharing, host-memory KV images, disk KV tier, save/restore persistence, eviction policies, prompt-cache keys/markers. |
 | Speculative decoding (`mtp`, `dflash`, `dflash2`, `dspine`, draft tokens, lm-head draft) | **Not ported.** |
@@ -179,8 +179,10 @@ for single-target re-encoding, not upstream's recipes/imatrix tooling).
 
 ## Verification
 
-- `cargo test --workspace`: 96 unit tests pass (GGUF 54, CLI 4, tokenizer 5, engine 16, registry 4,
-  server 13). Tests include AVX2-vs-scalar equivalence for all five SIMD kernels, hand-derived
+- `cargo test --workspace`: 123 unit tests pass (GGUF 54, CLI 4, tokenizer 5, engine 20, registry 4,
+  server 36). Tests include AVX2-vs-scalar equivalence for the five SIMD dot kernels plus the batch
+  f32 AVX2 kernel, batched matmul vs per-token parity across quant types/batch sizes (including the
+  parallel+transpose path), hand-derived
   dequantizer tests for all newly added quant types (Q8_1, Q8_K, IQ1_S/M, IQ2_XXS/XS/S, IQ3_XXS/S,
   TQ1_0, TQ2_0, PTQ1_0, MXFP4, NVFP4, Q1_0, Q2_0) plus table sanity and `dot_row` parity checks,
   round-trip encode→dequantize tests with relative-RMSE tolerances for every supported type, exact
@@ -241,7 +243,17 @@ for single-target re-encoding, not upstream's recipes/imatrix tooling).
   Qwen3-0.6B f16 1353→359 ms, q8_0 1115→401 ms. A 6-slot q8_0 server with the 221-token prompt
   reported `cached_tokens: 0` then `220` (prompt-1) on repeated non-stream requests with HTTP 200,
   streamed SSE with HTTP 200, and showed cached prefixes in `/slots`; a 118-token prompt reusing 110
-  tokens also returned HTTP 200. CPU and hybrid runners still prefill token-by-token.
+  tokens also returned HTTP 200. Hybrid batches its CPU prefix only (GPU suffix token-by-token).
+- **Batched CPU + hybrid prefill verified (release, Ryzen 9 7950X / RTX 4080, long prompt 156–164
+  tokens, ctx 1024, max-tokens 8, temp 0):** dense CPU prefill output stayed identical to the
+  previous token-by-token binary on all three models: SmolLM2-135M 33.1–34.3 → 75.6–77.5 tok/s
+  (~2.2–2.3×), Qwen2.5-0.5B 12.1–12.2 → 54.1–53.1 tok/s (~4.4×), Qwen3-0.6B 10.9–10.8 → 32.4–29.5
+  tok/s (~2.8×). Short-prompt CPU outputs identical and speed matched baseline (batches < 8 use
+  per-token SIMD kernels on fused types). Hybrid `--gpu-layers 8` Qwen2.5-0.5B long prompt: f16
+  16.3–17.0 → 64.0–66.9 tok/s (~4×), q8_0 17.1 → 69.1 tok/s (~4× single run), outputs identical and
+  decode works. A 2-slot CPU server repeating a 5-token completion gave HTTP 200 twice with
+  `cached_tokens` 0 → 4. MoE CPU prefill remains sequential; `BatchScratch` adds a few MB per dense
+  slot.
 - CPU/GPU quantization note: `e8m0_half` returns `2^(e-128)` (so `e=127 → 0.5`, `e=128 → 1.0`),
   matching ggml's `ggml_e8m0_to_fp32_half`; NVFP4 scales use `ggml_ue4m3_to_fp32` (×0.5).
 - **Tool-call parsing verified (Qwen3-0.6B, GPU, release, 2 slots, ctx 1024):** OpenAI

@@ -5,7 +5,7 @@ use std::f64::consts::PI;
 use std::sync::Arc;
 
 use half::f16;
-use loki_gguf::quant::dot_row;
+use loki_gguf::quant::{dequantize_row, dot_row};
 use loki_gguf::{GgmlType, GgufFile};
 use rayon::prelude::*;
 
@@ -15,6 +15,9 @@ use crate::EngineError;
 
 /// Hard ceiling on KV cache allocation (bytes) to reject absurd `--ctx-size` values.
 const MAX_KV_BYTES: usize = 64 * 1024 * 1024 * 1024;
+
+/// Maximum number of prompt tokens processed together by the CPU prefill path.
+pub(crate) const CPU_BATCH_MAX: usize = 32;
 
 /// Per-layer KV cache stored in f16 for memory efficiency.
 pub struct KvCache {
@@ -125,6 +128,74 @@ struct Scratch {
     scores: Vec<f32>,
 }
 
+/// Activations for one chunk of up to [`CPU_BATCH_MAX`] prompt tokens.
+/// Every buffer is laid out token-major: `[batch, row_dim]`.
+struct BatchScratch {
+    x: Vec<f32>,
+    norm: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn: Vec<f32>,
+    attn_out: Vec<f32>,
+    ffn_gate: Vec<f32>,
+    ffn_up: Vec<f32>,
+    ffn_act: Vec<f32>,
+    ffn_out: Vec<f32>,
+    scores: Vec<f32>,
+}
+
+impl BatchScratch {
+    fn new(cfg: &ModelConfig, capacity: usize) -> Self {
+        let b = CPU_BATCH_MAX;
+        let kv_dim = cfg.kv_dim();
+        let v_dim = cfg.n_head_kv * cfg.value_len;
+        Self {
+            x: vec![0.0; b * cfg.n_embd],
+            norm: vec![0.0; b * cfg.n_embd],
+            q: vec![0.0; b * cfg.q_dim()],
+            k: vec![0.0; b * kv_dim],
+            v: vec![0.0; b * v_dim],
+            attn: vec![0.0; b * cfg.o_dim()],
+            attn_out: vec![0.0; b * cfg.n_embd],
+            ffn_gate: vec![0.0; b * cfg.n_ff],
+            ffn_up: vec![0.0; b * cfg.n_ff],
+            ffn_act: vec![0.0; b * cfg.n_ff],
+            ffn_out: vec![0.0; b * cfg.n_embd],
+            scores: vec![0.0; capacity],
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx2_fma() -> bool {
+    std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn has_avx2_fma() -> bool {
+    false
+}
+
+/// Whether `dot_row` dispatches to the fused SIMD dequant+dot kernels.
+#[inline]
+fn dot_row_uses_simd(ty: GgmlType) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        matches!(
+            ty,
+            GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::Q6_K
+        )
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = ty;
+        false
+    }
+}
+
 impl Scratch {
     fn new(cfg: &ModelConfig, capacity: usize) -> Self {
         let ff = if cfg.is_moe() {
@@ -163,6 +234,7 @@ pub struct Runner {
     rope_attn_factor: f32,
     tied_output: bool,
     scratch: Scratch,
+    batch_scratch: Option<BatchScratch>,
 }
 
 impl Runner {
@@ -228,6 +300,7 @@ impl Runner {
             rope_attn_factor,
             tied_output,
             scratch,
+            batch_scratch: None,
         })
     }
 
@@ -302,6 +375,185 @@ impl Runner {
             pos,
         )?;
         Ok(self.scratch.x[..self.cfg.n_embd].to_vec())
+    }
+
+    fn validate_batch(&self, tokens: &[u32], start_pos: usize) -> Result<usize, EngineError> {
+        if start_pos != self.kv.pos {
+            return Err(EngineError::Inference(format!(
+                "KV cache position mismatch: expected {}, got {start_pos}",
+                self.kv.pos
+            )));
+        }
+        for &token in tokens {
+            if token as usize >= self.cfg.n_vocab {
+                return Err(EngineError::InvalidToken(token));
+            }
+        }
+        let end = start_pos
+            .checked_add(tokens.len())
+            .ok_or_else(|| EngineError::Inference("KV cache position overflow".to_string()))?;
+        if end > self.kv.capacity {
+            return Err(EngineError::ContextLengthExceeded {
+                needed: end,
+                capacity: self.kv.capacity,
+            });
+        }
+        Ok(end)
+    }
+
+    /// Batched CPU prompt prefill for dense models.
+    ///
+    /// Processes `tokens` in chunks of up to [`CPU_BATCH_MAX`], reusing each
+    /// dequantized weight row across all tokens in the chunk. Returns the final
+    /// token's logits when `need_last_logits` is true. MoE models fall back to
+    /// the sequential token loop.
+    pub fn prefill_batch(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        need_last_logits: bool,
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        self.validate_batch(tokens, start_pos)?;
+        if tokens.is_empty() {
+            return Ok(None);
+        }
+        if self.cfg.is_moe() {
+            let mut last = None;
+            for (i, &token) in tokens.iter().enumerate() {
+                let want = need_last_logits && i + 1 == tokens.len();
+                self.forward_inner(token, start_pos + i, want)?;
+                if want {
+                    last = Some(self.scratch.logits[..self.cfg.n_vocab].to_vec());
+                }
+            }
+            return Ok(last);
+        }
+
+        let n_embd = self.cfg.n_embd;
+        let Runner {
+            gguf,
+            cfg,
+            kv,
+            layers,
+            output_norm,
+            rope_freqs,
+            rope_attn_factor,
+            tied_output,
+            scratch,
+            batch_scratch,
+        } = self;
+        if batch_scratch.is_none() {
+            *batch_scratch = Some(BatchScratch::new(cfg, kv.capacity));
+        }
+        let bs = batch_scratch.as_mut().unwrap();
+        let gguf: &GgufFile = gguf;
+        let cfg: &ModelConfig = cfg;
+        let layers: &[Layer1D] = layers;
+        let rope_freqs: &[f32] = rope_freqs;
+
+        let mut pos = start_pos;
+        let mut idx = 0usize;
+        let mut last_len = 0usize;
+        while idx < tokens.len() {
+            let b = (tokens.len() - idx).min(CPU_BATCH_MAX);
+            run_batch_chunk(
+                gguf,
+                cfg,
+                kv,
+                layers,
+                rope_freqs,
+                *rope_attn_factor,
+                bs,
+                &tokens[idx..idx + b],
+                pos,
+            )?;
+            pos += b;
+            idx += b;
+            last_len = b;
+        }
+
+        if need_last_logits {
+            let last_off = (last_len - 1) * n_embd;
+            scratch.x[..n_embd].copy_from_slice(&bs.x[last_off..last_off + n_embd]);
+            output_head_from_scratch(gguf, cfg, output_norm, *tied_output, scratch)?;
+            Ok(Some(scratch.logits[..cfg.n_vocab].to_vec()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Batched CPU prefix for hybrid offload: embeds `tokens`, runs layers
+    /// `0..n_layers` (updating the CPU KV cache) and returns flattened
+    /// `[tokens, n_embd]` residual hidden states for the GPU suffix.
+    /// MoE models fall back to the sequential per-token prefix path.
+    pub fn forward_prefix_hidden_batch(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        n_layers: usize,
+    ) -> Result<Vec<f32>, EngineError> {
+        self.validate_batch(tokens, start_pos)?;
+        if n_layers > self.cfg.n_layer {
+            return Err(EngineError::Inference(format!(
+                "requested {n_layers} prefix layers but the model has {}",
+                self.cfg.n_layer
+            )));
+        }
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let n_embd = self.cfg.n_embd;
+        if self.cfg.is_moe() {
+            let mut out = Vec::with_capacity(tokens.len() * n_embd);
+            for (i, &token) in tokens.iter().enumerate() {
+                let hidden = self.forward_prefix_hidden(token, start_pos + i, n_layers)?;
+                out.extend_from_slice(&hidden);
+            }
+            return Ok(out);
+        }
+
+        let out_len = tokens.len().checked_mul(n_embd).ok_or_else(|| {
+            EngineError::Inference("prefix hidden output size overflow".to_string())
+        })?;
+        let mut out = vec![0.0f32; out_len];
+        let Runner {
+            gguf,
+            cfg,
+            kv,
+            layers,
+            rope_freqs,
+            rope_attn_factor,
+            batch_scratch,
+            ..
+        } = self;
+        if batch_scratch.is_none() {
+            *batch_scratch = Some(BatchScratch::new(cfg, kv.capacity));
+        }
+        let bs = batch_scratch.as_mut().unwrap();
+        let gguf: &GgufFile = gguf;
+        let cfg: &ModelConfig = cfg;
+        let rope_freqs: &[f32] = rope_freqs;
+
+        let mut idx = 0usize;
+        let mut pos = start_pos;
+        while idx < tokens.len() {
+            let b = (tokens.len() - idx).min(CPU_BATCH_MAX);
+            run_batch_chunk(
+                gguf,
+                cfg,
+                kv,
+                &layers[..n_layers],
+                rope_freqs,
+                *rope_attn_factor,
+                bs,
+                &tokens[idx..idx + b],
+                pos,
+            )?;
+            out[idx * n_embd..(idx + b) * n_embd].copy_from_slice(&bs.x[..b * n_embd]);
+            idx += b;
+            pos += b;
+        }
+        Ok(out)
     }
 
     fn validate_token_pos(&self, token: u32, pos: usize) -> Result<(), EngineError> {
@@ -477,6 +729,251 @@ fn matvec_view(
         }
     }
     Ok(())
+}
+
+/// Straightforward 8-way unrolled scalar f32 dot (portable fallback).
+/// `w_row` is already dequantized and stays hot in L1 across the batch tokens.
+#[inline]
+fn dot_f32_row(weights: &[f32], x: &[f32]) -> f32 {
+    debug_assert_eq!(weights.len(), x.len());
+    let n = weights.len();
+    let mut s0 = 0f32;
+    let mut s1 = 0f32;
+    let mut s2 = 0f32;
+    let mut s3 = 0f32;
+    let mut s4 = 0f32;
+    let mut s5 = 0f32;
+    let mut s6 = 0f32;
+    let mut s7 = 0f32;
+    let mut i = 0usize;
+    while i + 8 <= n {
+        s0 += weights[i] * x[i];
+        s1 += weights[i + 1] * x[i + 1];
+        s2 += weights[i + 2] * x[i + 2];
+        s3 += weights[i + 3] * x[i + 3];
+        s4 += weights[i + 4] * x[i + 4];
+        s5 += weights[i + 5] * x[i + 5];
+        s6 += weights[i + 6] * x[i + 6];
+        s7 += weights[i + 7] * x[i + 7];
+        i += 8;
+    }
+    let mut acc = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
+    while i < n {
+        acc += weights[i] * x[i];
+        i += 1;
+    }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_row_avx2(weights: &[f32], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(weights.len(), x.len());
+    let n = weights.len();
+    let wp = weights.as_ptr();
+    let xp = x.as_ptr();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let w0 = _mm256_loadu_ps(wp.add(i));
+        let x0 = _mm256_loadu_ps(xp.add(i));
+        acc0 = _mm256_fmadd_ps(w0, x0, acc0);
+        let w1 = _mm256_loadu_ps(wp.add(i + 8));
+        let x1 = _mm256_loadu_ps(xp.add(i + 8));
+        acc1 = _mm256_fmadd_ps(w1, x1, acc1);
+        i += 16;
+    }
+    if i + 8 <= n {
+        let w0 = _mm256_loadu_ps(wp.add(i));
+        let x0 = _mm256_loadu_ps(xp.add(i));
+        acc0 = _mm256_fmadd_ps(w0, x0, acc0);
+        i += 8;
+    }
+    let sum = _mm256_add_ps(acc0, acc1);
+    let lo = _mm256_castps256_ps128(sum);
+    let hi = _mm256_extractf128_ps::<1>(sum);
+    let s4 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(s4);
+    let s2 = _mm_add_ps(s4, shuf);
+    let hi2 = _mm_movehl_ps(s2, s2);
+    let total = _mm_add_ss(s2, hi2);
+    let mut acc = _mm_cvtss_f32(total);
+    while i < n {
+        acc += *wp.add(i) * *xp.add(i);
+        i += 1;
+    }
+    acc
+}
+
+type DotF32Fn = unsafe fn(&[f32], &[f32]) -> f32;
+
+unsafe fn dot_f32_row_scalar_entry(weights: &[f32], x: &[f32]) -> f32 {
+    dot_f32_row(weights, x)
+}
+
+fn select_dot_f32_fn() -> DotF32Fn {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            return dot_f32_row_avx2;
+        }
+    }
+    dot_f32_row_scalar_entry
+}
+
+/// Batched matrix-vector product over `batch` tokens sharing one weight read.
+///
+/// `x` is laid out as `[batch, cols]`, and `out` as `[batch, out_rows]` where
+/// `out_rows = out.len() / batch` (the rows `row_start..row_start + out_rows`
+/// of the matrix, each dot-producted against all batch tokens). Each weight
+/// row is dequantized once into a reusable f32 buffer before the batch dots.
+fn matmul_batch_view(
+    view: &MatView<'_>,
+    row_start: usize,
+    x: &[f32],
+    batch: usize,
+    out: &mut [f32],
+) -> Result<(), EngineError> {
+    if batch == 0 {
+        return Err(EngineError::Inference(
+            "matmul_batch_view: batch must be non-zero".to_string(),
+        ));
+    }
+    if out.len() % batch != 0 {
+        return Err(EngineError::Inference(format!(
+            "matmul_batch_view: output length {} is not divisible by batch {batch}",
+            out.len()
+        )));
+    }
+    let rows = out.len() / batch;
+    let row_end = row_start.checked_add(rows);
+    if row_end.is_none() || row_end.unwrap() > view.rows {
+        return Err(EngineError::Inference(format!(
+            "matmul_batch_view rows {row_start}..{} exceed matrix rows {}",
+            row_start.saturating_add(rows),
+            view.rows
+        )));
+    }
+    let expected_x = batch.checked_mul(view.cols).ok_or_else(|| {
+        EngineError::Inference("matmul_batch_view: input size overflow".to_string())
+    })?;
+    if x.len() != expected_x {
+        return Err(EngineError::Inference(format!(
+            "matmul_batch_view input length {} does not match batch {batch} * columns {}",
+            x.len(),
+            view.cols
+        )));
+    }
+    if rows == 0 {
+        return Ok(());
+    }
+    if batch == 1 {
+        // Preserve the specialized decode path (and SIMD dot_row kernels).
+        return matvec_view(view, row_start, x, out);
+    }
+
+    let cols = view.cols;
+    let rb = view.row_bytes;
+    let ty = view.ty;
+    let bytes = view.bytes;
+    let dot = select_dot_f32_fn();
+    // For small batches, fused SIMD `dot_row` kernels are still faster for the
+    // types they support (their dequantization is vectorized per token); use
+    // the sequential matvec path there so short prompts do not regress.
+    if batch < 8 && dot_row_uses_simd(ty) && has_avx2_fma() {
+        for b in 0..batch {
+            matvec_view(
+                view,
+                row_start,
+                &x[b * cols..(b + 1) * cols],
+                &mut out[b * rows..(b + 1) * rows],
+            )?;
+        }
+        return Ok(());
+    }
+    // Dequantizing a weight row costs roughly its byte size; each batch dot is
+    // a few f32 ops per column. Only parallelize when either term is large
+    // enough to amortize waking worker threads and the transpose scratch.
+    let dequant_work = rows.saturating_mul(rb);
+    let dot_work = rows.saturating_mul(batch.saturating_mul(cols).saturating_mul(4));
+    if dequant_work >= 4 * 1024 * 1024 || dot_work >= 32 * 1024 * 1024 {
+        // Parallel over output rows. Each worker owns a row-major temporary
+        // buffer for its assigned rows and reuses one dequantized row buffer.
+        let mut tmp = vec![0f32; out.len()];
+        let results: Vec<Result<(), EngineError>> = tmp
+            .par_chunks_mut(batch)
+            .enumerate()
+            .map_init(
+                || vec![0.0f32; cols],
+                |w_row, (o, dst)| -> Result<(), EngineError> {
+                    let start = (row_start + o) * rb;
+                    let row = &bytes[start..start + rb];
+                    dequantize_row(ty, row, w_row)?;
+                    for (b, slot) in dst.iter_mut().enumerate() {
+                        let xb = &x[b * cols..(b + 1) * cols];
+                        // SAFETY: `dot` was selected with its required CPU
+                        // features at runtime (or is the scalar fallback).
+                        *slot = unsafe { dot(w_row, xb) };
+                    }
+                    Ok(())
+                },
+            )
+            .collect();
+        for r in results {
+            r?;
+        }
+        // Transpose [rows, batch] -> [batch, rows] in cache-friendly row blocks.
+        const ROW_BLOCK: usize = 16;
+        let mut o0 = 0usize;
+        while o0 < rows {
+            let o1 = (o0 + ROW_BLOCK).min(rows);
+            for b in 0..batch {
+                let dst = &mut out[b * rows + o0..b * rows + o1];
+                for (idx, o) in (o0..o1).enumerate() {
+                    dst[idx] = tmp[o * batch + b];
+                }
+            }
+            o0 = o1;
+        }
+    } else {
+        let mut w_row = vec![0.0f32; cols];
+        for o in 0..rows {
+            let start = (row_start + o) * rb;
+            let row = &bytes[start..start + rb];
+            dequantize_row(ty, row, &mut w_row)?;
+            for b in 0..batch {
+                let xb = &x[b * cols..(b + 1) * cols];
+                // SAFETY: `dot` was selected with its required CPU features at
+                // runtime (or is the scalar fallback).
+                out[b * rows + o] = unsafe { dot(&w_row, xb) };
+            }
+        }
+    }
+    Ok(())
+}
+
+fn matmul_batch(
+    gguf: &GgufFile,
+    name: &str,
+    x: &[f32],
+    batch: usize,
+    out: &mut [f32],
+) -> Result<(), EngineError> {
+    let view = mat_view(gguf, name)?;
+    let expected = view
+        .rows
+        .checked_mul(batch)
+        .ok_or_else(|| EngineError::Inference(format!("matmul '{name}': output size overflow")))?;
+    if out.len() != expected {
+        return Err(EngineError::Inference(format!(
+            "matmul '{name}': output length {} does not match batch {batch} * rows {}",
+            out.len(),
+            view.rows
+        )));
+    }
+    matmul_batch_view(&view, 0, x, batch, out)
 }
 
 fn matvec(gguf: &GgufFile, name: &str, x: &[f32], out: &mut [f32]) -> Result<(), EngineError> {
@@ -850,6 +1347,242 @@ fn forward_layers(
     Ok(())
 }
 
+fn output_head_from_scratch(
+    gguf: &GgufFile,
+    cfg: &ModelConfig,
+    output_norm: &[f32],
+    tied_output: bool,
+    scratch: &mut Scratch,
+) -> Result<(), EngineError> {
+    let n_embd = cfg.n_embd;
+    rmsnorm(
+        &scratch.x[..n_embd],
+        output_norm,
+        cfg.rms_eps,
+        &mut scratch.norm[..n_embd],
+    );
+    let out_name = if tied_output {
+        "token_embd.weight"
+    } else {
+        "output.weight"
+    };
+    matvec(
+        gguf,
+        out_name,
+        &scratch.norm[..n_embd],
+        &mut scratch.logits[..cfg.n_vocab],
+    )?;
+    if let Some(s) = cfg.logit_scale {
+        for l in scratch.logits.iter_mut() {
+            *l *= s;
+        }
+    }
+    if let Some(cap) = cfg.final_logit_softcap {
+        for l in scratch.logits.iter_mut() {
+            *l = cap * (*l / cap).tanh();
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_batch_chunk(
+    gguf: &GgufFile,
+    cfg: &ModelConfig,
+    kv: &mut KvCache,
+    layers: &[Layer1D],
+    rope_freqs: &[f32],
+    rope_attn_factor: f32,
+    bs: &mut BatchScratch,
+    tokens: &[u32],
+    start_pos: usize,
+) -> Result<(), EngineError> {
+    debug_assert!(!cfg.is_moe());
+    let batch = tokens.len();
+    debug_assert!(batch > 0 && batch <= CPU_BATCH_MAX);
+    let n_embd = cfg.n_embd;
+    let q_dim = cfg.q_dim();
+    let o_dim = cfg.o_dim();
+    let k_len = cfg.n_head_kv * cfg.key_len;
+    let v_len = cfg.n_head_kv * cfg.value_len;
+    let ff = cfg.n_ff;
+
+    for (b, &token) in tokens.iter().enumerate() {
+        let embed = gguf.tensor_row_f32("token_embd.weight", token as usize)?;
+        if embed.len() != n_embd {
+            return Err(EngineError::Inference(
+                "embedding row has unexpected length".into(),
+            ));
+        }
+        bs.x[b * n_embd..(b + 1) * n_embd].copy_from_slice(&embed);
+    }
+
+    for (l, layer) in layers.iter().enumerate() {
+        let lp = format!("blk.{l}.");
+
+        // --- Attention block ---
+        for b in 0..batch {
+            let x = &bs.x[b * n_embd..(b + 1) * n_embd];
+            let norm = &mut bs.norm[b * n_embd..(b + 1) * n_embd];
+            rmsnorm(x, &layer.attn_norm, cfg.rms_eps, norm);
+        }
+        matmul_batch(
+            gguf,
+            &format!("{lp}attn_q.weight"),
+            &bs.norm[..batch * n_embd],
+            batch,
+            &mut bs.q[..batch * q_dim],
+        )?;
+        if let Some(bias) = &layer.q_bias {
+            for b in 0..batch {
+                add_in_place(&mut bs.q[b * q_dim..(b + 1) * q_dim], bias);
+            }
+        }
+        matmul_batch(
+            gguf,
+            &format!("{lp}attn_k.weight"),
+            &bs.norm[..batch * n_embd],
+            batch,
+            &mut bs.k[..batch * k_len],
+        )?;
+        if let Some(bias) = &layer.k_bias {
+            for b in 0..batch {
+                add_in_place(&mut bs.k[b * k_len..(b + 1) * k_len], bias);
+            }
+        }
+        matmul_batch(
+            gguf,
+            &format!("{lp}attn_v.weight"),
+            &bs.norm[..batch * n_embd],
+            batch,
+            &mut bs.v[..batch * v_len],
+        )?;
+        if let Some(bias) = &layer.v_bias {
+            for b in 0..batch {
+                add_in_place(&mut bs.v[b * v_len..(b + 1) * v_len], bias);
+            }
+        }
+        if let Some(w) = &layer.q_norm {
+            for b in 0..batch {
+                rmsnorm_heads_inplace(
+                    &mut bs.q[b * q_dim..(b + 1) * q_dim],
+                    cfg.n_head,
+                    cfg.key_len,
+                    w,
+                    cfg.rms_eps,
+                );
+            }
+        }
+        if let Some(w) = &layer.k_norm {
+            for b in 0..batch {
+                rmsnorm_heads_inplace(
+                    &mut bs.k[b * k_len..(b + 1) * k_len],
+                    cfg.n_head_kv,
+                    cfg.key_len,
+                    w,
+                    cfg.rms_eps,
+                );
+            }
+        }
+        for b in 0..batch {
+            let pos = start_pos + b;
+            apply_rope(
+                &mut bs.q[b * q_dim..(b + 1) * q_dim],
+                cfg.n_head,
+                cfg.key_len,
+                cfg.rope_dim,
+                pos,
+                rope_freqs,
+                rope_attn_factor,
+            );
+            apply_rope(
+                &mut bs.k[b * k_len..(b + 1) * k_len],
+                cfg.n_head_kv,
+                cfg.key_len,
+                cfg.rope_dim,
+                pos,
+                rope_freqs,
+                rope_attn_factor,
+            );
+            let k_base = kv.k_layer_base(l) + pos * kv.k_dim;
+            let v_base = kv.v_layer_base(l) + pos * kv.v_dim;
+            for i in 0..kv.k_dim {
+                kv.k[k_base + i] = f16::from_f32(bs.k[b * k_len + i]);
+            }
+            for i in 0..kv.v_dim {
+                kv.v[v_base + i] = f16::from_f32(bs.v[b * v_len + i]);
+            }
+        }
+        for b in 0..batch {
+            let pos = start_pos + b;
+            let k_start = kv.k_layer_base(l);
+            let k_end = k_start + kv.capacity * kv.k_dim;
+            let v_start = kv.v_layer_base(l);
+            let v_end = v_start + kv.capacity * kv.v_dim;
+            attention(
+                &bs.q[b * q_dim..(b + 1) * q_dim],
+                &kv.k[k_start..k_end],
+                &kv.v[v_start..v_end],
+                cfg,
+                pos,
+                &mut bs.scores,
+                &mut bs.attn[b * o_dim..(b + 1) * o_dim],
+            );
+        }
+        matmul_batch(
+            gguf,
+            &format!("{lp}attn_output.weight"),
+            &bs.attn[..batch * o_dim],
+            batch,
+            &mut bs.attn_out[..batch * n_embd],
+        )?;
+        if let Some(bias) = &layer.o_bias {
+            for b in 0..batch {
+                add_in_place(&mut bs.attn_out[b * n_embd..(b + 1) * n_embd], bias);
+            }
+        }
+        for i in 0..batch * n_embd {
+            bs.x[i] += bs.attn_out[i];
+        }
+
+        // --- Dense feed-forward block ---
+        for b in 0..batch {
+            let x = &bs.x[b * n_embd..(b + 1) * n_embd];
+            let norm = &mut bs.norm[b * n_embd..(b + 1) * n_embd];
+            rmsnorm(x, &layer.ffn_norm, cfg.rms_eps, norm);
+        }
+        matmul_batch(
+            gguf,
+            &format!("{lp}ffn_gate.weight"),
+            &bs.norm[..batch * n_embd],
+            batch,
+            &mut bs.ffn_gate[..batch * ff],
+        )?;
+        matmul_batch(
+            gguf,
+            &format!("{lp}ffn_up.weight"),
+            &bs.norm[..batch * n_embd],
+            batch,
+            &mut bs.ffn_up[..batch * ff],
+        )?;
+        for i in 0..batch * ff {
+            bs.ffn_act[i] = silu(bs.ffn_gate[i]) * bs.ffn_up[i];
+        }
+        matmul_batch(
+            gguf,
+            &format!("{lp}ffn_down.weight"),
+            &bs.ffn_act[..batch * ff],
+            batch,
+            &mut bs.ffn_out[..batch * n_embd],
+        )?;
+        for i in 0..batch * n_embd {
+            bs.x[i] += bs.ffn_out[i];
+        }
+    }
+    kv.pos = start_pos + batch;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn forward_impl(
     gguf: &GgufFile,
@@ -879,35 +1612,157 @@ fn forward_impl(
     if !need_logits {
         return Ok(());
     }
-    let n_embd = cfg.n_embd;
+    output_head_from_scratch(gguf, cfg, output_norm, tied_output, scratch)
+}
 
-    // --- Output head ---
-    rmsnorm(
-        &scratch.x[..n_embd],
-        output_norm,
-        cfg.rms_eps,
-        &mut scratch.norm[..n_embd],
-    );
-    let out_name = if tied_output {
-        "token_embd.weight"
-    } else {
-        "output.weight"
-    };
-    matvec(
-        gguf,
-        out_name,
-        &scratch.norm[..n_embd],
-        &mut scratch.logits[..cfg.n_vocab],
-    )?;
-    if let Some(s) = cfg.logit_scale {
-        for l in scratch.logits.iter_mut() {
-            *l *= s;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loki_gguf::quant_convert::encode_f32;
+
+    fn make_values(n: usize, seed: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let v = ((i.wrapping_mul(37).wrapping_add(seed * 13)) % 101) as f32;
+                (v - 50.0) / 50.0
+            })
+            .collect()
+    }
+
+    #[test]
+    fn matmul_batch_matches_matvec_for_types_and_batches() {
+        let cols = 256usize;
+        let rows = 6usize;
+        let row_start = 2usize;
+        let sub_rows = 3usize;
+        let weights = make_values(rows * cols, 1);
+        for ty in [GgmlType::F32, GgmlType::F16, GgmlType::Q8_0, GgmlType::Q4_K] {
+            let bytes = encode_f32(&weights, ty).unwrap();
+            let rb = cols / ty.block_size() * ty.type_size();
+            assert_eq!(bytes.len(), rows * rb, "{ty:?}");
+            let view = MatView {
+                bytes: &bytes,
+                rows,
+                cols,
+                ty,
+                row_bytes: rb,
+            };
+            for &batch in &[1usize, 2, 5, 8] {
+                let x = make_values(batch * cols, 2 + batch);
+                let mut out = vec![0.0f32; batch * sub_rows];
+                matmul_batch_view(&view, row_start, &x, batch, &mut out).unwrap();
+                let mut expected = vec![0.0f32; batch * sub_rows];
+                for b in 0..batch {
+                    matvec_view(
+                        &view,
+                        row_start,
+                        &x[b * cols..(b + 1) * cols],
+                        &mut expected[b * sub_rows..(b + 1) * sub_rows],
+                    )
+                    .unwrap();
+                }
+                if batch == 1 {
+                    assert_eq!(out, expected, "{ty:?} batch 1 must match exactly");
+                }
+                let max_diff = out
+                    .iter()
+                    .zip(&expected)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_diff <= 1e-4,
+                    "{ty:?} batch {batch}: max diff {max_diff}"
+                );
+            }
         }
     }
-    if let Some(cap) = cfg.final_logit_softcap {
-        for l in scratch.logits.iter_mut() {
-            *l = cap * (*l / cap).tanh();
+
+    #[test]
+    fn matmul_batch_parallel_path_matches_rowwise() {
+        let cols = 256usize;
+        let rows = 600usize;
+        let row_start = 10usize;
+        let sub_rows = 500usize;
+        let batch = 8usize;
+        let ty = GgmlType::Q8_0;
+        let weights = make_values(rows * cols, 3);
+        let bytes = encode_f32(&weights, ty).unwrap();
+        let rb = cols / ty.block_size() * ty.type_size();
+        let view = MatView {
+            bytes: &bytes,
+            rows,
+            cols,
+            ty,
+            row_bytes: rb,
+        };
+        let x = make_values(batch * cols, 4);
+        let mut out = vec![0.0f32; batch * sub_rows];
+        matmul_batch_view(&view, row_start, &x, batch, &mut out).unwrap();
+        // Row-wise reference using the parallel matvec path (large matrix).
+        let mut expected = vec![0.0f32; batch * sub_rows];
+        for b in 0..batch {
+            matvec_view(
+                &view,
+                row_start,
+                &x[b * cols..(b + 1) * cols],
+                &mut expected[b * sub_rows..(b + 1) * sub_rows],
+            )
+            .unwrap();
+        }
+        let max_diff = out
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_diff <= 1e-4, "parallel batch max diff {max_diff}");
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn dot_avx2_matches_scalar() {
+        if !(std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma"))
+        {
+            return;
+        }
+        for &n in &[1usize, 3, 7, 8, 15, 16, 17, 31, 256, 896] {
+            let w = make_values(n, 7);
+            let x = make_values(n, 8);
+            let scalar = dot_f32_row(&w, &x);
+            let avx = unsafe { dot_f32_row_avx2(&w, &x) };
+            let tol = 1e-4 * (1.0 + scalar.abs());
+            assert!(
+                (scalar - avx).abs() <= tol,
+                "n={n}: scalar {scalar} avx2 {avx} diff {}",
+                (scalar - avx).abs()
+            );
         }
     }
-    Ok(())
+
+    #[test]
+    fn matmul_batch_rejects_bad_shapes() {
+        let cols = 64usize;
+        let rows = 4usize;
+        let ty = GgmlType::F32;
+        let weights = make_values(rows * cols, 5);
+        let bytes = encode_f32(&weights, ty).unwrap();
+        let view = MatView {
+            bytes: &bytes,
+            rows,
+            cols,
+            ty,
+            row_bytes: cols * 4,
+        };
+        let x_ok = vec![0.0f32; 2 * cols];
+        let mut out_ok = vec![0.0f32; 2 * 2];
+        assert!(matmul_batch_view(&view, 0, &x_ok, 0, &mut vec![]).is_err());
+        let mut out_bad_len = vec![0.0f32; 5];
+        assert!(matmul_batch_view(&view, 0, &x_ok, 2, &mut out_bad_len).is_err());
+        let x_bad = vec![0.0f32; cols];
+        assert!(matmul_batch_view(&view, 0, &x_bad, 2, &mut out_ok).is_err());
+        let mut out_too_many = vec![0.0f32; 2 * 3];
+        assert!(matmul_batch_view(&view, 2, &x_ok, 2, &mut out_too_many).is_err());
+        // Valid boundary: last two rows.
+        matmul_batch_view(&view, 2, &x_ok, 2, &mut out_ok).unwrap();
+    }
 }
