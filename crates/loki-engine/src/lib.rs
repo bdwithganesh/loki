@@ -10,6 +10,7 @@ pub mod grammar;
 mod par;
 pub mod planner;
 pub mod sampler;
+mod slot_cache;
 pub mod speculative;
 pub mod weights;
 
@@ -28,6 +29,7 @@ pub use planner::{
     plan_gpu_layers, GpuPlan, GpuPlanInput, DEFAULT_VRAM_BUDGET_MIB, VRAM_HEADROOM_PERCENT,
 };
 pub use sampler::{greedy_token, is_deterministic_greedy, sample_token, Rng, SamplingParams};
+pub use slot_cache::SlotSnapshotInfo;
 pub use speculative::{
     is_strong_acceptance, prompt_lookup, round_is_profitable, verify_greedy, DraftGate,
     SpeculativeMode, VerifyOutcome, DEFAULT_DRAFT_MAX, SPEC_MAX_DRAFTS,
@@ -79,6 +81,18 @@ pub enum EngineError {
     Template(String),
     #[error("inference error: {0}")]
     Inference(String),
+    #[error("slot {slot} does not exist (engine has {slots} slots)")]
+    SlotOutOfRange { slot: usize, slots: usize },
+    #[error("slot {slot} is busy")]
+    SlotBusy { slot: usize },
+    #[error("slot {slot} has no cached KV state")]
+    SlotCacheEmpty { slot: usize },
+    #[error("slot snapshot not found: {0}")]
+    SnapshotNotFound(String),
+    #[error("invalid slot snapshot: {0}")]
+    InvalidSnapshot(String),
+    #[error("slot snapshot I/O error: {0}")]
+    SnapshotIo(String),
     #[error("model state lock was poisoned")]
     LockPoisoned,
 }

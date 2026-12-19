@@ -16,6 +16,7 @@ use crate::forward::Runner;
 use crate::grammar::{JsonConstraint, JsonState, JsonTokenMasker};
 use crate::planner::{plan_gpu_layers, DEFAULT_VRAM_BUDGET_MIB, MIB};
 use crate::sampler::{greedy_token, is_deterministic_greedy, sample_token, Rng, SamplingParams};
+use crate::slot_cache::{self, SlotSnapshotInfo, SnapshotBackend, SnapshotFile, SnapshotHeader};
 use crate::speculative::{
     is_strong_acceptance, prompt_lookup, round_is_profitable, verify_greedy, DraftGate,
     SpeculativeMode, DEFAULT_DRAFT_MAX, SPEC_MAX_DRAFTS,
@@ -60,6 +61,11 @@ pub struct EngineOptions {
     pub draft_model: Option<PathBuf>,
     /// Maximum draft tokens proposed per speculative round (`1..=8`).
     pub draft_max: usize,
+    /// Optional directory for automatic disk persistence of each slot's
+    /// prompt KV cache. When set, `<fingerprint>-slot-<id>.lokikv` files are
+    /// loaded best-effort at startup and atomically updated after each
+    /// completed generation (and removed by cache erase/clear).
+    pub prompt_cache_dir: Option<PathBuf>,
 }
 
 impl Default for EngineOptions {
@@ -76,6 +82,7 @@ impl Default for EngineOptions {
             speculative: SpeculativeMode::default(),
             draft_model: None,
             draft_max: DEFAULT_DRAFT_MAX,
+            prompt_cache_dir: None,
         }
     }
 }
@@ -312,6 +319,63 @@ impl HybridRunner {
         }
         Ok(out)
     }
+
+    fn snapshot_kv_prefix(&mut self, rows: usize) -> Result<Vec<u8>, EngineError> {
+        let layer_bytes = {
+            let cfg = self.cpu.config();
+            slot_cache::layer_payload_bytes(cfg, rows, self.cpu.kv_type())
+                .ok_or_else(|| EngineError::InvalidSnapshot("KV snapshot size overflow".into()))?
+        };
+        let cpu_layers = self.cpu.kv_layers();
+        let cpu_bytes = layer_bytes
+            .checked_mul(cpu_layers)
+            .ok_or_else(|| EngineError::InvalidSnapshot("KV snapshot size overflow".into()))?;
+        let gpu_layers = self.gpu.num_layers();
+        let gpu_bytes = layer_bytes
+            .checked_mul(gpu_layers)
+            .ok_or_else(|| EngineError::InvalidSnapshot("KV snapshot size overflow".into()))?;
+        let mut out = Vec::with_capacity(cpu_bytes + gpu_bytes);
+        out.extend_from_slice(&self.cpu.snapshot_kv_prefix(rows)?);
+        out.extend_from_slice(&self.gpu.snapshot_kv_prefix(rows)?);
+        if out.len() != cpu_bytes + gpu_bytes {
+            return Err(EngineError::InvalidSnapshot(
+                "hybrid KV snapshot size mismatch between CPU and GPU slices".into(),
+            ));
+        }
+        Ok(out)
+    }
+
+    fn restore_kv_prefix(&mut self, rows: usize, payload: &[u8]) -> Result<(), EngineError> {
+        let layer_bytes = {
+            let cfg = self.cpu.config();
+            slot_cache::layer_payload_bytes(cfg, rows, self.cpu.kv_type())
+                .ok_or_else(|| EngineError::InvalidSnapshot("KV snapshot size overflow".into()))?
+        };
+        let cpu_layers = self.cpu.kv_layers();
+        let gpu_layers = self.gpu.num_layers();
+        let cpu_bytes = layer_bytes
+            .checked_mul(cpu_layers)
+            .ok_or_else(|| EngineError::InvalidSnapshot("KV snapshot size overflow".into()))?;
+        let gpu_bytes = layer_bytes
+            .checked_mul(gpu_layers)
+            .ok_or_else(|| EngineError::InvalidSnapshot("KV snapshot size overflow".into()))?;
+        if payload.len() != cpu_bytes + gpu_bytes {
+            return Err(EngineError::InvalidSnapshot(format!(
+                "KV payload has {} bytes but hybrid target layout expects {}",
+                payload.len(),
+                cpu_bytes + gpu_bytes
+            )));
+        }
+        // Validate both slices before mutating either side, so a failure cannot
+        // desynchronize the CPU prefix and GPU suffix caches.
+        self.cpu.restore_kv_prefix(rows, &payload[..cpu_bytes])?;
+        if let Err(e) = self.gpu.restore_kv_prefix(rows, &payload[cpu_bytes..]) {
+            self.cpu.reset();
+            self.gpu.reset();
+            return Err(e);
+        }
+        Ok(())
+    }
 }
 
 /// CPU, full-GPU or hybrid execution backend behind one engine slot.
@@ -361,6 +425,57 @@ impl RunnerBackend {
             RunnerBackend::Gpu(g) => g.kv_bytes(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Hybrid(h) => h.kv_bytes(),
+        }
+    }
+
+    fn kv_type(&self) -> KvCacheType {
+        match self {
+            RunnerBackend::Cpu(r) => r.kv_type(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Gpu(g) => g.kv_type(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Hybrid(h) => h.cpu.kv_type(),
+        }
+    }
+
+    fn snapshot_backend(&self) -> SnapshotBackend {
+        match self {
+            RunnerBackend::Cpu(_) => SnapshotBackend::Cpu,
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Gpu(_) => SnapshotBackend::Gpu,
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Hybrid(_) => SnapshotBackend::Hybrid,
+        }
+    }
+
+    /// Leading layers stored with CPU scale semantics / CPU KV storage.
+    fn snapshot_cpu_layers(&self) -> usize {
+        match self {
+            RunnerBackend::Cpu(r) => r.kv_layers(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Gpu(_) => 0,
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Hybrid(h) => h.cpu.kv_layers(),
+        }
+    }
+
+    fn snapshot_kv_prefix(&mut self, rows: usize) -> Result<Vec<u8>, EngineError> {
+        match self {
+            RunnerBackend::Cpu(r) => r.snapshot_kv_prefix(rows),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Gpu(g) => g.snapshot_kv_prefix(rows),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Hybrid(h) => h.snapshot_kv_prefix(rows),
+        }
+    }
+
+    fn restore_kv_prefix(&mut self, rows: usize, payload: &[u8]) -> Result<(), EngineError> {
+        match self {
+            RunnerBackend::Cpu(r) => r.restore_kv_prefix(rows, payload),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Gpu(g) => g.restore_kv_prefix(rows, payload),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Hybrid(h) => h.restore_kv_prefix(rows, payload),
         }
     }
 
@@ -798,6 +913,9 @@ struct Inner {
     pool_cv: Condvar,
     prompt_cache: bool,
     capacity: usize,
+    fingerprint: u64,
+    prompt_cache_dir: Option<PathBuf>,
+    warnings: Mutex<Vec<String>>,
     tokenizer: Tokenizer,
     config: ModelConfig,
     chat_template: Option<String>,
@@ -1107,6 +1225,16 @@ fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     i
 }
 
+impl Inner {
+    fn warn(&self, message: String) {
+        eprintln!("loki: prompt cache warning: {message}");
+        self.warnings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(message);
+    }
+}
+
 struct SlotGuard<'a> {
     inner: &'a Inner,
     index: usize,
@@ -1118,6 +1246,23 @@ struct SlotGuard<'a> {
 impl Drop for SlotGuard<'_> {
     fn drop(&mut self) {
         let tokens = std::mem::take(&mut self.kv_tokens);
+        if self.inner.prompt_cache {
+            if let Some(dir) = &self.inner.prompt_cache_dir {
+                let path = slot_cache::auto_cache_path(dir, self.inner.fingerprint, self.index);
+                let result = if tokens.is_empty() {
+                    slot_cache::remove_snapshot_file(&path)
+                } else {
+                    build_slot_snapshot(self.inner, &mut *self.runner, &tokens)
+                        .and_then(|(_, bytes)| slot_cache::write_snapshot_file(&path, &bytes))
+                };
+                if let Err(e) = result {
+                    self.inner.warn(format!(
+                        "failed to persist prompt cache '{}': {e}",
+                        path.display()
+                    ));
+                }
+            }
+        }
         let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
         if self.inner.prompt_cache {
             pool.cache_tokens[self.index] = tokens;
@@ -1129,6 +1274,230 @@ impl Drop for SlotGuard<'_> {
         drop(pool);
         self.inner.pool_cv.notify_one();
     }
+}
+
+fn slot_snapshot_info(header: &SnapshotHeader, file_bytes: u64) -> SlotSnapshotInfo {
+    SlotSnapshotInfo {
+        tokens: header.tokens as usize,
+        capacity: header.capacity as usize,
+        layers: header.n_layer as usize,
+        kv_type: header.kv_type.to_string(),
+        backend: header.backend.as_str().to_string(),
+        bytes: file_bytes,
+        payload_bytes: header.payload_len,
+    }
+}
+
+/// Build a complete snapshot file (header + token ids + KV rows) for the
+/// given runner and cached token prefix.
+fn build_slot_snapshot(
+    inner: &Inner,
+    runner: &mut RunnerBackend,
+    tokens: &[u32],
+) -> Result<(SnapshotHeader, Vec<u8>), EngineError> {
+    if tokens.is_empty() {
+        return Err(EngineError::InvalidSnapshot(
+            "cannot save an empty slot cache".into(),
+        ));
+    }
+    let position = runner.position();
+    if position != tokens.len() {
+        return Err(EngineError::Inference(format!(
+            "slot KV position {position} does not match cached token count {}",
+            tokens.len()
+        )));
+    }
+    if tokens.len() > inner.capacity {
+        return Err(EngineError::ContextLengthExceeded {
+            needed: tokens.len(),
+            capacity: inner.capacity,
+        });
+    }
+    let kv_type = runner.kv_type();
+    let kv_payload = runner.snapshot_kv_prefix(tokens.len())?;
+    let expected_kv = slot_cache::expected_payload_bytes(&inner.config, tokens.len(), kv_type)
+        .ok_or_else(|| EngineError::InvalidSnapshot("snapshot size overflow".into()))?;
+    if kv_payload.len() != expected_kv {
+        return Err(EngineError::InvalidSnapshot(format!(
+            "backend KV snapshot has {} bytes, expected {expected_kv}",
+            kv_payload.len()
+        )));
+    }
+    let total_payload = tokens
+        .len()
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(kv_payload.len()))
+        .ok_or_else(|| EngineError::InvalidSnapshot("snapshot payload size overflow".into()))?;
+    let header = SnapshotHeader::new(
+        runner.snapshot_backend(),
+        kv_type,
+        inner.fingerprint,
+        &inner.config,
+        runner.snapshot_cpu_layers(),
+        inner.capacity,
+        tokens.len(),
+        total_payload as u64,
+    )?;
+    let mut payload = Vec::with_capacity(total_payload);
+    for &token in tokens {
+        payload.extend_from_slice(&token.to_le_bytes());
+    }
+    payload.extend_from_slice(&kv_payload);
+    let bytes = slot_cache::encode_snapshot(header, &payload)?;
+    Ok((header, bytes))
+}
+
+/// Validate a snapshot header against the current engine/model/runner layout.
+fn validate_snapshot_target(
+    cfg: &ModelConfig,
+    capacity: usize,
+    fingerprint: u64,
+    backend: SnapshotBackend,
+    cpu_layers: usize,
+    kv_type: KvCacheType,
+    header: &SnapshotHeader,
+) -> Result<(), EngineError> {
+    if header.fingerprint != fingerprint {
+        return Err(EngineError::InvalidSnapshot(format!(
+            "snapshot is for a different model (snapshot fingerprint {:016x}, current {:016x})",
+            header.fingerprint, fingerprint
+        )));
+    }
+    if header.backend != backend {
+        return Err(EngineError::InvalidSnapshot(format!(
+            "snapshot backend '{}' does not match the current backend '{}'",
+            header.backend.as_str(),
+            backend.as_str()
+        )));
+    }
+    if header.kv_type != kv_type {
+        return Err(EngineError::InvalidSnapshot(format!(
+            "snapshot KV type '{}' does not match the current KV type '{}'",
+            header.kv_type, kv_type
+        )));
+    }
+    if header.n_layer as usize != cfg.n_layer || header.cpu_layers as usize != cpu_layers {
+        return Err(EngineError::InvalidSnapshot(format!(
+            "snapshot layer layout (n_layer {}, cpu_layers {}) does not match current layout (n_layer {}, cpu_layers {cpu_layers})",
+            header.n_layer, header.cpu_layers, cfg.n_layer
+        )));
+    }
+    if header.n_head as usize != cfg.n_head
+        || header.n_head_kv as usize != cfg.n_head_kv
+        || header.key_len as usize != cfg.key_len
+        || header.value_len as usize != cfg.value_len
+        || header.n_embd as usize != cfg.n_embd
+    {
+        return Err(EngineError::InvalidSnapshot(
+            "snapshot attention/embedding dimensions do not match the current model".into(),
+        ));
+    }
+    let tokens = header.tokens as usize;
+    if tokens > capacity {
+        return Err(EngineError::InvalidSnapshot(format!(
+            "snapshot has {tokens} cached tokens but the engine capacity is {capacity}"
+        )));
+    }
+    let expected_kv = slot_cache::expected_payload_bytes(cfg, tokens, kv_type)
+        .ok_or_else(|| EngineError::InvalidSnapshot("snapshot size overflow".into()))?;
+    let expected_total = tokens
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(expected_kv))
+        .ok_or_else(|| EngineError::InvalidSnapshot("snapshot size overflow".into()))?;
+    if expected_total as u64 != header.payload_len {
+        return Err(EngineError::InvalidSnapshot(format!(
+            "snapshot payload length {} does not match the current model layout (expected {expected_total})",
+            header.payload_len
+        )));
+    }
+    Ok(())
+}
+
+/// Validate and restore a snapshot file into an idle runner without touching
+/// the slot pool. All checks complete before the runner is mutated.
+fn restore_snapshot_into(
+    inner: &Inner,
+    runner: &mut RunnerBackend,
+    path: &Path,
+) -> Result<(SlotSnapshotInfo, Vec<u32>), EngineError> {
+    let file = SnapshotFile::open(path)?;
+    let header = file.header;
+    validate_snapshot_target(
+        &inner.config,
+        inner.capacity,
+        inner.fingerprint,
+        runner.snapshot_backend(),
+        runner.snapshot_cpu_layers(),
+        runner.kv_type(),
+        &header,
+    )?;
+    let payload = file.read_payload(path)?;
+    let rows = header.tokens as usize;
+    let token_bytes = rows
+        .checked_mul(4)
+        .ok_or_else(|| EngineError::InvalidSnapshot("snapshot token table overflow".into()))?;
+    if payload.len() != header.payload_len as usize || payload.len() < token_bytes {
+        return Err(EngineError::InvalidSnapshot(
+            "snapshot payload length is inconsistent with the token table".into(),
+        ));
+    }
+    let mut tokens = Vec::with_capacity(rows);
+    for chunk in payload[..token_bytes].chunks_exact(4) {
+        let token = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if token as usize >= inner.config.n_vocab {
+            return Err(EngineError::InvalidSnapshot(format!(
+                "snapshot token id {token} is outside the model vocabulary ({})",
+                inner.config.n_vocab
+            )));
+        }
+        tokens.push(token);
+    }
+    let kv_payload = &payload[token_bytes..];
+    let expected_kv = slot_cache::expected_payload_bytes(&inner.config, rows, header.kv_type)
+        .ok_or_else(|| EngineError::InvalidSnapshot("snapshot size overflow".into()))?;
+    if kv_payload.len() != expected_kv {
+        return Err(EngineError::InvalidSnapshot(format!(
+            "snapshot KV payload has {} bytes, expected {expected_kv}",
+            kv_payload.len()
+        )));
+    }
+    runner.restore_kv_prefix(rows, kv_payload)?;
+    Ok((slot_snapshot_info(&header, file.file_len), tokens))
+}
+
+/// Reserve an idle slot for a non-generation operation (save/restore/erase).
+/// Marks it busy and removes it from the free list until [`finish_slot_op`].
+fn reserve_slot_for_op<'a>(
+    inner: &'a Inner,
+    slot: usize,
+) -> Result<MutexGuard<'a, RunnerBackend>, EngineError> {
+    let mut pool = inner.pool.lock().unwrap_or_else(|e| e.into_inner());
+    let slots = inner.slots.len();
+    if slot >= slots {
+        return Err(EngineError::SlotOutOfRange { slot, slots });
+    }
+    if pool.busy[slot] {
+        return Err(EngineError::SlotBusy { slot });
+    }
+    pool.busy[slot] = true;
+    if let Some(pos) = pool.free.iter().position(|&i| i == slot) {
+        pool.free.remove(pos);
+    }
+    drop(pool);
+    Ok(inner.slots[slot].lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+fn finish_slot_op(inner: &Inner, slot: usize, cache_update: Option<Vec<u32>>) {
+    let mut pool = inner.pool.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tokens) = cache_update {
+        pool.cache_tokens[slot] = tokens;
+    }
+    pool.busy[slot] = false;
+    if !pool.free.contains(&slot) {
+        pool.free.push(slot);
+    }
+    drop(pool);
+    inner.pool_cv.notify_one();
 }
 
 fn acquire_slot<'a>(inner: &'a Inner, prompt_ids: &[u32]) -> SlotGuard<'a> {
@@ -1175,6 +1544,8 @@ impl Engine {
         let gguf = Arc::new(GgufFile::open(path)?);
         let tokenizer = Tokenizer::from_gguf(&gguf)?;
         let config = ModelConfig::from_gguf(&gguf)?;
+        let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let fingerprint = slot_cache::model_fingerprint(&gguf, &config, file_size);
         if tokenizer.vocab_size() != config.n_vocab {
             return Err(EngineError::VocabMismatch {
                 tokenizer: tokenizer.vocab_size(),
@@ -1289,22 +1660,77 @@ impl Engine {
             busy: vec![false; slot_count],
             cache_tokens: vec![Vec::new(); slot_count],
         };
-        Ok(Self {
-            inner: Arc::new(Inner {
-                slots,
-                pool: Mutex::new(pool),
-                pool_cv: Condvar::new(),
-                prompt_cache: options.prompt_cache,
-                capacity,
-                tokenizer,
-                config,
-                chat_template,
-                info,
-                speculative: mode,
-                draft_max: options.draft_max,
-                draft,
-            }),
-        })
+        let inner = Inner {
+            slots,
+            pool: Mutex::new(pool),
+            pool_cv: Condvar::new(),
+            prompt_cache: options.prompt_cache,
+            capacity,
+            fingerprint,
+            prompt_cache_dir: options.prompt_cache_dir.clone(),
+            warnings: Mutex::new(Vec::new()),
+            tokenizer,
+            config,
+            chat_template,
+            info,
+            speculative: mode,
+            draft_max: options.draft_max,
+            draft,
+        };
+        let engine = Self {
+            inner: Arc::new(inner),
+        };
+        engine.load_persisted_slots();
+        Ok(engine)
+    }
+
+    /// Best-effort startup load of auto-persisted slot snapshots. Missing
+    /// files are ignored silently; corrupt or mismatched files produce a
+    /// recorded warning and leave the slot empty instead of failing startup.
+    fn load_persisted_slots(&self) {
+        let Some(dir) = self.inner.prompt_cache_dir.clone() else {
+            return;
+        };
+        if !self.inner.prompt_cache {
+            return;
+        }
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.inner.warn(format!(
+                "failed to create prompt cache directory '{}': {e}",
+                dir.display()
+            ));
+            return;
+        }
+        for slot in 0..self.inner.slots.len() {
+            let path = slot_cache::auto_cache_path(&dir, self.inner.fingerprint, slot);
+            if !path.exists() {
+                continue;
+            }
+            let mut runner = self.inner.slots[slot]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match restore_snapshot_into(&self.inner, &mut runner, &path) {
+                Ok((_, tokens)) => {
+                    let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
+                    pool.cache_tokens[slot] = tokens;
+                }
+                Err(e) => {
+                    drop(runner);
+                    self.inner
+                        .warn(format!("ignoring prompt cache '{}': {e}", path.display()));
+                }
+            }
+        }
+    }
+
+    /// Warnings recorded while loading or persisting automatic prompt-cache
+    /// files (for example corrupt/mismatched snapshots ignored at startup).
+    pub fn persistence_warnings(&self) -> Vec<String> {
+        self.inner
+            .warnings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Effective speculative decoding mode configured for this engine
@@ -1336,11 +1762,101 @@ impl Engine {
     }
 
     /// Forget every cached prompt prefix. Call while no request is running.
+    ///
+    /// When automatic prompt-cache persistence is configured, the on-disk
+    /// auto-persist snapshot files for this model are removed as well so a
+    /// restart does not resurrect cleared caches.
     pub fn clear_prompt_cache(&self) {
-        let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
-        for tokens in pool.cache_tokens.iter_mut() {
-            tokens.clear();
+        {
+            let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
+            for tokens in pool.cache_tokens.iter_mut() {
+                tokens.clear();
+            }
         }
+        if let Some(dir) = &self.inner.prompt_cache_dir {
+            for slot in 0..self.inner.slots.len() {
+                let path = slot_cache::auto_cache_path(dir, self.inner.fingerprint, slot);
+                if let Err(e) = slot_cache::remove_snapshot_file(&path) {
+                    self.inner.warn(format!(
+                        "failed to remove prompt cache '{}': {e}",
+                        path.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Save an idle slot's cached token prefix and KV rows to `path` in the
+    /// versioned, checksummed snapshot format (`LOKI-KV1`).
+    ///
+    /// Returns [`EngineError::SlotBusy`] while a request owns the slot,
+    /// [`EngineError::SlotCacheEmpty`] when the slot has no cached tokens, and
+    /// [`EngineError::SnapshotIo`] on filesystem errors. The write is atomic
+    /// (temp file + fsync + rename) and parent directories are created.
+    pub fn save_slot_to(
+        &self,
+        slot_id: usize,
+        path: &Path,
+    ) -> Result<SlotSnapshotInfo, EngineError> {
+        let mut runner = reserve_slot_for_op(&self.inner, slot_id)?;
+        let result = (|| -> Result<SlotSnapshotInfo, EngineError> {
+            let tokens = {
+                let pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
+                pool.cache_tokens[slot_id].clone()
+            };
+            if tokens.is_empty() {
+                return Err(EngineError::SlotCacheEmpty { slot: slot_id });
+            }
+            let (header, bytes) = build_slot_snapshot(&self.inner, &mut runner, &tokens)?;
+            slot_cache::write_snapshot_file(path, &bytes)?;
+            Ok(slot_snapshot_info(&header, bytes.len() as u64))
+        })();
+        drop(runner);
+        finish_slot_op(&self.inner, slot_id, None);
+        result
+    }
+
+    /// Restore a snapshot file created by [`Engine::save_slot_to`] (or the
+    /// automatic persistence writer) into an idle slot. The slot's KV cache
+    /// rows and position are replaced, and its cached token prefix is set to
+    /// the snapshot's tokens so subsequent matching prompts reuse the prefix.
+    ///
+    /// Validation (model fingerprint, backend kind, KV type, layer split,
+    /// dimensions, token count vs. capacity, token ids, payload length,
+    /// checksum) completes before modifying the slot. On any error the slot's
+    /// existing cache is left untouched.
+    pub fn restore_slot_from(
+        &self,
+        slot_id: usize,
+        path: &Path,
+    ) -> Result<SlotSnapshotInfo, EngineError> {
+        let mut runner = reserve_slot_for_op(&self.inner, slot_id)?;
+        let mut cache_update = None;
+        let result = (|| -> Result<SlotSnapshotInfo, EngineError> {
+            let (info, tokens) = restore_snapshot_into(&self.inner, &mut runner, path)?;
+            cache_update = Some(tokens);
+            Ok(info)
+        })();
+        drop(runner);
+        finish_slot_op(&self.inner, slot_id, cache_update);
+        result
+    }
+
+    /// Clear one idle slot's cached KV state (position reset to 0 and cached
+    /// tokens cleared). If automatic persistence is configured, the slot's
+    /// auto-persist file is removed as well. Manual snapshot files under
+    /// `--slot-save-path` are unaffected.
+    pub fn erase_slot_cache(&self, slot_id: usize) -> Result<(), EngineError> {
+        let mut runner = reserve_slot_for_op(&self.inner, slot_id)?;
+        runner.reset();
+        drop(runner);
+        let mut result = Ok(());
+        if let Some(dir) = &self.inner.prompt_cache_dir {
+            let path = slot_cache::auto_cache_path(dir, self.inner.fingerprint, slot_id);
+            result = slot_cache::remove_snapshot_file(&path);
+        }
+        finish_slot_op(&self.inner, slot_id, Some(Vec::new()));
+        result
     }
 
     pub fn info(&self) -> &ModelInfo {
@@ -2116,5 +2632,409 @@ mod tests {
         .unwrap();
         assert_eq!(calls, vec![(5, 0, false), (6, 1, false), (7, 2, false)]);
         assert_eq!(out, None);
+    }
+
+    use loki_gguf::{GgmlType, GgufBuilder, Value};
+
+    fn temp_test_path(name: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "loki-engine-slot-test-{}-{}",
+            std::process::id(),
+            n
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(name)
+    }
+
+    fn add_f32(b: &mut GgufBuilder, name: &str, dims: &[u64], values: Vec<f32>) {
+        b.add_f32_tensor(name, dims, GgmlType::F32, &values)
+            .unwrap();
+    }
+
+    /// Build a tiny 2-layer llama GGUF (CPU, n_vocab=32) for engine tests.
+    fn write_tiny_llama_model(path: &Path) {
+        const N_VOCAB: usize = 32;
+        const E: usize = 16;
+        const N_LAYER: usize = 2;
+        const N_HEAD: usize = 2;
+        const N_HEAD_KV: usize = 1;
+        const KEY_LEN: usize = 8;
+        const VALUE_LEN: usize = 8;
+        const N_FF: usize = 16;
+
+        let mut b = GgufBuilder::new();
+        b.add_metadata("general.architecture", Value::String("llama".into()));
+        b.add_metadata("general.name", Value::String("tiny-test".into()));
+        b.add_metadata("llama.embedding_length", Value::U32(E as u32));
+        b.add_metadata("llama.block_count", Value::U32(N_LAYER as u32));
+        b.add_metadata("llama.attention.head_count", Value::U32(N_HEAD as u32));
+        b.add_metadata(
+            "llama.attention.head_count_kv",
+            Value::U32(N_HEAD_KV as u32),
+        );
+        b.add_metadata("llama.attention.key_length", Value::U32(KEY_LEN as u32));
+        b.add_metadata("llama.attention.value_length", Value::U32(VALUE_LEN as u32));
+        b.add_metadata("llama.feed_forward_length", Value::U32(N_FF as u32));
+        b.add_metadata("llama.context_length", Value::U32(64));
+        b.add_metadata("llama.rope.dimension_count", Value::U32(KEY_LEN as u32));
+        b.add_metadata("tokenizer.ggml.model", Value::String("llama".into()));
+        b.add_metadata(
+            "tokenizer.ggml.tokens",
+            Value::Array {
+                ty: 8,
+                values: (0..N_VOCAB)
+                    .map(|i| Value::String(format!("t{i}")))
+                    .collect(),
+            },
+        );
+        b.add_metadata(
+            "tokenizer.ggml.scores",
+            Value::Array {
+                ty: 6,
+                values: (0..N_VOCAB).map(|_| Value::F32(0.0)).collect(),
+            },
+        );
+        b.add_metadata(
+            "tokenizer.ggml.token_type",
+            Value::Array {
+                ty: 5,
+                values: (0..N_VOCAB).map(|_| Value::I32(1)).collect(),
+            },
+        );
+        b.add_metadata("tokenizer.ggml.bos_token_id", Value::U32(1));
+
+        let vals = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    let v = ((i * 17 + seed * 31 + 5) % 29) as f32 - 14.0;
+                    v * 0.01
+                })
+                .collect()
+        };
+        let q_dim = N_HEAD * KEY_LEN;
+        let kv_dim = N_HEAD_KV * KEY_LEN;
+        let v_dim = N_HEAD_KV * VALUE_LEN;
+        let o_dim = N_HEAD * VALUE_LEN;
+        add_f32(
+            &mut b,
+            "token_embd.weight",
+            &[E as u64, N_VOCAB as u64],
+            vals(E * N_VOCAB, 1),
+        );
+        add_f32(&mut b, "output_norm.weight", &[E as u64], vec![1.0; E]);
+        add_f32(
+            &mut b,
+            "output.weight",
+            &[E as u64, N_VOCAB as u64],
+            vals(E * N_VOCAB, 2),
+        );
+        for l in 0..N_LAYER {
+            let p = |s: &str| format!("blk.{l}.{s}");
+            let layer_vals = |n: usize, seed: usize| vals(n, seed + l * 37);
+            add_f32(&mut b, &p("attn_norm.weight"), &[E as u64], vec![1.0; E]);
+            add_f32(&mut b, &p("ffn_norm.weight"), &[E as u64], vec![1.0; E]);
+            add_f32(
+                &mut b,
+                &p("attn_q.weight"),
+                &[E as u64, q_dim as u64],
+                layer_vals(E * q_dim, 3),
+            );
+            add_f32(
+                &mut b,
+                &p("attn_k.weight"),
+                &[E as u64, kv_dim as u64],
+                layer_vals(E * kv_dim, 4),
+            );
+            add_f32(
+                &mut b,
+                &p("attn_v.weight"),
+                &[E as u64, v_dim as u64],
+                layer_vals(E * v_dim, 5),
+            );
+            add_f32(
+                &mut b,
+                &p("attn_output.weight"),
+                &[o_dim as u64, E as u64],
+                layer_vals(o_dim * E, 6),
+            );
+            add_f32(
+                &mut b,
+                &p("ffn_gate.weight"),
+                &[E as u64, N_FF as u64],
+                layer_vals(E * N_FF, 7),
+            );
+            add_f32(
+                &mut b,
+                &p("ffn_up.weight"),
+                &[E as u64, N_FF as u64],
+                layer_vals(E * N_FF, 8),
+            );
+            add_f32(
+                &mut b,
+                &p("ffn_down.weight"),
+                &[N_FF as u64, E as u64],
+                layer_vals(N_FF * E, 9),
+            );
+        }
+        let bytes = b.build().unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn tiny_engine(
+        model: &Path,
+        slots: usize,
+        kv_type: KvCacheType,
+        prompt_cache_dir: Option<PathBuf>,
+    ) -> Engine {
+        Engine::load(
+            model,
+            EngineOptions {
+                context_size: Some(32),
+                device: Device::Cpu,
+                max_slots: slots,
+                prompt_cache: true,
+                gpu_weights: GpuWeightFormat::F16,
+                gpu_layers: GpuLayers::Fixed(0),
+                kv_type,
+                vram_budget_mib: None,
+                speculative: SpeculativeMode::Off,
+                draft_model: None,
+                draft_max: DEFAULT_DRAFT_MAX,
+                prompt_cache_dir,
+            },
+        )
+        .unwrap()
+    }
+
+    fn tiny_request(tokens: Vec<u32>) -> GenerateRequest {
+        GenerateRequest {
+            prompt: String::new(),
+            prompt_tokens: Some(tokens),
+            params: SamplingParams::greedy(4),
+            parse_reasoning: false,
+            json_constraint: None,
+        }
+    }
+
+    #[test]
+    fn slot_snapshot_save_restore_erase_busy_and_auto_persistence() {
+        let model = temp_test_path("tiny.gguf");
+        write_tiny_llama_model(&model);
+        let cache_dir = model.parent().unwrap().join("pcache");
+        let manual_path = model.parent().unwrap().join("manual-slot.lokikv");
+        let prompt = vec![3u32, 4, 5, 6];
+        let saved_tokens;
+
+        {
+            let engine = tiny_engine(&model, 2, KvCacheType::F16, Some(cache_dir.clone()));
+            assert!(engine.persistence_warnings().is_empty());
+            let first = engine.generate_text(&tiny_request(prompt.clone())).unwrap();
+            assert_eq!(first.stats.cached_prompt_tokens, 0);
+            let statuses = engine.slot_statuses();
+            let used = statuses.iter().find(|s| s.cached_tokens > 0).unwrap().id;
+            saved_tokens = statuses[used].cached_tokens;
+            assert!(saved_tokens >= prompt.len());
+            let auto_path = slot_cache::auto_cache_path(&cache_dir, engine.inner.fingerprint, used);
+            assert!(auto_path.exists(), "auto-persist file should be written");
+
+            // Second identical request reuses the cached prefix in memory.
+            let second = engine.generate_text(&tiny_request(prompt.clone())).unwrap();
+            assert_eq!(second.stats.cached_prompt_tokens, prompt.len() - 1);
+            assert_eq!(second.tokens, first.tokens);
+
+            // Manual save captures the slot, including tokens + KV rows.
+            let info = engine.save_slot_to(used, &manual_path).unwrap();
+            assert_eq!(info.tokens, saved_tokens);
+            assert_eq!(info.kv_type, "f16");
+            assert_eq!(info.backend, "cpu");
+            assert_eq!(info.layers, 2);
+            assert!(manual_path.exists());
+            assert_eq!(std::fs::metadata(&manual_path).unwrap().len(), info.bytes);
+
+            // Save on an empty slot is rejected with SlotCacheEmpty.
+            let empty_slot = 1 - used;
+            assert!(matches!(
+                engine.save_slot_to(empty_slot, &manual_path),
+                Err(EngineError::SlotCacheEmpty { .. })
+            ));
+
+            // Erase clears memory + the auto-persist file; recompute matches.
+            engine.erase_slot_cache(used).unwrap();
+            assert!(!auto_path.exists());
+            assert_eq!(engine.slot_statuses()[used].cached_tokens, 0);
+            let after_erase = engine.generate_text(&tiny_request(prompt.clone())).unwrap();
+            assert_eq!(after_erase.stats.cached_prompt_tokens, 0);
+            assert_eq!(after_erase.tokens, first.tokens);
+
+            // Restore brings the cached prefix back.
+            let restored = engine.restore_slot_from(used, &manual_path).unwrap();
+            assert_eq!(restored.tokens, saved_tokens);
+            assert_eq!(engine.slot_statuses()[used].cached_tokens, saved_tokens);
+            let after_restore = engine.generate_text(&tiny_request(prompt.clone())).unwrap();
+            assert_eq!(after_restore.stats.cached_prompt_tokens, prompt.len() - 1);
+            assert_eq!(after_restore.tokens, first.tokens);
+
+            // Unknown slot ids are rejected by all slot operations.
+            for err in [
+                engine.save_slot_to(99, &manual_path).unwrap_err(),
+                engine.restore_slot_from(99, &manual_path).unwrap_err(),
+                engine.erase_slot_cache(99).unwrap_err(),
+            ] {
+                assert!(matches!(err, EngineError::SlotOutOfRange { .. }));
+            }
+
+            // Busy slot refusal (mark the used slot as owned by a request).
+            {
+                let mut pool = engine.inner.pool.lock().unwrap();
+                pool.busy[used] = true;
+                pool.free.retain(|&i| i != used);
+            }
+            assert!(matches!(
+                engine.save_slot_to(used, &manual_path),
+                Err(EngineError::SlotBusy { .. })
+            ));
+            assert!(matches!(
+                engine.restore_slot_from(used, &manual_path),
+                Err(EngineError::SlotBusy { .. })
+            ));
+            assert!(matches!(
+                engine.erase_slot_cache(used),
+                Err(EngineError::SlotBusy { .. })
+            ));
+            {
+                let mut pool = engine.inner.pool.lock().unwrap();
+                pool.busy[used] = false;
+                pool.free.push(used);
+            }
+
+            // Corrupt/truncated file is rejected cleanly and leaves the slot
+            // cache intact.
+            let corrupt = model.parent().unwrap().join("corrupt.lokikv");
+            std::fs::write(&corrupt, b"LOKI-KV1 truncated").unwrap();
+            let before = engine.slot_statuses()[used].cached_tokens;
+            let err = engine.restore_slot_from(used, &corrupt).unwrap_err();
+            assert!(matches!(err, EngineError::InvalidSnapshot(_)));
+            assert_eq!(engine.slot_statuses()[used].cached_tokens, before);
+
+            // Tampered fingerprint/header is rejected.
+            let mut bytes = std::fs::read(&manual_path).unwrap();
+            bytes[16] ^= 0xff;
+            std::fs::write(&corrupt, &bytes).unwrap();
+            assert!(engine.restore_slot_from(used, &corrupt).is_err());
+            let missing = model.parent().unwrap().join("missing.lokikv");
+            assert!(matches!(
+                engine.restore_slot_from(used, &missing),
+                Err(EngineError::SnapshotNotFound(_))
+            ));
+
+            // Ensure an auto-persist file exists for the restart test (the
+            // second slot may hold an identical cached prefix).
+            let _ = engine.generate_text(&tiny_request(prompt.clone())).unwrap();
+            let auto_files = std::fs::read_dir(&cache_dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.path().extension().is_some_and(|x| x == "lokikv"))
+                .count();
+            assert!(auto_files >= 1, "auto-persist file should be written");
+            let info_after = engine.save_slot_to(used, &manual_path).unwrap();
+            assert_eq!(info_after.tokens, saved_tokens);
+        }
+
+        // Restart with the same prompt cache directory: a slot restores at load.
+        {
+            let engine = tiny_engine(&model, 2, KvCacheType::F16, Some(cache_dir.clone()));
+            assert!(
+                engine.persistence_warnings().is_empty(),
+                "unexpected warnings: {:?}",
+                engine.persistence_warnings()
+            );
+            let statuses = engine.slot_statuses();
+            let max_cached = statuses.iter().map(|s| s.cached_tokens).max().unwrap_or(0);
+            assert_eq!(max_cached, saved_tokens);
+            let out = engine.generate_text(&tiny_request(prompt.clone())).unwrap();
+            assert_eq!(out.stats.cached_prompt_tokens, prompt.len() - 1);
+
+            // Clear removes memory caches and auto-persist files; restart has
+            // no cached tokens.
+            engine.clear_prompt_cache();
+            assert!(engine.slot_statuses().iter().all(|s| s.cached_tokens == 0));
+            assert!(!slot_cache::auto_cache_path(&cache_dir, engine.inner.fingerprint, 0).exists());
+            assert!(!slot_cache::auto_cache_path(&cache_dir, engine.inner.fingerprint, 1).exists());
+        }
+        let corrupt_auto_path;
+        {
+            let engine = tiny_engine(&model, 2, KvCacheType::F16, Some(cache_dir.clone()));
+            assert!(engine.slot_statuses().iter().all(|s| s.cached_tokens == 0));
+            let out = engine.generate_text(&tiny_request(prompt.clone())).unwrap();
+            assert_eq!(out.stats.cached_prompt_tokens, 0);
+            let fp = engine.inner.fingerprint;
+            let used = engine
+                .slot_statuses()
+                .iter()
+                .find(|s| s.cached_tokens > 0)
+                .unwrap()
+                .id;
+            let path = slot_cache::auto_cache_path(&cache_dir, fp, used);
+            assert!(path.exists());
+            corrupt_auto_path = path;
+        }
+        std::fs::write(&corrupt_auto_path, b"not a valid snapshot").unwrap();
+
+        // Corrupt auto-persist file: engine still loads, records a warning,
+        // ignores the file and computes from scratch.
+        {
+            let engine = tiny_engine(&model, 2, KvCacheType::F16, Some(cache_dir.clone()));
+            assert!(!engine.persistence_warnings().is_empty());
+            assert!(engine.slot_statuses().iter().all(|s| s.cached_tokens == 0));
+            let out = engine.generate_text(&tiny_request(prompt.clone())).unwrap();
+            assert_eq!(out.stats.cached_prompt_tokens, 0);
+        }
+
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
+    }
+
+    #[test]
+    fn int8_kv_slot_snapshot_roundtrip_and_auto_persistence() {
+        let model = temp_test_path("tiny-i8.gguf");
+        write_tiny_llama_model(&model);
+        let cache_dir = model.parent().unwrap().join("pcache-i8");
+        let manual_path = model.parent().unwrap().join("i8.lokikv");
+        let prompt = vec![7u32, 8, 9, 10];
+        let expected_tokens;
+        {
+            let engine = tiny_engine(&model, 1, KvCacheType::Int8, Some(cache_dir.clone()));
+            let first = engine.generate_text(&tiny_request(prompt.clone())).unwrap();
+            expected_tokens = first.tokens.clone();
+            let statuses = engine.slot_statuses();
+            assert!(statuses[0].cached_tokens >= prompt.len());
+            let saved_tokens = statuses[0].cached_tokens;
+            let info = engine.save_slot_to(0, &manual_path).unwrap();
+            assert_eq!(info.tokens, saved_tokens);
+            assert_eq!(info.kv_type, "int8");
+
+            engine.erase_slot_cache(0).unwrap();
+            assert_eq!(engine.slot_statuses()[0].cached_tokens, 0);
+            let restore = engine.restore_slot_from(0, &manual_path).unwrap();
+            assert_eq!(restore.tokens, saved_tokens);
+            let out = engine.generate_text(&tiny_request(prompt.clone())).unwrap();
+            assert_eq!(out.stats.cached_prompt_tokens, prompt.len() - 1);
+            assert_eq!(out.tokens, expected_tokens);
+        }
+        // Restart restores int8 auto-persisted KV and reproduces the output.
+        {
+            let engine = tiny_engine(&model, 1, KvCacheType::Int8, Some(cache_dir.clone()));
+            assert!(
+                engine.persistence_warnings().is_empty(),
+                "unexpected warnings: {:?}",
+                engine.persistence_warnings()
+            );
+            assert!(engine.slot_statuses()[0].cached_tokens > 0);
+            let out = engine.generate_text(&tiny_request(prompt.clone())).unwrap();
+            assert_eq!(out.stats.cached_prompt_tokens, prompt.len() - 1);
+            assert_eq!(out.tokens, expected_tokens);
+        }
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
     }
 }

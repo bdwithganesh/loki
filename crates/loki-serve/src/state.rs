@@ -43,6 +43,12 @@ pub struct ServerConfig {
     pub draft_model: Option<PathBuf>,
     /// Maximum draft tokens proposed per speculative round.
     pub draft_max: usize,
+    /// Directory for automatic per-slot prompt KV cache persistence across
+    /// restarts (`--prompt-cache-dir`). `None` keeps the cache in memory only.
+    pub prompt_cache_dir: Option<PathBuf>,
+    /// Directory for manual `POST /slots/{id}?action=save|restore` snapshots
+    /// (`--slot-save-path`). Required for manual slot save/restore endpoints.
+    pub slot_save_path: Option<PathBuf>,
 }
 
 impl ServerConfig {
@@ -63,6 +69,8 @@ impl ServerConfig {
             speculative: SpeculativeMode::default(),
             draft_model: None,
             draft_max: DEFAULT_DRAFT_MAX,
+            prompt_cache_dir: None,
+            slot_save_path: None,
         }
     }
 }
@@ -463,6 +471,7 @@ pub fn spawn_model_load(
             speculative: state.config().speculative,
             draft_model: state.config().draft_model.clone(),
             draft_max: state.config().draft_max,
+            prompt_cache_dir: state.config().prompt_cache_dir.clone(),
         };
         match Engine::load(&model_path, options) {
             Ok(engine) => {

@@ -144,7 +144,26 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   requests. Cache hits are reported in OpenAI `usage.prompt_tokens_details.cached_tokens`, Anthropic
   `usage.cache_read_input_tokens`, llama.cpp `tokens_cached`, `/v1/load`
   `counters.reused_prompt_tokens`, `/metrics` (`loki:prefix_cache_hit_tokens_total`), and `/slots`.
-  `POST /v1/cache/clear` clears all slot prefix caches.
+  `POST /v1/cache/clear` clears all slot prefix caches and (when automatic persistence is enabled)
+  removes the model's on-disk auto-persist snapshot files.
+  - **Disk-persistent prompt cache + slot save/restore:** `--prompt-cache-dir DIR`
+    (`LOKI_PROMPT_CACHE_DIR`, serve) automatically persists each slot's token prefix + KV rows after
+    every completed generation to `<DIR>/<model-fingerprint>-slot-<id>.lokikv` (atomic temp file +
+    fsync + rename) and reloads matching files best-effort at startup; missing files are ignored,
+    while corrupt/mismatched files log a warning, leave the slot empty, and never fail startup.
+    `--slot-save-path DIR` (`LOKI_SLOT_SAVE_PATH`, serve) enables manual
+    `POST /slots/{id}?action=save|restore|erase` (optional `{"filename":"name.lokikv"}` body or
+    `filename` query parameter, default `slot-<id>.lokikv`). Snapshots use a versioned `LOKI-KV1`
+    format: 80-byte header (magic/version, CPU/GPU/hybrid backend kind + CPU-layer split, KV type,
+    FNV-1a model/layout fingerprint, dimensions, source capacity, token count, payload size,
+    FNV-1a checksum over header+payload), cached token ids and canonical per-layer f16/int8 KV rows
+    for `0..tokens` (int8 scales stored per KV head; reliable for f32/f16/int8 KV on CPU, full GPU
+    and hybrid). Filenames are sanitized to a single relative `[A-Za-z0-9._-]` name (no path
+    separators or `..`); restores reject truncated/corrupt/oversized/mismatched files with clear
+    errors without touching the slot, and validate model fingerprint, KV type, backend kind, layer
+    split, dimensions, token ids, checksum and token count against engine capacity. Slot
+    save/restore/erase require an idle non-empty slot (`404` unknown slot, `409` busy/empty,
+    `400` invalid filename/snapshot/action, `400` if `--slot-save-path` is not configured).
 - **Offload tiers today:** CPU mode reads the GGUF through mmap (demand-paged from disk to RAM, with
   shared page cache across slots); GPU mode keeps shared f16, f32 or q8_0 weights and per-slot packed
   f16 or int8 KV in VRAM; `--gpu-layers N` splits layers between CPU and GPU for hybrid offload and
@@ -296,6 +315,7 @@ Custom files can be downloaded with
 # optional: --device auto|cpu|gpu   --gpu-weights f16|f32|q8_0   --gpu-layers N|auto
 #           --kv-type f16|int8     --vram-budget-mib 12288
 #           --speculative off|auto|prompt|draft   --draft-model PATH|ID   --draft-max N
+#           --prompt-cache-dir DIR --slot-save-path DIR
 #           --max-concurrency 6   --api-key secret   --model-id my-model   --host 127.0.0.1
 ```
 
@@ -303,7 +323,9 @@ Global flags (`--device`, `--gpu-weights`, `--gpu-layers`, `--kv-type`, `--vram-
 `--speculative`, `--draft-model`, `--draft-max`) also read `LOKI_DEVICE`, `LOKI_GPU_WEIGHTS`,
 `LOKI_GPU_LAYERS`, `LOKI_KV_TYPE`, `LOKI_VRAM_BUDGET_MIB`, `LOKI_SPECULATIVE`, `LOKI_DRAFT_MODEL`,
 `LOKI_DRAFT_MAX`; `--draft-model` accepts a path, catalog id, or file name inside `--models-dir`
-(resolved before the server config is built). `loki serve` defaults to 6 concurrent slots. Each slot
+(resolved before the server config is built). Serve-only `--prompt-cache-dir DIR` and
+`--slot-save-path DIR` read `LOKI_PROMPT_CACHE_DIR` and `LOKI_SLOT_SAVE_PATH`; the startup log
+prints configured directories. `loki serve` defaults to 6 concurrent slots. Each slot
 holds one KV cache of `--ctx-size` tokens; size `--ctx-size` and `--max-concurrency` together to fit
 VRAM/RAM (GPU/CPU KV is 2 bytes/value in `f16` or ~1 byte/value + small per-head scales in `int8`).
 Requests sharing a prompt prefix on the same slot skip prefill for the cached prefix. With
@@ -343,8 +365,9 @@ curl http://127.0.0.1:8080/completion \
 | `GET /props` | llama.cpp-shaped server properties and default sampling |
 | `GET /metrics` | Prometheus text (`llamacpp:` and `loki:` series) |
 | `GET /slots` | per-slot busy state, cached prefix token count and retained flag |
+| `POST /slots/{id}?action=save|restore|erase` | manual slot KV snapshot save/restore/erase under `--slot-save-path`; optional `{"filename":"name.lokikv"}` body or `filename` query parameter (default `slot-<id>.lokikv`); `200` JSON with slot/tokens/bytes, `400` invalid filename/snapshot/action or no save path, `404` unknown slot or missing snapshot, `409` busy slot or empty cache; filename sanitized to a single relative `[A-Za-z0-9._-]` name, checksum/model/backend/KV validation before restore; erase also removes the slot's auto-persist file |
 | `GET /v1/load`, `GET /stats` | load snapshot and last-generation stats |
-| `POST /v1/cache/clear` | clears all slot prefix caches (returns `409` while a request is running) |
+| `POST /v1/cache/clear` | clears all slot prefix caches and (when `--prompt-cache-dir` is set) removes the model's auto-persist files (returns `409` while a request is running) |
 | `GET /v1/models`, `GET /v1/models/{id}` | model alias, context limits, modalities, `meta` |
 | `GET /v1/models/{id}/residency` | reports the model as `resident` (suspend unsupported) |
 | `POST /v1/chat/completions` | OpenAI chat, JSON or SSE, `stream_options.include_usage` |
@@ -654,6 +677,37 @@ Prompt-cache and concurrency verification (Qwen2.5-0.5B, GPU, 6 slots, ctx 1024)
 - Qwen3-0.6B with 6 GPU slots at 8192 context loaded and ran; a repeated chat reused 18 of 19
   prompt tokens.
 
+Disk-persistent prompt cache + slot save/restore API verified (Qwen2.5-0.5B, release, ctx 512,
+`temperature: 0`):
+- **CPU auto persistence (`--prompt-cache-dir`):** first request `cached_tokens: 0`, repeat `4`;
+  slot 0 auto-saved to `<fingerprint>-slot-0.lokikv` (98,416 bytes for 8 cached tokens including
+  token ids). Restarting the same server/dir restored `/slots` `n_prompt_tokens_cache: 8` and the
+  first request after restart reported `cached_tokens: 4` with identical output ` Paris. It is`.
+  Repeated chat reused `33` tokens after restart; a 4×paragraph prompt (59 cached tokens) reused
+  `55`. Corrupting the auto file and restarting still started the server, logged
+  `prompt cache warning: ... truncated (23 bytes, header needs 80)`, showed zero cached tokens and
+  produced `cached_tokens: 0`. `POST /v1/cache/clear` returned 200, emptied `/slots`, deleted the
+  auto file, and a further restart had `cached_tokens: 0`.
+- **GPU f16 + int8 KV + hybrid auto persistence:** full GPU f16 and `--kv-type int8` both saved and
+  restored (98,416 and 52,336 byte files), reporting `cached_tokens: 4` with identical output after
+  restart (`n_prompt_tokens_cache: 8`); hybrid `--gpu-layers 8` saved a 147,584-byte combined
+  CPU-prefix + GPU-suffix snapshot and restored `cached_tokens: 4` with identical output after
+  restart (`n_prompt_tokens_cache: 12`).
+- **Manual API:** on CPU and GPU f16, a 16-token prompt (` Paris. It is the largest city in Europe
+  and the second largest in the world`, 20 cached tokens, 245,920-byte snapshot) → `save` 200
+  `saved: true` + file exists (JSON filename, query filename, and default `slot-0.lokikv` forms);
+  `erase` 200 cleared the slot (`cached_tokens: 0` on recompute, identical output); `restore` 200
+  `tokens: 20`, next request reported `cached_tokens: 4` and byte-identical output. `../x`,
+  `sub/x`, `..`, `a\\b`, `.hidden`, empty filename → `400 invalid_filename`; invalid JSON → `400`;
+  corrupt/truncated file → `400 invalid_snapshot` (server stayed healthy, existing cache intact);
+  missing file → `404 snapshot_not_found`; slot 99 → `404` for save/restore/erase; unknown/missing
+  action → `400`; saving a busy slot during an in-flight request → `409 slot_busy`; save/restore
+  without `--slot-save-path` → `400 slot_save_not_configured` with
+  `slot save path not configured (--slot-save-path)`.
+- **Regression:** `--max-concurrency 6` server reported `total_slots: 6` in `/props` and six
+  `/slots` entries, repeated completion gave `cached_tokens` `0 → 4`, and `/v1/cache/clear`
+  returned 200 and reset the cache.
+
 Server verification against Qwen2.5-0.5B (and spot checks of Qwen3 thinking output over HTTP) covered: API-key auth (`Bearer` and `x-api-key`), `health`,
 `props`, `models` + doubled `/v1/v1` prefix, tokenize/detokenize round-trips, `apply-template`,
 non-stream and SSE chat completions (including `include_usage`), `/v1/completions` (`echo`),
@@ -709,8 +763,23 @@ ctx 1024, `temperature: 0`):
   run an independent sequence on their own KV/scratch buffers (GPU weights shared). GPU kernels from
   different requests serialize through one wgpu queue; there is no fused multi-sequence batch kernel
   or attention page sharing yet.
-- **Prompt cache is per-slot, in-memory/VRAM only:** no disk persistence across restarts, no
-  cross-slot sharing, no host-memory KV images, and no eviction policy beyond overwriting a slot.
+- **Prompt cache persistence is per-slot snapshot files, not a shared disk KV tier:** each slot
+  automatically saves its own token prefix + KV rows to `--prompt-cache-dir` after every completed
+  generation (write size/time is proportional to cached tokens × model KV rows; the write happens
+  synchronously before the slot is released) and manual `POST /slots/{id}?action=save|restore`
+  uses `--slot-save-path`. Snapshots restore only into the same backend family (CPU, full GPU or
+  hybrid), KV type and CPU/GPU layer split; CPU↔GPU/hybrid conversions and different hybrid layer
+  counts are rejected even for f16 because the header records the backend/layout and int8 scale
+  semantics are backend-specific. There is still no cross-slot sharing or prefix deduplication, no
+  host-memory KV images, no eviction policy beyond overwriting a slot, no compression of snapshot
+  files, and no resumable/partial snapshot loading (the whole file is validated and read before a
+  restore). Corrupt/mismatched auto-persist files are logged and ignored at startup; manual
+  restore errors leave the slot unchanged. `POST /v1/cache/clear` removes in-memory caches and the
+  current model's auto-persist files (manual snapshot files under `--slot-save-path` are untouched);
+  `erase` removes only that slot's auto-persist file. Saving an empty slot is rejected (`409`), and
+  slot operations require an idle slot. Auto-persist writes happen while holding the slot's KV state
+  and before freeing it, so a very large cached prefix adds save latency to the request that
+  produced it (small prompts are ~tens–hundreds of KB in practice).
 - **Speculative decoding caveats:** deterministic greedy requests only (`temperature <= 0` or
   `top_k == 1`; non-greedy requests never speculate). Batches are linear candidate chains of at most
   8 drafts (no tree attention, medusa/EAGLE heads or verification of multiple branches). Prompt-lookup
@@ -812,7 +881,11 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (195 workspace tests) cover GGUF round-trips/bounds and size-overflow rejection,
+Unit tests (205 workspace tests — GGUF 70, CLI 9, tokenizer 7, engine 72, registry 4, server 43,
+including 10 new slot-cache tests: snapshot header/checksum/truncation/oversized validation,
+KV-cache f16+int8 snapshot round-trip/exact scale bits, synthetic engine save/restore/erase/busy/
+auto-persist/int8/corrupt-file tests, fingerprint determinism/sensitivity, and filename sanitizer
+cases) cover GGUF round-trips/bounds and size-overflow rejection,
 dequantizers and encoders for every supported quant type, builder alignment validation, the GGUF
 re-quantizer (metadata/tensor preservation, overwrite/same-path protection, row-parallel order,
 small/large serial-parallel parity, recipe type promotion, fallback precedence/validation, strict

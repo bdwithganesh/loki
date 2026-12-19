@@ -26,6 +26,7 @@ pub fn router(state: AppState) -> Router {
         .route("/props", get(compat::props))
         .route("/metrics", get(compat::metrics))
         .route("/slots", get(compat::slots))
+        .route("/slots/{id}", post(compat::slot_action))
         .route("/stats", get(compat::stats))
         .route("/v1/load", get(compat::load_snapshot))
         .route("/v1/cache/clear", post(compat::clear_cache))
@@ -108,15 +109,28 @@ pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
         }
         _ => String::new(),
     };
+    let slot_caches = match (&config.prompt_cache_dir, &config.slot_save_path) {
+        (Some(pcache), Some(save)) => {
+            format!(
+                ", prompt cache dir {}, slot save path {}",
+                pcache.display(),
+                save.display()
+            )
+        }
+        (Some(pcache), None) => format!(", prompt cache dir {}", pcache.display()),
+        (None, Some(save)) => format!(", slot save path {}", save.display()),
+        (None, None) => String::new(),
+    };
     tracing::info!(
-        "loki serve listening on http://{local_addr} (loading {}, device {}, slots {}{}{}, speculative {}{})",
+        "loki serve listening on http://{local_addr} (loading {}, device {}, slots {}{}{}, speculative {}{}{})",
         config.model_path.display(),
         config.device,
         config.max_concurrency.max(1),
         gpu_layers,
         kv_type,
         config.speculative,
-        draft
+        draft,
+        slot_caches
     );
     let app = router(state);
     let server = axum::serve(listener, app)
@@ -217,6 +231,7 @@ pub fn load_engine(
             speculative: loki_engine::SpeculativeMode::default(),
             draft_model: None,
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
+            prompt_cache_dir: None,
         },
     )
 }
@@ -246,6 +261,8 @@ mod tests {
             speculative: loki_engine::SpeculativeMode::default(),
             draft_model: None,
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
+            prompt_cache_dir: None,
+            slot_save_path: None,
         })
     }
 

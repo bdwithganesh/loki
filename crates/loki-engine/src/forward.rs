@@ -19,6 +19,25 @@ const MAX_KV_BYTES: usize = 64 * 1024 * 1024 * 1024;
 /// Maximum number of prompt tokens processed together by the CPU prefill path.
 pub(crate) const CPU_BATCH_MAX: usize = 32;
 
+#[inline]
+fn read_le_u16(bytes: &[u8], off: &mut usize) -> u16 {
+    let v = u16::from_le_bytes([bytes[*off], bytes[*off + 1]]);
+    *off += 2;
+    v
+}
+
+#[inline]
+fn read_le_f32(bytes: &[u8], off: &mut usize) -> f32 {
+    let v = f32::from_le_bytes([
+        bytes[*off],
+        bytes[*off + 1],
+        bytes[*off + 2],
+        bytes[*off + 3],
+    ]);
+    *off += 4;
+    v
+}
+
 /// Per-layer KV cache stored in packed f16 (default) or symmetric int8.
 ///
 /// int8 layout is `[layer][pos][kv_head][head_dim]` signed bytes plus one f32
@@ -208,6 +227,167 @@ impl KvCache {
                 v_scales,
             } => k.len() + v.len() + (k_scales.len() + v_scales.len()) * 4,
         }
+    }
+
+    fn snapshot_layer_bytes(&self, rows: usize) -> Option<usize> {
+        let k = rows.checked_mul(self.k_dim)?;
+        let v = rows.checked_mul(self.v_dim)?;
+        match self.kv_type() {
+            KvCacheType::F16 => k.checked_mul(2)?.checked_add(v.checked_mul(2)?),
+            KvCacheType::Int8 => k
+                .checked_add(v)?
+                .checked_add(rows.checked_mul(self.n_head_kv)?.checked_mul(8)?),
+        }
+    }
+
+    /// Export the cached KV rows `0..rows` in the canonical snapshot layout:
+    /// per layer `[K rows][V rows]` for f16, or `[K rows][V rows][K scales]
+    /// [V scales]` for int8 (scales ordered `[kv_head][pos]`).
+    pub(crate) fn snapshot_prefix(&self, rows: usize) -> Result<Vec<u8>, EngineError> {
+        if rows > self.capacity {
+            return Err(EngineError::InvalidSnapshot(format!(
+                "KV snapshot token count {rows} exceeds cache capacity {}",
+                self.capacity
+            )));
+        }
+        let layer_bytes = self
+            .snapshot_layer_bytes(rows)
+            .ok_or_else(|| EngineError::InvalidSnapshot("KV snapshot size overflow".to_string()))?;
+        let expected = layer_bytes
+            .checked_mul(self.layers)
+            .ok_or_else(|| EngineError::InvalidSnapshot("KV snapshot size overflow".into()))?;
+        let mut out = Vec::with_capacity(expected);
+        let k_row = rows * self.k_dim;
+        let v_row = rows * self.v_dim;
+        match &self.storage {
+            KvStorage::F16 { k, v } => {
+                for layer in 0..self.layers {
+                    let kb = layer * self.capacity * self.k_dim;
+                    for val in &k[kb..kb + k_row] {
+                        out.extend_from_slice(&val.to_bits().to_le_bytes());
+                    }
+                    let vb = layer * self.capacity * self.v_dim;
+                    for val in &v[vb..vb + v_row] {
+                        out.extend_from_slice(&val.to_bits().to_le_bytes());
+                    }
+                }
+            }
+            KvStorage::Int8 {
+                k,
+                v,
+                k_scales,
+                v_scales,
+            } => {
+                let nh = self.n_head_kv;
+                for layer in 0..self.layers {
+                    let kb = layer * self.capacity * self.k_dim;
+                    for &val in &k[kb..kb + k_row] {
+                        out.push(val as u8);
+                    }
+                    let vb = layer * self.capacity * self.v_dim;
+                    for &val in &v[vb..vb + v_row] {
+                        out.push(val as u8);
+                    }
+                    let sb = layer * self.capacity * nh;
+                    // Canonical scale order is [kv_head][pos] (matches the GPU
+                    // scale layout); CPU storage is [pos][kv_head].
+                    for h in 0..nh {
+                        for t in 0..rows {
+                            out.extend_from_slice(&k_scales[sb + t * nh + h].to_le_bytes());
+                        }
+                    }
+                    for h in 0..nh {
+                        for t in 0..rows {
+                            out.extend_from_slice(&v_scales[sb + t * nh + h].to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+        debug_assert_eq!(out.len(), expected);
+        Ok(out)
+    }
+
+    /// Restore cached KV rows `0..rows` from a canonical snapshot payload
+    /// produced by [`KvCache::snapshot_prefix`] and set the cache position.
+    pub(crate) fn restore_prefix(
+        &mut self,
+        rows: usize,
+        payload: &[u8],
+    ) -> Result<(), EngineError> {
+        if rows > self.capacity {
+            return Err(EngineError::InvalidSnapshot(format!(
+                "KV snapshot token count {rows} exceeds target cache capacity {}",
+                self.capacity
+            )));
+        }
+        let layer_bytes = self
+            .snapshot_layer_bytes(rows)
+            .ok_or_else(|| EngineError::InvalidSnapshot("KV snapshot size overflow".to_string()))?;
+        let expected = layer_bytes
+            .checked_mul(self.layers)
+            .ok_or_else(|| EngineError::InvalidSnapshot("KV snapshot size overflow".into()))?;
+        if payload.len() != expected {
+            return Err(EngineError::InvalidSnapshot(format!(
+                "KV payload has {} bytes but target layout expects {expected}",
+                payload.len()
+            )));
+        }
+        let k_row = rows * self.k_dim;
+        let v_row = rows * self.v_dim;
+        let nh = self.n_head_kv;
+        let capacity = self.capacity;
+        let layers = self.layers;
+        let k_dim = self.k_dim;
+        let v_dim = self.v_dim;
+        let mut off = 0usize;
+        match &mut self.storage {
+            KvStorage::F16 { k, v } => {
+                for layer in 0..layers {
+                    let kb = layer * capacity * k_dim;
+                    for slot in &mut k[kb..kb + k_row] {
+                        *slot = f16::from_bits(read_le_u16(payload, &mut off));
+                    }
+                    let vb = layer * capacity * v_dim;
+                    for slot in &mut v[vb..vb + v_row] {
+                        *slot = f16::from_bits(read_le_u16(payload, &mut off));
+                    }
+                }
+            }
+            KvStorage::Int8 {
+                k,
+                v,
+                k_scales,
+                v_scales,
+            } => {
+                for layer in 0..layers {
+                    let kb = layer * capacity * k_dim;
+                    for slot in &mut k[kb..kb + k_row] {
+                        *slot = payload[off] as i8;
+                        off += 1;
+                    }
+                    let vb = layer * capacity * v_dim;
+                    for slot in &mut v[vb..vb + v_row] {
+                        *slot = payload[off] as i8;
+                        off += 1;
+                    }
+                    let sb = layer * capacity * nh;
+                    for h in 0..nh {
+                        for t in 0..rows {
+                            k_scales[sb + t * nh + h] = read_le_f32(payload, &mut off);
+                        }
+                    }
+                    for h in 0..nh {
+                        for t in 0..rows {
+                            v_scales[sb + t * nh + h] = read_le_f32(payload, &mut off);
+                        }
+                    }
+                }
+            }
+        }
+        debug_assert_eq!(off, expected);
+        self.pos = rows;
+        Ok(())
     }
 
     fn k_layer_base(&self, layer: usize) -> usize {
@@ -573,6 +753,26 @@ impl Runner {
 
     pub fn kv_type(&self) -> KvCacheType {
         self.kv.kv_type()
+    }
+
+    /// Number of transformer layers this runner's CPU KV cache holds storage
+    /// for (`n_layer` for the CPU backend, the CPU-prefix count in hybrid mode).
+    pub(crate) fn kv_layers(&self) -> usize {
+        self.kv.layers()
+    }
+
+    /// Export cached KV rows `0..rows` in the canonical snapshot layout.
+    pub(crate) fn snapshot_kv_prefix(&self, rows: usize) -> Result<Vec<u8>, EngineError> {
+        self.kv.snapshot_prefix(rows)
+    }
+
+    /// Restore canonical snapshot rows into the CPU KV cache and set position.
+    pub(crate) fn restore_kv_prefix(
+        &mut self,
+        rows: usize,
+        payload: &[u8],
+    ) -> Result<(), EngineError> {
+        self.kv.restore_prefix(rows, payload)
     }
 
     /// Run one token through the network at absolute position `pos`.
@@ -2569,6 +2769,96 @@ mod tests {
         );
         assert!(KvCache::new_with_layers(&cfg, capacity, KvCacheType::F16, 0).is_err());
         assert!(KvCache::new_with_layers(&cfg, capacity, KvCacheType::F16, 3).is_err());
+    }
+
+    #[test]
+    fn kv_cache_snapshot_prefix_roundtrip_f16_and_int8() {
+        let cfg = kv_test_cfg(4, 2, 8, 8, 2);
+        let capacity = 5usize;
+        let rows = 3usize;
+        for kv_type in [KvCacheType::F16, KvCacheType::Int8] {
+            let mut src = KvCache::new(&cfg, capacity, kv_type).unwrap();
+            for layer in 0..2usize {
+                for pos in 0..rows {
+                    let k: Vec<f32> = (0..16)
+                        .map(|i| (((layer * 97 + pos * 31 + i * 7) % 23) as f32 - 11.0) / 4.0)
+                        .collect();
+                    let v: Vec<f32> = (0..16)
+                        .map(|i| (((layer * 53 + pos * 19 + i * 11) % 19) as f32 - 9.0) / 3.0)
+                        .collect();
+                    src.store_kv(layer, pos, &k, &v);
+                }
+            }
+            let payload = src.snapshot_prefix(rows).unwrap();
+            assert_eq!(
+                payload.len(),
+                crate::slot_cache::layer_payload_bytes(&cfg, rows, kv_type).unwrap() * 2
+            );
+
+            let mut dst = KvCache::new(&cfg, capacity, kv_type).unwrap();
+            dst.restore_prefix(rows, &payload).unwrap();
+            assert_eq!(dst.len(), rows);
+            assert_eq!(dst.kv_type(), kv_type);
+            match (&src.storage, &dst.storage) {
+                (KvStorage::F16 { k: sk, v: sv }, KvStorage::F16 { k: dk, v: dv }) => {
+                    assert_eq!(sk, dk);
+                    assert_eq!(sv, dv);
+                }
+                (
+                    KvStorage::Int8 {
+                        k: sk,
+                        v: sv,
+                        k_scales: sks,
+                        v_scales: svs,
+                    },
+                    KvStorage::Int8 {
+                        k: dk,
+                        v: dv,
+                        k_scales: dks,
+                        v_scales: dvs,
+                    },
+                ) => {
+                    assert_eq!(sk, dk);
+                    assert_eq!(sv, dv);
+                    // Exact scale bits round-trip (head-major payload layout
+                    // transposes back into CPU [pos][kv_head] order).
+                    let skb: Vec<u32> = sks.iter().map(|x| x.to_bits()).collect();
+                    let dkb: Vec<u32> = dks.iter().map(|x| x.to_bits()).collect();
+                    assert_eq!(skb, dkb);
+                    let svb: Vec<u32> = svs.iter().map(|x| x.to_bits()).collect();
+                    let dvb: Vec<u32> = dvs.iter().map(|x| x.to_bits()).collect();
+                    assert_eq!(svb, dvb);
+                }
+                _ => panic!("KV storage type mismatch"),
+            }
+
+            // Wrong payload length / out-of-range rows are rejected cleanly.
+            assert!(matches!(
+                dst.restore_prefix(rows, &payload[..payload.len() - 1]),
+                Err(EngineError::InvalidSnapshot(_))
+            ));
+            assert!(src.snapshot_prefix(capacity + 1).is_err());
+            assert!(dst.restore_prefix(capacity + 1, &payload).is_err());
+
+            // A larger-capacity target accepts the same prefix rows and sets
+            // its position accordingly.
+            let mut larger = KvCache::new(&cfg, capacity + 2, kv_type).unwrap();
+            larger.restore_prefix(rows, &payload).unwrap();
+            assert_eq!(larger.len(), rows);
+        }
+
+        // Partial-layer cache (hybrid CPU prefix) only serializes its layers.
+        let cfg = kv_test_cfg(4, 2, 8, 8, 3);
+        let mut partial = KvCache::new_with_layers(&cfg, 4, KvCacheType::F16, 1).unwrap();
+        partial.store_kv(0, 0, &vec![1.0; 16], &vec![-1.0; 16]);
+        let payload = partial.snapshot_prefix(1).unwrap();
+        assert_eq!(
+            payload.len(),
+            crate::slot_cache::layer_payload_bytes(&cfg, 1, KvCacheType::F16).unwrap()
+        );
+        let mut restored = KvCache::new_with_layers(&cfg, 4, KvCacheType::F16, 1).unwrap();
+        restored.restore_prefix(1, &payload).unwrap();
+        assert_eq!(restored.len(), 1);
     }
 
     #[test]

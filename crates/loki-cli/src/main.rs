@@ -396,6 +396,12 @@ struct ServeArgs {
     /// Concurrent request slots (each owns a KV cache and prompt cache).
     #[arg(long, alias = "slots", default_value_t = 6)]
     max_concurrency: usize,
+    /// Directory for automatic persistent per-slot prompt KV caches across server restarts.
+    #[arg(long = "prompt-cache-dir", env = "LOKI_PROMPT_CACHE_DIR")]
+    prompt_cache_dir: Option<PathBuf>,
+    /// Directory for manual slot snapshots saved/restored via POST /slots/{id}?action=save|restore.
+    #[arg(long = "slot-save-path", env = "LOKI_SLOT_SAVE_PATH")]
+    slot_save_path: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -661,6 +667,7 @@ fn load_model(path: &Path, ctx: Option<usize>, rt: RuntimeFlags, announce: bool)
             speculative: rt.spec.mode,
             draft_model: rt.spec.draft_model.clone(),
             draft_max: rt.spec.draft_max,
+            prompt_cache_dir: None,
         },
     )
     .with_context(|| format!("failed to load {}", path.display()))?;
@@ -839,6 +846,8 @@ async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Resu
         speculative: rt.spec.mode,
         draft_model: rt.spec.draft_model.clone(),
         draft_max: rt.spec.draft_max,
+        prompt_cache_dir: args.prompt_cache_dir,
+        slot_save_path: args.slot_save_path,
     };
     serve::serve(config).await
 }
