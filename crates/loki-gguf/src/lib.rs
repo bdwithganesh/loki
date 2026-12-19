@@ -4,6 +4,7 @@ pub mod builder;
 pub mod quant;
 pub mod quant_convert;
 mod quant_simd;
+mod quant_tables;
 
 pub use builder::GgufBuilder;
 pub use quant::{
