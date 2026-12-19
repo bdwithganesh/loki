@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::chat::{render_chat_template, ChatMessage, ChatOptions, ThinkChannel, ThinkParser};
 use crate::config::{Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig};
 use crate::forward::Runner;
+use crate::grammar::{JsonConstraint, JsonTokenMasker};
 use crate::planner::{plan_gpu_layers, DEFAULT_VRAM_BUDGET_MIB, MIB};
 use crate::sampler::{sample_token, Rng, SamplingParams};
 use crate::EngineError;
@@ -409,6 +410,8 @@ pub struct GenerateRequest {
     pub params: SamplingParams,
     /// Split `...` reasoning out of the content stream.
     pub parse_reasoning: bool,
+    /// Optional constrained-decoding grammar (JSON object/schema).
+    pub json_constraint: Option<JsonConstraint>,
 }
 
 impl GenerateRequest {
@@ -418,6 +421,7 @@ impl GenerateRequest {
             prompt_tokens: None,
             params,
             parse_reasoning: true,
+            json_constraint: None,
         }
     }
 }
@@ -1021,6 +1025,11 @@ impl Engine {
         F: FnMut(StreamEvent),
     {
         req.params.validate()?;
+        if req.json_constraint.is_some() && !req.params.stop.is_empty() {
+            return Err(EngineError::InvalidSampling(
+                "stop strings cannot be combined with a JSON constraint".to_string(),
+            ));
+        }
         let inner: &Inner = &self.inner;
         let tok = &inner.tokenizer;
         let n_vocab = inner.config.n_vocab;
@@ -1112,13 +1121,18 @@ impl Engine {
             .filter(|s| !s.is_empty())
             .cloned()
             .collect();
+        let constraint = req.json_constraint.as_ref();
+        let mut grammar_state = constraint.map(|c| c.initial_state());
+        let mut grammar_masker =
+            constraint.map(|c| JsonTokenMasker::new(c, tok, &stop_ids, n_vocab));
+        let mut first_piece = true;
         let mut counts: Vec<u32> = vec![0u32; n_vocab];
         for &id in &prompt_ids {
             counts[id as usize] = counts[id as usize].saturating_add(1);
         }
 
         let mut decoder = tok.stream_decoder();
-        let mut parser = ThinkParser::new(req.parse_reasoning);
+        let mut parser = ThinkParser::new(req.parse_reasoning && constraint.is_none());
         let mut content = String::new();
         let mut reasoning = String::new();
         let mut all_text = String::new();
@@ -1148,6 +1162,13 @@ impl Engine {
                     finish_reason = FinishReason::Cancelled;
                     break;
                 }
+                if let (Some(masker), Some(state)) =
+                    (grammar_masker.as_mut(), grammar_state.as_ref())
+                {
+                    masker
+                        .mask_logits(state, first_piece, &mut logits)
+                        .map_err(EngineError::Inference)?;
+                }
                 let next = sample_token(&mut logits, &counts, &req.params, &mut rng)?;
                 if stop_ids.binary_search(&next).is_ok() {
                     finish_reason = FinishReason::Stop;
@@ -1156,6 +1177,19 @@ impl Engine {
                 completion_tokens += 1;
                 generated_tokens.push(next);
                 counts[next as usize] = counts[next as usize].saturating_add(1);
+                let mut grammar_complete = false;
+                if let (Some(masker), Some(state), Some(constraint)) =
+                    (grammar_masker.as_mut(), grammar_state.as_mut(), constraint)
+                {
+                    let bytes = tok.token_bytes(next, first_piece);
+                    if !masker.advance(state, bytes) {
+                        return Err(EngineError::Inference(
+                            "sampled token violates JSON constraint".to_string(),
+                        ));
+                    }
+                    first_piece = false;
+                    grammar_complete = constraint.is_complete(state);
+                }
 
                 let delta = decoder.push(next);
                 let mut stop_hit = false;
@@ -1197,6 +1231,10 @@ impl Engine {
                 }
                 if stop_hit {
                     stopped_by_string = true;
+                    finish_reason = FinishReason::Stop;
+                    break;
+                }
+                if grammar_complete {
                     finish_reason = FinishReason::Stop;
                     break;
                 }

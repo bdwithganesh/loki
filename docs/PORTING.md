@@ -94,7 +94,7 @@ slow on large models.
 | LoRA adapters, control vectors, prompt grafts | **Not ported.** |
 | Model suspend/resume (`--model-suspend`) | **Not ported.** `/v1/models/{id}/residency` reports `resident`, `suspend_supported: false`. |
 | Continuous batching / parallel slots / admission queue | **Partially ported.** Up to `--max-concurrency` (default 6 for `loki serve`) independent sequence slots with their own KV/scratch buffers run concurrently; GPU slots share one uploaded copy of the weights. Requests waiting when all slots are busy block in a slot queue. **Not ported:** fused multi-sequence batch kernels, shared/page-aligned KV pools, admission/overload responses, queue timeouts. |
-| Structured output (JSON schema, grammars, guided decoding, banned scripts/words) | **Not ported.** Requests asking for non-text `response_format`, `grammar`, or `json_schema` are rejected with `400 unsupported_parameter`. |
+| Structured output (JSON schema, grammars, guided decoding, banned scripts/words) | **Partially ported (token-masked JSON object/JSON Schema subset).** `loki-engine/src/grammar.rs` exports `JsonConstraint`, `JsonState`, and `JsonTokenMasker`; the engine masks logits before every sample (greedy and sampled) using cached raw per-token byte pieces from the tokenizer (`Tokenizer::token_bytes`, matching streaming decode including SentencePiece's first-token `▁` strip) and per-grammar-state allowed-token bitsets (cache capped at 2048 entries, cleared when full). Supported schema subset: `type` (`object`/`array`/`string`/`integer`/`number`/`boolean`/`null` or a union array of these), `properties`, `required`, `additionalProperties` (boolean, default true), `items` (single schema), primitive-only `enum`/`const`; ignored annotations `title`, `description`, `$schema`, `default`, `examples`. Rejected with clear errors listing supported keywords: all other keywords (`$ref`, `$defs`, `pattern`, `format`, `anyOf`/`oneOf`/`allOf`, numeric/length/item bounds, etc.), non-primitive `enum`/`const`, non-object schemas/types, conflicting `required`/`additionalProperties:false`, >64 properties or required keys per object, nesting >32, and empty `enum`/`type` arrays. Declared property keys match their canonical JSON-encoded bytes; duplicate declared properties are pruned; commas are rejected when no further key can be emitted; extra keys (when `additionalProperties` allows) must be plain UTF-8 JSON strings without backslash escapes; `enum`/`const` use compact canonical JSON. EOS/stop tokens are masked while incomplete (allowed only at completion); standalone structural-whitespace tokens are masked to prevent indentation loops; reasoning parsing is disabled; completion stops immediately with `finish_reason: "stop"` (`length` only when the token budget truncates). JSON-object mode accepts one top-level object; schema mode accepts one top-level value matching the schema; both allow optional surrounding/embedded JSON whitespace during validation (`accepts_bytes`) and reject trailing non-whitespace. OpenAI `/v1/chat/completions` accepts `response_format` `text` (default), `json_object`, and `json_schema` (standard `json_schema.schema` wrapper with optional `name`/`strict`/`description`, or a direct schema object when `schema` is absent); streaming and non-stream both pass the compiled constraint to the engine. Constrained requests are rejected with `400 invalid_request_error` when combined with `tools`, non-empty `stop`, or `max_tokens: 0` (and the engine rejects non-empty stop strings). **Not ported:** general grammars/regex, banned scripts/words, constrained `/v1/completions`/Anthropic/llama.cpp endpoints, and schema keywords outside the subset above. |
 | `logit_bias`, logprobs / prompt logprobs | **Not supported.** Non-zero `logit_bias` and `logprobs > 0` are rejected where handled; chat `logprobs: true` is rejected. |
 | Vision / video / audio / media URLs / embeddings | **Not ported.** Content parts of image/video/audio type are rejected with a clear text-only error. |
 | Reranking (`/v1/rerank`, `/rerank`) | **Not ported.** |
@@ -120,7 +120,7 @@ slow on large models.
 | `n > 1`, `best_of` | Rejected with `400`; one completion per request. |
 | Assistant prefill (Chat Completions trailing assistant, Anthropic prefill) | Anthropic final text-only assistant message is treated as prefill; Chat Completions prefill is not special-cased. |
 | Tool-call parsing (Qwen `<tool_call>` markup, malformed recovery, code-fence handling, streaming tool deltas) | **Partially ported.** `crates/loki-serve/src/tools.rs` parses `<tool_call>` blocks containing one or more `{"name","arguments"}` JSON objects (compact/pretty JSON, nested braces, escaped quotes, multiple blocks; malformed blocks stay literal text) into OpenAI `message.tool_calls` + `finish_reason:"tool_calls"` (stream `delta.tool_calls`) and Anthropic `tool_use` blocks with `input` objects + `stop_reason:"tool_use"` (stream `content_block_start`/`input_json_delta`/`content_block_stop`). Enabled only when `tools` are present and `tool_choice != "none"`. Streaming emits text live but holds tool blocks and emits arguments in one delta at finish; streamed remaining text matches non-stream whitespace (interior whitespace around stripped blocks preserved, outer whitespace trimmed when calls are found, malformed blocks literal). Close-tag scanning is string/escape aware and incremental/linear. **Not ported:** bare JSON without tags, Llama-3 `python_tag`/Mistral `[TOOL_CALLS]` formats, code-fence-wrapped JSON, per-token argument delta streaming. |
-| Grammar/tool-constraint enforcement on `tool_choice` | **Not ported.** `tool_choice: "none"` disables tool-call parsing; otherwise `tool_choice` is passed to the template as a hint but does not constrain generation. |
+| Grammar/tool-constraint enforcement on `tool_choice` | **Not ported.** `tool_choice: "none"` disables tool-call parsing; otherwise `tool_choice` is passed to the template as a hint but does not constrain generation. JSON `response_format` constraints are implemented separately in the engine/serve (and constrained requests reject `tools`). |
 
 ### Tokenizer & chat templates
 
@@ -142,7 +142,7 @@ Implemented (see `loki-serve/src/lib.rs` for routing):
 - `GET /health`, `GET /props`, `GET /metrics`, `GET /slots`, `GET /stats`, `GET /v1/load`
 - `POST /v1/cache/clear`
 - `GET /v1/models`, `GET /v1/models/{id}`, `GET /v1/models/{id}/residency`
-- `POST /v1/chat/completions` (JSON + SSE; `stream_options.include_usage`; reasoning_content)
+- `POST /v1/chat/completions` (JSON + SSE; `stream_options.include_usage`; reasoning_content; `response_format` `text`/`json_object`/`json_schema` subset)
 - `POST /v1/completions` (JSON + SSE; `echo`; stop; `stream_options.include_usage`)
 - `POST /completion`, `POST /completions` (llama.cpp shape; string/token/mixed prompt; JSON + SSE)
 - `POST /v1/messages` (Anthropic JSON + SSE with thinking/text blocks; stop sequences)
@@ -188,7 +188,9 @@ layers errors; `Device::Auto` falls back to CPU with a planner label.
 
 Not ported from upstream CLI/options: `.ninfer` launch files, `--spec`, upstream's `--kv-dtype`
 (Loki has `--kv-type f16|int8` instead), `--vision`,
-`--reasoning-loop`, `--thinking-budget`, `--structured-output`, `--slot-save-path`, `--disk-kv-path`,
+`--reasoning-loop`, `--thinking-budget`, `--structured-output` (Loki exposes JSON-object/JSON-schema
+constraints only via OpenAI `/v1/chat/completions` `response_format`), `--slot-save-path`,
+`--disk-kv-path`,
 `--host-cache-mib`, `--devices`, `--tensor-split`, `--flash-attn`, `--memory-plan`, `--metrics`
 toggles (Loki's GPU flags are `--device`, `--gpu-weights f16|f32|q8_0`, `--gpu-layers N|auto`,
 `--kv-type f16|int8`, `--vram-budget-mib MIB`), WebUI flags,
@@ -198,13 +200,19 @@ tooling).
 
 ## Verification
 
-- `cargo test --workspace`: 162 unit tests pass (GGUF 69, CLI 7, tokenizer 5, engine 37, registry 4,
-  server 40), including 16 new tests for KV cache type/GPU-dim parsing, int8 quantize/dequantize
-  bounds, zero/non-finite scale safety, CPU int8 attention parity vs f16, int8 KV byte accounting,
-  GPU-layer planner synthetic budgets/boundaries/format and KV-type effects, Q8_0 GPU weight byte
-  estimates, and CLI `--kv-type`/`--gpu-layers auto`/`--vram-budget-mib` parsing, plus 6 new tests
-  for recipe policy/layer selection, fallback precedence/validation and CLI recipe/fallback parsing.
-  Tests include
+- `cargo test --workspace`: 175 unit tests pass (GGUF 69, CLI 7, tokenizer 7, engine 48, registry 4,
+  server 40), including 11 new tests for constrained JSON generation: 9 engine grammar tests
+  (object-mode/schema subset, union types, numbers/integers, enum/const, escapes/UTF-8 split across
+  token boundaries, unsupported-schema errors, duplicate/comma pruning, structural-whitespace
+  masking, synthetic-vocabulary token masks and greedy generation, whitespace-padded validation)
+  and 2 tokenizer tests for the cached raw token-byte pieces (BPE/SPM parity with `decode_bytes`
+  and the SentencePiece first-token space-prefix behavior), plus 2 engine GPU tests from the
+  preceding commit. The suite also includes 16 new tests for KV cache type/GPU-dim parsing, int8
+  quantize/dequantize bounds, zero/non-finite scale safety, CPU int8 attention parity vs f16, int8
+  KV byte accounting, GPU-layer planner synthetic budgets/boundaries/format and KV-type effects,
+  Q8_0 GPU weight byte estimates, and CLI `--kv-type`/`--gpu-layers auto`/`--vram-budget-mib`
+  parsing, plus 6 new tests for recipe policy/layer selection, fallback precedence/validation and
+  CLI recipe/fallback parsing. Tests include
   AVX2-vs-scalar equivalence for all 28 block-quantized SIMD dot kernels (encoded random values,
   zero-scale/edge blocks) and 6 element-wise types (including tail lengths and empty rows), plus the
   batch f32 AVX2 kernel, batched matmul vs per-token parity across quant types/batch sizes (including the
@@ -384,6 +392,32 @@ tooling).
   `.strip`/`.lstrip`/`.rstrip` calls (no argument or one literal `'\n'`, `"\n"`, `' '`, or `" "`
   argument, outside strings/comments) to `trim` when minijinja reports the missing method (needed
   for Qwen3 tool-history templates; `trim` is stronger than Python's exact strip).
+- **Constrained JSON output (`response_format`) verified (CPU, release, Qwen2.5-0.5B-Instruct,
+  ctx 1024, `temperature: 0`):** OpenAI `/v1/chat/completions` with
+  `response_format: {"type":"json_object"}` and `"List three colors as JSON."` returned HTTP 200,
+  `finish_reason: "stop"`, and a parseable object
+  `{"colors":[{"name":"Red","hex":"#FF0000"},{"name":"Blue","hex":"#0000FF"},
+  {"name":"Green","hex":"#00FF00"}]}`; streaming `json_object` concatenated to a valid object and
+  ended with `finish_reason: "stop"` and `[DONE]`. A `json_schema` request for required
+  `city:string`, `population_millions:number`, `capital:boolean` with
+  `additionalProperties:false` returned `finish_reason: "stop"` and
+  `{"capital": true, "population_millions": -1, "city": "Paris"}` (schema-valid; values depend on
+  the model); the same schema with `stream:true` + `include_usage` produced 28 SSE events whose
+  concatenated deltas parsed to the same valid object, a final `finish_reason: "stop"`, usage chunk
+  (`completion_tokens: 24`, `prompt_tokens: 40`), and `[DONE]`. An `enum`/`const`/`items` schema
+  (`answer` in `yes`/`no`, `confidence` const `1`, `tags` string array) returned
+  `{"answer": "yes", "confidence": 1, "tags": ["capital", "France"]}`. Unsupported keyword
+  `pattern` returned `400 invalid_request_error` with
+  `invalid response_format json_schema: unsupported JSON schema keyword 'pattern' (supported:
+  type, properties, required, additionalProperties, items, enum, const; ignored annotations:
+  title, description, $schema, default, examples)`; `tools`+`response_format`, non-empty
+  `stop`+`response_format`, and `max_tokens: 0`+`response_format` each returned `400` with specific
+  messages. `{"type":"text"}` and plain requests without `response_format` returned normal text.
+  On Qwen3-0.6B (CPU), the same schema with `enable_thinking` omitted/`true`/`false` all returned
+  valid JSON with `finish_reason: "stop"` (the structural-whitespace mask prevents indentation
+  stalls); a `get_weather` tool request still parsed into `finish_reason: "tool_calls"` with
+  `tool_calls[0] = {"id":"call_...","type":"function","function":{"name":"get_weather",
+  "arguments":"{\"city\":\"Paris\"}"}}` while reasoning stayed in `reasoning_content`.
 - **Prompt cache & 6-agent concurrency verified (Qwen2.5-0.5B, GPU, 6 slots, ctx 1024):** repeated
   completion reused 4 cached prompt tokens; multi-turn chat reused 40; Anthropic reported
   `cache_read_input_tokens: 35`; `/v1/cache/clear` cleared slot caches; six concurrent agents all
@@ -426,8 +460,10 @@ tooling).
   token-for-token equality with upstream is not expected; greedy outputs should be coherent and
   close for standard F16/Q4_K_M GGUFs.
 - Upstream's OpenAI/Anthropic compatibility layer is much broader (tools, media, structured output,
-  prompt caching). Loki implements the text-only subset described above and returns explicit errors
-  for unsupported request features rather than silently ignoring them where practical.
+  prompt caching). Loki implements the text-only subset described above plus token-masked JSON
+  object / JSON-Schema-subset `response_format` constraints on OpenAI chat (see Feature parity),
+  and returns explicit errors for unsupported request features rather than silently ignoring them
+  where practical.
 - `loki-registry` relies on crates.io `reqwest` + `rustls` (ring provider). On Windows, HTTPS works
   after `rustls::crypto::ring::default_provider()` is installed once (done automatically by
   `loki_registry::install_crypto_provider`).

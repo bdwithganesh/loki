@@ -6,6 +6,7 @@ pub mod forward;
 pub mod generate;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+pub mod grammar;
 mod par;
 pub mod planner;
 pub mod sampler;
@@ -21,6 +22,7 @@ pub use generate::{
     Engine, EngineOptions, FinishReason, GenerateRequest, GenerationOutput, GenerationStats,
     ModelInfo, SlotStatus, StreamEvent,
 };
+pub use grammar::{JsonConstraint, JsonState, JsonTokenMasker};
 pub use planner::{
     plan_gpu_layers, GpuPlan, GpuPlanInput, DEFAULT_VRAM_BUDGET_MIB, VRAM_HEADROOM_PERCENT,
 };
