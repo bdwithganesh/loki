@@ -112,7 +112,7 @@ are thin wrappers over `submit_batches(&mut [link], &mut [batch], op)` /
 | Replay without reallocation | Mutate `items_mut()[i].block` / buffers, `set_count(n)`, submit/finish again on the same `IoLink` and `IoBatch` | Full. CUDA-graph replay becomes repeated host-side submit/finish calls; no per-round allocation of batch/status storage. |
 | Device-memory request/status arrays | `DeviceIoRequest` (24 B), `DeviceIoStatus` (16 B), `DeviceIoBatchHeader` (16 B), `#[repr(C)]` | POD mirrors ready for future GPU upload; not consumed by the host engine. |
 | GPU-initiated NVMe doorbells / kernel module / raw device | — | **Out of scope** (pure Rust, no FFI/kernel driver; container file only). |
-| In-GPU embedding/cache integration | — | Separate component (GPU LRU + staging page cache) will call this crate as its page fetcher. |
+| GPU page-cache integration | `loki-engine::page_cache::{BlockFileFetcher, BlockWaveFetcher}` | Wired: `BlockFileFetcher` reads a page (1..N contiguous blocks) per `read_at`; `BlockWaveFetcher` batches pages through `IoLink`/`IoBatch` submit/finish waves with per-request `IoStatus` checks and feeds `PagePipeline::overlapped_prefetch`. Containers store page `key` in blocks `key*K .. key*K+K` (`K = page_bytes / 4096`). See [`../../docs/MFLASHKV_WINDOWS.md`](../../docs/MFLASHKV_WINDOWS.md) for architecture and RTX 4080 numbers. |
 
 ## Batch and wave semantics
 
@@ -417,6 +417,10 @@ with `cargo run --release -p loki-io --example bench`.
   link between `submit` and `finish` is memory-safe but abandons the pairing
   (the orphaned half stays in flight and should be dropped too); always call
   `finish_batches` on the pairs you submitted.
-* **Not yet wired into `loki-engine`** — the GPU staging/LRU pipeline in the
-  companion worktree will consume this crate as its page fetcher; the POD
-  `DeviceIo*` mirrors are provided for that integration.
+* **Host-mediated GPU integration** - `loki-engine::page_cache` consumes
+  `AlignedFile` containers through `BlockFileFetcher` (one `read_at` per page,
+  then a copy from the aligned I/O buffer into the pipeline buffer) and
+  `BlockWaveFetcher` (windowed `IoLink`/`IoBatch` reads on a prefetch thread);
+  the GPU still never touches the disk directly. The POD `DeviceIo*` mirrors
+  remain for future device-side request/status uploads. See
+  [`../../docs/MFLASHKV_WINDOWS.md`](../../docs/MFLASHKV_WINDOWS.md).

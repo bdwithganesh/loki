@@ -176,11 +176,16 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   full-`u32` keys, replayable persistent buffers, and a read-only `view()`, equivalent to
   MFlashKV's PureLRU) and `page_cache` (a mapped staging ring with per-slot completion tracking,
   a fixed-size GPU page pool, a page-table consumer kernel, and serial / overlapped /
-  prefetch-overlapped upload→compute pipelines). Host-side block I/O stays with `loki-io`;
-  Windows/wgpu cannot issue GPU-initiated NVMe I/O or reuse CUDA graphs. See
+  prefetch-overlapped upload→compute pipelines). Disk pages are served by `loki-io`-backed
+  fetchers: `BlockFileFetcher` reads one page (= 1..N contiguous 4 KiB blocks) per
+  `AlignedFile::read_at`, and `BlockWaveFetcher` batches pages through `IoLink`/`IoBatch`
+  two-stage submit/finish waves with per-request `IoStatus` checks; both feed
+  `PagePipeline::overlapped_prefetch` on a prefetch thread. MFlashKV/CUDA-style
+  GPU-initiated NVMe I/O and CUDA-graph replay remain out of reach on Windows/wgpu (I/O is
+  host-mediated, command buffers are re-encoded). See
   [docs/MFLASHKV_WINDOWS.md](docs/MFLASHKV_WINDOWS.md) for semantics, design, the `loki-io`
-  integration plan, and RTX 4080 benchmarks (`cargo run --release -p loki-engine --example
-  gpu_lru_bench`, `--example page_cache_bench`).
+  integration architecture, and RTX 4080 benchmarks (`cargo run --release -p loki-engine
+  --example gpu_lru_bench`, `--example page_cache_bench`).
 - **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`.
 - **Tokenizers:** GPT-2 byte-level BPE (with GPT-2 / Llama-3 / Qwen pre-tokenizer patterns) and
   SentencePiece (`llama`) vocabularies, including streaming UTF-8-safe decode.
@@ -469,7 +474,10 @@ executes them on independent `IoLink`s with per-link worker pools:
   device uploads.
 * **Scope:** host-issued I/O on CPU worker threads only — no GPU-initiated
   NVMe doorbells, kernel driver or raw physical-drive access. The GPU
-  LRU/staging component uses this crate as its page fetcher.
+  page-cache pipeline in `loki-engine` consumes `AlignedFile` containers through
+  `BlockFileFetcher` (direct `read_at` per page) and `BlockWaveFetcher`
+  (`IoLink`/`IoBatch` wave reads); see
+  [docs/MFLASHKV_WINDOWS.md](docs/MFLASHKV_WINDOWS.md).
 * **Measured (Windows 11, Ryzen 9 7950X, 1 TB NVMe, 64 MiB container, release):**
   4 KiB random reads scale from ~14.5k IOPS at depth 1 to ~326k IOPS at depth
   256 (32 workers); random 4 KiB unbuffered writes from ~40k to ~672k IOPS;
@@ -1018,12 +1026,24 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (264 workspace tests — GGUF 70, CLI 9, tokenizer 7, engine 77, registry 4, server 48,
-loki-io 49, plus 2 loki-io doctests, including 10 new logprobs/logit_bias tests: sampler
+Unit tests (289 workspace tests — GGUF 70, CLI 9, tokenizer 7, engine 102, registry 4, server 48,
+loki-io 49, plus 2 loki-io doctests = 291 test cases, including 25 GPU page-cache tests: 12
+`gpu_lru` tests (single-workgroup WGSL LRU vs. the O(1) `CpuLruRef` oracle on handcrafted cases,
+capacities 1–64 randomized, 10k-key stress runs at capacities 256/512/1024, capacity 4096,
+`u32::MAX` keys, zero/prefix counts, replay and device-written inputs, `view()` read-only checks,
+invalid-input rejection, plus 3 CPU-only reference tests) and 13 `page_cache` tests (staging-ring
+wrap/`SubmissionIndex` waits, 4 KiB page pool upload/download at 256 B/4 KiB/64 KiB, batch uploads
+larger than ring depth, `PageTransform` vs. CPU reference, serial/overlapped/prefetch pipelines
+across five configs, fetch-error propagation and recovery, config validation, and 4 `loki-io`
+block-file fetcher tests: direct `BlockFileFetcher` reads for 4 KiB/8 KiB/16 KiB pages,
+`BlockWaveFetcher` `IoLink`/`IoBatch` windows in scrambled key order plus reset/plan errors, config
+validation, and real containers feeding the GPU pipeline in every mode with out-of-range error
+propagation — the 3 file-only fetcher tests run without a GPU, the 17 GPU tests skip cleanly when
+no adapter exists); on top of 10 logprobs/logit_bias tests: sampler
 log-softmax/top-N values/masks/ties/chosen
 inclusion, bias+penalty effective logprobs, and logit-bias validation; engine bias-before-JSON-mask
 ordering and end-to-end logprob capture/stream events/serde defaults; serve logit_bias
-parsing/validation plus chat/completions response and streaming chunk shapes; on top of the 10
+parsing/validation plus chat/completions response and streaming chunk shapes; and the 10
 slot-cache tests from the previous merge: snapshot header/checksum/truncation/oversized validation,
 KV-cache f16+int8 snapshot round-trip/exact scale bits, synthetic engine save/restore/erase/busy/
 auto-persist/int8/corrupt-file tests, fingerprint determinism/sensitivity, and filename sanitizer

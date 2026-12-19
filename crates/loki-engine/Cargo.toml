@@ -13,6 +13,7 @@ gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 
 [dependencies]
  loki-gguf = { workspace = true }
+ loki-io = { workspace = true }
  loki-tokenizer = { workspace = true }
  thiserror.workspace = true
  serde.workspace = true

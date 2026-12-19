@@ -1197,6 +1197,7 @@ dependencies = [
  "bytemuck",
  "half",
  "loki-gguf",
+ "loki-io",
  "loki-tokenizer",
  "minijinja",
  "pollster",

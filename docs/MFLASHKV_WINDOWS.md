@@ -1,18 +1,22 @@
 # MFlashKV-inspired GPU cache primitives on Windows (pure Rust + WGSL)
 
 Loki is a pure-Rust engine (no C++, CUDA, or FFI). This document describes the GPU-side
-cache/concurrency primitives added under `crates/loki-engine` (`gpu_lru.rs`, `page_cache.rs`,
+cache/concurrency primitives under `crates/loki-engine` (`gpu_lru.rs`, `page_cache.rs`,
 `gpu_headless.rs`, `shaders/lru_access.wgsl`, `shaders/page_transform.wgsl`) that adapt the
 GPU-adjacent parts of [MiniMax-AI/MFlashKV](https://github.com/MiniMax-AI/MFlashKV) — its
 standalone GPU LRU cache manager (**PureLRU**) and its GPU-visible staging / batched-I/O concepts
-— to **wgpu 0.20 + WGSL on Windows**. It records what is implemented, what cannot be reproduced
-through wgpu/WDDM, how these primitives integrate with `loki-io` (aligned 4 KiB block I/O built in
-a separate worktree), and measured RTX 4080 results.
+— to **wgpu 0.20 + WGSL on Windows**, together with the real `loki-io` block-file fetchers
+(`BlockFileFetcher` and `BlockWaveFetcher` in `page_cache.rs`) that read pages from aligned
+containers built by `crates/loki-io` (pure-Rust Windows unbuffered 4 KiB block I/O, see
+[`crates/loki-io/README.md`](../crates/loki-io/README.md)). It records what is implemented, what
+cannot be reproduced through wgpu/WDDM, how the pieces fit together, and measured RTX 4080
+results.
 
-The work is fully additive: existing `gpu.rs`, `forward.rs`, `generate.rs`, `config.rs`,
-`sampler.rs`, `grammar.rs`, `speculative.rs`, `slot_cache.rs`, `planner.rs`, `par.rs`, existing
-shaders, and the CLI/server crates are untouched. No new dependencies were added (only the
-existing optional `wgpu`, `pollster`, `bytemuck`, `thiserror`).
+The work is additive: existing inference code (`gpu.rs`, `forward.rs`, `generate.rs`,
+`config.rs`, `sampler.rs`, `grammar.rs`, `speculative.rs`, `slot_cache.rs`, `planner.rs`,
+`par.rs`, existing shaders) and the CLI/server crates are untouched by these modules. The only
+new engine dependency is the in-workspace, dependency-free `loki-io` crate
+(`loki-io = { workspace = true }`); no external dependencies were added.
 
 ## 1. MFlashKV pieces vs. Loki equivalents
 
@@ -23,7 +27,7 @@ existing optional `wgpu`, `pollster`, `bytemuck`, `thiserror`).
 | `lru_view()` read-only mapping/recency query without updating recency | `GpuLru::view()` copies occupancy, recency order (`order: slot indices LRU→MRU`) and per-slot keys to a staging buffer; no compute dispatch, no recency change | **Implemented** |
 | GPU-visible staging pages / slots, batched async descriptors with per-request status | `StagingRing` (K mapped host-writable staging buffers with per-slot `SubmissionIndex` completion tracking) + `GpuPagePool` (N fixed-size physical page slots in one GPU storage buffer, batch uploads, download) | **Implemented, host-mediated** (staging buffers must be unmapped for submission in wgpu 0.20) |
 | Paged consumer kernels reading pages through a page table | `PageTransform` (`shaders/page_transform.wgsl`): synthetic page-table gather + tunable integer-mixing compute over page words | **Implemented as synthetic stand-in** for a paged attention/expert kernel |
-| Batched host I/O descriptors + per-request status, overlapped with GPU work | `PageFetcher` trait, `MemoryPageFetcher` (synthetic host work), `PagePipeline::{serial, overlapped, overlapped_prefetch}`; a `loki-io`-backed fetcher plugs in here | **Pipeline implemented; `loki-io` adapter is follow-up work in the `loki-io` worktree** |
+| Batched host I/O waves with per-request status, overlapped with GPU work | `loki-io` (`AlignedFile`, `AlignedBuffer`, `IoLink`, `IoBatch`, `submit_batch`/`finish_batch`, per-request `IoStatus`) behind the `PageFetcher` trait: `BlockFileFetcher` (one aligned `read_at` per page), `BlockWaveFetcher` (windowed `IoLink`/`IoBatch` two-stage waves), and `MemoryPageFetcher` (synthetic), feeding `PagePipeline::{serial, overlapped, overlapped_prefetch}` | **Implemented, host-mediated** (§3, §5; limits in §4) |
 | GPU-initiated NVMe queues / doorbells / embedded I/O descriptors consumed by the GPU | — | **Not possible** via wgpu/WDDM (§4) |
 | CUDA Graph capture/replay (`cudaGraphLaunch`) | — | **Not available** in wgpu 0.20; see replay approach in §2/§4 |
 
@@ -175,6 +179,25 @@ impl PageTransform {
 pub trait PageFetcher: Send { fn fetch(&mut self, page_key: u32, dst: &mut [u8]) -> Result<(), String>; }
 pub struct MemoryPageFetcher { pub extra_rounds: u32 }
 
+pub struct BlockFileFetcher { /* AlignedFile, page_bytes, blocks_per_page, AlignedBuffer */ }
+impl BlockFileFetcher {
+    pub fn open(path: impl AsRef<Path>, page_bytes: usize) -> Result<Self, BlockFetcherError>;
+    pub fn from_file(file: AlignedFile, page_bytes: usize) -> Result<Self, BlockFetcherError>;
+    pub fn read_page(&mut self, page_key: u32, dst: &mut [u8]) -> Result<(), String>;  // PageFetcher::fetch
+    pub fn page_bytes(&self) -> usize; pub fn blocks_per_page(&self) -> u64; pub fn max_pages(&self) -> u64;
+    pub fn file(&self) -> &AlignedFile; pub fn is_unbuffered(&self) -> bool;
+}
+
+pub struct BlockWaveFetcher { /* IoLink, IoBatch, planned keys, window cursor, ready pages */ }
+impl BlockWaveFetcher {
+    pub fn new(file: Arc<AlignedFile>, page_bytes: usize, keys: &[u32], queue_depth: usize, window_pages: usize)
+        -> Result<Self, BlockFetcherError>;
+    pub fn reset(&mut self);  // rewind for another run over the same planned keys
+    pub fn page_bytes(&self) -> usize; pub fn blocks_per_page(&self) -> usize;
+    pub fn window_pages(&self) -> usize; pub fn windows_loaded(&self) -> u64; pub fn planned_keys(&self) -> &[u32];
+}
+pub enum BlockFetcherError { InvalidPageBytes(usize), FileTooSmall { .. }, Open(..), Buffer(..), InvalidWaveConfig(String), Link(..) }
+
 pub struct PipelineConfig { pub page_bytes, pub pool_slots, pub staging_slots, pub max_pages, pub chunk_pages, pub compute_rounds }
 pub struct PagePipeline { /* GpuPagePool + PageTransform + chunk/table buffers */ }
 impl PagePipeline {
@@ -261,13 +284,50 @@ All three modes produce bit-identical outputs (`PipelineOutcome::outputs`), veri
 CPU reference in tests and against each other in the benchmark. `PipelineOutcome` also reports
 `elapsed`, `ring_waits` and staging `submissions` for the run.
 
-### `PageFetcher` and `loki-io` integration
+### `PageFetcher` implementations: memory, aligned block file, batched waves
 
-`PageFetcher` is the seam between host page production and the GPU staging pipeline. In this
-branch the only implementation is `MemoryPageFetcher`, which fills pages with a deterministic
-LFSR-style mixing pattern (`extra_rounds` extra rounds per word simulate host-side I/O latency).
-In the integration build, the `loki-io` worktree's aligned 4 KiB block I/O (two-stage
-`IoBatch`/`IoLink` wave submission and completion) provides the disk-backed implementation.
+`PageFetcher` is the seam between host page production and the GPU staging pipeline.
+Implementations in `page_cache.rs`:
+
+* **`MemoryPageFetcher { extra_rounds }`** — synthetic in-memory pages:
+  `fill_synthetic_page(key, dst, extra_rounds)` fills words with a deterministic LCG/rotate mix
+  (`extra_rounds` extra rounds per word emulate host-side I/O latency in benchmarks).
+* **`BlockFileFetcher`** — real disk pages from a `loki-io` `AlignedFile` container. The
+  container is a flat array of 4096-byte blocks; `page_bytes` must be a positive multiple of
+  `loki_io::BLOCK_SIZE` (4096) and at most `MAX_PAGE_BYTES` (16 MiB), so `K = page_bytes / 4096`
+  blocks form one page stored contiguously. Page `key` lives in blocks `key * K .. key * K + K`;
+  `max_pages() = block_count / K` (trailing partial-page blocks are ignored). `page_bytes ==
+  4096` (the `GpuPagePool` default) is one block per page. `open(path, page_bytes)` opens an
+  existing container, `from_file(file, page_bytes)` wraps an already-open `AlignedFile`
+  (`create`/`open_or_create`), and `read_page(key, dst)` / `PageFetcher::fetch` issue one
+  `BlockBackend::read_at(first_block, &mut aligned)` of `K` blocks into an internal 4096-byte
+  aligned `AlignedBuffer` (one unbuffered positional read per page on Windows) and copy the bytes
+  into `dst`. The copy is needed because `fetch` fills an ordinary `&mut [u8]` (the pipeline's
+  chunk buffer), which is not guaranteed to be 4 KiB-aligned. `fetch` reports descriptive
+  `Err(String)` for wrong destination length, out-of-range pages (key >= `max_pages` or blocks
+  beyond the container) and `loki-io` read errors. Construction rejects invalid `page_bytes`
+  (`InvalidPageBytes`), containers smaller than one page (`FileTooSmall`), and
+  `AlignedFile::open` errors (`Open`).
+* **`BlockWaveFetcher`** — real disk pages batched through `loki-io`'s two-stage
+  `IoLink`/`IoBatch` API. It is constructed with the exact page-key plan a pipeline run will
+  request (`new(Arc<AlignedFile>, page_bytes, keys, queue_depth, window_pages)`), validates the
+  config (keys in range, `queue_depth >= 1`, `window_pages >= 1`) and creates an `IoLink` over
+  the whole container plus an `IoBatch` with `window_pages * K` request slots. `fetch` serves
+  pages from the current window in plan order; when the caller reaches a new window it fills the
+  batch with one single-block `IoRequest` per 4 KiB block (reusing single-block buffers returned
+  by the previous wave), calls `submit_batch(link, batch, Operation::Read)` (launches the first
+  wave of `max(queue_depth - 1, 1)` requests on the link's worker pool and returns while they are
+  in flight), then `finish_batch` (drains all waves), checks every per-request `IoStatus` is
+  `Success` (otherwise returns an error naming the page and status) and assembles the window's
+  pages in host memory. `reset()` rewinds the plan for another run. Calling `fetch` out of plan
+  order or after the plan is exhausted is an error. On the pipeline's prefetch thread, window
+  loads overlap with GPU copies/compute of earlier pages.
+
+Tests cover `BlockFileFetcher` for 4 KiB/8 KiB/16 KiB pages (single- and multi-block), reopen via
+`open`, out-of-range and wrong-length errors, `BlockWaveFetcher` with scrambled plans, window
+boundaries, `queue_depth = 1`, multi-block pages, reset/exhaustion/plan-order errors, config
+validation, and real containers feeding `PagePipeline::{serial, overlapped, overlapped_prefetch}`
+with bit-exact output comparison against the CPU reference and `MemoryPageFetcher::new(0)`.
 
 ## 4. What is not possible / exact differences from MFlashKV
 
@@ -278,9 +338,10 @@ In the integration build, the `loki-io` worktree's aligned 4 KiB block I/O (two-
   There is no API to obtain a raw NVMe submission/completion queue, map device memory or BAR
   doorbells into GPU virtual address space, or let a shader ring a doorbell. wgpu also has no
   peer-memory / external-memory import from a block device. Disk I/O therefore stays
-  **host-mediated**: host threads issue overlapped/unbuffered reads through `loki-io` (IOCP /
-  `ReadFile` on Windows), place completed 4 KiB blocks in host memory, and upload them to GPU page
-  slots with `copy_buffer_to_buffer`.
+  **host-mediated**: host threads (or `IoLink` worker pools) issue unbuffered positional reads
+  through `loki-io` (`FILE_FLAG_NO_BUFFERING` + `seek_read` on Windows, synchronous OS calls on
+  pooled handles — no IOCP/io_uring yet), place completed 4 KiB blocks in host memory, and
+  upload them to GPU page slots with `copy_buffer_to_buffer`.
 * **No CUDA Graphs / `cudaGraphLaunch`.** wgpu 0.20's `CommandBuffer` is consumed by
   `Queue::submit` (its internal id/payload are `take()`n), and there is no graph capture API. The
   replay equivalent used here is: keep the pipeline, bind group, and all buffers persistent;
@@ -291,10 +352,19 @@ In the integration build, the `loki-io` worktree's aligned 4 KiB block I/O (two-
   validates that buffers referenced by a submitted command buffer are unmapped. The ring
   therefore map/unmap/remaps slots as described in §3, and a ring-wrap reuse costs a mapping
   round trip. This limits upload throughput at shallow ring depth (measured below).
-* **No device-side I/O scheduling or per-request I/O status on the GPU.** Request status lives in
-  the host `loki-io` layer; the GPU only sees copies of completed pages. Overlap comes from the
-  async wgpu queue (submissions return before completion), the ring's depth, and host prefetch
-  threads.
+* **No device-side I/O scheduling or per-request I/O status on the GPU.** `IoBatch::results()`
+  (`IoStatus` per request) is checked on the host by `BlockWaveFetcher`; the GPU only sees copies
+  of completed pages. Overlap comes from the async wgpu queue (submissions return before
+  completion), the ring's depth, `IoLink` worker pools, and host prefetch threads.
+* **Aligned-buffer copy and wave granularity.** `PageFetcher::fetch` fills an ordinary
+  `&mut [u8]`, so both block fetchers read into 4 KiB-aligned `AlignedBuffer`s (required by
+  Windows unbuffered I/O) and copy into `dst`; an aligned-destination fetch API could avoid that
+  copy. `BlockFileFetcher` issues one synchronous `read_at` per page (no queueing of its own;
+  `loki-io`'s own benchmark shows ~69 µs for depth-1 random 4 KiB reads vs. ~4 µs at depth 64), so
+  its overlap comes from the pipeline prefetch thread running it concurrently with GPU work and
+  from 16 KiB multi-block reads; `BlockWaveFetcher` gets parallel unbuffered reads via the
+  `IoLink` worker pool but loads a whole `window_pages` window per `submit_batch`/`finish_batch`
+  pair (it blocks until every wave of that window finishes), so lookahead is window-granular.
 * **No GPU timestamps in these benchmarks.** wgpu 0.20 requires the `TIMESTAMP_QUERY` feature and
   timestamp writes for device-side timing; the numbers here are wall-clock host timings. The LRU
   benchmark reports both a full round trip (including submit, readback, map and wait) and an
@@ -302,27 +372,26 @@ In the integration build, the `loki-io` worktree's aligned 4 KiB block I/O (two-
   directory is useful when its results are consumed on-device (no readback/sync per call) or when
   many independent directories/consumers run in parallel; as a standalone synchronous service it
   is far slower than an O(1) host LRU (benchmark below).
-* **Not an end-to-end paged inference implementation.** This branch adds primitives, a synthetic
-  page-table consumer, tests, benchmarks, and this design. Wiring `GpuLru` + `GpuPagePool` into
-  the existing attention/KV path or MoE expert loading is follow-up work; existing model
-  execution is unchanged.
+* **Not an end-to-end paged inference implementation.** The primitives, `loki-io` block-file
+  fetchers, tests, benchmarks, and this design are implemented, but the consumer is still the
+  synthetic `PageTransform` kernel. Wiring `GpuLru` + `GpuPagePool` into the existing
+  attention/KV path or MoE expert loading (a real paged consumer) and choosing eviction/prefetch
+  policies per model is follow-up work; existing model execution is unchanged.
 * **Workgroup-scope synchronization.** The WGSL LRU kernel uses `workgroupBarrier()` to order
   storage-buffer accesses among the threads of its single workgroup (scan results, shift phases,
   writes visible to the next key iteration). This is standard wgpu practice and is exercised by
   the stress tests on the target Vulkan/DX12 drivers; no grid-wide synchronization is used.
 
-## 5. Integration architecture with `loki-io`
+## 5. Integration architecture with `loki-io` (implemented)
 
 ```text
  NVMe / disk
-     │  host IOCP / overlapped unbuffered reads (aligned 4 KiB)
+     │  Windows unbuffered positional reads (FILE_FLAG_NO_BUFFERING, 4 KiB-aligned buffers)
      ▼
- loki-io (separate worktree)  IoBatch / IoLink  ── two-stage wave I/O of 4 KiB blocks,
-     │                                              per-request completion status on the host
-     ▼  completed blocks (host memory)
- PageFetcher adapter (DiskPageFetcher: fetch(page_key, dst) -> io wave submit/finish, copy block(s))
-     │
-     ▼
+ crates/loki-io: AlignedFile / AlignedBuffer / IoLink / IoBatch / submit_batch / finish_batch / IoStatus
+     │   ├── BlockFileFetcher: one read_at of the page's K contiguous blocks per fetch (direct)
+     │   └── BlockWaveFetcher: window_pages pages per IoLink two-stage wave (worker pool, statuses)
+     ▼  page bytes in dst (host memory)
  StagingRing: acquire mapped slot → write page → unmap → copy_buffer_to_buffer submit
      │
      ▼
@@ -345,14 +414,21 @@ Data flow for one decode step or layer (prefetch overlapped with compute):
    slot so existing consumers never need to be redirected.
 3. Host (or a device readback when a miss load is driven from the host) reads the miss list and
    evicted keys via `read_results` / `results_buffer`. Miss keys map logical pages to physical
-   slots. Evicted keys tell `loki-io` which cached host/disk entries or in-flight loads can be
-   dropped.
-4. A `loki-io` `IoBatch`/`IoLink` wave submits aligned 4 KiB reads for the miss keys. The
-   `PageFetcher` adapter returns completed pages in key order: its `fetch` queues/submits the
-   next block reads and finishes the oldest request (a sliding wave window), copying completed
-   blocks into `dst`. `PagePipeline::overlapped_prefetch` (or an equivalent host loop using
-   `StagingRing` + `GpuPagePool` + `PageTransform::submit_range`) runs it on a prefetch thread
-   while the GPU computes on already-resident pages.
+   slots. Evicted keys tell the host which cached entries or in-flight loads can be dropped.
+4. The host reads each miss page from the `loki-io` container through a `PageFetcher`:
+   * `BlockFileFetcher` issues one `AlignedFile::read_at` of `K` blocks per page into an aligned
+     `AlignedBuffer`, then copies into `dst`. Simple and single-threaded: on the tested machine a
+     4 KiB unbuffered page costs ~27 µs (~145 MB/s, 37k pages/s); 16 KiB pages cost ~58 µs
+     (~271 MB/s).
+   * `BlockWaveFetcher` reads `window_pages` pages per window through `IoLink`/`IoBatch`:
+     `submit_batch` launches the first wave of `max(queue_depth - 1, 1)` single-block requests on
+     the link's worker pool and returns, `finish_batch` drains the waves and fills per-request
+     `IoStatus`, and every status is checked before the window's pages are assembled. With
+     window 16 and queue depth 32 it amortizes to ~5.7 µs/page for 4 KiB (~687 MB/s, 176k
+     pages/s) and ~17 µs/page for 16 KiB (~896 MB/s).
+   `PagePipeline::overlapped_prefetch` runs either fetcher on a scoped prefetch thread while the
+   GPU copies/computes earlier pages; `PipelineOutcome` reports elapsed time, ring waits and
+   submissions, and the benchmark verifies bit-identical outputs against the expected transform.
 5. Each fetched page is written into a mapped staging slot, unmapped, and copied with
    `copy_buffer_to_buffer` into the physical slot chosen in step 2 (ring depth controls how many
    pages can be in flight before the host blocks on a slot reuse). Page-table entries for the
@@ -362,19 +438,30 @@ Data flow for one decode step or layer (prefetch overlapped with compute):
    the old occupant must be submitted before the new occupant's copies (queue order protects the
    old data; `PagePipeline` enforces the same rule with `chunk_pages <= pool_slots`).
 
-Page granularity: `GpuPagePool`/`PageTransform` accept any `page_bytes` that is a nonzero multiple
-of 4; the defaults are 4096 bytes = one `loki-io` block. For multi-block pages (e.g. 64 KiB = 16
-blocks) the fetcher concatenates the blocks of the wave into `dst`; alternatively keep 4 KiB pages
-and let the consumer gather multiple page-table entries. `page_bytes = 4096` is the recommended
-default because it matches the I/O and LRU granularity.
+Page granularity and container layout: `GpuPagePool`/`PageTransform` accept any `page_bytes` that
+is a nonzero multiple of 4, while the block fetchers require a positive multiple of 4096 (one
+`loki-io` block, up to 16 MiB). In the container, page `key` occupies blocks
+`key * K .. key * K + K` with `K = page_bytes / 4096` (contiguous multi-block pages:
+`page_bytes = 4096` → 1 block, `16384` → 4 blocks); `max_pages = block_count / K` and trailing
+blocks that do not fill a page are ignored. `page_bytes = 4096` is the recommended default
+because it matches one `loki-io` request and the LRU granularity; larger pages reduce per-page
+metadata/staging overhead and amortize `AlignedFile::read_at` latency (see §7.3), while
+`BlockWaveFetcher` issues one single-block `IoRequest` per 4 KiB block regardless of page size.
 
 Honest limits of this architecture on Windows:
 
-* Every byte crosses the host-mediated path (disk → host buffer → mapped staging memory → GPU
-  copy into page slots). There is no NVMe-to-VRAM DMA bypass; upload bandwidth is bounded by host
-  memory, PCIe/host-visible memory writes, and wgpu copy submission overhead.
-* The `loki-io` adapter and an integrated paged attention/MoE consumer are not part of this
-  branch; measured overlap numbers use a synthetic fetcher and synthetic compute.
+* Every byte crosses the host-mediated path (disk → host aligned buffer → pipeline buffer →
+  mapped staging memory → GPU copy into page slots). There is no NVMe-to-VRAM DMA bypass; upload
+  bandwidth is bounded by host memory, host-visible memory writes, disk latency/bandwidth and wgpu
+  copy submission overhead.
+* The `loki-io` fetchers are real and measured (§7.3), but the consumer is still synthetic
+  (`PageTransform`), not a paged attention/MoE kernel, and eviction/prefetch policy selection per
+  model is not implemented. Real end-to-end throughput will depend on the real consumer kernel
+  and disk state.
+* Both fetchers copy out of 4 KiB-aligned I/O buffers into the pipeline's unaligned `dst`.
+  `BlockFileFetcher` performs one synchronous unbuffered read at a time; `BlockWaveFetcher`
+  parallelizes across `IoLink` workers but blocks per window and uses wave barriers. `loki-io`
+  itself uses synchronous OS calls on worker threads (no IOCP/io_uring yet).
 * No kernel module, no raw disk access, no WDDM escape hatches.
 * Eviction correctness is the caller's responsibility: `GpuLru` reports evicted keys/slots but
   does not cancel or move page data itself.
@@ -393,16 +480,24 @@ cargo run --release -p loki-engine --example gpu_lru_bench
 cargo run --release -p loki-engine --example page_cache_bench
 ```
 
-Outcomes on this machine (Windows 11, RTX 4080 via Vulkan, Rust 1.100.1):
+Outcomes on this machine (Windows 11, RTX 4080 via Vulkan, Rust 1.100.1, merged with master
+`4a51f03` including `loki-io`, logprobs/logit_bias and slot-cache persistence):
 
 * `cargo fmt --all -- --check`: clean.
 * `cargo check --workspace --all-targets`: succeeds with zero warnings.
-* `cargo test --workspace`: **226 passed, 0 failed** — the 205 baseline tests plus 21 new tests
-  (12 in `gpu_lru`: 3 CPU-only + 9 GPU; 9 in `page_cache`: 2 CPU-only + 7 GPU). All 16 GPU tests
-  ran on the RTX 4080 (Vulkan) test runs.
+* `cargo test --workspace`: **289 unit/integration tests passed, 0 failed, plus 2 `loki-io`
+  doctests (291 test cases)** — the 264 tests from master (`4a51f03`: GGUF 70, CLI 9, tokenizer 7,
+  engine 77, registry 4, server 48, loki-io 49) plus 25 tests from this work (engine 102):
+  * 12 in `gpu_lru` (3 CPU-only + 9 GPU),
+  * 13 in `page_cache` (5 non-GPU: 2 CPU-only + 3 `loki-io` block-file fetcher tests without wgpu;
+    8 GPU: 7 pipeline/transform tests + 1 real-container pipeline test).
+  All 17 GPU tests ran on the RTX 4080 (Vulkan) test runs.
 * No-GPU skip path verified by running `LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test -p
-  loki-engine -- gpu_lru page_cache -- --nocapture`: every GPU test printed
-  `skipping ... GPU test: no usable wgpu adapter` and the suite still passed 21/21 in 0.78 s.
+  loki-engine -- gpu_lru page_cache --nocapture`: the 17 GPU tests each printed
+  `skipping ... GPU test: no usable wgpu adapter` and the suite still passed 25/25 in 0.91 s (the
+  8 non-GPU tests, including the 3 block-file fetcher tests, ran normally). Both benchmark
+  examples also print a `no usable wgpu adapter; skipping benchmark` message and exit 0 under
+  the same override.
 * GPU LRU differential coverage: handcrafted sequences, capacity 1, empty-pool fill, batches
   larger than capacity (intra-batch evictions), `count == 0`, prefix counts, `u32::MAX`/extreme
   keys, replay and device-written inputs, `view()` read-only behavior, randomized comparisons for
@@ -414,6 +509,18 @@ Outcomes on this machine (Windows 11, RTX 4080 via Vulkan, Rust 1.100.1):
   vs. CPU reference for several round counts, all three pipeline modes vs. the CPU reference
   across five configs (slot reuse, chunk 1, ring depth 1, 64 KiB pages, empty run), fetch-error
   propagation with worker join and pipeline reuse, and config/page-limit validation.
+* `loki-io` fetcher coverage: `BlockFileFetcher` reads 4 KiB/8 KiB/16 KiB pages from real
+  `AlignedFile` containers (created with `loki_io::AlignedFile::create`, written through
+  `write_at`, reopened through `BlockFileFetcher::open`), rejects wrong lengths and out-of-range
+  keys (`max_pages`, `u32::MAX`) and recovers after errors; `BlockWaveFetcher` reads scrambled
+  plans across 4/8/16 KiB pages with window boundaries, `queue_depth = 1` multi-wave windows and
+  `reset()`, and rejects out-of-range plans, zero queue depth/window and wrong-order/exhausted
+  fetches; `block_file_fetchers_feed_pipeline_and_propagate_errors` runs real containers (4 KiB
+  and 16 KiB pages) through `PagePipeline::{serial, overlapped, overlapped_prefetch}` with
+  `BlockFileFetcher` and `BlockWaveFetcher`, compares outputs bit-exact with the expected
+  synthetic transform and `MemoryPageFetcher::new(0)`, and checks that an out-of-range page key
+  surfaces as `PageCacheError::Fetch { page, .. }` with the pipeline reusable afterwards. Temp
+  container directories live under the OS temp directory and are removed by an RAII guard.
 
 ## 7. Benchmarks (RTX 4080, Vulkan, Windows 11)
 
@@ -426,7 +533,10 @@ warms the GPU for ≥300 ms because an idle RTX 4080 boots at ~210 MHz and boost
 100–300 ms (without warm-up the first rows were 2–3× slower). Ad-hoc runs with another GPU job
 active on the same machine were also 2–4× slower, so absolute values are sensitive to background
 load and run-to-run variance is around ±5–10% for the pipeline rows; the relative conclusions
-were stable.
+were stable. The §7.2 tables come from one warmed run; a later run of the same binary gave
+serial 22.30 ms / overlapped 19.71 ms / prefetch 15.59 ms and upload rows within ~3% of the
+listed values. §7.3 reads a real `loki-io` container created in the OS temp directory on the
+machine's NVMe with Windows unbuffered I/O.
 
 ### 7.1 GPU LRU directory (`gpu_lru_bench`)
 
@@ -561,10 +671,92 @@ Interpretation:
   upload waits on the 4-slot ring wrap (the ring cannot be kept full when each upload batch is a
   single page); at chunk 4–16 it stays at 15.55–15.95 ms. Chunk ≥ 8–16 with staging depth 4 is a
   good operating point; larger chunks give little extra once the host runs ahead.
-* **Caveats:** "fetch" and "compute" are synthetic CPU/GPU integer-mixing loops, not real disk I/O
-  or attention kernels. These numbers demonstrate the pipeline mechanics and relative overlap on
-  this machine; real end-to-end throughput will be bounded by `loki-io` disk latency/bandwidth and
-  the real consumer kernel, and by the host-mediated staging path described in §4.
+* **Caveats:** in §7.2 "fetch" and "compute" are synthetic CPU/GPU integer-mixing loops, not real
+  disk I/O or attention kernels. Those numbers demonstrate the pipeline mechanics and relative
+  overlap on this machine; §7.3 replaces the synthetic fetcher with real `loki-io` container reads.
+
+### 7.3 Real `loki-io` block-file fetchers vs. memory fetcher (`page_cache_bench`)
+
+The benchmark's last section creates a fresh `loki-io` `AlignedFile` container in the OS temp
+directory (`%TEMP%`, same NVMe), writes 256 pages of deterministic content with unbuffered
+writes, flushes it, closes it, and reads it back through the real fetchers while running the same
+`PagePipeline` configuration: 256 pages, `compute_rounds = 2048`, 64 pool slots, staging depth 4,
+`chunk_pages = 8`, `prefetch_depth = 8`; `BlockWaveFetcher` uses `window_pages = 16` and
+`queue_depth = 32` (wave size 31). The key plan is `(i * 17 + 3) % 256`, an in-range scrambled
+permutation of all pages. On Windows the container reads are unbuffered
+(`FILE_FLAG_NO_BUFFERING`, 4 KiB-aligned internal buffers), so the OS file cache does not hide
+disk latency. Rows are best of 2 repetitions after the ≥300 ms GPU warm-up; every row's outputs
+are checked bit-exact against the expected transform and the memory fetcher's outputs.
+
+Host-only fetch references (no GPU work; time to fetch all 256 pages into a host buffer):
+
+| page bytes | blocks/page | MemoryPageFetcher(0) | BlockFileFetcher (one `read_at`/page) | BlockWaveFetcher (w=16, d=32) |
+|---:|---:|---:|---:|---:|
+| 4096 | 1 | 0.03 ms (30.5 GB/s) | 6.88 ms = 145.4 MB/s, 37,216 pages/s (~27 µs/page) | 1.46 ms = 686.9 MB/s, 175,848 pages/s (16 windows) |
+| 16384 | 4 | 0.13 ms (30.8 GB/s) | 14.73 ms = 271.5 MB/s, 17,376 pages/s (~58 µs/page) | 4.47 ms = 895.5 MB/s, 57,313 pages/s (16 windows) |
+
+Pipeline results, 4 KiB pages (256 pages = 1.00 MiB; checksum `0x51e7fed5eb23acad`):
+
+| fetcher | mode | time ms | MB/s | pages/s | ring waits | submissions | speedup |
+|---|---|---:|---:|---:|---:|---:|---:|
+| MemoryPageFetcher(0) | serial | 6.12 | 163.3 | 41,810 | 128 | 64 | 1.00× |
+| MemoryPageFetcher(0) | overlapped | 4.39 | 227.7 | 58,292 | 252 | 64 | 1.39× |
+| MemoryPageFetcher(0) | overlapped + prefetch | 4.50 | 222.2 | 56,894 | 252 | 64 | 1.36× |
+| BlockFileFetcher | serial | 14.58 | 68.6 | 17,555 | 128 | 64 | 1.00× |
+| BlockFileFetcher | overlapped | 14.43 | 69.3 | 17,738 | 252 | 64 | 1.01× |
+| BlockFileFetcher | overlapped + prefetch | **8.88** | **112.6** | **28,833** | 252 | 64 | **1.64×** |
+| BlockWaveFetcher (w=16, d=32) | serial | 7.80 | 128.3 | 32,833 | 128 | 64 | 1.00× |
+| BlockWaveFetcher (w=16, d=32) | overlapped | 7.34 | 136.2 | 34,865 | 252 | 64 | 1.06× |
+| BlockWaveFetcher (w=16, d=32) | overlapped + prefetch | **5.62** | **178.0** | **45,565** | 252 | 64 | **1.39×** |
+
+Pipeline results, 16 KiB pages (4 blocks/page, 256 pages = 4.00 MiB; checksum
+`0x25835d126f0e5965`):
+
+| fetcher | mode | time ms | MB/s | pages/s | ring waits | submissions | speedup |
+|---|---|---:|---:|---:|---:|---:|---:|
+| MemoryPageFetcher(0) | serial | 13.68 | 292.4 | 18,716 | 128 | 64 | 1.00× |
+| MemoryPageFetcher(0) | overlapped | 11.40 | 350.7 | 22,447 | 252 | 64 | 1.20× |
+| MemoryPageFetcher(0) | overlapped + prefetch | 11.38 | 351.6 | 22,499 | 252 | 64 | 1.20× |
+| BlockFileFetcher | serial | 40.66 | 98.4 | 6,297 | 128 | 64 | 1.00× |
+| BlockFileFetcher | overlapped | 34.31 | 116.6 | 7,462 | 252 | 64 | 1.19× |
+| BlockFileFetcher | overlapped + prefetch | **19.87** | **201.3** | **12,883** | 252 | 64 | **2.05×** |
+| BlockWaveFetcher (w=16, d=32) | serial | 20.65 | 193.7 | 12,396 | 128 | 64 | 1.00× |
+| BlockWaveFetcher (w=16, d=32) | overlapped | 15.80 | 253.1 | 16,200 | 252 | 64 | 1.31× |
+| BlockWaveFetcher (w=16, d=32) | overlapped + prefetch | **14.18** | **282.1** | **18,055** | 252 | 64 | **1.46×** |
+
+Interpretation:
+
+* **`MemoryPageFetcher(0)` rows are the GPU/transfer floor** for this configuration (cheap host
+  fill): 4.4–6.1 ms for 1 MiB of 4 KiB pages, 11.4–13.7 ms for 4 MiB of 16 KiB pages; serial is
+  slower than overlapped by the per-chunk readback synchronization cost.
+* **`BlockFileFetcher` (direct, one synchronous `read_at` per page)**: single-threaded unbuffered
+  reads cost ~27 µs per 4 KiB page (145 MB/s) and ~58 µs per 16 KiB page (271 MB/s). Serial runs
+  add the GPU work and readback waits on top of the I/O time (14.58 ms / 40.66 ms). Same-thread
+  `overlapped` helps only marginally (1.01× / 1.19×) because the calling thread blocks in
+  synchronous unbuffered I/O instead of running ahead. With the scoped prefetch thread the GPU
+  work hides behind I/O: 8.88 ms (1.64× over serial, 112.6 MB/s) for 4 KiB pages and 19.87 ms
+  (2.05×, 201.3 MB/s) for 16 KiB pages — close to fetch-only time (6.88 / 14.73 ms) plus the final
+  GPU tail and readback.
+* **`BlockWaveFetcher` (`IoLink` worker pool + `IoBatch` waves, window 16, depth 32)**: batching
+  through `loki-io`'s two-stage wave API parallelizes unbuffered reads across the link's worker
+  pool (up to 31 single-block requests per wave), cutting fetch-only time to 1.46 ms (687 MB/s,
+  175,848 pages/s) for 4 KiB pages and 4.47 ms (896 MB/s) for 16 KiB pages — ~4.7× / ~3.3× faster
+  than the direct single-thread fetcher. Through the pipeline with prefetch it reaches 5.62 ms
+  (178.0 MB/s, 1.39× over its own serial run) for 4 KiB pages, where I/O is now smaller than the
+  GPU staging/compute floor (4.4–4.5 ms), and 14.18 ms (282.1 MB/s, 1.46× over serial) for 16 KiB
+  pages versus the 11.4 ms memory-fetcher floor.
+* **Takeaways:** the real `loki-io` fetchers plug into the same `PagePipeline` without changes to
+  the GPU side; the prefetch thread is what turns real disk reads into overlap (1.6–2.1× over
+  serial with the simple direct fetcher, 1.4–1.5× with the already-fast wave fetcher), and
+  `loki-io`'s wave pipeline is what makes many small 4 KiB reads fast on Windows. 16 KiB pages
+  amortize both the unbuffered read latency and the per-page staging/metadata overhead (≈2× MB/s
+  over 4 KiB pages on the GPU side as well).
+* **Caveats:** the container is freshly created in `%TEMP%` and flushed before reading, so these
+  are warm-NVMe-state numbers without competing I/O; the consumer is still the synthetic
+  `PageTransform` (`compute_rounds = 2048`), not a real attention/MoE kernel; run-to-run and
+  drive-state variance applies as in §7.2. `BlockFileFetcher` remains the right choice when I/O
+  parallelism is provided elsewhere or simplicity matters; `BlockWaveFetcher` needs the key plan
+  up front and pays window-granular blocking.
 
 ## 8. Files added / touched
 
@@ -573,10 +765,12 @@ Interpretation:
 | `crates/loki-engine/src/shaders/lru_access.wgsl` | Single-workgroup GPU LRU access kernel |
 | `crates/loki-engine/src/gpu_lru.rs` | `GpuLru`, `AccessResult(s)`, `LruView`, `CpuLruRef`, errors, unit/GPU tests |
 | `crates/loki-engine/src/shaders/page_transform.wgsl` | Synthetic page-table consumer kernel |
-| `crates/loki-engine/src/page_cache.rs` | `StagingRing`, `GpuPagePool`, `PageTransform`, `PageFetcher`, `MemoryPageFetcher`, `PagePipeline`, tests |
+| `crates/loki-engine/src/page_cache.rs` | `StagingRing`, `GpuPagePool`, `PageTransform`, `PageFetcher`, `MemoryPageFetcher`, `BlockFileFetcher` + `BlockWaveFetcher` (`loki-io`-backed), `BlockFetcherError`, `PagePipeline`, tests |
 | `crates/loki-engine/src/gpu_headless.rs` | Headless wgpu adapter/device helper for tests and examples (skips gracefully when no adapter exists) |
 | `crates/loki-engine/examples/gpu_lru_bench.rs` | GPU LRU vs CPU reference benchmark |
-| `crates/loki-engine/examples/page_cache_bench.rs` | Upload throughput and serial/overlapped/prefetch pipeline benchmark |
+| `crates/loki-engine/examples/page_cache_bench.rs` | Upload throughput, synthetic serial/overlapped/prefetch pipeline, chunk sweep, and real `loki-io` block-file fetcher comparison |
 | `crates/loki-engine/src/lib.rs` | Module declarations + re-exports (additive) |
-| `crates/loki-engine/Cargo.toml` | `[[example]]` entries with `required-features = ["gpu"]` (no new dependencies) |
-| `docs/MFLASHKV_WINDOWS.md`, `README.md` | This document and a feature-summary bullet |
+| `Cargo.toml`, `Cargo.lock` | Workspace member `crates/loki-io` (from master) + `loki-io` workspace dependency |
+| `crates/loki-engine/Cargo.toml` | `loki-io = { workspace = true }`; `[[example]]` entries with `required-features = ["gpu"]` (no external deps) |
+| `crates/loki-io/README.md` | Cross-reference updates: GPU page-cache integration row and limitation text |
+| `docs/MFLASHKV_WINDOWS.md`, `docs/PORTING.md`, `README.md` | This document, verification/test counts, and feature-summary bullet |

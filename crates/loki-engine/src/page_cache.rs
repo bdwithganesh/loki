@@ -3,11 +3,12 @@
 //!
 //! This is the GPU half of a paged KV / expert cache on Windows/wgpu. MFlashKV (C++/CUDA/Linux)
 //! lets the GPU consume staging pages and issue batched descriptor I/O directly; on Windows/wgpu
-//! there is no GPU-initiated NVMe doorbell, so host threads (eventually `loki-io`'s aligned 4 KiB
-//! block I/O) produce pages in host memory, stage them through [`StagingRing`], and copy them
-//! with `copy_buffer_to_buffer` into a [`GpuPagePool`] of fixed-size physical page slots. A
-//! page-table consumer kernel ([`PageTransform`], standing in for paged attention / expert
-//! gathers) then reads pages through logical→physical slot mappings.
+//! there is no GPU-initiated NVMe doorbell, so host threads reading through `loki-io`'s aligned
+//! 4 KiB block container ([`BlockFileFetcher`], [`BlockWaveFetcher`]) produce pages in host
+//! memory, stage them through [`StagingRing`], and copy them with `copy_buffer_to_buffer` into a
+//! [`GpuPagePool`] of fixed-size physical page slots. A page-table consumer kernel
+//! ([`PageTransform`], standing in for paged attention / expert gathers) then reads pages through
+//! logical→physical slot mappings.
 //!
 //! # Components
 //!
@@ -32,9 +33,12 @@
 //!   chunk `c+1` while the GPU copies/computes chunk `c`, single readback at the end), and
 //!   [`PagePipeline::overlapped_prefetch`] (same, with a scoped background thread that runs the
 //!   [`PageFetcher`] ahead of the GPU by a bounded number of pages).
-//! * [`PageFetcher`] / [`MemoryPageFetcher`] — host-side page producer trait. A memory-backed
-//!   synthetic fetcher is provided here; the `loki-io` integration wraps its two-stage aligned
-//!   block I/O in the same trait (see `docs/MFLASHKV_WINDOWS.md`).
+//! * [`PageFetcher`] — host-side page producer trait. [`MemoryPageFetcher`] is the synthetic
+//!   memory-backed fetcher; [`BlockFileFetcher`] reads pages directly from a `loki-io`
+//!   [`AlignedFile`] container with [`loki_io::BlockBackend::read_at`] (one page = `K`
+//!   contiguous 4 KiB blocks); [`BlockWaveFetcher`] batches pages through `loki-io`'s two-stage
+//!   [`IoLink`]/[`IoBatch`] submit/finish wave API with per-request [`IoStatus`] checks. See
+//!   `docs/MFLASHKV_WINDOWS.md` for the full integration architecture.
 //!
 //! # Staging lifetime (wgpu 0.20 specifics)
 //!
@@ -45,10 +49,16 @@
 //! previous copy submission has completed. The host-visible mapping is never held while the GPU
 //! reads the buffer, so no cross-backend coherence assumption is needed.
 
+use std::path::Path;
 use std::sync::mpsc::sync_channel;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytemuck::{Pod, Zeroable};
+use loki_io::{
+    finish_batch, submit_batch, AlignedBuffer, AlignedFile, BlockBackend, IoBatch, IoLink,
+    Operation, BLOCK_SIZE,
+};
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 
@@ -930,9 +940,10 @@ impl PageTransform {
 /// of logical page `page_key`.
 ///
 /// The trait is `Send` because [`PagePipeline::overlapped_prefetch`] runs it on a prefetch
-/// worker thread. A `loki-io`-backed implementation will wait on its two-stage aligned block I/O
-/// wave and copy completed 4 KiB blocks into `dst`; [`MemoryPageFetcher`] fills pages
-/// synthetically.
+/// worker thread. Implementations in this module: [`MemoryPageFetcher`] (synthetic fill),
+/// [`BlockFileFetcher`] (direct `loki-io` [`AlignedFile`] reads, one `read_at` per page) and
+/// [`BlockWaveFetcher`] (`loki-io` [`IoLink`]/[`IoBatch`] two-stage wave reads over a planned key
+/// sequence).
 pub trait PageFetcher: Send {
     /// Fill `dst` with page `page_key`'s bytes, or return a human-readable error.
     fn fetch(&mut self, page_key: u32, dst: &mut [u8]) -> Result<(), String>;
@@ -962,6 +973,382 @@ impl PageFetcher for MemoryPageFetcher {
             ));
         }
         fill_synthetic_page(page_key, dst, self.extra_rounds);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// loki-io backed fetchers
+// ---------------------------------------------------------------------------------------------
+
+/// Errors from constructing [`BlockFileFetcher`] or [`BlockWaveFetcher`].
+#[derive(Debug, Error)]
+pub enum BlockFetcherError {
+    #[error("page_bytes must be a positive multiple of the 4096-byte loki-io block size and at most {MAX_PAGE_BYTES} bytes (got {0})")]
+    InvalidPageBytes(usize),
+    #[error(
+        "container has {blocks} block(s) of 4096 bytes, too small for one {page_bytes}-byte page"
+    )]
+    FileTooSmall { blocks: u64, page_bytes: usize },
+    #[error("failed to open loki-io block container: {0}")]
+    Open(#[from] loki_io::AlignedFileError),
+    #[error("failed to allocate aligned page buffer: {0}")]
+    Buffer(#[from] loki_io::BufferError),
+    #[error("invalid loki-io wave configuration: {0}")]
+    InvalidWaveConfig(String),
+    #[error("loki-io link error: {0}")]
+    Link(#[from] loki_io::LinkError),
+}
+
+/// Validate a `loki-io` page size and return the number of 4 KiB blocks per page.
+fn blocks_per_fetch_page(page_bytes: usize) -> Result<u64, BlockFetcherError> {
+    if page_bytes == 0 || page_bytes % BLOCK_SIZE != 0 || page_bytes > MAX_PAGE_BYTES {
+        return Err(BlockFetcherError::InvalidPageBytes(page_bytes));
+    }
+    Ok((page_bytes / BLOCK_SIZE) as u64)
+}
+
+/// Disk-backed [`PageFetcher`] reading pages from a `loki-io` [`AlignedFile`] block container.
+///
+/// # Page layout
+///
+/// The container is a flat array of 4096-byte blocks. `page_bytes` must be a positive multiple
+/// of [`loki_io::BLOCK_SIZE`] (and at most [`MAX_PAGE_BYTES`]); `K = page_bytes / 4096` blocks
+/// form one page, stored contiguously. Page `key` lives in blocks `key * K .. key * K + K`, so
+/// [`max_pages`](Self::max_pages) is `block_count / K` (trailing blocks that do not fill a page
+/// are ignored). `page_bytes == 4096` (the default of [`GpuPagePool`]) maps one key to exactly
+/// one block.
+///
+/// # Read path
+///
+/// Each [`PageFetcher::fetch`] issues one [`loki_io::BlockBackend::read_at`] for `K` contiguous
+/// blocks into an internal 4096-byte-aligned [`AlignedBuffer`] (on Windows this is one unbuffered
+/// positional read per page) and copies the bytes into the caller's `dst`. The copy is required
+/// because `PageFetcher` fills an ordinary `&mut [u8]` (the pipeline's chunk buffer), which is
+/// not guaranteed to be 4 KiB-aligned, while `loki-io` requires aligned buffers for unbuffered
+/// I/O. Calling `read_at` directly avoids the worker-thread hand-off of a one-request `IoLink`
+/// wave; for batched reads over many pages use [`BlockWaveFetcher`].
+#[derive(Debug)]
+pub struct BlockFileFetcher {
+    file: AlignedFile,
+    page_bytes: usize,
+    blocks_per_page: u64,
+    aligned: AlignedBuffer,
+}
+
+impl BlockFileFetcher {
+    /// Open an existing `loki-io` container file and address its contents as `page_bytes` pages.
+    pub fn open(path: impl AsRef<Path>, page_bytes: usize) -> Result<Self, BlockFetcherError> {
+        let blocks_per_page = blocks_per_fetch_page(page_bytes)?;
+        let file = AlignedFile::open(path)?;
+        Self::from_file_with_blocks(file, page_bytes, blocks_per_page)
+    }
+
+    /// Wrap an already-open [`AlignedFile`] (for example one created with
+    /// [`AlignedFile::create`] and filled with pages) as a page fetcher.
+    pub fn from_file(file: AlignedFile, page_bytes: usize) -> Result<Self, BlockFetcherError> {
+        let blocks_per_page = blocks_per_fetch_page(page_bytes)?;
+        Self::from_file_with_blocks(file, page_bytes, blocks_per_page)
+    }
+
+    fn from_file_with_blocks(
+        file: AlignedFile,
+        page_bytes: usize,
+        blocks_per_page: u64,
+    ) -> Result<Self, BlockFetcherError> {
+        let blocks = file.block_count();
+        if blocks < blocks_per_page {
+            return Err(BlockFetcherError::FileTooSmall { blocks, page_bytes });
+        }
+        let aligned = AlignedBuffer::try_new_blocks(blocks_per_page as usize)?;
+        Ok(Self {
+            file,
+            page_bytes,
+            blocks_per_page,
+            aligned,
+        })
+    }
+
+    /// Page size in bytes.
+    pub fn page_bytes(&self) -> usize {
+        self.page_bytes
+    }
+
+    /// Number of 4096-byte blocks per page (`page_bytes / 4096`).
+    pub fn blocks_per_page(&self) -> u64 {
+        self.blocks_per_page
+    }
+
+    /// Number of complete pages addressable in the container
+    /// (`block_count / blocks_per_page`, rounded down).
+    pub fn max_pages(&self) -> u64 {
+        self.file.block_count() / self.blocks_per_page
+    }
+
+    /// The underlying container file.
+    pub fn file(&self) -> &AlignedFile {
+        &self.file
+    }
+
+    /// Whether the container uses Windows unbuffered I/O (always `true` on Windows, `false`
+    /// elsewhere; see [`AlignedFile::is_unbuffered`]).
+    pub fn is_unbuffered(&self) -> bool {
+        self.file.is_unbuffered()
+    }
+
+    /// Read page `page_key` into `dst` (`dst.len()` must equal `page_bytes`).
+    ///
+    /// Returns a descriptive error when the length is wrong, the page range lies outside the
+    /// container, or the underlying `loki-io` read fails.
+    pub fn read_page(&mut self, page_key: u32, dst: &mut [u8]) -> Result<(), String> {
+        if dst.len() != self.page_bytes {
+            return Err(format!(
+                "destination length {} does not match page_bytes {}",
+                dst.len(),
+                self.page_bytes
+            ));
+        }
+        let k = self.blocks_per_page;
+        // page_key is u32 and k <= MAX_PAGE_BYTES / 4096, so this product cannot overflow u64.
+        let first_block = u64::from(page_key) * k;
+        let end_block = first_block + k;
+        let capacity = self.file.block_count();
+        if end_block > capacity {
+            return Err(format!(
+                "page {page_key} (blocks [{first_block}, {end_block})) is outside the container capacity of {capacity} block(s) ({} page(s) of {} bytes)",
+                capacity / k,
+                self.page_bytes
+            ));
+        }
+        self.file.read_at(first_block, &mut self.aligned).map_err(|e| {
+            format!(
+                "loki-io read of page {page_key} (block {first_block}, {k} block(s), {} bytes) failed: {e}",
+                self.page_bytes
+            )
+        })?;
+        dst.copy_from_slice(self.aligned.as_slice());
+        Ok(())
+    }
+}
+
+impl PageFetcher for BlockFileFetcher {
+    fn fetch(&mut self, page_key: u32, dst: &mut [u8]) -> Result<(), String> {
+        self.read_page(page_key, dst)
+    }
+}
+
+/// Wave-batched disk fetcher built on `loki-io`'s two-stage [`IoLink`]/[`IoBatch`] API.
+///
+/// Construct it with the exact page-key sequence a pipeline run will request. Pages are read in
+/// windows of `window_pages` pages: loading a window fills an [`IoBatch`] with one single-block
+/// [`loki_io::IoRequest`] per 4 KiB block, calls [`loki_io::submit_batch`] (stage 1: launches the
+/// first wave of `max(queue_depth - 1, 1)` requests on the link's worker pool and returns while
+/// they are in flight), then [`loki_io::finish_batch`] (stage 2: drains all waves), verifies
+/// every per-request [`IoStatus`] and assembles the pages in host memory. [`PageFetcher::fetch`]
+/// serves pages from the completed window in plan order and loads the next window when the
+/// caller reaches it. Combined with [`PagePipeline::overlapped_prefetch`] the window loads on
+/// the prefetch thread while the GPU copies/computes earlier pages.
+///
+/// The planned keys are validated against the container's page capacity at construction, and
+/// [`fetch`](PageFetcher::fetch) must be called in plan order; [`reset`](Self::reset) rewinds the
+/// fetcher for another run over the same plan.
+#[derive(Debug)]
+pub struct BlockWaveFetcher {
+    link: IoLink,
+    batch: IoBatch,
+    page_bytes: usize,
+    blocks_per_page: usize,
+    keys: Vec<u32>,
+    cursor: usize,
+    window_start: usize,
+    window_pages: usize,
+    ready: Vec<Vec<u8>>,
+    windows_loaded: u64,
+}
+
+impl BlockWaveFetcher {
+    /// Create a wave fetcher over `file` for the planned page keys `keys`.
+    ///
+    /// * `page_bytes` — page size, a positive multiple of 4096 (at most [`MAX_PAGE_BYTES`]).
+    /// * `queue_depth` — `IoLink` queue depth (`>= 1`); wave size is `max(queue_depth - 1, 1)`.
+    /// * `window_pages` — pages read per wave window (`>= 1`); the batch holds
+    ///   `window_pages * blocks_per_page` single-block requests.
+    pub fn new(
+        file: Arc<AlignedFile>,
+        page_bytes: usize,
+        keys: &[u32],
+        queue_depth: usize,
+        window_pages: usize,
+    ) -> Result<Self, BlockFetcherError> {
+        let blocks_per_page_u64 = blocks_per_fetch_page(page_bytes)?;
+        let blocks_per_page = blocks_per_page_u64 as usize;
+        let capacity = file.block_count();
+        if capacity < blocks_per_page_u64 {
+            return Err(BlockFetcherError::FileTooSmall {
+                blocks: capacity,
+                page_bytes,
+            });
+        }
+        let max_pages = capacity / blocks_per_page_u64;
+        for (position, &key) in keys.iter().enumerate() {
+            if u64::from(key) >= max_pages {
+                return Err(BlockFetcherError::InvalidWaveConfig(format!(
+                    "planned page key {key} at position {position} is out of range: container holds {max_pages} page(s) of {page_bytes} bytes"
+                )));
+            }
+        }
+        if queue_depth == 0 {
+            return Err(BlockFetcherError::InvalidWaveConfig(
+                "queue_depth must be at least 1".to_string(),
+            ));
+        }
+        if window_pages == 0 {
+            return Err(BlockFetcherError::InvalidWaveConfig(
+                "window_pages must be at least 1".to_string(),
+            ));
+        }
+        let slots = window_pages.checked_mul(blocks_per_page).ok_or_else(|| {
+            BlockFetcherError::InvalidWaveConfig(format!(
+                "window_pages ({window_pages}) * blocks_per_page ({blocks_per_page}) overflows"
+            ))
+        })?;
+        if slots > u32::MAX as usize {
+            return Err(BlockFetcherError::InvalidWaveConfig(format!(
+                "one window needs {slots} single-block requests, exceeding the u32 batch count"
+            )));
+        }
+        let link = IoLink::new(file as Arc<dyn BlockBackend>, 0, queue_depth)?;
+        let batch = IoBatch::new(slots);
+        Ok(Self {
+            link,
+            batch,
+            page_bytes,
+            blocks_per_page,
+            keys: keys.to_vec(),
+            cursor: 0,
+            window_start: 0,
+            window_pages,
+            ready: Vec::new(),
+            windows_loaded: 0,
+        })
+    }
+
+    /// Page size in bytes.
+    pub fn page_bytes(&self) -> usize {
+        self.page_bytes
+    }
+
+    /// Number of 4096-byte blocks per page.
+    pub fn blocks_per_page(&self) -> usize {
+        self.blocks_per_page
+    }
+
+    /// Pages per wave window.
+    pub fn window_pages(&self) -> usize {
+        self.window_pages
+    }
+
+    /// Number of windows loaded since construction (or the last [`reset`](Self::reset)).
+    pub fn windows_loaded(&self) -> u64 {
+        self.windows_loaded
+    }
+
+    /// The planned page keys, in the order [`PageFetcher::fetch`] must request them.
+    pub fn planned_keys(&self) -> &[u32] {
+        &self.keys
+    }
+
+    /// Rewind to the first planned key and drop buffered pages (the next fetch reloads the first
+    /// window).
+    pub fn reset(&mut self) {
+        self.cursor = 0;
+        self.window_start = 0;
+        self.ready.clear();
+        self.windows_loaded = 0;
+    }
+
+    /// Load the window starting at planned position `start` through one `IoLink` two-stage wave.
+    fn load_window(&mut self, start: usize) -> Result<(), String> {
+        let n_pages = (self.keys.len() - start).min(self.window_pages);
+        let k = self.blocks_per_page;
+        let slots = n_pages * k;
+        // Fill the batch slots, reusing single-block buffers returned by the previous wave.
+        for local in 0..n_pages {
+            let page_key = self.keys[start + local];
+            let first_block = u64::from(page_key) * k as u64;
+            for block in 0..k {
+                let slot = local * k + block;
+                let needs_alloc = self.batch.items()[slot].buffer.blocks() != 1;
+                let buffer = if needs_alloc {
+                    AlignedBuffer::new_blocks(1)
+                } else {
+                    let item = &mut self.batch.items_mut()[slot];
+                    std::mem::replace(&mut item.buffer, AlignedBuffer::empty())
+                };
+                self.batch
+                    .set_request(slot, first_block + block as u64, buffer);
+            }
+        }
+        self.batch.set_count(slots as u32);
+        submit_batch(&mut self.link, &mut self.batch, Operation::Read)
+            .map_err(|e| format!("loki-io submit_batch failed: {e}"))?;
+        finish_batch(&mut self.link, &mut self.batch, Operation::Read)
+            .map_err(|e| format!("loki-io finish_batch failed: {e}"))?;
+        // Check every per-request status before reading any buffer.
+        for slot in 0..slots {
+            let status = &self.batch.results()[slot];
+            if !status.is_success() {
+                let page_key = self.keys[start + slot / k];
+                return Err(format!(
+                    "loki-io wave read failed for page {page_key} (request slot {slot}): status {status}"
+                ));
+            }
+        }
+        self.ready.clear();
+        for local in 0..n_pages {
+            let mut page = vec![0u8; self.page_bytes];
+            for block in 0..k {
+                let buffer = &self.batch.items()[local * k + block].buffer;
+                page[block * BLOCK_SIZE..(block + 1) * BLOCK_SIZE]
+                    .copy_from_slice(buffer.as_slice());
+            }
+            self.ready.push(page);
+        }
+        self.window_start = start;
+        self.windows_loaded += 1;
+        Ok(())
+    }
+}
+
+impl PageFetcher for BlockWaveFetcher {
+    fn fetch(&mut self, page_key: u32, dst: &mut [u8]) -> Result<(), String> {
+        if dst.len() != self.page_bytes {
+            return Err(format!(
+                "destination length {} does not match page_bytes {}",
+                dst.len(),
+                self.page_bytes
+            ));
+        }
+        if self.cursor >= self.keys.len() {
+            return Err(format!(
+                "BlockWaveFetcher planned key sequence ({} page(s)) is exhausted; cannot fetch page {page_key}",
+                self.keys.len()
+            ));
+        }
+        let planned = self.keys[self.cursor];
+        if planned != page_key {
+            return Err(format!(
+                "BlockWaveFetcher expected planned page key {planned} at position {}, got {page_key}",
+                self.cursor
+            ));
+        }
+        let window_end = self.window_start + self.ready.len();
+        if self.cursor < self.window_start || self.cursor >= window_end {
+            self.load_window(self.cursor)?;
+        }
+        let page = &self.ready[self.cursor - self.window_start];
+        dst.copy_from_slice(page);
+        self.cursor += 1;
         Ok(())
     }
 }
@@ -1960,5 +2347,362 @@ mod tests {
             .overlapped(device, queue, &keys, &mut fetcher)
             .unwrap();
         assert_eq!(outcome.outputs, expected);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // loki-io backed fetchers
+    // -----------------------------------------------------------------------------------------
+
+    /// RAII temporary directory for `loki-io` container files; removed on drop.
+    struct TempDir {
+        path: std::path::PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "loki_page_cache_{tag}_{}_{unique}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn file(&self, name: &str) -> std::path::PathBuf {
+            self.path.join(name)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// Create a `loki-io` container with `pages` pages of `page_bytes` bytes where page `key`
+    /// holds the base synthetic pattern for that key (`fill_synthetic_page(key, dst, 0)`), i.e.
+    /// exactly the bytes `MemoryPageFetcher::new(0)` would produce for the same key.
+    fn create_synthetic_container(
+        path: &std::path::Path,
+        pages: u32,
+        page_bytes: usize,
+    ) -> AlignedFile {
+        assert_eq!(page_bytes % BLOCK_SIZE, 0);
+        let blocks_per_page = page_bytes / BLOCK_SIZE;
+        let file = AlignedFile::create(path, u64::from(pages) * blocks_per_page as u64).unwrap();
+        let mut buf = AlignedBuffer::new_blocks(blocks_per_page);
+        for key in 0..pages {
+            fill_synthetic_page(key, buf.as_mut_slice(), 0);
+            file.write_at(u64::from(key) * blocks_per_page as u64, &buf)
+                .unwrap();
+        }
+        file.flush().unwrap();
+        file
+    }
+
+    #[test]
+    fn block_file_fetcher_reads_single_and_multi_block_pages() {
+        let dir = TempDir::new("block_fetcher");
+        for (page_bytes, pages) in [(4096usize, 7u32), (8192, 5), (16384, 4)] {
+            let path = dir.file(&format!("pages_{page_bytes}.bin"));
+            create_synthetic_container(&path, pages, page_bytes);
+            // Reopen through the path-based constructor (exercises AlignedFile::open).
+            let mut fetcher = BlockFileFetcher::open(&path, page_bytes).unwrap();
+            assert_eq!(fetcher.page_bytes(), page_bytes);
+            assert_eq!(fetcher.blocks_per_page(), (page_bytes / BLOCK_SIZE) as u64);
+            assert_eq!(fetcher.max_pages(), u64::from(pages));
+            #[cfg(windows)]
+            assert!(fetcher.is_unbuffered());
+            assert_eq!(
+                fetcher.file().block_count(),
+                u64::from(pages) * (page_bytes / BLOCK_SIZE) as u64
+            );
+
+            let mut dst = vec![0u8; page_bytes];
+            let mut expected = vec![0u8; page_bytes];
+            for &key in &[0u32, pages - 1, pages / 2, 1] {
+                fetcher.fetch(key, &mut dst).unwrap();
+                fill_synthetic_page(key, &mut expected, 0);
+                assert_eq!(dst, expected, "page_bytes={page_bytes} key={key}");
+            }
+            // Out-of-range keys and wrong destination lengths are reported as errors.
+            let err = fetcher.fetch(pages, &mut dst).unwrap_err();
+            assert!(
+                err.contains(&format!("page {pages}")) && err.contains("outside the container"),
+                "{err}"
+            );
+            let err = fetcher.read_page(u32::MAX, &mut dst).unwrap_err();
+            assert!(err.contains("outside the container"), "{err}");
+            let mut short = vec![0u8; page_bytes - 1];
+            let err = fetcher.fetch(0, &mut short).unwrap_err();
+            assert!(err.contains("does not match page_bytes"), "{err}");
+            // A failed fetch leaves a later valid fetch working.
+            fetcher.fetch(0, &mut dst).unwrap();
+            fill_synthetic_page(0, &mut expected, 0);
+            assert_eq!(dst, expected);
+        }
+    }
+
+    #[test]
+    fn block_fetcher_config_validation_and_errors() {
+        let dir = TempDir::new("block_fetcher_errors");
+        // Invalid page sizes (0, non-multiples of 4096, above MAX_PAGE_BYTES).
+        for bad in [0usize, 1, 4095, 4097, 6000, 8192 - 4] {
+            match BlockFileFetcher::open(dir.file("missing.bin"), bad) {
+                Err(BlockFetcherError::InvalidPageBytes(got)) => assert_eq!(got, bad),
+                other => panic!("page_bytes={bad}: expected InvalidPageBytes, got {other:?}"),
+            }
+        }
+        assert!(matches!(
+            BlockFileFetcher::open(dir.file("missing.bin"), MAX_PAGE_BYTES + BLOCK_SIZE),
+            Err(BlockFetcherError::InvalidPageBytes(_))
+        ));
+        // Page-size validation happens before touching the file.
+        assert!(matches!(
+            BlockFileFetcher::open(dir.file("missing.bin"), 4096),
+            Err(BlockFetcherError::Open(_))
+        ));
+
+        // Container too small for one page.
+        let small = dir.file("small.bin");
+        let _small_file = AlignedFile::create(&small, 3).unwrap();
+        assert!(matches!(
+            BlockFileFetcher::open(&small, 16384),
+            Err(BlockFetcherError::FileTooSmall {
+                blocks: 3,
+                page_bytes: 16384
+            })
+        ));
+        drop(_small_file);
+        // 3 blocks hold one complete 8192-byte page; the trailing block is ignored.
+        let file = AlignedFile::open(&small).unwrap();
+        let fetcher = BlockFileFetcher::from_file(file, 8192).unwrap();
+        assert_eq!(fetcher.max_pages(), 1);
+        // from_file over a zeroed container returns zeroed pages.
+        let zero_file = AlignedFile::create(dir.file("two.bin"), 2).unwrap();
+        let mut ff = BlockFileFetcher::from_file(zero_file, 8192).unwrap();
+        let mut dst = vec![0xABu8; 8192];
+        ff.fetch(0, &mut dst).unwrap();
+        assert!(dst.iter().all(|&b| b == 0));
+
+        // Planned wave fetcher validation.
+        let arc = Arc::new(AlignedFile::create(dir.file("wave_cfg.bin"), 8).unwrap());
+        // 8 blocks = two 16 KiB pages, so key 2 is out of range for 16 KiB pages.
+        let err = BlockWaveFetcher::new(Arc::clone(&arc), 16384, &[1, 2], 4, 2).unwrap_err();
+        assert!(
+            matches!(err, BlockFetcherError::InvalidWaveConfig(_)),
+            "{err}"
+        );
+        assert!(err.to_string().contains("out of range"), "{err}");
+        assert!(matches!(
+            BlockWaveFetcher::new(Arc::clone(&arc), 4096, &[0, 7], 0, 2),
+            Err(BlockFetcherError::InvalidWaveConfig(_))
+        ));
+        assert!(matches!(
+            BlockWaveFetcher::new(Arc::clone(&arc), 4096, &[0], 4, 0),
+            Err(BlockFetcherError::InvalidWaveConfig(_))
+        ));
+        assert!(matches!(
+            BlockWaveFetcher::new(Arc::clone(&arc), 4096 + 1, &[0], 4, 2),
+            Err(BlockFetcherError::InvalidPageBytes(_))
+        ));
+        let tiny = Arc::new(AlignedFile::create(dir.file("tiny.bin"), 1).unwrap());
+        assert!(matches!(
+            BlockWaveFetcher::new(tiny, 8192, &[0], 4, 2),
+            Err(BlockFetcherError::FileTooSmall { .. })
+        ));
+    }
+
+    #[test]
+    fn block_wave_fetcher_batches_planned_pages() {
+        let dir = TempDir::new("block_wave");
+        // (page_bytes, pages, window_pages, queue_depth)
+        for (page_bytes, pages, window, depth) in [
+            (4096usize, 11u32, 4usize, 4usize),
+            (4096, 9, 3, 1), // queue depth 1: one request per wave, multiple waves per window
+            (8192, 7, 3, 2), // 2 blocks per page, single-request waves
+            (16384, 6, 2, 5),
+        ] {
+            let path = dir.file(&format!("wave_{page_bytes}_{pages}.bin"));
+            create_synthetic_container(&path, pages, page_bytes);
+            let arc = Arc::new(AlignedFile::open(&path).unwrap());
+            // Scrambled plan; 5 is coprime with 11, 9, 7 and 6, so this is a permutation.
+            let keys: Vec<u32> = (0..pages).map(|i| (i * 5 + 1) % pages).collect();
+            let mut fetcher =
+                BlockWaveFetcher::new(Arc::clone(&arc), page_bytes, &keys, depth, window).unwrap();
+            assert_eq!(fetcher.page_bytes(), page_bytes);
+            assert_eq!(fetcher.blocks_per_page(), page_bytes / BLOCK_SIZE);
+            assert_eq!(fetcher.window_pages(), window);
+            assert_eq!(fetcher.planned_keys(), &keys[..]);
+            assert_eq!(fetcher.windows_loaded(), 0);
+
+            let mut dst = vec![0u8; page_bytes];
+            let mut expected = vec![0u8; page_bytes];
+            // Wrong-order fetch is rejected without consuming the plan or loading a window.
+            let wrong = (keys[0] + 1) % pages;
+            assert_ne!(wrong, keys[0]);
+            let err = fetcher.fetch(wrong, &mut dst).unwrap_err();
+            assert!(err.contains("expected planned page key"), "{err}");
+            assert_eq!(fetcher.windows_loaded(), 0);
+
+            let expected_windows = u64::from(pages).div_ceil(window as u64);
+            for (pos, &key) in keys.iter().enumerate() {
+                fetcher.fetch(key, &mut dst).unwrap();
+                fill_synthetic_page(key, &mut expected, 0);
+                assert_eq!(dst, expected, "page_bytes={page_bytes} pos={pos} key={key}");
+                // A window is loaded exactly when the plan crosses a window boundary.
+                let loaded = (pos / window + 1) as u64;
+                assert_eq!(fetcher.windows_loaded(), loaded);
+            }
+            assert_eq!(fetcher.windows_loaded(), expected_windows);
+
+            // Plan exhausted.
+            let err = fetcher.fetch(keys[0], &mut dst).unwrap_err();
+            assert!(err.contains("exhausted"), "{err}");
+
+            // reset() rewinds and allows replaying the same plan.
+            fetcher.reset();
+            assert_eq!(fetcher.windows_loaded(), 0);
+            for &key in &keys {
+                fetcher.fetch(key, &mut dst).unwrap();
+                fill_synthetic_page(key, &mut expected, 0);
+                assert_eq!(dst, expected);
+            }
+            assert_eq!(fetcher.windows_loaded(), expected_windows);
+
+            // Wrong destination length is rejected before loading any window.
+            let mut short = vec![0u8; page_bytes - 4];
+            let mut fresh =
+                BlockWaveFetcher::new(Arc::clone(&arc), page_bytes, &keys, depth, window).unwrap();
+            let err = fresh.fetch(keys[0], &mut short).unwrap_err();
+            assert!(err.contains("does not match page_bytes"), "{err}");
+            assert_eq!(fresh.windows_loaded(), 0);
+        }
+    }
+
+    #[test]
+    fn block_file_fetchers_feed_pipeline_and_propagate_errors() {
+        let Some(gpu) = test_gpu() else { return };
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let dir = TempDir::new("block_pipeline");
+
+        // (page_bytes, pool_slots, staging_slots, max_pages, chunk_pages, compute_rounds,
+        //  page_count, wave_window)
+        let configs: &[(usize, u32, usize, u32, u32, u32, u32, usize)] = &[
+            (4096, 8, 2, 32, 4, 3, 19, 5), // 4 KiB pages, slot reuse, odd page count
+            (16384, 4, 2, 16, 2, 2, 7, 3), // 16 KiB pages = 4 blocks/page, slot reuse
+        ];
+        for &(
+            page_bytes,
+            pool_slots,
+            staging_slots,
+            max_pages,
+            chunk_pages,
+            compute_rounds,
+            page_count,
+            window,
+        ) in configs
+        {
+            let cfg = PipelineConfig {
+                page_bytes,
+                pool_slots,
+                staging_slots,
+                max_pages,
+                chunk_pages,
+                compute_rounds,
+            };
+            let mut pipeline = PagePipeline::new(device, cfg).unwrap();
+            let path = dir.file(&format!("pipeline_{page_bytes}.bin"));
+            let file = create_synthetic_container(&path, page_count, page_bytes);
+            drop(file); // reopen from disk through the public constructors
+                        // 3 is coprime with 19 and 7, so this is a permutation of 0..page_count.
+            let keys: Vec<u32> = (0..page_count).map(|i| (i * 3 + 1) % page_count).collect();
+            // The container holds the extra_rounds=0 synthetic pages, so this is the expected
+            // output for every fetcher below (including MemoryPageFetcher::new(0)).
+            let expected = expected_pipeline(&keys, &cfg, 0);
+
+            // Direct AlignedFile fetcher: serial, overlapped and prefetch-overlapped.
+            let mut fetcher = BlockFileFetcher::open(&path, page_bytes).unwrap();
+            assert_eq!(fetcher.max_pages(), u64::from(page_count));
+            let serial = pipeline.serial(device, queue, &keys, &mut fetcher).unwrap();
+            assert_eq!(
+                serial.outputs, expected,
+                "serial block fetcher mismatch for page_bytes={page_bytes}"
+            );
+            let mut fetcher = BlockFileFetcher::open(&path, page_bytes).unwrap();
+            let overlapped = pipeline
+                .overlapped(device, queue, &keys, &mut fetcher)
+                .unwrap();
+            assert_eq!(
+                overlapped.outputs, expected,
+                "overlapped block fetcher mismatch"
+            );
+            let mut fetcher = BlockFileFetcher::open(&path, page_bytes).unwrap();
+            let prefetched = pipeline
+                .overlapped_prefetch(device, queue, &keys, &mut fetcher, 3)
+                .unwrap();
+            assert_eq!(
+                prefetched.outputs, expected,
+                "prefetch block fetcher mismatch"
+            );
+            assert_eq!(serial.outputs, overlapped.outputs);
+            assert_eq!(serial.outputs, prefetched.outputs);
+
+            // Wave fetcher (IoLink/IoBatch two-stage reads) on the prefetch worker thread.
+            let arc = Arc::new(AlignedFile::open(&path).unwrap());
+            let mut wave =
+                BlockWaveFetcher::new(Arc::clone(&arc), page_bytes, &keys, 4, window).unwrap();
+            let wave_out = pipeline
+                .overlapped_prefetch(device, queue, &keys, &mut wave, 4)
+                .unwrap();
+            assert_eq!(
+                wave_out.outputs, expected,
+                "wave fetcher mismatch for page_bytes={page_bytes}"
+            );
+            assert_eq!(
+                wave.windows_loaded(),
+                u64::from(page_count).div_ceil(window as u64)
+            );
+
+            // Memory fetcher on the same keys sees identical page bytes.
+            let mut memory = MemoryPageFetcher::new(0);
+            let mem_out = pipeline
+                .overlapped(device, queue, &keys, &mut memory)
+                .unwrap();
+            assert_eq!(
+                mem_out.outputs, expected,
+                "memory fetcher mismatch vs container"
+            );
+
+            // Out-of-range page key: the fetch error propagates with the failing page key in
+            // blocking and prefetch modes, and the pipeline remains reusable afterwards.
+            let bad_key = page_count + 5;
+            let mut bad_keys = keys.clone();
+            bad_keys.push(bad_key);
+            let mut fetcher = BlockFileFetcher::open(&path, page_bytes).unwrap();
+            let err = pipeline
+                .serial(device, queue, &bad_keys, &mut fetcher)
+                .unwrap_err();
+            assert!(
+                matches!(err, PageCacheError::Fetch { page, .. } if page == bad_key),
+                "{err}"
+            );
+            let err = pipeline
+                .overlapped_prefetch(device, queue, &bad_keys, &mut fetcher, 3)
+                .unwrap_err();
+            assert!(
+                matches!(err, PageCacheError::Fetch { page, .. } if page == bad_key),
+                "{err}"
+            );
+            let mut good = MemoryPageFetcher::new(0);
+            let recovered = pipeline
+                .overlapped(device, queue, &keys, &mut good)
+                .unwrap();
+            assert_eq!(recovered.outputs, expected);
+        }
     }
 }

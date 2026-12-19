@@ -35,8 +35,9 @@ pub use gpu_lru::{AccessResult, AccessResults, CpuLruRef, GpuLru, GpuLruError, L
 pub use grammar::{JsonConstraint, JsonState, JsonTokenMasker};
 #[cfg(feature = "gpu")]
 pub use page_cache::{
-    GpuPagePool, MemoryPageFetcher, PageCacheError, PageFetcher, PagePipeline, PageTransform,
-    PipelineConfig, PipelineOutcome, StagingRing,
+    BlockFetcherError, BlockFileFetcher, BlockWaveFetcher, GpuPagePool, MemoryPageFetcher,
+    PageCacheError, PageFetcher, PagePipeline, PageTransform, PipelineConfig, PipelineOutcome,
+    StagingRing,
 };
 pub use planner::{
     plan_gpu_layers, GpuPlan, GpuPlanInput, DEFAULT_VRAM_BUDGET_MIB, VRAM_HEADROOM_PERCENT,
