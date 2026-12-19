@@ -201,15 +201,70 @@ impl RunnerBackend {
         }
     }
 
-    fn forward_token_no_logits(&mut self, token: u32, pos: usize) -> Result<(), EngineError> {
+    fn prefill_tokens(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        need_last_logits: bool,
+    ) -> Result<Option<Vec<f32>>, EngineError> {
         match self {
-            RunnerBackend::Cpu(r) => r.forward_token_no_logits(token, pos),
+            RunnerBackend::Cpu(r) => {
+                prefill_sequential(tokens, start_pos, need_last_logits, |token, pos, want| {
+                    if want {
+                        Ok(Some(r.forward_token(token, pos)?.to_vec()))
+                    } else {
+                        r.forward_token_no_logits(token, pos)?;
+                        Ok(None)
+                    }
+                })
+            }
             #[cfg(feature = "gpu")]
-            RunnerBackend::Gpu(g) => g.forward_token_no_logits(token, pos),
+            RunnerBackend::Gpu(g) => {
+                if g.has_embed_step() {
+                    g.prefill_tokens(tokens, start_pos, need_last_logits)
+                } else {
+                    prefill_sequential(tokens, start_pos, need_last_logits, |token, pos, want| {
+                        if want {
+                            Ok(Some(g.forward_token(token, pos)?.to_vec()))
+                        } else {
+                            g.forward_token_no_logits(token, pos)?;
+                            Ok(None)
+                        }
+                    })
+                }
+            }
             #[cfg(feature = "gpu")]
-            RunnerBackend::Hybrid(h) => h.forward_token_no_logits(token, pos),
+            RunnerBackend::Hybrid(h) => {
+                prefill_sequential(tokens, start_pos, need_last_logits, |token, pos, want| {
+                    if want {
+                        Ok(Some(h.forward_token(token, pos)?.to_vec()))
+                    } else {
+                        h.forward_token_no_logits(token, pos)?;
+                        Ok(None)
+                    }
+                })
+            }
         }
     }
+}
+
+fn prefill_sequential<F>(
+    tokens: &[u32],
+    start_pos: usize,
+    need_last_logits: bool,
+    mut forward: F,
+) -> Result<Option<Vec<f32>>, EngineError>
+where
+    F: FnMut(u32, usize, bool) -> Result<Option<Vec<f32>>, EngineError>,
+{
+    let mut last = None;
+    for (i, &token) in tokens.iter().enumerate() {
+        let want = need_last_logits && i + 1 == tokens.len();
+        if let Some(logits) = forward(token, start_pos + i, want)? {
+            last = Some(logits);
+        }
+    }
+    Ok(last)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -839,21 +894,21 @@ impl Engine {
         let prefill_start = Instant::now();
         let mut logits: Vec<f32> = Vec::with_capacity(n_vocab);
         let mut cancelled = false;
-        for i in reused..prompt_ids.len() {
-            if (i - reused) % 8 == 0 && is_cancelled() {
+        if is_cancelled() {
+            cancelled = true;
+        } else {
+            let tail = &prompt_ids[reused..];
+            let last = slot.runner.prefill_tokens(tail, reused, true)?;
+            slot.kv_tokens.extend_from_slice(tail);
+            if is_cancelled() {
                 cancelled = true;
-                break;
+            } else if let Some(l) = last {
+                logits.extend_from_slice(&l);
+            } else {
+                return Err(EngineError::Inference(
+                    "prefill did not produce logits".to_string(),
+                ));
             }
-            let id = prompt_ids[i];
-            {
-                if i + 1 == prompt_ids.len() {
-                    let l = slot.runner.forward_token(id, i)?;
-                    logits.extend_from_slice(l);
-                } else {
-                    slot.runner.forward_token_no_logits(id, i)?;
-                }
-            }
-            slot.kv_tokens.push(id);
         }
         let prompt_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
         let prompt_tokens = prompt_ids.len();
@@ -1144,5 +1199,27 @@ mod tests {
         assert_eq!(common_prefix_len(&[1, 2, 3], &[1, 2, 3]), 3);
         assert_eq!(common_prefix_len(&[1, 2, 3], &[1, 2]), 2);
         assert_eq!(common_prefix_len(&[5], &[6]), 0);
+    }
+
+    #[test]
+    fn prefill_sequential_requests_logits_only_for_last() {
+        let tokens = [5u32, 6, 7];
+        let mut calls = Vec::new();
+        let out = prefill_sequential(&tokens, 10, true, |tok, pos, want| {
+            calls.push((tok, pos, want));
+            Ok(if want { Some(vec![tok as f32]) } else { None })
+        })
+        .unwrap();
+        assert_eq!(calls, vec![(5, 10, false), (6, 11, false), (7, 12, true)]);
+        assert_eq!(out, Some(vec![7.0]));
+
+        let mut calls = Vec::new();
+        let out = prefill_sequential(&tokens, 0, false, |tok, pos, want| {
+            calls.push((tok, pos, want));
+            Ok(if want { Some(vec![tok as f32]) } else { None })
+        })
+        .unwrap();
+        assert_eq!(calls, vec![(5, 0, false), (6, 1, false), (7, 2, false)]);
+        assert_eq!(out, None);
     }
 }

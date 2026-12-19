@@ -25,7 +25,11 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   full transformer forward pass on the GPU (embedding, RMSNorm, projections, RoPE, KV cache,
   attention, SwiGLU, residuals, output head), with only logits copied back for sampling. Kernels are
   fused to cut dispatches and memory traffic: gate+up+SwiGLU, scores+softmax+weighted-V attention,
-  and residual-add+RMSNorm. Runtime backend selection via `--device auto|cpu|gpu` (default `auto`
+  and residual-add+RMSNorm. **Batched GPU prompt prefill (full-GPU path)** processes up to 32 prompt
+  tokens per chunk with 8-token weight-reuse tiles in the batched matvec, gate+up+SwiGLU, embedding,
+  RMSNorm, RoPE and KV kernels; attention still runs per token and only the last prompt token runs
+  the vocabulary head. CPU and hybrid `--gpu-layers N` runners prefill token-by-token. Runtime
+  backend selection via `--device auto|cpu|gpu` (default `auto`
   tries GPU and falls back to CPU), `--device` / `LOKI_DEVICE`, `LOKI_GPU_ADAPTER=<name>` adapter
   selection, and `loki devices` to list Vulkan/DX12/Metal adapters exposed by wgpu. GPU weights are
   stored as packed **f16 by default** (half the VRAM and bandwidth; f32 accumulation), full f32 with
@@ -66,8 +70,10 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   `/apply-template`, `/props`, `/slots`, `/metrics`, `/health`, `/v1/models`, `/v1/load`, `/stats`,
   `/v1/cache/clear`. SSE streaming with keep-alive, optional API-key auth, request-id headers, and
   `503 model_loading` while weights load.
-- **CLI:** `loki run | serve | download | models | info | tokenize | chat | bench`, with a curated
-  catalog of small GGUF models and a resumable Hugging Face downloader.
+- **CLI:** `loki run | serve | download | models | info | tokenize | chat | bench | quantize`, with
+  a curated catalog of small GGUF models, a resumable Hugging Face downloader, and a GGUF
+  re-quantizer (`loki quantize <model> --to <type> [--output PATH] [--force]`) covering every live
+  GGML target type.
 
 ## Quick start
 
@@ -108,7 +114,16 @@ The binary is `target/release/loki.exe` (Windows) or `target/release/loki`.
 
 # Throughput benchmark
 .\target\release\loki.exe bench smollm2-135m-instruct --max-tokens 64
+
+# Re-quantize a model to another live GGML type (writes <stem>-<type>.gguf by default)
+.\target\release\loki.exe quantize smollm2-135m-instruct --to q8_0
+.\target\release\loki.exe quantize qwen2.5-0.5b-instruct --to q4_k --output .\models\qwen-q4k.gguf --force
 ```
+
+`loki quantize` copies all metadata, keeps 1-D tensors and matrices whose row length isn't divisible
+by the target block size unchanged (reported in the summary), and defaults to a new output file;
+`--force` overwrites. IQ/ternary encoders are brute-force and slow on large models; K-quant/Q8
+encoders are fast.
 
 Custom files can be downloaded with
 `loki download --repo owner/repo --file model.gguf [--revision main] [--output path]`.
@@ -223,15 +238,42 @@ Packed Q8_0 GPU weights (`--gpu-weights q8_0`) were verified on the RTX 4080 (Vu
   `--device auto` also matched. On Qwen3-0.6B the Q8_0 output matched CPU/f16 for the first 12 tokens
   then chose `country` instead of `Republic` in a near-tie phrase (other prompts such as
   `The largest planet in the solar system is` matched exactly) — expected 8-bit quantization noise.
-- Q8_0 stores 9 bits/value (~1.78x smaller than f16, ~3.56x smaller than f32); load time is slower
-  because the dequantized weights are quantized on the CPU during upload (Qwen2.5-0.5B ~8.7 s vs
-  ~3.4 s f16; SmolLM2-135M ~2.3 s vs ~1.15 s f16).
+- Q8_0 stores 9 bits/value (~1.78x smaller than f16, ~3.56x smaller than f32). Upload quantization
+  is parallelized across rows with Rayon: Qwen2.5-0.5B q8_0 load dropped from ~8.8 s (serial) to
+  ~3.1 s, comparable to ~3.4 s for f16 upload.
 - Steady-state decode (`bench --max-tokens 64 --ctx-size 512`, 4 runs, 64 tokens): Qwen2.5-0.5B
   f16 ~147–153 tok/s, **q8_0 ~156–159 tok/s**, f32 ~114–125 tok/s; SmolLM2-135M f16 ~140–148 tok/s,
   q8_0 ~142–148 tok/s, f32 ~135–138 tok/s. Prompt prefill (5 tokens, warmed) was ~210–315 tok/s for
   Q8_0 vs ~220–281 tok/s f16. A 6-slot Q8_0 server (`qwen2.5-0.5b-instruct --device gpu
   --gpu-weights q8_0 --ctx-size 512 --max-concurrency 6`) reported 6 slots in `/props`, returned HTTP
   200 for both completions, and reported `cached_tokens: 4` on the second call.
+
+`loki quantize` was verified on real models: SmolLM2-135M Q4_K_M → Q8_0 took 0.52 s
+(100.6 MiB → 138.1 MiB; 196 tensors re-encoded, 76 copied unchanged, 0 kept incompatible) and its
+greedy output was identical to the original model (` Paris.\n\nThe capital of France...`).
+Qwen2.5-0.5B → Q4_K re-encoded 12 matrices and kept 146 matrices with row length 896 unchanged
+(not divisible by 256); the resulting mixed-type GGUF loaded and generated coherent text.
+
+Batched GPU prompt prefill (full-GPU path, 32-token chunks) was verified on the RTX 4080 (Vulkan,
+release):
+- Greedy outputs for the short prompt `The capital of France is` (16 tokens) and a 221-token
+  repeated-paragraph prompt matched the previous token-by-token GPU binary exactly for f16, f32 and
+  q8_0 on all three models; Qwen2.5-0.5B's long-prompt output also matched CPU
+  (` Which of the following is true about Paris`), and hybrid `--gpu-layers 8` (f16/f32/q8_0) still
+  matched. Long-prompt outputs were coherent on all three models (`smollm2` / `qwen3` identical to
+  the baseline binary).
+- Prefill speed on Qwen2.5-0.5B with the 221-token prompt (`--max-tokens 8 --ctx-size 1024`, 3
+  runs): f16 went from ~828–861 ms (~256–267 tok/s) token-by-token to ~361–516 ms (~429–612 tok/s;
+  median ~578 tok/s), ~2.2x; q8_0 from ~864–916 ms (~241–256 tok/s) to ~315–458 ms (~483–701 tok/s;
+  median ~615 tok/s), ~2.4x; f32 went from 1122 ms (197 tok/s) to 402 ms (551 tok/s), ~2.8x.
+  Single-run long-prompt prefill also improved on SmolLM2-135M (f16 871→225 ms, q8_0 871→459 ms) and
+  Qwen3-0.6B (f16 1353→359 ms, q8_0 1115→401 ms).
+- A 6-slot Q8_0 server (`qwen2.5-0.5b-instruct --device gpu --gpu-weights q8_0 --ctx-size 1024
+  --max-concurrency 6`) reported the GPU backend and 6 slots in `/props`; the first 221-token
+  completion reported `cached_tokens: 0`, a repeated completion reported `cached_tokens: 220`
+  (prompt-1), both returned HTTP 200 with identical coherent text, and a streaming SSE request
+  returned HTTP 200. A 118-token prompt sharing 110 cached tokens also returned HTTP 200, and
+  `/slots` showed the cached prefixes.
 
 Prompt-cache and concurrency verification (Qwen2.5-0.5B, GPU, 6 slots, ctx 1024):
 - Repeated `/v1/completions` prompt: `cached_tokens` went `0 → 4` (all but the last prompt token);
@@ -260,8 +302,9 @@ llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic
   `llama`/`mistral`/`qwen2`/`qwen3` models; MoE models remain CPU-only. GPU weights are re-encoded at
   load time to packed f16 (default), f32, or per-row Q8_0 (32-value blocks with a shared f32 scale,
   9 bits/value) with dedicated WGSL kernels; GGUF blocks are not consumed directly by the GPU and
-  there is no multi-GPU support or continuous batched GPU kernels. Pure-Rust wgpu performance is
-  below hand-tuned CUDA for large models.
+  there is no multi-GPU support or multi-sequence batched decode/continuous batching (prompt prefill
+  is batched only on the full-GPU path). Pure-Rust wgpu performance is below hand-tuned CUDA for
+  large models.
 - **No `.ninfer` reader and no DeepSeek-V4.1/Qwen4/Gemma4 architectures.** `C:\ninfer-all\models`
   contains `.ninfer` artifacts and a Qwen4 GGUF; none of those are loadable by Loki today.
 - **Concurrency is slot-based, not continuous batching:** up to `--max-concurrency` requests each
@@ -270,22 +313,28 @@ llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic
   or attention page sharing yet.
 - **Prompt cache is per-slot, in-memory/VRAM only:** no disk persistence across restarts, no
   cross-slot sharing, no host-memory KV images, and no eviction policy beyond overwriting a slot.
-- **Partial offload and Q8_0 GPU weights exist, with caveats:** `--gpu-layers N` runs the last N
+- **Partial offload, Q8_0 and prefill batching have caveats:** `--gpu-layers N` runs the last N
   layers + head on the GPU (f16/f32/q8_0 weights in VRAM, packed f16 KV per slot) and earlier layers
   on the CPU (mmap weights, f16 KV). The CPU runner in hybrid mode still allocates KV for all layers
-  (only prefix layers are written). Q8_0 GPU upload requires every uploaded matrix width to be a
-  multiple of 32 (all three test models satisfy this; otherwise loading fails with a clear error
-  suggesting f16/f32), is quantized on the CPU at load time (slower load), and can shift greedy
-  tokens on close logit ties (observed once on Qwen3-0.6B). There is no pinned host cache or expert
-  disk tier.
-- **Quantization encode + decode is complete for all live GGML types:** `quant.rs` dequantizes every
-  live type (the legacy repacked ids `Q4_0_4_4/4_8/8_8` and `IQ4_NL_4_4/4_8/8_8` are rejected as
-  removed from current GGML), and `quant_convert.rs::encode_f32` now encodes every live type into
-  structurally valid blocks (simple affine/grid-search encoders aimed at fixtures and tooling —
-  valid layouts, not llama.cpp's imatrix-tuned quantizers). There is no CLI `quantize`/convert
-  command yet, no SIMD kernels yet for the newer IQ/TQ/MXFP4/NVFP4/Q1/Q2/PTQ types (they use the
-  portable dequantize+dot path), and encoder compression quality is lower than llama.cpp for
-  K-quants/IQ on outlier-heavy blocks.
+  (only prefix layers are written), and batched prompt prefill (32-token chunks with per-token
+  attention) is only used by the full-GPU runner — CPU and hybrid runners still prefill
+  token-by-token. Q8_0 GPU upload requires every uploaded matrix width to be a multiple of 32 (all
+  three test models satisfy this; otherwise loading fails with a clear error suggesting f16/f32), is
+  quantized on the CPU in parallel at load time (Qwen2.5-0.5B ~3.1 s vs ~8.8 s serial), and can shift
+  greedy tokens on close logit ties (observed once on Qwen3-0.6B). There is no pinned host cache or
+  expert disk tier.
+- **Quantization encode + decode + `loki quantize` are complete for all live GGML types:**
+  `quant.rs` dequantizes every live type (the legacy repacked ids `Q4_0_4_4/4_8/8_8` and
+  `IQ4_NL_4_4/4_8/8_8` are rejected as removed from current GGML), `quant_convert.rs::encode_f32`
+  encodes every live type into structurally valid blocks, and `loki quantize` rewrites a GGUF into
+  one target type (metadata preserved, 1-D tensors and block-incompatible matrices kept unchanged
+  and reported, row-parallel re-encode). Caveats: the encoders are simple affine/grid-search
+  tooling encoders — valid layouts, not llama.cpp's imatrix-tuned quantizers — so compression
+  quality is lower on outlier-heavy blocks; IQ/ternary brute-force encoders are slow on large
+  models; `general.file_type`/`general.quantization_version` metadata is copied from the source
+  unchanged; output is always GGUF v3; peak RAM ≈ output tensor bytes (input is mmap'd, output is
+  streamed). No SIMD kernels yet for the newer IQ/TQ/MXFP4/NVFP4/Q1/Q2/PTQ types (they use the
+  portable dequantize+dot path).
 - No KV quantization beyond f16 (GPU packed f16, CPU f16), slot save/restore, speculative decoding,
   LoRA, structured-output grammars, logprobs, reranking, vision/audio, Responses API, embeddings,
   multi-model router, or WebUI.
@@ -302,9 +351,11 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (85 workspace tests) cover GGUF round-trips and bounds checks, dequantizers and encoders
-for every supported quant type, AVX2-vs-scalar dot kernels, BPE/SPM tokenizers, sampling, thinking
-parsing, stop-prefix withholding, chat templates, prompt-cache helpers, and the resumable downloader.
+Unit tests (96 workspace tests) cover GGUF round-trips and bounds checks, dequantizers and encoders
+for every supported quant type, the GGUF re-quantizer (metadata/tensor preservation, overwrite/same-
+path protection, row-parallel order, strict incompatibility), CLI target parsing, AVX2-vs-scalar dot
+kernels, BPE/SPM tokenizers, sampling, thinking parsing, stop-prefix withholding, chat templates,
+prompt-cache/prefill helpers, and the resumable downloader.
 
 ## License
 

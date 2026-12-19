@@ -11,10 +11,12 @@
 //! `qwen3`); MoE models currently stay on the CPU backend.
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::sync::{mpsc, Arc};
 
 use bytemuck::{Pod, Zeroable};
 use loki_gguf::GgufFile;
+use rayon::prelude::*;
 use wgpu::util::DeviceExt;
 
 use crate::config::{GpuWeightFormat, ModelConfig};
@@ -24,6 +26,10 @@ use crate::EngineError;
 
 const WG: usize = 256;
 const NO_BIAS: u32 = u32::MAX;
+/// Maximum tokens processed in one batched GPU prefill chunk.
+const BATCH_MAX: usize = 32;
+/// Tokens processed per workgroup tile in batched matvec/gate-up kernels.
+const BATCH_TILE: usize = 8;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct GpuAdapterInfo {
@@ -157,6 +163,66 @@ struct EmbedParams {
     _p5: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct BatchState {
+    start_pos: u32,
+    tokens: u32,
+    _p0: u32,
+    _p1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct RopeBatchParams {
+    q_off: u32,
+    k_off: u32,
+    n_head: u32,
+    n_head_kv: u32,
+    head_dim: u32,
+    rope_dim: u32,
+    freq_off: u32,
+    attn_factor: f32,
+    q_stride: u32,
+    k_stride: u32,
+    _p0: u32,
+    _p1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct AttnBatchParams {
+    q_off: u32,
+    scores_off: u32,
+    out_off: u32,
+    key_dim: u32,
+    value_dim: u32,
+    group_size: u32,
+    k_base: u32,
+    k_dim: u32,
+    v_base: u32,
+    v_dim: u32,
+    score_stride: u32,
+    scale: f32,
+    token: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct CopyLastParams {
+    n: u32,
+    src_off: u32,
+    dst_off: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+    _p4: u32,
+}
+
 #[derive(Clone, Copy)]
 enum StepKind {
     Matvec { gx: u32, gy: u32 },
@@ -185,6 +251,80 @@ struct Pipelines {
     embed: wgpu::ComputePipeline,
 }
 
+/// Pipelines compiled against the batched-prefill bind group layout.
+struct BatchPipelines {
+    matvec: wgpu::ComputePipeline,
+    gate_up: wgpu::ComputePipeline,
+    embed: wgpu::ComputePipeline,
+    rmsnorm: wgpu::ComputePipeline,
+    resnorm: wgpu::ComputePipeline,
+    rope: wgpu::ComputePipeline,
+    kv: wgpu::ComputePipeline,
+    attn: wgpu::ComputePipeline,
+    copy_last: wgpu::ComputePipeline,
+}
+
+#[derive(Clone, Copy)]
+enum BatchStepKind {
+    Embed { gx: u32 },
+    Matvec { gx: u32, gy: u32 },
+    GateUp { gx: u32, gy: u32 },
+    RmsNorm { gx_per_token: u32 },
+    ResNorm,
+    Rope { gx: u32 },
+    Kv { gx: u32 },
+    Attn { gx: u32, token: usize },
+    CopyLast { gx: u32 },
+}
+
+struct BatchOp {
+    kind: BatchStepKind,
+    bg: usize,
+    param_off: u32,
+}
+
+/// Per-slot batched-prefill scratch buffers, uniform pool and bind groups.
+struct BatchRunner {
+    _act: wgpu::Buffer,
+    state: wgpu::Buffer,
+    tokens_buf: wgpu::Buffer,
+    ops_embed: Option<BatchOp>,
+    ops_pre: Vec<BatchOp>,
+    layer_ops: Vec<Vec<BatchOp>>,
+    ops_copy: Vec<BatchOp>,
+    bind_groups: Vec<wgpu::BindGroup>,
+    _params: wgpu::Buffer,
+}
+
+#[derive(Clone, Copy)]
+struct BatchLayout {
+    x: u32,
+    norm: u32,
+    q: u32,
+    k: u32,
+    v: u32,
+    attn: u32,
+    attn_out: u32,
+    ffn_act: u32,
+    ffn_out: u32,
+    scores: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum BatchBgKey {
+    Dummy,
+    Embed,
+    Copy,
+    Weight(usize),
+    GateUp(usize, usize),
+}
+
+struct BatchPlanItem {
+    key: BatchBgKey,
+    kind: BatchStepKind,
+    param_off: u32,
+}
+
 #[derive(Clone, Copy)]
 struct ActLayout {
     x: u32,
@@ -210,6 +350,9 @@ pub(crate) struct GpuShared {
     _bgl: wgpu::BindGroupLayout,
     _layout: wgpu::PipelineLayout,
     pipelines: Pipelines,
+    _batch_bgl: wgpu::BindGroupLayout,
+    _batch_layout: wgpu::PipelineLayout,
+    batch_pipelines: BatchPipelines,
     aux: wgpu::Buffer,
     dummy_weight: wgpu::Buffer,
     weights: Vec<wgpu::Buffer>,
@@ -245,6 +388,7 @@ pub struct GpuRunner {
     pre_steps: Vec<Step>,
     layer_steps: Vec<Vec<Step>>,
     out_steps: Vec<Step>,
+    batch: Option<BatchRunner>,
     logits_cpu: Vec<f32>,
     kv_floats: usize,
 }
@@ -463,36 +607,547 @@ fn quantize_q8_0(name: &str, values: &[f32], cols: usize) -> Result<Vec<u32>, St
             values.len()
         ));
     }
-    let blocks = values.len() / 32;
-    let mut words: Vec<u32> = Vec::with_capacity(blocks * 9);
-    for row in values.chunks_exact(cols) {
-        for block in row.chunks_exact(32) {
-            let mut amax = 0f32;
-            for &v in block {
-                let a = v.abs();
-                if a > amax {
-                    amax = a;
+    let blocks_per_row = cols / 32;
+    let rows = values.len() / cols;
+    let mut words: Vec<u32> = vec![0u32; rows * blocks_per_row * 9];
+    // Rows are independent; quantize them in parallel while preserving exact
+    // per-block arithmetic and output layout.
+    words
+        .par_chunks_mut(blocks_per_row * 9)
+        .zip(values.par_chunks(cols))
+        .for_each(|(out_row, row)| {
+            for (out_block, block) in out_row.chunks_exact_mut(9).zip(row.chunks_exact(32)) {
+                let mut amax = 0f32;
+                for &v in block {
+                    let a = v.abs();
+                    if a > amax {
+                        amax = a;
+                    }
                 }
-            }
-            if amax == 0.0 || !amax.is_finite() {
-                words.extend_from_slice(&[0u32; 9]);
-                continue;
-            }
-            let scale = amax / 127.0;
-            let inv_scale = 1.0 / scale;
-            let stored_scale = scale * 127.0;
-            for w in 0..8 {
-                let mut word = 0u32;
-                for j in 0..4 {
-                    let q = (block[w * 4 + j] * inv_scale).round().clamp(-127.0, 127.0) as i8;
-                    word |= (q as u8 as u32) << (j * 8);
+                if amax == 0.0 || !amax.is_finite() {
+                    out_block.fill(0);
+                    continue;
                 }
-                words.push(word);
+                let scale = amax / 127.0;
+                let inv_scale = 1.0 / scale;
+                let stored_scale = scale * 127.0;
+                for w in 0..8 {
+                    let mut word = 0u32;
+                    for j in 0..4 {
+                        let q = (block[w * 4 + j] * inv_scale).round().clamp(-127.0, 127.0) as i8;
+                        word |= (q as u8 as u32) << (j * 8);
+                    }
+                    out_block[w] = word;
+                }
+                out_block[8] = stored_scale.to_bits();
             }
-            words.push(stored_scale.to_bits());
-        }
-    }
+        });
     Ok(words)
+}
+
+fn push_batch_params<T: Pod>(arena: &mut Vec<u8>, stride: usize, params: &T) -> u32 {
+    let off = arena.len();
+    arena.extend_from_slice(bytemuck::bytes_of(params));
+    arena.resize(off + stride, 0);
+    off as u32
+}
+
+fn push_batch_item<T: Pod>(
+    arena: &mut Vec<u8>,
+    stride: usize,
+    key: BatchBgKey,
+    kind: BatchStepKind,
+    params: T,
+) -> BatchPlanItem {
+    BatchPlanItem {
+        key,
+        kind,
+        param_off: push_batch_params(arena, stride, &params),
+    }
+}
+
+impl GpuShared {
+    /// Build per-slot scratch buffers, uniform param arena and bind groups for
+    /// batched prompt prefill. Only valid when all layers are on the GPU.
+    fn create_batch_runner(
+        &self,
+        kv: &wgpu::Buffer,
+        decode_act: &wgpu::Buffer,
+    ) -> Result<BatchRunner, String> {
+        let device = &self.device;
+        let cfg = &self.cfg;
+        let e = cfg.n_embd;
+        let q_dim = cfg.q_dim();
+        let kv_dim = cfg.kv_dim();
+        let v_dim = cfg.n_head_kv * cfg.value_len;
+        let o_dim = cfg.o_dim();
+        let ff = cfg.n_ff;
+        let n_head = cfg.n_head;
+        let n_head_kv = cfg.n_head_kv;
+        let num_layers = self.num_layers;
+        if self.first_layer != 0 {
+            return Err("batched prefill requires all layers on the GPU".to_string());
+        }
+        let mul = |a: usize, b: usize, what: &str| -> Result<usize, String> {
+            a.checked_mul(b)
+                .ok_or_else(|| format!("batch activation overflow ({what})"))
+        };
+        let mut total_floats: usize = 0;
+        let mut alloc = |n: usize| -> Result<u32, String> {
+            let off = total_floats;
+            total_floats = total_floats
+                .checked_add(n)
+                .ok_or_else(|| "batch activation size overflow".to_string())?;
+            if total_floats > u32::MAX as usize {
+                return Err("batch activation scratch exceeds 2^32 floats".to_string());
+            }
+            Ok(off as u32)
+        };
+        let scores_len = n_head
+            .checked_mul(self.capacity)
+            .ok_or_else(|| "batch attention score buffer overflow".to_string())?;
+        let layout = BatchLayout {
+            x: alloc(mul(BATCH_MAX, e, "x")?)?,
+            norm: alloc(mul(BATCH_MAX, e, "norm")?)?,
+            q: alloc(mul(BATCH_MAX, q_dim, "q")?)?,
+            k: alloc(mul(BATCH_MAX, kv_dim, "k")?)?,
+            v: alloc(mul(BATCH_MAX, v_dim, "v")?)?,
+            attn: alloc(mul(BATCH_MAX, o_dim, "attn")?)?,
+            attn_out: alloc(mul(BATCH_MAX, e, "attn_out")?)?,
+            ffn_act: alloc(mul(BATCH_MAX, ff, "ffn_act")?)?,
+            ffn_out: alloc(mul(BATCH_MAX, e, "ffn_out")?)?,
+            scores: alloc(scores_len)?,
+        };
+        let act_bytes = (total_floats as u64)
+            .checked_mul(4)
+            .ok_or_else(|| "batch activation buffer size overflow".to_string())?;
+        let max_buffer = device.limits().max_buffer_size;
+        let max_binding = device.limits().max_storage_buffer_binding_size as u64;
+        if act_bytes > max_buffer || act_bytes > max_binding {
+            return Err(format!(
+                "batch activation scratch needs {} MiB, above GPU limits",
+                act_bytes / (1024 * 1024)
+            ));
+        }
+        let batch_act = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("loki-batch-act"),
+            size: act_bytes,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let batch_state = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("loki-batch-state"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let batch_tokens = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("loki-batch-tokens"),
+            size: (BATCH_MAX * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        // Uniform params arena: one slot per op, aligned for dynamic offsets.
+        let align = device.limits().min_uniform_buffer_offset_alignment as usize;
+        let stride = if align <= 64 { 64 } else { align };
+        debug_assert!(std::mem::size_of::<AttnBatchParams>() <= 64);
+        debug_assert!(stride >= 64 && stride % align == 0);
+        let mut arena: Vec<u8> = Vec::new();
+
+        let embed_gx = match self.weight_format {
+            GpuWeightFormat::F16 => div_ceil(e / 2, WG),
+            GpuWeightFormat::Q8_0 => div_ceil(e / 4, WG),
+            GpuWeightFormat::F32 => div_ceil(e, WG),
+        };
+        let embed_item = push_batch_item(
+            &mut arena,
+            stride,
+            BatchBgKey::Embed,
+            BatchStepKind::Embed { gx: embed_gx },
+            EmbedParams {
+                n_embd: e as u32,
+                out_off: layout.x,
+                _p0: 0,
+                _p1: 0,
+                _p2: 0,
+                _p3: 0,
+                _p4: 0,
+                _p5: 0,
+            },
+        );
+        let pre_item = push_batch_item(
+            &mut arena,
+            stride,
+            BatchBgKey::Dummy,
+            BatchStepKind::RmsNorm { gx_per_token: 1 },
+            NormParams {
+                n: e as u32,
+                in_off: layout.x,
+                out_off: layout.norm,
+                weight_off: self.layer_aux[0].attn_norm,
+                eps: cfg.rms_eps,
+                _p0: 0,
+                _p1: 0,
+                _p2: 0,
+            },
+        );
+
+        let mut layer_items: Vec<Vec<BatchPlanItem>> = Vec::with_capacity(num_layers);
+        for idx in 0..num_layers {
+            let l = idx; // first_layer == 0
+            let lp = |s: &str| format!("blk.{l}.{s}.weight");
+            let la = &self.layer_aux[idx];
+            let mut items: Vec<BatchPlanItem> = Vec::with_capacity(14 + BATCH_MAX);
+            macro_rules! batch_matvec {
+                ($name:expr, $rows:expr, $cols:expr, $in_off:expr, $out_off:expr, $bias:expr) => {{
+                    let rows: usize = $rows;
+                    let cols: usize = $cols;
+                    let wi = self.weight_index[&lp($name)];
+                    items.push(push_batch_item(
+                        &mut arena,
+                        stride,
+                        BatchBgKey::Weight(wi),
+                        BatchStepKind::Matvec {
+                            gx: (rows as u32).min(65535),
+                            gy: div_ceil(rows, 65535),
+                        },
+                        MatvecParams {
+                            rows: rows as u32,
+                            cols: cols as u32,
+                            in_off: $in_off,
+                            out_off: $out_off,
+                            bias_off: $bias,
+                            _p0: 0,
+                            _p1: 0,
+                            _p2: 0,
+                        },
+                    ));
+                }};
+            }
+
+            batch_matvec!(
+                "attn_q",
+                q_dim,
+                e,
+                layout.norm,
+                layout.q,
+                la.q_bias.unwrap_or(NO_BIAS)
+            );
+            batch_matvec!(
+                "attn_k",
+                kv_dim,
+                e,
+                layout.norm,
+                layout.k,
+                la.k_bias.unwrap_or(NO_BIAS)
+            );
+            batch_matvec!(
+                "attn_v",
+                v_dim,
+                e,
+                layout.norm,
+                layout.v,
+                la.v_bias.unwrap_or(NO_BIAS)
+            );
+            if let Some(weight_off) = la.q_norm {
+                items.push(push_batch_item(
+                    &mut arena,
+                    stride,
+                    BatchBgKey::Dummy,
+                    BatchStepKind::RmsNorm {
+                        gx_per_token: n_head as u32,
+                    },
+                    NormParams {
+                        n: cfg.key_len as u32,
+                        in_off: layout.q,
+                        out_off: layout.q,
+                        weight_off,
+                        eps: cfg.rms_eps,
+                        _p0: 0,
+                        _p1: 0,
+                        _p2: 0,
+                    },
+                ));
+            }
+            if let Some(weight_off) = la.k_norm {
+                items.push(push_batch_item(
+                    &mut arena,
+                    stride,
+                    BatchBgKey::Dummy,
+                    BatchStepKind::RmsNorm {
+                        gx_per_token: n_head_kv as u32,
+                    },
+                    NormParams {
+                        n: cfg.key_len as u32,
+                        in_off: layout.k,
+                        out_off: layout.k,
+                        weight_off,
+                        eps: cfg.rms_eps,
+                        _p0: 0,
+                        _p1: 0,
+                        _p2: 0,
+                    },
+                ));
+            }
+            let rope_threads = (n_head + n_head_kv) * (cfg.rope_dim / 2);
+            items.push(push_batch_item(
+                &mut arena,
+                stride,
+                BatchBgKey::Dummy,
+                BatchStepKind::Rope {
+                    gx: div_ceil(rope_threads, WG),
+                },
+                RopeBatchParams {
+                    q_off: layout.q,
+                    k_off: layout.k,
+                    n_head: n_head as u32,
+                    n_head_kv: n_head_kv as u32,
+                    head_dim: cfg.key_len as u32,
+                    rope_dim: cfg.rope_dim as u32,
+                    freq_off: self.rope_freq_off,
+                    attn_factor: self.rope_attn_factor,
+                    q_stride: q_dim as u32,
+                    k_stride: kv_dim as u32,
+                    _p0: 0,
+                    _p1: 0,
+                },
+            ));
+            let k_base = (idx * self.k_layer / 2) as u32;
+            let v_base = ((num_layers * self.k_layer + idx * self.v_layer) / 2) as u32;
+            items.push(push_batch_item(
+                &mut arena,
+                stride,
+                BatchBgKey::Dummy,
+                BatchStepKind::Kv {
+                    gx: div_ceil(kv_dim.max(v_dim) / 2, WG),
+                },
+                KvParams {
+                    k_in: layout.k,
+                    v_in: layout.v,
+                    k_base,
+                    v_base,
+                    k_dim: kv_dim as u32 / 2,
+                    v_dim: v_dim as u32 / 2,
+                    _p0: 0,
+                    _p1: 0,
+                },
+            ));
+            let attn_scale = 1.0 / (cfg.key_len as f32).sqrt();
+            for t in 0..BATCH_MAX {
+                items.push(push_batch_item(
+                    &mut arena,
+                    stride,
+                    BatchBgKey::Dummy,
+                    BatchStepKind::Attn {
+                        gx: n_head as u32,
+                        token: t,
+                    },
+                    AttnBatchParams {
+                        q_off: layout.q + (t * q_dim) as u32,
+                        scores_off: layout.scores,
+                        out_off: layout.attn + (t * o_dim) as u32,
+                        key_dim: cfg.key_len as u32,
+                        value_dim: cfg.value_len as u32,
+                        group_size: cfg.gqa_group() as u32,
+                        k_base,
+                        k_dim: kv_dim as u32 / 2,
+                        v_base,
+                        v_dim: v_dim as u32 / 2,
+                        score_stride: self.capacity as u32,
+                        scale: attn_scale,
+                        token: t as u32,
+                        _p0: 0,
+                        _p1: 0,
+                        _p2: 0,
+                    },
+                ));
+            }
+            batch_matvec!(
+                "attn_output",
+                e,
+                o_dim,
+                layout.attn,
+                layout.attn_out,
+                la.o_bias.unwrap_or(NO_BIAS)
+            );
+            items.push(push_batch_item(
+                &mut arena,
+                stride,
+                BatchBgKey::Dummy,
+                BatchStepKind::ResNorm,
+                ResNormParams {
+                    n: e as u32,
+                    x_off: layout.x,
+                    delta_off: layout.attn_out,
+                    norm_off: layout.norm,
+                    weight_off: la.ffn_norm,
+                    eps: cfg.rms_eps,
+                    _p0: 0,
+                    _p1: 0,
+                },
+            ));
+            let gate_i = self.weight_index[&lp("ffn_gate")];
+            let up_i = self.weight_index[&lp("ffn_up")];
+            items.push(push_batch_item(
+                &mut arena,
+                stride,
+                BatchBgKey::GateUp(gate_i, up_i),
+                BatchStepKind::GateUp {
+                    gx: (ff as u32).min(65535),
+                    gy: div_ceil(ff, 65535),
+                },
+                GateUpParams {
+                    rows: ff as u32,
+                    cols: e as u32,
+                    in_off: layout.norm,
+                    out_off: layout.ffn_act,
+                    _p0: 0,
+                    _p1: 0,
+                    _p2: 0,
+                    _p3: 0,
+                },
+            ));
+            batch_matvec!("ffn_down", e, ff, layout.ffn_act, layout.ffn_out, NO_BIAS);
+            let next_norm = if idx + 1 < num_layers {
+                self.layer_aux[idx + 1].attn_norm
+            } else {
+                self.output_norm
+            };
+            items.push(push_batch_item(
+                &mut arena,
+                stride,
+                BatchBgKey::Dummy,
+                BatchStepKind::ResNorm,
+                ResNormParams {
+                    n: e as u32,
+                    x_off: layout.x,
+                    delta_off: layout.ffn_out,
+                    norm_off: layout.norm,
+                    weight_off: next_norm,
+                    eps: cfg.rms_eps,
+                    _p0: 0,
+                    _p1: 0,
+                },
+            ));
+            layer_items.push(items);
+        }
+        let copy_item = push_batch_item(
+            &mut arena,
+            stride,
+            BatchBgKey::Copy,
+            BatchStepKind::CopyLast {
+                gx: div_ceil(e, WG),
+            },
+            CopyLastParams {
+                n: e as u32,
+                src_off: layout.norm,
+                dst_off: self.act_layout.norm,
+                _p0: 0,
+                _p1: 0,
+                _p2: 0,
+                _p3: 0,
+                _p4: 0,
+            },
+        );
+        let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("loki-batch-params"),
+            contents: &arena,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let (ops_embed, ops_pre, layer_ops, ops_copy, bind_groups) = {
+            let make_bg = |key: BatchBgKey| -> wgpu::BindGroup {
+                let (act_buf, w1, w2): (&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer) = match key {
+                    BatchBgKey::Dummy => (&batch_act, &self.dummy_weight, &self.dummy_weight),
+                    BatchBgKey::Embed => (&batch_act, &self.weights[self.embed_idx], &batch_tokens),
+                    BatchBgKey::Copy => (decode_act, &batch_act, &self.dummy_weight),
+                    BatchBgKey::Weight(i) => (&batch_act, &self.weights[i], &self.dummy_weight),
+                    BatchBgKey::GateUp(i, j) => (&batch_act, &self.weights[i], &self.weights[j]),
+                };
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("loki-batch-op"),
+                    layout: &self._batch_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: act_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: self.aux.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &params_buf,
+                                offset: 0,
+                                size: NonZeroU64::new(64),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: batch_state.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: w1.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
+                            resource: kv.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 6,
+                            resource: w2.as_entire_binding(),
+                        },
+                    ],
+                })
+            };
+            let mut bg_map: HashMap<BatchBgKey, usize> = HashMap::new();
+            let mut bind_groups: Vec<wgpu::BindGroup> = Vec::new();
+            let mut to_ops = |items: Vec<BatchPlanItem>| -> Vec<BatchOp> {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let bg = match bg_map.get(&item.key) {
+                        Some(&idx) => idx,
+                        None => {
+                            let idx = bind_groups.len();
+                            bind_groups.push(make_bg(item.key));
+                            bg_map.insert(item.key, idx);
+                            idx
+                        }
+                    };
+                    out.push(BatchOp {
+                        kind: item.kind,
+                        bg,
+                        param_off: item.param_off,
+                    });
+                }
+                out
+            };
+            let ops_embed = to_ops(vec![embed_item]).pop();
+            let ops_pre = to_ops(vec![pre_item]);
+            let mut layer_ops = Vec::with_capacity(layer_items.len());
+            for items in layer_items {
+                layer_ops.push(to_ops(items));
+            }
+            let ops_copy = to_ops(vec![copy_item]);
+            (ops_embed, ops_pre, layer_ops, ops_copy, bind_groups)
+        };
+
+        Ok(BatchRunner {
+            _act: batch_act,
+            state: batch_state,
+            tokens_buf: batch_tokens,
+            ops_embed,
+            ops_pre,
+            layer_ops,
+            ops_copy,
+            bind_groups,
+            _params: params_buf,
+        })
+    }
 }
 
 impl GpuShared {
@@ -676,6 +1331,163 @@ impl GpuShared {
                     GpuWeightFormat::Q8_0 => include_str!("shaders/embed_q8.wgsl"),
                     GpuWeightFormat::F32 => include_str!("shaders/embed.wgsl"),
                 },
+            ),
+        };
+
+        // --- Batched prefill bind group layout: binding 2 has a dynamic offset
+        // into a uniform params arena, binding 3 is the per-chunk BatchState. ---
+        let batch_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("loki-gpu-batch-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: NonZeroU64::new(64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: NonZeroU64::new(16),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let batch_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("loki-gpu-batch-layout"),
+            bind_group_layouts: &[&batch_bgl],
+            push_constant_ranges: &[],
+        });
+        let batch_pipelines = BatchPipelines {
+            matvec: make_pipeline(
+                &device,
+                &batch_layout,
+                "loki-batch-matvec",
+                match weight_format {
+                    GpuWeightFormat::F16 => include_str!("shaders/matvec_batch_f16.wgsl"),
+                    GpuWeightFormat::Q8_0 => include_str!("shaders/matvec_batch_q8.wgsl"),
+                    GpuWeightFormat::F32 => include_str!("shaders/matvec_batch_f32.wgsl"),
+                },
+            ),
+            gate_up: make_pipeline(
+                &device,
+                &batch_layout,
+                "loki-batch-gate-up-silu",
+                match weight_format {
+                    GpuWeightFormat::F16 => {
+                        include_str!("shaders/gate_up_silu_batch_f16.wgsl")
+                    }
+                    GpuWeightFormat::Q8_0 => {
+                        include_str!("shaders/gate_up_silu_batch_q8.wgsl")
+                    }
+                    GpuWeightFormat::F32 => {
+                        include_str!("shaders/gate_up_silu_batch_f32.wgsl")
+                    }
+                },
+            ),
+            embed: make_pipeline(
+                &device,
+                &batch_layout,
+                "loki-batch-embed",
+                match weight_format {
+                    GpuWeightFormat::F16 => include_str!("shaders/embed_batch_f16.wgsl"),
+                    GpuWeightFormat::Q8_0 => include_str!("shaders/embed_batch_q8.wgsl"),
+                    GpuWeightFormat::F32 => include_str!("shaders/embed_batch_f32.wgsl"),
+                },
+            ),
+            rmsnorm: make_pipeline(
+                &device,
+                &batch_layout,
+                "loki-batch-rmsnorm",
+                include_str!("shaders/rmsnorm.wgsl"),
+            ),
+            resnorm: make_pipeline(
+                &device,
+                &batch_layout,
+                "loki-batch-resnorm",
+                include_str!("shaders/residual_rmsnorm_batch.wgsl"),
+            ),
+            rope: make_pipeline(
+                &device,
+                &batch_layout,
+                "loki-batch-rope",
+                include_str!("shaders/rope_batch.wgsl"),
+            ),
+            kv: make_pipeline(
+                &device,
+                &batch_layout,
+                "loki-batch-kv",
+                include_str!("shaders/kv_store_batch.wgsl"),
+            ),
+            attn: make_pipeline(
+                &device,
+                &batch_layout,
+                "loki-batch-attn",
+                include_str!("shaders/attn_batch.wgsl"),
+            ),
+            copy_last: make_pipeline(
+                &device,
+                &batch_layout,
+                "loki-batch-copy-last",
+                include_str!("shaders/copy_last_norm.wgsl"),
             ),
         };
 
@@ -936,6 +1748,9 @@ impl GpuShared {
             _bgl: bgl,
             _layout: layout,
             pipelines,
+            _batch_bgl: batch_bgl,
+            _batch_layout: batch_layout,
+            batch_pipelines,
             aux: aux_buf,
             dummy_weight,
             weights: weight_buffers,
@@ -1321,6 +2136,11 @@ impl GpuShared {
             &weight_buffers[output_idx],
         ));
         let params_keepalive = builder.params;
+        let batch = if first_layer == 0 {
+            Some(self.create_batch_runner(&kv, &act)?)
+        } else {
+            None
+        };
 
         Ok(GpuRunner {
             shared: Arc::clone(self),
@@ -1334,6 +2154,7 @@ impl GpuShared {
             pre_steps,
             layer_steps,
             out_steps,
+            batch,
             logits_cpu: Vec::new(),
             kv_floats,
         })
@@ -1376,6 +2197,11 @@ impl GpuRunner {
     /// Number of transformer layers resident on the GPU.
     pub fn num_layers(&self) -> usize {
         self.shared.num_layers
+    }
+
+    /// Whether this runner contains the embedding step (full GPU offload).
+    pub fn has_embed_step(&self) -> bool {
+        self.embed_step.is_some()
     }
 
     pub fn kv_bytes(&self) -> usize {
@@ -1528,6 +2354,168 @@ impl GpuRunner {
     /// Prefill helper: update KV state without computing/copying logits.
     pub fn forward_token_no_logits(&mut self, token: u32, pos: usize) -> Result<(), EngineError> {
         self.forward(token, pos, false)
+    }
+
+    fn encode_batch_op(
+        encoder: &mut wgpu::CommandEncoder,
+        pipelines: &BatchPipelines,
+        op: &BatchOp,
+        batch: &BatchRunner,
+        tokens: usize,
+    ) {
+        let (pipeline, gx, gy, gz) = match op.kind {
+            BatchStepKind::Embed { gx } => (&pipelines.embed, gx, tokens as u32, 1),
+            BatchStepKind::Matvec { gx, gy } => {
+                (&pipelines.matvec, gx, gy, div_ceil(tokens, BATCH_TILE))
+            }
+            BatchStepKind::GateUp { gx, gy } => {
+                (&pipelines.gate_up, gx, gy, div_ceil(tokens, BATCH_TILE))
+            }
+            BatchStepKind::RmsNorm { gx_per_token } => (
+                &pipelines.rmsnorm,
+                (tokens as u32).saturating_mul(gx_per_token),
+                1,
+                1,
+            ),
+            BatchStepKind::ResNorm => (&pipelines.resnorm, tokens as u32, 1, 1),
+            BatchStepKind::Rope { gx } => (&pipelines.rope, gx, tokens as u32, 1),
+            BatchStepKind::Kv { gx } => (&pipelines.kv, gx, tokens as u32, 1),
+            BatchStepKind::Attn { gx, token } => {
+                if token >= tokens {
+                    return;
+                }
+                (&pipelines.attn, gx, 1, 1)
+            }
+            BatchStepKind::CopyLast { gx } => (&pipelines.copy_last, gx, 1, 1),
+        };
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: None,
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &batch.bind_groups[op.bg], &[op.param_off]);
+        pass.dispatch_workgroups(gx.max(1), gy.max(1), gz.max(1));
+    }
+
+    fn prefill_chunk(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        need_logits: bool,
+    ) -> Result<(), EngineError> {
+        let b = tokens.len();
+        debug_assert!(b > 0 && b <= BATCH_MAX);
+        {
+            let batch = self.batch.as_ref().ok_or_else(|| {
+                EngineError::Inference("GPU runner has no batched prefill state".to_string())
+            })?;
+            let state = BatchState {
+                start_pos: start_pos as u32,
+                tokens: b as u32,
+                _p0: 0,
+                _p1: 0,
+            };
+            self.shared
+                .queue
+                .write_buffer(&batch.state, 0, bytemuck::bytes_of(&state));
+            let mut token_ids = [0u32; BATCH_MAX];
+            token_ids[..b].copy_from_slice(tokens);
+            self.shared
+                .queue
+                .write_buffer(&batch.tokens_buf, 0, bytemuck::cast_slice(&token_ids));
+            let mut encoder =
+                self.shared
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("loki-prefill-batch"),
+                    });
+            if let Some(op) = &batch.ops_embed {
+                Self::encode_batch_op(&mut encoder, &self.shared.batch_pipelines, op, batch, b);
+            }
+            for op in &batch.ops_pre {
+                Self::encode_batch_op(&mut encoder, &self.shared.batch_pipelines, op, batch, b);
+            }
+            for layer in &batch.layer_ops {
+                for op in layer {
+                    Self::encode_batch_op(&mut encoder, &self.shared.batch_pipelines, op, batch, b);
+                }
+            }
+            if need_logits {
+                for op in &batch.ops_copy {
+                    Self::encode_batch_op(&mut encoder, &self.shared.batch_pipelines, op, batch, b);
+                }
+                for step in &self.out_steps {
+                    Self::encode_step(&mut encoder, &self.shared.pipelines, step);
+                }
+                encoder.copy_buffer_to_buffer(
+                    &self.act,
+                    self.shared.act_layout.logits as u64 * 4,
+                    &self.staging,
+                    0,
+                    (self.shared.cfg.n_vocab * 4) as u64,
+                );
+            }
+            self.shared.queue.submit(Some(encoder.finish()));
+        }
+        self.pos = start_pos + b;
+        if need_logits {
+            self.read_logits()?;
+        }
+        Ok(())
+    }
+
+    /// Batched prompt prefill for the full-GPU runner: process `tokens` in
+    /// chunks of up to `BATCH_MAX`, reusing each weight read across tokens and
+    /// returning the logits of the final token when `need_last_logits` is set.
+    pub fn prefill_tokens(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        need_last_logits: bool,
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        if start_pos != self.pos {
+            return Err(EngineError::Inference(format!(
+                "KV cache position mismatch: expected {}, got {start_pos}",
+                self.pos
+            )));
+        }
+        if tokens.is_empty() {
+            return Ok(None);
+        }
+        let end = start_pos
+            .checked_add(tokens.len())
+            .ok_or_else(|| EngineError::Inference("KV cache position overflow".to_string()))?;
+        if end > self.shared.capacity {
+            return Err(EngineError::ContextLengthExceeded {
+                needed: end,
+                capacity: self.shared.capacity,
+            });
+        }
+        let n_vocab = self.shared.cfg.n_vocab;
+        for &token in tokens {
+            if token as usize >= n_vocab {
+                return Err(EngineError::InvalidToken(token));
+            }
+        }
+        if self.batch.is_none() {
+            return Err(EngineError::Inference(
+                "GPU runner has no batched prefill state".to_string(),
+            ));
+        }
+        let mut pos = start_pos;
+        let mut idx = 0usize;
+        while idx < tokens.len() {
+            let b = (tokens.len() - idx).min(BATCH_MAX);
+            let last_chunk = idx + b == tokens.len();
+            self.prefill_chunk(&tokens[idx..idx + b], pos, need_last_logits && last_chunk)?;
+            pos += b;
+            idx += b;
+        }
+        if need_last_logits {
+            Ok(Some(self.logits_cpu.clone()))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Run GPU-resident layers from an externally computed hidden state (hybrid offload).
