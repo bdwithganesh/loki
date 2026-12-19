@@ -49,6 +49,13 @@ pub struct ServerConfig {
     /// Directory for manual `POST /slots/{id}?action=save|restore` snapshots
     /// (`--slot-save-path`). Required for manual slot save/restore endpoints.
     pub slot_save_path: Option<PathBuf>,
+    /// Directory enabling paged / streamed GPU KV cache with a disk tier
+    /// (`--kv-page-dir`). `None` keeps the in-memory KV cache.
+    pub kv_page_dir: Option<PathBuf>,
+    /// GPU KV page-pool cap in MiB for paged KV (`--kv-pool-mib`).
+    pub kv_pool_mib: Option<u64>,
+    /// KV page target size in KiB for paged KV (`--kv-page-kib`).
+    pub kv_page_kib: Option<u32>,
 }
 
 impl ServerConfig {
@@ -71,6 +78,9 @@ impl ServerConfig {
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             slot_save_path: None,
+            kv_page_dir: None,
+            kv_pool_mib: None,
+            kv_page_kib: None,
         }
     }
 }
@@ -472,6 +482,9 @@ pub fn spawn_model_load(
             draft_model: state.config().draft_model.clone(),
             draft_max: state.config().draft_max,
             prompt_cache_dir: state.config().prompt_cache_dir.clone(),
+            kv_page_dir: state.config().kv_page_dir.clone(),
+            kv_pool_mib: state.config().kv_pool_mib,
+            kv_page_kib: state.config().kv_page_kib,
         };
         match Engine::load(&model_path, options) {
             Ok(engine) => {

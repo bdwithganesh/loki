@@ -12,10 +12,13 @@ containers built by `crates/loki-io` (pure-Rust Windows unbuffered 4 KiB block I
 cannot be reproduced through wgpu/WDDM, how the pieces fit together, and measured RTX 4080
 results.
 
-The work is additive: existing inference code (`gpu.rs`, `forward.rs`, `generate.rs`,
-`config.rs`, `sampler.rs`, `grammar.rs`, `speculative.rs`, `slot_cache.rs`, `planner.rs`,
-`par.rs`, existing shaders) and the CLI/server crates are untouched by these modules. The only
-new engine dependency is the in-workspace, dependency-free `loki-io` crate
+The GPU LRU/page-cache primitives themselves are additive, and the non-paged inference code
+path is unchanged. The separate **paged / streamed KV cache** feature (see
+[`PAGED_KV.md`](PAGED_KV.md)) now builds on `StagingRing` and `loki-io` `AlignedFile` containers
+to provide real page-table attention/KV-store shaders and a disk KV tier (`kv_page.rs`,
+`gpu_paged.rs`, `shaders/*_paged.wgsl`, wired through `gpu.rs`/`generate.rs`/CLI/serve only when
+`--kv-page-dir` is set; existing inference files were touched only for that opt-in feature). The
+only new engine dependency is the in-workspace, dependency-free `loki-io` crate
 (`loki-io = { workspace = true }`); no external dependencies were added.
 
 ## 1. MFlashKV pieces vs. Loki equivalents
@@ -26,7 +29,7 @@ new engine dependency is the in-workspace, dependency-free `loki-io` crate
 | Device-side request count (`d_count`), reusable input/result buffers, replay (CUDA Graph) after updating device inputs | Persistent keys/count/state/results buffers + bind group + pipeline; kernel reads count from a GPU `u32` buffer; `write_keys`/`set_count`/`run_recorded`, `access_submit`/`read_results`, `encode_access`; `keys_buffer()`/`count_buffer()`/`results_buffer()` exposed for on-device producers/consumers | **Implemented, with replay caveat** (see §4) |
 | `lru_view()` read-only mapping/recency query without updating recency | `GpuLru::view()` copies occupancy, recency order (`order: slot indices LRU→MRU`) and per-slot keys to a staging buffer; no compute dispatch, no recency change | **Implemented** |
 | GPU-visible staging pages / slots, batched async descriptors with per-request status | `StagingRing` (K mapped host-writable staging buffers with per-slot `SubmissionIndex` completion tracking) + `GpuPagePool` (N fixed-size physical page slots in one GPU storage buffer, batch uploads, download) | **Implemented, host-mediated** (staging buffers must be unmapped for submission in wgpu 0.20) |
-| Paged consumer kernels reading pages through a page table | `PageTransform` (`shaders/page_transform.wgsl`): synthetic page-table gather + tunable integer-mixing compute over page words | **Implemented as synthetic stand-in** for a paged attention/expert kernel |
+| Paged consumer kernels reading pages through a page table | `PageTransform` (`shaders/page_transform.wgsl`): synthetic page-table gather + tunable integer-mixing compute over page words; plus real paged inference kernels (`shaders/rope_kv_store*_paged.wgsl`, `attn_fused*_paged.wgsl`, `kv_store_batch*_paged.wgsl`, `attn_batch*_paged.wgsl`) used by `kv_page.rs`/`gpu_paged.rs` for f16/int8 KV | **Implemented** (synthetic benchmark stand-in + real paged KV attention/store) |
 | Batched host I/O waves with per-request status, overlapped with GPU work | `loki-io` (`AlignedFile`, `AlignedBuffer`, `IoLink`, `IoBatch`, `submit_batch`/`finish_batch`, per-request `IoStatus`) behind the `PageFetcher` trait: `BlockFileFetcher` (one aligned `read_at` per page), `BlockWaveFetcher` (windowed `IoLink`/`IoBatch` two-stage waves), and `MemoryPageFetcher` (synthetic), feeding `PagePipeline::{serial, overlapped, overlapped_prefetch}` | **Implemented, host-mediated** (§3, §5; limits in §4) |
 | GPU-initiated NVMe queues / doorbells / embedded I/O descriptors consumed by the GPU | — | **Not possible** via wgpu/WDDM (§4) |
 | CUDA Graph capture/replay (`cudaGraphLaunch`) | — | **Not available** in wgpu 0.20; see replay approach in §2/§4 |
@@ -468,6 +471,23 @@ Honest limits of this architecture on Windows:
 
 ## 6. Verification
 
+### Paged KV cache follow-up (branch `feat/paged-kv`)
+
+The real paged inference integration is documented and measured in [`PAGED_KV.md`](PAGED_KV.md).
+Summary on the same machine (RTX 4080 via Vulkan, Rust 1.100.1): `cargo fmt --all -- --check`
+clean, `cargo check --workspace --all-targets` zero warnings, **315 unit/integration tests + 2
+`loki-io` doctests** pass (engine 127, CLI 10), including 11 `kv_page` CPU tests, 1 `gpu_paged`
+parameter-size test, 5 paged GPU tests (resident eviction f16/int8, streamed f16/int8,
+prefill/verify/rewind, snapshot/restore cross-parity, hybrid suffix parity; all bitwise logits
+comparisons, skipped cleanly under `LOKI_GPU_ADAPTER=__no_such_adapter__`), 2 engine validation
+tests and 1 CLI parse test. Real-model checks (Qwen2.5-0.5B f16/int8, Qwen3-0.6B f16/int8)
+covered non-paged regression, resident parity and overhead, 6-slot eviction server with `/props`
+`kv_paging` counters, prompt-cache repeat, `/slots` save/restore, prompt-cache-dir restart, and
+streamed contexts larger than the pool with token-identical outputs and reported ms/token and
+disk byte volumes. Honest limits: host-mediated synchronous page I/O (no GPU-initiated I/O or
+overlapped prefetch in this path), whole-layer page granularity (no tiled sub-layer streaming),
+no CPU KV paging, and MD/continuous-batching disabled while paging is enabled.
+
 Commands run in the worktree `E:\loki-wt-gpukv` (branch `feat/gpu-page-cache`):
 
 ```powershell
@@ -773,4 +793,8 @@ Interpretation:
 | `Cargo.toml`, `Cargo.lock` | Workspace member `crates/loki-io` (from master) + `loki-io` workspace dependency |
 | `crates/loki-engine/Cargo.toml` | `loki-io = { workspace = true }`; `[[example]]` entries with `required-features = ["gpu"]` (no external deps) |
 | `crates/loki-io/README.md` | Cross-reference updates: GPU page-cache integration row and limitation text |
-| `docs/MFLASHKV_WINDOWS.md`, `docs/PORTING.md`, `README.md` | This document, verification/test counts, and feature-summary bullet |
+| `crates/loki-engine/src/kv_page.rs` | Paged KV geometry, disk container, host LRU residency manager, stats, CPU tests |
+| `crates/loki-engine/src/gpu_paged.rs` | GPU page pool/page table, paged pipeline wrapper, staging/readback transport, parameter structs |
+| `crates/loki-engine/src/shaders/*_paged.wgsl` | 8 paged f16/int8 decode + batched KV-store/attention kernels |
+| `docs/PAGED_KV.md` | Paged / streamed KV cache user/design/verification document |
+| `docs/MFLASHKV_WINDOWS.md`, `docs/PORTING.md`, `README.md` | This document, paging integration note, verification/test counts, and feature-summary bullet |

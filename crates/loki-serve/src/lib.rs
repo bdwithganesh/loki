@@ -109,6 +109,19 @@ pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
         }
         _ => String::new(),
     };
+    let paging = match &config.kv_page_dir {
+        Some(dir) => {
+            let mut s = format!(", kv paging dir {}", dir.display());
+            if let Some(mib) = config.kv_pool_mib {
+                s.push_str(&format!(", pool {mib} MiB"));
+            }
+            if let Some(kib) = config.kv_page_kib {
+                s.push_str(&format!(", page {kib} KiB"));
+            }
+            s
+        }
+        None => String::new(),
+    };
     let slot_caches = match (&config.prompt_cache_dir, &config.slot_save_path) {
         (Some(pcache), Some(save)) => {
             format!(
@@ -122,12 +135,13 @@ pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
         (None, None) => String::new(),
     };
     tracing::info!(
-        "loki serve listening on http://{local_addr} (loading {}, device {}, slots {}{}{}, speculative {}{}{})",
+        "loki serve listening on http://{local_addr} (loading {}, device {}, slots {}{}{}{}, speculative {}{}{})",
         config.model_path.display(),
         config.device,
         config.max_concurrency.max(1),
         gpu_layers,
         kv_type,
+        paging,
         config.speculative,
         draft,
         slot_caches
@@ -232,6 +246,9 @@ pub fn load_engine(
             draft_model: None,
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
+            kv_page_dir: None,
+            kv_pool_mib: None,
+            kv_page_kib: None,
         },
     )
 }
@@ -263,6 +280,9 @@ mod tests {
             draft_max: loki_engine::DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             slot_save_path: None,
+            kv_page_dir: None,
+            kv_pool_mib: None,
+            kv_page_kib: None,
         })
     }
 

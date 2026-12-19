@@ -73,6 +73,25 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   loading fails with a clear error suggesting `--kv-type f16` or CPU); CPU int8 accepts any head
   dims. `/props` reports `kv_type` and backend labels append `, kv int8`; `kv_cache_bytes` / startup
   logs reflect the actual format.
+- **Paged / streamed GPU KV cache with disk tier (`--kv-page-dir`, `--kv-pool-mib`, `--kv-page-kib`):**
+  GPU KV pages live in a bounded page pool addressed through a logical page table, with a
+  host-authoritative LRU residency manager (`KvPageManager`), dirty write-back, and a disk container
+  built on `loki-io` `AlignedFile`/`IoBatch`/`IoLink` (configured by `--kv-page-dir` /
+  `LOKI_KV_PAGE_DIR`, optional `--kv-pool-mib` / `LOKI_KV_POOL_MIB`, optional `--kv-page-kib` /
+  `LOKI_KV_PAGE_KIB`, default 64, range 4–16384). When all active layer-pages fit the pool
+  (resident mode) a step ensures/marks dirty once and submits once; when the context exceeds the
+  pool (streamed mode) each layer is ensured, marked, encoded and submitted in turn, loading and
+  writing back pages as the pool cycles. Works with f16 and int8 KV, full-GPU and hybrid GPU suffix
+  (`--gpu-layers N`), batched prefill, speculative verification, snapshot/restore, prompt-cache
+  persistence and `/slots` save/restore. Dedicated paged WGSL kernels preserve the exact FP
+  expressions and ordering of the non-paged kernels (only KV address arithmetic changes), so
+  greedy outputs are bit-exact with the non-paged path. `GET /props` includes `kv_paging` counters
+  (`pool_pages`, `logical_pages`, `pages_resident`, `page_hits`, `page_loads`, `evictions`,
+  `writebacks`, `bytes_read`, `bytes_written`, `streamed_layer_submits`, `table_updates`) when
+  paging is enabled. GPU backend only: `--device cpu` or `--gpu-layers 0` with paging errors, and
+  `--device auto` does not silently fall back to CPU. Continuous-batching/MD coordination is
+  disabled while paging is enabled; the non-paged path is unchanged and keeps batching. See
+  [docs/PAGED_KV.md](docs/PAGED_KV.md) for layout, modes, stats, verification numbers and limits.
 - **Batched CPU prompt prefill:** dense CPU prefill processes up to 32 prompt tokens per chunk;
   each weight row is dequantized once into a reusable f32 row buffer and dotted against all chunk
   tokens (runtime AVX2+FMA f32 dot kernel with unrolled scalar fallback), parallelized across rows
@@ -181,11 +200,12 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
     `bench`) and oversized pools silently keep the unbatched per-slot path. Prompt caches stay per-slot.
 - **Offload tiers today:** CPU mode reads the GGUF through mmap (demand-paged from disk to RAM, with
   shared page cache across slots); GPU mode keeps shared f16, f32 or q8_0 weights and per-slot packed
-  f16 or int8 KV in VRAM; `--gpu-layers N` splits layers between CPU and GPU for hybrid offload and
+  f16 or int8 KV in VRAM, or a bounded GPU KV page pool with a disk tier when `--kv-page-dir` is
+  set; `--gpu-layers N` splits layers between CPU and GPU for hybrid offload and
   `--gpu-layers auto` fits the most layers under `--vram-budget-mib`; `--device auto` falls back to
-  CPU when full/hybrid GPU initialization fails. GPU quantized storage is Q8_0
-  per-row blocks (re-encoded from the dequantized weights at load time); explicit host-memory caches
-  and disk expert tiers are not yet implemented (tracked in `docs/PORTING.md`).
+  CPU when full/hybrid GPU initialization fails (unless KV paging is requested). GPU quantized
+  storage is Q8_0 per-row blocks (re-encoded from the dequantized weights at load time); explicit
+  host-memory caches and disk expert tiers are not yet implemented (tracked in `docs/PORTING.md`).
 - **GPU page-cache & concurrency primitives (MFlashKV-inspired, pure Rust/WGSL):** `loki-engine`
   adds `gpu_lru` (a single-dispatch, single-workgroup GPU LRU directory with a device-side count,
   full-`u32` keys, replayable persistent buffers, and a read-only `view()`, equivalent to
@@ -200,7 +220,9 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   host-mediated, command buffers are re-encoded). See
   [docs/MFLASHKV_WINDOWS.md](docs/MFLASHKV_WINDOWS.md) for semantics, design, the `loki-io`
   integration architecture, and RTX 4080 benchmarks (`cargo run --release -p loki-engine
-  --example gpu_lru_bench`, `--example page_cache_bench`).
+  --example gpu_lru_bench`, `--example page_cache_bench`). The staging ring and `loki-io`
+  container path also power the real paged/streamed KV cache above; see
+  [docs/PAGED_KV.md](docs/PAGED_KV.md).
 - **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`.
 - **Tokenizers:** GPT-2 byte-level BPE (with GPT-2 / Llama-3 / Qwen pre-tokenizer patterns) and
   SentencePiece (`llama`) vocabularies, including streaming UTF-8-safe decode.
@@ -306,6 +328,9 @@ The binary is `target/release/loki.exe` (Windows) or `target/release/loki`.
 .\target\release\loki.exe run qwen3-0.6b --device cpu --prompt "The capital of France is" --max-tokens 32 --temperature 0
 # Auto-plan GPU layers for a VRAM budget; int8 KV roughly halves per-slot KV memory
 .\target\release\loki.exe run qwen2.5-0.5b-instruct --device gpu --gpu-layers auto --vram-budget-mib 900 --kv-type int8 --prompt "The capital of France is" --max-tokens 32 --temperature 0
+# Paged GPU KV with a disk tier (resident when the pool fits; streamed per layer when it does not)
+.\target\release\loki.exe run qwen2.5-0.5b-instruct --device gpu --ctx-size 512 --kv-page-dir .\kv-pages --kv-pool-mib 16 --prompt "The capital of France is" --max-tokens 32 --temperature 0
+.\target\release\loki.exe run qwen2.5-0.5b-instruct --device gpu --ctx-size 512 --kv-type int8 --kv-page-dir .\kv-pages --kv-pool-mib 1 --kv-page-kib 128 --prompt "The capital of France is" --max-tokens 32 --temperature 0
 
 # Chat via the embedded template
 .\target\release\loki.exe run qwen2.5-0.5b-instruct --prompt "Explain prefix reuse in one sentence." --max-tokens 64
@@ -365,13 +390,15 @@ Custom files can be downloaded with
 #           --kv-type f16|int8     --vram-budget-mib 12288
 #           --speculative off|auto|prompt|draft   --draft-model PATH|ID   --draft-max N
 #           --prompt-cache-dir DIR --slot-save-path DIR
+#           --kv-page-dir DIR --kv-pool-mib MIB --kv-page-kib KIB
 #           --max-concurrency 6   --api-key secret   --model-id my-model   --host 127.0.0.1
 ```
 
 Global flags (`--device`, `--gpu-weights`, `--gpu-layers`, `--kv-type`, `--vram-budget-mib`,
-`--speculative`, `--draft-model`, `--draft-max`) also read `LOKI_DEVICE`, `LOKI_GPU_WEIGHTS`,
+`--speculative`, `--draft-model`, `--draft-max`, `--kv-page-dir`, `--kv-pool-mib`,
+`--kv-page-kib`) also read `LOKI_DEVICE`, `LOKI_GPU_WEIGHTS`,
 `LOKI_GPU_LAYERS`, `LOKI_KV_TYPE`, `LOKI_VRAM_BUDGET_MIB`, `LOKI_SPECULATIVE`, `LOKI_DRAFT_MODEL`,
-`LOKI_DRAFT_MAX`; `--draft-model` accepts a path, catalog id, or file name inside `--models-dir`
+`LOKI_DRAFT_MAX`, `LOKI_KV_PAGE_DIR`, `LOKI_KV_POOL_MIB`, `LOKI_KV_PAGE_KIB`; `--draft-model` accepts a path, catalog id, or file name inside `--models-dir`
 (resolved before the server config is built). Serve-only `--prompt-cache-dir DIR` and
 `--slot-save-path DIR` read `LOKI_PROMPT_CACHE_DIR` and `LOKI_SLOT_SAVE_PATH`; the startup log
 prints configured directories. `loki serve` defaults to 6 concurrent slots. Each slot
@@ -385,7 +412,9 @@ combines with both fixed and auto plans and with both KV formats).
 
 `GET /props` and `GET /v1/models` report the active backend (for example
 `gpu: NVIDIA GeForce RTX 4080 (Vulkan, DiscreteGpu)` or `cpu`) and `kv_type`; auto-planned backends
-include `(auto)` and the memory breakdown in the backend label.
+include `(auto)` and the memory breakdown in the backend label. When KV paging is enabled the
+backend label appends the effective pool (`paged kv N pages x K KiB (...)`) and `/props` adds a
+`kv_paging` object with live residency, load/eviction/write-back and I/O byte counters.
 
 The port is bound before the model finishes loading. Until ready, every request receives
 `503` with `Retry-After: 2` and an error code of `model_loading` (OpenAI shape) or an Anthropic
@@ -740,6 +769,33 @@ RTX 4080 Vulkan; Qwen2.5-0.5B unless noted; shared machine, medians/ranges):
     constrained JSON 4-way valid/identical; solo short prompt and auto-planned hybrid outputs
     identical.
 
+Paged / streamed GPU KV cache was verified on the RTX 4080 (Vulkan, release) against the master
+`5f6ae77` baseline binary; full details and stats are in [docs/PAGED_KV.md](docs/PAGED_KV.md):
+- **Non-paged regression:** Qwen2.5-0.5B f16/int8 greedy outputs unchanged; `bench --max-tokens 64
+  --ctx-size 512 --runs 3` f16 tok/s baseline 110.0 / 171.5 / 183.3 vs new non-paged 109.0 / 173.9 /
+  179.7 vs paged resident (`--kv-pool-mib 16`) 107.8 / 167.1 / 179.1 (cold first run; within noise).
+- **Resident parity:** Qwen2.5 f16/int8 raw and chat outputs byte-identical to baseline;
+  `--speculative prompt` identical to `off` and baseline; resident stats showed 24 loaded pages,
+  `streamed_layer_submits: 0`, zero disk bytes, and 1512 page hits over 64 tokens.
+- **6-slot eviction server** (`--max-concurrency 6 --ctx-size 1024 --kv-pool-mib 8`, pool 128 of
+  1152 logical f16 pages): six concurrent distinct prompts × 24 tokens all byte-identical to
+  baseline; `/props` `kv_paging` reported `evictions: 3472`, `writebacks: 3456`, `page_loads: 3600`,
+  `bytes_read: bytes_written: 226492416`; prompt-cache repeat returned `tokens_cached: 4` with
+  identical output; `/slots` save/erase/restore (28 tokens, 344,256-byte snapshot) and a fresh
+  server restart with `--prompt-cache-dir` (slot 0 restored, 28 cached tokens, lazy 24-page reload,
+  `tokens_cached: 4`, identical output) both worked.
+- **Streamed mode (outputs identical to baseline):** Qwen2.5 f16 pool 1 MiB (16 pages of 64 KiB)
+  19.24 ms/token vs 8.64 baseline, 94.5 MiB read / 95.0 MiB written over 64 tokens (1536 layer
+  submits); Qwen2.5 int8 `--kv-page-kib 128` (68 KiB pages, 15 pages) 18.79 vs 10.85 ms/token,
+  100.4 / 101.0 MiB; Qwen3 f16 pool 4 MiB (64 pages) 21.61 vs 8.76 ms/token, 224.6 / 65.7 MiB and
+  1008 streamed layer submits (resident for early positions, streamed once active pages exceed 64).
+  Qwen2.5 `--kv-page-kib 8` page-boundary runs and hybrid `--gpu-layers 8` resident/streamed/spec
+  runs also matched baseline.
+- **Limit notes:** Qwen3 int8 default 64 KiB pages need 32 pages/layer; `--kv-pool-mib 1` is
+  rejected clearly and `--kv-pool-mib 2` (56 × 36 KiB) streamed 64 tokens identically to baseline.
+  Paged mode disables MD/continuous batching (no coalesced multi-row pass), uses host-mediated
+  synchronous page I/O, and streams whole layers rather than sub-page tiles.
+
 Speculative decoding was verified on the merged tree (RTX 4080 Vulkan + Ryzen 9 7950X, release,
 greedy, ctx 1024):
 - **Correctness:** greedy 16-token `The capital of France is` outputs are identical between
@@ -963,8 +1019,10 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   (they serialize through the one wgpu queue); constrained requests decode normally through the
   coordinator. The planner estimate does not include the shared multi-row activation arena and logits
   staging buffers (a few MiB extra scratch, growing with context). Slots still have no cross-slot
-  prompt-cache prefix sharing, paged KV, or admission preemption; prompt/prefix persistence is per-slot
-  snapshot files as described next.
+  prompt-cache prefix sharing or admission preemption; paged KV is available separately via
+  `--kv-page-dir` (see below), and while paging is enabled the MD/coordinator is disabled so slots
+  run independent solo paged steps. Prompt/prefix persistence is per-slot snapshot files as
+  described next.
 - **Prompt cache persistence is per-slot snapshot files, not a shared disk KV tier:** each slot
   automatically saves its own token prefix + KV rows to `--prompt-cache-dir` after every completed
   generation (write size/time is proportional to cached tokens × model KV rows; the write happens
@@ -983,6 +1041,22 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   only that slot's slice of the shared KV pool. Auto-persist writes happen while holding the slot's KV
   state and before freeing it, so a very large cached prefix adds save latency to the request that
   produced it (small prompts are ~tens–hundreds of KB in practice).
+- **Paged KV cache caveats:** `--kv-page-dir` (with optional `--kv-pool-mib`/`--kv-page-kib`)
+  requires the GPU backend; CPU KV paging is not implemented, `--gpu-layers 0` with paging errors,
+  and `--device auto` errors instead of falling back to CPU when GPU init fails. Continuous-batching
+  / MD coordination is disabled while paging is enabled (concurrent slots serialize paged submits on
+  the page-manager mutex; non-paged MD stays unchanged). `--gpu-layers auto` still plans per-slot
+  logical KV bytes, not the paged pool. Streaming is per whole layer-pages, not tiled sub-page
+  attention: when active layer pages exceed the pool, every token may load and write back pages per
+  layer (see the honest streamed ms/token and byte numbers above). Uploads/downloads are
+  host-mediated and synchronous within the step (staging ring waits + mapped readback); there is no
+  GPU-initiated NVMe path or overlapped prefetch in this path. Container files are per-process
+  residency scratch under `--kv-page-dir` (removed on drop unless `LOKI_KEEP_KV_PAGES=1`); restart
+  persistence uses prompt-cache/slot snapshots, which restore into fresh pages. The planner/buffer
+  checks require the pool to hold at least `pages_per_layer`; a pool smaller than the requested MiB
+  can result after floor-dividing by page bytes. Stats are exposed on `/props` `kv_paging` (not
+  `/metrics`), and GPU upload/table failures poison the manager for the process lifetime. Fresh
+  never-written pages skip disk reads and start blank. See [docs/PAGED_KV.md](docs/PAGED_KV.md).
 - **Speculative decoding caveats:** deterministic greedy requests only (`temperature <= 0` or
   `top_k == 1`; non-greedy requests never speculate). Batches are linear candidate chains of at most
   8 drafts (no tree attention, medusa/EAGLE heads or verification of multiple branches). Prompt-lookup
@@ -1101,8 +1175,11 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (295 workspace tests — GGUF 70, CLI 9, tokenizer 7, engine 108, registry 4, server 48,
-loki-io 49, plus 2 loki-io doctests = 297 test cases, including 6 new coordinator tests for
+Unit tests (315 workspace tests — GGUF 70, CLI 10, tokenizer 7, engine 127, registry 4, server 48,
+loki-io 49, plus 2 loki-io doctests = 317 test cases), including 20 paged-KV tests (11 `kv_page`
+CPU layout/container/manager/fault tests, 1 `gpu_paged` parameter-size test, 5 paged GPU bit-exact
+parity tests run on the RTX 4080 and skipped cleanly when no adapter exists, 2 engine paging
+validation tests, 1 CLI paging flag test), 6 coordinator tests for
 multi-slot batched decode (solo fast path, batching/convergence from an in-flight solo peer, late
 arrival, panic/error recovery, >8-slot capping) and 25 GPU page-cache tests: 12
 `gpu_lru` tests (single-workgroup WGSL LRU vs. the O(1) `CpuLruRef` oracle on handcrafted cases,

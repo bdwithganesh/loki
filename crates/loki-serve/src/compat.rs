@@ -110,7 +110,7 @@ pub async fn props(State(state): State<AppState>) -> Response {
         .map(|i| i.draft_max)
         .filter(|&n| n > 0)
         .unwrap_or(state.config().draft_max);
-    let body = json!({
+    let mut body = json!({
         "default_generation_settings": {
             "n_ctx": n_ctx,
             "speculative": spec_enabled,
@@ -141,6 +141,13 @@ pub async fn props(State(state): State<AppState>) -> Response {
         "endpoint_metrics": true,
         "cors_proxy_enabled": false,
     });
+    if let Ok(engine) = state.require_engine() {
+        if let Some(stats) = engine.kv_paging_stats() {
+            if let Ok(value) = serde_json::to_value(stats) {
+                body["kv_paging"] = value;
+            }
+        }
+    }
     Json(body).into_response()
 }
 

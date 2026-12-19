@@ -14,6 +14,7 @@ use crate::chat::{render_chat_template, ChatMessage, ChatOptions, ThinkChannel, 
 use crate::config::{Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig};
 use crate::forward::Runner;
 use crate::grammar::{JsonConstraint, JsonState, JsonTokenMasker};
+use crate::kv_page::{KvPagingRequest, KvPagingStats, MAX_PAGE_KIB, MIN_PAGE_KIB};
 use crate::planner::{plan_gpu_layers, DEFAULT_VRAM_BUDGET_MIB, MIB};
 use crate::sampler::{
     apply_logit_bias, greedy_token, is_deterministic_greedy, log_softmax_top, prepare_logits,
@@ -70,6 +71,15 @@ pub struct EngineOptions {
     /// loaded best-effort at startup and atomically updated after each
     /// completed generation (and removed by cache erase/clear).
     pub prompt_cache_dir: Option<PathBuf>,
+    /// Optional directory enabling paged / streamed GPU KV cache with a disk
+    /// tier (requires the GPU backend; CPU KV paging is not implemented).
+    pub kv_page_dir: Option<PathBuf>,
+    /// Optional GPU KV page-pool cap in MiB (requires `kv_page_dir`; default
+    /// uses all logical pages when they fit GPU buffer limits).
+    pub kv_pool_mib: Option<u64>,
+    /// Optional KV page target size in KiB (default 64, minimum 4, maximum
+    /// 16384; requires `kv_page_dir`).
+    pub kv_page_kib: Option<u32>,
 }
 
 impl Default for EngineOptions {
@@ -87,6 +97,9 @@ impl Default for EngineOptions {
             draft_model: None,
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
+            kv_page_dir: None,
+            kv_pool_mib: None,
+            kv_page_kib: None,
         }
     }
 }
@@ -542,6 +555,15 @@ impl RunnerBackend {
             RunnerBackend::Hybrid(h) => h.verify_tokens(tokens, start_pos),
         }
     }
+
+    #[cfg(feature = "gpu")]
+    fn paging_shared(&self) -> Option<Arc<crate::gpu::GpuShared>> {
+        match self {
+            RunnerBackend::Cpu(_) => None,
+            RunnerBackend::Gpu(g) => Some(g.shared_handle()),
+            RunnerBackend::Hybrid(h) => Some(h.gpu.shared_handle()),
+        }
+    }
 }
 
 #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
@@ -983,6 +1005,10 @@ struct Inner {
     draft_max: usize,
     /// Draft GGUF model; present only when the effective mode is `Draft`.
     draft: Option<Arc<DraftModel>>,
+    /// Shared GPU context handle used to read paged KV statistics without
+    /// locking a generation slot.
+    #[cfg(feature = "gpu")]
+    paging: Option<Arc<crate::gpu::GpuShared>>,
 }
 
 /// Thread-safe handle to a loaded model. Generation requests are serialized.
@@ -1069,6 +1095,8 @@ fn load_gpu_backends(
     gpu_layers: GpuLayers,
     kv_type: KvCacheType,
     plan: Option<&crate::planner::GpuPlan>,
+    paging: Option<&KvPagingRequest>,
+    fingerprint: u64,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let total_layers = config.n_layer;
     let count = match gpu_layers {
@@ -1080,23 +1108,32 @@ fn load_gpu_backends(
     }
     let kv_suffix = kv_label_suffix(kv_type);
     let result = if count >= total_layers {
-        crate::gpu::create_gpu_runners(gguf.as_ref(), config, capacity, slots, gpu_weights, kv_type)
-            .map(|(runners, label)| {
-                let backends: Vec<RunnerBackend> =
-                    runners.into_iter().map(RunnerBackend::Gpu).collect();
-                let backend = if let Some(p) = plan {
-                    format!(
-                        "gpu(auto): {} GPU layers on {label} within {} MiB budget [{}]{}",
-                        p.gpu_layers,
-                        p.budget_bytes / MIB,
-                        p.breakdown(),
-                        kv_suffix
-                    )
-                } else {
-                    format!("gpu: {label}{kv_suffix}")
-                };
-                (backends, backend)
-            })
+        crate::gpu::create_gpu_runners(
+            gguf.as_ref(),
+            config,
+            capacity,
+            slots,
+            gpu_weights,
+            kv_type,
+            paging,
+            fingerprint,
+        )
+        .map(|(runners, label)| {
+            let backends: Vec<RunnerBackend> =
+                runners.into_iter().map(RunnerBackend::Gpu).collect();
+            let backend = if let Some(p) = plan {
+                format!(
+                    "gpu(auto): {} GPU layers on {label} within {} MiB budget [{}]{}",
+                    p.gpu_layers,
+                    p.budget_bytes / MIB,
+                    p.breakdown(),
+                    kv_suffix
+                )
+            } else {
+                format!("gpu: {label}{kv_suffix}")
+            };
+            (backends, backend)
+        })
     } else {
         crate::gpu::create_gpu_runners_partial(
             gguf.as_ref(),
@@ -1106,6 +1143,8 @@ fn load_gpu_backends(
             gpu_weights,
             count,
             kv_type,
+            paging,
+            fingerprint,
         )
         .and_then(|(gpu_runners, label)| {
             let cpu_layers = total_layers - count;
@@ -1138,6 +1177,7 @@ fn load_gpu_backends(
     };
     match result {
         Ok(v) => Ok(v),
+        Err(msg) if paging.is_some() => Err(EngineError::KvPaging(msg)),
         Err(msg) if required => Err(EngineError::Inference(format!(
             "GPU backend requested but failed to initialize: {msg}"
         ))),
@@ -1156,7 +1196,14 @@ fn load_gpu_backends(
     _gpu_layers: GpuLayers,
     _kv_type: KvCacheType,
     _plan: Option<&crate::planner::GpuPlan>,
+    paging: Option<&KvPagingRequest>,
+    _fingerprint: u64,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
+    if paging.is_some() {
+        return Err(EngineError::KvPaging(
+            "KV paging requires the GPU backend (GPU support is not compiled in)".to_string(),
+        ));
+    }
     let msg =
         "GPU support is not compiled in (build loki-engine with the `gpu` feature)".to_string();
     if required {
@@ -1179,9 +1226,16 @@ fn load_backends(
     gpu_layers: GpuLayers,
     kv_type: KvCacheType,
     vram_budget_mib: Option<u64>,
+    paging: Option<&KvPagingRequest>,
+    fingerprint: u64,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let slots = slots.max(1);
     if gpu_layers == GpuLayers::Fixed(0) || device == Device::Cpu {
+        if paging.is_some() {
+            return Err(EngineError::KvPaging(
+                "KV paging requires the GPU backend; CPU KV paging is not implemented".to_string(),
+            ));
+        }
         return cpu_backends(gguf, config, capacity, slots, kv_type);
     }
     // Resolve `auto` before initializing the GPU so the plan is deterministic
@@ -1200,6 +1254,12 @@ fn load_backends(
                 budget_mib,
             )?;
             if p.gpu_layers == 0 {
+                if paging.is_some() {
+                    return Err(EngineError::KvPaging(format!(
+                        "auto GPU layer planner selected 0 GPU layers ({}); KV paging requires the GPU backend",
+                        p.summary()
+                    )));
+                }
                 if device == Device::Gpu {
                     return Err(EngineError::Inference(format!(
                         "auto GPU layer planner selected 0 GPU layers ({}); use --device cpu or raise --vram-budget-mib",
@@ -1238,6 +1298,8 @@ fn load_backends(
             resolved,
             kv_type,
             plan.as_ref(),
+            paging,
+            fingerprint,
         ),
         Device::Auto => {
             match load_gpu_backends(
@@ -1250,8 +1312,11 @@ fn load_backends(
                 resolved,
                 kv_type,
                 plan.as_ref(),
+                paging,
+                fingerprint,
             ) {
                 Ok(gpu) => Ok(gpu),
+                Err(e) if paging.is_some() => Err(e),
                 Err(_) => cpu_backends(gguf, config, capacity, slots, kv_type),
             }
         }
@@ -1596,6 +1661,55 @@ fn acquire_slot<'a>(inner: &'a Inner, prompt_ids: &[u32]) -> SlotGuard<'a> {
     }
 }
 
+fn validate_paging_options(
+    options: &EngineOptions,
+) -> Result<Option<KvPagingRequest>, EngineError> {
+    match (
+        &options.kv_page_dir,
+        options.kv_pool_mib,
+        options.kv_page_kib,
+    ) {
+        (None, Some(_), _) => Err(EngineError::KvPaging(
+            "--kv-pool-mib requires --kv-page-dir".to_string(),
+        )),
+        (None, _, Some(_)) => Err(EngineError::KvPaging(
+            "--kv-page-kib requires --kv-page-dir".to_string(),
+        )),
+        (None, None, None) => Ok(None),
+        (Some(dir), pool_mib, page_kib) => {
+            if dir.as_os_str().is_empty() {
+                return Err(EngineError::KvPaging(
+                    "--kv-page-dir must not be empty".to_string(),
+                ));
+            }
+            if pool_mib == Some(0) {
+                return Err(EngineError::KvPaging(
+                    "--kv-pool-mib must be positive".to_string(),
+                ));
+            }
+            if let Some(kib) = page_kib {
+                if !(MIN_PAGE_KIB..=MAX_PAGE_KIB).contains(&kib) {
+                    return Err(EngineError::KvPaging(format!(
+                        "--kv-page-kib must be between {MIN_PAGE_KIB} and {MAX_PAGE_KIB} KiB, got {kib}"
+                    )));
+                }
+            }
+            if options.device == Device::Cpu || options.gpu_layers == GpuLayers::Fixed(0) {
+                return Err(EngineError::KvPaging(
+                    "KV paging requires the GPU backend; CPU KV paging is not implemented"
+                        .to_string(),
+                ));
+            }
+            Ok(Some(KvPagingRequest {
+                dir: dir.clone(),
+                pool_mib,
+                page_kib,
+                pool_pages: None,
+            }))
+        }
+    }
+}
+
 impl Engine {
     pub fn load(path: impl AsRef<Path>, options: EngineOptions) -> Result<Self, EngineError> {
         let path = path.as_ref();
@@ -1654,6 +1768,8 @@ impl Engine {
             )?)),
             _ => None,
         };
+        let paging = validate_paging_options(&options)?;
+        let paging_requested = paging.is_some();
         let stats = collect_weight_stats(&gguf);
         let chat_template = extract_template(&gguf);
         let max_slots = options.max_slots.max(1);
@@ -1667,7 +1783,15 @@ impl Engine {
             options.gpu_layers,
             options.kv_type,
             options.vram_budget_mib,
+            paging.as_ref(),
+            fingerprint,
         )?;
+        #[cfg(feature = "gpu")]
+        let paging_shared = if paging_requested {
+            runners.iter().find_map(|r| r.paging_shared())
+        } else {
+            None
+        };
         let slot_count = runners.len();
         let kv_cache_bytes = runners[0].kv_bytes();
 
@@ -1734,6 +1858,8 @@ impl Engine {
             speculative: mode,
             draft_max: options.draft_max,
             draft,
+            #[cfg(feature = "gpu")]
+            paging: paging_shared,
         };
         let engine = Self {
             inner: Arc::new(inner),
@@ -1778,6 +1904,19 @@ impl Engine {
                         .warn(format!("ignoring prompt cache '{}': {e}", path.display()));
                 }
             }
+        }
+    }
+
+    /// Snapshot of paged / streamed KV cache statistics, if KV paging is
+    /// enabled for this engine.
+    pub fn kv_paging_stats(&self) -> Option<KvPagingStats> {
+        #[cfg(feature = "gpu")]
+        {
+            self.inner.paging.as_ref().and_then(|s| s.paged_stats())
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            None
         }
     }
 
@@ -2925,6 +3064,9 @@ mod tests {
                 draft_model: None,
                 draft_max: DEFAULT_DRAFT_MAX,
                 prompt_cache_dir,
+                kv_page_dir: None,
+                kv_pool_mib: None,
+                kv_page_kib: None,
             },
         )
         .unwrap()
@@ -3252,6 +3394,132 @@ mod tests {
             EngineError::InvalidSampling(_)
         ));
 
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
+    }
+
+    #[test]
+    fn paging_options_validation() {
+        let base = EngineOptions::default();
+        assert!(validate_paging_options(&base).unwrap().is_none());
+
+        let mut o = base.clone();
+        o.kv_pool_mib = Some(1);
+        assert!(matches!(
+            validate_paging_options(&o).unwrap_err(),
+            EngineError::KvPaging(_)
+        ));
+        let mut o = base.clone();
+        o.kv_page_kib = Some(64);
+        assert!(matches!(
+            validate_paging_options(&o).unwrap_err(),
+            EngineError::KvPaging(_)
+        ));
+
+        let dir =
+            std::env::temp_dir().join(format!("loki-paging-validation-{}", std::process::id()));
+        let mut o = base.clone();
+        o.kv_page_dir = Some(dir.clone());
+        let req = validate_paging_options(&o).unwrap().unwrap();
+        assert_eq!(req.dir, dir);
+        assert_eq!(req.pool_mib, None);
+        assert_eq!(req.page_kib, None);
+        assert_eq!(req.pool_pages, None);
+
+        o.kv_pool_mib = Some(0);
+        assert!(matches!(
+            validate_paging_options(&o).unwrap_err(),
+            EngineError::KvPaging(_)
+        ));
+        o.kv_pool_mib = Some(64);
+        assert_eq!(
+            validate_paging_options(&o).unwrap().unwrap().pool_mib,
+            Some(64)
+        );
+
+        o.kv_page_kib = Some(3);
+        assert!(matches!(
+            validate_paging_options(&o).unwrap_err(),
+            EngineError::KvPaging(_)
+        ));
+        o.kv_page_kib = Some(16385);
+        assert!(matches!(
+            validate_paging_options(&o).unwrap_err(),
+            EngineError::KvPaging(_)
+        ));
+        o.kv_page_kib = Some(4);
+        assert_eq!(
+            validate_paging_options(&o).unwrap().unwrap().page_kib,
+            Some(4)
+        );
+        o.kv_page_kib = Some(16384);
+        assert_eq!(
+            validate_paging_options(&o).unwrap().unwrap().page_kib,
+            Some(16384)
+        );
+
+        o.kv_page_kib = None;
+        o.device = Device::Cpu;
+        assert!(matches!(
+            validate_paging_options(&o).unwrap_err(),
+            EngineError::KvPaging(_)
+        ));
+        o.device = Device::Gpu;
+        o.gpu_layers = GpuLayers::Fixed(0);
+        assert!(matches!(
+            validate_paging_options(&o).unwrap_err(),
+            EngineError::KvPaging(_)
+        ));
+        o.gpu_layers = GpuLayers::All;
+        assert!(validate_paging_options(&o).unwrap().is_some());
+
+        let mut empty = base;
+        empty.kv_page_dir = Some(PathBuf::new());
+        assert!(matches!(
+            validate_paging_options(&empty).unwrap_err(),
+            EngineError::KvPaging(_)
+        ));
+    }
+
+    #[test]
+    fn engine_rejects_cpu_and_zero_layer_paging() {
+        let model = temp_test_path("paged-cpu.gguf");
+        write_tiny_llama_model(&model);
+        let page_dir = model.parent().unwrap().join("pages");
+        for (device, gpu_layers) in [
+            (Device::Cpu, GpuLayers::Fixed(0)),
+            (Device::Auto, GpuLayers::Fixed(0)),
+            (Device::Gpu, GpuLayers::Fixed(0)),
+        ] {
+            let options = EngineOptions {
+                context_size: Some(16),
+                device,
+                max_slots: 1,
+                prompt_cache: false,
+                gpu_weights: GpuWeightFormat::F16,
+                gpu_layers,
+                kv_type: KvCacheType::F16,
+                vram_budget_mib: None,
+                speculative: SpeculativeMode::Off,
+                draft_model: None,
+                draft_max: DEFAULT_DRAFT_MAX,
+                prompt_cache_dir: None,
+                kv_page_dir: Some(page_dir.clone()),
+                kv_pool_mib: Some(1),
+                kv_page_kib: None,
+            };
+            let err = match Engine::load(&model, options) {
+                Ok(_) => panic!("paging unexpectedly loaded for {device}/{gpu_layers}"),
+                Err(e) => e,
+            };
+            assert!(
+                matches!(err, EngineError::KvPaging(_)),
+                "expected KvPaging for {device}/{gpu_layers}, got {err}"
+            );
+        }
+        assert!(
+            !page_dir.exists(),
+            "rejected paging must not create the page dir"
+        );
         let _ = std::fs::remove_dir_all(model.parent().unwrap());
     }
 }

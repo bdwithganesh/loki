@@ -71,6 +71,27 @@ struct Cli {
         value_name = "MIB"
     )]
     vram_budget_mib: Option<u64>,
+    /// Enable paged / streamed GPU KV cache with a disk tier in this directory.
+    #[arg(long = "kv-page-dir", global = true, env = "LOKI_KV_PAGE_DIR")]
+    kv_page_dir: Option<PathBuf>,
+    /// GPU KV page-pool cap in MiB for paged KV (requires --kv-page-dir).
+    #[arg(
+        long = "kv-pool-mib",
+        global = true,
+        env = "LOKI_KV_POOL_MIB",
+        value_parser = parse_kv_pool_mib,
+        value_name = "MIB"
+    )]
+    kv_pool_mib: Option<u64>,
+    /// KV page target size in KiB for paged KV (default 64, min 4; requires --kv-page-dir).
+    #[arg(
+        long = "kv-page-kib",
+        global = true,
+        env = "LOKI_KV_PAGE_KIB",
+        value_parser = parse_kv_page_kib,
+        value_name = "KIB"
+    )]
+    kv_page_kib: Option<u32>,
     /// Speculative decoding for greedy requests: auto (prompt-lookup, or the draft model when --draft-model is set), off, prompt (prompt-lookup n-gram drafter), or draft (draft GGUF model, requires --draft-model).
     #[arg(
         long,
@@ -97,6 +118,32 @@ struct Cli {
 
 fn parse_gpu_layers(s: &str) -> Result<GpuLayers, String> {
     s.parse()
+}
+
+fn parse_kv_pool_mib(s: &str) -> Result<u64, String> {
+    let v: u64 = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid KV pool size '{s}' (expected a positive integer in MiB)"))?;
+    if v == 0 {
+        return Err("KV pool size must be positive (>= 1 MiB)".to_string());
+    }
+    v.checked_mul(1024 * 1024)
+        .ok_or_else(|| format!("KV pool size {v} MiB is too large"))?;
+    Ok(v)
+}
+
+fn parse_kv_page_kib(s: &str) -> Result<u32, String> {
+    let v: u32 = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid KV page size '{s}' (expected an integer in KiB)"))?;
+    if !(4..=16384).contains(&v) {
+        return Err(format!(
+            "KV page size must be between 4 and 16384 KiB, got {v}"
+        ));
+    }
+    Ok(v)
 }
 
 fn parse_vram_budget_mib(s: &str) -> Result<u64, String> {
@@ -137,6 +184,9 @@ struct RuntimeFlags {
     gpu_layers: GpuLayers,
     kv_type: KvCacheType,
     vram_budget_mib: Option<u64>,
+    kv_page_dir: Option<PathBuf>,
+    kv_pool_mib: Option<u64>,
+    kv_page_kib: Option<u32>,
     spec: SpecArgs,
 }
 
@@ -668,6 +718,9 @@ fn load_model(path: &Path, ctx: Option<usize>, rt: RuntimeFlags, announce: bool)
             draft_model: rt.spec.draft_model.clone(),
             draft_max: rt.spec.draft_max,
             prompt_cache_dir: None,
+            kv_page_dir: rt.kv_page_dir.clone(),
+            kv_pool_mib: rt.kv_pool_mib,
+            kv_page_kib: rt.kv_page_kib,
         },
     )
     .with_context(|| format!("failed to load {}", path.display()))?;
@@ -851,6 +904,9 @@ async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Resu
         draft_max: rt.spec.draft_max,
         prompt_cache_dir: args.prompt_cache_dir,
         slot_save_path: args.slot_save_path,
+        kv_page_dir: rt.kv_page_dir,
+        kv_pool_mib: rt.kv_pool_mib,
+        kv_page_kib: rt.kv_page_kib,
     };
     serve::serve(config).await
 }
@@ -976,6 +1032,9 @@ fn cmd_info(args: InfoArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let cpu_rt = RuntimeFlags {
         device: Device::Cpu,
         gpu_layers: GpuLayers::Fixed(0),
+        kv_page_dir: None,
+        kv_pool_mib: None,
+        kv_page_kib: None,
         spec: SpecArgs::off(),
         ..rt
     };
@@ -996,6 +1055,9 @@ fn cmd_tokenize(args: TokenizeArgs, models_dir: &Path, rt: RuntimeFlags) -> Resu
     let cpu_rt = RuntimeFlags {
         device: Device::Cpu,
         gpu_layers: GpuLayers::Fixed(0),
+        kv_page_dir: None,
+        kv_pool_mib: None,
+        kv_page_kib: None,
         spec: SpecArgs::off(),
         ..rt
     };
@@ -1350,6 +1412,9 @@ async fn main() -> Result<()> {
         gpu_layers: cli.gpu_layers,
         kv_type: cli.kv_type.into(),
         vram_budget_mib: cli.vram_budget_mib,
+        kv_page_dir: cli.kv_page_dir,
+        kv_pool_mib: cli.kv_pool_mib,
+        kv_page_kib: cli.kv_page_kib,
         spec: SpecArgs::off(),
     };
     // Speculative flags are only validated/resolved for commands that load a
@@ -1665,5 +1730,92 @@ mod tests {
         assert!(Cli::try_parse_from(["loki", "--vram-budget-mib", "lots", "run", "m"]).is_err());
         assert!(Cli::try_parse_from(["loki", "--gpu-layers", "bogus", "run", "m"]).is_err());
         assert!(Cli::try_parse_from(["loki", "--kv-type", "int4", "run", "m"]).is_err());
+    }
+
+    #[test]
+    fn paged_kv_flags_parse_and_validate() {
+        let cli = Cli::try_parse_from([
+            "loki",
+            "--kv-page-dir",
+            "D:/kv-pages",
+            "--kv-pool-mib",
+            "64",
+            "--kv-page-kib",
+            "128",
+            "run",
+            "model",
+            "--prompt",
+            "hi",
+        ])
+        .unwrap();
+        assert_eq!(cli.kv_page_dir.as_deref(), Some(Path::new("D:/kv-pages")));
+        assert_eq!(cli.kv_pool_mib, Some(64));
+        assert_eq!(cli.kv_page_kib, Some(128));
+
+        // Global flags must also work after the serve subcommand.
+        let cli = Cli::try_parse_from([
+            "loki",
+            "serve",
+            "model",
+            "--kv-page-dir",
+            "pages",
+            "--kv-pool-mib",
+            "16",
+            "--kv-page-kib",
+            "4",
+        ])
+        .unwrap();
+        assert_eq!(cli.kv_page_dir.as_deref(), Some(Path::new("pages")));
+        assert_eq!(cli.kv_pool_mib, Some(16));
+        assert_eq!(cli.kv_page_kib, Some(4));
+        assert!(matches!(cli.command, Commands::Serve(_)));
+
+        let cli = Cli::try_parse_from(["loki", "run", "m", "--prompt", "x"]).unwrap();
+        assert_eq!(cli.kv_page_dir, None);
+        assert_eq!(cli.kv_pool_mib, None);
+        assert_eq!(cli.kv_page_kib, None);
+
+        assert!(Cli::try_parse_from([
+            "loki",
+            "--kv-page-dir",
+            "d",
+            "--kv-page-kib",
+            "3",
+            "run",
+            "m"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "loki",
+            "--kv-page-dir",
+            "d",
+            "--kv-page-kib",
+            "16385",
+            "run",
+            "m"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "loki",
+            "--kv-page-dir",
+            "d",
+            "--kv-pool-mib",
+            "0",
+            "run",
+            "m"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "loki",
+            "--kv-page-dir",
+            "d",
+            "--kv-pool-mib",
+            "abc",
+            "run",
+            "m"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from(["loki", "--kv-page-kib", "64", "run", "m"]).is_ok());
+        assert!(Cli::try_parse_from(["loki", "--kv-pool-mib", "8", "run", "m"]).is_ok());
     }
 }

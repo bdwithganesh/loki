@@ -22,8 +22,12 @@ use wgpu::util::DeviceExt;
 
 use crate::config::{GpuWeightFormat, KvCacheType, ModelConfig};
 use crate::forward::build_rope_freqs;
+use crate::kv_page::{KvPagingRequest, KvPagingStats};
 use crate::weights::{layer_flags, load_optional_vector, load_vector, validate_model};
 use crate::EngineError;
+
+#[path = "gpu_paged.rs"]
+mod paged;
 
 const WG: usize = 256;
 const NO_BIAS: u32 = u32::MAX;
@@ -402,6 +406,7 @@ enum StepKind {
 struct Step {
     kind: StepKind,
     bg: wgpu::BindGroup,
+    paged_kv: bool,
 }
 
 struct Pipelines {
@@ -446,6 +451,7 @@ struct BatchOp {
     kind: BatchStepKind,
     bg: usize,
     param_off: u32,
+    paged_kv: bool,
 }
 
 /// Per-slot batched-prefill scratch buffers, uniform pool and bind groups.
@@ -485,6 +491,7 @@ enum BatchBgKey {
     Copy,
     Weight(usize),
     GateUp(usize, usize),
+    PagedKv,
 }
 
 struct BatchPlanItem {
@@ -1065,6 +1072,8 @@ pub(crate) struct GpuShared {
     md: Option<MdResources>,
     /// Decode-step coalescing coordinator (present iff `md` is present).
     coord: Option<CoordCore<Vec<f32>>>,
+    /// Paged / streamed KV state (present iff KV paging is enabled).
+    paged: Option<paged::PagedKv>,
 }
 
 /// Per-sequence GPU state: KV cache, activation scratch, uniform state and bind groups.
@@ -1098,6 +1107,8 @@ struct Builder<'a> {
     state: &'a wgpu::Buffer,
     kv: &'a wgpu::Buffer,
     dummy: &'a wgpu::Buffer,
+    /// Page-table buffer bound at binding 6 for paged KV steps (None otherwise).
+    page_table: Option<&'a wgpu::Buffer>,
     params: Vec<wgpu::Buffer>,
 }
 
@@ -1170,7 +1181,70 @@ impl Builder<'_> {
             ],
         });
         self.params.push(pbuf);
-        Step { kind, bg }
+        Step {
+            kind,
+            bg,
+            paged_kv: false,
+        }
+    }
+
+    /// Push one paged KV decode step (same op layout as `push`, but binding 6
+    /// carries the page table for paged store/attention shaders).
+    fn push_paged_kv<T: Pod>(&mut self, kind: StepKind, params: T) -> Step {
+        let table = self
+            .page_table
+            .expect("paged KV step requires a page-table binding");
+        let pbuf = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("loki-gpu-params"),
+                contents: bytemuck::bytes_of(&params),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("loki-gpu-paged-kv-op"),
+            layout: self.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.act.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.aux.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: pbuf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: self.state.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.dummy.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: self.kv.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: table.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: self.dummy.as_entire_binding(),
+                },
+            ],
+        });
+        self.params.push(pbuf);
+        Step {
+            kind,
+            bg,
+            paged_kv: true,
+        }
     }
 }
 
@@ -1444,6 +1518,7 @@ impl GpuShared {
         &self,
         kv: &wgpu::Buffer,
         decode_act: &wgpu::Buffer,
+        slot: usize,
     ) -> Result<BatchRunner, String> {
         let device = &self.device;
         let cfg = &self.cfg;
@@ -1687,88 +1762,100 @@ impl GpuShared {
                     _p1: 0,
                 },
             ));
-            let k_base = self.k_data_base(idx);
-            let v_base = self.v_data_base(idx);
-            let attn_scale = 1.0 / (cfg.key_len as f32).sqrt();
-            if self.kv_type == KvCacheType::Int8 {
+            if let Some(paged) = self.paged.as_ref() {
+                let table_base = paged.table_base(slot as u32, idx as u32);
+                let kv_layout = &paged.layout;
+                let attn_scale = 1.0 / (cfg.key_len as f32).sqrt();
+                let kv_gx = if self.kv_type == KvCacheType::Int8 {
+                    (2 * n_head_kv) as u32
+                } else {
+                    div_ceil(
+                        kv_layout.k_words_tok.max(kv_layout.v_words_tok) as usize,
+                        WG,
+                    )
+                };
                 items.push(push_batch_item(
                     &mut arena,
                     stride,
-                    BatchBgKey::Dummy,
-                    BatchStepKind::Kv {
-                        gx: (2 * n_head_kv) as u32,
-                    },
-                    KvI8Params {
+                    BatchBgKey::PagedKv,
+                    BatchStepKind::Kv { gx: kv_gx },
+                    paged::PagedKvStoreParams {
                         k_in: layout.k,
                         v_in: layout.v,
-                        k_base,
-                        v_base,
-                        k_scale_base: self.k_scale_base(idx),
-                        v_scale_base: self.v_scale_base(idx),
-                        k_words: (kv_dim / 4) as u32,
-                        v_words: (v_dim / 4) as u32,
+                        k_words_tok: kv_layout.k_words_tok,
+                        v_words_tok: kv_layout.v_words_tok,
                         n_head_kv: n_head_kv as u32,
                         key_dim: cfg.key_len as u32,
                         value_dim: cfg.value_len as u32,
-                        capacity: self.capacity as u32,
-                        _p0: 0,
-                        _p1: 0,
-                        _p2: 0,
-                        _p3: 0,
+                        table_base,
+                        page_words: kv_layout.page_words,
+                        page_shift: kv_layout.page_shift,
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
+                        _pad3: 0,
+                        _pad4: 0,
+                        _pad5: 0,
                     },
                 ));
-            } else {
-                items.push(push_batch_item(
-                    &mut arena,
-                    stride,
-                    BatchBgKey::Dummy,
-                    BatchStepKind::Kv {
-                        gx: div_ceil(kv_dim.max(v_dim) / 2, WG),
-                    },
-                    KvParams {
-                        k_in: layout.k,
-                        v_in: layout.v,
-                        k_base,
-                        v_base,
-                        k_dim: kv_dim as u32 / 2,
-                        v_dim: v_dim as u32 / 2,
-                        _p0: 0,
-                        _p1: 0,
-                    },
-                ));
-            }
-            let (k_stride_words, v_stride_words) = if self.kv_type == KvCacheType::Int8 {
-                ((kv_dim / 4) as u32, (v_dim / 4) as u32)
-            } else {
-                ((kv_dim / 2) as u32, (v_dim / 2) as u32)
-            };
-            for t in 0..BATCH_MAX {
-                if self.kv_type == KvCacheType::Int8 {
+                for t in 0..BATCH_MAX {
                     items.push(push_batch_item(
                         &mut arena,
                         stride,
-                        BatchBgKey::Dummy,
+                        BatchBgKey::PagedKv,
                         BatchStepKind::Attn {
                             gx: n_head as u32,
                             token: t,
                         },
-                        AttnBatchI8Params {
+                        paged::PagedAttnParams {
                             q_off: layout.q + (t * q_dim) as u32,
                             scores_off: layout.scores,
                             out_off: layout.attn + (t * o_dim) as u32,
                             key_dim: cfg.key_len as u32,
                             value_dim: cfg.value_len as u32,
                             group_size: cfg.gqa_group() as u32,
-                            k_base,
-                            k_dim: k_stride_words,
-                            v_base,
-                            v_dim: v_stride_words,
                             score_stride: self.capacity as u32,
                             scale: attn_scale,
                             token: t as u32,
+                            table_base,
+                            k_words_tok: kv_layout.k_words_tok,
+                            v_words_tok: kv_layout.v_words_tok,
+                            n_head_kv: n_head_kv as u32,
+                            page_words: kv_layout.page_words,
+                            page_shift: kv_layout.page_shift,
+                            _pad: 0,
+                        },
+                    ));
+                }
+            } else {
+                let k_base = self.k_data_base(idx);
+                let v_base = self.v_data_base(idx);
+                let attn_scale = 1.0 / (cfg.key_len as f32).sqrt();
+                if self.kv_type == KvCacheType::Int8 {
+                    items.push(push_batch_item(
+                        &mut arena,
+                        stride,
+                        BatchBgKey::Dummy,
+                        BatchStepKind::Kv {
+                            gx: (2 * n_head_kv) as u32,
+                        },
+                        KvI8Params {
+                            k_in: layout.k,
+                            v_in: layout.v,
+                            k_base,
+                            v_base,
                             k_scale_base: self.k_scale_base(idx),
                             v_scale_base: self.v_scale_base(idx),
+                            k_words: (kv_dim / 4) as u32,
+                            v_words: (v_dim / 4) as u32,
+                            n_head_kv: n_head_kv as u32,
+                            key_dim: cfg.key_len as u32,
+                            value_dim: cfg.value_len as u32,
+                            capacity: self.capacity as u32,
                             _p0: 0,
+                            _p1: 0,
+                            _p2: 0,
+                            _p3: 0,
                         },
                     ));
                 } else {
@@ -1776,29 +1863,84 @@ impl GpuShared {
                         &mut arena,
                         stride,
                         BatchBgKey::Dummy,
-                        BatchStepKind::Attn {
-                            gx: n_head as u32,
-                            token: t,
+                        BatchStepKind::Kv {
+                            gx: div_ceil(kv_dim.max(v_dim) / 2, WG),
                         },
-                        AttnBatchParams {
-                            q_off: layout.q + (t * q_dim) as u32,
-                            scores_off: layout.scores,
-                            out_off: layout.attn + (t * o_dim) as u32,
-                            key_dim: cfg.key_len as u32,
-                            value_dim: cfg.value_len as u32,
-                            group_size: cfg.gqa_group() as u32,
+                        KvParams {
+                            k_in: layout.k,
+                            v_in: layout.v,
                             k_base,
-                            k_dim: k_stride_words,
                             v_base,
-                            v_dim: v_stride_words,
-                            score_stride: self.capacity as u32,
-                            scale: attn_scale,
-                            token: t as u32,
+                            k_dim: kv_dim as u32 / 2,
+                            v_dim: v_dim as u32 / 2,
                             _p0: 0,
                             _p1: 0,
-                            _p2: 0,
                         },
                     ));
+                }
+                let (k_stride_words, v_stride_words) = if self.kv_type == KvCacheType::Int8 {
+                    ((kv_dim / 4) as u32, (v_dim / 4) as u32)
+                } else {
+                    ((kv_dim / 2) as u32, (v_dim / 2) as u32)
+                };
+                for t in 0..BATCH_MAX {
+                    if self.kv_type == KvCacheType::Int8 {
+                        items.push(push_batch_item(
+                            &mut arena,
+                            stride,
+                            BatchBgKey::Dummy,
+                            BatchStepKind::Attn {
+                                gx: n_head as u32,
+                                token: t,
+                            },
+                            AttnBatchI8Params {
+                                q_off: layout.q + (t * q_dim) as u32,
+                                scores_off: layout.scores,
+                                out_off: layout.attn + (t * o_dim) as u32,
+                                key_dim: cfg.key_len as u32,
+                                value_dim: cfg.value_len as u32,
+                                group_size: cfg.gqa_group() as u32,
+                                k_base,
+                                k_dim: k_stride_words,
+                                v_base,
+                                v_dim: v_stride_words,
+                                score_stride: self.capacity as u32,
+                                scale: attn_scale,
+                                token: t as u32,
+                                k_scale_base: self.k_scale_base(idx),
+                                v_scale_base: self.v_scale_base(idx),
+                                _p0: 0,
+                            },
+                        ));
+                    } else {
+                        items.push(push_batch_item(
+                            &mut arena,
+                            stride,
+                            BatchBgKey::Dummy,
+                            BatchStepKind::Attn {
+                                gx: n_head as u32,
+                                token: t,
+                            },
+                            AttnBatchParams {
+                                q_off: layout.q + (t * q_dim) as u32,
+                                scores_off: layout.scores,
+                                out_off: layout.attn + (t * o_dim) as u32,
+                                key_dim: cfg.key_len as u32,
+                                value_dim: cfg.value_len as u32,
+                                group_size: cfg.gqa_group() as u32,
+                                k_base,
+                                k_dim: k_stride_words,
+                                v_base,
+                                v_dim: v_stride_words,
+                                score_stride: self.capacity as u32,
+                                scale: attn_scale,
+                                token: t as u32,
+                                _p0: 0,
+                                _p1: 0,
+                                _p2: 0,
+                            },
+                        ));
+                    }
                 }
             }
             batch_matvec!(
@@ -1925,6 +2067,25 @@ impl GpuShared {
                     BatchBgKey::Copy => (decode_act, &batch_act, &self.dummy_weight),
                     BatchBgKey::Weight(i) => (&batch_act, &self.weights[i], &self.dummy_weight),
                     BatchBgKey::GateUp(i, j) => (&batch_act, &self.weights[i], &self.weights[j]),
+                    BatchBgKey::PagedKv => (
+                        &batch_act,
+                        &self.dummy_weight,
+                        &self
+                            .paged
+                            .as_ref()
+                            .expect("paged KV batch bind group without paged state")
+                            .table,
+                    ),
+                };
+                let kv_buf: &wgpu::Buffer = match key {
+                    BatchBgKey::PagedKv => {
+                        &self
+                            .paged
+                            .as_ref()
+                            .expect("paged KV batch bind group without paged state")
+                            .pages
+                    }
+                    _ => kv,
                 };
                 device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("loki-batch-op"),
@@ -1956,7 +2117,7 @@ impl GpuShared {
                         },
                         wgpu::BindGroupEntry {
                             binding: 5,
-                            resource: kv.as_entire_binding(),
+                            resource: kv_buf.as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 6,
@@ -1983,6 +2144,7 @@ impl GpuShared {
                         kind: item.kind,
                         bg,
                         param_off: item.param_off,
+                        paged_kv: item.key == BatchBgKey::PagedKv,
                     });
                 }
                 out
@@ -2024,6 +2186,7 @@ impl GpuShared {
 impl GpuShared {
     /// Create the shared GPU context, upload all weights once, and compile pipelines.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         gguf: &GgufFile,
         cfg: ModelConfig,
@@ -2032,6 +2195,8 @@ impl GpuShared {
         gpu_layers: usize,
         kv_type: KvCacheType,
         slots: usize,
+        paging: Option<&KvPagingRequest>,
+        fingerprint: u64,
     ) -> Result<Self, String> {
         let weight_f16 = weight_format == GpuWeightFormat::F16;
         let weight_q8 = weight_format == GpuWeightFormat::Q8_0;
@@ -2669,6 +2834,22 @@ impl GpuShared {
                 max_buffer / (1024 * 1024)
             ));
         }
+        let paged = match paging {
+            Some(req) => Some(paged::PagedKv::new(
+                &device,
+                &queue,
+                &layout,
+                &batch_layout,
+                &cfg,
+                kv_type,
+                capacity,
+                num_layers as u32,
+                slots.max(1) as u32,
+                fingerprint,
+                req,
+            )?),
+            None => None,
+        };
         let mut shared = Self {
             device,
             queue,
@@ -2715,9 +2896,15 @@ impl GpuShared {
             slot_count: slots.max(1),
             md: None,
             coord: None,
+            paged,
         };
         shared.try_enable_md();
         Ok(shared)
+    }
+
+    /// Snapshot of paged KV statistics, if paging is enabled for this context.
+    pub(crate) fn paged_stats(&self) -> Option<KvPagingStats> {
+        self.paged.as_ref().map(|p| p.stats())
     }
 
     /// Enable multi-slot batched decode when this is a full-GPU context with
@@ -2725,7 +2912,11 @@ impl GpuShared {
     /// failure (or an oversized pool) simply leaves the engine on the legacy
     /// per-runner KV path.
     fn try_enable_md(&mut self) {
-        if self.first_layer != 0 || self.slot_count <= 1 || self.md.is_some() {
+        if self.paged.is_some()
+            || self.first_layer != 0
+            || self.slot_count <= 1
+            || self.md.is_some()
+        {
             return;
         }
         let Some(total_words) = self.kv_words.checked_mul(self.slot_count) else {
@@ -3506,6 +3697,7 @@ impl GpuShared {
                 BatchBgKey::Weight(i) => (&self.weights[i], &self.dummy_weight),
                 BatchBgKey::GateUp(i, j) => (&self.weights[i], &self.weights[j]),
                 BatchBgKey::Copy => (&self.dummy_weight, &self.dummy_weight),
+                BatchBgKey::PagedKv => (&self.dummy_weight, &self.dummy_weight),
             };
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("loki-md-op"),
@@ -3910,10 +4102,13 @@ impl GpuShared {
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        // Full-GPU runners with multi-slot batching share the KV pool in
-        // `GpuShared::md`; hybrid / legacy runners keep a per-runner buffer.
-        // COPY_SRC keeps both variants readable for slot snapshot export.
-        let (kv_own, kv_slot_off) = if self.md.is_some() {
+        // Paged runners use the shared page-pool buffer; full-GPU runners with
+        // multi-slot batching share the MD KV pool; hybrid / legacy runners
+        // keep a per-runner buffer. COPY_SRC keeps legacy pools readable for
+        // slot snapshot export.
+        let (kv_own, kv_slot_off) = if self.paged.is_some() {
+            (None, 0u32)
+        } else if self.md.is_some() {
             let off = (slot as u32)
                 .checked_mul(self.kv_words as u32)
                 .ok_or_else(|| "slot KV offset overflow".to_string())?;
@@ -3929,9 +4124,13 @@ impl GpuShared {
             });
             (Some(kv), 0u32)
         };
-        let kv_ref: &wgpu::Buffer = match &kv_own {
-            Some(buf) => buf,
-            None => &self.md.as_ref().unwrap().kv,
+        let kv_ref: &wgpu::Buffer = if let Some(paged) = self.paged.as_ref() {
+            &paged.pages
+        } else {
+            match &kv_own {
+                Some(buf) => buf,
+                None => &self.md.as_ref().unwrap().kv,
+            }
         };
         let state_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("loki-state"),
@@ -3954,6 +4153,7 @@ impl GpuShared {
             state: &state_buf,
             kv: kv_ref,
             dummy: dummy_weight,
+            page_table: self.paged.as_ref().map(|p| &p.table),
             params: Vec::new(),
         };
         let embed_step = if first_layer == 0 {
@@ -4115,15 +4315,14 @@ impl GpuShared {
                     }
                 }
             }
-            let k_base = self.k_data_base(idx) + kv_slot_off;
-            let v_base = self.v_data_base(idx) + kv_slot_off;
-            // Fused RoPE + KV-cache store: one workgroup per head.
-            if int8_kv {
-                steps.push(builder.push(
+            if let Some(paged) = self.paged.as_ref() {
+                let table_base = paged.table_base(slot as u32, idx as u32);
+                let kv_layout = &paged.layout;
+                steps.push(builder.push_paged_kv(
                     StepKind::RopeKv {
                         gx: (n_head + n_head_kv) as u32,
                     },
-                    RopeKvI8Params {
+                    paged::PagedStoreParams {
                         q_off: act_layout.q,
                         k_off: act_layout.k,
                         n_head: n_head as u32,
@@ -4134,90 +4333,140 @@ impl GpuShared {
                         freq_off: rope_freq_off,
                         attn_factor: rope_attn_factor,
                         v_in: act_layout.v,
-                        k_base,
-                        v_base,
-                        k_scale_base: self.k_scale_base(idx) + kv_slot_off,
-                        v_scale_base: self.v_scale_base(idx) + kv_slot_off,
-                        k_words: kv_dim_u / 4,
-                        v_words: v_dim_u / 4,
-                        capacity: capacity as u32,
-                        _p0: 0,
-                        _p1: 0,
-                        _p2: 0,
+                        table_base,
+                        k_words_tok: kv_layout.k_words_tok,
+                        v_words_tok: kv_layout.v_words_tok,
+                        page_words: kv_layout.page_words,
+                        page_shift: kv_layout.page_shift,
+                        _pad: 0,
                     },
-                    dummy_weight,
                 ));
-                // Fused int8 attention: scores + softmax + weighted V per head.
-                steps.push(builder.push(
+                steps.push(builder.push_paged_kv(
                     StepKind::Attn { gx: n_head as u32 },
-                    AttnI8Params {
+                    paged::PagedAttnParams {
                         q_off: act_layout.q,
                         scores_off: act_layout.scores,
                         out_off: act_layout.attn,
                         key_dim: cfg.key_len as u32,
                         value_dim: cfg.value_len as u32,
                         group_size: cfg.gqa_group() as u32,
-                        k_base,
-                        k_dim: kv_dim_u / 4,
-                        v_base,
-                        v_dim: v_dim_u / 4,
                         score_stride: scores_stride,
                         scale: attn_scale,
-                        k_scale_base: self.k_scale_base(idx) + kv_slot_off,
-                        v_scale_base: self.v_scale_base(idx) + kv_slot_off,
-                        _p0: 0,
-                        _p1: 0,
+                        token: 0,
+                        table_base,
+                        k_words_tok: kv_layout.k_words_tok,
+                        v_words_tok: kv_layout.v_words_tok,
+                        n_head_kv: n_head_kv as u32,
+                        page_words: kv_layout.page_words,
+                        page_shift: kv_layout.page_shift,
+                        _pad: 0,
                     },
-                    dummy_weight,
                 ));
             } else {
-                steps.push(builder.push(
-                    StepKind::RopeKv {
-                        gx: (n_head + n_head_kv) as u32,
-                    },
-                    RopeKvParams {
-                        q_off: act_layout.q,
-                        k_off: act_layout.k,
-                        n_head: n_head as u32,
-                        n_head_kv: n_head_kv as u32,
-                        head_dim: cfg.key_len as u32,
-                        value_len: cfg.value_len as u32,
-                        rope_dim: cfg.rope_dim as u32,
-                        freq_off: rope_freq_off,
-                        attn_factor: rope_attn_factor,
-                        v_in: act_layout.v,
-                        k_base,
-                        v_base,
-                        k_pairs: kv_dim_u / 2,
-                        v_pairs: v_dim_u / 2,
-                        _p0: 0,
-                        _p1: 0,
-                    },
-                    dummy_weight,
-                ));
-                // Fused attention: scores + softmax + weighted V in one dispatch per head.
-                steps.push(builder.push(
-                    StepKind::Attn { gx: n_head as u32 },
-                    AttnParams {
-                        q_off: act_layout.q,
-                        scores_off: act_layout.scores,
-                        out_off: act_layout.attn,
-                        key_dim: cfg.key_len as u32,
-                        value_dim: cfg.value_len as u32,
-                        group_size: cfg.gqa_group() as u32,
-                        k_base,
-                        k_dim: kv_dim_u / 2,
-                        v_base,
-                        v_dim: v_dim_u / 2,
-                        score_stride: scores_stride,
-                        scale: attn_scale,
-                        _p0: 0,
-                        _p1: 0,
-                        _p2: 0,
-                        _p3: 0,
-                    },
-                    dummy_weight,
-                ));
+                let k_base = self.k_data_base(idx) + kv_slot_off;
+                let v_base = self.v_data_base(idx) + kv_slot_off;
+                // Fused RoPE + KV-cache store: one workgroup per head.
+                if int8_kv {
+                    steps.push(builder.push(
+                        StepKind::RopeKv {
+                            gx: (n_head + n_head_kv) as u32,
+                        },
+                        RopeKvI8Params {
+                            q_off: act_layout.q,
+                            k_off: act_layout.k,
+                            n_head: n_head as u32,
+                            n_head_kv: n_head_kv as u32,
+                            head_dim: cfg.key_len as u32,
+                            value_len: cfg.value_len as u32,
+                            rope_dim: cfg.rope_dim as u32,
+                            freq_off: rope_freq_off,
+                            attn_factor: rope_attn_factor,
+                            v_in: act_layout.v,
+                            k_base,
+                            v_base,
+                            k_scale_base: self.k_scale_base(idx) + kv_slot_off,
+                            v_scale_base: self.v_scale_base(idx) + kv_slot_off,
+                            k_words: kv_dim_u / 4,
+                            v_words: v_dim_u / 4,
+                            capacity: capacity as u32,
+                            _p0: 0,
+                            _p1: 0,
+                            _p2: 0,
+                        },
+                        dummy_weight,
+                    ));
+                    // Fused int8 attention: scores + softmax + weighted V per head.
+                    steps.push(builder.push(
+                        StepKind::Attn { gx: n_head as u32 },
+                        AttnI8Params {
+                            q_off: act_layout.q,
+                            scores_off: act_layout.scores,
+                            out_off: act_layout.attn,
+                            key_dim: cfg.key_len as u32,
+                            value_dim: cfg.value_len as u32,
+                            group_size: cfg.gqa_group() as u32,
+                            k_base,
+                            k_dim: kv_dim_u / 4,
+                            v_base,
+                            v_dim: v_dim_u / 4,
+                            score_stride: scores_stride,
+                            scale: attn_scale,
+                            k_scale_base: self.k_scale_base(idx) + kv_slot_off,
+                            v_scale_base: self.v_scale_base(idx) + kv_slot_off,
+                            _p0: 0,
+                            _p1: 0,
+                        },
+                        dummy_weight,
+                    ));
+                } else {
+                    steps.push(builder.push(
+                        StepKind::RopeKv {
+                            gx: (n_head + n_head_kv) as u32,
+                        },
+                        RopeKvParams {
+                            q_off: act_layout.q,
+                            k_off: act_layout.k,
+                            n_head: n_head as u32,
+                            n_head_kv: n_head_kv as u32,
+                            head_dim: cfg.key_len as u32,
+                            value_len: cfg.value_len as u32,
+                            rope_dim: cfg.rope_dim as u32,
+                            freq_off: rope_freq_off,
+                            attn_factor: rope_attn_factor,
+                            v_in: act_layout.v,
+                            k_base,
+                            v_base,
+                            k_pairs: kv_dim_u / 2,
+                            v_pairs: v_dim_u / 2,
+                            _p0: 0,
+                            _p1: 0,
+                        },
+                        dummy_weight,
+                    ));
+                    // Fused attention: scores + softmax + weighted V in one dispatch per head.
+                    steps.push(builder.push(
+                        StepKind::Attn { gx: n_head as u32 },
+                        AttnParams {
+                            q_off: act_layout.q,
+                            scores_off: act_layout.scores,
+                            out_off: act_layout.attn,
+                            key_dim: cfg.key_len as u32,
+                            value_dim: cfg.value_len as u32,
+                            group_size: cfg.gqa_group() as u32,
+                            k_base,
+                            k_dim: kv_dim_u / 2,
+                            v_base,
+                            v_dim: v_dim_u / 2,
+                            score_stride: scores_stride,
+                            scale: attn_scale,
+                            _p0: 0,
+                            _p1: 0,
+                            _p2: 0,
+                            _p3: 0,
+                        },
+                        dummy_weight,
+                    ));
+                }
             }
             // Output projection.
             steps.push(matvec!(
@@ -4315,7 +4564,7 @@ impl GpuShared {
         ));
         let params_keepalive = builder.params;
         let batch = if first_layer == 0 {
-            Some(self.create_batch_runner(kv_ref, &act)?)
+            Some(self.create_batch_runner(kv_ref, &act, slot)?)
         } else {
             None
         };
@@ -4397,6 +4646,11 @@ impl GpuRunner {
     /// int8 KV. K/V row bytes match the packed GPU layout on little-endian
     /// devices and the CPU f16/int8 storage order.
     pub(crate) fn snapshot_kv_prefix(&mut self, rows: usize) -> Result<Vec<u8>, EngineError> {
+        if let Some(paged) = self.shared.paged.as_ref() {
+            let slot = self.slot as u32;
+            let mut lock = paged.lock();
+            return lock.snapshot_rows(&self.shared.device, &self.shared.queue, slot, rows);
+        }
         let shared = &self.shared;
         let cfg = &shared.cfg;
         let capacity = shared.capacity;
@@ -4525,6 +4779,13 @@ impl GpuRunner {
         rows: usize,
         payload: &[u8],
     ) -> Result<(), EngineError> {
+        if let Some(paged) = self.shared.paged.as_ref() {
+            let slot = self.slot as u32;
+            let mut lock = paged.lock();
+            lock.restore_rows(slot, rows, payload)?;
+            self.pos = rows;
+            return Ok(());
+        }
         let shared = &self.shared;
         let cfg = &shared.cfg;
         let capacity = shared.capacity;
@@ -4610,17 +4871,40 @@ impl GpuRunner {
         Ok(())
     }
 
-    fn encode_step(encoder: &mut wgpu::CommandEncoder, pipelines: &Pipelines, step: &Step) {
+    fn encode_step(encoder: &mut wgpu::CommandEncoder, shared: &GpuShared, step: &Step) {
+        let paged = shared.paged.as_ref();
         let (pipeline, gx, gy) = match step.kind {
-            StepKind::Matvec { gx, gy } => (&pipelines.matvec, gx, gy),
-            StepKind::Qkv { gx, gy } => (&pipelines.qkv, gx, gy),
-            StepKind::RmsNorm { gx } => (&pipelines.rmsnorm, gx, 1),
-            StepKind::QkNorm { gx } => (&pipelines.qk_norm, gx, 1),
-            StepKind::Embed { gx } => (&pipelines.embed, gx, 1),
-            StepKind::RopeKv { gx } => (&pipelines.rope_kv, gx, 1),
-            StepKind::Attn { gx } => (&pipelines.attn, gx, 1),
-            StepKind::GateUp { gx, gy } => (&pipelines.gate_up, gx, gy),
-            StepKind::ResNorm { gx } => (&pipelines.residual_rmsnorm, gx, 1),
+            StepKind::Matvec { gx, gy } => (&shared.pipelines.matvec, gx, gy),
+            StepKind::Qkv { gx, gy } => (&shared.pipelines.qkv, gx, gy),
+            StepKind::RmsNorm { gx } => (&shared.pipelines.rmsnorm, gx, 1),
+            StepKind::QkNorm { gx } => (&shared.pipelines.qk_norm, gx, 1),
+            StepKind::Embed { gx } => (&shared.pipelines.embed, gx, 1),
+            StepKind::RopeKv { gx } => (
+                if step.paged_kv {
+                    &paged
+                        .expect("paged KV step without paged state")
+                        .pipelines
+                        .rope_kv
+                } else {
+                    &shared.pipelines.rope_kv
+                },
+                gx,
+                1,
+            ),
+            StepKind::Attn { gx } => (
+                if step.paged_kv {
+                    &paged
+                        .expect("paged KV step without paged state")
+                        .pipelines
+                        .attn
+                } else {
+                    &shared.pipelines.attn
+                },
+                gx,
+                1,
+            ),
+            StepKind::GateUp { gx, gy } => (&shared.pipelines.gate_up, gx, gy),
+            StepKind::ResNorm { gx } => (&shared.pipelines.residual_rmsnorm, gx, 1),
         };
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: None,
@@ -4725,6 +5009,9 @@ impl GpuRunner {
         tokens: &[u32],
         start_pos: usize,
     ) -> Result<Vec<f32>, EngineError> {
+        if self.shared.paged.is_some() {
+            return self.verify_tokens_paged(tokens, start_pos);
+        }
         let shared = Arc::clone(&self.shared);
         let cfg = &shared.cfg;
         if start_pos != self.pos {
@@ -4788,18 +5075,18 @@ impl GpuRunner {
                         label: Some("loki-verify-batch"),
                     });
             if let Some(op) = &batch.ops_embed {
-                Self::encode_batch_op(&mut encoder, &shared.batch_pipelines, op, batch, b);
+                Self::encode_batch_op(&mut encoder, &shared, op, batch, b);
             }
             for op in &batch.ops_pre {
-                Self::encode_batch_op(&mut encoder, &shared.batch_pipelines, op, batch, b);
+                Self::encode_batch_op(&mut encoder, &shared, op, batch, b);
             }
             for layer in &batch.layer_ops {
                 for op in layer {
-                    Self::encode_batch_op(&mut encoder, &shared.batch_pipelines, op, batch, b);
+                    Self::encode_batch_op(&mut encoder, &shared, op, batch, b);
                 }
             }
             for op in &batch.ops_head {
-                Self::encode_batch_op(&mut encoder, &shared.batch_pipelines, op, batch, b);
+                Self::encode_batch_op(&mut encoder, &shared, op, batch, b);
             }
             let bytes = (b * n_vocab * 4) as u64;
             encoder.copy_buffer_to_buffer(
@@ -4810,6 +5097,169 @@ impl GpuRunner {
                 bytes,
             );
             shared.queue.submit(Some(encoder.finish()));
+        }
+        let logits = self.read_logits_rows(b)?;
+        self.pos = start_pos + b;
+        Ok(logits)
+    }
+
+    fn verify_tokens_paged(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<Vec<f32>, EngineError> {
+        let shared = Arc::clone(&self.shared);
+        let cfg = &shared.cfg;
+        if start_pos != self.pos {
+            return Err(EngineError::Inference(format!(
+                "KV cache position mismatch: expected {}, got {start_pos}",
+                self.pos
+            )));
+        }
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        if tokens.len() > VERIFY_MAX {
+            return Err(EngineError::Inference(format!(
+                "GPU verification batch supports at most {VERIFY_MAX} tokens, got {}",
+                tokens.len()
+            )));
+        }
+        let b = tokens.len();
+        let end = start_pos
+            .checked_add(b)
+            .ok_or_else(|| EngineError::Inference("KV cache position overflow".to_string()))?;
+        if end > shared.capacity {
+            return Err(EngineError::ContextLengthExceeded {
+                needed: end,
+                capacity: shared.capacity,
+            });
+        }
+        let n_vocab = cfg.n_vocab;
+        for &token in tokens {
+            if token as usize >= n_vocab {
+                return Err(EngineError::InvalidToken(token));
+            }
+        }
+        let paged = shared
+            .paged
+            .as_ref()
+            .ok_or_else(|| EngineError::Inference("paged KV state missing".to_string()))?;
+        let slot = self.slot as u32;
+        let last_pos = start_pos + b - 1;
+        {
+            let batch = self.batch.as_ref().ok_or_else(|| {
+                EngineError::Inference("GPU runner has no batched prefill state".to_string())
+            })?;
+            if batch.ops_head.is_empty() {
+                return Err(EngineError::Inference(
+                    "GPU runner has no batched output head".to_string(),
+                ));
+            }
+            if batch.layer_ops.len() != paged.gpu_layers as usize {
+                return Err(EngineError::Inference(
+                    "paged KV GPU layer count does not match the batch plan".to_string(),
+                ));
+            }
+            let state = BatchState {
+                start_pos: start_pos as u32,
+                tokens: b as u32,
+                kv_off: 0,
+                _p1: 0,
+            };
+            shared
+                .queue
+                .write_buffer(&batch.state, 0, bytemuck::bytes_of(&state));
+            let mut token_ids = [0u32; BATCH_MAX];
+            token_ids[..b].copy_from_slice(tokens);
+            shared
+                .queue
+                .write_buffer(&batch.tokens_buf, 0, bytemuck::cast_slice(&token_ids));
+            let encode_head = |encoder: &mut wgpu::CommandEncoder| {
+                for op in &batch.ops_head {
+                    Self::encode_batch_op(encoder, &shared, op, batch, b);
+                }
+                let bytes = (b * n_vocab * 4) as u64;
+                encoder.copy_buffer_to_buffer(
+                    &batch.act,
+                    batch.logits_off as u64 * 4,
+                    &self.staging,
+                    0,
+                    bytes,
+                );
+            };
+            let mut lock = paged.lock();
+            let resident = lock.resident_mode_fits(paged.gpu_layers, last_pos);
+            if resident {
+                for layer in 0..paged.gpu_layers {
+                    lock.ensure_layer(&shared.device, &shared.queue, slot, layer, last_pos)?;
+                }
+                for layer in 0..paged.gpu_layers {
+                    lock.mark_dirty_range(
+                        &shared.device,
+                        &shared.queue,
+                        slot,
+                        layer,
+                        start_pos,
+                        last_pos,
+                    )?;
+                }
+                let mut encoder =
+                    shared
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("loki-paged-verify"),
+                        });
+                if let Some(op) = &batch.ops_embed {
+                    Self::encode_batch_op(&mut encoder, &shared, op, batch, b);
+                }
+                for op in &batch.ops_pre {
+                    Self::encode_batch_op(&mut encoder, &shared, op, batch, b);
+                }
+                for layer in &batch.layer_ops {
+                    for op in layer {
+                        Self::encode_batch_op(&mut encoder, &shared, op, batch, b);
+                    }
+                }
+                encode_head(&mut encoder);
+                shared.queue.submit(Some(encoder.finish()));
+            } else {
+                let layer_count = batch.layer_ops.len();
+                for (li, layer) in batch.layer_ops.iter().enumerate() {
+                    let layer_u32 = li as u32;
+                    lock.ensure_layer(&shared.device, &shared.queue, slot, layer_u32, last_pos)?;
+                    lock.mark_dirty_range(
+                        &shared.device,
+                        &shared.queue,
+                        slot,
+                        layer_u32,
+                        start_pos,
+                        last_pos,
+                    )?;
+                    let mut encoder =
+                        shared
+                            .device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("loki-paged-verify-layer"),
+                            });
+                    if li == 0 {
+                        if let Some(op) = &batch.ops_embed {
+                            Self::encode_batch_op(&mut encoder, &shared, op, batch, b);
+                        }
+                        for op in &batch.ops_pre {
+                            Self::encode_batch_op(&mut encoder, &shared, op, batch, b);
+                        }
+                    }
+                    for op in layer {
+                        Self::encode_batch_op(&mut encoder, &shared, op, batch, b);
+                    }
+                    if li + 1 == layer_count {
+                        encode_head(&mut encoder);
+                    }
+                    shared.queue.submit(Some(encoder.finish()));
+                    lock.note_streamed_submit();
+                }
+            }
         }
         let logits = self.read_logits_rows(b)?;
         self.pos = start_pos + b;
@@ -4834,16 +5284,16 @@ impl GpuRunner {
 
     fn encode_layers(&self, encoder: &mut wgpu::CommandEncoder, need_logits: bool) {
         for step in &self.pre_steps {
-            Self::encode_step(encoder, &self.shared.pipelines, step);
+            Self::encode_step(encoder, &self.shared, step);
         }
         for steps in &self.layer_steps {
             for step in steps {
-                Self::encode_step(encoder, &self.shared.pipelines, step);
+                Self::encode_step(encoder, &self.shared, step);
             }
         }
         if need_logits {
             for step in &self.out_steps {
-                Self::encode_step(encoder, &self.shared.pipelines, step);
+                Self::encode_step(encoder, &self.shared, step);
             }
             let bytes = (self.shared.cfg.n_vocab * 4) as u64;
             encoder.copy_buffer_to_buffer(
@@ -4884,6 +5334,9 @@ impl GpuRunner {
             ));
         }
         let shared = Arc::clone(&self.shared);
+        if shared.paged.is_some() {
+            return self.forward_paged(token, pos, need_logits);
+        }
         if let Some(coord) = shared.coord.as_ref() {
             if !coord.has_recent_peer(self.slot) {
                 let _guard = SoloGuard::new(coord, self.slot);
@@ -4892,6 +5345,171 @@ impl GpuRunner {
             return shared.coordinated_forward(self, token, pos, need_logits);
         }
         self.forward_solo(token, pos, need_logits)
+    }
+
+    /// Paged decode step: resident mode makes all layers' pages resident and
+    /// submits one encoder; streamed mode ensures/marks/encodes/submits one
+    /// layer at a time for contexts larger than the page pool.
+    fn forward_paged(
+        &mut self,
+        token: u32,
+        pos: usize,
+        need_logits: bool,
+    ) -> Result<(), EngineError> {
+        let n_vocab = self.shared.cfg.n_vocab;
+        if token as usize >= n_vocab {
+            return Err(EngineError::InvalidToken(token));
+        }
+        self.validate_pos(pos)?;
+        if self.embed_step.is_none() {
+            return Err(EngineError::Inference(
+                "GPU runner has no embedding step; use forward_from_hidden".to_string(),
+            ));
+        }
+        self.paged_forward_core(pos, need_logits, Some(token), None)
+    }
+
+    fn forward_from_hidden_paged(
+        &mut self,
+        hidden: &[f32],
+        pos: usize,
+        need_logits: bool,
+    ) -> Result<Option<&[f32]>, EngineError> {
+        let n_embd = self.shared.cfg.n_embd;
+        if hidden.len() != n_embd {
+            return Err(EngineError::Inference(format!(
+                "hidden state length {} does not match embedding width {n_embd}",
+                hidden.len()
+            )));
+        }
+        self.validate_pos(pos)?;
+        self.paged_forward_core(pos, need_logits, None, Some(hidden))?;
+        if need_logits {
+            Ok(Some(&self.logits_cpu))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn paged_forward_core(
+        &mut self,
+        pos: usize,
+        need_logits: bool,
+        token: Option<u32>,
+        hidden: Option<&[f32]>,
+    ) -> Result<(), EngineError> {
+        let shared = Arc::clone(&self.shared);
+        let paged = shared
+            .paged
+            .as_ref()
+            .ok_or_else(|| EngineError::Inference("paged KV state missing".to_string()))?;
+        let slot = self.slot as u32;
+        match token {
+            Some(token) => self.write_state(pos, token),
+            None => self.write_state(pos, 0),
+        }
+        if let Some(hidden) = hidden {
+            shared.queue.write_buffer(
+                &self.act,
+                shared.act_layout.x as u64 * 4,
+                bytemuck::cast_slice(hidden),
+            );
+        }
+        {
+            let mut lock = paged.lock();
+            if self.layer_steps.len() != paged.gpu_layers as usize {
+                return Err(EngineError::Inference(
+                    "paged KV GPU layer count does not match the runner".to_string(),
+                ));
+            }
+            let resident = lock.resident_mode_fits(paged.gpu_layers, pos);
+            if resident {
+                for layer in 0..paged.gpu_layers {
+                    lock.ensure_layer(&shared.device, &shared.queue, slot, layer, pos)?;
+                }
+                for layer in 0..paged.gpu_layers {
+                    lock.mark_dirty_range(&shared.device, &shared.queue, slot, layer, pos, pos)?;
+                }
+                let mut encoder =
+                    shared
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("loki-paged-forward"),
+                        });
+                if let Some(embed) = &self.embed_step {
+                    Self::encode_step(&mut encoder, &shared, embed);
+                }
+                for step in &self.pre_steps {
+                    Self::encode_step(&mut encoder, &shared, step);
+                }
+                for steps in &self.layer_steps {
+                    for step in steps {
+                        Self::encode_step(&mut encoder, &shared, step);
+                    }
+                }
+                if need_logits {
+                    for step in &self.out_steps {
+                        Self::encode_step(&mut encoder, &shared, step);
+                    }
+                    let bytes = (shared.cfg.n_vocab * 4) as u64;
+                    encoder.copy_buffer_to_buffer(
+                        &self.act,
+                        shared.act_layout.logits as u64 * 4,
+                        &self.staging,
+                        0,
+                        bytes,
+                    );
+                }
+                shared.queue.submit(Some(encoder.finish()));
+            } else {
+                let layer_count = self.layer_steps.len();
+                for (li, steps) in self.layer_steps.iter().enumerate() {
+                    let layer = li as u32;
+                    lock.ensure_layer(&shared.device, &shared.queue, slot, layer, pos)?;
+                    lock.mark_dirty_range(&shared.device, &shared.queue, slot, layer, pos, pos)?;
+                    let mut encoder =
+                        shared
+                            .device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("loki-paged-forward-layer"),
+                            });
+                    if li == 0 {
+                        if let Some(embed) = &self.embed_step {
+                            Self::encode_step(&mut encoder, &shared, embed);
+                        }
+                        for step in &self.pre_steps {
+                            Self::encode_step(&mut encoder, &shared, step);
+                        }
+                    }
+                    for step in steps {
+                        Self::encode_step(&mut encoder, &shared, step);
+                    }
+                    if li + 1 == layer_count && need_logits {
+                        for step in &self.out_steps {
+                            Self::encode_step(&mut encoder, &shared, step);
+                        }
+                        let bytes = (shared.cfg.n_vocab * 4) as u64;
+                        encoder.copy_buffer_to_buffer(
+                            &self.act,
+                            shared.act_layout.logits as u64 * 4,
+                            &self.staging,
+                            0,
+                            bytes,
+                        );
+                    }
+                    shared.queue.submit(Some(encoder.finish()));
+                    lock.note_streamed_submit();
+                }
+            }
+        }
+        self.pos = pos + 1;
+        if need_logits {
+            if let Err(e) = self.read_logits() {
+                self.pos = pos;
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// Existing single-runner fused decode step (own activation buffer, KV in
@@ -4920,7 +5538,7 @@ impl GpuRunner {
                     label: Some("loki-forward"),
                 });
         if let Some(embed) = &self.embed_step {
-            Self::encode_step(&mut encoder, &self.shared.pipelines, embed);
+            Self::encode_step(&mut encoder, &self.shared, embed);
         }
         self.encode_layers(&mut encoder, need_logits);
         self.shared.queue.submit(Some(encoder.finish()));
@@ -4949,35 +5567,60 @@ impl GpuRunner {
 
     fn encode_batch_op(
         encoder: &mut wgpu::CommandEncoder,
-        pipelines: &BatchPipelines,
+        shared: &GpuShared,
         op: &BatchOp,
         batch: &BatchRunner,
         tokens: usize,
     ) {
+        let paged = shared.paged.as_ref();
+        let pipes = &shared.batch_pipelines;
         let (pipeline, gx, gy, gz) = match op.kind {
-            BatchStepKind::Embed { gx } => (&pipelines.embed, gx, tokens as u32, 1),
+            BatchStepKind::Kv { gx } if op.paged_kv => (
+                &paged
+                    .expect("paged KV batch op without paged state")
+                    .pipelines
+                    .kv_batch,
+                gx,
+                tokens as u32,
+                1,
+            ),
+            BatchStepKind::Attn { gx, token } if op.paged_kv => {
+                if token >= tokens {
+                    return;
+                }
+                (
+                    &paged
+                        .expect("paged KV batch op without paged state")
+                        .pipelines
+                        .attn_batch,
+                    gx,
+                    1,
+                    1,
+                )
+            }
+            BatchStepKind::Embed { gx } => (&pipes.embed, gx, tokens as u32, 1),
             BatchStepKind::Matvec { gx, gy } => {
-                (&pipelines.matvec, gx, gy, div_ceil(tokens, BATCH_TILE))
+                (&pipes.matvec, gx, gy, div_ceil(tokens, BATCH_TILE))
             }
             BatchStepKind::GateUp { gx, gy } => {
-                (&pipelines.gate_up, gx, gy, div_ceil(tokens, BATCH_TILE))
+                (&pipes.gate_up, gx, gy, div_ceil(tokens, BATCH_TILE))
             }
             BatchStepKind::RmsNorm { gx_per_token } => (
-                &pipelines.rmsnorm,
+                &pipes.rmsnorm,
                 (tokens as u32).saturating_mul(gx_per_token),
                 1,
                 1,
             ),
-            BatchStepKind::ResNorm => (&pipelines.resnorm, tokens as u32, 1, 1),
-            BatchStepKind::Rope { gx } => (&pipelines.rope, gx, tokens as u32, 1),
-            BatchStepKind::Kv { gx } => (&pipelines.kv, gx, tokens as u32, 1),
+            BatchStepKind::ResNorm => (&pipes.resnorm, tokens as u32, 1, 1),
+            BatchStepKind::Rope { gx } => (&pipes.rope, gx, tokens as u32, 1),
+            BatchStepKind::Kv { gx } => (&pipes.kv, gx, tokens as u32, 1),
             BatchStepKind::Attn { gx, token } => {
                 if token >= tokens {
                     return;
                 }
-                (&pipelines.attn, gx, 1, 1)
+                (&pipes.attn, gx, 1, 1)
             }
-            BatchStepKind::CopyLast { gx } => (&pipelines.copy_last, gx, 1, 1),
+            BatchStepKind::CopyLast { gx } => (&pipes.copy_last, gx, 1, 1),
         };
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: None,
@@ -4994,6 +5637,9 @@ impl GpuRunner {
         start_pos: usize,
         need_logits: bool,
     ) -> Result<(), EngineError> {
+        if self.shared.paged.is_some() {
+            return self.prefill_chunk_paged(tokens, start_pos, need_logits);
+        }
         let b = tokens.len();
         debug_assert!(b > 0 && b <= BATCH_MAX);
         {
@@ -5021,22 +5667,22 @@ impl GpuRunner {
                         label: Some("loki-prefill-batch"),
                     });
             if let Some(op) = &batch.ops_embed {
-                Self::encode_batch_op(&mut encoder, &self.shared.batch_pipelines, op, batch, b);
+                Self::encode_batch_op(&mut encoder, &self.shared, op, batch, b);
             }
             for op in &batch.ops_pre {
-                Self::encode_batch_op(&mut encoder, &self.shared.batch_pipelines, op, batch, b);
+                Self::encode_batch_op(&mut encoder, &self.shared, op, batch, b);
             }
             for layer in &batch.layer_ops {
                 for op in layer {
-                    Self::encode_batch_op(&mut encoder, &self.shared.batch_pipelines, op, batch, b);
+                    Self::encode_batch_op(&mut encoder, &self.shared, op, batch, b);
                 }
             }
             if need_logits {
                 for op in &batch.ops_copy {
-                    Self::encode_batch_op(&mut encoder, &self.shared.batch_pipelines, op, batch, b);
+                    Self::encode_batch_op(&mut encoder, &self.shared, op, batch, b);
                 }
                 for step in &self.out_steps {
-                    Self::encode_step(&mut encoder, &self.shared.pipelines, step);
+                    Self::encode_step(&mut encoder, &self.shared, step);
                 }
                 encoder.copy_buffer_to_buffer(
                     &self.act,
@@ -5047,6 +5693,153 @@ impl GpuRunner {
                 );
             }
             self.shared.queue.submit(Some(encoder.finish()));
+        }
+        self.pos = start_pos + b;
+        if need_logits {
+            self.read_logits()?;
+        }
+        Ok(())
+    }
+
+    fn prefill_chunk_paged(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        need_logits: bool,
+    ) -> Result<(), EngineError> {
+        let b = tokens.len();
+        if b == 0 || b > BATCH_MAX {
+            return Err(EngineError::Inference(format!(
+                "invalid paged prefill chunk length {b}"
+            )));
+        }
+        let shared = Arc::clone(&self.shared);
+        let last_pos = start_pos
+            .checked_add(b - 1)
+            .ok_or_else(|| EngineError::Inference("KV cache position overflow".to_string()))?;
+        if last_pos >= shared.capacity {
+            return Err(EngineError::ContextLengthExceeded {
+                needed: start_pos + b,
+                capacity: shared.capacity,
+            });
+        }
+        let paged = shared
+            .paged
+            .as_ref()
+            .ok_or_else(|| EngineError::Inference("paged KV state missing".to_string()))?;
+        let slot = self.slot as u32;
+        {
+            let batch = self.batch.as_ref().ok_or_else(|| {
+                EngineError::Inference("GPU runner has no batched prefill state".to_string())
+            })?;
+            if batch.layer_ops.len() != paged.gpu_layers as usize {
+                return Err(EngineError::Inference(
+                    "paged KV GPU layer count does not match the batch plan".to_string(),
+                ));
+            }
+            let state = BatchState {
+                start_pos: start_pos as u32,
+                tokens: b as u32,
+                kv_off: 0,
+                _p1: 0,
+            };
+            shared
+                .queue
+                .write_buffer(&batch.state, 0, bytemuck::bytes_of(&state));
+            let mut token_ids = [0u32; BATCH_MAX];
+            token_ids[..b].copy_from_slice(tokens);
+            shared
+                .queue
+                .write_buffer(&batch.tokens_buf, 0, bytemuck::cast_slice(&token_ids));
+            let encode_tail = |encoder: &mut wgpu::CommandEncoder| {
+                for op in &batch.ops_copy {
+                    Self::encode_batch_op(encoder, &shared, op, batch, b);
+                }
+                for step in &self.out_steps {
+                    Self::encode_step(encoder, &shared, step);
+                }
+                encoder.copy_buffer_to_buffer(
+                    &self.act,
+                    shared.act_layout.logits as u64 * 4,
+                    &self.staging,
+                    0,
+                    (shared.cfg.n_vocab * 4) as u64,
+                );
+            };
+            let mut lock = paged.lock();
+            let resident = lock.resident_mode_fits(paged.gpu_layers, last_pos);
+            let layer_count = batch.layer_ops.len();
+            if resident {
+                for layer in 0..paged.gpu_layers {
+                    lock.ensure_layer(&shared.device, &shared.queue, slot, layer, last_pos)?;
+                }
+                for layer in 0..paged.gpu_layers {
+                    lock.mark_dirty_range(
+                        &shared.device,
+                        &shared.queue,
+                        slot,
+                        layer,
+                        start_pos,
+                        last_pos,
+                    )?;
+                }
+                let mut encoder =
+                    shared
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("loki-paged-prefill"),
+                        });
+                if let Some(op) = &batch.ops_embed {
+                    Self::encode_batch_op(&mut encoder, &shared, op, batch, b);
+                }
+                for op in &batch.ops_pre {
+                    Self::encode_batch_op(&mut encoder, &shared, op, batch, b);
+                }
+                for layer in &batch.layer_ops {
+                    for op in layer {
+                        Self::encode_batch_op(&mut encoder, &shared, op, batch, b);
+                    }
+                }
+                if need_logits {
+                    encode_tail(&mut encoder);
+                }
+                shared.queue.submit(Some(encoder.finish()));
+            } else {
+                for (li, layer) in batch.layer_ops.iter().enumerate() {
+                    let layer_u32 = li as u32;
+                    lock.ensure_layer(&shared.device, &shared.queue, slot, layer_u32, last_pos)?;
+                    lock.mark_dirty_range(
+                        &shared.device,
+                        &shared.queue,
+                        slot,
+                        layer_u32,
+                        start_pos,
+                        last_pos,
+                    )?;
+                    let mut encoder =
+                        shared
+                            .device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("loki-paged-prefill-layer"),
+                            });
+                    if li == 0 {
+                        if let Some(op) = &batch.ops_embed {
+                            Self::encode_batch_op(&mut encoder, &shared, op, batch, b);
+                        }
+                        for op in &batch.ops_pre {
+                            Self::encode_batch_op(&mut encoder, &shared, op, batch, b);
+                        }
+                    }
+                    for op in layer {
+                        Self::encode_batch_op(&mut encoder, &shared, op, batch, b);
+                    }
+                    if li + 1 == layer_count && need_logits {
+                        encode_tail(&mut encoder);
+                    }
+                    shared.queue.submit(Some(encoder.finish()));
+                    lock.note_streamed_submit();
+                }
+            }
         }
         self.pos = start_pos + b;
         if need_logits {
@@ -5116,6 +5909,9 @@ impl GpuRunner {
         pos: usize,
         need_logits: bool,
     ) -> Result<Option<&[f32]>, EngineError> {
+        if self.shared.paged.is_some() {
+            return self.forward_from_hidden_paged(hidden, pos, need_logits);
+        }
         let cfg = &self.shared.cfg;
         if hidden.len() != cfg.n_embd {
             return Err(EngineError::Inference(format!(
@@ -5152,9 +5948,15 @@ impl GpuRunner {
             Ok(None)
         }
     }
+
+    /// Shared GPU context handle (used by the engine for paging stats).
+    pub(crate) fn shared_handle(&self) -> Arc<GpuShared> {
+        Arc::clone(&self.shared)
+    }
 }
 
 /// Create one shared GPU context and `slots` independent sequences sharing the weights.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn create_gpu_runners(
     gguf: &GgufFile,
     cfg: &ModelConfig,
@@ -5162,6 +5964,8 @@ pub(crate) fn create_gpu_runners(
     slots: usize,
     weight_format: GpuWeightFormat,
     kv_type: KvCacheType,
+    paging: Option<&KvPagingRequest>,
+    fingerprint: u64,
 ) -> Result<(Vec<GpuRunner>, String), String> {
     create_gpu_runners_partial(
         gguf,
@@ -5171,10 +5975,13 @@ pub(crate) fn create_gpu_runners(
         weight_format,
         cfg.n_layer,
         kv_type,
+        paging,
+        fingerprint,
     )
 }
 
 /// Create shared partial GPU context: the last `gpu_layers` layers plus the output head.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn create_gpu_runners_partial(
     gguf: &GgufFile,
     cfg: &ModelConfig,
@@ -5183,6 +5990,8 @@ pub(crate) fn create_gpu_runners_partial(
     weight_format: GpuWeightFormat,
     gpu_layers: usize,
     kv_type: KvCacheType,
+    paging: Option<&KvPagingRequest>,
+    fingerprint: u64,
 ) -> Result<(Vec<GpuRunner>, String), String> {
     if gpu_layers == 0 || gpu_layers > cfg.n_layer {
         return Err(format!(
@@ -5199,8 +6008,27 @@ pub(crate) fn create_gpu_runners_partial(
         gpu_layers,
         kv_type,
         count,
+        paging,
+        fingerprint,
     )?);
-    let label = shared.adapter_label.clone();
+    let label = if let Some(paged) = shared.paged.as_ref() {
+        let pool_bytes = u64::from(paged.pool_pages) * u64::from(paged.layout.page_bytes);
+        let pool_size = if pool_bytes % (1024 * 1024) == 0 {
+            format!("{} MiB", pool_bytes / (1024 * 1024))
+        } else {
+            format!("{} KiB", pool_bytes / 1024)
+        };
+        format!(
+            "{}, paged kv {} pages x {} KiB ({} pool, dir {})",
+            shared.adapter_label,
+            paged.pool_pages,
+            paged.layout.page_bytes / 1024,
+            pool_size,
+            paged.dir.display()
+        )
+    } else {
+        shared.adapter_label.clone()
+    };
     let mut runners = Vec::with_capacity(count);
     for slot in 0..count {
         runners.push(shared.create_runner(slot)?);
@@ -5642,5 +6470,514 @@ mod tests {
             assert!(*b >= 2, "multi closure only runs for >= 2 rows");
         }
         assert!(!recorded.is_empty());
+    }
+
+    use loki_gguf::{GgmlType, GgufBuilder, GgufFile, Value};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn write_tiny_paged_model(tag: &str) -> (PathBuf, GgufFile, ModelConfig) {
+        const N_VOCAB: usize = 64;
+        const E: usize = 64;
+        const N_LAYER: usize = 3;
+        const N_HEAD: usize = 2;
+        const N_HEAD_KV: usize = 2;
+        const KEY_LEN: usize = 32;
+        const VALUE_LEN: usize = 32;
+        const N_FF: usize = 128;
+        const ROPE_DIM: usize = 32;
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "loki-paged-gpu-{}-{}-{}",
+            std::process::id(),
+            tag,
+            n
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny.gguf");
+        let mut b = GgufBuilder::new();
+        b.add_metadata("general.architecture", Value::String("llama".into()));
+        b.add_metadata("general.name", Value::String(format!("tiny-paged-{tag}")));
+        b.add_metadata("llama.embedding_length", Value::U32(E as u32));
+        b.add_metadata("llama.block_count", Value::U32(N_LAYER as u32));
+        b.add_metadata("llama.attention.head_count", Value::U32(N_HEAD as u32));
+        b.add_metadata(
+            "llama.attention.head_count_kv",
+            Value::U32(N_HEAD_KV as u32),
+        );
+        b.add_metadata("llama.attention.key_length", Value::U32(KEY_LEN as u32));
+        b.add_metadata("llama.attention.value_length", Value::U32(VALUE_LEN as u32));
+        b.add_metadata("llama.feed_forward_length", Value::U32(N_FF as u32));
+        b.add_metadata("llama.context_length", Value::U32(64));
+        b.add_metadata("llama.rope.dimension_count", Value::U32(ROPE_DIM as u32));
+        let add = |b: &mut GgufBuilder, name: &str, dims: &[u64], values: Vec<f32>| {
+            b.add_f32_tensor(name, dims, GgmlType::F32, &values)
+                .unwrap();
+        };
+        let vals = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    let v = ((i * 17 + seed * 31 + 5) % 29) as f32 - 14.0;
+                    v * 0.02
+                })
+                .collect()
+        };
+        let q_dim = N_HEAD * KEY_LEN;
+        let kv_dim = N_HEAD_KV * KEY_LEN;
+        let v_dim = N_HEAD_KV * VALUE_LEN;
+        let o_dim = N_HEAD * VALUE_LEN;
+        add(
+            &mut b,
+            "token_embd.weight",
+            &[E as u64, N_VOCAB as u64],
+            vals(E * N_VOCAB, 1),
+        );
+        add(&mut b, "output_norm.weight", &[E as u64], vec![1.0; E]);
+        add(
+            &mut b,
+            "output.weight",
+            &[E as u64, N_VOCAB as u64],
+            vals(E * N_VOCAB, 2),
+        );
+        for l in 0..N_LAYER {
+            let pfx = |s: &str| format!("blk.{l}.{s}");
+            let lv = |n: usize, seed: usize| vals(n, seed + l * 37);
+            add(&mut b, &pfx("attn_norm.weight"), &[E as u64], vec![1.0; E]);
+            add(&mut b, &pfx("ffn_norm.weight"), &[E as u64], vec![1.0; E]);
+            add(
+                &mut b,
+                &pfx("attn_q.weight"),
+                &[E as u64, q_dim as u64],
+                lv(E * q_dim, 3),
+            );
+            add(
+                &mut b,
+                &pfx("attn_k.weight"),
+                &[E as u64, kv_dim as u64],
+                lv(E * kv_dim, 4),
+            );
+            add(
+                &mut b,
+                &pfx("attn_v.weight"),
+                &[E as u64, v_dim as u64],
+                lv(E * v_dim, 5),
+            );
+            add(
+                &mut b,
+                &pfx("attn_output.weight"),
+                &[o_dim as u64, E as u64],
+                lv(o_dim * E, 6),
+            );
+            add(
+                &mut b,
+                &pfx("ffn_gate.weight"),
+                &[E as u64, N_FF as u64],
+                lv(E * N_FF, 7),
+            );
+            add(
+                &mut b,
+                &pfx("ffn_up.weight"),
+                &[E as u64, N_FF as u64],
+                lv(E * N_FF, 8),
+            );
+            add(
+                &mut b,
+                &pfx("ffn_down.weight"),
+                &[N_FF as u64, E as u64],
+                lv(N_FF * E, 9),
+            );
+        }
+        let bytes = b.build().unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let gguf = GgufFile::open(&path).unwrap();
+        let cfg = ModelConfig::from_gguf(&gguf).unwrap();
+        (dir, gguf, cfg)
+    }
+
+    fn skip_paged_gpu_test(name: &str) -> bool {
+        if crate::gpu_headless::open().is_none() {
+            eprintln!("skipping {name}: no usable wgpu adapter");
+            true
+        } else {
+            false
+        }
+    }
+
+    fn paging_req(dir: &Path, pool_pages: u32, page_kib: u32) -> KvPagingRequest {
+        KvPagingRequest {
+            dir: dir.join(format!("pages-{pool_pages}-{page_kib}")),
+            pool_mib: None,
+            page_kib: Some(page_kib),
+            pool_pages: Some(pool_pages),
+        }
+    }
+
+    fn new_test_shared(
+        gguf: &GgufFile,
+        cfg: &ModelConfig,
+        kv_type: KvCacheType,
+        slots: usize,
+        gpu_layers: usize,
+        paging: Option<&KvPagingRequest>,
+    ) -> Arc<GpuShared> {
+        Arc::new(
+            GpuShared::new(
+                gguf,
+                cfg.clone(),
+                64,
+                GpuWeightFormat::F16,
+                gpu_layers,
+                kv_type,
+                slots,
+                paging,
+                0x1234_5678_9abc_def0,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn assert_logits_eq(a: &[f32], b: &[f32], what: &str) {
+        assert_eq!(a.len(), b.len(), "{what}: logits length mismatch");
+        for (i, (x, y)) in a.iter().zip(b.iter()).enumerate() {
+            if x.to_bits() != y.to_bits() {
+                panic!(
+                    "{what}: logit {i} differs: paged={x:?} ({:#010x}) ref={y:?} ({:#010x})",
+                    x.to_bits(),
+                    y.to_bits()
+                );
+            }
+        }
+    }
+
+    fn nonpaged_reference(
+        gguf: &GgufFile,
+        cfg: &ModelConfig,
+        kv_type: KvCacheType,
+        prompt: &[u32],
+        decode: &[u32],
+    ) -> (Vec<f32>, Vec<Vec<f32>>) {
+        let shared = new_test_shared(gguf, cfg, kv_type, 1, cfg.n_layer, None);
+        let mut runner = shared.create_runner(0).unwrap();
+        let prefill = runner.prefill_tokens(prompt, 0, true).unwrap().unwrap();
+        let mut decode_logits = Vec::with_capacity(decode.len());
+        for (i, &tok) in decode.iter().enumerate() {
+            let pos = prompt.len() + i;
+            decode_logits.push(runner.forward_token(tok, pos).unwrap().to_vec());
+        }
+        (prefill, decode_logits)
+    }
+
+    #[test]
+    fn paged_gpu_resident_eviction_parity_f16_and_int8() {
+        if skip_paged_gpu_test("paged_gpu_resident_eviction_parity_f16_and_int8") {
+            return;
+        }
+        let (dir, gguf, cfg) = write_tiny_paged_model("resident");
+        for kv_type in [KvCacheType::F16, KvCacheType::Int8] {
+            let p0: Vec<u32> = (0..6).map(|i| 3 + i * 2).collect();
+            let p1: Vec<u32> = (0..8).map(|i| 4 + i * 2).collect();
+            let d0: Vec<u32> = (0..20).map(|i| (17 + i * 3) % 64).collect();
+            let d1: Vec<u32> = (0..20).map(|i| (29 + i * 5) % 64).collect();
+            let (pre0_ref, dec0_ref) = nonpaged_reference(&gguf, &cfg, kv_type, &p0, &d0);
+            let (pre1_ref, dec1_ref) = nonpaged_reference(&gguf, &cfg, kv_type, &p1, &d1);
+            let req = paging_req(&dir, 8, 4);
+            let shared = new_test_shared(&gguf, &cfg, kv_type, 2, cfg.n_layer, Some(&req));
+            assert!(
+                shared.md.is_none(),
+                "MD/coordinator must stay disabled in paged mode"
+            );
+            assert!(shared.coord.is_none());
+            let mut r0 = shared.create_runner(0).unwrap();
+            let mut r1 = shared.create_runner(1).unwrap();
+            let pre0 = r0.prefill_tokens(&p0, 0, true).unwrap().unwrap();
+            assert_logits_eq(&pre0, &pre0_ref, "resident prefill slot0");
+            let pre1 = r1.prefill_tokens(&p1, 0, true).unwrap().unwrap();
+            assert_logits_eq(&pre1, &pre1_ref, "resident prefill slot1");
+            for i in 0..20 {
+                let l0 = r0.forward_token(d0[i], p0.len() + i).unwrap().to_vec();
+                assert_logits_eq(
+                    &l0,
+                    &dec0_ref[i],
+                    &format!("resident {kv_type:?} slot0 step {i}"),
+                );
+                let l1 = r1.forward_token(d1[i], p1.len() + i).unwrap().to_vec();
+                assert_logits_eq(
+                    &l1,
+                    &dec1_ref[i],
+                    &format!("resident {kv_type:?} slot1 step {i}"),
+                );
+            }
+            let st = shared.paged_stats().unwrap();
+            assert_eq!(st.pool_pages, 8);
+            assert_eq!(st.logical_pages, 24);
+            assert!(st.evictions > 0, "cross-slot evictions expected: {st:?}");
+            assert!(st.writebacks > 0, "dirty writebacks expected: {st:?}");
+            assert!(st.page_loads > 0);
+            assert_eq!(
+                st.streamed_layer_submits, 0,
+                "all steps fit resident mode: {st:?}"
+            );
+            drop(r0);
+            drop(r1);
+            drop(shared);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paged_gpu_streamed_parity_f16_and_int8() {
+        if skip_paged_gpu_test("paged_gpu_streamed_parity_f16_and_int8") {
+            return;
+        }
+        let (dir, gguf, cfg) = write_tiny_paged_model("streamed");
+        for kv_type in [KvCacheType::F16, KvCacheType::Int8] {
+            let p0: Vec<u32> = (0..36).map(|i| (i * 7 + 1) % 64).collect();
+            let p1: Vec<u32> = (0..20).map(|i| (i * 5 + 3) % 64).collect();
+            let d0: Vec<u32> = (0..8).map(|i| (41 + i * 3) % 64).collect();
+            let d1: Vec<u32> = (0..20).map(|i| (11 + i * 7) % 64).collect();
+            let (pre0_ref, dec0_ref) = nonpaged_reference(&gguf, &cfg, kv_type, &p0, &d0);
+            let (pre1_ref, dec1_ref) = nonpaged_reference(&gguf, &cfg, kv_type, &p1, &d1);
+            let req = paging_req(&dir, 4, 4);
+            let shared = new_test_shared(&gguf, &cfg, kv_type, 2, cfg.n_layer, Some(&req));
+            let mut r0 = shared.create_runner(0).unwrap();
+            let mut r1 = shared.create_runner(1).unwrap();
+            let pre0 = r0.prefill_tokens(&p0, 0, true).unwrap().unwrap();
+            assert_logits_eq(&pre0, &pre0_ref, "streamed prefill slot0");
+            let pre1 = r1.prefill_tokens(&p1, 0, true).unwrap().unwrap();
+            assert_logits_eq(&pre1, &pre1_ref, "streamed prefill slot1");
+            for i in 0..8 {
+                let l0 = r0.forward_token(d0[i], p0.len() + i).unwrap().to_vec();
+                assert_logits_eq(
+                    &l0,
+                    &dec0_ref[i],
+                    &format!("streamed {kv_type:?} slot0 step {i}"),
+                );
+            }
+            for i in 0..20 {
+                let l1 = r1.forward_token(d1[i], p1.len() + i).unwrap().to_vec();
+                assert_logits_eq(
+                    &l1,
+                    &dec1_ref[i],
+                    &format!("streamed {kv_type:?} slot1 step {i}"),
+                );
+            }
+            let st = shared.paged_stats().unwrap();
+            assert_eq!(st.pool_pages, 4);
+            assert!(
+                st.streamed_layer_submits > 0,
+                "streamed layer submits expected: {st:?}"
+            );
+            assert!(st.evictions > 0 && st.writebacks > 0, "{st:?}");
+            drop(r0);
+            drop(r1);
+            drop(shared);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paged_gpu_prefill_verify_rewind_parity() {
+        if skip_paged_gpu_test("paged_gpu_prefill_verify_rewind_parity") {
+            return;
+        }
+        let (dir, gguf, cfg) = write_tiny_paged_model("batch");
+        let kv_type = KvCacheType::F16;
+        let prompt: Vec<u32> = (0..40).map(|i| (i * 9 + 5) % 64).collect();
+        let verify_toks: Vec<u32> = vec![7, 13, 21, 34, 55];
+        let after_tok = 42u32;
+        let ref_shared = new_test_shared(&gguf, &cfg, kv_type, 1, cfg.n_layer, None);
+        let mut reference = ref_shared.create_runner(0).unwrap();
+        let ref_prefill = reference.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
+        let ref_verify = reference.verify_tokens(&verify_toks, 40).unwrap();
+        reference.rewind(43);
+        let ref_after = reference.forward_token(after_tok, 43).unwrap().to_vec();
+
+        let req = paging_req(&dir, 12, 4);
+        let shared = new_test_shared(&gguf, &cfg, kv_type, 1, cfg.n_layer, Some(&req));
+        let mut runner = shared.create_runner(0).unwrap();
+        let prefill = runner.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
+        assert_logits_eq(&prefill, &ref_prefill, "paged multi-chunk prefill");
+        let verify = runner.verify_tokens(&verify_toks, 40).unwrap();
+        assert_eq!(verify.len(), verify_toks.len() * cfg.n_vocab);
+        assert_logits_eq(&verify, &ref_verify, "paged verify_tokens rows");
+        assert_eq!(runner.position(), 45);
+        runner.rewind(43);
+        let after = runner.forward_token(after_tok, 43).unwrap().to_vec();
+        assert_logits_eq(&after, &ref_after, "decode after verify rewind");
+        // Batch verify streamed path too (pool = pages_per_layer = 4):
+        drop(runner);
+        drop(shared);
+        let req_stream = paging_req(&dir, 4, 4);
+        let shared_s = new_test_shared(&gguf, &cfg, kv_type, 1, cfg.n_layer, Some(&req_stream));
+        let mut runner_s = shared_s.create_runner(0).unwrap();
+        let prefill_s = runner_s.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
+        assert_logits_eq(
+            &prefill_s,
+            &ref_prefill,
+            "streamed paged multi-chunk prefill",
+        );
+        let verify_s = runner_s.verify_tokens(&verify_toks, 40).unwrap();
+        assert_logits_eq(&verify_s, &ref_verify, "paged streamed verify");
+        let st = shared_s.paged_stats().unwrap();
+        assert!(st.streamed_layer_submits > 0, "{st:?}");
+        drop(runner_s);
+        drop(shared_s);
+        // Capacity boundary on a fresh runner at pos == capacity.
+        let req_cap = paging_req(&dir, 12, 4);
+        let shared_cap = new_test_shared(&gguf, &cfg, kv_type, 1, cfg.n_layer, Some(&req_cap));
+        let mut runner_cap = shared_cap.create_runner(0).unwrap();
+        let full: Vec<u32> = vec![1; 64];
+        runner_cap.prefill_tokens(&full, 0, false).unwrap();
+        assert_eq!(runner_cap.position(), 64);
+        let err = runner_cap.verify_tokens(&[2], 64).unwrap_err();
+        assert!(
+            matches!(err, EngineError::ContextLengthExceeded { .. }),
+            "{err}"
+        );
+        drop(runner_cap);
+        drop(shared_cap);
+        drop(reference);
+        drop(ref_shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paged_gpu_snapshot_restore_cross_parity() {
+        if skip_paged_gpu_test("paged_gpu_snapshot_restore_cross_parity") {
+            return;
+        }
+        let (dir, gguf, cfg) = write_tiny_paged_model("snapshot");
+        for kv_type in [KvCacheType::F16, KvCacheType::Int8] {
+            let prompt: Vec<u32> = vec![3, 5, 7, 9, 11, 13];
+            let decode: Vec<u32> = (0..10).map(|i| (19 + i * 3) % 64).collect();
+            let cont: Vec<u32> = (0..4).map(|i| (47 + i * 5) % 64).collect();
+            let ref_shared = new_test_shared(&gguf, &cfg, kv_type, 1, cfg.n_layer, None);
+            let mut reference = ref_shared.create_runner(0).unwrap();
+            let _ = reference.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
+            for (i, &t) in decode.iter().enumerate() {
+                let _ = reference.forward_token(t, prompt.len() + i).unwrap();
+            }
+            assert_eq!(reference.position(), 16);
+            let snap_ref = reference.snapshot_kv_prefix(16).unwrap();
+            let mut cont_ref = Vec::new();
+            for (i, &t) in cont.iter().enumerate() {
+                cont_ref.push(reference.forward_token(t, 16 + i).unwrap().to_vec());
+            }
+
+            let req = paging_req(&dir, 8, 4);
+            let shared = new_test_shared(&gguf, &cfg, kv_type, 1, cfg.n_layer, Some(&req));
+            let mut paged = shared.create_runner(0).unwrap();
+            let _ = paged.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
+            for (i, &t) in decode.iter().enumerate() {
+                let _ = paged.forward_token(t, prompt.len() + i).unwrap();
+            }
+            assert_eq!(paged.position(), 16);
+            let snap_paged = paged.snapshot_kv_prefix(16).unwrap();
+            assert_eq!(
+                snap_paged.len(),
+                snap_ref.len(),
+                "snapshot size {kv_type:?}"
+            );
+            assert_eq!(
+                snap_paged, snap_ref,
+                "paged vs non-paged snapshot bytes {kv_type:?}"
+            );
+
+            // paged snapshot -> non-paged restore -> continue
+            reference.reset();
+            reference.restore_kv_prefix(16, &snap_paged).unwrap();
+            assert_eq!(reference.position(), 16);
+            for (i, &t) in cont.iter().enumerate() {
+                let l = reference.forward_token(t, 16 + i).unwrap().to_vec();
+                assert_logits_eq(
+                    &l,
+                    &cont_ref[i],
+                    &format!("nonpaged restore {kv_type:?} step {i}"),
+                );
+            }
+
+            // non-paged snapshot -> paged restore -> continue (lazy disk reload)
+            paged.reset();
+            paged.restore_kv_prefix(16, &snap_ref).unwrap();
+            assert_eq!(paged.position(), 16);
+            assert_eq!(shared.paged_stats().unwrap().pages_resident, 0);
+            for (i, &t) in cont.iter().enumerate() {
+                let l = paged.forward_token(t, 16 + i).unwrap().to_vec();
+                assert_logits_eq(
+                    &l,
+                    &cont_ref[i],
+                    &format!("paged restore {kv_type:?} step {i}"),
+                );
+            }
+
+            // paged snapshot -> fresh paged runner with tight pool -> continue
+            drop(paged);
+            drop(shared);
+            let req_tight = paging_req(&dir, 4, 4);
+            let shared_tight =
+                new_test_shared(&gguf, &cfg, kv_type, 1, cfg.n_layer, Some(&req_tight));
+            let mut paged_tight = shared_tight.create_runner(0).unwrap();
+            paged_tight.restore_kv_prefix(16, &snap_paged).unwrap();
+            for (i, &t) in cont.iter().enumerate() {
+                let l = paged_tight.forward_token(t, 16 + i).unwrap().to_vec();
+                assert_logits_eq(
+                    &l,
+                    &cont_ref[i],
+                    &format!("paged-tight restore {kv_type:?} step {i}"),
+                );
+            }
+            drop(paged_tight);
+            drop(shared_tight);
+            drop(reference);
+            drop(ref_shared);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paged_gpu_hybrid_suffix_parity() {
+        if skip_paged_gpu_test("paged_gpu_hybrid_suffix_parity") {
+            return;
+        }
+        let (dir, gguf, cfg) = write_tiny_paged_model("hybrid");
+        let kv_type = KvCacheType::F16;
+        let gpu_layers = cfg.n_layer - 1; // first layer simulated CPU prefix
+        let nonpaged = new_test_shared(&gguf, &cfg, kv_type, 1, gpu_layers, None);
+        let req = paging_req(&dir, 4, 4);
+        let paged_shared = new_test_shared(&gguf, &cfg, kv_type, 1, gpu_layers, Some(&req));
+        let mut ref_runner = nonpaged.create_runner(0).unwrap();
+        let mut paged_runner = paged_shared.create_runner(0).unwrap();
+        for pos in 0..40usize {
+            let hidden: Vec<f32> = (0..cfg.n_embd)
+                .map(|i| (((pos * 7 + i * 3) % 19) as f32 - 9.0) * 0.05)
+                .collect();
+            let ref_logits = ref_runner
+                .forward_from_hidden(&hidden, pos, true)
+                .unwrap()
+                .unwrap()
+                .to_vec();
+            let paged_logits = paged_runner
+                .forward_from_hidden(&hidden, pos, true)
+                .unwrap()
+                .unwrap()
+                .to_vec();
+            assert_logits_eq(
+                &paged_logits,
+                &ref_logits,
+                &format!("hybrid paged pos {pos}"),
+            );
+        }
+        let st = paged_shared.paged_stats().unwrap();
+        assert!(
+            st.streamed_layer_submits > 0,
+            "tight hybrid pool should stream: {st:?}"
+        );
+        assert!(st.evictions > 0 && st.writebacks > 0, "{st:?}");
+        drop(paged_runner);
+        drop(ref_runner);
+        drop(paged_shared);
+        drop(nonpaged);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
