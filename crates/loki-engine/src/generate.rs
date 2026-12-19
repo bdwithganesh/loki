@@ -11,8 +11,9 @@ use loki_tokenizer::{ModelKind, Tokenizer};
 use serde::{Deserialize, Serialize};
 
 use crate::chat::{render_chat_template, ChatMessage, ChatOptions, ThinkChannel, ThinkParser};
-use crate::config::{Device, GpuWeightFormat, ModelConfig};
+use crate::config::{Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig};
 use crate::forward::Runner;
+use crate::planner::{plan_gpu_layers, DEFAULT_VRAM_BUDGET_MIB, MIB};
 use crate::sampler::{sample_token, Rng, SamplingParams};
 use crate::EngineError;
 
@@ -33,11 +34,17 @@ pub struct EngineOptions {
     pub gpu_weights: GpuWeightFormat,
     /// Number of transformer layers to offload to the GPU.
     ///
-    /// `None` = all layers (full GPU offload); `Some(0)` = CPU only;
-    /// `Some(n)` with `0 < n < n_layer` = hybrid, last `n` layers plus the
+    /// `All` (default) = all layers (full GPU offload); `Fixed(0)` = CPU only;
+    /// `Fixed(n)` with `0 < n < n_layer` = hybrid, last `n` layers plus the
     /// output head on the GPU and the first `n_layer - n` layers on the CPU;
-    /// `Some(n)` with `n >= n_layer` = full GPU offload.
-    pub gpu_layers: Option<usize>,
+    /// `Fixed(n)` with `n >= n_layer` = full GPU offload; `Auto` = largest
+    /// number of GPU layers that fits `vram_budget_mib`.
+    pub gpu_layers: GpuLayers,
+    /// KV cache element format (`f16` default, or `int8`).
+    pub kv_type: KvCacheType,
+    /// VRAM budget in MiB for `gpu_layers == GpuLayers::Auto`
+    /// (`None` uses [`DEFAULT_VRAM_BUDGET_MIB`]).
+    pub vram_budget_mib: Option<u64>,
 }
 
 impl Default for EngineOptions {
@@ -48,7 +55,9 @@ impl Default for EngineOptions {
             max_slots: 1,
             prompt_cache: true,
             gpu_weights: GpuWeightFormat::F16,
-            gpu_layers: None,
+            gpu_layers: GpuLayers::All,
+            kv_type: KvCacheType::F16,
+            vram_budget_mib: None,
         }
     }
 }
@@ -448,6 +457,9 @@ pub struct ModelInfo {
     /// Number of concurrent sequence slots.
     #[serde(default)]
     pub max_slots: usize,
+    /// KV cache element format (`"f16"` or `"int8"`).
+    #[serde(default)]
+    pub kv_type: String,
 }
 
 struct SlotPool {
@@ -515,6 +527,7 @@ fn cpu_backends(
     config: &ModelConfig,
     capacity: usize,
     slots: usize,
+    kv_type: KvCacheType,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let mut runners = Vec::with_capacity(slots);
     for _ in 0..slots {
@@ -522,9 +535,23 @@ fn cpu_backends(
             Arc::clone(gguf),
             config.clone(),
             capacity,
+            kv_type,
         )?));
     }
-    Ok((runners, "cpu".to_string()))
+    let label = if kv_type == KvCacheType::Int8 {
+        "cpu, kv int8".to_string()
+    } else {
+        "cpu".to_string()
+    };
+    Ok((runners, label))
+}
+
+fn kv_label_suffix(kv_type: KvCacheType) -> &'static str {
+    if kv_type == KvCacheType::Int8 {
+        ", kv int8"
+    } else {
+        ""
+    }
 }
 
 #[cfg(feature = "gpu")]
@@ -535,21 +562,43 @@ fn load_gpu_backends(
     slots: usize,
     required: bool,
     gpu_weights: GpuWeightFormat,
-    gpu_layers: Option<usize>,
+    gpu_layers: GpuLayers,
+    kv_type: KvCacheType,
+    plan: Option<&crate::planner::GpuPlan>,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let total_layers = config.n_layer;
-    let count = gpu_layers.unwrap_or(total_layers).min(total_layers);
+    let count = match gpu_layers {
+        GpuLayers::All | GpuLayers::Auto => total_layers,
+        GpuLayers::Fixed(n) => n.min(total_layers),
+    };
     if count == 0 {
-        return cpu_backends(gguf, config, capacity, slots);
+        return cpu_backends(gguf, config, capacity, slots, kv_type);
     }
+    let kv_suffix = kv_label_suffix(kv_type);
     let result = if count >= total_layers {
-        crate::gpu::create_gpu_runners(gguf.as_ref(), config, capacity, slots, gpu_weights).map(
-            |(runners, label)| {
-                let backends: Vec<RunnerBackend> =
-                    runners.into_iter().map(RunnerBackend::Gpu).collect();
-                (backends, format!("gpu: {label}"))
-            },
+        crate::gpu::create_gpu_runners(
+            gguf.as_ref(),
+            config,
+            capacity,
+            slots,
+            gpu_weights,
+            kv_type,
         )
+        .map(|(runners, label)| {
+            let backends: Vec<RunnerBackend> = runners.into_iter().map(RunnerBackend::Gpu).collect();
+            let backend = if let Some(p) = plan {
+                format!(
+                    "gpu(auto): {} GPU layers on {label} within {} MiB budget [{}]{}",
+                    p.gpu_layers,
+                    p.budget_bytes / MIB,
+                    p.breakdown(),
+                    kv_suffix
+                )
+            } else {
+                format!("gpu: {label}{kv_suffix}")
+            };
+            (backends, backend)
+        })
     } else {
         crate::gpu::create_gpu_runners_partial(
             gguf.as_ref(),
@@ -558,19 +607,35 @@ fn load_gpu_backends(
             slots,
             gpu_weights,
             count,
+            kv_type,
         )
         .and_then(|(gpu_runners, label)| {
             let cpu_layers = total_layers - count;
             let mut backends = Vec::with_capacity(gpu_runners.len());
             for gpu in gpu_runners {
-                let cpu = Runner::new(Arc::clone(gguf), config.clone(), capacity)
-                    .map_err(|e| e.to_string())?;
+                let cpu = Runner::new_with_kv_layers(
+                    Arc::clone(gguf),
+                    config.clone(),
+                    capacity,
+                    kv_type,
+                    cpu_layers,
+                )
+                .map_err(|e| e.to_string())?;
                 backends.push(RunnerBackend::Hybrid(HybridRunner::new(cpu, gpu)));
             }
-            Ok((
-                backends,
-                format!("hybrid: {count} GPU layers (last) + {cpu_layers} CPU layers on {label}"),
-            ))
+            let backend = if let Some(p) = plan {
+                format!(
+                    "hybrid(auto): {count} GPU layers (last) + {cpu_layers} CPU layers on {label} within {} MiB budget [{}]{}",
+                    p.budget_bytes / MIB,
+                    p.breakdown(),
+                    kv_suffix
+                )
+            } else {
+                format!(
+                    "hybrid: {count} GPU layers (last) + {cpu_layers} CPU layers on {label}{kv_suffix}"
+                )
+            };
+            Ok((backends, backend))
         })
     };
     match result {
@@ -590,7 +655,9 @@ fn load_gpu_backends(
     _slots: usize,
     required: bool,
     _gpu_weights: GpuWeightFormat,
-    _gpu_layers: Option<usize>,
+    _gpu_layers: GpuLayers,
+    _kv_type: KvCacheType,
+    _plan: Option<&crate::planner::GpuPlan>,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let msg =
         "GPU support is not compiled in (build loki-engine with the `gpu` feature)".to_string();
@@ -603,6 +670,7 @@ fn load_gpu_backends(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_backends(
     gguf: &Arc<GgufFile>,
     config: &ModelConfig,
@@ -610,17 +678,69 @@ fn load_backends(
     slots: usize,
     device: Device,
     gpu_weights: GpuWeightFormat,
-    gpu_layers: Option<usize>,
+    gpu_layers: GpuLayers,
+    kv_type: KvCacheType,
+    vram_budget_mib: Option<u64>,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let slots = slots.max(1);
-    if gpu_layers == Some(0) {
-        return cpu_backends(gguf, config, capacity, slots);
+    if gpu_layers == GpuLayers::Fixed(0) || device == Device::Cpu {
+        return cpu_backends(gguf, config, capacity, slots, kv_type);
     }
-    match device {
-        Device::Cpu => cpu_backends(gguf, config, capacity, slots),
-        Device::Gpu => {
-            load_gpu_backends(gguf, config, capacity, slots, true, gpu_weights, gpu_layers)
+    // Resolve `auto` before initializing the GPU so the plan is deterministic
+    // and `Device::Gpu` can report a clear error when nothing fits.
+    let mut plan: Option<crate::planner::GpuPlan> = None;
+    let resolved = match gpu_layers {
+        GpuLayers::Auto => {
+            let budget_mib = vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB);
+            let p = plan_gpu_layers(
+                gguf.as_ref(),
+                config,
+                capacity,
+                slots,
+                gpu_weights,
+                kv_type,
+                budget_mib,
+            )?;
+            if p.gpu_layers == 0 {
+                if device == Device::Gpu {
+                    return Err(EngineError::Inference(format!(
+                        "auto GPU layer planner selected 0 GPU layers ({}); use --device cpu or raise --vram-budget-mib",
+                        p.summary()
+                    )));
+                }
+                let (runners, _) = cpu_backends(gguf, config, capacity, slots, kv_type)?;
+                let next = p
+                    .next_total_bytes
+                    .map(|b| format!("{:.1} MiB", b as f64 / MIB as f64))
+                    .unwrap_or_else(|| "an unknown amount".to_string());
+                let label = format!(
+                    "cpu (auto: 0/{} GPU layers fit within {} MiB budget; 1 layer would need {}{})",
+                    config.n_layer,
+                    budget_mib,
+                    next,
+                    kv_label_suffix(kv_type)
+                );
+                return Ok((runners, label));
+            }
+            let layers = p.gpu_layers;
+            plan = Some(p);
+            GpuLayers::Fixed(layers)
         }
+        other => other,
+    };
+    match device {
+        Device::Cpu => cpu_backends(gguf, config, capacity, slots, kv_type),
+        Device::Gpu => load_gpu_backends(
+            gguf,
+            config,
+            capacity,
+            slots,
+            true,
+            gpu_weights,
+            resolved,
+            kv_type,
+            plan.as_ref(),
+        ),
         Device::Auto => {
             match load_gpu_backends(
                 gguf,
@@ -629,10 +749,12 @@ fn load_backends(
                 slots,
                 false,
                 gpu_weights,
-                gpu_layers,
+                resolved,
+                kv_type,
+                plan.as_ref(),
             ) {
                 Ok(gpu) => Ok(gpu),
-                Err(_) => cpu_backends(gguf, config, capacity, slots),
+                Err(_) => cpu_backends(gguf, config, capacity, slots, kv_type),
             }
         }
     }
@@ -751,6 +873,8 @@ impl Engine {
             options.device,
             options.gpu_weights,
             options.gpu_layers,
+            options.kv_type,
+            options.vram_budget_mib,
         )?;
         let slot_count = runners.len();
         let kv_cache_bytes = runners[0].kv_bytes();
@@ -791,6 +915,7 @@ impl Engine {
             chat_template: chat_template.is_some(),
             backend: backend_label,
             max_slots: slot_count,
+            kv_type: options.kv_type.to_string(),
         };
         let slots = runners.into_iter().map(Mutex::new).collect();
         let pool = SlotPool {

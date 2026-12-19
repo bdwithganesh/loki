@@ -9,7 +9,10 @@ use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use loki_engine::{Device, Engine, EngineOptions, GenerationStats, GpuWeightFormat, ModelInfo};
+use loki_engine::{
+    Device, Engine, EngineOptions, GenerationStats, GpuLayers, GpuWeightFormat, KvCacheType,
+    ModelInfo,
+};
 use serde_json::json;
 
 pub const SERVER_VERSION: &str = concat!("loki ", env!("CARGO_PKG_VERSION"));
@@ -27,9 +30,13 @@ pub struct ServerConfig {
     pub max_concurrency: usize,
     pub device: Device,
     pub gpu_weights: GpuWeightFormat,
-    /// Number of transformer layers to offload to the GPU (`None` = all,
-    /// `Some(0)` = CPU only, `Some(n)` = last `n` layers + head on GPU).
-    pub gpu_layers: Option<usize>,
+    /// GPU layer offload: `All` (default), `Fixed(0)` = CPU only, `Fixed(n)` =
+    /// last `n` layers + head on GPU, or `Auto` = fit the VRAM budget.
+    pub gpu_layers: GpuLayers,
+    /// KV cache element format (`f16` default or `int8`).
+    pub kv_type: KvCacheType,
+    /// VRAM budget in MiB for `gpu_layers == GpuLayers::Auto`.
+    pub vram_budget_mib: Option<u64>,
 }
 
 impl ServerConfig {
@@ -44,7 +51,9 @@ impl ServerConfig {
             max_concurrency: 1,
             device: Device::Auto,
             gpu_weights: GpuWeightFormat::F16,
-            gpu_layers: None,
+            gpu_layers: GpuLayers::All,
+            kv_type: KvCacheType::F16,
+            vram_budget_mib: None,
         }
     }
 }
@@ -410,6 +419,8 @@ pub fn spawn_model_load(
             prompt_cache: true,
             gpu_weights: state.config().gpu_weights,
             gpu_layers: state.config().gpu_layers,
+            kv_type: state.config().kv_type,
+            vram_budget_mib: state.config().vram_budget_mib,
         };
         match Engine::load(&model_path, options) {
             Ok(engine) => {
