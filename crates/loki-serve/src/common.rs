@@ -124,3 +124,54 @@ pub fn openai_finish_reason(reason: loki_engine::FinishReason) -> &'static str {
         loki_engine::FinishReason::Cancelled => "stop",
     }
 }
+
+fn patch_jinja_string_methods(template: &str) -> String {
+    template
+        .replace(".lstrip('\\n')", "|trim")
+        .replace(".rstrip('\\n')", "|trim")
+        .replace(".strip('\\n')", "|trim")
+        .replace(".strip()", "|trim")
+}
+
+/// Render chat messages, retrying once with Python string-method compatibility
+/// rewrites when the embedded template uses `.strip()`/`.lstrip()`/`.rstrip()`
+/// methods that minijinja does not implement (e.g. Qwen3 templates when tool
+/// history contains assistant messages).
+pub(crate) fn render_chat_compat(
+    engine: &loki_engine::Engine,
+    messages: &[loki_engine::ChatMessage],
+    opts: &loki_engine::ChatOptions,
+) -> Result<String, loki_engine::EngineError> {
+    match engine.render_chat(messages, opts) {
+        Ok(prompt) => Ok(prompt),
+        Err(loki_engine::EngineError::Template(msg))
+            if opts.template.is_none()
+                && (msg.contains("has no method named strip")
+                    || msg.contains("has no method named lstrip")
+                    || msg.contains("has no method named rstrip")) =>
+        {
+            let Some(template) = engine.chat_template() else {
+                return Err(loki_engine::EngineError::Template(msg));
+            };
+            let mut patched = opts.clone();
+            patched.template = Some(patch_jinja_string_methods(template));
+            engine.render_chat(messages, &patched)
+        }
+        Err(other) => Err(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patches_python_strip_methods_for_jinja() {
+        let tpl = "{{ (m.split('</think>')|last).lstrip('\\n') }}\n{% if not r.strip() == '' %}{{ r.strip('\\n') }}{% endif %}";
+        let out = patch_jinja_string_methods(tpl);
+        assert_eq!(
+            out,
+            "{{ (m.split('</think>')|last)|trim }}\n{% if not r|trim == '' %}{{ r|trim }}{% endif %}"
+        );
+    }
+}

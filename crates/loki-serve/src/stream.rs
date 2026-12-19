@@ -26,6 +26,15 @@ impl Drop for CancelGuard {
     }
 }
 
+impl CancelGuard {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
 /// Run [`Engine::generate`] on the blocking pool, publish counters and forward
 /// streaming events. `state.begin_request` must have been called by the handler.
 pub fn spawn_generation(

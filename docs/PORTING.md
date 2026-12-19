@@ -109,8 +109,8 @@ tensor bytes; IQ/ternary encoders are brute-force and slow on large models.
 | mirostat, typical_p, tfs_z, dynatemp, xtc, DRY, dynamic temperature, `logit_bias`, `top_n_sigma` | **Not ported.** |
 | `n > 1`, `best_of` | Rejected with `400`; one completion per request. |
 | Assistant prefill (Chat Completions trailing assistant, Anthropic prefill) | Anthropic final text-only assistant message is treated as prefill; Chat Completions prefill is not special-cased. |
-| Tool-call parsing (Qwen `<tool_call>` markup, malformed recovery, code-fence handling, streaming tool deltas) | **Not ported.** Tool definitions are rendered into the chat template (`tools` variable) and Anthropic `tool_use`/`tool_result` history is converted, but generated tool-call markup is returned as ordinary text. |
-| Grammar/tool-constraint enforcement on `tool_choice` | **Not ported.** |
+| Tool-call parsing (Qwen `<tool_call>` markup, malformed recovery, code-fence handling, streaming tool deltas) | **Partially ported.** `crates/loki-serve/src/tools.rs` parses `<tool_call>` blocks containing one or more `{"name","arguments"}` JSON objects (compact/pretty JSON, nested braces, escaped quotes, multiple blocks; malformed blocks stay literal text) into OpenAI `message.tool_calls` + `finish_reason:"tool_calls"` (stream `delta.tool_calls`) and Anthropic `tool_use` blocks with `input` objects + `stop_reason:"tool_use"` (stream `content_block_start`/`input_json_delta`/`content_block_stop`). Enabled only when `tools` are present and `tool_choice != "none"`. Streaming emits text live but holds tool blocks and emits arguments in one delta at finish. **Not ported:** bare JSON without tags, Llama-3 `python_tag`/Mistral `[TOOL_CALLS]` formats, code-fence-wrapped JSON, per-token argument delta streaming. |
+| Grammar/tool-constraint enforcement on `tool_choice` | **Not ported.** `tool_choice: "none"` disables tool-call parsing; otherwise `tool_choice` is passed to the template as a hint but does not constrain generation. |
 
 ### Tokenizer & chat templates
 
@@ -121,9 +121,9 @@ tensor bytes; IQ/ternary encoders are brute-force and slow on large models.
 | Pre-tokenizer patterns | Embedded regexes chosen by `tokenizer.ggml.pre`: GPT-2, Llama-3, Qwen2/Qwen3. Other custom pre-tokenizers fall back to GPT-2 pattern. |
 | SentencePiece (UGM) tokenization | Implemented for llama-style SPM (merge/score ranking, byte-fallback tokens, added-space prefix). |
 | Streaming decode with split UTF-8 | Implemented. |
-| Jinja chat templates | Implemented via minijinja (`raise_exception`, `strftime_now`; `tojson` via minijinja `json`). Templates that depend on unsupported Jinja/Python methods may fail rendering with `Template` error. |
+| Jinja chat templates | Implemented via minijinja (`raise_exception`, `strftime_now`; `tojson` via minijinja `json`). The serve layer retries failed renders when the error is a missing `.strip()`/`.lstrip()`/`.rstrip()` method by rewriting those calls to `trim` (slightly stronger than Python's newline-only strip; needed for Qwen3 tool-history templates). Other unsupported Jinja/Python methods fail with `Template` error. |
 | ChatML fallback when no template | Implemented. |
-| Tool templates (`tools`, `tool_choice` variables) | `tools` is passed to the template; `tool_choice` is not interpreted by the engine. |
+| Tool templates (`tools`, `tool_choice` variables) | `tools` is passed to the template; `tool_choice` is not interpreted by the engine (serve disables call parsing for `"none"`). Generated `<tool_call>` markup is parsed by the serve layer into OpenAI/Anthropic tool-call structures. |
 
 ### Server endpoints
 
@@ -244,6 +244,19 @@ for single-target re-encoding, not upstream's recipes/imatrix tooling).
   tokens also returned HTTP 200. CPU and hybrid runners still prefill token-by-token.
 - CPU/GPU quantization note: `e8m0_half` returns `2^(e-128)` (so `e=127 → 0.5`, `e=128 → 1.0`),
   matching ggml's `ggml_e8m0_to_fp32_half`; NVFP4 scales use `ggml_ue4m3_to_fp32` (×0.5).
+- **Tool-call parsing verified (Qwen3-0.6B, GPU, release, 2 slots, ctx 1024):** OpenAI
+  `/v1/chat/completions` with a `get_weather` tool returned HTTP 200 `finish_reason:"tool_calls"`,
+  `content:null`, and `tool_calls:[{"id":"call_...","type":"function","function":{"name":
+  "get_weather","arguments":"{\"city\":\"Paris\"}"}}]` (`completion_tokens:19`); streaming returned
+  role chunk → `delta.tool_calls` chunk → finish_reason `tool_calls` → usage chunk with
+  `cached_tokens:163` → `[DONE]`, with no `<tool_call>` markup leaked. Anthropic `/v1/messages`
+  returned a `tool_use` block (`input:{"city":"Paris"}`, `stop_reason:"tool_use"`), and streaming
+  produced `message_start` → `content_block_start(tool_use)` → `input_json_delta` →
+  `content_block_stop` → `message_delta(stop_reason:"tool_use")` → `message_stop`. Two-turn
+  histories (assistant tool call + tool result) returned HTTP 200 final answers on both APIs; plain
+  no-tool chat and `/v1/completions` were unchanged. Serve tests: 36 pass (23 new parser/API/SSE
+  tests). A serve-side template fallback rewrites `.strip()/.lstrip()/.rstrip()` to `trim` when
+  minijinja reports the missing method (needed for Qwen3 tool-history templates).
 - **Prompt cache & 6-agent concurrency verified (Qwen2.5-0.5B, GPU, 6 slots, ctx 1024):** repeated
   completion reused 4 cached prompt tokens; multi-turn chat reused 40; Anthropic reported
   `cache_read_input_tokens: 35`; `/v1/cache/clear` cleared slot caches; six concurrent agents all

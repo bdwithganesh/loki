@@ -24,6 +24,7 @@ use crate::common::{
 };
 use crate::state::{openai_error, AppState, RequestId};
 use crate::stream::{collect_generation, guarded_stream, spawn_generation, GenMessage};
+use crate::tools::{self, ParsedToolCalls, StreamAction, StreamToolParser};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct StreamOptions {
@@ -437,16 +438,53 @@ fn sse_response(
     resp
 }
 
-fn chat_completion_json(id: String, created: i64, model: &str, output: &GenerationOutput) -> Value {
+fn chat_completion_json(
+    id: String,
+    created: i64,
+    model: &str,
+    output: &GenerationOutput,
+    parsed: Option<&ParsedToolCalls>,
+) -> Value {
+    let calls = parsed.map(|p| p.calls.as_slice()).unwrap_or(&[]);
+    let content = if calls.is_empty() {
+        output.content.as_str()
+    } else {
+        parsed.map(|p| p.text.as_str()).unwrap_or("")
+    };
     let mut msg = Map::new();
     msg.insert("role".into(), Value::String("assistant".into()));
-    msg.insert("content".into(), Value::String(output.content.clone()));
+    if !calls.is_empty() && content.is_empty() {
+        msg.insert("content".into(), Value::Null);
+    } else {
+        msg.insert("content".into(), Value::String(content.to_string()));
+    }
     if !output.reasoning.is_empty() {
         msg.insert(
             "reasoning_content".into(),
             Value::String(output.reasoning.clone()),
         );
     }
+    if !calls.is_empty() {
+        let tool_calls: Vec<Value> = calls
+            .iter()
+            .map(|call| {
+                json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": {
+                        "name": call.name,
+                        "arguments": call.arguments,
+                    },
+                })
+            })
+            .collect();
+        msg.insert("tool_calls".into(), Value::Array(tool_calls));
+    }
+    let finish_reason = if calls.is_empty() {
+        openai_finish_reason(output.finish_reason)
+    } else {
+        "tool_calls"
+    };
     json!({
         "id": id,
         "object": "chat.completion",
@@ -456,7 +494,7 @@ fn chat_completion_json(id: String, created: i64, model: &str, output: &Generati
             "index": 0,
             "message": Value::Object(msg),
             "logprobs": null,
-            "finish_reason": openai_finish_reason(output.finish_reason),
+            "finish_reason": finish_reason,
         }],
         "usage": usage_json(&output.stats),
         "seed": output.stats.seed,
@@ -491,6 +529,7 @@ fn chat_sse_stream(
     created: i64,
     model: String,
     include_usage: bool,
+    parse_tools: bool,
 ) -> Response {
     let first_json = chat_delta_chunk(
         &id,
@@ -505,21 +544,99 @@ fn chat_sse_stream(
 
     let id_rest = id.clone();
     let model_rest = model.clone();
+    let mut parser = if parse_tools {
+        Some(StreamToolParser::new("call_"))
+    } else {
+        None
+    };
+    let mut saw_content = false;
     let rest = guarded_stream(rx, guard).flat_map(move |msg| {
         let mut events: Vec<Result<Event, Infallible>> = Vec::new();
         match msg {
             GenMessage::Event(loki_engine::StreamEvent::Delta { text, reasoning }) => {
-                let delta = if reasoning {
-                    json!({"reasoning_content": text})
+                if reasoning {
+                    let delta = json!({"reasoning_content": text});
+                    let chunk = chat_delta_chunk(&id_rest, created, &model_rest, delta, None);
+                    events.push(Ok(Event::default().data(chunk.to_string())));
+                } else if let Some(parser) = parser.as_mut() {
+                    saw_content = true;
+                    for action in parser.feed(&text) {
+                        match action {
+                            StreamAction::Text(piece) => {
+                                if !piece.is_empty() {
+                                    let delta = json!({"content": piece});
+                                    let chunk = chat_delta_chunk(
+                                        &id_rest,
+                                        created,
+                                        &model_rest,
+                                        delta,
+                                        None,
+                                    );
+                                    events.push(Ok(Event::default().data(chunk.to_string())));
+                                }
+                            }
+                        }
+                    }
                 } else {
-                    json!({"content": text})
-                };
-                let chunk = chat_delta_chunk(&id_rest, created, &model_rest, delta, None);
-                events.push(Ok(Event::default().data(chunk.to_string())));
+                    saw_content = true;
+                    let delta = json!({"content": text});
+                    let chunk = chat_delta_chunk(&id_rest, created, &model_rest, delta, None);
+                    events.push(Ok(Event::default().data(chunk.to_string())));
+                }
             }
             GenMessage::Event(loki_engine::StreamEvent::Done(_)) => {}
             GenMessage::Finished(Ok(output)) => {
-                let finish = openai_finish_reason(output.finish_reason);
+                let mut calls = Vec::new();
+                if let Some(active) = parser.as_mut() {
+                    if !saw_content && !output.content.is_empty() {
+                        for action in active.feed(&output.content) {
+                            match action {
+                                StreamAction::Text(piece) => {
+                                    if !piece.is_empty() {
+                                        let delta = json!({"content": piece});
+                                        let chunk = chat_delta_chunk(
+                                            &id_rest,
+                                            created,
+                                            &model_rest,
+                                            delta,
+                                            None,
+                                        );
+                                        events.push(Ok(Event::default().data(chunk.to_string())));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(active) = parser.take() {
+                    let finish = active.finish();
+                    if !finish.text.is_empty() {
+                        let delta = json!({"content": finish.text});
+                        let chunk = chat_delta_chunk(&id_rest, created, &model_rest, delta, None);
+                        events.push(Ok(Event::default().data(chunk.to_string())));
+                    }
+                    calls = finish.calls;
+                }
+                for (idx, call) in calls.iter().enumerate() {
+                    let delta = json!({
+                        "tool_calls": [{
+                            "index": idx,
+                            "id": call.id,
+                            "type": "function",
+                            "function": {
+                                "name": call.name,
+                                "arguments": call.arguments,
+                            },
+                        }]
+                    });
+                    let chunk = chat_delta_chunk(&id_rest, created, &model_rest, delta, None);
+                    events.push(Ok(Event::default().data(chunk.to_string())));
+                }
+                let finish = if calls.is_empty() {
+                    openai_finish_reason(output.finish_reason)
+                } else {
+                    "tool_calls"
+                };
                 let mut chunk =
                     chat_delta_chunk(&id_rest, created, &model_rest, json!({}), Some(finish));
                 if include_usage {
@@ -619,7 +736,7 @@ pub async fn chat_completions(
         Err(msg) => return bad_request("invalid_request_error", msg, &rid),
     };
     let opts = build_chat_options(&req);
-    let prompt = match engine.render_chat(&messages, &opts) {
+    let prompt = match crate::common::render_chat_compat(&engine, &messages, &opts) {
         Ok(p) => p,
         Err(e) => return engine_error(&e, &rid),
     };
@@ -650,6 +767,10 @@ pub async fn chat_completions(
     let created = unix_now();
     let id = new_id("chatcmpl-");
     let model = state.model_alias();
+    let parse_tools = tools::tools_parse_enabled(
+        tools::openai_tools_present(&req.tools),
+        req.tool_choice.as_ref(),
+    );
 
     if zero {
         let out = zero_output(prompt_ids.len(), params.seed.unwrap_or(0));
@@ -657,7 +778,7 @@ pub async fn chat_completions(
         if streaming {
             return chat_zero_stream(id, created, model, out, include_usage);
         }
-        return Json(chat_completion_json(id, created, &model, &out)).into_response();
+        return Json(chat_completion_json(id, created, &model, &out, None)).into_response();
     }
 
     let gen_req = GenerateRequest {
@@ -669,10 +790,24 @@ pub async fn chat_completions(
     state.begin_request(&rid.0, prompt_ids.len());
     let (rx, guard) = spawn_generation(state.clone(), engine, gen_req);
     if streaming {
-        chat_sse_stream(rx, guard, id, created, model, include_usage)
+        chat_sse_stream(rx, guard, id, created, model, include_usage, parse_tools)
     } else {
         match collect_generation(rx, guard).await {
-            Ok(out) => Json(chat_completion_json(id, created, &model, &out)).into_response(),
+            Ok(out) => {
+                let parsed = if parse_tools {
+                    Some(tools::parse_tool_calls(&out.content))
+                } else {
+                    None
+                };
+                Json(chat_completion_json(
+                    id,
+                    created,
+                    &model,
+                    &out,
+                    parsed.as_ref(),
+                ))
+                .into_response()
+            }
             Err(err) => engine_error(&err, &rid),
         }
     }
@@ -1184,5 +1319,305 @@ mod tests {
         assert!(validate_chat_request(&req).is_err());
         req.response_format = Some(json!({"type": "text"}));
         assert!(validate_chat_request(&req).is_ok());
+    }
+
+    fn test_output(
+        content: &str,
+        reasoning: &str,
+        finish_reason: FinishReason,
+    ) -> GenerationOutput {
+        GenerationOutput {
+            content: content.to_string(),
+            reasoning: reasoning.to_string(),
+            finish_reason,
+            stats: GenerationStats {
+                prompt_tokens: 5,
+                completion_tokens: 2,
+                prompt_ms: 1.0,
+                decode_ms: 1.0,
+                tokens_per_second: 2.0,
+                finish_reason,
+                seed: 7,
+                stop_sequence: None,
+                cached_prompt_tokens: 0,
+            },
+            tokens: Vec::new(),
+        }
+    }
+
+    async fn run_chat_stream(
+        messages: Vec<GenMessage>,
+        include_usage: bool,
+        parse_tools: bool,
+    ) -> Vec<Value> {
+        let (tx, rx) = tokio::sync::mpsc::channel(messages.len() + 4);
+        for msg in messages {
+            tx.send(msg).await.unwrap();
+        }
+        drop(tx);
+        let resp = chat_sse_stream(
+            rx,
+            crate::stream::CancelGuard::for_test(),
+            "chatcmpl-test".to_string(),
+            123,
+            "test-model".to_string(),
+            include_usage,
+            parse_tools,
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        let mut out = Vec::new();
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("data: ") {
+                if rest.trim() == "[DONE]" {
+                    out.push(Value::String("[DONE]".to_string()));
+                } else if let Ok(v) = serde_json::from_str::<Value>(rest) {
+                    out.push(v);
+                }
+            }
+        }
+        out
+    }
+
+    fn content_delta(text: &str, reasoning: bool) -> GenMessage {
+        GenMessage::Event(loki_engine::StreamEvent::Delta {
+            text: text.to_string(),
+            reasoning,
+        })
+    }
+
+    #[test]
+    fn non_stream_response_parses_tool_calls() {
+        let output = test_output(
+            "Let me check.\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>",
+            "thinking about weather",
+            FinishReason::Stop,
+        );
+        let parsed = tools::parse_tool_calls(&output.content);
+        let json = chat_completion_json("chatcmpl-1".into(), 99, "m", &output, Some(&parsed));
+        assert_eq!(json["id"], "chatcmpl-1");
+        assert_eq!(json["object"], "chat.completion");
+        assert_eq!(json["created"], 99);
+        assert_eq!(json["model"], "m");
+        assert_eq!(json["choices"][0]["finish_reason"], "tool_calls");
+        assert!(json["choices"][0]["logprobs"].is_null());
+        let msg = &json["choices"][0]["message"];
+        assert_eq!(msg["role"], "assistant");
+        assert_eq!(msg["content"], "Let me check.");
+        assert_eq!(msg["reasoning_content"], "thinking about weather");
+        let calls = msg["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["type"], "function");
+        assert!(calls[0]["id"].as_str().unwrap().starts_with("call_"));
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        assert_eq!(calls[0]["function"]["arguments"], "{\"city\":\"Paris\"}");
+        assert_eq!(json["usage"]["completion_tokens"], 2);
+        assert_eq!(json["seed"], 7);
+
+        // Tool-call-only content becomes null and overrides finish_reason length.
+        let only = test_output(
+            "<tool_call>{\"name\":\"ping\",\"arguments\":{}}</tool_call>",
+            "",
+            FinishReason::Length,
+        );
+        let parsed = tools::parse_tool_calls(&only.content);
+        let json = chat_completion_json("id".into(), 1, "m", &only, Some(&parsed));
+        let msg = &json["choices"][0]["message"];
+        assert!(msg["content"].is_null());
+        assert!(msg.get("reasoning_content").is_none());
+        assert_eq!(json["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(
+            msg["tool_calls"][0]["function"]["arguments"],
+            "{}".to_string()
+        );
+    }
+
+    #[test]
+    fn non_stream_without_tools_or_markup_is_unchanged() {
+        let raw = "Hello <tool_call>{\"name\":\"x\"}</tool_call>";
+        let output = test_output(raw, "", FinishReason::Stop);
+        let json = chat_completion_json("id".into(), 1, "m", &output, None);
+        let msg = &json["choices"][0]["message"];
+        assert_eq!(msg["content"], raw);
+        assert!(msg.get("tool_calls").is_none());
+        assert_eq!(json["choices"][0]["finish_reason"], "stop");
+
+        // Parsing enabled but no markup: same response.
+        let plain = test_output("plain answer", "", FinishReason::Length);
+        let parsed = tools::parse_tool_calls(&plain.content);
+        let json = chat_completion_json("id".into(), 1, "m", &plain, Some(&parsed));
+        assert_eq!(json["choices"][0]["message"]["content"], "plain answer");
+        assert!(json["choices"][0]["message"]
+            .as_object()
+            .unwrap()
+            .get("tool_calls")
+            .is_none());
+        assert_eq!(json["choices"][0]["finish_reason"], "length");
+    }
+
+    #[test]
+    fn request_parses_tools_and_tool_choice() {
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "weather?"}],
+            "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+            "tool_choice": "auto"
+        }))
+        .unwrap();
+        let present = tools::openai_tools_present(&req.tools);
+        assert!(present);
+        assert!(tools::tools_parse_enabled(
+            present,
+            req.tool_choice.as_ref()
+        ));
+
+        let none_req: ChatCompletionRequest = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "weather?"}],
+            "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+            "tool_choice": "none"
+        }))
+        .unwrap();
+        assert!(!tools::tools_parse_enabled(
+            tools::openai_tools_present(&none_req.tools),
+            none_req.tool_choice.as_ref()
+        ));
+
+        let no_tools: ChatCompletionRequest = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        assert!(!tools::tools_parse_enabled(
+            tools::openai_tools_present(&no_tools.tools),
+            no_tools.tool_choice.as_ref()
+        ));
+    }
+
+    #[tokio::test]
+    async fn stream_emits_tool_call_chunks_without_markup_leak() {
+        let content = "Let me check. <tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>";
+        let output = test_output(content, "", FinishReason::Stop);
+        let messages = vec![
+            content_delta("Let me check. <tool", false),
+            content_delta(
+                "_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>",
+                false,
+            ),
+            GenMessage::Event(loki_engine::StreamEvent::Done(output.stats.clone())),
+            GenMessage::Finished(Ok(output)),
+        ];
+        let chunks = run_chat_stream(messages, true, true).await;
+        let mut content_text = String::new();
+        let mut tool_chunks = Vec::new();
+        let mut finish_reason = None;
+        let mut saw_usage_chunk = false;
+        let mut saw_done = false;
+        for chunk in &chunks {
+            if chunk == "[DONE]" {
+                saw_done = true;
+                continue;
+            }
+            if chunk["choices"]
+                .as_array()
+                .map(|a| a.is_empty())
+                .unwrap_or(false)
+            {
+                if chunk.get("usage").is_some() {
+                    saw_usage_chunk = true;
+                }
+                continue;
+            }
+            let choice = &chunk["choices"][0];
+            if let Some(text) = choice["delta"]["content"].as_str() {
+                content_text.push_str(text);
+            }
+            if let Some(calls) = choice["delta"]["tool_calls"].as_array() {
+                tool_chunks.extend(calls.iter().cloned());
+            }
+            if let Some(reason) = choice["finish_reason"].as_str() {
+                finish_reason = Some(reason.to_string());
+            }
+        }
+        assert_eq!(content_text, "Let me check.");
+        assert!(!content_text.contains("<tool_call>"));
+        assert_eq!(tool_chunks.len(), 1);
+        let call = &tool_chunks[0];
+        assert_eq!(call["index"], 0);
+        assert_eq!(call["type"], "function");
+        assert!(call["id"].as_str().unwrap().starts_with("call_"));
+        assert_eq!(call["function"]["name"], "get_weather");
+        assert_eq!(call["function"]["arguments"], "{\"city\":\"Paris\"}");
+        assert_eq!(finish_reason.as_deref(), Some("tool_calls"));
+        assert!(saw_usage_chunk);
+        assert!(saw_done);
+        // Raw SSE bytes do not contain tool markup in content deltas.
+        let raw_chunks_json = chunks
+            .iter()
+            .filter(|c| *c != "[DONE]")
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!raw_chunks_json.contains("<tool_call>"));
+    }
+
+    #[tokio::test]
+    async fn stream_parses_finished_output_fallback_and_multiple_calls() {
+        let content = "<tool_call>{\"name\":\"a\",\"arguments\":{}}</tool_call>\n<tool_call>{\"name\":\"b\",\"arguments\":{\"x\":1}}</tool_call>";
+        let output = test_output(content, "", FinishReason::Stop);
+        // Only a Finished message (no deltas): parser falls back to output.content.
+        let messages = vec![GenMessage::Finished(Ok(output))];
+        let chunks = run_chat_stream(messages, false, true).await;
+        let mut calls = Vec::new();
+        let mut finish_reason = None;
+        for chunk in &chunks {
+            if chunk == "[DONE]" {
+                continue;
+            }
+            if let Some(choices) = chunk["choices"].as_array() {
+                if choices.is_empty() {
+                    continue;
+                }
+                let choice = &choices[0];
+                if let Some(arr) = choice["delta"]["tool_calls"].as_array() {
+                    calls.extend(arr.iter().cloned());
+                }
+                if let Some(r) = choice["finish_reason"].as_str() {
+                    finish_reason = Some(r.to_string());
+                }
+            }
+        }
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["index"], 0);
+        assert_eq!(calls[1]["index"], 1);
+        assert_eq!(calls[0]["function"]["name"], "a");
+        assert_eq!(calls[1]["function"]["name"], "b");
+        assert_eq!(finish_reason.as_deref(), Some("tool_calls"));
+    }
+
+    #[tokio::test]
+    async fn stream_without_tools_leaves_markup_as_text() {
+        let content = "hi <tool_call>{\"name\":\"x\",\"arguments\":{}}</tool_call>";
+        let output = test_output(content, "", FinishReason::Stop);
+        let messages = vec![
+            content_delta(content, false),
+            GenMessage::Finished(Ok(output)),
+        ];
+        let chunks = run_chat_stream(messages, false, false).await;
+        let mut text = String::new();
+        let mut finish_reason = None;
+        for chunk in &chunks {
+            if chunk == "[DONE]" {
+                continue;
+            }
+            let choice = &chunk["choices"][0];
+            if let Some(t) = choice["delta"]["content"].as_str() {
+                text.push_str(t);
+            }
+            if let Some(r) = choice["finish_reason"].as_str() {
+                finish_reason = Some(r.to_string());
+            }
+        }
+        assert_eq!(text, content);
+        assert_eq!(finish_reason.as_deref(), Some("stop"));
     }
 }

@@ -6,6 +6,7 @@ pub mod messages;
 pub mod openai;
 pub mod state;
 pub mod stream;
+mod tools;
 
 use std::future::IntoFuture;
 use std::path::PathBuf;

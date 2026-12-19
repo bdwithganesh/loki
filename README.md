@@ -63,6 +63,17 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   SentencePiece (`llama`) vocabularies, including streaming UTF-8-safe decode.
 - **Chat:** minijinja chat templates embedded in the GGUF (ChatML fallback), `thinking` reasoning
   parsing for Qwen3-style `...` output, and tool definitions passed to templates.
+- **Tool calling (Qwen/Hermes `<tool_call>` markup):** parses generated
+  `<tool_call>{"name": "...", "arguments": {...}}</tool_call>` blocks (one or more calls, pretty or
+  compact JSON, nested braces, escaped quotes; malformed blocks stay literal text) into OpenAI
+  `message.tool_calls` with `finish_reason: "tool_calls"` and streaming `delta.tool_calls` chunks,
+  and Anthropic `tool_use` content blocks with `stop_reason: "tool_use"` and streaming
+  `content_block_start` / `input_json_delta` / `content_block_stop` events. Parsing only runs when
+  the request supplies non-empty `tools` and `tool_choice` is not `"none"`; assistant tool calls
+  plus `role:"tool"`/`tool_call_id` (OpenAI) and `tool_use`/`tool_result` (Anthropic) history
+  round-trips through the chat templates. A serve-side compatibility fallback rewrites
+  `.strip()`/`.lstrip()`/`.rstrip()` used by some templates (e.g. Qwen3 tool history) to Jinja
+  `trim` when minijinja reports the missing string method.
 - **Sampling:** temperature, top-k, top-p, min-p, repetition / frequency / presence penalties,
   deterministic seeds, stop strings and stop token ids, `ignore_eos`.
 - **Server:** OpenAI `/v1/chat/completions`, `/v1/completions`; Anthropic `/v1/messages`,
@@ -340,8 +351,13 @@ llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic
   multi-model router, or WebUI.
 - Models outside `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral` are rejected with an explicit
   `UnsupportedArchitecture` error (for example Gemma, DeepSeek, Mistral 3/5, Flint, Inkling, Qwen4).
-- Generated tool-call markup is returned as text (templates receive tool definitions, but tool calls
-  are not parsed into structured `tool_calls`).
+- **Tool-call parsing covers `<tool_call>` blocks only:** markup from Qwen2.5/Qwen3/Hermes-style
+  templates is parsed into OpenAI `tool_calls` / Anthropic `tool_use`; bare JSON without tags,
+  Llama-3 `<|python_tag|>` / Mistral `[TOOL_CALLS]` native formats, code-fence-wrapped JSON, and
+  grammar/`tool_choice` constraint enforcement are not implemented (`tool_choice: "none"` disables
+  parsing; other `tool_choice` values do not constrain the model). Streaming holds tool-call payloads
+  until the block/stream ends (text around calls streams live) and emits each call's arguments in a
+  single delta rather than incremental argument JSON deltas. Malformed blocks are returned as text.
 
 See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported upstream features.
 

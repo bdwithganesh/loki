@@ -20,6 +20,7 @@ use crate::common::{classify_engine_error, new_id};
 use crate::openai::apply_common_sampling;
 use crate::state::{anthropic_error, AppState, RequestId};
 use crate::stream::{collect_generation, guarded_stream, spawn_generation, GenMessage};
+use crate::tools::{self, ParsedToolCalls, StreamAction, StreamToolParser};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AnthropicMessage {
@@ -423,10 +424,11 @@ fn prepare_prompt(engine: &Engine, req: &MessagesRequest) -> Result<AnthropicPro
             messages.pop();
         }
     }
-    let mut prompt = engine.render_chat(&messages, &opts).map_err(|e| match e {
-        EngineError::Template(msg) => format!("chat template failed: {msg}"),
-        other => other.to_string(),
-    })?;
+    let mut prompt =
+        crate::common::render_chat_compat(engine, &messages, &opts).map_err(|e| match e {
+            EngineError::Template(msg) => format!("chat template failed: {msg}"),
+            other => other.to_string(),
+        })?;
     if let Some(text) = prefill {
         prompt.push_str(&text);
     }
@@ -486,7 +488,18 @@ fn anthropic_usage(stats: &loki_engine::GenerationStats) -> Value {
     })
 }
 
-fn anthropic_message_json(id: &str, model: &str, output: &GenerationOutput) -> Value {
+fn anthropic_message_json(
+    id: &str,
+    model: &str,
+    output: &GenerationOutput,
+    parsed: Option<&ParsedToolCalls>,
+) -> Value {
+    let calls = parsed.map(|p| p.calls.as_slice()).unwrap_or(&[]);
+    let remaining = if calls.is_empty() {
+        output.content.as_str()
+    } else {
+        parsed.map(|p| p.text.as_str()).unwrap_or("")
+    };
     let mut content: Vec<Value> = Vec::new();
     if !output.reasoning.is_empty() {
         content.push(json!({
@@ -495,10 +508,26 @@ fn anthropic_message_json(id: &str, model: &str, output: &GenerationOutput) -> V
             "signature": "loki-reasoning.v1",
         }));
     }
-    if !output.content.is_empty() || content.is_empty() {
+    if !calls.is_empty() {
+        if !remaining.is_empty() {
+            content.push(json!({"type": "text", "text": remaining}));
+        }
+        for call in calls {
+            content.push(json!({
+                "type": "tool_use",
+                "id": call.id,
+                "name": call.name,
+                "input": call.input,
+            }));
+        }
+    } else if !output.content.is_empty() || content.is_empty() {
         content.push(json!({"type": "text", "text": output.content}));
     }
-    let (reason, seq) = stop_reason(output);
+    let (reason, seq) = if calls.is_empty() {
+        stop_reason(output)
+    } else {
+        ("tool_use", None)
+    };
     json!({
         "id": id,
         "type": "message",
@@ -524,10 +553,12 @@ struct StreamState {
     text_open: bool,
     text_index: usize,
     had_block: bool,
+    parser: Option<StreamToolParser>,
+    saw_content: bool,
 }
 
 impl StreamState {
-    fn new() -> Self {
+    fn new(parse_tools: bool) -> Self {
         Self {
             next_index: 0,
             thinking_open: false,
@@ -535,6 +566,12 @@ impl StreamState {
             text_open: false,
             text_index: 0,
             had_block: false,
+            parser: if parse_tools {
+                Some(StreamToolParser::new("toolu_"))
+            } else {
+                None
+            },
+            saw_content: false,
         }
     }
 
@@ -558,6 +595,31 @@ impl StreamState {
             events.push(anthropic_sse_event("content_block_stop", stop));
             self.text_open = false;
         }
+    }
+
+    fn push_text(&mut self, text: String, events: &mut Vec<Result<Event, Infallible>>) {
+        if text.is_empty() {
+            return;
+        }
+        self.close_thinking(events);
+        if !self.text_open {
+            self.text_open = true;
+            self.had_block = true;
+            self.text_index = self.next_index;
+            self.next_index += 1;
+            let start = json!({
+                "type": "content_block_start",
+                "index": self.text_index,
+                "content_block": {"type": "text", "text": ""},
+            });
+            events.push(anthropic_sse_event("content_block_start", start));
+        }
+        let delta = json!({
+            "type": "content_block_delta",
+            "index": self.text_index,
+            "delta": {"type": "text_delta", "text": text},
+        });
+        events.push(anthropic_sse_event("content_block_delta", delta));
     }
 
     fn process(&mut self, msg: GenMessage) -> Vec<Result<Event, Infallible>> {
@@ -588,32 +650,72 @@ impl StreamState {
                     });
                     events.push(anthropic_sse_event("content_block_delta", delta));
                 } else {
-                    self.close_thinking(&mut events);
-                    if !self.text_open {
-                        self.text_open = true;
-                        self.had_block = true;
-                        self.text_index = self.next_index;
-                        self.next_index += 1;
-                        let start = json!({
-                            "type": "content_block_start",
-                            "index": self.text_index,
-                            "content_block": {"type": "text", "text": ""},
-                        });
-                        events.push(anthropic_sse_event("content_block_start", start));
+                    let actions = if let Some(parser) = self.parser.as_mut() {
+                        self.saw_content = true;
+                        parser.feed(&text)
+                    } else {
+                        vec![StreamAction::Text(text)]
+                    };
+                    for action in actions {
+                        match action {
+                            StreamAction::Text(piece) => self.push_text(piece, &mut events),
+                        }
                     }
-                    let delta = json!({
-                        "type": "content_block_delta",
-                        "index": self.text_index,
-                        "delta": {"type": "text_delta", "text": text},
-                    });
-                    events.push(anthropic_sse_event("content_block_delta", delta));
                 }
             }
             GenMessage::Event(StreamEvent::Done(_)) => {}
             GenMessage::Finished(Ok(output)) => {
+                let mut fallback_actions = Vec::new();
+                if let Some(parser) = self.parser.as_mut() {
+                    if !self.saw_content && !output.content.is_empty() {
+                        fallback_actions = parser.feed(&output.content);
+                    }
+                }
+                for action in fallback_actions {
+                    match action {
+                        StreamAction::Text(piece) => self.push_text(piece, &mut events),
+                    }
+                }
+                let mut calls = Vec::new();
+                if let Some(parser) = self.parser.take() {
+                    let finish = parser.finish();
+                    if !finish.text.is_empty() {
+                        self.push_text(finish.text, &mut events);
+                    }
+                    calls = finish.calls;
+                }
                 self.close_thinking(&mut events);
                 self.close_text(&mut events);
-                if !self.had_block {
+                let has_tool_calls = !calls.is_empty();
+                if has_tool_calls {
+                    for call in calls {
+                        let idx = self.next_index;
+                        self.next_index += 1;
+                        self.had_block = true;
+                        let start = json!({
+                            "type": "content_block_start",
+                            "index": idx,
+                            "content_block": {
+                                "type": "tool_use",
+                                "id": call.id,
+                                "name": call.name,
+                                "input": {},
+                            },
+                        });
+                        events.push(anthropic_sse_event("content_block_start", start));
+                        let delta = json!({
+                            "type": "content_block_delta",
+                            "index": idx,
+                            "delta": {
+                                "type": "input_json_delta",
+                                "partial_json": call.arguments,
+                            },
+                        });
+                        events.push(anthropic_sse_event("content_block_delta", delta));
+                        let stop = json!({"type": "content_block_stop", "index": idx});
+                        events.push(anthropic_sse_event("content_block_stop", stop));
+                    }
+                } else if !self.had_block {
                     self.text_index = 0;
                     self.next_index = 1;
                     let start = json!({
@@ -625,7 +727,11 @@ impl StreamState {
                     let stop = json!({"type": "content_block_stop", "index": 0});
                     events.push(anthropic_sse_event("content_block_stop", stop));
                 }
-                let (reason, seq) = stop_reason(&output);
+                let (reason, seq) = if has_tool_calls {
+                    ("tool_use", None)
+                } else {
+                    stop_reason(&output)
+                };
                 let delta = json!({
                     "type": "message_delta",
                     "delta": {"stop_reason": reason, "stop_sequence": seq},
@@ -672,6 +778,7 @@ fn anthropic_sse_stream(
     id: String,
     model: String,
     prompt_tokens: usize,
+    parse_tools: bool,
 ) -> Response {
     let start = json!({
         "type": "message_start",
@@ -688,7 +795,7 @@ fn anthropic_sse_stream(
     });
     let first = stream::once(async move { anthropic_sse_event("message_start", start) });
     let inner = Box::pin(guarded_stream(rx, guard));
-    let state = StreamState::new();
+    let state = StreamState::new(parse_tools);
     let rest = stream::unfold((inner, state), |(mut inner, mut st)| async move {
         loop {
             match inner.next().await {
@@ -749,6 +856,10 @@ pub async fn messages(
     let alias = state.model_alias();
     let model = req.model.clone().filter(|m| !m.is_empty()).unwrap_or(alias);
     let id = new_id("msg_");
+    let parse_tools = tools::tools_parse_enabled(
+        req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false),
+        req.tool_choice.as_ref(),
+    );
     let gen_req = GenerateRequest {
         prompt: prepared.prompt,
         prompt_tokens: Some(prepared.prompt_ids.clone()),
@@ -758,10 +869,17 @@ pub async fn messages(
     state.begin_request(&rid.0, prepared.prompt_ids.len());
     let (rx, guard) = spawn_generation(state.clone(), engine, gen_req);
     if streaming {
-        anthropic_sse_stream(rx, guard, id, model, prepared.prompt_ids.len())
+        anthropic_sse_stream(rx, guard, id, model, prepared.prompt_ids.len(), parse_tools)
     } else {
         match collect_generation(rx, guard).await {
-            Ok(out) => Json(anthropic_message_json(&id, &model, &out)).into_response(),
+            Ok(out) => {
+                let parsed = if parse_tools {
+                    Some(tools::parse_tool_calls_with_prefix(&out.content, "toolu_"))
+                } else {
+                    None
+                };
+                Json(anthropic_message_json(&id, &model, &out, parsed.as_ref())).into_response()
+            }
             Err(err) => engine_anthropic_error(&err, &rid),
         }
     }
@@ -921,5 +1039,267 @@ mod tests {
         out.finish_reason = FinishReason::Length;
         out.stats.finish_reason = FinishReason::Length;
         assert_eq!(stop_reason(&out), ("max_tokens", None));
+    }
+
+    fn test_output(
+        content: &str,
+        reasoning: &str,
+        finish_reason: FinishReason,
+    ) -> GenerationOutput {
+        GenerationOutput {
+            content: content.to_string(),
+            reasoning: reasoning.to_string(),
+            finish_reason,
+            stats: loki_engine::GenerationStats {
+                prompt_tokens: 5,
+                completion_tokens: 2,
+                prompt_ms: 1.0,
+                decode_ms: 1.0,
+                tokens_per_second: 2.0,
+                finish_reason,
+                seed: 7,
+                stop_sequence: None,
+                cached_prompt_tokens: 0,
+            },
+            tokens: Vec::new(),
+        }
+    }
+
+    fn content_delta(text: &str, reasoning: bool) -> GenMessage {
+        GenMessage::Event(StreamEvent::Delta {
+            text: text.to_string(),
+            reasoning,
+        })
+    }
+
+    async fn run_anthropic_stream(
+        messages: Vec<GenMessage>,
+        parse_tools: bool,
+    ) -> Vec<(String, Value)> {
+        let (tx, rx) = tokio::sync::mpsc::channel(messages.len() + 4);
+        for msg in messages {
+            tx.send(msg).await.unwrap();
+        }
+        drop(tx);
+        let resp = anthropic_sse_stream(
+            rx,
+            crate::stream::CancelGuard::for_test(),
+            "msg_test".to_string(),
+            "test-model".to_string(),
+            5,
+            parse_tools,
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        let mut out = Vec::new();
+        let mut event_name = String::new();
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("event: ") {
+                event_name = rest.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("data: ") {
+                if let Ok(v) = serde_json::from_str::<Value>(rest.trim()) {
+                    out.push((event_name.clone(), v));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn non_stream_tool_use_blocks_and_stop_reason() {
+        let output = test_output(
+            "Checking.\n<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>",
+            "",
+            FinishReason::Stop,
+        );
+        let parsed = tools::parse_tool_calls_with_prefix(&output.content, "toolu_");
+        let json = anthropic_message_json("msg_1", "m", &output, Some(&parsed));
+        assert_eq!(json["id"], "msg_1");
+        assert_eq!(json["type"], "message");
+        assert_eq!(json["role"], "assistant");
+        assert_eq!(json["model"], "m");
+        assert_eq!(json["stop_reason"], "tool_use");
+        assert!(json["stop_sequence"].is_null());
+        let content = json["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[0]["text"], "Checking.");
+        assert_eq!(content[1]["type"], "tool_use");
+        assert!(content[1]["id"].as_str().unwrap().starts_with("toolu_"));
+        assert_eq!(content[1]["name"], "get_weather");
+        assert_eq!(content[1]["input"], json!({"city": "Paris"}));
+        assert_eq!(json["usage"]["input_tokens"], 5);
+        assert_eq!(json["usage"]["output_tokens"], 2);
+
+        // Thinking block first, then tool_use; no empty text block; overrides stop_reason.
+        let only = test_output(
+            "<tool_call>{\"name\":\"ping\",\"arguments\":{}}</tool_call>",
+            "plan",
+            FinishReason::Length,
+        );
+        let parsed = tools::parse_tool_calls_with_prefix(&only.content, "toolu_");
+        let json = anthropic_message_json("msg_2", "m", &only, Some(&parsed));
+        assert_eq!(json["stop_reason"], "tool_use");
+        let content = json["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "thinking");
+        assert_eq!(content[1]["type"], "tool_use");
+        assert_eq!(content[1]["input"], json!({}));
+    }
+
+    #[test]
+    fn non_stream_without_tools_unchanged() {
+        let output = test_output("Hello", "", FinishReason::Stop);
+        let json = anthropic_message_json("msg", "m", &output, None);
+        assert_eq!(json["content"][0], json!({"type": "text", "text": "Hello"}));
+        assert_eq!(json["stop_reason"], "end_turn");
+
+        // Empty content still yields an empty text block as before.
+        let empty = test_output("", "", FinishReason::Stop);
+        let json = anthropic_message_json("msg", "m", &empty, None);
+        assert_eq!(json["content"][0], json!({"type": "text", "text": ""}));
+
+        // Tools + tool_choice none disables parsing.
+        assert!(!tools::tools_parse_enabled(
+            true,
+            Some(&json!({"type": "none"}))
+        ));
+        assert!(!tools::tools_parse_enabled(true, Some(&json!("none"))));
+        assert!(tools::tools_parse_enabled(
+            true,
+            Some(&json!({"type": "auto"}))
+        ));
+    }
+
+    #[tokio::test]
+    async fn stream_tool_call_event_sequence() {
+        let content =
+            "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>";
+        let output = test_output(content, "", FinishReason::Stop);
+        let messages = vec![
+            content_delta(content, false),
+            GenMessage::Event(StreamEvent::Done(output.stats.clone())),
+            GenMessage::Finished(Ok(output)),
+        ];
+        let events = run_anthropic_stream(messages, true).await;
+        let names: Vec<&str> = events.iter().map(|(e, _)| e.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop",
+            ]
+        );
+        let start = &events[1].1;
+        assert_eq!(start["index"], 0);
+        assert_eq!(start["content_block"]["type"], "tool_use");
+        assert!(start["content_block"]["id"]
+            .as_str()
+            .unwrap()
+            .starts_with("toolu_"));
+        assert_eq!(start["content_block"]["name"], "get_weather");
+        assert_eq!(start["content_block"]["input"], json!({}));
+        let delta = &events[2].1;
+        assert_eq!(delta["index"], 0);
+        assert_eq!(delta["delta"]["type"], "input_json_delta");
+        assert_eq!(
+            delta["delta"]["partial_json"],
+            "{\"city\":\"Paris\"}".to_string()
+        );
+        assert_eq!(events[3].1["index"], 0);
+        let msg_delta = &events[4].1;
+        assert_eq!(msg_delta["delta"]["stop_reason"], "tool_use");
+        assert!(msg_delta["delta"]["stop_sequence"].is_null());
+        assert_eq!(msg_delta["usage"]["output_tokens"], 2);
+    }
+
+    #[tokio::test]
+    async fn stream_text_and_thinking_then_tool_use_indices() {
+        let markup =
+            "<tool_call>{\"name\":\"get_time\",\"arguments\":{\"tz\":\"UTC\"}}</tool_call>";
+        let full = format!("Let me check. {markup}");
+        let output = test_output(&full, "thinking", FinishReason::Stop);
+        let messages = vec![
+            content_delta("thinking", true),
+            content_delta("Let me check. <tool", false),
+            content_delta(
+                "_call>{\"name\":\"get_time\",\"arguments\":{\"tz\":\"UTC\"}}</tool_call>",
+                false,
+            ),
+            GenMessage::Finished(Ok(output)),
+        ];
+        let events = run_anthropic_stream(messages, true).await;
+        let names: Vec<&str> = events.iter().map(|(e, _)| e.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_delta",
+                "content_block_stop",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop",
+            ]
+        );
+        assert_eq!(events[1].1["index"], 0);
+        assert_eq!(events[1].1["content_block"]["type"], "thinking");
+        assert_eq!(events[2].1["delta"]["type"], "thinking_delta");
+        // signature delta closes thinking block at index 0
+        assert_eq!(events[3].1["delta"]["type"], "signature_delta");
+        assert_eq!(events[4].1["type"], "content_block_stop");
+        assert_eq!(events[4].1["index"], 0);
+        assert_eq!(events[5].1["index"], 1);
+        assert_eq!(events[5].1["content_block"]["type"], "text");
+        assert_eq!(events[6].1["delta"]["type"], "text_delta");
+        assert_eq!(events[6].1["delta"]["text"], "Let me check.");
+        assert_eq!(events[7].1["index"], 1);
+        assert_eq!(events[8].1["index"], 2);
+        assert_eq!(events[8].1["content_block"]["type"], "tool_use");
+        assert_eq!(events[9].1["delta"]["type"], "input_json_delta");
+        assert_eq!(events[9].1["delta"]["partial_json"], "{\"tz\":\"UTC\"}");
+        assert_eq!(events[10].1["index"], 2);
+        assert_eq!(events[11].1["delta"]["stop_reason"], "tool_use");
+        // No raw markup leaked in any text delta.
+        for (_, v) in &events {
+            let s = v.to_string();
+            assert!(!s.contains("<tool_call>"));
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_without_tools_unchanged() {
+        let output = test_output("hello", "", FinishReason::Stop);
+        let messages = vec![
+            content_delta("hello", false),
+            GenMessage::Finished(Ok(output)),
+        ];
+        let events = run_anthropic_stream(messages, false).await;
+        let names: Vec<&str> = events.iter().map(|(e, _)| e.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop",
+            ]
+        );
+        assert_eq!(events[2].1["delta"]["text"], "hello");
+        assert_eq!(events[4].1["delta"]["stop_reason"], "end_turn");
     }
 }
