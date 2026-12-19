@@ -96,7 +96,7 @@ slow on large models.
 | Model suspend/resume (`--model-suspend`) | **Not ported.** `/v1/models/{id}/residency` reports `resident`, `suspend_supported: false`. |
 | Continuous batching / parallel slots / admission queue | **Partially ported.** Up to `--max-concurrency` (default 6 for `loki serve`) independent sequence slots with their own KV/scratch buffers run concurrently; GPU slots share one uploaded copy of the weights. Requests waiting when all slots are busy block in a slot queue. **Not ported:** fused multi-sequence batch kernels, shared/page-aligned KV pools, admission/overload responses, queue timeouts. |
 | Structured output (JSON schema, grammars, guided decoding, banned scripts/words) | **Partially ported (token-masked JSON object/JSON Schema subset).** `loki-engine/src/grammar.rs` exports `JsonConstraint`, `JsonState`, and `JsonTokenMasker`; the engine masks logits before every sample (greedy and sampled) using cached raw per-token byte pieces from the tokenizer (`Tokenizer::token_bytes`, matching streaming decode including SentencePiece's first-token `▁` strip) and per-grammar-state allowed-token bitsets (cache capped at 2048 entries, cleared when full). Supported schema subset: `type` (`object`/`array`/`string`/`integer`/`number`/`boolean`/`null` or a union array of these), `properties`, `required`, `additionalProperties` (boolean, default true), `items` (single schema), primitive-only `enum`/`const`; ignored annotations `title`, `description`, `$schema`, `default`, `examples`. Rejected with clear errors listing supported keywords: all other keywords (`$ref`, `$defs`, `pattern`, `format`, `anyOf`/`oneOf`/`allOf`, numeric/length/item bounds, etc.), non-primitive `enum`/`const`, non-object schemas/types, conflicting `required`/`additionalProperties:false`, >64 properties or required keys per object, nesting >32, and empty `enum`/`type` arrays. Declared property keys match their canonical JSON-encoded bytes; duplicate declared properties are pruned; commas are rejected when no further key can be emitted; extra keys (when `additionalProperties` allows) must be plain UTF-8 JSON strings without backslash escapes; `enum`/`const` use compact canonical JSON. EOS/stop tokens are masked while incomplete (allowed only at completion); standalone structural-whitespace tokens are masked to prevent indentation loops; reasoning parsing is disabled; completion stops immediately with `finish_reason: "stop"` (`length` only when the token budget truncates). JSON-object mode accepts one top-level object; schema mode accepts one top-level value matching the schema; both allow optional surrounding/embedded JSON whitespace during validation (`accepts_bytes`) and reject trailing non-whitespace. OpenAI `/v1/chat/completions` accepts `response_format` `text` (default), `json_object`, and `json_schema` (standard `json_schema.schema` wrapper with optional `name`/`strict`/`description`, or a direct schema object when `schema` is absent); streaming and non-stream both pass the compiled constraint to the engine. Constrained requests are rejected with `400 invalid_request_error` when combined with `tools`, non-empty `stop`, or `max_tokens: 0` (and the engine rejects non-empty stop strings). **Not ported:** general grammars/regex, banned scripts/words, constrained `/v1/completions`/Anthropic/llama.cpp endpoints, and schema keywords outside the subset above. Speculative decoding is disabled for constrained requests: they always take the masked non-speculative decode loop (byte-identical to `--speculative off`, zero speculative rounds), while unconstrained requests on the same server keep speculating. |
-| `logit_bias`, logprobs / prompt logprobs | **Not supported.** Non-zero `logit_bias` and `logprobs > 0` are rejected where handled; chat `logprobs: true` is rejected. |
+| `logit_bias`, logprobs / prompt logprobs | **Partially ported (generated-token logprobs + `logit_bias` on OpenAI chat/completions).** Engine `GenerateRequest` carries `logit_bias: Vec<(u32,f32)>` (finite, `[-100,100]`, ids `< n_vocab`, validated at generation start with `InvalidToken`/`InvalidSampling`) and `logprobs: Option<LogprobsConfig { top }>`; bias is added to raw logits before JSON grammar masking (mask-after-bias; a positive bias cannot resurrect a masked token) and before repetition/frequency/presence penalties. `sampler::prepare_logits` / `sample_from_prepared_logits` factor the sampling pipeline; when logprobs are requested each generated non-stop token records `TokenLogprobEntry { token_id, bytes, logprob, top: Vec<TokenLogprobTop { token_id, bytes, logprob }> }` in `GenerationOutput.token_logprobs` (`#[serde(default, skip_serializing_if = "Vec::is_empty")]`) and emits `StreamEvent::TokenLogprob(entry)` per token for streaming. Definition: log-softmax over the full vocabulary of the effective logits after logit bias, grammar mask, and repetition/frequency/presence penalties, before temperature/top-k/top-p/min-p truncation; single-pass logsumexp + top-N with chosen token guaranteed when `top > 0` (replaces the lowest-ranked entry if needed), sorted descending with ascending token-id tie-breaks; masked `-inf` entries contribute zero mass. Speculative decoding is disabled when `logit_bias` is non-empty or logprobs are requested (`speculative_rounds: 0`), keeping greedy verification untouched otherwise. Serve: `/v1/chat/completions` validates `logprobs: bool` + `top_logprobs: 0..=20` (requires `logprobs: true`; otherwise `400 invalid_request_error`), returns `choices[0].logprobs = {"content":[{"token","logprob","bytes","top_logprobs":[{"token","logprob","bytes"}]}]}` when requested and `null` otherwise; streaming attaches entries to content/reasoning chunks or emits a dedicated logprobs-only chunk for swallowed text (tool markup) while text deltas stay identical to logprobs-off. `/v1/completions` accepts legacy `logprobs: 0..=20` (`0` = chosen only, `N` = top N) and returns `choices[0].logprobs = {"tokens","token_logprobs","top_logprobs":[token→logprob maps],"text_offset"}` (null when omitted; byte offsets into choice text including echoed prompt when `echo:true`); streaming chunks carry the same shape per delta. Both endpoints accept `logit_bias` (JSON object `{"<token id>": number}` with finite values in `[-100,100]`; empty object/null allowed; malformed keys/values, out-of-range ids, or ids `>= n_vocab` return `400 invalid_request_error`). **Not ported:** prompt/input-token logprobs, logprobs on Anthropic `/v1/messages` or llama.cpp `/completion` (llama.cpp still rejects non-zero `logit_bias` and has no `n_probs`), `top_logprobs > 20`, logprobs/speculation for accepted draft rows, byte-exact `token` strings for split multi-byte UTF-8 pieces (`token` is lossy UTF-8 decode of the exact `bytes` array), and per-token legacy `top_logprobs` maps with more than the chosen token + requested top entries. |
 | Vision / video / audio / media URLs / embeddings | **Not ported.** Content parts of image/video/audio type are rejected with a clear text-only error. |
 | Reranking (`/v1/rerank`, `/rerank`) | **Not ported.** |
 | Typed decisions / System One (`/v1/systemone`, `/v1/decisions`) | **Not ported.** |
@@ -117,7 +117,7 @@ slow on large models.
 | `ignore_eos` | Implemented on OpenAI Chat/Completions and llama.cpp `/completion`. |
 | Thinking/reasoning stream split (`...`, newline markers) | Implemented (`ThinkParser`). |
 | `thinking_budget` early-close guidance, reasoning-loop guard, `post_thinking` sampling, `preserve_thinking` behavior | **Not ported.** Some fields are accepted/passed as template hints only. |
-| mirostat, typical_p, tfs_z, dynatemp, xtc, DRY, dynamic temperature, `logit_bias`, `top_n_sigma` | **Not ported.** |
+| mirostat, typical_p, tfs_z, dynatemp, xtc, DRY, dynamic temperature, `top_n_sigma` | **Not ported.** |
 | `n > 1`, `best_of` | Rejected with `400`; one completion per request. |
 | Assistant prefill (Chat Completions trailing assistant, Anthropic prefill) | Anthropic final text-only assistant message is treated as prefill; Chat Completions prefill is not special-cased. |
 | Tool-call parsing (Qwen `<tool_call>` markup, malformed recovery, code-fence handling, streaming tool deltas) | **Partially ported.** `crates/loki-serve/src/tools.rs` parses `<tool_call>` blocks containing one or more `{"name","arguments"}` JSON objects (compact/pretty JSON, nested braces, escaped quotes, multiple blocks; malformed blocks stay literal text) into OpenAI `message.tool_calls` + `finish_reason:"tool_calls"` (stream `delta.tool_calls`) and Anthropic `tool_use` blocks with `input` objects + `stop_reason:"tool_use"` (stream `content_block_start`/`input_json_delta`/`content_block_stop`). Enabled only when `tools` are present and `tool_choice != "none"`. Streaming emits text live but holds tool blocks and emits arguments in one delta at finish; streamed remaining text matches non-stream whitespace (interior whitespace around stripped blocks preserved, outer whitespace trimmed when calls are found, malformed blocks literal). Close-tag scanning is string/escape aware and incremental/linear. **Not ported:** bare JSON without tags, Llama-3 `python_tag`/Mistral `[TOOL_CALLS]` formats, code-fence-wrapped JSON, per-token argument delta streaming. |
@@ -148,8 +148,8 @@ Implemented (see `loki-serve/src/lib.rs` for routing):
   `409` busy/empty slot; see README/PORTING cache rows for snapshot format and compatibility)
 - `POST /v1/cache/clear` (also removes auto-persist files when `--prompt-cache-dir` is configured)
 - `GET /v1/models`, `GET /v1/models/{id}`, `GET /v1/models/{id}/residency`
-- `POST /v1/chat/completions` (JSON + SSE; `stream_options.include_usage`; reasoning_content; `response_format` `text`/`json_object`/`json_schema` subset)
-- `POST /v1/completions` (JSON + SSE; `echo`; stop; `stream_options.include_usage`)
+- `POST /v1/chat/completions` (JSON + SSE; `stream_options.include_usage`; reasoning_content; `logprobs`/`top_logprobs`, `logit_bias`, `response_format` `text`/`json_object`/`json_schema` subset)
+- `POST /v1/completions` (JSON + SSE; `echo`; stop; legacy `logprobs`, `logit_bias`; `stream_options.include_usage`)
 - `POST /completion`, `POST /completions` (llama.cpp shape; string/token/mixed prompt; JSON + SSE)
 - `POST /v1/messages` (Anthropic JSON + SSE with thinking/text blocks; stop sequences)
 - `POST /v1/messages/count_tokens`
@@ -210,7 +210,7 @@ tooling).
 
 ## Verification
 
-- `cargo test --workspace`: 205 unit tests pass (GGUF 70, CLI 9, tokenizer 7, engine 72, registry 4, server 43), including 10 new tests for disk-persistent prompt cache + manual slot snapshots: 5 `slot_cache` tests (payload-size formula vs `kv_cache_bytes`, snapshot header encode/decode + bad payload length rejection, bad magic/version/tokens/dimensions/truncated-header rejection, atomic file roundtrip + checksum/trailing/truncated/corrupted-header errors + missing-file distinction, deterministic model fingerprint sensitive to file size/config/metadata), 1 forward KV-cache f16+int8 canonical snapshot round-trip test (exact bytes and scale bits, head-major scale transpose, partial-layer caches, wrong-length/out-of-range rejection, larger-capacity target), 2 engine integration tests using a synthetic tiny llama GGUF (save/restore/erase, empty-slot/out-of-range/busy refusals, corrupt/missing/tampered snapshot rejection without touching slot state, auto-persist load/restart/clear/corrupt-file warnings, int8 auto-persist restart, output equality on reused prefixes), and 2 serve filename-sanitizer tests (safe names, traversal/separators/control/reserved Windows device names/length). These are on top of the prior 195 tests, including 11 new tests for constrained JSON generation: 9 engine grammar
+- `cargo test --workspace`: 264 unit tests pass (GGUF 70, CLI 9, tokenizer 7, engine 77, registry 4, server 48, loki-io 49) plus 2 loki-io doctests (266 total test cases), including 10 new logprobs/logit_bias tests: 3 sampler tests (log-softmax/top-N values, masked `-inf`, tie ordering, chosen-token inclusion and top=0; logit-bias + penalty effective logprobs and validation; bias addition/errors), 2 engine tests (bias-before-JSON-mask ordering; end-to-end logprobs capture, `TokenLogprob` stream events, serde defaults/legacy omission, and engine bias validation), and 5 serve tests (logit_bias parsing/validation, chat/completions non-stream response shapes, chat/completions streaming chunk pairing and dedicated flush chunks, and helper coverage). The prior 205 tests include 10 disk-persistent prompt cache + manual slot snapshot tests: 5 `slot_cache` tests (payload-size formula vs `kv_cache_bytes`, snapshot header encode/decode + bad payload length rejection, bad magic/version/tokens/dimensions/truncated-header rejection, atomic file roundtrip + checksum/trailing/truncated/corrupted-header errors + missing-file distinction, deterministic model fingerprint sensitive to file size/config/metadata), 1 forward KV-cache f16+int8 canonical snapshot round-trip test (exact bytes and scale bits, head-major scale transpose, partial-layer caches, wrong-length/out-of-range rejection, larger-capacity target), 2 engine integration tests using a synthetic tiny llama GGUF (save/restore/erase, empty-slot/out-of-range/busy refusals, corrupt/missing/tampered snapshot rejection without touching slot state, auto-persist load/restart/clear/corrupt-file warnings, int8 auto-persist restart, output equality on reused prefixes), and 2 serve filename-sanitizer tests (safe names, traversal/separators/control/reserved Windows device names/length). These are on top of the prior 195 tests, including 11 new tests for constrained JSON generation: 9 engine grammar
   tests (object-mode/schema subset, union types, numbers/integers, enum/const, escapes/UTF-8 split
   across token boundaries, unsupported-schema errors, duplicate/comma pruning, structural-whitespace
   masking, synthetic-vocabulary token masks and greedy generation, whitespace-padded validation)
@@ -491,6 +491,47 @@ tooling).
   stalls); a `get_weather` tool request still parsed into `finish_reason: "tool_calls"` with
   `tool_calls[0] = {"id":"call_...","type":"function","function":{"name":"get_weather",
   "arguments":"{\"city\":\"Paris\"}"}}` while reasoning stayed in `reasoning_content`.
+- **OpenAI logprobs + `logit_bias` verified (CPU, release, Qwen2.5-0.5B-Instruct, ctx 1024,
+  `temperature: 0`, `enable_thinking: false`):** Chat `/v1/chat/completions` with
+  `logprobs: true, top_logprobs: 3, max_tokens: 8` returned HTTP 200, `finish_reason: "stop"`,
+  content `'The capital of France is Paris.'`, and 7 `choices[0].logprobs.content` entries matching
+  `completion_tokens: 7`; entry 0 was `The` (`bytes:[84,104,101]`, `logprob:-0.2176`) with top 3
+  `The -0.2176`, `Paris -1.9228`, `the -5.0660` (descending, chosen included, bytes concatenation
+  equal to content), and a deterministic repeat produced identical content + logprobs. Streaming
+  SSE with `include_usage` returned the same content with 7 logprob entries attached to content
+  chunks, `finish_reason: "stop"`, usage chunk (`completion_tokens: 7`), and `[DONE]`;
+  `top_logprobs: 0` returned chosen-only entries with empty top lists; `logprobs: false` returned
+  `null`. Invalid `top_logprobs` (`21`, `-1`, or supplied without `logprobs: true`) returned `400
+  invalid_request_error`. `/v1/completions` with `logprobs: 3` and prompt `"The capital of France
+  is"` returned `text: " Paris. It is the largest city in"`, tokens `[" Paris", ".", " It", " is",
+  " the", " largest", " city", " in"]`, `token_logprobs` starting
+  `[-0.8372, -0.6115, -1.5361, ...]`, top maps containing chosen tokens with matching logprobs,
+  and `text_offset: [0, 6, 7, 10, 13, 17, 25, 30]`; streaming produced the same text, tokens,
+  offsets, and logprobs plus usage chunk and `[DONE]`. `logprobs: 21`/`-1` returned `400`;
+  omitted logprobs preserved `"logprobs": null`; `echo: true` offsets started after the prompt
+  (`"Hi"` -> `[2, 4, 5]`). `logit_bias`: chat baseline `'The capital of France is Paris'` changed
+  to content starting with `" Berlin"` and first entry `" Berlin"` logprob `0.0` (top alt
+  `The -84.35`) when token `19846` (`" Berlin"`) was boosted by `+100`; legacy completions with
+  baseline first token `" Paris"` (id `12095`) changed to first token `" ______"` and text
+  `' ______. A. London B'` when `12095` was biased `-100`. Boundary biases `-100`/`0`/`{}`/`null`
+  were accepted; malformed keys (`x`, `-1`, `1.5`), non-number values (`"x"`), values `101`/`-101`,
+  token id `999999` (vocab 151936), and non-object biases each returned `400 invalid_request_error`
+  with specific messages; greedy requests with `frequency_penalty: 0.5`,
+  `presence_penalty: 0.3`, and bias `+25` were deterministic with matching logprobs. Grammar +
+  logprobs: `json_object` with `logprobs: true, top_logprobs: 2` returned `finish_reason: "stop"`,
+  content `{\n "color1": "red",\n "color2": "blue"\n}`, 16 entries matching
+  `completion_tokens: 16`; a constrained `capital: boolean` schema with `+100` bias on token
+  `14990` (`"hello"`, globally disallowed by the schema) still produced
+  `{\n"capital": true\n}` with `finish_reason: "stop"`, 7 entries, and no `hello` token.
+  Regressions: plain chat with logprobs omitted vs `logprobs: false` had identical non-stream
+  content and identical stream chunk sequences with all `"logprobs": null`; prompt-cache reuse
+  went `cached_tokens: 24 -> 40` with `/slots` HTTP 200; Qwen3-0.6B `get_weather` tool requests
+  with and without `logprobs: true, top_logprobs: 2` returned `finish_reason: "tool_calls"` with
+  `arguments: "{\"city\":\"Paris\"}"` and 19 logprob entries matching
+  `completion_tokens: 19`; a `--speculative prompt` server produced
+  `speculative_rounds: 1`, `draft_tokens_offered: 6`, `draft_tokens_accepted: 6` and identical
+  stream/non-stream text for plain greedy completions, while logprobs/logit_bias requests reported
+  `speculative_rounds: 0` and preserved their outputs/logprob shapes.
 - **Prompt cache & 6-agent concurrency verified (Qwen2.5-0.5B, GPU, 6 slots, ctx 1024):** repeated
   completion reused 4 cached prompt tokens; multi-turn chat reused 40; Anthropic reported
   `cache_read_input_tokens: 35`; `/v1/cache/clear` cleared slot caches; six concurrent agents all
@@ -560,9 +601,9 @@ tooling).
   close for standard F16/Q4_K_M GGUFs.
 - Upstream's OpenAI/Anthropic compatibility layer is much broader (tools, media, structured output,
   prompt caching). Loki implements the text-only subset described above plus token-masked JSON
-  object / JSON-Schema-subset `response_format` constraints on OpenAI chat (see Feature parity),
-  and returns explicit errors for unsupported request features rather than silently ignoring them
-  where practical.
+  object / JSON-Schema-subset `response_format` constraints on OpenAI chat and generated-token
+  logprobs + `logit_bias` on OpenAI chat/completions (see Feature parity), and returns explicit
+  errors for unsupported request features rather than silently ignoring them where practical.
 - `loki-registry` relies on crates.io `reqwest` + `rustls` (ring provider). On Windows, HTTPS works
   after `rustls::crypto::ring::default_provider()` is installed once (done automatically by
   `loki_registry::install_crypto_provider`).

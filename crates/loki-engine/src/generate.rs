@@ -15,7 +15,11 @@ use crate::config::{Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig
 use crate::forward::Runner;
 use crate::grammar::{JsonConstraint, JsonState, JsonTokenMasker};
 use crate::planner::{plan_gpu_layers, DEFAULT_VRAM_BUDGET_MIB, MIB};
-use crate::sampler::{greedy_token, is_deterministic_greedy, sample_token, Rng, SamplingParams};
+use crate::sampler::{
+    apply_logit_bias, greedy_token, is_deterministic_greedy, log_softmax_top, prepare_logits,
+    sample_from_prepared_logits, sample_token, validate_logit_bias, Rng, SamplingParams,
+    TokenLogprobData,
+};
 use crate::slot_cache::{self, SlotSnapshotInfo, SnapshotBackend, SnapshotFile, SnapshotHeader};
 use crate::speculative::{
     is_strong_acceptance, prompt_lookup, round_is_profitable, verify_greedy, DraftGate,
@@ -619,6 +623,46 @@ pub struct GenerationOutput {
     /// Generated token ids in order (excluding the terminating stop token).
     #[serde(default)]
     pub tokens: Vec<u32>,
+    /// Per-generated-token log probabilities captured when
+    /// [`GenerateRequest::logprobs`] is set (empty otherwise).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub token_logprobs: Vec<TokenLogprobEntry>,
+}
+
+/// Configuration for per-token log-probability capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LogprobsConfig {
+    /// Number of top tokens to return (including the chosen token). `0`
+    /// returns only the chosen token's log probability.
+    pub top: usize,
+}
+
+/// One alternative token in a [`TokenLogprobEntry`] top list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TokenLogprobTop {
+    pub token_id: u32,
+    /// Raw decoded bytes of the token piece (first-token SentencePiece aware).
+    #[serde(default)]
+    pub bytes: Vec<u8>,
+    pub logprob: f32,
+}
+
+/// Log-probability record for one generated (non-terminating-stop) token.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TokenLogprobEntry {
+    pub token_id: u32,
+    /// Raw decoded bytes of the token piece (first-token SentencePiece aware).
+    #[serde(default)]
+    pub bytes: Vec<u8>,
+    /// Log-softmax probability of the chosen token under the effective logits
+    /// (after logit bias, grammar mask, and repetition/frequency/presence
+    /// penalties, before temperature/top-k/top-p/min-p truncation).
+    pub logprob: f32,
+    /// Requested most likely tokens (chosen token guaranteed when
+    /// `top > 0`), sorted descending by logprob with ties by token id.
+    #[serde(default)]
+    pub top: Vec<TokenLogprobTop>,
 }
 
 impl GenerationOutput {
@@ -629,7 +673,13 @@ impl GenerationOutput {
 
 #[derive(Debug, Clone)]
 pub enum StreamEvent {
-    Delta { text: String, reasoning: bool },
+    Delta {
+        text: String,
+        reasoning: bool,
+    },
+    /// Emitted once per generated (non-stop) token when logprobs are
+    /// requested, before any text delta derived from that token.
+    TokenLogprob(TokenLogprobEntry),
     Done(GenerationStats),
 }
 
@@ -644,6 +694,12 @@ pub struct GenerateRequest {
     pub parse_reasoning: bool,
     /// Optional constrained-decoding grammar (JSON object/schema).
     pub json_constraint: Option<JsonConstraint>,
+    /// Optional token-id logit biases in `[-100, 100]`. Applied to raw logits
+    /// before grammar masking/penalties (mask-after-bias), so a positive bias
+    /// cannot resurrect a grammar-disallowed token.
+    pub logit_bias: Vec<(u32, f32)>,
+    /// Optional per-generated-token log-probability capture.
+    pub logprobs: Option<LogprobsConfig>,
 }
 
 impl GenerateRequest {
@@ -654,6 +710,8 @@ impl GenerateRequest {
             params,
             parse_reasoning: true,
             json_constraint: None,
+            logit_bias: Vec::new(),
+            logprobs: None,
         }
     }
 }
@@ -1931,6 +1989,7 @@ impl Engine {
         let tok = &inner.tokenizer;
         let n_vocab = inner.config.n_vocab;
         let capacity = inner.capacity;
+        validate_logit_bias(&req.logit_bias, n_vocab)?;
 
         let prompt_ids: Vec<u32> = match &req.prompt_tokens {
             Some(ids) => ids.clone(),
@@ -1963,6 +2022,8 @@ impl Engine {
         // decode loop untouched.
         let spec_mode = if inner.speculative != SpeculativeMode::Off
             && req.json_constraint.is_none()
+            && req.logit_bias.is_empty()
+            && req.logprobs.is_none()
             && is_deterministic_greedy(&req.params)
         {
             inner.speculative
@@ -2057,6 +2118,7 @@ impl Engine {
             constraint,
             &stop_ids,
             n_vocab,
+            req.logprobs.map(|c| c.top),
         );
         let mut finish_reason = FinishReason::Length;
         let mut speculative_rounds = 0usize;
@@ -2077,9 +2139,31 @@ impl Engine {
                     finish_reason = FinishReason::Cancelled;
                     break;
                 }
+                // Logit bias is applied to raw logits before grammar masking
+                // (mask-after-bias) and sampler penalties; the logprobs path
+                // isolates prepare/sample so it can read the effective logits.
+                apply_logit_bias(&mut logits, &req.logit_bias)?;
                 sink.mask_logits(&mut logits)?;
-                let next = sample_token(&mut logits, &counts, &req.params, &mut rng)?;
-                match sink.consume(next, &mut counts, &stop_ids, &stops, &mut on_event)? {
+                let (next, sampled_logprob) = if req.logprobs.is_some() {
+                    prepare_logits(&mut logits, &counts, &req.params)?;
+                    let next = sample_from_prepared_logits(&mut logits, &req.params, &mut rng)?;
+                    let top = req.logprobs.map(|c| c.top).unwrap_or(0);
+                    let data = log_softmax_top(&logits, next, top)?;
+                    (next, Some(data))
+                } else {
+                    (
+                        sample_token(&mut logits, &counts, &req.params, &mut rng)?,
+                        None,
+                    )
+                };
+                match sink.consume(
+                    next,
+                    &mut counts,
+                    &stop_ids,
+                    &stops,
+                    &mut on_event,
+                    sampled_logprob,
+                )? {
                     TokenAction::StopToken | TokenAction::StoppedByString => {
                         finish_reason = FinishReason::Stop;
                         break;
@@ -2156,7 +2240,7 @@ impl Engine {
                 if drafts.is_empty() {
                     // No drafts this step: ordinary greedy token.
                     let next = sample_token(&mut logits, &counts, &req.params, &mut rng)?;
-                    match sink.consume(next, &mut counts, &stop_ids, &stops, &mut on_event)? {
+                    match sink.consume(next, &mut counts, &stop_ids, &stops, &mut on_event, None)? {
                         TokenAction::StopToken | TokenAction::StoppedByString => {
                             finish_reason = FinishReason::Stop;
                             break 'decode;
@@ -2222,7 +2306,14 @@ impl Engine {
                         terminated_at = Some(j);
                         break;
                     }
-                    match sink.consume(tok_id, &mut counts, &stop_ids, &stops, &mut on_event)? {
+                    match sink.consume(
+                        tok_id,
+                        &mut counts,
+                        &stop_ids,
+                        &stops,
+                        &mut on_event,
+                        None,
+                    )? {
                         TokenAction::StopToken | TokenAction::StoppedByString => {
                             finish_reason = FinishReason::Stop;
                             terminated_at = Some(j);
@@ -2326,6 +2417,7 @@ impl Engine {
             completion_tokens,
             generated_tokens,
             matched_stop,
+            token_logprobs,
             ..
         } = sink;
         drop(slot);
@@ -2357,6 +2449,7 @@ impl Engine {
             finish_reason,
             stats,
             tokens: generated_tokens,
+            token_logprobs,
         })
     }
 }
@@ -2393,6 +2486,9 @@ struct TokenSink<'a> {
     grammar_state: Option<JsonState>,
     first_piece: bool,
     grammar_complete: bool,
+    /// Requested top-N token logprobs; `None` disables capture/events.
+    logprobs_top: Option<usize>,
+    token_logprobs: Vec<TokenLogprobEntry>,
 }
 
 impl<'a> TokenSink<'a> {
@@ -2402,6 +2498,7 @@ impl<'a> TokenSink<'a> {
         constraint: Option<&'a JsonConstraint>,
         stop_ids: &[u32],
         n_vocab: usize,
+        logprobs_top: Option<usize>,
     ) -> Self {
         let grammar_masker = constraint.map(|c| JsonTokenMasker::new(c, tok, stop_ids, n_vocab));
         let grammar_state = constraint.map(|c| c.initial_state());
@@ -2422,6 +2519,8 @@ impl<'a> TokenSink<'a> {
             grammar_state,
             first_piece: true,
             grammar_complete: false,
+            logprobs_top,
+            token_logprobs: Vec::new(),
         }
     }
 
@@ -2445,6 +2544,7 @@ impl<'a> TokenSink<'a> {
         stop_ids: &[u32],
         stops: &[String],
         on_event: &mut F,
+        sampled_logprob: Option<TokenLogprobData>,
     ) -> Result<TokenAction, EngineError> {
         self.grammar_complete = false;
         if stop_ids.binary_search(&next).is_ok() {
@@ -2453,19 +2553,41 @@ impl<'a> TokenSink<'a> {
         self.completion_tokens += 1;
         self.generated_tokens.push(next);
         counts[next as usize] = counts[next as usize].saturating_add(1);
+        let first_piece = self.first_piece;
         if let (Some(masker), Some(state), Some(constraint)) = (
             self.grammar_masker.as_mut(),
             self.grammar_state.as_mut(),
             self.grammar_constraint,
         ) {
-            let bytes = self.tok.token_bytes(next, self.first_piece);
+            let bytes = self.tok.token_bytes(next, first_piece);
             if !masker.advance(state, bytes) {
                 return Err(EngineError::Inference(
                     "sampled token violates JSON constraint".to_string(),
                 ));
             }
-            self.first_piece = false;
             self.grammar_complete = constraint.is_complete(state);
+        }
+        if let (Some(_), Some(data)) = (self.logprobs_top, sampled_logprob) {
+            let top = data
+                .top
+                .into_iter()
+                .map(|(id, logprob)| TokenLogprobTop {
+                    token_id: id,
+                    bytes: self.tok.token_bytes(id, first_piece).to_vec(),
+                    logprob,
+                })
+                .collect();
+            let entry = TokenLogprobEntry {
+                token_id: next,
+                bytes: self.tok.token_bytes(next, first_piece).to_vec(),
+                logprob: data.logprob,
+                top,
+            };
+            self.token_logprobs.push(entry.clone());
+            on_event(StreamEvent::TokenLogprob(entry));
+        }
+        if !self.tok.is_special(next) {
+            self.first_piece = false;
         }
 
         let delta = self.decoder.push(next);
@@ -2815,6 +2937,8 @@ mod tests {
             params: SamplingParams::greedy(4),
             parse_reasoning: false,
             json_constraint: None,
+            logit_bias: Vec::new(),
+            logprobs: None,
         }
     }
 
@@ -3035,6 +3159,99 @@ mod tests {
             assert_eq!(out.stats.cached_prompt_tokens, prompt.len() - 1);
             assert_eq!(out.tokens, expected_tokens);
         }
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
+    }
+
+    #[test]
+    fn logit_bias_before_json_mask_cannot_resurrect_disallowed() {
+        let c = JsonConstraint::object_mode();
+        let state = c.initial_state();
+        // Token 0 = "{", token 1 = "x" (invalid at root), token 2 = stop.
+        let pieces: Vec<Option<&[u8]>> = vec![Some(b"{"), Some(b"x"), None];
+        let mut stop = vec![false; 3];
+        stop[2] = true;
+
+        let mut logits = vec![0.0f32, 0.0, 0.0];
+        apply_logit_bias(&mut logits, &[(1, 100.0)]).unwrap();
+        assert_eq!(logits[1], 100.0);
+        c.mask_logits_with_pieces(&state, &mut logits, &pieces, &stop)
+            .unwrap();
+        // Positive bias on the disallowed token is erased by mask-after-bias.
+        assert!(logits[1] == f32::NEG_INFINITY);
+        assert!(logits[0].is_finite());
+        assert!(logits[2] == f32::NEG_INFINITY);
+
+        let mut allowed = vec![0.0f32, 0.0, 0.0];
+        apply_logit_bias(&mut allowed, &[(0, 2.5)]).unwrap();
+        c.mask_logits_with_pieces(&state, &mut allowed, &pieces, &stop)
+            .unwrap();
+        assert_eq!(allowed[0], 2.5);
+    }
+
+    #[test]
+    fn logprobs_capture_stream_events_and_serde_defaults() {
+        let model = temp_test_path("tiny-lp.gguf");
+        write_tiny_llama_model(&model);
+        let engine = tiny_engine(&model, 1, KvCacheType::F16, None);
+
+        let mut req = tiny_request(vec![3, 4, 5, 6]);
+        req.params.ignore_eos = true;
+        req.logprobs = Some(LogprobsConfig { top: 2 });
+        let mut events = Vec::new();
+        let out = engine.generate(&req, None, |ev| events.push(ev)).unwrap();
+        assert_eq!(out.tokens.len(), 4);
+        assert_eq!(out.stats.completion_tokens, 4);
+        assert_eq!(out.token_logprobs.len(), 4);
+        for (entry, &id) in out.token_logprobs.iter().zip(&out.tokens) {
+            assert_eq!(entry.token_id, id);
+            assert!(entry.logprob.is_finite());
+            assert!(
+                entry.logprob <= 1e-5,
+                "logprob {} must be <= 0",
+                entry.logprob
+            );
+            assert_eq!(entry.top.len(), 2);
+            assert!(entry.top.iter().any(|t| t.token_id == id));
+            assert!(entry.top[0].logprob >= entry.top[1].logprob);
+            assert!(entry
+                .top
+                .iter()
+                .all(|t| t.logprob.is_finite() && t.logprob <= 1e-5));
+        }
+        let token_events = events
+            .iter()
+            .filter(|ev| matches!(ev, StreamEvent::TokenLogprob(_)))
+            .count();
+        assert_eq!(token_events, 4);
+        assert!(events.iter().any(|ev| matches!(ev, StreamEvent::Done(_))));
+
+        // No-logprobs path emits no TokenLogprob events and keeps the legacy
+        // serialized shape (empty token_logprobs omitted, default on decode).
+        let plain = engine
+            .generate_text(&tiny_request(vec![3, 4, 5, 6]))
+            .unwrap();
+        assert!(plain.token_logprobs.is_empty());
+        let plain_json = serde_json::to_value(&plain).unwrap();
+        assert!(plain_json.get("token_logprobs").is_none());
+        let decoded: GenerationOutput = serde_json::from_value(plain_json).unwrap();
+        assert!(decoded.token_logprobs.is_empty());
+        let lp_json = serde_json::to_value(&out).unwrap();
+        assert!(lp_json.get("token_logprobs").is_some());
+
+        // Engine-level logit_bias validation errors.
+        let mut bad_id = tiny_request(vec![3, 4]);
+        bad_id.logit_bias = vec![(32, 1.0)];
+        assert!(matches!(
+            engine.generate_text(&bad_id).unwrap_err(),
+            EngineError::InvalidToken(32)
+        ));
+        let mut bad_value = tiny_request(vec![3, 4]);
+        bad_value.logit_bias = vec![(0, 101.0)];
+        assert!(matches!(
+            engine.generate_text(&bad_value).unwrap_err(),
+            EngineError::InvalidSampling(_)
+        ));
+
         let _ = std::fs::remove_dir_all(model.parent().unwrap());
     }
 }

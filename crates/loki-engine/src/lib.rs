@@ -28,7 +28,7 @@ pub use config::{
 pub use forward::{KvCache, Runner};
 pub use generate::{
     Engine, EngineOptions, FinishReason, GenerateRequest, GenerationOutput, GenerationStats,
-    ModelInfo, SlotStatus, StreamEvent,
+    LogprobsConfig, ModelInfo, SlotStatus, StreamEvent, TokenLogprobEntry, TokenLogprobTop,
 };
 #[cfg(feature = "gpu")]
 pub use gpu_lru::{AccessResult, AccessResults, CpuLruRef, GpuLru, GpuLruError, LruView};
@@ -41,7 +41,11 @@ pub use page_cache::{
 pub use planner::{
     plan_gpu_layers, GpuPlan, GpuPlanInput, DEFAULT_VRAM_BUDGET_MIB, VRAM_HEADROOM_PERCENT,
 };
-pub use sampler::{greedy_token, is_deterministic_greedy, sample_token, Rng, SamplingParams};
+pub use sampler::{
+    apply_logit_bias, greedy_token, is_deterministic_greedy, log_softmax_top, prepare_logits,
+    sample_from_prepared_logits, sample_token, validate_logit_bias, Rng, SamplingParams,
+    TokenLogprobData,
+};
 pub use slot_cache::SlotSnapshotInfo;
 pub use speculative::{
     is_strong_acceptance, prompt_lookup, round_is_profitable, verify_greedy, DraftGate,

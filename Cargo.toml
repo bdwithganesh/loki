@@ -4,6 +4,7 @@ members = [
     "crates/loki-gguf",
     "crates/loki-tokenizer",
     "crates/loki-engine",
+    "crates/loki-io",
     "crates/loki-registry",
     "crates/loki-serve",
     "crates/loki-cli",
