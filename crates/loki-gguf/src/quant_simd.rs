@@ -29,9 +29,54 @@ fn simd_available() -> bool {
     }
 }
 
+/// Whether `ty` has a runtime AVX2+FMA kernel that [`try_dot`] would dispatch to.
+pub(crate) fn dot_simd_supported(ty: GgmlType) -> bool {
+    if !simd_available() {
+        return false;
+    }
+    match ty {
+        GgmlType::Q4_0
+        | GgmlType::Q4_1
+        | GgmlType::Q5_0
+        | GgmlType::Q5_1
+        | GgmlType::Q8_0
+        | GgmlType::Q8_1
+        | GgmlType::Q2_K
+        | GgmlType::Q3_K
+        | GgmlType::Q4_K
+        | GgmlType::Q5_K
+        | GgmlType::Q6_K
+        | GgmlType::Q8_K
+        | GgmlType::IQ4_NL
+        | GgmlType::IQ4_XS
+        | GgmlType::MXFP4
+        | GgmlType::NVFP4
+        | GgmlType::Q1_0
+        | GgmlType::Q2_0
+        | GgmlType::TQ2_0
+        | GgmlType::F32
+        | GgmlType::BF16
+        | GgmlType::I8
+        | GgmlType::I16
+        | GgmlType::I32
+        | GgmlType::IQ2_XXS
+        | GgmlType::IQ2_XS
+        | GgmlType::IQ2_S
+        | GgmlType::IQ3_XXS
+        | GgmlType::IQ3_S
+        | GgmlType::IQ1_S
+        | GgmlType::IQ1_M
+        | GgmlType::TQ1_0
+        | GgmlType::PTQ1_0 => true,
+        // F16 needs F16C in addition to AVX2+FMA.
+        GgmlType::F16 => std::arch::is_x86_feature_detected!("f16c"),
+        _ => false,
+    }
+}
+
 /// Dot product using AVX2+FMA when available and `ty` has a kernel.
 pub(crate) fn try_dot(ty: GgmlType, row: &[u8], x: &[f32]) -> Option<f32> {
-    if !simd_available() {
+    if !dot_simd_supported(ty) {
         return None;
     }
     debug_assert_eq!(x.len() % ty.block_size(), 0);
@@ -58,13 +103,7 @@ pub(crate) fn try_dot(ty: GgmlType, row: &[u8], x: &[f32]) -> Option<f32> {
             GgmlType::Q2_0 => Some(dot_q2_0(row, x)),
             GgmlType::TQ2_0 => Some(dot_tq2_0(row, x)),
             GgmlType::F32 => Some(dot_f32(row, x)),
-            GgmlType::F16 => {
-                if std::arch::is_x86_feature_detected!("f16c") {
-                    Some(dot_f16(row, x))
-                } else {
-                    None
-                }
-            }
+            GgmlType::F16 => Some(dot_f16(row, x)),
             GgmlType::BF16 => Some(dot_bf16(row, x)),
             GgmlType::I8 => Some(dot_i8(row, x)),
             GgmlType::I16 => Some(dot_i16(row, x)),
@@ -1756,6 +1795,7 @@ mod tests {
                 1.0,
             );
             let expected = scalar_dot(ty, &row, &x);
+            assert!(dot_simd_supported(ty), "{ty:?} should be advertised");
             let actual = try_dot(ty, &row, &x).expect("kernel should be selected");
             assert!(expected.is_finite() && actual.is_finite(), "{ty:?}");
             let diff = (expected - actual).abs();
@@ -1849,6 +1889,7 @@ mod tests {
                 let row = encode_f32(&values, ty).unwrap();
                 let x = random_f32s(n, 0x0123_4567_89ab_cdefu64.wrapping_mul(n as u64 + 1), 1.5);
                 let expected = scalar_dot(ty, &row, &x);
+                assert!(dot_simd_supported(ty), "{ty:?} should be advertised");
                 let actual = try_dot(ty, &row, &x).expect("elementwise kernel should be selected");
                 let diff = (expected - actual).abs();
                 let tol = 1e-4 * (1.0 + expected.abs());
@@ -1862,5 +1903,9 @@ mod tests {
             let x: Vec<f32> = Vec::new();
             assert_eq!(try_dot(ty, &empty, &x), Some(0.0), "{ty:?}");
         }
+        // Non-SIMD / unsupported types remain on the scalar fallback.
+        assert!(!dot_simd_supported(GgmlType::I64));
+        assert!(!dot_simd_supported(GgmlType::F64));
+        assert!(!dot_simd_supported(GgmlType::Q4_0_4_4));
     }
 }

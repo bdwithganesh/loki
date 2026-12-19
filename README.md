@@ -19,8 +19,12 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   `IQ4_NL_4_4`/`4_8`/`8_8`, removed from current ggml/GGUF files) are rejected.
 - **CPU inference** with f16 (default) or int8 KV cache and GQA, RoPE (none/linear/yarn), RMSNorm, SwiGLU, QK-norm
   (Qwen3), optional Q/K/V/O biases (Qwen2), tied embeddings, and top-k MoE routing (Qwen3-MoE /
-  Mixtral). Runtime-dispatched **AVX2+FMA** dot kernels (x86_64) for Q4_0/Q4_K/Q5_0/Q6_K/Q8_0 with
-  portable scalar fallbacks; Rayon is used only for large projections such as the vocabulary head.
+  Mixtral). Runtime-dispatched **AVX2+FMA** dot kernels (x86_64) cover every block-quantized type
+  (`Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q8_0`/`Q8_1`/`Q8_K`, `Q2_K`–`Q6_K`, `IQ1_S`/`IQ1_M`,
+  `IQ2_XXS`/`IQ2_XS`/`IQ2_S`, `IQ3_XXS`/`IQ3_S`, `IQ4_NL`/`IQ4_XS`, `MXFP4`/`NVFP4`, `Q1_0`/`Q2_0`,
+  `TQ1_0`/`TQ2_0`, `PTQ1_0`) plus element-wise `F32`/`F16` (F16C-gated)/`BF16`/`I8`/`I16`/`I32`;
+  only `I64`/`F64` remain scalar, and non-x86_64 or non-AVX2+FMA hosts use the portable scalar
+  fallback. Rayon is used only for large projections such as the vocabulary head.
 - **GPU inference (pure Rust, wgpu + WGSL)** for dense `llama`/`mistral`/`qwen2`/`qwen3` models:
   full transformer forward pass on the GPU (embedding, RMSNorm, projections, RoPE, KV cache,
   attention, SwiGLU, residuals, output head), with only logits copied back for sampling. Kernels are
@@ -79,8 +83,10 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   low-latency persistent worker pool (`engine/src/par.rs`; caller + up to `min(logical CPUs, 12) − 1`
   workers, override with `LOKI_THREADS`), which spins briefly between jobs and parks on a timer when
   idle. Independent Q/K/V and gate/up projections share one parallel region (`matvec_many`). AVX2/FMA
-  dot kernels for Q4_0/Q5_0/Q8_0/Q4_K/Q6_K use 4 independent accumulators (broken FMA dependency
-  chains) and a 256-entry Q5_0 high-bit mask LUT. Attention converts each KV head's f16 cache once
+  dot kernels cover all block-quantized types plus `F32`/`F16` (F16C)/`BF16`/`I8`/`I16`/`I32` (only
+  `I64`/`F64` remain scalar) and use 4 independent accumulators (broken FMA dependency chains),
+  a 256-entry Q5 high-bit mask LUT, `vpshufb` nibble/codebook LUTs, table-lookup IQ grids and
+  packed-arithmetic ternary decode. Attention converts each KV head's f16 cache once
   per layer-step using F16C (`_mm256_cvtph_ps`, scalar fallback) and reuses the f32 rows across the
   GQA query-head group. Measured ~4× faster CPU decode and ~4.4–4.8× faster hybrid decode with
   identical greedy outputs (details below); full-GPU decode code paths are unchanged.
@@ -422,6 +428,17 @@ CPU/hybrid decode optimization (paired runs, baseline `81190dc` vs optimized rel
   and the f32 KV buffers add ~`capacity * (key_len + value_len) * 4` bytes per active scratch
   (e.g. ~8 MB at 8192 ctx for a 128/128-head-dim model).
 
+Quantized AVX2/FMA dot kernels (release, CPU decode 64 tokens, ctx 512, temp 0, median of 3 paired
+runs; models converted with `loki quantize`):
+- Qwen3-0.6B → Q5_K 9.51→**38.66 tok/s** (4.07×), Q3_K 7.36→**44.49** (6.04×), Q2_K 7.87→**42.61**
+  (5.41×), IQ4_XS 8.14→**52.58** (6.46×).
+- Qwen2.5-0.5B → Q4_1 13.19→**54.04 tok/s** (4.10×), Q5_1 9.54→**47.37** (4.97×), IQ4_NL
+  10.20→**59.03** (5.79×), MXFP4 10.26→**78.73** (7.67×), NVFP4 11.09→**61.13** (5.51×).
+- Greedy 16-token raw outputs were byte-identical between the scalar-fallback baseline and the new
+  kernels for all nine converted formats (Q2_K's degraded 2-bit text included); the batch `< 8`
+  per-token fallback allow-list in `engine/src/forward.rs` is synchronized via
+  `quant::dot_simd_supported` (`F16` included only when F16C is detected).
+
 Prompt-cache and concurrency verification (Qwen2.5-0.5B, GPU, 6 slots, ctx 1024):
 - Repeated `/v1/completions` prompt: `cached_tokens` went `0 → 4` (all but the last prompt token);
   `/completion` reported `tokens_cached: 4`; `/metrics` and `/v1/load` counters increased.
@@ -490,8 +507,8 @@ llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic
   tensors whose source rows are misaligned to the source block size fall back to whole-tensor f32
   dequantization + re-encoding, adding a temporary spike of ~4 bytes per value for that tensor.
   Small tensors use a serial encode path with one reused row buffer; larger tensors are
-  row-parallelized with Rayon. No SIMD kernels yet for the newer IQ/TQ/MXFP4/NVFP4/Q1/Q2/PTQ types
-  (they use the portable dequantize+dot path).
+  row-parallelized with Rayon, and `loki quantize` can produce any live target type listed above.
+  CPU dot kernels cover every live block-quantized type; only `I64`/`F64` remain scalar.
 - **INT8 KV quality/speed caveats:** `--kv-type int8` uses symmetric per-head absmax quantization
   (no outlier-channel handling or residual window), so greedy tokens can drift from f16 on
   near-ties (observed on Qwen3-0.6B, including small CPU-vs-GPU differences from rounding order);
@@ -526,11 +543,12 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (154 workspace tests) cover GGUF round-trips/bounds and size-overflow rejection,
+Unit tests (156 workspace tests) cover GGUF round-trips/bounds and size-overflow rejection,
 dequantizers and encoders for every supported quant type, builder alignment validation, the GGUF
 re-quantizer (metadata/tensor preservation, overwrite/same-path protection, row-parallel order,
 small/large serial-parallel parity, strict incompatibility), CLI target/flag parsing, AVX2-vs-scalar
-dot kernels (including batch f32 dot), batched matmul vs per-token parity for several quant types,
+dot kernels (28 block-quant types on encoded random/edge/zero-scale blocks plus 6 element-wise types
+with tail lengths, and batch f32 dot), batched matmul vs per-token parity for several quant types,
 the low-latency parallel pool, int8 KV quantization/dequantization bounds and zero/non-finite
 safety, CPU int8 attention parity vs f16, KV byte accounting for f16/int8, GPU-layer planner
 synthetic budgets/boundaries/format/KV-type effects, BPE/SPM tokenizers, sampling, thinking parsing,

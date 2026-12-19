@@ -80,7 +80,7 @@ misaligned to the source block size fall back to whole-tensor f32 dequantize + e
 | `.ninfer` artifact format (v3/v4) and conversion tools | **Not ported.** GGUF v1–v3 is the native format. |
 | GGUF loading | Partially matches llama.cpp's GGUF reader: v1–v3 metadata, aligned tensor data, mmap. |
 | CUDA kernels, tensor cores, CUDA graphs, multi-GPU, NVLink | **Not ported.** CPU forward pass plus portable wgpu/WGSL compute kernels for dense architectures only (fused gate+up+SwiGLU, fused attention scores+softmax+V, fused residual+RMSNorm, packed f16/f32/Q8_0 GPU weights, packed f16 or int8 KV, 32-token batched GPU prompt prefill with 8-token weight-reuse tiles on the full-GPU path, and 32-token batched CPU prefill with row-reuse matmuls / AVX2+FMA f32 dots). No CUDA-specific or GSQ-RCO kernels, no Qwen4/DeepSeek-V4.1 executors. |
-| CPU SIMD/threading | Runtime-dispatched AVX2+FMA dot kernels (x86_64) for Q4_0, Q4_K, Q5_0, Q6_K, Q8_0 with **4 independent accumulators** (broken FMA chains; Q5_0 high-bit expansion via a 256-entry mask LUT); portable scalar/autovectorized fallback for all other supported types. Decode matvecs are row-parallel above 128 KiB on a custom low-latency persistent worker pool (`engine/src/par.rs`; caller + up to `min(logical CPUs, 12) − 1` workers, `LOKI_THREADS` override, brief spin then 5 ms timed park); Q/K/V and dense gate/up projections run in one parallel region (`matvec_many`). Attention gathers each KV head's prefix once per layer-step via F16C f16→f32 (scalar fallback) and reuses it across the GQA query-head group; int8 KV gathers/dequantizes `i8 * scale` into the same f32 buffers per KV head and shares them across the GQA group; dot/softmax loops remain scalar. Batched prefill (32-token chunks, dense models) dequantizes each weight row once into a reusable f32 buffer and dots it against all chunk tokens via a runtime AVX2+FMA f32 kernel (8-way unrolled scalar fallback), with Rayon across rows when `rows*row_bytes ≥ 4 MiB` or `rows*batch*cols*4 ≥ 32 MiB`; batches `< 8` on AVX2-fused quant types use the per-token fused SIMD kernels instead. Hybrid `--gpu-layers N` uses this for its CPU prefix; MoE CPU prefill stays sequential. Measured ~4.0–4.8× faster decode (CPU and hybrid) with identical greedy outputs. |
+| CPU SIMD/threading | Runtime-dispatched AVX2+FMA dot kernels (x86_64) for all block-quantized types (`Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q8_0`/`Q8_1`/`Q8_K`, `Q2_K`–`Q6_K`, `IQ1_S`/`IQ1_M`, `IQ2_XXS`/`IQ2_XS`/`IQ2_S`, `IQ3_XXS`/`IQ3_S`, `IQ4_NL`/`IQ4_XS`, `MXFP4`/`NVFP4`, `Q1_0`/`Q2_0`, `TQ1_0`/`TQ2_0`, `PTQ1_0`) plus element-wise `F32`/`F16` (F16C-gated)/`BF16`/`I8`/`I16`/`I32`; only `I64`/`F64` remain scalar. Kernels use **4 independent accumulators** (broken FMA chains; Q5_0/Q5_1 high-bit expansion via a 256-entry mask LUT; nibble codebooks via `vpshufb` LUTs; IQ grids via table lookup + sign LUT; ternary trits via packed arithmetic); portable scalar/autovectorized fallback on non-x86_64 or CPUs without AVX2+FMA. Decode matvecs are row-parallel above 128 KiB on a custom low-latency persistent worker pool (`engine/src/par.rs`; caller + up to `min(logical CPUs, 12) − 1` workers, `LOKI_THREADS` override, brief spin then 5 ms timed park); Q/K/V and dense gate/up projections run in one parallel region (`matvec_many`). Attention gathers each KV head's prefix once per layer-step via F16C f16→f32 (scalar fallback) and reuses it across the GQA query-head group; int8 KV gathers/dequantizes `i8 * scale` into the same f32 buffers per KV head and shares them across the GQA group; dot/softmax loops remain scalar. Batched prefill (32-token chunks, dense models) dequantizes each weight row once into a reusable f32 buffer and dots it against all chunk tokens via a runtime AVX2+FMA f32 kernel (8-way unrolled scalar fallback), with Rayon across rows when `rows*row_bytes ≥ 4 MiB` or `rows*batch*cols*4 ≥ 32 MiB`; batches `< 8` on types reported by `quant::dot_simd_supported` (all fused-kernel types; `F16` only when F16C is available) use the per-token fused SIMD kernels instead. Hybrid `--gpu-layers N` uses this for its CPU prefix; MoE CPU prefill stays sequential. Measured ~4.0–4.8× faster decode (CPU and hybrid) with identical greedy outputs on original Q4_K_M models, plus 4.1–7.7× faster CPU decode on converted quant types (see Verification). |
 | KV cache quantization (`int8`, etc.) | **Partially ported (f16 + int8).** `--kv-type f16` (default; unchanged outputs) or `--kv-type int8` (`LOKI_KV_TYPE`): symmetric signed 8-bit K/V with `scale = max_abs/127`, `q = round(x/scale).clamp(-127,127)` and one f32 scale per (layer, position, kv_head) for K and V. CPU layout is `[layer][pos][kv_head][head_dim]` i8 + f32 scales (decode, batched prefill, hybrid prefix); GPU packs 4×i8 per u32 word (1 byte/value) plus `[layer][kv_head][pos]` f32 absmax scales with dedicated `kv_store*_i8.wgsl` / `attn_*_i8.wgsl` decode and batch-prefill kernels. int8 uses ~53% of f16 KV bytes on the test models; hybrid CPU prefix and GPU suffix share the format. GPU int8 requires `key_length`/`value_length` divisible by 4 (f16 requires even dims); otherwise loading errors and suggests f16/CPU. CPU int8 has no packing restriction. **Not ported:** fp8/fp4, KIVI/outlier-channel or residual-window quantization, per-layer mixed KV formats. |
 | Prefix/context cache, slot save/restore persistence, host cache, disk tier | **Partially ported.** Each sequence slot keeps a KV prefix cache across requests and reuses the longest matching token prefix (reported in usage/metrics/`slots`), and `/v1/cache/clear` clears it. **Not ported:** cross-slot prefix sharing, host-memory KV images, disk KV tier, save/restore persistence, eviction policies, prompt-cache keys/markers. |
 | Speculative decoding (`mtp`, `dflash`, `dflash2`, `dspine`, draft tokens, lm-head draft) | **Not ported.** |
@@ -189,13 +189,14 @@ for single-target re-encoding, not upstream's recipes/imatrix tooling).
 
 ## Verification
 
-- `cargo test --workspace`: 154 unit tests pass (GGUF 63, CLI 5, tokenizer 5, engine 37, registry 4,
+- `cargo test --workspace`: 156 unit tests pass (GGUF 65, CLI 5, tokenizer 5, engine 37, registry 4,
   server 40), including 16 new tests for KV cache type/GPU-dim parsing, int8 quantize/dequantize
   bounds, zero/non-finite scale safety, CPU int8 attention parity vs f16, int8 KV byte accounting,
   GPU-layer planner synthetic budgets/boundaries/format and KV-type effects, Q8_0 GPU weight byte
   estimates, and CLI `--kv-type`/`--gpu-layers auto`/`--vram-budget-mib` parsing. Tests include
-  AVX2-vs-scalar equivalence for the five SIMD dot kernels plus the batch
-  f32 AVX2 kernel, batched matmul vs per-token parity across quant types/batch sizes (including the
+  AVX2-vs-scalar equivalence for all 28 block-quantized SIMD dot kernels (encoded random values,
+  zero-scale/edge blocks) and 6 element-wise types (including tail lengths and empty rows), plus the
+  batch f32 AVX2 kernel, batched matmul vs per-token parity across quant types/batch sizes (including the
   parallel+transpose path), hand-derived
   dequantizer tests for all newly added quant types (Q8_1, Q8_K, IQ1_S/M, IQ2_XXS/XS/S, IQ3_XXS/S,
   TQ1_0, TQ2_0, PTQ1_0, MXFP4, NVFP4, Q1_0, Q2_0) plus table sanity and `dot_row` parity checks,
@@ -323,6 +324,27 @@ for single-target re-encoding, not upstream's recipes/imatrix tooling).
   `read_logits` fails and to rewind both CPU and GPU positions on hybrid errors. Units/threading
   details are in the CPU SIMD/threading row above; attention f32 KV gather buffers cost
   ~`capacity * (key_len + value_len) * 4` bytes per active scratch.
+- **Quantized AVX2/FMA dot kernels verified (release, CPU decode 64 tokens, ctx 512, temp 0, median
+  of 3 paired runs):** models were created with `loki quantize <model> --to <type> --output <tmp>
+  --force` and benchmarked against the pre-change release binary (scalar fallback for these types):
+
+  | Model → target | Baseline tok/s | AVX2/FMA tok/s | Speedup |
+  |---|---:|---:|---:|
+  | Qwen3-0.6B → Q5_K | 9.51 | 38.66 | 4.07× |
+  | Qwen3-0.6B → Q3_K | 7.36 | 44.49 | 6.04× |
+  | Qwen3-0.6B → Q2_K | 7.87 | 42.61 | 5.41× |
+  | Qwen3-0.6B → IQ4_XS | 8.14 | 52.58 | 6.46× |
+  | Qwen2.5-0.5B → Q4_1 | 13.19 | 54.04 | 4.10× |
+  | Qwen2.5-0.5B → Q5_1 | 9.54 | 47.37 | 4.97× |
+  | Qwen2.5-0.5B → IQ4_NL | 10.20 | 59.03 | 5.79× |
+  | Qwen2.5-0.5B → MXFP4 | 10.26 | 78.73 | 7.67× |
+  | Qwen2.5-0.5B → NVFP4 | 11.09 | 61.13 | 5.51× |
+
+  Greedy 16-token raw outputs (`The capital of France is`) were byte-identical between baseline and
+  new kernels for all nine converted formats; Qwen3 Q2_K's degraded 2-bit text was identical on
+  both. `engine/src/forward.rs::dot_row_uses_simd` now delegates to
+  `loki_gguf::quant::dot_simd_supported`, synchronizing the batch `< 8` per-token fallback with
+  `try_dot` (`F16` only when F16C is detected; non-x86_64/no AVX2+FMA returns false).
 - CPU/GPU quantization note: `e8m0_half` returns `2^(e-128)` (so `e=127 → 0.5`, `e=128 → 1.0`),
   matching ggml's `ggml_e8m0_to_fp32_half`; NVFP4 scales use `ggml_ue4m3_to_fp32` (×0.5).
 - **Tool-call parsing verified (Qwen3-0.6B, GPU, release, 2 slots, ctx 1024):** OpenAI

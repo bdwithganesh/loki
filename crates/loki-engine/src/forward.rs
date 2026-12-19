@@ -5,7 +5,7 @@ use std::f64::consts::PI;
 use std::sync::Arc;
 
 use half::f16;
-use loki_gguf::quant::{dequantize_row, dot_row};
+use loki_gguf::quant::{dequantize_row, dot_row, dot_simd_supported};
 use loki_gguf::{GgmlType, GgufFile};
 use rayon::prelude::*;
 
@@ -419,18 +419,7 @@ fn has_avx2_fma() -> bool {
 /// Whether `dot_row` dispatches to the fused SIMD dequant+dot kernels.
 #[inline]
 fn dot_row_uses_simd(ty: GgmlType) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        matches!(
-            ty,
-            GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::Q6_K
-        )
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = ty;
-        false
-    }
+    dot_simd_supported(ty)
 }
 
 impl Scratch {

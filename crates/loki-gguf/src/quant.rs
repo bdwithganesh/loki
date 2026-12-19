@@ -1090,6 +1090,22 @@ pub fn dequantize_tensor(ty: GgmlType, data: &[u8], numel: usize) -> Result<Vec<
     Ok(out)
 }
 
+/// Whether [`dot_row`] dispatches to a runtime AVX2+FMA kernel for `ty`.
+///
+/// Always `false` on non-x86_64 targets or CPUs without AVX2+FMA; `F16` also
+/// requires F16C.
+pub fn dot_simd_supported(ty: GgmlType) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::quant_simd::dot_simd_supported(ty)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = ty;
+        false
+    }
+}
+
 /// Dot product of a single quantized row with an f32 vector, decoding on the fly.
 ///
 /// `row` must hold exactly `x.len()` values worth of blocks.
