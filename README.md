@@ -28,8 +28,11 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   and residual-add+RMSNorm. Runtime backend selection via `--device auto|cpu|gpu` (default `auto`
   tries GPU and falls back to CPU), `--device` / `LOKI_DEVICE`, `LOKI_GPU_ADAPTER=<name>` adapter
   selection, and `loki devices` to list Vulkan/DX12/Metal adapters exposed by wgpu. GPU weights are
-  stored as packed **f16 by default** (half the VRAM and bandwidth; f32 accumulation) or full f32
-  with `--gpu-weights f32`. MoE models currently stay on the CPU backend.
+  stored as packed **f16 by default** (half the VRAM and bandwidth; f32 accumulation), full f32 with
+  `--gpu-weights f32`, or per-row **Q8_0** with `--gpu-weights q8_0` (32-value blocks of 32 int8
+  quants + one f32 scale = 9 bits/value, ~1.78x smaller than f16; dedicated Q8_0 matvec,
+  gate+up+SwiGLU and embedding shaders; uploaded matrix widths must be multiples of 32). MoE models
+  currently stay on the CPU backend.
 - **Partial GPU layer offload (`--gpu-layers N`):** keep the last N transformer layers plus the
   output head on the GPU and run the first `n_layer - N` layers on the CPU from mmapped weights
   (hybrid CPU+GPU runner, one shared GPU weight copy across slots, separate per-slot CPU and GPU KV
@@ -46,10 +49,11 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   `counters.reused_prompt_tokens`, `/metrics` (`loki:prefix_cache_hit_tokens_total`), and `/slots`.
   `POST /v1/cache/clear` clears all slot prefix caches.
 - **Offload tiers today:** CPU mode reads the GGUF through mmap (demand-paged from disk to RAM, with
-  shared page cache across slots); GPU mode keeps shared f16 (or f32) weights and per-slot packed f16
-  KV in VRAM; `--gpu-layers N` splits layers between CPU and GPU for hybrid offload; `--device auto`
-  falls back to CPU when full/hybrid GPU initialization fails. Quantized GPU weight storage, explicit
-  host-memory caches and disk expert tiers are not yet implemented (tracked in `docs/PORTING.md`).
+  shared page cache across slots); GPU mode keeps shared f16, f32 or q8_0 weights and per-slot packed
+  f16 KV in VRAM; `--gpu-layers N` splits layers between CPU and GPU for hybrid offload; `--device
+  auto` falls back to CPU when full/hybrid GPU initialization fails. GPU quantized storage is Q8_0
+  per-row blocks (re-encoded from the dequantized weights at load time); explicit host-memory caches
+  and disk expert tiers are not yet implemented (tracked in `docs/PORTING.md`).
 - **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`.
 - **Tokenizers:** GPT-2 byte-level BPE (with GPT-2 / Llama-3 / Qwen pre-tokenizer patterns) and
   SentencePiece (`llama`) vocabularies, including streaming UTF-8-safe decode.
@@ -114,7 +118,7 @@ Custom files can be downloaded with
 
 ```powershell
 .\target\release\loki.exe serve smollm2-135m-instruct --port 8080 --ctx-size 2048
-# optional: --device auto|cpu|gpu   --gpu-weights f16|f32   --gpu-layers N
+# optional: --device auto|cpu|gpu   --gpu-weights f16|f32|q8_0   --gpu-layers N
 #           --max-concurrency 6   --api-key secret   --model-id my-model   --host 127.0.0.1
 ```
 
@@ -198,7 +202,9 @@ GPU greedy outputs (16 tokens) for all three models were verified to match the C
 including after packed f16 GPU weights and kernel fusion. GPU load times in release are
 ~0.8–1.7 s for these models. By default the GPU backend dequantizes weights once at load time to
 packed f16 (~2 bytes/parameter; Qwen2.5-0.5B ≈1.25 GB VRAM) and shares that single copy across all
-slots; `--gpu-weights f32` keeps full f32 (~2.5 GB for Qwen2.5-0.5B). Per-slot GPU KV uses packed
+slots; `--gpu-weights f32` keeps full f32 (~2.5 GB for Qwen2.5-0.5B); `--gpu-weights q8_0` uses
+per-row Q8_0 blocks (9 bits/value, ~0.70 GB for Qwen2.5-0.5B) with native Q8_0 GPU matvec kernels.
+Per-slot GPU KV uses packed
 f16 pairs (2 bytes/value); for example Qwen3-0.6B with 8192-token context uses ~0.94 GB KV per slot,
 so 6 slots (~5.6 GB) fit on a 16 GB RTX 4080. MoE checkpoints (`qwen3moe`, `mixtral`) fall back to
 CPU under `--device auto` and fail with a clear error under `--device gpu`.
@@ -209,6 +215,23 @@ ran pure CPU; `--gpu-layers 99` clamped to full GPU. With a 6-slot hybrid server
 (`qwen2.5-0.5b-instruct --device gpu --gpu-weights f32 --gpu-layers 8 --max-concurrency 6`), `/props`
 reported the hybrid backend and 6 slots, both completions returned HTTP 200, and the repeated prompt
 reported `cached_tokens: 4` (0 on the first call).
+
+Packed Q8_0 GPU weights (`--gpu-weights q8_0`) were verified on the RTX 4080 (Vulkan, release):
+- Greedy 16-token raw completion `The capital of France is` matched CPU/f16 output exactly on
+  Qwen2.5-0.5B (` Paris. It is the largest city in Europe and the second largest in the world`) and
+  SmolLM2-135M (also identical at 48 tokens). Qwen2.5-0.5B hybrid `--gpu-layers 8`, `16` and
+  `--device auto` also matched. On Qwen3-0.6B the Q8_0 output matched CPU/f16 for the first 12 tokens
+  then chose `country` instead of `Republic` in a near-tie phrase (other prompts such as
+  `The largest planet in the solar system is` matched exactly) — expected 8-bit quantization noise.
+- Q8_0 stores 9 bits/value (~1.78x smaller than f16, ~3.56x smaller than f32); load time is slower
+  because the dequantized weights are quantized on the CPU during upload (Qwen2.5-0.5B ~8.7 s vs
+  ~3.4 s f16; SmolLM2-135M ~2.3 s vs ~1.15 s f16).
+- Steady-state decode (`bench --max-tokens 64 --ctx-size 512`, 4 runs, 64 tokens): Qwen2.5-0.5B
+  f16 ~147–153 tok/s, **q8_0 ~156–159 tok/s**, f32 ~114–125 tok/s; SmolLM2-135M f16 ~140–148 tok/s,
+  q8_0 ~142–148 tok/s, f32 ~135–138 tok/s. Prompt prefill (5 tokens, warmed) was ~210–315 tok/s for
+  Q8_0 vs ~220–281 tok/s f16. A 6-slot Q8_0 server (`qwen2.5-0.5b-instruct --device gpu
+  --gpu-weights q8_0 --ctx-size 512 --max-concurrency 6`) reported 6 slots in `/props`, returned HTTP
+  200 for both completions, and reported `cached_tokens: 4` on the second call.
 
 Prompt-cache and concurrency verification (Qwen2.5-0.5B, GPU, 6 slots, ctx 1024):
 - Repeated `/v1/completions` prompt: `cached_tokens` went `0 → 4` (all but the last prompt token);
@@ -234,8 +257,9 @@ llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic
 ## Known limitations (short list)
 
 - **No CUDA backend.** The GPU path is portable wgpu/WGSL (Vulkan/DX12/Metal), supporting only dense
-  `llama`/`mistral`/`qwen2`/`qwen3` models; MoE models remain CPU-only. GPU weights are dequantized at
-  load time to f16 (default) or f32 — there are no native quantized GPU matvec kernels yet — and
+  `llama`/`mistral`/`qwen2`/`qwen3` models; MoE models remain CPU-only. GPU weights are re-encoded at
+  load time to packed f16 (default), f32, or per-row Q8_0 (32-value blocks with a shared f32 scale,
+  9 bits/value) with dedicated WGSL kernels; GGUF blocks are not consumed directly by the GPU and
   there is no multi-GPU support or continuous batched GPU kernels. Pure-Rust wgpu performance is
   below hand-tuned CUDA for large models.
 - **No `.ninfer` reader and no DeepSeek-V4.1/Qwen4/Gemma4 architectures.** `C:\ninfer-all\models`
@@ -246,11 +270,14 @@ llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic
   or attention page sharing yet.
 - **Prompt cache is per-slot, in-memory/VRAM only:** no disk persistence across restarts, no
   cross-slot sharing, no host-memory KV images, and no eviction policy beyond overwriting a slot.
-- **Partial offload exists, but GPU weight storage is not quantized:** `--gpu-layers N` runs the last
-  N layers + head on the GPU (f16/f32 weights in VRAM, packed f16 KV per slot) and earlier layers on
-  the CPU (mmap weights, f16 KV). The CPU runner in hybrid mode still allocates KV for all layers
-  (only prefix layers are written). There is no pinned host cache, quantized GPU weight format, or
-  expert disk tier.
+- **Partial offload and Q8_0 GPU weights exist, with caveats:** `--gpu-layers N` runs the last N
+  layers + head on the GPU (f16/f32/q8_0 weights in VRAM, packed f16 KV per slot) and earlier layers
+  on the CPU (mmap weights, f16 KV). The CPU runner in hybrid mode still allocates KV for all layers
+  (only prefix layers are written). Q8_0 GPU upload requires every uploaded matrix width to be a
+  multiple of 32 (all three test models satisfy this; otherwise loading fails with a clear error
+  suggesting f16/f32), is quantized on the CPU at load time (slower load), and can shift greedy
+  tokens on close logit ties (observed once on Qwen3-0.6B). There is no pinned host cache or expert
+  disk tier.
 - **Quantization dequantization is complete for all live GGML types, but Loki has no GGML quantizer**
   (`quant_convert.rs` encoders exist only for a subset used by synthetic fixtures), no CLI
   `quantize`/convert command, and no SIMD kernels yet for the newer IQ/TQ/MXFP4/NVFP4/Q1/Q2/PTQ

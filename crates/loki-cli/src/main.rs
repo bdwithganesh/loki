@@ -32,7 +32,7 @@ struct Cli {
         default_value = "auto"
     )]
     device: CliDevice,
-    /// Precision for model weights stored on the GPU (f16 halves VRAM/bandwidth; f32 max precision).
+    /// Precision for model weights stored on the GPU (f16 default halves VRAM/bandwidth; q8_0 packs 9 bits/value; f32 max precision).
     #[arg(
         long = "gpu-weights",
         global = true,
@@ -61,6 +61,8 @@ enum CliGpuWeights {
     #[default]
     F16,
     F32,
+    #[value(name = "q8_0")]
+    Q8_0,
 }
 
 impl From<CliGpuWeights> for GpuWeightFormat {
@@ -68,6 +70,7 @@ impl From<CliGpuWeights> for GpuWeightFormat {
         match value {
             CliGpuWeights::F16 => GpuWeightFormat::F16,
             CliGpuWeights::F32 => GpuWeightFormat::F32,
+            CliGpuWeights::Q8_0 => GpuWeightFormat::Q8_0,
         }
     }
 }

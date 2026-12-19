@@ -15,7 +15,7 @@ used and judged honestly.
 |---|---|
 | Native file format | Upstream `.ninfer` (v3/v4) is **not** read. Loki reads **GGUF v1–v3** natively with mmap. |
 | Execution device | Upstream: custom CUDA/C++ engine with sm75–sm120a kernels and multi-GPU. Loki: **CPU** (Rayon + AVX2/FMA kernels) and a **pure-Rust GPU backend via wgpu/WGSL** (Vulkan/DX12/Metal) for dense `llama`/`mistral`/`qwen2`/`qwen3` models. Device selection: `--device auto|cpu|gpu` / `LOKI_DEVICE` / `LOKI_GPU_ADAPTER`, and `loki devices` lists adapters. MoE models are CPU-only on the GPU path. |
-| Multi-tier offload (GPU/CPU/RAM/disk) | **Partially ported.** CPU mode uses mmap so weights are demand-paged between disk and RAM and shared across CPU slots; GPU mode shares one f16-or-f32 weight copy per process across slots with per-slot packed f16 KV; `--gpu-layers N` keeps the last N layers + output head on the GPU and runs the first layers on the CPU via a hybrid runner (separate CPU/GPU KV in lockstep); `--device auto` falls back to CPU when GPU init fails. **Not ported:** quantized GPU weight storage/matvec, pinned host caches, expert RAM/disk tiers, paged KV tiers. |
+| Multi-tier offload (GPU/CPU/RAM/disk) | **Partially ported.** CPU mode uses mmap so weights are demand-paged between disk and RAM and shared across CPU slots; GPU mode shares one f16/f32/Q8_0 weight copy per process across slots with per-slot packed f16 KV; `--gpu-layers N` keeps the last N layers + output head on the GPU and runs the first layers on the CPU via a hybrid runner (separate CPU/GPU KV in lockstep); `--device auto` falls back to CPU when GPU init fails. **Not ported:** direct GGML-block GPU storage (GPU formats are re-encoded at load time), pinned host caches, expert RAM/disk tiers, paged KV tiers. |
 | Inference engine | Working dense + top-k MoE transformer forward pass, f16 KV cache, GQA, RoPE (none/linear/yarn), RMSNorm, SwiGLU, QK-norm, q/k/v/o biases, tied embeddings. |
 | Sampling | temperature, top-k, top-p, min-p, repetition/frequency/presence penalties, seeds, stop strings/token ids, `ignore_eos`. |
 | Tokenizer | GPT-2 byte-level BPE and SentencePiece (`llama`), streaming UTF-8 decode. |
@@ -67,7 +67,7 @@ GGML quantizer/encoder for most types (follow-up).
 |---|---|
 | `.ninfer` artifact format (v3/v4) and conversion tools | **Not ported.** GGUF v1–v3 is the native format. |
 | GGUF loading | Partially matches llama.cpp's GGUF reader: v1–v3 metadata, aligned tensor data, mmap. |
-| CUDA kernels, tensor cores, CUDA graphs, multi-GPU, NVLink | **Not ported.** CPU forward pass plus portable wgpu/WGSL compute kernels for dense architectures only (fused gate+up+SwiGLU, fused attention scores+softmax+V, fused residual+RMSNorm, packed f16 weights and KV). No CUDA-specific or GSQ-RCO kernels, no Qwen4/DeepSeek-V4.1 executors. |
+| CUDA kernels, tensor cores, CUDA graphs, multi-GPU, NVLink | **Not ported.** CPU forward pass plus portable wgpu/WGSL compute kernels for dense architectures only (fused gate+up+SwiGLU, fused attention scores+softmax+V, fused residual+RMSNorm, packed f16/f32/Q8_0 GPU weights, packed f16 KV). No CUDA-specific or GSQ-RCO kernels, no Qwen4/DeepSeek-V4.1 executors. |
 | CPU SIMD/threading | Runtime-dispatched AVX2+FMA dot kernels (x86_64) for Q4_0, Q4_K, Q5_0, Q6_K, Q8_0; portable scalar/autovectorized fallback for all other supported types. Rayon parallelizes only large projections (heuristic: ≥4 MiB of weight bytes), since waking the pool costs more than a small layer matrix. |
 | KV cache quantization (`int8`, etc.) | **Partially ported.** CPU KV is f16; GPU KV is packed f16 pairs (2 bytes/value, matching CPU precision). No int8/fp8/fp4 KV formats. |
 | Prefix/context cache, slot save/restore persistence, host cache, disk tier | **Partially ported.** Each sequence slot keeps a KV prefix cache across requests and reuses the longest matching token prefix (reported in usage/metrics/`slots`), and `/v1/cache/clear` clears it. **Not ported:** cross-slot prefix sharing, host-memory KV images, disk KV tier, save/restore persistence, eviction policies, prompt-cache keys/markers. |
@@ -158,18 +158,18 @@ Not implemented server features:
 
 Implemented: `loki run`, `loki serve`, `loki download`, `loki models`, `loki devices`,
 `loki info`, `loki tokenize`, `loki chat`, `loki bench`; global `--device auto|cpu|gpu`,
-`--gpu-weights f16|f32`, `--gpu-layers N` (plus `LOKI_DEVICE`, `LOKI_GPU_ADAPTER`,
+`--gpu-weights f16|f32|q8_0`, `--gpu-layers N` (plus `LOKI_DEVICE`, `LOKI_GPU_ADAPTER`,
 `LOKI_GPU_WEIGHTS`, `LOKI_GPU_LAYERS`).
 
 Not ported from upstream CLI/options: `.ninfer` launch files, `--spec`, `--kv-dtype`, `--vision`,
 `--reasoning-loop`, `--thinking-budget`, `--structured-output`, `--slot-save-path`, `--disk-kv-path`,
 `--host-cache-mib`, `--devices`, `--tensor-split`, `--flash-attn`, `--memory-plan`, `--metrics`
-toggles (Loki's GPU flags are `--device`, `--gpu-weights f16|f32`, `--gpu-layers N`), WebUI flags,
+toggles (Loki's GPU flags are `--device`, `--gpu-weights f16|f32|q8_0`, `--gpu-layers N`), WebUI flags,
 config file loading, and model conversion/quantization commands.
 
 ## Verification
 
-- `cargo test --workspace`: 65 unit tests pass (GGUF 32, tokenizer 5, engine 11, registry 4,
+- `cargo test --workspace`: 69 unit tests pass (GGUF 32, tokenizer 5, engine 15, registry 4,
   server 13). Tests include AVX2-vs-scalar equivalence for all five SIMD kernels, hand-derived
   dequantizer tests for all newly added quant types (Q8_1, Q8_K, IQ1_S/M, IQ2_XXS/XS/S, IQ3_XXS/S,
   TQ1_0, TQ2_0, PTQ1_0, MXFP4, NVFP4, Q1_0, Q2_0) plus table sanity and `dot_row` parity checks, a
@@ -192,6 +192,18 @@ config file loading, and model conversion/quantization commands.
   reported the hybrid backend in `/props`, answered two completions with HTTP 200 (`" Paris. It is"`),
   and the second call reported `cached_tokens: 4`. Measured qwen2.5-0.5b decode: CPU ~11.5 tok/s,
   hybrid 8 layers ~18–20 tok/s, hybrid 16 layers ~31 tok/s, full GPU f32 ~119–121 tok/s.
+- **Packed Q8_0 GPU weights verified (`--gpu-weights q8_0`, RTX 4080, Vulkan, release):** weights are
+  re-encoded at load time into per-row Q8_0 blocks (32 int8 quants + f32 scale = 9 bits/value,
+  ~1.78x smaller than f16, ~3.56x smaller than f32) with dedicated WGSL matvec/gate+up+SwiGLU/embed
+  kernels. Greedy 16-token raw completion matched CPU/f16 exactly on Qwen2.5-0.5B and
+  SmolLM2-135M (SmolLM2 also at 48 tokens), including Qwen2.5-0.5B `--gpu-layers 8/16` hybrid and
+  `--device auto`. Qwen3-0.6B matched for 12 tokens then picked `country` vs `Republic` in a near-tie
+  phrase (other prompts matched exactly), consistent with 8-bit quantization noise. Steady-state
+  64-token decode (ctx 512, 4 runs): Qwen2.5-0.5B f16 ~147–153 tok/s, q8_0 ~156–159 tok/s, f32
+  ~114–125 tok/s; SmolLM2-135M f16 ~140–148 tok/s, q8_0 ~142–148 tok/s, f32 ~135–138 tok/s. Load
+  is slower for q8_0 (Qwen2.5-0.5B ~8.7 s vs ~3.4 s f16) because upload quantizes on the CPU. A
+  6-slot Q8_0 server (`qwen2.5-0.5b`, ctx 512) reported 6 slots in `/props`, answered both
+  completions with HTTP 200, and reported `cached_tokens: 4` on the repeat call.
 - CPU/GPU quantization note: `e8m0_half` returns `2^(e-128)` (so `e=127 → 0.5`, `e=128 → 1.0`),
   matching ggml's `ggml_e8m0_to_fp32_half`; NVFP4 scales use `ggml_ue4m3_to_fp32` (×0.5).
 - **Prompt cache & 6-agent concurrency verified (Qwen2.5-0.5B, GPU, 6 slots, ctx 1024):** repeated

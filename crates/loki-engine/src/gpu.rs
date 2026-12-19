@@ -1,10 +1,11 @@
 //! Pure-Rust GPU compute backend built on `wgpu` + WGSL shaders.
 //!
-//! Weights are dequantized to f32 once at load time and kept in GPU storage
-//! buffers. Each token performs the whole transformer forward pass on the GPU:
-//! embedding lookup -> per-layer RMSNorm/QKV projections/RoPE/KV store/
-//! attention/FFN/residuals -> output norm + vocabulary projection. Only the
-//! final logits are copied back to the CPU for sampling.
+//! Weights are uploaded once at load time in the configured GPU weight format
+//! (packed f16 by default, full f32, or per-row blockwise Q8_0) and kept in
+//! storage buffers. Each token performs the whole transformer forward pass on
+//! the GPU: embedding lookup -> per-layer RMSNorm/QKV projections/RoPE/KV
+//! store/attention/FFN/residuals -> output norm + vocabulary projection. Only
+//! the final logits are copied back to the CPU for sampling.
 //!
 //! The backend supports dense architectures (`llama`, `mistral`, `qwen2`,
 //! `qwen3`); MoE models currently stay on the CPU backend.
@@ -226,7 +227,7 @@ pub(crate) struct GpuShared {
     k_layer: usize,
     v_layer: usize,
     staging_size: u64,
-    weight_f16: bool,
+    weight_format: GpuWeightFormat,
     first_layer: usize,
     num_layers: usize,
 }
@@ -444,6 +445,56 @@ fn load_optional_aux(
     Ok(value.map(|v| push_aux(aux, &v)))
 }
 
+/// Quantize a row-major f32 matrix into Q8_0 GPU storage.
+///
+/// Each 32-value block becomes 9 `u32` words (36 bytes = 9 bits/value):
+/// words `0..8` hold the 32 signed bytes (`q_i8 = round(x / scale).clamp(-127, 127)`)
+/// little-endian, and word 8 holds `bitcast<f32>(scale * 127.0)` where
+/// `scale = amax / 127.0`. Decoding is `unpack4x8snorm(word) * stored_scale`.
+fn quantize_q8_0(name: &str, values: &[f32], cols: usize) -> Result<Vec<u32>, String> {
+    if cols == 0 || cols % 32 != 0 {
+        return Err(format!(
+            "GPU q8_0 weights require matrix widths divisible by 32, but '{name}' has {cols} columns; use --gpu-weights f16 or f32"
+        ));
+    }
+    if values.is_empty() || values.len() % cols != 0 {
+        return Err(format!(
+            "GPU q8_0 weights require a non-empty row-major matrix, but '{name}' has {} values for {cols} columns",
+            values.len()
+        ));
+    }
+    let blocks = values.len() / 32;
+    let mut words: Vec<u32> = Vec::with_capacity(blocks * 9);
+    for row in values.chunks_exact(cols) {
+        for block in row.chunks_exact(32) {
+            let mut amax = 0f32;
+            for &v in block {
+                let a = v.abs();
+                if a > amax {
+                    amax = a;
+                }
+            }
+            if amax == 0.0 || !amax.is_finite() {
+                words.extend_from_slice(&[0u32; 9]);
+                continue;
+            }
+            let scale = amax / 127.0;
+            let inv_scale = 1.0 / scale;
+            let stored_scale = scale * 127.0;
+            for w in 0..8 {
+                let mut word = 0u32;
+                for j in 0..4 {
+                    let q = (block[w * 4 + j] * inv_scale).round().clamp(-127.0, 127.0) as i8;
+                    word |= (q as u8 as u32) << (j * 8);
+                }
+                words.push(word);
+            }
+            words.push(stored_scale.to_bits());
+        }
+    }
+    Ok(words)
+}
+
 impl GpuShared {
     /// Create the shared GPU context, upload all weights once, and compile pipelines.
     fn new(
@@ -454,6 +505,7 @@ impl GpuShared {
         gpu_layers: usize,
     ) -> Result<Self, String> {
         let weight_f16 = weight_format == GpuWeightFormat::F16;
+        let weight_q8 = weight_format == GpuWeightFormat::Q8_0;
         let total_layers = cfg.n_layer;
         let num_layers = gpu_layers.max(1).min(total_layers);
         let first_layer = total_layers - num_layers;
@@ -569,10 +621,10 @@ impl GpuShared {
                 &device,
                 &layout,
                 "loki-matvec",
-                if weight_f16 {
-                    include_str!("shaders/matvec_f16.wgsl")
-                } else {
-                    include_str!("shaders/matvec.wgsl")
+                match weight_format {
+                    GpuWeightFormat::F16 => include_str!("shaders/matvec_f16.wgsl"),
+                    GpuWeightFormat::Q8_0 => include_str!("shaders/matvec_q8.wgsl"),
+                    GpuWeightFormat::F32 => include_str!("shaders/matvec.wgsl"),
                 },
             ),
             rmsnorm: make_pipeline(
@@ -603,10 +655,10 @@ impl GpuShared {
                 &device,
                 &layout,
                 "loki-gate-up-silu",
-                if weight_f16 {
-                    include_str!("shaders/gate_up_silu_f16.wgsl")
-                } else {
-                    include_str!("shaders/gate_up_silu.wgsl")
+                match weight_format {
+                    GpuWeightFormat::F16 => include_str!("shaders/gate_up_silu_f16.wgsl"),
+                    GpuWeightFormat::Q8_0 => include_str!("shaders/gate_up_silu_q8.wgsl"),
+                    GpuWeightFormat::F32 => include_str!("shaders/gate_up_silu.wgsl"),
                 },
             ),
             residual_rmsnorm: make_pipeline(
@@ -619,10 +671,10 @@ impl GpuShared {
                 &device,
                 &layout,
                 "loki-embed",
-                if weight_f16 {
-                    include_str!("shaders/embed_f16.wgsl")
-                } else {
-                    include_str!("shaders/embed.wgsl")
+                match weight_format {
+                    GpuWeightFormat::F16 => include_str!("shaders/embed_f16.wgsl"),
+                    GpuWeightFormat::Q8_0 => include_str!("shaders/embed_q8.wgsl"),
+                    GpuWeightFormat::F32 => include_str!("shaders/embed.wgsl"),
                 },
             ),
         };
@@ -737,6 +789,29 @@ impl GpuShared {
                 if bytes > max_buffer || bytes > max_binding {
                     return Err(format!(
                         "tensor '{name}' needs {} MiB, above the GPU storage-buffer limit ({} MiB binding / {} MiB buffer)",
+                        bytes / (1024 * 1024),
+                        max_binding / (1024 * 1024),
+                        max_buffer / (1024 * 1024)
+                    ));
+                }
+                let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(name),
+                    contents: bytemuck::cast_slice(&words),
+                    usage: wgpu::BufferUsages::STORAGE,
+                });
+                (buf, bytes)
+            } else if weight_q8 {
+                let info = gguf
+                    .tensor(name)
+                    .ok_or_else(|| format!("tensor '{name}' missing"))?;
+                let cols = info.dims[0] as usize;
+                let words = quantize_q8_0(name, &values, cols)?;
+                let bytes = (words.len() as u64)
+                    .checked_mul(4)
+                    .ok_or_else(|| format!("tensor '{name}' size overflow"))?;
+                if bytes > max_buffer || bytes > max_binding {
+                    return Err(format!(
+                        "GPU q8_0 tensor '{name}' needs {} MiB, above the GPU storage-buffer limit ({} MiB binding / {} MiB buffer)",
                         bytes / (1024 * 1024),
                         max_binding / (1024 * 1024),
                         max_buffer / (1024 * 1024)
@@ -884,7 +959,7 @@ impl GpuShared {
                 }
                 staging_size
             },
-            weight_f16,
+            weight_format,
             first_layer,
             num_layers,
         })
@@ -960,10 +1035,13 @@ impl GpuShared {
             params: Vec::new(),
         };
         let embed_step = if first_layer == 0 {
+            let embed_gx = match self.weight_format {
+                GpuWeightFormat::F16 => div_ceil(e / 2, WG),
+                GpuWeightFormat::Q8_0 => div_ceil(e / 4, WG),
+                GpuWeightFormat::F32 => div_ceil(e, WG),
+            };
             Some(builder.push(
-                StepKind::Embed {
-                    gx: div_ceil(if self.weight_f16 { e / 2 } else { e }, WG),
-                },
+                StepKind::Embed { gx: embed_gx },
                 EmbedParams {
                     n_embd: e as u32,
                     out_off: act_layout.x,
@@ -1532,4 +1610,70 @@ pub(crate) fn create_gpu_runners_partial(
         runners.push(shared.create_runner()?);
     }
     Ok((runners, label))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_q8_block(words: &[u32]) -> Vec<f32> {
+        let scale = f32::from_bits(words[8]);
+        let mut out = Vec::with_capacity(32);
+        for w in 0..8 {
+            for j in 0..4 {
+                let b = ((words[w] >> (j * 8)) & 0xff) as u8 as i8;
+                out.push((b as f32 / 127.0) * scale);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn q8_0_quantize_layout_and_roundtrip() {
+        let mut values = Vec::new();
+        for i in 0..64 {
+            values.push((i as f32 - 32.0) * 0.125 + 0.01);
+        }
+        values.extend_from_slice(&[0.0f32; 32]);
+        let words = quantize_q8_0("test", &values, 32).unwrap();
+        assert_eq!(words.len(), 3 * 9);
+        assert!(words[18..27].iter().all(|&w| w == 0));
+        assert!(decode_q8_block(&words[18..27]).iter().all(|&v| v == 0.0));
+        for b in 0..2 {
+            let src = &values[b * 32..(b + 1) * 32];
+            let decoded = decode_q8_block(&words[b * 9..(b + 1) * 9]);
+            let amax = src.iter().fold(0f32, |m, &v| m.max(v.abs()));
+            let step = amax / 127.0;
+            for (&x, &y) in src.iter().zip(decoded.iter()) {
+                assert!((x - y).abs() <= step + 1e-5, "x={x} y={y} step={step}");
+            }
+        }
+    }
+
+    #[test]
+    fn q8_0_rejects_width_not_multiple_of_32() {
+        let err = quantize_q8_0("bad", &[1.0; 48], 48).unwrap_err();
+        assert!(err.contains("divisible by 32"));
+        assert!(err.contains("--gpu-weights f16 or f32"));
+    }
+
+    #[test]
+    fn q8_0_layout_matches_shader_indexing() {
+        let mut values = vec![0.0f32; 128];
+        for (i, v) in values.iter_mut().enumerate() {
+            *v = (i as f32 * 0.37).sin();
+        }
+        let words = quantize_q8_0("m", &values, 64).unwrap();
+        assert_eq!(words.len(), 2 * 2 * 9);
+        let cols = 64usize;
+        for row in 0..2 {
+            for block in 0..2 {
+                let base = row * (cols / 32) * 9 + block * 9;
+                let scale = f32::from_bits(words[base + 8]);
+                let src = &values[row * cols + block * 32..row * cols + (block + 1) * 32];
+                let amax = src.iter().fold(0f32, |m, &v| m.max(v.abs()));
+                assert!((scale - amax).abs() <= f32::EPSILON * amax.max(1.0));
+            }
+        }
+    }
 }

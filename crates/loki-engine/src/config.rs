@@ -60,6 +60,9 @@ pub enum GpuWeightFormat {
     F16,
     /// Full f32 weights in GPU memory.
     F32,
+    /// Per-row blockwise 8-bit weights: 32-value blocks stored as 32 signed
+    /// bytes plus an f32 scale (9 bits/value, ~1.78x smaller than f16).
+    Q8_0,
 }
 
 impl GpuWeightFormat {
@@ -67,6 +70,7 @@ impl GpuWeightFormat {
         match self {
             GpuWeightFormat::F16 => "f16",
             GpuWeightFormat::F32 => "f32",
+            GpuWeightFormat::Q8_0 => "q8_0",
         }
     }
 }
@@ -84,8 +88,9 @@ impl std::str::FromStr for GpuWeightFormat {
         match s.trim().to_ascii_lowercase().as_str() {
             "f16" | "fp16" | "half" => Ok(GpuWeightFormat::F16),
             "f32" | "fp32" | "float" => Ok(GpuWeightFormat::F32),
+            "q8_0" | "q8" | "int8" | "q80" => Ok(GpuWeightFormat::Q8_0),
             other => Err(format!(
-                "invalid GPU weight format '{other}' (expected f16 or f32)"
+                "invalid GPU weight format '{other}' (expected f16, f32 or q8_0)"
             )),
         }
     }
@@ -492,5 +497,31 @@ mod tests {
         assert!("tpu".parse::<Device>().is_err());
         assert_eq!(Device::Auto.to_string(), "auto");
         assert_eq!(Device::default(), Device::Auto);
+    }
+
+    #[test]
+    fn gpu_weight_format_parsing_and_display() {
+        assert_eq!(
+            "f16".parse::<GpuWeightFormat>().unwrap(),
+            GpuWeightFormat::F16
+        );
+        assert_eq!(
+            "F32".parse::<GpuWeightFormat>().unwrap(),
+            GpuWeightFormat::F32
+        );
+        for s in ["q8_0", "Q8_0", "q8", "int8", "q80"] {
+            assert_eq!(
+                s.parse::<GpuWeightFormat>().unwrap(),
+                GpuWeightFormat::Q8_0,
+                "input {s}"
+            );
+        }
+        assert_eq!(GpuWeightFormat::Q8_0.to_string(), "q8_0");
+        assert_eq!(GpuWeightFormat::default(), GpuWeightFormat::F16);
+        assert!("q4_0".parse::<GpuWeightFormat>().is_err());
+        assert_eq!(
+            serde_json::to_string(&GpuWeightFormat::Q8_0).unwrap(),
+            "\"q8_0\""
+        );
     }
 }
