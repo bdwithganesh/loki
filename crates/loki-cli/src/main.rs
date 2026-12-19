@@ -396,6 +396,12 @@ struct ServeArgs {
     /// Concurrent request slots (each owns a KV cache and prompt cache).
     #[arg(long, alias = "slots", default_value_t = 6)]
     max_concurrency: usize,
+    /// Directory for automatic persistent per-slot prompt KV caches across server restarts.
+    #[arg(long = "prompt-cache-dir", env = "LOKI_PROMPT_CACHE_DIR")]
+    prompt_cache_dir: Option<PathBuf>,
+    /// Directory for manual slot snapshots saved/restored via POST /slots/{id}?action=save|restore.
+    #[arg(long = "slot-save-path", env = "LOKI_SLOT_SAVE_PATH")]
+    slot_save_path: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -661,6 +667,7 @@ fn load_model(path: &Path, ctx: Option<usize>, rt: RuntimeFlags, announce: bool)
             speculative: rt.spec.mode,
             draft_model: rt.spec.draft_model.clone(),
             draft_max: rt.spec.draft_max,
+            prompt_cache_dir: None,
         },
     )
     .with_context(|| format!("failed to load {}", path.display()))?;
@@ -751,6 +758,7 @@ fn generate_streaming(engine: &Engine, req: &GenerateRequest) -> Result<Generati
                     wrote_content = true;
                 }
             }
+            StreamEvent::TokenLogprob(_) => {}
             StreamEvent::Done(_) => {}
         })
         .context("generation failed")?;
@@ -815,6 +823,8 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
         params,
         parse_reasoning: !args.raw,
         json_constraint: None,
+        logit_bias: Vec::new(),
+        logprobs: None,
     };
     let output = generate_streaming(&engine, &req)?;
     print_stats(&output.stats);
@@ -839,6 +849,8 @@ async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Resu
         speculative: rt.spec.mode,
         draft_model: rt.spec.draft_model.clone(),
         draft_max: rt.spec.draft_max,
+        prompt_cache_dir: args.prompt_cache_dir,
+        slot_save_path: args.slot_save_path,
     };
     serve::serve(config).await
 }
@@ -1077,6 +1089,8 @@ fn cmd_chat(args: ChatArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
             params: params.clone(),
             parse_reasoning: true,
             json_constraint: None,
+            logit_bias: Vec::new(),
+            logprobs: None,
         };
         eprint!("Assistant> ");
         let _ = io::stderr().flush();
@@ -1142,6 +1156,8 @@ fn cmd_bench(args: BenchArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()>
             params: params.clone(),
             parse_reasoning: false,
             json_constraint: None,
+            logit_bias: Vec::new(),
+            logprobs: None,
         };
         let t0 = Instant::now();
         let out = engine.generate_text(&req)?;

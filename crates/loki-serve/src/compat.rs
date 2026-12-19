@@ -3,10 +3,12 @@
 //! `/v1/load`, `/stats` and native `/completion`.
 
 use std::convert::Infallible;
+use std::path::PathBuf;
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Extension, Json, Path, State};
+use axum::extract::{Extension, Json, Path, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -440,6 +442,284 @@ pub async fn clear_cache(State(state): State<AppState>) -> Response {
 }
 
 #[derive(Debug, Default, Deserialize)]
+pub struct SlotActionQuery {
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SlotActionBody {
+    #[serde(default)]
+    filename: Option<String>,
+}
+
+/// Validate a manual slot snapshot filename: a single relative file name made
+/// of ASCII letters, digits, `.`, `_` and `-`, without path separators or
+/// parent-directory segments. Keeps manual save/restore inside
+/// `--slot-save-path`.
+pub(crate) fn sanitize_slot_filename(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("filename must not be empty".to_string());
+    }
+    if raw.len() > 128 {
+        return Err("filename is too long (max 128 bytes)".to_string());
+    }
+    if raw == "." || raw == ".." || raw.contains("..") {
+        return Err("filename must not contain '..'".to_string());
+    }
+    if raw.starts_with('.') {
+        return Err("filename must not start with '.'".to_string());
+    }
+    if raw.ends_with('.') {
+        return Err("filename must not end with '.'".to_string());
+    }
+    if raw
+        .chars()
+        .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+    {
+        return Err(
+            "filename may only contain ASCII letters, digits, '.', '_' and '-' (no path separators)"
+                .to_string(),
+        );
+    }
+    let stem = raw
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        return Err(format!("filename '{raw}' uses a reserved device name"));
+    }
+    Ok(raw.to_string())
+}
+
+fn resolve_slot_save_path(
+    state: &AppState,
+    slot: usize,
+    filename: Option<String>,
+    rid: &RequestId,
+) -> Result<(String, PathBuf), Response> {
+    let Some(dir) = state.config().slot_save_path.as_deref() else {
+        return Err(bad_request(
+            "slot_save_not_configured",
+            "slot save path not configured (--slot-save-path)",
+            rid,
+        ));
+    };
+    let raw = filename.unwrap_or_else(|| format!("slot-{slot}.lokikv"));
+    let safe =
+        sanitize_slot_filename(&raw).map_err(|msg| bad_request("invalid_filename", msg, rid))?;
+    Ok((safe.clone(), dir.join(safe)))
+}
+
+fn slot_error_response(err: &EngineError, rid: &RequestId) -> Response {
+    match err {
+        EngineError::SlotOutOfRange { .. } => openai_error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "slot_not_found",
+            err.to_string(),
+            rid,
+        ),
+        EngineError::SlotBusy { .. } => openai_error(
+            StatusCode::CONFLICT,
+            "invalid_request_error",
+            "slot_busy",
+            err.to_string(),
+            rid,
+        ),
+        EngineError::SlotCacheEmpty { .. } => openai_error(
+            StatusCode::CONFLICT,
+            "invalid_request_error",
+            "slot_cache_empty",
+            err.to_string(),
+            rid,
+        ),
+        EngineError::SnapshotNotFound(_) => openai_error(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "snapshot_not_found",
+            err.to_string(),
+            rid,
+        ),
+        EngineError::InvalidSnapshot(_) => openai_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_snapshot",
+            err.to_string(),
+            rid,
+        ),
+        EngineError::SnapshotIo(_) => openai_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "snapshot_io_error",
+            err.to_string(),
+            rid,
+        ),
+        other => engine_error(other, rid),
+    }
+}
+
+/// Slot management actions (llama.cpp-style): `POST /slots/{id}?action=save`,
+/// `?action=restore` or `?action=erase`. Save/restore accept an optional
+/// `filename` query parameter or JSON body `{"filename": "name.lokikv"}`;
+/// the default name is `slot-<id>.lokikv`.
+pub async fn slot_action(
+    State(state): State<AppState>,
+    Extension(rid): Extension<RequestId>,
+    Path(id): Path<String>,
+    Query(query): Query<SlotActionQuery>,
+    body: Bytes,
+) -> Response {
+    let Ok(slot) = id.parse::<usize>() else {
+        return bad_request(
+            "invalid_slot_id",
+            format!("slot id '{id}' must be a non-negative integer"),
+            &rid,
+        );
+    };
+    let action = match query.action.as_deref() {
+        Some(a) if matches!(a, "save" | "restore" | "erase") => a.to_string(),
+        Some(other) => {
+            return bad_request(
+                "invalid_action",
+                format!("unknown slot action '{other}' (expected save, restore or erase)"),
+                &rid,
+            )
+        }
+        None => {
+            return bad_request(
+                "invalid_action",
+                "missing 'action' query parameter (expected save, restore or erase)",
+                &rid,
+            )
+        }
+    };
+    let body_parsed: SlotActionBody = if body.is_empty() {
+        SlotActionBody::default()
+    } else {
+        match serde_json::from_slice::<SlotActionBody>(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return bad_request("invalid_json", format!("invalid JSON body: {e}"), &rid);
+            }
+        }
+    };
+    let engine = match state.require_engine() {
+        Ok(e) => e,
+        Err(_) => {
+            return openai_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                "model_not_ready",
+                "The model is not ready.",
+                &rid,
+            )
+        }
+    };
+    let filename_arg = body_parsed.filename.or(query.filename);
+    match action.as_str() {
+        "save" => {
+            let (filename, path) = match resolve_slot_save_path(&state, slot, filename_arg, &rid) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let engine_op = engine.clone();
+            let path_op = path.clone();
+            let result =
+                tokio::task::spawn_blocking(move || engine_op.save_slot_to(slot, &path_op)).await;
+            match result {
+                Ok(Ok(info)) => Json(json!({
+                    "slot": slot,
+                    "action": "save",
+                    "filename": filename,
+                    "saved": true,
+                    "tokens": info.tokens,
+                    "capacity": info.capacity,
+                    "layers": info.layers,
+                    "kv_type": info.kv_type,
+                    "backend": info.backend,
+                    "bytes": info.bytes,
+                    "payload_bytes": info.payload_bytes,
+                }))
+                .into_response(),
+                Ok(Err(e)) => slot_error_response(&e, &rid),
+                Err(e) => openai_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "internal_error",
+                    format!("slot save task failed: {e}"),
+                    &rid,
+                ),
+            }
+        }
+        "restore" => {
+            let (filename, path) = match resolve_slot_save_path(&state, slot, filename_arg, &rid) {
+                Ok(v) => v,
+                Err(resp) => return resp,
+            };
+            let engine_op = engine.clone();
+            let path_op = path.clone();
+            let result =
+                tokio::task::spawn_blocking(move || engine_op.restore_slot_from(slot, &path_op))
+                    .await;
+            match result {
+                Ok(Ok(info)) => Json(json!({
+                    "slot": slot,
+                    "action": "restore",
+                    "filename": filename,
+                    "restored": true,
+                    "tokens": info.tokens,
+                    "capacity": info.capacity,
+                    "layers": info.layers,
+                    "kv_type": info.kv_type,
+                    "backend": info.backend,
+                    "bytes": info.bytes,
+                    "payload_bytes": info.payload_bytes,
+                }))
+                .into_response(),
+                Ok(Err(e)) => slot_error_response(&e, &rid),
+                Err(e) => openai_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "internal_error",
+                    format!("slot restore task failed: {e}"),
+                    &rid,
+                ),
+            }
+        }
+        "erase" => {
+            let engine_op = engine.clone();
+            let result =
+                tokio::task::spawn_blocking(move || engine_op.erase_slot_cache(slot)).await;
+            match result {
+                Ok(Ok(())) => Json(json!({
+                    "slot": slot,
+                    "action": "erase",
+                    "erased": true,
+                }))
+                .into_response(),
+                Ok(Err(e)) => slot_error_response(&e, &rid),
+                Err(e) => openai_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "internal_error",
+                    format!("slot erase task failed: {e}"),
+                    &rid,
+                ),
+            }
+        }
+        _ => unreachable!("action validated above"),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
 pub struct TokenizeRequest {
     #[serde(default)]
     pub content: Option<String>,
@@ -731,6 +1011,7 @@ fn llama_completion_sse(
                     return Some((stream::iter(vec![ev]), (inner, meta, new_count)));
                 }
                 Some(GenMessage::Event(StreamEvent::Done(_))) => continue,
+                Some(GenMessage::Event(StreamEvent::TokenLogprob(_))) => continue,
                 Some(GenMessage::Finished(Ok(output))) => {
                     let full = llama_completion_json(
                         &output,
@@ -897,6 +1178,7 @@ pub async fn completion(
             finish_reason: FinishReason::Length,
             stats,
             tokens: Vec::new(),
+            token_logprobs: Vec::new(),
         };
         state.record_success(&out.stats);
         let full = llama_completion_json(&out, "", &prompt_text, &alias, &settings, true);
@@ -913,6 +1195,8 @@ pub async fn completion(
         params: params.clone(),
         parse_reasoning: false,
         json_constraint: None,
+        logit_bias: Vec::new(),
+        logprobs: None,
     };
     state.begin_request(&rid.0, prompt_ids.len());
     let (rx, guard) = spawn_generation(state.clone(), engine, gen_req);
@@ -949,4 +1233,47 @@ pub async fn fallback(Extension(rid): Extension<RequestId>) -> Response {
         "Unknown endpoint.",
         &rid,
     )
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::sanitize_slot_filename;
+
+    #[test]
+    fn slot_filename_sanitizer_accepts_safe_names() {
+        for name in ["slot-0.lokikv", "my_snapshot.kv", "A.b-c_1.lokikv", "slot0"] {
+            assert_eq!(sanitize_slot_filename(name).unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn slot_filename_sanitizer_rejects_traversal_and_bad_names() {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../x",
+            "sub/x",
+            "sub\\x",
+            "..\\x",
+            "a..b",
+            ".hidden",
+            "trailing.",
+            "space name.lokikv",
+            "colon:name",
+            "con.lokikv",
+            "NUL",
+            "com1.lokikv",
+            "lpt9",
+            "semi;rm",
+            "unicode-é.lokikv",
+        ] {
+            assert!(
+                sanitize_slot_filename(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+        let long = format!("{}.lokikv", "a".repeat(140));
+        assert!(sanitize_slot_filename(&long).is_err());
+    }
 }

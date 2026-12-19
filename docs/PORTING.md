@@ -90,13 +90,13 @@ slow on large models.
 | CUDA kernels, tensor cores, CUDA graphs, multi-GPU, NVLink | **Not ported.** CPU forward pass plus portable wgpu/WGSL compute kernels for dense architectures only (fused gate+up+SwiGLU, fused attention scores+softmax+V, fused residual+RMSNorm, packed f16/f32/Q8_0 GPU weights, packed f16 or int8 KV, 32-token batched GPU prompt prefill with 8-token weight-reuse tiles on the full-GPU path, 32-token batched CPU prefill with row-reuse matmuls / AVX2+FMA f32 dots, and fused decode kernels for QKV projection, RoPE+KV store and Q/K RMSNorm: 8 decode passes per layer (9 for Qwen3), 27–30% fewer dispatches per token). No CUDA-specific or GSQ-RCO kernels, no Qwen4/DeepSeek-V4.1 executors. |
 | CPU SIMD/threading | Runtime-dispatched AVX2+FMA dot kernels (x86_64) for all block-quantized types (`Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q8_0`/`Q8_1`/`Q8_K`, `Q2_K`–`Q6_K`, `IQ1_S`/`IQ1_M`, `IQ2_XXS`/`IQ2_XS`/`IQ2_S`, `IQ3_XXS`/`IQ3_S`, `IQ4_NL`/`IQ4_XS`, `MXFP4`/`NVFP4`, `Q1_0`/`Q2_0`, `TQ1_0`/`TQ2_0`, `PTQ1_0`) plus element-wise `F32`/`F16` (F16C-gated)/`BF16`/`I8`/`I16`/`I32`; only `I64`/`F64` remain scalar. Kernels use **4 independent accumulators** (broken FMA chains; Q5_0/Q5_1 high-bit expansion via a 256-entry mask LUT; nibble codebooks via `vpshufb` LUTs; IQ grids via table lookup + sign LUT; ternary trits via packed arithmetic); portable scalar/autovectorized fallback on non-x86_64 or CPUs without AVX2+FMA. Decode matvecs are row-parallel above 128 KiB on a custom low-latency persistent worker pool (`engine/src/par.rs`; caller + up to `min(logical CPUs, 12) − 1` workers, `LOKI_THREADS` override, brief spin then 5 ms timed park); Q/K/V and dense gate/up projections run in one parallel region (`matvec_many`). Attention gathers each KV head's prefix once per layer-step via F16C f16→f32 (scalar fallback) and reuses it across the GQA query-head group; int8 KV gathers/dequantizes `i8 * scale` into the same f32 buffers per KV head and shares them across the GQA group; dot/softmax loops remain scalar. Batched prefill (32-token chunks, dense models) dequantizes each weight row once into a reusable f32 buffer and dots it against all chunk tokens via a runtime AVX2+FMA f32 kernel (8-way unrolled scalar fallback), with Rayon across rows when `rows*row_bytes ≥ 4 MiB` or `rows*batch*cols*4 ≥ 32 MiB`; batches `< 8` on types reported by `quant::dot_simd_supported` (all fused-kernel types; `F16` only when F16C is available) use the per-token fused SIMD kernels instead. Hybrid `--gpu-layers N` uses this for its CPU prefix; MoE CPU prefill stays sequential. Measured ~4.0–4.8× faster decode (CPU and hybrid) with identical greedy outputs on original Q4_K_M models, plus 4.1–7.7× faster CPU decode on converted quant types (see Verification). Speculative verification opts into row reuse (`prefer_reuse`) even for small batches, running on the low-latency decode pool with a per-thread dequantized row buffer, AVX2 dequant wideners for Q4_0/Q5_0/Q8_0/Q4_K/Q6_K (bit-identical to the scalar dequantizers; other types fall back to scalar) and batched output norm/head; it uses the active KV type (f16 or int8) through the same `store_kv`/`attention` helpers as batched prefill. |
 | KV cache quantization (`int8`, etc.) | **Partially ported (f16 + int8).** `--kv-type f16` (default; unchanged outputs) or `--kv-type int8` (`LOKI_KV_TYPE`): symmetric signed 8-bit K/V with `scale = max_abs/127`, `q = round(x/scale).clamp(-127,127)` and one f32 scale per (layer, position, kv_head) for K and V. CPU layout is `[layer][pos][kv_head][head_dim]` i8 + f32 scales (decode, batched prefill, hybrid prefix); GPU packs 4×i8 per u32 word (1 byte/value) plus `[layer][kv_head][pos]` f32 absmax scales with dedicated `kv_store*_i8.wgsl` / `attn_*_i8.wgsl` decode and batch-prefill kernels. int8 uses ~53% of f16 KV bytes on the test models; hybrid CPU prefix and GPU suffix share the format. GPU int8 requires `key_length`/`value_length` divisible by 4 (f16 requires even dims); otherwise loading errors and suggests f16/CPU. CPU int8 has no packing restriction. **Not ported:** fp8/fp4, KIVI/outlier-channel or residual-window quantization, per-layer mixed KV formats. |
-| Prefix/context cache, slot save/restore persistence, host cache, disk tier | **Partially ported.** Each sequence slot keeps a KV prefix cache across requests and reuses the longest matching token prefix (reported in usage/metrics/`slots`), and `/v1/cache/clear` clears it. **Not ported:** cross-slot prefix sharing, host-memory KV images, disk KV tier, save/restore persistence, eviction policies, prompt-cache keys/markers. |
+| Prefix/context cache, slot save/restore persistence, host cache, disk tier | **Partially ported.** Each sequence slot keeps a KV prefix cache across requests and reuses the longest matching token prefix (reported in usage/metrics/`slots`), and `/v1/cache/clear` clears it. Disk-persistent slot caches (`--prompt-cache-dir DIR` / `LOKI_PROMPT_CACHE_DIR`): after each completed generation the slot's token prefix + KV rows are atomically written to `<DIR>/<model-fingerprint>-slot-<id>.lokikv` and loaded best-effort at startup (missing ignored; corrupt/mismatched files logged and skipped without failing startup); `erase` and `/v1/cache/clear` remove auto-persist files (manual snapshots under `--slot-save-path` are untouched by clear). Manual slot save/restore/erase: `--slot-save-path DIR` / `LOKI_SLOT_SAVE_PATH` + `POST /slots/{id}?action=save|restore|erase` with optional JSON `filename` or query parameter (default `slot-<id>.lokikv`, sanitized to one relative `[A-Za-z0-9._-]` name). Snapshot format `LOKI-KV1` v1: 80-byte little-endian header (magic/version, backend kind CPU/GPU/hybrid, KV type f16/int8, FNV-1a model+layout fingerprint, `n_layer`/`cpu_layers`, capacity, tokens, attention/embedding dims, payload length, FNV-1a checksum over header+payload), token-id table and canonical per-layer KV rows for `0..tokens` (f16 `[K rows][V rows]` little-endian; int8 `[K rows][V rows][K scales][V scales]` with scales head-major `[kv_head][pos]` stored verbatim in the source backend's semantics: CPU `max_abs/127` dequantization scale vs GPU `max_abs`). Works on CPU, full GPU and hybrid (CPU prefix layers then GPU suffix layers; GPU readback/upload uses `COPY_SRC`/`COPY_DST` staging). Restores require the same model fingerprint, KV type, backend kind and CPU/GPU layer split, and validate dimensions, token ids, payload size and checksum before mutating the slot; CPU↔GPU/hybrid conversion and different hybrid layer counts are rejected (`400 invalid_snapshot`). Slot operations require an idle slot, save requires non-empty cache (`404` unknown slot, `409` busy/empty, `400` invalid filename/snapshot/action or no save path, `404` missing snapshot). Still **not ported:** cross-slot prefix sharing/deduplication, host-memory KV images, a general shared disk KV tier (auto-persist is one fixed file per slot per model, no eviction/compaction/compression/resumable partial loads), per-layer mixed KV formats. |
 | Speculative decoding (`mtp`, `dflash`, `dflash2`, `dspine`, draft tokens, lm-head draft) | **Partially ported, Loki-specific.** Greedy speculative decoding via prompt-lookup n-gram drafting or an optional draft GGUF model, verified in one batched target pass (CPU, full GPU or hybrid) with exact greedy equivalence, adaptive cost-based gating and stats/metrics counters. `--speculative off|auto|prompt|draft` (default `off`), `--draft-model <path|id>`, `--draft-max N`; strict draft-tokenizer compatibility check; single CPU draft KV slot. **Not ported:** upstream's `mtp`/`dflash`/`dflash2`/`dspine`/lm-head-draft mechanisms, tree/Medusa/EAGLE drafts, GPU draft models, speculative decoding for non-greedy sampling. |
 | LoRA adapters, control vectors, prompt grafts | **Not ported.** |
 | Model suspend/resume (`--model-suspend`) | **Not ported.** `/v1/models/{id}/residency` reports `resident`, `suspend_supported: false`. |
 | Continuous batching / parallel slots / admission queue | **Partially ported (full-GPU batched decode).** Up to `--max-concurrency` (default 6 for `loki serve`) independent sequence slots with per-slot prompt caches; requests waiting when all slots are busy block in a slot queue. Full-GPU slots with `>1` slot place KV in a shared pool and coalesce decode steps of 2–8 active slots through a coordinator into one multi-row forward (single compute pass, shared weight reads, metadata-driven multi-row RoPE+KV/attention/QK-norm and fused multi-row QKV + 256-thread gate+up+SwiGLU matching solo accumulation order; greedy outputs byte-identical to unbatched). CPU/hybrid slots, single-slot runs and oversized KV pools keep the unbatched per-slot path. **Not ported:** batched CPU/hybrid decode, cross-slot prefill/verify coalescing, paged/shared-prefix KV pools, admission/overload responses, queue timeouts. |
 | Structured output (JSON schema, grammars, guided decoding, banned scripts/words) | **Partially ported (token-masked JSON object/JSON Schema subset).** `loki-engine/src/grammar.rs` exports `JsonConstraint`, `JsonState`, and `JsonTokenMasker`; the engine masks logits before every sample (greedy and sampled) using cached raw per-token byte pieces from the tokenizer (`Tokenizer::token_bytes`, matching streaming decode including SentencePiece's first-token `▁` strip) and per-grammar-state allowed-token bitsets (cache capped at 2048 entries, cleared when full). Supported schema subset: `type` (`object`/`array`/`string`/`integer`/`number`/`boolean`/`null` or a union array of these), `properties`, `required`, `additionalProperties` (boolean, default true), `items` (single schema), primitive-only `enum`/`const`; ignored annotations `title`, `description`, `$schema`, `default`, `examples`. Rejected with clear errors listing supported keywords: all other keywords (`$ref`, `$defs`, `pattern`, `format`, `anyOf`/`oneOf`/`allOf`, numeric/length/item bounds, etc.), non-primitive `enum`/`const`, non-object schemas/types, conflicting `required`/`additionalProperties:false`, >64 properties or required keys per object, nesting >32, and empty `enum`/`type` arrays. Declared property keys match their canonical JSON-encoded bytes; duplicate declared properties are pruned; commas are rejected when no further key can be emitted; extra keys (when `additionalProperties` allows) must be plain UTF-8 JSON strings without backslash escapes; `enum`/`const` use compact canonical JSON. EOS/stop tokens are masked while incomplete (allowed only at completion); standalone structural-whitespace tokens are masked to prevent indentation loops; reasoning parsing is disabled; completion stops immediately with `finish_reason: "stop"` (`length` only when the token budget truncates). JSON-object mode accepts one top-level object; schema mode accepts one top-level value matching the schema; both allow optional surrounding/embedded JSON whitespace during validation (`accepts_bytes`) and reject trailing non-whitespace. OpenAI `/v1/chat/completions` accepts `response_format` `text` (default), `json_object`, and `json_schema` (standard `json_schema.schema` wrapper with optional `name`/`strict`/`description`, or a direct schema object when `schema` is absent); streaming and non-stream both pass the compiled constraint to the engine. Constrained requests are rejected with `400 invalid_request_error` when combined with `tools`, non-empty `stop`, or `max_tokens: 0` (and the engine rejects non-empty stop strings). **Not ported:** general grammars/regex, banned scripts/words, constrained `/v1/completions`/Anthropic/llama.cpp endpoints, and schema keywords outside the subset above. Speculative decoding is disabled for constrained requests: they always take the masked non-speculative decode loop (byte-identical to `--speculative off`, zero speculative rounds), while unconstrained requests on the same server keep speculating. |
-| `logit_bias`, logprobs / prompt logprobs | **Not supported.** Non-zero `logit_bias` and `logprobs > 0` are rejected where handled; chat `logprobs: true` is rejected. |
+| `logit_bias`, logprobs / prompt logprobs | **Partially ported (generated-token logprobs + `logit_bias` on OpenAI chat/completions).** Engine `GenerateRequest` carries `logit_bias: Vec<(u32,f32)>` (finite, `[-100,100]`, ids `< n_vocab`, validated at generation start with `InvalidToken`/`InvalidSampling`) and `logprobs: Option<LogprobsConfig { top }>`; bias is added to raw logits before JSON grammar masking (mask-after-bias; a positive bias cannot resurrect a masked token) and before repetition/frequency/presence penalties. `sampler::prepare_logits` / `sample_from_prepared_logits` factor the sampling pipeline; when logprobs are requested each generated non-stop token records `TokenLogprobEntry { token_id, bytes, logprob, top: Vec<TokenLogprobTop { token_id, bytes, logprob }> }` in `GenerationOutput.token_logprobs` (`#[serde(default, skip_serializing_if = "Vec::is_empty")]`) and emits `StreamEvent::TokenLogprob(entry)` per token for streaming. Definition: log-softmax over the full vocabulary of the effective logits after logit bias, grammar mask, and repetition/frequency/presence penalties, before temperature/top-k/top-p/min-p truncation; single-pass logsumexp + top-N with chosen token guaranteed when `top > 0` (replaces the lowest-ranked entry if needed), sorted descending with ascending token-id tie-breaks; masked `-inf` entries contribute zero mass. Speculative decoding is disabled when `logit_bias` is non-empty or logprobs are requested (`speculative_rounds: 0`), keeping greedy verification untouched otherwise. Serve: `/v1/chat/completions` validates `logprobs: bool` + `top_logprobs: 0..=20` (requires `logprobs: true`; otherwise `400 invalid_request_error`), returns `choices[0].logprobs = {"content":[{"token","logprob","bytes","top_logprobs":[{"token","logprob","bytes"}]}]}` when requested and `null` otherwise; streaming attaches entries to content/reasoning chunks or emits a dedicated logprobs-only chunk for swallowed text (tool markup) while text deltas stay identical to logprobs-off. `/v1/completions` accepts legacy `logprobs: 0..=20` (`0` = chosen only, `N` = top N) and returns `choices[0].logprobs = {"tokens","token_logprobs","top_logprobs":[token→logprob maps],"text_offset"}` (null when omitted; byte offsets into choice text including echoed prompt when `echo:true`); streaming chunks carry the same shape per delta. Both endpoints accept `logit_bias` (JSON object `{"<token id>": number}` with finite values in `[-100,100]`; empty object/null allowed; malformed keys/values, out-of-range ids, or ids `>= n_vocab` return `400 invalid_request_error`). **Not ported:** prompt/input-token logprobs, logprobs on Anthropic `/v1/messages` or llama.cpp `/completion` (llama.cpp still rejects non-zero `logit_bias` and has no `n_probs`), `top_logprobs > 20`, logprobs/speculation for accepted draft rows, byte-exact `token` strings for split multi-byte UTF-8 pieces (`token` is lossy UTF-8 decode of the exact `bytes` array), and per-token legacy `top_logprobs` maps with more than the chosen token + requested top entries. |
 | Vision / video / audio / media URLs / embeddings | **Not ported.** Content parts of image/video/audio type are rejected with a clear text-only error. |
 | Reranking (`/v1/rerank`, `/rerank`) | **Not ported.** |
 | Typed decisions / System One (`/v1/systemone`, `/v1/decisions`) | **Not ported.** |
@@ -117,7 +117,7 @@ slow on large models.
 | `ignore_eos` | Implemented on OpenAI Chat/Completions and llama.cpp `/completion`. |
 | Thinking/reasoning stream split (`...`, newline markers) | Implemented (`ThinkParser`). |
 | `thinking_budget` early-close guidance, reasoning-loop guard, `post_thinking` sampling, `preserve_thinking` behavior | **Not ported.** Some fields are accepted/passed as template hints only. |
-| mirostat, typical_p, tfs_z, dynatemp, xtc, DRY, dynamic temperature, `logit_bias`, `top_n_sigma` | **Not ported.** |
+| mirostat, typical_p, tfs_z, dynatemp, xtc, DRY, dynamic temperature, `top_n_sigma` | **Not ported.** |
 | `n > 1`, `best_of` | Rejected with `400`; one completion per request. |
 | Assistant prefill (Chat Completions trailing assistant, Anthropic prefill) | Anthropic final text-only assistant message is treated as prefill; Chat Completions prefill is not special-cased. |
 | Tool-call parsing (Qwen `<tool_call>` markup, malformed recovery, code-fence handling, streaming tool deltas) | **Partially ported.** `crates/loki-serve/src/tools.rs` parses `<tool_call>` blocks containing one or more `{"name","arguments"}` JSON objects (compact/pretty JSON, nested braces, escaped quotes, multiple blocks; malformed blocks stay literal text) into OpenAI `message.tool_calls` + `finish_reason:"tool_calls"` (stream `delta.tool_calls`) and Anthropic `tool_use` blocks with `input` objects + `stop_reason:"tool_use"` (stream `content_block_start`/`input_json_delta`/`content_block_stop`). Enabled only when `tools` are present and `tool_choice != "none"`. Streaming emits text live but holds tool blocks and emits arguments in one delta at finish; streamed remaining text matches non-stream whitespace (interior whitespace around stripped blocks preserved, outer whitespace trimmed when calls are found, malformed blocks literal). Close-tag scanning is string/escape aware and incremental/linear. **Not ported:** bare JSON without tags, Llama-3 `python_tag`/Mistral `[TOOL_CALLS]` formats, code-fence-wrapped JSON, per-token argument delta streaming. |
@@ -141,10 +141,15 @@ slow on large models.
 Implemented (see `loki-serve/src/lib.rs` for routing):
 
 - `GET /health`, `GET /props`, `GET /metrics`, `GET /slots`, `GET /stats`, `GET /v1/load`
-- `POST /v1/cache/clear`
+- `POST /slots/{id}?action=save|restore|erase` (manual slot KV snapshot save/restore/erase under
+  `--slot-save-path`; optional `{"filename": "name.lokikv"}` JSON body or `filename` query parameter,
+  default `slot-<id>.lokikv`; sanitized single relative filename; `200` JSON with slot/tokens/bytes,
+  `400` invalid filename/snapshot/action or missing save path, `404` unknown slot/missing file,
+  `409` busy/empty slot; see README/PORTING cache rows for snapshot format and compatibility)
+- `POST /v1/cache/clear` (also removes auto-persist files when `--prompt-cache-dir` is configured)
 - `GET /v1/models`, `GET /v1/models/{id}`, `GET /v1/models/{id}/residency`
-- `POST /v1/chat/completions` (JSON + SSE; `stream_options.include_usage`; reasoning_content; `response_format` `text`/`json_object`/`json_schema` subset)
-- `POST /v1/completions` (JSON + SSE; `echo`; stop; `stream_options.include_usage`)
+- `POST /v1/chat/completions` (JSON + SSE; `stream_options.include_usage`; reasoning_content; `logprobs`/`top_logprobs`, `logit_bias`, `response_format` `text`/`json_object`/`json_schema` subset)
+- `POST /v1/completions` (JSON + SSE; `echo`; stop; legacy `logprobs`, `logit_bias`; `stream_options.include_usage`)
 - `POST /completion`, `POST /completions` (llama.cpp shape; string/token/mixed prompt; JSON + SSE)
 - `POST /v1/messages` (Anthropic JSON + SSE with thinking/text blocks; stop sequences)
 - `POST /v1/messages/count_tokens`
@@ -169,7 +174,6 @@ Not implemented server features:
 - `/v1/responses*`, `/v1/rerank`, `/rerank`, `/v1/systemone`, `/v1/decisions`, `/v1/answer_now`.
 - Router `/models` lifecycle and `/models/sse`.
 - Anthropic SSE `ping` events (Loki emits standard SSE keep-alive comments every 5 seconds).
-- Slot save/restore/erase (`POST /slots/{id}?action=...` returns `404` from the fallback).
 - Usage-chunk shape options, `response_fields`, `return_progress`.
 - CORS headers (no browser WebUI); `OPTIONS` only returns `204`.
 - Request queueing/overload `429/529` (single serialized lane; requests wait on the mutex).
@@ -183,7 +187,10 @@ chat mode, `--json`), `loki quantize <model> --to <type|recipe> [--fallback <typ
 `--kv-type f16|int8`, `--vram-budget-mib MIB`, `--speculative off|auto|prompt|draft`,
 `--draft-model <path|id>`, `--draft-max N` (plus `LOKI_DEVICE`, `LOKI_GPU_ADAPTER`, `LOKI_GPU_WEIGHTS`,
 `LOKI_GPU_LAYERS`, `LOKI_KV_TYPE`, `LOKI_VRAM_BUDGET_MIB`, `LOKI_SPECULATIVE`, `LOKI_DRAFT_MODEL`,
-`LOKI_DRAFT_MAX`). The pure-Rust planner in `loki-engine/src/planner.rs` estimates GPU weights per
+`LOKI_DRAFT_MAX`). `loki serve` also accepts `--prompt-cache-dir DIR` (`LOKI_PROMPT_CACHE_DIR`) for
+automatic per-slot prompt KV persistence across restarts and `--slot-save-path DIR`
+(`LOKI_SLOT_SAVE_PATH`) for manual `/slots/{id}` save/restore snapshots; both are serve-only flags
+and the startup log prints configured directories. The pure-Rust planner in `loki-engine/src/planner.rs` estimates GPU weights per
 format (aligned buffers), aux vectors, per-slot KV for the GPU layers, decode/batch scratch and 10%
 headroom; labels report the chosen layer count and breakdown. The estimate does not include the
 shared multi-row activation arena/logits staging scratch allocated when full-GPU multi-slot batched
@@ -195,8 +202,7 @@ name in `--models-dir`; the default `--speculative off` leaves decoding unchange
 Not ported from upstream CLI/options: `.ninfer` launch files, `--spec`, upstream's `--kv-dtype`
 (Loki has `--kv-type f16|int8` instead), `--vision`,
 `--reasoning-loop`, `--thinking-budget`, `--structured-output` (Loki exposes JSON-object/JSON-schema
-constraints only via OpenAI `/v1/chat/completions` `response_format`), `--slot-save-path`,
-`--disk-kv-path`,
+constraints only via OpenAI `/v1/chat/completions` `response_format`), `--disk-kv-path`,
 `--host-cache-mib`, `--devices`, `--tensor-split`, `--flash-attn`, `--memory-plan`, `--metrics`
 toggles (Loki's GPU flags are `--device`, `--gpu-weights f16|f32|q8_0`, `--gpu-layers N|auto`,
 `--kv-type f16|int8`, `--vram-budget-mib MIB`), WebUI flags,
@@ -206,7 +212,7 @@ tooling).
 
 ## Verification
 
-- `cargo test --workspace`: 201 unit tests pass (GGUF 70, CLI 9, tokenizer 7, engine 70, registry 4, server 41), including 11 new tests for constrained JSON generation: 9 engine grammar
+- `cargo test --workspace`: 270 unit tests pass (GGUF 70, CLI 9, tokenizer 7, engine 83, registry 4, server 48, loki-io 49) plus 2 loki-io doctests (272 total test cases), including 10 new logprobs/logit_bias tests: 3 sampler tests (log-softmax/top-N values, masked `-inf`, tie ordering, chosen-token inclusion and top=0; logit-bias + penalty effective logprobs and validation; bias addition/errors), 2 engine tests (bias-before-JSON-mask ordering; end-to-end logprobs capture, `TokenLogprob` stream events, serde defaults/legacy omission, and engine bias validation), and 5 serve tests (logit_bias parsing/validation, chat/completions non-stream response shapes, chat/completions streaming chunk pairing and dedicated flush chunks, and helper coverage). The prior 205 tests include 10 disk-persistent prompt cache + manual slot snapshot tests: 5 `slot_cache` tests (payload-size formula vs `kv_cache_bytes`, snapshot header encode/decode + bad payload length rejection, bad magic/version/tokens/dimensions/truncated-header rejection, atomic file roundtrip + checksum/trailing/truncated/corrupted-header errors + missing-file distinction, deterministic model fingerprint sensitive to file size/config/metadata), 1 forward KV-cache f16+int8 canonical snapshot round-trip test (exact bytes and scale bits, head-major scale transpose, partial-layer caches, wrong-length/out-of-range rejection, larger-capacity target), 2 engine integration tests using a synthetic tiny llama GGUF (save/restore/erase, empty-slot/out-of-range/busy refusals, corrupt/missing/tampered snapshot rejection without touching slot state, auto-persist load/restart/clear/corrupt-file warnings, int8 auto-persist restart, output equality on reused prefixes), and 2 serve filename-sanitizer tests (safe names, traversal/separators/control/reserved Windows device names/length). These are on top of the prior 195 tests, including 11 new tests for constrained JSON generation: 9 engine grammar
   tests (object-mode/schema subset, union types, numbers/integers, enum/const, escapes/UTF-8 split
   across token boundaries, unsupported-schema errors, duplicate/comma pruning, structural-whitespace
   masking, synthetic-vocabulary token masks and greedy generation, whitespace-padded validation)
@@ -317,6 +323,20 @@ tooling).
   pools are unbatched; at most 8 rows per batch; prefill/verify are not coalesced across slots; the
   planner estimate omits the shared activation arena/logits staging scratch; prompt caches remain
   per-slot.
+- **Post-merge (`4a51f03`) integration verified (RTX 4080 Vulkan, release, Qwen2.5-0.5B):** slot
+  snapshots/restore on the 6-slot shared GPU KV pool: `--prompt-cache-dir` with f16 and int8 saved 6
+  slot files, restored all 6 slots on restart (`/slots` cached > 0), and repeating 6 concurrent
+  prompts gave identical outputs with per-slot `cached_tokens` > 0 (single prompt cached 0 → 4,
+  ` Paris. It is`). Manual `POST /slots/{id}?action=save|restore|erase` (f16 and int8) saved an idle
+  slot while another decoded (200), rejected save/restore of the busy slot (409), erased to
+  `cached_tokens` 0 and restored the cached prefix and identical output. Concurrent logprobs
+  (`--speculative prompt`, 6 chat × `logprobs:true, top_logprobs:2`, 3 completions × `logprobs:2`,
+  max_tokens 16) matched master baseline content, tokens, bytes, offsets and all logprob/top values
+  with max absolute difference 0.0; mixed concurrent `logit_bias` requests matched baseline (bias
+  -100 on ` Paris` flipped Paris→Lyon). Post-merge 5-round 6-agent f16 bench: n=6 294.8 → 927.4 tok/s
+  (3.15×), n=4 2.25×, n=2 1.46×, shared n=6 292.0 → 947.2 (3.24×), outputs byte-identical; int8 2.14×
+  identical; `--speculative prompt` identical to baseline off (1.95× wall); constrained JSON
+  valid/identical; solo short prompt and auto-planned hybrid identical.
 - **Packed Q8_0 GPU weights verified (`--gpu-weights q8_0`, RTX 4080, Vulkan, release):** weights are
   re-encoded at load time into per-row Q8_0 blocks (32 int8 quants + f32 scale = 9 bits/value,
   ~1.78x smaller than f16, ~3.56x smaller than f32) with dedicated WGSL matvec/gate+up+SwiGLU/embed
@@ -507,11 +527,78 @@ tooling).
   stalls); a `get_weather` tool request still parsed into `finish_reason: "tool_calls"` with
   `tool_calls[0] = {"id":"call_...","type":"function","function":{"name":"get_weather",
   "arguments":"{\"city\":\"Paris\"}"}}` while reasoning stayed in `reasoning_content`.
+- **OpenAI logprobs + `logit_bias` verified (CPU, release, Qwen2.5-0.5B-Instruct, ctx 1024,
+  `temperature: 0`, `enable_thinking: false`):** Chat `/v1/chat/completions` with
+  `logprobs: true, top_logprobs: 3, max_tokens: 8` returned HTTP 200, `finish_reason: "stop"`,
+  content `'The capital of France is Paris.'`, and 7 `choices[0].logprobs.content` entries matching
+  `completion_tokens: 7`; entry 0 was `The` (`bytes:[84,104,101]`, `logprob:-0.2176`) with top 3
+  `The -0.2176`, `Paris -1.9228`, `the -5.0660` (descending, chosen included, bytes concatenation
+  equal to content), and a deterministic repeat produced identical content + logprobs. Streaming
+  SSE with `include_usage` returned the same content with 7 logprob entries attached to content
+  chunks, `finish_reason: "stop"`, usage chunk (`completion_tokens: 7`), and `[DONE]`;
+  `top_logprobs: 0` returned chosen-only entries with empty top lists; `logprobs: false` returned
+  `null`. Invalid `top_logprobs` (`21`, `-1`, or supplied without `logprobs: true`) returned `400
+  invalid_request_error`. `/v1/completions` with `logprobs: 3` and prompt `"The capital of France
+  is"` returned `text: " Paris. It is the largest city in"`, tokens `[" Paris", ".", " It", " is",
+  " the", " largest", " city", " in"]`, `token_logprobs` starting
+  `[-0.8372, -0.6115, -1.5361, ...]`, top maps containing chosen tokens with matching logprobs,
+  and `text_offset: [0, 6, 7, 10, 13, 17, 25, 30]`; streaming produced the same text, tokens,
+  offsets, and logprobs plus usage chunk and `[DONE]`. `logprobs: 21`/`-1` returned `400`;
+  omitted logprobs preserved `"logprobs": null`; `echo: true` offsets started after the prompt
+  (`"Hi"` -> `[2, 4, 5]`). `logit_bias`: chat baseline `'The capital of France is Paris'` changed
+  to content starting with `" Berlin"` and first entry `" Berlin"` logprob `0.0` (top alt
+  `The -84.35`) when token `19846` (`" Berlin"`) was boosted by `+100`; legacy completions with
+  baseline first token `" Paris"` (id `12095`) changed to first token `" ______"` and text
+  `' ______. A. London B'` when `12095` was biased `-100`. Boundary biases `-100`/`0`/`{}`/`null`
+  were accepted; malformed keys (`x`, `-1`, `1.5`), non-number values (`"x"`), values `101`/`-101`,
+  token id `999999` (vocab 151936), and non-object biases each returned `400 invalid_request_error`
+  with specific messages; greedy requests with `frequency_penalty: 0.5`,
+  `presence_penalty: 0.3`, and bias `+25` were deterministic with matching logprobs. Grammar +
+  logprobs: `json_object` with `logprobs: true, top_logprobs: 2` returned `finish_reason: "stop"`,
+  content `{\n "color1": "red",\n "color2": "blue"\n}`, 16 entries matching
+  `completion_tokens: 16`; a constrained `capital: boolean` schema with `+100` bias on token
+  `14990` (`"hello"`, globally disallowed by the schema) still produced
+  `{\n"capital": true\n}` with `finish_reason: "stop"`, 7 entries, and no `hello` token.
+  Regressions: plain chat with logprobs omitted vs `logprobs: false` had identical non-stream
+  content and identical stream chunk sequences with all `"logprobs": null`; prompt-cache reuse
+  went `cached_tokens: 24 -> 40` with `/slots` HTTP 200; Qwen3-0.6B `get_weather` tool requests
+  with and without `logprobs: true, top_logprobs: 2` returned `finish_reason: "tool_calls"` with
+  `arguments: "{\"city\":\"Paris\"}"` and 19 logprob entries matching
+  `completion_tokens: 19`; a `--speculative prompt` server produced
+  `speculative_rounds: 1`, `draft_tokens_offered: 6`, `draft_tokens_accepted: 6` and identical
+  stream/non-stream text for plain greedy completions, while logprobs/logit_bias requests reported
+  `speculative_rounds: 0` and preserved their outputs/logprob shapes.
 - **Prompt cache & 6-agent concurrency verified (Qwen2.5-0.5B, GPU, 6 slots, ctx 1024):** repeated
   completion reused 4 cached prompt tokens; multi-turn chat reused 40; Anthropic reported
   `cache_read_input_tokens: 35`; `/v1/cache/clear` cleared slot caches; six concurrent agents all
   succeeded (round 2 reused 186 cached prompt tokens, ~110 completion tok/s on a tiny workload).
   CPU 6-slot concurrency and prefix reuse also verified; Qwen3-0.6B ran with 6 slots at 8192 context.
+- **Disk-persistent prompt cache + slot save/restore API verified (Qwen2.5-0.5B, release, ctx 512,
+  temperature 0):** CPU auto-persist (`--prompt-cache-dir`) wrote
+  `<fingerprint>-slot-0.lokikv` (98,416 bytes for 8 cached tokens) after a completion whose
+  `cached_tokens` went 0 → 4; restarting restored `/slots` `n_prompt_tokens_cache: 8` and the first
+  request after restart reported `cached_tokens: 4` with identical ` Paris. It is` output. Repeated
+  chat reused 33 tokens after restart; a 4×paragraph prompt reused 55. Corrupting the auto file and
+  restarting still started the server, logged the truncation warning, reported zero cached tokens,
+  and requested from scratch. `/v1/cache/clear` returned 200, cleared `/slots`, deleted the auto
+  file, and a further restart reported `cached_tokens: 0`. GPU f16 and GPU `--kv-type int8` auto
+  snapshots (98,416 and 52,336 bytes) restored with `cached_tokens: 4` and identical output after
+  restart; hybrid `--gpu-layers 8` saved a 147,584-byte combined CPU-prefix + GPU-suffix snapshot
+  and restored `cached_tokens: 4` (slots cached 12) with identical output. Manual API on CPU and GPU
+  f16: 16-token prompt (` Paris. It is the largest city in Europe and the second largest in the
+  world`, 20 cached tokens, 245,920-byte snapshot) save → 200 + file; erase → slots 0, recompute
+  `cached_tokens: 0` with identical output; restore → 200 `tokens: 20`, next request
+  `cached_tokens: 4` with identical output; JSON-body, query and default `slot-0.lokikv` filename
+  forms worked. Invalid filenames (`../x`, `sub/x`, `..`, `a\\b`, `.hidden`, empty) → 400
+  `invalid_filename`; invalid JSON → 400; corrupt/truncated file → 400 `invalid_snapshot` leaving
+  the slot intact; missing file → 404; slot 99 → 404 for all actions; unknown/missing action → 400;
+  busy slot during an in-flight request → 409 `slot_busy`; save/restore without `--slot-save-path`
+  → 400 `slot_save_not_configured` with `slot save path not configured (--slot-save-path)`.
+  Regression: 6-slot server (`--max-concurrency 6`) reported `total_slots: 6` in `/props` and six
+  `/slots` entries, repeated completion gave `cached_tokens` 0 → 4, and `/v1/cache/clear` returned
+  200 and reset the cache. Backend conversion is intentionally rejected: snapshots record CPU, GPU
+  or hybrid backend kind, CPU/GPU layer split, KV type and int8 scale semantics, and restores
+  require a matching layout.
 - If a model uses an unsupported architecture/feature/quant type, loading fails with a specific
   error naming the missing tensor or architecture rather than producing garbage output.
 - `cargo check --workspace` is warning-free.
@@ -550,9 +637,9 @@ tooling).
   close for standard F16/Q4_K_M GGUFs.
 - Upstream's OpenAI/Anthropic compatibility layer is much broader (tools, media, structured output,
   prompt caching). Loki implements the text-only subset described above plus token-masked JSON
-  object / JSON-Schema-subset `response_format` constraints on OpenAI chat (see Feature parity),
-  and returns explicit errors for unsupported request features rather than silently ignoring them
-  where practical.
+  object / JSON-Schema-subset `response_format` constraints on OpenAI chat and generated-token
+  logprobs + `logit_bias` on OpenAI chat/completions (see Feature parity), and returns explicit
+  errors for unsupported request features rather than silently ignoring them where practical.
 - `loki-registry` relies on crates.io `reqwest` + `rustls` (ring provider). On Windows, HTTPS works
   after `rustls::crypto::ring::default_provider()` is installed once (done automatically by
   `loki_registry::install_crypto_provider`).

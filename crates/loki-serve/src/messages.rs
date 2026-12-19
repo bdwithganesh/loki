@@ -664,6 +664,7 @@ impl StreamState {
                 }
             }
             GenMessage::Event(StreamEvent::Done(_)) => {}
+            GenMessage::Event(StreamEvent::TokenLogprob(_)) => {}
             GenMessage::Finished(Ok(output)) => {
                 let mut fallback_actions = Vec::new();
                 if let Some(parser) = self.parser.as_mut() {
@@ -866,6 +867,8 @@ pub async fn messages(
         params,
         parse_reasoning: true,
         json_constraint: None,
+        logit_bias: Vec::new(),
+        logprobs: None,
     };
     state.begin_request(&rid.0, prepared.prompt_ids.len());
     let (rx, guard) = spawn_generation(state.clone(), engine, gen_req);
@@ -1033,6 +1036,7 @@ mod tests {
                 draft_tokens_accepted: 0,
             },
             tokens: vec![],
+            token_logprobs: vec![],
         };
         assert_eq!(
             stop_reason(&out),
@@ -1069,6 +1073,7 @@ mod tests {
                 draft_tokens_accepted: 0,
             },
             tokens: Vec::new(),
+            token_logprobs: Vec::new(),
         }
     }
 

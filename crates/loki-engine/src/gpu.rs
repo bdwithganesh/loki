@@ -3030,7 +3030,9 @@ impl GpuShared {
         let kv = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("loki-md-kv-pool"),
             size: kv_pool_bytes,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let meta = device.create_buffer(&wgpu::BufferDescriptor {
@@ -3910,6 +3912,7 @@ impl GpuShared {
         });
         // Full-GPU runners with multi-slot batching share the KV pool in
         // `GpuShared::md`; hybrid / legacy runners keep a per-runner buffer.
+        // COPY_SRC keeps both variants readable for slot snapshot export.
         let (kv_own, kv_slot_off) = if self.md.is_some() {
             let off = (slot as u32)
                 .checked_mul(self.kv_words as u32)
@@ -3919,7 +3922,9 @@ impl GpuShared {
             let kv = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("loki-kv"),
                 size: self.kv_bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
             (Some(kv), 0u32)
@@ -4384,6 +4389,225 @@ impl GpuRunner {
 
     pub fn kv_type(&self) -> KvCacheType {
         self.shared.kv_type
+    }
+
+    /// Export cached KV rows `0..rows` for the GPU-resident layers in the
+    /// canonical snapshot layout (see `slot_cache`): per layer `[K rows][V
+    /// rows]`, plus `[K scales][V scales]` (head-major `[kv_head][pos]`) for
+    /// int8 KV. K/V row bytes match the packed GPU layout on little-endian
+    /// devices and the CPU f16/int8 storage order.
+    pub(crate) fn snapshot_kv_prefix(&mut self, rows: usize) -> Result<Vec<u8>, EngineError> {
+        let shared = &self.shared;
+        let cfg = &shared.cfg;
+        let capacity = shared.capacity;
+        let kv_buf = match &self._kv_own {
+            Some(buf) => buf,
+            None => {
+                &shared
+                    .md
+                    .as_ref()
+                    .expect("shared KV pool missing for multi-slot runner")
+                    .kv
+            }
+        };
+        let slot_off = u64::from(self.kv_slot_off);
+        if rows > capacity {
+            return Err(EngineError::InvalidSnapshot(format!(
+                "KV snapshot token count {rows} exceeds GPU cache capacity {capacity}"
+            )));
+        }
+        let layer_bytes = crate::slot_cache::layer_payload_bytes(cfg, rows, shared.kv_type)
+            .ok_or_else(|| EngineError::InvalidSnapshot("KV snapshot size overflow".into()))?;
+        let total = layer_bytes
+            .checked_mul(shared.num_layers)
+            .ok_or_else(|| EngineError::InvalidSnapshot("KV snapshot size overflow".into()))?;
+        if total == 0 {
+            return Ok(Vec::new());
+        }
+        if total as u64 > shared.device.limits().max_buffer_size {
+            return Err(EngineError::InvalidSnapshot(format!(
+                "GPU KV snapshot readback needs {} MiB, above the GPU buffer limit",
+                total / (1024 * 1024)
+            )));
+        }
+        let readback = shared.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("loki-kv-snapshot-readback"),
+            size: total as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let k_dim = cfg.kv_dim();
+        let v_dim = cfg.n_head_kv * cfg.value_len;
+        let nh = cfg.n_head_kv;
+        let (k_row_bytes, v_row_bytes) = match shared.kv_type {
+            KvCacheType::F16 => (k_dim * 2, v_dim * 2),
+            KvCacheType::Int8 => (k_dim, v_dim),
+        };
+        let k_bytes = rows * k_row_bytes;
+        let v_bytes = rows * v_row_bytes;
+        let mut encoder = shared
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("loki-kv-snapshot"),
+            });
+        for idx in 0..shared.num_layers {
+            let dst_layer = idx * layer_bytes;
+            let k_src = (u64::from(shared.k_data_base(idx)) + slot_off) * 4;
+            let v_src = (u64::from(shared.v_data_base(idx)) + slot_off) * 4;
+            encoder.copy_buffer_to_buffer(
+                kv_buf,
+                k_src,
+                &readback,
+                dst_layer as u64,
+                k_bytes as u64,
+            );
+            encoder.copy_buffer_to_buffer(
+                kv_buf,
+                v_src,
+                &readback,
+                (dst_layer + k_bytes) as u64,
+                v_bytes as u64,
+            );
+            if shared.kv_type == KvCacheType::Int8 {
+                let head_bytes = rows * 4;
+                let ks_dst = dst_layer + k_bytes + v_bytes;
+                let vs_dst = ks_dst + nh * head_bytes;
+                for h in 0..nh {
+                    let src_k =
+                        (u64::from(shared.k_scale_base(idx)) + slot_off + (h * capacity) as u64)
+                            * 4;
+                    let src_v =
+                        (u64::from(shared.v_scale_base(idx)) + slot_off + (h * capacity) as u64)
+                            * 4;
+                    encoder.copy_buffer_to_buffer(
+                        kv_buf,
+                        src_k,
+                        &readback,
+                        (ks_dst + h * head_bytes) as u64,
+                        head_bytes as u64,
+                    );
+                    encoder.copy_buffer_to_buffer(
+                        kv_buf,
+                        src_v,
+                        &readback,
+                        (vs_dst + h * head_bytes) as u64,
+                        head_bytes as u64,
+                    );
+                }
+            }
+        }
+        shared.queue.submit(Some(encoder.finish()));
+        let (tx, rx) = mpsc::channel();
+        readback
+            .slice(..total as u64)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+        let _ = shared.device.poll(wgpu::Maintain::Wait);
+        let res = rx
+            .recv()
+            .map_err(|_| EngineError::Inference("GPU KV snapshot map callback dropped".into()))?;
+        res.map_err(|e| EngineError::Inference(format!("GPU KV snapshot map failed: {e}")))?;
+        let mut out = Vec::with_capacity(total);
+        {
+            let data = readback.slice(..total as u64).get_mapped_range();
+            out.extend_from_slice(&data);
+        }
+        readback.unmap();
+        debug_assert_eq!(out.len(), total);
+        Ok(out)
+    }
+
+    /// Restore canonical snapshot payload rows into the GPU KV cache and set
+    /// the runner position. All validation happens before any upload.
+    pub(crate) fn restore_kv_prefix(
+        &mut self,
+        rows: usize,
+        payload: &[u8],
+    ) -> Result<(), EngineError> {
+        let shared = &self.shared;
+        let cfg = &shared.cfg;
+        let capacity = shared.capacity;
+        let kv_buf = match &self._kv_own {
+            Some(buf) => buf,
+            None => {
+                &shared
+                    .md
+                    .as_ref()
+                    .expect("shared KV pool missing for multi-slot runner")
+                    .kv
+            }
+        };
+        let slot_off = u64::from(self.kv_slot_off);
+        if rows > capacity {
+            return Err(EngineError::InvalidSnapshot(format!(
+                "KV snapshot token count {rows} exceeds target GPU cache capacity {capacity}"
+            )));
+        }
+        cfg.validate_gpu_kv_dims(shared.kv_type)
+            .map_err(EngineError::InvalidSnapshot)?;
+        let layer_bytes = crate::slot_cache::layer_payload_bytes(cfg, rows, shared.kv_type)
+            .ok_or_else(|| EngineError::InvalidSnapshot("KV snapshot size overflow".into()))?;
+        let expected = layer_bytes
+            .checked_mul(shared.num_layers)
+            .ok_or_else(|| EngineError::InvalidSnapshot("KV snapshot size overflow".into()))?;
+        if payload.len() != expected {
+            return Err(EngineError::InvalidSnapshot(format!(
+                "KV payload has {} bytes but GPU target layout expects {expected}",
+                payload.len()
+            )));
+        }
+        if rows == 0 {
+            self.pos = 0;
+            return Ok(());
+        }
+        let k_dim = cfg.kv_dim();
+        let v_dim = cfg.n_head_kv * cfg.value_len;
+        let nh = cfg.n_head_kv;
+        let (k_row_bytes, v_row_bytes) = match shared.kv_type {
+            KvCacheType::F16 => (k_dim * 2, v_dim * 2),
+            KvCacheType::Int8 => (k_dim, v_dim),
+        };
+        let k_bytes = rows * k_row_bytes;
+        let v_bytes = rows * v_row_bytes;
+        for idx in 0..shared.num_layers {
+            let base = idx * layer_bytes;
+            let k_dst = (u64::from(shared.k_data_base(idx)) + slot_off) * 4;
+            let v_dst = (u64::from(shared.v_data_base(idx)) + slot_off) * 4;
+            shared
+                .queue
+                .write_buffer(kv_buf, k_dst, &payload[base..base + k_bytes]);
+            shared.queue.write_buffer(
+                kv_buf,
+                v_dst,
+                &payload[base + k_bytes..base + k_bytes + v_bytes],
+            );
+            if shared.kv_type == KvCacheType::Int8 {
+                let head_bytes = rows * 4;
+                let ks_src = base + k_bytes + v_bytes;
+                let vs_src = ks_src + nh * head_bytes;
+                for h in 0..nh {
+                    let k_scale_dst =
+                        (u64::from(shared.k_scale_base(idx)) + slot_off + (h * capacity) as u64)
+                            * 4;
+                    let v_scale_dst =
+                        (u64::from(shared.v_scale_base(idx)) + slot_off + (h * capacity) as u64)
+                            * 4;
+                    shared.queue.write_buffer(
+                        kv_buf,
+                        k_scale_dst,
+                        &payload[ks_src + h * head_bytes..ks_src + (h + 1) * head_bytes],
+                    );
+                    shared.queue.write_buffer(
+                        kv_buf,
+                        v_scale_dst,
+                        &payload[vs_src + h * head_bytes..vs_src + (h + 1) * head_bytes],
+                    );
+                }
+            }
+        }
+        self.pos = rows;
+        Ok(())
     }
 
     fn encode_step(encoder: &mut wgpu::CommandEncoder, pipelines: &Pipelines, step: &Step) {

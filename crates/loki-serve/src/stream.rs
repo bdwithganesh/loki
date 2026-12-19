@@ -50,7 +50,7 @@ pub fn spawn_generation(
     tokio::task::spawn_blocking(move || {
         let cancel_cb = Arc::clone(&cancel_task);
         let result = engine.generate(&request, Some(&cancel_task), |ev| match ev {
-            StreamEvent::Delta { .. } => {
+            StreamEvent::Delta { .. } | StreamEvent::TokenLogprob(_) => {
                 if tx_cb.blocking_send(GenMessage::Event(ev)).is_err() {
                     cancel_cb.store(true, Ordering::Relaxed);
                 }

@@ -1219,6 +1219,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "loki-io"
+version = "0.1.0"
+
+[[package]]
 name = "loki-registry"
 version = "0.1.0"
 dependencies = [
