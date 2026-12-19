@@ -17,10 +17,14 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, `TQ1_0`, `TQ2_0`, `MXFP4`, `NVFP4`,
   `Q1_0`, `Q2_0`, and `PTQ1_0`. Only the legacy repacked ids (`Q4_0_4_4`/`4_8`/`8_8`,
   `IQ4_NL_4_4`/`4_8`/`8_8`, removed from current ggml/GGUF files) are rejected.
-- **CPU inference** with f16 KV cache and GQA, RoPE (none/linear/yarn), RMSNorm, SwiGLU, QK-norm
+- **CPU inference** with f16 (default) or int8 KV cache and GQA, RoPE (none/linear/yarn), RMSNorm, SwiGLU, QK-norm
   (Qwen3), optional Q/K/V/O biases (Qwen2), tied embeddings, and top-k MoE routing (Qwen3-MoE /
-  Mixtral). Runtime-dispatched **AVX2+FMA** dot kernels (x86_64) for Q4_0/Q4_K/Q5_0/Q6_K/Q8_0 with
-  portable scalar fallbacks; Rayon is used only for large projections such as the vocabulary head.
+  Mixtral). Runtime-dispatched **AVX2+FMA** dot kernels (x86_64) cover every block-quantized type
+  (`Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q8_0`/`Q8_1`/`Q8_K`, `Q2_K`–`Q6_K`, `IQ1_S`/`IQ1_M`,
+  `IQ2_XXS`/`IQ2_XS`/`IQ2_S`, `IQ3_XXS`/`IQ3_S`, `IQ4_NL`/`IQ4_XS`, `MXFP4`/`NVFP4`, `Q1_0`/`Q2_0`,
+  `TQ1_0`/`TQ2_0`, `PTQ1_0`) plus element-wise `F32`/`F16` (F16C-gated)/`BF16`/`I8`/`I16`/`I32`;
+  only `I64`/`F64` remain scalar, and non-x86_64 or non-AVX2+FMA hosts use the portable scalar
+  fallback. Rayon is used only for large projections such as the vocabulary head.
 - **GPU inference (pure Rust, wgpu + WGSL)** for dense `llama`/`mistral`/`qwen2`/`qwen3` models:
   full transformer forward pass on the GPU (embedding, RMSNorm, projections, RoPE, KV cache,
   attention, SwiGLU, residuals, output head), with only logits copied back for sampling. Kernels are
@@ -45,6 +49,28 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   caches kept in lockstep). `--gpu-layers 0` forces pure CPU; omitted or `>= n_layer` means full GPU.
   Backend labels show `hybrid: N GPU layers (last) + M CPU layers on <adapter>`. Vector/dense
   layers offload; MoE layers remain CPU-only.
+- **Auto GPU-layer planner (`--gpu-layers auto` + `--vram-budget-mib`):** wgpu does not expose the
+  adapter's physical VRAM, so `auto` plans against an explicit budget (`--vram-budget-mib` /
+  `LOKI_VRAM_BUDGET_MIB`, default **12288 MiB**). A pure-Rust estimator sums uploaded weights for the
+  chosen weight format (per-layer matrices, output head, and `token_embd` for full offload), aux
+  vectors, per-slot KV for the GPU-resident layers in the selected KV format, decode/prefill scratch
+  and a 10% safety margin, then picks the largest `n` in `0..=n_layer` that fits (full GPU, hybrid,
+  or CPU). `--device auto` with `n == 0` falls back to CPU with an explanatory label; `--device gpu`
+  errors and suggests `--device cpu` or a larger budget. Labels include the choice and breakdown,
+  e.g. `gpu(auto): 24 GPU layers on ... within 14000 MiB budget [24/24 layers on GPU (weights
+  1201.8 MiB, kv 51.0 MiB int8, ...)]`, `hybrid(auto): 18 GPU layers (last) + 6 CPU layers on ...`.
+- **KV cache quantization (`--kv-type f16|int8`, `LOKI_KV_TYPE`):** default `f16` keeps previous
+  outputs byte-identical. `int8` stores symmetric signed 8-bit K/V (`scale = max_abs / 127`,
+  `q = round(x / scale).clamp(-127, 127)`, one f32 scale per layer/position/KV-head for K and V):
+  roughly half the KV memory plus small scales — measured **53.1%** of f16 bytes on all three test
+  models (Qwen2.5-0.5B 96 → 51 MiB, SmolLM2-135M 180 → 95.6 MiB, Qwen3-0.6B 896 → 462 MiB per
+  8192-token slot). Supported on CPU decode, batched CPU prefill and hybrid CPU prefix, and on GPU
+  decode + full-GPU batched prefill (dedicated WGSL shaders pack 4×i8 per u32 plus f32 per-head
+  absmax scales; hybrid CPU prefix and GPU suffix use the same KV format). GPU int8 requires
+  `key_length`/`value_length` divisible by 4 (all three test models are 64/64 or 128/128; otherwise
+  loading fails with a clear error suggesting `--kv-type f16` or CPU); CPU int8 accepts any head
+  dims. `/props` reports `kv_type` and backend labels append `, kv int8`; `kv_cache_bytes` / startup
+  logs reflect the actual format.
 - **Batched CPU prompt prefill:** dense CPU prefill processes up to 32 prompt tokens per chunk;
   each weight row is dequantized once into a reusable f32 row buffer and dotted against all chunk
   tokens (runtime AVX2+FMA f32 dot kernel with unrolled scalar fallback), parallelized across rows
@@ -52,7 +78,18 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   have fused SIMD dequant+dot kernels use the existing per-token kernels. Batched scratch is a few
   MB per dense slot (lazy, never allocated for MoE); MoE CPU prefill stays sequential. Hybrid
   `--gpu-layers N` batches its CPU prefix with the same kernel and runs the GPU suffix per token.
-  Short-prompt CPU speed is unchanged; long-prompt prefill is ~2.2–4.4× faster (numbers below).
+  Short-prompt CPU speed is unchanged; long-prompt prefill is ~1.4–2.8× faster (numbers below).
+- **Fast CPU/hybrid decode:** decode matvecs are row-parallel above 128 KiB on a dedicated
+  low-latency persistent worker pool (`engine/src/par.rs`; caller + up to `min(logical CPUs, 12) − 1`
+  workers, override with `LOKI_THREADS`), which spins briefly between jobs and parks on a timer when
+  idle. Independent Q/K/V and gate/up projections share one parallel region (`matvec_many`). AVX2/FMA
+  dot kernels cover all block-quantized types plus `F32`/`F16` (F16C)/`BF16`/`I8`/`I16`/`I32` (only
+  `I64`/`F64` remain scalar) and use 4 independent accumulators (broken FMA dependency chains),
+  a 256-entry Q5 high-bit mask LUT, `vpshufb` nibble/codebook LUTs, table-lookup IQ grids and
+  packed-arithmetic ternary decode. Attention converts each KV head's f16 cache once
+  per layer-step using F16C (`_mm256_cvtph_ps`, scalar fallback) and reuses the f32 rows across the
+  GQA query-head group. Measured ~4× faster CPU decode and ~4.4–4.8× faster hybrid decode with
+  identical greedy outputs (details below); full-GPU decode code paths are unchanged.
 - **Speculative decoding (opt-in: `--speculative off|auto|prompt|draft`):** deterministic greedy
   requests (`temperature <= 0` or `top_k == 1`) draft tokens ahead and verify them with the target in
   one batched forward pass. A draft is accepted only when it equals the target's greedy token under
@@ -78,13 +115,16 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
     because even one unproductive probe costs measurable time on short non-repetitive prompts
     (measurements below); enable with `--speculative auto` / `LOKI_SPECULATIVE=auto`.
   - Verification feeds the K drafts from the current position in one batched pass and returns logits
-    for every row: CPU (`Runner::verify_batch`: batched output RMSNorm + batched output-head matmul,
-    with AVX2 dequant wideners for Q4_0/Q5_0/Q8_0/Q4_K/Q6_K in the row-reuse path and
-    `prefer_reuse` row sharing even for small batches), full GPU (`GpuRunner::verify_tokens`: the
-    existing batch kernels plus a batched vocabulary-head matvec into a batch logits region and one
-    staging readback of the K rows, for f16/f32/q8_0 weights), and hybrid (`--gpu-layers N`: batched
-    CPU prefix layers + token-by-token GPU suffix rows). Rejected KV rows are discarded by rewinding
-    the target runner (and draft runner) to `pos + accepted`.
+    for every row: CPU (`Runner::verify_batch`: batched output RMSNorm + batched output-head matmul;
+    the row-reuse path runs on the low-latency decode pool with a thread-local dequantized row and
+    AVX2 dequant wideners for Q4_0/Q5_0/Q8_0/Q4_K/Q6_K, and uses the active KV type — f16 or int8 —
+    through the same attention helpers as batched prefill), full GPU (`GpuRunner::verify_tokens`: the
+    existing batch kernels with the batch KV/attention shaders and KV layout selected for the active
+    `--kv-type` (f16 or int8), plus a batched vocabulary-head matvec into a batch logits region and
+    one staging readback of the K rows, for f16/f32/q8_0 weights), and hybrid (`--gpu-layers N`:
+    batched CPU prefix layers + token-by-token GPU suffix rows, f16 or int8 KV). Rejected KV rows
+    are discarded by rewinding the target runner (and draft runner) to `pos + accepted`. Speculation
+    combines with `--gpu-layers N|auto`, `--vram-budget-mib` and `--kv-type f16|int8`.
   - Counters: `GenerationStats` / CLI stats line / `loki bench` (`speculative_rounds`,
     `draft_tokens_offered`, `draft_tokens_accepted`), `/stats` (`last_generation`), `/metrics`
     (`loki:speculative_rounds_total`, `loki:draft_tokens_offered_total`,
@@ -93,7 +133,8 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
 - **Concurrency & prompt caching:** the engine owns a pool of sequence slots (`--max-concurrency`,
   default **6** for `loki serve`; `--slots` alias). GPU slots share one uploaded copy of the model
   weights; each slot has its own KV cache and scratch buffers. CPU slots share one mmap of the GGUF
-  file. GPU KV caches store packed f16 pairs (2 bytes/value), matching CPU KV precision. Each slot
+  file. GPU KV caches store packed f16 pairs (2 bytes/value) or symmetric int8 (`--kv-type int8`),
+  matching the CPU KV format. Each slot
   caches its token prefix in KV and automatically reuses the longest matching prefix on later
   requests. Cache hits are reported in OpenAI `usage.prompt_tokens_details.cached_tokens`, Anthropic
   `usage.cache_read_input_tokens`, llama.cpp `tokens_cached`, `/v1/load`
@@ -101,8 +142,9 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   `POST /v1/cache/clear` clears all slot prefix caches.
 - **Offload tiers today:** CPU mode reads the GGUF through mmap (demand-paged from disk to RAM, with
   shared page cache across slots); GPU mode keeps shared f16, f32 or q8_0 weights and per-slot packed
-  f16 KV in VRAM; `--gpu-layers N` splits layers between CPU and GPU for hybrid offload; `--device
-  auto` falls back to CPU when full/hybrid GPU initialization fails. GPU quantized storage is Q8_0
+  f16 or int8 KV in VRAM; `--gpu-layers N` splits layers between CPU and GPU for hybrid offload and
+  `--gpu-layers auto` fits the most layers under `--vram-budget-mib`; `--device auto` falls back to
+  CPU when full/hybrid GPU initialization fails. GPU quantized storage is Q8_0
   per-row blocks (re-encoded from the dequantized weights at load time); explicit host-memory caches
   and disk expert tiers are not yet implemented (tracked in `docs/PORTING.md`).
 - **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`.
@@ -118,9 +160,15 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   `content_block_start` / `input_json_delta` / `content_block_stop` events. Parsing only runs when
   the request supplies non-empty `tools` and `tool_choice` is not `"none"`; assistant tool calls
   plus `role:"tool"`/`tool_call_id` (OpenAI) and `tool_use`/`tool_result` (Anthropic) history
-  round-trips through the chat templates. A serve-side compatibility fallback rewrites
-  `.strip()`/`.lstrip()`/`.rstrip()` used by some templates (e.g. Qwen3 tool history) to Jinja
-  `trim` when minijinja reports the missing string method.
+  round-trips through the chat templates. Streaming and non-stream parsing produce the same
+  remaining text whitespace: interior whitespace around stripped blocks is preserved, outer
+  whitespace is trimmed when calls are found, and malformed blocks stay literal. A serve-side
+  compatibility fallback rewrites supported Python string-strip calls (`.strip`, `.lstrip`, or
+  `.rstrip` with no argument or one literal `'\n'`, `"\n"`, `' '`, or `" "` argument, outside Jinja
+  string literals and `{# ... #}` comments) to the Jinja `trim` filter when minijinja reports the
+  missing string method; `trim` is stronger than Python's exact strip (it trims all surrounding
+  whitespace, and both ends for `lstrip`/`rstrip`), and other method/argument forms still fail with
+  a template error.
 - **Sampling:** temperature, top-k, top-p, min-p, repetition / frequency / presence penalties,
   deterministic seeds, stop strings and stop token ids, `ignore_eos`.
 - **Server:** OpenAI `/v1/chat/completions`, `/v1/completions`; Anthropic `/v1/messages`,
@@ -130,8 +178,9 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   `503 model_loading` while weights load.
 - **CLI:** `loki run | serve | download | models | info | tokenize | chat | bench | quantize`, with
   a curated catalog of small GGUF models, a resumable Hugging Face downloader, and a GGUF
-  re-quantizer (`loki quantize <model> --to <type> [--output PATH] [--force]`) covering every live
-  GGML target type.
+  re-quantizer (`loki quantize <model> --to <type|recipe> [--fallback TYPE] [--output PATH] [--force]`)
+  covering every live GGML target type plus mixed recipes (`q4_k_m`, `q4_k_s`, `q5_k_m`, `q5_k_s`,
+  `q3_k_m`, `q3_k_s`).
 
 ## Quick start
 
@@ -159,6 +208,8 @@ The binary is `target/release/loki.exe` (Windows) or `target/release/loki`.
 .\target\release\loki.exe run qwen2.5-0.5b-instruct --device gpu --prompt "The capital of France is" --max-tokens 32 --temperature 0
 .\target\release\loki.exe run qwen2.5-0.5b-instruct --device gpu --gpu-layers 8 --gpu-weights f32 --prompt "The capital of France is" --max-tokens 32 --temperature 0
 .\target\release\loki.exe run qwen3-0.6b --device cpu --prompt "The capital of France is" --max-tokens 32 --temperature 0
+# Auto-plan GPU layers for a VRAM budget; int8 KV roughly halves per-slot KV memory
+.\target\release\loki.exe run qwen2.5-0.5b-instruct --device gpu --gpu-layers auto --vram-budget-mib 900 --kv-type int8 --prompt "The capital of France is" --max-tokens 32 --temperature 0
 
 # Chat via the embedded template
 .\target\release\loki.exe run qwen2.5-0.5b-instruct --prompt "Explain prefix reuse in one sentence." --max-tokens 64
@@ -181,15 +232,30 @@ The binary is `target/release/loki.exe` (Windows) or `target/release/loki`.
 # Optional draft length (1-8, default 6)
 .\target\release\loki.exe run qwen2.5-0.5b-instruct --device gpu --speculative prompt --draft-max 8 --prompt "Repeat exactly: ..." --max-tokens 64 --temperature 0
 
-# Re-quantize a model to another live GGML type (writes <stem>-<type>.gguf by default)
+# Re-quantize a model to another live GGML type (writes <stem>-<type|recipe>.gguf by default)
 .\target\release\loki.exe quantize smollm2-135m-instruct --to q8_0
 .\target\release\loki.exe quantize qwen2.5-0.5b-instruct --to q4_k --output .\models\qwen-q4k.gguf --force
+# Mixed Q4_K_M-style recipe; fallback encodes block-256-incompatible matrices (e.g. row 896) instead of keeping them
+.\target\release\loki.exe quantize qwen2.5-0.5b-instruct --to q4_k_m --fallback q5_0 --output .\models\qwen-q4km.gguf
 ```
 
-`loki quantize` copies all metadata, keeps 1-D tensors and matrices whose row length isn't divisible
-by the target block size unchanged (reported in the summary), and defaults to a new output file;
-`--force` overwrites. IQ/ternary encoders are brute-force and slow on large models; K-quant/Q8
-encoders are fast.
+`loki quantize` copies all metadata, defaults to a new output file, and overwrites only with
+`--force`. `--to` accepts any live GGML type or a Loki heuristic mixed recipe (`q4_k_m`, `q4_k_s`,
+`q5_k_m`, `q5_k_s`, `q3_k_m`, `q3_k_s`; case/hyphen-insensitive). `_s` recipes encode all matrices
+with `Q4_K`/`Q5_K`/`Q3_K`; `_m` recipes use the base type for ordinary matrices and promote
+`output.weight`, `token_embd.weight`, and `blk.<l>.attn_v.weight` / `blk.<l>.ffn_down.weight` for
+second-half layers (`l >= n_layer / 2`, layer count inferred from `blk.<l>.*` names) to `Q6_K`
+(for `q4_k_m`/`q5_k_m`) or `Q4_K` (for `q3_k_m`). 1-D tensors and tensors already in their selected
+type are copied unchanged. Matrices whose row length or element count is not divisible by the
+selected type's block size are kept unchanged and reported unless `--fallback <live-type>` is
+given: when the fallback type fits the tensor (and differs from the selected type), the tensor is
+encoded with that fallback (reported as a fallback count and `Fallback` status), even under strict
+library mode; otherwise it is kept, or the library errors with `keep_incompatible(false)`. Fallback
+never applies to 1-D or already-target tensors. IQ/ternary encoders are brute-force and slow on
+large models; K-quant/Q8 encoders are fast.
+
+> These recipes are sane `Q4_K_M`-style Loki policies (Loki heuristic; no imatrix calibration), not
+> byte-exact llama.cpp recipe reproductions; `general.file_type` metadata is copied from the source.
 
 Custom files can be downloaded with
 `loki download --repo owner/repo --file model.gguf [--revision main] [--output path]`.
@@ -199,22 +265,28 @@ Custom files can be downloaded with
 
 ```powershell
 .\target\release\loki.exe serve smollm2-135m-instruct --port 8080 --ctx-size 2048
-# optional: --device auto|cpu|gpu   --gpu-weights f16|f32|q8_0   --gpu-layers N
+# optional: --device auto|cpu|gpu   --gpu-weights f16|f32|q8_0   --gpu-layers N|auto
+#           --kv-type f16|int8     --vram-budget-mib 12288
 #           --speculative off|auto|prompt|draft   --draft-model PATH|ID   --draft-max N
 #           --max-concurrency 6   --api-key secret   --model-id my-model   --host 127.0.0.1
 ```
 
-Global flags (`--device`, `--gpu-weights`, `--gpu-layers`, `--speculative`, `--draft-model`,
-`--draft-max`) also read `LOKI_DEVICE`, `LOKI_GPU_WEIGHTS`, `LOKI_GPU_LAYERS`, `LOKI_SPECULATIVE`,
-`LOKI_DRAFT_MODEL`, `LOKI_DRAFT_MAX`; `--draft-model` accepts a path, catalog id, or file name inside
-`--models-dir` (resolved before the server config is built). `loki serve` defaults to 6 concurrent slots. Each slot holds
-one KV cache of `--ctx-size` tokens; size `--ctx-size` and `--max-concurrency` together to fit
-VRAM/RAM (GPU KV is 2 bytes/value; CPU KV is f16). Requests sharing a prompt prefix on the same slot
-skip prefill for the cached prefix. With `--gpu-layers N` only the last N layers and the output head
-occupy VRAM, so larger models/contexts can fit across GPU + CPU.
+Global flags (`--device`, `--gpu-weights`, `--gpu-layers`, `--kv-type`, `--vram-budget-mib`,
+`--speculative`, `--draft-model`, `--draft-max`) also read `LOKI_DEVICE`, `LOKI_GPU_WEIGHTS`,
+`LOKI_GPU_LAYERS`, `LOKI_KV_TYPE`, `LOKI_VRAM_BUDGET_MIB`, `LOKI_SPECULATIVE`, `LOKI_DRAFT_MODEL`,
+`LOKI_DRAFT_MAX`; `--draft-model` accepts a path, catalog id, or file name inside `--models-dir`
+(resolved before the server config is built). `loki serve` defaults to 6 concurrent slots. Each slot
+holds one KV cache of `--ctx-size` tokens; size `--ctx-size` and `--max-concurrency` together to fit
+VRAM/RAM (GPU/CPU KV is 2 bytes/value in `f16` or ~1 byte/value + small per-head scales in `int8`).
+Requests sharing a prompt prefix on the same slot skip prefill for the cached prefix. With
+`--gpu-layers N` only the last N layers and the output head occupy VRAM, so larger models/contexts
+can fit across GPU + CPU; `--gpu-layers auto` picks the largest N (or full GPU / CPU) fitting
+`--vram-budget-mib` for the requested context, slots, weight format and KV type (speculation
+combines with both fixed and auto plans and with both KV formats).
 
 `GET /props` and `GET /v1/models` report the active backend (for example
-`gpu: NVIDIA GeForce RTX 4080 (Vulkan, DiscreteGpu)` or `cpu`).
+`gpu: NVIDIA GeForce RTX 4080 (Vulkan, DiscreteGpu)` or `cpu`) and `kv_type`; auto-planned backends
+include `(auto)` and the memory breakdown in the backend label.
 
 The port is bound before the model finishes loading. Until ready, every request receives
 `503` with `Retry-After: 2` and an error code of `model_loading` (OpenAI shape) or an Anthropic
@@ -278,9 +350,9 @@ Measured on Windows 11 / Ryzen 9 7950X (release build, greedy, spot measurements
 
 | Model | Arch / quant | Result |
 |---|---|---|
-| SmolLM2-135M-Instruct (bartowski Q4_K_M, 100 MiB) | `llama`, tied output, Q5_0/Q6_K/Q8_0/Q4_K | Raw completion `The capital of France is` → ` Paris. ...`; ~38 tok/s decode and ~49 tok/s prefill on CPU; **~198 tok/s decode on GPU f16 weights** (~179 tok/s f32), fused kernels (RTX 4080, Vulkan). The 135M instruct model's chat replies were weak/repetitive in testing; its raw completions and tokenizer round-trips are correct. |
-| Qwen2.5-0.5B-Instruct (official Q4_K_M, 469 MiB) | `qwen2`, Q/K/V biases, untied output, Q4_K/Q6_K | Raw and chat `What is the capital of France?` → `The capital of France is Paris.`; ~11–15 tok/s on CPU; **~115–155 tok/s decode on GPU** (64/128-token greedy bench, ctx 512, run-to-run variance); hybrid `--gpu-layers 8` ~18–20 tok/s, `--gpu-layers 16` ~31 tok/s. All server endpoint tests below pass on both CPU and GPU. |
-| Qwen3-0.6B (unsloth Q4_K_M, 378 MiB) | `qwen3`, QK-norm, explicit key/value length 128 | Raw completion `The capital of France is` → ` Paris. ...`; `--no-thinking` chat answers `The capital of France is **Paris**.`; thinking mode returns reasoning separately (CLI stderr, OpenAI `reasoning_content`, Anthropic `thinking` block) followed by the answer; ~12–15 tok/s on CPU, **~105–116 tok/s decode on GPU**. |
+| SmolLM2-135M-Instruct (bartowski Q4_K_M, 100 MiB) | `llama`, tied output, Q5_0/Q6_K/Q8_0/Q4_K | Raw completion `The capital of France is` → ` Paris. ...`; **~128–137 tok/s decode on CPU** (was ~31–38 before decode optimization) and **~198 tok/s decode on GPU f16 weights** (~179 tok/s f32), fused kernels (RTX 4080, Vulkan). The 135M instruct model's chat replies were weak/repetitive in testing; its raw completions and tokenizer round-trips are correct. |
+| Qwen2.5-0.5B-Instruct (official Q4_K_M, 469 MiB) | `qwen2`, Q/K/V biases, untied output, Q4_K/Q6_K | Raw and chat `What is the capital of France?` → `The capital of France is Paris.`; **~46–56 tok/s on CPU** (was ~12–15); **~115–155 tok/s decode on GPU** (64/128-token greedy bench, ctx 512, run-to-run variance); **hybrid `--gpu-layers 8` ~78–87 tok/s** f16 / ~76–83 tok/s q8_0 (was ~18–20). All server endpoint tests below pass on both CPU and GPU. |
+| Qwen3-0.6B (unsloth Q4_K_M, 378 MiB) | `qwen3`, QK-norm, explicit key/value length 128 | Raw completion `The capital of France is` → ` Paris. ...`; `--no-thinking` chat answers `The capital of France is **Paris**.`; thinking mode returns reasoning separately (CLI stderr, OpenAI `reasoning_content`, Anthropic `thinking` block) followed by the answer; **~45–51 tok/s on CPU** (was ~12–15), **~105–116 tok/s decode on GPU**. |
 
 GPU greedy outputs (16 tokens) for all three models were verified to match the CPU backend exactly,
 including after packed f16 GPU weights and kernel fusion. GPU load times in release are
@@ -323,6 +395,17 @@ greedy output was identical to the original model (` Paris.\n\nThe capital of Fr
 Qwen2.5-0.5B → Q4_K re-encoded 12 matrices and kept 146 matrices with row length 896 unchanged
 (not divisible by 256); the resulting mixed-type GGUF loaded and generated coherent text.
 
+Mixed recipes + fallback were verified on Qwen2.5-0.5B-Instruct (release):
+`loki quantize qwen2.5-0.5b-instruct --to q4_k_m --fallback q5_0` took 0.63 s and produced
+468.64 → 419.46 MiB with 16 tensors re-encoded to Q4_K/Q6_K (8 already target), 146 fallback
+matrices encoded to Q5_0, 129 copied unchanged (121 F32 norms) and 0 kept incompatible. The output
+contained 12×Q4_K (`blk.0..11.ffn_down.weight`), 12×Q6_K (`blk.12..23.ffn_down.weight`), 146×Q5_0
+(row-896 attention/gate/up matrices including `output.weight`/`token_embd.weight`) and 121×F32;
+CPU greedy 16 tokens produced ` Paris. It is the largest city in the world. It is also the capital`.
+Without `--fallback`: 16 quantized, 129 copied, **146 kept incompatible** (row length 896 not
+divisible by 256), file size unchanged at 468.64 MiB, and the output still loaded and produced
+` Paris. It is the largest city in Europe and the second largest in the world`.
+
 Batched GPU prompt prefill (full-GPU path, 32-token chunks) was verified on the RTX 4080 (Vulkan,
 release):
 - Greedy outputs for the short prompt `The capital of France is` (16 tokens) and a 221-token
@@ -354,63 +437,146 @@ f16 16.3–17.0 → 64.0–66.9 tok/s (~4×), q8_0 17.1 → 69.1 tok/s (~4×, si
 to baseline and decode still working. A 2-slot CPU server repeating a 5-token completion reported
 `cached_tokens: 0` then `4` with HTTP 200 on both calls.
 
-Speculative decoding was verified on the RTX 4080 and CPU (release build, greedy, ctx 1024):
+INT8 KV cache (`--kv-type int8`) and the auto GPU-layer planner were verified on the RTX 4080
+(Vulkan, release) with all three models:
+- **KV bytes:** `kv_cache_bytes` (per 8192-token slot, default context) dropped from 96.00 → 51.00 MiB
+  (Qwen2.5-0.5B), 180.00 → 95.62 MiB (SmolLM2-135M), 896.00 → 462.00 MiB (Qwen3-0.6B) — 53.1% of
+  f16 on each, including the f32 per-head scales. Hybrid backends now report the true single-slot
+  total (the CPU prefix runner allocates KV only for its layers).
+- **Short prompt (16 greedy tokens, `The capital of France is`):** Qwen2.5-0.5B f16 CPU = GPU
+  ` Paris. It is the largest city in Europe and the second largest in the world`; int8 CPU = GPU
+  ` Paris. It is the largest city in the world. It is also the capital`. SmolLM2-135M was identical
+  across CPU/GPU × f16/int8 (` Paris.  The capital of France.   The capital of France`). Qwen3-0.6B
+  f16 CPU = GPU (` Paris. The capital of France is also the capital of the Republic of France.`);
+  int8 CPU (`... which other country? A`) and int8 GPU (`... the country of the same`) drifted at
+  near-ties (CPU uses `round` half-away-from-zero with `1/(amax/127)`; GPU uses WGSL round-to-even
+  and `127/amax`, so quantized integers can differ by 1 at boundaries). All outputs were coherent;
+  no NaN/garbage.
+- **Long prompt (180 tokens, 24 greedy tokens, `Question: What river runs through Paris?`):**
+  Qwen2.5-0.5B f16 was identical across CPU, full GPU and hybrid 8/16
+  (`The river that runs through Paris is the Seine. The answer is: The Seine.<|endoftext|>...`);
+  int8 was identical across CPU, full GPU and hybrid 8/16
+  (`The river that runs through Paris is the Seine. The Seine is a major river in France that flows through the`).
+  SmolLM2-135M gave the same answer on CPU int8 / GPU f16 / GPU int8 (`The city, and the city`);
+  CPU f16 added a trailing comma. Qwen3-0.6B f16 CPU = GPU (`A) The Seine B) The Rhine C) The Nile
+  D) The Mississippi Answer: A) The`), CPU int8 differed only by a space, and GPU int8 changed
+  distractors (`... C) The Tiber D) The Nile ...`) — coherent, near-tie drift. Hybrid int8 matched
+  the full-GPU/CPU int8 output exactly on Qwen2.5.
+- **Speed (honest):** int8 KV is a memory/capacity feature, not a speed feature. Steady-state
+  Qwen2.5-0.5B GPU decode (`bench --max-tokens 64 --ctx-size 512 --runs 3`): f16 ~140.6–146.7 tok/s
+  vs int8 ~131.9–138.0 tok/s (~5–9% slower); 180-token GPU prefill 722 tok/s f16 vs 514 tok/s int8
+  (~29% slower; the int8 batch KV store does a per-head max reduction); CPU int8 prefill was faster
+  in that run (68.6 vs 51.4 tok/s) and CPU decode ~12.1 vs 10.8 tok/s.
+- **6-slot int8 server + auto planner (`qwen2.5-0.5b-instruct --kv-type int8 serve ... --device gpu
+  --gpu-layers auto --vram-budget-mib 14000 --ctx-size 1024 --max-concurrency 6`):** `/props`
+  reported `total_slots: 6`, `kv_type: "int8"` and backend `gpu(auto): 24 GPU layers ... [24/24
+  layers on GPU (weights 1201.8 MiB, kv 38.2 MiB int8, scratch 16.0 MiB, aux 280.0 KiB, headroom 10%
+  125.6 MiB = 1381.9 MiB of 14000.0 MiB budget, 6 slots, f16 weights)], kv int8`; two identical
+  `/v1/completions` calls returned HTTP 200 with the CLI int8 output and `cached_tokens` 0 → 4.
+- **Auto planner on Qwen2.5-0.5B (f16 weights, 1 slot, default ctx 8192, greedy 16 tokens):** budget
+  14000 MiB → full GPU 24/24 (est. 1431.7 MiB); 900 MiB → `hybrid(auto): 17 GPU layers + 7 CPU`
+  (894.3 MiB; 18 layers would need 930.0); 700 MiB → 11 GPU layers (680.2 MiB); 400 MiB → 3 GPU
+  layers (394.8 MiB); 250 MiB on `--device gpu` errored with 0 GPU layers fit and next layer needing
+  323.4 MiB (exit 1); 100 MiB with `--device auto` fell back to CPU with label `cpu (auto: 0/24 GPU
+  layers fit within 100 MiB budget; 1 layer would need 323.4 MiB)`. All f16 full/hybrid outputs were
+  identical to the CPU/GPU reference. With `--kv-type int8` under the same budgets the planner chose
+  **18** GPU layers at 900 MiB (892.9 MiB) and **12** at 700 MiB (691.1 MiB), versus 17 and 11 for
+  f16; all int8 outputs matched the full-GPU int8 output. `--gpu-weights q8_0 --gpu-layers auto
+  --vram-budget-mib 800` chose 23 GPU layers (668.7 MiB; full offload would need 853.3 MiB) and
+  matched the full-GPU q8_0 output. `LOKI_KV_TYPE=int8 LOKI_GPU_LAYERS=auto
+  LOKI_VRAM_BUDGET_MIB=900` produced the same 18-layer hybrid plan.
+- **Capacity demonstration (Qwen3-0.6B, 6 slots, ctx 16384, `--gpu-layers auto`,
+  `--vram-budget-mib 12000`):** f16 planned `hybrid(auto): 25 GPU layers (last) + 3 CPU layers`
+  (weights 1046.8 MiB, kv 9600.0 MiB f16, total estimate 11726.3 MiB) and answered a completion;
+  int8 planned **full** `gpu(auto): 28 GPU layers` (weights 1136.8 MiB, kv 5544.0 MiB int8, total
+  estimate 7381.5 MiB) and ran on the 16 GB RTX 4080.
+CPU/hybrid decode optimization (paired runs, baseline `81190dc` vs optimized release binary,
+64 decode tokens, ctx 512, temp 0):
+- CPU decode tok/s: SmolLM2-135M 31.3–32.6 → **127.6–136.6** (~4.1×); Qwen2.5-0.5B 11.9–12.0 →
+  **46.2–56.0** (~4.3×); Qwen3-0.6B 11.7–11.4 → **44.9–46.7** (~4.0×). Short 16-token outputs
+  matched baseline exactly on all three models.
+- Hybrid (`qwen2.5-0.5b-instruct --gpu-layers 8`): f16 17.6–18.1 → **84.1–86.6 tok/s** (~4.8×);
+  q8_0 17.4–18.3 → **77.8–80.1 tok/s** (~4.4×), outputs identical and decode works. Full-GPU f16
+  decode is unchanged within run-to-run noise (no GPU decode path changed outside an error-rollback
+  fix).
+- Long CPU prompt (168 tokens, ctx 1024): prompt ~48.7–50.9 → **68.2–76.0 tok/s** (~1.4–1.5×);
+  F16C/GQA attention gather also helps batched prefill. A live manager check with all changes:
+  Qwen2.5 CPU 52.8 tok/s, hybrid-8 84.0 tok/s, greedy output identical.
+- A 2-slot CPU server repeating a 5-token completion returned HTTP 200 twice with `cached_tokens`
+  0 → 4. Attention dot/softmax loops remain scalar; f16→f32 KV conversion uses F16C when available
+  and the f32 KV buffers add ~`capacity * (key_len + value_len) * 4` bytes per active scratch
+  (e.g. ~8 MB at 8192 ctx for a 128/128-head-dim model).
+
+Quantized AVX2/FMA dot kernels (release, CPU decode 64 tokens, ctx 512, temp 0, median of 3 paired
+runs; models converted with `loki quantize`):
+- Qwen3-0.6B → Q5_K 9.51→**38.66 tok/s** (4.07×), Q3_K 7.36→**44.49** (6.04×), Q2_K 7.87→**42.61**
+  (5.41×), IQ4_XS 8.14→**52.58** (6.46×).
+- Qwen2.5-0.5B → Q4_1 13.19→**54.04 tok/s** (4.10×), Q5_1 9.54→**47.37** (4.97×), IQ4_NL
+  10.20→**59.03** (5.79×), MXFP4 10.26→**78.73** (7.67×), NVFP4 11.09→**61.13** (5.51×).
+- Greedy 16-token raw outputs were byte-identical between the scalar-fallback baseline and the new
+  kernels for all nine converted formats (Q2_K's degraded 2-bit text included); the batch `< 8`
+  per-token fallback allow-list in `engine/src/forward.rs` is synchronized via
+  `quant::dot_simd_supported` (`F16` included only when F16C is detected).
+
+Speculative decoding was verified on the merged tree (RTX 4080 Vulkan + Ryzen 9 7950X, release,
+greedy, ctx 1024):
 - **Correctness:** greedy 16-token `The capital of France is` outputs are identical between
   `--speculative off` and `--speculative prompt` / `auto` for SmolLM2-135M, Qwen2.5-0.5B and
-  Qwen3-0.6B on `--device cpu`, GPU f16 and GPU q8_0; 64-token repeat (raw and chat) outputs are
-  identical on all three models and backends. GPU f32 was checked on Qwen2.5-0.5B (short + repeat
-  prompt, 30/30 drafts accepted, 36-token chat repeat 140.1 → 320.0 tok/s, 2.29×). Hybrid
-  `--gpu-layers 8` (f16 and f32) also matched: 12/12 drafts accepted over 2 rounds before the
-  cost-based gate backed off, 20.95 → 21.16 tok/s (hybrid verifies the CPU prefix in a batch but
-  runs the GPU suffix token-by-token, so gains are small). Draft-model self-draft (SmolLM2-135M as
-  its own draft, CPU and GPU target) is identical with 100% acceptance (2 rounds, 12/12). Edge cases
-  matched `off` exactly:
-  `max_tokens` 1–7 cutting a verified batch, stop strings (`Paris`, `It is`, `Europe`,
-  `largest city in Europe`, `HTTP`) ending inside a verified batch, immediate EOS (0 tokens,
-  `finish: stop`), greedy penalties (`frequency 0.6 / presence 0.4 / repetition 1.15`), and
-  non-greedy `temperature 0.8 --seed 42` (byte-identical output, speculation disabled, zero rounds).
+  Qwen3-0.6B on `--device cpu`, GPU f16 and GPU q8_0, and match the known baselines (qwen3 q8_0
+  keeps its near-tie `country` wording in both modes). 64-token repeat (raw and chat) outputs are
+  identical on all three models and backends; edge cases match `off` exactly: `max_tokens` 1–7
+  cutting a verified batch, stop strings (`Paris`, `It is`, `Europe`, `largest city in Europe`,
+  `HTTP`) ending inside a verified batch, immediate EOS (0 tokens, `finish: stop`), greedy penalties
+  (`frequency 0.6 / presence 0.4 / repetition 1.15`), and non-greedy `temperature 0.8 --seed 42`
+  (byte-identical output, speculation disabled, zero rounds).
+- **KV formats and planner:** with `--kv-type int8 --device gpu` the 16-token short prompt matches
+  the int8 baseline (` Paris. It is the largest city in the world. It is also the capital`), and a
+  64-token repeat chat is identical between `off` and `prompt` on full GPU int8 (184.5 → 342.0
+  tok/s, 9 rounds, 53/53 drafts), CPU int8 (74.7 → 105.8 tok/s) and hybrid `--gpu-layers 8` int8
+  (103.1 → 107.6 tok/s, 2 rounds, 12/12 before the gate backed off). Hybrid f16 `--gpu-layers 8`
+  (116.2 → 111.2 tok/s, 2 rounds, 12/12) and the auto planner (`--gpu-layers auto
+  --vram-budget-mib 900 --ctx-size 1024`, label `hybrid(auto): 19 GPU layers (last) + 5 CPU layers`,
+  both f16 and int8) are also output-identical; after the master CPU-prefix speedups, hybrid
+  verification (CPU prefix batch + token-by-token GPU suffix rows) is no longer clearly profitable,
+  so the cost gate backs off after two rounds.
 - **Server smoke** (`loki serve qwen2.5-0.5b-instruct --device gpu --models-dir E:\loki\models
-  --speculative prompt --port 18100 --ctx-size 1024 --max-concurrency 2`): `/props` reported
-  `speculative: true`, `speculative_mode: "prompt"`, `draft_max: 6`; plain `/v1/completions` and a
-  repeat-prompt `/v1/chat/completions` returned text, `usage`, `finish_reason` identical to an `off`
-  server on the same model; the repeated chat call reported `cached_tokens: 79`; SSE streaming
-  produced identical text and identical chunk boundaries (36 chunks); `/stats` `last_generation`
-  showed `speculative_rounds: 5, draft_tokens_offered: 30, draft_tokens_accepted: 30`; `/metrics`
-  and `/v1/load` accumulated the speculative counters.
-- **Draft-model compatibility:** among the three local models only SmolLM2-135M shares a tokenizer
-  vocabulary with another model (itself). Qwen2.5-0.5B + Qwen3-0.6B fails the strict check (token
-  151665 differs: `[PAD151665]` vs `<tool_response>`), and SmolLM2 + Qwen fails on vocabulary size
-  (49152 vs 151936); both report a clear `draft model error` at load. No distinct compatible
-  draft/target pair exists locally, so no draft-model speedup is claimed; self-draft is slower by
-  design (SmolLM2 16-token short prompt: CPU 46.8 → 35.9 tok/s, GPU 197.6 → 50.7 tok/s because the
-  CPU draft prefill/proposals cost as much as the target, and the cost-based gate stops drafting
-  when it is not paying).
+  --speculative prompt --port 18101 --ctx-size 1024 --max-concurrency 2`): `/props` reported
+  `speculative: true`, `speculative_mode: "prompt"`, `draft_max: 6`, `kv_type: "f16"`; a repeat
+  `/v1/chat/completions` returned identical text twice with `cached_tokens: 79` on the second call;
+  `/stats` `last_generation` showed `speculative_rounds: 5, draft_tokens_offered: 30,
+  draft_tokens_accepted: 30`; `/metrics` and `/v1/load` accumulated the speculative counters.
+- **Draft-model self-check:** SmolLM2-135M drafting for itself (`--speculative draft --draft-model
+  smollm2-135m-instruct`) is identical on CPU and GPU with 100% acceptance (2 rounds, 12/12 on the
+  16-token short prompt: CPU 243.7 → 152.5 tok/s, GPU 274.7 → 172.1 tok/s). No distinct compatible
+  draft/target pair exists locally (Qwen2.5-0.5B + Qwen3-0.6B fails the strict check: token 151665
+  differs `[PAD151665]` vs `<tool_response>`), so no draft-model speedup is claimed; self-draft is
+  slower because the CPU draft costs as much as the target and its prefill is counted in prompt
+  time.
 - **Prompt-lookup speedup** on a repeat-heavy chat request (Qwen2.5-0.5B asks the model to repeat a
-  ~60-token paragraph verbatim; 64 generated tokens, default `--draft-max 6`, 5 runs, median):
+  ~60-token paragraph verbatim; 64 generated tokens, default `--draft-max 6`; GPU 5 runs, CPU/q8_0 3
+  runs, median):
 
   | Backend / weights | Mode | Decode tok/s | Decode ms | Rounds | Drafts offered/accepted | Avg accepted/round | Speedup |
   |---|---|---:|---:|---:|---:|---:|---:|
-  | GPU f16 | off | 182.0 | 351.6 | – | – | – | 1.00× |
-  | GPU f16 | `prompt` (K=6) | **396.2** | 161.5 | 9 | 53 / 53 | 5.89 | **2.18×** |
-  | CPU f16 | off | 13.55 | 4724.6 | – | – | – | 1.00× |
-  | CPU f16 | `prompt` (K=6) | **26.57** | 2408.6 | 9 | 53 / 53 | 5.89 | **1.96×** |
-  | GPU q8_0 | off | 195.0 | 328.2 | – | – | – | 1.00× |
-  | GPU q8_0 | `prompt` (K=6) | **405.5** | 157.9 | 9 | 53 / 53 | 5.89 | **2.08×** |
+  | GPU f16 | off | 224.1 | 285.6 | – | – | – | 1.00× |
+  | GPU f16 | `prompt` (K=6) | **423.2** | 151.2 | 9 | 53 / 53 | 5.89 | **1.89×** |
+  | CPU f16 | off | 79.40 | 806.1 | – | – | – | 1.00× |
+  | CPU f16 | `prompt` (K=6) | **107.74** | 594.0 | 9 | 53 / 53 | 5.89 | **1.36×** |
+  | GPU q8_0 | off | 239.9 | 266.8 | – | – | – | 1.00× |
+  | GPU q8_0 | `prompt` (K=6) | **421.9** | 151.7 | 9 | 53 / 53 | 5.89 | **1.76×** |
 
-  With `--draft-max 8` the same request reached 466.2 tok/s (2.56×) on GPU f16, 30.35 tok/s (2.24×)
-  on CPU f16 and 454.8 tok/s (2.33×) on GPU q8_0. On CPU the row-reuse verification path benefits
-  from AVX2 dequant wideners (Q4_0/Q5_0/Q8_0/Q4_K/Q6_K) that keep row dequantization bit-identical
-  to the scalar path.
-- **Non-repetitive prompts** (`The city of Paris is known for`, 64 raw tokens, 5 runs, median,
-  `--speculative prompt`; `auto` equals `prompt` without a draft model): Qwen2.5-0.5B GPU f16
-  197.4 → 191.1 tok/s (−3.2%) and CPU 15.26 → 14.81 tok/s (−3.0%); Qwen3-0.6B GPU f16 154.8 → 140.6
-  tok/s (−9.1%, one unproductive 6-draft probe) and CPU 13.82 → 13.97 tok/s (+1.1%); SmolLM2-135M
-  GPU f16 174.4 → 207.1 tok/s (+18.7%: its output repeats phrases and 5 of 8 drafts were accepted
-  over 2 rounds) and CPU 46.09 → 44.67 tok/s (−3.1%). After the single unproductive probe the gate
-  backed off for the remaining tokens. A failed probe costs about one batched verification, which is
-  a larger relative share of very short CPU completions (e.g. SmolLM2 CPU 16-token
-  `The capital of France is`: ~37 → ~36 tok/s with one 2/5 round before backoff); this is why
-  speculation is **off by default**.
+  With `--draft-max 8` the same request reached 490.5 tok/s (2.19×) on GPU f16, 119.6 tok/s (1.51×)
+  on CPU f16 and 442.9 tok/s (1.85×) on GPU q8_0. On CPU the row-reuse verification path runs on the
+  low-latency decode pool with a thread-local dequantized row buffer and AVX2 dequant wideners
+  (Q4_0/Q5_0/Q8_0/Q4_K/Q6_K, bit-identical to the scalar path); master's faster CPU decode raised
+  the baseline ~6×, so the relative CPU speculative gain is smaller than before the merge while
+  absolute throughput is much higher.
+- **Non-repetitive prompt** (`The city of Paris is known for`, 64 raw tokens, 5 runs, median):
+  Qwen2.5-0.5B GPU f16 off 240.9 → `prompt` 231.3 tok/s (−4.0%, `auto` 228.1) and CPU off 94.0 →
+  `prompt` 88.2 tok/s (−6.2%): one unproductive 6-draft probe after which the gate backs off for the
+  remaining tokens. A failed probe costs about one batched verification, a larger share on short
+  completions, which is why speculation stays **off by default** (`--speculative auto` / `prompt` /
+  `draft` enables it).
 
 Prompt-cache and concurrency verification (Qwen2.5-0.5B, GPU, 6 slots, ctx 1024):
 - Repeated `/v1/completions` prompt: `cached_tokens` went `0 → 4` (all but the last prompt token);
@@ -463,14 +629,18 @@ llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic
   verification compares logits computed by the batched kernels; on the test models greedy outputs
   matched non-speculative decoding exactly, but a near-tie whose argmax differs between batched and
   single-token kernels (e.g. under aggressive quantization) could pick a different token.
-- **Partial offload, Q8_0 and prefill batching have caveats:** `--gpu-layers N` runs the last N
-  layers + head on the GPU (f16/f32/q8_0 weights in VRAM, packed f16 KV per slot) and earlier layers
-  on the CPU (mmap weights, f16 KV). The CPU runner in hybrid mode still allocates KV for all layers
-  (only prefix layers are written). Batched prefill (32-token chunks) covers full-GPU, full-CPU and
+- **Partial offload, Q8_0, INT8 KV, auto planning and prefill batching have caveats:** `--gpu-layers
+  N` runs the last N layers + head on the GPU (f16/f32/q8_0 weights in VRAM, packed f16 or int8 KV
+  per slot) and earlier layers on the CPU (mmap weights, KV in the same format; the hybrid CPU
+  runner allocates KV only for its prefix layers). Batched prefill (32-token chunks) covers full-GPU, full-CPU and
   the CPU prefix of hybrid runners; the hybrid GPU suffix and MoE CPU prefill remain token-by-token.
   CPU batching amortizes dequantization but uses scalar `dequantize_row` per weight row (a few MB
-  extra scratch per dense slot). Q8_0 GPU upload requires every uploaded matrix width to be a
-  multiple of 32 (all
+  extra scratch per dense slot, plus f32 attention KV gather buffers). CPU decode uses a dedicated
+  low-latency pool defaulting to `min(logical CPUs, 12)` threads total (override with `LOKI_THREADS`;
+  no `--threads` CLI flag); its workers spin briefly between jobs and park on a 5 ms timer when idle,
+  and Rayon remains the pool for batched prefill (`RAYON_NUM_THREADS`). Attention dot/softmax loops
+  are scalar (f16→f32 conversion is F16C-accelerated where available). Q8_0 GPU upload requires
+  every uploaded matrix width to be a multiple of 32 (all
   three test models satisfy this; otherwise loading fails with a clear error suggesting f16/f32), is
   quantized on the CPU in parallel at load time (Qwen2.5-0.5B ~3.1 s vs ~8.8 s serial), and can shift
   greedy tokens on close logit ties (observed once on Qwen3-0.6B). There is no pinned host cache or
@@ -479,15 +649,35 @@ llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic
   `quant.rs` dequantizes every live type (the legacy repacked ids `Q4_0_4_4/4_8/8_8` and
   `IQ4_NL_4_4/4_8/8_8` are rejected as removed from current GGML), `quant_convert.rs::encode_f32`
   encodes every live type into structurally valid blocks, and `loki quantize` rewrites a GGUF into
-  one target type (metadata preserved, 1-D tensors and block-incompatible matrices kept unchanged
-  and reported, row-parallel re-encode). Caveats: the encoders are simple affine/grid-search
+  one target type or a mixed Loki heuristic recipe (`q4_k_m`/`q4_k_s`/`q5_k_m`/`q5_k_s`/`q3_k_m`/
+  `q3_k_s`; metadata preserved, 1-D tensors and already-target tensors copied unchanged,
+  row-parallel re-encode). A 2-D+ matrix incompatible with its selected type is kept and reported,
+  or encoded with `--fallback <live-type>` when that type fits (even under strict library mode);
+  otherwise strict mode errors. Caveats: the recipes are Loki heuristics (base K-quant everywhere;
+  `_m` promotes `output.weight`, `token_embd.weight` and second-half `attn_v`/`ffn_down` layers) —
+  not byte-exact llama.cpp recipes; the encoders are simple affine/grid-search
   tooling encoders — valid layouts, not llama.cpp's imatrix-tuned quantizers — so compression
   quality is lower on outlier-heavy blocks; IQ/ternary brute-force encoders are slow on large
   models; `general.file_type`/`general.quantization_version` metadata is copied from the source
-  unchanged; output is always GGUF v3; peak RAM ≈ output tensor bytes (input is mmap'd, output is
-  streamed). No SIMD kernels yet for the newer IQ/TQ/MXFP4/NVFP4/Q1/Q2/PTQ types (they use the
-  portable dequantize+dot path).
-- No KV quantization beyond f16 (GPU packed f16, CPU f16), slot save/restore, speculative decoding,
+  unchanged; output is always GGUF v3. Peak RAM is roughly the output tensor bytes: input is
+  mmap'd and the output is streamed to disk, but encoded tensors are held in memory until written;
+  tensors whose source rows are misaligned to the source block size fall back to whole-tensor f32
+  dequantization + re-encoding, adding a temporary spike of ~4 bytes per value for that tensor.
+  Small tensors use a serial encode path with one reused row buffer; larger tensors are
+  row-parallelized with Rayon, and `loki quantize` can produce any live target type listed above.
+  CPU dot kernels cover every live block-quantized type; only `I64`/`F64` remain scalar.
+- **INT8 KV quality/speed caveats:** `--kv-type int8` uses symmetric per-head absmax quantization
+  (no outlier-channel handling or residual window), so greedy tokens can drift from f16 on
+  near-ties (observed on Qwen3-0.6B, including small CPU-vs-GPU differences from rounding order);
+  outputs stayed coherent with no NaN/garbage. On GPU it is slightly slower than f16 (~5–9% decode,
+  ~29% longer-prompt prefill) — its win is ~47% smaller KV and fitting more context/layers/slots.
+  GPU int8 requires `key_length % 4 == 0 && value_length % 4 == 0` (f16 requires even dims); other
+  dims fail on `--device gpu` with a clear error (CPU int8 works for any dims; `--device auto` falls
+  back to CPU on GPU init failure). `--gpu-layers auto` is only as good as its explicit budget:
+  wgpu exposes no VRAM size, the default `--vram-budget-mib` is 12288 MiB, and the estimate adds
+  10% headroom with 256-byte per-buffer alignment, so choose a budget below usable VRAM on your
+  card; `--device gpu` with a plan of 0 layers is an error, `--device auto` runs CPU.
+- No KV quantization beyond f16/int8 (no fp8/fp4/KIVI), slot save/restore, speculative decoding,
   LoRA, structured-output grammars, logprobs, reranking, vision/audio, Responses API, embeddings,
   multi-model router, or WebUI.
 - Models outside `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral` are rejected with an explicit
@@ -498,7 +688,9 @@ llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic
   grammar/`tool_choice` constraint enforcement are not implemented (`tool_choice: "none"` disables
   parsing; other `tool_choice` values do not constrain the model). Streaming holds tool-call payloads
   until the block/stream ends (text around calls streams live) and emits each call's arguments in a
-  single delta rather than incremental argument JSON deltas. Malformed blocks are returned as text.
+  single delta rather than incremental argument JSON deltas. Malformed blocks are returned as text;
+  unclosed blocks/partial tags are emitted at stream end, and streamed remaining text matches
+  non-stream parsing (interior whitespace preserved, outer whitespace trimmed when calls exist).
 
 See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported upstream features.
 
@@ -508,12 +700,18 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (123 workspace tests) cover GGUF round-trips and bounds checks, dequantizers and encoders
-for every supported quant type, the GGUF re-quantizer (metadata/tensor preservation, overwrite/same-
-path protection, row-parallel order, strict incompatibility), CLI target parsing, AVX2-vs-scalar dot
-kernels (including batch f32 dot), batched matmul vs per-token parity for several quant types,
-BPE/SPM tokenizers, sampling, thinking parsing, stop-prefix withholding, chat templates, tool-call
-parsing/SSE, prompt-cache/prefill helpers, and the resumable downloader.
+Unit tests (162 workspace tests) cover GGUF round-trips/bounds and size-overflow rejection,
+dequantizers and encoders for every supported quant type, builder alignment validation, the GGUF
+re-quantizer (metadata/tensor preservation, overwrite/same-path protection, row-parallel order,
+small/large serial-parallel parity, recipe type promotion, fallback precedence/validation, strict
+incompatibility), CLI target/flag/recipe/fallback parsing, AVX2-vs-scalar
+dot kernels (28 block-quant types on encoded random/edge/zero-scale blocks plus 6 element-wise types
+with tail lengths, and batch f32 dot), batched matmul vs per-token parity for several quant types,
+the low-latency parallel pool, int8 KV quantization/dequantization bounds and zero/non-finite
+safety, CPU int8 attention parity vs f16, KV byte accounting for f16/int8, GPU-layer planner
+synthetic budgets/boundaries/format/KV-type effects, BPE/SPM tokenizers, sampling, thinking parsing,
+stop-prefix withholding, chat templates, tool-call parsing/SSE (streaming/non-stream whitespace
+parity and pathological markup), prompt-cache/prefill helpers, and the resumable downloader.
 
 ## License
 

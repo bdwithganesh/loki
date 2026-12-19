@@ -8,10 +8,10 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use loki::engine::{
     ChatMessage, ChatOptions, Device, Engine, EngineOptions, GenerateRequest, GenerationOutput,
-    GenerationStats, GpuWeightFormat, SamplingParams, SpeculativeMode, StreamEvent,
-    DEFAULT_DRAFT_MAX, SPEC_MAX_DRAFTS,
+    GenerationStats, GpuLayers, GpuWeightFormat, KvCacheType, SamplingParams, SpeculativeMode,
+    StreamEvent, DEFAULT_DRAFT_MAX, SPEC_MAX_DRAFTS,
 };
-use loki::gguf::{quantize_gguf, GgmlType, QuantizeOptions};
+use loki::gguf::{quantize_gguf, GgmlType, QuantRecipe, QuantTarget, QuantizeOptions};
 use loki::registry;
 use loki::serve::{self, ServerConfig};
 
@@ -43,9 +43,34 @@ struct Cli {
         default_value = "f16"
     )]
     gpu_weights: CliGpuWeights,
-    /// Offload only the last N transformer layers (plus output head) to the GPU; 0 = CPU only, omit for all layers.
-    #[arg(long = "gpu-layers", global = true, env = "LOKI_GPU_LAYERS")]
-    gpu_layers: Option<usize>,
+    /// GPU layer offload: last N transformer layers (+ output head) on the GPU; 0 = CPU only, omit for all layers, 'auto' picks the most layers fitting --vram-budget-mib.
+    #[arg(
+        long = "gpu-layers",
+        global = true,
+        env = "LOKI_GPU_LAYERS",
+        value_parser = parse_gpu_layers,
+        default_value = "all",
+        value_name = "N|auto"
+    )]
+    gpu_layers: GpuLayers,
+    /// KV cache element format: f16 (default) or int8 (roughly half the KV memory; symmetric per-head scales).
+    #[arg(
+        long = "kv-type",
+        global = true,
+        env = "LOKI_KV_TYPE",
+        value_enum,
+        default_value = "f16"
+    )]
+    kv_type: CliKvType,
+    /// VRAM budget in MiB used by `--gpu-layers auto` (default 12288; override for your GPU/VRAM budget).
+    #[arg(
+        long = "vram-budget-mib",
+        global = true,
+        env = "LOKI_VRAM_BUDGET_MIB",
+        value_parser = parse_vram_budget_mib,
+        value_name = "MIB"
+    )]
+    vram_budget_mib: Option<u64>,
     /// Speculative decoding for greedy requests: auto (prompt-lookup, or the draft model when --draft-model is set), off, prompt (prompt-lookup n-gram drafter), or draft (draft GGUF model, requires --draft-model).
     #[arg(
         long,
@@ -68,6 +93,51 @@ struct Cli {
     draft_max: usize,
     #[command(subcommand)]
     command: Commands,
+}
+
+fn parse_gpu_layers(s: &str) -> Result<GpuLayers, String> {
+    s.parse()
+}
+
+fn parse_vram_budget_mib(s: &str) -> Result<u64, String> {
+    let v: u64 = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid VRAM budget '{s}' (expected a positive integer in MiB)"))?;
+    if v == 0 {
+        return Err("VRAM budget must be positive (>= 1 MiB)".to_string());
+    }
+    v.checked_mul(1024 * 1024)
+        .ok_or_else(|| format!("VRAM budget {v} MiB is too large"))?;
+    Ok(v)
+}
+
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
+enum CliKvType {
+    #[default]
+    #[value(name = "f16")]
+    F16,
+    #[value(name = "int8", alias = "i8", alias = "q8_0")]
+    Int8,
+}
+
+impl From<CliKvType> for KvCacheType {
+    fn from(value: CliKvType) -> Self {
+        match value {
+            CliKvType::F16 => KvCacheType::F16,
+            CliKvType::Int8 => KvCacheType::Int8,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RuntimeFlags {
+    device: Device,
+    gpu_weights: GpuWeightFormat,
+    gpu_layers: GpuLayers,
+    kv_type: KvCacheType,
+    vram_budget_mib: Option<u64>,
+    spec: SpecArgs,
 }
 
 #[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
@@ -432,9 +502,12 @@ struct BenchArgs {
 struct QuantizeArgs {
     /// Model file path, catalog id, or file name inside the models directory.
     model: String,
-    /// Target GGML type (e.g. q8_0, q4_k, q4_0, iq4_xs, mxfp4, nvfp4, tq2_0, q1_0, f16, f32).
-    #[arg(long = "to", alias = "type", value_name = "TYPE")]
+    /// Target GGML type or mixed recipe. Types: q8_0, q4_k, q4_0, iq4_xs, mxfp4, nvfp4, tq2_0, q1_0, f16, f32, etc. Recipes: q4_k_m, q4_k_s, q5_k_m, q5_k_s, q3_k_m, q3_k_s.
+    #[arg(long = "to", alias = "type", value_name = "TYPE_OR_RECIPE")]
     to: String,
+    /// Optional fallback GGML type for matrices whose rows are incompatible with the selected target/recipe type (live type name, not a recipe; e.g. q5_0 or q8_0).
+    #[arg(long, value_name = "TYPE")]
+    fallback: Option<String>,
     /// Output GGUF path (default: <input stem>-<target>.gguf beside the input).
     #[arg(long, short = 'o', value_name = "PATH")]
     output: Option<PathBuf>,
@@ -477,14 +550,45 @@ fn parse_quant_type(spec: &str) -> Result<GgmlType> {
             valid.push(ty.name().to_ascii_lowercase());
         }
     }
+    let valid_recipes: Vec<&str> = QuantRecipe::ALL.iter().map(|r| r.name()).collect();
     bail!(
-        "unknown quantization target '{}'. Valid targets: {} (case-insensitive; hyphens accepted in place of underscores)",
+        "unknown quantization target '{}'. Valid targets: {}; recipes: {} (case-insensitive; hyphens accepted in place of underscores)",
         spec,
-        valid.join(", ")
+        valid.join(", "),
+        valid_recipes.join(", ")
     )
 }
 
-fn default_quant_output(input: &Path, target: GgmlType) -> PathBuf {
+fn parse_quant_target(spec: &str) -> Result<QuantTarget> {
+    if let Some(recipe) = QuantRecipe::parse(spec) {
+        return Ok(QuantTarget::Recipe(recipe));
+    }
+    parse_quant_type(spec).map(QuantTarget::Single)
+}
+
+fn parse_fallback_type(spec: &str) -> Result<GgmlType> {
+    if QuantRecipe::parse(spec).is_some() {
+        bail!(
+            "invalid --fallback '{}': expected a single live GGML type, not a recipe (e.g. q5_0, q4_0, q8_0)",
+            spec
+        );
+    }
+    parse_quant_type(spec).map_err(|e| anyhow::anyhow!("invalid --fallback '{}': {e}", spec))
+}
+
+fn validate_quantize_selection(target: QuantTarget, fallback: Option<GgmlType>) -> Result<()> {
+    if let (QuantTarget::Single(ty), Some(fb)) = (target, fallback) {
+        if ty == fb {
+            bail!(
+                "invalid --fallback: {} is the same as the single target type; omit --fallback",
+                fb.name()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn default_quant_output(input: &Path, target: QuantTarget) -> PathBuf {
     let stem = input
         .file_stem()
         .and_then(|s| s.to_str())
@@ -538,15 +642,7 @@ fn resolve_model(arg: &str, models_dir: &Path) -> Result<PathBuf> {
     )
 }
 
-fn load_model(
-    path: &Path,
-    ctx: Option<usize>,
-    device: Device,
-    gpu_weights: GpuWeightFormat,
-    gpu_layers: Option<usize>,
-    spec: &SpecArgs,
-    announce: bool,
-) -> Result<Engine> {
+fn load_model(path: &Path, ctx: Option<usize>, rt: RuntimeFlags, announce: bool) -> Result<Engine> {
     if announce {
         eprintln!("Loading {} ...", path.display());
     }
@@ -555,14 +651,16 @@ fn load_model(
         path,
         EngineOptions {
             context_size: ctx,
-            device,
+            device: rt.device,
             max_slots: 1,
             prompt_cache: true,
-            gpu_weights,
-            gpu_layers,
-            speculative: spec.mode,
-            draft_model: spec.draft_model.clone(),
-            draft_max: spec.draft_max,
+            gpu_weights: rt.gpu_weights,
+            gpu_layers: rt.gpu_layers,
+            kv_type: rt.kv_type,
+            vram_budget_mib: rt.vram_budget_mib,
+            speculative: rt.spec.mode,
+            draft_model: rt.spec.draft_model.clone(),
+            draft_max: rt.spec.draft_max,
         },
     )
     .with_context(|| format!("failed to load {}", path.display()))?;
@@ -573,7 +671,7 @@ fn load_model(
             extra.push_str(&format!(" (draft {draft}, max {} drafts)", info.draft_max));
         }
         eprintln!(
-            "Loaded {} ({}) in {:.2}s: {} params, {} layers, vocab {}, context capacity {}, backend {}{}",
+            "Loaded {} ({}) in {:.2}s: {} params, {} layers, vocab {}, context capacity {}, kv cache {}, backend {}{}",
             info.name,
             info.architecture,
             t.elapsed().as_secs_f64(),
@@ -581,6 +679,7 @@ fn load_model(
             info.n_layer,
             info.n_vocab,
             info.context_capacity,
+            registry::format_bytes(info.kv_cache_bytes as u64),
             info.backend,
             extra
         );
@@ -664,24 +763,9 @@ fn generate_streaming(engine: &Engine, req: &GenerateRequest) -> Result<Generati
     Ok(output)
 }
 
-fn cmd_run(
-    args: RunArgs,
-    models_dir: &Path,
-    device: Device,
-    gpu_weights: GpuWeightFormat,
-    gpu_layers: Option<usize>,
-    spec: &SpecArgs,
-) -> Result<()> {
+fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
-    let engine = load_model(
-        &path,
-        args.ctx_size,
-        device,
-        gpu_weights,
-        gpu_layers,
-        spec,
-        true,
-    )?;
+    let engine = load_model(&path, args.ctx_size, rt, true)?;
     let params = args.sampling.to_params()?;
 
     let template = match &args.chat_template {
@@ -736,14 +820,7 @@ fn cmd_run(
     Ok(())
 }
 
-async fn cmd_serve(
-    args: ServeArgs,
-    models_dir: &Path,
-    device: Device,
-    gpu_weights: GpuWeightFormat,
-    gpu_layers: Option<usize>,
-    spec: &SpecArgs,
-) -> Result<()> {
+async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
     let config = ServerConfig {
         host: args.host,
@@ -753,12 +830,14 @@ async fn cmd_serve(
         context_size: args.ctx_size,
         api_key: args.api_key,
         max_concurrency: args.max_concurrency.max(1),
-        device,
-        gpu_weights,
-        gpu_layers,
-        speculative: spec.mode,
-        draft_model: spec.draft_model.clone(),
-        draft_max: spec.draft_max,
+        device: rt.device,
+        gpu_weights: rt.gpu_weights,
+        gpu_layers: rt.gpu_layers,
+        kv_type: rt.kv_type,
+        vram_budget_mib: rt.vram_budget_mib,
+        speculative: rt.spec.mode,
+        draft_model: rt.spec.draft_model.clone(),
+        draft_max: rt.spec.draft_max,
     };
     serve::serve(config).await
 }
@@ -877,42 +956,37 @@ fn cmd_devices(args: DevicesArgs) -> Result<()> {
     Ok(())
 }
 
-fn cmd_info(args: InfoArgs, models_dir: &Path) -> Result<()> {
+fn cmd_info(args: InfoArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
     // Load with a 1-token cache just to validate weights; report the default
     // capacity (min(context_length, 8192)) that `run`/`serve` use.
-    let engine = load_model(
-        &path,
-        Some(1),
-        Device::Cpu,
-        GpuWeightFormat::F16,
-        Some(0),
-        &SpecArgs::off(),
-        false,
-    )?;
+    let cpu_rt = RuntimeFlags {
+        device: Device::Cpu,
+        gpu_layers: GpuLayers::Fixed(0),
+        spec: SpecArgs::off(),
+        ..rt
+    };
+    let engine = load_model(&path, Some(1), cpu_rt, false)?;
     let mut info = engine.info().clone();
     let capacity = info.context_length.min(8192);
     info.context_capacity = capacity;
-    let kv_dim = (info.n_head_kv * info.key_length + info.n_head_kv * info.value_length) as u64;
-    info.kv_cache_bytes = (info.n_layer as u64)
-        .saturating_mul(capacity as u64)
-        .saturating_mul(kv_dim)
-        .saturating_mul(2) as usize;
+    info.kv_cache_bytes = engine
+        .config()
+        .kv_cache_bytes(capacity, engine.config().n_layer, rt.kv_type)
+        .context("KV cache size overflow")?;
     println!("{}", serde_json::to_string_pretty(&info)?);
     Ok(())
 }
 
-fn cmd_tokenize(args: TokenizeArgs, models_dir: &Path) -> Result<()> {
+fn cmd_tokenize(args: TokenizeArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
-    let engine = load_model(
-        &path,
-        Some(1),
-        Device::Cpu,
-        GpuWeightFormat::F16,
-        Some(0),
-        &SpecArgs::off(),
-        false,
-    )?;
+    let cpu_rt = RuntimeFlags {
+        device: Device::Cpu,
+        gpu_layers: GpuLayers::Fixed(0),
+        spec: SpecArgs::off(),
+        ..rt
+    };
+    let engine = load_model(&path, Some(1), cpu_rt, false)?;
     let text = match args.text {
         Some(t) => t,
         None => {
@@ -939,24 +1013,9 @@ fn cmd_tokenize(args: TokenizeArgs, models_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cmd_chat(
-    args: ChatArgs,
-    models_dir: &Path,
-    device: Device,
-    gpu_weights: GpuWeightFormat,
-    gpu_layers: Option<usize>,
-    spec: &SpecArgs,
-) -> Result<()> {
+fn cmd_chat(args: ChatArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
-    let engine = load_model(
-        &path,
-        args.ctx_size,
-        device,
-        gpu_weights,
-        gpu_layers,
-        spec,
-        true,
-    )?;
+    let engine = load_model(&path, args.ctx_size, rt, true)?;
     let params = args.sampling.to_params()?;
     let opts = ChatOptions {
         add_generation_prompt: true,
@@ -1033,27 +1092,12 @@ fn cmd_chat(
     Ok(())
 }
 
-fn cmd_bench(
-    args: BenchArgs,
-    models_dir: &Path,
-    device: Device,
-    gpu_weights: GpuWeightFormat,
-    gpu_layers: Option<usize>,
-    spec: &SpecArgs,
-) -> Result<()> {
+fn cmd_bench(args: BenchArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     if args.runs == 0 {
         bail!("--runs must be at least 1");
     }
     let path = resolve_model(&args.model, models_dir)?;
-    let engine = load_model(
-        &path,
-        args.ctx_size,
-        device,
-        gpu_weights,
-        gpu_layers,
-        spec,
-        true,
-    )?;
+    let engine = load_model(&path, args.ctx_size, rt, true)?;
     let params = SamplingParams {
         max_tokens: args.max_tokens,
         temperature: 0.0,
@@ -1161,24 +1205,42 @@ fn cmd_bench(
 
 fn cmd_quantize(args: QuantizeArgs, models_dir: &Path) -> Result<()> {
     let started = Instant::now();
-    let target = parse_quant_type(&args.to)?;
+    let target = parse_quant_target(&args.to)?;
+    let fallback = args
+        .fallback
+        .as_deref()
+        .map(parse_fallback_type)
+        .transpose()?;
+    validate_quantize_selection(target, fallback)?;
     let input = resolve_model(&args.model, models_dir)?;
     let output = args
         .output
         .clone()
         .unwrap_or_else(|| default_quant_output(&input, target));
 
+    let target_desc = if target.is_recipe() {
+        format!("{} (recipe)", target.name())
+    } else {
+        target.name().to_string()
+    };
+    let fallback_desc = match fallback {
+        Some(fb) => format!(", fallback: {}", fb.name()),
+        None => String::new(),
+    };
     eprintln!(
-        "Quantizing {} -> {} ({})",
+        "Quantizing {} -> {} (target: {}{})",
         input.display(),
         output.display(),
-        target.name()
+        target_desc,
+        fallback_desc
     );
-    if is_slow_bruteforce_target(target) {
-        eprintln!(
-            "Note: {} uses a brute-force grid encoder and may be slow for large tensors.",
-            target.name()
-        );
+    if let QuantTarget::Single(ty) = target {
+        if is_slow_bruteforce_target(ty) {
+            eprintln!(
+                "Note: {} uses a brute-force grid encoder and may be slow for large tensors.",
+                ty.name()
+            );
+        }
     }
     if args.force && output.exists() {
         eprintln!("Overwriting existing {}", output.display());
@@ -1186,6 +1248,7 @@ fn cmd_quantize(args: QuantizeArgs, models_dir: &Path) -> Result<()> {
 
     let options = QuantizeOptions {
         target,
+        fallback,
         keep_incompatible: true,
         overwrite: args.force,
     };
@@ -1197,15 +1260,19 @@ fn cmd_quantize(args: QuantizeArgs, models_dir: &Path) -> Result<()> {
         0.0
     };
     let kept = report.kept_incompatible_count();
+    let fb_summary = match report.fallback_type {
+        Some(fb) => format!("{} fallback to {}", report.fallback, fb.name()),
+        None => format!("{} fallback", report.fallback),
+    };
     eprintln!(
-        "Done in {:.2}s: {} tensors: {} quantized to {}, {} copied unchanged ({} already {}, {} non-matrix), {} kept incompatible",
+        "Done in {:.2}s: {} tensors: {} quantized to {}, {}, {} copied unchanged ({} already target, {} non-matrix), {} kept incompatible",
         elapsed.as_secs_f64(),
         report.tensor_count,
         report.quantized,
-        target.name(),
+        target_desc,
+        fb_summary,
         report.copied,
         report.already_target_count(),
-        target.name(),
         report.non_matrix_count(),
         kept
     );
@@ -1220,9 +1287,9 @@ fn cmd_quantize(args: QuantizeArgs, models_dir: &Path) -> Result<()> {
     if !report.kept_incompatible.is_empty() {
         const MAX_LIST: usize = 24;
         eprintln!(
-            "Kept {} tensor(s) in their original type because their rows do not fit {} blocks:",
+            "Kept {} tensor(s) in their original type because their rows do not fit the selected target ({}):",
             report.kept_incompatible.len(),
-            target.name()
+            target_desc
         );
         for k in report.kept_incompatible.iter().take(MAX_LIST) {
             eprintln!("  - {} [{}]: {}", k.name, k.source_type.name(), k.reason);
@@ -1234,10 +1301,10 @@ fn cmd_quantize(args: QuantizeArgs, models_dir: &Path) -> Result<()> {
             );
         }
     }
-    if report.quantized == 0 && report.tensor_count > 0 {
+    if report.quantized == 0 && report.fallback == 0 && report.tensor_count > 0 {
         eprintln!(
             "Warning: no tensors were quantized to {}; the output contains only copied/kept tensors.",
-            target.name()
+            target_desc
         );
     }
     eprintln!("Wrote {}", output.display());
@@ -1258,34 +1325,40 @@ async fn main() -> Result<()> {
         .try_init();
 
     let models_dir = cli.models_dir.clone();
-    let device: Device = cli.device.into();
-    let gpu_weights: GpuWeightFormat = cli.gpu_weights.into();
-    let gpu_layers = cli.gpu_layers;
-    let resolve = |mode: CliSpeculative, draft_model: Option<&str>, draft_max: usize| {
-        resolve_spec(mode, draft_model, draft_max, &models_dir)
+    let rt = RuntimeFlags {
+        device: cli.device.into(),
+        gpu_weights: cli.gpu_weights.into(),
+        gpu_layers: cli.gpu_layers,
+        kv_type: cli.kv_type.into(),
+        vram_budget_mib: cli.vram_budget_mib,
+        spec: SpecArgs::off(),
+    };
+    // Speculative flags are only validated/resolved for commands that load a
+    // model for generation, so e.g. `loki --speculative draft models` still
+    // works without --draft-model.
+    let spec_mode = cli.speculative;
+    let draft_model_arg = cli.draft_model.clone();
+    let draft_max = cli.draft_max;
+    let resolve = |base: &RuntimeFlags| -> Result<RuntimeFlags> {
+        let mut rt = base.clone();
+        rt.spec = resolve_spec(
+            spec_mode,
+            draft_model_arg.as_deref(),
+            draft_max,
+            &models_dir,
+        )?;
+        Ok(rt)
     };
     match cli.command {
-        Commands::Run(args) => {
-            let spec = resolve(cli.speculative, cli.draft_model.as_deref(), cli.draft_max)?;
-            cmd_run(args, &models_dir, device, gpu_weights, gpu_layers, &spec)
-        }
-        Commands::Serve(args) => {
-            let spec = resolve(cli.speculative, cli.draft_model.as_deref(), cli.draft_max)?;
-            cmd_serve(args, &models_dir, device, gpu_weights, gpu_layers, &spec).await
-        }
+        Commands::Run(args) => cmd_run(args, &models_dir, resolve(&rt)?),
+        Commands::Serve(args) => cmd_serve(args, &models_dir, resolve(&rt)?).await,
         Commands::Download(args) => cmd_download(args, &models_dir).await,
         Commands::Models(args) => cmd_models(args, &models_dir),
         Commands::Devices(args) => cmd_devices(args),
-        Commands::Info(args) => cmd_info(args, &models_dir),
-        Commands::Tokenize(args) => cmd_tokenize(args, &models_dir),
-        Commands::Chat(args) => {
-            let spec = resolve(cli.speculative, cli.draft_model.as_deref(), cli.draft_max)?;
-            cmd_chat(args, &models_dir, device, gpu_weights, gpu_layers, &spec)
-        }
-        Commands::Bench(args) => {
-            let spec = resolve(cli.speculative, cli.draft_model.as_deref(), cli.draft_max)?;
-            cmd_bench(args, &models_dir, device, gpu_weights, gpu_layers, &spec)
-        }
+        Commands::Info(args) => cmd_info(args, &models_dir, rt),
+        Commands::Tokenize(args) => cmd_tokenize(args, &models_dir, rt),
+        Commands::Chat(args) => cmd_chat(args, &models_dir, resolve(&rt)?),
+        Commands::Bench(args) => cmd_bench(args, &models_dir, resolve(&rt)?),
         Commands::Quantize(args) => cmd_quantize(args, &models_dir),
     }
 }
@@ -1336,13 +1409,117 @@ mod tests {
     #[test]
     fn default_output_names() {
         assert_eq!(
-            default_quant_output(Path::new("models/model.gguf"), GgmlType::Q8_0),
+            default_quant_output(
+                Path::new("models/model.gguf"),
+                QuantTarget::Single(GgmlType::Q8_0)
+            ),
             PathBuf::from("models/model-q8_0.gguf")
         );
         assert_eq!(
-            default_quant_output(Path::new("model.gguf"), GgmlType::Q4_K),
+            default_quant_output(Path::new("model.gguf"), QuantTarget::Single(GgmlType::Q4_K)),
             PathBuf::from("model-q4_k.gguf")
         );
+        assert_eq!(
+            default_quant_output(
+                Path::new("model.gguf"),
+                QuantTarget::Recipe(QuantRecipe::Q4KM)
+            ),
+            PathBuf::from("model-q4_k_m.gguf")
+        );
+    }
+
+    #[test]
+    fn recipe_parsing_accepts_case_hyphens_and_compact() {
+        let recipes = [
+            ("q4_k_m", QuantRecipe::Q4KM),
+            ("Q4-K-M", QuantRecipe::Q4KM),
+            ("Q4KM", QuantRecipe::Q4KM),
+            (" q4_k_m ", QuantRecipe::Q4KM),
+            ("q4_k_s", QuantRecipe::Q4KS),
+            ("q5_k_m", QuantRecipe::Q5KM),
+            ("Q5-K-S", QuantRecipe::Q5KS),
+            ("q5km", QuantRecipe::Q5KM),
+            ("q3_k_m", QuantRecipe::Q3KM),
+            ("q3_k_s", QuantRecipe::Q3KS),
+            ("Q3KS", QuantRecipe::Q3KS),
+        ];
+        for (spec, expected) in recipes {
+            assert_eq!(
+                parse_quant_target(spec).unwrap(),
+                QuantTarget::Recipe(expected),
+                "{spec}"
+            );
+        }
+        assert_eq!(
+            parse_quant_target("q5_0").unwrap(),
+            QuantTarget::Single(GgmlType::Q5_0)
+        );
+        assert_eq!(
+            parse_quant_target("IQ4-XS").unwrap(),
+            QuantTarget::Single(GgmlType::IQ4_XS)
+        );
+        let err = parse_quant_target("q4_k_x").unwrap_err().to_string();
+        assert!(err.contains("unknown quantization target"));
+        assert!(err.contains("recipes"));
+        assert!(err.contains("q4_k_m"));
+        assert!(err.contains("q3_k_s"));
+    }
+
+    #[test]
+    fn fallback_parsing_rejects_recipes_and_invalid_types() {
+        assert_eq!(parse_fallback_type("q5_0").unwrap(), GgmlType::Q5_0);
+        assert_eq!(parse_fallback_type("Q8-0").unwrap(), GgmlType::Q8_0);
+        assert_eq!(parse_fallback_type("IQ4-XS").unwrap(), GgmlType::IQ4_XS);
+
+        let err = parse_fallback_type("q4_k_m").unwrap_err().to_string();
+        assert!(err.contains("--fallback"));
+        assert!(err.contains("not a recipe"));
+        let err = parse_fallback_type("Q4KM").unwrap_err().to_string();
+        assert!(err.contains("not a recipe"));
+        let err = parse_fallback_type("q4_0_4_4").unwrap_err().to_string();
+        assert!(err.contains("legacy"));
+        let err = parse_fallback_type("bogus").unwrap_err().to_string();
+        assert!(err.contains("--fallback"));
+        assert!(err.contains("q8_0"));
+
+        assert!(validate_quantize_selection(
+            QuantTarget::Single(GgmlType::Q8_0),
+            Some(GgmlType::Q8_0)
+        )
+        .is_err());
+        assert!(validate_quantize_selection(
+            QuantTarget::Single(GgmlType::Q8_0),
+            Some(GgmlType::Q5_0)
+        )
+        .is_ok());
+        assert!(validate_quantize_selection(
+            QuantTarget::Recipe(QuantRecipe::Q4KM),
+            Some(GgmlType::Q4_K)
+        )
+        .is_ok());
+
+        let cli = Cli::try_parse_from([
+            "loki",
+            "quantize",
+            "model",
+            "--to",
+            "Q4-K-M",
+            "--fallback",
+            "q5_0",
+            "--output",
+            "out.gguf",
+            "--force",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Quantize(args) => {
+                assert_eq!(args.to, "Q4-K-M");
+                assert_eq!(args.fallback.as_deref(), Some("q5_0"));
+                assert_eq!(args.output, Some(PathBuf::from("out.gguf")));
+                assert!(args.force);
+            }
+            _ => panic!("expected quantize command"),
+        }
     }
 
     #[test]
@@ -1424,5 +1601,50 @@ mod tests {
         assert!(is_slow_bruteforce_target(GgmlType::TQ2_0));
         assert!(!is_slow_bruteforce_target(GgmlType::Q8_0));
         assert!(!is_slow_bruteforce_target(GgmlType::IQ4_XS));
+    }
+
+    #[test]
+    fn global_kv_and_offload_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "loki",
+            "--gpu-layers",
+            "auto",
+            "--kv-type",
+            "int8",
+            "--vram-budget-mib",
+            "900",
+            "--device",
+            "gpu",
+            "--gpu-weights",
+            "q8_0",
+            "run",
+            "model",
+            "--prompt",
+            "hi",
+        ])
+        .unwrap();
+        assert_eq!(cli.gpu_layers, GpuLayers::Auto);
+        assert_eq!(KvCacheType::from(cli.kv_type), KvCacheType::Int8);
+        assert_eq!(cli.vram_budget_mib, Some(900));
+        assert!(matches!(cli.command, Commands::Run(_)));
+
+        let cli = Cli::try_parse_from(["loki", "--gpu-layers", "8", "serve", "m"]).unwrap();
+        assert_eq!(cli.gpu_layers, GpuLayers::Fixed(8));
+        assert_eq!(KvCacheType::from(cli.kv_type), KvCacheType::F16);
+        assert_eq!(cli.vram_budget_mib, None);
+
+        let cli = Cli::try_parse_from(["loki", "run", "m", "--prompt", "x"]).unwrap();
+        assert_eq!(cli.gpu_layers, GpuLayers::All);
+        assert_eq!(KvCacheType::from(cli.kv_type), KvCacheType::F16);
+
+        let cli = Cli::try_parse_from(["loki", "--kv-type", "i8", "info", "m"]).unwrap();
+        assert_eq!(KvCacheType::from(cli.kv_type), KvCacheType::Int8);
+        let cli = Cli::try_parse_from(["loki", "--gpu-layers", "0", "info", "m"]).unwrap();
+        assert_eq!(cli.gpu_layers, GpuLayers::Fixed(0));
+
+        assert!(Cli::try_parse_from(["loki", "--vram-budget-mib", "0", "run", "m"]).is_err());
+        assert!(Cli::try_parse_from(["loki", "--vram-budget-mib", "lots", "run", "m"]).is_err());
+        assert!(Cli::try_parse_from(["loki", "--gpu-layers", "bogus", "run", "m"]).is_err());
+        assert!(Cli::try_parse_from(["loki", "--kv-type", "int4", "run", "m"]).is_err());
     }
 }

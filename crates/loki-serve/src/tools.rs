@@ -186,45 +186,33 @@ fn longest_suffix_prefix(buf: &str, tag: &str) -> usize {
     0
 }
 
-/// True if `content` looks like a JSON prefix that could become valid with
-/// more input (inside a string or with unclosed braces/brackets).
-fn json_may_continue(content: &str) -> bool {
-    let mut in_str = false;
-    let mut esc = false;
-    let mut braces: i32 = 0;
-    let mut brackets: i32 = 0;
-    let mut any = false;
-    for ch in content.chars() {
-        if in_str {
-            if esc {
-                esc = false;
-            } else if ch == '\\' {
-                esc = true;
-            } else if ch == '"' {
-                in_str = false;
+/// Find the first `</tool_call>` in `text[start..]` that is outside a JSON
+/// string literal. Quotes and backslash escapes inside the block content are
+/// tracked so literal `</tool_call>` text inside JSON strings is ignored.
+fn find_close_tag_outside_string(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let tag = CLOSE_TAG.as_bytes();
+    let mut i = start;
+    let mut in_string = false;
+    let mut escape = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_string = false;
             }
-            continue;
+        } else if b == b'"' {
+            in_string = true;
+        } else if bytes[i..].starts_with(tag) {
+            return Some(i);
         }
-        match ch {
-            '"' => {
-                in_str = true;
-                any = true;
-            }
-            '{' => {
-                braces += 1;
-                any = true;
-            }
-            '}' => braces -= 1,
-            '[' => {
-                brackets += 1;
-                any = true;
-            }
-            ']' => brackets -= 1,
-            c if !c.is_whitespace() => any = true,
-            _ => {}
-        }
+        i += 1;
     }
-    any && (in_str || braces > 0 || brackets > 0)
+    None
 }
 
 /// Parse generated assistant text into tool calls plus remaining text.
@@ -252,36 +240,23 @@ pub fn parse_tool_calls_with_prefix(text: &str, id_prefix: &str) -> ParsedToolCa
         let start = i + rel;
         out_text.push_str(&text[i..start]);
         let content_start = start + OPEN_TAG.len();
-        let mut search = content_start;
-        let mut first_close: Option<usize> = None;
-        let mut chosen: Option<(usize, Vec<ToolCall>)> = None;
-        while let Some(rel) = text[search..].find(CLOSE_TAG) {
-            let idx = search + rel;
-            if first_close.is_none() {
-                first_close = Some(idx);
-            }
-            if let Ok(block_calls) = parse_block_content(&text[content_start..idx], id_prefix) {
-                if !block_calls.is_empty() {
-                    chosen = Some((idx, block_calls));
-                    break;
+        match find_close_tag_outside_string(text, content_start) {
+            Some(idx) => {
+                let end = idx + CLOSE_TAG.len();
+                match parse_block_content(&text[content_start..idx], id_prefix) {
+                    Ok(block_calls) if !block_calls.is_empty() => {
+                        calls.extend(block_calls);
+                    }
+                    _ => {
+                        // Malformed/invalid block stays literal text (including tags).
+                        out_text.push_str(&text[start..end]);
+                    }
                 }
-            }
-            search = idx + 1;
-        }
-        match chosen {
-            Some((idx, block_calls)) => {
-                calls.extend(block_calls);
-                i = idx + CLOSE_TAG.len();
+                i = end;
             }
             None => {
-                if let Some(idx) = first_close {
-                    let end = idx + CLOSE_TAG.len();
-                    out_text.push_str(&text[start..end]);
-                    i = end;
-                } else {
-                    out_text.push_str(&text[start..]);
-                    break;
-                }
+                out_text.push_str(&text[start..]);
+                break;
             }
         }
     }
@@ -298,18 +273,39 @@ pub fn parse_tool_calls_with_prefix(text: &str, id_prefix: &str) -> ParsedToolCa
     }
 }
 
+enum BlockScan {
+    Candidate(usize),
+    NeedMore,
+}
+
 /// Incremental tool-call parser for streaming responses.
 ///
 /// Text outside `<tool_call>` blocks is emitted promptly as [`StreamAction`]s
-/// (holding back partial opening tags and trailing whitespace), while closed
-/// valid blocks are stripped and accumulated. Malformed closed blocks are
-/// emitted as literal text. [`StreamToolParser::finish`] returns all parsed
-/// calls plus any leftover text (e.g. an unclosed block or partial tag).
+/// while closing the same whitespace rules as [`parse_tool_calls`]: interior
+/// whitespace around stripped blocks is preserved, outer whitespace is
+/// trimmed when calls are found, and malformed blocks become literal text.
+/// The concatenation of emitted text plus [`StreamToolParser::finish`]'s
+/// `text` matches non-stream parsing for the same input and any chunking.
+/// Closed valid blocks are stripped and accumulated; [`StreamToolParser::finish`]
+/// returns all parsed calls plus any leftover text (e.g. an unclosed block or
+/// partial tag).
 pub struct StreamToolParser {
     id_prefix: String,
     pending: String,
+    /// Logical start of unprocessed data in `pending` (avoids O(n) front copies).
+    pending_pos: usize,
     in_block: bool,
+    /// Incremental close-tag scanner state relative to `pending[pending_pos..]`.
+    block_scan: usize,
+    block_in_string: bool,
+    block_escape: bool,
     calls: Vec<ToolCall>,
+    /// Buffered output while the stream starts with whitespace and it is not
+    /// yet known whether calls will trim that leading whitespace.
+    leading_buffer: Option<String>,
+    emitted_non_ws: bool,
+    /// Trailing whitespace held back until more text arrives or the stream ends.
+    pending_ws: String,
 }
 
 impl StreamToolParser {
@@ -317,9 +313,137 @@ impl StreamToolParser {
         Self {
             id_prefix: id_prefix.into(),
             pending: String::new(),
+            pending_pos: 0,
             in_block: false,
+            block_scan: 0,
+            block_in_string: false,
+            block_escape: false,
             calls: Vec::new(),
+            leading_buffer: None,
+            emitted_non_ws: false,
+            pending_ws: String::new(),
         }
+    }
+
+    fn pending_str(&self) -> &str {
+        &self.pending[self.pending_pos..]
+    }
+
+    fn consume_pending(&mut self, n: usize) {
+        debug_assert!(n <= self.pending.len() - self.pending_pos);
+        self.pending_pos += n;
+        if self.pending_pos == self.pending.len() {
+            self.pending.clear();
+            self.pending_pos = 0;
+        } else if self.pending_pos >= 4096
+            && self.pending_pos >= self.pending.len() - self.pending_pos
+        {
+            self.pending.drain(..self.pending_pos);
+            self.pending_pos = 0;
+        }
+    }
+
+    /// Append literal remaining-text content, preserving non-stream parity.
+    fn append_text(&mut self, fragment: &str, out: &mut Vec<StreamAction>) {
+        if fragment.is_empty() {
+            return;
+        }
+        if let Some(buf) = self.leading_buffer.as_mut() {
+            buf.push_str(fragment);
+            return;
+        }
+        if self.calls.is_empty()
+            && !self.emitted_non_ws
+            && self.pending_ws.is_empty()
+            && fragment.chars().next().is_some_and(char::is_whitespace)
+        {
+            // Leading whitespace is trimmed only if calls are found later;
+            // buffer the stream until the first valid call or finish.
+            self.leading_buffer = Some(fragment.to_string());
+            return;
+        }
+        self.append_live_text(fragment, out);
+    }
+
+    fn append_live_text(&mut self, fragment: &str, out: &mut Vec<StreamAction>) {
+        if fragment.is_empty() {
+            return;
+        }
+        let trimmed_end = fragment.trim_end().len();
+        let trimmed_start = fragment.len() - fragment.trim_start().len();
+        if trimmed_start >= trimmed_end {
+            self.pending_ws.push_str(fragment);
+            return;
+        }
+        let lead = &fragment[..trimmed_start];
+        let middle = &fragment[trimmed_start..trimmed_end];
+        let trail = &fragment[trimmed_end..];
+        if self.emitted_non_ws || self.calls.is_empty() {
+            self.pending_ws.push_str(lead);
+        } else {
+            // Calls are known to exist and no remaining content has been
+            // emitted yet, so outer trim removes leading whitespace.
+            self.pending_ws.clear();
+        }
+        let mut emitted = String::with_capacity(self.pending_ws.len() + middle.len());
+        emitted.push_str(&self.pending_ws);
+        emitted.push_str(middle);
+        self.pending_ws.clear();
+        self.pending_ws.push_str(trail);
+        self.emitted_non_ws = true;
+        out.push(StreamAction::Text(emitted));
+    }
+
+    fn flush_leading_buffer(&mut self, out: &mut Vec<StreamAction>) {
+        if let Some(buf) = self.leading_buffer.take() {
+            self.append_live_text(&buf, out);
+        }
+    }
+
+    /// Scan newly appended block content once for a `</tool_call>` outside a
+    /// JSON string. Scan state carries across feeds, keeping unclosed blocks
+    /// linear in the total input size.
+    fn scan_block_close(&mut self) -> BlockScan {
+        let pending = self.pending_str();
+        let bytes = pending.as_bytes();
+        let tag = CLOSE_TAG.as_bytes();
+        let mut i = self.block_scan;
+        let mut in_string = self.block_in_string;
+        let mut escape = self.block_escape;
+        let result = loop {
+            if i >= bytes.len() {
+                break BlockScan::NeedMore;
+            }
+            let b = bytes[i];
+            if in_string {
+                if escape {
+                    escape = false;
+                } else if b == b'\\' {
+                    escape = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_string = true;
+                i += 1;
+                continue;
+            }
+            if bytes[i..].starts_with(tag) {
+                break BlockScan::Candidate(i);
+            }
+            if b == b'<' && bytes.len() - i < tag.len() && tag.starts_with(&bytes[i..]) {
+                // A close tag split across deltas: leave `i` at '<' and wait.
+                break BlockScan::NeedMore;
+            }
+            i += 1;
+        };
+        self.block_scan = i;
+        self.block_in_string = in_string;
+        self.block_escape = escape;
+        result
     }
 
     pub fn feed(&mut self, delta: &str) -> Vec<StreamAction> {
@@ -327,82 +451,97 @@ impl StreamToolParser {
         self.pending.push_str(delta);
         loop {
             if self.in_block {
-                let mut search = 0usize;
-                let mut first_close: Option<usize> = None;
-                let mut chosen: Option<(usize, Vec<ToolCall>)> = None;
-                while let Some(rel) = self.pending[search..].find(CLOSE_TAG) {
-                    let idx = search + rel;
-                    if first_close.is_none() {
-                        first_close = Some(idx);
-                    }
-                    if let Ok(calls) = parse_block_content(&self.pending[..idx], &self.id_prefix) {
-                        if !calls.is_empty() {
-                            chosen = Some((idx, calls));
-                            break;
+                match self.scan_block_close() {
+                    BlockScan::Candidate(idx) => {
+                        let parsed = parse_block_content(
+                            &self.pending[self.pending_pos..self.pending_pos + idx],
+                            &self.id_prefix,
+                        );
+                        let tag_end = idx + CLOSE_TAG.len();
+                        self.in_block = false;
+                        self.block_scan = 0;
+                        self.block_in_string = false;
+                        self.block_escape = false;
+                        match parsed {
+                            Ok(calls) if !calls.is_empty() => {
+                                self.consume_pending(tag_end);
+                                self.calls.extend(calls);
+                                self.flush_leading_buffer(&mut out);
+                            }
+                            _ => {
+                                let raw = format!(
+                                    "{OPEN_TAG}{}{CLOSE_TAG}",
+                                    &self.pending[self.pending_pos..self.pending_pos + idx]
+                                );
+                                self.consume_pending(tag_end);
+                                self.append_text(&raw, &mut out);
+                            }
                         }
+                        continue;
                     }
-                    search = idx + 1;
+                    BlockScan::NeedMore => break,
                 }
-                if let Some((idx, calls)) = chosen {
-                    let end = idx + CLOSE_TAG.len();
-                    self.pending = self.pending[end..].to_string();
-                    self.in_block = false;
-                    self.calls.extend(calls);
-                    continue;
-                }
-                if let Some(idx) = first_close {
-                    if json_may_continue(&self.pending[..idx]) {
-                        break;
-                    }
-                    let raw = format!("{OPEN_TAG}{}{CLOSE_TAG}", &self.pending[..idx]);
-                    out.push(StreamAction::Text(raw));
-                    self.pending = self.pending[idx + CLOSE_TAG.len()..].to_string();
-                    self.in_block = false;
-                    continue;
+            }
+
+            let Some(pos) = self.pending_str().find(OPEN_TAG) else {
+                let pending = self.pending_str().to_string();
+                let keep = longest_suffix_prefix(&pending, OPEN_TAG);
+                let safe_len = pending.len() - keep;
+                if safe_len > 0 {
+                    self.append_text(&pending[..safe_len], &mut out);
+                    self.consume_pending(safe_len);
                 }
                 break;
+            };
+            if pos > 0 {
+                let text = self.pending_str()[..pos].to_string();
+                self.append_text(&text, &mut out);
+                self.consume_pending(pos);
             }
-
-            if let Some(pos) = self.pending.find(OPEN_TAG) {
-                let before = self.pending[..pos].trim_end().to_string();
-                if !before.is_empty() {
-                    out.push(StreamAction::Text(before));
-                }
-                self.pending = self.pending[pos + OPEN_TAG.len()..].to_string();
-                self.in_block = true;
-                continue;
-            }
-
-            let keep = longest_suffix_prefix(&self.pending, OPEN_TAG);
-            let safe_len = self.pending.len() - keep;
-            let trimmed_len = self.pending[..safe_len].trim_end().len();
-            if trimmed_len > 0 {
-                let text = self.pending[..trimmed_len].to_string();
-                self.pending = self.pending[trimmed_len..].to_string();
-                out.push(StreamAction::Text(text));
-            }
-            break;
+            self.consume_pending(OPEN_TAG.len());
+            self.in_block = true;
+            self.block_scan = 0;
+            self.block_in_string = false;
+            self.block_escape = false;
         }
         out
     }
 
-    pub fn finish(self) -> StreamFinish {
-        let mut leftover = String::new();
-        if self.in_block {
-            leftover.push_str(OPEN_TAG);
-            leftover.push_str(&self.pending);
+    pub fn finish(mut self) -> StreamFinish {
+        let leftover = if self.in_block {
+            format!("{OPEN_TAG}{}", self.pending_str())
         } else {
-            leftover.push_str(&self.pending);
+            self.pending_str().to_string()
+        };
+        if self.leading_buffer.is_some() && self.calls.is_empty() {
+            let mut buf = self.leading_buffer.take().expect("checked above");
+            buf.push_str(&leftover);
+            return StreamFinish {
+                calls: self.calls,
+                text: buf,
+            };
         }
-        if !self.calls.is_empty() {
-            // Whitespace-only trailing text around tool blocks is not content.
-            if leftover.trim().is_empty() {
-                leftover.clear();
+        let mut emitted = Vec::new();
+        if let Some(buf) = self.leading_buffer.take() {
+            self.append_live_text(&buf, &mut emitted);
+        }
+        if !leftover.is_empty() {
+            self.append_text(&leftover, &mut emitted);
+        }
+        let mut text = String::new();
+        for action in emitted {
+            match action {
+                StreamAction::Text(piece) => text.push_str(&piece),
             }
+        }
+        if self.calls.is_empty() {
+            // Without calls non-stream parsing returns the original text
+            // unchanged, including any held trailing whitespace.
+            text.push_str(&self.pending_ws);
         }
         StreamFinish {
             calls: self.calls,
-            text: leftover,
+            text,
         }
     }
 }
@@ -569,7 +708,10 @@ mod tests {
                 finish.calls[0].arguments,
                 "{\"city\":\"Paris\",\"note\":\"café\"}"
             );
-            assert_eq!(text, "Bonjour! Je vérifie. et fin", "step {step}");
+            assert_eq!(
+                text, "Bonjour! Je vérifie.  et  fin",
+                "step {step}: streaming must preserve interior whitespace like parse_tool_calls"
+            );
         }
     }
 
@@ -608,7 +750,7 @@ mod tests {
         assert_eq!(actions, vec![StreamAction::Text("hi".to_string())]);
         let finish = parser.finish();
         assert!(finish.calls.is_empty());
-        assert_eq!(finish.text, "<tool_call>{\"name\":\"x\"");
+        assert_eq!(finish.text, " <tool_call>{\"name\":\"x\"");
     }
 
     #[test]
@@ -624,6 +766,138 @@ mod tests {
         assert!(finish.calls.is_empty());
         assert_eq!(text, "a<tool_call>not json</tool_call>b");
         assert_eq!(finish.text, "");
+    }
+
+    fn run_stream_chunks(chunks: &[String]) -> (String, StreamFinish) {
+        let mut parser = StreamToolParser::new("call_");
+        let mut text = String::new();
+        for chunk in chunks {
+            for action in parser.feed(chunk) {
+                match action {
+                    StreamAction::Text(t) => text.push_str(&t),
+                }
+            }
+        }
+        let finish = parser.finish();
+        text.push_str(&finish.text);
+        (text, finish)
+    }
+
+    fn run_stream_chunk_size(raw: &str, chunk_chars: usize) -> (String, StreamFinish) {
+        let chars: Vec<char> = raw.chars().collect();
+        let mut chunks = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            let end = (i + chunk_chars).min(chars.len());
+            chunks.push(chars[i..end].iter().collect::<String>());
+            i = end;
+        }
+        if chunks.is_empty() {
+            chunks.push(String::new());
+        }
+        run_stream_chunks(&chunks)
+    }
+
+    fn assert_stream_matches_non_stream(raw: &str, streamed_text: &str, finish: &StreamFinish) {
+        let expected = parse_tool_calls(raw);
+        assert_eq!(streamed_text, expected.text, "input: {raw:?}");
+        assert_eq!(finish.calls.len(), expected.calls.len(), "input: {raw:?}");
+        for (got, want) in finish.calls.iter().zip(&expected.calls) {
+            assert_eq!(got.name, want.name);
+            assert_eq!(got.arguments, want.arguments);
+            assert_eq!(got.input, want.input);
+        }
+    }
+
+    #[test]
+    fn stream_and_non_stream_whitespace_parity_across_chunkings() {
+        let cases = [
+            "Bonjour! Je vérifie. <tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\",\"note\":\"café\"}}</tool_call> et <tool_call>{\"name\":\"get_time\",\"arguments\":{}}</tool_call> fin",
+            "  \n pre <tool_call>{\"name\":\"a\",\"arguments\":{\"x\":1}}</tool_call> mid <tool_call>not json</tool_call> post <tool_call>\n{\"name\":\"b\",\"arguments\":{}}\n{\"name\":\"c\",\"arguments\":{\"z\":\"</tool_call>\"}}\n</tool_call> tail \t\n ",
+            "\n\t<tool_call>{\"name\":\"only\",\"arguments\":{}}</tool_call>\n",
+            "\n   \t <tool_call>{\"name\":\"after\",\"arguments\":{}}</tool_call>   ",
+            "   leading whitespace only with malformed <tool_call>bad</tool_call> and partial <tool",
+            "plain text  ",
+            "   leading plain text with no blocks",
+            "\n",
+            "",
+        ];
+        for raw in cases {
+            let expected = parse_tool_calls(raw);
+            for step in [1usize, 2, 3, 7, 13, 64, raw.chars().count().max(1)] {
+                let (text, finish) = run_stream_chunk_size(raw, step);
+                assert_stream_matches_non_stream(raw, &text, &finish);
+                assert_eq!(finish.calls.len(), expected.calls.len(), "step {step}");
+            }
+            // Every two-way split at a char boundary, including splits inside
+            // tags, JSON strings, leading whitespace, and malformed blocks.
+            let chars: Vec<char> = raw.chars().collect();
+            for split in 0..=chars.len() {
+                let a: String = chars[..split].iter().collect();
+                let b: String = chars[split..].iter().collect();
+                let (text, finish) = run_stream_chunks(&[a, b]);
+                assert_stream_matches_non_stream(raw, &text, &finish);
+            }
+        }
+    }
+
+    #[test]
+    fn handles_pathological_tool_markup_linearly() {
+        // Many openers with no closing tag: raw passthrough, no calls.
+        let mut many_openers = String::from("start ");
+        for _ in 0..4000 {
+            many_openers.push_str("<tool_call>");
+        }
+        let parsed = parse_tool_calls(&many_openers);
+        assert!(parsed.calls.is_empty());
+        assert_eq!(parsed.text, many_openers);
+        let (text, finish) = run_stream_chunk_size(&many_openers, 257);
+        assert_stream_matches_non_stream(&many_openers, &text, &finish);
+
+        // Many closing tags inside an unterminated JSON string stay inside the
+        // block; no valid call / no outside close tag exists.
+        let close_tags = "</tool_call>".repeat(5000);
+        let unterminated =
+            format!("prefix <tool_call>{{\"name\":\"x\",\"arguments\":{{\"text\":\"{close_tags}");
+        let parsed = parse_tool_calls(&unterminated);
+        assert!(parsed.calls.is_empty());
+        assert_eq!(parsed.text, unterminated);
+        let (text, finish) = run_stream_chunk_size(&unterminated, 311);
+        assert_stream_matches_non_stream(&unterminated, &text, &finish);
+
+        // Same tag-inside-string payload with a real terminator parses in one
+        // call and streams identically across chunks.
+        let valid = format!(
+            "before <tool_call>{{\"name\":\"echo\",\"arguments\":{{\"text\":\"{close_tags}\"}}}}</tool_call> after"
+        );
+        let parsed = parse_tool_calls(&valid);
+        assert_eq!(parsed.calls.len(), 1);
+        assert_eq!(parsed.calls[0].name, "echo");
+        assert_eq!(parsed.calls[0].input["text"], json!(close_tags));
+        for step in [1usize, 17, 97, 1024] {
+            let (text, finish) = run_stream_chunk_size(&valid, step);
+            assert_stream_matches_non_stream(&valid, &text, &finish);
+        }
+
+        // Very long unclosed block (~100 KiB) streamed in many chunks.
+        let mut long_block =
+            String::from("prefix <tool_call>{\"name\":\"slow\",\"arguments\":{\"text\":\"");
+        for _ in 0..10_000 {
+            long_block.push_str("abcdefghij");
+        }
+        let parsed = parse_tool_calls(&long_block);
+        assert!(parsed.calls.is_empty());
+        assert_eq!(parsed.text, long_block);
+        let (text, finish) = run_stream_chunk_size(&long_block, 1024);
+        assert_stream_matches_non_stream(&long_block, &text, &finish);
+
+        // Many malformed blocks in sequence remain literal and streamed once.
+        let many_malformed = "<tool_call>bad</tool_call>".repeat(3000);
+        let parsed = parse_tool_calls(&many_malformed);
+        assert!(parsed.calls.is_empty());
+        assert_eq!(parsed.text, many_malformed);
+        let (text, finish) = run_stream_chunk_size(&many_malformed, 509);
+        assert_stream_matches_non_stream(&many_malformed, &text, &finish);
     }
 
     #[test]

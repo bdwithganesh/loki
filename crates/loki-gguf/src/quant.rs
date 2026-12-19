@@ -34,6 +34,8 @@ pub enum QuantError {
         expected: usize,
         actual: usize,
     },
+    #[error("byte size overflow for {ty:?} with {numel} values")]
+    SizeOverflow { ty: GgmlType, numel: u64 },
 }
 
 /// ggml tensor element/block types (ids from `enum ggml_type`).
@@ -305,11 +307,31 @@ pub fn tensor_byte_len(ty: GgmlType, numel: u64) -> Result<u64, QuantError> {
     if numel % bs != 0 {
         return Err(QuantError::MisalignedRow {
             ty,
-            len: numel as usize,
+            len: usize::try_from(numel).unwrap_or(usize::MAX),
             block: bs as usize,
         });
     }
-    Ok(numel / bs * ty.type_size() as u64)
+    (numel / bs)
+        .checked_mul(ty.type_size() as u64)
+        .ok_or(QuantError::SizeOverflow { ty, numel })
+}
+
+/// Checked byte length for an in-memory element count.
+fn expected_byte_len(ty: GgmlType, numel: usize) -> Result<usize, QuantError> {
+    let bs = ty.block_size();
+    if numel % bs != 0 {
+        return Err(QuantError::MisalignedRow {
+            ty,
+            len: numel,
+            block: bs,
+        });
+    }
+    (numel / bs)
+        .checked_mul(ty.type_size())
+        .ok_or(QuantError::SizeOverflow {
+            ty,
+            numel: numel as u64,
+        })
 }
 
 #[inline]
@@ -999,15 +1021,8 @@ pub fn dequantize_row(ty: GgmlType, data: &[u8], out: &mut [f32]) -> Result<(), 
     }
     let bs = ty.block_size();
     let ts = ty.type_size();
-    if out.len() % bs != 0 {
-        return Err(QuantError::MisalignedRow {
-            ty,
-            len: out.len(),
-            block: bs,
-        });
-    }
     let numel = out.len();
-    let expected = numel / bs * ts;
+    let expected = expected_byte_len(ty, numel)?;
     if data.len() != expected {
         return Err(QuantError::SizeMismatch {
             ty,
@@ -1065,9 +1080,45 @@ pub fn dequantize_row_simd(ty: GgmlType, data: &[u8], out: &mut [f32]) -> bool {
 
 /// Dequantize a full tensor into a freshly allocated vector.
 pub fn dequantize_tensor(ty: GgmlType, data: &[u8], numel: usize) -> Result<Vec<f32>, QuantError> {
-    let mut out = vec![0.0f32; numel];
+    if !ty.is_supported() {
+        return Err(QuantError::NotDequantizable(ty));
+    }
+    // Validate before allocating so a bogus element count cannot trigger a
+    // capacity-overflow panic or a huge allocation.
+    let expected = expected_byte_len(ty, numel)?;
+    if data.len() != expected {
+        return Err(QuantError::SizeMismatch {
+            ty,
+            numel,
+            expected,
+            actual: data.len(),
+        });
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(numel)
+        .map_err(|_| QuantError::SizeOverflow {
+            ty,
+            numel: numel as u64,
+        })?;
+    out.resize(numel, 0.0);
     dequantize_row(ty, data, &mut out)?;
     Ok(out)
+}
+
+/// Whether [`dot_row`] dispatches to a runtime AVX2+FMA kernel for `ty`.
+///
+/// Always `false` on non-x86_64 targets or CPUs without AVX2+FMA; `F16` also
+/// requires F16C.
+pub fn dot_simd_supported(ty: GgmlType) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::quant_simd::dot_simd_supported(ty)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = ty;
+        false
+    }
 }
 
 /// Dot product of a single quantized row with an f32 vector, decoding on the fly.
@@ -1086,7 +1137,7 @@ pub fn dot_row(ty: GgmlType, row: &[u8], x: &[f32]) -> Result<f32, QuantError> {
             block: bs,
         });
     }
-    let expected = x.len() / bs * ts;
+    let expected = expected_byte_len(ty, x.len())?;
     if row.len() != expected {
         return Err(QuantError::SizeMismatch {
             ty,
@@ -2170,5 +2221,70 @@ mod tests {
                 (got - expected).abs()
             );
         }
+    }
+
+    #[test]
+    fn tensor_byte_len_and_dequantize_reject_size_overflow() {
+        let cases = [
+            (GgmlType::F32, 1u64 << 62),
+            (GgmlType::F16, 1u64 << 63),
+            (GgmlType::F64, 1u64 << 61),
+            (
+                GgmlType::Q8_0,
+                u64::MAX - (u64::MAX % GgmlType::Q8_0.block_size() as u64),
+            ),
+            (
+                GgmlType::Q8_K,
+                u64::MAX - (u64::MAX % GgmlType::Q8_K.block_size() as u64),
+            ),
+        ];
+        for (ty, numel) in cases {
+            match tensor_byte_len(ty, numel) {
+                Err(QuantError::SizeOverflow {
+                    ty: got_ty,
+                    numel: got_numel,
+                }) => {
+                    assert_eq!(got_ty, ty);
+                    assert_eq!(got_numel, numel);
+                }
+                other => panic!("{ty:?} {numel}: expected SizeOverflow, got {other:?}"),
+            }
+        }
+
+        // Valid sizes still work, including sub-byte block formats.
+        assert_eq!(tensor_byte_len(GgmlType::F32, 8).unwrap(), 32);
+        assert_eq!(tensor_byte_len(GgmlType::Q4_0, 32).unwrap(), 18);
+        assert_eq!(tensor_byte_len(GgmlType::Q4_0, 0).unwrap(), 0);
+
+        // Misalignment is still reported before overflow handling.
+        assert!(matches!(
+            tensor_byte_len(GgmlType::Q4_0, 31),
+            Err(QuantError::MisalignedRow {
+                ty: GgmlType::Q4_0,
+                ..
+            })
+        ));
+
+        // Whole-tensor dequantization validates element counts/byte sizes
+        // before allocating, so bogus counts return an error rather than
+        // panicking in the allocator.
+        assert!(matches!(
+            dequantize_tensor(GgmlType::F32, &[], 1usize << 62),
+            Err(QuantError::SizeOverflow {
+                ty: GgmlType::F32,
+                ..
+            })
+        ));
+        assert!(matches!(
+            dequantize_tensor(GgmlType::Q4_0, &[], 1usize << 62),
+            Err(QuantError::SizeMismatch {
+                ty: GgmlType::Q4_0,
+                ..
+            })
+        ));
+        assert!(matches!(
+            dequantize_tensor(GgmlType::Q4_0_4_4, &[], 32),
+            Err(QuantError::NotDequantizable(GgmlType::Q4_0_4_4))
+        ));
     }
 }

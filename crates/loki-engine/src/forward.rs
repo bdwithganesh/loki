@@ -5,11 +5,11 @@ use std::f64::consts::PI;
 use std::sync::Arc;
 
 use half::f16;
-use loki_gguf::quant::{dequantize_row, dot_row};
+use loki_gguf::quant::{dequantize_row, dot_row, dot_simd_supported};
 use loki_gguf::{GgmlType, GgufFile};
 use rayon::prelude::*;
 
-use crate::config::{ModelConfig, RopeScaling};
+use crate::config::{KvCacheType, ModelConfig, RopeScaling};
 use crate::weights::{layer_flags, load_optional_vector, load_vector, validate_model, LayerFlags};
 use crate::EngineError;
 
@@ -19,39 +19,99 @@ const MAX_KV_BYTES: usize = 64 * 1024 * 1024 * 1024;
 /// Maximum number of prompt tokens processed together by the CPU prefill path.
 pub(crate) const CPU_BATCH_MAX: usize = 32;
 
-/// Per-layer KV cache stored in f16 for memory efficiency.
+/// Per-layer KV cache stored in packed f16 (default) or symmetric int8.
+///
+/// int8 layout is `[layer][pos][kv_head][head_dim]` signed bytes plus one f32
+/// scale per `[layer][pos][kv_head]` for K and for V separately, where
+/// `scale = max_abs / 127` and `q = round(x / scale).clamp(-127, 127)`.
 pub struct KvCache {
     capacity: usize,
     k_dim: usize,
     v_dim: usize,
-    k: Vec<f16>,
-    v: Vec<f16>,
+    n_head_kv: usize,
+    key_len: usize,
+    value_len: usize,
+    layers: usize,
+    storage: KvStorage,
     pos: usize,
 }
 
+enum KvStorage {
+    F16 {
+        k: Vec<f16>,
+        v: Vec<f16>,
+    },
+    Int8 {
+        k: Vec<i8>,
+        v: Vec<i8>,
+        k_scales: Vec<f32>,
+        v_scales: Vec<f32>,
+    },
+}
+
+/// Quantize one KV head of `src` into `dst` (symmetric absmax int8).
+///
+/// Returns the dequantization scale `max_abs / 127` (0 for an all-zero or
+/// non-finite head, in which case `dst` is filled with zeros).
+#[inline]
+pub(crate) fn quantize_head_i8(src: &[f32], dst: &mut [i8]) -> f32 {
+    debug_assert_eq!(src.len(), dst.len());
+    let mut amax = 0f32;
+    for &x in src {
+        let a = x.abs();
+        if a > amax {
+            amax = a;
+        }
+    }
+    let scale = amax / 127.0;
+    if !scale.is_finite() || scale == 0.0 {
+        dst.fill(0);
+        return 0.0;
+    }
+    let inv = 1.0 / scale;
+    if !inv.is_finite() {
+        dst.fill(0);
+        return 0.0;
+    }
+    for (d, &x) in dst.iter_mut().zip(src.iter()) {
+        *d = (x * inv).round().clamp(-127.0, 127.0) as i8;
+    }
+    scale
+}
+
 impl KvCache {
-    pub fn new(cfg: &ModelConfig, capacity: usize) -> Result<Self, EngineError> {
+    pub fn new(
+        cfg: &ModelConfig,
+        capacity: usize,
+        kv_type: KvCacheType,
+    ) -> Result<Self, EngineError> {
+        Self::new_with_layers(cfg, capacity, kv_type, cfg.n_layer)
+    }
+
+    /// Allocate a KV cache for only `layers` layers (hybrid CPU prefix).
+    pub fn new_with_layers(
+        cfg: &ModelConfig,
+        capacity: usize,
+        kv_type: KvCacheType,
+        layers: usize,
+    ) -> Result<Self, EngineError> {
         if capacity == 0 {
             return Err(EngineError::Inference(
                 "KV cache capacity must be positive".into(),
             ));
         }
+        if layers == 0 || layers > cfg.n_layer {
+            return Err(EngineError::Inference(format!(
+                "KV cache layer count {layers} is outside 1..={}",
+                cfg.n_layer
+            )));
+        }
         let k_dim = cfg.kv_dim();
         let v_dim = cfg.n_head_kv * cfg.value_len;
+        let n_head_kv = cfg.n_head_kv;
         let overflow = || EngineError::Inference("KV cache size overflow".to_string());
-        let k_len = cfg
-            .n_layer
-            .checked_mul(capacity)
-            .and_then(|x| x.checked_mul(k_dim))
-            .ok_or_else(overflow)?;
-        let v_len = cfg
-            .n_layer
-            .checked_mul(capacity)
-            .and_then(|x| x.checked_mul(v_dim))
-            .ok_or_else(overflow)?;
-        let bytes = k_len
-            .checked_add(v_len)
-            .and_then(|x| x.checked_mul(2))
+        let bytes = cfg
+            .kv_cache_bytes(capacity, layers, kv_type)
             .ok_or_else(overflow)?;
         if bytes > MAX_KV_BYTES {
             return Err(EngineError::Inference(format!(
@@ -60,14 +120,60 @@ impl KvCache {
                 MAX_KV_BYTES / (1024 * 1024)
             )));
         }
+        let storage = match kv_type {
+            KvCacheType::F16 => {
+                let k_len = layers
+                    .checked_mul(capacity)
+                    .and_then(|x| x.checked_mul(k_dim))
+                    .ok_or_else(overflow)?;
+                let v_len = layers
+                    .checked_mul(capacity)
+                    .and_then(|x| x.checked_mul(v_dim))
+                    .ok_or_else(overflow)?;
+                KvStorage::F16 {
+                    k: vec![f16::ZERO; k_len],
+                    v: vec![f16::ZERO; v_len],
+                }
+            }
+            KvCacheType::Int8 => {
+                let k_len = layers
+                    .checked_mul(capacity)
+                    .and_then(|x| x.checked_mul(k_dim))
+                    .ok_or_else(overflow)?;
+                let v_len = layers
+                    .checked_mul(capacity)
+                    .and_then(|x| x.checked_mul(v_dim))
+                    .ok_or_else(overflow)?;
+                let scales_len = layers
+                    .checked_mul(capacity)
+                    .and_then(|x| x.checked_mul(n_head_kv))
+                    .ok_or_else(overflow)?;
+                KvStorage::Int8 {
+                    k: vec![0i8; k_len],
+                    v: vec![0i8; v_len],
+                    k_scales: vec![0.0f32; scales_len],
+                    v_scales: vec![0.0f32; scales_len],
+                }
+            }
+        };
         Ok(Self {
             capacity,
             k_dim,
             v_dim,
-            k: vec![f16::ZERO; k_len],
-            v: vec![f16::ZERO; v_len],
+            n_head_kv,
+            key_len: cfg.key_len,
+            value_len: cfg.value_len,
+            layers,
+            storage,
             pos: 0,
         })
+    }
+
+    pub fn kv_type(&self) -> KvCacheType {
+        match self.storage {
+            KvStorage::F16 { .. } => KvCacheType::F16,
+            KvStorage::Int8 { .. } => KvCacheType::Int8,
+        }
     }
 
     pub fn reset(&mut self) {
@@ -86,8 +192,22 @@ impl KvCache {
         self.capacity
     }
 
+    /// Number of transformer layers this cache holds storage for.
+    pub fn layers(&self) -> usize {
+        self.layers
+    }
+
+    /// Actual allocated bytes (K + V payload and, for int8, both scale arrays).
     pub fn bytes(&self) -> usize {
-        (self.k.len() + self.v.len()) * 2
+        match &self.storage {
+            KvStorage::F16 { k, v } => (k.len() + v.len()) * 2,
+            KvStorage::Int8 {
+                k,
+                v,
+                k_scales,
+                v_scales,
+            } => k.len() + v.len() + (k_scales.len() + v_scales.len()) * 4,
+        }
     }
 
     fn k_layer_base(&self, layer: usize) -> usize {
@@ -96,6 +216,117 @@ impl KvCache {
 
     fn v_layer_base(&self, layer: usize) -> usize {
         layer * self.capacity * self.v_dim
+    }
+
+    fn scale_layer_base(&self, layer: usize) -> usize {
+        layer * self.capacity * self.n_head_kv
+    }
+
+    /// Store the K and V vectors of one token at `(layer, pos)`.
+    pub(crate) fn store_kv(&mut self, layer: usize, pos: usize, k: &[f32], v: &[f32]) {
+        debug_assert_eq!(k.len(), self.k_dim);
+        debug_assert_eq!(v.len(), self.v_dim);
+        let capacity = self.capacity;
+        let k_dim = self.k_dim;
+        let v_dim = self.v_dim;
+        let k_base = layer * capacity * k_dim + pos * k_dim;
+        let v_base = layer * capacity * v_dim + pos * v_dim;
+        match &mut self.storage {
+            KvStorage::F16 {
+                k: k_cache,
+                v: v_cache,
+            } => {
+                for i in 0..k_dim {
+                    k_cache[k_base + i] = f16::from_f32(k[i]);
+                }
+                for i in 0..v_dim {
+                    v_cache[v_base + i] = f16::from_f32(v[i]);
+                }
+            }
+            KvStorage::Int8 {
+                k: k_cache,
+                v: v_cache,
+                k_scales,
+                v_scales,
+            } => {
+                let kd = self.key_len;
+                let vd = self.value_len;
+                let nh = self.n_head_kv;
+                let scale_base = layer * capacity * nh + pos * nh;
+                for h in 0..nh {
+                    let ks = quantize_head_i8(
+                        &k[h * kd..(h + 1) * kd],
+                        &mut k_cache[k_base + h * kd..k_base + (h + 1) * kd],
+                    );
+                    k_scales[scale_base + h] = ks;
+                    let vs = quantize_head_i8(
+                        &v[h * vd..(h + 1) * vd],
+                        &mut v_cache[v_base + h * vd..v_base + (h + 1) * vd],
+                    );
+                    v_scales[scale_base + h] = vs;
+                }
+            }
+        }
+    }
+
+    /// Run attention for one layer, reading the cache in its configured format.
+    ///
+    /// `k_buf` / `v_buf` are f32 gather scratch buffers (at least
+    /// `(pos + 1) * key_len` and `(pos + 1) * value_len` floats) reused across
+    /// the query heads of each GQA group.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attention(
+        &self,
+        layer: usize,
+        q: &[f32],
+        cfg: &ModelConfig,
+        pos: usize,
+        scores: &mut [f32],
+        out: &mut [f32],
+        k_buf: &mut [f32],
+        v_buf: &mut [f32],
+    ) {
+        let k_start = self.k_layer_base(layer);
+        let k_end = k_start + self.capacity * self.k_dim;
+        let v_start = self.v_layer_base(layer);
+        let v_end = v_start + self.capacity * self.v_dim;
+        match &self.storage {
+            KvStorage::F16 { k, v } => {
+                attention_f16(
+                    q,
+                    &k[k_start..k_end],
+                    &v[v_start..v_end],
+                    cfg,
+                    pos,
+                    scores,
+                    out,
+                    k_buf,
+                    v_buf,
+                );
+            }
+            KvStorage::Int8 {
+                k,
+                v,
+                k_scales,
+                v_scales,
+            } => {
+                let s_start = self.scale_layer_base(layer);
+                let s_end = s_start + self.capacity * self.n_head_kv;
+                attention_int8(
+                    q,
+                    &k[k_start..k_end],
+                    &v[v_start..v_end],
+                    &k_scales[s_start..s_end],
+                    &v_scales[s_start..s_end],
+                    cfg,
+                    pos,
+                    scores,
+                    out,
+                    k_buf,
+                    v_buf,
+                );
+            }
+        }
     }
 }
 
@@ -126,6 +357,8 @@ struct Scratch {
     router: Vec<f32>,
     logits: Vec<f32>,
     scores: Vec<f32>,
+    attn_k_f32: Vec<f32>,
+    attn_v_f32: Vec<f32>,
 }
 
 /// Activations for one chunk of up to [`CPU_BATCH_MAX`] prompt tokens.
@@ -143,6 +376,8 @@ struct BatchScratch {
     ffn_act: Vec<f32>,
     ffn_out: Vec<f32>,
     scores: Vec<f32>,
+    attn_k_f32: Vec<f32>,
+    attn_v_f32: Vec<f32>,
 }
 
 impl BatchScratch {
@@ -163,6 +398,8 @@ impl BatchScratch {
             ffn_act: vec![0.0; b * cfg.n_ff],
             ffn_out: vec![0.0; b * cfg.n_embd],
             scores: vec![0.0; capacity],
+            attn_k_f32: vec![0.0; capacity * cfg.key_len],
+            attn_v_f32: vec![0.0; capacity * cfg.value_len],
         }
     }
 }
@@ -182,18 +419,7 @@ fn has_avx2_fma() -> bool {
 /// Whether `dot_row` dispatches to the fused SIMD dequant+dot kernels.
 #[inline]
 fn dot_row_uses_simd(ty: GgmlType) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        matches!(
-            ty,
-            GgmlType::Q4_0 | GgmlType::Q5_0 | GgmlType::Q8_0 | GgmlType::Q4_K | GgmlType::Q6_K
-        )
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = ty;
-        false
-    }
+    dot_simd_supported(ty)
 }
 
 impl Scratch {
@@ -219,6 +445,8 @@ impl Scratch {
             router: vec![0.0; cfg.n_expert.max(1)],
             logits: vec![0.0; cfg.n_vocab],
             scores: vec![0.0; capacity],
+            attn_k_f32: vec![0.0; capacity * cfg.key_len],
+            attn_v_f32: vec![0.0; capacity * cfg.value_len],
         }
     }
 }
@@ -242,10 +470,24 @@ impl Runner {
         gguf: Arc<GgufFile>,
         cfg: ModelConfig,
         capacity: usize,
+        kv_type: KvCacheType,
+    ) -> Result<Self, EngineError> {
+        let kv_layers = cfg.n_layer;
+        Self::new_with_kv_layers(gguf, cfg, capacity, kv_type, kv_layers)
+    }
+
+    /// Build a CPU runner whose KV cache only reserves `kv_layers` layers
+    /// (used for the CPU prefix of a hybrid CPU/GPU backend).
+    pub(crate) fn new_with_kv_layers(
+        gguf: Arc<GgufFile>,
+        cfg: ModelConfig,
+        capacity: usize,
+        kv_type: KvCacheType,
+        kv_layers: usize,
     ) -> Result<Self, EngineError> {
         validate_model(&gguf, &cfg)?;
         let (rope_freqs, rope_attn_factor) = build_rope_freqs(&cfg);
-        let kv = KvCache::new(&cfg, capacity)?;
+        let kv = KvCache::new_with_layers(&cfg, capacity, kv_type, kv_layers)?;
 
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for l in 0..cfg.n_layer {
@@ -327,6 +569,10 @@ impl Runner {
 
     pub fn kv_bytes(&self) -> usize {
         self.kv.bytes()
+    }
+
+    pub fn kv_type(&self) -> KvCacheType {
+        self.kv.kv_type()
     }
 
     /// Run one token through the network at absolute position `pos`.
@@ -760,6 +1006,7 @@ pub(crate) fn build_rope_freqs(cfg: &ModelConfig) -> (Vec<f32>, f32) {
     (freqs, attn_factor)
 }
 
+#[derive(Clone, Copy)]
 struct MatView<'a> {
     bytes: &'a [u8],
     rows: usize,
@@ -767,6 +1014,22 @@ struct MatView<'a> {
     ty: GgmlType,
     row_bytes: usize,
 }
+
+struct SendPtr(*mut f32);
+// SAFETY: callers guarantee each parallel task writes a unique, live index.
+unsafe impl Send for SendPtr {}
+unsafe impl Sync for SendPtr {}
+impl SendPtr {
+    #[inline]
+    unsafe fn write(&self, idx: usize, value: f32) {
+        *self.0.add(idx) = value;
+    }
+}
+
+/// Minimum weight bytes in a projection before row-parallel execution on the
+/// low-latency decode pool. Below this, waking workers costs more than the
+/// serial row loop (tiny K/V projections, small models' short matrices).
+const PARALLEL_MIN_BYTES: usize = 128 * 1024;
 
 fn mat_view<'a>(gguf: &'a GgufFile, name: &str) -> Result<MatView<'a>, EngineError> {
     let (info, bytes, rows, cols) = gguf.matrix(name)?;
@@ -810,23 +1073,118 @@ fn matvec_view(
     let ty = view.ty;
     let rb = view.row_bytes;
     let bytes = view.bytes;
-    let compute = |o: usize, dst: &mut f32| -> Result<(), EngineError> {
-        let start = (row_start + o) * rb;
-        let row = &bytes[start..start + rb];
-        *dst = dot_row(ty, row, x)?;
-        Ok(())
-    };
-    // Small matrices are faster serially: waking the Rayon pool costs about a
-    // millisecond, while a layer matrix of a 100M-parameter model is ~0.5 ms
-    // of work. Only large projections (e.g. the vocab head) pay for threads.
-    let work_bytes = out.len().saturating_mul(view.row_bytes);
-    if work_bytes >= 4 * 1024 * 1024 {
-        out.par_iter_mut()
-            .enumerate()
-            .try_for_each(|(o, dst)| compute(o, dst))?;
+    let work_bytes = out.len().saturating_mul(rb);
+    if work_bytes >= PARALLEL_MIN_BYTES && out.len() > 1 {
+        let out_ptr = SendPtr(out.as_mut_ptr());
+        let err_slot: std::sync::Mutex<Option<EngineError>> = std::sync::Mutex::new(None);
+        crate::par::parallel_for(out.len(), |o| {
+            let start = (row_start + o) * rb;
+            let row = &bytes[start..start + rb];
+            match dot_row(ty, row, x) {
+                // SAFETY: `o` is unique within this parallel job and `out` is
+                // valid for the duration of the call.
+                Ok(v) => unsafe {
+                    out_ptr.write(o, v);
+                },
+                Err(e) => {
+                    let mut slot = err_slot.lock().unwrap_or_else(|p| p.into_inner());
+                    if slot.is_none() {
+                        *slot = Some(EngineError::from(e));
+                    }
+                }
+            }
+        });
+        if let Some(e) = err_slot.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(e);
+        }
     } else {
         for (o, dst) in out.iter_mut().enumerate() {
-            compute(o, dst)?;
+            let start = (row_start + o) * rb;
+            let row = &bytes[start..start + rb];
+            *dst = dot_row(ty, row, x)?;
+        }
+    }
+    Ok(())
+}
+
+/// Compute several independent matvecs sharing the same input vector in one
+/// parallel region (`(name, out)` matrices must all have `x.len()` columns and
+/// `out.len()` rows).
+fn matvec_many(
+    gguf: &GgufFile,
+    outputs: &mut [(&str, &mut [f32])],
+    x: &[f32],
+) -> Result<(), EngineError> {
+    if outputs.is_empty() {
+        return Ok(());
+    }
+    let mut views: Vec<MatView<'_>> = Vec::with_capacity(outputs.len());
+    for (name, out) in outputs.iter() {
+        let view = mat_view(gguf, name)?;
+        if x.len() != view.cols {
+            return Err(EngineError::Inference(format!(
+                "matvec '{name}': input length {} does not match columns {}",
+                x.len(),
+                view.cols
+            )));
+        }
+        if out.len() != view.rows {
+            return Err(EngineError::Inference(format!(
+                "matvec '{name}': output length {} does not match rows {}",
+                out.len(),
+                view.rows
+            )));
+        }
+        views.push(view);
+    }
+    let work_bytes: usize = views
+        .iter()
+        .map(|v| v.rows.saturating_mul(v.row_bytes))
+        .sum();
+    let total_rows: usize = views.iter().map(|v| v.rows).sum();
+
+    if work_bytes >= PARALLEL_MIN_BYTES && total_rows > 1 {
+        let mut ptrs = Vec::with_capacity(views.len());
+        let mut offsets = Vec::with_capacity(views.len());
+        let mut total = 0usize;
+        for (i, (_, out)) in outputs.iter_mut().enumerate() {
+            ptrs.push(SendPtr(out.as_mut_ptr()));
+            offsets.push(total);
+            total += views[i].rows;
+        }
+        let err_slot: std::sync::Mutex<Option<EngineError>> = std::sync::Mutex::new(None);
+        crate::par::parallel_for(total, |row| {
+            let mut b = 0usize;
+            while b + 1 < offsets.len() && row >= offsets[b + 1] {
+                b += 1;
+            }
+            let local = row - offsets[b];
+            let view = &views[b];
+            let start = local * view.row_bytes;
+            let r = &view.bytes[start..start + view.row_bytes];
+            match dot_row(view.ty, r, x) {
+                // SAFETY: each global row maps to a unique output slot.
+                Ok(v) => unsafe {
+                    ptrs[b].write(local, v);
+                },
+                Err(e) => {
+                    let mut slot = err_slot.lock().unwrap_or_else(|p| p.into_inner());
+                    if slot.is_none() {
+                        *slot = Some(EngineError::from(e));
+                    }
+                }
+            }
+        });
+        if let Some(e) = err_slot.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(e);
+        }
+    } else {
+        for (view, (_, out)) in views.iter().zip(outputs.iter_mut()) {
+            for (local, dst) in out.iter_mut().enumerate() {
+                let start = local * view.row_bytes;
+                let r = &view.bytes[start..start + view.row_bytes];
+                *dst = dot_row(view.ty, r, x)?;
+            }
         }
     }
     Ok(())
@@ -986,6 +1344,64 @@ fn matmul_batch_view(
         }
         Ok(())
     };
+    // Speculative verification (`prefer_reuse`): parallelize over output rows
+    // on the low-latency decode pool as soon as a projection is large enough
+    // for the pool, reusing one dequantized f32 row per worker thread across
+    // all batch tokens and writing directly into the row-major `[batch, rows]`
+    // output (no transpose scratch). This keeps verification proportional to
+    // the now much faster single-token CPU decode path.
+    if prefer_reuse {
+        thread_local! {
+            static VERIFY_DEQUANT_ROW: std::cell::RefCell<Vec<f32>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let compute_row =
+            |o: usize, out_base: &SendPtr, w_row: &mut Vec<f32>| -> Result<(), EngineError> {
+                let start = (row_start + o) * rb;
+                let row = &bytes[start..start + rb];
+                if w_row.len() < cols {
+                    w_row.resize(cols, 0.0);
+                }
+                let w = &mut w_row[..cols];
+                dequant_fast(row, w)?;
+                for b in 0..batch {
+                    let xb = &x[b * cols..(b + 1) * cols];
+                    // SAFETY: `dot` was selected with its required CPU features at
+                    // runtime (or is the scalar fallback).
+                    let v = unsafe { dot(w, xb) };
+                    // SAFETY: every output row `o` is processed exactly once, so
+                    // `b * rows + o` is unique and within `out`.
+                    unsafe { out_base.write(b * rows + o, v) };
+                }
+                Ok(())
+            };
+        let work_bytes = rows.saturating_mul(rb);
+        let out_base = SendPtr(out.as_mut_ptr());
+        if work_bytes >= PARALLEL_MIN_BYTES && rows > 1 {
+            let err_slot: std::sync::Mutex<Option<EngineError>> = std::sync::Mutex::new(None);
+            crate::par::parallel_for(rows, |o| {
+                let res = VERIFY_DEQUANT_ROW.with(|cell| {
+                    let mut w_row = cell.borrow_mut();
+                    compute_row(o, &out_base, &mut w_row)
+                });
+                if let Err(e) = res {
+                    let mut slot = err_slot.lock().unwrap_or_else(|p| p.into_inner());
+                    if slot.is_none() {
+                        *slot = Some(e);
+                    }
+                }
+            });
+            if let Some(e) = err_slot.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                return Err(e);
+            }
+        } else {
+            let mut w_row = Vec::new();
+            for o in 0..rows {
+                compute_row(o, &out_base, &mut w_row)?;
+            }
+        }
+        return Ok(());
+    }
     // For small batches, fused SIMD `dot_row` kernels are still faster for the
     // types they support (their dequantization is vectorized per token); use
     // the sequential matvec path there so short prompts do not regress.
@@ -1184,8 +1600,47 @@ fn apply_rope(
     }
 }
 
+/// Convert f16 KV cache rows to f32 using F16C when available.
+#[inline]
+fn convert_f16_to_f32(src: &[f16], dst: &mut [f32]) {
+    debug_assert_eq!(src.len(), dst.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("f16c") {
+            // SAFETY: F16C feature detected; lengths match.
+            unsafe {
+                convert_f16_to_f32_f16c(src, dst);
+            }
+            return;
+        }
+    }
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d = s.to_f32();
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "f16c")]
+unsafe fn convert_f16_to_f32_f16c(src: &[f16], dst: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = src.len();
+    let sp = src.as_ptr() as *const u8;
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let h = _mm_loadu_si128(sp.add(i * 2) as *const __m128i);
+        let f = _mm256_cvtph_ps(h);
+        _mm256_storeu_ps(dp.add(i), f);
+        i += 8;
+    }
+    while i < n {
+        *dp.add(i) = f16::from_bits(*(sp.add(i * 2) as *const u16)).to_f32();
+        i += 1;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn attention(
+fn attention_f16(
     q: &[f32],
     k_cache: &[f16],
     v_cache: &[f16],
@@ -1193,6 +1648,8 @@ fn attention(
     pos: usize,
     scores: &mut [f32],
     out: &mut [f32],
+    k_buf: &mut [f32],
+    v_buf: &mut [f32],
 ) {
     let n_head = cfg.n_head;
     let group = cfg.gqa_group();
@@ -1202,30 +1659,141 @@ fn attention(
     let v_dim = cfg.n_head_kv * vd;
     let scale = 1.0 / (kd as f32).sqrt();
     let n = pos + 1;
+    debug_assert!(k_buf.len() >= n * kd);
+    debug_assert!(v_buf.len() >= n * vd);
 
-    for h in 0..n_head {
-        let kvh = h / group;
-        let qh = &q[h * kd..(h + 1) * kd];
+    for kvh in 0..cfg.n_head_kv {
+        // Gather this KV head's prefix once in contiguous f32 arrays; all query
+        // heads in its GQA group reuse them instead of converting f16 per head.
         for t in 0..n {
             let k_off = t * k_dim + kvh * kd;
-            let mut dot = 0f32;
-            for i in 0..kd {
-                dot += qh[i] * k_cache[k_off + i].to_f32();
-            }
-            scores[t] = dot * scale;
+            convert_f16_to_f32(
+                &k_cache[k_off..k_off + kd],
+                &mut k_buf[t * kd..(t + 1) * kd],
+            );
+            let v_off = t * v_dim + kvh * vd;
+            convert_f16_to_f32(
+                &v_cache[v_off..v_off + vd],
+                &mut v_buf[t * vd..(t + 1) * vd],
+            );
         }
-        softmax_in_place(&mut scores[..n]);
+        let h0 = kvh * group;
+        let h1 = ((kvh + 1) * group).min(n_head);
+        for h in h0..h1 {
+            let qh = &q[h * kd..(h + 1) * kd];
+            for t in 0..n {
+                let kb = &k_buf[t * kd..(t + 1) * kd];
+                let mut dot = 0f32;
+                for i in 0..kd {
+                    dot += qh[i] * kb[i];
+                }
+                scores[t] = dot * scale;
+            }
+            softmax_in_place(&mut scores[..n]);
 
-        let oh = &mut out[h * vd..(h + 1) * vd];
-        oh.fill(0.0);
+            let oh = &mut out[h * vd..(h + 1) * vd];
+            oh.fill(0.0);
+            for t in 0..n {
+                let w = scores[t];
+                if w == 0.0 {
+                    continue;
+                }
+                let vb = &v_buf[t * vd..(t + 1) * vd];
+                for i in 0..vd {
+                    oh[i] += w * vb[i];
+                }
+            }
+        }
+    }
+}
+
+/// Attention over an int8 KV cache: `k_cache`/`v_cache` hold `[pos][kv_head]`
+/// signed bytes for one layer, `k_scales`/`v_scales` hold `[pos][kv_head]`
+/// dequantization scales (`max_abs / 127`).
+///
+/// Mirrors [`attention_f16`]: each KV head's prefix is gathered into
+/// `k_buf`/`v_buf` once and shared by all query heads in its GQA group. K is
+/// gathered already dequantized (`q * scale`); V is gathered as raw `q` and
+/// scaled per token inside the accumulation so the arithmetic matches the
+/// scalar path exactly.
+#[allow(clippy::too_many_arguments)]
+fn attention_int8(
+    q: &[f32],
+    k_cache: &[i8],
+    v_cache: &[i8],
+    k_scales: &[f32],
+    v_scales: &[f32],
+    cfg: &ModelConfig,
+    pos: usize,
+    scores: &mut [f32],
+    out: &mut [f32],
+    k_buf: &mut [f32],
+    v_buf: &mut [f32],
+) {
+    let n_head = cfg.n_head;
+    let group = cfg.gqa_group();
+    let kd = cfg.key_len;
+    let vd = cfg.value_len;
+    let n_head_kv = cfg.n_head_kv;
+    let k_dim = n_head_kv * kd;
+    let v_dim = n_head_kv * vd;
+    let scale = 1.0 / (kd as f32).sqrt();
+    let n = pos + 1;
+    debug_assert!(k_buf.len() >= n * kd);
+    debug_assert!(v_buf.len() >= n * vd);
+
+    for kvh in 0..n_head_kv {
+        // Gather/dequantize this KV head's prefix once; all query heads in its
+        // GQA group reuse the f32 buffers.
         for t in 0..n {
-            let w = scores[t];
-            if w == 0.0 {
-                continue;
+            let ks = k_scales[t * n_head_kv + kvh];
+            let k_off = t * k_dim + kvh * kd;
+            let kb = &mut k_buf[t * kd..(t + 1) * kd];
+            if ks != 0.0 {
+                for i in 0..kd {
+                    kb[i] = k_cache[k_off + i] as f32 * ks;
+                }
+            } else {
+                kb.fill(0.0);
             }
             let v_off = t * v_dim + kvh * vd;
+            let vb = &mut v_buf[t * vd..(t + 1) * vd];
             for i in 0..vd {
-                oh[i] += w * v_cache[v_off + i].to_f32();
+                vb[i] = v_cache[v_off + i] as f32;
+            }
+        }
+        let h0 = kvh * group;
+        let h1 = ((kvh + 1) * group).min(n_head);
+        for h in h0..h1 {
+            let qh = &q[h * kd..(h + 1) * kd];
+            for t in 0..n {
+                let mut dot = 0f32;
+                if k_scales[t * n_head_kv + kvh] != 0.0 {
+                    let kb = &k_buf[t * kd..(t + 1) * kd];
+                    for i in 0..kd {
+                        dot += qh[i] * kb[i];
+                    }
+                }
+                scores[t] = dot * scale;
+            }
+            softmax_in_place(&mut scores[..n]);
+
+            let oh = &mut out[h * vd..(h + 1) * vd];
+            oh.fill(0.0);
+            for t in 0..n {
+                let w = scores[t];
+                if w == 0.0 {
+                    continue;
+                }
+                let vs = v_scales[t * n_head_kv + kvh];
+                if vs == 0.0 {
+                    continue;
+                }
+                let vb = &v_buf[t * vd..(t + 1) * vd];
+                let ws = w * vs;
+                for i in 0..vd {
+                    oh[i] += ws * vb[i];
+                }
             }
         }
     }
@@ -1268,30 +1836,24 @@ fn forward_layers(
             cfg.rms_eps,
             &mut scratch.norm[..n_embd],
         );
-        matvec(
+        let q_name = format!("{lp}attn_q.weight");
+        let k_name = format!("{lp}attn_k.weight");
+        let v_name = format!("{lp}attn_v.weight");
+        matvec_many(
             gguf,
-            &format!("{lp}attn_q.weight"),
+            &mut [
+                (&q_name, &mut scratch.q[..cfg.q_dim()]),
+                (&k_name, &mut scratch.k[..k_len]),
+                (&v_name, &mut scratch.v[..v_len]),
+            ],
             &scratch.norm[..n_embd],
-            &mut scratch.q,
         )?;
         if let Some(b) = &layer.q_bias {
             add_in_place(&mut scratch.q, b);
         }
-        matvec(
-            gguf,
-            &format!("{lp}attn_k.weight"),
-            &scratch.norm[..n_embd],
-            &mut scratch.k[..k_len],
-        )?;
         if let Some(b) = &layer.k_bias {
             add_in_place(&mut scratch.k[..k_len], b);
         }
-        matvec(
-            gguf,
-            &format!("{lp}attn_v.weight"),
-            &scratch.norm[..n_embd],
-            &mut scratch.v[..v_len],
-        )?;
         if let Some(b) = &layer.v_bias {
             add_in_place(&mut scratch.v[..v_len], b);
         }
@@ -1326,31 +1888,17 @@ fn forward_layers(
             rope_attn_factor,
         );
 
-        {
-            let k_base = kv.k_layer_base(l) + pos * kv.k_dim;
-            let v_base = kv.v_layer_base(l) + pos * kv.v_dim;
-            for i in 0..kv.k_dim {
-                kv.k[k_base + i] = f16::from_f32(scratch.k[i]);
-            }
-            for i in 0..kv.v_dim {
-                kv.v[v_base + i] = f16::from_f32(scratch.v[i]);
-            }
-        }
-        {
-            let k_start = kv.k_layer_base(l);
-            let k_end = k_start + kv.capacity * kv.k_dim;
-            let v_start = kv.v_layer_base(l);
-            let v_end = v_start + kv.capacity * kv.v_dim;
-            attention(
-                &scratch.q,
-                &kv.k[k_start..k_end],
-                &kv.v[v_start..v_end],
-                cfg,
-                pos,
-                &mut scratch.scores,
-                &mut scratch.attn,
-            );
-        }
+        kv.store_kv(l, pos, &scratch.k[..k_len], &scratch.v[..v_len]);
+        kv.attention(
+            l,
+            &scratch.q,
+            cfg,
+            pos,
+            &mut scratch.scores,
+            &mut scratch.attn,
+            &mut scratch.attn_k_f32,
+            &mut scratch.attn_v_f32,
+        );
         matvec(
             gguf,
             &format!("{lp}attn_output.weight"),
@@ -1427,17 +1975,15 @@ fn forward_layers(
             }
         } else {
             let ff = cfg.n_ff;
-            matvec(
+            let gate_name = format!("{lp}ffn_gate.weight");
+            let up_name = format!("{lp}ffn_up.weight");
+            matvec_many(
                 gguf,
-                &format!("{lp}ffn_gate.weight"),
+                &mut [
+                    (&gate_name, &mut scratch.ffn_gate[..ff]),
+                    (&up_name, &mut scratch.ffn_up[..ff]),
+                ],
                 &scratch.norm[..n_embd],
-                &mut scratch.ffn_gate[..ff],
-            )?;
-            matvec(
-                gguf,
-                &format!("{lp}ffn_up.weight"),
-                &scratch.norm[..n_embd],
-                &mut scratch.ffn_up[..ff],
             )?;
             for i in 0..ff {
                 scratch.ffn_act[i] = silu(scratch.ffn_gate[i]) * scratch.ffn_up[i];
@@ -1618,29 +2164,24 @@ fn run_batch_chunk(
                 rope_freqs,
                 rope_attn_factor,
             );
-            let k_base = kv.k_layer_base(l) + pos * kv.k_dim;
-            let v_base = kv.v_layer_base(l) + pos * kv.v_dim;
-            for i in 0..kv.k_dim {
-                kv.k[k_base + i] = f16::from_f32(bs.k[b * k_len + i]);
-            }
-            for i in 0..kv.v_dim {
-                kv.v[v_base + i] = f16::from_f32(bs.v[b * v_len + i]);
-            }
+            kv.store_kv(
+                l,
+                pos,
+                &bs.k[b * k_len..(b + 1) * k_len],
+                &bs.v[b * v_len..(b + 1) * v_len],
+            );
         }
         for b in 0..batch {
             let pos = start_pos + b;
-            let k_start = kv.k_layer_base(l);
-            let k_end = k_start + kv.capacity * kv.k_dim;
-            let v_start = kv.v_layer_base(l);
-            let v_end = v_start + kv.capacity * kv.v_dim;
-            attention(
+            kv.attention(
+                l,
                 &bs.q[b * q_dim..(b + 1) * q_dim],
-                &kv.k[k_start..k_end],
-                &kv.v[v_start..v_end],
                 cfg,
                 pos,
                 &mut bs.scores,
                 &mut bs.attn[b * o_dim..(b + 1) * o_dim],
+                &mut bs.attn_k_f32,
+                &mut bs.attn_v_f32,
             );
         }
         matmul_batch_ex(
@@ -1882,5 +2423,261 @@ mod tests {
         assert!(matmul_batch_view(&view, 2, &x_ok, 2, &mut out_too_many, false).is_err());
         // Valid boundary: last two rows.
         matmul_batch_view(&view, 2, &x_ok, 2, &mut out_ok, false).unwrap();
+    }
+
+    fn kv_test_cfg(
+        n_head: usize,
+        n_head_kv: usize,
+        key_len: usize,
+        value_len: usize,
+        n_layer: usize,
+    ) -> ModelConfig {
+        ModelConfig {
+            arch: "llama".into(),
+            name: "synthetic".into(),
+            n_vocab: 64,
+            n_embd: n_head * key_len,
+            n_layer,
+            n_ff: 32,
+            n_head,
+            n_head_kv,
+            key_len,
+            value_len,
+            rms_eps: 1e-5,
+            context_length: 64,
+            rope_freq_base: 10000.0,
+            rope_dim: 2,
+            rope_scaling: RopeScaling::None,
+            n_expert: 0,
+            n_expert_used: 0,
+            n_ff_expert: 0,
+            logit_scale: None,
+            final_logit_softcap: None,
+            file_type: None,
+        }
+    }
+
+    #[test]
+    fn int8_head_quantize_roundtrip_bounded_error() {
+        let src: Vec<f32> = (0..64).map(|i| (i as f32 * 0.37).sin() * 3.5).collect();
+        let mut dst = vec![0i8; src.len()];
+        let scale = quantize_head_i8(&src, &mut dst);
+        let amax = src.iter().fold(0f32, |m, &x| m.max(x.abs()));
+        assert!((scale - amax / 127.0).abs() <= 1e-6 * amax.max(1.0));
+        for (&x, &q) in src.iter().zip(dst.iter()) {
+            assert!(q >= -127);
+            let deq = q as f32 * scale;
+            assert!(
+                (x - deq).abs() <= scale * 0.5 + 1e-5,
+                "x={x} q={q} deq={deq} scale={scale}"
+            );
+        }
+        assert!(dst.iter().any(|&q| q.abs() > 100));
+
+        // All-zero head -> zero scale, all-zero quants, no NaN.
+        let zeros = vec![0.0f32; 16];
+        let mut zdst = vec![9i8; 16];
+        assert_eq!(quantize_head_i8(&zeros, &mut zdst), 0.0);
+        assert!(zdst.iter().all(|&q| q == 0));
+
+        // Non-finite heads are zeroed rather than producing NaN scales.
+        let bad = vec![f32::INFINITY; 8];
+        let mut bdst = vec![7i8; 8];
+        assert_eq!(quantize_head_i8(&bad, &mut bdst), 0.0);
+        assert!(bdst.iter().all(|&q| q == 0));
+        let nan = vec![f32::NAN; 8];
+        let mut ndst = vec![7i8; 8];
+        assert_eq!(quantize_head_i8(&nan, &mut ndst), 0.0);
+        assert!(ndst.iter().all(|&q| q == 0));
+
+        // Symmetric extreme values.
+        let mut edst = vec![0i8; 3];
+        let es = quantize_head_i8(&[-2.0, 0.0, 2.0], &mut edst);
+        assert_eq!(es, 2.0 / 127.0);
+        assert_eq!(edst, vec![-127, 0, 127]);
+    }
+
+    #[test]
+    fn kv_cache_int8_layout_bytes_and_roundtrip() {
+        let cfg = kv_test_cfg(4, 2, 8, 8, 2);
+        let capacity = 5;
+        let f16 = KvCache::new(&cfg, capacity, KvCacheType::F16).unwrap();
+        let i8c = KvCache::new(&cfg, capacity, KvCacheType::Int8).unwrap();
+        assert_eq!(f16.kv_type(), KvCacheType::F16);
+        assert_eq!(i8c.kv_type(), KvCacheType::Int8);
+        let expected_f16 = cfg.kv_cache_bytes(capacity, 2, KvCacheType::F16).unwrap();
+        let expected_i8 = cfg.kv_cache_bytes(capacity, 2, KvCacheType::Int8).unwrap();
+        assert_eq!(f16.bytes(), expected_f16);
+        assert_eq!(i8c.bytes(), expected_i8);
+        // 2 layers * 5 positions * (16 K + 16 V) values * 2 bytes.
+        assert_eq!(expected_f16, 2 * 5 * 32 * 2);
+        // int8: 1 byte/value + 2 kv heads * (K,V) * 4-byte scale per position.
+        assert_eq!(expected_i8, 2 * 5 * (32 + 2 * 2 * 4));
+        assert!(expected_i8 < expected_f16);
+        assert_eq!(expected_i8 * 4, expected_f16 * 3);
+
+        let mut cache = KvCache::new(&cfg, capacity, KvCacheType::Int8).unwrap();
+        let k: Vec<f32> = (0..16).map(|i| (i as f32 - 8.0) * 0.25).collect();
+        let v: Vec<f32> = (0..16).map(|i| ((i * 3) as f32 - 20.0) * 0.125).collect();
+        cache.store_kv(1, 2, &k, &v);
+        cache.store_kv(0, 0, &vec![1.0; 16], &vec![-1.0; 16]);
+        match &cache.storage {
+            KvStorage::Int8 {
+                k: kc,
+                v: vc,
+                k_scales,
+                v_scales,
+            } => {
+                // Layer 0, pos 0 was written; layer 1, pos 2 is isolated.
+                let k_base = 1 * 5 * 16 + 2 * 16;
+                let v_base = 1 * 5 * 16 + 2 * 16;
+                let s_base = 1 * 5 * 2 + 2 * 2;
+                for h in 0..2 {
+                    let k_amax = k[h * 8..(h + 1) * 8]
+                        .iter()
+                        .fold(0f32, |m, &x| m.max(x.abs()));
+                    assert!((k_scales[s_base + h] - k_amax / 127.0).abs() <= 1e-6);
+                    let v_amax = v[h * 8..(h + 1) * 8]
+                        .iter()
+                        .fold(0f32, |m, &x| m.max(x.abs()));
+                    assert!((v_scales[s_base + h] - v_amax / 127.0).abs() <= 1e-6);
+                    for i in 0..8 {
+                        let kq = kc[k_base + h * 8 + i];
+                        let vq = vc[v_base + h * 8 + i];
+                        let k_diff = (k[h * 8 + i] - kq as f32 * k_scales[s_base + h]).abs();
+                        let v_diff = (v[h * 8 + i] - vq as f32 * v_scales[s_base + h]).abs();
+                        assert!(k_diff <= k_scales[s_base + h] * 0.5 + 1e-5);
+                        assert!(v_diff <= v_scales[s_base + h] * 0.5 + 1e-5);
+                    }
+                }
+                // Layer 0, pos 0 scales are 1/127 and -1/127.
+                assert!((k_scales[0] - 1.0 / 127.0).abs() <= 1e-7);
+                assert!((v_scales[0] - 1.0 / 127.0).abs() <= 1e-7);
+                // Layer 0, pos 0: K = +1.0 -> +127, V = -1.0 -> -127.
+                assert_eq!(kc[0], 127);
+                assert_eq!(vc[0], -127);
+            }
+            _ => panic!("expected int8 storage"),
+        }
+
+        // Full layer for hybrid / restricted layer count.
+        let partial = KvCache::new_with_layers(&cfg, capacity, KvCacheType::Int8, 1).unwrap();
+        assert_eq!(partial.layers(), 1);
+        assert_eq!(
+            partial.bytes(),
+            cfg.kv_cache_bytes(capacity, 1, KvCacheType::Int8).unwrap()
+        );
+        assert!(KvCache::new_with_layers(&cfg, capacity, KvCacheType::F16, 0).is_err());
+        assert!(KvCache::new_with_layers(&cfg, capacity, KvCacheType::F16, 3).is_err());
+    }
+
+    #[test]
+    fn int8_attention_matches_f16_within_tolerance() {
+        let cfg = kv_test_cfg(4, 2, 8, 8, 1);
+        let capacity = 6;
+        let mut f16 = KvCache::new(&cfg, capacity, KvCacheType::F16).unwrap();
+        let mut i8c = KvCache::new(&cfg, capacity, KvCacheType::Int8).unwrap();
+        let mut k = vec![0f32; 16];
+        let mut v = vec![0f32; 16];
+        for pos in 0..5 {
+            for (i, x) in k.iter_mut().enumerate() {
+                *x = (((pos * 13 + i * 7) % 23) as f32 - 11.0) / 5.0;
+            }
+            for (i, x) in v.iter_mut().enumerate() {
+                *x = (((pos * 5 + i * 11) % 19) as f32 - 9.0) / 4.0;
+            }
+            f16.store_kv(0, pos, &k, &v);
+            i8c.store_kv(0, pos, &k, &v);
+        }
+        let q: Vec<f32> = (0..32).map(|i| (i as f32 * 0.61).cos()).collect();
+        let mut scores_f16 = vec![0f32; capacity];
+        let mut scores_i8 = vec![0f32; capacity];
+        let mut out_f16 = vec![0f32; 32];
+        let mut out_i8 = vec![0f32; 32];
+        let mut k_buf = vec![0f32; capacity * cfg.key_len];
+        let mut v_buf = vec![0f32; capacity * cfg.value_len];
+        f16.attention(
+            0,
+            &q,
+            &cfg,
+            4,
+            &mut scores_f16,
+            &mut out_f16,
+            &mut k_buf,
+            &mut v_buf,
+        );
+        i8c.attention(
+            0,
+            &q,
+            &cfg,
+            4,
+            &mut scores_i8,
+            &mut out_i8,
+            &mut k_buf,
+            &mut v_buf,
+        );
+        assert!(out_f16.iter().all(|v| v.is_finite()));
+        assert!(out_i8.iter().all(|v| v.is_finite()));
+        let max_diff = out_f16
+            .iter()
+            .zip(&out_i8)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let peak = out_f16.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        assert!(
+            max_diff <= 0.05 * peak.max(1.0),
+            "int8 attention max diff {max_diff} (peak {peak})"
+        );
+    }
+
+    #[test]
+    fn int8_attention_zero_scale_and_unaligned_dims_are_safe() {
+        // CPU int8 has no 4-element packing requirement: key_len/value_len = 5.
+        let cfg = kv_test_cfg(2, 1, 5, 5, 1);
+        let capacity = 4;
+        let mut cache = KvCache::new(&cfg, capacity, KvCacheType::Int8).unwrap();
+        cache.store_kv(0, 0, &[0.0; 5], &[0.0; 5]);
+        // cfg.n_head = 2, key_len = 5 -> q has 10 values (two GQA heads share
+        // the single KV head).
+        let q = [0.5f32, -0.25, 0.75, 0.1, -0.3, 0.2, -0.4, 0.6, 0.0, 0.3];
+        let mut scores = vec![0f32; capacity];
+        let mut out = vec![9f32; 10];
+        let mut k_buf = vec![0f32; capacity * cfg.key_len];
+        let mut v_buf = vec![0f32; capacity * cfg.value_len];
+        cache.attention(
+            0,
+            &q,
+            &cfg,
+            0,
+            &mut scores,
+            &mut out,
+            &mut k_buf,
+            &mut v_buf,
+        );
+        assert!(out.iter().all(|v| v.is_finite() && *v == 0.0));
+
+        // Add a non-zero token: output stays finite and picks up V.
+        cache.store_kv(
+            0,
+            1,
+            &[1.0, -1.0, 0.5, 0.0, 0.0],
+            &[2.0, 0.0, -2.0, 1.0, 0.5],
+        );
+        cache.attention(
+            0,
+            &q,
+            &cfg,
+            1,
+            &mut scores,
+            &mut out,
+            &mut k_buf,
+            &mut v_buf,
+        );
+        assert!(out.iter().all(|v| v.is_finite()));
+        let out0 = &out[0..5];
+        // V for token 1 is [2, 0, -2, 1, 0.5] and token 0 contributes zero V.
+        assert!(out0[0] > 0.0 && out0[0] <= 2.01, "out0[0]={}", out0[0]);
+        assert!(out0[2] < 0.0 && out0[2] >= -2.01, "out0[2]={}", out0[2]);
+        assert!((out0[0] + out0[2]).abs() < 1e-4, "out0={out0:?}");
     }
 }

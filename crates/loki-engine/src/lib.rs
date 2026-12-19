@@ -6,16 +6,24 @@ pub mod forward;
 pub mod generate;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+mod par;
+pub mod planner;
 pub mod sampler;
 pub mod speculative;
 pub mod weights;
 
 pub use chat::{render_chat_template, ChatMessage, ChatOptions, ThinkChannel, ThinkParser};
-pub use config::{Device, GpuWeightFormat, ModelConfig, RopeScaling, SUPPORTED_ARCHITECTURES};
+pub use config::{
+    kv_cache_bytes, Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig, RopeScaling,
+    SUPPORTED_ARCHITECTURES,
+};
 pub use forward::{KvCache, Runner};
 pub use generate::{
     Engine, EngineOptions, FinishReason, GenerateRequest, GenerationOutput, GenerationStats,
     ModelInfo, SlotStatus, StreamEvent,
+};
+pub use planner::{
+    plan_gpu_layers, GpuPlan, GpuPlanInput, DEFAULT_VRAM_BUDGET_MIB, VRAM_HEADROOM_PERCENT,
 };
 pub use sampler::{greedy_token, is_deterministic_greedy, sample_token, Rng, SamplingParams};
 pub use speculative::{
