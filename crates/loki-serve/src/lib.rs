@@ -92,9 +92,7 @@ pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
         GpuLayers::Fixed(n) => format!(", gpu layers {n}"),
         GpuLayers::Auto => format!(
             ", gpu layers auto (budget {} MiB)",
-            config
-                .vram_budget_mib
-                .unwrap_or(DEFAULT_VRAM_BUDGET_MIB)
+            config.vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB)
         ),
         GpuLayers::All => String::new(),
     };

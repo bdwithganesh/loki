@@ -345,7 +345,7 @@ fn estimate_aux_bytes(gguf: &GgufFile, cfg: &ModelConfig) -> u64 {
     }
     floats = floats.saturating_add(e); // output_norm
     floats = floats.saturating_add((cfg.rope_dim / 2) as u64); // rope freqs
-    // aux buffer, dummy weight, and small uniform/bind-group overhead.
+                                                               // aux buffer, dummy weight, and small uniform/bind-group overhead.
     align_up(floats.saturating_mul(4), BUFFER_ALIGNMENT).saturating_add(BUFFER_ALIGNMENT)
 }
 
@@ -402,9 +402,9 @@ fn build_input(
         0
     };
 
-    let kv_one_layer = cfg
-        .kv_cache_bytes(capacity, 1, kv_type)
-        .ok_or_else(|| EngineError::Inference("KV cache size overflow".into()))? as u64;
+    let kv_one_layer =
+        cfg.kv_cache_bytes(capacity, 1, kv_type)
+            .ok_or_else(|| EngineError::Inference("KV cache size overflow".into()))? as u64;
 
     let scores_floats = n_head
         .checked_mul(capacity as u64)
@@ -536,7 +536,10 @@ mod tests {
 
         // Small q8_0 tensor rounds up to the 256-byte buffer alignment.
         let small = fake_tensor("s", vec![64, 1]);
-        assert_eq!(tensor_gpu_bytes(&small, GpuWeightFormat::Q8_0).unwrap(), 256);
+        assert_eq!(
+            tensor_gpu_bytes(&small, GpuWeightFormat::Q8_0).unwrap(),
+            256
+        );
 
         let odd = fake_tensor("odd", vec![3, 4]);
         let err = tensor_gpu_bytes(&odd, GpuWeightFormat::F16).unwrap_err();

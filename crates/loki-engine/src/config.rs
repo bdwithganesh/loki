@@ -187,7 +187,9 @@ impl std::str::FromStr for GpuLayers {
             "auto" => Ok(GpuLayers::Auto),
             "all" => Ok(GpuLayers::All),
             other => other.parse::<usize>().map(GpuLayers::Fixed).map_err(|_| {
-                format!("invalid GPU layer count '{other}' (expected a non-negative integer or 'auto')")
+                format!(
+                    "invalid GPU layer count '{other}' (expected a non-negative integer or 'auto')"
+                )
             }),
         }
     }
@@ -697,7 +699,10 @@ mod tests {
             serde_json::to_string(&KvCacheType::Int8).unwrap(),
             "\"int8\""
         );
-        assert_eq!(serde_json::from_str::<KvCacheType>("\"f16\"").unwrap(), KvCacheType::F16);
+        assert_eq!(
+            serde_json::from_str::<KvCacheType>("\"f16\"").unwrap(),
+            KvCacheType::F16
+        );
     }
 
     #[test]
@@ -746,8 +751,14 @@ mod tests {
         let cfg = synthetic_cfg();
         // 2 kv heads * (64 + 64) = 256 values/token/layer.
         // f16: 512 bytes; int8: 256 data + 2 heads * 2 (K,V) * 4 bytes = 272 bytes.
-        assert_eq!(cfg.kv_cache_bytes(100, 4, KvCacheType::F16), Some(512 * 100 * 4));
-        assert_eq!(cfg.kv_cache_bytes(100, 4, KvCacheType::Int8), Some(272 * 100 * 4));
+        assert_eq!(
+            cfg.kv_cache_bytes(100, 4, KvCacheType::F16),
+            Some(512 * 100 * 4)
+        );
+        assert_eq!(
+            cfg.kv_cache_bytes(100, 4, KvCacheType::Int8),
+            Some(272 * 100 * 4)
+        );
         assert_eq!(
             kv_cache_bytes(&cfg, 100, 4, KvCacheType::Int8),
             cfg.kv_cache_bytes(100, 4, KvCacheType::Int8)

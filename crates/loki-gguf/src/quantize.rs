@@ -162,8 +162,14 @@ fn same_file(input: &Path, output: &Path) -> Result<bool, io::Error> {
     Ok(false)
 }
 
+/// Small tensors avoid Rayon dispatch and per-row scratch allocation.
+const SERIAL_QUANTIZE_MAX_VALUES: usize = 64 * 1024; // 256 KiB of f32 row scratch
+const SERIAL_QUANTIZE_MAX_SOURCE_BYTES: usize = 128 * 1024;
+
 /// Dequantize + re-encode one tensor, using row-wise parallel processing when
-/// both source and target row layouts are block-aligned.
+/// both source and target row layouts are block-aligned. Small tensors (and
+/// tensors with fewer than 4 rows) use a serial loop with one reused row
+/// buffer.
 fn quantize_tensor_data(
     info: &TensorInfo,
     src: &[u8],
@@ -182,27 +188,44 @@ fn quantize_tensor_data(
     let tgt_ts = target.type_size();
 
     if rows > 0 && row_len > 0 && row_len % src_bs == 0 && row_len % tgt_bs == 0 {
-        let src_row_bytes = row_len / src_bs * src_ts;
-        let dst_row_bytes = row_len / tgt_bs * tgt_ts;
-        if let (Some(expected_src), Some(expected_dst)) = (
-            rows.checked_mul(src_row_bytes),
-            rows.checked_mul(dst_row_bytes),
-        ) {
-            if expected_src == src.len() {
-                let mut out = vec![0u8; expected_dst];
-                out.par_chunks_mut(dst_row_bytes).enumerate().try_for_each(
-                    |(row, dst_chunk)| -> Result<(), QuantError> {
-                        let start = row * src_row_bytes;
-                        let src_chunk = &src[start..start + src_row_bytes];
+        let src_row_bytes = (row_len / src_bs).checked_mul(src_ts);
+        let dst_row_bytes = (row_len / tgt_bs).checked_mul(tgt_ts);
+        if let (Some(src_row_bytes), Some(dst_row_bytes)) = (src_row_bytes, dst_row_bytes) {
+            if let (Some(expected_src), Some(expected_dst)) = (
+                rows.checked_mul(src_row_bytes),
+                rows.checked_mul(dst_row_bytes),
+            ) {
+                if expected_src == src.len() {
+                    let mut out = vec![0u8; expected_dst];
+                    let small = rows < 4
+                        || numel <= SERIAL_QUANTIZE_MAX_VALUES
+                        || src.len() <= SERIAL_QUANTIZE_MAX_SOURCE_BYTES;
+                    if small {
                         let mut values = vec![0f32; row_len];
-                        dequantize_row(info.ty, src_chunk, &mut values)?;
-                        let encoded = encode_f32(&values, target)?;
-                        debug_assert_eq!(encoded.len(), dst_chunk.len());
-                        dst_chunk.copy_from_slice(&encoded);
-                        Ok(())
-                    },
-                )?;
-                return Ok(out);
+                        for (row, dst_chunk) in out.chunks_exact_mut(dst_row_bytes).enumerate() {
+                            let start = row * src_row_bytes;
+                            let src_chunk = &src[start..start + src_row_bytes];
+                            dequantize_row(info.ty, src_chunk, &mut values)?;
+                            let encoded = encode_f32(&values, target)?;
+                            debug_assert_eq!(encoded.len(), dst_chunk.len());
+                            dst_chunk.copy_from_slice(&encoded);
+                        }
+                    } else {
+                        out.par_chunks_mut(dst_row_bytes).enumerate().try_for_each(
+                            |(row, dst_chunk)| -> Result<(), QuantError> {
+                                let start = row * src_row_bytes;
+                                let src_chunk = &src[start..start + src_row_bytes];
+                                let mut values = vec![0f32; row_len];
+                                dequantize_row(info.ty, src_chunk, &mut values)?;
+                                let encoded = encode_f32(&values, target)?;
+                                debug_assert_eq!(encoded.len(), dst_chunk.len());
+                                dst_chunk.copy_from_slice(&encoded);
+                                Ok(())
+                            },
+                        )?;
+                    }
+                    return Ok(out);
+                }
             }
         }
     }
@@ -383,7 +406,7 @@ pub fn quantize_gguf(
         let expected_out = tensor_byte_len(output_type, info.numel)?;
         if out_len != expected_out {
             return Err(GgufError::TensorSize {
-                expected: expected_out as usize,
+                expected: usize::try_from(expected_out).unwrap_or(usize::MAX),
                 name: info.name.clone(),
                 actual: data.len(),
             });
@@ -905,5 +928,92 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn small_and_large_tensor_paths_match_whole_tensor_encode() {
+        // (rows, cols): rows < 4 selects the serial path; the 8 x 8704 case
+        // exceeds the 256 KiB value / 128 KiB source thresholds and exercises
+        // the Rayon row-parallel path. A small 8-row matrix also uses serial.
+        for (case, (rows, cols)) in [(0usize, (2usize, 256usize)), (1, (8, 256)), (2, (8, 8704))] {
+            let dir = TempDir::new(&format!("threshold-{case}"));
+            let input_path = dir.path().join("input.gguf");
+            let output_path = dir.path().join("output.gguf");
+            let mut vals = vec![0f32; rows * cols];
+            for r in 0..rows {
+                for c in 0..cols {
+                    let base = (r as f32 - 3.0) * 0.125;
+                    let ripple = (((c * 29 + r * 7) % 97) as f32 - 48.0) / 200.0;
+                    vals[r * cols + c] = base + ripple;
+                }
+            }
+            let target = GgmlType::Q8_0;
+            let src_bytes = encode_f32(&vals, GgmlType::F16).unwrap();
+            let mut b = GgufBuilder::new();
+            b.add_tensor(
+                "t.weight",
+                &[cols as u64, rows as u64],
+                GgmlType::F16,
+                src_bytes,
+            );
+            fs::write(&input_path, b.build().unwrap()).unwrap();
+
+            let report =
+                quantize_gguf(&input_path, &output_path, &QuantizeOptions::new(target)).unwrap();
+            assert_eq!(report.quantized, 1);
+            assert_eq!(report.copied, 0);
+            assert_eq!(report.kept_incompatible_count(), 0);
+
+            let out = GgufFile::open(&output_path).unwrap();
+            let out_bytes = out.tensor_bytes("t.weight").unwrap();
+            let mut src_f = vec![0f32; rows * cols];
+            let input = GgufFile::open(&input_path).unwrap();
+            dequantize_row(
+                GgmlType::F16,
+                input.tensor_bytes("t.weight").unwrap(),
+                &mut src_f,
+            )
+            .unwrap();
+            let expected = encode_f32(&src_f, target).unwrap();
+            assert_eq!(out_bytes, &expected[..], "case {case}");
+        }
+    }
+
+    #[test]
+    fn malformed_overflowing_gguf_is_rejected_cleanly() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&crate::GGUF_MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.push(b't');
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&(1u64 << 61).to_le_bytes());
+        bytes.extend_from_slice(&2u64.to_le_bytes());
+        bytes.extend_from_slice(&GgmlType::F32.id().to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        while bytes.len() % 32 != 0 {
+            bytes.push(0);
+        }
+
+        let dir = TempDir::new("malformed");
+        let input_path = dir.path().join("bad.gguf");
+        let output_path = dir.path().join("out.gguf");
+        fs::write(&input_path, bytes).unwrap();
+        let err = quantize_gguf(
+            &input_path,
+            &output_path,
+            &QuantizeOptions::new(GgmlType::Q8_0),
+        )
+        .unwrap_err();
+        match err {
+            GgufError::Quant(crate::quant::QuantError::SizeOverflow { ty, numel }) => {
+                assert_eq!(ty, GgmlType::F32);
+                assert_eq!(numel, 1 << 62);
+            }
+            other => panic!("expected clean size-overflow error, got {other:?}"),
+        }
+        assert!(!output_path.exists());
     }
 }

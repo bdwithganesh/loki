@@ -62,11 +62,14 @@ removed from current ggml/GGUF (`Q4_0_4_4`/`4_8`/`8_8`, `IQ4_NL_4_4`/`4_8`/`8_8`
 neither decodable nor encodable. `loki quantize <model> --to <type> [--output PATH] [--force]`
 (`loki-gguf/src/quantize.rs::quantize_gguf`) rewrites a GGUF into one live target type, preserves all
 metadata, copies 1-D tensors and matrices whose row length is not divisible by the target block size
-unchanged (reported in the summary), row-parallelizes re-encoding with Rayon, refuses
-input==output and existing output without `--force`, and streams the output GGUF v3. Single-type
-targets only (no llama.cpp multi-type recipes like `Q4_K_M` or imatrix calibration); source
+unchanged (reported in the summary), uses a serial fast path with one reused row buffer for small
+tensors and row-parallelizes larger tensors with Rayon, refuses input==output and existing output
+without `--force`, and streams the output GGUF v3. Single-type targets only (no llama.cpp multi-type
+recipes like `Q4_K_M` or imatrix calibration); source
 `general.file_type`/`general.quantization_version` metadata is left unchanged; peak RAM ≈ output
-tensor bytes; IQ/ternary encoders are brute-force and slow on large models.
+tensor bytes (encoded tensors are held in memory until streamed; tensors whose source rows are
+misaligned to the source block size fall back to whole-tensor f32 dequantize + encode, a temporary
+~4 bytes/value spike for that tensor); IQ/ternary encoders are brute-force and slow on large models.
 
 ## Feature parity table
 
@@ -77,7 +80,7 @@ tensor bytes; IQ/ternary encoders are brute-force and slow on large models.
 | `.ninfer` artifact format (v3/v4) and conversion tools | **Not ported.** GGUF v1–v3 is the native format. |
 | GGUF loading | Partially matches llama.cpp's GGUF reader: v1–v3 metadata, aligned tensor data, mmap. |
 | CUDA kernels, tensor cores, CUDA graphs, multi-GPU, NVLink | **Not ported.** CPU forward pass plus portable wgpu/WGSL compute kernels for dense architectures only (fused gate+up+SwiGLU, fused attention scores+softmax+V, fused residual+RMSNorm, packed f16/f32/Q8_0 GPU weights, packed f16 or int8 KV, 32-token batched GPU prompt prefill with 8-token weight-reuse tiles on the full-GPU path, and 32-token batched CPU prefill with row-reuse matmuls / AVX2+FMA f32 dots). No CUDA-specific or GSQ-RCO kernels, no Qwen4/DeepSeek-V4.1 executors. |
-| CPU SIMD/threading | Runtime-dispatched AVX2+FMA dot kernels (x86_64) for Q4_0, Q4_K, Q5_0, Q6_K, Q8_0; portable scalar/autovectorized fallback for all other supported types. Decode matvec parallelizes only large projections (heuristic: ≥4 MiB of weight bytes), since waking the pool costs more than a small layer matrix. Batched prefill (32-token chunks, dense models) dequantizes each weight row once into a reusable f32 buffer and dots it against all chunk tokens via a runtime AVX2+FMA f32 kernel (8-way unrolled scalar fallback), with Rayon across rows when `rows*row_bytes ≥ 4 MiB` or `rows*batch*cols*4 ≥ 32 MiB`; batches `< 8` on AVX2-fused quant types use the per-token fused SIMD kernels instead. Hybrid `--gpu-layers N` uses this for its CPU prefix; MoE CPU prefill stays sequential. |
+| CPU SIMD/threading | Runtime-dispatched AVX2+FMA dot kernels (x86_64) for Q4_0, Q4_K, Q5_0, Q6_K, Q8_0 with **4 independent accumulators** (broken FMA chains; Q5_0 high-bit expansion via a 256-entry mask LUT); portable scalar/autovectorized fallback for all other supported types. Decode matvecs are row-parallel above 128 KiB on a custom low-latency persistent worker pool (`engine/src/par.rs`; caller + up to `min(logical CPUs, 12) − 1` workers, `LOKI_THREADS` override, brief spin then 5 ms timed park); Q/K/V and dense gate/up projections run in one parallel region (`matvec_many`). Attention gathers each KV head's prefix once per layer-step via F16C f16→f32 (scalar fallback) and reuses it across the GQA query-head group; int8 KV gathers/dequantizes `i8 * scale` into the same f32 buffers per KV head and shares them across the GQA group; dot/softmax loops remain scalar. Batched prefill (32-token chunks, dense models) dequantizes each weight row once into a reusable f32 buffer and dots it against all chunk tokens via a runtime AVX2+FMA f32 kernel (8-way unrolled scalar fallback), with Rayon across rows when `rows*row_bytes ≥ 4 MiB` or `rows*batch*cols*4 ≥ 32 MiB`; batches `< 8` on AVX2-fused quant types use the per-token fused SIMD kernels instead. Hybrid `--gpu-layers N` uses this for its CPU prefix; MoE CPU prefill stays sequential. Measured ~4.0–4.8× faster decode (CPU and hybrid) with identical greedy outputs. |
 | KV cache quantization (`int8`, etc.) | **Partially ported (f16 + int8).** `--kv-type f16` (default; unchanged outputs) or `--kv-type int8` (`LOKI_KV_TYPE`): symmetric signed 8-bit K/V with `scale = max_abs/127`, `q = round(x/scale).clamp(-127,127)` and one f32 scale per (layer, position, kv_head) for K and V. CPU layout is `[layer][pos][kv_head][head_dim]` i8 + f32 scales (decode, batched prefill, hybrid prefix); GPU packs 4×i8 per u32 word (1 byte/value) plus `[layer][kv_head][pos]` f32 absmax scales with dedicated `kv_store*_i8.wgsl` / `attn_*_i8.wgsl` decode and batch-prefill kernels. int8 uses ~53% of f16 KV bytes on the test models; hybrid CPU prefix and GPU suffix share the format. GPU int8 requires `key_length`/`value_length` divisible by 4 (f16 requires even dims); otherwise loading errors and suggests f16/CPU. CPU int8 has no packing restriction. **Not ported:** fp8/fp4, KIVI/outlier-channel or residual-window quantization, per-layer mixed KV formats. |
 | Prefix/context cache, slot save/restore persistence, host cache, disk tier | **Partially ported.** Each sequence slot keeps a KV prefix cache across requests and reuses the longest matching token prefix (reported in usage/metrics/`slots`), and `/v1/cache/clear` clears it. **Not ported:** cross-slot prefix sharing, host-memory KV images, disk KV tier, save/restore persistence, eviction policies, prompt-cache keys/markers. |
 | Speculative decoding (`mtp`, `dflash`, `dflash2`, `dspine`, draft tokens, lm-head draft) | **Not ported.** |
@@ -109,7 +112,7 @@ tensor bytes; IQ/ternary encoders are brute-force and slow on large models.
 | mirostat, typical_p, tfs_z, dynatemp, xtc, DRY, dynamic temperature, `logit_bias`, `top_n_sigma` | **Not ported.** |
 | `n > 1`, `best_of` | Rejected with `400`; one completion per request. |
 | Assistant prefill (Chat Completions trailing assistant, Anthropic prefill) | Anthropic final text-only assistant message is treated as prefill; Chat Completions prefill is not special-cased. |
-| Tool-call parsing (Qwen `<tool_call>` markup, malformed recovery, code-fence handling, streaming tool deltas) | **Partially ported.** `crates/loki-serve/src/tools.rs` parses `<tool_call>` blocks containing one or more `{"name","arguments"}` JSON objects (compact/pretty JSON, nested braces, escaped quotes, multiple blocks; malformed blocks stay literal text) into OpenAI `message.tool_calls` + `finish_reason:"tool_calls"` (stream `delta.tool_calls`) and Anthropic `tool_use` blocks with `input` objects + `stop_reason:"tool_use"` (stream `content_block_start`/`input_json_delta`/`content_block_stop`). Enabled only when `tools` are present and `tool_choice != "none"`. Streaming emits text live but holds tool blocks and emits arguments in one delta at finish. **Not ported:** bare JSON without tags, Llama-3 `python_tag`/Mistral `[TOOL_CALLS]` formats, code-fence-wrapped JSON, per-token argument delta streaming. |
+| Tool-call parsing (Qwen `<tool_call>` markup, malformed recovery, code-fence handling, streaming tool deltas) | **Partially ported.** `crates/loki-serve/src/tools.rs` parses `<tool_call>` blocks containing one or more `{"name","arguments"}` JSON objects (compact/pretty JSON, nested braces, escaped quotes, multiple blocks; malformed blocks stay literal text) into OpenAI `message.tool_calls` + `finish_reason:"tool_calls"` (stream `delta.tool_calls`) and Anthropic `tool_use` blocks with `input` objects + `stop_reason:"tool_use"` (stream `content_block_start`/`input_json_delta`/`content_block_stop`). Enabled only when `tools` are present and `tool_choice != "none"`. Streaming emits text live but holds tool blocks and emits arguments in one delta at finish; streamed remaining text matches non-stream whitespace (interior whitespace around stripped blocks preserved, outer whitespace trimmed when calls are found, malformed blocks literal). Close-tag scanning is string/escape aware and incremental/linear. **Not ported:** bare JSON without tags, Llama-3 `python_tag`/Mistral `[TOOL_CALLS]` formats, code-fence-wrapped JSON, per-token argument delta streaming. |
 | Grammar/tool-constraint enforcement on `tool_choice` | **Not ported.** `tool_choice: "none"` disables tool-call parsing; otherwise `tool_choice` is passed to the template as a hint but does not constrain generation. |
 
 ### Tokenizer & chat templates
@@ -121,7 +124,7 @@ tensor bytes; IQ/ternary encoders are brute-force and slow on large models.
 | Pre-tokenizer patterns | Embedded regexes chosen by `tokenizer.ggml.pre`: GPT-2, Llama-3, Qwen2/Qwen3. Other custom pre-tokenizers fall back to GPT-2 pattern. |
 | SentencePiece (UGM) tokenization | Implemented for llama-style SPM (merge/score ranking, byte-fallback tokens, added-space prefix). |
 | Streaming decode with split UTF-8 | Implemented. |
-| Jinja chat templates | Implemented via minijinja (`raise_exception`, `strftime_now`; `tojson` via minijinja `json`). The serve layer retries failed renders when the error is a missing `.strip()`/`.lstrip()`/`.rstrip()` method by rewriting those calls to `trim` (slightly stronger than Python's newline-only strip; needed for Qwen3 tool-history templates). Other unsupported Jinja/Python methods fail with `Template` error. |
+| Jinja chat templates | Implemented via minijinja (`raise_exception`, `strftime_now`; `tojson` via minijinja `json`). The serve layer retries failed renders when the error is a missing `.strip()`/`.lstrip()`/`.rstrip()` method by rewriting supported calls (no argument or one literal `'\n'`, `"\n"`, `' '`, or `" "` argument) outside string literals and `{# ... #}` comments to `trim` (`trim` is stronger than Python's exact strip, and both ends for `lstrip`/`rstrip`; needed for Qwen3 tool-history templates). Other argument/method forms and unsupported Jinja/Python methods still fail with a `Template` error. |
 | ChatML fallback when no template | Implemented. |
 | Tool templates (`tools`, `tool_choice` variables) | `tools` is passed to the template; `tool_choice` is not interpreted by the engine (serve disables call parsing for `"none"`). Generated `<tool_call>` markup is parsed by the serve layer into OpenAI/Anthropic tool-call structures. |
 
@@ -186,8 +189,8 @@ for single-target re-encoding, not upstream's recipes/imatrix tooling).
 
 ## Verification
 
-- `cargo test --workspace`: 139 unit tests pass (GGUF 54, CLI 5, tokenizer 5, engine 35, registry 4,
-  server 36), including 16 new tests for KV cache type/GPU-dim parsing, int8 quantize/dequantize
+- `cargo test --workspace`: 154 unit tests pass (GGUF 63, CLI 5, tokenizer 5, engine 37, registry 4,
+  server 40), including 16 new tests for KV cache type/GPU-dim parsing, int8 quantize/dequantize
   bounds, zero/non-finite scale safety, CPU int8 attention parity vs f16, int8 KV byte accounting,
   GPU-layer planner synthetic budgets/boundaries/format and KV-type effects, Q8_0 GPU weight byte
   estimates, and CLI `--kv-type`/`--gpu-layers auto`/`--vram-budget-mib` parsing. Tests include
@@ -198,11 +201,14 @@ for single-target re-encoding, not upstream's recipes/imatrix tooling).
   TQ1_0, TQ2_0, PTQ1_0, MXFP4, NVFP4, Q1_0, Q2_0) plus table sanity and `dot_row` parity checks,
   round-trip encode→dequantize tests with relative-RMSE tolerances for every supported type, exact
   packing tests for K-quants / ternary / FP4 / IQ blocks and even-parity sign masks, Q5_K/Q6_K
-  regression tests, GGUF re-quantizer tests (metadata/tensor preservation, overwrite and same-path
-  protection, row-parallel order, strict incompatibility, streaming writer parity), CLI quantize
-  target parsing, tokenizer round-trips (including streaming special-token preservation),
-  chat/thinking/stop parsing, resumable local downloads, server message/block conversion, sampling
-  validation, readiness/auth middleware, prompt-cache/prefill helpers, and device parsing.
+  regression tests, malformed-GGUF checked-size overflow rejection, builder alignment
+  metadata/`with_alignment` validation, GGUF re-quantizer tests (metadata/tensor preservation,
+  overwrite and same-path protection, row-parallel order, small/large serial-parallel parity, strict
+  incompatibility, streaming writer parity), CLI quantize target parsing, tokenizer round-trips
+  (including streaming special-token preservation), chat/thinking/stop parsing, resumable local
+  downloads, server message/block conversion, sampling validation, readiness/auth middleware,
+  prompt-cache/prefill helpers, device parsing, and tool-call parser tests (streaming/non-stream
+  whitespace parity across chunkings, pathological markup, template strip compatibility).
 - **`loki quantize` verified on real models:** converting `smollm2-135m-instruct` Q4_K_M → Q8_0 took
   0.52 s (100.57 → 138.10 MiB; 196 tensors re-encoded, 76 copied unchanged [15 already Q8_0 + 61
   non-matrix], 0 kept incompatible; 272 tensors total) and greedy output matched the original model
@@ -212,9 +218,12 @@ for single-target re-encoding, not upstream's recipes/imatrix tooling).
   `token_embd.weight`, `output.weight`, q/k/v/o and gate/up; FFN-down rows of 4864 were converted);
   the mixed-type output loaded and produced coherent greedy text. CLI failure cases verified:
   existing output without `--force`, unknown target (lists valid types), input==output with
-  `--force` (file unchanged), and `--force` overwrite with hyphen/case alias (`--to Q8-0`).
+  `--force` (file unchanged), and `--force` overwrite with hyphen/case alias (`--to Q8-0`). A
+  malformed 96-byte GGUF declaring tensor dims `[2^61, 2]` as F32 (overflowing the byte-size
+  calculation) is rejected with exit code 1 and `quantization error: byte size overflow for F32
+  with 4611686018427387904 values`, leaving no output file (previously `capacity overflow` panic).
 - **GPU backend verified on NVIDIA GeForce RTX 4080 (Vulkan, release build):** (see also the INT8
-  KV and auto-planner verification above) after kernel fusion and packed f16 GPU weights —
+  KV and auto-planner verification below) after kernel fusion and packed f16 GPU weights —
   SmolLM2-135M ~198 tok/s decode (f16) / ~179 (f32); Qwen2.5-0.5B ~115–155 tok/s; Qwen3-0.6B
   ~105–116 tok/s (64-token greedy bench, ctx 512, spot/variable runs).
   Greedy 16-token raw outputs on all three models were byte-identical between CPU, full GPU
@@ -227,8 +236,9 @@ for single-target re-encoding, not upstream's recipes/imatrix tooling).
   `--gpu-layers 0` ran CPU, `--gpu-layers 99` ran full GPU; `--device auto --gpu-layers 8` selected
   the hybrid backend. A 6-slot hybrid server (`qwen2.5-0.5b`, `--gpu-layers 8 --gpu-weights f32`)
   reported the hybrid backend in `/props`, answered two completions with HTTP 200 (`" Paris. It is"`),
-  and the second call reported `cached_tokens: 4`. Measured qwen2.5-0.5b decode: CPU ~11.5 tok/s,
-  hybrid 8 layers ~18–20 tok/s, hybrid 16 layers ~31 tok/s, full GPU f32 ~119–121 tok/s.
+  and the second call reported `cached_tokens: 4`. Measured qwen2.5-0.5b decode after the CPU/hybrid
+  decode optimization: CPU ~46–56 tok/s, hybrid 8 layers ~78–87 tok/s (f16; q8_0 ~76–83), full GPU
+  f32 ~119–121 tok/s, f16 ~147–159 tok/s (see the decode-optimization bullet below).
 - **Packed Q8_0 GPU weights verified (`--gpu-weights q8_0`, RTX 4080, Vulkan, release):** weights are
   re-encoded at load time into per-row Q8_0 blocks (32 int8 quants + f32 scale = 9 bits/value,
   ~1.78x smaller than f16, ~3.56x smaller than f32) with dedicated WGSL matvec/gate+up+SwiGLU/embed
@@ -301,6 +311,18 @@ for single-target re-encoding, not upstream's recipes/imatrix tooling).
   11726.3 MiB) and answered a completion; int8 chose full 28/28 GPU layers (KV 5544 MiB int8, est.
   7381.5 MiB) and ran. `LOKI_KV_TYPE=int8 LOKI_GPU_LAYERS=auto LOKI_VRAM_BUDGET_MIB=900` gave the
   same 18-layer plan; `--vram-budget-mib 0` is rejected by the CLI parser.
+- **CPU + hybrid decode optimization verified (paired runs, release, 64 decode tokens, ctx 512,
+  temp 0):** baseline `81190dc` vs optimized binary — CPU decode: SmolLM2-135M 31.3–32.6 →
+  127.6–136.6 tok/s (~4.1×); Qwen2.5-0.5B 11.9–12.0 → 46.2–56.0 tok/s (~4.3×); Qwen3-0.6B
+  11.7–11.4 → 44.9–46.7 tok/s (~4.0×). Hybrid Qwen2.5-0.5B `--gpu-layers 8`: f16 17.6–18.1 →
+  84.1–86.6 tok/s (~4.8×); q8_0 17.4–18.3 → 77.8–80.1 tok/s (~4.4×). Short 16-token greedy outputs
+  identical to baseline on all three models and all backends; long 168-token CPU prompt output
+  identical (` The quick brown fox jumps over the lazy`), prompt tok/s 48.7–50.9 → 68.2–76.0.
+  Full-GPU f16 decode unchanged within run-to-run noise. 2-slot CPU server repeat returned HTTP 200
+  twice with `cached_tokens` 0 → 4. Also fixed GPU error paths to roll back the GPU position if
+  `read_logits` fails and to rewind both CPU and GPU positions on hybrid errors. Units/threading
+  details are in the CPU SIMD/threading row above; attention f32 KV gather buffers cost
+  ~`capacity * (key_len + value_len) * 4` bytes per active scratch.
 - CPU/GPU quantization note: `e8m0_half` returns `2^(e-128)` (so `e=127 → 0.5`, `e=128 → 1.0`),
   matching ggml's `ggml_e8m0_to_fp32_half`; NVFP4 scales use `ggml_ue4m3_to_fp32` (×0.5).
 - **Tool-call parsing verified (Qwen3-0.6B, GPU, release, 2 slots, ctx 1024):** OpenAI
@@ -313,9 +335,11 @@ for single-target re-encoding, not upstream's recipes/imatrix tooling).
   produced `message_start` → `content_block_start(tool_use)` → `input_json_delta` →
   `content_block_stop` → `message_delta(stop_reason:"tool_use")` → `message_stop`. Two-turn
   histories (assistant tool call + tool result) returned HTTP 200 final answers on both APIs; plain
-  no-tool chat and `/v1/completions` were unchanged. Serve tests: 36 pass (23 new parser/API/SSE
-  tests). A serve-side template fallback rewrites `.strip()/.lstrip()/.rstrip()` to `trim` when
-  minijinja reports the missing method (needed for Qwen3 tool-history templates).
+  no-tool chat and `/v1/completions` were unchanged. Serve tests: 40 pass (27 new
+  parser/API/SSE/template tests). A serve-side template fallback rewrites supported
+  `.strip`/`.lstrip`/`.rstrip` calls (no argument or one literal `'\n'`, `"\n"`, `' '`, or `" "`
+  argument, outside strings/comments) to `trim` when minijinja reports the missing method (needed
+  for Qwen3 tool-history templates; `trim` is stronger than Python's exact strip).
 - **Prompt cache & 6-agent concurrency verified (Qwen2.5-0.5B, GPU, 6 slots, ctx 1024):** repeated
   completion reused 4 cached prompt tokens; multi-turn chat reused 40; Anthropic reported
   `cache_read_input_tokens: 35`; `/v1/cache/clear` cleared slot caches; six concurrent agents all

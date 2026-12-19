@@ -129,6 +129,7 @@ impl HybridRunner {
         if let Err(e) = result {
             // Keep CPU and GPU KV positions in sync after a GPU failure.
             self.cpu.rewind(pos);
+            self.gpu.rewind(pos);
             return Err(e);
         }
         Ok(&self.logits)
@@ -576,29 +577,23 @@ fn load_gpu_backends(
     }
     let kv_suffix = kv_label_suffix(kv_type);
     let result = if count >= total_layers {
-        crate::gpu::create_gpu_runners(
-            gguf.as_ref(),
-            config,
-            capacity,
-            slots,
-            gpu_weights,
-            kv_type,
-        )
-        .map(|(runners, label)| {
-            let backends: Vec<RunnerBackend> = runners.into_iter().map(RunnerBackend::Gpu).collect();
-            let backend = if let Some(p) = plan {
-                format!(
-                    "gpu(auto): {} GPU layers on {label} within {} MiB budget [{}]{}",
-                    p.gpu_layers,
-                    p.budget_bytes / MIB,
-                    p.breakdown(),
-                    kv_suffix
-                )
-            } else {
-                format!("gpu: {label}{kv_suffix}")
-            };
-            (backends, backend)
-        })
+        crate::gpu::create_gpu_runners(gguf.as_ref(), config, capacity, slots, gpu_weights, kv_type)
+            .map(|(runners, label)| {
+                let backends: Vec<RunnerBackend> =
+                    runners.into_iter().map(RunnerBackend::Gpu).collect();
+                let backend = if let Some(p) = plan {
+                    format!(
+                        "gpu(auto): {} GPU layers on {label} within {} MiB budget [{}]{}",
+                        p.gpu_layers,
+                        p.budget_bytes / MIB,
+                        p.breakdown(),
+                        kv_suffix
+                    )
+                } else {
+                    format!("gpu: {label}{kv_suffix}")
+                };
+                (backends, backend)
+            })
     } else {
         crate::gpu::create_gpu_runners_partial(
             gguf.as_ref(),
