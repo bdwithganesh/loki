@@ -28,8 +28,10 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
 - **GPU inference (pure Rust, wgpu + WGSL)** for dense `llama`/`mistral`/`qwen2`/`qwen3` models:
   full transformer forward pass on the GPU (embedding, RMSNorm, projections, RoPE, KV cache,
   attention, SwiGLU, residuals, output head), with only logits copied back for sampling. Kernels are
-  fused to cut dispatches and memory traffic: gate+up+SwiGLU, scores+softmax+weighted-V attention,
-  and residual-add+RMSNorm. **Batched GPU prompt prefill (full-GPU path)** processes up to 32 prompt
+  fused to cut dispatches and memory traffic: decode fuses Q+K+V projections into one dispatch,
+  RoPE with KV store, Q/K RMSNorm (Qwen3), gate+up+SwiGLU, scores+softmax+weighted-V attention and
+  residual-add+RMSNorm — 8 decode passes per layer (9 for Qwen3), 27–30% fewer dispatches per token
+  than unfused decode and ~1.15–1.40× faster full-GPU decode. **Batched GPU prompt prefill (full-GPU path)** processes up to 32 prompt
   tokens per chunk with 8-token weight-reuse tiles in the batched matvec, gate+up+SwiGLU, embedding,
   RMSNorm, RoPE and KV kernels; attention still runs per token and only the last prompt token runs
   the vocabulary head. Dense CPU prefill is also batched in 32-token chunks (row-reuse matmuls with
@@ -325,9 +327,9 @@ Measured on Windows 11 / Ryzen 9 7950X (release build, greedy, spot measurements
 
 | Model | Arch / quant | Result |
 |---|---|---|
-| SmolLM2-135M-Instruct (bartowski Q4_K_M, 100 MiB) | `llama`, tied output, Q5_0/Q6_K/Q8_0/Q4_K | Raw completion `The capital of France is` → ` Paris. ...`; **~128–137 tok/s decode on CPU** (was ~31–38 before decode optimization) and **~198 tok/s decode on GPU f16 weights** (~179 tok/s f32), fused kernels (RTX 4080, Vulkan). The 135M instruct model's chat replies were weak/repetitive in testing; its raw completions and tokenizer round-trips are correct. |
-| Qwen2.5-0.5B-Instruct (official Q4_K_M, 469 MiB) | `qwen2`, Q/K/V biases, untied output, Q4_K/Q6_K | Raw and chat `What is the capital of France?` → `The capital of France is Paris.`; **~46–56 tok/s on CPU** (was ~12–15); **~115–155 tok/s decode on GPU** (64/128-token greedy bench, ctx 512, run-to-run variance); **hybrid `--gpu-layers 8` ~78–87 tok/s** f16 / ~76–83 tok/s q8_0 (was ~18–20). All server endpoint tests below pass on both CPU and GPU. |
-| Qwen3-0.6B (unsloth Q4_K_M, 378 MiB) | `qwen3`, QK-norm, explicit key/value length 128 | Raw completion `The capital of France is` → ` Paris. ...`; `--no-thinking` chat answers `The capital of France is **Paris**.`; thinking mode returns reasoning separately (CLI stderr, OpenAI `reasoning_content`, Anthropic `thinking` block) followed by the answer; **~45–51 tok/s on CPU** (was ~12–15), **~105–116 tok/s decode on GPU**. |
+| SmolLM2-135M-Instruct (bartowski Q4_K_M, 100 MiB) | `llama`, tied output, Q5_0/Q6_K/Q8_0/Q4_K | Raw completion `The capital of France is` → ` Paris. ...`; **~128–137 tok/s decode on CPU** (was ~31–38 before decode optimization) and **~160–175 tok/s decode on GPU f16** (median 169.1 after decode fusion; baseline 136.5), fused kernels (RTX 4080, Vulkan). The 135M instruct model's chat replies were weak/repetitive in testing; its raw completions and tokenizer round-trips are correct. |
+| Qwen2.5-0.5B-Instruct (official Q4_K_M, 469 MiB) | `qwen2`, Q/K/V biases, untied output, Q4_K/Q6_K | Raw and chat `What is the capital of France?` → `The capital of France is Paris.`; **~46–56 tok/s on CPU** (was ~12–15); **~176–190 tok/s decode on GPU f16** / ~180–193 q8_0 / ~128–135 f32 (median 180.6 / 186.2 / 129.0 after decode fusion; 64-token greedy bench, ctx 512, run-to-run variance); **hybrid `--gpu-layers 8` ~78–87 tok/s** f16 / ~76–83 tok/s q8_0 (CPU prefix dominates). All server endpoint tests below pass on both CPU and GPU. |
+| Qwen3-0.6B (unsloth Q4_K_M, 378 MiB) | `qwen3`, QK-norm, explicit key/value length 128 | Raw completion `The capital of France is` → ` Paris. ...`; `--no-thinking` chat answers `The capital of France is **Paris**.`; thinking mode returns reasoning separately (CLI stderr, OpenAI `reasoning_content`, Anthropic `thinking` block) followed by the answer; **~45–51 tok/s on CPU** (was ~12–15), **~126–136 tok/s decode on GPU f16** (median 127.7 after decode fusion; baseline 91.0). |
 
 GPU greedy outputs (16 tokens) for all three models were verified to match the CPU backend exactly,
 including after packed f16 GPU weights and kernel fusion. GPU load times in release are
@@ -492,6 +494,19 @@ runs; models converted with `loki quantize`):
   kernels for all nine converted formats (Q2_K's degraded 2-bit text included); the batch `< 8`
   per-token fallback allow-list in `engine/src/forward.rs` is synchronized via
   `quant::dot_simd_supported` (`F16` included only when F16C is detected).
+
+GPU decode dispatch fusion (paired release runs, Qwen2.5-0.5B, 64 tokens, ctx 512, shared machine
+so medians/ranges; baseline `c8ca8ed` vs fused `a805ea7`):
+- Per-layer decode passes: 11 → **8** (13 → 9 for Qwen3) by fusing Q/K/V projections, RoPE + KV store,
+  and Qwen3 Q/K RMSNorm. Dispatches per token: Qwen2.5 267→195 (−27.0%), Qwen3 367→255 (−30.5%),
+  SmolLM2 333→243 (−27.0%), hybrid `--gpu-layers 8` 90→66 (−26.7%).
+- Full-GPU decode medians: Qwen2.5 f16 143.1→**180.6 tok/s** (~1.26×), f32 112.0→**129.0** (~1.15×),
+  q8_0 146.0→**186.2** (~1.28×); SmolLM2 f16 136.5→**169.1** (~1.24×); Qwen3 f16 91.0→**127.7**
+  (~1.40×). Hybrid 8 f16 stayed ~flat (73.5→72.9; the CPU prefix dominates the GPU suffix).
+- Greedy 16-token outputs stayed identical to baseline on all 3 models × f16/f32/q8_0, hybrid 8
+  f16/q8_0, INT8 KV (Qwen2.5 and Qwen3), auto-planned hybrid, and the 169-token batched-prefill
+  prompt. Engine tests +2 (row-grid coverage up to the 65535 boundary, fused host/WGSL uniform
+  layout sizes); workspace 175 tests pass with grammar decoding included.
 
 Prompt-cache and concurrency verification (Qwen2.5-0.5B, GPU, 6 slots, ctx 1024):
 - Repeated `/v1/completions` prompt: `cached_tokens` went `0 → 4` (all but the last prompt token);

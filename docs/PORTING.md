@@ -86,7 +86,7 @@ slow on large models.
 |---|---|
 | `.ninfer` artifact format (v3/v4) and conversion tools | **Not ported.** GGUF v1–v3 is the native format. |
 | GGUF loading | Partially matches llama.cpp's GGUF reader: v1–v3 metadata, aligned tensor data, mmap. |
-| CUDA kernels, tensor cores, CUDA graphs, multi-GPU, NVLink | **Not ported.** CPU forward pass plus portable wgpu/WGSL compute kernels for dense architectures only (fused gate+up+SwiGLU, fused attention scores+softmax+V, fused residual+RMSNorm, packed f16/f32/Q8_0 GPU weights, packed f16 or int8 KV, 32-token batched GPU prompt prefill with 8-token weight-reuse tiles on the full-GPU path, and 32-token batched CPU prefill with row-reuse matmuls / AVX2+FMA f32 dots). No CUDA-specific or GSQ-RCO kernels, no Qwen4/DeepSeek-V4.1 executors. |
+| CUDA kernels, tensor cores, CUDA graphs, multi-GPU, NVLink | **Not ported.** CPU forward pass plus portable wgpu/WGSL compute kernels for dense architectures only (fused gate+up+SwiGLU, fused attention scores+softmax+V, fused residual+RMSNorm, packed f16/f32/Q8_0 GPU weights, packed f16 or int8 KV, 32-token batched GPU prompt prefill with 8-token weight-reuse tiles on the full-GPU path, 32-token batched CPU prefill with row-reuse matmuls / AVX2+FMA f32 dots, and fused decode kernels for QKV projection, RoPE+KV store and Q/K RMSNorm: 8 decode passes per layer (9 for Qwen3), 27–30% fewer dispatches per token). No CUDA-specific or GSQ-RCO kernels, no Qwen4/DeepSeek-V4.1 executors. |
 | CPU SIMD/threading | Runtime-dispatched AVX2+FMA dot kernels (x86_64) for all block-quantized types (`Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q8_0`/`Q8_1`/`Q8_K`, `Q2_K`–`Q6_K`, `IQ1_S`/`IQ1_M`, `IQ2_XXS`/`IQ2_XS`/`IQ2_S`, `IQ3_XXS`/`IQ3_S`, `IQ4_NL`/`IQ4_XS`, `MXFP4`/`NVFP4`, `Q1_0`/`Q2_0`, `TQ1_0`/`TQ2_0`, `PTQ1_0`) plus element-wise `F32`/`F16` (F16C-gated)/`BF16`/`I8`/`I16`/`I32`; only `I64`/`F64` remain scalar. Kernels use **4 independent accumulators** (broken FMA chains; Q5_0/Q5_1 high-bit expansion via a 256-entry mask LUT; nibble codebooks via `vpshufb` LUTs; IQ grids via table lookup + sign LUT; ternary trits via packed arithmetic); portable scalar/autovectorized fallback on non-x86_64 or CPUs without AVX2+FMA. Decode matvecs are row-parallel above 128 KiB on a custom low-latency persistent worker pool (`engine/src/par.rs`; caller + up to `min(logical CPUs, 12) − 1` workers, `LOKI_THREADS` override, brief spin then 5 ms timed park); Q/K/V and dense gate/up projections run in one parallel region (`matvec_many`). Attention gathers each KV head's prefix once per layer-step via F16C f16→f32 (scalar fallback) and reuses it across the GQA query-head group; int8 KV gathers/dequantizes `i8 * scale` into the same f32 buffers per KV head and shares them across the GQA group; dot/softmax loops remain scalar. Batched prefill (32-token chunks, dense models) dequantizes each weight row once into a reusable f32 buffer and dots it against all chunk tokens via a runtime AVX2+FMA f32 kernel (8-way unrolled scalar fallback), with Rayon across rows when `rows*row_bytes ≥ 4 MiB` or `rows*batch*cols*4 ≥ 32 MiB`; batches `< 8` on types reported by `quant::dot_simd_supported` (all fused-kernel types; `F16` only when F16C is available) use the per-token fused SIMD kernels instead. Hybrid `--gpu-layers N` uses this for its CPU prefix; MoE CPU prefill stays sequential. Measured ~4.0–4.8× faster decode (CPU and hybrid) with identical greedy outputs on original Q4_K_M models, plus 4.1–7.7× faster CPU decode on converted quant types (see Verification). |
 | KV cache quantization (`int8`, etc.) | **Partially ported (f16 + int8).** `--kv-type f16` (default; unchanged outputs) or `--kv-type int8` (`LOKI_KV_TYPE`): symmetric signed 8-bit K/V with `scale = max_abs/127`, `q = round(x/scale).clamp(-127,127)` and one f32 scale per (layer, position, kv_head) for K and V. CPU layout is `[layer][pos][kv_head][head_dim]` i8 + f32 scales (decode, batched prefill, hybrid prefix); GPU packs 4×i8 per u32 word (1 byte/value) plus `[layer][kv_head][pos]` f32 absmax scales with dedicated `kv_store*_i8.wgsl` / `attn_*_i8.wgsl` decode and batch-prefill kernels. int8 uses ~53% of f16 KV bytes on the test models; hybrid CPU prefix and GPU suffix share the format. GPU int8 requires `key_length`/`value_length` divisible by 4 (f16 requires even dims); otherwise loading errors and suggests f16/CPU. CPU int8 has no packing restriction. **Not ported:** fp8/fp4, KIVI/outlier-channel or residual-window quantization, per-layer mixed KV formats. |
 | Prefix/context cache, slot save/restore persistence, host cache, disk tier | **Partially ported.** Each sequence slot keeps a KV prefix cache across requests and reuses the longest matching token prefix (reported in usage/metrics/`slots`), and `/v1/cache/clear` clears it. **Not ported:** cross-slot prefix sharing, host-memory KV images, disk KV tier, save/restore persistence, eviction policies, prompt-cache keys/markers. |
@@ -254,9 +254,10 @@ tooling).
   unchanged at 468.64 MiB, and the output loaded and produced ` Paris. It is the largest city in
   Europe and the second largest in the world`.
 - **GPU backend verified on NVIDIA GeForce RTX 4080 (Vulkan, release build):** (see also the INT8
-  KV and auto-planner verification below) after kernel fusion and packed f16 GPU weights —
-  SmolLM2-135M ~198 tok/s decode (f16) / ~179 (f32); Qwen2.5-0.5B ~115–155 tok/s; Qwen3-0.6B
-  ~105–116 tok/s (64-token greedy bench, ctx 512, spot/variable runs).
+  KV, auto-planner and GPU decode-fusion verification below) after kernel fusion and packed GPU
+  weights — SmolLM2-135M ~160–175 tok/s decode (f16, median 169.1); Qwen2.5-0.5B ~176–190 f16
+  (median 180.6), ~180–193 q8_0 (186.2), ~128–135 f32 (129.0); Qwen3-0.6B ~126–136 f16 (127.7)
+  (64-token greedy bench, ctx 512, spot/variable runs).
   Greedy 16-token raw outputs on all three models were byte-identical between CPU, full GPU
   (`--gpu-weights f16` and `f32`) and hybrid backends. The full OpenAI/Anthropic/llama.cpp server
   test suite passed with `--device gpu` and with 6 slots. GPU load times were 0.8–1.7 s; weights are
@@ -269,7 +270,20 @@ tooling).
   reported the hybrid backend in `/props`, answered two completions with HTTP 200 (`" Paris. It is"`),
   and the second call reported `cached_tokens: 4`. Measured qwen2.5-0.5b decode after the CPU/hybrid
   decode optimization: CPU ~46–56 tok/s, hybrid 8 layers ~78–87 tok/s (f16; q8_0 ~76–83), full GPU
-  f32 ~119–121 tok/s, f16 ~147–159 tok/s (see the decode-optimization bullet below).
+  f32 ~128–135 tok/s (median 129.0), f16 ~176–190 tok/s (median 180.6; see the GPU decode-fusion
+  bullet below for paired measurements).
+- **GPU decode dispatch fusion verified (`a805ea7`, RTX 4080, Vulkan, release):** decode fuses Q+K+V
+  projections (`qkv_fused{_f16,_q8}.wgsl`), RoPE + KV store (`rope_kv_store{_i8}.wgsl`, both packed
+  f16 and INT8 KV) and Qwen3 Q/K RMSNorm (`qk_norm.wgsl`) into one dispatch each. Per-layer decode
+  passes 11 → 8 (13 → 9 Qwen3); dispatches/token: Qwen2.5 267→195 (−27.0%), Qwen3 367→255 (−30.5%),
+  SmolLM2 333→243 (−27.0%), hybrid `--gpu-layers 8` 90→66 (−26.7%). Paired 64-token decode medians
+  (baseline `c8ca8ed` → fused): Qwen2.5 f16 143.1→180.6 tok/s (1.26×), f32 112.0→129.0 (1.15×),
+  q8_0 146.0→186.2 (1.28×); SmolLM2 f16 136.5→169.1 (1.24×); Qwen3 f16 91.0→127.7 (1.40×); hybrid
+  8 f16 73.5→72.9 (flat; CPU prefix dominates). Greedy outputs stayed identical to baseline across
+  all 3 models × f16/f32/q8_0, hybrid 8 f16/q8_0, INT8 KV Qwen2.5+Qwen3, auto-planned hybrid and
+  the 169-token batched prefill prompt. Two engine tests added (row-grid coverage to the 65535
+  boundary, fused host/WGSL uniform layout sizes); old unfused `rope.wgsl`/`kv_store*.wgsl` decode
+  shaders remain in the shader directory unused.
 - **Packed Q8_0 GPU weights verified (`--gpu-weights q8_0`, RTX 4080, Vulkan, release):** weights are
   re-encoded at load time into per-row Q8_0 blocks (32 int8 quants + f32 scale = 9 bits/value,
   ~1.78x smaller than f16, ~3.56x smaller than f32) with dedicated WGSL matvec/gate+up+SwiGLU/embed
