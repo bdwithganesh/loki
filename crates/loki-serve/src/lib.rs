@@ -14,6 +14,7 @@ use std::path::PathBuf;
 use anyhow::Context;
 use axum::routing::{get, post};
 use axum::{middleware, Router};
+use loki_engine::{GpuLayers, KvCacheType, DEFAULT_VRAM_BUDGET_MIB};
 
 pub use state::{spawn_model_load, wait_ready, AppState, ServerConfig, SERVER_VERSION};
 
@@ -88,15 +89,25 @@ pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
         config.device,
     );
     let gpu_layers = match config.gpu_layers {
-        Some(n) => format!(", gpu layers {n}"),
-        None => String::new(),
+        GpuLayers::Fixed(n) => format!(", gpu layers {n}"),
+        GpuLayers::Auto => format!(
+            ", gpu layers auto (budget {} MiB)",
+            config.vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB)
+        ),
+        GpuLayers::All => String::new(),
+    };
+    let kv_type = if config.kv_type == KvCacheType::Int8 {
+        ", kv int8"
+    } else {
+        ""
     };
     tracing::info!(
-        "loki serve listening on http://{local_addr} (loading {}, device {}, slots {}{})",
+        "loki serve listening on http://{local_addr} (loading {}, device {}, slots {}{}{})",
         config.model_path.display(),
         config.device,
         config.max_concurrency.max(1),
-        gpu_layers
+        gpu_layers,
+        kv_type
     );
     let app = router(state);
     let server = axum::serve(listener, app)
@@ -191,7 +202,9 @@ pub fn load_engine(
             max_slots: 1,
             prompt_cache: true,
             gpu_weights: loki_engine::GpuWeightFormat::F16,
-            gpu_layers: None,
+            gpu_layers: loki_engine::GpuLayers::All,
+            kv_type: loki_engine::KvCacheType::F16,
+            vram_budget_mib: None,
         },
     )
 }
@@ -215,7 +228,9 @@ mod tests {
             max_concurrency: 1,
             device: loki_engine::Device::Auto,
             gpu_weights: loki_engine::GpuWeightFormat::F16,
-            gpu_layers: None,
+            gpu_layers: loki_engine::GpuLayers::All,
+            kv_type: loki_engine::KvCacheType::F16,
+            vram_budget_mib: None,
         })
     }
 

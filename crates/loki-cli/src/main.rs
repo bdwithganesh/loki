@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use loki::engine::{
     ChatMessage, ChatOptions, Device, Engine, EngineOptions, GenerateRequest, GenerationOutput,
-    GenerationStats, GpuWeightFormat, SamplingParams, StreamEvent,
+    GenerationStats, GpuLayers, GpuWeightFormat, KvCacheType, SamplingParams, StreamEvent,
 };
 use loki::gguf::{quantize_gguf, GgmlType, QuantizeOptions};
 use loki::registry;
@@ -42,11 +42,80 @@ struct Cli {
         default_value = "f16"
     )]
     gpu_weights: CliGpuWeights,
-    /// Offload only the last N transformer layers (plus output head) to the GPU; 0 = CPU only, omit for all layers.
-    #[arg(long = "gpu-layers", global = true, env = "LOKI_GPU_LAYERS")]
-    gpu_layers: Option<usize>,
+    /// GPU layer offload: last N transformer layers (+ output head) on the GPU; 0 = CPU only, omit for all layers, 'auto' picks the most layers fitting --vram-budget-mib.
+    #[arg(
+        long = "gpu-layers",
+        global = true,
+        env = "LOKI_GPU_LAYERS",
+        value_parser = parse_gpu_layers,
+        default_value = "all",
+        value_name = "N|auto"
+    )]
+    gpu_layers: GpuLayers,
+    /// KV cache element format: f16 (default) or int8 (roughly half the KV memory; symmetric per-head scales).
+    #[arg(
+        long = "kv-type",
+        global = true,
+        env = "LOKI_KV_TYPE",
+        value_enum,
+        default_value = "f16"
+    )]
+    kv_type: CliKvType,
+    /// VRAM budget in MiB used by `--gpu-layers auto` (default 12288; override for your GPU/VRAM budget).
+    #[arg(
+        long = "vram-budget-mib",
+        global = true,
+        env = "LOKI_VRAM_BUDGET_MIB",
+        value_parser = parse_vram_budget_mib,
+        value_name = "MIB"
+    )]
+    vram_budget_mib: Option<u64>,
     #[command(subcommand)]
     command: Commands,
+}
+
+fn parse_gpu_layers(s: &str) -> Result<GpuLayers, String> {
+    s.parse()
+}
+
+fn parse_vram_budget_mib(s: &str) -> Result<u64, String> {
+    let v: u64 = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid VRAM budget '{s}' (expected a positive integer in MiB)"))?;
+    if v == 0 {
+        return Err("VRAM budget must be positive (>= 1 MiB)".to_string());
+    }
+    v.checked_mul(1024 * 1024)
+        .ok_or_else(|| format!("VRAM budget {v} MiB is too large"))?;
+    Ok(v)
+}
+
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
+enum CliKvType {
+    #[default]
+    #[value(name = "f16")]
+    F16,
+    #[value(name = "int8", alias = "i8", alias = "q8_0")]
+    Int8,
+}
+
+impl From<CliKvType> for KvCacheType {
+    fn from(value: CliKvType) -> Self {
+        match value {
+            CliKvType::F16 => KvCacheType::F16,
+            CliKvType::Int8 => KvCacheType::Int8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RuntimeFlags {
+    device: Device,
+    gpu_weights: GpuWeightFormat,
+    gpu_layers: GpuLayers,
+    kv_type: KvCacheType,
+    vram_budget_mib: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
@@ -438,14 +507,7 @@ fn resolve_model(arg: &str, models_dir: &Path) -> Result<PathBuf> {
     )
 }
 
-fn load_model(
-    path: &Path,
-    ctx: Option<usize>,
-    device: Device,
-    gpu_weights: GpuWeightFormat,
-    gpu_layers: Option<usize>,
-    announce: bool,
-) -> Result<Engine> {
+fn load_model(path: &Path, ctx: Option<usize>, rt: RuntimeFlags, announce: bool) -> Result<Engine> {
     if announce {
         eprintln!("Loading {} ...", path.display());
     }
@@ -454,18 +516,20 @@ fn load_model(
         path,
         EngineOptions {
             context_size: ctx,
-            device,
+            device: rt.device,
             max_slots: 1,
             prompt_cache: true,
-            gpu_weights,
-            gpu_layers,
+            gpu_weights: rt.gpu_weights,
+            gpu_layers: rt.gpu_layers,
+            kv_type: rt.kv_type,
+            vram_budget_mib: rt.vram_budget_mib,
         },
     )
     .with_context(|| format!("failed to load {}", path.display()))?;
     if announce {
         let info = engine.info();
         eprintln!(
-            "Loaded {} ({}) in {:.2}s: {} params, {} layers, vocab {}, context capacity {}, backend {}",
+            "Loaded {} ({}) in {:.2}s: {} params, {} layers, vocab {}, context capacity {}, kv cache {}, backend {}",
             info.name,
             info.architecture,
             t.elapsed().as_secs_f64(),
@@ -473,6 +537,7 @@ fn load_model(
             info.n_layer,
             info.n_vocab,
             info.context_capacity,
+            registry::format_bytes(info.kv_cache_bytes as u64),
             info.backend
         );
     }
@@ -539,15 +604,9 @@ fn generate_streaming(engine: &Engine, req: &GenerateRequest) -> Result<Generati
     Ok(output)
 }
 
-fn cmd_run(
-    args: RunArgs,
-    models_dir: &Path,
-    device: Device,
-    gpu_weights: GpuWeightFormat,
-    gpu_layers: Option<usize>,
-) -> Result<()> {
+fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
-    let engine = load_model(&path, args.ctx_size, device, gpu_weights, gpu_layers, true)?;
+    let engine = load_model(&path, args.ctx_size, rt, true)?;
     let params = args.sampling.to_params()?;
 
     let template = match &args.chat_template {
@@ -602,13 +661,7 @@ fn cmd_run(
     Ok(())
 }
 
-async fn cmd_serve(
-    args: ServeArgs,
-    models_dir: &Path,
-    device: Device,
-    gpu_weights: GpuWeightFormat,
-    gpu_layers: Option<usize>,
-) -> Result<()> {
+async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
     let config = ServerConfig {
         host: args.host,
@@ -618,9 +671,11 @@ async fn cmd_serve(
         context_size: args.ctx_size,
         api_key: args.api_key,
         max_concurrency: args.max_concurrency.max(1),
-        device,
-        gpu_weights,
-        gpu_layers,
+        device: rt.device,
+        gpu_weights: rt.gpu_weights,
+        gpu_layers: rt.gpu_layers,
+        kv_type: rt.kv_type,
+        vram_budget_mib: rt.vram_budget_mib,
     };
     serve::serve(config).await
 }
@@ -739,40 +794,35 @@ fn cmd_devices(args: DevicesArgs) -> Result<()> {
     Ok(())
 }
 
-fn cmd_info(args: InfoArgs, models_dir: &Path) -> Result<()> {
+fn cmd_info(args: InfoArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
     // Load with a 1-token cache just to validate weights; report the default
     // capacity (min(context_length, 8192)) that `run`/`serve` use.
-    let engine = load_model(
-        &path,
-        Some(1),
-        Device::Cpu,
-        GpuWeightFormat::F16,
-        Some(0),
-        false,
-    )?;
+    let cpu_rt = RuntimeFlags {
+        device: Device::Cpu,
+        gpu_layers: GpuLayers::Fixed(0),
+        ..rt
+    };
+    let engine = load_model(&path, Some(1), cpu_rt, false)?;
     let mut info = engine.info().clone();
     let capacity = info.context_length.min(8192);
     info.context_capacity = capacity;
-    let kv_dim = (info.n_head_kv * info.key_length + info.n_head_kv * info.value_length) as u64;
-    info.kv_cache_bytes = (info.n_layer as u64)
-        .saturating_mul(capacity as u64)
-        .saturating_mul(kv_dim)
-        .saturating_mul(2) as usize;
+    info.kv_cache_bytes = engine
+        .config()
+        .kv_cache_bytes(capacity, engine.config().n_layer, rt.kv_type)
+        .context("KV cache size overflow")?;
     println!("{}", serde_json::to_string_pretty(&info)?);
     Ok(())
 }
 
-fn cmd_tokenize(args: TokenizeArgs, models_dir: &Path) -> Result<()> {
+fn cmd_tokenize(args: TokenizeArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
-    let engine = load_model(
-        &path,
-        Some(1),
-        Device::Cpu,
-        GpuWeightFormat::F16,
-        Some(0),
-        false,
-    )?;
+    let cpu_rt = RuntimeFlags {
+        device: Device::Cpu,
+        gpu_layers: GpuLayers::Fixed(0),
+        ..rt
+    };
+    let engine = load_model(&path, Some(1), cpu_rt, false)?;
     let text = match args.text {
         Some(t) => t,
         None => {
@@ -799,15 +849,9 @@ fn cmd_tokenize(args: TokenizeArgs, models_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cmd_chat(
-    args: ChatArgs,
-    models_dir: &Path,
-    device: Device,
-    gpu_weights: GpuWeightFormat,
-    gpu_layers: Option<usize>,
-) -> Result<()> {
+fn cmd_chat(args: ChatArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
-    let engine = load_model(&path, args.ctx_size, device, gpu_weights, gpu_layers, true)?;
+    let engine = load_model(&path, args.ctx_size, rt, true)?;
     let params = args.sampling.to_params()?;
     let opts = ChatOptions {
         add_generation_prompt: true,
@@ -884,18 +928,12 @@ fn cmd_chat(
     Ok(())
 }
 
-fn cmd_bench(
-    args: BenchArgs,
-    models_dir: &Path,
-    device: Device,
-    gpu_weights: GpuWeightFormat,
-    gpu_layers: Option<usize>,
-) -> Result<()> {
+fn cmd_bench(args: BenchArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     if args.runs == 0 {
         bail!("--runs must be at least 1");
     }
     let path = resolve_model(&args.model, models_dir)?;
-    let engine = load_model(&path, args.ctx_size, device, gpu_weights, gpu_layers, true)?;
+    let engine = load_model(&path, args.ctx_size, rt, true)?;
     let params = SamplingParams {
         max_tokens: args.max_tokens,
         temperature: 0.0,
@@ -1057,21 +1095,23 @@ async fn main() -> Result<()> {
         .try_init();
 
     let models_dir = cli.models_dir.clone();
-    let device: Device = cli.device.into();
-    let gpu_weights: GpuWeightFormat = cli.gpu_weights.into();
-    let gpu_layers = cli.gpu_layers;
+    let rt = RuntimeFlags {
+        device: cli.device.into(),
+        gpu_weights: cli.gpu_weights.into(),
+        gpu_layers: cli.gpu_layers,
+        kv_type: cli.kv_type.into(),
+        vram_budget_mib: cli.vram_budget_mib,
+    };
     match cli.command {
-        Commands::Run(args) => cmd_run(args, &models_dir, device, gpu_weights, gpu_layers),
-        Commands::Serve(args) => {
-            cmd_serve(args, &models_dir, device, gpu_weights, gpu_layers).await
-        }
+        Commands::Run(args) => cmd_run(args, &models_dir, rt),
+        Commands::Serve(args) => cmd_serve(args, &models_dir, rt).await,
         Commands::Download(args) => cmd_download(args, &models_dir).await,
         Commands::Models(args) => cmd_models(args, &models_dir),
         Commands::Devices(args) => cmd_devices(args),
-        Commands::Info(args) => cmd_info(args, &models_dir),
-        Commands::Tokenize(args) => cmd_tokenize(args, &models_dir),
-        Commands::Chat(args) => cmd_chat(args, &models_dir, device, gpu_weights, gpu_layers),
-        Commands::Bench(args) => cmd_bench(args, &models_dir, device, gpu_weights, gpu_layers),
+        Commands::Info(args) => cmd_info(args, &models_dir, rt),
+        Commands::Tokenize(args) => cmd_tokenize(args, &models_dir, rt),
+        Commands::Chat(args) => cmd_chat(args, &models_dir, rt),
+        Commands::Bench(args) => cmd_bench(args, &models_dir, rt),
         Commands::Quantize(args) => cmd_quantize(args, &models_dir),
     }
 }
@@ -1137,5 +1177,50 @@ mod tests {
         assert!(is_slow_bruteforce_target(GgmlType::TQ2_0));
         assert!(!is_slow_bruteforce_target(GgmlType::Q8_0));
         assert!(!is_slow_bruteforce_target(GgmlType::IQ4_XS));
+    }
+
+    #[test]
+    fn global_kv_and_offload_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "loki",
+            "--gpu-layers",
+            "auto",
+            "--kv-type",
+            "int8",
+            "--vram-budget-mib",
+            "900",
+            "--device",
+            "gpu",
+            "--gpu-weights",
+            "q8_0",
+            "run",
+            "model",
+            "--prompt",
+            "hi",
+        ])
+        .unwrap();
+        assert_eq!(cli.gpu_layers, GpuLayers::Auto);
+        assert_eq!(KvCacheType::from(cli.kv_type), KvCacheType::Int8);
+        assert_eq!(cli.vram_budget_mib, Some(900));
+        assert!(matches!(cli.command, Commands::Run(_)));
+
+        let cli = Cli::try_parse_from(["loki", "--gpu-layers", "8", "serve", "m"]).unwrap();
+        assert_eq!(cli.gpu_layers, GpuLayers::Fixed(8));
+        assert_eq!(KvCacheType::from(cli.kv_type), KvCacheType::F16);
+        assert_eq!(cli.vram_budget_mib, None);
+
+        let cli = Cli::try_parse_from(["loki", "run", "m", "--prompt", "x"]).unwrap();
+        assert_eq!(cli.gpu_layers, GpuLayers::All);
+        assert_eq!(KvCacheType::from(cli.kv_type), KvCacheType::F16);
+
+        let cli = Cli::try_parse_from(["loki", "--kv-type", "i8", "info", "m"]).unwrap();
+        assert_eq!(KvCacheType::from(cli.kv_type), KvCacheType::Int8);
+        let cli = Cli::try_parse_from(["loki", "--gpu-layers", "0", "info", "m"]).unwrap();
+        assert_eq!(cli.gpu_layers, GpuLayers::Fixed(0));
+
+        assert!(Cli::try_parse_from(["loki", "--vram-budget-mib", "0", "run", "m"]).is_err());
+        assert!(Cli::try_parse_from(["loki", "--vram-budget-mib", "lots", "run", "m"]).is_err());
+        assert!(Cli::try_parse_from(["loki", "--gpu-layers", "bogus", "run", "m"]).is_err());
+        assert!(Cli::try_parse_from(["loki", "--kv-type", "int4", "run", "m"]).is_err());
     }
 }

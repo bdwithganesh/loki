@@ -96,6 +96,105 @@ impl std::str::FromStr for GpuWeightFormat {
     }
 }
 
+/// Element storage format for the KV cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KvCacheType {
+    /// Packed f16 values (2 bytes per value); the default, byte-identical to
+    /// earlier Loki releases.
+    #[default]
+    F16,
+    /// Symmetric signed 8-bit values (1 byte per value) with one f32 absmax
+    /// scale per token per KV head: roughly half the memory of f16.
+    Int8,
+}
+
+impl KvCacheType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            KvCacheType::F16 => "f16",
+            KvCacheType::Int8 => "int8",
+        }
+    }
+
+    /// Bytes per stored KV element (excluding per-head scales).
+    pub fn value_bytes(&self) -> usize {
+        match self {
+            KvCacheType::F16 => 2,
+            KvCacheType::Int8 => 1,
+        }
+    }
+
+    pub fn is_int8(&self) -> bool {
+        matches!(self, KvCacheType::Int8)
+    }
+}
+
+impl std::fmt::Display for KvCacheType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for KvCacheType {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "f16" | "fp16" | "half" => Ok(KvCacheType::F16),
+            "int8" | "i8" | "q8" | "q8_0" | "q80" => Ok(KvCacheType::Int8),
+            other => Err(format!(
+                "invalid KV cache type '{other}' (expected f16 or int8)"
+            )),
+        }
+    }
+}
+
+/// GPU layer offload selection (`--gpu-layers`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GpuLayers {
+    /// Offload every transformer layer plus the output head (the default).
+    #[default]
+    All,
+    /// Offload exactly the last `n` layers plus the output head (`0` = CPU only,
+    /// `n >= n_layer` = full GPU). Values above `n_layer` are clamped by the loader.
+    Fixed(usize),
+    /// Choose the largest number of GPU layers that fits the VRAM budget.
+    Auto,
+}
+
+impl GpuLayers {
+    pub fn is_auto(&self) -> bool {
+        matches!(self, GpuLayers::Auto)
+    }
+}
+
+impl std::fmt::Display for GpuLayers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GpuLayers::All => f.write_str("all"),
+            GpuLayers::Fixed(n) => write!(f, "{n}"),
+            GpuLayers::Auto => f.write_str("auto"),
+        }
+    }
+}
+
+impl std::str::FromStr for GpuLayers {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(GpuLayers::Auto),
+            "all" => Ok(GpuLayers::All),
+            other => other.parse::<usize>().map(GpuLayers::Fixed).map_err(|_| {
+                format!(
+                    "invalid GPU layer count '{other}' (expected a non-negative integer or 'auto')"
+                )
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RopeScaling {
     None,
@@ -167,6 +266,63 @@ impl ModelConfig {
     pub fn gqa_group(&self) -> usize {
         self.n_head / self.n_head_kv
     }
+
+    /// Exact bytes needed to store `layers` layers of KV cache for `capacity`
+    /// positions in `kv_type` (one sequence slot), or `None` on overflow.
+    ///
+    /// f16: 2 bytes per K/V value. int8: 1 byte per K/V value plus one f32
+    /// scale per (layer, position, kv_head) for K and for V separately.
+    pub fn kv_cache_bytes(
+        &self,
+        capacity: usize,
+        layers: usize,
+        kv_type: KvCacheType,
+    ) -> Option<usize> {
+        let k_dim = self.kv_dim();
+        let v_dim = self.n_head_kv.checked_mul(self.value_len)?;
+        let mut per_token = k_dim.checked_add(v_dim)?;
+        if kv_type == KvCacheType::Int8 {
+            // One f32 scale per KV head for K and one for V.
+            per_token = per_token.checked_add(self.n_head_kv.checked_mul(2 * 4)?)?;
+        }
+        let per_token = per_token.checked_mul(kv_type.value_bytes())?;
+        layers.checked_mul(capacity)?.checked_mul(per_token)
+    }
+
+    /// Check that the attention head dimensions can be packed by the GPU KV
+    /// shaders: f16 packs value pairs (even head dims) and int8 packs four
+    /// signed bytes per u32 word (head dims divisible by 4).
+    pub fn validate_gpu_kv_dims(&self, kv_type: KvCacheType) -> Result<(), String> {
+        match kv_type {
+            KvCacheType::F16 => {
+                if self.key_len % 2 != 0 || self.value_len % 2 != 0 {
+                    return Err(format!(
+                        "GPU f16 KV cache requires even key_length/value_length, but '{}' has {}/{}; use --kv-type int8 or --device cpu",
+                        self.name, self.key_len, self.value_len
+                    ));
+                }
+            }
+            KvCacheType::Int8 => {
+                if self.key_len % 4 != 0 || self.value_len % 4 != 0 {
+                    return Err(format!(
+                        "GPU int8 KV cache requires key_length and value_length divisible by 4, but '{}' has key_length {} and value_length {}; use --kv-type f16 or --device cpu",
+                        self.name, self.key_len, self.value_len
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Bytes of KV cache for one sequence slot (see [`ModelConfig::kv_cache_bytes`]).
+pub fn kv_cache_bytes(
+    cfg: &ModelConfig,
+    capacity: usize,
+    layers: usize,
+    kv_type: KvCacheType,
+) -> Option<usize> {
+    cfg.kv_cache_bytes(capacity, layers, kv_type)
 }
 
 fn invalid(key: &str, reason: &str) -> EngineError {
@@ -523,5 +679,124 @@ mod tests {
             serde_json::to_string(&GpuWeightFormat::Q8_0).unwrap(),
             "\"q8_0\""
         );
+    }
+
+    #[test]
+    fn kv_cache_type_parsing_and_display() {
+        assert_eq!(KvCacheType::default(), KvCacheType::F16);
+        assert_eq!("f16".parse::<KvCacheType>().unwrap(), KvCacheType::F16);
+        assert_eq!("FP16".parse::<KvCacheType>().unwrap(), KvCacheType::F16);
+        assert_eq!("half".parse::<KvCacheType>().unwrap(), KvCacheType::F16);
+        for s in ["int8", "INT8", "i8", "q8", "q8_0"] {
+            assert_eq!(s.parse::<KvCacheType>().unwrap(), KvCacheType::Int8, "{s}");
+        }
+        assert!("int4".parse::<KvCacheType>().is_err());
+        assert_eq!(KvCacheType::F16.to_string(), "f16");
+        assert_eq!(KvCacheType::Int8.to_string(), "int8");
+        assert_eq!(KvCacheType::F16.value_bytes(), 2);
+        assert_eq!(KvCacheType::Int8.value_bytes(), 1);
+        assert_eq!(
+            serde_json::to_string(&KvCacheType::Int8).unwrap(),
+            "\"int8\""
+        );
+        assert_eq!(
+            serde_json::from_str::<KvCacheType>("\"f16\"").unwrap(),
+            KvCacheType::F16
+        );
+    }
+
+    #[test]
+    fn gpu_layers_parsing_and_display() {
+        assert_eq!(GpuLayers::default(), GpuLayers::All);
+        assert_eq!("auto".parse::<GpuLayers>().unwrap(), GpuLayers::Auto);
+        assert_eq!("AUTO".parse::<GpuLayers>().unwrap(), GpuLayers::Auto);
+        assert_eq!("all".parse::<GpuLayers>().unwrap(), GpuLayers::All);
+        assert_eq!("0".parse::<GpuLayers>().unwrap(), GpuLayers::Fixed(0));
+        assert_eq!("16".parse::<GpuLayers>().unwrap(), GpuLayers::Fixed(16));
+        assert!("-1".parse::<GpuLayers>().is_err());
+        assert!("many".parse::<GpuLayers>().is_err());
+        assert_eq!(GpuLayers::All.to_string(), "all");
+        assert_eq!(GpuLayers::Auto.to_string(), "auto");
+        assert_eq!(GpuLayers::Fixed(8).to_string(), "8");
+    }
+
+    fn synthetic_cfg() -> ModelConfig {
+        ModelConfig {
+            arch: "llama".into(),
+            name: "synthetic".into(),
+            n_vocab: 100,
+            n_embd: 256,
+            n_layer: 4,
+            n_ff: 512,
+            n_head: 4,
+            n_head_kv: 2,
+            key_len: 64,
+            value_len: 64,
+            rms_eps: 1e-5,
+            context_length: 1024,
+            rope_freq_base: 10000.0,
+            rope_dim: 64,
+            rope_scaling: RopeScaling::None,
+            n_expert: 0,
+            n_expert_used: 0,
+            n_ff_expert: 0,
+            logit_scale: None,
+            final_logit_softcap: None,
+            file_type: None,
+        }
+    }
+
+    #[test]
+    fn kv_cache_bytes_accounting_f16_vs_int8() {
+        let cfg = synthetic_cfg();
+        // 2 kv heads * (64 + 64) = 256 values/token/layer.
+        // f16: 512 bytes; int8: 256 data + 2 heads * 2 (K,V) * 4 bytes = 272 bytes.
+        assert_eq!(
+            cfg.kv_cache_bytes(100, 4, KvCacheType::F16),
+            Some(512 * 100 * 4)
+        );
+        assert_eq!(
+            cfg.kv_cache_bytes(100, 4, KvCacheType::Int8),
+            Some(272 * 100 * 4)
+        );
+        assert_eq!(
+            kv_cache_bytes(&cfg, 100, 4, KvCacheType::Int8),
+            cfg.kv_cache_bytes(100, 4, KvCacheType::Int8)
+        );
+        assert!(
+            cfg.kv_cache_bytes(100, 4, KvCacheType::Int8).unwrap() * 10
+                < cfg.kv_cache_bytes(100, 4, KvCacheType::F16).unwrap() * 6
+        );
+        // One layer for hybrid planning.
+        assert_eq!(cfg.kv_cache_bytes(10, 1, KvCacheType::F16), Some(5120));
+        assert_eq!(cfg.kv_cache_bytes(10, 1, KvCacheType::Int8), Some(2720));
+        assert_eq!(cfg.kv_cache_bytes(0, 4, KvCacheType::F16), Some(0));
+        // Overflow returns None instead of panicking.
+        assert_eq!(cfg.kv_cache_bytes(usize::MAX, 4, KvCacheType::F16), None);
+    }
+
+    #[test]
+    fn gpu_kv_dims_validation() {
+        let mut cfg = synthetic_cfg();
+        assert!(cfg.validate_gpu_kv_dims(KvCacheType::F16).is_ok());
+        assert!(cfg.validate_gpu_kv_dims(KvCacheType::Int8).is_ok());
+
+        cfg.key_len = 6;
+        cfg.value_len = 6;
+        assert!(cfg.validate_gpu_kv_dims(KvCacheType::F16).is_ok());
+        let err = cfg.validate_gpu_kv_dims(KvCacheType::Int8).unwrap_err();
+        assert!(err.contains("divisible by 4"), "{err}");
+        assert!(err.contains("--kv-type f16"), "{err}");
+
+        cfg.key_len = 5;
+        cfg.value_len = 6;
+        let err = cfg.validate_gpu_kv_dims(KvCacheType::F16).unwrap_err();
+        assert!(err.contains("even key_length"), "{err}");
+        assert!(cfg.validate_gpu_kv_dims(KvCacheType::Int8).is_err());
+
+        cfg.key_len = 6;
+        cfg.value_len = 7;
+        assert!(cfg.validate_gpu_kv_dims(KvCacheType::F16).is_err());
+        assert!(cfg.validate_gpu_kv_dims(KvCacheType::Int8).is_err());
     }
 }

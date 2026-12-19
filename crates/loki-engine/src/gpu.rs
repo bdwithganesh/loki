@@ -19,7 +19,7 @@ use loki_gguf::GgufFile;
 use rayon::prelude::*;
 use wgpu::util::DeviceExt;
 
-use crate::config::{GpuWeightFormat, ModelConfig};
+use crate::config::{GpuWeightFormat, KvCacheType, ModelConfig};
 use crate::forward::build_rope_freqs;
 use crate::weights::{layer_flags, load_optional_vector, load_vector, validate_model};
 use crate::EngineError;
@@ -27,7 +27,7 @@ use crate::EngineError;
 const WG: usize = 256;
 const NO_BIAS: u32 = u32::MAX;
 /// Maximum tokens processed in one batched GPU prefill chunk.
-const BATCH_MAX: usize = 32;
+const BATCH_MAX: usize = crate::planner::GPU_BATCH_TOKENS;
 /// Tokens processed per workgroup tile in batched matvec/gate-up kernels.
 const BATCH_TILE: usize = 8;
 
@@ -101,6 +101,72 @@ struct KvParams {
     v_dim: u32,
     _p0: u32,
     _p1: u32,
+}
+
+/// Params for the int8 KV store shaders (decode and batch share this layout; 64 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct KvI8Params {
+    k_in: u32,
+    v_in: u32,
+    k_base: u32,
+    v_base: u32,
+    k_scale_base: u32,
+    v_scale_base: u32,
+    k_words: u32,
+    v_words: u32,
+    n_head_kv: u32,
+    key_dim: u32,
+    value_dim: u32,
+    capacity: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+}
+
+/// Params for the int8 decode attention shader (64 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct AttnI8Params {
+    q_off: u32,
+    scores_off: u32,
+    out_off: u32,
+    key_dim: u32,
+    value_dim: u32,
+    group_size: u32,
+    k_base: u32,
+    k_dim: u32,
+    v_base: u32,
+    v_dim: u32,
+    score_stride: u32,
+    scale: f32,
+    k_scale_base: u32,
+    v_scale_base: u32,
+    _p0: u32,
+    _p1: u32,
+}
+
+/// Params for the int8 batched-prefill attention shader (64 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct AttnBatchI8Params {
+    q_off: u32,
+    scores_off: u32,
+    out_off: u32,
+    key_dim: u32,
+    value_dim: u32,
+    group_size: u32,
+    k_base: u32,
+    k_dim: u32,
+    v_base: u32,
+    v_dim: u32,
+    score_stride: u32,
+    scale: f32,
+    token: u32,
+    k_scale_base: u32,
+    v_scale_base: u32,
+    _p0: u32,
 }
 
 #[repr(C)]
@@ -365,10 +431,13 @@ pub(crate) struct GpuShared {
     rope_attn_factor: f32,
     act_layout: ActLayout,
     act_bytes: u64,
-    kv_floats: usize,
+    kv_type: KvCacheType,
     kv_bytes: u64,
-    k_layer: usize,
-    v_layer: usize,
+    /// u32 words per GPU layer: K data, V data, and (int8 only) scale arrays.
+    k_layer_words: usize,
+    v_layer_words: usize,
+    k_scale_layer: usize,
+    v_scale_layer: usize,
     staging_size: u64,
     weight_format: GpuWeightFormat,
     first_layer: usize,
@@ -390,7 +459,6 @@ pub struct GpuRunner {
     out_steps: Vec<Step>,
     batch: Option<BatchRunner>,
     logits_cpu: Vec<f32>,
-    kv_floats: usize,
 }
 
 struct Builder<'a> {
@@ -667,6 +735,31 @@ fn push_batch_item<T: Pod>(
 }
 
 impl GpuShared {
+    /// Word offset of the K data region for GPU layer `idx`.
+    fn k_data_base(&self, idx: usize) -> u32 {
+        (idx * self.k_layer_words) as u32
+    }
+
+    /// Word offset of the V data region for GPU layer `idx`.
+    fn v_data_base(&self, idx: usize) -> u32 {
+        (self.num_layers * self.k_layer_words + idx * self.v_layer_words) as u32
+    }
+
+    /// Word offset of the per-head scale regions (int8 only).
+    fn scales_region_start(&self) -> usize {
+        self.num_layers * (self.k_layer_words + self.v_layer_words)
+    }
+
+    fn k_scale_base(&self, idx: usize) -> u32 {
+        (self.scales_region_start() + idx * self.k_scale_layer) as u32
+    }
+
+    fn v_scale_base(&self, idx: usize) -> u32 {
+        (self.scales_region_start()
+            + self.num_layers * self.k_scale_layer
+            + idx * self.v_scale_layer) as u32
+    }
+
     /// Build per-slot scratch buffers, uniform param arena and bind groups for
     /// batched prompt prefill. Only valid when all layers are on the GPU.
     fn create_batch_runner(
@@ -752,6 +845,8 @@ impl GpuShared {
         let align = device.limits().min_uniform_buffer_offset_alignment as usize;
         let stride = if align <= 64 { 64 } else { align };
         debug_assert!(std::mem::size_of::<AttnBatchParams>() <= 64);
+        debug_assert!(std::mem::size_of::<AttnBatchI8Params>() <= 64);
+        debug_assert!(std::mem::size_of::<KvI8Params>() <= 64);
         debug_assert!(stride >= 64 && stride % align == 0);
         let mut arena: Vec<u8> = Vec::new();
 
@@ -913,55 +1008,119 @@ impl GpuShared {
                     _p1: 0,
                 },
             ));
-            let k_base = (idx * self.k_layer / 2) as u32;
-            let v_base = ((num_layers * self.k_layer + idx * self.v_layer) / 2) as u32;
-            items.push(push_batch_item(
-                &mut arena,
-                stride,
-                BatchBgKey::Dummy,
-                BatchStepKind::Kv {
-                    gx: div_ceil(kv_dim.max(v_dim) / 2, WG),
-                },
-                KvParams {
-                    k_in: layout.k,
-                    v_in: layout.v,
-                    k_base,
-                    v_base,
-                    k_dim: kv_dim as u32 / 2,
-                    v_dim: v_dim as u32 / 2,
-                    _p0: 0,
-                    _p1: 0,
-                },
-            ));
+            let k_base = self.k_data_base(idx);
+            let v_base = self.v_data_base(idx);
             let attn_scale = 1.0 / (cfg.key_len as f32).sqrt();
-            for t in 0..BATCH_MAX {
+            if self.kv_type == KvCacheType::Int8 {
                 items.push(push_batch_item(
                     &mut arena,
                     stride,
                     BatchBgKey::Dummy,
-                    BatchStepKind::Attn {
-                        gx: n_head as u32,
-                        token: t,
+                    BatchStepKind::Kv {
+                        gx: (2 * n_head_kv) as u32,
                     },
-                    AttnBatchParams {
-                        q_off: layout.q + (t * q_dim) as u32,
-                        scores_off: layout.scores,
-                        out_off: layout.attn + (t * o_dim) as u32,
+                    KvI8Params {
+                        k_in: layout.k,
+                        v_in: layout.v,
+                        k_base,
+                        v_base,
+                        k_scale_base: self.k_scale_base(idx),
+                        v_scale_base: self.v_scale_base(idx),
+                        k_words: (kv_dim / 4) as u32,
+                        v_words: (v_dim / 4) as u32,
+                        n_head_kv: n_head_kv as u32,
                         key_dim: cfg.key_len as u32,
                         value_dim: cfg.value_len as u32,
-                        group_size: cfg.gqa_group() as u32,
-                        k_base,
-                        k_dim: kv_dim as u32 / 2,
-                        v_base,
-                        v_dim: v_dim as u32 / 2,
-                        score_stride: self.capacity as u32,
-                        scale: attn_scale,
-                        token: t as u32,
+                        capacity: self.capacity as u32,
                         _p0: 0,
                         _p1: 0,
                         _p2: 0,
+                        _p3: 0,
                     },
                 ));
+            } else {
+                items.push(push_batch_item(
+                    &mut arena,
+                    stride,
+                    BatchBgKey::Dummy,
+                    BatchStepKind::Kv {
+                        gx: div_ceil(kv_dim.max(v_dim) / 2, WG),
+                    },
+                    KvParams {
+                        k_in: layout.k,
+                        v_in: layout.v,
+                        k_base,
+                        v_base,
+                        k_dim: kv_dim as u32 / 2,
+                        v_dim: v_dim as u32 / 2,
+                        _p0: 0,
+                        _p1: 0,
+                    },
+                ));
+            }
+            let (k_stride_words, v_stride_words) = if self.kv_type == KvCacheType::Int8 {
+                ((kv_dim / 4) as u32, (v_dim / 4) as u32)
+            } else {
+                ((kv_dim / 2) as u32, (v_dim / 2) as u32)
+            };
+            for t in 0..BATCH_MAX {
+                if self.kv_type == KvCacheType::Int8 {
+                    items.push(push_batch_item(
+                        &mut arena,
+                        stride,
+                        BatchBgKey::Dummy,
+                        BatchStepKind::Attn {
+                            gx: n_head as u32,
+                            token: t,
+                        },
+                        AttnBatchI8Params {
+                            q_off: layout.q + (t * q_dim) as u32,
+                            scores_off: layout.scores,
+                            out_off: layout.attn + (t * o_dim) as u32,
+                            key_dim: cfg.key_len as u32,
+                            value_dim: cfg.value_len as u32,
+                            group_size: cfg.gqa_group() as u32,
+                            k_base,
+                            k_dim: k_stride_words,
+                            v_base,
+                            v_dim: v_stride_words,
+                            score_stride: self.capacity as u32,
+                            scale: attn_scale,
+                            token: t as u32,
+                            k_scale_base: self.k_scale_base(idx),
+                            v_scale_base: self.v_scale_base(idx),
+                            _p0: 0,
+                        },
+                    ));
+                } else {
+                    items.push(push_batch_item(
+                        &mut arena,
+                        stride,
+                        BatchBgKey::Dummy,
+                        BatchStepKind::Attn {
+                            gx: n_head as u32,
+                            token: t,
+                        },
+                        AttnBatchParams {
+                            q_off: layout.q + (t * q_dim) as u32,
+                            scores_off: layout.scores,
+                            out_off: layout.attn + (t * o_dim) as u32,
+                            key_dim: cfg.key_len as u32,
+                            value_dim: cfg.value_len as u32,
+                            group_size: cfg.gqa_group() as u32,
+                            k_base,
+                            k_dim: k_stride_words,
+                            v_base,
+                            v_dim: v_stride_words,
+                            score_stride: self.capacity as u32,
+                            scale: attn_scale,
+                            token: t as u32,
+                            _p0: 0,
+                            _p1: 0,
+                            _p2: 0,
+                        },
+                    ));
+                }
             }
             batch_matvec!(
                 "attn_output",
@@ -1158,6 +1317,7 @@ impl GpuShared {
         capacity: usize,
         weight_format: GpuWeightFormat,
         gpu_layers: usize,
+        kv_type: KvCacheType,
     ) -> Result<Self, String> {
         let weight_f16 = weight_format == GpuWeightFormat::F16;
         let weight_q8 = weight_format == GpuWeightFormat::Q8_0;
@@ -1171,6 +1331,7 @@ impl GpuShared {
             return Err("KV cache capacity must be positive".to_string());
         }
         validate_model(gguf, &cfg).map_err(|e| e.to_string())?;
+        cfg.validate_gpu_kv_dims(kv_type)?;
 
         let (adapter, adapter_info) = pick_adapter()?;
         let limits = adapter.limits();
@@ -1298,13 +1459,19 @@ impl GpuShared {
                 &device,
                 &layout,
                 "loki-kv",
-                include_str!("shaders/kv_store.wgsl"),
+                match kv_type {
+                    KvCacheType::F16 => include_str!("shaders/kv_store.wgsl"),
+                    KvCacheType::Int8 => include_str!("shaders/kv_store_i8.wgsl"),
+                },
             ),
             attn: make_pipeline(
                 &device,
                 &layout,
                 "loki-attn-fused",
-                include_str!("shaders/attn_fused.wgsl"),
+                match kv_type {
+                    KvCacheType::F16 => include_str!("shaders/attn_fused.wgsl"),
+                    KvCacheType::Int8 => include_str!("shaders/attn_fused_i8.wgsl"),
+                },
             ),
             gate_up: make_pipeline(
                 &device,
@@ -1475,13 +1642,19 @@ impl GpuShared {
                 &device,
                 &batch_layout,
                 "loki-batch-kv",
-                include_str!("shaders/kv_store_batch.wgsl"),
+                match kv_type {
+                    KvCacheType::F16 => include_str!("shaders/kv_store_batch.wgsl"),
+                    KvCacheType::Int8 => include_str!("shaders/kv_store_batch_i8.wgsl"),
+                },
             ),
             attn: make_pipeline(
                 &device,
                 &batch_layout,
                 "loki-batch-attn",
-                include_str!("shaders/attn_batch.wgsl"),
+                match kv_type {
+                    KvCacheType::F16 => include_str!("shaders/attn_batch.wgsl"),
+                    KvCacheType::Int8 => include_str!("shaders/attn_batch_i8.wgsl"),
+                },
             ),
             copy_last: make_pipeline(
                 &device,
@@ -1713,18 +1886,41 @@ impl GpuShared {
             usage: wgpu::BufferUsages::STORAGE,
         });
 
-        let k_layer = capacity
-            .checked_mul(kv_dim)
+        // GPU KV layout (in u32 words):
+        //   f16:  K data [layer][pos][kv_head][key_dim/2 words] (packed f16 pairs),
+        //         V data after all K layers.
+        //   int8: K data [layer][pos][kv_head][key_dim/4 words] (packed 4 x i8),
+        //         V data, then K scales [layer][kv_head][pos] (f32 bitcast)
+        //         and V scales; scale arrays are `capacity * n_head_kv` words/layer.
+        let n_head_kv = cfg.n_head_kv;
+        let scale_layer = capacity
+            .checked_mul(n_head_kv)
             .ok_or_else(|| "KV cache size overflow".to_string())?;
-        let v_layer = capacity
-            .checked_mul(v_dim)
+        let (k_words_tok, v_words_tok, k_scale_layer, v_scale_layer) = match kv_type {
+            KvCacheType::F16 => (kv_dim / 2, v_dim / 2, 0usize, 0usize),
+            KvCacheType::Int8 => (kv_dim / 4, v_dim / 4, scale_layer, scale_layer),
+        };
+        let k_layer_words = capacity
+            .checked_mul(k_words_tok)
             .ok_or_else(|| "KV cache size overflow".to_string())?;
-        let kv_floats = num_layers
-            .checked_mul(k_layer + v_layer)
+        let v_layer_words = capacity
+            .checked_mul(v_words_tok)
             .ok_or_else(|| "KV cache size overflow".to_string())?;
-        // KV values are stored as packed f16 pairs (2 bytes per value).
-        let kv_bytes = (kv_floats as u64)
-            .checked_mul(2)
+        let per_layer_words = k_layer_words
+            .checked_add(v_layer_words)
+            .and_then(|x| x.checked_add(k_scale_layer + v_scale_layer))
+            .ok_or_else(|| "KV cache size overflow".to_string())?;
+        let kv_words = num_layers
+            .checked_mul(per_layer_words)
+            .ok_or_else(|| "KV cache size overflow".to_string())?;
+        if kv_words > u32::MAX as usize {
+            return Err(
+                "GPU KV cache exceeds the 32-bit shader addressing limit (16 GiB); reduce context_size"
+                    .to_string(),
+            );
+        }
+        let kv_bytes = (kv_words as u64)
+            .checked_mul(4)
             .ok_or_else(|| "KV cache byte size overflow".to_string())?;
         if kv_bytes > 64 * 1024 * 1024 * 1024 {
             return Err(format!(
@@ -1763,10 +1959,12 @@ impl GpuShared {
             rope_attn_factor,
             act_layout,
             act_bytes,
-            kv_floats,
+            kv_type,
             kv_bytes,
-            k_layer,
-            v_layer,
+            k_layer_words,
+            v_layer_words,
+            k_scale_layer,
+            v_scale_layer,
             staging_size: {
                 let staging_size = (vocab as u64) * 4;
                 if staging_size > max_buffer {
@@ -1795,9 +1993,7 @@ impl GpuShared {
         let vocab = cfg.n_vocab;
         let n_head = cfg.n_head;
         let n_head_kv = cfg.n_head_kv;
-        let k_layer = self.k_layer;
-        let v_layer = self.v_layer;
-        let kv_floats = self.kv_floats;
+        let int8_kv = self.kv_type == KvCacheType::Int8;
         let bgl = &self._bgl;
         let aux = &self.aux;
         let dummy_weight = &self.dummy_weight;
@@ -2001,47 +2197,97 @@ impl GpuShared {
                 },
                 dummy_weight,
             ));
-            let k_base = (idx * k_layer / 2) as u32;
-            let v_base = ((num_layers * k_layer + idx * v_layer) / 2) as u32;
-            steps.push(builder.push(
-                StepKind::Kv {
-                    gx: div_ceil(kv_dim.max(v_dim) / 2, WG),
-                },
-                KvParams {
-                    k_in: act_layout.k,
-                    v_in: act_layout.v,
-                    k_base,
-                    v_base,
-                    k_dim: kv_dim_u / 2,
-                    v_dim: v_dim_u / 2,
-                    _p0: 0,
-                    _p1: 0,
-                },
-                dummy_weight,
-            ));
-            // Fused attention: scores + softmax + weighted V in one dispatch per head.
-            steps.push(builder.push(
-                StepKind::Attn { gx: n_head as u32 },
-                AttnParams {
-                    q_off: act_layout.q,
-                    scores_off: act_layout.scores,
-                    out_off: act_layout.attn,
-                    key_dim: cfg.key_len as u32,
-                    value_dim: cfg.value_len as u32,
-                    group_size: cfg.gqa_group() as u32,
-                    k_base,
-                    k_dim: kv_dim_u / 2,
-                    v_base,
-                    v_dim: v_dim_u / 2,
-                    score_stride: scores_stride,
-                    scale: attn_scale,
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                    _p3: 0,
-                },
-                dummy_weight,
-            ));
+            let k_base = self.k_data_base(idx);
+            let v_base = self.v_data_base(idx);
+            if int8_kv {
+                steps.push(builder.push(
+                    StepKind::Kv {
+                        gx: (2 * n_head_kv) as u32,
+                    },
+                    KvI8Params {
+                        k_in: act_layout.k,
+                        v_in: act_layout.v,
+                        k_base,
+                        v_base,
+                        k_scale_base: self.k_scale_base(idx),
+                        v_scale_base: self.v_scale_base(idx),
+                        k_words: kv_dim_u / 4,
+                        v_words: v_dim_u / 4,
+                        n_head_kv: n_head_kv as u32,
+                        key_dim: cfg.key_len as u32,
+                        value_dim: cfg.value_len as u32,
+                        capacity: capacity as u32,
+                        _p0: 0,
+                        _p1: 0,
+                        _p2: 0,
+                        _p3: 0,
+                    },
+                    dummy_weight,
+                ));
+                // Fused int8 attention: scores + softmax + weighted V per head.
+                steps.push(builder.push(
+                    StepKind::Attn { gx: n_head as u32 },
+                    AttnI8Params {
+                        q_off: act_layout.q,
+                        scores_off: act_layout.scores,
+                        out_off: act_layout.attn,
+                        key_dim: cfg.key_len as u32,
+                        value_dim: cfg.value_len as u32,
+                        group_size: cfg.gqa_group() as u32,
+                        k_base,
+                        k_dim: kv_dim_u / 4,
+                        v_base,
+                        v_dim: v_dim_u / 4,
+                        score_stride: scores_stride,
+                        scale: attn_scale,
+                        k_scale_base: self.k_scale_base(idx),
+                        v_scale_base: self.v_scale_base(idx),
+                        _p0: 0,
+                        _p1: 0,
+                    },
+                    dummy_weight,
+                ));
+            } else {
+                steps.push(builder.push(
+                    StepKind::Kv {
+                        gx: div_ceil(kv_dim.max(v_dim) / 2, WG),
+                    },
+                    KvParams {
+                        k_in: act_layout.k,
+                        v_in: act_layout.v,
+                        k_base,
+                        v_base,
+                        k_dim: kv_dim_u / 2,
+                        v_dim: v_dim_u / 2,
+                        _p0: 0,
+                        _p1: 0,
+                    },
+                    dummy_weight,
+                ));
+                // Fused attention: scores + softmax + weighted V in one dispatch per head.
+                steps.push(builder.push(
+                    StepKind::Attn { gx: n_head as u32 },
+                    AttnParams {
+                        q_off: act_layout.q,
+                        scores_off: act_layout.scores,
+                        out_off: act_layout.attn,
+                        key_dim: cfg.key_len as u32,
+                        value_dim: cfg.value_len as u32,
+                        group_size: cfg.gqa_group() as u32,
+                        k_base,
+                        k_dim: kv_dim_u / 2,
+                        v_base,
+                        v_dim: v_dim_u / 2,
+                        score_stride: scores_stride,
+                        scale: attn_scale,
+                        _p0: 0,
+                        _p1: 0,
+                        _p2: 0,
+                        _p3: 0,
+                    },
+                    dummy_weight,
+                ));
+            }
             // Output projection.
             steps.push(matvec!(
                 e,
@@ -2156,7 +2402,6 @@ impl GpuShared {
             out_steps,
             batch,
             logits_cpu: Vec::new(),
-            kv_floats,
         })
     }
 }
@@ -2205,7 +2450,11 @@ impl GpuRunner {
     }
 
     pub fn kv_bytes(&self) -> usize {
-        self.kv_floats * 2
+        self.shared.kv_bytes as usize
+    }
+
+    pub fn kv_type(&self) -> KvCacheType {
+        self.shared.kv_type
     }
 
     fn encode_step(encoder: &mut wgpu::CommandEncoder, pipelines: &Pipelines, step: &Step) {
@@ -2575,8 +2824,17 @@ pub(crate) fn create_gpu_runners(
     capacity: usize,
     slots: usize,
     weight_format: GpuWeightFormat,
+    kv_type: KvCacheType,
 ) -> Result<(Vec<GpuRunner>, String), String> {
-    create_gpu_runners_partial(gguf, cfg, capacity, slots, weight_format, cfg.n_layer)
+    create_gpu_runners_partial(
+        gguf,
+        cfg,
+        capacity,
+        slots,
+        weight_format,
+        cfg.n_layer,
+        kv_type,
+    )
 }
 
 /// Create shared partial GPU context: the last `gpu_layers` layers plus the output head.
@@ -2587,6 +2845,7 @@ pub(crate) fn create_gpu_runners_partial(
     slots: usize,
     weight_format: GpuWeightFormat,
     gpu_layers: usize,
+    kv_type: KvCacheType,
 ) -> Result<(Vec<GpuRunner>, String), String> {
     if gpu_layers == 0 || gpu_layers > cfg.n_layer {
         return Err(format!(
@@ -2600,6 +2859,7 @@ pub(crate) fn create_gpu_runners_partial(
         capacity,
         weight_format,
         gpu_layers,
+        kv_type,
     )?);
     let label = shared.adapter_label.clone();
     let count = slots.max(1);

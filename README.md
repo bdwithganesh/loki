@@ -17,7 +17,7 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, `TQ1_0`, `TQ2_0`, `MXFP4`, `NVFP4`,
   `Q1_0`, `Q2_0`, and `PTQ1_0`. Only the legacy repacked ids (`Q4_0_4_4`/`4_8`/`8_8`,
   `IQ4_NL_4_4`/`4_8`/`8_8`, removed from current ggml/GGUF files) are rejected.
-- **CPU inference** with f16 KV cache and GQA, RoPE (none/linear/yarn), RMSNorm, SwiGLU, QK-norm
+- **CPU inference** with f16 (default) or int8 KV cache and GQA, RoPE (none/linear/yarn), RMSNorm, SwiGLU, QK-norm
   (Qwen3), optional Q/K/V/O biases (Qwen2), tied embeddings, and top-k MoE routing (Qwen3-MoE /
   Mixtral). Runtime-dispatched **AVX2+FMA** dot kernels (x86_64) for Q4_0/Q4_K/Q5_0/Q6_K/Q8_0 with
   portable scalar fallbacks; Rayon is used only for large projections such as the vocabulary head.
@@ -45,6 +45,28 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   caches kept in lockstep). `--gpu-layers 0` forces pure CPU; omitted or `>= n_layer` means full GPU.
   Backend labels show `hybrid: N GPU layers (last) + M CPU layers on <adapter>`. Vector/dense
   layers offload; MoE layers remain CPU-only.
+- **Auto GPU-layer planner (`--gpu-layers auto` + `--vram-budget-mib`):** wgpu does not expose the
+  adapter's physical VRAM, so `auto` plans against an explicit budget (`--vram-budget-mib` /
+  `LOKI_VRAM_BUDGET_MIB`, default **12288 MiB**). A pure-Rust estimator sums uploaded weights for the
+  chosen weight format (per-layer matrices, output head, and `token_embd` for full offload), aux
+  vectors, per-slot KV for the GPU-resident layers in the selected KV format, decode/prefill scratch
+  and a 10% safety margin, then picks the largest `n` in `0..=n_layer` that fits (full GPU, hybrid,
+  or CPU). `--device auto` with `n == 0` falls back to CPU with an explanatory label; `--device gpu`
+  errors and suggests `--device cpu` or a larger budget. Labels include the choice and breakdown,
+  e.g. `gpu(auto): 24 GPU layers on ... within 14000 MiB budget [24/24 layers on GPU (weights
+  1201.8 MiB, kv 51.0 MiB int8, ...)]`, `hybrid(auto): 18 GPU layers (last) + 6 CPU layers on ...`.
+- **KV cache quantization (`--kv-type f16|int8`, `LOKI_KV_TYPE`):** default `f16` keeps previous
+  outputs byte-identical. `int8` stores symmetric signed 8-bit K/V (`scale = max_abs / 127`,
+  `q = round(x / scale).clamp(-127, 127)`, one f32 scale per layer/position/KV-head for K and V):
+  roughly half the KV memory plus small scales — measured **53.1%** of f16 bytes on all three test
+  models (Qwen2.5-0.5B 96 → 51 MiB, SmolLM2-135M 180 → 95.6 MiB, Qwen3-0.6B 896 → 462 MiB per
+  8192-token slot). Supported on CPU decode, batched CPU prefill and hybrid CPU prefix, and on GPU
+  decode + full-GPU batched prefill (dedicated WGSL shaders pack 4×i8 per u32 plus f32 per-head
+  absmax scales; hybrid CPU prefix and GPU suffix use the same KV format). GPU int8 requires
+  `key_length`/`value_length` divisible by 4 (all three test models are 64/64 or 128/128; otherwise
+  loading fails with a clear error suggesting `--kv-type f16` or CPU); CPU int8 accepts any head
+  dims. `/props` reports `kv_type` and backend labels append `, kv int8`; `kv_cache_bytes` / startup
+  logs reflect the actual format.
 - **Batched CPU prompt prefill:** dense CPU prefill processes up to 32 prompt tokens per chunk;
   each weight row is dequantized once into a reusable f32 row buffer and dotted against all chunk
   tokens (runtime AVX2+FMA f32 dot kernel with unrolled scalar fallback), parallelized across rows
@@ -65,7 +87,8 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
 - **Concurrency & prompt caching:** the engine owns a pool of sequence slots (`--max-concurrency`,
   default **6** for `loki serve`; `--slots` alias). GPU slots share one uploaded copy of the model
   weights; each slot has its own KV cache and scratch buffers. CPU slots share one mmap of the GGUF
-  file. GPU KV caches store packed f16 pairs (2 bytes/value), matching CPU KV precision. Each slot
+  file. GPU KV caches store packed f16 pairs (2 bytes/value) or symmetric int8 (`--kv-type int8`),
+  matching the CPU KV format. Each slot
   caches its token prefix in KV and automatically reuses the longest matching prefix on later
   requests. Cache hits are reported in OpenAI `usage.prompt_tokens_details.cached_tokens`, Anthropic
   `usage.cache_read_input_tokens`, llama.cpp `tokens_cached`, `/v1/load`
@@ -73,8 +96,9 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   `POST /v1/cache/clear` clears all slot prefix caches.
 - **Offload tiers today:** CPU mode reads the GGUF through mmap (demand-paged from disk to RAM, with
   shared page cache across slots); GPU mode keeps shared f16, f32 or q8_0 weights and per-slot packed
-  f16 KV in VRAM; `--gpu-layers N` splits layers between CPU and GPU for hybrid offload; `--device
-  auto` falls back to CPU when full/hybrid GPU initialization fails. GPU quantized storage is Q8_0
+  f16 or int8 KV in VRAM; `--gpu-layers N` splits layers between CPU and GPU for hybrid offload and
+  `--gpu-layers auto` fits the most layers under `--vram-budget-mib`; `--device auto` falls back to
+  CPU when full/hybrid GPU initialization fails. GPU quantized storage is Q8_0
   per-row blocks (re-encoded from the dequantized weights at load time); explicit host-memory caches
   and disk expert tiers are not yet implemented (tracked in `docs/PORTING.md`).
 - **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`.
@@ -137,6 +161,8 @@ The binary is `target/release/loki.exe` (Windows) or `target/release/loki`.
 .\target\release\loki.exe run qwen2.5-0.5b-instruct --device gpu --prompt "The capital of France is" --max-tokens 32 --temperature 0
 .\target\release\loki.exe run qwen2.5-0.5b-instruct --device gpu --gpu-layers 8 --gpu-weights f32 --prompt "The capital of France is" --max-tokens 32 --temperature 0
 .\target\release\loki.exe run qwen3-0.6b --device cpu --prompt "The capital of France is" --max-tokens 32 --temperature 0
+# Auto-plan GPU layers for a VRAM budget; int8 KV roughly halves per-slot KV memory
+.\target\release\loki.exe run qwen2.5-0.5b-instruct --device gpu --gpu-layers auto --vram-budget-mib 900 --kv-type int8 --prompt "The capital of France is" --max-tokens 32 --temperature 0
 
 # Chat via the embedded template
 .\target\release\loki.exe run qwen2.5-0.5b-instruct --prompt "Explain prefix reuse in one sentence." --max-tokens 64
@@ -169,19 +195,24 @@ Custom files can be downloaded with
 
 ```powershell
 .\target\release\loki.exe serve smollm2-135m-instruct --port 8080 --ctx-size 2048
-# optional: --device auto|cpu|gpu   --gpu-weights f16|f32|q8_0   --gpu-layers N
+# optional: --device auto|cpu|gpu   --gpu-weights f16|f32|q8_0   --gpu-layers N|auto
+#           --kv-type f16|int8     --vram-budget-mib 12288
 #           --max-concurrency 6   --api-key secret   --model-id my-model   --host 127.0.0.1
 ```
 
-Global flags (`--device`, `--gpu-weights`, `--gpu-layers`) also read `LOKI_DEVICE`,
-`LOKI_GPU_WEIGHTS`, `LOKI_GPU_LAYERS`. `loki serve` defaults to 6 concurrent slots. Each slot holds
-one KV cache of `--ctx-size` tokens; size `--ctx-size` and `--max-concurrency` together to fit
-VRAM/RAM (GPU KV is 2 bytes/value; CPU KV is f16). Requests sharing a prompt prefix on the same slot
-skip prefill for the cached prefix. With `--gpu-layers N` only the last N layers and the output head
-occupy VRAM, so larger models/contexts can fit across GPU + CPU.
+Global flags (`--device`, `--gpu-weights`, `--gpu-layers`, `--kv-type`, `--vram-budget-mib`) also
+read `LOKI_DEVICE`, `LOKI_GPU_WEIGHTS`, `LOKI_GPU_LAYERS`, `LOKI_KV_TYPE`, `LOKI_VRAM_BUDGET_MIB`.
+`loki serve` defaults to 6 concurrent slots. Each slot holds one KV cache of `--ctx-size` tokens;
+size `--ctx-size` and `--max-concurrency` together to fit VRAM/RAM (GPU/CPU KV is 2 bytes/value in
+`f16` or ~1 byte/value + small per-head scales in `int8`). Requests sharing a prompt prefix on the
+same slot skip prefill for the cached prefix. With `--gpu-layers N` only the last N layers and the
+output head occupy VRAM, so larger models/contexts can fit across GPU + CPU; `--gpu-layers auto`
+picks the largest N (or full GPU / CPU) fitting `--vram-budget-mib` for the requested context,
+slots, weight format and KV type.
 
 `GET /props` and `GET /v1/models` report the active backend (for example
-`gpu: NVIDIA GeForce RTX 4080 (Vulkan, DiscreteGpu)` or `cpu`).
+`gpu: NVIDIA GeForce RTX 4080 (Vulkan, DiscreteGpu)` or `cpu`) and `kv_type`; auto-planned backends
+include `(auto)` and the memory breakdown in the backend label.
 
 The port is bound before the model finishes loading. Until ready, every request receives
 `503` with `Retry-After: 2` and an error code of `model_loading` (OpenAI shape) or an Anthropic
@@ -321,6 +352,59 @@ f16 16.3–17.0 → 64.0–66.9 tok/s (~4×), q8_0 17.1 → 69.1 tok/s (~4×, si
 to baseline and decode still working. A 2-slot CPU server repeating a 5-token completion reported
 `cached_tokens: 0` then `4` with HTTP 200 on both calls.
 
+INT8 KV cache (`--kv-type int8`) and the auto GPU-layer planner were verified on the RTX 4080
+(Vulkan, release) with all three models:
+- **KV bytes:** `kv_cache_bytes` (per 8192-token slot, default context) dropped from 96.00 → 51.00 MiB
+  (Qwen2.5-0.5B), 180.00 → 95.62 MiB (SmolLM2-135M), 896.00 → 462.00 MiB (Qwen3-0.6B) — 53.1% of
+  f16 on each, including the f32 per-head scales. Hybrid backends now report the true single-slot
+  total (the CPU prefix runner allocates KV only for its layers).
+- **Short prompt (16 greedy tokens, `The capital of France is`):** Qwen2.5-0.5B f16 CPU = GPU
+  ` Paris. It is the largest city in Europe and the second largest in the world`; int8 CPU = GPU
+  ` Paris. It is the largest city in the world. It is also the capital`. SmolLM2-135M was identical
+  across CPU/GPU × f16/int8 (` Paris.  The capital of France.   The capital of France`). Qwen3-0.6B
+  f16 CPU = GPU (` Paris. The capital of France is also the capital of the Republic of France.`);
+  int8 CPU (`... which other country? A`) and int8 GPU (`... the country of the same`) drifted at
+  near-ties (CPU uses `round` half-away-from-zero with `1/(amax/127)`; GPU uses WGSL round-to-even
+  and `127/amax`, so quantized integers can differ by 1 at boundaries). All outputs were coherent;
+  no NaN/garbage.
+- **Long prompt (180 tokens, 24 greedy tokens, `Question: What river runs through Paris?`):**
+  Qwen2.5-0.5B f16 was identical across CPU, full GPU and hybrid 8/16
+  (`The river that runs through Paris is the Seine. The answer is: The Seine.<|endoftext|>...`);
+  int8 was identical across CPU, full GPU and hybrid 8/16
+  (`The river that runs through Paris is the Seine. The Seine is a major river in France that flows through the`).
+  SmolLM2-135M gave the same answer on CPU int8 / GPU f16 / GPU int8 (`The city, and the city`);
+  CPU f16 added a trailing comma. Qwen3-0.6B f16 CPU = GPU (`A) The Seine B) The Rhine C) The Nile
+  D) The Mississippi Answer: A) The`), CPU int8 differed only by a space, and GPU int8 changed
+  distractors (`... C) The Tiber D) The Nile ...`) — coherent, near-tie drift. Hybrid int8 matched
+  the full-GPU/CPU int8 output exactly on Qwen2.5.
+- **Speed (honest):** int8 KV is a memory/capacity feature, not a speed feature. Steady-state
+  Qwen2.5-0.5B GPU decode (`bench --max-tokens 64 --ctx-size 512 --runs 3`): f16 ~140.6–146.7 tok/s
+  vs int8 ~131.9–138.0 tok/s (~5–9% slower); 180-token GPU prefill 722 tok/s f16 vs 514 tok/s int8
+  (~29% slower; the int8 batch KV store does a per-head max reduction); CPU int8 prefill was faster
+  in that run (68.6 vs 51.4 tok/s) and CPU decode ~12.1 vs 10.8 tok/s.
+- **6-slot int8 server + auto planner (`qwen2.5-0.5b-instruct --kv-type int8 serve ... --device gpu
+  --gpu-layers auto --vram-budget-mib 14000 --ctx-size 1024 --max-concurrency 6`):** `/props`
+  reported `total_slots: 6`, `kv_type: "int8"` and backend `gpu(auto): 24 GPU layers ... [24/24
+  layers on GPU (weights 1201.8 MiB, kv 38.2 MiB int8, scratch 16.0 MiB, aux 280.0 KiB, headroom 10%
+  125.6 MiB = 1381.9 MiB of 14000.0 MiB budget, 6 slots, f16 weights)], kv int8`; two identical
+  `/v1/completions` calls returned HTTP 200 with the CLI int8 output and `cached_tokens` 0 → 4.
+- **Auto planner on Qwen2.5-0.5B (f16 weights, 1 slot, default ctx 8192, greedy 16 tokens):** budget
+  14000 MiB → full GPU 24/24 (est. 1431.7 MiB); 900 MiB → `hybrid(auto): 17 GPU layers + 7 CPU`
+  (894.3 MiB; 18 layers would need 930.0); 700 MiB → 11 GPU layers (680.2 MiB); 400 MiB → 3 GPU
+  layers (394.8 MiB); 250 MiB on `--device gpu` errored with 0 GPU layers fit and next layer needing
+  323.4 MiB (exit 1); 100 MiB with `--device auto` fell back to CPU with label `cpu (auto: 0/24 GPU
+  layers fit within 100 MiB budget; 1 layer would need 323.4 MiB)`. All f16 full/hybrid outputs were
+  identical to the CPU/GPU reference. With `--kv-type int8` under the same budgets the planner chose
+  **18** GPU layers at 900 MiB (892.9 MiB) and **12** at 700 MiB (691.1 MiB), versus 17 and 11 for
+  f16; all int8 outputs matched the full-GPU int8 output. `--gpu-weights q8_0 --gpu-layers auto
+  --vram-budget-mib 800` chose 23 GPU layers (668.7 MiB; full offload would need 853.3 MiB) and
+  matched the full-GPU q8_0 output. `LOKI_KV_TYPE=int8 LOKI_GPU_LAYERS=auto
+  LOKI_VRAM_BUDGET_MIB=900` produced the same 18-layer hybrid plan.
+- **Capacity demonstration (Qwen3-0.6B, 6 slots, ctx 16384, `--gpu-layers auto`,
+  `--vram-budget-mib 12000`):** f16 planned `hybrid(auto): 25 GPU layers (last) + 3 CPU layers`
+  (weights 1046.8 MiB, kv 9600.0 MiB f16, total estimate 11726.3 MiB) and answered a completion;
+  int8 planned **full** `gpu(auto): 28 GPU layers` (weights 1136.8 MiB, kv 5544.0 MiB int8, total
+  estimate 7381.5 MiB) and ran on the 16 GB RTX 4080.
 CPU/hybrid decode optimization (paired runs, baseline `81190dc` vs optimized release binary,
 64 decode tokens, ctx 512, temp 0):
 - CPU decode tok/s: SmolLM2-135M 31.3–32.6 → **127.6–136.6** (~4.1×); Qwen2.5-0.5B 11.9–12.0 →
@@ -376,10 +460,10 @@ llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic
   or attention page sharing yet.
 - **Prompt cache is per-slot, in-memory/VRAM only:** no disk persistence across restarts, no
   cross-slot sharing, no host-memory KV images, and no eviction policy beyond overwriting a slot.
-- **Partial offload, Q8_0 and prefill batching have caveats:** `--gpu-layers N` runs the last N
-  layers + head on the GPU (f16/f32/q8_0 weights in VRAM, packed f16 KV per slot) and earlier layers
-  on the CPU (mmap weights, f16 KV). The CPU runner in hybrid mode still allocates KV for all layers
-  (only prefix layers are written). Batched prefill (32-token chunks) covers full-GPU, full-CPU and
+- **Partial offload, Q8_0, INT8 KV, auto planning and prefill batching have caveats:** `--gpu-layers
+  N` runs the last N layers + head on the GPU (f16/f32/q8_0 weights in VRAM, packed f16 or int8 KV
+  per slot) and earlier layers on the CPU (mmap weights, KV in the same format; the hybrid CPU
+  runner allocates KV only for its prefix layers). Batched prefill (32-token chunks) covers full-GPU, full-CPU and
   the CPU prefix of hybrid runners; the hybrid GPU suffix and MoE CPU prefill remain token-by-token.
   CPU batching amortizes dequantization but uses scalar `dequantize_row` per weight row (a few MB
   extra scratch per dense slot, plus f32 attention KV gather buffers). CPU decode uses a dedicated
@@ -408,7 +492,18 @@ llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic
   Small tensors use a serial encode path with one reused row buffer; larger tensors are
   row-parallelized with Rayon. No SIMD kernels yet for the newer IQ/TQ/MXFP4/NVFP4/Q1/Q2/PTQ types
   (they use the portable dequantize+dot path).
-- No KV quantization beyond f16 (GPU packed f16, CPU f16), slot save/restore, speculative decoding,
+- **INT8 KV quality/speed caveats:** `--kv-type int8` uses symmetric per-head absmax quantization
+  (no outlier-channel handling or residual window), so greedy tokens can drift from f16 on
+  near-ties (observed on Qwen3-0.6B, including small CPU-vs-GPU differences from rounding order);
+  outputs stayed coherent with no NaN/garbage. On GPU it is slightly slower than f16 (~5–9% decode,
+  ~29% longer-prompt prefill) — its win is ~47% smaller KV and fitting more context/layers/slots.
+  GPU int8 requires `key_length % 4 == 0 && value_length % 4 == 0` (f16 requires even dims); other
+  dims fail on `--device gpu` with a clear error (CPU int8 works for any dims; `--device auto` falls
+  back to CPU on GPU init failure). `--gpu-layers auto` is only as good as its explicit budget:
+  wgpu exposes no VRAM size, the default `--vram-budget-mib` is 12288 MiB, and the estimate adds
+  10% headroom with 256-byte per-buffer alignment, so choose a budget below usable VRAM on your
+  card; `--device gpu` with a plan of 0 layers is an error, `--device auto` runs CPU.
+- No KV quantization beyond f16/int8 (no fp8/fp4/KIVI), slot save/restore, speculative decoding,
   LoRA, structured-output grammars, logprobs, reranking, vision/audio, Responses API, embeddings,
   multi-model router, or WebUI.
 - Models outside `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral` are rejected with an explicit
@@ -431,14 +526,16 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (138 workspace tests) cover GGUF round-trips/bounds and size-overflow rejection,
+Unit tests (154 workspace tests) cover GGUF round-trips/bounds and size-overflow rejection,
 dequantizers and encoders for every supported quant type, builder alignment validation, the GGUF
 re-quantizer (metadata/tensor preservation, overwrite/same-path protection, row-parallel order,
-small/large serial-parallel parity, strict incompatibility), CLI target parsing, AVX2-vs-scalar dot
-kernels (including batch f32 dot), batched matmul vs per-token parity for several quant types,
-BPE/SPM tokenizers, sampling, thinking parsing, stop-prefix withholding, chat templates, tool-call
-parsing/SSE (streaming/non-stream whitespace parity and pathological markup), prompt-cache/prefill
-helpers, and the resumable downloader.
+small/large serial-parallel parity, strict incompatibility), CLI target/flag parsing, AVX2-vs-scalar
+dot kernels (including batch f32 dot), batched matmul vs per-token parity for several quant types,
+the low-latency parallel pool, int8 KV quantization/dequantization bounds and zero/non-finite
+safety, CPU int8 attention parity vs f16, KV byte accounting for f16/int8, GPU-layer planner
+synthetic budgets/boundaries/format/KV-type effects, BPE/SPM tokenizers, sampling, thinking parsing,
+stop-prefix withholding, chat templates, tool-call parsing/SSE (streaming/non-stream whitespace
+parity and pathological markup), prompt-cache/prefill helpers, and the resumable downloader.
 
 ## License
 
