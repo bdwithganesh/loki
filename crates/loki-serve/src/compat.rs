@@ -1011,6 +1011,7 @@ fn llama_completion_sse(
                     return Some((stream::iter(vec![ev]), (inner, meta, new_count)));
                 }
                 Some(GenMessage::Event(StreamEvent::Done(_))) => continue,
+                Some(GenMessage::Event(StreamEvent::TokenLogprob(_))) => continue,
                 Some(GenMessage::Finished(Ok(output))) => {
                     let full = llama_completion_json(
                         &output,
@@ -1177,6 +1178,7 @@ pub async fn completion(
             finish_reason: FinishReason::Length,
             stats,
             tokens: Vec::new(),
+            token_logprobs: Vec::new(),
         };
         state.record_success(&out.stats);
         let full = llama_completion_json(&out, "", &prompt_text, &alias, &settings, true);
@@ -1193,6 +1195,8 @@ pub async fn completion(
         params: params.clone(),
         parse_reasoning: false,
         json_constraint: None,
+        logit_bias: Vec::new(),
+        logprobs: None,
     };
     state.begin_request(&rid.0, prompt_ids.len());
     let (rx, guard) = spawn_generation(state.clone(), engine, gen_req);

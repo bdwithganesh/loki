@@ -216,8 +216,27 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   Constrained requests ignore speculative decoding (they take the masked non-speculative loop, so
   `--speculative prompt|auto|draft` still works transparently and produces the same output as
   `--speculative off`, with `speculative_rounds: 0`).
+- **OpenAI logprobs + `logit_bias`:** `/v1/chat/completions` accepts `logprobs: true` with optional
+  `top_logprobs` (`0..=20`, requires `logprobs: true`), and `/v1/completions` accepts legacy
+  `logprobs` (`0..=20`; `0` = chosen token only, `N` = top N). Non-stream and SSE streaming both
+  return per-generated-token chosen token text/bytes, log probability, and top-N alternatives
+  (chat `choices[0].logprobs.content` entries `{token, logprob, bytes, top_logprobs}`; legacy
+  completions `{tokens, token_logprobs, top_logprobs: [map token→logprob], text_offset}` with
+  `text_offset` as UTF-8 byte offsets into the choice text, including echoed prompt when
+  `echo:true`). Logprobs are the **log-softmax of the effective logits after logit bias, JSON
+  grammar mask, and repetition/frequency/presence penalties, before temperature/top-k/top-p/min-p
+  truncation**; the chosen token is always included in the top list when `N > 0` (replacing the
+  lowest-ranked entry if it ranks below N; sorted descending, ties by ascending token id).
+  `logit_bias` on OpenAI chat and completions is a JSON object mapping decimal token-id keys to
+  finite numeric biases in `[-100, 100]`; ids are validated against the vocabulary, and biases are
+  applied to raw logits before JSON grammar masking (**mask-after-bias**, so a positive bias cannot
+  resurrect a grammar-disallowed token) and before penalties/sampling. Invalid keys/values/ranges,
+  out-of-range token ids, and invalid `top_logprobs`/`logprobs` return `400 invalid_request_error`.
+  Speculative decoding is disabled when `logit_bias` is non-empty or logprobs are requested.
+  Streaming logprob entries are attached to content/reasoning chunks (or emitted in a dedicated
+  logprobs-only chunk when token text is swallowed by tool markup) without changing content text.
 - **Sampling:** temperature, top-k, top-p, min-p, repetition / frequency / presence penalties,
-  deterministic seeds, stop strings and stop token ids, `ignore_eos`.
+  deterministic seeds, stop strings and stop token ids, `ignore_eos`, `logit_bias`.
 - **Server:** OpenAI `/v1/chat/completions`, `/v1/completions`; Anthropic `/v1/messages`,
   `/v1/messages/count_tokens`; llama.cpp `/completion`, `/completions`, `/tokenize`, `/detokenize`,
   `/apply-template`, `/props`, `/slots`, `/metrics`, `/health`, `/v1/models`, `/v1/load`, `/stats`,
@@ -370,8 +389,8 @@ curl http://127.0.0.1:8080/completion \
 | `POST /v1/cache/clear` | clears all slot prefix caches and (when `--prompt-cache-dir` is set) removes the model's auto-persist files (returns `409` while a request is running) |
 | `GET /v1/models`, `GET /v1/models/{id}` | model alias, context limits, modalities, `meta` |
 | `GET /v1/models/{id}/residency` | reports the model as `resident` (suspend unsupported) |
-| `POST /v1/chat/completions` | OpenAI chat, JSON or SSE, `stream_options.include_usage` |
-| `POST /v1/completions` | OpenAI legacy completions (`echo`, stop, SSE) |
+| `POST /v1/chat/completions` | OpenAI chat, JSON or SSE, `stream_options.include_usage`, `logprobs`/`top_logprobs`, `logit_bias`, `response_format` JSON subset |
+| `POST /v1/completions` | OpenAI legacy completions (`echo`, stop, legacy `logprobs`, `logit_bias`, SSE) |
 | `POST /completion`, `/completions` | llama.cpp native completion (string or token prompt, SSE) |
 | `POST /v1/messages` | Anthropic Messages (text/thinking blocks, SSE, stop sequences) |
 | `POST /v1/messages/count_tokens` | token count of the rendered Anthropic prompt |
@@ -392,6 +411,16 @@ partial value with `finish_reason: "length"` if the token budget runs out before
 Constrained requests coexist with `--speculative prompt|auto|draft`: drafting is disabled for them
 (they use the masked non-speculative loop and report zero speculative rounds), while unconstrained
 requests on the same server keep speculating.
+
+Both `/v1/chat/completions` and `/v1/completions` support OpenAI `logprobs` and `logit_bias`
+(see Features for the exact definition, response shapes, validation, and masks/penalties ordering).
+Non-stream and SSE streaming are supported; requests that do not ask for logprobs keep the
+existing `"logprobs": null` fields and unchanged content/stream chunk sequence. `/v1/chat/completions`
+takes `logprobs: true` with `top_logprobs: 0..=20`, while `/v1/completions` takes legacy
+`logprobs: 0..=20` (`0` = chosen token only). `logit_bias` maps token-id strings to finite biases in
+`[-100, 100]`; malformed keys/values, out-of-range token ids, invalid `top_logprobs`/`logprobs`, and
+`top_logprobs` without `logprobs: true` return `400 invalid_request_error`. Speculation is disabled
+for requests with logprobs or non-empty `logit_bias`.
 
 ## Workspace
 
@@ -748,6 +777,53 @@ ctx 1024, `temperature: 0`):
   content to a `--speculative off` server, and valid streaming `json_object` output, while plain
   chat on that server still used prompt-lookup speculation.
 
+OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-Instruct, ctx 1024,
+`temperature: 0`, `enable_thinking: false`); streaming and non-stream checks passed:
+- Chat non-stream `logprobs: true, top_logprobs: 3, max_tokens: 8` returned HTTP 200,
+  `finish_reason: "stop"`, content `'The capital of France is Paris.'`, and 7 `logprobs.content`
+  entries matching `completion_tokens: 7`; entry 0 was `The` (`bytes:[84,104,101]`,
+  `logprob:-0.2176`) with top 3 `The -0.2176`, `Paris -1.9228`, `the -5.0660`, descending and
+  containing the chosen token; concatenated entry bytes reproduced the content, and a deterministic
+  repeat returned identical content + logprobs. Chunked SSE with `include_usage` returned the same
+  content and 7 entries attached to content chunks, `finish_reason: "stop"`, usage chunk
+  (`completion_tokens: 7`), and `[DONE]`. `top_logprobs: 0` returned chosen-only entries with empty
+  top lists; `logprobs: false` returned `logprobs: null`; invalid `top_logprobs` (`21`, `-1`, or
+  supplied without `logprobs: true`) returned `400 invalid_request_error`.
+- `/v1/completions` with `logprobs: 3` (`"The capital of France is"`, 8 tokens) returned
+  `text: " Paris. It is the largest city in"`, tokens `[" Paris", ".", " It", " is", " the",
+  " largest", " city", " in"]`, `token_logprobs` starting `[-0.8372, -0.6115, -1.5361, ...]`,
+  `top_logprobs` maps containing the chosen token with matching logprob, and `text_offset`
+  `[0, 6, 7, 10, 13, 17, 25, 30]`; streaming returned the same text/tokens/logprobs/offsets plus
+  usage chunk and `[DONE]`. `logprobs: 21`/`-1` returned `400`; omitted logprobs preserved
+  `"logprobs": null`; `echo: true` offsets started after the prompt (`"Hi"` -> `[2, 4, 5]`).
+- `logit_bias`: chat baseline content `'The capital of France is Paris'`; boosting token id `19846`
+  (`" Berlin"`) by `+100` made the first generated token `" Berlin"` with logprob `0.0` (top
+  alternative `The -84.35`) and content `' Berlin Berlin Berlin Berlin Berlin'`. In legacy
+  completions, baseline first token was `" Paris"` (token `12095`); biasing `12095` by `-100`
+  changed the first token to `" ______"` and the text to `' ______. A. London B'`. Boundary biases
+  `-100`, `{ }`, `0`, and `null` were accepted. Malformed keys (`x`, `-1`, `1.5`), non-number
+  values (`"x"`), out-of-range values (`101`, `-101`), token id `999999` (vocab 151936), and
+  non-object biases each returned `400 invalid_request_error` with a specific message. A greedy
+  request with `frequency_penalty: 0.5`, `presence_penalty: 0.3`, and bias `+25` repeated
+  deterministically with matching logprobs.
+- Grammar + logprobs: `response_format: {"type":"json_object"}` with `logprobs: true,
+  top_logprobs: 2` returned `finish_reason: "stop"`, content
+  `{\n "color1": "red",\n "color2": "blue"\n}`, and 16 entries matching
+  `completion_tokens: 16`. A constrained schema request (`capital: boolean`,
+  `additionalProperties: false`) with `+100` bias on token `14990` (`"hello"`, disallowed
+  everywhere by that schema) still produced `{\n"capital": true\n}` with `finish_reason: "stop"`,
+  7 entries, and no `hello` token, confirming bias-before-mask ordering.
+- Regressions: plain chat with logprobs omitted vs `logprobs: false` had identical non-stream
+  content and identical stream chunk sequences with all `"logprobs": null`; prompt cache reuse
+  increased `cached_tokens` `24 -> 40` and `/slots` returned HTTP 200; Qwen3-0.6B `get_weather`
+  tool calls (with and without `logprobs: true, top_logprobs: 2`) returned
+  `finish_reason: "tool_calls"` with `function.name: "get_weather"`, arguments
+  `{"city":"Paris"}`, and 19 logprob entries matching `completion_tokens: 19`. A
+  `--speculative prompt` server produced prompt-lookup stats
+  (`speculative_rounds: 1`, `draft_tokens_offered: 6`, `draft_tokens_accepted: 6`) and identical
+  stream/non-stream text for plain greedy completions; requests with logprobs or non-empty
+  `logit_bias` reported `speculative_rounds: 0` and still matched the baseline text/logprob shapes.
+
 ## Known limitations (short list)
 
 - **No CUDA backend.** The GPU path is portable wgpu/WGSL (Vulkan/DX12/Metal), supporting only dense
@@ -842,7 +918,7 @@ ctx 1024, `temperature: 0`):
   10% headroom with 256-byte per-buffer alignment, so choose a budget below usable VRAM on your
   card; `--device gpu` with a plan of 0 layers is an error, `--device auto` runs CPU.
 - No KV quantization beyond f16/int8 (no fp8/fp4/KIVI), slot save/restore, speculative decoding,
-  LoRA, logprobs, reranking, vision/audio, Responses API, embeddings, multi-model router, or WebUI.
+  LoRA, reranking, vision/audio, Responses API, embeddings, multi-model router, or WebUI.
 - **Structured output is a constrained-decoding subset (OpenAI `/v1/chat/completions` only):**
   `response_format` supports `json_object` and the JSON Schema subset listed under Features.
   General context-free grammars/regex, banned scripts/words, `$ref`/`$defs`, `pattern`, `format`,
@@ -861,6 +937,23 @@ ctx 1024, `temperature: 0`):
   thinking-mode templates are forced to emit JSON directly rather than a separate reasoning channel.
   `/v1/completions`, Anthropic `/v1/messages`, and llama.cpp endpoints do not accept these
   constraints.
+- **OpenAI logprobs/`logit_bias` scope and semantics:** logprobs are generated-token only (no
+  prompt/input logprobs) and use log-softmax of effective logits after logit bias, grammar mask
+  and repetition/frequency/presence penalties, before temperature/top-k/top-p/min-p; top lists
+  guarantee chosen-token inclusion (replacing the lowest-ranked entry if it ranks below N), sorted
+  descending with deterministic token-id tie-breaks. Supported on `/v1/chat/completions`
+  (`logprobs: true`, `top_logprobs: 0..=20`) and `/v1/completions` (legacy `logprobs: 0..=20`);
+  Anthropic `/v1/messages` and llama.cpp `/completion` have no logprobs (llama.cpp still rejects
+  non-zero `logit_bias`). `logit_bias` values are limited to `[-100, 100]`, token ids must be in
+  the vocabulary, and speculation is disabled when logprobs are requested or `logit_bias` is
+  non-empty. Chat streaming attaches entries to content/reasoning deltas or emits a dedicated
+  logprobs-only chunk for swallowed text (e.g. stripped tool markup); with tools, non-stream
+  `logprobs.content` still contains entries for all generated tokens even when tool markup is
+  removed from `message.content`. `token` strings are lossy UTF-8 decodes of raw token-piece
+  `bytes` (partial multi-byte tokens show a replacement character in `token` while `bytes` stays
+  exact). Legacy completion `text_offset` uses UTF-8 byte offsets into the choice text (including
+  echoed prompt when `echo:true`); stop-string truncation mid-token can make the triggering token
+  entry extend past the truncated text. Zero-completion streaming chunks keep `logprobs: null`.
 - Models outside `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral` are rejected with an explicit
   `UnsupportedArchitecture` error (for example Gemma, DeepSeek, Mistral 3/5, Flint, Inkling, Qwen4).
 - **Tool-call parsing covers `<tool_call>` blocks only:** markup from Qwen2.5/Qwen3/Hermes-style
@@ -881,8 +974,12 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (205 workspace tests — GGUF 70, CLI 9, tokenizer 7, engine 72, registry 4, server 43,
-including 10 new slot-cache tests: snapshot header/checksum/truncation/oversized validation,
+Unit tests (215 workspace tests — GGUF 70, CLI 9, tokenizer 7, engine 77, registry 4, server 48,
+including 10 new logprobs/logit_bias tests: sampler log-softmax/top-N values/masks/ties/chosen
+inclusion, bias+penalty effective logprobs, and logit-bias validation; engine bias-before-JSON-mask
+ordering and end-to-end logprob capture/stream events/serde defaults; serve logit_bias
+parsing/validation plus chat/completions response and streaming chunk shapes; on top of the 10
+slot-cache tests from the previous merge: snapshot header/checksum/truncation/oversized validation,
 KV-cache f16+int8 snapshot round-trip/exact scale bits, synthetic engine save/restore/erase/busy/
 auto-persist/int8/corrupt-file tests, fingerprint determinism/sensitivity, and filename sanitizer
 cases) cover GGUF round-trips/bounds and size-overflow rejection,
@@ -901,7 +998,10 @@ sampling, thinking parsing, stop-prefix withholding, chat templates, tool-call p
 constrained JSON decoding (incremental parser/validator for JSON-object mode and the schema subset,
 UTF-8/escape handling across token splits, unsupported keyword/type errors, duplicate-key/comma
 pruning, structural-whitespace masking, synthetic-vocabulary greedy generation and token masks),
-and the resumable downloader.
+logprobs/logit_bias (full-vocab log-softmax/top-N selection with chosen-token inclusion and
+deterministic tie ordering, masked `-inf` handling, bias-before-mask ordering,
+bias/penalty effective-logit consistency, stream event capture, response/stream chunk shapes and
+validation), and the resumable downloader.
 
 ## License
 
