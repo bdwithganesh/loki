@@ -23,3 +23,11 @@ gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
  wgpu = { workspace = true, optional = true }
  pollster = { workspace = true, optional = true }
  bytemuck = { workspace = true, optional = true }
+
+[[example]]
+name = "gpu_lru_bench"
+required-features = ["gpu"]
+
+[[example]]
+name = "page_cache_bench"
+required-features = ["gpu"]

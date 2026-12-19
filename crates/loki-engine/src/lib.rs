@@ -6,7 +6,13 @@ pub mod forward;
 pub mod generate;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+#[cfg(feature = "gpu")]
+pub mod gpu_headless;
+#[cfg(feature = "gpu")]
+pub mod gpu_lru;
 pub mod grammar;
+#[cfg(feature = "gpu")]
+pub mod page_cache;
 mod par;
 pub mod planner;
 pub mod sampler;
@@ -24,7 +30,14 @@ pub use generate::{
     Engine, EngineOptions, FinishReason, GenerateRequest, GenerationOutput, GenerationStats,
     ModelInfo, SlotStatus, StreamEvent,
 };
+#[cfg(feature = "gpu")]
+pub use gpu_lru::{AccessResult, AccessResults, CpuLruRef, GpuLru, GpuLruError, LruView};
 pub use grammar::{JsonConstraint, JsonState, JsonTokenMasker};
+#[cfg(feature = "gpu")]
+pub use page_cache::{
+    GpuPagePool, MemoryPageFetcher, PageCacheError, PageFetcher, PagePipeline, PageTransform,
+    PipelineConfig, PipelineOutcome, StagingRing,
+};
 pub use planner::{
     plan_gpu_layers, GpuPlan, GpuPlanInput, DEFAULT_VRAM_BUDGET_MIB, VRAM_HEADROOM_PERCENT,
 };

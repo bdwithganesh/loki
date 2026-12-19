@@ -171,6 +171,16 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   CPU when full/hybrid GPU initialization fails. GPU quantized storage is Q8_0
   per-row blocks (re-encoded from the dequantized weights at load time); explicit host-memory caches
   and disk expert tiers are not yet implemented (tracked in `docs/PORTING.md`).
+- **GPU page-cache & concurrency primitives (MFlashKV-inspired, pure Rust/WGSL):** `loki-engine`
+  adds `gpu_lru` (a single-dispatch, single-workgroup GPU LRU directory with a device-side count,
+  full-`u32` keys, replayable persistent buffers, and a read-only `view()`, equivalent to
+  MFlashKV's PureLRU) and `page_cache` (a mapped staging ring with per-slot completion tracking,
+  a fixed-size GPU page pool, a page-table consumer kernel, and serial / overlapped /
+  prefetch-overlapped upload→compute pipelines). Host-side block I/O stays with `loki-io`;
+  Windows/wgpu cannot issue GPU-initiated NVMe I/O or reuse CUDA graphs. See
+  [docs/MFLASHKV_WINDOWS.md](docs/MFLASHKV_WINDOWS.md) for semantics, design, the `loki-io`
+  integration plan, and RTX 4080 benchmarks (`cargo run --release -p loki-engine --example
+  gpu_lru_bench`, `--example page_cache_bench`).
 - **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`.
 - **Tokenizers:** GPT-2 byte-level BPE (with GPT-2 / Llama-3 / Qwen pre-tokenizer patterns) and
   SentencePiece (`llama`) vocabularies, including streaming UTF-8-safe decode.
