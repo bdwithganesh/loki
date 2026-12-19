@@ -339,7 +339,7 @@ fn u32_at(b: &[u8], off: usize) -> u32 {
 
 /// E8M0 exponent byte (bias 127) converted to `2^(x-128)` (ggml `e8m0_to_fp32_half`).
 #[inline]
-fn e8m0_half(x: u8) -> f32 {
+pub(crate) fn e8m0_half(x: u8) -> f32 {
     let bits = if x < 2 {
         0x0020_0000u32 << x
     } else {
@@ -351,7 +351,7 @@ fn e8m0_half(x: u8) -> f32 {
 /// Unsigned UE4M3 scale (bias 7, 3 mantissa bits), returned scaled by 0.5 to match
 /// the doubled E2M1 table used by MXFP4/NVFP4.
 #[inline]
-fn ue4m3_to_fp32(x: u8) -> f32 {
+pub(crate) fn ue4m3_to_fp32(x: u8) -> f32 {
     if x == 0 || x == 0x7F {
         return 0.0;
     }
@@ -409,12 +409,14 @@ fn get_scale_min_k4(j: usize, q: &[u8]) -> (f32, f32) {
     (d as f32, m as f32)
 }
 
+/// `kvalues_iq4nl` from ggml-common.h.
+pub(crate) const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
 #[inline]
 fn iq4nl_value(nibble: u8) -> f32 {
-    const TABLE: [i8; 16] = [
-        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
-    ];
-    TABLE[(nibble & 0xF) as usize] as f32
+    KVALUES_IQ4NL[(nibble & 0xF) as usize] as f32
 }
 
 /// Dequantize one block of `ty` into `out[..ty.block_size()]`.
@@ -640,12 +642,13 @@ pub fn dequantize_block(ty: GgmlType, block: &[u8], out: &mut [f32]) -> Result<(
                 let d1 = d * sc;
                 let m1 = dmin * m;
                 let q = &qs[32 * (j / 2)..32 * (j / 2) + 32];
-                let h = &qh[32 * (j / 2)..32 * (j / 2) + 32];
                 let shift = 4 * (j & 1);
+                // All eight sub-block high bits live in the 32-byte `qh` array,
+                // one bit per sub-block.
                 let hmask = 1u8 << j;
                 for l in 0..32 {
                     let nib = (q[l] >> shift) & 0xF;
-                    let hi = if h[l] & hmask != 0 { 16 } else { 0 };
+                    let hi = if qh[l] & hmask != 0 { 16 } else { 0 };
                     out[y + l] = d1 * (nib + hi) as f32 - m1;
                 }
                 y += 32;
@@ -1263,6 +1266,25 @@ mod tests {
             "sample: {:?}",
             &out[..8]
         );
+    }
+
+    #[test]
+    fn q5_k_high_bits_use_all_groups() {
+        // d = 1, dmin = 0, every scale = 1, all 5-bit quants = 18 (0x22 low nibble
+        // + high bit), so every output must be 18.0. Exercises qh bit indexing for
+        // all eight 32-value sub-blocks.
+        let mut block = vec![0u8; 176];
+        block[0..2].copy_from_slice(&f16_bytes(1.0));
+        block[2..4].copy_from_slice(&f16_bytes(0.0));
+        let scales = [1u8, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1];
+        block[4..16].copy_from_slice(&scales);
+        block[16..48].fill(0xFF);
+        block[48..176].fill(0x22);
+        let mut out = [0f32; 256];
+        dequantize_block(GgmlType::Q5_K, &block, &mut out).unwrap();
+        for (i, &v) in out.iter().enumerate() {
+            assert_eq!(v, 18.0, "i={i}");
+        }
     }
 
     #[test]

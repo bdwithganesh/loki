@@ -55,9 +55,11 @@ GGML type — `F32`, `F16`, `BF16`, `I8`, `I16`, `I32`, `I64`, `F64`, `Q4_0`, `Q
 `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, `TQ1_0`, `TQ2_0`, `MXFP4`, `NVFP4`,
 `Q1_0`, `Q2_0`, `PTQ1_0` (id 143). Lookup tables for the IQ/TQ/FP4 grids live in
 `loki-gguf/src/quant_tables.rs` (generated from ggml-common.h); dequantizers were written against
-`ggml-quants.c`/`ggml-impl.h`. The only rejected GGML ids are the legacy repacked layouts removed
-from current ggml/GGUF (`Q4_0_4_4`/`4_8`/`8_8`, `IQ4_NL_4_4`/`4_8`/`8_8`). Loki does not yet ship a
-GGML quantizer/encoder for most types (follow-up).
+`ggml-quants.c`/`ggml-impl.h`; `quant_convert.rs::encode_f32` also encodes every live type into
+structurally valid blocks (simple affine min/max + grid-search encoders for fixtures/tooling, not
+llama.cpp's imatrix-quality quantizers). The only rejected GGML ids are the legacy repacked layouts
+removed from current ggml/GGUF (`Q4_0_4_4`/`4_8`/`8_8`, `IQ4_NL_4_4`/`4_8`/`8_8`), which are
+neither decodable nor encodable. There is no CLI `quantize`/convert command yet.
 
 ## Feature parity table
 
@@ -169,14 +171,15 @@ config file loading, and model conversion/quantization commands.
 
 ## Verification
 
-- `cargo test --workspace`: 69 unit tests pass (GGUF 32, tokenizer 5, engine 15, registry 4,
+- `cargo test --workspace`: 85 unit tests pass (GGUF 48, tokenizer 5, engine 15, registry 4,
   server 13). Tests include AVX2-vs-scalar equivalence for all five SIMD kernels, hand-derived
   dequantizer tests for all newly added quant types (Q8_1, Q8_K, IQ1_S/M, IQ2_XXS/XS/S, IQ3_XXS/S,
-  TQ1_0, TQ2_0, PTQ1_0, MXFP4, NVFP4, Q1_0, Q2_0) plus table sanity and `dot_row` parity checks, a
-  Q6_K signed-scale regression test, tokenizer round-trips (including streaming special-token
-  preservation), chat/thinking/stop parsing, resumable local downloads, server message/block
-  conversion, sampling validation, readiness/auth middleware, prompt-cache helpers, and device
-  parsing.
+  TQ1_0, TQ2_0, PTQ1_0, MXFP4, NVFP4, Q1_0, Q2_0) plus table sanity and `dot_row` parity checks,
+  round-trip encode→dequantize tests with relative-RMSE tolerances for every supported type, exact
+  packing tests for K-quants / ternary / FP4 / IQ blocks and even-parity sign masks, Q5_K/Q6_K
+  regression tests, tokenizer round-trips (including streaming special-token preservation),
+  chat/thinking/stop parsing, resumable local downloads, server message/block conversion, sampling
+  validation, readiness/auth middleware, prompt-cache helpers, and device parsing.
 - **GPU backend verified on NVIDIA GeForce RTX 4080 (Vulkan, release build):** after kernel fusion
   and packed f16 GPU weights — SmolLM2-135M ~198 tok/s decode (f16) / ~179 (f32); Qwen2.5-0.5B
   ~115–155 tok/s; Qwen3-0.6B ~105–116 tok/s (64-token greedy bench, ctx 512, spot/variable runs).
@@ -230,6 +233,10 @@ config file loading, and model conversion/quantization commands.
     answer content; ~12–15 tok/s decode.
 - The Q6_K dequantizer originally cast signed `i8` scales as `u8`, which made SmolLM2 (and any model
   with Q6_K `ffn_down` weights) incoherent; fixed and covered by `q6_k_negative_scales_are_signed`.
+- The Q5_K dequantizer sliced its 32-byte `qh` high-bit mask per 64-value pair (out of bounds for
+  sub-blocks ≥ 2); fixed to read `qh[l] & (1 << j)` for all eight sub-blocks like ggml, covered by
+  `q5_k_high_bits_use_all_groups` and the Q5_K encoder round-trip tests. Previously Q5_K inference
+  would panic; no earlier test model used Q5_K.
 - The initial streaming decoder silently dropped all special tokens, including Qwen3's ``
   and ``, so the reasoning parser never saw them. The decoder now emits special-token text and the
   engine strips the markers; covered by `streaming_decoder_emits_special_token_text` and verified

@@ -278,10 +278,14 @@ llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic
   suggesting f16/f32), is quantized on the CPU at load time (slower load), and can shift greedy
   tokens on close logit ties (observed once on Qwen3-0.6B). There is no pinned host cache or expert
   disk tier.
-- **Quantization dequantization is complete for all live GGML types, but Loki has no GGML quantizer**
-  (`quant_convert.rs` encoders exist only for a subset used by synthetic fixtures), no CLI
-  `quantize`/convert command, and no SIMD kernels yet for the newer IQ/TQ/MXFP4/NVFP4/Q1/Q2/PTQ
-  types (they use the portable dequantize+dot path).
+- **Quantization encode + decode is complete for all live GGML types:** `quant.rs` dequantizes every
+  live type (the legacy repacked ids `Q4_0_4_4/4_8/8_8` and `IQ4_NL_4_4/4_8/8_8` are rejected as
+  removed from current GGML), and `quant_convert.rs::encode_f32` now encodes every live type into
+  structurally valid blocks (simple affine/grid-search encoders aimed at fixtures and tooling —
+  valid layouts, not llama.cpp's imatrix-tuned quantizers). There is no CLI `quantize`/convert
+  command yet, no SIMD kernels yet for the newer IQ/TQ/MXFP4/NVFP4/Q1/Q2/PTQ types (they use the
+  portable dequantize+dot path), and encoder compression quality is lower than llama.cpp for
+  K-quants/IQ on outlier-heavy blocks.
 - No KV quantization beyond f16 (GPU packed f16, CPU f16), slot save/restore, speculative decoding,
   LoRA, structured-output grammars, logprobs, reranking, vision/audio, Responses API, embeddings,
   multi-model router, or WebUI.
@@ -298,9 +302,9 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (65 workspace tests) cover GGUF round-trips and bounds checks, dequantizers for every
-supported quant type, AVX2-vs-scalar dot kernels, BPE/SPM tokenizers, sampling, thinking parsing,
-stop-prefix withholding, chat templates, prompt-cache helpers, and the resumable downloader.
+Unit tests (85 workspace tests) cover GGUF round-trips and bounds checks, dequantizers and encoders
+for every supported quant type, AVX2-vs-scalar dot kernels, BPE/SPM tokenizers, sampling, thinking
+parsing, stop-prefix withholding, chat templates, prompt-cache helpers, and the resumable downloader.
 
 ## License
 
