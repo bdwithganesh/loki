@@ -2340,7 +2340,12 @@ impl GpuRunner {
         self.shared.queue.submit(Some(encoder.finish()));
         self.pos = pos + 1;
         if need_logits {
-            self.read_logits()?;
+            if let Err(e) = self.read_logits() {
+                // The KV row at `pos` will be overwritten by the next call;
+                // roll the position back so CPU/GPU caches stay in lockstep.
+                self.pos = pos;
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -2550,7 +2555,12 @@ impl GpuRunner {
         self.shared.queue.submit(Some(encoder.finish()));
         self.pos = pos + 1;
         if need_logits {
-            self.read_logits()?;
+            if let Err(e) = self.read_logits() {
+                // Roll back on logits read failure (KV row at `pos` is simply
+                // overwritten by the next call).
+                self.pos = pos;
+                return Err(e);
+            }
             Ok(Some(&self.logits_cpu))
         } else {
             Ok(None)

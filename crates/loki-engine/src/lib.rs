@@ -6,6 +6,7 @@ pub mod forward;
 pub mod generate;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+mod par;
 pub mod sampler;
 pub mod weights;
 

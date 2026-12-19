@@ -126,6 +126,8 @@ struct Scratch {
     router: Vec<f32>,
     logits: Vec<f32>,
     scores: Vec<f32>,
+    attn_k_f32: Vec<f32>,
+    attn_v_f32: Vec<f32>,
 }
 
 /// Activations for one chunk of up to [`CPU_BATCH_MAX`] prompt tokens.
@@ -143,6 +145,8 @@ struct BatchScratch {
     ffn_act: Vec<f32>,
     ffn_out: Vec<f32>,
     scores: Vec<f32>,
+    attn_k_f32: Vec<f32>,
+    attn_v_f32: Vec<f32>,
 }
 
 impl BatchScratch {
@@ -163,6 +167,8 @@ impl BatchScratch {
             ffn_act: vec![0.0; b * cfg.n_ff],
             ffn_out: vec![0.0; b * cfg.n_embd],
             scores: vec![0.0; capacity],
+            attn_k_f32: vec![0.0; capacity * cfg.key_len],
+            attn_v_f32: vec![0.0; capacity * cfg.value_len],
         }
     }
 }
@@ -219,6 +225,8 @@ impl Scratch {
             router: vec![0.0; cfg.n_expert.max(1)],
             logits: vec![0.0; cfg.n_vocab],
             scores: vec![0.0; capacity],
+            attn_k_f32: vec![0.0; capacity * cfg.key_len],
+            attn_v_f32: vec![0.0; capacity * cfg.value_len],
         }
     }
 }
@@ -659,6 +667,7 @@ pub(crate) fn build_rope_freqs(cfg: &ModelConfig) -> (Vec<f32>, f32) {
     (freqs, attn_factor)
 }
 
+#[derive(Clone, Copy)]
 struct MatView<'a> {
     bytes: &'a [u8],
     rows: usize,
@@ -666,6 +675,22 @@ struct MatView<'a> {
     ty: GgmlType,
     row_bytes: usize,
 }
+
+struct SendPtr(*mut f32);
+// SAFETY: callers guarantee each parallel task writes a unique, live index.
+unsafe impl Send for SendPtr {}
+unsafe impl Sync for SendPtr {}
+impl SendPtr {
+    #[inline]
+    unsafe fn write(&self, idx: usize, value: f32) {
+        *self.0.add(idx) = value;
+    }
+}
+
+/// Minimum weight bytes in a projection before row-parallel execution on the
+/// low-latency decode pool. Below this, waking workers costs more than the
+/// serial row loop (tiny K/V projections, small models' short matrices).
+const PARALLEL_MIN_BYTES: usize = 128 * 1024;
 
 fn mat_view<'a>(gguf: &'a GgufFile, name: &str) -> Result<MatView<'a>, EngineError> {
     let (info, bytes, rows, cols) = gguf.matrix(name)?;
@@ -709,23 +734,118 @@ fn matvec_view(
     let ty = view.ty;
     let rb = view.row_bytes;
     let bytes = view.bytes;
-    let compute = |o: usize, dst: &mut f32| -> Result<(), EngineError> {
-        let start = (row_start + o) * rb;
-        let row = &bytes[start..start + rb];
-        *dst = dot_row(ty, row, x)?;
-        Ok(())
-    };
-    // Small matrices are faster serially: waking the Rayon pool costs about a
-    // millisecond, while a layer matrix of a 100M-parameter model is ~0.5 ms
-    // of work. Only large projections (e.g. the vocab head) pay for threads.
-    let work_bytes = out.len().saturating_mul(view.row_bytes);
-    if work_bytes >= 4 * 1024 * 1024 {
-        out.par_iter_mut()
-            .enumerate()
-            .try_for_each(|(o, dst)| compute(o, dst))?;
+    let work_bytes = out.len().saturating_mul(rb);
+    if work_bytes >= PARALLEL_MIN_BYTES && out.len() > 1 {
+        let out_ptr = SendPtr(out.as_mut_ptr());
+        let err_slot: std::sync::Mutex<Option<EngineError>> = std::sync::Mutex::new(None);
+        crate::par::parallel_for(out.len(), |o| {
+            let start = (row_start + o) * rb;
+            let row = &bytes[start..start + rb];
+            match dot_row(ty, row, x) {
+                // SAFETY: `o` is unique within this parallel job and `out` is
+                // valid for the duration of the call.
+                Ok(v) => unsafe {
+                    out_ptr.write(o, v);
+                },
+                Err(e) => {
+                    let mut slot = err_slot.lock().unwrap_or_else(|p| p.into_inner());
+                    if slot.is_none() {
+                        *slot = Some(EngineError::from(e));
+                    }
+                }
+            }
+        });
+        if let Some(e) = err_slot.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(e);
+        }
     } else {
         for (o, dst) in out.iter_mut().enumerate() {
-            compute(o, dst)?;
+            let start = (row_start + o) * rb;
+            let row = &bytes[start..start + rb];
+            *dst = dot_row(ty, row, x)?;
+        }
+    }
+    Ok(())
+}
+
+/// Compute several independent matvecs sharing the same input vector in one
+/// parallel region (`(name, out)` matrices must all have `x.len()` columns and
+/// `out.len()` rows).
+fn matvec_many(
+    gguf: &GgufFile,
+    outputs: &mut [(&str, &mut [f32])],
+    x: &[f32],
+) -> Result<(), EngineError> {
+    if outputs.is_empty() {
+        return Ok(());
+    }
+    let mut views: Vec<MatView<'_>> = Vec::with_capacity(outputs.len());
+    for (name, out) in outputs.iter() {
+        let view = mat_view(gguf, name)?;
+        if x.len() != view.cols {
+            return Err(EngineError::Inference(format!(
+                "matvec '{name}': input length {} does not match columns {}",
+                x.len(),
+                view.cols
+            )));
+        }
+        if out.len() != view.rows {
+            return Err(EngineError::Inference(format!(
+                "matvec '{name}': output length {} does not match rows {}",
+                out.len(),
+                view.rows
+            )));
+        }
+        views.push(view);
+    }
+    let work_bytes: usize = views
+        .iter()
+        .map(|v| v.rows.saturating_mul(v.row_bytes))
+        .sum();
+    let total_rows: usize = views.iter().map(|v| v.rows).sum();
+
+    if work_bytes >= PARALLEL_MIN_BYTES && total_rows > 1 {
+        let mut ptrs = Vec::with_capacity(views.len());
+        let mut offsets = Vec::with_capacity(views.len());
+        let mut total = 0usize;
+        for (i, (_, out)) in outputs.iter_mut().enumerate() {
+            ptrs.push(SendPtr(out.as_mut_ptr()));
+            offsets.push(total);
+            total += views[i].rows;
+        }
+        let err_slot: std::sync::Mutex<Option<EngineError>> = std::sync::Mutex::new(None);
+        crate::par::parallel_for(total, |row| {
+            let mut b = 0usize;
+            while b + 1 < offsets.len() && row >= offsets[b + 1] {
+                b += 1;
+            }
+            let local = row - offsets[b];
+            let view = &views[b];
+            let start = local * view.row_bytes;
+            let r = &view.bytes[start..start + view.row_bytes];
+            match dot_row(view.ty, r, x) {
+                // SAFETY: each global row maps to a unique output slot.
+                Ok(v) => unsafe {
+                    ptrs[b].write(local, v);
+                },
+                Err(e) => {
+                    let mut slot = err_slot.lock().unwrap_or_else(|p| p.into_inner());
+                    if slot.is_none() {
+                        *slot = Some(EngineError::from(e));
+                    }
+                }
+            }
+        });
+        if let Some(e) = err_slot.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(e);
+        }
+    } else {
+        for (view, (_, out)) in views.iter().zip(outputs.iter_mut()) {
+            for (local, dst) in out.iter_mut().enumerate() {
+                let start = local * view.row_bytes;
+                let r = &view.bytes[start..start + view.row_bytes];
+                *dst = dot_row(view.ty, r, x)?;
+            }
         }
     }
     Ok(())
@@ -1074,6 +1194,45 @@ fn apply_rope(
     }
 }
 
+/// Convert f16 KV cache rows to f32 using F16C when available.
+#[inline]
+fn convert_f16_to_f32(src: &[f16], dst: &mut [f32]) {
+    debug_assert_eq!(src.len(), dst.len());
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("f16c") {
+            // SAFETY: F16C feature detected; lengths match.
+            unsafe {
+                convert_f16_to_f32_f16c(src, dst);
+            }
+            return;
+        }
+    }
+    for (d, s) in dst.iter_mut().zip(src) {
+        *d = s.to_f32();
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "f16c")]
+unsafe fn convert_f16_to_f32_f16c(src: &[f16], dst: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let n = src.len();
+    let sp = src.as_ptr() as *const u8;
+    let dp = dst.as_mut_ptr();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let h = _mm_loadu_si128(sp.add(i * 2) as *const __m128i);
+        let f = _mm256_cvtph_ps(h);
+        _mm256_storeu_ps(dp.add(i), f);
+        i += 8;
+    }
+    while i < n {
+        *dp.add(i) = f16::from_bits(*(sp.add(i * 2) as *const u16)).to_f32();
+        i += 1;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn attention(
     q: &[f32],
@@ -1083,6 +1242,8 @@ fn attention(
     pos: usize,
     scores: &mut [f32],
     out: &mut [f32],
+    k_buf: &mut [f32],
+    v_buf: &mut [f32],
 ) {
     let n_head = cfg.n_head;
     let group = cfg.gqa_group();
@@ -1092,30 +1253,49 @@ fn attention(
     let v_dim = cfg.n_head_kv * vd;
     let scale = 1.0 / (kd as f32).sqrt();
     let n = pos + 1;
+    debug_assert!(k_buf.len() >= n * kd);
+    debug_assert!(v_buf.len() >= n * vd);
 
-    for h in 0..n_head {
-        let kvh = h / group;
-        let qh = &q[h * kd..(h + 1) * kd];
+    for kvh in 0..cfg.n_head_kv {
+        // Gather this KV head's prefix once in contiguous f32 arrays; all query
+        // heads in its GQA group reuse them instead of converting f16 per head.
         for t in 0..n {
             let k_off = t * k_dim + kvh * kd;
-            let mut dot = 0f32;
-            for i in 0..kd {
-                dot += qh[i] * k_cache[k_off + i].to_f32();
-            }
-            scores[t] = dot * scale;
-        }
-        softmax_in_place(&mut scores[..n]);
-
-        let oh = &mut out[h * vd..(h + 1) * vd];
-        oh.fill(0.0);
-        for t in 0..n {
-            let w = scores[t];
-            if w == 0.0 {
-                continue;
-            }
+            convert_f16_to_f32(
+                &k_cache[k_off..k_off + kd],
+                &mut k_buf[t * kd..(t + 1) * kd],
+            );
             let v_off = t * v_dim + kvh * vd;
-            for i in 0..vd {
-                oh[i] += w * v_cache[v_off + i].to_f32();
+            convert_f16_to_f32(
+                &v_cache[v_off..v_off + vd],
+                &mut v_buf[t * vd..(t + 1) * vd],
+            );
+        }
+        let h0 = kvh * group;
+        let h1 = ((kvh + 1) * group).min(n_head);
+        for h in h0..h1 {
+            let qh = &q[h * kd..(h + 1) * kd];
+            for t in 0..n {
+                let kb = &k_buf[t * kd..(t + 1) * kd];
+                let mut dot = 0f32;
+                for i in 0..kd {
+                    dot += qh[i] * kb[i];
+                }
+                scores[t] = dot * scale;
+            }
+            softmax_in_place(&mut scores[..n]);
+
+            let oh = &mut out[h * vd..(h + 1) * vd];
+            oh.fill(0.0);
+            for t in 0..n {
+                let w = scores[t];
+                if w == 0.0 {
+                    continue;
+                }
+                let vb = &v_buf[t * vd..(t + 1) * vd];
+                for i in 0..vd {
+                    oh[i] += w * vb[i];
+                }
             }
         }
     }
@@ -1158,30 +1338,24 @@ fn forward_layers(
             cfg.rms_eps,
             &mut scratch.norm[..n_embd],
         );
-        matvec(
+        let q_name = format!("{lp}attn_q.weight");
+        let k_name = format!("{lp}attn_k.weight");
+        let v_name = format!("{lp}attn_v.weight");
+        matvec_many(
             gguf,
-            &format!("{lp}attn_q.weight"),
+            &mut [
+                (&q_name, &mut scratch.q[..cfg.q_dim()]),
+                (&k_name, &mut scratch.k[..k_len]),
+                (&v_name, &mut scratch.v[..v_len]),
+            ],
             &scratch.norm[..n_embd],
-            &mut scratch.q,
         )?;
         if let Some(b) = &layer.q_bias {
             add_in_place(&mut scratch.q, b);
         }
-        matvec(
-            gguf,
-            &format!("{lp}attn_k.weight"),
-            &scratch.norm[..n_embd],
-            &mut scratch.k[..k_len],
-        )?;
         if let Some(b) = &layer.k_bias {
             add_in_place(&mut scratch.k[..k_len], b);
         }
-        matvec(
-            gguf,
-            &format!("{lp}attn_v.weight"),
-            &scratch.norm[..n_embd],
-            &mut scratch.v[..v_len],
-        )?;
         if let Some(b) = &layer.v_bias {
             add_in_place(&mut scratch.v[..v_len], b);
         }
@@ -1239,6 +1413,8 @@ fn forward_layers(
                 pos,
                 &mut scratch.scores,
                 &mut scratch.attn,
+                &mut scratch.attn_k_f32,
+                &mut scratch.attn_v_f32,
             );
         }
         matvec(
@@ -1317,17 +1493,15 @@ fn forward_layers(
             }
         } else {
             let ff = cfg.n_ff;
-            matvec(
+            let gate_name = format!("{lp}ffn_gate.weight");
+            let up_name = format!("{lp}ffn_up.weight");
+            matvec_many(
                 gguf,
-                &format!("{lp}ffn_gate.weight"),
+                &mut [
+                    (&gate_name, &mut scratch.ffn_gate[..ff]),
+                    (&up_name, &mut scratch.ffn_up[..ff]),
+                ],
                 &scratch.norm[..n_embd],
-                &mut scratch.ffn_gate[..ff],
-            )?;
-            matvec(
-                gguf,
-                &format!("{lp}ffn_up.weight"),
-                &scratch.norm[..n_embd],
-                &mut scratch.ffn_up[..ff],
             )?;
             for i in 0..ff {
                 scratch.ffn_act[i] = silu(scratch.ffn_gate[i]) * scratch.ffn_up[i];
@@ -1527,6 +1701,8 @@ fn run_batch_chunk(
                 pos,
                 &mut bs.scores,
                 &mut bs.attn[b * o_dim..(b + 1) * o_dim],
+                &mut bs.attn_k_f32,
+                &mut bs.attn_v_f32,
             );
         }
         matmul_batch(

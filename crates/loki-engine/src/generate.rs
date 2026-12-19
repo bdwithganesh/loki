@@ -120,6 +120,7 @@ impl HybridRunner {
         if let Err(e) = result {
             // Keep CPU and GPU KV positions in sync after a GPU failure.
             self.cpu.rewind(pos);
+            self.gpu.rewind(pos);
             return Err(e);
         }
         Ok(&self.logits)

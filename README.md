@@ -52,7 +52,16 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   have fused SIMD dequant+dot kernels use the existing per-token kernels. Batched scratch is a few
   MB per dense slot (lazy, never allocated for MoE); MoE CPU prefill stays sequential. Hybrid
   `--gpu-layers N` batches its CPU prefix with the same kernel and runs the GPU suffix per token.
-  Short-prompt CPU speed is unchanged; long-prompt prefill is ~2.2–4.4× faster (numbers below).
+  Short-prompt CPU speed is unchanged; long-prompt prefill is ~1.4–2.8× faster (numbers below).
+- **Fast CPU/hybrid decode:** decode matvecs are row-parallel above 128 KiB on a dedicated
+  low-latency persistent worker pool (`engine/src/par.rs`; caller + up to `min(logical CPUs, 12) − 1`
+  workers, override with `LOKI_THREADS`), which spins briefly between jobs and parks on a timer when
+  idle. Independent Q/K/V and gate/up projections share one parallel region (`matvec_many`). AVX2/FMA
+  dot kernels for Q4_0/Q5_0/Q8_0/Q4_K/Q6_K use 4 independent accumulators (broken FMA dependency
+  chains) and a 256-entry Q5_0 high-bit mask LUT. Attention converts each KV head's f16 cache once
+  per layer-step using F16C (`_mm256_cvtph_ps`, scalar fallback) and reuses the f32 rows across the
+  GQA query-head group. Measured ~4× faster CPU decode and ~4.4–4.8× faster hybrid decode with
+  identical greedy outputs (details below); full-GPU decode code paths are unchanged.
 - **Concurrency & prompt caching:** the engine owns a pool of sequence slots (`--max-concurrency`,
   default **6** for `loki serve`; `--slots` alias). GPU slots share one uploaded copy of the model
   weights; each slot has its own KV cache and scratch buffers. CPU slots share one mmap of the GGUF
@@ -236,9 +245,9 @@ Measured on Windows 11 / Ryzen 9 7950X (release build, greedy, spot measurements
 
 | Model | Arch / quant | Result |
 |---|---|---|
-| SmolLM2-135M-Instruct (bartowski Q4_K_M, 100 MiB) | `llama`, tied output, Q5_0/Q6_K/Q8_0/Q4_K | Raw completion `The capital of France is` → ` Paris. ...`; ~38 tok/s decode and ~49 tok/s prefill on CPU; **~198 tok/s decode on GPU f16 weights** (~179 tok/s f32), fused kernels (RTX 4080, Vulkan). The 135M instruct model's chat replies were weak/repetitive in testing; its raw completions and tokenizer round-trips are correct. |
-| Qwen2.5-0.5B-Instruct (official Q4_K_M, 469 MiB) | `qwen2`, Q/K/V biases, untied output, Q4_K/Q6_K | Raw and chat `What is the capital of France?` → `The capital of France is Paris.`; ~11–15 tok/s on CPU; **~115–155 tok/s decode on GPU** (64/128-token greedy bench, ctx 512, run-to-run variance); hybrid `--gpu-layers 8` ~18–20 tok/s, `--gpu-layers 16` ~31 tok/s. All server endpoint tests below pass on both CPU and GPU. |
-| Qwen3-0.6B (unsloth Q4_K_M, 378 MiB) | `qwen3`, QK-norm, explicit key/value length 128 | Raw completion `The capital of France is` → ` Paris. ...`; `--no-thinking` chat answers `The capital of France is **Paris**.`; thinking mode returns reasoning separately (CLI stderr, OpenAI `reasoning_content`, Anthropic `thinking` block) followed by the answer; ~12–15 tok/s on CPU, **~105–116 tok/s decode on GPU**. |
+| SmolLM2-135M-Instruct (bartowski Q4_K_M, 100 MiB) | `llama`, tied output, Q5_0/Q6_K/Q8_0/Q4_K | Raw completion `The capital of France is` → ` Paris. ...`; **~128–137 tok/s decode on CPU** (was ~31–38 before decode optimization) and **~198 tok/s decode on GPU f16 weights** (~179 tok/s f32), fused kernels (RTX 4080, Vulkan). The 135M instruct model's chat replies were weak/repetitive in testing; its raw completions and tokenizer round-trips are correct. |
+| Qwen2.5-0.5B-Instruct (official Q4_K_M, 469 MiB) | `qwen2`, Q/K/V biases, untied output, Q4_K/Q6_K | Raw and chat `What is the capital of France?` → `The capital of France is Paris.`; **~46–56 tok/s on CPU** (was ~12–15); **~115–155 tok/s decode on GPU** (64/128-token greedy bench, ctx 512, run-to-run variance); **hybrid `--gpu-layers 8` ~78–87 tok/s** f16 / ~76–83 tok/s q8_0 (was ~18–20). All server endpoint tests below pass on both CPU and GPU. |
+| Qwen3-0.6B (unsloth Q4_K_M, 378 MiB) | `qwen3`, QK-norm, explicit key/value length 128 | Raw completion `The capital of France is` → ` Paris. ...`; `--no-thinking` chat answers `The capital of France is **Paris**.`; thinking mode returns reasoning separately (CLI stderr, OpenAI `reasoning_content`, Anthropic `thinking` block) followed by the answer; **~45–51 tok/s on CPU** (was ~12–15), **~105–116 tok/s decode on GPU**. |
 
 GPU greedy outputs (16 tokens) for all three models were verified to match the CPU backend exactly,
 including after packed f16 GPU weights and kernel fusion. GPU load times in release are
@@ -312,6 +321,23 @@ f16 16.3–17.0 → 64.0–66.9 tok/s (~4×), q8_0 17.1 → 69.1 tok/s (~4×, si
 to baseline and decode still working. A 2-slot CPU server repeating a 5-token completion reported
 `cached_tokens: 0` then `4` with HTTP 200 on both calls.
 
+CPU/hybrid decode optimization (paired runs, baseline `81190dc` vs optimized release binary,
+64 decode tokens, ctx 512, temp 0):
+- CPU decode tok/s: SmolLM2-135M 31.3–32.6 → **127.6–136.6** (~4.1×); Qwen2.5-0.5B 11.9–12.0 →
+  **46.2–56.0** (~4.3×); Qwen3-0.6B 11.7–11.4 → **44.9–46.7** (~4.0×). Short 16-token outputs
+  matched baseline exactly on all three models.
+- Hybrid (`qwen2.5-0.5b-instruct --gpu-layers 8`): f16 17.6–18.1 → **84.1–86.6 tok/s** (~4.8×);
+  q8_0 17.4–18.3 → **77.8–80.1 tok/s** (~4.4×), outputs identical and decode works. Full-GPU f16
+  decode is unchanged within run-to-run noise (no GPU decode path changed outside an error-rollback
+  fix).
+- Long CPU prompt (168 tokens, ctx 1024): prompt ~48.7–50.9 → **68.2–76.0 tok/s** (~1.4–1.5×);
+  F16C/GQA attention gather also helps batched prefill. A live manager check with all changes:
+  Qwen2.5 CPU 52.8 tok/s, hybrid-8 84.0 tok/s, greedy output identical.
+- A 2-slot CPU server repeating a 5-token completion returned HTTP 200 twice with `cached_tokens`
+  0 → 4. Attention dot/softmax loops remain scalar; f16→f32 KV conversion uses F16C when available
+  and the f32 KV buffers add ~`capacity * (key_len + value_len) * 4` bytes per active scratch
+  (e.g. ~8 MB at 8192 ctx for a 128/128-head-dim model).
+
 Prompt-cache and concurrency verification (Qwen2.5-0.5B, GPU, 6 slots, ctx 1024):
 - Repeated `/v1/completions` prompt: `cached_tokens` went `0 → 4` (all but the last prompt token);
   `/completion` reported `tokens_cached: 4`; `/metrics` and `/v1/load` counters increased.
@@ -356,8 +382,12 @@ llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic
   (only prefix layers are written). Batched prefill (32-token chunks) covers full-GPU, full-CPU and
   the CPU prefix of hybrid runners; the hybrid GPU suffix and MoE CPU prefill remain token-by-token.
   CPU batching amortizes dequantization but uses scalar `dequantize_row` per weight row (a few MB
-  extra scratch per dense slot). Q8_0 GPU upload requires every uploaded matrix width to be a
-  multiple of 32 (all
+  extra scratch per dense slot, plus f32 attention KV gather buffers). CPU decode uses a dedicated
+  low-latency pool defaulting to `min(logical CPUs, 12)` threads total (override with `LOKI_THREADS`;
+  no `--threads` CLI flag); its workers spin briefly between jobs and park on a 5 ms timer when idle,
+  and Rayon remains the pool for batched prefill (`RAYON_NUM_THREADS`). Attention dot/softmax loops
+  are scalar (f16→f32 conversion is F16C-accelerated where available). Q8_0 GPU upload requires
+  every uploaded matrix width to be a multiple of 32 (all
   three test models satisfy this; otherwise loading fails with a clear error suggesting f16/f32), is
   quantized on the CPU in parallel at load time (Qwen2.5-0.5B ~3.1 s vs ~8.8 s serial), and can shift
   greedy tokens on close logit ties (observed once on Qwen3-0.6B). There is no pinned host cache or
