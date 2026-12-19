@@ -62,11 +62,14 @@ removed from current ggml/GGUF (`Q4_0_4_4`/`4_8`/`8_8`, `IQ4_NL_4_4`/`4_8`/`8_8`
 neither decodable nor encodable. `loki quantize <model> --to <type> [--output PATH] [--force]`
 (`loki-gguf/src/quantize.rs::quantize_gguf`) rewrites a GGUF into one live target type, preserves all
 metadata, copies 1-D tensors and matrices whose row length is not divisible by the target block size
-unchanged (reported in the summary), row-parallelizes re-encoding with Rayon, refuses
-input==output and existing output without `--force`, and streams the output GGUF v3. Single-type
-targets only (no llama.cpp multi-type recipes like `Q4_K_M` or imatrix calibration); source
+unchanged (reported in the summary), uses a serial fast path with one reused row buffer for small
+tensors and row-parallelizes larger tensors with Rayon, refuses input==output and existing output
+without `--force`, and streams the output GGUF v3. Single-type targets only (no llama.cpp multi-type
+recipes like `Q4_K_M` or imatrix calibration); source
 `general.file_type`/`general.quantization_version` metadata is left unchanged; peak RAM ≈ output
-tensor bytes; IQ/ternary encoders are brute-force and slow on large models.
+tensor bytes (encoded tensors are held in memory until streamed; tensors whose source rows are
+misaligned to the source block size fall back to whole-tensor f32 dequantize + encode, a temporary
+~4 bytes/value spike for that tensor); IQ/ternary encoders are brute-force and slow on large models.
 
 ## Feature parity table
 
@@ -109,7 +112,7 @@ tensor bytes; IQ/ternary encoders are brute-force and slow on large models.
 | mirostat, typical_p, tfs_z, dynatemp, xtc, DRY, dynamic temperature, `logit_bias`, `top_n_sigma` | **Not ported.** |
 | `n > 1`, `best_of` | Rejected with `400`; one completion per request. |
 | Assistant prefill (Chat Completions trailing assistant, Anthropic prefill) | Anthropic final text-only assistant message is treated as prefill; Chat Completions prefill is not special-cased. |
-| Tool-call parsing (Qwen `<tool_call>` markup, malformed recovery, code-fence handling, streaming tool deltas) | **Partially ported.** `crates/loki-serve/src/tools.rs` parses `<tool_call>` blocks containing one or more `{"name","arguments"}` JSON objects (compact/pretty JSON, nested braces, escaped quotes, multiple blocks; malformed blocks stay literal text) into OpenAI `message.tool_calls` + `finish_reason:"tool_calls"` (stream `delta.tool_calls`) and Anthropic `tool_use` blocks with `input` objects + `stop_reason:"tool_use"` (stream `content_block_start`/`input_json_delta`/`content_block_stop`). Enabled only when `tools` are present and `tool_choice != "none"`. Streaming emits text live but holds tool blocks and emits arguments in one delta at finish. **Not ported:** bare JSON without tags, Llama-3 `python_tag`/Mistral `[TOOL_CALLS]` formats, code-fence-wrapped JSON, per-token argument delta streaming. |
+| Tool-call parsing (Qwen `<tool_call>` markup, malformed recovery, code-fence handling, streaming tool deltas) | **Partially ported.** `crates/loki-serve/src/tools.rs` parses `<tool_call>` blocks containing one or more `{"name","arguments"}` JSON objects (compact/pretty JSON, nested braces, escaped quotes, multiple blocks; malformed blocks stay literal text) into OpenAI `message.tool_calls` + `finish_reason:"tool_calls"` (stream `delta.tool_calls`) and Anthropic `tool_use` blocks with `input` objects + `stop_reason:"tool_use"` (stream `content_block_start`/`input_json_delta`/`content_block_stop`). Enabled only when `tools` are present and `tool_choice != "none"`. Streaming emits text live but holds tool blocks and emits arguments in one delta at finish; streamed remaining text matches non-stream whitespace (interior whitespace around stripped blocks preserved, outer whitespace trimmed when calls are found, malformed blocks literal). Close-tag scanning is string/escape aware and incremental/linear. **Not ported:** bare JSON without tags, Llama-3 `python_tag`/Mistral `[TOOL_CALLS]` formats, code-fence-wrapped JSON, per-token argument delta streaming. |
 | Grammar/tool-constraint enforcement on `tool_choice` | **Not ported.** `tool_choice: "none"` disables tool-call parsing; otherwise `tool_choice` is passed to the template as a hint but does not constrain generation. |
 
 ### Tokenizer & chat templates
@@ -121,7 +124,7 @@ tensor bytes; IQ/ternary encoders are brute-force and slow on large models.
 | Pre-tokenizer patterns | Embedded regexes chosen by `tokenizer.ggml.pre`: GPT-2, Llama-3, Qwen2/Qwen3. Other custom pre-tokenizers fall back to GPT-2 pattern. |
 | SentencePiece (UGM) tokenization | Implemented for llama-style SPM (merge/score ranking, byte-fallback tokens, added-space prefix). |
 | Streaming decode with split UTF-8 | Implemented. |
-| Jinja chat templates | Implemented via minijinja (`raise_exception`, `strftime_now`; `tojson` via minijinja `json`). The serve layer retries failed renders when the error is a missing `.strip()`/`.lstrip()`/`.rstrip()` method by rewriting those calls to `trim` (slightly stronger than Python's newline-only strip; needed for Qwen3 tool-history templates). Other unsupported Jinja/Python methods fail with `Template` error. |
+| Jinja chat templates | Implemented via minijinja (`raise_exception`, `strftime_now`; `tojson` via minijinja `json`). The serve layer retries failed renders when the error is a missing `.strip()`/`.lstrip()`/`.rstrip()` method by rewriting supported calls (no argument or one literal `'\n'`, `"\n"`, `' '`, or `" "` argument) outside string literals and `{# ... #}` comments to `trim` (`trim` is stronger than Python's exact strip, and both ends for `lstrip`/`rstrip`; needed for Qwen3 tool-history templates). Other argument/method forms and unsupported Jinja/Python methods still fail with a `Template` error. |
 | ChatML fallback when no template | Implemented. |
 | Tool templates (`tools`, `tool_choice` variables) | `tools` is passed to the template; `tool_choice` is not interpreted by the engine (serve disables call parsing for `"none"`). Generated `<tool_call>` markup is parsed by the serve layer into OpenAI/Anthropic tool-call structures. |
 
@@ -179,19 +182,22 @@ for single-target re-encoding, not upstream's recipes/imatrix tooling).
 
 ## Verification
 
-- `cargo test --workspace`: 123 unit tests pass (GGUF 54, CLI 4, tokenizer 5, engine 20, registry 4,
-  server 36). Tests include AVX2-vs-scalar equivalence for the five SIMD dot kernels plus the batch
+- `cargo test --workspace`: 138 unit tests pass (GGUF 63, CLI 4, tokenizer 5, engine 22, registry 4,
+  server 40). Tests include AVX2-vs-scalar equivalence for the five SIMD dot kernels plus the batch
   f32 AVX2 kernel, batched matmul vs per-token parity across quant types/batch sizes (including the
   parallel+transpose path), hand-derived
   dequantizer tests for all newly added quant types (Q8_1, Q8_K, IQ1_S/M, IQ2_XXS/XS/S, IQ3_XXS/S,
   TQ1_0, TQ2_0, PTQ1_0, MXFP4, NVFP4, Q1_0, Q2_0) plus table sanity and `dot_row` parity checks,
   round-trip encode→dequantize tests with relative-RMSE tolerances for every supported type, exact
   packing tests for K-quants / ternary / FP4 / IQ blocks and even-parity sign masks, Q5_K/Q6_K
-  regression tests, GGUF re-quantizer tests (metadata/tensor preservation, overwrite and same-path
-  protection, row-parallel order, strict incompatibility, streaming writer parity), CLI quantize
-  target parsing, tokenizer round-trips (including streaming special-token preservation),
-  chat/thinking/stop parsing, resumable local downloads, server message/block conversion, sampling
-  validation, readiness/auth middleware, prompt-cache/prefill helpers, and device parsing.
+  regression tests, malformed-GGUF checked-size overflow rejection, builder alignment
+  metadata/`with_alignment` validation, GGUF re-quantizer tests (metadata/tensor preservation,
+  overwrite and same-path protection, row-parallel order, small/large serial-parallel parity, strict
+  incompatibility, streaming writer parity), CLI quantize target parsing, tokenizer round-trips
+  (including streaming special-token preservation), chat/thinking/stop parsing, resumable local
+  downloads, server message/block conversion, sampling validation, readiness/auth middleware,
+  prompt-cache/prefill helpers, device parsing, and tool-call parser tests (streaming/non-stream
+  whitespace parity across chunkings, pathological markup, template strip compatibility).
 - **`loki quantize` verified on real models:** converting `smollm2-135m-instruct` Q4_K_M → Q8_0 took
   0.52 s (100.57 → 138.10 MiB; 196 tensors re-encoded, 76 copied unchanged [15 already Q8_0 + 61
   non-matrix], 0 kept incompatible; 272 tensors total) and greedy output matched the original model
@@ -201,7 +207,10 @@ for single-target re-encoding, not upstream's recipes/imatrix tooling).
   `token_embd.weight`, `output.weight`, q/k/v/o and gate/up; FFN-down rows of 4864 were converted);
   the mixed-type output loaded and produced coherent greedy text. CLI failure cases verified:
   existing output without `--force`, unknown target (lists valid types), input==output with
-  `--force` (file unchanged), and `--force` overwrite with hyphen/case alias (`--to Q8-0`).
+  `--force` (file unchanged), and `--force` overwrite with hyphen/case alias (`--to Q8-0`). A
+  malformed 96-byte GGUF declaring tensor dims `[2^61, 2]` as F32 (overflowing the byte-size
+  calculation) is rejected with exit code 1 and `quantization error: byte size overflow for F32
+  with 4611686018427387904 values`, leaving no output file (previously `capacity overflow` panic).
 - **GPU backend verified on NVIDIA GeForce RTX 4080 (Vulkan, release build):** after kernel fusion
   and packed f16 GPU weights — SmolLM2-135M ~198 tok/s decode (f16) / ~179 (f32); Qwen2.5-0.5B
   ~115–155 tok/s; Qwen3-0.6B ~105–116 tok/s (64-token greedy bench, ctx 512, spot/variable runs).
@@ -266,9 +275,11 @@ for single-target re-encoding, not upstream's recipes/imatrix tooling).
   produced `message_start` → `content_block_start(tool_use)` → `input_json_delta` →
   `content_block_stop` → `message_delta(stop_reason:"tool_use")` → `message_stop`. Two-turn
   histories (assistant tool call + tool result) returned HTTP 200 final answers on both APIs; plain
-  no-tool chat and `/v1/completions` were unchanged. Serve tests: 36 pass (23 new parser/API/SSE
-  tests). A serve-side template fallback rewrites `.strip()/.lstrip()/.rstrip()` to `trim` when
-  minijinja reports the missing method (needed for Qwen3 tool-history templates).
+  no-tool chat and `/v1/completions` were unchanged. Serve tests: 40 pass (27 new
+  parser/API/SSE/template tests). A serve-side template fallback rewrites supported
+  `.strip`/`.lstrip`/`.rstrip` calls (no argument or one literal `'\n'`, `"\n"`, `' '`, or `" "`
+  argument, outside strings/comments) to `trim` when minijinja reports the missing method (needed
+  for Qwen3 tool-history templates; `trim` is stronger than Python's exact strip).
 - **Prompt cache & 6-agent concurrency verified (Qwen2.5-0.5B, GPU, 6 slots, ctx 1024):** repeated
   completion reused 4 cached prompt tokens; multi-turn chat reused 40; Anthropic reported
   `cache_read_input_tokens: 35`; `/v1/cache/clear` cleared slot caches; six concurrent agents all

@@ -25,6 +25,12 @@ use memmap2::Mmap;
 use thiserror::Error;
 
 pub const GGUF_MAGIC: u32 = 0x4655_4747; // "GGUF" little-endian
+pub(crate) const GGUF_DEFAULT_ALIGNMENT: u64 = 32;
+pub(crate) const GGUF_MAX_ALIGNMENT: u64 = 1 << 20;
+
+pub(crate) fn valid_gguf_alignment(alignment: u64) -> bool {
+    alignment > 0 && alignment.is_power_of_two() && alignment <= GGUF_MAX_ALIGNMENT
+}
 
 #[derive(Debug, Error)]
 pub enum GgufError {
@@ -68,6 +74,8 @@ pub enum GgufError {
     OutputExists(PathBuf),
     #[error("tensor '{name}' cannot be quantized: {reason}")]
     IncompatibleTensor { name: String, reason: String },
+    #[error("invalid alignment: {0}")]
+    InvalidAlignment(String),
 }
 
 /// A typed GGUF metadata value.
@@ -427,10 +435,6 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn align_up(value: usize, alignment: usize) -> usize {
-    value.div_ceil(alignment) * alignment
-}
-
 impl GgufFile {
     /// Memory-map and parse a GGUF file from disk.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, GgufError> {
@@ -532,9 +536,12 @@ impl GgufFile {
         let alignment = metadata
             .get("general.alignment")
             .and_then(|v| v.as_u64())
-            .filter(|a| *a > 0 && a.is_power_of_two() && *a <= 1 << 20)
-            .unwrap_or(32) as usize;
-        let mut data_offset = align_up(cur.pos, alignment);
+            .filter(|a| valid_gguf_alignment(*a))
+            .unwrap_or(GGUF_DEFAULT_ALIGNMENT) as usize;
+        let mut data_offset = cur
+            .pos
+            .checked_next_multiple_of(alignment)
+            .ok_or(GgufError::UnexpectedEof("tensor data"))?;
         if data_offset > bytes.len() {
             if tensors.is_empty() {
                 // Tolerate a header-only file without trailing alignment padding.
@@ -672,9 +679,20 @@ impl GgufFile {
     }
 
     pub fn tensor_bytes_of(&self, info: &TensorInfo) -> Result<&[u8], GgufError> {
-        let start = self.data_offset + info.offset as usize;
-        let end = start + info.byte_len as usize;
-        Ok(&self.storage[start..end])
+        let offset = usize::try_from(info.offset)
+            .map_err(|_| GgufError::BadTensorShape(info.name.clone()))?;
+        let len = usize::try_from(info.byte_len)
+            .map_err(|_| GgufError::BadTensorShape(info.name.clone()))?;
+        let start = self
+            .data_offset
+            .checked_add(offset)
+            .ok_or_else(|| GgufError::BadTensorShape(info.name.clone()))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| GgufError::BadTensorShape(info.name.clone()))?;
+        self.storage
+            .get(start..end)
+            .ok_or_else(|| GgufError::BadTensorShape(info.name.clone()))
     }
 
     /// Dequantize a full tensor to f32.
@@ -683,7 +701,9 @@ impl GgufFile {
             .tensor(name)
             .ok_or_else(|| GgufError::TensorNotFound(name.to_string()))?;
         let bytes = self.tensor_bytes_of(info)?;
-        Ok(dequantize_tensor(info.ty, bytes, info.numel as usize)?)
+        let numel = usize::try_from(info.numel)
+            .map_err(|_| GgufError::BadTensorShape(info.name.clone()))?;
+        Ok(dequantize_tensor(info.ty, bytes, numel)?)
     }
 
     /// Dequantize one row (0-based, along `ne1..` dimensions) of a matrix tensor.
@@ -691,7 +711,8 @@ impl GgufFile {
         let info = self
             .tensor(name)
             .ok_or_else(|| GgufError::TensorNotFound(name.to_string()))?;
-        let cols = info.cols() as usize;
+        let cols = usize::try_from(info.cols())
+            .map_err(|_| GgufError::BadTensorShape(info.name.clone()))?;
         let bs = info.ty.block_size();
         let ts = info.ty.type_size();
         if cols % bs != 0 {
@@ -702,11 +723,24 @@ impl GgufFile {
             }
             .into());
         }
-        let row_bytes = cols / bs * ts;
+        let row_bytes = (cols / bs)
+            .checked_mul(ts)
+            .ok_or_else(|| QuantError::SizeOverflow {
+                ty: info.ty,
+                numel: cols as u64,
+            })?;
         let bytes = self.tensor_bytes_of(info)?;
-        let start = row * row_bytes;
+        let start = row
+            .checked_mul(row_bytes)
+            .ok_or_else(|| GgufError::BadTensorShape(info.name.clone()))?;
+        let end = start
+            .checked_add(row_bytes)
+            .ok_or_else(|| GgufError::BadTensorShape(info.name.clone()))?;
+        let row_bytes = bytes
+            .get(start..end)
+            .ok_or_else(|| GgufError::BadTensorShape(info.name.clone()))?;
         let mut out = vec![0f32; cols];
-        dequantize_row(info.ty, &bytes[start..start + row_bytes], &mut out)?;
+        dequantize_row(info.ty, row_bytes, &mut out)?;
         Ok(out)
     }
 
@@ -719,7 +753,11 @@ impl GgufFile {
             return Err(GgufError::NotMatrix(name.to_string()));
         }
         let bytes = self.tensor_bytes_of(info)?;
-        Ok((info, bytes, info.rows() as usize, info.cols() as usize))
+        let rows = usize::try_from(info.rows())
+            .map_err(|_| GgufError::BadTensorShape(info.name.clone()))?;
+        let cols = usize::try_from(info.cols())
+            .map_err(|_| GgufError::BadTensorShape(info.name.clone()))?;
+        Ok((info, bytes, rows, cols))
     }
 }
 
@@ -806,5 +844,83 @@ mod tests {
             GgufFile::from_bytes(bytes),
             Err(GgufError::UnexpectedEof("tensor data"))
         ));
+    }
+
+    fn synthetic_tensor_header(dims: &[u64], ty: GgmlType) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes()); // tensor count
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // metadata count
+        bytes.extend_from_slice(&1u64.to_le_bytes()); // name length
+        bytes.push(b't');
+        bytes.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+        for d in dims {
+            bytes.extend_from_slice(&d.to_le_bytes());
+        }
+        bytes.extend_from_slice(&ty.id().to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes()); // tensor offset
+        while bytes.len() % 32 != 0 {
+            bytes.push(0);
+        }
+        bytes
+    }
+
+    #[test]
+    fn rejects_overflowing_tensor_sizes() {
+        // 2^61 * 2 f32 values = 2^64 bytes, which wraps to 0 without checked math.
+        let bytes = synthetic_tensor_header(&[1 << 61, 2], GgmlType::F32);
+        match GgufFile::from_bytes(bytes) {
+            Err(GgufError::Quant(QuantError::SizeOverflow { ty, numel })) => {
+                assert_eq!(ty, GgmlType::F32);
+                assert_eq!(numel, 1 << 62);
+            }
+            other => panic!("expected size overflow, got {other:?}"),
+        }
+
+        // Element-count overflow in dims is rejected before byte sizing.
+        let bytes = synthetic_tensor_header(&[u64::MAX, 2], GgmlType::F16);
+        assert!(matches!(
+            GgufFile::from_bytes(bytes),
+            Err(GgufError::BadTensorShape(_))
+        ));
+
+        // Block formats with >1 byte/value also overflow u64 byte sizes.
+        let q8_numel = u64::MAX - (u64::MAX % GgmlType::Q8_0.block_size() as u64);
+        let bytes = synthetic_tensor_header(&[q8_numel], GgmlType::Q8_0);
+        assert!(matches!(
+            GgufFile::from_bytes(bytes),
+            Err(GgufError::Quant(QuantError::SizeOverflow {
+                ty: GgmlType::Q8_0,
+                ..
+            }))
+        ));
+
+        // F64 with overflowing byte size.
+        let bytes = synthetic_tensor_header(&[1 << 61], GgmlType::F64);
+        assert!(matches!(
+            GgufFile::from_bytes(bytes),
+            Err(GgufError::Quant(QuantError::SizeOverflow {
+                ty: GgmlType::F64,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn builder_refuses_overflowing_tensor_shapes() {
+        let mut b = GgufBuilder::new();
+        b.add_tensor("huge", &[1 << 61, 2], GgmlType::F32, Vec::new());
+        assert!(matches!(
+            b.build(),
+            Err(GgufError::Quant(QuantError::SizeOverflow {
+                ty: GgmlType::F32,
+                ..
+            }))
+        ));
+
+        let mut b = GgufBuilder::new();
+        b.add_tensor("huge", &[u64::MAX, 2], GgmlType::F16, Vec::new());
+        assert!(matches!(b.build(), Err(GgufError::BadTensorShape(_))));
     }
 }

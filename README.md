@@ -81,9 +81,15 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   `content_block_start` / `input_json_delta` / `content_block_stop` events. Parsing only runs when
   the request supplies non-empty `tools` and `tool_choice` is not `"none"`; assistant tool calls
   plus `role:"tool"`/`tool_call_id` (OpenAI) and `tool_use`/`tool_result` (Anthropic) history
-  round-trips through the chat templates. A serve-side compatibility fallback rewrites
-  `.strip()`/`.lstrip()`/`.rstrip()` used by some templates (e.g. Qwen3 tool history) to Jinja
-  `trim` when minijinja reports the missing string method.
+  round-trips through the chat templates. Streaming and non-stream parsing produce the same
+  remaining text whitespace: interior whitespace around stripped blocks is preserved, outer
+  whitespace is trimmed when calls are found, and malformed blocks stay literal. A serve-side
+  compatibility fallback rewrites supported Python string-strip calls (`.strip`, `.lstrip`, or
+  `.rstrip` with no argument or one literal `'\n'`, `"\n"`, `' '`, or `" "` argument, outside Jinja
+  string literals and `{# ... #}` comments) to the Jinja `trim` filter when minijinja reports the
+  missing string method; `trim` is stronger than Python's exact strip (it trims all surrounding
+  whitespace, and both ends for `lstrip`/`rstrip`), and other method/argument forms still fail with
+  a template error.
 - **Sampling:** temperature, top-k, top-p, min-p, repetition / frequency / presence penalties,
   deterministic seeds, stop strings and stop token ids, `ignore_eos`.
 - **Server:** OpenAI `/v1/chat/completions`, `/v1/completions`; Anthropic `/v1/messages`,
@@ -365,9 +371,13 @@ llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic
   tooling encoders — valid layouts, not llama.cpp's imatrix-tuned quantizers — so compression
   quality is lower on outlier-heavy blocks; IQ/ternary brute-force encoders are slow on large
   models; `general.file_type`/`general.quantization_version` metadata is copied from the source
-  unchanged; output is always GGUF v3; peak RAM ≈ output tensor bytes (input is mmap'd, output is
-  streamed). No SIMD kernels yet for the newer IQ/TQ/MXFP4/NVFP4/Q1/Q2/PTQ types (they use the
-  portable dequantize+dot path).
+  unchanged; output is always GGUF v3. Peak RAM is roughly the output tensor bytes: input is
+  mmap'd and the output is streamed to disk, but encoded tensors are held in memory until written;
+  tensors whose source rows are misaligned to the source block size fall back to whole-tensor f32
+  dequantization + re-encoding, adding a temporary spike of ~4 bytes per value for that tensor.
+  Small tensors use a serial encode path with one reused row buffer; larger tensors are
+  row-parallelized with Rayon. No SIMD kernels yet for the newer IQ/TQ/MXFP4/NVFP4/Q1/Q2/PTQ types
+  (they use the portable dequantize+dot path).
 - No KV quantization beyond f16 (GPU packed f16, CPU f16), slot save/restore, speculative decoding,
   LoRA, structured-output grammars, logprobs, reranking, vision/audio, Responses API, embeddings,
   multi-model router, or WebUI.
@@ -379,7 +389,9 @@ llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic
   grammar/`tool_choice` constraint enforcement are not implemented (`tool_choice: "none"` disables
   parsing; other `tool_choice` values do not constrain the model). Streaming holds tool-call payloads
   until the block/stream ends (text around calls streams live) and emits each call's arguments in a
-  single delta rather than incremental argument JSON deltas. Malformed blocks are returned as text.
+  single delta rather than incremental argument JSON deltas. Malformed blocks are returned as text;
+  unclosed blocks/partial tags are emitted at stream end, and streamed remaining text matches
+  non-stream parsing (interior whitespace preserved, outer whitespace trimmed when calls exist).
 
 See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported upstream features.
 
@@ -389,12 +401,14 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (123 workspace tests) cover GGUF round-trips and bounds checks, dequantizers and encoders
-for every supported quant type, the GGUF re-quantizer (metadata/tensor preservation, overwrite/same-
-path protection, row-parallel order, strict incompatibility), CLI target parsing, AVX2-vs-scalar dot
+Unit tests (138 workspace tests) cover GGUF round-trips/bounds and size-overflow rejection,
+dequantizers and encoders for every supported quant type, builder alignment validation, the GGUF
+re-quantizer (metadata/tensor preservation, overwrite/same-path protection, row-parallel order,
+small/large serial-parallel parity, strict incompatibility), CLI target parsing, AVX2-vs-scalar dot
 kernels (including batch f32 dot), batched matmul vs per-token parity for several quant types,
 BPE/SPM tokenizers, sampling, thinking parsing, stop-prefix withholding, chat templates, tool-call
-parsing/SSE, prompt-cache/prefill helpers, and the resumable downloader.
+parsing/SSE (streaming/non-stream whitespace parity and pathological markup), prompt-cache/prefill
+helpers, and the resumable downloader.
 
 ## License
 

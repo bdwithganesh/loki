@@ -125,18 +125,94 @@ pub fn openai_finish_reason(reason: loki_engine::FinishReason) -> &'static str {
     }
 }
 
+/// Match a supported Python string-strip call starting at `rest` (which must
+/// begin with `.`) and return its byte length.
+///
+/// Supported forms are `.strip`/`.lstrip`/`.rstrip` with either no argument or
+/// one literal argument `'\n'`, `"\n"`, `' '`, or `" "`.
+fn match_strip_method(rest: &str) -> Option<usize> {
+    let after_dot = rest.strip_prefix('.')?;
+    for name in ["strip", "lstrip", "rstrip"] {
+        let Some(after_name) = after_dot.strip_prefix(name) else {
+            continue;
+        };
+        let Some(after_open) = after_name.strip_prefix('(') else {
+            continue;
+        };
+        for arg in ["", "'\\n'", "\"\\n\"", "' '", "\" \""] {
+            let Some(after_arg) = after_open.strip_prefix(arg) else {
+                continue;
+            };
+            if after_arg.starts_with(')') {
+                return Some(1 + name.len() + 1 + arg.len() + 1);
+            }
+        }
+    }
+    None
+}
+
+/// Rewrite supported Python string-strip calls into Jinja's `trim` filter,
+/// skipping single/double-quoted string literals and `{# ... #}` comments so
+/// literal text is never altered.
+///
+/// The rewrite maps `.strip()`, `.strip('\n')`, `.strip("\n")`, `.strip(' ')`,
+/// `.strip(" ")` and all corresponding `.lstrip`/`.rstrip` forms to `|trim`.
+/// `trim` is stronger than Python's exact strip (it removes all surrounding
+/// whitespace and trims both ends for `lstrip`/`rstrip`), which is acceptable
+/// for chat-template compatibility.
 fn patch_jinja_string_methods(template: &str) -> String {
-    template
-        .replace(".lstrip('\\n')", "|trim")
-        .replace(".rstrip('\\n')", "|trim")
-        .replace(".strip('\\n')", "|trim")
-        .replace(".strip()", "|trim")
+    let bytes = template.as_bytes();
+    let mut out = String::with_capacity(template.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Skip Jinja comments verbatim.
+        if bytes[i] == b'{' && bytes.get(i + 1) == Some(&b'#') {
+            let end = template[i + 2..]
+                .find("#}")
+                .map(|rel| i + 2 + rel + 2)
+                .unwrap_or(bytes.len());
+            out.push_str(&template[i..end]);
+            i = end;
+            continue;
+        }
+        // Skip single/double-quoted string literals verbatim, honoring
+        // backslash escapes.
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            let quote = bytes[i];
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else {
+                    i += 1;
+                    if b == quote {
+                        break;
+                    }
+                }
+            }
+            out.push_str(&template[start..i]);
+            continue;
+        }
+        if bytes[i] == b'.' {
+            if let Some(consumed) = match_strip_method(&template[i..]) {
+                out.push_str("|trim");
+                i += consumed;
+                continue;
+            }
+        }
+        let ch = template[i..].chars().next().expect("valid char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// Render chat messages, retrying once with Python string-method compatibility
-/// rewrites when the embedded template uses `.strip()`/`.lstrip()`/`.rstrip()`
-/// methods that minijinja does not implement (e.g. Qwen3 templates when tool
-/// history contains assistant messages).
+/// rewrites when the embedded template uses supported `.strip()`/`.lstrip()`/
+/// `.rstrip()` forms that minijinja does not implement (e.g. Qwen3 templates
+/// when tool history contains assistant messages).
 pub(crate) fn render_chat_compat(
     engine: &loki_engine::Engine,
     messages: &[loki_engine::ChatMessage],
@@ -173,5 +249,39 @@ mod tests {
             out,
             "{{ (m.split('</think>')|last)|trim }}\n{% if not r|trim == '' %}{{ r|trim }}{% endif %}"
         );
+    }
+
+    #[test]
+    fn patches_all_supported_strip_forms_and_quotes() {
+        let tpl = r#"{{ a.strip() }}|{{ a.strip('\n') }}|{{ a.strip("\n") }}|{{ a.strip(' ') }}|{{ a.strip(" ") }}|{{ a.lstrip() }}|{{ a.lstrip('\n') }}|{{ a.lstrip("\n") }}|{{ a.lstrip(' ') }}|{{ a.lstrip(" ") }}|{{ a.rstrip() }}|{{ a.rstrip('\n') }}|{{ a.rstrip("\n") }}|{{ a.rstrip(' ') }}|{{ a.rstrip(" ") }}"#;
+        let out = patch_jinja_string_methods(tpl);
+        let expected = "{{ a|trim }}|{{ a|trim }}|{{ a|trim }}|{{ a|trim }}|{{ a|trim }}|{{ a|trim }}|{{ a|trim }}|{{ a|trim }}|{{ a|trim }}|{{ a|trim }}|{{ a|trim }}|{{ a|trim }}|{{ a|trim }}|{{ a|trim }}|{{ a|trim }}";
+        assert_eq!(out, expected);
+        assert_eq!(out.matches("|trim").count(), 15);
+        assert!(!out.contains(".strip("));
+        assert!(!out.contains(".lstrip("));
+        assert!(!out.contains(".rstrip("));
+    }
+
+    #[test]
+    fn leaves_strings_comments_and_unsupported_forms_untouched() {
+        let tpl = r#"{{ "literal .strip() in double" }} {{ 'literal .lstrip("\n") in single' }} {# comment .strip() .lstrip() .rstrip("\n") #}{{ name.strip() }}{{ x.strip('\t') }}{{ x.strip("xy") }}{{ x.strip(None) }}"#;
+        let out = patch_jinja_string_methods(tpl);
+        let expected = r#"{{ "literal .strip() in double" }} {{ 'literal .lstrip("\n") in single' }} {# comment .strip() .lstrip() .rstrip("\n") #}{{ name|trim }}{{ x.strip('\t') }}{{ x.strip("xy") }}{{ x.strip(None) }}"#;
+        assert_eq!(out, expected);
+
+        // Escaped quotes inside double-quoted strings must not end the string early.
+        let tpl = r#"{{ "say \" .strip() \" here" }} {{ real.strip("\"") }}"#;
+        let out = patch_jinja_string_methods(tpl);
+        assert_eq!(out, tpl);
+
+        // Unterminated strings/comments are preserved verbatim without panicking.
+        for unterminated in [
+            "{{ 'unterminated .strip()",
+            "{{ \"unterminated .lstrip('\\n')",
+            "{# unterminated comment .strip()",
+        ] {
+            assert_eq!(patch_jinja_string_methods(unterminated), unterminated);
+        }
     }
 }
