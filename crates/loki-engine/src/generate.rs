@@ -771,6 +771,11 @@ struct SlotPool {
     busy: Vec<bool>,
     /// Token prefix currently resident in each slot's KV cache.
     cache_tokens: Vec<Vec<u32>>,
+    /// Auto-persist state per slot: `Some(tokens)` means the slot's on-disk auto-persist file is
+    /// known to hold exactly this token sequence (an empty vector means no file), so a request
+    /// ending with the same tokens can skip the snapshot readback/checksum/write. `None` means
+    /// the on-disk state is unknown or stale; the next slot drop rewrites or removes it.
+    persisted_tokens: Vec<Option<Vec<u32>>>,
 }
 
 /// Mutable state of the optional draft GGUF model (CPU runner, own KV cache).
@@ -1304,20 +1309,36 @@ struct SlotGuard<'a> {
 impl Drop for SlotGuard<'_> {
     fn drop(&mut self) {
         let tokens = std::mem::take(&mut self.kv_tokens);
+        // Persist only when the slot's auto-persist file is not already known to hold exactly
+        // these tokens. This skips the full KV readback/checksum/fsync for identical repeated
+        // requests and for zero-token cancellations that never mutated the cache. The
+        // "already persisted" check and the final bookkeeping are serialized by the pool mutex;
+        // the expensive snapshot readback and file write run without holding it.
+        let mut persisted_update: Option<Option<Vec<u32>>> = None;
         if self.inner.prompt_cache {
             if let Some(dir) = &self.inner.prompt_cache_dir {
-                let path = slot_cache::auto_cache_path(dir, self.inner.fingerprint, self.index);
-                let result = if tokens.is_empty() {
-                    slot_cache::remove_snapshot_file(&path)
-                } else {
-                    build_slot_snapshot(self.inner, &mut *self.runner, &tokens)
-                        .and_then(|(_, bytes)| slot_cache::write_snapshot_file(&path, &bytes))
+                let up_to_date = {
+                    let pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
+                    matches!(&pool.persisted_tokens[self.index], Some(saved) if saved == &tokens)
                 };
-                if let Err(e) = result {
-                    self.inner.warn(format!(
-                        "failed to persist prompt cache '{}': {e}",
-                        path.display()
-                    ));
+                if !up_to_date {
+                    let path = slot_cache::auto_cache_path(dir, self.inner.fingerprint, self.index);
+                    let result = if tokens.is_empty() {
+                        slot_cache::remove_snapshot_file(&path)
+                    } else {
+                        write_slot_snapshot(self.inner, &mut *self.runner, &tokens, &path)
+                            .map(|_| ())
+                    };
+                    match result {
+                        Ok(()) => persisted_update = Some(Some(tokens.clone())),
+                        Err(e) => {
+                            persisted_update = Some(None);
+                            self.inner.warn(format!(
+                                "failed to persist prompt cache '{}': {e}",
+                                path.display()
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -1326,6 +1347,9 @@ impl Drop for SlotGuard<'_> {
             pool.cache_tokens[self.index] = tokens;
         } else {
             pool.cache_tokens[self.index].clear();
+        }
+        if let Some(update) = persisted_update {
+            pool.persisted_tokens[self.index] = update;
         }
         pool.busy[self.index] = false;
         pool.free.push(self.index);
@@ -1346,13 +1370,19 @@ fn slot_snapshot_info(header: &SnapshotHeader, file_bytes: u64) -> SlotSnapshotI
     }
 }
 
-/// Build a complete snapshot file (header + token ids + KV rows) for the
-/// given runner and cached token prefix.
-fn build_slot_snapshot(
+/// Write a complete snapshot file (header + token ids + KV rows) for the given runner and
+/// cached token prefix to `path` (sibling temp file + fsync + atomic replace).
+///
+/// The token table and the KV payload are streamed as separate segments by
+/// [`slot_cache::write_snapshot_parts`], so the KV bytes are never copied into an intermediate
+/// payload buffer or file-sized output buffer. Returns the header (with checksum) and total file
+/// size.
+fn write_slot_snapshot(
     inner: &Inner,
     runner: &mut RunnerBackend,
     tokens: &[u32],
-) -> Result<(SnapshotHeader, Vec<u8>), EngineError> {
+    path: &Path,
+) -> Result<(SnapshotHeader, u64), EngineError> {
     if tokens.is_empty() {
         return Err(EngineError::InvalidSnapshot(
             "cannot save an empty slot cache".into(),
@@ -1381,10 +1411,12 @@ fn build_slot_snapshot(
             kv_payload.len()
         )));
     }
-    let total_payload = tokens
+    let token_bytes_len = tokens
         .len()
         .checked_mul(4)
-        .and_then(|n| n.checked_add(kv_payload.len()))
+        .ok_or_else(|| EngineError::InvalidSnapshot("snapshot payload size overflow".into()))?;
+    let total_payload = token_bytes_len
+        .checked_add(kv_payload.len())
         .ok_or_else(|| EngineError::InvalidSnapshot("snapshot payload size overflow".into()))?;
     let header = SnapshotHeader::new(
         runner.snapshot_backend(),
@@ -1396,13 +1428,11 @@ fn build_slot_snapshot(
         tokens.len(),
         total_payload as u64,
     )?;
-    let mut payload = Vec::with_capacity(total_payload);
+    let mut token_bytes = Vec::with_capacity(token_bytes_len);
     for &token in tokens {
-        payload.extend_from_slice(&token.to_le_bytes());
+        token_bytes.extend_from_slice(&token.to_le_bytes());
     }
-    payload.extend_from_slice(&kv_payload);
-    let bytes = slot_cache::encode_snapshot(header, &payload)?;
-    Ok((header, bytes))
+    slot_cache::write_snapshot_parts(path, header, &[&token_bytes, &kv_payload])
 }
 
 /// Validate a snapshot header against the current engine/model/runner layout.
@@ -1523,39 +1553,91 @@ fn restore_snapshot_into(
     Ok((slot_snapshot_info(&header, file.file_len), tokens))
 }
 
-/// Reserve an idle slot for a non-generation operation (save/restore/erase).
-/// Marks it busy and removes it from the free list until [`finish_slot_op`].
-fn reserve_slot_for_op<'a>(
+/// Panic-safe reservation of one idle slot for a non-generation operation
+/// (save/restore/erase).
+///
+/// Reserving marks the slot busy and removes it from the free list. The slot is released when
+/// this guard is dropped: on success [`commit`](Self::commit) records the new cached token list
+/// (and optional auto-persist tracking state) first, while on an early `?` error or during panic
+/// unwinding the guard still clears `busy`, returns the slot to the free list, wakes a waiting
+/// request, and leaves the cached tokens unchanged. Without the guard, a panicking backend (for
+/// example an uncaptured wgpu validation error inside a snapshot readback) would skip the
+/// completion bookkeeping and wedge a single-slot engine forever.
+struct SlotOpGuard<'a> {
     inner: &'a Inner,
     slot: usize,
-) -> Result<MutexGuard<'a, RunnerBackend>, EngineError> {
-    let mut pool = inner.pool.lock().unwrap_or_else(|e| e.into_inner());
-    let slots = inner.slots.len();
-    if slot >= slots {
-        return Err(EngineError::SlotOutOfRange { slot, slots });
-    }
-    if pool.busy[slot] {
-        return Err(EngineError::SlotBusy { slot });
-    }
-    pool.busy[slot] = true;
-    if let Some(pos) = pool.free.iter().position(|&i| i == slot) {
-        pool.free.remove(pos);
-    }
-    drop(pool);
-    Ok(inner.slots[slot].lock().unwrap_or_else(|e| e.into_inner()))
+    runner: Option<MutexGuard<'a, RunnerBackend>>,
+    cache_update: Option<Vec<u32>>,
+    persisted_update: Option<Option<Vec<u32>>>,
 }
 
-fn finish_slot_op(inner: &Inner, slot: usize, cache_update: Option<Vec<u32>>) {
-    let mut pool = inner.pool.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(tokens) = cache_update {
-        pool.cache_tokens[slot] = tokens;
+impl<'a> SlotOpGuard<'a> {
+    fn reserve(inner: &'a Inner, slot: usize) -> Result<Self, EngineError> {
+        let mut pool = inner.pool.lock().unwrap_or_else(|e| e.into_inner());
+        let slots = inner.slots.len();
+        if slot >= slots {
+            return Err(EngineError::SlotOutOfRange { slot, slots });
+        }
+        if pool.busy[slot] {
+            return Err(EngineError::SlotBusy { slot });
+        }
+        pool.busy[slot] = true;
+        if let Some(pos) = pool.free.iter().position(|&i| i == slot) {
+            pool.free.remove(pos);
+        }
+        drop(pool);
+        let runner = inner.slots[slot].lock().unwrap_or_else(|e| e.into_inner());
+        Ok(Self {
+            inner,
+            slot,
+            runner: Some(runner),
+            cache_update: None,
+            persisted_update: None,
+        })
     }
-    pool.busy[slot] = false;
-    if !pool.free.contains(&slot) {
-        pool.free.push(slot);
+
+    fn runner(&mut self) -> &mut RunnerBackend {
+        self.runner
+            .as_mut()
+            .expect("slot operation runner is only taken in release")
     }
-    drop(pool);
-    inner.pool_cv.notify_one();
+
+    /// Commit the operation's outcome and release the slot: `cache_update` replaces the cached
+    /// token list when `Some`; `persisted_update` replaces the auto-persist tracking state when
+    /// `Some(Some(tokens))` (file known to hold `tokens`; empty = no file) or `Some(None)`
+    /// (unknown/stale).
+    fn commit(
+        mut self,
+        cache_update: Option<Vec<u32>>,
+        persisted_update: Option<Option<Vec<u32>>>,
+    ) {
+        self.cache_update = cache_update;
+        self.persisted_update = persisted_update;
+    }
+
+    fn release(&mut self) {
+        // Release the slot lock before touching the pool so a woken request can acquire it.
+        drop(self.runner.take());
+        let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tokens) = self.cache_update.take() {
+            pool.cache_tokens[self.slot] = tokens;
+        }
+        if let Some(update) = self.persisted_update.take() {
+            pool.persisted_tokens[self.slot] = update;
+        }
+        pool.busy[self.slot] = false;
+        if !pool.free.contains(&self.slot) {
+            pool.free.push(self.slot);
+        }
+        drop(pool);
+        self.inner.pool_cv.notify_one();
+    }
+}
+
+impl Drop for SlotOpGuard<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 fn acquire_slot<'a>(inner: &'a Inner, prompt_ids: &[u32]) -> SlotGuard<'a> {
@@ -1717,6 +1799,7 @@ impl Engine {
             free: (0..slot_count).collect(),
             busy: vec![false; slot_count],
             cache_tokens: vec![Vec::new(); slot_count],
+            persisted_tokens: vec![None; slot_count],
         };
         let inner = Inner {
             slots,
@@ -1762,6 +1845,9 @@ impl Engine {
         for slot in 0..self.inner.slots.len() {
             let path = slot_cache::auto_cache_path(&dir, self.inner.fingerprint, slot);
             if !path.exists() {
+                // No auto-persist file: the slot's on-disk state is known to be empty.
+                let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
+                pool.persisted_tokens[slot] = Some(Vec::new());
                 continue;
             }
             let mut runner = self.inner.slots[slot]
@@ -1770,12 +1856,17 @@ impl Engine {
             match restore_snapshot_into(&self.inner, &mut runner, &path) {
                 Ok((_, tokens)) => {
                     let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
-                    pool.cache_tokens[slot] = tokens;
+                    pool.cache_tokens[slot] = tokens.clone();
+                    pool.persisted_tokens[slot] = Some(tokens);
                 }
                 Err(e) => {
                     drop(runner);
                     self.inner
                         .warn(format!("ignoring prompt cache '{}': {e}", path.display()));
+                    // The file is corrupt/mismatched; mark on-disk state unknown so the next
+                    // slot drop rewrites or removes it.
+                    let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
+                    pool.persisted_tokens[slot] = None;
                 }
             }
         }
@@ -1834,12 +1925,19 @@ impl Engine {
         if let Some(dir) = &self.inner.prompt_cache_dir {
             for slot in 0..self.inner.slots.len() {
                 let path = slot_cache::auto_cache_path(dir, self.inner.fingerprint, slot);
-                if let Err(e) = slot_cache::remove_snapshot_file(&path) {
+                let removed = slot_cache::remove_snapshot_file(&path);
+                if let Err(e) = &removed {
                     self.inner.warn(format!(
                         "failed to remove prompt cache '{}': {e}",
                         path.display()
                     ));
                 }
+                let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
+                pool.persisted_tokens[slot] = if removed.is_ok() {
+                    Some(Vec::new())
+                } else {
+                    None
+                };
             }
         }
     }
@@ -1856,22 +1954,18 @@ impl Engine {
         slot_id: usize,
         path: &Path,
     ) -> Result<SlotSnapshotInfo, EngineError> {
-        let mut runner = reserve_slot_for_op(&self.inner, slot_id)?;
-        let result = (|| -> Result<SlotSnapshotInfo, EngineError> {
-            let tokens = {
-                let pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
-                pool.cache_tokens[slot_id].clone()
-            };
-            if tokens.is_empty() {
-                return Err(EngineError::SlotCacheEmpty { slot: slot_id });
-            }
-            let (header, bytes) = build_slot_snapshot(&self.inner, &mut runner, &tokens)?;
-            slot_cache::write_snapshot_file(path, &bytes)?;
-            Ok(slot_snapshot_info(&header, bytes.len() as u64))
-        })();
-        drop(runner);
-        finish_slot_op(&self.inner, slot_id, None);
-        result
+        let mut op = SlotOpGuard::reserve(&self.inner, slot_id)?;
+        let tokens = {
+            let pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool.cache_tokens[slot_id].clone()
+        };
+        if tokens.is_empty() {
+            // `op` drops here and releases the slot without modifying the cache.
+            return Err(EngineError::SlotCacheEmpty { slot: slot_id });
+        }
+        let (header, file_len) = write_slot_snapshot(&self.inner, op.runner(), &tokens, path)?;
+        op.commit(None, None);
+        Ok(slot_snapshot_info(&header, file_len))
     }
 
     /// Restore a snapshot file created by [`Engine::save_slot_to`] (or the
@@ -1888,16 +1982,13 @@ impl Engine {
         slot_id: usize,
         path: &Path,
     ) -> Result<SlotSnapshotInfo, EngineError> {
-        let mut runner = reserve_slot_for_op(&self.inner, slot_id)?;
-        let mut cache_update = None;
-        let result = (|| -> Result<SlotSnapshotInfo, EngineError> {
-            let (info, tokens) = restore_snapshot_into(&self.inner, &mut runner, path)?;
-            cache_update = Some(tokens);
-            Ok(info)
-        })();
-        drop(runner);
-        finish_slot_op(&self.inner, slot_id, cache_update);
-        result
+        let mut op = SlotOpGuard::reserve(&self.inner, slot_id)?;
+        let (info, tokens) = restore_snapshot_into(&self.inner, op.runner(), path)?;
+        // The slot's in-memory cache now matches the restored snapshot. A manual restore does
+        // not write the auto-persist file, so mark the on-disk state unknown: the next request
+        // on this slot reconciles (rewrites or removes) the auto-persist file.
+        op.commit(Some(tokens), Some(None));
+        Ok(info)
     }
 
     /// Clear one idle slot's cached KV state (position reset to 0 and cached
@@ -1905,15 +1996,22 @@ impl Engine {
     /// auto-persist file is removed as well. Manual snapshot files under
     /// `--slot-save-path` are unaffected.
     pub fn erase_slot_cache(&self, slot_id: usize) -> Result<(), EngineError> {
-        let mut runner = reserve_slot_for_op(&self.inner, slot_id)?;
-        runner.reset();
-        drop(runner);
+        let mut op = SlotOpGuard::reserve(&self.inner, slot_id)?;
+        op.runner().reset();
         let mut result = Ok(());
+        let mut persisted_update = None;
         if let Some(dir) = &self.inner.prompt_cache_dir {
             let path = slot_cache::auto_cache_path(dir, self.inner.fingerprint, slot_id);
             result = slot_cache::remove_snapshot_file(&path);
+            // The in-memory cache is empty regardless of the unlink result; the on-disk state
+            // is known empty only when removal succeeded (a missing file counts as removed).
+            persisted_update = Some(if result.is_ok() {
+                Some(Vec::new())
+            } else {
+                None
+            });
         }
-        finish_slot_op(&self.inner, slot_id, Some(Vec::new()));
+        op.commit(Some(Vec::new()), persisted_update);
         result
     }
 
@@ -2976,6 +3074,16 @@ mod tests {
             assert_eq!(info.layers, 2);
             assert!(manual_path.exists());
             assert_eq!(std::fs::metadata(&manual_path).unwrap().len(), info.bytes);
+            // payload_bytes is the snapshot payload: 4 bytes per cached token id followed by
+            // the KV rows (i.e. total file bytes minus the 80-byte header).
+            let kv_only =
+                slot_cache::expected_payload_bytes(engine.config(), info.tokens, KvCacheType::F16)
+                    .unwrap() as u64;
+            assert_eq!(
+                info.payload_bytes,
+                info.bytes - slot_cache::HEADER_LEN as u64
+            );
+            assert_eq!(info.payload_bytes, info.tokens as u64 * 4 + kv_only);
 
             // Save on an empty slot is rejected with SlotCacheEmpty.
             let empty_slot = 1 - used;
@@ -3251,6 +3359,194 @@ mod tests {
             engine.generate_text(&bad_value).unwrap_err(),
             EngineError::InvalidSampling(_)
         ));
+        // Duplicate token ids are rejected so repeated entries cannot stack past the +/-100 cap.
+        let mut duplicate = tiny_request(vec![3, 4]);
+        duplicate.logit_bias = vec![(0, 100.0), (0, 100.0)];
+        let err = engine.generate_text(&duplicate).unwrap_err();
+        assert!(matches!(err, EngineError::InvalidSampling(_)), "{err}");
+        assert!(err.to_string().contains("duplicate token id 0"), "{err}");
+        // A single canonical entry at the limit is still accepted.
+        let mut allowed = tiny_request(vec![3, 4]);
+        allowed.logit_bias = vec![(0, 100.0), (1, -100.0)];
+        assert!(engine.generate_text(&allowed).is_ok());
+
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
+    }
+
+    #[test]
+    fn slot_op_guard_releases_slot_after_panic_and_on_drop() {
+        let model = temp_test_path("tiny-guard.gguf");
+        write_tiny_llama_model(&model);
+        let engine = tiny_engine(&model, 1, KvCacheType::F16, None);
+        let inner = &engine.inner;
+
+        // A panic while a slot operation owns the slot (for example an uncaptured wgpu
+        // validation panic inside snapshot readback) must still clear busy/restore the free
+        // list so the single slot is not wedged.
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut op = SlotOpGuard::reserve(inner, 0).unwrap();
+            op.runner().reset();
+            panic!("synthetic snapshot backend panic");
+        }));
+        assert!(panicked.is_err());
+        {
+            let pool = inner.pool.lock().unwrap();
+            assert!(!pool.busy[0], "slot must not stay busy after a panic");
+            assert!(pool.free.contains(&0), "slot must return to the free list");
+        }
+        // The slot is acquirable and usable for generation afterwards.
+        let out = engine
+            .generate_text(&tiny_request(vec![3, 4, 5, 6]))
+            .unwrap();
+        assert!(!out.tokens.is_empty());
+
+        // Normal RAII paths: busy slots and out-of-range ids are rejected, drop releases.
+        let op = SlotOpGuard::reserve(inner, 0).unwrap();
+        assert!(matches!(
+            SlotOpGuard::reserve(inner, 0),
+            Err(EngineError::SlotBusy { slot: 0 })
+        ));
+        drop(op);
+        assert!(matches!(
+            SlotOpGuard::reserve(inner, 9),
+            Err(EngineError::SlotOutOfRange { slot: 9, slots: 1 })
+        ));
+        {
+            let op = SlotOpGuard::reserve(inner, 0).unwrap();
+            assert!(inner.pool.lock().unwrap().busy[0]);
+            drop(op);
+        }
+        assert!(SlotOpGuard::reserve(inner, 0).is_ok());
+
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
+    }
+
+    #[test]
+    fn autosave_skips_unchanged_cache_reconciles_restore_and_rewrites_dirty_state() {
+        let model = temp_test_path("tiny-autosave-skip.gguf");
+        write_tiny_llama_model(&model);
+        let cache_dir = model.parent().unwrap().join("pcache-skip");
+        let manual_path = model.parent().unwrap().join("manual-skip.lokikv");
+        let prompt = vec![3u32, 4, 5, 6];
+        let engine = tiny_engine(&model, 1, KvCacheType::F16, Some(cache_dir.clone()));
+        let fp = engine.inner.fingerprint;
+        let auto_path = slot_cache::auto_cache_path(&cache_dir, fp, 0);
+
+        // Startup with no files on disk marks every slot's on-disk state as known-empty.
+        {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert_eq!(pool.persisted_tokens[0], Some(Vec::new()));
+        }
+
+        // A cancelled request on an empty slot (cancelled before prefill, no cache mutation)
+        // neither creates an auto-persist file nor dirties the persisted state.
+        let cancel = AtomicBool::new(true);
+        let cancelled = engine
+            .generate(&tiny_request(prompt.clone()), Some(&cancel), |_| {})
+            .unwrap();
+        assert_eq!(cancelled.stats.finish_reason, FinishReason::Cancelled);
+        assert!(cancelled.tokens.is_empty());
+        assert!(!auto_path.exists());
+        {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert_eq!(pool.persisted_tokens[0], Some(Vec::new()));
+            assert!(pool.free.contains(&0) && !pool.busy[0]);
+        }
+
+        // First real request writes the snapshot and records the persisted tokens.
+        let first = engine.generate_text(&tiny_request(prompt.clone())).unwrap();
+        assert!(auto_path.exists(), "first request must persist the slot");
+        let saved_tokens = {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert_eq!(
+                pool.persisted_tokens[0].as_deref(),
+                Some(pool.cache_tokens[0].as_slice())
+            );
+            pool.cache_tokens[0].clone()
+        };
+        assert!(saved_tokens.len() >= prompt.len());
+
+        // Replace the auto-persist file with a recognizable invalid sentinel. An identical
+        // second request ends with the same token prefix, so autosave must skip the rewrite and
+        // leave the sentinel untouched (previously every request rewrote+fsynced the file).
+        let sentinel = b"sentinel: autosave should be skipped for an unchanged cache";
+        std::fs::write(&auto_path, sentinel).unwrap();
+        let second = engine.generate_text(&tiny_request(prompt.clone())).unwrap();
+        assert_eq!(second.stats.cached_prompt_tokens, prompt.len() - 1);
+        assert_eq!(second.tokens, first.tokens);
+        assert_eq!(
+            std::fs::read(&auto_path).unwrap(),
+            sentinel,
+            "unchanged repeated request must not rewrite the auto-persist file"
+        );
+        {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert_eq!(pool.cache_tokens[0], saved_tokens);
+            assert_eq!(
+                pool.persisted_tokens[0].as_deref(),
+                Some(saved_tokens.as_slice())
+            );
+        }
+
+        // A request that changes the cached token prefix (different prompt) rewrites a valid
+        // snapshot and updates the persisted-token tracking.
+        let dirty = engine
+            .generate_text(&tiny_request(vec![7, 8, 9, 10]))
+            .unwrap();
+        assert!(!dirty.tokens.is_empty());
+        assert_ne!(std::fs::read(&auto_path).unwrap(), sentinel);
+        let reloaded = slot_cache::SnapshotFile::open(&auto_path).unwrap();
+        let payload = reloaded.read_payload(&auto_path).unwrap();
+        let reloaded_tokens: Vec<u32> = payload[..reloaded.header.tokens as usize * 4]
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert_eq!(pool.cache_tokens[0], reloaded_tokens);
+            assert_eq!(pool.persisted_tokens[0], Some(reloaded_tokens));
+        }
+
+        // Manual save + erase removes the auto file and marks on-disk state empty; restoring the
+        // manual snapshot marks on-disk state unknown so the next request reconciles the auto
+        // file (even though the restored tokens match what an earlier autosave wrote).
+        engine.save_slot_to(0, &manual_path).unwrap();
+        engine.erase_slot_cache(0).unwrap();
+        assert!(!auto_path.exists());
+        assert_eq!(
+            engine.inner.pool.lock().unwrap().persisted_tokens[0],
+            Some(Vec::new())
+        );
+        let restored = engine.restore_slot_from(0, &manual_path).unwrap();
+        assert_eq!(restored.tokens, saved_tokens.len());
+        assert_eq!(engine.inner.pool.lock().unwrap().persisted_tokens[0], None);
+        let after_restore = engine.generate_text(&tiny_request(prompt.clone())).unwrap();
+        assert_eq!(after_restore.tokens, first.tokens);
+        assert!(
+            auto_path.exists(),
+            "unknown on-disk state must be reconciled on next request"
+        );
+        assert_eq!(
+            engine.inner.pool.lock().unwrap().persisted_tokens[0].as_deref(),
+            Some(saved_tokens.as_slice())
+        );
+        // And the reconciled file loads cleanly (no sentinel/corruption left behind).
+        let sf = slot_cache::SnapshotFile::open(&auto_path).unwrap();
+        sf.read_payload(&auto_path).unwrap();
+
+        // A failed manual save (parent path is a file, not a directory) returns an error and
+        // releases the slot without leaving it busy.
+        let blocker = model.parent().unwrap().join("not-a-directory");
+        std::fs::write(&blocker, b"x").unwrap();
+        let err = engine
+            .save_slot_to(0, &blocker.join("snap.lokikv"))
+            .unwrap_err();
+        assert!(matches!(err, EngineError::SnapshotIo(_)), "{err}");
+        {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert!(!pool.busy[0] && pool.free.contains(&0));
+        }
+        assert!(engine.generate_text(&tiny_request(prompt)).is_ok());
 
         let _ = std::fs::remove_dir_all(model.parent().unwrap());
     }

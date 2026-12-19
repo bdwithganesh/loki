@@ -140,9 +140,15 @@ fn argmax(logits: &[f32]) -> u32 {
 /// Validate a token-id logit bias map for an engine vocabulary.
 ///
 /// Biases must be finite and in `[-100, 100]` (OpenAI's range); token ids must
-/// be inside the vocabulary. Returns `EngineError::InvalidToken` for an
-/// out-of-range id and `EngineError::InvalidSampling` for an invalid bias.
+/// be inside the vocabulary and appear at most once, so repeated entries cannot
+/// stack past the ±100 cap. Returns `EngineError::InvalidToken` for an
+/// out-of-range id and `EngineError::InvalidSampling` for an invalid bias or a
+/// duplicate token id.
 pub fn validate_logit_bias(logit_bias: &[(u32, f32)], n_vocab: usize) -> Result<(), EngineError> {
+    if logit_bias.is_empty() {
+        return Ok(());
+    }
+    let mut seen = std::collections::HashSet::with_capacity(logit_bias.len());
     for &(id, bias) in logit_bias {
         if id as usize >= n_vocab {
             return Err(EngineError::InvalidToken(id));
@@ -151,6 +157,11 @@ pub fn validate_logit_bias(logit_bias: &[(u32, f32)], n_vocab: usize) -> Result<
             return Err(EngineError::InvalidSampling(
                 "logit_bias values must be finite and in [-100, 100]".to_string(),
             ));
+        }
+        if !seen.insert(id) {
+            return Err(EngineError::InvalidSampling(format!(
+                "logit_bias contains duplicate token id {id}"
+            )));
         }
     }
     Ok(())
@@ -611,6 +622,13 @@ mod tests {
         assert!(validate_logit_bias(&[(5, 1.0)], 4).is_err());
         assert!(validate_logit_bias(&[(0, -100.1)], 4).is_err());
         assert!(validate_logit_bias(&[(0, f32::NAN)], 4).is_err());
+        assert!(validate_logit_bias(&[(0, f32::INFINITY)], 4).is_err());
+        assert!(validate_logit_bias(&[(0, f32::NEG_INFINITY)], 4).is_err());
         assert!(validate_logit_bias(&[(0, 100.0), (3, -100.0)], 4).is_ok());
+        // Duplicate token ids cannot stack two in-range biases past the +/-100 cap.
+        let err = validate_logit_bias(&[(1, 100.0), (1, 100.0)], 4).unwrap_err();
+        assert!(matches!(err, EngineError::InvalidSampling(_)));
+        assert!(err.to_string().contains("duplicate token id 1"), "{err}");
+        assert!(apply_logit_bias(&mut vec![0.0f32; 4], &[(2, 1.0), (2, 1.0)]).is_err());
     }
 }

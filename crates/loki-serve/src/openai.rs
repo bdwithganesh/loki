@@ -311,7 +311,19 @@ fn compile_response_format(req: &ChatCompletionRequest) -> Result<Option<JsonCon
     }
 }
 
-fn validate_chat_request(req: &ChatCompletionRequest) -> Result<(), String> {
+/// Wire-ready values produced by validating a chat request once: the compiled
+/// JSON constraint (if any) and the parsed `logit_bias` pairs. Reusing these
+/// avoids compiling `response_format` and parsing `logit_bias` a second time in
+/// the handler.
+#[derive(Debug)]
+struct PreparedChatRequest {
+    json_constraint: Option<JsonConstraint>,
+    logit_bias: Vec<(u32, f32)>,
+}
+
+fn validate_and_prepare_chat_request(
+    req: &ChatCompletionRequest,
+) -> Result<PreparedChatRequest, String> {
     if let Some(n) = req.n {
         if n != 1 {
             return Err("n > 1 is not supported; request a single completion".to_string());
@@ -325,15 +337,25 @@ fn validate_chat_request(req: &ChatCompletionRequest) -> Result<(), String> {
             return Err("top_logprobs requires logprobs to be true".to_string());
         }
     }
-    parse_logit_bias(req.logit_bias.as_ref())?;
-    compile_response_format(req)?;
-    Ok(())
+    let logit_bias = parse_logit_bias(req.logit_bias.as_ref())?;
+    let json_constraint = compile_response_format(req)?;
+    Ok(PreparedChatRequest {
+        json_constraint,
+        logit_bias,
+    })
+}
+
+#[cfg(test)]
+fn validate_chat_request(req: &ChatCompletionRequest) -> Result<(), String> {
+    validate_and_prepare_chat_request(req).map(|_| ())
 }
 
 /// Parse an OpenAI `logit_bias` JSON object (`{"<token_id>": bias, ...}`).
-/// Empty objects and null are allowed; keys must be non-negative decimal
-/// token ids and values finite numbers in `[-100, 100]`. Vocabulary bounds are
-/// checked separately once the engine/tokenizer is available.
+/// Empty objects and null are allowed; keys must be canonical non-negative
+/// decimal token ids (ASCII digits, no leading zeros except `"0"`) so `"1"` and
+/// `"01"` cannot alias the same token, and values must be finite numbers in
+/// `[-100, 100]`. Vocabulary bounds are checked separately once the
+/// engine/tokenizer is available.
 fn parse_logit_bias(value: Option<&Value>) -> Result<Vec<(u32, f32)>, String> {
     let Some(value) = value else {
         return Ok(Vec::new());
@@ -351,6 +373,11 @@ fn parse_logit_bias(value: Option<&Value>) -> Result<Vec<(u32, f32)>, String> {
                 "logit_bias key '{key}' must be a non-negative integer token id string"
             ));
         }
+        if key.len() > 1 && key.starts_with('0') {
+            return Err(format!(
+                "logit_bias key '{key}' must be a canonical decimal token id without leading zeros"
+            ));
+        }
         let id: u32 = key
             .parse()
             .map_err(|_| format!("logit_bias token id '{key}' is out of range"))?;
@@ -365,6 +392,14 @@ fn parse_logit_bias(value: Option<&Value>) -> Result<Vec<(u32, f32)>, String> {
         out.push((id, bias as f32));
     }
     out.sort_unstable_by_key(|(id, _)| *id);
+    // Canonical decimal keys are already unique; keep the explicit check so a
+    // future change to key parsing cannot silently alias two entries.
+    if let Some(pair) = out.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        return Err(format!(
+            "logit_bias contains duplicate token id {}",
+            pair[0].0
+        ));
+    }
     Ok(out)
 }
 
@@ -438,7 +473,7 @@ fn completion_logprobs_value(entries: &[TokenLogprobEntry], text_offset_start: u
     let mut text_offset = Vec::with_capacity(entries.len());
     let mut offset = text_offset_start;
     for entry in entries {
-        tokens.push(token_text(&entry.bytes));
+        let token = token_text(&entry.bytes);
         token_logprobs.push(entry.logprob);
         let mut map = Map::new();
         for t in &entry.top {
@@ -446,7 +481,11 @@ fn completion_logprobs_value(entries: &[TokenLogprobEntry], text_offset_start: u
         }
         top_logprobs.push(Value::Object(map));
         text_offset.push(offset);
-        offset += entry.bytes.len();
+        // Offsets count decoded Unicode scalar values over the emitted token text,
+        // matching legacy OpenAI / vLLM `len(str)` semantics rather than raw UTF-8
+        // byte lengths (which also misalign with lossy-decoded split-UTF-8 tokens).
+        offset += token.chars().count();
+        tokens.push(token);
     }
     json!({
         "tokens": tokens,
@@ -979,21 +1018,16 @@ pub async fn chat_completions(
     if let Err(resp) = ensure_model(&state, req.model.as_deref(), &rid) {
         return resp;
     }
-    if let Err(msg) = validate_chat_request(&req) {
-        return bad_request("invalid_request_error", msg, &rid);
-    }
-    let json_constraint = match compile_response_format(&req) {
-        Ok(constraint) => constraint,
+    let prepared = match validate_and_prepare_chat_request(&req) {
+        Ok(prepared) => prepared,
         Err(msg) => return bad_request("invalid_request_error", msg, &rid),
     };
     let engine = match state.require_engine() {
         Ok(e) => e,
         Err(_) => return not_ready(&rid),
     };
-    let logit_bias = match parse_logit_bias(req.logit_bias.as_ref()) {
-        Ok(bias) => bias,
-        Err(msg) => return bad_request("invalid_request_error", msg, &rid),
-    };
+    let json_constraint = prepared.json_constraint;
+    let logit_bias = prepared.logit_bias;
     if let Err(msg) = validate_logit_bias_ids(&logit_bias, engine.info().n_vocab) {
         return bad_request("invalid_request_error", msg, &rid);
     }
@@ -1256,7 +1290,7 @@ fn completion_sse_stream(
     let id_rest = id.clone();
     let model_rest = model.clone();
     let mut pending_entries: Vec<TokenLogprobEntry> = Vec::new();
-    let mut stream_offset = echo_prefix.len();
+    let mut stream_offset = echo_prefix.chars().count();
     let rest = guarded_stream(rx, guard).flat_map(move |msg| {
         let mut events: Vec<Result<Event, Infallible>> = Vec::new();
         match msg {
@@ -1276,7 +1310,7 @@ fn completion_sse_stream(
                             choice["logprobs"] = completion_logprobs_value(&entries, stream_offset);
                         }
                     }
-                    stream_offset += text.len();
+                    stream_offset += text.chars().count();
                     events.push(Ok(Event::default().data(chunk.to_string())));
                 }
             }
@@ -1462,7 +1496,7 @@ pub async fn completions(
             &out,
             &prompt_text,
             include_logprobs,
-            prompt_text.len(),
+            prompt_text.chars().count(),
         ))
         .into_response();
     }
@@ -1488,7 +1522,7 @@ pub async fn completions(
                 } else {
                     out.content.clone()
                 };
-                let logprobs_offset = if echo { prompt_text.len() } else { 0 };
+                let logprobs_offset = if echo { prompt_text.chars().count() } else { 0 };
                 Json(completion_json(
                     id,
                     created,
@@ -2139,6 +2173,11 @@ mod tests {
         assert!(parse_logit_bias(Some(&json!({}))).unwrap().is_empty());
         let parsed = parse_logit_bias(Some(&json!({"10": 2.5, "2": -100, "3": 100}))).unwrap();
         assert_eq!(parsed, vec![(2, -100.0), (3, 100.0), (10, 2.5)]);
+        // Canonical zero and larger ids are accepted.
+        assert_eq!(
+            parse_logit_bias(Some(&json!({"0": 1.5, "19846": 100}))).unwrap(),
+            vec![(0, 1.5), (19846, 100.0)]
+        );
 
         for bad in [
             json!("x"),
@@ -2150,12 +2189,22 @@ mod tests {
             json!({" 1": 1}),
             json!({"": 1}),
             json!({"999999999999999999999999": 1}),
+            // Non-canonical decimal keys: "01" must not alias token id 1.
+            json!({"01": 1}),
+            json!({"00": 1}),
+            json!({"010": 1}),
+            json!({"1": 1, "01": 1}),
         ] {
             assert!(
                 parse_logit_bias(Some(&bad)).is_err(),
                 "expected rejection for {bad}"
             );
         }
+        let err = parse_logit_bias(Some(&json!({"01": 1}))).unwrap_err();
+        assert!(err.contains("canonical decimal"), "{err}");
+        // Non-ASCII digits are rejected too (Arabic-Indic one).
+        let err = parse_logit_bias(Some(&json!({"\u{0661}": 1}))).unwrap_err();
+        assert!(err.contains("token id string"), "{err}");
         for bad_value in [
             json!({"1": "x"}),
             json!({"1": true}),
@@ -2366,7 +2415,7 @@ mod tests {
         assert!(top[0][" Paris"].as_f64().unwrap() > top[0][" London"].as_f64().unwrap());
         assert!(top[1][" is"].as_f64().unwrap() <= 0.0);
 
-        // Echoed prompt shifts byte offsets but not generated token content.
+        // Echoed prompt shifts character offsets but not generated token content.
         let echoed = completion_json("cmpl".into(), 1, "m", &output, "Prompt: Paris is", true, 7);
         assert_eq!(
             echoed["choices"][0]["logprobs"]["text_offset"],
@@ -2489,5 +2538,192 @@ mod tests {
         assert_eq!(offsets, vec![7, 13]);
         assert_eq!(finish.as_deref(), Some("stop"));
         assert!(saw_done && saw_usage);
+    }
+
+    #[test]
+    fn json_schema_rejects_huge_property_names_and_required_entries() {
+        // 30-100 KB property names fit under the 2 MB body limit but must fail schema
+        // validation with a clear 400-class error instead of recursing per byte / overflowing
+        // the stack.
+        for len in [4096usize, 30_000, 100_000] {
+            let name = "x".repeat(len);
+            let mut props = Map::new();
+            props.insert(name.clone(), json!({"type": "string"}));
+            let mut req = ChatCompletionRequest::default();
+            req.response_format = Some(json!({
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "big",
+                    "schema": {"type": "object", "properties": props, "required": [name]}
+                }
+            }));
+            let err = validate_chat_request(&req).unwrap_err();
+            assert!(err.contains("property name is too long"), "{len}: {err}");
+            assert!(err.contains("256"), "{len}: {err}");
+            // The prepared path used by the handler returns the same validation error.
+            let err2 = validate_and_prepare_chat_request(&req).unwrap_err();
+            assert_eq!(err, err2);
+        }
+        // A long required name without a matching property is rejected the same way.
+        let long_req = "r".repeat(300);
+        let mut req = ChatCompletionRequest::default();
+        req.response_format = Some(json!({
+            "type": "json_schema",
+            "json_schema": {"name": "bigreq", "schema": {"type": "object", "required": [long_req]}}
+        }));
+        let err = validate_chat_request(&req).unwrap_err();
+        assert!(err.contains("'required' name is too long"), "{err}");
+
+        // Boundary: a 256-byte name is accepted, and a normal schema + logit_bias compile once
+        // through the prepared path used by the handler.
+        let ok_name = "k".repeat(256);
+        let mut props = Map::new();
+        props.insert(ok_name.clone(), json!({"type": "integer"}));
+        let mut req = ChatCompletionRequest::default();
+        req.response_format = Some(json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "ok",
+                "schema": {
+                    "type": "object",
+                    "properties": props,
+                    "required": [ok_name],
+                    "additionalProperties": false
+                }
+            }
+        }));
+        req.logit_bias = Some(json!({"1": 100}));
+        let prepared = validate_and_prepare_chat_request(&req).unwrap();
+        assert!(prepared.json_constraint.is_some());
+        assert_eq!(prepared.logit_bias, vec![(1, 100.0)]);
+        assert!(validate_chat_request(&req).is_ok());
+    }
+
+    #[test]
+    fn completion_logprobs_text_offsets_count_unicode_scalars() {
+        // Multi-byte UTF-8 tokens: offsets are Unicode scalar counts, not byte lengths.
+        let e_acute = lp_entry(1, "é".as_bytes(), -0.1, &[(1, "é".as_bytes(), -0.1)]);
+        let han = lp_entry(2, "中".as_bytes(), -0.2, &[(2, "中".as_bytes(), -0.2)]);
+        let ascii = lp_entry(3, b"a", -0.3, &[(3, b"a", -0.3)]);
+        let mut output = test_output("é中a", "", FinishReason::Stop);
+        output.token_logprobs = vec![e_acute, han, ascii];
+        let echoed_prompt = "héllo "; // 6 chars, 7 bytes
+        let json = completion_json(
+            "cmpl".into(),
+            1,
+            "m",
+            &output,
+            &format!("{echoed_prompt}é中a"),
+            true,
+            echoed_prompt.chars().count(),
+        );
+        let lp = &json["choices"][0]["logprobs"];
+        assert_eq!(lp["tokens"], json!(["é", "中", "a"]));
+        // Echo shifts offsets by 6 chars (not 7 bytes); each token advances by 1 char.
+        assert_eq!(lp["text_offset"], json!([6, 7, 8]));
+        // Without echo the offsets index the emitted text by character.
+        let plain = completion_json("cmpl".into(), 1, "m", &output, "é中a", true, 0);
+        assert_eq!(
+            plain["choices"][0]["logprobs"]["text_offset"],
+            json!([0, 1, 2])
+        );
+        let text = plain["choices"][0]["text"].as_str().unwrap();
+        for (token, offset) in plain["choices"][0]["logprobs"]["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(
+                plain["choices"][0]["logprobs"]["text_offset"]
+                    .as_array()
+                    .unwrap(),
+            )
+        {
+            let start = offset.as_u64().unwrap() as usize;
+            let token = token.as_str().unwrap();
+            let suffix: String = text.chars().skip(start).collect();
+            assert!(
+                suffix.starts_with(token),
+                "offset {start} -> {suffix:?} should start with {token:?}"
+            );
+        }
+
+        // Split UTF-8 across token byte slices decodes lossily to replacement characters; the
+        // offsets still advance by the character count of each emitted (lossy) token string.
+        let split = vec![
+            lp_entry(10, &[0xE4, 0xB8], -0.1, &[]),
+            lp_entry(11, &[0xAD], -0.2, &[]),
+            lp_entry(12, b"!", -0.3, &[]),
+        ];
+        let value = completion_logprobs_value(&split, 2);
+        let tokens = value["tokens"].as_array().unwrap();
+        let offsets = value["text_offset"].as_array().unwrap();
+        assert_eq!(tokens.len(), 3);
+        assert_eq!(tokens[0].as_str().unwrap().chars().count(), 1);
+        assert_eq!(value["text_offset"], json!([2, 3, 4]));
+        let mut expected = 2usize;
+        for (tok, off) in tokens.iter().zip(offsets) {
+            assert_eq!(off.as_u64().unwrap() as usize, expected);
+            expected += tok.as_str().unwrap().chars().count();
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_logprobs_streaming_offsets_count_unicode_scalars() {
+        let e0 = lp_entry(100, "é".as_bytes(), -0.3, &[(100, "é".as_bytes(), -0.3)]);
+        let e1 = lp_entry(102, "中".as_bytes(), -0.4, &[(102, "中".as_bytes(), -0.4)]);
+        let e2 = lp_entry(103, b"a", -0.5, &[(103, b"a", -0.5)]);
+        let mut output = test_output("é中a", "", FinishReason::Stop);
+        output.token_logprobs = vec![e0.clone(), e1.clone(), e2.clone()];
+        let messages = vec![
+            GenMessage::Event(loki_engine::StreamEvent::TokenLogprob(e0)),
+            GenMessage::Event(loki_engine::StreamEvent::Delta {
+                text: "é".to_string(),
+                reasoning: false,
+            }),
+            GenMessage::Event(loki_engine::StreamEvent::TokenLogprob(e1)),
+            GenMessage::Event(loki_engine::StreamEvent::Delta {
+                text: "中".to_string(),
+                reasoning: false,
+            }),
+            GenMessage::Event(loki_engine::StreamEvent::TokenLogprob(e2)),
+            GenMessage::Event(loki_engine::StreamEvent::Delta {
+                text: "a".to_string(),
+                reasoning: false,
+            }),
+            GenMessage::Event(loki_engine::StreamEvent::Done(output.stats.clone())),
+            GenMessage::Finished(Ok(output)),
+        ];
+        // Echo prefix "héllo " is 6 chars / 7 bytes: the first generated token offset is 6.
+        let chunks = run_completion_stream(messages, false, "héllo ").await;
+        let mut text = String::new();
+        let mut offsets = Vec::new();
+        for chunk in &chunks {
+            if chunk == "[DONE]" {
+                continue;
+            }
+            if chunk["choices"]
+                .as_array()
+                .map(|a| a.is_empty())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let choice = &chunk["choices"][0];
+            if let Some(piece) = choice["text"].as_str() {
+                text.push_str(piece);
+            }
+            if let Some(arr) = choice["logprobs"]["text_offset"].as_array() {
+                offsets.extend(arr.iter().map(|v| v.as_i64().unwrap()));
+            }
+        }
+        assert_eq!(text, "héllo é中a");
+        assert_eq!(offsets, vec![6, 7, 8]);
+        for (start, tok) in offsets.iter().zip(["é", "中", "a"]) {
+            let suffix: String = text.chars().skip(*start as usize).collect();
+            assert!(
+                suffix.starts_with(tok),
+                "offset {start} -> {suffix:?} should start with {tok:?}"
+            );
+        }
     }
 }

@@ -41,6 +41,19 @@ const VERIFY_MAX: usize = 8;
 const MD_MAX_ROWS: usize = 8;
 /// Uniform arena stride / binding size for multi-slot decode parameter blocks.
 const MD_PARAM_STRIDE: usize = 256;
+
+/// Multi-slot decode parameter blocks use dynamic uniform offsets spaced by [`MD_PARAM_STRIDE`],
+/// so they are only valid when the device's `min_uniform_buffer_offset_alignment` is at most
+/// that stride. Devices with a larger alignment fall back to the legacy per-runner path instead
+/// of hitting a debug assertion or a wgpu dynamic-offset validation failure.
+fn check_md_param_alignment(uniform_offset_alignment: u32) -> Result<(), String> {
+    if uniform_offset_alignment as usize > MD_PARAM_STRIDE {
+        return Err(format!(
+            "multi-slot decode needs min_uniform_buffer_offset_alignment ({uniform_offset_alignment}) <= {MD_PARAM_STRIDE}"
+        ));
+    }
+    Ok(())
+}
 /// Per-row metadata words in the shared `md.meta` buffer: `[0..8)` tokens,
 /// `[8..16)` positions, `[16..24)` per-row KV slot base offsets (u32 words).
 const MD_META_WORDS: usize = 32;
@@ -2741,6 +2754,9 @@ impl GpuShared {
         {
             return;
         }
+        if check_md_param_alignment(limits.min_uniform_buffer_offset_alignment).is_err() {
+            return;
+        }
         if let Ok(md) = self.build_md_resources() {
             self.coord = Some(CoordCore::new(self.slot_count));
             self.md = Some(md);
@@ -2768,6 +2784,7 @@ impl GpuShared {
         if self.first_layer != 0 {
             return Err("multi-slot decode requires all layers on the GPU".to_string());
         }
+        check_md_param_alignment(limits.min_uniform_buffer_offset_alignment)?;
 
         let total_words = self
             .kv_words
@@ -4403,11 +4420,13 @@ impl GpuRunner {
         let kv_buf = match &self._kv_own {
             Some(buf) => buf,
             None => {
-                &shared
-                    .md
-                    .as_ref()
-                    .expect("shared KV pool missing for multi-slot runner")
-                    .kv
+                let md = shared.md.as_ref().ok_or_else(|| {
+                    EngineError::Inference(
+                        "GPU KV snapshot failed: runner has no private KV buffer and the shared KV pool is missing"
+                            .to_string(),
+                    )
+                })?;
+                &md.kv
             }
         };
         let slot_off = u64::from(self.kv_slot_off);
@@ -4531,11 +4550,13 @@ impl GpuRunner {
         let kv_buf = match &self._kv_own {
             Some(buf) => buf,
             None => {
-                &shared
-                    .md
-                    .as_ref()
-                    .expect("shared KV pool missing for multi-slot runner")
-                    .kv
+                let md = shared.md.as_ref().ok_or_else(|| {
+                    EngineError::Inference(
+                        "GPU KV restore failed: runner has no private KV buffer and the shared KV pool is missing"
+                            .to_string(),
+                    )
+                })?;
+                &md.kv
             }
         };
         let slot_off = u64::from(self.kv_slot_off);
@@ -5247,6 +5268,22 @@ mod tests {
                 }
             }
             assert!(hit.into_iter().all(|seen| seen), "rows={rows}");
+        }
+    }
+
+    #[test]
+    fn md_param_alignment_limit_rejects_oversized_uniform_offsets() {
+        // Multi-slot decode spaces dynamic uniform offsets by MD_PARAM_STRIDE (256 bytes).
+        for ok in [0u32, 64, 256] {
+            assert!(
+                check_md_param_alignment(ok).is_ok(),
+                "alignment {ok} should be supported"
+            );
+        }
+        for bad in [512u32, 1024, 4096] {
+            let err = check_md_param_alignment(bad).unwrap_err();
+            assert!(err.contains("min_uniform_buffer_offset_alignment"), "{err}");
+            assert!(err.contains(&bad.to_string()), "{err}");
         }
     }
 

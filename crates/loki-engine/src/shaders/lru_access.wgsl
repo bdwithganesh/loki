@@ -14,9 +14,15 @@
 //   1. threads scan `order` in parallel for a hit (packing position and slot into one atomicMin);
 //   2. every thread derives the same hit/miss/evict decision from the reduced hit record;
 //   3. the recency window [lo, hi) is shifted left by one in two phases (load to registers,
-//      workgroup barrier, store) so no thread can observe a partially shifted array;
+//      barrier, store) so no thread can observe a partially shifted array;
 //   4. thread 0 writes the new MRU entry, the slot key, and the per-key result record.
-// Each key costs a constant number of workgroup barriers, independent of the batch size.
+// Each key costs a constant number of barriers, independent of the batch size.
+//
+// Synchronization: `order`, `slot_keys`, `results` and `occupancy_buf` are storage buffers shared
+// by all 256 invocations across loop iterations, while `sh_hit` is workgroup memory. Every
+// cross-invocation hand-off therefore pairs `workgroupBarrier()` (execution + workgroup-memory
+// ordering for the atomic hit record) with `storageBarrier()` (storage-memory visibility for the
+// storage-buffer reads/writes), matching the convention used by the md_* kernels.
 
 struct Params {
     capacity: u32,
@@ -61,6 +67,7 @@ fn lru_access(@builtin(local_invocation_index) tid: u32) {
             atomicStore(&sh_hit, NOT_FOUND);
         }
         workgroupBarrier();
+        storageBarrier();
 
         // Parallel hit lookup over recency positions: position p holds slot order[p].
         // Pack (p, slot) as p * cap + slot so the unique matching position is the minimum.
@@ -78,6 +85,7 @@ fn lru_access(@builtin(local_invocation_index) tid: u32) {
             p = p + WG;
         }
         workgroupBarrier();
+        storageBarrier();
 
         let packed = atomicLoad(&sh_hit);
         let hit = packed != NOT_FOUND;
@@ -122,6 +130,7 @@ fn lru_access(@builtin(local_invocation_index) tid: u32) {
             j = j + WG;
         }
         workgroupBarrier();
+        storageBarrier();
 
         // Phase 2: store the shifted values. `hi - 1` lies outside the shifted range, so
         // thread 0 writes it together with the slot key and the result record.
@@ -141,6 +150,7 @@ fn lru_access(@builtin(local_invocation_index) tid: u32) {
             results[idx] = res;
         }
         workgroupBarrier();
+        storageBarrier();
     }
 
     if (tid == 0u) {

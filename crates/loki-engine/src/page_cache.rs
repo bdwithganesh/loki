@@ -636,6 +636,33 @@ fn transform_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry 
     }
 }
 
+/// Number of compute workgroups along x for a 1-D dispatch over `num_pages * words_per_page`
+/// words, validated against the device's `max_compute_workgroups_per_dimension`.
+///
+/// `wgpu` treats `dispatch_workgroups(groups, 1, 1)` with `groups` above that limit as an
+/// uncaptured validation error (panicking the calling thread), so `PageTransform` validates the
+/// count up front and returns a `PageCacheError::InvalidConfig` instead. `max_groups_x` is the
+/// device limit captured at construction.
+fn transform_dispatch_groups(
+    num_pages: u32,
+    words_per_page: u32,
+    max_groups_x: u32,
+) -> Result<u32, PageCacheError> {
+    let words = u64::from(num_pages) * u64::from(words_per_page);
+    if words > u64::from(u32::MAX) {
+        return Err(PageCacheError::InvalidConfig(format!(
+            "dispatch covers {words} words, exceeding u32 indexing"
+        )));
+    }
+    let groups = (words as u32).div_ceil(TRANSFORM_WORKGROUP);
+    if groups > max_groups_x {
+        return Err(PageCacheError::InvalidConfig(format!(
+            "transform dispatch for {num_pages} page(s) of {words_per_page} word(s) needs {groups} workgroup(s), exceeding the device limit of {max_groups_x} workgroups per dimension"
+        )));
+    }
+    Ok(groups)
+}
+
 /// Synthetic page-table consumer over a [`GpuPagePool`]'s page buffer.
 ///
 /// For each logical page `p` in `page_base..page_base + num_pages`, reads physical slot
@@ -648,6 +675,9 @@ pub struct PageTransform {
     max_pages: u32,
     words_per_page: u32,
     page_bytes: usize,
+    /// `device.limits().max_compute_workgroups_per_dimension` at construction; dispatches whose
+    /// 1-D group count would exceed it are rejected with a `PageCacheError` before encoding.
+    max_groups_x: u32,
     pipeline: wgpu::ComputePipeline,
     params: wgpu::Buffer,
     page_table: wgpu::Buffer,
@@ -707,6 +737,7 @@ impl PageTransform {
                 limit,
             });
         }
+        let max_groups_x = limits.max_compute_workgroups_per_dimension;
         let words_per_page = (page_bytes / 4) as u32;
 
         let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -799,6 +830,7 @@ impl PageTransform {
             max_pages,
             words_per_page,
             page_bytes,
+            max_groups_x,
             pipeline,
             params,
             page_table,
@@ -857,12 +889,7 @@ impl PageTransform {
                 max_pages: self.max_pages,
             });
         }
-        let words = num_pages as u64 * self.words_per_page as u64;
-        if words > u32::MAX as u64 {
-            return Err(PageCacheError::InvalidConfig(format!(
-                "dispatch covers {words} words, exceeding u32 indexing"
-            )));
-        }
+        let groups = transform_dispatch_groups(num_pages, self.words_per_page, self.max_groups_x)?;
         let params = TransformParams {
             page_base,
             num_pages,
@@ -870,7 +897,6 @@ impl PageTransform {
             rounds,
         };
         queue.write_buffer(&self.params, 0, bytemuck::bytes_of(&params));
-        let groups = (words as u32).div_ceil(TRANSFORM_WORKGROUP);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("loki-page-transform-submit"),
         });
@@ -1353,6 +1379,39 @@ impl PageFetcher for BlockWaveFetcher {
     }
 }
 
+/// Message sent from the prefetch worker thread to the pipeline consumer in
+/// [`PagePipeline::overlapped_prefetch`].
+type FetchMsg = Result<(u32, Vec<u8>), (u32, String)>;
+
+/// Drive a scoped prefetch worker that feeds `consumer` through a bounded channel.
+///
+/// The receiver is owned by the `consumer` closure, so it is dropped as soon as the consumer
+/// returns *or unwinds*. A worker blocked in `send` then observes the closed channel and exits
+/// before `worker.join()` runs. If the consumer panics, the worker is joined first and the
+/// original panic payload is resumed afterwards; without this, `thread::scope` would wait forever
+/// on a worker still blocked in `send` on a full channel.
+///
+/// Returns the consumer's value together with whether the worker finished normally (`false` if
+/// the worker itself panicked).
+fn run_prefetch_scope<P, C, T>(depth: usize, producer: P, consumer: C) -> (T, bool)
+where
+    P: FnOnce(std::sync::mpsc::SyncSender<FetchMsg>) + Send,
+    C: FnOnce(std::sync::mpsc::Receiver<FetchMsg>) -> T,
+{
+    let (tx, rx) = sync_channel::<FetchMsg>(depth.max(1));
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || producer(tx));
+        // `rx` is moved into this closure; if the consumer panics, the closure's captured
+        // receiver is dropped while unwinding, which unblocks the producer's next `send`.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || consumer(rx)));
+        let joined = worker.join();
+        match outcome {
+            Ok(value) => (value, joined.is_ok()),
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    })
+}
+
 /// Configuration for [`PagePipeline`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PipelineConfig {
@@ -1445,6 +1504,13 @@ impl PagePipeline {
                 config.chunk_pages, config.max_pages
             )));
         }
+        // The pipeline always dispatches at most `chunk_pages` per compute pass; reject a config
+        // whose fixed chunk dispatch exceeds the device workgroup-count limit before allocating.
+        transform_dispatch_groups(
+            config.chunk_pages,
+            (config.page_bytes / 4) as u32,
+            device.limits().max_compute_workgroups_per_dimension,
+        )?;
         let chunk_bytes = (config.chunk_pages as usize)
             .checked_mul(config.page_bytes)
             .ok_or_else(|| PageCacheError::InvalidConfig("chunk buffer size overflow".into()))?;
@@ -1668,11 +1734,10 @@ impl PagePipeline {
         let chunk = cfg.chunk_pages as usize;
         let page_bytes = cfg.page_bytes;
         let depth = prefetch_depth.max(1);
-        type FetchMsg = Result<(u32, Vec<u8>), (u32, String)>;
-        let (tx, rx) = sync_channel::<FetchMsg>(depth);
 
-        let outputs = std::thread::scope(|scope| -> Result<Vec<u32>, PageCacheError> {
-            let worker = scope.spawn(move || {
+        let (consumed, worker_ok) = run_prefetch_scope(
+            depth,
+            move |tx| {
                 for &key in keys {
                     let mut buf = vec![0u8; page_bytes];
                     match fetcher.fetch(key, &mut buf) {
@@ -1687,9 +1752,8 @@ impl PagePipeline {
                         }
                     }
                 }
-            });
-
-            let consumed: Result<Vec<u32>, PageCacheError> = (|| {
+            },
+            |rx| -> Result<Vec<u32>, PageCacheError> {
                 for base in (0..pages).step_by(chunk) {
                     let len = (pages - base).min(chunk);
                     let mut received: Vec<(u32, Vec<u8>)> = Vec::with_capacity(len);
@@ -1725,21 +1789,18 @@ impl PagePipeline {
                     )?;
                 }
                 self.transform.read_range(device, queue, 0, pages as u32)
-            })();
-
-            // Drop the receiver first so a worker that is blocked sending (or still fetching
-            // after a consumer error) observes the closed channel and exits, then join it.
-            drop(rx);
-            let joined = worker.join();
-            match (consumed, joined) {
-                (Ok(outputs), Ok(())) => Ok(outputs),
-                (Err(err), _) => Err(err),
-                (Ok(_), Err(_)) => Err(PageCacheError::Fetch {
+            },
+        );
+        let outputs = match (consumed, worker_ok) {
+            (Ok(outputs), true) => outputs,
+            (Ok(_), false) => {
+                return Err(PageCacheError::Fetch {
                     page: 0,
                     reason: "prefetch worker thread panicked".to_string(),
-                }),
+                })
             }
-        })?;
+            (Err(err), _) => return Err(err),
+        };
 
         self.pool.wait_idle(device);
         let elapsed = start.elapsed();
@@ -2704,5 +2765,137 @@ mod tests {
                 .unwrap();
             assert_eq!(recovered.outputs, expected);
         }
+    }
+
+    #[test]
+    fn transform_dispatch_groups_enforces_device_limit() {
+        // Boundary arithmetic without touching the GPU (WebGPU default limit is 65535).
+        assert_eq!(transform_dispatch_groups(0, 1024, 65535).unwrap(), 0);
+        assert_eq!(transform_dispatch_groups(1, 1024, 65535).unwrap(), 4);
+        // 16383 pages * 1024 words / 256 = 65532 groups: allowed.
+        assert_eq!(
+            transform_dispatch_groups(16383, 1024, 65535).unwrap(),
+            65532
+        );
+        // 16384 pages * 1024 words / 256 = 65536 groups: one over the default limit.
+        let err = transform_dispatch_groups(16384, 1024, 65535).unwrap_err();
+        assert!(matches!(err, PageCacheError::InvalidConfig(_)), "{err}");
+        assert!(err.to_string().contains("65536 workgroup"), "{err}");
+        assert!(err.to_string().contains("65535"), "{err}");
+        // The reported repro shape: 65536 pages * 1024 words = 262144 groups.
+        let err = transform_dispatch_groups(65536, 1024, 65535).unwrap_err();
+        assert!(err.to_string().contains("262144 workgroup"), "{err}");
+        // Exactly at the limit is accepted.
+        assert_eq!(
+            transform_dispatch_groups(16384, 1024, 65536).unwrap(),
+            65536
+        );
+        // More words than u32 indexing can address also returns a proper error.
+        let err = transform_dispatch_groups(u32::MAX, 1024, u32::MAX).unwrap_err();
+        assert!(err.to_string().contains("u32 indexing"), "{err}");
+    }
+
+    #[test]
+    fn page_transform_rejects_dispatch_groups_above_device_limit() {
+        // Use a device with conservative WebGPU default limits (65535 workgroups per dimension)
+        // so the overflow is observable even on adapters whose native limit is much larger.
+        let Some(gpu) = crate::gpu_headless::open_with_limits(wgpu::Limits::default()) else {
+            eprintln!("skipping page cache GPU test: no adapter for default-limit device");
+            return;
+        };
+        eprintln!("page_cache default-limit test running on {}", gpu.label());
+        let (device, queue) = (&gpu.device, &gpu.queue);
+        let limit = device.limits().max_compute_workgroups_per_dimension;
+        assert_eq!(limit, 65535);
+        let pool = GpuPagePool::new(device, 1, 4096, 1).unwrap();
+        // 16384 pages * 1024 words/page = 64 MiB output (fits the default 128 MiB
+        // storage-binding limit) => 65536 workgroups, just over the 65535 device limit.
+        let mut transform = match PageTransform::new(device, pool.pages_buffer(), 16384, 4096) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("skipping GPU assertion: test transform allocation failed: {e}");
+                return;
+            }
+        };
+        let err = transform
+            .submit_range(device, queue, 0, 16384, 0)
+            .unwrap_err();
+        assert!(matches!(err, PageCacheError::InvalidConfig(_)), "{err}");
+        assert!(err.to_string().contains("65536 workgroup"), "{err}");
+        // `run` with the full range also fails cleanly instead of an uncaptured wgpu panic.
+        let table = vec![0u32; 16384];
+        let err = transform.run(device, queue, &table, 0).unwrap_err();
+        assert!(matches!(err, PageCacheError::InvalidConfig(_)), "{err}");
+        // A range within the limit still works on the same transform.
+        transform.set_page_table(queue, &table[..16]).unwrap();
+        transform.submit_range(device, queue, 0, 16, 1).unwrap();
+        let out = transform.read_range(device, queue, 0, 16).unwrap();
+        assert_eq!(out.len(), 16 * 1024);
+
+        // PagePipeline::new rejects an oversized fixed chunk dispatch before allocating.
+        let cfg = PipelineConfig {
+            page_bytes: 4096,
+            pool_slots: 16384,
+            staging_slots: 1,
+            max_pages: 16384,
+            chunk_pages: 16384,
+            compute_rounds: 0,
+        };
+        let err = match PagePipeline::new(device, cfg) {
+            Ok(_) => panic!("expected InvalidConfig for oversized chunk dispatch"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, PageCacheError::InvalidConfig(_)), "{err}");
+        assert!(err.to_string().contains("65536 workgroup"), "{err}");
+    }
+
+    #[test]
+    fn prefetch_scope_consumer_panic_releases_worker_without_deadlock() {
+        // Regression: a panic in the consumer used to unwind past `drop(rx)` while the scoped
+        // prefetch worker was blocked in `send` on a full bounded channel, so `thread::scope`
+        // joined forever. Run the scenario on a helper thread with a timeout so a regression
+        // fails fast rather than hanging the test suite.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let helper = std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(|| {
+                run_prefetch_scope::<_, _, ()>(
+                    1,
+                    |tx| {
+                        for i in 0..10_000u32 {
+                            if tx.send(Ok((i, vec![i as u8; 64]))).is_err() {
+                                return;
+                            }
+                        }
+                    },
+                    |rx| {
+                        let first = rx.recv().unwrap().unwrap();
+                        assert_eq!(first.0, 0);
+                        panic!("synthetic consumer panic");
+                    },
+                )
+            });
+            let _ = done_tx.send(result.is_err());
+        });
+        match done_rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(saw_panic) => assert!(saw_panic, "consumer panic should be resumed"),
+            Err(_) => panic!("prefetch scope deadlocked after a consumer panic"),
+        }
+        helper.join().unwrap();
+
+        // Normal path: value returned and worker reported healthy.
+        let (value, worker_ok) = run_prefetch_scope(
+            2,
+            |tx| {
+                let _ = tx.send(Ok((7, vec![1, 2, 3])));
+            },
+            |rx| rx.recv().unwrap().unwrap().0,
+        );
+        assert_eq!(value, 7);
+        assert!(worker_ok);
+        // A worker panic is reported via the bool; the consumer's value is still returned.
+        let (value, worker_ok) =
+            run_prefetch_scope::<_, _, u32>(2, |_tx| panic!("synthetic worker panic"), |_rx| 5);
+        assert_eq!(value, 5);
+        assert!(!worker_ok);
     }
 }

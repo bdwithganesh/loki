@@ -125,8 +125,10 @@ number of times, so barriers are uniform):
 5. Thread 0 writes `order[hi - 1] = slot`, `slot_keys[slot] = key`, and `results[idx]`; barrier.
 6. After the loop, thread 0 persists `occupancy` (unchanged by hits and full-pool misses).
 
-Per-key complexity is O(`ceil(capacity / 256)`) parallel loads for the scan, the shift, and four
-workgroup barriers, independent of batch length. The 7 bindings (1 uniform + 6 storage) and
+Each barrier in the list above pairs `workgroupBarrier()` (execution + workgroup-memory ordering
+for the shared atomic hit record) with `storageBarrier()` (visibility of the shared storage-buffer
+updates). Per-key complexity is O(`ceil(capacity / 256)`) parallel loads for the scan, the shift,
+and four barrier pairs, independent of batch length. The 7 bindings (1 uniform + 6 storage) and
 workgroup size 256 fit inside default WebGPU/wgpu limits; the constructor validates the device
 limits it needs and returns `GpuLruError::UnsupportedDevice` if they are not met. Buffers are
 fixed-size for the lifetime of the `GpuLru`, so the bind group is created once.
@@ -377,10 +379,11 @@ with bit-exact output comparison against the CPU reference and `MemoryPageFetche
   synthetic `PageTransform` kernel. Wiring `GpuLru` + `GpuPagePool` into the existing
   attention/KV path or MoE expert loading (a real paged consumer) and choosing eviction/prefetch
   policies per model is follow-up work; existing model execution is unchanged.
-* **Workgroup-scope synchronization.** The WGSL LRU kernel uses `workgroupBarrier()` to order
-  storage-buffer accesses among the threads of its single workgroup (scan results, shift phases,
-  writes visible to the next key iteration). This is standard wgpu practice and is exercised by
-  the stress tests on the target Vulkan/DX12 drivers; no grid-wide synchronization is used.
+* **Workgroup-scope synchronization.** The WGSL LRU kernel's cross-invocation hand-offs
+  (scan hit record, shift phases, writes visible to the next key iteration) pair
+  `workgroupBarrier()` (execution + workgroup-memory ordering for the shared atomic hit record)
+  with `storageBarrier()` (storage-buffer visibility for the shared `order`/`slot_keys`/`results`/
+  `occupancy_buf` buffers), matching the md_* kernels. No grid-wide synchronization is used.
 
 ## 5. Integration architecture with `loki-io` (implemented)
 
@@ -485,13 +488,15 @@ Outcomes on this machine (Windows 11, RTX 4080 via Vulkan, Rust 1.100.1, merged 
 
 * `cargo fmt --all -- --check`: clean.
 * `cargo check --workspace --all-targets`: succeeds with zero warnings.
-* `cargo test --workspace`: **289 unit/integration tests passed, 0 failed, plus 2 `loki-io`
-  doctests (291 test cases)** — the 264 tests from master (`4a51f03`: GGUF 70, CLI 9, tokenizer 7,
-  engine 77, registry 4, server 48, loki-io 49) plus 25 tests from this work (engine 102):
+* `cargo test --workspace`: **308 unit/integration tests passed, 0 failed, plus 2 `loki-io`
+  doctests (310 test cases)** on the audit-fix tree (GGUF 70, CLI 9, tokenizer 7, engine 118,
+  registry 4, server 51, loki-io 49), including the 25 page-cache/LRU tests from this work:
   * 12 in `gpu_lru` (3 CPU-only + 9 GPU),
   * 13 in `page_cache` (5 non-GPU: 2 CPU-only + 3 `loki-io` block-file fetcher tests without wgpu;
     8 GPU: 7 pipeline/transform tests + 1 real-container pipeline test).
-  All 17 GPU tests ran on the RTX 4080 (Vulkan) test runs.
+  All 17 GPU tests ran on the RTX 4080 (Vulkan) test runs. The same run includes the 6 coordinator
+  tests, 10 logprobs/logit_bias tests, and 13 audit-fix regression tests (see `README.md` and
+  `docs/PORTING.md`).
 * No-GPU skip path verified by running `LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test -p
   loki-engine -- gpu_lru page_cache --nocapture`: the 17 GPU tests each printed
   `skipping ... GPU test: no usable wgpu adapter` and the suite still passed 25/25 in 0.91 s (the

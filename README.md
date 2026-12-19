@@ -151,6 +151,18 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
     every completed generation to `<DIR>/<model-fingerprint>-slot-<id>.lokikv` (atomic temp file +
     fsync + rename) and reloads matching files best-effort at startup; missing files are ignored,
     while corrupt/mismatched files log a warning, leave the slot empty, and never fail startup.
+    Autosave is skipped when the slot ends with the same token prefix already persisted on disk
+    (for example identical repeated requests, or a cancelled request that never touched the cache);
+    snapshot writes replace an existing file via `fs::rename` (atomic
+    `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` on Windows, with retries for transient sharing
+    violations) and never delete the previous snapshot before the replacement is in place. The
+    token table and KV payload are streamed to the temp file without extra full-payload copies.
+    Slot save/restore/erase operations are panic-safe: a failing backend still releases the slot's
+    busy/free-list reservation. JSON snapshot metadata reports `payload_bytes` as the payload in
+    the file (4 bytes per cached token id + KV rows, i.e. `bytes - 80`). Autosave still runs
+    synchronously before the request's `Done` event when the cache changed (KV readback, checksum,
+    fsync, atomic replace), so a changed slot pays one snapshot write per request; moving it to a
+    background writer is a follow-up.
     `--slot-save-path DIR` (`LOKI_SLOT_SAVE_PATH`, serve) enables manual
     `POST /slots/{id}?action=save|restore|erase` (optional `{"filename":"name.lokikv"}` body or
     `filename` query parameter, default `slot-<id>.lokikv`). Snapshots use a versioned `LOKI-KV1`
@@ -236,7 +248,9 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   `$schema`, `default`, and `examples` annotations are ignored. Unsupported keywords (`$ref`,
   `$defs`, `pattern`, `format`, `anyOf`/`oneOf`/`allOf`, numeric/length/item bounds, etc.),
   non-primitive `enum`/`const`, non-object schemas, conflicting `required`/`additionalProperties`,
-  more than 64 properties or required keys per object, and nesting beyond 32 levels return
+  more than 64 properties or required keys per object, property or `required` names longer than
+  256 UTF-8 bytes, `enum`/`const` literals longer than 4096 canonical bytes (or `enum` literals
+  totaling more than 64 KiB of canonical bytes in one schema), and nesting beyond 32 levels return
   `400 invalid_request_error` listing the supported keywords. EOS/stop tokens are masked until the
   value is complete; standalone structural whitespace tokens are also masked so models cannot stall
   on newlines/indentation, and generation stops immediately with `finish_reason: "stop"` once the
@@ -252,16 +266,21 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   return per-generated-token chosen token text/bytes, log probability, and top-N alternatives
   (chat `choices[0].logprobs.content` entries `{token, logprob, bytes, top_logprobs}`; legacy
   completions `{tokens, token_logprobs, top_logprobs: [map token→logprob], text_offset}` with
-  `text_offset` as UTF-8 byte offsets into the choice text, including echoed prompt when
-  `echo:true`). Logprobs are the **log-softmax of the effective logits after logit bias, JSON
+  `text_offset` as Unicode scalar (character) offsets into the choice text, including the echoed
+  prompt when `echo:true`, matching legacy OpenAI/vLLM `len(str)` semantics). Logprobs are the
+  **log-softmax of the effective logits after logit bias, JSON
   grammar mask, and repetition/frequency/presence penalties, before temperature/top-k/top-p/min-p
   truncation**; the chosen token is always included in the top list when `N > 0` (replacing the
   lowest-ranked entry if it ranks below N; sorted descending, ties by ascending token id).
-  `logit_bias` on OpenAI chat and completions is a JSON object mapping decimal token-id keys to
-  finite numeric biases in `[-100, 100]`; ids are validated against the vocabulary, and biases are
-  applied to raw logits before JSON grammar masking (**mask-after-bias**, so a positive bias cannot
-  resurrect a grammar-disallowed token) and before penalties/sampling. Invalid keys/values/ranges,
-  out-of-range token ids, and invalid `top_logprobs`/`logprobs` return `400 invalid_request_error`.
+  `logit_bias` on OpenAI chat and completions is a JSON object mapping canonical decimal token-id
+  keys (ASCII digits, no leading zeros except `"0"`, so `"01"` cannot alias id 1) to finite numeric
+  biases in `[-100, 100]`; ids are validated against the vocabulary, and biases are applied to raw
+  logits before JSON grammar masking (**mask-after-bias**, so a positive bias cannot resurrect a
+  grammar-disallowed token) and before penalties/sampling. Invalid/non-canonical keys, invalid
+  values/ranges, out-of-range token ids, and invalid `top_logprobs`/`logprobs` return
+  `400 invalid_request_error`. The engine's `GenerateRequest.logit_bias` validation likewise
+  rejects non-finite/out-of-range values and duplicate token ids (which could otherwise stack past
+  ±100).
   Speculative decoding is disabled when `logit_bias` is non-empty or logprobs are requested.
   Streaming logprob entries are attached to content/reasoning chunks (or emitted in a dedicated
   logprobs-only chunk when token text is swallowed by tool markup) without changing content text.
@@ -447,10 +466,12 @@ Both `/v1/chat/completions` and `/v1/completions` support OpenAI `logprobs` and 
 Non-stream and SSE streaming are supported; requests that do not ask for logprobs keep the
 existing `"logprobs": null` fields and unchanged content/stream chunk sequence. `/v1/chat/completions`
 takes `logprobs: true` with `top_logprobs: 0..=20`, while `/v1/completions` takes legacy
-`logprobs: 0..=20` (`0` = chosen token only). `logit_bias` maps token-id strings to finite biases in
-`[-100, 100]`; malformed keys/values, out-of-range token ids, invalid `top_logprobs`/`logprobs`, and
-`top_logprobs` without `logprobs: true` return `400 invalid_request_error`. Speculation is disabled
-for requests with logprobs or non-empty `logit_bias`.
+`logprobs: 0..=20` (`0` = chosen token only). `logit_bias` maps canonical decimal token-id strings
+(no leading zeros except `"0"`; duplicate/aliased ids are rejected) to finite biases in
+`[-100, 100]`; malformed/non-canonical keys/values, out-of-range token ids, invalid
+`top_logprobs`/`logprobs`, and `top_logprobs` without `logprobs: true` return
+`400 invalid_request_error`. Speculation is disabled for requests with logprobs or non-empty
+`logit_bias`.
 
 ## Workspace
 
@@ -716,7 +737,8 @@ RTX 4080 Vulkan; Qwen2.5-0.5B unless noted; shared machine, medians/ranges):
   `--speculative prompt` (all valid, `finish_reason: "stop"`, byte-identical).
 - **Tests:** 6 new coordinator unit tests (solo fast path, convergence from an in-flight solo peer,
   late arrival, panic/error recovery, >8-slot capping); 295 unit/integration tests + 2 `loki-io`
-  doctests pass after this merge.
+  doctests passed at that merge point, and the audit-fix tree has 308 unit/integration tests + 2
+  doctests (see Testing).
 - **Post-merge (`4a51f03`) integration verified (release, RTX 4080 Vulkan, Qwen2.5-0.5B):**
   - *Slot persistence on the 6-slot shared KV pool:* with `--prompt-cache-dir` (f16 and int8),
     repeating `The capital of France is` gave `cached_tokens` 0 → 4 and identical ` Paris. It is`;
@@ -1078,9 +1100,10 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   `logprobs.content` still contains entries for all generated tokens even when tool markup is
   removed from `message.content`. `token` strings are lossy UTF-8 decodes of raw token-piece
   `bytes` (partial multi-byte tokens show a replacement character in `token` while `bytes` stays
-  exact). Legacy completion `text_offset` uses UTF-8 byte offsets into the choice text (including
-  echoed prompt when `echo:true`); stop-string truncation mid-token can make the triggering token
-  entry extend past the truncated text. Zero-completion streaming chunks keep `logprobs: null`.
+  exact). Legacy completion `text_offset` uses Unicode scalar (character) offsets into the choice
+  text, counting the decoded token text of each entry (including the echoed prompt when
+  `echo:true`); stop-string truncation mid-token can make the triggering token entry extend past
+  the truncated text. Zero-completion streaming chunks keep `logprobs: null`.
 - Models outside `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral` are rejected with an explicit
   `UnsupportedArchitecture` error (for example Gemma, DeepSeek, Mistral 3/5, Flint, Inkling, Qwen4).
 - **Tool-call parsing covers `<tool_call>` blocks only:** markup from Qwen2.5/Qwen3/Hermes-style
@@ -1101,10 +1124,19 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (295 workspace tests — GGUF 70, CLI 9, tokenizer 7, engine 108, registry 4, server 48,
-loki-io 49, plus 2 loki-io doctests = 297 test cases, including 6 new coordinator tests for
-multi-slot batched decode (solo fast path, batching/convergence from an in-flight solo peer, late
-arrival, panic/error recovery, >8-slot capping) and 25 GPU page-cache tests: 12
+Unit tests (308 workspace tests — GGUF 70, CLI 9, tokenizer 7, engine 118, registry 4, server 51,
+loki-io 49, plus 2 loki-io doctests = 310 test cases, including 13 audit-fix regression tests:
+grammar oversized property/required names and enum/const limits with incremental key-trie masks;
+serve rejection of 100 KB property-name schemas, Unicode-scalar `text_offset` for non-ASCII and
+streaming (including split UTF-8), canonical/no-leading-zero `logit_bias` keys; engine duplicate
+`logit_bias` rejection, panic-safe slot-operation guard release, autosave skip/reconcile/dirty
+rewrite tracking, `SlotSnapshotInfo.payload_bytes` token-table+KV consistency, unrolled FNV-1a
+vectors, streamed snapshot parts vs. reference encoding plus repeated atomic overwrite, concurrent
+snapshot writers/readers integrity, multi-slot uniform-alignment fallback check, `PageTransform`
+dispatch-group limit rejection, and the prefetch-scope consumer-panic deadlock regression; plus 6
+coordinator tests for multi-slot batched decode (solo fast path, batching/convergence from an
+in-flight solo peer, late arrival, panic/error recovery, >8-slot capping) and 25 GPU page-cache
+tests: 12
 `gpu_lru` tests (single-workgroup WGSL LRU vs. the O(1) `CpuLruRef` oracle on handcrafted cases,
 capacities 1–64 randomized, 10k-key stress runs at capacities 256/512/1024, capacity 4096,
 `u32::MAX` keys, zero/prefix counts, replay and device-written inputs, `view()` read-only checks,
