@@ -17,7 +17,7 @@ used and judged honestly.
 | Execution device | Upstream: custom CUDA/C++ engine with sm75–sm120a kernels and multi-GPU. Loki: **CPU** (Rayon + AVX2/FMA kernels) and a **pure-Rust GPU backend via wgpu/WGSL** (Vulkan/DX12/Metal) for dense `llama`/`mistral`/`qwen2`/`qwen3` models. Device selection: `--device auto|cpu|gpu` / `LOKI_DEVICE` / `LOKI_GPU_ADAPTER`, and `loki devices` lists adapters. MoE models are CPU-only on the GPU path. |
 | Multi-tier offload (GPU/CPU/RAM/disk) | **Partially ported.** CPU mode uses mmap so weights are demand-paged between disk and RAM and shared across CPU slots; GPU mode shares one f16/f32/Q8_0 weight copy per process across slots with per-slot packed f16 or int8 KV; `--gpu-layers N` keeps the last N layers + output head on the GPU and runs the first layers on the CPU via a hybrid runner (separate CPU/GPU KV in lockstep, same KV format); `--gpu-layers auto` + `--vram-budget-mib N` plans the most GPU layers fitting an explicit VRAM budget (default 12288 MiB, 10% headroom; wgpu has no VRAM query) and can choose full GPU, hybrid, or CPU; `--device auto` falls back to CPU when GPU init fails. **Not ported:** direct GGML-block GPU storage (GPU formats are re-encoded at load time), pinned host caches, expert RAM/disk tiers, paged KV tiers. |
 | Inference engine | Working dense + top-k MoE transformer forward pass, f16 (default) or symmetric per-head int8 KV cache (`--kv-type int8`), GQA, RoPE (none/linear/yarn), RMSNorm, SwiGLU, QK-norm, q/k/v/o biases, tied embeddings. |
-| Speculative decoding | **Partially ported (Loki-specific).** Greedy-only (`temperature <= 0` or `top_k == 1`) speculation with exact-equivalence verification: (1) model-agnostic **prompt-lookup n-gram** drafter (last 2–4 accepted tokens, most recent earlier match, up to K following tokens, K default 6 / `--draft-max 1..8`); (2) optional **draft GGUF model** on a single CPU runner with its own KV cache and prompt-prefix reuse, strict tokenizer-vocabulary equality check (size, model kind, pre-tokenizer, per-id token string/type, special tokens), draft KV kept in sync with accepted/corrected tokens. Verification is one batched target pass returning logits for every candidate row: CPU (`Runner::verify_batch` with batched output norm/head and AVX2 dequant wideners in the row-reuse path), full GPU (batch kernels + batched vocabulary-head matvec into a batch logits region + one staging readback; f16/f32/q8_0), hybrid (batched CPU prefix + token-by-token GPU suffix). Cost-based adaptive gating (measured round time vs accepted × single-forward time; cooldown 48→96→128 non-speculative tokens, disabled after 4 consecutive unproductive rounds; spike tolerance for ≥75% acceptance). Non-greedy requests use the original decode loop byte-identically. Stats/metrics counters (`speculative_rounds`, `draft_tokens_offered`, `draft_tokens_accepted`). **Not ported:** upstream's MTP / dflash / dflash2 / dspine / lm-head-draft schemes, tree/Medusa/EAGLE verification, GPU-resident draft models, draft-model batching, non-greedy speculation. Default is `off` (opt-in via `--speculative auto|prompt|draft`). |
+| Speculative decoding | **Partially ported (Loki-specific).** Greedy-only (`temperature <= 0` or `top_k == 1`) speculation with exact-equivalence verification: (1) model-agnostic **prompt-lookup n-gram** drafter (last 2–4 accepted tokens, most recent earlier match, up to K following tokens, K default 6 / `--draft-max 1..8`); (2) optional **draft GGUF model** on a single CPU runner with its own KV cache and prompt-prefix reuse, strict tokenizer-vocabulary equality check (size, model kind, pre-tokenizer, per-id token string/type, special tokens), draft KV kept in sync with accepted/corrected tokens. Verification is one batched target pass returning logits for every candidate row: CPU (`Runner::verify_batch` with batched output norm/head and AVX2 dequant wideners in the row-reuse path), full GPU (batch kernels + batched vocabulary-head matvec into a batch logits region + one staging readback; f16/f32/q8_0), hybrid (batched CPU prefix + token-by-token GPU suffix). Cost-based adaptive gating (measured round time vs accepted × single-forward time; cooldown 48→96→128 non-speculative tokens, disabled after 4 consecutive unproductive rounds; spike tolerance for ≥75% acceptance). Non-greedy requests use the original decode loop byte-identically. Stats/metrics counters (`speculative_rounds`, `draft_tokens_offered`, `draft_tokens_accepted`). **Not ported:** upstream's MTP / dflash / dflash2 / dspine / lm-head-draft schemes, tree/Medusa/EAGLE verification, GPU-resident draft models, draft-model batching, non-greedy speculation. Default is `off` (opt-in via `--speculative auto|prompt|draft`). Automatically disabled for JSON-constrained requests (`response_format`), which run the masked non-speculative loop with zero speculative rounds. |
 | Sampling | temperature, top-k, top-p, min-p, repetition/frequency/presence penalties, seeds, stop strings/token ids, `ignore_eos`. |
 | Tokenizer | GPT-2 byte-level BPE and SentencePiece (`llama`), streaming UTF-8 decode. |
 | Chat templates | minijinja rendering with `raise_exception` and `strftime_now`; ChatML fallback; `enable_thinking` and tool definitions passed to templates. |
@@ -87,15 +87,15 @@ slow on large models.
 |---|---|
 | `.ninfer` artifact format (v3/v4) and conversion tools | **Not ported.** GGUF v1–v3 is the native format. |
 | GGUF loading | Partially matches llama.cpp's GGUF reader: v1–v3 metadata, aligned tensor data, mmap. |
-| CUDA kernels, tensor cores, CUDA graphs, multi-GPU, NVLink | **Not ported.** CPU forward pass plus portable wgpu/WGSL compute kernels for dense architectures only (fused gate+up+SwiGLU, fused attention scores+softmax+V, fused residual+RMSNorm, packed f16/f32/Q8_0 GPU weights, packed f16 or int8 KV, 32-token batched GPU prompt prefill with 8-token weight-reuse tiles on the full-GPU path, and 32-token batched CPU prefill with row-reuse matmuls / AVX2+FMA f32 dots). No CUDA-specific or GSQ-RCO kernels, no Qwen4/DeepSeek-V4.1 executors. |
-| CPU SIMD/threading | Runtime-dispatched AVX2+FMA dot kernels (x86_64) for all block-quantized types (`Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q8_0`/`Q8_1`/`Q8_K`, `Q2_K`–`Q6_K`, `IQ1_S`/`IQ1_M`, `IQ2_XXS`/`IQ2_XS`/`IQ2_S`, `IQ3_XXS`/`IQ3_S`, `IQ4_NL`/`IQ4_XS`, `MXFP4`/`NVFP4`, `Q1_0`/`Q2_0`, `TQ1_0`/`TQ2_0`, `PTQ1_0`) plus element-wise `F32`/`F16` (F16C-gated)/`BF16`/`I8`/`I16`/`I32`; only `I64`/`F64` remain scalar. Kernels use **4 independent accumulators** (broken FMA chains; Q5_0/Q5_1 high-bit expansion via a 256-entry mask LUT; nibble codebooks via `vpshufb` LUTs; IQ grids via table lookup + sign LUT; ternary trits via packed arithmetic); portable scalar/autovectorized fallback on non-x86_64 or CPUs without AVX2+FMA. Decode matvecs are row-parallel above 128 KiB on a custom low-latency persistent worker pool (`engine/src/par.rs`; caller + up to `min(logical CPUs, 12) − 1` workers, `LOKI_THREADS` override, brief spin then 5 ms timed park); Q/K/V and dense gate/up projections run in one parallel region (`matvec_many`). Attention gathers each KV head's prefix once per layer-step via F16C f16→f32 (scalar fallback) and reuses it across the GQA query-head group; int8 KV gathers/dequantizes `i8 * scale` into the same f32 buffers per KV head and shares them across the GQA group; dot/softmax loops remain scalar. Batched prefill (32-token chunks, dense models) dequantizes each weight row once into a reusable f32 buffer and dots it against all chunk tokens via a runtime AVX2+FMA f32 kernel (8-way unrolled scalar fallback), with Rayon across rows when `rows*row_bytes ≥ 4 MiB` or `rows*batch*cols*4 ≥ 32 MiB`; batches `< 8` on types reported by `quant::dot_simd_supported` (all fused-kernel types; `F16` only when F16C is available) use the per-token fused SIMD kernels instead. Hybrid `--gpu-layers N` uses this for its CPU prefix; MoE CPU prefill stays sequential. Measured ~4.0–4.8× faster decode (CPU and hybrid) with identical greedy outputs on original Q4_K_M models, plus 4.1–7.7× faster CPU decode on converted quant types (see Verification). Speculative verification opts into row reuse (`prefer_reuse`) even for small batches, with AVX2 dequant wideners for Q4_0/Q5_0/Q8_0/Q4_K/Q6_K (bit-identical to the scalar dequantizers; other types fall back to scalar) and batched output norm/head; it uses the active KV type (f16 or int8) through the same `store_kv`/`attention` helpers as batched prefill. |
+| CUDA kernels, tensor cores, CUDA graphs, multi-GPU, NVLink | **Not ported.** CPU forward pass plus portable wgpu/WGSL compute kernels for dense architectures only (fused gate+up+SwiGLU, fused attention scores+softmax+V, fused residual+RMSNorm, packed f16/f32/Q8_0 GPU weights, packed f16 or int8 KV, 32-token batched GPU prompt prefill with 8-token weight-reuse tiles on the full-GPU path, 32-token batched CPU prefill with row-reuse matmuls / AVX2+FMA f32 dots, and fused decode kernels for QKV projection, RoPE+KV store and Q/K RMSNorm: 8 decode passes per layer (9 for Qwen3), 27–30% fewer dispatches per token). No CUDA-specific or GSQ-RCO kernels, no Qwen4/DeepSeek-V4.1 executors. |
+| CPU SIMD/threading | Runtime-dispatched AVX2+FMA dot kernels (x86_64) for all block-quantized types (`Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q8_0`/`Q8_1`/`Q8_K`, `Q2_K`–`Q6_K`, `IQ1_S`/`IQ1_M`, `IQ2_XXS`/`IQ2_XS`/`IQ2_S`, `IQ3_XXS`/`IQ3_S`, `IQ4_NL`/`IQ4_XS`, `MXFP4`/`NVFP4`, `Q1_0`/`Q2_0`, `TQ1_0`/`TQ2_0`, `PTQ1_0`) plus element-wise `F32`/`F16` (F16C-gated)/`BF16`/`I8`/`I16`/`I32`; only `I64`/`F64` remain scalar. Kernels use **4 independent accumulators** (broken FMA chains; Q5_0/Q5_1 high-bit expansion via a 256-entry mask LUT; nibble codebooks via `vpshufb` LUTs; IQ grids via table lookup + sign LUT; ternary trits via packed arithmetic); portable scalar/autovectorized fallback on non-x86_64 or CPUs without AVX2+FMA. Decode matvecs are row-parallel above 128 KiB on a custom low-latency persistent worker pool (`engine/src/par.rs`; caller + up to `min(logical CPUs, 12) − 1` workers, `LOKI_THREADS` override, brief spin then 5 ms timed park); Q/K/V and dense gate/up projections run in one parallel region (`matvec_many`). Attention gathers each KV head's prefix once per layer-step via F16C f16→f32 (scalar fallback) and reuses it across the GQA query-head group; int8 KV gathers/dequantizes `i8 * scale` into the same f32 buffers per KV head and shares them across the GQA group; dot/softmax loops remain scalar. Batched prefill (32-token chunks, dense models) dequantizes each weight row once into a reusable f32 buffer and dots it against all chunk tokens via a runtime AVX2+FMA f32 kernel (8-way unrolled scalar fallback), with Rayon across rows when `rows*row_bytes ≥ 4 MiB` or `rows*batch*cols*4 ≥ 32 MiB`; batches `< 8` on types reported by `quant::dot_simd_supported` (all fused-kernel types; `F16` only when F16C is available) use the per-token fused SIMD kernels instead. Hybrid `--gpu-layers N` uses this for its CPU prefix; MoE CPU prefill stays sequential. Measured ~4.0–4.8× faster decode (CPU and hybrid) with identical greedy outputs on original Q4_K_M models, plus 4.1–7.7× faster CPU decode on converted quant types (see Verification). Speculative verification opts into row reuse (`prefer_reuse`) even for small batches, running on the low-latency decode pool with a per-thread dequantized row buffer, AVX2 dequant wideners for Q4_0/Q5_0/Q8_0/Q4_K/Q6_K (bit-identical to the scalar dequantizers; other types fall back to scalar) and batched output norm/head; it uses the active KV type (f16 or int8) through the same `store_kv`/`attention` helpers as batched prefill. |
 | KV cache quantization (`int8`, etc.) | **Partially ported (f16 + int8).** `--kv-type f16` (default; unchanged outputs) or `--kv-type int8` (`LOKI_KV_TYPE`): symmetric signed 8-bit K/V with `scale = max_abs/127`, `q = round(x/scale).clamp(-127,127)` and one f32 scale per (layer, position, kv_head) for K and V. CPU layout is `[layer][pos][kv_head][head_dim]` i8 + f32 scales (decode, batched prefill, hybrid prefix); GPU packs 4×i8 per u32 word (1 byte/value) plus `[layer][kv_head][pos]` f32 absmax scales with dedicated `kv_store*_i8.wgsl` / `attn_*_i8.wgsl` decode and batch-prefill kernels. int8 uses ~53% of f16 KV bytes on the test models; hybrid CPU prefix and GPU suffix share the format. GPU int8 requires `key_length`/`value_length` divisible by 4 (f16 requires even dims); otherwise loading errors and suggests f16/CPU. CPU int8 has no packing restriction. **Not ported:** fp8/fp4, KIVI/outlier-channel or residual-window quantization, per-layer mixed KV formats. |
 | Prefix/context cache, slot save/restore persistence, host cache, disk tier | **Partially ported.** Each sequence slot keeps a KV prefix cache across requests and reuses the longest matching token prefix (reported in usage/metrics/`slots`), and `/v1/cache/clear` clears it. **Not ported:** cross-slot prefix sharing, host-memory KV images, disk KV tier, save/restore persistence, eviction policies, prompt-cache keys/markers. |
 | Speculative decoding (`mtp`, `dflash`, `dflash2`, `dspine`, draft tokens, lm-head draft) | **Partially ported, Loki-specific.** Greedy speculative decoding via prompt-lookup n-gram drafting or an optional draft GGUF model, verified in one batched target pass (CPU, full GPU or hybrid) with exact greedy equivalence, adaptive cost-based gating and stats/metrics counters. `--speculative off|auto|prompt|draft` (default `off`), `--draft-model <path|id>`, `--draft-max N`; strict draft-tokenizer compatibility check; single CPU draft KV slot. **Not ported:** upstream's `mtp`/`dflash`/`dflash2`/`dspine`/lm-head-draft mechanisms, tree/Medusa/EAGLE drafts, GPU draft models, speculative decoding for non-greedy sampling. |
 | LoRA adapters, control vectors, prompt grafts | **Not ported.** |
 | Model suspend/resume (`--model-suspend`) | **Not ported.** `/v1/models/{id}/residency` reports `resident`, `suspend_supported: false`. |
 | Continuous batching / parallel slots / admission queue | **Partially ported.** Up to `--max-concurrency` (default 6 for `loki serve`) independent sequence slots with their own KV/scratch buffers run concurrently; GPU slots share one uploaded copy of the weights. Requests waiting when all slots are busy block in a slot queue. **Not ported:** fused multi-sequence batch kernels, shared/page-aligned KV pools, admission/overload responses, queue timeouts. |
-| Structured output (JSON schema, grammars, guided decoding, banned scripts/words) | **Not ported.** Requests asking for non-text `response_format`, `grammar`, or `json_schema` are rejected with `400 unsupported_parameter`. |
+| Structured output (JSON schema, grammars, guided decoding, banned scripts/words) | **Partially ported (token-masked JSON object/JSON Schema subset).** `loki-engine/src/grammar.rs` exports `JsonConstraint`, `JsonState`, and `JsonTokenMasker`; the engine masks logits before every sample (greedy and sampled) using cached raw per-token byte pieces from the tokenizer (`Tokenizer::token_bytes`, matching streaming decode including SentencePiece's first-token `▁` strip) and per-grammar-state allowed-token bitsets (cache capped at 2048 entries, cleared when full). Supported schema subset: `type` (`object`/`array`/`string`/`integer`/`number`/`boolean`/`null` or a union array of these), `properties`, `required`, `additionalProperties` (boolean, default true), `items` (single schema), primitive-only `enum`/`const`; ignored annotations `title`, `description`, `$schema`, `default`, `examples`. Rejected with clear errors listing supported keywords: all other keywords (`$ref`, `$defs`, `pattern`, `format`, `anyOf`/`oneOf`/`allOf`, numeric/length/item bounds, etc.), non-primitive `enum`/`const`, non-object schemas/types, conflicting `required`/`additionalProperties:false`, >64 properties or required keys per object, nesting >32, and empty `enum`/`type` arrays. Declared property keys match their canonical JSON-encoded bytes; duplicate declared properties are pruned; commas are rejected when no further key can be emitted; extra keys (when `additionalProperties` allows) must be plain UTF-8 JSON strings without backslash escapes; `enum`/`const` use compact canonical JSON. EOS/stop tokens are masked while incomplete (allowed only at completion); standalone structural-whitespace tokens are masked to prevent indentation loops; reasoning parsing is disabled; completion stops immediately with `finish_reason: "stop"` (`length` only when the token budget truncates). JSON-object mode accepts one top-level object; schema mode accepts one top-level value matching the schema; both allow optional surrounding/embedded JSON whitespace during validation (`accepts_bytes`) and reject trailing non-whitespace. OpenAI `/v1/chat/completions` accepts `response_format` `text` (default), `json_object`, and `json_schema` (standard `json_schema.schema` wrapper with optional `name`/`strict`/`description`, or a direct schema object when `schema` is absent); streaming and non-stream both pass the compiled constraint to the engine. Constrained requests are rejected with `400 invalid_request_error` when combined with `tools`, non-empty `stop`, or `max_tokens: 0` (and the engine rejects non-empty stop strings). **Not ported:** general grammars/regex, banned scripts/words, constrained `/v1/completions`/Anthropic/llama.cpp endpoints, and schema keywords outside the subset above. Speculative decoding is disabled for constrained requests: they always take the masked non-speculative decode loop (byte-identical to `--speculative off`, zero speculative rounds), while unconstrained requests on the same server keep speculating. |
 | `logit_bias`, logprobs / prompt logprobs | **Not supported.** Non-zero `logit_bias` and `logprobs > 0` are rejected where handled; chat `logprobs: true` is rejected. |
 | Vision / video / audio / media URLs / embeddings | **Not ported.** Content parts of image/video/audio type are rejected with a clear text-only error. |
 | Reranking (`/v1/rerank`, `/rerank`) | **Not ported.** |
@@ -121,7 +121,7 @@ slow on large models.
 | `n > 1`, `best_of` | Rejected with `400`; one completion per request. |
 | Assistant prefill (Chat Completions trailing assistant, Anthropic prefill) | Anthropic final text-only assistant message is treated as prefill; Chat Completions prefill is not special-cased. |
 | Tool-call parsing (Qwen `<tool_call>` markup, malformed recovery, code-fence handling, streaming tool deltas) | **Partially ported.** `crates/loki-serve/src/tools.rs` parses `<tool_call>` blocks containing one or more `{"name","arguments"}` JSON objects (compact/pretty JSON, nested braces, escaped quotes, multiple blocks; malformed blocks stay literal text) into OpenAI `message.tool_calls` + `finish_reason:"tool_calls"` (stream `delta.tool_calls`) and Anthropic `tool_use` blocks with `input` objects + `stop_reason:"tool_use"` (stream `content_block_start`/`input_json_delta`/`content_block_stop`). Enabled only when `tools` are present and `tool_choice != "none"`. Streaming emits text live but holds tool blocks and emits arguments in one delta at finish; streamed remaining text matches non-stream whitespace (interior whitespace around stripped blocks preserved, outer whitespace trimmed when calls are found, malformed blocks literal). Close-tag scanning is string/escape aware and incremental/linear. **Not ported:** bare JSON without tags, Llama-3 `python_tag`/Mistral `[TOOL_CALLS]` formats, code-fence-wrapped JSON, per-token argument delta streaming. |
-| Grammar/tool-constraint enforcement on `tool_choice` | **Not ported.** `tool_choice: "none"` disables tool-call parsing; otherwise `tool_choice` is passed to the template as a hint but does not constrain generation. |
+| Grammar/tool-constraint enforcement on `tool_choice` | **Not ported.** `tool_choice: "none"` disables tool-call parsing; otherwise `tool_choice` is passed to the template as a hint but does not constrain generation. JSON `response_format` constraints are implemented separately in the engine/serve (and constrained requests reject `tools`). |
 
 ### Tokenizer & chat templates
 
@@ -143,7 +143,7 @@ Implemented (see `loki-serve/src/lib.rs` for routing):
 - `GET /health`, `GET /props`, `GET /metrics`, `GET /slots`, `GET /stats`, `GET /v1/load`
 - `POST /v1/cache/clear`
 - `GET /v1/models`, `GET /v1/models/{id}`, `GET /v1/models/{id}/residency`
-- `POST /v1/chat/completions` (JSON + SSE; `stream_options.include_usage`; reasoning_content)
+- `POST /v1/chat/completions` (JSON + SSE; `stream_options.include_usage`; reasoning_content; `response_format` `text`/`json_object`/`json_schema` subset)
 - `POST /v1/completions` (JSON + SSE; `echo`; stop; `stream_options.include_usage`)
 - `POST /completion`, `POST /completions` (llama.cpp shape; string/token/mixed prompt; JSON + SSE)
 - `POST /v1/messages` (Anthropic JSON + SSE with thinking/text blocks; stop sequences)
@@ -192,7 +192,9 @@ name in `--models-dir`; the default `--speculative off` leaves decoding unchange
 
 Not ported from upstream CLI/options: `.ninfer` launch files, `--spec`, upstream's `--kv-dtype`
 (Loki has `--kv-type f16|int8` instead), `--vision`,
-`--reasoning-loop`, `--thinking-budget`, `--structured-output`, `--slot-save-path`, `--disk-kv-path`,
+`--reasoning-loop`, `--thinking-budget`, `--structured-output` (Loki exposes JSON-object/JSON-schema
+constraints only via OpenAI `/v1/chat/completions` `response_format`), `--slot-save-path`,
+`--disk-kv-path`,
 `--host-cache-mib`, `--devices`, `--tensor-split`, `--flash-attn`, `--memory-plan`, `--metrics`
 toggles (Loki's GPU flags are `--device`, `--gpu-weights f16|f32|q8_0`, `--gpu-layers N|auto`,
 `--kv-type f16|int8`, `--vram-budget-mib MIB`), WebUI flags,
@@ -202,7 +204,13 @@ tooling).
 
 ## Verification
 
-- `cargo test --workspace`: 184 unit tests pass (GGUF 70, CLI 9, tokenizer 5, engine 55, registry 4, server 41). Speculative-decoding tests cover prompt-lookup suffix search (longest/most-recent
+- `cargo test --workspace`: 195 unit tests pass (GGUF 70, CLI 9, tokenizer 7, engine 64, registry 4, server 41), including 11 new tests for constrained JSON generation: 9 engine grammar
+  tests (object-mode/schema subset, union types, numbers/integers, enum/const, escapes/UTF-8 split
+  across token boundaries, unsupported-schema errors, duplicate/comma pruning, structural-whitespace
+  masking, synthetic-vocabulary token masks and greedy generation, whitespace-padded validation)
+  and 2 tokenizer tests for the cached raw token-byte pieces (BPE/SPM parity with `decode_bytes`
+  and the SentencePiece first-token space-prefix behavior), plus 2 engine GPU tests from the
+  preceding commit. Speculative-decoding tests cover prompt-lookup suffix search (longest/most-recent
   match, shorter-ngram fallback, no match, tail never matched against itself, K cap), greedy
   verification with synthetic logits rows (all accepted + bonus, mismatch at first/middle position,
   penalty counts applied only for accepted tokens, bad shapes, original counts untouched),
@@ -210,15 +218,16 @@ tooling).
   productive-round reset, timing-spike tolerance, immediate backoff on weak rounds), greedy
   `greedy_token` equivalence with `sample_token`, AVX2 dequant bit-parity with scalar
   `dequantize_row` for Q4_0/Q5_0/Q8_0/Q4_K/Q6_K, CLI speculative flag parsing/validation, and server
-  speculative counter accumulation. Master tests include tests for KV cache type/GPU-dim parsing,
-  int8 quantize/dequantize bounds, zero/non-finite scale safety, CPU int8 attention parity vs f16,
-  int8 KV byte accounting, GPU-layer planner synthetic budgets/boundaries/format and KV-type
-  effects, Q8_0 GPU weight byte estimates, CLI `--kv-type`/`--gpu-layers auto`/`--vram-budget-mib`
-  parsing, recipe policy/layer selection, fallback precedence/validation and CLI recipe/fallback
-  parsing. Tests include AVX2-vs-scalar equivalence for all 28 block-quantized SIMD dot kernels
-  (encoded random values, zero-scale/edge blocks) and 6 element-wise types (including tail lengths
-  and empty rows), plus the batch f32 AVX2 kernel, batched matmul vs per-token parity across quant
-  types/batch sizes (including the parallel+transpose path), hand-derived
+  speculative counter accumulation. The suite also includes 16 new tests for KV cache type/GPU-dim
+  parsing, int8 quantize/dequantize bounds, zero/non-finite scale safety, CPU int8 attention parity
+  vs f16, int8 KV byte accounting, GPU-layer planner synthetic budgets/boundaries/format and
+  KV-type effects, Q8_0 GPU weight byte estimates, and CLI
+  `--kv-type`/`--gpu-layers auto`/`--vram-budget-mib` parsing, plus 6 new tests for recipe
+  policy/layer selection, fallback precedence/validation and CLI recipe/fallback parsing. Tests
+  include AVX2-vs-scalar equivalence for all 28 block-quantized SIMD dot kernels (encoded random
+  values, zero-scale/edge blocks) and 6 element-wise types (including tail lengths and empty rows),
+  plus the batch f32 AVX2 kernel, batched matmul vs per-token parity across quant types/batch sizes
+  (including the parallel+transpose path), hand-derived
   dequantizer tests for all newly added quant types (Q8_1, Q8_K, IQ1_S/M, IQ2_XXS/XS/S, IQ3_XXS/S,
   TQ1_0, TQ2_0, PTQ1_0, MXFP4, NVFP4, Q1_0, Q2_0) plus table sanity and `dot_row` parity checks,
   round-trip encode→dequantize tests with relative-RMSE tolerances for every supported type, exact
@@ -256,9 +265,10 @@ tooling).
   unchanged at 468.64 MiB, and the output loaded and produced ` Paris. It is the largest city in
   Europe and the second largest in the world`.
 - **GPU backend verified on NVIDIA GeForce RTX 4080 (Vulkan, release build):** (see also the INT8
-  KV and auto-planner verification below) after kernel fusion and packed f16 GPU weights —
-  SmolLM2-135M ~198 tok/s decode (f16) / ~179 (f32); Qwen2.5-0.5B ~115–155 tok/s; Qwen3-0.6B
-  ~105–116 tok/s (64-token greedy bench, ctx 512, spot/variable runs).
+  KV, auto-planner and GPU decode-fusion verification below) after kernel fusion and packed GPU
+  weights — SmolLM2-135M ~160–175 tok/s decode (f16, median 169.1); Qwen2.5-0.5B ~176–190 f16
+  (median 180.6), ~180–193 q8_0 (186.2), ~128–135 f32 (129.0); Qwen3-0.6B ~126–136 f16 (127.7)
+  (64-token greedy bench, ctx 512, spot/variable runs).
   Greedy 16-token raw outputs on all three models were byte-identical between CPU, full GPU
   (`--gpu-weights f16` and `f32`) and hybrid backends. The full OpenAI/Anthropic/llama.cpp server
   test suite passed with `--device gpu` and with 6 slots. GPU load times were 0.8–1.7 s; weights are
@@ -271,7 +281,20 @@ tooling).
   reported the hybrid backend in `/props`, answered two completions with HTTP 200 (`" Paris. It is"`),
   and the second call reported `cached_tokens: 4`. Measured qwen2.5-0.5b decode after the CPU/hybrid
   decode optimization: CPU ~46–56 tok/s, hybrid 8 layers ~78–87 tok/s (f16; q8_0 ~76–83), full GPU
-  f32 ~119–121 tok/s, f16 ~147–159 tok/s (see the decode-optimization bullet below).
+  f32 ~128–135 tok/s (median 129.0), f16 ~176–190 tok/s (median 180.6; see the GPU decode-fusion
+  bullet below for paired measurements).
+- **GPU decode dispatch fusion verified (`a805ea7`, RTX 4080, Vulkan, release):** decode fuses Q+K+V
+  projections (`qkv_fused{_f16,_q8}.wgsl`), RoPE + KV store (`rope_kv_store{_i8}.wgsl`, both packed
+  f16 and INT8 KV) and Qwen3 Q/K RMSNorm (`qk_norm.wgsl`) into one dispatch each. Per-layer decode
+  passes 11 → 8 (13 → 9 Qwen3); dispatches/token: Qwen2.5 267→195 (−27.0%), Qwen3 367→255 (−30.5%),
+  SmolLM2 333→243 (−27.0%), hybrid `--gpu-layers 8` 90→66 (−26.7%). Paired 64-token decode medians
+  (baseline `c8ca8ed` → fused): Qwen2.5 f16 143.1→180.6 tok/s (1.26×), f32 112.0→129.0 (1.15×),
+  q8_0 146.0→186.2 (1.28×); SmolLM2 f16 136.5→169.1 (1.24×); Qwen3 f16 91.0→127.7 (1.40×); hybrid
+  8 f16 73.5→72.9 (flat; CPU prefix dominates). Greedy outputs stayed identical to baseline across
+  all 3 models × f16/f32/q8_0, hybrid 8 f16/q8_0, INT8 KV Qwen2.5+Qwen3, auto-planned hybrid and
+  the 169-token batched prefill prompt. Two engine tests added (row-grid coverage to the 65535
+  boundary, fused host/WGSL uniform layout sizes); old unfused `rope.wgsl`/`kv_store*.wgsl` decode
+  shaders remain in the shader directory unused.
 - **Packed Q8_0 GPU weights verified (`--gpu-weights q8_0`, RTX 4080, Vulkan, release):** weights are
   re-encoded at load time into per-row Q8_0 blocks (32 int8 quants + f32 scale = 9 bits/value,
   ~1.78x smaller than f16, ~3.56x smaller than f32) with dedicated WGSL matvec/gate+up+SwiGLU/embed
@@ -409,6 +432,16 @@ tooling).
   accumulated (5 rounds, 30/30 drafts on the last generation). CPU row-reuse verification runs on
   the low-latency decode pool with a thread-local dequant row and uses the active KV type (f16 or
   int8); GPU `verify_tokens` selects the f16 or int8 batch KV/attention shaders and KV layout.
+  Grammar + speculation (post-JSON-constraint merge): on CPU, Qwen2.5-0.5B, a `json_schema` request
+  (`city`/`population_millions`/`capital`) against `--speculative prompt` returned HTTP 200
+  `finish_reason: "stop"` with schema-valid, repeatable content identical to a `--speculative off`
+  server; `/stats` reported `speculative_rounds: 0` and `/v1/load` speculative counters stayed 0,
+  while plain chat on the same server speculated (5 rounds, 30/30 drafts) and matched `off`; a
+  streaming `json_object` request produced valid JSON and unsupported schema keywords returned
+  `400`. GPU f16 short prompt stayed identical and a 3-run repeat chat gave off 221.3 → `prompt`
+  405.0 tok/s (1.83×, 9 rounds, 53/53 drafts); GPU int8 repeat chat off 185.3 → prompt 308.0 tok/s
+  (identical output) and auto-planned hybrid `--gpu-layers auto --vram-budget-mib 900` matched
+  `off` with the `hybrid(auto): 19 GPU layers (last) + 5 CPU layers` label.
 - CPU/GPU quantization note: `e8m0_half` returns `2^(e-128)` (so `e=127 → 0.5`, `e=128 → 1.0`),
   matching ggml's `ggml_e8m0_to_fp32_half`; NVFP4 scales use `ggml_ue4m3_to_fp32` (×0.5).
 - **Tool-call parsing verified (Qwen3-0.6B, GPU, release, 2 slots, ctx 1024):** OpenAI
@@ -426,6 +459,32 @@ tooling).
   `.strip`/`.lstrip`/`.rstrip` calls (no argument or one literal `'\n'`, `"\n"`, `' '`, or `" "`
   argument, outside strings/comments) to `trim` when minijinja reports the missing method (needed
   for Qwen3 tool-history templates; `trim` is stronger than Python's exact strip).
+- **Constrained JSON output (`response_format`) verified (CPU, release, Qwen2.5-0.5B-Instruct,
+  ctx 1024, `temperature: 0`):** OpenAI `/v1/chat/completions` with
+  `response_format: {"type":"json_object"}` and `"List three colors as JSON."` returned HTTP 200,
+  `finish_reason: "stop"`, and a parseable object
+  `{"colors":[{"name":"Red","hex":"#FF0000"},{"name":"Blue","hex":"#0000FF"},
+  {"name":"Green","hex":"#00FF00"}]}`; streaming `json_object` concatenated to a valid object and
+  ended with `finish_reason: "stop"` and `[DONE]`. A `json_schema` request for required
+  `city:string`, `population_millions:number`, `capital:boolean` with
+  `additionalProperties:false` returned `finish_reason: "stop"` and
+  `{"capital": true, "population_millions": -1, "city": "Paris"}` (schema-valid; values depend on
+  the model); the same schema with `stream:true` + `include_usage` produced 28 SSE events whose
+  concatenated deltas parsed to the same valid object, a final `finish_reason: "stop"`, usage chunk
+  (`completion_tokens: 24`, `prompt_tokens: 40`), and `[DONE]`. An `enum`/`const`/`items` schema
+  (`answer` in `yes`/`no`, `confidence` const `1`, `tags` string array) returned
+  `{"answer": "yes", "confidence": 1, "tags": ["capital", "France"]}`. Unsupported keyword
+  `pattern` returned `400 invalid_request_error` with
+  `invalid response_format json_schema: unsupported JSON schema keyword 'pattern' (supported:
+  type, properties, required, additionalProperties, items, enum, const; ignored annotations:
+  title, description, $schema, default, examples)`; `tools`+`response_format`, non-empty
+  `stop`+`response_format`, and `max_tokens: 0`+`response_format` each returned `400` with specific
+  messages. `{"type":"text"}` and plain requests without `response_format` returned normal text.
+  On Qwen3-0.6B (CPU), the same schema with `enable_thinking` omitted/`true`/`false` all returned
+  valid JSON with `finish_reason: "stop"` (the structural-whitespace mask prevents indentation
+  stalls); a `get_weather` tool request still parsed into `finish_reason: "tool_calls"` with
+  `tool_calls[0] = {"id":"call_...","type":"function","function":{"name":"get_weather",
+  "arguments":"{\"city\":\"Paris\"}"}}` while reasoning stayed in `reasoning_content`.
 - **Prompt cache & 6-agent concurrency verified (Qwen2.5-0.5B, GPU, 6 slots, ctx 1024):** repeated
   completion reused 4 cached prompt tokens; multi-turn chat reused 40; Anthropic reported
   `cache_read_input_tokens: 35`; `/v1/cache/clear` cleared slot caches; six concurrent agents all
@@ -468,8 +527,10 @@ tooling).
   token-for-token equality with upstream is not expected; greedy outputs should be coherent and
   close for standard F16/Q4_K_M GGUFs.
 - Upstream's OpenAI/Anthropic compatibility layer is much broader (tools, media, structured output,
-  prompt caching). Loki implements the text-only subset described above and returns explicit errors
-  for unsupported request features rather than silently ignoring them where practical.
+  prompt caching). Loki implements the text-only subset described above plus token-masked JSON
+  object / JSON-Schema-subset `response_format` constraints on OpenAI chat (see Feature parity),
+  and returns explicit errors for unsupported request features rather than silently ignoring them
+  where practical.
 - `loki-registry` relies on crates.io `reqwest` + `rustls` (ring provider). On Windows, HTTPS works
   after `rustls::crypto::ring::default_provider()` is installed once (done automatically by
   `loki_registry::install_crypto_provider`).

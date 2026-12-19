@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::chat::{render_chat_template, ChatMessage, ChatOptions, ThinkChannel, ThinkParser};
 use crate::config::{Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig};
 use crate::forward::Runner;
+use crate::grammar::{JsonConstraint, JsonState, JsonTokenMasker};
 use crate::planner::{plan_gpu_layers, DEFAULT_VRAM_BUDGET_MIB, MIB};
 use crate::sampler::{greedy_token, is_deterministic_greedy, sample_token, Rng, SamplingParams};
 use crate::speculative::{
@@ -526,6 +527,8 @@ pub struct GenerateRequest {
     pub params: SamplingParams,
     /// Split `...` reasoning out of the content stream.
     pub parse_reasoning: bool,
+    /// Optional constrained-decoding grammar (JSON object/schema).
+    pub json_constraint: Option<JsonConstraint>,
 }
 
 impl GenerateRequest {
@@ -535,6 +538,7 @@ impl GenerateRequest {
             prompt_tokens: None,
             params,
             parse_reasoning: true,
+            json_constraint: None,
         }
     }
 }
@@ -1402,6 +1406,11 @@ impl Engine {
         F: FnMut(StreamEvent),
     {
         req.params.validate()?;
+        if req.json_constraint.is_some() && !req.params.stop.is_empty() {
+            return Err(EngineError::InvalidSampling(
+                "stop strings cannot be combined with a JSON constraint".to_string(),
+            ));
+        }
         let inner: &Inner = &self.inner;
         let tok = &inner.tokenizer;
         let n_vocab = inner.config.n_vocab;
@@ -1433,13 +1442,17 @@ impl Engine {
         }
         .min(capacity - prompt_ids.len());
         // Speculation only runs for deterministic greedy requests; everything
-        // else takes the original decode loop untouched.
-        let spec_mode =
-            if inner.speculative != SpeculativeMode::Off && is_deterministic_greedy(&req.params) {
-                inner.speculative
-            } else {
-                SpeculativeMode::Off
-            };
+        // else (including every JSON-constrained request, whose logits must go
+        // through the token masker before each sample) takes the original
+        // decode loop untouched.
+        let spec_mode = if inner.speculative != SpeculativeMode::Off
+            && req.json_constraint.is_none()
+            && is_deterministic_greedy(&req.params)
+        {
+            inner.speculative
+        } else {
+            SpeculativeMode::Off
+        };
 
         let mut slot = acquire_slot(inner, &prompt_ids);
         let runner_pos = slot.runner.position();
@@ -1517,12 +1530,18 @@ impl Engine {
             .filter(|s| !s.is_empty())
             .cloned()
             .collect();
+        let constraint = req.json_constraint.as_ref();
         let mut counts: Vec<u32> = vec![0u32; n_vocab];
         for &id in &prompt_ids {
             counts[id as usize] = counts[id as usize].saturating_add(1);
         }
-
-        let mut sink = TokenSink::new(tok, req.parse_reasoning);
+        let mut sink = TokenSink::new(
+            tok,
+            req.parse_reasoning && constraint.is_none(),
+            constraint,
+            &stop_ids,
+            n_vocab,
+        );
         let mut finish_reason = FinishReason::Length;
         let mut speculative_rounds = 0usize;
         let mut draft_tokens_offered = 0usize;
@@ -1534,20 +1553,26 @@ impl Engine {
         } else if limit == 0 {
             finish_reason = FinishReason::Length;
         } else if spec_mode == SpeculativeMode::Off || limit < 2 {
-            // Non-speculative decode: identical to the original token loop.
+            // Non-speculative decode: also the path for every JSON-constrained
+            // request (speculation is disabled when a constraint is present).
             let mut pos = prompt_ids.len();
             for step in 0..limit {
                 if is_cancelled() {
                     finish_reason = FinishReason::Cancelled;
                     break;
                 }
+                sink.mask_logits(&mut logits)?;
                 let next = sample_token(&mut logits, &counts, &req.params, &mut rng)?;
-                match sink.consume(next, &mut counts, &stop_ids, &stops, &mut on_event) {
+                match sink.consume(next, &mut counts, &stop_ids, &stops, &mut on_event)? {
                     TokenAction::StopToken | TokenAction::StoppedByString => {
                         finish_reason = FinishReason::Stop;
                         break;
                     }
                     TokenAction::Continue => {}
+                }
+                if sink.grammar_complete {
+                    finish_reason = FinishReason::Stop;
+                    break;
                 }
                 if step + 1 == limit {
                     finish_reason = FinishReason::Length;
@@ -1615,7 +1640,7 @@ impl Engine {
                 if drafts.is_empty() {
                     // No drafts this step: ordinary greedy token.
                     let next = sample_token(&mut logits, &counts, &req.params, &mut rng)?;
-                    match sink.consume(next, &mut counts, &stop_ids, &stops, &mut on_event) {
+                    match sink.consume(next, &mut counts, &stop_ids, &stops, &mut on_event)? {
                         TokenAction::StopToken | TokenAction::StoppedByString => {
                             finish_reason = FinishReason::Stop;
                             break 'decode;
@@ -1681,7 +1706,7 @@ impl Engine {
                         terminated_at = Some(j);
                         break;
                     }
-                    match sink.consume(tok_id, &mut counts, &stop_ids, &stops, &mut on_event) {
+                    match sink.consume(tok_id, &mut counts, &stop_ids, &stops, &mut on_event)? {
                         TokenAction::StopToken | TokenAction::StoppedByString => {
                             finish_reason = FinishReason::Stop;
                             terminated_at = Some(j);
@@ -1833,6 +1858,7 @@ enum TokenAction {
 /// non-speculative decode loops so streamed output, stop strings, stop tokens
 /// and completion counts are identical for the same greedy token sequence.
 struct TokenSink<'a> {
+    tok: &'a Tokenizer,
     decoder: StreamDecoder<'a>,
     parser: ThinkParser,
     content: String,
@@ -1843,11 +1869,28 @@ struct TokenSink<'a> {
     generated_tokens: Vec<u32>,
     stopped_by_string: bool,
     matched_stop: Option<String>,
+    /// Optional JSON grammar state for constrained decoding (speculation is
+    /// disabled whenever a constraint is present, so this only runs in the
+    /// non-speculative loop).
+    grammar_constraint: Option<&'a JsonConstraint>,
+    grammar_masker: Option<JsonTokenMasker<'a>>,
+    grammar_state: Option<JsonState>,
+    first_piece: bool,
+    grammar_complete: bool,
 }
 
 impl<'a> TokenSink<'a> {
-    fn new(tok: &'a Tokenizer, parse_reasoning: bool) -> Self {
+    fn new(
+        tok: &'a Tokenizer,
+        parse_reasoning: bool,
+        constraint: Option<&'a JsonConstraint>,
+        stop_ids: &[u32],
+        n_vocab: usize,
+    ) -> Self {
+        let grammar_masker = constraint.map(|c| JsonTokenMasker::new(c, tok, stop_ids, n_vocab));
+        let grammar_state = constraint.map(|c| c.initial_state());
         Self {
+            tok,
             decoder: tok.stream_decoder(),
             parser: ThinkParser::new(parse_reasoning),
             content: String::new(),
@@ -1858,7 +1901,25 @@ impl<'a> TokenSink<'a> {
             generated_tokens: Vec::new(),
             stopped_by_string: false,
             matched_stop: None,
+            grammar_constraint: constraint,
+            grammar_masker,
+            grammar_state,
+            first_piece: true,
+            grammar_complete: false,
         }
+    }
+
+    /// Apply the JSON grammar mask to `logits` before sampling (no-op for
+    /// unconstrained requests).
+    fn mask_logits(&mut self, logits: &mut [f32]) -> Result<(), EngineError> {
+        if let (Some(masker), Some(state)) =
+            (self.grammar_masker.as_mut(), self.grammar_state.as_ref())
+        {
+            masker
+                .mask_logits(state, self.first_piece, logits)
+                .map_err(EngineError::Inference)?;
+        }
+        Ok(())
     }
 
     fn consume<F: FnMut(StreamEvent)>(
@@ -1868,13 +1929,28 @@ impl<'a> TokenSink<'a> {
         stop_ids: &[u32],
         stops: &[String],
         on_event: &mut F,
-    ) -> TokenAction {
+    ) -> Result<TokenAction, EngineError> {
+        self.grammar_complete = false;
         if stop_ids.binary_search(&next).is_ok() {
-            return TokenAction::StopToken;
+            return Ok(TokenAction::StopToken);
         }
         self.completion_tokens += 1;
         self.generated_tokens.push(next);
         counts[next as usize] = counts[next as usize].saturating_add(1);
+        if let (Some(masker), Some(state), Some(constraint)) = (
+            self.grammar_masker.as_mut(),
+            self.grammar_state.as_mut(),
+            self.grammar_constraint,
+        ) {
+            let bytes = self.tok.token_bytes(next, self.first_piece);
+            if !masker.advance(state, bytes) {
+                return Err(EngineError::Inference(
+                    "sampled token violates JSON constraint".to_string(),
+                ));
+            }
+            self.first_piece = false;
+            self.grammar_complete = constraint.is_complete(state);
+        }
 
         let delta = self.decoder.push(next);
         let mut stop_hit = false;
@@ -1916,9 +1992,9 @@ impl<'a> TokenSink<'a> {
         }
         if stop_hit {
             self.stopped_by_string = true;
-            TokenAction::StoppedByString
+            Ok(TokenAction::StoppedByString)
         } else {
-            TokenAction::Continue
+            Ok(TokenAction::Continue)
         }
     }
 }

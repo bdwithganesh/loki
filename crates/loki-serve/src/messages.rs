@@ -865,6 +865,7 @@ pub async fn messages(
         prompt_tokens: Some(prepared.prompt_ids.clone()),
         params,
         parse_reasoning: true,
+        json_constraint: None,
     };
     state.begin_request(&rid.0, prepared.prompt_ids.len());
     let (rx, guard) = spawn_generation(state.clone(), engine, gen_req);

@@ -13,7 +13,7 @@ use axum::response::{IntoResponse, Response};
 use futures_util::stream::{self, StreamExt};
 use loki_engine::{
     ChatMessage, ChatOptions, Engine, EngineError, FinishReason, GenerateRequest, GenerationOutput,
-    GenerationStats, SamplingParams,
+    GenerationStats, JsonConstraint, SamplingParams,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -229,6 +229,86 @@ pub fn build_chat_options(req: &ChatCompletionRequest) -> ChatOptions {
     }
 }
 
+fn validate_constrained_request(req: &ChatCompletionRequest) -> Result<(), String> {
+    if tools::openai_tools_present(&req.tools) {
+        return Err("response_format structured output cannot be combined with tools".to_string());
+    }
+    let has_stop = match &req.stop {
+        None => false,
+        Some(StopSeq::One(s)) => !s.is_empty(),
+        Some(StopSeq::Many(v)) => v.iter().any(|s| !s.is_empty()),
+    };
+    if has_stop {
+        return Err(
+            "response_format structured output cannot be combined with stop sequences".to_string(),
+        );
+    }
+    if req.max_completion_tokens.or(req.max_tokens) == Some(0) {
+        return Err("response_format structured output requires max_tokens >= 1".to_string());
+    }
+    Ok(())
+}
+
+fn compile_response_format(req: &ChatCompletionRequest) -> Result<Option<JsonConstraint>, String> {
+    let Some(fmt) = req.response_format.as_ref() else {
+        return Ok(None);
+    };
+    if fmt.is_null() {
+        return Ok(None);
+    }
+    let obj = fmt
+        .as_object()
+        .ok_or_else(|| "response_format must be a JSON object".to_string())?;
+    let kind = match obj.get("type") {
+        None => "text",
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => return Err("response_format.type must be a string".to_string()),
+    };
+    match kind {
+        "text" => Ok(None),
+        "json_object" => {
+            validate_constrained_request(req)?;
+            Ok(Some(JsonConstraint::object_mode()))
+        }
+        "json_schema" => {
+            validate_constrained_request(req)?;
+            let wrapper_value = obj.get("json_schema").ok_or_else(|| {
+                "response_format type 'json_schema' requires a 'json_schema' object".to_string()
+            })?;
+            let wrapper = wrapper_value.as_object().ok_or_else(|| {
+                "response_format type 'json_schema' requires a 'json_schema' object".to_string()
+            })?;
+            if let Some(name) = wrapper.get("name") {
+                if !name.is_string() {
+                    return Err("response_format.json_schema.name must be a string".to_string());
+                }
+            }
+            if let Some(strict) = wrapper.get("strict") {
+                if !strict.is_boolean() {
+                    return Err("response_format.json_schema.strict must be a boolean".to_string());
+                }
+            }
+            if let Some(desc) = wrapper.get("description") {
+                if !desc.is_string() {
+                    return Err(
+                        "response_format.json_schema.description must be a string".to_string()
+                    );
+                }
+            }
+            let schema_value = wrapper.get("schema").unwrap_or(wrapper_value);
+            if !schema_value.is_object() {
+                return Err("response_format.json_schema.schema must be a JSON object".to_string());
+            }
+            let constraint = JsonConstraint::from_schema(schema_value)
+                .map_err(|e| format!("invalid response_format json_schema: {e}"))?;
+            Ok(Some(constraint))
+        }
+        other => Err(format!(
+            "unsupported response_format type '{other}' (supported: text, json_object, json_schema)"
+        )),
+    }
+}
+
 fn validate_chat_request(req: &ChatCompletionRequest) -> Result<(), String> {
     if let Some(n) = req.n {
         if n != 1 {
@@ -238,16 +318,7 @@ fn validate_chat_request(req: &ChatCompletionRequest) -> Result<(), String> {
     if req.logprobs == Some(true) || req.top_logprobs.unwrap_or(0) > 0 {
         return Err("logprobs are not supported by this build".to_string());
     }
-    if let Some(fmt) = &req.response_format {
-        if !fmt.is_null() {
-            let kind = fmt.get("type").and_then(Value::as_str).unwrap_or("text");
-            if kind != "text" {
-                return Err(format!(
-                    "response_format '{kind}' requires structured output, which is not supported by loki"
-                ));
-            }
-        }
-    }
+    compile_response_format(req)?;
     Ok(())
 }
 
@@ -730,6 +801,10 @@ pub async fn chat_completions(
     if let Err(msg) = validate_chat_request(&req) {
         return bad_request("invalid_request_error", msg, &rid);
     }
+    let json_constraint = match compile_response_format(&req) {
+        Ok(constraint) => constraint,
+        Err(msg) => return bad_request("invalid_request_error", msg, &rid),
+    };
     let engine = match state.require_engine() {
         Ok(e) => e,
         Err(_) => return not_ready(&rid),
@@ -789,6 +864,7 @@ pub async fn chat_completions(
         prompt_tokens: Some(prompt_ids.clone()),
         params,
         parse_reasoning: true,
+        json_constraint,
     };
     state.begin_request(&rid.0, prompt_ids.len());
     let (rx, guard) = spawn_generation(state.clone(), engine, gen_req);
@@ -1137,6 +1213,7 @@ pub async fn completions(
         prompt_tokens: Some(prompt_ids.clone()),
         params,
         parse_reasoning: false,
+        json_constraint: None,
     };
     state.begin_request(&rid.0, prompt_ids.len());
     let (rx, guard) = spawn_generation(state.clone(), engine, gen_req);
@@ -1319,8 +1396,103 @@ mod tests {
         assert!(validate_chat_request(&req).is_err());
         req.logprobs = Some(false);
         req.response_format = Some(json!({"type": "json_object"}));
-        assert!(validate_chat_request(&req).is_err());
+        assert!(validate_chat_request(&req).is_ok());
+        let c = compile_response_format(&req).unwrap().unwrap();
+        assert!(c.accepts_bytes(br#"{"a":1}"#));
+        assert!(!c.accepts_bytes(br#"[1,2]"#));
         req.response_format = Some(json!({"type": "text"}));
+        assert!(validate_chat_request(&req).is_ok());
+        assert!(compile_response_format(&req).unwrap().is_none());
+        assert!(compile_response_format(&ChatCompletionRequest::default())
+            .unwrap()
+            .is_none());
+
+        req.response_format = Some(json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "city_info",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "population_millions": {"type": "number"},
+                        "capital": {"type": "boolean"}
+                    },
+                    "required": ["city", "population_millions", "capital"],
+                    "additionalProperties": false
+                }
+            }
+        }));
+        assert!(validate_chat_request(&req).is_ok());
+        let c = compile_response_format(&req).unwrap().unwrap();
+        assert!(c.accepts_bytes(br#"{"city":"Paris","population_millions":2.16,"capital":true}"#));
+        assert!(!c.accepts_bytes(br#"{"city":"Paris"}"#));
+
+        // Legacy/direct schema form without the wrapper `schema` key.
+        req.response_format = Some(json!({
+            "type": "json_schema",
+            "json_schema": {"type": "array", "items": {"type": "string"}}
+        }));
+        assert!(validate_chat_request(&req).is_ok());
+        let c = compile_response_format(&req).unwrap().unwrap();
+        assert!(c.accepts_bytes(br#"["a","b"]"#));
+        assert!(!c.accepts_bytes(br#"[1]"#));
+
+        for (fmt, needle) in [
+            (
+                json!("json_object"),
+                "response_format must be a JSON object",
+            ),
+            (json!({"type": 1}), "response_format.type must be a string"),
+            (
+                json!({"type": "grammar"}),
+                "unsupported response_format type",
+            ),
+            (
+                json!({"type": "json_schema"}),
+                "requires a 'json_schema' object",
+            ),
+            (
+                json!({"type": "json_schema", "json_schema": {"schema": []}}),
+                "schema must be a JSON object",
+            ),
+            (
+                json!({"type": "json_schema", "json_schema": {"schema": {"type": "string", "pattern": "a"}}}),
+                "pattern",
+            ),
+            (
+                json!({"type": "json_schema", "json_schema": {"name": 1, "schema": {}}}),
+                "name must be a string",
+            ),
+            (
+                json!({"type": "json_schema", "json_schema": {"strict": "yes", "schema": {}}}),
+                "strict must be a boolean",
+            ),
+        ] {
+            req.response_format = Some(fmt);
+            let err = validate_chat_request(&req).unwrap_err();
+            assert!(err.contains(needle), "error {err:?} missing {needle:?}");
+        }
+
+        // Structured output cannot be combined with tools, stop strings or zero tokens.
+        req.response_format = Some(json!({"type": "json_object"}));
+        req.tools = Some(json!([{"type": "function", "function": {"name": "f"}}]));
+        let err = validate_chat_request(&req).unwrap_err();
+        assert!(err.contains("tools"));
+        req.tools = None;
+        req.stop = Some(StopSeq::One("END".into()));
+        let err = validate_chat_request(&req).unwrap_err();
+        assert!(err.contains("stop"));
+        req.stop = None;
+        req.max_tokens = Some(0);
+        let err = validate_chat_request(&req).unwrap_err();
+        assert!(err.contains("max_tokens"));
+        req.max_tokens = None;
+        // Text mode remains combinable with tools/stop.
+        req.response_format = Some(json!({"type": "text"}));
+        req.tools = Some(json!([{"type": "function", "function": {"name": "f"}}]));
+        req.stop = Some(StopSeq::One("END".into()));
         assert!(validate_chat_request(&req).is_ok());
     }
 

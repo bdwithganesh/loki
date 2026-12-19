@@ -912,6 +912,7 @@ pub async fn completion(
         prompt_tokens: Some(prompt_ids.clone()),
         params: params.clone(),
         parse_reasoning: false,
+        json_constraint: None,
     };
     state.begin_request(&rid.0, prompt_ids.len());
     let (rx, guard) = spawn_generation(state.clone(), engine, gen_req);

@@ -814,6 +814,7 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
         prompt_tokens: None,
         params,
         parse_reasoning: !args.raw,
+        json_constraint: None,
     };
     let output = generate_streaming(&engine, &req)?;
     print_stats(&output.stats);
@@ -1075,6 +1076,7 @@ fn cmd_chat(args: ChatArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
             prompt_tokens: Some(prompt_ids),
             params: params.clone(),
             parse_reasoning: true,
+            json_constraint: None,
         };
         eprint!("Assistant> ");
         let _ = io::stderr().flush();
@@ -1139,6 +1141,7 @@ fn cmd_bench(args: BenchArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()>
             prompt_tokens: None,
             params: params.clone(),
             parse_reasoning: false,
+            json_constraint: None,
         };
         let t0 = Instant::now();
         let out = engine.generate_text(&req)?;

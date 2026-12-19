@@ -103,6 +103,13 @@ pub struct Tokenizer {
     add_eos: bool,
     add_space_prefix: bool,
     pre_type: String,
+    /// Flattened per-token decoded byte pieces for `first_non_special = false`.
+    piece_data: Vec<u8>,
+    piece_offsets: Vec<u32>,
+    /// Variant for the first non-special token when SentencePiece strips a
+    /// leading `▁` (only stored when it can differ from `piece_*`).
+    first_piece_data: Option<Vec<u8>>,
+    first_piece_offsets: Option<Vec<u32>>,
 }
 
 impl std::fmt::Debug for Tokenizer {
@@ -305,7 +312,7 @@ impl Tokenizer {
             .get_bool("tokenizer.ggml.add_space_prefix")
             .unwrap_or(kind == ModelKind::SentencePiece);
 
-        Ok(Self {
+        let mut tokenizer = Self {
             kind,
             tokens,
             token_types,
@@ -326,7 +333,69 @@ impl Tokenizer {
             add_eos,
             add_space_prefix,
             pre_type,
-        })
+            piece_data: Vec::new(),
+            piece_offsets: Vec::new(),
+            first_piece_data: None,
+            first_piece_offsets: None,
+        };
+        tokenizer.build_piece_cache();
+        Ok(tokenizer)
+    }
+
+    fn build_piece_cache(&mut self) {
+        fn build(tok: &Tokenizer, first: bool) -> (Vec<u8>, Vec<u32>) {
+            let vocab = tok.tokens.len();
+            let mut data = Vec::new();
+            let mut offsets = Vec::with_capacity(vocab + 1);
+            offsets.push(0u32);
+            for id in 0..vocab as u32 {
+                let piece = if tok.is_special(id) {
+                    tok.tokens[id as usize].as_bytes().to_vec()
+                } else {
+                    tok.token_piece_bytes(id, first)
+                };
+                data.extend_from_slice(&piece);
+                assert!(
+                    data.len() <= u32::MAX as usize,
+                    "tokenizer vocabulary piece bytes exceed 4 GiB"
+                );
+                offsets.push(data.len() as u32);
+            }
+            (data, offsets)
+        }
+
+        let (data, offsets) = build(self, false);
+        self.piece_data = data;
+        self.piece_offsets = offsets;
+        if self.kind == ModelKind::SentencePiece && self.add_space_prefix {
+            let (data, offsets) = build(self, true);
+            self.first_piece_data = Some(data);
+            self.first_piece_offsets = Some(offsets);
+        }
+    }
+
+    /// Raw decoded bytes for token `id` as emitted into generation output.
+    ///
+    /// `first_non_special` mirrors the initial state of [`StreamDecoder`]:
+    /// SentencePiece strips one leading `▁` on the first non-special token.
+    /// Out-of-range ids return an empty slice. Special tokens return their
+    /// literal vocabulary text (callers can check [`Tokenizer::is_special`]).
+    pub fn token_bytes(&self, id: u32, first_non_special: bool) -> &[u8] {
+        let idx = id as usize;
+        let (data, offsets) = if first_non_special {
+            match (&self.first_piece_data, &self.first_piece_offsets) {
+                (Some(data), Some(offsets)) => (data.as_slice(), offsets.as_slice()),
+                _ => (self.piece_data.as_slice(), self.piece_offsets.as_slice()),
+            }
+        } else {
+            (self.piece_data.as_slice(), self.piece_offsets.as_slice())
+        };
+        if idx + 1 >= offsets.len() {
+            return &[];
+        }
+        let start = offsets[idx] as usize;
+        let end = offsets[idx + 1] as usize;
+        &data[start..end]
     }
 
     pub fn kind(&self) -> ModelKind {
@@ -1054,5 +1123,42 @@ mod tests {
         // Raw encoding adds BOS per metadata flags.
         let raw = tok.encode_raw("Hello");
         assert_eq!(raw, vec![1, 12]);
+    }
+
+    #[test]
+    fn token_bytes_cache_matches_decode() {
+        let tok = tiny_bpe();
+        let text = "hello w\u{f6}rld! \u{e9}";
+        let ids = tok.encode_ordinary(text);
+        let mut bytes = Vec::new();
+        for &id in &ids {
+            bytes.extend_from_slice(tok.token_bytes(id, false));
+        }
+        assert_eq!(bytes, tok.decode_bytes(&ids, true));
+        assert_eq!(String::from_utf8(bytes).unwrap(), text);
+        assert_eq!(tok.token_bytes(99999, false), b"");
+
+        let special = tok.special_token_id("<|im_end|>").unwrap();
+        assert_eq!(tok.token_bytes(special, false), b"<|im_end|>");
+        // The two-byte UTF-8 sequence for "é" can be emitted as two byte tokens;
+        // each token's cached raw bytes are the individual byte.
+        let table = gpt2_byte_to_unicode();
+        let c3 = tok.token_to_id(&table[0xC3].to_string()).unwrap();
+        let a9 = tok.token_to_id(&table[0xA9].to_string()).unwrap();
+        assert_eq!(tok.token_bytes(c3, false), &[0xC3]);
+        assert_eq!(tok.token_bytes(a9, false), &[0xA9]);
+    }
+
+    #[test]
+    fn token_bytes_first_flag_matches_stream_decoder() {
+        let tok = tiny_spm();
+        let id = tok.token_to_id("\u{2581}H").unwrap();
+        assert_eq!(tok.token_bytes(id, true), b"H");
+        assert_eq!(tok.token_bytes(id, false), b" H");
+        let mut decoder = tok.stream_decoder();
+        assert_eq!(decoder.push(id), "H");
+        // On a subsequent non-special token the leading ▁ becomes a space.
+        let tok_sub = tok.token_to_id("\u{2581}H").unwrap();
+        assert_eq!(tok.token_bytes(tok_sub, false), b" H");
     }
 }

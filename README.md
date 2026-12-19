@@ -28,8 +28,10 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
 - **GPU inference (pure Rust, wgpu + WGSL)** for dense `llama`/`mistral`/`qwen2`/`qwen3` models:
   full transformer forward pass on the GPU (embedding, RMSNorm, projections, RoPE, KV cache,
   attention, SwiGLU, residuals, output head), with only logits copied back for sampling. Kernels are
-  fused to cut dispatches and memory traffic: gate+up+SwiGLU, scores+softmax+weighted-V attention,
-  and residual-add+RMSNorm. **Batched GPU prompt prefill (full-GPU path)** processes up to 32 prompt
+  fused to cut dispatches and memory traffic: decode fuses Q+K+V projections into one dispatch,
+  RoPE with KV store, Q/K RMSNorm (Qwen3), gate+up+SwiGLU, scores+softmax+weighted-V attention and
+  residual-add+RMSNorm — 8 decode passes per layer (9 for Qwen3), 27–30% fewer dispatches per token
+  than unfused decode and ~1.15–1.40× faster full-GPU decode. **Batched GPU prompt prefill (full-GPU path)** processes up to 32 prompt
   tokens per chunk with 8-token weight-reuse tiles in the batched matvec, gate+up+SwiGLU, embedding,
   RMSNorm, RoPE and KV kernels; attention still runs per token and only the last prompt token runs
   the vocabulary head. Dense CPU prefill is also batched in 32-token chunks (row-reuse matmuls with
@@ -113,7 +115,10 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
     draft-mode requests serialize on the single draft slot.
   - `auto`: prompt-lookup, or the draft model when `--draft-model` is set. **Default is `off`**
     because even one unproductive probe costs measurable time on short non-repetitive prompts
-    (measurements below); enable with `--speculative auto` / `LOKI_SPECULATIVE=auto`.
+    (measurements below); enable with `--speculative auto` / `LOKI_SPECULATIVE=auto`. Speculation is
+    automatically disabled for JSON-constrained requests (`response_format`), which always run the
+    masked non-speculative decode loop byte-identically to `--speculative off` with zero speculative
+    rounds.
   - Verification feeds the K drafts from the current position in one batched pass and returns logits
     for every row: CPU (`Runner::verify_batch`: batched output RMSNorm + batched output-head matmul;
     the row-reuse path runs on the low-latency decode pool with a thread-local dequantized row and
@@ -169,6 +174,29 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   missing string method; `trim` is stronger than Python's exact strip (it trims all surrounding
   whitespace, and both ends for `lstrip`/`rstrip`), and other method/argument forms still fail with
   a template error.
+- **Constrained JSON output:** OpenAI `/v1/chat/completions` accepts `response_format`
+  `{"type":"text"}` (default/unchanged), `{"type":"json_object"}` (exactly one top-level JSON
+  object), and `{"type":"json_schema","json_schema":{"name":...,"schema":{...},"strict":...}}`
+  (or the schema object directly under `json_schema` when no `schema` key is present). Generation
+  masks logits at each step against a compiled incremental JSON parser/validator
+  (`loki-engine/src/grammar.rs`), using cached raw per-token byte pieces from the tokenizer and
+  per-grammar-state allowed-token bitsets (`JsonConstraint`, `JsonState`, `JsonTokenMasker`).
+  Supported schema keywords: `type` (`object`/`array`/`string`/`integer`/`number`/`boolean`/`null`
+  or a union array of those), `properties`, `required`, `additionalProperties` (boolean, default
+  true), `items` (single schema), and primitive-only `enum`/`const`; `title`, `description`,
+  `$schema`, `default`, and `examples` annotations are ignored. Unsupported keywords (`$ref`,
+  `$defs`, `pattern`, `format`, `anyOf`/`oneOf`/`allOf`, numeric/length/item bounds, etc.),
+  non-primitive `enum`/`const`, non-object schemas, conflicting `required`/`additionalProperties`,
+  more than 64 properties or required keys per object, and nesting beyond 32 levels return
+  `400 invalid_request_error` listing the supported keywords. EOS/stop tokens are masked until the
+  value is complete; standalone structural whitespace tokens are also masked so models cannot stall
+  on newlines/indentation, and generation stops immediately with `finish_reason: "stop"` once the
+  top-level value completes (`length` if the token budget truncates before completion). Structured
+  requests cannot be combined with `tools`, non-empty `stop`, or `max_tokens: 0` (all `400`); the
+  reasoning parser is disabled while constrained. Both non-stream and SSE streaming are supported.
+  Constrained requests ignore speculative decoding (they take the masked non-speculative loop, so
+  `--speculative prompt|auto|draft` still works transparently and produces the same output as
+  `--speculative off`, with `speculative_rounds: 0`).
 - **Sampling:** temperature, top-k, top-p, min-p, repetition / frequency / presence penalties,
   deterministic seeds, stop strings and stop token ids, `ignore_eos`.
 - **Server:** OpenAI `/v1/chat/completions`, `/v1/completions`; Anthropic `/v1/messages`,
@@ -332,6 +360,16 @@ Every `/v1/...` path also answers under a doubled `/v1/v1/...` prefix for client
 `request-id`. `Authorization: Bearer <key>` and `x-api-key: <key>` are accepted when `--api-key`
 is configured.
 
+`POST /v1/chat/completions` also supports constrained JSON via `response_format`
+(`json_object` or `json_schema` with the schema subset listed under Features); the constraint is
+compiled and validated before generation starts, so unsupported keywords and incompatible options
+(`tools`, non-empty `stop`, `max_tokens: 0`) return `400 invalid_request_error` rather than being
+silently ignored. Output is always a single JSON value matching the constraint (or a truncated
+partial value with `finish_reason: "length"` if the token budget runs out before completion).
+Constrained requests coexist with `--speculative prompt|auto|draft`: drafting is disabled for them
+(they use the masked non-speculative loop and report zero speculative rounds), while unconstrained
+requests on the same server keep speculating.
+
 ## Workspace
 
 | Crate | Role |
@@ -350,9 +388,9 @@ Measured on Windows 11 / Ryzen 9 7950X (release build, greedy, spot measurements
 
 | Model | Arch / quant | Result |
 |---|---|---|
-| SmolLM2-135M-Instruct (bartowski Q4_K_M, 100 MiB) | `llama`, tied output, Q5_0/Q6_K/Q8_0/Q4_K | Raw completion `The capital of France is` → ` Paris. ...`; **~128–137 tok/s decode on CPU** (was ~31–38 before decode optimization) and **~198 tok/s decode on GPU f16 weights** (~179 tok/s f32), fused kernels (RTX 4080, Vulkan). The 135M instruct model's chat replies were weak/repetitive in testing; its raw completions and tokenizer round-trips are correct. |
-| Qwen2.5-0.5B-Instruct (official Q4_K_M, 469 MiB) | `qwen2`, Q/K/V biases, untied output, Q4_K/Q6_K | Raw and chat `What is the capital of France?` → `The capital of France is Paris.`; **~46–56 tok/s on CPU** (was ~12–15); **~115–155 tok/s decode on GPU** (64/128-token greedy bench, ctx 512, run-to-run variance); **hybrid `--gpu-layers 8` ~78–87 tok/s** f16 / ~76–83 tok/s q8_0 (was ~18–20). All server endpoint tests below pass on both CPU and GPU. |
-| Qwen3-0.6B (unsloth Q4_K_M, 378 MiB) | `qwen3`, QK-norm, explicit key/value length 128 | Raw completion `The capital of France is` → ` Paris. ...`; `--no-thinking` chat answers `The capital of France is **Paris**.`; thinking mode returns reasoning separately (CLI stderr, OpenAI `reasoning_content`, Anthropic `thinking` block) followed by the answer; **~45–51 tok/s on CPU** (was ~12–15), **~105–116 tok/s decode on GPU**. |
+| SmolLM2-135M-Instruct (bartowski Q4_K_M, 100 MiB) | `llama`, tied output, Q5_0/Q6_K/Q8_0/Q4_K | Raw completion `The capital of France is` → ` Paris. ...`; **~128–137 tok/s decode on CPU** (was ~31–38 before decode optimization) and **~160–175 tok/s decode on GPU f16** (median 169.1 after decode fusion; baseline 136.5), fused kernels (RTX 4080, Vulkan). The 135M instruct model's chat replies were weak/repetitive in testing; its raw completions and tokenizer round-trips are correct. |
+| Qwen2.5-0.5B-Instruct (official Q4_K_M, 469 MiB) | `qwen2`, Q/K/V biases, untied output, Q4_K/Q6_K | Raw and chat `What is the capital of France?` → `The capital of France is Paris.`; **~46–56 tok/s on CPU** (was ~12–15); **~176–190 tok/s decode on GPU f16** / ~180–193 q8_0 / ~128–135 f32 (median 180.6 / 186.2 / 129.0 after decode fusion; 64-token greedy bench, ctx 512, run-to-run variance); **hybrid `--gpu-layers 8` ~78–87 tok/s** f16 / ~76–83 tok/s q8_0 (CPU prefix dominates). All server endpoint tests below pass on both CPU and GPU. |
+| Qwen3-0.6B (unsloth Q4_K_M, 378 MiB) | `qwen3`, QK-norm, explicit key/value length 128 | Raw completion `The capital of France is` → ` Paris. ...`; `--no-thinking` chat answers `The capital of France is **Paris**.`; thinking mode returns reasoning separately (CLI stderr, OpenAI `reasoning_content`, Anthropic `thinking` block) followed by the answer; **~45–51 tok/s on CPU** (was ~12–15), **~126–136 tok/s decode on GPU f16** (median 127.7 after decode fusion; baseline 91.0). |
 
 GPU greedy outputs (16 tokens) for all three models were verified to match the CPU backend exactly,
 including after packed f16 GPU weights and kernel fusion. GPU load times in release are
@@ -518,6 +556,19 @@ runs; models converted with `loki quantize`):
   per-token fallback allow-list in `engine/src/forward.rs` is synchronized via
   `quant::dot_simd_supported` (`F16` included only when F16C is detected).
 
+GPU decode dispatch fusion (paired release runs, Qwen2.5-0.5B, 64 tokens, ctx 512, shared machine
+so medians/ranges; baseline `c8ca8ed` vs fused `a805ea7`):
+- Per-layer decode passes: 11 → **8** (13 → 9 for Qwen3) by fusing Q/K/V projections, RoPE + KV store,
+  and Qwen3 Q/K RMSNorm. Dispatches per token: Qwen2.5 267→195 (−27.0%), Qwen3 367→255 (−30.5%),
+  SmolLM2 333→243 (−27.0%), hybrid `--gpu-layers 8` 90→66 (−26.7%).
+- Full-GPU decode medians: Qwen2.5 f16 143.1→**180.6 tok/s** (~1.26×), f32 112.0→**129.0** (~1.15×),
+  q8_0 146.0→**186.2** (~1.28×); SmolLM2 f16 136.5→**169.1** (~1.24×); Qwen3 f16 91.0→**127.7**
+  (~1.40×). Hybrid 8 f16 stayed ~flat (73.5→72.9; the CPU prefix dominates the GPU suffix).
+- Greedy 16-token outputs stayed identical to baseline on all 3 models × f16/f32/q8_0, hybrid 8
+  f16/q8_0, INT8 KV (Qwen2.5 and Qwen3), auto-planned hybrid, and the 169-token batched-prefill
+  prompt. Engine tests +2 (row-grid coverage up to the 65535 boundary, fused host/WGSL uniform
+  layout sizes); workspace 195 tests pass with grammar and speculative decoding included.
+
 Speculative decoding was verified on the merged tree (RTX 4080 Vulkan + Ryzen 9 7950X, release,
 greedy, ctx 1024):
 - **Correctness:** greedy 16-token `The capital of France is` outputs are identical between
@@ -545,6 +596,19 @@ greedy, ctx 1024):
   `/v1/chat/completions` returned identical text twice with `cached_tokens: 79` on the second call;
   `/stats` `last_generation` showed `speculative_rounds: 5, draft_tokens_offered: 30,
   draft_tokens_accepted: 30`; `/metrics` and `/v1/load` accumulated the speculative counters.
+- **Grammar + speculation (re-checked after the JSON-constraint merge):** servers with
+  `--speculative prompt` (port 18110) and `--speculative off` (port 18111) on CPU, Qwen2.5-0.5B,
+  ctx 1024: a `response_format` `json_schema` request (`city:string`,
+  `population_millions:number`, `capital:boolean`, all required, `additionalProperties:false`,
+  `max_tokens: 96`, temp 0, seed 7) returned HTTP 200 with `finish_reason: "stop"` and
+  schema-valid JSON (`{"capital": true, "city": "Paris", "population_millions": -7.85599E+05}`),
+  byte-identical to the `off` server and to a repeated request; `/stats` `last_generation` showed
+  `speculative_rounds: 0, draft_tokens_offered: 0, draft_tokens_accepted: 0` and `/v1/load`
+  speculative counters stayed 0. A streaming `json_object` request concatenated to valid JSON
+  (`finish_reason: "stop"`), an unsupported schema keyword returned `400`, and plain chat on the
+  same `--speculative prompt` server still speculated (5 rounds, 30/30 drafts) with content
+  identical to the `off` server. GPU f16 short prompt and 3-run repeat chat were re-checked too
+  (identical output; off 221.3 → `prompt` 405.0 tok/s, 1.83×, 9 rounds, 53/53 accepted).
 - **Draft-model self-check:** SmolLM2-135M drafting for itself (`--speculative draft --draft-model
   smollm2-135m-instruct`) is identical on CPU and GPU with 100% acceptance (2 rounds, 12/12 on the
   16-token short prompt: CPU 243.7 → 152.5 tok/s, GPU 274.7 → 172.1 tok/s). No distinct compatible
@@ -598,6 +662,37 @@ llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic
 (404 model, 400 image/JSON-mode/max_tokens=0), `/slots`, `/v1/load`, `/stats`, `/metrics`,
 `/v1/cache/clear`, `OPTIONS`, and the 404 fallback. Readiness `503 model_loading` /
 `model_load_failed` paths are covered by unit tests with a not-yet-loaded state.
+
+Constrained JSON output (`response_format`) was live-verified on CPU (release, Qwen2.5-0.5B-Instruct,
+ctx 1024, `temperature: 0`):
+- Non-stream `json_object` (`"List three colors as JSON."`) returned HTTP 200,
+  `finish_reason: "stop"`, and a parseable object (e.g. `{"colors":[{"name":"Red","hex":"#FF0000"},
+  {"name":"Blue","hex":"#0000FF"},{"name":"Green","hex":"#00FF00"}]}`); streaming `json_object`
+  concatenated to a valid object and ended with `finish_reason: "stop"`/`[DONE]`.
+- Non-stream `json_schema` (`city:string`, `population_millions:number`, `capital:boolean`, all
+  required, `additionalProperties:false`) returned `finish_reason: "stop"` and
+  `{"capital": true, "population_millions": -1, "city": "Paris"}` (schema-valid; values are
+  model-dependent). The same schema with `stream:true` + `include_usage` sent 28 SSE events whose
+  concatenated content parsed to the same valid object, ended with `finish_reason: "stop"`, a usage
+  chunk (`completion_tokens: 24`), and `[DONE]`.
+- An `enum`/`const`/`items` schema (`answer` in `yes`/`no`, `confidence` const `1`, string-array
+  `tags`) returned `{"answer": "yes", "confidence": 1, "tags": ["capital", "France"]}` with
+  `finish_reason: "stop"`.
+- Unsupported `pattern` returned `400 invalid_request_error`:
+  `invalid response_format json_schema: unsupported JSON schema keyword 'pattern' (supported:
+  type, properties, required, additionalProperties, items, enum, const; ignored annotations:
+  title, description, $schema, default, examples)`. `tools` + `response_format`, non-empty `stop`
+  + `response_format`, and `max_tokens: 0` + `response_format` each returned `400` with a specific
+  message. `{"type":"text"}` and requests without `response_format` returned normal text (`200`).
+- On Qwen3-0.6B (CPU), the same schema with `enable_thinking` omitted, `true`, or `false` all
+  returned valid JSON with `finish_reason: "stop"` (standalone newline/indentation loops are
+  prevented by the structural-whitespace mask), and a `get_weather` tool request still parsed to
+  `finish_reason: "tool_calls"` with `tool_calls[0].function = {"name":"get_weather",
+  "arguments":"{\"city\":\"Paris\"}"}` (reasoning stayed in `reasoning_content`).
+- On the merged tree, the same `json_schema` request against a `--speculative prompt` server
+  produced valid JSON, `finish_reason: "stop"`, `speculative_rounds: 0` in `/stats`, byte-identical
+  content to a `--speculative off` server, and valid streaming `json_object` output, while plain
+  chat on that server still used prompt-lookup speculation.
 
 ## Known limitations (short list)
 
@@ -678,8 +773,25 @@ llama.cpp `/completion` (non-stream and SSE final object with tokens), Anthropic
   10% headroom with 256-byte per-buffer alignment, so choose a budget below usable VRAM on your
   card; `--device gpu` with a plan of 0 layers is an error, `--device auto` runs CPU.
 - No KV quantization beyond f16/int8 (no fp8/fp4/KIVI), slot save/restore, speculative decoding,
-  LoRA, structured-output grammars, logprobs, reranking, vision/audio, Responses API, embeddings,
-  multi-model router, or WebUI.
+  LoRA, logprobs, reranking, vision/audio, Responses API, embeddings, multi-model router, or WebUI.
+- **Structured output is a constrained-decoding subset (OpenAI `/v1/chat/completions` only):**
+  `response_format` supports `json_object` and the JSON Schema subset listed under Features.
+  General context-free grammars/regex, banned scripts/words, `$ref`/`$defs`, `pattern`, `format`,
+  `anyOf`/`oneOf`/`allOf`/`not`, numeric/string/array length bounds, sub-schema
+  `additionalProperties`, tuple `items`, non-primitive `enum`/`const`, >64 properties per object,
+  >32 nesting levels, and escaped/non-UTF-8 extra property keys when `additionalProperties` is true
+  are not supported (declared property keys match canonical JSON encoding; `enum`/`const` values
+  use compact canonical JSON). Masking rejects standalone structural whitespace tokens, so output
+  may contain whitespace only when it is attached to a token that also emits punctuation/content
+  (not an indentation guarantee); once the root value completes, generation stops immediately
+  without consuming trailing tokens. Allowed-token bitsets are cached per grammar state/first-token
+  flag/vocab length (up to 2048 entries; ~19 KB per bitset at vocab 151,936, cleared when full),
+  so only cache misses scan the vocabulary. `max_tokens` truncation before completion returns
+  partial invalid JSON with `finish_reason: "length"`; constrained requests reject non-empty
+  `stop`, `tools`, and `max_tokens: 0`; reasoning parsing is disabled while constrained, and
+  thinking-mode templates are forced to emit JSON directly rather than a separate reasoning channel.
+  `/v1/completions`, Anthropic `/v1/messages`, and llama.cpp endpoints do not accept these
+  constraints.
 - Models outside `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral` are rejected with an explicit
   `UnsupportedArchitecture` error (for example Gemma, DeepSeek, Mistral 3/5, Flint, Inkling, Qwen4).
 - **Tool-call parsing covers `<tool_call>` blocks only:** markup from Qwen2.5/Qwen3/Hermes-style
@@ -700,7 +812,7 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (162 workspace tests) cover GGUF round-trips/bounds and size-overflow rejection,
+Unit tests (195 workspace tests) cover GGUF round-trips/bounds and size-overflow rejection,
 dequantizers and encoders for every supported quant type, builder alignment validation, the GGUF
 re-quantizer (metadata/tensor preservation, overwrite/same-path protection, row-parallel order,
 small/large serial-parallel parity, recipe type promotion, fallback precedence/validation, strict
@@ -709,9 +821,14 @@ dot kernels (28 block-quant types on encoded random/edge/zero-scale blocks plus 
 with tail lengths, and batch f32 dot), batched matmul vs per-token parity for several quant types,
 the low-latency parallel pool, int8 KV quantization/dequantization bounds and zero/non-finite
 safety, CPU int8 attention parity vs f16, KV byte accounting for f16/int8, GPU-layer planner
-synthetic budgets/boundaries/format/KV-type effects, BPE/SPM tokenizers, sampling, thinking parsing,
-stop-prefix withholding, chat templates, tool-call parsing/SSE (streaming/non-stream whitespace
-parity and pathological markup), prompt-cache/prefill helpers, and the resumable downloader.
+synthetic budgets/boundaries/format/KV-type effects, BPE/SPM tokenizers (including cached raw
+token-byte pieces matching streaming decode and the SentencePiece first-token space prefix),
+sampling, thinking parsing, stop-prefix withholding, chat templates, tool-call parsing/SSE
+(streaming/non-stream whitespace parity and pathological markup), prompt-cache/prefill helpers,
+constrained JSON decoding (incremental parser/validator for JSON-object mode and the schema subset,
+UTF-8/escape handling across token splits, unsupported keyword/type errors, duplicate-key/comma
+pruning, structural-whitespace masking, synthetic-vocabulary greedy generation and token masks),
+and the resumable downloader.
 
 ## License
 
