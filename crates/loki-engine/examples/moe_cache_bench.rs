@@ -203,6 +203,8 @@ fn cache_delta(before: &MoeCacheStats, after: &MoeCacheStats) -> MoeCacheStats {
         gate_type: after.gate_type.clone(),
         down_type: after.down_type.clone(),
         slot_bytes: after.slot_bytes,
+        upload_ring_slots: after.upload_ring_slots,
+        upload_ring_bytes: after.upload_ring_bytes,
         poisoned: after.poisoned.clone(),
     }
 }
@@ -212,6 +214,7 @@ fn perf_delta(before: &MoePerfStats, after: &MoePerfStats) -> MoePerfStats {
         router_syncs: after.router_syncs.saturating_sub(before.router_syncs),
         ffn_submits: after.ffn_submits.saturating_sub(before.ffn_submits),
         wave_submits: after.wave_submits.saturating_sub(before.wave_submits),
+        upload_submits: after.upload_submits.saturating_sub(before.upload_submits),
         host_router_sync_ns: after
             .host_router_sync_ns
             .saturating_sub(before.host_router_sync_ns),
@@ -234,6 +237,12 @@ fn perf_delta(before: &MoePerfStats, after: &MoePerfStats) -> MoePerfStats {
         upload_ring_stalls: after
             .upload_ring_stalls
             .saturating_sub(before.upload_ring_stalls),
+        upload_ring_inflight_reuses: after
+            .upload_ring_inflight_reuses
+            .saturating_sub(before.upload_ring_inflight_reuses),
+        upload_ring_stall_ns: after
+            .upload_ring_stall_ns
+            .saturating_sub(before.upload_ring_stall_ns),
         fast_layers: after.fast_layers.saturating_sub(before.fast_layers),
         fast_calls: after.fast_calls.saturating_sub(before.fast_calls),
         fast_submits: after.fast_submits.saturating_sub(before.fast_submits),
@@ -261,6 +270,7 @@ struct RunRecord {
     decode_ms: f64,
     decode_ms_per_tok: f64,
     decode_tok_per_s: f64,
+    e2e_tok_per_s: f64,
     misses_per_token: f64,
     uploaded_kib_per_token: f64,
     cache: MoeCacheStats,
@@ -292,6 +302,11 @@ fn run_decode_once(
         0.0
     };
     let total_tokens = prompt_tokens.len() + out.tokens.len();
+    let e2e_tok_per_s = if wall_ms > 0.0 {
+        out.tokens.len() as f64 * 1000.0 / wall_ms
+    } else {
+        0.0
+    };
     let rec = RunRecord {
         run: run_idx + 1,
         wall_ms,
@@ -301,6 +316,7 @@ fn run_decode_once(
         decode_ms: out.stats.decode_ms,
         decode_ms_per_tok,
         decode_tok_per_s,
+        e2e_tok_per_s,
         misses_per_token: cache.misses as f64 / total_tokens.max(1) as f64,
         uploaded_kib_per_token: cache.uploaded_bytes as f64 / 1024.0 / total_tokens.max(1) as f64,
         cache,
@@ -340,7 +356,16 @@ fn run_multislot_once(
     let perf = perf_delta(&perf_before, &perf_after);
     let completion: usize = outputs.iter().map(|o| o.tokens.len()).sum();
     let prompt_tokens: usize = prompts.iter().map(|p| p.len()).sum();
-    let decode_tok_per_s = if wall_ms > 0.0 {
+    let decode_ms: f64 = outputs.iter().map(|o| o.stats.decode_ms).sum();
+    let decode_ms_per_tok = decode_ms / completion.max(1) as f64;
+    // Pure decode throughput uses the sum of per-slot decode times (excludes
+    // prefill); wall/e2e throughput is reported separately.
+    let decode_tok_per_s = if decode_ms > 0.0 {
+        completion as f64 * 1000.0 / decode_ms
+    } else {
+        0.0
+    };
+    let e2e_tok_per_s = if wall_ms > 0.0 {
         completion as f64 * 1000.0 / wall_ms
     } else {
         0.0
@@ -351,9 +376,10 @@ fn run_multislot_once(
         prompt_tokens,
         completion_tokens: completion,
         prompt_ms: outputs.iter().map(|o| o.stats.prompt_ms).sum(),
-        decode_ms: outputs.iter().map(|o| o.stats.decode_ms).sum(),
-        decode_ms_per_tok: wall_ms / completion.max(1) as f64,
+        decode_ms,
+        decode_ms_per_tok,
         decode_tok_per_s,
+        e2e_tok_per_s,
         misses_per_token: cache.misses as f64 / (prompt_tokens + completion).max(1) as f64,
         uploaded_kib_per_token: cache.uploaded_bytes as f64
             / 1024.0
@@ -379,6 +405,13 @@ fn run() -> Result<(), String> {
     std::fs::create_dir_all(&cli.fixture_dir).map_err(|e| format!("create fixture dir: {e}"))?;
     let model_path = cli.fixture_dir.join(spec.fixture_filename());
     if !model_path.exists() {
+        if spec.name == "large" {
+            eprintln!(
+                "[synthetic] warning: generating the large preset builds a ~1 GiB GGUF in memory (raw expert pool {:.1} MiB, {} keys); ensure enough RAM/disk",
+                spec.raw_pool_bytes()? as f64 / MIB as f64,
+                spec.keys()
+            );
+        }
         eprintln!(
             "[synthetic] generating fixture {} ({:.1} MiB raw expert pool, {} keys)",
             model_path.display(),
@@ -457,6 +490,9 @@ fn run() -> Result<(), String> {
             if initial_cache.poisoned.is_some() {
                 return Err(format!("cache poisoned at load: {initial_cache:?}"));
             }
+            let ring_slots = initial_cache.upload_ring_slots.unwrap_or(0);
+            let ring_bytes = initial_cache.upload_ring_bytes.unwrap_or(0);
+            let total_cache_mib = (cache_mib * MIB + ring_bytes) as f64 / MIB as f64;
             let prompt_text = ascii_prompt(cli.prompt_len, 0);
             let prompt_tokens = engine.tokenize(&prompt_text, false);
             if prompt_tokens.is_empty() {
@@ -512,6 +548,7 @@ fn run() -> Result<(), String> {
             }
             let med_decode_ms_tok = median(records.iter().map(|r| r.decode_ms_per_tok).collect());
             let med_decode_tps = median(records.iter().map(|r| r.decode_tok_per_s).collect());
+            let med_e2e_tps = median(records.iter().map(|r| r.e2e_tok_per_s).collect());
             let med_prompt_ms = median(records.iter().map(|r| r.prompt_ms).collect());
             let med_prompt_tps = if med_prompt_ms > 0.0 {
                 records[0].prompt_tokens as f64 * 1000.0 / med_prompt_ms
@@ -548,7 +585,7 @@ fn run() -> Result<(), String> {
             let med_plan_ms = median(records.iter().map(|r| ms(r.perf.host_plan_ns)).collect());
             let first = &records[0].cache;
             let label = format!(
-                "SYNTHETIC preset={} mode={} format={} slots={} cache_frac={:.0}% cache_mib={} requested_slots={} effective_slots={}/{} key_bytes={}",
+                "SYNTHETIC preset={} mode={} format={} slots={} cache_frac={}% pool_mib={} requested_pool_slots={} effective_pool_slots={}/{} upload_ring={}slots/{}KiB total_cache_mib={:.2} key_bytes={}",
                 spec.name,
                 mode,
                 cli.format,
@@ -558,9 +595,52 @@ fn run() -> Result<(), String> {
                 target_slots,
                 initial_cache.slots,
                 initial_cache.keys,
+                ring_slots,
+                ring_bytes / 1024,
+                total_cache_mib,
                 slot_bytes
             );
             if cli.json {
+                let runs_json: Vec<_> = records
+                    .iter()
+                    .map(|r| {
+                        json!({
+                            "run": r.run,
+                            "wall_ms": r.wall_ms,
+                            "prompt_ms": r.prompt_ms,
+                            "decode_ms": r.decode_ms,
+                            "decode_ms_per_tok": r.decode_ms_per_tok,
+                            "decode_tok_per_s": r.decode_tok_per_s,
+                            "e2e_tok_per_s": r.e2e_tok_per_s,
+                            "prompt_tokens": r.prompt_tokens,
+                            "completion_tokens": r.completion_tokens,
+                            "misses_per_token": r.misses_per_token,
+                            "uploaded_kib_per_token": r.uploaded_kib_per_token,
+                            "cache": r.cache,
+                            "perf": r.perf,
+                        })
+                    })
+                    .collect();
+                let summary_json = json!({
+                    "median_decode_ms_per_tok": med_decode_ms_tok,
+                    "median_decode_tok_per_s": med_decode_tps,
+                    "median_e2e_tok_per_s": med_e2e_tps,
+                    "median_prompt_ms": med_prompt_ms,
+                    "median_prompt_tok_per_s": med_prompt_tps,
+                    "median_wall_ms": med_wall_ms,
+                    "median_misses_per_token": med_misses_tok,
+                    "median_uploaded_kib_per_token": med_kib_tok,
+                    "median_host_router_sync_ms": med_router_ms,
+                    "median_host_plan_ms": med_plan_ms,
+                    "median_host_pack_copy_ms": med_pack_ms,
+                    "median_host_upload_submit_ms": med_upload_ms,
+                    "median_host_ffn_encode_submit_ms": med_ffn_ms,
+                    "generated_tokens": generated_tokens,
+                    "cache_after": engine.moe_cache_stats(),
+                    "perf_after": engine.moe_perf_stats(),
+                    "storage": first.storage,
+                    "expert_format": first.expert_format,
+                });
                 json_results.push(json!({
                     "synthetic": true,
                     "label": label,
@@ -569,53 +649,37 @@ fn run() -> Result<(), String> {
                     "format": cli.format,
                     "slots": slots,
                     "cache_frac_pct": frac,
+                    "pool_cache_mib": cache_mib,
                     "cache_mib": cache_mib,
+                    "requested_pool_slots": target_slots,
                     "requested_slots": target_slots,
+                    "effective_pool_slots": initial_cache.slots,
                     "effective_slots": initial_cache.slots,
+                    "upload_ring_slots": ring_slots,
+                    "upload_ring_bytes": ring_bytes,
+                    "total_cache_mib": total_cache_mib,
                     "keys": initial_cache.keys,
                     "slot_bytes": slot_bytes,
-                    "prompt_tokens": prompt_tokens.len(),
-                    "decode_tokens": if mode == "prefill" { 1 } else { cli.decode_tokens },
-                    "runs": records.iter().map(|r| json!({
-                        "run": r.run,
-                        "wall_ms": r.wall_ms,
-                        "prompt_ms": r.prompt_ms,
-                        "decode_ms": r.decode_ms,
-                        "decode_ms_per_tok": r.decode_ms_per_tok,
-                        "decode_tok_per_s": r.decode_tok_per_s,
-                        "prompt_tokens": r.prompt_tokens,
-                        "completion_tokens": r.completion_tokens,
-                        "misses_per_token": r.misses_per_token,
-                        "uploaded_kib_per_token": r.uploaded_kib_per_token,
-                        "cache": r.cache,
-                        "perf": r.perf,
-                    })).collect::<Vec<_>>(),
-                    "summary": {
-                        "median_decode_ms_per_tok": med_decode_ms_tok,
-                        "median_decode_tok_per_s": med_decode_tps,
-                        "median_prompt_ms": med_prompt_ms,
-                        "median_prompt_tok_per_s": med_prompt_tps,
-                        "median_wall_ms": med_wall_ms,
-                        "median_misses_per_token": med_misses_tok,
-                        "median_uploaded_kib_per_token": med_kib_tok,
-                        "median_host_router_sync_ms": med_router_ms,
-                        "median_host_plan_ms": med_plan_ms,
-                        "median_host_pack_copy_ms": med_pack_ms,
-                        "median_host_upload_submit_ms": med_upload_ms,
-                        "median_host_ffn_encode_submit_ms": med_ffn_ms,
-                        "generated_tokens": generated_tokens,
-                        "cache_after": engine.moe_cache_stats(),
-                        "perf_after": engine.moe_perf_stats(),
-                        "storage": first.storage,
-                        "expert_format": first.expert_format,
-                    }
+                    "prompt_tokens": records[0].prompt_tokens,
+                    "prompt_tokens_per_slot": prompt_tokens.len(),
+                    "decode_tokens_per_slot": if mode == "prefill" { 1 } else { cli.decode_tokens },
+                    "decode_tokens": records[0].completion_tokens,
+                    "runs": runs_json,
+                    "summary": summary_json,
                 }));
             } else {
                 println!("{label}");
-                println!(
-                    "  runs median: decode {:.3} ms/tok ({:.1} tok/s) prompt {:.3} ms ({:.1} tok/s) wall {:.3} ms",
-                    med_decode_ms_tok, med_decode_tps, med_prompt_ms, med_prompt_tps, med_wall_ms
-                );
+                if mode == "multi-slot" {
+                    println!(
+                        "  runs median: pure decode {:.3} ms/tok ({:.1} tok/s = completion/sum(slot decode_ms); excludes prefill) prompt {:.3} ms ({:.1} tok/s aggregate) wall/e2e {:.3} ms ({:.1} tok/s aggregate)",
+                        med_decode_ms_tok, med_decode_tps, med_prompt_ms, med_prompt_tps, med_wall_ms, med_e2e_tps
+                    );
+                } else {
+                    println!(
+                        "  runs median: decode {:.3} ms/tok ({:.1} tok/s) prompt {:.3} ms ({:.1} tok/s) wall/e2e {:.3} ms ({:.1} tok/s)",
+                        med_decode_ms_tok, med_decode_tps, med_prompt_ms, med_prompt_tps, med_wall_ms, med_e2e_tps
+                    );
+                }
                 println!(
                     "  per-run: misses/tok {:.3} uploaded {:.1} KiB/tok | host ms: router_sync {:.3} plan {:.3} pack_copy {:.3} upload_submit {:.3} ffn_encode_submit {:.3}",
                     med_misses_tok, med_kib_tok, med_router_ms, med_plan_ms, med_pack_ms, med_upload_ms, med_ffn_ms

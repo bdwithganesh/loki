@@ -3,8 +3,11 @@
 Status: **Phase 1 (`40ccd0c`), Phase 2A raw GGML expert storage, and CPU MoE grouped/batched
 prefill + fused decode (`b8ab804`, `docs/MOE_CPU.md`) are merged at master `9bc5e3f`. Phase 2B-1
 (performance counters/profiling, synthetic MoE bench fixtures, 8-row x 32-lane x 8-value raw WGSL
-kernels, and the mapped upload ring) is implemented on branch `feat/moe-2b1`; Phase 2B-2
-(device-side routing + fully-resident fast path) remains deferred.** Phase 1
+kernels, and the mapped upload ring, including its audit follow-ups: pool-only expert-cache
+reserve with separately budgeted upload ring, copy-only ring submissions tracked by copy
+`SubmissionIndex`, and corrected stall/poison accounting) is implemented on branch
+`feat/moe-2b1`; Phase 2B-2 (device-side routing + fully-resident fast path) remains deferred.**
+Phase 1
 covers existing `qwen3moe` and `mixtral` semantics on the GPU
 backend with packed `f16`/`f32`/`q8_0` expert storage. Phase 2A adds raw GGML expert slots
 (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q4_0`, `Q5_0`; same gate/up type, any supported down type —
@@ -78,7 +81,12 @@ token(s) ──► GPU embedding / attention layers ──► GPU router matvec 
     `total_bytes = wanted * slot_bytes <= cache_budget_bytes` (no shard-rounding over-budget).
     `shard_bytes` records the largest shard buffer; each GPU buffer is allocated at its exact
     `shard_byte_size(s)` and `slot_location(slot)` maps global slots to `(shard, local)`. Small
-    budgets (< 1 slot) and oversized slots return clear errors.
+    budgets (< 1 slot) and oversized slots return clear errors. The cache budget is **pool-only**:
+    every plan also records the persistent mapped upload ring sized independently as
+    `upload_ring_slots = min(total_slots, 8)` slots and
+    `upload_ring_bytes = upload_ring_slots * slot_bytes` (`reserved_bytes() = total_bytes +
+    upload_ring_bytes`); `total_bytes` itself stays the pool-byte sum and `MoeCacheStats` reports
+    both ring fields.
 - `ExpertCache`: key→slot and slot→key maps, intrusive LRU doubly-linked list, free-slot stack,
   per-wave pin generations, and counters (slots, shards, keys, resident, hits, misses, evictions,
   uploads, uploaded_bytes, waves, poisoned). `acquire_wave(keys)` takes a distinct key set no larger
@@ -99,8 +107,11 @@ token(s) ──► GPU embedding / attention layers ──► GPU router matvec 
     `shaders/moe_gate_up_{f16,f32,q8}.wgsl`, `shaders/moe_down_{f16,f32,q8}.wgsl`,
     `shaders/moe_combine.wgsl`.
   - sharded storage buffers (`plan.shards` × `shard_bytes`, `STORAGE | COPY_DST`), cache plan,
-    retained `Arc<GgufFile>` source mmap, `Mutex<MoeCacheState { ExpertCache, pack_scratch,
-    poisoned }>`, `first_layer`, `gpu_layers`, `wave_cap`, `param_stride`, `max_wave_params`.
+    retained `Arc<GgufFile>` source mmap, `Mutex<MoeCacheState { experts, pack_scratch,
+    upload_ring: Option<MoeUploadRing>, poisoned }>`, `first_layer`, `gpu_layers`, `wave_cap`,
+    `param_stride`, `max_wave_params`. All cache-state locks go through `lock_moe_state`: a
+    poisoned mutex is recovered only to record the permanent `poisoned` failure and unmap mapped
+    ring slots (then callers fail-stop).
   - `moe_bgl`: binding 0 `act` (rw storage), 1 `route` (ro storage), 2 `params` (uniform, dynamic
     offset, 64 B view), 3 `pool` (ro storage, one shard), 4 `moe_act` (rw storage), 5 `moe_tmp` (rw
     storage). Requires `max_storage_buffers_per_shader_stage >= 5`.
@@ -169,17 +180,32 @@ binding uses a 64-byte view, so `offset + 64 <= max_uniform_buffer_binding_size`
 construction. A dedicated unit test checks the formula at small uniform limits, and a GPU test
 forces `wave_cap = 2` to exercise multi-wave layers against the full-cache output bit-for-bit.
 
-Per wave, `run_moe_ffn` holds the cache mutex across: poisoned check → `acquire_wave` → pack misses
-into `pack_scratch` + `queue.write_buffer` to each miss slot → `note_upload` → build/write params
-arena → encode per-group gate_up/down passes (+ combine on the last wave) → `queue.submit`.
-Queue ordering makes slot reuse after eviction safe. Any pack/acquire error poisons the cache
-(`poisoned: Some(msg)`). A poisoned cache is checked by `GpuMoe::ensure_healthy()` **at entry to
-solo decode (`forward_moe_core`) and batch prefill/verify (`moe_batch_layers`) as well as
-`run_moe_ffn`** (inner per-wave check remains a second barrier), so subsequent calls fail cleanly
-(fail-stop) before encoding attention/router kernels, writing state, or mutating KV. Devices with
-`min_uniform_buffer_offset_alignment > 4096` bytes are rejected up front by `GpuShared::new`
-(before any weight/pipeline allocation) for **all** GPU runners, dense and paged included
-(`GpuMoe::new` repeats the check); this matches the planner's 4096-byte uniform-arena bound.
+Per wave, `run_moe_ffn` acquires the cache state through `lock_moe_state` (a poisoned mutex is
+recovered only to mark `poisoned` and unmap mapped ring slots), checks poison → `acquire_wave` →
+stages misses → builds/writes the parameter arena → encodes per-group gate_up/down passes (+
+combine on the last wave) → `queue.submit`. If the wave's misses fit in the mapped upload ring
+(`misses.len() <= ring.slots()`), each miss is packed directly into a mapped ring slot
+(`acquire` / `with_mapped_mut` / `finish`), the copies are encoded in a separate copy-only
+command buffer and submitted **before** the compute encoder; `mark_submitted(ridx,
+copy_submission)` tracks that copy submission, not the later compute submit (queue FIFO order
+guarantees the copy executes before compute reads the slot). `upload_submits` counts these
+copy-only submits, `wave_submits` counts compute submits, and `ffn_submits` is incremented once
+per `run_moe_ffn` call after the wave loop if at least one wave submitted. Fallback waves (ring
+disabled/missing or more misses than ring slots) pack into `pack_scratch` and call
+`queue.write_buffer` per miss (counted in `upload_ring_fallbacks`). Queue ordering makes slot
+reuse after eviction safe. Any error after `acquire_wave` is contained in a wave-result closure:
+it poisons the cache (`poisoned: Some(msg)`), unmaps mapped ring slots and clears staged
+bookkeeping; if the copy-only submission already happened, uploads stay counted and the tracked
+copy remains in flight. A worker panic while holding the cache mutex poisons it; the next
+`lock_moe_state` recovers the guard, sets `poisoned` to `"MoE expert cache state mutex poisoned
+by worker panic"` and unmaps mapped ring slots. A poisoned cache is checked by
+`GpuMoe::ensure_healthy()` **at entry to solo decode (`forward_moe_core`) and batch
+prefill/verify (`moe_batch_layers`) as well as `run_moe_ffn`** (inner per-wave check remains a
+second barrier), so subsequent calls fail cleanly (fail-stop) before encoding attention/router
+kernels, writing state, or mutating KV. Devices with `min_uniform_buffer_offset_alignment >
+4096` bytes are rejected up front by `GpuShared::new` (before any weight/pipeline allocation)
+for **all** GPU runners, dense and paged included (`GpuMoe::new` repeats the check); this
+matches the planner's 4096-byte uniform-arena bound.
 
 ## Phase 2A — Raw GGML expert storage and kernels
 
@@ -257,7 +283,8 @@ dequantization or recombination happens for raw misses.
 - `MoeCacheStats` adds optional serde fields (all `#[serde(default, skip_serializing_if =
   "Option::is_none")]` so legacy Phase-1 JSON still deserializes): `storage` (`"packed"`/`"raw"`),
   `expert_format` (`"f16"`/`"f32"`/`"q8_0"` or `"Q4_K/Q6_K"`), `gate_type`, `down_type` (raw
-  only), and `slot_bytes`. `/props` `moe_cache` exposes them automatically.
+  only), `slot_bytes`, `upload_ring_slots` (`min(slots, 8)`) and `upload_ring_bytes`
+  (`upload_ring_slots * slot_bytes`). `/props` `moe_cache` exposes them automatically.
 
 ### Raw WGSL kernels (`shaders/moe_raw_<type>.wgsl`)
 
@@ -311,25 +338,38 @@ Dequantization matches `loki-gguf::quant::dequantize_block` in f32 before multip
 - `--moe-expert-format auto|raw|f16|f32|q8_0` (env `LOKI_MOE_EXPERT_FORMAT`, default `auto`)
   selects raw GGML expert storage vs packed `f16`/`f32`/`q8_0` storage as described in Phase 2A
   above; `EngineOptions.moe_expert_format` and `ServerConfig.moe_expert_format` expose it.
-- **VRAM budget contract (cache-aware for MoE):** `--vram-budget-mib` (or default 12288 MiB)
-  bounds dense/attention/router weights + aux + KV + scratch + **expert cache** + headroom for MoE
-  plans, for both `--gpu-layers auto` and fixed layer counts.
+- **VRAM budget contract (cache-aware for MoE; `--moe-expert-cache-mib` is pool-only):**
+  `--vram-budget-mib` (or default 12288 MiB) bounds dense/attention/router weights + aux + KV +
+  scratch + **expert cache pool** + **mapped upload ring** + headroom for MoE plans, for both
+  `--gpu-layers auto` and fixed layer counts. The upload ring (`R = min(pool slots, 8)` slots ×
+  `slot_bytes`, additional to the pool budget) is budgeted inside the same total and reported by
+  `GpuPlan.moe_upload_ring_slots/bytes`, `MoeAutoPlan.upload_ring_slots/bytes`, the breakdown
+  `, moe upload ring R slots (X)`, startup labels and `MoeCacheStats.upload_ring_slots/bytes`.
   - `--gpu-layers auto` uses `planner::plan_moe_gpu_layers`: with explicit `Some(m)` it reserves
-    exactly `m*MiB` and picks the largest `n` with
-    `dense_subtotal(n) + headroom(n) + reserve <= budget` (reserve must hold one slot and fit the
-    budget even at `n=0`, else error naming both flags); with `None` it picks the largest `n` with
-    `remaining = usable - dense_subtotal(n) >= slot_bytes` (else infeasible) and
-    `dense_subtotal(n) + headroom(n) + min(remaining, keys(n)*slot_bytes) <= budget`, where
-    `usable = floor(budget * 100 / (100 + 10))`. If no `n >= 1` is feasible the plan is 0 layers:
-    explicit `Device::Gpu` errors clearly and `Device::Auto` falls back to CPU (documented as no
-    feasible GPU MoE plan; the planner evaluates every layer count, so a smaller feasible `n`
-    would have been chosen). `GpuPlan.moe_cache_bytes`/`total_bytes` include the cache reserve and
-    the breakdown label shows `moe cache ...`.
+    `reserve = m*MiB` for the expert pool (`pool_slots = min(floor(reserve/slot_bytes), keys(n))`,
+    `ring_slots = min(pool_slots, 8)`, `ring_bytes = ring_slots*slot_bytes`) and picks the largest
+    `n` with `dense_subtotal(n) + headroom(n) + reserve + ring_bytes <= budget` (reserve must
+    hold one slot and fit the budget even at `n=0`, else error naming both flags); with `None` it
+    uses `usable = floor(budget * 100 / (100 + 10))`, `remaining = usable - dense_subtotal(n)`,
+    `B = floor(remaining / slot_bytes)`, pool slots
+    `W = min(keys(n), B - 8)` when `B >= 16` else `min(keys(n), floor(B / 2))` (`W == 0`
+    infeasible), `ring_slots = min(W, 8)`, and picks the largest `n` with
+    `dense_subtotal(n) + headroom(n) + W*slot_bytes + ring_slots*slot_bytes <= budget`. If no
+    `n >= 1` is feasible the plan is 0 layers: explicit `Device::Gpu` errors clearly and
+    `Device::Auto` falls back to CPU (documented as no feasible GPU MoE plan; the planner
+    evaluates every layer count, so a smaller feasible `n` would have been chosen).
+    `GpuPlan.moe_cache_bytes` is the pool budget; `GpuPlan.total_bytes` includes dense +
+    headroom + pool + ring, and the breakdown label shows `moe cache ...` and `moe upload ring
+    ...`. For an infeasible next candidate `next_total_bytes` displays the minimum 1 pool + 1
+    ring slot (`2 * slot_bytes`).
   - Fixed layer counts (`all`, `N`) validate with `plan_moe_cache_bytes`: explicit `Some(m)`
-    requires `dense_subtotal(n) + headroom(n) + m*MiB <= budget` (error naming `--vram-budget-mib`
-    and `--moe-expert-cache-mib` otherwise, including reserve > budget and budget 0); `None`
-    requires `remaining >= slot_bytes` and returns `min(remaining, keys*slot_bytes)`; budget errors
-    on fixed plans propagate rather than silently over-committing.
+    requires `dense_subtotal(n) + headroom(n) + m*MiB + min(min(floor(m*MiB/slot_bytes), keys(n)),
+    8)*slot_bytes <= budget` (error naming `--vram-budget-mib` and `--moe-expert-cache-mib`
+    otherwise, including reserve > budget and budget 0) and returns `m*MiB` as the pool budget;
+    `None` applies the same `usable`/`remaining`/`B -> W` rule and requires `W >= 1` (error
+    reports that one pool slot + one ring slot = `2*slot_bytes` are needed), returning
+    `W*slot_bytes` while the ring (`min(W,8)*slot_bytes`) is additionally reserved inside
+    `remaining`; budget errors on fixed plans propagate rather than silently over-committing.
   - **`--device auto` + fixed plan budget errors:** explicit/fixed MoE plans (`--gpu-layers N` or
     `all`) run `plan_moe_cache_bytes` before device dispatch, so budget failures (reserve > budget,
     dense+headroom+reserve > budget, no room for one expert slot, budget 0/overflow) propagate as
@@ -365,13 +405,16 @@ Dequantization matches `loki-gguf::quant::dequantize_block` in f32 before multip
 - `EngineOptions.moe_expert_cache_mib: Option<u64>` and `EngineOptions.moe_expert_format:
   MoeExpertFormat`; `Engine::moe_cache_stats() -> Option<MoeCacheStats>` returns stats for GPU MoE
   engines (CPU/paged-dense return `None`).
+  `moe_expert_cache_mib` defaults to pool-only; ring slots/bytes are additional.
 - Serve `ServerConfig.moe_expert_cache_mib` / `moe_expert_format` and `/props`: when the engine runs
   GPU MoE, `/props` adds `"moe_cache": { "slots", "shards", "keys", "resident", "hits", "misses",
-  "evictions", "uploads", "uploaded_bytes", "waves", optionally "poisoned", "storage",
-  "expert_format", "gate_type", "down_type", "slot_bytes" }`; omitted for dense and CPU engines.
-  Legacy JSON without the optional storage fields deserializes with `None`.
-- Backend labels append `, moe expert cache <N> slots / <S> shards (<K> KiB)`; raw-storage labels
-  prepend `, moe experts raw <gate>/<down> (<slot_bytes> B/slot)`.
+  "evictions", "uploads", "uploaded_bytes", "waves", "upload_ring_slots", "upload_ring_bytes",
+  optionally "poisoned", "storage", "expert_format", "gate_type", "down_type", "slot_bytes" }`;
+  omitted for dense and CPU engines. Legacy JSON without the optional fields deserializes with
+  `None`.
+- Backend labels append `, moe expert cache <N> slots / <S> shards (<K> KiB), moe upload ring <R>
+  slots (<Q> KiB)`; raw-storage labels prepend `, moe experts raw <gate>/<down> (<slot_bytes>
+  B/slot)`.
 - Explicit Phase 1 errors:
   - MoE + paged KV (`--kv-page-dir`) is rejected at `Engine::load` (`EngineError::KvPaging`), in
     `load_backends`/`load_gpu_backends`, and again in `GpuShared::new` before any GPU page directory
@@ -420,8 +463,10 @@ Dequantization matches `loki-gguf::quant::dequantize_block` in f32 before multip
   drafting path change beyond using existing verify rows.
 - No expert prefetch/prediction, LFU/pinning policy, or disk expert tier (`--moe-expert-dir` / MMAP
   offload); raw experts are copied from the GGUF mmap into GPU pool slots on cache misses only.
-  Phase 2B-1's mapped upload ring removes the second host copy for misses when the wave fits in
-  the ring (default 8 slots, capped at cache slots); waves with more misses than ring slots and
+  Phase 2B-1's mapped upload ring (`min(pool slots, 8)` slots, budgeted separately from the
+  pool-only expert-cache reserve) removes the second host copy for misses when the wave fits in
+  the ring; ring copies are submitted in a dedicated copy-only submission before compute and
+  slots track the copy `SubmissionIndex`. Waves with more misses than ring slots and
   ring-disabled/unavailable contexts use the `pack_scratch` + `queue.write_buffer` fallback
   (counted in `upload_ring_fallbacks`). No device-side routing/resident fast path yet (2B-2).
 - No real-architecture MoE adapters yet: shared experts, sigmoid/group-limited routing, MLA, dense
@@ -462,6 +507,8 @@ CPU-only unit tests:
    shards/slot-limit caps, exact shard distribution + per-budget boundaries (`total_slots <=
    wanted`, `total_bytes <= budget`, shard capacity, `slot_location` round-trip), 1-slot LRU,
    randomized oracle comparison, multi-shard/asymmetric-shard slots, q8_0 row pack bit-equality,
+   upload-ring plan fields/reserved_bytes (pool + `min(pool slots, 8)` ring bytes) and Stats
+   serde including `upload_ring_slots/bytes`,
    full-slot word-for-word `pack_expert` parity for F32/Q8_0/Q4_K sources × F32/F16/Q8_0 formats
    (Q8_0→F32 included) over two experts and all gate/up/down rows, pack error cases, `MoeCacheStats`
    serde `poisoned` presence/omission and new optional storage fields (`storage`, `expert_format`,
@@ -479,8 +526,9 @@ CPU-only unit tests:
    `plan_expert_cache_storage` smaller slots vs f16.
 3. `planner::tests`: MoE layer weight set (attention + router), MoE scratch/planner selection,
    cache-aware Auto boundary tests (`plan_moe_from_components` n feasible / n+1 infeasible, key
-   space cap, explicit reserve boundaries/errors), `plan_moe_cache_bytes` explicit override/zero/
-   too-small/over-budget/budget-0/auto-remaining/no-room errors, scratch lower-bound tests
+   space cap, explicit reserve boundaries/errors including pool-only reserve + ring bytes budget
+   and minimum 1 pool + 1 ring next-total display), `plan_moe_cache_bytes` explicit
+   override/zero/too-small/over-budget/budget-0/auto-remaining/no-room errors (ring included), scratch lower-bound tests
    covering `VERIFY_MAX` staging + batch logits, `4*n_embd` decode regions and the MoE params arena
    upper bound for alignments 64..4096 including >256, and `n_expert_used == 0` clamping top-k to 1
    (matching runtime `MoeRunnerState::new` scratch); raw format-aware Auto/explicit planner tests
@@ -489,10 +537,14 @@ CPU-only unit tests:
    F32-source fallback, explicit-Raw error, and a 0-GPU-layer Auto plan that carries no raw
    `moe_storage`, no raw breakdown text and no moe cache claim).
 4. `gpu_moe`/`gpu` CPU tests: uniform-limit wave-cap formula, RAII override-guard reset on drop and
-   panic unwinding, the `min_uniform_buffer_offset_alignment > 4096` shared bound helper, and
-   64-byte `MoeRawParams` size/offset layout.
+   panic unwinding, the `min_uniform_buffer_offset_alignment > 4096` shared bound helper, 64-byte
+   `MoeRawParams` size/offset layout, `moe_upload` pure ring depth/env parsing and pure
+   `validate_ring_args` (slots=0, zero/non-multiple-of-4/oversized slot), and `moe_perf`
+   counters/serde/profile-env including `upload_submits`, `upload_ring_inflight_reuses` and
+   `upload_ring_stall_ns`.
 5. CLI flag parse/overflow tests (`--moe-expert-cache-mib`, `--moe-expert-format` values/aliases/
-   invalid); serve `/props` `moe_cache` presence/absence and storage-field tests, including a
+   invalid); serve `/props` `moe_cache`/`moe_perf` presence/absence, storage-field and
+   `upload_ring_slots/bytes`/`upload_submits`/inflight/stall-nanosecond-field tests, including a
    raw-expert (Q8_0) engine whose HTTP JSON reports `storage:"raw"`, `expert_format:"Q8_0/Q8_0"`,
    `gate_type`/`down_type:"Q8_0"` and `slot_bytes`.
 
@@ -548,6 +600,17 @@ RTX 4080 GPU tests (skip cleanly when no adapter is available, and pass under
   calls on the same/other slot fail cleanly before attention/router encoding, without advancing
   position or mutating KV (verified via `snapshot_kv_prefix` before/after forward/prefill/verify/
   forward_from_hidden); stats `poisoned` serialization matches `/props` shape.
+- **Phase 2B-1 GPU tests:** perf counters/forward profiling (profile off -> host ns zero; on ->
+  populated), upload-ring lifecycle (Mapped/Idle/InFlight wrap reuse/stall accounting, abort/unmap,
+  copy contents, invalid constructors), tiny 2-slot cache multi-miss wrap parity vs disabled ring,
+  mixed ring/fallback waves in one forward (4-slot cache + forced 2-slot ring, bit-exact,
+  `ring_misses + fallbacks == misses`), error paths (after-acquire, mid-wave staging failure after
+  a finalized slot, post-copy-submit/pre-compute: poison or accounting, clean mapped/in-flight
+  ring), panic poison/mutex recovery (after acquire and while a ring slot is mapped, both unmap
+  slots and fail closed), concurrent runners sharing a cache/ring bit-exact vs serial, packed
+  ring-vs-fallback parity, and actual `LOKI_MOE_UPLOAD_RING=0` env path vs ring bit-exact;
+  `upload_submits`/ring counter fields are asserted, and `ffn_submits` is asserted
+  `< wave_submits` on multi-wave layers.
 - Production device lifecycle smoke (fresh `create_gpu_device` + real buffer-copy submit + poll
   result check + mapped readback verification + drop).
 - Explicit errors: f16 odd expert width, q8_0 non-×32 width, cache budget < 1 slot, MoE + paged KV
@@ -625,15 +688,17 @@ saves 265216 B = 67.4%). Q8_0 raw (29952 B at e=ffe=96) is 3.7% smaller than pac
 (31104 B) and removes host dequantization/repacking.
 
 Synthetic-only: no real MoE model files were available, so no real-model throughput/tok-s numbers
-are claimed. The tree has 85 new MoE tests relative to the pre-MoE master (54 Phase 1 tests already
-in `40ccd0c` + 23 from the Phase 2A/polish branch + 8 from Phase 2B-1: 2 `moe_perf`, 2 `synth_moe`,
-2 `moe_upload` pure tests, 2 GPU upload-ring tests), and the merged `b8ab804` CPU MoE
-optimizations add 12 runnable CPU MoE tests (+1 ignored manual bench-fixture writer). Workspace:
-**440 unit/integration tests pass + 2 `loki-io` doctests = 442 passing test cases, 1 ignored
-helper** (engine 244 passed of 245, CLI 12, GGUF 70, tokenizer 7, registry 4, serve 54, loki-io
-49); all pass with `cargo test --workspace` and with `LOKI_GPU_ADAPTER=__no_such_adapter__` (GPU
-tests skip cleanly with skip messages; GPU-gated MoE tests: 24 `gpu_moe`/audit + 5 engine
-integration = 29; no-adapter skip lines include the 2 new upload-ring GPU tests).
+are claimed. The tree has 92 new MoE tests relative to the pre-MoE master (54 Phase 1 tests already
+in `40ccd0c` + 23 from the Phase 2A/polish branch + 15 from Phase 2B-1: the 9 GPU upload-ring
+tests inside the 31 RTX tests [2 original + 7 audit follow-ups] plus 6 additional tests [2
+`moe_perf`, 2 `synth_moe`, 2 `moe_upload` pure]), and the
+merged `b8ab804` CPU MoE optimizations add 12 runnable CPU MoE tests (+1 ignored manual
+bench-fixture writer). Workspace: **447 unit/integration tests pass + 2 `loki-io` doctests = 449
+passing test cases, 1 ignored helper** (engine 251 passed of 252, CLI 12, GGUF 70, tokenizer 7,
+registry 4, serve 54, loki-io 49); all pass with `cargo test --workspace` and with
+`LOKI_GPU_ADAPTER=__no_such_adapter__` (zero skips on the RTX 4080; under no adapter 67 skip
+lines are emitted and all tests pass; GPU-gated MoE tests: 31 `gpu_moe`/audit + 5 engine
+integration = 36, including all 9 upload-ring GPU tests).
 Dense/paged regression checks on the merged release binary: Qwen2.5-0.5B GPU f16 32-token raw
 output byte-identical to the master baseline (` Paris. It is the largest city in Europe and the
 second largest in the world. It is also the capital of the department of Paris. It is located
@@ -655,26 +720,37 @@ for forward compatibility) is stored lock-free in `MoePerfAccum` on `GpuMoe` and
 `/props.moe_perf`:
 
 - Event counts (always on, relaxed atomics): `router_syncs` (one per MoE layer router readback),
-  `ffn_submits` (`run_moe_ffn` calls with routed work), `wave_submits` (wave queue submissions;
-  `>= ffn_submits`), `upload_ring_misses` (misses staged through the mapped ring),
+  `ffn_submits` (once per `run_moe_ffn` call with routed work, incremented after the wave loop
+  when at least one wave submitted), `wave_submits` (compute command-buffer submissions;
+  `>= ffn_submits`), `upload_submits` (separate copy-only queue submissions for ring-staged
+  uploads), `upload_ring_misses` (misses staged through the mapped ring),
   `upload_ring_fallbacks` (misses using `pack_scratch` + `queue.write_buffer`),
-  `upload_ring_stalls` (ring acquisitions that waited for an in-flight copy), and reserved 2B-2
-  counters `fast_layers`/`fast_calls`/`fast_submits` (always 0 on the host-routed path).
+  `upload_ring_inflight_reuses` (every ring acquisition that reused an InFlight slot, regardless
+  of whether its copy had already completed), `upload_ring_stalls` (those acquisitions whose
+  timed `Maintain::wait_for(copy_submission)` blocked for at least the 50 µs threshold), and
+  reserved 2B-2 counters `fast_layers`/`fast_calls`/`fast_submits` (always 0 on the host-routed
+  path). A queue already empty at a reuse skips the wait (0 ns), so a short/no wait is never
+  reported as a stall; `upload_ring_stalls <= upload_ring_inflight_reuses`.
 - Host stage nanoseconds, populated **only** when `LOKI_MOE_PROFILE` is set at process start
-  (non-empty and not `0`/`false`/`off`; read once via `OnceLock`):
+  (non-empty and not `0`/`false`/`off`; read once via `OnceLock`; unit tests use a cfg(test)-only
+  override):
   `host_router_sync_ns` (map/poll/readback wait), `host_plan_ns` (`plan_layer_routes`),
-  `host_pack_copy_ns` (pack/copy into scratch or ring, including ring remap waits),
-  `host_upload_submit_ns` (ring copy encoding or fallback `write_buffer` calls), and
-  `host_ffn_encode_submit_ns` (params arena build/write, compute pass encoding and wave submit).
-  Without `LOKI_MOE_PROFILE` these fields stay 0 and only counts/scalar work are recorded.
-- `router_syncs`, `ffn_submits`, `wave_submits`, `host_router_sync_ns`, `host_plan_ns`,
-  `host_pack_copy_ns`, `host_upload_submit_ns` and `host_ffn_encode_submit_ns` are instrumented in
-  `forward_moe_core` / `moe_batch_layers` / `run_moe_ffn`. Host timers are CPU-side measurements;
-  because FFN waves are submitted asynchronously and the next layer's router readback blocks, GPU
-  FFN compute latency is largely reflected inside `host_router_sync_ns` (and `ffn_submit` host
-  time covers encoding/submission only). `/props` omits `moe_perf` for dense/CPU engines and emits
-  it next to `moe_cache` for GPU MoE; serve tests assert presence/absence and zeroed-at-load
-  fields.
+  `host_pack_copy_ns` (pack/copy into scratch or mapped ring, including ring remap waits),
+  `host_upload_submit_ns` (ring copy encoding + copy-only submit, or fallback `write_buffer`
+  calls), and `host_ffn_encode_submit_ns` (params arena build/write, compute pass encoding and
+  compute wave submit). Without `LOKI_MOE_PROFILE` these fields stay 0 and only counts/scalar
+  work are recorded. `upload_ring_stall_ns` always accumulates actual `wait_for` nanoseconds
+  (even sub-threshold waits) independently of profiling.
+- `router_syncs`, `ffn_submits`, `wave_submits`, `upload_submits`, upload-ring
+  misses/fallbacks/stalls/inflight-reuses/stall-nanoseconds, `host_router_sync_ns`,
+  `host_plan_ns`, `host_pack_copy_ns`, `host_upload_submit_ns` and
+  `host_ffn_encode_submit_ns` are instrumented in `forward_moe_core` / `moe_batch_layers` /
+  `run_moe_ffn` / `MoeUploadRing`. Host timers are CPU-side measurements; because FFN waves are
+  submitted asynchronously and the next layer's router readback blocks, GPU FFN compute latency is
+  largely reflected inside `host_router_sync_ns` (and `host_ffn_encode_submit_ns` covers
+  params/encoding/submission only; ring copy encoding+submit is in `host_upload_submit_ns`).
+  `/props` omits `moe_perf` for dense/CPU engines and emits it next to `moe_cache` for GPU MoE;
+  serve tests assert presence/absence, zeroed-at-load fields, and the new upload-ring/perf keys.
 
 ### Synthetic fixtures and benchmark (`src/synth_moe.rs`, `examples/moe_cache_bench.rs`)
 
@@ -693,14 +769,24 @@ per-tensor buffer, capping f32 working memory; output is written atomically.
 | `large` (optional) | 16 x 64 (top-8) | 1024 / 512 | 1,019,904 | 1024 | ~996 MiB (not benchmarked here) |
 
 `moe_cache_bench` flags: `--preset tiny|mid|large`, `--mode decode|prefill|multi-slot`, `--slots
-N[,N]`, `--format raw|f16`, `--cache-frac PCT[,PCT]` (percent of key space, mapped to an integer
-MiB cache budget and reported with requested/effective slots), `--runs N`, `--prompt-len N`,
+N[,N]`, `--format raw|f16`, `--cache-frac PCT[,PCT]` (percent of key space mapped to an integer
+MiB **pool** cache budget; `cache_mib`/`pool_cache_mib` is pool-only and the plan's upload ring is
+reported separately with `upload_ring_slots`/`upload_ring_bytes`, `effective_pool_slots`,
+`requested_pool_slots` and `total_cache_mib = pool + ring`), `--runs N`, `--prompt-len N`,
 `--decode-tokens N`, `--context N`, `--fixture-dir DIR` (default `%TEMP%\loki-moe-bench`),
 `--json`, and `--fast-path auto|off` (accepted; 2B-1 always runs the legacy host-routed path).
+Fixture cache filenames include a schema version and a fingerprint of all geometry/quant/dense/
+head/seed fields (`synth-moe-v2-...-<fnv64>.gguf`), so a stale cached fixture cannot be reused
+for a changed spec; generating the `large` preset prints an explicit ~1 GiB RAM/disk warning.
 Fixtures are reused from the cache directory; generation prints a `[synthetic]` line to stderr.
-Each config runs one warmup request before measured runs; `--json` emits synthetic-labeled config
-metadata, per-run cache/perf deltas, and summary medians including host-stage ms and ring
-counters. Example:
+Each config runs one warmup request before measured runs. `--json` emits synthetic-labeled config
+metadata, per-run cache/perf deltas (including `upload_submits`,
+`upload_ring_inflight_reuses`, `upload_ring_stall_ns`, `e2e_tok_per_s`), and summary medians
+including host-stage ms. Multi-slot metrics are split: `decode_tok_per_s`/`decode_ms_per_tok` use
+`completion / sum(per-slot decode_ms)` (pure decode, excluding prefill), while
+`e2e_tok_per_s = completion / wall_ms` includes prompt/scheduling; top-level `prompt_tokens` /
+`decode_tokens` are totals across slots with `prompt_tokens_per_slot`/`decode_tokens_per_slot`
+alongside. Example:
 
 ```text
 LOKI_MOE_PROFILE=1 cargo run --release -p loki-engine --features fixtures --example moe_cache_bench -- \
@@ -734,127 +820,191 @@ sync and dense attention.
 
 ### Mapped upload ring (`crates/loki-engine/src/moe_upload.rs`)
 
-`MoeUploadRing` keeps `min(cache_total_slots, 8)` persistent buffers (`MAP_WRITE | COPY_SRC`,
-created mapped) of one expert slot each with states `Mapped -> Idle -> InFlight(SubmissionIndex)`.
-In `run_moe_ffn`, when a wave's misses fit in the ring (each wave has at most `wave_cap` groups and
-the ring depth is `min(total_slots, 8)`):
+`MoeUploadRing` owns `plan.upload_ring_slots = min(pool slots, 8)` persistent buffers
+(`MAP_WRITE | COPY_SRC`, created mapped) of one expert slot each, with states `Mapped -> Idle ->
+InFlight(SubmissionIndex)`. Ring depth is budgeted separately from the pool (see the VRAM budget
+contract above); invalid arguments (`slots == 0`, non-positive/non-4-byte-multiple slot size, or
+slot larger than `max_buffer_size`) are rejected by pure `validate_ring_args`, and
+`GpuMoe::new` leaves the ring `None` (fallback path) if creation fails.
 
-1. For each miss, acquire the next ring slot (mapping/remapping it; if it was `InFlight`, wait with
-   `Maintain::wait_for(submission)` and count `upload_ring_stalls`), pack/copy the expert directly
+In `run_moe_ffn`, a wave whose misses fit in the ring (`misses.len() <= ring.slots()`) is
+staged as:
+
+1. For each miss, acquire the next ring slot (initial-mapped or remapped; if `InFlight(copy_sub)`,
+   increment `upload_ring_inflight_reuses`, skip waiting when `device.poll(Poll).is_queue_empty()`,
+   otherwise time `device.poll(Maintain::wait_for(copy_sub))` into `upload_ring_stall_ns` and
+   increment `upload_ring_stalls` only if that wait was >= 50 µs), pack/copy the expert directly
    into the mapped slice (`pack_expert`/`copy_expert_raw` validation and poison behavior
-   unchanged; injected copy-failure hook fires on raw misses after cache acquire before ring
+   unchanged; the test-only copy-failure hook fires on raw misses after cache acquire before ring
    acquire), and unmap (`finish`).
-2. Encode `copy_buffer_to_buffer(ring[slot] -> shard, local*slot_bytes, slot_bytes)` at the top of
-   the wave command encoder before any compute dispatch passes.
-3. Submit the wave, then `mark_submitted(slot, submission)`, call `note_upload(slot_bytes)` per
-   miss and increment `upload_ring_misses`.
+2. Encode `copy_buffer_to_buffer(ring[slot] -> shard, local*slot_bytes, slot_bytes)` for all
+   staged slots in a dedicated copy-only command encoder and submit it **before** the wave's
+   compute encoder; this increments `upload_submits` and records `host_upload_submit_ns`. Then
+   `mark_submitted(slot, copy_submission)` on each staged slot so later reuse waits only for the
+   copy submission, not the compute submission; `note_upload(slot_bytes)` per miss and
+   `upload_ring_misses` are recorded once that copy submission is committed.
+3. Build/write the params arena, encode gate_up/down (+ combine on the last wave) and submit the
+   compute encoder (`wave_submits`); queue FIFO order guarantees the copy executes before compute
+   reads the slot. `ffn_submits` increments once per `run_moe_ffn` call after the wave loop.
 
-Errors abort/unmap any mapped slots, poison the cache as before, and leave zero in-flight ring
-slots/zero uploads on the injected failure. Fallback to the existing `pack_scratch` +
-`queue.write_buffer` path (same shard bytes, per-miss `upload_ring_fallbacks`) happens when
-`LOKI_MOE_UPLOAD_RING=0/false/off`, when ring creation fails (invalid/oversized slot), or when a
-wave has more misses than ring slots (e.g. large prefill waves: a 16-expert layer wave with ring
-depth 8 uses fallback). Invariants verified on success: `uploads == misses`,
-`uploaded_bytes == misses * slot_bytes`, `upload_ring_misses + upload_ring_fallbacks == misses`
-(on pure ring/fallback runs each one equals misses), and ring vs fallback logits are bit-exact
-(`moe_raw_upload_ring_multimiss_wrap_and_fallback_parity`, tiny 2-slot cache forcing multi-miss
-waves and ring wraps, `upload_ring_stalls > 0`). `moe_upload_ring_lifecycle_wrap_abort_and_copy`
-covers initial-map/Idle/InFlight transitions, wrap waits/stalls, abort/unmap recovery, copy
-contents, and invalid constructor arguments; fallback parity uses a RAII test override
-(`TestUploadRingDisabled`) to disable the ring at context creation.
+Any error after `acquire_wave` (pack/copy failure, pre-compute error, or a worker panic) poisons
+the cache fail-stop, clears staged bookkeeping and unmaps mapped ring slots; mid-wave staging
+failures leave zero uploads/ring submissions and no mapped/in-flight slots. A post-copy-submit
+error keeps the committed uploads counted and the tracked copy `InFlight`, while the poisoned
+cache rejects further work. Mutex-poison recovery (`lock_moe_state`) marks the cache poisoned and
+unmaps mapped ring slots (`abort_all_mapped`) before failing closed. Fallback to `pack_scratch` +
+`queue.write_buffer` (`upload_ring_fallbacks` per miss) happens when
+`LOKI_MOE_UPLOAD_RING=0/false/off`, ring creation fails (invalid/oversized slot), or a wave has
+more misses than ring slots (e.g. 16-expert prefill waves with ring depth 8). Invariants verified
+on success: `uploads == misses`, `uploaded_bytes == misses * slot_bytes`,
+`upload_ring_misses + upload_ring_fallbacks == misses` (pure ring/fallback runs each one equals
+misses), and ring vs fallback logits are bit-exact.
 
-### Synthetic before/after measurements (RTX 4080 Vulkan)
+GPU ring tests: `moe_upload_ring_lifecycle_wrap_abort_and_copy` (initial-map/Idle/InFlight
+transitions, wrap reuse/stall accounting, abort/unmap recovery, copy contents, invalid
+constructor arguments), `moe_raw_upload_ring_multimiss_wrap_and_fallback_parity` (tiny 2-slot
+cache forcing multi-miss waves and ring wraps, bit-exact vs disabled ring),
+`moe_raw_upload_ring_mixed_ring_and_fallback_waves` (4-slot cache + forced 2-slot ring: prefill
+multi-miss waves fall back while single-token decode waves use the ring; bit-exact and
+`ring_misses + fallbacks == misses`), `moe_gpu_upload_ring_error_paths_poison_cleanly`
+(after-acquire, mid-wave second-miss staging failure with the first slot already finalized, and
+post-copy-submit/pre-compute failure: poison, ring clean, upload/ring accounting),
+`moe_gpu_ring_panic_poisons_cache_and_unmaps_slots` (mutex poison after acquire and while a ring
+slot is mapped in copy), `moe_gpu_upload_ring_concurrent_runners_match_serial` (two threads
+sharing a 4-slot cache/ring bit-exact vs serial), `moe_gpu_packed_upload_ring_vs_fallback_parity`,
+`moe_gpu_upload_ring_env_zero_disables_ring_end_to_end` (actual `LOKI_MOE_UPLOAD_RING=0` env
+path with restore guard, bit-exact vs ring), and `moe_gpu_profile_env_off_zero_on_nonzero`
+(profile forced off -> host ns zero; on -> populated in a real forward).
 
-Saved bench binaries with identical instrumentation: **S0** = old raw kernels + fallback
-(`LOKI_MOE_UPLOAD_RING=0`), **S1** = new raw kernels + fallback (`LOKI_MOE_UPLOAD_RING=0`), **S2**
-= new raw kernels + mapped ring (default). `LOKI_MOE_PROFILE=1` on all runs; fixture `seed` and
-prompt bytes deterministic; one warmup request per config; medians over `--runs` measured runs.
-Decode rows use `--prompt-len 16 --decode-tokens 32` (runs=9 tiny, 5 mid) for fully resident and
+### Synthetic measurements (RTX 4080 Vulkan)
+
+Benchmark stages: **S0** = historical saved binary with the old raw kernels + fallback,
+**S1** = historical saved binary with the rewritten raw kernels + fallback, and **S2'** = the
+current audit-fixed binary with rewritten raw kernels + mapped ring (default). The pre-audit S2
+binary (ring copy encoded inside the compute submission and tracked by the compute
+`SubmissionIndex`) is superseded by S2' (copy-only ring submission tracked by the copy
+`SubmissionIndex`, corrected stall accounting, updated bench metrics); fresh S2'-fallback runs
+(`LOKI_MOE_UPLOAD_RING=0` on the same binary) isolate the ring effect. `LOKI_MOE_PROFILE=1` on
+all runs; fixture `seed` and prompt bytes deterministic; one warmup request per config; medians
+over `--runs` measured runs; fixtures are the v2 fingerprinted files. Decode rows use
+`--prompt-len 16 --decode-tokens 32` (runs=9 tiny, 5 mid) for fully resident and
 `--decode-tokens 16` (runs=9 tiny, 5 mid) for partial cache; f16 rows use `--format f16`.
 
-Fully resident decode (raw and f16; f16 path/code unchanged across S0-S2, so its spread shows the
-synthetic run-to-run noise floor):
+Fully resident decode (raw and f16; S0/S1 historical saved binaries, S2' fresh run; the f16
+path/code is unchanged across S0/S1/S2', so its spread shows the synthetic run-to-run noise
+floor):
 
-| Fixture | Format | S0 ms/tok | S1 ms/tok | S2 ms/tok | S2 tok/s |
+| Fixture | Format | S0 ms/tok | S1 ms/tok | S2' ms/tok | S2' tok/s |
 |---|---|---:|---:|---:|---:|
-| tiny | raw | 0.8316 | 0.8678 | 0.8133 | 1229.6 |
-| tiny | f16 | 0.8109 | 0.8479 | 0.8159 | 1225.6 |
-| mid | raw | 2.1761 | 2.0952 | 2.0996 | 476.3 |
-| mid | f16 | 2.1074 | 2.0915 | 2.1108 | 473.7 |
+| tiny | raw | 0.8316 | 0.8678 | 0.8551 | 1169.5 |
+| tiny | f16 | 0.8109 | 0.8479 | 0.8028 | 1245.6 |
+| mid | raw | 2.1761 | 2.0952 | 2.0247 | 493.9 |
+| mid | f16 | 2.1074 | 2.0915 | 2.0705 | 483.0 |
 
 Prefill, 64-token prompt, raw, 100% cache (`--mode prefill --prompt-len 64 --decode-tokens 1`;
 runs=9 tiny, 5 mid):
 
-| Fixture | S0 prompt ms (tok/s) | S1 prompt ms (tok/s) | S2 prompt ms (tok/s) |
+| Fixture | S0 prompt ms (tok/s) | S1 prompt ms (tok/s) | S2' prompt ms (tok/s) |
 |---|---|---|---|
-| tiny | 7.925 (8076) | 7.316 (8748) | 6.419 (9970) |
-| mid | 32.499 (1969) | 25.681 (2492) | 23.341 (2742) |
+| tiny | 7.925 (8076) | 7.316 (8748) | 6.608 (9686) |
+| mid | 32.499 (1969) | 25.681 (2492) | 24.207 (2644) |
 
 The raw kernel rewrite's cleanest signal is prefill where FFN compute is a larger share: S1 vs S0
-is ~1.08x on tiny and ~1.27x on mid (S2 has no misses at 100% hits, so its extra delta is run
-noise). Fully resident decode is within ~?5% run noise / small (~4% mid raw) kernel gain because
-host routing readback sync and dense attention dominate; f16 vs raw at 100% hits differs by only
-a few percent at these fixture sizes.
+is ~1.08x on tiny and ~1.27x on mid (S2' ring is inactive at 100% hits after warmup; its delta is
+run noise). Fully resident decode is within ±5% run noise / small (~4% mid raw) kernel gain because
+host routing readback sync and dense attention dominate; f16 vs raw at 100% hits differs by only a
+few percent at these fixture sizes.
 
 Partial-cache decode, raw (`--cache-frac 50,25 --prompt-len 16 --decode-tokens 16`; runs=9 tiny,
-5 mid; misses/token and uploaded KiB/token are identical across S0/S1/S2 by construction):
+5 mid; misses/token and uploaded KiB/token are identical across all variants by construction):
 
-| Fixture | Cache | Eff. slots | Misses/tok | KiB/tok | S0 ms/tok | S1 ms/tok | S2 ms/tok | S1 upload ms | S2 upload ms | S2 ring m/f/stalls per run |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| tiny | 50% | 32/64 | 1.562 | 389.1 | 0.8355 | 0.8044 | 0.8008 | 0.569 | 0.267 | 31 / 19 / 31 |
-| tiny | 25% | 16/64 | 2.844 | 708.1 | 0.9246 | 0.8591 | 0.8394 | 1.033 | 0.488 | 59 / 32 / 59 |
-| mid | 50% | 128/256 | 9.531 | 9493.1 | 3.6564 | 3.4785 | 3.2151 | 12.344 | 7.503 | 177 / 128 / 177 |
-| mid | 25% | 64/256 | 15.250 | 15189.0 | 4.5154 | 4.7619 | 4.0765 | 19.562 | 7.710 | 317 / 171 / 317 |
+| Fixture | Cache | Eff. slots | Misses/tok | KiB/tok | S0 ms/tok | S1 ms/tok | S2' ms/tok | S2' fallback ms/tok | S2' upload ms | fallback upload ms | S2' ring m/f/stalls/inflight per run |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| tiny | 50% | 32/64 | 1.562 | 389.1 | 0.8355 | 0.8044 | 0.8070 | 0.8099 | 0.632 | 0.577 | 31 / 19 / 0 / 31 |
+| tiny | 25% | 16/64 | 2.844 | 708.1 | 0.9246 | 0.8591 | 0.9129 | 0.9724 | 1.333 | 1.084 | 59 / 32 / 0 / 59 |
+| mid | 50% | 128/256 | 9.531 | 9493.1 | 3.6564 | 3.4785 | 2.8657 | 3.5254 | 7.558 | 11.178 | 177 / 128 / 0 / 177 |
+| mid | 25% | 64/256 | 15.250 | 15189.0 | 4.5154 | 4.7619 | 3.6686 | 4.7011 | 10.450 | 19.592 | 317 / 171 / 0 / 317 |
 
-`upload ms` is the median per-run `host_upload_submit_ns` (ring copy encoding vs fallback
-`write_buffer` calls). Ring misses + fallbacks per run exactly equals misses (e.g. mid 50%:
-177+128=305 = 9.531 misses/tok x 32 processed tokens; mid 25%: 317+171=488 = 15.250 x 32); the
-fallback share is from prefill waves with more than 8 groups (large prefill) while single-token
-decode waves always fit. S2 vs S1 partial-cache decode improves 7.6% (mid 50%), 14.4% (mid 25%),
-and 2.0-2.3% on tiny 25%; `host_upload_submit_ns` drops ~2.1-2.5x. `host_pack_copy_ns` rises (e.g.
-mid 25% 22.918 -> 26.641 ms/run) because ring acquisition waits for in-flight copies
-(`upload_ring_stalls`, 177 and 317 per run) are included in that stage timer; ring stalls equal
-ring misses in these evenly-wrapping runs.
+`upload ms` is the median per-run `host_upload_submit_ns` (copy-only ring submit encoding vs
+fallback `write_buffer` calls). Ring misses + fallbacks per run exactly equals misses (e.g. mid
+50%: 177+128=305 = 9.531 misses/tok x 32 processed tokens; mid 25%: 317+171=488 = 15.250 x 32).
+Against the same-binary fallback, S2' cuts mid partial-cache decode latency ~18.7% at 50% and
+~22.0% at 25% (~1.23x/1.28x throughput) and tiny 25% ~6.1% (tiny 50% is within noise); upload
+host stage drops ~1.5x/1.9x on mid. `host_pack_copy_ns` rises slightly on mid 25% (23.090 ms
+fallback -> 26.013 ms ring) because ring acquisition/mapping timing is included in that stage.
+The partial runs record 177/317 `upload_ring_inflight_reuses` but 0 `upload_ring_stalls` and 0 ns
+`upload_ring_stall_ns`: layer router readbacks already drained the queue before those ring
+acquisitions, so the corrected L1 metric does not report reuse as a stall (the pre-audit S2
+table's "stalls" equaled every InFlight reuse).
 
-Multi-slot aggregate decode, fully resident raw tok/s (`--mode multi-slot --prompt-len 16
---decode-tokens 16`; tiny runs=5, mid runs=3; ring inactive at 100% hits):
+Small-cache decode, mid raw (`--cache-frac 0.3,0.4,1 --prompt-len 16 --decode-tokens 16 --runs 5`;
+fractions map to 1/2/3 effective pool slots and ring depths 1/2/3; cache pool/total MiB =
+1/1.97, 2/3.95, 3/5.92):
 
-| Fixture | Slots | S0 tok/s | S1 tok/s | S2 tok/s |
-|---|---:|---:|---:|---:|
-| tiny | 1 | 997.3 | 990.8 | 1067.0 |
-| tiny | 2 | 1338.1 | 1324.6 | 1254.1 |
-| tiny | 4 | 1351.1 | 1427.4 | 1351.2 |
-| tiny | 6 | 1344.5 | 1437.4 | 1437.2 |
-| mid | 1 | 341.2 | 388.4 | 402.3 |
-| mid | 2 | 452.9 | 514.6 | 497.2 |
-| mid | 4 | 464.5 | 522.4 | 532.2 |
+| Eff. pool slots | Ring slots | Misses/tok | Ring ms/tok | Fallback ms/tok | Ring upload ms | Fallback upload ms | Ring pack ms | Fallback pack ms | Ring m/f/stalls/inflight per run | Stall ns/run |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| 1 | 1 | 20.562 | 5.6094 | 5.1624 | 17.857 | 25.100 | 54.224 | 31.297 | 658 / 0 / 16 / 658 | 18,042,400 |
+| 2 | 2 | 20.562 | 4.9306 | 5.1898 | 10.608 | 24.541 | 49.938 | 31.517 | 658 / 0 / 188 / 658 | 13,210,800 |
+| 3 | 3 | 20.562 | 4.8780 | 5.1399 | 8.945 | 26.984 | 52.731 | 30.404 | 658 / 0 / 166 / 658 | 16,390,900 |
 
-Mid multi-slot gains ~11-14% from the kernel rewrite (S1 vs S0); tiny is within run noise; S2 vs
-S1 at 100% hits is noise (ring unused). Aggregate throughput plateaus (~1.35k tok/s tiny, ~0.52k
-tok/s mid) because multi-slot MoE still uses legacy per-slot runners serialized on the shared
-cache mutex with host routing sync per layer; MD batching for MoE is deferred.
+Every wave misses in the 1-3-slot caches (658 misses/run, 20.562 misses/tok = 20,480.2 KiB/tok).
+With ring depth 2-3 the ring beats fallback by ~5% latency (upload stage 2.3-3.0x lower); at depth
+1 the ring wraps on every wave and is ~8.7% slower than fallback despite a lower upload stage,
+because each wrap waits for its prior copy before the next wave can stage. These runs are where
+real stalls appear: 16/188/166 acquisitions blocked >= 50 µs (13-18 ms total `wait_for` per run
+out of 658 InFlight reuses), demonstrating both the copy-only submission tracking (waiting on the
+copy, not compute) and the thresholded L1 stall counters. Tiny 4-slot small cache
+(`--cache-frac 1`, ring 4 slots, 5.062 misses/tok) is within noise: ring 1.0068 ms/tok vs fallback
+0.9487 ms/tok, ring 162/0/0/162 (0.131 ms stall total).
 
-Stage split from `moe_perf_stats` (S2 medians per run, ms; wall covers the full measured request):
+Multi-slot decode, fully resident raw (`--mode multi-slot --prompt-len 16 --decode-tokens 16`;
+tiny runs=5, mid runs=3; ring inactive at 100% hits). S0/S1 historical and S2' e2e columns are
+`completion / wall_ms` (aggregate, includes prompt/scheduling); S2' pure-decode columns are
+`completion / sum(per-slot decode_ms)` (excludes prefill; overlapping slot decode times are summed,
+so ms/tok is a per-slot decode-latency rate, not aggregate wall throughput):
+
+| Fixture | Slots | S0 e2e tok/s | S1 e2e tok/s | S2' e2e tok/s | S2' pure decode ms/tok | S2' pure decode tok/s |
+|---|---:|---:|---:|---:|---:|---:|
+| tiny | 1 | 997.3 | 990.8 | 1011.2 | 0.8084 | 1237.0 |
+| tiny | 2 | 1338.1 | 1324.6 | 1330.9 | 1.2352 | 809.6 |
+| tiny | 4 | 1351.1 | 1427.4 | 1310.8 | 2.5000 | 400.0 |
+| tiny | 6 | 1344.5 | 1437.4 | 1433.1 | 3.4498 | 289.9 |
+| mid | 1 | 341.2 | 388.4 | 377.0 | 2.1220 | 471.3 |
+| mid | 2 | 452.9 | 514.6 | 513.4 | 3.0444 | 328.5 |
+| mid | 4 | 464.5 | 522.4 | 522.1 | 5.9903 | 166.9 |
+
+Mid multi-slot e2e gains ~11-14% from the kernel rewrite (S1 vs S0); S2' vs S1 at 100% hits is
+noise (ring unused). Aggregate e2e throughput plateaus (~1.0-1.4k tok/s tiny, ~0.38-0.52k tok/s
+mid) because multi-slot MoE still uses legacy per-slot runners serialized on the shared cache
+mutex with host routing sync per layer; MD batching for MoE is deferred. Pure-decode rates fall
+with slot count because each slot's `decode_ms` measures the same overlapped wall interval under
+contention; both metrics are reported separately (L6) rather than conflating them.
+
+Stage split from `moe_perf_stats` (S2' medians per run, ms; wall covers the full measured request):
 
 | Config | Wall ms | router_sync | plan | pack_copy | upload_submit | ffn_encode_submit | ring m/f/stalls |
 |---|---:|---:|---:|---:|---:|---:|---|
-| tiny raw decode 100% | 28.41 | 9.951 | 0.177 | 0 | 0 | 6.454 | 0 / 0 / 0 |
-| mid raw decode 100% | 76.06 | 31.497 | 0.524 | 0 | 0 | 20.154 | 0 / 0 / 0 |
-| mid raw decode 50% | 78.79 | 27.863 | 0.326 | 16.674 | 7.503 | 12.690 | 177 / 128 / 177 |
-| mid raw decode 25% | 95.72 | 34.010 | 0.329 | 26.641 | 7.710 | 13.129 | 317 / 171 / 317 |
+| tiny raw decode 100% | 30.00 | 10.887 | 0.178 | 0 | 0 | 6.697 | 0 / 0 / 0 |
+| mid raw decode 100% | 72.76 | 29.991 | 0.532 | 0 | 0 | 20.814 | 0 / 0 / 0 |
+| mid raw decode 50% | 71.14 | 21.951 | 0.327 | 15.883 | 7.558 | 11.288 | 177 / 128 / 0 |
+| mid raw decode 25% | 90.95 | 26.693 | 0.341 | 26.013 | 10.450 | 13.120 | 317 / 171 / 0 |
+| mid raw decode 1-slot | 119.77 | 11.771 | 0.347 | 54.224 | 17.857 | 21.860 | 658 / 0 / 16 |
+| mid raw decode 2-slot | 103.44 | 14.220 | 0.346 | 49.938 | 10.608 | 15.437 | 658 / 0 / 188 |
 
 Fully resident decode is dominated by router/attn sync + FFN compute wait in `router_sync` and
 host encoder submit time; at 50%/25% cache, per-run misses upload ~10/15 MiB/token-equivalent
-(9.5/15.3 MiB x 32 tokens) and ring stalls + pack/copy become the largest host stage. These are
-synthetic small/mid fixtures; no real 35B-class throughput is claimed.
+(9.5/15.3 MiB x 32 tokens) and pack/copy + upload stages dominate host-side work; at 1-2 pool
+slots every wave misses and pack/copy plus real ring waits dominate. These are synthetic
+small/mid fixtures; no real 35B-class throughput is claimed.
 
-Dense/paged regression checks on the Phase 2B-1 release `loki.exe`: Qwen2.5-0.5B GPU f16
-32-token raw output byte-identical to the `53f4833` baseline (` Paris. It is the largest city in
-Europe and the second largest in the world. It is also the capital of the department of Paris. It
-is located in`); paged smoke (`--ctx-size 512 --kv-page-dir ... --kv-pool-mib 16`) identical to
-dense; dense 64-token GPU bench ctx 512 (5 runs, two trials) baseline medians 238.72 / 233.70
-tok/s vs Phase 2B-1 234.65 / 233.25 tok/s (overlapping warm runs, within noise; dense/paged code
-paths untouched).
+Dense/paged regression checks on the audit-fixed Phase 2B-1 release `loki.exe` (RTX 4080):
+Qwen2.5-0.5B GPU f16 32-token raw stdout bytes are identical to the saved pre-2B master baseline
+(` Paris. It is the largest city in Europe and the second largest in the world. It is also the
+capital of the department of Paris. It is located in`); paged smoke (16 tokens, `--ctx-size 512
+--kv-page-dir <tmp> --kv-pool-mib 16`) is identical to dense; dense 64-token GPU bench ctx 512
+(5 runs, two trials) medians 232.76 / 236.48 tok/s vs historical baseline 238.72 / 233.70 tok/s
+(both include a cold first-run outlier; warm runs 232.6-239.7 tok/s overlap the baseline, within
+noise — dense/paged code paths are untouched).
 
 ### Test device sharing & production device lifecycle
 
@@ -873,7 +1023,10 @@ devices, not an engine production behavior. Therefore, under `#[cfg(test)]` only
   `LOKI_GPU_ADAPTER=__no_such_adapter__`.
 - `GPU_DEVICE_INIT_LOCK` serializes device creation across threads (also in production).
 - `moe_gpu_wave_cap_from_uniform` / wave-cap override and shard-cap override are test-only;
-  overrides are wrapped in RAII guards that reset the atomics to 0 on drop/unwind.
+  overrides are wrapped in RAII guards that reset the atomics to 0 on drop/unwind. Upload-ring
+  test overrides (`TEST_UPLOAD_RING_DISABLED`, `TEST_UPLOAD_RING_SLOTS_OVERRIDE`) and the
+  cfg(test)-only profile override follow the same reset discipline; the actual
+  `LOKI_MOE_UPLOAD_RING=0` environment path is also tested with an env restore guard.
 
 Production builds (`cfg(not(test))`) create one fresh device per `GpuShared` via
 `create_gpu_device()` (one per engine); the `loki-engine` unit-test binary tests a fresh
@@ -897,13 +1050,28 @@ covered only by the serve tests' sequential engine loads (which are well under t
   alignment > 4096 bytes are rejected with a clear error in `GpuShared::new` for all GPU runners
   (planner bound 4096), with `GpuMoe::new` repeating the check.
 - MoE Auto planning is cache-aware via `plan_moe_gpu_layers`/`plan_moe_from_components`;
-  `GpuPlan` carries `moe_cache_bytes` and the total/breakdown include the cache reserve. Fixed
-  layer plans are also validated against `--vram-budget-mib` (including explicit cache reserves).
-  Budget 0/overflow is rejected up front in `load_backends` (including `--device cpu`,
-  `--gpu-layers 0`, and `--moe-expert-cache-mib 0` early returns). Fixed-plan budget errors
-  propagate even under `--device auto` (no silent CPU fallback); Auto fallback remains for Auto
-  layer plans with 0 feasible layers, non-budget GPU init failures, and cache 0 without
-  `--device gpu`.
+  `GpuPlan` carries `moe_cache_bytes` (pool-only) plus `moe_upload_ring_slots/bytes`, and the
+  total/breakdown include the cache reserve **and** separately budgeted ring reserve. Fixed
+  layer plans are also validated against `--vram-budget-mib` (including explicit cache reserves
+  and the ring). Budget 0/overflow is rejected up front in `load_backends` (including
+  `--device cpu`, `--gpu-layers 0`, and `--moe-expert-cache-mib 0` early returns). Fixed-plan
+  budget errors propagate even under `--device auto` (no silent CPU fallback); Auto fallback
+  remains for Auto layer plans with 0 feasible layers, non-budget GPU init failures, and cache 0
+  without `--device gpu`.
+- **Phase 2B-1 audit follow-ups:** expert-cache reserve is pool-only; ring (`min(pool_slots, 8)`
+  slots = extra bytes) is budgeted separately in planner (`B = floor(remaining/slot_bytes)`,
+  `W = B - 8` if `B >= 16` else `floor(B/2)`, next-total display minimum 2 slots), breakdown
+  `, moe upload ring R slots (X)`, startup labels, `MoeCachePlan.reserved_bytes()` and
+  `MoeCacheStats` fields. Ring copies use a dedicated copy-only command encoder/submission queued
+  before the compute encoder and `mark_submitted` tracks the copy `SubmissionIndex`; perf adds
+  `upload_submits`, `upload_ring_inflight_reuses`, `upload_ring_stall_ns` and thresholds
+  `upload_ring_stalls` at 50 µs (skipping waits on empty queues); `ffn_submits` counts once per
+  `run_moe_ffn` after the wave loop. Post-acquire errors/panics poison fail-stop, unmap mapped
+  slots, and preserve committed upload accounting on post-copy errors; `lock_moe_state` recovers
+  panicked mutexes by marking poisoned + `abort_all_mapped`. `validate_ring_args` is pure/tested.
+  Bench reports pool-only MiB + ring accounting, multi-slot pure decode
+  `completion/sum(slot decode_ms)` separately from wall/e2e, fixture v2 fingerprint filenames and
+  a large-preset RAM warning. Fresh small-cache (1-3 slots) and updated bench tables are above.
 - `pack_expert` takes `ExpertTensors` resolved by `expert_tensors(gguf, layer)`; `BatchRunner`
   stores `router_ops: Vec<BatchOp>` + `post_ops: Vec<Vec<BatchOp>>` + `layout`.
 - Phase 2A raw storage: `ExpertStorageMode::{Packed,Raw}` + `RawExpertKind{gate_ty,down_ty}` +

@@ -999,6 +999,8 @@ mod tests {
                 assert_eq!(mc["storage"], "packed");
                 assert_eq!(mc["expert_format"], "f16");
                 assert_eq!(mc["slot_bytes"], stats.slot_bytes.unwrap());
+                assert_eq!(mc["upload_ring_slots"], stats.upload_ring_slots.unwrap());
+                assert_eq!(mc["upload_ring_bytes"], stats.upload_ring_bytes.unwrap());
                 assert!(mc.get("gate_type").is_none());
                 assert!(mc.get("down_type").is_none());
                 assert_eq!(mc["uploads"], 0);
@@ -1013,6 +1015,9 @@ mod tests {
                 assert_eq!(mp["upload_ring_misses"], 0);
                 assert_eq!(mp["upload_ring_fallbacks"], 0);
                 assert_eq!(mp["upload_ring_stalls"], 0);
+                assert_eq!(mp["upload_ring_inflight_reuses"], 0);
+                assert_eq!(mp["upload_ring_stall_ns"], 0);
+                assert_eq!(mp["upload_submits"], 0);
                 assert_eq!(mp["fast_calls"], 0);
                 assert!(v.get("kv_paging").is_none());
                 assert_eq!(v["total_slots"], 1);
@@ -1108,6 +1113,8 @@ mod tests {
         assert_eq!(mc["down_type"], "Q8_0");
         assert_eq!(mc["slot_bytes"], slot_bytes);
         assert_eq!(mc["slots"], 16);
+        assert_eq!(mc["upload_ring_slots"], stats.upload_ring_slots.unwrap());
+        assert_eq!(mc["upload_ring_bytes"], stats.upload_ring_bytes.unwrap());
         assert!(mc["poisoned"].is_null());
         let mp = v
             .get("moe_perf")
@@ -1117,6 +1124,9 @@ mod tests {
         assert_eq!(mp["upload_ring_misses"], 0);
         assert_eq!(mp["upload_ring_fallbacks"], 0);
         assert_eq!(mp["upload_ring_stalls"], 0);
+        assert_eq!(mp["upload_ring_inflight_reuses"], 0);
+        assert_eq!(mp["upload_ring_stall_ns"], 0);
+        assert_eq!(mp["upload_submits"], 0);
         drop(app);
         drop(state);
         let _ = std::fs::remove_dir_all(&root);

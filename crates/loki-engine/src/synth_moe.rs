@@ -242,14 +242,59 @@ impl SyntheticMoeSpec {
         Ok(self.raw_slot_bytes()? * self.keys() as u64)
     }
 
-    /// Deterministic cache filename for this preset/spec.
+    /// Stable fingerprint of every field that affects fixture bytes/layout
+    /// (schema version, geometry, quant/dense types, head layout, seed).
+    fn spec_fingerprint(&self) -> u64 {
+        let desc = format!(
+            "v{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}",
+            SYNTHETIC_MOE_FIXTURE_VERSION,
+            self.arch,
+            self.name,
+            self.n_layer,
+            self.n_expert,
+            self.n_expert_used,
+            self.n_embd,
+            self.n_ff_expert,
+            self.n_head,
+            self.n_head_kv,
+            self.key_len,
+            self.value_len,
+            self.rope_dim,
+            self.n_vocab,
+            self.context_length,
+            self.gate_ty,
+            self.up_ty,
+            self.down_ty,
+            self.dense_ty,
+            self.seed
+        );
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for b in desc.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    /// Deterministic cache filename for this preset/spec, including a schema
+    /// version and fingerprint of all geometry/quant/dense/head fields so a
+    /// stale cached fixture can never be silently reused for a changed spec.
     pub fn fixture_filename(&self) -> String {
         format!(
-            "synth-moe-{}-{}L-{}E-{}-{}-seed{:016x}.gguf",
-            self.name, self.n_layer, self.n_expert, self.n_embd, self.n_ff_expert, self.seed
+            "synth-moe-v{}-{}-{}L-{}E-{}-{}-{:016x}.gguf",
+            SYNTHETIC_MOE_FIXTURE_VERSION,
+            self.name,
+            self.n_layer,
+            self.n_expert,
+            self.n_embd,
+            self.n_ff_expert,
+            self.spec_fingerprint()
         )
     }
 }
+
+/// Fixture schema/quantization version folded into cache filenames.
+const SYNTHETIC_MOE_FIXTURE_VERSION: u32 = 2;
 
 fn encode_tensor(
     b: &mut GgufBuilder,
@@ -532,6 +577,24 @@ mod tests {
             assert_eq!(SyntheticMoeSpec::from_preset(&spec.name).unwrap(), spec);
         }
         assert!(SyntheticMoeSpec::from_preset("bogus").is_err());
+        // Fixture cache filenames include a spec fingerprint: changing any
+        // quant/dense/head/geometry field invalidates the cached filename.
+        let base = SyntheticMoeSpec::tiny();
+        let base_name = base.fixture_filename();
+        assert!(
+            base_name.starts_with("synth-moe-v2-tiny-4L-16E-256-512-"),
+            "{base_name}"
+        );
+        let mut changed = base.clone();
+        changed.down_ty = GgmlType::Q4_K;
+        assert_ne!(base.fixture_filename(), changed.fixture_filename());
+        let mut changed_dense = base.clone();
+        changed_dense.dense_ty = GgmlType::F32;
+        assert_ne!(base.fixture_filename(), changed_dense.fixture_filename());
+        let mut changed_head = base.clone();
+        changed_head.n_head = 8;
+        changed_head.n_head_kv = 8;
+        assert_ne!(base.fixture_filename(), changed_head.fixture_filename());
     }
 
     #[test]

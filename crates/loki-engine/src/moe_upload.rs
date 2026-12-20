@@ -2,28 +2,29 @@
 //!
 //! Each ring slot is a host-writable buffer (`MAP_WRITE | COPY_SRC`, created
 //! mapped) holding one expert slot. On a cache miss the host packs/copies the
-//! expert directly into a mapped ring slot, unmaps it, encodes a
-//! `copy_buffer_to_buffer` at the top of the wave's command encoder, and marks
-//! the slot in-flight with the submitted [`wgpu::SubmissionIndex`]. On ring
-//! wrap, [`MoeUploadRing::acquire`] remaps the slot only after waiting for the
-//! previous copy submission (`Maintain::WaitForSubmissionIndex`), counting a
-//! stall. This removes the extra `pack_scratch` -> `queue.write_buffer` host
-//! copy while preserving queue ordering with compute and eviction safety.
+//! expert directly into a mapped ring slot, unmaps it, and the wave encodes a
+//! copy-only command buffer (`copy_buffer_to_buffer` ring slot -> shard) that
+//! is submitted **before** the wave's compute encoder. The ring tracks that
+//! copy submission's [`wgpu::SubmissionIndex`] (not the later compute
+//! submission), so a wrapped slot only waits for the prior upload copy while
+//! compute can still be executing. Queue FIFO order preserves copy-before-
+//! compute visibility.
 //!
-//! Mechanics mirror `page_cache::StagingRing`; the ring is sized separately
-//! (default 8 slots, capped at the cache's total slot count) and carries its
-//! own state machine/abort path.
+//! On ring wrap, [`MoeUploadRing::acquire`] remaps an in-flight slot after
+//! polling/ waiting for its tracked copy submission; `inflight_reuses` counts
+//! every reuse of an InFlight slot, `stall_ns` records time spent inside
+//! `Maintain::wait_for`, and `stalls` counts only waits at/above
+//! [`MOE_RING_STALL_THRESHOLD_NS`] (so already-complete submissions are not
+//! misreported as stalls). Mechanics mirror `page_cache::StagingRing`; the ring
+//! is sized separately and carries its own state machine/abort path.
 
 use std::sync::mpsc;
+use std::time::Instant;
 
-/// Default number of upload-ring slots (capped by the expert cache slot count).
-pub(crate) const DEFAULT_UPLOAD_RING_SLOTS: usize = 8;
-
-/// Ring depth for a cache with `total_slots` resident expert slots: the
-/// smaller of 8 and the cache slot count (at least 1).
-pub(crate) fn upload_ring_slot_count(total_slots: u32) -> usize {
-    (total_slots as usize).min(DEFAULT_UPLOAD_RING_SLOTS).max(1)
-}
+/// Waits shorter than this (50 microseconds) are treated as polling overhead
+/// rather than a stall; exact blocked time is still reported in
+/// `upload_ring_stall_ns`.
+pub(crate) const MOE_RING_STALL_THRESHOLD_NS: u64 = 50_000;
 
 /// Whether `LOKI_MOE_UPLOAD_RING` enables the ring. Unset/enabled values
 /// enable it; `0`, `false`, `off` (case-insensitive) disable it.
@@ -37,9 +38,31 @@ pub(crate) fn upload_ring_env_value(value: Option<&str>) -> bool {
     }
 }
 
-/// Read `LOKI_MOE_UPLOAD_RING` once per call.
+/// Read `LOKI_MOE_UPLOAD_RING` once per call (context creation).
 pub(crate) fn upload_ring_env_enabled() -> bool {
     upload_ring_env_value(std::env::var("LOKI_MOE_UPLOAD_RING").ok().as_deref())
+}
+
+/// Pure validation of ring geometry (device-independent, unit-testable).
+pub(crate) fn validate_ring_args(
+    slot_bytes: usize,
+    slots: usize,
+    max_buffer_size: u64,
+) -> Result<(), String> {
+    if slots == 0 {
+        return Err("MoE upload ring requires at least one slot".to_string());
+    }
+    if slot_bytes == 0 || slot_bytes % 4 != 0 {
+        return Err(format!(
+            "MoE upload ring slot size {slot_bytes} must be a positive multiple of 4"
+        ));
+    }
+    if slot_bytes as u64 > max_buffer_size {
+        return Err(format!(
+            "MoE upload ring slot size {slot_bytes} exceeds max buffer size {max_buffer_size}"
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -53,29 +76,43 @@ enum RingSlotState {
 }
 
 /// Map `buffer` for host writes, blocking until the mapping callback fires.
+/// Returns nanoseconds spent in `Maintain::wait_for` for an in-flight slot.
 fn map_for_write(
     device: &wgpu::Device,
     buffer: &wgpu::Buffer,
     wait: Option<wgpu::SubmissionIndex>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let (tx, rx) = mpsc::channel();
     buffer
         .slice(..)
         .map_async(wgpu::MapMode::Write, move |res| {
             let _ = tx.send(res.map_err(|e| e.to_string()));
         });
-    match wait {
+    let wait_ns = match wait {
         Some(submission) => {
-            let _ = device.poll(wgpu::Maintain::wait_for(submission));
+            // If the queue is already empty the tracked copy is complete; skip
+            // the blocking wait entirely. Otherwise time the wait_for poll.
+            if device.poll(wgpu::Maintain::Poll).is_queue_empty() {
+                0
+            } else {
+                let t = Instant::now();
+                let _ = device.poll(wgpu::Maintain::wait_for(submission));
+                t.elapsed().as_nanos().min(u64::MAX as u128) as u64
+            }
         }
         None => {
             let _ = device.poll(wgpu::Maintain::Wait);
+            0
         }
-    }
+    };
     let mut spins = 0u32;
     loop {
         match rx.try_recv() {
-            Ok(res) => return res.map_err(|e| format!("MoE upload ring map failed: {e}")),
+            Ok(res) => {
+                return res
+                    .map(|()| wait_ns)
+                    .map_err(|e| format!("MoE upload ring map failed: {e}"))
+            }
             Err(mpsc::TryRecvError::Empty) if spins < 4096 => {
                 let _ = device.poll(wgpu::Maintain::Poll);
                 std::thread::yield_now();
@@ -98,6 +135,8 @@ pub(crate) struct MoeUploadRing {
     states: Vec<RingSlotState>,
     next: usize,
     stalls: u64,
+    inflight_reuses: u64,
+    stall_ns: u64,
     submissions: u64,
 }
 
@@ -107,20 +146,7 @@ impl MoeUploadRing {
         slot_bytes: usize,
         slots: usize,
     ) -> Result<Self, String> {
-        if slots == 0 {
-            return Err("MoE upload ring requires at least one slot".to_string());
-        }
-        if slot_bytes == 0 || slot_bytes % 4 != 0 {
-            return Err(format!(
-                "MoE upload ring slot size {slot_bytes} must be a positive multiple of 4"
-            ));
-        }
-        if slot_bytes as u64 > device.limits().max_buffer_size {
-            return Err(format!(
-                "MoE upload ring slot size {slot_bytes} exceeds max buffer size {}",
-                device.limits().max_buffer_size
-            ));
-        }
+        validate_ring_args(slot_bytes, slots, device.limits().max_buffer_size)?;
         let mut buffers = Vec::with_capacity(slots);
         for i in 0..slots {
             let label = format!("loki-moe-upload-ring-{i}");
@@ -138,6 +164,8 @@ impl MoeUploadRing {
             states,
             next: 0,
             stalls: 0,
+            inflight_reuses: 0,
+            stall_ns: 0,
             submissions: 0,
         })
     }
@@ -151,9 +179,20 @@ impl MoeUploadRing {
         self.slot_bytes
     }
 
-    /// Acquisitions that waited for an in-flight copy submission.
+    /// In-flight slot acquisitions that blocked >= threshold on the prior copy.
     pub(crate) fn stalls(&self) -> u64 {
         self.stalls
+    }
+
+    /// Every acquisition that reused an InFlight slot (before checking whether
+    /// the prior copy submission had already completed).
+    pub(crate) fn inflight_reuses(&self) -> u64 {
+        self.inflight_reuses
+    }
+
+    /// Nanoseconds spent in `Maintain::wait_for` while remapping slots.
+    pub(crate) fn stall_ns(&self) -> u64 {
+        self.stall_ns
     }
 
     #[allow(dead_code)] // used by upload-ring lifecycle/poison tests
@@ -163,8 +202,16 @@ impl MoeUploadRing {
             .any(|s| matches!(s, RingSlotState::InFlight(_)))
     }
 
+    #[allow(dead_code)] // used by upload-ring tests
+    pub(crate) fn mapped_count(&self) -> usize {
+        self.states
+            .iter()
+            .filter(|s| matches!(s, RingSlotState::Mapped))
+            .count()
+    }
+
     /// Acquire the next ring slot mapped for host writing (round-robin).
-    /// Waits only when the slot is still read by an in-flight copy.
+    /// Waits only when the slot is still tracked by an in-flight copy.
     pub(crate) fn acquire(&mut self, device: &wgpu::Device) -> Result<usize, String> {
         let idx = self.next;
         self.next = (self.next + 1) % self.buffers.len();
@@ -173,8 +220,12 @@ impl MoeUploadRing {
                 self.states[idx] = RingSlotState::Mapped;
             }
             RingSlotState::InFlight(submission) => {
-                map_for_write(device, &self.buffers[idx], Some(submission))?;
-                self.stalls += 1;
+                self.inflight_reuses += 1;
+                let wait_ns = map_for_write(device, &self.buffers[idx], Some(submission))?;
+                self.stall_ns = self.stall_ns.saturating_add(wait_ns);
+                if wait_ns >= MOE_RING_STALL_THRESHOLD_NS {
+                    self.stalls += 1;
+                }
                 self.states[idx] = RingSlotState::Mapped;
             }
             RingSlotState::Idle => {
@@ -231,6 +282,32 @@ impl MoeUploadRing {
         }
     }
 
+    /// Unmap every currently mapped slot (used when poisoning the cache after
+    /// a worker panic left ring slots mapped). Tracked in-flight copies remain
+    /// tracked and complete asynchronously; poisoned caches never reuse them.
+    pub(crate) fn abort_all_mapped(&mut self) {
+        for (i, state) in self.states.iter_mut().enumerate() {
+            if matches!(state, RingSlotState::Mapped) {
+                self.buffers[i].unmap();
+                *state = RingSlotState::Idle;
+            }
+        }
+    }
+
+    /// Block until all GPU work completes and clear in-flight tracking (tests /
+    /// shutdown diagnostics).
+    #[cfg(test)]
+    pub(crate) fn wait_all(&mut self, device: &wgpu::Device) {
+        if self.has_in_flight() {
+            let _ = device.poll(wgpu::Maintain::Wait);
+            for state in &mut self.states {
+                if matches!(state, RingSlotState::InFlight(_)) {
+                    *state = RingSlotState::Idle;
+                }
+            }
+        }
+    }
+
     /// Encode the copy from finalized ring slot `idx` into `dst` at `dst_offset`.
     /// The slot must have been finalized with [`finish`](Self::finish).
     pub(crate) fn encode_copy(
@@ -259,7 +336,7 @@ impl MoeUploadRing {
         Ok(())
     }
 
-    /// Track that `submission` reads finalized slot `idx`.
+    /// Track that the copy `submission` reads finalized slot `idx`.
     pub(crate) fn mark_submitted(&mut self, idx: usize, submission: wgpu::SubmissionIndex) {
         debug_assert!(idx < self.buffers.len());
         debug_assert!(
@@ -277,12 +354,11 @@ mod tests {
 
     #[test]
     fn ring_depth_and_env_parsing() {
-        assert_eq!(upload_ring_slot_count(0), 1);
-        assert_eq!(upload_ring_slot_count(1), 1);
-        assert_eq!(upload_ring_slot_count(3), 3);
-        assert_eq!(upload_ring_slot_count(8), 8);
-        assert_eq!(upload_ring_slot_count(64), 8);
-        assert_eq!(upload_ring_slot_count(256), 8);
+        assert_eq!(crate::moe_cache::upload_ring_slots_for(1), 1);
+        assert_eq!(crate::moe_cache::upload_ring_slots_for(3), 3);
+        assert_eq!(crate::moe_cache::upload_ring_slots_for(8), 8);
+        assert_eq!(crate::moe_cache::upload_ring_slots_for(64), 8);
+        assert_eq!(crate::moe_cache::upload_ring_slots_for(256), 8);
 
         assert!(upload_ring_env_value(None));
         assert!(upload_ring_env_value(Some("1")));
@@ -293,10 +369,17 @@ mod tests {
     }
 
     #[test]
-    fn ring_new_validates_arguments() {
-        // Pure validation checks happen before any device access, so they can
-        // be exercised without a GPU; use a tiny null-like check only where a
-        // device is required (covered by the GPU lifecycle test in gpu_moe).
-        assert_eq!(upload_ring_slot_count(8), 8);
+    fn ring_validate_arguments_pure() {
+        assert!(validate_ring_args(64, 1, 1024).is_ok());
+        assert!(validate_ring_args(64, 8, 1024).is_ok());
+        // Error cases are pure (no device required).
+        let err = validate_ring_args(64, 0, 1024).unwrap_err();
+        assert!(err.contains("at least one slot"), "{err}");
+        let err = validate_ring_args(0, 2, 1024).unwrap_err();
+        assert!(err.contains("positive multiple of 4"), "{err}");
+        let err = validate_ring_args(65, 2, 1024).unwrap_err();
+        assert!(err.contains("positive multiple of 4"), "{err}");
+        let err = validate_ring_args(2048, 2, 1024).unwrap_err();
+        assert!(err.contains("exceeds max buffer size"), "{err}");
     }
 }

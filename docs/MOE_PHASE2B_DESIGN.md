@@ -3,11 +3,23 @@
 Status: design blueprint for master `4f34a51` (Phase 1 MoE GPU + Phase 2A raw GGML experts +
 CPU MoE optimizations landed).
 
-**Implementation status:** 2B-1 implemented on branch `feat/moe-2b1` (on master `4f34a51`):
-`moe_perf.rs` counters + `LOKI_MOE_PROFILE` timers, `synth_moe.rs` + `moe_cache_bench`, the
-8-row x 32-lane raw WGSL rewrite, and `moe_upload.rs` mapped ring with fallback; see
-`docs/MOE_GPU.md` Phase 2B-1 section for fresh parity measurements and synthetic before/after
-tables. Sections 1-4 below remain the design record; **2B-2 (device-side routing +
+**Implementation status:** 2B-1 implemented on branch `feat/moe-2b1` (on master `4f34a51`),
+including its independent-audit follow-ups: `moe_perf.rs` counters + `LOKI_MOE_PROFILE` timers,
+`synth_moe.rs` + `moe_cache_bench`, the 8-row x 32-lane raw WGSL rewrite, and `moe_upload.rs`
+mapped ring with fallback; see `docs/MOE_GPU.md` Phase 2B-1 section for fresh parity measurements,
+synthetic before/after tables and small-cache runs. Audit-fix deltas from the original blueprint
+below: the cache reserve is **pool-only** and the ring (`min(pool_slots, 8)` slots =
+`min(pool_slots, 8) * slot_bytes`) is budgeted separately in planner/breakdown/labels/stats/benchmark
+accounting; ring copies are submitted in a **dedicated copy-only command buffer before the wave
+compute encoder** and `mark_submitted` tracks that copy `SubmissionIndex` (not the compute
+submission); perf adds `upload_submits`, `upload_ring_inflight_reuses` and
+`upload_ring_stall_ns`, with `upload_ring_stalls` counting only measured `wait_for` waits >= 50 µs
+(queue-empty reuses skip waiting); `ffn_submits` increments once per `run_moe_ffn` after the wave
+loop; post-acquire errors/panics poison fail-stop and unmap/clean ring slots, and mutex-poison
+recovery marks poisoned + unmaps mapped slots; `validate_ring_args` has a pure unit test;
+multi-slot bench reports pure decode `completion/sum(slot decode_ms)` separately from
+wall/e2e; fixture cache filenames include a v2 schema/fingerprint and the `large` preset warns
+about RAM. Sections 1-4 below remain the design record; **2B-2 (device-side routing +
 fully-resident fast path) is not started.**
 
 ## 1. Bottleneck analysis (code-grounded; synthetic bench confirms)

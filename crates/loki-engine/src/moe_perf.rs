@@ -22,10 +22,14 @@ use serde::{Deserialize, Serialize};
 pub struct MoePerfStats {
     /// Router readback syncs (one per MoE layer execution).
     pub router_syncs: u64,
-    /// FFN layer executions (`run_moe_ffn` calls with routed work).
+    /// FFN layer executions that completed at least one wave submit
+    /// (`run_moe_ffn` calls with routed work); incremented after the wave loop.
     pub ffn_submits: u64,
-    /// Wave queue submissions inside `run_moe_ffn` (>= `ffn_submits`).
+    /// Compute/FFN wave queue submissions inside `run_moe_ffn`.
     pub wave_submits: u64,
+    /// Separate copy-only queue submissions for ring-staged expert uploads
+    /// (queued before the wave's compute encoder; 0 for fallback waves).
+    pub upload_submits: u64,
     /// Host nanoseconds blocked in router map/poll/readback.
     pub host_router_sync_ns: u64,
     /// Host nanoseconds in `plan_layer_routes`.
@@ -43,8 +47,15 @@ pub struct MoePerfStats {
     /// Expert miss uploads using the `pack_scratch` + `queue.write_buffer`
     /// fallback (ring disabled/unavailable, or wave larger than ring).
     pub upload_ring_fallbacks: u64,
-    /// Number of ring acquisitions that waited for an in-flight copy slot.
+    /// In-flight ring slot acquisitions that blocked for at least the stall
+    /// threshold (~50 us) waiting for the tracked copy submission.
     pub upload_ring_stalls: u64,
+    /// Ring acquisitions that reused a slot still marked InFlight (regardless
+    /// of whether the prior copy had already completed).
+    pub upload_ring_inflight_reuses: u64,
+    /// Nanoseconds spent in `device.poll(Maintain::wait_for(copy_submission))`
+    /// while remapping in-flight ring slots.
+    pub upload_ring_stall_ns: u64,
     /// Reserved for the 2B-2 device-routed fast path.
     pub fast_layers: u64,
     /// Reserved for the 2B-2 device-routed fast path.
@@ -68,8 +79,20 @@ fn profile_env_value(value: Option<&str>) -> bool {
     }
 }
 
-/// `LOKI_MOE_PROFILE` gating (read once per process).
+/// Test-only override for profiling state: 0 = use env, 1 = force off,
+/// 2 = force on.
+#[cfg(test)]
+pub(crate) static TEST_PROFILE_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// `LOKI_MOE_PROFILE` gating (read once per process, or test override).
 pub fn moe_profile_enabled() -> bool {
+    #[cfg(test)]
+    match TEST_PROFILE_OVERRIDE.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| profile_env_value(std::env::var("LOKI_MOE_PROFILE").ok().as_deref()))
 }
@@ -80,6 +103,7 @@ pub(crate) struct MoePerfAccum {
     router_syncs: AtomicU64,
     ffn_submits: AtomicU64,
     wave_submits: AtomicU64,
+    upload_submits: AtomicU64,
     host_router_sync_ns: AtomicU64,
     host_plan_ns: AtomicU64,
     host_pack_copy_ns: AtomicU64,
@@ -88,6 +112,8 @@ pub(crate) struct MoePerfAccum {
     upload_ring_misses: AtomicU64,
     upload_ring_fallbacks: AtomicU64,
     upload_ring_stalls: AtomicU64,
+    upload_ring_inflight_reuses: AtomicU64,
+    upload_ring_stall_ns: AtomicU64,
     fast_layers: AtomicU64,
     fast_calls: AtomicU64,
     fast_submits: AtomicU64,
@@ -137,7 +163,10 @@ impl MoePerfAccum {
         Self::add(&self.wave_submits, 1);
     }
 
-    #[allow(dead_code)] // wired in with the Phase 2B-1 upload ring
+    pub(crate) fn note_upload_submit(&self) {
+        Self::add(&self.upload_submits, 1);
+    }
+
     pub(crate) fn add_ring_misses(&self, n: u64) {
         Self::add(&self.upload_ring_misses, n);
     }
@@ -150,12 +179,21 @@ impl MoePerfAccum {
         Self::add(&self.upload_ring_stalls, n);
     }
 
+    pub(crate) fn add_ring_inflight_reuses(&self, n: u64) {
+        Self::add(&self.upload_ring_inflight_reuses, n);
+    }
+
+    pub(crate) fn add_ring_stall_ns(&self, ns: u64) {
+        Self::add(&self.upload_ring_stall_ns, ns);
+    }
+
     pub(crate) fn snapshot(&self) -> MoePerfStats {
         let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
         MoePerfStats {
             router_syncs: load(&self.router_syncs),
             ffn_submits: load(&self.ffn_submits),
             wave_submits: load(&self.wave_submits),
+            upload_submits: load(&self.upload_submits),
             host_router_sync_ns: load(&self.host_router_sync_ns),
             host_plan_ns: load(&self.host_plan_ns),
             host_pack_copy_ns: load(&self.host_pack_copy_ns),
@@ -164,6 +202,8 @@ impl MoePerfAccum {
             upload_ring_misses: load(&self.upload_ring_misses),
             upload_ring_fallbacks: load(&self.upload_ring_fallbacks),
             upload_ring_stalls: load(&self.upload_ring_stalls),
+            upload_ring_inflight_reuses: load(&self.upload_ring_inflight_reuses),
+            upload_ring_stall_ns: load(&self.upload_ring_stall_ns),
             fast_layers: load(&self.fast_layers),
             fast_calls: load(&self.fast_calls),
             fast_submits: load(&self.fast_submits),
@@ -202,13 +242,17 @@ mod tests {
         acc.note_ffn_submit();
         acc.note_wave_submit();
         acc.note_wave_submit();
+        acc.note_upload_submit();
         acc.add_ring_misses(3);
         acc.add_ring_fallbacks(2);
         acc.add_ring_stalls(1);
+        acc.add_ring_inflight_reuses(4);
+        acc.add_ring_stall_ns(2500);
         let st = acc.snapshot();
         assert_eq!(st.router_syncs, 2);
         assert_eq!(st.ffn_submits, 1);
         assert_eq!(st.wave_submits, 2);
+        assert_eq!(st.upload_submits, 1);
         assert_eq!(st.host_router_sync_ns, 100);
         assert_eq!(st.host_plan_ns, 20);
         assert_eq!(st.host_pack_copy_ns, 30);
@@ -217,6 +261,8 @@ mod tests {
         assert_eq!(st.upload_ring_misses, 3);
         assert_eq!(st.upload_ring_fallbacks, 2);
         assert_eq!(st.upload_ring_stalls, 1);
+        assert_eq!(st.upload_ring_inflight_reuses, 4);
+        assert_eq!(st.upload_ring_stall_ns, 2500);
         assert_eq!(st.fast_layers, 0);
         assert_eq!(st.fast_calls, 0);
         assert_eq!(st.fast_submits, 0);
@@ -224,9 +270,12 @@ mod tests {
         let json = serde_json::to_value(&st).unwrap();
         assert_eq!(json["router_syncs"], 2);
         assert_eq!(json["host_pack_copy_ns"], 30);
+        assert_eq!(json["upload_submits"], 1);
         assert_eq!(json["upload_ring_misses"], 3);
         assert_eq!(json["upload_ring_fallbacks"], 2);
         assert_eq!(json["upload_ring_stalls"], 1);
+        assert_eq!(json["upload_ring_inflight_reuses"], 4);
+        assert_eq!(json["upload_ring_stall_ns"], 2500);
         let back: MoePerfStats = serde_json::from_value(json).unwrap();
         assert_eq!(back, st);
         // Legacy/partial JSON defaults missing fields.

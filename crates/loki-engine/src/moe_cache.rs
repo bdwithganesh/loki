@@ -18,6 +18,15 @@ pub(crate) const NONE: u32 = u32::MAX;
 /// buffer is bounded by `max_storage_buffer_binding_size` / `max_buffer_size`.
 pub(crate) const MAX_MOE_SHARDS: u32 = 16;
 
+/// Maximum number of persistent slots in the mapped MoE upload ring.
+pub(crate) const MOE_UPLOAD_RING_MAX_SLOTS: u32 = 8;
+
+/// Upload-ring slot count for an expert cache with `pool_slots` resident pool
+/// slots: `min(pool_slots, 8)` (0 when the pool has no slots).
+pub(crate) fn upload_ring_slots_for(pool_slots: u32) -> u32 {
+    pool_slots.min(MOE_UPLOAD_RING_MAX_SLOTS)
+}
+
 /// Supported raw GGML block types that can be stored and decoded on the GPU.
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -295,8 +304,13 @@ pub(crate) struct MoeCachePlan {
     /// Largest per-shard buffer size in bytes (max over `shard_slots`).
     pub shard_bytes: u64,
     /// Exact sum of all shard buffer sizes (`total_slots * slot_bytes`), which
-    /// never exceeds the requested cache budget.
+    /// never exceeds the requested pool cache budget.
     pub total_bytes: u64,
+    /// Persistent mapped upload-ring depth (`min(total_slots, 8)`); the ring is
+    /// budgeted separately from the pool bytes in `total_bytes`.
+    pub upload_ring_slots: u32,
+    /// Byte size of the mapped upload ring (`upload_ring_slots * slot_bytes`).
+    pub upload_ring_bytes: u64,
     /// Key space size: `gpu_layers * n_expert`.
     pub keys: u32,
     pub gpu_layers: u32,
@@ -307,6 +321,12 @@ impl MoeCachePlan {
     /// Byte size of one shard buffer.
     pub(crate) fn shard_byte_size(&self, shard: u32) -> u64 {
         u64::from(self.shard_slots[shard as usize]) * self.layout.slot_bytes
+    }
+
+    /// Total MoE allocation: pool bytes plus the mapped upload ring.
+    #[allow(dead_code)] // exercised by unit tests; accounting helper for callers
+    pub(crate) fn reserved_bytes(&self) -> u64 {
+        self.total_bytes.saturating_add(self.upload_ring_bytes)
     }
 
     /// Map a global cache slot index to `(shard, local)` using the exact
@@ -445,6 +465,10 @@ pub(crate) fn plan_expert_cache_storage(
     let total_bytes = total_slots_u64
         .checked_mul(slot_bytes)
         .ok_or_else(|| "MoE expert cache total byte size overflow".to_string())?;
+    let upload_ring_slots = upload_ring_slots_for(total_slots);
+    let upload_ring_bytes = u64::from(upload_ring_slots)
+        .checked_mul(slot_bytes)
+        .ok_or_else(|| "MoE upload ring byte size overflow".to_string())?;
     let shards_u32 =
         u32::try_from(shards).map_err(|_| "MoE expert cache shard count overflow".to_string())?;
     Ok(MoeCachePlan {
@@ -454,6 +478,8 @@ pub(crate) fn plan_expert_cache_storage(
         total_slots,
         shard_bytes,
         total_bytes,
+        upload_ring_slots,
+        upload_ring_bytes,
         keys: keys_u64 as u32,
         gpu_layers: gpu_layers as u32,
         n_expert: cfg.n_expert as u32,
@@ -489,6 +515,12 @@ pub struct MoeCacheStats {
     /// Bytes per resident expert slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_bytes: Option<u64>,
+    /// Mapped upload-ring depth (`min(slots, 8)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_ring_slots: Option<u32>,
+    /// Mapped upload-ring byte allocation (`upload_ring_slots * slot_bytes`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_ring_bytes: Option<u64>,
     /// Set when a pack/upload failure poisoned the cache (fail-stop).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poisoned: Option<String>,
@@ -741,6 +773,8 @@ impl ExpertCache {
             gate_type,
             down_type,
             slot_bytes: Some(self.plan.layout.slot_bytes),
+            upload_ring_slots: Some(self.plan.upload_ring_slots),
+            upload_ring_bytes: Some(self.plan.upload_ring_bytes),
             poisoned: None,
         }
     }
@@ -1530,6 +1564,9 @@ mod tests {
         assert_eq!(p.total_slots, 3);
         assert_eq!(p.shard_bytes, 3 * slot);
         assert_eq!(p.total_bytes, 3 * slot);
+        assert_eq!(p.upload_ring_slots, 3);
+        assert_eq!(p.upload_ring_bytes, 3 * slot);
+        assert_eq!(p.reserved_bytes(), 6 * slot);
         assert_eq!(p.keys, 16);
         assert_eq!(p.gpu_layers, 2);
         assert_eq!(p.n_expert, 8);
@@ -1541,6 +1578,10 @@ mod tests {
         assert_eq!(p.total_slots, 16);
         assert_eq!(p.shards, 1);
         assert_eq!(p.shard_slots, vec![16]);
+        // Ring depth is capped at 8 slots and budgeted separately from pool.
+        assert_eq!(p.upload_ring_slots, 8);
+        assert_eq!(p.upload_ring_bytes, 8 * slot);
+        assert_eq!(p.reserved_bytes(), 24 * slot);
 
         // Shard cap from buffer limits: 2 slots per shard, 10 wanted -> 5 shards.
         let limited = MoePoolLimits {
@@ -1614,6 +1655,9 @@ mod tests {
             assert_eq!(p.total_slots as u64, wanted, "wanted {wanted}");
             assert_eq!(p.total_bytes, wanted * slot, "wanted {wanted}");
             assert!(p.total_bytes <= budget, "wanted {wanted} over budget");
+            assert_eq!(p.upload_ring_slots, 8.min(wanted as u32));
+            assert_eq!(p.upload_ring_bytes, 8.min(wanted) * slot);
+            assert_eq!(p.reserved_bytes(), p.total_bytes + p.upload_ring_bytes);
             assert_eq!(
                 p.shard_slots.iter().map(|&s| u64::from(s)).sum::<u64>(),
                 wanted
@@ -1702,6 +1746,8 @@ mod tests {
             total_slots: 3,
             shard_bytes: layout.slot_bytes * 3,
             total_bytes: layout.slot_bytes * 3,
+            upload_ring_slots: 3,
+            upload_ring_bytes: layout.slot_bytes * 3,
             keys: 8,
             gpu_layers: 1,
             n_expert: 8,
@@ -1776,6 +1822,8 @@ mod tests {
             total_slots: 2,
             shard_bytes: layout.slot_bytes * 2,
             total_bytes: layout.slot_bytes * 2,
+            upload_ring_slots: 2,
+            upload_ring_bytes: layout.slot_bytes * 2,
             keys: 8,
             gpu_layers: 1,
             n_expert: 8,
@@ -1815,6 +1863,8 @@ mod tests {
             total_slots: 1,
             shard_bytes: layout.slot_bytes,
             total_bytes: layout.slot_bytes,
+            upload_ring_slots: 1,
+            upload_ring_bytes: layout.slot_bytes,
             keys: 8,
             gpu_layers: 1,
             n_expert: 8,
@@ -1914,6 +1964,8 @@ mod tests {
             total_slots: 3,
             shard_bytes: layout.slot_bytes * 3,
             total_bytes: layout.slot_bytes * 3,
+            upload_ring_slots: 3,
+            upload_ring_bytes: layout.slot_bytes * 3,
             keys: 8,
             gpu_layers: 1,
             n_expert: 8,
@@ -1976,6 +2028,8 @@ mod tests {
             total_slots: 4,
             shard_bytes: layout.slot_bytes * 2,
             total_bytes: layout.slot_bytes * 4,
+            upload_ring_slots: 4,
+            upload_ring_bytes: layout.slot_bytes * 4,
             keys: 8,
             gpu_layers: 1,
             n_expert: 8,
@@ -2008,6 +2062,8 @@ mod tests {
             total_slots: 3,
             shard_bytes: layout.slot_bytes * 2,
             total_bytes: layout.slot_bytes * 3,
+            upload_ring_slots: 3,
+            upload_ring_bytes: layout.slot_bytes * 3,
             keys: 8,
             gpu_layers: 1,
             n_expert: 8,

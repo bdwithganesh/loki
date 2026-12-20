@@ -63,27 +63,35 @@ device-side routing/resident fast path, expert prefetch/disk tier, real-arch ada
 experts, sigmoid/group routing, MLA, dense lead layers, per-layer expert widths). MoE + paged KV
 remains rejected.
 
-**Update - Phase 2B-1 implemented on branch `feat/moe-2b1` (on master `4f34a51`; see
-`docs/MOE_GPU.md` Phase 2B-1 section):** added lock-free `MoePerfStats` counters (router syncs,
-FFN/wave submits, upload-ring misses/fallbacks/stalls, reserved `fast_*` fields) with
-`LOKI_MOE_PROFILE`-gated host-stage timers exposed via `Engine::moe_perf_stats()` and
-`/props.moe_perf`; synthetic deterministic `qwen3moe` fixtures (`tiny` 4x16 top-2 e256/ffe512 ~255
-KB/slot 64 keys ~15.6 MiB, `mid` 8x32 top-4 e1024/ffe512 ~1.02 MB/slot 256 keys ~249 MiB, optional
-`large`) + `examples/moe_cache_bench.rs` (`fixtures` feature); rewrote all six `moe_raw_*.wgsl`
-kernels to 8 rows x 32 lanes x 8 values/workgroup with shared 8-row tree reduction and
-`row_grid(rows.div_ceil(8))` raw dispatch (packed kernels untouched; CPU<->GPU parity re-measured
-within existing bounds, cache invariance bit-exact); added the persistent mapped upload ring
-(`min(cache slots,8)` mapped buffers, `Mapped/Idle/InFlight` states, wrap waits counted as stalls,
-copy encoded at top of the wave encoder, `LOKI_MOE_UPLOAD_RING=0`/oversized-wave fallback). RTX
-4080 synthetic results (synthetic-only, no real-model claims): mid raw 64-token prefill 32.50 ->
-25.68 -> 23.34 ms across old kernels+fallback -> new kernels+fallback -> new kernels+ring; mid
-partial-cache decode 3.656 -> 3.479 -> 3.215 ms/tok at 50% and 4.515 -> 4.762 -> 4.077 ms/tok at
-25% (upload host stage 12.34 -> 7.50 and 19.56 -> 7.71 ms/run); fully resident decode within
-~?5% noise / small gains (mid raw 2.176 -> 2.095 -> 2.100 ms/tok) because host router readback
-sync and dense attention dominate; multi-slot mid aggregate 341 -> 388 -> 402 tok/s at 1 slot,
-465 -> 522 -> 532 at 4 slots. Still deferred for 2B-2/2C: device-side routing + fully-resident
-layer-aligned fast path, MoE MD/coordinator batching, LFU/pinning, disk expert tier, real-model
-benchmarks/arch adapters. The `qwen3moe`/`mixtral` host-routed path is otherwise unchanged.
+**Update - Phase 2B-1 implemented on branch `feat/moe-2b1` (on master `4f34a51`, with audit
+follow-ups; see `docs/MOE_GPU.md` Phase 2B-1 section):** added lock-free `MoePerfStats` counters
+(router syncs, FFN/wave submits, copy-only `upload_submits`, upload-ring misses/fallbacks/
+inflight reuses/stalls/stall-ns, reserved `fast_*` fields) with `LOKI_MOE_PROFILE`-gated
+host-stage timers exposed via `Engine::moe_perf_stats()` and `/props.moe_perf`; pool-only
+expert-cache reserve with separately budgeted mapped upload ring (`min(pool_slots,8)` slots,
+included in planner/breakdown/labels/stats/benchmark accounting); synthetic deterministic
+`qwen3moe` fixtures (`tiny` 4x16 top-2 e256/ffe512 ~255 KB/slot 64 keys ~15.6 MiB, `mid` 8x32
+top-4 e1024/ffe512 ~1.02 MB/slot 256 keys ~249 MiB, optional `large` with RAM warning; v2
+fingerprinted filenames) + `examples/moe_cache_bench.rs` (`fixtures` feature); rewrote all six
+`moe_raw_*.wgsl` kernels to 8 rows x 32 lanes x 8 values/workgroup with shared 8-row tree
+reduction and `row_grid(rows.div_ceil(8))` raw dispatch (packed kernels untouched; CPU<->GPU
+parity re-measured within existing bounds, cache invariance bit-exact); added the persistent
+mapped upload ring (`Mapped/Idle/InFlight(copy SubmissionIndex)` states, copies submitted in a
+dedicated copy-only submission before compute, `LOKI_MOE_UPLOAD_RING=0`/oversized-wave fallback,
+poison/panic fail-stop cleanup). RTX 4080 synthetic results (synthetic-only, no real-model
+claims): mid raw 64-token prefill 32.50 -> 25.68 -> 24.21 ms across historical old-kernels
++fallback -> historical new-kernels+fallback -> current ring S2'; mid partial-cache decode
+3.656 -> 3.479 -> 2.866 ms/tok at 50% and 4.515 -> 4.762 -> 3.669 ms/tok at 25% (current ring
+18.7%/22.0% faster than same-binary fallback, upload host stage 11.18 -> 7.56 and 19.59 ->
+10.45 ms/run); small-cache mid (1/2/3 pool slots, ring depth 1/2/3) ring 5.609/4.931/4.878 vs
+fallback 5.162/5.190/5.140 ms/tok with 16/188/166 real stalls (honest 1-slot ring regression);
+fully resident decode within ±5% noise / small gains (mid raw 2.176 -> 2.095 -> 2.025 ms/tok)
+because host router readback sync and dense attention dominate; multi-slot mid e2e 341 -> 388 ->
+377 tok/s at 1 slot, 465 -> 522 -> 522 at 4 slots, with pure decode (`completion/sum(slot
+decode_ms)`) reported separately. Still deferred for 2B-2/2C: device-side routing +
+fully-resident layer-aligned fast path, MoE MD/coordinator batching, LFU/pinning, disk expert
+tier, real-model benchmarks/arch adapters. The `qwen3moe`/`mixtral` host-routed path is otherwise
+unchanged.
 
 ## Target list
 

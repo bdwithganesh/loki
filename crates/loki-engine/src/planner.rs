@@ -178,9 +178,15 @@ pub struct GpuPlan {
     pub next_total_bytes: Option<u64>,
     pub kv_type: KvCacheType,
     pub weight_format: GpuWeightFormat,
-    /// Expert-cache reserve included in `total_bytes` for cache-aware MoE
+    /// Expert-cache pool reserve included in `total_bytes` for cache-aware MoE
     /// plans (`None` for dense plans or Auto plans that chose 0 GPU layers).
+    /// This is the pool-only budget; the mapped upload ring is additional.
     pub moe_cache_bytes: Option<u64>,
+    /// Upload-ring slot count budgeted for the MoE pool (`min(pool_slots, 8)`).
+    pub moe_upload_ring_slots: Option<u32>,
+    /// Upload-ring byte reserve included in `total_bytes`
+    /// (`moe_upload_ring_slots * slot_bytes`).
+    pub moe_upload_ring_bytes: Option<u64>,
     /// Resolved MoE expert storage mode (packed GPU format or raw GGML types),
     /// carried from `plan_moe_gpu_layers_with_format` to GPU initialization.
     pub moe_storage: Option<ExpertStorageMode>,
@@ -221,6 +227,13 @@ impl GpuPlan {
         );
         if let Some(cache) = self.moe_cache_bytes {
             s.push_str(&format!(", moe cache {}", Self::mib(cache)));
+        }
+        if let Some(ring_bytes) = self.moe_upload_ring_bytes {
+            let slots = self.moe_upload_ring_slots.unwrap_or(0);
+            s.push_str(&format!(
+                ", moe upload ring {slots} slots ({})",
+                Self::mib(ring_bytes)
+            ));
         }
         if let Some(ExpertStorageMode::Raw(kind)) = self.moe_storage {
             s.push_str(&format!(", moe experts raw {}", kind.label()));
@@ -373,6 +386,8 @@ pub fn plan_from_components(input: &GpuPlanInput) -> Result<GpuPlan, EngineError
         kv_type: input.kv_type,
         weight_format: input.weight_format,
         moe_cache_bytes: None,
+        moe_upload_ring_slots: None,
+        moe_upload_ring_bytes: None,
         moe_storage: None,
     })
 }
@@ -626,21 +641,57 @@ fn resolve_explicit_cache_mib(requested_mib: u64, slot_bytes: u64) -> Result<u64
     Ok(bytes)
 }
 
-fn moe_keyspace_bytes(gpu_layers: usize, n_expert: usize, slot_bytes: u64) -> u64 {
-    (gpu_layers as u64)
-        .saturating_mul(n_expert as u64)
-        .saturating_mul(slot_bytes)
+fn moe_upload_ring_slots(pool_slots: u64) -> u64 {
+    pool_slots.min(u64::from(crate::moe_cache::MOE_UPLOAD_RING_MAX_SLOTS))
+}
+
+fn moe_upload_ring_bytes(pool_slots: u64, slot_bytes: u64) -> u64 {
+    moe_upload_ring_slots(pool_slots).saturating_mul(slot_bytes)
+}
+
+/// Explicit pool reserve -> `(pool_slots, ring_slots, ring_bytes)` capped by
+/// the model's key space (pool budget itself is reserved in full).
+fn explicit_moe_pool_and_ring(reserve_bytes: u64, slot_bytes: u64, keys: u64) -> (u64, u64, u64) {
+    let pool_slots = (reserve_bytes / slot_bytes).min(keys);
+    let ring_slots = moe_upload_ring_slots(pool_slots);
+    let ring_bytes = ring_slots.saturating_mul(slot_bytes);
+    (pool_slots, ring_slots, ring_bytes)
+}
+
+/// Maximum pool slots `W` for a default (no explicit cache MiB) MoE plan whose
+/// total pool + upload-ring allocation fits in `remaining_bytes`:
+/// `(W + min(W,8)) * slot_bytes <= remaining_bytes`, with `W` capped at `keys`.
+/// Equivalently with `B = floor(remaining_bytes / slot_bytes)`: `W = min(keys,
+/// B - 8)` when `B >= 16`, else `W = min(keys, floor(B / 2))` (requires `W >= 1`).
+fn default_moe_pool_slots(remaining_bytes: u64, slot_bytes: u64, keys: u64) -> u64 {
+    if slot_bytes == 0 {
+        return 0;
+    }
+    let max_ring = u64::from(crate::moe_cache::MOE_UPLOAD_RING_MAX_SLOTS);
+    let available_slots = remaining_bytes / slot_bytes;
+    let pool = if available_slots >= 2 * max_ring {
+        available_slots - max_ring
+    } else {
+        available_slots / 2
+    };
+    pool.min(keys)
 }
 
 /// Result of cache-aware MoE `--gpu-layers auto` planning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MoeAutoPlan {
     /// Chosen plan; when `gpu_layers > 0`, `total_bytes` includes
-    /// `cache_bytes` and `moe_cache_bytes == Some(cache_bytes)`.
+    /// `cache_bytes`, `upload_ring_bytes` and `moe_cache_bytes ==
+    /// Some(cache_bytes)`.
     pub plan: GpuPlan,
-    /// Expert-cache byte budget handed to the GPU MoE runtime (0 when the plan
-    /// selects 0 GPU layers).
+    /// Expert-cache pool byte budget handed to the GPU MoE runtime (0 when the
+    /// plan selects 0 GPU layers).
     pub cache_bytes: u64,
+    /// Upload-ring slot count budgeted alongside the pool.
+    pub upload_ring_slots: u32,
+    /// Upload-ring byte reserve budgeted alongside the pool (`total_bytes`
+    /// includes this in addition to `cache_bytes`).
+    pub upload_ring_bytes: u64,
 }
 
 fn moe_next_total(
@@ -652,40 +703,54 @@ fn moe_next_total(
 ) -> u64 {
     let totals = candidate_totals(input, n);
     let subtotal = dense_subtotal(&totals);
+    let keys = (n as u64).saturating_mul(n_expert as u64);
     match explicit_cache {
-        Some(cache) => subtotal
-            .saturating_add(totals.headroom)
-            .saturating_add(cache),
+        Some(cache) => {
+            let (_pool, _ring_slots, ring_bytes) =
+                explicit_moe_pool_and_ring(cache, slot_bytes, keys);
+            subtotal
+                .saturating_add(totals.headroom)
+                .saturating_add(cache)
+                .saturating_add(ring_bytes)
+        }
         None => {
             let usable = usable_budget_bytes(input.budget_bytes, input.headroom_percent);
             let remaining = usable.saturating_sub(subtotal);
-            let cache = if remaining < slot_bytes {
-                // Display at least the minimum one-slot cache requirement.
-                slot_bytes
+            let pool = default_moe_pool_slots(remaining, slot_bytes, keys);
+            let (cache, ring_bytes) = if pool == 0 {
+                // Display the minimum feasible MoE allocation (1 pool + 1 ring).
+                (slot_bytes, slot_bytes)
             } else {
-                remaining.min(moe_keyspace_bytes(n, n_expert, slot_bytes))
+                (
+                    pool.saturating_mul(slot_bytes),
+                    moe_upload_ring_bytes(pool, slot_bytes),
+                )
             };
             subtotal
                 .saturating_add(totals.headroom)
                 .saturating_add(cache)
+                .saturating_add(ring_bytes)
         }
     }
 }
 
 /// Pure cache-aware MoE planner over synthetic inputs.
 ///
-/// `--vram-budget-mib` bounds dense/attention/router weights + aux + KV +
-/// scratch + headroom + expert cache:
-/// * `requested_mib == Some(m)` reserves exactly `m * MiB` (`m == 0` is a
-///   disabled error; the reserve must hold at least one slot and fit the
-///   budget even at 0 GPU layers). The largest `n` with
-///   `dense_subtotal(n) + headroom(n) + reserve <= budget` is chosen; if none
-///   fits, `n = 0` (CPU fallback for `--device auto`, explicit error for GPU).
-/// * `requested_mib == None` uses `remaining = usable_budget - dense_subtotal(n)`
-///   with `usable_budget = floor(budget * 100 / (100 + headroom))`; candidates
-///   with `remaining < slot_bytes` are infeasible; the largest feasible `n`
-///   with `dense_subtotal(n) + headroom(n) + min(remaining, keys(n) * slot_bytes)
-///   <= budget` wins. If no `n >= 1` is feasible, `n = 0`.
+/// `--moe-expert-cache-mib` is a **pool-only** budget; the mapped upload ring
+/// (`R = min(pool_slots, 8)` slots, `R * slot_bytes`) is budgeted separately
+/// and included in `--vram-budget-mib` feasibility:
+/// * `requested_mib == Some(m)`: reserve `m * MiB` for the pool (`m == 0` is a
+///   disabled error; reserve must hold at least one slot and fit the budget
+///   even at 0 GPU layers). Pool slots `W = min(floor(m*MiB/slot_bytes),
+///   keys(n))`, ring `R = min(W, 8)`. The largest `n` with
+///   `dense_subtotal(n) + headroom(n) + m*MiB + R*slot_bytes <= budget` is
+///   chosen; if none fits, `n = 0`.
+/// * `requested_mib == None`: `usable = floor(budget * 100 / (100+headroom))`,
+///   `remaining = usable - dense_subtotal(n)`, `B = floor(remaining /
+///   slot_bytes)`. Pool slots `W = min(keys(n), B - 8)` when `B >= 16`, else
+///   `min(keys(n), floor(B / 2))`; `W == 0` is infeasible. Pool bytes are
+///   `W * slot_bytes` and ring bytes `min(W,8) * slot_bytes`, so
+///   `dense + headroom + pool + ring <= budget`. The largest feasible `n` wins.
 pub fn plan_moe_from_components(
     input: &GpuPlanInput,
     slot_bytes: u64,
@@ -717,35 +782,47 @@ pub fn plan_moe_from_components(
     let mut chosen = 0usize;
     let mut chosen_totals = CandidateTotals::default();
     let mut chosen_cache = 0u64;
+    let mut chosen_ring_slots = 0u64;
+    let mut chosen_ring_bytes = 0u64;
     let mut chosen_total = 0u64;
     for n in 1..=input.n_layer {
         let totals = candidate_totals(input, n);
         let subtotal = dense_subtotal(&totals);
+        let keys = (n as u64).saturating_mul(n_expert as u64);
         let candidate = match explicit_cache {
             Some(cache) => {
+                let (_pool, ring_slots, ring_bytes) =
+                    explicit_moe_pool_and_ring(cache, slot_bytes, keys);
                 let total = subtotal
                     .saturating_add(totals.headroom)
-                    .saturating_add(cache);
-                (total <= input.budget_bytes).then_some((cache, total))
+                    .saturating_add(cache)
+                    .saturating_add(ring_bytes);
+                (total <= input.budget_bytes).then_some((cache, ring_slots, ring_bytes, total))
             }
             None => {
                 let usable = usable_budget_bytes(input.budget_bytes, input.headroom_percent);
                 let remaining = usable.saturating_sub(subtotal);
-                if remaining < slot_bytes {
+                let pool = default_moe_pool_slots(remaining, slot_bytes, keys);
+                if pool == 0 {
                     None
                 } else {
-                    let cache = remaining.min(moe_keyspace_bytes(n, n_expert, slot_bytes));
+                    let cache = pool.saturating_mul(slot_bytes);
+                    let ring_slots = moe_upload_ring_slots(pool);
+                    let ring_bytes = ring_slots.saturating_mul(slot_bytes);
                     let total = subtotal
                         .saturating_add(totals.headroom)
-                        .saturating_add(cache);
-                    (total <= input.budget_bytes).then_some((cache, total))
+                        .saturating_add(cache)
+                        .saturating_add(ring_bytes);
+                    (total <= input.budget_bytes).then_some((cache, ring_slots, ring_bytes, total))
                 }
             }
         };
-        if let Some((cache, total)) = candidate {
+        if let Some((cache, ring_slots, ring_bytes, total)) = candidate {
             chosen = n;
             chosen_totals = totals;
             chosen_cache = cache;
+            chosen_ring_slots = ring_slots;
+            chosen_ring_bytes = ring_bytes;
             chosen_total = total;
         }
     }
@@ -776,11 +853,15 @@ pub fn plan_moe_from_components(
         kv_type: input.kv_type,
         weight_format: input.weight_format,
         moe_cache_bytes: (chosen > 0).then_some(chosen_cache),
+        moe_upload_ring_slots: (chosen > 0).then_some(chosen_ring_slots as u32),
+        moe_upload_ring_bytes: (chosen > 0).then_some(chosen_ring_bytes),
         moe_storage: None,
     };
     Ok(MoeAutoPlan {
         plan,
         cache_bytes: chosen_cache,
+        upload_ring_slots: chosen_ring_slots as u32,
+        upload_ring_bytes: chosen_ring_bytes,
     })
 }
 
@@ -854,17 +935,21 @@ pub fn plan_moe_gpu_layers_with_format(
     Ok(mp)
 }
 
-/// Compute and validate the GPU expert-cache byte budget for a MoE model with
-/// a fixed `gpu_layers` count (or `--gpu-layers all` / explicit fixed plans).
-///
-/// `--vram-budget-mib` always bounds the plan, including explicit cache
-/// overrides:
-/// * `requested_mib == Some(m)`: reserve `m * MiB` (`m == 0` -> disabled error,
-///   reserve must hold at least one slot); require
-///   `dense_subtotal(n) + headroom(n) + reserve <= budget`. Returns `m * MiB`.
-/// * `requested_mib == None`: `remaining = usable - dense_subtotal(n)`, capped
-///   at `keys * slot_bytes`; errors clearly when less than one slot (or the
-///   budget cannot cover dense + headroom + cache) naming flags.
+/// Compute and validate the GPU expert-cache **pool** byte budget for a MoE
+/// model with a fixed `gpu_layers` count (or `--gpu-layers all` / explicit
+/// fixed plans). The mapped upload ring (`min(pool_slots, 8)` slots) is
+/// budgeted separately and included in `--vram-budget-mib` checks:
+/// * `requested_mib == Some(m)`: pool reserve `m * MiB` (`m == 0` -> disabled
+///   error; reserve must hold at least one slot); pool slots `W = min(floor(m *
+///   MiB / slot_bytes), keys)`, ring `R = min(W, 8)`. Requires
+///   `dense_subtotal(n) + headroom(n) + m*MiB + R*slot_bytes <= budget`.
+///   Returns `m * MiB` as the runtime pool budget.
+/// * `requested_mib == None`: `usable = floor(budget * 100 / (100+headroom))`,
+///   `remaining = usable - dense_subtotal(n)`, `B = floor(remaining /
+///   slot_bytes)`. Pool slots `W = min(keys, B - 8)` when `B >= 16` else
+///   `min(keys, floor(B / 2))`; `W == 0` errors clearly naming flags. Returns
+///   `W * slot_bytes`; the ring (`min(W,8) * slot_bytes`) is additionally
+///   reserved inside `remaining`.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_moe_cache_bytes(
     gguf: &GgufFile,
@@ -948,9 +1033,10 @@ pub fn plan_moe_cache_bytes_with_format(
     )?;
     let totals = candidate_totals(&input, gpu_layers);
     let dense = dense_subtotal(&totals);
-    let budget_error = |cache: u64, total: u64| {
+    let keys = (gpu_layers as u64).saturating_mul(cfg.n_expert as u64);
+    let budget_error = |cache: u64, ring_slots: u64, ring_bytes: u64, total: u64| {
         EngineError::Inference(format!(
-            "MoE plan exceeds --vram-budget-mib {budget_mib} MiB: {} MiB GPU weights/KV/scratch + {} MiB headroom ({}%) + {} MiB expert cache{} = {} MiB; raise --vram-budget-mib, lower --moe-expert-cache-mib, or use --device cpu",
+            "MoE plan exceeds --vram-budget-mib {budget_mib} MiB: {} MiB GPU weights/KV/scratch + {} MiB headroom ({}%) + {} MiB expert cache pool{} + upload ring {} slots / {} KiB = {} MiB; raise --vram-budget-mib, lower --moe-expert-cache-mib, or use --device cpu",
             dense / MIB,
             totals.headroom / MIB,
             VRAM_HEADROOM_PERCENT,
@@ -958,32 +1044,43 @@ pub fn plan_moe_cache_bytes_with_format(
             requested_mib
                 .map(|m| format!(" (--moe-expert-cache-mib {m})"))
                 .unwrap_or_default(),
+            ring_slots,
+            ring_bytes.div_ceil(1024),
             total.div_ceil(MIB)
         ))
     };
     if let Some((_, reserve)) = explicit {
+        let (_pool, ring_slots, ring_bytes) = explicit_moe_pool_and_ring(reserve, slot_bytes, keys);
         let total = dense
             .saturating_add(totals.headroom)
-            .saturating_add(reserve);
+            .saturating_add(reserve)
+            .saturating_add(ring_bytes);
         if total > budget_bytes {
-            return Err(budget_error(reserve, total));
+            return Err(budget_error(reserve, ring_slots, ring_bytes, total));
         }
         return Ok(reserve);
     }
     let usable = usable_budget_bytes(budget_bytes, VRAM_HEADROOM_PERCENT);
     let remaining = usable.saturating_sub(dense);
-    if remaining < slot_bytes {
+    let pool = default_moe_pool_slots(remaining, slot_bytes, keys);
+    if pool == 0 {
         return Err(EngineError::Inference(format!(
-            "MoE expert cache has no room for one expert slot: usable VRAM budget {} MiB (after {}% headroom) minus {} MiB of GPU weights/KV/scratch leaves {remaining} bytes, but one expert slot needs {slot_bytes} bytes; raise --vram-budget-mib, set --moe-expert-cache-mib, or use --device cpu",
+            "MoE expert cache has no room for one expert slot and its upload ring slot: usable VRAM budget {} MiB (after {}% headroom) minus {} MiB of GPU weights/KV/scratch leaves {remaining} bytes, but one pool slot + one ring slot need {} bytes (two slots); raise --vram-budget-mib, set --moe-expert-cache-mib, or use --device cpu",
             usable / MIB,
             VRAM_HEADROOM_PERCENT,
-            dense / MIB
+            dense / MIB,
+            slot_bytes.saturating_mul(2)
         )));
     }
-    let cache = remaining.min(moe_keyspace_bytes(gpu_layers, cfg.n_expert, slot_bytes));
-    let total = dense.saturating_add(totals.headroom).saturating_add(cache);
+    let cache = pool.saturating_mul(slot_bytes);
+    let ring_slots = moe_upload_ring_slots(pool);
+    let ring_bytes = ring_slots.saturating_mul(slot_bytes);
+    let total = dense
+        .saturating_add(totals.headroom)
+        .saturating_add(cache)
+        .saturating_add(ring_bytes);
     if total > budget_bytes {
-        return Err(budget_error(cache, total));
+        return Err(budget_error(cache, ring_slots, ring_bytes, total));
     }
     Ok(cache)
 }
@@ -1547,60 +1644,90 @@ mod tests {
 
     #[test]
     fn plan_moe_from_components_cache_aware_auto_boundaries() {
-        // Byte-scale synthetic input: dense n=1/2/3/4 totals are
-        // 2420/3960/5500/8140 bytes (10% headroom), keys(n) = 8*n experts.
+        // Byte-scale synthetic input: dense subtotals n=1/2/3/4 are
+        // 2200/3600/5000/7400 bytes with 10% headroom 220/360/500/740
+        // (totals 2420/3960/5500/8140), keys(n) = 8*n experts, slot=500.
+        // Pool + upload ring accounting: explicit pool slots W = min(budget /
+        // slot, keys), ring = min(W,8), total = dense + headroom + pool + ring.
         let slot = 500u64;
         let n_expert = 8usize;
         let reserve_keys = |n: usize| n as u64 * n_expert as u64 * slot;
 
         // Default budget 5000: usable = floor(5000*100/110) = 4545.
-        // n=2: dense 3600 + headroom 360 + remaining (4545-3600=945) = 4905 <= 5000.
-        // n=3: dense 5000 > usable (remaining 0 < slot) -> infeasible.
+        // n=2: remaining = 945 -> B=1 (<16) -> W=floor(1/2)=0 infeasible.
+        // n=1: remaining = 2345 -> B=4 -> W=2, ring=2 slots: pool 1000 +
+        // ring 1000; total 2200+220+1000+1000 = 4420 <= 5000.
         let plan = plan_moe_from_components(&synthetic_input(5000), slot, n_expert, None).unwrap();
-        assert_eq!(plan.cache_bytes, 945);
-        assert_eq!(plan.plan.gpu_layers, 2);
-        assert_eq!(plan.plan.moe_cache_bytes, Some(945));
-        assert_eq!(plan.plan.total_bytes, 3600 + 360 + 945);
+        assert_eq!(plan.cache_bytes, 1000);
+        assert_eq!(plan.upload_ring_slots, 2);
+        assert_eq!(plan.upload_ring_bytes, 1000);
+        assert_eq!(plan.plan.gpu_layers, 1);
+        assert_eq!(plan.plan.moe_cache_bytes, Some(1000));
+        assert_eq!(plan.plan.moe_upload_ring_slots, Some(2));
+        assert_eq!(plan.plan.moe_upload_ring_bytes, Some(1000));
+        assert_eq!(plan.plan.total_bytes, 2200 + 220 + 1000 + 1000);
         assert!(plan.plan.total_bytes <= 5000);
-        assert_eq!(plan.plan.weights_bytes, 2500);
-        assert!(plan.plan.breakdown().contains("moe cache"));
+        assert_eq!(plan.plan.weights_bytes, 1500);
+        let breakdown = plan.plan.breakdown();
+        assert!(breakdown.contains("moe cache"), "{breakdown}");
+        assert!(breakdown.contains("moe upload ring 2 slots"), "{breakdown}");
+        // Next candidate n=2 cannot fit even the minimum 1 pool + 1 ring slot
+        // inside its remaining 945 B: display total 3600+360+500+500=4960.
+        assert_eq!(plan.plan.next_total_bytes, Some(4960));
 
-        // n+1 boundary: 4890 total is enough for n=2; below the remaining-slot
-        // boundary n=2 becomes infeasible (usable 4445, dense 3600 leaves 845,
-        // still >= 500, so n=2 still fits). Drop to budget 4600: usable 4181,
-        // remaining 581 >= 500 -> n=2 fits at total 3600+360+581=4541.
+        // Budget 4600: usable=4181; n=2 rem=581 -> B=1 -> W=0 infeasible;
+        // n=1 rem=1981 -> B=3 -> W=1, ring=1: 2200+220+500+500=3420.
         let at = plan_moe_from_components(&synthetic_input(4600), slot, n_expert, None).unwrap();
-        assert_eq!(at.plan.gpu_layers, 2);
-        assert_eq!(at.cache_bytes, 581);
-        assert_eq!(at.plan.total_bytes, 4541);
-        // Budget 4540: usable 4127, remaining 527 >= 500 -> total 4487 fits;
-        // budget 4000: usable 3636, remaining 36 < 500 -> n=2 infeasible, n=1
-        // dense 2200 remaining 1436 -> cache 1436 (<= keys 4000), total
-        // 2200+220+1436=3856 <= 4000.
+        assert_eq!(at.plan.gpu_layers, 1);
+        assert_eq!(at.cache_bytes, 500);
+        assert_eq!(at.upload_ring_slots, 1);
+        assert_eq!(at.upload_ring_bytes, 500);
+        assert_eq!(at.plan.total_bytes, 3420);
+
+        // Budget 5060: usable=4600; n=2 rem=1000 -> B=2 -> W=1, ring=1:
+        // total 3600+360+500+500 = 4960 fits, so n=2 wins over n=1.
+        let two = plan_moe_from_components(&synthetic_input(5060), slot, n_expert, None).unwrap();
+        assert_eq!(two.plan.gpu_layers, 2);
+        assert_eq!(two.cache_bytes, 500);
+        assert_eq!(two.upload_ring_slots, 1);
+        assert_eq!(two.plan.total_bytes, 4960);
+        assert_eq!(two.plan.next_total_bytes, Some(5000 + 500 + 500 + 500));
+
+        // Budget 4000: usable=3636; n=2 rem=36 -> infeasible; n=1 rem=1436
+        // -> B=2 -> W=1: cache 500 + ring 500, total 3420.
         let below = plan_moe_from_components(&synthetic_input(4000), slot, n_expert, None).unwrap();
         assert_eq!(below.plan.gpu_layers, 1);
-        assert_eq!(below.cache_bytes, 1436);
-        assert_eq!(below.plan.total_bytes, 3856);
-        assert_eq!(below.plan.next_total_bytes, Some(3960 + 500));
+        assert_eq!(below.cache_bytes, 500);
+        assert_eq!(below.upload_ring_slots, 1);
+        assert_eq!(below.plan.total_bytes, 3420);
+        assert_eq!(below.plan.next_total_bytes, Some(4960));
 
-        // Budget large enough that the default cache budget hits the whole
-        // key-space cap instead of consuming all remaining budget.
+        // Budget large enough that the default pool hits the key-space cap
+        // (32 slots * 500 = 16000) while the ring costs 8 * 500 = 4000.
         let huge =
             plan_moe_from_components(&synthetic_input(100_000), slot, n_expert, None).unwrap();
         assert_eq!(huge.plan.gpu_layers, 4);
         assert_eq!(huge.cache_bytes, reserve_keys(4));
         assert_eq!(huge.cache_bytes, 16_000);
-        assert_eq!(huge.plan.total_bytes, 7400 + 740 + 16_000);
+        assert_eq!(huge.upload_ring_slots, 8);
+        assert_eq!(huge.upload_ring_bytes, 4000);
+        assert_eq!(huge.plan.total_bytes, 7400 + 740 + 16_000 + 4000);
         assert!(huge.plan.total_bytes <= 100_000);
+        assert_eq!(huge.plan.moe_upload_ring_bytes, Some(4000));
 
-        // No feasible n >= 1 when the slot alone exceeds every remaining budget.
+        // No feasible n >= 1 when even one pool + ring slot cannot fit.
         let none = plan_moe_from_components(&synthetic_input(5000), 5000, n_expert, None).unwrap();
         assert_eq!(none.plan.gpu_layers, 0);
         assert_eq!(none.cache_bytes, 0);
         assert_eq!(none.plan.total_bytes, 0);
         assert_eq!(none.plan.moe_cache_bytes, None);
+        assert_eq!(none.plan.moe_upload_ring_slots, None);
+        assert_eq!(none.plan.moe_upload_ring_bytes, None);
 
-        // Explicit cache reserve in MiB: scale the synthetic input to MiB.
+        // Explicit cache reserve in MiB (pool-only): synthetic input scaled to
+        // MiB. n=1 dense 2200 + headroom 220; explicit 1 MiB pool -> W=1
+        // slot, ring=1 MiB; total 2422 MiB. Budget 2421 no longer fits n=1
+        // (ring included), proving the ring is budgeted.
         let mib_input = |budget_mib: u64| {
             let mut input = synthetic_input(budget_mib * MIB);
             input.layer_weight_bytes = vec![1000 * MIB; 4];
@@ -1612,24 +1739,26 @@ mod tests {
             input.batch_scratch_per_slot = 300 * MIB;
             input
         };
-        // dense n=1: 2420 MiB; + 1 MiB reserve = 2421. Budget 2421 fits n=1
-        // exactly; n=2 needs 3961.
-        let p = plan_moe_from_components(&mib_input(2421), MIB, 8, Some(1)).unwrap();
+        let p = plan_moe_from_components(&mib_input(2422), MIB, 8, Some(1)).unwrap();
         assert_eq!(p.cache_bytes, MIB);
+        assert_eq!(p.upload_ring_slots, 1);
+        assert_eq!(p.upload_ring_bytes, MIB);
         assert_eq!(p.plan.gpu_layers, 1);
         assert_eq!(p.plan.moe_cache_bytes, Some(MIB));
-        assert_eq!(p.plan.total_bytes, 2421 * MIB);
-        assert_eq!(p.plan.next_total_bytes, Some(3961 * MIB));
-        // One MiB less: n=1 no longer fits -> 0 layers, reserve still valid.
-        let p = plan_moe_from_components(&mib_input(2420), MIB, 8, Some(1)).unwrap();
+        assert_eq!(p.plan.moe_upload_ring_bytes, Some(MIB));
+        assert_eq!(p.plan.total_bytes, 2422 * MIB);
+        assert_eq!(p.plan.next_total_bytes, Some(3962 * MIB));
+        let p = plan_moe_from_components(&mib_input(2421), MIB, 8, Some(1)).unwrap();
         assert_eq!(p.plan.gpu_layers, 0);
         assert_eq!(p.cache_bytes, 0);
-        // Larger explicit reserve: budget 7000; n=2 dense 3960 + 2 = 3962;
-        // n=3 5500 + 2 = 5502 fits; n=4 8140 + 2 = 8142 > 7000.
+        // Larger explicit reserve: budget 7000 MiB, reserve 2 MiB pool -> W=2
+        // slots, ring=2 MiB: n=3 total 5500+2+2=5504 fits; n=4 8140+4=8144 no.
         let p = plan_moe_from_components(&mib_input(7000), MIB, 8, Some(2)).unwrap();
         assert_eq!(p.plan.gpu_layers, 3);
         assert_eq!(p.cache_bytes, 2 * MIB);
-        assert_eq!(p.plan.total_bytes, 5502 * MIB);
+        assert_eq!(p.upload_ring_slots, 2);
+        assert_eq!(p.upload_ring_bytes, 2 * MIB);
+        assert_eq!(p.plan.total_bytes, 5504 * MIB);
 
         // Errors: reserve exceeds budget even at n=0, reserve < one slot,
         // zero disables, zero budget.
@@ -1638,8 +1767,6 @@ mod tests {
         assert!(err.to_string().contains("--moe-expert-cache-mib"), "{err}");
         let err = plan_moe_from_components(&synthetic_input(10_000), slot, n_expert, Some(1))
             .unwrap_err();
-        // 1 MiB > synthetic 10,000 B budget -> reserve exceeds budget; use a
-        // budget that holds the reserve but not one slot: slot 2 MiB > 1 MiB.
         assert!(err.to_string().contains("--vram-budget-mib"), "{err}");
         let err = plan_moe_from_components(&mib_input(100), 2 * MIB, 8, Some(1)).unwrap_err();
         assert!(

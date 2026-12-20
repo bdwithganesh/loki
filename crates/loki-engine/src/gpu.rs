@@ -6464,10 +6464,12 @@ pub(crate) fn create_gpu_runners_partial(
             ));
         }
         label.push_str(&format!(
-            ", moe expert cache {} slots / {} shards ({} KiB)",
+            ", moe expert cache {} slots / {} shards ({} KiB), moe upload ring {} slots ({} KiB)",
             moe.plan.total_slots,
             moe.plan.shards,
-            moe.plan.total_bytes / 1024
+            moe.plan.total_bytes / 1024,
+            moe.plan.upload_ring_slots,
+            moe.plan.upload_ring_bytes / 1024
         ));
     }
     let mut runners = Vec::with_capacity(count);

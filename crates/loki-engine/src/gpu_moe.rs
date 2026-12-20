@@ -24,7 +24,7 @@ use crate::moe_cache::{
     ExpertStorageMode, MoeCachePlan, MoeCacheStats, MoePoolLimits, RawQuantType,
 };
 use crate::moe_perf::{moe_profile_enabled, MoePerfAccum, MoePerfStats};
-use crate::moe_upload::{upload_ring_env_enabled, upload_ring_slot_count, MoeUploadRing};
+use crate::moe_upload::{upload_ring_env_enabled, MoeUploadRing};
 use crate::EngineError;
 
 use super::{
@@ -132,6 +132,51 @@ impl TestUploadRingDisabled {
 impl Drop for TestUploadRingDisabled {
     fn drop(&mut self) {
         TEST_UPLOAD_RING_DISABLED.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Test-only override of the mapped ring depth (0 = use plan depth); used to
+/// exercise waves with more misses than ring slots (mixed ring/fallback run).
+#[cfg(test)]
+pub(crate) static TEST_UPLOAD_RING_SLOTS_OVERRIDE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// RAII guard for [`TEST_UPLOAD_RING_SLOTS_OVERRIDE`].
+#[cfg(test)]
+#[must_use = "the upload-ring slot override resets when the guard is dropped"]
+pub(crate) struct TestUploadRingSlots;
+
+#[cfg(test)]
+impl TestUploadRingSlots {
+    pub(crate) fn set(slots: u32) -> Self {
+        TEST_UPLOAD_RING_SLOTS_OVERRIDE.store(slots.max(1), std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestUploadRingSlots {
+    fn drop(&mut self) {
+        TEST_UPLOAD_RING_SLOTS_OVERRIDE.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Lock the shared MoE cache state. If a prior worker panicked while holding
+/// the lock, recover the guard, mark the cache poisoned (fail-stop), and unmap
+/// any ring slots left mapped before returning.
+fn lock_moe_state(state: &Mutex<MoeCacheState>) -> std::sync::MutexGuard<'_, MoeCacheState> {
+    match state.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            let mut guard = poisoned.into_inner();
+            guard.poisoned.get_or_insert_with(|| {
+                "MoE expert cache state mutex poisoned by worker panic".to_string()
+            });
+            if let Some(ring) = guard.upload_ring.as_mut() {
+                ring.abort_all_mapped();
+            }
+            guard
+        }
     }
 }
 
@@ -394,6 +439,22 @@ pub(crate) struct MoeCacheState {
     test_fail_pack: Option<String>,
     #[cfg(test)]
     test_fail_copy: Option<String>,
+    /// Number of raw misses to allow before `test_fail_copy` fires.
+    #[cfg(test)]
+    test_fail_copy_skip: usize,
+    /// Test hook: fail once after `acquire_wave` before any ring staging/copy.
+    #[cfg(test)]
+    test_fail_after_acquire: Option<String>,
+    /// Test hook: fail after the ring copy submission/mark, before compute
+    /// encoder submit (exercises post-copy-submit poisoning/ring tracking).
+    #[cfg(test)]
+    test_fail_before_compute_submit: Option<String>,
+    /// Test hook: panic after `acquire_wave` (poisons the state mutex).
+    #[cfg(test)]
+    test_panic_after_acquire: bool,
+    /// Test hook: panic while a ring slot is mapped in `with_mapped_mut`.
+    #[cfg(test)]
+    test_panic_during_ring_copy: bool,
 }
 
 /// Shared MoE state: sharded expert pool, LRU cache, pipelines and source mmap.
@@ -636,9 +697,21 @@ impl GpuMoe {
             let test_enabled = true;
             test_enabled && upload_ring_env_enabled()
         };
+        #[cfg(test)]
+        let ring_slots = {
+            let forced = TEST_UPLOAD_RING_SLOTS_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+            if forced > 0 {
+                (plan.upload_ring_slots as usize)
+                    .min(forced as usize)
+                    .max(1)
+            } else {
+                plan.upload_ring_slots as usize
+            }
+        };
+        #[cfg(not(test))]
+        let ring_slots = plan.upload_ring_slots as usize;
         let upload_ring = if ring_enabled {
-            let slots = upload_ring_slot_count(plan.total_slots);
-            match MoeUploadRing::new(device, slot_bytes as usize, slots) {
+            match MoeUploadRing::new(device, slot_bytes as usize, ring_slots.max(1)) {
                 Ok(ring) => Some(ring),
                 Err(_) => None,
             }
@@ -661,6 +734,16 @@ impl GpuMoe {
                 test_fail_pack: None,
                 #[cfg(test)]
                 test_fail_copy: None,
+                #[cfg(test)]
+                test_fail_copy_skip: 0,
+                #[cfg(test)]
+                test_fail_after_acquire: None,
+                #[cfg(test)]
+                test_fail_before_compute_submit: None,
+                #[cfg(test)]
+                test_panic_after_acquire: false,
+                #[cfg(test)]
+                test_panic_during_ring_copy: false,
             }),
             first_layer,
             gpu_layers,
@@ -673,10 +756,7 @@ impl GpuMoe {
     }
 
     pub(crate) fn stats(&self) -> MoeCacheStats {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = lock_moe_state(&self.state);
         let mut stats = state.experts.stats();
         if let Some(err) = &state.poisoned {
             stats.poisoned = Some(err.clone());
@@ -687,10 +767,7 @@ impl GpuMoe {
     /// Fail-stop barrier: a poisoned cache must reject MoE work before any GPU
     /// command encoding/queue submission or KV mutation.
     pub(crate) fn ensure_healthy(&self) -> Result<(), EngineError> {
-        let state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = lock_moe_state(&self.state);
         if let Some(err) = &state.poisoned {
             return Err(EngineError::Inference(format!(
                 "MoE expert cache is poisoned (fail-stop): {err}"
@@ -701,38 +778,59 @@ impl GpuMoe {
 
     #[cfg(test)]
     pub(crate) fn set_test_pack_failure(&self, msg: Option<String>) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = lock_moe_state(&self.state);
         state.test_fail_pack = msg;
     }
 
     #[cfg(test)]
     pub(crate) fn clear_test_pack_failure(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = lock_moe_state(&self.state);
         state.test_fail_pack = None;
     }
 
     #[cfg(test)]
     pub(crate) fn set_test_copy_failure(&self, msg: Option<String>) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = lock_moe_state(&self.state);
         state.test_fail_copy = msg;
+        state.test_fail_copy_skip = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_copy_failure_after(&self, skip: usize, msg: String) {
+        let mut state = lock_moe_state(&self.state);
+        state.test_fail_copy = Some(msg);
+        state.test_fail_copy_skip = skip;
     }
 
     #[cfg(test)]
     pub(crate) fn clear_test_copy_failure(&self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = lock_moe_state(&self.state);
         state.test_fail_copy = None;
+        state.test_fail_copy_skip = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_fail_after_acquire(&self, msg: Option<String>) {
+        let mut state = lock_moe_state(&self.state);
+        state.test_fail_after_acquire = msg;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_fail_before_compute_submit(&self, msg: Option<String>) {
+        let mut state = lock_moe_state(&self.state);
+        state.test_fail_before_compute_submit = msg;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_panic_after_acquire(&self, yes: bool) {
+        let mut state = lock_moe_state(&self.state);
+        state.test_panic_after_acquire = yes;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_panic_during_ring_copy(&self, yes: bool) {
+        let mut state = lock_moe_state(&self.state);
+        state.test_panic_during_ring_copy = yes;
     }
 }
 
@@ -973,6 +1071,61 @@ impl GpuShared {
             moe.clear_test_copy_failure();
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_moe_copy_failure_after(&self, skip: usize, msg: String) -> bool {
+        match self.moe.as_ref() {
+            Some(moe) => {
+                moe.set_test_copy_failure_after(skip, msg);
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_moe_fail_after_acquire(&self, msg: Option<String>) -> bool {
+        match self.moe.as_ref() {
+            Some(moe) => {
+                moe.set_test_fail_after_acquire(msg);
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_moe_fail_before_compute_submit(&self, msg: Option<String>) -> bool {
+        match self.moe.as_ref() {
+            Some(moe) => {
+                moe.set_test_fail_before_compute_submit(msg);
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_moe_panic_after_acquire(&self, yes: bool) -> bool {
+        match self.moe.as_ref() {
+            Some(moe) => {
+                moe.set_test_panic_after_acquire(yes);
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_moe_panic_during_ring_copy(&self, yes: bool) -> bool {
+        match self.moe.as_ref() {
+            Some(moe) => {
+                moe.set_test_panic_during_ring_copy(yes);
+                true
+            }
+            None => false,
+        }
+    }
 }
 
 impl GpuRunner {
@@ -1071,9 +1224,6 @@ impl GpuRunner {
         if tokens == 0 {
             return Ok(());
         }
-        if !routes.groups.is_empty() {
-            perf.note_ffn_submit();
-        }
         let cap = moe_runner.pairs_cap as usize;
         {
             let route_buf = &mut moe_runner.route_scratch;
@@ -1095,6 +1245,9 @@ impl GpuRunner {
         let wave_cap = shared_moe.wave_cap.max(1);
         let layout = shared_moe.plan.layout;
         let stride = shared_moe.param_stride;
+        let source_layer = shared_moe.first_layer + layer_idx;
+        let slot_bytes = layout.slot_bytes;
+        let mut waves_submitted = 0usize;
         let mut g0 = 0usize;
         let mut ring_staged: Vec<(usize, usize)> = Vec::new();
         while g0 < routes.groups.len() {
@@ -1105,10 +1258,7 @@ impl GpuRunner {
             let base_key = (layer_idx as u32)
                 .checked_mul(n_expert as u32)
                 .ok_or_else(|| EngineError::Inference("MoE expert key overflow".into()))?;
-            let mut cache_state = shared_moe
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut cache_state = lock_moe_state(&shared_moe.state);
             if let Some(err) = &cache_state.poisoned {
                 return Err(EngineError::Inference(format!(
                     "MoE expert cache is poisoned (fail-stop): {err}"
@@ -1142,348 +1292,406 @@ impl GpuRunner {
                     )));
                 }
             };
-            let source_layer = shared_moe.first_layer + layer_idx;
-            let slot_bytes = layout.slot_bytes;
-            let ring_capacity = cache_state
-                .upload_ring
-                .as_ref()
-                .map(|ring| ring.slots())
-                .unwrap_or(0);
-            // Use the mapped ring for waves whose misses all fit in distinct
-            // ring slots; oversized waves fall back to scratch+write_buffer.
-            let use_ring = !misses.is_empty() && misses.len() <= ring_capacity;
-            ring_staged.clear();
-            if use_ring {
-                let stalls_before = cache_state
+            // Everything after acquire_wave runs inside a single Result body
+            // so any error (or panic -> mutex poison handled by
+            // `lock_moe_state`) poisons the cache fail-stop and leaves ring
+            // slots unmapped/clean.
+            let wave_result = (|| -> Result<(), EngineError> {
+                #[cfg(test)]
+                if let Some(err) = cache_state.test_fail_after_acquire.take() {
+                    return Err(EngineError::Inference(err));
+                }
+                #[cfg(test)]
+                if cache_state.test_panic_after_acquire {
+                    cache_state.test_panic_after_acquire = false;
+                    panic!("injected MoE wave panic after acquire");
+                }
+                let ring_capacity = cache_state
                     .upload_ring
                     .as_ref()
-                    .map(|ring| ring.stalls())
+                    .map(|ring| ring.slots())
                     .unwrap_or(0);
-                let t_pack = profile.then(std::time::Instant::now);
-                for (mi, miss) in misses.iter().enumerate() {
-                    let expert = (miss.key % n_expert as u32) as usize;
-                    let stage_result = (|| -> Result<(), EngineError> {
-                        let tensors = expert_tensors(&shared_moe.source, source_layer)?;
-                        // Consume the test-only copy-failure hook only on a raw
-                        // miss after cache acquire, before writing the ring.
-                        #[cfg(test)]
-                        if matches!(layout.storage, ExpertStorageMode::Raw(_)) {
-                            if let Some(err) = cache_state.test_fail_copy.take() {
-                                return Err(EngineError::Inference(err));
-                            }
-                        }
-                        let ring = cache_state.upload_ring.as_mut().ok_or_else(|| {
-                            EngineError::Inference("MoE upload ring missing".into())
-                        })?;
-                        let ridx = ring
-                            .acquire(&shared.device)
-                            .map_err(EngineError::Inference)?;
-                        let write_res =
-                            ring.with_mapped_mut(ridx, |dst| -> Result<(), EngineError> {
-                                match layout.storage {
-                                    ExpertStorageMode::Packed(fmt) => {
-                                        pack_expert(cfg, fmt, &layout, expert, &tensors, dst)
-                                    }
-                                    ExpertStorageMode::Raw(_) => {
-                                        copy_expert_raw(cfg, &layout, expert, &tensors, dst)
-                                    }
+                // Use the mapped ring for waves whose misses all fit in
+                // distinct ring slots; oversized waves fall back to
+                // scratch + write_buffer.
+                let use_ring = !misses.is_empty() && misses.len() <= ring_capacity;
+                ring_staged.clear();
+                if use_ring {
+                    let (reuse_before, stall_cnt_before, stall_ns_before) = cache_state
+                        .upload_ring
+                        .as_ref()
+                        .map(|ring| (ring.inflight_reuses(), ring.stalls(), ring.stall_ns()))
+                        .unwrap_or((0, 0, 0));
+                    let t_pack = profile.then(std::time::Instant::now);
+                    for (mi, miss) in misses.iter().enumerate() {
+                        let expert = (miss.key % n_expert as u32) as usize;
+                        let stage_result = (|| -> Result<(), EngineError> {
+                            let tensors = expert_tensors(&shared_moe.source, source_layer)?;
+                            // Test-only copy-failure hook: consumed only on a
+                            // raw miss after cache acquire, before ring acquire.
+                            // `test_fail_copy_skip` lets earlier misses stage
+                            // successfully (mid-wave staging cleanup test).
+                            #[cfg(test)]
+                            if matches!(layout.storage, ExpertStorageMode::Raw(_))
+                                && cache_state.test_fail_copy.is_some()
+                            {
+                                if cache_state.test_fail_copy_skip == 0 {
+                                    let err = cache_state.test_fail_copy.take().unwrap();
+                                    cache_state.test_fail_copy_skip = 0;
+                                    return Err(EngineError::Inference(err));
                                 }
-                            });
-                        match write_res {
-                            Ok(Ok(())) => match ring.finish(ridx) {
-                                Ok(()) => {
-                                    ring_staged.push((mi, ridx));
-                                    Ok(())
+                                cache_state.test_fail_copy_skip -= 1;
+                            }
+                            #[cfg(test)]
+                            let panic_during_copy =
+                                std::mem::take(&mut cache_state.test_panic_during_ring_copy);
+                            let ring = cache_state.upload_ring.as_mut().ok_or_else(|| {
+                                EngineError::Inference("MoE upload ring missing".into())
+                            })?;
+                            let ridx = ring
+                                .acquire(&shared.device)
+                                .map_err(EngineError::Inference)?;
+                            let write_res =
+                                ring.with_mapped_mut(ridx, |dst| -> Result<(), EngineError> {
+                                    #[cfg(test)]
+                                    if panic_during_copy {
+                                        panic!("injected MoE ring copy panic");
+                                    }
+                                    match layout.storage {
+                                        ExpertStorageMode::Packed(fmt) => {
+                                            pack_expert(cfg, fmt, &layout, expert, &tensors, dst)
+                                        }
+                                        ExpertStorageMode::Raw(_) => {
+                                            copy_expert_raw(cfg, &layout, expert, &tensors, dst)
+                                        }
+                                    }
+                                });
+                            match write_res {
+                                Ok(Ok(())) => match ring.finish(ridx) {
+                                    Ok(()) => {
+                                        ring_staged.push((mi, ridx));
+                                        Ok(())
+                                    }
+                                    Err(e) => {
+                                        ring.abort(&shared.device, ridx);
+                                        Err(EngineError::Inference(e))
+                                    }
+                                },
+                                Ok(Err(err)) => {
+                                    ring.abort(&shared.device, ridx);
+                                    Err(err)
                                 }
                                 Err(e) => {
                                     ring.abort(&shared.device, ridx);
                                     Err(EngineError::Inference(e))
                                 }
-                            },
-                            Ok(Err(err)) => {
-                                ring.abort(&shared.device, ridx);
-                                Err(err)
                             }
-                            Err(e) => {
-                                ring.abort(&shared.device, ridx);
-                                Err(EngineError::Inference(e))
-                            }
-                        }
-                    })();
-                    if let Err(err) = stage_result {
-                        // Unmap/clean any ring slots staged earlier in this
-                        // wave; nothing has been submitted or counted.
-                        if let Some(ring) = cache_state.upload_ring.as_mut() {
-                            for &(_, ridx) in &ring_staged {
-                                ring.abort(&shared.device, ridx);
-                            }
-                        }
-                        ring_staged.clear();
-                        perf.add_pack_copy(elapsed_ns(t_pack));
-                        let msg = err.to_string();
-                        cache_state.poisoned =
-                            Some(format!("pack layer {source_layer} expert {expert}: {msg}"));
-                        return Err(EngineError::Inference(format!(
-                            "MoE expert pack failed (layer {source_layer} expert {expert}): {msg}"
-                        )));
-                    }
-                }
-                perf.add_pack_copy(elapsed_ns(t_pack));
-                let stalls_after = cache_state
-                    .upload_ring
-                    .as_ref()
-                    .map(|ring| ring.stalls())
-                    .unwrap_or(0);
-                perf.add_ring_stalls(stalls_after.saturating_sub(stalls_before));
-            } else {
-                for miss in &misses {
-                    let expert = (miss.key % n_expert as u32) as usize;
-                    let t_pack = profile.then(std::time::Instant::now);
-                    let pack_result = (|| -> Result<(), EngineError> {
-                        let tensors = expert_tensors(&shared_moe.source, source_layer)?;
-                        match layout.storage {
-                            ExpertStorageMode::Packed(fmt) => pack_expert(
-                                cfg,
-                                fmt,
-                                &layout,
-                                expert,
-                                &tensors,
-                                &mut cache_state.pack_scratch,
-                            ),
-                            ExpertStorageMode::Raw(_) => {
-                                // Consume the test-only copy-failure hook only when
-                                // a raw miss actually copies after cache acquire;
-                                // hit-only waves must leave it armed.
-                                #[cfg(test)]
-                                if let Some(err) = cache_state.test_fail_copy.take() {
-                                    return Err(EngineError::Inference(err));
+                        })();
+                        if let Err(err) = stage_result {
+                            // Clean any ring slots staged earlier in this wave;
+                            // nothing has been submitted or counted.
+                            if let Some(ring) = cache_state.upload_ring.as_mut() {
+                                for &(_, ridx) in &ring_staged {
+                                    ring.abort(&shared.device, ridx);
                                 }
-                                copy_expert_raw(
+                                ring.abort_all_mapped();
+                            }
+                            ring_staged.clear();
+                            perf.add_pack_copy(elapsed_ns(t_pack));
+                            let msg = err.to_string();
+                            return Err(EngineError::Inference(format!(
+                                "MoE expert pack failed (layer {source_layer} expert {expert}): {msg}"
+                            )));
+                        }
+                    }
+                    perf.add_pack_copy(elapsed_ns(t_pack));
+                    if let Some(ring) = cache_state.upload_ring.as_ref() {
+                        perf.add_ring_inflight_reuses(
+                            ring.inflight_reuses().saturating_sub(reuse_before),
+                        );
+                        perf.add_ring_stalls(ring.stalls().saturating_sub(stall_cnt_before));
+                        perf.add_ring_stall_ns(ring.stall_ns().saturating_sub(stall_ns_before));
+                    }
+                } else {
+                    for miss in &misses {
+                        let expert = (miss.key % n_expert as u32) as usize;
+                        let t_pack = profile.then(std::time::Instant::now);
+                        let pack_result = (|| -> Result<(), EngineError> {
+                            let tensors = expert_tensors(&shared_moe.source, source_layer)?;
+                            match layout.storage {
+                                ExpertStorageMode::Packed(fmt) => pack_expert(
                                     cfg,
+                                    fmt,
                                     &layout,
                                     expert,
                                     &tensors,
                                     &mut cache_state.pack_scratch,
-                                )
+                                ),
+                                ExpertStorageMode::Raw(_) => {
+                                    #[cfg(test)]
+                                    if cache_state.test_fail_copy.is_some() {
+                                        if cache_state.test_fail_copy_skip == 0 {
+                                            let err = cache_state.test_fail_copy.take().unwrap();
+                                            cache_state.test_fail_copy_skip = 0;
+                                            return Err(EngineError::Inference(err));
+                                        }
+                                        cache_state.test_fail_copy_skip -= 1;
+                                    }
+                                    copy_expert_raw(
+                                        cfg,
+                                        &layout,
+                                        expert,
+                                        &tensors,
+                                        &mut cache_state.pack_scratch,
+                                    )
+                                }
                             }
+                        })();
+                        perf.add_pack_copy(elapsed_ns(t_pack));
+                        if let Err(err) = pack_result {
+                            let msg = err.to_string();
+                            return Err(EngineError::Inference(format!(
+                                "MoE expert pack failed (layer {source_layer} expert {expert}): {msg}"
+                            )));
                         }
-                    })();
-                    perf.add_pack_copy(elapsed_ns(t_pack));
-                    if let Err(err) = pack_result {
-                        let msg = err.to_string();
-                        cache_state.poisoned =
-                            Some(format!("pack layer {source_layer} expert {expert}: {msg}"));
-                        return Err(EngineError::Inference(format!(
-                            "MoE expert pack failed (layer {source_layer} expert {expert}): {msg}"
-                        )));
-                    }
-                    let shard = shared_moe.shards.get(miss.shard as usize).ok_or_else(|| {
-                        EngineError::Inference(format!("MoE shard {} missing", miss.shard))
-                    })?;
-                    let t_upload = profile.then(std::time::Instant::now);
-                    shared.queue.write_buffer(
-                        shard,
-                        u64::from(miss.local) * slot_bytes,
-                        &cache_state.pack_scratch,
-                    );
-                    perf.add_upload_submit(elapsed_ns(t_upload));
-                    cache_state.experts.note_upload(slot_bytes);
-                }
-                if !misses.is_empty() {
-                    // Ring absent/disabled or wave larger than ring capacity:
-                    // count per-miss fallback uploads.
-                    perf.add_ring_fallbacks(misses.len() as u64);
-                }
-            }
-            let t_ffn = profile.then(std::time::Instant::now);
-            let mut encoder =
-                shared
-                    .device
-                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("loki-moe-ffn-wave"),
-                    });
-            if use_ring {
-                let t_upload = profile.then(std::time::Instant::now);
-                {
-                    let ring = cache_state
-                        .upload_ring
-                        .as_ref()
-                        .ok_or_else(|| EngineError::Inference("MoE upload ring missing".into()))?;
-                    for &(mi, ridx) in &ring_staged {
-                        let miss = &misses[mi];
                         let shard =
                             shared_moe.shards.get(miss.shard as usize).ok_or_else(|| {
                                 EngineError::Inference(format!("MoE shard {} missing", miss.shard))
                             })?;
-                        let dst_off =
-                            u64::from(miss.local)
+                        let t_upload = profile.then(std::time::Instant::now);
+                        shared.queue.write_buffer(
+                            shard,
+                            u64::from(miss.local) * slot_bytes,
+                            &cache_state.pack_scratch,
+                        );
+                        perf.add_upload_submit(elapsed_ns(t_upload));
+                        cache_state.experts.note_upload(slot_bytes);
+                    }
+                    if !misses.is_empty() {
+                        // Ring absent/disabled or wave larger than ring
+                        // capacity: count per-miss fallback uploads.
+                        perf.add_ring_fallbacks(misses.len() as u64);
+                    }
+                }
+                // Ring uploads use a copy-only submission queued before the
+                // compute encoder; ring slots track the copy SubmissionIndex so
+                // later acquires wait only for the copy (queue FIFO preserves
+                // copy-before-compute visibility).
+                if use_ring {
+                    let t_upload = profile.then(std::time::Instant::now);
+                    let copy_submission = {
+                        let ring = cache_state.upload_ring.as_ref().ok_or_else(|| {
+                            EngineError::Inference("MoE upload ring missing".into())
+                        })?;
+                        let mut copy_encoder =
+                            shared
+                                .device
+                                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                    label: Some("loki-moe-ffn-upload"),
+                                });
+                        for &(mi, ridx) in &ring_staged {
+                            let miss = &misses[mi];
+                            let shard =
+                                shared_moe.shards.get(miss.shard as usize).ok_or_else(|| {
+                                    EngineError::Inference(format!(
+                                        "MoE shard {} missing",
+                                        miss.shard
+                                    ))
+                                })?;
+                            let dst_off = u64::from(miss.local)
                                 .checked_mul(slot_bytes)
                                 .ok_or_else(|| {
                                     EngineError::Inference("MoE slot upload offset overflow".into())
                                 })?;
-                        ring.encode_copy(&mut encoder, ridx, shard, dst_off, slot_bytes)
-                            .map_err(EngineError::Inference)?;
+                            ring.encode_copy(&mut copy_encoder, ridx, shard, dst_off, slot_bytes)
+                                .map_err(EngineError::Inference)?;
+                        }
+                        let submission = shared.queue.submit(Some(copy_encoder.finish()));
+                        perf.add_upload_submit(elapsed_ns(t_upload));
+                        perf.note_upload_submit();
+                        submission
+                    };
+                    {
+                        let ring = cache_state.upload_ring.as_mut().ok_or_else(|| {
+                            EngineError::Inference("MoE upload ring missing".into())
+                        })?;
+                        for &(_, ridx) in &ring_staged {
+                            ring.mark_submitted(ridx, copy_submission.clone());
+                        }
+                    }
+                    for _ in 0..ring_staged.len() {
+                        cache_state.experts.note_upload(slot_bytes);
+                    }
+                    perf.add_ring_misses(ring_staged.len() as u64);
+                    ring_staged.clear();
+                }
+                #[cfg(test)]
+                if let Some(err) = cache_state.test_fail_before_compute_submit.take() {
+                    return Err(EngineError::Inference(err));
+                }
+                let t_ffn = profile.then(std::time::Instant::now);
+                // Build this wave's uniform parameter blocks.
+                let arena = &mut moe_runner.params_scratch;
+                for (j, (group, slot)) in wave.iter().zip(slots.iter()).enumerate() {
+                    let base_word = slot.local.checked_mul(layout.slot_words).ok_or_else(|| {
+                        EngineError::Inference("MoE slot word offset overflow".into())
+                    })?;
+                    let gate_off = base_word;
+                    let up_off = gate_off.checked_add(layout.gate_words).ok_or_else(|| {
+                        EngineError::Inference("MoE slot word offset overflow".into())
+                    })?;
+                    let down_off = up_off.checked_add(layout.up_words).ok_or_else(|| {
+                        EngineError::Inference("MoE slot word offset overflow".into())
+                    })?;
+                    let gu_off = 2 * j * stride;
+                    let dn_off = (2 * j + 1) * stride;
+                    match layout.storage {
+                        ExpertStorageMode::Packed(_) => {
+                            let gu = MoeGateUpParams::new(
+                                ffe as u32,
+                                e as u32,
+                                in_off,
+                                gate_off,
+                                up_off,
+                                group.pair_start,
+                                group.pair_len,
+                            );
+                            arena[gu_off..gu_off + MOE_PARAM_BYTES]
+                                .copy_from_slice(bytemuck::bytes_of(&gu));
+                            let dn = MoeDownParams::new(
+                                e as u32,
+                                ffe as u32,
+                                down_off,
+                                group.pair_start,
+                                group.pair_len,
+                            );
+                            arena[dn_off..dn_off + MOE_PARAM_BYTES]
+                                .copy_from_slice(bytemuck::bytes_of(&dn));
+                        }
+                        ExpertStorageMode::Raw(_) => {
+                            let gu = MoeRawParams::gate_up(
+                                ffe as u32,
+                                e as u32,
+                                in_off,
+                                gate_off,
+                                up_off,
+                                group.pair_start,
+                                group.pair_len,
+                                layout.row_words_embd,
+                            );
+                            arena[gu_off..gu_off + MOE_PARAM_BYTES]
+                                .copy_from_slice(bytemuck::bytes_of(&gu));
+                            let dn = MoeRawParams::down(
+                                e as u32,
+                                ffe as u32,
+                                down_off,
+                                group.pair_start,
+                                group.pair_len,
+                                layout.row_words_ff,
+                            );
+                            arena[dn_off..dn_off + MOE_PARAM_BYTES]
+                                .copy_from_slice(bytemuck::bytes_of(&dn));
+                        }
                     }
                 }
-                perf.add_upload_submit(elapsed_ns(t_upload));
-            }
-            // Build this wave's uniform parameter blocks.
-            let arena = &mut moe_runner.params_scratch;
-            for (j, (group, slot)) in wave.iter().zip(slots.iter()).enumerate() {
-                let base_word = slot.local.checked_mul(layout.slot_words).ok_or_else(|| {
-                    EngineError::Inference("MoE slot word offset overflow".into())
-                })?;
-                let gate_off = base_word;
-                let up_off = gate_off.checked_add(layout.gate_words).ok_or_else(|| {
-                    EngineError::Inference("MoE slot word offset overflow".into())
-                })?;
-                let down_off = up_off.checked_add(layout.up_words).ok_or_else(|| {
-                    EngineError::Inference("MoE slot word offset overflow".into())
-                })?;
-                let gu_off = 2 * j * stride;
-                let dn_off = (2 * j + 1) * stride;
-                match layout.storage {
-                    ExpertStorageMode::Packed(_) => {
-                        let gu = MoeGateUpParams::new(
-                            ffe as u32,
-                            e as u32,
-                            in_off,
-                            gate_off,
-                            up_off,
-                            group.pair_start,
-                            group.pair_len,
-                        );
-                        arena[gu_off..gu_off + MOE_PARAM_BYTES]
-                            .copy_from_slice(bytemuck::bytes_of(&gu));
-                        let dn = MoeDownParams::new(
-                            e as u32,
-                            ffe as u32,
-                            down_off,
-                            group.pair_start,
-                            group.pair_len,
-                        );
-                        arena[dn_off..dn_off + MOE_PARAM_BYTES]
-                            .copy_from_slice(bytemuck::bytes_of(&dn));
-                    }
+                let nparams = 2 * gcount + usize::from(is_last);
+                if is_last {
+                    let cb = MoeCombineParams::new(
+                        e as u32,
+                        out_off,
+                        routes.topk,
+                        tokens as u32,
+                        cap as u32,
+                        (2 * cap) as u32,
+                    );
+                    let cb_off = 2 * gcount * stride;
+                    arena[cb_off..cb_off + MOE_PARAM_BYTES]
+                        .copy_from_slice(bytemuck::bytes_of(&cb));
+                }
+                shared
+                    .queue
+                    .write_buffer(&moe_runner.params, 0, &arena[..nparams * stride]);
+                let bgs: &[wgpu::BindGroup] = if batch_mode {
+                    &moe_runner.batch_bgs
+                } else {
+                    &moe_runner.decode_bgs
+                };
+                if bgs.len() != shared_moe.shards.len() {
+                    return Err(EngineError::Inference(
+                        "MoE bind groups do not match expert pool shards".to_string(),
+                    ));
+                }
+                let mut encoder =
+                    shared
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("loki-moe-ffn-wave"),
+                        });
+                // Raw kernels map 8 rows per workgroup (8 x 32 lanes, 8 values
+                // per lane per 256-value chunk); packed kernels keep 1 row.
+                let (gu_gx, gu_gy, dn_gx, dn_gy) = match layout.storage {
                     ExpertStorageMode::Raw(_) => {
-                        let gu = MoeRawParams::gate_up(
-                            ffe as u32,
-                            e as u32,
-                            in_off,
-                            gate_off,
-                            up_off,
-                            group.pair_start,
-                            group.pair_len,
-                            layout.row_words_embd,
-                        );
-                        arena[gu_off..gu_off + MOE_PARAM_BYTES]
-                            .copy_from_slice(bytemuck::bytes_of(&gu));
-                        let dn = MoeRawParams::down(
-                            e as u32,
-                            ffe as u32,
-                            down_off,
-                            group.pair_start,
-                            group.pair_len,
-                            layout.row_words_ff,
-                        );
-                        arena[dn_off..dn_off + MOE_PARAM_BYTES]
-                            .copy_from_slice(bytemuck::bytes_of(&dn));
+                        let (gx, gy) = super::row_grid(ffe.div_ceil(8));
+                        let (dx, dy) = super::row_grid(e.div_ceil(8));
+                        (gx, gy, dx, dy)
+                    }
+                    ExpertStorageMode::Packed(_) => {
+                        let (gx, gy) = super::row_grid(ffe);
+                        let (dx, dy) = super::row_grid(e);
+                        (gx, gy, dx, dy)
+                    }
+                };
+                for (j, group) in wave.iter().enumerate() {
+                    let shard = slots[j].shard as usize;
+                    let bg = &bgs[shard];
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("loki-moe-gate-up"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(&shared_moe.pipelines.gate_up);
+                        pass.set_bind_group(0, bg, &[(2 * j * stride) as u32]);
+                        pass.dispatch_workgroups(gu_gx.max(1), gu_gy.max(1), group.pair_len.max(1));
+                    }
+                    {
+                        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("loki-moe-down"),
+                            timestamp_writes: None,
+                        });
+                        pass.set_pipeline(&shared_moe.pipelines.down);
+                        pass.set_bind_group(0, bg, &[((2 * j + 1) * stride) as u32]);
+                        pass.dispatch_workgroups(dn_gx.max(1), dn_gy.max(1), group.pair_len.max(1));
                     }
                 }
-            }
-            let nparams = 2 * gcount + usize::from(is_last);
-            if is_last {
-                let cb = MoeCombineParams::new(
-                    e as u32,
-                    out_off,
-                    routes.topk,
-                    tokens as u32,
-                    cap as u32,
-                    (2 * cap) as u32,
-                );
-                let cb_off = 2 * gcount * stride;
-                arena[cb_off..cb_off + MOE_PARAM_BYTES].copy_from_slice(bytemuck::bytes_of(&cb));
-            }
-            shared
-                .queue
-                .write_buffer(&moe_runner.params, 0, &arena[..nparams * stride]);
-            let bgs: &[wgpu::BindGroup] = if batch_mode {
-                &moe_runner.batch_bgs
-            } else {
-                &moe_runner.decode_bgs
-            };
-            if bgs.len() != shared_moe.shards.len() {
-                return Err(EngineError::Inference(
-                    "MoE bind groups do not match expert pool shards".to_string(),
-                ));
-            }
-            // Raw kernels map 8 rows per workgroup (8 x 32 lanes, 8 values per
-            // lane per 256-value chunk); packed kernels keep 1 row/workgroup.
-            let (gu_gx, gu_gy, dn_gx, dn_gy) = match layout.storage {
-                ExpertStorageMode::Raw(_) => {
-                    let (gx, gy) = super::row_grid(ffe.div_ceil(8));
-                    let (dx, dy) = super::row_grid(e.div_ceil(8));
-                    (gx, gy, dx, dy)
-                }
-                ExpertStorageMode::Packed(_) => {
-                    let (gx, gy) = super::row_grid(ffe);
-                    let (dx, dy) = super::row_grid(e);
-                    (gx, gy, dx, dy)
-                }
-            };
-            for (j, group) in wave.iter().enumerate() {
-                let shard = slots[j].shard as usize;
-                let bg = &bgs[shard];
-                {
+                if is_last {
                     let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("loki-moe-gate-up"),
+                        label: Some("loki-moe-combine"),
                         timestamp_writes: None,
                     });
-                    pass.set_pipeline(&shared_moe.pipelines.gate_up);
-                    pass.set_bind_group(0, bg, &[(2 * j * stride) as u32]);
-                    pass.dispatch_workgroups(gu_gx.max(1), gu_gy.max(1), group.pair_len.max(1));
+                    pass.set_pipeline(&shared_moe.pipelines.combine);
+                    pass.set_bind_group(0, &bgs[0], &[(2 * gcount * stride) as u32]);
+                    pass.dispatch_workgroups((tokens as u32).max(1), 1, 1);
                 }
-                {
-                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("loki-moe-down"),
-                        timestamp_writes: None,
-                    });
-                    pass.set_pipeline(&shared_moe.pipelines.down);
-                    pass.set_bind_group(0, bg, &[((2 * j + 1) * stride) as u32]);
-                    pass.dispatch_workgroups(dn_gx.max(1), dn_gy.max(1), group.pair_len.max(1));
-                }
-            }
-            if is_last {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("loki-moe-combine"),
-                    timestamp_writes: None,
-                });
-                pass.set_pipeline(&shared_moe.pipelines.combine);
-                pass.set_bind_group(0, &bgs[0], &[(2 * gcount * stride) as u32]);
-                pass.dispatch_workgroups((tokens as u32).max(1), 1, 1);
-            }
-            let submission = shared.queue.submit(Some(encoder.finish()));
-            perf.add_ffn_encode_submit(elapsed_ns(t_ffn));
-            perf.note_wave_submit();
-            if use_ring {
-                {
-                    let ring = cache_state
-                        .upload_ring
-                        .as_mut()
-                        .ok_or_else(|| EngineError::Inference("MoE upload ring missing".into()))?;
-                    for &(_, ridx) in &ring_staged {
-                        ring.mark_submitted(ridx, submission.clone());
-                    }
-                }
-                for _ in 0..ring_staged.len() {
-                    cache_state.experts.note_upload(slot_bytes);
-                }
-                perf.add_ring_misses(ring_staged.len() as u64);
+                shared.queue.submit(Some(encoder.finish()));
+                perf.add_ffn_encode_submit(elapsed_ns(t_ffn));
+                perf.note_wave_submit();
+                waves_submitted += 1;
+                Ok(())
+            })();
+            if let Err(err) = wave_result {
                 ring_staged.clear();
-            } else {
-                ring_staged.clear();
+                if let Some(ring) = cache_state.upload_ring.as_mut() {
+                    ring.abort_all_mapped();
+                }
+                if cache_state.poisoned.is_none() {
+                    cache_state.poisoned = Some(err.to_string());
+                }
+                return Err(err);
             }
             g0 = g1;
+        }
+        if waves_submitted > 0 {
+            perf.note_ffn_submit();
         }
         Ok(())
     }
@@ -2528,6 +2736,20 @@ mod tests_more {
         );
         assert!(st_tiny.waves > st_full.waves, "{st_tiny:?} vs {st_full:?}");
         assert!(st_tiny.evictions > 0 && st_tiny.uploads == st_tiny.misses);
+        // L4: `ffn_submits` counts MoE FFN calls once each (after all waves),
+        // while every wave still submits its own compute command buffer.
+        let perf_full = full.moe_perf_stats().unwrap();
+        let perf_tiny = tiny.moe_perf_stats().unwrap();
+        assert!(
+            perf_full.ffn_submits > 0 && perf_full.wave_submits > perf_full.ffn_submits,
+            "expected multi-wave FFN calls: {perf_full:?}"
+        );
+        assert!(
+            perf_tiny.ffn_submits > 0 && perf_tiny.wave_submits > perf_tiny.ffn_submits,
+            "expected multi-wave FFN calls: {perf_tiny:?}"
+        );
+        assert!(perf_full.upload_submits <= perf_full.wave_submits);
+        assert!(perf_tiny.upload_submits <= perf_tiny.wave_submits);
     }
 
     #[test]
@@ -2852,6 +3074,8 @@ mod tests_audit {
             gate_type: Some("Q4_K".into()),
             down_type: Some("Q6_K".into()),
             slot_bytes: Some(4096),
+            upload_ring_slots: Some(8),
+            upload_ring_bytes: Some(32768),
             poisoned: None,
         };
         let healthy = serde_json::to_value(&stats).unwrap();
@@ -2863,6 +3087,8 @@ mod tests_audit {
         assert_eq!(healthy["gate_type"], "Q4_K");
         assert_eq!(healthy["down_type"], "Q6_K");
         assert_eq!(healthy["slot_bytes"], 4096);
+        assert_eq!(healthy["upload_ring_slots"], 8);
+        assert_eq!(healthy["upload_ring_bytes"], 32768);
         assert!(healthy.get("poisoned").is_none());
         let mut bad = stats.clone();
         bad.poisoned = Some("pack failed: boom".into());
@@ -4587,6 +4813,71 @@ mod tests_ring {
     use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
     use loki_gguf::GgmlType;
 
+    fn raw_mixed_fixture(
+        tag: &str,
+        e: usize,
+        ffe: usize,
+        topk: Option<usize>,
+    ) -> (
+        Arc<GgufFile>,
+        crate::config::ModelConfig,
+        ExpertStorageMode,
+        u64,
+    ) {
+        let mut spec = TinyMoeSpec::raw_moe_with_dims(
+            "qwen3moe",
+            GgmlType::Q4_K,
+            GgmlType::Q4_K,
+            GgmlType::Q6_K,
+            e,
+            ffe,
+        );
+        if let Some(k) = topk {
+            spec.n_expert_used = k;
+        }
+        let (gguf, cfg) = write_tiny_moe_model_in_memory(tag, &spec);
+        let gguf = Arc::new(gguf);
+        let storage =
+            resolve_expert_storage(&gguf, &cfg, MoeExpertFormat::Auto, GpuWeightFormat::F16)
+                .unwrap();
+        let layout = ExpertSlotLayout::from_storage(&cfg, storage).unwrap();
+        (gguf, cfg, storage, layout.slot_bytes)
+    }
+
+    fn lock_raw<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    struct EnvGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let previous = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    struct ProfileOverrideGuard;
+
+    impl Drop for ProfileOverrideGuard {
+        fn drop(&mut self) {
+            crate::moe_perf::TEST_PROFILE_OVERRIDE.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     #[test]
     fn moe_upload_ring_lifecycle_wrap_abort_and_copy() {
         if skip("moe_upload_ring_lifecycle_wrap_abort_and_copy") {
@@ -4601,6 +4892,7 @@ mod tests_ring {
         assert_eq!(ring.slots(), 2);
         assert_eq!(ring.slot_bytes(), slot_bytes);
         assert!(!ring.has_in_flight());
+        assert_eq!(ring.mapped_count(), 2);
 
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("loki-upload-ring-test-dst"),
@@ -4653,12 +4945,16 @@ mod tests_ring {
         .unwrap();
         let sub1 = queue.submit(Some(enc.finish()));
         ring.mark_submitted(i1, sub1);
+        assert_eq!(ring.inflight_reuses(), 0);
         assert_eq!(ring.stalls(), 0);
 
-        // Wrap to slot 0: waits for sub0 (stall) and remaps cleanly.
+        // Wrap to slot 0: reuses an InFlight slot; only a slow wait counts as a
+        // stall (a tiny copy may already be complete -> inflight_reuses still
+        // increments, stalls <= inflight_reuses).
         let i2 = ring.acquire(&device).unwrap();
         assert_eq!(i2, 0);
-        assert_eq!(ring.stalls(), 1);
+        assert_eq!(ring.inflight_reuses(), 1);
+        assert!(ring.stalls() <= ring.inflight_reuses());
         ring.with_mapped_mut(i2, |dst| dst.copy_from_slice(&p2))
             .unwrap();
         ring.finish(i2).unwrap();
@@ -4676,14 +4972,17 @@ mod tests_ring {
         let sub2 = queue.submit(Some(enc.finish()));
         ring.mark_submitted(i2, sub2);
 
-        // Wrap to slot 1 (stall for sub1) and abort a mapped slot: it unmaps
+        // Wrap to slot 1 (reuse sub1) and abort a mapped slot: it unmaps
         // cleanly. Then use a fresh ring to exercise the Idle remap path.
         let i3 = ring.acquire(&device).unwrap();
         assert_eq!(i3, 1);
-        assert_eq!(ring.stalls(), 2);
+        assert_eq!(ring.inflight_reuses(), 2);
         ring.with_mapped_mut(i3, |dst| dst[0] = 0xEE).unwrap();
         ring.abort(&device, i3);
         let _ = device.poll(wgpu::Maintain::Wait);
+        ring.wait_all(&device);
+        assert!(!ring.has_in_flight());
+        assert_eq!(ring.mapped_count(), 0);
 
         let mut ring2 = MoeUploadRing::new(&device, slot_bytes, 2).unwrap();
         let a0 = ring2.acquire(&device).unwrap();
@@ -4692,13 +4991,16 @@ mod tests_ring {
             .with_mapped_mut(a0, |dst| dst.copy_from_slice(&p0))
             .unwrap();
         ring2.abort(&device, a0);
+        assert_eq!(ring2.mapped_count(), 1, "other slot remains initial-mapped");
         let a1 = ring2.acquire(&device).unwrap();
         assert_eq!(a1, 1);
         ring2.abort(&device, a1);
         let a2 = ring2.acquire(&device).unwrap();
         assert_eq!(a2, 0, "round-robin returns to the aborted idle slot");
         assert_eq!(ring2.stalls(), 0, "idle slot remap is not a stall");
+        assert_eq!(ring2.inflight_reuses(), 0);
         ring2.finish(a2).unwrap();
+        assert_eq!(ring2.mapped_count(), 0);
         drop(ring2);
 
         let (tx, rx) = std::sync::mpsc::channel();
@@ -4733,20 +5035,8 @@ mod tests_ring {
         let _serial = GPU_MOE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let spec = TinyMoeSpec::raw_moe_with_dims(
-            "qwen3moe",
-            GgmlType::Q4_K,
-            GgmlType::Q4_K,
-            GgmlType::Q6_K,
-            512,
-            768,
-        );
-        let (gguf, cfg) = write_tiny_moe_model_in_memory("raw-ring-parity", &spec);
-        let gguf = Arc::new(gguf);
+        let (gguf, cfg, storage, slot) = raw_mixed_fixture("raw-ring-parity", 512, 768, None);
         let fmt = GpuWeightFormat::F16;
-        let storage = resolve_expert_storage(&gguf, &cfg, MoeExpertFormat::Auto, fmt).unwrap();
-        let layout = ExpertSlotLayout::from_storage(&cfg, storage).unwrap();
-        let slot = layout.slot_bytes;
         // Tiny 2-slot cache => wave_cap=2, ring depth=min(2,8)=2: every layer
         // wave has up to 2 misses (multi-miss wave) and wraps the ring.
         let cache_bytes = 2 * slot;
@@ -4771,15 +5061,23 @@ mod tests_ring {
         let fb_st = fallback.moe_cache_stats().unwrap();
         let fb_perf = fallback.moe_perf_stats().unwrap();
         assert_eq!(fb_st.slots, 2);
+        assert_eq!(fb_st.upload_ring_slots, Some(2));
+        assert_eq!(fb_st.upload_ring_bytes, Some(2 * slot));
         assert!(fb_st.uploads > 0 && fb_st.evictions > 0, "{fb_st:?}");
         assert_eq!(fb_st.uploads, fb_st.misses);
         assert_eq!(fb_st.uploaded_bytes, fb_st.misses * slot);
         assert_eq!(fb_perf.upload_ring_misses, 0);
         assert_eq!(fb_perf.upload_ring_fallbacks, fb_st.uploads);
         assert_eq!(fb_perf.upload_ring_stalls, 0);
+        assert_eq!(fb_perf.upload_ring_inflight_reuses, 0);
+        assert_eq!(fb_perf.upload_submits, 0);
         assert!(fb_perf.router_syncs > 0 && fb_perf.ffn_submits > 0);
         assert!(fb_perf.wave_submits >= fb_perf.ffn_submits);
         assert_eq!(fb_perf.fast_calls, 0);
+        {
+            let state = lock_raw(&fallback.moe.as_ref().unwrap().state);
+            assert!(state.upload_ring.is_none());
+        }
 
         let ring_shared = moe_shared_storage(
             &gguf,
@@ -4799,21 +5097,583 @@ mod tests_ring {
         let st = ring_shared.moe_cache_stats().unwrap();
         let perf = ring_shared.moe_perf_stats().unwrap();
         assert_eq!(st.slots, 2);
+        assert_eq!(st.upload_ring_slots, Some(2));
         assert!(st.uploads > 0 && st.evictions > 0, "{st:?}");
         assert_eq!(st.uploads, st.misses);
         assert_eq!(st.uploaded_bytes, st.misses * slot);
         assert_eq!(perf.upload_ring_fallbacks, 0);
         assert_eq!(perf.upload_ring_misses, st.uploads);
+        assert!(perf.upload_submits > 0, "{perf:?}");
+        assert!(perf.upload_submits <= perf.wave_submits, "{perf:?}");
         assert!(
-            perf.upload_ring_stalls > 0,
-            "tiny ring wrapping across waves should wait at least once: {perf:?}"
+            perf.upload_ring_inflight_reuses > 0,
+            "tiny ring wrapping should reuse InFlight slots: {perf:?}"
         );
+        assert!(perf.upload_ring_stalls <= perf.upload_ring_inflight_reuses);
         assert_eq!(perf.fast_layers, 0);
         assert_eq!(perf.fast_calls, 0);
         assert_eq!(perf.fast_submits, 0);
         assert!(perf.router_syncs > 0 && perf.ffn_submits > 0);
         assert!(perf.wave_submits >= perf.ffn_submits);
-        let state = ring_shared.moe.as_ref().unwrap().state.lock().unwrap();
-        assert!(state.upload_ring.is_some());
+        let (_info2, device, _queue) = crate::gpu::test_shared_device().unwrap();
+        {
+            let mut state = lock_raw(&ring_shared.moe.as_ref().unwrap().state);
+            let ring = state.upload_ring.as_mut().unwrap();
+            assert_eq!(ring.mapped_count(), 0);
+            ring.wait_all(&device);
+            assert!(!ring.has_in_flight());
+        }
+    }
+
+    #[test]
+    fn moe_raw_upload_ring_mixed_ring_and_fallback_waves() {
+        if skip("moe_raw_upload_ring_mixed_ring_and_fallback_waves") {
+            return;
+        }
+        let _serial = GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // top-1 routing with 4 experts per layer and a 4-slot cache (wave cap
+        // 4, forced ring depth 2): the 6-token batch prefill wave groups >=3
+        // distinct experts per layer (> ring depth -> fallback), and because
+        // the pool is smaller than the 8-key space, single-token decode waves
+        // miss and fit the ring (ring upload).
+        let (gguf, cfg, storage, slot) = raw_mixed_fixture("raw-ring-mixed", 256, 256, Some(1));
+        let fmt = GpuWeightFormat::F16;
+        let cache_bytes = 4 * slot;
+        let prompt = prompt_tokens(6);
+        let decode = decode_tokens(4);
+
+        let fallback = {
+            let _ring_off = TestUploadRingDisabled::set();
+            moe_shared_storage(
+                &gguf,
+                &cfg,
+                fmt,
+                storage,
+                KvCacheType::F16,
+                1,
+                cfg.n_layer,
+                cache_bytes,
+            )
+        };
+        let (fb_pre, fb_dec) = run_solo(&fallback, &prompt, &decode);
+
+        let ring_shared = {
+            let _ring_slots = TestUploadRingSlots::set(2);
+            moe_shared_storage(
+                &gguf,
+                &cfg,
+                fmt,
+                storage,
+                KvCacheType::F16,
+                1,
+                cfg.n_layer,
+                cache_bytes,
+            )
+        };
+        let (pre, dec) = run_solo(&ring_shared, &prompt, &decode);
+        assert_bits_eq(&pre, &fb_pre, "mixed ring/fallback prefill");
+        for (i, (a, b)) in dec.iter().zip(fb_dec.iter()).enumerate() {
+            assert_bits_eq(a, b, &format!("mixed ring/fallback decode {i}"));
+        }
+        let st = ring_shared.moe_cache_stats().unwrap();
+        let perf = ring_shared.moe_perf_stats().unwrap();
+        assert!(st.misses >= 4, "{st:?}");
+        assert_eq!(st.uploads, st.misses);
+        assert_eq!(st.uploaded_bytes, st.misses * slot);
+        assert!(perf.upload_ring_misses > 0, "{perf:?}");
+        assert!(perf.upload_ring_fallbacks > 0, "{perf:?}");
+        assert_eq!(
+            perf.upload_ring_misses + perf.upload_ring_fallbacks,
+            st.misses,
+            "{perf:?} {st:?}"
+        );
+        assert!(perf.upload_submits > 0 && perf.upload_submits <= perf.wave_submits);
+        assert!(perf.wave_submits >= perf.ffn_submits);
+        assert_eq!(perf.fast_calls, 0);
+        let fb_st = fallback.moe_cache_stats().unwrap();
+        let fb_perf = fallback.moe_perf_stats().unwrap();
+        assert_eq!(fb_perf.upload_ring_misses, 0);
+        assert_eq!(fb_perf.upload_ring_fallbacks, fb_st.uploads);
+        assert_eq!(fb_perf.upload_submits, 0);
+        let state = lock_raw(&ring_shared.moe.as_ref().unwrap().state);
+        assert_eq!(state.upload_ring.as_ref().unwrap().mapped_count(), 0);
+        assert!(st.poisoned.is_none());
+    }
+
+    #[test]
+    fn moe_gpu_upload_ring_error_paths_poison_cleanly() {
+        if skip("moe_gpu_upload_ring_error_paths_poison_cleanly") {
+            return;
+        }
+        let _serial = GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (gguf, cfg, storage, slot) = raw_mixed_fixture("raw-ring-errors", 256, 256, None);
+        let fmt = GpuWeightFormat::F16;
+
+        // 1) Fail after acquire_wave before any ring/copy work: poison, 0
+        // uploads, ring clean, next call poisoned.
+        let after_acquire = moe_shared_storage(
+            &gguf,
+            &cfg,
+            fmt,
+            storage,
+            KvCacheType::F16,
+            1,
+            cfg.n_layer,
+            full_budget(),
+        );
+        assert!(after_acquire
+            .set_test_moe_fail_after_acquire(Some("injected after-acquire error".into())));
+        let mut r = after_acquire.create_runner(0).unwrap();
+        let err = r.forward_token(3, 0).unwrap_err().to_string();
+        assert!(err.contains("injected after-acquire error"), "{err}");
+        let st = after_acquire.moe_cache_stats().unwrap();
+        assert!(st
+            .poisoned
+            .as_deref()
+            .is_some_and(|m| m.contains("injected after-acquire error")));
+        assert_eq!(st.uploads, 0);
+        assert_eq!(st.uploaded_bytes, 0);
+        let perf = after_acquire.moe_perf_stats().unwrap();
+        assert_eq!(perf.upload_ring_misses, 0);
+        assert_eq!(perf.upload_ring_fallbacks, 0);
+        assert_eq!(perf.upload_submits, 0);
+        {
+            let state = lock_raw(&after_acquire.moe.as_ref().unwrap().state);
+            let ring = state.upload_ring.as_ref().unwrap();
+            assert_eq!(ring.mapped_count(), 0);
+            assert!(!ring.has_in_flight());
+        }
+        let err = r.forward_token(4, 0).unwrap_err().to_string();
+        assert!(err.contains("poisoned"), "{err}");
+
+        // 2) Mid-wave staging failure: miss 0 stages/finalizes in ring slot 0,
+        // miss 1 fails via the copy hook -> all staged ring slots cleaned, no
+        // submit/uploads, cache poisoned.
+        let mid_stage = moe_shared_storage(
+            &gguf,
+            &cfg,
+            fmt,
+            storage,
+            KvCacheType::F16,
+            1,
+            cfg.n_layer,
+            full_budget(),
+        );
+        assert!(mid_stage.set_test_moe_copy_failure_after(1, "injected second-miss failure".into()));
+        let mut r = mid_stage.create_runner(0).unwrap();
+        let err = r.forward_token(3, 0).unwrap_err().to_string();
+        assert!(err.contains("injected second-miss failure"), "{err}");
+        let st = mid_stage.moe_cache_stats().unwrap();
+        assert!(st
+            .poisoned
+            .as_deref()
+            .is_some_and(|m| m.contains("injected second-miss failure")));
+        assert_eq!(st.uploads, 0, "{st:?}");
+        assert_eq!(st.uploaded_bytes, 0, "{st:?}");
+        let perf = mid_stage.moe_perf_stats().unwrap();
+        assert_eq!(perf.upload_ring_misses, 0);
+        assert_eq!(perf.upload_ring_fallbacks, 0);
+        assert_eq!(perf.upload_submits, 0);
+        {
+            let state = lock_raw(&mid_stage.moe.as_ref().unwrap().state);
+            let ring = state.upload_ring.as_ref().unwrap();
+            assert_eq!(ring.mapped_count(), 0);
+            assert!(!ring.has_in_flight());
+        }
+        assert!(r
+            .forward_token(4, 0)
+            .unwrap_err()
+            .to_string()
+            .contains("poisoned"));
+
+        // 3) Failure after the copy-only submission/mark, before compute:
+        // uploads committed/counted, poisoned fail-stop, ring has no mapped
+        // slot and the tracked copy submission completes cleanly.
+        let before_compute = moe_shared_storage(
+            &gguf,
+            &cfg,
+            fmt,
+            storage,
+            KvCacheType::F16,
+            1,
+            cfg.n_layer,
+            full_budget(),
+        );
+        assert!(before_compute
+            .set_test_moe_fail_before_compute_submit(Some("injected pre-compute error".into())));
+        let mut r = before_compute.create_runner(0).unwrap();
+        let err = r.forward_token(3, 0).unwrap_err().to_string();
+        assert!(err.contains("injected pre-compute error"), "{err}");
+        let st = before_compute.moe_cache_stats().unwrap();
+        assert!(st
+            .poisoned
+            .as_deref()
+            .is_some_and(|m| m.contains("injected pre-compute error")));
+        assert_eq!(st.uploads, st.misses, "{st:?}");
+        assert!(st.uploads >= 1);
+        assert_eq!(st.uploaded_bytes, st.misses * slot);
+        let perf = before_compute.moe_perf_stats().unwrap();
+        assert_eq!(perf.upload_submits, 1, "{perf:?}");
+        assert_eq!(perf.upload_ring_misses, st.uploads, "{perf:?}");
+        let (_info, device, _queue) = crate::gpu::test_shared_device().unwrap();
+        {
+            let mut state = lock_raw(&before_compute.moe.as_ref().unwrap().state);
+            let ring = state.upload_ring.as_mut().unwrap();
+            assert_eq!(ring.mapped_count(), 0);
+            ring.wait_all(&device);
+            assert!(!ring.has_in_flight());
+        }
+        assert!(r
+            .forward_token(4, 0)
+            .unwrap_err()
+            .to_string()
+            .contains("poisoned"));
+    }
+
+    #[test]
+    fn moe_gpu_ring_panic_poisons_cache_and_unmaps_slots() {
+        if skip("moe_gpu_ring_panic_poisons_cache_and_unmaps_slots") {
+            return;
+        }
+        let _serial = GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (gguf, cfg, storage, _slot) = raw_mixed_fixture("raw-ring-panic", 256, 256, None);
+        let fmt = GpuWeightFormat::F16;
+
+        // Panic after acquire_wave: mutex poison must fail-stop subsequent
+        // calls instead of silently recovering stale cache membership.
+        let shared = moe_shared_storage(
+            &gguf,
+            &cfg,
+            fmt,
+            storage,
+            KvCacheType::F16,
+            1,
+            cfg.n_layer,
+            full_budget(),
+        );
+        assert!(shared.set_test_moe_panic_after_acquire(true));
+        let mut runner = shared.create_runner(0).unwrap();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = runner.forward_token(3, 0);
+        }));
+        assert!(panicked.is_err());
+        let err = runner.forward_token(3, 0).unwrap_err().to_string();
+        assert!(err.contains("poisoned"), "{err}");
+        let st = shared.moe_cache_stats().unwrap();
+        assert!(
+            st.poisoned
+                .as_deref()
+                .is_some_and(|m| m.contains("mutex poisoned") || m.contains("panic")),
+            "{st:?}"
+        );
+        {
+            let state = lock_raw(&shared.moe.as_ref().unwrap().state);
+            let ring = state.upload_ring.as_ref().unwrap();
+            assert_eq!(ring.mapped_count(), 0);
+            assert!(!ring.has_in_flight());
+        }
+
+        // Panic while a ring slot is mapped (inside with_mapped_mut): the next
+        // lock recovery must mark poisoned and unmap the mapped ring slot.
+        let shared2 = moe_shared_storage(
+            &gguf,
+            &cfg,
+            fmt,
+            storage,
+            KvCacheType::F16,
+            1,
+            cfg.n_layer,
+            full_budget(),
+        );
+        assert!(shared2.set_test_moe_panic_during_ring_copy(true));
+        let mut runner2 = shared2.create_runner(0).unwrap();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = runner2.forward_token(3, 0);
+        }));
+        assert!(panicked.is_err());
+        // First post-panic lock marks poisoned and aborts mapped ring slots.
+        let st = shared2.moe_cache_stats().unwrap();
+        assert!(
+            st.poisoned
+                .as_deref()
+                .is_some_and(|m| m.contains("mutex poisoned") || m.contains("panic")),
+            "{st:?}"
+        );
+        {
+            let mut state = lock_raw(&shared2.moe.as_ref().unwrap().state);
+            let ring = state.upload_ring.as_mut().unwrap();
+            assert_eq!(ring.mapped_count(), 0, "mapped ring slot must be unmapped");
+            assert!(!ring.has_in_flight());
+        }
+        let err = runner2.forward_token(4, 0).unwrap_err().to_string();
+        assert!(err.contains("poisoned"), "{err}");
+    }
+
+    #[test]
+    fn moe_gpu_upload_ring_concurrent_runners_match_serial() {
+        if skip("moe_gpu_upload_ring_concurrent_runners_match_serial") {
+            return;
+        }
+        let _serial = GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (gguf, cfg, storage, slot) = raw_mixed_fixture("raw-ring-threads", 256, 256, None);
+        let fmt = GpuWeightFormat::F16;
+        let prompt_a = vec![3u32, 7, 11, 2, 5, 9];
+        let decode_a = vec![17u32, 24, 31, 38];
+        let prompt_b = vec![1u32, 4, 8, 12, 6, 10];
+        let decode_b = vec![21u32, 28, 35, 42];
+        let reference = moe_shared_storage(
+            &gguf,
+            &cfg,
+            fmt,
+            storage,
+            KvCacheType::F16,
+            1,
+            cfg.n_layer,
+            full_budget(),
+        );
+        let (pre_a_ref, dec_a_ref) = run_solo(&reference, &prompt_a, &decode_a);
+        let (pre_b_ref, dec_b_ref) = run_solo(&reference, &prompt_b, &decode_b);
+
+        // Two runners share one 4-slot cache + ring; both threads force misses
+        // and evictions concurrently while the cache mutex/ring serialize waves.
+        let shared = moe_shared_storage(
+            &gguf,
+            &cfg,
+            fmt,
+            storage,
+            KvCacheType::F16,
+            2,
+            cfg.n_layer,
+            4 * slot,
+        );
+        let spawn_run = |slot_id: usize, prompt: Vec<u32>, decode: Vec<u32>| {
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                let mut r = shared.create_runner(slot_id).unwrap();
+                let pre = r.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
+                let mut dec = Vec::new();
+                for (i, &tok) in decode.iter().enumerate() {
+                    dec.push(r.forward_token(tok, prompt.len() + i).unwrap().to_vec());
+                }
+                (pre, dec)
+            })
+        };
+        let ha = spawn_run(0, prompt_a.clone(), decode_a.clone());
+        let hb = spawn_run(1, prompt_b.clone(), decode_b.clone());
+        let (pre_a, dec_a) = ha.join().expect("runner A panicked");
+        let (pre_b, dec_b) = hb.join().expect("runner B panicked");
+        assert_bits_eq(&pre_a, &pre_a_ref, "concurrent ring slot0 prefill");
+        assert_bits_eq(&pre_b, &pre_b_ref, "concurrent ring slot1 prefill");
+        for i in 0..decode_a.len() {
+            assert_bits_eq(
+                &dec_a[i],
+                &dec_a_ref[i],
+                &format!("concurrent ring slot0 decode {i}"),
+            );
+            assert_bits_eq(
+                &dec_b[i],
+                &dec_b_ref[i],
+                &format!("concurrent ring slot1 decode {i}"),
+            );
+        }
+        let st = shared.moe_cache_stats().unwrap();
+        let perf = shared.moe_perf_stats().unwrap();
+        assert!(st.poisoned.is_none(), "{st:?}");
+        assert!(st.uploads > 0 && st.evictions > 0, "{st:?}");
+        assert_eq!(st.uploads, st.misses);
+        assert_eq!(st.uploaded_bytes, st.misses * slot);
+        assert_eq!(perf.upload_ring_misses, st.uploads);
+        assert_eq!(perf.upload_ring_fallbacks, 0);
+        assert!(perf.upload_submits > 0 && perf.upload_submits <= perf.wave_submits);
+        let (_info, device, _queue) = crate::gpu::test_shared_device().unwrap();
+        let mut state = lock_raw(&shared.moe.as_ref().unwrap().state);
+        let ring = state.upload_ring.as_mut().unwrap();
+        assert_eq!(ring.mapped_count(), 0);
+        ring.wait_all(&device);
+        assert!(!ring.has_in_flight());
+    }
+
+    #[test]
+    fn moe_gpu_packed_upload_ring_vs_fallback_parity() {
+        if skip("moe_gpu_packed_upload_ring_vs_fallback_parity") {
+            return;
+        }
+        let _serial = GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let spec = TinyMoeSpec::small("qwen3moe", GgmlType::F32);
+        let (gguf, cfg) = write_tiny_moe_model_in_memory("packed-ring-parity", &spec);
+        let gguf = Arc::new(gguf);
+        let fmt = GpuWeightFormat::F16;
+        let storage = ExpertStorageMode::Packed(fmt);
+        let layout = ExpertSlotLayout::from_storage(&cfg, storage).unwrap();
+        let slot = layout.slot_bytes;
+        let cache_bytes = 2 * slot;
+        let prompt = prompt_tokens(6);
+        let decode = decode_tokens(6);
+        let fallback = {
+            let _ring_off = TestUploadRingDisabled::set();
+            moe_shared_storage(
+                &gguf,
+                &cfg,
+                fmt,
+                storage,
+                KvCacheType::F16,
+                1,
+                cfg.n_layer,
+                cache_bytes,
+            )
+        };
+        let (fb_pre, fb_dec) = run_solo(&fallback, &prompt, &decode);
+        let ring_shared = moe_shared_storage(
+            &gguf,
+            &cfg,
+            fmt,
+            storage,
+            KvCacheType::F16,
+            1,
+            cfg.n_layer,
+            cache_bytes,
+        );
+        let (pre, dec) = run_solo(&ring_shared, &prompt, &decode);
+        assert_bits_eq(&pre, &fb_pre, "packed ring vs fallback prefill");
+        for (i, (a, b)) in dec.iter().zip(fb_dec.iter()).enumerate() {
+            assert_bits_eq(a, b, &format!("packed ring vs fallback decode {i}"));
+        }
+        let st = ring_shared.moe_cache_stats().unwrap();
+        let perf = ring_shared.moe_perf_stats().unwrap();
+        assert_eq!(st.storage.as_deref(), Some("packed"));
+        assert!(st.misses > 0 && st.uploads == st.misses, "{st:?}");
+        assert_eq!(st.uploaded_bytes, st.misses * slot);
+        assert_eq!(perf.upload_ring_fallbacks, 0);
+        assert_eq!(perf.upload_ring_misses, st.uploads);
+        assert!(perf.upload_submits > 0 && perf.upload_submits <= perf.wave_submits);
+        let fb_st = fallback.moe_cache_stats().unwrap();
+        let fb_perf = fallback.moe_perf_stats().unwrap();
+        assert_eq!(fb_perf.upload_ring_misses, 0);
+        assert_eq!(fb_perf.upload_ring_fallbacks, fb_st.uploads);
+        assert_eq!(fb_perf.upload_submits, 0);
+    }
+
+    #[test]
+    fn moe_gpu_upload_ring_env_zero_disables_ring_end_to_end() {
+        if skip("moe_gpu_upload_ring_env_zero_disables_ring_end_to_end") {
+            return;
+        }
+        let _serial = GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (gguf, cfg, storage, slot) = raw_mixed_fixture("raw-ring-env", 256, 256, None);
+        let fmt = GpuWeightFormat::F16;
+        let cache_bytes = 2 * slot;
+        let prompt = prompt_tokens(6);
+        let decode = decode_tokens(6);
+        let ring_shared = moe_shared_storage(
+            &gguf,
+            &cfg,
+            fmt,
+            storage,
+            KvCacheType::F16,
+            1,
+            cfg.n_layer,
+            cache_bytes,
+        );
+        let (pre_ref, dec_ref) = run_solo(&ring_shared, &prompt, &decode);
+        // Actual env path: LOKI_MOE_UPLOAD_RING=0 at context creation disables
+        // the ring (restore env immediately after creation).
+        let env_fallback = {
+            let _env = EnvGuard::set("LOKI_MOE_UPLOAD_RING", "0");
+            moe_shared_storage(
+                &gguf,
+                &cfg,
+                fmt,
+                storage,
+                KvCacheType::F16,
+                1,
+                cfg.n_layer,
+                cache_bytes,
+            )
+        };
+        {
+            let state = lock_raw(&env_fallback.moe.as_ref().unwrap().state);
+            assert!(
+                state.upload_ring.is_none(),
+                "LOKI_MOE_UPLOAD_RING=0 must skip ring creation"
+            );
+        }
+        let (pre, dec) = run_solo(&env_fallback, &prompt, &decode);
+        assert_bits_eq(&pre, &pre_ref, "env ring=0 vs ring prefill");
+        for (i, (a, b)) in dec.iter().zip(dec_ref.iter()).enumerate() {
+            assert_bits_eq(a, b, &format!("env ring=0 vs ring decode {i}"));
+        }
+        let st = env_fallback.moe_cache_stats().unwrap();
+        let perf = env_fallback.moe_perf_stats().unwrap();
+        assert!(st.uploads > 0 && st.uploads == st.misses, "{st:?}");
+        assert_eq!(st.uploaded_bytes, st.misses * slot);
+        assert_eq!(perf.upload_ring_misses, 0);
+        assert_eq!(perf.upload_ring_fallbacks, st.uploads);
+        assert_eq!(perf.upload_submits, 0);
+        let ring_perf = ring_shared.moe_perf_stats().unwrap();
+        assert!(ring_perf.upload_ring_misses > 0);
+        assert_eq!(ring_perf.upload_ring_fallbacks, 0);
+    }
+
+    #[test]
+    fn moe_gpu_profile_env_off_zero_on_nonzero() {
+        if skip("moe_gpu_profile_env_off_zero_on_nonzero") {
+            return;
+        }
+        let _serial = GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _profile_guard = ProfileOverrideGuard;
+        let (gguf, cfg, storage, slot) = raw_mixed_fixture("raw-ring-profile", 256, 256, None);
+        let fmt = GpuWeightFormat::F16;
+        // Small cache forces misses/pack/ring upload stages every wave.
+        let shared = moe_shared_storage(
+            &gguf,
+            &cfg,
+            fmt,
+            storage,
+            KvCacheType::F16,
+            1,
+            cfg.n_layer,
+            slot,
+        );
+        let prompt = prompt_tokens(4);
+        let decode = decode_tokens(2);
+
+        // Profile forced off: event counts on, all host ns timers zero.
+        crate::moe_perf::TEST_PROFILE_OVERRIDE.store(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = run_solo(&shared, &prompt, &decode);
+        let off = shared.moe_perf_stats().unwrap();
+        assert!(off.router_syncs > 0 && off.ffn_submits > 0 && off.wave_submits >= off.ffn_submits);
+        assert!(off.upload_submits > 0 && off.upload_ring_misses > 0);
+        assert_eq!(off.host_router_sync_ns, 0, "{off:?}");
+        assert_eq!(off.host_plan_ns, 0, "{off:?}");
+        assert_eq!(off.host_pack_copy_ns, 0, "{off:?}");
+        assert_eq!(off.host_upload_submit_ns, 0, "{off:?}");
+        assert_eq!(off.host_ffn_encode_submit_ns, 0, "{off:?}");
+
+        // Profile forced on: real forward populates all host-stage timers.
+        let base = shared.moe_perf_stats().unwrap();
+        crate::moe_perf::TEST_PROFILE_OVERRIDE.store(2, std::sync::atomic::Ordering::SeqCst);
+        let mut runner = shared.create_runner(0).unwrap();
+        let _ = runner.forward_token(3, 0).unwrap();
+        let now = shared.moe_perf_stats().unwrap();
+        assert!(now.router_syncs > base.router_syncs);
+        assert!(now.host_router_sync_ns > base.host_router_sync_ns);
+        assert!(now.host_plan_ns > base.host_plan_ns);
+        assert!(now.host_pack_copy_ns > base.host_pack_copy_ns);
+        assert!(now.host_upload_submit_ns > base.host_upload_submit_ns);
+        assert!(now.host_ffn_encode_submit_ns > base.host_ffn_encode_submit_ns);
     }
 }
