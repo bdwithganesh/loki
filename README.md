@@ -21,15 +21,20 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   (Qwen3), optional Q/K/V/O biases (Qwen2), tied embeddings, and top-k MoE routing (Qwen3-MoE /
   Mixtral). Runtime-dispatched **AVX-512** and **AVX2+FMA** dot kernels (x86_64; AVX-512 requires
   `avx512f`/`avx512bw`/`avx512dq`/`avx512vl` + AVX2/FMA, auto-selected ahead of AVX2+FMA, with a
-  `LOKI_SIMD=avx512|avx2|scalar` override for benchmarking) cover every block-quantized type
+  `LOKI_SIMD=avx512|avx2|scalar` override) cover every block-quantized type
   (`Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q8_0`/`Q8_1`/`Q8_K`, `Q2_K`–`Q6_K`, `IQ1_S`/`IQ1_M`,
   `IQ2_XXS`/`IQ2_XS`/`IQ2_S`, `IQ3_XXS`/`IQ3_S`, `IQ4_NL`/`IQ4_XS`, `MXFP4`/`NVFP4`, `Q1_0`/`Q2_0`,
-  `TQ1_0`/`TQ2_0`, `PTQ1_0`) plus element-wise `F32`/`F16`/`BF16`/`I8`/`I16`/`I32` (all 34 types on
-  AVX-512, including F16 via `vcvtph2ps`; AVX2 F16 still F16C-gated); AVX-512 also accelerates the
-  dequantized f32 batch dot and the five dequantize-row wideners (bit-exact). Only `I64`/`F64`
-  remain scalar, and non-x86_64 or non-AVX2+FMA hosts use the portable scalar fallback. See
-  [docs/CPU_AVX512.md](docs/CPU_AVX512.md) for design, kernel coverage, and benchmarks. Rayon is
-  used only for large projections such as the vocabulary head.
+  `TQ1_0`/`TQ2_0`, `PTQ1_0`) plus element-wise `F32`/`F16`/`BF16`/`I8`/`I16`/`I32` (all 34 types are
+  implementable on AVX-512, with F16 native via `vcvtph2ps`; AVX2 F16 remains F16C-gated). In
+  automatic mode, nine types that measured neutral/slower with 512-bit kernels on Zen 4
+  (`NVFP4`, `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ1_M`, `F16`, `BF16`, `I16`, `I32`) dispatch to
+  AVX2+FMA, while `LOKI_SIMD=avx512` forces AVX-512 for all 34 (`simd_backend_for(ty)` reports the
+  concrete choice). AVX-512 bit-exact dequantize-row wideners (`Q4_0`/`Q5_0`/`Q8_0`/`Q4_K`/`Q6_K`,
+  1.49–2.31× microbench) serve the batched row-reuse path, which also has an AVX-512 f32 batch-dot
+  variant (near parity with AVX2 on Zen 4; no standalone prefill speedup is claimed from it). Only
+  `I64`/`F64` remain scalar, and non-x86_64 or non-AVX2+FMA hosts use the portable scalar fallback.
+  See [docs/CPU_AVX512.md](docs/CPU_AVX512.md) for design, per-type coverage, auto/forced policy,
+  and benchmarks. Rayon is used only for large projections such as the vocabulary head.
 - **GPU inference (pure Rust, wgpu + WGSL)** for dense `llama`/`mistral`/`qwen2`/`qwen3` models:
   full transformer forward pass on the GPU (embedding, RMSNorm, projections, RoPE, KV cache,
   attention, SwiGLU, residuals, output head), with only logits copied back for sampling. Kernels are
@@ -849,22 +854,30 @@ runs; models converted with `loki quantize`):
   `quant::dot_simd_supported` (`F16` included only when F16C is detected).
 
 AVX-512 CPU kernels (release, Ryzen 9 7950X; full commands/tables in
-[docs/CPU_AVX512.md](docs/CPU_AVX512.md); shared machine, medians/ranges):
-- Per-type dot microbenchmark (~64 KiB row, weight GB/s): Q4_K 4.28→**7.84** (1.83×), Q5_K
-  3.88→**9.02** (2.33×), Q6_K 6.52→**10.52** (1.61×), Q8_0 11.29→**19.55** (1.73×), Q4_0
-  4.85→**8.74** (1.80×), IQ4_NL 4.80→**8.70** (1.81×); 26 of 34 types faster/equal, 8 LUT-heavy
-  or element-wise types 0.88–0.99× on Zen 4 (double-pumped 512-bit execution).
-- Qwen2.5-0.5B Q4_K_M CPU decode (64 tokens, ctx 512, `--runs 3`, three alternating trials):
-  baseline `8f69344` 89.02 tok/s, same binary `LOKI_SIMD=avx2` 84.22, `LOKI_SIMD=avx512`
-  **103.36 tok/s** (~1.16× baseline in this noisy trial set; a quieter two-round ABBA set measured
-  100.64 vs 83.69/83.42 tok/s, ~1.20×).
-- Synthetic Q4_K MoE fixture (147-token prompt, 64 decode tokens, `--runs 5`, synthetic only):
-  baseline 48.51 ms prefill / 28.27 ms decode, `LOKI_SIMD=avx2` 46.67 / 28.02, `LOKI_SIMD=avx512`
-  **38.64 / 24.39 ms** (**1.26× / 1.16×** vs baseline, 1.21× / 1.15× vs AVX2).
-- Greedy CPU outputs byte-identical to baseline on Qwen2.5-0.5B, Qwen3-0.6B, and SmolLM2-135M
-  (32- and 48-token prompts) and the synthetic MoE fixture (16 tokens); GPU 32-token output
-  unchanged. All 453 unit/integration + 2 doctests = 455 tests pass (2 ignored) with default
-  AVX-512, `LOKI_SIMD=avx2`, and `LOKI_SIMD=scalar`.
+[docs/CPU_AVX512.md](docs/CPU_AVX512.md); shared machine, trial results reported):
+- Per-type dot microbenchmark (working set row+x ≤256 KiB, L2-resident; GB/s counts combined
+  row+4*n bytes): Q4_K 34.72→**65.13** (1.88×), Q5_K 26.44→**61.57** (2.33×), Q6_K 38.24→**62.82**
+  (1.64×), Q8_0 53.46→**94.33** (1.76×), Q4_0 39.09→**70.77** (1.81×), IQ4_NL 38.87→**70.03**
+  (1.80×). 27 of 34 types measure ≥1.00× and 7 below 1.00× (`nvfp4` 0.95×, `iq2_xxs` 0.94×,
+  `iq2_xs` 0.95×, `iq3_xxs` 0.85×, `iq1_m` 0.89×, `bf16` 0.998×, `i32` 0.99×; `iq1_s`/`f16`/`i16`
+  neutral ~1.00×, `f32` 1.03×, `i8` 1.08×). Dequantize-row wideners are bit-exact and 1.49–2.31×
+  faster (`Q4_0`/`Q5_0`/`Q8_0`/`Q4_K`/`Q6_K`). Auto mode routes the five slower quant types plus
+  `F16`/`BF16`/`I16`/`I32` to AVX2; `LOKI_SIMD=avx512` forces all 34 onto AVX-512.
+- Qwen2.5-0.5B Q4_K_M CPU decode (64 tokens, ctx 512, `--runs 3`, two alternating trials;
+  trial medians → mean): baseline `8f69344` 85.31/88.64 → 86.97 tok/s; new auto 110.27/104.05 →
+  **107.16 tok/s** (1.23× baseline, 1.25× same-binary AVX2); `LOKI_SIMD=avx2` 85.24/86.53 → 85.88;
+  `LOKI_SIMD=avx512` 108.43/103.85 → 106.14 (1.22× baseline). Prompt (5-token) medians: baseline
+  59.7/56.8 ms, auto 42.9/49.4 ms.
+- Synthetic Q4_K MoE fixture (147-token prompt, 64 decode tokens, `--runs 5`, two alternating
+  trials, synthetic only; trial medians → mean): baseline 48.020/48.268 → 48.144 ms prefill and
+  28.034/28.245 → 28.139 ms decode; auto 41.151/41.446 → **41.298 ms** (1.17×) and 25.461/24.121 →
+  **24.791 ms** (1.14×); `LOKI_SIMD=avx2` 49.922 / 28.671 ms; forced `avx512` 40.230 / 24.957 ms
+  (1.20× / 1.13× baseline). vs same-binary AVX2: auto 1.21× prefill / 1.16× decode.
+- Greedy CPU outputs byte-identical across baseline, auto, `LOKI_SIMD=avx2`, and
+  `LOKI_SIMD=avx512` on Qwen2.5-0.5B, Qwen3-0.6B, and SmolLM2-135M (32- and 48-token prompts) and
+  the synthetic MoE fixture (16 tokens); GPU 32-token output unchanged. All 475 unit/integration +
+  2 doctests = 477 tests pass (2 ignored) with default auto, `LOKI_SIMD=avx2`, and
+  `LOKI_SIMD=scalar`.
 
 GPU decode dispatch fusion (paired release runs, Qwen2.5-0.5B, 64 tokens, ctx 512, shared machine
 so medians/ranges; baseline `c8ca8ed` vs fused `a805ea7`):
@@ -1562,8 +1575,11 @@ re-quantizer (metadata/tensor preservation, overwrite/same-path protection, row-
 small/large serial-parallel parity, recipe type promotion, fallback precedence/validation, strict
 incompatibility), CLI target/flag/recipe/fallback parsing, AVX-512/AVX2-vs-scalar
 dot kernels (all 34 types = 28 block-quant types on encoded random/edge/zero-scale blocks plus 6
-element-wise types with tail lengths), bit-exact AVX-512/AVX2 dequantize-row kernels, AVX-512 f32
-row dot, backend auto/override/env dispatch, and batch f32 dots, batched matmul vs per-token parity for several quant types,
+element-wise types with masked remainder lengths 1..131; `MXFP4` smallest-scale semantics and
+`F16`/`BF16` ±0/subnormal/±inf/NaN parity), bit-exact AVX-512/AVX2 dequantize-row kernels
+(1-block and 3-block rows for all five types, active-backend and public wrapper), AVX-512 f32 row
+dot and backend selector, auto-vs-forced per-type fallback dispatch, subprocess-isolated
+`LOKI_SIMD` env integration test, and batch f32 dots, batched matmul vs per-token parity for several quant types,
 the low-latency parallel pool, int8 KV quantization/dequantization bounds and zero/non-finite
 safety, CPU int8 attention parity vs f16, KV byte accounting for f16/int8, GPU-layer planner
 synthetic budgets/boundaries/format/KV-type effects, BPE/SPM tokenizers (including cached raw
