@@ -526,7 +526,11 @@ Unicode-scalar completion `text_offset`, LRU `storageBarrier`, and `open_with_li
 - **I/O is host-mediated and synchronous within the step.** Uploads wait on staging slots and use
   blocking `StagingRing` lifetimes; write-backs copy to a readback buffer and `poll(Wait)` before
   disk writes. There is no GPU-initiated NVMe path or overlapped prefetch thread in the KV paging
-  path (the separate `page_cache` overlapped pipeline is not wired into inference).
+  path (the separate `page_cache` overlapped pipeline is not wired into inference). The disk tier
+  here uses `loki-io`'s synchronous `AlignedFile`/`IoBatch`/`IoLink` path; the newer native
+  Windows overlapped/IOCP engine (`OverlappedFile`/`OverlappedLink`) and multi-block
+  `OverlappedPageFetcher` live in `loki-io`/`page_cache` and are benchmarked/tested there (see
+  [`NATIVE_IO.md`](NATIVE_IO.md)), not yet wired into `KvPageManager` or the GPU paged pipeline.
 - **Disk container is residency scratch, not a persistent cache across restarts.** Container files
   are unique per process/fingerprint and removed on failure/drop (unless `LOKI_KEEP_KV_PAGES=1`).
   They are preallocated for the full logical KV (`logical_pages * page_bytes`, independent of

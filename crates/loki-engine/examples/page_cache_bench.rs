@@ -15,9 +15,11 @@
 //!
 //! The first two sections use synthetic CPU/GPU integer-mixing kernels (see `page_cache.rs`) and
 //! verify that serial, overlapped, and prefetch-overlapped runs produce bit-identical outputs.
-//! The last section wires real `loki-io` `AlignedFile` containers through `BlockFileFetcher`
-//! (direct `read_at` per page) and `BlockWaveFetcher` (`IoLink`/`IoBatch` two-stage waves) and
-//! compares them with the memory fetcher through the same prefetch pipeline.
+//! The last section wires real `loki-io` containers through `BlockFileFetcher` (direct multi-block
+//! `read_at` per page), `BlockWaveFetcher` (`IoLink`/`IoBatch` two-stage single-block waves) and
+//! `OverlappedPageFetcher` (one multi-block overlapped IOCP read per page, windowed) for 4 KiB,
+//! 16 KiB and 64 KiB pages, and compares them with the memory fetcher through the same prefetch
+//! pipeline. `OverlappedPageFetcher` numbers include the aligned-buffer-to-`dst` copy.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,9 +28,10 @@ use std::time::Instant;
 use loki_engine::gpu_headless::{self, HeadlessGpu};
 use loki_engine::page_cache::{
     expected_transform_words, fill_synthetic_page, BlockFileFetcher, BlockWaveFetcher, GpuPagePool,
-    MemoryPageFetcher, PageFetcher, PagePipeline, PipelineConfig, PipelineOutcome,
+    MemoryPageFetcher, OverlappedPageFetcher, PageFetcher, PagePipeline, PipelineConfig,
+    PipelineOutcome,
 };
-use loki_io::{AlignedBuffer, AlignedFile, BlockBackend, BLOCK_SIZE};
+use loki_io::{AlignedBuffer, AlignedFile, BlockBackend, OverlappedFile, BLOCK_SIZE};
 
 fn env_or<T: std::str::FromStr>(name: &str, default: T) -> T {
     std::env::var(name)
@@ -314,16 +317,27 @@ fn bench_block_fetchers(
     let wave_window = 16usize;
     let wave_depth = 32usize;
     let dir = TempDir::new("disk");
-    for &page_bytes in &[4096usize, 16384] {
+    for &page_bytes in &[4096usize, 16384, 65536] {
         let blocks_per_page = page_bytes / BLOCK_SIZE;
+        // Keep the 64 KiB run at the same total bytes/output work as 16 KiB
+        // (64 pages x 64 KiB = 4 MiB instead of 256 pages = 16 MiB) so the CPU
+        // expected-output reference and the pipeline stay quick.
+        let suite_pages = if page_bytes >= 65536 {
+            (pages / 4).max(8)
+        } else {
+            pages
+        };
         let path = dir.path.join(format!("pages_{page_bytes}.bin"));
-        create_bench_container(&path, pages as u32, page_bytes);
-        // Fixed in-range access order for every fetcher; 17 is coprime with 256, so the default
-        // 256-page plan touches every page exactly once in a scrambled order.
-        let keys: Vec<u32> = (0..pages as u32)
-            .map(|i| i.wrapping_mul(17).wrapping_add(3) % pages as u32)
+        create_bench_container(&path, suite_pages as u32, page_bytes);
+        // Fixed in-range access order for every fetcher; 17 is coprime with 256 and 64, so the
+        // default plan touches every page exactly once in a scrambled order.
+        let keys: Vec<u32> = (0..suite_pages as u32)
+            .map(|i| i.wrapping_mul(17).wrapping_add(3) % suite_pages as u32)
             .collect();
-        let max_pages = (pages as u32).max(8).next_power_of_two().max(pages as u32);
+        let max_pages = (suite_pages as u32)
+            .max(8)
+            .next_power_of_two()
+            .max(suite_pages as u32);
         let cfg = PipelineConfig {
             page_bytes,
             pool_slots: 64,
@@ -334,13 +348,13 @@ fn bench_block_fetchers(
         };
         let mut pipeline = PagePipeline::new(&gpu.device, cfg).unwrap();
         let expected = expected_for_keys(&keys, page_bytes, compute_rounds);
-        let total_bytes = (pages * page_bytes) as f64;
+        let total_bytes = (suite_pages * page_bytes) as f64;
         let mib = total_bytes / (1024.0 * 1024.0);
         let checksum = fnv1a_words(&expected);
 
         println!("\n== loki-io block-file fetchers vs memory fetcher through the pipeline ==");
         println!(
-            "container: {pages} pages x {page_bytes} bytes = {mib:.2} MiB ({blocks_per_page} block(s)/page), \
+            "container: {suite_pages} pages x {page_bytes} bytes = {mib:.2} MiB ({blocks_per_page} block(s)/page), \
              compute_rounds={compute_rounds}, prefetch_depth={prefetch_depth}, wave_window={wave_window}, wave_depth={wave_depth}"
         );
         println!(
@@ -365,7 +379,7 @@ fn bench_block_fetchers(
                 "reference: MemoryPageFetcher(0) fetch-only {:.2} ms ({:.1} MB/s, {:.0} pages/s)",
                 best * 1e3,
                 total_bytes / best / (1024.0 * 1024.0),
-                pages as f64 / best
+                suite_pages as f64 / best
             );
         }
         {
@@ -383,7 +397,7 @@ fn bench_block_fetchers(
                 "reference: BlockFileFetcher fetch-only {:.2} ms ({:.1} MB/s, {:.0} pages/s) [one read_at per page + copy into dst]",
                 best * 1e3,
                 total_bytes / best / (1024.0 * 1024.0),
-                pages as f64 / best
+                suite_pages as f64 / best
             );
         }
         {
@@ -405,12 +419,36 @@ fn bench_block_fetchers(
                 "reference: BlockWaveFetcher(w={wave_window}, d={wave_depth}) fetch-only {:.2} ms ({:.1} MB/s, {:.0} pages/s) [{} windows]",
                 best * 1e3,
                 total_bytes / best / (1024.0 * 1024.0),
-                pages as f64 / best,
+                suite_pages as f64 / best,
+                fetcher.windows_loaded()
+            );
+        }
+        {
+            let ov_file = Arc::new(OverlappedFile::open(&path).unwrap());
+            let mut fetcher =
+                OverlappedPageFetcher::new(Arc::clone(&ov_file), page_bytes, &keys, wave_window)
+                    .unwrap();
+            let mut buf = vec![0u8; page_bytes];
+            let mut best = f64::INFINITY;
+            for _ in 0..reps {
+                fetcher.reset();
+                let start = Instant::now();
+                for &key in &keys {
+                    fetcher.fetch(key, &mut buf).unwrap();
+                }
+                best = best.min(start.elapsed().as_secs_f64());
+            }
+            println!(
+                "reference: OverlappedPageFetcher(w={wave_window}) fetch-only {:.2} ms ({:.1} MB/s, {:.0} pages/s) [IOCP={}, one multi-block overlapped read per page + copy into dst, {} windows]",
+                best * 1e3,
+                total_bytes / best / (1024.0 * 1024.0),
+                suite_pages as f64 / best,
+                fetcher.is_native_iocp(),
                 fetcher.windows_loaded()
             );
         }
 
-        // Run all three fetchers through the same pipeline in all three modes.
+        // Run all fetchers through the same pipeline in all three modes.
         let mut rows: Vec<(String, Mode, PipelineOutcome, f64)> = Vec::new();
         {
             let label = "MemoryPageFetcher(0)".to_string();
@@ -485,6 +523,33 @@ fn bench_block_fetchers(
                 rows.push((label.clone(), mode, outcome, serial));
             }
         }
+        {
+            let label = format!("OverlappedPageFetcher(w={wave_window})");
+            let ov_file = Arc::new(OverlappedFile::open(&path).unwrap());
+            let mut fetcher =
+                OverlappedPageFetcher::new(Arc::clone(&ov_file), page_bytes, &keys, wave_window)
+                    .unwrap();
+            let mut outcomes = Vec::new();
+            for mode in [Mode::Serial, Mode::Overlapped, Mode::Prefetch] {
+                let outcome = best_outcome(reps, || {
+                    fetcher.reset();
+                    run_with_fetcher(
+                        &mut pipeline,
+                        gpu,
+                        &keys,
+                        &mut fetcher,
+                        mode,
+                        prefetch_depth,
+                    )
+                    .expect("pipeline run failed")
+                });
+                outcomes.push((mode, outcome));
+            }
+            let serial = outcomes[0].1.elapsed.as_secs_f64();
+            for (mode, outcome) in outcomes {
+                rows.push((label.clone(), mode, outcome, serial));
+            }
+        }
 
         println!(
             "\n{:<30} {:>20} {:>9} {:>8} {:>10} {:>10} {:>11} {:>8}  {}",
@@ -512,7 +577,7 @@ fn bench_block_fetchers(
                 mode.label(),
                 secs * 1e3,
                 total_bytes / secs / (1024.0 * 1024.0),
-                pages as f64 / secs,
+                suite_pages as f64 / secs,
                 outcome.ring_waits,
                 outcome.submissions,
                 serial_secs / secs

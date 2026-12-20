@@ -50,8 +50,8 @@ pub use moe_perf::MoePerfStats;
 #[cfg(feature = "gpu")]
 pub use page_cache::{
     BlockFetcherError, BlockFileFetcher, BlockWaveFetcher, GpuPagePool, MemoryPageFetcher,
-    PageCacheError, PageFetcher, PagePipeline, PageTransform, PipelineConfig, PipelineOutcome,
-    StagingRing,
+    OverlappedPageFetcher, PageCacheError, PageFetcher, PagePipeline, PageTransform,
+    PipelineConfig, PipelineOutcome, StagingRing,
 };
 pub use planner::{
     plan_gpu_layers, plan_moe_cache_bytes, plan_moe_cache_bytes_with_format,

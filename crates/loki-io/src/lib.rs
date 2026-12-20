@@ -11,8 +11,12 @@
 //!
 //! * **Is:** host-issued aligned block I/O. On Windows every
 //!   [`AlignedFile`] is opened with `FILE_FLAG_NO_BUFFERING` and accessed with
-//!   positional `seek_read`/`seek_write`; requests carry 4096-byte aligned
-//!   [`AlignedBuffer`]s; links run wave batches up to their queue depth.
+//!   positional `seek_read`/`seek_write`; [`OverlappedFile`] is opened with
+//!   `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED`, associated with an I/O
+//!   completion port and issues asynchronous `ReadFile`/`WriteFile` calls
+//!   (zero extra dependencies; minimal `kernel32` FFI isolated in the
+//!   `overlapped` module). Requests carry 4096-byte aligned [`AlignedBuffer`]s;
+//!   [`IoLink`] and [`OverlappedLink`] run wave batches up to their queue depth.
 //! * **Is not:** GPU-initiated NVMe doorbells, a kernel-mode NVMe driver or
 //!   raw physical-drive access. A [`BlockBackend`] operates on a container
 //!   file inside a mounted filesystem (or memory). The GPU-side staging/LRU
@@ -97,9 +101,11 @@
 //! | [`AlignedBuffer`] | Owned, 4096-byte aligned, block-multiple buffer. |
 //! | [`BlockBackend`] | Thread-safe random-access backend trait (`&self` methods). |
 //! | [`AlignedFile`] | Preallocated container file; Windows `FILE_FLAG_NO_BUFFERING` positional I/O. |
+//! | [`OverlappedFile`] | Windows `FILE_FLAG_OVERLAPPED` + IOCP asynchronous file (multi-block owned requests, per-op completions, cancel/drain on drop; synchronous fallback elsewhere). |
 //! | [`MemoryBlocks`] | In-memory 4 KiB blocks for tests and small caches. |
 //! | [`IoRequest`] / [`IoBatch`] | Reusable request slots (`block` + buffer), active `count`, per-slot [`IoStatus`]. |
 //! | [`IoLink`] | One backend handle + `first_block` + queue depth + worker pool = one storage link. |
+//! | [`OverlappedLink`] | Same wave semantics as `IoLink`, driven by overlapped IOCP batches instead of worker threads. |
 //! | [`submit_batches`] / [`finish_batches`] | Two-stage wave execution over parallel link/batch arrays. |
 //! | [`DeviceIoRequest`] / [`DeviceIoStatus`] | POD mirrors for future device-side uploads. |
 //!
@@ -139,6 +145,8 @@ pub mod device;
 pub mod file;
 pub mod link;
 pub mod memory;
+pub mod overlapped;
+pub mod overlapped_link;
 mod pool;
 mod status;
 
@@ -164,6 +172,13 @@ pub use link::{
     FlightMismatchReason, IoLink, LinkError, DEFAULT_MAX_WORKERS,
 };
 pub use memory::MemoryBlocks;
+pub use overlapped::{
+    OverlappedBatch, OverlappedCompletion, OverlappedFile, OverlappedRequest, FILE_FLAG_OVERLAPPED,
+};
+pub use overlapped_link::{
+    finish_overlapped_batch, finish_overlapped_batches, submit_overlapped_batch,
+    submit_overlapped_batches, OverlappedLink,
+};
 pub use status::{IoStatus, Operation};
 
 pub use batch::{IoBatch, IoRequest};

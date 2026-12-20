@@ -289,14 +289,21 @@ caches); Phase 2B-2 (device-side routing + fully-resident fast path) remains def
   a fixed-size GPU page pool, a page-table consumer kernel, and serial / overlapped /
   prefetch-overlapped upload→compute pipelines). Disk pages are served by `loki-io`-backed
   fetchers: `BlockFileFetcher` reads one page (= 1..N contiguous 4 KiB blocks) per
-  `AlignedFile::read_at`, and `BlockWaveFetcher` batches pages through `IoLink`/`IoBatch`
-  two-stage submit/finish waves with per-request `IoStatus` checks; both feed
-  `PagePipeline::overlapped_prefetch` on a prefetch thread. MFlashKV/CUDA-style
+  `AlignedFile::read_at`, `BlockWaveFetcher` batches pages through `IoLink`/`IoBatch`
+  two-stage submit/finish waves with per-request `IoStatus` checks, and the native Windows
+  `OverlappedPageFetcher` submits one multi-block overlapped read per page through
+  `loki-io`'s IOCP `OverlappedFile` (fetch-only ~1.36 GB/s for 16 KiB pages and ~3.62 GB/s
+  for 64 KiB pages on the Gen5 drive vs ~0.66 / ~0.62 GB/s for single-block waves); all feed
+  `PagePipeline::overlapped_prefetch` on a prefetch thread. `loki-io` also provides an
+  `OverlappedLink` wave engine and `OverlappedFile` async batch API (user-mode Win32 IOCP,
+  zero extra dependencies; no kernel driver). MFlashKV/CUDA-style
   GPU-initiated NVMe I/O and CUDA-graph replay remain out of reach on Windows/wgpu (I/O is
   host-mediated, command buffers are re-encoded). See
   [docs/MFLASHKV_WINDOWS.md](docs/MFLASHKV_WINDOWS.md) for semantics, design, the `loki-io`
   integration architecture, and RTX 4080 benchmarks (`cargo run --release -p loki-engine
-  --example gpu_lru_bench`, `--example page_cache_bench`). The staging ring and `loki-io`
+  --example gpu_lru_bench`, `--example page_cache_bench`), and
+  [docs/NATIVE_IO.md](docs/NATIVE_IO.md) for the native IOCP/affinity layer, ownership
+  invariants and measured IOCP-vs-threads numbers. The staging ring and `loki-io`
   container path also power the real paged/streamed KV cache above; see
   [docs/PAGED_KV.md](docs/PAGED_KV.md).
 - **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`.
@@ -586,7 +593,7 @@ takes `logprobs: true` with `top_logprobs: 0..=20`, while `/v1/completions` take
 | `loki-gguf` | GGUF parser, tensor views, quantization dequant/dot kernels, GGUF builder |
 | `loki-tokenizer` | BPE (`gpt2`) and SentencePiece (`llama`) tokenizer + streaming decoder |
 | `loki-engine` | config extraction, weight validation, CPU forward pass, wgpu GPU backend + WGSL shaders, KV cache, sampler, chat templates, generation loop |
-| `loki-io` | pure-Rust 4 KiB block I/O engine: Windows unbuffered positional I/O, MFlashKV-style two-stage batched wave pipeline, per-request statuses, multi-link scheduling |
+| `loki-io` | pure-Rust 4 KiB block I/O engine: Windows unbuffered positional I/O, native overlapped/IOCP async backend (`OverlappedFile`/`OverlappedLink`), MFlashKV-style two-stage batched wave pipeline, per-request statuses, multi-link scheduling |
 | `loki-registry` | curated catalog + resumable Hugging Face downloader (rustls/ring) |
 | `loki-serve` | Axum server, OpenAI/Anthropic/llama.cpp handlers, SSE streaming |
 | `loki-cli` | `loki` binary |
@@ -614,12 +621,28 @@ executes them on independent `IoLink`s with per-link worker pools:
   (in-memory) and the `BlockBackend` trait for custom backends, plus POD
   `DeviceIoRequest`/`DeviceIoStatus`/`DeviceIoBatchHeader` mirrors for future
   device uploads.
-* **Scope:** host-issued I/O on CPU worker threads only — no GPU-initiated
-  NVMe doorbells, kernel driver or raw physical-drive access. The GPU
-  page-cache pipeline in `loki-engine` consumes `AlignedFile` containers through
-  `BlockFileFetcher` (direct `read_at` per page) and `BlockWaveFetcher`
-  (`IoLink`/`IoBatch` wave reads); see
-  [docs/MFLASHKV_WINDOWS.md](docs/MFLASHKV_WINDOWS.md).
+* **Native overlapped/IOCP backend (Windows, zero extra deps):**
+  `OverlappedFile` opens `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` and
+  associates a completion port (`CreateIoCompletionPort` /
+  `GetQueuedCompletionStatus` / `CancelIoEx` / overlapped `ReadFile`/`WriteFile`
+  through minimal `kernel32` FFI); `submit` queues multi-block owned
+  `AlignedBuffer` requests and returns an `OverlappedBatch` (`poll`, `wait`,
+  `cancel`, Drop cancels-and-drains with no use-after-free);
+  `OverlappedLink` + `submit/finish_overlapped_batch(es)` expose the same
+  `IoBatch` wave semantics without worker threads. Non-Windows or IOCP setup
+  failure falls back to synchronous `AlignedFile`. Benchmark
+  (`examples/iocp_bench.rs`): 4 KiB random/sequential read/write at depths
+  1/16/64/128/256 on the Gen5 drive — IOCP wins depth-1 latency (+5-17%) and
+  uses ~3-6x less CPU, while the 32-worker thread pool wins high-QD 4 KiB IOPS
+  (~425-605k vs ~97-143k); multi-block page reads are where IOCP wins
+  throughput (see [docs/NATIVE_IO.md](docs/NATIVE_IO.md)).
+* **Scope:** host-issued I/O only — no GPU-initiated NVMe doorbells, kernel
+  driver or raw physical-drive access. The GPU page-cache pipeline in
+  `loki-engine` consumes containers through `BlockFileFetcher` (direct
+  multi-block `read_at` per page), `BlockWaveFetcher` (`IoLink`/`IoBatch`
+  single-block waves) and `OverlappedPageFetcher` (one multi-block IOCP read
+  per page); see [docs/MFLASHKV_WINDOWS.md](docs/MFLASHKV_WINDOWS.md) and
+  [docs/NATIVE_IO.md](docs/NATIVE_IO.md).
 * **Measured (Windows 11, Ryzen 9 7950X, 64 MiB container, release):** on the
   1 TB `CT1000P3PSSD8` Gen4 NVMe (`E:`) 4 KiB random reads scale from ~14.5k
   IOPS at depth 1 to ~326k IOPS at depth 256 (32 workers); random 4 KiB
@@ -1413,9 +1436,14 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (450 workspace tests - GGUF 70, CLI 12, tokenizer 7, engine 254 passed + 1 ignored
-manual synthetic MoE bench-fixture writer, registry 4, server 54, loki-io 49, plus 2 loki-io
-doctests = 452 passing test cases; 1 ignored helper), including **12 runnable CPU MoE tests**
+Unit tests (465 workspace tests - GGUF 70, CLI 12, tokenizer 7, engine 258 passed + 1 ignored
+manual synthetic MoE bench-fixture writer, registry 4, server 54, loki-io 60 [11 buffer, 9
+memory, 8 file, 4 device, 17 engine, 11 overlapped/IOCP], plus 2 loki-io
+doctests = 467 passing test cases; 1 ignored helper), including the native I/O layer
+(11 `loki-io` overlapped/IOCP tests, `OverlappedPageFetcher` 4/8/16/64 KiB tests and a
+64 KiB GPU pipeline case, 3 `par` affinity tests: env parsing, synthetic 16x2 topology
+assignment and runtime Windows topology consistency; see [docs/NATIVE_IO.md](docs/NATIVE_IO.md)),
+**12 runnable CPU MoE tests**
 (merged from `feat/cpu-moe` `b8ab804` at `9bc5e3f`; plus 1 ignored bench-fixture writer: exact grouped batch
 prefill/verify/hybrid-prefix and fused decode vs per-token reference bits across F32/F16/Q8_0/Q4_K,
 independent full-forward oracle, tied-output/logit-scale/softcap fixtures, 88 fixture combos, CPU
@@ -1517,16 +1545,21 @@ bias/penalty effective-logit consistency, stream event capture, response/stream 
 validation), the multi-slot decode coordinator (solo fast path, batching/convergence from an in-flight
 solo peer, late arrival, panic/error recovery, >8-slot capping), and the resumable downloader.
 
-`loki-io`'s 49 integration tests and 2 doctests cover: 11
+`loki-io`'s 60 integration tests and 2 doctests cover: 11
 aligned-buffer invariants and allocator/concurrency stress, 9 memory-backend
 round-trip/concurrency tests, 8 container-file tests including an OS-level check
 that `FILE_FLAG_NO_BUFFERING` rejects misaligned buffers/offsets/lengths with
-error 87, 4 device POD layout tests, and 17 engine tests covering pending
+error 87, 4 device POD layout tests, 17 engine tests covering pending
 transitions, zero/excess counts, invalid requests, fault injection in
 first/middle/last waves, multi-link independence, replay without reallocation,
 atomic host-level validation errors, backend panics, drop mid-flight, an
-orphaned batch, a 4-thread stress test and an `AlignedFile` replay round-trip;
-`examples/bench.rs` adds the benchmark.
+orphaned batch, a 4-thread stress test and an `AlignedFile` replay round-trip,
+and 11 overlapped/IOCP tests (create/open/validation, multi-block random
+round-trips vs `AlignedFile`, batch sizes up to 256 multi-block requests and
+`poll`/`wait`, 4-thread stress, cancel/drop cleanup and dropping the file while
+a batch is live, out-of-range/truncated-container EOF errors, and
+`OverlappedLink` wave semantics/multi-link/failure-halt/drop tests);
+`examples/bench.rs` and `examples/iocp_bench.rs` add the benchmarks.
 
 ## License
 

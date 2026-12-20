@@ -4,8 +4,9 @@
 //! This is the GPU half of a paged KV / expert cache on Windows/wgpu. MFlashKV (C++/CUDA/Linux)
 //! lets the GPU consume staging pages and issue batched descriptor I/O directly; on Windows/wgpu
 //! there is no GPU-initiated NVMe doorbell, so host threads reading through `loki-io`'s aligned
-//! 4 KiB block container ([`BlockFileFetcher`], [`BlockWaveFetcher`]) produce pages in host
-//! memory, stage them through [`StagingRing`], and copy them with `copy_buffer_to_buffer` into a
+//! 4 KiB block container ([`BlockFileFetcher`], [`BlockWaveFetcher`], [`OverlappedPageFetcher`])
+//! produce pages in host memory, stage them through [`StagingRing`], and copy them with
+//! `copy_buffer_to_buffer` into a
 //! [`GpuPagePool`] of fixed-size physical page slots. A page-table consumer kernel
 //! ([`PageTransform`], standing in for paged attention / expert gathers) then reads pages through
 //! logical→physical slot mappings.
@@ -36,9 +37,13 @@
 //! * [`PageFetcher`] — host-side page producer trait. [`MemoryPageFetcher`] is the synthetic
 //!   memory-backed fetcher; [`BlockFileFetcher`] reads pages directly from a `loki-io`
 //!   [`AlignedFile`] container with [`loki_io::BlockBackend::read_at`] (one page = `K`
-//!   contiguous 4 KiB blocks); [`BlockWaveFetcher`] batches pages through `loki-io`'s two-stage
-//!   [`IoLink`]/[`IoBatch`] submit/finish wave API with per-request [`IoStatus`] checks. See
-//!   `docs/MFLASHKV_WINDOWS.md` for the full integration architecture.
+//!   contiguous 4 KiB blocks in one multi-block unbuffered read);
+//!   [`BlockWaveFetcher`] batches pages through `loki-io`'s two-stage [`IoLink`]/[`IoBatch`]
+//!   submit/finish wave API as single-block 4 KiB requests;
+//!   [`OverlappedPageFetcher`] submits one **multi-block** overlapped read per page through
+//!   [`loki_io::OverlappedFile`] (Windows IOCP, no worker threads, all pages of a window in
+//!   flight at once) and verifies per-page [`IoStatus`]s. See `docs/MFLASHKV_WINDOWS.md` and
+//!   `docs/NATIVE_IO.md` for the integration architecture.
 //!
 //! # Staging lifetime (wgpu 0.20 specifics)
 //!
@@ -57,7 +62,7 @@ use std::time::{Duration, Instant};
 use bytemuck::{Pod, Zeroable};
 use loki_io::{
     finish_batch, submit_batch, AlignedBuffer, AlignedFile, BlockBackend, IoBatch, IoLink,
-    Operation, BLOCK_SIZE,
+    Operation, OverlappedFile, OverlappedRequest, BLOCK_SIZE,
 };
 use thiserror::Error;
 use wgpu::util::DeviceExt;
@@ -967,9 +972,10 @@ impl PageTransform {
 ///
 /// The trait is `Send` because [`PagePipeline::overlapped_prefetch`] runs it on a prefetch
 /// worker thread. Implementations in this module: [`MemoryPageFetcher`] (synthetic fill),
-/// [`BlockFileFetcher`] (direct `loki-io` [`AlignedFile`] reads, one `read_at` per page) and
-/// [`BlockWaveFetcher`] (`loki-io` [`IoLink`]/[`IoBatch`] two-stage wave reads over a planned key
-/// sequence).
+/// [`BlockFileFetcher`] (direct `loki-io` [`AlignedFile`] reads, one multi-block `read_at` per
+/// page), [`BlockWaveFetcher`] (`loki-io` [`IoLink`]/[`IoBatch`] two-stage single-block wave
+/// reads over a planned key sequence) and [`OverlappedPageFetcher`] (planned-key windows read
+/// as one multi-block overlapped request per page through [`OverlappedFile`], Windows IOCP).
 pub trait PageFetcher: Send {
     /// Fill `dst` with page `page_key`'s bytes, or return a human-readable error.
     fn fetch(&mut self, page_key: u32, dst: &mut [u8]) -> Result<(), String>;
@@ -1007,7 +1013,8 @@ impl PageFetcher for MemoryPageFetcher {
 // loki-io backed fetchers
 // ---------------------------------------------------------------------------------------------
 
-/// Errors from constructing [`BlockFileFetcher`] or [`BlockWaveFetcher`].
+/// Errors from constructing [`BlockFileFetcher`], [`BlockWaveFetcher`] or
+/// [`OverlappedPageFetcher`].
 #[derive(Debug, Error)]
 pub enum BlockFetcherError {
     #[error("page_bytes must be a positive multiple of the 4096-byte loki-io block size and at most {MAX_PAGE_BYTES} bytes (got {0})")]
@@ -1373,6 +1380,284 @@ impl PageFetcher for BlockWaveFetcher {
             self.load_window(self.cursor)?;
         }
         let page = &self.ready[self.cursor - self.window_start];
+        dst.copy_from_slice(page);
+        self.cursor += 1;
+        Ok(())
+    }
+}
+
+/// Windowed, overlapped, multi-block disk fetcher built on `loki-io`'s [`OverlappedFile`].
+///
+/// Unlike [`BlockWaveFetcher`], which submits one single-block [`loki_io::IoRequest`] per
+/// 4 KiB block through `IoLink`/`IoBatch`, this fetcher reads each page of `K = page_bytes / 4096`
+/// contiguous blocks with **one** multi-block [`OverlappedRequest`] (`AlignedFile::read_at`-style
+/// offset/length, but queued as a single overlapped `ReadFile`) and submits every page of a
+/// window in one [`OverlappedFile::submit`] batch (on Windows every page read is in flight on the
+/// I/O completion port at once; no worker threads are spawned).
+///
+/// `PageFetcher::fetch` serves pages from the completed window in plan order and loads the next
+/// window (up to `window_pages` pages = `window_pages * K` blocks, one overlapped operation per
+/// page) when the caller reaches it. It copies each completed page from its internal 4096-byte
+/// aligned [`AlignedBuffer`] into the caller's `dst` (the pipeline chunk buffer is not guaranteed
+/// to be 4 KiB-aligned); the buffers are reused across windows. Combined with
+/// [`PagePipeline::overlapped_prefetch`] the window loads on the prefetch thread while the GPU
+/// copies/computes earlier pages.
+///
+/// Planned keys are validated against the container's page capacity at construction and
+/// [`fetch`](PageFetcher::fetch) must be called in plan order; [`reset`](Self::reset) rewinds the
+/// fetcher and drops buffered pages.
+#[derive(Debug)]
+pub struct OverlappedPageFetcher {
+    file: Arc<OverlappedFile>,
+    page_bytes: usize,
+    blocks_per_page: usize,
+    keys: Vec<u32>,
+    cursor: usize,
+    window_start: usize,
+    window_pages: usize,
+    ready: Vec<AlignedBuffer>,
+    windows_loaded: u64,
+}
+
+impl OverlappedPageFetcher {
+    /// Open an existing `loki-io` container file and wrap it as an overlapped page fetcher.
+    pub fn open(
+        path: impl AsRef<Path>,
+        page_bytes: usize,
+        keys: &[u32],
+        window_pages: usize,
+    ) -> Result<Self, BlockFetcherError> {
+        let blocks_per_page = blocks_per_fetch_page(page_bytes)?;
+        if window_pages == 0 {
+            return Err(BlockFetcherError::InvalidWaveConfig(
+                "window_pages must be at least 1".to_string(),
+            ));
+        }
+        // Validate page size before touching the filesystem.
+        let file = OverlappedFile::open(path)?;
+        Self::from_file(
+            Arc::new(file),
+            page_bytes,
+            keys,
+            window_pages,
+            blocks_per_page,
+        )
+    }
+
+    /// Create an overlapped page fetcher over an already-open [`OverlappedFile`] for the planned
+    /// page keys `keys`.
+    ///
+    /// * `page_bytes` — page size, a positive multiple of 4096 (at most [`MAX_PAGE_BYTES`]).
+    /// * `window_pages` — pages read per overlapped window (`>= 1`); one multi-block request per
+    ///   page is submitted per window.
+    pub fn new(
+        file: Arc<OverlappedFile>,
+        page_bytes: usize,
+        keys: &[u32],
+        window_pages: usize,
+    ) -> Result<Self, BlockFetcherError> {
+        let blocks_per_page = blocks_per_fetch_page(page_bytes)?;
+        Self::from_file(file, page_bytes, keys, window_pages, blocks_per_page)
+    }
+
+    fn from_file(
+        file: Arc<OverlappedFile>,
+        page_bytes: usize,
+        keys: &[u32],
+        window_pages: usize,
+        blocks_per_page_u64: u64,
+    ) -> Result<Self, BlockFetcherError> {
+        let blocks_per_page = blocks_per_page_u64 as usize;
+        let capacity = file.block_count();
+        if capacity < blocks_per_page_u64 {
+            return Err(BlockFetcherError::FileTooSmall {
+                blocks: capacity,
+                page_bytes,
+            });
+        }
+        let max_pages = capacity / blocks_per_page_u64;
+        for (position, &key) in keys.iter().enumerate() {
+            if u64::from(key) >= max_pages {
+                return Err(BlockFetcherError::InvalidWaveConfig(format!(
+                    "planned page key {key} at position {position} is out of range: container holds {max_pages} page(s) of {page_bytes} bytes"
+                )));
+            }
+        }
+        if window_pages == 0 {
+            return Err(BlockFetcherError::InvalidWaveConfig(
+                "window_pages must be at least 1".to_string(),
+            ));
+        }
+        Ok(Self {
+            file,
+            page_bytes,
+            blocks_per_page,
+            keys: keys.to_vec(),
+            cursor: 0,
+            window_start: 0,
+            window_pages,
+            ready: Vec::new(),
+            windows_loaded: 0,
+        })
+    }
+
+    /// Page size in bytes.
+    pub fn page_bytes(&self) -> usize {
+        self.page_bytes
+    }
+
+    /// Number of 4096-byte blocks per page (`page_bytes / 4096`).
+    pub fn blocks_per_page(&self) -> usize {
+        self.blocks_per_page
+    }
+
+    /// Maximum pages submitted in one overlapped window.
+    pub fn window_pages(&self) -> usize {
+        self.window_pages
+    }
+
+    /// Number of windows loaded since construction (or the last [`reset`](Self::reset)).
+    pub fn windows_loaded(&self) -> u64 {
+        self.windows_loaded
+    }
+
+    /// The planned page keys, in the order [`PageFetcher::fetch`] must request them.
+    pub fn planned_keys(&self) -> &[u32] {
+        &self.keys
+    }
+
+    /// The underlying overlapped container file.
+    pub fn file(&self) -> &Arc<OverlappedFile> {
+        &self.file
+    }
+
+    /// Whether the container uses Windows unbuffered I/O (always `true` on Windows, `false`
+    /// elsewhere; see [`OverlappedFile::is_unbuffered`]).
+    pub fn is_unbuffered(&self) -> bool {
+        self.file.is_unbuffered()
+    }
+
+    /// Whether the native Windows IOCP engine is active for this fetcher (see
+    /// [`OverlappedFile::is_native_iocp`]).
+    pub fn is_native_iocp(&self) -> bool {
+        self.file.is_native_iocp()
+    }
+
+    /// Rewind to the first planned key and drop buffered pages (the next fetch reloads the first
+    /// window).
+    pub fn reset(&mut self) {
+        self.cursor = 0;
+        self.window_start = 0;
+        self.ready.clear();
+        self.windows_loaded = 0;
+    }
+
+    /// Load the window starting at planned position `start`: one overlapped batch of
+    /// `n_pages` multi-block reads, then verify every completion status and keep the aligned
+    /// page buffers for [`PageFetcher::fetch`] to copy out.
+    fn load_window(&mut self, start: usize) -> Result<(), String> {
+        let n_pages = (self.keys.len() - start).min(self.window_pages);
+        let k = self.blocks_per_page;
+        // Reuse buffers from the previous window where possible.
+        let mut previous = std::mem::take(&mut self.ready).into_iter();
+        let mut buffers: Vec<AlignedBuffer> = Vec::with_capacity(n_pages);
+        for _ in 0..n_pages {
+            let buffer = match previous.next() {
+                Some(buf) if buf.blocks() == k => buf,
+                _ => AlignedBuffer::try_new_blocks(k).map_err(|e| {
+                    format!(
+                        "failed to allocate {}-byte aligned page buffer: {e}",
+                        self.page_bytes
+                    )
+                })?,
+            };
+            buffers.push(buffer);
+        }
+        drop(previous);
+        let requests: Vec<OverlappedRequest> = buffers
+            .into_iter()
+            .enumerate()
+            .map(|(local, buffer)| {
+                let page_key = self.keys[start + local];
+                OverlappedRequest {
+                    index: local,
+                    first_block: u64::from(page_key) * k as u64,
+                    buffer,
+                }
+            })
+            .collect();
+        let completions = self
+            .file
+            .submit(Operation::Read, requests)
+            .into_completions();
+        let mut restored: Vec<Option<AlignedBuffer>> = (0..n_pages).map(|_| None).collect();
+        let mut failure: Option<String> = None;
+        let mut returned = 0usize;
+        for completion in completions {
+            let local = completion.index;
+            if local >= n_pages || restored[local].is_some() {
+                // Defensive: completions always correspond one-to-one with our requests.
+                continue;
+            }
+            if !completion.status.is_success() && failure.is_none() {
+                let page_key = self.keys[start + local];
+                failure = Some(format!(
+                    "loki-io overlapped read of page {page_key} (block {}, {k} block(s), {} bytes) failed: {}",
+                    u64::from(page_key) * k as u64,
+                    self.page_bytes,
+                    completion.status
+                ));
+            }
+            restored[local] = Some(completion.buffer);
+            returned += 1;
+        }
+        self.ready = restored
+            .into_iter()
+            .map(|buf| buf.unwrap_or_else(AlignedBuffer::empty))
+            .collect();
+        if returned != n_pages {
+            self.ready.clear();
+            return Err(format!(
+                "loki-io overlapped window read returned {returned} of {n_pages} completion(s)"
+            ));
+        }
+        if let Some(err) = failure {
+            self.ready.clear();
+            return Err(err);
+        }
+        self.window_start = start;
+        self.windows_loaded += 1;
+        Ok(())
+    }
+}
+
+impl PageFetcher for OverlappedPageFetcher {
+    fn fetch(&mut self, page_key: u32, dst: &mut [u8]) -> Result<(), String> {
+        if dst.len() != self.page_bytes {
+            return Err(format!(
+                "destination length {} does not match page_bytes {}",
+                dst.len(),
+                self.page_bytes
+            ));
+        }
+        if self.cursor >= self.keys.len() {
+            return Err(format!(
+                "OverlappedPageFetcher planned key sequence ({} page(s)) is exhausted; cannot fetch page {page_key}",
+                self.keys.len()
+            ));
+        }
+        let planned = self.keys[self.cursor];
+        if planned != page_key {
+            return Err(format!(
+                "OverlappedPageFetcher expected planned page key {planned} at position {}, got {page_key}",
+                self.cursor
+            ));
+        }
+        let window_end = self.window_start + self.ready.len();
+        if self.cursor < self.window_start || self.cursor >= window_end {
+            self.load_window(self.cursor)?;
+        }
+        let page = self.ready[self.cursor - self.window_start].as_slice();
         dst.copy_from_slice(page);
         self.cursor += 1;
         Ok(())
@@ -2646,6 +2931,156 @@ mod tests {
     }
 
     #[test]
+    fn overlapped_page_fetcher_reads_multiblock_pages() {
+        let dir = TempDir::new("overlapped_fetcher");
+        // (page_bytes, pages, window)
+        for (page_bytes, pages, window) in [
+            (4096usize, 9u32, 3usize),
+            (8192, 7, 2),
+            (16384, 6, 4),
+            (65536, 5, 2),
+        ] {
+            let path = dir.file(&format!("ov_pages_{page_bytes}.bin"));
+            create_synthetic_container(&path, pages, page_bytes);
+            // Scrambled plan: step 2 for odd page counts, 5 for 6 pages (coprime in each case).
+            let step = if pages % 2 == 0 { 5 } else { 2 };
+            let keys: Vec<u32> = (0..pages).map(|i| (i * step + 1) % pages).collect();
+            let file = Arc::new(OverlappedFile::open(&path).unwrap());
+            assert_eq!(
+                file.block_count(),
+                u64::from(pages) * (page_bytes / 4096) as u64
+            );
+            let mut fetcher =
+                OverlappedPageFetcher::new(Arc::clone(&file), page_bytes, &keys, window).unwrap();
+            assert_eq!(fetcher.page_bytes(), page_bytes);
+            assert_eq!(fetcher.blocks_per_page(), page_bytes / 4096);
+            assert_eq!(fetcher.window_pages(), window);
+            assert_eq!(fetcher.planned_keys(), &keys[..]);
+            assert_eq!(fetcher.windows_loaded(), 0);
+            assert_eq!(fetcher.is_unbuffered(), cfg!(windows));
+            assert_eq!(fetcher.is_native_iocp(), cfg!(windows));
+            assert_eq!(fetcher.file().block_count(), file.block_count());
+
+            let mut dst = vec![0u8; page_bytes];
+            let mut expected = vec![0u8; page_bytes];
+            // Wrong-order fetch is rejected without consuming the plan or loading a window.
+            let wrong = (keys[0] + 1) % pages;
+            assert_ne!(wrong, keys[0]);
+            let err = fetcher.fetch(wrong, &mut dst).unwrap_err();
+            assert!(
+                err.contains("OverlappedPageFetcher expected planned page key"),
+                "{err}"
+            );
+            assert_eq!(fetcher.windows_loaded(), 0);
+            // Wrong destination length is rejected before loading any window.
+            let mut short = vec![0u8; page_bytes - 4];
+            let err = fetcher.fetch(keys[0], &mut short).unwrap_err();
+            assert!(err.contains("does not match page_bytes"), "{err}");
+            assert_eq!(fetcher.windows_loaded(), 0);
+
+            let expected_windows = u64::from(pages).div_ceil(window as u64);
+            for (pos, &key) in keys.iter().enumerate() {
+                fetcher.fetch(key, &mut dst).unwrap();
+                fill_synthetic_page(key, &mut expected, 0);
+                assert_eq!(dst, expected, "page_bytes={page_bytes} pos={pos} key={key}");
+                let loaded = (pos / window + 1) as u64;
+                assert_eq!(fetcher.windows_loaded(), loaded);
+            }
+            assert_eq!(fetcher.windows_loaded(), expected_windows);
+
+            // Plan exhausted.
+            let err = fetcher.fetch(keys[0], &mut dst).unwrap_err();
+            assert!(err.contains("exhausted"), "{err}");
+
+            // reset() rewinds and replays the same plan, reusing window buffers.
+            fetcher.reset();
+            assert_eq!(fetcher.windows_loaded(), 0);
+            for &key in &keys {
+                fetcher.fetch(key, &mut dst).unwrap();
+                fill_synthetic_page(key, &mut expected, 0);
+                assert_eq!(dst, expected);
+            }
+            assert_eq!(fetcher.windows_loaded(), expected_windows);
+        }
+
+        // Construction-time validation.
+        for bad in [0usize, 1, 4095, 4097, 6000] {
+            match OverlappedPageFetcher::open(dir.file("missing.bin"), bad, &[0], 2) {
+                Err(BlockFetcherError::InvalidPageBytes(got)) => assert_eq!(got, bad),
+                other => panic!("page_bytes={bad}: expected InvalidPageBytes, got {other:?}"),
+            }
+        }
+        assert!(matches!(
+            OverlappedPageFetcher::open(dir.file("missing.bin"), 4096, &[0], 0),
+            Err(BlockFetcherError::InvalidWaveConfig(_))
+        ));
+        assert!(matches!(
+            OverlappedPageFetcher::open(dir.file("missing.bin"), 4096, &[0], 2),
+            Err(BlockFetcherError::Open(_))
+        ));
+        let tiny_path = dir.file("ov_tiny.bin");
+        let tiny = Arc::new(OverlappedFile::create(&tiny_path, 2).unwrap());
+        assert!(matches!(
+            OverlappedPageFetcher::new(tiny, 16384, &[0], 2),
+            Err(BlockFetcherError::FileTooSmall {
+                blocks: 2,
+                page_bytes: 16384
+            })
+        ));
+        let small_path = dir.file("ov_small.bin");
+        create_synthetic_container(&small_path, 4, 8192);
+        let small = Arc::new(OverlappedFile::open(&small_path).unwrap());
+        let err = OverlappedPageFetcher::new(Arc::clone(&small), 8192, &[0, 4], 2).unwrap_err();
+        assert!(
+            matches!(err, BlockFetcherError::InvalidWaveConfig(_)),
+            "{err}"
+        );
+        assert!(err.to_string().contains("out of range"), "{err}");
+        assert!(matches!(
+            OverlappedPageFetcher::new(Arc::clone(&small), 8192, &[0], 0),
+            Err(BlockFetcherError::InvalidWaveConfig(_))
+        ));
+        assert!(matches!(
+            OverlappedPageFetcher::new(Arc::clone(&small), 4096 + 1, &[0], 2),
+            Err(BlockFetcherError::InvalidPageBytes(_))
+        ));
+
+        // A read error (container truncated behind the cached block count) is
+        // reported with the failing page key; the fetcher stays retryable and
+        // a fresh fetcher over in-range pages still works.
+        {
+            let raw = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&small_path)
+                .unwrap();
+            raw.set_len(2 * 8192).unwrap();
+            raw.sync_all().unwrap();
+        }
+        // Pages 0 and 1 are still below EOF; page 2 is not.
+        let mut failing =
+            OverlappedPageFetcher::new(Arc::clone(&small), 8192, &[0, 2, 1], 2).unwrap();
+        let mut dst = vec![0u8; 8192];
+        let err = failing.fetch(0, &mut dst).unwrap_err();
+        assert!(err.contains("page 2"), "{err}");
+        assert!(err.contains("failed"), "{err}");
+        assert_eq!(failing.windows_loaded(), 0);
+        // Retrying the same fetch fails again instead of panicking or advancing.
+        let err = failing.fetch(0, &mut dst).unwrap_err();
+        assert!(err.contains("page 2"), "{err}");
+        failing.reset();
+        assert_eq!(failing.windows_loaded(), 0);
+        drop(small);
+        let mut ok = OverlappedPageFetcher::open(&small_path, 8192, &[1, 0], 2).unwrap();
+        let mut expected = vec![0u8; 8192];
+        for &key in &[1u32, 0] {
+            ok.fetch(key, &mut dst).unwrap();
+            fill_synthetic_page(key, &mut expected, 0);
+            assert_eq!(dst, expected);
+        }
+        assert_eq!(ok.windows_loaded(), 1);
+    }
+
+    #[test]
     fn block_file_fetchers_feed_pipeline_and_propagate_errors() {
         let Some(gpu) = test_gpu() else { return };
         let (device, queue) = (&gpu.device, &gpu.queue);
@@ -2656,6 +3091,7 @@ mod tests {
         let configs: &[(usize, u32, usize, u32, u32, u32, u32, usize)] = &[
             (4096, 8, 2, 32, 4, 3, 19, 5), // 4 KiB pages, slot reuse, odd page count
             (16384, 4, 2, 16, 2, 2, 7, 3), // 16 KiB pages = 4 blocks/page, slot reuse
+            (65536, 4, 2, 16, 2, 2, 5, 2), // 64 KiB pages = 16 blocks/page, multi-block I/O
         ];
         for &(
             page_bytes,
@@ -2727,6 +3163,33 @@ mod tests {
             assert_eq!(
                 wave.windows_loaded(),
                 u64::from(page_count).div_ceil(window as u64)
+            );
+
+            // Multi-block overlapped fetcher (Windows IOCP; one read per page)
+            // on both the prefetch worker thread and the calling thread.
+            let ov_file = Arc::new(OverlappedFile::open(&path).unwrap());
+            let mut ov_fetcher =
+                OverlappedPageFetcher::new(Arc::clone(&ov_file), page_bytes, &keys, window)
+                    .unwrap();
+            assert_eq!(ov_fetcher.is_native_iocp(), cfg!(windows));
+            let ov_out = pipeline
+                .overlapped_prefetch(device, queue, &keys, &mut ov_fetcher, 4)
+                .unwrap();
+            assert_eq!(
+                ov_out.outputs, expected,
+                "overlapped fetcher mismatch for page_bytes={page_bytes}"
+            );
+            assert_eq!(
+                ov_fetcher.windows_loaded(),
+                u64::from(page_count).div_ceil(window as u64)
+            );
+            ov_fetcher.reset();
+            let ov_overlapped = pipeline
+                .overlapped(device, queue, &keys, &mut ov_fetcher)
+                .unwrap();
+            assert_eq!(
+                ov_overlapped.outputs, expected,
+                "overlapped fetcher (overlapped mode) mismatch for page_bytes={page_bytes}"
             );
 
             // Memory fetcher on the same keys sees identical page bytes.

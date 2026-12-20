@@ -1,42 +1,50 @@
 # `loki-io` — pure-Rust 4 KiB block I/O engine for Loki
 
 `loki-io` is Loki's storage/I/O engine: aligned 4 KiB block I/O with **Windows
-unbuffered positional I/O**, an **MFlashKV-style two-stage batched wave
-pipeline** (`submit_batches` / `finish_batches`), **per-request statuses**,
-**reusable batches** and **independent multi-link scheduling**. It is written
-in pure Rust with **zero third-party dependencies** (std only; the only `unsafe`
-code is the aligned allocator inside `AlignedBuffer` and its `Send`/`Sync`
-markers).
+unbuffered positional I/O**, a **native Windows overlapped / IOCP async engine**
+(`OverlappedFile`, `OverlappedBatch`, `OverlappedLink`), an **MFlashKV-style
+two-stage batched wave pipeline** (`submit_batches` / `finish_batches`),
+**per-request statuses**, **reusable batches** and **independent multi-link
+scheduling**. It is written in pure Rust with **zero third-party dependencies**
+(std only): `unsafe` is limited to the aligned allocator inside `AlignedBuffer`
+and its `Send`/`Sync` markers, plus minimal documented `kernel32` FFI for the
+overlapped I/O engine.
 
 It is inspired by [MiniMax-AI/MFlashKV](https://github.com/MiniMax-AI/MFlashKV)
-(MIT, C++/CUDA/Linux), but adapted to safe, pure-Rust Windows software without
-C++/CUDA/FFI. See the [mapping table](#mflashkv-mapping) and
+(MIT, C++/CUDA/Linux), but adapted to Windows software without C++/CUDA or
+third-party crates. See the [mapping table](#mflashkv-mapping) and
 [safety scope](#safety-scope-what-this-crate-is-and-is-not) for what carries
-over and what deliberately does not.
+over and what deliberately does not, and [`../../docs/NATIVE_IO.md`](../../docs/NATIVE_IO.md)
+for the IOCP engine design, Win32 ownership invariants and benchmarks.
 
 ## Safety scope: what this crate is and is not
 
-* **It is:** host-issued, 4 KiB-aligned block I/O against a **safe container
-  file** (for example `kvstore.bin` on NTFS/ReFS) or an in-memory backend.
-  Buffers are 4096-byte aligned [`AlignedBuffer`]s, transfers are whole 4 KiB
-  blocks at 4 KiB-aligned offsets, links batch requests in queue-depth-bounded
-  waves, and every request has an explicit status.
+* **It is:** host-issued, 4 KiB-aligned block I/O against a **container file**
+  (for example `kvstore.bin` on NTFS/ReFS) or an in-memory backend. Buffers are
+  4096-byte aligned [`AlignedBuffer`]s, transfers are whole 4 KiB blocks at
+  4 KiB-aligned offsets, links batch requests in queue-depth-bounded waves, and
+  every request has an explicit status. On Windows there are two container-file
+  engines: synchronous `AlignedFile` (`FILE_FLAG_NO_BUFFERING`, positional
+  `seek_read`/`seek_write` on a per-caller handle pool) and asynchronous
+  `OverlappedFile` (`FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED`, one file
+  handle + one `CreateIoCompletionPort`, `ReadFile`/`WriteFile` with explicit
+  `OVERLAPPED` offsets, `GetQueuedCompletionStatus`, `CancelIoEx`).
 * **It is not:** GPU-initiated NVMe doorbells, a kernel-mode NVMe driver, raw
-  physical-drive access (`\\.\PhysicalDriveN`), or any C++/CUDA/FFI. A kernel
-  driver and raw-device takeover are impossible from pure safe Rust on Windows
-  (and would bypass the filesystem, need administrator privileges and risk
+  physical-drive access (`\\.\PhysicalDriveN`), C++/CUDA, or any third-party
+  dependency. A kernel driver and raw-device takeover are out of scope (they
+  would bypass the filesystem, need administrator privileges and risk
   corrupting other data). The `BlockBackend` trait leaves room for such a
   backend if one ever exists.
 * **GPU staging / LRU:** the GPU-side LRU directory and async staging/page-cache
   primitives live in a separate component that uses `loki-io` as its host-side
   block fetcher. `DeviceIoRequest` / `DeviceIoStatus` / `DeviceIoBatchHeader`
   are POD (`#[repr(C)]`, fixed-size) mirrors for future device-buffer uploads;
-  the engine itself executes on host worker threads.
-* **Consequence:** requests are issued by CPU worker threads (synchronous
-  positional OS calls fanned out across threads), not by the GPU. That still
-  delivers direct (uncached) aligned I/O, batched wave submission, per-request
-  status arrays, replayable batches and multi-link concurrency — the practical
-  pure-Rust equivalent of MFlashKV's storage layer.
+  the engine executes on the host (IOCP caller-poll or worker threads).
+* **Consequence:** requests are issued by the CPU (native overlapped I/O or
+  synchronous positional calls fanned out across threads), not by the GPU. That
+  still delivers direct (uncached) aligned I/O, batched wave submission,
+  per-request status arrays, replayable batches and multi-link concurrency — the
+  practical pure-Rust equivalent of MFlashKV's storage layer.
 
 ## Quick start
 
@@ -99,20 +107,90 @@ Single-link helpers `submit_batch(link, batch, op)` / `finish_batch(link, batch,
 are thin wrappers over `submit_batches(&mut [link], &mut [batch], op)` /
 `finish_batches(...)`.
 
+## Native Windows overlapped / IOCP engine
+
+On Windows, `OverlappedFile` opens a container with
+`FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED`, associates it with a private
+`CreateIoCompletionPort` and wraps `ReadFile` / `WriteFile` (explicit 64-bit
+`OVERLAPPED` offsets), `GetQueuedCompletionStatus` and `CancelIoEx` in a small
+safe API (minimal `kernel32` FFI in `src/overlapped.rs`; no new dependencies):
+
+```rust
+use loki_io::{Operation, OverlappedFile, OverlappedLink, OverlappedRequest};
+
+let file = OverlappedFile::open("kvstore.bin")?;
+// Async batch: caller-indexed owned buffers, one or more blocks each.
+let mut batch = file.submit(
+    Operation::Read,
+    vec![OverlappedRequest { index: 0, first_block: 0, buffer: loki_io::AlignedBuffer::new_blocks(4) }],
+);
+let completions = batch.wait(); // sorted by caller index; status + bytes_transferred + buffer
+// Or drop `file` while `batch` is alive: the batch's Arc keeps the handle/port open.
+
+// Wave-engine adapter with IoLink-identical IoBatch/IoStatus semantics (no worker threads):
+let mut link = OverlappedLink::new(std::sync::Arc::new(OverlappedFile::open("kvstore.bin")?), 0, 64)?;
+// submit_overlapped_batch(&mut link, &mut io_batch, Operation::Read)?;
+// finish_overlapped_batch(&mut link, &mut io_batch, Operation::Read)?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+* **Batch handle:** `submit` returns immediately after queuing every request
+  (valid or inline error: out-of-range, >4 GiB, zero-block no-op). `poll()`
+  reaps ready completions without blocking, `wait()` blocks until all are
+  done, `cancel()` calls `CancelIoEx` for this batch's still-pending ops and
+  waits for `ERROR_OPERATION_ABORTED` (995) completions, `into_completions()`
+  consumes the handle. `remaining()` / `is_complete()` / `completions()`
+  expose status; `Drop` cancels and drains unfinished batches without hanging.
+* **Safety invariants:** each in-flight request is a `Box<OpState>` whose
+  first field is a `#[repr(C)]` Win32 `OVERLAPPED` layout (compile-time
+  asserted 32 B/align 8 on 64-bit, 20 B/align 4 on 32-bit) held in a
+  map keyed by its address until its GQCS completion is dequeued; the owned
+  `AlignedBuffer` moves into the box, so no safe reference aliases kernel
+  memory. Every queued op produces exactly one completion packet (`TRUE` and
+  `ERROR_IO_PENDING` both queue; other immediate failures are reclaimed inline
+  with no packet). Cancellation holds the op-map lock across `CancelIoEx`, so
+  a concurrent reaper cannot free a box whose pointer is being cancelled.
+  Short reads/writes and `ERROR_HANDLE_EOF` (38) become `IoError`s; raw OS
+  codes are preserved in `os_code`. See `src/overlapped.rs` module docs and
+  [`../../docs/NATIVE_IO.md`](../../docs/NATIVE_IO.md) for the full argument.
+* **Fallback:** non-Windows targets, or a Windows `CreateIoCompletionPort`
+  failure, fall back to the synchronous `AlignedFile` engine (`submit`
+  completes inline; `is_native_iocp()` reports which engine is active). The
+  API, statuses and tests work on every platform.
+* **`OverlappedLink`:** `submit_overlapped_batch(es)` /
+  `finish_overlapped_batch(es)` mirror `submit_batches` / `finish_batches`
+  semantics (wave size `max(depth - 1, 1)`, `Pending` → `Success`/`IoError`
+  or `NotCompleted`, invalid-request skipping, failure halting, replay,
+  multi-link calls, atomic `EngineError` validation), but each wave is one
+  `OverlappedFile::submit` batch instead of worker jobs.
+* **`BlockBackend`:** `OverlappedFile` implements `BlockBackend::read_at`
+  (moves the buffer through the async engine without copying) and `write_at`
+  (clones because `submit` takes ownership) as a synchronous convenience.
+* **Measured** (`examples/iocp_bench.rs`, Gen5 `C:`, 32,768 requests/row,
+  release): 4 KiB random/sequential read/write at depths 1/16/64/128/256.
+  IOCP wins depth 1 (+5% random read, +11–17% writes) and uses ~3–6× less
+  process CPU (~4–7 µs/op vs ~15–35 µs/op), but caller-poll IOCP is
+  syscall-bound at ~140k read / ~100k write IOPS and does not scale with
+  depth; `IoLink` at 32 workers reaches 425k–605k IOPS (599k–674k with 64
+  workers for reads). For multi-block pages the IOCP engine wins by 2.1×
+  (16 KiB) / 5.8× (64 KiB) over single-block waves — see
+  [`../../docs/NATIVE_IO.md`](../../docs/NATIVE_IO.md) for all tables and the
+  `OverlappedPageFetcher` results.
+
 ## MFlashKV mapping
 
 | MFlashKV concept | `loki-io` equivalent | Status / limitation |
 |---|---|---|
 | 4 KiB NVMe block requests | `BLOCK_SIZE = 4096`, one `IoRequest { block, buffer: AlignedBuffer }` per 4 KiB block | Full. Buffers are 4096-byte aligned and block-multiple length by construction. Backends also accept multi-block buffers for contiguous transfers (`read_at(first, &mut buf)`); the engine always issues one block per request. |
-| Per-link queue pairs | `IoLink`: `Arc<dyn BlockBackend>` + `first_block` + `queue_depth` + own worker pool, id, block range and in-flight state | Adapted: host worker threads issue synchronous positional OS calls (Windows `seek_read`/`seek_write`, `FILE_FLAG_NO_BUFFERING`) on per-caller pooled handles. Independent links run concurrently and are scheduled independently. |
+| Per-link queue pairs | `IoLink`: `Arc<dyn BlockBackend>` + `first_block` + `queue_depth` + own worker pool, id, block range and in-flight state; `OverlappedLink`: same fields/wave semantics over `Arc<OverlappedFile>` (no threads) | Adapted: `IoLink` worker threads issue synchronous positional OS calls (Windows `seek_read`/`seek_write`, `FILE_FLAG_NO_BUFFERING`) on per-caller pooled handles; `OverlappedLink` queues each wave as one IOCP overlapped batch (Windows `FILE_FLAG_OVERLAPPED`, depth up to any number of queued requests). Independent links run concurrently and are scheduled independently. |
 | Two-stage `submit_batches` / `finish_batches` | `submit_batches(links, batches, op)` / `finish_batches(links, batches, op)` | Full: stage 1 launches each link's first wave (up to `max(depth - 1, 1)` valid requests) and returns immediately with `Pending` statuses; stage 2 waits per wave, records final statuses, and launches remaining waves, interleaving links. |
 | Device-side batch `count` | `IoBatch::count` (`set_count(u32)`), independent of `capacity` | Full: `count == 0` leaves the link idle; `count > capacity` rejects the batch without I/O (`results[0..capacity]` = `NotCompleted`). |
 | Per-request statuses | `IoBatch::results(): &[IoStatus]` with `Pending`, `Success`, `NotCompleted`, `IoError { os_code, message }` | Full, plus the human-readable OS message. |
 | Wave failure semantics | An `IoError` in a wave halts later waves of that link; earlier waves keep results, later waves stay `NotCompleted`; other links continue | Full. Invalid blocks/buffers are skipped individually (never submitted, `NotCompleted`) without halting later waves. |
 | Replay without reallocation | Mutate `items_mut()[i].block` / buffers, `set_count(n)`, submit/finish again on the same `IoLink` and `IoBatch` | Full. CUDA-graph replay becomes repeated host-side submit/finish calls; no per-round allocation of batch/status storage. |
 | Device-memory request/status arrays | `DeviceIoRequest` (24 B), `DeviceIoStatus` (16 B), `DeviceIoBatchHeader` (16 B), `#[repr(C)]` | POD mirrors ready for future GPU upload; not consumed by the host engine. |
-| GPU-initiated NVMe doorbells / kernel module / raw device | — | **Out of scope** (pure Rust, no FFI/kernel driver; container file only). |
-| GPU page-cache integration | `loki-engine::page_cache::{BlockFileFetcher, BlockWaveFetcher}` | Wired: `BlockFileFetcher` reads a page (1..N contiguous blocks) per `read_at`; `BlockWaveFetcher` batches pages through `IoLink`/`IoBatch` submit/finish waves with per-request `IoStatus` checks and feeds `PagePipeline::overlapped_prefetch`. Containers store page `key` in blocks `key*K .. key*K+K` (`K = page_bytes / 4096`). See [`../../docs/MFLASHKV_WINDOWS.md`](../../docs/MFLASHKV_WINDOWS.md) for architecture and RTX 4080 numbers. |
+| GPU-initiated NVMe doorbells / kernel module / raw device | — | **Out of scope** (user-mode Win32 APIs only; no kernel driver; container file only). |
+| GPU page-cache integration | `loki-engine::page_cache::{BlockFileFetcher, BlockWaveFetcher, OverlappedPageFetcher}` | Wired: `BlockFileFetcher` reads a page (1..N contiguous blocks) in one `read_at`; `BlockWaveFetcher` batches pages through `IoLink`/`IoBatch` submit/finish waves as single-block requests; `OverlappedPageFetcher` wraps an `OverlappedFile` and submits one multi-block overlapped read per page per window (no worker threads), checking per-page `IoStatus`; all feed `PagePipeline::overlapped_prefetch`. Containers store page `key` in blocks `key*K .. key*K+K` (`K = page_bytes / 4096`). See [`../../docs/MFLASHKV_WINDOWS.md`](../../docs/MFLASHKV_WINDOWS.md) and [`../../docs/NATIVE_IO.md`](../../docs/NATIVE_IO.md) for architecture and RTX 4080/Gen5 numbers. |
 
 ## Batch and wave semantics
 
@@ -382,8 +460,9 @@ How to read these numbers:
 cargo test -p loki-io
 ```
 
-51 tests (49 integration tests plus 2 doctests) run on every platform;
-Windows-specific tests are gated with `#[cfg(windows)]`:
+62 tests (60 integration tests plus 2 doctests) run on every platform;
+Windows-specific behaviour tests are gated with `#[cfg(windows)]` (the
+overlapped tests pass on the synchronous fallback elsewhere):
 
 * `tests/buffer.rs` (11): alignment/length/zero-init invariants, empty buffer,
   deref/AsRef/block views, clone/eq/debug, fallible overflow handling, 8 MiB
@@ -417,32 +496,57 @@ Windows-specific tests are gated with `#[cfg(windows)]`:
   test with 2 links, 3 random write rounds and full read-back.
 * `tests/device.rs` (4): POD layout sizes/alignments and conversions for
   requests, statuses and batch headers.
+* `tests/overlapped.rs` (11): `OverlappedFile` create/open/open_or_create
+  metadata and validation (misaligned size, missing file, overflow,
+  already-exists, size mismatch), multi-block round-trips through
+  `BlockBackend` and cross-checks against `AlignedFile` in both directions,
+  random multi-block batches (1–8 blocks/request), batch sizes
+  1/2/17/64/128/256 with `poll`/`wait`/`cancel` stability, zero-request and
+  zero-block requests, a 4-thread × 1,536-op stress test (6,144 total ops,
+  generation-tagged verification), cancel/drop cleanup (repeated 256-request
+  batches dropped mid-flight, explicit cancel accepting `Success` or
+  `ERROR_OPERATION_ABORTED` 995, dropping the file while a batch is live,
+  write batches), out-of-range/overflow errors leaving buffers unchanged,
+  truncated-container `ERROR_HANDLE_EOF` (38)/short-read errors with continued
+  usability, and `OverlappedLink` wave transitions, replay, busy/mismatch
+  errors, idle/rejected counts, invalid requests, `queue_depth = 1`,
+  multi-link calls, failure halting and drop mid-flight.
 
-`examples/bench.rs` is built by `cargo check --workspace --all-targets` and run
-with `cargo run --release -p loki-io --example bench`.
+`examples/bench.rs` and `examples/iocp_bench.rs` are built by
+`cargo check --workspace --all-targets` and run with
+`cargo run --release -p loki-io --example bench` /
+`cargo run --release -p loki-io --example iocp_bench` (flags `--path`,
+`--workers`, `--requests`; compares `IoLink` vs `OverlappedLink` at depths
+1/16/64/128/256 with process CPU time).
 
 ## Limitations and future work
 
 * **Container files only** — no raw volume/physical-drive backend, no kernel
   driver, no GPU-initiated NVMe doorbells, no `O_DIRECT` on Unix (would need
   `libc`/FFI).
-* **Synchronous OS I/O on worker threads** — no Windows IOCP / `FILE_FLAG_OVERLAPPED`
-  or `io_uring` yet. Concurrency comes from threads and per-caller handles;
-  each worker blocks in one OS call at a time. A future `BlockBackend` (or a
-  batch override of `read_blocks`/`write_blocks`) could use IOCP for lower
-  thread counts at very high queue depths.
+* **Two OS engines, different sweet spots.** `IoLink` uses synchronous OS
+  calls on worker threads with per-caller handles (best for high-QD 4 KiB
+  IOPS; CPU-heavy, 3–19 cores in the benchmark). `OverlappedFile` /
+  `OverlappedLink` use Windows IOCP in caller-poll mode (one submitting thread,
+  no completion worker pool; low CPU, depth-1 latency and multi-block page
+  bandwidth, but flat at ~140k read / ~100k write 4 KiB IOPS because every
+  syscall and completion is handled by one thread). No `io_uring` backend.
 * **Wave-synchronous execution** — wave `k + 1` starts after every request of
   wave `k` completes; unlike a continuously pipelined ring there is a barrier
   at each wave boundary. Waves of different links are interleaved.
-* **Blocking Drop** — dropping a link waits for in-flight backend calls and
-  worker threads; blocking OS calls cannot be cancelled. Dropping a batch or
-  link between `submit` and `finish` is memory-safe but abandons the pairing
-  (the orphaned half stays in flight and should be dropped too); always call
-  `finish_batches` on the pairs you submitted.
+* **Blocking/bounded Drop** — dropping an `IoLink` waits for in-flight backend
+  calls and worker threads; blocking OS calls cannot be cancelled. Dropping an
+  `OverlappedBatch` calls `CancelIoEx` for its still-pending requests and
+  drains completions (bounded by cancellation completion); dropping an
+  `OverlappedFile` with a live batch is safe (the batch keeps the handle/port
+  alive). Dropping a batch or link mid-flight is memory-safe but abandons the
+  pairing; always call `finish_*` on the pairs you submitted.
 * **Host-mediated GPU integration** - `loki-engine::page_cache` consumes
-  `AlignedFile` containers through `BlockFileFetcher` (one `read_at` per page,
-  then a copy from the aligned I/O buffer into the pipeline buffer) and
-  `BlockWaveFetcher` (windowed `IoLink`/`IoBatch` reads on a prefetch thread);
+  containers through `BlockFileFetcher` (one multi-block `read_at` per page),
+  `BlockWaveFetcher` (windowed `IoLink`/`IoBatch` single-block reads) and
+  `OverlappedPageFetcher` (windowed one multi-block IOCP read per page); all
+  copy from the aligned I/O buffer into the pipeline's unaligned destination;
   the GPU still never touches the disk directly. The POD `DeviceIo*` mirrors
   remain for future device-side request/status uploads. See
-  [`../../docs/MFLASHKV_WINDOWS.md`](../../docs/MFLASHKV_WINDOWS.md).
+  [`../../docs/MFLASHKV_WINDOWS.md`](../../docs/MFLASHKV_WINDOWS.md) and
+  [`../../docs/NATIVE_IO.md`](../../docs/NATIVE_IO.md).

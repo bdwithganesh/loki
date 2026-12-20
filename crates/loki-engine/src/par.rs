@@ -5,6 +5,28 @@
 //! wakeup latency dominates. This pool keeps a small set of workers spinning
 //! briefly between jobs and only parks them after an idle timeout, while still
 //! falling back to serial execution for tiny loops.
+//!
+//! # Windows CPU affinity (auto by default)
+//!
+//! On Windows pool workers are pinned to their own logical CPUs by default:
+//! workers first get distinct physical cores (one logical CPU per
+//! `RelationProcessorCore` group, skipping the core the initializing thread is
+//! running on when enough cores are available) and only fall back to SMT
+//! siblings when there are more workers than physical cores.
+//! `GetLogicalProcessorInformation` discovers the topology at runtime — no
+//! core numbering is hardcoded. The affinity mask is set from inside each
+//! worker with `SetThreadAffinityMask`; any failure (or any platform other than
+//! Windows) is a silent no-op and thread priorities are left untouched. The
+//! submitting thread is not pinned.
+//!
+//! `LOKI_THREAD_AFFINITY` selects the mode: `auto`/`1`/`true`/`on` enable
+//! runtime-discovered pinning, `0`/`off`/`false`/`no` disable it; unset uses
+//! [`DEFAULT_THREAD_AFFINITY`] (`true`: measured +5.9% median dense
+//! Qwen2.5-0.5B CPU decode and -4.9% synthetic-MoE prompt latency on a Ryzen
+//! 9 7950X, neutral ~2.3k tok/s synthetic MoE decode; see `docs/NATIVE_IO.md`).
+//! Classic `GetLogicalProcessorInformation` only spans one processor group (up
+//! to 64 logical CPUs); on larger systems topology discovery fails and
+//! affinity stays off (no-op).
 
 use std::any::Any;
 use std::cell::UnsafeCell;
@@ -56,6 +78,199 @@ static POOL: OnceLock<Pool> = OnceLock::new();
 
 /// Number of spinning iterations before an idle worker parks (~1 ms).
 const SPIN_LIMIT: u32 = 100_000;
+
+/// Default for `LOKI_THREAD_AFFINITY` when the environment variable is unset.
+///
+/// `true` = auto: pin workers to runtime-discovered physical cores on Windows
+/// (no-op on other platforms or if topology discovery fails). Set
+/// `LOKI_THREAD_AFFINITY=0` to disable.
+const DEFAULT_THREAD_AFFINITY: bool = true;
+
+/// Parses the `LOKI_THREAD_AFFINITY` value (`0`/`off`/`false`/`no` disable,
+/// `1`/`on`/`true`/`yes`/`auto` enable; unknown values use the default).
+fn affinity_requested(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        None => DEFAULT_THREAD_AFFINITY,
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => false,
+            "1" | "on" | "true" | "yes" | "auto" => true,
+            _ => DEFAULT_THREAD_AFFINITY,
+        },
+    }
+}
+
+/// Assigns logical CPUs to `workers` from physical core groups (`cores[i]`
+/// lists the logical CPUs of physical core `i`, primary first).
+///
+/// Preference order: one logical CPU per non-caller physical core, then the
+/// SMT siblings of those cores, then the other logical CPUs of the caller's
+/// physical core; the caller's current logical CPU is never assigned. Slots
+/// beyond the available logical CPUs stay `None` (no pinning).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn assign_worker_cpus(
+    cores: &[Vec<usize>],
+    caller_cpu: Option<usize>,
+    workers: usize,
+) -> Vec<Option<usize>> {
+    let mut out = vec![None; workers];
+    if cores.is_empty() || workers == 0 {
+        return out;
+    }
+    let caller_core = caller_cpu.and_then(|cpu| cores.iter().position(|core| core.contains(&cpu)));
+    let non_caller_cores: Vec<&Vec<usize>> = cores
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| Some(*index) != caller_core)
+        .map(|(_, core)| core)
+        .collect();
+    let mut candidates: Vec<usize> = Vec::new();
+    // 1. Primary logical CPU of every non-caller physical core.
+    for core in &non_caller_cores {
+        if let Some(&cpu) = core.first() {
+            if Some(cpu) != caller_cpu {
+                candidates.push(cpu);
+            }
+        }
+    }
+    // 2. SMT siblings of those cores.
+    for core in &non_caller_cores {
+        for &cpu in core.iter().skip(1) {
+            if Some(cpu) != caller_cpu && !candidates.contains(&cpu) {
+                candidates.push(cpu);
+            }
+        }
+    }
+    // 3. Other logical CPUs of the caller's physical core (if any).
+    if let Some(core) = caller_core.and_then(|index| cores.get(index)) {
+        for &cpu in core {
+            if Some(cpu) != caller_cpu && !candidates.contains(&cpu) {
+                candidates.push(cpu);
+            }
+        }
+    }
+    if let Some(cpu) = caller_cpu {
+        candidates.retain(|&candidate| candidate != cpu);
+    }
+    for (slot, cpu) in out.iter_mut().zip(candidates) {
+        *slot = Some(cpu);
+    }
+    out
+}
+
+#[cfg(windows)]
+mod win_affinity {
+    //! Minimal Win32 FFI for optional worker pinning and topology discovery.
+
+    use std::ffi::c_void;
+    use std::mem::size_of;
+
+    type Handle = *mut c_void;
+    type Bool = i32;
+    type Dword = u32;
+
+    const RELATION_PROCESSOR_CORE: Dword = 0;
+    const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+
+    /// Win32 `SYSTEM_LOGICAL_PROCESSOR_INFORMATION` (32 bytes on 64-bit, 24 on
+    /// 32-bit). The union is represented as two `u64` words (its largest
+    /// member is `ULONGLONG Reserved[2]`); only `ProcessorMask` and
+    /// `Relationship` are read.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SystemLogicalProcessorInformation {
+        processor_mask: usize,
+        relationship: Dword,
+        union_reserved: [u64; 2],
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(size_of::<SystemLogicalProcessorInformation>() == 32);
+    #[cfg(target_pointer_width = "32")]
+    const _: () = assert!(size_of::<SystemLogicalProcessorInformation>() == 24);
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLogicalProcessorInformation(
+            buffer: *mut SystemLogicalProcessorInformation,
+            return_length: *mut Dword,
+        ) -> Bool;
+        fn GetCurrentProcessorNumber() -> Dword;
+        fn SetThreadAffinityMask(thread: Handle, affinity_mask: usize) -> usize;
+        fn GetCurrentThread() -> Handle;
+    }
+
+    /// Discovers the physical core groups of the current processor group.
+    /// Returns `None` if Windows refuses the query (for example on systems
+    /// with more than 64 logical processors) or reports no cores.
+    pub(super) fn physical_core_groups() -> Option<Vec<Vec<usize>>> {
+        let mut length: Dword = 0;
+        // SAFETY: null buffer with a valid length pointer is the documented
+        // size query; it returns FALSE with ERROR_INSUFFICIENT_BUFFER.
+        let first = unsafe { GetLogicalProcessorInformation(std::ptr::null_mut(), &mut length) };
+        if first != 0 || length == 0 {
+            return None;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER) {
+            return None;
+        }
+        let entry_size = size_of::<SystemLogicalProcessorInformation>();
+        let capacity = (length as usize).div_ceil(entry_size);
+        if capacity == 0 || capacity > 4096 {
+            return None;
+        }
+        let initial = SystemLogicalProcessorInformation {
+            processor_mask: 0,
+            relationship: 0,
+            union_reserved: [0; 2],
+        };
+        let mut buffer = vec![initial; capacity];
+        // SAFETY: buffer has room for at least `length` bytes (capacity
+        // entries rounded up); Windows writes at most `length` bytes.
+        let ok = unsafe { GetLogicalProcessorInformation(buffer.as_mut_ptr(), &mut length) };
+        if ok == 0 {
+            return None;
+        }
+        let entries = (length as usize) / entry_size;
+        let mut cores: Vec<Vec<usize>> = Vec::new();
+        for entry in &buffer[..entries.min(capacity)] {
+            if entry.relationship != RELATION_PROCESSOR_CORE || entry.processor_mask == 0 {
+                continue;
+            }
+            let mut cpus = Vec::new();
+            for cpu in 0..usize::BITS as usize {
+                if entry.processor_mask & (1usize << cpu) != 0 {
+                    cpus.push(cpu);
+                }
+            }
+            if !cpus.is_empty() {
+                cores.push(cpus);
+            }
+        }
+        if cores.is_empty() {
+            return None;
+        }
+        cores.sort_by_key(|cpus| cpus[0]);
+        Some(cores)
+    }
+
+    /// Logical CPU the calling thread is currently running on.
+    pub(super) fn current_processor_number() -> Option<usize> {
+        // SAFETY: GetCurrentProcessorNumber has no preconditions.
+        Some(unsafe { GetCurrentProcessorNumber() } as usize)
+    }
+
+    /// Pins the calling thread to `cpu`; returns `false` if the mask could not
+    /// be set (the thread keeps its previous affinity).
+    pub(super) fn pin_current_thread(cpu: usize) -> bool {
+        if cpu >= usize::BITS as usize {
+            return false;
+        }
+        let mask = 1usize << cpu;
+        // SAFETY: GetCurrentThread returns a valid pseudo-handle for the
+        // calling thread and `mask` is non-zero.
+        unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) != 0 }
+    }
+}
 
 fn worker_loop(shared: Arc<Shared>) {
     let mut seen = 0u64;
@@ -163,13 +378,33 @@ fn pool() -> &'static Pool {
             })),
             panic_payload: Mutex::new(None),
         });
-        let mut handles = Vec::with_capacity(total.saturating_sub(1));
-        for i in 0..total.saturating_sub(1) {
+        let worker_count = total.saturating_sub(1);
+        let mut worker_cpus: Vec<Option<usize>> = Vec::new();
+        let affinity_on = affinity_requested(std::env::var("LOKI_THREAD_AFFINITY").ok().as_deref());
+        #[cfg(windows)]
+        if affinity_on {
+            if let Some(cores) = win_affinity::physical_core_groups() {
+                let caller_cpu = win_affinity::current_processor_number();
+                worker_cpus = assign_worker_cpus(&cores, caller_cpu, worker_count);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = affinity_on;
+        let mut handles = Vec::with_capacity(worker_count);
+        for i in 0..worker_count {
             let shared = Arc::clone(&shared);
+            let pinned_cpu = worker_cpus.get(i).copied().flatten();
             match thread::Builder::new()
                 .name(format!("loki-par-{i}"))
-                .spawn(move || worker_loop(shared))
-            {
+                .spawn(move || {
+                    #[cfg(windows)]
+                    if let Some(cpu) = pinned_cpu {
+                        let _ = win_affinity::pin_current_thread(cpu);
+                    }
+                    #[cfg(not(windows))]
+                    let _ = pinned_cpu;
+                    worker_loop(shared);
+                }) {
                 Ok(handle) => handles.push(handle),
                 Err(_) => break,
             }
@@ -301,5 +536,94 @@ mod tests {
         }
         parallel_for(0, |_| panic!("should not run"));
         parallel_for(1, |i| assert_eq!(i, 0));
+    }
+
+    #[test]
+    fn affinity_env_parsing_handles_all_modes() {
+        assert!(!affinity_requested(Some("0")));
+        assert!(!affinity_requested(Some("off")));
+        assert!(!affinity_requested(Some(" FALSE ")));
+        assert!(affinity_requested(Some("1")));
+        assert!(affinity_requested(Some("on")));
+        assert!(affinity_requested(Some("auto")));
+        assert!(affinity_requested(Some("True")));
+        assert_eq!(affinity_requested(None), DEFAULT_THREAD_AFFINITY);
+        assert_eq!(affinity_requested(Some("garbage")), DEFAULT_THREAD_AFFINITY);
+    }
+
+    #[test]
+    fn affinity_assignment_prefers_distinct_physical_cores() {
+        // 16 physical cores x 2 SMT siblings: logical CPUs 0..16 primary,
+        // 16..32 siblings (the AMD/Windows layout on a Ryzen 9 7950X, but the
+        // algorithm only relies on the core groups reported by Windows).
+        let cores: Vec<Vec<usize>> = (0..16).map(|i| vec![i, i + 16]).collect();
+        // Caller runs on core 0: workers get one CPU per other physical core,
+        // never CPU 0 and never an SMT sibling while distinct cores remain.
+        let assigned = assign_worker_cpus(&cores, Some(0), 11);
+        assert_eq!(
+            assigned,
+            (1..=11).map(Some).collect::<Vec<Option<usize>>>(),
+            "11 workers should spread over 11 distinct non-caller physical cores"
+        );
+        // With more workers than non-caller cores, SMT siblings are used only
+        // after every other physical core has one CPU; caller's CPU stays free
+        // and no logical CPU is assigned twice.
+        let assigned = assign_worker_cpus(&cores, Some(0), 20);
+        assert_eq!(assigned.len(), 20);
+        let cpus: Vec<usize> = assigned.iter().map(|c| c.unwrap()).collect();
+        let unique: std::collections::HashSet<usize> = cpus.iter().copied().collect();
+        assert_eq!(unique.len(), 20, "every worker gets a distinct logical CPU");
+        assert!(!cpus.contains(&0), "caller's current CPU is not assigned");
+        assert_eq!(&cpus[..15], &(1..=15).collect::<Vec<_>>()[..]);
+        assert_eq!(&cpus[15..], &[17, 18, 19, 20, 21]);
+        // Asking for all logical CPUs except the caller's CPU works.
+        let all = assign_worker_cpus(&cores, Some(0), 31);
+        assert!(all.iter().all(Option::is_some));
+        assert!(!all.iter().any(|c| *c == Some(0)));
+        // No caller hint: cores are filled in order.
+        assert_eq!(
+            assign_worker_cpus(&cores, None, 3),
+            vec![Some(0), Some(1), Some(2)]
+        );
+        // Caller on an SMT sibling (CPU 21 = core 5's second thread) excludes
+        // its own CPU and prefers other cores before core 5's remaining CPU.
+        let assigned = assign_worker_cpus(&cores, Some(21), 31);
+        let cpus: Vec<usize> = assigned.iter().map(|c| c.unwrap()).collect();
+        assert_eq!(cpus.len(), 31);
+        assert!(!cpus.contains(&21));
+        assert_eq!(cpus[30], 5, "caller core's other CPU is used last");
+        assert!(cpus[..15].iter().all(|&cpu| cpu < 16 && cpu != 5));
+        // Degenerate topologies fall back to no pinning for extra workers.
+        assert_eq!(assign_worker_cpus(&[], None, 4), vec![None; 4]);
+        assert!(assign_worker_cpus(&cores, Some(0), 0).is_empty());
+        let flat: Vec<Vec<usize>> = (0..4).map(|i| vec![i]).collect();
+        let assigned = assign_worker_cpus(&flat, Some(0), 6);
+        assert_eq!(assigned, vec![Some(1), Some(2), Some(3), None, None, None]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_topology_discovery_is_consistent() {
+        if let Some(cores) = win_affinity::physical_core_groups() {
+            assert!(!cores.is_empty());
+            let mut seen = std::collections::HashSet::new();
+            for core in &cores {
+                assert!(!core.is_empty());
+                for &cpu in core {
+                    assert!(cpu < usize::BITS as usize);
+                    assert!(seen.insert(cpu), "logical CPU {cpu} appears in two cores");
+                }
+            }
+            // The caller's current logical CPU (when reported) must belong to
+            // some discovered core on a single-group machine.
+            if let Some(caller) = win_affinity::current_processor_number() {
+                if caller < usize::BITS as usize && seen.len() < usize::BITS as usize {
+                    assert!(
+                        seen.contains(&caller),
+                        "caller CPU {caller} missing from topology {cores:?}"
+                    );
+                }
+            }
+        }
     }
 }

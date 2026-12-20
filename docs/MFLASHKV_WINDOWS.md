@@ -30,7 +30,7 @@ only new engine dependency is the in-workspace, dependency-free `loki-io` crate
 | `lru_view()` read-only mapping/recency query without updating recency | `GpuLru::view()` copies occupancy, recency order (`order: slot indices LRU→MRU`) and per-slot keys to a staging buffer; no compute dispatch, no recency change | **Implemented** |
 | GPU-visible staging pages / slots, batched async descriptors with per-request status | `StagingRing` (K mapped host-writable staging buffers with per-slot `SubmissionIndex` completion tracking) + `GpuPagePool` (N fixed-size physical page slots in one GPU storage buffer, batch uploads, download) | **Implemented, host-mediated** (staging buffers must be unmapped for submission in wgpu 0.20) |
 | Paged consumer kernels reading pages through a page table | `PageTransform` (`shaders/page_transform.wgsl`): synthetic page-table gather + tunable integer-mixing compute over page words; plus real paged inference kernels (`shaders/rope_kv_store*_paged.wgsl`, `attn_fused*_paged.wgsl`, `kv_store_batch*_paged.wgsl`, `attn_batch*_paged.wgsl`) used by `kv_page.rs`/`gpu_paged.rs` for f16/int8 KV | **Implemented** (synthetic benchmark stand-in + real paged KV attention/store) |
-| Batched host I/O waves with per-request status, overlapped with GPU work | `loki-io` (`AlignedFile`, `AlignedBuffer`, `IoLink`, `IoBatch`, `submit_batch`/`finish_batch`, per-request `IoStatus`) behind the `PageFetcher` trait: `BlockFileFetcher` (one aligned `read_at` per page), `BlockWaveFetcher` (windowed `IoLink`/`IoBatch` two-stage waves), and `MemoryPageFetcher` (synthetic), feeding `PagePipeline::{serial, overlapped, overlapped_prefetch}` | **Implemented, host-mediated** (§3, §5; limits in §4) |
+| Batched host I/O waves with per-request status, overlapped with GPU work | `loki-io` (`AlignedFile`, `AlignedBuffer`, `IoLink`, `IoBatch`, `submit_batch`/`finish_batch`, per-request `IoStatus`) behind the `PageFetcher` trait: `BlockFileFetcher` (one aligned multi-block `read_at` per page), `BlockWaveFetcher` (windowed `IoLink`/`IoBatch` two-stage single-block waves), `OverlappedPageFetcher` (windowed multi-block IOCP `OverlappedFile` reads, one per page; see [`NATIVE_IO.md`](NATIVE_IO.md)), and `MemoryPageFetcher` (synthetic), feeding `PagePipeline::{serial, overlapped, overlapped_prefetch}` | **Implemented, host-mediated** (§3, §5; limits in §4) |
 | GPU-initiated NVMe queues / doorbells / embedded I/O descriptors consumed by the GPU | — | **Not possible** via wgpu/WDDM (§4) |
 | CUDA Graph capture/replay (`cudaGraphLaunch`) | — | **Not available** in wgpu 0.20; see replay approach in §2/§4 |
 
@@ -327,12 +327,25 @@ Implementations in `page_cache.rs`:
   pages in host memory. `reset()` rewinds the plan for another run. Calling `fetch` out of plan
   order or after the plan is exhausted is an error. On the pipeline's prefetch thread, window
   loads overlap with GPU copies/compute of earlier pages.
+* **`OverlappedPageFetcher`** — multi-block Windows IOCP fetcher built on `loki-io`'s
+  `OverlappedFile` (added with the native I/O layer, see [`NATIVE_IO.md`](NATIVE_IO.md)).
+  Constructed as `new(Arc<OverlappedFile>, page_bytes, keys, window_pages)` or
+  `open(path, page_bytes, keys, window_pages)`; validates the same plan/config rules. Each
+  window submits **one multi-block overlapped `ReadFile` per page** (`K` blocks at once, not `K`
+  single-block requests) in a single `OverlappedFile::submit` call (all window pages in flight on
+  the completion port, no worker threads), waits for the batch, checks every per-page
+  `IoStatus`, and copies pages from reused 4096-byte-aligned buffers into `dst`. Errors name
+  the failing page and remain retryable/`reset()`-able. `BlockFileFetcher`/`BlockWaveFetcher`
+  are unchanged.
 
 Tests cover `BlockFileFetcher` for 4 KiB/8 KiB/16 KiB pages (single- and multi-block), reopen via
 `open`, out-of-range and wrong-length errors, `BlockWaveFetcher` with scrambled plans, window
 boundaries, `queue_depth = 1`, multi-block pages, reset/exhaustion/plan-order errors, config
-validation, and real containers feeding `PagePipeline::{serial, overlapped, overlapped_prefetch}`
-with bit-exact output comparison against the CPU reference and `MemoryPageFetcher::new(0)`.
+validation, `OverlappedPageFetcher` for 4/8/16/64 KiB pages (scrambled plans, window boundaries,
+reset/exhaustion/plan-order/wrong-length errors, config validation, truncated-container read
+error/retry), and real containers feeding `PagePipeline::{serial, overlapped, overlapped_prefetch}`
+with bit-exact output comparison against the CPU reference and `MemoryPageFetcher::new(0)`
+(GPU pipeline test configs now include 4 KiB, 16 KiB and 64 KiB pages).
 
 ## 4. What is not possible / exact differences from MFlashKV
 
@@ -395,8 +408,10 @@ with bit-exact output comparison against the CPU reference and `MemoryPageFetche
      │  Windows unbuffered positional reads (FILE_FLAG_NO_BUFFERING, 4 KiB-aligned buffers)
      ▼
  crates/loki-io: AlignedFile / AlignedBuffer / IoLink / IoBatch / submit_batch / finish_batch / IoStatus
+                OverlappedFile (Win32 IOCP) / OverlappedLink / OverlappedBatch / OverlappedRequest
      │   ├── BlockFileFetcher: one read_at of the page's K contiguous blocks per fetch (direct)
-     │   └── BlockWaveFetcher: window_pages pages per IoLink two-stage wave (worker pool, statuses)
+     │   ├── BlockWaveFetcher: window_pages pages per IoLink two-stage wave (single-block requests)
+     │   └── OverlappedPageFetcher: window_pages pages, one multi-block IOCP read per page (no workers)
      ▼  page bytes in dst (host memory)
  StagingRing: acquire mapped slot → write page → unmap → copy_buffer_to_buffer submit
      │
@@ -432,7 +447,16 @@ Data flow for one decode step or layer (prefetch overlapped with compute):
      `IoStatus`, and every status is checked before the window's pages are assembled. With
      window 16 and queue depth 32 it amortizes to ~5.7 µs/page for 4 KiB (~687 MB/s, 176k
      pages/s) and ~17 µs/page for 16 KiB (~896 MB/s).
-   `PagePipeline::overlapped_prefetch` runs either fetcher on a scoped prefetch thread while the
+   * `OverlappedPageFetcher` reads `window_pages` pages per window as one **multi-block**
+     overlapped `ReadFile` per page through `loki-io`'s IOCP `OverlappedFile` (no worker threads;
+     all pages of the window in flight at once) and checks every per-page `IoStatus`. Measured on
+     the Gen5 drive (same run): fetch-only 428 MB/s for 4 KiB pages (single-thread syscall-bound,
+     slower than the wave fetcher), **1,358 MB/s for 16 KiB pages (2.07x wave)** and
+     **3,620 MB/s for 64 KiB pages (5.80x wave)**; in `PagePipeline::overlapped_prefetch` it
+     reaches the GPU floor at 16 KiB (13.43 ms vs 15.21 ms wave, 13.84 ms memory floor) and
+     64 KiB (10.29 ms vs 11.74 ms wave, 10.10 ms memory floor). Details in
+     [`NATIVE_IO.md`](NATIVE_IO.md).
+   `PagePipeline::overlapped_prefetch` runs any fetcher on a scoped prefetch thread while the
    GPU copies/computes earlier pages; `PipelineOutcome` reports elapsed time, ring waits and
    submissions, and the benchmark verifies bit-identical outputs against the expected transform.
 5. Each fetched page is written into a mapped staging slot, unmapped, and copied with
@@ -451,8 +475,10 @@ is a nonzero multiple of 4, while the block fetchers require a positive multiple
 `page_bytes = 4096` → 1 block, `16384` → 4 blocks); `max_pages = block_count / K` and trailing
 blocks that do not fill a page are ignored. `page_bytes = 4096` is the recommended default
 because it matches one `loki-io` request and the LRU granularity; larger pages reduce per-page
-metadata/staging overhead and amortize `AlignedFile::read_at` latency (see §7.3), while
-`BlockWaveFetcher` issues one single-block `IoRequest` per 4 KiB block regardless of page size.
+metadata/staging overhead and amortize `AlignedFile::read_at` latency (see §7.3); use
+`BlockWaveFetcher` for single-block wave comparison/legacy parity (it issues one single-block
+`IoRequest` per 4 KiB block regardless of page size) and `OverlappedPageFetcher` for
+multi-block IOCP reads (one multi-block overlapped read per page, see [`NATIVE_IO.md`](NATIVE_IO.md)).
 
 Honest limits of this architecture on Windows:
 
@@ -464,10 +490,14 @@ Honest limits of this architecture on Windows:
   (`PageTransform`), not a paged attention/MoE kernel, and eviction/prefetch policy selection per
   model is not implemented. Real end-to-end throughput will depend on the real consumer kernel
   and disk state.
-* Both fetchers copy out of 4 KiB-aligned I/O buffers into the pipeline's unaligned `dst`.
+* All three fetchers copy out of 4 KiB-aligned I/O buffers into the pipeline's unaligned `dst`.
   `BlockFileFetcher` performs one synchronous unbuffered read at a time; `BlockWaveFetcher`
-  parallelizes across `IoLink` workers but blocks per window and uses wave barriers. `loki-io`
-  itself uses synchronous OS calls on worker threads (no IOCP/io_uring yet).
+  parallelizes across `IoLink` workers but blocks per window, uses wave barriers and splits
+  pages into single-block requests; `OverlappedPageFetcher` uses one multi-block overlapped
+  IOCP read per page (no worker threads) and owns the aligned buffers until each window is
+  collected (see [`NATIVE_IO.md`](NATIVE_IO.md)). The original `AlignedFile`/`IoLink` engine
+  still uses synchronous OS calls on worker threads (no `io_uring`); the overlapped IOCP path
+  is the native Windows async engine.
 * No kernel module, no raw disk access, no WDDM escape hatches.
 * Eviction correctness is the caller's responsibility: `GpuLru` reports evicted keys/slots but
   does not cancel or move page data itself.
@@ -805,6 +835,39 @@ Interpretation:
   parallelism is provided elsewhere or simplicity matters; `BlockWaveFetcher` needs the key plan
   up front and pays window-granular blocking.
 
+### 7.4 Native I/O follow-up: multi-block IOCP page fetcher (RTX 4080 + Gen5 `C:`)
+
+Added after the original §7.3 run (which is kept above as the historical baseline). The page
+benchmark now also runs `OverlappedPageFetcher` (window 16, one multi-block overlapped
+`ReadFile` per page through `loki-io`'s `OverlappedFile`, no worker threads) and a 64 KiB page
+suite (64 pages × 64 KiB = 4 MiB, same bytes/output work as 16 KiB). Best of 2 reps; outputs
+bit-exact; full tables in [`NATIVE_IO.md`](NATIVE_IO.md).
+
+Host-only fetch reference (new run on Gen5 `C:` `%TEMP%`):
+
+| page bytes (container) | BlockFileFetcher | BlockWaveFetcher (w=16,d=32) | OverlappedPageFetcher (w=16) |
+|---|---:|---:|---:|
+| 4 KiB (256 pages, 1 MiB) | 8.43 ms = 118.6 MB/s | **1.69 ms = 590.7 MB/s** | 2.34 ms = 427.7 MB/s |
+| 16 KiB (256 pages, 4 MiB) | 15.83 ms = 252.7 MB/s | 6.11 ms = 655.2 MB/s | **2.95 ms = 1,357.5 MB/s (2.07× wave)** |
+| 64 KiB (64 pages, 4 MiB) | 4.79 ms = 834.3 MB/s | 6.41 ms = 624.3 MB/s | **1.11 ms = 3,619.6 MB/s (5.80× wave)** |
+
+Pipeline `overlapped_prefetch` time (ms) for the same run (serial in parentheses for the new
+fetcher):
+
+| page bytes | Memory floor | BlockFileFetcher | BlockWaveFetcher | OverlappedPageFetcher |
+|---|---:|---:|---:|---:|
+| 4 KiB | 7.42 | 12.37 | **7.47** | 9.20 (serial 11.87) |
+| 16 KiB | 13.84 | 18.50 | 15.21 | **13.43** (serial 23.68) |
+| 64 KiB | 10.10 | 10.87 | 11.74 | 10.29 (serial 13.06) |
+
+Takeaways: one multi-block IOCP read per page is **2.1× / 5.8× faster** than the single-block
+wave path in fetch-only 16/64 KiB tests and reaches the GPU pipeline floor at 16 KiB and 64 KiB;
+at 4 KiB pages the single-thread IOCP syscall path is slower than the 32-worker wave fetcher,
+the same pattern as the 4 KiB IOCP-vs-threads benchmark in [`NATIVE_IO.md`](NATIVE_IO.md).
+Before/after caveat: §7.3 used the previous run (same drive/session variance); its 16 KiB wave
+fetch-only was 896 MB/s and 4 KiB 687 MB/s — the wave fetcher code is unchanged, so compare rows
+within a run (this run's 4 KiB wave prefetch is 7.47 ms vs the historical 5.62 ms).
+
 ## 8. Files added / touched
 
 | File | Purpose |
@@ -812,10 +875,13 @@ Interpretation:
 | `crates/loki-engine/src/shaders/lru_access.wgsl` | Single-workgroup GPU LRU access kernel |
 | `crates/loki-engine/src/gpu_lru.rs` | `GpuLru`, `AccessResult(s)`, `LruView`, `CpuLruRef`, errors, unit/GPU tests |
 | `crates/loki-engine/src/shaders/page_transform.wgsl` | Synthetic page-table consumer kernel |
-| `crates/loki-engine/src/page_cache.rs` | `StagingRing`, `GpuPagePool`, `PageTransform`, `PageFetcher`, `MemoryPageFetcher`, `BlockFileFetcher` + `BlockWaveFetcher` (`loki-io`-backed), `BlockFetcherError`, `PagePipeline`, tests |
+| `crates/loki-engine/src/page_cache.rs` | `StagingRing`, `GpuPagePool`, `PageTransform`, `PageFetcher`, `MemoryPageFetcher`, `BlockFileFetcher` + `BlockWaveFetcher` + `OverlappedPageFetcher` (`loki-io`-backed; multi-block IOCP page reads), `BlockFetcherError`, `PagePipeline`, tests |
 | `crates/loki-engine/src/gpu_headless.rs` | Headless wgpu adapter/device helper for tests and examples (skips gracefully when no adapter exists) |
 | `crates/loki-engine/examples/gpu_lru_bench.rs` | GPU LRU vs CPU reference benchmark |
-| `crates/loki-engine/examples/page_cache_bench.rs` | Upload throughput, synthetic serial/overlapped/prefetch pipeline, chunk sweep, and real `loki-io` block-file fetcher comparison |
+| `crates/loki-engine/examples/page_cache_bench.rs` | Upload throughput, synthetic serial/overlapped/prefetch pipeline, chunk sweep, and real `loki-io` block-file fetcher comparison including `OverlappedPageFetcher` and 64 KiB pages |
+| `crates/loki-io/src/overlapped.rs`, `src/overlapped_link.rs`, `tests/overlapped.rs`, `examples/iocp_bench.rs` | Native Windows IOCP engine (`OverlappedFile`/`OverlappedBatch`), `OverlappedLink` wave engine, 11 tests, IOCP-vs-threads benchmark |
+| `crates/loki-engine/src/par.rs` | Optional runtime-discovered Windows worker CPU affinity (`LOKI_THREAD_AFFINITY`), tests |
+| `docs/NATIVE_IO.md` | Design, Win32 API/ownership invariants, IOCP vs threads and affinity measurements, limitations |
 | `crates/loki-engine/src/lib.rs` | Module declarations + re-exports (additive) |
 | `Cargo.toml`, `Cargo.lock` | Workspace member `crates/loki-io` (from master) + `loki-io` workspace dependency |
 | `crates/loki-engine/Cargo.toml` | `loki-io = { workspace = true }`; `[[example]]` entries with `required-features = ["gpu"]` (no external deps) |
