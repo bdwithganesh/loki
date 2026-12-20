@@ -19,3 +19,4 @@ description = "Loki crate loki-serve"
 
 [dev-dependencies]
  tower.workspace = true
+loki-gguf.workspace = true

@@ -420,4 +420,282 @@ mod tests {
         assert!(!state.is_authorized(&make(&[("authorization", "Bearer wrong")])));
         assert!(!state.is_authorized(&make(&[])));
     }
+
+    fn write_tiny_serve_model(path: &std::path::Path) {
+        use loki_gguf::{GgmlType, GgufBuilder, Value};
+        const N_VOCAB: usize = 32;
+        const E: usize = 16;
+        const N_LAYER: usize = 2;
+        const N_HEAD: usize = 2;
+        const N_HEAD_KV: usize = 1;
+        const KEY_LEN: usize = 8;
+        const VALUE_LEN: usize = 8;
+        const N_FF: usize = 16;
+        let add = |b: &mut GgufBuilder, name: &str, dims: &[u64], values: Vec<f32>| {
+            b.add_f32_tensor(name, dims, GgmlType::F32, &values)
+                .unwrap();
+        };
+        let mut b = GgufBuilder::new();
+        b.add_metadata("general.architecture", Value::String("llama".into()));
+        b.add_metadata("general.name", Value::String("tiny-serve-test".into()));
+        b.add_metadata("llama.embedding_length", Value::U32(E as u32));
+        b.add_metadata("llama.block_count", Value::U32(N_LAYER as u32));
+        b.add_metadata("llama.attention.head_count", Value::U32(N_HEAD as u32));
+        b.add_metadata(
+            "llama.attention.head_count_kv",
+            Value::U32(N_HEAD_KV as u32),
+        );
+        b.add_metadata("llama.attention.key_length", Value::U32(KEY_LEN as u32));
+        b.add_metadata("llama.attention.value_length", Value::U32(VALUE_LEN as u32));
+        b.add_metadata("llama.feed_forward_length", Value::U32(N_FF as u32));
+        b.add_metadata("llama.context_length", Value::U32(64));
+        b.add_metadata("llama.rope.dimension_count", Value::U32(KEY_LEN as u32));
+        b.add_metadata("tokenizer.ggml.model", Value::String("llama".into()));
+        b.add_metadata(
+            "tokenizer.ggml.tokens",
+            Value::Array {
+                ty: 8,
+                values: (0..N_VOCAB)
+                    .map(|i| Value::String(format!("t{i}")))
+                    .collect(),
+            },
+        );
+        b.add_metadata(
+            "tokenizer.ggml.scores",
+            Value::Array {
+                ty: 6,
+                values: (0..N_VOCAB).map(|_| Value::F32(0.0)).collect(),
+            },
+        );
+        b.add_metadata(
+            "tokenizer.ggml.token_type",
+            Value::Array {
+                ty: 5,
+                values: (0..N_VOCAB).map(|_| Value::I32(1)).collect(),
+            },
+        );
+        b.add_metadata("tokenizer.ggml.bos_token_id", Value::U32(1));
+        let vals = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    let v = ((i * 17 + seed * 31 + 5) % 29) as f32 - 14.0;
+                    v * 0.01
+                })
+                .collect()
+        };
+        let q_dim = N_HEAD * KEY_LEN;
+        let kv_dim = N_HEAD_KV * KEY_LEN;
+        let v_dim = N_HEAD_KV * VALUE_LEN;
+        let o_dim = N_HEAD * VALUE_LEN;
+        add(
+            &mut b,
+            "token_embd.weight",
+            &[E as u64, N_VOCAB as u64],
+            vals(E * N_VOCAB, 1),
+        );
+        add(&mut b, "output_norm.weight", &[E as u64], vec![1.0; E]);
+        add(
+            &mut b,
+            "output.weight",
+            &[E as u64, N_VOCAB as u64],
+            vals(E * N_VOCAB, 2),
+        );
+        for l in 0..N_LAYER {
+            let p = |s: &str| format!("blk.{l}.{s}");
+            let lv = |n: usize, seed: usize| vals(n, seed + l * 37);
+            add(&mut b, &p("attn_norm.weight"), &[E as u64], vec![1.0; E]);
+            add(&mut b, &p("ffn_norm.weight"), &[E as u64], vec![1.0; E]);
+            add(
+                &mut b,
+                &p("attn_q.weight"),
+                &[E as u64, q_dim as u64],
+                lv(E * q_dim, 3),
+            );
+            add(
+                &mut b,
+                &p("attn_k.weight"),
+                &[E as u64, kv_dim as u64],
+                lv(E * kv_dim, 4),
+            );
+            add(
+                &mut b,
+                &p("attn_v.weight"),
+                &[E as u64, v_dim as u64],
+                lv(E * v_dim, 5),
+            );
+            add(
+                &mut b,
+                &p("attn_output.weight"),
+                &[o_dim as u64, E as u64],
+                lv(o_dim * E, 6),
+            );
+            add(
+                &mut b,
+                &p("ffn_gate.weight"),
+                &[E as u64, N_FF as u64],
+                lv(E * N_FF, 7),
+            );
+            add(
+                &mut b,
+                &p("ffn_up.weight"),
+                &[E as u64, N_FF as u64],
+                lv(E * N_FF, 8),
+            );
+            add(
+                &mut b,
+                &p("ffn_down.weight"),
+                &[N_FF as u64, E as u64],
+                lv(N_FF * E, 9),
+            );
+        }
+        let bytes = b.build().unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn config_for_test(model: &std::path::Path, device: loki_engine::Device) -> ServerConfig {
+        ServerConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            model_path: model.to_path_buf(),
+            model_alias: Some("test-model".to_string()),
+            context_size: Some(32),
+            api_key: None,
+            max_concurrency: 1,
+            device,
+            gpu_weights: loki_engine::GpuWeightFormat::F16,
+            gpu_layers: loki_engine::GpuLayers::All,
+            kv_type: loki_engine::KvCacheType::F16,
+            vram_budget_mib: None,
+            speculative: loki_engine::SpeculativeMode::Off,
+            draft_model: None,
+            draft_max: loki_engine::DEFAULT_DRAFT_MAX,
+            prompt_cache_dir: None,
+            slot_save_path: None,
+            kv_page_dir: None,
+            kv_pool_mib: None,
+            kv_page_kib: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn props_reports_kv_paging_only_for_paged_engine() {
+        use loki_engine::{
+            Device, Engine, EngineError, EngineOptions, GpuLayers, GpuWeightFormat, KvCacheType,
+            SpeculativeMode,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("loki-serve-props-{}-{}", std::process::id(), n));
+        std::fs::create_dir_all(&root).unwrap();
+        let model = root.join("tiny.gguf");
+        write_tiny_serve_model(&model);
+
+        // Non-paged CPU engine: /props has existing fields but no kv_paging.
+        let cpu_options = EngineOptions {
+            context_size: Some(32),
+            device: Device::Cpu,
+            max_slots: 1,
+            prompt_cache: false,
+            gpu_weights: GpuWeightFormat::F16,
+            gpu_layers: GpuLayers::Fixed(0),
+            kv_type: KvCacheType::F16,
+            vram_budget_mib: None,
+            speculative: SpeculativeMode::Off,
+            draft_model: None,
+            draft_max: loki_engine::DEFAULT_DRAFT_MAX,
+            prompt_cache_dir: None,
+            kv_page_dir: None,
+            kv_pool_mib: None,
+            kv_page_kib: None,
+        };
+        let cpu_engine = Engine::load(&model, cpu_options).unwrap();
+        let cpu_cfg = ServerConfig {
+            gpu_layers: GpuLayers::Fixed(0),
+            ..config_for_test(&model, Device::Cpu)
+        };
+        let cpu_state = AppState::new(cpu_cfg);
+        cpu_state.set_engine(cpu_engine);
+        let app = router(cpu_state.clone());
+        let (status, _, body) = call(
+            &app,
+            Request::builder()
+                .uri("/props")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            v.get("kv_paging").is_none(),
+            "/props must omit kv_paging when unpaged"
+        );
+        assert!(v.get("default_generation_settings").is_some());
+        assert_eq!(v["total_slots"], 1);
+        assert_eq!(v["kv_type"], "f16");
+
+        // Paged GPU engine: /props includes kv_paging counters. Skips cleanly
+        // when no GPU adapter is available.
+        let pages = root.join("pages");
+        let gpu_options = EngineOptions {
+            context_size: Some(32),
+            device: Device::Gpu,
+            max_slots: 1,
+            prompt_cache: false,
+            gpu_weights: GpuWeightFormat::F16,
+            gpu_layers: GpuLayers::All,
+            kv_type: KvCacheType::F16,
+            vram_budget_mib: None,
+            speculative: SpeculativeMode::Off,
+            draft_model: None,
+            draft_max: loki_engine::DEFAULT_DRAFT_MAX,
+            prompt_cache_dir: None,
+            kv_page_dir: Some(pages.clone()),
+            kv_pool_mib: Some(1),
+            kv_page_kib: Some(4),
+        };
+        match Engine::load(&model, gpu_options) {
+            Ok(gpu_engine) => {
+                let gpu_cfg = ServerConfig {
+                    kv_page_dir: Some(pages),
+                    kv_pool_mib: Some(1),
+                    kv_page_kib: Some(4),
+                    ..config_for_test(&model, Device::Gpu)
+                };
+                let gpu_state = AppState::new(gpu_cfg);
+                gpu_state.set_engine(gpu_engine);
+                let app = router(gpu_state.clone());
+                let (status, _, body) = call(
+                    &app,
+                    Request::builder()
+                        .uri("/props")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                let v: Value = serde_json::from_slice(&body).unwrap();
+                let kp = v
+                    .get("kv_paging")
+                    .expect("/props must include kv_paging when paged");
+                assert_eq!(kp["pool_pages"], 2);
+                assert_eq!(kp["logical_pages"], 2);
+                assert_eq!(kp["poisoned"], false);
+                assert!(kp["last_error"].is_null());
+                assert!(v.get("default_generation_settings").is_some());
+                assert_eq!(v["total_slots"], 1);
+                drop(app);
+                drop(gpu_state);
+            }
+            Err(EngineError::KvPaging(msg)) => {
+                eprintln!("skipping paged /props check (no usable GPU): {msg}");
+            }
+            Err(e) => panic!("unexpected paged engine load error: {e}"),
+        }
+        drop(app);
+        drop(cpu_state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

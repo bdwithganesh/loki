@@ -1244,6 +1244,7 @@ dependencies = [
  "axum",
  "futures-util",
  "loki-engine",
+ "loki-gguf",
  "serde",
  "serde_json",
  "tokio",

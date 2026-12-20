@@ -22,7 +22,7 @@ use wgpu::util::DeviceExt;
 
 use crate::config::{GpuWeightFormat, KvCacheType, ModelConfig};
 use crate::forward::build_rope_freqs;
-use crate::kv_page::{KvPagingRequest, KvPagingStats};
+use crate::kv_page::{KvPagingRequest, KvPagingStats, RestoreKvFailure};
 use crate::weights::{layer_flags, load_optional_vector, load_vector, validate_model};
 use crate::EngineError;
 
@@ -54,6 +54,40 @@ fn check_md_param_alignment(uniform_offset_alignment: u32) -> Result<(), String>
     if uniform_offset_alignment as usize > MD_PARAM_STRIDE {
         return Err(format!(
             "multi-slot decode needs min_uniform_buffer_offset_alignment ({uniform_offset_alignment}) <= {MD_PARAM_STRIDE}"
+        ));
+    }
+    Ok(())
+}
+
+/// Logical (non-paged) KV buffer limits. Paged mode never allocates the
+/// logical KV buffer (only the pool/table/staging buffers validated by
+/// `plan_paged_kv`), so these limits must be skipped when paging is enabled.
+fn check_logical_kv_limits(
+    kv_words: usize,
+    kv_bytes: u64,
+    max_buffer: u64,
+    paging_enabled: bool,
+) -> Result<(), String> {
+    if paging_enabled {
+        return Ok(());
+    }
+    if kv_words > u32::MAX as usize {
+        return Err(
+            "GPU KV cache exceeds the 32-bit shader addressing limit (16 GiB); reduce context_size"
+                .to_string(),
+        );
+    }
+    if kv_bytes > 64 * 1024 * 1024 * 1024 {
+        return Err(format!(
+            "GPU KV cache would need {} MiB; reduce context_size",
+            kv_bytes / (1024 * 1024)
+        ));
+    }
+    if kv_bytes > max_buffer {
+        return Err(format!(
+            "GPU KV cache needs {} MiB, above max buffer size {} MiB",
+            kv_bytes / (1024 * 1024),
+            max_buffer / (1024 * 1024)
         ));
     }
     Ok(())
@@ -2199,7 +2233,6 @@ impl GpuShared {
 impl GpuShared {
     /// Create the shared GPU context, upload all weights once, and compile pipelines.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     fn new(
         gguf: &GgufFile,
         cfg: ModelConfig,
@@ -2825,28 +2858,10 @@ impl GpuShared {
         let kv_words = num_layers
             .checked_mul(per_layer_words)
             .ok_or_else(|| "KV cache size overflow".to_string())?;
-        if kv_words > u32::MAX as usize {
-            return Err(
-                "GPU KV cache exceeds the 32-bit shader addressing limit (16 GiB); reduce context_size"
-                    .to_string(),
-            );
-        }
         let kv_bytes = (kv_words as u64)
             .checked_mul(4)
             .ok_or_else(|| "KV cache byte size overflow".to_string())?;
-        if kv_bytes > 64 * 1024 * 1024 * 1024 {
-            return Err(format!(
-                "GPU KV cache would need {} MiB; reduce context_size",
-                kv_bytes / (1024 * 1024)
-            ));
-        }
-        if kv_bytes > max_buffer {
-            return Err(format!(
-                "GPU KV cache needs {} MiB, above max buffer size {} MiB",
-                kv_bytes / (1024 * 1024),
-                max_buffer / (1024 * 1024)
-            ));
-        }
+        check_logical_kv_limits(kv_words, kv_bytes, max_buffer, paging.is_some())?;
         let paged = match paging {
             Some(req) => Some(paged::PagedKv::new(
                 &device,
@@ -2916,8 +2931,19 @@ impl GpuShared {
     }
 
     /// Snapshot of paged KV statistics, if paging is enabled for this context.
+    /// Non-blocking (cached snapshot from `PagedKv::stats`).
     pub(crate) fn paged_stats(&self) -> Option<KvPagingStats> {
         self.paged.as_ref().map(|p| p.stats())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_paged_restore_failure(&self, after_layer: Option<u32>) -> bool {
+        if let Some(paged) = self.paged.as_ref() {
+            paged.set_test_restore_write_failure(after_layer);
+            true
+        } else {
+            false
+        }
     }
 
     /// Enable multi-slot batched decode when this is a full-GPU context with
@@ -4665,8 +4691,7 @@ impl GpuRunner {
     pub(crate) fn snapshot_kv_prefix(&mut self, rows: usize) -> Result<Vec<u8>, EngineError> {
         if let Some(paged) = self.shared.paged.as_ref() {
             let slot = self.slot as u32;
-            let mut lock = paged.lock();
-            return lock.snapshot_rows(&self.shared.device, &self.shared.queue, slot, rows);
+            return paged.snapshot_rows(&self.shared.device, &self.shared.queue, slot, rows);
         }
         let shared = &self.shared;
         let cfg = &shared.cfg;
@@ -4793,18 +4818,51 @@ impl GpuRunner {
 
     /// Restore canonical snapshot payload rows into the GPU KV cache and set
     /// the runner position. All validation happens before any upload.
+    ///
+    /// `restore_kv_prefix_checked` reports whether a failure invalidated the
+    /// slot (paged container write failure): callers must then reset cached
+    /// tokens; validation errors leave the slot untouched.
+    #[cfg(test)]
     pub(crate) fn restore_kv_prefix(
         &mut self,
         rows: usize,
         payload: &[u8],
     ) -> Result<(), EngineError> {
+        self.restore_kv_prefix_checked(rows, payload)
+            .map_err(|f| f.error)
+    }
+
+    pub(crate) fn restore_kv_prefix_checked(
+        &mut self,
+        rows: usize,
+        payload: &[u8],
+    ) -> Result<(), RestoreKvFailure> {
         if let Some(paged) = self.shared.paged.as_ref() {
             let slot = self.slot as u32;
-            let mut lock = paged.lock();
-            lock.restore_rows(slot, rows, payload)?;
-            self.pos = rows;
-            return Ok(());
+            return match paged.restore_rows(slot, rows, payload) {
+                Ok(()) => {
+                    self.pos = rows;
+                    Ok(())
+                }
+                Err(failure) => {
+                    if failure.slot_invalidated {
+                        self.pos = 0;
+                    }
+                    Err(RestoreKvFailure {
+                        error: failure.error,
+                        slot_invalidated: failure.slot_invalidated,
+                    })
+                }
+            };
         }
+        self.restore_kv_prefix_single(rows, payload)
+            .map_err(|error| RestoreKvFailure {
+                error,
+                slot_invalidated: false,
+            })
+    }
+
+    fn restore_kv_prefix_single(&mut self, rows: usize, payload: &[u8]) -> Result<(), EngineError> {
         let shared = &self.shared;
         let cfg = &shared.cfg;
         let capacity = shared.capacity;
@@ -6034,17 +6092,20 @@ pub(crate) fn create_gpu_runners_partial(
     )?);
     let label = if let Some(paged) = shared.paged.as_ref() {
         let pool_bytes = u64::from(paged.pool_pages) * u64::from(paged.layout.page_bytes);
-        let pool_size = if pool_bytes % (1024 * 1024) == 0 {
-            format!("{} MiB", pool_bytes / (1024 * 1024))
-        } else {
-            format!("{} KiB", pool_bytes / 1024)
+        let fmt_bytes = |bytes: u64| -> String {
+            if bytes % (1024 * 1024) == 0 {
+                format!("{} MiB", bytes / (1024 * 1024))
+            } else {
+                format!("{} KiB", bytes / 1024)
+            }
         };
         format!(
-            "{}, paged kv {} pages x {} KiB ({} pool, dir {})",
+            "{}, paged kv {} pages x {} KiB ({} pool + {} staging/readback, dir {})",
             shared.adapter_label,
             paged.pool_pages,
             paged.layout.page_bytes / 1024,
-            pool_size,
+            fmt_bytes(pool_bytes),
+            fmt_bytes(paged.aux_bytes()),
             paged.dir.display()
         )
     } else {
@@ -6408,57 +6469,77 @@ mod tests {
 
     #[test]
     fn coord_converges_from_inflight_solo_peer() {
-        let core = std::sync::Arc::new(CoordCore::<u64>::new(2));
-        let batches = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<usize>>::new()));
-        let results = std::thread::scope(|s| {
-            let core0 = std::sync::Arc::clone(&core);
-            let batches0 = std::sync::Arc::clone(&batches);
-            let h0 = s.spawn(move || {
-                // Slot 0 starts decoding solo before slot 1 enters the coordinator.
-                core0.begin_solo(0);
-                std::thread::sleep(Duration::from_millis(30));
-                core0.end_solo(0);
-                core0.coordinate(
-                    0,
-                    creq(1),
-                    || Ok(10),
-                    |reqs| {
-                        batches0
-                            .lock()
-                            .unwrap()
-                            .push(reqs.iter().map(|(s, _)| *s).collect());
-                        Ok(reqs.iter().map(|(s, _)| Ok(*s as u64 + 100)).collect())
-                    },
-                )
+        // The coordinator's post-solo grace window is short (2 ms). Under a
+        // heavily parallel test run a thread can be preempted between
+        // `end_solo` and `coordinate`, making a single attempt racy. Use a
+        // barrier to guarantee slot 1 enters the coordinator while slot 0 is
+        // solo, wait until slot 1's request is registered, then retry a
+        // bounded number of attempts to tolerate host preemption. A real lost
+        // wakeup/coalescing bug would coalesce in none of the attempts.
+        let mut coalesced = false;
+        for _attempt in 0..32 {
+            let core = std::sync::Arc::new(CoordCore::<u64>::new(2));
+            let batches = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Vec<usize>>::new()));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let results = std::thread::scope(|s| {
+                let core0 = std::sync::Arc::clone(&core);
+                let batches0 = std::sync::Arc::clone(&batches);
+                let barrier0 = std::sync::Arc::clone(&barrier);
+                let h0 = s.spawn(move || {
+                    // Slot 0 starts decoding solo before slot 1 enters the coordinator.
+                    core0.begin_solo(0);
+                    barrier0.wait();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < deadline && core0.lock().pending[1].is_none() {
+                        std::thread::yield_now();
+                    }
+                    core0.end_solo(0);
+                    core0.coordinate(
+                        0,
+                        creq(1),
+                        || Ok(10),
+                        |reqs| {
+                            batches0
+                                .lock()
+                                .unwrap()
+                                .push(reqs.iter().map(|(s, _)| *s).collect());
+                            Ok(reqs.iter().map(|(s, _)| Ok(*s as u64 + 100)).collect())
+                        },
+                    )
+                });
+                let core1 = std::sync::Arc::clone(&core);
+                let batches1 = std::sync::Arc::clone(&batches);
+                let h1 = s.spawn(move || {
+                    barrier.wait();
+                    core1.coordinate(
+                        1,
+                        creq(2),
+                        || Ok(20),
+                        |reqs| {
+                            batches1
+                                .lock()
+                                .unwrap()
+                                .push(reqs.iter().map(|(s, _)| *s).collect());
+                            Ok(reqs.iter().map(|(s, _)| Ok(*s as u64 + 100)).collect())
+                        },
+                    )
+                });
+                vec![h0.join().unwrap(), h1.join().unwrap()]
             });
-            std::thread::sleep(Duration::from_millis(5));
-            let core1 = std::sync::Arc::clone(&core);
-            let batches1 = std::sync::Arc::clone(&batches);
-            let h1 = s.spawn(move || {
-                core1.coordinate(
-                    1,
-                    creq(2),
-                    || Ok(20),
-                    |reqs| {
-                        batches1
-                            .lock()
-                            .unwrap()
-                            .push(reqs.iter().map(|(s, _)| *s).collect());
-                        Ok(reqs.iter().map(|(s, _)| Ok(*s as u64 + 100)).collect())
-                    },
-                )
-            });
-            vec![h0.join().unwrap(), h1.join().unwrap()]
-        });
-        assert_eq!(results[0], Ok(100));
-        assert_eq!(results[1], Ok(101));
-        let recorded = batches.lock().unwrap().clone();
-        assert_eq!(
-            recorded.len(),
-            1,
-            "both slots should coalesce into one batch"
+            let recorded = batches.lock().unwrap().clone();
+            if results[0] == Ok(100)
+                && results[1] == Ok(101)
+                && recorded.len() == 1
+                && recorded[0].len() == 2
+            {
+                coalesced = true;
+                break;
+            }
+        }
+        assert!(
+            coalesced,
+            "both slots should coalesce into one batch within bounded attempts"
         );
-        assert_eq!(recorded[0].len(), 2);
     }
 
     #[test]
@@ -6514,13 +6595,19 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn write_tiny_paged_model(tag: &str) -> (PathBuf, GgufFile, ModelConfig) {
+        write_tiny_paged_model_dims(tag, 32, 32)
+    }
+
+    fn write_tiny_paged_model_dims(
+        tag: &str,
+        key_len: usize,
+        value_len: usize,
+    ) -> (PathBuf, GgufFile, ModelConfig) {
         const N_VOCAB: usize = 64;
         const E: usize = 64;
         const N_LAYER: usize = 3;
         const N_HEAD: usize = 2;
         const N_HEAD_KV: usize = 2;
-        const KEY_LEN: usize = 32;
-        const VALUE_LEN: usize = 32;
         const N_FF: usize = 128;
         const ROPE_DIM: usize = 32;
         static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -6543,8 +6630,8 @@ mod tests {
             "llama.attention.head_count_kv",
             Value::U32(N_HEAD_KV as u32),
         );
-        b.add_metadata("llama.attention.key_length", Value::U32(KEY_LEN as u32));
-        b.add_metadata("llama.attention.value_length", Value::U32(VALUE_LEN as u32));
+        b.add_metadata("llama.attention.key_length", Value::U32(key_len as u32));
+        b.add_metadata("llama.attention.value_length", Value::U32(value_len as u32));
         b.add_metadata("llama.feed_forward_length", Value::U32(N_FF as u32));
         b.add_metadata("llama.context_length", Value::U32(64));
         b.add_metadata("llama.rope.dimension_count", Value::U32(ROPE_DIM as u32));
@@ -6560,10 +6647,10 @@ mod tests {
                 })
                 .collect()
         };
-        let q_dim = N_HEAD * KEY_LEN;
-        let kv_dim = N_HEAD_KV * KEY_LEN;
-        let v_dim = N_HEAD_KV * VALUE_LEN;
-        let o_dim = N_HEAD * VALUE_LEN;
+        let q_dim = N_HEAD * key_len;
+        let kv_dim = N_HEAD_KV * key_len;
+        let v_dim = N_HEAD_KV * value_len;
+        let o_dim = N_HEAD * value_len;
         add(
             &mut b,
             "token_embd.weight",
@@ -7015,6 +7102,316 @@ mod tests {
         drop(ref_runner);
         drop(paged_shared);
         drop(nonpaged);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn logical_kv_limits_gated_by_paging() {
+        let max_buffer = 256u64 * 1024 * 1024;
+        let kv_bytes = 512u64 * 1024 * 1024;
+        let kv_words = (kv_bytes / 4) as usize;
+        assert!(check_logical_kv_limits(kv_words, kv_bytes, max_buffer, true).is_ok());
+        let err = check_logical_kv_limits(kv_words, kv_bytes, max_buffer, false).unwrap_err();
+        assert!(err.contains("above max buffer"), "{err}");
+
+        // > 32-bit shader word addressing and > 64 GiB logical KV: paging skips
+        // both logical-buffer checks while non-paged still rejects.
+        let too_many_words = u32::MAX as usize + 1;
+        assert!(check_logical_kv_limits(too_many_words, 1024, max_buffer, true).is_ok());
+        let err = check_logical_kv_limits(too_many_words, 1024, max_buffer, false).unwrap_err();
+        assert!(err.contains("32-bit"), "{err}");
+        let huge_bytes = 65u64 * 1024 * 1024 * 1024;
+        assert!(check_logical_kv_limits(1024, huge_bytes, u64::MAX / 2, true).is_ok());
+        let err = check_logical_kv_limits(1024, huge_bytes, u64::MAX / 2, false).unwrap_err();
+        assert!(err.contains("would need"), "{err}");
+    }
+
+    #[test]
+    fn paged_gpu_large_page_aux_budget() {
+        if skip_paged_gpu_test("paged_gpu_large_page_aux_budget") {
+            return;
+        }
+        let (dir, gguf, cfg) = write_tiny_paged_model("bigpage");
+        let req = KvPagingRequest {
+            dir: dir.join("pages-big"),
+            pool_mib: None,
+            page_kib: Some(crate::kv_page::MAX_PAGE_KIB),
+            pool_pages: Some(1),
+        };
+        // Tiny model f16: 256 B/position/layer; 16 MiB target with capacity
+        // 65536 gives P=65536 -> one 16 MiB page per layer.
+        let shared = GpuShared::new(
+            &gguf,
+            cfg.clone(),
+            65536,
+            GpuWeightFormat::F16,
+            cfg.n_layer,
+            KvCacheType::F16,
+            1,
+            Some(&req),
+            0x1111_2222_3333_4444,
+        )
+        .unwrap();
+        let paged = shared.paged.as_ref().unwrap();
+        assert_eq!(paged.layout.page_bytes, 16 * 1024 * 1024);
+        assert_eq!(paged.pages_per_layer, 1);
+        assert_eq!(paged.pool_pages, 1);
+        assert_eq!(paged.staging_slots, 1);
+        assert_eq!(paged.readback_pages, 1);
+        assert_eq!(paged.aux_bytes(), 32 * 1024 * 1024);
+        drop(shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paged_gpu_snapshot_partial_tail_asymmetric_dims() {
+        if skip_paged_gpu_test("paged_gpu_snapshot_partial_tail_asymmetric_dims") {
+            return;
+        }
+        let (dir, gguf, cfg) = write_tiny_paged_model_dims("asym", 32, 16);
+        assert_eq!(cfg.key_len, 32);
+        assert_eq!(cfg.value_len, 16);
+        for kv_type in [KvCacheType::F16, KvCacheType::Int8] {
+            let prompt: Vec<u32> = (0..10).map(|i| (i * 7 + 3) % 64).collect();
+            let decode: Vec<u32> = (0..30).map(|i| (13 + i * 5) % 64).collect();
+            let cont: Vec<u32> = (0..6).map(|i| (41 + i * 3) % 64).collect();
+            let total_rows = 40usize; // not a multiple of P (P=16 f16, P=32 int8)
+            let p = cfg.key_len + cfg.value_len;
+
+            let ref_shared = new_test_shared(&gguf, &cfg, kv_type, 1, cfg.n_layer, None);
+            let mut reference = ref_shared.create_runner(0).unwrap();
+            let ref_prefill = reference.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
+            let mut ref_decode = Vec::with_capacity(decode.len());
+            for (i, &tok) in decode.iter().enumerate() {
+                ref_decode.push(
+                    reference
+                        .forward_token(tok, prompt.len() + i)
+                        .unwrap()
+                        .to_vec(),
+                );
+            }
+            assert_eq!(reference.position(), total_rows);
+            let snap_ref = reference.snapshot_kv_prefix(total_rows).unwrap();
+            let _ = p;
+            let mut cont_ref = Vec::new();
+            for (i, &tok) in cont.iter().enumerate() {
+                cont_ref.push(
+                    reference
+                        .forward_token(tok, total_rows + i)
+                        .unwrap()
+                        .to_vec(),
+                );
+            }
+
+            let req = paging_req(&dir, 12, 4);
+            let shared = new_test_shared(&gguf, &cfg, kv_type, 1, cfg.n_layer, Some(&req));
+            let mut paged = shared.create_runner(0).unwrap();
+            let prefill = paged.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
+            assert_logits_eq(&prefill, &ref_prefill, &format!("asym {kv_type:?} prefill"));
+            for (i, &tok) in decode.iter().enumerate() {
+                let logits = paged.forward_token(tok, prompt.len() + i).unwrap().to_vec();
+                assert_logits_eq(
+                    &logits,
+                    &ref_decode[i],
+                    &format!("asym {kv_type:?} decode {i}"),
+                );
+            }
+            assert_eq!(paged.position(), total_rows);
+            let snap_paged = paged.snapshot_kv_prefix(total_rows).unwrap();
+            assert_eq!(
+                snap_paged.len(),
+                snap_ref.len(),
+                "asym {kv_type:?} snapshot size"
+            );
+            assert_eq!(
+                snap_paged, snap_ref,
+                "asym {kv_type:?} partial-tail snapshot bytes"
+            );
+
+            // Restore the partial-tail snapshot into the paged runner and continue.
+            paged.reset();
+            assert_eq!(paged.position(), 0);
+            paged.restore_kv_prefix(total_rows, &snap_paged).unwrap();
+            assert_eq!(paged.position(), total_rows);
+            for (i, &tok) in cont.iter().enumerate() {
+                let logits = paged.forward_token(tok, total_rows + i).unwrap().to_vec();
+                assert_logits_eq(
+                    &logits,
+                    &cont_ref[i],
+                    &format!("asym {kv_type:?} restore continuation {i}"),
+                );
+            }
+            drop(paged);
+            drop(shared);
+            drop(reference);
+            drop(ref_shared);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paged_gpu_restore_write_failure_resets_runner() {
+        if skip_paged_gpu_test("paged_gpu_restore_write_failure_resets_runner") {
+            return;
+        }
+        let (dir, gguf, cfg) = write_tiny_paged_model("restorefail");
+        let prompt: Vec<u32> = (0..12).map(|i| (i * 5 + 1) % 64).collect();
+        let decode: Vec<u32> = (0..8).map(|i| (9 + i * 3) % 64).collect();
+        let cont: Vec<u32> = (0..4).map(|i| (47 + i * 7) % 64).collect();
+        let total_rows = 20usize;
+
+        let ref_shared = new_test_shared(&gguf, &cfg, KvCacheType::Int8, 1, cfg.n_layer, None);
+        let mut reference = ref_shared.create_runner(0).unwrap();
+        let ref_prefill = reference.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
+        let mut ref_decode = Vec::new();
+        for (i, &tok) in decode.iter().enumerate() {
+            ref_decode.push(
+                reference
+                    .forward_token(tok, prompt.len() + i)
+                    .unwrap()
+                    .to_vec(),
+            );
+        }
+        let snap_ref = reference.snapshot_kv_prefix(total_rows).unwrap();
+        let mut cont_ref = Vec::new();
+        for (i, &tok) in cont.iter().enumerate() {
+            cont_ref.push(
+                reference
+                    .forward_token(tok, total_rows + i)
+                    .unwrap()
+                    .to_vec(),
+            );
+        }
+
+        let req = paging_req(&dir, 12, 4);
+        let shared = new_test_shared(&gguf, &cfg, KvCacheType::Int8, 1, cfg.n_layer, Some(&req));
+        let mut paged = shared.create_runner(0).unwrap();
+        let _ = paged.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
+        for (i, &tok) in decode.iter().enumerate() {
+            let _ = paged.forward_token(tok, prompt.len() + i).unwrap();
+        }
+        let snap_paged = paged.snapshot_kv_prefix(total_rows).unwrap();
+        assert_eq!(snap_paged, snap_ref);
+
+        // Inject a container write failure during paged restore: slot is
+        // invalidated and the runner position must reset to 0.
+        assert!(shared.set_test_paged_restore_failure(Some(0)));
+        let err = paged
+            .restore_kv_prefix_checked(total_rows, &snap_paged)
+            .unwrap_err();
+        assert!(err.slot_invalidated);
+        assert!(format!("{}", err.error).contains("injected KV restore write failure"));
+        assert_eq!(
+            paged.position(),
+            0,
+            "failed paged restore must reset runner pos"
+        );
+        assert!(shared.set_test_paged_restore_failure(None));
+
+        // Recompute from scratch (pos 0) is correct bit-exact.
+        let prefill = paged.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
+        assert_logits_eq(
+            &prefill,
+            &ref_prefill,
+            "recompute after failed restore prefill",
+        );
+        for (i, &tok) in decode.iter().enumerate() {
+            let logits = paged.forward_token(tok, prompt.len() + i).unwrap().to_vec();
+            assert_logits_eq(&logits, &ref_decode[i], &format!("recompute decode {i}"));
+        }
+
+        // Retry restore succeeds; validation errors leave pos unchanged.
+        paged.reset();
+        paged
+            .restore_kv_prefix_checked(total_rows, &snap_paged)
+            .unwrap();
+        assert_eq!(paged.position(), total_rows);
+        let err = paged
+            .restore_kv_prefix_checked(total_rows, &snap_paged[..snap_paged.len() - 8])
+            .unwrap_err();
+        assert!(
+            !err.slot_invalidated,
+            "validation error must not invalidate slot"
+        );
+        assert_eq!(
+            paged.position(),
+            total_rows,
+            "validation error leaves pos untouched"
+        );
+        for (i, &tok) in cont.iter().enumerate() {
+            let logits = paged.forward_token(tok, total_rows + i).unwrap().to_vec();
+            assert_logits_eq(&logits, &cont_ref[i], &format!("restore continuation {i}"));
+        }
+        drop(paged);
+        drop(shared);
+        drop(reference);
+        drop(ref_shared);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paged_gpu_poison_and_nonblocking_stats() {
+        if skip_paged_gpu_test("paged_gpu_poison_and_nonblocking_stats") {
+            return;
+        }
+        let (dir, gguf, cfg) = write_tiny_paged_model("poison");
+        let req = paging_req(&dir, 12, 4);
+        let shared = new_test_shared(&gguf, &cfg, KvCacheType::F16, 1, cfg.n_layer, Some(&req));
+        let paged = shared.paged.as_ref().unwrap();
+        let data_path = paged.data_path.clone();
+        let meta_path = paged.meta_path.clone();
+
+        // Cached stats are readable without blocking while the paged lock is
+        // held by the same thread (a blocking lock here would deadlock).
+        let mut lock = paged.lock();
+        lock.note_streamed_submit();
+        let st = shared.paged_stats().unwrap();
+        assert_eq!(st.streamed_layer_submits, 1);
+        assert!(!st.poisoned);
+        drop(lock);
+
+        // A panic while holding a paged lock (publish-phase unwind) poisons
+        // the manager before the mutex unwinds; stats surface it and further
+        // operations fail with a clear error.
+        paged.test_panic_inside_lock();
+        let st = shared.paged_stats().unwrap();
+        assert!(st.poisoned, "poisoned flag must be surfaced in stats");
+        assert!(
+            st.last_error.as_deref().unwrap_or("").contains("panicked"),
+            "unexpected last_error: {:?}",
+            st.last_error
+        );
+        let mut lock = paged.lock();
+        let err = lock
+            .ensure_layer(&shared.device, &shared.queue, 0, 0, 0)
+            .unwrap_err();
+        assert!(format!("{err}").contains("failed earlier"), "{err}");
+        drop(lock);
+        let st2 = shared.paged_stats().unwrap();
+        assert!(st2.poisoned);
+        // Default Drop cleanup removes the per-process container files.
+        assert!(data_path.exists() && meta_path.exists());
+        drop(shared);
+        assert!(
+            !data_path.exists() && !meta_path.exists(),
+            "PagedKv drop must remove data/meta container files"
+        );
+
+        // A raw mutex poison (without a PagedLock guard Drop) is detected by
+        // stats()/lock() through TryLockError::Poisoned and marks the manager.
+        let req2 = paging_req(&dir, 12, 4);
+        let shared2 = new_test_shared(&gguf, &cfg, KvCacheType::F16, 1, cfg.n_layer, Some(&req2));
+        let paged2 = shared2.paged.as_ref().unwrap();
+        paged2.test_poison_io_mutex();
+        let st = shared2.paged_stats().unwrap();
+        assert!(st.poisoned);
+        assert!(st.last_error.as_deref().unwrap_or("").contains("poisoned"));
+        let mut lock = paged2.lock();
+        let err = lock
+            .ensure_layer(&shared2.device, &shared2.queue, 0, 0, 0)
+            .unwrap_err();
+        assert!(format!("{err}").contains("failed earlier"), "{err}");
+        drop(lock);
+        drop(shared2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

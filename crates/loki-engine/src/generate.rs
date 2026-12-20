@@ -14,7 +14,9 @@ use crate::chat::{render_chat_template, ChatMessage, ChatOptions, ThinkChannel, 
 use crate::config::{Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig};
 use crate::forward::Runner;
 use crate::grammar::{JsonConstraint, JsonState, JsonTokenMasker};
-use crate::kv_page::{KvPagingRequest, KvPagingStats, MAX_PAGE_KIB, MIN_PAGE_KIB};
+use crate::kv_page::{
+    KvPagingRequest, KvPagingStats, RestoreKvFailure, MAX_PAGE_KIB, MIN_PAGE_KIB,
+};
 use crate::planner::{plan_gpu_layers, DEFAULT_VRAM_BUDGET_MIB, MIB};
 use crate::sampler::{
     apply_logit_bias, greedy_token, is_deterministic_greedy, log_softmax_top, prepare_logits,
@@ -362,34 +364,55 @@ impl HybridRunner {
         Ok(out)
     }
 
-    fn restore_kv_prefix(&mut self, rows: usize, payload: &[u8]) -> Result<(), EngineError> {
-        let layer_bytes = {
-            let cfg = self.cpu.config();
-            slot_cache::layer_payload_bytes(cfg, rows, self.cpu.kv_type())
-                .ok_or_else(|| EngineError::InvalidSnapshot("KV snapshot size overflow".into()))?
-        };
-        let cpu_layers = self.cpu.kv_layers();
-        let gpu_layers = self.gpu.num_layers();
-        let cpu_bytes = layer_bytes
-            .checked_mul(cpu_layers)
-            .ok_or_else(|| EngineError::InvalidSnapshot("KV snapshot size overflow".into()))?;
-        let gpu_bytes = layer_bytes
-            .checked_mul(gpu_layers)
-            .ok_or_else(|| EngineError::InvalidSnapshot("KV snapshot size overflow".into()))?;
-        if payload.len() != cpu_bytes + gpu_bytes {
-            return Err(EngineError::InvalidSnapshot(format!(
-                "KV payload has {} bytes but hybrid target layout expects {}",
-                payload.len(),
-                cpu_bytes + gpu_bytes
-            )));
-        }
-        // Validate both slices before mutating either side, so a failure cannot
-        // desynchronize the CPU prefix and GPU suffix caches.
-        self.cpu.restore_kv_prefix(rows, &payload[..cpu_bytes])?;
-        if let Err(e) = self.gpu.restore_kv_prefix(rows, &payload[cpu_bytes..]) {
+    fn restore_kv_prefix(&mut self, rows: usize, payload: &[u8]) -> Result<(), RestoreKvFailure> {
+        let validated = (|| -> Result<usize, EngineError> {
+            let layer_bytes = {
+                let cfg = self.cpu.config();
+                slot_cache::layer_payload_bytes(cfg, rows, self.cpu.kv_type()).ok_or_else(|| {
+                    EngineError::InvalidSnapshot("KV snapshot size overflow".into())
+                })?
+            };
+            let cpu_layers = self.cpu.kv_layers();
+            let gpu_layers = self.gpu.num_layers();
+            let cpu_bytes = layer_bytes
+                .checked_mul(cpu_layers)
+                .ok_or_else(|| EngineError::InvalidSnapshot("KV snapshot size overflow".into()))?;
+            let gpu_bytes = layer_bytes
+                .checked_mul(gpu_layers)
+                .ok_or_else(|| EngineError::InvalidSnapshot("KV snapshot size overflow".into()))?;
+            if payload.len() != cpu_bytes + gpu_bytes {
+                return Err(EngineError::InvalidSnapshot(format!(
+                    "KV payload has {} bytes but hybrid target layout expects {}",
+                    payload.len(),
+                    cpu_bytes + gpu_bytes
+                )));
+            }
+            Ok(cpu_bytes)
+        })();
+        let cpu_bytes = validated.map_err(|error| RestoreKvFailure {
+            error,
+            slot_invalidated: false,
+        })?;
+        // Validate/mutate the CPU prefix first; its restore validates before
+        // mutating, so an error here leaves both halves untouched.
+        self.cpu
+            .restore_kv_prefix(rows, &payload[..cpu_bytes])
+            .map_err(|error| RestoreKvFailure {
+                error,
+                slot_invalidated: false,
+            })?;
+        if let Err(failure) = self
+            .gpu
+            .restore_kv_prefix_checked(rows, &payload[cpu_bytes..])
+        {
+            // The CPU prefix was already replaced; reset both halves and tell
+            // the engine to clear cached tokens.
             self.cpu.reset();
             self.gpu.reset();
-            return Err(e);
+            return Err(RestoreKvFailure {
+                error: failure.error,
+                slot_invalidated: true,
+            });
         }
         Ok(())
     }
@@ -486,11 +509,21 @@ impl RunnerBackend {
         }
     }
 
-    fn restore_kv_prefix(&mut self, rows: usize, payload: &[u8]) -> Result<(), EngineError> {
+    fn restore_kv_prefix_checked(
+        &mut self,
+        rows: usize,
+        payload: &[u8],
+    ) -> Result<(), RestoreKvFailure> {
         match self {
-            RunnerBackend::Cpu(r) => r.restore_kv_prefix(rows, payload),
+            RunnerBackend::Cpu(r) => {
+                r.restore_kv_prefix(rows, payload)
+                    .map_err(|error| RestoreKvFailure {
+                        error,
+                        slot_invalidated: false,
+                    })
+            }
             #[cfg(feature = "gpu")]
-            RunnerBackend::Gpu(g) => g.restore_kv_prefix(rows, payload),
+            RunnerBackend::Gpu(g) => g.restore_kv_prefix_checked(rows, payload),
             #[cfg(feature = "gpu")]
             RunnerBackend::Hybrid(h) => h.restore_kv_prefix(rows, payload),
         }
@@ -1567,55 +1600,74 @@ fn validate_snapshot_target(
 }
 
 /// Validate and restore a snapshot file into an idle runner without touching
-/// the slot pool. All checks complete before the runner is mutated.
+/// the slot pool. All validation (header, checksum, token ids, payload shape)
+/// completes before the runner is mutated; a failure there reports
+/// `slot_invalidated: false`. Once backend restore starts, a failure may have
+/// invalidated backend state (for example a paged container write failure):
+/// the backend resets its position and returns `slot_invalidated: true`, and
+/// the caller must clear the slot's cached tokens/persisted tracking.
 fn restore_snapshot_into(
     inner: &Inner,
     runner: &mut RunnerBackend,
     path: &Path,
-) -> Result<(SlotSnapshotInfo, Vec<u32>), EngineError> {
-    let file = SnapshotFile::open(path)?;
-    let header = file.header;
-    validate_snapshot_target(
-        &inner.config,
-        inner.capacity,
-        inner.fingerprint,
-        runner.snapshot_backend(),
-        runner.snapshot_cpu_layers(),
-        runner.kv_type(),
-        &header,
-    )?;
-    let payload = file.read_payload(path)?;
-    let rows = header.tokens as usize;
-    let token_bytes = rows
-        .checked_mul(4)
-        .ok_or_else(|| EngineError::InvalidSnapshot("snapshot token table overflow".into()))?;
-    if payload.len() != header.payload_len as usize || payload.len() < token_bytes {
-        return Err(EngineError::InvalidSnapshot(
-            "snapshot payload length is inconsistent with the token table".into(),
-        ));
-    }
-    let mut tokens = Vec::with_capacity(rows);
-    for chunk in payload[..token_bytes].chunks_exact(4) {
-        let token = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-        if token as usize >= inner.config.n_vocab {
+) -> Result<(SlotSnapshotInfo, Vec<u32>), RestoreKvFailure> {
+    let validated = (|| -> Result<(SlotSnapshotInfo, Vec<u32>, Vec<u8>, usize), EngineError> {
+        let file = SnapshotFile::open(path)?;
+        let header = file.header;
+        validate_snapshot_target(
+            &inner.config,
+            inner.capacity,
+            inner.fingerprint,
+            runner.snapshot_backend(),
+            runner.snapshot_cpu_layers(),
+            runner.kv_type(),
+            &header,
+        )?;
+        let payload = file.read_payload(path)?;
+        let rows = header.tokens as usize;
+        let token_bytes = rows
+            .checked_mul(4)
+            .ok_or_else(|| EngineError::InvalidSnapshot("snapshot token table overflow".into()))?;
+        if payload.len() != header.payload_len as usize || payload.len() < token_bytes {
+            return Err(EngineError::InvalidSnapshot(
+                "snapshot payload length is inconsistent with the token table".into(),
+            ));
+        }
+        let mut tokens = Vec::with_capacity(rows);
+        for chunk in payload[..token_bytes].chunks_exact(4) {
+            let token = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if token as usize >= inner.config.n_vocab {
+                return Err(EngineError::InvalidSnapshot(format!(
+                    "snapshot token id {token} is outside the model vocabulary ({})",
+                    inner.config.n_vocab
+                )));
+            }
+            tokens.push(token);
+        }
+        let kv_payload = &payload[token_bytes..];
+        let expected_kv =
+            slot_cache::expected_payload_bytes(&inner.config, rows, header.kv_type)
+                .ok_or_else(|| EngineError::InvalidSnapshot("snapshot size overflow".into()))?;
+        if kv_payload.len() != expected_kv {
             return Err(EngineError::InvalidSnapshot(format!(
-                "snapshot token id {token} is outside the model vocabulary ({})",
-                inner.config.n_vocab
+                "snapshot KV payload has {} bytes, expected {expected_kv}",
+                kv_payload.len()
             )));
         }
-        tokens.push(token);
-    }
-    let kv_payload = &payload[token_bytes..];
-    let expected_kv = slot_cache::expected_payload_bytes(&inner.config, rows, header.kv_type)
-        .ok_or_else(|| EngineError::InvalidSnapshot("snapshot size overflow".into()))?;
-    if kv_payload.len() != expected_kv {
-        return Err(EngineError::InvalidSnapshot(format!(
-            "snapshot KV payload has {} bytes, expected {expected_kv}",
-            kv_payload.len()
-        )));
-    }
-    runner.restore_kv_prefix(rows, kv_payload)?;
-    Ok((slot_snapshot_info(&header, file.file_len), tokens))
+        Ok((
+            slot_snapshot_info(&header, file.file_len),
+            tokens,
+            payload,
+            token_bytes,
+        ))
+    })();
+    let (info, tokens, payload, token_bytes) = validated.map_err(|error| RestoreKvFailure {
+        error,
+        slot_invalidated: false,
+    })?;
+    let rows = tokens.len();
+    runner.restore_kv_prefix_checked(rows, &payload[token_bytes..])?;
+    Ok((info, tokens))
 }
 
 /// Panic-safe reservation of one idle slot for a non-generation operation
@@ -1985,13 +2037,22 @@ impl Engine {
                     pool.cache_tokens[slot] = tokens.clone();
                     pool.persisted_tokens[slot] = Some(tokens);
                 }
-                Err(e) => {
+                Err(failure) => {
+                    if failure.slot_invalidated {
+                        runner.reset();
+                    }
                     drop(runner);
-                    self.inner
-                        .warn(format!("ignoring prompt cache '{}': {e}", path.display()));
-                    // The file is corrupt/mismatched; mark on-disk state unknown so the next
-                    // slot drop rewrites or removes it.
+                    self.inner.warn(format!(
+                        "ignoring prompt cache '{}': {}",
+                        path.display(),
+                        failure.error
+                    ));
+                    // The file is corrupt/mismatched or the backend invalidated the slot; mark
+                    // on-disk state unknown so the next slot drop rewrites or removes it.
                     let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
+                    if failure.slot_invalidated {
+                        pool.cache_tokens[slot].clear();
+                    }
                     pool.persisted_tokens[slot] = None;
                 }
             }
@@ -2114,20 +2175,36 @@ impl Engine {
     ///
     /// Validation (model fingerprint, backend kind, KV type, layer split,
     /// dimensions, token count vs. capacity, token ids, payload length,
-    /// checksum) completes before modifying the slot. On any error the slot's
-    /// existing cache is left untouched.
+    /// checksum) completes before modifying the slot; validation errors leave
+    /// the slot's existing cache untouched. Once backend restore starts, a
+    /// failure can invalidate backend state (for example a paged container
+    /// write failure): the backend resets its position to 0, this method
+    /// clears the slot's cached tokens and marks the on-disk auto-persist state
+    /// unknown, and the slot remains usable for a fresh prefill on the next
+    /// request.
     pub fn restore_slot_from(
         &self,
         slot_id: usize,
         path: &Path,
     ) -> Result<SlotSnapshotInfo, EngineError> {
         let mut op = SlotOpGuard::reserve(&self.inner, slot_id)?;
-        let (info, tokens) = restore_snapshot_into(&self.inner, op.runner(), path)?;
-        // The slot's in-memory cache now matches the restored snapshot. A manual restore does
-        // not write the auto-persist file, so mark the on-disk state unknown: the next request
-        // on this slot reconciles (rewrites or removes) the auto-persist file.
-        op.commit(Some(tokens), Some(None));
-        Ok(info)
+        match restore_snapshot_into(&self.inner, op.runner(), path) {
+            Ok((info, tokens)) => {
+                // The slot's in-memory cache now matches the restored snapshot. A manual
+                // restore does not write the auto-persist file, so mark the on-disk state
+                // unknown: the next request on this slot reconciles (rewrites or removes) it.
+                op.commit(Some(tokens), Some(None));
+                Ok(info)
+            }
+            Err(failure) => {
+                if failure.slot_invalidated {
+                    // Backend pages were invalidated mid-restore: clear the cached token prefix
+                    // and persisted tracking so the next request cannot reuse stale tokens.
+                    op.commit(Some(Vec::new()), Some(None));
+                }
+                Err(failure.error)
+            }
+        }
     }
 
     /// Clear one idle slot's cached KV state (position reset to 0 and cached
@@ -3817,5 +3894,102 @@ mod tests {
             "rejected paging must not create the page dir"
         );
         let _ = std::fs::remove_dir_all(model.parent().unwrap());
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn paged_restore_write_failure_clears_slot_cache_and_recomputes() {
+        let model = temp_test_path("paged-restore-fail.gguf");
+        write_tiny_llama_model(&model);
+        let root = model.parent().unwrap().to_path_buf();
+        let page_dir = root.join("pages");
+        let auto_dir = root.join("auto");
+        let manual = root.join("pillow.lokikv");
+        let options = EngineOptions {
+            context_size: Some(32),
+            device: Device::Gpu,
+            max_slots: 1,
+            prompt_cache: true,
+            gpu_weights: GpuWeightFormat::F16,
+            gpu_layers: GpuLayers::All,
+            kv_type: KvCacheType::F16,
+            vram_budget_mib: None,
+            speculative: SpeculativeMode::Off,
+            draft_model: None,
+            draft_max: DEFAULT_DRAFT_MAX,
+            prompt_cache_dir: Some(auto_dir.clone()),
+            kv_page_dir: Some(page_dir),
+            kv_pool_mib: Some(1),
+            kv_page_kib: Some(4),
+        };
+        let engine = match Engine::load(&model, options) {
+            Ok(engine) => engine,
+            Err(EngineError::KvPaging(msg)) => {
+                eprintln!("skipping paged restore failure test: {msg}");
+                let _ = std::fs::remove_dir_all(&root);
+                return;
+            }
+            Err(e) => panic!("failed to load paged engine: {e}"),
+        };
+        let req = tiny_request(vec![3, 4, 5, 6, 7]);
+        let first = engine.generate_text(&req).unwrap();
+        assert!(!first.tokens.is_empty());
+        assert!(engine.slot_statuses()[0].cached_tokens > 0);
+        let saved = engine.save_slot_to(0, &manual).unwrap();
+        assert!(saved.tokens > 0);
+        assert!(engine.slot_statuses()[0].cached_tokens > 0);
+
+        let paging = engine
+            .inner
+            .paging
+            .as_ref()
+            .expect("paged engine must expose GpuShared");
+        assert!(paging.set_test_paged_restore_failure(Some(0)));
+        let err = engine.restore_slot_from(0, &manual).unwrap_err();
+        assert!(
+            format!("{err}").contains("injected KV restore write failure"),
+            "unexpected restore error: {err}"
+        );
+        // Mid-restore failure invalidates the backend slot and clears the
+        // engine's cached token prefix; slot remains usable.
+        assert_eq!(engine.slot_statuses()[0].cached_tokens, 0);
+        assert!(!engine.slot_statuses()[0].busy);
+        assert_eq!(
+            engine.inner.pool.lock().unwrap().persisted_tokens[0],
+            None,
+            "persisted tracking must be invalidated after failed restore"
+        );
+
+        assert!(paging.set_test_paged_restore_failure(None));
+        let second = engine.generate_text(&req).unwrap();
+        assert_eq!(
+            second.tokens, first.tokens,
+            "recomputed output must match clean baseline"
+        );
+        assert_eq!(
+            second.stats.cached_prompt_tokens, 0,
+            "must full-prefill, never reuse invalidated prefix"
+        );
+        // Autosave reconciled the auto-persist file with the recomputed cache.
+        let auto_path = slot_cache::auto_cache_path(&auto_dir, engine.inner.fingerprint, 0);
+        assert!(
+            auto_path.exists(),
+            "auto cache must be rewritten after failed restore"
+        );
+        let sf = slot_cache::SnapshotFile::open(&auto_path).unwrap();
+        sf.read_payload(&auto_path).unwrap();
+
+        // A validation error (wrong payload) still leaves the existing cache
+        // untouched and does not require clearing tokens.
+        let before_cached = engine.slot_statuses()[0].cached_tokens;
+        assert!(before_cached > 0);
+        let bad = root.join("bad.lokikv");
+        std::fs::write(&bad, b"LOKI-KV1 broken").unwrap();
+        let err = engine.restore_slot_from(0, &bad).unwrap_err();
+        assert!(!format!("{err}").contains("injected"), "{err}");
+        assert_eq!(engine.slot_statuses()[0].cached_tokens, before_cached);
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

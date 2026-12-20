@@ -767,8 +767,8 @@ RTX 4080 Vulkan; Qwen2.5-0.5B unless noted; shared machine, medians/ranges):
 - **Tests:** 6 new coordinator unit tests (solo fast path, convergence from an in-flight solo peer,
   late arrival, panic/error recovery, >8-slot capping); 295 unit/integration tests + 2 `loki-io`
   doctests passed at that merge point, the audit-fix tree has 308 unit/integration tests + 2
-  doctests, and the current post-merge audit-fix + paged-KV tree has 328 unit/integration tests + 2
-  doctests (see Testing).
+  doctests, and the current post-merge audit-fix + paged-KV + hardening tree has 341
+  unit/integration tests + 2 doctests (see Testing).
 - **Post-merge (`4a51f03`) integration verified (release, RTX 4080 Vulkan, Qwen2.5-0.5B):**
   - *Slot persistence on the 6-slot shared KV pool:* with `--prompt-cache-dir` (f16 and int8),
     repeating `The capital of France is` gave `cached_tokens` 0 → 4 and identical ` Paris. It is`;
@@ -818,6 +818,24 @@ Paged / streamed GPU KV cache was verified on the RTX 4080 (Vulkan, release) aga
   rejected clearly and `--kv-pool-mib 2` (56 × 36 KiB) streamed 64 tokens identically to baseline.
   Paged mode disables MD/continuous batching (no coalesced multi-row pass), uses host-mediated
   synchronous page I/O, and streams whole layers rather than sub-page tiles.
+- **Audit hardening (post-merge):** independent audit fixes were verified on the RTX 4080:
+  logical KV buffer limits (32-bit words / 64 GiB / `max_buffer_size`) are skipped in paged mode
+  (H1); mid-restore paged container write failures invalidate the slot, reset runner position and
+  clear engine cached tokens/persisted tracking so the next request full-prefills correctly (H2);
+  clean evictions preserve `disk_valid` and never-written re-allocations do no disk I/O (M1);
+  mutex poison/panic unwinds mark the manager poisoned and surface `poisoned`/`last_error` in
+  `/props`, readback uses an RAII unmap guard (M2); `ensure_layer` uses a free-slot stack,
+  resident-prefix fast path and reused scratch buffers (M3: 64-token f16 bench non-paged median
+  234.8 tok/s vs paged resident 64 KiB median 233.9 and 4 KiB page target 231.6 — no regression);
+  staging/readback slots derive from a 1 MiB per-class budget (16 MiB pages: 1+1 = 32 MiB
+  overhead, M4); snapshot/restore lock per layer and `/props`/`Engine::kv_paging_stats()` return
+  cached non-blocking stats (during a 96-token streamed request `/props` averaged 4.0 ms, max
+  19.2 ms, M5). Container create cleanup removes both partial files (L1); docs/contracts updated
+  (L2). 6-slot eviction parity (`evictions 2176`, `page_loads 2304`), resident/streamed/int8/
+  hybrid parity, autosave skip (auto-file hash/mtime unchanged), prompt-cache restart with lazy
+  24-page reload, `/slots` save/erase/restore and audit API fixes (canonical `logit_bias`, oversized
+  schema 400, valid JSON schema `finish_reason: stop`, non-ASCII completion logprob offsets)
+  re-passed on the merged tree.
 
 Speculative decoding was verified on the merged tree (RTX 4080 Vulkan + Ryzen 9 7950X, release,
 greedy, ctx 1024):
@@ -1057,7 +1075,10 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   host-memory KV images, no eviction policy beyond overwriting a slot, no compression of snapshot
   files, and no resumable/partial snapshot loading (the whole file is validated and read before a
   restore). Corrupt/mismatched auto-persist files are logged and ignored at startup; manual
-  restore errors leave the slot unchanged. `POST /v1/cache/clear` removes in-memory caches and the
+  restore validation errors leave the slot unchanged, while a failure after backend restore has
+  begun (for example a paged container write failure) invalidates the backend slot, resets the
+  runner position and clears that slot's cached tokens/persisted tracking so the next request
+  full-prefills (the slot remains usable). `POST /v1/cache/clear` removes in-memory caches and the
   current model's auto-persist files (manual snapshot files under `--slot-save-path` are untouched);
   `erase` removes only that slot's auto-persist file. Saving an empty slot is rejected (`409`), and
   slot operations require an idle slot. With full-GPU multi-slot batching, each snapshot reads/writes
@@ -1066,20 +1087,32 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   produced it (small prompts are ~tens–hundreds of KB in practice).
 - **Paged KV cache caveats:** `--kv-page-dir` (with optional `--kv-pool-mib`/`--kv-page-kib`)
   requires the GPU backend; CPU KV paging is not implemented, `--gpu-layers 0` with paging errors,
-  and `--device auto` errors instead of falling back to CPU when GPU init fails. Continuous-batching
-  / MD coordination is disabled while paging is enabled (concurrent slots serialize paged submits on
-  the page-manager mutex; non-paged MD stays unchanged). `--gpu-layers auto` still plans per-slot
-  logical KV bytes, not the paged pool. Streaming is per whole layer-pages, not tiled sub-page
-  attention: when active layer pages exceed the pool, every token may load and write back pages per
-  layer (see the honest streamed ms/token and byte numbers above). Uploads/downloads are
-  host-mediated and synchronous within the step (staging ring waits + mapped readback); there is no
-  GPU-initiated NVMe path or overlapped prefetch in this path. Container files are per-process
-  residency scratch under `--kv-page-dir` (removed on drop unless `LOKI_KEEP_KV_PAGES=1`); restart
-  persistence uses prompt-cache/slot snapshots, which restore into fresh pages. The planner/buffer
-  checks require the pool to hold at least `pages_per_layer`; a pool smaller than the requested MiB
-  can result after floor-dividing by page bytes. Stats are exposed on `/props` `kv_paging` (not
-  `/metrics`), and GPU upload/table failures poison the manager for the process lifetime. Fresh
-  never-written pages skip disk reads and start blank. See [docs/PAGED_KV.md](docs/PAGED_KV.md).
+  and `--device auto` errors instead of falling back to CPU when GPU init fails. Paged mode skips
+  the non-paged logical KV buffer limits (32-bit words / 64 GiB / `max_buffer_size`) because that
+  buffer is never allocated; pool/page-table/staging/readback buffers are validated instead.
+  Auxiliary GPU buffers derive from a 1 MiB budget per class capped at 16 slots (64 KiB pages:
+  16 staging + 16 readback = 2 MiB; 16 MiB pages: 1 + 1 = 32 MiB instead of 512 MiB). Continuous-
+  batching / MD coordination is disabled while paging is enabled (concurrent slots serialize paged
+  steps on the page-manager mutex; non-paged MD stays unchanged). `--gpu-layers auto` still plans
+  per-slot logical KV bytes, not the paged pool. Streaming is per whole layer-pages, not tiled
+  sub-page attention: when active layer pages exceed the pool, every token may load and write back
+  pages per layer (see the honest streamed ms/token and byte numbers above). Uploads/downloads are
+  host-mediated and synchronous within a step (staging ring waits + mapped readback with an RAII
+  unmap guard); there is no GPU-initiated NVMe path or overlapped prefetch in this path. Forward/
+  prefill/verify hold the paged lock across a full step; snapshot/restore release it per layer, and
+  `/props`/`Engine::kv_paging_stats()` return cached non-blocking stats. Container files are
+  per-process residency scratch under `--kv-page-dir` (removed on create failure/drop unless
+  `LOKI_KEEP_KV_PAGES=1`; the `.meta` header is diagnostic only); restart persistence uses
+  prompt-cache/slot snapshots, which restore into fresh pages. Fresh never-written pages skip disk
+  I/O but are not zeroed (pool slots may hold stale bytes; every read position is written by the KV
+  store first); clean evictions preserve `disk_valid`, and only completed dirty write-backs set it.
+  Restore validation errors leave the slot untouched; a mid-restore write failure invalidates the
+  slot and clears runner position/cached tokens (next request full-prefills; slot remains usable).
+  Stats are exposed on `/props` `kv_paging` (not `/metrics`) with `poisoned`/`last_error`; GPU
+  upload/table failures or panics through the paged lock poison the manager for the process
+  lifetime. The planner/pool checks require the pool to hold at least `pages_per_layer`; a pool
+  smaller than the requested MiB can result after floor-dividing by page bytes. See
+  [docs/PAGED_KV.md](docs/PAGED_KV.md).
 - **Speculative decoding caveats:** deterministic greedy requests only (`temperature <= 0` or
   `top_k == 1`; non-greedy requests never speculate). Batches are linear candidate chains of at most
   8 drafts (no tree attention, medusa/EAGLE heads or verification of multiple branches). Prompt-lookup
@@ -1199,8 +1232,8 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (328 workspace tests — GGUF 70, CLI 10, tokenizer 7, engine 137, registry 4, server 51,
-loki-io 49, plus 2 loki-io doctests = 330 test cases), including 13 audit-fix regression tests:
+Unit tests (341 workspace tests — GGUF 70, CLI 10, tokenizer 7, engine 149, registry 4, server 52,
+loki-io 49, plus 2 loki-io doctests = 343 test cases), including 13 audit-fix regression tests:
 grammar oversized property/required names and enum/const limits with incremental key-trie masks;
 serve rejection of 100 KB property-name schemas, Unicode-scalar `text_offset` for non-ASCII and
 streaming (including split UTF-8), canonical/no-leading-zero `logit_bias` keys; engine duplicate
@@ -1211,7 +1244,14 @@ snapshot writers/readers integrity, multi-slot uniform-alignment fallback check,
 dispatch-group limit rejection, and the prefetch-scope consumer-panic deadlock regression; 20
 paged-KV tests (11 `kv_page` CPU layout/container/manager/fault tests, 1 `gpu_paged` parameter-size
 test, 5 paged GPU bit-exact parity tests run on the RTX 4080 and skipped cleanly when no adapter
-exists, 2 engine paging validation tests, 1 CLI paging flag test); and 6 coordinator tests for
+exists, 2 engine paging validation tests, 1 CLI paging flag test); and 13 paged-KV audit-hardening
+tests (4 new `kv_page` tests: table/partial-upload poisoning, mid-restore write-failure
+invalidation, container create cleanup, 250-step randomized reference parity with free-slot/
+resident-prefix/LRU/content checks; 2 `gpu_paged` planning tests: pool floor/clamp/limits and
+16 MiB aux budget; 5 new GPU tests: logical-limit helper gating, 16 MiB `PagedKv::new` budget,
+partial-tail/asymmetric-dim snapshot parity, restore write-failure runner reset, poison +
+non-blocking cached stats + Drop cleanup; 1 engine end-to-end paged restore-failure test; 1 serve
+`/props` `kv_paging` presence/absence test); and 6 coordinator tests for
 multi-slot batched decode (solo fast path, batching/convergence from an in-flight solo peer, late
 arrival, panic/error recovery, >8-slot capping) and 25 GPU page-cache tests: 12
 `gpu_lru` tests (single-workgroup WGSL LRU vs. the O(1) `CpuLruRef` oracle on handcrafted cases,

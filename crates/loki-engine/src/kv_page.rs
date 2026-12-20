@@ -61,8 +61,21 @@ impl Default for KvPagingRequest {
     }
 }
 
+/// Failure from restoring a KV snapshot. `slot_invalidated` is true when the
+/// restore mutated/invalidated backend state (for example a paged container
+/// write failure); the engine must then clear the slot's cached tokens.
+#[derive(Debug)]
+pub(crate) struct RestoreKvFailure {
+    pub error: EngineError,
+    pub slot_invalidated: bool,
+}
+
 /// Statistics exposed by `/props` and [`crate::Engine::kv_paging_stats`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+///
+/// `poisoned` / `last_error` report a fatal paged transport failure (for
+/// example an upload/table failure or a panic observed through the paged I/O
+/// mutex); after poisoning, further paged operations return the stored error.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct KvPagingStats {
     pub pool_pages: u32,
     pub logical_pages: u32,
@@ -75,6 +88,8 @@ pub struct KvPagingStats {
     pub bytes_written: u64,
     pub streamed_layer_submits: u64,
     pub table_updates: u64,
+    pub poisoned: bool,
+    pub last_error: Option<String>,
 }
 
 /// Geometry of one paged KV cache (all GPU-resident layers share it).
@@ -388,6 +403,9 @@ pub(crate) trait KvPageIo {
 }
 
 /// Meta-file header written next to the container data file.
+///
+/// This `.meta` file is diagnostic only: containers are process-local scratch
+/// files and are not reopened/validated from this header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct KvContainerHeader {
     pub fingerprint: u64,
@@ -509,18 +527,29 @@ impl KvContainer {
             ))
         })?;
         let backend: Arc<dyn BlockBackend> = Arc::new(file);
-        let mut container = Self::from_backend(
+        let mut container = match Self::from_backend(
             backend,
             layout,
             total_pages,
             CONTAINER_QUEUE_DEPTH,
             CONTAINER_BATCH_BLOCKS,
-        )?;
+        ) {
+            Ok(container) => container,
+            Err(e) => {
+                // The backend (and its file handle) has been dropped; remove
+                // both paths so a failed create never leaks partial files.
+                let _ = std::fs::remove_file(path);
+                let _ = std::fs::remove_file(meta_path);
+                return Err(e);
+            }
+        };
         container.path = path.to_path_buf();
         let meta = header.encode(&layout, total_pages);
         if let Err(e) = std::fs::write(meta_path, meta) {
             drop(container);
             let _ = std::fs::remove_file(path);
+            // The meta write may have created a partial file before failing.
+            let _ = std::fs::remove_file(meta_path);
             return Err(EngineError::KvPaging(format!(
                 "failed to write KV page meta file '{}': {e}",
                 meta_path.display()
@@ -711,6 +740,39 @@ pub(crate) fn unique_container_paths(dir: &Path, fingerprint: u64) -> (PathBuf, 
     )
 }
 
+#[derive(Default)]
+struct EnsureScratch {
+    missing: Vec<u32>,
+    read_ids: Vec<u32>,
+    read_for_missing: Vec<u32>,
+    assigned: Vec<u32>,
+    victims_logical: Vec<u32>,
+    victims_physical: Vec<u32>,
+    dirty_indices: Vec<usize>,
+    dirty_logical: Vec<u32>,
+    dirty_phys: Vec<u32>,
+    entries: Vec<(u32, u32)>,
+    read_bufs: Vec<AlignedBuffer>,
+    down_bufs: Vec<AlignedBuffer>,
+}
+
+fn ensure_host_buffers(
+    bufs: &mut Vec<AlignedBuffer>,
+    n: usize,
+    blocks: usize,
+) -> Result<(), EngineError> {
+    if bufs.len() < n {
+        bufs.try_reserve(n - bufs.len())
+            .map_err(|e| EngineError::KvPaging(format!("KV host buffer reserve failed: {e}")))?;
+        for _ in bufs.len()..n {
+            bufs.push(AlignedBuffer::try_new_blocks(blocks).map_err(|e| {
+                EngineError::KvPaging(format!("KV page host allocation failed: {e}"))
+            })?);
+        }
+    }
+    Ok(())
+}
+
 /// Host-authoritative KV page residency manager.
 pub(crate) struct KvPageManager {
     layout: KvPageLayout,
@@ -732,8 +794,15 @@ pub(crate) struct KvPageManager {
     lru_head: u32,
     lru_tail: u32,
     lru_len: u32,
+    /// Stack of free physical pool slots (O(1) alloc/free).
+    free_slots: Vec<u32>,
+    /// Per `(slot, gpu_layer)` count of leading resident pages starting at page 0.
+    resident_prefix: Vec<u32>,
+    scratch: EnsureScratch,
     stats: KvPagingStats,
     poisoned: Option<String>,
+    #[cfg(test)]
+    test_fail_restore_write: Option<u32>,
 }
 
 impl KvPageManager {
@@ -787,6 +856,7 @@ impl KvPageManager {
         }
         let lp = logical_pages as usize;
         let pp = pool_pages as usize;
+        let layer_count = slots as usize * gpu_layers as usize;
         Ok(Self {
             layout,
             gpu_layers,
@@ -805,12 +875,17 @@ impl KvPageManager {
             lru_head: NONE,
             lru_tail: NONE,
             lru_len: 0,
+            free_slots: (0..pool_pages).rev().collect(),
+            resident_prefix: vec![0; layer_count],
+            scratch: EnsureScratch::default(),
             stats: KvPagingStats {
                 pool_pages,
                 logical_pages,
                 ..KvPagingStats::default()
             },
             poisoned: None,
+            #[cfg(test)]
+            test_fail_restore_write: None,
         })
     }
 
@@ -820,14 +895,21 @@ impl KvPageManager {
     }
 
     pub fn stats(&self) -> KvPagingStats {
-        let mut s = self.stats;
+        let mut s = self.stats.clone();
         s.pages_resident = self.lru_len;
+        s.poisoned = self.poisoned.is_some();
+        s.last_error = self.poisoned.clone();
         s
     }
 
     #[cfg(test)]
     pub fn poisoned(&self) -> Option<&str> {
         self.poisoned.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_fail_restore_write(&mut self, after_layer: Option<u32>) {
+        self.test_fail_restore_write = after_layer;
     }
 
     fn check_not_poisoned(&self) -> Result<(), EngineError> {
@@ -921,11 +1003,128 @@ impl KvPageManager {
         self.lru_push_mru(logical);
     }
 
+    fn note_admitted(&mut self, lid: u32) {
+        let ppl = self.pages_per_layer as usize;
+        let layer_idx = lid as usize / ppl;
+        let rel = (lid as usize % ppl) as u32;
+        let base = layer_idx * ppl;
+        if rel == self.resident_prefix[layer_idx] {
+            let mut next = rel + 1;
+            while next < self.pages_per_layer && self.page_slot[base + next as usize] != NONE {
+                next += 1;
+            }
+            self.resident_prefix[layer_idx] = next;
+        }
+    }
+
+    fn note_evicted(&mut self, lid: u32) {
+        let ppl = self.pages_per_layer as usize;
+        let layer_idx = lid as usize / ppl;
+        let rel = (lid as usize % ppl) as u32;
+        if rel < self.resident_prefix[layer_idx] {
+            self.resident_prefix[layer_idx] = rel;
+        }
+    }
+
     fn poison(&mut self, msg: String) -> EngineError {
         if self.poisoned.is_none() {
             self.poisoned = Some(msg.clone());
         }
         EngineError::KvPaging(msg)
+    }
+
+    /// Mark the manager poisoned without replacing an existing error. Used when
+    /// a panic unwinds through the owning mutex.
+    pub(crate) fn poison_external(&mut self, msg: impl Into<String>) {
+        if self.poisoned.is_none() {
+            self.poisoned = Some(msg.into());
+        }
+    }
+
+    #[cfg(test)]
+    fn check_invariants(&self) {
+        let pp = self.pool_pages as usize;
+        let lp = self.page_slot.len();
+        assert_eq!(self.slot_page.len(), pp);
+        assert_eq!(self.dirty.len(), lp);
+        assert_eq!(self.disk_valid.len(), lp);
+
+        let mut free_seen = vec![false; pp];
+        for &phys in &self.free_slots {
+            assert!((phys as usize) < pp, "free slot {phys} out of range");
+            assert!(!free_seen[phys as usize], "duplicate free slot {phys}");
+            free_seen[phys as usize] = true;
+        }
+        for phys in 0..pp {
+            assert_eq!(
+                free_seen[phys],
+                self.slot_page[phys] == NONE,
+                "free slot list disagrees with slot_page at physical {phys}"
+            );
+        }
+
+        let mut resident = 0usize;
+        for lid in 0..lp {
+            let phys = self.page_slot[lid];
+            if phys == NONE {
+                assert_eq!(self.prev[lid], NONE, "nonresident logical {lid} has prev");
+                assert_eq!(self.next[lid], NONE, "nonresident logical {lid} has next");
+            } else {
+                assert!((phys as usize) < pp, "logical {lid} maps out of range");
+                assert_eq!(
+                    self.slot_page[phys as usize], lid as u32,
+                    "slot_page disagrees for logical {lid} at physical {phys}"
+                );
+                resident += 1;
+            }
+        }
+        for phys in 0..pp {
+            let lid = self.slot_page[phys];
+            if lid != NONE {
+                assert!(
+                    (lid as usize) < lp,
+                    "physical {phys} maps to out-of-range logical {lid}"
+                );
+                assert_eq!(
+                    self.page_slot[lid as usize], phys as u32,
+                    "page_slot disagrees for physical {phys} logical {lid}"
+                );
+            }
+        }
+
+        assert_eq!(self.lru_len as usize, resident, "lru_len != resident count");
+        let mut seen = vec![false; lp];
+        let mut cur = self.lru_head;
+        let mut count = 0usize;
+        let mut prev = NONE;
+        while cur != NONE {
+            let idx = cur as usize;
+            assert!(idx < lp, "LRU node out of range");
+            assert!(!seen[idx], "LRU cycle/duplicate at logical {cur}");
+            seen[idx] = true;
+            assert_eq!(self.prev[idx], prev, "LRU prev link broken at {cur}");
+            assert_ne!(self.page_slot[idx], NONE, "LRU contains nonresident {cur}");
+            prev = cur;
+            cur = self.next[idx];
+            count += 1;
+            assert!(count <= lp, "LRU cycle");
+        }
+        assert_eq!(cur, NONE);
+        assert_eq!(self.lru_tail, prev, "LRU tail mismatch");
+        assert_eq!(count, resident, "LRU list length != resident count");
+
+        let ppl = self.pages_per_layer as usize;
+        for layer_idx in 0..(self.slots as usize * self.gpu_layers as usize) {
+            let base = layer_idx * ppl;
+            let mut expected = 0u32;
+            while (expected as usize) < ppl && self.page_slot[base + expected as usize] != NONE {
+                expected += 1;
+            }
+            assert_eq!(
+                self.resident_prefix[layer_idx], expected,
+                "resident_prefix mismatch for layer index {layer_idx}"
+            );
+        }
     }
 
     fn alloc_host_page(&self) -> Result<AlignedBuffer, EngineError> {
@@ -935,11 +1134,32 @@ impl KvPageManager {
 
     /// Ensure all pages of `layer` needed for positions `0..=last_pos` are
     /// resident in the GPU pool. Missing pages with a valid disk copy are read
-    /// from the container and uploaded; never-written pages are allocated blank
-    /// (their positions are written by the compute that follows). Dirty victims
-    /// are downloaded and written back before their slots are reused.
+    /// from the container and uploaded. Never-written pages skip disk I/O and
+    /// are allocated fresh (their pool slot may hold stale bytes, but every
+    /// position later read is written by the KV store before attention). Dirty
+    /// victims are downloaded and written back before their slots are reused;
+    /// clean evictions preserve the victim's prior `disk_valid` state.
     pub fn ensure_layer(
         &mut self,
+        io: &mut dyn KvPageIo,
+        slot: u32,
+        layer: u32,
+        last_pos: usize,
+    ) -> Result<(), EngineError> {
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let result = self.ensure_layer_inner(&mut scratch, io, slot, layer, last_pos);
+        self.scratch = scratch;
+        #[cfg(test)]
+        if result.is_ok() {
+            self.check_invariants();
+            self.stats.pages_resident = self.lru_len;
+        }
+        result
+    }
+
+    fn ensure_layer_inner(
+        &mut self,
+        scratch: &mut EnsureScratch,
         io: &mut dyn KvPageIo,
         slot: u32,
         layer: u32,
@@ -957,61 +1177,76 @@ impl KvPageManager {
             (slot_usize * self.gpu_layers as usize + layer_usize) * self.pages_per_layer as usize
         );
         let page_count = pages_needed as usize;
+        let layer_idx = slot_usize * self.gpu_layers as usize + layer_usize;
 
-        let mut missing: Vec<u32> = Vec::with_capacity(page_count);
+        // Fast path: all requested pages are known resident in a contiguous
+        // prefix. Still touch them in request order so LRU recency stays exact.
+        if (self.resident_prefix[layer_idx] as usize) >= page_count {
+            for p in 0..page_count {
+                let lid = (base + p) as u32;
+                self.lru_touch(lid);
+            }
+            self.stats.page_hits += page_count as u64;
+            self.stats.pages_resident = self.lru_len;
+            return Ok(());
+        }
+
         let mut hits: u64 = 0;
-        for p in 0..page_count {
+        let prefix = (self.resident_prefix[layer_idx] as usize).min(page_count);
+        hits += prefix as u64;
+        scratch.missing.clear();
+        for p in prefix..page_count {
             let lid = (base + p) as u32;
             if self.page_slot[lid as usize] == NONE {
-                missing.push(lid);
+                scratch.missing.push(lid);
             } else {
                 hits += 1;
             }
         }
-        if missing.is_empty() {
+        if scratch.missing.is_empty() {
             for p in 0..page_count {
                 self.lru_touch((base + p) as u32);
             }
             self.stats.page_hits += hits;
+            self.stats.pages_resident = self.lru_len;
             return Ok(());
         }
 
-        // 1) Read disk-backed missing pages into host buffers (no state mutated).
-        let mut read_ids: Vec<u32> = Vec::new();
-        let mut read_for_missing: Vec<Option<usize>> = vec![None; missing.len()];
-        for (mi, &lid) in missing.iter().enumerate() {
+        // 1) Read disk-backed missing pages into reused host buffers (no state mutated).
+        let missing_len = scratch.missing.len();
+        scratch.read_ids.clear();
+        scratch.read_for_missing.clear();
+        scratch.read_for_missing.resize(missing_len, NONE);
+        for (mi, &lid) in scratch.missing.iter().enumerate() {
             if self.disk_valid[lid as usize] {
-                read_for_missing[mi] = Some(read_ids.len());
-                read_ids.push(lid);
+                scratch.read_for_missing[mi] = scratch.read_ids.len() as u32;
+                scratch.read_ids.push(lid);
             }
         }
-        let mut read_bufs: Vec<AlignedBuffer> = Vec::with_capacity(read_ids.len());
-        for _ in 0..read_ids.len() {
-            read_bufs.push(self.alloc_host_page()?);
-        }
-        if !read_ids.is_empty() {
-            self.container.read_pages(&read_ids, &mut read_bufs)?;
+        let read_count = scratch.read_ids.len();
+        let blocks = self.layout.blocks_per_page as usize;
+        ensure_host_buffers(&mut scratch.read_bufs, read_count, blocks)?;
+        if read_count > 0 {
+            self.container
+                .read_pages(&scratch.read_ids, &mut scratch.read_bufs[..read_count])?;
         }
 
-        // 2) Choose physical slots: free slots first, then LRU victims that are
-        // not part of this layer's requested range.
-        let mut assigned: Vec<u32> = Vec::with_capacity(missing.len());
-        for s in 0..self.pool_pages {
-            if assigned.len() == missing.len() {
-                break;
-            }
-            if self.slot_page[s as usize] == NONE {
-                assigned.push(s);
-            }
+        // 2) Choose physical slots: O(1) free-slot stack first, then LRU victims
+        // that are not part of this layer's requested range.
+        let used_free = missing_len.min(self.free_slots.len());
+        scratch.assigned.clear();
+        let free_len = self.free_slots.len();
+        for i in 0..used_free {
+            scratch.assigned.push(self.free_slots[free_len - 1 - i]);
         }
-        let need_victims = missing.len().saturating_sub(assigned.len());
-        let mut victims_logical: Vec<u32> = Vec::with_capacity(need_victims);
-        let mut victims_physical: Vec<u32> = Vec::with_capacity(need_victims);
+        let need_victims = missing_len - used_free;
+        scratch.victims_logical.clear();
+        scratch.victims_physical.clear();
         if need_victims > 0 {
             let req_lo = base as u32;
             let req_hi = (base + page_count) as u32;
             let mut cur = self.lru_tail;
-            while victims_logical.len() < need_victims && cur != NONE {
+            while scratch.victims_logical.len() < need_victims && cur != NONE {
                 let lid = cur;
                 cur = self.prev[lid as usize];
                 if lid < req_lo || lid >= req_hi {
@@ -1022,79 +1257,96 @@ impl KvPageManager {
                                 .to_string(),
                         ));
                     }
-                    victims_logical.push(lid);
-                    victims_physical.push(phys);
+                    scratch.victims_logical.push(lid);
+                    scratch.victims_physical.push(phys);
                 }
             }
-            if victims_logical.len() < need_victims {
+            if scratch.victims_logical.len() < need_victims {
                 return Err(EngineError::KvPaging(format!(
                     "KV page manager could not find {need_victims} victim pages (pool {})",
                     self.pool_pages
                 )));
             }
-            assigned.extend_from_slice(&victims_physical);
+            scratch
+                .assigned
+                .extend_from_slice(&scratch.victims_physical);
         }
-        debug_assert_eq!(assigned.len(), missing.len());
+        debug_assert_eq!(scratch.assigned.len(), missing_len);
+        debug_assert_eq!(scratch.victims_physical.len(), need_victims);
 
         // 3) Download + write back dirty victims before overwriting any slot.
-        let mut dirty_indices: Vec<usize> = Vec::new();
-        for (vi, &lid) in victims_logical.iter().enumerate() {
+        scratch.dirty_indices.clear();
+        for (vi, &lid) in scratch.victims_logical.iter().enumerate() {
             if self.dirty[lid as usize] {
-                dirty_indices.push(vi);
+                scratch.dirty_indices.push(vi);
             }
         }
-        let writebacks = dirty_indices.len() as u64;
-        if !dirty_indices.is_empty() {
-            let mut dirty_phys: Vec<u32> = Vec::with_capacity(dirty_indices.len());
-            let mut dirty_logical: Vec<u32> = Vec::with_capacity(dirty_indices.len());
-            for &vi in &dirty_indices {
-                dirty_logical.push(victims_logical[vi]);
-                dirty_phys.push(victims_physical[vi]);
+        let writebacks = scratch.dirty_indices.len() as u64;
+        if writebacks > 0 {
+            scratch.dirty_logical.clear();
+            scratch.dirty_phys.clear();
+            for &vi in &scratch.dirty_indices {
+                scratch.dirty_logical.push(scratch.victims_logical[vi]);
+                scratch.dirty_phys.push(scratch.victims_physical[vi]);
             }
-            let mut down_bufs: Vec<AlignedBuffer> = Vec::with_capacity(dirty_phys.len());
-            for _ in 0..dirty_phys.len() {
-                down_bufs.push(self.alloc_host_page()?);
-            }
-            io.download(&dirty_phys, &mut down_bufs)
+            let dcount = scratch.dirty_phys.len();
+            ensure_host_buffers(&mut scratch.down_bufs, dcount, blocks)?;
+            io.download(&scratch.dirty_phys, &mut scratch.down_bufs[..dcount])
                 .map_err(|e| EngineError::KvPaging(format!("KV victim download failed: {e}")))?;
-            self.container.write_pages(&dirty_logical, &down_bufs)?;
+            self.container
+                .write_pages(&scratch.dirty_logical, &scratch.down_bufs[..dcount])?;
         }
 
-        // 4) Upload loaded missing pages (blank pages need no upload).
-        let mut uploads: Vec<(u32, &[u8])> = Vec::new();
-        for (mi, _) in missing.iter().enumerate() {
-            if let Some(ri) = read_for_missing[mi] {
-                uploads.push((assigned[mi], read_bufs[ri].as_slice()));
+        // 4) Upload loaded missing pages (fresh pages need no upload).
+        if read_count > 0 {
+            let mut uploads: Vec<(u32, &[u8])> = Vec::with_capacity(read_count);
+            for (mi, _) in scratch.missing.iter().enumerate() {
+                let ri = scratch.read_for_missing[mi];
+                if ri != NONE {
+                    uploads.push((
+                        scratch.assigned[mi],
+                        scratch.read_bufs[ri as usize].as_slice(),
+                    ));
+                }
             }
-        }
-        if !uploads.is_empty() {
             if let Err(e) = io.upload(&uploads) {
                 return Err(self.poison(format!("KV page upload failed: {e}")));
             }
         }
 
         // 5) Publish page-table entries for reassigned/new logical pages.
-        let mut entries: Vec<(u32, u32)> = Vec::with_capacity(missing.len());
-        for (mi, &lid) in missing.iter().enumerate() {
-            entries.push((lid, assigned[mi]));
+        scratch.entries.clear();
+        for (mi, &lid) in scratch.missing.iter().enumerate() {
+            scratch.entries.push((lid, scratch.assigned[mi]));
         }
-        if let Err(e) = io.write_table(&entries) {
+        if let Err(e) = io.write_table(&scratch.entries) {
             return Err(self.poison(format!("KV page-table update failed: {e}")));
         }
 
         // 6) Commit directory/LRU/stats state after all fallible steps succeeded.
         let page_bytes = u64::from(self.layout.page_bytes);
-        for (vi, &lid) in victims_logical.iter().enumerate() {
-            let phys = victims_physical[vi];
+        for (vi, &lid) in scratch.victims_logical.iter().enumerate() {
+            let phys = scratch.victims_physical[vi];
+            let was_dirty = self.dirty[lid as usize];
             self.lru_remove(lid);
+            self.note_evicted(lid);
             self.page_slot[lid as usize] = NONE;
             self.slot_page[phys as usize] = NONE;
             self.dirty[lid as usize] = false;
-            self.disk_valid[lid as usize] = true;
+            // Only a completed write-back makes the disk copy valid. Clean
+            // victims keep their previous disk_valid state (false for
+            // never-written pages, true for previously persisted ones).
+            if was_dirty {
+                self.disk_valid[lid as usize] = true;
+            }
         }
-        for (mi, &lid) in missing.iter().enumerate() {
-            let phys = assigned[mi];
-            let loaded = read_for_missing[mi].is_some();
+        if used_free > 0 {
+            let new_len = self.free_slots.len() - used_free;
+            self.free_slots.truncate(new_len);
+        }
+        for (mi, &lid) in scratch.missing.iter().enumerate() {
+            let phys = scratch.assigned[mi];
+            let loaded = scratch.read_for_missing[mi] != NONE;
             self.page_slot[lid as usize] = phys;
             self.slot_page[phys as usize] = lid;
             self.dirty[lid as usize] = false;
@@ -1102,15 +1354,16 @@ impl KvPageManager {
                 self.disk_valid[lid as usize] = false;
             }
             self.lru_push_mru(lid);
+            self.note_admitted(lid);
             self.stats.page_loads += 1;
             if loaded {
                 self.stats.bytes_read += page_bytes;
             }
         }
-        self.stats.evictions += victims_logical.len() as u64;
+        self.stats.evictions += scratch.victims_logical.len() as u64;
         self.stats.writebacks += writebacks;
         self.stats.bytes_written += writebacks * page_bytes;
-        self.stats.table_updates += entries.len() as u64;
+        self.stats.table_updates += scratch.entries.len() as u64;
         self.stats.page_hits += hits;
         for p in 0..page_count {
             self.lru_touch((base + p) as u32);
@@ -1152,6 +1405,8 @@ impl KvPageManager {
             }
             self.dirty[lid as usize] = true;
         }
+        #[cfg(test)]
+        self.check_invariants();
         Ok(())
     }
 
@@ -1161,7 +1416,13 @@ impl KvPageManager {
     }
 
     fn invalidate_slot_pages(&mut self, slot: u32) {
-        let start = (slot as usize * self.pages_per_slot as usize) as u32;
+        let slot_idx = slot as usize;
+        if slot_idx >= self.slots as usize {
+            return;
+        }
+        let layers = self.gpu_layers as usize;
+        self.resident_prefix[slot_idx * layers..(slot_idx + 1) * layers].fill(0);
+        let start = (slot_idx * self.pages_per_slot as usize) as u32;
         let end = start + self.pages_per_slot;
         for lid in start..end {
             let li = lid as usize;
@@ -1170,7 +1431,9 @@ impl KvPageManager {
                 self.lru_remove(lid);
                 self.page_slot[li] = NONE;
                 if (phys as usize) < self.slot_page.len() {
+                    debug_assert_eq!(self.slot_page[phys as usize], lid);
                     self.slot_page[phys as usize] = NONE;
+                    self.free_slots.push(phys);
                 }
             }
             self.dirty[li] = false;
@@ -1179,13 +1442,12 @@ impl KvPageManager {
         self.stats.pages_resident = self.lru_len;
     }
 
-    /// Export rows `0..rows` of `slot` in canonical `LOKI-KV1` GPU-layer layout.
-    pub fn snapshot_rows(
-        &mut self,
-        io: &mut dyn KvPageIo,
+    /// Validate a snapshot request without mutating state.
+    pub(crate) fn validate_snapshot_rows(
+        &self,
         slot: u32,
         rows: usize,
-    ) -> Result<Vec<u8>, EngineError> {
+    ) -> Result<SnapshotRowsPlan, EngineError> {
         self.check_not_poisoned()?;
         if slot >= self.slots {
             return Err(EngineError::KvPaging(format!(
@@ -1206,58 +1468,87 @@ impl KvPageManager {
         let total = layer_bytes
             .checked_mul(self.gpu_layers as usize)
             .ok_or_else(|| EngineError::InvalidSnapshot("KV snapshot size overflow".into()))?;
-        if total == 0 {
+        let p = self.layout.positions_per_page as usize;
+        let pages_used = if rows == 0 { 0 } else { (rows - 1) / p + 1 };
+        Ok(SnapshotRowsPlan {
+            layer_bytes,
+            pages_used,
+            total,
+        })
+    }
+
+    /// Ensure + download one layer of a snapshot. Callers can release the
+    /// paged lock between layers and scatter into the output payload outside
+    /// the lock.
+    pub(crate) fn snapshot_layer_buffers(
+        &mut self,
+        io: &mut dyn KvPageIo,
+        slot: u32,
+        rows: usize,
+        layer: u32,
+    ) -> Result<Vec<AlignedBuffer>, EngineError> {
+        let plan = self.validate_snapshot_rows(slot, rows)?;
+        if rows == 0 || plan.pages_used == 0 {
             return Ok(Vec::new());
         }
-        let p = self.layout.positions_per_page as usize;
-        let pages_used = (rows - 1) / p + 1;
-        let mut out = Vec::with_capacity(total);
-        for layer in 0..self.gpu_layers {
-            self.ensure_layer(io, slot, layer, rows - 1)?;
-            let base = self
-                .layout
-                .table_base(slot, layer, self.pages_per_layer, self.gpu_layers);
-            let mut phys_slots: Vec<u32> = Vec::with_capacity(pages_used);
-            for page in 0..pages_used {
-                let lid = base + page as u32;
-                let phys = self.page_slot[lid as usize];
-                if phys == NONE {
-                    return Err(EngineError::KvPaging(format!(
-                        "KV page {lid} missing after ensure_layer during snapshot"
-                    )));
-                }
-                phys_slots.push(phys);
+        self.check_slot_layer(slot, layer)?;
+        self.ensure_layer(io, slot, layer, rows - 1)?;
+        let base = self
+            .layout
+            .table_base(slot, layer, self.pages_per_layer, self.gpu_layers);
+        let pages_used = plan.pages_used;
+        let mut phys_slots: Vec<u32> = Vec::with_capacity(pages_used);
+        for page in 0..pages_used {
+            let lid = base + page as u32;
+            let phys = self.page_slot[lid as usize];
+            if phys == NONE {
+                return Err(EngineError::KvPaging(format!(
+                    "KV page {lid} missing after ensure_layer during snapshot"
+                )));
             }
-            let mut bufs: Vec<AlignedBuffer> = Vec::with_capacity(pages_used);
-            for _ in 0..pages_used {
-                bufs.push(self.alloc_host_page()?);
-            }
-            io.download(&phys_slots, &mut bufs)
-                .map_err(|e| EngineError::KvPaging(format!("KV snapshot download failed: {e}")))?;
-            let mut layer_payload = vec![0u8; layer_bytes];
-            for (page_idx, buf) in bufs.iter().enumerate() {
-                self.layout.scatter_page_to_canonical(
-                    page_idx as u32,
-                    buf.as_slice(),
-                    rows,
-                    &mut layer_payload,
-                );
-            }
-            out.extend_from_slice(&layer_payload);
+            phys_slots.push(phys);
         }
-        debug_assert_eq!(out.len(), total);
+        let mut bufs: Vec<AlignedBuffer> = Vec::with_capacity(pages_used);
+        for _ in 0..pages_used {
+            bufs.push(self.alloc_host_page()?);
+        }
+        io.download(&phys_slots, &mut bufs)
+            .map_err(|e| EngineError::KvPaging(format!("KV snapshot download failed: {e}")))?;
+        Ok(bufs)
+    }
+
+    /// Export rows `0..rows` of `slot` in canonical `LOKI-KV1` GPU-layer layout.
+    #[cfg(test)]
+    pub fn snapshot_rows(
+        &mut self,
+        io: &mut dyn KvPageIo,
+        slot: u32,
+        rows: usize,
+    ) -> Result<Vec<u8>, EngineError> {
+        let plan = self.validate_snapshot_rows(slot, rows)?;
+        if plan.total == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = vec![0u8; plan.total];
+        for layer in 0..self.gpu_layers {
+            let bufs = self.snapshot_layer_buffers(io, slot, rows, layer)?;
+            let start = layer as usize * plan.layer_bytes;
+            let dst = &mut out[start..start + plan.layer_bytes];
+            for (page_idx, buf) in bufs.iter().enumerate() {
+                self.layout
+                    .scatter_page_to_canonical(page_idx as u32, buf.as_slice(), rows, dst);
+            }
+        }
         Ok(out)
     }
 
-    /// Restore canonical GPU-layer payload rows into `slot`, replacing any
-    /// resident pages of the slot. Restored pages are written to the container
-    /// and become resident lazily on the next `ensure_layer`.
-    pub fn restore_rows(
-        &mut self,
+    /// Validate a restore request without mutating state.
+    pub(crate) fn validate_restore_rows(
+        &self,
         slot: u32,
         rows: usize,
         payload: &[u8],
-    ) -> Result<(), EngineError> {
+    ) -> Result<RestoreRowsPlan, EngineError> {
         self.check_not_poisoned()?;
         if slot >= self.slots {
             return Err(EngineError::KvPaging(format!(
@@ -1284,46 +1575,184 @@ impl KvPageManager {
                 payload.len()
             )));
         }
-        if rows == 0 {
+        let p = self.layout.positions_per_page as usize;
+        let pages_used = if rows == 0 { 0 } else { (rows - 1) / p + 1 };
+        Ok(RestoreRowsPlan {
+            layer_bytes,
+            pages_used,
+        })
+    }
+
+    /// Invalidate `slot`'s resident pages before writing restored layers.
+    /// Callers must have run `validate_restore_rows` first; any failure from
+    /// this point on leaves the slot invalidated (caller resets runner pos and
+    /// clears cached tokens).
+    pub(crate) fn begin_restore(&mut self, slot: u32) -> Result<(), EngineError> {
+        self.check_not_poisoned()?;
+        if slot >= self.slots {
+            return Err(EngineError::KvPaging(format!(
+                "KV slot {slot} out of range (have {})",
+                self.slots
+            )));
+        }
+        self.invalidate_slot_pages(slot);
+        Ok(())
+    }
+
+    /// Write one restored layer's page images into the container. On a write
+    /// failure the slot is invalidated and the error is returned.
+    pub(crate) fn write_restore_layer(
+        &mut self,
+        slot: u32,
+        layer: u32,
+        rows: usize,
+        bufs: &[AlignedBuffer],
+    ) -> Result<(), EngineError> {
+        self.check_not_poisoned()?;
+        self.check_slot_layer(slot, layer)?;
+        if rows > self.capacity as usize {
             self.invalidate_slot_pages(slot);
-            return Ok(());
+            return Err(EngineError::InvalidSnapshot(format!(
+                "KV snapshot token count {rows} exceeds paged cache capacity {}",
+                self.capacity
+            )));
         }
         let p = self.layout.positions_per_page as usize;
-        let pages_used = (rows - 1) / p + 1;
-        let page_bytes = self.layout.page_bytes as usize;
-        let pages_total = self.gpu_layers as usize * pages_used;
-        let mut page_ids: Vec<u32> = Vec::with_capacity(pages_total);
-        let mut bufs: Vec<AlignedBuffer> = Vec::with_capacity(pages_total);
+        let pages_used = if rows == 0 { 0 } else { (rows - 1) / p + 1 };
+        if bufs.len() != pages_used {
+            self.invalidate_slot_pages(slot);
+            return Err(EngineError::InvalidSnapshot(format!(
+                "KV restore layer has {} page buffers, expected {pages_used}",
+                bufs.len()
+            )));
+        }
+        #[cfg(test)]
+        if self.test_fail_restore_write == Some(layer) {
+            self.invalidate_slot_pages(slot);
+            return Err(EngineError::KvPaging(
+                "injected KV restore write failure".to_string(),
+            ));
+        }
+        if pages_used > 0 {
+            let base = self
+                .layout
+                .table_base(slot, layer, self.pages_per_layer, self.gpu_layers);
+            let mut page_ids: Vec<u32> = Vec::with_capacity(pages_used);
+            for page in 0..pages_used {
+                page_ids.push(base + page as u32);
+            }
+            if let Err(e) = self.container.write_pages(&page_ids, bufs) {
+                self.invalidate_slot_pages(slot);
+                return Err(e);
+            }
+            self.stats.bytes_written += page_ids.len() as u64 * u64::from(self.layout.page_bytes);
+        }
+        Ok(())
+    }
+
+    /// Commit a completed restore: restored pages become disk-valid and
+    /// resident lazily on the next `ensure_layer`.
+    pub(crate) fn finish_restore(&mut self, slot: u32, rows: usize) -> Result<(), EngineError> {
+        if let Some(msg) = self.poisoned.clone() {
+            self.invalidate_slot_pages(slot);
+            return Err(EngineError::KvPaging(format!(
+                "KV paging transport failed earlier: {msg}"
+            )));
+        }
+        if slot >= self.slots {
+            return Err(EngineError::KvPaging(format!(
+                "KV slot {slot} out of range (have {})",
+                self.slots
+            )));
+        }
+        if rows > self.capacity as usize {
+            self.invalidate_slot_pages(slot);
+            return Err(EngineError::InvalidSnapshot(format!(
+                "KV snapshot token count {rows} exceeds paged cache capacity {}",
+                self.capacity
+            )));
+        }
+        let p = self.layout.positions_per_page as usize;
+        let pages_used = if rows == 0 { 0 } else { (rows - 1) / p + 1 };
         for layer in 0..self.gpu_layers {
             let base = self
                 .layout
                 .table_base(slot, layer, self.pages_per_layer, self.gpu_layers);
-            let lp = &payload[layer as usize * layer_bytes..(layer as usize + 1) * layer_bytes];
             for page in 0..pages_used {
-                let mut buf = self.alloc_host_page()?;
-                buf.fill(0);
-                self.layout.gather_page_from_canonical(
-                    page as u32,
-                    rows,
-                    lp,
-                    &mut buf.as_mut_slice()[..page_bytes],
-                );
-                page_ids.push(base + page as u32);
-                bufs.push(buf);
+                self.disk_valid[(base + page as u32) as usize] = true;
             }
         }
-        if let Err(e) = self.container.write_pages(&page_ids, &bufs) {
-            // Avoid stale directory/disk validity after a partial write.
-            self.invalidate_slot_pages(slot);
-            return Err(e);
-        }
-        self.invalidate_slot_pages(slot);
-        for &lid in &page_ids {
-            self.disk_valid[lid as usize] = true;
-        }
-        self.stats.bytes_written += page_ids.len() as u64 * u64::from(self.layout.page_bytes);
+        self.stats.pages_resident = self.lru_len;
+        #[cfg(test)]
+        self.check_invariants();
         Ok(())
     }
+
+    /// Invalidate a slot after a failed restore, leaving no resident pages and
+    /// no disk-valid flags for it.
+    pub(crate) fn abort_restore(&mut self, slot: u32) {
+        self.invalidate_slot_pages(slot);
+    }
+
+    /// Restore canonical GPU-layer payload rows into `slot`, replacing any
+    /// resident pages of the slot. Validation errors leave the slot untouched;
+    /// a container write failure invalidates the slot's pages and disk-valid
+    /// flags (callers must reset the runner position and clear cached tokens).
+    #[cfg(test)]
+    pub fn restore_rows(
+        &mut self,
+        slot: u32,
+        rows: usize,
+        payload: &[u8],
+    ) -> Result<(), EngineError> {
+        let plan = self.validate_restore_rows(slot, rows, payload)?;
+        self.begin_restore(slot)?;
+        let run = (|| -> Result<(), EngineError> {
+            if rows > 0 {
+                let page_bytes = self.layout.page_bytes as usize;
+                for layer in 0..self.gpu_layers {
+                    let lp = &payload[layer as usize * plan.layer_bytes
+                        ..(layer as usize + 1) * plan.layer_bytes];
+                    let mut bufs: Vec<AlignedBuffer> = Vec::with_capacity(plan.pages_used);
+                    for page in 0..plan.pages_used {
+                        let mut buf = self.alloc_host_page()?;
+                        buf.fill(0);
+                        self.layout.gather_page_from_canonical(
+                            page as u32,
+                            rows,
+                            lp,
+                            &mut buf.as_mut_slice()[..page_bytes],
+                        );
+                        bufs.push(buf);
+                    }
+                    self.write_restore_layer(slot, layer, rows, &bufs)?;
+                }
+            }
+            self.finish_restore(slot, rows)?;
+            Ok(())
+        })();
+        if run.is_err() {
+            self.abort_restore(slot);
+        }
+        #[cfg(test)]
+        if run.is_ok() {
+            self.check_invariants();
+        }
+        run
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SnapshotRowsPlan {
+    pub layer_bytes: usize,
+    pub pages_used: usize,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RestoreRowsPlan {
+    pub layer_bytes: usize,
+    pub pages_used: usize,
 }
 
 #[cfg(test)]
@@ -1570,6 +1999,7 @@ mod tests {
         downloads: u64,
         table_writes: u64,
         fail_upload: bool,
+        fail_upload_partial: bool,
         fail_download: bool,
         fail_table: bool,
     }
@@ -1585,6 +2015,7 @@ mod tests {
                 downloads: 0,
                 table_writes: 0,
                 fail_upload: false,
+                fail_upload_partial: false,
                 fail_download: false,
                 fail_table: false,
             }
@@ -1596,7 +2027,10 @@ mod tests {
             if self.fail_upload {
                 return Err("injected upload failure".to_string());
             }
-            for &(slot, data) in uploads {
+            for (i, &(slot, data)) in uploads.iter().enumerate() {
+                if self.fail_upload_partial && i == 1 {
+                    return Err("injected partial upload failure".to_string());
+                }
                 if slot >= self.pool_pages || data.len() != self.page_bytes {
                     return Err("bad upload".to_string());
                 }
@@ -1702,7 +2136,7 @@ mod tests {
         assert!(mgr.resident_mode_fits(1, 15) == true);
         assert_eq!(mgr.stats().pages_resident, 0);
 
-        // Layer 0, positions 0..15: allocate 1 blank page, no disk read.
+        // Layer 0, positions 0..15: allocate 1 fresh never-written page (not zeroed), no disk read.
         mgr.ensure_layer(&mut io, 0, 0, 0).unwrap();
         assert_eq!(mgr.stats().page_loads, 1);
         assert_eq!(mgr.stats().bytes_read, 0);
@@ -1715,7 +2149,7 @@ mod tests {
         fill_pattern_page(&mut io.pool[phys0 as usize], 5, layout.page_bytes as usize);
         mgr.mark_dirty_range(&mut io, 0, 0, 0, 0).unwrap();
 
-        // Ensure layer 1, 2 pages (positions 0..31) -> 2 new blank pages.
+        // Ensure layer 1, 2 pages (positions 0..31) -> 2 fresh never-written pages.
         mgr.ensure_layer(&mut io, 0, 1, 31).unwrap();
         assert_eq!(mgr.stats().pages_resident, 3);
         // Hit on layer 0 page 0 again -> page_hits.
@@ -1751,6 +2185,8 @@ mod tests {
         // Disk page 0 must equal the old dirty pool content.
         let disk0 = read_disk_page(&backend, &layout, lid0);
         assert_eq!(disk0, expect_lid0_data);
+        // Dirty eviction performed write-back and marked the disk copy valid.
+        assert!(mgr.disk_valid[lid0 as usize]);
         // Evicted page no longer resident in directory or fake table target.
         assert_eq!(mgr.page_slot[lid0 as usize], NONE);
 
@@ -1843,26 +2279,44 @@ mod tests {
         let layout = tiny_layout(KvCacheType::F16, 64);
         // 2 layers * 4 pages = 8 logical, pool 5 => first 4 pages accessed then new ones evict.
         let (mut mgr, mut io, _) = manager_with_fake(layout, 2, 1, 64, 4);
-        // Layer 0 all pages are fresh/blank (clean). Layer 1 needs pages -> evicts clean.
+        // Layer 0 all pages are fresh/never-written (clean). Layer 1 needs pages -> evicts clean.
         mgr.ensure_layer(&mut io, 0, 0, 63).unwrap();
         assert_eq!(mgr.stats().writebacks, 0);
         mgr.ensure_layer(&mut io, 0, 1, 63).unwrap();
         assert_eq!(
             mgr.stats().writebacks,
             0,
-            "blank/clean pages must not be written back"
+            "never-written/clean pages must not be written back"
         );
         assert_eq!(mgr.stats().evictions, 4);
         assert_eq!(mgr.stats().pages_resident, 4);
-        // Layer 1 pages should all be resident; layer 0 all evicted.
+        // Clean never-written victims must keep disk_valid=false (no write-back).
         let base0 = layout.table_base(0, 0, 4, 2);
         for p in 0..4u32 {
-            assert_eq!(mgr.page_slot[(base0 + p) as usize], NONE);
+            let lid = (base0 + p) as usize;
+            assert_eq!(mgr.page_slot[lid], NONE);
+            assert!(
+                !mgr.disk_valid[lid],
+                "clean victim must not become disk_valid"
+            );
         }
         let base1 = layout.table_base(0, 1, 4, 2);
         for p in 0..4u32 {
             assert!(mgr.page_slot[(base1 + p) as usize] != NONE);
         }
+        // Re-allocating a clean-evicted never-written page must skip disk I/O
+        // and count a fresh page load, not a disk-backed read.
+        let loads_before = mgr.stats().page_loads;
+        let reads_before = mgr.stats().bytes_read;
+        let uploads_before = io.uploads;
+        let downloads_before = io.downloads;
+        mgr.ensure_layer(&mut io, 0, 0, 0).unwrap();
+        assert_eq!(mgr.stats().page_loads, loads_before + 1);
+        assert_eq!(mgr.stats().bytes_read, reads_before);
+        assert_eq!(io.uploads, uploads_before);
+        assert_eq!(io.downloads, downloads_before);
+        assert!(!mgr.disk_valid[base0 as usize]);
+        assert!(mgr.page_slot[base0 as usize] != NONE);
     }
 
     #[test]
@@ -1956,11 +2410,21 @@ mod tests {
         let snapshot_stats = mgr.stats();
         let err = mgr.ensure_layer(&mut io, 0, 0, 0).unwrap_err();
         assert!(format!("{err}").contains("upload"));
-        assert_eq!(mgr.stats(), snapshot_stats);
+        let after = mgr.stats();
+        assert!(after.poisoned, "poison must be visible in stats");
+        assert!(after.last_error.as_deref().unwrap_or("").contains("upload"));
+        let mut counters = after.clone();
+        counters.poisoned = false;
+        counters.last_error = None;
+        assert_eq!(counters, snapshot_stats);
         assert!(mgr.poisoned().is_some());
         io.fail_upload = false;
-        // Poisoned manager refuses further work.
-        assert!(mgr.ensure_layer(&mut io, 0, 0, 0).is_err());
+        // Poisoned manager refuses further work with a clear error.
+        let err = mgr.ensure_layer(&mut io, 0, 0, 0).unwrap_err();
+        assert!(format!("{err}").contains("failed earlier"));
+        // Preserve the original poison reason when external poison is attempted.
+        mgr.poison_external("later external poison");
+        assert!(mgr.poisoned().unwrap().contains("upload"));
     }
 
     /// Backend wrapper with toggleable read/write failures.
@@ -2066,6 +2530,524 @@ mod tests {
         mgr.ensure_layer(&mut io, 0, 0, 15).unwrap();
         let snap2 = mgr.snapshot_rows(&mut io, 0, 16).unwrap();
         assert_eq!(snap2, snap);
+    }
+
+    #[test]
+    fn manager_table_failure_and_partial_upload_poison() {
+        let layout = tiny_layout(KvCacheType::F16, 64);
+
+        // Table write failure after dirty victim writeback: directory/table
+        // remain unchanged, manager becomes poisoned and blocks further work.
+        let (mut mgr, mut io, _) = manager_with_fake(layout, 3, 1, 64, 4);
+        mgr.ensure_layer(&mut io, 0, 0, 0).unwrap();
+        let lid0 = layout.table_base(0, 0, 4, 3);
+        let phys0 = mgr.page_slot[lid0 as usize];
+        fill_pattern_page(&mut io.pool[phys0 as usize], 11, layout.page_bytes as usize);
+        mgr.mark_dirty_range(&mut io, 0, 0, 0, 0).unwrap();
+        let before = mgr.stats();
+        let table_before = io.table.clone();
+        io.fail_table = true;
+        let err = mgr.ensure_layer(&mut io, 0, 1, 63).unwrap_err();
+        assert!(format!("{err}").contains("page-table update"));
+        let after = mgr.stats();
+        assert!(after.poisoned);
+        assert!(after
+            .last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("page-table"));
+        let mut counters = after.clone();
+        counters.poisoned = false;
+        counters.last_error = None;
+        assert_eq!(counters, before);
+        assert_eq!(io.table, table_before);
+        assert_eq!(mgr.page_slot[lid0 as usize], phys0);
+        assert!(mgr.dirty[lid0 as usize]);
+        io.fail_table = false;
+        let err = mgr.ensure_layer(&mut io, 0, 1, 63).unwrap_err();
+        assert!(format!("{err}").contains("failed earlier"));
+
+        // Partial upload failure (first page copied, second fails) also poisons
+        // and never commits directory/table state.
+        let (mut mgr, mut io, _) = manager_with_fake(layout, 2, 1, 64, 4);
+        let base0 = layout.table_base(0, 0, 4, 2);
+        let base1 = layout.table_base(0, 1, 4, 2);
+        mgr.ensure_layer(&mut io, 0, 0, 63).unwrap();
+        for p in 0..4u32 {
+            let phys = mgr.page_slot[(base0 + p) as usize];
+            fill_pattern_page(
+                &mut io.pool[phys as usize],
+                30 + p as u8,
+                layout.page_bytes as usize,
+            );
+        }
+        mgr.mark_dirty_range(&mut io, 0, 0, 0, 63).unwrap();
+        mgr.ensure_layer(&mut io, 0, 1, 63).unwrap();
+        assert_eq!(mgr.stats().writebacks, 4);
+        for p in 0..4u32 {
+            assert!(mgr.disk_valid[(base0 + p) as usize]);
+        }
+        let before = mgr.stats();
+        let table_before = io.table.clone();
+        io.fail_upload_partial = true;
+        let err = mgr.ensure_layer(&mut io, 0, 0, 63).unwrap_err();
+        assert!(format!("{err}").contains("upload"));
+        let after = mgr.stats();
+        assert!(after.poisoned);
+        assert!(after.last_error.as_deref().unwrap_or("").contains("upload"));
+        let mut counters = after.clone();
+        counters.poisoned = false;
+        counters.last_error = None;
+        assert_eq!(counters, before);
+        assert_eq!(io.table, table_before);
+        for p in 0..4u32 {
+            assert_eq!(mgr.page_slot[(base0 + p) as usize], NONE);
+            assert!(mgr.page_slot[(base1 + p) as usize] != NONE);
+        }
+        io.fail_upload_partial = false;
+        let err = mgr.ensure_layer(&mut io, 0, 0, 63).unwrap_err();
+        assert!(format!("{err}").contains("failed earlier"));
+    }
+
+    #[test]
+    fn manager_restore_write_failure_invalidates_slot_midway() {
+        for kv_type in [KvCacheType::F16, KvCacheType::Int8] {
+            let layout = tiny_layout(kv_type, 64);
+            let rows = 37usize; // 3 pages per layer (partial tail)
+            let (mut src, mut io_src, _) = manager_with_fake(layout, 3, 1, 64, 8);
+            for layer in 0..3u32 {
+                src.ensure_layer(&mut io_src, 0, layer, rows - 1).unwrap();
+                let base = layout.table_base(0, layer, 4, 3);
+                let pages = rows.div_ceil(layout.positions_per_page as usize) as u32;
+                for p in 0..pages {
+                    let phys = src.page_slot[(base + p) as usize];
+                    fill_pattern_page(
+                        &mut io_src.pool[phys as usize],
+                        (layer * 13 + p * 5 + 1) as u8,
+                        layout.page_bytes as usize,
+                    );
+                }
+                src.mark_dirty_range(&mut io_src, 0, layer, 0, rows - 1)
+                    .unwrap();
+            }
+            let snap = src.snapshot_rows(&mut io_src, 0, rows).unwrap();
+
+            // Fail while writing layer 1 (layer 0 was already written): the slot
+            // must be invalidated with no resident/disk-valid pages left.
+            let (mut dst, mut io_dst, _) = manager_with_fake(layout, 3, 1, 64, 4);
+            dst.ensure_layer(&mut io_dst, 0, 0, 15).unwrap();
+            dst.set_test_fail_restore_write(Some(1));
+            let err = dst.restore_rows(0, rows, &snap).unwrap_err();
+            assert!(format!("{err}").contains("injected KV restore write failure"));
+            assert_eq!(dst.stats().pages_resident, 0);
+            assert!(dst.page_slot.iter().all(|&s| s == NONE));
+            assert!(dst.slot_page.iter().all(|&s| s == NONE));
+            assert!(dst.disk_valid.iter().all(|&v| !v));
+            assert!(dst.dirty.iter().all(|&d| !d));
+            assert_eq!(dst.free_slots.len(), 4);
+            assert!(dst.stats().bytes_written > 0, "layer 0 write counted");
+            // Retry (fault cleared) succeeds and reproduces the snapshot.
+            dst.set_test_fail_restore_write(None);
+            dst.restore_rows(0, rows, &snap).unwrap();
+            assert_eq!(dst.snapshot_rows(&mut io_dst, 0, rows).unwrap(), snap);
+        }
+    }
+
+    #[test]
+    fn container_create_file_cleans_up_partial_files() {
+        let layout = tiny_layout(KvCacheType::F16, 64);
+        let dir = std::env::temp_dir().join(format!(
+            "loki_kvpage_cleanup_{}_{}",
+            std::process::id(),
+            CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let header = KvContainerHeader {
+            fingerprint: 0x1122334455667788,
+            slots: 1,
+            gpu_layers: 2,
+            capacity: 64,
+            pool_pages: 4,
+        };
+
+        // 1) Meta write fails because meta_path is a directory: data file and
+        // any partial meta file must be removed.
+        let (data_path, meta_path) = unique_container_paths(&dir, 0xF00D);
+        std::fs::create_dir(&meta_path).unwrap();
+        let err = match KvContainer::create_file(&data_path, &meta_path, layout, 4, &header) {
+            Ok(_) => panic!("expected meta write failure"),
+            Err(e) => e,
+        };
+        assert!(format!("{err}").contains("meta file"));
+        assert!(!data_path.exists(), "data file leaked after meta failure");
+        assert!(
+            meta_path.is_dir(),
+            "pre-existing meta directory must be preserved"
+        );
+        std::fs::remove_dir(&meta_path).unwrap();
+
+        // 2) from_backend failure after AlignedFile::create: mismatched layout
+        // makes from_backend reject; both data and meta paths must be absent.
+        let (data_path, meta_path) = unique_container_paths(&dir, 0xBEEF);
+        let mut bad_layout = layout;
+        bad_layout.blocks_per_page = layout.blocks_per_page + 1;
+        let err = match KvContainer::create_file(&data_path, &meta_path, bad_layout, 2, &header) {
+            Ok(_) => panic!("expected backend layout failure"),
+            Err(e) => e,
+        };
+        assert!(format!("{err}").contains("page layout"));
+        assert!(
+            !data_path.exists(),
+            "data file leaked after backend failure"
+        );
+        assert!(
+            !meta_path.exists(),
+            "meta file leaked after backend failure"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manager_invariants_randomized_parity() {
+        #[derive(Clone)]
+        struct RefMgr {
+            layout: KvPageLayout,
+            gpu_layers: u32,
+            pages_per_layer: u32,
+            pages_per_slot: u32,
+            page_slot: Vec<u32>,
+            slot_page: Vec<u32>,
+            free: Vec<u32>,
+            dirty: Vec<bool>,
+            disk_valid: Vec<bool>,
+            lru: Vec<u32>, // MRU first
+            page_loads: u64,
+            page_hits: u64,
+            evictions: u64,
+            writebacks: u64,
+            bytes_read: u64,
+            bytes_written: u64,
+            table_updates: u64,
+            content: Vec<Option<Vec<u8>>>,
+            disk: Vec<Option<Vec<u8>>>,
+        }
+        impl RefMgr {
+            fn new(
+                layout: KvPageLayout,
+                gpu_layers: u32,
+                slots: u32,
+                capacity: usize,
+                pool: u32,
+            ) -> Self {
+                let ppl = layout.pages_per_layer(capacity);
+                let pps = ppl * gpu_layers;
+                let lp = (pps * slots) as usize;
+                Self {
+                    layout,
+                    gpu_layers,
+                    pages_per_layer: ppl,
+                    pages_per_slot: pps,
+                    page_slot: vec![NONE; lp],
+                    slot_page: vec![NONE; pool as usize],
+                    free: (0..pool).rev().collect(),
+                    dirty: vec![false; lp],
+                    disk_valid: vec![false; lp],
+                    lru: Vec::new(),
+                    page_loads: 0,
+                    page_hits: 0,
+                    evictions: 0,
+                    writebacks: 0,
+                    bytes_read: 0,
+                    bytes_written: 0,
+                    table_updates: 0,
+                    content: vec![None; lp],
+                    disk: vec![None; lp],
+                }
+            }
+            fn touch(&mut self, lid: u32) {
+                if self.lru.first() == Some(&lid) {
+                    return;
+                }
+                if let Some(pos) = self.lru.iter().position(|&x| x == lid) {
+                    self.lru.remove(pos);
+                }
+                self.lru.insert(0, lid);
+            }
+            fn ensure(&mut self, slot: u32, layer: u32, last_pos: usize) {
+                let p = self.layout.positions_per_page as usize;
+                let pages_needed = ((last_pos / p + 1) as u32).min(self.pages_per_layer);
+                let base =
+                    self.layout
+                        .table_base(slot, layer, self.pages_per_layer, self.gpu_layers);
+                let page_count = pages_needed as usize;
+                let mut missing: Vec<u32> = Vec::new();
+                let mut hits = 0u64;
+                for pi in 0..page_count {
+                    let lid = base + pi as u32;
+                    if self.page_slot[lid as usize] == NONE {
+                        missing.push(lid);
+                    } else {
+                        hits += 1;
+                    }
+                }
+                if missing.is_empty() {
+                    for pi in 0..page_count {
+                        self.touch(base + pi as u32);
+                    }
+                    self.page_hits += hits;
+                    return;
+                }
+                let page_bytes = self.layout.page_bytes as usize;
+                let loaded: Vec<bool> = missing
+                    .iter()
+                    .map(|&lid| self.disk_valid[lid as usize])
+                    .collect();
+                let used_free = missing.len().min(self.free.len());
+                let free_len = self.free.len();
+                let mut assigned: Vec<u32> = (0..used_free)
+                    .map(|i| self.free[free_len - 1 - i])
+                    .collect();
+                let need_victims = missing.len() - used_free;
+                let mut victims_l: Vec<u32> = Vec::new();
+                let mut victims_p: Vec<u32> = Vec::new();
+                if need_victims > 0 {
+                    let req_lo = base;
+                    let req_hi = base + page_count as u32;
+                    let mut cur = self.lru_tail();
+                    while victims_l.len() < need_victims {
+                        let lid = cur.expect("not enough victims in reference");
+                        cur = self.lru_prev(lid);
+                        if lid < req_lo || lid >= req_hi {
+                            let phys = self.page_slot[lid as usize];
+                            assert_ne!(phys, NONE);
+                            victims_l.push(lid);
+                            victims_p.push(phys);
+                        }
+                    }
+                    assigned.extend_from_slice(&victims_p);
+                }
+                for &lid in &victims_l {
+                    let li = lid as usize;
+                    if self.dirty[li] {
+                        self.writebacks += 1;
+                        self.bytes_written += page_bytes as u64;
+                        let content = self.content[li]
+                            .clone()
+                            .expect("dirty page must have content");
+                        self.disk[li] = Some(content);
+                    }
+                }
+                for (mi, &lid) in missing.iter().enumerate() {
+                    let li = lid as usize;
+                    if loaded[mi] {
+                        self.bytes_read += page_bytes as u64;
+                        let disk = self.disk[li]
+                            .as_ref()
+                            .expect("disk-valid page must have disk content");
+                        if self.content[li].is_none() {
+                            self.content[li] = Some(disk.clone());
+                        }
+                    }
+                }
+                for (vi, &lid) in victims_l.iter().enumerate() {
+                    let li = lid as usize;
+                    let phys = victims_p[vi];
+                    let was_dirty = self.dirty[li];
+                    self.lru.retain(|&x| x != lid);
+                    self.page_slot[li] = NONE;
+                    self.slot_page[phys as usize] = NONE;
+                    self.dirty[li] = false;
+                    if was_dirty {
+                        self.disk_valid[li] = true;
+                    }
+                }
+                self.free.truncate(free_len - used_free);
+                for (mi, &lid) in missing.iter().enumerate() {
+                    let li = lid as usize;
+                    let phys = assigned[mi];
+                    self.page_slot[li] = phys;
+                    self.slot_page[phys as usize] = lid;
+                    self.dirty[li] = false;
+                    if !loaded[mi] {
+                        self.disk_valid[li] = false;
+                    }
+                    self.page_loads += 1;
+                }
+                self.evictions += victims_l.len() as u64;
+                self.table_updates += missing.len() as u64;
+                self.page_hits += hits;
+                // Commit pushes missing MRU (without touching existing hits),
+                // then touches all requested pages in ascending order.
+                for &lid in &missing {
+                    self.lru.insert(0, lid);
+                }
+                for pi in 0..page_count {
+                    self.touch(base + pi as u32);
+                }
+            }
+            fn lru_tail(&self) -> Option<u32> {
+                self.lru.last().copied()
+            }
+            fn lru_prev(&self, lid: u32) -> Option<u32> {
+                let pos = self.lru.iter().position(|&x| x == lid)?;
+                if pos == 0 {
+                    None
+                } else {
+                    Some(self.lru[pos - 1])
+                }
+            }
+            fn mark_dirty(&mut self, slot: u32, layer: u32, start: usize, end: usize) {
+                let p = self.layout.positions_per_page as usize;
+                let base =
+                    self.layout
+                        .table_base(slot, layer, self.pages_per_layer, self.gpu_layers);
+                for page in (start / p)..=(end / p) {
+                    let lid = (base + page as u32) as usize;
+                    assert_ne!(self.page_slot[lid], NONE);
+                    self.dirty[lid] = true;
+                }
+            }
+            fn invalidate_slot(&mut self, slot: u32) {
+                let start = slot as usize * self.pages_per_slot as usize;
+                let end = start + self.pages_per_slot as usize;
+                for lid in start..end {
+                    if self.page_slot[lid] != NONE {
+                        let phys = self.page_slot[lid];
+                        self.lru.retain(|&x| x != lid as u32);
+                        self.page_slot[lid] = NONE;
+                        self.slot_page[phys as usize] = NONE;
+                        self.free.push(phys);
+                    }
+                    self.dirty[lid] = false;
+                    self.disk_valid[lid] = false;
+                    self.content[lid] = None;
+                    self.disk[lid] = None;
+                }
+            }
+        }
+
+        let layout = tiny_layout(KvCacheType::F16, 64);
+        let (gpu_layers, slots, capacity, pool) = (3u32, 2u32, 64usize, 6u32);
+        let (mut mgr, mut io, _backend) =
+            manager_with_fake(layout, gpu_layers, slots, capacity, pool);
+        let mut rf = RefMgr::new(layout, gpu_layers, slots, capacity, pool);
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let page_bytes = layout.page_bytes as usize;
+        let pat = |lid: u32, step: usize, page_bytes: usize| -> Vec<u8> {
+            (0..page_bytes)
+                .map(|i| {
+                    (lid as u8)
+                        .wrapping_mul(31)
+                        .wrapping_add((i as u8).wrapping_mul(17))
+                        .wrapping_add((step as u8).wrapping_mul(7))
+                })
+                .collect()
+        };
+        for step in 0..250usize {
+            let r = lcg(&mut seed);
+            let slot = r % slots;
+            let layer = (r >> 8) % gpu_layers;
+            let last_pos = match (r >> 16) % 4 {
+                0 => 0,
+                1 => 15,
+                2 => 31,
+                _ => 63,
+            };
+            rf.ensure(slot, layer, last_pos);
+            mgr.ensure_layer(&mut io, slot, layer, last_pos).unwrap();
+            // Compare mapping/residency/stat counters after ensure.
+            assert_eq!(
+                mgr.page_slot, rf.page_slot,
+                "page_slot mismatch step {step}"
+            );
+            assert_eq!(
+                mgr.slot_page, rf.slot_page,
+                "slot_page mismatch step {step}"
+            );
+            assert_eq!(mgr.dirty, rf.dirty, "dirty mismatch step {step}");
+            assert_eq!(
+                mgr.disk_valid, rf.disk_valid,
+                "disk_valid mismatch step {step}"
+            );
+            assert_eq!(mgr.free_slots, rf.free, "free slots mismatch step {step}");
+            let mut lru = Vec::new();
+            let mut cur = mgr.lru_head;
+            while cur != NONE {
+                lru.push(cur);
+                cur = mgr.next[cur as usize];
+            }
+            assert_eq!(lru, rf.lru, "LRU mismatch step {step}");
+            let st = mgr.stats();
+            assert_eq!(st.page_loads, rf.page_loads, "loads step {step}");
+            assert_eq!(st.page_hits, rf.page_hits, "hits step {step}");
+            assert_eq!(st.evictions, rf.evictions, "evictions step {step}");
+            assert_eq!(st.writebacks, rf.writebacks, "writebacks step {step}");
+            assert_eq!(st.bytes_read, rf.bytes_read, "bytes_read step {step}");
+            assert_eq!(
+                st.bytes_written, rf.bytes_written,
+                "bytes_written step {step}"
+            );
+            assert_eq!(
+                st.table_updates, rf.table_updates,
+                "table_updates step {step}"
+            );
+            assert_eq!(
+                st.pages_resident,
+                rf.lru.len() as u32,
+                "resident step {step}"
+            );
+            // Verify pool contents of written resident pages.
+            for lid in 0..mgr.page_slot.len() {
+                if let Some(content) = &rf.content[lid] {
+                    let phys = mgr.page_slot[lid];
+                    if phys != NONE {
+                        assert_eq!(
+                            &io.pool[phys as usize], content,
+                            "pool content lid {lid} step {step}"
+                        );
+                    }
+                }
+            }
+            // Mark a random sub-range dirty and update its content.
+            let r = lcg(&mut seed);
+            let p = layout.positions_per_page as usize;
+            let pages_needed = (last_pos / p + 1).min(layout.pages_per_layer(capacity) as usize);
+            let p0 = (r as usize % pages_needed) as u32;
+            let p1 = p0 + (((r >> 8) as usize) % (pages_needed - p0 as usize)) as u32;
+            let start = p0 as usize * p;
+            let end = ((p1 as usize + 1) * p - 1).min(last_pos);
+            rf.mark_dirty(slot, layer, start, end);
+            mgr.mark_dirty_range(&mut io, slot, layer, start, end)
+                .unwrap();
+            assert_eq!(mgr.dirty, rf.dirty, "dirty after mark step {step}");
+            let base = layout.table_base(slot, layer, rf.pages_per_layer, gpu_layers);
+            for page in p0..=p1 {
+                let lid = base + page;
+                let phys = mgr.page_slot[lid as usize];
+                let data = pat(lid, step, page_bytes);
+                io.pool[phys as usize] = data.clone();
+                rf.content[lid as usize] = Some(data);
+            }
+            if step % 37 == 36 {
+                let rslot = (lcg(&mut seed) % slots) as u32;
+                rf.invalidate_slot(rslot);
+                mgr.invalidate_slot_pages(rslot);
+                #[cfg(test)]
+                mgr.check_invariants();
+                assert_eq!(mgr.page_slot, rf.page_slot);
+                assert_eq!(mgr.free_slots, rf.free);
+            }
+        }
+        mgr.check_invariants();
+        // Verify disk contents for all disk-valid pages match the reference.
+        for lid in 0..mgr.disk_valid.len() {
+            if mgr.disk_valid[lid] {
+                let expected = rf.disk[lid].as_ref().expect("disk-valid reference content");
+                let actual = read_disk_page(&_backend, &layout, lid as u32);
+                assert_eq!(&actual, expected, "disk content lid {lid}");
+            }
+        }
     }
 
     #[test]

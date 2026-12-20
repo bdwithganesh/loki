@@ -15,15 +15,178 @@ use loki_io::AlignedBuffer;
 use crate::config::{KvCacheType, ModelConfig};
 use crate::kv_page::{
     unique_container_paths, KvContainer, KvContainerHeader, KvPageIo, KvPageLayout, KvPageManager,
-    KvPagingRequest, KvPagingStats, DEFAULT_PAGE_KIB, MAX_PAGE_KIB, MIN_PAGE_KIB,
+    KvPagingRequest, KvPagingStats, RestoreRowsPlan, SnapshotRowsPlan, DEFAULT_PAGE_KIB,
+    MAX_PAGE_KIB, MIN_PAGE_KIB,
 };
 use crate::page_cache::StagingRing;
 use crate::EngineError;
 
 use super::make_pipeline;
 
-const STAGING_SLOTS: usize = 16;
-const READBACK_MAX_PAGES: u32 = 16;
+/// Byte budget per auxiliary buffer class (staging ring / readback) so large
+/// pages do not allocate up to 16 x 16 MiB staging + 16 x 16 MiB readback.
+pub(crate) const AUX_BYTE_BUDGET: u64 = 1024 * 1024;
+pub(crate) const STAGING_MAX_SLOTS: usize = 16;
+pub(crate) const READBACK_MAX_PAGES: u32 = 16;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PagedLimits {
+    pub max_buffer_size: u64,
+    pub max_binding_size: u64,
+}
+
+impl PagedLimits {
+    pub fn from_device(device: &wgpu::Device) -> Self {
+        let limits = device.limits();
+        Self {
+            max_buffer_size: limits.max_buffer_size,
+            max_binding_size: limits.max_storage_buffer_binding_size as u64,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PagedKvPlan {
+    pub layout: KvPageLayout,
+    pub pages_per_layer: u32,
+    pub logical_pages: u32,
+    pub pool_pages: u32,
+    pub pool_bytes: u64,
+    pub table_bytes: u64,
+    pub staging_slots: usize,
+    pub readback_pages: u32,
+    pub readback_bytes: u64,
+}
+
+impl PagedKvPlan {
+    /// Total auxiliary GPU buffer bytes (staging ring + readback) in addition
+    /// to the page pool and page table.
+    #[cfg(test)]
+    pub fn aux_bytes(&self) -> u64 {
+        self.staging_slots as u64 * u64::from(self.layout.page_bytes) + self.readback_bytes
+    }
+}
+
+/// Pure paged-KV pool/table/aux planning and validation (unit-testable).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_paged_kv(
+    cfg: &ModelConfig,
+    kv_type: KvCacheType,
+    capacity: usize,
+    gpu_layers: u32,
+    slots: u32,
+    req: &KvPagingRequest,
+    limits: PagedLimits,
+) -> Result<PagedKvPlan, String> {
+    if gpu_layers == 0 || slots == 0 {
+        return Err("KV paging requires at least one GPU layer and one slot".to_string());
+    }
+    let _ = u32::try_from(capacity)
+        .map_err(|_| "KV paging: context capacity exceeds u32".to_string())?;
+    let page_kib = req.page_kib.unwrap_or(DEFAULT_PAGE_KIB);
+    if !(MIN_PAGE_KIB..=MAX_PAGE_KIB).contains(&page_kib) {
+        return Err(format!(
+            "KV paging: --kv-page-kib must be between {MIN_PAGE_KIB} and {MAX_PAGE_KIB} KiB, got {page_kib}"
+        ));
+    }
+    let target_bytes = page_kib as usize * 1024;
+    let layout = KvPageLayout::for_model(cfg, kv_type, capacity, target_bytes)
+        .map_err(|e| format!("KV paging: {e}"))?;
+    let pages_per_layer = layout.pages_per_layer(capacity);
+    let pages_per_slot = pages_per_layer
+        .checked_mul(gpu_layers)
+        .ok_or_else(|| "KV paging: pages per slot overflow".to_string())?;
+    let logical_pages = pages_per_slot
+        .checked_mul(slots)
+        .ok_or_else(|| "KV paging: logical page count overflow".to_string())?;
+    let page_bytes = u64::from(layout.page_bytes);
+    let requested_pool_pages = if let Some(pool_pages) = req.pool_pages {
+        if pool_pages == 0 || pool_pages < pages_per_layer {
+            return Err(format!(
+                "KV paging: pool page count {pool_pages} is below pages_per_layer={pages_per_layer}"
+            ));
+        }
+        pool_pages
+    } else if let Some(pool_mib) = req.pool_mib {
+        if pool_mib == 0 {
+            return Err("KV paging: --kv-pool-mib must be positive".to_string());
+        }
+        let budget_bytes = pool_mib
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| "KV paging: pool size overflow".to_string())?;
+        let pages = budget_bytes / page_bytes;
+        let pages_u32 = u32::try_from(pages).unwrap_or(u32::MAX);
+        if pages_u32 < pages_per_layer {
+            return Err(format!(
+                "KV paging: a {pool_mib} MiB pool holds {pages_u32} pages of {} KiB, but at least pages_per_layer={pages_per_layer} pages are required; raise --kv-pool-mib",
+                layout.page_bytes / 1024
+            ));
+        }
+        pages_u32
+    } else {
+        logical_pages
+    };
+    let effective_pool_pages = requested_pool_pages.min(logical_pages);
+    if effective_pool_pages < pages_per_layer {
+        return Err(format!(
+            "KV paging: pool has {effective_pool_pages} pages but pages_per_layer={pages_per_layer} are required"
+        ));
+    }
+    let pool_bytes = u64::from(effective_pool_pages) * page_bytes;
+    if pool_bytes > limits.max_buffer_size || pool_bytes > limits.max_binding_size {
+        return Err(format!(
+            "KV paging: pool of {effective_pool_pages} pages needs {} MiB, above the GPU buffer limit; lower --kv-pool-mib",
+            pool_bytes / (1024 * 1024)
+        ));
+    }
+    let pool_words = u64::from(effective_pool_pages) * u64::from(layout.page_words);
+    if pool_words > u64::from(u32::MAX) {
+        return Err(
+            "KV paging: pool exceeds 32-bit word addressing; lower --kv-pool-mib".to_string(),
+        );
+    }
+    let table_bytes = u64::from(logical_pages) * 4;
+    if table_bytes == 0
+        || table_bytes > limits.max_buffer_size
+        || table_bytes > limits.max_binding_size
+    {
+        return Err(format!(
+            "KV paging: page table needs {} bytes, above GPU buffer limits",
+            table_bytes
+        ));
+    }
+    if page_bytes > limits.max_buffer_size {
+        return Err(format!(
+            "KV paging: page size {} KiB exceeds the GPU buffer limit",
+            layout.page_bytes / 1024
+        ));
+    }
+    let aux_cap = (AUX_BYTE_BUDGET / page_bytes).max(1);
+    let staging_slots = aux_cap.min(STAGING_MAX_SLOTS as u64).max(1) as usize;
+    let readback_pages = aux_cap
+        .min(u64::from(READBACK_MAX_PAGES))
+        .min(u64::from(effective_pool_pages))
+        .min((limits.max_buffer_size / page_bytes).max(1))
+        .max(1) as u32;
+    let readback_bytes = u64::from(readback_pages) * page_bytes;
+    if readback_bytes > limits.max_buffer_size {
+        return Err(format!(
+            "KV paging: readback buffer needs {} KiB, above the GPU buffer limit",
+            readback_bytes / 1024
+        ));
+    }
+    Ok(PagedKvPlan {
+        layout,
+        pages_per_layer,
+        logical_pages,
+        pool_pages: effective_pool_pages,
+        pool_bytes,
+        table_bytes,
+        staging_slots,
+        readback_pages,
+        readback_bytes,
+    })
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -117,12 +280,37 @@ pub(crate) struct PagedKv {
     pub table: wgpu::Buffer,
     pub pipelines: PagedPipelines,
     io: Mutex<PagedIo>,
+    /// Last committed statistics snapshot maintained separately so `/props`
+    /// never blocks on the paged I/O mutex.
+    stats_cache: Mutex<KvPagingStats>,
     pub gpu_layers: u32,
     pub pages_per_layer: u32,
     pub pool_pages: u32,
+    pub staging_slots: usize,
+    pub readback_pages: u32,
     pub dir: PathBuf,
     pub data_path: PathBuf,
     pub meta_path: PathBuf,
+}
+
+/// Failure from a paged restore. `slot_invalidated` is false only when
+/// validation rejected the request before any state was touched; once restore
+/// begins, any failure invalidates the slot's pages and requires the caller to
+/// reset runner position and clear cached tokens.
+#[derive(Debug)]
+pub(crate) struct PagedRestoreError {
+    pub error: EngineError,
+    pub slot_invalidated: bool,
+}
+
+struct ReadbackUnmap<'a> {
+    buffer: &'a wgpu::Buffer,
+}
+
+impl Drop for ReadbackUnmap<'_> {
+    fn drop(&mut self) {
+        self.buffer.unmap();
+    }
 }
 
 /// GPU transport implementing the host manager's I/O seam.
@@ -251,15 +439,18 @@ impl KvPageIo for GpuPageIo<'_> {
                 .recv()
                 .map_err(|_| "KV page readback map callback dropped".to_string())?;
             res.map_err(|e| format!("KV page readback map failed: {e}"))?;
-            {
-                let data = self.readback.slice(..bytes as u64).get_mapped_range();
-                for (i, dst_buf) in dst[base_idx..base_idx + chunk.len()].iter_mut().enumerate() {
-                    let off = i * self.page_bytes;
-                    dst_buf.as_mut_slice()[..self.page_bytes]
-                        .copy_from_slice(&data[off..off + self.page_bytes]);
-                }
+            // RAII unmap: a panic while copying mapped bytes must not leave the
+            // readback buffer mapped (future maps would panic wgpu validation).
+            let _unmap = ReadbackUnmap {
+                buffer: self.readback,
+            };
+            let data = self.readback.slice(..bytes as u64).get_mapped_range();
+            for (i, dst_buf) in dst[base_idx..base_idx + chunk.len()].iter_mut().enumerate() {
+                let off = i * self.page_bytes;
+                dst_buf.as_mut_slice()[..self.page_bytes]
+                    .copy_from_slice(&data[off..off + self.page_bytes]);
             }
-            self.readback.unmap();
+            drop(data);
         }
         Ok(())
     }
@@ -317,83 +508,28 @@ impl PagedKv {
         if req.dir.as_os_str().is_empty() {
             return Err("KV paging requires a non-empty --kv-page-dir".to_string());
         }
-        if gpu_layers == 0 || slots == 0 {
-            return Err("KV paging requires at least one GPU layer and one slot".to_string());
-        }
+        let plan = plan_paged_kv(
+            cfg,
+            kv_type,
+            capacity,
+            gpu_layers,
+            slots,
+            req,
+            PagedLimits::from_device(device),
+        )?;
+        let PagedKvPlan {
+            layout,
+            pages_per_layer,
+            logical_pages,
+            pool_pages: effective_pool_pages,
+            pool_bytes,
+            table_bytes,
+            staging_slots,
+            readback_pages,
+            readback_bytes,
+        } = plan;
         let capacity_u32 = u32::try_from(capacity)
             .map_err(|_| "KV paging: context capacity exceeds u32".to_string())?;
-        let page_kib = req.page_kib.unwrap_or(DEFAULT_PAGE_KIB);
-        if !(MIN_PAGE_KIB..=MAX_PAGE_KIB).contains(&page_kib) {
-            return Err(format!(
-                "KV paging: --kv-page-kib must be between {MIN_PAGE_KIB} and {MAX_PAGE_KIB} KiB, got {page_kib}"
-            ));
-        }
-        let target_bytes = page_kib as usize * 1024;
-        let layout = KvPageLayout::for_model(cfg, kv_type, capacity, target_bytes)
-            .map_err(|e| format!("KV paging: {e}"))?;
-        let pages_per_layer = layout.pages_per_layer(capacity);
-        let pages_per_slot = pages_per_layer
-            .checked_mul(gpu_layers)
-            .ok_or_else(|| "KV paging: pages per slot overflow".to_string())?;
-        let logical_pages = pages_per_slot
-            .checked_mul(slots)
-            .ok_or_else(|| "KV paging: logical page count overflow".to_string())?;
-        let page_bytes = u64::from(layout.page_bytes);
-        let requested_pool_pages = if let Some(pool_pages) = req.pool_pages {
-            if pool_pages == 0 || pool_pages < pages_per_layer {
-                return Err(format!(
-                    "KV paging: pool page count {pool_pages} is below pages_per_layer={pages_per_layer}"
-                ));
-            }
-            pool_pages
-        } else if let Some(pool_mib) = req.pool_mib {
-            if pool_mib == 0 {
-                return Err("KV paging: --kv-pool-mib must be positive".to_string());
-            }
-            let budget_bytes = pool_mib
-                .checked_mul(1024 * 1024)
-                .ok_or_else(|| "KV paging: pool size overflow".to_string())?;
-            let pages = budget_bytes / page_bytes;
-            let pages_u32 = u32::try_from(pages).unwrap_or(u32::MAX);
-            if pages_u32 < pages_per_layer {
-                return Err(format!(
-                    "KV paging: a {pool_mib} MiB pool holds {pages_u32} pages of {} KiB, but at least pages_per_layer={pages_per_layer} pages are required; raise --kv-pool-mib",
-                    layout.page_bytes / 1024
-                ));
-            }
-            pages_u32
-        } else {
-            logical_pages
-        };
-        let effective_pool_pages = requested_pool_pages.min(logical_pages);
-        if effective_pool_pages < pages_per_layer {
-            return Err(format!(
-                "KV paging: pool has {effective_pool_pages} pages but pages_per_layer={pages_per_layer} are required"
-            ));
-        }
-        let limits = device.limits();
-        let pool_bytes = u64::from(effective_pool_pages) * page_bytes;
-        let max_buffer = limits.max_buffer_size;
-        let max_binding = limits.max_storage_buffer_binding_size as u64;
-        if pool_bytes > max_buffer || pool_bytes > max_binding {
-            return Err(format!(
-                "KV paging: pool of {effective_pool_pages} pages needs {} MiB, above the GPU buffer limit; lower --kv-pool-mib",
-                pool_bytes / (1024 * 1024)
-            ));
-        }
-        let pool_words = u64::from(effective_pool_pages) * u64::from(layout.page_words);
-        if pool_words > u64::from(u32::MAX) {
-            return Err(
-                "KV paging: pool exceeds 32-bit word addressing; lower --kv-pool-mib".to_string(),
-            );
-        }
-        let table_bytes = u64::from(logical_pages) * 4;
-        if table_bytes == 0 || table_bytes > max_buffer || table_bytes > max_binding {
-            return Err(format!(
-                "KV paging: page table needs {} bytes, above GPU buffer limits",
-                table_bytes
-            ));
-        }
         let pages = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("loki-paged-kv-pages"),
             size: pool_bytes,
@@ -408,17 +544,8 @@ impl PagedKv {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let ring = StagingRing::new(device, layout.page_bytes as usize, STAGING_SLOTS)
+        let ring = StagingRing::new(device, layout.page_bytes as usize, staging_slots)
             .map_err(|e| format!("KV paging: staging ring creation failed: {e}"))?;
-        let readback_pages = READBACK_MAX_PAGES
-            .min(effective_pool_pages.max(1))
-            .min(
-                (max_buffer / page_bytes.max(1))
-                    .max(1)
-                    .min(u64::from(u32::MAX)) as u32,
-            )
-            .max(1);
-        let readback_bytes = u64::from(readback_pages) * page_bytes;
         let readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("loki-paged-kv-readback"),
             size: readback_bytes,
@@ -485,6 +612,7 @@ impl PagedKv {
             }
         };
 
+        let initial_stats = manager.stats();
         Ok(Self {
             layout,
             pages,
@@ -499,9 +627,12 @@ impl PagedKv {
                 logical_pages,
                 manager: Some(manager),
             }),
+            stats_cache: Mutex::new(initial_stats),
             gpu_layers,
             pages_per_layer,
             pool_pages: effective_pool_pages,
+            staging_slots,
+            readback_pages,
             dir: req.dir.clone(),
             data_path,
             meta_path,
@@ -513,19 +644,202 @@ impl PagedKv {
             .table_base(slot, layer, self.pages_per_layer, self.gpu_layers)
     }
 
+    /// Total auxiliary GPU bytes (staging ring + readback) in addition to the
+    /// page pool and page table.
+    pub fn aux_bytes(&self) -> u64 {
+        (self.staging_slots as u64 + u64::from(self.readback_pages))
+            * u64::from(self.layout.page_bytes)
+    }
+
+    fn publish_manager_stats(&self, stats: KvPagingStats) {
+        *self.stats_cache.lock().unwrap_or_else(|e| e.into_inner()) = stats;
+    }
+
+    /// Non-blocking statistics snapshot: uses `try_lock` on the paged I/O
+    /// mutex (never waits on long page I/O) and falls back to the cached
+    /// last-committed stats; surfaces poisoned state/error.
     pub fn stats(&self) -> KvPagingStats {
-        let guard = self.io.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .manager
-            .as_ref()
-            .map(|m| m.stats())
-            .unwrap_or_default()
+        match self.io.try_lock() {
+            Ok(guard) => {
+                let stats = guard
+                    .manager
+                    .as_ref()
+                    .map(|m| m.stats())
+                    .unwrap_or_default();
+                self.publish_manager_stats(stats.clone());
+                stats
+            }
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                let mut guard = e.into_inner();
+                if let Some(manager) = guard.manager.as_mut() {
+                    manager.poison_external("paged KV I/O mutex was poisoned by an earlier panic");
+                }
+                let stats = guard
+                    .manager
+                    .as_ref()
+                    .map(|m| m.stats())
+                    .unwrap_or_default();
+                self.publish_manager_stats(stats.clone());
+                stats
+            }
+            Err(std::sync::TryLockError::WouldBlock) => self
+                .stats_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        }
     }
 
     pub fn lock(&self) -> PagedLock<'_> {
+        let guard = match self.io.lock() {
+            Ok(guard) => guard,
+            Err(e) => {
+                let mut guard = e.into_inner();
+                if let Some(manager) = guard.manager.as_mut() {
+                    manager.poison_external("paged KV I/O mutex was poisoned by an earlier panic");
+                    let stats = manager.stats();
+                    self.publish_manager_stats(stats);
+                }
+                guard
+            }
+        };
         PagedLock {
             paged: self,
-            inner: self.io.lock().unwrap_or_else(|e| e.into_inner()),
+            inner: guard,
+        }
+    }
+
+    /// Export `rows` canonical KV payload rows, acquiring the paged lock per
+    /// layer so other slots can interleave between layers (slots are reserved
+    /// busy by the caller, so this slot's data stays stable).
+    pub fn snapshot_rows(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot: u32,
+        rows: usize,
+    ) -> Result<Vec<u8>, EngineError> {
+        let plan = {
+            let mut lock = self.lock();
+            lock.validate_snapshot_rows(slot, rows)?
+        };
+        if plan.total == 0 {
+            return Ok(Vec::new());
+        }
+        let mut out = vec![0u8; plan.total];
+        for layer in 0..self.gpu_layers {
+            let bufs = {
+                let mut lock = self.lock();
+                lock.snapshot_layer_buffers(device, queue, slot, rows, layer)?
+            };
+            let start = layer as usize * plan.layer_bytes;
+            let dst = &mut out[start..start + plan.layer_bytes];
+            for (page_idx, buf) in bufs.iter().enumerate() {
+                self.layout
+                    .scatter_page_to_canonical(page_idx as u32, buf.as_slice(), rows, dst);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Restore canonical payload rows into `slot`. Validation happens before
+    /// any mutation (errors return `slot_invalidated: false`); once restore
+    /// starts, the slot is invalidated and any later failure returns
+    /// `slot_invalidated: true` so the caller resets runner position and
+    /// clears cached tokens. The paged lock is released between layers.
+    pub fn restore_rows(
+        &self,
+        slot: u32,
+        rows: usize,
+        payload: &[u8],
+    ) -> Result<(), PagedRestoreError> {
+        let plan = {
+            let mut lock = self.lock();
+            match lock.validate_restore_rows(slot, rows, payload) {
+                Ok(plan) => plan,
+                Err(error) => {
+                    return Err(PagedRestoreError {
+                        error,
+                        slot_invalidated: false,
+                    })
+                }
+            }
+        };
+        if let Err(error) = {
+            let mut lock = self.lock();
+            lock.begin_restore(slot)
+        } {
+            let mut lock = self.lock();
+            lock.abort_restore(slot);
+            return Err(PagedRestoreError {
+                error,
+                slot_invalidated: true,
+            });
+        }
+        let result = (|| -> Result<(), EngineError> {
+            if rows > 0 {
+                let page_bytes = self.layout.page_bytes as usize;
+                for layer in 0..self.gpu_layers {
+                    let lp = &payload[layer as usize * plan.layer_bytes
+                        ..(layer as usize + 1) * plan.layer_bytes];
+                    let mut bufs: Vec<AlignedBuffer> = Vec::with_capacity(plan.pages_used);
+                    for page in 0..plan.pages_used {
+                        let mut buf =
+                            AlignedBuffer::try_new_blocks(self.layout.blocks_per_page as usize)
+                                .map_err(|e| {
+                                    EngineError::KvPaging(format!(
+                                        "KV restore host allocation failed: {e}"
+                                    ))
+                                })?;
+                        buf.fill(0);
+                        self.layout.gather_page_from_canonical(
+                            page as u32,
+                            rows,
+                            lp,
+                            &mut buf.as_mut_slice()[..page_bytes],
+                        );
+                        bufs.push(buf);
+                    }
+                    let mut lock = self.lock();
+                    lock.write_restore_layer(slot, layer as u32, rows, &bufs)?;
+                }
+            }
+            let mut lock = self.lock();
+            lock.finish_restore(slot, rows)
+        })();
+        if let Err(error) = result {
+            let mut lock = self.lock();
+            lock.abort_restore(slot);
+            return Err(PagedRestoreError {
+                error,
+                slot_invalidated: true,
+            });
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_poison_io_mutex(&self) {
+        let io = &self.io;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = io.lock().unwrap();
+            panic!("injected paged io panic");
+        }));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_panic_inside_lock(&self) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _lock = self.lock();
+            panic!("injected paged operation panic");
+        }));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_restore_write_failure(&self, after_layer: Option<u32>) {
+        let mut guard = self.io.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(manager) = guard.manager.as_mut() {
+            manager.set_test_fail_restore_write(after_layer);
         }
     }
 }
@@ -554,7 +868,27 @@ pub(crate) struct PagedLock<'a> {
     inner: MutexGuard<'a, PagedIo>,
 }
 
+impl Drop for PagedLock<'_> {
+    fn drop(&mut self) {
+        if let Some(manager) = self.inner.manager.as_mut() {
+            if std::thread::panicking() {
+                manager
+                    .poison_external("paged KV operation panicked while holding the page manager");
+            }
+            let stats = manager.stats();
+            self.paged.publish_manager_stats(stats);
+        }
+    }
+}
+
 impl PagedLock<'_> {
+    fn publish(&self) {
+        if let Some(manager) = self.inner.manager.as_ref() {
+            let stats = manager.stats();
+            self.paged.publish_manager_stats(stats);
+        }
+    }
+
     pub fn resident_mode_fits(&self, gpu_layers: u32, last_pos: usize) -> bool {
         self.inner
             .manager
@@ -605,9 +939,11 @@ impl PagedLock<'_> {
         layer: u32,
         last_pos: usize,
     ) -> Result<(), EngineError> {
-        self.with_io(device, queue, |manager, io| {
+        let result = self.with_io(device, queue, |manager, io| {
             manager.ensure_layer(io, slot, layer, last_pos)
-        })
+        });
+        self.publish();
+        result
     }
 
     pub fn mark_dirty_range(
@@ -619,39 +955,110 @@ impl PagedLock<'_> {
         start_pos: usize,
         end_pos: usize,
     ) -> Result<(), EngineError> {
-        self.with_io(device, queue, |manager, io| {
+        let result = self.with_io(device, queue, |manager, io| {
             manager.mark_dirty_range(io, slot, layer, start_pos, end_pos)
-        })
+        });
+        self.publish();
+        result
     }
 
-    pub fn snapshot_rows(
+    pub fn validate_snapshot_rows(
+        &mut self,
+        slot: u32,
+        rows: usize,
+    ) -> Result<SnapshotRowsPlan, EngineError> {
+        let result = match self.inner.manager.as_ref() {
+            Some(manager) => manager.validate_snapshot_rows(slot, rows),
+            None => Err(EngineError::KvPaging(
+                "KV page manager is no longer available".to_string(),
+            )),
+        };
+        self.publish();
+        result
+    }
+
+    pub fn snapshot_layer_buffers(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         slot: u32,
         rows: usize,
-    ) -> Result<Vec<u8>, EngineError> {
-        self.with_io(device, queue, |manager, io| {
-            manager.snapshot_rows(io, slot, rows)
-        })
+        layer: u32,
+    ) -> Result<Vec<AlignedBuffer>, EngineError> {
+        let result = self.with_io(device, queue, |manager, io| {
+            manager.snapshot_layer_buffers(io, slot, rows, layer)
+        });
+        self.publish();
+        result
     }
 
-    pub fn restore_rows(
+    pub fn validate_restore_rows(
         &mut self,
         slot: u32,
         rows: usize,
         payload: &[u8],
+    ) -> Result<RestoreRowsPlan, EngineError> {
+        let result = match self.inner.manager.as_ref() {
+            Some(manager) => manager.validate_restore_rows(slot, rows, payload),
+            None => Err(EngineError::KvPaging(
+                "KV page manager is no longer available".to_string(),
+            )),
+        };
+        self.publish();
+        result
+    }
+
+    pub fn begin_restore(&mut self, slot: u32) -> Result<(), EngineError> {
+        let result = match self.inner.manager.as_mut() {
+            Some(manager) => manager.begin_restore(slot),
+            None => Err(EngineError::KvPaging(
+                "KV page manager is no longer available".to_string(),
+            )),
+        };
+        self.publish();
+        result
+    }
+
+    pub fn write_restore_layer(
+        &mut self,
+        slot: u32,
+        layer: u32,
+        rows: usize,
+        bufs: &[AlignedBuffer],
     ) -> Result<(), EngineError> {
-        let manager = self.inner.manager.as_mut().ok_or_else(|| {
-            EngineError::KvPaging("KV page manager is no longer available".to_string())
-        })?;
-        manager.restore_rows(slot, rows, payload)
+        let result = match self.inner.manager.as_mut() {
+            Some(manager) => manager.write_restore_layer(slot, layer, rows, bufs),
+            None => Err(EngineError::KvPaging(
+                "KV page manager is no longer available".to_string(),
+            )),
+        };
+        self.publish();
+        result
+    }
+
+    pub fn finish_restore(&mut self, slot: u32, rows: usize) -> Result<(), EngineError> {
+        let result = match self.inner.manager.as_mut() {
+            Some(manager) => manager.finish_restore(slot, rows),
+            None => Err(EngineError::KvPaging(
+                "KV page manager is no longer available".to_string(),
+            )),
+        };
+        self.publish();
+        result
+    }
+
+    pub fn abort_restore(&mut self, slot: u32) {
+        if let Some(manager) = self.inner.manager.as_mut() {
+            manager.abort_restore(slot);
+        }
+        self.publish();
     }
 
     pub fn note_streamed_submit(&mut self) {
         if let Some(manager) = self.inner.manager.as_mut() {
             manager.note_streamed_submit();
         }
+        self.publish();
     }
 }
 
@@ -664,5 +1071,233 @@ mod tests {
         assert_eq!(std::mem::size_of::<PagedAttnParams>(), 64);
         assert_eq!(std::mem::size_of::<PagedStoreParams>(), 64);
         assert_eq!(std::mem::size_of::<PagedKvStoreParams>(), 64);
+    }
+
+    fn plan_cfg(n_head_kv: usize, key_len: usize, value_len: usize, n_layer: usize) -> ModelConfig {
+        use crate::config::RopeScaling;
+        ModelConfig {
+            arch: "llama".to_string(),
+            name: "tiny".to_string(),
+            n_vocab: 64,
+            n_embd: 64,
+            n_layer,
+            n_ff: 128,
+            n_head: 2,
+            n_head_kv,
+            key_len,
+            value_len,
+            rms_eps: 1e-5,
+            context_length: 8192,
+            rope_freq_base: 10000.0,
+            rope_dim: 32,
+            rope_scaling: RopeScaling::None,
+            n_expert: 0,
+            n_expert_used: 0,
+            n_ff_expert: 0,
+            logit_scale: None,
+            final_logit_softcap: None,
+            file_type: None,
+        }
+    }
+
+    fn plan_req(
+        pool_mib: Option<u64>,
+        page_kib: Option<u32>,
+        pool_pages: Option<u32>,
+    ) -> KvPagingRequest {
+        KvPagingRequest {
+            dir: PathBuf::from("unused"),
+            pool_mib,
+            page_kib,
+            pool_pages,
+        }
+    }
+
+    #[test]
+    fn plan_pool_math_clamping_and_limits() {
+        let cfg = plan_cfg(2, 64, 64, 24); // Qwen2.5-like geometry
+        let big = PagedLimits {
+            max_buffer_size: 4 * 1024 * 1024 * 1024,
+            max_binding_size: 4 * 1024 * 1024 * 1024,
+        };
+
+        // Qwen2.5 f16 ctx 512: P=128, page=64 KiB, pages/layer=4.
+        let plan = plan_paged_kv(
+            &cfg,
+            KvCacheType::F16,
+            512,
+            24,
+            6,
+            &plan_req(Some(1), None, None),
+            big,
+        )
+        .unwrap();
+        assert_eq!(plan.layout.page_bytes, 64 * 1024);
+        assert_eq!(plan.pages_per_layer, 4);
+        assert_eq!(plan.logical_pages, 6 * 24 * 4);
+        assert_eq!(plan.pool_pages, 16); // floor(1 MiB / 64 KiB)
+        assert_eq!(plan.pool_bytes, 1024 * 1024);
+        assert_eq!(plan.staging_slots, 16);
+        assert_eq!(plan.readback_pages, 16);
+        assert_eq!(plan.aux_bytes(), 2 * 1024 * 1024);
+
+        // Requested pool larger than logical clamps to logical_pages.
+        let plan = plan_paged_kv(
+            &cfg,
+            KvCacheType::F16,
+            512,
+            24,
+            1,
+            &plan_req(Some(16), None, None),
+            big,
+        )
+        .unwrap();
+        assert_eq!(plan.logical_pages, 96);
+        assert_eq!(plan.pool_pages, 96);
+        assert_eq!(plan.pool_bytes, 6 * 1024 * 1024);
+
+        // Multi-slot `--kv-pool-mib` equal to one layer's pages:
+        // ctx 8192 -> 64 pages/layer; 4 MiB = 64 pages of 64 KiB.
+        let plan = plan_paged_kv(
+            &cfg,
+            KvCacheType::F16,
+            8192,
+            24,
+            2,
+            &plan_req(Some(4), None, None),
+            big,
+        )
+        .unwrap();
+        assert_eq!(plan.pages_per_layer, 64);
+        assert_eq!(plan.logical_pages, 2 * 24 * 64);
+        assert_eq!(plan.pool_pages, 64);
+        assert_eq!(plan.pool_pages, plan.pages_per_layer);
+
+        // int8 floor division: 128 KiB target on Qwen2.5 yields 68 KiB pages
+        // (P=256), so a 1 MiB pool holds floor(1048576/69632) = 15 pages.
+        let plan = plan_paged_kv(
+            &cfg,
+            KvCacheType::Int8,
+            512,
+            24,
+            6,
+            &plan_req(Some(1), Some(128), None),
+            big,
+        )
+        .unwrap();
+        assert_eq!(plan.layout.page_bytes, 68 * 1024);
+        assert_eq!(plan.pages_per_layer, 2);
+        assert_eq!(plan.logical_pages, 6 * 24 * 2);
+        assert_eq!(plan.pool_pages, 15);
+        assert_eq!(plan.staging_slots, 15);
+        assert_eq!(plan.readback_pages, 15);
+
+        // Exact pool override must still be >= pages_per_layer.
+        let err = plan_paged_kv(
+            &cfg,
+            KvCacheType::F16,
+            512,
+            24,
+            6,
+            &plan_req(None, None, Some(3)),
+            big,
+        )
+        .unwrap_err();
+        assert!(err.contains("pages_per_layer=4"), "{err}");
+
+        // Qwen3-0.6B int8 ctx 512: P=16, 36 KiB pages, pages_per_layer=32;
+        // a 1 MiB pool holds only 28 pages and is rejected with guidance.
+        let qwen3 = plan_cfg(8, 128, 128, 28);
+        let err = plan_paged_kv(
+            &qwen3,
+            KvCacheType::Int8,
+            512,
+            28,
+            1,
+            &plan_req(Some(1), None, None),
+            big,
+        )
+        .unwrap_err();
+        assert!(err.contains("pages_per_layer=32"), "{err}");
+        assert!(err.contains("raise --kv-pool-mib"), "{err}");
+
+        // Pool binding limit rejection.
+        let small_binding = PagedLimits {
+            max_buffer_size: 4 * 1024 * 1024 * 1024,
+            max_binding_size: 8 * 1024 * 1024,
+        };
+        let err = plan_paged_kv(
+            &cfg,
+            KvCacheType::F16,
+            512,
+            24,
+            6,
+            &plan_req(Some(16), None, None),
+            small_binding,
+        )
+        .unwrap_err();
+        assert!(err.contains("above the GPU buffer limit"), "{err}");
+
+        // Page-table limit rejection (pool fits, table exceeds max buffer).
+        let table_limits = PagedLimits {
+            max_buffer_size: 4 * 1024 * 1024,
+            max_binding_size: 4 * 1024 * 1024,
+        };
+        let err = plan_paged_kv(
+            &cfg,
+            KvCacheType::F16,
+            8192,
+            24,
+            3000, // logical = 4,608,000 pages -> table 18,432,000 B
+            &plan_req(None, None, Some(64)),
+            table_limits,
+        )
+        .unwrap_err();
+        assert!(err.contains("page table needs"), "{err}");
+    }
+
+    #[test]
+    fn plan_large_page_staging_budget() {
+        let qwen3 = plan_cfg(8, 128, 128, 28);
+        let limits = PagedLimits {
+            max_buffer_size: 64 * 1024 * 1024,
+            max_binding_size: 64 * 1024 * 1024,
+        };
+        let plan = plan_paged_kv(
+            &qwen3,
+            KvCacheType::F16,
+            8192,
+            28,
+            1,
+            &plan_req(Some(32), Some(MAX_PAGE_KIB), None),
+            limits,
+        )
+        .unwrap();
+        assert_eq!(plan.layout.page_bytes, 16 * 1024 * 1024);
+        assert_eq!(plan.layout.positions_per_page, 4096);
+        assert_eq!(plan.pages_per_layer, 2);
+        assert_eq!(plan.logical_pages, 56);
+        assert_eq!(plan.pool_pages, 2);
+        assert_eq!(plan.staging_slots, 1);
+        assert_eq!(plan.readback_pages, 1);
+        assert_eq!(plan.readback_bytes, 16 * 1024 * 1024);
+        assert_eq!(plan.aux_bytes(), 32 * 1024 * 1024);
+
+        // A 16 MiB page cannot fit a smaller max buffer.
+        let tiny = PagedLimits {
+            max_buffer_size: 8 * 1024 * 1024,
+            max_binding_size: 8 * 1024 * 1024,
+        };
+        let err = plan_paged_kv(
+            &qwen3,
+            KvCacheType::F16,
+            8192,
+            28,
+            1,
+            &plan_req(Some(32), Some(MAX_PAGE_KIB), None),
+            tiny,
+        )
+        .unwrap_err();
+        assert!(err.contains("above the GPU buffer limit"), "{err}");
     }
 }
