@@ -12,7 +12,11 @@ pending inspection of actual model files.
 
 **Target machine (verified locally):** AMD Ryzen 9 7950X (16C/32T Zen 4, AVX2+FMA + AVX-512), **96 GiB DDR5-6000
 (2×48 GiB)**, NVIDIA RTX 4080 16 GB GDDR6X (716.8 GB/s peak, 64 MB L2, 48.74 TFLOPS FP32 shader, 194.9 TFLOPS FP16
-tensor / 97.5 FP16→FP32 — inaccessible from Loki's wgpu 0.20/WGSL), CT1000P3PSSD8 1 TB NVMe, Windows 11.
+tensor / 97.5 FP16→FP32 — inaccessible from Loki's wgpu 0.20/WGSL), CT1000P3PSSD8 1 TB Gen4 NVMe (`E:`)
+plus **Kingston FURY Renegade G5 2 TB** (`KINGSTON SFYR2S2T0`, `C:`, PCIe 5.0 x4; follow-up measurements in
+`docs/STORAGE_KINGSTON_GEN5.md`), Windows 11. The bandwidth tables below use the conservative Gen4 values
+(1.25 GB/s 4 KiB random) — see §2.5 and §4 for the ~2.5 GiB/s 4 KiB random and ~13.7 GiB/s large-block read
+update; the qualitative verdicts do not change.
 Loki: pure Rust + wgpu 0.20/WGSL (all f32 math), CPU AVX2 quant kernels for all 34 GGML types, MoE GPU Phase 1/2A
 (host-routed, LRU expert cache, six raw GGML expert types), CPU MoE grouped prefill/fused decode, paged KV.
 
@@ -160,7 +164,10 @@ established vs speculative:
 - **Blocked by hardware/platform:** RTX 4080 VRAM bandwidth 716.8 GB/s and 16 GB capacity; dual-channel DDR5-6000
   ceiling 96 GB/s theoretical (56.9 GB/s measured memmove R+W locally; 7950X ~49.5–68.8 GB/s published);
   PCIe 4.0 x16 31.5 GB/s theory (22 GB/s practical, 4.5 GB/s in Loki's current single-thread mapped ring);
-  NVMe 4 KiB random 1.25 GB/s measured (`loki-io`), 5 GB/s rated sequential; **no tensor cores in wgpu 0.20/WGSL**
+  NVMe 4 KiB random 1.25 GB/s measured on the Gen4 drive (`loki-io`), 5 GB/s rated sequential; follow-up on this
+  machine's Kingston FURY Renegade G5 2 TB (PCIe 5.0 x4, `docs/STORAGE_KINGSTON_GEN5.md`) measured 2.49 GiB/s 4 KiB
+  random read (64 workers, depth 256) and 13.7 GiB/s large-block sequential read (1 MiB x 4 threads); **no tensor
+  cores in wgpu 0.20/WGSL**
   (wgpu 0.20 has `SUBGROUP` behind a feature; `SHADER_F16`/WGSL `f16` and `dot4U8Packed` exist in wgpu/WGSL but are
   unused by Loki; `EXPERIMENTAL_COOPERATIVE_MATRIX` for tensor cores is a newer experimental wgpu feature, f16/i8 tiles
   only, not on wgpu 0.20, and decode batch-1 is memory-bound anyway) [L67–L71].
@@ -224,9 +231,10 @@ Reproducible calculator + full tables: [`docs/research/bandwidth_models.md`](res
 - Time/token: `t = B_act·(h/BW_vram + c/BW_ram + d/BW_nvme) + t_ovh` (CPU-offload mode; replace `BW_ram` with `BW_pcie`
   if RAM experts are copied to GPU first). Target 6.667 ms; 1 ms non-weight overhead assumed → 5.667 ms streaming.
 - **Byte budgets at 150 tok/s:** VRAM 600 GB/s → **3.40 GB/token**; RAM 55 GB/s → **0.312 GB/token**; PCIe 22 GB/s →
-  0.125 GB/token; NVMe 1.25 GB/s (4 KiB random) → **7.1 MB/token**; NVMe 4.5 GB/s best-case sequential → 26 MB/token.
+  0.125 GB/token; NVMe 1.25 GB/s (4 KiB random) → **7.1 MB/token**; NVMe 4.5 GB/s best-case sequential → 26 MB/token
+  (Gen5 follow-up: 4 KiB random 2.49 GiB/s → ~15 MB/token; large-block sequential 13.7 GiB/s → ~83 MB/token).
   **NVMe steady-state miss tolerance:** 1.8% of active bytes at 0.4 GB/token, **0.35%** at 2 GB/token, **0.07%** at
-  9.5 GB/token → NVMe cannot serve decode misses at 150 tok/s.
+  9.5 GB/token → NVMe cannot serve decode misses at 150 tok/s (even Gen5 15 MB/token is only ~0.16% at 9.5 GB/token).
 - **Compute check:** 150 tok/s needs `0.3·A(B)` TFLOPS: 0.6 TFLOPS at 2B active, 2.4 at 8B, 9.6 at 32B, 31.2 at 104B.
   RTX 4080 shader peak 48.7 TFLOPS (realistic WGSL matvec ~10–25% = 5–12 TFLOPS), CPU AVX2 ~2.3–2.8 TFLOPS peak.
   Batch-1 decode at ≤13B active is memory-bound, not ALU-bound; large-K verification and large batch become compute-bound.

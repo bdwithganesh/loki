@@ -17,7 +17,8 @@ reproducible: paste it into any Python 3 and run.
 | Host RAM effective (optimized kernels) | **55 GB/s** | local 512 MiB memmove copy 56.9 GB/s R+W; 7950X DDR5-6000 max ~68.8 GB/s [L68]; theoretical 96 GB/s |
 | Host RAM effective (Loki today) | **20 GB/s** (10–25 GB/s) | implied by `docs/PORTING.md` CPU decode: Qwen3-0.6B Q2_K 42.6 tok/s (~10 GB/s), MXFP4 78.7 tok/s (~25 GB/s) [L72] |
 | PCIe 4.0 x16 | 31.5 GB/s theory; **22 GB/s** practical; **4.5 GB/s** Loki mapped ring today | [L67]; `docs/MFLASHKV_WINDOWS.md`: 64 KiB pages 2.8–5.3 GB/s single-thread |
-| NVMe (CT1000P3PSSD8 1 TB) | rated 5.0 GB/s seq read; **1.25 GB/s** 4 KiB random QD256; 4.5 GB/s best-case sequential | `crates/loki-io/README.md`: random 4 KiB read 1,272.6 MiB/s @ QD256, 952.2 @ QD64, 438.4 @ QD16, 56.5 @ QD1; buffered 64 KiB read ~4.0 GB/s [L69] |
+| NVMe (CT1000P3PSSD8 1 TB Gen4) | rated 5.0 GB/s seq read; **1.25 GB/s** 4 KiB random QD256; 4.5 GB/s best-case sequential | `crates/loki-io/README.md`: random 4 KiB read 1,272.6 MiB/s @ QD256, 952.2 @ QD64, 438.4 @ QD16, 56.5 @ QD1; buffered 64 KiB read ~4.0 GB/s [L69] |
+| NVMe (Kingston FURY Renegade G5 2 TB, `C:`, PCIe 5.0 x4) — follow-up | **2.49 GiB/s** 4 KiB random read QD256 (64 workers); **2.54 GiB/s** sequential 4 KiB read; **~7.8 GiB/s** 1 MiB read single-thread, **13.7 GiB/s** with 4 threads | `docs/STORAGE_KINGSTON_GEN5.md` (same-session `loki-io` bench + 1 GiB `AlignedFile` harness; single spot runs on system volume) |
 | Target | **150 tok/s** → 6.667 ms/token; 1 ms non-weight overhead assumed → **5.667 ms** streaming budget | — |
 | Current Loki host-routed MoE overhead | 5–10 ms/token (48-layer model) | `docs/MOE_GPU.md` [L72] |
 
@@ -41,6 +42,13 @@ PCIe 22 GB/s → **0.125 GB/token**; NVMe 1.25 GB/s → **0.0071 GB/token**; NVM
 **NVMe miss tolerance** (fraction `d` of active bytes that may come from NVMe at 150 tok/s):
 `d_max = BW_nvme · 0.005667 / B_act` → at B_act = 0.4 GB/token: **1.8%** (random 4 KiB) or 6.4% (sequential ideal);
 at 2 GB/token: **0.35%**; at 9.5 GB/token: **0.07%**. NVMe is a cold-start/prefill tier, not a steady-state decode tier.
+
+**Gen5 follow-up (Kingston SFYR2S2T0, `docs/STORAGE_KINGSTON_GEN5.md`):** 4 KiB random read ~2.49 GiB/s
+(= 2.67 GB/s) raises the 150 tok/s budget to **~15 MB/token** and miss tolerance to 3.8% at 0.4 GB/token,
+**0.75%** at 2 GB/token, **0.16%** at 9.5 GB/token; 1 MiB × 4-thread sequential read 13.7 GiB/s would allow
+~83 MB/token in an idealized stream (still ≪ the GBs/token of a 300 GB+ model's active weights). The tables
+and calculator above keep the conservative Gen4 constants; Gen5 changes NVMe tiering attractiveness, not the
+top-line verdicts.
 
 **Hit-rate solver:** required VRAM traffic share `h` for CPU-offload mode:
 `h = (target_time/B_act − 1/BW_ram) / (1/BW_vram − 1/BW_ram)` if `B_act/BW_vram ≤ target_time < B_act/BW_ram`.
