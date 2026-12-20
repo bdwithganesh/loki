@@ -1,0 +1,208 @@
+# MoE Phase 2B — GPU Throughput Optimizations Blueprint
+
+Status: design blueprint for master `53f4833` (Phase 1 MoE GPU + Phase 2A raw GGML experts +
+CPU MoE optimizations landed). Pure Rust + wgpu 0.20/WGSL, Windows 11, RTX 4080 16 GB, 100 GB
+RAM, NVMe. Targets: existing `qwen3moe`/`mixtral` semantics; synthetic fixtures until real
+checkpoints arrive. Preserve: dense/paged untouched; host-routed MoE path bit-exact across cache
+sizes/layouts; honest CPU↔GPU parity; new numeric paths need explicit contracts.
+
+## 1. Bottleneck analysis (code-grounded; synthetic bench confirms)
+
+Per-layer host-routed decode today (`gpu_moe.rs` `forward_moe_core`):
+1. Submit prefix + attention + ResNorm + router matvec → copy logits to `router_staging`.
+2. Blocking readback (`read_moe_router_logits`: map_async + `Maintain::Wait`); host
+   `plan_layer_routes`.
+3. `run_moe_ffn`: cache mutex per wave → `acquire_wave`; per miss pack/copy → `pack_scratch`
+   then `queue.write_buffer` (two host copies: mmap→Vec + staging copy); params arena;
+   gate_up + down + (last wave) combine passes; submit.
+4. Next layer repeats → readback waits for FFN_l + attn_{l+1} + router_{l+1}.
+
+Cost split (35B-A3B-class estimate: 48 layers × top-8 → 384 expert pairs/token; raw slot
+~2.9 MiB for e=2048/ffe=768 mixed Q4_K/Q6_K):
+- Resident expert compute bytes ~1.1 GB/token (≥ ~1.6 ms HBM ideal; 3–6 ms at 25–50 % kernel
+  efficiency).
+- Sync overhead ~5–10 ms/token (48 layers × readback/submit gaps).
+- **Partial-cache misses dominate:** 10 GB cache ≈ 3,400 raw slots; keyspace 6,144 → ~56 %
+  capacity (12,288 → ~28 %). At 50 % hits ≈ 192 misses × 2.9 MiB = 557 MiB/token → ~22 ms
+  PCIe + if serialized host copies much more. At 90 % hits ~11 ms uploads.
+- Raw WGSL kernels (`moe_raw_*.wgsl`) are correctness-first per-element f32 decode loops with
+  extra `byte_at`/scale recomputation and 8 barrier tree steps per row; ~20 instr/weight vs
+  ~5 for f16 dense kernels. For `pair_len > 1` (batch/verify), rows are re-read per pair with
+  no weight reuse.
+
+Consequences:
+- **Fully-resident models:** sync + kernel efficiency dominate → device-side route + resident
+  fast path + faster raw kernels (2–4× decode possible).
+- **Partial-cache 35B on 16 GB:** host copies + PCIe bytes dominate → upload ring (drop second
+  host copy), kernel time (10–25 %), multi-slot dedupe/sync amortization. Fast path does not
+  trigger (probability all 8 selected resident at 50 % capacity ≈ 0.4 %/layer). Prefetch/
+  prediction likely negative (scarce bandwidth, inexact). f16-dequant scratch rejected.
+- **Measure first**: stage counters + synthetic benchmark before/after every optimization.
+
+## 2. Milestones
+
+### 2B-1 (next agent, one worktree): measure + faster raw kernels + single-copy upload ring
+
+**A. Instrumentation (`src/moe_perf.rs`, new):**
+```rust
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoePerfStats {
+    pub router_syncs: u64, pub ffn_submits: u64, pub wave_submits: u64,
+    pub host_router_sync_ns: u64, pub host_plan_ns: u64, pub host_pack_copy_ns: u64,
+    pub host_upload_submit_ns: u64, pub host_ffn_encode_submit_ns: u64,
+    pub upload_ring_misses: u64, pub upload_ring_fallbacks: u64, pub upload_ring_stalls: u64,
+    // optional fast-path counters for 2B-2
+    pub fast_layers: u64, pub fast_calls: u64, pub fast_submits: u64,
+}
+```
+Event counts always on; `Instant` timing gated by `LOKI_MOE_PROFILE` env read once. Add
+`MoePerfAccum` (atomics/array or mutex) on `GpuMoe`, `GpuShared::moe_perf_stats()`,
+`Engine::moe_perf_stats()`, optional `/props.moe_perf`. Instrument `forward_moe_core`,
+`moe_batch_layers`, `run_moe_ffn` around submit/readback/plan/pack+copy/ring/arena/encoder/
+submit.
+
+**B. Synthetic benchmark (`src/synth_moe.rs` + `examples/moe_cache_bench.rs`):**
+- `SyntheticMoeSpec` + `write_synthetic_moe(path, &spec)` via `GgufBuilder` +
+  `quant_convert::encode_f32` (byte vocab, dense F16 attn/router, mixed expert types; cap memory
+  by encoding one expert at a time).
+- Presets (`qwen3moe`, byte-tokenized ASCII prompts, deterministic seeds):
+  - `tiny`: 4 layers × 16 experts top-2, e=256/ffe=512, raw ~255 KB/slot, 64 keys (~15.6 MiB) —
+    fully resident eligible.
+  - `mid`: 8 layers × 32 experts top-4, e=1024/ffe=512, raw ~1.02 MB/slot, 256 keys (~249 MiB)
+    — cache fractions 100/50/25 %; S=1 at full.
+  - optional `large`: 16 × 64 top-8, e=1024/ffe=512, 1024 keys.
+- Example flags: `--preset`, `--mode decode|prefill|multi-slot`, `--slots`, `--format ra|f16`,
+  `--cache-frac`, `--json`, `--fast-path` (2B-2). Prints synthetic-labeled tables with
+  generation stats, `moe_cache_stats`, `moe_perf_stats`.
+- Baseline measurements to record in `docs/MOE_GPU.md`: resident ms/token + sync share; raw vs
+  f16 kernel delta (isolate raw compute); miss cost at cache fractions (misses/token,
+  uploaded_bytes/token, pack-copy vs upload-submit ns); prefill chunk behavior; multi-slot
+  1/2/4/6 aggregate.
+- Cargo: feature `fixtures = []`, `[[example]] name = "moe_cache_bench"
+  required-features = ["gpu", "fixtures"]` (plus `loki-engine` existing examples).
+
+**C. Raw WGSL kernel rewrite (all 6 shaders: `moe_raw_{q4k,q5k,q6k,q8_0,q4_0,q5_0}.wgsl`):**
+Mapping: 256 threads = **8 rows × 32 lanes**, each lane handles **8 consecutive values** per
+256-value chunk (`lane = lid & 31`, `r = lid >> 5`, `row = (wg.x + wg.y*65535)*8 + r`,
+`gidx = chunk*256 + lane*8`, `chunks = cols.div_ceil(256)` for K types / 32-block handling as
+appropriate). Decode block header (`d`, `dmin`, 6-bit scale/min, signed Q6_K scale, qh) once
+per 8-value group; per-value `w` expression identical to current kernels; `sum += w*x` within
+chunk order. Helpers `dot8_pair` (gate+up) / `dot8` (down) return partial sums; shared
+`red_g/red_u: array<f32,256>`; write then **one barrier**, then 5 lane-tree steps
+(stride 16,8,4,2,1) reducing all 8 rows in parallel; `lane == 0 && valid` writes SiLU/dot
+output. Guards (`row >= rows`, `wg.z >= pair_len`) must NOT early-return before barriers —
+guard loads/stores with valid flags, all threads hit barriers.
+- Gate_up grid for raw: `row_grid(ffe.div_ceil(8))` × z `pair_len`; down
+  `row_grid(e.div_ceil(8))` × z `pair_len` (see `row_grid` helper for >65535 rows).
+- Per-type decode formulas verified in current kernels/`loki-gguf/src/quant.rs` (keep exact
+  same arithmetic, only loop grouping changes):
+  - Q4_K: 36 words/block; sub-block `j=lane>>2`, `lpos=(lane&3)*8`; nibble shift; scales
+    `s0/s1/s2` words `blk+1..3` with `get_scale_min_k4` bit layout; `w=dsc*q - dmn`.
+  - Q5_K: 44 words/block; scales same; qh words at `blk+4..`; `w=dsc*(q | hi<<4) - dmn`.
+  - Q6_K: 210 bytes/block; byte helpers `u16_at`/`u32_at`/`i8_at` (2-mod-4 block offsets);
+    quarter/half/q/lpos mapping; `ql` 128 B, `qh` 64 B, scales i8 16, `d` at 208; signed
+    `q-32`; `D=d*sc_signed`.
+  - Q8_0: 34 B/block (f16 d + 32 i8); Q4_0: 18 B (d + 16 nibbles, `(q-8)*d`);
+    Q5_0: 22 B (d + qh u32 LE + 16 nibbles, qh bits `idx`/`idx+16`, `(q-16)*d`).
+- Determinism: row result depends only on slot bytes/x/lane-chunk order → bit-exact cache
+  invariance unchanged (independent of slot/shard/wave/pair_len). Re-measure CPU↔GPU parity
+  for every raw fixture; update calibrated bounds only with measured justification; if a
+  regression appears in one type, revert that shader only.
+- Keep entry names `gate_up`/`down` and `MoeRawParams` layout unchanged.
+
+**D. Upload ring (`MoeUploadRing` in `gpu_moe.rs` or `moe_upload.rs`):**
+- Persistent mapped ring (`MAP_WRITE | COPY_SRC`, `mapped_at_creation: true`), slots default 8
+  (min(total_slots, 8)); states `Mapped | Idle | InFlight(SubmissionIndex)`; reuse mechanics
+  from `page_cache.rs::StagingRing` (wait only on wrap via `Maintain::WaitForSubmissionIndex`/
+  `Wait`; stalls counted in `upload_ring_stalls`).
+- API: `acquire(device) -> (idx, &mut [u8])`; `finish(idx)` (unmap); `abort(device, idx)` on
+  error (unmap/return clean); `encode_copy(encoder, idx, dst_shard, dst_off)`;
+  `mark_submitted(idx, submission_index)`.
+- In `run_moe_ffn` per wave: acquire ring slot per miss, call `copy_expert_raw`/`pack_expert`
+  writing directly into mapped slice (validation/poison behavior unchanged; abort on error);
+  encode `copy_buffer_to_buffer(ring[idx] → shard, local*slot_bytes, slot_bytes)` at top of
+  wave encoder before compute passes (wgpu inserts copy→dispatch barriers; queue ordering
+  preserved for eviction safety); after `queue.submit` returns `SubmissionIndex`, count upload
+  + `mark_submitted`. Fallback to existing `pack_scratch` + `queue.write_buffer` if ring
+  creation fails or `LOKI_MOE_UPLOAD_RING=0` (count `upload_ring_fallbacks`). Keep injected
+  copy-failure tests working; verify `uploads == misses`, `uploaded_bytes == misses*slot_bytes`
+  on success and 0 uploads on injected failure; ring recovers after abort.
+
+**E. Small cleanups:** reuse wave `keys` Vec / pack_scratch across waves where trivial.
+Optional: avoid route buffer tail writes only if cheap (not required).
+
+**2B-1 files:** new `src/moe_perf.rs`, `src/synth_moe.rs`, `examples/moe_cache_bench.rs`,
+`moe_upload.rs` (optional); modify `gpu_moe.rs`, 6 raw WGSL shaders, `lib.rs`, `generate.rs`
+(`Engine::moe_perf_stats`), serve `/props` optional `moe_perf` + tests, `Cargo.toml`
+(fixtures feature + example), docs `MOE_GPU.md`/ROADMAP/tests counts.
+
+**2B-1 verification:** existing 432 tests pass (adjusted perf counters where needed); new unit
+tests for perf stats serde/counters, ring lifecycle/fallback/poison, bench fixture smoke;
+GPU raw tests all pass on RTX 4080 zero skips, no-adapter skip clean; dense/paged regressions
+identical; release bench numbers synthetic-labeled.
+
+### 2B-2 (later): device-side routing + fully-resident fast path
+
+- **Layer-aligned complete cache:** when `wanted == keys` (budget fits entire expert keyspace),
+  try layer-aligned sharding: each layer's `n_expert` keys occupy a contiguous block in a
+  single shard; global slot index == key `layer*n_expert + expert`; `MoeCachePlan.layer_aligned`
+  + `layer_blocks: Vec<MoeLayerBlock>{shard, local_base}>`; plan fails eligibility → keep
+  current equal split + `layer_aligned=false` (legacy behavior bit-identical). In
+  `ExpertCache`, when `layer_aligned`, `insert_new` uses dedicated `slot = key` (no free-list
+  pop/victim, never evicts), `is_complete()`; LRU/hits/stats unchanged.
+- **`moe_route.wgsl`:** one WG per token, 256 threads, shared arrays up to 512 experts,
+  top-k ≤ 64: shared-memory NaN/±inf/max handling matching host `moe.rs` semantics; top-k
+  ranked order with lower-index tie-break (stable selection by scanning strided indices with
+  weight desc then index asc; zero probabilities work); renormalize ranked weights; write
+  route buffer `[experts=pair idx][pair_of=identity][weights bits][token ids]` (4*cap words).
+  New numeric contract: GPU `exp`/sum order differs from host Rust routing (not bit-exact
+  across host vs fast path; deterministic/bit-exact within fast path; expert selection equal
+  except ULP ties; weights tolerance measured ~1e-5). Unit test random + edge rows.
+- **Dev kernels (`moe_*_dev` entry points):** new 64B `MoeDevParams`; expert id from
+  route buffer pair index; gate/up/down base computed as
+  `layer_base_word + expert*slot_words + mat_off`; raw dev kernels reuse 8-row WG rewrite;
+  packed f16/f32/q8 dev kernels wrap existing 256-thread dot body with expert-dependent base.
+  Keep existing host-path entry names/bodies for `MoeFastPath::Off`.
+- **Fast-path encode (`--moe-fast-path auto|off`, default auto):** enabled only when
+  `plan.layer_aligned` + Auto; gate `fast_ready` once `is_complete()` after legacy completion
+  under cache lock; `ensure_healthy()` at call entry (poison fail-stop). Solo decode: one
+  encoder for all layers: embed/pre → per layer (post_{l-1} + attention/router steps + route
+  pass + gate_up_dev + down_dev + combine) → final post + out steps + logits copy → one submit
+  → read logits. Prefill/verify: one encoder per chunk across all layers (route grid.x=b,
+  dev grid.z=b*topk, combine grid.x=b), caller tails unchanged. Prebuilt public
+  `fast_params` buffer `(1 + 5*gpu_layers)*param_stride` (route block rewritten per call;
+  solo/batch dev/combine blocks static). No cache lock per layer in fast path (complete cache
+  read-only pool; queue ordering safe). Fallback legacy when ineligible (`Off`, not
+  layer_aligned, not complete, hybrid works with solo only, unsupported n_expert>512/topk>64).
+  `MoePerfStats` fast counters; `/props` flag echo; test helpers pass `Off` so existing
+  bit-exact tests keep proving legacy path unchanged; new fast tests (`Auto`): route kernel
+  cases, fast-vs-legacy logits tolerance/tokens, fast-vs-fast bit-exact across shard layouts,
+  all 9 storage families, KV f16/int8, hybrid, verify rows, chunked prefill, multi-slot
+  concurrent fast, poison fail-stop.
+- **Planner:** update MoE scratch accounting for 4-section route buffer and fast params bytes
+  `(1 + 5*gpu_layers) * MAX_UNIFORM_ALIGNMENT_BYTES`; update lower-bound tests.
+
+### 2C deferred (not now)
+Layer-pinned partial fast path (pinned layers in layer-aligned static blocks, remaining cache
+LRU; same kernels), multi-slot MoE MD batching (shared arena + coordinator + run_moe_wave_ffn),
+multi-pair dev/batch raw kernels (up to 8 token rows reuse decoded weights), LFU/hot pinning
+(needs real traces), disk expert tier (`loki-io`), real-arch adapters (shared experts, sigmoid/
+group routing, MLA, dense lead layers, per-layer widths).
+
+## 3. Do-not-do (rejected for 2B)
+- Speculative next-layer expert prefetch/prediction (wrong guesses waste scarce PCIe BW).
+- Global f16-dequant scratch or f16 expert cache hybrid (raw is 3–3.6× smaller; scratch adds
+  more traffic than optimized raw kernels; revisit only if raw kernel efficiency stays <25 %
+  of f16).
+- Speculative device-miss readback (same sync count, only µs saved).
+- MoE MD batching / LFU in 2B-1; measure first.
+
+## 4. Execution order (2B-1)
+1. `synth_moe.rs` + `moe_cache_bench.rs`; write baseline fixture (tiny/mid) + run baseline
+   raw/f16/cache fractions/multi-slot — record numbers.
+2. `moe_perf.rs` + instrumentation + rerun bench → stage split; confirm assumptions.
+3. Rewrite raw WGSL kernels starting Q4_K + Q6_K (8×32×8 mapping, shared tree, uniform
+   barriers), update raw dispatch `row_grid`; run all raw GPU tests; record parity diffs.
+4. Apply to Q5_K, Q8_0, Q4_0, Q5_0; rerun raw + GPU tests; bench.
+5. Add `MoeUploadRing` + fallback + poison tests; rerun raw/multi-slot/bench partial cache.
+6. Docs (`MOE_GPU.md` Phase 2B-1 numbers/limits, test counts), workspace verify, commit.
