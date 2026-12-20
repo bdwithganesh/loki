@@ -137,8 +137,8 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   and snapshot paths (see [docs/MOE_CPU.md](docs/MOE_CPU.md)). Hybrid `--gpu-layers N` batches its
   CPU prefix and runs the GPU suffix per token. Short-prompt CPU speed is unchanged; long-prompt
   dense prefill is ~1.4–2.8× faster (numbers below); synthetic Q4_K MoE benchmark vs the master
-  `40ccd0c` binary: prefill ~3.63× faster (129.74 → 35.71 ms for 119 tokens), decode ~2.84× faster
-  (73.79 → 26.01 ms for 64 tokens), 16 greedy tokens identical (synthetic fixture only).
+  `40ccd0c` binary: prefill ~3.65× faster (165.30 → 45.34 ms for 147 tokens), decode ~2.69× faster
+  (74.39 → 27.66 ms for 64 tokens), 16 greedy tokens identical (synthetic fixture only).
 - **Fast CPU/hybrid decode:** decode matvecs are row-parallel above 128 KiB on a dedicated
   low-latency persistent worker pool (`engine/src/par.rs`; caller + up to `min(logical CPUs, 12) − 1`
   workers, override with `LOKI_THREADS`), which spins briefly between jobs and parks on a timer when
@@ -696,13 +696,14 @@ to baseline and decode still working. A 2-slot CPU server repeating a 5-token co
 `cached_tokens: 0` then `4` with HTTP 200 on both calls.
 
 CPU MoE grouped batch/verify/hybrid-prefix + fused decode (`feat/cpu-moe`, synthetic Q4_K
-`qwen3moe` fixture: 4 layers, 8 experts top-2, `n_embd=256`, `n_ff_expert=768`, 11.1 MB, 119-token
-byte prompt, `--max-tokens 64 --ctx-size 256 --runs 5`, default 12 workers; baseline = master
-`40ccd0c` release binary): prefill median 129.740 → 35.709 ms (**3.63×**; 1.090 → 0.300 ms/token),
-decode median 73.793 → 26.011 ms (**2.84×**; 867.3 → 2460.5 tok/s), and 16 greedy tokens identical
-between baseline and new binaries. All CPU MoE parity assertions are bit-exact (`f32::to_bits`)
-across `qwen3moe`/`mixtral`, F32/Q8_0/Q4_K sources, f16/int8 KV, prompt chunks/tails, speculative
-verify, prompt-cache and snapshots; 406 unit/integration tests + 2 doctests pass. Synthetic numbers
+`qwen3moe` fixture: 4 layers, 8 experts top-2, `n_embd=256`, `n_ff_expert=768`, 11.1 MB, 147-token
+byte prompt (147 ASCII bytes, 5 chunks: 32+32+32+32+19), `--max-tokens 64 --ctx-size 256 --runs 5`,
+default 12 total threads = caller + 11 pool workers; baseline = master `40ccd0c` release binary):
+prefill median 165.304 → 45.339 ms (**3.65×**; 1.125 → 0.308 ms/token), decode median 74.393 →
+27.657 ms (**2.69×**; 860.3 → 2314.1 tok/s), and 16 greedy tokens identical between baseline and new
+binaries. All CPU MoE parity assertions are bit-exact (`f32::to_bits`) across `qwen3moe`/`mixtral`,
+F32/Q8_0/Q4_K sources, f16/int8 KV, prompt chunks/tails, speculative verify, prompt-cache and
+snapshots; 409 unit/integration tests + 2 doctests pass. Synthetic numbers
 only — no real MoE checkpoint is on disk yet. Dense regression `bench qwen2.5-0.5b-instruct
 --device cpu --max-tokens 64 --ctx-size 512 --runs 3` (two baseline-vs-new pairs on a noisy shared
 machine): prompt median 96.862 → 96.705 ms / decode 88.47 → 86.68 tok/s; repeat pair 91.528 →
@@ -1338,17 +1339,20 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (406 workspace tests — GGUF 70, CLI 11, tokenizer 7, engine 212 passed + 1 ignored
-manual bench-fixture writer, registry 4, server 53, loki-io 49, plus 2 loki-io doctests = 408
-passing test cases; 1 ignored helper), including **10 new CPU MoE tests** (9 runnable: exact
-batched matmul vs per-token `matvec` bits over F32/F16/Q8_0/Q4_K; grouped expert FFN vs naive
-per-token/per-expert reference bits incl. topk 2/4 and single-token decode layout; bounds/overflow
-validation; 76+ Runner fixture combos across `qwen3moe`/`mixtral` × F32/Q8_0/Q4_K × f16/int8 KV
-covering `prefill_batch` logits+KV, `verify_batch` all rows, `forward_prefix_hidden_batch`
-(n_layers 0/1/full), prefix-cache/nonzero start, decode vs verify/prefill; topk4/all-experts/2-expert
-fixtures; CPU MoE `Engine` greedy vs per-token reference + prompt-cache + snapshot + speculative
-decode; plus the ignored synthetic bench-fixture writer) and **54 new MoE hybrid GPU Phase 1
-tests** (7 `moe` routing semantics/NaN+inf rules/grouping tests; 14 `moe_cache` slot-layout/
+Unit tests (409 workspace tests — GGUF 70, CLI 11, tokenizer 7, engine 215 passed + 1 ignored
+manual bench-fixture writer, registry 4, server 53, loki-io 49, plus 2 loki-io doctests = 411
+passing test cases; 1 ignored helper), including **13 new CPU MoE tests** (12 runnable: exact
+batched matmul vs per-token `matvec` bits over F32/F16/Q8_0/Q4_K incl. zero-row validation;
+grouped expert FFN vs naive per-token/per-expert reference bits incl. topk 2/4, single-token
+decode layout and a single-token parallel fused-phase case; bounds/zero-pairs/route-invariant
+validation and checked scratch overflow; independent full-forward reference (raw GGUF rows,
+manual attention/FFN, tied output + logit scale/softcap) matching decode/prefill/verify bits;
+tied-output + `logit_scale`/`final_logit_softcap` fixtures; 88 Runner fixture combos across
+`qwen3moe`/`mixtral` × F32/Q8_0/Q4_K × f16/int8 KV covering `prefill_batch` logits+KV,
+`verify_batch` all rows, `forward_prefix_hidden_batch` (n_layers 0/1/full), prefix-cache/nonzero
+start, decode vs verify/prefill; topk4/all-experts/2-expert fixtures; CPU MoE `Engine` greedy vs
+per-token reference + prompt-cache + snapshot + speculative decode; plus the ignored synthetic
+bench-fixture writer) and **54 new MoE hybrid GPU Phase 1 tests** (7 `moe` routing semantics/NaN+inf rules/grouping tests; 14 `moe_cache` slot-layout/
 exact-shard-distribution/planning/LRU+pinning/randomized-oracle/q8-row-pack/full-slot
 pack_expert-F32-Q8_0-Q4_K/Stats-serde tests; 6 MoE-aware planner + cache-aware-auto boundary +
 scratch-lower-bound (incl. `n_expert_used=0` top-k clamp) tests; 18 `gpu_moe`/gpu/audit tests —

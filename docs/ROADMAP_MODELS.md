@@ -32,8 +32,8 @@ and ranked top-k combine order; single-token decode fuses gate+up+SiLU/down acro
 experts with reusable scratch. Everything is bit-exact (`f32::to_bits`) vs the historical
 per-token path on synthetic fixtures across `qwen3moe`/`mixtral`, F32/Q8_0/Q4_K sources, f16/int8
 KV, chunks/tails, speculative verify, prompt cache and snapshots. Synthetic Q4_K MoE fixture
-(4 layers, 8 experts top-2, 256/768, 119-token prompt): prefill 129.74 → 35.71 ms (3.63x), decode
-73.79 → 26.01 ms (2.84x), 16 greedy tokens identical; dense Qwen2.5-0.5B CPU/GPU outputs unchanged
+(4 layers, 8 experts top-2, 256/768, 147-token prompt): prefill 165.30 → 45.34 ms (3.65x), decode
+74.39 → 27.66 ms (2.69x), 16 greedy tokens identical; dense Qwen2.5-0.5B CPU/GPU outputs unchanged
 (CPU decode within noise). Still deferred: real 35B-class checkpoints/benchmarks, real-arch
 adapters, exact multi-token quant row-reuse for MoE prefill, raw K-quant WGSL GPU expert kernels,
 device-side routing, disk expert tier.

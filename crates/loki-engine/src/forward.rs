@@ -581,18 +581,20 @@ impl BatchScratch {
         let mul = |a: usize, c: usize, what: &str| -> Result<usize, EngineError> {
             a.checked_mul(c).ok_or_else(|| scratch_overflow(what))
         };
-        let kv_dim = cfg.kv_dim();
-        let v_dim = cfg.n_head_kv * cfg.value_len;
+        let q_dim = mul(cfg.n_head, cfg.key_len, "batch q")?;
+        let kv_dim = mul(cfg.n_head_kv, cfg.key_len, "batch k")?;
+        let v_dim = mul(cfg.n_head_kv, cfg.value_len, "batch v")?;
+        let o_dim = mul(cfg.n_head, cfg.value_len, "batch attn")?;
         // MoE chunks use `moe.act`/`moe.tmp`; dense chunks use the dense FFN
         // buffers. Avoid reserving the unused dense FFN scratch for MoE models.
         let ff = if cfg.is_moe() { 0 } else { cfg.n_ff };
         Ok(Self {
             x: vec![0.0; mul(b, cfg.n_embd, "batch x")?],
             norm: vec![0.0; mul(b, cfg.n_embd, "batch norm")?],
-            q: vec![0.0; mul(b, cfg.q_dim(), "batch q")?],
+            q: vec![0.0; mul(b, q_dim, "batch q")?],
             k: vec![0.0; mul(b, kv_dim, "batch k")?],
             v: vec![0.0; mul(b, v_dim, "batch v")?],
-            attn: vec![0.0; mul(b, cfg.o_dim(), "batch attn")?],
+            attn: vec![0.0; mul(b, o_dim, "batch attn")?],
             attn_out: vec![0.0; mul(b, cfg.n_embd, "batch attn_out")?],
             ffn_gate: vec![0.0; mul(b, ff, "batch ffn_gate")?],
             ffn_up: vec![0.0; mul(b, ff, "batch ffn_up")?],
@@ -634,6 +636,10 @@ impl Scratch {
         let ff = if cfg.is_moe() { 0 } else { cfg.n_ff };
         let ffe = cfg.n_ff_expert;
         let ne = cfg.n_expert;
+        let q_dim = mul(cfg.n_head, cfg.key_len, "q")?;
+        let kv_dim = mul(cfg.n_head_kv, cfg.key_len, "k")?;
+        let v_dim = mul(cfg.n_head_kv, cfg.value_len, "v")?;
+        let o_dim = mul(cfg.n_head, cfg.value_len, "attn")?;
         let topk = cfg.n_expert_used.min(ne);
         let moe_pairs = if cfg.is_moe() { topk } else { 0 };
         let moe_act_len = mul(moe_pairs, ffe, "moe_act")?;
@@ -641,10 +647,10 @@ impl Scratch {
         Ok(Self {
             x: vec![0.0; cfg.n_embd],
             norm: vec![0.0; cfg.n_embd],
-            q: vec![0.0; cfg.q_dim()],
-            k: vec![0.0; cfg.kv_dim()],
-            v: vec![0.0; cfg.n_head_kv * cfg.value_len],
-            attn: vec![0.0; cfg.o_dim()],
+            q: vec![0.0; q_dim],
+            k: vec![0.0; kv_dim],
+            v: vec![0.0; v_dim],
+            attn: vec![0.0; o_dim],
             attn_out: vec![0.0; cfg.n_embd],
             ffn_gate: vec![0.0; ff],
             ffn_up: vec![0.0; ff],

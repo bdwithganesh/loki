@@ -27,7 +27,7 @@ use loki_gguf::GgufFile;
 use crate::forward::{
     mat_view, matvec_view, silu, MatView, SendPtr, CPU_BATCH_MAX, PARALLEL_MIN_BYTES,
 };
-use crate::moe::plan_layer_routes;
+use crate::moe::{plan_layer_routes, MoeLayerRoutes};
 use crate::par::parallel_for;
 use crate::EngineError;
 
@@ -117,6 +117,12 @@ pub(crate) fn matmul_batch_exact_view(
         )));
     }
     if rows == 0 {
+        if row_start < view.rows {
+            return Err(infer_err(format!(
+                "matmul_batch_exact_view: output has zero rows but matrix rows {row_start}..{} are not exhausted",
+                view.rows
+            )));
+        }
         return Ok(());
     }
     if batch == 1 {
@@ -296,9 +302,6 @@ pub(crate) fn expert_pairs_ffn(
         )));
     }
     let pairs = pair_expert.len();
-    if pairs == 0 {
-        return Ok(());
-    }
     if tokens == 0 {
         return Err(infer_err("MoE expert FFN requires at least one token"));
     }
@@ -328,6 +331,9 @@ pub(crate) fn expert_pairs_ffn(
             "MoE expert output scratch has {} values, expected {tmp_expected}",
             tmp.len()
         )));
+    }
+    if pairs == 0 {
+        return Ok(());
     }
     for p in 0..pairs {
         if pair_expert[p] as usize >= n_exp {
@@ -471,6 +477,97 @@ pub(crate) fn combine_ranked(
     Ok(())
 }
 
+/// Defensive invariants for a `plan_layer_routes` result before it is used to
+/// index expert/activation scratch. A valid plan always satisfies these; a
+/// violation returns `EngineError::Inference` instead of panicking or reading
+/// stale scratch slots.
+fn validate_batch_routes(
+    routes: &MoeLayerRoutes,
+    batch: usize,
+    n_expert: usize,
+) -> Result<(), EngineError> {
+    if routes.tokens as usize != batch {
+        return Err(infer_err(format!(
+            "MoE batch routes cover {} tokens, expected {batch}",
+            routes.tokens
+        )));
+    }
+    let topk = routes.topk as usize;
+    let pairs = routes.pairs as usize;
+    let lanes = batch
+        .checked_mul(topk)
+        .ok_or_else(|| infer_err("MoE batch route lane count overflow"))?;
+    if pairs != lanes {
+        return Err(infer_err(format!(
+            "MoE batch routes have {pairs} pairs, expected {batch} tokens * topk {topk} = {lanes}"
+        )));
+    }
+    if routes.token_ids.len() != pairs {
+        return Err(infer_err(format!(
+            "MoE batch route token_ids has {} entries, expected {pairs}",
+            routes.token_ids.len()
+        )));
+    }
+    if routes.pair_of.len() != lanes || routes.weights.len() != lanes {
+        return Err(infer_err(format!(
+            "MoE batch route maps have lengths {}/{} for {lanes} token*topk lanes",
+            routes.pair_of.len(),
+            routes.weights.len()
+        )));
+    }
+    for &t in &routes.token_ids {
+        if t as usize >= batch {
+            return Err(infer_err(format!(
+                "MoE batch route token index {t} out of range for {batch} tokens"
+            )));
+        }
+    }
+    for &p in &routes.pair_of {
+        if p as usize >= pairs {
+            return Err(infer_err(format!(
+                "MoE batch route pair index {p} out of range for {pairs} pairs"
+            )));
+        }
+    }
+    let mut covered = 0u32;
+    for g in &routes.groups {
+        if g.expert as usize >= n_expert {
+            return Err(infer_err(format!(
+                "MoE batch route expert {} out of range for {n_expert} experts",
+                g.expert
+            )));
+        }
+        if g.pair_len == 0 {
+            return Err(infer_err(format!(
+                "MoE batch route group for expert {} is empty",
+                g.expert
+            )));
+        }
+        if g.pair_start != covered {
+            return Err(infer_err(format!(
+                "MoE batch route group for expert {} starts at {} but expected contiguous start {covered}",
+                g.expert, g.pair_start
+            )));
+        }
+        covered = g
+            .pair_start
+            .checked_add(g.pair_len)
+            .ok_or_else(|| infer_err("MoE batch route group size overflow"))?;
+        if covered as usize > pairs {
+            return Err(infer_err(format!(
+                "MoE batch route group for expert {} ends at {covered} beyond {pairs} pairs",
+                g.expert
+            )));
+        }
+    }
+    if covered as usize != pairs {
+        return Err(infer_err(format!(
+            "MoE batch route groups cover {covered} of {pairs} pairs"
+        )));
+    }
+    Ok(())
+}
+
 /// Batched MoE layer FFN for `batch` tokens (up to [`CPU_BATCH_MAX`]).
 ///
 /// Computes router logits for every token with exact row-wise matmul, plans the
@@ -531,6 +628,7 @@ pub(crate) fn moe_batch_ffn(
         &mut moe.router[..router_len],
     )?;
     let routes = plan_layer_routes(&moe.router[..router_len], batch, ne, cfg.n_expert_used);
+    validate_batch_routes(&routes, batch, ne)?;
     let pairs = routes.pairs as usize;
     if pairs > 0 {
         if moe.pair_expert.len() < pairs {
@@ -719,6 +817,11 @@ mod tests {
         assert!(matmul_batch_exact_view(&view, 0, &x_ok, 2, &mut vec![0.0f32; 5]).is_err());
         assert!(matmul_batch_exact_view(&view, 0, &vec![0.0f32; cols], 2, &mut out_ok).is_err());
         assert!(matmul_batch_exact_view(&view, 2, &x_ok, 2, &mut vec![0.0f32; 6]).is_err());
+        // Zero output rows are rejected unless row_start is exactly at the end
+        // of the matrix (an exhausted range, not silently "compute nothing").
+        assert!(matmul_batch_exact_view(&view, 0, &x_ok, 2, &mut []).is_err());
+        assert!(matmul_batch_exact_view(&view, 3, &x_ok, 2, &mut []).is_err());
+        matmul_batch_exact_view(&view, rows, &x_ok, 2, &mut []).unwrap();
         // Valid boundary: last two rows.
         matmul_batch_exact_view(&view, 2, &x_ok, 2, &mut out_ok).unwrap();
     }
@@ -771,7 +874,12 @@ mod tests {
             (256, 256, 4, GgmlType::Q4_K, 1, 2),
             (256, 256, 4, GgmlType::Q4_K, 8, 2),
             (256, 256, 4, GgmlType::Q4_K, 8, 4),
+            // Single-token case large enough for both fused phases to cross
+            // MOE_PARALLEL_MIN_BYTES (exercises the parallel fused path with
+            // tokens=1; compared against the serial naive reference below).
+            (256, 512, 4, GgmlType::F32, 1, 2),
         ];
+        let mut single_token_parallel_cases = 0usize;
         for (ci, &(n_embd, ffe, ne, ty, tokens, topk)) in cases.iter().enumerate() {
             let gate_w = make_values(ne * ffe * n_embd, 100 + ci);
             let up_w = make_values(ne * ffe * n_embd, 200 + ci);
@@ -844,6 +952,21 @@ mod tests {
             }
             assert_eq!(pair_expert.len(), pairs);
 
+            // Track that at least one single-token case actually triggers both
+            // parallel fused phases (same work formula as expert_pairs_ffn).
+            let work1 = pairs.saturating_mul(
+                ffe.saturating_mul(row_e)
+                    .saturating_add(ffe.saturating_mul(row_e)),
+            );
+            let work2 = pairs.saturating_mul(n_embd.saturating_mul(row_ffe));
+            if tokens == 1
+                && pairs > 1
+                && work1 >= MOE_PARALLEL_MIN_BYTES
+                && work2 >= MOE_PARALLEL_MIN_BYTES
+            {
+                single_token_parallel_cases += 1;
+            }
+
             let mut act = vec![0.0f32; pairs * ffe];
             let mut tmp = vec![0.0f32; pairs * n_embd];
             expert_pairs_ffn(
@@ -914,6 +1037,13 @@ mod tests {
                 );
             }
         }
+        assert!(
+            single_token_parallel_cases >= 1,
+            "expected at least one single-token parallel fused-phase case"
+        );
+        eprintln!(
+            "grouped expert FFN cases passed; single-token parallel fused-phase cases: {single_token_parallel_cases}"
+        );
     }
 
     #[test]
@@ -1025,6 +1155,66 @@ mod tests {
         )
         .is_err());
 
+        // Zero routed pairs is a no-op only after the token/norm/scratch
+        // contract has been validated.
+        let no_pairs: [u32; 0] = [];
+        assert!(expert_pairs_ffn(
+            &gate,
+            &up,
+            &down,
+            n_embd,
+            ffe,
+            &[],
+            1,
+            &no_pairs,
+            &no_pairs,
+            &mut [],
+            &mut [],
+        )
+        .is_err());
+        assert!(expert_pairs_ffn(
+            &gate,
+            &up,
+            &down,
+            n_embd,
+            ffe,
+            &norm,
+            0,
+            &no_pairs,
+            &no_pairs,
+            &mut [],
+            &mut [],
+        )
+        .is_err());
+        assert!(expert_pairs_ffn(
+            &gate,
+            &up,
+            &down,
+            n_embd,
+            ffe,
+            &norm[..n_embd - 1],
+            1,
+            &no_pairs,
+            &no_pairs,
+            &mut [],
+            &mut [],
+        )
+        .is_err());
+        expert_pairs_ffn(
+            &gate,
+            &up,
+            &down,
+            n_embd,
+            ffe,
+            &norm,
+            1,
+            &no_pairs,
+            &no_pairs,
+            &mut [],
+            &mut [],
+        )
+        .unwrap();
+
         // Combine bounds: pair index beyond tmp, wrong route array lengths,
         // wrong output length.
         let mut out = vec![0.0f32; n_embd];
@@ -1032,6 +1222,425 @@ mod tests {
         assert!(combine_ranked(1, n_embd, 1, &[1.0, 2.0], &[0], &tmp, &mut out).is_err());
         assert!(combine_ranked(1, n_embd, 1, &[1.0], &[0], &tmp, &mut out[..n_embd - 1]).is_err());
         combine_ranked(1, n_embd, 1, &[1.0], &[0], &tmp, &mut out).unwrap();
+    }
+
+    #[test]
+    fn validate_batch_routes_rejects_inconsistent_plans() {
+        use crate::moe::MoeExpertGroup;
+
+        // batch=2, topk=2, 4 experts:
+        // token0 -> [2, 0], token1 -> [2, 1]
+        // grouped pairs: expert0:[t0], expert1:[t1], expert2:[t0,t1]
+        let valid = MoeLayerRoutes {
+            topk: 2,
+            tokens: 2,
+            pairs: 4,
+            token_ids: vec![0, 1, 0, 1],
+            pair_of: vec![2, 0, 3, 1],
+            weights: vec![0.6, 0.4, 0.7, 0.3],
+            groups: vec![
+                MoeExpertGroup {
+                    expert: 0,
+                    pair_start: 0,
+                    pair_len: 1,
+                },
+                MoeExpertGroup {
+                    expert: 1,
+                    pair_start: 1,
+                    pair_len: 1,
+                },
+                MoeExpertGroup {
+                    expert: 2,
+                    pair_start: 2,
+                    pair_len: 2,
+                },
+            ],
+        };
+        validate_batch_routes(&valid, 2, 4).unwrap();
+
+        let mut bad = valid.clone();
+        bad.tokens = 1;
+        assert!(validate_batch_routes(&bad, 2, 4).is_err());
+
+        let mut bad = valid.clone();
+        bad.topk = 1;
+        assert!(validate_batch_routes(&bad, 2, 4).is_err());
+
+        let mut bad = valid.clone();
+        bad.pairs = 3;
+        assert!(validate_batch_routes(&bad, 2, 4).is_err());
+
+        let mut bad = valid.clone();
+        bad.token_ids.pop();
+        assert!(validate_batch_routes(&bad, 2, 4).is_err());
+
+        let mut bad = valid.clone();
+        bad.pair_of.pop();
+        assert!(validate_batch_routes(&bad, 2, 4).is_err());
+
+        let mut bad = valid.clone();
+        bad.weights.pop();
+        assert!(validate_batch_routes(&bad, 2, 4).is_err());
+
+        let mut bad = valid.clone();
+        bad.token_ids[2] = 2; // out of range for batch=2
+        assert!(validate_batch_routes(&bad, 2, 4).is_err());
+
+        let mut bad = valid.clone();
+        bad.pair_of[0] = 4; // out of range for 4 pairs
+        assert!(validate_batch_routes(&bad, 2, 4).is_err());
+
+        let mut bad = valid.clone();
+        bad.groups[1].pair_start = 2; // gap / non-contiguous
+        assert!(validate_batch_routes(&bad, 2, 4).is_err());
+
+        let mut bad = valid.clone();
+        bad.groups[2].pair_len = 1; // leaves pair 3 uncovered
+        assert!(validate_batch_routes(&bad, 2, 4).is_err());
+
+        let mut bad = valid.clone();
+        bad.groups[2].expert = 4; // out of range for 4 experts
+        assert!(validate_batch_routes(&bad, 2, 4).is_err());
+
+        let mut bad = valid.clone();
+        bad.groups[0].pair_len = 0; // empty group
+        assert!(validate_batch_routes(&bad, 2, 4).is_err());
+
+        let mut bad = valid.clone();
+        bad.groups[2].pair_len = 3; // overruns pair count
+        assert!(validate_batch_routes(&bad, 2, 4).is_err());
+    }
+
+    fn ref_rmsnorm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+        let n = x.len();
+        let mut ss = 0f32;
+        for &v in x {
+            ss += v * v;
+        }
+        let scale = 1.0 / (ss / n as f32 + eps).sqrt();
+        (0..n).map(|i| x[i] * scale * w[i]).collect()
+    }
+
+    fn ref_silu(x: f32) -> f32 {
+        x / (1.0 + (-x).exp())
+    }
+
+    fn ref_rope(
+        v: &mut [f32],
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        pos: usize,
+        freqs: &[f32],
+    ) {
+        let half = rope_dim / 2;
+        for h in 0..n_heads {
+            let base = h * head_dim;
+            for i in 0..half {
+                let theta = pos as f64 * freqs[i] as f64;
+                let (sin, cos) = theta.sin_cos();
+                let c = cos as f32;
+                let s = sin as f32;
+                let x0 = v[base + i];
+                let x1 = v[base + i + half];
+                v[base + i] = x0 * c - x1 * s;
+                v[base + i + half] = x0 * s + x1 * c;
+            }
+        }
+    }
+
+    fn ref_softmax(v: &mut [f32]) {
+        if v.iter().any(|x| x.is_nan()) {
+            v.fill(0.0);
+            return;
+        }
+        let mut pos_inf = 0usize;
+        let mut m = f32::NEG_INFINITY;
+        for &x in v.iter() {
+            if x == f32::INFINITY {
+                pos_inf += 1;
+            } else if x > m {
+                m = x;
+            }
+        }
+        if pos_inf > 0 {
+            let w = 1.0 / pos_inf as f32;
+            for x in v.iter_mut() {
+                *x = if *x == f32::INFINITY { w } else { 0.0 };
+            }
+            return;
+        }
+        if !m.is_finite() {
+            v.fill(0.0);
+            return;
+        }
+        let mut s = 0f32;
+        for x in v.iter_mut() {
+            let e = (*x - m).exp();
+            *x = e;
+            s += e;
+        }
+        if s > 0.0 {
+            let inv = 1.0 / s;
+            for x in v.iter_mut() {
+                *x *= inv;
+            }
+        }
+    }
+
+    /// Independent full-forward reference implementing the historical
+    /// token-by-token CPU MoE sequence directly from GGUF rows (`matvec_view`
+    /// per projection, old per-expert FFN loop, manual f16 KV attention,
+    /// ranked `ffn_out += w * tmp`, output norm/head and logit transforms).
+    /// Shares no Runner wiring, so a bug common to the optimized single-token
+    /// and batched paths still fails the test.
+    fn ref_forward_logits(
+        gguf: &loki_gguf::GgufFile,
+        cfg: &crate::config::ModelConfig,
+        tokens: &[u32],
+    ) -> Vec<Vec<f32>> {
+        let n_embd = cfg.n_embd;
+        let n_layer = cfg.n_layer;
+        let kd = cfg.key_len;
+        let vd = cfg.value_len;
+        let kv_dim = cfg.n_head_kv * kd;
+        let v_dim = cfg.n_head_kv * vd;
+        let q_dim = cfg.n_head * kd;
+        let o_dim = cfg.n_head * vd;
+        let ffe = cfg.n_ff_expert;
+        let ne = cfg.n_expert;
+        let (freqs, _) = crate::forward::build_rope_freqs(cfg);
+        let mut k_cache: Vec<Vec<Vec<f32>>> = vec![Vec::new(); n_layer];
+        let mut v_cache: Vec<Vec<Vec<f32>>> = vec![Vec::new(); n_layer];
+        let mut out = Vec::with_capacity(tokens.len());
+        for (pos, &token) in tokens.iter().enumerate() {
+            let mut x = gguf
+                .tensor_row_f32("token_embd.weight", token as usize)
+                .unwrap();
+            assert_eq!(x.len(), n_embd);
+            for l in 0..n_layer {
+                let lp = format!("blk.{l}.");
+                let attn_norm = gguf.tensor_f32(&format!("{lp}attn_norm.weight")).unwrap();
+                let norm = ref_rmsnorm(&x, &attn_norm, cfg.rms_eps);
+                let mut q = vec![0f32; q_dim];
+                let mut k = vec![0f32; kv_dim];
+                let mut v = vec![0f32; v_dim];
+                let qv = mat_view(gguf, &format!("{lp}attn_q.weight")).unwrap();
+                let kv = mat_view(gguf, &format!("{lp}attn_k.weight")).unwrap();
+                let vv = mat_view(gguf, &format!("{lp}attn_v.weight")).unwrap();
+                matvec_view(&qv, 0, &norm, &mut q).unwrap();
+                matvec_view(&kv, 0, &norm, &mut k).unwrap();
+                matvec_view(&vv, 0, &norm, &mut v).unwrap();
+                ref_rope(&mut q, cfg.n_head, kd, cfg.rope_dim, pos, &freqs);
+                ref_rope(&mut k, cfg.n_head_kv, kd, cfg.rope_dim, pos, &freqs);
+                k_cache[l].push(
+                    k.iter()
+                        .map(|&val| half::f16::from_f32(val).to_f32())
+                        .collect(),
+                );
+                v_cache[l].push(
+                    v.iter()
+                        .map(|&val| half::f16::from_f32(val).to_f32())
+                        .collect(),
+                );
+                let scale = 1.0 / (kd as f32).sqrt();
+                let n = pos + 1;
+                let group = cfg.gqa_group();
+                let mut attn = vec![0f32; o_dim];
+                for h in 0..cfg.n_head {
+                    let kvh = h / group;
+                    let qh = &q[h * kd..(h + 1) * kd];
+                    let mut scores = vec![0f32; n];
+                    for t in 0..n {
+                        let kb = &k_cache[l][t][kvh * kd..(kvh + 1) * kd];
+                        let mut dot = 0f32;
+                        for i in 0..kd {
+                            dot += qh[i] * kb[i];
+                        }
+                        scores[t] = dot * scale;
+                    }
+                    ref_softmax(&mut scores);
+                    let oh = &mut attn[h * vd..(h + 1) * vd];
+                    oh.fill(0.0);
+                    for t in 0..n {
+                        let w = scores[t];
+                        if w == 0.0 {
+                            continue;
+                        }
+                        let vb = &v_cache[l][t][kvh * vd..(kvh + 1) * vd];
+                        for i in 0..vd {
+                            oh[i] += w * vb[i];
+                        }
+                    }
+                }
+                let mut attn_out = vec![0f32; n_embd];
+                let ov = mat_view(gguf, &format!("{lp}attn_output.weight")).unwrap();
+                matvec_view(&ov, 0, &attn, &mut attn_out).unwrap();
+                for i in 0..n_embd {
+                    x[i] += attn_out[i];
+                }
+
+                let ffn_norm = gguf.tensor_f32(&format!("{lp}ffn_norm.weight")).unwrap();
+                let norm2 = ref_rmsnorm(&x, &ffn_norm, cfg.rms_eps);
+                let mut router_logits = vec![0f32; ne];
+                let rv = mat_view(gguf, &format!("{lp}ffn_gate_inp.weight")).unwrap();
+                matvec_view(&rv, 0, &norm2, &mut router_logits).unwrap();
+                let mut routes: Vec<(u32, f32)> = Vec::new();
+                crate::moe::route_logits(&mut router_logits, cfg.n_expert_used, &mut routes);
+                let gate_view = mat_view(gguf, &format!("{lp}ffn_gate_exps.weight")).unwrap();
+                let up_view = mat_view(gguf, &format!("{lp}ffn_up_exps.weight")).unwrap();
+                let down_view = mat_view(gguf, &format!("{lp}ffn_down_exps.weight")).unwrap();
+                let mut gate_buf = vec![0f32; ffe];
+                let mut up_buf = vec![0f32; ffe];
+                let mut act_buf = vec![0f32; ffe];
+                let mut tmp = vec![0f32; n_embd];
+                let mut ffn_out = vec![0f32; n_embd];
+                for &(e, w) in &routes {
+                    let e = e as usize;
+                    matvec_view(&gate_view, e * ffe, &norm2, &mut gate_buf).unwrap();
+                    matvec_view(&up_view, e * ffe, &norm2, &mut up_buf).unwrap();
+                    for i in 0..ffe {
+                        act_buf[i] = ref_silu(gate_buf[i]) * up_buf[i];
+                    }
+                    matvec_view(&down_view, e * n_embd, &act_buf, &mut tmp).unwrap();
+                    for i in 0..n_embd {
+                        ffn_out[i] += w * tmp[i];
+                    }
+                }
+                for i in 0..n_embd {
+                    x[i] += ffn_out[i];
+                }
+            }
+            let output_norm = gguf.tensor_f32("output_norm.weight").unwrap();
+            let norm = ref_rmsnorm(&x, &output_norm, cfg.rms_eps);
+            let head_name = if gguf.tensor("output.weight").is_some() {
+                "output.weight"
+            } else {
+                "token_embd.weight"
+            };
+            let head_view = mat_view(gguf, head_name).unwrap();
+            let mut logits = vec![0f32; cfg.n_vocab];
+            matvec_view(&head_view, 0, &norm, &mut logits).unwrap();
+            if let Some(s) = cfg.logit_scale {
+                for val in logits.iter_mut() {
+                    *val *= s;
+                }
+            }
+            if let Some(cap) = cfg.final_logit_softcap {
+                for val in logits.iter_mut() {
+                    *val = cap * (*val / cap).tanh();
+                }
+            }
+            out.push(logits);
+        }
+        out
+    }
+
+    #[test]
+    fn moe_cpu_independent_full_forward_reference_matches_runner_bits() {
+        let tiny = |tied: bool, scale: Option<f32>, softcap: Option<f32>| TinyMoeSpec {
+            n_layer: 1,
+            n_expert: 4,
+            n_expert_used: 2,
+            n_embd: 8,
+            n_ff_expert: 16,
+            n_head: 1,
+            n_head_kv: 1,
+            key_len: 8,
+            value_len: 8,
+            rope_dim: 8,
+            n_vocab: 16,
+            context_length: 32,
+            tied_output: tied,
+            logit_scale: scale,
+            final_logit_softcap: softcap,
+            ..TinyMoeSpec::small("mixtral", GgmlType::F32)
+        };
+        for (tag, spec) in [
+            ("tiny-plain", tiny(false, None, None)),
+            ("tiny-tied-transforms", tiny(true, Some(0.75), Some(10.0))),
+        ] {
+            let (gguf, cfg) = write_tiny_moe_model_in_memory(tag, &spec);
+            let gguf = Arc::new(gguf);
+            if spec.tied_output {
+                assert!(gguf.tensor("output.weight").is_none());
+            } else {
+                assert!(gguf.tensor("output.weight").is_some());
+            }
+            assert_eq!(cfg.logit_scale, spec.logit_scale);
+            assert_eq!(cfg.final_logit_softcap, spec.final_logit_softcap);
+            let prompt = vec![1u32, 2, 3, 4, 5];
+            let expected = ref_forward_logits(&gguf, &cfg, &prompt);
+            let capacity = 32usize;
+
+            // Single-token decode loop vs independent reference.
+            let mut dec =
+                Runner::new(Arc::clone(&gguf), cfg.clone(), capacity, KvCacheType::F16).unwrap();
+            for (i, &token) in prompt.iter().enumerate() {
+                let logits = dec.forward_token(token, i).unwrap();
+                assert_bits_eq(
+                    logits,
+                    &expected[i],
+                    &format!("{tag} independent ref decode pos {i}"),
+                );
+            }
+            // Batched prefill last logits vs independent reference.
+            let mut pre =
+                Runner::new(Arc::clone(&gguf), cfg.clone(), capacity, KvCacheType::F16).unwrap();
+            let last = pre.prefill_batch(&prompt, 0, true).unwrap().unwrap();
+            assert_bits_eq(
+                &last,
+                expected.last().unwrap(),
+                &format!("{tag} independent ref prefill"),
+            );
+            // Batched verify rows vs independent reference.
+            let mut ver =
+                Runner::new(Arc::clone(&gguf), cfg.clone(), capacity, KvCacheType::F16).unwrap();
+            let rows = ver.verify_batch(&prompt, 0).unwrap();
+            let flat: Vec<f32> = expected.iter().flatten().copied().collect();
+            assert_bits_eq(&rows, &flat, &format!("{tag} independent ref verify"));
+        }
+    }
+
+    #[test]
+    fn moe_cpu_tied_output_and_logit_transforms_match_reference_bits() {
+        for (tag, mut spec) in [
+            (
+                "qwen3moe-tied-f32",
+                TinyMoeSpec::small("qwen3moe", GgmlType::F32),
+            ),
+            (
+                "mixtral-tied-q8",
+                TinyMoeSpec::small("mixtral", GgmlType::Q8_0),
+            ),
+        ] {
+            spec.tied_output = true;
+            spec.logit_scale = Some(0.8);
+            spec.final_logit_softcap = Some(15.0);
+            let (gguf, cfg) = write_tiny_moe_model_in_memory(tag, &spec);
+            assert!(gguf.tensor("output.weight").is_none());
+            assert_eq!(cfg.logit_scale, Some(0.8));
+            assert_eq!(cfg.final_logit_softcap, Some(15.0));
+            let gguf = Arc::new(gguf);
+            let prompt = prompt_of(40, cfg.n_vocab);
+            for kv_type in [KvCacheType::F16, KvCacheType::Int8] {
+                assert_prefill_matches_reference(
+                    &gguf,
+                    &cfg,
+                    kv_type,
+                    &prompt,
+                    &format!("{tag} {kv_type:?}"),
+                );
+                assert_prefix_matches_reference(
+                    &gguf,
+                    &cfg,
+                    kv_type,
+                    1,
+                    &prompt,
+                    &format!("{tag} {kv_type:?} prefix"),
+                );
+            }
+        }
     }
 
     fn assert_prefill_matches_reference(

@@ -16,7 +16,7 @@ disk yet, so all performance numbers below are explicitly synthetic and are not 
 | `Runner::verify_batch` (MoE) | sequential `forward_inner` per token | same batched chunks for all candidate rows + exact batched output head (`[tokens, n_vocab]`) |
 | `Runner::forward_prefix_hidden_batch` (MoE) | sequential `forward_prefix_hidden` per token | same batched chunks for layers `0..n_layers` (including `n_layers = 0`) for hybrid CPU/GPU prefix |
 | Single-token MoE FFN decode | per-ranked-expert `matvec_view` gate, up, SiLU loop, down, `ffn_out += w*tmp` (3·topk pool dispatches) | one fused gate+up+SiLU phase across all routed pairs + one fused down phase across all pairs (2 dispatches when large enough), reusable per-pair scratch, ranked combine |
-| Scratch | per-expert `ffn_gate/up/act/expert_tmp` | reusable `MoeBatchScratch` (batch up to 32 tokens × topk pairs) and per-pair decode scratch in `Scratch`; all sizes are checked for overflow |
+| Scratch | per-expert `ffn_gate/up/act/expert_tmp` | reusable `MoeBatchScratch` (batch up to 32 tokens × topk pairs) and per-pair decode scratch in `Scratch`; MoE/batch/scratch vector size products use `checked_mul` and return `EngineError::Inference` on overflow (base lengths such as `capacity`/`n_vocab` are allocated as-is) |
 
 New code lives in `crates/loki-engine/src/cpu_moe.rs`; `forward.rs` wires it into the decode block,
 the batched chunk pipeline, and the three `Runner` batch entry points. `moe.rs` routing code
@@ -64,32 +64,45 @@ arithmetic order is preserved rather than approximated:
 
 - `crates/loki-engine/src/cpu_moe.rs`
   - `matmul_batch_exact_view` / `matmul_batch_exact_ex`: exact row-wise batched matmul
-    (row-parallel above `PARALLEL_MIN_BYTES`), with shape/bounds validation.
+    (row-parallel above `PARALLEL_MIN_BYTES`), with shape/bounds validation; zero output rows are
+    accepted only for an exhausted range (`row_start == view.rows`), never silently ignored for a
+    non-empty matrix.
   - `expert_pairs_ffn`: grouped two-phase expert MLP with input validation (matrix widths/rows,
-    token/expert ids, norm/act/tmp lengths and checked size products). Parallelizes each phase when
-    estimated weight bytes `>= MOE_PARALLEL_MIN_BYTES` (192 KiB = 1.5× the dense 128 KiB threshold,
-    so tiny single-token fixtures stay serial while medium/large experts fan out).
+    token/expert ids, norm/act/tmp lengths and checked size products; zero routed pairs is a no-op
+    only after the token/norm/scratch contract validates). Parallelizes each phase when estimated
+    weight bytes `>= MOE_PARALLEL_MIN_BYTES` (192 KiB = 1.5× the dense 128 KiB threshold, so tiny
+    single-token fixtures stay serial while medium/large experts fan out).
   - `combine_ranked`: ranked per-token combine with route-index validation.
+  - `validate_batch_routes`: defensive one-pass invariant check on a `MoeLayerRoutes` plan before
+    it indexes scratch (`tokens == batch`, `pairs == batch * topk`, token_ids/pair_of/weights
+    lengths, in-range token/pair/expert ids, non-empty contiguous ascending groups covering every
+    pair) returning `EngineError::Inference` instead of panicking on stale/invalid data.
   - `moe_batch_ffn`: one layer's batched MoE FFN: exact router matmul, `plan_layer_routes`,
-    per-pair `pair_expert` map from ascending expert groups, `expert_pairs_ffn`, `combine_ranked`;
-    writes `ffn_out` (`[batch, n_embd]`) without touching `x`.
-  - `batch_scratch_lens` / `MoeBatchScratch`: checked scratch sizing
+    `validate_batch_routes`, per-pair `pair_expert` map from ascending expert groups,
+    `expert_pairs_ffn`, `combine_ranked`; writes `ffn_out` (`[batch, n_embd]`) without touching
+    `x`.
+  - `batch_scratch_lens` / `MoeBatchScratch`: checked MoE scratch sizing
     (`pairs = 32 * topk`, `router = 32 * n_expert`, `act = pairs * n_ff_expert`,
     `tmp = pairs * n_embd`, overflow -> `EngineError::Inference`).
 - `crates/loki-engine/src/forward.rs`
   - `Scratch` owns per-pair decode buffers (`moe_pair_expert`, `moe_pair_token`,
-    `moe_weights`, `moe_pair_of`, `moe_act`, `moe_tmp`) built with checked multiplication.
+    `moe_weights`, `moe_pair_of`, `moe_act`, `moe_tmp`) built with checked multiplication
+    (including q/k/v/o widths and `capacity * key_len/value_len`; base lengths like `n_vocab` /
+    `capacity` are allocated directly).
   - `forward_layers` MoE block: router `matvec` -> `route_logits` -> fill per-pair scratch ->
     `expert_pairs_ffn` -> `combine_ranked` -> residual add.
   - `run_batch_chunk`: no longer asserts dense-only; attention projections choose
     `matmul_batch_exact_ex` for MoE (dense still uses `matmul_batch_ex` with `prefer_reuse`), and
     the FFN block dispatches to `moe_batch_ffn` for MoE or the unchanged dense FFN path.
   - `prefill_batch`, `verify_batch`, `forward_prefix_hidden_batch`: MoE fallbacks removed;
-    `verify_batch` uses exact batched output head for MoE; `BatchScratch::new` returns checked
-    errors and allocates MoE scratch only for MoE models (dense FFN buffers only for dense).
+    `verify_batch` uses exact batched output head for MoE; `BatchScratch::new` / `Scratch::new`
+    return checked errors for their vector size products and allocate MoE scratch only for MoE
+    models (dense FFN buffers only for dense).
 - `crates/loki-engine/src/lib.rs`: declares the private `cpu_moe` module.
 - `crates/loki-engine/src/test_support.rs`: `TinyMoeSpec.byte_vocab` builds a SentencePiece byte
-  vocabulary (`<0x00>`..) so CLI benchmarks can tokenize text prompts on synthetic fixtures;
+  vocabulary (`<0x00>`.. plus a final `▁` space token, `add_space_prefix=false`) so text prompts
+  encode one token per ASCII byte on synthetic benchmark fixtures; `TinyMoeSpec` also supports
+  `tied_output` (omits `output.weight`), `logit_scale`, and `final_logit_softcap`, and
   `write_tiny_moe_model_to` writes a fixture to an explicit path for the manual bench writer.
 
 ## Performance (synthetic only)
@@ -97,28 +110,30 @@ arithmetic order is preserved rather than approximated:
 Fixture generated by the ignored test
 `cpu_moe::tests::write_synthetic_moe_bench_fixture`
 (`cargo test --release -p loki-engine write_synthetic_moe_bench_fixture -- --ignored --nocapture`,
-writes `%TEMP%\loki-synth-moe-q4k-bench.gguf`, 11,118,784 bytes):
+writes `%TEMP%\loki-synth-moe-q4k-bench.gguf`, 11,118,848 bytes):
 
 - Synthetic `qwen3moe` Q4_K (all matrices Q4_K, norms F32; standard dense like attention/router
   included but no real-model structure): `n_layer=4`, `n_expert=8`, `n_expert_used=2`,
   `n_embd=256`, `n_ff_expert=768`, `n_head=4`, `n_head_kv=2`, `key_len=64`, `value_len=64`,
-  `rope_dim=64`, `n_vocab=128`, `context_length=256`, byte-tokenizer vocab, seed `0x5EED1234`,
-  qk_norm on.
-- Prompt (119 byte tokens): `The capital of France is the city of Paris. It is the largest city
-  in Europe and the second largest in the world, and it has many famous landmarks.`
+  `rope_dim=64`, `n_vocab=128`, `context_length=256`, byte-tokenizer vocab (one token per ASCII
+  byte incl. a `▁` space token), seed `0x5EED1234`, qk_norm on.
+- Prompt (147 byte tokens / 147 ASCII bytes):
+  `The capital of France is the city of Paris. It is the largest city in Europe and the second
+  largest in the world, and it has many famous landmarks.`
 - Command: `bench <fixture> --device cpu --prompt <above> --max-tokens 64 --ctx-size 256 --runs 5`
-  (JSON stats, default `LOKI_THREADS` = 12 workers on the Ryzen 9 7950X). Baseline binary is the
+  (JSON stats; default `LOKI_THREADS` = 12 total threads = caller + 11 pool workers on the Ryzen 9
+  7950X, since the pool caps total threads at `min(logical CPUs, 12)`). Baseline binary is the
   master `40ccd0c` release build (`loki_cpumoe_baseline.exe`); new binary is this branch's
   `target\release\loki.exe`.
 
 | Metric (median of 5 runs) | Baseline `40ccd0c` | `feat/cpu-moe` | Speedup |
 |---|---:|---:|---:|
-| Prefill 119 tokens | 129.740 ms (1.090 ms/tok, ~917 tok/s) | 35.709 ms (0.300 ms/tok, ~3332 tok/s) | **3.63×** |
-| Decode 64 tokens | 73.793 ms (1.153 ms/tok, 867.3 tok/s) | 26.011 ms (0.406 ms/tok, 2460.5 tok/s) | **2.84×** |
+| Prefill 147 tokens | 165.304 ms (1.125 ms/tok, ~889 tok/s) | 45.339 ms (0.308 ms/tok, ~3242 tok/s) | **3.65×** |
+| Decode 64 tokens | 74.393 ms (1.162 ms/tok, 860.3 tok/s) | 27.657 ms (0.432 ms/tok, 2314.1 tok/s) | **2.69×** |
 
 - Greedy output check on the same synthetic fixture/prompt (`run --device cpu --greedy
   --max-tokens 16 --ctx-size 256`): baseline and new binaries emitted the **same 16 tokens**
-  through the 119-token prompt (4 chunks: 32+32+32+23) and 16 decode steps.
+  through the 147-token prompt (5 chunks: 32+32+32+32+19) and 16 decode steps.
 - Why the synthetic speedup is large: at this fixture size each old per-expert matrix is
   ~108 KiB (< 128 KiB pool threshold), so the old decode path ran all gate/up/down matvecs
   serially; the fused phases exceed the pool threshold and also collapse 3·topk dispatches per
@@ -135,42 +150,57 @@ writes `%TEMP%\loki-synth-moe-q4k-bench.gguf`, 11,118,784 bytes):
   baseline and new: ` Paris. It is the largest city in Europe and the second largest in the
   world. It is also the capital of the`.
 
-## Tests added (10; 9 runnable + 1 ignored bench helper)
+## Tests added (13; 12 runnable + 1 ignored bench helper)
 
-`crates/loki-engine/src/cpu_moe.rs` (`cpu_moe::tests`, 9 tests):
+`crates/loki-engine/src/cpu_moe.rs` (`cpu_moe::tests`, 12 tests: 11 runnable + 1 ignored):
 
 1. `matmul_batch_exact_matches_per_token_matvec_bits` — bit-exact `matmul_batch_exact_view` vs
    per-token `matvec_view` for F32/F16/Q8_0/Q4_K, batches 1/2/7/16 (parallel path) and a small
    serial row-start boundary.
-2. `matmul_batch_exact_rejects_bad_shapes` — validation errors and last-row boundary.
+2. `matmul_batch_exact_rejects_bad_shapes` — validation errors, zero-row rejection unless
+   `row_start == rows`, and last-row boundary.
 3. `grouped_expert_ffn_matches_naive_per_token_reference_bits` — grouped `expert_pairs_ffn` +
-   `combine_ranked` vs naive per-token/per-expert `matvec_view` loop bitwise for 8 geometry/type
-   cases: F32/F16/Q8_0/Q4_K, tokens 1/3/8, topk 2/4, Q4_K 256-width, plus single-token ranked
-   decode layout.
+   `combine_ranked` vs naive per-token/per-expert `matvec_view` loop bitwise for 9 geometry/type
+   cases: F32/F16/Q8_0/Q4_K, tokens 1/3/8, topk 2/4, Q4_K 256-width, single-token ranked decode
+   layout, and a (256 embd, 512 ffe, F32, tokens=1) case large enough that both fused phases
+   cross `MOE_PARALLEL_MIN_BYTES` (serial-vs-parallel single-token fused path bit-exact).
 4. `expert_ffn_and_combine_validate_bounds` — expert/token index, norm/scratch length, pair
-   length, combine pair/tmp length errors.
-5. `moe_cpu_batch_prefill_verify_and_prefix_match_per_token_bits` — 76+ fixture combos across
+   length, zero-pairs contract validation (bad norm/tokens rejected; valid zero-pairs no-op),
+   combine pair/tmp length errors.
+5. `validate_batch_routes_rejects_inconsistent_plans` — valid plan accepted; wrong token/topk/pair
+   counts, route array lengths, out-of-range token/pair/expert ids, non-contiguous/empty groups,
+   uncovered pairs and group overrun rejected.
+6. `moe_cpu_independent_full_forward_reference_matches_runner_bits` — an independent test-local
+   full-forward reference (raw GGUF rows + `matvec_view` for every projection, manual RMSNorm/RoPE/
+   f16 KV attention/softmax, historical per-token per-expert MoE FFN loop with ranked
+   `ffn_out += w*tmp`, output norm/head, logit scale/softcap) matches `Runner` single-token
+   decode, `prefill_batch` last logits, and `verify_batch` rows bitwise on plain and
+   tied-output+scale+softcap tiny fixtures.
+7. `moe_cpu_tied_output_and_logit_transforms_match_reference_bits` — tied output (`output.weight`
+   absent) with `logit_scale=0.8` / `final_logit_softcap=15.0` on `qwen3moe` F32 and `mixtral`
+   Q8_0 across f16/int8 KV: prefill/verify/prefix logits + KV snapshots bit-exact.
+8. `moe_cpu_batch_prefill_verify_and_prefix_match_per_token_bits` — 88 fixture combos across
    `qwen3moe`/`mixtral` × F32/Q8_0/Q4_K × f16/int8 KV × prompt lengths 1/7/32/33/65 (Q4_K
    1/33/40): `prefill_batch` last logits + KV snapshot, `verify_batch` every row + KV snapshot,
    `forward_prefix_hidden_batch` hidden states + KV snapshot for `n_layers` 0/1/full, all asserted
    bit-exact against per-token `forward_token` / `forward_prefix_hidden` loops.
-6. `moe_cpu_prefix_cache_and_decode_match_reference_bits` — nonzero `start_pos` (5-token prefix +
+9. `moe_cpu_prefix_cache_and_decode_match_reference_bits` — nonzero `start_pos` (5-token prefix +
    40-token chunked tail) prefill + KV snapshot bit-exact; single-token decode vs
    `verify_batch`/`prefill_batch`/reference across the three source quant types and both KV types.
-7. `moe_cpu_topk4_all_experts_and_small_expert_counts_match_reference` — topk=4 over 8 experts,
-   all-experts topk=4 over 4, and topk=2 over 2 experts; prefill/verify/prefix parity both KV
-   types.
-8. `moe_scratch_sizing_detects_overflow_and_dense_is_none` — checked batch scratch sizes overflow
-   errors and dense `None`.
-9. `write_synthetic_moe_bench_fixture` (`#[ignore]`) — writes the synthetic Q4_K fixture for
-   manual CLI benchmarking.
-10. `generate::tests::moe_cpu_engine_greedy_matches_per_token_reference_cache_snapshot_speculative`
+10. `moe_cpu_topk4_all_experts_and_small_expert_counts_match_reference` — topk=4 over 8 experts,
+    all-experts topk=4 over 4, and topk=2 over 2 experts; prefill/verify/prefix parity both KV
+    types.
+11. `moe_scratch_sizing_detects_overflow_and_dense_is_none` — checked batch scratch sizes overflow
+    errors and dense `None`.
+12. `write_synthetic_moe_bench_fixture` (`#[ignore]`) — writes the synthetic Q4_K fixture for
+    manual CLI benchmarking.
+13. `generate::tests::moe_cpu_engine_greedy_matches_per_token_reference_cache_snapshot_speculative`
     — end-to-end CPU MoE `Engine` greedy tokens equal a per-token `Runner::forward_token` greedy
     reference; prompt-cache repeat/erase; slot snapshot save/erase/restore; speculative
     prompt-lookup decoding uses grouped `verify_batch` and produces identical tokens.
 
-Full workspace: 406 unit/integration tests pass + 2 `loki-io` doctests = 408 test cases
-(engine 212 passed of 213, 1 ignored bench helper); all existing 397 tests pass unchanged,
+Full workspace: 409 unit/integration tests pass + 2 `loki-io` doctests = 411 passing test cases
+(engine 215 passed of 216, 1 ignored bench helper); all existing 397 tests pass unchanged,
 including the RTX 4080 GPU MoE tests (which use `Runner::prefill_batch`/hybrid CPU prefix as the
 oracle and still pass because the grouped CPU path is bit-exact with the old per-token path).
 `cargo fmt --all -- --check`, `cargo check --workspace --all-targets` (zero warnings),
