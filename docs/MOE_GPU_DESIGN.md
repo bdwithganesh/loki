@@ -3,7 +3,9 @@
 Design for Loki (pure-Rust GGUF engine, wgpu 0.20/WGSL, Windows 11 + RTX 4080 16 GB, 100 GB RAM,
 NVMe). Target: MoE models (`qwen3moe`, `mixtral` now; later real target files DeepSeek /
 MiMo-V2.6-Flash / MiniMax-M3.1-Flash / GLM-5.3-Flash / Qwen4-35B-A3B once formats are known).
-Current MoE is CPU-only; GPU backend rejects `is_moe`.
+Status: Phase 1 (`40ccd0c`), Phase 2A raw GGML expert storage, and CPU MoE grouped/batched prefill
++ fused decode (`b8ab804`, `docs/MOE_CPU.md`) are merged at master `9bc5e3f`; this blueprint is
+kept for design rationale and history.
 
 ## Scope (Phase 1, one agent worktree)
 
@@ -23,9 +25,11 @@ existing `qwen3moe`/`mixtral` semantics and existing GPU weight formats `f16`/`f
   cols % 32 == 0, f16 requires even cols).
 - Deferred (Phase 2A+): raw WGSL expert kernels for additional GGML types beyond
   Q4_K/Q5_K/Q6_K/Q8_0/Q4_0/Q5_0, device-side routing/resident fast path, MD multi-slot batching
-  for MoE, prefetch/prediction, disk tier (`--moe-expert-dir`), CPU MoE AVX2/grouped-prefill
-  optimizations, real-arch adapters (shared experts, sigmoid/group routing, MLA, dense lead
-  layers, per-layer expert widths, etc.).
+  for MoE, prefetch/prediction, disk tier (`--moe-expert-dir`), real-arch adapters (shared
+  experts, sigmoid/group routing, MLA, dense lead layers, per-layer expert widths, etc.). CPU MoE
+  grouped/batched prefill+verify and fused decode are implemented (`docs/MOE_CPU.md`, merged at
+  `9bc5e3f` from `b8ab804`); remaining CPU MoE deferrals are AVX2-fused gate+up, multi-token quant
+  row-reuse, and real-model benchmarks.
 
 ### Parity contract
 1. **Cache invariance (bit-exact):** same model/device/KV type/execution mode → GPU MoE logits
@@ -443,24 +447,28 @@ during integration and the independent audit:
   `loki-gguf` Q4_K/Q5_K (6-bit scale/min unpack), Q6_K (signed 6-bit ql/qh/sc), Q8_0 (f16*d*i8),
   Q4_0 ((q-8)*d), Q5_0 (qh bit + (q-16)*d) in f32; unaligned block bytes use byte/u16/u32 row-base
   helpers for 2-mod-4 block offsets.
-- **Verification/tests (merged with `b8ab804` CPU MoE):** the branch adds 22 tests over `40ccd0c`
-  (20 engine incl. 6 audit follow-ups, 1 CLI, 1 serve); combined with the 54 Phase 1 MoE tests
-  already in `40ccd0c`, the merged tree has 76 MoE GPU Phase 1 + Phase 2A tests plus master's 12
-  runnable CPU MoE tests (+1 ignored bench writer). Merged workspace: **431 unit/integration
-  tests pass + 2 `loki-io` doctests = 433 passing test cases, 1 ignored helper** (engine 235
-  passed of 236, CLI 12, serve 54, ...). New Phase 2A + audit tests cover raw layout/padding/sizes
-  at multi-block (e=512/ffe=768) and padded 32-block (e=96/96) rows, raw copy exactness + malformed
-  metadata/row-width errors, per-layer mixed-type Auto fallback / explicit Raw errors,
-  auto/raw/packed resolution, raw stats/serde legacy, raw planner slot budgets/breakdown and
-  0-GPU-layer plans, RTX 4080 raw solo cache invariance + tightened CPU parity (prefill <=1e-2,
-  decode <=1.5e-2; near-tie rule both CPU+GPU margins <= min(5e-3, 2*diff); greedy floor >=5/6),
+- **Verification/tests (merged at `9bc5e3f` with `b8ab804` CPU MoE):** the branch adds 23 tests
+  over `40ccd0c` (21 engine incl. 6 audit follow-ups and 1 polish regression for `raw_moe` up-type
+  K dims, 1 CLI, 1 serve); combined with the 54 Phase 1 MoE tests already in `40ccd0c`, the merged
+  tree has 77 MoE GPU Phase 1 + Phase 2A tests plus master's 12 runnable CPU MoE tests (+1 ignored
+  bench writer). Merged workspace: **432 unit/integration tests pass + 2 `loki-io` doctests = 434
+  passing test cases, 1 ignored helper** (engine 236 passed of 237, CLI 12, serve 54, ...). New
+  Phase 2A + audit tests cover raw layout/padding/sizes at multi-block (e=512/ffe=768) and padded
+  32-block (e=96/96) rows, raw copy exactness + malformed metadata/row-width errors, per-layer
+  mixed-type Auto fallback / explicit Raw errors, `raw_moe` K dims including `up_ty`, auto/raw/packed
+  resolution, raw stats/serde legacy, raw planner slot budgets/breakdown and 0-GPU-layer plans,
+  RTX 4080 raw solo cache invariance + tightened CPU parity (prefill <=1e-2, decode <=1.5e-2;
+  near-tie rule both CPU+GPU margins <= min(5e-3, 2*diff); greedy floor >=5/6), finite-checked
+  `max_abs_diff`/`assert_argmax_close`/`top2_margin` with per-row CPU/GPU finiteness assertions,
   batch prefill/verify with f16/int8 KV + CPU verify-row/chunked parity, forced multi-wave/shard
-  all types, mixed hybrid suffix + int8 snapshot, poison + copy-failure-after-acquire poisoning,
-  Q6_K negative-scale and handcrafted edge-block kernel-vs-`quant.rs` parity, multi-slot
-  interleaved decode/sibling poison, engine Auto raw vs explicit packed labels/stats, CLI
+  all types, mixed hybrid suffix + int8 snapshot, poison + copy-failure-after-acquire poisoning
+  (hook stays armed on hit-only waves), Q6_K negative-scale and handcrafted edge-block
+  kernel-vs-`quant.rs` parity (per layer/expert/tensor block phase, reduced extreme scales),
+  multi-slot interleaved decode/sibling poison, engine Auto raw vs explicit packed labels/stats, CLI
   `--moe-expert-format`, and serve `/props` raw stats. Measured merged-fixture slots: mixed
   Q4_K/Q6_K 765952 B vs 2359296 B f16 (3.08x smaller; Q4_K 3.56x, Q5_K 2.91x, Q6_K 2.44x, Q8_0
   1.85x, Q4_0 3.43x, Q5_0 2.82x); planner e=256 fixture remains 128000 B vs 393216 B (3.07x);
-  CPU prefill diffs 0.0013-0.0066, decode max 0.0022-0.0101; handcrafted edge blocks <=0.0018
-  prefill except extreme Q6_K decode amplification 0.0273 (bound 0.04). No real MoE model
-  throughput claims; raw kernels for other GGML types remain deferred.
+  CPU prefill diffs 0.0013-0.0066, decode max 0.0022-0.0101; handcrafted edge blocks measured
+  prefill 0.000882-0.002981 and decode max 0.001209-0.005166 (bounds 8e-3 prefill / 1.5e-2 decode,
+  ~2.7-2.9x worst-case headroom; argmax 7/7, floor >=6/7). No real MoE model throughput claims;
+  raw kernels for other GGML types remain deferred.

@@ -9,10 +9,10 @@ files/format/architectures are inspected.
 **All target models are MoE-based** (mixture-of-experts — sparse expert FFN, likely with shared
 experts/MLA or GQA attention; verify per-file metadata). Implication: the critical path for
 these models is full **MoE support in Loki**, especially GPU MoE + expert cache tiering (host
-RAM + `loki-io` disk tier), because current master's MoE path is CPU-only (GPU backend rejects
-`is_moe`).
+RAM + `loki-io` disk tier). Phase 1 GPU MoE, Phase 2A raw expert storage, and grouped/batched CPU
+MoE are merged at `9bc5e3f`; real target checkpoints are still not downloaded or benchmarked.
 
-**Update — Phase 1 landed on branch `feat/moe-gpu` (see `docs/MOE_GPU.md`):** GPU MoE execution
+**Update - Phase 1 merged at `9bc5e3f` (from `40ccd0c`; see `docs/MOE_GPU.md`):** GPU MoE execution
 for `qwen3moe`/`mixtral` plus a host-authoritative LRU GPU expert cache (`--moe-expert-cache-mib`,
 sharded pool, wave pinning, pack-from-mmap on misses, `/props` `moe_cache`), verified bit-exactly
 on synthetic tiny MoE fixtures for f16/f32/q8_0 GPU formats (F32/Q8_0/Q4_K sources), f16/int8 KV,
@@ -25,7 +25,7 @@ files are still not downloaded, so format/arch inspection remains the first step
 Attention/KV, tokenizer and quant-type support for each specific arch follow once the real files
 are inspected.
 
-**Update - CPU MoE optimizations landed on branch `feat/cpu-moe` (merged to master; see
+**Update - CPU MoE optimizations merged at `9bc5e3f` (from `b8ab804`; see
 `docs/MOE_CPU.md`):** CPU MoE (the semantic oracle/fallback) now batches `prefill_batch`,
 `verify_batch` and `forward_prefix_hidden_batch` in 32-token chunks with exact per-row batched
 projections, shared `plan_layer_routes`, grouped-by-expert FFN in two fused row-parallel phases
@@ -39,7 +39,7 @@ KV, chunks/tails, speculative verify, prompt cache and snapshots. Synthetic Q4_K
 adapters, exact multi-token quant row-reuse for MoE prefill, raw K-quant WGSL GPU expert kernels
 for types beyond Phase 2A below, device-side routing, disk expert tier.
 
-**Update - Phase 2A raw GGML expert storage landed on branch `feat/moe-rawquant` (see
+**Update - Phase 2A raw GGML expert storage merged at `9bc5e3f` (see
 `docs/MOE_GPU.md`):** `--moe-expert-format auto|raw|f16|f32|q8_0` selects raw GGML expert pool slots
 (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q4_0`, `Q5_0`; gate/up same type, down any supported raw type,
 e.g. Q4_K_M gate/up `Q4_K` + down `Q6_K`) copied verbatim from the GGUF mmap and decoded by
@@ -53,8 +53,10 @@ unsupported/misaligned/mixed-layout experts; explicit `raw` errors clearly. Veri
 fixtures (all six raw types + mixed Q4_K/Q6_K with multi-block and padded rows: bit-exact cache
 invariance full vs tiny/topk, batch prefill/verify with f16/int8 KV + CPU verify-row/chunked
 parity, forced multi-wave and `[2,2,1]` multi-shard, int8 KV snapshot, hybrid suffix, real
-raw-copy-failure poison/fail-stop, Q6_K negative scales and handcrafted edge blocks vs
-`quant.rs` dequant, multi-slot interleaved decode/sibling poison, tightened CPU parity; engine
+raw-copy-failure poison/fail-stop (hit-only waves leave the copy hook armed), Q6_K negative scales
+and handcrafted edge blocks vs `quant.rs` dequant (measured prefill 0.000882-0.002981, decode
+max 0.001209-0.005166; bounds 8e-3/1.5e-2; argmax 7/7, floor >=6/7), non-finite-rejecting
+parity diffs, multi-slot interleaved decode/sibling poison, tightened CPU parity; engine
 Auto raw vs explicit packed labels/stats; serve `/props` raw stats). Still deferred:
 raw kernels for other GGML types (Q2_K/Q3_K/Q4_1/Q5_1/IQ*/etc.), real model downloads/benchmarks,
 device-side routing/resident fast path, expert prefetch/disk tier, real-arch adapters (shared

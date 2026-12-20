@@ -1036,8 +1036,6 @@ impl GpuRunner {
                     "MoE expert cache pack failed: {err}"
                 )));
             }
-            #[cfg(test)]
-            let injected_copy_error = cache_state.test_fail_copy.take();
             let keys: Vec<u32> = wave
                 .iter()
                 .map(|g| base_key.checked_add(g.expert).unwrap_or(u32::MAX))
@@ -1066,9 +1064,12 @@ impl GpuRunner {
                             &mut cache_state.pack_scratch,
                         ),
                         ExpertStorageMode::Raw(_) => {
+                            // Consume the test-only copy-failure hook only when
+                            // a raw miss actually copies after cache acquire;
+                            // hit-only waves must leave it armed.
                             #[cfg(test)]
-                            if let Some(err) = &injected_copy_error {
-                                return Err(EngineError::Inference(err.clone()));
+                            if let Some(err) = cache_state.test_fail_copy.take() {
+                                return Err(EngineError::Inference(err));
                             }
                             copy_expert_raw(
                                 cfg,
@@ -1697,6 +1698,29 @@ mod tests {
         }
     }
 
+    /// Max absolute elementwise difference between two logit slices.
+    /// Panics on length mismatch, non-finite inputs, or non-finite diffs so
+    /// NaN can never be silently dropped (unlike `f32::max`, which ignores NaN).
+    pub(super) fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len(), "max_abs_diff: logits length mismatch");
+        a.iter().zip(b.iter()).fold(0f32, |acc, (&x, &y)| {
+            assert!(
+                x.is_finite() && y.is_finite(),
+                "max_abs_diff: non-finite logits {x} vs {y}"
+            );
+            let d = (x - y).abs();
+            assert!(
+                d.is_finite(),
+                "max_abs_diff: non-finite diff for {x} vs {y}"
+            );
+            if d > acc {
+                d
+            } else {
+                acc
+            }
+        })
+    }
+
     pub(super) fn greedy_argmax(v: &[f32]) -> u32 {
         let mut best = 0usize;
         for i in 1..v.len() {
@@ -2159,11 +2183,7 @@ mod tests_more {
             }
         }
         let a_logits = agpu.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
-        let max0 = h_logits
-            .iter()
-            .zip(a_logits.iter())
-            .map(|(x, y)| (x - y).abs())
-            .fold(0f32, f32::max);
+        let max0 = max_abs_diff(&h_logits, &a_logits);
         assert!(
             max0 <= 2e-2,
             "hybrid vs all-GPU prefill max diff {max0} exceeds tolerance"
@@ -2179,11 +2199,7 @@ mod tests_more {
                 .unwrap()
                 .to_vec();
             let al = agpu.forward_token(tok, pos).unwrap().to_vec();
-            let md = hl
-                .iter()
-                .zip(al.iter())
-                .map(|(x, y)| (x - y).abs())
-                .fold(0f32, f32::max);
+            let md = max_abs_diff(&hl, &al);
             assert!(md <= 2e-2, "hybrid vs all-GPU step {step} max diff {md}");
             let ht = greedy_argmax(&hl);
             let at = greedy_argmax(&al);
@@ -2266,11 +2282,7 @@ mod tests_more {
             let prompt = prompt_tokens(6);
             let cpu_pre = cpu.prefill_batch(&prompt, 0, true).unwrap().unwrap();
             let gpu_pre = gpu.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
-            let md = cpu_pre
-                .iter()
-                .zip(gpu_pre.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0f32, f32::max);
+            let md = max_abs_diff(&cpu_pre, &gpu_pre);
             assert!(
                 md <= tol,
                 "{arch} {fmt:?} prefill max diff {md} > tolerance {tol}"
@@ -2285,11 +2297,7 @@ mod tests_more {
                 let pos = prompt.len() + step;
                 let cl = cpu.forward_token(tok, pos).unwrap().to_vec();
                 let gl = gpu.forward_token(tok, pos).unwrap().to_vec();
-                let md = cl
-                    .iter()
-                    .zip(gl.iter())
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0f32, f32::max);
+                let md = max_abs_diff(&cl, &gl);
                 assert!(
                     md <= tol,
                     "{arch} {fmt:?} step {step} max diff {md} > tolerance {tol}"
@@ -2778,26 +2786,12 @@ mod tests_audit {
             Runner::new(Arc::clone(&q4_gguf), q4_cfg.clone(), 64, KvCacheType::F16).unwrap();
         let cpu_f_pre = cpu_f32.prefill_batch(&prompt, 0, true).unwrap().unwrap();
         let cpu_q_pre = cpu_q4.prefill_batch(&prompt, 0, true).unwrap().unwrap();
-        let cpu_max_pre = cpu_f_pre
-            .iter()
-            .zip(cpu_q_pre.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
-        let max_pre = f_pre
-            .iter()
-            .zip(q_pre.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
+        let cpu_max_pre = max_abs_diff(&cpu_f_pre, &cpu_q_pre);
+        let max_pre = max_abs_diff(&f_pre, &q_pre);
         let mut max_dec = 0f32;
         let mut greedy_eq = usize::from(greedy_argmax(&f_pre) == greedy_argmax(&q_pre));
         for i in 0..decode.len() {
-            max_dec = max_dec.max(
-                f_dec[i]
-                    .iter()
-                    .zip(q_dec[i].iter())
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0f32, f32::max),
-            );
+            max_dec = max_dec.max(max_abs_diff(&f_dec[i], &q_dec[i]));
             greedy_eq += usize::from(greedy_argmax(&f_dec[i]) == greedy_argmax(&q_dec[i]));
         }
         eprintln!(
@@ -2876,11 +2870,7 @@ mod tests_audit {
         let mut cpu_sq = Runner::new(Arc::clone(&sq8_gguf), sq8_cfg.clone(), 64, kv).unwrap();
         let cpu_sf_pre = cpu_sf.prefill_batch(&prompt, 0, true).unwrap().unwrap();
         let cpu_sq_pre = cpu_sq.prefill_batch(&prompt, 0, true).unwrap().unwrap();
-        let cpu_q8_max = cpu_sf_pre
-            .iter()
-            .zip(cpu_sq_pre.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
+        let cpu_q8_max = max_abs_diff(&cpu_sf_pre, &cpu_sq_pre);
         let mut max_q8 = s_q8_max_diff(&sf_pre, &sq_pre, &sf_dec, &sq_dec);
         eprintln!(
             "Q8_0 source vs F32 source (F16 GPU weights): max diff {max_q8} (CPU ref {cpu_q8_max})"
@@ -2931,18 +2921,9 @@ mod tests_audit {
     }
 
     fn s_q8_max_diff(a_pre: &[f32], b_pre: &[f32], a_dec: &[Vec<f32>], b_dec: &[Vec<f32>]) -> f32 {
-        let mut md = a_pre
-            .iter()
-            .zip(b_pre.iter())
-            .map(|(x, y)| (x - y).abs())
-            .fold(0f32, f32::max);
+        let mut md = max_abs_diff(a_pre, b_pre);
         for (a, b) in a_dec.iter().zip(b_dec.iter()) {
-            md = md.max(
-                a.iter()
-                    .zip(b.iter())
-                    .map(|(x, y)| (x - y).abs())
-                    .fold(0f32, f32::max),
-            );
+            md = md.max(max_abs_diff(a, b));
         }
         md
     }
@@ -3142,9 +3123,11 @@ mod tests_raw {
     }
 
     pub(super) fn top2_margin(v: &[f32]) -> f32 {
+        assert!(v.len() >= 2, "top2_margin requires at least two logits");
         let mut best = f32::NEG_INFINITY;
         let mut second = f32::NEG_INFINITY;
         for &x in v {
+            assert!(x.is_finite(), "top2_margin: non-finite logit {x}");
             if x > best {
                 second = best;
                 best = x;
@@ -3152,7 +3135,12 @@ mod tests_raw {
                 second = x;
             }
         }
-        best - second
+        let margin = best - second;
+        assert!(
+            margin.is_finite(),
+            "top2_margin: non-finite margin {margin} (best {best}, second {second})"
+        );
+        margin
     }
 
     /// Argmax/greedy parity: a mismatch is allowed only for a near tie where
@@ -3163,6 +3151,19 @@ mod tests_raw {
         gpu: &[f32],
         max_abs_diff: f32,
     ) -> bool {
+        assert_eq!(cpu.len(), gpu.len(), "{what}: logits length mismatch");
+        assert!(
+            cpu.iter().all(|v| v.is_finite()),
+            "{what}: non-finite CPU logits"
+        );
+        assert!(
+            gpu.iter().all(|v| v.is_finite()),
+            "{what}: non-finite GPU logits"
+        );
+        assert!(
+            max_abs_diff.is_finite() && max_abs_diff >= 0.0,
+            "{what}: invalid max abs diff {max_abs_diff}"
+        );
         let ct = greedy_argmax(cpu);
         let gt = greedy_argmax(gpu);
         if ct == gt {
@@ -3271,11 +3272,7 @@ mod tests_raw {
             // CPU reference parity on the conditioned tiny fixture.
             let mut cpu = Runner::new(Arc::clone(&gguf), cfg.clone(), 64, kv).unwrap();
             let cpu_pre = cpu.prefill_batch(&prompt, 0, true).unwrap().unwrap();
-            let pre_diff = cpu_pre
-                .iter()
-                .zip(pre_ref.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0f32, f32::max);
+            let pre_diff = max_abs_diff(&cpu_pre, &pre_ref);
             assert!(
                 pre_diff <= 1e-2,
                 "{tag}: raw GPU vs CPU prefill max diff {pre_diff} > 1e-2"
@@ -3286,11 +3283,7 @@ mod tests_raw {
                 let pos = prompt.len() + step;
                 let cl = cpu.forward_token(dtok, pos).unwrap().to_vec();
                 let gl = &dec_ref[step];
-                let d = cl
-                    .iter()
-                    .zip(gl.iter())
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0f32, f32::max);
+                let d = max_abs_diff(&cl, gl);
                 max_dec_diff = max_dec_diff.max(d);
                 assert!(
                     d <= 1.5e-2,
@@ -3304,11 +3297,7 @@ mod tests_raw {
             let mut gpu_g = full.create_runner(0).unwrap();
             let cpu_pre_g = cpu_g.prefill_batch(&prompt, 0, true).unwrap().unwrap();
             let gpu_pre_g = gpu_g.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
-            let pre_g_diff = cpu_pre_g
-                .iter()
-                .zip(gpu_pre_g.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0f32, f32::max);
+            let pre_g_diff = max_abs_diff(&cpu_pre_g, &gpu_pre_g);
             assert_argmax_close(
                 &format!("{tag}: greedy prefill"),
                 &cpu_pre_g,
@@ -3321,11 +3310,7 @@ mod tests_raw {
                 let pos = prompt.len() + step;
                 let cl = cpu_g.forward_token(tok, pos).unwrap().to_vec();
                 let gl = gpu_g.forward_token(tok, pos).unwrap().to_vec();
-                let d = cl
-                    .iter()
-                    .zip(gl.iter())
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0f32, f32::max);
+                let d = max_abs_diff(&cl, &gl);
                 assert!(
                     d <= 1.5e-2,
                     "{tag}: greedy parity step {step} max diff {d} > 1.5e-2"
@@ -3419,6 +3404,16 @@ mod tests_raw_more {
                     full_budget(),
                 );
                 let (pre_ref, dec_ref) = run_solo(&full, &prompt, &decode);
+                assert!(
+                    pre_ref.iter().all(|v| v.is_finite()),
+                    "{tag} {kv:?} batch prefill non-finite"
+                );
+                for (i, row) in dec_ref.iter().enumerate() {
+                    assert!(
+                        row.iter().all(|v| v.is_finite()),
+                        "{tag} {kv:?} batch decode {i} non-finite"
+                    );
+                }
                 let tiny = moe_shared_storage(
                     &gguf,
                     &cfg,
@@ -3467,17 +3462,17 @@ mod tests_raw_more {
                 let mut rt = tiny_v.create_runner(0).unwrap();
                 let rt_pre = rt.prefill_tokens(&prefix, 0, true).unwrap().unwrap();
                 assert_bits_eq(&rf_pre, &rt_pre, &format!("{tag} {kv:?} verify prefill"));
+                assert!(
+                    rf_pre.iter().all(|v| v.is_finite()),
+                    "{tag} {kv:?} verify prefill non-finite"
+                );
                 let mut cpu_verify_rows: Option<Vec<f32>> = None;
                 if kv == KvCacheType::F16 {
                     // CPU parity on batch prefill + verify rows (a few rows),
                     // not just GPU cache invariance.
                     let mut cpu = Runner::new(Arc::clone(&gguf), cfg.clone(), 64, kv).unwrap();
                     let cpu_pre = cpu.prefill_batch(&prefix, 0, true).unwrap().unwrap();
-                    let d = cpu_pre
-                        .iter()
-                        .zip(rf_pre.iter())
-                        .map(|(a, b)| (a - b).abs())
-                        .fold(0f32, f32::max);
+                    let d = max_abs_diff(&cpu_pre, &rf_pre);
                     assert!(d <= 1e-2, "{tag} batch verify prefill CPU diff {d}");
                     let _ =
                         assert_argmax_close(&format!("{tag} verify prefill"), &cpu_pre, &rf_pre, d);
@@ -3486,11 +3481,7 @@ mod tests_raw_more {
                         let mut cpu_b =
                             Runner::new(Arc::clone(&gguf), cfg.clone(), 64, kv).unwrap();
                         let cpu_batch = cpu_b.prefill_batch(&prompt, 0, true).unwrap().unwrap();
-                        let bd = cpu_batch
-                            .iter()
-                            .zip(pre_ref.iter())
-                            .map(|(a, b)| (a - b).abs())
-                            .fold(0f32, f32::max);
+                        let bd = max_abs_diff(&cpu_batch, &pre_ref);
                         assert!(bd <= 2e-2, "{tag} chunked CPU batch prefill diff {bd}");
                         let _ = assert_argmax_close(
                             &format!("{tag} chunked batch prefill"),
@@ -3507,6 +3498,10 @@ mod tests_raw_more {
                     assert_eq!(rows_f.len(), b * cfg.n_vocab);
                     assert_eq!(rows_t.len(), b * cfg.n_vocab);
                     assert_bits_eq(&rows_f, &rows_t, &format!("{tag} {kv:?} verify rows={b}"));
+                    assert!(
+                        rows_f.iter().all(|v| v.is_finite()),
+                        "{tag} {kv:?} verify rows={b} non-finite"
+                    );
                     if b == 4 {
                         rows_f4 = Some(rows_f.clone());
                     }
@@ -3519,11 +3514,7 @@ mod tests_raw_more {
                     for row in 0..4 {
                         let c = &cpu_rows[row * cfg.n_vocab..(row + 1) * cfg.n_vocab];
                         let g = &gpu_rows[row * cfg.n_vocab..(row + 1) * cfg.n_vocab];
-                        let d = c
-                            .iter()
-                            .zip(g.iter())
-                            .map(|(a, b)| (a - b).abs())
-                            .fold(0f32, f32::max);
+                        let d = max_abs_diff(c, g);
                         assert!(
                             d <= 1.5e-2,
                             "{tag} verify row {row} CPU vs GPU diff {d} > 1.5e-2"
@@ -3667,6 +3658,10 @@ mod tests_raw_more {
         let kv = KvCacheType::F16;
         let all = moe_shared_storage(&gguf, &cfg, fmt, storage, kv, 1, cfg.n_layer, full_budget());
         let (pre_ref, _) = run_solo(&all, &prompt, &decode);
+        assert!(
+            pre_ref.iter().all(|v| v.is_finite()),
+            "raw hybrid prefill reference non-finite"
+        );
 
         // Hybrid raw suffix: 1 GPU layer (last) + 1 CPU prefix layer.
         let hybrid = Arc::new(
@@ -3699,22 +3694,22 @@ mod tests_raw_more {
             }
         }
         assert_eq!(h_logits.len(), cfg.n_vocab);
-        let max_pre = h_logits
-            .iter()
-            .zip(pre_ref.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
+        assert!(
+            h_logits.iter().all(|v| v.is_finite()),
+            "raw hybrid prefill non-finite"
+        );
+        let max_pre = max_abs_diff(&h_logits, &pre_ref);
         assert!(max_pre <= 1e-2, "raw hybrid prefill diff {max_pre}");
         let _ = assert_argmax_close("raw hybrid prefill", &h_logits, &pre_ref, max_pre);
         // Greedy-token parity: feed the same greedily chosen tokens to the
         // hybrid raw suffix runner and an all-GPU raw runner.
         let mut all_g = all.create_runner(0).unwrap();
         let all_pre = all_g.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
-        let d_all_pre = h_logits
-            .iter()
-            .zip(all_pre.iter())
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max);
+        assert!(
+            all_pre.iter().all(|v| v.is_finite()),
+            "raw hybrid all-GPU prefill non-finite"
+        );
+        let d_all_pre = max_abs_diff(&h_logits, &all_pre);
         let _ = assert_argmax_close(
             "raw hybrid vs all-GPU prefill",
             &h_logits,
@@ -3733,11 +3728,11 @@ mod tests_raw_more {
                 .unwrap()
                 .to_vec();
             let al = all_g.forward_token(tok, pos).unwrap().to_vec();
-            let d = hl
-                .iter()
-                .zip(al.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0f32, f32::max);
+            assert!(
+                hl.iter().all(|v| v.is_finite()) && al.iter().all(|v| v.is_finite()),
+                "raw hybrid step {step} non-finite logits"
+            );
+            let d = max_abs_diff(&hl, &al);
             max_dec = max_dec.max(d);
             assert!(d <= 2e-2, "raw hybrid vs all-GPU step {step} diff {d}");
             if assert_argmax_close(&format!("raw hybrid greedy step {step}"), &hl, &al, d) {
@@ -3787,7 +3782,11 @@ mod tests_raw_more {
         let l1 = r1.forward_token(next, prompt.len()).unwrap().to_vec();
         assert_bits_eq(&l0, &l1, "raw mixed + int8 KV restored runner");
         assert_eq!(pre0.len(), cfg.n_vocab);
-        assert!(pre0.iter().all(|v| v.is_finite()) && l0.iter().all(|v| v.is_finite()));
+        assert!(pre0.iter().all(|v| v.is_finite()));
+        assert!(
+            l0.iter().all(|v| v.is_finite()) && l1.iter().all(|v| v.is_finite()),
+            "raw mixed + int8 KV restored logits non-finite"
+        );
         let st = s1.moe_cache_stats().unwrap();
         assert_eq!(st.storage.as_deref(), Some("raw"));
         assert_eq!(st.gate_type.as_deref(), Some("Q4_K"));
@@ -3849,6 +3848,59 @@ mod tests_raw_more {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (gguf, cfg, storage) =
             fixture("raw-copy-poison", GgmlType::Q4_K, GgmlType::Q6_K, 512, 768);
+
+        // Hit-only waves must not consume the copy-failure hook: warm a full
+        // cache until every key is resident, arm the hook, then run a step
+        // that only hits cached experts.
+        let warm = moe_shared_storage(
+            &gguf,
+            &cfg,
+            GpuWeightFormat::F16,
+            storage,
+            KvCacheType::F16,
+            1,
+            cfg.n_layer,
+            full_budget(),
+        );
+        let mut warm_runner = warm.create_runner(0).unwrap();
+        warm_runner
+            .prefill_tokens(&[1, 2, 3, 4, 5, 6], 0, false)
+            .unwrap();
+        let all_keys = warm.moe_cache_stats().unwrap().slots as u64;
+        let mut pos = 6usize;
+        while warm.moe_cache_stats().unwrap().misses < all_keys {
+            assert!(pos < 48, "fixture never routed all expert keys");
+            let logits = warm_runner
+                .forward_token(((pos * 7 + 3) % 61) as u32 + 1, pos)
+                .unwrap();
+            assert!(
+                logits.iter().all(|v| v.is_finite()),
+                "warm decode logits non-finite"
+            );
+            pos += 1;
+        }
+        let before = warm.moe_cache_stats().unwrap();
+        assert!(warm.set_test_moe_copy_failure(Some(
+            "hit-only wave must not consume copy-failure hook".into()
+        )));
+        let hit_logits = warm_runner.forward_token(5, pos).unwrap();
+        assert!(
+            hit_logits.iter().all(|v| v.is_finite()),
+            "hit-only decode logits non-finite"
+        );
+        let after = warm.moe_cache_stats().unwrap();
+        assert_eq!(after.misses, before.misses, "{after:?}");
+        assert_eq!(after.uploads, before.uploads, "{after:?}");
+        assert!(after.poisoned.is_none(), "{after:?}");
+        {
+            let state = warm.moe.as_ref().unwrap().state.lock().unwrap();
+            assert!(
+                state.test_fail_copy.is_some(),
+                "hit-only wave consumed the copy-failure hook"
+            );
+        }
+        warm.clear_test_moe_copy_failure();
+
         let shared = moe_shared_storage(
             &gguf,
             &cfg,
@@ -3906,13 +3958,6 @@ mod tests_raw_edge {
         }
     }
 
-    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
-        a.iter()
-            .zip(b.iter())
-            .map(|(x, y)| (x - y).abs())
-            .fold(0f32, f32::max)
-    }
-
     #[test]
     fn moe_gpu_raw_q6k_negative_scales_and_multiblock_parity() {
         if skip("moe_gpu_raw_q6k_negative_scales_and_multiblock_parity") {
@@ -3962,7 +4007,16 @@ mod tests_raw_edge {
         let decode = decode_tokens(6);
         let full = moe_shared_storage(&gguf, &cfg, fmt, storage, kv, 1, cfg.n_layer, full_budget());
         let (pre_ref, dec_ref) = run_solo(&full, &prompt, &decode);
-        assert!(pre_ref.iter().all(|v| v.is_finite()));
+        assert!(
+            pre_ref.iter().all(|v| v.is_finite()),
+            "Q6_K neg-sc prefill non-finite"
+        );
+        for (i, row) in dec_ref.iter().enumerate() {
+            assert!(
+                row.iter().all(|v| v.is_finite()),
+                "Q6_K neg-sc decode {i} non-finite"
+            );
+        }
         for (slots, cache) in [
             (1u32, layout.slot_bytes),
             (
@@ -3988,6 +4042,10 @@ mod tests_raw_edge {
         // CPU parity against quant.rs signed-scale dequantization.
         let mut cpu = Runner::new(Arc::clone(&gguf), cfg.clone(), 64, kv).unwrap();
         let cpu_pre = cpu.prefill_batch(&prompt, 0, true).unwrap().unwrap();
+        assert!(
+            cpu_pre.iter().all(|v| v.is_finite()),
+            "Q6_K neg-sc CPU prefill non-finite"
+        );
         let pre_diff = max_abs_diff(&cpu_pre, &pre_ref);
         assert!(
             pre_diff <= 1e-2,
@@ -4000,6 +4058,10 @@ mod tests_raw_edge {
                 .forward_token(dtok, prompt.len() + step)
                 .unwrap()
                 .to_vec();
+            assert!(
+                cl.iter().all(|v| v.is_finite()),
+                "Q6_K neg-sc CPU decode {step} non-finite"
+            );
             let d = max_abs_diff(&cl, &dec_ref[step]);
             max_dec = max_dec.max(d);
             assert!(d <= 1.5e-2, "Q6_K neg-sc decode {step} diff {d} > 1.5e-2");
@@ -4073,23 +4135,59 @@ mod tests_raw_edge {
             // `loki_gguf::quant::dequantize_block`; GPU raw kernels must match.
             let mut cpu = Runner::new(Arc::clone(&gguf), cfg.clone(), 64, kv).unwrap();
             let cpu_pre = cpu.prefill_batch(&prompt, 0, true).unwrap().unwrap();
+            assert!(
+                cpu_pre.iter().all(|v| v.is_finite()),
+                "{tag}: non-finite handcrafted CPU prefill"
+            );
             let pre_diff = max_abs_diff(&cpu_pre, &pre_ref);
             assert!(
-                pre_diff <= 2e-2,
-                "{tag} handcrafted CPU prefill diff {pre_diff} > 2e-2"
+                pre_diff <= 8e-3,
+                "{tag} handcrafted CPU prefill diff {pre_diff} > 8e-3"
             );
+            let mut greedy_eq = usize::from(assert_argmax_close(
+                &format!("{tag} handcrafted prefill"),
+                &cpu_pre,
+                &pre_ref,
+                pre_diff,
+            ));
             let mut max_dec = 0f32;
             for (step, &dtok) in decode.iter().enumerate() {
                 let cl = cpu
                     .forward_token(dtok, prompt.len() + step)
                     .unwrap()
                     .to_vec();
+                assert!(
+                    cl.iter().all(|v| v.is_finite()),
+                    "{tag}: non-finite handcrafted CPU decode {step}"
+                );
                 let d = max_abs_diff(&cl, &dec_ref[step]);
                 max_dec = max_dec.max(d);
-                assert!(d <= 4e-2, "{tag} handcrafted decode {step} diff {d} > 4e-2");
+                assert!(
+                    d <= 1.5e-2,
+                    "{tag} handcrafted decode {step} diff {d} > 1.5e-2"
+                );
+                if assert_argmax_close(
+                    &format!("{tag} handcrafted decode {step}"),
+                    &cl,
+                    &dec_ref[step],
+                    d,
+                ) {
+                    greedy_eq += 1;
+                } else {
+                    eprintln!(
+                        "{tag}: near-tie handcrafted decode {step} argmax mismatch (max diff {d}, limit {})",
+                        5e-3f32.min(2.0 * d)
+                    );
+                }
             }
+            assert!(
+                greedy_eq >= 6,
+                "{tag}: handcrafted argmax parity only {greedy_eq}/{} (need >= 6)",
+                decode.len() + 1
+            );
             eprintln!(
-                "{tag} handcrafted edge blocks: prefill diff {pre_diff}, decode max {max_dec}"
+                "{tag} handcrafted edge blocks: prefill diff {pre_diff}, decode max {max_dec}, argmax {greedy_eq}/{}",
+                decode.len() + 1
             );
         }
     }

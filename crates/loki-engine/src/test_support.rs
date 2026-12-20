@@ -172,7 +172,8 @@ impl TinyMoeSpec {
         up_ty: GgmlType,
         down_ty: GgmlType,
     ) -> Self {
-        let needs_k = gate_ty.block_size() == 256 || down_ty.block_size() == 256;
+        let needs_k =
+            gate_ty.block_size() == 256 || up_ty.block_size() == 256 || down_ty.block_size() == 256;
         let (e, ffe) = if needs_k { (256, 256) } else { (64, 128) };
         Self::raw_moe_with_dims(arch, gate_ty, up_ty, down_ty, e, ffe)
     }
@@ -256,8 +257,13 @@ fn str_array(values: Vec<String>) -> Value {
 
 /// Handcrafted raw GGML block for kernel-vs-`quant.rs` tests, independent of
 /// the in-repo quantizer: includes blocks with zero `d`, negative Q6_K scales,
-/// high `qh` bits, and extreme signed values. Every 4th block (`idx % 4 == 3`)
-/// has `d = 0` (all-zero dequantized values).
+/// high `qh` bits, and extreme signed values/nibbles. Every 4th block
+/// (`idx % 4 == 3`) has `d = 0` (all-zero dequantized values). Block scales
+/// are deliberately small (e.g. Q6_K `d = 5e-5` with i8 sub-block scales
+/// spanning `-128..127`) so extreme scale/quant patterns stay bounded while
+/// still exercising sign extension and worst-case magnitudes. Callers vary
+/// `block_idx` per layer/expert/tensor so edge patterns do not repeat in
+/// lockstep.
 fn handcrafted_raw_block(ty: GgmlType, block_idx: usize) -> Result<Vec<u8>, String> {
     let zero_d = block_idx % 4 == 3;
     let mut blk = vec![0u8; ty.type_size()];
@@ -266,8 +272,8 @@ fn handcrafted_raw_block(ty: GgmlType, block_idx: usize) -> Result<Vec<u8>, Stri
     };
     match ty {
         GgmlType::Q4_K => {
-            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.0008 });
-            put_f16(&mut blk, 2, if zero_d { 0.0 } else { 0.0003 });
+            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.0002 });
+            put_f16(&mut blk, 2, if zero_d { 0.0 } else { 0.00008 });
             let scales = [
                 0x12u8, 0x23, 0x34, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x0F, 0xF0, 0x55,
             ];
@@ -277,8 +283,8 @@ fn handcrafted_raw_block(ty: GgmlType, block_idx: usize) -> Result<Vec<u8>, Stri
             }
         }
         GgmlType::Q5_K => {
-            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.0006 });
-            put_f16(&mut blk, 2, if zero_d { 0.0 } else { 0.0002 });
+            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.00015 });
+            put_f16(&mut blk, 2, if zero_d { 0.0 } else { 0.00005 });
             let scales = [
                 0x21u8, 0x43, 0x65, 0x07, 0x89, 0xAB, 0xCD, 0xEF, 0x19, 0x2A, 0x3B, 0x4C,
             ];
@@ -311,17 +317,17 @@ fn handcrafted_raw_block(ty: GgmlType, block_idx: usize) -> Result<Vec<u8>, Stri
                 0x82, 0xCC, 0xF0,
             ];
             blk[192..208].copy_from_slice(&sc);
-            put_f16(&mut blk, 208, if zero_d { 0.0 } else { 0.0002 });
+            put_f16(&mut blk, 208, if zero_d { 0.0 } else { 0.00005 });
         }
         GgmlType::Q8_0 => {
-            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.002 });
+            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.0005 });
             let qs: [i8; 8] = [-128, -127, -64, -1, 0, 1, 63, 127];
             for (i, l) in blk[2..34].iter_mut().enumerate() {
                 *l = qs[(i + block_idx) % qs.len()] as u8;
             }
         }
         GgmlType::Q4_0 => {
-            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.01 });
+            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.0025 });
             let qs = [
                 0x00u8, 0xFF, 0x88, 0x77, 0x0F, 0xF0, 0x5A, 0xA5, 0x3C, 0xC3, 0x11, 0xEE, 0x99,
                 0x66, 0x24, 0xDB,
@@ -331,7 +337,7 @@ fn handcrafted_raw_block(ty: GgmlType, block_idx: usize) -> Result<Vec<u8>, Stri
             }
         }
         GgmlType::Q5_0 => {
-            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.002 });
+            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.0005 });
             let qh: u32 = if block_idx % 2 == 0 {
                 0xAAAA_5555
             } else {
@@ -355,7 +361,11 @@ fn handcrafted_raw_block(ty: GgmlType, block_idx: usize) -> Result<Vec<u8>, Stri
     Ok(blk)
 }
 
-fn handcrafted_raw_tensor(ty: GgmlType, numel: usize) -> Result<Vec<u8>, String> {
+fn handcrafted_raw_tensor(
+    ty: GgmlType,
+    numel: usize,
+    block_offset: usize,
+) -> Result<Vec<u8>, String> {
     let bs = ty.block_size();
     if numel % bs != 0 {
         return Err(format!(
@@ -365,7 +375,7 @@ fn handcrafted_raw_tensor(ty: GgmlType, numel: usize) -> Result<Vec<u8>, String>
     let blocks = numel / bs;
     let mut out = Vec::with_capacity(blocks * ty.type_size());
     for b in 0..blocks {
-        out.extend_from_slice(&handcrafted_raw_block(ty, b)?);
+        out.extend_from_slice(&handcrafted_raw_block(ty, block_offset.wrapping_add(b))?);
     }
     Ok(out)
 }
@@ -503,10 +513,29 @@ fn build_tiny_moe_gguf(spec: &TinyMoeSpec) -> Result<Vec<u8>, String> {
                              name: &str,
                              dims: &[u64],
                              values: &[f32],
-                             ty: GgmlType|
+                             ty: GgmlType,
+                             layer: usize,
+                             kind: usize|
      -> Result<(), String> {
         let data = if spec.handcrafted_raw_blocks {
-            handcrafted_raw_tensor(ty, values.len()).map_err(|e| format!("tensor '{name}': {e}"))?
+            if values.len() % ne != 0 {
+                return Err(format!(
+                    "tensor '{name}': expert element count {} not divisible by n_expert {ne}",
+                    values.len()
+                ));
+            }
+            let per_expert = values.len() / ne;
+            let mut data = Vec::new();
+            for expert in 0..ne {
+                // Seed each (layer, expert, tensor) with its own block offset
+                // so zero-d/negative-scale/qh patterns vary per expert and
+                // tensor instead of repeating in lockstep.
+                let block_offset = ((layer * 3 + 1) * 37 + expert * 53 + kind * 71) % 256;
+                let part = handcrafted_raw_tensor(ty, per_expert, block_offset)
+                    .map_err(|e| format!("tensor '{name}' expert {expert}: {e}"))?;
+                data.extend_from_slice(&part);
+            }
+            data
         } else {
             let mut data = loki_gguf::quant_convert::encode_f32(values, ty)
                 .map_err(|e| format!("tensor '{name}': {e}"))?;
@@ -618,6 +647,8 @@ fn build_tiny_moe_gguf(spec: &TinyMoeSpec) -> Result<Vec<u8>, String> {
             &[e as u64, ffe as u64, ne as u64],
             &seeded_values(exps, lseed ^ 0x51, 0.10),
             expert_gate_ty,
+            l,
+            0,
         )?;
         add_expert_tensor(
             &mut b,
@@ -625,6 +656,8 @@ fn build_tiny_moe_gguf(spec: &TinyMoeSpec) -> Result<Vec<u8>, String> {
             &[e as u64, ffe as u64, ne as u64],
             &seeded_values(exps, lseed ^ 0x52, 0.10),
             expert_up_ty,
+            l,
+            1,
         )?;
         add_expert_tensor(
             &mut b,
@@ -632,6 +665,8 @@ fn build_tiny_moe_gguf(spec: &TinyMoeSpec) -> Result<Vec<u8>, String> {
             &[ffe as u64, e as u64, ne as u64],
             &seeded_values(exps, lseed ^ 0x53, 0.10),
             expert_down_ty,
+            l,
+            2,
         )?;
         if spec.shared_expert {
             add_f32_tensor(

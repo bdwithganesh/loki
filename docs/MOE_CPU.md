@@ -1,6 +1,7 @@
 # CPU MoE Execution: Grouped Batch Prefill/Verify + Fused Decode
 
-Status: **implemented on branch `feat/cpu-moe`**. Covers the CPU MoE path for the existing
+Status: **merged in master at `9bc5e3f`** (CPU MoE optimizations from `b8ab804`, merged together
+with the Phase 2A raw-expert branch). Covers the CPU MoE path for the existing
 `qwen3moe` / `mixtral` top-k routing semantics and all GGUF source tensor types supported by the
 CPU dequantizers (`F32`, `F16`, `Q8_0`, `Q4_K`, ...). The CPU path is the semantic oracle/fallback
 for GPU MoE, so every optimization here is **bit-exact** with the historical per-token CPU
@@ -123,10 +124,10 @@ writes `%TEMP%\loki-synth-moe-q4k-bench.gguf`, 11,118,848 bytes):
 - Command: `bench <fixture> --device cpu --prompt <above> --max-tokens 64 --ctx-size 256 --runs 5`
   (JSON stats; default `LOKI_THREADS` = 12 total threads = caller + 11 pool workers on the Ryzen 9
   7950X, since the pool caps total threads at `min(logical CPUs, 12)`). Baseline binary is the
-  master `40ccd0c` release build (`loki_cpumoe_baseline.exe`); new binary is this branch's
-  `target\release\loki.exe`.
+  master `40ccd0c` release build (`loki_cpumoe_baseline.exe`); new binary is the merged
+  `feat/cpu-moe` (`b8ab804`, merged at `9bc5e3f`) release build (`target\release\loki.exe`).
 
-| Metric (median of 5 runs) | Baseline `40ccd0c` | `feat/cpu-moe` | Speedup |
+| Metric (median of 5 runs) | Baseline `40ccd0c` | `feat/cpu-moe` (`b8ab804`) | Speedup |
 |---|---:|---:|---:|
 | Prefill 147 tokens | 165.304 ms (1.125 ms/tok, ~889 tok/s) | 45.339 ms (0.308 ms/tok, ~3242 tok/s) | **3.65×** |
 | Decode 64 tokens | 74.393 ms (1.162 ms/tok, 860.3 tok/s) | 27.657 ms (0.432 ms/tok, 2314.1 tok/s) | **2.69×** |
@@ -199,9 +200,9 @@ writes `%TEMP%\loki-synth-moe-q4k-bench.gguf`, 11,118,848 bytes):
     reference; prompt-cache repeat/erase; slot snapshot save/erase/restore; speculative
     prompt-lookup decoding uses grouped `verify_batch` and produces identical tokens.
 
-Full merged workspace (with the `feat/moe-rawquant` Phase 2A raw-expert branch): 431
-unit/integration tests pass + 2 `loki-io` doctests = 433 passing test cases (engine 235 passed of
-236 + 1 ignored bench helper; this includes the 13 CPU MoE tests above and 22 raw-expert/audit
+Full merged workspace (at `9bc5e3f`, including the Phase 2A raw-expert branch): 432
+unit/integration tests pass + 2 `loki-io` doctests = 434 passing test cases (engine 236 passed of
+237 + 1 ignored bench helper; this includes the 13 CPU MoE tests above and 23 raw-expert/audit
 tests added on the raw branch); all existing 397 tests from `40ccd0c` pass unchanged, including
 the RTX 4080 GPU MoE tests (which use `Runner::prefill_batch`/hybrid CPU prefix as the oracle and
 still pass because the grouped CPU path is bit-exact with the old per-token path).

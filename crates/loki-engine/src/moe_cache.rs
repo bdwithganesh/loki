@@ -2528,6 +2528,32 @@ mod tests {
     }
 
     #[test]
+    fn raw_moe_k_dims_include_up_type() {
+        use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
+
+        // Only `up` is a K-quant (Q4_K block size 256): `raw_moe` must select
+        // the K-aligned geometry even though gate/down are 32-value Q8_0
+        // blocks. The fixture is invalid for raw storage (gate/up type
+        // mismatch), but it must build and report a clear resolution error
+        // instead of failing tensor encoding with non-256-multiple rows.
+        let spec = TinyMoeSpec::raw_moe("qwen3moe", GgmlType::Q8_0, GgmlType::Q4_K, GgmlType::Q8_0);
+        assert_eq!(spec.n_embd, 256);
+        assert_eq!(spec.n_ff_expert, 256);
+        let (gguf, cfg) = write_tiny_moe_model_in_memory("resolve-up-k-dims", &spec);
+        assert_eq!(cfg.n_embd % GgmlType::Q4_K.block_size(), 0);
+        assert_eq!(cfg.n_ff_expert % GgmlType::Q4_K.block_size(), 0);
+        assert_eq!(
+            resolve_expert_storage(&gguf, &cfg, MoeExpertFormat::Auto, F16).unwrap(),
+            ExpertStorageMode::Packed(F16)
+        );
+        let err = resolve_expert_storage(&gguf, &cfg, MoeExpertFormat::Raw, F16)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("gate/up raw types differ"), "{err}");
+        assert!(err.contains("Q8_0") && err.contains("Q4_K"), "{err}");
+    }
+
+    #[test]
     fn raw_copy_expert_copies_exact_gguf_rows_and_zeroes_padding() {
         use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
 
