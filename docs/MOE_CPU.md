@@ -209,8 +209,8 @@ tests above,
 from the raw branch, 18 Phase 2B-1
 instrumentation/synthetic-fixture/upload-ring tests, 18 Phase 2B-2 tests, 1 low-bit GPU test
 (`moe_gpu_fast_lowbit_hybrid_snapshot_and_poison`), 6 low-bit CPU-only review tests and 2 batch-2
-CPU-only handcrafted-block tests, extending raw fixture coverage to 24 raw types / 35 RAW_CASES /
-37 fast storage cases; 2 ignored helpers total); all existing 397 tests from `40ccd0c` pass
+CPU-only handcrafted-block tests, extending raw fixture coverage to 24 raw types / 39 RAW_CASES /
+41 fast storage cases; 2 ignored helpers total); all existing 397 tests from `40ccd0c` pass
 unchanged, including
 the RTX 4080 GPU MoE tests (which use `Runner::prefill_batch`/hybrid CPU prefix as the oracle and
 still pass because the grouped CPU path is bit-exact with the old per-token path).

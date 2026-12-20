@@ -39,6 +39,9 @@ fn u16_at(base: u32, off: u32) -> u32 {
     if (sh == 0u) {
         return pool[w] & 0xffffu;
     }
+    if (sh == 8u) {
+        return (pool[w] >> 8u) & 0xffffu;
+    }
     if (sh == 16u) {
         return (pool[w] >> 16u) & 0xffffu;
     }
@@ -72,13 +75,13 @@ const IQ3S_OFF: u32 = 7968u;
 // idx1 = qs[8g+2l] | ((qh[g] >> 2l) & 1) << 8, idx2 likewise with bit 2l+1;
 // sgn = signs[4g+l]; first four values from IQ3_S_GRID[idx1], next four from
 // grid[idx2], each byte 0..3 / 4..7 sign-multiplied. 8 rows/WG; 32 lanes/row;
-// each lane handles one 8-value group: block b = gidx >> 8, g = lane >> 2,
-// l = lane & 3.
-fn dot8_pair(gate_row: u32, up_row: u32, x_base: u32, gidx: u32, lane: u32) -> vec2<f32> {
+// each lane handles one 8-value group: block b = gidx >> 8, g = (gidx >> 5) & 7,
+// l = (gidx >> 3) & 3.
+fn dot8_pair(gate_row: u32, up_row: u32, x_base: u32, gidx: u32) -> vec2<f32> {
     let b = gidx >> 8u;
     let bo = b * 110u;
-    let g = lane >> 2u;
-    let l = lane & 3u;
+    let g = (gidx >> 5u) & 7u;
+    let l = (gidx >> 3u) & 3u;
     let qbase = bo + 2u + 8u * g + 2u * l;
     let gq1 = byte_at(gate_row, qbase);
     let gq2 = byte_at(gate_row, qbase + 1u);
@@ -118,11 +121,11 @@ fn dot8_pair(gate_row: u32, up_row: u32, x_base: u32, gidx: u32, lane: u32) -> v
     return vec2<f32>(sg, su);
 }
 
-fn dot8(down_row: u32, x_base: u32, gidx: u32, lane: u32) -> f32 {
+fn dot8(down_row: u32, x_base: u32, gidx: u32) -> f32 {
     let b = gidx >> 8u;
     let bo = b * 110u;
-    let g = lane >> 2u;
-    let l = lane & 3u;
+    let g = (gidx >> 5u) & 7u;
+    let l = (gidx >> 3u) & 3u;
     let qbase = bo + 2u + 8u * g + 2u * l;
     let q1 = byte_at(down_row, qbase);
     let q2 = byte_at(down_row, qbase + 1u);
@@ -167,7 +170,7 @@ fn gate_up(
         for (var c: u32 = 0u; c < chunks; c = c + 1u) {
             let gidx = c * 256u + lane * 8u;
             if (gidx < p.cols) {
-                let s = dot8_pair(gate_row, up_row, in_base + gidx, gidx, lane);
+                let s = dot8_pair(gate_row, up_row, in_base + gidx, gidx);
                 sum_g = sum_g + s.x;
                 sum_u = sum_u + s.y;
             }
@@ -216,7 +219,7 @@ fn down(
         for (var c: u32 = 0u; c < chunks; c = c + 1u) {
             let gidx = c * 256u + lane * 8u;
             if (gidx < p.cols) {
-                sum = sum + dot8(down_row, in_base + gidx, gidx, lane);
+                sum = sum + dot8(down_row, in_base + gidx, gidx);
             }
         }
     }
@@ -288,7 +291,7 @@ fn gate_up_dev(
         for (var c: u32 = 0u; c < chunks; c = c + 1u) {
             let gidx = c * 256u + lane * 8u;
             if (gidx < dp.cols) {
-                let s = dot8_pair(gate_row, up_row, in_base + gidx, gidx, lane);
+                let s = dot8_pair(gate_row, up_row, in_base + gidx, gidx);
                 sum_g = sum_g + s.x;
                 sum_u = sum_u + s.y;
             }
@@ -338,7 +341,7 @@ fn down_dev(
         for (var c: u32 = 0u; c < chunks; c = c + 1u) {
             let gidx = c * 256u + lane * 8u;
             if (gidx < dp.cols) {
-                sum = sum + dot8(down_row, in_base + gidx, gidx, lane);
+                sum = sum + dot8(down_row, in_base + gidx, gidx);
             }
         }
     }

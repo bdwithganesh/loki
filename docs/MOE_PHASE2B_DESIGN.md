@@ -43,8 +43,8 @@ the Pass-1 stats read (H1 WAR race fix), removes dead scratch, guards route writ
 `fast_plan_eligible`/`moe_fast_dims_ok` so unsupported dims never publish `fast_ready`, with
 fast-path tests asserting exact counters for batch prefill chunks, per-token decode, verify
 prefix/rows, and target prefill in all-family/raw tests. Measured synthetic RTX 4080
-fast-vs-legacy worst logit diff 4.334e-4 across all 37 storage cases (24 raw incl. low-bit +
-batch-2, 10 mixed, 3 packed) x f16/int8 KV (route
+fast-vs-legacy worst logit diff 4.334e-4 across all 41 storage cases (24 raw incl. low-bit +
+batch-2, 4 odd-block Q2_0/Q1_0 fixtures, 10 mixed, 3 packed) x f16/int8 KV (route
 weights 2.98e-8 edge / 5.96e-8 boundaries+stress; solo ~3.6e-7); fast-vs-fast bit-exact across
 1/2-shard layer-aligned layouts; see `docs/MOE_GPU.md` Phase 2B-2 section for bench numbers and
 contract. **2C (layer-pinned partial fast path, MoE MD batching,
@@ -176,8 +176,8 @@ guard loads/stores with valid flags, all threads hit barriers.
 Optional: avoid route buffer tail writes only if cheap (not required).
 
 **2B-1 files:** new `src/moe_perf.rs`, `src/synth_moe.rs`, `examples/moe_cache_bench.rs`,
-`moe_upload.rs` (optional); modify `gpu_moe.rs`, the 6 original raw WGSL shaders (now 15 with
-low-bit), `lib.rs`, `generate.rs`
+`moe_upload.rs` (optional); modify `gpu_moe.rs`, the six original raw WGSL shaders (now 24 with
+the low-bit and batch-2 types), `lib.rs`, `generate.rs`
 (`Engine::moe_perf_stats`), serve `/props` optional `moe_perf` + tests, `Cargo.toml`
 (fixtures feature + example), docs `MOE_GPU.md`/ROADMAP/tests counts.
 
@@ -222,8 +222,8 @@ identical; release bench numbers synthetic-labeled.
   `MoePerfStats` fast counters; `/props` flag echo; test helpers pass `Off` so existing
   bit-exact tests keep proving legacy path unchanged; new fast tests (`Auto`): route kernel
   cases, fast-vs-legacy logits tolerance/tokens, fast-vs-fast bit-exact across shard layouts,
-  all 9 original storage families (now 37 cases incl. 24 raw types: six original + nine low-bit +
-  nine batch-2 + 10 mixed pairs + 3 packed),
+  all 9 original storage families (now 41 cases incl. 24 raw solo types: six original + nine low-bit +
+  nine batch-2, 4 odd-block Q2_0/Q1_0 fixtures, 10 mixed pairs, 3 packed),
 KV f16/int8, hybrid, verify rows, chunked prefill, multi-slot
   concurrent fast, poison fail-stop.
 - **Planner:** update MoE scratch accounting for 4-section route buffer and fast params bytes

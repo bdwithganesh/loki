@@ -4916,8 +4916,11 @@ mod tests_raw {
     // Dimension coverage: K-quant cases use e=512 / ffe=768 (gate/up 2 blocks,
     // down 3 blocks; Q6_K rows 420 B / 630 B with odd-block unaligned byte
     // offsets and row-end padding); 32-value-block cases use e=ffe=96
-    // (Q8_0/Q4_0/Q5_0 rows 102/54/66 B padded to 26/14/17 words).
-    pub(super) const RAW_CASES: [(&str, GgmlType, GgmlType, usize, usize); 35] = [
+    // (Q8_0/Q4_0/Q5_0 rows 102/54/66 B padded to 26/14/17 words). Batch-2
+    // also includes odd-block padded rows for Q2_0/Q1_0: 3-block rows
+    // (e=192/ffe=384: 54 B -> 14 words = 56 B with 2 B zero padding) and
+    // 1-block rows (e=64/ffe=128: 18 B -> 5 words = 20 B with 2 B padding).
+    pub(super) const RAW_CASES: [(&str, GgmlType, GgmlType, usize, usize); 39] = [
         ("raw-q4k", GgmlType::Q4_K, GgmlType::Q4_K, 512, 768),
         ("raw-q5k", GgmlType::Q5_K, GgmlType::Q5_K, 512, 768),
         ("raw-q6k", GgmlType::Q6_K, GgmlType::Q6_K, 512, 768),
@@ -5035,6 +5038,37 @@ mod tests_raw {
             GgmlType::IQ4_NL,
             512,
             768,
+        ),
+        // Odd-block padded rows: Q2_0 block 64 (3 blocks = 192, 1 block = 64),
+        // Q1_0 block 128 (3 blocks = 384, 1 block = 128). 18 B rows pad to
+        // 5 words (1 block) or 14 words (3 blocks) with zeroed tail bytes.
+        (
+            "raw-q2_0-3blk-odd",
+            GgmlType::Q2_0,
+            GgmlType::Q2_0,
+            192,
+            192,
+        ),
+        (
+            "raw-q1_0-3blk-odd",
+            GgmlType::Q1_0,
+            GgmlType::Q1_0,
+            384,
+            384,
+        ),
+        (
+            "raw-mixed-q2_0-q1_0-3blk-odd",
+            GgmlType::Q2_0,
+            GgmlType::Q1_0,
+            192,
+            384,
+        ),
+        (
+            "raw-mixed-q2_0-q1_0-1blk-odd",
+            GgmlType::Q2_0,
+            GgmlType::Q1_0,
+            64,
+            128,
         ),
     ];
 
@@ -7644,6 +7678,34 @@ mod tests_ring {
                     GgmlType::IQ3_S,
                     512,
                     768,
+                ),
+                (
+                    "raw-q2_0-3blk-odd",
+                    GgmlType::Q2_0,
+                    GgmlType::Q2_0,
+                    192,
+                    192,
+                ),
+                (
+                    "raw-q1_0-3blk-odd",
+                    GgmlType::Q1_0,
+                    GgmlType::Q1_0,
+                    384,
+                    384,
+                ),
+                (
+                    "raw-mixed-q2_0-q1_0-3blk-odd",
+                    GgmlType::Q2_0,
+                    GgmlType::Q1_0,
+                    192,
+                    384,
+                ),
+                (
+                    "raw-mixed-q2_0-q1_0-1blk-odd",
+                    GgmlType::Q2_0,
+                    GgmlType::Q1_0,
+                    64,
+                    128,
                 ),
             ] {
                 let spec =

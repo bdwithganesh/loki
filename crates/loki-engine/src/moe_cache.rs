@@ -2669,8 +2669,9 @@ mod tests {
             let expected_words = 2 * ffe * gate_row_words + e * down_row_words;
             assert_eq!(l.slot_words as usize, expected_words);
             assert_eq!(l.slot_bytes, expected_words as u64 * 4);
-            // Raw padded slots are smaller than packed f16 for all supported
-            // low-bit block types (all <= 6.6 bits/value).
+            // Raw padded slots are smaller than packed f16 for every supported
+            // raw type: 1.125-9.125 bits/value (Q8_1 9.0 and Q8_K 9.125 are
+            // the widest; all others are <= 6.5625 bits/value).
             let f16 = ExpertSlotLayout::new(&cfg, F16).unwrap();
             assert!(
                 l.slot_bytes < f16.slot_bytes,

@@ -38,6 +38,9 @@ fn u16_at(base: u32, off: u32) -> u32 {
     if (sh == 0u) {
         return pool[w] & 0xffffu;
     }
+    if (sh == 8u) {
+        return (pool[w] >> 8u) & 0xffffu;
+    }
     if (sh == 16u) {
         return (pool[w] >> 16u) & 0xffffu;
     }
@@ -64,9 +67,9 @@ fn f16_at(base: u32, off: u32) -> f32 {
 // values are +d when the bit is set, -d otherwise. 8 rows/WG; 32 lanes/row;
 // each lane handles 8 consecutive values (16 lanes per 128-value block),
 // reading one sign byte.
-fn dot8_pair(gate_row: u32, up_row: u32, x_base: u32, gidx: u32, lane: u32) -> vec2<f32> {
+fn dot8_pair(gate_row: u32, up_row: u32, x_base: u32, gidx: u32) -> vec2<f32> {
     let b = gidx >> 7u;
-    let l = lane & 15u;
+    let l = (gidx >> 3u) & 15u;
     let bo = b * 18u;
     let d_g = f16_at(gate_row, bo);
     let d_u = f16_at(up_row, bo);
@@ -86,9 +89,9 @@ fn dot8_pair(gate_row: u32, up_row: u32, x_base: u32, gidx: u32, lane: u32) -> v
     return vec2<f32>(sg, su);
 }
 
-fn dot8(down_row: u32, x_base: u32, gidx: u32, lane: u32) -> f32 {
+fn dot8(down_row: u32, x_base: u32, gidx: u32) -> f32 {
     let b = gidx >> 7u;
-    let l = lane & 15u;
+    let l = (gidx >> 3u) & 15u;
     let bo = b * 18u;
     let d = f16_at(down_row, bo);
     let bits = byte_at(down_row, bo + 2u + l);
@@ -123,7 +126,7 @@ fn gate_up(
         for (var c: u32 = 0u; c < chunks; c = c + 1u) {
             let gidx = c * 256u + lane * 8u;
             if (gidx < p.cols) {
-                let s = dot8_pair(gate_row, up_row, in_base + gidx, gidx, lane);
+                let s = dot8_pair(gate_row, up_row, in_base + gidx, gidx);
                 sum_g = sum_g + s.x;
                 sum_u = sum_u + s.y;
             }
@@ -172,7 +175,7 @@ fn down(
         for (var c: u32 = 0u; c < chunks; c = c + 1u) {
             let gidx = c * 256u + lane * 8u;
             if (gidx < p.cols) {
-                sum = sum + dot8(down_row, in_base + gidx, gidx, lane);
+                sum = sum + dot8(down_row, in_base + gidx, gidx);
             }
         }
     }
@@ -244,7 +247,7 @@ fn gate_up_dev(
         for (var c: u32 = 0u; c < chunks; c = c + 1u) {
             let gidx = c * 256u + lane * 8u;
             if (gidx < dp.cols) {
-                let s = dot8_pair(gate_row, up_row, in_base + gidx, gidx, lane);
+                let s = dot8_pair(gate_row, up_row, in_base + gidx, gidx);
                 sum_g = sum_g + s.x;
                 sum_u = sum_u + s.y;
             }
@@ -294,7 +297,7 @@ fn down_dev(
         for (var c: u32 = 0u; c < chunks; c = c + 1u) {
             let gidx = c * 256u + lane * 8u;
             if (gidx < dp.cols) {
-                sum = sum + dot8(down_row, in_base + gidx, gidx, lane);
+                sum = sum + dot8(down_row, in_base + gidx, gidx);
             }
         }
     }

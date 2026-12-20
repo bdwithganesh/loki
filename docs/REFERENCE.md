@@ -1497,7 +1497,7 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   `moe_cache.hits`; `/props` echoes `moe_fast_path`. Partial caches, `--moe-fast-path off`,
   unsupported top-k/experts, or poisoned states fall back/fail closed to the bit-identical legacy
   path. GPU `exp`/sum order differs from host routing so fast vs legacy logits are not bit-exact
-  (measured worst 4.334e-4 across all 37 storage cases x f16/int8 KV; fast-vs-fast bit-exact across
+  (measured worst 4.334e-4 across all 41 storage cases x f16/int8 KV; fast-vs-fast bit-exact across
   shard layouts); host-router readback still dominates legacy partial-cache runs. Deferred (2C):
   raw kernels for remaining GGML types (TQ1_0/TQ2_0/PTQ1_0/NVFP4/legacy IQ4_NL_* etc.; 24 raw types are implemented), layer-pinned partial fast path, MoE MD
   batching, LFU/prefetch/disk tier, and real-arch adapters (shared experts, sigmoid/group routing,
@@ -1744,13 +1744,13 @@ parity, CPU<->GPU parity/tolerance, poison fail-stop, production device smoke, p
 multi-block (e=512/ffe=768) and padded-row (e=ffe=96) solo cache invariance + tightened CPU parity
 for Q4_K/Q5_K/Q6_K/Q8_0/Q4_0/Q5_0, the nine low-bit types Q2_K/Q3_K/MXFP4/IQ2_XXS/IQ2_XS/
 IQ2_S/IQ4_XS/IQ1_S/IQ1_M, and the nine batch-2 types Q4_1/Q5_1/Q8_1/Q8_K/Q2_0/Q1_0/IQ4_NL/
-IQ3_XXS/IQ3_S plus mixed pairs (35 RAW_CASES), raw batch prefill/verify with f16/int8 KV +
+IQ3_XXS/IQ3_S plus mixed pairs and odd-block Q2_0/Q1_0 fixtures (39 RAW_CASES), raw batch prefill/verify with f16/int8 KV +
 CPU verify-row/chunked-prefill parity, raw forced multi-wave/multi-shard all types, raw mixed
 hybrid suffix + int8-KV snapshot, raw poison + copy-failure-after-acquire poisoning (hit-only
 waves leave the hook armed), Q6_K negative-scale multi-block, handcrafted edge-block
-kernel-vs-`quant.rs` parity (per layer/expert/tensor block phase, all 35 cases; measured
-prefill <=0.0030, decode max <=0.0066 including extended MXFP4 E8M0/nibble edges and batch-2
-edge blocks; bounds 8e-3/1.5e-2; argmax 7/7), CPU-only low-bit + batch-2 tests (exhaustive
+kernel-vs-`quant.rs` parity (per layer/expert/tensor block phase, all 39 cases; measured
+prefill <=0.0030, decode max <=0.0066 including extended MXFP4 E8M0/nibble edges, negative-scale
+batch-2 blocks and IQ3 end-of-table probes; bounds 8e-3/1.5e-2; argmax 7/7), CPU-only low-bit + batch-2 tests (exhaustive
 `RawQuantType::ALL` 24 variants/name/GGML mapping, handcrafted `quant.rs` dequant
 finiteness/edges + exact batch-2 edge values, IQ table layout/WGSL-constant match for 11
 regions / 8,480 words = 33,920 B incl. IQ3XXS_OFF/IQ3S_OFF, fast IQ fixture zero/extreme scale
@@ -1766,8 +1766,8 @@ path, profile off/on), 2 planner fixed-plan/default-slot boundary tests, plus 7 
 v2-fingerprint/preset-size/loadable-fixture smoke, 3 `moe_upload` pure depth/env/`validate_ring_args`/
 stall-threshold tests); Phase 2B-2 adds 18 tests: 13 fast-path tests inside the
 `gpu_moe`/audit group (12 RTX 4080 GPU: route kernel vs host semantics, route
-boundaries/max-geometry/stress, solo fast vs legacy + counters, all 37 storage cases (24 raw
-incl. low-bit + batch-2, 10 mixed, 3 packed) x f16/int8 KV with exact per-chunk prefill/decode
+boundaries/max-geometry/stress, solo fast vs legacy + counters, all 41 storage cases (24 raw
+incl. low-bit + batch-2, 4 odd-block Q2_0/Q1_0 fixtures, 10 mixed, 3 packed) x f16/int8 KV with exact per-chunk prefill/decode
 counters, multi-block raw mixed, chunked prefill+verify rows with exact per-prefix/verify counter
 deltas, hybrid suffix + concurrent 2-slot runners, fast-vs-fast bit-exact across shard layouts,
 poison fail-stop at entry, partial-cache stays legacy, ready gate/legacy->fast transition/rewind,
@@ -1776,10 +1776,10 @@ full-GPU forward_from_hidden fast+poison; plus 1 CPU `moe_fast_dims_ok` predicat
 integration test (Auto vs Off/default planner/fast counters, extended with Auto prompt-cache
 repeat, snapshot save/erase/restore, and speculative prompt-lookup verify) and 1 CLI
 `--moe-fast-path` parse/help test; the fast tests assert measured tolerance (worst 4.334e-4 across
-all 37 storage cases; bounds: all-families sweep 2e-3, solo fast-vs-legacy 2e-2 [measured ~3.6e-7],
+all 41 storage cases; bounds: all-families sweep 2e-3, solo fast-vs-legacy 2e-2 [measured ~3.6e-7],
 batch/verify/hybrid/multiblock raw 1e-4) and bit-exact fast-vs-fast; the low-bit + batch-2 work
 adds 1 GPU hybrid/snapshot/poison test (`moe_gpu_fast_lowbit_hybrid_snapshot_and_poison`) and 6
-low-bit + 2 batch-2 CPU-only tests, extends RAW_CASES to 35 and the fast sweep to 37 storage cases,
+low-bit + 2 batch-2 CPU-only tests, extends RAW_CASES to 39 (odd-block Q2_0/Q1_0 padded-row fixtures, negative-scale handcrafted blocks, IQ3 end-of-table probes) and the fast sweep to 41 storage cases,
 and leaves all 44 GPU tests skipping
 cleanly with messages under `LOKI_GPU_ADAPTER=__no_such_adapter__` (82 skip lines total); 10 engine MoE
 tests - 6

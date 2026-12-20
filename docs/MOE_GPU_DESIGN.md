@@ -485,8 +485,8 @@ during integration and the independent audit:
   mapping-difference assertions), 13 fast-path tests in `tests_fast` (12 RTX 4080 GPU: route
   kernel vs host semantics incl. NaN/inf/tie cases, route boundaries/max-geometry/stress
   [512 experts/top-64, cap guard, n_expert=1], solo fast vs legacy + exact counters, all
-  storage families x f16/int8 KV (now 37 cases: 24 raw types incl. nine low-bit + nine batch-2,
-  10 mixed pairs, 3 packed) with exact 2-chunk prefill and per-token counters, multi-block
+  storage families x f16/int8 KV (now 41 cases: 24 raw solo types incl. nine low-bit + nine
+  batch-2, 4 odd-block Q2_0/Q1_0 fixtures, 10 mixed pairs, 3 packed) with exact 2-chunk prefill and per-token counters, multi-block
   raw mixed, chunked prefill + verify rows with exact per-prefix/per-verify counter deltas, hybrid
   suffix + concurrent two-slot runners, fast-vs-fast bit-exact across 1/2 shard layouts, poison
   fail-stop at entry, partial-cache stays legacy, ready gate/transition/rewind, full-GPU
@@ -503,13 +503,14 @@ during integration and the independent audit:
   **565 unit/integration tests pass + 2 `loki-io` doctests = 567 passing test cases, 2 ignored
   helpers** (engine 336 passed of 337, CLI 13, GGUF 75 passed + 1 ignored, tokenizer 7,
   registry 4, serve 56, loki-io 74). Fast vs
-  legacy logits measured worst 4.334e-4 across all 37 storage cases (24 raw incl. nine low-bit +
-  nine batch-2, 10 mixed, 3 packed) x f16/int8 KV (route weights 2.98e-8 edge / 5.96e-8 stress;
+  legacy logits measured worst 4.334e-4 across all 41 storage cases (24 raw incl. nine low-bit +
+  nine batch-2, 4 odd-block Q2_0/Q1_0 fixtures, 10 mixed, 3 packed) x f16/int8 KV (route weights 2.98e-8 edge / 5.96e-8 stress;
   solo ~3.6e-7); fast-vs-fast across shard layouts is bit-exact; seated fast path requires the
   layer-aligned cache to be complete (`resident == keys`). Low-bit added 1 GPU test
   (`moe_gpu_fast_lowbit_hybrid_snapshot_and_poison`) plus 6 CPU-only review tests; batch-2 adds 2
-  CPU-only handcrafted-block tests and extends raw coverage to 24 types / 35 RAW_CASES / 37 fast
-  storage cases; 52 `gpu_moe`/gpu/audit tests incl. 44 RTX GPU tests; no-adapter skip lines 82.
+  CPU-only handcrafted-block tests and extends raw coverage to 24 types / 39 RAW_CASES / 41 fast
+  storage cases (including odd-block 3-block/1-block Q2_0/Q1_0 padded-row fixtures, negative-scale
+  handcrafted blocks and deterministic IQ3 end-of-table probes); 52 `gpu_moe`/gpu/audit tests incl. 44 RTX GPU tests; no-adapter skip lines 82.
   Phase 2B-1 also rewrote the six original raw shaders (now twenty-four with the low-bit and
   batch-2 types) to the 8-row/32-lane/8-value mapping (dispatch `row_grid(rows.div_ceil(8))`), added
   `LOKI_MOE_PROFILE` host-stage timers (`/props.moe_perf`), the synthetic `tiny`/`mid` fixtures and

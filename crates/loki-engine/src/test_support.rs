@@ -170,8 +170,9 @@ impl TinyMoeSpec {
 
     /// Tiny raw-quant MoE fixture: expert tensors use the requested GGML types
     /// while all other tensors stay F32 (so dense attention/router paths are
-    /// independent of the raw expert kernels). K-quant 256-value blocks use
-    /// the `e=256, ffe=256, n_expert=4` geometry; 32-value blocks use the
+    /// independent of the raw expert kernels). Types with any block size > 32
+    /// (64/128/256-value blocks: Q2_0, Q1_0, Q8_K, IQ3, and the K-quants) use
+    /// the `e=256, ffe=256, n_expert=4` q4k geometry; 32-value blocks use the
     /// standard `e=64, ffe=128, n_expert=8` small geometry.
     pub(crate) fn raw_moe(
         arch: &'static str,
@@ -285,14 +286,19 @@ fn str_array(values: Vec<String>) -> Value {
 /// Handcrafted raw GGML block for kernel-vs-`quant.rs` tests, independent of
 /// the in-repo quantizer: includes blocks with zero `d`, negative Q6_K scales,
 /// high `qh` bits, and extreme signed values/nibbles. Every 4th block
-/// (`idx % 4 == 3`) has `d = 0` (all-zero dequantized values). Block scales
-/// are deliberately small (e.g. Q6_K `d = 5e-5` with i8 sub-block scales
-/// spanning `-128..127`) so extreme scale/quant patterns stay bounded while
-/// still exercising sign extension and worst-case magnitudes. Callers vary
+/// (`idx % 4 == 3`) has `d = 0` (all-zero dequantized values). Batch-2 blocks
+/// additionally use negative f16/f32 `d` when `idx % 8 == 4`, explicitly index
+/// the last IQ3 grid entries (`IQ3XXS_GRID[255]` when `idx % 8 == 0`;
+/// `IQ3S_GRID[511]` when `idx % 8 == 0` and `IQ3S_GRID[256]` when
+/// `idx % 8 == 1`), and cover all-zero/all-0xFF patterns. Block scales are
+/// deliberately small (e.g. Q6_K `d = 5e-5` with i8 sub-block scales spanning
+/// `-128..127`) so extreme scale/quant patterns stay bounded while still
+/// exercising sign extension and worst-case magnitudes. Callers vary
 /// `block_idx` per layer/expert/tensor so edge patterns do not repeat in
 /// lockstep.
 fn handcrafted_raw_block(ty: GgmlType, block_idx: usize) -> Result<Vec<u8>, String> {
     let zero_d = block_idx % 4 == 3;
+    let neg_d = block_idx % 8 == 4;
     let mut blk = vec![0u8; ty.type_size()];
     let put_f16 = |blk: &mut [u8], off: usize, v: f32| {
         blk[off..off + 2].copy_from_slice(&f32_to_f16(v).to_le_bytes());
@@ -520,7 +526,17 @@ fn handcrafted_raw_block(ty: GgmlType, block_idx: usize) -> Result<Vec<u8>, Stri
             }
         }
         GgmlType::Q4_1 => {
-            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.0015 });
+            put_f16(
+                &mut blk,
+                0,
+                if zero_d {
+                    0.0
+                } else if neg_d {
+                    -0.0015
+                } else {
+                    0.0015
+                },
+            );
             put_f16(&mut blk, 2, if zero_d { 0.0 } else { 0.0004 });
             let qs = [
                 0x00u8, 0xFF, 0x88, 0x77, 0x0F, 0xF0, 0x5A, 0xA5, 0x3C, 0xC3, 0x11, 0xEE, 0x99,
@@ -531,7 +547,17 @@ fn handcrafted_raw_block(ty: GgmlType, block_idx: usize) -> Result<Vec<u8>, Stri
             }
         }
         GgmlType::Q5_1 => {
-            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.0006 });
+            put_f16(
+                &mut blk,
+                0,
+                if zero_d {
+                    0.0
+                } else if neg_d {
+                    -0.0006
+                } else {
+                    0.0006
+                },
+            );
             put_f16(&mut blk, 2, if zero_d { 0.0 } else { 0.0002 });
             let qh: u32 = if block_idx % 2 == 0 {
                 0xAAAA_5555
@@ -548,7 +574,17 @@ fn handcrafted_raw_block(ty: GgmlType, block_idx: usize) -> Result<Vec<u8>, Stri
             }
         }
         GgmlType::Q8_1 => {
-            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.0005 });
+            put_f16(
+                &mut blk,
+                0,
+                if zero_d {
+                    0.0
+                } else if neg_d {
+                    -0.0005
+                } else {
+                    0.0005
+                },
+            );
             // The block's `s` field (f16 at 2..4) is not used by dequantization;
             // use a non-zero value to prove kernels ignore it.
             put_f16(&mut blk, 2, if zero_d { 0.0 } else { 0.125 });
@@ -561,7 +597,13 @@ fn handcrafted_raw_block(ty: GgmlType, block_idx: usize) -> Result<Vec<u8>, Stri
             // Small scale keeps edge-block row magnitudes comparable to the
             // other handcrafted types (max |w| ~0.019 at qs = -128) so CPU/GPU
             // accumulation-order diffs stay well below the edge-block bound.
-            let d: f32 = if zero_d { 0.0 } else { 0.00015 };
+            let d: f32 = if zero_d {
+                0.0
+            } else if neg_d {
+                -0.00015
+            } else {
+                0.00015
+            };
             blk[0..4].copy_from_slice(&d.to_le_bytes());
             let qs: [i8; 10] = [-128, -127, -64, -2, -1, 0, 1, 2, 63, 127];
             for (i, l) in blk[4..260].iter_mut().enumerate() {
@@ -576,27 +618,64 @@ fn handcrafted_raw_block(ty: GgmlType, block_idx: usize) -> Result<Vec<u8>, Stri
             }
         }
         GgmlType::Q2_0 => {
-            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.004 });
+            put_f16(
+                &mut blk,
+                0,
+                if zero_d {
+                    0.0
+                } else if neg_d {
+                    -0.004
+                } else {
+                    0.004
+                },
+            );
             let qs = [
                 0x00u8, 0xFF, 0xE4, 0x1B, 0xAA, 0x55, 0x4E, 0xB1, 0x39, 0xC6, 0x93, 0x6C, 0xF0,
                 0x0F, 0x78, 0x87,
             ];
+            // Mix in a block-group term so rows do not repeat with a short
+            // period (a period-2 Q2_0 row pattern made Q1_0 down rows
+            // orthogonal to the activation and zeroed the down output).
+            let tweak = (((block_idx / 8) * 73 + 17) & 0xff) as u8;
             for (i, b) in blk[2..18].iter_mut().enumerate() {
-                *b = qs[(i + block_idx) % qs.len()];
+                *b = qs[(i + block_idx) % qs.len()] ^ tweak;
             }
         }
         GgmlType::Q1_0 => {
-            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.004 });
+            put_f16(
+                &mut blk,
+                0,
+                if zero_d {
+                    0.0
+                } else if neg_d {
+                    -0.004
+                } else {
+                    0.004
+                },
+            );
             let qs = [
                 0x00u8, 0xFF, 0xAA, 0x55, 0x0F, 0xF0, 0x81, 0x7E, 0x12, 0x34, 0x56, 0x78, 0x9A,
                 0xBC, 0xDE, 0xF0,
             ];
+            // Same de-periodizing block-group tweak as Q2_0 (keeps decoded
+            // values at +/-d while making adjacent rows distinct).
+            let tweak = (((block_idx / 4) * 53 + 29) & 0xff) as u8;
             for (i, b) in blk[2..18].iter_mut().enumerate() {
-                *b = qs[(i + block_idx) % qs.len()];
+                *b = qs[(i + block_idx) % qs.len()] ^ tweak;
             }
         }
         GgmlType::IQ4_NL => {
-            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.00008 });
+            put_f16(
+                &mut blk,
+                0,
+                if zero_d {
+                    0.0
+                } else if neg_d {
+                    -0.00008
+                } else {
+                    0.00008
+                },
+            );
             let qs = [
                 0x00u8, 0xFF, 0x88, 0x77, 0x0F, 0xF0, 0x5A, 0xA5, 0x3C, 0xC3, 0x11, 0xEE, 0x99,
                 0x66, 0x24, 0xDB,
@@ -606,10 +685,24 @@ fn handcrafted_raw_block(ty: GgmlType, block_idx: usize) -> Result<Vec<u8>, Stri
             }
         }
         GgmlType::IQ3_XXS => {
-            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.00004 });
+            put_f16(
+                &mut blk,
+                0,
+                if zero_d {
+                    0.0
+                } else if neg_d {
+                    -0.00004
+                } else {
+                    0.00004
+                },
+            );
             // qs[0..64) grid indices (two per 8-value group) at blk[2..66).
             for (i, b) in blk[2..66].iter_mut().enumerate() {
                 *b = ((i * 89 + block_idx * 47 + 13) & 0xff) as u8;
+            }
+            // Deterministic end-of-table probe: index 255 (table word 7967).
+            if block_idx % 8 == 0 {
+                blk[2..66].fill(0xFF);
             }
             // qs[64..96) scales_and_signs: eight u32 aux words at blk[66..98).
             for (i, b) in blk[66..98].iter_mut().enumerate() {
@@ -624,12 +717,31 @@ fn handcrafted_raw_block(ty: GgmlType, block_idx: usize) -> Result<Vec<u8>, Stri
             }
         }
         GgmlType::IQ3_S => {
-            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.00003 });
+            put_f16(
+                &mut blk,
+                0,
+                if zero_d {
+                    0.0
+                } else if neg_d {
+                    -0.00003
+                } else {
+                    0.00003
+                },
+            );
             for (i, b) in blk[2..66].iter_mut().enumerate() {
                 *b = ((i * 97 + block_idx * 43 + 23) & 0xff) as u8;
             }
             for (i, b) in blk[66..74].iter_mut().enumerate() {
                 *b = ((i * 59 + block_idx * 17 + 0x3C) & 0xff) as u8;
+            }
+            // Deterministic end-of-table probes: qs=0xFF/qh=0xFF selects
+            // index 511 (table word 8479), qs=0/qh=0xFF selects index 256.
+            if block_idx % 8 == 0 {
+                blk[2..66].fill(0xFF);
+                blk[66..74].fill(0xFF);
+            } else if block_idx % 8 == 1 {
+                blk[2..66].fill(0x00);
+                blk[66..74].fill(0xFF);
             }
             for (i, b) in blk[74..106].iter_mut().enumerate() {
                 *b = ((i * 71 + block_idx * 37 + 0x81) & 0xff) as u8;
@@ -1220,6 +1332,7 @@ mod tests {
         for ty in BATCH2_TYPES {
             let mut saw_zero = false;
             let mut saw_nonzero = false;
+            let mut saw_negative_scale = false;
             for idx in 0..18usize {
                 let blk = handcrafted_raw_block(ty, idx)
                     .unwrap_or_else(|e| panic!("{ty:?} block {idx}: {e}"));
@@ -1233,6 +1346,19 @@ mod tests {
                         .take(4)
                         .collect::<Vec<_>>()
                 );
+                // Exact negative-d blocks are `idx % 8 == 4`; their f16 d
+                // (byte 1) or f32 d (byte 3) has the sign bit set and they
+                // decode to nonzero finite values.
+                let scale_sign_byte = if ty == GgmlType::Q8_K { blk[3] } else { blk[1] };
+                let is_neg = scale_sign_byte & 0x80 != 0;
+                assert_eq!(is_neg, idx % 8 == 4, "{ty:?} block {idx} negative scale");
+                if is_neg {
+                    saw_negative_scale = true;
+                    assert!(
+                        out.iter().any(|&v| v != 0.0),
+                        "{ty:?} block {idx} negative-scale block decoded to all zeros"
+                    );
+                }
                 if out.iter().all(|&v| v == 0.0) {
                     saw_zero = true;
                 }
@@ -1242,6 +1368,10 @@ mod tests {
             }
             assert!(saw_zero, "{ty:?}: no all-zero block in handcrafted set");
             assert!(saw_nonzero, "{ty:?}: no nonzero block in handcrafted set");
+            assert!(
+                saw_negative_scale,
+                "{ty:?}: no negative-d block in handcrafted set"
+            );
         }
     }
 
@@ -1460,6 +1590,108 @@ mod tests {
         put_f16(&mut blk, 0, 0.0);
         let out = dequant_block(GgmlType::IQ3_S, &blk);
         assert!(out.iter().all(|&v| v == 0.0));
+
+        // Negative f16/f32 d blocks decode with the sign applied to d/m
+        // exactly as quant.rs.
+        let mut blk = vec![0u8; 20];
+        put_f16(&mut blk, 0, -0.5);
+        put_f16(&mut blk, 2, 0.25);
+        blk[4..20].fill(0xFF);
+        let out = dequant_block(GgmlType::Q4_1, &blk);
+        assert!(out.iter().all(|&v| v == -7.25), "{out:?}");
+        let mut blk = vec![0u8; 24];
+        put_f16(&mut blk, 0, -0.5);
+        put_f16(&mut blk, 2, 0.25);
+        blk[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        blk[8..24].fill(0xFF);
+        let out = dequant_block(GgmlType::Q5_1, &blk);
+        assert!(out.iter().all(|&v| v == -15.25));
+        let mut blk = vec![0u8; 36];
+        put_f16(&mut blk, 0, -0.5);
+        put_f16(&mut blk, 2, 1000.0);
+        blk[4..36].fill(0x01);
+        let out = dequant_block(GgmlType::Q8_1, &blk);
+        assert!(out.iter().all(|&v| v == -0.5));
+        let mut blk = vec![0u8; 292];
+        blk[0..4].copy_from_slice(&(-0.25f32).to_le_bytes());
+        blk[4..260].fill(0x01);
+        let out = dequant_block(GgmlType::Q8_K, &blk);
+        assert!(out.iter().all(|&v| v == -0.25));
+        let mut blk = vec![0u8; 18];
+        put_f16(&mut blk, 0, -2.0);
+        blk[2..18].fill(0xE4);
+        let out = dequant_block(GgmlType::Q2_0, &blk);
+        for j in 0..64usize {
+            assert_eq!(out[j], [2.0, 0.0, -2.0, -4.0][j % 4], "Q2_0 neg value {j}");
+        }
+        let mut blk = vec![0u8; 18];
+        put_f16(&mut blk, 0, -2.0);
+        blk[2..18].fill(0xFF);
+        let out = dequant_block(GgmlType::Q1_0, &blk);
+        assert!(out.iter().all(|&v| v == -2.0));
+        blk[2..18].fill(0x00);
+        let out = dequant_block(GgmlType::Q1_0, &blk);
+        assert!(out.iter().all(|&v| v == 2.0));
+        let mut blk = vec![0u8; 18];
+        put_f16(&mut blk, 0, -1.0);
+        for j in 0..16usize {
+            blk[2 + j] = (j as u8) | (((15 - j) as u8) << 4);
+        }
+        let out = dequant_block(GgmlType::IQ4_NL, &blk);
+        for j in 0..16usize {
+            assert_eq!(out[j], -IQ4NL[j], "IQ4_NL neg low {j}");
+            assert_eq!(out[j + 16], -IQ4NL[15 - j], "IQ4_NL neg high {j}");
+        }
+        let mut blk = vec![0u8; 98];
+        put_f16(&mut blk, 0, -1.0);
+        let out = dequant_block(GgmlType::IQ3_XXS, &blk);
+        assert!(out.iter().all(|&v| v == -1.0));
+        let mut blk = vec![0u8; 110];
+        put_f16(&mut blk, 0, -1.0);
+        blk[106..110].fill(0xFF);
+        let out = dequant_block(GgmlType::IQ3_S, &blk);
+        assert!(out.iter().all(|&v| v == -31.0));
+
+        // Deterministic IQ3 end-of-table probes from handcrafted_raw_block:
+        // IQ3_XXS index 255 (table word 7967) and IQ3_S indices 511 (word
+        // 8479) and 256.
+        let blk = handcrafted_raw_block(GgmlType::IQ3_XXS, 0).unwrap();
+        assert!(blk[2..66].iter().all(|&b| b == 0xFF));
+        let out = dequant_block(GgmlType::IQ3_XXS, &blk);
+        let aux = u32::from_le_bytes(blk[66..70].try_into().unwrap());
+        let d = loki_gguf::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let db = d * (0.5 + (aux >> 28) as f32) * 0.5;
+        let signs = loki_gguf::quant_tables::KSIGNS_IQ2XS[(aux & 127) as usize];
+        let sgn = if signs & 1 != 0 { -1.0 } else { 1.0 };
+        assert_eq!(
+            out[0],
+            db * ((IQ3XXS_GRID[255] & 0xff) as f32) * sgn,
+            "IQ3_XXS last grid entry"
+        );
+        let blk = handcrafted_raw_block(GgmlType::IQ3_S, 0).unwrap();
+        assert!(blk[2..66].iter().all(|&b| b == 0xFF));
+        assert!(blk[66..74].iter().all(|&b| b == 0xFF));
+        let out = dequant_block(GgmlType::IQ3_S, &blk);
+        let sgn = if blk[74] & 1 != 0 { -1.0 } else { 1.0 };
+        let d = loki_gguf::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let db = d * 31.0;
+        assert_eq!(
+            out[0],
+            db * ((IQ3S_GRID[511] & 0xff) as f32) * sgn,
+            "IQ3_S last grid entry"
+        );
+        let blk = handcrafted_raw_block(GgmlType::IQ3_S, 1).unwrap();
+        assert!(blk[2..66].iter().all(|&b| b == 0x00));
+        assert!(blk[66..74].iter().all(|&b| b == 0xFF));
+        let out = dequant_block(GgmlType::IQ3_S, &blk);
+        let sgn = if blk[74] & 1 != 0 { -1.0 } else { 1.0 };
+        let d = loki_gguf::f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let db = d * 31.0;
+        assert_eq!(
+            out[0],
+            db * ((IQ3S_GRID[256] & 0xff) as f32) * sgn,
+            "IQ3_S index 256"
+        );
     }
 
     fn dequant_block(ty: GgmlType, blk: &[u8]) -> Vec<f32> {

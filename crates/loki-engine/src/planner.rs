@@ -2348,8 +2348,10 @@ mod tests {
             Some(ExpertStorageMode::Packed(GpuWeightFormat::F16))
         );
 
-        // Low-bit raw types use their smaller slot bytes for planning, key
-        // counts and breakdown labels (e=ffe=256, 1 block/row, keys=8).
+        // Low-bit and batch-2 raw types use their smaller slot bytes for
+        // planning, key counts and breakdown labels (e=ffe=256, keys=8;
+        // 1 block/row for 256-value types, 2 for Q1_0, 4 for Q2_0, and 8 for
+        // 32-value types).
         for (tag, gate_ty, down_ty, label) in [
             (
                 "planner-moe-lowbit-q2k-q6k",
