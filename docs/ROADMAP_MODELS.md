@@ -61,6 +61,30 @@ doctests = 477 passing, 2 ignored helpers). Deferred: VNNI/BF16 dot kernels, AVX
 wideners beyond the 5 types, per-type env overrides (auto handles the 9 slower/neutral types),
 real large-model MoE benchmarks, ARM NEON.
 
+**Update - native Windows I/O / paged KV container (`feat/paged-native-io` on master `757bee3`,
+audited revision; see `docs/NATIVE_IO.md` and `docs/PAGED_KV.md`):** `KvContainer` (paged KV disk
+tier) chooses its engine via `LOKI_KV_PAGE_IO=auto` default: 4 KiB pages keep the single-block
+`IoLink`/`IoBatch` worker pipeline (restoring 4 KiB read/write throughput), 16/64 KiB pages use
+one multi-block `OverlappedFile` request per logical page (all pages of a chunk submitted together,
+up to 512 blocks = 2 MiB; exact-page `AlignedBuffer`s moved/restored, missing/wrong-size completions
+replaced and reported), Windows IOCP with synchronous fallback (`LOKI_KV_PAGE_IO=iolink|iocp|
+overlapped|sync|sync_fallback`; invalid values rejected). `KvPagingStats.io_engine` (`serde(default)`)
+exposes `iolink`/`iocp`/`sync-multiblock` (`block` test seam) in `/props`; unchanged `.meta`/
+`LOKI_KEEP_KV_PAGES`/failure semantics; multi-block `BlockBackend` test seam. Benchmark (`paged_io_bench`,
+Auto policy) Gen5 `C:`: 4 KiB read/write 957/1,136 MiB/s (IoLink restored vs 523/178 multi-block-only),
+16 KiB read 943 -> 2,042 MiB/s (2.2x) but write regresses 1,236 -> 819 MiB/s (1.5x; force `iolink`),
+64 KiB read 1,050 -> 5,624 MiB/s (5.4x), write 1,356 -> 3,446 MiB/s (2.5x); Gen4 `E:` 64 KiB read
+653 -> 2,936 MiB/s (4.5x), write 1,427 -> 3,433 MiB/s (2.4x). Live Qwen2.5-0.5B RTX 4080 parity:
+byte-identical 32-token output vs baseline for 4 KiB resident/64 KiB streamed/16 KiB/4 KiB/
+`sync_fallback`/`iolink`, 4 KiB streamed (128 tokens) identical, `/props io_engine` observed
+`iolink`/`iocp`/`sync-multiblock`, invalid env rejected; prior streamed 64-token bench median
+93.9 -> 119.8 tok/s (10.65 -> 8.35 ms/token), 6-slot eviction server outputs/`kv_paging` counters
+identical, snapshot/auto-persist restart parity unchanged. Full workspace: **520 unit/integration
+tests + 2 doctests (2 ignored helpers)** pass, including 29 `kv_page` tests (5 new audit tests:
+36/68 KiB non-divisor-K all-engine round-trips, `io_engine` stats/serde, missing/wrong-size
+completion replacement, scratch repair, two-dirty-victim partial write-back failure/retry), 9 paged
+GPU tests with zero skips on the RTX 4080 (clean skip messages under `LOKI_GPU_ADAPTER=__no_such_adapter__`),
+and 74 `loki-io` tests. No MoE fast-path/AVX/par or autosave files were touched.
 **Update - Phase 2A raw GGML expert storage merged at `9bc5e3f` (see
 `docs/MOE_GPU.md`):** `--moe-expert-format auto|raw|f16|f32|q8_0` selects raw GGML expert pool slots
 (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q4_0`, `Q5_0`; gate/up same type, down any supported raw type,
@@ -154,7 +178,7 @@ unchanged.
 
 | Model | Status | Notes |
 |---|---|---|
-| **DeepSeek** (already downloaded) | inspect when ready | Earlier known blocker: DeepSeek-V4.1 / `.ninfer` custom format needs inspection; do not claim support until metadata/format confirmed. |
+| **DeepSeek** (already downloaded) | inspect when ready | Earlier known blocker: DeepSeek-V4.1 / custom runtime artifact format needs inspection; do not claim support until metadata/format confirmed. |
 | **MiMo-V2.6-Flash** | downloading | Inspect arch, quant types, MoE layout, tokenizer, context length; GPU MoE Phase 1 + Phase 2A/2B-1 raw kernels/upload ring + bit-exact grouped/batched CPU MoE exist (synthetic-verified only). |
 | **MiniMax-M3.1-Flash** | downloading | Inspect arch, quant types, tokenizer, context length. |
 | **GLM-5.3-Flash** | downloading | Inspect arch, quant types, MoE layout, tokenizer, context length. |
@@ -163,7 +187,7 @@ unchanged.
 ## First steps when files arrive
 1. Locate files (e.g. `E:\loki\models` currently has only Qwen2.5-0.5B, Qwen3-0.6B, SmolLM2-135M;
    downloads may land in `%USERPROFILE%\Downloads`, HF cache, or another drive).
-2. Inspect actual format: GGUF vs safetensors vs custom (`.ninfer`, etc.); read GGUF metadata
+2. Inspect actual format: GGUF vs safetensors vs custom runtime artifacts; read GGUF metadata
    (architecture, layers, experts, n_expert_used/top-k, shared experts, expert intermediate
    sizes, head dims, quant types, tokenizer, context).
 3. Map gaps against Loki's supported archs (`llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`,

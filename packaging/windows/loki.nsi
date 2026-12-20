@@ -71,7 +71,7 @@ VIAddVersionKey /LANG=1033 "ProductVersion" "${VERSION}"
 VIAddVersionKey /LANG=1033 "FileVersion" "${VERSION4}"
 VIAddVersionKey /LANG=1033 "FileDescription" "Loki ${VERSION} installer"
 VIAddVersionKey /LANG=1033 "CompanyName" "${MANUFACTURER}"
-VIAddVersionKey /LANG=1033 "LegalCopyright" "Loki Contributors. Apache-2.0 license."
+VIAddVersionKey /LANG=1033 "LegalCopyright" "Loki Contributors. MIT license."
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY

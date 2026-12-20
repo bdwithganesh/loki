@@ -84,7 +84,7 @@ pub enum GgmlType {
     NVFP4 = 40,
     Q1_0 = 41,
     Q2_0 = 42,
-    /// PrismML ternary PTQ1_0 (group 128), GGUF type id 143 in NInfer's enum.
+    /// PrismML ternary PTQ1_0 (group 128), GGUF type id 143.
     PTQ1_0 = 143,
 }
 

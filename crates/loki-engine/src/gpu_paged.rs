@@ -788,7 +788,7 @@ impl PagedKv {
                         bufs.push(buf);
                     }
                     let mut lock = self.lock();
-                    lock.write_restore_layer(slot, layer as u32, rows, &bufs)?;
+                    lock.write_restore_layer(slot, layer as u32, rows, &mut bufs)?;
                 }
             }
             let mut lock = self.lock();
@@ -835,8 +835,8 @@ impl Drop for PagedKv {
     fn drop(&mut self) {
         {
             let mut guard = self.io.lock().unwrap_or_else(|e| e.into_inner());
-            // Dropping the manager closes the IoLink workers and the container
-            // file handles before the files are removed below.
+            // Dropping the manager closes the container file handle (and any
+            // backend resources) before the files are removed below.
             if let Some(manager) = guard.manager.take() {
                 drop(manager);
             }
@@ -1011,7 +1011,7 @@ impl PagedLock<'_> {
         slot: u32,
         layer: u32,
         rows: usize,
-        bufs: &[AlignedBuffer],
+        bufs: &mut [AlignedBuffer],
     ) -> Result<(), EngineError> {
         let result = match self.inner.manager.as_mut() {
             Some(manager) => manager.write_restore_layer(slot, layer, rows, bufs),
