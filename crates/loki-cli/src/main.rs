@@ -8,8 +8,8 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use loki::engine::{
     ChatMessage, ChatOptions, Device, Engine, EngineOptions, GenerateRequest, GenerationOutput,
-    GenerationStats, GpuLayers, GpuWeightFormat, KvCacheType, MoeExpertFormat, SamplingParams,
-    SpeculativeMode, StreamEvent, DEFAULT_DRAFT_MAX, SPEC_MAX_DRAFTS,
+    GenerationStats, GpuLayers, GpuWeightFormat, KvCacheType, MoeExpertFormat, MoeFastPath,
+    SamplingParams, SpeculativeMode, StreamEvent, DEFAULT_DRAFT_MAX, SPEC_MAX_DRAFTS,
 };
 use loki::gguf::{quantize_gguf, GgmlType, QuantRecipe, QuantTarget, QuantizeOptions};
 use loki::registry;
@@ -110,6 +110,15 @@ struct Cli {
         default_value = "auto"
     )]
     moe_expert_format: CliMoeExpertFormat,
+    /// GPU MoE fast path: auto (device-side routing + resident fast path when eligible, default) or off (host-routed legacy path only).
+    #[arg(
+        long = "moe-fast-path",
+        global = true,
+        env = "LOKI_MOE_FAST_PATH",
+        value_enum,
+        default_value = "auto"
+    )]
+    moe_fast_path: CliMoeFastPath,
     /// Speculative decoding for greedy requests: auto (prompt-lookup, or the draft model when --draft-model is set), off, prompt (prompt-lookup n-gram drafter), or draft (draft GGUF model, requires --draft-model).
     #[arg(
         long,
@@ -216,6 +225,7 @@ struct RuntimeFlags {
     kv_page_kib: Option<u32>,
     moe_expert_cache_mib: Option<u64>,
     moe_expert_format: MoeExpertFormat,
+    moe_fast_path: MoeFastPath,
     spec: SpecArgs,
 }
 
@@ -238,6 +248,22 @@ impl From<CliMoeExpertFormat> for MoeExpertFormat {
             CliMoeExpertFormat::F16 => MoeExpertFormat::F16,
             CliMoeExpertFormat::F32 => MoeExpertFormat::F32,
             CliMoeExpertFormat::Q8_0 => MoeExpertFormat::Q8_0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+enum CliMoeFastPath {
+    #[default]
+    Auto,
+    Off,
+}
+
+impl From<CliMoeFastPath> for MoeFastPath {
+    fn from(value: CliMoeFastPath) -> Self {
+        match value {
+            CliMoeFastPath::Auto => MoeFastPath::Auto,
+            CliMoeFastPath::Off => MoeFastPath::Off,
         }
     }
 }
@@ -775,6 +801,7 @@ fn load_model(path: &Path, ctx: Option<usize>, rt: RuntimeFlags, announce: bool)
             kv_page_kib: rt.kv_page_kib,
             moe_expert_cache_mib: rt.moe_expert_cache_mib,
             moe_expert_format: rt.moe_expert_format,
+            moe_fast_path: rt.moe_fast_path,
         },
     )
     .with_context(|| format!("failed to load {}", path.display()))?;
@@ -963,6 +990,7 @@ async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Resu
         kv_page_kib: rt.kv_page_kib,
         moe_expert_cache_mib: rt.moe_expert_cache_mib,
         moe_expert_format: rt.moe_expert_format,
+        moe_fast_path: rt.moe_fast_path,
     };
     serve::serve(config).await
 }
@@ -1473,6 +1501,7 @@ async fn main() -> Result<()> {
         kv_page_kib: cli.kv_page_kib,
         moe_expert_cache_mib: cli.moe_expert_cache_mib,
         moe_expert_format: cli.moe_expert_format.into(),
+        moe_fast_path: cli.moe_fast_path.into(),
         spec: SpecArgs::off(),
     };
     // Speculative flags are only validated/resolved for commands that load a
@@ -1820,6 +1849,31 @@ mod tests {
         assert!(help.contains("upload ring"), "{help}");
         assert!(help.contains("min(pool slots,8)"), "{help}");
         assert!(help.contains("0 disables GPU MoE"), "{help}");
+    }
+
+    #[test]
+    fn moe_fast_path_flag_parses_defaults_and_rejects_invalid() {
+        let cli = Cli::try_parse_from(["loki", "run", "m"]).unwrap();
+        assert_eq!(MoeFastPath::from(cli.moe_fast_path), MoeFastPath::Auto);
+        for (value, expected) in [("auto", MoeFastPath::Auto), ("off", MoeFastPath::Off)] {
+            let cli = Cli::try_parse_from(["loki", "--moe-fast-path", value, "run", "m"]).unwrap();
+            assert_eq!(MoeFastPath::from(cli.moe_fast_path), expected);
+            let cli =
+                Cli::try_parse_from(["loki", "serve", "m", "--moe-fast-path", value]).unwrap();
+            assert_eq!(MoeFastPath::from(cli.moe_fast_path), expected);
+        }
+        for bad in ["on", "legacy", "bogus", ""] {
+            assert!(
+                Cli::try_parse_from(["loki", "--moe-fast-path", bad, "run", "m"]).is_err(),
+                "value '{bad}' should be rejected"
+            );
+        }
+        let help = {
+            use clap::CommandFactory;
+            Cli::command().render_help().to_string()
+        };
+        assert!(help.contains("--moe-fast-path"), "{help}");
+        assert!(help.contains("device-side routing"), "{help}");
     }
 
     #[test]

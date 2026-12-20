@@ -55,6 +55,14 @@ pub(crate) fn moe_params_arena_bytes_upper() -> u64 {
     (MAX_UNIFORM_ALIGNMENT_BYTES as u64).saturating_mul((2 * MOE_WAVE_GROUP_CAP + 1) as u64)
 }
 
+/// Upper bound for one runner's Phase 2B-2 fast-path parameter buffer:
+/// `(1 + 5 * gpu_layers) * MAX_UNIFORM_ALIGNMENT_BYTES` (route block plus
+/// gate_up/down/combine blocks per GPU layer at the max supported stride).
+pub(crate) fn moe_fast_params_bytes_upper(gpu_layers: usize) -> u64 {
+    (1u64.saturating_add(5u64.saturating_mul(gpu_layers as u64)))
+        .saturating_mul(MAX_UNIFORM_ALIGNMENT_BYTES as u64)
+}
+
 const LAYER_WEIGHT_SUFFIXES: [&str; 7] = [
     "attn_q.weight",
     "attn_k.weight",
@@ -527,18 +535,24 @@ fn build_input(
         // pairs even if a config sets `n_expert_used == 0`; mirror that.
         let topk = cfg.n_expert_used.min(cfg.n_expert).max(1) as u64;
         let pairs = (GPU_BATCH_TOKENS as u64).saturating_mul(topk);
-        let route_bytes = pairs.saturating_mul(3).saturating_mul(4);
+        // Phase 2B-2 route buffer has 4 sections (experts | pair_of | weights |
+        // token_ids); the host path uses the first 3.
+        let route_bytes = pairs.saturating_mul(4).saturating_mul(4);
         let moe_act_bytes = pairs.saturating_mul(ffe).saturating_mul(4);
         let moe_tmp_bytes = pairs.saturating_mul(e).saturating_mul(4);
         let router_staging_bytes = (GPU_BATCH_TOKENS as u64)
             .saturating_mul(ne)
             .saturating_mul(4);
+        // Fast-path per-runner uniform buffer: route block plus 5 blocks per
+        // GPU layer (bounded by n_layer) at the max supported stride.
+        let fast_params_bytes = moe_fast_params_bytes_upper(cfg.n_layer);
         decode_scratch_per_slot = decode_scratch_per_slot
             .saturating_add(route_bytes)
             .saturating_add(moe_act_bytes)
             .saturating_add(moe_tmp_bytes)
             .saturating_add(router_staging_bytes)
-            .saturating_add(moe_params_arena_bytes_upper());
+            .saturating_add(moe_params_arena_bytes_upper())
+            .saturating_add(fast_params_bytes);
     }
 
     // Batched prefill scratch (only allocated when first_layer == 0).
@@ -2011,7 +2025,7 @@ mod tests {
         // Actual decode ActLayout regions + staging + MoE per-runner buffers.
         let act_floats = 4 * e + q_dim + kv_dim + v_dim + o_dim + ff + vocab + scores + ne;
         let staging = vocab * 4 * GPU_VERIFY_ROWS as u64;
-        let route = pairs * 3 * 4;
+        let route = pairs * 4 * 4;
         let moe_act = pairs * ffe * 4;
         let moe_tmp = pairs * e * 4;
         let router_staging = GPU_BATCH_TOKENS as u64 * ne * 4;
@@ -2020,8 +2034,19 @@ mod tests {
             params_upper,
             MAX_UNIFORM_ALIGNMENT_BYTES as u64 * (2 * MOE_WAVE_GROUP_CAP as u64 + 1)
         );
-        let decode_lower =
-            act_floats * 4 + staging + route + moe_act + moe_tmp + router_staging + params_upper;
+        let fast_params_upper = moe_fast_params_bytes_upper(cfg.n_layer);
+        assert_eq!(
+            fast_params_upper,
+            (1 + 5 * cfg.n_layer as u64) * MAX_UNIFORM_ALIGNMENT_BYTES as u64
+        );
+        let decode_lower = act_floats * 4
+            + staging
+            + route
+            + moe_act
+            + moe_tmp
+            + router_staging
+            + params_upper
+            + fast_params_upper;
         assert!(
             input.decode_scratch_per_slot >= decode_lower,
             "decode scratch {} < lower bound {decode_lower}",
@@ -2104,7 +2129,7 @@ mod tests {
         // the per-pair MoE scratch.
         assert_eq!(zero.decode_scratch_per_slot, one.decode_scratch_per_slot);
         assert_eq!(zero.batch_scratch_per_slot, one.batch_scratch_per_slot);
-        let per_pair = 3 * 4 + (cfg.n_ff_expert as u64 + cfg.n_embd as u64) * 4;
+        let per_pair = 4 * 4 + (cfg.n_ff_expert as u64 + cfg.n_embd as u64) * 4;
         let per_topk = GPU_BATCH_TOKENS as u64 * per_pair;
         let topk_base = cfg.n_expert_used.min(cfg.n_expert).max(1) as u64;
         assert_eq!(

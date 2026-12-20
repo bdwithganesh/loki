@@ -6,8 +6,8 @@
 //! nanoseconds around router readback, route planning, expert pack/copy,
 //! upload submission and FFN encoder submit.
 //!
-//! `fast_*` fields are reserved for the Phase 2B-2 device-routed fast path and
-//! stay zero on the host-routed path.
+//! `fast_*` fields count the Phase 2B-2 device-routed fast path and stay zero
+//! on the host-routed legacy path.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -60,11 +60,12 @@ pub struct MoePerfStats {
     /// Nanoseconds spent in `device.poll(Maintain::wait_for(copy_submission))`
     /// while remapping in-flight ring slots.
     pub upload_ring_stall_ns: u64,
-    /// Reserved for the 2B-2 device-routed fast path.
+    /// Device-routed fast-path MoE layers executed (each fast layer runs
+    /// `moe_route` + `gate_up_dev`/`down_dev` + combine).
     pub fast_layers: u64,
-    /// Reserved for the 2B-2 device-routed fast path.
+    /// Device-routed fast-path calls (solo decode tokens or batch chunks).
     pub fast_calls: u64,
-    /// Reserved for the 2B-2 device-routed fast path.
+    /// Device-routed fast-path queue submissions (one per call/encoder).
     pub fast_submits: u64,
 }
 
@@ -171,6 +172,17 @@ impl MoePerfAccum {
         Self::add(&self.upload_submits, 1);
     }
 
+    /// Fast-path call with `layers` MoE layers executed device-routed.
+    pub(crate) fn note_fast_call(&self, layers: u64) {
+        Self::add(&self.fast_calls, 1);
+        Self::add(&self.fast_layers, layers);
+    }
+
+    /// One fast-path compute submission (single encoder across all layers).
+    pub(crate) fn note_fast_submit(&self) {
+        Self::add(&self.fast_submits, 1);
+    }
+
     pub(crate) fn add_ring_misses(&self, n: u64) {
         Self::add(&self.upload_ring_misses, n);
     }
@@ -252,6 +264,9 @@ mod tests {
         acc.add_ring_stalls(1);
         acc.add_ring_inflight_reuses(4);
         acc.add_ring_stall_ns(2500);
+        acc.note_fast_call(3);
+        acc.note_fast_call(2);
+        acc.note_fast_submit();
         let st = acc.snapshot();
         assert_eq!(st.router_syncs, 2);
         assert_eq!(st.ffn_submits, 1);
@@ -267,9 +282,9 @@ mod tests {
         assert_eq!(st.upload_ring_stalls, 1);
         assert_eq!(st.upload_ring_inflight_reuses, 4);
         assert_eq!(st.upload_ring_stall_ns, 2500);
-        assert_eq!(st.fast_layers, 0);
-        assert_eq!(st.fast_calls, 0);
-        assert_eq!(st.fast_submits, 0);
+        assert_eq!(st.fast_layers, 5);
+        assert_eq!(st.fast_calls, 2);
+        assert_eq!(st.fast_submits, 1);
 
         let json = serde_json::to_value(&st).unwrap();
         assert_eq!(json["router_syncs"], 2);
@@ -280,6 +295,9 @@ mod tests {
         assert_eq!(json["upload_ring_stalls"], 1);
         assert_eq!(json["upload_ring_inflight_reuses"], 4);
         assert_eq!(json["upload_ring_stall_ns"], 2500);
+        assert_eq!(json["fast_layers"], 5);
+        assert_eq!(json["fast_calls"], 2);
+        assert_eq!(json["fast_submits"], 1);
         let back: MoePerfStats = serde_json::from_value(json).unwrap();
         assert_eq!(back, st);
         // Legacy/partial JSON defaults missing fields.

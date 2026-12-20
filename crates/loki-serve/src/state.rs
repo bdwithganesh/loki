@@ -11,7 +11,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use loki_engine::{
     Device, Engine, EngineOptions, GenerationStats, GpuLayers, GpuWeightFormat, KvCacheType,
-    ModelInfo, MoeExpertFormat, SpeculativeMode, DEFAULT_DRAFT_MAX,
+    ModelInfo, MoeExpertFormat, MoeFastPath, SpeculativeMode, DEFAULT_DRAFT_MAX,
 };
 use serde_json::json;
 
@@ -62,6 +62,10 @@ pub struct ServerConfig {
     /// GPU MoE expert storage format (`--moe-expert-format`): `Auto` uses raw
     /// GGML blocks when supported, else packed `gpu_weights`.
     pub moe_expert_format: MoeExpertFormat,
+    /// GPU MoE fast path (`--moe-fast-path`): `Auto` (default) uses
+    /// device-side routing + resident fast path when eligible; `Off` forces
+    /// the host-routed legacy path.
+    pub moe_fast_path: MoeFastPath,
 }
 
 impl ServerConfig {
@@ -89,6 +93,7 @@ impl ServerConfig {
             kv_page_kib: None,
             moe_expert_cache_mib: None,
             moe_expert_format: MoeExpertFormat::Auto,
+            moe_fast_path: MoeFastPath::Auto,
         }
     }
 }
@@ -495,6 +500,7 @@ pub fn spawn_model_load(
             kv_page_kib: state.config().kv_page_kib,
             moe_expert_cache_mib: state.config().moe_expert_cache_mib,
             moe_expert_format: state.config().moe_expert_format,
+            moe_fast_path: state.config().moe_fast_path,
         };
         match Engine::load(&model_path, options) {
             Ok(engine) => {

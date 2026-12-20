@@ -63,6 +63,23 @@ device-side routing/resident fast path, expert prefetch/disk tier, real-arch ada
 experts, sigmoid/group routing, MLA, dense lead layers, per-layer expert widths). MoE + paged KV
 remains rejected.
 
+**Update - Phase 2B-2 implemented on branch `feat/moe-2b2` (on master `5f86cd4`; see
+`docs/MOE_GPU.md` Phase 2B-2 section):** layer-aligned complete-cache plan (global slot==key, no
+eviction) with legacy equal-split fallback; `moe_route.wgsl` device routing (host-identical
+non-finite/tie semantics, 4-section route buffer) and `gate_up_dev`/`down_dev` kernels for all 9
+storage families; `--moe-fast-path auto|off` single-encoder/submit resident solo decode and batch
+prefill/verify fast path (hybrid suffix included), `fast_*` counters and `/props.moe_fast_path`;
+planner accounts for 4-section route + fast uniform params. Audit fixes: H1 shared-memory
+barrier/distinct per-stage arrays in `moe_route.wgsl`, `pair < p.cap` write guard + fail-safe
+dimension clamps, unified `fast_plan_eligible`/`moe_fast_dims_ok` readiness gate (unsupported
+dims never fast-ready), lowercase `MoeFastPath` serde, concrete fallback mapping assertions, and
+exact batch/prefill/verify/decode fast-counter assertions plus route boundary/stress, ready
+transition/rewind, full-GPU forward_from_hidden+poison, and Auto prompt-cache/snapshot/speculative
+coverage. Fast vs legacy logits measured within 1.557e-4 worst across all families x f16/int8 KV
+(route weights 2.98e-8; GPU exp/sum order differs; fast-vs-fast bit-exact across shard layouts);
+synthetic bench auto vs off recorded in `docs/MOE_GPU.md`; remaining 2C: layer-pinned partial fast
+path, MoE MD batching, LFU/prefetch/disk tier, multi-pair kernels.
+
 **Update - Phase 2B-1 implemented on branch `feat/moe-2b1` (on master `4f34a51`, with audit
 follow-ups; see `docs/MOE_GPU.md` Phase 2B-1 section):** added lock-free `MoePerfStats` counters
 (router syncs, FFN/wave submits, copy-only `upload_submits`, upload-ring misses/fallbacks/

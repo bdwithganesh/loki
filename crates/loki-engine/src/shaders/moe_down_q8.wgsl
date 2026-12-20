@@ -77,3 +77,79 @@ fn main(
         moe_tmp[pair * p.rows + row] = red[0];
     }
 }
+struct DevParams {
+    rows: u32,
+    cols: u32,
+    in_off: u32,
+    out_off: u32,
+    experts_off: u32,
+    slot_words: u32,
+    layer_base_word: u32,
+    mat_off_words: u32,
+    row_words: u32,
+    topk: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+    _p4: u32,
+    _p5: u32,
+};
+
+@group(0) @binding(2) var<uniform> dp: DevParams;
+
+@group(0) @binding(1) var<storage, read> route: array<u32>;
+
+@compute @workgroup_size(256)
+fn down_dev(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid3: vec3<u32>,
+) {
+    let lid = lid3.x;
+    let row = wgid.x + wgid.y * 65535u;
+    if (row >= dp.rows) {
+        return;
+    }
+    let pair = wgid.z;
+    let expert = route[dp.experts_off + pair];
+    let chunks = dp.cols >> 2u;
+    let blocks_per_row = dp.cols >> 5u;
+    let base_w =
+        dp.layer_base_word + expert * dp.slot_words + dp.mat_off_words + row * dp.row_words;
+    let in_base = pair * dp.cols;
+    var sum: f32 = 0.0;
+    var i: u32 = lid;
+    loop {
+        if (i >= chunks) {
+            break;
+        }
+        let block = i >> 3u;
+        let word_idx = base_w + block * 9u + (i & 7u);
+        let q = unpack4x8snorm(pool[word_idx]);
+        let scale = bitcast<f32>(pool[base_w + block * 9u + 8u]);
+        let x = vec4<f32>(
+            moe_act[in_base + i * 4u],
+            moe_act[in_base + i * 4u + 1u],
+            moe_act[in_base + i * 4u + 2u],
+            moe_act[in_base + i * 4u + 3u],
+        );
+        sum = sum + dot(q, x) * scale;
+        i = i + 256u;
+    }
+    red[lid] = sum;
+    workgroupBarrier();
+    var stride: u32 = 128u;
+    loop {
+        if (stride == 0u) {
+            break;
+        }
+        if (lid < stride) {
+            red[lid] = red[lid] + red[lid + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if (lid == 0u) {
+        moe_tmp[dp.out_off + pair * dp.rows + row] = red[0];
+    }
+}
