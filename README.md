@@ -1497,19 +1497,19 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (503 workspace tests - GGUF 75 passed + 1 ignored microbenchmark, CLI 13, tokenizer 7,
+Unit tests (507 workspace tests - GGUF 75 passed + 1 ignored microbenchmark, CLI 13, tokenizer 7,
 engine 280 passed + 1 ignored manual synthetic MoE bench-fixture writer, registry 4, server 54,
-loki-io 70 [6 library unit + 64 integration: 11 buffer, 9 memory, 8 file, 4 device, 17 engine,
-15 overlapped/IOCP], plus 2 loki-io doctests = 505 passing test cases; 2 ignored helpers),
-including the **AVX-512/AVX2/SIMD dispatch, parity, dequant-exactness, masked-tail, and
-env-override tests** (auto vs forced AVX-512 per-type fallback, subprocess `LOKI_SIMD`
-integration test, all 34 dot kernels on encoded/edge/zero-scale rows, 5 bit-exact dequant
-kernels, F16/BF16 special values, active-backend dequant, AVX-512 f32 row dot/selector,
-ignored `bench_dot_backends`), the native I/O layer (6 `loki-io` overlapped unit tests + 15
-IOCP/`OverlappedLink`/audit-fix integration tests, `OverlappedPageFetcher` 4/8/16/64 KiB +
-later-window-failure + forced-fallback tests and a 64 KiB GPU pipeline case, 6 `par`
-affinity/topology tests; see [docs/NATIVE_IO.md](docs/NATIVE_IO.md)), and **12 runnable CPU
-MoE tests**
+loki-io 74 [9 library unit tests: 3 portable + 6 Windows-only; 65 integration: 11 buffer,
+9 memory, 8 file, 4 device, 17 engine, 16 overlapped/IOCP], plus 2 loki-io doctests =
+509 passing test cases; 2 ignored helpers), including the **AVX-512/AVX2/SIMD dispatch,
+parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512
+per-type fallback, subprocess `LOKI_SIMD` integration test, all 34 dot kernels on
+encoded/edge/zero-scale rows, 5 bit-exact dequant kernels, F16/BF16 special values,
+active-backend dequant, AVX-512 f32 row dot/selector, ignored `bench_dot_backends`), the
+native I/O layer (9 `loki-io` overlapped unit tests + 16 IOCP/`OverlappedLink`/audit-fix
+integration tests, `OverlappedPageFetcher` 4/8/16/64 KiB + later-window-failure +
+forced-fallback tests and a 64 KiB GPU pipeline case, 6 `par` affinity/topology tests; see
+[docs/NATIVE_IO.md](docs/NATIVE_IO.md)), and **12 runnable CPU MoE tests**
 (merged from `feat/cpu-moe` `b8ab804` at `9bc5e3f`; plus 1 ignored bench-fixture writer: exact grouped batch
 prefill/verify/hybrid-prefix and fused decode vs per-token reference bits across F32/F16/Q8_0/Q4_K,
 independent full-forward oracle, tied-output/logit-scale/softcap fixtures, 88 fixture combos, CPU
@@ -1629,27 +1629,33 @@ bias/penalty effective-logit consistency, stream event capture, response/stream 
 validation), the multi-slot decode coordinator (solo fast path, batching/convergence from an in-flight
 solo peer, late arrival, panic/error recovery, >8-slot capping), and the resumable downloader.
 
-`loki-io`'s 70 unit/integration tests (6 library unit tests + 64 integration
-tests) and 2 doctests cover: 6 library unit tests for shared request validation
-(range / zero-block / `u32::MAX` transfer-length / offset overflow),
-`status_to_backend_result` mapping, 64-bit `OVERLAPPED` offset encoding above
-4 GiB, the reused-address cancel-ownership (ABA) filter, injected IOCP-factory
-failure fallback, and the slow+fast two-link shared-port scheduler progress
-test; 11 aligned-buffer invariants and allocator/concurrency stress, 9
-memory-backend round-trip/concurrency tests, 8 container-file tests including an
-OS-level check that `FILE_FLAG_NO_BUFFERING` rejects misaligned
-buffers/offsets/lengths with error 87, 4 device POD layout tests, 17 engine
-tests covering pending transitions, zero/excess counts, invalid requests, fault
-injection in first/middle/last waves, multi-link independence, replay without
-reallocation, atomic host-level validation errors, backend panics, drop
-mid-flight, an orphaned batch, a 4-thread stress test and an `AlignedFile`
-replay round-trip, and 15 overlapped/IOCP tests (create/open/validation,
-multi-block random round-trips vs `AlignedFile`, batch sizes up to 256
-multi-block requests and `poll`/`wait`, 4-thread stress, cancel/drop cleanup
-and dropping the file while a batch is live, out-of-range/truncated-container
-EOF errors including `BlockBackend::read_at` error mapping, partial-completion
-`poll() == false` visibility and poll+wait/cancel consistency, a 4-thread mixed
-wait/poll+cancel/drop stress test, flush after rename/unlink, forced
+`loki-io`'s 74 unit/integration tests (9 library unit tests: 3 portable + 6
+Windows-only; 65 integration tests) and 2 doctests cover: portable unit tests
+for shared request validation (range / zero-block / `u32::MAX` transfer-length
+on 64-bit / offset overflow), `status_to_backend_result` mapping, and
+inline/sorted forced `SyncFallback` semantics; Windows-only unit tests for
+64-bit `OVERLAPPED` offset encoding above 4 GiB, the reused-address
+cancel-ownership (ABA) filter + id-tagged `unreaped` marker checks, injected
+IOCP-factory failure fallback, deterministic partial-poll visibility via the
+completion-delay hook, engine-registry pruning/stale-id lookup, and the
+slow+fast two-link shared-port scheduler progress test (condvar-synchronized
+with early release of held slow completions); 11 aligned-buffer invariants and
+allocator/concurrency stress, 9 memory-backend round-trip/concurrency tests, 8
+container-file tests including an OS-level check that `FILE_FLAG_NO_BUFFERING`
+rejects misaligned buffers/offsets/lengths with error 87, 4 device POD layout
+tests, 17 engine tests covering pending transitions, zero/excess counts,
+invalid requests, fault injection in first/middle/last waves, multi-link
+independence, replay without reallocation, atomic host-level validation errors,
+backend panics, drop mid-flight, an orphaned batch, a 4-thread stress test and
+an `AlignedFile` replay round-trip, and 16 overlapped/IOCP tests
+(create/open/validation, multi-block random round-trips vs `AlignedFile`,
+batch sizes up to 256 multi-block requests and `poll`/`wait`, 4-thread stress,
+cancel/drop cleanup and dropping the file while a batch is live,
+out-of-range/truncated-container EOF errors including `BlockBackend::read_at`
+error mapping, portable partial-completion `poll()` visibility and
+poll+wait/cancel consistency (branching on `is_native_iocp()`), a 4-thread
+mixed wait/poll+cancel/drop stress test, a 4-thread × 12-round × 255-request
+concurrent submit+poll stress test, flush after rename/unlink, forced
 `OverlappedEngine::SyncFallback`, and `OverlappedLink`
 wave semantics/multi-link/failure-halt/drop tests); `examples/bench.rs` and
 `examples/iocp_bench.rs` add the benchmarks.

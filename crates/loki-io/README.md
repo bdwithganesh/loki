@@ -111,10 +111,11 @@ are thin wrappers over `submit_batches(&mut [link], &mut [batch], op)` /
 ## Native Windows overlapped / IOCP engine
 
 On Windows, `OverlappedFile` opens a container with
-`FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED`, associates it with a private
-`CreateIoCompletionPort` and wraps `ReadFile` / `WriteFile` (explicit 64-bit
-`OVERLAPPED` offsets), `GetQueuedCompletionStatus` and `CancelIoEx` in a small
-safe API (minimal `kernel32` FFI in `src/overlapped.rs`; no new dependencies):
+`FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED`, associates the file handle
+with a process-wide, lazily created `CreateIoCompletionPort` (engine id as
+completion key) and wraps `ReadFile` / `WriteFile` (explicit 64-bit `OVERLAPPED`
+offsets), `GetQueuedCompletionStatus` and `CancelIoEx` in a small safe API
+(minimal `kernel32` FFI in `src/overlapped.rs`; no new dependencies):
 
 ```rust
 use loki_io::{Operation, OverlappedFile, OverlappedLink, OverlappedRequest};
@@ -126,7 +127,8 @@ let mut batch = file.submit(
     vec![OverlappedRequest { index: 0, first_block: 0, buffer: loki_io::AlignedBuffer::new_blocks(4) }],
 );
 let completions = batch.wait(); // sorted by caller index; status + bytes_transferred + buffer
-// Or drop `file` while `batch` is alive: the batch's Arc keeps the handle/port open.
+// Or drop `file` while `batch` is alive: the batch's Arc keeps the file handle,
+// flush handle and op map alive (the process-wide completion port lives for the process).
 
 // Wave-engine adapter with IoLink-identical IoBatch/IoStatus semantics (no worker threads):
 let mut link = OverlappedLink::new(std::sync::Arc::new(OverlappedFile::open("kvstore.bin")?), 0, 64)?;
@@ -142,35 +144,43 @@ let mut link = OverlappedLink::new(std::sync::Arc::new(OverlappedFile::open("kvs
   blocking and exposes even partial completions via `completions()` when it
   returns `false` (`completions().len() + remaining() == len()` always holds);
   `wait()` blocks until all are done, `cancel()` calls `CancelIoEx` only for
-  this batch's still-pending ops (verifying op-map ownership by batch `Arc`
-  identity against address-reuse ABA) and waits for
+  this batch's still-pending ops (verifying op-map ownership by both batch `Arc`
+  identity and unique operation id against address-reuse ABA) and waits for
   `ERROR_OPERATION_ABORTED` (995) completions, `into_completions()` consumes the
   handle. `remaining()` / `is_complete()` / `completions()` expose status;
   `Drop` cancels and drains unfinished batches without hanging.
 * **Safety invariants:** each in-flight request is a `Box<OpState>` whose
   first field is a `#[repr(C)]` Win32 `OVERLAPPED` layout (compile-time
   asserted 32 B/align 8 on 64-bit, 20 B/align 4 on 32-bit) stored in a map
-  keyed by its address as an `OpEntry { batch, state }` until its GQCS
+  keyed by its address as an `OpEntry { batch, op_id, state }` until its GQCS
   completion is dequeued; the owned `AlignedBuffer` moves into the box, so no
-  safe reference aliases kernel memory. Every queued op produces exactly one
-  completion packet (`TRUE` and `ERROR_IO_PENDING` both queue; other immediate
-  failures are reclaimed inline with no packet). All engines share one
-  process-wide completion port; completion packets route by engine id to the
-  owning batch recorded in the map entry. Cancellation holds the op-map lock
-  across the ownership check and `CancelIoEx`, so a concurrent reaper cannot
-  free a box whose pointer is being cancelled and a reused address owned by
-  another batch is never cancelled. Short reads/writes and
+  safe reference aliases kernel memory. Each op carries a monotonic `op_id`
+  and the owning batch tracks pending ops as `address -> op_id`; a completion,
+  immediate failure or cancellation removes only the exact `(address, op_id)`
+  marker, and does so under the batch lock **before** freeing the box (so a
+  reused heap address cannot collide with a stale removal or cancel a newer
+  operation). Every queued op produces exactly one completion packet (`TRUE`
+  and `ERROR_IO_PENDING` both queue; other immediate failures are reclaimed
+  inline with no packet). All engines share one process-wide completion port;
+  completion packets route by engine id (resolved through a weakly held engine
+  registry that is pruned on registration/lookup — bounded, no unbounded
+  growth) to the owning batch recorded in the map entry. Cancellation holds the
+  op-map lock across the ownership check and `CancelIoEx`, so a concurrent
+  reaper cannot free a box whose pointer is being cancelled and a reused address
+  owned by another batch or newer op is never cancelled. Short reads/writes and
   `ERROR_HANDLE_EOF` (38) become `IoError`s; raw OS codes are preserved in
   `os_code`. `flush()` uses a dedicated synchronous handle opened with the
   engine, so it works after rename/unlink. See `src/overlapped.rs` module docs
   and [`../../docs/NATIVE_IO.md`](../../docs/NATIVE_IO.md) for the full
   argument.
-* **Fallback:** non-Windows targets, a Windows completion-port setup failure,
-  or explicit `OverlappedEngine::SyncFallback` use the synchronous `AlignedFile`
+* **Fallback:** non-Windows targets, a Windows completion-port setup/
+  association failure or a failure to open the dedicated flush handle, or
+  explicit `OverlappedEngine::SyncFallback`, use the synchronous `AlignedFile`
   engine (`submit` completes inline; `is_native_iocp()` reports which engine is
-  active). The same request validation (including the `u32::MAX` transfer
-  limit) runs on both paths. The API, statuses and tests work on every
-  platform.
+  active). `SyncFallback` is unbuffered on Windows and buffered positional
+  elsewhere (`is_unbuffered()` reports which). The same request validation
+  (including the `u32::MAX` transfer limit) runs on both paths. The API and
+  statuses work on every platform.
 * **`OverlappedLink`:** `submit_overlapped_batch(es)` /
   `finish_overlapped_batch(es)` mirror `submit_batches` / `finish_batches`
   semantics (wave size `max(depth - 1, 1)`, `Pending` → `Success`/`IoError`
@@ -476,9 +486,13 @@ How to read these numbers:
 cargo test -p loki-io
 ```
 
-72 tests (6 library unit tests plus 64 integration tests plus 2 doctests) run
-on every platform; Windows-specific behaviour tests are gated with
-`#[cfg(windows)]` (the overlapped tests pass on the synchronous fallback
+76 tests (9 library unit tests plus 65 integration tests plus 2 doctests):
+all 65 integration tests and 3 of the 9 library unit tests are portable; the
+other 6 library unit tests (64-bit offset encoding, cancel-ownership/op-id
+filter, injected completion-port factory failure, polling partials with the
+completion-delay hook, engine-registry pruning and the slow+fast scheduler
+progress test) are Windows-only `#[cfg(windows)]` (the overlapped integration
+tests branch on `is_native_iocp()` and pass on the synchronous fallback
 elsewhere):
 
 * `tests/buffer.rs` (11): alignment/length/zero-init invariants, empty buffer,
@@ -513,15 +527,24 @@ elsewhere):
   test with 2 links, 3 random write rounds and full read-back.
 * `tests/device.rs` (4): POD layout sizes/alignments and conversions for
   requests, statuses and batch headers.
-* Library unit tests (6, `src/overlapped.rs` / `src/overlapped_link.rs`):
-  shared request validation (range, zero-block, `u32::MAX` transfer-length
-  limit, `first_block * 4096` overflow), `status_to_backend_result` OS-code
-  mapping, 64-bit `OVERLAPPED` offset encoding above 4 GiB, deterministic
-  reused-address cancel-ownership filter (ABA), injected completion-port
-  factory failure falling back to the synchronous engine, and the slow+fast
-  two-link scheduler progress test (a `cfg(test)` completion-delay hook holds
-  the slow engine's packets without blocking the shared completion port).
-* `tests/overlapped.rs` (15): `OverlappedFile` create/open/open_or_create
+* Library unit tests (9: 3 portable + 6 Windows-only, `src/overlapped.rs` /
+  `src/overlapped_link.rs`):
+  portable: shared request validation (range, zero-block, `u32::MAX`
+  transfer-length limit on 64-bit, `first_block * 4096` overflow),
+  `status_to_backend_result` OS-code mapping, and inline/sorted semantics of
+  the forced `OverlappedEngine::SyncFallback` engine;
+  Windows-only: 64-bit `OVERLAPPED` offset encoding above 4 GiB, deterministic
+  reused-address ABA filter + id-tagged `unreaped` bookkeeping checks,
+  injected completion-port factory failure falling back to the synchronous
+  engine, deterministic partial-poll test (`poll() == false` exposes inline
+  completions while delayed kernel completions are pending, using the
+  `cfg(test)` completion-delay hook), engine-registry pruning/stale-id lookup
+  (create/drop 24 engines, no expired entries remain, dropped id lookup
+  returns `None` and removes the entry), and the slow+fast two-link scheduler
+  progress test (completion-delay hook holds slow packets without blocking the
+  shared port; the test blocks on the fast engine's progress condvar and then
+  releases the slow completions early).
+* `tests/overlapped.rs` (16): `OverlappedFile` create/open/open_or_create
   metadata and validation (misaligned size, missing file, overflow,
   already-exists, size mismatch), multi-block round-trips through
   `BlockBackend` and cross-checks against `AlignedFile` in both directions,
@@ -537,11 +560,15 @@ elsewhere):
   raw code 38 and restores the buffer), `OverlappedLink` wave transitions,
   replay, busy/mismatch errors, idle/rejected counts, invalid requests,
   `queue_depth = 1`, multi-link calls, failure halting and drop mid-flight,
-  partial-completion `poll() == false` visibility with
-  `completions().len() + remaining() == len()` through poll/wait/cancel, a
-  4-thread mixed wait/poll+cancel/drop stress test (wait-only batches never see
-  995), flush after rename/unlink, and forced `OverlappedEngine::SyncFallback`
-  for batches and `OverlappedLink`.
+  partial-completion `poll()` visibility with
+  `completions().len() + remaining() == len()` through poll/wait/cancel
+  (branches on `is_native_iocp()`: native runs the poll loop and checks
+  partial visibility on every `false`; sync fallback asserts everything
+  completed inline in sorted order), a 4-thread mixed wait/poll+cancel/drop
+  stress test (wait-only batches never see 995), a 4-thread × 12-round ×
+  255-request concurrent submit+poll stress test (all completions/data
+  intact), flush after rename/unlink, and forced
+  `OverlappedEngine::SyncFallback` for batches and `OverlappedLink`.
 
 `examples/bench.rs` and `examples/iocp_bench.rs` are built by
 `cargo check --workspace --all-targets` and run with
@@ -569,8 +596,9 @@ elsewhere):
   calls and worker threads; blocking OS calls cannot be cancelled. Dropping an
   `OverlappedBatch` calls `CancelIoEx` for its still-pending requests and
   drains completions (bounded by cancellation completion); dropping an
-  `OverlappedFile` with a live batch is safe (the batch keeps the handle/port
-  alive). Dropping a batch or link mid-flight is memory-safe but abandons the
+  `OverlappedFile` with a live batch is safe (the batch's `Arc` keeps the file
+  handle, flush handle and op map alive; the shared completion port lives for
+  the process lifetime). Dropping a batch or link mid-flight is memory-safe but abandons the
   pairing; always call `finish_*` on the pairs you submitted.
 * **Host-mediated GPU integration** - `loki-engine::page_cache` consumes
   containers through `BlockFileFetcher` (one multi-block `read_at` per page),

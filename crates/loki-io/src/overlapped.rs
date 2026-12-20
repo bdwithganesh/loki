@@ -2,8 +2,11 @@
 //!
 //! [`OverlappedFile`] opens a preallocated container file with
 //! `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED`, associates the file handle
-//! with a private I/O completion port and issues positional `ReadFile` /
-//! `WriteFile` calls with explicit `OVERLAPPED` byte offsets. Unlike
+//! with a process-wide lazily created I/O completion port and issues positional
+//! `ReadFile` / `WriteFile` calls with explicit 64-bit `OVERLAPPED` byte
+//! offsets. All `OverlappedFile` engines share that one completion port; each
+//! file handle is associated with a unique completion key (the engine id) so
+//! any waiter can dequeue and route completions for any engine/batch. Unlike
 //! [`AlignedFile`](crate::AlignedFile), which uses synchronous `seek_read` /
 //! `seek_write` calls on a pool of worker threads and per-caller handles, an
 //! `OverlappedFile` can keep hundreds of requests in flight from a single
@@ -17,30 +20,45 @@
 //!   4096-byte-aligned [`AlignedBuffer`] of one or more blocks.
 //! * [`OverlappedFile::submit`] — queues a whole batch of reads or writes and
 //!   returns an [`OverlappedBatch`] immediately. All requests are validated
-//!   before submission; out-of-range blocks, oversized transfers and immediate
-//!   OS failures become per-request [`IoStatus::IoError`] completions instead
-//!   of failing the whole batch.
+//!   before submission; out-of-range blocks, transfers longer than `u32::MAX`
+//!   bytes and immediate OS failures become per-request [`IoStatus::IoError`]
+//!   completions instead of failing the whole batch.
 //! * [`OverlappedBatch`] — owns the in-flight buffers until `wait`, `poll`,
 //!   `cancel` or `Drop` collects every completion. `wait()` blocks until every
 //!   request has completed and returns completions sorted by caller index;
-//!   `poll()` reaps whatever is ready without blocking; `cancel()` calls
-//!   `CancelIoEx` for the still-pending requests of this batch (and only this
-//!   batch) and waits for the cancellation completions.
+//!   `poll()` reaps whatever is ready without blocking and exposes partial
+//!   completions even when it returns `false`; `cancel()` calls `CancelIoEx`
+//!   only for the still-pending requests of this batch and waits for the
+//!   cancellation completions.
+//! * [`OverlappedEngine`] selects between `Auto` (native IOCP when available,
+//!   otherwise synchronous fallback) and `SyncFallback` (force the synchronous
+//!   [`AlignedFile`] engine).
 //! * [`BlockBackend`] is implemented as a synchronous convenience wrapper
-//!   (useful for single-request reads such as direct page fetches).
+//!   (useful for single-request reads such as direct page fetches). `flush()`
+//!   uses a dedicated synchronous handle opened with the engine, so it keeps
+//!   working after the path is renamed or unlinked.
 //!
 //! # Safety invariants (Windows implementation)
 //!
 //! * **Stable `OVERLAPPED` + buffer storage.** Every in-flight request is a
 //!   `Box<OpState>` whose first field is a `#[repr(C)] OVERLAPPED` layout
 //!   matching the Win32 `OVERLAPPED` struct (32 bytes on 64-bit, 20 bytes on
-//!   32-bit; checked with compile-time assertions). The box lives in a
-//!   `HashMap<usize, Box<OpState>>` inside the shared engine state from before
-//!   the `ReadFile`/`WriteFile` call until its completion packet has been
-//!   dequeued with `GetQueuedCompletionStatus`. The kernel therefore never
-//!   writes into freed memory and the owned `AlignedBuffer` is never accessed
-//!   from safe Rust while I/O is in progress (it is moved into the box, not
-//!   borrowed).
+//!   32-bit; checked with compile-time assertions). The box is stored in an
+//!   `OpEntry { batch, op_id, state }` inside the engine's
+//!   `Mutex<HashMap<usize, OpEntry>>` keyed by the `OVERLAPPED` address from
+//!   before the `ReadFile`/`WriteFile` call until its completion packet has
+//!   been dequeued with `GetQueuedCompletionStatus`. The kernel therefore
+//!   never writes into freed memory and the owned `AlignedBuffer` is never
+//!   accessed from safe Rust while I/O is in progress (it is moved into the
+//!   box, not borrowed).
+//! * **Address-reuse safety.** Each operation is tagged with a monotonic
+//!   `op_id`; the owning batch tracks pending operations in
+//!   `unreaped: HashMap<overlapped_address, op_id>`. Completion, immediate
+//!   failure and cancellation remove only the exact `(address, op_id)` marker
+//!   they own, and a marker is removed under the owning batch's lock *before*
+//!   the boxed `OpState` is dropped, so a reused heap address can never cause
+//!   a stale removal or cancellation to hit a newer operation of the same (or
+//!   another) batch.
 //! * **Exactly one completion per submitted operation.** The file handle is
 //!   associated with the completion port without
 //!   `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS`, so both an immediate success
@@ -49,16 +67,20 @@
 //!   packet; the submitting thread reclaims that box and records the error
 //!   inline. A zero-block request completes inline without calling the OS.
 //! * **Ownership until reaping.** `OverlappedBatch` holds an `Arc` to the
-//!   shared engine state (keeping the file handle and completion port open)
-//!   and to its completion bookkeeping. Dropping a batch cancels only its own
-//!   still-pending operations, drains every outstanding completion and only
-//!   then releases the buffers; it never closes the handle or frees a box
-//!   while the kernel may still reference it.
-//! * **Cancellation safety.** `CancelIoEx(handle, overlapped)` is called for
-//!   pointers that are still present in the engine's op map while holding the
-//!   map lock, so a concurrent reaper cannot free the `Box<OpState>` in
-//!   between. Cancelled operations complete with `ERROR_OPERATION_ABORTED`
-//!   (995) and are reported as `IoStatus::IoError { os_code: Some(995), .. }`.
+//!   shared engine state (keeping the file handle, dedicated flush handle and
+//!   op map alive; the process-wide completion port itself lives for the
+//!   process lifetime) and to its completion bookkeeping. Dropping a batch
+//!   cancels only its own still-pending operations, drains every outstanding
+//!   completion and only then releases the buffers; it never closes the file
+//!   handle or frees a box while the kernel may still reference it.
+//! * **Cancellation safety.** `CancelIoEx(handle, overlapped)` is called only
+//!   for pointers still present in the engine's op map whose entry has both
+//!   the same owning batch `Arc` identity and the same `op_id` as the pending
+//!   marker, while holding the map lock, so a concurrent reaper cannot free
+//!   the `Box<OpState>` in between and a reused address owned by another batch
+//!   (or a newer operation) is never cancelled. Cancelled operations complete
+//!   with `ERROR_OPERATION_ABORTED` (995) and are reported as
+//!   `IoStatus::IoError { os_code: Some(995), .. }`.
 //! * **Error handling.** `GetLastError` is read immediately after a failed
 //!   `GetQueuedCompletionStatus` / `ReadFile` / `WriteFile`. Successful reads
 //!   or writes that transfer fewer bytes than requested are reported as
@@ -68,12 +90,15 @@
 //!
 //! # Fallback
 //!
-//! On non-Windows targets, or on Windows if creating or associating the
-//! completion port fails, `OverlappedFile` falls back to the synchronous
+//! On non-Windows targets, on Windows if completion-port setup/association or
+//! the dedicated flush handle cannot be created, or when constructed with
+//! [`OverlappedEngine::SyncFallback`], `OverlappedFile` uses the synchronous
 //! [`AlignedFile`] engine: `submit` performs the requests inline and returns a
 //! batch whose completions are already available. The API and statuses are
-//! identical; only the asynchronous overlap is lost. [`OverlappedFile::is_native_iocp`]
-//! reports which engine is active.
+//! identical; only the asynchronous overlap is lost. [`AlignedFile`] is
+//! unbuffered on Windows and buffered positional elsewhere ([`OverlappedFile::is_unbuffered`]
+//! reports which). [`OverlappedFile::is_native_iocp`] reports which engine is
+//! active.
 //!
 //! # Scope
 //!
@@ -82,7 +107,7 @@
 //! does not use a kernel driver or GPU NVMe doorbells.
 
 #[cfg(windows)]
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 #[cfg(windows)]
 use std::fs::{File, OpenOptions};
@@ -112,12 +137,14 @@ pub const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlappedEngine {
     /// Use the native Windows IOCP engine when available; on non-Windows
-    /// targets, or if IOCP setup fails on Windows, fall back to the
-    /// synchronous unbuffered [`AlignedFile`] engine.
+    /// targets, or if IOCP/flush-handle setup fails on Windows, fall back to
+    /// the synchronous [`AlignedFile`] engine (unbuffered on Windows, buffered
+    /// positional elsewhere).
     Auto,
-    /// Force the synchronous unbuffered [`AlignedFile`] engine without
-    /// creating a completion port (useful for tests, debugging and callers
-    /// that explicitly do not want asynchronous I/O handles).
+    /// Force the synchronous [`AlignedFile`] engine without creating a
+    /// completion port (useful for tests, debugging and callers that
+    /// explicitly do not want asynchronous I/O handles). Unbuffered on
+    /// Windows, buffered positional elsewhere.
     SyncFallback,
 }
 
@@ -188,9 +215,11 @@ impl OverlappedFile {
     /// (`blocks * 4096` bytes), preallocated with `set_len`.
     ///
     /// On Windows the file is opened with `FILE_FLAG_NO_BUFFERING |
-    /// FILE_FLAG_OVERLAPPED` and associated with a completion port. If the
-    /// completion port cannot be created the call falls back to a synchronous
-    /// unbuffered [`AlignedFile`] (check [`is_native_iocp`](Self::is_native_iocp)).
+    /// FILE_FLAG_OVERLAPPED` and associated with the process-wide completion
+    /// port. If completion-port or dedicated flush-handle setup fails (or on
+    /// non-Windows targets) the call falls back to a synchronous [`AlignedFile`]
+    /// (unbuffered on Windows, buffered positional elsewhere; check
+    /// [`is_native_iocp`](Self::is_native_iocp)).
     pub fn create(path: impl AsRef<Path>, blocks: u64) -> Result<Self, AlignedFileError> {
         Self::create_with_engine(path, blocks, OverlappedEngine::Auto)
     }
@@ -348,10 +377,39 @@ impl OverlappedFile {
     #[cfg(all(test, windows))]
     pub(crate) fn test_completed_ops(&self) -> u64 {
         match &self.engine {
-            WindowsEngine::Iocp(shared) => {
-                shared.completed.load(std::sync::atomic::Ordering::Relaxed)
-            }
+            WindowsEngine::Iocp(shared) => *lock_unpoisoned(&shared.progress.0),
             WindowsEngine::Sync(_) => 0,
+        }
+    }
+
+    /// `cfg(test)` synchronization: block on the engine's progress condvar
+    /// until at least `target` completions have been delivered or `timeout`
+    /// elapses. Returns `true` if the target was reached.
+    #[cfg(all(test, windows))]
+    pub(crate) fn test_wait_completed_at_least(
+        &self,
+        target: u64,
+        timeout: std::time::Duration,
+    ) -> bool {
+        match &self.engine {
+            WindowsEngine::Iocp(shared) => {
+                let deadline = std::time::Instant::now() + timeout;
+                let mut completed = lock_unpoisoned(&shared.progress.0);
+                while *completed < target {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        return false;
+                    }
+                    let (guard, _) = shared
+                        .progress
+                        .1
+                        .wait_timeout(completed, deadline - now)
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    completed = guard;
+                }
+                true
+            }
+            WindowsEngine::Sync(_) => false,
         }
     }
 
@@ -364,6 +422,23 @@ impl OverlappedFile {
             shared
                 .completion_delay_ms
                 .store(delay_ms, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// `cfg(test)` hook: release all held-back completions of this engine
+    /// immediately (clears the simulated delay so the slow/fast scheduler test
+    /// can finish without waiting for the full delay).
+    #[cfg(all(test, windows))]
+    pub(crate) fn test_flush_deferred_now(&self) {
+        if let WindowsEngine::Iocp(shared) = &self.engine {
+            shared
+                .completion_delay_ms
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+            let mut deferred = lock_unpoisoned(&shared.deferred);
+            let now = std::time::Instant::now();
+            for item in deferred.iter_mut() {
+                item.ready_at = now;
+            }
         }
     }
 }
@@ -398,7 +473,8 @@ impl OverlappedFile {
             }),
             Err(_) => {
                 // Fallback after the file was created and sized: open it
-                // through the synchronous unbuffered engine.
+                // through the synchronous AlignedFile engine (unbuffered on
+                // Windows, buffered positional elsewhere).
                 let fallback = AlignedFile::open(&path)?;
                 Ok(Self {
                     path,
@@ -1061,8 +1137,9 @@ type IocpShared = IocpEngine;
 /// Shared state of one IOCP-backed container file.
 ///
 /// Kept alive by `Arc` from the `OverlappedFile` and from every pending batch
-/// (through `PendingIocp`), so the file handle and completion port outlive all
-/// in-flight operations.
+/// (through `PendingIocp`), so the file handle, dedicated flush handle and op
+/// map outlive all in-flight operations. The process-wide completion port is
+/// owned by a static and lives for the process lifetime.
 #[cfg(windows)]
 struct IocpEngine {
     /// Unique engine id used as the completion-port key for this file handle.
@@ -1074,12 +1151,14 @@ struct IocpEngine {
     /// opened with the engine so flushing never reopens the path.
     flush_file: File,
     /// In-flight operations keyed by the address of their `OVERLAPPED`. Each
-    /// entry records its owning batch so cancellation can verify identity
-    /// (guarding against address-reuse ABA after a completion was reaped).
+    /// entry records its owning batch `Arc` and unique `op_id` so completion
+    /// routing and cancellation can verify identity even if a freed address is
+    /// immediately reused for another operation.
     ops: Mutex<HashMap<usize, OpEntry>>,
-    /// Monotonic count of completion packets reaped (`cfg(test)` diagnostics).
+    /// `cfg(test)` progress counter + condition variable for deterministic
+    /// synchronization in tests.
     #[cfg(test)]
-    completed: std::sync::atomic::AtomicU64,
+    progress: (Mutex<u64>, std::sync::Condvar),
     /// `cfg(test)` simulated completion delay in milliseconds (0 = off).
     #[cfg(test)]
     completion_delay_ms: std::sync::atomic::AtomicU64,
@@ -1106,7 +1185,7 @@ impl fmt::Debug for IocpEngine {
 /// block once and be woken by the first completion from *any* file/link, then
 /// route the packet by its completion key (the engine id). The port handle is
 /// created lazily once and kept for the process lifetime (one kernel handle;
-/// engines are unregistered automatically when their `Arc`s are dropped).
+/// engine registry entries are held weakly and pruned on registration/lookup).
 #[cfg(windows)]
 fn global_completion_port() -> io::Result<ffi::Handle> {
     static PORT: std::sync::OnceLock<Result<OwnedHandle, i32>> = std::sync::OnceLock::new();
@@ -1131,12 +1210,19 @@ fn global_completion_port() -> io::Result<ffi::Handle> {
 }
 
 /// Registry mapping engine ids (completion keys) to live engines. Only `Weak`
-/// references are stored, so dropped engines expire without a cleanup hook.
+/// references are stored; expired entries are pruned on registration and on a
+/// lookup that finds a dropped engine, so the map stays bounded by live (plus
+/// not-yet-pruned recently dropped) engines rather than growing forever.
 #[cfg(windows)]
-fn engine_registry() -> &'static Mutex<Vec<std::sync::Weak<IocpEngine>>> {
-    static ENGINES: std::sync::OnceLock<Mutex<Vec<std::sync::Weak<IocpEngine>>>> =
+fn engine_registry() -> &'static Mutex<HashMap<usize, std::sync::Weak<IocpEngine>>> {
+    static ENGINES: std::sync::OnceLock<Mutex<HashMap<usize, std::sync::Weak<IocpEngine>>>> =
         std::sync::OnceLock::new();
-    ENGINES.get_or_init(|| Mutex::new(Vec::new()))
+    ENGINES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(windows)]
+fn prune_expired_engines(engines: &mut HashMap<usize, std::sync::Weak<IocpEngine>>) {
+    engines.retain(|_, weak| weak.strong_count() > 0);
 }
 
 #[cfg(windows)]
@@ -1148,16 +1234,21 @@ fn next_engine_id() -> usize {
 #[cfg(windows)]
 fn register_engine(engine: &std::sync::Arc<IocpEngine>) {
     let mut engines = lock_unpoisoned(engine_registry());
-    if engines.len() <= engine.id {
-        engines.resize_with(engine.id + 1, std::sync::Weak::new);
-    }
-    engines[engine.id] = std::sync::Arc::downgrade(engine);
+    prune_expired_engines(&mut engines);
+    engines.insert(engine.id, std::sync::Arc::downgrade(engine));
 }
 
 #[cfg(windows)]
 fn lookup_engine(id: usize) -> Option<std::sync::Arc<IocpEngine>> {
-    let engines = lock_unpoisoned(engine_registry());
-    engines.get(id).and_then(std::sync::Weak::upgrade)
+    let mut engines = lock_unpoisoned(engine_registry());
+    let weak = engines.get(&id)?;
+    match weak.upgrade() {
+        Some(engine) => Some(engine),
+        None => {
+            engines.remove(&id);
+            None
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1167,11 +1258,33 @@ struct IocpBatchState {
 
 #[cfg(windows)]
 struct IocpBatchInner {
-    /// Addresses of this batch's `OpState.overlapped` boxes not yet reaped
-    /// from the completion port.
-    unreaped: HashSet<usize>,
+    /// Pending operations of this batch not yet reaped from the completion
+    /// port: `overlapped address -> unique op id`. Tagging each marker with a
+    /// unique op id means a stale removal for an old operation can never
+    /// delete a newer operation's marker at a reused heap address.
+    unreaped: HashMap<usize, u64>,
     /// Completions reaped by any waiter, not yet moved into `OverlappedBatch`.
     completions: Vec<OverlappedCompletion>,
+}
+
+/// Monotonic per-operation id used to disambiguate reused heap addresses.
+#[cfg(windows)]
+fn next_op_id() -> u64 {
+    static NEXT_OP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT_OP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Removes the pending marker for `(key, op_id)` only if it still matches;
+/// returns `true` when removed. A stale completion carrying an old op id at a
+/// reused address leaves the new operation's marker untouched.
+#[cfg(windows)]
+fn unreaped_remove(inner: &mut IocpBatchInner, key: usize, op_id: u64) -> bool {
+    if inner.unreaped.get(&key) == Some(&op_id) {
+        inner.unreaped.remove(&key);
+        true
+    } else {
+        false
+    }
 }
 
 /// Heap-owned state of one in-flight operation. `overlapped` is the first
@@ -1187,13 +1300,15 @@ struct OpState {
     op: Operation,
 }
 
-/// One entry in the engine's in-flight op map: the owning batch identity plus
-/// the boxed operation state. The owner `Arc` is stored outside the
-/// kernel-written `OpState` so `cancel_batch_ops` can verify ownership without
-/// creating references into memory the kernel may still write.
+/// One entry in the engine's in-flight op map: the owning batch identity, the
+/// unique operation id and the boxed operation state. The owner `Arc` and op
+/// id are stored outside the kernel-written `OpState` so `cancel_batch_ops`
+/// and completion routing can verify identity without creating references into
+/// memory the kernel may still write.
 #[cfg(windows)]
 struct OpEntry {
     batch: std::sync::Arc<IocpBatchState>,
+    op_id: u64,
     state: Box<OpState>,
 }
 
@@ -1201,7 +1316,7 @@ struct OpEntry {
 fn new_batch_state(capacity: usize) -> std::sync::Arc<IocpBatchState> {
     std::sync::Arc::new(IocpBatchState {
         inner: Mutex::new(IocpBatchInner {
-            unreaped: HashSet::with_capacity(capacity),
+            unreaped: HashMap::with_capacity(capacity),
             completions: Vec::with_capacity(capacity),
         }),
     })
@@ -1259,7 +1374,7 @@ fn new_iocp_engine(
         flush_file,
         ops: Mutex::new(HashMap::new()),
         #[cfg(test)]
-        completed: std::sync::atomic::AtomicU64::new(0),
+        progress: (Mutex::new(0), std::sync::Condvar::new()),
         #[cfg(test)]
         completion_delay_ms: std::sync::atomic::AtomicU64::new(0),
         #[cfg(test)]
@@ -1345,6 +1460,7 @@ fn submit_iocp(
             Operation::Read => buffer.as_mut_ptr().cast(),
             Operation::Write => buffer.as_ptr() as *mut std::ffi::c_void,
         };
+        let op_id = next_op_id();
         let mut boxed = Box::new(OpState {
             overlapped: overlapped_for_offset(offset),
             buffer,
@@ -1356,12 +1472,16 @@ fn submit_iocp(
         // SAFETY: `boxed` is a live Box; `addr_of_mut!` projects to its first
         // (`repr(C)`) field without creating a reference. The Box is stored in
         // `shared.ops` inside an `OpEntry` that also carries the owning batch
-        // identity, and is not moved out of its heap allocation.
+        // identity and unique op id, and is not moved out of its heap
+        // allocation.
         let ov_ptr: *mut ffi::Overlapped = std::ptr::addr_of_mut!((*boxed).overlapped);
         let key = ov_ptr as usize;
         {
             let mut inner = lock_unpoisoned(&state.inner);
-            inner.unreaped.insert(key);
+            // Tag the marker with this operation's unique id; if an old marker
+            // at the same address were somehow still present, it is replaced
+            // with the new id and the stale completion cannot remove it.
+            inner.unreaped.insert(key, op_id);
         }
         {
             let mut ops = lock_unpoisoned(&shared.ops);
@@ -1369,6 +1489,7 @@ fn submit_iocp(
                 key,
                 OpEntry {
                     batch: std::sync::Arc::clone(&state),
+                    op_id,
                     state: boxed,
                 },
             );
@@ -1414,30 +1535,33 @@ fn submit_iocp(
         if let Some(failed) = failed {
             let OpEntry {
                 batch,
+                op_id,
                 state: failed_state,
             } = failed;
-            let OpState {
-                buffer,
-                index,
-                requested,
-                first_block,
-                ..
-            } = *failed_state;
-            let completion = OverlappedCompletion {
+            let index = failed_state.index;
+            let requested = failed_state.requested;
+            let first_block = failed_state.first_block;
+            let status = IoStatus::IoError {
+                os_code: err.raw_os_error(),
+                message: format!(
+                    "overlapped {op} of {requested} byte(s) at block {first_block} failed to start: {err}"
+                ),
+            };
+            // Remove the marker and free the box while holding the owning
+            // batch's lock. A concurrent submit of the same batch blocks on
+            // this lock before inserting a new marker, so a reused address
+            // cannot collide with the stale removal; the unique op id checks
+            // the marker even if another batch reuses the address.
+            let mut inner = lock_unpoisoned(&batch.inner);
+            let removed = unreaped_remove(&mut inner, key, op_id);
+            debug_assert!(removed);
+            let OpState { buffer, .. } = *failed_state;
+            inner.completions.push(OverlappedCompletion {
                 index,
                 buffer,
                 bytes_transferred: 0,
-                status: IoStatus::IoError {
-                    os_code: err.raw_os_error(),
-                    message: format!(
-                        "overlapped {op} of {requested} byte(s) at block {first_block} failed to start: {err}"
-                    ),
-                },
-            };
-            let mut inner = lock_unpoisoned(&batch.inner);
-            let removed = inner.unreaped.remove(&key);
-            debug_assert!(removed);
-            inner.completions.push(completion);
+                status,
+            });
         }
     }
     // Move any inline completions into the batch handle immediately so
@@ -1484,21 +1608,18 @@ fn deliver_completion(
 ) {
     #[cfg(not(test))]
     let _ = engine;
-    // Use the owning batch recorded in the map entry (not identity derived
-    // from the raw pointer) so completion routing cannot be confused by
-    // address reuse.
+    // Use the owning batch and unique op id recorded in the map entry (not
+    // identity derived from the raw pointer) so completion routing cannot be
+    // confused by address reuse.
     let OpEntry {
         batch,
+        op_id,
         state: op_state,
     } = entry;
-    let OpState {
-        buffer,
-        index,
-        requested,
-        first_block,
-        op,
-        ..
-    } = *op_state;
+    let index = op_state.index;
+    let requested = op_state.requested;
+    let first_block = op_state.first_block;
+    let op = op_state.op;
     let transferred = bytes as usize;
     let status = match error_code {
         None => {
@@ -1548,22 +1669,29 @@ fn deliver_completion(
             }
         }
     };
-    let completion = OverlappedCompletion {
+    // Lock the owning batch and remove this operation's `(key, op_id)` marker
+    // BEFORE dropping the boxed OpState (which frees address `key`). Because
+    // the lock is held across marker removal, box deallocation and completion
+    // publication, a concurrent submit of the same batch that reuses the freed
+    // address cannot insert its new marker until the old one is gone, and the
+    // unique op id prevents a stale removal from matching a newer marker.
+    let mut inner = lock_unpoisoned(&batch.inner);
+    let was_present = unreaped_remove(&mut inner, key, op_id);
+    debug_assert!(was_present);
+    let OpState { buffer, .. } = *op_state;
+    inner.completions.push(OverlappedCompletion {
         index,
         buffer,
         bytes_transferred: transferred,
         status,
-    };
-    {
-        let mut inner = lock_unpoisoned(&batch.inner);
-        let was_present = inner.unreaped.remove(&key);
-        debug_assert!(was_present);
-        inner.completions.push(completion);
-    }
+    });
+    drop(inner);
     #[cfg(test)]
-    engine
-        .completed
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    {
+        let mut completed = lock_unpoisoned(&engine.progress.0);
+        *completed = completed.wrapping_add(1);
+        engine.progress.1.notify_all();
+    }
 }
 
 /// `cfg(test)` hook that simulates a slow completion engine: a dequeued
@@ -1587,7 +1715,7 @@ fn flush_ready_deferred() -> bool {
     let engines: Vec<std::sync::Arc<IocpEngine>> = {
         let registry = lock_unpoisoned(engine_registry());
         registry
-            .iter()
+            .values()
             .filter_map(std::sync::Weak::upgrade)
             .collect()
     };
@@ -1691,25 +1819,26 @@ fn wait_pending(state: &IocpBatchState) {
     }
 }
 
-/// Filters candidate op addresses to those whose op-map entry is owned by
-/// `state` (identity check, not just key presence).
+/// Filters candidate `(op address, op id)` markers to those whose op-map entry
+/// is owned by `state` with the same unique `op_id` (identity check, not just
+/// key presence).
 ///
-/// A batch's `unreaped` set can briefly contain a stale address after another
+/// A batch's `unreaped` map can briefly contain a stale marker after another
 /// thread dequeued that op's completion (removing the op-map entry) but before
-/// it removed the key from `unreaped`. If the allocator reuses the address for
-/// a new op belonging to a different batch, a key-presence check alone would
-/// cancel the wrong batch's live I/O. Comparing the owning `Arc` identity
-/// rejects such reused addresses.
+/// it removed the marker from `unreaped`. If the allocator reuses the address
+/// for a new op (of the same or another batch), a key-presence check alone
+/// would cancel the wrong live I/O. Comparing both the owning `Arc` identity
+/// and the operation's unique id rejects such reused addresses.
 #[cfg(windows)]
 fn owned_pending_ptrs(
     ops: &HashMap<usize, OpEntry>,
     state: &std::sync::Arc<IocpBatchState>,
-    ptrs: &[usize],
+    pending: &[(usize, u64)],
 ) -> Vec<usize> {
     let mut owned = Vec::new();
-    for &ptr in ptrs {
+    for &(ptr, op_id) in pending {
         if let Some(entry) = ops.get(&ptr) {
-            if std::sync::Arc::ptr_eq(&entry.batch, state) {
+            if entry.op_id == op_id && std::sync::Arc::ptr_eq(&entry.batch, state) {
                 owned.push(ptr);
             }
         }
@@ -1718,22 +1847,27 @@ fn owned_pending_ptrs(
 }
 
 /// Calls `CancelIoEx` for every still-pending op of `state` whose box is still
-/// present in the engine's op map *and owned by this batch*.
+/// present in the engine's op map *and* owned by this batch with the same
+/// operation id.
 ///
 /// The op map lock is held across the ownership check and the `CancelIoEx`
 /// calls so a concurrent reaper cannot remove and free a box whose address we
 /// pass to the kernel.
 #[cfg(windows)]
 fn cancel_batch_ops(shared: &IocpEngine, state: &std::sync::Arc<IocpBatchState>) {
-    let ptrs: Vec<usize> = {
+    let pending: Vec<(usize, u64)> = {
         let inner = lock_unpoisoned(&state.inner);
-        inner.unreaped.iter().copied().collect()
+        inner
+            .unreaped
+            .iter()
+            .map(|(&ptr, &op_id)| (ptr, op_id))
+            .collect()
     };
-    if ptrs.is_empty() {
+    if pending.is_empty() {
         return;
     }
     let ops = lock_unpoisoned(&shared.ops);
-    let owned = owned_pending_ptrs(&ops, state, &ptrs);
+    let owned = owned_pending_ptrs(&ops, state, &pending);
     let handle = shared.file.as_raw_handle() as ffi::Handle;
     // `ops` stays locked until all CancelIoEx calls finish; references into
     // entries from `owned_pending_ptrs` have been dropped (only usize keys
@@ -1775,18 +1909,30 @@ mod tests {
             assert!(err.message().unwrap().contains("outside"), "{err}");
         }
         // Transfer length limit is u32::MAX bytes (not 4 GiB total offset).
+        // On 32-bit targets usize cannot exceed u32::MAX, so the >u32::MAX
+        // length case only exists on 64-bit targets.
         assert!(validate_request(0, 1, 16, u32::MAX as usize).is_ok());
-        let err = validate_request(3, 1, 16, u32::MAX as usize + 1).unwrap_err();
-        match &err {
-            IoStatus::IoError { os_code, message } => {
-                assert_eq!(*os_code, None);
-                assert!(
-                    message.contains("exceeds the 32-bit ReadFile/WriteFile length limit"),
-                    "{message}"
-                );
-                assert!(message.contains(&format!("block 3")), "{message}");
+        #[cfg(target_pointer_width = "64")]
+        {
+            let too_long = usize::try_from(u32::MAX as u64 + 1).expect("u32::MAX + 1 fits usize");
+            let err = validate_request(3, 1, 16, too_long).unwrap_err();
+            match &err {
+                IoStatus::IoError { os_code, message } => {
+                    assert_eq!(*os_code, None);
+                    assert!(
+                        message.contains("exceeds the 32-bit ReadFile/WriteFile length limit"),
+                        "{message}"
+                    );
+                    assert!(message.contains("block 3"), "{message}");
+                }
+                other => panic!("expected inline IoError, got {other}"),
             }
-            other => panic!("expected inline IoError, got {other}"),
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            // On 32-bit, validate_request cannot receive a length larger than
+            // u32::MAX; the boundary length itself is accepted.
+            assert!(validate_request(3, 1, 16, u32::MAX as usize).is_ok());
         }
         // A first_block * 4096 overflow is reported as out of bounds even when
         // the block range itself fits in a (hypothetical) u64::MAX capacity.
@@ -1840,9 +1986,10 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn fake_entry(batch: &std::sync::Arc<IocpBatchState>) -> OpEntry {
+    fn fake_entry(batch: &std::sync::Arc<IocpBatchState>, op_id: u64) -> OpEntry {
         OpEntry {
             batch: std::sync::Arc::clone(batch),
+            op_id,
             state: Box::new(OpState {
                 overlapped: overlapped_for_offset(0),
                 buffer: AlignedBuffer::empty(),
@@ -1857,46 +2004,83 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn cancel_ownership_filter_rejects_reused_op_address() {
-        // Simulate the ABA scenario deterministically: batch A's `unreaped` set
-        // still holds address 0x1000 (its completion was removed from the map
-        // by a reaper that has not yet updated A), while a new op for batch C
-        // now lives at 0x1000 in the op map.
+        // Simulate the ABA scenario deterministically: batch A's `unreaped`
+        // map still holds address 0x1000 / op id 1 (its completion was removed
+        // from the map by a reaper that has not yet updated A), while a new op
+        // for batch C with op id 10 now lives at 0x1000 in the op map.
         let batch_a = new_batch_state(4);
         let batch_c = new_batch_state(4);
-        lock_unpoisoned(&batch_a.inner).unreaped.insert(0x1000);
-        lock_unpoisoned(&batch_c.inner).unreaped.insert(0x1000);
+        lock_unpoisoned(&batch_a.inner).unreaped.insert(0x1000, 1);
+        lock_unpoisoned(&batch_c.inner).unreaped.insert(0x1000, 10);
         let mut ops: HashMap<usize, OpEntry> = HashMap::new();
-        ops.insert(0x1000, fake_entry(&batch_c));
-        let ptrs_a: Vec<usize> = lock_unpoisoned(&batch_a.inner)
+        ops.insert(0x1000, fake_entry(&batch_c, 10));
+        let pending_a: Vec<(usize, u64)> = lock_unpoisoned(&batch_a.inner)
             .unreaped
             .iter()
-            .copied()
+            .map(|(&ptr, &op_id)| (ptr, op_id))
             .collect();
         assert!(
-            owned_pending_ptrs(&ops, &batch_a, &ptrs_a).is_empty(),
+            owned_pending_ptrs(&ops, &batch_a, &pending_a).is_empty(),
             "reused address owned by batch C must not be cancelled for batch A"
         );
-        assert_eq!(owned_pending_ptrs(&ops, &batch_c, &ptrs_a), vec![0x1000]);
+        let pending_c = vec![(0x1000usize, 10u64)];
+        assert_eq!(owned_pending_ptrs(&ops, &batch_c, &pending_c), vec![0x1000]);
 
-        // Once the same address really is batch A's op, it is selected; a
-        // mixed map returns only entries owned by the queried batch.
-        ops.insert(0x2000, fake_entry(&batch_a));
-        ops.insert(0x3000, fake_entry(&batch_c));
-        let candidates = vec![0x1000usize, 0x2000, 0x3000, 0x4000];
+        // Once the same address really is batch A's op (matching op id), it is
+        // selected; a mixed map returns only entries owned by the queried
+        // batch with the matching op id.
+        ops.insert(0x2000, fake_entry(&batch_a, 20));
+        ops.insert(0x3000, fake_entry(&batch_c, 30));
+        let candidates = vec![
+            (0x1000usize, 1u64),
+            (0x2000, 20),
+            (0x3000, 30),
+            (0x4000, 40),
+        ];
         assert_eq!(
             owned_pending_ptrs(&ops, &batch_a, &candidates),
             vec![0x2000]
         );
         assert_eq!(
             owned_pending_ptrs(&ops, &batch_c, &candidates),
-            vec![0x1000, 0x3000]
+            vec![0x3000]
         );
+
+        // Same-batch, same-address reuse: the new op at 0x2000 has id 21; a
+        // stale candidate carrying old id 20 must neither cancel nor remove
+        // the new op's marker.
+        ops.insert(0x2000, fake_entry(&batch_a, 21));
+        assert!(owned_pending_ptrs(&ops, &batch_a, &[(0x2000, 20)]).is_empty());
+        assert_eq!(
+            owned_pending_ptrs(&ops, &batch_a, &[(0x2000, 21)]),
+            vec![0x2000]
+        );
+
+        // Id-tagged `unreaped` bookkeeping is collision-safe: a stale removal
+        // with an old id cannot delete a new marker at the same address, and a
+        // newer insert overwrites a stale marker with its own id.
+        let state = new_batch_state(4);
+        {
+            let mut inner = lock_unpoisoned(&state.inner);
+            inner.unreaped.insert(0x5000, 1);
+            assert!(!unreaped_remove(&mut inner, 0x5000, 2));
+            assert_eq!(inner.unreaped.get(&0x5000), Some(&1));
+
+            inner.unreaped.insert(0x5000, 2);
+            assert!(
+                !unreaped_remove(&mut inner, 0x5000, 1),
+                "stale completion id must not remove the new op marker"
+            );
+            assert_eq!(inner.unreaped.get(&0x5000), Some(&2));
+
+            assert!(unreaped_remove(&mut inner, 0x5000, 2));
+            assert!(!inner.unreaped.contains_key(&0x5000));
+            assert!(inner.unreaped.is_empty());
+        }
     }
 
-    #[cfg(windows)]
     struct TestPath(PathBuf);
 
-    #[cfg(windows)]
     impl TestPath {
         fn new(tag: &str) -> Self {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1909,7 +2093,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     impl Drop for TestPath {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
@@ -1992,5 +2175,194 @@ mod tests {
         .expect("open_or_create with injected failure should fall back");
         assert!(!reopened.is_native_iocp());
         assert_eq!(reopened.block_count(), 8);
+    }
+
+    /// Portable unit test for the synchronous fallback engine (also exercises
+    /// the forced `SyncFallback` path on Windows): submit completes inline,
+    /// completions are sorted, invalid/zero-block requests are reported inline,
+    /// and `poll`/`wait`/`cancel` agree.
+    #[test]
+    fn sync_fallback_completes_inline_with_sorted_statuses() {
+        let tmp = TestPath::new("sync-fallback-unit");
+        let file = OverlappedFile::create_with_engine(&tmp.0, 8, OverlappedEngine::SyncFallback)
+            .expect("create sync fallback");
+        assert!(!file.is_native_iocp());
+        assert_eq!(file.is_unbuffered(), cfg!(windows));
+        let mut batch = file.submit(
+            Operation::Read,
+            vec![
+                OverlappedRequest {
+                    index: 2,
+                    first_block: 0,
+                    buffer: AlignedBuffer::new_blocks(1),
+                },
+                OverlappedRequest {
+                    index: 0,
+                    first_block: 9,
+                    buffer: AlignedBuffer::new_blocks(1),
+                },
+                OverlappedRequest {
+                    index: 1,
+                    first_block: 0,
+                    buffer: AlignedBuffer::empty(),
+                },
+            ],
+        );
+        assert!(batch.is_complete());
+        assert_eq!(batch.remaining(), 0);
+        assert_eq!(batch.completions().len() + batch.remaining(), batch.len());
+        assert!(batch.poll());
+        let completions = batch.completions();
+        assert_eq!(completions.len(), 3);
+        assert_eq!(
+            completions.iter().map(|c| c.index).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        match &completions[0].status {
+            IoStatus::IoError {
+                os_code: None,
+                message,
+            } => assert!(message.contains("outside"), "{message}"),
+            other => panic!("expected out-of-range IoError, got {other}"),
+        }
+        assert_eq!(completions[0].buffer.blocks(), 1);
+        assert_eq!(completions[1].status, IoStatus::Success);
+        assert_eq!(completions[1].bytes_transferred, 0);
+        assert_eq!(completions[1].buffer.blocks(), 0);
+        assert_eq!(completions[2].status, IoStatus::Success);
+        assert_eq!(completions[2].bytes_transferred, BLOCK_SIZE);
+        assert!(completions[2].buffer.iter().all(|&b| b == 0));
+        // Repeated poll/wait/cancel on the already-complete batch are stable.
+        assert!(batch.poll());
+        assert_eq!(batch.wait().len(), 3);
+        assert_eq!(batch.cancel().len(), 3);
+        assert_eq!(batch.remaining(), 0);
+    }
+
+    /// Deterministic regression for partial-completion visibility: a batch
+    /// with inline completions plus delayed kernel completions returns `false`
+    /// from `poll()` while still exposing the inline partials through
+    /// `completions()`, maintaining `completions().len() + remaining() == len()`.
+    #[cfg(windows)]
+    #[test]
+    fn poll_false_exposes_partial_inline_and_delayed_completions() {
+        let tmp = TestPath::new("partial-unit");
+        let file = OverlappedFile::create(&tmp.0, 8).expect("create");
+        assert!(file.is_native_iocp());
+        file.test_set_completion_delay_ms(40);
+        let mut batch = file.submit(
+            Operation::Read,
+            vec![
+                OverlappedRequest {
+                    index: 0,
+                    first_block: 0,
+                    buffer: AlignedBuffer::empty(),
+                }, // inline zero-block success
+                OverlappedRequest {
+                    index: 1,
+                    first_block: 9,
+                    buffer: AlignedBuffer::new_blocks(1),
+                }, // inline out-of-range error
+                OverlappedRequest {
+                    index: 2,
+                    first_block: 0,
+                    buffer: AlignedBuffer::new_blocks(1),
+                }, // delayed kernel read
+                OverlappedRequest {
+                    index: 3,
+                    first_block: 1,
+                    buffer: AlignedBuffer::new_blocks(1),
+                }, // delayed kernel read
+            ],
+        );
+        assert_eq!(batch.len(), 4);
+        assert!(!batch.is_complete());
+        assert_eq!(
+            batch.completions().len(),
+            2,
+            "inline completions must be visible at submit"
+        );
+        assert_eq!(batch.remaining(), 2);
+        assert_eq!(batch.completions().len() + batch.remaining(), 4);
+        // Delayed kernel completions cannot be ready yet: poll must return
+        // false while still exposing the two inline partial completions.
+        assert!(
+            !batch.poll(),
+            "poll must be false while the two kernel reads are delayed"
+        );
+        assert_eq!(batch.completions().len(), 2);
+        assert_eq!(batch.remaining(), 2);
+        assert_eq!(batch.completions().len() + batch.remaining(), 4);
+        assert!(!batch.is_complete());
+        // Release the delayed completions and wait; all four appear sorted
+        // without loss or duplication.
+        file.test_flush_deferred_now();
+        let _ = batch.wait();
+        assert!(batch.is_complete());
+        assert_eq!(batch.remaining(), 0);
+        let completions = batch.completions();
+        assert_eq!(completions.len(), 4);
+        assert_eq!(
+            completions.iter().map(|c| c.index).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+        assert_eq!(completions[0].status, IoStatus::Success);
+        assert_eq!(completions[0].bytes_transferred, 0);
+        assert!(completions[1].status.is_error());
+        for completion in &completions[2..] {
+            assert_eq!(completion.status, IoStatus::Success);
+            assert_eq!(completion.bytes_transferred, BLOCK_SIZE);
+        }
+    }
+
+    /// Engine registry entries are held weakly and pruned: creating/dropping
+    /// many engines does not grow the registry forever, stale ids look up as
+    /// `None` and a lookup of a dropped engine removes its entry.
+    #[cfg(windows)]
+    #[test]
+    fn engine_registry_prunes_expired_entries_and_ignores_stale_ids() {
+        fn engine_id(file: &OverlappedFile) -> Option<usize> {
+            match &file.engine {
+                WindowsEngine::Iocp(shared) => Some(shared.id),
+                WindowsEngine::Sync(_) => None,
+            }
+        }
+        let mut old_ids = Vec::new();
+        for i in 0..24 {
+            let tmp = TestPath::new(&format!("registry-prune-{i}"));
+            let file = OverlappedFile::create(&tmp.0, 4).expect("create engine");
+            assert!(file.is_native_iocp());
+            old_ids.push(engine_id(&file).expect("native engine id"));
+            drop(file);
+        }
+        // Registering a new engine prunes expired weak entries (including all
+        // dropped engines above).
+        let probe_path = TestPath::new("registry-probe");
+        let probe = OverlappedFile::create(&probe_path.0, 4).expect("create probe");
+        let probe_id = engine_id(&probe).expect("probe engine id");
+        {
+            let registry = lock_unpoisoned(engine_registry());
+            for id in &old_ids {
+                assert!(
+                    !registry.contains_key(id),
+                    "expired engine {id} was not pruned"
+                );
+            }
+            assert!(registry.contains_key(&probe_id));
+        }
+        assert!(lookup_engine(probe_id).is_some());
+        // Unknown completion keys are ignored.
+        assert!(lookup_engine(usize::MAX).is_none());
+        assert!(lookup_engine(old_ids[0]).is_none());
+        drop(probe);
+        // Looking up a dropped engine returns None and removes the stale entry.
+        assert!(lookup_engine(probe_id).is_none());
+        {
+            let registry = lock_unpoisoned(engine_registry());
+            assert!(
+                !registry.contains_key(&probe_id),
+                "stale registry entry was not removed by lookup"
+            );
+        }
     }
 }

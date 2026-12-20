@@ -544,9 +544,12 @@ mod tests {
     /// is still pending, a fast link on another file must keep completing and
     /// relaunching its short waves. The slow engine's completion delivery is
     /// artificially delayed (via a `cfg(test)` hook that holds its packets
-    /// without blocking the shared completion port) so the slow wave stays
-    /// pending for ~50 ms deterministically. The old scheduler blocked on the
-    /// first pending link's whole wave, letting the fast link complete only its
+    /// without blocking the shared completion port), and the test synchronizes
+    /// on the fast engine's progress condvar rather than busy-yielding: once
+    /// the fast link has delivered 10 completions, the slow link must still be
+    /// pending; the test then releases the held completions so finish returns
+    /// without waiting out the delay. The old scheduler blocked on the first
+    /// pending link's whole wave, letting the fast link complete only its
     /// first wave in that window; the shared-port scheduler keeps relaunching
     /// it.
     #[test]
@@ -554,7 +557,7 @@ mod tests {
         const SLOW_REQS: usize = 255; // one full wave at queue_depth 256
         const SLOW_BLOCKS: u64 = 512;
         const FAST_REQS: usize = 30;
-        const SLOW_DELAY_MS: u64 = 50;
+        const SLOW_DELAY_MS: u64 = 500;
 
         let slow_path = TempPath::new("slow");
         let fast_path = TempPath::new("fast");
@@ -567,7 +570,8 @@ mod tests {
         let slow_prefill_completed = slow_file.test_completed_ops();
         let slow_total_completed = slow_prefill_completed + SLOW_REQS as u64;
         let fast_prefill_completed = fast_file.test_completed_ops();
-        // Hold slow-engine completion packets for 50 ms (no effect on fast).
+        // Hold slow-engine completion packets (no effect on fast) until the
+        // test explicitly releases them.
         slow_file.test_set_completion_delay_ms(SLOW_DELAY_MS);
 
         let mut links = vec![
@@ -602,25 +606,30 @@ mod tests {
                 let result = finish_overlapped_batches(&mut links, &mut batches, Operation::Read);
                 (result, batches)
             });
-            let mut max_fast_while_slow = 0u64;
-            loop {
-                if handle.is_finished() {
-                    break;
-                }
-                let slow_still_pending = slow_obs.test_completed_ops() < slow_total_completed;
-                if slow_still_pending {
-                    let fast_done = fast_obs
-                        .test_completed_ops()
-                        .saturating_sub(fast_prefill_completed);
-                    max_fast_while_slow = max_fast_while_slow.max(fast_done);
-                }
-                if max_fast_while_slow >= 10 || !slow_still_pending {
-                    break;
-                }
-                std::thread::yield_now();
-            }
+            // Block on the fast engine's progress condvar (no busy polling)
+            // until it has delivered 10 fast completions while the slow link
+            // is held back by the simulated delay.
+            let fast_target = fast_prefill_completed + 10;
+            let reached = fast_obs
+                .test_wait_completed_at_least(fast_target, std::time::Duration::from_secs(5));
+            let fast_done_while_slow = fast_obs
+                .test_completed_ops()
+                .saturating_sub(fast_prefill_completed);
+            let slow_still_pending = slow_obs.test_completed_ops() < slow_total_completed;
+            // Release the held slow completions so finish can drain promptly.
+            slow_obs.test_flush_deferred_now();
             let (result, batches) = handle.join().expect("finish thread panicked");
-            (result, batches, max_fast_while_slow)
+            assert!(
+                reached,
+                "fast link did not reach {fast_target} completions within 5 s (got {}); \
+                 slow pending={slow_still_pending}",
+                fast_obs.test_completed_ops()
+            );
+            assert!(
+                slow_still_pending,
+                "slow link completed its whole batch before the fast link delivered 10 completions"
+            );
+            (result, batches, fast_done_while_slow)
         });
         finish_result.unwrap();
         assert!(
