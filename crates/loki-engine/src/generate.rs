@@ -4463,6 +4463,131 @@ mod tests {
     }
 
     #[test]
+    fn moe_cpu_engine_greedy_matches_per_token_reference_cache_snapshot_speculative() {
+        use crate::forward::Runner;
+        use crate::test_support::{write_tiny_moe_model, TinyMoeSpec};
+        use loki_gguf::GgmlType;
+
+        fn argmax(logits: &[f32]) -> u32 {
+            let mut best = 0usize;
+            for (i, &v) in logits.iter().enumerate() {
+                if v > logits[best] {
+                    best = i;
+                }
+            }
+            best as u32
+        }
+
+        let spec = TinyMoeSpec::small("qwen3moe", GgmlType::F32);
+        let (model, gguf, cfg) = write_tiny_moe_model("moe-cpu-e2e", &spec);
+        let root = model.parent().unwrap().to_path_buf();
+        let prompt = vec![3u32, 7, 11, 2, 5, 9, 1, 14, 22, 8, 17, 6, 19, 4, 10, 13];
+        let max_tokens = 8usize;
+
+        // Per-token reference greedy decode (Runner::forward_token loop, which
+        // uses the exact single-token MoE oracle path).
+        let mut reference = Runner::new(Arc::new(gguf), cfg.clone(), 64, KvCacheType::F16).unwrap();
+        let mut logits = Vec::new();
+        for (i, &token) in prompt.iter().enumerate() {
+            logits = reference.forward_token(token, i).unwrap().to_vec();
+        }
+        let mut ref_tokens = Vec::with_capacity(max_tokens);
+        for step in 0..max_tokens {
+            let tok = argmax(&logits);
+            ref_tokens.push(tok);
+            if step + 1 < max_tokens {
+                logits = reference
+                    .forward_token(tok, prompt.len() + step)
+                    .unwrap()
+                    .to_vec();
+            }
+        }
+
+        let engine = Engine::load(
+            &model,
+            moe_test_options(Device::Cpu, 1, true, GpuWeightFormat::F16),
+        )
+        .unwrap();
+        assert!(
+            engine.info().backend.starts_with("cpu"),
+            "{}",
+            engine.info().backend
+        );
+        let req = moe_request(prompt.clone(), max_tokens);
+        let out = engine.generate_text(&req).unwrap();
+        assert_eq!(
+            out.tokens, ref_tokens,
+            "engine greedy vs per-token reference"
+        );
+        assert_eq!(out.stats.cached_prompt_tokens, 0);
+        assert!(out.stats.prompt_tokens >= prompt.len());
+
+        // Prompt-cache repeat reuses the prefix with identical greedy tokens.
+        let repeat = engine.generate_text(&req).unwrap();
+        assert!(
+            repeat.stats.cached_prompt_tokens > 0,
+            "CPU MoE prompt cache not reused: {:?}",
+            repeat.stats
+        );
+        assert_eq!(repeat.tokens, ref_tokens);
+
+        // Slot snapshot save/erase/restore round-trip on the CPU MoE engine.
+        let snap = root.join("moe-cpu-slot.lokikv");
+        let saved = engine.slot_statuses()[0].cached_tokens;
+        assert!(saved >= prompt.len(), "cached_tokens {saved} < prompt len");
+        let info = engine.save_slot_to(0, &snap).unwrap();
+        assert_eq!(info.tokens, saved);
+        assert_eq!(info.backend, "cpu");
+        engine.erase_slot_cache(0).unwrap();
+        let after_erase = engine.generate_text(&req).unwrap();
+        assert_eq!(after_erase.stats.cached_prompt_tokens, 0);
+        assert_eq!(after_erase.tokens, ref_tokens);
+        let restored = engine.restore_slot_from(0, &snap).unwrap();
+        assert_eq!(restored.tokens, saved);
+        let after_restore = engine.generate_text(&req).unwrap();
+        assert!(
+            after_restore.stats.cached_prompt_tokens > 0,
+            "restored CPU MoE prefix not reused: {:?}",
+            after_restore.stats
+        );
+        assert_eq!(after_restore.tokens, ref_tokens);
+
+        // Speculative prompt-lookup decoding uses the grouped verify_batch path
+        // and must emit exactly the same greedy tokens.
+        let spec_prompt = vec![1u32, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2];
+        let plain = Engine::load(
+            &model,
+            EngineOptions {
+                prompt_cache: false,
+                speculative: SpeculativeMode::Off,
+                ..moe_test_options(Device::Cpu, 1, false, GpuWeightFormat::F16)
+            },
+        )
+        .unwrap();
+        let spec_engine = Engine::load(
+            &model,
+            EngineOptions {
+                prompt_cache: false,
+                speculative: SpeculativeMode::Prompt,
+                draft_max: 4,
+                ..moe_test_options(Device::Cpu, 1, false, GpuWeightFormat::F16)
+            },
+        )
+        .unwrap();
+        let spec_req = moe_request(spec_prompt.clone(), 6);
+        let plain_out = plain.generate_text(&spec_req).unwrap();
+        let spec_out = spec_engine.generate_text(&spec_req).unwrap();
+        assert!(
+            spec_out.stats.speculative_rounds >= 1,
+            "CPU MoE speculative prompt-lookup did not run: {:?}",
+            spec_out.stats
+        );
+        assert_eq!(spec_out.tokens, plain_out.tokens);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn moe_gpu_engine_multislot_prompt_cache_and_snapshot() {
         use crate::test_support::{write_tiny_moe_model, TinyMoeSpec};
         use loki_gguf::GgmlType;

@@ -19,36 +19,54 @@ on synthetic tiny MoE fixtures for f16/f32/q8_0 GPU formats (F32/Q8_0/Q4_K sourc
 solo decode, chunked batch prefill, speculative verify rows, hybrid suffix, multi-slot + prompt
 cache/snapshot. Still deferred for real targets after Phase 2A below: raw WGSL expert kernels for
 other GGML types, device-side routing/resident fast path, prefetch/prediction, disk expert tier,
-CPU MoE optimizations, and real-arch adapters (shared experts, sigmoid/group routing, MLA, dense
-lead layers, per-layer expert widths). MoE + paged KV is rejected in Phase 1/2A. The model files
-are still not downloaded,
-so format/arch inspection remains the first step below. Attention/KV, tokenizer and quant-type support for each specific arch follow once
-the real files are inspected.
+real-model CPU MoE benchmarks, and real-arch adapters (shared experts, sigmoid/group routing, MLA,
+dense lead layers, per-layer expert widths). MoE + paged KV is rejected in Phase 1/2A. The model
+files are still not downloaded, so format/arch inspection remains the first step below.
+Attention/KV, tokenizer and quant-type support for each specific arch follow once the real files
+are inspected.
+
+**Update - CPU MoE optimizations landed on branch `feat/cpu-moe` (merged to master; see
+`docs/MOE_CPU.md`):** CPU MoE (the semantic oracle/fallback) now batches `prefill_batch`,
+`verify_batch` and `forward_prefix_hidden_batch` in 32-token chunks with exact per-row batched
+projections, shared `plan_layer_routes`, grouped-by-expert FFN in two fused row-parallel phases
+(gate+up+SiLU, down) and ranked top-k combine order; single-token decode fuses gate+up+SiLU/down
+across all routed experts with reusable scratch. Bit-exact (`f32::to_bits`) vs the historical
+per-token path on synthetic fixtures across `qwen3moe`/`mixtral`, F32/Q8_0/Q4_K sources, f16/int8
+KV, chunks/tails, speculative verify, prompt cache and snapshots. Synthetic Q4_K MoE fixture
+(4 layers, 8 experts top-2, 256/768, 147-token prompt): prefill 165.30 -> 45.34 ms (3.65x), decode
+74.39 -> 27.66 ms (2.69x), 16 greedy tokens identical; dense Qwen2.5-0.5B CPU/GPU outputs unchanged
+(CPU decode within noise). Still deferred: real 35B-class checkpoints/benchmarks, real-arch
+adapters, exact multi-token quant row-reuse for MoE prefill, raw K-quant WGSL GPU expert kernels
+for types beyond Phase 2A below, device-side routing, disk expert tier.
 
 **Update - Phase 2A raw GGML expert storage landed on branch `feat/moe-rawquant` (see
 `docs/MOE_GPU.md`):** `--moe-expert-format auto|raw|f16|f32|q8_0` selects raw GGML expert pool slots
 (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q4_0`, `Q5_0`; gate/up same type, down any supported raw type,
 e.g. Q4_K_M gate/up `Q4_K` + down `Q6_K`) copied verbatim from the GGUF mmap and decoded by
-`moe_raw_*` WGSL `gate_up`/`down` kernels. Planner/cache budgets use raw slot bytes (mixed
-Q4_K/Q6_K fixture: 128000 B vs 393216 B packed f16 at e=ffe=256, 3.07x smaller; Q4_K 3.56x, Q6_K
-2.42x, Q8_0 1.88x, Q4_0 3.56x, Q5_0 2.91x); labels/breakdown and `/props` `moe_cache`
-(`storage`, `expert_format`, `gate_type`, `down_type`, `slot_bytes`) report the mode. `auto` falls
-back to packed `--gpu-weights` for unsupported/misaligned/mixed-layout experts; explicit `raw`
-errors clearly. Verified on synthetic fixtures (all six raw types + mixed Q4_K/Q6_K: bit-exact
-cache invariance full vs tiny/topk, batch prefill/verify with f16/int8 KV, forced multi-wave and
-`[2,2,1]` multi-shard, int8 KV snapshot, hybrid suffix, poison fail-stop, CPU parity; engine Auto raw
-vs explicit packed labels/stats). Still deferred: raw kernels for other GGML types
-(Q2_K/Q3_K/Q4_1/Q5_1/IQ*/etc.), real model downloads/benchmarks, device-side routing/resident fast
-path, expert prefetch/disk tier, CPU MoE optimizations and real-arch adapters (shared experts,
-sigmoid/group routing, MLA, dense lead layers, per-layer expert widths). MoE + paged KV remains
-rejected.
+`moe_raw_*` WGSL `gate_up`/`down` kernels. Planner/cache budgets use raw slot bytes (planner
+e=ffe=256 mixed Q4_K/Q6_K fixture: 128000 B vs 393216 B packed f16, 3.07x smaller; multi-block
+e=512/ffe=768 fixture: 765952 B vs 2359296 B, 3.08x; Q4_K 3.56x, Q6_K 2.44x, Q8_0 1.85x, Q4_0
+3.43x, Q5_0 2.82x at multi-block/padded-row fixture dims); labels/breakdown and `/props`
+`moe_cache` (`storage`, `expert_format`, `gate_type`, `down_type`, `slot_bytes`) report the mode;
+0-GPU-layer Auto plans carry no raw storage. `auto` falls back to packed `--gpu-weights` for
+unsupported/misaligned/mixed-layout experts; explicit `raw` errors clearly. Verified on synthetic
+fixtures (all six raw types + mixed Q4_K/Q6_K with multi-block and padded rows: bit-exact cache
+invariance full vs tiny/topk, batch prefill/verify with f16/int8 KV + CPU verify-row/chunked
+parity, forced multi-wave and `[2,2,1]` multi-shard, int8 KV snapshot, hybrid suffix, real
+raw-copy-failure poison/fail-stop, Q6_K negative scales and handcrafted edge blocks vs
+`quant.rs` dequant, multi-slot interleaved decode/sibling poison, tightened CPU parity; engine
+Auto raw vs explicit packed labels/stats; serve `/props` raw stats). Still deferred:
+raw kernels for other GGML types (Q2_K/Q3_K/Q4_1/Q5_1/IQ*/etc.), real model downloads/benchmarks,
+device-side routing/resident fast path, expert prefetch/disk tier, real-arch adapters (shared
+experts, sigmoid/group routing, MLA, dense lead layers, per-layer expert widths). MoE + paged KV
+remains rejected.
 
 ## Target list
 
 | Model | Status | Notes |
 |---|---|---|
 | **DeepSeek** (already downloaded) | inspect when ready | Earlier known blocker: DeepSeek-V4.1 / `.ninfer` custom format needs inspection; do not claim support until metadata/format confirmed. |
-| **MiMo-V2.6-Flash** | downloading | Inspect arch, quant types, MoE layout, tokenizer, context length; GPU MoE Phase 1 foundation exists (synthetic-verified only). |
+| **MiMo-V2.6-Flash** | downloading | Inspect arch, quant types, MoE layout, tokenizer, context length; GPU MoE Phase 1 + bit-exact grouped/batched CPU MoE exist (synthetic-verified only). |
 | **MiniMax-M3.1-Flash** | downloading | Inspect arch, quant types, tokenizer, context length. |
 | **GLM-5.3-Flash** | downloading | Inspect arch, quant types, MoE layout, tokenizer, context length. |
 | **Qwen4-35B-A3B** | target | MoE (35B total / A3B active likely); optimize with GPU MoE + expert cache tiering + paged KV. |
@@ -66,7 +84,9 @@ rejected.
    hot experts, batched expert matmuls, prefetch overlapped with compute), paged KV cache,
    quant kernels (AVX2 + WGSL) for expert/attention quant types, continuous batching,
    speculative decode, low-bit MoE/attention kernels where applicable, runtime planning for
-   16 GB VRAM (RTX 4080) with 100 GB host RAM + NVMe disk tier.
+   16 GB VRAM (RTX 4080) with 100 GB host RAM + NVMe disk tier. CPU MoE already has bit-exact
+   grouped batch prefill/verify/hybrid-prefix and fused decode (`docs/MOE_CPU.md`); real-model
+   CPU benchmark + exact multi-token quant row-reuse kernels are follow-ups.
 5. Verify honestly with real greedy parity + benchmark numbers; never claim support before
    loading and running the actual files.
 

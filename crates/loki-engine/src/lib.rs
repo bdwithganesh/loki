@@ -2,6 +2,7 @@
 
 pub mod chat;
 pub mod config;
+mod cpu_moe;
 pub mod forward;
 pub mod generate;
 #[cfg(feature = "gpu")]

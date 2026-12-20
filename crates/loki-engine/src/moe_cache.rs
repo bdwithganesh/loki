@@ -2633,6 +2633,50 @@ mod tests {
             let err = copy_expert_raw(&cfg, &packed, 0, &tensors, &mut pdst).unwrap_err();
             assert!(err.to_string().contains("raw ExpertSlotLayout"), "{err}");
         }
+
+        // Pure Q6_K at e=ffe=768: gate/up rows are 3 blocks * 210 = 630 B ->
+        // 158 words (2 B zero padding), same for down rows.
+        let mut spec = TinyMoeSpec::raw_moe_with_dims(
+            "qwen3moe",
+            GgmlType::Q6_K,
+            GgmlType::Q6_K,
+            GgmlType::Q6_K,
+            768,
+            768,
+        )
+        .with_handcrafted_raw_blocks();
+        spec.n_layer = 1;
+        spec.n_expert = 1;
+        spec.n_expert_used = 1;
+        let (gguf, cfg) = write_tiny_moe_model_in_memory("raw-copy-q6k-768", &spec);
+        let kind = RawExpertKind {
+            gate_ty: RawQuantType::Q6_K,
+            down_ty: RawQuantType::Q6_K,
+        };
+        let layout = ExpertSlotLayout::from_storage(&cfg, ExpertStorageMode::Raw(kind)).unwrap();
+        assert_eq!(layout.row_words_embd, 158);
+        assert_eq!(layout.row_words_ff, 158);
+        let tensors = expert_tensors(&gguf, 0).unwrap();
+        let mut dst = vec![0xAAu8; layout.slot_bytes as usize];
+        copy_expert_raw(&cfg, &layout, 0, &tensors, &mut dst).unwrap();
+        let stride = 158 * 4;
+        for r in 0..cfg.n_ff_expert {
+            let src = &tensors.gate.1[r * 630..(r + 1) * 630];
+            let d0 = r * stride;
+            assert_eq!(&dst[d0..d0 + 630], src, "Q6_K e=768 gate row {r}");
+            assert!(dst[d0 + 630..d0 + stride].iter().all(|&b| b == 0));
+        }
+        let up_base = layout.gate_words as usize * 4;
+        let down_base = (layout.gate_words as usize + layout.up_words as usize) * 4;
+        for r in 0..cfg.n_embd {
+            let src = &tensors.down.1[r * 630..(r + 1) * 630];
+            let d0 = down_base + r * stride;
+            assert_eq!(&dst[d0..d0 + 630], src, "Q6_K ffe=768 down row {r}");
+            assert!(dst[d0 + 630..d0 + stride].iter().all(|&b| b == 0));
+        }
+        let up_src = &tensors.up.1[..630];
+        assert_eq!(&dst[up_base..up_base + 630], up_src);
+        assert!(dst[up_base + 630..up_base + stride].iter().all(|&b| b == 0));
     }
 
     #[test]

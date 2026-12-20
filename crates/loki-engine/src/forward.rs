@@ -533,9 +533,18 @@ struct Scratch {
     ffn_up: Vec<f32>,
     ffn_act: Vec<f32>,
     ffn_out: Vec<f32>,
-    expert_tmp: Vec<f32>,
     router: Vec<f32>,
     routes: Vec<(u32, f32)>,
+    /// Per-routed-pair expert indices for single-token MoE decode.
+    moe_pair_expert: Vec<u32>,
+    /// All-zero token indices (`tokens = 1`) for single-token MoE decode.
+    moe_pair_token: Vec<u32>,
+    /// Ranked ordering weights / identity pair map for single-token combine.
+    moe_weights: Vec<f32>,
+    moe_pair_of: Vec<u32>,
+    /// Grouped expert activation / output scratch (`[topk, ffe]`, `[topk, n_embd]`).
+    moe_act: Vec<f32>,
+    moe_tmp: Vec<f32>,
     logits: Vec<f32>,
     scores: Vec<f32>,
     attn_k_f32: Vec<f32>,
@@ -556,32 +565,46 @@ struct BatchScratch {
     ffn_up: Vec<f32>,
     ffn_act: Vec<f32>,
     ffn_out: Vec<f32>,
+    moe: crate::cpu_moe::MoeBatchScratch,
     scores: Vec<f32>,
     attn_k_f32: Vec<f32>,
     attn_v_f32: Vec<f32>,
 }
 
+fn scratch_overflow(what: &str) -> EngineError {
+    EngineError::Inference(format!("scratch size overflow ({what})"))
+}
+
 impl BatchScratch {
-    fn new(cfg: &ModelConfig, capacity: usize) -> Self {
+    fn new(cfg: &ModelConfig, capacity: usize) -> Result<Self, EngineError> {
         let b = CPU_BATCH_MAX;
-        let kv_dim = cfg.kv_dim();
-        let v_dim = cfg.n_head_kv * cfg.value_len;
-        Self {
-            x: vec![0.0; b * cfg.n_embd],
-            norm: vec![0.0; b * cfg.n_embd],
-            q: vec![0.0; b * cfg.q_dim()],
-            k: vec![0.0; b * kv_dim],
-            v: vec![0.0; b * v_dim],
-            attn: vec![0.0; b * cfg.o_dim()],
-            attn_out: vec![0.0; b * cfg.n_embd],
-            ffn_gate: vec![0.0; b * cfg.n_ff],
-            ffn_up: vec![0.0; b * cfg.n_ff],
-            ffn_act: vec![0.0; b * cfg.n_ff],
-            ffn_out: vec![0.0; b * cfg.n_embd],
+        let mul = |a: usize, c: usize, what: &str| -> Result<usize, EngineError> {
+            a.checked_mul(c).ok_or_else(|| scratch_overflow(what))
+        };
+        let q_dim = mul(cfg.n_head, cfg.key_len, "batch q")?;
+        let kv_dim = mul(cfg.n_head_kv, cfg.key_len, "batch k")?;
+        let v_dim = mul(cfg.n_head_kv, cfg.value_len, "batch v")?;
+        let o_dim = mul(cfg.n_head, cfg.value_len, "batch attn")?;
+        // MoE chunks use `moe.act`/`moe.tmp`; dense chunks use the dense FFN
+        // buffers. Avoid reserving the unused dense FFN scratch for MoE models.
+        let ff = if cfg.is_moe() { 0 } else { cfg.n_ff };
+        Ok(Self {
+            x: vec![0.0; mul(b, cfg.n_embd, "batch x")?],
+            norm: vec![0.0; mul(b, cfg.n_embd, "batch norm")?],
+            q: vec![0.0; mul(b, q_dim, "batch q")?],
+            k: vec![0.0; mul(b, kv_dim, "batch k")?],
+            v: vec![0.0; mul(b, v_dim, "batch v")?],
+            attn: vec![0.0; mul(b, o_dim, "batch attn")?],
+            attn_out: vec![0.0; mul(b, cfg.n_embd, "batch attn_out")?],
+            ffn_gate: vec![0.0; mul(b, ff, "batch ffn_gate")?],
+            ffn_up: vec![0.0; mul(b, ff, "batch ffn_up")?],
+            ffn_act: vec![0.0; mul(b, ff, "batch ffn_act")?],
+            ffn_out: vec![0.0; mul(b, cfg.n_embd, "batch ffn_out")?],
+            moe: crate::cpu_moe::MoeBatchScratch::new(cfg)?,
             scores: vec![0.0; capacity],
-            attn_k_f32: vec![0.0; capacity * cfg.key_len],
-            attn_v_f32: vec![0.0; capacity * cfg.value_len],
-        }
+            attn_k_f32: vec![0.0; mul(capacity, cfg.key_len, "batch attn_k_f32")?],
+            attn_v_f32: vec![0.0; mul(capacity, cfg.value_len, "batch attn_v_f32")?],
+        })
     }
 }
 
@@ -604,32 +627,48 @@ fn dot_row_uses_simd(ty: GgmlType) -> bool {
 }
 
 impl Scratch {
-    fn new(cfg: &ModelConfig, capacity: usize) -> Self {
-        let ff = if cfg.is_moe() {
-            cfg.n_ff_expert
-        } else {
-            cfg.n_ff
+    fn new(cfg: &ModelConfig, capacity: usize) -> Result<Self, EngineError> {
+        let mul = |a: usize, c: usize, what: &str| -> Result<usize, EngineError> {
+            a.checked_mul(c).ok_or_else(|| scratch_overflow(what))
         };
-        Self {
+        // Dense FFN buffers are unused by MoE models, which use the per-pair
+        // `moe_*` scratch below.
+        let ff = if cfg.is_moe() { 0 } else { cfg.n_ff };
+        let ffe = cfg.n_ff_expert;
+        let ne = cfg.n_expert;
+        let q_dim = mul(cfg.n_head, cfg.key_len, "q")?;
+        let kv_dim = mul(cfg.n_head_kv, cfg.key_len, "k")?;
+        let v_dim = mul(cfg.n_head_kv, cfg.value_len, "v")?;
+        let o_dim = mul(cfg.n_head, cfg.value_len, "attn")?;
+        let topk = cfg.n_expert_used.min(ne);
+        let moe_pairs = if cfg.is_moe() { topk } else { 0 };
+        let moe_act_len = mul(moe_pairs, ffe, "moe_act")?;
+        let moe_tmp_len = mul(moe_pairs, cfg.n_embd, "moe_tmp")?;
+        Ok(Self {
             x: vec![0.0; cfg.n_embd],
             norm: vec![0.0; cfg.n_embd],
-            q: vec![0.0; cfg.q_dim()],
-            k: vec![0.0; cfg.kv_dim()],
-            v: vec![0.0; cfg.n_head_kv * cfg.value_len],
-            attn: vec![0.0; cfg.o_dim()],
+            q: vec![0.0; q_dim],
+            k: vec![0.0; kv_dim],
+            v: vec![0.0; v_dim],
+            attn: vec![0.0; o_dim],
             attn_out: vec![0.0; cfg.n_embd],
             ffn_gate: vec![0.0; ff],
             ffn_up: vec![0.0; ff],
             ffn_act: vec![0.0; ff],
             ffn_out: vec![0.0; cfg.n_embd],
-            expert_tmp: vec![0.0; cfg.n_embd.max(ff)],
-            router: vec![0.0; cfg.n_expert.max(1)],
+            router: vec![0.0; ne.max(1)],
             routes: Vec::new(),
+            moe_pair_expert: vec![0u32; moe_pairs],
+            moe_pair_token: vec![0u32; moe_pairs],
+            moe_weights: vec![0.0; moe_pairs],
+            moe_pair_of: (0..moe_pairs as u32).collect(),
+            moe_act: vec![0.0; moe_act_len],
+            moe_tmp: vec![0.0; moe_tmp_len],
             logits: vec![0.0; cfg.n_vocab],
             scores: vec![0.0; capacity],
-            attn_k_f32: vec![0.0; capacity * cfg.key_len],
-            attn_v_f32: vec![0.0; capacity * cfg.value_len],
-        }
+            attn_k_f32: vec![0.0; mul(capacity, cfg.key_len, "attn_k_f32")?],
+            attn_v_f32: vec![0.0; mul(capacity, cfg.value_len, "attn_v_f32")?],
+        })
     }
 }
 
@@ -713,7 +752,7 @@ impl Runner {
         }
         let output_norm = load_vector(&gguf, "output_norm.weight", cfg.n_embd)?;
         let tied_output = gguf.tensor("output.weight").is_none();
-        let scratch = Scratch::new(&cfg, capacity);
+        let scratch = Scratch::new(&cfg, capacity)?;
         Ok(Self {
             gguf,
             cfg,
@@ -849,12 +888,13 @@ impl Runner {
         Ok(end)
     }
 
-    /// Batched CPU prompt prefill for dense models.
+    /// Batched CPU prompt prefill for dense and MoE models.
     ///
     /// Processes `tokens` in chunks of up to [`CPU_BATCH_MAX`], reusing each
-    /// dequantized weight row across all tokens in the chunk. Returns the final
-    /// token's logits when `need_last_logits` is true. MoE models fall back to
-    /// the sequential token loop.
+    /// dequantized weight row across all tokens in the chunk (dense) or running
+    /// MoE experts grouped by expert across the chunk's tokens (MoE, bit-exact
+    /// with the per-token path). Returns the final token's logits when
+    /// `need_last_logits` is true.
     pub fn prefill_batch(
         &mut self,
         tokens: &[u32],
@@ -864,17 +904,6 @@ impl Runner {
         self.validate_batch(tokens, start_pos)?;
         if tokens.is_empty() {
             return Ok(None);
-        }
-        if self.cfg.is_moe() {
-            let mut last = None;
-            for (i, &token) in tokens.iter().enumerate() {
-                let want = need_last_logits && i + 1 == tokens.len();
-                self.forward_inner(token, start_pos + i, want)?;
-                if want {
-                    last = Some(self.scratch.logits[..self.cfg.n_vocab].to_vec());
-                }
-            }
-            return Ok(last);
         }
 
         let n_embd = self.cfg.n_embd;
@@ -891,7 +920,7 @@ impl Runner {
             batch_scratch,
         } = self;
         if batch_scratch.is_none() {
-            *batch_scratch = Some(BatchScratch::new(cfg, kv.capacity));
+            *batch_scratch = Some(BatchScratch::new(cfg, kv.capacity)?);
         }
         let bs = batch_scratch.as_mut().unwrap();
         let gguf: &GgufFile = gguf;
@@ -931,7 +960,7 @@ impl Runner {
         }
     }
 
-    /// Batched speculative-verification step for dense models.
+    /// Batched speculative-verification step for dense and MoE models.
     ///
     /// Processes `tokens` at `start_pos..` (in chunks of up to
     /// [`CPU_BATCH_MAX`]) and returns the vocabulary logits for **every**
@@ -939,8 +968,8 @@ impl Runner {
     /// is the distribution for the token following `tokens[i]`. The output
     /// RMSNorm is applied per row and the output head (or tied embedding
     /// matrix) runs as one batched matmul per chunk, so the vocabulary weights
-    /// are dequantized once for all rows. MoE models fall back to sequential
-    /// per-token forwards.
+    /// are dequantized once for all rows. MoE chunks stay bit-exact with the
+    /// per-token path.
     pub fn verify_batch(
         &mut self,
         tokens: &[u32],
@@ -951,15 +980,6 @@ impl Runner {
         let b_total = tokens.len();
         if b_total == 0 {
             return Ok(Vec::new());
-        }
-        if self.cfg.is_moe() {
-            let mut out = vec![0.0f32; b_total * n_vocab];
-            for (i, &token) in tokens.iter().enumerate() {
-                self.forward_inner(token, start_pos + i, true)?;
-                out[i * n_vocab..(i + 1) * n_vocab]
-                    .copy_from_slice(&self.scratch.logits[..n_vocab]);
-            }
-            return Ok(out);
         }
         let n_embd = self.cfg.n_embd;
         let out_len = b_total.checked_mul(n_vocab).ok_or_else(|| {
@@ -979,13 +999,14 @@ impl Runner {
             ..
         } = self;
         if batch_scratch.is_none() {
-            *batch_scratch = Some(BatchScratch::new(cfg, kv.capacity));
+            *batch_scratch = Some(BatchScratch::new(cfg, kv.capacity)?);
         }
         let bs = batch_scratch.as_mut().unwrap();
         let gguf: &GgufFile = gguf;
         let cfg: &ModelConfig = cfg;
         let layers: &[Layer1D] = layers;
         let rope_freqs: &[f32] = rope_freqs;
+        let is_moe = cfg.is_moe();
         let out_name = if *tied_output {
             "token_embd.weight"
         } else {
@@ -1013,7 +1034,18 @@ impl Runner {
                 rmsnorm(x, output_norm, cfg.rms_eps, norm);
             }
             let dst = &mut out[idx * n_vocab..(idx + b) * n_vocab];
-            matmul_batch_ex(gguf, out_name, &bs.norm[..b * n_embd], b, dst, true)?;
+            if is_moe {
+                // MoE verification must stay bit-exact with per-token logits.
+                crate::cpu_moe::matmul_batch_exact_ex(
+                    gguf,
+                    out_name,
+                    &bs.norm[..b * n_embd],
+                    b,
+                    dst,
+                )?;
+            } else {
+                matmul_batch_ex(gguf, out_name, &bs.norm[..b * n_embd], b, dst, true)?;
+            }
             if let Some(s) = cfg.logit_scale {
                 for l in dst.iter_mut() {
                     *l *= s;
@@ -1033,7 +1065,8 @@ impl Runner {
     /// Batched CPU prefix for hybrid offload: embeds `tokens`, runs layers
     /// `0..n_layers` (updating the CPU KV cache) and returns flattened
     /// `[tokens, n_embd]` residual hidden states for the GPU suffix.
-    /// MoE models fall back to the sequential per-token prefix path.
+    /// MoE models use the grouped expert batch path (bit-exact with the
+    /// sequential per-token prefix path).
     pub fn forward_prefix_hidden_batch(
         &mut self,
         tokens: &[u32],
@@ -1051,14 +1084,6 @@ impl Runner {
             return Ok(Vec::new());
         }
         let n_embd = self.cfg.n_embd;
-        if self.cfg.is_moe() {
-            let mut out = Vec::with_capacity(tokens.len() * n_embd);
-            for (i, &token) in tokens.iter().enumerate() {
-                let hidden = self.forward_prefix_hidden(token, start_pos + i, n_layers)?;
-                out.extend_from_slice(&hidden);
-            }
-            return Ok(out);
-        }
 
         let out_len = tokens.len().checked_mul(n_embd).ok_or_else(|| {
             EngineError::Inference("prefix hidden output size overflow".to_string())
@@ -1075,7 +1100,7 @@ impl Runner {
             ..
         } = self;
         if batch_scratch.is_none() {
-            *batch_scratch = Some(BatchScratch::new(cfg, kv.capacity));
+            *batch_scratch = Some(BatchScratch::new(cfg, kv.capacity)?);
         }
         let bs = batch_scratch.as_mut().unwrap();
         let gguf: &GgufFile = gguf;
@@ -1209,21 +1234,21 @@ pub(crate) fn build_rope_freqs(cfg: &ModelConfig) -> (Vec<f32>, f32) {
 }
 
 #[derive(Clone, Copy)]
-struct MatView<'a> {
-    bytes: &'a [u8],
-    rows: usize,
-    cols: usize,
-    ty: GgmlType,
-    row_bytes: usize,
+pub(crate) struct MatView<'a> {
+    pub(crate) bytes: &'a [u8],
+    pub(crate) rows: usize,
+    pub(crate) cols: usize,
+    pub(crate) ty: GgmlType,
+    pub(crate) row_bytes: usize,
 }
 
-struct SendPtr(*mut f32);
+pub(crate) struct SendPtr(pub(crate) *mut f32);
 // SAFETY: callers guarantee each parallel task writes a unique, live index.
 unsafe impl Send for SendPtr {}
 unsafe impl Sync for SendPtr {}
 impl SendPtr {
     #[inline]
-    unsafe fn write(&self, idx: usize, value: f32) {
+    pub(crate) unsafe fn write(&self, idx: usize, value: f32) {
         *self.0.add(idx) = value;
     }
 }
@@ -1231,9 +1256,9 @@ impl SendPtr {
 /// Minimum weight bytes in a projection before row-parallel execution on the
 /// low-latency decode pool. Below this, waking workers costs more than the
 /// serial row loop (tiny K/V projections, small models' short matrices).
-const PARALLEL_MIN_BYTES: usize = 128 * 1024;
+pub(crate) const PARALLEL_MIN_BYTES: usize = 128 * 1024;
 
-fn mat_view<'a>(gguf: &'a GgufFile, name: &str) -> Result<MatView<'a>, EngineError> {
+pub(crate) fn mat_view<'a>(gguf: &'a GgufFile, name: &str) -> Result<MatView<'a>, EngineError> {
     let (info, bytes, rows, cols) = gguf.matrix(name)?;
     let bs = info.ty.block_size();
     let ts = info.ty.type_size();
@@ -1252,7 +1277,7 @@ fn mat_view<'a>(gguf: &'a GgufFile, name: &str) -> Result<MatView<'a>, EngineErr
     })
 }
 
-fn matvec_view(
+pub(crate) fn matvec_view(
     view: &MatView<'_>,
     row_start: usize,
     x: &[f32],
@@ -1748,7 +1773,7 @@ fn rmsnorm_heads_inplace(x: &mut [f32], n_heads: usize, head_dim: usize, w: &[f3
     }
 }
 
-fn silu(x: f32) -> f32 {
+pub(crate) fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
 
@@ -2110,37 +2135,45 @@ fn forward_layers(
                 cfg.n_expert_used,
                 &mut scratch.routes,
             );
-            scratch.ffn_out[..n_embd].fill(0.0);
+            let pairs = scratch.routes.len();
+            if pairs > scratch.moe_pair_expert.len() {
+                return Err(EngineError::Inference(format!(
+                    "MoE decode routed {pairs} experts but scratch holds {}",
+                    scratch.moe_pair_expert.len()
+                )));
+            }
+            for p in 0..pairs {
+                let (e, w) = scratch.routes[p];
+                scratch.moe_pair_expert[p] = e;
+                scratch.moe_weights[p] = w;
+            }
             let gate_view = mat_view(gguf, &format!("{lp}ffn_gate_exps.weight"))?;
             let up_view = mat_view(gguf, &format!("{lp}ffn_up_exps.weight"))?;
             let down_view = mat_view(gguf, &format!("{lp}ffn_down_exps.weight"))?;
-            for &(e, w) in &scratch.routes {
-                let e = e as usize;
-                matvec_view(
-                    &gate_view,
-                    e * ffe,
-                    &scratch.norm[..n_embd],
-                    &mut scratch.ffn_gate[..ffe],
-                )?;
-                matvec_view(
-                    &up_view,
-                    e * ffe,
-                    &scratch.norm[..n_embd],
-                    &mut scratch.ffn_up[..ffe],
-                )?;
-                for i in 0..ffe {
-                    scratch.ffn_act[i] = silu(scratch.ffn_gate[i]) * scratch.ffn_up[i];
-                }
-                matvec_view(
-                    &down_view,
-                    e * n_embd,
-                    &scratch.ffn_act[..ffe],
-                    &mut scratch.expert_tmp[..n_embd],
-                )?;
-                for i in 0..n_embd {
-                    scratch.ffn_out[i] += w * scratch.expert_tmp[i];
-                }
-            }
+            crate::cpu_moe::expert_pairs_ffn(
+                &gate_view,
+                &up_view,
+                &down_view,
+                n_embd,
+                ffe,
+                &scratch.norm[..n_embd],
+                1,
+                &scratch.moe_pair_expert[..pairs],
+                &scratch.moe_pair_token[..pairs],
+                &mut scratch.moe_act[..pairs * ffe],
+                &mut scratch.moe_tmp[..pairs * n_embd],
+            )?;
+            // Combine in ranked order (routes are ranked top-k; pair `p` is
+            // route `p`), accumulating from 0 in ascending rank order.
+            crate::cpu_moe::combine_ranked(
+                1,
+                n_embd,
+                pairs,
+                &scratch.moe_weights[..pairs],
+                &scratch.moe_pair_of[..pairs],
+                &scratch.moe_tmp[..pairs * n_embd],
+                &mut scratch.ffn_out[..n_embd],
+            )?;
             for i in 0..n_embd {
                 scratch.x[i] += scratch.ffn_out[i];
             }
@@ -2225,15 +2258,26 @@ fn run_batch_chunk(
     start_pos: usize,
     prefer_reuse: bool,
 ) -> Result<(), EngineError> {
-    debug_assert!(!cfg.is_moe());
     let batch = tokens.len();
     debug_assert!(batch > 0 && batch <= CPU_BATCH_MAX);
+    let is_moe = cfg.is_moe();
     let n_embd = cfg.n_embd;
     let q_dim = cfg.q_dim();
     let o_dim = cfg.o_dim();
     let k_len = cfg.n_head_kv * cfg.key_len;
     let v_len = cfg.n_head_kv * cfg.value_len;
     let ff = cfg.n_ff;
+    // Dense chunks reuse dequantized rows across tokens; MoE chunks must stay
+    // bit-exact with the per-token oracle, so every projection uses the same
+    // row-wise `dot_row` kernel per token in one row-parallel region.
+    let mul_batch =
+        |name: &str, x: &[f32], batch: usize, out: &mut [f32]| -> Result<(), EngineError> {
+            if is_moe {
+                crate::cpu_moe::matmul_batch_exact_ex(gguf, name, x, batch, out)
+            } else {
+                matmul_batch_ex(gguf, name, x, batch, out, prefer_reuse)
+            }
+        };
 
     for (b, &token) in tokens.iter().enumerate() {
         let embed = gguf.tensor_row_f32("token_embd.weight", token as usize)?;
@@ -2254,39 +2298,33 @@ fn run_batch_chunk(
             let norm = &mut bs.norm[b * n_embd..(b + 1) * n_embd];
             rmsnorm(x, &layer.attn_norm, cfg.rms_eps, norm);
         }
-        matmul_batch_ex(
-            gguf,
+        mul_batch(
             &format!("{lp}attn_q.weight"),
             &bs.norm[..batch * n_embd],
             batch,
             &mut bs.q[..batch * q_dim],
-            prefer_reuse,
         )?;
         if let Some(bias) = &layer.q_bias {
             for b in 0..batch {
                 add_in_place(&mut bs.q[b * q_dim..(b + 1) * q_dim], bias);
             }
         }
-        matmul_batch_ex(
-            gguf,
+        mul_batch(
             &format!("{lp}attn_k.weight"),
             &bs.norm[..batch * n_embd],
             batch,
             &mut bs.k[..batch * k_len],
-            prefer_reuse,
         )?;
         if let Some(bias) = &layer.k_bias {
             for b in 0..batch {
                 add_in_place(&mut bs.k[b * k_len..(b + 1) * k_len], bias);
             }
         }
-        matmul_batch_ex(
-            gguf,
+        mul_batch(
             &format!("{lp}attn_v.weight"),
             &bs.norm[..batch * n_embd],
             batch,
             &mut bs.v[..batch * v_len],
-            prefer_reuse,
         )?;
         if let Some(bias) = &layer.v_bias {
             for b in 0..batch {
@@ -2355,13 +2393,11 @@ fn run_batch_chunk(
                 &mut bs.attn_v_f32,
             );
         }
-        matmul_batch_ex(
-            gguf,
+        mul_batch(
             &format!("{lp}attn_output.weight"),
             &bs.attn[..batch * o_dim],
             batch,
             &mut bs.attn_out[..batch * n_embd],
-            prefer_reuse,
         )?;
         if let Some(bias) = &layer.o_bias {
             for b in 0..batch {
@@ -2372,41 +2408,44 @@ fn run_batch_chunk(
             bs.x[i] += bs.attn_out[i];
         }
 
-        // --- Dense feed-forward block ---
+        // --- Feed-forward block ---
         for b in 0..batch {
             let x = &bs.x[b * n_embd..(b + 1) * n_embd];
             let norm = &mut bs.norm[b * n_embd..(b + 1) * n_embd];
             rmsnorm(x, &layer.ffn_norm, cfg.rms_eps, norm);
         }
-        matmul_batch_ex(
-            gguf,
-            &format!("{lp}ffn_gate.weight"),
-            &bs.norm[..batch * n_embd],
-            batch,
-            &mut bs.ffn_gate[..batch * ff],
-            prefer_reuse,
-        )?;
-        matmul_batch_ex(
-            gguf,
-            &format!("{lp}ffn_up.weight"),
-            &bs.norm[..batch * n_embd],
-            batch,
-            &mut bs.ffn_up[..batch * ff],
-            prefer_reuse,
-        )?;
-        for i in 0..batch * ff {
-            bs.ffn_act[i] = silu(bs.ffn_gate[i]) * bs.ffn_up[i];
-        }
-        matmul_batch_ex(
-            gguf,
-            &format!("{lp}ffn_down.weight"),
-            &bs.ffn_act[..batch * ff],
-            batch,
-            &mut bs.ffn_out[..batch * n_embd],
-            prefer_reuse,
-        )?;
-        for i in 0..batch * n_embd {
-            bs.x[i] += bs.ffn_out[i];
+        if is_moe {
+            let norm = &bs.norm[..batch * n_embd];
+            let ffn_out = &mut bs.ffn_out[..batch * n_embd];
+            crate::cpu_moe::moe_batch_ffn(gguf, &lp, cfg, norm, batch, &mut bs.moe, ffn_out)?;
+            for i in 0..batch * n_embd {
+                bs.x[i] += bs.ffn_out[i];
+            }
+        } else {
+            mul_batch(
+                &format!("{lp}ffn_gate.weight"),
+                &bs.norm[..batch * n_embd],
+                batch,
+                &mut bs.ffn_gate[..batch * ff],
+            )?;
+            mul_batch(
+                &format!("{lp}ffn_up.weight"),
+                &bs.norm[..batch * n_embd],
+                batch,
+                &mut bs.ffn_up[..batch * ff],
+            )?;
+            for i in 0..batch * ff {
+                bs.ffn_act[i] = silu(bs.ffn_gate[i]) * bs.ffn_up[i];
+            }
+            mul_batch(
+                &format!("{lp}ffn_down.weight"),
+                &bs.ffn_act[..batch * ff],
+                batch,
+                &mut bs.ffn_out[..batch * n_embd],
+            )?;
+            for i in 0..batch * n_embd {
+                bs.x[i] += bs.ffn_out[i];
+            }
         }
     }
     kv.pos = start_pos + batch;
