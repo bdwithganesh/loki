@@ -1,0 +1,15 @@
+Package: loki
+Version: @VERSION@
+Section: misc
+Priority: optional
+Architecture: @ARCH@
+Installed-Size: @INSTALLED_SIZE@
+Maintainer: @MAINTAINER@
+Depends: libc6, libgcc-s1
+Recommends: libvulkan1, ca-certificates
+Homepage: https://github.com/loki-infer/loki
+Description: pure-Rust GGUF LLM inference engine, server and CLI
+ Loki is a pure-Rust GGUF large language model inference engine with an
+ OpenAI/Anthropic/llama.cpp-compatible HTTP server and a command-line
+ interface (loki). It runs on the CPU, using AVX2+FMA kernels on x86_64 with
+ a portable scalar fallback, and on the GPU through wgpu (Vulkan).

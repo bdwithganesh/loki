@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Loki MSI definition for the WiX Toolset v4+ (schema namespace v4/wxs, shared by v4, v5 and v6).
+
+  Prerequisites:
+    * WiX v4 or newer. The `wix` CLI is installed as a .NET global tool
+      (dotnet tool install -g wix; see docs/PACKAGING.md for details).
+      (WiX v3 `candle`/`light` uses the older v3 schema and cannot compile this file as-is.)
+
+  Normal use (from the repository root):
+    packaging\windows\build-windows.ps1 -Msi
+
+  Manual build:
+    wix build -arch x64 ^
+      -d Version=0.1.0 ^
+      -d StagingDir=C:\absolute\path\to\staging ^
+      -d ProjectUrl=https://github.com/loki-infer/loki ^
+      -d Manufacturer="Loki Contributors" ^
+      -o dist\loki-0.1.0-x64.msi packaging\windows\loki.wxs
+
+  StagingDir must contain loki.exe, README.md, LICENSE and docs\PACKAGING.md.
+  Per-machine install into "C:\Program Files\Loki" with a machine PATH entry, Start menu
+  shortcut, Add/Remove Programs metadata and a major-upgrade rule keyed on UpgradeCode.
+  NOTE: this definition has not been compiled in the scaffolding environment (WiX is not
+  installed there); see docs/PACKAGING.md for verification status.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+
+  <?ifndef Version ?>
+    <?define Version = "0.1.0" ?>
+  <?endif ?>
+  <?ifndef StagingDir ?>
+    <?define StagingDir = "$(sys.SOURCEFILEDIR)..\..\target\package-staging\windows\loki-$(var.Version)-x64" ?>
+  <?endif ?>
+  <?ifndef ProjectUrl ?>
+    <?define ProjectUrl = "https://github.com/loki-infer/loki" ?>
+  <?endif ?>
+  <?ifndef Manufacturer ?>
+    <?define Manufacturer = "Loki Contributors" ?>
+  <?endif ?>
+
+  <Package
+    Name="Loki"
+    Manufacturer="$(var.Manufacturer)"
+    Version="$(var.Version)"
+    UpgradeCode="7D6A1C39-DB93-499A-96DC-981FFBCAF2B6"
+    Scope="perMachine"
+    Language="1033"
+    Codepage="65001">
+
+    <SummaryInformation
+      Description="Loki - pure-Rust GGUF LLM inference engine, server and CLI"
+      Manufacturer="$(var.Manufacturer)" />
+
+    <!-- Add/Remove Programs metadata. -->
+    <Property Id="ARPCOMMENTS" Value="Loki - pure-Rust GGUF LLM inference engine, server and CLI" />
+    <Property Id="ARPHELPLINK" Value="$(var.ProjectUrl)" />
+    <Property Id="ARPURLINFOABOUT" Value="$(var.ProjectUrl)" />
+    <Property Id="ARPURLUPDATEINFO" Value="$(var.ProjectUrl)/releases" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Loki" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ProgramMenuDir" Name="Loki">
+        <Component Id="LokiStartMenu" Guid="65FFAB82-A3A5-4989-816B-C0EBF5B7DFB1">
+          <Shortcut
+            Id="LokiStartMenuShortcut"
+            Name="Loki"
+            Description="Loki - pure-Rust GGUF LLM inference engine, server and CLI"
+            Target="[INSTALLFOLDER]loki.exe"
+            WorkingDirectory="INSTALLFOLDER" />
+          <RemoveFolder Id="RemoveProgramMenuDir" On="uninstall" />
+          <RegistryValue Root="HKLM" Key="Software\Loki" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <DirectoryRef Id="INSTALLFOLDER">
+      <Component Id="LokiExe" Guid="2DC2604E-E727-4317-9226-B8600C373F44">
+        <File Id="LokiExeFile" Source="$(var.StagingDir)\loki.exe" KeyPath="yes" />
+        <!-- Append the install directory to the machine PATH; removed again on uninstall. -->
+        <Environment
+          Id="LokiPathEnv"
+          Name="PATH"
+          Value="[INSTALLFOLDER]"
+          Part="last"
+          Action="set"
+          System="yes"
+          Permanent="no" />
+      </Component>
+
+      <Component Id="LokiDocs" Guid="61DA263A-5DD3-4082-B599-23DCBB44EF3E">
+        <File Id="LokiReadme" Source="$(var.StagingDir)\README.md" />
+        <File Id="LokiLicense" Source="$(var.StagingDir)\LICENSE" KeyPath="yes" />
+        <File Id="LokiPackagingDoc" Source="$(var.StagingDir)\docs\PACKAGING.md" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="Main" Title="Loki" Level="1" Description="Loki CLI, bundled documentation and Start menu shortcut">
+      <ComponentRef Id="LokiExe" />
+      <ComponentRef Id="LokiDocs" />
+      <ComponentRef Id="LokiStartMenu" />
+    </Feature>
+  </Package>
+</Wix>

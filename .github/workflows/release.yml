@@ -1,0 +1,231 @@
+name: Release packaging
+
+# Builds Loki packaging artifacts on native runners:
+#   * Windows x64 (windows-latest): portable ZIP + optional WiX MSI / NSIS installer (best effort)
+#   * Linux x86_64 (ubuntu-latest): tar.gz + .deb + optional .rpm (rpm tools installed best effort)
+#   * macOS arm64 (macos-14) and x86_64 (macos-15-intel): .pkg + .dmg (unsigned by default)
+#
+# Artifacts and their .sha256 files are uploaded with actions/upload-artifact. This workflow
+# does not publish a GitHub Release or push to any registry. See docs/PACKAGING.md.
+#
+# NOTE: this workflow has only been syntax-checked (YAML parse) in the scaffolding
+# environment; it has not been executed on GitHub Actions yet.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Artifact version label (default: [workspace.package] version in Cargo.toml)"
+        required: false
+        default: ""
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-packaging-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows x64
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${INPUT_VERSION:-}"
+          if [ -z "$version" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            version="${GITHUB_REF_NAME}"
+          fi
+          version="${version#v}"
+          if [ -z "$version" ]; then
+            version="$(awk -F'"' '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
+          fi
+          if [ -z "$version" ]; then
+            echo "::error::Could not determine version from Cargo.toml or workflow input"
+            exit 1
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "Packaging Loki ${version}"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release --locked -p loki-cli
+
+      - name: Install optional MSI/NSIS packagers (best effort)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          # WiX v4+ (`wix`) as a global .NET tool; NSIS 3.x via Chocolatey. Both are optional:
+          # build-windows.ps1 skips MSI/NSIS with a clear message when a tool is missing.
+          dotnet tool install --global wix
+          choco install nsis -y --no-progress
+
+      - name: Build Windows artifacts
+        shell: pwsh
+        run: |
+          $candidates = @((Join-Path $env:USERPROFILE ".dotnet\tools"))
+          $pf86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
+          if ($pf86) { $candidates += (Join-Path $pf86 "NSIS") }
+          if ($env:ProgramFiles) { $candidates += (Join-Path $env:ProgramFiles "NSIS") }
+          foreach ($dir in $candidates) {
+            if ((Test-Path -LiteralPath $dir) -and (($env:Path -split ';') -notcontains $dir)) {
+              $env:Path = "$dir;$env:Path"
+            }
+          }
+          $version = "${{ steps.version.outputs.version }}"
+          $packArgs = @('-Version', $version)
+          if ($version -match '^\d+(\.\d+){1,2}$') {
+            $packArgs += @('-Msi', '-Nsis')
+          } else {
+            # MSI ProductVersion / NSIS VIProductVersion require numeric dotted versions.
+            Write-Host "Version '$version' is not numeric Major.Minor[.Build]; building the portable ZIP only."
+          }
+          ./packaging/windows/build-windows.ps1 @packArgs
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: loki-windows-${{ steps.version.outputs.version }}
+          path: dist/*
+          if-no-files-found: error
+
+  linux:
+    name: Linux x86_64
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${INPUT_VERSION:-}"
+          if [ -z "$version" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            version="${GITHUB_REF_NAME}"
+          fi
+          version="${version#v}"
+          if [ -z "$version" ]; then
+            version="$(awk -F'"' '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
+          fi
+          if [ -z "$version" ]; then
+            echo "::error::Could not determine version from Cargo.toml or workflow input"
+            exit 1
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "Packaging Loki ${version}"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install optional RPM packaging tools (best effort)
+        continue-on-error: true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends rpm
+
+      - name: Build release binary
+        run: cargo build --release --locked -p loki-cli
+
+      - name: Build Linux artifacts
+        run: |
+          bash packaging/linux/build-linux.sh \
+            --version "${{ steps.version.outputs.version }}" \
+            --binary target/release/loki \
+            --out-dir dist
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: loki-linux-x86_64-${{ steps.version.outputs.version }}
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    name: macOS ${{ matrix.arch }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-14        # Apple Silicon (arm64)
+            arch: arm64
+          - runner: macos-15-intel  # Intel (x86_64); macos-13 is the legacy alternative
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${INPUT_VERSION:-}"
+          if [ -z "$version" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            version="${GITHUB_REF_NAME}"
+          fi
+          version="${version#v}"
+          if [ -z "$version" ]; then
+            version="$(awk -F'"' '/^\[workspace\.package\]/{f=1;next} /^\[/{f=0} f && /^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
+          fi
+          if [ -z "$version" ]; then
+            echo "::error::Could not determine version from Cargo.toml or workflow input"
+            exit 1
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "Packaging Loki ${version}"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        run: |
+          set -euo pipefail
+          echo "Runner arch: $(uname -m), matrix target: ${{ matrix.arch }}"
+          cargo build --release --locked -p loki-cli
+
+      - name: Build macOS artifacts
+        env:
+          # Optional signing/notarization hooks; empty values produce unsigned artifacts.
+          # Importing Developer ID certificates and notarization credentials into the runner
+          # keychain is not scaffolded here; see docs/PACKAGING.md before enabling these.
+          MACOS_APP_SIGN_IDENTITY: ${{ vars.MACOS_APP_SIGN_IDENTITY }}
+          MACOS_SIGN_IDENTITY: ${{ vars.MACOS_SIGN_IDENTITY }}
+          MACOS_NOTARY_PROFILE: ${{ vars.MACOS_NOTARY_PROFILE }}
+        run: |
+          bash packaging/macos/build-macos.sh \
+            --version "${{ steps.version.outputs.version }}" \
+            --binary target/release/loki \
+            --out-dir dist
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: loki-macos-${{ matrix.arch }}-${{ steps.version.outputs.version }}
+          path: dist/*
+          if-no-files-found: error

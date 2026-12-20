@@ -1,0 +1,5 @@
+# Packaging scripts and package metadata must keep LF line endings on every checkout
+# (even with core.autocrlf=true on Windows) so they run on Linux and macOS.
+*.sh text eol=lf
+*.spec text eol=lf
+packaging/linux/deb-control text eol=lf

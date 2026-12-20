@@ -1,5 +1,6 @@
 /target
 /models
+dist/
 *.part
 *.gguf
 !crates/**/tests/fixtures/*.gguf
