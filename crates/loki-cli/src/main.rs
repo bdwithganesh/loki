@@ -110,7 +110,7 @@ struct Cli {
         default_value = "auto"
     )]
     moe_expert_format: CliMoeExpertFormat,
-    /// GPU MoE fast path: auto (device-side routing + resident fast path when eligible, including a layer-pinned partial prefix when the full expert cache does not fit; default) or off (host-routed legacy path only; disables partial pinning/preload).
+    /// GPU MoE fast path: auto (device-side routing + resident fast path when eligible, including a layer-pinned partial prefix when the complete cache does not fit or cannot be layer-aligned; default) or off (host-routed legacy path only; disables partial pinning/preload).
     #[arg(
         long = "moe-fast-path",
         global = true,

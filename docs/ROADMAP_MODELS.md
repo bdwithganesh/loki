@@ -164,8 +164,9 @@ batch-2 merge (with background autosave): **565 unit/integration tests + 2 `loki
 567 passing test cases, 2 ignored helpers** (engine 336 passed + 1 ignored; GGUF 75 passed + 1
 ignored microbenchmark; CLI 13; tokenizer 7; registry 4; server 56; loki-io 74); RTX 4080 zero
 skips; `LOKI_GPU_ADAPTER=__no_such_adapter__` emits 82 skip lines at that point with all tests
-passing, including the 2 new CPU-only batch-2 tests. (After Phase 2C-1: 576 + 2 doctests = 578,
-engine 347 passed + 1 ignored, 87 skip lines — see the Phase 2C-1 update below.) Deferred: remaining GGML types (TQ1_0/TQ2_0/PTQ1_0/NVFP4/legacy
+passing, including the 2 new CPU-only batch-2 tests. (After Phase 2C-1 + audit fixes: 581 + 2
+doctests = 583, engine 352 passed + 1 ignored, 90 skip lines - see the Phase 2C-1 update below.)
+Deferred: remaining GGML types (TQ1_0/TQ2_0/PTQ1_0/NVFP4/legacy
 IQ4_NL_* etc.), real batch-2 checkpoint benchmarks.
 
 **Update - Phase 2B-2 implemented (see `docs/MOE_GPU.md` Phase 2B-2 section):** layer-aligned
@@ -189,26 +190,32 @@ tier, multi-pair kernels.
 **Update - Phase 2C-1 implemented (layer-pinned partial fast path; see
 `docs/MOE_PHASE2C_DESIGN.md` and `docs/MOE_GPU.md` Phase 2C-1 section):** `MoeCachePlan`
 `pinned_layers`/`pinned_slots` + deterministic prefix `P = min((wanted-1)/E, gpu_layers-1,
-MAX_MOE_SHARDS*(cap/E))`, block-mapped static slots (global slot may differ from key), pinned
-slots never free-list/LRU/evicted, `preload_pinned()` + eager `GpuMoe::new` preload (no new
-buffers/VRAM), `pinned_ready`/`fast_prefix_layers`, `legacy_wave_cap()` capped to `D` (D=1 safe),
-`forward_moe_mixed`/`moe_batch_mixed` dispatch (no WGSL/pipeline/param/planner-math/raw changes),
-optional `MoeCacheStats.pinned_layers`/`pinned_slots` (`/props`), `--moe-fast-path off` disables
-pinning/preload, `moe_cache_bench` phase `2C-1` + pinned fields. Tests: 11 new (6 CPU `moe_cache`
-plan/property/preload/LRU-oracle/wave-cap/serde; 4 RTX GPU `tests_pinned` packed f16 + raw
-Q4_K/Q6_K/Q8_0/IQ2_S/Q6_K solo counters/parity, chunked prefill+verify f16/int8 KV D=1 stress,
-hybrid suffix + forced multishard vs single-shard same-P/D bit-exact, poison/int8 snapshot/two
-concurrent slots vs reference/Off same budget; 1 RTX engine 3-layer 1-MiB fixture `P=2,D=5` Auto
-vs Off tokens/stats/prompt-cache/snapshot), plus planner partial bound and serve `/props` pinned
-field assertions inside existing tests. Measured synthetic solo mixed vs Off diffs
-2.4e-7..1.2e-5 (bound 2e-3 + argmax equal); multishard vs single-shard partial bit-exact;
-mid bench Auto vs Off tokens identical, prefill 30.70 vs 39.02 ms (50% cache) / 36.80 vs 39.86 ms
-(25%), decode wall 83.88 vs 85.05 ms / 98.52 vs 100.62 ms, pure decode 303.4 vs 325.0 /
-256.3 vs 263.2 tok/s (honest remaining-legacy dynamic-slot tradeoff; synthetic only). Final
-workspace: **576 unit/integration tests + 2 `loki-io` doctests = 578 passing test cases, 2 ignored
-helpers** (engine 347 passed + 1 ignored; GGUF 75 passed + 1 ignored microbenchmark; CLI 13;
-tokenizer 7; registry 4; server 56; loki-io 74); RTX 4080 zero skips;
-`LOKI_GPU_ADAPTER=__no_such_adapter__` emits 87 skip lines with all tests passing; dense/paged
+MAX_MOE_SHARDS*(cap/E))` (also applied when the complete keyspace fails layer alignment but
+`cap >= E`, e.g. 17 aligned shards > 16), block-mapped static slots (global slot may differ from
+key), pinned slots never free-list/LRU/evicted, `preload_pinned()` + eager `GpuMoe::new` preload
+(no new buffers/VRAM), `pinned_ready`/`fast_prefix_layers`, `legacy_wave_cap()` capped to `D`
+(D=1 safe), `forward_moe_mixed`/`moe_batch_mixed` dispatch (no WGSL/pipeline/param/planner-math/
+raw changes), optional `MoeCacheStats.pinned_layers`/`pinned_slots` (`/props`), `MoePerfStats`
+preload observability (`preload_ns`/`preload_slots`/`preload_bytes`, serde-defaulted, in
+`/props.moe_perf`), `preload` failure aborts naming source layer/expert, `--moe-fast-path off`
+disables pinning/preload, `moe_cache_bench` phase `2C-1` + pinned/preload fields. Tests: 16 new
+(8 CPU `moe_cache` plan/property/complete-unaligned/edge/preload/slot-not-key/LRU-oracle/wave-cap/
+serde; 7 RTX GPU `tests_pinned` packed f16 + raw Q4_K/Q6_K/Q8_0/IQ2_S/Q6_K solo counters/parity,
+chunked prefill+verify f16/int8 KV with strict D=1 wave-cap deltas, hybrid suffix + forced
+multishard vs single-shard same-P/D bit-exact, poison/int8 snapshot/two concurrent slots vs
+reference/Off same budget, forced cap=10 slot!=key execution, eager preload failure naming
+layer/expert, mid-call legacy-suffix failure/poison preserving pinned blocks; 1 RTX engine
+3-layer 1-MiB fixture `P=2,D=5` Auto vs Off tokens/stats/preload-stats/prompt-cache/snapshot),
+plus planner partial bound and serve `/props` pinned/preload assertions inside existing tests.
+Measured synthetic solo mixed vs Off diffs 2.4e-7..1.2e-5 (bound 2e-3 + argmax equal); multishard
+vs single-shard partial bit-exact; mid bench Auto vs Off tokens identical, prefill 30.70 vs 39.02
+ms (50% cache) / 36.80 vs 39.86 ms (25%), decode wall 83.88 vs 85.05 ms / 98.52 vs 100.62 ms, pure
+decode 303.4 vs 325.0 / 256.3 vs 263.2 tok/s (honest remaining-legacy dynamic-slot tradeoff;
+synthetic only; benchmark numbers unchanged by the audit fixes, bench JSON now also reports
+startup preload stats). Final workspace: **581 unit/integration tests + 2 `loki-io` doctests = 583
+passing test cases, 2 ignored helpers** (engine 352 passed + 1 ignored; GGUF 75 passed + 1 ignored
+microbenchmark; CLI 13; tokenizer 7; registry 4; server 56; loki-io 74); RTX 4080 zero skips;
+`LOKI_GPU_ADAPTER=__no_such_adapter__` emits 90 skip lines with all tests passing; dense/paged
 regression (release `loki.exe` Qwen2.5-0.5B GPU f16 32-token SHA-256
 `0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30`, paged smoke byte-identical
 to dense) passes. Remaining deferred: 2C-2 multi-pair kernels, 2C-3 MoE MD batching,

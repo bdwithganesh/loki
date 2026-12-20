@@ -252,6 +252,9 @@ fn perf_delta(before: &MoePerfStats, after: &MoePerfStats) -> MoePerfStats {
         fast_layers: after.fast_layers.saturating_sub(before.fast_layers),
         fast_calls: after.fast_calls.saturating_sub(before.fast_calls),
         fast_submits: after.fast_submits.saturating_sub(before.fast_submits),
+        preload_ns: after.preload_ns.saturating_sub(before.preload_ns),
+        preload_slots: after.preload_slots.saturating_sub(before.preload_slots),
+        preload_bytes: after.preload_bytes.saturating_sub(before.preload_bytes),
     }
 }
 
@@ -501,6 +504,7 @@ fn run() -> Result<(), String> {
             if initial_cache.poisoned.is_some() {
                 return Err(format!("cache poisoned at load: {initial_cache:?}"));
             }
+            let initial_perf = engine.moe_perf_stats().unwrap_or_default();
             let ring_slots = initial_cache.upload_ring_slots.unwrap_or(0);
             let ring_bytes = initial_cache.upload_ring_bytes.unwrap_or(0);
             let total_cache_mib = (cache_mib * MIB + ring_bytes) as f64 / MIB as f64;
@@ -598,7 +602,7 @@ fn run() -> Result<(), String> {
             let pinned_layers = initial_cache.pinned_layers.unwrap_or(0);
             let pinned_slots = initial_cache.pinned_slots.unwrap_or(0);
             let label = format!(
-                "SYNTHETIC preset={} mode={} format={} fast_path={} slots={} cache_frac={}% pool_mib={} requested_pool_slots={} effective_pool_slots={}/{} pinned_layers={} pinned_slots={} upload_ring={}slots/{}KiB total_cache_mib={:.2} key_bytes={}",
+                "SYNTHETIC preset={} mode={} format={} fast_path={} slots={} cache_frac={}% pool_mib={} requested_pool_slots={} effective_pool_slots={}/{} pinned_layers={} pinned_slots={} preload={}slots/{}KiB/{:.2}ms upload_ring={}slots/{}KiB total_cache_mib={:.2} key_bytes={}",
                 spec.name,
                 mode,
                 cli.format,
@@ -611,6 +615,9 @@ fn run() -> Result<(), String> {
                 initial_cache.keys,
                 pinned_layers,
                 pinned_slots,
+                initial_perf.preload_slots,
+                initial_perf.preload_bytes / 1024,
+                ms(initial_perf.preload_ns),
                 ring_slots,
                 ring_bytes / 1024,
                 total_cache_mib,
@@ -678,6 +685,9 @@ fn run() -> Result<(), String> {
                     "keys": initial_cache.keys,
                     "pinned_layers": pinned_layers,
                     "pinned_slots": pinned_slots,
+                    "preload_ns": initial_perf.preload_ns,
+                    "preload_slots": initial_perf.preload_slots,
+                    "preload_bytes": initial_perf.preload_bytes,
                     "slot_bytes": slot_bytes,
                     "prompt_tokens": records[0].prompt_tokens,
                     "prompt_tokens_per_slot": prompt_tokens.len(),

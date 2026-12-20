@@ -1182,6 +1182,9 @@ mod tests {
                 assert_eq!(mp["upload_ring_stall_ns"], 0);
                 assert_eq!(mp["upload_submits"], 0);
                 assert_eq!(mp["fast_calls"], 0);
+                assert_eq!(mp["preload_ns"], 0);
+                assert_eq!(mp["preload_slots"], 0);
+                assert_eq!(mp["preload_bytes"], 0);
                 assert!(v.get("kv_paging").is_none());
                 assert_eq!(v["total_slots"], 1);
                 drop(app);
@@ -1241,6 +1244,18 @@ mod tests {
                 assert_eq!(pmc["waves"], 0, "{pmc}");
                 assert!(pmc["poisoned"].is_null(), "{pmc}");
                 assert_eq!(pv["moe_fast_path"], "auto", "{pv}");
+                let slot_bytes = pstats.slot_bytes.expect("partial slot_bytes");
+                let ppm = pv
+                    .get("moe_perf")
+                    .expect("/props must include moe_perf for partial pinned GPU MoE");
+                assert_eq!(ppm["preload_slots"], 8, "{ppm}");
+                assert_eq!(ppm["preload_bytes"], 8 * slot_bytes, "{ppm}");
+                assert!(
+                    ppm["preload_ns"].as_u64().unwrap() > 0,
+                    "preload time missing: {ppm}"
+                );
+                assert_eq!(ppm["fast_calls"], 0, "{ppm}");
+                assert_eq!(ppm["router_syncs"], 0, "{ppm}");
                 drop(partial_app);
                 drop(partial_state);
             }
@@ -1351,6 +1366,9 @@ mod tests {
         assert_eq!(mp["upload_ring_inflight_reuses"], 0);
         assert_eq!(mp["upload_ring_stall_ns"], 0);
         assert_eq!(mp["upload_submits"], 0);
+        assert_eq!(mp["preload_ns"], 0);
+        assert_eq!(mp["preload_slots"], 0);
+        assert_eq!(mp["preload_bytes"], 0);
         drop(app);
         drop(state);
         let _ = std::fs::remove_dir_all(&root);

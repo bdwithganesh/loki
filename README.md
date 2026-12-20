@@ -56,9 +56,10 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   cache-aware VRAM budgeting. **Phase 2B-2 fast path** moves routing on-device (`moe_route.wgsl`)
   and executes a fully resident model with **one submit per token** instead of one sync per layer.
   **Phase 2C-1 layer-pinned partial fast path** pins a deterministic prefix of GPU layers as
-  eagerly preloaded static expert blocks when the full cache does not fit, runs that prefix
-  device-routed (no host syncs or cache lock) and keeps the remaining layers on the host-routed
-  legacy loop; `--moe-fast-path off` disables partial pinning/preload and the fast path.
+  eagerly preloaded static expert blocks when the complete cache does not fit or cannot be
+  layer-aligned, runs that prefix device-routed (no host syncs or cache lock) and keeps the
+  remaining layers on the host-routed legacy loop; `/props.moe_perf` reports startup preload
+  time/slots/bytes, and `--moe-fast-path off` disables partial pinning/preload and the fast path.
 - **Speculative decoding** (opt-in, greedy): prompt-lookup n-grams plus an optional draft GGUF
   model (tokenizer-compatible), adaptive cost gate, batched verification on CPU/GPU/hybrid.
   Disabled automatically for constrained/logprobs/bias requests.
@@ -251,7 +252,7 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 576 unit/integration + 2 doctests = 578 tests (2 ignored helpers); GPU tests require an adapter (RTX 4080 verified), otherwise skip
+cargo test --workspace          # 581 unit/integration + 2 doctests = 583 tests (2 ignored helpers); GPU tests require an adapter (RTX 4080 verified), otherwise skip
 LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior
 cargo build --release -p loki-cli
 ```
@@ -269,11 +270,12 @@ GPU tests run on the real adapter when available and print skip messages when no
   or native loaders. No real large MoE checkpoint benchmarks are claimed yet — GPU MoE numbers
   are from deterministic synthetic fixtures until checkpoints are available.
 - **MoE fast path** runs all layers device-routed when the complete expert keyspace is resident in
-  a layer-aligned cache, or a deterministic prefix of GPU layers when a partial cache fits at least
-  one whole layer plus one dynamic slot (pinned layers are eagerly preloaded; remaining layers stay
-  host-routed). Partial caches too small for one whole layer stay on the legacy path; multi-pair /
-  MTP-style multi-token weight reuse (2C-2), MoE multi-slot batching (2C-3), and trace-driven
-  hot-set/LFU expert selection remain deferred.
+  a layer-aligned cache, or a deterministic prefix of GPU layers when a partial cache (or a
+  complete key space that cannot be layer-aligned) fits at least one whole layer plus one dynamic
+  slot (pinned layers are eagerly preloaded; remaining layers stay host-routed). Partial caches too
+  small for one whole layer stay on the legacy path; multi-pair / MTP-style multi-token weight
+  reuse (2C-2), MoE multi-slot batching (2C-3), and trace-driven hot-set/LFU expert selection
+  remain deferred.
 - **Raw GPU expert types:** 24 GGML block types are supported (see the MoE bullet above); the
   remaining GGML types (TQ1_0, TQ2_0, NVFP4, PTQ1_0, the legacy IQ4_NL repacked ids, etc.), mixed
   gate/up raw types, and per-layer mixed raw types fall back to packed storage in `auto` and error

@@ -566,16 +566,19 @@ pub(crate) fn plan_expert_cache_storage(
 }
 
 /// Plan the sharded expert pool, optionally pinning a deterministic prefix of
-/// GPU layers into static dedicated blocks when the full key space does not
-/// fit (`allow_partial_pin`).
+/// GPU layers into static dedicated blocks (`allow_partial_pin`).
 ///
-/// `wanted == keys` keeps the complete layer-aligned path (on success
-/// `pinned_layers == gpu_layers`, `pinned_slots == keys`). For partial pools
-/// with `allow_partial_pin`, layers `0..P-1` get whole-layer blocks spread
-/// evenly across the first `pinned_shards` shards and the remaining
-/// `D = wanted - P*n_expert >= 1` slots are filled sequentially into the
-/// remaining per-shard capacity. `shard_bytes`/`total_bytes`/upload-ring
-/// fields are unchanged by pinning (pinning only partitions existing slots).
+/// `wanted == keys` first tries the complete layer-aligned path (on success
+/// `pinned_layers == gpu_layers`, `pinned_slots == keys`). When layer alignment
+/// is not possible (e.g. more than `MAX_MOE_SHARDS` aligned shards would be
+/// needed) and `allow_partial_pin` is set with `cap_per_shard >= n_expert`, the
+/// complete pool falls through to prefix pinning: layers `0..P-1` get
+/// whole-layer blocks spread evenly across the first `pinned_shards` shards and
+/// the remaining `D = wanted - P*n_expert >= 1` slots are filled sequentially
+/// into the remaining per-shard capacity. Pinning recomputes the shard count
+/// and layout (`shards`/`shard_slots`/`shard_bytes` can change as whole layers
+/// move into contiguous blocks); `total_bytes` and upload-ring fields stay
+/// unchanged because the total number of pool slots (`wanted`) is unchanged.
 pub(crate) fn plan_expert_cache_storage_pinned(
     cfg: &ModelConfig,
     storage: ExpertStorageMode,
@@ -723,12 +726,16 @@ pub(crate) fn plan_expert_cache_storage_pinned(
             .map_err(|_| "MoE pinned layer count exceeds 32-bit indexing".to_string())?;
         pinned_slots = u32::try_from(keys_u64)
             .map_err(|_| "MoE pinned slot count exceeds 32-bit indexing".to_string())?;
-    } else if wanted < keys_u64 && allow_partial_pin {
+    } else if allow_partial_pin {
         // Layer-pinned partial fast path: pin the deterministic prefix of GPU
         // layers 0..P-1 as whole-layer static blocks. `P = min((wanted - 1) /
         // e, gpu_layers - 1, MAX_MOE_SHARDS * floor(cap_per_shard / e))` keeps
         // at least one dynamic slot (`D = wanted - P*e >= 1`), never pins all
-        // GPU layers, and never exceeds the shard limit.
+        // GPU layers, and never exceeds the shard limit. A complete keyspace
+        // that failed layer alignment (for example > MAX_MOE_SHARDS aligned
+        // shards) also reaches this branch when the cap allows whole layers;
+        // `wanted == keys` then gives `(wanted - 1) / e == gpu_layers - 1`, so
+        // `D >= e >= 1` and the same invariants hold.
         let e = cfg.n_expert as u64;
         if e > 0 && cap_per_shard >= e {
             let max_layers_per_shard = cap_per_shard / e;
@@ -807,7 +814,11 @@ pub(crate) fn plan_expert_cache_storage_pinned(
                             }
                             dynamic_rem -= take;
                         }
-                        if ok && dynamic_rem == 0 && blocks.len() as u64 == p_layers {
+                        if ok
+                            && dynamic_rem == 0
+                            && candidate_slots.iter().all(|&s| s >= 1)
+                            && blocks.len() as u64 == p_layers
+                        {
                             shard_slots = candidate_slots;
                             layer_blocks = blocks;
                             pinned_layers = u32::try_from(p_layers).map_err(|_| {
@@ -1288,6 +1299,14 @@ impl ExpertCache {
     #[cfg(test)]
     pub(crate) fn is_resident(&self, key: u32) -> bool {
         self.key_slot.get(key as usize).is_some_and(|&s| s != NONE)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn slot_of_key(&self, key: u32) -> Option<u32> {
+        self.key_slot
+            .get(key as usize)
+            .copied()
+            .filter(|&s| s != NONE)
     }
 }
 
@@ -4138,16 +4157,16 @@ mod tests {
         }
     }
 
-    /// Reference formula for the deterministic pinned prefix length.
+    /// Reference formula for the deterministic pinned prefix length (also used
+    /// for a complete keyspace that failed layer alignment).
     fn expected_pinned_layers(
         wanted: u64,
-        keys: u64,
         gpu_layers: u64,
         n_expert: u64,
         cap_per_shard: u64,
         allow: bool,
     ) -> u64 {
-        if !allow || wanted >= keys || cap_per_shard < n_expert || n_expert == 0 {
+        if !allow || cap_per_shard < n_expert || n_expert == 0 {
             return 0;
         }
         let max_layers = cap_per_shard / n_expert;
@@ -4388,10 +4407,8 @@ mod tests {
                             }
                         }
                     } else {
-                        let expected =
-                            expected_pinned_layers(wanted, keys, 5, 4, cap_per_shard, true);
+                        let expected = expected_pinned_layers(wanted, 5, 4, cap_per_shard, true);
                         if plan_on.pinned_layers != 0 {
-                            assert!(wanted < keys, "{tag}");
                             assert!(plan_on.pinned_layers < 5, "{tag}");
                             assert_eq!(u64::from(plan_on.pinned_layers), expected, "{tag}");
                             assert_eq!(plan_on.pinned_slots, plan_on.pinned_layers * 4, "{tag}");
@@ -4461,6 +4478,168 @@ mod tests {
                 assert_eq!(plan_off, legacy, "{tag}");
                 if !plan_on.layer_aligned && plan_on.pinned_layers == 0 {
                     assert_eq!(plan_on, plan_off, "{tag}");
+                }
+            }
+        }
+
+        // Wider property sweep: E=1/2 and larger layer counts, including
+        // complete keyspaces that fail layer alignment because layer-aligned
+        // shards exceed MAX_MOE_SHARDS.
+        for (n_layer, n_expert) in [
+            (1usize, 1usize),
+            (2, 1),
+            (5, 1),
+            (4, 2),
+            (6, 2),
+            (9, 2),
+            (9, 4),
+            (17, 4),
+        ] {
+            let cfg_n = pinned_test_cfg(n_layer, n_expert);
+            let slot_n = ExpertSlotLayout::new(&cfg_n, F16).unwrap().slot_bytes;
+            let keys_n = (n_layer * n_expert) as u64;
+            let e_n = n_expert as u64;
+            let caps_n = [
+                e_n,
+                e_n + 1,
+                2 * e_n,
+                10,
+                (n_layer * n_expert) as u64,
+                u64::MAX,
+            ];
+            let min_cap = keys_n.div_ceil(u64::from(MAX_MOE_SHARDS)).max(1);
+            for &cap_slots in &caps_n {
+                // Skip capacities where even MAX_MOE_SHARDS would cap `wanted`
+                // below the keyspace (the planner caps cached slots at that
+                // limit by design; covered by other planner tests).
+                if cap_slots != u64::MAX && cap_slots < min_cap {
+                    continue;
+                }
+                let limits = if cap_slots == u64::MAX {
+                    huge_limits()
+                } else {
+                    slot_cap_limits(cap_slots, slot_n)
+                };
+                let cap_per_shard = if cap_slots == u64::MAX {
+                    (huge_limits()
+                        .max_buffer_size
+                        .min(huge_limits().max_storage_binding_size))
+                        / slot_n
+                } else {
+                    cap_slots
+                };
+                // Every wanted value for keyspaces up to 68 keys.
+                for wanted in 1..=keys_n {
+                    let budget = wanted * slot_n;
+                    let plan_on = plan_expert_cache_storage_pinned(
+                        &cfg_n,
+                        ExpertStorageMode::Packed(F16),
+                        n_layer,
+                        budget,
+                        limits,
+                        true,
+                    )
+                    .unwrap();
+                    let plan_off = plan_expert_cache_storage_pinned(
+                        &cfg_n,
+                        ExpertStorageMode::Packed(F16),
+                        n_layer,
+                        budget,
+                        limits,
+                        false,
+                    )
+                    .unwrap();
+                    let tag = format!("L={n_layer} E={n_expert} cap={cap_slots} wanted={wanted}");
+                    assert_eq!(plan_on.total_slots as u64, wanted, "{tag}");
+                    assert_eq!(plan_off.total_slots as u64, wanted, "{tag}");
+                    assert_eq!(plan_on.total_bytes, wanted * slot_n, "{tag}");
+                    assert_eq!(plan_off.total_bytes, wanted * slot_n, "{tag}");
+                    assert_eq!(plan_on.keys as u64, keys_n, "{tag}");
+                    assert_eq!(plan_on.shards as usize, plan_on.shard_slots.len(), "{tag}");
+                    assert_eq!(
+                        plan_off.shards as usize,
+                        plan_off.shard_slots.len(),
+                        "{tag}"
+                    );
+                    let sum_on: u64 = plan_on.shard_slots.iter().map(|&s| u64::from(s)).sum();
+                    let sum_off: u64 = plan_off.shard_slots.iter().map(|&s| u64::from(s)).sum();
+                    assert_eq!(sum_on, wanted, "{tag}");
+                    assert_eq!(sum_off, wanted, "{tag}");
+                    for &n in &plan_on.shard_slots {
+                        assert!(n >= 1 && u64::from(n) <= cap_per_shard, "{tag}");
+                    }
+                    for &n in &plan_off.shard_slots {
+                        assert!(n >= 1 && u64::from(n) <= cap_per_shard, "{tag}");
+                    }
+                    if plan_on.layer_aligned {
+                        assert_eq!(wanted, keys_n, "{tag}");
+                        assert_eq!(plan_on.pinned_layers as usize, n_layer, "{tag}");
+                        assert_eq!(plan_on.pinned_slots as u64, keys_n, "{tag}");
+                        assert_eq!(plan_on.layer_blocks.len(), n_layer, "{tag}");
+                        assert_eq!(plan_on.dynamic_slots(), 0, "{tag}");
+                    } else {
+                        let expected = expected_pinned_layers(
+                            wanted,
+                            n_layer as u64,
+                            e_n,
+                            cap_per_shard,
+                            true,
+                        );
+                        if plan_on.pinned_layers != 0 {
+                            assert_eq!(u64::from(plan_on.pinned_layers), expected, "{tag}");
+                            assert_eq!(
+                                u64::from(plan_on.pinned_slots),
+                                u64::from(plan_on.pinned_layers) * e_n,
+                                "{tag}"
+                            );
+                            assert!(plan_on.pinned_layers < n_layer as u32, "{tag}");
+                            assert!(plan_on.dynamic_slots() >= 1, "{tag}");
+                            assert_eq!(
+                                plan_on.layer_blocks.len() as u32,
+                                plan_on.pinned_layers,
+                                "{tag}"
+                            );
+                            for (l, block) in plan_on.layer_blocks.iter().enumerate() {
+                                assert_eq!(block.local_base % e_n as u32, 0, "{tag}");
+                                assert!(
+                                    u64::from(block.local_base) + e_n
+                                        <= u64::from(plan_on.shard_slots[block.shard as usize]),
+                                    "{tag}"
+                                );
+                                for e in 0..n_expert as u32 {
+                                    let global = plan_on.pinned_global_slot(l as u32, e);
+                                    assert_eq!(
+                                        plan_on.slot_location(global),
+                                        MoeSlot {
+                                            shard: block.shard,
+                                            local: block.local_base + e
+                                        },
+                                        "{tag}"
+                                    );
+                                }
+                            }
+                        } else {
+                            assert_eq!(expected, 0, "{tag}");
+                            assert_eq!(plan_on.pinned_slots, 0, "{tag}");
+                            assert!(plan_on.layer_blocks.is_empty(), "{tag}");
+                        }
+                    }
+                    if plan_off.layer_aligned {
+                        assert_eq!(wanted, keys_n, "{tag}");
+                        assert_eq!(plan_off.pinned_layers as usize, n_layer, "{tag}");
+                        assert_eq!(plan_off.pinned_slots as u64, keys_n, "{tag}");
+                        assert_eq!(plan_off.layer_blocks.len(), n_layer, "{tag}");
+                    } else {
+                        assert_eq!(plan_off.pinned_layers, 0, "{tag}");
+                        assert_eq!(plan_off.pinned_slots, 0, "{tag}");
+                        assert!(plan_off.layer_blocks.is_empty(), "{tag}");
+                        if wanted < keys_n || cap_per_shard < e_n {
+                            assert!(!plan_off.layer_aligned, "{tag}");
+                        }
+                    }
+                    if !plan_on.layer_aligned && plan_on.pinned_layers == 0 {
+                        assert_eq!(plan_on, plan_off, "{tag}");
+                    }
                 }
             }
         }
@@ -4687,8 +4866,8 @@ mod tests {
             complete,
             plan_expert_cache(&cfg, F16, 5, 20 * slot, limits8).unwrap()
         );
-        // Complete keyspace that cannot be layer-aligned falls back with no
-        // pinned prefix.
+        // Complete keyspace that cannot be layer-aligned because
+        // cap_per_shard < n_expert still falls back with no pinned prefix.
         let complete_fallback = plan_expert_cache_storage_pinned(
             &cfg,
             ExpertStorageMode::Packed(F16),
@@ -4702,6 +4881,385 @@ mod tests {
         assert_eq!(complete_fallback.pinned_layers, 0);
         assert_eq!(complete_fallback.pinned_slots, 0);
         assert!(complete_fallback.layer_blocks.is_empty());
+    }
+
+    #[test]
+    fn partial_plan_complete_unaligned_and_pinned_shards_edge_cases() {
+        let base = cfg_e64_ff128_ne8();
+
+        // Complete keyspace that fails layer alignment because 17 aligned
+        // shards exceed MAX_MOE_SHARDS=16: L=17, E=128, cap=192 slots, wanted
+        // = keys = 2176 (budget >= 2176*slot). With allow_partial_pin the
+        // complete pool falls through to prefix pinning: P=16, pinned_slots
+        // = 2048, D=128, 16 shards [192,192,128 x14]. Without pinning the
+        // legacy complete-alignment fallback stays equal-split with no blocks.
+        let cfg_big = ModelConfig {
+            n_layer: 17,
+            n_expert: 128,
+            n_expert_used: 2,
+            ..base.clone()
+        };
+        let slot_big = ExpertSlotLayout::new(&cfg_big, F16).unwrap().slot_bytes;
+        let keys_big = (cfg_big.n_layer * cfg_big.n_expert) as u64;
+        assert_eq!(keys_big, 2176);
+        let limits_big = slot_cap_limits(192, slot_big);
+        let big_on = plan_expert_cache_storage_pinned(
+            &cfg_big,
+            ExpertStorageMode::Packed(F16),
+            17,
+            keys_big * slot_big,
+            limits_big,
+            true,
+        )
+        .unwrap();
+        assert!(!big_on.layer_aligned);
+        assert!(big_on.is_partial_pinned());
+        assert_eq!(big_on.pinned_layers, 16);
+        assert_eq!(big_on.pinned_slots, 2048);
+        assert_eq!(big_on.dynamic_slots(), 128);
+        assert_eq!(big_on.total_slots, 2176);
+        assert_eq!(big_on.keys, 2176);
+        assert_eq!(big_on.shards, 16);
+        let mut expected_slots_big = vec![192u32, 192];
+        expected_slots_big.extend(std::iter::repeat(128).take(14));
+        assert_eq!(big_on.shard_slots, expected_slots_big);
+        assert_eq!(big_on.total_bytes, keys_big * slot_big);
+        assert_eq!(big_on.shard_bytes, 192 * slot_big);
+        assert_eq!(
+            big_on
+                .shard_slots
+                .iter()
+                .map(|&s| u64::from(s))
+                .sum::<u64>(),
+            keys_big
+        );
+        assert!(big_on
+            .shard_slots
+            .iter()
+            .all(|&s| s >= 1 && u64::from(s) <= 192));
+        assert_eq!(big_on.layer_blocks.len(), 16);
+        for (layer, block) in big_on.layer_blocks.iter().enumerate() {
+            assert_eq!(block.shard as usize, layer);
+            assert_eq!(block.local_base, 0);
+        }
+        // Layer 1 (key 128) maps to shard 1 local 0 = global slot 192 != 128.
+        assert_eq!(big_on.pinned_slot(1, 0), MoeSlot { shard: 1, local: 0 });
+        assert_eq!(big_on.pinned_global_slot(1, 0), 192);
+        assert_ne!(big_on.pinned_global_slot(1, 0), 128);
+        assert_eq!(big_on.slot_location(192), big_on.pinned_slot(1, 0));
+        let mut pinned_big = std::collections::BTreeSet::new();
+        for l in 0..16u32 {
+            for e in 0..128u32 {
+                let global = big_on.pinned_global_slot(l, e);
+                assert!(
+                    pinned_big.insert(global),
+                    "duplicate pinned global {global}"
+                );
+                assert_eq!(big_on.slot_location(global), MoeSlot { shard: l, local: e });
+            }
+        }
+        assert_eq!(pinned_big.len(), 2048);
+        assert_eq!(big_on.pinned_slots as usize, pinned_big.len());
+        let big_off = plan_expert_cache_storage_pinned(
+            &cfg_big,
+            ExpertStorageMode::Packed(F16),
+            17,
+            keys_big * slot_big,
+            limits_big,
+            false,
+        )
+        .unwrap();
+        assert!(!big_off.layer_aligned);
+        assert_eq!(big_off.pinned_layers, 0);
+        assert_eq!(big_off.pinned_slots, 0);
+        assert!(big_off.layer_blocks.is_empty());
+        // Legacy equal split over ceil(2176/192)=12 shards.
+        assert_eq!(big_off.shards, 12);
+        let base_slots = keys_big / 12;
+        let rem_slots = keys_big % 12;
+        for (s, &n) in big_off.shard_slots.iter().enumerate() {
+            assert_eq!(u64::from(n), base_slots + u64::from((s as u64) < rem_slots));
+            assert!(n >= 1 && n <= 192);
+        }
+        assert_eq!(
+            big_off
+                .shard_slots
+                .iter()
+                .map(|&s| u64::from(s))
+                .sum::<u64>(),
+            keys_big
+        );
+
+        // L=8, E=4, cap=10, wanted=29: pinned_shards (4) > base_shards (3).
+        // P=7, pinned_slots=28, D=1, shards 4 [9,8,8,4]; layer 2 key 8 maps to
+        // global slot 9 != key 8; global slot 8 is the dynamic slot at (0,8).
+        let cfg_l8 = ModelConfig {
+            n_layer: 8,
+            n_expert: 4,
+            n_expert_used: 2,
+            ..base.clone()
+        };
+        let slot_l8 = ExpertSlotLayout::new(&cfg_l8, F16).unwrap().slot_bytes;
+        let l8_limits = slot_cap_limits(10, slot_l8);
+        let l8 = plan_expert_cache_storage_pinned(
+            &cfg_l8,
+            ExpertStorageMode::Packed(F16),
+            8,
+            29 * slot_l8,
+            l8_limits,
+            true,
+        )
+        .unwrap();
+        assert!(!l8.layer_aligned);
+        assert!(l8.is_partial_pinned());
+        assert_eq!(l8.pinned_layers, 7);
+        assert_eq!(l8.pinned_slots, 28);
+        assert_eq!(l8.dynamic_slots(), 1);
+        assert_eq!(l8.total_slots, 29);
+        assert_eq!(l8.shards, 4);
+        assert_eq!(l8.shard_slots, vec![9, 8, 8, 4]);
+        assert_eq!(
+            l8.layer_blocks,
+            vec![
+                MoeLayerBlock {
+                    shard: 0,
+                    local_base: 0
+                },
+                MoeLayerBlock {
+                    shard: 0,
+                    local_base: 4
+                },
+                MoeLayerBlock {
+                    shard: 1,
+                    local_base: 0
+                },
+                MoeLayerBlock {
+                    shard: 1,
+                    local_base: 4
+                },
+                MoeLayerBlock {
+                    shard: 2,
+                    local_base: 0
+                },
+                MoeLayerBlock {
+                    shard: 2,
+                    local_base: 4
+                },
+                MoeLayerBlock {
+                    shard: 3,
+                    local_base: 0
+                },
+            ]
+        );
+        assert_eq!(l8.pinned_slot(2, 0), MoeSlot { shard: 1, local: 0 });
+        assert_eq!(l8.pinned_global_slot(2, 0), 9);
+        assert_ne!(l8.pinned_global_slot(2, 0), 8);
+        assert_eq!(l8.slot_location(8), MoeSlot { shard: 0, local: 8 });
+        assert_eq!(l8.slot_location(9), MoeSlot { shard: 1, local: 0 });
+        let mut seen_l8 = std::collections::BTreeSet::new();
+        for (layer, block) in l8.layer_blocks.iter().enumerate() {
+            assert_eq!(block.local_base % 4, 0);
+            assert!(
+                u64::from(block.local_base) + 4 <= u64::from(l8.shard_slots[block.shard as usize])
+            );
+            for e in 0..4u32 {
+                let global = l8.pinned_global_slot(layer as u32, e);
+                assert!(seen_l8.insert(global));
+                assert_eq!(
+                    l8.slot_location(global),
+                    MoeSlot {
+                        shard: block.shard,
+                        local: block.local_base + e
+                    }
+                );
+            }
+        }
+        assert_eq!(seen_l8.len(), 28);
+        assert!(l8.shard_slots.iter().all(|&s| s >= 1 && s <= 10));
+        assert_eq!(
+            l8.shard_slots.iter().map(|&s| u32::from(s)).sum::<u32>(),
+            29
+        );
+
+        // L=10, E=4, cap=8, wanted=25: base_shards (4) > pinned_shards (3);
+        // partial [8,8,8,1] vs legacy [7,6,6,6]; total_bytes/upload ring are
+        // unchanged while shards/shard_slots/shard_bytes differ.
+        let cfg_l10 = ModelConfig {
+            n_layer: 10,
+            n_expert: 4,
+            n_expert_used: 2,
+            ..base.clone()
+        };
+        let slot_l10 = ExpertSlotLayout::new(&cfg_l10, F16).unwrap().slot_bytes;
+        let l10_limits = slot_cap_limits(8, slot_l10);
+        let l10_on = plan_expert_cache_storage_pinned(
+            &cfg_l10,
+            ExpertStorageMode::Packed(F16),
+            10,
+            25 * slot_l10,
+            l10_limits,
+            true,
+        )
+        .unwrap();
+        assert_eq!(l10_on.pinned_layers, 6);
+        assert_eq!(l10_on.pinned_slots, 24);
+        assert_eq!(l10_on.dynamic_slots(), 1);
+        assert_eq!(l10_on.shards, 4);
+        assert_eq!(l10_on.shard_slots, vec![8, 8, 8, 1]);
+        assert_eq!(l10_on.total_bytes, 25 * slot_l10);
+        assert_eq!(l10_on.shard_bytes, 8 * slot_l10);
+        assert_eq!(l10_on.upload_ring_slots, 8);
+        assert_eq!(l10_on.upload_ring_bytes, 8 * slot_l10);
+        for (layer, block) in l10_on.layer_blocks.iter().enumerate() {
+            assert_eq!(block.shard as usize, layer / 2);
+            assert_eq!(block.local_base, (layer % 2) as u32 * 4);
+        }
+        // Global slot 24 is the dynamic slot in the extra shard 3 local 0.
+        assert_eq!(l10_on.slot_location(24), MoeSlot { shard: 3, local: 0 });
+        let l10_off = plan_expert_cache_storage_pinned(
+            &cfg_l10,
+            ExpertStorageMode::Packed(F16),
+            10,
+            25 * slot_l10,
+            l10_limits,
+            false,
+        )
+        .unwrap();
+        assert_eq!(l10_off.pinned_layers, 0);
+        assert_eq!(l10_off.shards, 4);
+        assert_eq!(l10_off.shard_slots, vec![7, 6, 6, 6]);
+        assert_eq!(l10_off.shard_bytes, 7 * slot_l10);
+        assert_eq!(l10_off.total_bytes, l10_on.total_bytes);
+        assert_eq!(l10_off.upload_ring_slots, l10_on.upload_ring_slots);
+        assert_eq!(l10_off.upload_ring_bytes, l10_on.upload_ring_bytes);
+
+        // Sanity: L=8,E=4,cap=10,wanted=32 is layer-aligned (not unaligned).
+        let l8_complete = plan_expert_cache_storage_pinned(
+            &cfg_l8,
+            ExpertStorageMode::Packed(F16),
+            8,
+            32 * slot_l8,
+            l8_limits,
+            true,
+        )
+        .unwrap();
+        assert!(l8_complete.layer_aligned);
+        assert_eq!(l8_complete.pinned_layers, 8);
+        assert_eq!(l8_complete.pinned_slots, 32);
+        assert_eq!(l8_complete.shard_slots, vec![8, 8, 8, 8]);
+    }
+
+    #[test]
+    fn expert_cache_preload_maps_slot_not_equal_key() {
+        // L=5, E=4, cap=10, wanted=17 -> shard_slots [9,8], P=4, D=1.
+        // Key 8 (layer 2 expert 0) is pinned at (shard 1, local 0) = global 9,
+        // while global slot 8 (shard 0, local 8) is the single dynamic slot.
+        let base = cfg_e64_ff128_ne8();
+        let cfg = ModelConfig {
+            n_layer: 5,
+            n_expert: 4,
+            n_expert_used: 2,
+            ..base
+        };
+        let slot = ExpertSlotLayout::new(&cfg, F16).unwrap().slot_bytes;
+        let plan = plan_expert_cache_storage_pinned(
+            &cfg,
+            ExpertStorageMode::Packed(F16),
+            5,
+            17 * slot,
+            slot_cap_limits(10, slot),
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan.pinned_layers, 4);
+        assert_eq!(plan.pinned_slots, 16);
+        assert_eq!(plan.dynamic_slots(), 1);
+        assert_eq!(plan.shard_slots, vec![9, 8]);
+        assert_eq!(plan.pinned_slot(2, 0), MoeSlot { shard: 1, local: 0 });
+        assert_eq!(plan.pinned_global_slot(2, 0), 9);
+        assert_eq!(plan.slot_location(8), MoeSlot { shard: 0, local: 8 });
+        assert_eq!(plan.slot_location(9), MoeSlot { shard: 1, local: 0 });
+
+        let mut cache = ExpertCache::new(plan.clone());
+        assert!(cache.slot_static[..8].iter().all(|&s| s));
+        assert!(!cache.slot_static[8]);
+        assert!(cache.slot_static[9..].iter().all(|&s| s));
+        assert_eq!(cache.free_slots, vec![8]);
+        let misses = cache.preload_pinned().unwrap();
+        assert_eq!(misses.len(), 16);
+        // Preload order is layer/expert; key 8 is the 9th slot (layer 2,
+        // expert 0) and maps to shard 1 local 0, not shard 0 local 8.
+        let key8 = misses.iter().find(|m| m.key == 8).unwrap();
+        assert_eq!((key8.shard, key8.local), (1, 0));
+        assert_eq!(cache.slot_of_key(8), Some(9));
+        assert_eq!(cache.slot_of_key(7), Some(7));
+        assert_eq!(cache.slot_of_key(9), Some(10));
+        assert_eq!(cache.slot_of_key(12), Some(13));
+        assert_eq!(cache.slot_of_key(15), Some(16));
+        assert_eq!(cache.slot_of_key(16), None);
+        let st = cache.stats();
+        assert_eq!(st.resident, 16);
+        assert_eq!(st.misses, 16);
+        assert_eq!(st.waves, 0);
+        // Static slots are not linked into the LRU list: no dynamic slots.
+        assert_eq!(cache.head, NONE);
+        assert_eq!(cache.tail, NONE);
+        assert_eq!(cache.pinned_layer_resident, vec![4, 4, 4, 4]);
+
+        // Dynamic layer 4 keys 16..19 all use global slot 8 (shard 0 local 8)
+        // via LRU eviction; pinned keys stay at their block-mapped slots.
+        let (slots, misses) = cache.acquire_wave(&[16]).unwrap();
+        assert_eq!(slots, vec![MoeSlot { shard: 0, local: 8 }]);
+        assert_eq!(misses.len(), 1);
+        assert_eq!((misses[0].shard, misses[0].local), (0, 8));
+        assert_eq!(cache.slot_of_key(16), Some(8));
+        let st = cache.stats();
+        assert_eq!(
+            (st.resident, st.hits, st.misses, st.evictions, st.waves),
+            (17, 0, 17, 0, 1)
+        );
+        // Pinned hit of key 8 returns its block-mapped (shard 1, local 0)
+        // slot and does not disturb the dynamic slot 8 LRU entry.
+        let (slots, misses) = cache.acquire_wave(&[8]).unwrap();
+        assert!(misses.is_empty());
+        assert_eq!(slots, vec![MoeSlot { shard: 1, local: 0 }]);
+        assert_eq!(cache.head, 8);
+        assert_eq!(cache.tail, 8);
+        assert_eq!(cache.slot_of_key(8), Some(9));
+        // Next dynamic key 17 evicts key 16 from global slot 8; pinned key 8
+        // remains resident at global slot 9 (never evicted).
+        let (slots, misses) = cache.acquire_wave(&[17]).unwrap();
+        assert_eq!(slots, vec![MoeSlot { shard: 0, local: 8 }]);
+        assert_eq!(misses.len(), 1);
+        assert_eq!(misses[0].key, 17);
+        assert_eq!((misses[0].shard, misses[0].local), (0, 8));
+        assert!(!cache.is_resident(16));
+        assert!(cache.is_resident(17));
+        assert_eq!(cache.slot_of_key(8), Some(9));
+        assert_eq!(cache.slot_of_key(17), Some(8));
+        let st = cache.stats();
+        assert_eq!(
+            (st.resident, st.hits, st.misses, st.evictions, st.waves),
+            (17, 1, 18, 1, 3)
+        );
+        for l in 0..4u32 {
+            for e in 0..4u32 {
+                let key = l * 4 + e;
+                assert!(cache.is_resident(key), "pinned key {key} evicted");
+                assert_eq!(cache.slot_of_key(key), Some(plan.pinned_global_slot(l, e)));
+            }
+        }
+        // Dynamic wave capacity is D=1: a 2-key wave errors before mutation.
+        let before = cache.stats();
+        let err = cache.acquire_wave(&[18, 19]).unwrap_err().to_string();
+        assert!(err.contains("dynamic cache capacity 1"), "{err}");
+        assert_eq!(cache.stats(), before);
+        // Next dynamic wave evicts 17; the pinned mapping is still intact.
+        let (slots, _) = cache.acquire_wave(&[18]).unwrap();
+        assert_eq!(slots, vec![MoeSlot { shard: 0, local: 8 }]);
+        assert!(cache.is_resident(18));
+        assert_eq!(cache.slot_of_key(8), Some(9));
+        assert_eq!(cache.slot_of_key(15), Some(16));
     }
 
     fn partial_p2_d2_plan() -> MoeCachePlan {

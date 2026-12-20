@@ -489,7 +489,7 @@ during integration and the independent audit:
   batch-2, 4 odd-block Q2_0/Q1_0 fixtures, 10 mixed pairs, 3 packed) with exact 2-chunk prefill and per-token counters, multi-block
   raw mixed, chunked prefill + verify rows with exact per-prefix/per-verify counter deltas, hybrid
   suffix + concurrent two-slot runners, fast-vs-fast bit-exact across 1/2 shard layouts, poison
-  fail-stop at entry, partial-cache stays legacy, ready gate/transition/rewind, full-GPU
+  fail-stop at entry, ineligible partial cache (P=0) stays legacy, ready gate/transition/rewind, full-GPU
   forward_from_hidden fast+poison; plus 1 CPU `moe_fast_dims_ok` predicate test), 1 config
   `MoeFastPath` lowercase serde/parse test, 1 GPU engine integration test (Auto vs Off
   tokens/counters, complete cache, default planner; extended with Auto prompt-cache repeat,
@@ -500,21 +500,23 @@ during integration and the independent audit:
   with the 54 Phase 1 MoE tests already in `40ccd0c`, the tree has 122 MoE tests (Phase 1 + 2A +
   2B-1 + 2B-2 + low-bit + batch-2) plus master's 12 runnable CPU MoE tests (+1 ignored bench
   writer). Workspace with Phase 2B-2 + low-bit + batch-2 raw + background autosave + Phase 2C-1:
-  **576 unit/integration tests pass + 2 `loki-io` doctests = 578 passing test cases, 2 ignored
-  helpers** (engine 347 passed of 348, CLI 13, GGUF 75 passed + 1 ignored, tokenizer 7,
-  registry 4, serve 56, loki-io 74; RTX 4080 zero skips, no-adapter 87 skip lines). Fast vs
+  **581 unit/integration tests pass + 2 `loki-io` doctests = 583 passing test cases, 2 ignored
+  helpers** (engine 352 passed of 353, CLI 13, GGUF 75 passed + 1 ignored, tokenizer 7,
+  registry 4, serve 56, loki-io 74; RTX 4080 zero skips, no-adapter 90 skip lines). Fast vs
   legacy logits measured worst 4.334e-4 across all 41 storage cases (24 raw incl. nine low-bit +
   nine batch-2, 4 odd-block Q2_0/Q1_0 fixtures, 10 mixed, 3 packed) x f16/int8 KV (route weights 2.98e-8 edge / 5.96e-8 stress;
   solo ~3.6e-7); fast-vs-fast across shard layouts is bit-exact; seated complete fast path requires
   the layer-aligned cache to be complete (`resident == keys`); Phase 2C-1 adds the layer-pinned
-  partial prefix fast path (11 new tests: 6 CPU `moe_cache`, 4 RTX GPU `tests_pinned`, 1 GPU engine
+  partial prefix fast path (16 new tests: 8 CPU `moe_cache`, 7 RTX GPU `tests_pinned`, 1 GPU engine
   integration; pinned prefix warmed from token 0, `fast_layers == P*fast_calls`, mixed vs Off
-  2e-3 synthetic tolerance + argmax equal, multishard vs single-shard partial bit-exact; see
+  2e-3 synthetic tolerance + argmax equal, multishard vs single-shard partial bit-exact, complete
+  keyspaces that fail layer alignment also prefix-pinned, slot!=key execution covered, eager
+  preload failure/mid-call poison tested, preload stats in `moe_perf`; see
   `docs/MOE_PHASE2C_DESIGN.md`). Low-bit added 1 GPU test
   (`moe_gpu_fast_lowbit_hybrid_snapshot_and_poison`) plus 6 CPU-only review tests; batch-2 adds 2
   CPU-only handcrafted-block tests and extends raw coverage to 24 types / 39 RAW_CASES / 41 fast
   storage cases (including odd-block 3-block/1-block Q2_0/Q1_0 padded-row fixtures, negative-scale
-  handcrafted blocks and deterministic IQ3 end-of-table probes); 52 `gpu_moe`/gpu/audit tests incl. 44 RTX GPU tests at batch-2 merge; no-adapter skip lines 82 then, 87 with Phase 2C-1 (which adds 4 `tests_pinned` RTX tests plus 1 GPU engine integration test).
+  handcrafted blocks and deterministic IQ3 end-of-table probes); 52 `gpu_moe`/gpu/audit tests incl. 44 RTX GPU tests at batch-2 merge; no-adapter skip lines 82 then, 90 with Phase 2C-1 (which adds 7 `tests_pinned` RTX tests plus 1 GPU engine integration test).
   Phase 2B-1 also rewrote the six original raw shaders (now twenty-four with the low-bit and
   batch-2 types) to the 8-row/32-lane/8-value mapping (dispatch `row_grid(rows.div_ceil(8))`), added
   `LOKI_MOE_PROFILE` host-stage timers (`/props.moe_perf`), the synthetic `tiny`/`mid` fixtures and

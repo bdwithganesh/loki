@@ -95,8 +95,10 @@ pub struct EngineOptions {
     /// when all layers are supported and block-aligned, else packed
     /// `gpu_weights`; `Raw` requires raw; `F16`/`F32`/`Q8_0` force packed.
     pub moe_expert_format: MoeExpertFormat,
-    /// GPU MoE execution strategy (Phase 2B-2): `Auto` uses device-side
-    /// routing + resident fast path when eligible; `Off` forces host routing.
+    /// GPU MoE execution strategy (Phase 2B-2 + Phase 2C-1): `Auto` uses
+    /// device-side routing + resident fast path when eligible (complete
+    /// layer-aligned cache, or a layer-pinned partial prefix for partial
+    /// caches); `Off` forces host routing and disables partial pinning/preload.
     pub moe_fast_path: MoeFastPath,
 }
 
@@ -9495,6 +9497,10 @@ mod moe_audit_tests {
         spec.n_layer = 3;
         let (model, _gguf, cfg) = write_tiny_moe_model("moe-pinned-engine", &spec);
         assert_eq!(cfg.n_layer, 3);
+        let slot_bytes = crate::moe_cache::ExpertSlotLayout::new(&cfg, GpuWeightFormat::F16)
+            .unwrap()
+            .slot_bytes;
+        assert_eq!(slot_bytes, 49_152);
         let root = model.parent().unwrap().to_path_buf();
         let prompt: Vec<u32> = (0..40).map(|i| ((i * 7 + 3) % 60) as u32).collect();
         let req = moe_request(prompt.clone(), 8);
@@ -9538,6 +9544,22 @@ mod moe_audit_tests {
         assert_eq!(st_off_start.resident, 0, "{st_off_start:?}");
         assert_eq!(st_off_start.misses, 0, "{st_off_start:?}");
         assert_eq!(st_off_start.uploads, 0, "{st_off_start:?}");
+        let auto_start_perf = auto.moe_perf_stats().expect("GPU MoE perf stats");
+        assert_eq!(auto_start_perf.preload_slots, 16, "{auto_start_perf:?}");
+        assert_eq!(
+            auto_start_perf.preload_bytes,
+            16 * slot_bytes,
+            "{auto_start_perf:?}"
+        );
+        assert!(
+            auto_start_perf.preload_ns > 0,
+            "preload time missing: {auto_start_perf:?}"
+        );
+        assert_eq!(auto_start_perf.fast_calls, 0, "{auto_start_perf:?}");
+        let off_start_perf = off.moe_perf_stats().expect("GPU MoE perf stats");
+        assert_eq!(off_start_perf.preload_slots, 0, "{off_start_perf:?}");
+        assert_eq!(off_start_perf.preload_bytes, 0, "{off_start_perf:?}");
+        assert_eq!(off_start_perf.preload_ns, 0, "{off_start_perf:?}");
 
         let out_off = off.generate_text(&req).unwrap();
         let out_auto = auto.generate_text(&req).unwrap();
@@ -9553,6 +9575,15 @@ mod moe_audit_tests {
         assert!(perf.router_syncs > 0, "{perf:?}");
         assert_eq!(perf.router_syncs, perf.fast_calls, "{perf:?}");
         assert_eq!(perf.ffn_submits, perf.fast_calls, "{perf:?}");
+        assert_eq!(
+            perf.preload_slots, auto_start_perf.preload_slots,
+            "{perf:?}"
+        );
+        assert_eq!(
+            perf.preload_bytes, auto_start_perf.preload_bytes,
+            "{perf:?}"
+        );
+        assert_eq!(perf.preload_ns, auto_start_perf.preload_ns, "{perf:?}");
         let off_perf = off.moe_perf_stats().unwrap();
         assert_eq!(off_perf.fast_calls, 0, "{off_perf:?}");
         assert_eq!(off_perf.fast_layers, 0, "{off_perf:?}");
@@ -9581,6 +9612,9 @@ mod moe_audit_tests {
         let perf_first = auto_cache.moe_perf_stats().unwrap();
         assert!(perf_first.fast_calls > 0, "{perf_first:?}");
         assert_eq!(perf_first.fast_layers, 2 * perf_first.fast_calls);
+        assert_eq!(perf_first.preload_slots, 16, "{perf_first:?}");
+        assert_eq!(perf_first.preload_bytes, 16 * slot_bytes, "{perf_first:?}");
+        assert!(perf_first.preload_ns > 0, "{perf_first:?}");
         let cache_repeat = auto_cache.generate_text(&cache_req).unwrap();
         assert!(
             cache_repeat.stats.cached_prompt_tokens > 0,

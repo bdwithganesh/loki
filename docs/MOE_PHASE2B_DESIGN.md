@@ -48,7 +48,9 @@ batch-2, 4 odd-block Q2_0/Q1_0 fixtures, 10 mixed, 3 packed) x f16/int8 KV (rout
 weights 2.98e-8 edge / 5.96e-8 boundaries+stress; solo ~3.6e-7); fast-vs-fast bit-exact across
 1/2-shard layer-aligned layouts; see `docs/MOE_GPU.md` Phase 2B-2 section for bench numbers and
 contract. **2C-1 (layer-pinned partial fast path) is implemented on branch
-`feat/moe-2c-pinned` — see [`docs/MOE_PHASE2C_DESIGN.md`](MOE_PHASE2C_DESIGN.md); 2C-2/2C-3
+`feat/moe-2c-pinned` (including complete keyspaces that fail layer alignment but can hold whole
+layers, eager-preload `preload_ns`/`preload_slots`/`preload_bytes` observability, and audit
+follow-up fixes) — see [`docs/MOE_PHASE2C_DESIGN.md`](MOE_PHASE2C_DESIGN.md); 2C-2/2C-3
 (multi-pair kernels, MoE MD batching), LFU/trace-driven hot set, disk tier, and remaining 2C work
 remain deferred.**
 

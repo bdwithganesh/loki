@@ -168,6 +168,56 @@ impl Drop for TestUploadRingSlots {
     }
 }
 
+// Thread-local test-only failure injection for the eager Phase 2C-1 pinned
+// preload loop in `GpuMoe::new` (the normal failure hooks live in the cache
+// state created after preload). Fails after `skip_slots` successful pinned
+// slots so a test can verify the error names the source layer/expert and
+// aborts context creation. Thread-local so parallel tests are unaffected.
+#[cfg(test)]
+std::thread_local! {
+    static TEST_MOE_PRELOAD_FAILURE: std::cell::RefCell<Option<(usize, String)>> =
+        std::cell::RefCell::new(None);
+}
+
+/// RAII guard for [`TEST_MOE_PRELOAD_FAILURE`].
+#[cfg(test)]
+#[must_use = "the preload-failure override resets when the guard is dropped"]
+pub(crate) struct TestMoePreloadFailure;
+
+#[cfg(test)]
+impl TestMoePreloadFailure {
+    pub(crate) fn after_slots(skip_slots: usize, msg: &str) -> Self {
+        TEST_MOE_PRELOAD_FAILURE.with(|cell| {
+            *cell.borrow_mut() = Some((skip_slots, msg.to_string()));
+        });
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestMoePreloadFailure {
+    fn drop(&mut self) {
+        TEST_MOE_PRELOAD_FAILURE.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+fn take_test_preload_failure() -> Option<String> {
+    TEST_MOE_PRELOAD_FAILURE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        match guard.as_mut() {
+            Some((skip, _)) if *skip > 0 => {
+                *skip -= 1;
+                None
+            }
+            Some(_) => guard.take().map(|(_, msg)| msg),
+            None => None,
+        }
+    })
+}
+
 /// Lock the shared MoE cache state. If a prior worker panicked while holding
 /// the lock, recover the guard, mark the cache poisoned (fail-stop), and unmap
 /// any ring slots left mapped before returning.
@@ -1046,10 +1096,16 @@ impl GpuMoe {
         // slots so pinned layers are device-routed from token 0 (no lazy
         // per-layer readiness, no history-dependent dispatch transitions).
         // Reuses the pool buffers and pack scratch: no extra GPU allocations.
+        // Startup cost is timed and reported via `MoePerfStats::preload_*`.
+        let mut preload_ns = 0u64;
+        let mut preload_slots = 0u64;
+        let mut preload_bytes = 0u64;
         if plan.is_partial_pinned() {
+            let t_preload = std::time::Instant::now();
             let misses = cache
                 .preload_pinned()
                 .map_err(|e| format!("MoE pinned expert preload failed: {e}"))?;
+            let slot_count = misses.len() as u64;
             for miss in misses {
                 let pinned_layer = miss.key / plan.n_expert;
                 let source_layer = first_layer + pinned_layer as usize;
@@ -1070,6 +1126,12 @@ impl GpuMoe {
                         "MoE pinned expert preload failed (layer {source_layer} expert {expert}): {err}"
                     ));
                 }
+                #[cfg(test)]
+                if let Some(msg) = take_test_preload_failure() {
+                    return Err(format!(
+                        "MoE pinned expert preload failed (layer {source_layer} expert {expert}): {msg}"
+                    ));
+                }
                 let shard = shards.get(miss.shard as usize).ok_or_else(|| {
                     format!(
                         "MoE pinned expert preload failed (layer {source_layer} expert {expert}): shard {} missing",
@@ -1079,6 +1141,9 @@ impl GpuMoe {
                 queue.write_buffer(shard, u64::from(miss.local) * slot_bytes, &pack_scratch);
                 cache.note_upload(slot_bytes);
             }
+            preload_ns = elapsed_ns(Some(t_preload)).unwrap_or(0);
+            preload_slots = slot_count;
+            preload_bytes = slot_count.saturating_mul(slot_bytes);
         }
         let pinned_ready = plan.is_partial_pinned();
         let ring_enabled = !upload_ring_disabled();
@@ -1103,6 +1168,8 @@ impl GpuMoe {
         } else {
             None
         };
+        let perf = MoePerfAccum::default();
+        perf.note_preload(preload_ns, preload_slots, preload_bytes);
         Ok(Self {
             bgl,
             _layout: layout,
@@ -1145,7 +1212,7 @@ impl GpuMoe {
             fast_ready: AtomicBool::new(false),
             pinned_ready: AtomicBool::new(pinned_ready),
             fast_hits: AtomicU64::new(0),
-            perf: MoePerfAccum::default(),
+            perf,
         })
     }
 
@@ -1179,8 +1246,9 @@ impl GpuMoe {
     /// `cfg`: Auto mode, routing dimensions within the WGSL kernel limits
     /// (<=512 experts, <=64 effective top-k, at least one expert selected),
     /// and either a complete layer-aligned plan (one block per GPU layer) or a
-    /// layer-pinned partial plan (one block per pinned prefix layer). Shared
-    /// by `fast_enabled`, `fast_prefix_layers` and
+    /// layer-pinned partial plan (one block per pinned prefix layer, including
+    /// a complete keyspace that failed layer alignment but is partial-pinnable).
+    /// Shared by `fast_enabled`, `fast_prefix_layers` and
     /// `mark_fast_ready_if_complete` so readiness is never published for an
     /// ineligible model.
     fn fast_plan_eligible(&self, cfg: &ModelConfig) -> bool {
@@ -1524,13 +1592,12 @@ impl MoeRunnerState {
 
         // Static fast-path uniform blocks (route block 0 is rewritten per call).
         // Per layer: [gate_up solo, down shared, gate_up batch, combine solo,
-        // combine batch]. Only written when the layer-aligned complete-cache
-        // plan is eligible; ineligible plans never enter the fast path.
+        // combine batch]. Filled only for pinned layers (all GPU layers for a
+        // complete layer-aligned plan, the pinned prefix 0..P for a partial
+        // plan); legacy/ineligible plans leave the blocks zero and never enter
+        // the fast path.
         let stride = moe.param_stride;
         let mut fast_bytes = vec![0u8; fast_params_bytes as usize];
-        // Fill static fast blocks for pinned layers (complete layer-aligned
-        // plans fill every GPU layer; partial pinned plans fill 0..P and leave
-        // the remaining blocks zero, unused by the fast prefix).
         if moe.plan.pinned_layers > 0
             && moe.plan.layer_blocks.len() == moe.plan.pinned_layers as usize
             && moe.plan.pinned_layers as usize <= moe.gpu_layers
@@ -9057,7 +9124,18 @@ mod tests_ring {
                     !moe.plan.layer_aligned,
                     "partial cache must not be layer-aligned"
                 );
+                assert_eq!(moe.plan.pinned_layers, 0, "P=0 (wanted <= E)");
+                assert_eq!(moe.plan.pinned_slots, 0);
+                assert!(moe.plan.layer_blocks.is_empty());
+                assert!(!moe.pinned_ready());
+                assert_eq!(moe.fast_prefix_layers(&cfg), 0);
+                assert_eq!(moe.legacy_wave_cap(), moe.plan.total_slots as usize);
+                assert_eq!(moe.legacy_wave_cap(), 1);
                 assert!(!moe.fast_ready());
+                assert!(!moe.fast_enabled(&cfg));
+                let st0 = partial.moe_cache_stats().unwrap();
+                assert_eq!(st0.pinned_layers, Some(0), "{st0:?}");
+                assert_eq!(st0.pinned_slots, Some(0), "{st0:?}");
             }
             let prompt = prompt_tokens(6);
             let decode = decode_tokens(3);
@@ -9070,9 +9148,85 @@ mod tests_ring {
             assert_eq!(perf.fast_layers, 0, "{perf:?}");
             assert_eq!(perf.fast_calls, 0, "{perf:?}");
             assert_eq!(perf.fast_submits, 0, "{perf:?}");
+            assert_eq!(perf.preload_slots, 0, "{perf:?}");
+            assert_eq!(perf.preload_bytes, 0, "{perf:?}");
+            assert_eq!(perf.preload_ns, 0, "{perf:?}");
             assert!(perf.router_syncs > 0 && perf.ffn_submits > 0, "{perf:?}");
             let st = partial.moe_cache_stats().unwrap();
+            assert_eq!(st.pinned_layers, Some(0), "{st:?}");
+            assert_eq!(st.pinned_slots, Some(0), "{st:?}");
             assert!(st.evictions > 0 && st.uploads == st.misses, "{st:?}");
+
+            // cap_per_shard < n_expert: complete keyspace still stays legacy
+            // (P=0 fallback) even with Auto + allow_partial_pin.
+            let keys = cfg.n_layer * cfg.n_expert;
+            let narrow = {
+                let _cap = TestMoeShardCapOverride::set(3);
+                build_shared(
+                    &gguf,
+                    &cfg,
+                    fmt,
+                    storage,
+                    KvCacheType::F16,
+                    1,
+                    cfg.n_layer,
+                    keys as u64 * slot,
+                    MoeFastPath::Auto,
+                )
+            };
+            {
+                let moe = narrow.moe.as_ref().unwrap();
+                assert!(!moe.plan.layer_aligned);
+                assert_eq!(moe.plan.pinned_layers, 0, "cap < E => P=0");
+                assert_eq!(moe.plan.pinned_slots, 0);
+                assert!(moe.plan.layer_blocks.is_empty());
+                assert!(!moe.pinned_ready());
+                assert_eq!(moe.fast_prefix_layers(&cfg), 0);
+                assert_eq!(moe.plan.total_slots as usize, keys);
+                assert_eq!(moe.legacy_wave_cap(), keys);
+                assert_eq!(moe.legacy_wave_cap(), moe.wave_cap.min(keys).max(1));
+                let st0 = narrow.moe_cache_stats().unwrap();
+                assert_eq!(st0.pinned_layers, Some(0), "{st0:?}");
+                assert_eq!(st0.pinned_slots, Some(0), "{st0:?}");
+            }
+            let (npre, ndec) = run_shared_solo(&narrow, &prompt, &decode);
+            assert!(npre.iter().all(|v| v.is_finite()));
+            for d in &ndec {
+                assert!(d.iter().all(|v| v.is_finite()));
+            }
+            let nperf = narrow.moe_perf_stats().unwrap();
+            assert_eq!(nperf.fast_calls, 0, "{nperf:?}");
+            assert_eq!(nperf.fast_layers, 0, "{nperf:?}");
+            assert_eq!(nperf.fast_submits, 0, "{nperf:?}");
+            assert!(nperf.router_syncs > 0 && nperf.ffn_submits > 0, "{nperf:?}");
+
+            // gpu_layers == 1: P formula is always 0 for a partial cache
+            // (wanted=5 of 8 keys with E=8, so wanted <= E as well).
+            let one_layer = build_shared(
+                &gguf,
+                &cfg,
+                fmt,
+                storage,
+                KvCacheType::F16,
+                1,
+                1,
+                5 * slot,
+                MoeFastPath::Auto,
+            );
+            {
+                let moe = one_layer.moe.as_ref().unwrap();
+                assert!(!moe.plan.layer_aligned);
+                assert_eq!(moe.plan.pinned_layers, 0, "gpu_layers=1 => P=0");
+                assert_eq!(moe.plan.pinned_slots, 0);
+                assert!(moe.plan.layer_blocks.is_empty());
+                assert!(!moe.pinned_ready());
+                assert_eq!(moe.fast_prefix_layers(&cfg), 0);
+                assert_eq!(moe.plan.total_slots, 5);
+                assert_eq!(moe.legacy_wave_cap(), 5);
+                let st0 = one_layer.moe_cache_stats().unwrap();
+                assert_eq!(st0.pinned_layers, Some(0), "{st0:?}");
+                assert_eq!(st0.pinned_slots, Some(0), "{st0:?}");
+            }
         }
         fn run_route_kernel(
             shared: &GpuShared,
@@ -9853,7 +10007,8 @@ mod tests_ring {
         use crate::config::{KvCacheType, MoeFastPath};
         use crate::forward::Runner;
         use crate::moe_cache::{
-            ExpertSlotLayout, ExpertStorageMode, MoeLayerBlock, RawExpertKind, RawQuantType,
+            ExpertSlotLayout, ExpertStorageMode, MoeLayerBlock, MoeSlot, RawExpertKind,
+            RawQuantType,
         };
         use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
         use loki_gguf::GgmlType;
@@ -9927,9 +10082,15 @@ mod tests_ring {
             for layer in 0..plan.pinned_layers {
                 for expert in 0..cfg.n_expert as u32 {
                     let key = layer * cfg.n_expert as u32 + expert;
+                    let expected = plan.pinned_global_slot(layer, expert);
                     assert!(
                         state.experts.is_resident(key),
                         "pinned key {key} (layer {layer} expert {expert}) evicted"
+                    );
+                    assert_eq!(
+                        state.experts.slot_of_key(key),
+                        Some(expected),
+                        "pinned key {key} moved from its dedicated block slot"
                     );
                 }
             }
@@ -10041,6 +10202,24 @@ mod tests_ring {
             assert_eq!(st.evictions, 0, "{tag}");
             assert!(st.poisoned.is_none(), "{tag}: {st:?}");
             assert_pinned_keys_resident(&auto, cfg);
+            let start_perf = auto.moe_perf_stats().unwrap();
+            assert_eq!(
+                start_perf.preload_slots,
+                p * n_expert,
+                "{tag}: preload slots: {start_perf:?}"
+            );
+            assert_eq!(
+                start_perf.preload_bytes,
+                p * n_expert * slot,
+                "{tag}: preload bytes: {start_perf:?}"
+            );
+            assert!(
+                start_perf.preload_ns > 0,
+                "{tag}: preload time missing: {start_perf:?}"
+            );
+            assert_eq!(start_perf.fast_calls, 0, "{tag}: {start_perf:?}");
+            assert_eq!(start_perf.fast_layers, 0, "{tag}: {start_perf:?}");
+            assert_eq!(start_perf.fast_submits, 0, "{tag}: {start_perf:?}");
 
             let mut off_runner = legacy.create_runner(0).unwrap();
             let pre_off = off_runner
@@ -10060,6 +10239,9 @@ mod tests_ring {
             assert_eq!(off_perf.fast_calls, 0, "{tag}");
             assert_eq!(off_perf.fast_layers, 0, "{tag}");
             assert_eq!(off_perf.fast_submits, 0, "{tag}");
+            assert_eq!(off_perf.preload_slots, 0, "{tag}: {off_perf:?}");
+            assert_eq!(off_perf.preload_bytes, 0, "{tag}: {off_perf:?}");
+            assert_eq!(off_perf.preload_ns, 0, "{tag}: {off_perf:?}");
 
             let mut runner = auto.create_runner(0).unwrap();
             let pre_before = auto.moe_perf_stats().unwrap();
@@ -10162,6 +10344,15 @@ mod tests_ring {
             assert_eq!(st.uploaded_bytes, st.misses * slot, "{tag}");
             assert!(st.hits > 0, "{tag}");
             assert_pinned_keys_resident(&auto, cfg);
+            let end_perf = auto.moe_perf_stats().unwrap();
+            assert_eq!(end_perf.preload_slots, start_perf.preload_slots);
+            assert_eq!(end_perf.preload_bytes, start_perf.preload_bytes);
+            assert_eq!(end_perf.preload_ns, start_perf.preload_ns);
+            let moe = auto.moe.as_ref().unwrap();
+            assert!(moe.pinned_ready(), "{tag}");
+            assert!(!moe.fast_ready(), "{tag}");
+            assert_eq!(moe.fast_prefix_layers(cfg), p as usize, "{tag}");
+            assert!(!moe.fast_enabled(cfg), "{tag}");
             let off_st = legacy.moe_cache_stats().unwrap();
             assert!(off_st.poisoned.is_none(), "{tag}");
             assert!(off_st.evictions > 0, "{tag}");
@@ -10272,6 +10463,10 @@ mod tests_ring {
                 assert_eq!(st.uploads, n_expert);
                 assert_eq!(st.uploaded_bytes, n_expert * slot);
                 assert_eq!(st.waves, 0);
+                let start_perf = auto.moe_perf_stats().unwrap();
+                assert_eq!(start_perf.preload_slots, n_expert, "{kv:?}");
+                assert_eq!(start_perf.preload_bytes, n_expert * slot, "{kv:?}");
+                assert!(start_perf.preload_ns > 0, "{kv:?}: {start_perf:?}");
 
                 let mut ref_runner = legacy.create_runner(0).unwrap();
                 let mut runner = auto.create_runner(0).unwrap();
@@ -10307,9 +10502,13 @@ mod tests_ring {
                     before_pre.ffn_submits + 2,
                     "{kv:?} prefill chunks"
                 );
+                // D=1 wave cap: 40 tokens = two chunks (32+8); each token
+                // selects topk=2 distinct experts, so each chunk's legacy
+                // layer needs between 2 and n_expert=8 single-group waves.
+                let pre_wave_delta = after_pre.wave_submits - before_pre.wave_submits;
                 assert!(
-                    after_pre.wave_submits >= before_pre.wave_submits + 2,
-                    "{kv:?} prefill chunks"
+                    (4..=2 * cfg.n_expert as u64).contains(&pre_wave_delta),
+                    "{kv:?} prefill wave_submits {pre_wave_delta}: {after_pre:?}"
                 );
                 let pd = max_abs_diff(&pre, &pre_ref);
                 assert!(pd <= 2e-3, "{kv:?} chunked prefill diff {pd:e}");
@@ -10350,9 +10549,11 @@ mod tests_ring {
                         before.ffn_submits + 1,
                         "{kv:?} decode {i}: {after:?}"
                     );
+                    // Solo token topk=2 selects 2 distinct experts; D=1 caps
+                    // each legacy wave to one group, so exactly 2 waves.
                     let wave_delta = after.wave_submits - before.wave_submits;
-                    assert!(
-                        (1..=2).contains(&wave_delta),
+                    assert_eq!(
+                        wave_delta, 2,
                         "{kv:?} decode {i} wave_submits {wave_delta}: {after:?}"
                     );
                     let dd = max_abs_diff(&out, &ref_out);
@@ -10393,6 +10594,11 @@ mod tests_ring {
                         before_prefix.ffn_submits + 1,
                         "{kv:?} verify prefix {b}"
                     );
+                    let prefix_waves = after_prefix.wave_submits - before_prefix.wave_submits;
+                    assert!(
+                        (2..=cfg.n_expert as u64).contains(&prefix_waves),
+                        "{kv:?} verify prefix {b} wave_submits {prefix_waves}: {after_prefix:?}"
+                    );
                     let vpd = max_abs_diff(&ver_pre, &ref_pre);
                     assert!(vpd <= 2e-3, "{kv:?} verify prefix {b} diff {vpd:e}");
                     assert_eq!(greedy_argmax(&ver_pre), greedy_argmax(&ref_pre));
@@ -10425,10 +10631,15 @@ mod tests_ring {
                         before_verify.ffn_submits + 1,
                         "{kv:?} verify rows {b}"
                     );
+                    let verify_waves = after_verify.wave_submits - before_verify.wave_submits;
                     assert!(
-                        after_verify.wave_submits > before_verify.wave_submits,
-                        "{kv:?} verify rows {b}"
+                        (2..=cfg.n_expert as u64).contains(&verify_waves),
+                        "{kv:?} verify rows {b} wave_submits {verify_waves}: {after_verify:?}"
                     );
+                    if b == 1 {
+                        // One row topk=2 => two distinct groups => 2 waves at D=1.
+                        assert_eq!(verify_waves, 2, "{kv:?} verify rows 1");
+                    }
                     assert_eq!(rows.len(), b * cfg.n_vocab);
                     let rd = max_abs_diff(&rows, &ref_rows);
                     assert!(rd <= 2e-3, "{kv:?} verify rows {b} diff {rd:e}");
@@ -10450,6 +10661,16 @@ mod tests_ring {
                 assert!(st.evictions > 0, "{kv:?}: {st:?}");
                 assert_eq!(st.uploads, st.misses, "{kv:?}");
                 assert_eq!(st.uploaded_bytes, st.misses * slot, "{kv:?}");
+                let moe = auto.moe.as_ref().unwrap();
+                assert!(moe.pinned_ready(), "{kv:?}");
+                assert!(!moe.fast_ready(), "{kv:?}");
+                assert_eq!(moe.fast_prefix_layers(&cfg), 1, "{kv:?}");
+                assert!(!moe.fast_enabled(&cfg), "{kv:?}");
+                assert_eq!(moe.legacy_wave_cap(), 1, "{kv:?}");
+                let end_perf = auto.moe_perf_stats().unwrap();
+                assert_eq!(end_perf.preload_slots, start_perf.preload_slots);
+                assert_eq!(end_perf.preload_bytes, start_perf.preload_bytes);
+                assert_eq!(end_perf.preload_ns, start_perf.preload_ns);
                 assert_pinned_keys_resident(&auto, &cfg);
             }
         }
@@ -10512,6 +10733,10 @@ mod tests_ring {
                 assert_eq!(st.misses, n_expert);
                 assert_eq!(st.uploads, n_expert);
                 assert_eq!(st.waves, 0);
+                let start_perf = auto.moe_perf_stats().unwrap();
+                assert_eq!(start_perf.preload_slots, n_expert, "{start_perf:?}");
+                assert_eq!(start_perf.preload_bytes, n_expert * slot, "{start_perf:?}");
+                assert!(start_perf.preload_ns > 0, "{start_perf:?}");
                 let off_plan = &legacy.moe.as_ref().unwrap().plan;
                 assert_eq!(off_plan.pinned_layers, 0);
                 assert_eq!(off_plan.pinned_slots, 0);
@@ -10598,6 +10823,8 @@ mod tests_ring {
             assert!(st.evictions > 0, "{st:?}");
             assert_eq!(st.uploads, st.misses);
             assert_pinned_keys_resident(&auto, &cfg);
+            assert!(auto.moe.as_ref().unwrap().pinned_ready());
+            assert!(!auto.moe.as_ref().unwrap().fast_ready());
 
             // Forced multi-shard partial plan vs single-shard partial plan
             // with the same P=2, D=2: all logits bit-exact across layouts.
@@ -10704,6 +10931,13 @@ mod tests_ring {
                 assert!(st.poisoned.is_none(), "{st:?}");
                 assert!(st.evictions > 0, "{st:?}");
                 assert_eq!(st.uploads, st.misses);
+                assert_eq!(perf.preload_slots, 16, "{perf:?}");
+                assert_eq!(perf.preload_bytes, 16 * slot3, "{perf:?}");
+                assert!(perf.preload_ns > 0, "{perf:?}");
+                let moe = shared.moe.as_ref().unwrap();
+                assert!(moe.pinned_ready());
+                assert!(!moe.fast_ready(), "partial plan must never set fast_ready");
+                assert_eq!(moe.fast_prefix_layers(&cfg3), 2);
                 assert_pinned_keys_resident(shared, &cfg3);
             }
         }
@@ -10914,6 +11148,464 @@ mod tests_ring {
             assert!(st.evictions > 0, "{st:?}");
             assert_eq!(st.uploads, st.misses);
             assert_pinned_keys_resident(&shared, &cfg);
+        }
+
+        #[test]
+        fn moe_gpu_pinned_partial_slot_not_key_matches_legacy_and_counts() {
+            if skip("moe_gpu_pinned_partial_slot_not_key_matches_legacy_and_counts") {
+                return;
+            }
+            let _serial = GPU_MOE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (gguf, cfg) = small_layers_spec("pinned-slot-not-key", 3);
+            let fmt = GpuWeightFormat::F16;
+            let storage = ExpertStorageMode::Packed(fmt);
+            let slot = ExpertSlotLayout::new(&cfg, fmt).unwrap().slot_bytes;
+            let n_expert = cfg.n_expert as u64;
+            let budget = (2 * n_expert + 2) * slot; // P=2, D=2
+            let kv = KvCacheType::F16;
+            // cap = 10 slots/shard: shard_slots [10,8], layer 1 key 8 -> global
+            // 10 (!= key 8), global slots 8/9 are the dynamic slots in shard 0.
+            let (auto, legacy) = {
+                let _cap = TestMoeShardCapOverride::set(10);
+                (
+                    build_shared(
+                        &gguf,
+                        &cfg,
+                        fmt,
+                        storage,
+                        kv,
+                        1,
+                        3,
+                        budget,
+                        MoeFastPath::Auto,
+                    ),
+                    build_shared(
+                        &gguf,
+                        &cfg,
+                        fmt,
+                        storage,
+                        kv,
+                        1,
+                        3,
+                        budget,
+                        MoeFastPath::Off,
+                    ),
+                )
+            };
+            {
+                let moe = auto.moe.as_ref().unwrap();
+                let plan = &moe.plan;
+                assert!(plan.is_partial_pinned());
+                assert!(!plan.layer_aligned);
+                assert_eq!(plan.pinned_layers, 2);
+                assert_eq!(plan.pinned_slots, 16);
+                assert_eq!(plan.dynamic_slots(), 2);
+                assert_eq!(plan.total_slots, 18);
+                assert_eq!(plan.shards, 2);
+                assert_eq!(plan.shard_slots, vec![10, 8]);
+                assert_eq!(
+                    plan.layer_blocks,
+                    vec![
+                        MoeLayerBlock {
+                            shard: 0,
+                            local_base: 0
+                        },
+                        MoeLayerBlock {
+                            shard: 1,
+                            local_base: 0
+                        },
+                    ]
+                );
+                assert_eq!(plan.pinned_slot(1, 0), MoeSlot { shard: 1, local: 0 });
+                assert_eq!(plan.pinned_global_slot(1, 0), 10);
+                assert_ne!(plan.pinned_global_slot(1, 0), 8);
+                assert_eq!(plan.slot_location(10), plan.pinned_slot(1, 0));
+                assert_eq!(plan.slot_location(8), MoeSlot { shard: 0, local: 8 });
+                assert_eq!(plan.slot_location(9), MoeSlot { shard: 0, local: 9 });
+                for l in 0..2u32 {
+                    for e in 0..8u32 {
+                        if l == 1 {
+                            let global = plan.pinned_global_slot(l, e);
+                            assert_eq!(global, 10 + e);
+                            assert_ne!(global, l * 8 + e);
+                        }
+                        assert_eq!(
+                            plan.slot_location(plan.pinned_global_slot(l, e)),
+                            plan.pinned_slot(l, e)
+                        );
+                    }
+                }
+                assert!(moe.pinned_ready());
+                assert!(!moe.fast_ready());
+                assert_eq!(moe.fast_prefix_layers(&cfg), 2);
+                assert_eq!(moe.legacy_wave_cap(), 2);
+                let st = auto.moe_cache_stats().unwrap();
+                assert_eq!(st.pinned_layers, Some(2), "{st:?}");
+                assert_eq!(st.pinned_slots, Some(16), "{st:?}");
+                assert_eq!(st.slots, 18, "{st:?}");
+                assert_eq!(st.resident, 16, "{st:?}");
+                assert_eq!(st.misses, 16, "{st:?}");
+                assert_eq!(st.uploads, 16, "{st:?}");
+                assert_eq!(st.uploaded_bytes, 16 * slot, "{st:?}");
+                assert_eq!(st.waves, 0, "{st:?}");
+                let perf0 = auto.moe_perf_stats().unwrap();
+                assert_eq!(perf0.preload_slots, 16, "{perf0:?}");
+                assert_eq!(perf0.preload_bytes, 16 * slot, "{perf0:?}");
+                assert!(perf0.preload_ns > 0, "{perf0:?}");
+                assert_pinned_keys_resident(&auto, &cfg);
+            }
+            {
+                let off_moe = legacy.moe.as_ref().unwrap();
+                assert_off_equal_split(&off_moe.plan, 18);
+                assert_eq!(off_moe.plan.shard_slots, vec![9, 9]);
+                assert!(!off_moe.pinned_ready());
+                let st = legacy.moe_cache_stats().unwrap();
+                assert_eq!(st.pinned_layers, Some(0));
+                assert_eq!(st.pinned_slots, Some(0));
+                assert_eq!(st.resident, 0);
+                assert_eq!(st.waves, 0);
+                let perf0 = legacy.moe_perf_stats().unwrap();
+                assert_eq!(perf0.preload_slots, 0);
+                assert_eq!(perf0.preload_bytes, 0);
+                assert_eq!(perf0.preload_ns, 0);
+            }
+            let prompt = prompt_tokens(40);
+            let decode = decode_tokens(4);
+            let mut off_runner = legacy.create_runner(0).unwrap();
+            let pre_off = off_runner
+                .prefill_tokens(&prompt, 0, true)
+                .unwrap()
+                .unwrap();
+            let mut dec_off = Vec::with_capacity(decode.len());
+            for (i, &tok) in decode.iter().enumerate() {
+                dec_off.push(
+                    off_runner
+                        .forward_token(tok, prompt.len() + i)
+                        .unwrap()
+                        .to_vec(),
+                );
+            }
+            let off_perf = legacy.moe_perf_stats().unwrap();
+            assert_eq!(off_perf.fast_calls, 0);
+            assert_eq!(off_perf.fast_layers, 0);
+            assert_eq!(off_perf.fast_submits, 0);
+
+            let mut runner = auto.create_runner(0).unwrap();
+            let pre_before = auto.moe_perf_stats().unwrap();
+            let pre_auto = runner.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
+            let pre_after = auto.moe_perf_stats().unwrap();
+            assert_eq!(pre_after.fast_calls, pre_before.fast_calls + 2);
+            assert_eq!(pre_after.fast_layers, pre_before.fast_layers + 4);
+            assert_eq!(pre_after.fast_submits, pre_before.fast_submits + 2);
+            assert_eq!(pre_after.router_syncs, pre_before.router_syncs + 2);
+            assert_eq!(pre_after.ffn_submits, pre_before.ffn_submits + 2);
+            assert!(pre_after.wave_submits >= pre_before.wave_submits + 2);
+            let pd = max_abs_diff(&pre_auto, &pre_off);
+            assert!(pd <= 2e-3, "slot-not-key prefill diff {pd:e}");
+            assert_eq!(greedy_argmax(&pre_auto), greedy_argmax(&pre_off));
+            let mut max_dec_diff = 0f32;
+            for (i, &tok) in decode.iter().enumerate() {
+                let before = auto.moe_perf_stats().unwrap();
+                let out = runner
+                    .forward_token(tok, prompt.len() + i)
+                    .unwrap()
+                    .to_vec();
+                let after = auto.moe_perf_stats().unwrap();
+                assert_eq!(after.fast_calls, before.fast_calls + 1, "decode {i}");
+                assert_eq!(after.fast_layers, before.fast_layers + 2, "decode {i}");
+                assert_eq!(after.fast_submits, before.fast_submits + 1, "decode {i}");
+                assert_eq!(after.router_syncs, before.router_syncs + 1, "decode {i}");
+                assert_eq!(after.ffn_submits, before.ffn_submits + 1, "decode {i}");
+                // D=2, solo topk=2 => one wave for the single legacy layer.
+                assert_eq!(after.wave_submits, before.wave_submits + 1, "decode {i}");
+                assert_eq!(after.fast_layers, 2 * after.fast_calls, "decode {i}");
+                let d = max_abs_diff(&out, &dec_off[i]);
+                max_dec_diff = max_dec_diff.max(d);
+                assert!(d <= 2e-3, "slot-not-key decode {i} diff {d:e}");
+                assert_eq!(
+                    greedy_argmax(&out),
+                    greedy_argmax(&dec_off[i]),
+                    "decode {i}"
+                );
+                assert_pinned_keys_resident(&auto, &cfg);
+            }
+            eprintln!(
+                "slot-not-key partial P=2 D=2 prefill diff {pd:e} decode max diff {max_dec_diff:e}"
+            );
+            let st = auto.moe_cache_stats().unwrap();
+            assert!(st.poisoned.is_none(), "{st:?}");
+            assert!(st.evictions > 0, "{st:?}");
+            assert_eq!(st.uploads, st.misses);
+            assert_eq!(st.uploaded_bytes, st.misses * slot);
+            assert_pinned_keys_resident(&auto, &cfg);
+            let moe = auto.moe.as_ref().unwrap();
+            assert!(moe.pinned_ready());
+            assert!(!moe.fast_ready());
+            assert_eq!(moe.fast_prefix_layers(&cfg), 2);
+        }
+
+        #[test]
+        fn moe_gpu_pinned_partial_preload_failure_names_layer_expert_and_aborts() {
+            if skip("moe_gpu_pinned_partial_preload_failure_names_layer_expert_and_aborts") {
+                return;
+            }
+            let _serial = GPU_MOE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (gguf, cfg) = small_layers_spec("pinned-preload-fail", 3);
+            let fmt = GpuWeightFormat::F16;
+            let storage = ExpertStorageMode::Packed(fmt);
+            let slot = ExpertSlotLayout::new(&cfg, fmt).unwrap().slot_bytes;
+            let n_expert = cfg.n_expert as u64;
+            let budget = (n_expert + 1) * slot; // P=1, D=1
+            let gpu_layers = 2usize; // hybrid: first_layer = 1, source layer 1
+            let make = || {
+                GpuShared::new(
+                    &gguf,
+                    cfg.clone(),
+                    64,
+                    fmt,
+                    gpu_layers,
+                    KvCacheType::F16,
+                    1,
+                    None,
+                    0x6162_6364_6566_6768,
+                    budget,
+                    Some(storage),
+                    MoeFastPath::Auto,
+                )
+            };
+            let marker = "injected preload failure";
+            let err = {
+                let _fail = TestMoePreloadFailure::after_slots(1, marker);
+                make()
+                    .err()
+                    .expect("preload failure must abort GpuShared::new")
+            };
+            assert!(
+                err.contains("MoE pinned expert preload failed"),
+                "missing preload error prefix: {err}"
+            );
+            assert!(
+                err.contains("layer 1 expert 1"),
+                "error must name source layer/expert (hybrid first_layer=1): {err}"
+            );
+            assert!(err.contains(marker), "missing injected marker: {err}");
+            // No partial context was published: loading again without the hook
+            // succeeds and eagerly preloads the pinned prefix.
+            let shared = Arc::new(make().expect("load after clearing preload-failure hook"));
+            {
+                let moe = shared.moe.as_ref().unwrap();
+                assert!(moe.plan.is_partial_pinned());
+                assert_eq!(moe.plan.pinned_layers, 1);
+                assert_eq!(moe.first_layer, 1);
+                assert!(moe.pinned_ready());
+                assert_eq!(moe.fast_prefix_layers(&cfg), 1);
+                let st = shared.moe_cache_stats().unwrap();
+                assert_eq!(st.pinned_layers, Some(1));
+                assert_eq!(st.pinned_slots, Some(n_expert as u32));
+                assert_eq!(st.resident, n_expert as u32);
+                assert_eq!(st.uploads, n_expert);
+                assert_eq!(st.waves, 0);
+                let perf = shared.moe_perf_stats().unwrap();
+                assert_eq!(perf.preload_slots, n_expert);
+                assert_eq!(perf.preload_bytes, n_expert * slot);
+                assert!(perf.preload_ns > 0, "{perf:?}");
+                assert_pinned_keys_resident(&shared, &cfg);
+            }
+            // A failure on the first slot (skip=0) names layer 1 expert 0.
+            let err_first = {
+                let _fail = TestMoePreloadFailure::after_slots(0, "first-slot failure");
+                make().err().expect("first-slot preload failure")
+            };
+            assert!(
+                err_first.contains("layer 1 expert 0"),
+                "first-slot error names layer/expert: {err_first}"
+            );
+            assert!(
+                err_first.contains("first-slot failure"),
+                "first-slot marker missing: {err_first}"
+            );
+            // Hook is reset after the guard drops.
+            let shared_again = make().expect("load after second preload-failure hook");
+            assert!(shared_again.moe.as_ref().unwrap().pinned_ready());
+        }
+
+        #[test]
+        fn moe_gpu_pinned_partial_midcall_failure_poisons_and_preserves_pinned() {
+            if skip("moe_gpu_pinned_partial_midcall_failure_poisons_and_preserves_pinned") {
+                return;
+            }
+            let _serial = GPU_MOE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let fmt = GpuWeightFormat::F16;
+            let kv = KvCacheType::F16;
+            let (packed_gguf, packed_cfg) = small_layers_spec("pinned-midfail-packed", 2);
+            let packed_slot = ExpertSlotLayout::new(&packed_cfg, fmt).unwrap().slot_bytes;
+            let packed_budget = (packed_cfg.n_expert as u64 + 1) * packed_slot;
+            let (raw_gguf, raw_cfg) =
+                raw_partial_spec("pinned-midfail-raw", GgmlType::Q8_0, GgmlType::Q8_0);
+            let raw_storage = ExpertStorageMode::Raw(RawExpertKind {
+                gate_ty: RawQuantType::Q8_0,
+                down_ty: RawQuantType::Q8_0,
+            });
+            let raw_slot = ExpertSlotLayout::from_storage(&raw_cfg, raw_storage)
+                .unwrap()
+                .slot_bytes;
+            let raw_budget = (raw_cfg.n_expert as u64 + 1) * raw_slot;
+
+            struct HookCase<'a> {
+                name: &'a str,
+                raw: bool,
+            }
+            for case in [
+                HookCase {
+                    name: "fail_after_acquire",
+                    raw: false,
+                },
+                HookCase {
+                    name: "fail_before_compute_submit",
+                    raw: false,
+                },
+                HookCase {
+                    name: "copy_failure_after",
+                    raw: true,
+                },
+            ] {
+                let marker = format!("injected midcall {} poison", case.name);
+                let (gguf, cfg, storage, budget) = if case.raw {
+                    (&raw_gguf, &raw_cfg, raw_storage, raw_budget)
+                } else {
+                    (
+                        &packed_gguf,
+                        &packed_cfg,
+                        ExpertStorageMode::Packed(fmt),
+                        packed_budget,
+                    )
+                };
+                let shared = build_shared(
+                    gguf,
+                    cfg,
+                    fmt,
+                    storage,
+                    kv,
+                    1,
+                    cfg.n_layer,
+                    budget,
+                    MoeFastPath::Auto,
+                );
+                {
+                    let moe = shared.moe.as_ref().unwrap();
+                    assert!(moe.plan.is_partial_pinned(), "{}", case.name);
+                    assert_eq!(moe.plan.pinned_layers, 1, "{}", case.name);
+                    assert_eq!(moe.plan.dynamic_slots(), 1, "{}", case.name);
+                    assert!(moe.pinned_ready(), "{}", case.name);
+                    assert_pinned_keys_resident(&shared, cfg);
+                }
+                match case.name {
+                    "fail_after_acquire" => {
+                        assert!(shared.set_test_moe_fail_after_acquire(Some(marker.clone())));
+                    }
+                    "fail_before_compute_submit" => {
+                        assert!(
+                            shared.set_test_moe_fail_before_compute_submit(Some(marker.clone()))
+                        );
+                    }
+                    "copy_failure_after" => {
+                        assert!(shared.set_test_moe_copy_failure_after(0, marker.clone()));
+                    }
+                    _ => unreachable!(),
+                }
+                let mut runner = shared.create_runner(0).unwrap();
+                let perf_before = shared.moe_perf_stats().unwrap();
+                let err = runner.forward_token(3, 0).unwrap_err().to_string();
+                assert!(
+                    err.contains(&marker),
+                    "{}: error missing marker: {err}",
+                    case.name
+                );
+                assert_eq!(
+                    runner.position(),
+                    0,
+                    "{}: failed mixed call advanced position",
+                    case.name
+                );
+                // The pinned prefix encoder was submitted before the legacy
+                // suffix failed: fast counters advanced once, legacy router
+                // sync ran once, but no legacy FFN/wave submit completed.
+                let perf_after = shared.moe_perf_stats().unwrap();
+                assert_eq!(
+                    perf_after.fast_calls,
+                    perf_before.fast_calls + 1,
+                    "{}: {perf_after:?}",
+                    case.name
+                );
+                assert_eq!(
+                    perf_after.fast_layers,
+                    perf_before.fast_layers + 1,
+                    "{}: {perf_after:?}",
+                    case.name
+                );
+                assert_eq!(
+                    perf_after.fast_submits,
+                    perf_before.fast_submits + 1,
+                    "{}: {perf_after:?}",
+                    case.name
+                );
+                assert_eq!(
+                    perf_after.router_syncs,
+                    perf_before.router_syncs + 1,
+                    "{}: {perf_after:?}",
+                    case.name
+                );
+                assert_eq!(
+                    perf_after.ffn_submits, perf_before.ffn_submits,
+                    "{}: {perf_after:?}",
+                    case.name
+                );
+                assert_eq!(
+                    perf_after.wave_submits, perf_before.wave_submits,
+                    "{}: {perf_after:?}",
+                    case.name
+                );
+                let st = shared.moe_cache_stats().unwrap();
+                assert!(
+                    st.poisoned.as_deref().is_some_and(|m| m.contains(&marker)),
+                    "{}: poisoned missing marker: {st:?}",
+                    case.name
+                );
+                assert_eq!(st.pinned_layers, Some(1), "{}", case.name);
+                assert_eq!(st.pinned_slots, Some(cfg.n_expert as u32), "{}", case.name);
+                // Pinned experts remain resident at their dedicated block slots.
+                assert_pinned_keys_resident(&shared, cfg);
+                // Next calls fail closed before encoding/KV mutation/counters.
+                let perf_closed = shared.moe_perf_stats().unwrap();
+                for closed_err in [
+                    runner.forward_token(4, 0).unwrap_err().to_string(),
+                    runner
+                        .prefill_tokens(&[1, 2], 0, true)
+                        .unwrap_err()
+                        .to_string(),
+                    runner.verify_tokens(&[1, 2], 0).unwrap_err().to_string(),
+                ] {
+                    assert!(
+                        closed_err.contains("poisoned"),
+                        "{}: {closed_err}",
+                        case.name
+                    );
+                    assert_eq!(runner.position(), 0, "{}", case.name);
+                }
+                let perf_closed_after = shared.moe_perf_stats().unwrap();
+                assert_eq!(
+                    perf_closed_after, perf_closed,
+                    "{}: fail-closed calls changed counters",
+                    case.name
+                );
+                assert_pinned_keys_resident(&shared, cfg);
+            }
         }
     }
 }

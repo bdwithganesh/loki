@@ -6,8 +6,11 @@
 //! nanoseconds around router readback, route planning, expert pack/copy,
 //! upload submission and FFN encoder submit.
 //!
-//! `fast_*` fields count the Phase 2B-2 device-routed fast path and stay zero
-//! on the host-routed legacy path.
+//! `fast_*` fields count the Phase 2B-2 complete and Phase 2C-1 layer-pinned
+//! partial device-routed fast path; in mixed partial calls the legacy suffix
+//! still counts `router_syncs`/`ffn_submits`/`wave_submits` alongside `fast_*`.
+//! `preload_*` fields report the one-time eager Phase 2C-1 pinned-layer preload
+//! at context creation (always collected, not gated by `LOKI_MOE_PROFILE`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -72,6 +75,15 @@ pub struct MoePerfStats {
     /// Device-routed fast-path queue submissions (one per call/encoder,
     /// including the pinned-prefix encoder of a mixed call).
     pub fast_submits: u64,
+    /// Host nanoseconds spent in the one-time eager Phase 2C-1 pinned-layer
+    /// preload at context creation (0 when no partial pinned preload ran).
+    pub preload_ns: u64,
+    /// Expert slots eagerly preloaded at context creation (`pinned_layers *
+    /// n_expert` for a partial pinned plan; 0 otherwise).
+    pub preload_slots: u64,
+    /// Bytes written by eager pinned-layer preload (`preload_slots *
+    /// slot_bytes`; 0 otherwise).
+    pub preload_bytes: u64,
 }
 
 /// Whether an environment value enables profiling (`None`, empty, `0`,
@@ -127,6 +139,9 @@ pub(crate) struct MoePerfAccum {
     fast_layers: AtomicU64,
     fast_calls: AtomicU64,
     fast_submits: AtomicU64,
+    preload_ns: AtomicU64,
+    preload_slots: AtomicU64,
+    preload_bytes: AtomicU64,
 }
 
 impl MoePerfAccum {
@@ -188,6 +203,13 @@ impl MoePerfAccum {
         Self::add(&self.fast_submits, 1);
     }
 
+    /// One-time eager preload accounting (Phase 2C-1 pinned layer prefix).
+    pub(crate) fn note_preload(&self, ns: u64, slots: u64, bytes: u64) {
+        Self::add(&self.preload_ns, ns);
+        Self::add(&self.preload_slots, slots);
+        Self::add(&self.preload_bytes, bytes);
+    }
+
     pub(crate) fn add_ring_misses(&self, n: u64) {
         Self::add(&self.upload_ring_misses, n);
     }
@@ -228,6 +250,9 @@ impl MoePerfAccum {
             fast_layers: load(&self.fast_layers),
             fast_calls: load(&self.fast_calls),
             fast_submits: load(&self.fast_submits),
+            preload_ns: load(&self.preload_ns),
+            preload_slots: load(&self.preload_slots),
+            preload_bytes: load(&self.preload_bytes),
         }
     }
 }
@@ -272,6 +297,7 @@ mod tests {
         acc.note_fast_call(3);
         acc.note_fast_call(2);
         acc.note_fast_submit();
+        acc.note_preload(700, 16, 4096);
         let st = acc.snapshot();
         assert_eq!(st.router_syncs, 2);
         assert_eq!(st.ffn_submits, 1);
@@ -290,6 +316,9 @@ mod tests {
         assert_eq!(st.fast_layers, 5);
         assert_eq!(st.fast_calls, 2);
         assert_eq!(st.fast_submits, 1);
+        assert_eq!(st.preload_ns, 700);
+        assert_eq!(st.preload_slots, 16);
+        assert_eq!(st.preload_bytes, 4096);
 
         let json = serde_json::to_value(&st).unwrap();
         assert_eq!(json["router_syncs"], 2);
@@ -303,11 +332,21 @@ mod tests {
         assert_eq!(json["fast_layers"], 5);
         assert_eq!(json["fast_calls"], 2);
         assert_eq!(json["fast_submits"], 1);
+        assert_eq!(json["preload_ns"], 700);
+        assert_eq!(json["preload_slots"], 16);
+        assert_eq!(json["preload_bytes"], 4096);
         let back: MoePerfStats = serde_json::from_value(json).unwrap();
         assert_eq!(back, st);
-        // Legacy/partial JSON defaults missing fields.
+        // Legacy/partial JSON defaults missing fields (including preload_*).
         let partial: MoePerfStats = serde_json::from_str(r#"{"router_syncs":7}"#).unwrap();
         assert_eq!(partial.router_syncs, 7);
         assert_eq!(partial.wave_submits, 0);
+        assert_eq!(partial.preload_ns, 0);
+        assert_eq!(partial.preload_slots, 0);
+        assert_eq!(partial.preload_bytes, 0);
+        let legacy_value = serde_json::to_value(&partial).unwrap();
+        assert_eq!(legacy_value["preload_ns"], 0);
+        assert_eq!(legacy_value["preload_slots"], 0);
+        assert_eq!(legacy_value["preload_bytes"], 0);
     }
 }
