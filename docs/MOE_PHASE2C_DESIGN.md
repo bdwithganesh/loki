@@ -374,16 +374,17 @@ the JSON fields plus `/props.moe_perf` `preload_slots=8`, `preload_bytes=8*slot_
 fields too. `moe_perf::tests::perf_accum_counts_ns_and_serde_roundtrip` (extended) covers
 `note_preload` counts, JSON fields, and legacy JSON defaulting preload fields to 0.
 
-Verification totals (merged tree after Phase 2C-1 + batch-3):
+Verification totals (merged tree after Phase 2C-1 + batch-3 + batch-3 follow-ups):
 
 - `cargo fmt --all -- --check` clean; `cargo check --workspace --all-targets` and
   `cargo check -p loki-engine --features fixtures --all-targets` zero warnings.
-- `cargo test --workspace`: **584 unit/integration tests passed + 2 `loki-io` doctests = 586
-  passing test cases, 2 ignored helpers** (engine 355 passed + 1 ignored; GGUF 74 unit + 1
+- `cargo test --workspace`: **585 unit/integration tests passed + 2 `loki-io` doctests = 587
+  passing test cases, 2 ignored helpers** (engine 356 passed + 1 ignored; GGUF 74 unit + 1
   integration passed + 1 ignored microbenchmark; CLI 13; tokenizer 7; registry 4; server 56;
-  loki-io 74). RTX 4080: zero skips. `LOKI_GPU_ADAPTER=__no_such_adapter__`: all pass with **90
-  skip lines** (82 prior + 8 new GPU tests; batch-3 adds 3 CPU-only tests and no GPU test), including
-  all 8 new CPU-only 2C-1 tests and batch-3's 3 CPU-only tests.
+  loki-io 74). RTX 4080: zero skips. `LOKI_GPU_ADAPTER=__no_such_adapter__`: all pass with **91
+  skip lines** (82 prior + 8 new 2C-1 GPU tests + 1 batch-3 follow-up full-scale GPU test;
+  batch-3 itself adds 3 CPU-only tests), including all 8 new CPU-only 2C-1 tests and batch-3's
+  CPU-only tests.
 - `cargo build --release -p loki-cli` and `cargo build --release -p loki-engine --features
   fixtures --examples` succeed.
 - Dense/paged regression (release `loki.exe`, RTX 4080): Qwen2.5-0.5B-Instruct Q4_K_M GPU f16 ctx

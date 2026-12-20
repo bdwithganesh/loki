@@ -194,7 +194,12 @@ LRU cache, host-routed per-layer execution with a Phase 2B-2 device-routed resid
 layer-pinned partial prefix fast path (eagerly preloaded static layer blocks + legacy suffix; no MD batching for MoE),
 no hybrid CPU expert execution, no MTP/DFlash/DSpark, no real-arch adapters, no MoE KV paging. Phase 2B-1
 (perf counters, synthetic bench, faster raw kernels, upload ring), Phase 2B-2, and Phase 2C-1 are implemented
-(see `docs/MOE_PHASE2C_DESIGN.md`); remaining formats (legacy repacked layout variants
+(see `docs/MOE_PHASE2C_DESIGN.md`); batch-3 WGSL carries only low-risk tail/LUT simplifications
+(NVFP4 `var<private>` 16-entry `KVALUES_FP4` LUT, TQ1_0/PTQ1_0 tail pow3 hoist/constant `select`)
+re-verified bit-exact via solo/handcrafted/fast sweep, and a full-scale (`expert_value_scale = 1.0`)
+fixed-token solo parity check measures prefill 0.00343-0.00389 / decode max 0.00494-0.00570 with
+argmax 7/7 (RTX 4080, synthetic), while batch-3 kernel throughput remains unmeasured
+(correctness-first, no perf claim); remaining formats (legacy repacked layout variants
 Q4_0_4_4/4_8/8_8, IQ4_NL_4_4/4_8/8_8 and non-quant float/int; batch-3 TQ1_0/TQ2_0/NVFP4/PTQ1_0 are
 implemented) and remaining 2C items (2C-2 multi-pair kernels, 2C-3 MoE MD batching, trace-driven
 LFU/hot-set policy, disk tier) remain deferred (`docs/MOE_GPU.md`).

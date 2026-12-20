@@ -897,8 +897,8 @@ prefill median 165.304 → 45.339 ms (**3.65×**; 1.125 → 0.308 ms/token), dec
 27.657 ms (**2.69×**; 860.3 → 2314.1 tok/s), and 16 greedy tokens identical between baseline and new
 binaries. All CPU MoE parity assertions are bit-exact (`f32::to_bits`) across `qwen3moe`/`mixtral`,
 F32/Q8_0/Q4_K sources, f16/int8 KV, prompt chunks/tails, speculative verify, prompt-cache and
-snapshots; final merged workspace: 584 unit/integration tests + 2 `loki-io` doctests = 586 passing
-test cases (2 ignored helpers; engine 355 passed + 1 ignored, 90 no-adapter skip lines; see
+snapshots; final merged workspace: 585 unit/integration tests + 2 `loki-io` doctests = 587 passing
+test cases (2 ignored helpers; engine 356 passed + 1 ignored, 91 no-adapter skip lines; see
 Testing below). Synthetic numbers
 only — no real MoE checkpoint is on disk yet. Dense regression `bench qwen2.5-0.5b-instruct
 --device cpu --max-tokens 64 --ctx-size 512 --runs 3` (two baseline-vs-new pairs on a noisy shared
@@ -1513,7 +1513,12 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   packed f16/f32/q8_0; solo decode and chunked prefill/verify encode all layers + route + experts +
   combine in one encoder/submit when complete (hybrid suffix solo included), with
   `fast_layers`/`fast_calls`/`fast_submits` counters and fast routed-pair hits folded into
-  `moe_cache.hits`; `/props` echoes `moe_fast_path`. Phase 2C-1 adds the layer-pinned partial fast
+  `moe_cache.hits`; `/props` echoes `moe_fast_path`. Batch-3 WGSL uses low-risk optimizations only
+  (16-entry `var<private>` `KVALUES_FP4` lookup, TQ1_0 tail `p_lo`/`p_hi` hoist + `select`, PTQ1_0
+  tail constant-select pow3 chain), re-verified bit-exact; decode stays correctness-first
+  per-element f32 and batch-3 kernel throughput is unmeasured (no perf claim). A dedicated
+  full-scale (`expert_value_scale = 1.0`) solo parity check covers TQ1_0/TQ2_0/NVFP4/PTQ1_0
+  (prefill 0.00343-0.00389 / decode max 0.00494-0.00570, argmax 7/7). Phase 2C-1 adds the layer-pinned partial fast
   path (`docs/MOE_PHASE2C_DESIGN.md`): partial plans with `P >= 1` whole layers + `D >= 1` dynamic
   slots (and complete keyspaces that fail layer alignment but can hold whole layers, e.g. 17
   aligned shards > `MAX_MOE_SHARDS=16`) pin a deterministic prefix eagerly preloaded into static
@@ -1721,11 +1726,11 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (584 workspace tests - GGUF 75 passed + 1 ignored microbenchmark, CLI 13, tokenizer 7,
-engine 355 passed + 1 ignored manual synthetic MoE bench-fixture writer, registry 4, server 56,
+Unit tests (585 workspace tests - GGUF 75 passed + 1 ignored microbenchmark, CLI 13, tokenizer 7,
+engine 356 passed + 1 ignored manual synthetic MoE bench-fixture writer, registry 4, server 56,
 loki-io 74 [9 library unit tests: 3 portable + 6 Windows-only; 65 integration: 11 buffer,
 9 memory, 8 file, 4 device, 17 engine, 16 overlapped/IOCP], plus 2 loki-io doctests =
-586 passing test cases; 2 ignored helpers), including the **AVX-512/AVX2/SIMD dispatch,
+587 passing test cases; 2 ignored helpers), including the **AVX-512/AVX2/SIMD dispatch,
 parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512
 per-type fallback, subprocess `LOKI_SIMD` integration test, all 34 dot kernels on
 encoded/edge/zero-scale rows, 5 bit-exact dequant kernels, F16/BF16 special values,
@@ -1762,14 +1767,14 @@ plus 2 serve tests for `/v1/cache/clear` admission serialization/409/spawn_block
 (merged from `feat/cpu-moe` `b8ab804` at `9bc5e3f`; plus 1 ignored bench-fixture writer: exact grouped batch
 prefill/verify/hybrid-prefix and fused decode vs per-token reference bits across F32/F16/Q8_0/Q4_K,
 independent full-forward oracle, tied-output/logit-scale/softcap fixtures, 88 fixture combos, CPU
-MoE Engine greedy/cache/snapshot/speculative parity) and **125 new MoE tests (Phase 1 + Phase 2A/2B-1/2B-2 + low-bit + batch-2 + batch-3 raw)**
+MoE Engine greedy/cache/snapshot/speculative parity) and **126 new MoE tests (Phase 1 + Phase 2A/2B-1/2B-2 + low-bit + batch-2 + batch-3 raw + batch-3 follow-up)**
 (7 `moe` routing semantics/NaN+inf rules/grouping tests; 23 `moe_cache`
 slot-layout/exact-shard-distribution/planning/LRU+pinning/randomized-oracle/q8-row-pack/full-slot
 pack_expert-F32-Q8_0-Q4_K/Stats-serde + Phase 2A raw layout/row-padding/slot-size/copy/resolve/
 storage-stats/malformed-metadata/up-only-K-dims + pool/ring plan + `reserved_bytes` + layer-aligned complete-cache plan/dedicated-slot tests; 10 MoE-aware planner + cache-aware-auto boundary +
 scratch-lower-bound (incl. `n_expert_used=0` top-k clamp, raw-format slot-budget/breakdown,
 0-GPU-layer raw-plan, and `default_moe_pool_slots` B=0/1/2/15/16 + fixed-plan ring boundary) tests;
-53 `gpu_moe`/gpu/audit tests - 44 RTX 4080 GPU tests covering
+54 `gpu_moe`/gpu/audit tests - 45 RTX 4080 GPU tests covering
 bit-exact packed cache invariance, 40-token chunked prefill + verify rows 1..=8, hybrid suffix,
 forced multi-wave/multi-shard, Q4_K+int8 KV snapshot, `top_k > n_expert`, calibrated quantized
 parity, CPU<->GPU parity/tolerance, poison fail-stop, production device smoke, plus Phase 2A raw
@@ -1785,9 +1790,14 @@ kernel-vs-`quant.rs` parity (per layer/expert/tensor block phase, all 52 cases; 
 prefill <=0.0037, decode max <=0.0066 including extended MXFP4 E8M0/nibble edges, negative-scale
 batch-2/batch-3 blocks and IQ3 end-of-table probes; bounds 8e-3/1.5e-2; argmax 7/7), CPU-only low-bit + batch-2 + batch-3 tests (exhaustive
 `RawQuantType::ALL` 28 variants/name/GGML mapping, handcrafted `quant.rs` dequant
-finiteness/edges + exact batch-2/batch-3 edge values, batch-3 shader wiring/constants, IQ table layout/WGSL-constant match for 11
+finiteness/edges + exact batch-2/batch-3 edge values, nonzero sparse NVFP4 0x38 and mixed
+[0x80,0x81,0x7F,0xFF] edge phases with independent E4M3 anchors, TQ1_0/TQ2_0/PTQ1_0 base-3
+packing identity + hard-coded trit anchors, batch-3 shader wiring/constants, IQ table layout/WGSL-constant match for 11
 regions / 8,480 words = 33,920 B incl. IQ3XXS_OFF/IQ3S_OFF unchanged by batch-3, fast IQ fixture zero/extreme scale
-nibbles incl. IQ3), multi-slot
+nibbles incl. IQ3), a batch-3 follow-up full-scale (`expert_value_scale = 1.0`) RTX solo parity
+test (fixed tokens; TQ1_0/TQ2_0/NVFP4/PTQ1_0 prefill 0.00343-0.00389 / decode max
+0.00494-0.00570, argmax 7/7; avoids the full-scale default-token PTQ1_0 near-tie outlier ~0.155),
+re-verified low-risk WGSL LUT/tail optimizations, multi-slot
 interleaved raw decode + sibling poison, finite-checked `max_abs_diff`/logit assertions, plus 6 CPU helper tests (wave-cap formula, packed/raw
 param layouts + Stats serde, override-guard panic safety, >4096 alignment bound)); Phase 2B-1 adds
 18 tests: 9 RTX 4080 GPU upload-ring tests inside the `gpu_moe`/audit group (lifecycle/copy, multi-miss
@@ -1811,11 +1821,12 @@ repeat, snapshot save/erase/restore, and speculative prompt-lookup verify) and 1
 `--moe-fast-path` parse/help test; the fast tests assert measured tolerance (worst 4.334e-4 across
 all 58 storage cases; bounds: all-families sweep 2e-3, solo fast-vs-legacy 2e-2 [measured ~3.6e-7],
 batch/verify/hybrid/multiblock raw 1e-4) and bit-exact fast-vs-fast; the low-bit + batch-2 + batch-3 work
-adds 1 GPU hybrid/snapshot/poison test (`moe_gpu_fast_lowbit_hybrid_snapshot_and_poison`) and 6
+adds 1 GPU hybrid/snapshot/poison test (`moe_gpu_fast_lowbit_hybrid_snapshot_and_poison`), 1
+batch-3 follow-up full-scale RTX solo parity test (`moe_gpu_raw_batch3_full_scale_solo_parity`), and 6
 low-bit + 2 batch-2 + 3 batch-3 CPU-only tests, extends RAW_CASES to 52 (odd-block Q2_0/Q1_0 padded-row fixtures, negative-scale handcrafted blocks, IQ3 end-of-table probes, TQ1_0/TQ2_0/NVFP4/PTQ1_0 edges) and the fast sweep to 58 storage cases,
-and leaves all 44 GPU tests skipping
-cleanly with messages under `LOKI_GPU_ADAPTER=__no_such_adapter__` (82 skip lines at batch-2/3;
-90 after Phase 2C-1's 8 new GPU tests); **Phase 2C-1 adds 16 tests** (8 CPU-only `moe_cache` partial
+and leaves all 45 GPU tests skipping
+cleanly with messages under `LOKI_GPU_ADAPTER=__no_such_adapter__` (82 skip lines at batch-2/3, 83 with the batch-3 follow-up full-scale test;
+91 after Phase 2C-1's 8 new GPU tests); **Phase 2C-1 adds 16 tests** (8 CPU-only `moe_cache` partial
 plan/property/complete-unaligned/edge + pinned-cache LRU oracle/preload/wave-cap/slot-not-key
 mapping/stats-serde tests; 7 RTX GPU `tests_pinned` solo packed+raw Q4_K/Q6_K+Q8_0+low-bit
 IQ2_S/Q6_K, chunked prefill+verify rows with f16/int8 KV and strict D=1 wave-cap deltas, hybrid

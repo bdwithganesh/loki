@@ -138,9 +138,11 @@ fn dot8_pair(gate_row: u32, up_row: u32, x_base: u32, gidx: u32) -> vec2<f32> {
         }
     } else {
         let u = r - 240u;
+        let p_lo = pow3_at(u >> 2u);
+        let p_hi = pow3_at((u >> 2u) + 1u);
         for (var k: u32 = 0u; k < 8u; k = k + 1u) {
             let uu = u + k;
-            let p = pow3_at(uu >> 2u);
+            let p = select(p_hi, p_lo, k < 4u);
             let h = uu & 3u;
             let gb = byte_at(gate_row, bo + 48u + h);
             let ub = byte_at(up_row, bo + 48u + h);
@@ -185,9 +187,11 @@ fn dot8(down_row: u32, x_base: u32, gidx: u32) -> f32 {
         }
     } else {
         let u = r - 240u;
+        let p_lo = pow3_at(u >> 2u);
+        let p_hi = pow3_at((u >> 2u) + 1u);
         for (var k: u32 = 0u; k < 8u; k = k + 1u) {
             let uu = u + k;
-            let p = pow3_at(uu >> 2u);
+            let p = select(p_hi, p_lo, k < 4u);
             let h = uu & 3u;
             let qb = byte_at(down_row, bo + 48u + h);
             let val = trit_value(qb, p) * d;

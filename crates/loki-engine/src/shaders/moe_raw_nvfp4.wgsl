@@ -83,28 +83,17 @@ fn ue4m3_scale(x: u32) -> f32 {
     return (1.0 + man * 0.125) * sc;
 }
 
+// KVALUES_FP4 from ggml-common.h / quant.rs (E2M1 codebook; codes 0 and 8
+// are both +0.0, signs are codes 8..15). Module-scope `var<private>` (not
+// `const`) so naga/backends accept the runtime index in `fp4_value`; 16 f32
+// values stay in registers/private memory as a branch-free lookup.
+var<private> KVALUES_FP4: array<f32, 16> = array<f32, 16>(
+    0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0,
+    0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0,
+);
+
 fn fp4_value(i: u32) -> f32 {
-    let mag = i & 7u;
-    var v: f32 = 0.0;
-    if (mag == 1u) {
-        v = 1.0;
-    } else if (mag == 2u) {
-        v = 2.0;
-    } else if (mag == 3u) {
-        v = 3.0;
-    } else if (mag == 4u) {
-        v = 4.0;
-    } else if (mag == 5u) {
-        v = 6.0;
-    } else if (mag == 6u) {
-        v = 8.0;
-    } else if (mag == 7u) {
-        v = 12.0;
-    }
-    if (i >= 8u && v != 0.0) {
-        v = -v;
-    }
-    return v;
+    return KVALUES_FP4[i & 15u];
 }
 
 fn dot8_pair(gate_row: u32, up_row: u32, x_base: u32, gidx: u32) -> vec2<f32> {

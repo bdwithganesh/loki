@@ -559,9 +559,9 @@ tokens, `ctx 512`, page dirs under `%TEMP%` on `C:`):
   `tokens_cached 4`, identical text, 1,572,864 bytes read.
 - **`LOKI_KEEP_KV_PAGES=1`**: leaves the 6,291,456-byte `.bin` (96 x 64 KiB) and 92-byte `.meta`
   (`LOKI-KVP` magic, version 1) in place after process exit; normal drop removes them.
-- **Tests** (counts at paged-KV verification; current after Phase 2C-1 + batch-3 merge: 584
-  unit/integration + 2 doctests = 586, engine 355 passed + 1 ignored, RTX 4080 zero skips,
-  no-adapter 90 skip lines):
+- **Tests** (counts at paged-KV verification; current after Phase 2C-1 + batch-3 merge and
+  follow-ups: 585 unit/integration + 2 doctests = 587, engine 356 passed + 1 ignored, RTX 4080
+  zero skips, no-adapter 91 skip lines):
   workspace **565
   passed + 2 `loki-io` doctests (2 ignored helpers)** — engine 336
   (incl. 29 `kv_page` tests: the 24 prior tests plus 5 audit tests covering 36 KiB/68 KiB

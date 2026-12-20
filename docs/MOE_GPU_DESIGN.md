@@ -474,7 +474,12 @@ during integration and the independent audit:
   IQ1, and batch-2 Q4_1 (`q*d+m`), Q5_1 (d/m + qh bit), Q8_1 (d*i8, `s` ignored), Q8_K (f32 d*i8,
   bsums ignored), Q2_0 ((q-1)*d), Q1_0 (±d sign bits), IQ4_NL (`KVALUES_IQ4NL`), IQ3_XXS/IQ3_S
   (u32 grid tables at binding 6 + sign tables); batch-3 TQ1_0/TQ2_0/PTQ1_0 use base-3
-  `trit_value` x pow3 stages and NVFP4 uses UE4M3 scale x0.5 / E2M1 `KVALUES_FP4`. Unaligned
+  `trit_value` x pow3 stages and NVFP4 uses UE4M3 scale x0.5 / E2M1 `KVALUES_FP4`. Safe
+  tail/LUT simplifications: `KVALUES_FP4` is a module-scope `var<private>` 16-entry lookup
+  (naga rejects runtime indexing of `const` arrays), TQ1_0's tail hoists `pow3_at` to `p_lo`/
+  `p_hi` with a per-`k` `select`, and PTQ1_0's tail uses a constant `select` pow3 chain; decode
+  stays correctness-first per-element f32 and kernel throughput is unmeasured (no perf claim).
+  Unaligned
   block bytes use byte/u16/u32 row-base helpers for 2-mod-4 block offsets; `u16_at` fast-cases
   `sh == 0/8/16` (only `sh == 24` reads `pool[w+1]`) so reads never leave the padded row.
 - **Verification/tests (merged; Phase 2B-1 implementation):** the Phase 2A/polish
@@ -504,13 +509,14 @@ during integration and the independent audit:
   server `/props` tests now assert `moe_fast_path` echo. H1 shared-memory barrier race fixed with
   distinct per-stage arrays + barrier after Pass-1 stats read; eligibility unified in
   `fast_plan_eligible`/`moe_fast_dims_ok` (unsupported dims never publish `fast_ready`). Combined
-  with the 54 Phase 1 MoE tests already in `40ccd0c`, the tree has 125 MoE tests (Phase 1 + 2A +
-  2B-1 + 2B-2 + low-bit + batch-2 + batch-3) plus Phase 2C-1's 16 new tests and master's 12
+  with the 54 Phase 1 MoE tests already in `40ccd0c`, the tree has 126 MoE tests (Phase 1 + 2A +
+  2B-1 + 2B-2 + low-bit + batch-2 + batch-3 + batch-3 full-scale follow-up) plus Phase 2C-1's 16
+  new tests and master's 12
   runnable CPU MoE tests (+1 ignored bench writer). Workspace with Phase 2B-2 + Phase 2C-1 +
   low-bit + batch-2 + batch-3 raw + background autosave:
-  **584 unit/integration tests pass + 2 `loki-io` doctests = 586 passing test cases, 2 ignored
-  helpers** (engine 355 passed of 356, CLI 13, GGUF 75 passed + 1 ignored, tokenizer 7,
-  registry 4, serve 56, loki-io 74; RTX 4080 zero skips, no-adapter 90 skip lines). Fast vs
+  **585 unit/integration tests pass + 2 `loki-io` doctests = 587 passing test cases, 2 ignored
+  helpers** (engine 356 passed of 357, CLI 13, GGUF 75 passed + 1 ignored, tokenizer 7,
+  registry 4, serve 56, loki-io 74; RTX 4080 zero skips, no-adapter 91 skip lines). Fast vs
   legacy logits measured worst 4.334e-4 across all 58 storage cases (28 raw incl. nine low-bit +
   nine batch-2 + four batch-3, 4 batch-3 multi-block solo fixtures, 10 odd-block fixtures,
   13 mixed pairs, 3 packed) x f16/int8 KV (route weights 2.98e-8 edge / 5.96e-8 stress;
@@ -524,11 +530,12 @@ during integration and the independent audit:
   `docs/MOE_PHASE2C_DESIGN.md`). Low-bit added 1 GPU test
   (`moe_gpu_fast_lowbit_hybrid_snapshot_and_poison`) plus 6 CPU-only review tests; batch-2 adds 2
   CPU-only handcrafted-block tests; batch-3 adds 2 handcrafted CPU-only tests + 1 shader
-  wiring/constant CPU-only test and extends raw coverage to 28 types / 52 RAW_CASES / 58 fast
+  wiring/constant CPU-only test + 1 follow-up full-scale (`expert_value_scale = 1.0`) RTX GPU
+  solo parity test, and extends raw coverage to 28 types / 52 RAW_CASES / 58 fast
   storage cases (including odd-block TQ1_0/TQ2_0/NVFP4/PTQ1_0 padded-row fixtures, negative-scale
   and all-zero/all-ones trit handcrafted blocks, E4M3/E2M1 edge values, deterministic IQ3
-  end-of-table probes); 53 `gpu_moe`/gpu/audit tests incl. 44 RTX GPU tests at batch-3; no-adapter
-  skip lines 82 then, 90 with Phase 2C-1 (which adds 7 `tests_pinned` RTX tests plus 1 GPU engine
+  end-of-table probes); 54 `gpu_moe`/gpu/audit tests incl. 45 RTX GPU tests; no-adapter
+  skip lines 82 then, 83 with the batch-3 follow-up, 91 with Phase 2C-1 (which adds 7 `tests_pinned` RTX tests plus 1 GPU engine
   integration test).
   Phase 2B-1 also rewrote the six original raw shaders (now twenty-eight with the low-bit,
   batch-2 and batch-3 types) to the 8-row/32-lane/8-value mapping (dispatch `row_grid(rows.div_ceil(8))`), added
@@ -567,6 +574,11 @@ during integration and the independent audit:
   (TQ1_0/TQ2_0/NVFP4/PTQ1_0), no table extension, slot savings 3.56x-9.44x vs f16 at
   e=512/ffe=768 (1.75-4.5 bits/value), measured solo prefill 0.00137-0.00397 / decode
   0.00163-0.00535 and handcrafted prefill 0.00122-0.00366 / decode max 0.00159-0.00488
-  (argmax 7/7); fast sweep worst 4.3344498e-4 across 58 storage cases. No real MoE model
-  throughput claims; raw kernels for remaining GGML types (legacy repacked layout variants +
+  (argmax 7/7); full-scale (`expert_value_scale = 1.0`) solo check with fixed near-tie-free
+  tokens prefill 0.00343-0.00389 / decode max 0.00494-0.00570 (argmax 7/7); fast sweep worst
+  4.3344498e-4 across 58 storage cases (re-verified after the low-risk NVFP4 LUT / TQ tail
+  simplifications; solo/handcrafted numbers unchanged); batch-3 handcrafted tests include
+  nonzero sparse NVFP4 edge phases, independent E4M3 anchors and a base-3 packing identity. No
+  real MoE model throughput claims (batch-3 kernel throughput is unmeasured and correctness-first;
+  no perf claim); raw kernels for remaining GGML types (legacy repacked layout variants +
   non-quant float/int only) remain deferred.

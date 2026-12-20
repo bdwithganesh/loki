@@ -815,49 +815,95 @@ fn handcrafted_raw_block(ty: GgmlType, block_idx: usize) -> Result<Vec<u8>, Stri
         }
         GgmlType::NVFP4 => {
             // Four UE4M3 sub-block scale bytes at 0..4, 32 nibble bytes at
-            // 4..36. Edge scales: 0x00 zero, 0x01/0x07 subnormal, 0x38/0x40
-            // ordinary, 0x7F NaN-code -> 0, 0xFF extreme 240 paired with
-            // zero nibbles so every handcrafted block stays finite/bounded.
-            const EDGE_SCALES: [u8; 7] = [0x00, 0x01, 0x07, 0x38, 0x40, 0x7F, 0xFF];
+            // 4..36. Covers edge scales 0x00 (zero), 0x01/0x07 (subnormal),
+            // 0x38/0x40 (ordinary), 0x7F (NaN-code -> 0), 0x80/0x81 (bit 7
+            // masked; 0x80 -> 0, 0x81 -> 2^-10 subnormal), and 0xFF (extreme
+            // 240, paired with zero nibbles). The 0x38 phase has a sparse
+            // 0x11 nibble byte per sub-block (nonzero 0.5 outputs); the mixed
+            // [0x80, 0x81, 0x7F, 0xFF] phase has a sparse 0x11 byte in the
+            // 0x81 sub-block (nonzero 2^-10 outputs) and zero/pattern nibbles
+            // elsewhere so every handcrafted block stays finite and bounded.
             let qs = [
                 0x10u8, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xA9, 0xBA, 0xCB, 0xDC,
                 0xED, 0xFE, 0x0F,
             ];
-            let sel = block_idx % 9;
+            let sel = block_idx % 10;
             if zero_d {
                 blk[0..4].fill(0x00);
                 blk[4..36].fill(0x00);
-            } else if sel < 7 {
-                let sc = EDGE_SCALES[sel];
-                blk[0..4].fill(sc);
+            } else {
                 match sel {
-                    0 | 1 | 5 => {
-                        // 0x00 zero scale, tiny subnormal 0x01 (max |w| ~0.0117)
-                        // or NaN-code 0x7F (decodes zero) with pattern nibbles.
+                    0 => {
+                        // Zero scale + pattern nibbles -> all zero.
+                        blk[0..4].fill(0x00);
+                        for (i, b) in blk[4..36].iter_mut().enumerate() {
+                            *b = qs[(i + block_idx) % qs.len()];
+                        }
+                    }
+                    1 => {
+                        // Tiny subnormal 0x01 + pattern nibbles (|w| <= 0.0117).
+                        blk[0..4].fill(0x01);
                         for (i, b) in blk[4..36].iter_mut().enumerate() {
                             *b = qs[(i + block_idx) % qs.len()];
                         }
                     }
                     2 => {
-                        // Max subnormal 0x07: restrict nibble magnitudes to
-                        // codes 0..3 (max |w| 3 * 7 * 2^-10 ~0.0205).
+                        // Max subnormal 0x07, nibble magnitudes limited to
+                        // codes 0..3 (|w| <= 3 * 7 * 2^-10 ~0.0205).
+                        blk[0..4].fill(0x07);
                         for (i, b) in blk[4..36].iter_mut().enumerate() {
                             *b = qs[(i + block_idx) % qs.len()] & 0x33;
                         }
                     }
-                    // Ordinary 0x38/0x40 and extreme 0xFF scales paired with
-                    // zero nibbles: edge scale codes covered, outputs zero
-                    // (CPU-only tests cover exact nonzero values for these).
-                    _ => blk[4..36].fill(0x00),
+                    3 => {
+                        // Ordinary 0x38 (0.5) with one sparse 0x11 byte per
+                        // sub-block, rest zero: nonzero 0.5 outputs (codes 1).
+                        blk[0..4].fill(0x38);
+                        blk[4..36].fill(0x00);
+                        for s in 0..4usize {
+                            blk[4 + s * 8] = 0x11;
+                        }
+                    }
+                    4 => {
+                        // Ordinary 0x40 (1.0) + zero nibbles (zero outputs).
+                        blk[0..4].fill(0x40);
+                        blk[4..36].fill(0x00);
+                    }
+                    5 => {
+                        // Mixed edge scales: [0x80, 0x81, 0x7F, 0xFF]. Only the
+                        // 0x81 sub-block has a sparse 0x11 byte (2^-10 outputs);
+                        // 0x80/0x7F decode to zero scale and 0xFF has zero nibbles.
+                        blk[0..4].copy_from_slice(&[0x80, 0x81, 0x7F, 0xFF]);
+                        blk[4..36].fill(0x00);
+                        for i in 0..8usize {
+                            blk[4 + i] = qs[(i + block_idx) % qs.len()];
+                            blk[4 + 16 + i] = qs[(i + block_idx) % qs.len()];
+                        }
+                        blk[4 + 8] = 0x11;
+                    }
+                    6 => {
+                        // 0x7F NaN-code scale + pattern nibbles -> zero.
+                        blk[0..4].fill(0x7F);
+                        for (i, b) in blk[4..36].iter_mut().enumerate() {
+                            *b = qs[(i + block_idx) % qs.len()];
+                        }
+                    }
+                    7 => {
+                        // Extreme 0xFF scale (240) + zero nibbles -> zero.
+                        blk[0..4].fill(0xFF);
+                        blk[4..36].fill(0x00);
+                    }
+                    8 => {
+                        blk[0..4].fill(0x01);
+                        blk[4..36].fill(0x00);
+                    }
+                    _ => {
+                        // Tiny subnormal 0x01 + all-0xFF nibbles: every value
+                        // is -12 * 2^-10 = -0.01171875 (bounded, finite).
+                        blk[0..4].fill(0x01);
+                        blk[4..36].fill(0xFF);
+                    }
                 }
-            } else if sel == 7 {
-                blk[0..4].fill(0x01);
-                blk[4..36].fill(0x00);
-            } else {
-                // Tiny subnormal scale 0x01 + all-0xFF nibbles: every weight
-                // is -12 * 2^-10 = -0.01171875 (bounded, finite).
-                blk[0..4].fill(0x01);
-                blk[4..36].fill(0xFF);
             }
         }
         GgmlType::PTQ1_0 => {
@@ -1575,12 +1621,16 @@ mod tests {
             );
         }
 
-        // NVFP4 handcrafted set covers the E4M3 edge scale bytes and all-zero
-        // / all-0xFF nibble patterns.
+        // NVFP4 handcrafted set covers the E4M3 edge scale bytes, all-zero /
+        // all-0xFF nibble patterns, and nonzero sparse edge phases (0x38
+        // sparse 0x11; mixed [0x80, 0x81, 0x7F, 0xFF] with a sparse 0x11 in
+        // the 0x81 sub-block).
         let nv = blocks(GgmlType::NVFP4, 0..18);
         let mut scales = Vec::new();
         let mut saw_zero_nibbles = false;
         let mut saw_ff_nibbles = false;
+        let mut saw_sparse_038 = false;
+        let mut saw_mixed_edge = false;
         for blk in &nv {
             for &sc in &blk[0..4] {
                 scales.push(sc);
@@ -1591,12 +1641,50 @@ mod tests {
             if blk[4..36].iter().all(|&b| b == 0xFF) {
                 saw_ff_nibbles = true;
             }
+            if blk[0..4].iter().all(|&b| b == 0x38)
+                && blk[4..36].iter().filter(|&&b| b == 0x11).count() == 4
+            {
+                let out = dequant_block(GgmlType::NVFP4, blk);
+                assert_eq!(
+                    out.iter().filter(|&&v| v != 0.0).count(),
+                    8,
+                    "NVFP4 0x38 sparse edge nonzeros"
+                );
+                for s in 0..4usize {
+                    assert_eq!(out[s * 16], 0.5, "NVFP4 0x38 sparse low s={s}");
+                    assert_eq!(out[s * 16 + 8], 0.5, "NVFP4 0x38 sparse high s={s}");
+                }
+                assert!(out.iter().all(|&v| v == 0.5 || v == 0.0));
+                saw_sparse_038 = true;
+            }
+            if blk[0..4] == [0x80, 0x81, 0x7F, 0xFF] {
+                let out = dequant_block(GgmlType::NVFP4, blk);
+                assert_eq!(
+                    out.iter().filter(|&&v| v != 0.0).count(),
+                    2,
+                    "NVFP4 mixed edge nonzeros"
+                );
+                for (i, &v) in out.iter().enumerate() {
+                    let want = if i == 16 || i == 24 {
+                        1.0 / 1024.0
+                    } else {
+                        0.0
+                    };
+                    assert_eq!(v, want, "NVFP4 mixed edge value {i}");
+                }
+                saw_mixed_edge = true;
+            }
         }
-        for v in [0u8, 1, 7, 0x38, 0x40, 0x7F, 0xFF] {
+        for v in [0u8, 1, 7, 0x38, 0x40, 0x7F, 0x80, 0x81, 0xFF] {
             assert!(scales.contains(&v), "NVFP4 edge scale 0x{v:02X} missing");
         }
         assert!(saw_zero_nibbles, "NVFP4: no all-zero nibble pattern");
         assert!(saw_ff_nibbles, "NVFP4: no all-0xFF nibble pattern");
+        assert!(saw_sparse_038, "NVFP4: no 0x38 sparse nonzero edge phase");
+        assert!(
+            saw_mixed_edge,
+            "NVFP4: no mixed 0x80/0x81/0x7F/0xFF edge phase"
+        );
     }
 
     #[test]
@@ -1651,6 +1739,59 @@ mod tests {
         put_f16(&mut blk, 52, 0.0);
         let out = dequant_block(GgmlType::TQ1_0, &blk);
         assert!(out.iter().all(|&v| v == 0.0));
+
+        // Independent base-3 packing identity (Low-3): pack q with the
+        // documented encoder formula (not trit_value's multiply-shift trick)
+        // and verify quant::dequantize_block extracts trit = digit - 1 at
+        // every pow3 position for all q in 0..=242 and the q4*3 tail range.
+        let pack_ref = |q: u16| -> u8 { ((u32::from(q) * 256 + 242) / 243) as u8 };
+        let mut blk = vec![0u8; 54];
+        put_f16(&mut blk, 52, 1.0);
+        for q in 0..=242u16 {
+            blk[0] = pack_ref(q);
+            blk[48..52].fill(0);
+            let out = dequant_block(GgmlType::TQ1_0, &blk);
+            for k in 0..5usize {
+                let digit = (q / 3u16.pow((4 - k) as u32)) % 3;
+                let want = digit as f32 - 1.0;
+                assert_eq!(out[k * 32], want, "TQ1_0 pack identity q={q} k={k}");
+            }
+        }
+        for q4 in 0..=80u16 {
+            blk[0] = 0;
+            blk[48] = pack_ref(q4 * 3);
+            let out = dequant_block(GgmlType::TQ1_0, &blk);
+            for k in 0..4usize {
+                let digit = (q4 / 3u16.pow((3 - k) as u32)) % 3;
+                let want = digit as f32 - 1.0;
+                assert_eq!(
+                    out[240 + k * 4],
+                    want,
+                    "TQ1_0 tail pack identity q4={q4} k={k}"
+                );
+            }
+        }
+        // Hard-coded independent trit anchors (byte, pow3, expected; d=1).
+        for (byte, pow3, want) in [
+            (0x00u8, 1u8, -1.0f32),
+            (0x01, 81, -1.0),
+            (0x02, 81, 0.0),
+            (0x40, 3, 1.0),
+            (0x80, 27, 0.0),
+            (0xAA, 9, 1.0),
+            (0xFF, 81, 1.0),
+        ] {
+            let k = POW3.iter().position(|&p| p == pow3).unwrap();
+            blk.fill(0);
+            blk[0] = byte;
+            put_f16(&mut blk, 52, 1.0);
+            let out = dequant_block(GgmlType::TQ1_0, &blk);
+            assert_eq!(
+                out[k * 32],
+                want,
+                "trit anchor byte=0x{byte:02X} pow3={pow3}"
+            );
+        }
 
         // TQ2_0: 0x00 -> -d, 0x55 -> 0, 0xAA -> +d, 0xFF -> +2d; 0xE4 packs
         // codes [0,1,2,3] across shifts 0,2,4,6; negative d; zero d.
@@ -1727,31 +1868,63 @@ mod tests {
                 assert_eq!(out[s * 16 + j + 8], -6.0 * d[s], "NVFP4 high s={s} j={j}");
             }
         }
-        // E4M3 edge scale bytes (all four sub-blocks same scale, nibble code
-        // 1 -> 1.0): 0x00/0x7F/0x80 -> 0; subnormals; normals; 0xFF -> 240.
-        for x in [
-            0x00u8, 0x01, 0x07, 0x08, 0x38, 0x40, 0x78, 0x7E, 0x7F, 0x80, 0x81, 0xFF,
+        // E4M3 hard-coded independent anchor table (scale byte -> value):
+        // 0x00/0x7F/0x80 -> 0; subnormals 0x01 = 2^-10, 0x07 = 7*2^-10,
+        // 0x81 = 2^-10 (bit 7 masked); normals 0x08 = 2^-7, 0x38 = 0.5,
+        // 0x40 = 1.0, 0x78 = 128, 0x7E = 224; 0xFF -> 240 (max finite code
+        // with bit 7 masked into exp=15/man=7). Nibble code 1 -> 1.0.
+        for (x, want) in [
+            (0x00u8, 0.0f32),
+            (0x01, 1.0 / 1024.0),
+            (0x07, 7.0 / 1024.0),
+            (0x08, 1.0 / 128.0),
+            (0x38, 0.5),
+            (0x40, 1.0),
+            (0x78, 128.0),
+            (0x7E, 224.0),
+            (0x7F, 0.0),
+            (0x80, 0.0),
+            (0x81, 1.0 / 1024.0),
+            (0xFF, 240.0),
         ] {
+            assert_eq!(e4m3_ref(x), want, "e4m3_ref anchor 0x{x:02X}");
             blk[0..4].fill(x);
             blk[4..36].fill(0x11);
             let out = dequant_block(GgmlType::NVFP4, &blk);
-            let want = e4m3_ref(x);
-            assert_eq!(want, e4m3_ref(x));
             for (i, &v) in out.iter().enumerate() {
                 assert_eq!(v, want, "NVFP4 scale 0x{x:02X} value {i}");
             }
         }
-        assert_eq!(e4m3_ref(0x01), 1.0 / 1024.0);
-        assert_eq!(e4m3_ref(0x07), 7.0 / 1024.0);
-        assert_eq!(e4m3_ref(0x08), 1.0 / 128.0);
-        assert_eq!(e4m3_ref(0x38), 0.5);
-        assert_eq!(e4m3_ref(0x40), 1.0);
-        assert_eq!(e4m3_ref(0x78), 128.0);
-        assert_eq!(e4m3_ref(0x7E), 224.0);
-        assert_eq!(e4m3_ref(0x7F), 0.0);
-        assert_eq!(e4m3_ref(0x80), 0.0);
-        assert_eq!(e4m3_ref(0x81), 1.0 / 1024.0);
-        assert_eq!(e4m3_ref(0xFF), 240.0);
+        // Sparse nonzero NVFP4 edge phase: 0x38 (0.5) with one 0x11 nibble
+        // byte per sub-block (rest zero) -> exactly 2 values of 0.5 per
+        // sub-block at j=0 (low) and j=8 (high).
+        blk[0..4].fill(0x38);
+        blk[4..36].fill(0x00);
+        for s in 0..4usize {
+            blk[4 + s * 8] = 0x11;
+        }
+        let out = dequant_block(GgmlType::NVFP4, &blk);
+        for s in 0..4usize {
+            for t in 0..16usize {
+                let want = if t == 0 || t == 8 { 0.5 } else { 0.0 };
+                assert_eq!(out[s * 16 + t], want, "NVFP4 sparse 0x38 s={s} t={t}");
+            }
+        }
+        // Mixed edge phase [0x80, 0x81, 0x7F, 0xFF]: only the 0x81 sub-block
+        // has a sparse 0x11 byte (2^-10 at j=0 and j=8); 0x80/0x7F decode to
+        // zero scale and the 0xFF sub-block has zero nibbles.
+        blk[0..4].copy_from_slice(&[0x80, 0x81, 0x7F, 0xFF]);
+        blk[4..36].fill(0x00);
+        blk[4 + 8] = 0x11;
+        let out = dequant_block(GgmlType::NVFP4, &blk);
+        for (i, &v) in out.iter().enumerate() {
+            let want = if i == 16 || i == 24 {
+                1.0 / 1024.0
+            } else {
+                0.0
+            };
+            assert_eq!(v, want, "NVFP4 mixed edge value {i}");
+        }
         // Extreme scale 0xFF with max magnitude code 7 -> 2880 (finite).
         blk[0..4].fill(0xFF);
         blk[4..36].fill(0x77);

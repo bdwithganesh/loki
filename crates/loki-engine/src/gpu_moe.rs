@@ -7077,6 +7077,125 @@ mod tests_raw_edge {
             "{st:?}"
         );
     }
+
+    /// Full-scale (`expert_value_scale = 1.0`) solo parity for the four
+    /// batch-3 types. The shared RAW_CASES fixtures condition batch-3 seeds at
+    /// scale 0.5 to keep f32 accumulation-order diffs tight; this check
+    /// exercises the same solo fixtures at the unscaled 1.0 fixture weights.
+    /// The fixed token sequence avoids the routing near-tie that the default
+    /// `prompt_tokens(6)`/`decode_tokens(6)` hits on PTQ1_0 at full scale
+    /// (decode step 0 showed a ~0.155 logit jump from a CPU/GPU top-k routing
+    /// flip while argmax matched); with these tokens all four types stay
+    /// well inside the unchanged 1e-2 prefill / 1.5e-2 decode bounds with
+    /// greedy argmax 7/7.
+    #[test]
+    fn moe_gpu_raw_batch3_full_scale_solo_parity() {
+        if skip("moe_gpu_raw_batch3_full_scale_solo_parity") {
+            return;
+        }
+        let _serial = GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prompt = [6u32, 12, 18, 24, 30, 36];
+        let decode = [42u32, 48, 54, 0, 6, 12];
+        let kv = KvCacheType::F16;
+        let fmt = GpuWeightFormat::F16;
+        for (tag, ty) in [
+            ("raw-tq1_0", GgmlType::TQ1_0),
+            ("raw-tq2_0", GgmlType::TQ2_0),
+            ("raw-nvfp4", GgmlType::NVFP4),
+            ("raw-ptq1_0", GgmlType::PTQ1_0),
+        ] {
+            let mut spec = TinyMoeSpec::raw_moe_with_dims("qwen3moe", ty, ty, ty, 512, 768);
+            assert_eq!(spec.expert_value_scale, 0.5, "{tag}: conditioned default");
+            spec.expert_value_scale = 1.0;
+            let (gguf, cfg) = write_tiny_moe_model_in_memory(&format!("{tag}-s1"), &spec);
+            let gguf = Arc::new(gguf);
+            let storage = resolve_expert_storage(&gguf, &cfg, MoeExpertFormat::Auto, fmt).unwrap();
+            assert_eq!(
+                storage,
+                ExpertStorageMode::Raw(raw_kind(ty, ty)),
+                "{tag}: resolved storage"
+            );
+            let layout = ExpertSlotLayout::from_storage(&cfg, storage).unwrap();
+            let packed_layout = ExpertSlotLayout::new(&cfg, fmt).unwrap();
+            assert!(layout.slot_bytes < packed_layout.slot_bytes, "{tag}");
+
+            let full =
+                moe_shared_storage(&gguf, &cfg, fmt, storage, kv, 1, cfg.n_layer, full_budget());
+            let (pre_ref, dec_ref) = run_solo(&full, &prompt, &decode);
+            assert!(
+                pre_ref.iter().all(|v| v.is_finite()),
+                "{tag} full-scale prefill non-finite"
+            );
+            for (i, row) in dec_ref.iter().enumerate() {
+                assert!(
+                    row.iter().all(|v| v.is_finite()),
+                    "{tag} full-scale decode {i} non-finite"
+                );
+            }
+            let st = full.moe_cache_stats().unwrap();
+            assert_eq!(st.storage.as_deref(), Some("raw"), "{tag}: {st:?}");
+            assert_eq!(st.slot_bytes, Some(layout.slot_bytes), "{tag}");
+            assert_eq!(st.evictions, 0, "{tag}");
+
+            let mut cpu = Runner::new(Arc::clone(&gguf), cfg.clone(), 64, kv).unwrap();
+            let cpu_pre = cpu.prefill_batch(&prompt, 0, true).unwrap().unwrap();
+            assert!(
+                cpu_pre.iter().all(|v| v.is_finite()),
+                "{tag} full-scale CPU prefill non-finite"
+            );
+            let pre_diff = max_abs_diff(&cpu_pre, &pre_ref);
+            assert!(
+                pre_diff <= 1e-2,
+                "{tag} full-scale CPU prefill diff {pre_diff} > 1e-2"
+            );
+            let mut greedy_eq = usize::from(assert_argmax_close(
+                &format!("{tag} full-scale prefill"),
+                &cpu_pre,
+                &pre_ref,
+                pre_diff,
+            ));
+            let mut max_dec = 0f32;
+            for (step, &dtok) in decode.iter().enumerate() {
+                let cl = cpu
+                    .forward_token(dtok, prompt.len() + step)
+                    .unwrap()
+                    .to_vec();
+                assert!(
+                    cl.iter().all(|v| v.is_finite()),
+                    "{tag} full-scale CPU decode {step} non-finite"
+                );
+                let d = max_abs_diff(&cl, &dec_ref[step]);
+                max_dec = max_dec.max(d);
+                assert!(
+                    d <= 1.5e-2,
+                    "{tag} full-scale CPU decode {step} diff {d} > 1.5e-2"
+                );
+                if assert_argmax_close(
+                    &format!("{tag} full-scale decode {step}"),
+                    &cl,
+                    &dec_ref[step],
+                    d,
+                ) {
+                    greedy_eq += 1;
+                } else {
+                    eprintln!(
+                        "{tag} full-scale near-tie decode {step} argmax mismatch (max diff {d})"
+                    );
+                }
+            }
+            assert!(
+                greedy_eq >= 6,
+                "{tag} full-scale argmax parity only {greedy_eq}/{} (need >= 6)",
+                decode.len() + 1
+            );
+            eprintln!(
+                "{tag} scale=1.0 solo parity: prefill diff {pre_diff}, decode max {max_dec}, argmax {greedy_eq}/{}",
+                decode.len() + 1
+            );
+        }
+    }
 }
 
 #[cfg(test)]

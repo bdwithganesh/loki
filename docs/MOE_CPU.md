@@ -201,19 +201,20 @@ writes `%TEMP%\loki-synth-moe-q4k-bench.gguf`, 11,118,848 bytes):
     prompt-lookup decoding uses grouped `verify_batch` and produces identical tokens.
 
 Full workspace (including Phase 2A/2B-1/2B-2/2C-1 + AVX-512/native I/O/paged KV + low-bit + batch-2
-+ batch-3 raw + background autosave): 584 unit/integration tests pass + 2 `loki-io` doctests = 586
-passing test cases (GGUF 75 passed + 1 ignored microbenchmark, CLI 13, tokenizer 7, engine 355
-passed of 356 + 1 ignored bench helper, registry 4, server 56, loki-io 74; this includes the 13
++ batch-3 raw + background autosave): 585 unit/integration tests pass + 2 `loki-io` doctests = 587
+passing test cases (GGUF 75 passed + 1 ignored microbenchmark, CLI 13, tokenizer 7, engine 356
+passed of 357 + 1 ignored bench helper, registry 4, server 56, loki-io 74; this includes the 13
 CPU MoE tests above,
 34 background-autosave engine tests and 2 serve admission tests, 23 raw-expert/audit tests
 from the raw branch, 18 Phase 2B-1
 instrumentation/synthetic-fixture/upload-ring tests, 18 Phase 2B-2 tests, 1 low-bit GPU test
 (`moe_gpu_fast_lowbit_hybrid_snapshot_and_poison`), 6 low-bit CPU-only review tests, 2 batch-2
 and 3 batch-3 CPU-only tests (handcrafted-block finiteness/exact values + shader
-wiring/constants), and Phase 2C-1's 16 new tests (8 CPU-only `moe_cache`, 7 RTX GPU `tests_pinned`,
+wiring/constants), 1 batch-3 follow-up full-scale (`expert_value_scale = 1.0`) RTX solo parity
+test, and Phase 2C-1's 16 new tests (8 CPU-only `moe_cache`, 7 RTX GPU `tests_pinned`,
 1 GPU engine integration; plus planner/serve assertions inside existing tests), extending raw
 fixture coverage to 28 raw types / 52 RAW_CASES / 58 fast storage cases; 2 ignored helpers total;
-RTX 4080 zero skips, no-adapter 90 skip lines); all existing 397 tests from `40ccd0c` pass
+RTX 4080 zero skips, no-adapter 91 skip lines); all existing 397 tests from `40ccd0c` pass
 unchanged, including
 the RTX 4080 GPU MoE tests (which use `Runner::prefill_batch`/hybrid CPU prefix as the oracle and
 still pass because the grouped CPU path is bit-exact with the old per-token path).
