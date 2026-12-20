@@ -153,3 +153,75 @@ fn down_dev(
         moe_tmp[dp.out_off + pair * dp.rows + row] = red[0];
     }
 }
+
+// Phase 2C-2 multi-row batch kernels: one workgroup computes output row
+// `row` for a tile of up to `ROW_TILE` consecutive pairs of the same expert
+// group (`wgid.z` selects the tile), unpacking each Q8_0 weight block once per
+// chunk and reusing it across the tile's rows. Per-pair accumulation and
+// tree-reduction order match `main` bit-exactly.
+const ROW_TILE: u32 = 4u;
+
+@compute @workgroup_size(256)
+fn down_rows(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid3: vec3<u32>,
+) {
+    let lid = lid3.x;
+    let row = wgid.x + wgid.y * 65535u;
+    let tile_base = wgid.z * ROW_TILE;
+    if (row >= p.rows || tile_base >= p.pair_len) {
+        return;
+    }
+    let nrows = min(ROW_TILE, p.pair_len - tile_base);
+    var in_base: array<u32, ROW_TILE>;
+    for (var r: u32 = 0u; r < nrows; r = r + 1u) {
+        in_base[r] = (p.pair_start + tile_base + r) * p.cols;
+    }
+    let chunks = p.cols >> 2u;
+    let blocks_per_row = p.cols >> 5u;
+    let base_w = p.down_off + row * blocks_per_row * 9u;
+    var sum: array<f32, ROW_TILE>;
+    for (var r: u32 = 0u; r < ROW_TILE; r = r + 1u) {
+        sum[r] = 0.0;
+    }
+    var i: u32 = lid;
+    loop {
+        if (i >= chunks) {
+            break;
+        }
+        let block = i >> 3u;
+        let word_idx = base_w + block * 9u + (i & 7u);
+        let q = unpack4x8snorm(pool[word_idx]);
+        let scale = bitcast<f32>(pool[base_w + block * 9u + 8u]);
+        for (var r: u32 = 0u; r < nrows; r = r + 1u) {
+            let x = vec4<f32>(
+                moe_act[in_base[r] + i * 4u],
+                moe_act[in_base[r] + i * 4u + 1u],
+                moe_act[in_base[r] + i * 4u + 2u],
+                moe_act[in_base[r] + i * 4u + 3u],
+            );
+            sum[r] = sum[r] + dot(q, x) * scale;
+        }
+        i = i + 256u;
+    }
+    for (var r: u32 = 0u; r < nrows; r = r + 1u) {
+        red[lid] = sum[r];
+        workgroupBarrier();
+        var stride: u32 = 128u;
+        loop {
+            if (stride == 0u) {
+                break;
+            }
+            if (lid < stride) {
+                red[lid] = red[lid] + red[lid + stride];
+            }
+            workgroupBarrier();
+            stride = stride >> 1u;
+        }
+        if (lid == 0u) {
+            let pair = p.pair_start + tile_base + r;
+            moe_tmp[pair * p.rows + row] = red[0];
+        }
+        workgroupBarrier();
+    }
+}

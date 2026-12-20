@@ -201,8 +201,11 @@ fixed-token solo parity check measures prefill 0.00343-0.00389 / decode max 0.00
 argmax 7/7 (RTX 4080, synthetic), while batch-3 kernel throughput remains unmeasured
 (correctness-first, no perf claim); remaining formats (legacy repacked layout variants
 Q4_0_4_4/4_8/8_8, IQ4_NL_4_4/4_8/8_8 and non-quant float/int; batch-3 TQ1_0/TQ2_0/NVFP4/PTQ1_0 are
-implemented) and remaining 2C items (2C-2 multi-pair kernels, 2C-3 MoE MD batching, trace-driven
-LFU/hot-set policy, disk tier) remain deferred (`docs/MOE_GPU.md`).
+implemented). Phase 2C-2 Scope A legacy host-routed multi-row batch kernels (`ROW_TILE = 4`,
+packed + all 28 raw `gate_up_rows`/`down_rows`, bit-exact per pair, additive `batch_*` counters;
+`docs/MOE_PHASE2C_DESIGN.md` §12) are implemented; remaining 2C items (2C-2b fast-path grouping,
+2C-3 MoE MD batching, trace-driven LFU/hot-set policy, disk tier) remain deferred
+(`docs/MOE_GPU.md`).
 
 | Technique | Loki component / change | Dependency / effort | Effect toward 150 tok/s | Verdict |
 |---|---|---|---|---|
@@ -212,6 +215,7 @@ LFU/hot-set policy, disk tier) remain deferred (`docs/MOE_GPU.md`).
 | **CPU kernels: AVX-512/VNNI, fused gate+up, multi-token row reuse** | Refactor `quant.rs`/`cpu_moe.rs`: per-expert grouped decode, exact-order multi-token verify reuse, 7950X AVX-512 paths | Medium; must preserve bit-exact oracle rules | Raises effective CPU BW from ~10–25 to ≥35–45 GB/s; unlocks 42–90 tok/s on 35B-A3B R=1 | **Top 3** |
 | **Multi-pair/dev kernels + unique-expert dedupe + MTP/DFlash/DSpark** | Verify pass groups pairs by expert, decodes each unique expert once for all K rows; drafter adapters for model-provided MTP/DFlash/DSpark heads; cost-aware draft selection | Needs 2B-2 dev kernels + real-arch MTP ports; medium-high | 1.5–2.2× on Qwen4/A3B class (f_ex≈0.30) at p=0.7–0.9; only ≥1.1–1.3× on 1T-A32B unless p≥0.9 or coactivation | **Top 5** |
 | **Layer-pinned partial fast path (2C-1)** | Deterministic GPU-layer prefix pinned in static blocks + eager preload + mixed solo/batch dispatch; remaining layers legacy over `D` dynamic slots | Implemented (branch `feat/moe-2c-pinned`, `docs/MOE_PHASE2C_DESIGN.md`; audit follow-up includes complete-unaligned keyspaces and `preload_*` stats in `moe_perf`) | Partial (and complete-unaligned) caches run pinned prefix device-routed from token 0; synthetic mid 50% prefill 30.70 vs 39.02 ms, decode wall 83.88 vs 85.05 ms (pure decode 303 vs 325 tok/s; remaining-legacy dynamic-slot tradeoff); multishard vs single-shard bit-exact; no real-model claim | **Done (2C-1)** |
+| **Host-routed multi-row batch kernels (2C-2 Scope A)** | `ROW_TILE = 4` `gate_up_rows`/`down_rows` for packed + all 28 raw expert shaders; dispatch on legacy batch groups with `pair_len > 1`, original pair-indexed outputs; `batch_*` counters | Implemented (branch `feat/moe-2c2-rows`, `docs/MOE_PHASE2C_DESIGN.md` §12) | Synthetic legacy-batch weight passes reduced ~2.9-3.0x (mid 2.94-2.96x, tiny 2.87-2.91x); bit-exact per pair; synthetic end-to-end wall within ±3-8% noise (host router sync/upload dominated); complete-cache Auto fast batch reports `batch_* = 0`; no real-model claim | **Done (2C-2 Scope A)** |
 | **Hot-set pinning + LFU/LRU (2C remaining)** | Cache policy in `moe_cache.rs`, trace counters | Needs real traces; medium | +10–30 pp traffic-weighted hit → largest sensitivity in the model (see h table) | **Top 5 (2C-1 deterministic prefix done; trace-driven LFU/hot-set policy still deferred)** |
 | **MoE MD / multi-slot batching** | Shared arena + coordinator + batched expert waves (2C) | Medium-high; throughput only | 1.1–1.5× aggregate (dedupe u(B) 5–17% for B=8–32) but latency/user worsens; good for aggregate throughput, not single-stream 150 | Later |
 | **KV compression & sparse attention** | int8 already; add FP8/FP4 or PolarQuant-style KV; arch-specific MLA/DSA/CSA/MSA/GDN/KDA kernels | Real-arch dependent; high | At 32K, Kimi-K2 MLA BF16 KV costs 2.30 GB/token (68% of 150-tok/s budget); FP4/sparse cuts 2–79× | Required for long-ctx 150 tok/s |

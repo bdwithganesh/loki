@@ -164,9 +164,9 @@ batch-2 merge (with background autosave): **565 unit/integration tests + 2 `loki
 567 passing test cases, 2 ignored helpers** (engine 336 passed + 1 ignored; GGUF 75 passed + 1
 ignored microbenchmark; CLI 13; tokenizer 7; registry 4; server 56; loki-io 74); RTX 4080 zero
 skips; `LOKI_GPU_ADAPTER=__no_such_adapter__` emits 82 skip lines at that point with all tests
-passing, including the 2 new CPU-only batch-2 tests. (After Phase 2C-1 + batch-3 merge + batch-3
-follow-ups: 585 + 2 doctests = 587, engine 356 passed + 1 ignored, 91 skip lines - see the
-Phase 2C-1 and batch-3 updates below.) Deferred at that point: remaining GGML types
+passing, including the 2 new CPU-only batch-2 tests. (After Phase 2C-2 Scope A + batch-3 merge +
+batch-3 follow-ups: 592 + 2 doctests = 594, engine 363 passed + 1 ignored, 95 skip lines - see the
+Phase 2C-1/2C-2 and batch-3 updates below.) Deferred at that point: remaining GGML types
 (TQ1_0/TQ2_0/PTQ1_0/NVFP4 were implemented by the batch-3 update below, leaving only legacy
 repacked layout variants and non-quant float/int), real batch-2 checkpoint benchmarks.
 
@@ -211,8 +211,8 @@ rejection, raw copy exact rows/padding, and planner labels. Workspace at batch-3
 (engine 339 passed + 1 ignored; GGUF 75 passed + 1 ignored microbenchmark; CLI 13; tokenizer 7;
 registry 4; server 56; loki-io 74); RTX 4080 zero skips; `LOKI_GPU_ADAPTER=__no_such_adapter__`
 emits 82 skip lines with all tests passing, including the 3 new CPU-only batch-3 tests. Current
-after the batch-3 follow-up test + Phase 2C-1: **585 + 2 = 587, engine 356 passed + 1 ignored,
-91 skip lines**. Remaining unsupported GGML types are only the legacy
+after Phase 2C-2 Scope A: **592 + 2 = 594, engine 363 passed + 1 ignored, 95 skip lines**.
+Remaining unsupported GGML types are only the legacy
 repacked SIMD-layout variants (`Q4_0_4_4`/`Q4_0_4_8`/`Q4_0_8_8`, `IQ4_NL_4_4`/`IQ4_NL_4_8`/
 `IQ4_NL_8_8`) and non-quant float/int types; real checkpoints and real-model benchmarks remain
 unavailable (all evidence synthetic).
@@ -233,7 +233,8 @@ f16/int8 KV (route weights 2.98e-8 edge / 5.96e-8 stress; GPU exp/sum order diff
 bit-exact across shard layouts);
 synthetic bench auto vs off recorded in `docs/MOE_GPU.md`; 2C-1 layer-pinned partial fast path
 was subsequently implemented (see next update); remaining 2C: MoE MD batching, LFU/prefetch/disk
-tier, multi-pair kernels.
+tier, fast-path grouping (2C-2b; the 2C-2 Scope A host-routed multi-row kernels were subsequently
+implemented).
 
 **Update - Phase 2C-1 implemented (layer-pinned partial fast path; see
 `docs/MOE_PHASE2C_DESIGN.md` and `docs/MOE_GPU.md` Phase 2C-1 section):** `MoeCachePlan`
@@ -260,15 +261,47 @@ vs single-shard partial bit-exact; mid bench Auto vs Off tokens identical, prefi
 ms (50% cache) / 36.80 vs 39.86 ms (25%), decode wall 83.88 vs 85.05 ms / 98.52 vs 100.62 ms, pure
 decode 303.4 vs 325.0 / 256.3 vs 263.2 tok/s (honest remaining-legacy dynamic-slot tradeoff;
 synthetic only; benchmark numbers unchanged by the audit fixes, bench JSON now also reports
-startup preload stats). Final merged workspace: **585 unit/integration tests + 2 `loki-io` doctests = 587
-passing test cases, 2 ignored helpers** (engine 356 passed + 1 ignored; GGUF 75 passed + 1 ignored
+startup preload stats). Final merged workspace: **592 unit/integration tests + 2 `loki-io` doctests = 594
+passing test cases, 2 ignored helpers** (engine 363 passed + 1 ignored; GGUF 75 passed + 1 ignored
 microbenchmark; CLI 13; tokenizer 7; registry 4; server 56; loki-io 74); RTX 4080 zero skips;
-`LOKI_GPU_ADAPTER=__no_such_adapter__` emits 91 skip lines with all tests passing; dense/paged
+`LOKI_GPU_ADAPTER=__no_such_adapter__` emits 95 skip lines with all tests passing; dense/paged
 regression (release `loki.exe` Qwen2.5-0.5B GPU f16 32-token SHA-256
 `0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30`, paged smoke byte-identical
-to dense) passes. Remaining deferred: 2C-2 multi-pair kernels, 2C-3 MoE MD batching,
-LFU/prefetch/disk tier, remaining GGML types (legacy repacked layout variants + non-quant
-float/int), real-model benchmarks/arch adapters.
+to dense) passes. Remaining deferred after Phase 2C-2 Scope A (below): 2C-2b fast-path grouping,
+2C-3 MoE MD batching, LFU/prefetch/disk tier, remaining GGML types (legacy repacked layout
+variants + non-quant float/int), real-model benchmarks/arch adapters.
+
+**Update - Phase 2C-2 Scope A implemented (multi-row weight reuse for host-routed batch; see
+`docs/MOE_PHASE2C_DESIGN.md` §12 and `docs/MOE_GPU.md` Phase 2C-2 section):** `ROW_TILE = 4`
+host `MOE_ROW_TILE`; `gate_up_rows`/`down_rows` appended to the 6 packed and all 28 raw shaders
+(raw helpers use `PairRows4`/`SumRows4`, scalar row bases, and pre-decoded 8-entry weight arrays
+with per-row dot loops for bit-exactness under Naga 0.20/driver FP contraction); `run_moe_ffn`
+dispatches rows entries with `z = ceil(pair_len/4)` for legacy host-routed batch groups with
+`pair_len > 1`, writing at original grouped pair indices (combine/weights/`pair_of` untouched);
+`MoePipelines` adds the two rows pipelines and `GpuMoe::new` shares one ShaderModule per unique
+source (1-2 module compiles per context); no new GPU buffers/params/bind layouts/planner math/
+flags; solo decode, fast dev batch/mixed paths, hybrid suffix, dense/paged unchanged.
+`MoePerfStats` adds serde-defaulted `batch_pair_groups`/`batch_pairs`/`batch_weight_passes`
+(per submitted batch wave; rows-off equality; solo/fast/hybrid 0; `/props.moe_perf`, bench JSON/
+label, phase `2C-2`). 7 new engine tests (3 CPU: tile ceiling/shader presence, route tile math
+including 4 synthetic cases, perf counters/serde defaults; 4 RTX GPU: packed f16/f32/q8 + raw
+Q4_K/Q6_K, Q8_0, Q1_0, IQ2_S + batch-3 NVFP4/TQ1_0/PTQ1_0 rows-on vs `TestMoeMultiRowOff`
+bit-exact + exact counters + solo decode 0 + uploads==misses; all 52 RAW_CASES f16 + 6 int8
+bit-exact; partial-pinned Auto `L=3,E=8,P=2,D=2`/Off fallback/complete-cache Auto fast batch
+`batch_*=0`; chunked 32+8/forced multishard+wave cap 2/int8 snapshot restore/injected pre-submit
+poison single- and two-wave counter semantics/hybrid solo), plus extended `moe_perf` test and
+updated batch-3 shader-wiring expectations (6 entries, 4 block-stride sites). Workspace final:
+**592 unit/integration + 2 `loki-io` doctests = 594 passing, 2 ignored helpers**; engine 363
+passed + 1 ignored; RTX 4080 zero skips; no-adapter 95 skip lines (91 + 4 new GPU tests; 3 new
+CPU tests pass without adapter); dense/paged regression SHA-256 `0668393e...` and paged 16-token
+smoke (158 B) identical to dense. Synthetic bench (baseline rows-off vs new rows-on, tokens and
+cache stats identical): `batch_pairs/batch_weight_passes` ~2.94-2.96x (mid raw/f16 prefill/decode
+auto 50/25 and off) and 2.87-2.91x (tiny); complete-cache Auto prefill (`tiny`, prompt 128)
+reports `batch_* = 0/0/0` with fast counters 20/80/20; end-to-end wall/prompt medians show no
+consistent gain (within ±3-8% noise; legacy path dominated by router sync/encode and partial-cache
+pack/upload) - weight-pass reduction is legacy-batch-layer-only and synthetic-only, no real-model
+claim. Remaining deferred: 2C-2b fast-path device grouping/dedupe, 2C-3 MoE MD batching,
+LFU/prefetch/disk tier, real-model benchmarks/arch adapters.
 
 **Update - Phase 2B-1 implemented (with audit follow-ups; see `docs/MOE_GPU.md` Phase 2B-1
 section):** added lock-free `MoePerfStats` counters
@@ -296,10 +329,11 @@ fallback 5.162/5.190/5.140 ms/tok with 16/188/166 real stalls (honest 1-slot rin
 fully resident decode within ±5% noise / small gains (mid raw 2.176 -> 2.095 -> 2.025 ms/tok)
 because host router readback sync and dense attention dominate; multi-slot mid e2e 341 -> 388 ->
 377 tok/s at 1 slot, 465 -> 522 -> 522 at 4 slots, with pure decode (`completion/sum(slot
-decode_ms)`) reported separately. 2B-2 device routing/resident fast path and 2C-1 layer-pinned
-partial fast path are covered by the updates above; remaining 2C items: 2C-2 multi-pair kernels,
-2C-3 MoE MD/coordinator batching, LFU/prefetch/disk expert tier, real-model benchmarks/arch
-adapters. The `qwen3moe`/`mixtral` host-routed path is otherwise unchanged.
+decode_ms)`) reported separately. 2B-2 device routing/resident fast path, 2C-1 layer-pinned
+partial fast path, and 2C-2 Scope A legacy host-routed multi-row batch kernels are covered by the
+updates above; remaining 2C items: 2C-2b fast-path grouping, 2C-3 MoE MD/coordinator batching,
+LFU/prefetch/disk expert tier, real-model benchmarks/arch adapters. The `qwen3moe`/`mixtral`
+host-routed path is otherwise unchanged.
 
 ## Target list
 

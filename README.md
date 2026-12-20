@@ -61,6 +61,11 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   layer-aligned, runs that prefix device-routed (no host syncs or cache lock) and keeps the
   remaining layers on the host-routed legacy loop; `/props.moe_perf` reports startup preload
   time/slots/bytes, and `--moe-fast-path off` disables partial pinning/preload and the fast path.
+  **Phase 2C-2 multi-row host-routed batch kernels** (`ROW_TILE = 4`) decode each expert weight
+  once per tile and reuse it across up to 4 token pairs of a routing group on the legacy batch
+  path, bit-exact per pair to the single-row kernels; `/props.moe_perf` adds
+  `batch_pair_groups`/`batch_pairs`/`batch_weight_passes` (solo decode, fast batches and the
+  hybrid suffix are unchanged; fast-path grouping remains deferred as 2C-2b).
 - **Speculative decoding** (opt-in, greedy): prompt-lookup n-grams plus an optional draft GGUF
   model (tokenizer-compatible), adaptive cost gate, batched verification on CPU/GPU/hybrid.
   Disabled automatically for constrained/logprobs/bias requests.
@@ -253,7 +258,7 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 585 unit/integration + 2 doctests = 587 tests (2 ignored helpers); GPU tests require an adapter (RTX 4080 verified), otherwise skip
+cargo test --workspace          # 592 unit/integration + 2 doctests = 594 tests (2 ignored helpers); GPU tests require an adapter (RTX 4080 verified), otherwise skip (95 skip lines)
 LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior
 cargo build --release -p loki-cli
 ```
@@ -274,9 +279,9 @@ GPU tests run on the real adapter when available and print skip messages when no
   a layer-aligned cache, or a deterministic prefix of GPU layers when a partial cache (or a
   complete key space that cannot be layer-aligned) fits at least one whole layer plus one dynamic
   slot (pinned layers are eagerly preloaded; remaining layers stay host-routed). Partial caches too
-  small for one whole layer stay on the legacy path; multi-pair / MTP-style multi-token weight
-  reuse (2C-2), MoE multi-slot batching (2C-3), and trace-driven hot-set/LFU expert selection
-  remain deferred.
+  small for one whole layer stay on the legacy path; legacy-batch multi-row weight reuse (2C-2
+  Scope A) is implemented for host-routed batch groups, while fast-path device grouping (2C-2b),
+  MoE multi-slot batching (2C-3), and trace-driven hot-set/LFU expert selection remain deferred.
 - **Raw GPU expert types:** 28 GGML block types are supported (see the MoE bullet above); the
   remaining GGML types are the legacy repacked layout variants (`Q4_0_4_4`, `Q4_0_4_8`,
   `Q4_0_8_8`, `IQ4_NL_4_4`, `IQ4_NL_4_8`, `IQ4_NL_8_8`, SIMD-layout variants of Q4_0/IQ4_NL) and

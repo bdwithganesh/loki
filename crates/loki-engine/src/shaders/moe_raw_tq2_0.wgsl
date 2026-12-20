@@ -335,3 +335,281 @@ fn down_dev(
         moe_tmp[dp.out_off + pair * dp.rows + row] = red[r * 32u];
     }
 }
+
+struct PairRows4 {
+    g0: f32,
+    u0: f32,
+    g1: f32,
+    u1: f32,
+    g2: f32,
+    u2: f32,
+    g3: f32,
+    u3: f32,
+};
+
+struct SumRows4 {
+    v0: f32,
+    v1: f32,
+    v2: f32,
+    v3: f32,
+};
+
+// Phase 2C-2 multi-row batch kernels: one workgroup processes a tile of
+// `ROW_TILE` consecutive expert pairs, decoding each weight once per k into
+// small local arrays and reusing it across the tile's rows. Each row runs the
+// same 8-step dot-product loop as the single-row `dot8_pair`/`dot8` helpers so
+// per-pair accumulation order and rounding stay bit-exact; the tile early
+// return and all barriers depend only on workgroup-uniform values.
+const ROW_TILE: u32 = 4u;
+
+fn dot8_pair_rows(gate_row: u32, up_row: u32, xb0: u32, xb1: u32, xb2: u32, xb3: u32, nrows: u32, gidx: u32) -> PairRows4 {
+    let b = gidx >> 8u;
+    let r = gidx & 255u;
+    let bo = b * 66u;
+    let d_g = f16_at(gate_row, bo + 64u);
+    let d_u = f16_at(up_row, bo + 64u);
+    let l = (r >> 5u) & 3u;
+    let chunk = r >> 7u;
+    let m = r & 31u;
+    let qoff = bo + chunk * 32u + m;
+    let g0 = u32_at(gate_row, qoff);
+    let g1 = u32_at(gate_row, qoff + 4u);
+    let u0 = u32_at(up_row, qoff);
+    let u1 = u32_at(up_row, qoff + 4u);
+    let sh = l * 2u;
+    var wg_v: array<f32, 8>;
+    var wu_v: array<f32, 8>;
+    var acc_g0: f32 = 0.0;
+    var acc_u0: f32 = 0.0;
+    var acc_g1: f32 = 0.0;
+    var acc_u1: f32 = 0.0;
+    var acc_g2: f32 = 0.0;
+    var acc_u2: f32 = 0.0;
+    var acc_g3: f32 = 0.0;
+    var acc_u3: f32 = 0.0;
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        let gw = select(g1, g0, k < 4u);
+        let uw = select(u1, u0, k < 4u);
+        let gcode = (gw >> ((k & 3u) * 8u + sh)) & 3u;
+        let ucode = (uw >> ((k & 3u) * 8u + sh)) & 3u;
+        let gval = (f32(gcode) - 1.0) * d_g;
+        let uval = (f32(ucode) - 1.0) * d_u;
+        wg_v[k] = gval;
+        wu_v[k] = uval;
+    }
+    if (0u < nrows) {
+        for (var kk: u32 = 0u; kk < 8u; kk = kk + 1u) {
+            let x = act[xb0 + gidx + kk];
+            acc_g0 = acc_g0 + wg_v[kk] * x;
+            acc_u0 = acc_u0 + wu_v[kk] * x;
+        }
+    }
+    if (1u < nrows) {
+        for (var kk: u32 = 0u; kk < 8u; kk = kk + 1u) {
+            let x = act[xb1 + gidx + kk];
+            acc_g1 = acc_g1 + wg_v[kk] * x;
+            acc_u1 = acc_u1 + wu_v[kk] * x;
+        }
+    }
+    if (2u < nrows) {
+        for (var kk: u32 = 0u; kk < 8u; kk = kk + 1u) {
+            let x = act[xb2 + gidx + kk];
+            acc_g2 = acc_g2 + wg_v[kk] * x;
+            acc_u2 = acc_u2 + wu_v[kk] * x;
+        }
+    }
+    if (3u < nrows) {
+        for (var kk: u32 = 0u; kk < 8u; kk = kk + 1u) {
+            let x = act[xb3 + gidx + kk];
+            acc_g3 = acc_g3 + wg_v[kk] * x;
+            acc_u3 = acc_u3 + wu_v[kk] * x;
+        }
+    }
+    return PairRows4(acc_g0, acc_u0, acc_g1, acc_u1, acc_g2, acc_u2, acc_g3, acc_u3);
+}
+
+fn dot8_rows(down_row: u32, xb0: u32, xb1: u32, xb2: u32, xb3: u32, nrows: u32, gidx: u32) -> SumRows4 {
+    let b = gidx >> 8u;
+    let r = gidx & 255u;
+    let bo = b * 66u;
+    let d = f16_at(down_row, bo + 64u);
+    let l = (r >> 5u) & 3u;
+    let chunk = r >> 7u;
+    let m = r & 31u;
+    let qoff = bo + chunk * 32u + m;
+    let w0 = u32_at(down_row, qoff);
+    let w1 = u32_at(down_row, qoff + 4u);
+    let sh = l * 2u;
+    var ws_v: array<f32, 8>;
+    var acc_s0: f32 = 0.0;
+    var acc_s1: f32 = 0.0;
+    var acc_s2: f32 = 0.0;
+    var acc_s3: f32 = 0.0;
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        let w = select(w1, w0, k < 4u);
+        let code = (w >> ((k & 3u) * 8u + sh)) & 3u;
+        let val = (f32(code) - 1.0) * d;
+        ws_v[k] = val;
+    }
+    if (0u < nrows) {
+        for (var kk: u32 = 0u; kk < 8u; kk = kk + 1u) {
+            acc_s0 = acc_s0 + ws_v[kk] * moe_act[xb0 + gidx + kk];
+        }
+    }
+    if (1u < nrows) {
+        for (var kk: u32 = 0u; kk < 8u; kk = kk + 1u) {
+            acc_s1 = acc_s1 + ws_v[kk] * moe_act[xb1 + gidx + kk];
+        }
+    }
+    if (2u < nrows) {
+        for (var kk: u32 = 0u; kk < 8u; kk = kk + 1u) {
+            acc_s2 = acc_s2 + ws_v[kk] * moe_act[xb2 + gidx + kk];
+        }
+    }
+    if (3u < nrows) {
+        for (var kk: u32 = 0u; kk < 8u; kk = kk + 1u) {
+            acc_s3 = acc_s3 + ws_v[kk] * moe_act[xb3 + gidx + kk];
+        }
+    }
+    return SumRows4(acc_s0, acc_s1, acc_s2, acc_s3);
+}
+
+@compute @workgroup_size(256)
+fn gate_up_rows(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid3: vec3<u32>,
+) {
+    let lid = lid3.x;
+    let lane = lid & 31u;
+    let r = lid >> 5u;
+    let row = (wgid.x + wgid.y * 65535u) * 8u + r;
+    let valid = row < p.rows;
+    let tile_base = wgid.z * ROW_TILE;
+    if (tile_base >= p.pair_len) {
+        return;
+    }
+    let nrows = min(ROW_TILE, p.pair_len - tile_base);
+    var x_bases: array<u32, ROW_TILE>;
+    for (var rr: u32 = 0u; rr < ROW_TILE; rr = rr + 1u) {
+        x_bases[rr] = 0u;
+    }
+    for (var rr: u32 = 0u; rr < nrows; rr = rr + 1u) {
+        let pair = p.pair_start + tile_base + rr;
+        let tok = route[p.token_ids_off + pair];
+        x_bases[rr] = p.in_off + tok * p.cols;
+    }
+    var sum_g: array<f32, ROW_TILE>;
+    var sum_u: array<f32, ROW_TILE>;
+    for (var rr: u32 = 0u; rr < ROW_TILE; rr = rr + 1u) {
+        sum_g[rr] = 0.0;
+        sum_u[rr] = 0.0;
+    }
+    if (valid) {
+        let gate_row = p.gate_off + row * p.row_words;
+        let up_row = p.up_off + row * p.row_words;
+        let chunks = (p.cols + 255u) >> 8u;
+        for (var c: u32 = 0u; c < chunks; c = c + 1u) {
+            let gidx = c * 256u + lane * 8u;
+            if (gidx < p.cols) {
+                let s = dot8_pair_rows(gate_row, up_row, x_bases[0], x_bases[1], x_bases[2], x_bases[3], nrows, gidx);
+                sum_g[0] = sum_g[0] + s.g0;
+                sum_u[0] = sum_u[0] + s.u0;
+                sum_g[1] = sum_g[1] + s.g1;
+                sum_u[1] = sum_u[1] + s.u1;
+                sum_g[2] = sum_g[2] + s.g2;
+                sum_u[2] = sum_u[2] + s.u2;
+                sum_g[3] = sum_g[3] + s.g3;
+                sum_u[3] = sum_u[3] + s.u3;
+            }
+        }
+    }
+    for (var rr: u32 = 0u; rr < nrows; rr = rr + 1u) {
+        red_g[lid] = sum_g[rr];
+        red_u[lid] = sum_u[rr];
+        workgroupBarrier();
+        var stride: u32 = 16u;
+        loop {
+            if (stride == 0u) {
+                break;
+            }
+            if (lane < stride) {
+                let idx = r * 32u + lane;
+                red_g[idx] = red_g[idx] + red_g[idx + stride];
+                red_u[idx] = red_u[idx] + red_u[idx + stride];
+            }
+            workgroupBarrier();
+            stride = stride >> 1u;
+        }
+        if (lane == 0u && valid) {
+            let gv = red_g[r * 32u];
+            let uv = red_u[r * 32u];
+            let pair = p.pair_start + tile_base + rr;
+            moe_act[p.out_off + pair * p.rows + row] = (gv / (1.0 + exp(-gv))) * uv;
+        }
+        workgroupBarrier();
+    }
+}
+
+@compute @workgroup_size(256)
+fn down_rows(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid3: vec3<u32>,
+) {
+    let lid = lid3.x;
+    let lane = lid & 31u;
+    let r = lid >> 5u;
+    let row = (wgid.x + wgid.y * 65535u) * 8u + r;
+    let valid = row < p.rows;
+    let tile_base = wgid.z * ROW_TILE;
+    if (tile_base >= p.pair_len) {
+        return;
+    }
+    let nrows = min(ROW_TILE, p.pair_len - tile_base);
+    var x_bases: array<u32, ROW_TILE>;
+    for (var rr: u32 = 0u; rr < ROW_TILE; rr = rr + 1u) {
+        x_bases[rr] = 0u;
+    }
+    for (var rr: u32 = 0u; rr < nrows; rr = rr + 1u) {
+        let pair = p.pair_start + tile_base + rr;
+        x_bases[rr] = pair * p.cols;
+    }
+    var sum: array<f32, ROW_TILE>;
+    for (var rr: u32 = 0u; rr < ROW_TILE; rr = rr + 1u) {
+        sum[rr] = 0.0;
+    }
+    if (valid) {
+        let down_row = p.gate_off + row * p.row_words;
+        let chunks = (p.cols + 255u) >> 8u;
+        for (var c: u32 = 0u; c < chunks; c = c + 1u) {
+            let gidx = c * 256u + lane * 8u;
+            if (gidx < p.cols) {
+                let s = dot8_rows(down_row, x_bases[0], x_bases[1], x_bases[2], x_bases[3], nrows, gidx);
+                sum[0] = sum[0] + s.v0;
+                sum[1] = sum[1] + s.v1;
+                sum[2] = sum[2] + s.v2;
+                sum[3] = sum[3] + s.v3;
+            }
+        }
+    }
+    for (var rr: u32 = 0u; rr < nrows; rr = rr + 1u) {
+        red[lid] = sum[rr];
+        workgroupBarrier();
+        var stride: u32 = 16u;
+        loop {
+            if (stride == 0u) {
+                break;
+            }
+            if (lane < stride) {
+                let idx = r * 32u + lane;
+                red[idx] = red[idx] + red[idx + stride];
+            }
+            workgroupBarrier();
+            stride = stride >> 1u;
+        }
+        if (lane == 0u && valid) {
+            let pair = p.pair_start + tile_base + rr;
+            moe_tmp[pair * p.rows + row] = red[r * 32u];
+        }
+        workgroupBarrier();
+    }
+}

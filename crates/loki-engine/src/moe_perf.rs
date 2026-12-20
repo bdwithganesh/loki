@@ -9,6 +9,9 @@
 //! `fast_*` fields count the Phase 2B-2 complete and Phase 2C-1 layer-pinned
 //! partial device-routed fast path; in mixed partial calls the legacy suffix
 //! still counts `router_syncs`/`ffn_submits`/`wave_submits` alongside `fast_*`.
+//! `batch_*` fields count legacy host-routed batch groups and the weight
+//! passes dispatched for them by the Phase 2C-2 multi-row kernels (solo
+//! decode, device-routed fast batches and hybrid suffix calls contribute 0).
 //! `preload_*` fields report the one-time eager Phase 2C-1 pinned-layer preload
 //! at context creation (always collected, not gated by `LOKI_MOE_PROFILE`).
 
@@ -84,6 +87,16 @@ pub struct MoePerfStats {
     /// Bytes written by eager pinned-layer preload (`preload_slots *
     /// slot_bytes`; 0 otherwise).
     pub preload_bytes: u64,
+    /// Legacy host-routed batch expert groups dispatched via `run_moe_ffn`
+    /// (`batch_mode = true`, Phase 2C-2). Solo decode, device-routed fast
+    /// batches and hybrid suffix calls contribute 0.
+    pub batch_pair_groups: u64,
+    /// Expert pairs covered by those legacy batch groups (`Σ pair_len`).
+    pub batch_pairs: u64,
+    /// Weight passes actually dispatched for those groups: one pass per tile
+    /// of up to 4 pairs (`Σ ceil(pair_len / 4)` with multi-row dispatch, or
+    /// `Σ pair_len` when multi-row dispatch is disabled). Always `<= batch_pairs`.
+    pub batch_weight_passes: u64,
 }
 
 /// Whether an environment value enables profiling (`None`, empty, `0`,
@@ -142,6 +155,9 @@ pub(crate) struct MoePerfAccum {
     preload_ns: AtomicU64,
     preload_slots: AtomicU64,
     preload_bytes: AtomicU64,
+    batch_pair_groups: AtomicU64,
+    batch_pairs: AtomicU64,
+    batch_weight_passes: AtomicU64,
 }
 
 impl MoePerfAccum {
@@ -210,6 +226,14 @@ impl MoePerfAccum {
         Self::add(&self.preload_bytes, bytes);
     }
 
+    /// Legacy host-routed batch wave accounting (Phase 2C-2): groups, pairs
+    /// and weight passes dispatched by one submitted batch wave.
+    pub(crate) fn add_batch_rows(&self, groups: u64, pairs: u64, weight_passes: u64) {
+        Self::add(&self.batch_pair_groups, groups);
+        Self::add(&self.batch_pairs, pairs);
+        Self::add(&self.batch_weight_passes, weight_passes);
+    }
+
     pub(crate) fn add_ring_misses(&self, n: u64) {
         Self::add(&self.upload_ring_misses, n);
     }
@@ -253,6 +277,9 @@ impl MoePerfAccum {
             preload_ns: load(&self.preload_ns),
             preload_slots: load(&self.preload_slots),
             preload_bytes: load(&self.preload_bytes),
+            batch_pair_groups: load(&self.batch_pair_groups),
+            batch_pairs: load(&self.batch_pairs),
+            batch_weight_passes: load(&self.batch_weight_passes),
         }
     }
 }
@@ -298,6 +325,9 @@ mod tests {
         acc.note_fast_call(2);
         acc.note_fast_submit();
         acc.note_preload(700, 16, 4096);
+        acc.add_batch_rows(3, 10, 5);
+        acc.add_batch_rows(2, 4, 3);
+        acc.add_batch_rows(0, 0, 0);
         let st = acc.snapshot();
         assert_eq!(st.router_syncs, 2);
         assert_eq!(st.ffn_submits, 1);
@@ -319,6 +349,9 @@ mod tests {
         assert_eq!(st.preload_ns, 700);
         assert_eq!(st.preload_slots, 16);
         assert_eq!(st.preload_bytes, 4096);
+        assert_eq!(st.batch_pair_groups, 5);
+        assert_eq!(st.batch_pairs, 14);
+        assert_eq!(st.batch_weight_passes, 8);
 
         let json = serde_json::to_value(&st).unwrap();
         assert_eq!(json["router_syncs"], 2);
@@ -335,18 +368,28 @@ mod tests {
         assert_eq!(json["preload_ns"], 700);
         assert_eq!(json["preload_slots"], 16);
         assert_eq!(json["preload_bytes"], 4096);
+        assert_eq!(json["batch_pair_groups"], 5);
+        assert_eq!(json["batch_pairs"], 14);
+        assert_eq!(json["batch_weight_passes"], 8);
         let back: MoePerfStats = serde_json::from_value(json).unwrap();
         assert_eq!(back, st);
-        // Legacy/partial JSON defaults missing fields (including preload_*).
+        // Legacy/partial JSON defaults missing fields (including preload_* and
+        // the Phase 2C-2 batch_* counters).
         let partial: MoePerfStats = serde_json::from_str(r#"{"router_syncs":7}"#).unwrap();
         assert_eq!(partial.router_syncs, 7);
         assert_eq!(partial.wave_submits, 0);
         assert_eq!(partial.preload_ns, 0);
         assert_eq!(partial.preload_slots, 0);
         assert_eq!(partial.preload_bytes, 0);
+        assert_eq!(partial.batch_pair_groups, 0);
+        assert_eq!(partial.batch_pairs, 0);
+        assert_eq!(partial.batch_weight_passes, 0);
         let legacy_value = serde_json::to_value(&partial).unwrap();
         assert_eq!(legacy_value["preload_ns"], 0);
         assert_eq!(legacy_value["preload_slots"], 0);
         assert_eq!(legacy_value["preload_bytes"], 0);
+        assert_eq!(legacy_value["batch_pair_groups"], 0);
+        assert_eq!(legacy_value["batch_pairs"], 0);
+        assert_eq!(legacy_value["batch_weight_passes"], 0);
     }
 }

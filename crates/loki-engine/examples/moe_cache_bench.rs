@@ -1,4 +1,4 @@
-//! Synthetic MoE GPU benchmark (Phase 2B/2B-1/2B-2/2C-1).
+//! Synthetic MoE GPU benchmark (Phase 2B/2B-1/2B-2/2C-1/2C-2).
 //!
 //! All fixtures are synthetic `qwen3moe` GGUFs (byte ASCII tokenizer, dense
 //! F16 attention/router, mixed raw Q4_K gate/up + Q6_K down experts) written
@@ -255,6 +255,13 @@ fn perf_delta(before: &MoePerfStats, after: &MoePerfStats) -> MoePerfStats {
         preload_ns: after.preload_ns.saturating_sub(before.preload_ns),
         preload_slots: after.preload_slots.saturating_sub(before.preload_slots),
         preload_bytes: after.preload_bytes.saturating_sub(before.preload_bytes),
+        batch_pair_groups: after
+            .batch_pair_groups
+            .saturating_sub(before.batch_pair_groups),
+        batch_pairs: after.batch_pairs.saturating_sub(before.batch_pairs),
+        batch_weight_passes: after
+            .batch_weight_passes
+            .saturating_sub(before.batch_weight_passes),
     }
 }
 
@@ -602,7 +609,7 @@ fn run() -> Result<(), String> {
             let pinned_layers = initial_cache.pinned_layers.unwrap_or(0);
             let pinned_slots = initial_cache.pinned_slots.unwrap_or(0);
             let label = format!(
-                "SYNTHETIC preset={} mode={} format={} fast_path={} slots={} cache_frac={}% pool_mib={} requested_pool_slots={} effective_pool_slots={}/{} pinned_layers={} pinned_slots={} preload={}slots/{}KiB/{:.2}ms upload_ring={}slots/{}KiB total_cache_mib={:.2} key_bytes={}",
+                "SYNTHETIC preset={} mode={} format={} fast_path={} slots={} cache_frac={}% pool_mib={} requested_pool_slots={} effective_pool_slots={}/{} pinned_layers={} pinned_slots={} preload={}slots/{}KiB/{:.2}ms upload_ring={}slots/{}KiB total_cache_mib={:.2} key_bytes={} batch_pair_groups={} batch_pairs={} batch_weight_passes={}",
                 spec.name,
                 mode,
                 cli.format,
@@ -621,7 +628,10 @@ fn run() -> Result<(), String> {
                 ring_slots,
                 ring_bytes / 1024,
                 total_cache_mib,
-                slot_bytes
+                slot_bytes,
+                records[0].perf.batch_pair_groups,
+                records[0].perf.batch_pairs,
+                records[0].perf.batch_weight_passes
             );
             if cli.json {
                 let runs_json: Vec<_> = records
@@ -658,6 +668,9 @@ fn run() -> Result<(), String> {
                     "median_host_pack_copy_ms": med_pack_ms,
                     "median_host_upload_submit_ms": med_upload_ms,
                     "median_host_ffn_encode_submit_ms": med_ffn_ms,
+                    "batch_pair_groups": records[0].perf.batch_pair_groups,
+                    "batch_pairs": records[0].perf.batch_pairs,
+                    "batch_weight_passes": records[0].perf.batch_weight_passes,
                     "generated_tokens": generated_tokens,
                     "cache_after": engine.moe_cache_stats(),
                     "perf_after": engine.moe_perf_stats(),
@@ -747,7 +760,7 @@ fn run() -> Result<(), String> {
             serde_json::to_string_pretty(&json!({
                 "tool": "moe_cache_bench",
                 "synthetic": true,
-                "phase": "2C-1",
+                "phase": "2C-2",
                 "results": json_results,
             }))
             .map_err(|e| e.to_string())?

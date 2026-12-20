@@ -1,14 +1,23 @@
-# MoE Hybrid GPU Execution + Host-Authoritative Expert Cache (Phase 1 + Phase 2A Raw Experts + Phase 2B-1/2B-2 + Low-Bit and Batch-2/3 Raw Experts + Phase 2C-1 Layer-Pinned Partial Fast Path)
+# MoE Hybrid GPU Execution + Host-Authoritative Expert Cache (Phase 1 + Phase 2A Raw Experts + Phase 2B-1/2B-2 + Low-Bit and Batch-2/3 Raw Experts + Phase 2C-1 Layer-Pinned Partial Fast Path + Phase 2C-2 Multi-Row Host-Routed Batch Kernels)
 
 Status: **Phase 1, Phase 2A raw GGML expert storage (28 raw types: six original + nine low-bit +
 nine batch-2 + four batch-3), Phase 2B-1 (performance counters/profiling, synthetic MoE bench fixtures, 8-row x
 32-lane x 8-value raw WGSL kernels, and the mapped upload ring, including audit follow-ups),
-Phase 2B-2 (device-side routing + fully-resident fast path), and Phase 2C-1 (layer-pinned partial
-fast path under the existing `--moe-fast-path auto|off`) are implemented.** Phase 2C-1 pins a
+Phase 2B-2 (device-side routing + fully-resident fast path), Phase 2C-1 (layer-pinned partial
+fast path under the existing `--moe-fast-path auto|off`), and Phase 2C-2 Scope A (row-tile-4
+multi-row kernels for legacy host-routed batch groups, bit-exact per pair, with additive
+`batch_*` perf counters) are implemented.** Phase 2C-1 pins a
 deterministic prefix of GPU layers as eagerly preloaded static blocks when the complete expert
 cache does not fit or cannot be layer-aligned, runs that prefix device-routed with no host sync /
 no cache lock, and leaves the remaining layers on the unchanged host-routed legacy path; `/props.moe_perf`
 reports startup `preload_ns`/`preload_slots`/`preload_bytes`; no WGSL/raw/param/planner-math changes.
+Phase 2C-2 Scope A appends `ROW_TILE = 4` `gate_up_rows`/`down_rows` entries to the packed and all
+28 raw shaders and dispatches them for host-routed batch groups with `pair_len > 1` (outputs stay
+at the original grouped pair index, so combine/weights/params/bind groups are untouched; solo
+decode, fast batches and hybrid suffix are unchanged); `batch_pair_groups`/`batch_pairs`/
+`batch_weight_passes` report the weight-pass reduction (`~2.9-3.0x` fewer passes on legacy-batch
+layers in synthetic fixtures; end-to-end synthetic wall results are within noise because host
+router syncs/uploads dominate).
 Phase 1 covers existing `qwen3moe` and `mixtral` semantics on the GPU
 backend with packed `f16`/`f32`/`q8_0` expert storage. Phase 2A adds raw GGML expert slots
 (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q4_0`, `Q5_0`, low-bit `Q2_K`, `Q3_K`, `MXFP4`, `IQ2_XXS`,
@@ -2517,7 +2526,8 @@ calls fail closed.
 
 Verification (audit follow-up): `cargo fmt --all -- --check`; `cargo check --workspace
 --all-targets` and `cargo check -p loki-engine --features fixtures --all-targets` (zero warnings);
-`cargo test --workspace` (final merged tree): **585 unit/integration tests passed + 2 `loki-io`
+`cargo test --workspace` (Phase 2C-1 merged tree; final Phase 2C-2 counts are in the Phase 2C-2
+section below): **585 unit/integration tests passed + 2 `loki-io`
 doctests = 587 passing test cases, 2 ignored helpers** (engine 356 passed + 1 ignored; GGUF 74 unit
 + 1 integration + 1 ignored microbenchmark = 75 passed + 1 ignored; CLI 13; tokenizer 7; registry
 4; server 56; loki-io 74). RTX 4080: zero skips. `LOKI_GPU_ADAPTER=__no_such_adapter__`: all pass
@@ -2560,9 +2570,11 @@ Dense/paged code paths were not modified.
 
 ### Remaining deferred 2C work / limits
 
-- **2C-2 multi-pair/multi-row weight reuse**: dev batch kernels still run one workgroup per pair
-  (`grid z = b*topk`), re-reading/re-decoding repeated experts per pair; grouping/bucket kernels
-  and multi-row `gate_up_rows`/`down_rows` entries are deferred.
+- **2C-2b fast-path grouping/dedupe (deferred)**: fast batch kernels (`moe_batch_fast`/
+  `moe_batch_mixed`, `gate_up_dev`/`down_dev`) still run one workgroup per pair (`grid z = b*topk`)
+  and re-read weights per repeated expert; device-side grouping/prefix sums is deferred. Scope A
+  legacy host-routed multi-row kernels (`gate_up_rows`/`down_rows`, `ROW_TILE = 4`) are implemented
+  in the Phase 2C-2 section below (`docs/MOE_PHASE2C_DESIGN.md` §12).
 - **2C-3 MoE multi-slot decode batching**: `try_enable_md` still returns for MoE (needs shared
   KV/attention arena, cross-slot barriers, cross-slot expert grouping); deferred.
 - Partial caches that fit fewer than `E+1` slots (no whole layer + one dynamic slot), `cap_per_shard
@@ -2591,3 +2603,119 @@ Dense/paged code paths were not modified.
   full-prefix `D=1` wave-cap deltas tightened (decode exactly 2 waves; verify rows=1 exactly 2);
   planner tests cover `pinned_shards > base_shards` and `base_shards > pinned_shards` (extra shard
   nonempty) plus `E=1/2`/larger-`L` property sweeps; mid-call legacy-suffix poison hooks verified.
+
+## Phase 2C-2 - Multi-Row Weight Reuse for Host-Routed Batch (Scope A)
+
+Status: **implemented** on branch `feat/moe-2c2-rows` (based on master `0729428`). Full design,
+deviations, and test matrix are in `docs/MOE_PHASE2C_DESIGN.md` §12; this section records the
+GPU-visible behavior and synthetic measurements.
+
+### Design summary
+
+- Host `MOE_ROW_TILE = 4` / shader `const ROW_TILE: u32 = 4u;`; `moe_row_tiles(pair_len) =
+  ceil(pair_len / 4).max(1)`; `#[cfg(test)] TestMoeMultiRowOff` RAII override forces rows-off.
+- `run_moe_ffn` dispatches `gate_up_rows`/`down_rows` with `z = moe_row_tiles(pair_len)` for legacy
+  batch groups with `pair_len > 1` (when `batch_mode` and not overridden); single-pair groups,
+  solo decode (`batch_mode = false`), hybrid suffix, and fast batch/dev paths keep the existing
+  pipelines and `z`. Group pair ranges are never split across waves; each tile writes at
+  `pair_start + tile*4 + r`, so combine/weights/`pair_of` and all parameter/bind layouts are
+  byte-identical. No new GPU buffers, params, alignments, planner math, or CLI/config flags.
+- `MoePipelines` adds `gate_up_rows`/`down_rows`; `GpuMoe::new` builds one `ShaderModule` per
+  unique source (raw gate/down reuse when types match) and creates the single-row, dev and rows
+  entry pipelines from it (1-2 module compilations per context instead of 4).
+- Packed `moe_gate_up_{f16,f32,q8}.wgsl`/`moe_down_{f16,f32,q8}.wgsl` append `ROW_TILE` and
+  `gate_up_rows`/`down_rows`: weights (or Q8_0 blocks/scales) load/unpack once per column/chunk and
+  feed an inner `r < nrows` loop, followed by sequential per-row tree reductions reusing
+  `red_g`/`red_u`/`red` with the same per-pair order as `main`.
+- All 28 `moe_raw_*.wgsl` append `PairRows4`/`SumRows4`, `ROW_TILE`, `dot8_pair_rows`/`dot8_rows`,
+  `gate_up_rows`/`down_rows`. Each helper decodes its per-type weight block once per `k` into local
+  8-entry arrays and runs the original 8-step dot loop per active row (same accumulation order as
+  `dot8_pair`/`dot8`); entries keep 8 rows x 32 lanes/workgroup, WG-uniform tile early return,
+  per-row reductions over `red_g`/`red_u`/`red` (stride 16..1) and `row < p.rows` guards.
+  Deviations from the initial sketch: raw helpers pass four scalar row bases and return
+  `PairRows4`/`SumRows4` structs (Naga 0.20 rejects dynamic indexing of array parameters/values),
+  and the pre-decode + per-row-loop layout is required for bit-exactness (single-loop four-row
+  accumulation drifted 1-3 ULP on the RTX 4080 Vulkan driver). Existing entries are untouched.
+- `MoePerfStats` adds serde-defaulted `batch_pair_groups`, `batch_pairs`, `batch_weight_passes`
+  (always collected; `/props.moe_perf`, bench summary JSON/SYNTHETIC label, bench `"phase":
+  "2C-2"`). Counters accumulate per batch wave only after `queue.submit` succeeds: groups +=
+  `wave.len()`, pairs += `Σ pair_len`, passes += `Σ z` actually dispatched (`ceil(pair_len/4)`
+  rows-on, `pair_len` under single-row/override). Failed waves do not count; solo/fast/hybrid calls
+  contribute 0. Rows-on `passes < pairs` whenever any group has >1 pair; rows-off equality.
+
+### Bit-exact contract and tests
+
+Rows-on vs `TestMoeMultiRowOff` rows-off outputs are bit-exact (`assert_bits_eq`) for packed
+f16/f32/q8 and all 28 raw types, prefill 32 and verify rows 1..=8, full and 1-slot budgets, f16
+and int8 KV, chunked 32+8, forced multishard + wave cap 2, int8 snapshot/restore, partial-pinned
+Auto legacy suffix (`L=3,E=8,P=2,D=2`: fast-prefix counters unchanged; `batch_weight_passes <
+batch_pairs` on the legacy layer), complete-cache Auto fast batch (`batch_*` delta 0), `Off`
+fallback, and poisoned pre-submit failure waves (no batch counters for the failing wave; earlier
+submitted wave counted exactly). Hybrid has no batch bind groups and contributes `batch_* = 0`.
+Cache stats are identical rows-on/off; `uploads == misses`.
+
+New engine tests (7: 3 CPU + 4 GPU in `gpu_moe.rs::tests_rows`):
+`moe_row_tiles_ceiling_and_shader_tile_match`, `batch_row_group_math_from_plan_layer_routes`,
+`perf_accum_batch_rows_serde_defaults`, `moe_gpu_batch_rows_bit_exact_vs_single_row_and_counts`,
+`moe_gpu_batch_rows_all_raw_cases_bit_exact`,
+`moe_gpu_batch_rows_mixed_partial_pinned_and_fast_batch`, and
+`moe_gpu_batch_rows_chunked_multishard_multiwave_poison_snapshot`; the existing `moe_perf`
+accum/serde test and the batch-3 shader-wiring expectations (6 entries, 4 block-stride sites) were
+updated. Final tree: **592 unit/integration tests + 2 `loki-io` doctests = 594 passing test cases,
+2 ignored helpers** (engine 363 passed + 1 ignored; GGUF 75 passed + 1 ignored; CLI 13;
+tokenizer 7; registry 4; server 56; loki-io 74). RTX 4080 zero skips; no-adapter
+`LOKI_GPU_ADAPTER=__no_such_adapter__` emits **95 skip lines** (+4 new GPU tests) with all tests
+passing. Dense/paged regression on release `loki.exe`: dense 32-token stdout 296-byte UTF-16LE
+SHA-256 `0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30`; paged 16-token smoke
+(158 bytes) byte-identical to dense.
+
+### Synthetic measurements (RTX 4080 Vulkan, release `moe_cache_bench`)
+
+Baseline = saved pre-2C-2 binary (rows-off); new = rows-on. Synthetic fixtures only; generated
+tokens and cache stats identical across baseline/new. `batch_*` are per measured run (legacy
+batch layers only); 3-run/5-run and 3-trial x 9-run interleaved runs; medians in ms:
+
+| Scenario (preset, mode, format, fast-path, cache-frac) | Rows-off | Rows-on | `batch` (groups, pairs, passes) / ratio | Fast c/l/s |
+|---|---:|---:|---|---|
+| mid raw prefill auto 50% | 28.44 | 30.14 | (137, 640, 218) / 2.94x | 10/30/10 |
+| mid raw prefill auto 25% | 36.60 | 38.05 | (190, 896, 304) / 2.95x | 10/10/10 |
+| mid raw prefill off 50% | 40.21 | 40.22 | (213, 1024, 346) / 2.96x | 0 |
+| mid raw prefill off 25% | 39.46 | 38.22 | (213, 1024, 346) / 2.96x | 0 |
+| mid raw prefill off 100% (p32) | 12.83 | 13.21 | (213, 1024, 346) / 2.96x | 0 |
+| mid f16 prefill auto 50% | 327.90 | 335.00 | (137, 640, 218) / 2.94x | 6/18/6 |
+| mid f16 prefill auto 25% | 447.87 | 447.72 | (190, 896, 304) / 2.95x | 6/6/6 |
+| mid f16 prefill off 50% | 502.29 | 502.21 | (213, 1024, 346) / 2.96x | 0 |
+| mid f16 prefill off 25% | 500.24 | 500.84 | (213, 1024, 346) / 2.96x | 0 |
+| mid raw decode auto 50% | 84.44 | 82.47 | (137, 640, 218) / 2.94x | 96/288/96 |
+| mid raw decode auto 25% | 98.58 | 97.22 | (190, 896, 304) / 2.95x | 96/96/96 |
+| mid raw decode off 50% | 83.69 | 82.53 | (213, 1024, 346) / 2.96x | 0 |
+| mid raw decode off 25% | 96.85 | 97.05 | (213, 1024, 346) / 2.96x | 0 |
+| tiny raw prefill auto 100% (p128, complete) | 12.34 | 12.81 | (0, 0, 0) | 20/80/20 |
+| tiny raw prefill off 100% (p128) | 14.35 | 15.45 | (220, 1024, 357) / 2.87x | 0 |
+| tiny f16 prefill auto 100% (p128, complete) | 14.45 | 14.88 | (0, 0, 0) | 20/80/20 |
+| tiny f16 prefill off 100% (p128) | 16.27 | 16.34 | (220, 1024, 357) / 2.87x | 0 |
+
+Cache misses == uploads in every case and identical between baseline/new: mid raw prefill
+auto 50% 1466/evict 1338, auto 25% 1932/evict 1868, off 50% 2130/evict 2002, off 25%
+2130/evict 2066; mid f16 prefill auto 50% 918/evict 790, auto 25% 1172/evict 1108, off both
+1278/evict 1150 and 1214; mid raw decode auto 50% 2372/evict 2244, auto 25% 3171/evict 3107,
+off 50% 2173/evict 2045, off 25% 3055/evict 2991; tiny complete 64/evict 0. Complete-cache Auto
+prefill (`tiny`, prompt 128) runs `moe_batch_fast` and reports `batch_* = 0` (fast counters
+20/80/20), as documented. Decode per-token regression was within noise across rows-on/off
+(mid raw auto 50% 3.34→3.18 ms/tok, auto 25% 3.71→3.75, off 50% 3.10→3.02, off 25% 3.53→3.71).
+
+Honest reading: the deterministic effect is **~2.9-3.0x fewer weight passes on legacy-batch
+layers only** (2.94-2.96x mid, 2.87-2.91x tiny); synthetic end-to-end wall/prompt time showed
+no consistent gain because legacy host-routed execution is dominated by per-layer router
+readback/encode and, at partial cache, pack/upload; repeated/interleaved runs varied ±3-8% in
+both directions. Synthetic-only smoke evidence; no real-checkpoint claim.
+
+### Deferred 2C-2b and non-goals
+
+Fast-path device grouping/dedupe (`moe_group.wgsl` with route_bgl bindings 0/1/2, route buffer
+4→6 sections, `sorted_pairs`/`tile_len`, `gate_up_dev_rows`/`down_dev_rows`, one extra dispatch
+per fast layer; trigger only after Scope A + batch-3 merge if fast-batch weight passes matter) is
+deferred with 2C-3 MoE MD batching; see `docs/MOE_PHASE2C_DESIGN.md` §12.6-12.7. Non-goals: no
+fast-path/solo multi-row or grouping, no MoE MD, no new quant types/arithmetic, no buffers/params/
+bind-group/planner-math/flags changes, no real-arch adapters/MTP/disk tier/LFU, no real-checkpoint
+claims, no dense/paged changes.

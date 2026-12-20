@@ -51,9 +51,11 @@ weights 2.98e-8 edge / 5.96e-8 boundaries+stress; solo ~3.6e-7); fast-vs-fast bi
 contract. **2C-1 (layer-pinned partial fast path) is implemented on branch
 `feat/moe-2c-pinned` (including complete keyspaces that fail layer alignment but can hold whole
 layers, eager-preload `preload_ns`/`preload_slots`/`preload_bytes` observability, and audit
-follow-up fixes) — see [`docs/MOE_PHASE2C_DESIGN.md`](MOE_PHASE2C_DESIGN.md); 2C-2/2C-3
-(multi-pair kernels, MoE MD batching), LFU/trace-driven hot set, disk tier, and remaining 2C work
-remain deferred.**
+follow-up fixes) — see [`docs/MOE_PHASE2C_DESIGN.md`](MOE_PHASE2C_DESIGN.md); 2C-2 Scope A
+legacy host-routed multi-row batch kernels (`ROW_TILE = 4`, bit-exact per pair, additive
+`batch_*` counters; see section 12 of the same document) are implemented on branch
+`feat/moe-2c2-rows`; 2C-2b fast-path grouping, 2C-3 MoE MD batching, LFU/trace-driven hot set,
+disk tier, and remaining 2C work remain deferred.**
 
 ## 1. Bottleneck analysis (code-grounded; synthetic bench confirms)
 
@@ -237,11 +239,14 @@ KV f16/int8, hybrid, verify rows, chunked prefill, multi-slot
   (`MOE_RAW_TABLES_BYTES`; 8,480 u32 words); batch-3 adds no table regions (same 8,480 words /
   33,920 B).
 
-### 2C deferred (2C-1 implemented separately; 2C-2/2C-3 below still deferred)
+### 2C deferred (2C-1 and 2C-2 Scope A implemented separately; 2C-2b/2C-3 below still deferred)
 Layer-pinned partial fast path (pinned layers in layer-aligned static blocks, remaining cache
-LRU; same kernels) was implemented as Phase 2C-1 in `docs/MOE_PHASE2C_DESIGN.md`; remaining:
-multi-slot MoE MD batching (shared arena + coordinator + run_moe_wave_ffn),
-multi-pair dev/batch raw kernels (up to 8 token rows reuse decoded weights), LFU/hot pinning
+LRU; same kernels) was implemented as Phase 2C-1 in `docs/MOE_PHASE2C_DESIGN.md`; Phase 2C-2
+Scope A (row-tile-4 multi-row `gate_up_rows`/`down_rows` kernels for legacy host-routed batch
+groups, bit-exact per pair, `batch_*` counters) was implemented in section 12 of the same
+document on branch `feat/moe-2c2-rows`. Remaining: 2C-2b fast-path device grouping/dedupe
+(`moe_group.wgsl`, 6-section route buffer, `gate_up_dev_rows`/`down_dev_rows`),
+multi-slot MoE MD batching (shared arena + coordinator + run_moe_wave_ffn), LFU/hot pinning
 (needs real traces), disk expert tier (`loki-io`), real-arch adapters (shared experts, sigmoid/
 group routing, MLA, dense lead layers, per-layer widths).
 

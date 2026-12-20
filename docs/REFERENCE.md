@@ -76,8 +76,10 @@ natively on the CPU and GPU (wgpu/WGSL) with no C++ or CUDA dependencies. See
   logic are shared. Solo decode, chunked batch prefill, speculative verify rows, hybrid GPU suffix,
   f16/int8 KV, multi-slot (MD disabled for MoE), and KV snapshots/prompt caches are supported. MoE +
   paged KV (`--kv-page-dir`) is rejected in Phase 1/2A; remaining raw GGML types are only legacy
-  repacked layout variants (Q4_0_4_4/4_8/8_8, IQ4_NL_4_4/4_8/8_8) and non-quant float/int; 2C-2
-  multi-pair kernels, 2C-3 MoE MD batching, trace-driven hot-set/LFU policy, disk expert tiers, and
+  repacked layout variants (Q4_0_4_4/4_8/8_8, IQ4_NL_4_4/4_8/8_8) and non-quant float/int; Phase 2C-2
+  Scope A legacy host-routed multi-row batch kernels (`ROW_TILE = 4`, bit-exact per pair, additive
+  `batch_*` counters; `docs/MOE_PHASE2C_DESIGN.md` §12) are implemented; 2C-2b fast-path grouping,
+  2C-3 MoE MD batching, trace-driven hot-set/LFU policy, disk expert tiers, and
   real-arch MoE adapters remain deferred, along with CPU MoE AVX2-fused gate+up, multi-token quant
   row-reuse, and real-model benchmarks; see
   [docs/MOE_GPU.md](MOE_GPU.md). CPU MoE grouped/batched prefill+verify, hybrid-prefix batching
@@ -897,8 +899,8 @@ prefill median 165.304 → 45.339 ms (**3.65×**; 1.125 → 0.308 ms/token), dec
 27.657 ms (**2.69×**; 860.3 → 2314.1 tok/s), and 16 greedy tokens identical between baseline and new
 binaries. All CPU MoE parity assertions are bit-exact (`f32::to_bits`) across `qwen3moe`/`mixtral`,
 F32/Q8_0/Q4_K sources, f16/int8 KV, prompt chunks/tails, speculative verify, prompt-cache and
-snapshots; final merged workspace: 585 unit/integration tests + 2 `loki-io` doctests = 587 passing
-test cases (2 ignored helpers; engine 356 passed + 1 ignored, 91 no-adapter skip lines; see
+snapshots; final merged workspace: 592 unit/integration tests + 2 `loki-io` doctests = 594 passing
+test cases (2 ignored helpers; engine 363 passed + 1 ignored, 95 no-adapter skip lines; see
 Testing below). Synthetic numbers
 only — no real MoE checkpoint is on disk yet. Dense regression `bench qwen2.5-0.5b-instruct
 --device cpu --max-tokens 64 --ctx-size 512 --runs 3` (two baseline-vs-new pairs on a noisy shared
@@ -1534,11 +1536,16 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   bit-exact (complete worst 4.334e-4 across all 58 storage cases x f16/int8 KV; partial mixed tests
   use 2e-3 synthetic tolerance + greedy argmax equality, measured solo partial diffs
   2.4e-7..1.2e-5; fast-vs-fast and multishard vs single-shard partial are bit-exact); host-router
-  readback still dominates legacy partial-cache runs. Remaining raw GGML types are only legacy
-  repacked layout variants (Q4_0_4_4/4_8/8_8, IQ4_NL_4_4/4_8/8_8) and non-quant float/int; 28 raw
-  types are implemented. Deferred: 2C-2 multi-pair kernels, 2C-3 MoE MD batching,
-  LFU/prefetch/disk tier, and real-arch adapters (shared experts, sigmoid/group routing, MLA,
-  dense lead layers, per-layer expert widths). CPU MoE grouped/batched prefill+verify, hybrid-prefix batching
+  readback still dominates legacy partial-cache runs. Phase 2C-2 Scope A legacy host-routed
+  multi-row batch kernels are implemented (`ROW_TILE = 4`; packed + all 28 raw `gate_up_rows`/
+  `down_rows`; per-pair bit-exact vs single-row; `batch_pair_groups`/`batch_pairs`/
+  `batch_weight_passes` in `/props.moe_perf` and bench JSON/label, `"phase": "2C-2"`; synthetic
+  weight-pass reduction ~2.9-3.0x on legacy-batch layers, no consistent synthetic end-to-end wall
+  gain). Remaining raw GGML types are only legacy repacked layout variants
+  (Q4_0_4_4/4_8/8_8, IQ4_NL_4_4/4_8/8_8) and non-quant float/int; 28 raw types are implemented.
+  Deferred: 2C-2b fast-path grouping, 2C-3 MoE MD batching, LFU/prefetch/disk tier, and
+  real-arch adapters (shared experts, sigmoid/group routing, MLA, dense lead layers, per-layer
+  expert widths). CPU MoE grouped/batched prefill+verify, hybrid-prefix batching
   and fused decode are implemented (`docs/MOE_CPU.md`, merged `b8ab804`/`9bc5e3f`); only the
   AVX2-fused gate+up kernel, multi-token quant row-reuse, and real-model benchmarks remain deferred.
 - **Paged KV cache caveats:** `--kv-page-dir` (with optional `--kv-pool-mib`/`--kv-page-kib`)
@@ -1726,11 +1733,11 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (585 workspace tests - GGUF 75 passed + 1 ignored microbenchmark, CLI 13, tokenizer 7,
-engine 356 passed + 1 ignored manual synthetic MoE bench-fixture writer, registry 4, server 56,
-loki-io 74 [9 library unit tests: 3 portable + 6 Windows-only; 65 integration: 11 buffer,
+Unit tests (592 unit/integration tests - GGUF 75 passed + 1 ignored microbenchmark, CLI 13,
+tokenizer 7, engine 363 passed + 1 ignored manual synthetic MoE bench-fixture writer, registry 4,
+server 56, loki-io 74 [9 library unit tests: 3 portable + 6 Windows-only; 65 integration: 11 buffer,
 9 memory, 8 file, 4 device, 17 engine, 16 overlapped/IOCP], plus 2 loki-io doctests =
-587 passing test cases; 2 ignored helpers), including the **AVX-512/AVX2/SIMD dispatch,
+594 passing test cases; 2 ignored helpers; 95 no-adapter skip lines), including the **AVX-512/AVX2/SIMD dispatch,
 parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512
 per-type fallback, subprocess `LOKI_SIMD` integration test, all 34 dot kernels on
 encoded/edge/zero-scale rows, 5 bit-exact dequant kernels, F16/BF16 special values,

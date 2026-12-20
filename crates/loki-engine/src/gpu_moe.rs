@@ -61,6 +61,9 @@ pub(crate) const MOE_PARAM_BYTES: usize = 64;
 pub(crate) const MOE_ROUTE_MAX_EXPERTS: usize = 512;
 /// Maximum effective top-k supported by `moe_route.wgsl` (chosen arrays).
 pub(crate) const MOE_ROUTE_MAX_TOPK: usize = 64;
+/// Token rows processed per weight pass by the Phase 2C-2 multi-row
+/// host-routed batch kernels (must match `ROW_TILE` in the MoE shaders).
+pub(crate) const MOE_ROW_TILE: u32 = 4;
 
 #[cfg(test)]
 pub(crate) static TEST_WAVE_CAP_OVERRIDE: std::sync::atomic::AtomicUsize =
@@ -112,6 +115,33 @@ impl TestMoeShardCapOverride {
 impl Drop for TestMoeShardCapOverride {
     fn drop(&mut self) {
         TEST_MOE_SHARD_CAP_OVERRIDE.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Test-only override disabling the Phase 2C-2 multi-row batch dispatch so
+/// batch groups use the single-row entries (rows-off benchmark/oracle).
+#[cfg(test)]
+pub(crate) static TEST_MOE_MULTI_ROW_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// RAII guard for [`TEST_MOE_MULTI_ROW_OFF`]: sets the override and resets it
+/// to false on drop, including during panic unwinding.
+#[cfg(test)]
+#[must_use = "the multi-row override resets when the guard is dropped"]
+pub(crate) struct TestMoeMultiRowOff;
+
+#[cfg(test)]
+impl TestMoeMultiRowOff {
+    pub(crate) fn set() -> Self {
+        TEST_MOE_MULTI_ROW_OFF.store(true, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestMoeMultiRowOff {
+    fn drop(&mut self) {
+        TEST_MOE_MULTI_ROW_OFF.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -592,6 +622,9 @@ pub(crate) struct MoePipelines {
     pub route: wgpu::ComputePipeline,
     pub gate_up_dev: wgpu::ComputePipeline,
     pub down_dev: wgpu::ComputePipeline,
+    /// Multi-row host-routed batch pipelines (Phase 2C-2, `ROW_TILE = 4`).
+    pub gate_up_rows: wgpu::ComputePipeline,
+    pub down_rows: wgpu::ComputePipeline,
 }
 
 fn raw_shader_source(ty: RawQuantType) -> &'static str {
@@ -950,7 +983,12 @@ impl GpuMoe {
             bind_group_layouts: &[&bgl],
             push_constant_ranges: &[],
         });
-        let (gate_up_pipeline, down_pipeline) = match storage {
+        // Build one shader module per unique source (raw gate/down reuse the
+        // same module when both tensors have the same quant type) and derive
+        // the single-row, device-routed and Phase 2C-2 multi-row entry
+        // pipelines from it: 1..=2 module compilations per context instead of
+        // recompiling the same source for every entry pipeline.
+        let (gate_up_src, down_src, gate_up_entry, down_entry) = match storage {
             ExpertStorageMode::Packed(fmt) => {
                 let (gate_up_src, down_src) = match fmt {
                     GpuWeightFormat::F16 => (
@@ -966,48 +1004,43 @@ impl GpuMoe {
                         include_str!("shaders/moe_down_q8.wgsl"),
                     ),
                 };
-                (
-                    make_pipeline_entry(device, &layout, "loki-moe-gate-up", gate_up_src, "main"),
-                    make_pipeline_entry(device, &layout, "loki-moe-down", down_src, "main"),
-                )
+                (gate_up_src, down_src, "main", "main")
             }
-            ExpertStorageMode::Raw(kind) => (
-                make_pipeline_entry(
-                    device,
-                    &layout,
-                    "loki-moe-gate-up",
-                    raw_shader_source(kind.gate_ty),
-                    "gate_up",
-                ),
-                make_pipeline_entry(
-                    device,
-                    &layout,
-                    "loki-moe-down",
-                    raw_shader_source(kind.down_ty),
-                    "down",
-                ),
-            ),
-        };
-        let (gate_up_dev_src, down_dev_src) = match storage {
-            ExpertStorageMode::Packed(fmt) => match fmt {
-                GpuWeightFormat::F16 => (
-                    include_str!("shaders/moe_gate_up_f16.wgsl"),
-                    include_str!("shaders/moe_down_f16.wgsl"),
-                ),
-                GpuWeightFormat::F32 => (
-                    include_str!("shaders/moe_gate_up_f32.wgsl"),
-                    include_str!("shaders/moe_down_f32.wgsl"),
-                ),
-                GpuWeightFormat::Q8_0 => (
-                    include_str!("shaders/moe_gate_up_q8.wgsl"),
-                    include_str!("shaders/moe_down_q8.wgsl"),
-                ),
-            },
             ExpertStorageMode::Raw(kind) => (
                 raw_shader_source(kind.gate_ty),
                 raw_shader_source(kind.down_ty),
+                "gate_up",
+                "down",
             ),
         };
+        let gate_up_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("loki-moe-gate-up"),
+            source: wgpu::ShaderSource::Wgsl(gate_up_src.into()),
+        });
+        let separate_down_module = (down_src != gate_up_src).then(|| {
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("loki-moe-down"),
+                source: wgpu::ShaderSource::Wgsl(down_src.into()),
+            })
+        });
+        let down_module = separate_down_module.as_ref().unwrap_or(&gate_up_module);
+        let make_entry = |module: &wgpu::ShaderModule, label: &'static str, entry_point: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                module,
+                entry_point,
+                compilation_options: Default::default(),
+            })
+        };
+        let gate_up_pipeline = make_entry(&gate_up_module, "loki-moe-gate-up", gate_up_entry);
+        let gate_up_dev_pipeline =
+            make_entry(&gate_up_module, "loki-moe-gate-up-dev", "gate_up_dev");
+        let gate_up_rows_pipeline =
+            make_entry(&gate_up_module, "loki-moe-gate-up-rows", "gate_up_rows");
+        let down_pipeline = make_entry(down_module, "loki-moe-down", down_entry);
+        let down_dev_pipeline = make_entry(down_module, "loki-moe-down-dev", "down_dev");
+        let down_rows_pipeline = make_entry(down_module, "loki-moe-down-rows", "down_rows");
         // Route shader writes the route buffer, so it uses its own layout with
         // binding 1 read_write (existing host-path shaders keep read-only
         // binding 1 and their existing bind groups unchanged).
@@ -1054,6 +1087,8 @@ impl GpuMoe {
         let pipelines = MoePipelines {
             gate_up: gate_up_pipeline,
             down: down_pipeline,
+            gate_up_rows: gate_up_rows_pipeline,
+            down_rows: down_rows_pipeline,
             combine: make_pipeline(
                 device,
                 &layout,
@@ -1067,20 +1102,8 @@ impl GpuMoe {
                 include_str!("shaders/moe_route.wgsl"),
                 "main",
             ),
-            gate_up_dev: make_pipeline_entry(
-                device,
-                &layout,
-                "loki-moe-gate-up-dev",
-                gate_up_dev_src,
-                "gate_up_dev",
-            ),
-            down_dev: make_pipeline_entry(
-                device,
-                &layout,
-                "loki-moe-down-dev",
-                down_dev_src,
-                "down_dev",
-            ),
+            gate_up_dev: gate_up_dev_pipeline,
+            down_dev: down_dev_pipeline,
         };
 
         let mut shards = Vec::with_capacity(plan.shards as usize);
@@ -1467,6 +1490,25 @@ pub(crate) fn moe_expert_grids(
             let (dx, dy) = super::row_grid(e);
             (gx, gy, dx, dy)
         }
+    }
+}
+
+/// Number of `MOE_ROW_TILE`-sized weight passes needed for a legacy batch
+/// expert group of `pair_len` pairs (`ceil(pair_len / MOE_ROW_TILE)`, >= 1).
+pub(crate) fn moe_row_tiles(pair_len: u32) -> u32 {
+    pair_len.div_ceil(MOE_ROW_TILE).max(1)
+}
+
+/// Whether the test-only multi-row override forces the single-row batch
+/// entries (always false outside `cfg(test)`).
+fn multi_row_test_disabled() -> bool {
+    #[cfg(test)]
+    {
+        TEST_MOE_MULTI_ROW_OFF.load(Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        false
     }
 }
 
@@ -3306,26 +3348,52 @@ impl GpuRunner {
                         (gx, gy, dx, dy)
                     }
                 };
+                let multi_row_disabled = multi_row_test_disabled();
+                let mut wave_pairs = 0u64;
+                let mut wave_weight_passes = 0u64;
                 for (j, group) in wave.iter().enumerate() {
                     let shard = slots[j].shard as usize;
                     let bg = &bgs[shard];
+                    // Phase 2C-2: legacy host-routed batch groups with more
+                    // than one pair dispatch the multi-row entries with one z
+                    // slice per tile of up to MOE_ROW_TILE pairs. Solo decode,
+                    // single-pair groups and the test override keep the
+                    // single-row entries (bit-identical outputs per pair).
+                    let rows = batch_mode && group.pair_len > 1 && !multi_row_disabled;
+                    let z = if rows {
+                        moe_row_tiles(group.pair_len)
+                    } else {
+                        group.pair_len.max(1)
+                    };
+                    if batch_mode {
+                        wave_pairs += u64::from(group.pair_len);
+                        wave_weight_passes += u64::from(z);
+                    }
+                    let (gu_pipeline, dn_pipeline) = if rows {
+                        (
+                            &shared_moe.pipelines.gate_up_rows,
+                            &shared_moe.pipelines.down_rows,
+                        )
+                    } else {
+                        (&shared_moe.pipelines.gate_up, &shared_moe.pipelines.down)
+                    };
                     {
                         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                             label: Some("loki-moe-gate-up"),
                             timestamp_writes: None,
                         });
-                        pass.set_pipeline(&shared_moe.pipelines.gate_up);
+                        pass.set_pipeline(gu_pipeline);
                         pass.set_bind_group(0, bg, &[(2 * j * stride) as u32]);
-                        pass.dispatch_workgroups(gu_gx.max(1), gu_gy.max(1), group.pair_len.max(1));
+                        pass.dispatch_workgroups(gu_gx.max(1), gu_gy.max(1), z);
                     }
                     {
                         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                             label: Some("loki-moe-down"),
                             timestamp_writes: None,
                         });
-                        pass.set_pipeline(&shared_moe.pipelines.down);
+                        pass.set_pipeline(dn_pipeline);
                         pass.set_bind_group(0, bg, &[((2 * j + 1) * stride) as u32]);
-                        pass.dispatch_workgroups(dn_gx.max(1), dn_gy.max(1), group.pair_len.max(1));
+                        pass.dispatch_workgroups(dn_gx.max(1), dn_gy.max(1), z);
                     }
                 }
                 if is_last {
@@ -3338,6 +3406,9 @@ impl GpuRunner {
                     pass.dispatch_workgroups((tokens as u32).max(1), 1, 1);
                 }
                 shared.queue.submit(Some(encoder.finish()));
+                if batch_mode {
+                    perf.add_batch_rows(wave.len() as u64, wave_pairs, wave_weight_passes);
+                }
                 perf.add_ffn_encode_submit(elapsed_ns(t_ffn));
                 perf.note_wave_submit();
                 waves_submitted += 1;
@@ -5139,9 +5210,10 @@ mod tests_audit {
         // Batch-3 raw types need no binding-6 lookup tables: ternary trits are
         // computed arithmetically (quant.rs::trit_value / pow3) and NVFP4 uses
         // the embedded 16-entry E2M1 table plus the quant.rs UE4M3 scale math.
-        // Each shader must expose the four entry points, keep the 256-thread
-        // 8-row layout, carry the u16_at sh==8 fast case and declare no *_OFF
-        // table constants; the shared table buffer size is unchanged.
+        // Each shader must expose the four single-row/device entries plus the
+        // two Phase 2C-2 multi-row entries, keep the 256-thread 8-row layout,
+        // carry the u16_at sh==8 fast case and declare no *_OFF table
+        // constants; the shared table buffer size is unchanged.
         assert_eq!(MOE_RAW_IQ2_TABLE_WORDS, 8_480);
         assert_eq!(MOE_RAW_TABLES_BYTES, 33_920);
         for (ty, needle) in [
@@ -5151,12 +5223,19 @@ mod tests_audit {
             (RawQuantType::PTQ1_0, "fn trit_value("),
         ] {
             let src = raw_shader_source(ty);
-            for entry in ["fn gate_up(", "fn down(", "fn gate_up_dev(", "fn down_dev("] {
+            for entry in [
+                "fn gate_up(",
+                "fn down(",
+                "fn gate_up_dev(",
+                "fn down_dev(",
+                "fn gate_up_rows(",
+                "fn down_rows(",
+            ] {
                 assert!(src.contains(entry), "{ty:?}: missing `{entry}`");
             }
             assert_eq!(
                 src.matches("@compute @workgroup_size(256)").count(),
-                4,
+                6,
                 "{ty:?}: entry point workgroup sizes"
             );
             assert!(src.contains("sh == 8u"), "{ty:?}: u16_at sh==8 case");
@@ -5182,10 +5261,11 @@ mod tests_audit {
             assert_eq!(ty.block_bytes(), block_bytes, "{ty:?} block bytes");
             let src = raw_shader_source(ty);
             // Each dot helper computes the block byte offset from the block
-            // index with the exact raw block size (pair + single row).
+            // index with the exact raw block size (pair/down single-row plus
+            // the two Phase 2C-2 multi-row helpers).
             assert!(
-                src.matches(needle).count() == 2,
-                "{ty:?}: expected two `{needle}` sites"
+                src.matches(needle).count() == 4,
+                "{ty:?}: expected four `{needle}` sites"
             );
         }
         // Every supported raw type has a wired shader source with both host
@@ -11941,5 +12021,1637 @@ mod tests_ring {
                 assert_pinned_keys_resident(&shared, cfg);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests_rows {
+    use super::tests::*;
+    use super::tests_raw::RAW_CASES;
+    use super::*;
+    use crate::config::{GpuWeightFormat, KvCacheType, MoeExpertFormat, MoeFastPath};
+    use crate::forward::Runner;
+    use crate::gpu::GpuShared;
+    use crate::moe::plan_layer_routes;
+    use crate::moe_cache::{
+        resolve_expert_storage, ExpertSlotLayout, ExpertStorageMode, MoeCacheStats, RawExpertKind,
+        RawQuantType,
+    };
+    use crate::moe_perf::{MoePerfAccum, MoePerfStats};
+    use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
+    use loki_gguf::GgmlType;
+    use std::sync::Arc;
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    struct BatchCtr {
+        groups: u64,
+        pairs: u64,
+        passes: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    struct FastCtr {
+        calls: u64,
+        layers: u64,
+        submits: u64,
+    }
+
+    const ZERO_BATCH: BatchCtr = BatchCtr {
+        groups: 0,
+        pairs: 0,
+        passes: 0,
+    };
+    const ZERO_FAST: FastCtr = FastCtr {
+        calls: 0,
+        layers: 0,
+        submits: 0,
+    };
+
+    fn batch_ctr(st: &MoePerfStats) -> BatchCtr {
+        BatchCtr {
+            groups: st.batch_pair_groups,
+            pairs: st.batch_pairs,
+            passes: st.batch_weight_passes,
+        }
+    }
+
+    fn fast_ctr(st: &MoePerfStats) -> FastCtr {
+        FastCtr {
+            calls: st.fast_calls,
+            layers: st.fast_layers,
+            submits: st.fast_submits,
+        }
+    }
+
+    fn batch_delta(before: &MoePerfStats, after: &MoePerfStats) -> BatchCtr {
+        BatchCtr {
+            groups: after.batch_pair_groups - before.batch_pair_groups,
+            pairs: after.batch_pairs - before.batch_pairs,
+            passes: after.batch_weight_passes - before.batch_weight_passes,
+        }
+    }
+
+    fn fast_delta(before: &MoePerfStats, after: &MoePerfStats) -> FastCtr {
+        FastCtr {
+            calls: after.fast_calls - before.fast_calls,
+            layers: after.fast_layers - before.fast_layers,
+            submits: after.fast_submits - before.fast_submits,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_shared(
+        gguf: &Arc<GgufFile>,
+        cfg: &ModelConfig,
+        fmt: GpuWeightFormat,
+        storage: ExpertStorageMode,
+        kv: KvCacheType,
+        budget: u64,
+        gpu_layers: usize,
+        fast_path: MoeFastPath,
+    ) -> Arc<GpuShared> {
+        Arc::new(
+            GpuShared::new(
+                gguf,
+                cfg.clone(),
+                64,
+                fmt,
+                gpu_layers,
+                kv,
+                1,
+                None,
+                0x2c2c_7777_0000_0001,
+                budget,
+                Some(storage),
+                fast_path,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn raw_fixture(
+        tag: &str,
+        gate: GgmlType,
+        down: GgmlType,
+        e: usize,
+        ffe: usize,
+    ) -> (Arc<GgufFile>, ModelConfig, ExpertStorageMode) {
+        let spec = TinyMoeSpec::raw_moe_with_dims("qwen3moe", gate, gate, down, e, ffe);
+        let (gguf, cfg) = write_tiny_moe_model_in_memory(tag, &spec);
+        let gguf = Arc::new(gguf);
+        let storage =
+            resolve_expert_storage(&gguf, &cfg, MoeExpertFormat::Auto, GpuWeightFormat::F16)
+                .unwrap();
+        let kind = RawExpertKind {
+            gate_ty: RawQuantType::from_ggml(gate).unwrap(),
+            down_ty: RawQuantType::from_ggml(down).unwrap(),
+        };
+        assert_eq!(storage, ExpertStorageMode::Raw(kind), "{tag}");
+        (gguf, cfg, storage)
+    }
+
+    #[derive(Debug, Clone)]
+    struct RowRun {
+        pre: Vec<f32>,
+        dec: Vec<f32>,
+        vpre: Vec<f32>,
+        verify: Vec<Vec<f32>>,
+        pre_ctr: BatchCtr,
+        dec_ctr: BatchCtr,
+        vpre_ctr: BatchCtr,
+        verify_ctr: Vec<BatchCtr>,
+        pre_fast: FastCtr,
+        dec_fast: FastCtr,
+        vpre_fast: FastCtr,
+        verify_fast: Vec<FastCtr>,
+        pre_router: u64,
+        cache: MoeCacheStats,
+    }
+
+    fn run_rows_sequence(
+        shared: &Arc<GpuShared>,
+        cfg: &ModelConfig,
+        prompt: &[u32],
+        decode_tok: u32,
+        vprefix: &[u32],
+        drafts: &[u32],
+    ) -> RowRun {
+        let mut runner = shared.create_runner(0).unwrap();
+        let p0 = shared.moe_perf_stats().unwrap();
+        let pre = runner
+            .prefill_tokens(prompt, 0, true)
+            .unwrap()
+            .expect("prefill logits");
+        let p1 = shared.moe_perf_stats().unwrap();
+        let dec = runner
+            .forward_token(decode_tok, prompt.len())
+            .unwrap()
+            .to_vec();
+        let p2 = shared.moe_perf_stats().unwrap();
+        let mut vr = shared.create_runner(0).unwrap();
+        let p3 = shared.moe_perf_stats().unwrap();
+        let vpre = vr
+            .prefill_tokens(vprefix, 0, true)
+            .unwrap()
+            .expect("verify prefix logits");
+        let p4 = shared.moe_perf_stats().unwrap();
+        let mut verify = Vec::with_capacity(drafts.len());
+        let mut verify_ctr = Vec::with_capacity(drafts.len());
+        let mut verify_fast = Vec::with_capacity(drafts.len());
+        for b in 1..=drafts.len() {
+            let before = shared.moe_perf_stats().unwrap();
+            let rows = vr.verify_tokens(&drafts[..b], vprefix.len()).unwrap();
+            let after = shared.moe_perf_stats().unwrap();
+            assert_eq!(rows.len(), b * cfg.n_vocab, "verify rows length b={b}");
+            verify.push(rows);
+            verify_ctr.push(batch_delta(&before, &after));
+            verify_fast.push(fast_delta(&before, &after));
+            vr.rewind(vprefix.len());
+        }
+        let cache = shared.moe_cache_stats().unwrap();
+        RowRun {
+            pre: pre.to_vec(),
+            dec,
+            vpre: vpre.to_vec(),
+            verify,
+            pre_ctr: batch_delta(&p0, &p1),
+            dec_ctr: batch_delta(&p1, &p2),
+            vpre_ctr: batch_delta(&p3, &p4),
+            verify_ctr,
+            pre_fast: fast_delta(&p0, &p1),
+            dec_fast: fast_delta(&p1, &p2),
+            vpre_fast: fast_delta(&p3, &p4),
+            verify_fast,
+            pre_router: p1.router_syncs - p0.router_syncs,
+            cache,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_rows_pair(
+        label: &str,
+        cfg: &ModelConfig,
+        legacy_layers: usize,
+        on: &RowRun,
+        off: &RowRun,
+        prompt_len: usize,
+        vprefix_len: usize,
+        drafts_len: usize,
+        expect_evictions: bool,
+    ) {
+        let topk = cfg.n_expert_used.min(cfg.n_expert) as u64;
+        let l = legacy_layers as u64;
+        let e = cfg.n_expert as u64;
+        assert_eq!(on.pre.len(), cfg.n_vocab, "{label}: prefill length");
+        assert_eq!(on.dec.len(), cfg.n_vocab, "{label}: decode length");
+        assert_eq!(on.vpre.len(), cfg.n_vocab, "{label}: verify prefix length");
+        assert_bits_eq(&on.pre, &off.pre, &format!("{label} prefill"));
+        assert_bits_eq(&on.dec, &off.dec, &format!("{label} solo decode"));
+        assert_bits_eq(&on.vpre, &off.vpre, &format!("{label} verify prefill"));
+        assert_eq!(on.verify.len(), drafts_len);
+        assert_eq!(off.verify.len(), drafts_len);
+        for b in 0..drafts_len {
+            assert_bits_eq(
+                &on.verify[b],
+                &off.verify[b],
+                &format!("{label} verify rows={}", b + 1),
+            );
+        }
+        // Solo decode never runs batch kernels and never moves batch counters.
+        assert_eq!(
+            on.dec_ctr, ZERO_BATCH,
+            "{label}: rows-on solo decode batch_*"
+        );
+        assert_eq!(
+            off.dec_ctr, ZERO_BATCH,
+            "{label}: rows-off solo decode batch_*"
+        );
+        // Multi-row dispatch leaves the fast-path counters untouched.
+        assert_eq!(on.pre_fast, off.pre_fast, "{label}: prefill fast_*");
+        assert_eq!(on.dec_fast, off.dec_fast, "{label}: decode fast_*");
+        assert_eq!(on.vpre_fast, off.vpre_fast, "{label}: verify prefix fast_*");
+        assert_eq!(on.verify_fast, off.verify_fast, "{label}: verify fast_*");
+        let check_call = |what: &str, ctr_on: BatchCtr, ctr_off: BatchCtr, tokens: usize| {
+            let pairs = l * tokens as u64 * topk;
+            assert_eq!(ctr_on.pairs, pairs, "{label} {what}: rows-on batch_pairs");
+            assert_eq!(ctr_off.pairs, pairs, "{label} {what}: rows-off batch_pairs");
+            assert_eq!(
+                ctr_on.groups, ctr_off.groups,
+                "{label} {what}: row modes changed group count"
+            );
+            if l == 0 {
+                assert_eq!(ctr_on, ZERO_BATCH, "{label} {what}: rows-on non-legacy");
+                assert_eq!(ctr_off, ZERO_BATCH, "{label} {what}: rows-off non-legacy");
+                return;
+            }
+            assert!(
+                ctr_on.groups > 0 && ctr_on.groups <= pairs,
+                "{label} {what}: group count {ctr_on:?}"
+            );
+            assert!(
+                ctr_on.groups <= l * e,
+                "{label} {what}: groups exceed layers*experts {ctr_on:?}"
+            );
+            assert_eq!(
+                ctr_off.passes, ctr_off.pairs,
+                "{label} {what}: rows-off passes must equal pairs {ctr_off:?}"
+            );
+            assert!(
+                ctr_on.passes <= ctr_on.pairs,
+                "{label} {what}: rows-on passes exceed pairs {ctr_on:?}"
+            );
+            assert!(
+                ctr_on.passes >= ctr_on.groups,
+                "{label} {what}: rows-on passes below groups {ctr_on:?}"
+            );
+            assert!(
+                ctr_on.passes * 4 >= ctr_on.pairs,
+                "{label} {what}: rows-on passes violate ROW_TILE=4 bound {ctr_on:?}"
+            );
+            assert!(
+                ctr_on.passes <= ctr_off.passes,
+                "{label} {what}: rows-on passes exceed rows-off {ctr_on:?} {ctr_off:?}"
+            );
+            // With topk tokens per token and > n_expert pairs per legacy
+            // layer, pigeonhole guarantees a multi-pair group and therefore
+            // strictly fewer weight passes with rows enabled.
+            let strict = tokens > 1 && (tokens as u64) * topk > e;
+            if strict {
+                assert!(
+                    ctr_on.passes < ctr_on.pairs,
+                    "{label} {what}: expected saved passes {ctr_on:?}"
+                );
+                assert!(
+                    ctr_on.passes < ctr_off.passes,
+                    "{label} {what}: expected saved passes vs rows-off {ctr_on:?} {ctr_off:?}"
+                );
+            }
+            if tokens == 1 {
+                assert_eq!(
+                    ctr_on.passes, ctr_on.pairs,
+                    "{label} {what}: single token must use single-row passes {ctr_on:?}"
+                );
+            }
+        };
+        check_call("prefill", on.pre_ctr, off.pre_ctr, prompt_len);
+        check_call("verify-prefix", on.vpre_ctr, off.vpre_ctr, vprefix_len);
+        for b in 0..drafts_len {
+            check_call(
+                &format!("verify rows={}", b + 1),
+                on.verify_ctr[b],
+                off.verify_ctr[b],
+                b + 1,
+            );
+        }
+        assert_eq!(
+            on.cache, off.cache,
+            "{label}: row dispatch changed cache stats"
+        );
+        assert_eq!(
+            on.cache.uploads, on.cache.misses,
+            "{label}: uploads != misses {on:?}"
+        );
+        assert!(on.cache.poisoned.is_none(), "{label}: poisoned");
+        if expect_evictions {
+            assert!(
+                on.cache.evictions > 0,
+                "{label}: expected evictions: {:?}",
+                on.cache
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // CPU-only tests (also run when no GPU adapter is available).
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn moe_row_tiles_ceiling_and_shader_tile_match() {
+        assert_eq!(MOE_ROW_TILE, 4);
+        for (pair_len, tiles) in [
+            (0u32, 1u32),
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (4, 1),
+            (5, 2),
+            (8, 2),
+            (9, 3),
+            (12, 3),
+            (16, 4),
+            (32, 8),
+        ] {
+            assert_eq!(moe_row_tiles(pair_len), tiles, "pair_len={pair_len}");
+        }
+        assert_eq!(RawQuantType::ALL.len(), 28);
+        for ty in RawQuantType::ALL {
+            let src = raw_shader_source(ty);
+            for needle in [
+                "const ROW_TILE: u32 = 4u;",
+                "fn dot8_pair_rows(",
+                "fn dot8_rows(",
+                "fn gate_up_rows(",
+                "fn down_rows(",
+            ] {
+                assert!(src.contains(needle), "{ty:?} shader missing `{needle}`");
+            }
+        }
+        let gate_files: [(&str, &str); 3] = [
+            (
+                "moe_gate_up_f16.wgsl",
+                include_str!("shaders/moe_gate_up_f16.wgsl"),
+            ),
+            (
+                "moe_gate_up_f32.wgsl",
+                include_str!("shaders/moe_gate_up_f32.wgsl"),
+            ),
+            (
+                "moe_gate_up_q8.wgsl",
+                include_str!("shaders/moe_gate_up_q8.wgsl"),
+            ),
+        ];
+        for (name, src) in gate_files {
+            assert!(
+                src.contains("const ROW_TILE: u32 = 4u;"),
+                "{name}: missing ROW_TILE"
+            );
+            assert!(
+                src.contains("fn gate_up_rows("),
+                "{name}: missing gate_up_rows entry"
+            );
+        }
+        let down_files: [(&str, &str); 3] = [
+            (
+                "moe_down_f16.wgsl",
+                include_str!("shaders/moe_down_f16.wgsl"),
+            ),
+            (
+                "moe_down_f32.wgsl",
+                include_str!("shaders/moe_down_f32.wgsl"),
+            ),
+            ("moe_down_q8.wgsl", include_str!("shaders/moe_down_q8.wgsl")),
+        ];
+        for (name, src) in down_files {
+            assert!(
+                src.contains("const ROW_TILE: u32 = 4u;"),
+                "{name}: missing ROW_TILE"
+            );
+            assert!(
+                src.contains("fn down_rows("),
+                "{name}: missing down_rows entry"
+            );
+        }
+    }
+
+    fn logits_with_choices(
+        tokens: usize,
+        n_expert: usize,
+        choices: impl Fn(usize) -> Vec<usize>,
+    ) -> Vec<f32> {
+        let mut logits = vec![-4.0f32; tokens * n_expert];
+        for t in 0..tokens {
+            let picks = choices(t);
+            for (rank, e) in picks.into_iter().enumerate() {
+                logits[t * n_expert + e] = 10.0 - rank as f32;
+            }
+        }
+        logits
+    }
+
+    fn check_route_tiles(routes: &crate::moe::MoeLayerRoutes) -> (u32, u32) {
+        let mut next_start = 0u32;
+        let mut prev_expert = None;
+        let mut pairs = 0u32;
+        let mut passes = 0u32;
+        for g in &routes.groups {
+            assert!(g.pair_len > 0);
+            assert_eq!(g.pair_start, next_start, "groups must be contiguous");
+            if let Some(prev) = prev_expert {
+                assert!(g.expert > prev, "groups must ascend by expert");
+            }
+            prev_expert = Some(g.expert);
+            next_start += g.pair_len;
+            pairs += g.pair_len;
+            let tiles = moe_row_tiles(g.pair_len);
+            assert_eq!(tiles, g.pair_len.div_ceil(MOE_ROW_TILE).max(1));
+            let mut covered = 0u32;
+            for tile in 0..tiles {
+                let tile_base = tile * MOE_ROW_TILE;
+                assert!(tile_base < g.pair_len, "extra tile past group end");
+                let rows = (g.pair_len - tile_base).min(MOE_ROW_TILE);
+                assert!(rows >= 1 && rows <= MOE_ROW_TILE);
+                for r in 0..rows {
+                    let idx = g.pair_start + tile_base + r;
+                    assert!(idx < g.pair_start + g.pair_len);
+                    assert_eq!(
+                        routes.token_ids[idx as usize],
+                        routes.token_ids[(g.pair_start + covered + r) as usize]
+                    );
+                }
+                covered += rows;
+            }
+            assert_eq!(covered, g.pair_len, "tiles must cover every pair once");
+            passes += tiles;
+        }
+        assert_eq!(next_start, routes.pairs, "groups must cover all pairs");
+        assert_eq!(pairs, routes.pairs);
+        assert!(
+            passes <= pairs,
+            "weight passes {passes} exceed pairs {pairs}"
+        );
+        let all_single = routes.groups.iter().all(|g| g.pair_len <= 1);
+        assert_eq!(
+            passes == pairs,
+            all_single,
+            "passes==pairs iff every group is length <= 1"
+        );
+        (pairs, passes)
+    }
+
+    #[test]
+    fn batch_row_group_math_from_plan_layer_routes() {
+        // b=32, E=32, topk=4: choices are t%8 + {0,8,16,24} so every expert
+        // gets exactly 4 pairs: 32 groups x 1 tile = 32 passes (4x reuse).
+        let logits =
+            logits_with_choices(32, 32, |t| vec![t % 8, 8 + t % 8, 16 + t % 8, 24 + t % 8]);
+        let routes = plan_layer_routes(&logits, 32, 32, 4);
+        let (pairs, passes) = check_route_tiles(&routes);
+        assert_eq!(routes.groups.len(), 32);
+        assert_eq!(pairs, 128);
+        assert!(routes.groups.iter().all(|g| g.pair_len == 4));
+        assert_eq!(passes, 32);
+        assert_eq!(pairs - passes, 96);
+        assert!(passes <= pairs / 4);
+
+        // b=8, E=128, topk=2: every token picks expert 0 plus one unique
+        // expert (1..=8) -> expert 0 has 8 pairs (2 tiles) and 8 singletons.
+        let logits = logits_with_choices(8, 128, |t| vec![0, t + 1]);
+        let routes = plan_layer_routes(&logits, 8, 128, 2);
+        let (pairs, passes) = check_route_tiles(&routes);
+        assert_eq!(routes.groups.len(), 9);
+        assert_eq!(pairs, 16);
+        assert_eq!(passes, 2 + 8);
+        assert_eq!(pairs - passes, 6);
+        assert_eq!(routes.groups[0].pair_len, 8);
+        assert_eq!(moe_row_tiles(8), 2);
+
+        // b=1, topk=1: one singleton group -> passes == pairs, no savings.
+        let logits = logits_with_choices(1, 8, |_| vec![3]);
+        let routes = plan_layer_routes(&logits, 1, 8, 1);
+        let (pairs, passes) = check_route_tiles(&routes);
+        assert_eq!(routes.groups.len(), 1);
+        assert_eq!((pairs, passes), (1, 1));
+
+        // b=32, E=8, topk=8: every token selects all experts -> 8 groups of
+        // 32 pairs -> 8 tiles each = 64 passes vs 256 pairs (4x reuse).
+        let logits = logits_with_choices(32, 8, |_| (0..8).collect());
+        let routes = plan_layer_routes(&logits, 32, 8, 8);
+        let (pairs, passes) = check_route_tiles(&routes);
+        assert_eq!(routes.groups.len(), 8);
+        assert_eq!(pairs, 256);
+        assert!(routes.groups.iter().all(|g| g.pair_len == 32));
+        assert_eq!(passes, 64);
+        assert_eq!(pairs - passes, 192);
+
+        // No sharing across tokens: b=4, E=8, topk=1 -> 4 singleton groups
+        // and passes == pairs (equality holds iff all groups are length <= 1).
+        let logits = logits_with_choices(4, 8, |t| vec![t]);
+        let routes = plan_layer_routes(&logits, 4, 8, 1);
+        let (pairs, passes) = check_route_tiles(&routes);
+        assert_eq!(routes.groups.len(), 4);
+        assert_eq!(pairs, 4);
+        assert_eq!(passes, 4);
+    }
+
+    #[test]
+    fn perf_accum_batch_rows_serde_defaults() {
+        let acc = MoePerfAccum::default();
+        let zero = acc.snapshot();
+        assert_eq!(batch_ctr(&zero), ZERO_BATCH);
+        assert_eq!(fast_ctr(&zero), ZERO_FAST);
+        acc.add_batch_rows(3, 10, 5);
+        acc.add_batch_rows(2, 4, 3);
+        acc.add_batch_rows(0, 0, 0);
+        let st = acc.snapshot();
+        assert_eq!(
+            batch_ctr(&st),
+            BatchCtr {
+                groups: 5,
+                pairs: 14,
+                passes: 8,
+            }
+        );
+        let json = serde_json::to_value(&st).unwrap();
+        assert_eq!(json["batch_pair_groups"], 5);
+        assert_eq!(json["batch_pairs"], 14);
+        assert_eq!(json["batch_weight_passes"], 8);
+        let back: MoePerfStats = serde_json::from_value(json).unwrap();
+        assert_eq!(back, st);
+
+        // Legacy `/props.moe_perf` payloads without the Phase 2C-2 fields
+        // deserialize with the counters defaulted to 0 and re-serialize them.
+        let legacy: MoePerfStats =
+            serde_json::from_str(r#"{"router_syncs":9,"fast_calls":2,"preload_slots":4}"#).unwrap();
+        assert_eq!(legacy.router_syncs, 9);
+        assert_eq!(legacy.fast_calls, 2);
+        assert_eq!(legacy.preload_slots, 4);
+        assert_eq!(batch_ctr(&legacy), ZERO_BATCH);
+        let value = serde_json::to_value(&legacy).unwrap();
+        assert_eq!(value["batch_pair_groups"], 0);
+        assert_eq!(value["batch_pairs"], 0);
+        assert_eq!(value["batch_weight_passes"], 0);
+        let defaults = serde_json::to_value(MoePerfStats::default()).unwrap();
+        assert_eq!(defaults["batch_pair_groups"], 0);
+        assert_eq!(defaults["batch_pairs"], 0);
+        assert_eq!(defaults["batch_weight_passes"], 0);
+    }
+
+    // ------------------------------------------------------------------
+    // GPU tests (skipped cleanly without a usable adapter).
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn moe_gpu_batch_rows_bit_exact_vs_single_row_and_counts() {
+        if skip("moe_gpu_batch_rows_bit_exact_vs_single_row_and_counts") {
+            return;
+        }
+        let _serial = GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prompt = prompt_tokens(32);
+        let decode = decode_tokens(1);
+        let vprefix = prompt_tokens(6);
+        let drafts = decode_tokens(8);
+
+        // Packed f16 / f32 / q8 pools.
+        for (tag, src_ty, fmt) in [
+            ("rows-packed-f16", GgmlType::F32, GpuWeightFormat::F16),
+            ("rows-packed-f32", GgmlType::F32, GpuWeightFormat::F32),
+            ("rows-packed-q8", GgmlType::Q8_0, GpuWeightFormat::Q8_0),
+        ] {
+            let spec = TinyMoeSpec::small("qwen3moe", src_ty);
+            let (gguf, cfg) = write_tiny_moe_model_in_memory(tag, &spec);
+            let gguf = Arc::new(gguf);
+            let slot = ExpertSlotLayout::new(&cfg, fmt).unwrap().slot_bytes;
+            let storage = ExpertStorageMode::Packed(fmt);
+            for kv in [KvCacheType::F16, KvCacheType::Int8] {
+                for (budget_tag, budget) in [("full", full_budget()), ("1slot", slot)] {
+                    let label = format!("{tag} {kv:?} {budget_tag}");
+                    let on_shared = build_shared(
+                        &gguf,
+                        &cfg,
+                        fmt,
+                        storage,
+                        kv,
+                        budget,
+                        cfg.n_layer,
+                        MoeFastPath::Off,
+                    );
+                    let on =
+                        run_rows_sequence(&on_shared, &cfg, &prompt, decode[0], &vprefix, &drafts);
+                    let off = {
+                        let _off = TestMoeMultiRowOff::set();
+                        let off_shared = build_shared(
+                            &gguf,
+                            &cfg,
+                            fmt,
+                            storage,
+                            kv,
+                            budget,
+                            cfg.n_layer,
+                            MoeFastPath::Off,
+                        );
+                        run_rows_sequence(&off_shared, &cfg, &prompt, decode[0], &vprefix, &drafts)
+                    };
+                    check_rows_pair(
+                        &label,
+                        &cfg,
+                        cfg.n_layer,
+                        &on,
+                        &off,
+                        prompt.len(),
+                        vprefix.len(),
+                        drafts.len(),
+                        budget_tag == "1slot",
+                    );
+                }
+            }
+        }
+
+        // Representative raw types: K-quant pair, 32-value Q8_0, Q1_0, IQ2_S.
+        for tag in ["raw-mixed-q4k-q6k", "raw-q8_0", "raw-q1_0", "raw-iq2_s"] {
+            let (_, gate, down, e, ffe) = *RAW_CASES
+                .iter()
+                .find(|c| c.0 == tag)
+                .unwrap_or_else(|| panic!("RAW_CASES missing {tag}"));
+            let (gguf, cfg, storage) = raw_fixture(tag, gate, down, e, ffe);
+            let fmt = GpuWeightFormat::F16;
+            let slot = ExpertSlotLayout::from_storage(&cfg, storage)
+                .unwrap()
+                .slot_bytes;
+            for kv in [KvCacheType::F16, KvCacheType::Int8] {
+                for (budget_tag, budget) in [("full", full_budget()), ("1slot", slot)] {
+                    let label = format!("{tag} {kv:?} {budget_tag}");
+                    let on_shared = build_shared(
+                        &gguf,
+                        &cfg,
+                        fmt,
+                        storage,
+                        kv,
+                        budget,
+                        cfg.n_layer,
+                        MoeFastPath::Off,
+                    );
+                    let on =
+                        run_rows_sequence(&on_shared, &cfg, &prompt, decode[0], &vprefix, &drafts);
+                    let off = {
+                        let _off = TestMoeMultiRowOff::set();
+                        let off_shared = build_shared(
+                            &gguf,
+                            &cfg,
+                            fmt,
+                            storage,
+                            kv,
+                            budget,
+                            cfg.n_layer,
+                            MoeFastPath::Off,
+                        );
+                        run_rows_sequence(&off_shared, &cfg, &prompt, decode[0], &vprefix, &drafts)
+                    };
+                    check_rows_pair(
+                        &label,
+                        &cfg,
+                        cfg.n_layer,
+                        &on,
+                        &off,
+                        prompt.len(),
+                        vprefix.len(),
+                        drafts.len(),
+                        budget_tag == "1slot",
+                    );
+                }
+            }
+        }
+
+        // Batch-3 raw types (NVFP4 / TQ1_0 / PTQ1_0), f16 KV 1-slot evictions.
+        for tag in ["raw-nvfp4", "raw-tq1_0", "raw-ptq1_0"] {
+            let (_, gate, down, e, ffe) = *RAW_CASES
+                .iter()
+                .find(|c| c.0 == tag)
+                .unwrap_or_else(|| panic!("RAW_CASES missing {tag}"));
+            let (gguf, cfg, storage) = raw_fixture(tag, gate, down, e, ffe);
+            let fmt = GpuWeightFormat::F16;
+            let slot = ExpertSlotLayout::from_storage(&cfg, storage)
+                .unwrap()
+                .slot_bytes;
+            let kv = KvCacheType::F16;
+            let label = format!("{tag} {kv:?} 1slot");
+            let on_shared = build_shared(
+                &gguf,
+                &cfg,
+                fmt,
+                storage,
+                kv,
+                slot,
+                cfg.n_layer,
+                MoeFastPath::Off,
+            );
+            let on = run_rows_sequence(&on_shared, &cfg, &prompt, decode[0], &vprefix, &drafts);
+            let off = {
+                let _off = TestMoeMultiRowOff::set();
+                let off_shared = build_shared(
+                    &gguf,
+                    &cfg,
+                    fmt,
+                    storage,
+                    kv,
+                    slot,
+                    cfg.n_layer,
+                    MoeFastPath::Off,
+                );
+                run_rows_sequence(&off_shared, &cfg, &prompt, decode[0], &vprefix, &drafts)
+            };
+            check_rows_pair(
+                &label,
+                &cfg,
+                cfg.n_layer,
+                &on,
+                &off,
+                prompt.len(),
+                vprefix.len(),
+                drafts.len(),
+                true,
+            );
+        }
+    }
+
+    #[test]
+    fn moe_gpu_batch_rows_all_raw_cases_bit_exact() {
+        if skip("moe_gpu_batch_rows_all_raw_cases_bit_exact") {
+            return;
+        }
+        let _serial = GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prompt = prompt_tokens(32);
+        let decode = decode_tokens(1);
+        let vprefix = prompt_tokens(6);
+        let drafts = decode_tokens(8);
+        let int8_tags = [
+            "raw-mixed-q4k-q6k",
+            "raw-q4k",
+            "raw-q8_0",
+            "raw-q1_0",
+            "raw-iq2_s",
+            "raw-iq4_nl",
+        ];
+        let fmt = GpuWeightFormat::F16;
+        for (tag, gate, down, e, ffe) in RAW_CASES {
+            let (gguf, cfg, storage) = raw_fixture(tag, gate, down, e, ffe);
+            let slot = ExpertSlotLayout::from_storage(&cfg, storage)
+                .unwrap()
+                .slot_bytes;
+            let kvs: &[KvCacheType] = if int8_tags.contains(&tag) {
+                &[KvCacheType::F16, KvCacheType::Int8]
+            } else {
+                &[KvCacheType::F16]
+            };
+            for &kv in kvs {
+                let label = format!("{tag} {kv:?} 1slot");
+                let on_shared = build_shared(
+                    &gguf,
+                    &cfg,
+                    fmt,
+                    storage,
+                    kv,
+                    slot,
+                    cfg.n_layer,
+                    MoeFastPath::Off,
+                );
+                let on = run_rows_sequence(&on_shared, &cfg, &prompt, decode[0], &vprefix, &drafts);
+                let off = {
+                    let _off = TestMoeMultiRowOff::set();
+                    let off_shared = build_shared(
+                        &gguf,
+                        &cfg,
+                        fmt,
+                        storage,
+                        kv,
+                        slot,
+                        cfg.n_layer,
+                        MoeFastPath::Off,
+                    );
+                    run_rows_sequence(&off_shared, &cfg, &prompt, decode[0], &vprefix, &drafts)
+                };
+                check_rows_pair(
+                    &label,
+                    &cfg,
+                    cfg.n_layer,
+                    &on,
+                    &off,
+                    prompt.len(),
+                    vprefix.len(),
+                    drafts.len(),
+                    true,
+                );
+            }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct CompleteRun {
+        warm: Vec<f32>,
+        warm_ctr: BatchCtr,
+        second: Vec<f32>,
+        second_ctr: BatchCtr,
+        second_fast: FastCtr,
+        vpre: Vec<f32>,
+        vpre_ctr: BatchCtr,
+        vpre_fast: FastCtr,
+        verify: Vec<f32>,
+        verify_ctr: BatchCtr,
+        verify_fast: FastCtr,
+        cache: MoeCacheStats,
+    }
+
+    fn run_complete_fast_flow(
+        shared: &Arc<GpuShared>,
+        cfg: &ModelConfig,
+        warm_prompt: &[u32],
+        prompt: &[u32],
+        vprefix: &[u32],
+        drafts: &[u32],
+    ) -> CompleteRun {
+        let p0 = shared.moe_perf_stats().unwrap();
+        let mut warm_runner = shared.create_runner(0).unwrap();
+        let warm = warm_runner
+            .prefill_tokens(warm_prompt, 0, true)
+            .unwrap()
+            .expect("warmup prefill logits")
+            .to_vec();
+        let p1 = shared.moe_perf_stats().unwrap();
+        assert!(
+            shared.moe.as_ref().unwrap().fast_ready(),
+            "complete aligned plan must be fast_ready after warmup"
+        );
+        let mut r = shared.create_runner(0).unwrap();
+        let second = r
+            .prefill_tokens(prompt, 0, true)
+            .unwrap()
+            .expect("fast prefill logits")
+            .to_vec();
+        let p2 = shared.moe_perf_stats().unwrap();
+        let mut vr = shared.create_runner(0).unwrap();
+        let vpre = vr
+            .prefill_tokens(vprefix, 0, true)
+            .unwrap()
+            .expect("fast verify prefix logits")
+            .to_vec();
+        let p3 = shared.moe_perf_stats().unwrap();
+        let verify = vr.verify_tokens(drafts, vprefix.len()).unwrap();
+        let p4 = shared.moe_perf_stats().unwrap();
+        assert_eq!(verify.len(), drafts.len() * cfg.n_vocab);
+        let cache = shared.moe_cache_stats().unwrap();
+        CompleteRun {
+            warm,
+            warm_ctr: batch_delta(&p0, &p1),
+            second,
+            second_ctr: batch_delta(&p1, &p2),
+            second_fast: fast_delta(&p1, &p2),
+            vpre,
+            vpre_ctr: batch_delta(&p2, &p3),
+            vpre_fast: fast_delta(&p2, &p3),
+            verify,
+            verify_ctr: batch_delta(&p3, &p4),
+            verify_fast: fast_delta(&p3, &p4),
+            cache,
+        }
+    }
+
+    #[test]
+    fn moe_gpu_batch_rows_mixed_partial_pinned_and_fast_batch() {
+        if skip("moe_gpu_batch_rows_mixed_partial_pinned_and_fast_batch") {
+            return;
+        }
+        let _serial = GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let fmt = GpuWeightFormat::F16;
+        let storage = ExpertStorageMode::Packed(fmt);
+        let prompt = prompt_tokens(32);
+        let decode = decode_tokens(1);
+        let vprefix = prompt_tokens(6);
+        let drafts = decode_tokens(8);
+
+        // (a) 2C-1 partial pinned mixed path L=3, E=8, P=2, D=2 Auto:
+        // pinned prefix stays fast, legacy suffix uses rows.
+        let mut spec3 = TinyMoeSpec::small("qwen3moe", GgmlType::F32);
+        spec3.n_layer = 3;
+        let (gguf3, cfg3) = write_tiny_moe_model_in_memory("rows-pinned", &spec3);
+        let gguf3 = Arc::new(gguf3);
+        let slot3 = ExpertSlotLayout::new(&cfg3, fmt).unwrap().slot_bytes;
+        let budget3 = (2 * cfg3.n_expert as u64 + 2) * slot3;
+        let on_shared = build_shared(
+            &gguf3,
+            &cfg3,
+            fmt,
+            storage,
+            KvCacheType::F16,
+            budget3,
+            3,
+            MoeFastPath::Auto,
+        );
+        {
+            let moe = on_shared.moe.as_ref().unwrap();
+            assert!(moe.plan.is_partial_pinned());
+            assert_eq!(moe.plan.pinned_layers, 2);
+            assert_eq!(moe.plan.pinned_slots as u64, 2 * cfg3.n_expert as u64);
+            assert_eq!(moe.plan.dynamic_slots() as u64, 2);
+            assert_eq!(moe.plan.total_slots as u64, 18);
+            assert_eq!(moe.legacy_wave_cap(), 2);
+            assert!(moe.pinned_ready());
+            assert_eq!(moe.fast_prefix_layers(&cfg3), 2);
+            assert!(!moe.fast_ready());
+        }
+        let on = run_rows_sequence(&on_shared, &cfg3, &prompt, decode[0], &vprefix, &drafts);
+        let off = {
+            let _off = TestMoeMultiRowOff::set();
+            let off_shared = build_shared(
+                &gguf3,
+                &cfg3,
+                fmt,
+                storage,
+                KvCacheType::F16,
+                budget3,
+                3,
+                MoeFastPath::Auto,
+            );
+            run_rows_sequence(&off_shared, &cfg3, &prompt, decode[0], &vprefix, &drafts)
+        };
+        check_rows_pair(
+            "pinned partial Auto L=3 P=2 D=2",
+            &cfg3,
+            1,
+            &on,
+            &off,
+            prompt.len(),
+            vprefix.len(),
+            drafts.len(),
+            true,
+        );
+        // Fast prefix counters keep their exact mixed-call pattern and are
+        // identical with rows on/off.
+        let pinned_fast = FastCtr {
+            calls: 1,
+            layers: 2,
+            submits: 1,
+        };
+        assert_eq!(on.pre_fast, pinned_fast, "pinned prefill fast counters");
+        assert_eq!(on.dec_fast, pinned_fast, "pinned decode fast counters");
+        assert_eq!(
+            on.vpre_fast, pinned_fast,
+            "pinned verify-prefix fast counters"
+        );
+        for (i, fast) in on.verify_fast.iter().enumerate() {
+            assert_eq!(
+                *fast,
+                pinned_fast,
+                "pinned verify rows={} fast counters",
+                i + 1
+            );
+        }
+        assert_eq!(
+            on.pre_router, 1,
+            "32-token prefill runs the single legacy suffix layer once"
+        );
+        assert_eq!(on.pre_ctr.pairs, 32 * cfg3.n_expert_used as u64);
+        assert!(
+            on.pre_ctr.passes < on.pre_ctr.pairs,
+            "legacy suffix saved passes"
+        );
+        assert_eq!(off.pre_ctr.groups, on.pre_ctr.groups);
+
+        // (b) Off fallback on the same fixture/budget: equal-split plan, all
+        // three layers legacy, rows still bit-exact and save passes.
+        let off_on = build_shared(
+            &gguf3,
+            &cfg3,
+            fmt,
+            storage,
+            KvCacheType::F16,
+            budget3,
+            3,
+            MoeFastPath::Off,
+        );
+        {
+            let moe = off_on.moe.as_ref().unwrap();
+            assert!(!moe.plan.is_partial_pinned());
+            assert_eq!(moe.plan.pinned_layers, 0);
+            assert_eq!(moe.plan.total_slots as u64, 18);
+            assert_eq!(moe.legacy_wave_cap(), 18);
+        }
+        let off_rows_on = run_rows_sequence(&off_on, &cfg3, &prompt, decode[0], &vprefix, &drafts);
+        let off_rows_off = {
+            let _off = TestMoeMultiRowOff::set();
+            let shared = build_shared(
+                &gguf3,
+                &cfg3,
+                fmt,
+                storage,
+                KvCacheType::F16,
+                budget3,
+                3,
+                MoeFastPath::Off,
+            );
+            run_rows_sequence(&shared, &cfg3, &prompt, decode[0], &vprefix, &drafts)
+        };
+        check_rows_pair(
+            "Off fallback L=3",
+            &cfg3,
+            3,
+            &off_rows_on,
+            &off_rows_off,
+            prompt.len(),
+            vprefix.len(),
+            drafts.len(),
+            false,
+        );
+        for run in [&off_rows_on, &off_rows_off] {
+            assert_eq!(
+                run.pre_fast, ZERO_FAST,
+                "Off prefill must not use fast path"
+            );
+            assert_eq!(run.dec_fast, ZERO_FAST, "Off decode must not use fast path");
+            assert_eq!(run.vpre_fast, ZERO_FAST);
+            for fast in &run.verify_fast {
+                assert_eq!(*fast, ZERO_FAST);
+            }
+            assert_eq!(run.pre_ctr.pairs, 3 * 32 * cfg3.n_expert_used as u64);
+        }
+
+        // (c) Complete-cache Auto fast batch (L=2, full budget): warmup fills
+        // the aligned cache via legacy rows; subsequent prefill and verify
+        // calls run moe_batch_fast and leave batch_* untouched.
+        let spec2 = TinyMoeSpec::small("qwen3moe", GgmlType::F32);
+        let (gguf2, cfg2) = write_tiny_moe_model_in_memory("rows-fast-batch", &spec2);
+        let gguf2 = Arc::new(gguf2);
+        let slot2 = ExpertSlotLayout::new(&cfg2, fmt).unwrap().slot_bytes;
+        let keys2 = (cfg2.n_layer * cfg2.n_expert) as u64;
+        let complete_budget = keys2 * slot2;
+        let warm_prompt = prompt_tokens(40);
+        let on_complete = build_shared(
+            &gguf2,
+            &cfg2,
+            fmt,
+            storage,
+            KvCacheType::F16,
+            complete_budget,
+            cfg2.n_layer,
+            MoeFastPath::Auto,
+        );
+        let on_complete_run = run_complete_fast_flow(
+            &on_complete,
+            &cfg2,
+            &warm_prompt,
+            &prompt,
+            &vprefix,
+            &drafts,
+        );
+        let off_complete_run = {
+            let _off = TestMoeMultiRowOff::set();
+            let off_complete = build_shared(
+                &gguf2,
+                &cfg2,
+                fmt,
+                storage,
+                KvCacheType::F16,
+                complete_budget,
+                cfg2.n_layer,
+                MoeFastPath::Auto,
+            );
+            run_complete_fast_flow(
+                &off_complete,
+                &cfg2,
+                &warm_prompt,
+                &prompt,
+                &vprefix,
+                &drafts,
+            )
+        };
+        let l2 = cfg2.n_layer as u64;
+        assert_bits_eq(
+            &on_complete_run.warm,
+            &off_complete_run.warm,
+            "complete Auto warmup prefill",
+        );
+        assert_eq!(
+            on_complete_run.warm_ctr.groups,
+            off_complete_run.warm_ctr.groups
+        );
+        assert_eq!(
+            on_complete_run.warm_ctr.pairs,
+            off_complete_run.warm_ctr.pairs
+        );
+        // The 40-token warmup splits into 32 + 8 chunks: the first chunk fills
+        // the complete aligned cache via legacy rows, and the trailing chunk
+        // already takes moe_batch_fast, so only the 32-token chunk is counted.
+        assert_eq!(
+            on_complete_run.warm_ctr.pairs,
+            l2 * 32 * cfg2.n_expert_used as u64
+        );
+        assert_eq!(
+            off_complete_run.warm_ctr.passes,
+            off_complete_run.warm_ctr.pairs
+        );
+        assert!(on_complete_run.warm_ctr.passes < on_complete_run.warm_ctr.pairs);
+        for run in [&on_complete_run, &off_complete_run] {
+            assert_eq!(run.second_ctr, ZERO_BATCH, "fast prefill batch_* delta");
+            assert_eq!(run.vpre_ctr, ZERO_BATCH, "fast verify-prefix batch_* delta");
+            assert_eq!(run.verify_ctr, ZERO_BATCH, "fast verify batch_* delta");
+            assert_eq!(
+                run.second_fast,
+                FastCtr {
+                    calls: 1,
+                    layers: l2,
+                    submits: 1,
+                },
+                "fast prefill counters"
+            );
+            assert_eq!(
+                run.vpre_fast,
+                FastCtr {
+                    calls: 1,
+                    layers: l2,
+                    submits: 1,
+                },
+                "fast verify-prefix counters"
+            );
+            assert_eq!(
+                run.verify_fast,
+                FastCtr {
+                    calls: 1,
+                    layers: l2,
+                    submits: 1,
+                },
+                "fast verify counters"
+            );
+            assert_eq!(run.cache.uploads, run.cache.misses);
+            assert_eq!(run.cache.evictions, 0, "complete cache evicted");
+            assert_eq!(run.cache.resident as u64, keys2);
+            assert!(run.cache.poisoned.is_none());
+        }
+        assert_bits_eq(
+            &on_complete_run.second,
+            &off_complete_run.second,
+            "complete Auto fast prefill",
+        );
+        assert_bits_eq(
+            &on_complete_run.vpre,
+            &off_complete_run.vpre,
+            "complete Auto fast verify prefix",
+        );
+        assert_bits_eq(
+            &on_complete_run.verify,
+            &off_complete_run.verify,
+            "complete Auto fast verify",
+        );
+    }
+
+    fn batch_prefill_sequence(
+        shared: &Arc<GpuShared>,
+        prompt: &[u32],
+        decode_tok: u32,
+    ) -> (
+        Vec<f32>,
+        Vec<f32>,
+        BatchCtr,
+        BatchCtr,
+        u64,
+        u64,
+        MoeCacheStats,
+    ) {
+        let mut runner = shared.create_runner(0).unwrap();
+        let p0 = shared.moe_perf_stats().unwrap();
+        let pre = runner
+            .prefill_tokens(prompt, 0, true)
+            .unwrap()
+            .expect("prefill logits")
+            .to_vec();
+        let p1 = shared.moe_perf_stats().unwrap();
+        let pre_ctr = batch_delta(&p0, &p1);
+        let pre_waves = p1.wave_submits - p0.wave_submits;
+        let dec = runner
+            .forward_token(decode_tok, prompt.len())
+            .unwrap()
+            .to_vec();
+        let p2 = shared.moe_perf_stats().unwrap();
+        let dec_ctr = batch_delta(&p1, &p2);
+        let dec_waves = p2.wave_submits - p1.wave_submits;
+        let cache = shared.moe_cache_stats().unwrap();
+        (pre, dec, pre_ctr, dec_ctr, pre_waves, dec_waves, cache)
+    }
+
+    #[test]
+    fn moe_gpu_batch_rows_chunked_multishard_multiwave_poison_snapshot() {
+        if skip("moe_gpu_batch_rows_chunked_multishard_multiwave_poison_snapshot") {
+            return;
+        }
+        let _serial = GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let fmt = GpuWeightFormat::F16;
+        let storage = ExpertStorageMode::Packed(fmt);
+        let spec = TinyMoeSpec::small("qwen3moe", GgmlType::F32);
+        let (gguf, cfg) = write_tiny_moe_model_in_memory("rows-ops", &spec);
+        let gguf = Arc::new(gguf);
+        let slot = ExpertSlotLayout::new(&cfg, fmt).unwrap().slot_bytes;
+        let l = cfg.n_layer as u64;
+        let topk = cfg.n_expert_used.min(cfg.n_expert) as u64;
+
+        // (a) Chunked prefill 32+8 on a 1-slot cache (chunks 32 and 8):
+        // bit-exact outputs, exact pair counter, saved passes, evictions.
+        let prompt40 = prompt_tokens(40);
+        let on_shared = build_shared(
+            &gguf,
+            &cfg,
+            fmt,
+            storage,
+            KvCacheType::F16,
+            slot,
+            cfg.n_layer,
+            MoeFastPath::Off,
+        );
+        let mut r_on = on_shared.create_runner(0).unwrap();
+        let p0 = on_shared.moe_perf_stats().unwrap();
+        let pre_on = r_on
+            .prefill_tokens(&prompt40, 0, true)
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        let p1 = on_shared.moe_perf_stats().unwrap();
+        let ctr_on = batch_delta(&p0, &p1);
+        assert_eq!(ctr_on.pairs, l * 40 * topk, "chunked prefill pairs");
+        assert!(ctr_on.passes < ctr_on.pairs, "chunked prefill saved passes");
+        assert_eq!(r_on.position(), 40);
+        let (pre_off, ctr_off) = {
+            let _off = TestMoeMultiRowOff::set();
+            let off_shared = build_shared(
+                &gguf,
+                &cfg,
+                fmt,
+                storage,
+                KvCacheType::F16,
+                slot,
+                cfg.n_layer,
+                MoeFastPath::Off,
+            );
+            let mut r = off_shared.create_runner(0).unwrap();
+            let q0 = off_shared.moe_perf_stats().unwrap();
+            let pre = r
+                .prefill_tokens(&prompt40, 0, true)
+                .unwrap()
+                .unwrap()
+                .to_vec();
+            let q1 = off_shared.moe_perf_stats().unwrap();
+            (pre, batch_delta(&q0, &q1))
+        };
+        assert_bits_eq(&pre_on, &pre_off, "chunked prefill 32+8 rows bit-exact");
+        assert_eq!(ctr_off.groups, ctr_on.groups, "chunked groups");
+        assert_eq!(ctr_off.pairs, ctr_on.pairs, "chunked pairs");
+        assert_eq!(ctr_off.passes, ctr_off.pairs, "chunked rows-off passes");
+        let st = on_shared.moe_cache_stats().unwrap();
+        assert!(
+            st.evictions > 0 && st.uploads == st.misses && st.poisoned.is_none(),
+            "{st:?}"
+        );
+
+        // (b) Forced multishard pool + wave cap 2: groups are split across
+        // waves; wave boundaries and outputs are identical for rows on/off.
+        let prompt = prompt_tokens(32);
+        let decode = decode_tokens(1);
+        let on_ms = {
+            let _shard = TestMoeShardCapOverride::set(2);
+            let _wave = TestWaveCapOverride::set(2);
+            build_shared(
+                &gguf,
+                &cfg,
+                fmt,
+                storage,
+                KvCacheType::F16,
+                full_budget(),
+                cfg.n_layer,
+                MoeFastPath::Off,
+            )
+        };
+        let (pre_ms_on, dec_ms_on, ctr_ms_on, dec_ctr_on, waves_ms_on, dec_waves_on, st_ms_on) =
+            batch_prefill_sequence(&on_ms, &prompt, decode[0]);
+        assert!(st_ms_on.shards > 1, "expected multishard: {st_ms_on:?}");
+        assert!(st_ms_on.uploads == st_ms_on.misses);
+        assert!(
+            st_ms_on.evictions == 0,
+            "full multishard cache: {st_ms_on:?}"
+        );
+        assert_eq!(ctr_ms_on.pairs, l * 32 * topk);
+        assert!(ctr_ms_on.passes < ctr_ms_on.pairs);
+        assert_eq!(dec_ctr_on, ZERO_BATCH, "solo decode batch_*");
+        assert_eq!(dec_waves_on, l, "solo decode one wave per layer");
+        assert!(waves_ms_on >= l, "prefill waves {waves_ms_on} < layers {l}");
+        if ctr_ms_on.groups > 2 * l {
+            assert!(
+                waves_ms_on > l,
+                "wave cap 2 must split {} groups across > {l} waves, got {waves_ms_on}",
+                ctr_ms_on.groups
+            );
+        }
+        let (pre_ms_off, dec_ms_off, ctr_ms_off, waves_ms_off, st_ms_off) = {
+            let _off = TestMoeMultiRowOff::set();
+            let _shard = TestMoeShardCapOverride::set(2);
+            let _wave = TestWaveCapOverride::set(2);
+            let off = build_shared(
+                &gguf,
+                &cfg,
+                fmt,
+                storage,
+                KvCacheType::F16,
+                full_budget(),
+                cfg.n_layer,
+                MoeFastPath::Off,
+            );
+            let (pre, dec, pre_ctr, dec_ctr, pre_waves, dec_waves, cache) =
+                batch_prefill_sequence(&off, &prompt, decode[0]);
+            assert_eq!(dec_ctr, ZERO_BATCH);
+            assert_eq!(dec_waves, l);
+            (pre, dec, pre_ctr, pre_waves, cache)
+        };
+        assert_bits_eq(
+            &pre_ms_on,
+            &pre_ms_off,
+            "multishard multiwave prefill rows bit-exact",
+        );
+        assert_bits_eq(
+            &dec_ms_on,
+            &dec_ms_off,
+            "multishard multiwave decode rows bit-exact",
+        );
+        assert_eq!(ctr_ms_off.groups, ctr_ms_on.groups, "multiwave groups");
+        assert_eq!(ctr_ms_off.pairs, ctr_ms_on.pairs, "multiwave pairs");
+        assert_eq!(
+            ctr_ms_off.passes, ctr_ms_off.pairs,
+            "multiwave rows-off passes"
+        );
+        assert_eq!(
+            waves_ms_off, waves_ms_on,
+            "row dispatch changed wave splits"
+        );
+        assert_eq!(
+            st_ms_off, st_ms_on,
+            "row dispatch changed shard cache stats"
+        );
+
+        // (c) Int8 KV snapshot/restore: rows-on prefill + snapshot restore is
+        // bit-exact with the original runner and with rows-off.
+        let snap_on = build_shared(
+            &gguf,
+            &cfg,
+            fmt,
+            storage,
+            KvCacheType::Int8,
+            full_budget(),
+            cfg.n_layer,
+            MoeFastPath::Off,
+        );
+        let mut r0 = snap_on.create_runner(0).unwrap();
+        let s0 = snap_on.moe_perf_stats().unwrap();
+        let snap_pre = r0
+            .prefill_tokens(&prompt, 0, true)
+            .unwrap()
+            .unwrap()
+            .to_vec();
+        let s1 = snap_on.moe_perf_stats().unwrap();
+        let snap_ctr = batch_delta(&s0, &s1);
+        assert_eq!(snap_ctr.pairs, l * 32 * topk);
+        assert!(snap_ctr.passes < snap_ctr.pairs);
+        let snap = r0.snapshot_kv_prefix(prompt.len()).unwrap();
+        assert!(!snap.is_empty());
+        let mut r1 = snap_on.create_runner(0).unwrap();
+        r1.restore_kv_prefix(prompt.len(), &snap).unwrap();
+        assert_eq!(r1.position(), prompt.len());
+        let next = decode[0];
+        let dec_r0 = r0.forward_token(next, prompt.len()).unwrap().to_vec();
+        let dec_r1 = r1.forward_token(next, prompt.len()).unwrap().to_vec();
+        assert_bits_eq(&dec_r0, &dec_r1, "int8 snapshot restore decode");
+        let (snap_pre_off, snap_dec_off) = {
+            let _off = TestMoeMultiRowOff::set();
+            let off = build_shared(
+                &gguf,
+                &cfg,
+                fmt,
+                storage,
+                KvCacheType::Int8,
+                full_budget(),
+                cfg.n_layer,
+                MoeFastPath::Off,
+            );
+            let mut r = off.create_runner(0).unwrap();
+            let pre = r
+                .prefill_tokens(&prompt, 0, true)
+                .unwrap()
+                .unwrap()
+                .to_vec();
+            let dec = r.forward_token(next, prompt.len()).unwrap().to_vec();
+            (pre, dec)
+        };
+        assert_bits_eq(
+            &snap_pre,
+            &snap_pre_off,
+            "int8 snapshot prefill rows bit-exact",
+        );
+        assert_bits_eq(
+            &dec_r0,
+            &snap_dec_off,
+            "int8 snapshot decode rows bit-exact",
+        );
+        let snap_st = snap_on.moe_cache_stats().unwrap();
+        assert_eq!(snap_st.uploads, snap_st.misses);
+        assert!(snap_st.poisoned.is_none());
+
+        // (d) Injected fail_before_compute_submit on rows-on batch waves:
+        // first wave counted after submit; failing wave adds no batch_*,
+        // poison + position + fail-closed semantics hold.
+        let single = build_shared(
+            &gguf,
+            &cfg,
+            fmt,
+            storage,
+            KvCacheType::F16,
+            full_budget(),
+            cfg.n_layer,
+            MoeFastPath::Off,
+        );
+        assert!(single.set_test_moe_fail_before_compute_submit(Some(
+            "injected rows pre-compute error".into()
+        )));
+        let mut sr = single.create_runner(0).unwrap();
+        let before = single.moe_perf_stats().unwrap();
+        let err = sr.prefill_tokens(&prompt, 0, true).unwrap_err().to_string();
+        assert!(err.contains("injected rows pre-compute error"), "{err}");
+        assert_eq!(sr.position(), 0, "failed prefill advanced position");
+        let after = single.moe_perf_stats().unwrap();
+        assert_eq!(
+            batch_delta(&before, &after),
+            ZERO_BATCH,
+            "failed wave must not count batch_*"
+        );
+        assert_eq!(after.wave_submits, before.wave_submits);
+        assert_eq!(after.ffn_submits, before.ffn_submits);
+        let st_single = single.moe_cache_stats().unwrap();
+        assert!(
+            st_single
+                .poisoned
+                .as_deref()
+                .is_some_and(|m| m.contains("injected rows pre-compute error")),
+            "{st_single:?}"
+        );
+        assert_eq!(st_single.uploads, st_single.misses);
+        assert!(st_single.uploads >= 1);
+        let kv_before = sr.snapshot_kv_prefix(1).unwrap();
+        assert!(sr
+            .forward_token(3, 0)
+            .unwrap_err()
+            .to_string()
+            .contains("poisoned"));
+        assert_eq!(sr.position(), 0);
+        assert_eq!(sr.snapshot_kv_prefix(1).unwrap(), kv_before);
+        assert_eq!(
+            single.moe_perf_stats().unwrap(),
+            after,
+            "fail-closed call changed counters"
+        );
+
+        // Two-wave failure (wave cap 1): the first submitted wave's batch
+        // counters are kept exactly; the failing second wave is not counted.
+        let later = {
+            let _wave = TestWaveCapOverride::set(1);
+            build_shared(
+                &gguf,
+                &cfg,
+                fmt,
+                storage,
+                KvCacheType::F16,
+                full_budget(),
+                cfg.n_layer,
+                MoeFastPath::Off,
+            )
+        };
+        assert!(later.set_test_moe_fail_before_compute_submit_after(
+            1,
+            "injected rows second-wave error".into(),
+        ));
+        let mut lr = later.create_runner(0).unwrap();
+        let err = lr.prefill_tokens(&prompt, 0, true).unwrap_err().to_string();
+        assert!(err.contains("injected rows second-wave error"), "{err}");
+        assert_eq!(lr.position(), 0);
+        let lperf = later.moe_perf_stats().unwrap();
+        assert_eq!(lperf.wave_submits, 1, "{lperf:?}");
+        assert_eq!(lperf.ffn_submits, 1, "{lperf:?}");
+        assert_eq!(
+            batch_ctr(&lperf),
+            BatchCtr {
+                groups: 1,
+                pairs: lperf.batch_pairs,
+                passes: u64::from(moe_row_tiles(lperf.batch_pairs as u32)),
+            },
+            "first wave must be counted exactly once: {lperf:?}"
+        );
+        assert!(lperf.batch_pairs >= 1, "{lperf:?}");
+        let lst = later.moe_cache_stats().unwrap();
+        assert!(
+            lst.poisoned
+                .as_deref()
+                .is_some_and(|m| m.contains("injected rows second-wave error")),
+            "{lst:?}"
+        );
+        assert_eq!(lst.uploads, lst.misses);
+
+        // (e) Hybrid solo regression: GPU suffix runner has no batch bind
+        // groups; forward_from_hidden prefill/decode stay bit-exact and never
+        // contribute batch_* counters.
+        let mut hspec = TinyMoeSpec::small("qwen3moe", GgmlType::F32);
+        hspec.n_layer = 2;
+        let (hgguf, hcfg) = write_tiny_moe_model_in_memory("rows-hybrid", &hspec);
+        let hgguf = Arc::new(hgguf);
+        let hprompt = prompt_tokens(6);
+        let hdecode = decode_tokens(4);
+        let run_hybrid = |off: bool| -> (Vec<f32>, Vec<Vec<f32>>, BatchCtr, FastCtr) {
+            let _guard = off.then(TestMoeMultiRowOff::set);
+            let shared = Arc::new(
+                GpuShared::new(
+                    &hgguf,
+                    hcfg.clone(),
+                    64,
+                    fmt,
+                    1,
+                    KvCacheType::F16,
+                    1,
+                    None,
+                    0x2c2c_8888_0000_0001,
+                    full_budget(),
+                    Some(storage),
+                    MoeFastPath::Off,
+                )
+                .unwrap(),
+            );
+            let probe = shared.create_runner(0).unwrap();
+            assert!(
+                probe.moe.as_ref().unwrap().batch_bgs.is_empty(),
+                "hybrid runner must not have batch bind groups"
+            );
+            drop(probe);
+            let mut cpu =
+                Runner::new(Arc::clone(&hgguf), hcfg.clone(), 64, KvCacheType::F16).unwrap();
+            let mut gpu = shared.create_runner(0).unwrap();
+            assert_eq!(gpu.first_layer(), 1);
+            let p0 = shared.moe_perf_stats().unwrap();
+            let mut pre = Vec::new();
+            for (pos, &tok) in hprompt.iter().enumerate() {
+                let hidden = cpu.forward_prefix_hidden(tok, pos, 1).unwrap();
+                let want = pos + 1 == hprompt.len();
+                if let Some(out) = gpu.forward_from_hidden(&hidden, pos, want).unwrap() {
+                    pre = out.to_vec();
+                }
+            }
+            let mut dec = Vec::new();
+            for (i, &tok) in hdecode.iter().enumerate() {
+                let pos = hprompt.len() + i;
+                let hidden = cpu.forward_prefix_hidden(tok, pos, 1).unwrap();
+                let out = gpu
+                    .forward_from_hidden(&hidden, pos, true)
+                    .unwrap()
+                    .unwrap()
+                    .to_vec();
+                dec.push(out);
+            }
+            let p1 = shared.moe_perf_stats().unwrap();
+            (pre, dec, batch_delta(&p0, &p1), fast_delta(&p0, &p1))
+        };
+        let (hpre_on, hdec_on, hctr_on, hfast_on) = run_hybrid(false);
+        let (hpre_off, hdec_off, hctr_off, hfast_off) = run_hybrid(true);
+        assert_eq!(hpre_on.len(), hcfg.n_vocab);
+        assert_bits_eq(&hpre_on, &hpre_off, "hybrid solo prefill rows bit-exact");
+        assert_eq!(hdec_on.len(), hdec_off.len());
+        for i in 0..hdecode.len() {
+            assert_bits_eq(
+                &hdec_on[i],
+                &hdec_off[i],
+                &format!("hybrid solo decode {i} rows bit-exact"),
+            );
+        }
+        assert_eq!(hctr_on, ZERO_BATCH, "hybrid solo batch_* counters");
+        assert_eq!(
+            hctr_off, ZERO_BATCH,
+            "hybrid solo batch_* counters (rows-off)"
+        );
+        assert_eq!(hfast_on, ZERO_FAST, "hybrid solo fast_* counters");
+        assert_eq!(hfast_off, ZERO_FAST);
     }
 }

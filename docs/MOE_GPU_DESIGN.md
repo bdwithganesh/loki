@@ -11,10 +11,12 @@ copy-only ring submission tracked by copy `SubmissionIndex`, corrected stall/poi
 see `docs/MOE_GPU.md`), Phase 2B-2 (device-side routing + fully-resident fast path:
 layer-aligned complete cache, `moe_route.wgsl`, `gate_up_dev`/`down_dev` for 28 raw + 3 packed
 storage families, single-submit solo/batch fast paths, `--moe-fast-path auto|off`, `fast_*`
-counters, planner scratch), and Phase 2C-1 (layer-pinned partial fast path; see
-`docs/MOE_PHASE2C_DESIGN.md`) are implemented. Remaining deferred: 2C-2 multi-pair kernels, 2C-3
-MoE MD batching, LFU/prefetch/disk tier, and real-arch adapters. This Phase 1 blueprint is kept
-for design rationale and history.
+counters, planner scratch), Phase 2C-1 (layer-pinned partial fast path; see
+`docs/MOE_PHASE2C_DESIGN.md`), and Phase 2C-2 Scope A (row-tile-4 multi-row kernels for legacy
+host-routed batch groups, bit-exact per pair, additive `batch_*` perf counters; see
+`docs/MOE_PHASE2C_DESIGN.md` §12) are implemented. Remaining deferred: 2C-2b fast-path device
+grouping, 2C-3 MoE MD batching, LFU/prefetch/disk tier, and real-arch adapters. This Phase 1
+blueprint is kept for design rationale and history.
 
 ## Scope (Phase 1, one agent worktree)
 
@@ -32,9 +34,9 @@ existing `qwen3moe`/`mixtral` semantics and existing GPU weight formats `f16`/`f
 - Explicit clear errors for: paged KV (`--kv-page-dir`) + MoE in Phase 1; shared-expert tensors
   (already rejected by `validate_model`); unsupported GPU weight widths (e.g. q8_0 requires
   cols % 32 == 0, f16 requires even cols).
-- Deferred (post-2C-1): raw WGSL expert kernels for remaining GGML types beyond the 28 supported
+- Deferred (post-2C-2 Scope A): raw WGSL expert kernels for remaining GGML types beyond the 28 supported
   (only legacy repacked SIMD-layout variants `Q4_0_4_4`/`Q4_0_4_8`/`Q4_0_8_8`/`IQ4_NL_4_4`/
-  `IQ4_NL_4_8`/`IQ4_NL_8_8` and non-quant float/int remain), 2C-2 multi-pair kernels,
+  `IQ4_NL_4_8`/`IQ4_NL_8_8` and non-quant float/int remain), 2C-2b fast-path device grouping,
   2C-3 MoE MD multi-slot batching, prefetch/prediction, LFU/trace-driven hot-set policy, disk tier
   (`--moe-expert-dir`), real-arch adapters (shared experts, sigmoid/group routing, MLA, dense lead
   layers, per-layer expert widths, etc.). CPU MoE grouped/batched prefill+verify and fused decode
@@ -514,9 +516,12 @@ during integration and the independent audit:
   new tests and master's 12
   runnable CPU MoE tests (+1 ignored bench writer). Workspace with Phase 2B-2 + Phase 2C-1 +
   low-bit + batch-2 + batch-3 raw + background autosave:
-  **585 unit/integration tests pass + 2 `loki-io` doctests = 587 passing test cases, 2 ignored
-  helpers** (engine 356 passed of 357, CLI 13, GGUF 75 passed + 1 ignored, tokenizer 7,
-  registry 4, serve 56, loki-io 74; RTX 4080 zero skips, no-adapter 91 skip lines). Fast vs
+  **592 unit/integration tests pass + 2 `loki-io` doctests = 594 passing test cases, 2 ignored
+  helpers** (engine 363 passed of 364, CLI 13, GGUF 75 passed + 1 ignored, tokenizer 7,
+  registry 4, serve 56, loki-io 74; RTX 4080 zero skips, no-adapter 95 skip lines; Phase 2C-2
+  Scope A adds 7 engine tests: 3 CPU + 4 GPU, rows-on vs rows-off bit-exact for packed + all 28
+  raw types, partial-pinned/fast-batch/chunked/multishard/multiwave/poison/snapshot, plus
+  `batch_*` counters; see `docs/MOE_PHASE2C_DESIGN.md` §12). Fast vs
   legacy logits measured worst 4.334e-4 across all 58 storage cases (28 raw incl. nine low-bit +
   nine batch-2 + four batch-3, 4 batch-3 multi-block solo fixtures, 10 odd-block fixtures,
   13 mixed pairs, 3 packed) x f16/int8 KV (route weights 2.98e-8 edge / 5.96e-8 stress;
