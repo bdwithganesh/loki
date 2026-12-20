@@ -29,6 +29,19 @@ use crate::EngineError;
 #[path = "gpu_paged.rs"]
 mod paged;
 
+/// RAII unmap guard for GPU readback buffers. A panic while mapped data is
+/// read or copied must still unmap the buffer, otherwise later `map_async`
+/// calls fail wgpu validation.
+pub(crate) struct ReadbackUnmap<'a> {
+    buffer: &'a wgpu::Buffer,
+}
+
+impl Drop for ReadbackUnmap<'_> {
+    fn drop(&mut self) {
+        self.buffer.unmap();
+    }
+}
+
 const WG: usize = 256;
 const NO_BIAS: u32 = u32::MAX;
 /// Maximum tokens processed in one batched GPU prefill chunk.
@@ -3944,12 +3957,14 @@ impl GpuShared {
         res.map_err(|e| format!("GPU logits map failed: {e}"))?;
         let mut out: Vec<f32> = vec![0.0; floats];
         {
+            let _unmap = ReadbackUnmap {
+                buffer: &md.staging,
+            };
             let slice = md.staging.slice(..bytes);
             let data = slice.get_mapped_range();
             let vals: &[f32] = bytemuck::cast_slice(&data[..bytes as usize]);
             out.copy_from_slice(vals);
         }
-        md.staging.unmap();
         if let Some(s) = self.cfg.logit_scale {
             for l in out.iter_mut() {
                 *l *= s;
@@ -4808,10 +4823,10 @@ impl GpuRunner {
         res.map_err(|e| EngineError::Inference(format!("GPU KV snapshot map failed: {e}")))?;
         let mut out = Vec::with_capacity(total);
         {
+            let _unmap = ReadbackUnmap { buffer: &readback };
             let data = readback.slice(..total as u64).get_mapped_range();
             out.extend_from_slice(&data);
         }
-        readback.unmap();
         debug_assert_eq!(out.len(), total);
         Ok(out)
     }
@@ -5009,13 +5024,15 @@ impl GpuRunner {
             .map_err(|_| EngineError::Inference("GPU logits map callback dropped".into()))?;
         res.map_err(|e| EngineError::Inference(format!("GPU logits map failed: {e}")))?;
         {
+            let _unmap = ReadbackUnmap {
+                buffer: &self.staging,
+            };
             let slice = self.staging.slice(..bytes);
             let data = slice.get_mapped_range();
             let vals: &[f32] = bytemuck::cast_slice(&data[..bytes as usize]);
             self.logits_cpu.clear();
             self.logits_cpu.extend_from_slice(vals);
         }
-        self.staging.unmap();
         if let Some(s) = self.shared.cfg.logit_scale {
             for l in self.logits_cpu.iter_mut() {
                 *l *= s;
@@ -5056,12 +5073,14 @@ impl GpuRunner {
         res.map_err(|e| EngineError::Inference(format!("GPU logits map failed: {e}")))?;
         let mut out: Vec<f32> = vec![0.0; floats];
         {
+            let _unmap = ReadbackUnmap {
+                buffer: &self.staging,
+            };
             let slice = self.staging.slice(..bytes);
             let data = slice.get_mapped_range();
             let vals: &[f32] = bytemuck::cast_slice(&data[..bytes as usize]);
             out.copy_from_slice(vals);
         }
-        self.staging.unmap();
         if let Some(s) = self.shared.cfg.logit_scale {
             for l in out.iter_mut() {
                 *l *= s;
@@ -7292,9 +7311,17 @@ mod tests {
         let snap_paged = paged.snapshot_kv_prefix(total_rows).unwrap();
         assert_eq!(snap_paged, snap_ref);
 
-        // Inject a container write failure during paged restore: slot is
-        // invalidated and the runner position must reset to 0.
-        assert!(shared.set_test_paged_restore_failure(Some(0)));
+        // Inject a container write failure on layer 1 (after layer 0's pages
+        // were written): slot is fully invalidated, layer-0 bytes reached the
+        // container, and the runner position resets to 0.
+        let layout = shared.paged.as_ref().unwrap().layout;
+        let data_path = shared.paged.as_ref().unwrap().data_path.clone();
+        let p = layout.positions_per_page as usize;
+        let pages_used = (total_rows - 1) / p + 1;
+        let layer_bytes = layout.canonical_layer_bytes(total_rows).unwrap();
+        let page_bytes = layout.page_bytes as usize;
+        let stats_before = shared.paged_stats().unwrap();
+        assert!(shared.set_test_paged_restore_failure(Some(1)));
         let err = paged
             .restore_kv_prefix_checked(total_rows, &snap_paged)
             .unwrap_err();
@@ -7305,6 +7332,32 @@ mod tests {
             0,
             "failed paged restore must reset runner pos"
         );
+        let stats_after = shared.paged_stats().unwrap();
+        assert!(
+            !stats_after.poisoned,
+            "restore write failure is not a poison"
+        );
+        assert_eq!(
+            stats_after.pages_resident, 0,
+            "failed restore must leave no resident pages for the slot"
+        );
+        assert_eq!(
+            stats_after.bytes_written,
+            stats_before.bytes_written + (pages_used * page_bytes) as u64,
+            "layer 0 pages must have been written before layer 1 failed"
+        );
+        let container = std::fs::read(&data_path).unwrap();
+        let layer0 = &snap_paged[..layer_bytes];
+        for page in 0..pages_used {
+            let mut expected = vec![0u8; page_bytes];
+            layout.gather_page_from_canonical(page as u32, total_rows, layer0, &mut expected);
+            let off = page * page_bytes;
+            assert_eq!(
+                &container[off..off + page_bytes],
+                &expected[..],
+                "layer 0 page {page} bytes must be present in the container"
+            );
+        }
         assert!(shared.set_test_paged_restore_failure(None));
 
         // Recompute from scratch (pos 0) is correct bit-exact.

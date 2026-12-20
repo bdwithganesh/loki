@@ -21,7 +21,7 @@ use crate::kv_page::{
 use crate::page_cache::StagingRing;
 use crate::EngineError;
 
-use super::make_pipeline;
+use super::{make_pipeline, ReadbackUnmap};
 
 /// Byte budget per auxiliary buffer class (staging ring / readback) so large
 /// pages do not allocate up to 16 x 16 MiB staging + 16 x 16 MiB readback.
@@ -132,10 +132,18 @@ pub(crate) fn plan_paged_kv(
             "KV paging: pool has {effective_pool_pages} pages but pages_per_layer={pages_per_layer} are required"
         ));
     }
+    if page_bytes > limits.max_buffer_size {
+        return Err(format!(
+            "KV paging: page size {} KiB is above the GPU buffer limit (max buffer {} KiB); lower --kv-page-kib",
+            layout.page_bytes / 1024,
+            limits.max_buffer_size / 1024
+        ));
+    }
     let pool_bytes = u64::from(effective_pool_pages) * page_bytes;
     if pool_bytes > limits.max_buffer_size || pool_bytes > limits.max_binding_size {
         return Err(format!(
-            "KV paging: pool of {effective_pool_pages} pages needs {} MiB, above the GPU buffer limit; lower --kv-pool-mib",
+            "KV paging: pool of {effective_pool_pages} pages with {} KiB pages needs {} MiB, above the GPU buffer limit; lower --kv-pool-mib (or --kv-page-kib)",
+            layout.page_bytes / 1024,
             pool_bytes / (1024 * 1024)
         ));
     }
@@ -155,12 +163,6 @@ pub(crate) fn plan_paged_kv(
             table_bytes
         ));
     }
-    if page_bytes > limits.max_buffer_size {
-        return Err(format!(
-            "KV paging: page size {} KiB exceeds the GPU buffer limit",
-            layout.page_bytes / 1024
-        ));
-    }
     let aux_cap = (AUX_BYTE_BUDGET / page_bytes).max(1);
     let staging_slots = aux_cap.min(STAGING_MAX_SLOTS as u64).max(1) as usize;
     let readback_pages = aux_cap
@@ -169,12 +171,7 @@ pub(crate) fn plan_paged_kv(
         .min((limits.max_buffer_size / page_bytes).max(1))
         .max(1) as u32;
     let readback_bytes = u64::from(readback_pages) * page_bytes;
-    if readback_bytes > limits.max_buffer_size {
-        return Err(format!(
-            "KV paging: readback buffer needs {} KiB, above the GPU buffer limit",
-            readback_bytes / 1024
-        ));
-    }
+    debug_assert!(readback_bytes <= limits.max_buffer_size);
     Ok(PagedKvPlan {
         layout,
         pages_per_layer,
@@ -301,16 +298,6 @@ pub(crate) struct PagedKv {
 pub(crate) struct PagedRestoreError {
     pub error: EngineError,
     pub slot_invalidated: bool,
-}
-
-struct ReadbackUnmap<'a> {
-    buffer: &'a wgpu::Buffer,
-}
-
-impl Drop for ReadbackUnmap<'_> {
-    fn drop(&mut self) {
-        self.buffer.unmap();
-    }
 }
 
 /// GPU transport implementing the host manager's I/O seam.
@@ -1298,6 +1285,8 @@ mod tests {
             tiny,
         )
         .unwrap_err();
+        assert!(err.contains("page size"), "{err}");
         assert!(err.contains("above the GPU buffer limit"), "{err}");
+        assert!(err.contains("--kv-page-kib"), "{err}");
     }
 }

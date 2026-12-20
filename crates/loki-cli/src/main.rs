@@ -1817,5 +1817,19 @@ mod tests {
         .is_err());
         assert!(Cli::try_parse_from(["loki", "--kv-page-kib", "64", "run", "m"]).is_ok());
         assert!(Cli::try_parse_from(["loki", "--kv-pool-mib", "8", "run", "m"]).is_ok());
+        // `--gpu-layers auto` parses, but the engine rejects it at load when paging is enabled
+        // (planner sizes logical full-capacity KV; use `all` or a fixed layer count).
+        let cli = Cli::try_parse_from([
+            "loki",
+            "--gpu-layers",
+            "auto",
+            "--kv-page-dir",
+            "d",
+            "run",
+            "m",
+        ])
+        .unwrap();
+        assert_eq!(cli.gpu_layers, GpuLayers::Auto);
+        assert_eq!(cli.kv_page_dir.as_deref(), Some(Path::new("d")));
     }
 }

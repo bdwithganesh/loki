@@ -478,19 +478,26 @@ Honest limits of this architecture on Windows:
 
 The real paged inference integration is documented and measured in [`PAGED_KV.md`](PAGED_KV.md).
 Summary on the same machine (RTX 4080 via Vulkan, Rust 1.100.1): `cargo fmt --all -- --check`
-clean, `cargo check --workspace --all-targets` zero warnings, **341 unit/integration tests + 2
-`loki-io` doctests** pass after merging master `60c9646` and the paged-KV audit-hardening fixes
-(GGUF 70, CLI 10, tokenizer 7, engine 149, registry 4, server 52, loki-io 49; 343 test cases),
-including the 13 audit-fix regression tests, 15 `kv_page` CPU tests (layout/container/manager/
+clean, `cargo check --workspace --all-targets` zero warnings, **343 unit/integration tests + 2
+`loki-io` doctests** pass after merging master `60c9646`, the paged-KV audit-hardening fixes, and
+the focused follow-up (GGUF 70, CLI 10, tokenizer 7, engine 151, registry 4, server 52, loki-io
+49; 345 test cases),
+including the 13 audit-fix regression tests, 16 `kv_page` CPU tests (layout/container/manager/
 faults, clean-eviction disk_valid/no-I/O, table/partial-upload poisoning, mid-restore failure
-invalidation, container create cleanup, 250-step randomized parity), 3 `gpu_paged` planning tests
-(uniform sizes, pool floor/clamp/limits, 1 MiB auxiliary budget including 16 MiB pages -> 1
-staging + 1 readback slot), 9 paged GPU tests (resident eviction f16/int8, streamed f16/int8,
-prefill/verify/rewind, snapshot/restore cross-parity, hybrid suffix parity, 16 MiB page
-`PagedKv::new`, partial-tail/asymmetric-dim snapshots, restore write-failure runner reset,
-poison/non-blocking cached stats + Drop cleanup; all bitwise logits comparisons, skipped cleanly
-under `LOKI_GPU_ADAPTER=__no_such_adapter__`), 3 engine tests, 1 CLI parse test and 1 serve
-`/props` `kv_paging` presence/absence test. `ensure_layer` uses a free-slot stack, resident-prefix
+invalidation, container create cleanup, required-size/create-failure context, 250-step randomized
+parity), 3 `gpu_paged` planning tests (uniform sizes, pool floor/clamp/limits, 1 MiB auxiliary
+budget including 16 MiB pages -> 1 staging + 1 readback slot), 9 paged GPU tests (resident
+eviction f16/int8, streamed f16/int8, prefill/verify/rewind, snapshot/restore cross-parity,
+hybrid suffix parity, 16 MiB page `PagedKv::new`, partial-tail/asymmetric-dim snapshots,
+mid-loop restore write-failure runner reset/container check, poison/non-blocking cached stats +
+Drop cleanup; all bitwise logits comparisons, skipped cleanly under
+`LOKI_GPU_ADAPTER=__no_such_adapter__`), 4 engine paging tests (option validation/rejections
+including `--gpu-layers auto`, CPU and zero layers; end-to-end mid-loop restore failure at layer
+1), 1 CLI parse test and 1 serve `/props` `kv_paging` presence/absence test. `--gpu-layers auto` is rejected under paging (use `all` or fixed N);
+container `.bin` files are preallocated for full logical KV (`logical_pages * page_bytes`) and
+need that much free disk space on `--kv-page-dir` (create errors report required bytes/GiB, path
+and free-space hint; partial files cleaned). Mid-loop restore failure at layer 1 after layer 0
+was written is verified; shared RAII unmap covers all GPU readback helpers. `ensure_layer` uses a free-slot stack, resident-prefix
 fast path and reused scratch; dirty write-back sets `disk_valid` while clean evictions preserve
 it; readback unmaps via RAII and panics/poisoned mutexes surface `poisoned`/`last_error` in stats;
 snapshot/restore lock per layer and `/props` is non-blocking cached stats. Real-model checks
@@ -501,8 +508,9 @@ skip, `/slots` save/restore, prompt-cache-dir restart, and streamed contexts lar
 with token-identical outputs and reported ms/token and disk byte volumes. Honest limits:
 host-mediated synchronous page I/O (no GPU-initiated I/O or overlapped prefetch in this path),
 whole-layer page granularity (no tiled sub-layer streaming), no CPU KV paging, MD/continuous
-batching disabled while paging is enabled, and forward/prefill/verify still hold the paged lock
-across one step (snapshot/restore and stats are finer-grained).
+batching disabled while paging is enabled, `--gpu-layers auto` rejected with paging,
+forward/prefill/verify still hold the paged lock across one step (snapshot/restore and stats are
+finer-grained), and container disk size is full logical KV regardless of GPU pool size.
 
 Commands run in the worktree `E:\loki-wt-gpukv` (branch `feat/gpu-page-cache`):
 
@@ -523,7 +531,7 @@ Outcomes on this machine (Windows 11, RTX 4080 via Vulkan, Rust 1.100.1, merged 
 * `cargo check --workspace --all-targets`: succeeds with zero warnings.
 * `cargo test --workspace`: **308 unit/integration tests passed, 0 failed, plus 2 `loki-io`
   doctests (310 test cases)** on the audit-fix-only tree before merging paged KV (post-merge total
-  is 341 + 2 above; GGUF 70, CLI 9, tokenizer 7, engine 118, registry 4, server 51, loki-io 49),
+  is 343 + 2 above; GGUF 70, CLI 9, tokenizer 7, engine 118, registry 4, server 51, loki-io 49),
   including the 25 page-cache/LRU tests from this work:
   * 12 in `gpu_lru` (3 CPU-only + 9 GPU),
   * 13 in `page_cache` (5 non-GPU: 2 CPU-only + 3 `loki-io` block-file fetcher tests without wgpu;

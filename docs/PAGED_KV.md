@@ -45,6 +45,11 @@ Validation at load:
 - `--kv-pool-mib` or `--kv-page-kib` without `--kv-page-dir` is rejected.
 - `--kv-page-dir` with `--device cpu` or `--gpu-layers 0` is rejected (CPU KV paging is not
   implemented). `--device auto` does **not** silently fall back to CPU when paging was requested.
+- `--gpu-layers auto` with `--kv-page-dir` is rejected with a clear `KvPaging` error directing to
+  `--gpu-layers all` (full GPU KV limited by `--kv-pool-mib`) or an explicit fixed layer count
+  for hybrid suffix paging. The GPU-layer planner sizes logical full-capacity KV (and hybrid
+  would allocate a full-capacity CPU prefix KV), which defeats paging; it is not silently mapped
+  to `all`. Fixed `--gpu-layers N` (hybrid) and `all` remain supported.
 - `--kv-pool-mib 0` and `--kv-page-kib` outside `4..=16384` are rejected at CLI parse time
   (engine validation repeats the page-size check).
 - The requested pool must hold at least `pages_per_layer` pages of the computed page size, and the
@@ -93,8 +98,14 @@ The disk container is a pair of files per paged context in `--kv-page-dir`, name
 slot count, GPU layer count, capacity, and pool pages but is **diagnostic only** — containers are
 process-local scratch files and are not reopened or validated from the meta header. Pages are
 written and read through `loki-io` block I/O (`AlignedFile`, `IoBatch`, `IoLink`, 4 KiB blocks;
-see `docs/MFLASHKV_WINDOWS.md`). Container files (including any partial `.meta`/data file on create
-failure) are cleaned up on failure/drop, unless `LOKI_KEEP_KV_PAGES=1` is set (debugging).
+see `docs/MFLASHKV_WINDOWS.md`). **The `.bin` container is preallocated for the full logical KV:
+`logical_pages * page_bytes` = all slots x GPU layers x `ceil(capacity / P)` x `page_bytes`,
+regardless of `--kv-pool-mib`.** Paging bounds GPU residency only; it does not shrink disk
+scratch. `--kv-page-dir` must have that much free disk space (for example 6 slots x 24 layers x
+512/128 pages x 64 KiB = 72 MiB for Qwen2.5 f16 ctx 512, or proportionally more for huge contexts).
+Container create failures remove both `.bin` and `.meta` (including partial files) and report the
+required byte count + GiB, container path, and a `--kv-page-dir` free-space hint. Container files
+are cleaned up on failure/drop, unless `LOKI_KEEP_KV_PAGES=1` is set (debugging).
 
 ## Residency, dirty tracking, and write-back
 
@@ -264,14 +275,19 @@ Outcomes:
 
 - `cargo fmt --all -- --check`: clean.
 - `cargo check --workspace --all-targets`: succeeds with zero warnings.
-- `cargo test --workspace`: **341 unit/integration tests passed** after merging master `60c9646`
-  and the audit-hardening fixes (GGUF 70, CLI 10, tokenizer 7, engine 149, registry 4, server 52,
-  loki-io 49) plus 2 `loki-io` doctests (343 test cases). Baseline before this feature was 295 + 2;
-  master's audit fixes added 13 tests, this feature added 20 engine/CLI tests, and the follow-up
-  audit hardening adds 13 tests (12 engine + 1 serve):
-  - 15 `kv_page::tests` CPU tests: layout geometry/errors and canonical sizes, f16/int8
+- `cargo test --workspace`: **343 unit/integration tests passed** after merging master `60c9646`,
+  the audit-hardening fixes, and the focused follow-up fixes (GGUF 70, CLI 10, tokenizer 7,
+  engine 151, registry 4, server 52, loki-io 49) plus 2 `loki-io` doctests (345 test cases).
+  Baseline before this feature was 295 + 2; master's audit fixes added 13 tests, this feature
+  added 20 engine/CLI tests, the audit hardening added 13 tests (12 engine + 1 serve), and the
+  focused follow-up adds 2 engine-crate tests (`engine_rejects_auto_gpu_layers_with_paging` in
+  `generate` and `container_required_bytes_and_create_failure_context` in `kv_page`), plus
+  extended mid-loop restore-failure (layer 1 after layer 0 written) and RAII readback coverage:
+  - 16 `kv_page::tests` CPU tests: layout geometry/errors and canonical sizes, f16/int8
     canonical scatter/gather including tail pages, container file round-trip/bounds/mismatch
-    errors and partial-file cleanup, manager residency/LRU/write-back/reload, clean-eviction
+    errors, required container size math, create-failure size/path/hint context and partial-file
+    cleanup (including simulated AlignedFile::create failure and meta-dir/backend failures),
+    manager residency/LRU/write-back/reload, clean-eviction
     behavior (no write-back, `disk_valid` preserved, no disk read/upload on re-allocation),
     tight-pool streamed layer ordering, snapshot/restore round-trip and cross-manager restore,
     backend read failure atomicity and retry, upload/partial-upload/table failure poisoning, and
@@ -291,10 +307,11 @@ Outcomes:
     reset + correct recompute, and poison/non-blocking cached-stats behavior (lock-held
     `paged_stats`, panic-in-lock and raw mutex poison, Drop cleanup). Every logits comparison is
     bitwise (`to_bits()`).
-  - 3 engine tests: paging option validation and rejection of CPU/`--gpu-layers 0` paging
-    (including `Device::Auto` with zero GPU layers), and end-to-end paged restore write-failure
-    through `Engine::restore_slot_from` (cache cleared, `tokens_cached: 0`, recomputed output
-    identical, autosave reconciled).
+  - 4 engine tests: paging option validation and rejection of CPU/`--gpu-layers 0`/`--gpu-layers
+    auto` paging (including `Device::Auto` with zero GPU layers; fixed N accepted), end-to-end
+    mid-loop paged restore write-failure at layer 1 through `Engine::restore_slot_from` (layer 0
+    persisted to container, runner pos 0, cache cleared, `tokens_cached: 0`, recomputed output
+    identical, autosave reconciled, retry restore + continuation identical).
   - 1 CLI parse/validation test for `--kv-page-dir`/`--kv-pool-mib`/`--kv-page-kib` (before and
     after `serve`, defaults, range/zero rejection).
   - 1 serve test: `/props` omits `kv_paging` for a CPU unpaged engine and includes it (with
@@ -408,6 +425,24 @@ Independent audit fixes were applied and verified on top of the merged tree:
   peer's coordinator registration, and retries a bounded number of attempts to tolerate host
   preemption without changing production coordinator behavior.
 
+### Focused follow-up review fixes
+
+- **Auto planner under paging:** `--gpu-layers auto` + `--kv-page-dir` now fails validation before
+  backend setup with guidance to `--gpu-layers all` or an explicit fixed layer count; fixed-N
+  hybrid suffix paging remains supported.
+- **Container preallocation:** `required_container_bytes(layout, logical_pages)` documents/computes
+  `logical_pages * page_bytes`; `KvContainer::create_file` cleans both `.bin`/`.meta` on any
+  create/backend/meta failure (including simulated partial AlignedFile::create failure) and its
+  create error includes required bytes + GiB, path, and a `--kv-page-dir` free-disk-space hint.
+- **Mid-loop restore failure:** GPU and engine fault-injection tests now fail on layer 1 after
+  layer 0 page images were written (GPU test checks container bytes and stats/zero resident pages;
+  engine test checks runner pos 0, cache/persisted clear, recompute and successful retry/continue).
+- **Readback unmapping:** shared `ReadbackUnmap` RAII guard is used by paged and all non-paged GPU
+  readback helpers (MD logits, KV snapshot, solo/row logits).
+- **Plan errors:** page-size-above-buffer check now runs before pool validation with a
+  `--kv-page-kib` hint; pool errors mention `--kv-pool-mib`/`--kv-page-kib`; unreachable readback
+  limit check removed (debug-asserted).
+
 Live post-fix measurements on the RTX 4080 (release, Qwen2.5-0.5B f16, `bench --max-tokens 64
 --ctx-size 512 --runs 3 --json`): baseline 231.5 / 239.8 tok/s (median 231.5), new non-paged
 152.3 / 239.3 / 234.8 (median 234.8, first run cold), resident paged 64 KiB pool 16 MiB
@@ -493,11 +528,23 @@ Unicode-scalar completion `text_offset`, LRU `storageBarrier`, and `open_with_li
   disk writes. There is no GPU-initiated NVMe path or overlapped prefetch thread in the KV paging
   path (the separate `page_cache` overlapped pipeline is not wired into inference).
 - **Disk container is residency scratch, not a persistent cache across restarts.** Container files
-  are unique per process/fingerprint and removed on drop (unless `LOKI_KEEP_KV_PAGES=1`).
-  Persistence across restarts uses prompt-cache/slot snapshots (`LOKI_PROMPT_CACHE_DIR`,
-  `/slots`), which restore canonical KV rows into fresh pages at startup/first use.
-- **Planner accounting.** `--gpu-layers auto` plans per-slot logical KV bytes, not the paged pool;
-  use explicit `--gpu-layers N` and `--kv-pool-mib` for paged sizing.
+  are unique per process/fingerprint and removed on failure/drop (unless `LOKI_KEEP_KV_PAGES=1`).
+  They are preallocated for the full logical KV (`logical_pages * page_bytes`, independent of
+  `--kv-pool-mib`), so huge logical contexts need that much free disk space on `--kv-page-dir`
+  (paging reduces GPU residency, not disk scratch); create failures report required bytes/GiB,
+  path, and a free-space hint. Persistence across restarts uses prompt-cache/slot snapshots
+  (`LOKI_PROMPT_CACHE_DIR`, `/slots`), which restore canonical KV rows into fresh pages at
+  startup/first use.
+- **Planner / `--gpu-layers auto`.** `--gpu-layers auto` with paging is rejected with a clear error:
+  the planner sizes logical full-capacity KV (and hybrid would allocate a full-capacity CPU
+  prefix). Use `--gpu-layers all` with `--kv-pool-mib`, or an explicit fixed `--gpu-layers N` for
+  hybrid suffix paging.
+- **Small-page host LRU cost.** The all-hit fast path skips directory/free-list scans, but
+  `ensure_layer` still touches every requested page in LRU order per layer per step. With very
+  small pages (for example `--kv-page-kib 4`, where some models have P=1-8) per-token host-side
+  LRU touch work grows with the number of active pages; the 64-token f16 bench at ctx 512 showed
+  no regression (4 KiB median 231.6 vs 64 KiB 233.9 tok/s), but very long contexts with 4 KiB
+  pages should expect host LRU-touch overhead.
 - **Page size is a power-of-two position count target.** `--kv-page-kib` is the target useful byte
   budget; the actual `page_bytes` is rounded to 4 KiB and `P` is a power of two (e.g. 128 KiB
   target int8 on Qwen2.5 gives 68 KiB pages at P=256). Pool page count is

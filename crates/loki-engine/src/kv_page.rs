@@ -39,6 +39,33 @@ const NONE: u32 = u32::MAX;
 const CONTAINER_QUEUE_DEPTH: usize = 64;
 const CONTAINER_BATCH_BLOCKS: usize = 512;
 
+#[cfg(test)]
+static TEST_FAIL_CONTAINER_CREATE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Required backing-file size for a KV container (`logical_pages * page_bytes`,
+/// rounded through 4 KiB blocks). Paging bounds GPU residency only; the
+/// container is still preallocated for the full logical KV.
+pub(crate) fn required_container_bytes(
+    layout: &KvPageLayout,
+    total_pages: u32,
+) -> Result<u64, EngineError> {
+    let blocks = u64::from(total_pages)
+        .checked_mul(u64::from(layout.blocks_per_page))
+        .ok_or_else(|| {
+            EngineError::KvPaging(format!(
+                "KV page container size overflow ({total_pages} logical pages x {} blocks/page)",
+                layout.blocks_per_page
+            ))
+        })?;
+    blocks.checked_mul(BLOCK_SIZE as u64).ok_or_else(|| {
+        EngineError::KvPaging(format!(
+            "KV page container byte size overflow ({total_pages} logical pages x {} bytes)",
+            layout.page_bytes
+        ))
+    })
+}
+
 /// Paging request passed from engine configuration into the GPU loader.
 #[derive(Debug, Clone)]
 pub(crate) struct KvPagingRequest {
@@ -504,7 +531,26 @@ impl KvContainer {
         })
     }
 
+    #[cfg(test)]
+    fn create_data_file(path: &Path, total_blocks: u64) -> Result<AlignedFile, String> {
+        if TEST_FAIL_CONTAINER_CREATE.swap(false, Ordering::Relaxed) {
+            // Simulate AlignedFile::create failing after touching a partial file.
+            let _ = std::fs::write(path, b"partial-container");
+            return Err("injected AlignedFile::create/set_len failure".to_string());
+        }
+        AlignedFile::create(path, total_blocks).map_err(|e| e.to_string())
+    }
+
+    #[cfg(not(test))]
+    fn create_data_file(path: &Path, total_blocks: u64) -> Result<AlignedFile, String> {
+        AlignedFile::create(path, total_blocks).map_err(|e| e.to_string())
+    }
+
     /// Create an `AlignedFile` data container plus a small `.meta` header file.
+    ///
+    /// The data file is preallocated for the whole logical KV
+    /// (`total_pages * page_bytes`), regardless of `--kv-pool-mib`; any
+    /// create/write failure removes both `path` and `meta_path`.
     pub fn create_file(
         path: &Path,
         meta_path: &Path,
@@ -519,13 +565,32 @@ impl KvContainer {
         }
         let total_blocks = u64::from(total_pages)
             .checked_mul(u64::from(layout.blocks_per_page))
-            .ok_or_else(|| EngineError::KvPaging("KV container size overflow".to_string()))?;
-        let file = AlignedFile::create(path, total_blocks).map_err(|e| {
-            EngineError::KvPaging(format!(
-                "failed to create KV page container '{}': {e}",
-                path.display()
-            ))
-        })?;
+            .ok_or_else(|| {
+                EngineError::KvPaging(format!(
+                    "KV page container '{}' size overflow ({total_pages} logical pages x {} blocks/page)",
+                    path.display(),
+                    layout.blocks_per_page
+                ))
+            })?;
+        let required_bytes = required_container_bytes(&layout, total_pages)?;
+        let required_gib = required_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+        let file = match Self::create_data_file(path, total_blocks) {
+            Ok(file) => file,
+            Err(e) => {
+                // AlignedFile::create may have created/partially extended the
+                // data file before failing (and meta_path may pre-exist from a
+                // failed prior attempt); clean both, ignoring NotFound.
+                let _ = std::fs::remove_file(path);
+                let _ = std::fs::remove_file(meta_path);
+                return Err(EngineError::KvPaging(format!(
+                    "failed to create KV page container '{}' (required size {} bytes = {:.2} GiB for {total_pages} logical pages x {} KiB; ensure the --kv-page-dir has enough free disk space): {e}",
+                    path.display(),
+                    required_bytes,
+                    required_gib,
+                    layout.page_bytes / 1024
+                )));
+            }
+        };
         let backend: Arc<dyn BlockBackend> = Arc::new(file);
         let mut container = match Self::from_backend(
             backend,
@@ -551,8 +616,11 @@ impl KvContainer {
             // The meta write may have created a partial file before failing.
             let _ = std::fs::remove_file(meta_path);
             return Err(EngineError::KvPaging(format!(
-                "failed to write KV page meta file '{}': {e}",
-                meta_path.display()
+                "failed to write KV page meta file '{}' (container '{}' required {} bytes = {:.2} GiB): {e}",
+                meta_path.display(),
+                path.display(),
+                required_bytes,
+                required_gib
             )));
         }
         Ok(container)
@@ -3048,6 +3116,66 @@ mod tests {
                 assert_eq!(&actual, expected, "disk content lid {lid}");
             }
         }
+    }
+
+    #[test]
+    fn container_required_bytes_and_create_failure_context() {
+        let layout = tiny_layout(KvCacheType::F16, 64);
+        assert_eq!(layout.page_bytes, 4096);
+        assert_eq!(required_container_bytes(&layout, 4).unwrap(), 4 * 4096);
+        assert_eq!(
+            required_container_bytes(&layout, 8).unwrap(),
+            8 * layout.page_bytes as u64
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "loki_kvpage_create_ctx_{}_{}",
+            std::process::id(),
+            CONTAINER_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let header = KvContainerHeader {
+            fingerprint: 0xCAFE,
+            slots: 1,
+            gpu_layers: 2,
+            capacity: 64,
+            pool_pages: 4,
+        };
+
+        // Simulated AlignedFile::create failure after touching a partial file:
+        // both data and meta paths are removed and the error names the required
+        // size (bytes + GiB), path, and disk-space hint.
+        let (data_path, meta_path) = unique_container_paths(&dir, 0xCAFE);
+        TEST_FAIL_CONTAINER_CREATE.store(true, Ordering::Relaxed);
+        let err = match KvContainer::create_file(&data_path, &meta_path, layout, 4, &header) {
+            Ok(_) => panic!("expected injected create failure"),
+            Err(e) => e,
+        };
+        let msg = format!("{err}");
+        let required = required_container_bytes(&layout, 4).unwrap();
+        assert!(msg.contains("injected AlignedFile::create"), "{msg}");
+        assert!(msg.contains(&format!("{} bytes", required)), "{msg}");
+        assert!(msg.contains("GiB"), "{msg}");
+        assert!(msg.contains(&data_path.display().to_string()), "{msg}");
+        assert!(msg.contains("enough free disk space"), "{msg}");
+        assert!(!data_path.exists(), "partial data file leaked");
+        assert!(!meta_path.exists(), "meta file leaked");
+
+        // A path that is a directory makes AlignedFile::create itself fail;
+        // the message still carries required size/path/hint and meta is cleaned.
+        let (data_path, meta_path) = unique_container_paths(&dir, 0xCAFF);
+        std::fs::create_dir(&data_path).unwrap();
+        let err = match KvContainer::create_file(&data_path, &meta_path, layout, 4, &header) {
+            Ok(_) => panic!("expected directory path create failure"),
+            Err(e) => e,
+        };
+        let msg = format!("{err}");
+        assert!(msg.contains(&format!("{} bytes", required)), "{msg}");
+        assert!(msg.contains("GiB"), "{msg}");
+        assert!(msg.contains("enough free disk space"), "{msg}");
+        assert!(!meta_path.exists(), "meta file leaked");
+        std::fs::remove_dir(&data_path).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

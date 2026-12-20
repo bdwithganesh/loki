@@ -1834,6 +1834,11 @@ fn validate_paging_options(
                         .to_string(),
                 ));
             }
+            if options.gpu_layers == GpuLayers::Auto {
+                return Err(EngineError::KvPaging(
+                    "--gpu-layers auto is not supported with KV paging: the GPU-layer planner sizes logical full-capacity KV, which paging does not allocate. Use --gpu-layers all (full GPU KV limited by --kv-pool-mib) or an explicit fixed layer count (for example --gpu-layers 8) for hybrid suffix paging".to_string(),
+                ));
+            }
             Ok(Some(KvPagingRequest {
                 dir: dir.clone(),
                 pool_mib,
@@ -3842,6 +3847,13 @@ mod tests {
             validate_paging_options(&o).unwrap_err(),
             EngineError::KvPaging(_)
         ));
+        o.gpu_layers = GpuLayers::Auto;
+        let err = validate_paging_options(&o).unwrap_err().to_string();
+        assert!(err.contains("--gpu-layers auto"), "{err}");
+        assert!(err.contains("--gpu-layers all"), "{err}");
+        assert!(err.contains("fixed layer count"), "{err}");
+        o.gpu_layers = GpuLayers::Fixed(8);
+        assert!(validate_paging_options(&o).unwrap().is_some());
         o.gpu_layers = GpuLayers::All;
         assert!(validate_paging_options(&o).unwrap().is_some());
 
@@ -3944,14 +3956,23 @@ mod tests {
             .paging
             .as_ref()
             .expect("paged engine must expose GpuShared");
-        assert!(paging.set_test_paged_restore_failure(Some(0)));
+        // Fail on layer 1 so layer 0's page bytes are already written to the
+        // paged container before the mid-loop failure.
+        assert!(paging.set_test_paged_restore_failure(Some(1)));
         let err = engine.restore_slot_from(0, &manual).unwrap_err();
         assert!(
             format!("{err}").contains("injected KV restore write failure"),
             "unexpected restore error: {err}"
         );
-        // Mid-restore failure invalidates the backend slot and clears the
-        // engine's cached token prefix; slot remains usable.
+        // Mid-restore failure invalidates the backend slot, resets runner pos,
+        // and clears the engine's cached token prefix; slot remains usable.
+        assert_eq!(engine.inner.slots[0].lock().unwrap().position(), 0);
+        let stats_after_failure = engine.kv_paging_stats().unwrap();
+        assert!(
+            stats_after_failure.bytes_written > 0,
+            "layer 0 bytes should have been written before layer 1 failed: {stats_after_failure:?}"
+        );
+        assert!(!stats_after_failure.poisoned);
         assert_eq!(engine.slot_statuses()[0].cached_tokens, 0);
         assert!(!engine.slot_statuses()[0].busy);
         assert_eq!(
@@ -3979,6 +4000,17 @@ mod tests {
         let sf = slot_cache::SnapshotFile::open(&auto_path).unwrap();
         sf.read_payload(&auto_path).unwrap();
 
+        // Retry of the manual restore succeeds and the restored prefix is
+        // reused for an identical continuation.
+        let restored = engine.restore_slot_from(0, &manual).unwrap();
+        assert_eq!(restored.tokens, saved.tokens);
+        let third = engine.generate_text(&req).unwrap();
+        assert_eq!(third.tokens, first.tokens);
+        assert!(
+            third.stats.cached_prompt_tokens > 0,
+            "restored prefix should be reused after successful retry"
+        );
+
         // A validation error (wrong payload) still leaves the existing cache
         // untouched and does not require clearing tokens.
         let before_cached = engine.slot_statuses()[0].cached_tokens;
@@ -3991,5 +4023,65 @@ mod tests {
 
         drop(engine);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn engine_rejects_auto_gpu_layers_with_paging() {
+        let model = temp_test_path("paged-auto.gguf");
+        write_tiny_llama_model(&model);
+        let page_dir = model.parent().unwrap().join("pages-auto");
+        let options = EngineOptions {
+            context_size: Some(16),
+            device: Device::Gpu,
+            max_slots: 1,
+            prompt_cache: false,
+            gpu_weights: GpuWeightFormat::F16,
+            gpu_layers: GpuLayers::Auto,
+            kv_type: KvCacheType::F16,
+            vram_budget_mib: None,
+            speculative: SpeculativeMode::Off,
+            draft_model: None,
+            draft_max: DEFAULT_DRAFT_MAX,
+            prompt_cache_dir: None,
+            kv_page_dir: Some(page_dir.clone()),
+            kv_pool_mib: Some(1),
+            kv_page_kib: None,
+        };
+        let err = match Engine::load(&model, options) {
+            Ok(_) => panic!("--gpu-layers auto must be rejected with KV paging"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, EngineError::KvPaging(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("--gpu-layers auto"), "{msg}");
+        assert!(msg.contains("--gpu-layers all"), "{msg}");
+        assert!(msg.contains("fixed layer count"), "{msg}");
+        assert!(
+            !page_dir.exists(),
+            "rejected auto paging must not create page files"
+        );
+
+        // Explicit fixed layer count (hybrid suffix paging) is accepted by validation.
+        let mut fixed = EngineOptions {
+            context_size: Some(16),
+            device: Device::Gpu,
+            max_slots: 1,
+            prompt_cache: false,
+            gpu_weights: GpuWeightFormat::F16,
+            gpu_layers: GpuLayers::Fixed(1),
+            kv_type: KvCacheType::F16,
+            vram_budget_mib: None,
+            speculative: SpeculativeMode::Off,
+            draft_model: None,
+            draft_max: DEFAULT_DRAFT_MAX,
+            prompt_cache_dir: None,
+            kv_page_dir: Some(page_dir),
+            kv_pool_mib: Some(1),
+            kv_page_kib: None,
+        };
+        assert!(validate_paging_options(&fixed).unwrap().is_some());
+        fixed.gpu_layers = GpuLayers::All;
+        assert!(validate_paging_options(&fixed).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
     }
 }
