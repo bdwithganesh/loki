@@ -77,8 +77,9 @@ natively on the CPU and GPU (wgpu/WGSL) with no C++ or CUDA dependencies. See
   f16/int8 KV, multi-slot (MD disabled for MoE), and KV snapshots/prompt caches are supported. MoE +
   paged KV (`--kv-page-dir`) is rejected in Phase 1/2A; remaining raw GGML types are only legacy
   repacked layout variants (Q4_0_4_4/4_8/8_8, IQ4_NL_4_4/4_8/8_8) and non-quant float/int; Phase 2C-2
-  Scope A legacy host-routed multi-row batch kernels (`ROW_TILE = 4`, bit-exact per pair, additive
-  `batch_*` counters; `docs/MOE_PHASE2C_DESIGN.md` §12) are implemented; 2C-2b fast-path grouping,
+  Scope A legacy host-routed multi-row batch kernels (`ROW_TILE = 4`, per-pair bit-exact on the
+  tested RTX 4080 Vulkan adapter; rows-on/rows-off tests are the per-platform oracle and other
+  WGSL backends/drivers may differ by a few ULP, additive `batch_*` counters; `docs/MOE_PHASE2C_DESIGN.md` §12) are implemented; 2C-2b fast-path grouping,
   2C-3 MoE MD batching, trace-driven hot-set/LFU policy, disk expert tiers, and
   real-arch MoE adapters remain deferred, along with CPU MoE AVX2-fused gate+up, multi-token quant
   row-reuse, and real-model benchmarks; see
@@ -1538,8 +1539,10 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   2.4e-7..1.2e-5; fast-vs-fast and multishard vs single-shard partial are bit-exact); host-router
   readback still dominates legacy partial-cache runs. Phase 2C-2 Scope A legacy host-routed
   multi-row batch kernels are implemented (`ROW_TILE = 4`; packed + all 28 raw `gate_up_rows`/
-  `down_rows`; per-pair bit-exact vs single-row; `batch_pair_groups`/`batch_pairs`/
-  `batch_weight_passes` in `/props.moe_perf` and bench JSON/label, `"phase": "2C-2"`; synthetic
+  `down_rows`; per-pair bit-exact on the tested RTX 4080 Vulkan adapter, rows-on/rows-off tests
+  are the per-platform oracle and other WGSL backends/drivers may differ by a few ULP;
+  `batch_pair_groups`/`batch_pairs`/`batch_weight_passes` in `/props.moe_perf` and bench
+  JSON/label as per-run medians with min/max range fields, `"phase": "2C-2"`; synthetic
   weight-pass reduction ~2.9-3.0x on legacy-batch layers, no consistent synthetic end-to-end wall
   gain). Remaining raw GGML types are only legacy repacked layout variants
   (Q4_0_4_4/4_8/8_8, IQ4_NL_4_4/4_8/8_8) and non-quant float/int; 28 raw types are implemented.

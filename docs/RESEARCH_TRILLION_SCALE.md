@@ -202,7 +202,9 @@ argmax 7/7 (RTX 4080, synthetic), while batch-3 kernel throughput remains unmeas
 (correctness-first, no perf claim); remaining formats (legacy repacked layout variants
 Q4_0_4_4/4_8/8_8, IQ4_NL_4_4/4_8/8_8 and non-quant float/int; batch-3 TQ1_0/TQ2_0/NVFP4/PTQ1_0 are
 implemented). Phase 2C-2 Scope A legacy host-routed multi-row batch kernels (`ROW_TILE = 4`,
-packed + all 28 raw `gate_up_rows`/`down_rows`, bit-exact per pair, additive `batch_*` counters;
+packed + all 28 raw `gate_up_rows`/`down_rows`, per-pair bit-exact on the tested RTX 4080 Vulkan
+adapter; rows-on/rows-off tests are the per-platform oracle and other WGSL backends/drivers may
+differ by a few ULP, additive `batch_*` counters;
 `docs/MOE_PHASE2C_DESIGN.md` §12) are implemented; remaining 2C items (2C-2b fast-path grouping,
 2C-3 MoE MD batching, trace-driven LFU/hot-set policy, disk tier) remain deferred
 (`docs/MOE_GPU.md`).
@@ -213,9 +215,9 @@ packed + all 28 raw `gate_up_rows`/`down_rows`, bit-exact per pair, additive `ba
 | **Raw low-bit GPU expert kernels** (Q2_K/Q3_K/MXFP4, IQ2_XXS/XS/S, IQ4_XS, IQ1_S/M, IQ4_NL, IQ3_XXS/IQ3_S, Q4_1/Q5_1/Q8_1/Q8_K, Q2_0/Q1_0, TQ1_0/TQ2_0, NVFP4, PTQ1_0 implemented; only legacy repacked layout variants + non-quant remaining) | `moe_cache.rs` raw slot layouts + `moe_raw_*.wgsl` + planner/slot math + parity tests | CPU dequant/LUTs already exist; medium-high (each format has block quirks) | Halves/quarters active bytes/token vs Q4_K: 4.5 -> 2.06 bits is 2.18x; enables Qwen4 Q2_K, MiMo/DS MXFP4, Kimi IQ2 | **Top 3 (28 raw types implemented incl. nine low-bit + nine batch-2 + four batch-3)** |
 | **Hybrid CPU+GPU expert execution without PCIe copies** | GPU: attention/router/shared/hot experts; CPU: cold experts computed in place from mmap/RAM; only activations cross PCIe | Needs CPU kernel speedups + real-arch adapter + scheduler; high effort | RAM 55 GB/s is 2.5× better than PCIe 22 GB/s and current ring 4.5 GB/s; essential for 300B+ models | **Top 3** |
 | **CPU kernels: AVX-512/VNNI, fused gate+up, multi-token row reuse** | Refactor `quant.rs`/`cpu_moe.rs`: per-expert grouped decode, exact-order multi-token verify reuse, 7950X AVX-512 paths | Medium; must preserve bit-exact oracle rules | Raises effective CPU BW from ~10–25 to ≥35–45 GB/s; unlocks 42–90 tok/s on 35B-A3B R=1 | **Top 3** |
-| **Multi-pair/dev kernels + unique-expert dedupe + MTP/DFlash/DSpark** | Verify pass groups pairs by expert, decodes each unique expert once for all K rows; drafter adapters for model-provided MTP/DFlash/DSpark heads; cost-aware draft selection | Needs 2B-2 dev kernels + real-arch MTP ports; medium-high | 1.5–2.2× on Qwen4/A3B class (f_ex≈0.30) at p=0.7–0.9; only ≥1.1–1.3× on 1T-A32B unless p≥0.9 or coactivation | **Top 5** |
+| **Fast-path unique-expert dedupe / multi-pair grouping (2C-2b) + MTP/DFlash/DSpark** | Verify pass groups pairs by expert, decodes each unique expert once for all K rows; drafter adapters for model-provided MTP/DFlash/DSpark heads; cost-aware draft selection | Needs 2B-2 dev kernels + real-arch MTP ports; medium-high | 1.5–2.2× on Qwen4/A3B class (f_ex≈0.30) at p=0.7–0.9; only ≥1.1–1.3× on 1T-A32B unless p≥0.9 or coactivation | **Top 5** |
 | **Layer-pinned partial fast path (2C-1)** | Deterministic GPU-layer prefix pinned in static blocks + eager preload + mixed solo/batch dispatch; remaining layers legacy over `D` dynamic slots | Implemented (branch `feat/moe-2c-pinned`, `docs/MOE_PHASE2C_DESIGN.md`; audit follow-up includes complete-unaligned keyspaces and `preload_*` stats in `moe_perf`) | Partial (and complete-unaligned) caches run pinned prefix device-routed from token 0; synthetic mid 50% prefill 30.70 vs 39.02 ms, decode wall 83.88 vs 85.05 ms (pure decode 303 vs 325 tok/s; remaining-legacy dynamic-slot tradeoff); multishard vs single-shard bit-exact; no real-model claim | **Done (2C-1)** |
-| **Host-routed multi-row batch kernels (2C-2 Scope A)** | `ROW_TILE = 4` `gate_up_rows`/`down_rows` for packed + all 28 raw expert shaders; dispatch on legacy batch groups with `pair_len > 1`, original pair-indexed outputs; `batch_*` counters | Implemented (branch `feat/moe-2c2-rows`, `docs/MOE_PHASE2C_DESIGN.md` §12) | Synthetic legacy-batch weight passes reduced ~2.9-3.0x (mid 2.94-2.96x, tiny 2.87-2.91x); bit-exact per pair; synthetic end-to-end wall within ±3-8% noise (host router sync/upload dominated); complete-cache Auto fast batch reports `batch_* = 0`; no real-model claim | **Done (2C-2 Scope A)** |
+| **Host-routed multi-row batch kernels (2C-2 Scope A)** | `ROW_TILE = 4` `gate_up_rows`/`down_rows` for packed + all 28 raw expert shaders; dispatch on legacy batch groups with `pair_len > 1`, original pair-indexed outputs; `batch_*` counters | Implemented (branch `feat/moe-2c2-rows`, `docs/MOE_PHASE2C_DESIGN.md` §12) | Synthetic legacy-batch weight passes reduced ~2.9-3.0x (mid 2.94-2.96x, tiny 2.87-2.91x); per-pair bit-exact on tested RTX 4080 Vulkan adapter (rows tests are the per-platform oracle; other backends/drivers may differ by a few ULP); synthetic end-to-end wall within ±3-8% noise (host router sync/upload dominated); complete-cache Auto fast batch reports `batch_* = 0`; no real-model claim | **Done (2C-2 Scope A)** |
 | **Hot-set pinning + LFU/LRU (2C remaining)** | Cache policy in `moe_cache.rs`, trace counters | Needs real traces; medium | +10–30 pp traffic-weighted hit → largest sensitivity in the model (see h table) | **Top 5 (2C-1 deterministic prefix done; trace-driven LFU/hot-set policy still deferred)** |
 | **MoE MD / multi-slot batching** | Shared arena + coordinator + batched expert waves (2C) | Medium-high; throughput only | 1.1–1.5× aggregate (dedupe u(B) 5–17% for B=8–32) but latency/user worsens; good for aggregate throughput, not single-stream 150 | Later |
 | **KV compression & sparse attention** | int8 already; add FP8/FP4 or PolarQuant-style KV; arch-specific MLA/DSA/CSA/MSA/GDN/KDA kernels | Real-arch dependent; high | At 32K, Kimi-K2 MLA BF16 KV costs 2.30 GB/token (68% of 150-tok/s budget); FP4/sparse cuts 2–79× | Required for long-ctx 150 tok/s |
@@ -233,7 +235,7 @@ packed + all 28 raw `gate_up_rows`/`down_rows`, bit-exact per pair, additive `ba
    as the first real target; target ≥60 tok/s R=1 and ≥100 tok/s with MTP.
 4. **Real traces → hot-set policy** (LFU/pinning; 2C-1 deterministic layer-pinned prefix implemented, trace-driven selection still open); measure traffic-weighted hit rate h at 8–12 GB
    cache on Qwen4 and on a 300B+ model; feed h back into the calculator. This decides whether 150 tok/s on 35B-A3B is real.
-5. **Built-in MTP/DFlash/DSpark draft integration + unique-expert multi-pair kernels + cost-aware draft selection**;
+5. **Built-in MTP/DFlash/DSpark draft integration + fast-path unique-expert multi-pair grouping (2C-2b) + cost-aware draft selection**;
    measure u(K) and break-even acceptance rather than assuming an R× multiplier.
 
 Prerequisites running in parallel: **real-arch adapters** for Qwen4 (`qwen4_moe`: GDN, QSA/indexer, shared expert, gated
@@ -345,7 +347,7 @@ Detailed experiment specs, metrics, acceptance criteria, and risks: [`docs/resea
 | **E3** | 4-10 | Remaining raw low-bit WGSL experts: no standard quantized GGML type left (28 raw types implemented incl. TQ1_0/TQ2_0/NVFP4/PTQ1_0; only legacy repacked layout variants + non-quant deferred) | Parity bounds per type; >=45% of 600 GB/s resident synthetic decode; cache invariance bit-exact |
 | **E4** | 6–14 | Hybrid CPU+GPU experts for Qwen4-35B-A3B (in-place CPU experts, AVX-512/VNNI + multi-token row reuse) + `qwen4_moe` adapter | **M1: ≥60 tok/s single-stream Q4_K_M without speculation; ≥100 tok/s with MTP**; greedy parity; zero expert PCIe copies |
 | **E5** | 8–16 | Real expert traces; LRU vs LFU vs pinned vs layer-pinned at 2–12 GB cache; measure traffic-weighted h | **M1.5: ≥+10 pp hit over LRU on real chat/code workload; measured h replaces assumptions** (or record H4 false) |
-| **E6** | 10–18 | MTP/DFlash/DSpark drafter ports; unique-expert multi-pair kernels; cost-aware draft selection; measure u(K), p | ≥1.5× on Qwen4 class at p≥0.7; documented break-even acceptance for 300B+; greedy-exact verification |
+| **E6** | 10-18 | MTP/DFlash/DSpark drafter ports; fast-path unique-expert multi-pair grouping (2C-2b); cost-aware draft selection; measure u(K), p | ≥1.5× on Qwen4 class at p≥0.7; documented break-even acceptance for 300B+; greedy-exact verification |
 | **E7** | 12–20 | NVMe cold-expert tier + prefill/long-tail prefetch (never steady-state unless hit is very high) | No steady-state regression when resident; helps 300B+ cold loads; steady-state NVMe share <1% |
 | **E8** | 14–24 | Real-model matrix: Qwen4-35B-A3B → MiMo-V2.6-Flash (MXFP4 raw) → GLM-5.3-Flash → MiniMax-M3.1-Flash → DeepSeek-V4.1-Flash (inspect custom format first) | Reproducible benchmark tables (synthetic vs real labeled); calculator updated with measured h/BW |
 
@@ -389,7 +391,7 @@ class with hot-set pinning + Q2_K/low-bit experts + MTP if real trace hit rates 
   ~2× headroom once dispatch/norm/attention overheads are counted), 10–25 GB/s effective
   CPU quant kernels (vs 55-69 GB/s possible), single-thread upload ring, remaining GPU expert formats
   (only legacy repacked layout variants + non-quant types; 28 raw GGML types are implemented), hybrid CPU expert path, missing MTP/draft
-  heads, missing unique-expert dedupe/multi-pair kernels, missing real-arch
+  heads, missing fast-path unique-expert dedupe / multi-pair grouping (2C-2b), missing real-arch
   adapters, missing KV sparsity/quantization, missing hot-set traces/policies.
 
 **Unknowns pending actual model files [ ? ]:**

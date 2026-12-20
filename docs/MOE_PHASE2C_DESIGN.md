@@ -10,9 +10,11 @@ VRAM math, autosave/persistence, or the 28 supported raw expert types.
 **Phase 2C-2 (Scope A) status: implemented** on branch `feat/moe-2c2-rows` based on master
 `0729428` (section 12 below). It appends `ROW_TILE = 4` multi-row `gate_up_rows`/`down_rows`
 entries to the packed and all 28 raw shaders and dispatches them for legacy host-routed batch
-groups with `pair_len > 1`; no new GPU buffers/params/bind layouts/planner math/flags, bit-exact
-per pair versus the single-row entries, with additive `batch_*` perf counters. Sections 1-11
-are the Phase 2C-1 record and remain valid.
+groups with `pair_len > 1`; no new GPU buffers/params/bind layouts/planner math/flags. Per-pair
+outputs match the single-row entries bit-exactly as verified on the tested RTX 4080 Vulkan
+adapter (the shipped rows-on/rows-off tests are the per-platform oracle; other WGSL
+backends/drivers may contract/reassociate differently by a few ULP), with additive `batch_*`
+perf counters. Sections 1-11 are the Phase 2C-1 record and remain valid.
 
 ## 1. Summary
 
@@ -513,14 +515,17 @@ legacy host-routed batch groups (`run_moe_ffn(..., batch_mode = true, ...)`) dis
 multi-row `gate_up_rows`/`down_rows` entries with `ROW_TILE = 4` for groups with `pair_len > 1`.
 No new GPU buffers, parameter structs, bind-group layouts, alignments, planner math,
 CLI/config flags, route/combine changes, or quant arithmetic. Solo decode (`batch_mode = false`),
-device-routed fast paths (`moe_batch_fast`/`moe_batch_mixed`/solo fast dev), hybrid suffix (no
-batch runner), dense/paged paths, the 28 raw types, and the 2C-1 layer-pinned partial prefix are
-unchanged.
+`moe_batch_fast`, and the device-routed pinned prefix/solo dev paths keep the existing
+single-row entries; the legacy suffix layers of a pinned-partial `moe_batch_mixed` call dispatch
+rows like other host-routed batch layers. The CPU-hybrid GPU-suffix runner (`forward_from_hidden`,
+no batch runner), dense/paged paths, the 28 raw types, and the 2C-1 layer-pinned partial prefix
+are unchanged.
 
 ### 12.1 Dispatch and pipelines
 
 - Host constant `MOE_ROW_TILE: u32 = 4`; `moe_row_tiles(pair_len) = ceil(pair_len / 4).max(1)`;
-  `#[cfg(test)] TestMoeMultiRowOff` RAII atomic disables multi-row dispatch (rows-off oracle).
+  `#[cfg(test)] TestMoeMultiRowOff` RAII atomic (nesting-safe; restores the previous value on
+  drop) disables multi-row dispatch (rows-off oracle).
 - Per wave group `j` in `run_moe_ffn`:
   `rows = batch_mode && group.pair_len > 1 && !multi_row_test_disabled()`;
   `z = if rows { moe_row_tiles(pair_len) } else { pair_len.max(1) }`.
@@ -530,11 +535,12 @@ unchanged.
 - `plan_layer_routes` groups are contiguous and never split across waves. Every tile writes its
   rows at the original grouped pair index `pair_start + tile*4 + r`
   (`moe_act[out_off + pair*rows + row]`, `moe_tmp[pair*rows + row]`), so `combine`, `weights`,
-  `pair_of`, and `MoeCombineParams` stay byte-identical. Tail tiles mask extra rows via
-  WG-uniform `nrows = select(0, min(4, pair_len - tile_base), tile_base < pair_len)`; the early
-  return (`row >= p.rows || tile_base >= p.pair_len` for packed; tile-uniform
-  `tile_base >= p.pair_len` for raw) and all `workgroupBarrier()` calls depend only on
-  workgroup-uniform values; per-thread `row < p.rows` only guards loads/stores.
+  `pair_of`, and `MoeCombineParams` stay byte-identical. Each workgroup early-returns when
+  `tile_base >= p.pair_len` (packed also returns when `row >= p.rows`), then uses WG-uniform
+  `nrows = min(ROW_TILE, p.pair_len - tile_base)` with grid `z == moe_row_tiles(pair_len)`;
+  tail tiles compute only `nrows` rows (1..=ROW_TILE) and never reduce/store extra rows. The
+  early return and all `workgroupBarrier()` calls depend only on workgroup-uniform values;
+  per-thread `row < p.rows` only guards loads/stores.
 - `MoePipelines` adds `gate_up_rows`/`down_rows`. `GpuMoe::new` now builds one `ShaderModule` per
   unique source (raw gate/down reuse the module when both types match) and creates the
   single-row, dev, and rows entry pipelines from it (`main`/`gate_up`, `gate_up_dev`,
@@ -549,7 +555,8 @@ unchanged.
   `down_rows` load/unpack each packed weight (or Q8_0 block and scale) once per column/chunk and
   apply it to the tile's rows in an inner `r < nrows` loop, then perform sequential per-row tree
   reductions using the existing shared `red_g`/`red_u`/`red` arrays. Per-pair expressions and
-  reduction order are identical to `main` (bit-exact).
+  reduction order match `main`; per-pair outputs are verified bit-exact on the tested RTX 4080
+  Vulkan adapter (see the platform caveat in section 12.4).
 - **Raw `moe_raw_*.wgsl` (all 28):** appended `struct PairRows4`/`struct SumRows4`,
   `dot8_pair_rows`/`dot8_rows`, `gate_up_rows`/`down_rows`. Each helper decodes the per-type
   weight block once per `k` into local 8-entry arrays (`wg_v`/`wu_v`/`ws_v`; the exact existing
@@ -565,7 +572,8 @@ unchanged.
   `PairRows4`/`SumRows4` structs; and a single interleaved k-loop updating four accumulators
   per iteration produced 1-3 ULP differences vs the single-row kernels on the RTX 4080 Vulkan
   driver, so the decoders pre-decode weights once per k and run per-row dot loops (verified
-  bit-exact across all 28 raw types and all packed families). The existing
+  bit-exact across all 28 raw types and all packed families on the tested RTX 4080 Vulkan
+  adapter; other WGSL backends/drivers may differ by a few ULP, see section 12.4). The existing
   `tests_audit::moe_raw_batch3_shader_sources_and_constants_are_wired` expectations were updated
   from 4 to 6 entry points and from 2 to 4 block-stride sites per batch-3 shader.
 
@@ -577,19 +585,26 @@ unchanged.
 - After a batch wave's `queue.submit` succeeds, `run_moe_ffn` adds: groups += `wave.len()`,
   pairs += `Σ pair_len`, weight passes += `Σ z` actually dispatched (`ceil(pair_len/4)` for
   multi-row groups; equals `pair_len` for single-row groups and under `TestMoeMultiRowOff`).
-  Failed waves (injected pre-submit errors) add nothing; solo decode (`batch_mode=false`),
-  complete/fast batch calls (`moe_batch_fast`), fast prefixes, and hybrid suffix calls
-  contribute 0. `batch_weight_passes <= batch_pairs`; `batch_pairs - batch_weight_passes` is the
+  Failed waves (injected pre-submit errors) add nothing. Solo decode (`batch_mode=false`),
+  `moe_batch_fast` (complete-cache fast batch), and the pinned fast prefix of `moe_batch_mixed`
+  contribute 0; a mixed partial call's legacy suffix layers dispatch rows and count `batch_*`,
+  and the CPU-hybrid GPU-suffix runner (`forward_from_hidden`, no batch runner) contributes 0.
+  `batch_weight_passes <= batch_pairs`; `batch_pairs - batch_weight_passes` is the
   saved weight-pass count; rows-off yields equality.
-- `moe_cache_bench` summary JSON and SYNTHETIC label print the three counters and report
-  `"phase": "2C-2"`.
+- `moe_cache_bench` summary JSON and SYNTHETIC label print the three counters as per-run medians
+  with min/max range fields and an agreement check (normally all runs equal; `records[0]` is not
+  assumed) and report `"phase": "2C-2"`.
 
-### 12.4 Bit-exact contract and verification
+### 12.4 Bit-exactness contract (tested adapter) and verification
 
-Packed f16/f32/q8 and all 28 raw rows kernels are bit-exact (`f32::to_bits`) per pair vs the
-existing single-row entries: same weight decode values, same accumulation order per chunk/k,
-same reduction tree, same output pair index. Verified on RTX 4080 with rows-on vs
-`TestMoeMultiRowOff` rows-off on prefill b=32, verify rows 1..=8 (`rewind`), full and 1-slot
+Packed f16/f32/q8 and all 28 raw rows kernels match (`f32::to_bits`) the existing single-row
+entries per pair: same weight decode values, same accumulation order per chunk/k, same
+reduction tree, same output pair index. **Platform caveat:** the rows kernels are a different IR
+shape from the single-row kernels (pre-decoded weight arrays + per-row loops), and WGSL leaves
+contraction/reassociation latitude to backends/drivers; rows-on vs rows-off are verified
+bit-exact on the tested RTX 4080 Vulkan adapter (the shipped `TestMoeMultiRowOff` tests are the
+per-platform oracle), while other adapters or driver updates can differ by a few ULP. Verified
+on RTX 4080 with rows-on vs `TestMoeMultiRowOff` rows-off on prefill b=32, verify rows 1..=8 (`rewind`), full and 1-slot
 budgets, f16 and int8 KV, full raw 52-case sweep (`RAW_CASES`) and representative int8 cases,
 batch-3 helpers, forced multishard + wave cap 2 (groups unsplit), chunked prefill 32+8, injected
 `fail_before_compute_submit` (single- and two-wave) poison/position/counter semantics, int8
@@ -671,7 +686,8 @@ encode of ~55 ms for mid raw prompt 128 full-cache) and partial-cache f16/mid ru
 pack/upload, while the expert-kernel share is small; repeated/interleaved trials varied by
 roughly ±3-8% in both directions (e.g. mid raw prefill 100% prompt 32 12.83 vs 13.21 ms, prompt
 128 55.1 vs 57.0 ms; tiny raw prefill off prompt 32 3.68 vs 3.45 ms). The synthetic evidence
-supports the weight-pass reduction and bit-exactness, not a real-model throughput claim.
+supports the weight-pass reduction and tested-adapter bit-exactness, not a real-model
+throughput claim.
 
 ### 12.6 Deferred 2C-2b sketch and trigger
 
@@ -685,10 +701,12 @@ store static offsets in `MoeDevParams` spare words; add `gate_up_dev_rows`/`down
 entries reusing Scope A's raw row helpers or packed row kernels, dispatched with
 `z = pairs` after the group pass (solo dev path unchanged). Overflow/guard constraints:
 `n_expert <= 512` and `pairs <= pairs_cap` are already enforced; `tile_len` is re-zeroed each
-call; length-1 tiles are bit-exact so no fallback is needed. Cost: one extra dispatch per fast
+call; length-1 tiles follow the same single-row-matching arithmetic as Scope A (with the
+tested-adapter bit-exactness caveat in section 12.4) so no fallback is needed. Cost: one extra dispatch per fast
 layer. Trigger: only start after Scope A + batch-3 are merged and `batch_*`/bench measurements
-confirm fast-batch weight passes matter for prioritized workloads (complete-cache Auto and
-pinned partial prefixes currently report `batch_* = 0`).
+confirm fast-batch weight passes matter for prioritized workloads (complete-cache Auto reports
+`batch_* = 0`; in pinned-partial mixed calls only the fast pinned prefix contributes 0 while the
+legacy suffix layers count `batch_*`).
 
 ### 12.7 Non-goals
 
@@ -697,3 +715,32 @@ No fast-path (`moe_batch_fast`/`moe_batch_mixed`/solo dev) multi-row or device g
 buffers, route/combine/params/bind-group changes, planner VRAM math, or CLI/config flags; no
 real-architecture adapters, MTP drafter, disk tier, or LFU/prefetch; no bit-exact claim between
 fast and legacy paths; no real-checkpoint performance claims; no dense/paged changes.
+
+### 12.8 Audit follow-up (post-`08b376b`)
+
+- **M1 cross-platform qualification:** all 34 shader rows headers, README, design/GPU docs,
+  benchmark/field comments now state that rows-on vs rows-off are verified bit-exact on the
+  tested RTX 4080 Vulkan adapter and that the shipped tests are the per-platform oracle;
+  WGSL backends/drivers may contract or reassociate differently per code shape, so other
+  adapters/driver updates can differ by a few ULP. Tests still assert bit-exact (`assert_bits_eq`).
+- **L2 tail mask:** section 12.1 now describes the implemented WG-uniform early return
+  (`tile_base >= p.pair_len`, packed also `row >= p.rows`) plus
+  `nrows = min(ROW_TILE, p.pair_len - tile_base)` with `z == moe_row_tiles(pair_len)` (no
+  unimplemented `select` mask).
+- **L3 counter wording:** `moe_perf.rs`, README and docs now state that solo decode,
+  `moe_batch_fast`, and the pinned fast prefix of `moe_batch_mixed` contribute 0 to `batch_*`;
+  a pinned-partial mixed call's legacy suffix layers dispatch rows and count `batch_*`, and the
+  CPU-hybrid GPU-suffix runner (`forward_from_hidden`, no batch runner) contributes 0.
+- **L4 guard:** `TestMoeMultiRowOff` stores and restores the previous override bool on drop
+  (nesting-safe); `moe_test_override_guards_reset_on_drop_and_panic` now covers normal scope,
+  nested guards, and panic unwinding.
+- **L5 bench counters:** `moe_cache_bench` computes per-run batch counter medians plus min/max
+  range fields (`batch_*_min/max`, `batch_counters_varied`), warns on range divergence, and
+  appends ranges to the SYNTHETIC label only when runs disagree (normal runs agree; single-run
+  output is sane). `records[0]` is no longer assumed.
+- **L6 research wording:** stale "missing unique-expert dedupe/multi-pair kernels" lines now
+  read "fast-path unique-expert dedupe / multi-pair grouping (2C-2b)".
+- Test counts, timings and synthetic measurements are unchanged (comment/doc/bench-reporting
+  fixes only); final verification: 592 unit/integration + 2 doctests = 594 passing test cases,
+  2 ignored helpers; engine 363 passed + 1 ignored; RTX 4080 zero skips; no-adapter 95 skip
+  lines; dense/paged hashes unchanged.

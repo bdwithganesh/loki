@@ -275,20 +275,26 @@ variants + non-quant float/int), real-model benchmarks/arch adapters.
 `docs/MOE_PHASE2C_DESIGN.md` §12 and `docs/MOE_GPU.md` Phase 2C-2 section):** `ROW_TILE = 4`
 host `MOE_ROW_TILE`; `gate_up_rows`/`down_rows` appended to the 6 packed and all 28 raw shaders
 (raw helpers use `PairRows4`/`SumRows4`, scalar row bases, and pre-decoded 8-entry weight arrays
-with per-row dot loops for bit-exactness under Naga 0.20/driver FP contraction); `run_moe_ffn`
+with per-row dot loops for bit-exactness under Naga 0.20/driver FP contraction on the tested
+RTX 4080 Vulkan adapter; rows-on/rows-off tests are the per-platform oracle and other WGSL
+backends/drivers may differ by a few ULP); `run_moe_ffn`
 dispatches rows entries with `z = ceil(pair_len/4)` for legacy host-routed batch groups with
 `pair_len > 1`, writing at original grouped pair indices (combine/weights/`pair_of` untouched);
 `MoePipelines` adds the two rows pipelines and `GpuMoe::new` shares one ShaderModule per unique
 source (1-2 module compiles per context); no new GPU buffers/params/bind layouts/planner math/
-flags; solo decode, fast dev batch/mixed paths, hybrid suffix, dense/paged unchanged.
+flags; solo decode, `moe_batch_fast`, and the pinned fast prefix of `moe_batch_mixed` keep
+single-row paths while mixed-call legacy suffix layers use rows/count `batch_*`; CPU-hybrid
+GPU-suffix runner (`forward_from_hidden`, no batch runner), dense and paged paths unchanged.
 `MoePerfStats` adds serde-defaulted `batch_pair_groups`/`batch_pairs`/`batch_weight_passes`
-(per submitted batch wave; rows-off equality; solo/fast/hybrid 0; `/props.moe_perf`, bench JSON/
-label, phase `2C-2`). 7 new engine tests (3 CPU: tile ceiling/shader presence, route tile math
+(per submitted batch wave; rows-off equality; solo decode, `moe_batch_fast`, and pinned mixed
+fast prefix contribute 0; mixed legacy suffix layers and `Off` count normally; CPU-hybrid
+suffix runner contributes 0; `/props.moe_perf`, bench JSON/label reports per-run medians with
+min/max range fields/agreement check and phase `2C-2`). 7 new engine tests (3 CPU: tile ceiling/shader presence, route tile math
 including 4 synthetic cases, perf counters/serde defaults; 4 RTX GPU: packed f16/f32/q8 + raw
 Q4_K/Q6_K, Q8_0, Q1_0, IQ2_S + batch-3 NVFP4/TQ1_0/PTQ1_0 rows-on vs `TestMoeMultiRowOff`
-bit-exact + exact counters + solo decode 0 + uploads==misses; all 52 RAW_CASES f16 + 6 int8
-bit-exact; partial-pinned Auto `L=3,E=8,P=2,D=2`/Off fallback/complete-cache Auto fast batch
-`batch_*=0`; chunked 32+8/forced multishard+wave cap 2/int8 snapshot restore/injected pre-submit
+bit-exact on the tested RTX 4080 Vulkan adapter + exact counters + solo decode 0 +
+uploads==misses; all 52 RAW_CASES f16 + 6 int8 bit-exact on the tested adapter; partial-pinned
+Auto `L=3,E=8,P=2,D=2`/Off fallback/complete-cache Auto fast batch `batch_*=0`; chunked 32+8/forced multishard+wave cap 2/int8 snapshot restore/injected pre-submit
 poison single- and two-wave counter semantics/hybrid solo), plus extended `moe_perf` test and
 updated batch-3 shader-wiring expectations (6 entries, 4 block-stride sites). Workspace final:
 **592 unit/integration + 2 `loki-io` doctests = 594 passing, 2 ignored helpers**; engine 363

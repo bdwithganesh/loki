@@ -384,8 +384,15 @@ struct SumRows4 {
 // `ROW_TILE` consecutive expert pairs, decoding each weight once per k into
 // small local arrays and reusing it across the tile's rows. Each row runs the
 // same 8-step dot-product loop as the single-row `dot8_pair`/`dot8` helpers so
-// per-pair accumulation order and rounding stay bit-exact; the tile early
+// per-pair accumulation and rounding order match the single-row entries
+// (verified bit-exact on the tested adapter; see caveat below); the tile early
 // return and all barriers depend only on workgroup-uniform values.
+// Cross-platform caveat: rows-on vs rows-off outputs are verified bit-exact
+// on the tested RTX 4080 Vulkan adapter (the shipped rows-on/rows-off tests
+// are the per-platform oracle); WGSL backends/drivers may contract or
+// reassociate differently per code shape, so other adapters or driver
+// updates can differ by a few ULP.
+
 const ROW_TILE: u32 = 4u;
 
 fn dot8_pair_rows(gate_row: u32, up_row: u32, xb0: u32, xb1: u32, xb2: u32, xb3: u32, nrows: u32, gidx: u32, lane: u32) -> PairRows4 {

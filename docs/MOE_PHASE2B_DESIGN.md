@@ -52,8 +52,10 @@ contract. **2C-1 (layer-pinned partial fast path) is implemented on branch
 `feat/moe-2c-pinned` (including complete keyspaces that fail layer alignment but can hold whole
 layers, eager-preload `preload_ns`/`preload_slots`/`preload_bytes` observability, and audit
 follow-up fixes) — see [`docs/MOE_PHASE2C_DESIGN.md`](MOE_PHASE2C_DESIGN.md); 2C-2 Scope A
-legacy host-routed multi-row batch kernels (`ROW_TILE = 4`, bit-exact per pair, additive
-`batch_*` counters; see section 12 of the same document) are implemented on branch
+legacy host-routed multi-row batch kernels (`ROW_TILE = 4`, per-pair bit-exact on the tested
+RTX 4080 Vulkan adapter; rows-on/rows-off tests are the per-platform oracle and other WGSL
+backends/drivers may differ by a few ULP, additive `batch_*` counters; see section 12 of the
+same document) are implemented on branch
 `feat/moe-2c2-rows`; 2C-2b fast-path grouping, 2C-3 MoE MD batching, LFU/trace-driven hot set,
 disk tier, and remaining 2C work remain deferred.**
 
@@ -243,7 +245,9 @@ KV f16/int8, hybrid, verify rows, chunked prefill, multi-slot
 Layer-pinned partial fast path (pinned layers in layer-aligned static blocks, remaining cache
 LRU; same kernels) was implemented as Phase 2C-1 in `docs/MOE_PHASE2C_DESIGN.md`; Phase 2C-2
 Scope A (row-tile-4 multi-row `gate_up_rows`/`down_rows` kernels for legacy host-routed batch
-groups, bit-exact per pair, `batch_*` counters) was implemented in section 12 of the same
+groups, per-pair bit-exact on the tested RTX 4080 Vulkan adapter; rows-on/rows-off tests are the
+per-platform oracle and other WGSL backends/drivers may differ by a few ULP; `batch_*` counters)
+was implemented in section 12 of the same
 document on branch `feat/moe-2c2-rows`. Remaining: 2C-2b fast-path device grouping/dedupe
 (`moe_group.wgsl`, 6-section route buffer, `gate_up_dev_rows`/`down_dev_rows`),
 multi-slot MoE MD batching (shared arena + coordinator + run_moe_wave_ffn), LFU/hot pinning

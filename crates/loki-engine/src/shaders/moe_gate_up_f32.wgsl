@@ -151,7 +151,14 @@ fn gate_up_dev(
 // `row` for a tile of up to `ROW_TILE` consecutive pairs of the same expert
 // group (`wgid.z` selects the tile), loading each f32 weight once per column
 // and reusing it across the tile's rows. Per-pair accumulation and
-// tree-reduction order match `main` bit-exactly.
+// tree-reduction order match `main` (verified bit-exact on the tested
+// adapter; see caveat below).
+// Cross-platform caveat: rows-on vs rows-off outputs are verified bit-exact
+// on the tested RTX 4080 Vulkan adapter (the shipped rows-on/rows-off tests
+// are the per-platform oracle); WGSL backends/drivers may contract or
+// reassociate differently per code shape, so other adapters or driver
+// updates can differ by a few ULP.
+
 const ROW_TILE: u32 = 4u;
 
 @compute @workgroup_size(256)

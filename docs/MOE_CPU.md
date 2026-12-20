@@ -215,7 +215,8 @@ test, and Phase 2C-1's 16 new tests (8 CPU-only `moe_cache`, 7 RTX GPU `tests_pi
 1 GPU engine integration; plus planner/serve assertions inside existing tests), extending raw
 fixture coverage to 28 raw types / 52 RAW_CASES / 58 fast storage cases; 2 ignored helpers total;
 RTX 4080 zero skips, no-adapter 95 skip lines; Phase 2C-2 Scope A adds 7 engine tests: 3 CPU +
-4 RTX GPU rows-on vs rows-off bit-exact/counter tests, see `docs/MOE_PHASE2C_DESIGN.md` §12); all existing 397 tests from `40ccd0c` pass
+4 RTX GPU rows-on vs rows-off bit-exact (tested adapter)/counter tests, see
+`docs/MOE_PHASE2C_DESIGN.md` §12); all existing 397 tests from `40ccd0c` pass
 unchanged, including
 the RTX 4080 GPU MoE tests (which use `Runner::prefill_batch`/hybrid CPU prefix as the oracle and
 still pass because the grouped CPU path is bit-exact with the old per-token path).

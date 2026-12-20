@@ -124,24 +124,26 @@ impl Drop for TestMoeShardCapOverride {
 pub(crate) static TEST_MOE_MULTI_ROW_OFF: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// RAII guard for [`TEST_MOE_MULTI_ROW_OFF`]: sets the override and resets it
-/// to false on drop, including during panic unwinding.
+/// RAII guard for [`TEST_MOE_MULTI_ROW_OFF`]: sets the override and restores the
+/// previous value on drop (nesting-safe), including during panic unwinding.
 #[cfg(test)]
 #[must_use = "the multi-row override resets when the guard is dropped"]
-pub(crate) struct TestMoeMultiRowOff;
+pub(crate) struct TestMoeMultiRowOff {
+    previous: bool,
+}
 
 #[cfg(test)]
 impl TestMoeMultiRowOff {
     pub(crate) fn set() -> Self {
-        TEST_MOE_MULTI_ROW_OFF.store(true, std::sync::atomic::Ordering::SeqCst);
-        Self
+        let previous = TEST_MOE_MULTI_ROW_OFF.swap(true, std::sync::atomic::Ordering::SeqCst);
+        Self { previous }
     }
 }
 
 #[cfg(test)]
 impl Drop for TestMoeMultiRowOff {
     fn drop(&mut self) {
-        TEST_MOE_MULTI_ROW_OFF.store(false, std::sync::atomic::Ordering::SeqCst);
+        TEST_MOE_MULTI_ROW_OFF.store(self.previous, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -3358,7 +3360,11 @@ impl GpuRunner {
                     // than one pair dispatch the multi-row entries with one z
                     // slice per tile of up to MOE_ROW_TILE pairs. Solo decode,
                     // single-pair groups and the test override keep the
-                    // single-row entries (bit-identical outputs per pair).
+                    // single-row entries: per-pair outputs are bit-identical as
+                    // verified on the tested RTX 4080 Vulkan adapter, with these
+                    // rows-on/off tests acting as the per-platform oracle (other
+                    // WGSL backends/drivers may contract or reassociate
+                    // differently by a few ULP).
                     let rows = batch_mode && group.pair_len > 1 && !multi_row_disabled;
                     let z = if rows {
                         moe_row_tiles(group.pair_len)
@@ -3883,23 +3889,43 @@ mod tests {
             let _wave = TestWaveCapOverride::set(3);
             let _shard = TestMoeShardCapOverride::set(2);
             let _ring = TestUploadRingDisabled::set();
+            let _rows = TestMoeMultiRowOff::set();
             assert_eq!(TEST_WAVE_CAP_OVERRIDE.load(Ordering::Relaxed), 3);
             assert_eq!(TEST_MOE_SHARD_CAP_OVERRIDE.load(Ordering::Relaxed), 2);
             assert!(TEST_UPLOAD_RING_DISABLED.load(Ordering::Relaxed));
+            assert!(TEST_MOE_MULTI_ROW_OFF.load(Ordering::Relaxed));
         }
         assert_eq!(TEST_WAVE_CAP_OVERRIDE.load(Ordering::Relaxed), 0);
         assert_eq!(TEST_MOE_SHARD_CAP_OVERRIDE.load(Ordering::Relaxed), 0);
         assert!(!TEST_UPLOAD_RING_DISABLED.load(Ordering::Relaxed));
+        assert!(!TEST_MOE_MULTI_ROW_OFF.load(Ordering::Relaxed));
+        // Nested guards restore the previous value rather than clearing the
+        // outer override.
+        {
+            let outer = TestMoeMultiRowOff::set();
+            assert!(TEST_MOE_MULTI_ROW_OFF.load(Ordering::Relaxed));
+            {
+                let inner = TestMoeMultiRowOff::set();
+                assert!(TEST_MOE_MULTI_ROW_OFF.load(Ordering::Relaxed));
+                drop(inner);
+                assert!(TEST_MOE_MULTI_ROW_OFF.load(Ordering::Relaxed));
+            }
+            assert!(TEST_MOE_MULTI_ROW_OFF.load(Ordering::Relaxed));
+            drop(outer);
+        }
+        assert!(!TEST_MOE_MULTI_ROW_OFF.load(Ordering::Relaxed));
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _wave = TestWaveCapOverride::set(2);
             let _shard = TestMoeShardCapOverride::set(5);
             let _ring = TestUploadRingDisabled::set();
+            let _rows = TestMoeMultiRowOff::set();
             panic!("injected override-scope panic");
         }));
         assert!(panicked.is_err());
         assert_eq!(TEST_WAVE_CAP_OVERRIDE.load(Ordering::Relaxed), 0);
         assert_eq!(TEST_MOE_SHARD_CAP_OVERRIDE.load(Ordering::Relaxed), 0);
         assert!(!TEST_UPLOAD_RING_DISABLED.load(Ordering::Relaxed));
+        assert!(!TEST_MOE_MULTI_ROW_OFF.load(Ordering::Relaxed));
     }
 
     pub(super) fn moe_shared(
@@ -12026,6 +12052,11 @@ mod tests_ring {
 
 #[cfg(test)]
 mod tests_rows {
+    // Rows-on vs `TestMoeMultiRowOff` rows-off comparisons below are the
+    // per-platform bit-exact oracle: they are verified on the tested RTX 4080
+    // Vulkan adapter; WGSL backends/drivers may contract or reassociate
+    // differently per code shape, so other adapters/driver updates can differ
+    // by a few ULP.
     use super::tests::*;
     use super::tests_raw::RAW_CASES;
     use super::*;

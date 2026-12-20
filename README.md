@@ -63,9 +63,13 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   time/slots/bytes, and `--moe-fast-path off` disables partial pinning/preload and the fast path.
   **Phase 2C-2 multi-row host-routed batch kernels** (`ROW_TILE = 4`) decode each expert weight
   once per tile and reuse it across up to 4 token pairs of a routing group on the legacy batch
-  path, bit-exact per pair to the single-row kernels; `/props.moe_perf` adds
-  `batch_pair_groups`/`batch_pairs`/`batch_weight_passes` (solo decode, fast batches and the
-  hybrid suffix are unchanged; fast-path grouping remains deferred as 2C-2b).
+  path; rows-on vs rows-off outputs are verified bit-exact per pair on the tested RTX 4080
+  Vulkan adapter (the rows-on/rows-off tests are the per-platform oracle; other WGSL
+  backends/drivers may contract/reassociate differently by a few ULP). `/props.moe_perf` adds
+  `batch_pair_groups`/`batch_pairs`/`batch_weight_passes` (solo decode, `moe_batch_fast`, and the
+  pinned fast prefix of `moe_batch_mixed` contribute 0; mixed-call legacy suffix layers count
+  normally, and the CPU-hybrid GPU-suffix runner is unchanged; fast-path grouping remains
+  deferred as 2C-2b).
 - **Speculative decoding** (opt-in, greedy): prompt-lookup n-grams plus an optional draft GGUF
   model (tokenizer-compatible), adaptive cost gate, batched verification on CPU/GPU/hybrid.
   Disabled automatically for constrained/logprobs/bias requests.

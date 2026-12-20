@@ -273,6 +273,24 @@ fn median(mut values: Vec<f64>) -> f64 {
     values[values.len() / 2]
 }
 
+/// Per-run `batch_*` counter agreement: returns `(median, min, max)` using the
+/// same upper-median rule as `median`. Counters are deterministic per measured
+/// run in normal operation (`min == max == median`); reporting the range makes
+/// any run-0 vs steady-state divergence explicit instead of hiding it behind
+/// `records[0]`.
+fn counter_summary(values: &[u64]) -> (u64, u64, u64) {
+    if values.is_empty() {
+        return (0, 0, 0);
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    (
+        sorted[sorted.len() / 2],
+        sorted[0],
+        sorted[sorted.len() - 1],
+    )
+}
+
 fn ms(ns: u64) -> f64 {
     ns as f64 / 1e6
 }
@@ -605,11 +623,58 @@ fn run() -> Result<(), String> {
                     .collect(),
             );
             let med_plan_ms = median(records.iter().map(|r| ms(r.perf.host_plan_ns)).collect());
+            // Verify per-run batch_* counter agreement: report the median plus
+            // the min/max range (normally identical across measured runs).
+            let batch_groups = counter_summary(
+                &records
+                    .iter()
+                    .map(|r| r.perf.batch_pair_groups)
+                    .collect::<Vec<_>>(),
+            );
+            let batch_pairs = counter_summary(
+                &records
+                    .iter()
+                    .map(|r| r.perf.batch_pairs)
+                    .collect::<Vec<_>>(),
+            );
+            let batch_passes = counter_summary(
+                &records
+                    .iter()
+                    .map(|r| r.perf.batch_weight_passes)
+                    .collect::<Vec<_>>(),
+            );
+            let batch_varied = batch_groups.1 != batch_groups.2
+                || batch_pairs.1 != batch_pairs.2
+                || batch_passes.1 != batch_passes.2;
+            if batch_varied {
+                eprintln!(
+                    "[synthetic] warning: batch_* counters varied across measured runs: groups {}..{}, pairs {}..{}, passes {}..{}; reporting medians + min/max",
+                    batch_groups.1,
+                    batch_groups.2,
+                    batch_pairs.1,
+                    batch_pairs.2,
+                    batch_passes.1,
+                    batch_passes.2
+                );
+            }
+            let batch_range_label = if batch_varied {
+                format!(
+                    " batch_ranges=groups:{}..{} pairs:{}..{} passes:{}..{}",
+                    batch_groups.1,
+                    batch_groups.2,
+                    batch_pairs.1,
+                    batch_pairs.2,
+                    batch_passes.1,
+                    batch_passes.2
+                )
+            } else {
+                String::new()
+            };
             let first = &records[0].cache;
             let pinned_layers = initial_cache.pinned_layers.unwrap_or(0);
             let pinned_slots = initial_cache.pinned_slots.unwrap_or(0);
             let label = format!(
-                "SYNTHETIC preset={} mode={} format={} fast_path={} slots={} cache_frac={}% pool_mib={} requested_pool_slots={} effective_pool_slots={}/{} pinned_layers={} pinned_slots={} preload={}slots/{}KiB/{:.2}ms upload_ring={}slots/{}KiB total_cache_mib={:.2} key_bytes={} batch_pair_groups={} batch_pairs={} batch_weight_passes={}",
+                "SYNTHETIC preset={} mode={} format={} fast_path={} slots={} cache_frac={}% pool_mib={} requested_pool_slots={} effective_pool_slots={}/{} pinned_layers={} pinned_slots={} preload={}slots/{}KiB/{:.2}ms upload_ring={}slots/{}KiB total_cache_mib={:.2} key_bytes={} batch_pair_groups={} batch_pairs={} batch_weight_passes={}{}",
                 spec.name,
                 mode,
                 cli.format,
@@ -629,9 +694,10 @@ fn run() -> Result<(), String> {
                 ring_bytes / 1024,
                 total_cache_mib,
                 slot_bytes,
-                records[0].perf.batch_pair_groups,
-                records[0].perf.batch_pairs,
-                records[0].perf.batch_weight_passes
+                batch_groups.0,
+                batch_pairs.0,
+                batch_passes.0,
+                batch_range_label
             );
             if cli.json {
                 let runs_json: Vec<_> = records
@@ -668,9 +734,16 @@ fn run() -> Result<(), String> {
                     "median_host_pack_copy_ms": med_pack_ms,
                     "median_host_upload_submit_ms": med_upload_ms,
                     "median_host_ffn_encode_submit_ms": med_ffn_ms,
-                    "batch_pair_groups": records[0].perf.batch_pair_groups,
-                    "batch_pairs": records[0].perf.batch_pairs,
-                    "batch_weight_passes": records[0].perf.batch_weight_passes,
+                    "batch_pair_groups": batch_groups.0,
+                    "batch_pairs": batch_pairs.0,
+                    "batch_weight_passes": batch_passes.0,
+                    "batch_pair_groups_min": batch_groups.1,
+                    "batch_pair_groups_max": batch_groups.2,
+                    "batch_pairs_min": batch_pairs.1,
+                    "batch_pairs_max": batch_pairs.2,
+                    "batch_weight_passes_min": batch_passes.1,
+                    "batch_weight_passes_max": batch_passes.2,
+                    "batch_counters_varied": batch_varied,
                     "generated_tokens": generated_tokens,
                     "cache_after": engine.moe_cache_stats(),
                     "perf_after": engine.moe_perf_stats(),

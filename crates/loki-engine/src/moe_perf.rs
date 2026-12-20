@@ -10,8 +10,11 @@
 //! partial device-routed fast path; in mixed partial calls the legacy suffix
 //! still counts `router_syncs`/`ffn_submits`/`wave_submits` alongside `fast_*`.
 //! `batch_*` fields count legacy host-routed batch groups and the weight
-//! passes dispatched for them by the Phase 2C-2 multi-row kernels (solo
-//! decode, device-routed fast batches and hybrid suffix calls contribute 0).
+//! passes dispatched for them by the Phase 2C-2 multi-row kernels. Solo decode,
+//! `moe_batch_fast` (complete-cache fast batch) and the pinned fast prefix of
+//! `moe_batch_mixed` contribute 0; a pinned-partial mixed call's legacy suffix
+//! layers dispatch rows and count `batch_*`, while the CPU-hybrid GPU-suffix
+//! runner (`forward_from_hidden`, no batch runner) contributes 0.
 //! `preload_*` fields report the one-time eager Phase 2C-1 pinned-layer preload
 //! at context creation (always collected, not gated by `LOKI_MOE_PROFILE`).
 
@@ -88,8 +91,10 @@ pub struct MoePerfStats {
     /// slot_bytes`; 0 otherwise).
     pub preload_bytes: u64,
     /// Legacy host-routed batch expert groups dispatched via `run_moe_ffn`
-    /// (`batch_mode = true`, Phase 2C-2). Solo decode, device-routed fast
-    /// batches and hybrid suffix calls contribute 0.
+    /// (`batch_mode = true`, Phase 2C-2). Solo decode, `moe_batch_fast` and the
+    /// pinned fast prefix of `moe_batch_mixed` contribute 0; mixed-call legacy
+    /// suffix layers count normally, and the CPU-hybrid GPU-suffix runner (no
+    /// batch runner) contributes 0.
     pub batch_pair_groups: u64,
     /// Expert pairs covered by those legacy batch groups (`Σ pair_len`).
     pub batch_pairs: u64,
