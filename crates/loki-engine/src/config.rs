@@ -142,6 +142,55 @@ impl std::fmt::Display for MoeExpertFormat {
     }
 }
 
+/// Execution strategy for GPU MoE expert FFN (Phase 2B-2).
+///
+/// * `Auto` (default): when the plan is layer-aligned, the entire expert key
+///   space is resident (`complete`), routing/kernels fit the device-routing
+///   limits and the feature is enabled, run device-side routing (`moe_route`)
+///   plus device-addressed expert kernels in a single encoder per token/chunk.
+///   Otherwise use the host-routed legacy path.
+/// * `Off`: always use the host-routed legacy path (bit-identical to Phase
+///   2B-1; used by tests and A/B benchmarking).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub enum MoeFastPath {
+    /// Use the device-routed fast path when eligible (default).
+    #[default]
+    Auto,
+    /// Disable the fast path; always use host routing.
+    Off,
+}
+
+impl MoeFastPath {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MoeFastPath::Auto => "auto",
+            MoeFastPath::Off => "off",
+        }
+    }
+}
+
+impl std::fmt::Display for MoeFastPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for MoeFastPath {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(MoeFastPath::Auto),
+            "off" => Ok(MoeFastPath::Off),
+            other => Err(format!(
+                "invalid MoE fast-path mode '{other}' (expected auto|off)"
+            )),
+        }
+    }
+}
+
 impl std::str::FromStr for MoeExpertFormat {
     type Err = String;
 

@@ -2467,6 +2467,7 @@ impl GpuShared {
         fingerprint: u64,
         moe_cache_bytes: u64,
         moe_storage: Option<crate::moe_cache::ExpertStorageMode>,
+        moe_fast_path: crate::config::MoeFastPath,
     ) -> Result<Self, String> {
         let weight_f16 = weight_format == GpuWeightFormat::F16;
         let weight_q8 = weight_format == GpuWeightFormat::Q8_0;
@@ -3163,6 +3164,7 @@ impl GpuShared {
                 num_layers,
                 moe_cache_bytes,
                 Arc::clone(gguf),
+                moe_fast_path,
             )?;
             shared.moe = Some(moe);
         }
@@ -4908,10 +4910,12 @@ impl GpuShared {
                 .ok_or_else(|| "MoE GPU shared state missing".to_string())?;
             Some(MoeRunnerState::new(
                 device,
+                &self.queue,
                 cfg,
                 moe_shared,
                 &act,
-                batch.as_ref().map(|b| &b.act),
+                &act_layout,
+                batch.as_ref(),
             )?)
         } else {
             None
@@ -6383,6 +6387,7 @@ pub(crate) fn create_gpu_runners(
     fingerprint: u64,
     moe_cache_bytes: u64,
     moe_storage: Option<crate::moe_cache::ExpertStorageMode>,
+    moe_fast_path: crate::config::MoeFastPath,
 ) -> Result<(Vec<GpuRunner>, String), String> {
     create_gpu_runners_partial(
         gguf,
@@ -6396,6 +6401,7 @@ pub(crate) fn create_gpu_runners(
         fingerprint,
         moe_cache_bytes,
         moe_storage,
+        moe_fast_path,
     )
 }
 
@@ -6413,6 +6419,7 @@ pub(crate) fn create_gpu_runners_partial(
     fingerprint: u64,
     moe_cache_bytes: u64,
     moe_storage: Option<crate::moe_cache::ExpertStorageMode>,
+    moe_fast_path: crate::config::MoeFastPath,
 ) -> Result<(Vec<GpuRunner>, String), String> {
     if gpu_layers == 0 || gpu_layers > cfg.n_layer {
         return Err(format!(
@@ -6433,6 +6440,7 @@ pub(crate) fn create_gpu_runners_partial(
         fingerprint,
         moe_cache_bytes,
         moe_storage,
+        moe_fast_path,
     )?);
     let mut label = if let Some(paged) = shared.paged.as_ref() {
         let pool_bytes = u64::from(paged.pool_pages) * u64::from(paged.layout.page_bytes);
@@ -7136,6 +7144,7 @@ mod tests {
                 0x1234_5678_9abc_def0,
                 0,
                 None,
+                crate::config::MoeFastPath::Off,
             )
             .unwrap(),
         )
@@ -7531,6 +7540,7 @@ mod tests {
             0x1111_2222_3333_4444,
             0,
             None,
+            crate::config::MoeFastPath::Off,
         )
         .unwrap();
         let paged = shared.paged.as_ref().unwrap();

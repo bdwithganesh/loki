@@ -68,3 +68,69 @@ fn main(
         moe_tmp[pair * p.rows + row] = red[0];
     }
 }
+struct DevParams {
+    rows: u32,
+    cols: u32,
+    in_off: u32,
+    out_off: u32,
+    experts_off: u32,
+    slot_words: u32,
+    layer_base_word: u32,
+    mat_off_words: u32,
+    row_words: u32,
+    topk: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+    _p4: u32,
+    _p5: u32,
+};
+
+@group(0) @binding(2) var<uniform> dp: DevParams;
+
+@group(0) @binding(1) var<storage, read> route: array<u32>;
+
+@compute @workgroup_size(256)
+fn down_dev(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid3: vec3<u32>,
+) {
+    let lid = lid3.x;
+    let row = wgid.x + wgid.y * 65535u;
+    if (row >= dp.rows) {
+        return;
+    }
+    let pair = wgid.z;
+    let expert = route[dp.experts_off + pair];
+    let base_w =
+        dp.layer_base_word + expert * dp.slot_words + dp.mat_off_words + row * dp.row_words;
+    let pairs = dp.cols >> 1u;
+    let in_base = pair * dp.cols;
+    var sum: f32 = 0.0;
+    var i: u32 = lid;
+    loop {
+        if (i >= pairs) {
+            break;
+        }
+        let q = unpack2x16float(pool[base_w + i]);
+        sum = sum + moe_act[in_base + 2u * i] * q.x + moe_act[in_base + 2u * i + 1u] * q.y;
+        i = i + 256u;
+    }
+    red[lid] = sum;
+    workgroupBarrier();
+    var stride: u32 = 128u;
+    loop {
+        if (stride == 0u) {
+            break;
+        }
+        if (lid < stride) {
+            red[lid] = red[lid] + red[lid + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if (lid == 0u) {
+        moe_tmp[dp.out_off + pair * dp.rows + row] = red[0];
+    }
+}

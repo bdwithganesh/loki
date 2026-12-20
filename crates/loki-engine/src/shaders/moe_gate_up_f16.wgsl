@@ -82,3 +82,79 @@ fn main(
         moe_act[p.out_off + pair * p.rows + row] = (g / (1.0 + exp(-g))) * u;
     }
 }
+struct DevParams {
+    rows: u32,
+    cols: u32,
+    in_off: u32,
+    out_off: u32,
+    experts_off: u32,
+    slot_words: u32,
+    layer_base_word: u32,
+    mat_off_words: u32,
+    row_words: u32,
+    topk: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+    _p4: u32,
+    _p5: u32,
+};
+
+@group(0) @binding(2) var<uniform> dp: DevParams;
+
+@compute @workgroup_size(256)
+fn gate_up_dev(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid3: vec3<u32>,
+) {
+    let lid = lid3.x;
+    let row = wgid.x + wgid.y * 65535u;
+    if (row >= dp.rows) {
+        return;
+    }
+    let pair = wgid.z;
+    let topk = max(dp.topk, 1u);
+    let tok = pair / topk;
+    let expert = route[dp.experts_off + pair];
+    let gate_base =
+        dp.layer_base_word + expert * dp.slot_words + dp.mat_off_words + row * dp.row_words;
+    let up_base = gate_base + dp.rows * dp.row_words;
+    let in_base = dp.in_off + tok * dp.cols;
+    let pairs = dp.cols >> 1u;
+    var sum_g: f32 = 0.0;
+    var sum_u: f32 = 0.0;
+    var i: u32 = lid;
+    loop {
+        if (i >= pairs) {
+            break;
+        }
+        let x0 = act[in_base + 2u * i];
+        let x1 = act[in_base + 2u * i + 1u];
+        let qg = unpack2x16float(pool[gate_base + i]);
+        let qu = unpack2x16float(pool[up_base + i]);
+        sum_g = sum_g + qg.x * x0 + qg.y * x1;
+        sum_u = sum_u + qu.x * x0 + qu.y * x1;
+        i = i + 256u;
+    }
+    red_g[lid] = sum_g;
+    red_u[lid] = sum_u;
+    workgroupBarrier();
+    var stride: u32 = 128u;
+    loop {
+        if (stride == 0u) {
+            break;
+        }
+        if (lid < stride) {
+            red_g[lid] = red_g[lid] + red_g[lid + stride];
+            red_u[lid] = red_u[lid] + red_u[lid + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if (lid == 0u) {
+        let g = red_g[0];
+        let u = red_u[0];
+        moe_act[dp.out_off + pair * dp.rows + row] = (g / (1.0 + exp(-g))) * u;
+    }
+}
