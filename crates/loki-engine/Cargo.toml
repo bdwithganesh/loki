@@ -10,6 +10,7 @@ description = "Loki crate loki-engine"
 [features]
 default = ["gpu"]
 gpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+fixtures = []
 
 [dependencies]
  loki-gguf = { workspace = true }
@@ -32,3 +33,7 @@ required-features = ["gpu"]
 [[example]]
 name = "page_cache_bench"
 required-features = ["gpu"]
+
+[[example]]
+name = "moe_cache_bench"
+required-features = ["gpu", "fixtures"]

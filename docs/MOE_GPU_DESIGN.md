@@ -4,8 +4,11 @@ Design for Loki (pure-Rust GGUF engine, wgpu 0.20/WGSL, Windows 11 + RTX 4080 16
 NVMe). Target: MoE models (`qwen3moe`, `mixtral` now; later real target files DeepSeek /
 MiMo-V2.6-Flash / MiniMax-M3.1-Flash / GLM-5.3-Flash / Qwen4-35B-A3B once formats are known).
 Status: Phase 1 (`40ccd0c`), Phase 2A raw GGML expert storage, and CPU MoE grouped/batched prefill
-+ fused decode (`b8ab804`, `docs/MOE_CPU.md`) are merged at master `9bc5e3f`; this blueprint is
-kept for design rationale and history.
++ fused decode (`b8ab804`, `docs/MOE_CPU.md`) are merged at master `9bc5e3f`. Phase 2B-1
+(instrumentation, synthetic bench fixtures, 8-row raw WGSL rewrite, mapped upload ring; see
+`docs/MOE_GPU.md`) is implemented on branch `feat/moe-2b1` (on master `4f34a51`); Phase 2B-2
+(device-side routing + fully-resident fast path) remains deferred. This Phase 1 blueprint is kept
+for design rationale and history.
 
 ## Scope (Phase 1, one agent worktree)
 
@@ -447,12 +450,20 @@ during integration and the independent audit:
   `loki-gguf` Q4_K/Q5_K (6-bit scale/min unpack), Q6_K (signed 6-bit ql/qh/sc), Q8_0 (f16*d*i8),
   Q4_0 ((q-8)*d), Q5_0 (qh bit + (q-16)*d) in f32; unaligned block bytes use byte/u16/u32 row-base
   helpers for 2-mod-4 block offsets.
-- **Verification/tests (merged at `9bc5e3f` with `b8ab804` CPU MoE):** the branch adds 23 tests
-  over `40ccd0c` (21 engine incl. 6 audit follow-ups and 1 polish regression for `raw_moe` up-type
-  K dims, 1 CLI, 1 serve); combined with the 54 Phase 1 MoE tests already in `40ccd0c`, the merged
-  tree has 77 MoE GPU Phase 1 + Phase 2A tests plus master's 12 runnable CPU MoE tests (+1 ignored
-  bench writer). Merged workspace: **432 unit/integration tests pass + 2 `loki-io` doctests = 434
-  passing test cases, 1 ignored helper** (engine 236 passed of 237, CLI 12, serve 54, ...). New
+- **Verification/tests (merged at `9bc5e3f`; Phase 2B-1 on `feat/moe-2b1`):** the Phase 2A/polish
+  branch added 23 tests over `40ccd0c` (21 engine incl. 6 audit follow-ups and 1 polish regression
+  for `raw_moe` up-type K dims, 1 CLI, 1 serve), and Phase 2B-1 adds 8 tests (2 `moe_perf`
+  counters/serde/profile-env, 2 `synth_moe` preset-size/loadable-fixture smoke, 2 `moe_upload`
+  pure depth/env tests, 2 RTX 4080 GPU upload-ring lifecycle/fallback-parity tests). Combined with
+  the 54 Phase 1 MoE tests already in `40ccd0c`, the tree has 85 MoE tests (Phase 1 + 2A + 2B-1)
+  plus master's 12 runnable CPU MoE tests (+1 ignored bench writer). Workspace with Phase 2B-1:
+  **440 unit/integration tests pass + 2 `loki-io` doctests = 442 passing test cases, 1 ignored
+  helper** (engine 244 passed of 245, CLI 12, serve 54, ...). Phase 2B-1 also rewrote all six raw
+  shaders to the 8-row/32-lane/8-value mapping (dispatch `row_grid(rows.div_ceil(8))`), added
+  `LOKI_MOE_PROFILE` host-stage timers (`/props.moe_perf`), the synthetic `tiny`/`mid` fixtures and
+  `moe_cache_bench` example, and the mapped upload ring with `LOKI_MOE_UPLOAD_RING=0` / oversized-
+  wave fallback; synthetic before/after tables and fresh parity measurements are in
+  `docs/MOE_GPU.md` (Phase 2B-1 section). New
   Phase 2A + audit tests cover raw layout/padding/sizes at multi-block (e=512/ffe=768) and padded
   32-block (e=96/96) rows, raw copy exactness + malformed metadata/row-width errors, per-layer
   mixed-type Auto fallback / explicit Raw errors, `raw_moe` K dims including `up_ty`, auto/raw/packed

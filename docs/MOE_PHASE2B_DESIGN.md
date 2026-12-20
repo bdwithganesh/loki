@@ -1,10 +1,14 @@
 # MoE Phase 2B — GPU Throughput Optimizations Blueprint
 
-Status: design blueprint for master `53f4833` (Phase 1 MoE GPU + Phase 2A raw GGML experts +
-CPU MoE optimizations landed). Pure Rust + wgpu 0.20/WGSL, Windows 11, RTX 4080 16 GB, 100 GB
-RAM, NVMe. Targets: existing `qwen3moe`/`mixtral` semantics; synthetic fixtures until real
-checkpoints arrive. Preserve: dense/paged untouched; host-routed MoE path bit-exact across cache
-sizes/layouts; honest CPU↔GPU parity; new numeric paths need explicit contracts.
+Status: design blueprint for master `4f34a51` (Phase 1 MoE GPU + Phase 2A raw GGML experts +
+CPU MoE optimizations landed).
+
+**Implementation status:** 2B-1 implemented on branch `feat/moe-2b1` (on master `4f34a51`):
+`moe_perf.rs` counters + `LOKI_MOE_PROFILE` timers, `synth_moe.rs` + `moe_cache_bench`, the
+8-row x 32-lane raw WGSL rewrite, and `moe_upload.rs` mapped ring with fallback; see
+`docs/MOE_GPU.md` Phase 2B-1 section for fresh parity measurements and synthetic before/after
+tables. Sections 1-4 below remain the design record; **2B-2 (device-side routing +
+fully-resident fast path) is not started.**
 
 ## 1. Bottleneck analysis (code-grounded; synthetic bench confirms)
 

@@ -15,6 +15,9 @@ pub mod grammar;
 mod kv_page;
 mod moe;
 mod moe_cache;
+pub mod moe_perf;
+#[cfg(feature = "gpu")]
+mod moe_upload;
 #[cfg(feature = "gpu")]
 pub mod page_cache;
 mod par;
@@ -22,6 +25,8 @@ pub mod planner;
 pub mod sampler;
 mod slot_cache;
 pub mod speculative;
+#[cfg(any(test, feature = "fixtures"))]
+pub mod synth_moe;
 #[cfg(test)]
 mod test_support;
 pub mod weights;
@@ -41,6 +46,7 @@ pub use gpu_lru::{AccessResult, AccessResults, CpuLruRef, GpuLru, GpuLruError, L
 pub use grammar::{JsonConstraint, JsonState, JsonTokenMasker};
 pub use kv_page::KvPagingStats;
 pub use moe_cache::{ExpertStorageMode, MoeCacheStats, RawExpertKind, RawQuantType};
+pub use moe_perf::MoePerfStats;
 #[cfg(feature = "gpu")]
 pub use page_cache::{
     BlockFetcherError, BlockFileFetcher, BlockWaveFetcher, GpuPagePool, MemoryPageFetcher,
@@ -63,6 +69,8 @@ pub use speculative::{
     is_strong_acceptance, prompt_lookup, round_is_profitable, verify_greedy, DraftGate,
     SpeculativeMode, VerifyOutcome, DEFAULT_DRAFT_MAX, SPEC_MAX_DRAFTS,
 };
+#[cfg(feature = "fixtures")]
+pub use synth_moe::{write_synthetic_moe, SyntheticMoeSpec};
 
 use thiserror::Error;
 

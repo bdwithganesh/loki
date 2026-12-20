@@ -200,10 +200,11 @@ writes `%TEMP%\loki-synth-moe-q4k-bench.gguf`, 11,118,848 bytes):
     reference; prompt-cache repeat/erase; slot snapshot save/erase/restore; speculative
     prompt-lookup decoding uses grouped `verify_batch` and produces identical tokens.
 
-Full merged workspace (at `9bc5e3f`, including the Phase 2A raw-expert branch): 432
-unit/integration tests pass + 2 `loki-io` doctests = 434 passing test cases (engine 236 passed of
-237 + 1 ignored bench helper; this includes the 13 CPU MoE tests above and 23 raw-expert/audit
-tests added on the raw branch); all existing 397 tests from `40ccd0c` pass unchanged, including
+Full workspace (at `9bc5e3f` including Phase 2A, plus the Phase 2B-1 branch `feat/moe-2b1`): 440
+unit/integration tests pass + 2 `loki-io` doctests = 442 passing test cases (engine 244 passed of
+245 + 1 ignored bench helper; this includes the 13 CPU MoE tests above, 23 raw-expert/audit tests
+from the raw branch, and 8 Phase 2B-1 instrumentation/synthetic-fixture/upload-ring tests); all
+existing 397 tests from `40ccd0c` pass unchanged, including
 the RTX 4080 GPU MoE tests (which use `Runner::prefill_batch`/hybrid CPU prefix as the oracle and
 still pass because the grouped CPU path is bit-exact with the old per-token path).
 `cargo fmt --all -- --check`, `cargo check --workspace --all-targets` (zero warnings),

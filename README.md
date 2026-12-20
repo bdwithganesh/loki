@@ -66,7 +66,12 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   AVX2-fused gate+up, multi-token quant row-reuse, and real-model benchmarks — see
   [docs/MOE_GPU.md](docs/MOE_GPU.md). CPU MoE grouped/batched prefill+verify, hybrid-prefix batching
   and fused decode are implemented and merged at `9bc5e3f` (`b8ab804`; see
-  [docs/MOE_CPU.md](docs/MOE_CPU.md)).
+  [docs/MOE_CPU.md](docs/MOE_CPU.md)). **Phase 2B-1** (branch `feat/moe-2b1` on master `4f34a51`)
+  adds 8-row x 32-lane raw WGSL kernels with grouped block-header decode, a persistent mapped
+  expert-upload ring (single host copy for misses, `LOKI_MOE_UPLOAD_RING=0` fallback), host-stage
+  perf counters (`Engine::moe_perf_stats`, `/props.moe_perf`, `LOKI_MOE_PROFILE` timers), and the
+  synthetic fixture/benchmark tooling (`--features fixtures`, `moe_cache_bench`); Phase 2B-2
+  (device-side routing + fully-resident fast path) remains deferred.
 - **Partial GPU layer offload (`--gpu-layers N`):** keep the last N transformer layers plus the
   output head on the GPU and run the first `n_layer - N` layers on the CPU from mmapped weights
   (hybrid CPU+GPU runner, one shared GPU weight copy across slots, separate per-slot CPU and GPU KV
@@ -721,7 +726,7 @@ prefill median 165.304 → 45.339 ms (**3.65×**; 1.125 → 0.308 ms/token), dec
 27.657 ms (**2.69×**; 860.3 → 2314.1 tok/s), and 16 greedy tokens identical between baseline and new
 binaries. All CPU MoE parity assertions are bit-exact (`f32::to_bits`) across `qwen3moe`/`mixtral`,
 F32/Q8_0/Q4_K sources, f16/int8 KV, prompt chunks/tails, speculative verify, prompt-cache and
-snapshots; merged workspace 432 unit/integration tests + 2 `loki-io` doctests = 434 passing test
+snapshots; merged workspace with Phase 2B-1 440 unit/integration tests + 2 `loki-io` doctests = 442 passing test
 cases pass (1 ignored bench helper). Synthetic numbers
 only — no real MoE checkpoint is on disk yet. Dense regression `bench qwen2.5-0.5b-instruct
 --device cpu --max-tokens 64 --ctx-size 512 --runs 3` (two baseline-vs-new pairs on a noisy shared
@@ -1204,7 +1209,11 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   GGML types fall back to packed in `auto` and error in explicit `raw`. Note: engine unit tests share
   one wgpu test device to avoid a Windows/Vulkan per-process device-creation limit; production still
   creates one device per engine (serialized by an initialization lock), covered by the serve tests
-  and a fresh-device lifecycle smoke test (see `docs/MOE_GPU.md`). Deferred: raw kernels for other
+  and a fresh-device lifecycle smoke test (see `docs/MOE_GPU.md`). Phase 2B-1 adds a mapped upload
+  ring (default 8 slots, min(cache slots,8); waves with more misses than ring slots or
+  `LOKI_MOE_UPLOAD_RING=0` use the `pack_scratch`+`write_buffer` fallback counted in
+  `upload_ring_fallbacks`), 8-row raw kernel dispatch, and `moe_perf` stats; synthetic bench
+  results are labeled synthetic and no real MoE throughput is claimed. Deferred: raw kernels for other
   GGML types (Q2_K/Q3_K/IQ*/etc.), device-side routing/resident fast path, expert
   prefetch/disk tier, and real-arch adapters (shared experts, sigmoid/group routing, MLA, dense lead
   layers, per-layer expert widths). CPU MoE grouped/batched prefill+verify, hybrid-prefix batching
@@ -1378,19 +1387,19 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (432 workspace tests - GGUF 70, CLI 12, tokenizer 7, engine 236 passed + 1 ignored
+Unit tests (440 workspace tests - GGUF 70, CLI 12, tokenizer 7, engine 244 passed + 1 ignored
 manual synthetic MoE bench-fixture writer, registry 4, server 54, loki-io 49, plus 2 loki-io
-doctests = 434 passing test cases; 1 ignored helper), including **12 runnable CPU MoE tests**
+doctests = 442 passing test cases; 1 ignored helper), including **12 runnable CPU MoE tests**
 (merged from `feat/cpu-moe` `b8ab804` at `9bc5e3f`; plus 1 ignored bench-fixture writer: exact grouped batch
 prefill/verify/hybrid-prefix and fused decode vs per-token reference bits across F32/F16/Q8_0/Q4_K,
 independent full-forward oracle, tied-output/logit-scale/softcap fixtures, 88 fixture combos, CPU
-MoE Engine greedy/cache/snapshot/speculative parity) and **77 new MoE GPU Phase 1 + Phase 2A
-raw-expert tests** (7 `moe` routing semantics/NaN+inf rules/grouping tests; 21 `moe_cache`
+MoE Engine greedy/cache/snapshot/speculative parity) and **85 new MoE tests (Phase 1 + Phase 2A/2B-1)**
+(7 `moe` routing semantics/NaN+inf rules/grouping tests; 21 `moe_cache`
 slot-layout/exact-shard-distribution/planning/LRU+pinning/randomized-oracle/q8-row-pack/full-slot
 pack_expert-F32-Q8_0-Q4_K/Stats-serde + Phase 2A raw layout/row-padding/slot-size/copy/resolve/
 storage-stats/malformed-metadata/up-only-K-dims tests; 8 MoE-aware planner + cache-aware-auto boundary +
 scratch-lower-bound (incl. `n_expert_used=0` top-k clamp, raw-format slot-budget/breakdown, and
-0-GPU-layer raw-plan) tests; 28 `gpu_moe`/gpu/audit tests - 22 RTX 4080 GPU tests covering
+0-GPU-layer raw-plan) tests; 30 `gpu_moe`/gpu/audit tests - 24 RTX 4080 GPU tests covering
 bit-exact packed cache invariance, 40-token chunked prefill + verify rows 1..=8, hybrid suffix,
 forced multi-wave/multi-shard, Q4_K+int8 KV snapshot, `top_k > n_expert`, calibrated quantized
 parity, CPU<->GPU parity/tolerance, poison fail-stop, production device smoke, plus Phase 2A raw
@@ -1402,8 +1411,10 @@ waves leave the hook armed), Q6_K negative-scale multi-block, handcrafted edge-b
 kernel-vs-`quant.rs` parity (per layer/expert/tensor block phase; measured prefill <=0.0030,
 decode <=0.0052; bounds 8e-3/1.5e-2; argmax 7/7), multi-slot
 interleaved raw decode + sibling poison, finite-checked `max_abs_diff`/logit assertions, plus 6 CPU helper tests (wave-cap formula, packed/raw
-param layouts + Stats serde, override-guard panic safety, >4096 alignment bound); all 22 GPU tests
-skip cleanly with messages under `LOKI_GPU_ADAPTER=__no_such_adapter__`; 9 engine MoE tests - 5
+param layouts + Stats serde, override-guard panic safety, >4096 alignment bound), plus 8 Phase 2B-1
+tests (2 `moe_perf` counters/serde/profile-env, 2 `synth_moe` preset-size/loadable-fixture smoke, 2
+`moe_upload` pure depth/env tests, and 2 RTX 4080 GPU upload-ring lifecycle/fallback-parity tests);
+all 24 GPU tests skip cleanly with messages under `LOKI_GPU_ADAPTER=__no_such_adapter__`; 9 engine MoE tests - 5
 GPU-gated integration tests (multi-slot, cache-aware Auto plans, Auto raw vs explicit packed
 labels/stats/hybrid, hybrid engine cache/snapshot/speculative, poisoned stats/JSON) plus 4 CPU
 error-path tests (paging/zero/shared-expert/budget, early budget 0/overflow, Auto+Fixed(1) budget

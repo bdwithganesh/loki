@@ -63,12 +63,34 @@ device-side routing/resident fast path, expert prefetch/disk tier, real-arch ada
 experts, sigmoid/group routing, MLA, dense lead layers, per-layer expert widths). MoE + paged KV
 remains rejected.
 
+**Update - Phase 2B-1 implemented on branch `feat/moe-2b1` (on master `4f34a51`; see
+`docs/MOE_GPU.md` Phase 2B-1 section):** added lock-free `MoePerfStats` counters (router syncs,
+FFN/wave submits, upload-ring misses/fallbacks/stalls, reserved `fast_*` fields) with
+`LOKI_MOE_PROFILE`-gated host-stage timers exposed via `Engine::moe_perf_stats()` and
+`/props.moe_perf`; synthetic deterministic `qwen3moe` fixtures (`tiny` 4x16 top-2 e256/ffe512 ~255
+KB/slot 64 keys ~15.6 MiB, `mid` 8x32 top-4 e1024/ffe512 ~1.02 MB/slot 256 keys ~249 MiB, optional
+`large`) + `examples/moe_cache_bench.rs` (`fixtures` feature); rewrote all six `moe_raw_*.wgsl`
+kernels to 8 rows x 32 lanes x 8 values/workgroup with shared 8-row tree reduction and
+`row_grid(rows.div_ceil(8))` raw dispatch (packed kernels untouched; CPU<->GPU parity re-measured
+within existing bounds, cache invariance bit-exact); added the persistent mapped upload ring
+(`min(cache slots,8)` mapped buffers, `Mapped/Idle/InFlight` states, wrap waits counted as stalls,
+copy encoded at top of the wave encoder, `LOKI_MOE_UPLOAD_RING=0`/oversized-wave fallback). RTX
+4080 synthetic results (synthetic-only, no real-model claims): mid raw 64-token prefill 32.50 ->
+25.68 -> 23.34 ms across old kernels+fallback -> new kernels+fallback -> new kernels+ring; mid
+partial-cache decode 3.656 -> 3.479 -> 3.215 ms/tok at 50% and 4.515 -> 4.762 -> 4.077 ms/tok at
+25% (upload host stage 12.34 -> 7.50 and 19.56 -> 7.71 ms/run); fully resident decode within
+~?5% noise / small gains (mid raw 2.176 -> 2.095 -> 2.100 ms/tok) because host router readback
+sync and dense attention dominate; multi-slot mid aggregate 341 -> 388 -> 402 tok/s at 1 slot,
+465 -> 522 -> 532 at 4 slots. Still deferred for 2B-2/2C: device-side routing + fully-resident
+layer-aligned fast path, MoE MD/coordinator batching, LFU/pinning, disk expert tier, real-model
+benchmarks/arch adapters. The `qwen3moe`/`mixtral` host-routed path is otherwise unchanged.
+
 ## Target list
 
 | Model | Status | Notes |
 |---|---|---|
 | **DeepSeek** (already downloaded) | inspect when ready | Earlier known blocker: DeepSeek-V4.1 / `.ninfer` custom format needs inspection; do not claim support until metadata/format confirmed. |
-| **MiMo-V2.6-Flash** | downloading | Inspect arch, quant types, MoE layout, tokenizer, context length; GPU MoE Phase 1 + bit-exact grouped/batched CPU MoE exist (synthetic-verified only). |
+| **MiMo-V2.6-Flash** | downloading | Inspect arch, quant types, MoE layout, tokenizer, context length; GPU MoE Phase 1 + Phase 2A/2B-1 raw kernels/upload ring + bit-exact grouped/batched CPU MoE exist (synthetic-verified only). |
 | **MiniMax-M3.1-Flash** | downloading | Inspect arch, quant types, tokenizer, context length. |
 | **GLM-5.3-Flash** | downloading | Inspect arch, quant types, MoE layout, tokenizer, context length. |
 | **Qwen4-35B-A3B** | target | MoE (35B total / A3B active likely); optimize with GPU MoE + expert cache tiering + paged KV. |

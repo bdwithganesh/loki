@@ -644,6 +644,10 @@ mod tests {
             v.get("moe_cache").is_none(),
             "/props must omit moe_cache for a dense CPU engine"
         );
+        assert!(
+            v.get("moe_perf").is_none(),
+            "/props must omit moe_perf for a dense CPU engine"
+        );
         assert!(v.get("default_generation_settings").is_some());
         assert_eq!(v["total_slots"], 1);
         assert_eq!(v["kv_type"], "f16");
@@ -940,6 +944,10 @@ mod tests {
             v.get("moe_cache").is_none(),
             "CPU MoE /props must omit moe_cache: {v}"
         );
+        assert!(
+            v.get("moe_perf").is_none(),
+            "CPU MoE /props must omit moe_perf: {v}"
+        );
         assert!(v.get("kv_paging").is_none());
 
         // GPU MoE engine: /props includes moe_cache stats. Skip cleanly when
@@ -959,6 +967,10 @@ mod tests {
                 assert_eq!(stats.keys, 16);
                 assert_eq!(stats.shards, 1);
                 assert!(stats.poisoned.is_none());
+                let perf = gpu_engine
+                    .moe_perf_stats()
+                    .expect("GPU MoE engine must expose moe_perf_stats");
+                assert_eq!(perf.router_syncs, 0);
                 let gpu_cfg = ServerConfig {
                     context_size: Some(64),
                     moe_expert_cache_mib: Some(1),
@@ -991,6 +1003,17 @@ mod tests {
                 assert!(mc.get("down_type").is_none());
                 assert_eq!(mc["uploads"], 0);
                 assert!(mc["poisoned"].is_null());
+                let mp = v
+                    .get("moe_perf")
+                    .expect("/props must include moe_perf for GPU MoE");
+                assert_eq!(mp["router_syncs"], 0);
+                assert_eq!(mp["ffn_submits"], 0);
+                assert_eq!(mp["wave_submits"], 0);
+                assert_eq!(mp["host_router_sync_ns"], 0);
+                assert_eq!(mp["upload_ring_misses"], 0);
+                assert_eq!(mp["upload_ring_fallbacks"], 0);
+                assert_eq!(mp["upload_ring_stalls"], 0);
+                assert_eq!(mp["fast_calls"], 0);
                 assert!(v.get("kv_paging").is_none());
                 assert_eq!(v["total_slots"], 1);
                 drop(app);
@@ -1086,6 +1109,14 @@ mod tests {
         assert_eq!(mc["slot_bytes"], slot_bytes);
         assert_eq!(mc["slots"], 16);
         assert!(mc["poisoned"].is_null());
+        let mp = v
+            .get("moe_perf")
+            .expect("/props must include moe_perf for raw GPU MoE");
+        assert_eq!(mp["router_syncs"], 0);
+        assert_eq!(mp["ffn_submits"], 0);
+        assert_eq!(mp["upload_ring_misses"], 0);
+        assert_eq!(mp["upload_ring_fallbacks"], 0);
+        assert_eq!(mp["upload_ring_stalls"], 0);
         drop(app);
         drop(state);
         let _ = std::fs::remove_dir_all(&root);

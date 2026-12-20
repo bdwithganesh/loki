@@ -1,7 +1,10 @@
-# MoE Hybrid GPU Execution + Host-Authoritative Expert Cache (Phase 1 + Phase 2A Raw Experts)
+# MoE Hybrid GPU Execution + Host-Authoritative Expert Cache (Phase 1 + Phase 2A Raw Experts + Phase 2B-1)
 
 Status: **Phase 1 (`40ccd0c`), Phase 2A raw GGML expert storage, and CPU MoE grouped/batched
-prefill + fused decode (`b8ab804`, `docs/MOE_CPU.md`) are merged at master `9bc5e3f`.** Phase 1
+prefill + fused decode (`b8ab804`, `docs/MOE_CPU.md`) are merged at master `9bc5e3f`. Phase 2B-1
+(performance counters/profiling, synthetic MoE bench fixtures, 8-row x 32-lane x 8-value raw WGSL
+kernels, and the mapped upload ring) is implemented on branch `feat/moe-2b1`; Phase 2B-2
+(device-side routing + fully-resident fast path) remains deferred.** Phase 1
 covers existing `qwen3moe` and `mixtral` semantics on the GPU
 backend with packed `f16`/`f32`/`q8_0` expert storage. Phase 2A adds raw GGML expert slots
 (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q4_0`, `Q5_0`; same gate/up type, any supported down type —
@@ -260,12 +263,21 @@ dequantization or recombination happens for raw misses.
 
 Six shader modules (`moe_raw_q4k.wgsl`, `moe_raw_q5k.wgsl`, `moe_raw_q6k.wgsl`,
 `moe_raw_q8_0.wgsl`, `moe_raw_q4_0.wgsl`, `moe_raw_q5_0.wgsl`) share the MoE bindings (0 act, 1
-route, 2 uniform params 64 B, 3 pool, 4 moe_act, 5 moe_tmp), workgroup size 256, 256-thread tree
-reduction order, and dispatch shape. Each has two compute entry points: `gate_up` (compiled with
-the gate/up type module; two dots + SwiGLU into `moe_act`) and `down` (compiled with the down type
-module). `MoeRawParams` is a 64-byte `Pod` uniform (`rows, cols, gate_off, up_off, pair_start,
-pair_len, token_ids_off, in_off, out_off, row_words, _p0.._p5`); for `down`, `gate_off` carries the
-down word offset and `row_words` the down row stride.
+route, 2 uniform params 64 B, 3 pool, 4 moe_act, 5 moe_tmp), workgroup size 256, and the same
+64-byte `MoeRawParams` uniform (`rows, cols, gate_off, up_off, pair_start, pair_len, token_ids_off,
+in_off, out_off, row_words, _p0.._p5`; for `down`, `gate_off` carries the down word offset and
+`row_words` the down row stride). Each has two compute entry points: `gate_up` (two dots + SwiGLU
+into `moe_act`) and `down`. Phase 2B-1 maps each 256-thread workgroup to **8 rows x 32 lanes**, each
+lane handling **8 consecutive values per 256-value chunk** (`lane = lid & 31`, `r = lid >> 5`, `row
+= (wgid.x + wgid.y*65535)*8 + r`, `gidx = c*256 + lane*8`); the block header (`d`/`dmin`, 6-bit
+scale/min, signed Q6_K scale, qh words) is decoded once per 8-value group (lanes read two u32 words
+for 8 consecutive payload bytes via `u16_at`/`u32_at` helpers), and `dot8_pair`/`dot8` accumulate in
+chunk-then-k order. All 256 threads write `red_g`/`red_u` (or `red`), hit one barrier, then 5
+barrier-separated lane-tree steps (stride 16,8,4,2,1) reduce all 8 rows in parallel (6 barriers
+total instead of the old 9); `lane == 0 && valid` writes the row output. Invalid rows/pairs and
+tail 32-block lanes write zeros and never skip barriers; all loads/stores are valid-guarded. Raw
+dispatch uses `row_grid(ffe.div_ceil(8))` for `gate_up` and `row_grid(e.div_ceil(8))` for `down`
+with `z = pair_len`; packed kernels keep their one-row-per-workgroup dispatch.
 
 Dequantization matches `loki-gguf::quant::dequantize_block` in f32 before multiplying by `act` /
 `moe_act`:
@@ -281,10 +293,13 @@ Dequantization matches `loki-gguf::quant::dequantize_block` in f32 before multip
   `(q - 8)*d`.
 - `Q5_0`: f16 d, little-endian u32 `qh` at bytes 2..6 (loaded with a word-crossing helper), 16 qs
   bytes at 6..22; 5th bit from `qh` bit `j` / `j+16`; `(q - 16)*d`.
-- 32-value-block kernels loop `i = lid; i < cols; i += 256`; K-block kernels loop blocks with
-  thread `lid` handling element `lid` of each 256-value block, so every 256-thread workgroup
-  contributes in the same tree-reduction pattern as the Phase-1 kernels. All arithmetic is f32;
-  no f16 accumulation exists.
+- Phase 2B-1 grouping: every lane's 8 consecutive values lie inside one GGML block (a 256-value
+  K block or a 32-value 32-block-type chunk); K lanes use sub-block `j = lane >> 2` and positions
+  `lpos = (lane & 3) * 8` with 8-byte ql/qh/qs strips loaded as two u32 words (Q6_K via `u32_at`
+  at 2-mod-4 block offsets), while 32-block types map `bi = gidx >> 5`, `l = gidx & 31 in
+  {0,8,16,24}` with tail lanes guarded by `gidx < cols`. Dequant arithmetic/association per value
+  is unchanged (`(d*sc)*q - dmin*m`, Q6_K `(d*sc)*(q-32)`, Q5_0 qh bit `l+k`, etc.); only the loop
+  grouping/reduction order changed. All arithmetic is f32; no f16 accumulation exists.
 
 ## Flags and engine integration
 
@@ -394,9 +409,10 @@ Dequantization matches `loki-gguf::quant::dequantize_block` in f32 before multip
   type, down any supported raw type, uniform across all layers). Other GGML types (`Q2_K`/`Q3_K`,
   `Q4_1`/`Q5_1`, IQ*/TQ*/MXFP4/etc.) and mixed gate/up or per-layer raw types fall back to packed
   storage in `auto` and error in explicit `raw`; they are not decoded by raw WGSL kernels yet.
-- Raw kernels are correctness-first per-element f32 dequant+dot loops (256-thread tree reduction),
-  not block-dot SIMD-style WGSL; no raw-vs-packed throughput benchmark on real models has been run
-  (none on disk). Dense attention/router/head tensors still use packed `--gpu-weights`.
+- Raw kernels remain correctness-first per-element f32 dequant+dot scalar math, now grouped as
+  8 rows x 32 lanes x 8 values/workgroup with one shared-head barrier chain and tile-vector helper
+  reads; they are not block-dot SIMD/DP4A-style WGSL. No real-model benchmark has been run (none
+  on disk). Dense attention/router/head tensors still use packed `--gpu-weights`.
 - Host-orchestrated routing: every MoE layer does a GPU→host readback sync for its router logits
   (and the host schedules/dispatches experts). No device-side routing/resident fast path yet.
 - No multi-slot MD/coordinator batching for MoE (`try_enable_md` disabled) — slots serialize
@@ -404,6 +420,10 @@ Dequantization matches `loki-gguf::quant::dequantize_block` in f32 before multip
   drafting path change beyond using existing verify rows.
 - No expert prefetch/prediction, LFU/pinning policy, or disk expert tier (`--moe-expert-dir` / MMAP
   offload); raw experts are copied from the GGUF mmap into GPU pool slots on cache misses only.
+  Phase 2B-1's mapped upload ring removes the second host copy for misses when the wave fits in
+  the ring (default 8 slots, capped at cache slots); waves with more misses than ring slots and
+  ring-disabled/unavailable contexts use the `pack_scratch` + `queue.write_buffer` fallback
+  (counted in `upload_ring_fallbacks`). No device-side routing/resident fast path yet (2B-2).
 - No real-architecture MoE adapters yet: shared experts, sigmoid/group-limited routing, MLA, dense
   lead layers, per-layer expert widths, expert scales, etc. `qwen3moe` and `mixtral` top-k routing
   only.
@@ -564,13 +584,13 @@ packed f16 `--gpu-weights`):
 
 | Raw gate/up + down | Fixture | Raw slot bytes | Packed f16 slot bytes | Size ratio | CPU prefill max diff | CPU decode max diff | Greedy tokens |
 |---|---|---:|---:|---:|---:|---:|---:|
-| Q4_K + Q4_K | K-block e512/ffe768 | 663552 | 2359296 | 3.56x smaller | 0.005907 | 0.009644 | 6/6 |
-| Q5_K + Q5_K | K-block e512/ffe768 | 811008 | 2359296 | 2.91x smaller | 0.006150 | 0.010083 | 6/6 |
-| Q6_K + Q6_K | K-block e512/ffe768 | 968704 | 2359296 | 2.44x smaller | 0.006604 | 0.009358 | 6/6 |
-| Q4_K + Q6_K (mixed) | K-block e512/ffe768 | 765952 | 2359296 | 3.08x smaller | 0.005776 | 0.009710 | 6/6 |
-| Q8_0 + Q8_0 | 32-block e96/ffe96 | 29952 | 55296 | 1.85x smaller | 0.001507 | 0.002118 | 6/6 |
-| Q4_0 + Q4_0 | 32-block e96/ffe96 | 16128 | 55296 | 3.43x smaller | 0.001465 | 0.002215 | 6/6 |
-| Q5_0 + Q5_0 | 32-block e96/ffe96 | 19584 | 55296 | 2.82x smaller | 0.001343 | 0.001943 | 6/6 |
+| Q4_K + Q4_K | K-block e512/ffe768 | 663552 | 2359296 | 3.56x smaller | 0.005901 | 0.009636 | 6/6 |
+| Q5_K + Q5_K | K-block e512/ffe768 | 811008 | 2359296 | 2.91x smaller | 0.006162 | 0.010081 | 6/6 |
+| Q6_K + Q6_K | K-block e512/ffe768 | 968704 | 2359296 | 2.44x smaller | 0.006595 | 0.009362 | 6/6 |
+| Q4_K + Q6_K (mixed) | K-block e512/ffe768 | 765952 | 2359296 | 3.08x smaller | 0.005778 | 0.009707 | 6/6 |
+| Q8_0 + Q8_0 | 32-block e96/ffe96 | 29952 | 55296 | 1.85x smaller | 0.001513 | 0.002125 | 6/6 |
+| Q4_0 + Q4_0 | 32-block e96/ffe96 | 16128 | 55296 | 3.43x smaller | 0.001459 | 0.002216 | 6/6 |
+| Q5_0 + Q5_0 | 32-block e96/ffe96 | 19584 | 55296 | 2.82x smaller | 0.001343 | 0.001941 | 6/6 |
 
 All solo parity draws use prefill <=1e-2 and decode <=1.5e-2 (1.5-2.3x the largest measured K-block
 values and ~4-5x the 32-block values). Argmax/greedy mismatches are accepted only when both the
@@ -578,17 +598,18 @@ CPU and GPU top-2 logit margins are <= min(5e-3, 2 * measured max diff); the gre
 per fixture. All seven current fixtures measured 6/6 greedy matches. (At the earlier e=256/e=64
 dims Q8_0 had one 5/6 near-tie at CPU margin 0.000391 and max diff 0.001027, which the rule
 covers.) Additional raw measurements: Q6_K negative-scale multi-block (all sub-block scale bytes
-patched to negative i8 values >=128) prefill diff 0.002775 / decode max 0.004470; handcrafted
-edge-block fixtures independent of the in-repo encoder (zero-d every 4th block, negative Q6_K
-scales, high qh bits, extreme i8/nibble values, reduced extreme scales; block phases seeded per
-layer/expert/tensor) measured prefill diffs 0.000882-0.002981 and decode max 0.001209-0.005166
-across all seven fixtures (Q4_K 0.000882/0.001209, Q5_K 0.001513/0.003085, Q6_K
-0.002003/0.005166, mixed Q4_K/Q6_K 0.002981/0.004345, Q8_0 0.001480/0.002614, Q4_0
+patched to negative i8 values >=128) prefill diff 0.002788 / decode max 0.004466 (Phase 2B-1
+kernels); handcrafted edge-block fixtures independent of the in-repo encoder (zero-d every 4th
+block, negative Q6_K scales, high qh bits, extreme i8/nibble values, reduced extreme scales; block
+phases seeded per layer/expert/tensor) measured prefill diffs 0.000882-0.002981 and decode max
+0.001211-0.005175 across all seven fixtures (Q4_K 0.000882/0.001211, Q5_K 0.001513/0.003086, Q6_K
+0.002002/0.005175, mixed Q4_K/Q6_K 0.002981/0.004344, Q8_0 0.001480/0.002614, Q4_0
 0.001058/0.001372, Q5_0 0.001038/0.001457); bounds 8e-3 prefill / 1.5e-2 decode (~2.7-2.9x the
 worst measured values; >=5x for the 32-block Q8_0/Q4_0/Q5_0 types), argmax matches 7/7 on all seven fixtures (floor
->=6/7, same near-tie rule), cache invariance bit-exact; raw mixed hybrid suffix prefill 0.005274, greedy decode max
-0.013803; raw batch verify-row CPU parity prefill <=1e-2/rows <=1.5e-2 and mixed chunked 40-token
-CPU batch prefill diff 0.011929 (bound 2e-2). Raw cache invariance (bit-exact) passed across all
+>=6/7, same near-tie rule), cache invariance bit-exact; raw mixed hybrid suffix prefill 0.005275, greedy decode max
+0.013807, 6/6; raw batch verify-row CPU parity prefill <=1e-2/rows <=1.5e-2 and mixed chunked 40-token
+CPU batch prefill (bound 2e-2; Phase 2B-1 measured values stay within the same bounds, parity table
+above is the exact fresh run). Raw cache invariance (bit-exact) passed across all
 six types/mixed for full vs 1-slot/top-k solo caches, chunked batch prefill, verify rows 1..=8,
 forced wave cap 2, forced multi-shard `[2,2,1]` pools, mixed hybrid suffix, int8 KV, multi-slot
 interleaved decode, and raw snapshot restore.
@@ -604,21 +625,236 @@ saves 265216 B = 67.4%). Q8_0 raw (29952 B at e=ffe=96) is 3.7% smaller than pac
 (31104 B) and removes host dequantization/repacking.
 
 Synthetic-only: no real MoE model files were available, so no real-model throughput/tok-s numbers
-are claimed. The merged tree has 77 new MoE GPU Phase 1 + Phase 2A raw-expert tests relative to
-the pre-MoE master (54 Phase 1 tests already in `40ccd0c` + 23 added by this branch over
-`40ccd0c`: 21 engine incl. 6 audit-fix follow-ups and 1 polish regression, 1 CLI, 1 serve), and
-the merged `b8ab804` CPU MoE optimizations add 12 runnable CPU MoE tests (+1 ignored manual
-bench-fixture writer). Merged workspace: **432 unit/integration tests pass + 2 `loki-io` doctests
-= 434 passing test cases, 1 ignored helper** (engine 236 passed of 237, CLI 12, GGUF 70, tokenizer
-7, registry 4, serve 54, loki-io 49); all pass with
-`cargo test --workspace` and with `LOKI_GPU_ADAPTER=__no_such_adapter__` (GPU tests skip cleanly
-with skip messages; GPU-gated MoE tests: 22 `gpu_moe`/audit + 5 engine integration = 27).
+are claimed. The tree has 85 new MoE tests relative to the pre-MoE master (54 Phase 1 tests already
+in `40ccd0c` + 23 from the Phase 2A/polish branch + 8 from Phase 2B-1: 2 `moe_perf`, 2 `synth_moe`,
+2 `moe_upload` pure tests, 2 GPU upload-ring tests), and the merged `b8ab804` CPU MoE
+optimizations add 12 runnable CPU MoE tests (+1 ignored manual bench-fixture writer). Workspace:
+**440 unit/integration tests pass + 2 `loki-io` doctests = 442 passing test cases, 1 ignored
+helper** (engine 244 passed of 245, CLI 12, GGUF 70, tokenizer 7, registry 4, serve 54, loki-io
+49); all pass with `cargo test --workspace` and with `LOKI_GPU_ADAPTER=__no_such_adapter__` (GPU
+tests skip cleanly with skip messages; GPU-gated MoE tests: 24 `gpu_moe`/audit + 5 engine
+integration = 29; no-adapter skip lines include the 2 new upload-ring GPU tests).
 Dense/paged regression checks on the merged release binary: Qwen2.5-0.5B GPU f16 32-token raw
 output byte-identical to the master baseline (` Paris. It is the largest city in Europe and the
 second largest in the world. It is also the capital of the department of Paris. It is located
 in`), paged smoke output identical to dense, dense 64-token GPU bench ctx 512 (5 runs) baseline
 median 235.93 tok/s vs merged 240.85 tok/s (both runs include a cold first-run outlier; warm runs
-overlap, within noise).
+overlap, within noise). Phase 2B-1 re-verified the same dense/paged quick checks (see below).
+
+## Phase 2B-1 - Instrumentation, synthetic bench, fast raw kernels, upload ring
+
+Status: implemented on branch `feat/moe-2b1` (on top of master `4f34a51`); Phase 2B-2
+(device-side routing + fully-resident fast path) is not started. All numbers in this section are
+**synthetic** (`tiny`/`mid` fixtures below); no real MoE checkpoint has been benchmarked.
+
+### Perf counters and profiling (`crates/loki-engine/src/moe_perf.rs`)
+
+`MoePerfStats` (`Debug + Clone + Default + PartialEq + Eq + Serialize + Deserialize`, serde default
+for forward compatibility) is stored lock-free in `MoePerfAccum` on `GpuMoe` and exposed by
+`GpuShared::moe_perf_stats()`, `Engine::moe_perf_stats()` and (for GPU MoE engines only)
+`/props.moe_perf`:
+
+- Event counts (always on, relaxed atomics): `router_syncs` (one per MoE layer router readback),
+  `ffn_submits` (`run_moe_ffn` calls with routed work), `wave_submits` (wave queue submissions;
+  `>= ffn_submits`), `upload_ring_misses` (misses staged through the mapped ring),
+  `upload_ring_fallbacks` (misses using `pack_scratch` + `queue.write_buffer`),
+  `upload_ring_stalls` (ring acquisitions that waited for an in-flight copy), and reserved 2B-2
+  counters `fast_layers`/`fast_calls`/`fast_submits` (always 0 on the host-routed path).
+- Host stage nanoseconds, populated **only** when `LOKI_MOE_PROFILE` is set at process start
+  (non-empty and not `0`/`false`/`off`; read once via `OnceLock`):
+  `host_router_sync_ns` (map/poll/readback wait), `host_plan_ns` (`plan_layer_routes`),
+  `host_pack_copy_ns` (pack/copy into scratch or ring, including ring remap waits),
+  `host_upload_submit_ns` (ring copy encoding or fallback `write_buffer` calls), and
+  `host_ffn_encode_submit_ns` (params arena build/write, compute pass encoding and wave submit).
+  Without `LOKI_MOE_PROFILE` these fields stay 0 and only counts/scalar work are recorded.
+- `router_syncs`, `ffn_submits`, `wave_submits`, `host_router_sync_ns`, `host_plan_ns`,
+  `host_pack_copy_ns`, `host_upload_submit_ns` and `host_ffn_encode_submit_ns` are instrumented in
+  `forward_moe_core` / `moe_batch_layers` / `run_moe_ffn`. Host timers are CPU-side measurements;
+  because FFN waves are submitted asynchronously and the next layer's router readback blocks, GPU
+  FFN compute latency is largely reflected inside `host_router_sync_ns` (and `ffn_submit` host
+  time covers encoding/submission only). `/props` omits `moe_perf` for dense/CPU engines and emits
+  it next to `moe_cache` for GPU MoE; serve tests assert presence/absence and zeroed-at-load
+  fields.
+
+### Synthetic fixtures and benchmark (`src/synth_moe.rs`, `examples/moe_cache_bench.rs`)
+
+`synth_moe.rs` is compiled under `#[cfg(test)]` or the new `fixtures` Cargo feature (the example
+has `required-features = ["gpu", "fixtures"]`). `SyntheticMoeSpec` + `write_synthetic_moe(path,
+&spec)` build a deterministic `qwen3moe` GGUF through `loki_gguf::builder` and
+`quant_convert::encode_f32`: byte-tokenized ASCII vocab (256 tokens, one token per ASCII byte),
+dense F16 attention/router/embedding tensors, F32 1-D norms, and mixed raw experts (Q4_K gate/up +
+Q6_K down). Expert tensors are generated/quantized **one expert at a time** and appended to the
+per-tensor buffer, capping f32 working memory; output is written atomically.
+
+| Preset | Layers x experts (top-k) | e / ffe | Raw slot bytes | Keys | Raw expert pool |
+|---|---|---:|---:|---:|---:|
+| `tiny` | 4 x 16 (top-2) | 256 / 512 | 254976 | 64 | 16,318,464 B (15.6 MiB) |
+| `mid` | 8 x 32 (top-4) | 1024 / 512 | 1,019,904 | 256 | 261,095,424 B (249.0 MiB) |
+| `large` (optional) | 16 x 64 (top-8) | 1024 / 512 | 1,019,904 | 1024 | ~996 MiB (not benchmarked here) |
+
+`moe_cache_bench` flags: `--preset tiny|mid|large`, `--mode decode|prefill|multi-slot`, `--slots
+N[,N]`, `--format raw|f16`, `--cache-frac PCT[,PCT]` (percent of key space, mapped to an integer
+MiB cache budget and reported with requested/effective slots), `--runs N`, `--prompt-len N`,
+`--decode-tokens N`, `--context N`, `--fixture-dir DIR` (default `%TEMP%\loki-moe-bench`),
+`--json`, and `--fast-path auto|off` (accepted; 2B-1 always runs the legacy host-routed path).
+Fixtures are reused from the cache directory; generation prints a `[synthetic]` line to stderr.
+Each config runs one warmup request before measured runs; `--json` emits synthetic-labeled config
+metadata, per-run cache/perf deltas, and summary medians including host-stage ms and ring
+counters. Example:
+
+```text
+LOKI_MOE_PROFILE=1 cargo run --release -p loki-engine --features fixtures --example moe_cache_bench -- \
+  --preset mid --mode decode --format raw --cache-frac 100,50,25 --runs 5 --prompt-len 16 --decode-tokens 16 --json
+```
+
+### Raw WGSL kernel rewrite
+
+All six `moe_raw_*.wgsl` shaders (entry names `gate_up`/`down`, `MoeRawParams` unchanged at
+64 B) were rewritten from one-row-per-workgroup/256-thread tree reduction to **8 rows x 32 lanes x
+8 consecutive values per lane per 256-value chunk** (see the raw-kernel section above for the
+mapping and per-type header/helper details). One barrier after the per-lane sums is followed by 5
+barrier-separated lane-tree steps reducing all 8 rows in parallel; every thread reaches every
+barrier and invalid rows/pairs/tail lanes are load/store-guarded. Raw dispatch now uses
+`row_grid(rows.div_ceil(8))` (`ffe` for gate_up, `e` for down) with `z = pair_len`; packed kernels
+and dispatch are untouched. Summation order changed (chunk -> k -> lane-tree), so CPU<->GPU parity
+was re-measured while cache invariance stays bit-exact across slot/shard/wave/pair layouts.
+
+Fresh RTX 4080 parity after the rewrite (same fixtures/bounds as the Phase 2A table above;
+measured max diffs): K-block solo prefill 0.005778-0.006595 / decode max 0.009362-0.010081;
+32-block solo prefill 0.001343-0.001513 / decode max 0.001941-0.002216; all seven fixtures 6/6
+greedy matches. Q6_K negative-scale multi-block prefill 0.002788 / decode 0.004466; handcrafted
+edge-block prefill 0.000882-0.002981 / decode max 0.001211-0.005175 (bounds 8e-3/1.5e-2, argmax
+7/7, floor >=6/7); mixed Q4_K/Q6_K hybrid suffix prefill 0.005275 / greedy decode max 0.013807,
+greedy 6/6 (bounds 1e-2/2e-2). Batch/verify (f16+int8 KV), chunked mixed batch prefill (bound
+2e-2), forced multi-wave/multi-shard, Q6_K negative scales, handcrafted edge blocks, hybrid
+snapshot, multi-slot interleaved decode, and poison/copy-failure tests all pass unchanged; no
+calibrated bound needed loosening. Raw kernel compute improvements are visible mainly when FFN
+work is a larger share (mid prefill below); fully resident decode is dominated by router readback
+sync and dense attention.
+
+### Mapped upload ring (`crates/loki-engine/src/moe_upload.rs`)
+
+`MoeUploadRing` keeps `min(cache_total_slots, 8)` persistent buffers (`MAP_WRITE | COPY_SRC`,
+created mapped) of one expert slot each with states `Mapped -> Idle -> InFlight(SubmissionIndex)`.
+In `run_moe_ffn`, when a wave's misses fit in the ring (each wave has at most `wave_cap` groups and
+the ring depth is `min(total_slots, 8)`):
+
+1. For each miss, acquire the next ring slot (mapping/remapping it; if it was `InFlight`, wait with
+   `Maintain::wait_for(submission)` and count `upload_ring_stalls`), pack/copy the expert directly
+   into the mapped slice (`pack_expert`/`copy_expert_raw` validation and poison behavior
+   unchanged; injected copy-failure hook fires on raw misses after cache acquire before ring
+   acquire), and unmap (`finish`).
+2. Encode `copy_buffer_to_buffer(ring[slot] -> shard, local*slot_bytes, slot_bytes)` at the top of
+   the wave command encoder before any compute dispatch passes.
+3. Submit the wave, then `mark_submitted(slot, submission)`, call `note_upload(slot_bytes)` per
+   miss and increment `upload_ring_misses`.
+
+Errors abort/unmap any mapped slots, poison the cache as before, and leave zero in-flight ring
+slots/zero uploads on the injected failure. Fallback to the existing `pack_scratch` +
+`queue.write_buffer` path (same shard bytes, per-miss `upload_ring_fallbacks`) happens when
+`LOKI_MOE_UPLOAD_RING=0/false/off`, when ring creation fails (invalid/oversized slot), or when a
+wave has more misses than ring slots (e.g. large prefill waves: a 16-expert layer wave with ring
+depth 8 uses fallback). Invariants verified on success: `uploads == misses`,
+`uploaded_bytes == misses * slot_bytes`, `upload_ring_misses + upload_ring_fallbacks == misses`
+(on pure ring/fallback runs each one equals misses), and ring vs fallback logits are bit-exact
+(`moe_raw_upload_ring_multimiss_wrap_and_fallback_parity`, tiny 2-slot cache forcing multi-miss
+waves and ring wraps, `upload_ring_stalls > 0`). `moe_upload_ring_lifecycle_wrap_abort_and_copy`
+covers initial-map/Idle/InFlight transitions, wrap waits/stalls, abort/unmap recovery, copy
+contents, and invalid constructor arguments; fallback parity uses a RAII test override
+(`TestUploadRingDisabled`) to disable the ring at context creation.
+
+### Synthetic before/after measurements (RTX 4080 Vulkan)
+
+Saved bench binaries with identical instrumentation: **S0** = old raw kernels + fallback
+(`LOKI_MOE_UPLOAD_RING=0`), **S1** = new raw kernels + fallback (`LOKI_MOE_UPLOAD_RING=0`), **S2**
+= new raw kernels + mapped ring (default). `LOKI_MOE_PROFILE=1` on all runs; fixture `seed` and
+prompt bytes deterministic; one warmup request per config; medians over `--runs` measured runs.
+Decode rows use `--prompt-len 16 --decode-tokens 32` (runs=9 tiny, 5 mid) for fully resident and
+`--decode-tokens 16` (runs=9 tiny, 5 mid) for partial cache; f16 rows use `--format f16`.
+
+Fully resident decode (raw and f16; f16 path/code unchanged across S0-S2, so its spread shows the
+synthetic run-to-run noise floor):
+
+| Fixture | Format | S0 ms/tok | S1 ms/tok | S2 ms/tok | S2 tok/s |
+|---|---|---:|---:|---:|---:|
+| tiny | raw | 0.8316 | 0.8678 | 0.8133 | 1229.6 |
+| tiny | f16 | 0.8109 | 0.8479 | 0.8159 | 1225.6 |
+| mid | raw | 2.1761 | 2.0952 | 2.0996 | 476.3 |
+| mid | f16 | 2.1074 | 2.0915 | 2.1108 | 473.7 |
+
+Prefill, 64-token prompt, raw, 100% cache (`--mode prefill --prompt-len 64 --decode-tokens 1`;
+runs=9 tiny, 5 mid):
+
+| Fixture | S0 prompt ms (tok/s) | S1 prompt ms (tok/s) | S2 prompt ms (tok/s) |
+|---|---|---|---|
+| tiny | 7.925 (8076) | 7.316 (8748) | 6.419 (9970) |
+| mid | 32.499 (1969) | 25.681 (2492) | 23.341 (2742) |
+
+The raw kernel rewrite's cleanest signal is prefill where FFN compute is a larger share: S1 vs S0
+is ~1.08x on tiny and ~1.27x on mid (S2 has no misses at 100% hits, so its extra delta is run
+noise). Fully resident decode is within ~?5% run noise / small (~4% mid raw) kernel gain because
+host routing readback sync and dense attention dominate; f16 vs raw at 100% hits differs by only
+a few percent at these fixture sizes.
+
+Partial-cache decode, raw (`--cache-frac 50,25 --prompt-len 16 --decode-tokens 16`; runs=9 tiny,
+5 mid; misses/token and uploaded KiB/token are identical across S0/S1/S2 by construction):
+
+| Fixture | Cache | Eff. slots | Misses/tok | KiB/tok | S0 ms/tok | S1 ms/tok | S2 ms/tok | S1 upload ms | S2 upload ms | S2 ring m/f/stalls per run |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| tiny | 50% | 32/64 | 1.562 | 389.1 | 0.8355 | 0.8044 | 0.8008 | 0.569 | 0.267 | 31 / 19 / 31 |
+| tiny | 25% | 16/64 | 2.844 | 708.1 | 0.9246 | 0.8591 | 0.8394 | 1.033 | 0.488 | 59 / 32 / 59 |
+| mid | 50% | 128/256 | 9.531 | 9493.1 | 3.6564 | 3.4785 | 3.2151 | 12.344 | 7.503 | 177 / 128 / 177 |
+| mid | 25% | 64/256 | 15.250 | 15189.0 | 4.5154 | 4.7619 | 4.0765 | 19.562 | 7.710 | 317 / 171 / 317 |
+
+`upload ms` is the median per-run `host_upload_submit_ns` (ring copy encoding vs fallback
+`write_buffer` calls). Ring misses + fallbacks per run exactly equals misses (e.g. mid 50%:
+177+128=305 = 9.531 misses/tok x 32 processed tokens; mid 25%: 317+171=488 = 15.250 x 32); the
+fallback share is from prefill waves with more than 8 groups (large prefill) while single-token
+decode waves always fit. S2 vs S1 partial-cache decode improves 7.6% (mid 50%), 14.4% (mid 25%),
+and 2.0-2.3% on tiny 25%; `host_upload_submit_ns` drops ~2.1-2.5x. `host_pack_copy_ns` rises (e.g.
+mid 25% 22.918 -> 26.641 ms/run) because ring acquisition waits for in-flight copies
+(`upload_ring_stalls`, 177 and 317 per run) are included in that stage timer; ring stalls equal
+ring misses in these evenly-wrapping runs.
+
+Multi-slot aggregate decode, fully resident raw tok/s (`--mode multi-slot --prompt-len 16
+--decode-tokens 16`; tiny runs=5, mid runs=3; ring inactive at 100% hits):
+
+| Fixture | Slots | S0 tok/s | S1 tok/s | S2 tok/s |
+|---|---:|---:|---:|---:|
+| tiny | 1 | 997.3 | 990.8 | 1067.0 |
+| tiny | 2 | 1338.1 | 1324.6 | 1254.1 |
+| tiny | 4 | 1351.1 | 1427.4 | 1351.2 |
+| tiny | 6 | 1344.5 | 1437.4 | 1437.2 |
+| mid | 1 | 341.2 | 388.4 | 402.3 |
+| mid | 2 | 452.9 | 514.6 | 497.2 |
+| mid | 4 | 464.5 | 522.4 | 532.2 |
+
+Mid multi-slot gains ~11-14% from the kernel rewrite (S1 vs S0); tiny is within run noise; S2 vs
+S1 at 100% hits is noise (ring unused). Aggregate throughput plateaus (~1.35k tok/s tiny, ~0.52k
+tok/s mid) because multi-slot MoE still uses legacy per-slot runners serialized on the shared
+cache mutex with host routing sync per layer; MD batching for MoE is deferred.
+
+Stage split from `moe_perf_stats` (S2 medians per run, ms; wall covers the full measured request):
+
+| Config | Wall ms | router_sync | plan | pack_copy | upload_submit | ffn_encode_submit | ring m/f/stalls |
+|---|---:|---:|---:|---:|---:|---:|---|
+| tiny raw decode 100% | 28.41 | 9.951 | 0.177 | 0 | 0 | 6.454 | 0 / 0 / 0 |
+| mid raw decode 100% | 76.06 | 31.497 | 0.524 | 0 | 0 | 20.154 | 0 / 0 / 0 |
+| mid raw decode 50% | 78.79 | 27.863 | 0.326 | 16.674 | 7.503 | 12.690 | 177 / 128 / 177 |
+| mid raw decode 25% | 95.72 | 34.010 | 0.329 | 26.641 | 7.710 | 13.129 | 317 / 171 / 317 |
+
+Fully resident decode is dominated by router/attn sync + FFN compute wait in `router_sync` and
+host encoder submit time; at 50%/25% cache, per-run misses upload ~10/15 MiB/token-equivalent
+(9.5/15.3 MiB x 32 tokens) and ring stalls + pack/copy become the largest host stage. These are
+synthetic small/mid fixtures; no real 35B-class throughput is claimed.
+
+Dense/paged regression checks on the Phase 2B-1 release `loki.exe`: Qwen2.5-0.5B GPU f16
+32-token raw output byte-identical to the `53f4833` baseline (` Paris. It is the largest city in
+Europe and the second largest in the world. It is also the capital of the department of Paris. It
+is located in`); paged smoke (`--ctx-size 512 --kv-page-dir ... --kv-pool-mib 16`) identical to
+dense; dense 64-token GPU bench ctx 512 (5 runs, two trials) baseline medians 238.72 / 233.70
+tok/s vs Phase 2B-1 234.65 / 233.25 tok/s (overlapping warm runs, within noise; dense/paged code
+paths untouched).
 
 ### Test device sharing & production device lifecycle
 
@@ -706,7 +942,7 @@ covered only by the serve tests' sequential engine loads (which are well under t
   checks the clear gate/up mismatch error); handcrafted edge-block scales reduced and block phases
   seeded per layer/expert/tensor (measured prefill 0.000882-0.002981, decode max
   0.001209-0.005166; bounds 8e-3/1.5e-2; argmax 7/7, floor >=6/7).
-- No optional `examples/moe_cache_bench.rs` was added; no synthetic/real MoE throughput numbers
-  are claimed.
+- Phase 2B-1 adds `examples/moe_cache_bench.rs` (synthetic fixtures only), `src/synth_moe.rs`,
+  `src/moe_perf.rs`, and `src/moe_upload.rs`; no real MoE throughput numbers are claimed.
 - Engine unit tests share one test wgpu device (see above); production still creates one device
   per `GpuShared`.

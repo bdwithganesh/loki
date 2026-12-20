@@ -102,7 +102,8 @@ fn create_gpu_device() -> Result<(GpuAdapterInfo, Arc<wgpu::Device>, Arc<wgpu::Q
 /// its buffers, pipelines and bind groups independently). Production
 /// `GpuShared::new` uses `create_gpu_device()` (one device per engine).
 #[cfg(test)]
-fn test_shared_device() -> Result<(GpuAdapterInfo, Arc<wgpu::Device>, Arc<wgpu::Queue>), String> {
+pub(crate) fn test_shared_device(
+) -> Result<(GpuAdapterInfo, Arc<wgpu::Device>, Arc<wgpu::Queue>), String> {
     use std::sync::OnceLock;
     static SHARED: OnceLock<Result<(GpuAdapterInfo, Arc<wgpu::Device>, Arc<wgpu::Queue>), String>> =
         OnceLock::new();

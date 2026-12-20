@@ -1,0 +1,237 @@
+//! GPU MoE performance counters and optional host-stage timing.
+//!
+//! Event counts are always collected with relaxed atomics. Host-side `Instant`
+//! timing is opt-in via `LOKI_MOE_PROFILE` (read once per process) so normal
+//! runs do not pay for timers; when enabled, stage timers accumulate
+//! nanoseconds around router readback, route planning, expert pack/copy,
+//! upload submission and FFN encoder submit.
+//!
+//! `fast_*` fields are reserved for the Phase 2B-2 device-routed fast path and
+//! stay zero on the host-routed path.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+
+use serde::{Deserialize, Serialize};
+
+/// Snapshot of GPU MoE throughput counters (serializable for `/props.moe_perf`
+/// and benchmark JSON). All `host_*_ns` fields stay 0 unless the process was
+/// started with `LOKI_MOE_PROFILE` enabled.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MoePerfStats {
+    /// Router readback syncs (one per MoE layer execution).
+    pub router_syncs: u64,
+    /// FFN layer executions (`run_moe_ffn` calls with routed work).
+    pub ffn_submits: u64,
+    /// Wave queue submissions inside `run_moe_ffn` (>= `ffn_submits`).
+    pub wave_submits: u64,
+    /// Host nanoseconds blocked in router map/poll/readback.
+    pub host_router_sync_ns: u64,
+    /// Host nanoseconds in `plan_layer_routes`.
+    pub host_plan_ns: u64,
+    /// Host nanoseconds packing/copying misses into scratch or upload ring.
+    pub host_pack_copy_ns: u64,
+    /// Host nanoseconds encoding/submitting uploads (ring copies or fallback
+    /// `queue.write_buffer` calls).
+    pub host_upload_submit_ns: u64,
+    /// Host nanoseconds building params, encoding compute passes and submitting
+    /// the FFN wave encoder.
+    pub host_ffn_encode_submit_ns: u64,
+    /// Expert miss uploads staged through the mapped upload ring.
+    pub upload_ring_misses: u64,
+    /// Expert miss uploads using the `pack_scratch` + `queue.write_buffer`
+    /// fallback (ring disabled/unavailable, or wave larger than ring).
+    pub upload_ring_fallbacks: u64,
+    /// Number of ring acquisitions that waited for an in-flight copy slot.
+    pub upload_ring_stalls: u64,
+    /// Reserved for the 2B-2 device-routed fast path.
+    pub fast_layers: u64,
+    /// Reserved for the 2B-2 device-routed fast path.
+    pub fast_calls: u64,
+    /// Reserved for the 2B-2 device-routed fast path.
+    pub fast_submits: u64,
+}
+
+/// Whether an environment value enables profiling (`None`, empty, `0`,
+/// `false`/`off` are disabled).
+fn profile_env_value(value: Option<&str>) -> bool {
+    match value {
+        None => false,
+        Some(raw) => {
+            let v = raw.trim();
+            !(v.is_empty()
+                || v == "0"
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off"))
+        }
+    }
+}
+
+/// `LOKI_MOE_PROFILE` gating (read once per process).
+pub fn moe_profile_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| profile_env_value(std::env::var("LOKI_MOE_PROFILE").ok().as_deref()))
+}
+
+/// Lock-free accumulator stored on each `GpuMoe` context.
+#[derive(Debug, Default)]
+pub(crate) struct MoePerfAccum {
+    router_syncs: AtomicU64,
+    ffn_submits: AtomicU64,
+    wave_submits: AtomicU64,
+    host_router_sync_ns: AtomicU64,
+    host_plan_ns: AtomicU64,
+    host_pack_copy_ns: AtomicU64,
+    host_upload_submit_ns: AtomicU64,
+    host_ffn_encode_submit_ns: AtomicU64,
+    upload_ring_misses: AtomicU64,
+    upload_ring_fallbacks: AtomicU64,
+    upload_ring_stalls: AtomicU64,
+    fast_layers: AtomicU64,
+    fast_calls: AtomicU64,
+    fast_submits: AtomicU64,
+}
+
+impl MoePerfAccum {
+    #[inline]
+    fn add(slot: &AtomicU64, n: u64) {
+        if n != 0 {
+            slot.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn add_ns(slot: &AtomicU64, ns: Option<u64>) {
+        if let Some(ns) = ns {
+            Self::add(slot, ns);
+        }
+    }
+
+    pub(crate) fn add_router_sync(&self, ns: Option<u64>) {
+        Self::add(&self.router_syncs, 1);
+        Self::add_ns(&self.host_router_sync_ns, ns);
+    }
+
+    pub(crate) fn add_plan(&self, ns: Option<u64>) {
+        Self::add_ns(&self.host_plan_ns, ns);
+    }
+
+    pub(crate) fn add_pack_copy(&self, ns: Option<u64>) {
+        Self::add_ns(&self.host_pack_copy_ns, ns);
+    }
+
+    pub(crate) fn add_upload_submit(&self, ns: Option<u64>) {
+        Self::add_ns(&self.host_upload_submit_ns, ns);
+    }
+
+    pub(crate) fn add_ffn_encode_submit(&self, ns: Option<u64>) {
+        Self::add_ns(&self.host_ffn_encode_submit_ns, ns);
+    }
+
+    pub(crate) fn note_ffn_submit(&self) {
+        Self::add(&self.ffn_submits, 1);
+    }
+
+    pub(crate) fn note_wave_submit(&self) {
+        Self::add(&self.wave_submits, 1);
+    }
+
+    #[allow(dead_code)] // wired in with the Phase 2B-1 upload ring
+    pub(crate) fn add_ring_misses(&self, n: u64) {
+        Self::add(&self.upload_ring_misses, n);
+    }
+
+    pub(crate) fn add_ring_fallbacks(&self, n: u64) {
+        Self::add(&self.upload_ring_fallbacks, n);
+    }
+
+    pub(crate) fn add_ring_stalls(&self, n: u64) {
+        Self::add(&self.upload_ring_stalls, n);
+    }
+
+    pub(crate) fn snapshot(&self) -> MoePerfStats {
+        let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        MoePerfStats {
+            router_syncs: load(&self.router_syncs),
+            ffn_submits: load(&self.ffn_submits),
+            wave_submits: load(&self.wave_submits),
+            host_router_sync_ns: load(&self.host_router_sync_ns),
+            host_plan_ns: load(&self.host_plan_ns),
+            host_pack_copy_ns: load(&self.host_pack_copy_ns),
+            host_upload_submit_ns: load(&self.host_upload_submit_ns),
+            host_ffn_encode_submit_ns: load(&self.host_ffn_encode_submit_ns),
+            upload_ring_misses: load(&self.upload_ring_misses),
+            upload_ring_fallbacks: load(&self.upload_ring_fallbacks),
+            upload_ring_stalls: load(&self.upload_ring_stalls),
+            fast_layers: load(&self.fast_layers),
+            fast_calls: load(&self.fast_calls),
+            fast_submits: load(&self.fast_submits),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn perf_env_values_gate_profiling() {
+        assert!(!profile_env_value(None));
+        assert!(!profile_env_value(Some("")));
+        assert!(!profile_env_value(Some("0")));
+        assert!(!profile_env_value(Some("false")));
+        assert!(!profile_env_value(Some("OFF")));
+        assert!(profile_env_value(Some("1")));
+        assert!(profile_env_value(Some("true")));
+        assert!(profile_env_value(Some("on")));
+    }
+
+    #[test]
+    fn perf_accum_counts_ns_and_serde_roundtrip() {
+        let acc = MoePerfAccum::default();
+        let zero = acc.snapshot();
+        assert_eq!(zero, MoePerfStats::default());
+        acc.add_router_sync(Some(100));
+        acc.add_router_sync(None);
+        acc.add_plan(Some(20));
+        acc.add_pack_copy(None);
+        acc.add_pack_copy(Some(30));
+        acc.add_upload_submit(Some(40));
+        acc.add_ffn_encode_submit(Some(50));
+        acc.note_ffn_submit();
+        acc.note_wave_submit();
+        acc.note_wave_submit();
+        acc.add_ring_misses(3);
+        acc.add_ring_fallbacks(2);
+        acc.add_ring_stalls(1);
+        let st = acc.snapshot();
+        assert_eq!(st.router_syncs, 2);
+        assert_eq!(st.ffn_submits, 1);
+        assert_eq!(st.wave_submits, 2);
+        assert_eq!(st.host_router_sync_ns, 100);
+        assert_eq!(st.host_plan_ns, 20);
+        assert_eq!(st.host_pack_copy_ns, 30);
+        assert_eq!(st.host_upload_submit_ns, 40);
+        assert_eq!(st.host_ffn_encode_submit_ns, 50);
+        assert_eq!(st.upload_ring_misses, 3);
+        assert_eq!(st.upload_ring_fallbacks, 2);
+        assert_eq!(st.upload_ring_stalls, 1);
+        assert_eq!(st.fast_layers, 0);
+        assert_eq!(st.fast_calls, 0);
+        assert_eq!(st.fast_submits, 0);
+
+        let json = serde_json::to_value(&st).unwrap();
+        assert_eq!(json["router_syncs"], 2);
+        assert_eq!(json["host_pack_copy_ns"], 30);
+        assert_eq!(json["upload_ring_misses"], 3);
+        assert_eq!(json["upload_ring_fallbacks"], 2);
+        assert_eq!(json["upload_ring_stalls"], 1);
+        let back: MoePerfStats = serde_json::from_value(json).unwrap();
+        assert_eq!(back, st);
+        // Legacy/partial JSON defaults missing fields.
+        let partial: MoePerfStats = serde_json::from_str(r#"{"router_syncs":7}"#).unwrap();
+        assert_eq!(partial.router_syncs, 7);
+        assert_eq!(partial.wave_submits, 0);
+    }
+}

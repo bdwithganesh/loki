@@ -28,10 +28,11 @@ var<workgroup> red_g: array<f32, 256>;
 var<workgroup> red_u: array<f32, 256>;
 var<workgroup> red: array<f32, 256>;
 
-// Raw GGML Q5_0 block (22 bytes; rows are word-padded): d f16 at bytes 0..2,
+// Raw GGML Q5_0 block (22 bytes; rows word-padded): d f16 at bytes 0..2,
 // qh u32 at 2..6, 16 qs bytes at 6..22. Low/high nibbles give positions j and
 // j+16, with the corresponding qh bit supplying the 5th bit; values are
-// (q - 16) * d.
+// (q - 16) * d. 8 rows/workgroup; 32 lanes/row; 8 consecutive values/lane
+// per 32-value block.
 fn byte_at(base: u32, off: u32) -> u32 {
     return (pool[base + (off >> 2u)] >> ((off & 3u) * 8u)) & 0xffu;
 }
@@ -60,23 +61,65 @@ fn f16_at(base: u32, off: u32) -> f32 {
     return unpack2x16float(u16_at(base, off)).x;
 }
 
-fn dequant_at(row_base: u32, i: u32) -> f32 {
-    let bo = (i >> 5u) * 22u;
-    let l = i & 31u;
-    let d = f16_at(row_base, bo);
-    let qh = u32_at(row_base, bo + 2u);
-    let j = l & 15u;
-    let qb = byte_at(row_base, bo + 6u + j);
-    var nib: u32 = 0u;
-    var hb: u32 = 0u;
-    if (l < 16u) {
-        nib = qb & 0xfu;
-        hb = (qh >> j) & 1u;
-    } else {
-        nib = qb >> 4u;
-        hb = (qh >> (j + 16u)) & 1u;
+fn dot8_pair(gate_row: u32, up_row: u32, x_base: u32, gidx: u32) -> vec2<f32> {
+    let bi = gidx >> 5u;
+    let l = gidx & 31u;
+    let bo = bi * 22u;
+    let d_g = f16_at(gate_row, bo);
+    let d_u = f16_at(up_row, bo);
+    let qh_g = u32_at(gate_row, bo + 2u);
+    let qh_u = u32_at(up_row, bo + 2u);
+    let jbase = l & 8u;
+    let off = bo + 6u + jbase;
+    let g0 = u32_at(gate_row, off);
+    let g1 = u32_at(gate_row, off + 4u);
+    let u0 = u32_at(up_row, off);
+    let u1 = u32_at(up_row, off + 4u);
+    let shift = select(0u, 4u, l >= 16u);
+    var sg: f32 = 0.0;
+    var su: f32 = 0.0;
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        let gw_sel = select(g1, g0, k < 4u);
+        let uw_sel = select(u1, u0, k < 4u);
+        let gbyte = (gw_sel >> ((k & 3u) * 8u)) & 0xffu;
+        let ubyte = (uw_sel >> ((k & 3u) * 8u)) & 0xffu;
+        let gnib = (gbyte >> shift) & 0xfu;
+        let unib = (ubyte >> shift) & 0xfu;
+        let ghi = (qh_g >> (l + k)) & 1u;
+        let uhi = (qh_u >> (l + k)) & 1u;
+        let gqv = f32(gnib | (ghi << 4u)) - 16.0;
+        let uqv = f32(unib | (uhi << 4u)) - 16.0;
+        let gw = gqv * d_g;
+        let uw = uqv * d_u;
+        let x = act[x_base + k];
+        sg = sg + gw * x;
+        su = su + uw * x;
     }
-    return (f32(nib | (hb << 4u)) - 16.0) * d;
+    return vec2<f32>(sg, su);
+}
+
+fn dot8(down_row: u32, x_base: u32, gidx: u32) -> f32 {
+    let bi = gidx >> 5u;
+    let l = gidx & 31u;
+    let bo = bi * 22u;
+    let d = f16_at(down_row, bo);
+    let qh = u32_at(down_row, bo + 2u);
+    let jbase = l & 8u;
+    let off = bo + 6u + jbase;
+    let w0 = u32_at(down_row, off);
+    let w1 = u32_at(down_row, off + 4u);
+    let shift = select(0u, 4u, l >= 16u);
+    var sum: f32 = 0.0;
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        let w_sel = select(w1, w0, k < 4u);
+        let qbyte = (w_sel >> ((k & 3u) * 8u)) & 0xffu;
+        let nib = (qbyte >> shift) & 0xfu;
+        let hb = (qh >> (l + k)) & 1u;
+        let qv = f32(nib | (hb << 4u)) - 16.0;
+        let w = qv * d;
+        sum = sum + w * moe_act[x_base + k];
+    }
+    return sum;
 }
 
 @compute @workgroup_size(256)
@@ -85,47 +128,48 @@ fn gate_up(
     @builtin(local_invocation_id) lid3: vec3<u32>,
 ) {
     let lid = lid3.x;
-    let row = wgid.x + wgid.y * 65535u;
-    if (row >= p.rows || wgid.z >= p.pair_len) {
-        return;
-    }
-    let pair = p.pair_start + wgid.z;
-    let tok = route[p.token_ids_off + pair];
-    let gate_row = p.gate_off + row * p.row_words;
-    let up_row = p.up_off + row * p.row_words;
-    let in_base = p.in_off + tok * p.cols;
+    let lane = lid & 31u;
+    let r = lid >> 5u;
+    let row = (wgid.x + wgid.y * 65535u) * 8u + r;
+    let valid = row < p.rows && wgid.z < p.pair_len;
     var sum_g: f32 = 0.0;
     var sum_u: f32 = 0.0;
-    var i: u32 = lid;
-    loop {
-        if (i >= p.cols) {
-            break;
+    if (valid) {
+        let pair = p.pair_start + wgid.z;
+        let tok = route[p.token_ids_off + pair];
+        let gate_row = p.gate_off + row * p.row_words;
+        let up_row = p.up_off + row * p.row_words;
+        let in_base = p.in_off + tok * p.cols;
+        let chunks = (p.cols + 255u) >> 8u;
+        for (var c: u32 = 0u; c < chunks; c = c + 1u) {
+            let gidx = c * 256u + lane * 8u;
+            if (gidx < p.cols) {
+                let s = dot8_pair(gate_row, up_row, in_base + gidx, gidx);
+                sum_g = sum_g + s.x;
+                sum_u = sum_u + s.y;
+            }
         }
-        let x = act[in_base + i];
-        let g = dequant_at(gate_row, i);
-        let u = dequant_at(up_row, i);
-        sum_g = sum_g + g * x;
-        sum_u = sum_u + u * x;
-        i = i + 256u;
     }
     red_g[lid] = sum_g;
     red_u[lid] = sum_u;
     workgroupBarrier();
-    var stride: u32 = 128u;
+    var stride: u32 = 16u;
     loop {
         if (stride == 0u) {
             break;
         }
-        if (lid < stride) {
-            red_g[lid] = red_g[lid] + red_g[lid + stride];
-            red_u[lid] = red_u[lid] + red_u[lid + stride];
+        if (lane < stride) {
+            let idx = r * 32u + lane;
+            red_g[idx] = red_g[idx] + red_g[idx + stride];
+            red_u[idx] = red_u[idx] + red_u[idx + stride];
         }
         workgroupBarrier();
         stride = stride >> 1u;
     }
-    if (lid == 0u) {
-        let gv = red_g[0];
-        let uv = red_u[0];
+    if (lane == 0u && valid) {
+        let gv = red_g[r * 32u];
+        let uv = red_u[r * 32u];
+        let pair = p.pair_start + wgid.z;
         moe_act[p.out_off + pair * p.rows + row] = (gv / (1.0 + exp(-gv))) * uv;
     }
 }
@@ -136,37 +180,39 @@ fn down(
     @builtin(local_invocation_id) lid3: vec3<u32>,
 ) {
     let lid = lid3.x;
-    let row = wgid.x + wgid.y * 65535u;
-    if (row >= p.rows || wgid.z >= p.pair_len) {
-        return;
-    }
-    let pair = p.pair_start + wgid.z;
-    let down_row = p.gate_off + row * p.row_words;
-    let in_base = pair * p.cols;
+    let lane = lid & 31u;
+    let r = lid >> 5u;
+    let row = (wgid.x + wgid.y * 65535u) * 8u + r;
+    let valid = row < p.rows && wgid.z < p.pair_len;
     var sum: f32 = 0.0;
-    var i: u32 = lid;
-    loop {
-        if (i >= p.cols) {
-            break;
+    if (valid) {
+        let pair = p.pair_start + wgid.z;
+        let down_row = p.gate_off + row * p.row_words;
+        let in_base = pair * p.cols;
+        let chunks = (p.cols + 255u) >> 8u;
+        for (var c: u32 = 0u; c < chunks; c = c + 1u) {
+            let gidx = c * 256u + lane * 8u;
+            if (gidx < p.cols) {
+                sum = sum + dot8(down_row, in_base + gidx, gidx);
+            }
         }
-        let w = dequant_at(down_row, i);
-        sum = sum + w * moe_act[in_base + i];
-        i = i + 256u;
     }
     red[lid] = sum;
     workgroupBarrier();
-    var stride: u32 = 128u;
+    var stride: u32 = 16u;
     loop {
         if (stride == 0u) {
             break;
         }
-        if (lid < stride) {
-            red[lid] = red[lid] + red[lid + stride];
+        if (lane < stride) {
+            let idx = r * 32u + lane;
+            red[idx] = red[idx] + red[idx + stride];
         }
         workgroupBarrier();
         stride = stride >> 1u;
     }
-    if (lid == 0u) {
-        moe_tmp[pair * p.rows + row] = red[0];
+    if (lane == 0u && valid) {
+        let pair = p.pair_start + wgid.z;
+        moe_tmp[pair * p.rows + row] = red[r * 32u];
     }
 }

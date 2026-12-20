@@ -152,6 +152,11 @@ pub async fn props(State(state): State<AppState>) -> Response {
                 body["moe_cache"] = value;
             }
         }
+        if let Some(stats) = engine.moe_perf_stats() {
+            if let Ok(value) = serde_json::to_value(stats) {
+                body["moe_perf"] = value;
+            }
+        }
     }
     Json(body).into_response()
 }

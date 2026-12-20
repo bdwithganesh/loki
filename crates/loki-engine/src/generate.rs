@@ -2311,6 +2311,23 @@ impl Engine {
         }
     }
 
+    /// Snapshot of GPU MoE throughput/performance counters, if this engine
+    /// runs GPU MoE. Event counts are always collected; host stage nanosecond
+    /// timers are populated only when `LOKI_MOE_PROFILE` is enabled.
+    pub fn moe_perf_stats(&self) -> Option<crate::MoePerfStats> {
+        #[cfg(feature = "gpu")]
+        {
+            self.inner
+                .moe_shared
+                .as_ref()
+                .and_then(|s| s.moe_perf_stats())
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            None
+        }
+    }
+
     /// Warnings recorded while loading or persisting automatic prompt-cache
     /// files (for example corrupt/mismatched snapshots ignored at startup).
     pub fn persistence_warnings(&self) -> Vec<String> {

@@ -28,9 +28,11 @@ var<workgroup> red_g: array<f32, 256>;
 var<workgroup> red_u: array<f32, 256>;
 var<workgroup> red: array<f32, 256>;
 
-// Raw GGML Q6_K block (210 bytes; rows are word-padded). Layout: ql[128],
-// qh[64], sc[16] signed i8, d f16 at byte 208. Block offsets can be 2 mod 4
-// inside a row, so all reads go through byte/u16 helpers on the row base word.
+// Raw GGML Q6_K block (210 bytes; rows word-padded): ql[128], qh[64],
+// sc[16] signed i8, d f16 at byte 208. Block offsets can be 2 mod 4 inside a
+// row, so all reads go through byte/u16/u32 helpers on the row base word.
+// 8 rows/workgroup; 32 lanes/row; each lane handles 8 consecutive values of
+// one 32-value sub-block (j = lane >> 2, lpos = (lane & 3) * 8).
 fn byte_at(base: u32, off: u32) -> u32 {
     return (pool[base + (off >> 2u)] >> ((off & 3u) * 8u)) & 0xffu;
 }
@@ -49,16 +51,35 @@ fn u16_at(base: u32, off: u32) -> u32 {
     return (lo | hi) & 0xffffu;
 }
 
+fn u32_at(base: u32, off: u32) -> u32 {
+    let w = base + (off >> 2u);
+    let sh = (off & 3u) * 8u;
+    if (sh == 0u) {
+        return pool[w];
+    }
+    return (pool[w] >> sh) | (pool[w + 1u] << (32u - sh));
+}
+
 fn f16_at(base: u32, off: u32) -> f32 {
     return unpack2x16float(u16_at(base, off)).x;
 }
 
-fn dequant_at(row_base: u32, block_byte: u32, lid: u32) -> f32 {
-    let half = lid >> 7u;
-    let within = lid & 127u;
-    let quarter = within >> 5u;
-    let l = within & 31u;
-    let is = l >> 4u;
+fn signed_i8(b: u32) -> i32 {
+    let v = i32(b);
+    if (b >= 128u) {
+        return v - 256;
+    }
+    return v;
+}
+
+fn dot8_pair(gate_row: u32, up_row: u32, x_base: u32, gidx: u32, lane: u32) -> vec2<f32> {
+    let b = gidx >> 8u;
+    let j = lane >> 2u;
+    let lpos = (lane & 3u) * 8u;
+    let bo = b * 210u;
+    let half = j >> 2u;
+    let quarter = j & 3u;
+    let is = lpos >> 4u;
     var ql_add: u32 = 0u;
     if ((quarter & 1u) == 1u) {
         ql_add = 32u;
@@ -67,20 +88,86 @@ fn dequant_at(row_base: u32, block_byte: u32, lid: u32) -> f32 {
     if (quarter >= 2u) {
         ql_shift = 4u;
     }
-    let ql_off = half * 64u + l + ql_add;
-    let ql_b = byte_at(row_base, block_byte + ql_off);
-    let qh_b = byte_at(row_base, block_byte + 128u + half * 32u + l);
-    let q_lo = (ql_b >> ql_shift) & 0xfu;
-    let q_hi = ((qh_b >> (quarter * 2u)) & 3u) << 4u;
-    let qv = i32(q_lo | q_hi) - 32;
-    let sc_b = byte_at(row_base, block_byte + 192u + half * 8u + is + quarter * 2u);
-    let sc_i = i32(sc_b);
-    var sc_s: i32 = sc_i;
-    if (sc_b >= 128u) {
-        sc_s = sc_i - 256;
+    let ql_off = bo + half * 64u + lpos + ql_add;
+    let qh_off = bo + 128u + half * 32u + lpos;
+    let sc_off = bo + 192u + half * 8u + is + quarter * 2u;
+    let qhi_shift = quarter * 2u;
+
+    let gql0 = u32_at(gate_row, ql_off);
+    let gql1 = u32_at(gate_row, ql_off + 4u);
+    let gqh0 = u32_at(gate_row, qh_off);
+    let gqh1 = u32_at(gate_row, qh_off + 4u);
+    let uql0 = u32_at(up_row, ql_off);
+    let uql1 = u32_at(up_row, ql_off + 4u);
+    let uqh0 = u32_at(up_row, qh_off);
+    let uqh1 = u32_at(up_row, qh_off + 4u);
+    let d_g = f16_at(gate_row, bo + 208u);
+    let d_u = f16_at(up_row, bo + 208u);
+    let sc_g = signed_i8(byte_at(gate_row, sc_off));
+    let sc_u = signed_i8(byte_at(up_row, sc_off));
+    let dscale_g = d_g * f32(sc_g);
+    let dscale_u = d_u * f32(sc_u);
+
+    var sg: f32 = 0.0;
+    var su: f32 = 0.0;
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        let gqlw = select(gql1, gql0, k < 4u);
+        let gqhw = select(gqh1, gqh0, k < 4u);
+        let uqlw = select(uql1, uql0, k < 4u);
+        let uqhw = select(uqh1, uqh0, k < 4u);
+        let gqlb = (gqlw >> ((k & 3u) * 8u)) & 0xffu;
+        let gqhb = (gqhw >> ((k & 3u) * 8u)) & 0xffu;
+        let uqlb = (uqlw >> ((k & 3u) * 8u)) & 0xffu;
+        let uqhb = (uqhw >> ((k & 3u) * 8u)) & 0xffu;
+        let gqv = i32(((gqlb >> ql_shift) & 0xfu) | (((gqhb >> qhi_shift) & 3u) << 4u)) - 32;
+        let uqv = i32(((uqlb >> ql_shift) & 0xfu) | (((uqhb >> qhi_shift) & 3u) << 4u)) - 32;
+        let gw = dscale_g * f32(gqv);
+        let uw = dscale_u * f32(uqv);
+        let x = act[x_base + k];
+        sg = sg + gw * x;
+        su = su + uw * x;
     }
-    let d = f16_at(row_base, block_byte + 208u);
-    return d * f32(sc_s) * f32(qv);
+    return vec2<f32>(sg, su);
+}
+
+fn dot8(down_row: u32, x_base: u32, gidx: u32, lane: u32) -> f32 {
+    let b = gidx >> 8u;
+    let j = lane >> 2u;
+    let lpos = (lane & 3u) * 8u;
+    let bo = b * 210u;
+    let half = j >> 2u;
+    let quarter = j & 3u;
+    let is = lpos >> 4u;
+    var ql_add: u32 = 0u;
+    if ((quarter & 1u) == 1u) {
+        ql_add = 32u;
+    }
+    var ql_shift: u32 = 0u;
+    if (quarter >= 2u) {
+        ql_shift = 4u;
+    }
+    let ql_off = bo + half * 64u + lpos + ql_add;
+    let qh_off = bo + 128u + half * 32u + lpos;
+    let sc_off = bo + 192u + half * 8u + is + quarter * 2u;
+    let qhi_shift = quarter * 2u;
+    let ql0 = u32_at(down_row, ql_off);
+    let ql1 = u32_at(down_row, ql_off + 4u);
+    let qh0 = u32_at(down_row, qh_off);
+    let qh1 = u32_at(down_row, qh_off + 4u);
+    let d = f16_at(down_row, bo + 208u);
+    let sc = signed_i8(byte_at(down_row, sc_off));
+    let dscale = d * f32(sc);
+    var sum: f32 = 0.0;
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+        let qlw = select(ql1, ql0, k < 4u);
+        let qhw = select(qh1, qh0, k < 4u);
+        let qlb = (qlw >> ((k & 3u) * 8u)) & 0xffu;
+        let qhb = (qhw >> ((k & 3u) * 8u)) & 0xffu;
+        let qv = i32(((qlb >> ql_shift) & 0xfu) | (((qhb >> qhi_shift) & 3u) << 4u)) - 32;
+        let w = dscale * f32(qv);
+        sum = sum + w * moe_act[x_base + k];
+    }
+    return sum;
 }
 
 @compute @workgroup_size(256)
@@ -89,48 +176,48 @@ fn gate_up(
     @builtin(local_invocation_id) lid3: vec3<u32>,
 ) {
     let lid = lid3.x;
-    let row = wgid.x + wgid.y * 65535u;
-    if (row >= p.rows || wgid.z >= p.pair_len) {
-        return;
-    }
-    let pair = p.pair_start + wgid.z;
-    let tok = route[p.token_ids_off + pair];
-    let blocks = p.cols >> 8u;
-    let gate_row = p.gate_off + row * p.row_words;
-    let up_row = p.up_off + row * p.row_words;
-    let in_base = p.in_off + tok * p.cols;
+    let lane = lid & 31u;
+    let r = lid >> 5u;
+    let row = (wgid.x + wgid.y * 65535u) * 8u + r;
+    let valid = row < p.rows && wgid.z < p.pair_len;
     var sum_g: f32 = 0.0;
     var sum_u: f32 = 0.0;
-    var b: u32 = 0u;
-    loop {
-        if (b >= blocks) {
-            break;
+    if (valid) {
+        let pair = p.pair_start + wgid.z;
+        let tok = route[p.token_ids_off + pair];
+        let gate_row = p.gate_off + row * p.row_words;
+        let up_row = p.up_off + row * p.row_words;
+        let in_base = p.in_off + tok * p.cols;
+        let chunks = (p.cols + 255u) >> 8u;
+        for (var c: u32 = 0u; c < chunks; c = c + 1u) {
+            let gidx = c * 256u + lane * 8u;
+            if (gidx < p.cols) {
+                let s = dot8_pair(gate_row, up_row, in_base + gidx, gidx, lane);
+                sum_g = sum_g + s.x;
+                sum_u = sum_u + s.y;
+            }
         }
-        let x = act[in_base + b * 256u + lid];
-        let g = dequant_at(gate_row, b * 210u, lid);
-        let u = dequant_at(up_row, b * 210u, lid);
-        sum_g = sum_g + g * x;
-        sum_u = sum_u + u * x;
-        b = b + 1u;
     }
     red_g[lid] = sum_g;
     red_u[lid] = sum_u;
     workgroupBarrier();
-    var stride: u32 = 128u;
+    var stride: u32 = 16u;
     loop {
         if (stride == 0u) {
             break;
         }
-        if (lid < stride) {
-            red_g[lid] = red_g[lid] + red_g[lid + stride];
-            red_u[lid] = red_u[lid] + red_u[lid + stride];
+        if (lane < stride) {
+            let idx = r * 32u + lane;
+            red_g[idx] = red_g[idx] + red_g[idx + stride];
+            red_u[idx] = red_u[idx] + red_u[idx + stride];
         }
         workgroupBarrier();
         stride = stride >> 1u;
     }
-    if (lid == 0u) {
-        let gv = red_g[0];
-        let uv = red_u[0];
+    if (lane == 0u && valid) {
+        let gv = red_g[r * 32u];
+        let uv = red_u[r * 32u];
+        let pair = p.pair_start + wgid.z;
         moe_act[p.out_off + pair * p.rows + row] = (gv / (1.0 + exp(-gv))) * uv;
     }
 }
@@ -141,39 +228,39 @@ fn down(
     @builtin(local_invocation_id) lid3: vec3<u32>,
 ) {
     let lid = lid3.x;
-    let row = wgid.x + wgid.y * 65535u;
-    if (row >= p.rows || wgid.z >= p.pair_len) {
-        return;
-    }
-    let pair = p.pair_start + wgid.z;
-    let blocks = p.cols >> 8u;
-    let down_row = p.gate_off + row * p.row_words;
-    let in_base = pair * p.cols;
+    let lane = lid & 31u;
+    let r = lid >> 5u;
+    let row = (wgid.x + wgid.y * 65535u) * 8u + r;
+    let valid = row < p.rows && wgid.z < p.pair_len;
     var sum: f32 = 0.0;
-    var b: u32 = 0u;
-    loop {
-        if (b >= blocks) {
-            break;
+    if (valid) {
+        let pair = p.pair_start + wgid.z;
+        let down_row = p.gate_off + row * p.row_words;
+        let in_base = pair * p.cols;
+        let chunks = (p.cols + 255u) >> 8u;
+        for (var c: u32 = 0u; c < chunks; c = c + 1u) {
+            let gidx = c * 256u + lane * 8u;
+            if (gidx < p.cols) {
+                sum = sum + dot8(down_row, in_base + gidx, gidx, lane);
+            }
         }
-        let x = moe_act[in_base + b * 256u + lid];
-        let w = dequant_at(down_row, b * 210u, lid);
-        sum = sum + w * x;
-        b = b + 1u;
     }
     red[lid] = sum;
     workgroupBarrier();
-    var stride: u32 = 128u;
+    var stride: u32 = 16u;
     loop {
         if (stride == 0u) {
             break;
         }
-        if (lid < stride) {
-            red[lid] = red[lid] + red[lid + stride];
+        if (lane < stride) {
+            let idx = r * 32u + lane;
+            red[idx] = red[idx] + red[idx + stride];
         }
         workgroupBarrier();
         stride = stride >> 1u;
     }
-    if (lid == 0u) {
-        moe_tmp[pair * p.rows + row] = red[0];
+    if (lane == 0u && valid) {
+        let pair = p.pair_start + wgid.z;
+        moe_tmp[pair * p.rows + row] = red[r * 32u];
     }
 }
