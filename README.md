@@ -19,12 +19,17 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   `IQ4_NL_4_4`/`4_8`/`8_8`, removed from current ggml/GGUF files) are rejected.
 - **CPU inference** with f16 (default) or int8 KV cache and GQA, RoPE (none/linear/yarn), RMSNorm, SwiGLU, QK-norm
   (Qwen3), optional Q/K/V/O biases (Qwen2), tied embeddings, and top-k MoE routing (Qwen3-MoE /
-  Mixtral). Runtime-dispatched **AVX2+FMA** dot kernels (x86_64) cover every block-quantized type
+  Mixtral). Runtime-dispatched **AVX-512** and **AVX2+FMA** dot kernels (x86_64; AVX-512 requires
+  `avx512f`/`avx512bw`/`avx512dq`/`avx512vl` + AVX2/FMA, auto-selected ahead of AVX2+FMA, with a
+  `LOKI_SIMD=avx512|avx2|scalar` override for benchmarking) cover every block-quantized type
   (`Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q8_0`/`Q8_1`/`Q8_K`, `Q2_K`–`Q6_K`, `IQ1_S`/`IQ1_M`,
   `IQ2_XXS`/`IQ2_XS`/`IQ2_S`, `IQ3_XXS`/`IQ3_S`, `IQ4_NL`/`IQ4_XS`, `MXFP4`/`NVFP4`, `Q1_0`/`Q2_0`,
-  `TQ1_0`/`TQ2_0`, `PTQ1_0`) plus element-wise `F32`/`F16` (F16C-gated)/`BF16`/`I8`/`I16`/`I32`;
-  only `I64`/`F64` remain scalar, and non-x86_64 or non-AVX2+FMA hosts use the portable scalar
-  fallback. Rayon is used only for large projections such as the vocabulary head.
+  `TQ1_0`/`TQ2_0`, `PTQ1_0`) plus element-wise `F32`/`F16`/`BF16`/`I8`/`I16`/`I32` (all 34 types on
+  AVX-512, including F16 via `vcvtph2ps`; AVX2 F16 still F16C-gated); AVX-512 also accelerates the
+  dequantized f32 batch dot and the five dequantize-row wideners (bit-exact). Only `I64`/`F64`
+  remain scalar, and non-x86_64 or non-AVX2+FMA hosts use the portable scalar fallback. See
+  [docs/CPU_AVX512.md](docs/CPU_AVX512.md) for design, kernel coverage, and benchmarks. Rayon is
+  used only for large projections such as the vocabulary head.
 - **GPU inference (pure Rust, wgpu + WGSL)** for dense `llama`/`mistral`/`qwen2`/`qwen3` models:
   full transformer forward pass on the GPU (embedding, RMSNorm, projections, RoPE, KV cache,
   attention, SwiGLU, residuals, output head), with only logits copied back for sampling. Kernels are
@@ -141,7 +146,7 @@ caches); Phase 2B-2 (device-side routing + fully-resident fast path) remains def
   [docs/PAGED_KV.md](docs/PAGED_KV.md) for layout, modes, stats, verification numbers and limits.
 - **Batched CPU prompt prefill:** dense CPU prefill processes up to 32 prompt tokens per chunk;
   each weight row is dequantized once into a reusable f32 row buffer and dotted against all chunk
-  tokens (runtime AVX2+FMA f32 dot kernel with unrolled scalar fallback), parallelized across rows
+  tokens (runtime AVX-512 or AVX2+FMA f32 dot kernel with unrolled scalar fallback), parallelized across rows
   with Rayon for large matrices. `batch == 1` and small batches (`< 8`) on quant types that already
   have fused SIMD dequant+dot kernels use the existing per-token kernels. Batched scratch is a few
   MB per dense slot (lazy, never allocated for MoE). **MoE CPU batching:** chunks route every token
@@ -200,7 +205,7 @@ caches); Phase 2B-2 (device-side routing + fully-resident fast path) remains def
   - Verification feeds the K drafts from the current position in one batched pass and returns logits
     for every row: CPU (`Runner::verify_batch`: batched output RMSNorm + batched output-head matmul;
     the row-reuse path runs on the low-latency decode pool with a thread-local dequantized row and
-    AVX2 dequant wideners for Q4_0/Q5_0/Q8_0/Q4_K/Q6_K, and uses the active KV type — f16 or int8 —
+    AVX-512/AVX2 dequant wideners for Q4_0/Q5_0/Q8_0/Q4_K/Q6_K, and uses the active KV type — f16 or int8 —
     through the same attention helpers as batched prefill), full GPU (`GpuRunner::verify_tokens`: the
     existing batch kernels with the batch KV/attention shaders and KV layout selected for the active
     `--kv-type` (f16 or int8), plus a batched vocabulary-head matvec into a batch logits region and
@@ -835,6 +840,24 @@ runs; models converted with `loki quantize`):
   per-token fallback allow-list in `engine/src/forward.rs` is synchronized via
   `quant::dot_simd_supported` (`F16` included only when F16C is detected).
 
+AVX-512 CPU kernels (release, Ryzen 9 7950X; full commands/tables in
+[docs/CPU_AVX512.md](docs/CPU_AVX512.md); shared machine, medians/ranges):
+- Per-type dot microbenchmark (~64 KiB row, weight GB/s): Q4_K 4.28→**7.84** (1.83×), Q5_K
+  3.88→**9.02** (2.33×), Q6_K 6.52→**10.52** (1.61×), Q8_0 11.29→**19.55** (1.73×), Q4_0
+  4.85→**8.74** (1.80×), IQ4_NL 4.80→**8.70** (1.81×); 26 of 34 types faster/equal, 8 LUT-heavy
+  or element-wise types 0.88–0.99× on Zen 4 (double-pumped 512-bit execution).
+- Qwen2.5-0.5B Q4_K_M CPU decode (64 tokens, ctx 512, `--runs 3`, three alternating trials):
+  baseline `8f69344` 89.02 tok/s, same binary `LOKI_SIMD=avx2` 84.22, `LOKI_SIMD=avx512`
+  **103.36 tok/s** (~1.16× baseline in this noisy trial set; a quieter two-round ABBA set measured
+  100.64 vs 83.69/83.42 tok/s, ~1.20×).
+- Synthetic Q4_K MoE fixture (147-token prompt, 64 decode tokens, `--runs 5`, synthetic only):
+  baseline 48.51 ms prefill / 28.27 ms decode, `LOKI_SIMD=avx2` 46.67 / 28.02, `LOKI_SIMD=avx512`
+  **38.64 / 24.39 ms** (**1.26× / 1.16×** vs baseline, 1.21× / 1.15× vs AVX2).
+- Greedy CPU outputs byte-identical to baseline on Qwen2.5-0.5B, Qwen3-0.6B, and SmolLM2-135M
+  (32- and 48-token prompts) and the synthetic MoE fixture (16 tokens); GPU 32-token output
+  unchanged. All 453 unit/integration + 2 doctests = 455 tests pass (2 ignored) with default
+  AVX-512, `LOKI_SIMD=avx2`, and `LOKI_SIMD=scalar`.
+
 GPU decode dispatch fusion (paired release runs, Qwen2.5-0.5B, 64 tokens, ctx 512, shared machine
 so medians/ranges; baseline `c8ca8ed` vs fused `a805ea7`):
 - Per-layer decode passes: 11 → **8** (13 → 9 for Qwen3) by fusing Q/K/V projections, RoPE + KV store,
@@ -1413,9 +1436,12 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (450 workspace tests - GGUF 70, CLI 12, tokenizer 7, engine 254 passed + 1 ignored
-manual synthetic MoE bench-fixture writer, registry 4, server 54, loki-io 49, plus 2 loki-io
-doctests = 452 passing test cases; 1 ignored helper), including **12 runnable CPU MoE tests**
+Unit tests (453 workspace tests - GGUF 72 passed + 1 ignored microbenchmark, CLI 12, tokenizer 7,
+engine 255 passed + 1 ignored manual synthetic MoE bench-fixture writer, registry 4, server 54,
+loki-io 49, plus 2 loki-io doctests = 455 passing test cases; 2 ignored helpers), including the
+**AVX-512/AVX2/SIMD dispatch, parity, dequant-exactness, and env-override tests** (backend
+auto/override selection, all 34 dot kernels on encoded/edge/zero-scale rows, 5 bit-exact dequant
+kernels, AVX-512 f32 row dot, ignored `bench_dot_backends`) and **12 runnable CPU MoE tests**
 (merged from `feat/cpu-moe` `b8ab804` at `9bc5e3f`; plus 1 ignored bench-fixture writer: exact grouped batch
 prefill/verify/hybrid-prefix and fused decode vs per-token reference bits across F32/F16/Q8_0/Q4_K,
 independent full-forward oracle, tied-output/logit-scale/softcap fixtures, 88 fixture combos, CPU
@@ -1499,9 +1525,10 @@ cases) cover GGUF round-trips/bounds and size-overflow rejection,
 dequantizers and encoders for every supported quant type, builder alignment validation, the GGUF
 re-quantizer (metadata/tensor preservation, overwrite/same-path protection, row-parallel order,
 small/large serial-parallel parity, recipe type promotion, fallback precedence/validation, strict
-incompatibility), CLI target/flag/recipe/fallback parsing, AVX2-vs-scalar
-dot kernels (28 block-quant types on encoded random/edge/zero-scale blocks plus 6 element-wise types
-with tail lengths, and batch f32 dot), batched matmul vs per-token parity for several quant types,
+incompatibility), CLI target/flag/recipe/fallback parsing, AVX-512/AVX2-vs-scalar
+dot kernels (all 34 types = 28 block-quant types on encoded random/edge/zero-scale blocks plus 6
+element-wise types with tail lengths), bit-exact AVX-512/AVX2 dequantize-row kernels, AVX-512 f32
+row dot, backend auto/override/env dispatch, and batch f32 dots, batched matmul vs per-token parity for several quant types,
 the low-latency parallel pool, int8 KV quantization/dequantization bounds and zero/non-finite
 safety, CPU int8 attention parity vs f16, KV byte accounting for f16/int8, GPU-layer planner
 synthetic budgets/boundaries/format/KV-type effects, BPE/SPM tokenizers (including cached raw

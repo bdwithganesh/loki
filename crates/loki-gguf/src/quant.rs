@@ -1063,10 +1063,41 @@ pub fn dequantize_row(ty: GgmlType, data: &[u8], out: &mut [f32]) -> Result<(), 
     Ok(())
 }
 
-/// Dequantize a contiguous row/tensor of `ty` into `out` using the AVX2
-/// wideners when available and supported for `ty`. Returns `true` on success;
-/// `false` means the caller must fall back to [`dequantize_row`]. Values are
-/// identical to the scalar path.
+/// CPU SIMD instruction-set backend used by the quantized dot/dequant kernels.
+///
+/// Selected once per process from runtime CPU feature detection, with an
+/// optional `LOKI_SIMD=avx512|avx2|scalar` override for benchmarking and
+/// parity testing. An invalid or unsupported override falls back to automatic
+/// selection (AVX-512 when supported, else AVX2+FMA, else scalar).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimdBackend {
+    /// Portable scalar fallback (also used on non-x86_64 targets).
+    Scalar,
+    /// AVX2+FMA 256-bit kernels (the historical x86_64 baseline).
+    Avx2,
+    /// AVX-512 kernels requiring `avx512f`, `avx512bw`, `avx512dq`, `avx512vl`,
+    /// plus AVX2+FMA for shared 256-bit helpers.
+    Avx512,
+}
+
+/// The active CPU SIMD backend for quantized dot/dequant kernels.
+///
+/// Resolved lazily once from CPU features and `LOKI_SIMD`. See [`SimdBackend`].
+pub fn simd_backend() -> SimdBackend {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::quant_simd::active_backend()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        SimdBackend::Scalar
+    }
+}
+
+/// Dequantize a contiguous row/tensor of `ty` into `out` using the active
+/// backend's wideners when available and supported for `ty`. Returns `true` on
+/// success; `false` means the caller must fall back to [`dequantize_row`].
+/// Values are identical to the scalar path.
 pub fn dequantize_row_simd(ty: GgmlType, data: &[u8], out: &mut [f32]) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -1105,10 +1136,11 @@ pub fn dequantize_tensor(ty: GgmlType, data: &[u8], numel: usize) -> Result<Vec<
     Ok(out)
 }
 
-/// Whether [`dot_row`] dispatches to a runtime AVX2+FMA kernel for `ty`.
+/// Whether [`dot_row`] dispatches to a runtime SIMD kernel (AVX-512 or
+/// AVX2+FMA, per [`simd_backend`]) for `ty`.
 ///
-/// Always `false` on non-x86_64 targets or CPUs without AVX2+FMA; `F16` also
-/// requires F16C.
+/// Always `false` on non-x86_64 targets, on CPUs without SIMD support, and when
+/// `LOKI_SIMD=scalar`; under AVX2, `F16` also requires F16C.
 pub fn dot_simd_supported(ty: GgmlType) -> bool {
     #[cfg(target_arch = "x86_64")]
     {

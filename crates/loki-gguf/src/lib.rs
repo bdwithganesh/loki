@@ -4,13 +4,15 @@ pub mod builder;
 pub mod quant;
 pub mod quant_convert;
 mod quant_simd;
+#[cfg(target_arch = "x86_64")]
+mod quant_simd_avx512;
 mod quant_tables;
 pub mod quantize;
 
 pub use builder::GgufBuilder;
 pub use quant::{
     dequantize_block, dequantize_row, dequantize_tensor, dot_row, f16_to_f32, f32_to_f16,
-    tensor_byte_len, GgmlType, QuantError,
+    simd_backend, tensor_byte_len, GgmlType, QuantError, SimdBackend,
 };
 pub use quantize::{
     quantize_gguf, IncompatibleTensor, QuantRecipe, QuantTarget, QuantizeOptions, QuantizeReport,
