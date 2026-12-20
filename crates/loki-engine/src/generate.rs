@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::chat::{render_chat_template, ChatMessage, ChatOptions, ThinkChannel, ThinkParser};
 use crate::config::{
-    Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig, MoeExpertFormat,
+    Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig, MoeExpertFormat, MoeFastPath,
 };
 use crate::forward::Runner;
 use crate::grammar::{JsonConstraint, JsonState, JsonTokenMasker};
@@ -92,6 +92,9 @@ pub struct EngineOptions {
     /// when all layers are supported and block-aligned, else packed
     /// `gpu_weights`; `Raw` requires raw; `F16`/`F32`/`Q8_0` force packed.
     pub moe_expert_format: MoeExpertFormat,
+    /// GPU MoE execution strategy (Phase 2B-2): `Auto` uses device-side
+    /// routing + resident fast path when eligible; `Off` forces host routing.
+    pub moe_fast_path: MoeFastPath,
 }
 
 impl Default for EngineOptions {
@@ -114,6 +117,7 @@ impl Default for EngineOptions {
             kv_page_kib: None,
             moe_expert_cache_mib: None,
             moe_expert_format: MoeExpertFormat::Auto,
+            moe_fast_path: MoeFastPath::Auto,
         }
     }
 }
@@ -1177,6 +1181,7 @@ fn load_gpu_backends(
     planned_moe_cache_bytes: Option<u64>,
     moe_expert_format: MoeExpertFormat,
     moe_storage: Option<crate::moe_cache::ExpertStorageMode>,
+    moe_fast_path: MoeFastPath,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let total_layers = config.n_layer;
     let count = match gpu_layers {
@@ -1238,6 +1243,7 @@ fn load_gpu_backends(
             fingerprint,
             moe_cache_bytes,
             moe_storage,
+            moe_fast_path,
         )
         .map(|(runners, label)| {
             let backends: Vec<RunnerBackend> =
@@ -1268,6 +1274,7 @@ fn load_gpu_backends(
             fingerprint,
             moe_cache_bytes,
             moe_storage,
+            moe_fast_path,
         )
         .and_then(|(gpu_runners, label)| {
             let cpu_layers = total_layers - count;
@@ -1358,6 +1365,7 @@ fn load_backends(
     fingerprint: u64,
     moe_expert_cache_mib: Option<u64>,
     moe_expert_format: MoeExpertFormat,
+    moe_fast_path: MoeFastPath,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let slots = slots.max(1);
     // Validate an explicit VRAM budget up front (rejecting 0 and overflow) so
@@ -1535,6 +1543,7 @@ fn load_backends(
             planned_moe_cache_bytes,
             moe_expert_format,
             planned_moe_storage,
+            moe_fast_path,
         ),
         Device::Auto => {
             match load_gpu_backends(
@@ -1554,6 +1563,7 @@ fn load_backends(
                 planned_moe_cache_bytes,
                 moe_expert_format,
                 planned_moe_storage,
+                moe_fast_path,
             ) {
                 Ok(gpu) => Ok(gpu),
                 Err(e) if paging.is_some() => Err(e),
@@ -2134,6 +2144,7 @@ impl Engine {
             fingerprint,
             options.moe_expert_cache_mib,
             options.moe_expert_format,
+            options.moe_fast_path,
         )?;
         #[cfg(feature = "gpu")]
         let paging_shared = if paging_requested {
@@ -3500,6 +3511,7 @@ mod tests {
                 kv_page_kib: None,
                 moe_expert_cache_mib: None,
                 moe_expert_format: MoeExpertFormat::Auto,
+                moe_fast_path: MoeFastPath::Off,
             },
         )
         .unwrap()
@@ -4146,6 +4158,7 @@ mod tests {
                 kv_page_kib: None,
                 moe_expert_cache_mib: None,
                 moe_expert_format: MoeExpertFormat::Auto,
+                moe_fast_path: MoeFastPath::Off,
             };
             let err = match Engine::load(&model, options) {
                 Ok(_) => panic!("paging unexpectedly loaded for {device}/{gpu_layers}"),
@@ -4190,6 +4203,7 @@ mod tests {
             kv_page_kib: Some(4),
             moe_expert_cache_mib: None,
             moe_expert_format: MoeExpertFormat::Auto,
+            moe_fast_path: MoeFastPath::Off,
         };
         let engine = match Engine::load(&model, options) {
             Ok(engine) => engine,
@@ -4305,6 +4319,7 @@ mod tests {
             kv_page_kib: None,
             moe_expert_cache_mib: None,
             moe_expert_format: MoeExpertFormat::Auto,
+            moe_fast_path: MoeFastPath::Off,
         };
         let err = match Engine::load(&model, options) {
             Ok(_) => panic!("--gpu-layers auto must be rejected with KV paging"),
@@ -4339,6 +4354,7 @@ mod tests {
             kv_page_kib: None,
             moe_expert_cache_mib: None,
             moe_expert_format: MoeExpertFormat::Auto,
+            moe_fast_path: MoeFastPath::Off,
         };
         assert!(validate_paging_options(&fixed).unwrap().is_some());
         fixed.gpu_layers = GpuLayers::All;
@@ -4377,6 +4393,7 @@ mod tests {
             kv_page_kib: None,
             moe_expert_cache_mib: None,
             moe_expert_format: MoeExpertFormat::Auto,
+            moe_fast_path: MoeFastPath::Off,
         }
     }
 
@@ -4759,7 +4776,7 @@ mod tests {
 mod moe_audit_tests {
     use super::tests::{moe_load_err, moe_request, moe_test_options};
     use super::*;
-    use crate::config::{GpuWeightFormat, KvCacheType};
+    use crate::config::{GpuWeightFormat, KvCacheType, MoeFastPath};
     use crate::moe_cache::{plan_expert_cache, ExpertSlotLayout, MoePoolLimits};
     use crate::planner::plan_moe_gpu_layers;
     use crate::test_support::{write_tiny_moe_model, TinyMoeSpec};
@@ -5326,6 +5343,172 @@ mod moe_audit_tests {
     }
 
     #[test]
+    fn moe_gpu_fast_path_auto_vs_off_engine_and_default_planner() {
+        if !crate::gpu::gpu_test_available() {
+            eprintln!(
+                "skipping moe_gpu_fast_path_auto_vs_off_engine_and_default_planner: no usable wgpu adapter"
+            );
+            return;
+        }
+        let _serial = crate::gpu::GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let spec = TinyMoeSpec::small("qwen3moe", GgmlType::F32);
+        let (model, _gguf, cfg) = write_tiny_moe_model("moe-fast-engine", &spec);
+        let root = model.parent().unwrap().to_path_buf();
+        let base = EngineOptions {
+            moe_expert_cache_mib: Some(2),
+            ..moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16)
+        };
+        // Default planner with explicit 2 MiB pool reserve fits the complete
+        // 16-key cache (slot 49152 B * 16 = 768 KiB + ring reserve) and the
+        // layer-aligned plan.
+        let auto = Engine::load(
+            &model,
+            EngineOptions {
+                moe_fast_path: MoeFastPath::Auto,
+                ..base.clone()
+            },
+        )
+        .unwrap();
+        let off = Engine::load(
+            &model,
+            EngineOptions {
+                moe_fast_path: MoeFastPath::Off,
+                ..base.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(auto.info().backend, off.info().backend);
+        let prompt: Vec<u32> = (0..40).map(|i| ((i * 7 + 3) % 60) as u32).collect();
+        let req = moe_request(prompt.clone(), 8);
+        let out_off = off.generate_text(&req).unwrap();
+        let out_auto = auto.generate_text(&req).unwrap();
+        assert_eq!(out_auto.tokens.len(), 8);
+        assert_eq!(out_auto.tokens, out_off.tokens);
+        let perf = auto.moe_perf_stats().unwrap();
+        assert!(perf.fast_calls >= 8, "{perf:?}");
+        assert!(perf.fast_layers >= 8 * cfg.n_layer as u64, "{perf:?}");
+        assert_eq!(perf.fast_submits, perf.fast_calls, "{perf:?}");
+        let off_perf = off.moe_perf_stats().unwrap();
+        assert_eq!(off_perf.fast_calls, 0, "{off_perf:?}");
+        assert_eq!(off_perf.fast_layers, 0, "{off_perf:?}");
+        assert_eq!(off_perf.fast_submits, 0, "{off_perf:?}");
+        let st = auto.moe_cache_stats().unwrap();
+        assert_eq!(st.slots, (cfg.n_layer * cfg.n_expert) as u32);
+        assert_eq!(st.evictions, 0, "{st:?}");
+        assert!(st.hits > 0, "{st:?}");
+        // Off never uses the fast path even with a complete resident cache.
+        let p2: Vec<u32> = (0..8).map(|i| ((i * 7 + 3) % 60) as u32).collect();
+        let _ = off.generate_text(&moe_request(p2, 4));
+        assert_eq!(off.moe_perf_stats().unwrap().fast_calls, 0);
+        // Default planner (no explicit cache MiB) also fits the complete
+        // small key space and reaches the fast path.
+        let def = Engine::load(
+            &model,
+            EngineOptions {
+                moe_fast_path: MoeFastPath::Auto,
+                ..moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            def.moe_cache_stats().unwrap().slots,
+            (cfg.n_layer * cfg.n_expert) as u32
+        );
+        let p3: Vec<u32> = (0..40).map(|i| ((i * 7 + 3) % 60) as u32).collect();
+        let dout = def.generate_text(&moe_request(p3, 8)).unwrap();
+        assert_eq!(dout.tokens, out_off.tokens);
+        assert!(def.moe_perf_stats().unwrap().fast_calls >= 8);
+
+        // Auto fast path with prompt cache: repeated prompt reuses the cached
+        // prefix, a slot snapshot save/erase/restore round-trips, and the
+        // restored prefix still runs on the complete-cache fast path.
+        let auto_cache = Engine::load(
+            &model,
+            EngineOptions {
+                prompt_cache: true,
+                moe_fast_path: MoeFastPath::Auto,
+                ..base.clone()
+            },
+        )
+        .unwrap();
+        let cache_req = moe_request(prompt.clone(), 8);
+        let cache_first = auto_cache.generate_text(&cache_req).unwrap();
+        assert_eq!(cache_first.tokens, out_off.tokens);
+        assert!(auto_cache.moe_perf_stats().unwrap().fast_calls >= 8);
+        let cache_repeat = auto_cache.generate_text(&cache_req).unwrap();
+        assert!(
+            cache_repeat.stats.cached_prompt_tokens > 0,
+            "fast prompt cache not reused: {:?}",
+            cache_repeat.stats
+        );
+        assert_eq!(cache_repeat.tokens, cache_first.tokens);
+        let snap = root.join("fast-slot.lokikv");
+        let saved_tokens = auto_cache.slot_statuses()[0].cached_tokens;
+        assert!(saved_tokens >= prompt.len());
+        let saved_info = auto_cache.save_slot_to(0, &snap).unwrap();
+        assert_eq!(saved_info.tokens, saved_tokens);
+        auto_cache.erase_slot_cache(0).unwrap();
+        assert_eq!(auto_cache.slot_statuses()[0].cached_tokens, 0);
+        let after_erase = auto_cache.generate_text(&cache_req).unwrap();
+        assert_eq!(after_erase.tokens, cache_first.tokens);
+        let restored_info = auto_cache.restore_slot_from(0, &snap).unwrap();
+        assert_eq!(restored_info.tokens, saved_tokens);
+        let before_restored_fast = auto_cache.moe_perf_stats().unwrap().fast_calls;
+        let after_restore = auto_cache.generate_text(&cache_req).unwrap();
+        assert!(
+            after_restore.stats.cached_prompt_tokens > 0,
+            "restored fast prompt cache not reused: {:?}",
+            after_restore.stats
+        );
+        assert_eq!(after_restore.tokens, cache_first.tokens);
+        assert!(
+            auto_cache.moe_perf_stats().unwrap().fast_calls > before_restored_fast,
+            "restored-prefix decode did not use the fast path"
+        );
+
+        // Prompt-lookup speculative decoding on Auto fast-ready engines:
+        // verify rows use the fast batch path and greedy tokens match the
+        // non-speculative engine.
+        let load_spec = |speculative: SpeculativeMode| {
+            Engine::load(
+                &model,
+                EngineOptions {
+                    speculative,
+                    draft_max: 4,
+                    moe_fast_path: MoeFastPath::Auto,
+                    ..base.clone()
+                },
+            )
+            .unwrap()
+        };
+        let plain = load_spec(SpeculativeMode::Off);
+        let spec_engine = load_spec(SpeculativeMode::Prompt);
+        let warm_req = moe_request(prompt.clone(), 1);
+        let _ = plain.generate_text(&warm_req).unwrap();
+        let _ = spec_engine.generate_text(&warm_req).unwrap();
+        assert_eq!(plain.moe_cache_stats().unwrap().evictions, 0);
+        assert_eq!(spec_engine.moe_cache_stats().unwrap().evictions, 0);
+        let spec_prompt = vec![1u32, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2];
+        let spec_req = moe_request(spec_prompt, 6);
+        let before_spec_fast = spec_engine.moe_perf_stats().unwrap().fast_calls;
+        let plain_out = plain.generate_text(&spec_req).unwrap();
+        let spec_out = spec_engine.generate_text(&spec_req).unwrap();
+        assert!(
+            spec_out.stats.speculative_rounds >= 1,
+            "speculative prompt-lookup did not run: {:?}",
+            spec_out.stats
+        );
+        assert_eq!(spec_out.tokens, plain_out.tokens);
+        assert!(
+            spec_engine.moe_perf_stats().unwrap().fast_calls > before_spec_fast,
+            "speculative verify rows did not use the fast path"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn moe_gpu_engine_poisoned_stats_and_serialized_schema() {
         if !crate::gpu::gpu_test_available() {
             eprintln!(
@@ -5402,6 +5585,7 @@ mod moe_raw_audit_tests {
                 "gpu fixed",
                 EngineOptions {
                     moe_expert_format: MoeExpertFormat::Raw,
+                    moe_fast_path: MoeFastPath::Off,
                     moe_expert_cache_mib: Some(2),
                     ..base.clone()
                 },
@@ -5412,6 +5596,7 @@ mod moe_raw_audit_tests {
                     device: Device::Auto,
                     gpu_layers: GpuLayers::Fixed(1),
                     moe_expert_format: MoeExpertFormat::Raw,
+                    moe_fast_path: MoeFastPath::Off,
                     moe_expert_cache_mib: Some(2),
                     ..base.clone()
                 },
@@ -5422,6 +5607,7 @@ mod moe_raw_audit_tests {
                     device: Device::Auto,
                     gpu_layers: GpuLayers::Auto,
                     moe_expert_format: MoeExpertFormat::Raw,
+                    moe_fast_path: MoeFastPath::Off,
                     moe_expert_cache_mib: Some(2),
                     ..base.clone()
                 },
@@ -5504,6 +5690,7 @@ mod moe_raw_audit_tests {
             &model,
             EngineOptions {
                 moe_expert_format: MoeExpertFormat::Raw,
+                moe_fast_path: MoeFastPath::Off,
                 ..base.clone()
             },
         )
@@ -5519,6 +5706,7 @@ mod moe_raw_audit_tests {
             &model,
             EngineOptions {
                 moe_expert_format: MoeExpertFormat::F16,
+                moe_fast_path: MoeFastPath::Off,
                 ..base.clone()
             },
         )
@@ -5539,6 +5727,7 @@ mod moe_raw_audit_tests {
             &model,
             EngineOptions {
                 moe_expert_format: MoeExpertFormat::Q8_0,
+                moe_fast_path: MoeFastPath::Off,
                 ..base.clone()
             },
         )

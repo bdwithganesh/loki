@@ -25,9 +25,29 @@ fixed-plan budget math is a pure helper with `default_moe_pool_slots` B=0/1/2/15
 boundary tests; `is_ring_stall` has 49,999/50,000/50,001 ns tests; post-copy errors assert the
 in-flight slot count; error-after-wave `ffn_submits` is counted and tested; ring disable in tests
 uses the atomic override consulted by `upload_ring_disabled()` (env strings remain pure-tested, no
-process env mutation); CLI help documents pool-only budget + separately budgeted ring. Sections
-1-4 below remain the design record; **2B-2 (device-side routing + fully-resident fast path) is not
-started.**
+process env mutation); CLI help documents pool-only budget + separately budgeted ring.
+
+**2B-2 implementation status (branch `feat/moe-2b2`, on master `5f86cd4`):** implemented as
+specified below: `MoeCachePlan.layer_aligned/layer_blocks` with dedicated slot==key complete cache
+and legacy equal-split fallback; `moe_route.wgsl` (one WG/token, shared arrays <=512 experts/topk
+<=64, host-identical NaN/+inf/-inf semantics, lower-index tie-break, 4-section route buffer);
+`MoeDevParams`/`MoeRouteParams` 64 B offsets; `gate_up_dev`/`down_dev` for all 6 raw + 3 packed
+shaders; `MoeFastPath::{Auto,Off}` (`--moe-fast-path`, `LOKI_MOE_FAST_PATH`, `EngineOptions`,
+`ServerConfig`, `/props.moe_fast_path`, bench `--fast-path`; serde lowercase `"auto"`/`"off"`);
+single-encoder/submit solo + batch fast paths with `fast_layers/calls/submits` counters and fast
+hits folded into cache hits; planner scratch accounts for the 4-section route buffer and
+`(1+5*n_layer)*4096` fast params upper bound; test helpers use `Off` for legacy suites. Audit
+fixes: `moe_route.wgsl` uses distinct per-stage shared arrays plus a barrier immediately after
+the Pass-1 stats read (H1 WAR race fix), removes dead scratch, guards route writes with
+`pair < p.cap`, and clamps dimensions fail-safe; eligibility is unified in
+`fast_plan_eligible`/`moe_fast_dims_ok` so unsupported dims never publish `fast_ready`, with
+fast-path tests asserting exact counters for batch prefill chunks, per-token decode, verify
+prefix/rows, and target prefill in all-family/raw tests. Measured synthetic RTX 4080
+fast-vs-legacy worst logit diff 1.557e-4 across all 9 storage families x f16/int8 KV (route
+weights 2.98e-8 edge / 5.96e-8 boundaries+stress; solo ~3.6e-7); fast-vs-fast bit-exact across
+1/2-shard layer-aligned layouts; see `docs/MOE_GPU.md` Phase 2B-2 section for bench numbers and
+contract. **2C (layer-pinned partial fast path, MoE MD batching,
+LFU/disk tier, multi-pair) remains deferred.**
 
 ## 1. Bottleneck analysis (code-grounded; synthetic bench confirms)
 

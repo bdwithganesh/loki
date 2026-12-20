@@ -34,7 +34,7 @@ pub mod weights;
 pub use chat::{render_chat_template, ChatMessage, ChatOptions, ThinkChannel, ThinkParser};
 pub use config::{
     kv_cache_bytes, Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig, MoeExpertFormat,
-    RopeScaling, SUPPORTED_ARCHITECTURES,
+    MoeFastPath, RopeScaling, SUPPORTED_ARCHITECTURES,
 };
 pub use forward::{KvCache, Runner};
 pub use generate::{

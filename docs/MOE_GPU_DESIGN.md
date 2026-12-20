@@ -9,7 +9,11 @@ Status: Phase 1 (`40ccd0c`), Phase 2A raw GGML expert storage, and CPU MoE group
 audit follow-ups: pool-only cache reserve + separately budgeted ring, copy-only ring submission
 tracked by copy `SubmissionIndex`, corrected stall/poison accounting; see `docs/MOE_GPU.md`) is
 implemented on branch `feat/moe-2b1` (on master `4f34a51`); Phase 2B-2 (device-side routing +
-fully-resident fast path) remains deferred. This Phase 1 blueprint is kept for design rationale and
+fully-resident fast path: layer-aligned complete cache, `moe_route.wgsl`, `gate_up_dev`/`down_dev`,
+single-submit solo/batch fast paths, `--moe-fast-path auto|off`, `fast_*` counters, planner
+scratch) is implemented on branch `feat/moe-2b2` (on master `5f86cd4`; see `docs/MOE_GPU.md` Phase
+2B-2 section). Phase 2C (layer-pinned partial fast path, MoE MD batching, LFU/prefetch/disk tier,
+multi-pair kernels) remains deferred. This Phase 1 blueprint is kept for design rationale and
 history.
 
 ## Scope (Phase 1, one agent worktree)
@@ -462,10 +466,29 @@ during integration and the independent audit:
   ring/fallback waves, mid-wave staging cleanup, post-acquire/post-copy-submit error poisoning
   (mapped clean + in-flight count), error-after-earlier-wave `ffn_submits`, panic mutex
   recovery/unmap, concurrent runners, packed parity, atomic disable-override path and profile
-  off/on). Combined with the 54 Phase 1 MoE tests already in `40ccd0c`, the tree has 95 MoE tests
-  (Phase 1 + 2A + 2B-1) plus master's 12 runnable CPU MoE tests (+1 ignored bench writer).
-  Workspace with Phase 2B-1: **450 unit/integration tests pass + 2 `loki-io` doctests = 452
-  passing test cases, 1 ignored helper** (engine 254 passed of 255, CLI 12, serve 54, ...).
+  off/on). Phase 2B-2 adds 18 tests: 2 `moe_cache` layer-aligned plan/dedicated-slot tests (concrete
+  mapping-difference assertions), 13 fast-path tests in `tests_fast` (12 RTX 4080 GPU: route
+  kernel vs host semantics incl. NaN/inf/tie cases, route boundaries/max-geometry/stress
+  [512 experts/top-64, cap guard, n_expert=1], solo fast vs legacy + exact counters, all 9
+  storage families x f16/int8 KV with exact 2-chunk prefill and per-token counters, multi-block
+  raw mixed, chunked prefill + verify rows with exact per-prefix/per-verify counter deltas, hybrid
+  suffix + concurrent two-slot runners, fast-vs-fast bit-exact across 1/2 shard layouts, poison
+  fail-stop at entry, partial-cache stays legacy, ready gate/transition/rewind, full-GPU
+  forward_from_hidden fast+poison; plus 1 CPU `moe_fast_dims_ok` predicate test), 1 config
+  `MoeFastPath` lowercase serde/parse test, 1 GPU engine integration test (Auto vs Off
+  tokens/counters, complete cache, default planner; extended with Auto prompt-cache repeat,
+  snapshot save/erase/restore, speculative prompt-lookup verify) and 1 CLI `--moe-fast-path` test;
+  server `/props` tests now assert `moe_fast_path` echo. H1 shared-memory barrier race fixed with
+  distinct per-stage arrays + barrier after Pass-1 stats read; eligibility unified in
+  `fast_plan_eligible`/`moe_fast_dims_ok` (unsupported dims never publish `fast_ready`). Combined
+  with the 54 Phase 1 MoE tests already in `40ccd0c`, the tree has 113 MoE tests (Phase 1 + 2A +
+  2B-1 + 2B-2) plus master's 12 runnable CPU MoE tests (+1 ignored bench writer). Workspace with
+  Phase 2B-2: **468 unit/integration tests pass + 2 `loki-io` doctests = 470 passing test cases, 1
+  ignored helper** (engine 271 passed of 272, CLI 13, GGUF 70, tokenizer 7, registry 4, serve 54,
+  loki-io 49). Fast vs legacy logits measured worst 1.557e-4 across all 9 families x f16/int8 KV
+  (route weights 2.98e-8 edge / 5.96e-8 stress; solo ~3.6e-7); fast-vs-fast across shard layouts
+  is bit-exact; seated fast path requires the layer-aligned cache to be complete
+  (`resident == keys`).
   Phase 2B-1 also rewrote all six raw
   shaders to the 8-row/32-lane/8-value mapping (dispatch `row_grid(rows.div_ceil(8))`), added
   `LOKI_MOE_PROFILE` host-stage timers (`/props.moe_perf`), the synthetic `tiny`/`mid` fixtures and

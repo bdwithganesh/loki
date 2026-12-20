@@ -206,3 +206,124 @@ fn down(
         moe_tmp[pair * p.rows + row] = red[r * 32u];
     }
 }
+
+// Phase 2B-2 device-routed expert kernels. `dp` occupies binding 2 in its own
+// entry points (per-entry-point globals do not collide with `p` above).
+struct DevParams {
+    rows: u32,
+    cols: u32,
+    in_off: u32,
+    out_off: u32,
+    experts_off: u32,
+    slot_words: u32,
+    layer_base_word: u32,
+    mat_off_words: u32,
+    row_words: u32,
+    topk: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+    _p4: u32,
+    _p5: u32,
+};
+
+@group(0) @binding(2) var<uniform> dp: DevParams;
+
+@compute @workgroup_size(256)
+fn gate_up_dev(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid3: vec3<u32>,
+) {
+    let lid = lid3.x;
+    let lane = lid & 31u;
+    let r = lid >> 5u;
+    let row = (wgid.x + wgid.y * 65535u) * 8u + r;
+    let pair = wgid.z;
+    let valid = row < dp.rows;
+    var sum_g: f32 = 0.0;
+    var sum_u: f32 = 0.0;
+    if (valid) {
+        let topk = max(dp.topk, 1u);
+        let tok = pair / topk;
+        let expert = route[dp.experts_off + pair];
+        let gate_row =
+            dp.layer_base_word + expert * dp.slot_words + dp.mat_off_words + row * dp.row_words;
+        let up_row = gate_row + dp.rows * dp.row_words;
+        let in_base = dp.in_off + tok * dp.cols;
+        let chunks = (dp.cols + 255u) >> 8u;
+        for (var c: u32 = 0u; c < chunks; c = c + 1u) {
+            let gidx = c * 256u + lane * 8u;
+            if (gidx < dp.cols) {
+                let s = dot8_pair(gate_row, up_row, in_base + gidx, gidx);
+                sum_g = sum_g + s.x;
+                sum_u = sum_u + s.y;
+            }
+        }
+    }
+    red_g[lid] = sum_g;
+    red_u[lid] = sum_u;
+    workgroupBarrier();
+    var stride: u32 = 16u;
+    loop {
+        if (stride == 0u) {
+            break;
+        }
+        if (lane < stride) {
+            let idx = r * 32u + lane;
+            red_g[idx] = red_g[idx] + red_g[idx + stride];
+            red_u[idx] = red_u[idx] + red_u[idx + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if (lane == 0u && valid) {
+        let gv = red_g[r * 32u];
+        let uv = red_u[r * 32u];
+        moe_act[dp.out_off + pair * dp.rows + row] = (gv / (1.0 + exp(-gv))) * uv;
+    }
+}
+
+@compute @workgroup_size(256)
+fn down_dev(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid3: vec3<u32>,
+) {
+    let lid = lid3.x;
+    let lane = lid & 31u;
+    let r = lid >> 5u;
+    let row = (wgid.x + wgid.y * 65535u) * 8u + r;
+    let pair = wgid.z;
+    let valid = row < dp.rows;
+    var sum: f32 = 0.0;
+    if (valid) {
+        let expert = route[dp.experts_off + pair];
+        let down_row =
+            dp.layer_base_word + expert * dp.slot_words + dp.mat_off_words + row * dp.row_words;
+        let in_base = pair * dp.cols;
+        let chunks = (dp.cols + 255u) >> 8u;
+        for (var c: u32 = 0u; c < chunks; c = c + 1u) {
+            let gidx = c * 256u + lane * 8u;
+            if (gidx < dp.cols) {
+                sum = sum + dot8(down_row, in_base + gidx, gidx);
+            }
+        }
+    }
+    red[lid] = sum;
+    workgroupBarrier();
+    var stride: u32 = 16u;
+    loop {
+        if (stride == 0u) {
+            break;
+        }
+        if (lane < stride) {
+            let idx = r * 32u + lane;
+            red[idx] = red[idx] + red[idx + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if (lane == 0u && valid) {
+        moe_tmp[dp.out_off + pair * dp.rows + row] = red[r * 32u];
+    }
+}

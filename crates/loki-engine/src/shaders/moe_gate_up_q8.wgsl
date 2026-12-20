@@ -91,3 +91,90 @@ fn main(
         moe_act[p.out_off + pair * p.rows + row] = (g / (1.0 + exp(-g))) * u;
     }
 }
+struct DevParams {
+    rows: u32,
+    cols: u32,
+    in_off: u32,
+    out_off: u32,
+    experts_off: u32,
+    slot_words: u32,
+    layer_base_word: u32,
+    mat_off_words: u32,
+    row_words: u32,
+    topk: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+    _p4: u32,
+    _p5: u32,
+};
+
+@group(0) @binding(2) var<uniform> dp: DevParams;
+
+@compute @workgroup_size(256)
+fn gate_up_dev(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid3: vec3<u32>,
+) {
+    let lid = lid3.x;
+    let row = wgid.x + wgid.y * 65535u;
+    if (row >= dp.rows) {
+        return;
+    }
+    let pair = wgid.z;
+    let topk = max(dp.topk, 1u);
+    let tok = pair / topk;
+    let expert = route[dp.experts_off + pair];
+    let chunks = dp.cols >> 2u;
+    let blocks_per_row = dp.cols >> 5u;
+    let gate_base =
+        dp.layer_base_word + expert * dp.slot_words + dp.mat_off_words + row * dp.row_words;
+    let up_base = gate_base + dp.rows * dp.row_words;
+    let in_base = dp.in_off + tok * dp.cols;
+    var sum_g: f32 = 0.0;
+    var sum_u: f32 = 0.0;
+    var i: u32 = lid;
+    loop {
+        if (i >= chunks) {
+            break;
+        }
+        let block = i >> 3u;
+        let lane = i & 7u;
+        let g_word = gate_base + block * 9u + lane;
+        let u_word = up_base + block * 9u + lane;
+        let qg = unpack4x8snorm(pool[g_word]);
+        let qu = unpack4x8snorm(pool[u_word]);
+        let sg = bitcast<f32>(pool[gate_base + block * 9u + 8u]);
+        let su = bitcast<f32>(pool[up_base + block * 9u + 8u]);
+        let x = vec4<f32>(
+            act[in_base + i * 4u],
+            act[in_base + i * 4u + 1u],
+            act[in_base + i * 4u + 2u],
+            act[in_base + i * 4u + 3u],
+        );
+        sum_g = sum_g + dot(qg, x) * sg;
+        sum_u = sum_u + dot(qu, x) * su;
+        i = i + 256u;
+    }
+    red_g[lid] = sum_g;
+    red_u[lid] = sum_u;
+    workgroupBarrier();
+    var stride: u32 = 128u;
+    loop {
+        if (stride == 0u) {
+            break;
+        }
+        if (lid < stride) {
+            red_g[lid] = red_g[lid] + red_g[lid + stride];
+            red_u[lid] = red_u[lid] + red_u[lid + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if (lid == 0u) {
+        let g = red_g[0];
+        let u = red_u[0];
+        moe_act[dp.out_off + pair * dp.rows + row] = (g / (1.0 + exp(-g))) * u;
+    }
+}

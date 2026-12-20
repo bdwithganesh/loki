@@ -11,16 +11,17 @@
 //! Flags: `--preset tiny|mid|large`, `--mode decode|prefill|multi-slot`,
 //! `--slots N[,N...]`, `--format raw|f16`, `--cache-frac PCT[,PCT...]`,
 //! `--runs N`, `--prompt-len N`, `--decode-tokens N`, `--context N`,
-//! `--fixture-dir DIR`, `--json`, `--fast-path auto|off` (accepted; 2B-1 always
-//! uses the legacy host-routed path).
+//! `--fixture-dir DIR`, `--json`, `--fast-path auto|off` (Phase 2B-2: `auto`
+//! uses the device-routed resident fast path once the layer-aligned cache is
+//! complete; `off` forces the legacy host-routed path).
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use loki_engine::{
     write_synthetic_moe, Device, Engine, EngineOptions, GenerateRequest, GenerationOutput,
-    GpuLayers, GpuWeightFormat, KvCacheType, MoeCacheStats, MoeExpertFormat, MoePerfStats,
-    SamplingParams, SpeculativeMode, SyntheticMoeSpec,
+    GpuLayers, GpuWeightFormat, KvCacheType, MoeCacheStats, MoeExpertFormat, MoeFastPath,
+    MoePerfStats, SamplingParams, SpeculativeMode, SyntheticMoeSpec,
 };
 use serde_json::json;
 
@@ -33,6 +34,7 @@ struct Cli {
     slots: Vec<usize>,
     format: String,
     cache_fracs: Vec<f64>,
+    fast_path: String,
     fixture_dir: PathBuf,
     runs: usize,
     prompt_len: usize,
@@ -49,6 +51,7 @@ impl Default for Cli {
             slots: vec![1],
             format: "raw".to_string(),
             cache_fracs: vec![100.0],
+            fast_path: "auto".to_string(),
             fixture_dir: std::env::temp_dir().join("loki-moe-bench"),
             runs: 3,
             prompt_len: 16,
@@ -117,11 +120,11 @@ fn parse_cli() -> Result<Cli, String> {
                 if v != "off" && v != "auto" {
                     return Err(format!("invalid --fast-path '{v}' (expected auto|off)"));
                 }
-                // Phase 2B-1 implements the legacy host-routed path only.
+                cli.fast_path = v;
             }
             "-h" | "--help" => {
                 println!(
-                    "synthetic MoE GPU bench: --preset tiny|mid|large --mode decode|prefill|multi-slot --slots N --format raw|f16 --cache-frac PCT[,PCT] --runs N --prompt-len N --decode-tokens N --context N --fixture-dir DIR --json"
+                    "synthetic MoE GPU bench: --preset tiny|mid|large --mode decode|prefill|multi-slot --slots N --format raw|f16 --cache-frac PCT[,PCT] --runs N --prompt-len N --decode-tokens N --context N --fast-path auto|off --fixture-dir DIR --json"
                 );
                 std::process::exit(0);
             }
@@ -481,6 +484,11 @@ fn run() -> Result<(), String> {
                 kv_page_kib: None,
                 moe_expert_cache_mib: Some(cache_mib),
                 moe_expert_format: format_mode,
+                moe_fast_path: if cli.fast_path == "off" {
+                    MoeFastPath::Off
+                } else {
+                    MoeFastPath::Auto
+                },
             };
             let engine = Engine::load(&model_path, options)
                 .map_err(|e| format!("load synthetic fixture: {e}"))?;
@@ -585,10 +593,11 @@ fn run() -> Result<(), String> {
             let med_plan_ms = median(records.iter().map(|r| ms(r.perf.host_plan_ns)).collect());
             let first = &records[0].cache;
             let label = format!(
-                "SYNTHETIC preset={} mode={} format={} slots={} cache_frac={}% pool_mib={} requested_pool_slots={} effective_pool_slots={}/{} upload_ring={}slots/{}KiB total_cache_mib={:.2} key_bytes={}",
+                "SYNTHETIC preset={} mode={} format={} fast_path={} slots={} cache_frac={}% pool_mib={} requested_pool_slots={} effective_pool_slots={}/{} upload_ring={}slots/{}KiB total_cache_mib={:.2} key_bytes={}",
                 spec.name,
                 mode,
                 cli.format,
+                cli.fast_path,
                 slots,
                 frac,
                 cache_mib,
@@ -647,6 +656,7 @@ fn run() -> Result<(), String> {
                     "preset": spec.name,
                     "mode": mode,
                     "format": cli.format,
+                    "fast_path": cli.fast_path,
                     "slots": slots,
                     "cache_frac_pct": frac,
                     "pool_cache_mib": cache_mib,
@@ -718,7 +728,7 @@ fn run() -> Result<(), String> {
             serde_json::to_string_pretty(&json!({
                 "tool": "moe_cache_bench",
                 "synthetic": true,
-                "phase": "2B-1",
+                "phase": "2B-2",
                 "results": json_results,
             }))
             .map_err(|e| e.to_string())?
