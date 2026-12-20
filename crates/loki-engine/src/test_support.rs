@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use loki_gguf::builder::GgufBuilder;
-use loki_gguf::{GgmlType, GgufFile, Value};
+use loki_gguf::{f32_to_f16, GgmlType, GgufFile, Value};
 
 use crate::config::ModelConfig;
 
@@ -38,6 +38,17 @@ pub(crate) struct TinyMoeSpec {
     pub expert_gate_ty: Option<GgmlType>,
     pub expert_up_ty: Option<GgmlType>,
     pub expert_down_ty: Option<GgmlType>,
+    /// Optional per-layer expert type overrides `(layer, gate, up, down)`;
+    /// later entries for the same layer win. Used to test mixed types across
+    /// layers (must be uniform for raw storage).
+    pub layer_expert_types: Vec<(usize, GgmlType, GgmlType, GgmlType)>,
+    /// Patch encoded Q6_K expert blocks so sub-block scales include negative
+    /// i8 values (`>= 128` raw bytes), exercising sign extension in raw kernels.
+    pub raw_q6k_negative_scales: bool,
+    /// Replace encoded expert tensor data with handcrafted raw GGML blocks
+    /// (zero d blocks, negative Q6_K scales, high qh bits, etc.) independent of
+    /// the in-repo encoders.
+    pub handcrafted_raw_blocks: bool,
     pub qk_norm: bool,
     /// Adds an `ffn_gate_shexp.weight` tensor (expected to be rejected).
     pub shared_expert: bool,
@@ -66,6 +77,9 @@ impl TinyMoeSpec {
             expert_gate_ty: None,
             expert_up_ty: None,
             expert_down_ty: None,
+            layer_expert_types: Vec::new(),
+            raw_q6k_negative_scales: false,
+            handcrafted_raw_blocks: false,
             qk_norm: arch == "qwen3moe",
             shared_expert: false,
             seed: 0x5EED_1234,
@@ -82,6 +96,30 @@ impl TinyMoeSpec {
         self.expert_gate_ty = Some(gate);
         self.expert_up_ty = Some(up);
         self.expert_down_ty = Some(down);
+        self
+    }
+
+    /// Override expert tensor types for one layer only.
+    pub(crate) fn with_layer_expert_types(
+        mut self,
+        layer: usize,
+        gate: GgmlType,
+        up: GgmlType,
+        down: GgmlType,
+    ) -> Self {
+        self.layer_expert_types.push((layer, gate, up, down));
+        self
+    }
+
+    /// Patch Q6_K expert blocks to include negative i8 sub-block scales.
+    pub(crate) fn with_q6k_negative_scales(mut self) -> Self {
+        self.raw_q6k_negative_scales = true;
+        self
+    }
+
+    /// Use handcrafted raw GGML blocks (independent of the in-repo encoders).
+    pub(crate) fn with_handcrafted_raw_blocks(mut self) -> Self {
+        self.handcrafted_raw_blocks = true;
         self
     }
 
@@ -121,12 +159,37 @@ impl TinyMoeSpec {
         down_ty: GgmlType,
     ) -> Self {
         let needs_k = gate_ty.block_size() == 256 || down_ty.block_size() == 256;
+        let (e, ffe) = if needs_k { (256, 256) } else { (64, 128) };
+        Self::raw_moe_with_dims(arch, gate_ty, up_ty, down_ty, e, ffe)
+    }
+
+    /// Raw-quant MoE fixture with explicit `n_embd`/`n_ff_expert` dimensions
+    /// (multi-block K-quant rows or padded 32-value-block rows).
+    pub(crate) fn raw_moe_with_dims(
+        arch: &'static str,
+        gate_ty: GgmlType,
+        up_ty: GgmlType,
+        down_ty: GgmlType,
+        n_embd: usize,
+        n_ff_expert: usize,
+    ) -> Self {
+        let needs_k =
+            gate_ty.block_size() == 256 || up_ty.block_size() == 256 || down_ty.block_size() == 256;
         let mut s = if needs_k {
             Self::q4k(arch)
         } else {
             Self::small(arch, GgmlType::F32)
         };
         s.source_ty = GgmlType::F32;
+        let key_len = if needs_k { 64 } else { 32 };
+        assert!(
+            n_embd % key_len == 0,
+            "raw fixture n_embd {n_embd} must be divisible by key_len {key_len}"
+        );
+        s.n_embd = n_embd;
+        s.n_ff_expert = n_ff_expert;
+        s.n_head = n_embd / key_len;
+        s.n_head_kv = s.n_head;
         s.expert_gate_ty = Some(gate_ty);
         s.expert_up_ty = Some(up_ty);
         s.expert_down_ty = Some(down_ty);
@@ -175,6 +238,122 @@ fn str_array(values: Vec<String>) -> Value {
         ty: 8,
         values: values.into_iter().map(Value::String).collect(),
     }
+}
+
+/// Handcrafted raw GGML block for kernel-vs-`quant.rs` tests, independent of
+/// the in-repo quantizer: includes blocks with zero `d`, negative Q6_K scales,
+/// high `qh` bits, and extreme signed values. Every 4th block (`idx % 4 == 3`)
+/// has `d = 0` (all-zero dequantized values).
+fn handcrafted_raw_block(ty: GgmlType, block_idx: usize) -> Result<Vec<u8>, String> {
+    let zero_d = block_idx % 4 == 3;
+    let mut blk = vec![0u8; ty.type_size()];
+    let put_f16 = |blk: &mut [u8], off: usize, v: f32| {
+        blk[off..off + 2].copy_from_slice(&f32_to_f16(v).to_le_bytes());
+    };
+    match ty {
+        GgmlType::Q4_K => {
+            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.0008 });
+            put_f16(&mut blk, 2, if zero_d { 0.0 } else { 0.0003 });
+            let scales = [
+                0x12u8, 0x23, 0x34, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x0F, 0xF0, 0x55,
+            ];
+            blk[4..16].copy_from_slice(&scales);
+            for (i, b) in blk[16..144].iter_mut().enumerate() {
+                *b = ((i * 37 + block_idx * 53 + 11) & 0xff) as u8;
+            }
+        }
+        GgmlType::Q5_K => {
+            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.0006 });
+            put_f16(&mut blk, 2, if zero_d { 0.0 } else { 0.0002 });
+            let scales = [
+                0x21u8, 0x43, 0x65, 0x07, 0x89, 0xAB, 0xCD, 0xEF, 0x19, 0x2A, 0x3B, 0x4C,
+            ];
+            blk[4..16].copy_from_slice(&scales);
+            let qh = [
+                0xFFu8, 0xAA, 0x55, 0xF0, 0x0F, 0x81, 0x7E, 0xDB, 0x24, 0xC3, 0x5A, 0xA5, 0x99,
+                0x66, 0x3C, 0xC3,
+            ];
+            for (i, b) in blk[16..48].iter_mut().enumerate() {
+                *b = qh[(i + block_idx) % qh.len()];
+            }
+            for (i, b) in blk[48..176].iter_mut().enumerate() {
+                *b = ((i * 29 + block_idx * 71 + 7) & 0xff) as u8;
+            }
+        }
+        GgmlType::Q6_K => {
+            for (i, b) in blk[0..128].iter_mut().enumerate() {
+                *b = ((i * 29 + block_idx * 13 + 5) & 0xff) as u8;
+            }
+            let qh = [
+                0xFFu8, 0xAA, 0x55, 0x00, 0xE4, 0x1B, 0x39, 0x93, 0x6C, 0xC3, 0x5A, 0xA5, 0x0F,
+                0xF0, 0x81, 0x7E,
+            ];
+            for (i, b) in blk[128..192].iter_mut().enumerate() {
+                *b = qh[(i + block_idx) % qh.len()];
+            }
+            // Mix negative i8 scales (0x80..0xFF) and positive scales.
+            let sc = [
+                0xFFu8, 0xFE, 0x80, 0x81, 0xC0, 0xBF, 0x9A, 0xE5, 0xFF, 0x80, 0x01, 0x7F, 0xFE,
+                0x82, 0xCC, 0xF0,
+            ];
+            blk[192..208].copy_from_slice(&sc);
+            put_f16(&mut blk, 208, if zero_d { 0.0 } else { 0.0002 });
+        }
+        GgmlType::Q8_0 => {
+            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.002 });
+            let qs: [i8; 8] = [-128, -127, -64, -1, 0, 1, 63, 127];
+            for (i, l) in blk[2..34].iter_mut().enumerate() {
+                *l = qs[(i + block_idx) % qs.len()] as u8;
+            }
+        }
+        GgmlType::Q4_0 => {
+            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.01 });
+            let qs = [
+                0x00u8, 0xFF, 0x88, 0x77, 0x0F, 0xF0, 0x5A, 0xA5, 0x3C, 0xC3, 0x11, 0xEE, 0x99,
+                0x66, 0x24, 0xDB,
+            ];
+            for (i, b) in blk[2..18].iter_mut().enumerate() {
+                *b = qs[(i + block_idx) % qs.len()];
+            }
+        }
+        GgmlType::Q5_0 => {
+            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.002 });
+            let qh: u32 = if block_idx % 2 == 0 {
+                0xAAAA_5555
+            } else {
+                0x1234_FEDC
+            };
+            blk[2..6].copy_from_slice(&qh.to_le_bytes());
+            let qs = [
+                0xFFu8, 0x00, 0xAA, 0x55, 0x0F, 0xF0, 0x81, 0x7E, 0x12, 0x34, 0x56, 0x78, 0x9A,
+                0xBC, 0xDE, 0xF0,
+            ];
+            for (i, b) in blk[6..22].iter_mut().enumerate() {
+                *b = qs[(i + block_idx) % qs.len()];
+            }
+        }
+        other => {
+            return Err(format!(
+                "handcrafted raw blocks unsupported for GGML type {other:?}"
+            ));
+        }
+    }
+    Ok(blk)
+}
+
+fn handcrafted_raw_tensor(ty: GgmlType, numel: usize) -> Result<Vec<u8>, String> {
+    let bs = ty.block_size();
+    if numel % bs != 0 {
+        return Err(format!(
+            "handcrafted raw tensor numel {numel} is not a multiple of {ty:?} block size {bs}"
+        ));
+    }
+    let blocks = numel / bs;
+    let mut out = Vec::with_capacity(blocks * ty.type_size());
+    for b in 0..blocks {
+        out.extend_from_slice(&handcrafted_raw_block(ty, b)?);
+    }
+    Ok(out)
 }
 
 fn build_tiny_moe_gguf(spec: &TinyMoeSpec) -> Result<Vec<u8>, String> {
@@ -268,6 +447,30 @@ fn build_tiny_moe_gguf(spec: &TinyMoeSpec) -> Result<Vec<u8>, String> {
         |b: &mut GgufBuilder, name: &str, dims: &[u64], values: &[f32]| -> Result<(), String> {
             add_typed_tensor(b, name, dims, values, spec.source_ty)
         };
+    let add_expert_tensor = |b: &mut GgufBuilder,
+                             name: &str,
+                             dims: &[u64],
+                             values: &[f32],
+                             ty: GgmlType|
+     -> Result<(), String> {
+        let data = if spec.handcrafted_raw_blocks {
+            handcrafted_raw_tensor(ty, values.len()).map_err(|e| format!("tensor '{name}': {e}"))?
+        } else {
+            let mut data = loki_gguf::quant_convert::encode_f32(values, ty)
+                .map_err(|e| format!("tensor '{name}': {e}"))?;
+            if ty == GgmlType::Q6_K && spec.raw_q6k_negative_scales {
+                let neg = [0xFFu8, 0xFE, 0x80, 0x81, 0xC0, 0xBF, 0xFF, 0xFD];
+                for (bi, blk) in data.chunks_exact_mut(210).enumerate() {
+                    for i in 0..16 {
+                        blk[192 + i] = neg[(i + bi) % neg.len()];
+                    }
+                }
+            }
+            data
+        };
+        b.add_tensor(name, dims, ty, data);
+        Ok(())
+    };
     let add_vec_tensor = |b: &mut GgufBuilder, name: &str, values: &[f32]| -> Result<(), String> {
         b.add_f32_tensor(name, &[values.len() as u64], GgmlType::F32, values)
             .map(|_| ())
@@ -343,24 +546,33 @@ fn build_tiny_moe_gguf(spec: &TinyMoeSpec) -> Result<Vec<u8>, String> {
             &seeded_values(e * ne, lseed ^ 0x40, 0.25),
         )?;
         let exps = e * ffe * ne;
-        let expert_gate_ty = spec.expert_gate_ty.unwrap_or(spec.source_ty);
-        let expert_up_ty = spec.expert_up_ty.unwrap_or(spec.source_ty);
-        let expert_down_ty = spec.expert_down_ty.unwrap_or(spec.source_ty);
-        add_typed_tensor(
+        let (default_gate_ty, default_up_ty, default_down_ty) = (
+            spec.expert_gate_ty.unwrap_or(spec.source_ty),
+            spec.expert_up_ty.unwrap_or(spec.source_ty),
+            spec.expert_down_ty.unwrap_or(spec.source_ty),
+        );
+        let (expert_gate_ty, expert_up_ty, expert_down_ty) = spec
+            .layer_expert_types
+            .iter()
+            .rev()
+            .find(|(layer, _, _, _)| *layer == l)
+            .map(|&(_, g, u, d)| (g, u, d))
+            .unwrap_or((default_gate_ty, default_up_ty, default_down_ty));
+        add_expert_tensor(
             &mut b,
             &p("ffn_gate_exps.weight"),
             &[e as u64, ffe as u64, ne as u64],
             &seeded_values(exps, lseed ^ 0x51, 0.10),
             expert_gate_ty,
         )?;
-        add_typed_tensor(
+        add_expert_tensor(
             &mut b,
             &p("ffn_up_exps.weight"),
             &[e as u64, ffe as u64, ne as u64],
             &seeded_values(exps, lseed ^ 0x52, 0.10),
             expert_up_ty,
         )?;
-        add_typed_tensor(
+        add_expert_tensor(
             &mut b,
             &p("ffn_down_exps.weight"),
             &[ffe as u64, e as u64, ne as u64],

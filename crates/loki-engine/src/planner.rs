@@ -848,7 +848,9 @@ pub fn plan_moe_gpu_layers_with_format(
         budget_bytes,
     )?;
     let mut mp = plan_moe_from_components(&input, layout.slot_bytes, cfg.n_expert, requested_mib)?;
-    mp.plan.moe_storage = Some(storage);
+    // A 0-GPU-layer Auto plan uses only CPU layers: do not carry/print raw
+    // expert storage for experts that will never be resident on the GPU.
+    mp.plan.moe_storage = (mp.plan.gpu_layers > 0).then_some(storage);
     Ok(mp)
 }
 
@@ -1968,6 +1970,48 @@ mod tests {
         assert_eq!(
             packed_auto.plan.moe_storage,
             Some(ExpertStorageMode::Packed(GpuWeightFormat::F16))
+        );
+    }
+
+    #[test]
+    fn planner_moe_raw_zero_gpu_layer_plan_does_not_carry_raw_storage() {
+        use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
+        let spec = TinyMoeSpec::raw_moe_with_dims(
+            "qwen3moe",
+            GgmlType::Q4_K,
+            GgmlType::Q4_K,
+            GgmlType::Q6_K,
+            512,
+            768,
+        );
+        let (gguf, cfg) = write_tiny_moe_model_in_memory("planner-moe-raw-zero", &spec);
+        // 1 MiB cannot fit even one GPU layer of dense attention weights.
+        let plan = plan_moe_gpu_layers_with_format(
+            &gguf,
+            &cfg,
+            64,
+            1,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            1,
+            None,
+            MoeExpertFormat::Auto,
+        )
+        .unwrap();
+        assert_eq!(plan.plan.gpu_layers, 0);
+        assert_eq!(plan.cache_bytes, 0);
+        assert_eq!(plan.plan.moe_cache_bytes, None);
+        assert_eq!(
+            plan.plan.moe_storage, None,
+            "0-layer Auto CPU plan must not claim raw expert storage"
+        );
+        let breakdown = plan.plan.breakdown();
+        assert!(!breakdown.contains("moe experts raw"), "{breakdown}");
+        assert!(!breakdown.contains("moe cache"), "{breakdown}");
+        assert!(
+            !plan.plan.summary().contains("raw"),
+            "{}",
+            plan.plan.summary()
         );
     }
 }

@@ -714,6 +714,13 @@ mod tests {
     }
 
     fn write_tiny_moe_serve_model(path: &std::path::Path) {
+        write_tiny_moe_serve_model_with_expert_ty(path, loki_gguf::GgmlType::F32);
+    }
+
+    fn write_tiny_moe_serve_model_with_expert_ty(
+        path: &std::path::Path,
+        expert_ty: loki_gguf::GgmlType,
+    ) {
         use loki_gguf::{GgmlType, GgufBuilder, Value};
         const N_VOCAB: usize = 64;
         const E: usize = 64;
@@ -792,6 +799,9 @@ mod tests {
             b.add_f32_tensor(name, dims, GgmlType::F32, &values)
                 .unwrap();
         };
+        let add_expert = |b: &mut GgufBuilder, name: &str, dims: &[u64], values: Vec<f32>| {
+            b.add_f32_tensor(name, dims, expert_ty, &values).unwrap();
+        };
         let q_dim = N_HEAD * KEY_LEN;
         let kv_dim = N_HEAD_KV * KEY_LEN;
         let v_dim = N_HEAD_KV * VALUE_LEN;
@@ -845,19 +855,19 @@ mod tests {
                 lv(E * N_EXPERT, 10),
             );
             let experts = E * N_FF_EXPERT * N_EXPERT;
-            add(
+            add_expert(
                 &mut b,
                 &p("ffn_gate_exps.weight"),
                 &[E as u64, N_FF_EXPERT as u64, N_EXPERT as u64],
                 lv(experts, 7),
             );
-            add(
+            add_expert(
                 &mut b,
                 &p("ffn_up_exps.weight"),
                 &[E as u64, N_FF_EXPERT as u64, N_EXPERT as u64],
                 lv(experts, 8),
             );
-            add(
+            add_expert(
                 &mut b,
                 &p("ffn_down_exps.weight"),
                 &[N_FF_EXPERT as u64, E as u64, N_EXPERT as u64],
@@ -992,6 +1002,92 @@ mod tests {
         }
         drop(app);
         drop(cpu_state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn props_reports_raw_moe_cache_for_raw_experts() {
+        use loki_engine::{
+            Device, Engine, EngineOptions, GpuLayers, GpuWeightFormat, KvCacheType,
+            MoeExpertFormat, SpeculativeMode,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "loki-serve-moe-raw-props-{}-{}",
+            std::process::id(),
+            n
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let model = root.join("tiny-moe-raw.gguf");
+        write_tiny_moe_serve_model_with_expert_ty(&model, loki_gguf::GgmlType::Q8_0);
+        if loki_engine::gpu_headless::open().is_none() {
+            eprintln!("skipping GPU raw MoE /props check: no usable wgpu adapter");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let options = EngineOptions {
+            context_size: Some(64),
+            device: Device::Gpu,
+            max_slots: 1,
+            prompt_cache: false,
+            gpu_weights: GpuWeightFormat::F16,
+            gpu_layers: GpuLayers::All,
+            kv_type: KvCacheType::F16,
+            vram_budget_mib: None,
+            speculative: SpeculativeMode::Off,
+            draft_model: None,
+            draft_max: loki_engine::DEFAULT_DRAFT_MAX,
+            prompt_cache_dir: None,
+            kv_page_dir: None,
+            kv_pool_mib: None,
+            kv_page_kib: None,
+            moe_expert_cache_mib: Some(1),
+            moe_expert_format: MoeExpertFormat::Auto,
+        };
+        let engine = Engine::load(&model, options).expect("raw MoE engine load");
+        let stats = engine
+            .moe_cache_stats()
+            .expect("raw GPU MoE engine must expose stats");
+        assert_eq!(stats.storage.as_deref(), Some("raw"));
+        assert_eq!(stats.expert_format.as_deref(), Some("Q8_0/Q8_0"));
+        assert_eq!(stats.gate_type.as_deref(), Some("Q8_0"));
+        assert_eq!(stats.down_type.as_deref(), Some("Q8_0"));
+        let slot_bytes = stats.slot_bytes.expect("raw slot_bytes");
+        assert_eq!(slot_bytes, 26_112);
+        assert_eq!(stats.slots, 16);
+        let cfg = ServerConfig {
+            context_size: Some(64),
+            moe_expert_cache_mib: Some(1),
+            moe_expert_format: MoeExpertFormat::Auto,
+            ..config_for_test(&model, Device::Gpu)
+        };
+        let state = AppState::new(cfg);
+        state.set_engine(engine);
+        let app = router(state.clone());
+        let (status, _, body) = call(
+            &app,
+            Request::builder()
+                .uri("/props")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let mc = v
+            .get("moe_cache")
+            .expect("/props must include moe_cache for raw GPU MoE");
+        assert_eq!(mc["storage"], "raw");
+        assert_eq!(mc["expert_format"], "Q8_0/Q8_0");
+        assert_eq!(mc["gate_type"], "Q8_0");
+        assert_eq!(mc["down_type"], "Q8_0");
+        assert_eq!(mc["slot_bytes"], slot_bytes);
+        assert_eq!(mc["slots"], 16);
+        assert!(mc["poisoned"].is_null());
+        drop(app);
+        drop(state);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

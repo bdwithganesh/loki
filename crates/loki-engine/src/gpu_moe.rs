@@ -343,6 +343,8 @@ pub(crate) struct MoeCacheState {
     pub poisoned: Option<String>,
     #[cfg(test)]
     test_fail_pack: Option<String>,
+    #[cfg(test)]
+    test_fail_copy: Option<String>,
 }
 
 /// Shared MoE state: sharded expert pool, LRU cache, pipelines and source mmap.
@@ -588,6 +590,8 @@ impl GpuMoe {
                 poisoned: None,
                 #[cfg(test)]
                 test_fail_pack: None,
+                #[cfg(test)]
+                test_fail_copy: None,
             }),
             first_layer,
             gpu_layers,
@@ -641,6 +645,24 @@ impl GpuMoe {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.test_fail_pack = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_copy_failure(&self, msg: Option<String>) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.test_fail_copy = msg;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_test_copy_failure(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.test_fail_copy = None;
     }
 }
 
@@ -854,6 +876,24 @@ impl GpuShared {
             moe.clear_test_pack_failure();
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_moe_copy_failure(&self, msg: Option<String>) -> bool {
+        match self.moe.as_ref() {
+            Some(moe) => {
+                moe.set_test_copy_failure(msg);
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_test_moe_copy_failure(&self) {
+        if let Some(moe) = self.moe.as_ref() {
+            moe.clear_test_copy_failure();
+        }
+    }
 }
 
 impl GpuRunner {
@@ -996,6 +1036,8 @@ impl GpuRunner {
                     "MoE expert cache pack failed: {err}"
                 )));
             }
+            #[cfg(test)]
+            let injected_copy_error = cache_state.test_fail_copy.take();
             let keys: Vec<u32> = wave
                 .iter()
                 .map(|g| base_key.checked_add(g.expert).unwrap_or(u32::MAX))
@@ -1023,13 +1065,19 @@ impl GpuRunner {
                             &tensors,
                             &mut cache_state.pack_scratch,
                         ),
-                        ExpertStorageMode::Raw(_) => copy_expert_raw(
-                            cfg,
-                            &layout,
-                            expert,
-                            &tensors,
-                            &mut cache_state.pack_scratch,
-                        ),
+                        ExpertStorageMode::Raw(_) => {
+                            #[cfg(test)]
+                            if let Some(err) = &injected_copy_error {
+                                return Err(EngineError::Inference(err.clone()));
+                            }
+                            copy_expert_raw(
+                                cfg,
+                                &layout,
+                                expert,
+                                &tensors,
+                                &mut cache_state.pack_scratch,
+                            )
+                        }
                     }
                 })();
                 if let Err(err) = pack_result {
@@ -3066,14 +3114,24 @@ mod tests_raw {
     use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
     use loki_gguf::GgmlType;
 
-    pub(super) const RAW_CASES: [(&str, GgmlType, GgmlType); 7] = [
-        ("raw-q4k", GgmlType::Q4_K, GgmlType::Q4_K),
-        ("raw-q5k", GgmlType::Q5_K, GgmlType::Q5_K),
-        ("raw-q6k", GgmlType::Q6_K, GgmlType::Q6_K),
-        ("raw-mixed-q4k-q6k", GgmlType::Q4_K, GgmlType::Q6_K),
-        ("raw-q8_0", GgmlType::Q8_0, GgmlType::Q8_0),
-        ("raw-q4_0", GgmlType::Q4_0, GgmlType::Q4_0),
-        ("raw-q5_0", GgmlType::Q5_0, GgmlType::Q5_0),
+    // Dimension coverage: K-quant cases use e=512 / ffe=768 (gate/up 2 blocks,
+    // down 3 blocks; Q6_K rows 420 B / 630 B with odd-block unaligned byte
+    // offsets and row-end padding); 32-value-block cases use e=ffe=96
+    // (Q8_0/Q4_0/Q5_0 rows 102/54/66 B padded to 26/14/17 words).
+    pub(super) const RAW_CASES: [(&str, GgmlType, GgmlType, usize, usize); 7] = [
+        ("raw-q4k", GgmlType::Q4_K, GgmlType::Q4_K, 512, 768),
+        ("raw-q5k", GgmlType::Q5_K, GgmlType::Q5_K, 512, 768),
+        ("raw-q6k", GgmlType::Q6_K, GgmlType::Q6_K, 512, 768),
+        (
+            "raw-mixed-q4k-q6k",
+            GgmlType::Q4_K,
+            GgmlType::Q6_K,
+            512,
+            768,
+        ),
+        ("raw-q8_0", GgmlType::Q8_0, GgmlType::Q8_0, 96, 96),
+        ("raw-q4_0", GgmlType::Q4_0, GgmlType::Q4_0, 96, 96),
+        ("raw-q5_0", GgmlType::Q5_0, GgmlType::Q5_0, 96, 96),
     ];
 
     fn expected_kind(gate: GgmlType, down: GgmlType) -> RawExpertKind {
@@ -3083,7 +3141,7 @@ mod tests_raw {
         }
     }
 
-    fn top2_margin(v: &[f32]) -> f32 {
+    pub(super) fn top2_margin(v: &[f32]) -> f32 {
         let mut best = f32::NEG_INFINITY;
         let mut second = f32::NEG_INFINITY;
         for &x in v {
@@ -3095,6 +3153,29 @@ mod tests_raw {
             }
         }
         best - second
+    }
+
+    /// Argmax/greedy parity: a mismatch is allowed only for a near tie where
+    /// both CPU and GPU top-2 margins are <= min(5e-3, 2 * max_abs_diff).
+    pub(super) fn assert_argmax_close(
+        what: &str,
+        cpu: &[f32],
+        gpu: &[f32],
+        max_abs_diff: f32,
+    ) -> bool {
+        let ct = greedy_argmax(cpu);
+        let gt = greedy_argmax(gpu);
+        if ct == gt {
+            return true;
+        }
+        let limit = 5e-3f32.min(2.0 * max_abs_diff);
+        let cm = top2_margin(cpu);
+        let gm = top2_margin(gpu);
+        assert!(
+            cm <= limit && gm <= limit,
+            "{what}: argmax mismatch cpu={ct} gpu={gt} (cpu margin {cm}, gpu margin {gm}, limit {limit}, max diff {max_abs_diff})"
+        );
+        false
     }
 
     #[test]
@@ -3109,8 +3190,9 @@ mod tests_raw {
         let decode = decode_tokens(6);
         let kv = KvCacheType::F16;
         let fmt = GpuWeightFormat::F16;
-        for (tag, gate_ty, down_ty) in RAW_CASES {
-            let spec = TinyMoeSpec::raw_moe("qwen3moe", gate_ty, gate_ty, down_ty);
+        for (tag, gate_ty, down_ty, e, ffe) in RAW_CASES {
+            let spec =
+                TinyMoeSpec::raw_moe_with_dims("qwen3moe", gate_ty, gate_ty, down_ty, e, ffe);
             let (gguf, cfg) = write_tiny_moe_model_in_memory(tag, &spec);
             let gguf = Arc::new(gguf);
             let storage = resolve_expert_storage(&gguf, &cfg, MoeExpertFormat::Auto, fmt).unwrap();
@@ -3195,17 +3277,10 @@ mod tests_raw {
                 .map(|(a, b)| (a - b).abs())
                 .fold(0f32, f32::max);
             assert!(
-                pre_diff <= 2e-2,
-                "{tag}: raw GPU vs CPU prefill max diff {pre_diff} > 2e-2"
+                pre_diff <= 1e-2,
+                "{tag}: raw GPU vs CPU prefill max diff {pre_diff} > 1e-2"
             );
-            let cpu_pre_argmax = greedy_argmax(&cpu_pre);
-            if cpu_pre_argmax != greedy_argmax(&pre_ref) {
-                assert!(
-                    top2_margin(&cpu_pre) <= 5e-3,
-                    "{tag}: prefill argmax differs without a near tie (margin {})",
-                    top2_margin(&cpu_pre)
-                );
-            }
+            assert_argmax_close(&format!("{tag}: prefill"), &cpu_pre, &pre_ref, pre_diff);
             let mut max_dec_diff = 0f32;
             for (step, &dtok) in decode.iter().enumerate() {
                 let pos = prompt.len() + step;
@@ -3218,18 +3293,10 @@ mod tests_raw {
                     .fold(0f32, f32::max);
                 max_dec_diff = max_dec_diff.max(d);
                 assert!(
-                    d <= 5e-2,
-                    "{tag}: raw GPU vs CPU decode {step} max diff {d} > 5e-2"
+                    d <= 1.5e-2,
+                    "{tag}: raw GPU vs CPU decode {step} max diff {d} > 1.5e-2"
                 );
-                let ct = greedy_argmax(&cl);
-                let gt = greedy_argmax(gl);
-                if ct != gt {
-                    let margin = top2_margin(&cl);
-                    assert!(
-                        margin <= 5e-3,
-                        "{tag}: decode {step} argmax differs without a near tie (margin {margin})"
-                    );
-                }
+                assert_argmax_close(&format!("{tag}: decode {step}"), &cl, gl, d);
             }
             // Greedy-token generation parity: feed the same greedily chosen
             // tokens to fresh CPU/GPU runners step by step.
@@ -3237,15 +3304,18 @@ mod tests_raw {
             let mut gpu_g = full.create_runner(0).unwrap();
             let cpu_pre_g = cpu_g.prefill_batch(&prompt, 0, true).unwrap().unwrap();
             let gpu_pre_g = gpu_g.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
-            let cpu_g_pre_argmax = greedy_argmax(&cpu_pre_g);
-            if cpu_g_pre_argmax != greedy_argmax(&gpu_pre_g) {
-                assert!(
-                    top2_margin(&cpu_pre_g) <= 5e-3,
-                    "{tag}: greedy prefill argmax differs without a near tie (margin {})",
-                    top2_margin(&cpu_pre_g)
-                );
-            }
-            let mut tok = cpu_g_pre_argmax;
+            let pre_g_diff = cpu_pre_g
+                .iter()
+                .zip(gpu_pre_g.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert_argmax_close(
+                &format!("{tag}: greedy prefill"),
+                &cpu_pre_g,
+                &gpu_pre_g,
+                pre_g_diff,
+            );
+            let mut tok = greedy_argmax(&cpu_pre_g);
             let mut greedy_eq = 0usize;
             for step in 0..6usize {
                 let pos = prompt.len() + step;
@@ -3257,27 +3327,21 @@ mod tests_raw {
                     .map(|(a, b)| (a - b).abs())
                     .fold(0f32, f32::max);
                 assert!(
-                    d <= 5e-2,
-                    "{tag}: greedy parity step {step} max diff {d} > 5e-2"
+                    d <= 1.5e-2,
+                    "{tag}: greedy parity step {step} max diff {d} > 1.5e-2"
                 );
-                let ct = greedy_argmax(&cl);
-                let gt = greedy_argmax(&gl);
-                if ct == gt {
+                if assert_argmax_close(&format!("{tag}: greedy step {step}"), &cl, &gl, d) {
                     greedy_eq += 1;
                 } else {
-                    let margin = top2_margin(&cl);
                     eprintln!(
-                        "{tag}: near-tie greedy mismatch step {step} (margin {margin}, max diff {d})"
-                    );
-                    assert!(
-                        margin <= 5e-3,
-                        "{tag}: greedy token mismatch at step {step} without a near tie (margin {margin})"
+                        "{tag}: near-tie greedy mismatch step {step} (max diff {d}, limit {})",
+                        5e-3f32.min(2.0 * d)
                     );
                 }
-                tok = ct;
+                tok = greedy_argmax(&cl);
             }
             assert!(
-                greedy_eq >= 4,
+                greedy_eq >= 5,
                 "{tag}: only {greedy_eq}/6 greedy tokens matched"
             );
             eprintln!(
@@ -3293,7 +3357,7 @@ mod tests_raw {
 #[cfg(test)]
 mod tests_raw_more {
     use super::tests::*;
-    use super::tests_raw::RAW_CASES;
+    use super::tests_raw::{assert_argmax_close, RAW_CASES};
     use super::*;
     use crate::config::{KvCacheType, MoeExpertFormat};
     use crate::forward::Runner;
@@ -3314,8 +3378,10 @@ mod tests_raw_more {
         tag: &str,
         gate: GgmlType,
         down: GgmlType,
+        e: usize,
+        ffe: usize,
     ) -> (Arc<GgufFile>, ModelConfig, ExpertStorageMode) {
-        let spec = TinyMoeSpec::raw_moe("qwen3moe", gate, gate, down);
+        let spec = TinyMoeSpec::raw_moe_with_dims("qwen3moe", gate, gate, down, e, ffe);
         let (gguf, cfg) = write_tiny_moe_model_in_memory(tag, &spec);
         let gguf = Arc::new(gguf);
         let storage =
@@ -3323,20 +3389,6 @@ mod tests_raw_more {
                 .unwrap();
         assert_eq!(storage, ExpertStorageMode::Raw(raw_kind(gate, down)));
         (gguf, cfg, storage)
-    }
-
-    fn top2_margin(v: &[f32]) -> f32 {
-        let mut best = f32::NEG_INFINITY;
-        let mut second = f32::NEG_INFINITY;
-        for &x in v {
-            if x > best {
-                second = best;
-                best = x;
-            } else if x > second {
-                second = x;
-            }
-        }
-        best - second
     }
 
     #[test]
@@ -3352,8 +3404,8 @@ mod tests_raw_more {
         let decode = decode_tokens(4);
         let prefix = prompt_tokens(6);
         let drafts = decode_tokens(8);
-        for (tag, gate_ty, down_ty) in RAW_CASES {
-            let (gguf, cfg, storage) = fixture(tag, gate_ty, down_ty);
+        for (tag, gate_ty, down_ty, e, ffe) in RAW_CASES {
+            let (gguf, cfg, storage) = fixture(tag, gate_ty, down_ty, e, ffe);
             let layout = ExpertSlotLayout::from_storage(&cfg, storage).unwrap();
             for kv in [KvCacheType::F16, KvCacheType::Int8] {
                 let full = moe_shared_storage(
@@ -3415,14 +3467,69 @@ mod tests_raw_more {
                 let mut rt = tiny_v.create_runner(0).unwrap();
                 let rt_pre = rt.prefill_tokens(&prefix, 0, true).unwrap().unwrap();
                 assert_bits_eq(&rf_pre, &rt_pre, &format!("{tag} {kv:?} verify prefill"));
+                let mut cpu_verify_rows: Option<Vec<f32>> = None;
+                if kv == KvCacheType::F16 {
+                    // CPU parity on batch prefill + verify rows (a few rows),
+                    // not just GPU cache invariance.
+                    let mut cpu = Runner::new(Arc::clone(&gguf), cfg.clone(), 64, kv).unwrap();
+                    let cpu_pre = cpu.prefill_batch(&prefix, 0, true).unwrap().unwrap();
+                    let d = cpu_pre
+                        .iter()
+                        .zip(rf_pre.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0f32, f32::max);
+                    assert!(d <= 1e-2, "{tag} batch verify prefill CPU diff {d}");
+                    let _ =
+                        assert_argmax_close(&format!("{tag} verify prefill"), &cpu_pre, &rf_pre, d);
+                    cpu_verify_rows = Some(cpu.verify_batch(&drafts[..4], prefix.len()).unwrap());
+                    if tag == "raw-mixed-q4k-q6k" {
+                        let mut cpu_b =
+                            Runner::new(Arc::clone(&gguf), cfg.clone(), 64, kv).unwrap();
+                        let cpu_batch = cpu_b.prefill_batch(&prompt, 0, true).unwrap().unwrap();
+                        let bd = cpu_batch
+                            .iter()
+                            .zip(pre_ref.iter())
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0f32, f32::max);
+                        assert!(bd <= 2e-2, "{tag} chunked CPU batch prefill diff {bd}");
+                        let _ = assert_argmax_close(
+                            &format!("{tag} chunked batch prefill"),
+                            &cpu_batch,
+                            &pre_ref,
+                            bd,
+                        );
+                    }
+                }
+                let mut rows_f4: Option<Vec<f32>> = None;
                 for b in 1..=8usize {
                     let rows_f = rf.verify_tokens(&drafts[..b], prefix.len()).unwrap();
                     let rows_t = rt.verify_tokens(&drafts[..b], prefix.len()).unwrap();
                     assert_eq!(rows_f.len(), b * cfg.n_vocab);
                     assert_eq!(rows_t.len(), b * cfg.n_vocab);
                     assert_bits_eq(&rows_f, &rows_t, &format!("{tag} {kv:?} verify rows={b}"));
+                    if b == 4 {
+                        rows_f4 = Some(rows_f.clone());
+                    }
                     rf.rewind(prefix.len());
                     rt.rewind(prefix.len());
+                }
+                if let Some(cpu_rows) = cpu_verify_rows {
+                    let gpu_rows = rows_f4.expect("b=4 verify rows");
+                    assert_eq!(cpu_rows.len(), 4 * cfg.n_vocab);
+                    for row in 0..4 {
+                        let c = &cpu_rows[row * cfg.n_vocab..(row + 1) * cfg.n_vocab];
+                        let g = &gpu_rows[row * cfg.n_vocab..(row + 1) * cfg.n_vocab];
+                        let d = c
+                            .iter()
+                            .zip(g.iter())
+                            .map(|(a, b)| (a - b).abs())
+                            .fold(0f32, f32::max);
+                        assert!(
+                            d <= 1.5e-2,
+                            "{tag} verify row {row} CPU vs GPU diff {d} > 1.5e-2"
+                        );
+                        let _ = assert_argmax_close(&format!("{tag} verify row {row}"), c, g, d);
+                    }
                 }
                 let st_v = tiny_v.moe_cache_stats().unwrap();
                 assert!(
@@ -3446,8 +3553,8 @@ mod tests_raw_more {
         let kv = KvCacheType::F16;
         let prompt = prompt_tokens(14);
         let decode = decode_tokens(4);
-        for (tag, gate_ty, down_ty) in RAW_CASES {
-            let (gguf, cfg, storage) = fixture(tag, gate_ty, down_ty);
+        for (tag, gate_ty, down_ty, e, ffe) in RAW_CASES {
+            let (gguf, cfg, storage) = fixture(tag, gate_ty, down_ty, e, ffe);
             let slot = ExpertSlotLayout::from_storage(&cfg, storage)
                 .unwrap()
                 .slot_bytes;
@@ -3549,8 +3656,10 @@ mod tests_raw_more {
         let _serial = GPU_MOE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Mixed Q4_K gate/up + Q6_K down (target Q4_K_M-style layout).
-        let (gguf, cfg, storage) = fixture("raw-hybrid-snap", GgmlType::Q4_K, GgmlType::Q6_K);
+        // Mixed Q4_K gate/up + Q6_K down (target Q4_K_M-style layout) with
+        // multi-block rows: e=512 (2 blocks) and down cols ffe=768 (3 blocks).
+        let (gguf, cfg, storage) =
+            fixture("raw-hybrid-snap", GgmlType::Q4_K, GgmlType::Q6_K, 512, 768);
         let fmt = GpuWeightFormat::F16;
         let layout = ExpertSlotLayout::from_storage(&cfg, storage).unwrap();
         let prompt = prompt_tokens(6);
@@ -3595,19 +3704,26 @@ mod tests_raw_more {
             .zip(pre_ref.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0f32, f32::max);
-        assert!(max_pre <= 2e-2, "raw hybrid prefill diff {max_pre}");
-        assert_eq!(
-            greedy_argmax(&h_logits),
-            greedy_argmax(&pre_ref),
-            "raw hybrid prefill argmax"
-        );
+        assert!(max_pre <= 1e-2, "raw hybrid prefill diff {max_pre}");
+        let _ = assert_argmax_close("raw hybrid prefill", &h_logits, &pre_ref, max_pre);
         // Greedy-token parity: feed the same greedily chosen tokens to the
         // hybrid raw suffix runner and an all-GPU raw runner.
         let mut all_g = all.create_runner(0).unwrap();
         let all_pre = all_g.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
-        assert_eq!(greedy_argmax(&h_logits), greedy_argmax(&all_pre));
+        let d_all_pre = h_logits
+            .iter()
+            .zip(all_pre.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        let _ = assert_argmax_close(
+            "raw hybrid vs all-GPU prefill",
+            &h_logits,
+            &all_pre,
+            d_all_pre,
+        );
         let mut tok = greedy_argmax(&h_logits);
         let mut max_dec = 0f32;
+        let mut greedy_eq = 0usize;
         for step in 0..6usize {
             let pos = prompt.len() + step;
             let hidden = cpu.forward_prefix_hidden(tok, pos, prefix_layers).unwrap();
@@ -3624,18 +3740,18 @@ mod tests_raw_more {
                 .fold(0f32, f32::max);
             max_dec = max_dec.max(d);
             assert!(d <= 2e-2, "raw hybrid vs all-GPU step {step} diff {d}");
-            let ht = greedy_argmax(&hl);
-            let at = greedy_argmax(&al);
-            if ht != at {
-                assert!(
-                    top2_margin(&hl) <= 5e-3,
-                    "raw hybrid greedy mismatch at step {step} (margin {})",
-                    top2_margin(&hl)
-                );
+            if assert_argmax_close(&format!("raw hybrid greedy step {step}"), &hl, &al, d) {
+                greedy_eq += 1;
             }
-            tok = ht;
+            tok = greedy_argmax(&hl);
         }
-        eprintln!("raw mixed hybrid: prefill diff {max_pre}, greedy decode max diff {max_dec}");
+        assert!(
+            greedy_eq >= 5,
+            "raw hybrid greedy tokens {greedy_eq}/6 matched"
+        );
+        eprintln!(
+            "raw mixed hybrid: prefill diff {max_pre}, greedy decode max diff {max_dec}, greedy {greedy_eq}/6"
+        );
 
         // Raw + int8 KV snapshot restore is bit-exact across shared contexts.
         let kv_i8 = KvCacheType::Int8;
@@ -3692,7 +3808,7 @@ mod tests_raw_more {
         let _serial = GPU_MOE_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (gguf, cfg, storage) = fixture("raw-poison", GgmlType::Q4_K, GgmlType::Q6_K);
+        let (gguf, cfg, storage) = fixture("raw-poison", GgmlType::Q4_K, GgmlType::Q6_K, 512, 768);
         let shared = moe_shared_storage(
             &gguf,
             &cfg,
@@ -3721,5 +3837,365 @@ mod tests_raw_more {
         let err = runner.forward_token(3, 0).unwrap_err();
         assert!(err.to_string().contains("poisoned"), "{err}");
         assert_eq!(runner.position(), 0);
+    }
+
+    #[test]
+    fn moe_gpu_raw_copy_failure_after_acquire_poisons_and_blocks_sibling() {
+        if skip("moe_gpu_raw_copy_failure_after_acquire_poisons_and_blocks_sibling") {
+            return;
+        }
+        let _serial = GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (gguf, cfg, storage) =
+            fixture("raw-copy-poison", GgmlType::Q4_K, GgmlType::Q6_K, 512, 768);
+        let shared = moe_shared_storage(
+            &gguf,
+            &cfg,
+            GpuWeightFormat::F16,
+            storage,
+            KvCacheType::F16,
+            2,
+            cfg.n_layer,
+            full_budget(),
+        );
+        let mut r0 = shared.create_runner(0).unwrap();
+        let mut r1 = shared.create_runner(1).unwrap();
+        assert!(shared
+            .set_test_moe_copy_failure(Some("injected raw copy failure after acquire".into())));
+        let err = r0.prefill_tokens(&[1, 2], 0, false).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("injected raw copy failure after acquire"),
+            "{err}"
+        );
+        shared.clear_test_moe_copy_failure();
+        let st = shared.moe_cache_stats().unwrap();
+        assert_eq!(st.storage.as_deref(), Some("raw"));
+        assert!(st.misses > 0, "{st:?}");
+        assert_eq!(st.uploads, 0, "{st:?}");
+        assert_eq!(st.uploaded_bytes, 0, "{st:?}");
+        assert!(st
+            .poisoned
+            .as_deref()
+            .is_some_and(|m| m.contains("injected raw copy failure after acquire")));
+        // Sibling slot sharing the cache rejects before encoding/KV mutation.
+        let err = r1.forward_token(3, 0).unwrap_err().to_string();
+        assert!(err.contains("poisoned"), "{err}");
+        assert_eq!(r1.position(), 0);
+    }
+}
+
+#[cfg(test)]
+mod tests_raw_edge {
+    use super::tests::*;
+    use super::tests_raw::{assert_argmax_close, RAW_CASES};
+    use super::*;
+    use crate::config::{KvCacheType, MoeExpertFormat};
+    use crate::forward::Runner;
+    use crate::moe_cache::{
+        resolve_expert_storage, ExpertSlotLayout, ExpertStorageMode, RawExpertKind, RawQuantType,
+    };
+    use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
+    use loki_gguf::GgmlType;
+
+    fn raw_kind(gate: GgmlType, down: GgmlType) -> RawExpertKind {
+        RawExpertKind {
+            gate_ty: RawQuantType::from_ggml(gate).unwrap(),
+            down_ty: RawQuantType::from_ggml(down).unwrap(),
+        }
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max)
+    }
+
+    #[test]
+    fn moe_gpu_raw_q6k_negative_scales_and_multiblock_parity() {
+        if skip("moe_gpu_raw_q6k_negative_scales_and_multiblock_parity") {
+            return;
+        }
+        let _serial = GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // e=512 / ffe=768: gate/up rows have 2 Q6_K blocks (420 B -> 105
+        // words), down rows have 3 blocks (630 B -> 158 words); encoder-output
+        // Q6_K sub-block scales are patched to include negative i8 values
+        // (raw bytes >= 128).
+        let spec = TinyMoeSpec::raw_moe_with_dims(
+            "qwen3moe",
+            GgmlType::Q6_K,
+            GgmlType::Q6_K,
+            GgmlType::Q6_K,
+            512,
+            768,
+        )
+        .with_q6k_negative_scales();
+        let (gguf, cfg) = write_tiny_moe_model_in_memory("raw-q6k-negsc", &spec);
+        let gguf = Arc::new(gguf);
+        let storage =
+            resolve_expert_storage(&gguf, &cfg, MoeExpertFormat::Auto, GpuWeightFormat::F16)
+                .unwrap();
+        assert_eq!(
+            storage,
+            ExpertStorageMode::Raw(raw_kind(GgmlType::Q6_K, GgmlType::Q6_K))
+        );
+        // Verify the fixture really contains negative (>= 128) scale bytes.
+        let tensors = expert_tensors(&gguf, 0).unwrap();
+        assert!(
+            tensors
+                .gate
+                .1
+                .chunks_exact(210)
+                .any(|b| b[192..208].iter().any(|&x| x >= 128)),
+            "fixture must contain negative Q6_K scale bytes"
+        );
+        let layout = ExpertSlotLayout::from_storage(&cfg, storage).unwrap();
+        assert_eq!(layout.row_words_embd, 105);
+        assert_eq!(layout.row_words_ff, 158);
+        let fmt = GpuWeightFormat::F16;
+        let kv = KvCacheType::F16;
+        let prompt = prompt_tokens(6);
+        let decode = decode_tokens(6);
+        let full = moe_shared_storage(&gguf, &cfg, fmt, storage, kv, 1, cfg.n_layer, full_budget());
+        let (pre_ref, dec_ref) = run_solo(&full, &prompt, &decode);
+        assert!(pre_ref.iter().all(|v| v.is_finite()));
+        for (slots, cache) in [
+            (1u32, layout.slot_bytes),
+            (
+                cfg.n_expert_used as u32,
+                layout.slot_bytes * cfg.n_expert_used as u64,
+            ),
+        ] {
+            let tiny = moe_shared_storage(&gguf, &cfg, fmt, storage, kv, 1, cfg.n_layer, cache);
+            let (pre, dec) = run_solo(&tiny, &prompt, &decode);
+            assert_bits_eq(
+                &pre,
+                &pre_ref,
+                &format!("Q6_K neg-sc slots={slots} prefill"),
+            );
+            for i in 0..dec.len() {
+                assert_bits_eq(
+                    &dec[i],
+                    &dec_ref[i],
+                    &format!("Q6_K neg-sc slots={slots} decode {i}"),
+                );
+            }
+        }
+        // CPU parity against quant.rs signed-scale dequantization.
+        let mut cpu = Runner::new(Arc::clone(&gguf), cfg.clone(), 64, kv).unwrap();
+        let cpu_pre = cpu.prefill_batch(&prompt, 0, true).unwrap().unwrap();
+        let pre_diff = max_abs_diff(&cpu_pre, &pre_ref);
+        assert!(
+            pre_diff <= 1e-2,
+            "Q6_K neg-sc prefill diff {pre_diff} > 1e-2"
+        );
+        let _ = assert_argmax_close("Q6_K neg-sc prefill", &cpu_pre, &pre_ref, pre_diff);
+        let mut max_dec = 0f32;
+        for (step, &dtok) in decode.iter().enumerate() {
+            let cl = cpu
+                .forward_token(dtok, prompt.len() + step)
+                .unwrap()
+                .to_vec();
+            let d = max_abs_diff(&cl, &dec_ref[step]);
+            max_dec = max_dec.max(d);
+            assert!(d <= 1.5e-2, "Q6_K neg-sc decode {step} diff {d} > 1.5e-2");
+            let _ = assert_argmax_close(
+                &format!("Q6_K neg-sc decode {step}"),
+                &cl,
+                &dec_ref[step],
+                d,
+            );
+        }
+        let st = full.moe_cache_stats().unwrap();
+        assert_eq!(st.storage.as_deref(), Some("raw"));
+        assert_eq!(st.slot_bytes, Some(layout.slot_bytes));
+        eprintln!("Q6_K negative-scale multiblock: prefill diff {pre_diff}, decode max {max_dec}");
+    }
+
+    #[test]
+    fn moe_gpu_raw_handcrafted_edge_blocks_vs_quant_dequant_all_types() {
+        if skip("moe_gpu_raw_handcrafted_edge_blocks_vs_quant_dequant_all_types") {
+            return;
+        }
+        let _serial = GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let fmt = GpuWeightFormat::F16;
+        let kv = KvCacheType::F16;
+        let prompt = prompt_tokens(6);
+        let decode = decode_tokens(6);
+        for (tag, gate_ty, down_ty, e, ffe) in RAW_CASES {
+            let spec =
+                TinyMoeSpec::raw_moe_with_dims("qwen3moe", gate_ty, gate_ty, down_ty, e, ffe)
+                    .with_handcrafted_raw_blocks();
+            let (gguf, cfg) = write_tiny_moe_model_in_memory(tag, &spec);
+            let gguf = Arc::new(gguf);
+            let storage = resolve_expert_storage(&gguf, &cfg, MoeExpertFormat::Auto, fmt).unwrap();
+            assert_eq!(storage, ExpertStorageMode::Raw(raw_kind(gate_ty, down_ty)));
+            let layout = ExpertSlotLayout::from_storage(&cfg, storage).unwrap();
+            let full =
+                moe_shared_storage(&gguf, &cfg, fmt, storage, kv, 1, cfg.n_layer, full_budget());
+            let (pre_ref, dec_ref) = run_solo(&full, &prompt, &decode);
+            assert!(
+                pre_ref.iter().all(|v| v.is_finite()),
+                "{tag}: non-finite handcrafted prefill"
+            );
+            for row in &dec_ref {
+                assert!(
+                    row.iter().all(|v| v.is_finite()),
+                    "{tag}: non-finite decode"
+                );
+            }
+            let tiny = moe_shared_storage(
+                &gguf,
+                &cfg,
+                fmt,
+                storage,
+                kv,
+                1,
+                cfg.n_layer,
+                layout.slot_bytes,
+            );
+            let (pre, dec) = run_solo(&tiny, &prompt, &decode);
+            assert_bits_eq(&pre, &pre_ref, &format!("{tag} handcrafted 1-slot prefill"));
+            for i in 0..dec.len() {
+                assert_bits_eq(
+                    &dec[i],
+                    &dec_ref[i],
+                    &format!("{tag} handcrafted 1-slot decode {i}"),
+                );
+            }
+            // CPU runner dequantizes the same handcrafted raw blocks through
+            // `loki_gguf::quant::dequantize_block`; GPU raw kernels must match.
+            let mut cpu = Runner::new(Arc::clone(&gguf), cfg.clone(), 64, kv).unwrap();
+            let cpu_pre = cpu.prefill_batch(&prompt, 0, true).unwrap().unwrap();
+            let pre_diff = max_abs_diff(&cpu_pre, &pre_ref);
+            assert!(
+                pre_diff <= 2e-2,
+                "{tag} handcrafted CPU prefill diff {pre_diff} > 2e-2"
+            );
+            let mut max_dec = 0f32;
+            for (step, &dtok) in decode.iter().enumerate() {
+                let cl = cpu
+                    .forward_token(dtok, prompt.len() + step)
+                    .unwrap()
+                    .to_vec();
+                let d = max_abs_diff(&cl, &dec_ref[step]);
+                max_dec = max_dec.max(d);
+                assert!(d <= 4e-2, "{tag} handcrafted decode {step} diff {d} > 4e-2");
+            }
+            eprintln!(
+                "{tag} handcrafted edge blocks: prefill diff {pre_diff}, decode max {max_dec}"
+            );
+        }
+    }
+
+    #[test]
+    fn moe_gpu_raw_multislot_interleaved_decode_and_sibling_poison() {
+        if skip("moe_gpu_raw_multislot_interleaved_decode_and_sibling_poison") {
+            return;
+        }
+        let _serial = GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let spec = TinyMoeSpec::raw_moe_with_dims(
+            "qwen3moe",
+            GgmlType::Q4_K,
+            GgmlType::Q4_K,
+            GgmlType::Q6_K,
+            512,
+            768,
+        );
+        let (gguf, cfg) = write_tiny_moe_model_in_memory("raw-multislot", &spec);
+        let gguf = Arc::new(gguf);
+        let fmt = GpuWeightFormat::F16;
+        let storage = resolve_expert_storage(&gguf, &cfg, MoeExpertFormat::Auto, fmt).unwrap();
+        assert!(matches!(storage, ExpertStorageMode::Raw(_)));
+        let layout = ExpertSlotLayout::from_storage(&cfg, storage).unwrap();
+        let slot = layout.slot_bytes;
+        let prompt_a = vec![3u32, 7, 11, 2, 5, 9];
+        let decode_a = vec![17u32, 24, 31, 38];
+        let prompt_b = vec![1u32, 4, 8, 12, 6, 10];
+        let decode_b = vec![21u32, 28, 35, 42];
+        let full = moe_shared_storage(
+            &gguf,
+            &cfg,
+            fmt,
+            storage,
+            KvCacheType::F16,
+            1,
+            cfg.n_layer,
+            full_budget(),
+        );
+        let (pre_a_ref, dec_a_ref) = run_solo(&full, &prompt_a, &decode_a);
+        let (pre_b_ref, dec_b_ref) = run_solo(&full, &prompt_b, &decode_b);
+
+        // Two slots sharing one raw expert cache sized for 3 of 8 keys.
+        let shared = moe_shared_storage(
+            &gguf,
+            &cfg,
+            fmt,
+            storage,
+            KvCacheType::F16,
+            2,
+            cfg.n_layer,
+            3 * slot,
+        );
+        let mut r0 = shared.create_runner(0).unwrap();
+        let mut r1 = shared.create_runner(1).unwrap();
+        let pre_a = r0.prefill_tokens(&prompt_a, 0, true).unwrap().unwrap();
+        let pre_b = r1.prefill_tokens(&prompt_b, 0, true).unwrap().unwrap();
+        assert_bits_eq(&pre_a, &pre_a_ref, "raw multislot slot0 prefill");
+        assert_bits_eq(&pre_b, &pre_b_ref, "raw multislot slot1 prefill");
+        for step in 0..decode_a.len() {
+            let a = r0
+                .forward_token(decode_a[step], prompt_a.len() + step)
+                .unwrap()
+                .to_vec();
+            assert_bits_eq(
+                &a,
+                &dec_a_ref[step],
+                &format!("raw multislot slot0 decode {step}"),
+            );
+            let b = r1
+                .forward_token(decode_b[step], prompt_b.len() + step)
+                .unwrap()
+                .to_vec();
+            assert_bits_eq(
+                &b,
+                &dec_b_ref[step],
+                &format!("raw multislot slot1 decode {step}"),
+            );
+        }
+        let st = shared.moe_cache_stats().unwrap();
+        assert_eq!(st.storage.as_deref(), Some("raw"));
+        assert_eq!(st.slots, 3);
+        assert_eq!(st.slot_bytes, Some(slot));
+        assert!(st.misses > 0 && st.evictions > 0, "{st:?}");
+        assert_eq!(st.uploads, st.misses);
+        assert_eq!(st.uploaded_bytes, st.misses * slot);
+
+        // Poisoning through slot 0 is visible to sibling slot 1 before any
+        // encoding/KV mutation.
+        assert!(shared.set_test_moe_pack_failure(Some("multislot raw poison".into())));
+        let err = r0
+            .forward_token(5, prompt_a.len() + decode_a.len())
+            .unwrap_err();
+        assert!(err.to_string().contains("multislot raw poison"), "{err}");
+        shared.clear_test_moe_pack_failure();
+        let pos_b = r1.position();
+        let err = r1.forward_token(6, pos_b).unwrap_err().to_string();
+        assert!(err.contains("poisoned"), "{err}");
+        assert_eq!(r1.position(), pos_b);
+        let st = shared.moe_cache_stats().unwrap();
+        assert_eq!(
+            st.poisoned.as_deref(),
+            Some("multislot raw poison"),
+            "{st:?}"
+        );
     }
 }

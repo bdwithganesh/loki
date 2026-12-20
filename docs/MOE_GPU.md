@@ -242,8 +242,10 @@ dequantization or recombination happens for raw misses.
   and return/size the same raw slot count that `GpuMoe::new` later allocates. The legacy
   `plan_moe_gpu_layers`/`plan_moe_cache_bytes` wrappers default to `MoeExpertFormat::Auto`.
 - `GpuPlan.moe_storage: Option<ExpertStorageMode>` carries the resolved mode; MoE-auto breakdowns
-  append `, moe experts raw Q4_K/Q6_K`. `GpuShared.moe_storage` and `GpuMoe.plan.storage` carry it
-  into the GPU context; backend labels append
+  append `, moe experts raw Q4_K/Q6_K` (0-GPU-layer Auto plans set it to `None` and make no raw
+  expert claim). `ExpertSlotLayout.storage` is the single source of truth; `GpuMoe.plan.layout.storage`
+  drives raw copying/pipeline entry selection/stats/labels (there is no duplicate field on
+  `GpuShared` or `MoeCachePlan`). Backend labels append
   `, moe experts raw Q4_K/Q6_K (<slot_bytes> B/slot)` before the existing
   `, moe expert cache N slots / S shards (K KiB)` text.
 - `MoeCacheStats` adds optional serde fields (all `#[serde(default, skip_serializing_if =
@@ -615,8 +617,10 @@ covered only by the serve tests' sequential engine loads (which are well under t
   `resolve_expert_storage` implements auto/raw/packed resolution with per-layer scan and
   shape/byte-size validation. `MoeRawParams` (64 B) drives six raw WGSL modules with `gate_up` and
   `down` entry points (same bindings/256-thread tree reduction). `GpuPlan.moe_storage`,
-  `GpuShared.moe_storage`, `GpuMoe.plan.storage` and `MoeCacheStats` storage fields carry/report the
-  mode; planner `_with_format` variants size caches from the resolved slot bytes.
+  `GpuMoe.plan.layout.storage` (single source of truth `ExpertSlotLayout.storage`) and
+  `MoeCacheStats` storage fields carry/report the mode; 0-GPU-layer Auto plans set
+  `moe_storage = None` and print no raw claim. Planner `_with_format` variants size caches from
+  the resolved slot bytes.
 - Routing non-finite semantics documented above (NaN row → zeros before softmax; +inf equal
   share; NaN row -> all-zero logits -> uniform softmax -> lowest min(top_k, n_expert) experts
   selected with equal renormalized weights; total_cmp ordering).

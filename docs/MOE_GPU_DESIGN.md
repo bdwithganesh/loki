@@ -415,8 +415,9 @@ during integration and the independent audit:
   (block sizes 256/256/256/32/32/32 values; block bytes 144/176/210/34/18/22). Gate and up share
   one type; down may be any supported raw type (Q4_K_M: gate/up Q4_K + down Q6_K).
   `ExpertSlotLayout::from_storage` carries `storage`, `gate_ty`, `down_ty`, `row_words_embd`,
-  `row_words_ff`, gate/up/down word offsets and `slot_bytes`; `MoeCachePlan.storage` duplicates the
-  layout mode for direct access.
+  `row_words_ff`, gate/up/down word offsets and `slot_bytes`; `ExpertSlotLayout.storage` is the
+  single source of truth (no duplicate `storage` field on `GpuShared` or `MoeCachePlan`), and
+  0-GPU-layer Auto plans carry/print no raw expert storage.
 - **Raw slot layout:** gate `[ffe][row]`, up `[ffe][row]`, down `[e][row]`, each row containing
   `(cols / block_size) * block_bytes` verbatim GGML bytes padded to `ceil(raw_bytes/4)` u32 words
   (row-end padding zeroed; block bytes are not repacked). `copy_expert_raw` validates every layer's

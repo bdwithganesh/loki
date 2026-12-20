@@ -113,17 +113,6 @@ pub enum ExpertStorageMode {
 }
 
 impl ExpertStorageMode {
-    pub fn is_raw(&self) -> bool {
-        matches!(self, ExpertStorageMode::Raw(_))
-    }
-
-    pub fn raw_kind(&self) -> Option<RawExpertKind> {
-        match self {
-            ExpertStorageMode::Raw(kind) => Some(*kind),
-            ExpertStorageMode::Packed(_) => None,
-        }
-    }
-
     pub fn label(&self) -> String {
         match self {
             ExpertStorageMode::Packed(fmt) => format!("packed {fmt}"),
@@ -297,8 +286,6 @@ pub(crate) struct MoePoolLimits {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MoeCachePlan {
     pub layout: ExpertSlotLayout,
-    /// Storage mode carried alongside the layout (packed format or raw types).
-    pub storage: ExpertStorageMode,
     pub shards: u32,
     /// Slots in each shard (length `shards`, sum `total_slots`); first
     /// `wanted % shards` shards hold one extra slot. Every entry is at most
@@ -462,7 +449,6 @@ pub(crate) fn plan_expert_cache_storage(
         u32::try_from(shards).map_err(|_| "MoE expert cache shard count overflow".to_string())?;
     Ok(MoeCachePlan {
         layout,
-        storage,
         shards: shards_u32,
         shard_slots,
         total_slots,
@@ -919,11 +905,11 @@ impl<'a> RawTensorReader<'a> {
         };
         let expected_dims = [cols as u64, rows_per_expert as u64, n_expert as u64];
         if info.dims.as_slice() != expected_dims {
-            return Err(EngineError::TensorShape {
-                name: name.to_string(),
-                actual: dims_string(&info.dims),
-                expected: dims_string(&expected_dims),
-            });
+            return Err(EngineError::Inference(format!(
+                "raw MoE tensor '{name}' has shape [{}], expected [{}]",
+                dims_string(&info.dims),
+                dims_string(&expected_dims)
+            )));
         }
         if info.ty != expected_ty.ggml() {
             return Err(EngineError::Inference(format!(
@@ -1710,7 +1696,6 @@ mod tests {
         let cfg = cfg_e64_ff128_ne8();
         let layout = ExpertSlotLayout::new(&cfg, F32).unwrap();
         let plan = MoeCachePlan {
-            storage: layout.storage,
             layout,
             shards: 1,
             shard_slots: vec![3],
@@ -1785,7 +1770,6 @@ mod tests {
         let cfg = cfg_e64_ff128_ne8();
         let layout = ExpertSlotLayout::new(&cfg, F32).unwrap();
         let plan = MoeCachePlan {
-            storage: layout.storage,
             layout,
             shards: 1,
             shard_slots: vec![2],
@@ -1825,7 +1809,6 @@ mod tests {
         let cfg = cfg_e64_ff128_ne8();
         let layout = ExpertSlotLayout::new(&cfg, F32).unwrap();
         let plan = MoeCachePlan {
-            storage: layout.storage,
             layout,
             shards: 1,
             shard_slots: vec![1],
@@ -1925,7 +1908,6 @@ mod tests {
         let cfg = cfg_e64_ff128_ne8();
         let layout = ExpertSlotLayout::new(&cfg, F32).unwrap();
         let plan = MoeCachePlan {
-            storage: layout.storage,
             layout,
             shards: 1,
             shard_slots: vec![3],
@@ -1988,7 +1970,6 @@ mod tests {
         let cfg = cfg_e64_ff128_ne8();
         let layout = ExpertSlotLayout::new(&cfg, F32).unwrap();
         let plan = MoeCachePlan {
-            storage: layout.storage,
             layout,
             shards: 2,
             shard_slots: vec![2, 2],
@@ -2021,7 +2002,6 @@ mod tests {
         // Unequal shard sizes from exact distribution: [2, 1] maps slot 2 to
         // shard 1 local 0 (never shard 0 local 2).
         let plan = MoeCachePlan {
-            storage: layout.storage,
             layout,
             shards: 2,
             shard_slots: vec![2, 1],
@@ -2258,6 +2238,15 @@ mod tests {
 
     #[test]
     fn raw_slot_layout_types_row_padding_and_sizes() {
+        // All supported raw types are enumerated, map to supported GGML
+        // layouts, and match their declared block/value metadata.
+        assert_eq!(RawQuantType::ALL.len(), 6);
+        for ty in RawQuantType::ALL {
+            assert_eq!(RawQuantType::from_ggml(ty.ggml()), Some(ty));
+            assert_eq!(ty.block_size(), ty.ggml().block_size());
+            assert_eq!(ty.block_bytes(), ty.ggml().type_size());
+            assert_eq!(ty.to_string().len() >= 4, true);
+        }
         // (gate, down, n_embd, n_ff_expert, n_expert)
         let cases = [
             (RawQuantType::Q4_K, RawQuantType::Q6_K, 256, 256, 4),
@@ -2507,22 +2496,56 @@ mod tests {
         assert!(err.contains("Q4_K"), "{err}");
         assert!(err.contains("block size 256"), "{err}");
         assert!(err.contains("n_embd 64"), "{err}");
+
+        // Per-layer mixed raw types (layer 1 down differs): Auto falls back to
+        // packed; explicit raw names the layer mismatch clearly.
+        let spec = TinyMoeSpec::raw_moe_with_dims(
+            "qwen3moe",
+            GgmlType::Q4_K,
+            GgmlType::Q4_K,
+            GgmlType::Q4_K,
+            512,
+            768,
+        )
+        .with_layer_expert_types(1, GgmlType::Q4_K, GgmlType::Q4_K, GgmlType::Q6_K);
+        let (gguf, cfg) = write_tiny_moe_model_in_memory("resolve-layer-mix", &spec);
+        assert_eq!(
+            resolve_expert_storage(&gguf, &cfg, MoeExpertFormat::Auto, F16).unwrap(),
+            ExpertStorageMode::Packed(F16)
+        );
+        assert_eq!(
+            resolve_expert_storage(&gguf, &cfg, MoeExpertFormat::Auto, F32).unwrap(),
+            ExpertStorageMode::Packed(F32)
+        );
+        let err = resolve_expert_storage(&gguf, &cfg, MoeExpertFormat::Raw, F16)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("layer 1 raw expert types"), "{err}");
+        assert!(err.contains("differ from layer 0"), "{err}");
+        assert!(err.contains("Q4_K/Q6_K"), "{err}");
+        assert!(err.contains("Q4_K/Q4_K"), "{err}");
+        assert!(err.contains("uniform types across all layers"), "{err}");
     }
 
     #[test]
     fn raw_copy_expert_copies_exact_gguf_rows_and_zeroes_padding() {
         use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
 
+        // (gate, up, down, n_embd, n_ff_expert): K-quants use multi-block rows
+        // (e=512 -> 2 blocks, ffe=768 -> 3 blocks; Q6_K down row 630 B -> 158
+        // words); 32-value blocks use e=ffe=96 so rows need end padding
+        // (Q8_0 102->104, Q4_0 54->56, Q5_0 66->68 bytes).
         let cases = [
-            (GgmlType::Q4_K, GgmlType::Q4_K, GgmlType::Q6_K),
-            (GgmlType::Q5_K, GgmlType::Q5_K, GgmlType::Q4_K),
-            (GgmlType::Q6_K, GgmlType::Q6_K, GgmlType::Q6_K),
-            (GgmlType::Q8_0, GgmlType::Q8_0, GgmlType::Q8_0),
-            (GgmlType::Q4_0, GgmlType::Q4_0, GgmlType::Q4_0),
-            (GgmlType::Q5_0, GgmlType::Q5_0, GgmlType::Q5_0),
+            (GgmlType::Q4_K, GgmlType::Q4_K, GgmlType::Q6_K, 512, 768),
+            (GgmlType::Q5_K, GgmlType::Q5_K, GgmlType::Q4_K, 512, 768),
+            (GgmlType::Q6_K, GgmlType::Q6_K, GgmlType::Q6_K, 512, 768),
+            (GgmlType::Q8_0, GgmlType::Q8_0, GgmlType::Q8_0, 96, 96),
+            (GgmlType::Q4_0, GgmlType::Q4_0, GgmlType::Q4_0, 96, 96),
+            (GgmlType::Q5_0, GgmlType::Q5_0, GgmlType::Q5_0, 96, 96),
         ];
-        for (gate_ty, up_ty, down_ty) in cases {
-            let spec = TinyMoeSpec::raw_moe("qwen3moe", gate_ty, up_ty, down_ty);
+        for (gate_ty, up_ty, down_ty, e_dim, ffe_dim) in cases {
+            let spec =
+                TinyMoeSpec::raw_moe_with_dims("qwen3moe", gate_ty, up_ty, down_ty, e_dim, ffe_dim);
             let (gguf, cfg) = write_tiny_moe_model_in_memory("raw-copy", &spec);
             let kind = RawExpertKind {
                 gate_ty: RawQuantType::from_ggml(gate_ty).unwrap(),
@@ -2535,6 +2558,21 @@ mod tests {
             let ne = cfg.n_expert;
             let gate_row_bytes = (e / kind.gate_ty.block_size()) * kind.gate_ty.block_bytes();
             let down_row_bytes = (ffe / kind.down_ty.block_size()) * kind.down_ty.block_bytes();
+            if gate_ty == GgmlType::Q6_K && down_ty == GgmlType::Q6_K {
+                // e=512 gate row: 2 blocks * 210 = 420 B = 105 words; ffe=768
+                // down row: 3 blocks * 210 = 630 B -> 158 words (2 B padding).
+                assert_eq!((gate_row_bytes, down_row_bytes), (420, 630));
+                assert_eq!((layout.row_words_embd, layout.row_words_ff), (105, 158));
+            }
+            if gate_ty == GgmlType::Q8_0 {
+                assert_eq!((gate_row_bytes, layout.row_words_embd), (102, 26));
+            }
+            if gate_ty == GgmlType::Q4_0 {
+                assert_eq!((gate_row_bytes, layout.row_words_embd), (54, 14));
+            }
+            if gate_ty == GgmlType::Q5_0 {
+                assert_eq!((gate_row_bytes, layout.row_words_embd), (66, 17));
+            }
             let gate_stride = layout.row_words_embd as usize * 4;
             let down_stride = layout.row_words_ff as usize * 4;
             let gate_base = 0usize;
@@ -2598,6 +2636,106 @@ mod tests {
     }
 
     #[test]
+    fn raw_copy_expert_rejects_malformed_metadata_and_row_widths() {
+        use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
+
+        let spec = TinyMoeSpec::raw_moe_with_dims(
+            "qwen3moe",
+            GgmlType::Q4_K,
+            GgmlType::Q4_K,
+            GgmlType::Q6_K,
+            512,
+            768,
+        );
+        let (gguf, cfg) = write_tiny_moe_model_in_memory("raw-bad-meta", &spec);
+        let kind = RawExpertKind {
+            gate_ty: RawQuantType::Q4_K,
+            down_ty: RawQuantType::Q6_K,
+        };
+        let layout = ExpertSlotLayout::from_storage(&cfg, ExpertStorageMode::Raw(kind)).unwrap();
+        let tensors = expert_tensors(&gguf, 0).unwrap();
+        let mut dst = vec![0u8; layout.slot_bytes as usize];
+
+        // Wrong tensor dims -> Inference with shape diagnostics.
+        let mut info = tensors.gate.0.clone();
+        info.dims[0] -= 1;
+        let bad = ExpertTensors {
+            gate: (&info, tensors.gate.1),
+            up: tensors.up,
+            down: tensors.down,
+        };
+        let err = copy_expert_raw(&cfg, &layout, 0, &bad, &mut dst).unwrap_err();
+        assert!(matches!(err, EngineError::Inference(_)), "{err}");
+        assert!(err.to_string().contains("shape"), "{err}");
+        assert!(err.to_string().contains("expected"), "{err}");
+
+        // Wrong GGML type.
+        let mut info = tensors.up.0.clone();
+        info.ty = GgmlType::F32;
+        let bad = ExpertTensors {
+            gate: tensors.gate,
+            up: (&info, tensors.up.1),
+            down: tensors.down,
+        };
+        let err = copy_expert_raw(&cfg, &layout, 0, &bad, &mut dst).unwrap_err();
+        assert!(matches!(err, EngineError::Inference(_)), "{err}");
+        assert!(err.to_string().contains("GGML type"), "{err}");
+        assert!(err.to_string().contains("F32"), "{err}");
+
+        // Wrong metadata byte length.
+        let mut info = tensors.down.0.clone();
+        info.byte_len -= 1;
+        let bad = ExpertTensors {
+            gate: tensors.gate,
+            up: tensors.up,
+            down: (&info, tensors.down.1),
+        };
+        let err = copy_expert_raw(&cfg, &layout, 0, &bad, &mut dst).unwrap_err();
+        assert!(matches!(err, EngineError::Inference(_)), "{err}");
+        assert!(err.to_string().contains("expected"), "{err}");
+        assert!(err.to_string().contains("bytes"), "{err}");
+
+        // Source slice shorter than metadata/tensor expectation.
+        let short = &tensors.gate.1[..tensors.gate.1.len() - 1];
+        let bad = ExpertTensors {
+            gate: (tensors.gate.0, short),
+            up: tensors.up,
+            down: tensors.down,
+        };
+        let err = copy_expert_raw(&cfg, &layout, 0, &bad, &mut dst).unwrap_err();
+        assert!(matches!(err, EngineError::Inference(_)), "{err}");
+        assert!(err.to_string().contains("expected"), "{err}");
+
+        // Expert index out of range and destination size mismatch.
+        let err = copy_expert_raw(&cfg, &layout, cfg.n_expert, &tensors, &mut dst).unwrap_err();
+        assert!(matches!(err, EngineError::Inference(_)), "{err}");
+        assert!(err.to_string().contains("out of range"), "{err}");
+        let mut short_dst = vec![0u8; layout.slot_bytes as usize - 1];
+        let err = copy_expert_raw(&cfg, &layout, 0, &tensors, &mut short_dst).unwrap_err();
+        assert!(matches!(err, EngineError::Inference(_)), "{err}");
+        assert!(err.to_string().contains("expected"), "{err}");
+
+        // Row width not a multiple of the block size (direct reader validation
+        // because the layout/planner rejects misaligned widths earlier).
+        let info = TensorInfo {
+            name: "bad-width".into(),
+            dims: vec![250, 256, 4],
+            ty: GgmlType::Q4_K,
+            offset: 0,
+            numel: 250 * 256 * 4,
+            byte_len: 0,
+        };
+        let err =
+            match RawTensorReader::new("bad-width", &info, &[], RawQuantType::Q4_K, 250, 256, 4) {
+                Ok(_) => panic!("misaligned raw row width unexpectedly accepted"),
+                Err(e) => e,
+            };
+        assert!(matches!(err, EngineError::Inference(_)), "{err}");
+        assert!(err.to_string().contains("not a multiple of"), "{err}");
+        assert!(err.to_string().contains("block size 256"), "{err}");
+    }
+
+    #[test]
     fn raw_plan_expert_cache_uses_smaller_slots_and_reports_storage_stats() {
         use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
         let (gguf, cfg) = write_tiny_moe_model_in_memory(
@@ -2626,7 +2764,7 @@ mod tests {
         assert_eq!(raw_plan.total_slots, keys);
         assert!(raw_plan.layout.slot_bytes < packed_plan.layout.slot_bytes);
         assert!(raw_plan.total_bytes <= budget);
-        assert_eq!(raw_plan.storage, storage);
+        assert_eq!(raw_plan.layout.storage, storage);
         assert_eq!(raw_plan.layout, raw_layout);
         assert_eq!(raw_plan.total_bytes, keys as u64 * raw_layout.slot_bytes);
 

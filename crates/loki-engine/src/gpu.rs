@@ -1279,9 +1279,6 @@ pub(crate) struct GpuShared {
     paged: Option<paged::PagedKv>,
     /// Shared MoE expert cache and routing state (present iff `cfg.is_moe()`).
     moe: Option<GpuMoe>,
-    /// Resolved expert storage mode for MoE contexts (packed format or raw
-    /// GGML types); `None` for dense models.
-    moe_storage: Option<crate::moe_cache::ExpertStorageMode>,
 }
 
 /// Per-sequence GPU state: KV cache, activation scratch, uniform state and bind groups.
@@ -3152,7 +3149,6 @@ impl GpuShared {
             coord: None,
             paged,
             moe: None,
-            moe_storage: None,
         };
         if shared.cfg.is_moe() {
             let storage = moe_storage.ok_or_else(|| {
@@ -3167,7 +3163,6 @@ impl GpuShared {
                 moe_cache_bytes,
                 Arc::clone(gguf),
             )?;
-            shared.moe_storage = Some(storage);
             shared.moe = Some(moe);
         }
         shared.try_enable_md();
