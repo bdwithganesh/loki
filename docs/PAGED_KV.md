@@ -358,6 +358,15 @@ tokens with `ignore_eos`:
   tokens) at startup; the first request after restart reported `tokens_cached: 4`, identical
   content, and 24 disk page loads (1,572,864 bytes read). The auto snapshot file was
   344,256 bytes.
+- Background autosave (`feat/async-autosave`): the same `--prompt-cache-dir` persistence now runs
+  on the engine's `loki-autosave` worker for paged and non-paged engines alike. Completed requests
+  return/Done before the worker reads the slot's KV rows or writes the file; the slot stays
+  reserved (`/slots` `is_processing=true`) until the worker finishes, and paged snapshot/restore
+  still locks the paged state per layer on the worker (other slots proceed between layers).
+  Auto-persist files are eventually consistent: `Engine::flush_persistence()` (or engine drop)
+  waits for queued autosaves, while `/v1/cache/clear`, manual `restore`/`erase`, and queued/in-flight
+  autosaves coordinate so stale snapshots cannot overwrite cleared/restored/erased state (see
+  README/PORTING background-autosave notes and live latency numbers).
 
 ### Streamed mode (context / working set larger than pool)
 
@@ -565,8 +574,10 @@ Unicode-scalar completion `text_offset`, LRU `storageBarrier`, and `open_with_li
 - **Remaining lock scope.** Forward/prefill/verify still hold the paged I/O mutex across a full
   step (including all per-layer submits in streamed mode), so concurrent slots serialize paged
   steps; snapshot/restore release the lock per layer and `/props` uses cached non-blocking stats.
-  Prompt-cache writes still reserve their slot busily while snapshotting (other slots can proceed
-  between layers).
+  Background prompt-cache snapshots (`loki-autosave` worker) still reserve their slot busily
+  (`draining`) while reading the paged rows and writing the file; other slots can proceed between
+  layers, and auto-persist files are eventually consistent until the worker finishes or
+  `Engine::flush_persistence()` returns.
 - Paged mode was verified with real models on full GPU and hybrid suffix, f16/int8, speculative
   `prompt`, prompt-cache save/restore/restart; draft-model speculation under paging and hybrid
   snapshot/restore on real models use the same paged verify/snapshot primitives but were not

@@ -253,10 +253,34 @@ ineligible (partial cache/2C).
     token table and KV payload are streamed to the temp file without extra full-payload copies.
     Slot save/restore/erase operations are panic-safe: a failing backend still releases the slot's
     busy/free-list reservation. JSON snapshot metadata reports `payload_bytes` as the payload in
-    the file (4 bytes per cached token id + KV rows, i.e. `bytes - 80`). Autosave still runs
-    synchronously before the request's `Done` event when the cache changed (KV readback, checksum,
-    fsync, atomic replace), so a changed slot pays one snapshot write per request; moving it to a
-    background writer is a follow-up.
+    the file (4 bytes per cached token id + KV rows, i.e. `bytes - 80`).
+    **Background autosave:** when the cache changed, snapshot readback/checksum/fsync/rename no
+    longer run on the request thread. `SlotGuard::drop` hands the completed KV state to an
+    engine-owned `loki-autosave` worker (started when `prompt_cache_dir` is set) and returns
+    immediately; the slot stays reserved (`SlotStatus.busy` / `/slots` `is_processing` true, out
+    of the free list) while the worker snapshots it, then is released with `persisted_tokens`
+    updated. There is at most one queued job per slot (queue length bounded by the slot count),
+    the single worker drains jobs in order, and other slots keep serving concurrently. Auto-persist
+    files are therefore **eventually consistent**: they reflect every completed request after the
+    worker finishes, after `Engine::flush_persistence()` returns, or after the engine is dropped
+    (drop drains pending jobs, then joins the worker). Manual `save_slot_to` waits for an
+    in-flight autosave (or cancels a still-queued one) and captures the latest completed state;
+    `restore`/`erase` wait for or cancel a pending autosave before applying their change so a stale
+    snapshot can never overwrite restored/erased state; `clear_prompt_cache` cancels queued jobs,
+    waits for an in-flight job, then removes the auto files. Worker write failures and caught
+    panics are recorded in `persistence_warnings()`, leave `persisted_tokens` unknown so the next
+    completion retries, and release the slot without failing the completed request; panic/poison
+    and unexpected-worker-stop recovery release reserved slots (falling back to synchronous
+    persistence if the worker is gone). Measured on the RTX 4080 + Gen5 `C:` live server
+    (Qwen2.5-0.5B f16 KV, 440-token prompt, 8-token completion, 5.40–5.46 MB snapshots, 25
+    changed-cache requests x 3 alternating trials, 6 slots, `/slots` idle wait between requests):
+    request latency median **82.9 ms** (range 71.5–115.1 ms) for the synchronous `757bee3`
+    baseline vs **68.9 ms** (61.6–101.1 ms) with the background worker (**-14.0 ms / -17%**;
+    background snapshot completion lag median ~11.6–14.0 ms); identical-repeat latency ~65–77 ms
+    with all auto files untouched in both builds; 6-slot concurrent wall ~1.7–2.1 s with six auto
+    files written; restart restored all 6 slots and a repeat request reported `cached_tokens: 436`
+    with identical output. A single worker bounds background throughput: bursts of changed requests
+    can briefly queue behind one snapshot writer while slots drain.
     `--slot-save-path DIR` (`LOKI_SLOT_SAVE_PATH`, serve) enables manual
     `POST /slots/{id}?action=save|restore|erase` (optional `{"filename":"name.lokikv"}` body or
     `filename` query parameter, default `slot-<id>.lokikv`). Snapshots use a versioned `LOKI-KV1`
@@ -1120,6 +1144,29 @@ Disk-persistent prompt cache + slot save/restore API verified (Qwen2.5-0.5B, rel
   `prompt cache warning: ... truncated (23 bytes, header needs 80)`, showed zero cached tokens and
   produced `cached_tokens: 0`. `POST /v1/cache/clear` returned 200, emptied `/slots`, deleted the
   auto file, and a further restart had `cached_tokens: 0`.
+- **Background autosave (async) vs master `757bee3` (sync):** live release `loki serve` on the
+  RTX 4080 + Gen5 `C:`, Qwen2.5-0.5B f16 KV, 6 slots, ctx 1024, `--prompt-cache-dir`, 440-token
+  prompt + 8 completion tokens (`ignore_eos`), changed prompt each request (421–425 cached tokens
+  reused, full ~5.4 MB snapshot rewritten), 25 timed requests per trial x 3 alternating trials,
+  waiting for `/slots` idle between requests (so latency excludes queueing behind prior autosave):
+  baseline changed-cache latency median **82.90 ms** (mean 83.36, range 71.51–115.11, trial
+  medians 81.95 / 84.54 / 77.87) vs async median **68.90 ms** (mean 72.23, range 61.60–101.14,
+  trial medians 65.48 / 69.37 / 70.50), i.e. **-14.0 ms median (-16.9%)**; post-response background
+  worker completion lag median 11.59–13.98 ms (max 28.2–31.3 ms) vs 0.59–0.62 ms poll overhead in
+  the sync build. Snapshot files: 5,396,268 / 5,457,728 bytes for 439 / 444 cached tokens
+  (12,288 B/token f16 KV + 4 B token ids + 80 B header). Identical repeat: latency 62.1–77.4 ms
+  baseline / 64.7–66.1 ms async, `cached_tokens: 436–439`, auto-file SHA-256/mtime/size unchanged
+  in every trial (skip path). 6-slot concurrent batch of six distinct prompts: six auto files
+  written, wall 1.85–2.01 s baseline vs 1.71–2.13 s async (shared-machine GPU contention; per-
+  request range 0.44–2.00 s), all outputs correct. Restart with the same cache dir restored all 6
+  slots (436 cached tokens each; `/slots` `n_prompt_tokens` 439–444), the repeat request reported
+  `cached_tokens: 436` with byte-identical output, and no prompt-cache warnings were logged.
+  All 12 new engine tests (scheduling/flush wait, bounded multi-slot queue + manual-op cancellation,
+  manual save wait/latest state, restore/erase pending coordination, clear cancel/wait/removal,
+  write-failure warning + retry, worker panic/poisoned-pool recovery, engine-drop flush + restart,
+  concurrent-slot flush + restart, snapshot parity across speculative/logprobs/stop paths,
+  zero-token cancel removal, flush no-op) pass; existing autosave tests now call
+  `flush_persistence()` before asserting files.
 - **GPU f16 + int8 KV + hybrid auto persistence:** full GPU f16 and `--kv-type int8` both saved and
   restored (98,416 and 52,336 byte files), reporting `cached_tokens: 4` with identical output after
   restart (`n_prompt_tokens_cache: 8`); hybrid `--gpu-layers 8` saved a 147,584-byte combined
@@ -1258,26 +1305,36 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   run independent solo paged steps. Prompt/prefix persistence is per-slot snapshot files as
   described next.
 - **Prompt cache persistence is per-slot snapshot files, not a shared disk KV tier:** each slot
-  automatically saves its own token prefix + KV rows to `--prompt-cache-dir` after every completed
-  generation (write size/time is proportional to cached tokens × model KV rows; the write happens
-  synchronously before the slot is released) and manual `POST /slots/{id}?action=save|restore`
-  uses `--slot-save-path`. Snapshots restore only into the same backend family (CPU, full GPU or
-  hybrid), KV type and CPU/GPU layer split; CPU↔GPU/hybrid conversions and different hybrid layer
-  counts are rejected even for f16 because the header records the backend/layout and int8 scale
-  semantics are backend-specific. There is still no cross-slot sharing or prefix deduplication, no
-  host-memory KV images, no eviction policy beyond overwriting a slot, no compression of snapshot
-  files, and no resumable/partial snapshot loading (the whole file is validated and read before a
-  restore). Corrupt/mismatched auto-persist files are logged and ignored at startup; manual
-  restore validation errors leave the slot unchanged, while a failure after backend restore has
-  begun (for example a paged container write failure) invalidates the backend slot, resets the
-  runner position and clears that slot's cached tokens/persisted tracking so the next request
-  full-prefills (the slot remains usable). `POST /v1/cache/clear` removes in-memory caches and the
-  current model's auto-persist files (manual snapshot files under `--slot-save-path` are untouched);
-  `erase` removes only that slot's auto-persist file. Saving an empty slot is rejected (`409`), and
-  slot operations require an idle slot. With full-GPU multi-slot batching, each snapshot reads/writes
-  only that slot's slice of the shared KV pool. Auto-persist writes happen while holding the slot's KV
-  state and before freeing it, so a very large cached prefix adds save latency to the request that
-  produced it (small prompts are ~tens–hundreds of KB in practice).
+  automatically hands its token prefix + KV rows to the engine-owned background `loki-autosave`
+  worker after every completed generation when `--prompt-cache-dir` is set (files are eventually
+  consistent: use `Engine::flush_persistence()` or drop the engine to guarantee every queued
+  snapshot is on disk; `/slots` `is_processing` stays true while a slot is draining for its
+  snapshot) and manual `POST /slots/{id}?action=save|restore` uses `--slot-save-path`. Snapshots
+  restore only into the same backend family (CPU, full GPU or hybrid), KV type and CPU/GPU layer
+  split; CPU↔GPU/hybrid conversions and different hybrid layer counts are rejected even for f16
+  because the header records the backend/layout and int8 scale semantics are backend-specific.
+  There is still no cross-slot sharing or prefix deduplication, no host-memory KV images, no
+  eviction policy beyond overwriting a slot, no compression of snapshot files, and no
+  resumable/partial snapshot loading (the whole file is validated and read before a restore).
+  Corrupt/mismatched auto-persist files are logged and ignored at startup; manual restore
+  validation errors leave the slot unchanged, while a failure after backend restore has begun (for
+  example a paged container write failure) invalidates the backend slot, resets the runner
+  position and clears that slot's cached tokens/persisted tracking so the next request
+  full-prefills (the slot remains usable). `POST /v1/cache/clear` cancels queued autosaves, waits
+  for an in-flight snapshot, then removes in-memory caches and the current model's auto-persist
+  files (manual snapshot files under `--slot-save-path` are untouched); `erase` removes only that
+  slot's auto-persist file. Saving an empty slot is rejected (`409`), and slot operations require
+  an idle slot (`409` busy). Manual `save_slot_to` waits for an in-flight autosave (or cancels a
+  queued one) and captures the latest completed state; `restore`/`erase` wait for or cancel a
+  pending auto job before applying their change so stale snapshots cannot overwrite them. With
+  full-GPU multi-slot batching, each snapshot reads/writes only that slot's slice of the shared KV
+  pool. Auto-persist snapshot work runs on the single background worker without holding the slot
+  pool mutex; the request thread only enqueues the job, so a very large cached prefix no longer
+  adds readback/checksum/fsync/rename latency to the request that produced it. A slot stays
+  draining until its snapshot finishes, so bursts of changed requests can queue behind the single
+  worker (queue bounded by the slot count); worker failures/panics are warned and retried on the
+  next completion, and engine drop drains pending jobs (normal shutdown can wait for one in-flight
+  snapshot; there is no forced-kill timeout if the backend blocks).
 - **MoE GPU execution (Phase 1 + Phase 2A raw experts) caveats:** `qwen3moe`/`mixtral` run on the
   GPU with a host-authoritative LRU expert cache (`--moe-expert-cache-mib`, default remaining VRAM
   budget after dense/attention/router weights, KV and scratch at 10% headroom; `0` disables GPU MoE
@@ -1497,11 +1554,18 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (507 workspace tests - GGUF 75 passed + 1 ignored microbenchmark, CLI 13, tokenizer 7,
-engine 280 passed + 1 ignored manual synthetic MoE bench-fixture writer, registry 4, server 54,
+Unit tests (519 workspace tests - GGUF 75 passed + 1 ignored microbenchmark, CLI 13, tokenizer 7,
+engine 292 passed + 1 ignored manual synthetic MoE bench-fixture writer, registry 4, server 54,
 loki-io 74 [9 library unit tests: 3 portable + 6 Windows-only; 65 integration: 11 buffer,
 9 memory, 8 file, 4 device, 17 engine, 16 overlapped/IOCP], plus 2 loki-io doctests =
-509 passing test cases; 2 ignored helpers), including the **AVX-512/AVX2/SIMD dispatch,
+521 passing test cases; 2 ignored helpers), including 12 new background prompt-cache autosave
+engine tests (request returns before the background worker snapshots and `flush_persistence()`
+waits; bounded multi-slot queue with manual-op cancellation; manual save waits for in-flight
+autosave and captures latest state; restore/erase coordinate with pending jobs without stale
+overwrites; clear cancels queued jobs, waits for in-flight snapshot, and removes files; write
+failure warning + retry; worker panic release + poisoned pool recovery; engine-drop flush +
+restart; 6-slot concurrent flush + restart; snapshot parity across speculative/logprobs/stop
+paths; zero-token cancel removal; flush no-op) and the **AVX-512/AVX2/SIMD dispatch,
 parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512
 per-type fallback, subprocess `LOKI_SIMD` integration test, all 34 dot kernels on
 encoded/edge/zero-scale rows, 5 bit-exact dequant kernels, F16/BF16 special values,
