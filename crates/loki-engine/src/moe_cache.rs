@@ -3135,12 +3135,25 @@ mod tests {
         assert_eq!(fallback.total_slots, 20);
         assert_eq!(fallback.shards, 7);
         assert_eq!(fallback.shard_slots, vec![3, 3, 3, 3, 3, 3, 2]);
+        assert_ne!(plan.shard_slots, fallback.shard_slots);
+        let mut differing_keys = 0u32;
         for key in 0..20u32 {
-            assert!(
-                plan.slot_location(key) != fallback.slot_location(key)
-                    || plan.shard_slots != fallback.shard_slots
-            );
+            if plan.slot_location(key) != fallback.slot_location(key) {
+                differing_keys += 1;
+            }
         }
+        assert_eq!(
+            differing_keys, 17,
+            "keys 3..19 must map to different (shard, local) slots in the fallback"
+        );
+        // Concrete fallback expectation: equal split [3,3,3,3,3,3,2] puts
+        // global slot 8 in shard 2 local 2 (and key 19 in shard 6 local 1),
+        // whereas the layer-aligned plan keeps whole layers contiguous
+        // (key 8 -> shard 1 local 0, key 19 -> shard 2 local 3).
+        assert_eq!(plan.slot_location(8), MoeSlot { shard: 1, local: 0 });
+        assert_eq!(fallback.slot_location(8), MoeSlot { shard: 2, local: 2 });
+        assert_eq!(plan.slot_location(19), MoeSlot { shard: 2, local: 3 });
+        assert_eq!(fallback.slot_location(19), MoeSlot { shard: 6, local: 1 });
     }
 
     #[test]

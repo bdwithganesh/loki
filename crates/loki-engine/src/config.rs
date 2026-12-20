@@ -154,6 +154,7 @@ impl std::fmt::Display for MoeExpertFormat {
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
 )]
+#[serde(rename_all = "lowercase")]
 pub enum MoeFastPath {
     /// Use the device-routed fast path when eligible (default).
     #[default]
@@ -765,6 +766,29 @@ mod tests {
         assert!("tpu".parse::<Device>().is_err());
         assert_eq!(Device::Auto.to_string(), "auto");
         assert_eq!(Device::default(), Device::Auto);
+    }
+
+    #[test]
+    fn moe_fast_path_parse_display_and_serde_match_cli_strings() {
+        assert_eq!(MoeFastPath::default(), MoeFastPath::Auto);
+        for (s, v) in [("auto", MoeFastPath::Auto), ("off", MoeFastPath::Off)] {
+            assert_eq!(s.parse::<MoeFastPath>().unwrap(), v);
+            assert_eq!(v.as_str(), s);
+            assert_eq!(v.to_string(), s);
+            assert_eq!(serde_json::to_string(&v).unwrap(), format!("\"{s}\""));
+            assert_eq!(
+                serde_json::from_str::<MoeFastPath>(&format!("\"{s}\"")).unwrap(),
+                v
+            );
+        }
+        assert_eq!("AUTO".parse::<MoeFastPath>().unwrap(), MoeFastPath::Auto);
+        assert_eq!(" Off ".parse::<MoeFastPath>().unwrap(), MoeFastPath::Off);
+        assert!("on".parse::<MoeFastPath>().is_err());
+        assert!("legacy".parse::<MoeFastPath>().is_err());
+        // Serde uses the lowercase wire names ("auto"/"off"), not variant
+        // identifiers ("Auto"/"Off"), matching as_str/Display/CLI flags.
+        assert!(serde_json::from_str::<MoeFastPath>("\"Auto\"").is_err());
+        assert!(serde_json::from_str::<MoeFastPath>("\"Off\"").is_err());
     }
 
     #[test]

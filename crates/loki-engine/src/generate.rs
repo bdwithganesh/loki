@@ -5381,7 +5381,7 @@ mod moe_audit_tests {
         .unwrap();
         assert_eq!(auto.info().backend, off.info().backend);
         let prompt: Vec<u32> = (0..40).map(|i| ((i * 7 + 3) % 60) as u32).collect();
-        let req = moe_request(prompt, 8);
+        let req = moe_request(prompt.clone(), 8);
         let out_off = off.generate_text(&req).unwrap();
         let out_auto = auto.generate_text(&req).unwrap();
         assert_eq!(out_auto.tokens.len(), 8);
@@ -5420,6 +5420,91 @@ mod moe_audit_tests {
         let dout = def.generate_text(&moe_request(p3, 8)).unwrap();
         assert_eq!(dout.tokens, out_off.tokens);
         assert!(def.moe_perf_stats().unwrap().fast_calls >= 8);
+
+        // Auto fast path with prompt cache: repeated prompt reuses the cached
+        // prefix, a slot snapshot save/erase/restore round-trips, and the
+        // restored prefix still runs on the complete-cache fast path.
+        let auto_cache = Engine::load(
+            &model,
+            EngineOptions {
+                prompt_cache: true,
+                moe_fast_path: MoeFastPath::Auto,
+                ..base.clone()
+            },
+        )
+        .unwrap();
+        let cache_req = moe_request(prompt.clone(), 8);
+        let cache_first = auto_cache.generate_text(&cache_req).unwrap();
+        assert_eq!(cache_first.tokens, out_off.tokens);
+        assert!(auto_cache.moe_perf_stats().unwrap().fast_calls >= 8);
+        let cache_repeat = auto_cache.generate_text(&cache_req).unwrap();
+        assert!(
+            cache_repeat.stats.cached_prompt_tokens > 0,
+            "fast prompt cache not reused: {:?}",
+            cache_repeat.stats
+        );
+        assert_eq!(cache_repeat.tokens, cache_first.tokens);
+        let snap = root.join("fast-slot.lokikv");
+        let saved_tokens = auto_cache.slot_statuses()[0].cached_tokens;
+        assert!(saved_tokens >= prompt.len());
+        let saved_info = auto_cache.save_slot_to(0, &snap).unwrap();
+        assert_eq!(saved_info.tokens, saved_tokens);
+        auto_cache.erase_slot_cache(0).unwrap();
+        assert_eq!(auto_cache.slot_statuses()[0].cached_tokens, 0);
+        let after_erase = auto_cache.generate_text(&cache_req).unwrap();
+        assert_eq!(after_erase.tokens, cache_first.tokens);
+        let restored_info = auto_cache.restore_slot_from(0, &snap).unwrap();
+        assert_eq!(restored_info.tokens, saved_tokens);
+        let before_restored_fast = auto_cache.moe_perf_stats().unwrap().fast_calls;
+        let after_restore = auto_cache.generate_text(&cache_req).unwrap();
+        assert!(
+            after_restore.stats.cached_prompt_tokens > 0,
+            "restored fast prompt cache not reused: {:?}",
+            after_restore.stats
+        );
+        assert_eq!(after_restore.tokens, cache_first.tokens);
+        assert!(
+            auto_cache.moe_perf_stats().unwrap().fast_calls > before_restored_fast,
+            "restored-prefix decode did not use the fast path"
+        );
+
+        // Prompt-lookup speculative decoding on Auto fast-ready engines:
+        // verify rows use the fast batch path and greedy tokens match the
+        // non-speculative engine.
+        let load_spec = |speculative: SpeculativeMode| {
+            Engine::load(
+                &model,
+                EngineOptions {
+                    speculative,
+                    draft_max: 4,
+                    moe_fast_path: MoeFastPath::Auto,
+                    ..base.clone()
+                },
+            )
+            .unwrap()
+        };
+        let plain = load_spec(SpeculativeMode::Off);
+        let spec_engine = load_spec(SpeculativeMode::Prompt);
+        let warm_req = moe_request(prompt.clone(), 1);
+        let _ = plain.generate_text(&warm_req).unwrap();
+        let _ = spec_engine.generate_text(&warm_req).unwrap();
+        assert_eq!(plain.moe_cache_stats().unwrap().evictions, 0);
+        assert_eq!(spec_engine.moe_cache_stats().unwrap().evictions, 0);
+        let spec_prompt = vec![1u32, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2];
+        let spec_req = moe_request(spec_prompt, 6);
+        let before_spec_fast = spec_engine.moe_perf_stats().unwrap().fast_calls;
+        let plain_out = plain.generate_text(&spec_req).unwrap();
+        let spec_out = spec_engine.generate_text(&spec_req).unwrap();
+        assert!(
+            spec_out.stats.speculative_rounds >= 1,
+            "speculative prompt-lookup did not run: {:?}",
+            spec_out.stats
+        );
+        assert_eq!(spec_out.tokens, plain_out.tokens);
+        assert!(
+            spec_engine.moe_perf_stats().unwrap().fast_calls > before_spec_fast,
+            "speculative verify rows did not use the fast path"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

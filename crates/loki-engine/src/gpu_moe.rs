@@ -55,6 +55,10 @@ fn time_stage<T>(profile: bool, f: impl FnOnce() -> T) -> (T, Option<u64>) {
 }
 /// Uniform parameter block size for every MoE kernel (16 u32 words).
 pub(crate) const MOE_PARAM_BYTES: usize = 64;
+/// Maximum experts supported by `moe_route.wgsl` shared-memory routing.
+pub(crate) const MOE_ROUTE_MAX_EXPERTS: usize = 512;
+/// Maximum effective top-k supported by `moe_route.wgsl` (chosen arrays).
+pub(crate) const MOE_ROUTE_MAX_TOPK: usize = 64;
 
 #[cfg(test)]
 pub(crate) static TEST_WAVE_CAP_OVERRIDE: std::sync::atomic::AtomicUsize =
@@ -614,6 +618,20 @@ pub(crate) struct GpuMoe {
     pub perf: MoePerfAccum,
 }
 
+/// Routing-dimension predicate for the device-routed fast path: the WGSL
+/// route kernel supports `1 <= n_expert <= 512` and an effective top-k
+/// (`min(n_expert_used, n_expert)`) of `1..=64`. `n_expert_used > n_expert` is
+/// clamped like host routing; `n_expert_used == 0` is rejected (legacy only).
+pub(crate) fn moe_fast_dims_ok(cfg: &ModelConfig) -> bool {
+    let n_expert = cfg.n_expert;
+    let topk = cfg.n_expert_used.min(n_expert);
+    n_expert >= 1
+        && n_expert <= MOE_ROUTE_MAX_EXPERTS
+        && topk >= 1
+        && topk <= n_expert
+        && topk <= MOE_ROUTE_MAX_TOPK
+}
+
 impl GpuMoe {
     pub(crate) fn new(
         device: &wgpu::Device,
@@ -1003,33 +1021,34 @@ impl GpuMoe {
         stats
     }
 
-    /// Whether the device-routed fast path may run for this call: Auto mode,
-    /// layer-aligned complete cache, fast_ready set under the cache lock, and
-    /// routing dimensions within the WGSL kernel limits (<=512 experts, <=64
-    /// effective top-k, at least one expert selected).
-    pub(crate) fn fast_enabled(&self, cfg: &ModelConfig) -> bool {
-        if self.fast_path != MoeFastPath::Auto || !self.plan.layer_aligned {
-            return false;
-        }
-        if !self.fast_ready.load(Ordering::Acquire) {
-            return false;
-        }
-        let n_expert = cfg.n_expert;
-        let topk = cfg.n_expert_used.min(n_expert);
-        n_expert >= 1
-            && n_expert <= 512
-            && topk >= 1
-            && topk <= n_expert
-            && topk <= 64
+    /// Whether this context may ever take the device-routed fast path for
+    /// `cfg`: Auto mode, layer-aligned plan, routing dimensions within the
+    /// WGSL kernel limits (<=512 experts, <=64 effective top-k, at least one
+    /// expert selected), and a GPU layer block per GPU layer. Shared by
+    /// `fast_enabled` and `mark_fast_ready_if_complete` so readiness is never
+    /// published for an ineligible model.
+    fn fast_plan_eligible(&self, cfg: &ModelConfig) -> bool {
+        self.fast_path == MoeFastPath::Auto
+            && self.plan.layer_aligned
+            && moe_fast_dims_ok(cfg)
             && self.gpu_layers >= 1
             && self.plan.layer_blocks.len() == self.gpu_layers
     }
 
+    /// Whether the device-routed fast path may run for this call: shared
+    /// `fast_plan_eligible` conditions plus `fast_ready` (set under the cache
+    /// lock once the layer-aligned cache is complete).
+    pub(crate) fn fast_enabled(&self, cfg: &ModelConfig) -> bool {
+        self.fast_plan_eligible(cfg) && self.fast_ready.load(Ordering::Acquire)
+    }
+
     /// Publish fast readiness after a legacy wave has made a layer-aligned
     /// cache complete (called while holding the cache lock after the final
-    /// uploads/submit for that wave).
-    pub(crate) fn mark_fast_ready_if_complete(&self, cache: &ExpertCache) {
-        if self.fast_path == MoeFastPath::Auto && self.plan.layer_aligned && cache.is_complete() {
+    /// uploads/submit for that wave). Uses the same eligibility predicate as
+    /// `fast_enabled`, so unsupported routing dimensions never set
+    /// `fast_ready`.
+    pub(crate) fn mark_fast_ready_if_complete(&self, cache: &ExpertCache, cfg: &ModelConfig) {
+        if self.fast_plan_eligible(cfg) && cache.is_complete() {
             self.fast_ready.store(true, Ordering::Release);
         }
     }
@@ -2588,7 +2607,7 @@ impl GpuRunner {
             // successful wave has submitted all uploads and compute for the
             // final missing key (set under the cache lock, never cleared).
             if cache_state.experts.is_complete() {
-                shared_moe.mark_fast_ready_if_complete(&cache_state.experts);
+                shared_moe.mark_fast_ready_if_complete(&cache_state.experts, cfg);
             }
             g0 = g1;
         }
@@ -6688,7 +6707,7 @@ mod tests_ring {
         use crate::config::{KvCacheType, MoeExpertFormat, MoeFastPath};
         use crate::forward::Runner;
         use crate::moe::route_logits;
-        use crate::moe_cache::{resolve_expert_storage, ExpertSlotLayout};
+        use crate::moe_cache::{resolve_expert_storage, ExpertCache, ExpertSlotLayout};
         use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
         use loki_gguf::GgmlType;
 
@@ -7123,14 +7142,73 @@ mod tests_ring {
                         "{name} layer-aligned"
                     );
                     let (pre_off, dec_off) = run_shared_solo(&legacy, &prompt, &decode);
-                    let (pre_fast, dec_fast) = run_shared_solo(&fast, &prompt, &decode);
-                    let perf = fast.moe_perf_stats().unwrap();
+                    // Warm the complete cache with a non-logits legacy prefill
+                    // so the measured fresh runner's 40-token prefill (32+8
+                    // chunked) and decode both take the fast batch/solo paths.
+                    let mut warm = fast.create_runner(0).unwrap();
+                    warm.prefill_tokens(&prompt, 0, false).unwrap();
                     assert!(
-                        perf.fast_calls >= decode.len() as u64,
+                        fast.moe.as_ref().unwrap().fast_ready(),
+                        "{name} {kv:?} fast_ready after complete prefill"
+                    );
+                    let perf_before_prefill = fast.moe_perf_stats().unwrap();
+                    let mut fast_runner = fast.create_runner(0).unwrap();
+                    let pre_fast = fast_runner
+                        .prefill_tokens(&prompt, 0, true)
+                        .unwrap()
+                        .unwrap()
+                        .to_vec();
+                    let perf_after_prefill = fast.moe_perf_stats().unwrap();
+                    assert_eq!(
+                        perf_after_prefill.fast_calls,
+                        perf_before_prefill.fast_calls + 2,
+                        "{name} {kv:?} prefill fast_calls (2 chunks): {perf_after_prefill:?}"
+                    );
+                    assert_eq!(
+                        perf_after_prefill.fast_layers,
+                        perf_before_prefill.fast_layers + 2 * cfg.n_layer as u64,
+                        "{name} {kv:?} prefill fast_layers: {perf_after_prefill:?}"
+                    );
+                    assert_eq!(
+                        perf_after_prefill.fast_submits,
+                        perf_before_prefill.fast_submits + 2,
+                        "{name} {kv:?} prefill fast_submits: {perf_after_prefill:?}"
+                    );
+                    let mut dec_fast = Vec::with_capacity(decode.len());
+                    for (i, &tok) in decode.iter().enumerate() {
+                        let before_tok = fast.moe_perf_stats().unwrap();
+                        let out = fast_runner
+                            .forward_token(tok, prompt.len() + i)
+                            .unwrap()
+                            .to_vec();
+                        let after_tok = fast.moe_perf_stats().unwrap();
+                        assert_eq!(
+                            after_tok.fast_calls,
+                            before_tok.fast_calls + 1,
+                            "{name} {kv:?} decode {i} fast_calls: {after_tok:?}"
+                        );
+                        assert_eq!(
+                            after_tok.fast_layers,
+                            before_tok.fast_layers + cfg.n_layer as u64,
+                            "{name} {kv:?} decode {i} fast_layers: {after_tok:?}"
+                        );
+                        assert_eq!(
+                            after_tok.fast_submits,
+                            before_tok.fast_submits + 1,
+                            "{name} {kv:?} decode {i} fast_submits: {after_tok:?}"
+                        );
+                        dec_fast.push(out);
+                    }
+                    let perf = fast.moe_perf_stats().unwrap();
+                    assert_eq!(
+                        perf.fast_calls,
+                        perf_before_prefill.fast_calls + 2 + decode.len() as u64,
                         "{name} {kv:?}: {perf:?}"
                     );
-                    assert!(
-                        perf.fast_layers >= decode.len() as u64 * cfg.n_layer as u64,
+                    assert_eq!(
+                        perf.fast_layers,
+                        perf_before_prefill.fast_layers
+                            + (2 + decode.len() as u64) * cfg.n_layer as u64,
                         "{name} {kv:?}: {perf:?}"
                     );
                     assert_eq!(perf.fast_submits, perf.fast_calls);
@@ -7203,7 +7281,57 @@ mod tests_ring {
             );
             assert!(fast.moe.as_ref().unwrap().plan.layer_aligned);
             let (pre_off, dec_off) = run_shared_solo(&legacy, &prompt, &decode);
-            let (pre_fast, dec_fast) = run_shared_solo(&fast, &prompt, &decode);
+            let mut warm = fast.create_runner(0).unwrap();
+            warm.prefill_tokens(&prompt, 0, false).unwrap();
+            assert!(fast.moe.as_ref().unwrap().fast_ready());
+            let perf_before_prefill = fast.moe_perf_stats().unwrap();
+            let mut fast_runner = fast.create_runner(0).unwrap();
+            let pre_fast = fast_runner
+                .prefill_tokens(&prompt, 0, true)
+                .unwrap()
+                .unwrap()
+                .to_vec();
+            let perf_after_prefill = fast.moe_perf_stats().unwrap();
+            assert_eq!(
+                perf_after_prefill.fast_calls,
+                perf_before_prefill.fast_calls + 2,
+                "multiblock prefill fast_calls: {perf_after_prefill:?}"
+            );
+            assert_eq!(
+                perf_after_prefill.fast_layers,
+                perf_before_prefill.fast_layers + 2 * cfg.n_layer as u64,
+                "multiblock prefill fast_layers: {perf_after_prefill:?}"
+            );
+            assert_eq!(
+                perf_after_prefill.fast_submits,
+                perf_before_prefill.fast_submits + 2,
+                "multiblock prefill fast_submits: {perf_after_prefill:?}"
+            );
+            let mut dec_fast = Vec::with_capacity(decode.len());
+            for (i, &tok) in decode.iter().enumerate() {
+                let before_tok = fast.moe_perf_stats().unwrap();
+                let out = fast_runner
+                    .forward_token(tok, prompt.len() + i)
+                    .unwrap()
+                    .to_vec();
+                let after_tok = fast.moe_perf_stats().unwrap();
+                assert_eq!(
+                    after_tok.fast_calls,
+                    before_tok.fast_calls + 1,
+                    "multiblock decode {i} fast_calls: {after_tok:?}"
+                );
+                assert_eq!(
+                    after_tok.fast_layers,
+                    before_tok.fast_layers + cfg.n_layer as u64,
+                    "multiblock decode {i} fast_layers: {after_tok:?}"
+                );
+                assert_eq!(
+                    after_tok.fast_submits,
+                    before_tok.fast_submits + 1,
+                    "multiblock decode {i} fast_submits: {after_tok:?}"
+                );
+                dec_fast.push(out);
+            }
             let pd = max_abs_diff(&pre_fast, &pre_off);
             assert!(pd <= 1e-4, "multiblock prefill diff {pd}");
             for (i, (a, b)) in dec_fast.iter().zip(dec_off.iter()).enumerate() {
@@ -7211,7 +7339,13 @@ mod tests_ring {
                 assert!(d <= 1e-4, "multiblock decode {i} diff {d}");
                 assert_eq!(greedy_argmax(a), greedy_argmax(b));
             }
-            assert!(fast.moe_perf_stats().unwrap().fast_calls >= decode.len() as u64);
+            let perf = fast.moe_perf_stats().unwrap();
+            assert_eq!(
+                perf.fast_calls,
+                perf_before_prefill.fast_calls + 2 + decode.len() as u64,
+                "{perf:?}"
+            );
+            assert_eq!(perf.fast_submits, perf.fast_calls);
         }
 
         #[test]
@@ -7265,19 +7399,48 @@ mod tests_ring {
                     "{kv:?} fast batch prefill diff {pre_diff}"
                 );
                 let perf_prefill = fast.moe_perf_stats().unwrap();
-                assert!(
-                    perf_prefill.fast_calls >= perf_before.fast_calls + 2,
-                    "{kv:?}: {perf_prefill:?}"
+                assert_eq!(
+                    perf_prefill.fast_calls,
+                    perf_before.fast_calls + 2,
+                    "{kv:?} prefill fast_calls (32+8 chunks): {perf_prefill:?}"
                 );
-                assert!(perf_prefill.fast_submits >= perf_before.fast_submits + 2);
+                assert_eq!(
+                    perf_prefill.fast_layers,
+                    perf_before.fast_layers + 2 * cfg.n_layer as u64,
+                    "{kv:?} prefill fast_layers: {perf_prefill:?}"
+                );
+                assert_eq!(
+                    perf_prefill.fast_submits,
+                    perf_before.fast_submits + 2,
+                    "{kv:?} prefill fast_submits: {perf_prefill:?}"
+                );
                 for (i, (&tok, b)) in decode.iter().zip(dec_ref.iter()).enumerate() {
+                    let before_tok = fast.moe_perf_stats().unwrap();
                     let out = runner.forward_token(tok, prompt.len() + i).unwrap();
+                    let after_tok = fast.moe_perf_stats().unwrap();
+                    assert_eq!(
+                        after_tok.fast_calls,
+                        before_tok.fast_calls + 1,
+                        "{kv:?} decode {i} fast_calls: {after_tok:?}"
+                    );
+                    assert_eq!(
+                        after_tok.fast_layers,
+                        before_tok.fast_layers + cfg.n_layer as u64,
+                        "{kv:?} decode {i} fast_layers: {after_tok:?}"
+                    );
+                    assert_eq!(
+                        after_tok.fast_submits,
+                        before_tok.fast_submits + 1,
+                        "{kv:?} decode {i} fast_submits: {after_tok:?}"
+                    );
                     let d = max_abs_diff(out, b);
                     assert!(d <= 1e-4, "{kv:?} decode {i} diff {d}");
                     assert_eq!(greedy_argmax(out), greedy_argmax(b));
                 }
                 // Verify rows 1..=8 use the same fast batch path on a fresh
-                // runner with the complete cache already resident.
+                // runner with the complete cache already resident: each
+                // iteration's 6-token prefix prefill is one fast batch call and
+                // each verify_tokens call is exactly one fast batch submit.
                 let prefix = prompt_tokens(6);
                 let drafts = decode_tokens(8);
                 let before = fast.moe_perf_stats().unwrap();
@@ -7289,10 +7452,27 @@ mod tests_ring {
                         .unwrap()
                         .unwrap();
                     let mut ver_runner = fast.create_runner(0).unwrap();
+                    let before_prefix = fast.moe_perf_stats().unwrap();
                     let ver_pre = ver_runner
                         .prefill_tokens(&prefix, 0, true)
                         .unwrap()
                         .unwrap();
+                    let after_prefix = fast.moe_perf_stats().unwrap();
+                    assert_eq!(
+                        after_prefix.fast_calls,
+                        before_prefix.fast_calls + 1,
+                        "{kv:?} verify prefix {b} fast_calls: {after_prefix:?}"
+                    );
+                    assert_eq!(
+                        after_prefix.fast_layers,
+                        before_prefix.fast_layers + cfg.n_layer as u64,
+                        "{kv:?} verify prefix {b} fast_layers: {after_prefix:?}"
+                    );
+                    assert_eq!(
+                        after_prefix.fast_submits,
+                        before_prefix.fast_submits + 1,
+                        "{kv:?} verify prefix {b} fast_submits: {after_prefix:?}"
+                    );
                     let vp = max_abs_diff(&ver_pre, &ref_pre);
                     assert!(vp <= 1e-4, "{kv:?} verify prefix diff {vp}");
                     let rows_ref = ref_runner
@@ -7301,16 +7481,39 @@ mod tests_ring {
                     let rows_fast = ver_runner
                         .verify_tokens(&drafts[..b], prefix.len())
                         .unwrap();
+                    let after_verify = fast.moe_perf_stats().unwrap();
+                    assert_eq!(
+                        after_verify.fast_calls,
+                        after_prefix.fast_calls + 1,
+                        "{kv:?} verify rows {b} fast_calls: {after_verify:?}"
+                    );
+                    assert_eq!(
+                        after_verify.fast_layers,
+                        after_prefix.fast_layers + cfg.n_layer as u64,
+                        "{kv:?} verify rows {b} fast_layers: {after_verify:?}"
+                    );
+                    assert_eq!(
+                        after_verify.fast_submits,
+                        after_prefix.fast_submits + 1,
+                        "{kv:?} verify rows {b} fast_submits: {after_verify:?}"
+                    );
                     assert_eq!(rows_fast.len(), b * cfg.n_vocab);
                     assert_eq!(rows_ref.len(), rows_fast.len());
                     let d = max_abs_diff(&rows_fast, &rows_ref);
                     assert!(d <= 1e-4, "{kv:?} verify rows {b} diff {d}");
                 }
                 let after = fast.moe_perf_stats().unwrap();
-                assert!(
-                    after.fast_calls >= before.fast_calls + 8,
+                assert_eq!(
+                    after.fast_calls,
+                    before.fast_calls + 16,
+                    "{kv:?} 8 prefix prefills + 8 verify calls: {after:?}"
+                );
+                assert_eq!(
+                    after.fast_layers,
+                    before.fast_layers + 16 * cfg.n_layer as u64,
                     "{kv:?}: {after:?}"
                 );
+                assert_eq!(after.fast_submits, before.fast_submits + 16);
                 let st = fast.moe_cache_stats().unwrap();
                 assert!(st.poisoned.is_none(), "{st:?}");
             }
@@ -7621,6 +7824,553 @@ mod tests_ring {
             assert!(perf.router_syncs > 0 && perf.ffn_submits > 0, "{perf:?}");
             let st = partial.moe_cache_stats().unwrap();
             assert!(st.evictions > 0 && st.uploads == st.misses, "{st:?}");
+        }
+        fn run_route_kernel(
+            shared: &GpuShared,
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+            n_expert: usize,
+            params_topk: usize,
+            tokens: usize,
+            router_off: usize,
+            cap_pairs: u32,
+            logits_rows: &[f32],
+        ) -> Vec<u32> {
+            assert_eq!(logits_rows.len(), tokens * n_expert);
+            let moe = shared.moe.as_ref().unwrap();
+            let mut act_data = vec![0.0f32; router_off + logits_rows.len()];
+            act_data[router_off..].copy_from_slice(logits_rows);
+            let act = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("loki-fast-route-helper-act"),
+                size: (act_data.len() * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&act, 0, bytemuck::cast_slice(&act_data));
+            let route_bytes = 4u64 * cap_pairs as u64 * 4;
+            let route = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("loki-fast-route-helper-route"),
+                size: route_bytes,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let params = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("loki-fast-route-helper-params"),
+                size: MOE_PARAM_BYTES as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let rp = MoeRouteParams::new(
+                n_expert as u32,
+                params_topk as u32,
+                tokens as u32,
+                router_off as u32,
+                cap_pairs,
+                0,
+                cap_pairs,
+                cap_pairs * 2,
+                cap_pairs * 3,
+            );
+            queue.write_buffer(&params, 0, bytemuck::bytes_of(&rp));
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("loki-fast-route-helper-bg"),
+                layout: &moe.route_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: act.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: route.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &params,
+                            offset: 0,
+                            size: std::num::NonZeroU64::new(MOE_PARAM_BYTES as u64),
+                        }),
+                    },
+                ],
+            });
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("loki-fast-route-helper-readback"),
+                size: route_bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("loki-fast-route-helper"),
+            });
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("loki-fast-route-helper-pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&moe.pipelines.route);
+                pass.set_bind_group(0, &bg, &[0]);
+                pass.dispatch_workgroups(tokens as u32, 1, 1);
+            }
+            encoder.copy_buffer_to_buffer(&route, 0, &readback, 0, route_bytes);
+            queue.submit(Some(encoder.finish()));
+            let (tx, rx) = std::sync::mpsc::channel();
+            readback
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |res| {
+                    let _ = tx.send(res);
+                });
+            let _ = device.poll(wgpu::Maintain::Wait);
+            rx.recv().unwrap().unwrap();
+            let data: Vec<u32> = {
+                let slice = readback.slice(..);
+                let view = slice.get_mapped_range();
+                bytemuck::cast_slice(&view).to_vec()
+            };
+            readback.unmap();
+            data
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn verify_route_data(
+            data: &[u32],
+            logits_rows: &[f32],
+            n_expert: usize,
+            topk: usize,
+            tokens: usize,
+            cap_pairs: u32,
+            ctx: &str,
+        ) -> f32 {
+            let cap = cap_pairs as usize;
+            assert!(data.len() >= 4 * cap, "{ctx}: short route readback");
+            let mut max_wdiff = 0f32;
+            for tok in 0..tokens {
+                let mut host_logits = logits_rows[tok * n_expert..(tok + 1) * n_expert].to_vec();
+                let mut host = Vec::new();
+                route_logits(&mut host_logits, topk, &mut host);
+                assert_eq!(host.len(), topk, "{ctx} token {tok}");
+                for (rank, &(he, hw)) in host.iter().enumerate() {
+                    let pair = tok * topk + rank;
+                    assert!(pair < cap, "{ctx} token {tok} rank {rank} pair >= cap");
+                    let ge = data[pair];
+                    let gp = data[cap + pair];
+                    let gw = f32::from_bits(data[2 * cap + pair]);
+                    let gt = data[3 * cap + pair];
+                    assert_eq!(ge, he, "{ctx} token {tok} rank {rank} expert mismatch");
+                    assert_eq!(gp, pair as u32, "{ctx} token {tok} pair_of identity");
+                    assert_eq!(gt, tok as u32, "{ctx} token {tok} token_ids");
+                    let wdiff = (gw - hw).abs();
+                    max_wdiff = max_wdiff.max(wdiff);
+                    assert!(
+                        wdiff <= 2e-4,
+                        "{ctx} token {tok} rank {rank} weight {gw} vs host {hw} (diff {wdiff})"
+                    );
+                }
+            }
+            max_wdiff
+        }
+
+        #[test]
+        fn moe_fast_route_kernel_boundaries_and_stress() {
+            if skip("moe_fast_route_kernel_boundaries_and_stress") {
+                return;
+            }
+            let _serial = GPU_MOE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (_info, device, queue) = crate::gpu::test_shared_device().unwrap();
+            let (gguf, cfg) = packed_spec("fast-route-bounds", GpuWeightFormat::F16);
+            let shared = build_shared(
+                &gguf,
+                &cfg,
+                GpuWeightFormat::F16,
+                ExpertStorageMode::Packed(GpuWeightFormat::F16),
+                KvCacheType::F16,
+                1,
+                cfg.n_layer,
+                full_budget(),
+                MoeFastPath::Off,
+            );
+            let mut max_diff = 0f32;
+
+            // n_expert=1 / topk=1 with a nonzero router_off prefix.
+            let rows = [3.0f32, -2.0, 0.0, 5.5];
+            let data = run_route_kernel(&shared, &device, &queue, 1, 1, 4, 7, 4, &rows);
+            max_diff = max_diff.max(verify_route_data(&data, &rows, 1, 1, 4, 4, "n1-topk1-off"));
+
+            // p.topk > n_expert clamps to the effective top-k (2), including a
+            // tied row (lower expert index wins).
+            let rows = [1.0f32, 3.0, 4.0, 2.0, 0.5, 0.5];
+            let data = run_route_kernel(&shared, &device, &queue, 2, 5, 3, 2, 8, &rows);
+            max_diff = max_diff.max(verify_route_data(&data, &rows, 2, 2, 3, 8, "topk-clamp"));
+
+            // Maximum supported geometry: n_expert=512, topk=64 (row 0 finite,
+            // row 1 all-NaN uniform tie-break over the lowest 64 indices).
+            let mut rows = vec![0f32; 2 * 512];
+            for i in 0..512 {
+                rows[i] = ((i * 37 % 1009) as f32) / 31.0 - 16.0;
+                rows[512 + i] = f32::NAN;
+            }
+            let data = run_route_kernel(&shared, &device, &queue, 512, 64, 2, 3, 128, &rows);
+            max_diff = max_diff.max(verify_route_data(&data, &rows, 512, 64, 2, 128, "512x64"));
+
+            // Pair writes are guarded by p.cap: with cap=2 and 4 tokens the
+            // kernel only writes the first two pairs and never touches memory
+            // beyond the 2-pair sections.
+            let rows = [1.0f32, 2.0, 2.0, 1.0, 9.0, 0.0, 0.0, 9.0];
+            let data = run_route_kernel(&shared, &device, &queue, 2, 1, 4, 0, 2, &rows);
+            max_diff = max_diff.max(verify_route_data(&data, &rows, 2, 1, 2, 2, "cap-guard"));
+
+            // Stress repeated multi-WG dispatches across finite, all-equal,
+            // and NaN rows to exercise shared-memory phase/barrier ordering.
+            let n_expert = 32usize;
+            let topk = 4usize;
+            let tokens = 64usize;
+            let cap = (tokens * topk) as u32;
+            for iter in 0..24usize {
+                let mut rows = vec![0f32; tokens * n_expert];
+                for tok in 0..tokens {
+                    let row = &mut rows[tok * n_expert..(tok + 1) * n_expert];
+                    if (tok + iter) % 17 == 0 {
+                        row.fill(f32::NAN);
+                    } else if (tok + iter) % 13 == 0 {
+                        row.fill(1.25);
+                    } else {
+                        for (i, v) in row.iter_mut().enumerate() {
+                            let seed = (iter * 97 + tok * 31 + i * 17) as u32;
+                            *v = ((seed % 1009) as f32) / 17.0 - 30.0;
+                        }
+                    }
+                }
+                let data = run_route_kernel(
+                    &shared, &device, &queue, n_expert, topk, tokens, 5, cap, &rows,
+                );
+                max_diff = max_diff.max(verify_route_data(
+                    &data,
+                    &rows,
+                    n_expert,
+                    topk,
+                    tokens,
+                    cap,
+                    &format!("stress-iter-{iter}"),
+                ));
+            }
+            eprintln!("route boundaries/stress max weight diff vs host: {max_diff:e}");
+            assert!(max_diff <= 2e-4);
+        }
+
+        #[test]
+        fn moe_fast_dims_predicate_boundaries() {
+            let (_, base) = packed_spec("fast-dims-predicate", GpuWeightFormat::F16);
+            assert_eq!(MOE_ROUTE_MAX_EXPERTS, 512);
+            assert_eq!(MOE_ROUTE_MAX_TOPK, 64);
+            for (n_expert, n_expert_used, want) in [
+                (1usize, 1usize, true),
+                (1, 2, true),   // n_expert_used > n_expert clamps to 1
+                (8, 99, true),  // clamps to 8 (<= 64)
+                (64, 64, true), // topk boundary 64
+                (128, 64, true),
+                (512, 64, true),  // max experts + max topk
+                (512, 65, false), // effective topk 65
+                (513, 1, false),  // n_expert > 512
+                (8, 0, false),    // no expert selected
+                (1, 0, false),
+                (0, 0, false),
+            ] {
+                let cfg = ModelConfig {
+                    n_expert,
+                    n_expert_used,
+                    ..base.clone()
+                };
+                assert_eq!(
+                    moe_fast_dims_ok(&cfg),
+                    want,
+                    "n_expert={n_expert} n_expert_used={n_expert_used}"
+                );
+            }
+        }
+
+        #[test]
+        fn moe_fast_ready_gate_and_ready_transition() {
+            if skip("moe_fast_ready_gate_and_ready_transition") {
+                return;
+            }
+            let _serial = GPU_MOE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (gguf, cfg) = packed_spec("fast-ready-gate", GpuWeightFormat::F16);
+            let fmt = GpuWeightFormat::F16;
+            let storage = ExpertStorageMode::Packed(fmt);
+            let kv = KvCacheType::F16;
+
+            // Complete layer-aligned cache: readiness must stay unpublished for
+            // unsupported routing dimensions (same predicate as fast_enabled).
+            let gated = build_shared(
+                &gguf,
+                &cfg,
+                fmt,
+                storage,
+                kv,
+                1,
+                cfg.n_layer,
+                full_budget(),
+                MoeFastPath::Auto,
+            );
+            let moe = gated.moe.as_ref().unwrap();
+            assert!(moe.plan.layer_aligned);
+            assert!(!moe.fast_ready());
+            let keys: Vec<u32> = (0..moe.plan.keys).collect();
+            let mut complete = ExpertCache::new(moe.plan.clone());
+            let (_slots, misses) = complete.acquire_wave(&keys).unwrap();
+            assert_eq!(misses.len(), keys.len());
+            assert!(complete.is_complete());
+            let too_many_experts = ModelConfig {
+                n_expert: 513,
+                n_expert_used: 1,
+                ..cfg.clone()
+            };
+            moe.mark_fast_ready_if_complete(&complete, &too_many_experts);
+            assert!(
+                !moe.fast_ready(),
+                "n_expert=513 must not publish fast_ready"
+            );
+            let too_many_topk = ModelConfig {
+                n_expert: 65,
+                n_expert_used: 65,
+                ..cfg.clone()
+            };
+            moe.mark_fast_ready_if_complete(&complete, &too_many_topk);
+            assert!(
+                !moe.fast_ready(),
+                "effective topk=65 must not publish fast_ready"
+            );
+            let zero_topk = ModelConfig {
+                n_expert: cfg.n_expert,
+                n_expert_used: 0,
+                ..cfg.clone()
+            };
+            moe.mark_fast_ready_if_complete(&complete, &zero_topk);
+            assert!(!moe.fast_ready(), "topk=0 must not publish fast_ready");
+            assert!(!moe.fast_enabled(&cfg));
+            moe.mark_fast_ready_if_complete(&complete, &cfg);
+            assert!(moe.fast_ready());
+            assert!(moe.fast_enabled(&cfg));
+
+            // Sequential legacy -> fast transition on one shared context; the
+            // second runner was created before readiness and later takes the
+            // fast path after rewind.
+            let fast = build_shared(
+                &gguf,
+                &cfg,
+                fmt,
+                storage,
+                kv,
+                2,
+                cfg.n_layer,
+                full_budget(),
+                MoeFastPath::Auto,
+            );
+            assert!(!fast.moe.as_ref().unwrap().fast_ready());
+            let mut runner_a = fast.create_runner(0).unwrap();
+            let mut runner_b = fast.create_runner(1).unwrap();
+            let first_tok = prompt_tokens(1)[0];
+            let _ = runner_b.forward_token(first_tok, 0).unwrap();
+            let perf0 = fast.moe_perf_stats().unwrap();
+            assert!(!fast.moe.as_ref().unwrap().fast_ready());
+            assert_eq!(perf0.fast_calls, 0, "{perf0:?}");
+            assert!(perf0.router_syncs > 0 && perf0.ffn_submits > 0, "{perf0:?}");
+            let warm = prompt_tokens(40);
+            runner_a.prefill_tokens(&warm, 0, false).unwrap();
+            assert!(fast.moe.as_ref().unwrap().fast_ready());
+
+            let legacy = build_shared(
+                &gguf,
+                &cfg,
+                fmt,
+                storage,
+                kv,
+                1,
+                cfg.n_layer,
+                full_budget(),
+                MoeFastPath::Off,
+            );
+            let prompt8 = prompt_tokens(8);
+            let decode3 = decode_tokens(3);
+            let (pre_ref, dec_ref) = run_shared_solo(&legacy, &prompt8, &decode3);
+            runner_b.rewind(0);
+            let before = fast.moe_perf_stats().unwrap();
+            let pre_b = runner_b
+                .prefill_tokens(&prompt8, 0, true)
+                .unwrap()
+                .unwrap()
+                .to_vec();
+            let after_pre = fast.moe_perf_stats().unwrap();
+            assert_eq!(
+                after_pre.fast_calls,
+                before.fast_calls + 1,
+                "transition prefill fast_calls: {after_pre:?}"
+            );
+            assert_eq!(
+                after_pre.fast_layers,
+                before.fast_layers + cfg.n_layer as u64,
+                "transition prefill fast_layers: {after_pre:?}"
+            );
+            assert_eq!(after_pre.fast_submits, before.fast_submits + 1);
+            let d = max_abs_diff(&pre_b, &pre_ref);
+            assert!(d <= 1e-4, "transition prefill diff {d}");
+            for (i, &tok) in decode3.iter().enumerate() {
+                let before_tok = fast.moe_perf_stats().unwrap();
+                let out = runner_b
+                    .forward_token(tok, prompt8.len() + i)
+                    .unwrap()
+                    .to_vec();
+                let after_tok = fast.moe_perf_stats().unwrap();
+                assert_eq!(after_tok.fast_calls, before_tok.fast_calls + 1);
+                assert_eq!(
+                    after_tok.fast_layers,
+                    before_tok.fast_layers + cfg.n_layer as u64
+                );
+                assert_eq!(after_tok.fast_submits, before_tok.fast_submits + 1);
+                let d = max_abs_diff(&out, &dec_ref[i]);
+                assert!(d <= 1e-4, "transition decode {i} diff {d}");
+                assert_eq!(greedy_argmax(&out), greedy_argmax(&dec_ref[i]));
+            }
+            // Rewind + replay (prompt-cache reuse at runner level): fast output
+            // is deterministic and bit-identical for the same prefix.
+            runner_b.rewind(0);
+            let before_re = fast.moe_perf_stats().unwrap();
+            let pre_re = runner_b
+                .prefill_tokens(&prompt8, 0, true)
+                .unwrap()
+                .unwrap()
+                .to_vec();
+            let after_re = fast.moe_perf_stats().unwrap();
+            assert_eq!(after_re.fast_calls, before_re.fast_calls + 1);
+            assert_eq!(
+                after_re.fast_layers,
+                before_re.fast_layers + cfg.n_layer as u64
+            );
+            assert_eq!(after_re.fast_submits, before_re.fast_submits + 1);
+            assert_bits_eq(&pre_re, &pre_b, "rewind fast prefill");
+            let st = fast.moe_cache_stats().unwrap();
+            assert!(st.poisoned.is_none(), "{st:?}");
+            assert_eq!(st.evictions, 0, "{st:?}");
+        }
+
+        #[test]
+        fn moe_gpu_fast_forward_from_hidden_and_poison() {
+            if skip("moe_gpu_fast_forward_from_hidden_and_poison") {
+                return;
+            }
+            let _serial = GPU_MOE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (gguf, cfg) = packed_spec("fast-from-hidden", GpuWeightFormat::F16);
+            let fmt = GpuWeightFormat::F16;
+            let storage = ExpertStorageMode::Packed(fmt);
+            let kv = KvCacheType::F16;
+            let warm_prompt = prompt_tokens(40);
+            let legacy = build_shared(
+                &gguf,
+                &cfg,
+                fmt,
+                storage,
+                kv,
+                1,
+                cfg.n_layer,
+                full_budget(),
+                MoeFastPath::Off,
+            );
+            let fast = build_shared(
+                &gguf,
+                &cfg,
+                fmt,
+                storage,
+                kv,
+                1,
+                cfg.n_layer,
+                full_budget(),
+                MoeFastPath::Auto,
+            );
+            let mut warm = fast.create_runner(0).unwrap();
+            warm.prefill_tokens(&warm_prompt, 0, false).unwrap();
+            assert!(fast.moe.as_ref().unwrap().fast_ready());
+
+            // Full-GPU forward_from_hidden: CPU embedding rows (0 prefix
+            // layers) fed into the GPU-resident layers.
+            let tokens: Vec<u32> = prompt_tokens(6)
+                .into_iter()
+                .chain(decode_tokens(2))
+                .collect();
+            let mut cpu = Runner::new(Arc::clone(&gguf), cfg.clone(), 64, kv).unwrap();
+            let hidden: Vec<Vec<f32>> = tokens
+                .iter()
+                .enumerate()
+                .map(|(pos, &tok)| cpu.forward_prefix_hidden(tok, pos, 0).unwrap())
+                .collect();
+            assert_eq!(hidden[0].len(), cfg.n_embd);
+            let run_from_hidden = |shared: &Arc<GpuShared>, expect_fast: bool| -> Vec<Vec<f32>> {
+                let mut runner = shared.create_runner(0).unwrap();
+                let mut outs = Vec::with_capacity(hidden.len());
+                for (pos, h) in hidden.iter().enumerate() {
+                    let before = expect_fast.then(|| shared.moe_perf_stats().unwrap());
+                    let out = runner
+                        .forward_from_hidden(h, pos, true)
+                        .unwrap()
+                        .unwrap()
+                        .to_vec();
+                    if let Some(b) = before {
+                        let after = shared.moe_perf_stats().unwrap();
+                        assert_eq!(
+                            after.fast_calls,
+                            b.fast_calls + 1,
+                            "from_hidden pos {pos} fast_calls: {after:?}"
+                        );
+                        assert_eq!(
+                            after.fast_layers,
+                            b.fast_layers + cfg.n_layer as u64,
+                            "from_hidden pos {pos} fast_layers: {after:?}"
+                        );
+                        assert_eq!(
+                            after.fast_submits,
+                            b.fast_submits + 1,
+                            "from_hidden pos {pos} fast_submits: {after:?}"
+                        );
+                    }
+                    outs.push(out);
+                }
+                outs
+            };
+            let off_outs = run_from_hidden(&legacy, false);
+            let fast_outs = run_from_hidden(&fast, true);
+            for (pos, (a, b)) in fast_outs.iter().zip(off_outs.iter()).enumerate() {
+                let d = max_abs_diff(a, b);
+                assert!(d <= 1e-4, "from_hidden pos {pos} diff {d}");
+                assert_eq!(greedy_argmax(a), greedy_argmax(b), "from_hidden {pos}");
+            }
+
+            // Poison fail-stop at entry for full-GPU forward_from_hidden on a
+            // fast-ready context: no position advance, no fast counters.
+            let perf_before = fast.moe_perf_stats().unwrap();
+            fast.moe
+                .as_ref()
+                .unwrap()
+                .set_test_poisoned("injected from_hidden poison");
+            let mut pr = fast.create_runner(0).unwrap();
+            let err = pr
+                .forward_from_hidden(&hidden[0], 0, true)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("poisoned"), "{err}");
+            assert_eq!(pr.position(), 0);
+            let perf_after = fast.moe_perf_stats().unwrap();
+            assert_eq!(perf_after.fast_calls, perf_before.fast_calls);
+            assert_eq!(perf_after.fast_layers, perf_before.fast_layers);
+            assert_eq!(perf_after.fast_submits, perf_before.fast_submits);
+            let st = fast.moe_cache_stats().unwrap();
+            assert_eq!(st.poisoned.as_deref(), Some("injected from_hidden poison"));
         }
     }
 }

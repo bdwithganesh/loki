@@ -753,7 +753,7 @@ prefill median 165.304 → 45.339 ms (**3.65×**; 1.125 → 0.308 ms/token), dec
 27.657 ms (**2.69×**; 860.3 → 2314.1 tok/s), and 16 greedy tokens identical between baseline and new
 binaries. All CPU MoE parity assertions are bit-exact (`f32::to_bits`) across `qwen3moe`/`mixtral`,
 F32/Q8_0/Q4_K sources, f16/int8 KV, prompt chunks/tails, speculative verify, prompt-cache and
-snapshots; merged workspace with Phase 2B-1/2B-2 463 unit/integration tests + 2 `loki-io` doctests = 465 passing test
+snapshots; merged workspace with Phase 2B-1/2B-2 468 unit/integration tests + 2 `loki-io` doctests = 470 passing test
 cases pass (1 ignored bench helper). Synthetic numbers
 only — no real MoE checkpoint is on disk yet. Dense regression `bench qwen2.5-0.5b-instruct
 --device cpu --max-tokens 64 --ctx-size 512 --runs 3` (two baseline-vs-new pairs on a noisy shared
@@ -1255,7 +1255,7 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   `moe_cache.hits`; `/props` echoes `moe_fast_path`. Partial caches, `--moe-fast-path off`,
   unsupported top-k/experts, or poisoned states fall back/fail closed to the bit-identical legacy
   path. GPU `exp`/sum order differs from host routing so fast vs legacy logits are not bit-exact
-  (measured worst 1.53e-4 across all 9 storage families x f16/int8 KV; fast-vs-fast bit-exact across
+  (measured worst 1.557e-4 across all 9 storage families x f16/int8 KV; fast-vs-fast bit-exact across
   shard layouts); host-router readback still dominates legacy partial-cache runs. Deferred (2C):
   raw kernels for other GGML types (Q2_K/Q3_K/IQ*/etc.), layer-pinned partial fast path, MoE MD
   batching, LFU/prefetch/disk tier, and real-arch adapters (shared experts, sigmoid/group routing,
@@ -1431,20 +1431,20 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (463 workspace tests - GGUF 70, CLI 13, tokenizer 7, engine 266 passed + 1 ignored
+Unit tests (468 workspace tests - GGUF 70, CLI 13, tokenizer 7, engine 271 passed + 1 ignored
 manual synthetic MoE bench-fixture writer, registry 4, server 54, loki-io 49, plus 2 loki-io
-doctests = 465 passing test cases; 1 ignored helper), including **12 runnable CPU MoE tests**
+doctests = 470 passing test cases; 1 ignored helper), including **12 runnable CPU MoE tests**
 (merged from `feat/cpu-moe` `b8ab804` at `9bc5e3f`; plus 1 ignored bench-fixture writer: exact grouped batch
 prefill/verify/hybrid-prefix and fused decode vs per-token reference bits across F32/F16/Q8_0/Q4_K,
 independent full-forward oracle, tied-output/logit-scale/softcap fixtures, 88 fixture combos, CPU
-MoE Engine greedy/cache/snapshot/speculative parity) and **108 new MoE tests (Phase 1 + Phase 2A/2B-1/2B-2)**
+MoE Engine greedy/cache/snapshot/speculative parity) and **113 new MoE tests (Phase 1 + Phase 2A/2B-1/2B-2)**
 (7 `moe` routing semantics/NaN+inf rules/grouping tests; 23 `moe_cache`
 slot-layout/exact-shard-distribution/planning/LRU+pinning/randomized-oracle/q8-row-pack/full-slot
 pack_expert-F32-Q8_0-Q4_K/Stats-serde + Phase 2A raw layout/row-padding/slot-size/copy/resolve/
 storage-stats/malformed-metadata/up-only-K-dims + pool/ring plan + `reserved_bytes` + layer-aligned complete-cache plan/dedicated-slot tests; 10 MoE-aware planner + cache-aware-auto boundary +
 scratch-lower-bound (incl. `n_expert_used=0` top-k clamp, raw-format slot-budget/breakdown,
 0-GPU-layer raw-plan, and `default_moe_pool_slots` B=0/1/2/15/16 + fixed-plan ring boundary) tests;
-46 `gpu_moe`/gpu/audit tests - 40 RTX 4080 GPU tests covering
+50 `gpu_moe`/gpu/audit tests - 43 RTX 4080 GPU tests covering
 bit-exact packed cache invariance, 40-token chunked prefill + verify rows 1..=8, hybrid suffix,
 forced multi-wave/multi-shard, Q4_K+int8 KV snapshot, `top_k > n_expert`, calibrated quantized
 parity, CPU<->GPU parity/tolerance, poison fail-stop, production device smoke, plus Phase 2A raw
@@ -1464,15 +1464,21 @@ panic mutex recovery/unmap, concurrent runners vs serial, packed parity, atomic-
 path, profile off/on), 2 planner fixed-plan/default-slot boundary tests, plus 7 additional tests
 (2 `moe_perf` counters/serde/profile-env incl. `upload_submits`/inflight/stall-ns, 2 `synth_moe`
 v2-fingerprint/preset-size/loadable-fixture smoke, 3 `moe_upload` pure depth/env/`validate_ring_args`/
-stall-threshold tests); Phase 2B-2 adds 13 tests: 9 RTX 4080 GPU fast-path tests inside that
-46-test group (route kernel vs host semantics, solo fast vs legacy + counters, all 9 storage
-families x f16/int8 KV, multi-block raw mixed, chunked prefill+verify rows, hybrid suffix +
-concurrent 2-slot runners, fast-vs-fast bit-exact across shard layouts, poison fail-stop at entry,
-partial-cache stays legacy) + 2 `moe_cache` layer-aligned tests; plus 1 GPU engine integration test
-(Auto vs Off/default planner/fast counters) and 1 CLI `--moe-fast-path` parse/help test; the fast
-tests assert measured tolerance (worst 1.53e-4 across all families; tight bound 2e-3 in test, 1e-4
-for solo/batch/hybrid) and bit-exact fast-vs-fast; all 40 GPU tests skip cleanly with messages under
-`LOKI_GPU_ADAPTER=__no_such_adapter__` (77 skip lines total); 10 engine MoE tests - 6
+stall-threshold tests); Phase 2B-2 adds 18 tests: 13 fast-path tests inside that 50-test group
+(12 RTX 4080 GPU: route kernel vs host semantics, route boundaries/max-geometry/stress, solo fast
+vs legacy + counters, all 9 storage families x f16/int8 KV with exact per-chunk prefill/decode
+counters, multi-block raw mixed, chunked prefill+verify rows with exact per-prefix/verify counter
+deltas, hybrid suffix + concurrent 2-slot runners, fast-vs-fast bit-exact across shard layouts,
+poison fail-stop at entry, partial-cache stays legacy, ready gate/legacy->fast transition/rewind,
+full-GPU forward_from_hidden fast+poison; plus 1 CPU `moe_fast_dims_ok` predicate test) + 2
+`moe_cache` layer-aligned tests + 1 `MoeFastPath` lowercase serde/parse test; plus 1 GPU engine
+integration test (Auto vs Off/default planner/fast counters, extended with Auto prompt-cache
+repeat, snapshot save/erase/restore, and speculative prompt-lookup verify) and 1 CLI
+`--moe-fast-path` parse/help test; the fast tests assert measured tolerance (worst 1.557e-4 across
+all families; bounds: all-families sweep 2e-3, solo fast-vs-legacy 2e-2 [measured ~3.6e-7],
+batch/verify/hybrid/multiblock raw 1e-4) and bit-exact fast-vs-fast; all 43 GPU tests skip cleanly
+with messages under `LOKI_GPU_ADAPTER=__no_such_adapter__` (80 skip lines total); 10 engine MoE
+tests - 6
 GPU-gated integration tests (multi-slot, cache-aware Auto plans, Auto raw vs explicit packed
 labels/stats/hybrid, hybrid engine cache/snapshot/speculative, poisoned stats/JSON, fast path
 Auto vs Off) plus 4 CPU error-path tests (paging/zero/shared-expert/budget, early budget 0/overflow,

@@ -703,20 +703,23 @@ saves 265216 B = 67.4%). Q8_0 raw (29952 B at e=ffe=96) is 3.7% smaller than pac
 (31104 B) and removes host dequantization/repacking.
 
 Synthetic-only: no real MoE model files were available, so no real-model throughput/tok-s numbers
-are claimed. The tree has 108 new MoE tests relative to the pre-MoE master (54 Phase 1 tests
-already in `40ccd0c` + 23 from the Phase 2A/polish branch + 18 from Phase 2B-1 + 13 from Phase
-2B-2: 2 `moe_cache` layer-aligned plan/dedicated-slot tests, 9 `gpu_moe` fast-path tests [route
-kernel vs host semantics, solo fast vs legacy + counters, all 9 storage families x f16/int8 KV,
-multi-block raw mixed, chunked prefill + verify rows, hybrid suffix + concurrent two-slot
-runners, fast-vs-fast bit-exact across shard layouts, poison fail-stop, partial-cache stays
-legacy], 1 engine fast Auto/Off/default-planner integration test, 1 CLI `--moe-fast-path` test;
-see Phase 2B-2 below), and the merged `b8ab804` CPU MoE optimizations add 12 runnable CPU MoE
-tests (+1 ignored manual bench-fixture writer). Workspace: **463 unit/integration tests pass + 2
-`loki-io` doctests = 465 passing test cases, 1 ignored helper** (engine 266 passed of 267, CLI 13,
-GGUF 70, tokenizer 7, registry 4, serve 54, loki-io 49); all pass with `cargo test --workspace`
-and with `LOKI_GPU_ADAPTER=__no_such_adapter__` (zero skips on the RTX 4080; under no adapter 77
-skip lines are emitted and all tests pass; GPU-gated MoE tests: 40 `gpu_moe`/audit + 6 engine
-integration = 46, including all 9 upload-ring and 9 fast-path GPU tests).
+are claimed. The tree has 113 new MoE tests relative to the pre-MoE master (54 Phase 1 tests
+already in `40ccd0c` + 23 from the Phase 2A/polish branch + 18 from Phase 2B-1 + 18 from Phase
+2B-2: 2 `moe_cache` layer-aligned plan/dedicated-slot tests, 13 `gpu_moe` fast-path tests [12 RTX
+GPU: route kernel vs host semantics, route boundaries/max-geometry/stress, solo fast vs legacy +
+counters, all 9 storage families x f16/int8 KV, multi-block raw mixed, chunked prefill + verify
+rows, hybrid suffix + concurrent two-slot runners, fast-vs-fast bit-exact across shard layouts,
+poison fail-stop, partial-cache stays legacy, ready gate/transition/rewind, full-GPU
+forward_from_hidden + poison; plus 1 CPU `moe_fast_dims_ok` predicate test], 1 engine fast
+Auto/Off/default-planner integration test [extended with Auto prompt-cache/snapshot/speculative],
+1 CLI `--moe-fast-path` test, 1 `MoeFastPath` serde/parse test; see Phase 2B-2 below), and the
+merged `b8ab804` CPU MoE optimizations add 12 runnable CPU MoE tests (+1 ignored manual
+bench-fixture writer). Workspace: **468 unit/integration tests pass + 2 `loki-io` doctests = 470
+passing test cases, 1 ignored helper** (engine 271 passed of 272, CLI 13, GGUF 70, tokenizer 7,
+registry 4, serve 54, loki-io 49); all pass with `cargo test --workspace` and with
+`LOKI_GPU_ADAPTER=__no_such_adapter__` (zero skips on the RTX 4080; under no adapter 80 skip
+lines are emitted and all tests pass; GPU-gated MoE tests: 43 `gpu_moe`/audit + 6 engine
+integration = 49, including all 9 upload-ring and 12 fast-path GPU tests).
 Dense/paged regression checks on the merged release binary: Qwen2.5-0.5B GPU f16 32-token raw
 output byte-identical to the master baseline (` Paris. It is the largest city in Europe and the
 second largest in the world. It is also the capital of the department of Paris. It is located
@@ -1212,6 +1215,20 @@ this section are **synthetic** (`tiny`/`mid` fixtures; not real checkpoints).
   read-only on binding 1 and are unchanged. `MoeRouteParams` is 64 bytes / 16 `u32` words
   (`n_expert, topk, tokens, router_off, cap, experts_off, pair_of_off, weights_off,
   token_ids_off`, padding), offsets asserted in the existing param layout test.
+- Shared-memory reductions use distinct per-stage arrays (`sh_nan`, `sh_inf`, `sh_max` for Pass 1,
+  `sh_sum` for Pass 2, `sh_sel_w`/`sh_sel_i` for selection); the dead scratch array (`sh_f32b`)
+  was removed. A uniform `workgroupBarrier()` immediately after all lanes read the Pass-1
+  reduced statistics separates the stats-read phase from all later workgroup writes; every
+  reduction step ends with a uniform barrier, and the uniform Pass-2 branch/selection loops keep
+  all lanes synchronized. This closes the Pass-1 stats read -> Pass-2 shared-array write race
+  (previously a fast warp could overwrite `sh_f32` with `local_sum` before slower warps read
+  `max_v`, corrupting max/NaN/inf statistics and potentially producing `0xffffffff` expert ids).
+- Defensive bounds/fail-safety: the kernel clamps `n_expert` to `MAX_EXPERT` (512) and effective
+  top-k to `min(p.topk, n, MAX_TOPK=64)`, and guards every route write with `pair < p.cap`
+  (`RouteParams.cap` = per-section pair capacity), so an undersized cap/buffer never writes out of
+  range. Host fast-path eligibility (`moe_fast_dims_ok`) rejects out-of-range models before they
+  can become fast-ready, keeping them on legacy; the kernel clamp is a fail-safe for direct
+  callers.
 
 ### Device expert kernels (all 9 storage families)
 
@@ -1237,10 +1254,14 @@ this section are **synthetic** (`tiny`/`mid` fixtures; not real checkpoints).
   `(1 + 5 * layer + slot) * param_stride`; dev/combine bind groups point at `fast_params` with
   buf size `MOE_PARAM_BYTES` (64). Prebuilt solo/batch/route bind groups for every shard and
   activation buffer are created in `MoeRunnerState::new`.
-- Eligibility: `MoeFastPath::Auto`, `plan.layer_aligned`, `fast_ready`, `1 <= topk <= n_expert <=
-  512`, `topk <= 64`, `gpu_layers >= 1`, and layer block count == GPU layers. `ensure_healthy()`
-  is always called at entry, so a poisoned state fails closed before touching buffers (position
-  is not advanced).
+- Eligibility is the unified predicate `fast_plan_eligible(cfg)`: `MoeFastPath::Auto`,
+  `plan.layer_aligned`, `moe_fast_dims_ok(cfg)` (`1 <= n_expert <= 512`, effective
+  `topk = min(n_expert_used, n_expert)` in `1..=64`; `n_expert_used > n_expert` clamps,
+  `n_expert_used == 0` rejects), `gpu_layers >= 1`, and layer block count == GPU layers.
+  `fast_enabled` adds `fast_ready`; `mark_fast_ready_if_complete` uses the same predicate, so a
+  complete cache with unsupported dimensions never publishes `fast_ready`. `ensure_healthy()` is
+  always called at entry, so a poisoned state fails closed before touching buffers (position is
+  not advanced).
 - **Solo fast decode** (`forward_moe_fast`, full-GPU or hybrid suffix): one command encoder and
   one queue submit for all layers: embed (unless `from_hidden`) + initial norm `pre_steps` (for
   both token and hidden-state inputs; the hidden-state path originally skipped the initial norm
@@ -1294,53 +1315,63 @@ this section are **synthetic** (`tiny`/`mid` fixtures; not real checkpoints).
   `exp`/sum order and expert-kernel reductions; expert selection is equal to host/legacy except
   possible ULP ties (route kernel test compares against host `route_logits` across finite, NaN,
   `+inf`, `-inf`, all-equal, near-tie, large-magnitude and zero cases).
-- Measured on the RTX 4080 (Vulkan, synthetic fixtures):
-  - route kernel vs host: expert ids exact, weights max abs diff **2.9802322e-8** (test bound
-    2e-4); `pair_of` identity and `token_ids` sections exact;
-  - solo fast vs legacy: prefill **2.9802322e-7**, decode max **3.5762787e-7** (test bound 2e-2
-    for final logits; greedy argmax equal);
+- Measured on the RTX 4080 (Vulkan, synthetic fixtures; final audit-fix rerun):
+  - route kernel vs host: expert ids exact, weights max abs diff **2.9802322e-8** on the edge-case
+    test and **5.9604645e-8** across max-geometry/boundary/stress rows (test bound 2e-4);
+    `pair_of` identity and `token_ids` sections exact;
+  - solo fast vs legacy: prefill **2.9802322e-7**, decode max **3.5762787e-7** (solo test bound
+    2e-2 for final logits; greedy argmax equal);
   - fast vs legacy across **all 9 storage families** (raw Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q5_0 at
     their default tiny fixture dims; packed f16/f32/q8_0) x **f16 and int8 KV**: worst logit diff
-    **1.5242398e-4** (test bound 2e-3; greedy argmax equal in every case; fast counters > 0,
-    evictions = 0, complete cache);
-  - raw multi-block mixed Q4_K/Q6_K (e=512/ffe=768), chunked 40-token prefill (32+8 chunks) and
-    verify rows 1..=8 (fresh runner per row count), hybrid suffix + concurrent two-slot runners:
-    logit diffs <= 1e-4 (measured well below 1e-4; argmax equal);
+    **1.5570223e-4** (test bound 2e-3; greedy argmax equal in every case; per-chunk fast prefill
+    and per-token decode counters exact; evictions = 0, complete cache);
+  - raw multi-block mixed Q4_K/Q6_K (e=512/ffe=768): warmed complete cache then measured fresh
+    runner 40-token prefill (32+8 chunks -> exactly +2 fast_calls / +2*layers / +2 submits) and
+    per-token decode (+1 / +n_layer / +1); chunked prefill/verify test asserts exact counters per
+    decode token, per fresh-runner prefix prefill (+1 each), and per `verify_tokens` call (+1
+    fast_call / +n_layer fast_layers / +1 fast_submit; 8 prefix + 8 verify = +16 total);
+    all logit diffs <= 1e-4 (measured well below; argmax equal); hybrid suffix + concurrent
+    two-slot runners <= 1e-4;
   - partial-cache Auto: stays legacy (`fast_layers/fast_calls/fast_submits == 0`), evictions > 0;
     poison fail-stop at entry for complete and partial contexts (no position advance, no fast
-    counters);
+    counters); full-GPU `forward_from_hidden` fast vs legacy (<=1e-4, argmax equal) and poison
+    fail-stop at entry;
   - engine integration: `Auto` vs `Off` greedy tokens equal, Auto fast counters > 0, Off zero,
     complete cache (slots = layers * experts) with zero evictions, default planner (no explicit
     cache MiB) also fits the complete key space and reaches the fast path; `Off` stays zero even
-    on a complete cache.
+    on a complete cache; Auto prompt-cache repeat, slot snapshot save/erase/restore and
+    prompt-lookup speculative verify all keep identical greedy tokens with fast counters
+    advancing.
 
 ### Synthetic measurements (RTX 4080 Vulkan, release, `LOKI_MOE_PROFILE=1`)
 
-Caveat: `tiny` = 4 layers x 16 experts top-2, `mid` = 8 layers x 32 experts top-4, both raw
-Q4_K/Q6_K unless noted; no real MoE checkpoint exists on disk. `auto` engages the fast path only
-once `is_complete()` (all keys resident); short deterministic runs that never touch every key stay
-on legacy even at 100% cache fraction (shown below), so auto-vs-off differences there are run-order
-clock noise, not fast-path gains.
+Final rerun after the H1 route-barrier/shared-array fix (barrier-only change; numbers within
+normal synthetic run-to-run noise of the pre-fix run). Caveat: `tiny` = 4 layers x 16 experts
+top-2, `mid` = 8 layers x 32 experts top-4, both raw Q4_K/Q6_K unless noted; no real MoE
+checkpoint exists on disk. `auto` engages the fast path only once `is_complete()` (all keys
+resident); short deterministic runs that never touch every key stay on legacy even at 100% cache
+fraction (shown below), so auto-vs-off differences there are run-order clock noise, not fast-path
+gains.
 
 **Initial 100%-cache matrix (short runs: 16-token prompt + 32 decode; prefill 64; multi-slot 16+16).**
 `eff` = pool slots / keys. All runs `--cache-frac 100`, tokens identical between auto/off.
 
 | case | slots | eff | fast calls (auto) | off decode tok/s | auto decode tok/s | off prompt ms | auto prompt ms |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| tiny raw decode | 1 | 64/64 | 0 (56 resident) | 1149.9 | 1274.4* | 2.583 | 2.357 |
-| tiny f16 decode | 1 | 64/64 | 0 (56 resident) | 1162.6 | 1201.9* | 2.600 | 2.466 |
-| tiny raw prefill 64 | 1 | 64/64 | 0 (60 resident) | - | - | 6.875 (9309 tok/s) | 7.872 (8130 tok/s) |
-| mid raw decode | 1 | 256/256 | 0 (233 resident) | 482.9 | 474.5* | 8.949 | 9.383 |
-| mid f16 decode | 1 | 256/256 | 0 (233 resident) | 482.5 | 486.1* | 9.782 | 9.938 |
-| mid raw prefill 64 | 1 | 256/256 | 0 (239 resident) | - | - | 23.217 (2757 tok/s) | 22.956 (2788 tok/s) |
+| tiny raw decode | 1 | 64/64 | 0 (56 resident) | 1204.8 | 1225.5* | 2.463 | 2.393 |
+| tiny f16 decode | 1 | 64/64 | 0 (56 resident) | 1187.3 | 1237.4* | 2.663 | 2.466 |
+| tiny raw prefill 64 | 1 | 64/64 | 0 (60 resident) | - | - | 6.417 (9974 tok/s) | 6.902 (9273 tok/s) |
+| mid raw decode | 1 | 256/256 | 0 (233 resident) | 476.5 | 479.7* | 8.212 | 8.445 |
+| mid f16 decode | 1 | 256/256 | 0 (233 resident) | 459.8 | 467.9* | 9.451 | 9.694 |
+| mid raw prefill 64 | 1 | 256/256 | 0 (239 resident) | - | - | 23.804 (2689 tok/s) | 23.056 (2776 tok/s) |
 
 `*` no fast calls: differences are within run-to-run/clock noise. `fast_calls/fast_layers/
 fast_submits` are 0 on both sides; `Off` and `Auto` follow the identical legacy path.
 
 **Partial cache (mid raw, 16-token prompt + 16 decode, 5 runs):** auto stays legacy on 50% and
-25% pools (`fast_* = 0`), evictions occur. 50% (128/256 slots): off decode 336.6 tok/s, prompt
-25.986 ms; auto 340.2 tok/s, prompt 25.881 ms; hits 2076 / misses 1872 / evictions 1744. 25%
-(64/256): off 270.7 tok/s, prompt 31.753 ms; auto 259.9 tok/s, prompt 30.575 ms; hits 1013 /
+25% pools (`fast_* = 0`), evictions occur. 50% (128/256 slots): off decode 339.9 tok/s, prompt
+25.811 ms; auto 338.0 tok/s, prompt 25.287 ms; hits 2076 / misses 1872 / evictions 1744. 25%
+(64/256): off 264.5 tok/s, prompt 31.461 ms; auto 270.0 tok/s, prompt 30.988 ms; hits 1013 /
 misses 2935 / evictions 2871. Tokens equal.
 
 **Complete-cache fast-path runs (long enough for every key to be touched and `fast_ready` set).**
@@ -1348,51 +1379,63 @@ Raw Q4_K/Q6_K, single slot, 100% cache, `--fast-path off|auto`.
 
 | case | runs | off | auto | speedup | fast counters (auto) |
 |---|---:|---|---|---|---|
-| tiny decode: p16 + d160 | 7 | **1180.4 tok/s** (0.8471 ms/tok), prompt 6648.7 tok/s, e2e 1159.8 | **1571.5 tok/s** (0.6363 ms/tok), prompt 8899.8 tok/s, e2e 1528.9 | **1.33x** decode, 1.34x prompt | 1209 calls / 4836 layers / 1209 submits; router_syncs 5120 -> 284, ffn_submits 5120 -> 284 |
-| mid decode: p12 + d200 | 5 | **465.1 tok/s** (2.1502 ms/tok), prompt 1650.6 tok/s, e2e 457.8 | **679.6 tok/s** (1.4715 ms/tok), prompt 2041.0 tok/s, e2e 665.6 | **1.46x** decode | 1063 / 8504 / 1063; router_syncs 9600 -> 1096, ffn_submits 9600 -> 1096; last measured run: 200 calls / 1600 layers / 200 submits with router_syncs = ffn_submits = wave_submits = 0 |
-| tiny prefill p128 | 7 | prompt **14.142 ms** (9051.1 tok/s) | prompt **9.262 ms** (13820.2 tok/s) | **1.53x** prefill | 28 calls / 112 layers / 28 submits (7 runs x 4 chunks of 32 x 4 layers); router_syncs 128 -> 16 |
+| tiny decode: p16 + d160 | 7 | **1166.3 tok/s** (0.8574 ms/tok), prompt 6715.6 tok/s, e2e 1146.4 | **1559.4 tok/s** (0.6413 ms/tok), prompt 8891.9 tok/s, e2e 1532.4 | **1.34x** decode, 1.32x prompt | 1209 calls / 4836 layers / 1209 submits; router_syncs 5120 -> 284, ffn_submits 5120 -> 284 |
+| mid decode: p12 + d200 | 5 | **470.4 tok/s** (2.1257 ms/tok), prompt 1523.2 tok/s, e2e 461.9 | **686.0 tok/s** (1.4576 ms/tok), prompt 2042.2 tok/s, e2e 672.0 | **1.46x** decode | 1063 / 8504 / 1063; router_syncs 9600 -> 1096, ffn_submits 9600 -> 1096; last measured run: 200 calls / 1600 layers / 200 submits with router_syncs = ffn_submits = wave_submits = 0 |
+| tiny prefill p128 | 7 | prompt **14.369 ms** (8908.1 tok/s) | prompt **9.111 ms** (14049.4 tok/s) | **1.58x** prefill | 28 calls / 112 layers / 28 submits (7 runs x 4 chunks of 32 x 4 layers); router_syncs 128 -> 16 |
 
 Tokens are identical between auto and off in every row. Cache state in all complete cases:
 resident = keys (64/64 or 256/256), misses = keys (warm-up only), evictions = 0. Auto `cache.hits`
 exceeds off (e.g. mid 40030 vs 38900, tiny decode 11050 vs 10448) because fast routed-pair hits
 are folded into `hits`.
 
-**Tiny multi-slot raw, 100% cache (1, 2, 4, 6 slots; 16 prompt + 16 decode per slot, 5 runs):** slots 1 and 2 stayed legacy (50/64 and 63/64 resident, `fast_* = 0`); with 4
-and 6 concurrent slots the union of prompts routes every key (64/64 resident) and the fast path
-engages (tokens equal):
+**Tiny multi-slot raw, 100% cache (1, 2, 4, 6 slots; 16 prompt + 16 decode per slot, 5 runs):**
+slots 1 and 2 stayed legacy (50/64 and 63/64 resident, `fast_* = 0`); with 4 and 6 concurrent slots
+the union of prompts routes every key (64/64 resident) and the fast path engages (tokens equal):
 
 | slots | off pure decode tok/s | auto pure decode tok/s | off e2e tok/s | auto e2e tok/s | off prompt ms | auto prompt ms | fast calls/layers/submits | router_syncs off -> auto |
 |---:|---:|---:|---:|---:|---:|---:|---|---|
-| 4 | 399.5 | **695.5** | 1306.6 | **2127.5** | 29.244 | 22.608 | 378 / 1512 / 378 | 1536 -> 24 |
-| 6 | 282.0 | **489.4** | 1385.4 | **2325.6** | 61.166 | 41.831 | 570 / 2280 / 570 | 2304 -> 24 |
+| 4 | 395.7 | **667.2** | 1338.7 | **2122.5** | 27.751 | 21.393 | 380 / 1520 / 380 | 1536 -> 16 |
+| 6 | 278.6 | **488.9** | 1394.8 | **2280.2** | 60.249 | 43.510 | 569 / 2276 / 569 | 2304 -> 28 |
+
+Fast counters for the multi-slot rows vary slightly run-to-run because the completion/transition
+point during warm-up depends on thread scheduling; the counter invariant `fast_layers ==
+n_gpu_layers * fast_calls` and `fast_submits == fast_calls` holds.
 
 **Active expert bytes/token (raw):** tiny = 4 layers x top-2 x 254,976 B = **2,039,808 B (~2.04
 MB/token)**; mid = 8 layers x top-4 x 1,019,904 B = **32,636,928 B (~32.64 MB/token)**; both far
-below 3.4 GB. Synthetic complete-cache decode is above 150 tok/s on both presets (tiny 1571.5, mid
-679.6); these are synthetic smoke indicators, not claims for real checkpoints (e.g. 35B-class
+below 3.4 GB. Synthetic complete-cache decode is above 150 tok/s on both presets (tiny 1559.4, mid
+686.0); these are synthetic smoke indicators, not claims for real checkpoints (e.g. 35B-class
 MoE models with host/disk cache misses are not covered by the resident fast path).
 
-### Phase 2B-2 tests (13 new)
+### Phase 2B-2 tests (18 new)
 
 - 2 `moe_cache::tests`: layer-aligned complete plan (whole layers per shard, even distribution,
   dedicated slot == key) and fallback equal-split non-aligned plan when layer-aligned constraints
-  do not hold.
-- 2 `gpu_moe::tests::*` additions/updates: `MoeRouteParams`/`MoeDevParams` 64 B field offsets and
-  `MoePerfStats` fast counter accumulation/JSON fields (existing param/perf tests extended).
-- 9 RTX 4080 fast-path GPU tests (`gpu::moe_gpu::tests_ring::tests_fast`, skip cleanly when no
-  adapter):
+  do not hold. The fallback assertion is concrete: `assert_ne!(plan.shard_slots,
+  fallback.shard_slots)`, exactly 17 of 20 keys have a different `(shard, local)` mapping, and
+  keys 8/19 are checked against explicit aligned vs fallback `MoeSlot` values.
+- 1 `config` test: `MoeFastPath` has `#[serde(rename_all = "lowercase")]`; `"auto"`/`"off"`
+  round-trip through serde and match `as_str`/`Display`/FromStr/CLI, while serde rejects
+  `"Auto"`/`"Off"`.
+- 13 fast-path tests in `gpu::moe_gpu::tests_ring::tests_fast` (12 RTX 4080 GPU tests skip
+  cleanly when no adapter; 1 CPU-only predicate test):
   1. `moe_fast_route_kernel_matches_host_semantics` - 10 routing edge rows (finite, NaN mix,
      `+inf`/`-inf`, all `-inf`, all equal, all NaN, more `+inf` than top-k, large magnitudes,
      near-ties, zeros/negatives) vs host `route_logits`, verified 4-section layout.
   2. `moe_gpu_fast_solo_matches_legacy_and_counts` - 40-token prompt (chunked 32+8 legacy, fills
      cache) + decode: fast counters/cache hits, logits diff bounds, argmax equal.
   3. `moe_gpu_fast_all_storage_families_and_kv_types_match_legacy` - all 9 storage families x
-     f16/int8 KV: fast counters, no poison/evictions, hits, logits bound 2e-3 and argmax equal.
+     f16/int8 KV: warmed complete cache; measured fresh-runner 40-token fast prefill has exact
+     +2 fast_calls/+2*n_layer fast_layers/+2 fast_submits (32+8 chunks), each decode token has
+     exact +1/+n_layer/+1 counters; no poison/evictions, hits, logits bound 2e-3 and argmax equal.
   4. `moe_gpu_fast_raw_multiblock_mixed_matches_legacy` - Q4_K/Q4_K gate/up + Q6_K down at
-     e=512/ffe=768 (multi-block rows).
+     e=512/ffe=768 (multi-block rows), warmed complete cache with exact 2-chunk prefill and
+     per-token decode counters.
   5. `moe_gpu_fast_batch_chunked_prefill_and_verify_rows_match_legacy` - prewarmed complete cache,
-     chunked 40-token prefill fast batch calls/submits, decode, verify rows 1..=8 (fresh runners),
-     f16/int8 KV.
+     chunked 40-token prefill exact +2/+2*n_layer/+2 counters, decode per-token exact counters,
+     verify rows 1..=8 (fresh runners) with exact per-iteration assertions: prefix prefill +1
+     call/+n_layer layers/+1 submit, each `verify_tokens` call +1/+n_layer/+1 (total +16 each
+     over 8 iterations), f16/int8 KV.
   6. `moe_gpu_fast_hybrid_suffix_and_multislot_concurrent` - hybrid 1-of-2 GPU-layer suffix fast
      solo vs legacy; two concurrent slots on one complete-cache context (no poison/evictions).
   7. `moe_gpu_fast_vs_fast_bit_exact_across_shard_layouts` - forced 1-shard vs 2-shard
@@ -1401,12 +1444,34 @@ MoE models with host/disk cache misses are not covered by the resident fast path
      clear error at entry for forward/prefill/verify, position unchanged, no fast counters.
   9. `moe_gpu_fast_ineligible_partial_cache_stays_legacy` - 1-slot partial cache: not
      layer-aligned, `fast_ready` false, legacy counters nonzero, fast counters zero, evictions > 0.
-- 1 engine integration test `generate::moe_audit_tests::
-  moe_gpu_fast_path_auto_vs_off_engine_and_default_planner`: Auto vs Off token equality, fast/legacy
-  counters, complete cache slots/no evictions, Off stays zero, default planner (no explicit cache
-  MiB) fits complete cache and reaches fast path.
-- 1 CLI test `moe_fast_path_flag_parses_defaults_and_rejects_invalid`: `auto`/`off` on `run`/`serve`,
-  default, invalid rejection, help text.
+  10. `moe_fast_route_kernel_boundaries_and_stress` - `n_expert=1/topk=1` with nonzero
+      `router_off`; `p.topk > n_expert` clamps to effective top-k (including a tie row);
+      `n_expert=512/topk=64` with a finite row and an all-NaN uniform row; `pair < p.cap` guard
+      (cap=2 with 4 tokens only writes the first two pairs); 24 stress iterations x 64 tokens x
+      32 experts/top-4 across finite, all-equal and NaN rows vs host semantics.
+  11. `moe_fast_dims_predicate_boundaries` (CPU) - `moe_fast_dims_ok` boundary matrix: (1,1),
+      (1,2 clamp), (8,99 clamp), (64,64), (128,64), (512,64) true; (512,65), (513,1), (8,0),
+      (1,0), (0,0) false; constants match 512/64 kernel limits.
+  12. `moe_fast_ready_gate_and_ready_transition` - complete layer-aligned cache marked with
+      unsupported configs (n_expert=513, effective top-k 65, top-k 0) never publishes
+      `fast_ready`/`fast_enabled`, valid config does; sequential transition with two runners:
+      runner B's partial forward before completion is legacy (fast_calls 0, router/ffn counters
+      > 0), runner A's 40-token prefill completes the cache and publishes `fast_ready`, then
+      runner B (created before readiness, rewound) takes exact fast prefill/decode deltas vs
+      legacy; rewind + replay of the same 8-token prefix is bit-exact.
+  13. `moe_gpu_fast_forward_from_hidden_and_poison` - full-GPU (`first_layer == 0`)
+      `forward_from_hidden` fast vs legacy over 8 CPU embedding rows with exact per-position
+      fast counters and logits <=1e-4/argmax equal; poison on the fast-ready context fails
+      closed at entry (position 0, counters unchanged, poisoned status reported).
+- 1 engine integration test (extended assertions):
+  `moe_gpu_fast_path_auto_vs_off_engine_and_default_planner` - Auto vs Off token equality,
+  fast/legacy counters, complete cache slots/no evictions, Off stays zero, default planner (no
+  explicit cache MiB) fits complete cache and reaches fast path; Auto prompt-cache repeat reuse,
+  slot snapshot save/erase/restore reuse (cached prefix > 0, fast counters advance), and
+  prompt-lookup speculative verify on a warmed Engine (speculative_rounds >= 1, tokens equal to
+  plain, fast counters advance).
+- 1 CLI test `moe_fast_path_flag_parses_defaults_and_rejects_invalid`: `auto`/`off` on
+  `run`/`serve`, default, invalid rejection, help text.
 - Server `/props` tests extended to assert `"moe_fast_path": "auto"` (no new test count).
 
 ### Limitations / deferred to Phase 2C
@@ -1422,9 +1487,11 @@ MoE models with host/disk cache misses are not covered by the resident fast path
 - No LFU/prefetch/prediction, disk tier (`--moe-expert-dir`), raw kernels for other GGML types,
   or real-architecture adapters (shared experts, sigmoid/group routing, MLA, dense lead layers,
   per-layer widths). No real MoE checkpoint benchmark is available.
-- Host/legacy vs fast logits are not bit-exact (measured worst 1.53e-4 across all 9 families x
-  f16/int8 KV, bounds above); fast-vs-fast is bit-exact. GPU/CPU parity remains on the shared
-  host routing semantics and existing tests.
+- Host/legacy vs fast logits are not bit-exact (measured worst 1.557e-4 across all 9 families x
+  f16/int8 KV; bounds above); fast-vs-fast is bit-exact. GPU/CPU parity remains on the shared
+  host routing semantics and existing tests. Models outside `moe_fast_dims_ok` (`n_expert > 512`,
+  effective `topk > 64`, `topk == 0`) stay legacy; the route kernel clamps/guards are fail-safe
+  only.
 
 ### Dense / paged regressions (final release `loki.exe`, RTX 4080)
 
@@ -1434,7 +1501,7 @@ Qwen2.5-0.5B-Instruct Q4_K_M, GPU f16, ctx 512, greedy, prompt `The capital of F
 capital of the department of Paris. It is located in`, 296-byte UTF-16LE stdout, SHA-256
 `0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30`). Paged smoke (16 tokens,
 `--kv-page-dir <tmp> --kv-pool-mib 16`) is byte-identical to dense (158 bytes). Dense 64-token GPU
-bench ctx 512 (5 runs, two trials) medians **234.86 / 238.92 tok/s** vs same-session saved-baseline
-**235.09 / 235.88 tok/s** (Phase 2B-1 historical 238.72 / 233.70; cold first run excluded, warm
-ranges 234.86-240.97 vs baseline 233.05-238.93 tok/s) ? within run-to-run noise; dense and paged
+bench ctx 512 (5 runs, two trials) medians **232.05 / 233.25 tok/s** vs same-session saved-baseline
+**231.73 / 229.69 tok/s** (Phase 2B-1 historical 238.72 / 233.70; cold first run excluded, warm
+ranges 231.10-235.94 vs baseline 224.57-236.90 tok/s) - within run-to-run noise; dense and paged
 paths are untouched by 2B-2.
