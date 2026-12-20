@@ -21,11 +21,11 @@ pub(crate) const MAX_MOE_SHARDS: u32 = 16;
 /// Maximum number of persistent slots in the mapped MoE upload ring.
 pub(crate) const MOE_UPLOAD_RING_MAX_SLOTS: u32 = 8;
 
-/// Size in bytes of the read-only IQ2/IQ1 grid/sign lookup-table buffer bound
-/// at binding 6 for raw MoE shaders (7,712 little-endian u32 words). Allocated
-/// once per shared `GpuMoe` context and accounted once in MoE planner aux
-/// sizing (`planner::build_input`).
-pub(crate) const MOE_RAW_TABLES_BYTES: u64 = 30_848;
+/// Size in bytes of the read-only IQ2/IQ1/IQ3 grid/sign lookup-table buffer
+/// bound at binding 6 for raw MoE shaders (8,480 little-endian u32 words).
+/// Allocated once per shared `GpuMoe` context and accounted once in MoE
+/// planner aux sizing (`planner::build_input`).
+pub(crate) const MOE_RAW_TABLES_BYTES: u64 = 33_920;
 
 /// Upload-ring slot count for an expert cache with `pool_slots` resident pool
 /// slots: `min(pool_slots, 8)` (0 when the pool has no slots).
@@ -52,10 +52,19 @@ pub enum RawQuantType {
     IQ4_XS,
     IQ1_S,
     IQ1_M,
+    Q4_1,
+    Q5_1,
+    Q8_1,
+    Q8_K,
+    Q2_0,
+    Q1_0,
+    IQ4_NL,
+    IQ3_XXS,
+    IQ3_S,
 }
 
 impl RawQuantType {
-    pub const ALL: [RawQuantType; 15] = [
+    pub const ALL: [RawQuantType; 24] = [
         RawQuantType::Q4_K,
         RawQuantType::Q5_K,
         RawQuantType::Q6_K,
@@ -71,6 +80,15 @@ impl RawQuantType {
         RawQuantType::IQ4_XS,
         RawQuantType::IQ1_S,
         RawQuantType::IQ1_M,
+        RawQuantType::Q4_1,
+        RawQuantType::Q5_1,
+        RawQuantType::Q8_1,
+        RawQuantType::Q8_K,
+        RawQuantType::Q2_0,
+        RawQuantType::Q1_0,
+        RawQuantType::IQ4_NL,
+        RawQuantType::IQ3_XXS,
+        RawQuantType::IQ3_S,
     ];
 
     pub fn from_ggml(ty: GgmlType) -> Option<Self> {
@@ -90,6 +108,15 @@ impl RawQuantType {
             GgmlType::IQ4_XS => RawQuantType::IQ4_XS,
             GgmlType::IQ1_S => RawQuantType::IQ1_S,
             GgmlType::IQ1_M => RawQuantType::IQ1_M,
+            GgmlType::Q4_1 => RawQuantType::Q4_1,
+            GgmlType::Q5_1 => RawQuantType::Q5_1,
+            GgmlType::Q8_1 => RawQuantType::Q8_1,
+            GgmlType::Q8_K => RawQuantType::Q8_K,
+            GgmlType::Q2_0 => RawQuantType::Q2_0,
+            GgmlType::Q1_0 => RawQuantType::Q1_0,
+            GgmlType::IQ4_NL => RawQuantType::IQ4_NL,
+            GgmlType::IQ3_XXS => RawQuantType::IQ3_XXS,
+            GgmlType::IQ3_S => RawQuantType::IQ3_S,
             _ => return None,
         })
     }
@@ -111,6 +138,15 @@ impl RawQuantType {
             RawQuantType::IQ4_XS => GgmlType::IQ4_XS,
             RawQuantType::IQ1_S => GgmlType::IQ1_S,
             RawQuantType::IQ1_M => GgmlType::IQ1_M,
+            RawQuantType::Q4_1 => GgmlType::Q4_1,
+            RawQuantType::Q5_1 => GgmlType::Q5_1,
+            RawQuantType::Q8_1 => GgmlType::Q8_1,
+            RawQuantType::Q8_K => GgmlType::Q8_K,
+            RawQuantType::Q2_0 => GgmlType::Q2_0,
+            RawQuantType::Q1_0 => GgmlType::Q1_0,
+            RawQuantType::IQ4_NL => GgmlType::IQ4_NL,
+            RawQuantType::IQ3_XXS => GgmlType::IQ3_XXS,
+            RawQuantType::IQ3_S => GgmlType::IQ3_S,
         }
     }
 
@@ -131,6 +167,15 @@ impl RawQuantType {
             RawQuantType::IQ4_XS => "IQ4_XS",
             RawQuantType::IQ1_S => "IQ1_S",
             RawQuantType::IQ1_M => "IQ1_M",
+            RawQuantType::Q4_1 => "Q4_1",
+            RawQuantType::Q5_1 => "Q5_1",
+            RawQuantType::Q8_1 => "Q8_1",
+            RawQuantType::Q8_K => "Q8_K",
+            RawQuantType::Q2_0 => "Q2_0",
+            RawQuantType::Q1_0 => "Q1_0",
+            RawQuantType::IQ4_NL => "IQ4_NL",
+            RawQuantType::IQ3_XXS => "IQ3_XXS",
+            RawQuantType::IQ3_S => "IQ3_S",
         }
     }
 
@@ -2495,9 +2540,18 @@ mod tests {
                 RawQuantType::IQ4_XS => ("IQ4_XS", GgmlType::IQ4_XS),
                 RawQuantType::IQ1_S => ("IQ1_S", GgmlType::IQ1_S),
                 RawQuantType::IQ1_M => ("IQ1_M", GgmlType::IQ1_M),
+                RawQuantType::Q4_1 => ("Q4_1", GgmlType::Q4_1),
+                RawQuantType::Q5_1 => ("Q5_1", GgmlType::Q5_1),
+                RawQuantType::Q8_1 => ("Q8_1", GgmlType::Q8_1),
+                RawQuantType::Q8_K => ("Q8_K", GgmlType::Q8_K),
+                RawQuantType::Q2_0 => ("Q2_0", GgmlType::Q2_0),
+                RawQuantType::Q1_0 => ("Q1_0", GgmlType::Q1_0),
+                RawQuantType::IQ4_NL => ("IQ4_NL", GgmlType::IQ4_NL),
+                RawQuantType::IQ3_XXS => ("IQ3_XXS", GgmlType::IQ3_XXS),
+                RawQuantType::IQ3_S => ("IQ3_S", GgmlType::IQ3_S),
             }
         }
-        assert_eq!(RawQuantType::ALL.len(), 15);
+        assert_eq!(RawQuantType::ALL.len(), 24);
         for ty in RawQuantType::ALL {
             let (name, ggml) = expected(ty);
             assert_eq!(ty.name(), name, "{ty:?}");
@@ -2524,6 +2578,15 @@ mod tests {
             RawQuantType::IQ4_XS,
             RawQuantType::IQ1_S,
             RawQuantType::IQ1_M,
+            RawQuantType::Q4_1,
+            RawQuantType::Q5_1,
+            RawQuantType::Q8_1,
+            RawQuantType::Q8_K,
+            RawQuantType::Q2_0,
+            RawQuantType::Q1_0,
+            RawQuantType::IQ4_NL,
+            RawQuantType::IQ3_XXS,
+            RawQuantType::IQ3_S,
         ] {
             assert!(
                 listed.contains(&ty),
@@ -2536,7 +2599,7 @@ mod tests {
     fn raw_slot_layout_types_row_padding_and_sizes() {
         // All supported raw types are enumerated, map to supported GGML
         // layouts, and match their declared block/value metadata.
-        assert_eq!(RawQuantType::ALL.len(), 15);
+        assert_eq!(RawQuantType::ALL.len(), 24);
         for ty in RawQuantType::ALL {
             assert_eq!(RawQuantType::from_ggml(ty.ggml()), Some(ty));
             assert_eq!(ty.block_size(), ty.ggml().block_size());
@@ -2567,6 +2630,21 @@ mod tests {
             (RawQuantType::IQ1_S, RawQuantType::IQ1_S, 256, 256, 2),
             (RawQuantType::IQ1_M, RawQuantType::IQ1_M, 256, 256, 2),
             (RawQuantType::IQ1_S, RawQuantType::IQ1_M, 256, 256, 2),
+            (RawQuantType::Q4_1, RawQuantType::Q4_1, 96, 96, 2),
+            (RawQuantType::Q5_1, RawQuantType::Q5_1, 96, 96, 2),
+            (RawQuantType::Q8_1, RawQuantType::Q8_1, 96, 96, 2),
+            (RawQuantType::IQ4_NL, RawQuantType::IQ4_NL, 96, 96, 2),
+            (RawQuantType::Q4_1, RawQuantType::Q5_1, 96, 96, 2),
+            (RawQuantType::Q8_K, RawQuantType::Q8_K, 256, 256, 2),
+            (RawQuantType::Q2_0, RawQuantType::Q2_0, 256, 256, 2),
+            (RawQuantType::Q1_0, RawQuantType::Q1_0, 256, 256, 2),
+            (RawQuantType::IQ3_XXS, RawQuantType::IQ3_XXS, 256, 256, 2),
+            (RawQuantType::IQ3_S, RawQuantType::IQ3_S, 256, 256, 2),
+            (RawQuantType::Q8_K, RawQuantType::IQ4_NL, 256, 256, 2),
+            (RawQuantType::Q2_0, RawQuantType::Q1_0, 256, 256, 2),
+            (RawQuantType::IQ3_XXS, RawQuantType::IQ3_S, 256, 256, 2),
+            (RawQuantType::Q8_K, RawQuantType::Q6_K, 256, 256, 2),
+            (RawQuantType::Q4_K, RawQuantType::IQ3_S, 256, 256, 2),
         ];
         for (g, d, e, ffe, ne) in cases {
             let cfg = test_moe_cfg(e, ffe, ne);
@@ -2660,6 +2738,33 @@ mod tests {
             (RawQuantType::IQ2_S, RawQuantType::IQ2_S, 21, 64_512),
             (RawQuantType::IQ1_S, RawQuantType::IQ1_S, 13, 39_936),
             (RawQuantType::IQ1_M, RawQuantType::IQ1_M, 14, 43_008),
+            // Batch-2 additions at e=ffe=256 (f16 slot 393,216 B):
+            // Q4_1 8x20=160 B=40 words; Q5_1 8x24=192 B=48 words;
+            // Q8_1 8x36=288 B=72 words; Q8_K 292 B=73 words (exact);
+            // Q2_0 4x18=72 B=18 words; Q1_0 2x18=36 B=9 words;
+            // IQ4_NL 8x18=144 B=36 words; IQ3_XXS 98 B -> 25 words;
+            // IQ3_S 110 B -> 28 words.
+            (RawQuantType::Q4_1, RawQuantType::Q4_1, 40, 122_880),
+            (RawQuantType::Q5_1, RawQuantType::Q5_1, 48, 147_456),
+            (RawQuantType::Q8_1, RawQuantType::Q8_1, 72, 221_184),
+            (RawQuantType::Q8_K, RawQuantType::Q8_K, 73, 224_256),
+            (RawQuantType::Q2_0, RawQuantType::Q2_0, 18, 55_296),
+            (RawQuantType::Q1_0, RawQuantType::Q1_0, 9, 27_648),
+            (RawQuantType::IQ4_NL, RawQuantType::IQ4_NL, 36, 110_592),
+            (RawQuantType::IQ3_XXS, RawQuantType::IQ3_XXS, 25, 76_800),
+            (RawQuantType::IQ3_S, RawQuantType::IQ3_S, 28, 86_016),
+            (
+                RawQuantType::Q8_K,
+                RawQuantType::IQ4_NL,
+                73,
+                2 * 256 * 73 * 4 + 256 * 36 * 4,
+            ),
+            (
+                RawQuantType::IQ3_XXS,
+                RawQuantType::IQ3_S,
+                25,
+                2 * 256 * 25 * 4 + 256 * 28 * 4,
+            ),
         ] {
             let l = ExpertSlotLayout::from_storage(
                 &cfg,
@@ -2689,6 +2794,64 @@ mod tests {
         assert_eq!(mxfp4.row_words_ff, 17);
         assert_eq!(mxfp4.slot_bytes, 19_840);
         assert_eq!(ExpertSlotLayout::new(&cfg, F16).unwrap().slot_bytes, 73_728);
+
+        // Batch-2 types: 1/2/3-block rows exercise word padding for every
+        // block width: 18 B blocks (IQ4_NL/Q2_0/Q1_0) pad 1 block to 5 words
+        // (20 B) and 3 blocks to 14 words (56 B); 20 B (Q4_1), 24 B (Q5_1),
+        // 36 B (Q8_1) and 292 B (Q8_K) are exact word multiples; IQ3_XXS 98 B
+        // pads 98->25 words (100 B) / 294->74 words (296 B); IQ3_S 110 B pads
+        // 110->28 words (112 B) / 330->83 words (332 B).
+        for (ty, blocks) in [
+            (RawQuantType::Q4_1, [(32usize, 5u32), (64, 10), (96, 15)]),
+            (RawQuantType::Q5_1, [(32, 6), (64, 12), (96, 18)]),
+            (RawQuantType::Q8_1, [(32, 9), (64, 18), (96, 27)]),
+            (RawQuantType::IQ4_NL, [(32, 5), (64, 9), (96, 14)]),
+            (RawQuantType::Q2_0, [(64, 5), (128, 9), (192, 14)]),
+            (RawQuantType::Q1_0, [(128, 5), (256, 9), (384, 14)]),
+            (RawQuantType::Q8_K, [(256, 73), (512, 146), (768, 219)]),
+            (RawQuantType::IQ3_XXS, [(256, 25), (512, 49), (768, 74)]),
+            (RawQuantType::IQ3_S, [(256, 28), (512, 55), (768, 83)]),
+        ] {
+            for (cols, row_words) in blocks {
+                let cfg = test_moe_cfg(cols, cols, 2);
+                let l = ExpertSlotLayout::from_storage(
+                    &cfg,
+                    ExpertStorageMode::Raw(RawExpertKind {
+                        gate_ty: ty,
+                        down_ty: ty,
+                    }),
+                )
+                .unwrap();
+                assert_eq!(l.row_words_embd, row_words, "{ty:?} cols={cols}");
+                assert_eq!(l.row_words_ff, row_words, "{ty:?} cols={cols}");
+                assert_eq!(
+                    l.gate_words as usize,
+                    cols * row_words as usize,
+                    "{ty:?} cols={cols}"
+                );
+                assert_eq!(
+                    l.slot_words as usize,
+                    3 * cols * row_words as usize,
+                    "{ty:?} cols={cols}"
+                );
+                assert_eq!(
+                    l.slot_bytes,
+                    3 * cols as u64 * row_words as u64 * 4,
+                    "{ty:?} cols={cols}"
+                );
+                // Raw row bytes padded up to the word width: check exact
+                // block-byte math against the type's layout constants.
+                let nblocks = cols / ty.block_size();
+                let row_bytes = nblocks * ty.block_bytes();
+                assert_eq!(
+                    row_words as usize,
+                    row_bytes.div_ceil(4),
+                    "{ty:?} cols={cols} row_bytes={row_bytes}"
+                );
+                let f16 = ExpertSlotLayout::new(&cfg, F16).unwrap();
+                assert!(l.slot_bytes < f16.slot_bytes, "{ty:?} cols={cols}");
+            }
+        }
     }
 
     #[test]
@@ -2733,6 +2896,9 @@ mod tests {
             RawQuantType::IQ4_XS,
             RawQuantType::IQ1_S,
             RawQuantType::IQ1_M,
+            RawQuantType::Q8_K,
+            RawQuantType::IQ3_XXS,
+            RawQuantType::IQ3_S,
         ] {
             let err = ExpertSlotLayout::from_storage(
                 &test_moe_cfg(128, 256, 2),
@@ -2744,6 +2910,52 @@ mod tests {
             .unwrap_err();
             assert!(err.contains(ty.name()), "{ty:?}: {err}");
             assert!(err.contains("block size 256"), "{ty:?}: {err}");
+        }
+        // Batch-2 block widths: Q1_0 128, Q2_0 64, 32-value Q4_1/Q5_1/Q8_1/
+        // IQ4_NL. Each rejects an unaligned gate width and an unaligned down
+        // width, and accepts a width divisible by its block size.
+        for (ty, bad_e, good_e, block_size) in [
+            (RawQuantType::Q1_0, 64usize, 128usize, 128usize),
+            (RawQuantType::Q2_0, 32, 64, 64),
+            (RawQuantType::Q4_1, 48, 64, 32),
+            (RawQuantType::Q5_1, 48, 64, 32),
+            (RawQuantType::Q8_1, 48, 64, 32),
+            (RawQuantType::IQ4_NL, 48, 64, 32),
+        ] {
+            let err = ExpertSlotLayout::from_storage(
+                &test_moe_cfg(bad_e, 256, 2),
+                ExpertStorageMode::Raw(RawExpertKind {
+                    gate_ty: ty,
+                    down_ty: ty,
+                }),
+            )
+            .unwrap_err();
+            assert!(err.contains(ty.name()), "{ty:?}: {err}");
+            assert!(
+                err.contains(&format!("block size {block_size}")),
+                "{ty:?}: {err}"
+            );
+            let err = ExpertSlotLayout::from_storage(
+                &test_moe_cfg(256, bad_e, 2),
+                ExpertStorageMode::Raw(RawExpertKind {
+                    gate_ty: ty,
+                    down_ty: ty,
+                }),
+            )
+            .unwrap_err();
+            assert!(err.contains("n_ff_expert"), "{ty:?}: {err}");
+            assert!(
+                err.contains(&format!("block size {block_size}")),
+                "{ty:?}: {err}"
+            );
+            assert!(ExpertSlotLayout::from_storage(
+                &test_moe_cfg(good_e, good_e, 2),
+                ExpertStorageMode::Raw(RawExpertKind {
+                    gate_ty: ty,
+                    down_ty: ty,
+                }),
+            )
+            .is_ok());
         }
         // MXFP4 uses 32-value (17-byte) blocks: width 48 is rejected while
         // width 96 is accepted.
@@ -2818,8 +3030,9 @@ mod tests {
             );
         }
 
-        // Every supported raw type (including all nine low-bit types)
-        // resolves to raw storage in both Auto and explicit Raw modes.
+        // Every supported raw type (all 24 variants, including the nine
+        // low-bit and nine batch-2 types) resolves to raw storage in both
+        // Auto and explicit Raw modes.
         for raw_ty in RawQuantType::ALL {
             let ty = raw_ty.ggml();
             let spec = TinyMoeSpec::raw_moe("qwen3moe", ty, ty, ty);
@@ -2868,12 +3081,21 @@ mod tests {
                 "{ty:?} missing from raw error: {err}"
             );
         }
-        // Explicitly cover the previously omitted low-bit names.
+        // Explicitly cover the low-bit and batch-2 names.
         assert!(err.contains("Q4_K"), "{err}");
         assert!(err.contains("Q6_K"), "{err}");
         assert!(err.contains("IQ2_XXS"), "{err}");
         assert!(err.contains("IQ1_M"), "{err}");
         assert!(err.contains("MXFP4"), "{err}");
+        assert!(err.contains("Q4_1"), "{err}");
+        assert!(err.contains("Q5_1"), "{err}");
+        assert!(err.contains("Q8_1"), "{err}");
+        assert!(err.contains("Q8_K"), "{err}");
+        assert!(err.contains("Q2_0"), "{err}");
+        assert!(err.contains("Q1_0"), "{err}");
+        assert!(err.contains("IQ4_NL"), "{err}");
+        assert!(err.contains("IQ3_XXS"), "{err}");
+        assert!(err.contains("IQ3_S"), "{err}");
 
         // Gate/up type mismatch: Auto falls back; Raw explains the mismatch.
         let spec = TinyMoeSpec::raw_moe("qwen3moe", GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K);
@@ -3036,6 +3258,37 @@ mod tests {
             (GgmlType::IQ1_S, GgmlType::IQ1_S, GgmlType::IQ1_S, 512, 768),
             (GgmlType::IQ1_M, GgmlType::IQ1_M, GgmlType::IQ1_M, 512, 768),
             (GgmlType::IQ1_S, GgmlType::IQ1_S, GgmlType::IQ1_M, 512, 768),
+            // Batch-2 types: 32-value blocks at e=ffe=96 (Q4_1 60 B=15 w,
+            // Q5_1 72 B=18 w, Q8_1 108 B=27 w, IQ4_NL 54 B -> 14 w with 2 B
+            // padding) and 64/128/256-value blocks at e=512/ffe=768 (Q2_0
+            // 8/12 blocks, Q1_0 4/6 blocks, Q8_K 2/3 blocks = 584/876 B,
+            // IQ3_XXS 2/3 blocks = 196 B=49 w / 294 B -> 74 w, IQ3_S 2/3
+            // blocks = 220 B=55 w / 330 B -> 83 w).
+            (GgmlType::Q4_1, GgmlType::Q4_1, GgmlType::Q4_1, 96, 96),
+            (GgmlType::Q5_1, GgmlType::Q5_1, GgmlType::Q5_1, 96, 96),
+            (GgmlType::Q8_1, GgmlType::Q8_1, GgmlType::Q8_1, 96, 96),
+            (GgmlType::IQ4_NL, GgmlType::IQ4_NL, GgmlType::IQ4_NL, 96, 96),
+            (GgmlType::Q4_1, GgmlType::Q4_1, GgmlType::Q5_1, 96, 96),
+            (GgmlType::Q8_K, GgmlType::Q8_K, GgmlType::Q8_K, 512, 768),
+            (GgmlType::Q2_0, GgmlType::Q2_0, GgmlType::Q2_0, 512, 768),
+            (GgmlType::Q1_0, GgmlType::Q1_0, GgmlType::Q1_0, 512, 768),
+            (GgmlType::Q2_0, GgmlType::Q2_0, GgmlType::Q1_0, 512, 768),
+            (
+                GgmlType::IQ3_XXS,
+                GgmlType::IQ3_XXS,
+                GgmlType::IQ3_XXS,
+                512,
+                768,
+            ),
+            (GgmlType::IQ3_S, GgmlType::IQ3_S, GgmlType::IQ3_S, 512, 768),
+            (
+                GgmlType::IQ3_XXS,
+                GgmlType::IQ3_XXS,
+                GgmlType::IQ3_S,
+                512,
+                768,
+            ),
+            (GgmlType::Q8_K, GgmlType::Q8_K, GgmlType::IQ4_NL, 512, 768),
         ];
         for (gate_ty, up_ty, down_ty, e_dim, ffe_dim) in cases {
             let spec =
@@ -3066,6 +3319,56 @@ mod tests {
             }
             if gate_ty == GgmlType::Q5_0 {
                 assert_eq!((gate_row_bytes, layout.row_words_embd), (66, 17));
+            }
+            if gate_ty == GgmlType::Q4_1 && e_dim == 96 {
+                assert_eq!((gate_row_bytes, layout.row_words_embd), (60, 15));
+            }
+            if gate_ty == GgmlType::Q5_1 {
+                assert_eq!((gate_row_bytes, layout.row_words_embd), (72, 18));
+            }
+            if gate_ty == GgmlType::Q8_1 {
+                assert_eq!((gate_row_bytes, layout.row_words_embd), (108, 27));
+            }
+            if gate_ty == GgmlType::IQ4_NL && e_dim == 96 {
+                assert_eq!((gate_row_bytes, layout.row_words_embd), (54, 14));
+            }
+            if gate_ty == GgmlType::Q8_K {
+                assert_eq!((gate_row_bytes, layout.row_words_embd), (584, 146));
+                if down_ty == GgmlType::Q8_K {
+                    assert_eq!((down_row_bytes, layout.row_words_ff), (876, 219));
+                } else {
+                    assert_eq!((down_row_bytes, layout.row_words_ff), (432, 108));
+                }
+            }
+            if gate_ty == GgmlType::Q2_0 {
+                assert_eq!((gate_row_bytes, layout.row_words_embd), (144, 36));
+                assert_eq!(
+                    (down_row_bytes, layout.row_words_ff),
+                    if down_ty == GgmlType::Q2_0 {
+                        (216, 54)
+                    } else {
+                        (108, 27)
+                    }
+                );
+            }
+            if gate_ty == GgmlType::Q1_0 {
+                assert_eq!((gate_row_bytes, layout.row_words_embd), (72, 18));
+                assert_eq!((down_row_bytes, layout.row_words_ff), (108, 27));
+            }
+            if gate_ty == GgmlType::IQ3_XXS {
+                assert_eq!((gate_row_bytes, layout.row_words_embd), (196, 49));
+                assert_eq!(
+                    (down_row_bytes, layout.row_words_ff),
+                    if down_ty == GgmlType::IQ3_XXS {
+                        (294, 74)
+                    } else {
+                        (330, 83)
+                    }
+                );
+            }
+            if gate_ty == GgmlType::IQ3_S {
+                assert_eq!((gate_row_bytes, layout.row_words_embd), (220, 55));
+                assert_eq!((down_row_bytes, layout.row_words_ff), (330, 83));
             }
             let gate_stride = layout.row_words_embd as usize * 4;
             let down_stride = layout.row_words_ff as usize * 4;

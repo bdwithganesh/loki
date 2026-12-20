@@ -2047,14 +2047,14 @@ mod tests {
             fast_params_upper,
             (1 + 5 * cfg.n_layer as u64) * MAX_UNIFORM_ALIGNMENT_BYTES as u64
         );
-        // MoE aux includes the shared 30,848-byte IQ table buffer exactly
+        // MoE aux includes the shared 33,920-byte IQ table buffer exactly
         // once per shared context (not per runner slot).
         let aux_without_tables = estimate_aux_bytes(&gguf, &cfg);
         assert_eq!(
             input.aux_bytes,
             aux_without_tables + crate::moe_cache::MOE_RAW_TABLES_BYTES
         );
-        assert_eq!(input.aux_bytes, aux_without_tables + 30_848);
+        assert_eq!(input.aux_bytes, aux_without_tables + 33_920);
         let input_more_slots =
             build_input(&gguf, &cfg, capacity, slots + 2, fmt, KvCacheType::F16, MIB).unwrap();
         assert_eq!(
@@ -2368,6 +2368,36 @@ mod tests {
                 GgmlType::IQ1_S,
                 GgmlType::IQ1_M,
                 "IQ1_S/IQ1_M",
+            ),
+            (
+                "planner-moe-batch2-q4_1-q5_1",
+                GgmlType::Q4_1,
+                GgmlType::Q5_1,
+                "Q4_1/Q5_1",
+            ),
+            (
+                "planner-moe-batch2-q8_k-iq4_nl",
+                GgmlType::Q8_K,
+                GgmlType::IQ4_NL,
+                "Q8_K/IQ4_NL",
+            ),
+            (
+                "planner-moe-batch2-q2_0-q1_0",
+                GgmlType::Q2_0,
+                GgmlType::Q1_0,
+                "Q2_0/Q1_0",
+            ),
+            (
+                "planner-moe-batch2-iq3_xxs-iq3_s",
+                GgmlType::IQ3_XXS,
+                GgmlType::IQ3_S,
+                "IQ3_XXS/IQ3_S",
+            ),
+            (
+                "planner-moe-batch2-iq3_s-iq3_s",
+                GgmlType::IQ3_S,
+                GgmlType::IQ3_S,
+                "IQ3_S/IQ3_S",
             ),
         ] {
             let spec =

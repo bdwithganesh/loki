@@ -200,15 +200,16 @@ writes `%TEMP%\loki-synth-moe-q4k-bench.gguf`, 11,118,848 bytes):
     reference; prompt-cache repeat/erase; slot snapshot save/erase/restore; speculative
     prompt-lookup decoding uses grouped `verify_batch` and produces identical tokens.
 
-Full workspace (including Phase 2A/2B-1/2B-2 + AVX-512/native I/O/paged KV + low-bit raw): 527
-unit/integration tests pass + 2 `loki-io` doctests = 529 passing test cases (GGUF 75 passed + 1
-ignored microbenchmark, CLI 13, tokenizer 7, engine 300 passed of 301 + 1 ignored bench helper,
-registry 4, server 54, loki-io 74; this includes the 13 CPU MoE tests above,
+Full workspace (including Phase 2A/2B-1/2B-2 + AVX-512/native I/O/paged KV + low-bit + batch-2
+raw): 529 unit/integration tests pass + 2 `loki-io` doctests = 531 passing test cases (GGUF 75
+passed + 1 ignored microbenchmark, CLI 13, tokenizer 7, engine 302 passed of 303 + 1 ignored
+bench helper, registry 4, server 54, loki-io 74; this includes the 13 CPU MoE tests above,
 23 raw-expert/audit tests from the raw branch, 18 Phase 2B-1
 instrumentation/synthetic-fixture/upload-ring tests, 18 Phase 2B-2 tests, 1 low-bit GPU test
-(`moe_gpu_fast_lowbit_hybrid_snapshot_and_poison`) and 6 low-bit CPU-only review tests, extending
-raw fixture coverage to 15 raw types / 22 RAW_CASES / 24 fast storage cases; 2 ignored helpers
-total); all existing 397 tests from `40ccd0c` pass unchanged, including
+(`moe_gpu_fast_lowbit_hybrid_snapshot_and_poison`), 6 low-bit CPU-only review tests and 2 batch-2
+CPU-only handcrafted-block tests, extending raw fixture coverage to 24 raw types / 35 RAW_CASES /
+37 fast storage cases; 2 ignored helpers total); all existing 397 tests from `40ccd0c` pass
+unchanged, including
 the RTX 4080 GPU MoE tests (which use `Runner::prefill_batch`/hybrid CPU prefix as the oracle and
 still pass because the grouped CPU path is bit-exact with the old per-token path).
 `cargo fmt --all -- --check`, `cargo check --workspace --all-targets` (zero warnings),

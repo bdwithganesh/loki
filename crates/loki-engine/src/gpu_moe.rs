@@ -561,6 +561,15 @@ fn raw_shader_source(ty: RawQuantType) -> &'static str {
         RawQuantType::IQ2_S => include_str!("shaders/moe_raw_iq2_s.wgsl"),
         RawQuantType::IQ1_S => include_str!("shaders/moe_raw_iq1_s.wgsl"),
         RawQuantType::IQ1_M => include_str!("shaders/moe_raw_iq1_m.wgsl"),
+        RawQuantType::Q4_1 => include_str!("shaders/moe_raw_q4_1.wgsl"),
+        RawQuantType::Q5_1 => include_str!("shaders/moe_raw_q5_1.wgsl"),
+        RawQuantType::Q8_1 => include_str!("shaders/moe_raw_q8_1.wgsl"),
+        RawQuantType::Q8_K => include_str!("shaders/moe_raw_q8_k.wgsl"),
+        RawQuantType::Q2_0 => include_str!("shaders/moe_raw_q2_0.wgsl"),
+        RawQuantType::Q1_0 => include_str!("shaders/moe_raw_q1_0.wgsl"),
+        RawQuantType::IQ4_NL => include_str!("shaders/moe_raw_iq4_nl.wgsl"),
+        RawQuantType::IQ3_XXS => include_str!("shaders/moe_raw_iq3_xxs.wgsl"),
+        RawQuantType::IQ3_S => include_str!("shaders/moe_raw_iq3_s.wgsl"),
     }
 }
 
@@ -597,10 +606,12 @@ pub(crate) struct MoeCacheState {
     test_panic_during_ring_copy: bool,
 }
 
-/// Word layout of the read-only IQ2 lookup table buffer bound at binding 6
-/// for the raw IQ2 shaders (also declared as constants in those shaders):
+/// Word layout of the read-only IQ2/IQ3 lookup table buffer bound at binding 6
+/// for the raw IQ shaders (also declared as constants in those shaders):
 /// 32 sign-table words, 256+256 IQ2_XXS grid lo/hi words, 512+512 IQ2_XS
-/// grid lo/hi words (all little-endian u32 pairs of the ggml u64 grids).
+/// grid lo/hi words, 1024+1024 IQ2_S grid lo/hi words, 2048+2048 IQ1_S grid
+/// lo/hi words (all little-endian u32 pairs of the ggml u64 grids), then 256
+/// IQ3_XXS u32 grid words and 512 IQ3_S u32 grid words.
 pub(crate) const MOE_RAW_IQ2_SIGNS_OFF: usize = 0;
 pub(crate) const MOE_RAW_IQ2_XXS_LO_OFF: usize = 32;
 pub(crate) const MOE_RAW_IQ2_XXS_HI_OFF: usize = 288;
@@ -610,11 +621,15 @@ pub(crate) const MOE_RAW_IQ2S_LO_OFF: usize = 1568;
 pub(crate) const MOE_RAW_IQ2S_HI_OFF: usize = 2592;
 pub(crate) const MOE_RAW_IQ1S_LO_OFF: usize = 3616;
 pub(crate) const MOE_RAW_IQ1S_HI_OFF: usize = 5664;
-pub(crate) const MOE_RAW_IQ2_TABLE_WORDS: usize = 7712;
+pub(crate) const MOE_RAW_IQ3XXS_OFF: usize = 7712;
+pub(crate) const MOE_RAW_IQ3S_OFF: usize = 7968;
+pub(crate) const MOE_RAW_IQ2_TABLE_WORDS: usize = 8480;
 const _: () = assert!(MOE_RAW_TABLES_BYTES == (MOE_RAW_IQ2_TABLE_WORDS as u64) * 4);
 
 fn raw_iq2_table_words() -> Vec<u32> {
-    use loki_gguf::quant_tables::{IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS};
+    use loki_gguf::quant_tables::{
+        IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS,
+    };
     let mut words = vec![0u32; MOE_RAW_IQ2_TABLE_WORDS];
     for (i, chunk) in KSIGNS_IQ2XS.chunks(4).enumerate() {
         let mut w = 0u32;
@@ -638,6 +653,12 @@ fn raw_iq2_table_words() -> Vec<u32> {
     for (i, &v) in IQ1S_GRID.iter().enumerate() {
         words[MOE_RAW_IQ1S_LO_OFF + i] = v as u32;
         words[MOE_RAW_IQ1S_HI_OFF + i] = (v >> 32) as u32;
+    }
+    for (i, &v) in IQ3XXS_GRID.iter().enumerate() {
+        words[MOE_RAW_IQ3XXS_OFF + i] = v;
+    }
+    for (i, &v) in IQ3S_GRID.iter().enumerate() {
+        words[MOE_RAW_IQ3S_OFF + i] = v;
     }
     words
 }
@@ -4195,18 +4216,21 @@ mod tests_audit {
     #[test]
     fn moe_raw_iq_table_layout_matches_sources_and_wgsl_constants() {
         use loki_gguf::quant_tables::{
-            IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS,
+            IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS,
         };
         // Source table lengths: sign table is 128 bytes -> 32 little-endian
-        // u32 words; each u64 grid entry is stored as a lo word then a hi word.
+        // u32 words; each u64 grid entry is stored as a lo word then a hi word;
+        // IQ3 grids are already u32 words (one per grid entry).
         assert_eq!(KSIGNS_IQ2XS.len(), 128);
         assert_eq!(IQ2XXS_GRID.len(), 256);
         assert_eq!(IQ2XS_GRID.len(), 512);
         assert_eq!(IQ2S_GRID.len(), 1024);
         assert_eq!(IQ1S_GRID.len(), 2048);
+        assert_eq!(IQ3XXS_GRID.len(), 256);
+        assert_eq!(IQ3S_GRID.len(), 512);
 
         // Interval layout: contiguous, non-overlapping, exact lengths.
-        let intervals: [(&str, usize, usize); 9] = [
+        let intervals: [(&str, usize, usize); 11] = [
             ("signs", MOE_RAW_IQ2_SIGNS_OFF, KSIGNS_IQ2XS.len() / 4),
             ("iq2_xxs_lo", MOE_RAW_IQ2_XXS_LO_OFF, IQ2XXS_GRID.len()),
             ("iq2_xxs_hi", MOE_RAW_IQ2_XXS_HI_OFF, IQ2XXS_GRID.len()),
@@ -4216,6 +4240,8 @@ mod tests_audit {
             ("iq2_s_hi", MOE_RAW_IQ2S_HI_OFF, IQ2S_GRID.len()),
             ("iq1_s_lo", MOE_RAW_IQ1S_LO_OFF, IQ1S_GRID.len()),
             ("iq1_s_hi", MOE_RAW_IQ1S_HI_OFF, IQ1S_GRID.len()),
+            ("iq3_xxs", MOE_RAW_IQ3XXS_OFF, IQ3XXS_GRID.len()),
+            ("iq3_s", MOE_RAW_IQ3S_OFF, IQ3S_GRID.len()),
         ];
         let mut sorted = intervals.to_vec();
         sorted.sort_by_key(|&(_, start, _)| start);
@@ -4228,8 +4254,8 @@ mod tests_audit {
                 .unwrap_or_else(|| panic!("{name}: interval overflow"));
         }
         assert_eq!(next, MOE_RAW_IQ2_TABLE_WORDS);
-        assert_eq!(MOE_RAW_IQ2_TABLE_WORDS, 7_712);
-        assert_eq!(MOE_RAW_TABLES_BYTES, 30_848);
+        assert_eq!(MOE_RAW_IQ2_TABLE_WORDS, 8_480);
+        assert_eq!(MOE_RAW_TABLES_BYTES, 33_920);
         assert_eq!(MOE_RAW_TABLES_BYTES as usize, MOE_RAW_IQ2_TABLE_WORDS * 4);
         assert_eq!(MOE_RAW_IQ2_SIGNS_OFF, 0);
         assert_eq!(MOE_RAW_IQ2_XXS_LO_OFF, 32);
@@ -4240,6 +4266,8 @@ mod tests_audit {
         assert_eq!(MOE_RAW_IQ2S_HI_OFF, 2592);
         assert_eq!(MOE_RAW_IQ1S_LO_OFF, 3616);
         assert_eq!(MOE_RAW_IQ1S_HI_OFF, 5664);
+        assert_eq!(MOE_RAW_IQ3XXS_OFF, 7712);
+        assert_eq!(MOE_RAW_IQ3S_OFF, 7968);
 
         // Packed table words: signs bytes little-endian; grid bytes (via the
         // same lo/hi word + shift layout as WGSL grid_byte and quant.rs
@@ -4301,6 +4329,22 @@ mod tests_audit {
                 );
             }
         }
+        // IQ3 grids: each u32 grid entry is copied verbatim into one table
+        // word; spot-check every byte of index 0 and the last entry against
+        // quant.rs grid_byte_u32.
+        for (label, off, grid) in [
+            ("IQ3_XXS", MOE_RAW_IQ3XXS_OFF, &IQ3XXS_GRID[..]),
+            ("IQ3_S", MOE_RAW_IQ3S_OFF, &IQ3S_GRID[..]),
+        ] {
+            for &idx in &[0usize, 1, grid.len() - 1] {
+                assert_eq!(words[off + idx], grid[idx], "{label} idx {idx}");
+                for j in 0..4usize {
+                    let want = ((grid[idx] >> (8 * j)) & 0xff) as u8;
+                    let got = ((words[off + idx] >> ((j & 3) * 8)) & 0xff) as u8;
+                    assert_eq!(got, want, "{label} idx {idx} byte {j}");
+                }
+            }
+        }
 
         // WGSL constants in every IQ shader must literally match the Rust
         // offsets (parsed from `const NAME: u32 = VALUEu;`).
@@ -4313,7 +4357,9 @@ mod tests_audit {
         let iq2s_hi = MOE_RAW_IQ2S_HI_OFF;
         let iq1s_lo = MOE_RAW_IQ1S_LO_OFF;
         let iq1s_hi = MOE_RAW_IQ1S_HI_OFF;
-        let shaders: [(&str, &str, &[(&str, usize)]); 5] = [
+        let iq3xxs = MOE_RAW_IQ3XXS_OFF;
+        let iq3s = MOE_RAW_IQ3S_OFF;
+        let shaders: [(&str, &str, &[(&str, usize)]); 7] = [
             (
                 "moe_raw_iq2_xxs.wgsl",
                 include_str!("shaders/moe_raw_iq2_xxs.wgsl"),
@@ -4364,6 +4410,16 @@ mod tests_audit {
                     ("IQ1S_LO_OFF", iq1s_lo),
                     ("IQ1S_HI_OFF", iq1s_hi),
                 ],
+            ),
+            (
+                "moe_raw_iq3_xxs.wgsl",
+                include_str!("shaders/moe_raw_iq3_xxs.wgsl"),
+                &[("IQ_SIGNS_OFF", signs), ("IQ3XXS_OFF", iq3xxs)],
+            ),
+            (
+                "moe_raw_iq3_s.wgsl",
+                include_str!("shaders/moe_raw_iq3_s.wgsl"),
+                &[("IQ3S_OFF", iq3s)],
             ),
         ];
         for (name, src, expected) in shaders {
@@ -4861,7 +4917,7 @@ mod tests_raw {
     // down 3 blocks; Q6_K rows 420 B / 630 B with odd-block unaligned byte
     // offsets and row-end padding); 32-value-block cases use e=ffe=96
     // (Q8_0/Q4_0/Q5_0 rows 102/54/66 B padded to 26/14/17 words).
-    pub(super) const RAW_CASES: [(&str, GgmlType, GgmlType, usize, usize); 22] = [
+    pub(super) const RAW_CASES: [(&str, GgmlType, GgmlType, usize, usize); 35] = [
         ("raw-q4k", GgmlType::Q4_K, GgmlType::Q4_K, 512, 768),
         ("raw-q5k", GgmlType::Q5_K, GgmlType::Q5_K, 512, 768),
         ("raw-q6k", GgmlType::Q6_K, GgmlType::Q6_K, 512, 768),
@@ -4929,6 +4985,54 @@ mod tests_raw {
             "raw-mixed-iq1_s-iq1_m",
             GgmlType::IQ1_S,
             GgmlType::IQ1_M,
+            512,
+            768,
+        ),
+        // Batch-2 types: 32-value blocks use e=ffe=96 (3 blocks/row; 18 B
+        // IQ4_NL rows pad 54 B -> 14 words); 64/128/256-value blocks use
+        // e=512/ffe=768 for multi-block rows (Q8_K 2/3 blocks = 584/876 B;
+        // Q2_0 8/12 blocks; Q1_0 4/6 blocks; IQ3_XXS 98 B -> 25 words/block
+        // with alternating word offsets; IQ3_S 110 B -> 28 words/block).
+        ("raw-q4_1", GgmlType::Q4_1, GgmlType::Q4_1, 96, 96),
+        ("raw-q5_1", GgmlType::Q5_1, GgmlType::Q5_1, 96, 96),
+        ("raw-q8_1", GgmlType::Q8_1, GgmlType::Q8_1, 96, 96),
+        ("raw-iq4_nl", GgmlType::IQ4_NL, GgmlType::IQ4_NL, 96, 96),
+        (
+            "raw-mixed-q4_1-q5_1",
+            GgmlType::Q4_1,
+            GgmlType::Q5_1,
+            96,
+            96,
+        ),
+        ("raw-q8_k", GgmlType::Q8_K, GgmlType::Q8_K, 512, 768),
+        ("raw-q2_0", GgmlType::Q2_0, GgmlType::Q2_0, 512, 768),
+        ("raw-q1_0", GgmlType::Q1_0, GgmlType::Q1_0, 512, 768),
+        (
+            "raw-mixed-q2_0-q1_0",
+            GgmlType::Q2_0,
+            GgmlType::Q1_0,
+            512,
+            768,
+        ),
+        (
+            "raw-iq3_xxs",
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ3_XXS,
+            512,
+            768,
+        ),
+        ("raw-iq3_s", GgmlType::IQ3_S, GgmlType::IQ3_S, 512, 768),
+        (
+            "raw-mixed-iq3_xxs-iq3_s",
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ3_S,
+            512,
+            768,
+        ),
+        (
+            "raw-mixed-q8_k-iq4_nl",
+            GgmlType::Q8_K,
+            GgmlType::IQ4_NL,
             512,
             768,
         ),
@@ -7436,6 +7540,15 @@ mod tests_ring {
                 ("iq2_s", GgmlType::IQ2_S),
                 ("iq1_s", GgmlType::IQ1_S),
                 ("iq1_m", GgmlType::IQ1_M),
+                ("q4_1", GgmlType::Q4_1),
+                ("q5_1", GgmlType::Q5_1),
+                ("q8_1", GgmlType::Q8_1),
+                ("q8_k", GgmlType::Q8_K),
+                ("q2_0", GgmlType::Q2_0),
+                ("q1_0", GgmlType::Q1_0),
+                ("iq4_nl", GgmlType::IQ4_NL),
+                ("iq3_xxs", GgmlType::IQ3_XXS),
+                ("iq3_s", GgmlType::IQ3_S),
             ] {
                 let spec = TinyMoeSpec::raw_moe("qwen3moe", ty, ty, ty);
                 let (gguf, cfg) =
@@ -7501,6 +7614,34 @@ mod tests_ring {
                     "raw-mixed-iq1_s-iq1_m",
                     GgmlType::IQ1_S,
                     GgmlType::IQ1_M,
+                    512,
+                    768,
+                ),
+                (
+                    "raw-mixed-q4_1-q5_1",
+                    GgmlType::Q4_1,
+                    GgmlType::Q5_1,
+                    96,
+                    128,
+                ),
+                (
+                    "raw-mixed-q8_k-iq4_nl",
+                    GgmlType::Q8_K,
+                    GgmlType::IQ4_NL,
+                    512,
+                    768,
+                ),
+                (
+                    "raw-mixed-q2_0-q1_0",
+                    GgmlType::Q2_0,
+                    GgmlType::Q1_0,
+                    512,
+                    768,
+                ),
+                (
+                    "raw-mixed-iq3_xxs-iq3_s",
+                    GgmlType::IQ3_XXS,
+                    GgmlType::IQ3_S,
                     512,
                     768,
                 ),
@@ -8867,6 +9008,15 @@ mod tests_ring {
                 ("iq2_s", GgmlType::IQ2_S),
                 ("iq1_s", GgmlType::IQ1_S),
                 ("iq1_m", GgmlType::IQ1_M),
+                ("q4_1", GgmlType::Q4_1),
+                ("q5_1", GgmlType::Q5_1),
+                ("q8_1", GgmlType::Q8_1),
+                ("q8_k", GgmlType::Q8_K),
+                ("q2_0", GgmlType::Q2_0),
+                ("q1_0", GgmlType::Q1_0),
+                ("iq4_nl", GgmlType::IQ4_NL),
+                ("iq3_xxs", GgmlType::IQ3_XXS),
+                ("iq3_s", GgmlType::IQ3_S),
             ] {
                 let spec = TinyMoeSpec::raw_moe("qwen3moe", ty, ty, ty);
                 let (gguf, cfg) =
