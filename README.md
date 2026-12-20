@@ -55,6 +55,10 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   IQ2_S, IQ4_XS, IQ1_S, IQ1_M, IQ3_XXS, IQ3_S; mixed gate/up + down types), mapped upload ring, and
   cache-aware VRAM budgeting. **Phase 2B-2 fast path** moves routing on-device (`moe_route.wgsl`)
   and executes a fully resident model with **one submit per token** instead of one sync per layer.
+  **Phase 2C-1 layer-pinned partial fast path** pins a deterministic prefix of GPU layers as
+  eagerly preloaded static expert blocks when the full cache does not fit, runs that prefix
+  device-routed (no host syncs or cache lock) and keeps the remaining layers on the host-routed
+  legacy loop; `--moe-fast-path off` disables partial pinning/preload and the fast path.
 - **Speculative decoding** (opt-in, greedy): prompt-lookup n-grams plus an optional draft GGUF
   model (tokenizer-compatible), adaptive cost gate, batched verification on CPU/GPU/hybrid.
   Disabled automatically for constrained/logprobs/bias requests.
@@ -119,6 +123,7 @@ context, and host load. Full tables and methodology are in [`docs/`](docs/).
 | Qwen2.5-0.5B CPU decode | **~87 → 107 tok/s** (AVX-512 auto vs baseline) | AVX2 fallback ~86 tok/s; bit-identical greedy outputs |
 | CPU MoE (synthetic Q4_K fixture) | **3.65× prefill / 2.69× decode** vs per-token baseline | bit-exact; synthetic fixture |
 | GPU MoE fast path (synthetic complete cache) | **1559 tok/s** (tiny, 1.34×) · **686 tok/s** (mid, 1.46×) | prefill 1.58×, multi-slot 1.69–1.75×; device-routed single-submit; synthetic |
+| GPU MoE pinned partial fast path (synthetic mid, 50% cache) | prefill **30.70 vs 39.02 ms** · decode wall **83.88 vs 85.05 ms** | Auto vs Off, identical tokens; pure decode 303 vs 325 tok/s (remaining-legacy tradeoff); synthetic |
 | Paged KV streamed mode (Qwen2.5 GPU, 64 tok) | **10.65 → 8.35 ms/token** (+27.5%) | Gen5 multi-block container (Auto: 64 KiB pages → `OverlappedFile`) |
 | Paged KV 4 KiB pages (Auto → `IoLink`) | **957 / 1,136 MiB/s** container read/write | restores single-block pipeline (vs 523 / 178 MiB/s multi-block-only) |
 | Gen5 NVMe (64 KiB paged I/O) | **up to 5.9×** over the 4 KiB wave baseline | 1 MiB × 4-thread sequential read **13.7 GiB/s** |
@@ -230,7 +235,8 @@ flowchart LR
 |---|---|
 | [`docs/REFERENCE.md`](docs/REFERENCE.md) | Detailed feature, CLI, server API, and verification reference |
 | [`docs/PORTING.md`](docs/PORTING.md) | Architecture mapping, supported features/limits, full verification history |
-| [`docs/MOE_GPU.md`](docs/MOE_GPU.md) | GPU MoE routing, raw expert cache, fast path, benchmarks, limits |
+| [`docs/MOE_GPU.md`](docs/MOE_GPU.md) | GPU MoE routing, raw expert cache, complete + layer-pinned partial fast paths, benchmarks, limits |
+| [`docs/MOE_PHASE2C_DESIGN.md`](docs/MOE_PHASE2C_DESIGN.md) | Phase 2C-1 layer-pinned partial fast path design and implementation record |
 | [`docs/MOE_CPU.md`](docs/MOE_CPU.md) | CPU MoE grouped batching/fused decode, parity, benchmarks |
 | [`docs/CPU_AVX512.md`](docs/CPU_AVX512.md) | AVX-512 kernels for all 34 types, auto fallback policy, microbenchmarks |
 | [`docs/PAGED_KV.md`](docs/PAGED_KV.md) | Paged/streamed GPU KV with disk tier, snapshots, metrics, limits |
@@ -245,7 +251,7 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 565 unit/integration + 2 doctests = 567 tests; GPU tests require an adapter (RTX 4080 verified), otherwise skip
+cargo test --workspace          # 576 unit/integration + 2 doctests = 578 tests (2 ignored helpers); GPU tests require an adapter (RTX 4080 verified), otherwise skip
 LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior
 cargo build --release -p loki-cli
 ```
@@ -262,9 +268,12 @@ GPU tests run on the real adapter when available and print skip messages when no
   Additional MoE architectures need dedicated adapters, and non-GGUF checkpoints need conversion
   or native loaders. No real large MoE checkpoint benchmarks are claimed yet — GPU MoE numbers
   are from deterministic synthetic fixtures until checkpoints are available.
-- **MoE fast path** engages only when the complete expert keyspace is resident in a
-  layer-aligned cache; partial-cache workloads stay on the host-routed path (layer-pinned partial
-  fast path, multi-slot MoE batching, and MTP-style multi-token weight reuse are next).
+- **MoE fast path** runs all layers device-routed when the complete expert keyspace is resident in
+  a layer-aligned cache, or a deterministic prefix of GPU layers when a partial cache fits at least
+  one whole layer plus one dynamic slot (pinned layers are eagerly preloaded; remaining layers stay
+  host-routed). Partial caches too small for one whole layer stay on the legacy path; multi-pair /
+  MTP-style multi-token weight reuse (2C-2), MoE multi-slot batching (2C-3), and trace-driven
+  hot-set/LFU expert selection remain deferred.
 - **Raw GPU expert types:** 24 GGML block types are supported (see the MoE bullet above); the
   remaining GGML types (TQ1_0, TQ2_0, NVFP4, PTQ1_0, the legacy IQ4_NL repacked ids, etc.), mixed
   gate/up raw types, and per-layer mixed raw types fall back to packed storage in `auto` and error

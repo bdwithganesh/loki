@@ -61,11 +61,16 @@ pub struct MoePerfStats {
     /// while remapping in-flight ring slots.
     pub upload_ring_stall_ns: u64,
     /// Device-routed fast-path MoE layers executed (each fast layer runs
-    /// `moe_route` + `gate_up_dev`/`down_dev` + combine).
+    /// `moe_route` + `gate_up_dev`/`down_dev` + combine). Complete-layer-aligned
+    /// calls add all GPU layers per call; layer-pinned partial (mixed) calls
+    /// add `pinned_layers` per call (`fast_layers == pinned_layers * fast_calls`
+    /// for pure mixed calls) while the remaining layers count below.
     pub fast_layers: u64,
-    /// Device-routed fast-path calls (solo decode tokens or batch chunks).
+    /// Device-routed fast-path calls (solo decode tokens or batch chunks;
+    /// complete or mixed partial).
     pub fast_calls: u64,
-    /// Device-routed fast-path queue submissions (one per call/encoder).
+    /// Device-routed fast-path queue submissions (one per call/encoder,
+    /// including the pinned-prefix encoder of a mixed call).
     pub fast_submits: u64,
 }
 

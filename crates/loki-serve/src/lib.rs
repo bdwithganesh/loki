@@ -1156,6 +1156,8 @@ mod tests {
                 assert_eq!(mc["slots"], 16);
                 assert_eq!(mc["shards"], 1);
                 assert_eq!(mc["keys"], 16);
+                assert_eq!(mc["pinned_layers"], 2);
+                assert_eq!(mc["pinned_slots"], 16);
                 assert_eq!(mc["storage"], "packed");
                 assert_eq!(mc["expert_format"], "f16");
                 assert_eq!(mc["slot_bytes"], stats.slot_bytes.unwrap());
@@ -1184,6 +1186,63 @@ mod tests {
                 assert_eq!(v["total_slots"], 1);
                 drop(app);
                 drop(gpu_state);
+
+                // Partial pinned GPU MoE engine (F32 slots = 98304 B -> 10/16
+                // slots resident, P=1 pinned layer, D=2 dynamic): /props
+                // reports pinned_layers/pinned_slots and eager-preload stats.
+                let mut partial_options = base_options(Device::Gpu);
+                partial_options.gpu_weights = GpuWeightFormat::F32;
+                let partial_engine = Engine::load(&model, partial_options)
+                    .expect("partial pinned GPU MoE engine load");
+                let pstats = partial_engine
+                    .moe_cache_stats()
+                    .expect("partial GPU MoE engine must expose moe_cache_stats");
+                assert_eq!(pstats.slots, 10, "{pstats:?}");
+                assert_eq!(pstats.keys, 16, "{pstats:?}");
+                assert_eq!(pstats.pinned_layers, Some(1), "{pstats:?}");
+                assert_eq!(pstats.pinned_slots, Some(8), "{pstats:?}");
+                assert_eq!(pstats.resident, 8, "{pstats:?}");
+                assert_eq!(pstats.misses, 8, "{pstats:?}");
+                assert_eq!(pstats.uploads, 8, "{pstats:?}");
+                assert_eq!(pstats.waves, 0, "{pstats:?}");
+                assert_eq!(pstats.evictions, 0, "{pstats:?}");
+                assert!(pstats.poisoned.is_none(), "{pstats:?}");
+                let partial_cfg = ServerConfig {
+                    context_size: Some(64),
+                    gpu_weights: GpuWeightFormat::F32,
+                    moe_expert_cache_mib: Some(1),
+                    moe_expert_format: loki_engine::MoeExpertFormat::Auto,
+                    moe_fast_path: loki_engine::MoeFastPath::Auto,
+                    ..config_for_test(&model, Device::Gpu)
+                };
+                let partial_state = AppState::new(partial_cfg);
+                partial_state.set_engine(partial_engine);
+                let partial_app = router(partial_state.clone());
+                let (status, _, body) = call(
+                    &partial_app,
+                    Request::builder()
+                        .uri("/props")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                let pv: Value = serde_json::from_slice(&body).unwrap();
+                let pmc = pv
+                    .get("moe_cache")
+                    .expect("/props must include moe_cache for partial pinned GPU MoE");
+                assert_eq!(pmc["slots"], 10, "{pmc}");
+                assert_eq!(pmc["keys"], 16, "{pmc}");
+                assert_eq!(pmc["pinned_layers"], 1, "{pmc}");
+                assert_eq!(pmc["pinned_slots"], 8, "{pmc}");
+                assert_eq!(pmc["resident"], 8, "{pmc}");
+                assert_eq!(pmc["misses"], 8, "{pmc}");
+                assert_eq!(pmc["uploads"], 8, "{pmc}");
+                assert_eq!(pmc["waves"], 0, "{pmc}");
+                assert!(pmc["poisoned"].is_null(), "{pmc}");
+                assert_eq!(pv["moe_fast_path"], "auto", "{pv}");
+                drop(partial_app);
+                drop(partial_state);
             }
             Err(e) => {
                 panic!("GPU MoE engine load failed despite usable adapter: {e}");
@@ -1276,6 +1335,8 @@ mod tests {
         assert_eq!(mc["down_type"], "Q8_0");
         assert_eq!(mc["slot_bytes"], slot_bytes);
         assert_eq!(mc["slots"], 16);
+        assert_eq!(mc["pinned_layers"], 2);
+        assert_eq!(mc["pinned_slots"], 16);
         assert_eq!(mc["upload_ring_slots"], stats.upload_ring_slots.unwrap());
         assert_eq!(mc["upload_ring_bytes"], stats.upload_ring_bytes.unwrap());
         assert!(mc["poisoned"].is_null());

@@ -1,10 +1,14 @@
-# MoE Hybrid GPU Execution + Host-Authoritative Expert Cache (Phase 1 + Phase 2A Raw Experts + Phase 2B-1/2B-2 + Low-Bit and Batch-2 Raw Experts)
+# MoE Hybrid GPU Execution + Host-Authoritative Expert Cache (Phase 1 + Phase 2A Raw Experts + Phase 2B-1/2B-2 + Low-Bit and Batch-2 Raw Experts + Phase 2C-1 Layer-Pinned Partial Fast Path)
 
 Status: **Phase 1, Phase 2A raw GGML expert storage (24 raw types: six original + nine low-bit +
 nine batch-2), Phase 2B-1 (performance counters/profiling, synthetic MoE bench fixtures, 8-row x
 32-lane x 8-value raw WGSL kernels, and the mapped upload ring, including audit follow-ups),
-and Phase 2B-2 (device-side routing + fully-resident fast path) are implemented.** Phase 1
-covers existing `qwen3moe` and `mixtral` semantics on the GPU
+Phase 2B-2 (device-side routing + fully-resident fast path), and Phase 2C-1 (layer-pinned partial
+fast path under the existing `--moe-fast-path auto|off`) are implemented.** Phase 2C-1 pins a
+deterministic prefix of GPU layers as eagerly preloaded static blocks when the full expert cache
+does not fit, runs that prefix device-routed with no host sync / no cache lock, and leaves the
+remaining layers on the unchanged host-routed legacy path; no WGSL/raw/param/planner-math changes.
+Phase 1 covers existing `qwen3moe` and `mixtral` semantics on the GPU
 backend with packed `f16`/`f32`/`q8_0` expert storage. Phase 2A adds raw GGML expert slots
 (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q4_0`, `Q5_0`, low-bit `Q2_K`, `Q3_K`, `MXFP4`, `IQ2_XXS`,
 `IQ2_XS`, `IQ2_S`, `IQ4_XS`, `IQ1_S`, `IQ1_M`, and batch-2 `Q4_1`, `Q5_1`, `Q8_1`, `Q8_K`,
@@ -820,13 +824,14 @@ mapping, IQ table layout/WGSL-constant (now including IQ3), handcrafted `quant.r
 finiteness/edge checks (low-bit + batch-2 exact edge-value blocks) and IQ fixture scale-nibble
 coverage), and the merged `b8ab804` CPU MoE optimizations add 12 runnable CPU MoE tests (+1
 ignored manual bench-fixture writer) plus master's AVX-512/native-I/O/paged-KV/background-autosave
-tests. Workspace: **565 unit/integration tests pass + 2 `loki-io` doctests = 567 passing test
-cases, 2 ignored helpers** (engine 336 passed of 337, CLI 13, GGUF 75 passed + 1 ignored
-microbenchmark, tokenizer 7, registry 4, serve 56, loki-io 74); all pass with `cargo test
---workspace` and with `LOKI_GPU_ADAPTER=__no_such_adapter__` (zero skips on the RTX 4080; under
-no adapter 82 skip
-lines are emitted and all tests pass; GPU-gated MoE tests: 44 `gpu_moe`/audit + 6 engine
-integration = 50, including all 9 upload-ring and 13 fast-path GPU tests).
+tests. Workspace at that phase 2A/2B-2 merge: **565 unit/integration tests pass + 2 `loki-io`
+doctests = 567 passing test cases, 2 ignored helpers** (engine 336 passed of 337, CLI 13, GGUF 75
+passed + 1 ignored microbenchmark, tokenizer 7, registry 4, serve 56, loki-io 74); all pass with
+`cargo test --workspace` and with `LOKI_GPU_ADAPTER=__no_such_adapter__` (zero skips on the RTX
+4080; under no adapter 82 skip lines were emitted at that point, 87 after Phase 2C-1's 5 new GPU
+tests; current totals after Phase 2C-1: 576 + 2 = 578, engine 347 passed + 1 ignored; GPU-gated
+MoE tests at that point: 44 `gpu_moe`/audit + 6 engine integration = 50, including all 9
+upload-ring and 13 fast-path GPU tests, plus Phase 2C-1's 4 `tests_pinned` + 1 engine test).
 Dense/paged regression checks on the merged release binary: Qwen2.5-0.5B GPU f16 32-token raw
 output byte-identical to the master baseline (` Paris. It is the largest city in Europe and the
 second largest in the world. It is also the capital of the department of Paris. It is located
@@ -1592,11 +1597,12 @@ MoE models with host/disk cache misses are not covered by the resident fast path
   `run`/`serve`, default, invalid rejection, help text.
 - Server `/props` tests extended to assert `"moe_fast_path": "auto"` (no new test count).
 
-### Limitations / deferred to Phase 2C
+### Limitations at Phase 2B-2 (partly superseded by Phase 2C-1 below)
 
-- The fast path requires the entire key space resident (`resident == plan.keys`). Workloads that
-  never route to some experts (the short synthetic runs above touch 56/64 tiny or 233-255/256 mid
-  keys) stay on the legacy path indefinitely. Layer-pinned/partial fast path is deferred.
+- At Phase 2B-2 the complete fast path required the entire key space resident (`resident ==
+  plan.keys`), so partial-cache workloads stayed on the legacy path indefinitely. Phase 2C-1
+  (below) adds a layer-pinned partial prefix fast path when at least one whole layer plus one
+  dynamic slot fits; partial caches too small for one whole layer still stay legacy.
 - WGSL route kernel limits: `n_expert <= 512`, `topk <= 64`; larger routing dimensions stay
   legacy. Only `qwen3moe`/`mixtral` top-k softmax routing is supported.
 - Fast batch path is full-GPU only (hybrid has no batch runner; hybrid suffix uses fast solo);
@@ -1776,11 +1782,11 @@ greedy >=5/6; handcrafted edge blocks <=8e-3 / <=1.5e-2 / argmax 7/7; fast all-s
   multiwave/multishard/fast-sweep tests from 15 to 24 raw types (22 -> 39 RAW_CASES after the
   odd-block audit fixtures, 24 -> 41 fast storage cases; `RawQuantType::ALL` 15 -> 24; table
   7,712 -> 8,480 words). Final workspace
-  counts: **565 unit/integration tests passed + 2 `loki-io` doctests = 567 passing test cases, 2
-  ignored helpers** (engine 336 passed + 1 ignored; GGUF 75 passed + 1 ignored microbenchmark;
-  CLI 13; tokenizer 7; registry 4; server 56; loki-io 74). RTX 4080: zero skips;
-  `LOKI_GPU_ADAPTER=__no_such_adapter__`: 82 skip lines, all tests pass, and all new CPU-only
-  tests run and pass without an adapter.
+  counts (at low-bit verification; current totals below): **565 unit/integration tests passed + 2
+  `loki-io` doctests = 567 passing test cases, 2 ignored helpers** (engine 336 passed + 1 ignored;
+  GGUF 75 passed + 1 ignored microbenchmark; CLI 13; tokenizer 7; registry 4; server 56; loki-io
+  74). RTX 4080: zero skips; `LOKI_GPU_ADAPTER=__no_such_adapter__`: 82 skip lines at that point,
+  all tests pass, and all new CPU-only tests run and pass without an adapter.
 
 ### Regressions (dense/paged, final release `loki.exe`)
 
@@ -2014,11 +2020,12 @@ types are unchanged.
   equal; worst logit diff remains **4.3344498e-4** (2e-3 bound). `moe_gpu_fast_lowbit_hybrid_snapshot_and_poison` now loops all
   nine new types (hybrid GPU suffix Auto vs Off logits <=1e-4, argmax equal, exact fast counters,
   Off zero, evictions 0) in addition to the prior nine low-bit types.
-- **Test counts (final):** workspace **565 unit/integration tests + 2 `loki-io` doctests = 567
-  passing test cases, 2 ignored helpers** (engine 336 passed + 1 ignored; GGUF 74 unit + 1
-  integration = 75 passed + 1 ignored microbenchmark; CLI 13; tokenizer 7; registry 4; serve 56;
-  loki-io 74). RTX 4080: zero skips; `LOKI_GPU_ADAPTER=__no_such_adapter__`: all 567 pass with 82
-  skip lines, including the new CPU-only batch-2 tests.
+- **Test counts (at batch-2 merge; current totals after Phase 2C-1 below):** workspace **565
+  unit/integration tests + 2 `loki-io` doctests = 567 passing test cases, 2 ignored helpers**
+  (engine 336 passed + 1 ignored; GGUF 74 unit + 1 integration = 75 passed + 1 ignored
+  microbenchmark; CLI 13; tokenizer 7; registry 4; serve 56; loki-io 74). RTX 4080: zero skips;
+  `LOKI_GPU_ADAPTER=__no_such_adapter__`: all 567 pass with 82 skip lines at that point, including
+  the new CPU-only batch-2 tests.
 - **Regressions (dense/paged, final release `loki.exe`):** Qwen2.5-0.5B-Instruct Q4_K_M, GPU
   f16, ctx 512, greedy, prompt `The capital of France is`: 32-token stdout is byte-identical to
   the saved baseline (296-byte UTF-16LE stdout, SHA-256
@@ -2046,3 +2053,172 @@ types are unchanged.
   compression. `Q8_1`'s `s` field and `Q8_K`'s `bsums` are ignored for dequantization (matching
   `quant.rs`). IQ3 grid decode is correctness-first per-lane table lookup in f32 (not block-dot
   WGSL); no real-architecture adapters, disk tier, or non-qwen3moe/mixtral routing.
+
+## Phase 2C-1 - layer-pinned partial fast path
+
+Status: **implemented** on branch `feat/moe-2c-pinned` (based on master `27ddc15`); full design and
+implementation record in [`docs/MOE_PHASE2C_DESIGN.md`](MOE_PHASE2C_DESIGN.md). No WGSL shaders,
+raw tables, parameter/bind-group layouts, planner byte math, dense/paged code, autosave/persistence,
+or the 24 raw types were changed. All synthetic fixtures/measurements below are explicitly
+synthetic; no real-checkpoint MoE claims.
+
+### Design summary
+
+- **Plan/layout (`moe_cache.rs`)**: `MoeCachePlan` gains `pinned_layers`, `pinned_slots`, helpers
+  (`dynamic_slots`, `is_partial_pinned`, `pinned_slot`, `pinned_global_slot`, `shard_slot_base`,
+  `legacy_wave_cap`), and `plan_expert_cache_storage_pinned(..., allow_partial_pin)`; existing
+  `plan_expert_cache_storage` delegates with `false` (bit-identical legacy behavior/tests).
+  Complete keyspace keeps the phase-2B-2 layer-aligned path (`pinned_layers == gpu_layers`,
+  `pinned_slots == keys`). For partial pools with `allow_partial_pin`, deterministic prefix
+  `P = min((wanted-1)/E, gpu_layers-1, MAX_MOE_SHARDS * (cap_per_shard/E))` whole layers are
+  distributed evenly across the first `ceil(P/max_layers_per_shard)` shards, and the remaining
+  `D = wanted - P*E >= 1` slots fill the leftover shard capacity. Global slot may differ from key
+  for pinned layers (e.g. `L=5,E=4,cap=10,wanted=17` → `shard_slots=[9,8]`, layer 2 expert 0 key 8
+  maps to global slot 9 ≠ key); all code uses block mapping. `GpuMoe::new` passes
+  `allow_partial_pin = fast_path == Auto && moe_fast_dims_ok(cfg)`, so `--moe-fast-path off`
+  disables pinning/preload/fast path and keeps equal split.
+- **Cache/preload (`moe_cache.rs`, `gpu_moe.rs`)**: `ExpertCache` marks static slots
+  (`slot_static`), never puts them in `free_slots` or the LRU list, routes pinned keys through
+  `pinned_global_slot` in `insert_new` (no victim/free-list pop, increments
+  `resident`/`pinned_layer_resident`), rejects waves larger than `dynamic_slots()` before mutating
+  counters, and skips LRU touches on static hits. `preload_pinned()` inserts all `P*E` pinned keys
+  in layer/expert order (`waves` stays 0; second preload errors). `GpuMoe::new` (now takes
+  `&wgpu::Queue`) eagerly packs/copies every pinned expert from source layer `first_layer +
+  key/E` into its static slot using existing `pack_expert`/`copy_expert_raw`/`pack_scratch` and
+  `queue.write_buffer`, calling `cache.note_upload(slot_bytes)`; any failure aborts context
+  creation with `MoE pinned expert preload failed (layer L expert E): ...`. No new GPU buffers or
+  VRAM are allocated.
+- **Readiness/predicates/wave cap**: `fast_enabled` keeps complete-plan semantics
+  (`layer_aligned && fast_ready`; `mark_fast_ready_if_complete` now also requires `layer_aligned`).
+  `pinned_ready` is true only after successful partial preload; `fast_prefix_layers(cfg)` returns
+  `0` if ineligible, `gpu_layers` for layer-aligned complete + ready, or `pinned_layers` for
+  partial + ready. `GpuMoe::legacy_wave_cap()` caps legacy waves to `dynamic_slots()` for
+  non-aligned plans (`D=1` ⇒ wave cap 1), preventing a legacy layer from pinning every dynamic slot
+  and poisoning the cache when `D < n_expert`.
+- **Dispatch**: no new pipelines/bind groups/params/WGSL. `MoeRunnerState::new` fills static fast
+  blocks for `0..pinned_layers` (complete plans unchanged; partial fills the prefix and leaves the
+  rest zero). `forward_moe_core` dispatches full fast (`p == num_layers`) or new
+  `forward_moe_mixed(p)` (one encoder for pinned prefix `embed/pre` + per-layer `post/layer`
+  steps + route + `gate_up_dev`/`down_dev`/`combine` + first legacy layer attention/router copy,
+  submit, then the existing legacy loop `P..num_layers`; final post/out/logits encoder; position
+  rollback on read error; hybrid `from_hidden` works). `moe_batch_layers` dispatches full
+  `moe_batch_fast` or new `moe_batch_mixed(p,b)` (one encoder for pinned prefix batch ops + route
+  grid `(b,1,1)` + dev kernels with grid z=`b*topk`/x=`b`, plus first legacy layer ops/router copy,
+  submit, then the existing legacy batch loop with `plan_layer_routes(logits,b,..)` and
+  `run_moe_ffn(idx,b,&routes,true,norm,ffn_out)`); caller tails unchanged. Hybrid has no batch
+  runner and uses solo mixed only.
+- **Stats/flags**: `MoeCacheStats` gains optional serde-defaulted `pinned_layers` and `pinned_slots`
+  (filled from the plan: complete = `gpu_layers`/`keys`, partial = `P`/`P*E`, legacy = `0`/`0`;
+  legacy JSON without them deserializes `None`). `MoePerfStats` JSON shape is unchanged. Mixed
+  calls after the first submit count `fast_calls +1`, `fast_layers +P`, `fast_submits +1`, and
+  `fast_hits += P*topk` (solo) or `P*b*topk` (batch); legacy layers still count
+  `router_syncs`/`ffn_submits`/`wave_submits`, so pure mixed calls satisfy
+  `fast_layers == P*fast_calls` and `fast_submits == fast_calls`. No new CLI/config flags; help and
+  docs wording updated; `moe_cache_bench` prints `pinned_layers`/`pinned_slots` and emits
+  `"phase": "2C-1"`. Planner math is unchanged: `total_slots`/ring slots are only partitioned, the
+  fast-params buffer stays `(1+5*gpu_layers)*stride` inside the existing planner upper bound.
+- **Parity contract (honest)**: `Off` remains bit-exact cache-invariant for any pool `>=1` slot.
+  Complete `Auto` keeps 2B-2 behavior (fast vs legacy worst synthetic `4.334e-4`; fast-vs-fast
+  bit-exact across shards). Partial `Auto` always device-routes layers `0..P-1` and host-routes
+  `P..L-1`; for fixed `P` and shard layout, any `D>=1`/eviction pattern/shard layout gives
+  bit-exact identical logits (`f32::to_bits` tested across forced multi-shard vs single-shard).
+  Changing the budget can change `P`, so mixed vs all-legacy is **not** claimed bit-exact; mixed vs
+  `Off` uses the `2e-3` synthetic tolerance plus greedy argmax equality. Measured solo partial diffs:
+  packed f16 `5.13e-6` prefill / `1.20e-5` decode; raw Q4_K/Q6_K `9.54e-7`/`1.67e-6`; Q8_0
+  `2.38e-7`/`2.38e-7`; IQ2_S/Q6_K `7.15e-7`/`8.34e-7`.
+
+### Eager preload trade-off and startup cost
+
+Pinned layers are preloaded once at context creation (`P*E` slots packed/copied from the mmap and
+written to the existing shard buffers) so pinned layers are fast from token 0 deterministically —
+no history-dependent lazy readiness (with large `E`/high `topk`, short runs rarely visit every
+expert of a layer). Cost is proportional to `P*E*slot_bytes` once per context; `Off` avoids it.
+`/props.moe_cache` reports `resident = misses = uploads = P*E`, `uploaded_bytes = P*E*slot_bytes`,
+and `waves = 0` after preload. Dynamic legacy waves still fetch misses through the existing
+upload ring/scratch fallback.
+
+### Dynamic wave cap
+
+Legacy waves acquire every slot in a wave simultaneously; for partial pinned plans available slots
+are `D`, not `total_slots`. `legacy_wave_cap()` therefore uses `wave_cap.min(D.max(1))` (complete
+layer-aligned plans use `total_slots`, legacy plans `dynamic_slots == total_slots`). This is
+stress-tested with `D=1` chunked prefill/verify: wave cap is 1, multiple waves per legacy layer are
+submitted, no cache poisoning or capacity error occurs, and pinned keys stay resident.
+
+### Tests added (11 new; full inventory in `MOE_PHASE2C_DESIGN.md`)
+
+- 6 CPU-only `moe_cache::tests`: partial plan layout/two concrete cases + property loop over
+  `wanted 1..=keys`, caps `{E, E+1, 2E, 10, huge}` and allow true/false; disabled-equal-split and
+  fallbacks (`wanted<=E`, `cap<E`, `gpu_layers=1`, `E=1`, `MAX_MOE_SHARDS` cap, complete still
+  `layer_aligned && pinned_layers==gpu_layers`); pinned-never-evicted + naive 2-slot LRU oracle,
+  capacity error before mutation, static hit skip-touch; preload count/order/idempotence/free-list;
+  `legacy_wave_cap` with `D=1`; `MoeCacheStats` serde defaults/round-trip. Plus a partial-plan
+  fast-params bound assertion inside the existing planner scratch test.
+- 4 RTX 4080 `gpu::moe_gpu::tests_ring::tests_pinned`: solo partial Auto vs Off parity/counters/
+  evictions/pinned residency for packed f16 + raw Q4_K/Q6_K mixed + Q8_0 + low-bit IQ2_S/Q6_K;
+  chunked prefill (40=32+8) + verify rows `1..=8` with f16/int8 KV and `D=1` wave-cap stress;
+  hybrid 2-of-3 GPU-layer suffix (`P=1,D=1`) mixed `from_hidden` parity + forced multi-shard
+  (`[8,8,2]`) vs single-shard (`[18]`) partial `P=2,D=2` bit-exact logits with concrete layouts;
+  poison fail-stop at entry (position/KV/counters unchanged), int8 KV snapshot/restore across
+  shared contexts bit-exact, two concurrent slots vs single-slot reference, `Off` same budget
+  equal split/zero fast calls.
+- 1 RTX 4080 engine test (`generate.rs`, `moe_gpu_pinned_partial_fast_path_engine_and_prompt_cache`):
+  3-layer tiny fixture with 1 MiB pool → `slots=21/24, P=2, D=5`; Auto vs Off greedy tokens equal;
+  `pinned_layers=Some(2)`, `pinned_slots=Some(16)`, preload stats, `fast_layers == 2*fast_calls`,
+  `fast_submits == fast_calls`, `router_syncs == ffn_submits == fast_calls`; prompt-cache repeat +
+  slot snapshot save/erase/restore reuse; evictions > 0, uploads == misses, no poison.
+- Serve `/props`: existing GPU MoE props test asserts complete-plan `pinned_layers=2`/
+  `pinned_slots=16` and adds a partial-pinned F32 engine (`slots=10/16, P=1, pinned_slots=8, D=2,
+  resident=misses=uploads=8, waves=0`) asserting the JSON fields; raw props test asserts the new
+  fields too. No new test functions.
+
+Verification: `cargo fmt --all -- --check`; `cargo check --workspace --all-targets` and
+`cargo check -p loki-engine --features fixtures --all-targets` (zero warnings); `cargo test
+--workspace`: **576 unit/integration tests passed + 2 `loki-io` doctests = 578 passing test cases,
+2 ignored helpers** (engine 347 passed + 1 ignored; GGUF 74 unit + 1 integration + 1 ignored
+microbenchmark = 75 passed + 1 ignored; CLI 13; tokenizer 7; registry 4; server 56; loki-io 74).
+RTX 4080: zero skips. `LOKI_GPU_ADAPTER=__no_such_adapter__`: all pass with **87 skip lines** (82
+prior + 5 new), all 6 new CPU-only tests pass without an adapter. Release builds: `cargo build
+--release -p loki-cli`, `cargo build --release -p loki-engine --features fixtures --examples`.
+
+### Synthetic measurements (RTX 4080 Vulkan, release, `moe_cache_bench`, synthetic-labeled)
+
+Mid preset (8 layers x 32 experts top-4, raw Q4_K/Q6_K, ~1.02 MB/slot, 256 keys), prompt 32,
+decode 16, context 512, 3 runs after 1 warmup, partial cache fractions 50% and 25%, Auto vs Off:
+
+| Mode | Frac | Auto vs Off | Tokens | Auto counters | Auto cache_after |
+|---|---:|---|---|---|---|
+| prefill | 50% | **30.70 ms** vs 39.02 ms (1.27x) | identical | calls 4, layers 12 (`P=3`), submits 4, router/ffn/wave 20 vs 32 | 128 slots, misses 644, evictions 516, `pinned_layers=3`, `pinned_slots=96` |
+| prefill | 25% | **36.80 ms** vs 39.86 ms (1.08x) | identical | calls 4, layers 4 (`P=1`), submits 4, router/ffn/wave 28 vs 32 | 64 slots, misses 792, evictions 728, `pinned_layers=1`, `pinned_slots=32` |
+| decode | 50% | wall **83.88 ms** vs 85.05 ms (e2e 190.8 vs 188.1 tok/s; pure decode 303.4 vs 325.0 tok/s) | identical | calls 64, layers 192 (`3*64`), submits 64, router/ffn/wave 320 vs 512 | 128 slots, misses 1614, evictions 1486 |
+| decode | 25% | wall **98.52 ms** vs 100.62 ms (e2e 162.4 vs 159.0 tok/s; pure decode 256.3 vs 263.2 tok/s) | identical | calls 64, layers 64 (`1*64`), submits 64, router/ffn/wave 448 vs 512 | 64 slots, misses 2125, evictions 2061 |
+
+Honest reading: identical tokens; prefill improves from removing pinned-layer host syncs; overall
+decode wall/E2E improves modestly because prefill is included; **pure decode is slightly slower**
+at these fractions because pinning shrinks the dynamic pool (`D=32` vs 128/64 for Off), increasing
+dynamic misses/evictions on the remaining legacy layers (misses/evictions above vs Off 1461/1333 at
+50% and 2039/1975 at 25%). This is a synthetic smoke indicator, not a real-checkpoint claim; `Off`
+remains available without preload. Synthetic fixture is `%TEMP%\loki-moe-bench` mid (~298.6 MiB).
+
+### Dense/paged regressions (final release `loki.exe`, RTX 4080)
+
+Qwen2.5-0.5B-Instruct Q4_K_M, GPU f16, ctx 512, greedy, prompt `The capital of France is`:
+32-token stdout is byte-identical to the saved baseline (296-byte UTF-16LE stdout, SHA-256
+`0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30`). Paged 16-token smoke
+(`--kv-page-dir <tmp> --kv-pool-mib 16`) is byte-identical to dense 16-token output (158 bytes).
+Dense/paged code paths were not modified.
+
+### Remaining deferred 2C work / limits
+
+- **2C-2 multi-pair/multi-row weight reuse**: dev batch kernels still run one workgroup per pair
+  (`grid z = b*topk`), re-reading/re-decoding repeated experts per pair; grouping/bucket kernels
+  and multi-row `gate_up_rows`/`down_rows` entries are deferred.
+- **2C-3 MoE multi-slot decode batching**: `try_enable_md` still returns for MoE (needs shared
+  KV/attention arena, cross-slot barriers, cross-slot expert grouping); deferred.
+- Partial caches that fit fewer than `E+1` slots (no whole layer + one dynamic slot), `cap_per_shard
+  < E`, `gpu_layers == 1`, or routing dims outside `moe_fast_dims_ok` stay legacy. Prefix-only
+  pinning is deterministic (no trace-driven/LFU layer selection or dynamic pin-count flag);
+  prefetch/prediction/disk tier, remaining raw GGML types, and real-architecture adapters remain
+  deferred. Mixed vs all-legacy logits are not bit-exact (bounds above); CPU/GPU parity remains on
+  shared host routing semantics. Startup preload cost scales with `P*E*slot_bytes`; no new buffers
+  or planner VRAM math.

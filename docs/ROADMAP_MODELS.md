@@ -159,12 +159,13 @@ IQ3 end-of-table probes 255/511/256, odd-block rows) prefill 0.00090-0.00232 / d
 0.00085-0.00351 (argmax 7/7); fast sweep worst 4.334e-4 unchanged. CPU-only tests add batch-2
 handcrafted finiteness/exact-value checks (including negative-scale and IQ3 boundary probes) and
 extend the IQ table layout/WGSL-constant, slot padding, raw copy, ALL/name/mapping,
-Auto/Raw resolution (all 24 + error names) and fast IQ fixture nibble tests. Final workspace
-(with background autosave): **565 unit/integration tests + 2 `loki-io` doctests = 567 passing
-test cases, 2 ignored helpers** (engine 336 passed + 1 ignored; GGUF 75 passed + 1 ignored
-microbenchmark; CLI 13; tokenizer 7; registry 4; server 56; loki-io 74); RTX 4080 zero skips;
-`LOKI_GPU_ADAPTER=__no_such_adapter__` emits 82 skip lines with all tests passing, including the
-2 new CPU-only batch-2 tests. Deferred: remaining GGML types (TQ1_0/TQ2_0/PTQ1_0/NVFP4/legacy
+Auto/Raw resolution (all 24 + error names) and fast IQ fixture nibble tests. Final workspace at
+batch-2 merge (with background autosave): **565 unit/integration tests + 2 `loki-io` doctests =
+567 passing test cases, 2 ignored helpers** (engine 336 passed + 1 ignored; GGUF 75 passed + 1
+ignored microbenchmark; CLI 13; tokenizer 7; registry 4; server 56; loki-io 74); RTX 4080 zero
+skips; `LOKI_GPU_ADAPTER=__no_such_adapter__` emits 82 skip lines at that point with all tests
+passing, including the 2 new CPU-only batch-2 tests. (After Phase 2C-1: 576 + 2 doctests = 578,
+engine 347 passed + 1 ignored, 87 skip lines — see the Phase 2C-1 update below.) Deferred: remaining GGML types (TQ1_0/TQ2_0/PTQ1_0/NVFP4/legacy
 IQ4_NL_* etc.), real batch-2 checkpoint benchmarks.
 
 **Update - Phase 2B-2 implemented (see `docs/MOE_GPU.md` Phase 2B-2 section):** layer-aligned
@@ -181,8 +182,37 @@ transition/rewind, full-GPU forward_from_hidden+poison, and Auto prompt-cache/sn
 coverage. Fast vs legacy logits measured within 4.334e-4 worst across all 41 storage cases x
 f16/int8 KV (route weights 2.98e-8 edge / 5.96e-8 stress; GPU exp/sum order differs; fast-vs-fast
 bit-exact across shard layouts);
-synthetic bench auto vs off recorded in `docs/MOE_GPU.md`; remaining 2C: layer-pinned partial fast
-path, MoE MD batching, LFU/prefetch/disk tier, multi-pair kernels.
+synthetic bench auto vs off recorded in `docs/MOE_GPU.md`; 2C-1 layer-pinned partial fast path
+was subsequently implemented (see next update); remaining 2C: MoE MD batching, LFU/prefetch/disk
+tier, multi-pair kernels.
+
+**Update - Phase 2C-1 implemented (layer-pinned partial fast path; see
+`docs/MOE_PHASE2C_DESIGN.md` and `docs/MOE_GPU.md` Phase 2C-1 section):** `MoeCachePlan`
+`pinned_layers`/`pinned_slots` + deterministic prefix `P = min((wanted-1)/E, gpu_layers-1,
+MAX_MOE_SHARDS*(cap/E))`, block-mapped static slots (global slot may differ from key), pinned
+slots never free-list/LRU/evicted, `preload_pinned()` + eager `GpuMoe::new` preload (no new
+buffers/VRAM), `pinned_ready`/`fast_prefix_layers`, `legacy_wave_cap()` capped to `D` (D=1 safe),
+`forward_moe_mixed`/`moe_batch_mixed` dispatch (no WGSL/pipeline/param/planner-math/raw changes),
+optional `MoeCacheStats.pinned_layers`/`pinned_slots` (`/props`), `--moe-fast-path off` disables
+pinning/preload, `moe_cache_bench` phase `2C-1` + pinned fields. Tests: 11 new (6 CPU `moe_cache`
+plan/property/preload/LRU-oracle/wave-cap/serde; 4 RTX GPU `tests_pinned` packed f16 + raw
+Q4_K/Q6_K/Q8_0/IQ2_S/Q6_K solo counters/parity, chunked prefill+verify f16/int8 KV D=1 stress,
+hybrid suffix + forced multishard vs single-shard same-P/D bit-exact, poison/int8 snapshot/two
+concurrent slots vs reference/Off same budget; 1 RTX engine 3-layer 1-MiB fixture `P=2,D=5` Auto
+vs Off tokens/stats/prompt-cache/snapshot), plus planner partial bound and serve `/props` pinned
+field assertions inside existing tests. Measured synthetic solo mixed vs Off diffs
+2.4e-7..1.2e-5 (bound 2e-3 + argmax equal); multishard vs single-shard partial bit-exact;
+mid bench Auto vs Off tokens identical, prefill 30.70 vs 39.02 ms (50% cache) / 36.80 vs 39.86 ms
+(25%), decode wall 83.88 vs 85.05 ms / 98.52 vs 100.62 ms, pure decode 303.4 vs 325.0 /
+256.3 vs 263.2 tok/s (honest remaining-legacy dynamic-slot tradeoff; synthetic only). Final
+workspace: **576 unit/integration tests + 2 `loki-io` doctests = 578 passing test cases, 2 ignored
+helpers** (engine 347 passed + 1 ignored; GGUF 75 passed + 1 ignored microbenchmark; CLI 13;
+tokenizer 7; registry 4; server 56; loki-io 74); RTX 4080 zero skips;
+`LOKI_GPU_ADAPTER=__no_such_adapter__` emits 87 skip lines with all tests passing; dense/paged
+regression (release `loki.exe` Qwen2.5-0.5B GPU f16 32-token SHA-256
+`0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30`, paged smoke byte-identical
+to dense) passes. Remaining deferred: 2C-2 multi-pair kernels, 2C-3 MoE MD batching,
+LFU/prefetch/disk tier, remaining GGML types, real-model benchmarks/arch adapters.
 
 **Update - Phase 2B-1 implemented (with audit follow-ups; see `docs/MOE_GPU.md` Phase 2B-1
 section):** added lock-free `MoePerfStats` counters
@@ -210,10 +240,10 @@ fallback 5.162/5.190/5.140 ms/tok with 16/188/166 real stalls (honest 1-slot rin
 fully resident decode within ±5% noise / small gains (mid raw 2.176 -> 2.095 -> 2.025 ms/tok)
 because host router readback sync and dense attention dominate; multi-slot mid e2e 341 -> 388 ->
 377 tok/s at 1 slot, 465 -> 522 -> 522 at 4 slots, with pure decode (`completion/sum(slot
-decode_ms)`) reported separately. 2B-2 device routing/resident fast path is covered by the
-update above; remaining 2C items: layer-pinned partial fast path, MoE MD/coordinator batching,
-LFU/prefetch/disk expert tier, real-model benchmarks/arch adapters. The `qwen3moe`/`mixtral`
-host-routed path is otherwise unchanged.
+decode_ms)`) reported separately. 2B-2 device routing/resident fast path and 2C-1 layer-pinned
+partial fast path are covered by the updates above; remaining 2C items: 2C-2 multi-pair kernels,
+2C-3 MoE MD/coordinator batching, LFU/prefetch/disk expert tier, real-model benchmarks/arch
+adapters. The `qwen3moe`/`mixtral` host-routed path is otherwise unchanged.
 
 ## Target list
 

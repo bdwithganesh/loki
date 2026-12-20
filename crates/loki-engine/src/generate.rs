@@ -9478,6 +9478,155 @@ mod moe_audit_tests {
     }
 
     #[test]
+    fn moe_gpu_pinned_partial_fast_path_engine_and_prompt_cache() {
+        use crate::test_support::{write_tiny_moe_model, TinyMoeSpec};
+        use loki_gguf::GgmlType;
+
+        if !crate::gpu::gpu_test_available() {
+            eprintln!(
+                "skipping moe_gpu_pinned_partial_fast_path_engine_and_prompt_cache: no usable wgpu adapter"
+            );
+            return;
+        }
+        let _serial = crate::gpu::GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut spec = TinyMoeSpec::small("qwen3moe", GgmlType::F32);
+        spec.n_layer = 3;
+        let (model, _gguf, cfg) = write_tiny_moe_model("moe-pinned-engine", &spec);
+        assert_eq!(cfg.n_layer, 3);
+        let root = model.parent().unwrap().to_path_buf();
+        let prompt: Vec<u32> = (0..40).map(|i| ((i * 7 + 3) % 60) as u32).collect();
+        let req = moe_request(prompt.clone(), 8);
+        // 1 MiB pool / 49152 B slot = 21 slots of 24 keys -> P=2, D=5.
+        let base = EngineOptions {
+            moe_expert_cache_mib: Some(1),
+            ..moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16)
+        };
+        let off = Engine::load(
+            &model,
+            EngineOptions {
+                moe_fast_path: MoeFastPath::Off,
+                ..base.clone()
+            },
+        )
+        .unwrap();
+        let auto = Engine::load(
+            &model,
+            EngineOptions {
+                moe_fast_path: MoeFastPath::Auto,
+                ..base.clone()
+            },
+        )
+        .unwrap();
+        assert_eq!(auto.info().backend, off.info().backend);
+        let st_auto_start = auto.moe_cache_stats().expect("GPU MoE stats");
+        assert_eq!(st_auto_start.slots, 21, "{st_auto_start:?}");
+        assert_eq!(st_auto_start.keys, 24, "{st_auto_start:?}");
+        assert_eq!(st_auto_start.pinned_layers, Some(2), "{st_auto_start:?}");
+        assert_eq!(st_auto_start.pinned_slots, Some(16), "{st_auto_start:?}");
+        assert_eq!(st_auto_start.resident, 16, "{st_auto_start:?}");
+        assert_eq!(st_auto_start.misses, 16, "{st_auto_start:?}");
+        assert_eq!(st_auto_start.uploads, 16, "{st_auto_start:?}");
+        assert_eq!(st_auto_start.waves, 0, "{st_auto_start:?}");
+        assert!(st_auto_start.poisoned.is_none(), "{st_auto_start:?}");
+        let st_off_start = off.moe_cache_stats().unwrap();
+        assert_eq!(st_off_start.slots, 21, "{st_off_start:?}");
+        assert_eq!(st_off_start.keys, 24, "{st_off_start:?}");
+        assert_eq!(st_off_start.pinned_layers, Some(0), "{st_off_start:?}");
+        assert_eq!(st_off_start.pinned_slots, Some(0), "{st_off_start:?}");
+        assert_eq!(st_off_start.resident, 0, "{st_off_start:?}");
+        assert_eq!(st_off_start.misses, 0, "{st_off_start:?}");
+        assert_eq!(st_off_start.uploads, 0, "{st_off_start:?}");
+
+        let out_off = off.generate_text(&req).unwrap();
+        let out_auto = auto.generate_text(&req).unwrap();
+        assert_eq!(out_auto.tokens.len(), 8);
+        assert_eq!(
+            out_auto.tokens, out_off.tokens,
+            "partial pinned Auto vs Off greedy tokens"
+        );
+        let perf = auto.moe_perf_stats().unwrap();
+        assert!(perf.fast_calls > 0, "{perf:?}");
+        assert_eq!(perf.fast_layers, 2 * perf.fast_calls, "{perf:?}");
+        assert_eq!(perf.fast_submits, perf.fast_calls, "{perf:?}");
+        assert!(perf.router_syncs > 0, "{perf:?}");
+        assert_eq!(perf.router_syncs, perf.fast_calls, "{perf:?}");
+        assert_eq!(perf.ffn_submits, perf.fast_calls, "{perf:?}");
+        let off_perf = off.moe_perf_stats().unwrap();
+        assert_eq!(off_perf.fast_calls, 0, "{off_perf:?}");
+        assert_eq!(off_perf.fast_layers, 0, "{off_perf:?}");
+        assert_eq!(off_perf.fast_submits, 0, "{off_perf:?}");
+        let st_auto = auto.moe_cache_stats().unwrap();
+        assert_eq!(st_auto.pinned_layers, Some(2));
+        assert_eq!(st_auto.pinned_slots, Some(16));
+        assert!(st_auto.evictions > 0, "{st_auto:?}");
+        assert_eq!(st_auto.uploads, st_auto.misses, "{st_auto:?}");
+        assert!(st_auto.poisoned.is_none(), "{st_auto:?}");
+
+        // Prompt-cache repeat + slot snapshot save/erase/restore still work on
+        // the partial pinned Auto engine.
+        let auto_cache = Engine::load(
+            &model,
+            EngineOptions {
+                prompt_cache: true,
+                moe_fast_path: MoeFastPath::Auto,
+                ..base.clone()
+            },
+        )
+        .unwrap();
+        let cache_req = moe_request(prompt.clone(), 8);
+        let cache_first = auto_cache.generate_text(&cache_req).unwrap();
+        assert_eq!(cache_first.tokens, out_off.tokens);
+        let perf_first = auto_cache.moe_perf_stats().unwrap();
+        assert!(perf_first.fast_calls > 0, "{perf_first:?}");
+        assert_eq!(perf_first.fast_layers, 2 * perf_first.fast_calls);
+        let cache_repeat = auto_cache.generate_text(&cache_req).unwrap();
+        assert!(
+            cache_repeat.stats.cached_prompt_tokens > 0,
+            "partial pinned prompt cache not reused: {:?}",
+            cache_repeat.stats
+        );
+        assert_eq!(cache_repeat.tokens, cache_first.tokens);
+        let snap = root.join("pinned-slot.lokikv");
+        let saved_tokens = auto_cache.slot_statuses()[0].cached_tokens;
+        assert!(saved_tokens >= prompt.len());
+        let saved_info = auto_cache.save_slot_to(0, &snap).unwrap();
+        assert_eq!(saved_info.tokens, saved_tokens);
+        auto_cache.erase_slot_cache(0).unwrap();
+        assert_eq!(auto_cache.slot_statuses()[0].cached_tokens, 0);
+        let after_erase = auto_cache.generate_text(&cache_req).unwrap();
+        assert_eq!(after_erase.stats.cached_prompt_tokens, 0);
+        assert_eq!(after_erase.tokens, cache_first.tokens);
+        let restored_info = auto_cache.restore_slot_from(0, &snap).unwrap();
+        assert_eq!(restored_info.tokens, saved_tokens);
+        let before_restored_fast = auto_cache.moe_perf_stats().unwrap();
+        let after_restore = auto_cache.generate_text(&cache_req).unwrap();
+        assert!(
+            after_restore.stats.cached_prompt_tokens > 0,
+            "restored partial pinned prompt cache not reused: {:?}",
+            after_restore.stats
+        );
+        assert_eq!(after_restore.tokens, cache_first.tokens);
+        let after_restored_fast = auto_cache.moe_perf_stats().unwrap();
+        assert!(
+            after_restored_fast.fast_calls > before_restored_fast.fast_calls,
+            "restored partial pinned decode did not use the fast prefix"
+        );
+        assert_eq!(
+            after_restored_fast.fast_layers,
+            2 * after_restored_fast.fast_calls
+        );
+        let st_cache = auto_cache.moe_cache_stats().unwrap();
+        assert_eq!(st_cache.pinned_layers, Some(2));
+        assert_eq!(st_cache.pinned_slots, Some(16));
+        assert_eq!(st_cache.slots, 21);
+        assert!(st_cache.poisoned.is_none(), "{st_cache:?}");
+        assert_eq!(st_cache.uploads, st_cache.misses);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn moe_gpu_engine_poisoned_stats_and_serialized_schema() {
         if !crate::gpu::gpu_test_available() {
             eprintln!(

@@ -200,17 +200,20 @@ writes `%TEMP%\loki-synth-moe-q4k-bench.gguf`, 11,118,848 bytes):
     reference; prompt-cache repeat/erase; slot snapshot save/erase/restore; speculative
     prompt-lookup decoding uses grouped `verify_batch` and produces identical tokens.
 
-Full workspace (including Phase 2A/2B-1/2B-2 + AVX-512/native I/O/paged KV + low-bit + batch-2
-raw + background autosave): 565 unit/integration tests pass + 2 `loki-io` doctests = 567 passing
-test cases (GGUF 75 passed + 1 ignored microbenchmark, CLI 13, tokenizer 7, engine 336 passed of
-337 + 1 ignored bench helper, registry 4, server 56, loki-io 74; this includes the 13 CPU MoE
+Full workspace (including Phase 2A/2B-1/2B-2/2C-1 + AVX-512/native I/O/paged KV + low-bit + batch-2
+raw + background autosave): 576 unit/integration tests pass + 2 `loki-io` doctests = 578 passing
+test cases (GGUF 75 passed + 1 ignored microbenchmark, CLI 13, tokenizer 7, engine 347 passed of
+348 + 1 ignored bench helper, registry 4, server 56, loki-io 74; this includes the 13 CPU MoE
 tests above,
 34 background-autosave engine tests and 2 serve admission tests, 23 raw-expert/audit tests
 from the raw branch, 18 Phase 2B-1
 instrumentation/synthetic-fixture/upload-ring tests, 18 Phase 2B-2 tests, 1 low-bit GPU test
-(`moe_gpu_fast_lowbit_hybrid_snapshot_and_poison`), 6 low-bit CPU-only review tests and 2 batch-2
-CPU-only handcrafted-block tests, extending raw fixture coverage to 24 raw types / 39 RAW_CASES /
-41 fast storage cases; 2 ignored helpers total); all existing 397 tests from `40ccd0c` pass
+(`moe_gpu_fast_lowbit_hybrid_snapshot_and_poison`), 6 low-bit CPU-only review tests, 2 batch-2
+CPU-only handcrafted-block tests, and Phase 2C-1's 11 new tests (6 CPU-only `moe_cache`, 4 RTX
+GPU `tests_pinned`, 1 GPU engine integration; plus planner/serve assertions inside existing
+tests), extending raw fixture coverage to 24 raw types / 39 RAW_CASES / 41 fast storage cases;
+2 ignored helpers total; RTX 4080 zero skips, no-adapter 87 skip lines); all existing 397 tests
+from `40ccd0c` pass
 unchanged, including
 the RTX 4080 GPU MoE tests (which use `Runner::prefill_batch`/hybrid CPU prefix as the oracle and
 still pass because the grouped CPU path is bit-exact with the old per-token path).

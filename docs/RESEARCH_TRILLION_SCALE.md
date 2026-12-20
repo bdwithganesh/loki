@@ -189,11 +189,14 @@ kernels are unbenchmarked and described as correctness-first f32 loops); CPU qua
 correctness-first AVX2+FMA (all 34 GGML types) at ~10-25 GB/s effective; GPU MoE Phase 1/2A/2B has 24 raw GGML
 expert types (Q4_K/Q5_K/Q6_K/Q8_0/Q4_0/Q5_0, low-bit Q2_K/Q3_K/MXFP4/IQ2_XXS/IQ2_XS/IQ2_S/IQ4_XS/IQ1_S/IQ1_M, and
 batch-2 Q4_1/Q5_1/Q8_1/Q8_K/Q2_0/Q1_0/IQ4_NL/IQ3_XXS/IQ3_S),
-LRU cache, host-routed per-layer execution with a Phase 2B-2 device-routed resident fast path, no MD batching for MoE,
+LRU cache, host-routed per-layer execution with a Phase 2B-2 device-routed resident fast path and a Phase 2C-1
+layer-pinned partial prefix fast path (eagerly preloaded static layer blocks + legacy suffix; no MD batching for MoE),
 no hybrid CPU expert execution, no MTP/DFlash/DSpark, no real-arch adapters, no MoE KV paging. Phase 2B-1
-(perf counters, synthetic bench, faster raw kernels, upload ring) and Phase 2B-2 are implemented and merged to master;
-remaining formats (TQ1_0/TQ2_0 ternary, PTQ1_0, NVFP4, legacy IQ4_NL_* repacked ids, etc.) and 2C tiering
-remain deferred (`docs/MOE_GPU.md`).
+(perf counters, synthetic bench, faster raw kernels, upload ring), Phase 2B-2, and Phase 2C-1 are implemented
+(on branch `feat/moe-2c-pinned` for 2C-1; see `docs/MOE_PHASE2C_DESIGN.md`); remaining formats
+(TQ1_0/TQ2_0 ternary, PTQ1_0, NVFP4, legacy IQ4_NL_* repacked ids, etc.) and remaining 2C items
+(2C-2 multi-pair kernels, 2C-3 MoE MD batching, trace-driven LFU/hot-set policy, disk tier) remain deferred
+(`docs/MOE_GPU.md`).
 
 | Technique | Loki component / change | Dependency / effort | Effect toward 150 tok/s | Verdict |
 |---|---|---|---|---|
@@ -202,7 +205,8 @@ remain deferred (`docs/MOE_GPU.md`).
 | **Hybrid CPU+GPU expert execution without PCIe copies** | GPU: attention/router/shared/hot experts; CPU: cold experts computed in place from mmap/RAM; only activations cross PCIe | Needs CPU kernel speedups + real-arch adapter + scheduler; high effort | RAM 55 GB/s is 2.5× better than PCIe 22 GB/s and current ring 4.5 GB/s; essential for 300B+ models | **Top 3** |
 | **CPU kernels: AVX-512/VNNI, fused gate+up, multi-token row reuse** | Refactor `quant.rs`/`cpu_moe.rs`: per-expert grouped decode, exact-order multi-token verify reuse, 7950X AVX-512 paths | Medium; must preserve bit-exact oracle rules | Raises effective CPU BW from ~10–25 to ≥35–45 GB/s; unlocks 42–90 tok/s on 35B-A3B R=1 | **Top 3** |
 | **Multi-pair/dev kernels + unique-expert dedupe + MTP/DFlash/DSpark** | Verify pass groups pairs by expert, decodes each unique expert once for all K rows; drafter adapters for model-provided MTP/DFlash/DSpark heads; cost-aware draft selection | Needs 2B-2 dev kernels + real-arch MTP ports; medium-high | 1.5–2.2× on Qwen4/A3B class (f_ex≈0.30) at p=0.7–0.9; only ≥1.1–1.3× on 1T-A32B unless p≥0.9 or coactivation | **Top 5** |
-| **Hot-set pinning + LFU/LRU + layer-pinned partial fast path (2C)** | Cache policy in `moe_cache.rs`, per-layer static blocks + LRU remainder, trace counters | Needs 2B-2 kernels + real traces; medium | +10–30 pp traffic-weighted hit → largest sensitivity in the model (see h table) | **Top 5** |
+| **Layer-pinned partial fast path (2C-1)** | Deterministic GPU-layer prefix pinned in static blocks + eager preload + mixed solo/batch dispatch; remaining layers legacy over `D` dynamic slots | Implemented (branch `feat/moe-2c-pinned`, `docs/MOE_PHASE2C_DESIGN.md`) | Partial caches run pinned prefix device-routed from token 0; synthetic mid 50% prefill 30.70 vs 39.02 ms, decode wall 83.88 vs 85.05 ms (pure decode 303 vs 325 tok/s; remaining-legacy dynamic-slot tradeoff); multishard vs single-shard bit-exact; no real-model claim | **Done (2C-1)** |
+| **Hot-set pinning + LFU/LRU (2C remaining)** | Cache policy in `moe_cache.rs`, trace counters | Needs real traces; medium | +10–30 pp traffic-weighted hit → largest sensitivity in the model (see h table) | **Top 5 (2C-1 deterministic prefix done; trace-driven LFU/hot-set policy still deferred)** |
 | **MoE MD / multi-slot batching** | Shared arena + coordinator + batched expert waves (2C) | Medium-high; throughput only | 1.1–1.5× aggregate (dedupe u(B) 5–17% for B=8–32) but latency/user worsens; good for aggregate throughput, not single-stream 150 | Later |
 | **KV compression & sparse attention** | int8 already; add FP8/FP4 or PolarQuant-style KV; arch-specific MLA/DSA/CSA/MSA/GDN/KDA kernels | Real-arch dependent; high | At 32K, Kimi-K2 MLA BF16 KV costs 2.30 GB/token (68% of 150-tok/s budget); FP4/sparse cuts 2–79× | Required for long-ctx 150 tok/s |
 | **NVMe expert tier / prefetch (`loki-io` + page cache)** | Cold-expert backing store, prefill/long-tail loading, overlapped prefetch | Medium; infra exists | Cold start + 300B+ models only; steady-state miss budget is <0.1–1.8% → not a decode booster | Low priority for 150 tok/s |
@@ -217,7 +221,7 @@ remain deferred (`docs/MOE_GPU.md`).
    TQ1_0/TQ2_0 ternary, PTQ1_0 and NVFP4.
 3. **Hybrid CPU+GPU expert execution** (no expert-weight PCIe copies) with AVX-512/VNNI CPU kernels and Qwen4-35B-A3B
    as the first real target; target ≥60 tok/s R=1 and ≥100 tok/s with MTP.
-4. **Real traces → hot-set policy** (LFU/pinning/layer-pinned fast path); measure traffic-weighted hit rate h at 8–12 GB
+4. **Real traces → hot-set policy** (LFU/pinning; 2C-1 deterministic layer-pinned prefix implemented, trace-driven selection still open); measure traffic-weighted hit rate h at 8–12 GB
    cache on Qwen4 and on a 300B+ model; feed h back into the calculator. This decides whether 150 tok/s on 35B-A3B is real.
 5. **Built-in MTP/DFlash/DSpark draft integration + unique-expert multi-pair kernels + cost-aware draft selection**;
    measure u(K) and break-even acceptance rather than assuming an R× multiplier.

@@ -1,4 +1,4 @@
-//! Synthetic MoE GPU benchmark (Phase 2B).
+//! Synthetic MoE GPU benchmark (Phase 2B/2B-1/2B-2/2C-1).
 //!
 //! All fixtures are synthetic `qwen3moe` GGUFs (byte ASCII tokenizer, dense
 //! F16 attention/router, mixed raw Q4_K gate/up + Q6_K down experts) written
@@ -13,7 +13,8 @@
 //! `--runs N`, `--prompt-len N`, `--decode-tokens N`, `--context N`,
 //! `--fixture-dir DIR`, `--json`, `--fast-path auto|off` (Phase 2B-2: `auto`
 //! uses the device-routed resident fast path once the layer-aligned cache is
-//! complete; `off` forces the legacy host-routed path).
+//! complete; Phase 2C-1: `auto` also pins/preloads a layer prefix on partial
+//! caches; `off` forces the legacy host-routed path with no pinning).
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -206,6 +207,8 @@ fn cache_delta(before: &MoeCacheStats, after: &MoeCacheStats) -> MoeCacheStats {
         gate_type: after.gate_type.clone(),
         down_type: after.down_type.clone(),
         slot_bytes: after.slot_bytes,
+        pinned_layers: after.pinned_layers,
+        pinned_slots: after.pinned_slots,
         upload_ring_slots: after.upload_ring_slots,
         upload_ring_bytes: after.upload_ring_bytes,
         poisoned: after.poisoned.clone(),
@@ -592,8 +595,10 @@ fn run() -> Result<(), String> {
             );
             let med_plan_ms = median(records.iter().map(|r| ms(r.perf.host_plan_ns)).collect());
             let first = &records[0].cache;
+            let pinned_layers = initial_cache.pinned_layers.unwrap_or(0);
+            let pinned_slots = initial_cache.pinned_slots.unwrap_or(0);
             let label = format!(
-                "SYNTHETIC preset={} mode={} format={} fast_path={} slots={} cache_frac={}% pool_mib={} requested_pool_slots={} effective_pool_slots={}/{} upload_ring={}slots/{}KiB total_cache_mib={:.2} key_bytes={}",
+                "SYNTHETIC preset={} mode={} format={} fast_path={} slots={} cache_frac={}% pool_mib={} requested_pool_slots={} effective_pool_slots={}/{} pinned_layers={} pinned_slots={} upload_ring={}slots/{}KiB total_cache_mib={:.2} key_bytes={}",
                 spec.name,
                 mode,
                 cli.format,
@@ -604,6 +609,8 @@ fn run() -> Result<(), String> {
                 target_slots,
                 initial_cache.slots,
                 initial_cache.keys,
+                pinned_layers,
+                pinned_slots,
                 ring_slots,
                 ring_bytes / 1024,
                 total_cache_mib,
@@ -669,6 +676,8 @@ fn run() -> Result<(), String> {
                     "upload_ring_bytes": ring_bytes,
                     "total_cache_mib": total_cache_mib,
                     "keys": initial_cache.keys,
+                    "pinned_layers": pinned_layers,
+                    "pinned_slots": pinned_slots,
                     "slot_bytes": slot_bytes,
                     "prompt_tokens": records[0].prompt_tokens,
                     "prompt_tokens_per_slot": prompt_tokens.len(),
@@ -728,7 +737,7 @@ fn run() -> Result<(), String> {
             serde_json::to_string_pretty(&json!({
                 "tool": "moe_cache_bench",
                 "synthetic": true,
-                "phase": "2B-2",
+                "phase": "2C-1",
                 "results": json_results,
             }))
             .map_err(|e| e.to_string())?

@@ -3159,6 +3159,7 @@ impl GpuShared {
             })?;
             let moe = GpuMoe::new(
                 &shared.device,
+                &shared.queue,
                 &shared.cfg,
                 storage,
                 num_layers,

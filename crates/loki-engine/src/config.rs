@@ -142,15 +142,19 @@ impl std::fmt::Display for MoeExpertFormat {
     }
 }
 
-/// Execution strategy for GPU MoE expert FFN (Phase 2B-2).
+/// Execution strategy for GPU MoE expert FFN (Phase 2B-2 + Phase 2C-1).
 ///
-/// * `Auto` (default): when the plan is layer-aligned, the entire expert key
-///   space is resident (`complete`), routing/kernels fit the device-routing
-///   limits and the feature is enabled, run device-side routing (`moe_route`)
-///   plus device-addressed expert kernels in a single encoder per token/chunk.
-///   Otherwise use the host-routed legacy path.
+/// * `Auto` (default): routing/kernels fit the device-routing limits and the
+///   plan is eligible, run device-side routing (`moe_route`) plus
+///   device-addressed expert kernels: for a complete layer-aligned cache all
+///   GPU layers run in a single encoder per token/chunk; when the full key
+///   space does not fit but at least one whole layer plus one dynamic slot
+///   fits, a deterministic prefix of GPU layers is pinned and preloaded and
+///   runs device-routed while the remaining layers use the host-routed legacy
+///   path (mixed call). Otherwise use the host-routed legacy path.
 /// * `Off`: always use the host-routed legacy path (bit-identical to Phase
-///   2B-1; used by tests and A/B benchmarking).
+///   2B-1; used by tests and A/B benchmarking); disables partial pinning and
+///   eager preload.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
 )]

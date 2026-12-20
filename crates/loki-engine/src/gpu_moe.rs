@@ -22,7 +22,7 @@ use crate::moe::{plan_layer_routes, MoeLayerRoutes};
 #[cfg(test)]
 use crate::moe_cache::ExpertSlotLayout;
 use crate::moe_cache::{
-    copy_expert_raw, expert_tensors, pack_expert, plan_expert_cache_storage, ExpertCache,
+    copy_expert_raw, expert_tensors, pack_expert, plan_expert_cache_storage_pinned, ExpertCache,
     ExpertStorageMode, MoeCachePlan, MoeCacheStats, MoePoolLimits, RawQuantType,
     MOE_RAW_TABLES_BYTES,
 };
@@ -691,6 +691,10 @@ pub(crate) struct GpuMoe {
     /// Set once the complete layer-aligned cache is resident/uploaded (never
     /// cleared; poisoned caches fail at `ensure_healthy` first).
     fast_ready: AtomicBool,
+    /// True once a layer-pinned partial plan has been eagerly preloaded
+    /// (always false for non-partial plans; poisoned caches fail at
+    /// `ensure_healthy` first).
+    pinned_ready: AtomicBool,
     /// Routed expert-pair hits accounted by fast-path calls (added to
     /// `MoeCacheStats.hits` so `/props` hit counters stay meaningful).
     fast_hits: AtomicU64,
@@ -713,8 +717,10 @@ pub(crate) fn moe_fast_dims_ok(cfg: &ModelConfig) -> bool {
 }
 
 impl GpuMoe {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         cfg: &ModelConfig,
         storage: ExpertStorageMode,
         gpu_layers: usize,
@@ -747,8 +753,18 @@ impl GpuMoe {
         };
         #[cfg(not(test))]
         let pool_limits = pool_limits_base;
-        let plan =
-            plan_expert_cache_storage(cfg, storage, gpu_layers, cache_budget_bytes, pool_limits)?;
+        // Auto mode with supported routing dims may pin a deterministic prefix
+        // of GPU layers when the full key space does not fit; `Off` keeps the
+        // legacy equal-split plan with no preload/fast prefix.
+        let allow_partial_pin = fast_path == MoeFastPath::Auto && moe_fast_dims_ok(cfg);
+        let plan = plan_expert_cache_storage_pinned(
+            cfg,
+            storage,
+            gpu_layers,
+            cache_budget_bytes,
+            pool_limits,
+            allow_partial_pin,
+        )?;
         let first_layer = cfg.n_layer - gpu_layers;
 
         let align = limits.min_uniform_buffer_offset_alignment as usize;
@@ -1024,7 +1040,47 @@ impl GpuMoe {
                 mapped_at_creation: false,
             }));
         }
-        let cache = ExpertCache::new(plan.clone());
+        let mut cache = ExpertCache::new(plan.clone());
+        let mut pack_scratch = vec![0u8; slot_bytes as usize];
+        // Eagerly preload the pinned layer prefix into its dedicated static
+        // slots so pinned layers are device-routed from token 0 (no lazy
+        // per-layer readiness, no history-dependent dispatch transitions).
+        // Reuses the pool buffers and pack scratch: no extra GPU allocations.
+        if plan.is_partial_pinned() {
+            let misses = cache
+                .preload_pinned()
+                .map_err(|e| format!("MoE pinned expert preload failed: {e}"))?;
+            for miss in misses {
+                let pinned_layer = miss.key / plan.n_expert;
+                let source_layer = first_layer + pinned_layer as usize;
+                let expert = (miss.key % plan.n_expert) as usize;
+                let pack_result = (|| -> Result<(), EngineError> {
+                    let tensors = expert_tensors(&source, source_layer)?;
+                    match plan.layout.storage {
+                        ExpertStorageMode::Packed(fmt) => {
+                            pack_expert(cfg, fmt, &plan.layout, expert, &tensors, &mut pack_scratch)
+                        }
+                        ExpertStorageMode::Raw(_) => {
+                            copy_expert_raw(cfg, &plan.layout, expert, &tensors, &mut pack_scratch)
+                        }
+                    }
+                })();
+                if let Err(err) = pack_result {
+                    return Err(format!(
+                        "MoE pinned expert preload failed (layer {source_layer} expert {expert}): {err}"
+                    ));
+                }
+                let shard = shards.get(miss.shard as usize).ok_or_else(|| {
+                    format!(
+                        "MoE pinned expert preload failed (layer {source_layer} expert {expert}): shard {} missing",
+                        miss.shard
+                    )
+                })?;
+                queue.write_buffer(shard, u64::from(miss.local) * slot_bytes, &pack_scratch);
+                cache.note_upload(slot_bytes);
+            }
+        }
+        let pinned_ready = plan.is_partial_pinned();
         let ring_enabled = !upload_ring_disabled();
         #[cfg(test)]
         let ring_slots = {
@@ -1059,7 +1115,7 @@ impl GpuMoe {
             source,
             state: Mutex::new(MoeCacheState {
                 experts: cache,
-                pack_scratch: vec![0u8; slot_bytes as usize],
+                pack_scratch,
                 upload_ring,
                 poisoned: None,
                 #[cfg(test)]
@@ -1087,6 +1143,7 @@ impl GpuMoe {
             max_wave_params,
             fast_path,
             fast_ready: AtomicBool::new(false),
+            pinned_ready: AtomicBool::new(pinned_ready),
             fast_hits: AtomicU64::new(0),
             perf: MoePerfAccum::default(),
         })
@@ -1118,34 +1175,69 @@ impl GpuMoe {
         stats
     }
 
-    /// Whether this context may ever take the device-routed fast path for
-    /// `cfg`: Auto mode, layer-aligned plan, routing dimensions within the
-    /// WGSL kernel limits (<=512 experts, <=64 effective top-k, at least one
-    /// expert selected), and a GPU layer block per GPU layer. Shared by
-    /// `fast_enabled` and `mark_fast_ready_if_complete` so readiness is never
-    /// published for an ineligible model.
+    /// Whether this context may ever take a device-routed fast path for
+    /// `cfg`: Auto mode, routing dimensions within the WGSL kernel limits
+    /// (<=512 experts, <=64 effective top-k, at least one expert selected),
+    /// and either a complete layer-aligned plan (one block per GPU layer) or a
+    /// layer-pinned partial plan (one block per pinned prefix layer). Shared
+    /// by `fast_enabled`, `fast_prefix_layers` and
+    /// `mark_fast_ready_if_complete` so readiness is never published for an
+    /// ineligible model.
     fn fast_plan_eligible(&self, cfg: &ModelConfig) -> bool {
         self.fast_path == MoeFastPath::Auto
-            && self.plan.layer_aligned
             && moe_fast_dims_ok(cfg)
             && self.gpu_layers >= 1
-            && self.plan.layer_blocks.len() == self.gpu_layers
+            && self.plan.layer_blocks.len() == self.plan.pinned_layers as usize
+            && ((self.plan.layer_aligned && self.plan.layer_blocks.len() == self.gpu_layers)
+                || self.plan.is_partial_pinned())
     }
 
-    /// Whether the device-routed fast path may run for this call: shared
-    /// `fast_plan_eligible` conditions plus `fast_ready` (set under the cache
-    /// lock once the layer-aligned cache is complete).
+    /// Whether the complete device-routed fast path may run for all layers:
+    /// shared `fast_plan_eligible` conditions, a complete layer-aligned plan,
+    /// plus `fast_ready` (set under the cache lock once the layer-aligned
+    /// cache is complete).
     pub(crate) fn fast_enabled(&self, cfg: &ModelConfig) -> bool {
-        self.fast_plan_eligible(cfg) && self.fast_ready.load(Ordering::Acquire)
+        self.fast_plan_eligible(cfg)
+            && self.plan.layer_aligned
+            && self.fast_ready.load(Ordering::Acquire)
+    }
+
+    /// Number of leading GPU layers that may run on the device-routed fast
+    /// path: `0` when ineligible; `gpu_layers` for a complete layer-aligned
+    /// plan once `fast_ready`; `pinned_layers` for a partial pinned plan once
+    /// its eager preload succeeded (`pinned_ready`).
+    pub(crate) fn fast_prefix_layers(&self, cfg: &ModelConfig) -> usize {
+        if !self.fast_plan_eligible(cfg) {
+            return 0;
+        }
+        if self.plan.layer_aligned {
+            if self.fast_ready.load(Ordering::Acquire) {
+                self.gpu_layers
+            } else {
+                0
+            }
+        } else if self.plan.is_partial_pinned() && self.pinned_ready.load(Ordering::Acquire) {
+            self.plan.pinned_layers as usize
+        } else {
+            0
+        }
+    }
+
+    /// Wave cap for host-routed legacy FFN waves: complete layer-aligned plans
+    /// may use every slot, while any other plan is capped to its dynamic slot
+    /// count (partial pinned plans keep static slots out of legacy waves and
+    /// must leave at least one evictable slot per wave).
+    pub(crate) fn legacy_wave_cap(&self) -> usize {
+        self.plan.legacy_wave_cap(self.wave_cap)
     }
 
     /// Publish fast readiness after a legacy wave has made a layer-aligned
     /// cache complete (called while holding the cache lock after the final
     /// uploads/submit for that wave). Uses the same eligibility predicate as
-    /// `fast_enabled`, so unsupported routing dimensions never set
-    /// `fast_ready`.
+    /// `fast_enabled` plus `layer_aligned`, so partial pinned plans and
+    /// unsupported routing dimensions never set `fast_ready`.
     pub(crate) fn mark_fast_ready_if_complete(&self, cache: &ExpertCache, cfg: &ModelConfig) {
-        if self.fast_plan_eligible(cfg) && cache.is_complete() {
+        if self.fast_plan_eligible(cfg) && self.plan.layer_aligned && cache.is_complete() {
             self.fast_ready.store(true, Ordering::Release);
         }
     }
@@ -1160,6 +1252,11 @@ impl GpuMoe {
     #[cfg(test)]
     pub(crate) fn fast_ready(&self) -> bool {
         self.fast_ready.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pinned_ready(&self) -> bool {
+        self.pinned_ready.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -1431,7 +1528,13 @@ impl MoeRunnerState {
         // plan is eligible; ineligible plans never enter the fast path.
         let stride = moe.param_stride;
         let mut fast_bytes = vec![0u8; fast_params_bytes as usize];
-        if moe.plan.layer_aligned && moe.plan.layer_blocks.len() == moe.gpu_layers {
+        // Fill static fast blocks for pinned layers (complete layer-aligned
+        // plans fill every GPU layer; partial pinned plans fill 0..P and leave
+        // the remaining blocks zero, unused by the fast prefix).
+        if moe.plan.pinned_layers > 0
+            && moe.plan.layer_blocks.len() == moe.plan.pinned_layers as usize
+            && moe.plan.pinned_layers as usize <= moe.gpu_layers
+        {
             let layout = moe.plan.layout;
             let e = cfg.n_embd as u32;
             let ffe = cfg.n_ff_expert as u32;
@@ -1457,12 +1560,12 @@ impl MoeRunnerState {
             let batch_ffn_out = batch
                 .map(|b| b.layout.ffn_out)
                 .unwrap_or(act_layout.ffn_out);
-            for l in 0..moe.gpu_layers {
+            for l in 0..moe.plan.layer_blocks.len() {
                 let block = moe.plan.layer_blocks[l];
                 let layer_base_word = block
                     .local_base
                     .checked_mul(layout.slot_words)
-                    .ok_or_else(|| "MoE layer-aligned base offset overflow".to_string())?;
+                    .ok_or_else(|| "MoE layer block base offset overflow".to_string())?;
                 let base = 1 + 5 * l;
                 put(
                     base,
@@ -2024,6 +2127,259 @@ impl GpuRunner {
         Ok(())
     }
 
+    /// Layer-pinned partial fast solo decode: the pinned prefix layers
+    /// `0..fast_layers` run device-routed (route + gate_up_dev/down_dev +
+    /// combine, zero host syncs, no cache lock) in one encoder together with
+    /// the attention/router passes of the first legacy layer; the remaining
+    /// layers `fast_layers..num_layers` run the unchanged host-routed legacy
+    /// loop. Works identically for full-GPU and hybrid (`from_hidden`) calls.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_moe_mixed(
+        &mut self,
+        shared: &Arc<GpuShared>,
+        fast_layers: usize,
+        token: u32,
+        pos: usize,
+        need_logits: bool,
+        from_hidden: Option<&[f32]>,
+    ) -> Result<(), EngineError> {
+        let cfg = &shared.cfg;
+        let n_embd = cfg.n_embd;
+        let n_expert = cfg.n_expert;
+        let n_vocab = cfg.n_vocab;
+        let topk = cfg.n_expert_used.min(n_expert);
+        let shared_moe = shared
+            .moe
+            .as_ref()
+            .ok_or_else(|| EngineError::Inference("GPU MoE shared state missing".into()))?;
+        shared_moe.ensure_healthy()?;
+        let num_layers = shared.num_layers;
+        if num_layers == 0
+            || num_layers != shared_moe.gpu_layers
+            || fast_layers == 0
+            || fast_layers >= num_layers
+            || fast_layers != shared_moe.plan.pinned_layers as usize
+            || topk == 0
+            || topk > 64
+            || n_expert > 512
+        {
+            return Err(EngineError::Inference(
+                "MoE mixed fast path called with unsupported routing/layer dimensions".into(),
+            ));
+        }
+        if let Some(hidden) = from_hidden {
+            if hidden.len() != n_embd {
+                return Err(EngineError::Inference(format!(
+                    "hidden state length {} does not match embedding width {n_embd}",
+                    hidden.len()
+                )));
+            }
+            self.write_state(pos, 0);
+            shared.queue.write_buffer(
+                &self.act,
+                shared.act_layout.x as u64 * 4,
+                bytemuck::cast_slice(hidden),
+            );
+        } else {
+            self.write_state(pos, token);
+        }
+        let stride = shared_moe.param_stride as u32;
+        let (gu_gx, gu_gy, dn_gx, dn_gy) = moe_expert_grids(&shared_moe.plan.layout, cfg);
+        let pairs = topk as u32;
+        let profile = moe_profile_enabled();
+        let perf = &shared_moe.perf;
+        {
+            let moe_runner = self.moe.as_ref().ok_or_else(|| {
+                EngineError::Inference("GPU runner has no MoE expert state".into())
+            })?;
+            let route_params = MoeRouteParams::new(
+                n_expert as u32,
+                topk as u32,
+                1,
+                shared.act_layout.router,
+                moe_runner.pairs_cap,
+                0,
+                moe_runner.pairs_cap,
+                moe_runner.pairs_cap * 2,
+                moe_runner.pairs_cap * 3,
+            );
+            shared.queue.write_buffer(
+                &moe_runner.fast_params,
+                0,
+                bytemuck::bytes_of(&route_params),
+            );
+            let mut encoder =
+                shared
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("loki-moe-mixed-decode"),
+                    });
+            if from_hidden.is_none() {
+                if let Some(embed) = &self.embed_step {
+                    Self::encode_step(&mut encoder, shared, embed);
+                }
+            }
+            for step in &self.pre_steps {
+                Self::encode_step(&mut encoder, shared, step);
+            }
+            for idx in 0..fast_layers {
+                if idx > 0 {
+                    if let Some(post) = self.post_steps.get(idx - 1) {
+                        Self::encode_step(&mut encoder, shared, post);
+                    }
+                }
+                for step in &self.layer_steps[idx] {
+                    Self::encode_step(&mut encoder, shared, step);
+                }
+                let shard = shared_moe
+                    .plan
+                    .layer_blocks
+                    .get(idx)
+                    .ok_or_else(|| {
+                        EngineError::Inference(format!("MoE fast layer block {idx} missing"))
+                    })?
+                    .shard as usize;
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("loki-moe-mixed-route"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&shared_moe.pipelines.route);
+                    pass.set_bind_group(0, &moe_runner.route_decode_bg, &[0]);
+                    pass.dispatch_workgroups(1, 1, 1);
+                }
+                let dev_bg = moe_runner.fast_decode_bgs.get(shard).ok_or_else(|| {
+                    EngineError::Inference(format!("MoE fast bind group {shard} missing"))
+                })?;
+                let gate_off = (1 + 5 * idx) as u32 * stride;
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("loki-moe-mixed-gate-up"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&shared_moe.pipelines.gate_up_dev);
+                    pass.set_bind_group(0, dev_bg, &[gate_off]);
+                    pass.dispatch_workgroups(gu_gx.max(1), gu_gy.max(1), pairs.max(1));
+                }
+                let down_off = (1 + 5 * idx + 1) as u32 * stride;
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("loki-moe-mixed-down"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&shared_moe.pipelines.down_dev);
+                    pass.set_bind_group(0, dev_bg, &[down_off]);
+                    pass.dispatch_workgroups(dn_gx.max(1), dn_gy.max(1), pairs.max(1));
+                }
+                let combine_off = (1 + 5 * idx + 3) as u32 * stride;
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("loki-moe-mixed-combine"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&shared_moe.pipelines.combine);
+                    pass.set_bind_group(0, dev_bg, &[combine_off]);
+                    pass.dispatch_workgroups(1, 1, 1);
+                }
+            }
+            // First legacy layer's attention/router pass joins the same
+            // encoder; its expert FFN then runs through the host loop below.
+            if let Some(post) = self.post_steps.get(fast_layers - 1) {
+                Self::encode_step(&mut encoder, shared, post);
+            }
+            for step in &self.layer_steps[fast_layers] {
+                Self::encode_step(&mut encoder, shared, step);
+            }
+            encoder.copy_buffer_to_buffer(
+                &self.act,
+                shared.act_layout.router as u64 * 4,
+                &moe_runner.router_staging,
+                0,
+                (n_expert * 4) as u64,
+            );
+            shared.queue.submit(Some(encoder.finish()));
+        }
+        perf.note_fast_call(fast_layers as u64);
+        perf.note_fast_submit();
+        shared_moe.note_fast_hits(fast_layers as u64 * topk as u64);
+        for idx in fast_layers..num_layers {
+            if idx > fast_layers {
+                let router_staging = &self
+                    .moe
+                    .as_ref()
+                    .expect("checked MoE state above")
+                    .router_staging;
+                let mut encoder =
+                    shared
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("loki-moe-mixed-layer-attn-router"),
+                        });
+                if let Some(post) = self.post_steps.get(idx - 1) {
+                    Self::encode_step(&mut encoder, shared, post);
+                }
+                for step in &self.layer_steps[idx] {
+                    Self::encode_step(&mut encoder, shared, step);
+                }
+                encoder.copy_buffer_to_buffer(
+                    &self.act,
+                    shared.act_layout.router as u64 * 4,
+                    router_staging,
+                    0,
+                    (n_expert * 4) as u64,
+                );
+                shared.queue.submit(Some(encoder.finish()));
+            }
+            let (logits_res, sync_ns) = time_stage(profile, || self.read_moe_router_logits(1));
+            perf.add_router_sync(sync_ns);
+            let logits = logits_res?;
+            let (routes, plan_ns) = time_stage(profile, || {
+                plan_layer_routes(&logits, 1, n_expert, cfg.n_expert_used)
+            });
+            perf.add_plan(plan_ns);
+            self.run_moe_ffn(
+                idx,
+                1,
+                &routes,
+                false,
+                shared.act_layout.norm,
+                shared.act_layout.ffn_out,
+            )?;
+        }
+        {
+            let mut encoder =
+                shared
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("loki-moe-mixed-final"),
+                    });
+            if let Some(post) = self.post_steps.last() {
+                Self::encode_step(&mut encoder, shared, post);
+            }
+            if need_logits {
+                for step in &self.out_steps {
+                    Self::encode_step(&mut encoder, shared, step);
+                }
+                encoder.copy_buffer_to_buffer(
+                    &self.act,
+                    shared.act_layout.logits as u64 * 4,
+                    &self.staging,
+                    0,
+                    (n_vocab * 4) as u64,
+                );
+            }
+            shared.queue.submit(Some(encoder.finish()));
+        }
+        self.pos = pos + 1;
+        if need_logits {
+            if let Err(e) = self.read_logits() {
+                self.pos = pos;
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
     /// Device-routed fast batched prefill/verify layers: one encoder/submit
     /// across all GPT layers; batch state/tokens were already written by
     /// `moe_batch_layers`.
@@ -2180,6 +2536,229 @@ impl GpuRunner {
         Ok(())
     }
 
+    /// Layer-pinned partial fast batched prefill/verify: pinned prefix layers
+    /// `0..fast_layers` run device-routed in one encoder together with the
+    /// attention/router ops of the first legacy layer `fast_layers`, which is
+    /// submitted once; layers `fast_layers..num_layers` then run the unchanged
+    /// host-routed legacy batch loop. Batch state/tokens were already written
+    /// by `moe_batch_layers`; caller tails (post_ops/head/verify rows) are
+    /// unchanged.
+    fn moe_batch_mixed(
+        &mut self,
+        shared: &Arc<GpuShared>,
+        fast_layers: usize,
+        b: usize,
+    ) -> Result<(), EngineError> {
+        let cfg = &shared.cfg;
+        let n_expert = cfg.n_expert;
+        let topk = cfg.n_expert_used.min(n_expert);
+        let shared_moe = shared
+            .moe
+            .as_ref()
+            .ok_or_else(|| EngineError::Inference("GPU MoE shared state missing".into()))?;
+        shared_moe.ensure_healthy()?;
+        let num_layers = shared.num_layers;
+        if b == 0
+            || b > BATCH_MAX
+            || num_layers == 0
+            || num_layers != shared_moe.gpu_layers
+            || fast_layers == 0
+            || fast_layers >= num_layers
+            || fast_layers != shared_moe.plan.pinned_layers as usize
+            || topk == 0
+            || topk > 64
+            || n_expert > 512
+        {
+            return Err(EngineError::Inference(
+                "MoE batch mixed path called with unsupported dimensions".into(),
+            ));
+        }
+        let pairs_u64 = (b as u64)
+            .checked_mul(topk as u64)
+            .ok_or_else(|| EngineError::Inference("MoE batch pairs overflow".into()))?;
+        let pairs = u32::try_from(pairs_u64)
+            .map_err(|_| EngineError::Inference("MoE batch pairs overflow".into()))?;
+        let batch = self
+            .batch
+            .as_ref()
+            .ok_or_else(|| EngineError::Inference("GPU runner has no batched state".into()))?;
+        let stride = shared_moe.param_stride as u32;
+        let (gu_gx, gu_gy, dn_gx, dn_gy) = moe_expert_grids(&shared_moe.plan.layout, cfg);
+        let profile = moe_profile_enabled();
+        let perf = &shared_moe.perf;
+        {
+            let moe_runner = self.moe.as_ref().ok_or_else(|| {
+                EngineError::Inference("GPU runner has no MoE expert state".into())
+            })?;
+            if moe_runner.fast_batch_bgs.is_empty() || moe_runner.route_batch_bg.is_none() {
+                return Err(EngineError::Inference(
+                    "MoE fast batch bind groups missing".into(),
+                ));
+            }
+            if pairs > moe_runner.pairs_cap {
+                return Err(EngineError::Inference(format!(
+                    "MoE batch pairs {pairs} exceed capacity {}",
+                    moe_runner.pairs_cap
+                )));
+            }
+            let route_params = MoeRouteParams::new(
+                n_expert as u32,
+                topk as u32,
+                b as u32,
+                batch.layout.router,
+                moe_runner.pairs_cap,
+                0,
+                moe_runner.pairs_cap,
+                moe_runner.pairs_cap * 2,
+                moe_runner.pairs_cap * 3,
+            );
+            shared.queue.write_buffer(
+                &moe_runner.fast_params,
+                0,
+                bytemuck::bytes_of(&route_params),
+            );
+            let mut encoder =
+                shared
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("loki-moe-mixed-batch"),
+                    });
+            for idx in 0..fast_layers {
+                if idx == 0 {
+                    if let Some(op) = &batch.ops_embed {
+                        Self::encode_batch_op(&mut encoder, shared, op, batch, b);
+                    }
+                    for op in &batch.ops_pre {
+                        Self::encode_batch_op(&mut encoder, shared, op, batch, b);
+                    }
+                } else {
+                    for op in &batch.post_ops[idx - 1] {
+                        Self::encode_batch_op(&mut encoder, shared, op, batch, b);
+                    }
+                }
+                for op in &batch.layer_ops[idx] {
+                    Self::encode_batch_op(&mut encoder, shared, op, batch, b);
+                }
+                if let Some(op) = batch.router_ops.get(idx) {
+                    Self::encode_batch_op(&mut encoder, shared, op, batch, b);
+                }
+                let shard = shared_moe
+                    .plan
+                    .layer_blocks
+                    .get(idx)
+                    .ok_or_else(|| {
+                        EngineError::Inference(format!("MoE fast layer block {idx} missing"))
+                    })?
+                    .shard as usize;
+                {
+                    let route_bg = moe_runner.route_batch_bg.as_ref().ok_or_else(|| {
+                        EngineError::Inference("MoE route batch bg missing".into())
+                    })?;
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("loki-moe-mixed-route-batch"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&shared_moe.pipelines.route);
+                    pass.set_bind_group(0, route_bg, &[0]);
+                    pass.dispatch_workgroups(b as u32, 1, 1);
+                }
+                let dev_bg = moe_runner.fast_batch_bgs.get(shard).ok_or_else(|| {
+                    EngineError::Inference(format!("MoE fast batch bind group {shard} missing"))
+                })?;
+                let gate_off = (1 + 5 * idx + 2) as u32 * stride;
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("loki-moe-mixed-batch-gate-up"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&shared_moe.pipelines.gate_up_dev);
+                    pass.set_bind_group(0, dev_bg, &[gate_off]);
+                    pass.dispatch_workgroups(gu_gx.max(1), gu_gy.max(1), pairs.max(1));
+                }
+                let down_off = (1 + 5 * idx + 1) as u32 * stride;
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("loki-moe-mixed-batch-down"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&shared_moe.pipelines.down_dev);
+                    pass.set_bind_group(0, dev_bg, &[down_off]);
+                    pass.dispatch_workgroups(dn_gx.max(1), dn_gy.max(1), pairs.max(1));
+                }
+                let combine_off = (1 + 5 * idx + 4) as u32 * stride;
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("loki-moe-mixed-batch-combine"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(&shared_moe.pipelines.combine);
+                    pass.set_bind_group(0, dev_bg, &[combine_off]);
+                    pass.dispatch_workgroups(b as u32, 1, 1);
+                }
+            }
+            // First legacy layer ops/router in the same encoder.
+            for op in &batch.post_ops[fast_layers - 1] {
+                Self::encode_batch_op(&mut encoder, shared, op, batch, b);
+            }
+            for op in &batch.layer_ops[fast_layers] {
+                Self::encode_batch_op(&mut encoder, shared, op, batch, b);
+            }
+            if let Some(op) = batch.router_ops.get(fast_layers) {
+                Self::encode_batch_op(&mut encoder, shared, op, batch, b);
+            }
+            encoder.copy_buffer_to_buffer(
+                &batch.act,
+                batch.layout.router as u64 * 4,
+                &moe_runner.router_staging,
+                0,
+                (b * n_expert * 4) as u64,
+            );
+            shared.queue.submit(Some(encoder.finish()));
+        }
+        perf.note_fast_call(fast_layers as u64);
+        perf.note_fast_submit();
+        shared_moe.note_fast_hits(fast_layers as u64 * pairs_u64);
+        for idx in fast_layers..num_layers {
+            if idx > fast_layers {
+                let batch = self.batch.as_ref().unwrap();
+                let staging = &self.moe.as_ref().unwrap().router_staging;
+                let mut encoder =
+                    shared
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("loki-moe-mixed-batch-layer"),
+                        });
+                for op in &batch.post_ops[idx - 1] {
+                    Self::encode_batch_op(&mut encoder, shared, op, batch, b);
+                }
+                for op in &batch.layer_ops[idx] {
+                    Self::encode_batch_op(&mut encoder, shared, op, batch, b);
+                }
+                if let Some(op) = batch.router_ops.get(idx) {
+                    Self::encode_batch_op(&mut encoder, shared, op, batch, b);
+                }
+                encoder.copy_buffer_to_buffer(
+                    &batch.act,
+                    batch.layout.router as u64 * 4,
+                    staging,
+                    0,
+                    (b * n_expert * 4) as u64,
+                );
+                shared.queue.submit(Some(encoder.finish()));
+            }
+            let (logits_res, sync_ns) = time_stage(profile, || self.read_moe_router_logits(b));
+            perf.add_router_sync(sync_ns);
+            let logits = logits_res?;
+            let (routes, plan_ns) = time_stage(profile, || {
+                plan_layer_routes(&logits, b, n_expert, cfg.n_expert_used)
+            });
+            perf.add_plan(plan_ns);
+            let layout = self.batch.as_ref().unwrap().layout;
+            self.run_moe_ffn(idx, b, &routes, true, layout.norm, layout.ffn_out)?;
+        }
+        Ok(())
+    }
+
     /// Run one MoE layer's expert FFN using host-planned routes.
     ///
     /// `batch_mode` selects the batched-prefill activation buffer/bind groups
@@ -2250,7 +2829,7 @@ impl GpuRunner {
                     .to_string(),
             ));
         }
-        let wave_cap = shared_moe.wave_cap.max(1);
+        let wave_cap = shared_moe.legacy_wave_cap();
         let layout = shared_moe.plan.layout;
         let stride = shared_moe.param_stride;
         let source_layer = shared_moe.first_layer + layer_idx;
@@ -2746,14 +3325,33 @@ impl GpuRunner {
             .as_ref()
             .ok_or_else(|| EngineError::Inference("GPU MoE shared state missing".into()))?;
         shared_moe.ensure_healthy()?;
-        // Phase 2B-2 device-routed fast path: complete layer-aligned cache.
-        if shared_moe.fast_enabled(cfg)
+        // Device-routed fast path: complete layer-aligned cache (all layers)
+        // or a layer-pinned partial cache (pinned prefix layers, mixed).
+        let fast_prefix = shared_moe.fast_prefix_layers(cfg);
+        if fast_prefix == num_layers
+            && shared_moe.fast_enabled(cfg)
             && self
                 .moe
                 .as_ref()
                 .is_some_and(|m| !m.fast_decode_bgs.is_empty())
         {
             return self.forward_moe_fast(&shared, token, pos, need_logits, from_hidden);
+        }
+        if fast_prefix > 0
+            && fast_prefix < num_layers
+            && self
+                .moe
+                .as_ref()
+                .is_some_and(|m| !m.fast_decode_bgs.is_empty())
+        {
+            return self.forward_moe_mixed(
+                &shared,
+                fast_prefix,
+                token,
+                pos,
+                need_logits,
+                from_hidden,
+            );
         }
         let profile = moe_profile_enabled();
         let perf = &shared_moe.perf;
@@ -2913,14 +3511,19 @@ impl GpuRunner {
                 .queue
                 .write_buffer(&batch.tokens_buf, 0, bytemuck::cast_slice(&token_ids));
         }
-        // Phase 2B-2 device-routed fast batch path (full-GPU complete cache).
-        if shared_moe.fast_enabled(cfg)
-            && self
-                .moe
-                .as_ref()
-                .is_some_and(|m| !m.fast_batch_bgs.is_empty() && m.route_batch_bg.is_some())
-        {
+        // Device-routed fast batch path: full-GPU complete cache (all layers)
+        // or layer-pinned partial cache (pinned prefix, mixed).
+        let fast_prefix = shared_moe.fast_prefix_layers(cfg);
+        let has_fast_batch = self
+            .moe
+            .as_ref()
+            .is_some_and(|m| !m.fast_batch_bgs.is_empty() && m.route_batch_bg.is_some());
+        if fast_prefix == num_layers && shared_moe.fast_enabled(cfg) && has_fast_batch {
             self.moe_batch_fast(shared, b)?;
+            return Ok(());
+        }
+        if fast_prefix > 0 && fast_prefix < num_layers && has_fast_batch {
+            self.moe_batch_mixed(shared, fast_prefix, b)?;
             return Ok(());
         }
         for idx in 0..num_layers {
@@ -4151,6 +4754,8 @@ mod tests_audit {
             gate_type: Some("Q4_K".into()),
             down_type: Some("Q6_K".into()),
             slot_bytes: Some(4096),
+            pinned_layers: None,
+            pinned_slots: None,
             upload_ring_slots: Some(8),
             upload_ring_bytes: Some(32768),
             poisoned: None,
@@ -9239,6 +9844,1076 @@ mod tests_ring {
                     Some("injected lowbit hybrid poison")
                 );
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests_pinned {
+        use super::*;
+        use crate::config::{KvCacheType, MoeFastPath};
+        use crate::forward::Runner;
+        use crate::moe_cache::{
+            ExpertSlotLayout, ExpertStorageMode, MoeLayerBlock, RawExpertKind, RawQuantType,
+        };
+        use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
+        use loki_gguf::GgmlType;
+
+        #[allow(clippy::too_many_arguments)]
+        fn build_shared(
+            gguf: &Arc<GgufFile>,
+            cfg: &ModelConfig,
+            cfg_fmt: GpuWeightFormat,
+            storage: ExpertStorageMode,
+            kv_type: KvCacheType,
+            slots: usize,
+            gpu_layers: usize,
+            cache_bytes: u64,
+            fast_path: MoeFastPath,
+        ) -> Arc<GpuShared> {
+            Arc::new(
+                GpuShared::new(
+                    gguf,
+                    cfg.clone(),
+                    64,
+                    cfg_fmt,
+                    gpu_layers,
+                    kv_type,
+                    slots,
+                    None,
+                    0x6162_6364_6566_6768,
+                    cache_bytes,
+                    Some(storage),
+                    fast_path,
+                )
+                .unwrap(),
+            )
+        }
+
+        fn small_layers_spec(tag: &str, n_layer: usize) -> (Arc<GgufFile>, ModelConfig) {
+            let mut spec = TinyMoeSpec::small("qwen3moe", GgmlType::F32);
+            spec.n_layer = n_layer;
+            let (gguf, cfg) = write_tiny_moe_model_in_memory(tag, &spec);
+            (Arc::new(gguf), cfg)
+        }
+
+        fn raw_partial_spec(
+            tag: &str,
+            gate: GgmlType,
+            down: GgmlType,
+        ) -> (Arc<GgufFile>, ModelConfig) {
+            let spec = TinyMoeSpec::raw_moe("qwen3moe", gate, gate, down);
+            let (gguf, cfg) = write_tiny_moe_model_in_memory(tag, &spec);
+            (Arc::new(gguf), cfg)
+        }
+
+        fn assert_off_equal_split(plan: &MoeCachePlan, wanted: u32) {
+            assert_eq!(plan.pinned_layers, 0);
+            assert_eq!(plan.pinned_slots, 0);
+            assert!(plan.layer_blocks.is_empty());
+            assert!(!plan.layer_aligned);
+            assert_eq!(plan.total_slots, wanted);
+            assert_eq!(plan.shard_slots.len() as u32, plan.shards);
+            let base = wanted / plan.shards;
+            let rem = wanted % plan.shards;
+            for (s, &n) in plan.shard_slots.iter().enumerate() {
+                assert_eq!(n, base + u32::from((s as u32) < rem), "shard {s}");
+            }
+        }
+
+        fn assert_pinned_keys_resident(shared: &Arc<GpuShared>, cfg: &ModelConfig) {
+            let moe = shared.moe.as_ref().unwrap();
+            let plan = &moe.plan;
+            let state = lock_moe_state(&moe.state);
+            for layer in 0..plan.pinned_layers {
+                for expert in 0..cfg.n_expert as u32 {
+                    let key = layer * cfg.n_expert as u32 + expert;
+                    assert!(
+                        state.experts.is_resident(key),
+                        "pinned key {key} (layer {layer} expert {expert}) evicted"
+                    );
+                }
+            }
+        }
+
+        fn run_solo_shared(
+            shared: &Arc<GpuShared>,
+            prompt: &[u32],
+            decode: &[u32],
+        ) -> (Vec<f32>, Vec<Vec<f32>>) {
+            let mut runner = shared.create_runner(0).unwrap();
+            let pre = runner
+                .prefill_tokens(prompt, 0, true)
+                .unwrap()
+                .expect("prefill logits");
+            let mut dec = Vec::with_capacity(decode.len());
+            for (i, &tok) in decode.iter().enumerate() {
+                dec.push(
+                    runner
+                        .forward_token(tok, prompt.len() + i)
+                        .unwrap()
+                        .to_vec(),
+                );
+            }
+            (pre, dec)
+        }
+
+        fn run_pinned_solo_case(
+            tag: &str,
+            gguf: &Arc<GgufFile>,
+            cfg: &ModelConfig,
+            storage: ExpertStorageMode,
+            kv: KvCacheType,
+        ) {
+            let fmt = GpuWeightFormat::F16;
+            let slot = ExpertSlotLayout::from_storage(cfg, storage)
+                .unwrap()
+                .slot_bytes;
+            let l = cfg.n_layer as u64;
+            let n_expert = cfg.n_expert as u64;
+            let p = l - 1; // P=2 for L=3, P=1 for L=2
+            let d = 2u64;
+            let keys = l * n_expert;
+            let wanted = p * n_expert + d;
+            assert!(wanted < keys, "{tag}: wanted {wanted} keys {keys}");
+            let budget = wanted * slot;
+            let prompt = prompt_tokens(40);
+            let decode = decode_tokens(4);
+
+            let legacy = build_shared(
+                gguf,
+                cfg,
+                fmt,
+                storage,
+                kv,
+                1,
+                cfg.n_layer,
+                budget,
+                MoeFastPath::Off,
+            );
+            let off_moe = legacy.moe.as_ref().unwrap();
+            assert!(!off_moe.plan.is_partial_pinned());
+            assert_off_equal_split(&off_moe.plan, wanted as u32);
+            assert!(!off_moe.pinned_ready());
+            assert_eq!(off_moe.fast_prefix_layers(cfg), 0);
+            let off_start = legacy.moe_cache_stats().unwrap();
+            assert_eq!(off_start.pinned_layers, Some(0));
+            assert_eq!(off_start.pinned_slots, Some(0));
+            assert_eq!(off_start.resident, 0);
+            assert_eq!(off_start.misses, 0);
+            assert_eq!(off_start.uploads, 0);
+            assert_eq!(off_start.waves, 0);
+
+            let auto = build_shared(
+                gguf,
+                cfg,
+                fmt,
+                storage,
+                kv,
+                1,
+                cfg.n_layer,
+                budget,
+                MoeFastPath::Auto,
+            );
+            {
+                let moe = auto.moe.as_ref().unwrap();
+                assert!(moe.plan.is_partial_pinned(), "{tag}");
+                assert!(!moe.plan.layer_aligned, "{tag}");
+                assert_eq!(moe.plan.pinned_layers as u64, p, "{tag}");
+                assert_eq!(moe.plan.pinned_slots as u64, p * n_expert, "{tag}");
+                assert_eq!(moe.plan.total_slots as u64, wanted, "{tag}");
+                assert_eq!(moe.plan.dynamic_slots() as u64, d, "{tag}");
+                assert_eq!(moe.plan.layer_blocks.len() as u64, p, "{tag}");
+                assert!(moe.pinned_ready(), "{tag}");
+                assert!(!moe.fast_ready(), "{tag}");
+                assert_eq!(moe.fast_prefix_layers(cfg), p as usize, "{tag}");
+                assert!(!moe.fast_enabled(cfg), "{tag}");
+            }
+            let st = auto.moe_cache_stats().unwrap();
+            assert_eq!(st.pinned_layers, Some(p as u32), "{tag}");
+            assert_eq!(st.pinned_slots, Some((p * n_expert) as u32), "{tag}");
+            assert_eq!(st.slots as u64, wanted, "{tag}");
+            assert_eq!(st.keys as u64, keys, "{tag}");
+            assert_eq!(st.resident as u64, p * n_expert, "{tag}");
+            assert_eq!(st.misses as u64, p * n_expert, "{tag}");
+            assert_eq!(st.uploads as u64, p * n_expert, "{tag}");
+            assert_eq!(st.uploaded_bytes, p * n_expert * slot, "{tag}");
+            assert_eq!(st.waves, 0, "{tag}");
+            assert_eq!(st.evictions, 0, "{tag}");
+            assert!(st.poisoned.is_none(), "{tag}: {st:?}");
+            assert_pinned_keys_resident(&auto, cfg);
+
+            let mut off_runner = legacy.create_runner(0).unwrap();
+            let pre_off = off_runner
+                .prefill_tokens(&prompt, 0, true)
+                .unwrap()
+                .unwrap();
+            let mut dec_off = Vec::with_capacity(decode.len());
+            for (i, &tok) in decode.iter().enumerate() {
+                dec_off.push(
+                    off_runner
+                        .forward_token(tok, prompt.len() + i)
+                        .unwrap()
+                        .to_vec(),
+                );
+            }
+            let off_perf = legacy.moe_perf_stats().unwrap();
+            assert_eq!(off_perf.fast_calls, 0, "{tag}");
+            assert_eq!(off_perf.fast_layers, 0, "{tag}");
+            assert_eq!(off_perf.fast_submits, 0, "{tag}");
+
+            let mut runner = auto.create_runner(0).unwrap();
+            let pre_before = auto.moe_perf_stats().unwrap();
+            let pre_auto = runner.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
+            let pre_after = auto.moe_perf_stats().unwrap();
+            let legacy_layers = l - p;
+            // 40-token prefill = 32 + 8 chunks: two mixed batch calls.
+            assert_eq!(
+                pre_after.fast_calls,
+                pre_before.fast_calls + 2,
+                "{tag}: {pre_after:?}"
+            );
+            assert_eq!(
+                pre_after.fast_layers,
+                pre_before.fast_layers + 2 * p,
+                "{tag}: {pre_after:?}"
+            );
+            assert_eq!(
+                pre_after.fast_submits,
+                pre_before.fast_submits + 2,
+                "{tag}: {pre_after:?}"
+            );
+            assert_eq!(
+                pre_after.router_syncs,
+                pre_before.router_syncs + 2 * legacy_layers,
+                "{tag}: {pre_after:?}"
+            );
+            assert_eq!(
+                pre_after.ffn_submits,
+                pre_before.ffn_submits + 2 * legacy_layers,
+                "{tag}: {pre_after:?}"
+            );
+            assert!(
+                pre_after.wave_submits >= pre_before.wave_submits + 2 * legacy_layers,
+                "{tag}: {pre_after:?}"
+            );
+            let pre_diff = max_abs_diff(&pre_auto, &pre_off);
+            assert!(pre_diff <= 2e-3, "{tag}: prefill diff {pre_diff:e}");
+            assert_eq!(greedy_argmax(&pre_auto), greedy_argmax(&pre_off), "{tag}");
+            let mut max_dec_diff = 0f32;
+            for (i, &tok) in decode.iter().enumerate() {
+                let before = auto.moe_perf_stats().unwrap();
+                let out = runner
+                    .forward_token(tok, prompt.len() + i)
+                    .unwrap()
+                    .to_vec();
+                let after = auto.moe_perf_stats().unwrap();
+                assert_eq!(
+                    after.fast_calls,
+                    before.fast_calls + 1,
+                    "{tag} decode {i}: {after:?}"
+                );
+                assert_eq!(
+                    after.fast_layers,
+                    before.fast_layers + p,
+                    "{tag} decode {i}: {after:?}"
+                );
+                assert_eq!(
+                    after.fast_submits,
+                    before.fast_submits + 1,
+                    "{tag} decode {i}: {after:?}"
+                );
+                assert_eq!(
+                    after.router_syncs,
+                    before.router_syncs + legacy_layers,
+                    "{tag} decode {i}: {after:?}"
+                );
+                assert_eq!(
+                    after.ffn_submits,
+                    before.ffn_submits + legacy_layers,
+                    "{tag} decode {i}: {after:?}"
+                );
+                assert_eq!(
+                    after.wave_submits,
+                    before.wave_submits + legacy_layers,
+                    "{tag} decode {i}: {after:?}"
+                );
+                assert_eq!(after.fast_layers, p * after.fast_calls, "{tag} decode {i}");
+                assert_eq!(after.fast_submits, after.fast_calls, "{tag} decode {i}");
+                let d = max_abs_diff(&out, &dec_off[i]);
+                max_dec_diff = max_dec_diff.max(d);
+                assert!(d <= 2e-3, "{tag}: decode {i} diff {d:e}");
+                assert_eq!(
+                    greedy_argmax(&out),
+                    greedy_argmax(&dec_off[i]),
+                    "{tag} decode {i}"
+                );
+                assert_pinned_keys_resident(&auto, cfg);
+            }
+            eprintln!(
+                "{tag}: pinned P={p} D={d} prefill diff {pre_diff:e} decode max diff {max_dec_diff:e}"
+            );
+            let st = auto.moe_cache_stats().unwrap();
+            assert!(st.poisoned.is_none(), "{tag}: {st:?}");
+            assert!(
+                st.evictions > 0,
+                "{tag}: expected dynamic evictions: {st:?}"
+            );
+            assert_eq!(st.uploads, st.misses, "{tag}");
+            assert_eq!(st.uploaded_bytes, st.misses * slot, "{tag}");
+            assert!(st.hits > 0, "{tag}");
+            assert_pinned_keys_resident(&auto, cfg);
+            let off_st = legacy.moe_cache_stats().unwrap();
+            assert!(off_st.poisoned.is_none(), "{tag}");
+            assert!(off_st.evictions > 0, "{tag}");
+        }
+
+        #[test]
+        fn moe_gpu_pinned_partial_solo_matches_legacy_and_counts() {
+            if skip("moe_gpu_pinned_partial_solo_matches_legacy_and_counts") {
+                return;
+            }
+            let _serial = GPU_MOE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let kv = KvCacheType::F16;
+            let (packed_gguf, packed_cfg) = small_layers_spec("pinned-solo-packed", 3);
+            run_pinned_solo_case(
+                "packed f16 L=3 E=8",
+                &packed_gguf,
+                &packed_cfg,
+                ExpertStorageMode::Packed(GpuWeightFormat::F16),
+                kv,
+            );
+            let (q4k_gguf, q4k_cfg) =
+                raw_partial_spec("pinned-solo-q4k-q6k", GgmlType::Q4_K, GgmlType::Q6_K);
+            let q4k_storage = ExpertStorageMode::Raw(RawExpertKind {
+                gate_ty: RawQuantType::Q4_K,
+                down_ty: RawQuantType::Q6_K,
+            });
+            run_pinned_solo_case("raw Q4_K/Q6_K mixed", &q4k_gguf, &q4k_cfg, q4k_storage, kv);
+            let (q8_gguf, q8_cfg) =
+                raw_partial_spec("pinned-solo-q8_0", GgmlType::Q8_0, GgmlType::Q8_0);
+            let q8_storage = ExpertStorageMode::Raw(RawExpertKind {
+                gate_ty: RawQuantType::Q8_0,
+                down_ty: RawQuantType::Q8_0,
+            });
+            run_pinned_solo_case("raw Q8_0", &q8_gguf, &q8_cfg, q8_storage, kv);
+            let (low_gguf, low_cfg) =
+                raw_partial_spec("pinned-solo-iq2s-q6k", GgmlType::IQ2_S, GgmlType::Q6_K);
+            let low_storage = ExpertStorageMode::Raw(RawExpertKind {
+                gate_ty: RawQuantType::IQ2_S,
+                down_ty: RawQuantType::Q6_K,
+            });
+            run_pinned_solo_case(
+                "raw low-bit IQ2_S/Q6_K",
+                &low_gguf,
+                &low_cfg,
+                low_storage,
+                kv,
+            );
+        }
+
+        #[test]
+        fn moe_gpu_pinned_partial_chunked_prefill_verify_and_kv_types_match_legacy() {
+            if skip("moe_gpu_pinned_partial_chunked_prefill_verify_and_kv_types_match_legacy") {
+                return;
+            }
+            let _serial = GPU_MOE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (gguf, cfg) = small_layers_spec("pinned-chunked", 2);
+            let fmt = GpuWeightFormat::F16;
+            let storage = ExpertStorageMode::Packed(fmt);
+            let slot = ExpertSlotLayout::new(&cfg, fmt).unwrap().slot_bytes;
+            let n_expert = cfg.n_expert as u64;
+            let wanted = n_expert + 1; // P=1, D=1
+            let budget = wanted * slot;
+            let prompt = prompt_tokens(40);
+            let decode = decode_tokens(4);
+            let prefix = prompt_tokens(6);
+            let drafts = decode_tokens(8);
+            for kv in [KvCacheType::F16, KvCacheType::Int8] {
+                let legacy = build_shared(
+                    &gguf,
+                    &cfg,
+                    fmt,
+                    storage,
+                    kv,
+                    1,
+                    cfg.n_layer,
+                    budget,
+                    MoeFastPath::Off,
+                );
+                let auto = build_shared(
+                    &gguf,
+                    &cfg,
+                    fmt,
+                    storage,
+                    kv,
+                    1,
+                    cfg.n_layer,
+                    budget,
+                    MoeFastPath::Auto,
+                );
+                {
+                    let moe = auto.moe.as_ref().unwrap();
+                    assert!(moe.plan.is_partial_pinned(), "{kv:?}");
+                    assert_eq!(moe.plan.pinned_layers, 1);
+                    assert_eq!(moe.plan.pinned_slots, n_expert as u32);
+                    assert_eq!(moe.plan.dynamic_slots(), 1);
+                    assert_eq!(moe.plan.total_slots as u64, wanted);
+                    assert!(moe.pinned_ready());
+                    assert_eq!(moe.fast_prefix_layers(&cfg), 1);
+                    assert_eq!(moe.legacy_wave_cap(), 1, "D=1 dynamic wave cap");
+                }
+                let st = auto.moe_cache_stats().unwrap();
+                assert_eq!(st.resident, n_expert as u32);
+                assert_eq!(st.misses, n_expert);
+                assert_eq!(st.uploads, n_expert);
+                assert_eq!(st.uploaded_bytes, n_expert * slot);
+                assert_eq!(st.waves, 0);
+
+                let mut ref_runner = legacy.create_runner(0).unwrap();
+                let mut runner = auto.create_runner(0).unwrap();
+                let pre_ref = ref_runner
+                    .prefill_tokens(&prompt, 0, true)
+                    .unwrap()
+                    .unwrap();
+                let before_pre = auto.moe_perf_stats().unwrap();
+                let pre = runner.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
+                let after_pre = auto.moe_perf_stats().unwrap();
+                assert_eq!(
+                    after_pre.fast_calls,
+                    before_pre.fast_calls + 2,
+                    "{kv:?} prefill chunks"
+                );
+                assert_eq!(
+                    after_pre.fast_layers,
+                    before_pre.fast_layers + 2,
+                    "{kv:?} prefill chunks"
+                );
+                assert_eq!(
+                    after_pre.fast_submits,
+                    before_pre.fast_submits + 2,
+                    "{kv:?} prefill chunks"
+                );
+                assert_eq!(
+                    after_pre.router_syncs,
+                    before_pre.router_syncs + 2,
+                    "{kv:?} prefill chunks"
+                );
+                assert_eq!(
+                    after_pre.ffn_submits,
+                    before_pre.ffn_submits + 2,
+                    "{kv:?} prefill chunks"
+                );
+                assert!(
+                    after_pre.wave_submits >= before_pre.wave_submits + 2,
+                    "{kv:?} prefill chunks"
+                );
+                let pd = max_abs_diff(&pre, &pre_ref);
+                assert!(pd <= 2e-3, "{kv:?} chunked prefill diff {pd:e}");
+                assert_eq!(greedy_argmax(&pre), greedy_argmax(&pre_ref), "{kv:?}");
+                for (i, &tok) in decode.iter().enumerate() {
+                    let ref_out = ref_runner
+                        .forward_token(tok, prompt.len() + i)
+                        .unwrap()
+                        .to_vec();
+                    let before = auto.moe_perf_stats().unwrap();
+                    let out = runner
+                        .forward_token(tok, prompt.len() + i)
+                        .unwrap()
+                        .to_vec();
+                    let after = auto.moe_perf_stats().unwrap();
+                    assert_eq!(
+                        after.fast_calls,
+                        before.fast_calls + 1,
+                        "{kv:?} decode {i}: {after:?}"
+                    );
+                    assert_eq!(
+                        after.fast_layers,
+                        before.fast_layers + 1,
+                        "{kv:?} decode {i}: {after:?}"
+                    );
+                    assert_eq!(
+                        after.fast_submits,
+                        before.fast_submits + 1,
+                        "{kv:?} decode {i}: {after:?}"
+                    );
+                    assert_eq!(
+                        after.router_syncs,
+                        before.router_syncs + 1,
+                        "{kv:?} decode {i}: {after:?}"
+                    );
+                    assert_eq!(
+                        after.ffn_submits,
+                        before.ffn_submits + 1,
+                        "{kv:?} decode {i}: {after:?}"
+                    );
+                    let wave_delta = after.wave_submits - before.wave_submits;
+                    assert!(
+                        (1..=2).contains(&wave_delta),
+                        "{kv:?} decode {i} wave_submits {wave_delta}: {after:?}"
+                    );
+                    let dd = max_abs_diff(&out, &ref_out);
+                    assert!(dd <= 2e-3, "{kv:?} decode {i} diff {dd:e}");
+                    assert_eq!(greedy_argmax(&out), greedy_argmax(&ref_out), "{kv:?}");
+                }
+                // Verify rows 1..=8: each fresh runner's prefix prefill and
+                // verify call is exactly one mixed batch call.
+                for b in 1..=8usize {
+                    let mut ref_v = legacy.create_runner(0).unwrap();
+                    let ref_pre = ref_v.prefill_tokens(&prefix, 0, true).unwrap().unwrap();
+                    let mut ver = auto.create_runner(0).unwrap();
+                    let before_prefix = auto.moe_perf_stats().unwrap();
+                    let ver_pre = ver.prefill_tokens(&prefix, 0, true).unwrap().unwrap();
+                    let after_prefix = auto.moe_perf_stats().unwrap();
+                    assert_eq!(
+                        after_prefix.fast_calls,
+                        before_prefix.fast_calls + 1,
+                        "{kv:?} verify prefix {b}"
+                    );
+                    assert_eq!(
+                        after_prefix.fast_layers,
+                        before_prefix.fast_layers + 1,
+                        "{kv:?} verify prefix {b}"
+                    );
+                    assert_eq!(
+                        after_prefix.fast_submits,
+                        before_prefix.fast_submits + 1,
+                        "{kv:?} verify prefix {b}"
+                    );
+                    assert_eq!(
+                        after_prefix.router_syncs,
+                        before_prefix.router_syncs + 1,
+                        "{kv:?} verify prefix {b}"
+                    );
+                    assert_eq!(
+                        after_prefix.ffn_submits,
+                        before_prefix.ffn_submits + 1,
+                        "{kv:?} verify prefix {b}"
+                    );
+                    let vpd = max_abs_diff(&ver_pre, &ref_pre);
+                    assert!(vpd <= 2e-3, "{kv:?} verify prefix {b} diff {vpd:e}");
+                    assert_eq!(greedy_argmax(&ver_pre), greedy_argmax(&ref_pre));
+                    let ref_rows = ref_v.verify_tokens(&drafts[..b], prefix.len()).unwrap();
+                    let before_verify = auto.moe_perf_stats().unwrap();
+                    let rows = ver.verify_tokens(&drafts[..b], prefix.len()).unwrap();
+                    let after_verify = auto.moe_perf_stats().unwrap();
+                    assert_eq!(
+                        after_verify.fast_calls,
+                        before_verify.fast_calls + 1,
+                        "{kv:?} verify rows {b}"
+                    );
+                    assert_eq!(
+                        after_verify.fast_layers,
+                        before_verify.fast_layers + 1,
+                        "{kv:?} verify rows {b}"
+                    );
+                    assert_eq!(
+                        after_verify.fast_submits,
+                        before_verify.fast_submits + 1,
+                        "{kv:?} verify rows {b}"
+                    );
+                    assert_eq!(
+                        after_verify.router_syncs,
+                        before_verify.router_syncs + 1,
+                        "{kv:?} verify rows {b}"
+                    );
+                    assert_eq!(
+                        after_verify.ffn_submits,
+                        before_verify.ffn_submits + 1,
+                        "{kv:?} verify rows {b}"
+                    );
+                    assert!(
+                        after_verify.wave_submits > before_verify.wave_submits,
+                        "{kv:?} verify rows {b}"
+                    );
+                    assert_eq!(rows.len(), b * cfg.n_vocab);
+                    let rd = max_abs_diff(&rows, &ref_rows);
+                    assert!(rd <= 2e-3, "{kv:?} verify rows {b} diff {rd:e}");
+                    for row in 0..b {
+                        let a = &rows[row * cfg.n_vocab..(row + 1) * cfg.n_vocab];
+                        let r = &ref_rows[row * cfg.n_vocab..(row + 1) * cfg.n_vocab];
+                        assert_eq!(
+                            greedy_argmax(a),
+                            greedy_argmax(r),
+                            "{kv:?} verify rows {b} row {row}"
+                        );
+                    }
+                }
+                let perf = auto.moe_perf_stats().unwrap();
+                assert_eq!(perf.fast_layers, perf.fast_calls, "{kv:?}: {perf:?}");
+                assert_eq!(perf.fast_submits, perf.fast_calls, "{kv:?}: {perf:?}");
+                let st = auto.moe_cache_stats().unwrap();
+                assert!(st.poisoned.is_none(), "{kv:?}: {st:?}");
+                assert!(st.evictions > 0, "{kv:?}: {st:?}");
+                assert_eq!(st.uploads, st.misses, "{kv:?}");
+                assert_eq!(st.uploaded_bytes, st.misses * slot, "{kv:?}");
+                assert_pinned_keys_resident(&auto, &cfg);
+            }
+        }
+
+        #[test]
+        fn moe_gpu_pinned_partial_hybrid_suffix_and_multishard_bit_exact() {
+            if skip("moe_gpu_pinned_partial_hybrid_suffix_and_multishard_bit_exact") {
+                return;
+            }
+            let _serial = GPU_MOE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let fmt = GpuWeightFormat::F16;
+            let kv = KvCacheType::F16;
+
+            // Hybrid suffix: 3-layer model, last 2 layers on GPU
+            // (first_layer=1), P=1 pinned GPU layer, D=1.
+            let (gguf, cfg) = small_layers_spec("pinned-hybrid", 3);
+            let slot = ExpertSlotLayout::new(&cfg, fmt).unwrap().slot_bytes;
+            let n_expert = cfg.n_expert as u64;
+            let budget = (n_expert + 1) * slot;
+            let prompt = prompt_tokens(40);
+            let decode = decode_tokens(4);
+            let gpu_layers = 2usize;
+            let legacy = build_shared(
+                &gguf,
+                &cfg,
+                fmt,
+                ExpertStorageMode::Packed(fmt),
+                kv,
+                1,
+                gpu_layers,
+                budget,
+                MoeFastPath::Off,
+            );
+            let auto = build_shared(
+                &gguf,
+                &cfg,
+                fmt,
+                ExpertStorageMode::Packed(fmt),
+                kv,
+                1,
+                gpu_layers,
+                budget,
+                MoeFastPath::Auto,
+            );
+            {
+                let moe = auto.moe.as_ref().unwrap();
+                assert!(moe.plan.is_partial_pinned());
+                assert_eq!(moe.plan.pinned_layers, 1);
+                assert_eq!(moe.plan.pinned_slots, n_expert as u32);
+                assert_eq!(moe.plan.dynamic_slots(), 1);
+                assert_eq!(moe.first_layer, 1);
+                assert!(moe.pinned_ready());
+                assert_eq!(moe.fast_prefix_layers(&cfg), 1);
+                let st = auto.moe_cache_stats().unwrap();
+                assert_eq!(st.pinned_layers, Some(1));
+                assert_eq!(st.pinned_slots, Some(n_expert as u32));
+                assert_eq!(st.resident, n_expert as u32);
+                assert_eq!(st.misses, n_expert);
+                assert_eq!(st.uploads, n_expert);
+                assert_eq!(st.waves, 0);
+                let off_plan = &legacy.moe.as_ref().unwrap().plan;
+                assert_eq!(off_plan.pinned_layers, 0);
+                assert_eq!(off_plan.pinned_slots, 0);
+                assert!(!off_plan.layer_aligned);
+                assert_pinned_keys_resident(&auto, &cfg);
+            }
+            let mut cpu = Runner::new(Arc::clone(&gguf), cfg.clone(), 64, kv).unwrap();
+            let mut hidden = Vec::with_capacity(prompt.len() + decode.len());
+            for (pos, &tok) in prompt.iter().chain(decode.iter()).enumerate() {
+                hidden.push(cpu.forward_prefix_hidden(tok, pos, 1).unwrap());
+            }
+            let mut gpu_off = legacy.create_runner(0).unwrap();
+            assert_eq!(gpu_off.first_layer(), 1);
+            let mut pre_off = Vec::new();
+            for (pos, h) in hidden[..prompt.len()].iter().enumerate() {
+                let want = pos + 1 == prompt.len();
+                let out = gpu_off.forward_from_hidden(h, pos, want).unwrap();
+                if want {
+                    pre_off = out.unwrap().to_vec();
+                }
+            }
+            let mut dec_off = Vec::new();
+            for (i, h) in hidden[prompt.len()..].iter().enumerate() {
+                dec_off.push(
+                    gpu_off
+                        .forward_from_hidden(h, prompt.len() + i, true)
+                        .unwrap()
+                        .unwrap()
+                        .to_vec(),
+                );
+            }
+            let off_perf = legacy.moe_perf_stats().unwrap();
+            assert_eq!(off_perf.fast_calls, 0);
+            assert_eq!(off_perf.fast_layers, 0);
+            assert_eq!(off_perf.fast_submits, 0);
+
+            let mut gpu_auto = auto.create_runner(0).unwrap();
+            assert_eq!(gpu_auto.first_layer(), 1);
+            let before_pre = auto.moe_perf_stats().unwrap();
+            let mut pre_auto = Vec::new();
+            for (pos, h) in hidden[..prompt.len()].iter().enumerate() {
+                let want = pos + 1 == prompt.len();
+                let out = gpu_auto.forward_from_hidden(h, pos, want).unwrap();
+                if want {
+                    pre_auto = out.unwrap().to_vec();
+                }
+            }
+            let after_pre = auto.moe_perf_stats().unwrap();
+            let prompt_calls = prompt.len() as u64;
+            assert_eq!(after_pre.fast_calls, before_pre.fast_calls + prompt_calls);
+            assert_eq!(after_pre.fast_layers, before_pre.fast_layers + prompt_calls);
+            assert_eq!(
+                after_pre.fast_submits,
+                before_pre.fast_submits + prompt_calls
+            );
+            assert_eq!(
+                after_pre.router_syncs,
+                before_pre.router_syncs + prompt_calls
+            );
+            assert_eq!(after_pre.ffn_submits, before_pre.ffn_submits + prompt_calls);
+            let pd = max_abs_diff(&pre_auto, &pre_off);
+            assert!(pd <= 2e-3, "hybrid pinned prefill diff {pd:e}");
+            assert_eq!(greedy_argmax(&pre_auto), greedy_argmax(&pre_off));
+            for (i, h) in hidden[prompt.len()..].iter().enumerate() {
+                let before = auto.moe_perf_stats().unwrap();
+                let out = gpu_auto
+                    .forward_from_hidden(h, prompt.len() + i, true)
+                    .unwrap()
+                    .unwrap()
+                    .to_vec();
+                let after = auto.moe_perf_stats().unwrap();
+                assert_eq!(after.fast_calls, before.fast_calls + 1);
+                assert_eq!(after.fast_layers, before.fast_layers + 1);
+                assert_eq!(after.fast_submits, before.fast_submits + 1);
+                assert_eq!(after.router_syncs, before.router_syncs + 1);
+                assert_eq!(after.ffn_submits, before.ffn_submits + 1);
+                assert!(after.wave_submits > before.wave_submits);
+                let d = max_abs_diff(&out, &dec_off[i]);
+                assert!(d <= 2e-3, "hybrid pinned decode {i} diff {d:e}");
+                assert_eq!(greedy_argmax(&out), greedy_argmax(&dec_off[i]));
+            }
+            let st = auto.moe_cache_stats().unwrap();
+            assert!(st.poisoned.is_none(), "{st:?}");
+            assert!(st.evictions > 0, "{st:?}");
+            assert_eq!(st.uploads, st.misses);
+            assert_pinned_keys_resident(&auto, &cfg);
+
+            // Forced multi-shard partial plan vs single-shard partial plan
+            // with the same P=2, D=2: all logits bit-exact across layouts.
+            let (gguf3, cfg3) = small_layers_spec("pinned-shards", 3);
+            let slot3 = ExpertSlotLayout::new(&cfg3, fmt).unwrap().slot_bytes;
+            let budget3 = (2 * cfg3.n_expert as u64 + 2) * slot3;
+            let prompt3 = prompt_tokens(40);
+            let decode3 = decode_tokens(4);
+            let multi = {
+                let _cap = TestMoeShardCapOverride::set(cfg3.n_expert as u64);
+                build_shared(
+                    &gguf3,
+                    &cfg3,
+                    fmt,
+                    ExpertStorageMode::Packed(fmt),
+                    kv,
+                    1,
+                    3,
+                    budget3,
+                    MoeFastPath::Auto,
+                )
+            };
+            let single = {
+                let _cap = TestMoeShardCapOverride::set(2 * cfg3.n_expert as u64 + 2);
+                build_shared(
+                    &gguf3,
+                    &cfg3,
+                    fmt,
+                    ExpertStorageMode::Packed(fmt),
+                    kv,
+                    1,
+                    3,
+                    budget3,
+                    MoeFastPath::Auto,
+                )
+            };
+            {
+                let pm = &multi.moe.as_ref().unwrap().plan;
+                let ps = &single.moe.as_ref().unwrap().plan;
+                assert!(pm.is_partial_pinned() && ps.is_partial_pinned());
+                assert_eq!(pm.pinned_layers, 2);
+                assert_eq!(ps.pinned_layers, 2);
+                assert_eq!(pm.pinned_slots, 16);
+                assert_eq!(ps.pinned_slots, 16);
+                assert_eq!(pm.dynamic_slots(), 2);
+                assert_eq!(ps.dynamic_slots(), 2);
+                assert_eq!(pm.total_slots, 18);
+                assert_eq!(ps.total_slots, 18);
+                assert_eq!(pm.shards, 3);
+                assert_eq!(pm.shard_slots, vec![8, 8, 2]);
+                assert_eq!(
+                    pm.layer_blocks,
+                    vec![
+                        MoeLayerBlock {
+                            shard: 0,
+                            local_base: 0
+                        },
+                        MoeLayerBlock {
+                            shard: 1,
+                            local_base: 0
+                        },
+                    ]
+                );
+                assert_eq!(ps.shards, 1);
+                assert_eq!(ps.shard_slots, vec![18]);
+                assert_eq!(
+                    ps.layer_blocks,
+                    vec![
+                        MoeLayerBlock {
+                            shard: 0,
+                            local_base: 0
+                        },
+                        MoeLayerBlock {
+                            shard: 0,
+                            local_base: 8
+                        },
+                    ]
+                );
+                assert!(multi.moe.as_ref().unwrap().pinned_ready());
+                assert!(single.moe.as_ref().unwrap().pinned_ready());
+                assert_pinned_keys_resident(&multi, &cfg3);
+                assert_pinned_keys_resident(&single, &cfg3);
+            }
+            let (pre_m, dec_m) = run_solo_shared(&multi, &prompt3, &decode3);
+            let (pre_s, dec_s) = run_solo_shared(&single, &prompt3, &decode3);
+            assert_bits_eq(
+                &pre_m,
+                &pre_s,
+                "multi-shard vs single-shard partial prefill",
+            );
+            for i in 0..decode3.len() {
+                assert_bits_eq(
+                    &dec_m[i],
+                    &dec_s[i],
+                    &format!("multi-shard vs single-shard partial decode {i}"),
+                );
+            }
+            for shared in [&multi, &single] {
+                let perf = shared.moe_perf_stats().unwrap();
+                assert!(perf.fast_calls >= 6, "{perf:?}");
+                assert_eq!(perf.fast_layers, 2 * perf.fast_calls, "{perf:?}");
+                assert_eq!(perf.fast_submits, perf.fast_calls, "{perf:?}");
+                let st = shared.moe_cache_stats().unwrap();
+                assert!(st.poisoned.is_none(), "{st:?}");
+                assert!(st.evictions > 0, "{st:?}");
+                assert_eq!(st.uploads, st.misses);
+                assert_pinned_keys_resident(shared, &cfg3);
+            }
+        }
+
+        #[test]
+        fn moe_gpu_pinned_partial_poison_snapshot_and_multislot() {
+            if skip("moe_gpu_pinned_partial_poison_snapshot_and_multislot") {
+                return;
+            }
+            let _serial = GPU_MOE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (gguf, cfg) = small_layers_spec("pinned-poison-snapshot", 2);
+            let fmt = GpuWeightFormat::F16;
+            let storage = ExpertStorageMode::Packed(fmt);
+            let kv = KvCacheType::Int8;
+            let slot = ExpertSlotLayout::new(&cfg, fmt).unwrap().slot_bytes;
+            let n_expert = cfg.n_expert as u64;
+            let wanted = n_expert + 1; // P=1, D=1
+            let budget = wanted * slot;
+            let prompt_a = prompt_tokens(8);
+            let decode_a = decode_tokens(4);
+            let prompt_b: Vec<u32> = (0..8).map(|i| ((i * 5 + 1) % 60) as u32).collect();
+            let decode_b: Vec<u32> = (0..4).map(|i| ((31 + i * 5) % 61) as u32).collect();
+
+            // Poison fail-stop at entry: position, KV and all counters stay
+            // unchanged and stats report the poison.
+            let poisoned = build_shared(
+                &gguf,
+                &cfg,
+                fmt,
+                storage,
+                kv,
+                1,
+                cfg.n_layer,
+                budget,
+                MoeFastPath::Auto,
+            );
+            assert!(poisoned.moe.as_ref().unwrap().pinned_ready());
+            poisoned
+                .moe
+                .as_ref()
+                .unwrap()
+                .set_test_poisoned("injected pinned poison");
+            let mut r_poisoned = poisoned.create_runner(0).unwrap();
+            let kv_before = r_poisoned.snapshot_kv_prefix(1).unwrap();
+            let perf_before = poisoned.moe_perf_stats().unwrap();
+            for err in [
+                r_poisoned.forward_token(3, 0).unwrap_err().to_string(),
+                r_poisoned
+                    .prefill_tokens(&[1, 2], 0, true)
+                    .unwrap_err()
+                    .to_string(),
+                r_poisoned
+                    .verify_tokens(&[1, 2], 0)
+                    .unwrap_err()
+                    .to_string(),
+            ] {
+                assert!(err.contains("poisoned"), "{err}");
+                assert_eq!(r_poisoned.position(), 0);
+            }
+            assert_eq!(r_poisoned.position(), 0);
+            assert_eq!(r_poisoned.snapshot_kv_prefix(1).unwrap(), kv_before);
+            let perf_after = poisoned.moe_perf_stats().unwrap();
+            assert_eq!(perf_after, perf_before, "poisoned call changed counters");
+            let st = poisoned.moe_cache_stats().unwrap();
+            assert_eq!(st.poisoned.as_deref(), Some("injected pinned poison"));
+            assert_eq!(st.pinned_layers, Some(1));
+            assert_eq!(st.pinned_slots, Some(n_expert as u32));
+
+            // Off with the same budget: no pinned layers, equal split, zero
+            // fast calls.
+            let off = build_shared(
+                &gguf,
+                &cfg,
+                fmt,
+                storage,
+                kv,
+                1,
+                cfg.n_layer,
+                budget,
+                MoeFastPath::Off,
+            );
+            assert_off_equal_split(&off.moe.as_ref().unwrap().plan, wanted as u32);
+            let mut off_runner = off.create_runner(0).unwrap();
+            let _ = off_runner.prefill_tokens(&prompt_a, 0, false).unwrap();
+            let off_perf = off.moe_perf_stats().unwrap();
+            assert_eq!(off_perf.fast_calls, 0);
+            assert_eq!(off_perf.fast_layers, 0);
+            assert_eq!(off_perf.fast_submits, 0);
+
+            // Int8 KV snapshot/restore across shared contexts: restored runner
+            // produces bit-exact next-token logits.
+            let shared_a = build_shared(
+                &gguf,
+                &cfg,
+                fmt,
+                storage,
+                kv,
+                1,
+                cfg.n_layer,
+                budget,
+                MoeFastPath::Auto,
+            );
+            let shared_b = build_shared(
+                &gguf,
+                &cfg,
+                fmt,
+                storage,
+                kv,
+                1,
+                cfg.n_layer,
+                budget,
+                MoeFastPath::Auto,
+            );
+            let prompt6 = prompt_tokens(6);
+            let mut r0 = shared_a.create_runner(0).unwrap();
+            let pre0 = r0.prefill_tokens(&prompt6, 0, true).unwrap().unwrap();
+            assert_eq!(pre0.len(), cfg.n_vocab);
+            let snap = r0.snapshot_kv_prefix(prompt6.len()).unwrap();
+            assert!(!snap.is_empty());
+            let mut r1 = shared_b.create_runner(0).unwrap();
+            r1.restore_kv_prefix(prompt6.len(), &snap).unwrap();
+            assert_eq!(r1.position(), prompt6.len());
+            let next = 37u32;
+            let before0 = shared_a.moe_perf_stats().unwrap();
+            let out0 = r0.forward_token(next, prompt6.len()).unwrap().to_vec();
+            let after0 = shared_a.moe_perf_stats().unwrap();
+            assert_eq!(after0.fast_calls, before0.fast_calls + 1);
+            assert_eq!(after0.fast_layers, before0.fast_layers + 1);
+            assert_eq!(after0.fast_submits, before0.fast_submits + 1);
+            let before1 = shared_b.moe_perf_stats().unwrap();
+            let out1 = r1.forward_token(next, prompt6.len()).unwrap().to_vec();
+            let after1 = shared_b.moe_perf_stats().unwrap();
+            assert_eq!(after1.fast_calls, before1.fast_calls + 1);
+            assert_bits_eq(&out0, &out1, "pinned partial int8 KV snapshot restore");
+            for shared in [&shared_a, &shared_b] {
+                let st = shared.moe_cache_stats().unwrap();
+                assert!(st.poisoned.is_none(), "{st:?}");
+                assert_eq!(st.uploads, st.misses);
+                assert_pinned_keys_resident(shared, &cfg);
+            }
+
+            // Two concurrent slots on one partial pinned context match a
+            // single-slot reference (tokens and logits tolerance), no
+            // deadlock/poison.
+            let reference = build_shared(
+                &gguf,
+                &cfg,
+                fmt,
+                storage,
+                kv,
+                1,
+                cfg.n_layer,
+                budget,
+                MoeFastPath::Auto,
+            );
+            let (pre_a_ref, dec_a_ref) = run_solo_shared(&reference, &prompt_a, &decode_a);
+            let (pre_b_ref, dec_b_ref) = run_solo_shared(&reference, &prompt_b, &decode_b);
+            let shared = build_shared(
+                &gguf,
+                &cfg,
+                fmt,
+                storage,
+                kv,
+                2,
+                cfg.n_layer,
+                budget,
+                MoeFastPath::Auto,
+            );
+            assert!(shared.moe.as_ref().unwrap().pinned_ready());
+            let spawn = |slot: usize, prompt: Vec<u32>, decode: Vec<u32>| {
+                let shared = Arc::clone(&shared);
+                std::thread::spawn(move || {
+                    let mut r = shared.create_runner(slot).unwrap();
+                    let pre = r.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
+                    let mut dec = Vec::new();
+                    for (i, &tok) in decode.iter().enumerate() {
+                        dec.push(r.forward_token(tok, prompt.len() + i).unwrap().to_vec());
+                    }
+                    (pre, dec)
+                })
+            };
+            let ha = spawn(0, prompt_a.clone(), decode_a.clone());
+            let hb = spawn(1, prompt_b.clone(), decode_b.clone());
+            let (pre_a, dec_a) = ha.join().expect("slot 0 thread panicked");
+            let (pre_b, dec_b) = hb.join().expect("slot 1 thread panicked");
+            let diff_a = max_abs_diff(&pre_a, &pre_a_ref);
+            let diff_b = max_abs_diff(&pre_b, &pre_b_ref);
+            assert!(diff_a <= 2e-3, "slot0 prefill diff {diff_a:e}");
+            assert!(diff_b <= 2e-3, "slot1 prefill diff {diff_b:e}");
+            assert_eq!(greedy_argmax(&pre_a), greedy_argmax(&pre_a_ref));
+            assert_eq!(greedy_argmax(&pre_b), greedy_argmax(&pre_b_ref));
+            for i in 0..decode_a.len() {
+                let da = max_abs_diff(&dec_a[i], &dec_a_ref[i]);
+                let db = max_abs_diff(&dec_b[i], &dec_b_ref[i]);
+                assert!(da <= 2e-3, "slot0 decode {i} diff {da:e}");
+                assert!(db <= 2e-3, "slot1 decode {i} diff {db:e}");
+                assert_eq!(greedy_argmax(&dec_a[i]), greedy_argmax(&dec_a_ref[i]));
+                assert_eq!(greedy_argmax(&dec_b[i]), greedy_argmax(&dec_b_ref[i]));
+            }
+            let perf = shared.moe_perf_stats().unwrap();
+            assert!(perf.fast_calls >= 10, "{perf:?}");
+            assert_eq!(perf.fast_layers, perf.fast_calls, "{perf:?}");
+            assert_eq!(perf.fast_submits, perf.fast_calls, "{perf:?}");
+            let st = shared.moe_cache_stats().unwrap();
+            assert!(st.poisoned.is_none(), "{st:?}");
+            assert!(st.evictions > 0, "{st:?}");
+            assert_eq!(st.uploads, st.misses);
+            assert_pinned_keys_resident(&shared, &cfg);
         }
     }
 }
