@@ -70,8 +70,10 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   with `--slot-save-path`), atomic `LOKI-KV1` snapshots with fingerprint/checksum validation.
   Autosave runs on a background worker off the request path (eventual persistence:
   `Engine::flush_persistence()` waits for queued snapshots; a draining slot reports
-  `is_processing` until its snapshot finishes, while clear/restore/erase coordinate with pending
-  autosaves; the request-path latency win applies to multi-slot/idle-slot workloads).
+  `is_processing` until its snapshot finishes, while save/restore/erase coordinate with pending
+  autosaves—manual save waits for the autosave, restore/erase supersede it, and a woken waiter can
+  still get `409 slot_busy` if another request claims the slot first; the request-path latency win
+  applies to multi-slot/idle-slot workloads).
 - **Streaming, cancellation, stop strings/IDs**, deterministic greedy sampling, and a full
   sampling stack (temperature, top-k/p, min-p, penalties, seeds).
 
@@ -242,7 +244,7 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 545 tests; GPU tests require an adapter (RTX 4080 verified), otherwise skip
+cargo test --workspace          # 554 tests; GPU tests require an adapter (RTX 4080 verified), otherwise skip
 LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior
 cargo build --release -p loki-cli
 ```

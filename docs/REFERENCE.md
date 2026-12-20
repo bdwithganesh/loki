@@ -271,26 +271,35 @@ ineligible (partial cache/2C).
     `Engine::flush_persistence()` returns, or after the engine is dropped (drop drains pending jobs,
     then joins the worker). `clear_prompt_cache` enters a clearing epoch under the pool mutex that
     prevents completions from enqueueing old-epoch jobs or resurrecting files, cancels queued jobs,
-    waits until the queue and active job are empty, removes the auto files, wipes any cache tokens
-    written by requests admitted during clearing, and exits the epoch; `/v1/cache/clear` serializes
-    against request admission with an async admission mutex (409 `cache_busy` while a request is
-    active) and runs the blocking clear on `spawn_blocking`. Manual `save_slot_to` waits for the
+    waits until the queue and active job are empty and any request-thread synchronous fallback
+    write has finished, removes the auto files, wipes any cache tokens written by requests admitted
+    during clearing, and exits the epoch via a panic-safe guard (concurrent direct clear callers
+    serialize on the epoch); `/v1/cache/clear` serializes against request admission with an async
+    admission mutex (409 `cache_busy` while a request is active) and runs the blocking clear on
+    `spawn_blocking`. Manual `save_slot_to` waits for the
     slot's queued/in-flight autosave to finish (preserving completed-request persistence) and then
     captures the same latest completed state. `restore_slot_from` validates the snapshot file
     against the engine layout **before** reserving the slot or touching pending autosaves, so
     validation errors leave the slot and queued autosave intact; a successful restore supersedes a
     queued autosave (or waits for an in-flight one), removes the slot's auto-persist file so a
     restart cannot resurrect pre-restore cache, and marks persisted state known-empty/unknown (the
-    next completed request writes a fresh snapshot). `erase_slot_cache` supersedes a queued autosave
-    (cancels it), waits for an in-flight one, resets the slot and removes its auto file. Worker
+    next completed request writes a fresh snapshot); a non-invalidating backend restore failure
+    leaves slot state unchanged and requeues a canceled queued autosave. `erase_slot_cache`
+    supersedes a queued autosave (cancels it), waits for an in-flight one, resets the slot and
+    removes its auto file. Worker
     write failures and caught panics (including a panic while holding the slot runner lock, whose
     poisoned mutex is recovered) are recorded in `persistence_warnings()`, leave `persisted_tokens`
     unknown so the next completion retries, and release the slot without failing the completed
-    request. Worker liveness is checked under the pool mutex: dead-worker recovery releases reserved
-    slots even when other free slots exist, `flush_persistence()` returns `Err` on unexpected worker
-    death, completion falls back to synchronous persistence if the worker is unavailable, and
-    `PersistenceWorker::drop` checks the join result, records a warning on worker panic, and
-    synchronously flushes any still-reserved snapshots during shutdown. Measured on the RTX 4080 +
+    request. An exit guard on the worker thread atomically recovers reserved slots, marks the
+    worker exited (recording the warning under the pool mutex), and wakes parked waiters with
+    `notify_all` even while the thread unwinds; liveness checks consult both
+    `JoinHandle::is_finished()` and that flag. Dead-worker recovery releases reserved slots even
+    when other free slots exist (including for a clear waiting on an active job),
+    `flush_persistence()` returns `Err` on unexpected worker death, completion falls back to
+    synchronous persistence if the worker is unavailable (and `clear_prompt_cache` waits for such
+    in-flight synchronous writes, preventing auto-file resurrection), and `PersistenceWorker::drop`
+    checks the join result, records a warning on worker panic, and synchronously flushes any
+    still-reserved snapshots with per-slot `catch_unwind` panic guards. Measured on the RTX 4080 +
     Gen5 `C:` live server (Qwen2.5-0.5B f16 KV, 440-token prompt, 8-token completion, 5,494,604-byte /
     447-token snapshots, 15 changed-cache requests x 3 alternating trials, 6 slots, `/slots` idle
     wait between requests): request latency median **73.05 ms** (mean 73.98, range 68.64–92.85 ms;
@@ -325,10 +334,13 @@ ineligible (partial cache/2C).
     split, dimensions, token ids, checksum and token count against engine capacity. Slot
     save/restore/erase require an idle non-empty slot: a request-owned slot returns
     `409 slot_busy`, an empty slot `409 slot_cache_empty`, `404` unknown slot, `400` invalid
-    filename/snapshot/action or if `--slot-save-path` is not configured. A slot merely draining for
-    background autosave does not surface as `409`: `save` waits for the queued/in-flight autosave
-    to finish, while `restore` (after validating the file) and `erase` cancel a queued autosave or
-    wait for an in-flight one and supersede it (`restore` removes the slot's stale auto file). On the
+    filename/snapshot/action or if `--slot-save-path` is not configured. A slot draining for
+    background autosave is not immediately `409`: `save` waits for the queued/in-flight autosave to
+    finish (preserving completed-request persistence), while `restore` (after validating the file)
+    and `erase` cancel a queued autosave or wait for an in-flight one and supersede it (`restore`
+    removes the slot's stale auto file). Because the worker releases the slot to the shared free
+    list and wakes all waiters, a woken manual operation can still return `409 slot_busy` if
+    another request or waiter claims the slot first. On the
     shared full-GPU KV pool, snapshots read/write only the target slot's slice (`kv_slot_off`).
   - **Continuous multi-slot batched GPU decode (full-GPU path):** when multiple full-GPU slots decode
     concurrently, their KV caches live in one shared pool (`slots × per-slot KV`) and their activation
@@ -624,7 +636,7 @@ curl http://127.0.0.1:8080/completion \
 | `GET /props` | llama.cpp-shaped server properties and default sampling |
 | `GET /metrics` | Prometheus text (`llamacpp:` and `loki:` series) |
 | `GET /slots` | per-slot busy state, cached prefix token count and retained flag |
-| `POST /slots/{id}?action=save|restore|erase` | manual slot KV snapshot save/restore/erase under `--slot-save-path`; optional `{"filename":"name.lokikv"}` body or `filename` query parameter (default `slot-<id>.lokikv`); `200` JSON with slot/tokens/bytes, `400` invalid filename/snapshot/action or no save path, `404` unknown slot or missing snapshot, `409 slot_busy` for a request-owned slot or `409 slot_cache_empty` for an empty slot (a slot draining for background autosave is not `409`: save waits for its queued/in-flight autosave, restore/erase cancel a queued autosave or wait for an in-flight one); filename sanitized to a single relative `[A-Za-z0-9._-]` name, checksum/model/backend/KV validation before restore (validation errors preserve pending autosaves); erase removes the slot's auto-persist file and a successful restore removes its stale auto-persist file |
+| `POST /slots/{id}?action=save|restore|erase` | manual slot KV snapshot save/restore/erase under `--slot-save-path`; optional `{"filename":"name.lokikv"}` body or `filename` query parameter (default `slot-<id>.lokikv`); `200` JSON with slot/tokens/bytes, `400` invalid filename/snapshot/action or no save path, `404` unknown slot or missing snapshot, `409 slot_busy` for a request-owned slot or `409 slot_cache_empty` for an empty slot (a draining autosave slot is not immediately `409`: save waits for its queued/in-flight autosave, restore/erase cancel a queued autosave or wait for an in-flight one; a woken waiter can still return `409 slot_busy` if another request claims the slot first); filename sanitized to a single relative `[A-Za-z0-9._-]` name, checksum/model/backend/KV validation before restore (validation errors preserve pending autosaves); erase removes the slot's auto-persist file and a successful restore removes its stale auto-persist file |
 | `GET /v1/load`, `GET /stats` | load snapshot and last-generation stats |
 | `POST /v1/cache/clear` | serialized against request admission and run on `spawn_blocking`; returns `409 cache_busy` while a request is running; enters a clearing epoch, cancels queued autosaves, waits out an in-flight snapshot, clears all slot prefix caches and (when `--prompt-cache-dir` is set) removes the model's auto-persist files |
 | `GET /v1/models`, `GET /v1/models/{id}` | model alias, context limits, modalities, `meta` |
@@ -1217,15 +1229,21 @@ Disk-persistent prompt cache + slot save/restore API verified (Qwen2.5-0.5B, rel
   removed its auto file and left the slot at 0 cached tokens, `POST /v1/cache/clear` returned 200
   and left zero auto files and all slots at 0 cached tokens, a restart after clear restored zero
   cached tokens and the next request reported `cached_tokens: 0`, with no prompt-cache warnings.
-  **Tests:** 24 background-autosave engine tests (12 initial + 12 audit regressions: mixed-waiter
-  `notify_all` wakeup, queued manual-save preservation, successful-restore queued supersede/stale
-  file removal + restart non-resurrection, validation-failed restore preserving pending autosave,
-  clearing-epoch concurrent admitted request leaving no auto files, concurrent flush callers,
-  dead-worker recovery with free slots, `flush_persistence` error on worker death, shutdown
-  join-Err warning + synchronous pending flush, spawn-failure sync fallback, snapshot-write panic
-  runner-poison recovery, GPU snapshot overlap with other-slot decode) plus 1 serve test for
-  `/v1/cache/clear` admission serialization/409; all pass and existing autosave tests call
-  `flush_persistence()` before asserting files.
+  **Tests:** 32 background-autosave engine tests (12 initial + 12 audit-round tests: mixed-waiter
+  `notify_all` wakeup, successful-restore queued supersede/stale-file removal, restart
+  non-resurrection, validation-failed restore preserving pending autosave, clearing-epoch concurrent
+  admitted request leaving no auto files, concurrent flush callers, dead-worker recovery with free
+  slots, `flush_persistence` error on worker death, shutdown join-Err warning + synchronous pending
+  flush, spawn-failure sync fallback, snapshot-write panic runner-poison recovery, worker runner-lock
+  independence for another slot's decode [not actual snapshot-readback overlap]; the manual-save
+  preservation case is an extended initial test, plus 8 follow-up regressions: worker-death exit
+  guard waking parked flush/save waiters, worker-death exit guard waking parked acquire and
+  recovering multiple reserved slots, clear with dead-worker active job, clear waiting for a
+  synchronous fallback write and preventing auto-file resurrection, panic-safe clearing-epoch reset,
+  concurrent direct clear serialization, save wake-race `SlotBusy`, non-invalidating restore failure
+  requeuing a canceled autosave) plus 2 serve tests for `/v1/cache/clear` admission
+  serialization/409/spawn_blocking and concurrent `begin_request` non-serialization; all pass and
+  existing autosave tests call `flush_persistence()` before asserting files.
 - **GPU f16 + int8 KV + hybrid auto persistence:** full GPU f16 and `--kv-type int8` both saved and
   restored (98,416 and 52,336 byte files), reporting `cached_tokens: 4` with identical output after
   restart (`n_prompt_tokens_cache: 8`); hybrid `--gpu-layers 8` saved a 147,584-byte combined
@@ -1387,26 +1405,35 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   `--slot-save-path` are untouched); it runs on `spawn_blocking`. `erase` cancels a queued autosave
   or waits for an in-flight one, resets the slot and removes that slot's auto-persist file.
   Saving an empty slot is rejected (`409 slot_cache_empty`), and a request-owned slot returns
-  `409 slot_busy`; a draining slot does not: `save_slot_to` waits for the queued/in-flight
-  autosave to finish (preserving completed-request persistence) and captures the latest completed
-  state, while a validated `restore_slot_from` supersedes a queued autosave (or waits for an
-  in-flight one), removes the stale auto-persist file so a restart cannot resurrect pre-restore
-  cache, and marks the on-disk state known-empty/unknown (the next completion writes a fresh
-  snapshot). With full-GPU multi-slot batching, each snapshot reads/writes only that slot's slice
-  of the shared KV pool. Auto-persist snapshot work runs on the single background worker without
-  holding the slot pool mutex; the request thread only enqueues the job, so a very large cached
-  prefix no longer adds readback/checksum/fsync/rename latency to the request that produced it.
+  `409 slot_busy`; a slot draining for background autosave is not immediately `409`: `save_slot_to`
+  waits for the queued/in-flight autosave to finish (preserving completed-request persistence) and
+  captures the latest completed state, while a validated `restore_slot_from` supersedes a queued
+  autosave (or waits for an in-flight one), removes the stale auto-persist file so a restart cannot
+  resurrect pre-restore cache, and marks the on-disk state known-empty/unknown (the next completion
+  writes a fresh snapshot); a non-invalidating backend restore failure leaves slot state unchanged
+  and requeues a canceled queued autosave. Because the worker releases the slot to the shared free
+  list and wakes all waiters, a woken manual operation can still return `409 slot_busy` if another
+  request or waiter claims the slot first. With full-GPU multi-slot batching, each snapshot
+  reads/writes only that slot's slice of the shared KV pool. Auto-persist snapshot work runs on the
+  single background worker without holding the slot pool mutex; the request thread only enqueues
+  the job, so a very large cached prefix no longer adds readback/checksum/fsync/rename latency to
+  the request that produced it.
   A slot stays draining until its snapshot finishes, so bursts of changed requests can queue
   behind the single worker (queue bounded by the slot count), and **with `max_slots=1` the next
   sequential request waits for the draining slot to be snapshotted** before it can run (the
   request-path latency win therefore applies to multi-slot/idle-slot workloads, not single-slot
   back-to-back sequences; see the benchmark notes). Worker write failures/panics (including a
   panic holding the slot runner lock, whose poisoned mutex is recovered) are warned and retried
-  on the next completion; dead-worker recovery runs under the pool mutex even when free slots
-  exist, `flush_persistence()` returns `Err` if the worker died, completion falls back to
-  synchronous persistence if the worker is unavailable, and engine drop checks the join result,
-  warns on worker panic, and synchronously flushes still-reserved snapshots (normal shutdown waits
-  for the worker to drain; there is no forced-kill timeout if the backend blocks).
+  on the next completion; a worker exit guard recovers reserved slots, marks the worker exited
+  (recording the warning under the pool mutex), and `notify_all`s parked flush/save/acquire/clear
+  waiters even while the thread unwinds, and liveness checks consult both
+  `JoinHandle::is_finished()` and that flag. Dead-worker recovery runs under the pool mutex even
+  when free slots exist, `flush_persistence()` returns `Err` if the worker died, completion falls
+  back to synchronous persistence if the worker is unavailable (clear waits for such in-flight
+  synchronous writes so they cannot resurrect auto files), and engine drop checks the join result,
+  warns on worker panic, and synchronously flushes still-reserved snapshots with per-slot
+  `catch_unwind` panic guards (normal shutdown waits for the worker to drain; there is no
+  forced-kill timeout if the backend blocks).
 - **MoE GPU execution (Phase 1 + Phase 2A raw experts) caveats:** `qwen3moe`/`mixtral` run on the
   GPU with a host-authoritative LRU expert cache (`--moe-expert-cache-mib`, default remaining VRAM
   budget after dense/attention/router weights, KV and scratch at 10% headroom; `0` disables GPU MoE
@@ -1642,11 +1669,11 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (545 workspace tests - GGUF 75 passed + 1 ignored microbenchmark, CLI 13, tokenizer 7,
-engine 317 passed + 1 ignored manual synthetic MoE bench-fixture writer, registry 4, server 55,
+Unit tests (554 workspace tests - GGUF 75 passed + 1 ignored microbenchmark, CLI 13, tokenizer 7,
+engine 325 passed + 1 ignored manual synthetic MoE bench-fixture writer, registry 4, server 56,
 loki-io 74 [9 library unit tests: 3 portable + 6 Windows-only; 65 integration: 11 buffer,
 9 memory, 8 file, 4 device, 17 engine, 16 overlapped/IOCP], plus 2 loki-io doctests =
-547 passing test cases; 2 ignored helpers), including the **AVX-512/AVX2/SIMD dispatch,
+556 passing test cases; 2 ignored helpers), including the **AVX-512/AVX2/SIMD dispatch,
 parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512
 per-type fallback, subprocess `LOKI_SIMD` integration test, all 34 dot kernels on
 encoded/edge/zero-scale rows, 5 bit-exact dequant kernels, F16/BF16 special values,
@@ -1662,15 +1689,21 @@ validation, shared-file disjoint concurrency, cancelled/dropped batches, failed/
 completions restored with valid buffers, `ensure_host_buffers` scratch repair and scratch clear on
 container error, truncated-file overlapped read failure, partial-batch `BlockBackend` failure
 injection, single and two-dirty-victim partial write-back failure/retry, and `io_engine`
-stats/serde; see [docs/PAGED_KV.md](PAGED_KV.md)), 24 background-autosave engine tests (12 initial + 12 audit regressions:
-scheduling/flush waiting, bounded multi-slot queue, manual save waiting/latest state,
-restore/erase coordination, clear epoch race, write-failure retry, worker panic/poison
-recovery, dead-worker recovery with free slots, flush error on worker death, shutdown
-join-Err synchronous flush, spawn-failure fallback, snapshot-panic runner-poison recovery,
-GPU snapshot overlap decode, engine-drop flush + restart, 3-slot concurrent flush + restart,
-snapshot parity across speculative/logprobs/stop paths, zero-token cancel removal, mixed-waiter
-`notify_all` wakeup, concurrent flush callers) plus 1 serve test for `/v1/cache/clear` admission
-serialization/409/spawn_blocking, and
+stats/serde; see [docs/PAGED_KV.md](PAGED_KV.md)), 32 background-autosave engine tests (12 initial
++ 12 audit-round tests [mixed-waiter `notify_all` wakeup, restore supersede/removal/restart
+non-resurrection, validation-failed restore preservation, clearing-epoch race, concurrent flush
+callers, dead-worker recovery with free slots, flush error on worker death, shutdown join-Err
+synchronous flush, spawn-failure fallback, snapshot-panic runner-poison recovery, worker
+runner-lock independence for other-slot decode; manual-save preservation is an extended initial
+test] + 8 follow-up regressions [worker-death exit guard waking parked flush/save/acquire waiters,
+multiple reserved-slot recovery, clear with dead-worker active job, clear waiting for synchronous
+fallback write, panic-safe clearing-epoch reset, concurrent direct clear serialization, save
+wake-race `SlotBusy`, non-invalidating restore-failure requeue], plus scheduling/flush waiting,
+bounded multi-slot queue, manual save waiting/latest state, restore/erase coordination,
+write-failure retry, worker panic/poison recovery, engine-drop flush + restart, 3-slot concurrent
+flush + restart, snapshot parity across speculative/logprobs/stop paths, zero-token cancel removal)
+plus 2 serve tests for `/v1/cache/clear` admission serialization/409/spawn_blocking and concurrent
+`begin_request` non-serialization, and
 **12 runnable CPU MoE tests**
 (merged from `feat/cpu-moe` `b8ab804` at `9bc5e3f`; plus 1 ignored bench-fixture writer: exact grouped batch
 prefill/verify/hybrid-prefix and fused decode vs per-token reference bits across F32/F16/Q8_0/Q4_K,

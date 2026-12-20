@@ -889,6 +889,14 @@ struct SlotPool {
     /// enqueue new autosave jobs for the old cache epoch; the clear removes files, clears
     /// tracking/caches, then resets this flag under the pool mutex.
     clearing: bool,
+    /// Number of request-thread synchronous persistence fallbacks currently writing outside
+    /// the pool mutex (worker unavailable). `clear_prompt_cache` waits for this to reach 0 so
+    /// a late sync write cannot resurrect an auto file after clear removes files.
+    sync_persist_inflight: usize,
+    /// Set by the worker's exit guard when it exits unexpectedly (not during shutdown), so
+    /// liveness checks under the pool mutex report the dead worker even while the thread is
+    /// still unwinding and `JoinHandle::is_finished()` is still false.
+    worker_exited: bool,
     #[cfg(test)]
     acquire_waiters: usize,
     #[cfg(test)]
@@ -931,6 +939,9 @@ struct PersistenceTestHooks {
     /// Called after the worker locks the slot's runner and before `write_slot_snapshot`.
     /// A panic here poisons the runner mutex and exercises snapshot panic recovery.
     in_write: Option<Arc<dyn Fn(usize) + Send + Sync>>,
+    /// Called by the worker after popping a job when `exit_worker` is armed, immediately
+    /// before the deliberate outside-catch panic. Tests use it to park waiters before death.
+    before_worker_exit: Option<Arc<dyn Fn(usize) + Send + Sync>>,
     /// When set, the worker thread panics outside the per-job `catch_unwind` after popping
     /// its next job, terminating the worker for dead-worker recovery tests.
     exit_worker: bool,
@@ -961,6 +972,19 @@ impl PersistenceContext {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .in_write
+            .clone();
+        if let Some(hook) = hook {
+            hook(slot);
+        }
+    }
+
+    #[cfg(test)]
+    fn before_worker_exit(&self, slot: usize) {
+        let hook = self
+            .hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .before_worker_exit
             .clone();
         if let Some(hook) = hook {
             hook(slot);
@@ -1035,21 +1059,36 @@ impl Drop for PersistenceWorker {
         for (slot, tokens) in pending {
             let path =
                 slot_cache::auto_cache_path(&self.context.dir, self.context.fingerprint, slot);
-            let result = if tokens.is_empty() {
-                slot_cache::remove_snapshot_file(&path)
-            } else {
-                let mut runner = self.context.slots[slot]
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                write_slot_snapshot(
-                    &self.context.config,
-                    self.context.capacity,
-                    self.context.fingerprint,
-                    &mut runner,
-                    &tokens,
-                    &path,
-                )
-                .map(|_| ())
+            // Recovery writes run from Drop (possibly while unwinding): catch panics per slot
+            // so one failing snapshot cannot escape Drop, wedge the slot, or abort a double
+            // panic. Any recovered slot is still released below.
+            let result: Result<(), EngineError> = match std::panic::catch_unwind(
+                std::panic::AssertUnwindSafe(|| -> Result<(), EngineError> {
+                    if tokens.is_empty() {
+                        slot_cache::remove_snapshot_file(&path)
+                    } else {
+                        let mut runner = self.context.slots[slot]
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        #[cfg(test)]
+                        self.context.in_write(slot);
+                        write_slot_snapshot(
+                            &self.context.config,
+                            self.context.capacity,
+                            self.context.fingerprint,
+                            &mut runner,
+                            &tokens,
+                            &path,
+                        )
+                        .map(|_| ())
+                    }
+                }),
+            ) {
+                Ok(result) => result,
+                Err(payload) => Err(EngineError::Inference(format!(
+                    "worker shutdown recovery panicked: {}",
+                    panic_payload_message(payload.as_ref())
+                ))),
             };
             let ok = result.is_ok();
             if let Err(e) = result {
@@ -1097,6 +1136,50 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 fn persistence_worker_loop(context: Arc<PersistenceContext>) {
+    /// Outer guard for the worker thread: whether the loop exits normally or panics outside
+    /// the per-job catch_unwind (for example an injected termination or allocation panic),
+    /// an unexpected exit (!shutdown) atomically recovers reserved slots, records the
+    /// dead-worker flag under the pool mutex, and wakes every parked waiter via notify_all.
+    struct WorkerExitGuard {
+        context: Arc<PersistenceContext>,
+    }
+    impl Drop for WorkerExitGuard {
+        fn drop(&mut self) {
+            let warning = {
+                let mut pool = self.context.pool.lock().unwrap_or_else(|e| e.into_inner());
+                if pool.shutdown {
+                    None
+                } else {
+                    let recovered = recover_dead_persistence_slots(&mut pool);
+                    pool.worker_exited = true;
+                    let message = if recovered.is_empty() {
+                        "prompt-cache persistence worker stopped unexpectedly".to_string()
+                    } else {
+                        format!(
+                            "prompt-cache persistence worker stopped unexpectedly; recovered slots {recovered:?}"
+                        )
+                    };
+                    // Record the warning while still holding the pool mutex so any thread that
+                    // observes `worker_exited` (or wakes from the notify below) sees the
+                    // recovered state and its warning together.
+                    self.context
+                        .warnings
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(message.clone());
+                    Some(message)
+                }
+            };
+            if let Some(message) = warning {
+                let mut stderr = std::io::stderr();
+                let _ = writeln!(stderr, "loki: prompt cache warning: {message}");
+            }
+            self.context.pool_cv.notify_all();
+        }
+    }
+    let _exit_guard = WorkerExitGuard {
+        context: Arc::clone(&context),
+    };
     loop {
         let job = {
             let mut pool = context.pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -1119,7 +1202,9 @@ fn persistence_worker_loop(context: Arc<PersistenceContext>) {
         #[cfg(test)]
         if context.take_worker_exit() {
             // Deliberately outside the per-job catch_unwind: terminates the worker thread
-            // with an active job reserved to exercise dead-worker recovery paths.
+            // with an active job reserved to exercise dead-worker recovery paths. The hook
+            // lets tests park waiters while the worker is still alive but about to die.
+            context.before_worker_exit(job.slot);
             panic!("injected persistence worker termination");
         }
         process_persist_job(&context, job);
@@ -1407,6 +1492,14 @@ struct Inner {
     persistence: Option<PersistenceWorker>,
     #[cfg(test)]
     waiter_cv: Condvar,
+    #[cfg(test)]
+    sync_persist_hook: Mutex<Option<Arc<dyn Fn(usize) + Send + Sync>>>,
+    #[cfg(test)]
+    clear_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    reserve_wake_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    restore_apply_hook: Mutex<Option<Arc<dyn Fn(usize) -> Result<(), EngineError> + Send + Sync>>>,
     /// Shared GPU context handle used to read paged KV / MoE cache statistics
     /// without locking a generation slot.
     #[cfg(feature = "gpu")]
@@ -1931,43 +2024,113 @@ fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     i
 }
 
+/// Release every slot reserved by a persistence worker that exited unexpectedly and mark
+/// their on-disk state unknown so the next completion retries. Must be called with the pool
+/// mutex held. Returns the recovered slot ids.
+fn recover_dead_persistence_slots(pool: &mut SlotPool) -> Vec<usize> {
+    pool.jobs.clear();
+    pool.active_job = None;
+    let mut recovered = Vec::new();
+    for slot in 0..pool.draining.len() {
+        if pool.draining[slot] {
+            pool.draining[slot] = false;
+            pool.busy[slot] = false;
+            if !pool.free.contains(&slot) {
+                pool.free.push(slot);
+            }
+            pool.persisted_tokens[slot] = None;
+            recovered.push(slot);
+        }
+    }
+    recovered
+}
+
 impl Inner {
     fn warn(&self, message: String) {
         warn_sink(&self.warnings, message);
     }
 
-    /// True while the engine-owned persistence worker thread is running.
-    fn persistence_worker_alive(&self) -> bool {
-        self.persistence
-            .as_ref()
-            .and_then(|worker| worker.handle.as_ref())
-            .is_some_and(|handle| !handle.is_finished())
+    /// True while the engine-owned persistence worker is usable. Must be called with the
+    /// pool mutex held so the worker's exit guard's `worker_exited` flag is observed
+    /// atomically with wait predicates (the flag is set while the thread unwinds, before
+    /// `JoinHandle::is_finished()` becomes true).
+    fn persistence_worker_alive(&self, pool: &SlotPool) -> bool {
+        !pool.worker_exited
+            && self
+                .persistence
+                .as_ref()
+                .and_then(|worker| worker.handle.as_ref())
+                .is_some_and(|handle| !handle.is_finished())
     }
 
-    /// Release every slot reserved by a persistence worker that exited unexpectedly and mark
-    /// their on-disk state unknown so the next completion retries. Must be called with the pool
-    /// mutex held. Returns the recovered slot ids.
+    /// Release every slot reserved by a persistence worker that exited unexpectedly.
     fn recover_dead_persistence_locked(&self, pool: &mut SlotPool) -> Vec<usize> {
-        pool.jobs.clear();
-        pool.active_job = None;
-        let mut recovered = Vec::new();
-        for slot in 0..pool.draining.len() {
-            if pool.draining[slot] {
-                pool.draining[slot] = false;
-                pool.busy[slot] = false;
-                if !pool.free.contains(&slot) {
-                    pool.free.push(slot);
-                }
-                pool.persisted_tokens[slot] = None;
-                recovered.push(slot);
-            }
+        recover_dead_persistence_slots(pool)
+    }
+
+    #[cfg(test)]
+    fn call_sync_persist_hook(&self, slot: usize) {
+        let hook = self
+            .sync_persist_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(slot);
         }
-        recovered
+    }
+
+    #[cfg(test)]
+    fn call_clear_hook(&self) {
+        let hook = self
+            .clear_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    fn call_reserve_wake_hook(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.reserve_wake_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    #[cfg(test)]
+    fn call_restore_apply_hook(&self, slot: usize) -> Option<Result<(), EngineError>> {
+        let hook = self
+            .restore_apply_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        hook.map(|hook| hook(slot))
     }
 }
 
 fn pool_has_persistence_work(pool: &SlotPool) -> bool {
     !pool.jobs.is_empty() || pool.active_job.is_some() || pool.draining.iter().any(|&d| d)
+}
+
+/// RAII owner of the `clearing` cache epoch: resets the flag and wakes parked waiters even if
+/// a panic unwinds out of `clear_prompt_cache`.
+struct ClearingGuard<'a> {
+    inner: &'a Inner,
+    armed: bool,
+}
+
+impl Drop for ClearingGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
+            pool.clearing = false;
+            drop(pool);
+            self.inner.pool_cv.notify_all();
+        }
+    }
 }
 
 struct SlotGuard<'a> {
@@ -2002,7 +2165,7 @@ impl Drop for SlotGuard<'_> {
         // enqueue/fallback decision.
         {
             let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
-            let worker_alive = self.inner.persistence_worker_alive();
+            let worker_alive = self.inner.persistence_worker_alive(&pool);
             if pool_has_persistence_work(&pool) && !worker_alive {
                 recovered = self.inner.recover_dead_persistence_locked(&mut pool);
             }
@@ -2030,7 +2193,10 @@ impl Drop for SlotGuard<'_> {
                             } else {
                                 // The worker could not be started (or stopped unexpectedly):
                                 // preserve durability by falling back to the synchronous
-                                // snapshot/removal path.
+                                // snapshot/removal path. Publish the inflight marker so a
+                                // concurrent clear waits for this write and cannot let it
+                                // resurrect an auto file after removal.
+                                pool.sync_persist_inflight += 1;
                                 sync_persist = true;
                             }
                         }
@@ -2057,6 +2223,8 @@ impl Drop for SlotGuard<'_> {
             return;
         }
         if sync_persist {
+            #[cfg(test)]
+            self.inner.call_sync_persist_hook(self.index);
             let dir = self
                 .inner
                 .prompt_cache_dir
@@ -2078,21 +2246,46 @@ impl Drop for SlotGuard<'_> {
                 )
                 .map(|_| ())
             };
-            let persisted_update = match result {
-                Ok(()) => Some(tokens),
-                Err(e) => {
+            let mut file_ok = result.is_ok();
+            if let Err(e) = result {
+                self.inner.warn(format!(
+                    "failed to persist prompt cache '{}': {e}",
+                    path.display()
+                ));
+            }
+            drop(runner.take());
+            // If clear_prompt_cache began while this synchronous fallback was writing, remove
+            // the file before releasing the inflight marker so clear's removal/final pass is
+            // coherent and no late auto file can be resurrected after clear returns.
+            let clearing_now = self
+                .inner
+                .pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clearing;
+            if clearing_now && file_ok {
+                if let Err(e) = slot_cache::remove_snapshot_file(&path) {
                     self.inner.warn(format!(
-                        "failed to persist prompt cache '{}': {e}",
+                        "failed to remove prompt cache '{}' after clear raced with synchronous persistence: {e}",
                         path.display()
                     ));
-                    None
                 }
-            };
-            drop(runner.take());
+                file_ok = false;
+            }
             let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
-            pool.persisted_tokens[self.index] = persisted_update;
+            if pool.clearing {
+                pool.persisted_tokens[self.index] = None;
+            } else {
+                pool.persisted_tokens[self.index] = if file_ok { Some(tokens) } else { None };
+            }
+            pool.sync_persist_inflight = pool.sync_persist_inflight.saturating_sub(1);
             pool.busy[self.index] = false;
-            pool.free.push(self.index);
+            if !pool.free.contains(&self.index) {
+                pool.free.push(self.index);
+            }
+            drop(pool);
+            self.inner.pool_cv.notify_all();
+            return;
         }
         self.inner.pool_cv.notify_all();
     }
@@ -2356,6 +2549,10 @@ struct SlotOpGuard<'a> {
     runner: Option<MutexGuard<'a, RunnerBackend>>,
     cache_update: Option<Vec<u32>>,
     persisted_update: Option<Option<Vec<u32>>>,
+    /// Job removed from the queue in `Supersede` mode, retained so an operation that fails
+    /// without changing slot state (e.g. non-invalidating backend restore error) can requeue it.
+    cancelled_job: Option<PersistJob>,
+    requeue_job: Option<PersistJob>,
 }
 
 /// How [`SlotOpGuard::reserve`] treats a slot that is draining for background autosave.
@@ -2377,6 +2574,7 @@ impl<'a> SlotOpGuard<'a> {
             return Err(EngineError::SlotOutOfRange { slot, slots });
         }
         let mut canceled_job = false;
+        let mut cancelled_job = None;
         loop {
             if pool.draining[slot] {
                 // A background autosave for this slot is queued or in flight. In Supersede
@@ -2384,14 +2582,14 @@ impl<'a> SlotOpGuard<'a> {
                 // otherwise wait for the worker so no completed-request persistence is lost.
                 if mode == ReserveMode::Supersede {
                     if let Some(pos) = pool.jobs.iter().position(|job| job.slot == slot) {
-                        pool.jobs.remove(pos);
+                        cancelled_job = Some(pool.jobs.remove(pos).expect("job position valid"));
                         pool.draining[slot] = false;
                         // Keep the slot reserved for this operation (busy stays true, not free).
                         canceled_job = true;
                         break;
                     }
                 }
-                let worker_alive = inner.persistence_worker_alive();
+                let worker_alive = inner.persistence_worker_alive(&pool);
                 if !worker_alive {
                     let recovered = inner.recover_dead_persistence_locked(&mut pool);
                     drop(pool);
@@ -2414,6 +2612,14 @@ impl<'a> SlotOpGuard<'a> {
                 {
                     pool.reserve_waiters -= 1;
                     inner.waiter_cv.notify_all();
+                    // Test hook: pause this waiter after it wakes (with the pool lock released)
+                    // so a test can let another waiter take the released slot first and verify
+                    // the documented SlotBusy wake-race outcome.
+                    if let Some(hook) = inner.call_reserve_wake_hook() {
+                        drop(pool);
+                        hook();
+                        pool = inner.pool.lock().unwrap_or_else(|e| e.into_inner());
+                    }
                 }
                 continue;
             }
@@ -2438,6 +2644,8 @@ impl<'a> SlotOpGuard<'a> {
             runner: Some(runner),
             cache_update: None,
             persisted_update: None,
+            cancelled_job,
+            requeue_job: None,
         })
     }
 
@@ -2460,10 +2668,32 @@ impl<'a> SlotOpGuard<'a> {
         self.persisted_update = persisted_update;
     }
 
+    /// On an operation failure that left slot state unchanged (for example a non-invalidating
+    /// backend restore error after a queued autosave was canceled in `Supersede` mode), hand the
+    /// canceled completed-request autosave job back to the worker when it is released.
+    fn requeue_previous_persistence(&mut self) {
+        self.requeue_job = self.cancelled_job.take();
+    }
+
     fn release(&mut self) {
         // Release the slot lock before touching the pool so a woken request can acquire it.
         drop(self.runner.take());
         let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(job) = self.requeue_job.take() {
+            if self.cache_update.is_none() && self.inner.persistence_worker_alive(&pool) {
+                // Slot state is unchanged and the worker is alive: restore the canceled queued
+                // autosave so completed-request persistence is not lost. The slot stays busy and
+                // draining (out of `free`) until the worker finishes it.
+                pool.draining[self.slot] = true;
+                pool.jobs.push_back(job);
+                drop(pool);
+                self.inner.pool_cv.notify_all();
+                return;
+            }
+            // Worker unavailable or state changed: leave on-disk state unknown so the next
+            // completion retries.
+            pool.persisted_tokens[self.slot] = None;
+        }
         if let Some(tokens) = self.cache_update.take() {
             pool.cache_tokens[self.slot] = tokens;
         }
@@ -2506,14 +2736,16 @@ fn precheck_slot_idle(inner: &Inner, slot: usize) -> Result<(), EngineError> {
 fn acquire_slot<'a>(inner: &'a Inner, prompt_ids: &[u32]) -> SlotGuard<'a> {
     let mut pool = inner.pool.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if pool_has_persistence_work(&pool) && !inner.persistence_worker_alive() {
+        if pool_has_persistence_work(&pool) && !inner.persistence_worker_alive(&pool) {
             // Never wedge requests or leave stale draining slots behind a dead worker,
             // even when another free slot is available: recover all reserved slots first.
             let recovered = inner.recover_dead_persistence_locked(&mut pool);
             drop(pool);
-            inner.warn(format!(
-                "prompt-cache persistence worker stopped unexpectedly; recovered slots {recovered:?}"
-            ));
+            if !recovered.is_empty() {
+                inner.warn(format!(
+                    "prompt-cache persistence worker stopped unexpectedly; recovered slots {recovered:?}"
+                ));
+            }
             inner.pool_cv.notify_all();
             pool = inner.pool.lock().unwrap_or_else(|e| e.into_inner());
             continue;
@@ -2775,6 +3007,8 @@ impl Engine {
             active_job: None,
             shutdown: false,
             clearing: false,
+            sync_persist_inflight: 0,
+            worker_exited: false,
             #[cfg(test)]
             acquire_waiters: 0,
             #[cfg(test)]
@@ -2855,6 +3089,14 @@ impl Engine {
             persistence,
             #[cfg(test)]
             waiter_cv: Condvar::new(),
+            #[cfg(test)]
+            sync_persist_hook: Mutex::new(None),
+            #[cfg(test)]
+            clear_hook: Mutex::new(None),
+            #[cfg(test)]
+            reserve_wake_hook: Mutex::new(None),
+            #[cfg(test)]
+            restore_apply_hook: Mutex::new(None),
             #[cfg(feature = "gpu")]
             paging: paging_shared,
             #[cfg(feature = "gpu")]
@@ -2982,15 +3224,12 @@ impl Engine {
     /// this call; `Err` is returned when the persistence worker terminated
     /// unexpectedly (any reserved slots are recovered first).
     pub fn flush_persistence(&self) -> Result<(), EngineError> {
-        let Some(worker) = &self.inner.persistence else {
+        if self.inner.persistence.is_none() {
             return Ok(());
-        };
+        }
         let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            let worker_finished = worker
-                .handle
-                .as_ref()
-                .is_none_or(|handle| handle.is_finished());
+            let worker_finished = !self.inner.persistence_worker_alive(&pool);
             if worker_finished {
                 // Never wedge the engine on a dead worker: release every reserved slot and
                 // mark their on-disk state unknown so the next completion retries.
@@ -3074,13 +3313,15 @@ impl Engine {
     /// When automatic prompt-cache persistence is configured, queued background
     /// autosave jobs are canceled, a clearing epoch prevents request completions
     /// from enqueueing old-epoch jobs or resurrecting files, an in-flight
-    /// snapshot is awaited, and the on-disk auto-persist snapshot files for this
-    /// model are removed so a restart does not resurrect cleared caches. A
-    /// request completing while clearing skips persistence and has its cache
-    /// cleared by the final epoch pass.
+    /// snapshot (or request-thread synchronous fallback write) is awaited, and
+    /// the on-disk auto-persist snapshot files for this model are removed so a
+    /// restart does not resurrect cleared caches. A request completing while
+    /// clearing skips persistence and has its cache cleared by the final epoch
+    /// pass. Concurrent direct callers serialize on the clearing epoch; the epoch
+    /// is released by an RAII guard even if the clear panics.
     pub fn clear_prompt_cache(&self) {
-        let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
         if self.inner.persistence.is_none() && self.inner.prompt_cache_dir.is_none() {
+            let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
             for tokens in pool.cache_tokens.iter_mut() {
                 tokens.clear();
             }
@@ -3088,9 +3329,35 @@ impl Engine {
             self.inner.pool_cv.notify_all();
             return;
         }
+        // Declared before every pool guard so on unwind the pool guard drops first, then the
+        // guard can lock the pool and release the clearing epoch without deadlocking.
+        let mut clearing_guard = ClearingGuard {
+            inner: &self.inner,
+            armed: false,
+        };
+        let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
+        // Serialize concurrent direct clear callers: only one may own the clearing epoch.
+        while pool.clearing {
+            #[cfg(test)]
+            {
+                pool.clear_waiters += 1;
+                self.inner.waiter_cv.notify_all();
+            }
+            pool = self
+                .inner
+                .pool_cv
+                .wait(pool)
+                .unwrap_or_else(|e| e.into_inner());
+            #[cfg(test)]
+            {
+                pool.clear_waiters -= 1;
+                self.inner.waiter_cv.notify_all();
+            }
+        }
         // Enter the clearing epoch under the pool mutex: request completions that finish
         // during clearing must not enqueue new old-epoch autosave jobs.
         pool.clearing = true;
+        clearing_guard.armed = true;
         // Cancel queued jobs that have not started and hand their slots back to the free
         // list; the stale auto files are removed below. New requests admitted while clearing
         // run normally but their completions skip persistence until the epoch ends.
@@ -3110,14 +3377,15 @@ impl Engine {
             self.inner.pool_cv.notify_all();
         }
         let mut recovered = Vec::new();
-        // Wait for an in-flight autosave job (if any) and until the queue is empty. The
-        // clearing flag prevents new jobs from being enqueued, so this drains monotonically.
+        // Wait for an in-flight autosave job (if any), the queue to empty, and any request-thread
+        // synchronous fallback write to finish. The clearing flag prevents new jobs from being
+        // enqueued, so this drains monotonically.
         loop {
-            if pool.jobs.is_empty() && pool.active_job.is_none() {
-                break;
+            if pool_has_persistence_work(&pool) && !self.inner.persistence_worker_alive(&pool) {
+                recovered.extend(self.inner.recover_dead_persistence_locked(&mut pool));
             }
-            if !self.inner.persistence_worker_alive() {
-                recovered = self.inner.recover_dead_persistence_locked(&mut pool);
+            if pool.jobs.is_empty() && pool.active_job.is_none() && pool.sync_persist_inflight == 0
+            {
                 break;
             }
             #[cfg(test)]
@@ -3145,6 +3413,8 @@ impl Engine {
                 "prompt-cache persistence worker stopped unexpectedly; recovered slots {recovered:?}"
             ));
         }
+        #[cfg(test)]
+        self.inner.call_clear_hook();
         let mut removal_results = Vec::new();
         if let Some(dir) = &self.inner.prompt_cache_dir {
             for slot in 0..self.inner.slots.len() {
@@ -3159,8 +3429,9 @@ impl Engine {
                 removal_results.push(removed);
             }
         }
-        // Final epoch pass under the pool mutex: apply removal tracking, wipe any cache
-        // tokens written by completions during clearing, end the epoch, and wake waiters.
+        // Final epoch pass under the pool mutex: apply removal tracking and wipe any cache
+        // tokens written by completions during clearing. `ClearingGuard` resets the flag and
+        // wakes waiters when it drops (including on panic).
         let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
         for (slot, removed) in removal_results.into_iter().enumerate() {
             pool.persisted_tokens[slot] = if removed.is_ok() {
@@ -3172,9 +3443,9 @@ impl Engine {
         for tokens in pool.cache_tokens.iter_mut() {
             tokens.clear();
         }
-        pool.clearing = false;
         drop(pool);
         self.inner.pool_cv.notify_all();
+        drop(clearing_guard);
     }
 
     /// Save an idle slot's cached token prefix and KV rows to `path` in the
@@ -3183,11 +3454,13 @@ impl Engine {
     /// If the slot is draining for a background autosave, this waits for that
     /// queued/in-flight autosave to finish first (preserving completed-request
     /// persistence) instead of canceling it, then captures the same latest
-    /// completed state. Returns [`EngineError::SlotBusy`] while a request owns
-    /// the slot, [`EngineError::SlotCacheEmpty`] when the slot has no cached
-    /// tokens, and [`EngineError::SnapshotIo`] on filesystem errors. The write
-    /// is atomic (temp file + fsync + rename) and parent directories are
-    /// created.
+    /// completed state. Because the worker releases the slot to the shared free
+    /// list and wakes all waiters, another request may claim the slot first, in
+    /// which case this returns [`EngineError::SlotBusy`]. Returns
+    /// [`EngineError::SlotBusy`] while a request owns the slot,
+    /// [`EngineError::SlotCacheEmpty`] when the slot has no cached tokens, and
+    /// [`EngineError::SnapshotIo`] on filesystem errors. The write is atomic
+    /// (temp file + fsync + rename) and parent directories are created.
     pub fn save_slot_to(
         &self,
         slot_id: usize,
@@ -3227,11 +3500,16 @@ impl Engine {
     /// in-flight one awaited), the slot's auto-persist file is removed so a
     /// restart cannot resurrect pre-restore cache, and the on-disk state is
     /// marked known-empty/unknown (the next completed request writes a fresh
-    /// auto snapshot). Once backend restore starts, a failure can invalidate
-    /// backend state (for example a paged container write failure): the backend
-    /// resets its position to 0, this method clears the slot's cached tokens and
-    /// marks the on-disk auto-persist state unknown, and the slot remains usable
-    /// for a fresh prefill on the next request.
+    /// auto snapshot). A draining autosave slot is allowed through validation
+    /// and superseded; after the worker releases the slot to the shared free list
+    /// and wakes waiters, another request may claim it first, so this can still
+    /// return [`EngineError::SlotBusy`]. Once backend restore starts, a failure
+    /// can invalidate backend state (for example a paged container write failure):
+    /// the backend resets its position to 0, this method clears the slot's cached
+    /// tokens and marks the on-disk auto-persist state unknown, and the slot
+    /// remains usable for a fresh prefill on the next request. A failure before
+    /// backend mutation (slot_invalidated=false) leaves the slot state unchanged
+    /// and requeues any queued autosave canceled by the supersede attempt.
     pub fn restore_slot_from(
         &self,
         slot_id: usize,
@@ -3241,7 +3519,24 @@ impl Engine {
         let validated =
             validate_snapshot_file(&self.inner, path).map_err(|failure| failure.error)?;
         let mut op = SlotOpGuard::reserve(&self.inner, slot_id, ReserveMode::Supersede)?;
-        match apply_validated_snapshot(op.runner(), &validated) {
+        let apply_result = {
+            #[cfg(test)]
+            {
+                match self.inner.call_restore_apply_hook(slot_id) {
+                    Some(Ok(())) => Ok(()),
+                    Some(Err(error)) => Err(RestoreKvFailure {
+                        error,
+                        slot_invalidated: false,
+                    }),
+                    None => apply_validated_snapshot(op.runner(), &validated),
+                }
+            }
+            #[cfg(not(test))]
+            {
+                apply_validated_snapshot(op.runner(), &validated)
+            }
+        };
+        match apply_result {
             Ok(()) => {
                 // A successful manual restore supersedes the slot's auto-persist file:
                 // remove it so a restart cannot resurrect the pre-restore prefix. The next
@@ -3272,6 +3567,10 @@ impl Engine {
                     // Backend pages were invalidated mid-restore: clear the cached token prefix
                     // and persisted tracking so the next request cannot reuse stale tokens.
                     op.commit(Some(Vec::new()), Some(None));
+                } else {
+                    // Slot state is unchanged: requeue any queued autosave canceled by
+                    // `Supersede` so completed-request persistence is not lost.
+                    op.requeue_previous_persistence();
                 }
                 Err(failure.error)
             }
@@ -4897,6 +5196,55 @@ mod tests {
             .before_job = hook;
     }
 
+    fn set_persistence_before_worker_exit_hook(engine: &Engine, hook: Option<BeforeJobHook>) {
+        let worker = engine
+            .inner
+            .persistence
+            .as_ref()
+            .expect("engine should own a persistence worker");
+        worker
+            .context
+            .hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .before_worker_exit = hook;
+    }
+
+    fn set_sync_persist_hook(engine: &Engine, hook: Option<BeforeJobHook>) {
+        *engine
+            .inner
+            .sync_persist_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    fn set_clear_hook(engine: &Engine, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *engine
+            .inner
+            .clear_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    fn set_reserve_wake_hook(engine: &Engine, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *engine
+            .inner
+            .reserve_wake_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    fn set_restore_apply_hook(
+        engine: &Engine,
+        hook: Option<Arc<dyn Fn(usize) -> Result<(), EngineError> + Send + Sync>>,
+    ) {
+        *engine
+            .inner
+            .restore_apply_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
     fn set_persistence_in_write_hook(engine: &Engine, hook: Option<BeforeJobHook>) {
         let worker = engine
             .inner
@@ -6297,22 +6645,19 @@ mod tests {
                 .and_then(|worker| worker.handle.as_ref())
                 .is_some_and(|handle| handle.is_finished())
         });
+        // The worker's exit guard already recovered every reserved slot, recorded the
+        // dead-worker flag, warned, and woke waiters (even while other slots are free).
         {
             let pool = engine.inner.pool.lock().unwrap();
-            assert!(pool.draining[0] && pool.busy[0]);
-            assert_eq!(pool.active_job, Some(0));
+            assert!(pool.worker_exited);
+            assert!(!pool.draining[0] && !pool.busy[0] && pool.free.contains(&0));
+            assert_eq!(pool.persisted_tokens[0], None);
+            assert!(pool.jobs.is_empty() && pool.active_job.is_none());
             assert!(
                 pool.free.contains(&1),
-                "slot 1 is free while slot 0 is wedged"
+                "slot 1 was free alongside recovered slot 0"
             );
         }
-
-        // A new request on free slot 1 must still recover dead-worker slot 0 (previously
-        // dead-worker recovery only ran when the free list was empty).
-        let second = engine
-            .generate_text(&tiny_request(vec![7, 8, 9, 10]))
-            .unwrap();
-        assert!(!second.tokens.is_empty());
         let warnings = engine.persistence_warnings();
         assert!(
             warnings
@@ -6321,13 +6666,21 @@ mod tests {
                     && w.contains("recovered slots [0]")),
             "{warnings:?}"
         );
+
+        // A new request on free slot 1 must observe the dead worker and fall back to
+        // synchronous persistence on completion.
+        let second = engine
+            .generate_text(&tiny_request(vec![7, 8, 9, 10]))
+            .unwrap();
+        assert!(!second.tokens.is_empty());
         let used_slot = {
             let pool = engine.inner.pool.lock().unwrap();
-            assert!(!pool.draining[0] && !pool.busy[0] && pool.free.contains(&0));
-            assert_eq!(pool.persisted_tokens[0], None);
+            assert!(!pool.draining.iter().any(|&d| d));
+            assert!(!pool.busy.iter().any(|&b| b));
             assert!(pool.jobs.is_empty() && pool.active_job.is_none());
             let used = (0..2)
-                .find(|&slot| pool.persisted_tokens[slot].is_some())
+                .find(|&slot| slot == 0 && pool.persisted_tokens[slot].is_some())
+                .or_else(|| (0..2).find(|&slot| pool.persisted_tokens[slot].is_some()))
                 .expect("used slot persisted synchronously after worker death");
             assert_eq!(
                 pool.persisted_tokens[used].as_deref(),
@@ -6339,7 +6692,9 @@ mod tests {
             );
             used
         };
-        assert_ne!(used_slot, 0);
+        // Slot 0 was recovered (its autosave was never written); the new request persisted its
+        // own slot synchronously (whichever free slot it acquired).
+        assert!(used_slot < 2);
 
         let err = engine.flush_persistence().unwrap_err();
         assert!(
@@ -6362,35 +6717,31 @@ mod tests {
         let out = engine
             .generate_text(&tiny_request(vec![3, 4, 5, 6]))
             .unwrap();
-        wait_until("dead worker with reserved slot", || {
-            engine
-                .inner
-                .persistence
-                .as_ref()
-                .and_then(|worker| worker.handle.as_ref())
-                .is_some_and(|handle| handle.is_finished())
+        wait_until("dead worker exit guard recovery", || {
+            let pool = engine.inner.pool.lock().unwrap();
+            pool.worker_exited
         });
-        assert!(engine.inner.pool.lock().unwrap().draining[0]);
-        let err = engine.flush_persistence().unwrap_err();
-        assert!(
-            matches!(&err, EngineError::Inference(msg) if msg.contains("recovered slots [0]")),
-            "{err}"
-        );
         {
             let pool = engine.inner.pool.lock().unwrap();
             assert!(!pool.draining[0] && !pool.busy[0] && pool.free.contains(&0));
             assert!(pool.jobs.is_empty() && pool.active_job.is_none());
             assert_eq!(pool.persisted_tokens[0], None);
         }
-        assert!(!auto_path.exists());
+        let warnings = engine.persistence_warnings();
         assert!(
-            engine
-                .persistence_warnings()
+            warnings
                 .iter()
-                .any(|w| w.contains("worker stopped unexpectedly")),
-            "{:?}",
-            engine.persistence_warnings()
+                .any(|w| w.contains("worker stopped unexpectedly")
+                    && w.contains("recovered slots [0]")),
+            "{warnings:?}"
         );
+        let err = engine.flush_persistence().unwrap_err();
+        assert!(
+            matches!(&err, EngineError::Inference(msg) if msg.contains("worker stopped unexpectedly")),
+            "{err}"
+        );
+        assert!(!auto_path.exists());
+        assert!(engine.persistence_warnings().len() > warnings.len());
 
         // Slot remains usable; with the worker dead, completion falls back to synchronous
         // persistence and writes the auto file directly.
@@ -6409,7 +6760,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_exit_during_shutdown_flushes_pending_jobs_synchronously_and_warns() {
+    fn worker_exit_during_shutdown_recovers_pending_jobs_and_guards_recovery_panics() {
         let model = temp_test_path("tiny-async-drop-recovery.gguf");
         write_tiny_llama_model(&model);
         let cache_dir = model.parent().unwrap().join("pcache-drop-recovery");
@@ -6418,6 +6769,16 @@ mod tests {
         let warnings = Arc::clone(&engine.inner.warnings);
         let gate = WorkerGate::new();
         set_persistence_before_job_hook(&engine, Some(gate.hook()));
+        // Panic during shutdown recovery for slot 1's pending snapshot (job 0 on slot 0 still
+        // runs through the worker's normal in_write hook without panicking).
+        set_persistence_in_write_hook(
+            &engine,
+            Some(Arc::new(|slot| {
+                if slot == 1 {
+                    panic!("injected shutdown recovery panic");
+                }
+            })),
+        );
         engine
             .generate_text(&tiny_request(vec![3, 4, 5, 6]))
             .unwrap();
@@ -6425,39 +6786,38 @@ mod tests {
         engine
             .generate_text(&tiny_request(vec![7, 8, 9, 10]))
             .unwrap();
-        let (tokens_0, tokens_1) = {
+        let tokens_0 = {
             let pool = engine.inner.pool.lock().unwrap();
             assert_eq!(pool.active_job, Some(0));
             assert_eq!(pool.jobs.len(), 1);
-            (pool.cache_tokens[0].clone(), pool.cache_tokens[1].clone())
+            pool.cache_tokens[0].clone()
         };
-        // Let job 0 finish, then terminate the worker outside catch_unwind when it pops
-        // job 1 from the queue, leaving job 1 reserved with no worker.
+        // Arm termination on the worker's next pop (job 1), and release the gate only after
+        // Engine::drop has set shutdown=true so the exit guard leaves recovery to Drop.
         arm_persistence_worker_exit(&engine);
-        gate.release();
-        wait_until("worker exit after first job", || {
-            engine
-                .inner
-                .persistence
-                .as_ref()
-                .and_then(|worker| worker.handle.as_ref())
-                .is_some_and(|handle| handle.is_finished())
+        let gate_release = gate.clone();
+        // Hold only the pool Arc: holding an `Arc<Inner>` would keep Inner alive and prevent
+        // Engine::drop from running PersistenceWorker::drop (which sets `shutdown`).
+        let pool_release = Arc::clone(&engine.inner.pool);
+        let releaser = std::thread::spawn(move || {
+            wait_until("engine drop sets worker shutdown", || {
+                pool_release
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .shutdown
+            });
+            gate_release.release();
         });
-        {
-            let pool = engine.inner.pool.lock().unwrap();
-            assert!(pool.draining[1] && pool.busy[1]);
-            assert_eq!(pool.active_job, Some(1));
-        }
         drop(engine);
+        releaser.join().unwrap();
         let auto0 = slot_cache::auto_cache_path(&cache_dir, fp, 0);
         let auto1 = slot_cache::auto_cache_path(&cache_dir, fp, 1);
         assert!(auto0.exists(), "worker-written slot 0 snapshot");
-        assert!(
-            auto1.exists(),
-            "shutdown recovery must synchronously flush the reserved slot"
-        );
         assert_eq!(auto_file_tokens(&auto0), tokens_0);
-        assert_eq!(auto_file_tokens(&auto1), tokens_1);
+        assert!(
+            !auto1.exists(),
+            "panic-guarded shutdown recovery must not leave a partial slot 1 file"
+        );
         let recorded = warnings.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert!(
             recorded.iter().any(|w| w.contains("panicked on shutdown")
@@ -6468,6 +6828,14 @@ mod tests {
             recorded
                 .iter()
                 .any(|w| w.contains("unfinished jobs") && w.contains("synchronous flush")),
+            "{recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|w| w.contains("failed to flush prompt cache")
+                    && w.contains("shutdown recovery panicked")
+                    && w.contains("injected shutdown recovery panic")),
             "{recorded:?}"
         );
         let _ = std::fs::remove_dir_all(model.parent().unwrap());
@@ -6591,10 +6959,14 @@ mod tests {
 
     #[cfg(feature = "gpu")]
     #[test]
-    fn gpu_autosave_snapshot_overlaps_other_slot_decode() {
+    fn gpu_worker_runner_lock_does_not_block_other_slot_decode() {
+        // This test pauses the autosave worker in the test hook after it locks slot 0's
+        // runner and before write_slot_snapshot/GPU readback starts. It verifies runner-lock
+        // and pool-mutex independence for another slot's GPU decode, not overlap between the
+        // actual GPU snapshot readback and decode.
         if crate::gpu_headless::open().is_none() {
             eprintln!(
-                "skipping gpu_autosave_snapshot_overlaps_other_slot_decode: no usable wgpu adapter"
+                "skipping gpu_worker_runner_lock_does_not_block_other_slot_decode: no usable wgpu adapter"
             );
             return;
         }
@@ -6625,14 +6997,14 @@ mod tests {
         let engine = match Engine::load(&model, options) {
             Ok(engine) => engine,
             Err(e) => {
-                eprintln!("skipping gpu_autosave_snapshot_overlaps_other_slot_decode: {e}");
+                eprintln!("skipping gpu_worker_runner_lock_does_not_block_other_slot_decode: {e}");
                 let _ = std::fs::remove_dir_all(&root);
                 return;
             }
         };
         let fp = engine.inner.fingerprint;
         let gate = WorkerGate::new();
-        // Block after the worker locks slot 0's runner and before the GPU snapshot/write.
+        // Pause the worker after it locks slot 0's runner and before the GPU snapshot/write.
         set_persistence_in_write_hook(&engine, Some(gate.hook()));
         let first = engine
             .generate_text(&tiny_request(vec![3, 4, 5, 6]))
@@ -6674,6 +7046,624 @@ mod tests {
         assert!(engine.persistence_warnings().is_empty());
         drop(engine);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn worker_death_wakes_parked_flush_and_save_waiters() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let model = temp_test_path("tiny-async-death-wake.gguf");
+        write_tiny_llama_model(&model);
+        let cache_dir = model.parent().unwrap().join("pcache-death-wake");
+        let manual = model.parent().unwrap().join("manual-death-wake.lokikv");
+        let engine = tiny_engine(&model, 1, KvCacheType::F16, Some(cache_dir.clone()));
+        let auto_path = slot_cache::auto_cache_path(&cache_dir, engine.inner.fingerprint, 0);
+        let exit_gate = WorkerGate::new();
+        set_persistence_before_worker_exit_hook(&engine, Some(exit_gate.hook()));
+        arm_persistence_worker_exit(&engine);
+        let out = engine
+            .generate_text(&tiny_request(vec![3, 4, 5, 6]))
+            .unwrap();
+        exit_gate.wait_started(1);
+        let expected_tokens = {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert_eq!(pool.active_job, Some(0));
+            assert!(pool.draining[0] && pool.busy[0]);
+            pool.cache_tokens[0].clone()
+        };
+
+        // Park flush and manual-save waiters on the pool condvar BEFORE the worker dies.
+        let (flush_tx, flush_rx) = mpsc::channel();
+        let engine_flush = engine.clone();
+        let flush_thread = std::thread::spawn(move || {
+            let result = engine_flush.flush_persistence();
+            let _ = flush_tx.send(());
+            result
+        });
+        wait_for_pool_waiter(&engine, "flush waiter parked before worker death", |pool| {
+            pool.flush_waiters >= 1
+        });
+        let (save_tx, save_rx) = mpsc::channel();
+        let engine_save = engine.clone();
+        let manual_save = manual.clone();
+        let save_thread = std::thread::spawn(move || {
+            let result = engine_save.save_slot_to(0, &manual_save);
+            let _ = save_tx.send(());
+            result
+        });
+        wait_for_pool_waiter(&engine, "save waiter parked before worker death", |pool| {
+            pool.reserve_waiters >= 1
+        });
+
+        // The worker panics outside the per-job catch: its exit guard must recover the slot,
+        // set worker_exited, warn, and notify_all so both parked waiters return promptly.
+        exit_gate.release();
+        flush_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("flush waiter must wake when the worker dies");
+        save_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("save waiter must wake when the worker dies");
+        let flush_result = flush_thread.join().unwrap();
+        let save_result = save_thread.join().unwrap();
+        assert!(
+            matches!(&flush_result, Err(EngineError::Inference(msg)) if msg.contains("stopped unexpectedly")),
+            "{flush_result:?}"
+        );
+        let saved = save_result.expect("manual save should acquire the recovered slot");
+        assert_eq!(saved.tokens, expected_tokens.len());
+        assert_eq!(auto_file_tokens(&manual), expected_tokens);
+        assert!(
+            !auto_path.exists(),
+            "worker died before writing its snapshot; exit recovery leaves persisted unknown"
+        );
+        {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert!(pool.worker_exited);
+            assert!(!pool.draining[0] && !pool.busy[0] && pool.free.contains(&0));
+            assert!(pool.jobs.is_empty() && pool.active_job.is_none());
+            assert_eq!(pool.persisted_tokens[0], None);
+        }
+        let warnings = engine.persistence_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("worker stopped unexpectedly")
+                    && w.contains("recovered slots [0]")),
+            "{warnings:?}"
+        );
+        assert!(!out.tokens.is_empty());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
+    }
+
+    #[test]
+    fn worker_death_wakes_parked_acquire_and_recovers_multiple_reserved_slots() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let model = temp_test_path("tiny-async-death-multi.gguf");
+        write_tiny_llama_model(&model);
+        let cache_dir = model.parent().unwrap().join("pcache-death-multi");
+        let engine = tiny_engine(&model, 2, KvCacheType::F16, Some(cache_dir.clone()));
+        let exit_gate = WorkerGate::new();
+        set_persistence_before_worker_exit_hook(&engine, Some(exit_gate.hook()));
+        arm_persistence_worker_exit(&engine);
+        engine
+            .generate_text(&tiny_request(vec![3, 4, 5, 6]))
+            .unwrap();
+        exit_gate.wait_started(1);
+        engine
+            .generate_text(&tiny_request(vec![7, 8, 9, 10]))
+            .unwrap();
+        {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert_eq!(pool.active_job, Some(0));
+            assert_eq!(pool.jobs.len(), 1);
+            assert_eq!(pool.jobs.front().unwrap().slot, 1);
+            assert!(pool.draining[0] && pool.draining[1]);
+            assert!(pool.busy[0] && pool.busy[1]);
+            assert!(pool.free.is_empty());
+        }
+
+        // Park a request on acquire_slot while both slots are reserved by the dying worker.
+        let (req_tx, req_rx) = mpsc::channel();
+        let engine_req = engine.clone();
+        let req_thread = std::thread::spawn(move || {
+            let result = engine_req.generate_text(&tiny_request(vec![3, 4, 5, 6]));
+            let _ = req_tx.send(());
+            result
+        });
+        wait_for_pool_waiter(
+            &engine,
+            "acquire waiter parked before worker death",
+            |pool| pool.acquire_waiters >= 1,
+        );
+        exit_gate.release();
+        req_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("acquire waiter must wake when the worker dies");
+        let out = req_thread.join().unwrap().unwrap();
+        assert!(!out.tokens.is_empty());
+        let warnings = engine.persistence_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("worker stopped unexpectedly")
+                    && w.contains("recovered slots [0, 1]")),
+            "{warnings:?}"
+        );
+        let auto_path;
+        {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert!(pool.worker_exited);
+            assert!(!pool.draining.iter().any(|&d| d));
+            assert!(!pool.busy.iter().any(|&b| b));
+            // Both slots were recovered, then the request acquired one and persisted its cache
+            // synchronously (worker dead) into that slot.
+            assert!(pool.jobs.is_empty() && pool.active_job.is_none());
+            let used = (0..2)
+                .find(|&slot| pool.persisted_tokens[slot].is_some())
+                .expect("one slot persisted synchronously");
+            assert_eq!(pool.persisted_tokens[1 - used], None);
+            assert_eq!(
+                pool.persisted_tokens[used].as_deref(),
+                Some(pool.cache_tokens[used].as_slice())
+            );
+            auto_path = slot_cache::auto_cache_path(&cache_dir, engine.inner.fingerprint, used);
+            assert_eq!(auto_file_tokens(&auto_path), pool.cache_tokens[used]);
+        }
+        assert!(engine.flush_persistence().is_err());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
+    }
+
+    #[test]
+    fn clear_with_dead_worker_active_job_finishes_and_does_not_hang() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let model = temp_test_path("tiny-async-clear-dead.gguf");
+        write_tiny_llama_model(&model);
+        let cache_dir = model.parent().unwrap().join("pcache-clear-dead");
+        let engine = tiny_engine(&model, 1, KvCacheType::F16, Some(cache_dir.clone()));
+        let exit_gate = WorkerGate::new();
+        set_persistence_before_worker_exit_hook(&engine, Some(exit_gate.hook()));
+        arm_persistence_worker_exit(&engine);
+        engine
+            .generate_text(&tiny_request(vec![3, 4, 5, 6]))
+            .unwrap();
+        exit_gate.wait_started(1);
+
+        let (clear_tx, clear_rx) = mpsc::channel();
+        let engine_clear = engine.clone();
+        let clear_thread = std::thread::spawn(move || {
+            engine_clear.clear_prompt_cache();
+            let _ = clear_tx.send(());
+        });
+        wait_for_pool_waiter(
+            &engine,
+            "clear waiting for active job before death",
+            |pool| pool.clear_waiters >= 1,
+        );
+        {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert!(pool.clearing);
+            assert_eq!(pool.active_job, Some(0));
+        }
+        exit_gate.release();
+        clear_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("clear waiter must wake when the worker dies");
+        clear_thread.join().unwrap();
+        {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert!(!pool.clearing);
+            assert!(pool.worker_exited);
+            assert!(!pool.draining[0] && !pool.busy[0] && pool.free.contains(&0));
+            assert!(pool.jobs.is_empty() && pool.active_job.is_none());
+            assert!(pool.cache_tokens[0].is_empty());
+            assert_eq!(pool.persisted_tokens[0], Some(Vec::new()));
+        }
+        assert!(auto_files(&cache_dir).is_empty());
+        let warnings = engine.persistence_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("worker stopped unexpectedly")
+                    && w.contains("recovered slots [0]")),
+            "{warnings:?}"
+        );
+        // Engine remains usable; dead worker falls back to synchronous persistence.
+        let out = engine
+            .generate_text(&tiny_request(vec![7, 8, 9, 10]))
+            .unwrap();
+        assert!(!out.tokens.is_empty());
+        let auto_path = slot_cache::auto_cache_path(&cache_dir, engine.inner.fingerprint, 0);
+        assert!(auto_path.exists());
+        assert_eq!(
+            auto_file_tokens(&auto_path),
+            engine.inner.pool.lock().unwrap().cache_tokens[0]
+        );
+        assert!(engine.flush_persistence().is_err());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
+    }
+
+    #[test]
+    fn clear_waits_for_sync_fallback_and_prevents_auto_file_resurrection() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let model = temp_test_path("tiny-async-sync-clear.gguf");
+        write_tiny_llama_model(&model);
+        let cache_dir = model.parent().unwrap().join("pcache-sync-clear");
+        let engine = tiny_engine(&model, 1, KvCacheType::F16, Some(cache_dir.clone()));
+        arm_persistence_worker_exit(&engine);
+        engine
+            .generate_text(&tiny_request(vec![3, 4, 5, 6]))
+            .unwrap();
+        wait_until("worker exit guard recovery", || {
+            let pool = engine.inner.pool.lock().unwrap();
+            pool.worker_exited && !pool.draining[0]
+        });
+
+        // Dead worker: the next completion takes the synchronous fallback path. Pause it after
+        // it has published the sync_persist_inflight marker and before it writes.
+        let sync_gate = WorkerGate::new();
+        let hook_gate = sync_gate.clone();
+        set_sync_persist_hook(
+            &engine,
+            Some(Arc::new(move |_slot| {
+                (hook_gate.hook())(0);
+            })),
+        );
+        let (gen_tx, gen_rx) = mpsc::channel();
+        let engine_gen = engine.clone();
+        let gen_thread = std::thread::spawn(move || {
+            let result = engine_gen.generate_text(&tiny_request(vec![7, 8, 9, 10]));
+            let _ = gen_tx.send(());
+            result
+        });
+        sync_gate.wait_started(1);
+        {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert_eq!(pool.sync_persist_inflight, 1);
+            assert!(pool.busy[0] && !pool.draining[0]);
+            assert!(!pool.clearing);
+        }
+
+        // Start clear while the sync fallback write is in flight: clear must wait for it.
+        let (clear_tx, clear_rx) = mpsc::channel();
+        let engine_clear = engine.clone();
+        let clear_thread = std::thread::spawn(move || {
+            engine_clear.clear_prompt_cache();
+            let _ = clear_tx.send(());
+        });
+        wait_for_pool_waiter(&engine, "clear waiting for sync fallback", |pool| {
+            pool.clear_waiters >= 1
+        });
+        {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert!(pool.clearing);
+            assert_eq!(pool.sync_persist_inflight, 1);
+            assert!(pool.jobs.is_empty() && pool.active_job.is_none());
+        }
+        assert!(
+            clear_rx.try_recv().is_err(),
+            "clear must not return while a synchronous fallback write is in flight"
+        );
+        sync_gate.release();
+        gen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("generate thread completes after sync gate");
+        clear_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("clear thread completes after sync gate");
+        let second = gen_thread.join().unwrap().unwrap();
+        assert!(!second.tokens.is_empty());
+        clear_thread.join().unwrap();
+
+        assert!(
+            auto_files(&cache_dir).is_empty(),
+            "sync fallback must not resurrect an auto file after clear"
+        );
+        {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert!(!pool.clearing);
+            assert_eq!(pool.sync_persist_inflight, 0);
+            assert!(pool.cache_tokens[0].is_empty());
+            assert_eq!(pool.persisted_tokens[0], Some(Vec::new()));
+            assert!(!pool.draining[0] && !pool.busy[0] && pool.free.contains(&0));
+        }
+        // Healthy afterwards: the next completion persists synchronously (worker still dead).
+        set_sync_persist_hook(&engine, None);
+        let third = engine
+            .generate_text(&tiny_request(vec![3, 4, 5, 6]))
+            .unwrap();
+        assert!(!third.tokens.is_empty());
+        let auto_path = slot_cache::auto_cache_path(&cache_dir, engine.inner.fingerprint, 0);
+        assert!(auto_path.exists());
+        assert_eq!(
+            auto_file_tokens(&auto_path),
+            engine.inner.pool.lock().unwrap().cache_tokens[0]
+        );
+        assert!(engine.flush_persistence().is_err());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
+    }
+
+    #[test]
+    fn clear_epoch_is_released_if_clear_panics() {
+        let model = temp_test_path("tiny-async-clear-panic.gguf");
+        write_tiny_llama_model(&model);
+        let cache_dir = model.parent().unwrap().join("pcache-clear-panic");
+        let engine = tiny_engine(&model, 1, KvCacheType::F16, Some(cache_dir.clone()));
+        let auto_path = slot_cache::auto_cache_path(&cache_dir, engine.inner.fingerprint, 0);
+        let _ = engine
+            .generate_text(&tiny_request(vec![3, 4, 5, 6]))
+            .unwrap();
+        engine.flush_persistence().unwrap();
+        assert!(auto_path.exists());
+
+        let panic_once = Arc::new(AtomicBool::new(true));
+        let flag = Arc::clone(&panic_once);
+        set_clear_hook(
+            &engine,
+            Some(Arc::new(move || {
+                if flag.swap(false, AtomicOrdering::SeqCst) {
+                    panic!("injected clear panic");
+                }
+            })),
+        );
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.clear_prompt_cache()));
+        assert!(result.is_err());
+        {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert!(!pool.clearing, "clearing epoch must reset on unwind");
+            assert!(!pool.draining.iter().any(|&d| d));
+            assert!(!pool.busy.iter().any(|&b| b));
+        }
+        set_clear_hook(&engine, None);
+
+        // Autosave must not be silently disabled after the panic.
+        let out = engine
+            .generate_text(&tiny_request(vec![7, 8, 9, 10]))
+            .unwrap();
+        assert!(!out.tokens.is_empty());
+        engine.flush_persistence().unwrap();
+        let pool = engine.inner.pool.lock().unwrap();
+        assert_eq!(auto_file_tokens(&auto_path), pool.cache_tokens[0]);
+        assert_eq!(
+            pool.persisted_tokens[0].as_deref(),
+            Some(pool.cache_tokens[0].as_slice())
+        );
+        drop(pool);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
+    }
+
+    #[test]
+    fn concurrent_direct_clear_callers_serialize_on_clearing_epoch() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let model = temp_test_path("tiny-async-clear-concurrent.gguf");
+        write_tiny_llama_model(&model);
+        let cache_dir = model.parent().unwrap().join("pcache-clear-concurrent");
+        let engine = tiny_engine(&model, 1, KvCacheType::F16, Some(cache_dir.clone()));
+        let gate = WorkerGate::new();
+        let hook_gate = gate.clone();
+        let first = Arc::new(AtomicBool::new(true));
+        set_clear_hook(
+            &engine,
+            Some(Arc::new(move || {
+                if first.swap(false, AtomicOrdering::SeqCst) {
+                    (hook_gate.hook())(0);
+                }
+            })),
+        );
+
+        let (c1_tx, c1_rx) = mpsc::channel();
+        let engine_1 = engine.clone();
+        let clear_1 = std::thread::spawn(move || {
+            engine_1.clear_prompt_cache();
+            let _ = c1_tx.send(());
+        });
+        gate.wait_started(1);
+        assert!(engine.inner.pool.lock().unwrap().clearing);
+
+        let (c2_tx, c2_rx) = mpsc::channel();
+        let engine_2 = engine.clone();
+        let clear_2 = std::thread::spawn(move || {
+            engine_2.clear_prompt_cache();
+            let _ = c2_tx.send(());
+        });
+        wait_for_pool_waiter(&engine, "second clear waiting for clearing epoch", |pool| {
+            pool.clear_waiters >= 1
+        });
+        assert!(engine.inner.pool.lock().unwrap().clearing);
+        assert!(
+            c2_rx.try_recv().is_err(),
+            "second clear must wait for the current clearing epoch to finish"
+        );
+        gate.release();
+        c1_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first clear completes");
+        c2_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second clear completes after first releases epoch");
+        clear_1.join().unwrap();
+        clear_2.join().unwrap();
+        {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert!(!pool.clearing);
+            assert!(pool.jobs.is_empty() && pool.active_job.is_none());
+            assert!(!pool.draining.iter().any(|&d| d));
+            assert!(!pool.busy.iter().any(|&b| b));
+            assert!(pool.cache_tokens.iter().all(|tokens| tokens.is_empty()));
+            assert_eq!(pool.persisted_tokens[0], Some(Vec::new()));
+        }
+        assert!(auto_files(&cache_dir).is_empty());
+        set_clear_hook(&engine, None);
+        let out = engine
+            .generate_text(&tiny_request(vec![3, 4, 5, 6]))
+            .unwrap();
+        assert!(!out.tokens.is_empty());
+        engine.flush_persistence().unwrap();
+        assert_eq!(auto_files(&cache_dir).len(), 1);
+        drop(engine);
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
+    }
+
+    #[test]
+    fn save_wake_race_returns_slot_busy_when_another_waiter_claims_slot_first() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let model = temp_test_path("tiny-async-save-race.gguf");
+        write_tiny_llama_model(&model);
+        let cache_dir = model.parent().unwrap().join("pcache-save-race");
+        let manual = model.parent().unwrap().join("manual-save-race.lokikv");
+        let engine = tiny_engine(&model, 1, KvCacheType::F16, Some(cache_dir.clone()));
+        let job_gate = WorkerGate::new();
+        set_persistence_before_job_hook(&engine, Some(job_gate.hook()));
+        let out = engine
+            .generate_text(&tiny_request(vec![3, 4, 5, 6]))
+            .unwrap();
+        job_gate.wait_started(1);
+        let cache_len = engine.inner.pool.lock().unwrap().cache_tokens[0].len();
+
+        // Pause a save waiter right after it wakes from the draining-slot wait (pool lock
+        // released), letting another waiter claim the newly freed slot first.
+        let wake_gate = WorkerGate::new();
+        let wake_hook_gate = wake_gate.clone();
+        set_reserve_wake_hook(
+            &engine,
+            Some(Arc::new(move || {
+                (wake_hook_gate.hook())(0);
+            })),
+        );
+        let (save_tx, save_rx) = mpsc::channel();
+        let engine_save = engine.clone();
+        let manual_save = manual.clone();
+        let save_thread = std::thread::spawn(move || {
+            let result = engine_save.save_slot_to(0, &manual_save);
+            let _ = save_tx.send(());
+            result
+        });
+        wait_for_pool_waiter(&engine, "save parked on draining slot", |pool| {
+            pool.reserve_waiters >= 1
+        });
+        job_gate.release();
+        wake_gate.wait_started(1);
+        let held = SlotOpGuard::reserve(&engine.inner, 0, ReserveMode::WaitPersistence).unwrap();
+        assert!(engine.inner.pool.lock().unwrap().busy[0]);
+        wake_gate.release();
+        save_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("save waiter returns after wake race");
+        let result = save_thread.join().unwrap();
+        assert!(
+            matches!(result, Err(EngineError::SlotBusy { slot: 0 })),
+            "woken manual save may return SlotBusy if another waiter claimed the slot: {result:?}"
+        );
+        drop(held);
+        set_reserve_wake_hook(&engine, None);
+        let saved = engine.save_slot_to(0, &manual).unwrap();
+        assert_eq!(saved.tokens, cache_len);
+        assert_eq!(
+            auto_file_tokens(&manual),
+            engine.inner.pool.lock().unwrap().cache_tokens[0]
+        );
+        assert!(!out.tokens.is_empty());
+        engine.flush_persistence().unwrap();
+        assert!(engine.persistence_warnings().is_empty());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
+    }
+
+    #[test]
+    fn non_invalidating_restore_failure_requeues_cancelled_autosave() {
+        let model = temp_test_path("tiny-async-restore-requeue.gguf");
+        write_tiny_llama_model(&model);
+        let cache_dir = model.parent().unwrap().join("pcache-restore-requeue");
+        let manual = model
+            .parent()
+            .unwrap()
+            .join("manual-restore-requeue.lokikv");
+        let engine = tiny_engine(&model, 2, KvCacheType::F16, Some(cache_dir.clone()));
+        let fp = engine.inner.fingerprint;
+
+        engine
+            .generate_text(&tiny_request(vec![3, 4, 5, 6]))
+            .unwrap();
+        engine.flush_persistence().unwrap();
+        let _ = engine.save_slot_to(0, &manual).unwrap();
+
+        let gate = WorkerGate::new();
+        set_persistence_before_job_hook(&engine, Some(gate.hook()));
+        engine
+            .generate_text(&tiny_request(vec![11, 12, 13, 14]))
+            .unwrap();
+        gate.wait_started(1);
+        let active_slot = engine.inner.pool.lock().unwrap().active_job.unwrap();
+        engine
+            .generate_text(&tiny_request(vec![20, 21, 22, 23]))
+            .unwrap();
+        let (queued_slot, queued_tokens) = {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert_eq!(pool.jobs.len(), 1);
+            let slot = pool.jobs.front().unwrap().slot;
+            assert_ne!(slot, active_slot);
+            assert!(pool.draining[slot] && pool.draining[active_slot]);
+            (slot, pool.cache_tokens[slot].clone())
+        };
+        set_restore_apply_hook(
+            &engine,
+            Some(Arc::new(move |_slot| {
+                Err(EngineError::Inference(
+                    "injected non-invalidating restore failure".to_string(),
+                ))
+            })),
+        );
+        let err = engine.restore_slot_from(queued_slot, &manual).unwrap_err();
+        assert!(
+            format!("{err}").contains("injected non-invalidating restore failure"),
+            "{err}"
+        );
+        // The queued autosave canceled by Supersede must be requeued because slot state is
+        // unchanged (non-invalidating restore error).
+        {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert_eq!(pool.jobs.len(), 1);
+            assert_eq!(pool.jobs.front().unwrap().slot, queued_slot);
+            assert!(pool.draining[queued_slot] && pool.busy[queued_slot]);
+            assert!(!pool.free.contains(&queued_slot));
+            assert!(pool.draining[active_slot]);
+            assert_eq!(pool.cache_tokens[queued_slot], queued_tokens);
+        }
+        set_restore_apply_hook(&engine, None);
+        gate.release();
+        engine.flush_persistence().unwrap();
+        let queued_auto = slot_cache::auto_cache_path(&cache_dir, fp, queued_slot);
+        assert!(queued_auto.exists());
+        {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert_eq!(auto_file_tokens(&queued_auto), queued_tokens);
+            assert_eq!(
+                pool.persisted_tokens[queued_slot].as_deref(),
+                Some(queued_tokens.as_slice())
+            );
+            assert!(!pool.draining.iter().any(|&d| d));
+            assert!(!pool.busy.iter().any(|&b| b));
+        }
+        assert!(engine.persistence_warnings().is_empty());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
     }
 
     #[test]

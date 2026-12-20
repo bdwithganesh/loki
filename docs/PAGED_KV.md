@@ -402,13 +402,20 @@ tokens with `ignore_eos`:
   snapshot/restore still locks the paged state per layer on the worker (other slots proceed between
   layers). Auto-persist files are eventually consistent: `Engine::flush_persistence()` (or engine
   drop) waits for queued autosaves, while `/v1/cache/clear` (serialized with request admission and
-  run on `spawn_blocking`), manual `restore`/`erase`, and queued/in-flight autosaves coordinate so
-  stale snapshots cannot overwrite cleared/restored/erased state. Manual `restore` validates the
-  snapshot before reserving the slot (validation errors preserve pending autosaves); a successful
-  restore supersedes/cancels a queued autosave, waits for an in-flight one, and removes the stale
-  auto-persist file (so restart does not resurrect pre-restore cache); `clear_prompt_cache` uses a
-  clearing epoch that prevents completions during clear from re-enqueueing old-epoch jobs (see
-  README/PORTING background-autosave notes, single-slot scope, and live latency numbers).
+  run on `spawn_blocking`), manual `save`/`restore`/`erase`, and queued/in-flight autosaves
+  coordinate so stale snapshots cannot overwrite cleared/restored/erased state. Manual `save` waits
+  for the queued/in-flight autosave; `restore`/`erase` supersede (cancel a queued autosave, wait
+  for an in-flight one), but because the worker releases the slot to the shared free list and wakes
+  all waiters, a woken manual operation can still return `409 slot_busy` if another request or
+  waiter claims the slot first. Manual `restore` validates the snapshot before reserving the slot
+  (validation errors preserve pending autosaves); a successful restore removes the stale
+  auto-persist file (so restart does not resurrect pre-restore cache), a non-invalidating backend
+  restore failure requeues the canceled autosave, and invalidating failures clear the slot;
+  `clear_prompt_cache` uses a panic-safe clearing epoch that prevents completions during clear from
+  re-enqueueing old-epoch jobs, serializes concurrent direct callers, and waits for in-flight
+  synchronous fallback writes; a worker exit guard recovers reserved slots, marks the worker exited,
+  and wakes parked waiters so worker death cannot hang them. See README/PORTING
+  background-autosave notes, single-slot scope, and live latency numbers.
 
 ### Streamed mode (context / working set larger than pool)
 
@@ -550,15 +557,15 @@ tokens, `ctx 512`, page dirs under `%TEMP%` on `C:`):
   `tokens_cached 4`, identical text, 1,572,864 bytes read.
 - **`LOKI_KEEP_KV_PAGES=1`**: leaves the 6,291,456-byte `.bin` (96 x 64 KiB) and 92-byte `.meta`
   (`LOKI-KVP` magic, version 1) in place after process exit; normal drop removes them.
-- **Tests**: workspace **545 passed + 2 `loki-io` doctests (2 ignored helpers)** — engine 317
+- **Tests**: workspace **554 passed + 2 `loki-io` doctests (2 ignored helpers)** — engine 325
   (incl. 29 `kv_page` tests: the 24 prior tests plus 5 audit tests covering 36 KiB/68 KiB
   non-divisor-K round-trips across all file engines, `io_engine` stats/serde + Auto engine
   reporting, missing/wrong-size overlapped completions replaced with valid exact-page buffers,
   `ensure_host_buffers` scratch repair, and two-dirty-victim partial write-back failure/retry;
   the prior `LOKI_KV_PAGE_IO` parsing test now covers `iolink`, `iocp`/`overlapped`, `sync`/
-  `sync_fallback`/aliases, invalid values and the Auto policy; plus 24 background-autosave engine
+  `sync_fallback`/aliases, invalid values and the Auto policy; plus 32 background-autosave engine
   tests and updated paged restore expectations), GGUF 75 (incl. 1 ignored
-  microbenchmark), CLI 13, tokenizer 7, registry 4, serve 55, `loki-io` 74. All 9 `paged_gpu`
+  microbenchmark), CLI 13, tokenizer 7, registry 4, serve 56, `loki-io` 74. All 9 `paged_gpu`
   tests pass on the RTX 4080 with zero skips; with
   `LOKI_GPU_ADAPTER=__no_such_adapter__` 9/9 pass with `skipping paged_gpu_...: no usable wgpu
   adapter` (and the engine paged restore test passes with its skip message). `cargo fmt --all --

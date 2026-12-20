@@ -644,14 +644,23 @@ mod tests {
         assert_eq!(v["error"]["code"], "cache_busy");
         state.finish_request(&Err("done".to_string()));
 
-        // Holding the admission lane blocks new request admission until released.
+        // Holding the admission lane blocks new request admission until released; signal
+        // immediately before awaiting admission and assert the task stays pending.
+        use std::time::Duration;
         let admission = state.lock_admission().await;
+        let (before_tx, before_rx) = tokio::sync::oneshot::channel();
         let state_wait = state.clone();
-        let begin_task = tokio::spawn(async move {
+        let mut begin_task = tokio::spawn(async move {
+            let _ = before_tx.send(());
             state_wait.begin_request("req-waiting", 1).await;
         });
-        tokio::task::yield_now().await;
-        assert!(!begin_task.is_finished());
+        before_rx.await.expect("begin_request task started");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut begin_task)
+                .await
+                .is_err(),
+            "begin_request must stay blocked while admission lane is held"
+        );
         assert_eq!(state.counters_snapshot().2, 0);
         drop(admission);
         begin_task.await.unwrap();
@@ -662,8 +671,10 @@ mod tests {
         // Holding the admission lane also blocks a clear request until released; clear then
         // runs on the blocking pool and succeeds.
         let admission = state.lock_admission().await;
+        let (clear_started_tx, clear_started_rx) = tokio::sync::oneshot::channel();
         let app_clear = app.clone();
-        let clear_task = tokio::spawn(async move {
+        let mut clear_task = tokio::spawn(async move {
+            let _ = clear_started_tx.send(());
             call(
                 &app_clear,
                 Request::builder()
@@ -674,8 +685,13 @@ mod tests {
             )
             .await
         });
-        tokio::task::yield_now().await;
-        assert!(!clear_task.is_finished());
+        clear_started_rx.await.expect("clear task started");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut clear_task)
+                .await
+                .is_err(),
+            "clear must stay blocked while admission lane is held"
+        );
         drop(admission);
         let (status, _, body) = clear_task.await.unwrap();
         assert_eq!(status, StatusCode::OK);
@@ -683,6 +699,42 @@ mod tests {
         assert_eq!(v["cleared"], true);
         assert_eq!(state.counters_snapshot().2, 0);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn concurrent_begin_request_admission_is_not_serialized() {
+        use loki_engine::{Device, GpuLayers};
+        let cfg = ServerConfig {
+            gpu_layers: GpuLayers::Fixed(0),
+            ..config_for_test(std::path::Path::new("unused.gguf"), Device::Cpu)
+        };
+        let state = AppState::new(cfg);
+        let n = 8usize;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut handles = Vec::new();
+        for i in 0..n {
+            let st = state.clone();
+            let tx = tx.clone();
+            handles.push(tokio::spawn(async move {
+                st.begin_request(&format!("req-{i}"), 1).await;
+                tx.send(()).unwrap();
+            }));
+        }
+        drop(tx);
+        for _ in 0..n {
+            rx.recv().await.expect("all begin_request tasks admitted");
+        }
+        // All N tasks completed begin_request and released the admission lock; the counter
+        // proves N requests are admitted simultaneously (begin_request is not serialized).
+        assert_eq!(state.counters_snapshot().2, n as u64);
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        assert_eq!(state.counters_snapshot().2, n as u64);
+        for _ in 0..n {
+            state.finish_request(&Err("done".to_string()));
+        }
+        assert_eq!(state.counters_snapshot().2, 0);
     }
 
     #[tokio::test]
