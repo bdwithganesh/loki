@@ -1,0 +1,356 @@
+//! Test-only synthetic GGUF builders for tiny dense/MoE fixtures.
+#![allow(dead_code)]
+//!
+//! These fixtures are synthetic (deterministic seeded weights, tiny widths) and
+//! exist purely to exercise the engine/GPU code paths on machines without real
+//! MoE checkpoints. They are not samples from any real model.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use loki_gguf::builder::GgufBuilder;
+use loki_gguf::{GgmlType, GgufFile, Value};
+
+use crate::config::ModelConfig;
+
+static FIXTURE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Specification for a tiny synthetic MoE GGUF model.
+#[derive(Clone, Debug)]
+pub(crate) struct TinyMoeSpec {
+    pub arch: &'static str,
+    pub n_layer: usize,
+    pub n_expert: usize,
+    pub n_expert_used: usize,
+    pub n_embd: usize,
+    pub n_ff_expert: usize,
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub key_len: usize,
+    pub value_len: usize,
+    pub rope_dim: usize,
+    pub n_vocab: usize,
+    pub context_length: usize,
+    /// GGML storage type of the synthetic matrices (F32, Q8_0, Q4_K, ...).
+    pub source_ty: GgmlType,
+    pub qk_norm: bool,
+    /// Adds an `ffn_gate_shexp.weight` tensor (expected to be rejected).
+    pub shared_expert: bool,
+    pub seed: u64,
+}
+
+impl TinyMoeSpec {
+    /// Standard tiny fixture: 2 layers, 8 experts, top-2, e=64, ffe=128,
+    /// 2 heads x 32-dim, vocab 64, context 64.
+    pub(crate) fn small(arch: &'static str, source_ty: GgmlType) -> Self {
+        Self {
+            arch,
+            n_layer: 2,
+            n_expert: 8,
+            n_expert_used: 2,
+            n_embd: 64,
+            n_ff_expert: 128,
+            n_head: 2,
+            n_head_kv: 2,
+            key_len: 32,
+            value_len: 32,
+            rope_dim: 32,
+            n_vocab: 64,
+            context_length: 64,
+            source_ty,
+            qk_norm: arch == "qwen3moe",
+            shared_expert: false,
+            seed: 0x5EED_1234,
+        }
+    }
+
+    /// Graph dimensions used by the packing unit tests.
+    pub(crate) fn small_for_graph(
+        source_ty: GgmlType,
+        n_embd: usize,
+        n_ff_expert: usize,
+        n_expert: usize,
+    ) -> Self {
+        let mut s = Self::small("qwen3moe", source_ty);
+        s.n_embd = n_embd;
+        s.n_ff_expert = n_ff_expert;
+        s.n_expert = n_expert;
+        s.n_expert_used = 2.min(n_expert);
+        s.n_head = 1;
+        s.n_head_kv = 1;
+        s.key_len = n_embd;
+        s.value_len = n_embd;
+        s.rope_dim = (n_embd / 2).min(64).max(2);
+        if s.rope_dim % 2 != 0 {
+            s.rope_dim -= 1;
+        }
+        s.qk_norm = false;
+        s
+    }
+
+    /// Q4_K-compatible fixture: block size 256 requires matrix widths divisible
+    /// by 256, so use e = ffe = 256 with 4 experts and 2 layers.
+    pub(crate) fn q4k(arch: &'static str) -> Self {
+        let mut s = Self::small(arch, GgmlType::Q4_K);
+        s.n_embd = 256;
+        s.n_ff_expert = 256;
+        s.n_expert = 4;
+        s.n_expert_used = 2;
+        s.n_head = 4;
+        s.n_head_kv = 4;
+        s.key_len = 64;
+        s.value_len = 64;
+        s.rope_dim = 32;
+        s
+    }
+}
+
+/// Deterministic well-conditioned pseudo-random f32 sequence in `[-scale, scale]`.
+fn seeded_values(n: usize, seed: u64, scale: f32) -> Vec<f32> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xD1B5_4A32_D192_ED03;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        // xorshift64*
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        let u = ((v >> 40) as f32) / ((1u32 << 24) as f32); // [0, 1)
+        out.push((u * 2.0 - 1.0) * scale);
+    }
+    out
+}
+
+fn norm_ones(n: usize) -> Vec<f32> {
+    vec![1.0; n]
+}
+
+fn str_array(values: Vec<String>) -> Value {
+    Value::Array {
+        ty: 8,
+        values: values.into_iter().map(Value::String).collect(),
+    }
+}
+
+fn build_tiny_moe_gguf(spec: &TinyMoeSpec) -> Result<Vec<u8>, String> {
+    let e = spec.n_embd;
+    let ffe = spec.n_ff_expert;
+    let ne = spec.n_expert;
+    let arch = spec.arch;
+    let mut b = GgufBuilder::new();
+    b.add_metadata("general.architecture", Value::String(arch.to_string()));
+    b.add_metadata(
+        "general.name",
+        Value::String(format!("tiny-moe-{}", spec.seed)),
+    );
+    b.add_metadata(format!("{arch}.embedding_length"), Value::U32(e as u32));
+    b.add_metadata(
+        format!("{arch}.block_count"),
+        Value::U32(spec.n_layer as u32),
+    );
+    b.add_metadata(
+        format!("{arch}.attention.head_count"),
+        Value::U32(spec.n_head as u32),
+    );
+    b.add_metadata(
+        format!("{arch}.attention.head_count_kv"),
+        Value::U32(spec.n_head_kv as u32),
+    );
+    b.add_metadata(
+        format!("{arch}.attention.key_length"),
+        Value::U32(spec.key_len as u32),
+    );
+    b.add_metadata(
+        format!("{arch}.attention.value_length"),
+        Value::U32(spec.value_len as u32),
+    );
+    b.add_metadata(
+        format!("{arch}.feed_forward_length"),
+        Value::U32(ffe as u32),
+    );
+    b.add_metadata(
+        format!("{arch}.context_length"),
+        Value::U32(spec.context_length as u32),
+    );
+    b.add_metadata(
+        format!("{arch}.rope.dimension_count"),
+        Value::U32(spec.rope_dim as u32),
+    );
+    b.add_metadata(
+        format!("{arch}.attention.layer_norm_rms_epsilon"),
+        Value::F32(1e-5),
+    );
+    b.add_metadata(format!("{arch}.expert_count"), Value::U32(ne as u32));
+    b.add_metadata(
+        format!("{arch}.expert_used_count"),
+        Value::U32(spec.n_expert_used as u32),
+    );
+    b.add_metadata(
+        format!("{arch}.expert_feed_forward_length"),
+        Value::U32(ffe as u32),
+    );
+    // Minimal GPT-2 style tokenizer metadata so Engine::load can build a tokenizer.
+    b.add_metadata(
+        "tokenizer.ggml.tokens",
+        str_array((0..spec.n_vocab).map(|i| format!("t{i}")).collect()),
+    );
+    b.add_metadata(
+        "tokenizer.ggml.scores",
+        Value::Array {
+            ty: 6,
+            values: (0..spec.n_vocab).map(|_| Value::F32(0.0)).collect(),
+        },
+    );
+    b.add_metadata(
+        "tokenizer.ggml.token_type",
+        Value::Array {
+            ty: 5,
+            values: (0..spec.n_vocab).map(|_| Value::I32(1)).collect(),
+        },
+    );
+
+    let add_f32_tensor =
+        |b: &mut GgufBuilder, name: &str, dims: &[u64], values: &[f32]| -> Result<(), String> {
+            b.add_f32_tensor(name, dims, spec.source_ty, values)
+                .map(|_| ())
+                .map_err(|e| format!("tensor '{name}': {e}"))
+        };
+    let add_vec_tensor = |b: &mut GgufBuilder, name: &str, values: &[f32]| -> Result<(), String> {
+        b.add_f32_tensor(name, &[values.len() as u64], GgmlType::F32, values)
+            .map(|_| ())
+            .map_err(|e| format!("tensor '{name}': {e}"))
+    };
+
+    let base_seed = spec.seed;
+    let scale = 0.08f32;
+    add_f32_tensor(
+        &mut b,
+        "token_embd.weight",
+        &[e as u64, spec.n_vocab as u64],
+        &seeded_values(e * spec.n_vocab, base_seed ^ 0x11, 0.15),
+    )?;
+    add_vec_tensor(&mut b, "output_norm.weight", &norm_ones(e))?;
+    add_f32_tensor(
+        &mut b,
+        "output.weight",
+        &[e as u64, spec.n_vocab as u64],
+        &seeded_values(e * spec.n_vocab, base_seed ^ 0x22, 0.12),
+    )?;
+
+    let q_dim = spec.n_head * spec.key_len;
+    let kv_dim = spec.n_head_kv * spec.key_len;
+    let v_dim = spec.n_head_kv * spec.value_len;
+    let o_dim = spec.n_head * spec.value_len;
+    for l in 0..spec.n_layer {
+        let p = |s: &str| format!("blk.{l}.{s}");
+        let lseed = base_seed ^ ((l as u64 + 1).wrapping_mul(0xA5A5_5A5A_1234_5678));
+        add_vec_tensor(&mut b, &p("attn_norm.weight"), &norm_ones(e))?;
+        add_vec_tensor(&mut b, &p("ffn_norm.weight"), &norm_ones(e))?;
+        add_f32_tensor(
+            &mut b,
+            &p("attn_q.weight"),
+            &[e as u64, q_dim as u64],
+            &seeded_values(e * q_dim, lseed ^ 0x31, scale),
+        )?;
+        add_f32_tensor(
+            &mut b,
+            &p("attn_k.weight"),
+            &[e as u64, kv_dim as u64],
+            &seeded_values(e * kv_dim, lseed ^ 0x32, scale),
+        )?;
+        add_f32_tensor(
+            &mut b,
+            &p("attn_v.weight"),
+            &[e as u64, v_dim as u64],
+            &seeded_values(e * v_dim, lseed ^ 0x33, scale),
+        )?;
+        add_f32_tensor(
+            &mut b,
+            &p("attn_output.weight"),
+            &[o_dim as u64, e as u64],
+            &seeded_values(o_dim * e, lseed ^ 0x34, scale),
+        )?;
+        if spec.qk_norm {
+            let qn: Vec<f32> = seeded_values(spec.key_len, lseed ^ 0x35, 0.05)
+                .into_iter()
+                .map(|v| 1.0 + v)
+                .collect();
+            let kn: Vec<f32> = seeded_values(spec.key_len, lseed ^ 0x36, 0.05)
+                .into_iter()
+                .map(|v| 1.0 + v)
+                .collect();
+            add_vec_tensor(&mut b, &p("attn_q_norm.weight"), &qn)?;
+            add_vec_tensor(&mut b, &p("attn_k_norm.weight"), &kn)?;
+        }
+        // Router: wider scale so tokens choose distinct experts.
+        add_f32_tensor(
+            &mut b,
+            &p("ffn_gate_inp.weight"),
+            &[e as u64, ne as u64],
+            &seeded_values(e * ne, lseed ^ 0x40, 0.25),
+        )?;
+        let exps = e * ffe * ne;
+        add_f32_tensor(
+            &mut b,
+            &p("ffn_gate_exps.weight"),
+            &[e as u64, ffe as u64, ne as u64],
+            &seeded_values(exps, lseed ^ 0x51, 0.10),
+        )?;
+        add_f32_tensor(
+            &mut b,
+            &p("ffn_up_exps.weight"),
+            &[e as u64, ffe as u64, ne as u64],
+            &seeded_values(exps, lseed ^ 0x52, 0.10),
+        )?;
+        add_f32_tensor(
+            &mut b,
+            &p("ffn_down_exps.weight"),
+            &[ffe as u64, e as u64, ne as u64],
+            &seeded_values(exps, lseed ^ 0x53, 0.10),
+        )?;
+        if spec.shared_expert {
+            add_f32_tensor(
+                &mut b,
+                &p("ffn_gate_shexp.weight"),
+                &[e as u64, ffe as u64],
+                &vec![0.0f32; e * ffe],
+            )?;
+        }
+    }
+    b.build().map_err(|e| e.to_string())
+}
+
+/// Build (in memory) a synthetic tiny MoE GGUF and parse its config.
+pub(crate) fn write_tiny_moe_model_in_memory(
+    tag: &str,
+    spec: &TinyMoeSpec,
+) -> (GgufFile, ModelConfig) {
+    let bytes = build_tiny_moe_gguf(spec)
+        .unwrap_or_else(|e| panic!("failed to build tiny MoE fixture '{tag}': {e}"));
+    let gguf = GgufFile::from_bytes(bytes)
+        .unwrap_or_else(|e| panic!("failed to parse tiny MoE fixture '{tag}': {e}"));
+    let cfg = ModelConfig::from_gguf(&gguf)
+        .unwrap_or_else(|e| panic!("failed to read tiny MoE config '{tag}': {e}"));
+    (gguf, cfg)
+}
+
+/// Write a synthetic tiny MoE GGUF to a fresh temp directory.
+/// Returns `(gguf_path, parsed_gguf, config)`.
+pub(crate) fn write_tiny_moe_model(
+    tag: &str,
+    spec: &TinyMoeSpec,
+) -> (PathBuf, GgufFile, ModelConfig) {
+    let n = FIXTURE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("loki-moe-{}-{}-{}", std::process::id(), tag, n));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny-moe.gguf");
+    let bytes = build_tiny_moe_gguf(spec)
+        .unwrap_or_else(|e| panic!("failed to build tiny MoE fixture '{tag}': {e}"));
+    std::fs::write(&path, bytes).unwrap();
+    let gguf = GgufFile::open(&path)
+        .unwrap_or_else(|e| panic!("failed to open tiny MoE fixture '{tag}': {e}"));
+    let cfg = ModelConfig::from_gguf(&gguf)
+        .unwrap_or_else(|e| panic!("failed to read tiny MoE config '{tag}': {e}"));
+    (path, gguf, cfg)
+}

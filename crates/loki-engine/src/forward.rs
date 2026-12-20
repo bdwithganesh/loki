@@ -1,6 +1,5 @@
 //! CPU forward pass for llama-family dense and MoE transformer models.
 
-use std::cmp::Ordering;
 use std::f64::consts::PI;
 use std::sync::Arc;
 
@@ -10,6 +9,7 @@ use loki_gguf::{GgmlType, GgufFile};
 use rayon::prelude::*;
 
 use crate::config::{KvCacheType, ModelConfig, RopeScaling};
+use crate::moe::{route_logits, softmax_in_place};
 use crate::weights::{layer_flags, load_optional_vector, load_vector, validate_model, LayerFlags};
 use crate::EngineError;
 
@@ -535,6 +535,7 @@ struct Scratch {
     ffn_out: Vec<f32>,
     expert_tmp: Vec<f32>,
     router: Vec<f32>,
+    routes: Vec<(u32, f32)>,
     logits: Vec<f32>,
     scores: Vec<f32>,
     attn_k_f32: Vec<f32>,
@@ -623,6 +624,7 @@ impl Scratch {
             ffn_out: vec![0.0; cfg.n_embd],
             expert_tmp: vec![0.0; cfg.n_embd.max(ff)],
             router: vec![0.0; cfg.n_expert.max(1)],
+            routes: Vec::new(),
             logits: vec![0.0; cfg.n_vocab],
             scores: vec![0.0; capacity],
             attn_k_f32: vec![0.0; capacity * cfg.key_len],
@@ -1746,31 +1748,6 @@ fn rmsnorm_heads_inplace(x: &mut [f32], n_heads: usize, head_dim: usize, w: &[f3
     }
 }
 
-fn softmax_in_place(v: &mut [f32]) {
-    let mut m = f32::NEG_INFINITY;
-    for &x in v.iter() {
-        if x > m {
-            m = x;
-        }
-    }
-    if !m.is_finite() {
-        v.fill(0.0);
-        return;
-    }
-    let mut s = 0f32;
-    for x in v.iter_mut() {
-        let e = (*x - m).exp();
-        *x = e;
-        s += e;
-    }
-    if s > 0.0 {
-        let inv = 1.0 / s;
-        for x in v.iter_mut() {
-            *x *= inv;
-        }
-    }
-}
-
 fn silu(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
@@ -2128,23 +2105,17 @@ fn forward_layers(
                 &scratch.norm[..n_embd],
                 &mut scratch.router[..ne],
             )?;
-            softmax_in_place(&mut scratch.router[..ne]);
-            let mut ranked: Vec<(usize, f32)> =
-                scratch.router[..ne].iter().copied().enumerate().collect();
-            ranked.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
-            let topk = cfg.n_expert_used.min(ne);
-            ranked.truncate(topk);
-            let wsum: f32 = ranked.iter().map(|&(_, w)| w).sum();
-            if wsum > 0.0 {
-                for item in ranked.iter_mut() {
-                    item.1 /= wsum;
-                }
-            }
+            route_logits(
+                &mut scratch.router[..ne],
+                cfg.n_expert_used,
+                &mut scratch.routes,
+            );
             scratch.ffn_out[..n_embd].fill(0.0);
             let gate_view = mat_view(gguf, &format!("{lp}ffn_gate_exps.weight"))?;
             let up_view = mat_view(gguf, &format!("{lp}ffn_up_exps.weight"))?;
             let down_view = mat_view(gguf, &format!("{lp}ffn_down_exps.weight"))?;
-            for (e, w) in ranked {
+            for &(e, w) in &scratch.routes {
+                let e = e as usize;
                 matvec_view(
                     &gate_view,
                     e * ffe,

@@ -45,6 +45,15 @@ const LAYER_WEIGHT_SUFFIXES: [&str; 7] = [
     "ffn_up.weight",
     "ffn_down.weight",
 ];
+/// GPU-resident weights per MoE layer: attention projections plus the router
+/// (`ffn_gate_inp.weight`); expert tensors live in the expert cache pool.
+const MOE_LAYER_WEIGHT_SUFFIXES: [&str; 5] = [
+    "attn_q.weight",
+    "attn_k.weight",
+    "attn_v.weight",
+    "attn_output.weight",
+    "ffn_gate_inp.weight",
+];
 
 fn align_up(n: u64, align: u64) -> u64 {
     if n == 0 {
@@ -369,18 +378,29 @@ fn build_input(
     let v_dim = (cfg.n_head_kv * cfg.value_len) as u64;
     let o_dim = cfg.o_dim() as u64;
     let ff = cfg.n_ff.max(cfg.n_ff_expert) as u64;
+    let ffe = cfg.n_ff_expert as u64;
     let vocab = cfg.n_vocab as u64;
     let n_head = cfg.n_head as u64;
 
     let mut layer_weight_bytes = Vec::with_capacity(cfg.n_layer);
     for l in 0..cfg.n_layer {
         let mut sum = 0u64;
-        for suffix in LAYER_WEIGHT_SUFFIXES {
-            let name = format!("blk.{l}.{suffix}");
-            let info = gguf
-                .tensor(&name)
-                .ok_or_else(|| EngineError::MissingTensor(name.clone()))?;
-            sum = sum.saturating_add(tensor_gpu_bytes(info, weight_format)?);
+        if cfg.is_moe() {
+            for suffix in MOE_LAYER_WEIGHT_SUFFIXES {
+                let name = format!("blk.{l}.{suffix}");
+                let info = gguf
+                    .tensor(&name)
+                    .ok_or_else(|| EngineError::MissingTensor(name.clone()))?;
+                sum = sum.saturating_add(tensor_gpu_bytes(info, weight_format)?);
+            }
+        } else {
+            for suffix in LAYER_WEIGHT_SUFFIXES {
+                let name = format!("blk.{l}.{suffix}");
+                let info = gguf
+                    .tensor(&name)
+                    .ok_or_else(|| EngineError::MissingTensor(name.clone()))?;
+                sum = sum.saturating_add(tensor_gpu_bytes(info, weight_format)?);
+            }
         }
         layer_weight_bytes.push(sum);
     }
@@ -409,7 +429,7 @@ fn build_input(
     let scores_floats = n_head
         .checked_mul(capacity as u64)
         .ok_or_else(|| EngineError::Inference("attention score estimate overflow".into()))?;
-    let decode_floats = e
+    let mut decode_floats = e
         .saturating_mul(3)
         .saturating_add(q_dim)
         .saturating_add(kv_dim)
@@ -418,28 +438,63 @@ fn build_input(
         .saturating_add(ff)
         .saturating_add(vocab)
         .saturating_add(scores_floats);
+    if cfg.is_moe() {
+        // `ActLayout.router` region (n_expert logits).
+        decode_floats = decode_floats.saturating_add(cfg.n_expert as u64);
+    }
     let staging_bytes = vocab.saturating_mul(4);
     // Decode act buffer + staging + state/uniform params.
-    let decode_scratch_per_slot = decode_floats
+    let mut decode_scratch_per_slot = decode_floats
         .saturating_mul(4)
         .saturating_add(staging_bytes)
         .saturating_add(512);
+    if cfg.is_moe() {
+        // Per-runner MoE routing/activation scratch: route words (token ids,
+        // pair map, weights), expert activations `moe_act` + `moe_tmp` over
+        // `pairs_cap = GPU_BATCH_TOKENS * topk`, the router readback staging
+        // buffer, and a conservative 64 KiB uniform param arena.
+        let ne = cfg.n_expert as u64;
+        let topk = cfg.n_expert_used.min(cfg.n_expert) as u64;
+        let pairs = (GPU_BATCH_TOKENS as u64).saturating_mul(topk);
+        let route_bytes = pairs.saturating_mul(3).saturating_mul(4);
+        let moe_act_bytes = pairs.saturating_mul(ffe).saturating_mul(4);
+        let moe_tmp_bytes = pairs.saturating_mul(e).saturating_mul(4);
+        let router_staging_bytes = (GPU_BATCH_TOKENS as u64)
+            .saturating_mul(ne)
+            .saturating_mul(4);
+        let params_bytes = 64 * 1024u64;
+        decode_scratch_per_slot = decode_scratch_per_slot
+            .saturating_add(route_bytes)
+            .saturating_add(moe_act_bytes)
+            .saturating_add(moe_tmp_bytes)
+            .saturating_add(router_staging_bytes)
+            .saturating_add(params_bytes);
+    }
 
     // Batched prefill scratch (only allocated when first_layer == 0).
-    let batch_floats = (GPU_BATCH_TOKENS as u64)
-        .saturating_mul(
-            e.saturating_mul(4)
-                .saturating_add(q_dim)
-                .saturating_add(kv_dim)
-                .saturating_add(v_dim)
-                .saturating_add(o_dim)
-                .saturating_add(ff),
-        )
-        .saturating_add(scores_floats);
-    let batch_params_bytes = (cfg.n_layer as u64)
+    let mut batch_floats = (GPU_BATCH_TOKENS as u64).saturating_mul(
+        e.saturating_mul(4)
+            .saturating_add(q_dim)
+            .saturating_add(kv_dim)
+            .saturating_add(v_dim)
+            .saturating_add(o_dim)
+            .saturating_add(ff),
+    );
+    if cfg.is_moe() {
+        // `BatchLayout.router`: `[BATCH_MAX, n_expert]` logits.
+        batch_floats = batch_floats
+            .saturating_add((GPU_BATCH_TOKENS as u64).saturating_mul(cfg.n_expert as u64));
+    }
+    batch_floats = batch_floats.saturating_add(scores_floats);
+    let mut batch_params_bytes = (cfg.n_layer as u64)
         .saturating_mul((16 + GPU_BATCH_TOKENS) as u64)
         .saturating_mul(64)
         .saturating_add(1024);
+    if cfg.is_moe() {
+        // One extra router matvec op per layer in the batch uniform arena.
+        batch_params_bytes =
+            batch_params_bytes.saturating_add((cfg.n_layer as u64).saturating_mul(64));
+    }
     let batch_scratch_per_slot = batch_floats
         .saturating_mul(4)
         .saturating_add(batch_params_bytes)
@@ -484,6 +539,96 @@ pub fn plan_gpu_layers(
         budget_bytes,
     )?;
     plan_from_components(&input)
+}
+
+/// Usable VRAM after the planner's safety headroom (floor).
+fn usable_budget_bytes(budget_bytes: u64, headroom_percent: u64) -> u64 {
+    if headroom_percent == 0 {
+        budget_bytes
+    } else {
+        ((budget_bytes as u128) * 100 / (100 + headroom_percent as u128)) as u64
+    }
+}
+
+/// Compute the GPU expert-cache byte budget for a MoE model with `gpu_layers`
+/// GPU-resident layers.
+///
+/// * `requested_mib == Some(m)`: explicit override in MiB (`m == 0` is rejected
+///   here as "disabled"; callers handle the disable-to-CPU fallback before
+///   calling). Returns `m * MiB` after checking it can hold at least one slot.
+/// * `requested_mib == None`: subtracts the planner's dense/attention/KV/
+///   scratch subtotal for `gpu_layers` from the usable budget
+///   (`budget * 100 / (100 + VRAM_HEADROOM_PERCENT)`); errors clearly when
+///   less than one expert slot remains.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_moe_cache_bytes(
+    gguf: &GgufFile,
+    cfg: &ModelConfig,
+    capacity: usize,
+    slots: usize,
+    weight_format: GpuWeightFormat,
+    kv_type: KvCacheType,
+    gpu_layers: usize,
+    budget_mib: u64,
+    requested_mib: Option<u64>,
+) -> Result<u64, EngineError> {
+    if !cfg.is_moe() {
+        return Err(EngineError::Inference(
+            "MoE expert cache planning requires a MoE model (n_expert > 0)".into(),
+        ));
+    }
+    if gpu_layers == 0 || gpu_layers > cfg.n_layer {
+        return Err(EngineError::Inference(format!(
+            "invalid MoE GPU layer count {gpu_layers}: model has {} layers",
+            cfg.n_layer
+        )));
+    }
+    let layout = crate::moe_cache::ExpertSlotLayout::new(cfg, weight_format)
+        .map_err(EngineError::Inference)?;
+    let slot_bytes = layout.slot_bytes;
+    if let Some(mib) = requested_mib {
+        if mib == 0 {
+            return Err(EngineError::Inference(
+                "--moe-expert-cache-mib 0 disables GPU MoE execution; use --device cpu, --gpu-layers 0, or a positive cache budget".into(),
+            ));
+        }
+        let bytes = mib.checked_mul(MIB).ok_or_else(|| {
+            EngineError::Inference(format!("--moe-expert-cache-mib {mib} MiB is too large"))
+        })?;
+        if bytes < slot_bytes {
+            return Err(EngineError::Inference(format!(
+                "MoE expert cache budget {bytes} bytes (--moe-expert-cache-mib {mib}) is smaller than one expert slot ({slot_bytes} bytes); raise --moe-expert-cache-mib or --vram-budget-mib, or use --device cpu"
+            )));
+        }
+        return Ok(bytes);
+    }
+    let budget_bytes = budget_bytes_from_mib(budget_mib)?;
+    let input = build_input(
+        gguf,
+        cfg,
+        capacity,
+        slots.max(1),
+        weight_format,
+        kv_type,
+        budget_bytes,
+    )?;
+    let totals = candidate_totals(&input, gpu_layers);
+    let dense_subtotal = totals
+        .weights
+        .saturating_add(totals.kv)
+        .saturating_add(totals.scratch)
+        .saturating_add(totals.aux);
+    let usable = usable_budget_bytes(budget_bytes, VRAM_HEADROOM_PERCENT);
+    let remaining = usable.saturating_sub(dense_subtotal);
+    if remaining < slot_bytes {
+        return Err(EngineError::Inference(format!(
+            "MoE expert cache has no room for one expert slot: usable VRAM budget {} MiB (after {}% headroom) minus {} MiB of GPU weights/KV/scratch leaves {remaining} bytes, but one expert slot needs {slot_bytes} bytes; raise --vram-budget-mib, set --moe-expert-cache-mib, or use --device cpu",
+            usable / MIB,
+            VRAM_HEADROOM_PERCENT,
+            dense_subtotal / MIB
+        )));
+    }
+    Ok(remaining)
 }
 
 #[cfg(test)]
@@ -755,5 +900,216 @@ mod tests {
         assert!(s.contains("headroom 10% 360.0 MiB"), "{s}");
         assert!(s.contains("3960.0 MiB of 3960.0 MiB budget"), "{s}");
         assert!(s.contains("3 layer(s) would need 5500.0 MiB"), "{s}");
+    }
+
+    fn tiny_moe_fixture(tag: &str) -> (GgufFile, ModelConfig) {
+        let spec = crate::test_support::TinyMoeSpec::small("qwen3moe", GgmlType::F32);
+        crate::test_support::write_tiny_moe_model_in_memory(tag, &spec)
+    }
+
+    #[test]
+    fn planner_moe_uses_attention_and_router_weights_only() {
+        let (gguf, cfg) = tiny_moe_fixture("planner-moe-weights");
+        let plan = plan_gpu_layers(
+            &gguf,
+            &cfg,
+            64,
+            1,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            20000,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.gpu_layers, cfg.n_layer,
+            "generous budget must fit all MoE layers"
+        );
+        let f16 = GpuWeightFormat::F16;
+        let mut expected_layer = 0u64;
+        for suffix in MOE_LAYER_WEIGHT_SUFFIXES {
+            let info = gguf.tensor(&format!("blk.0.{suffix}")).unwrap();
+            expected_layer += tensor_gpu_bytes(info, f16).unwrap();
+        }
+        let embed = gguf.tensor("token_embd.weight").unwrap();
+        let head = gguf.tensor("output.weight").unwrap();
+        let expected_weights = expected_layer * cfg.n_layer as u64
+            + tensor_gpu_bytes(embed, f16).unwrap()
+            + tensor_gpu_bytes(head, f16).unwrap();
+        assert_eq!(plan.weights_bytes, expected_weights);
+
+        // The generic planner picks a partial suffix when the budget fits one
+        // MoE layer but not both.
+        let input =
+            build_input(&gguf, &cfg, 64, 1, f16, KvCacheType::F16, plan.total_bytes).unwrap();
+        assert_eq!(input.layer_weight_bytes.len(), 2);
+        let one_total = plan_total_for(&input, 1);
+        let mut one_input = input.clone();
+        one_input.budget_bytes = one_total;
+        let one_layer = plan_from_components(&one_input).unwrap();
+        assert_eq!(one_layer.gpu_layers, 1);
+        assert!(plan_from_components(&input).unwrap().gpu_layers == 2);
+    }
+
+    #[test]
+    fn plan_moe_cache_bytes_explicit_override_and_errors() {
+        let (gguf, cfg) = tiny_moe_fixture("planner-moe-cache-override");
+        let explicit = plan_moe_cache_bytes(
+            &gguf,
+            &cfg,
+            64,
+            1,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            cfg.n_layer,
+            1,
+            Some(64),
+        )
+        .unwrap();
+        assert_eq!(explicit, 64 * MIB);
+
+        let err = plan_moe_cache_bytes(
+            &gguf,
+            &cfg,
+            64,
+            1,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            cfg.n_layer,
+            1,
+            Some(0),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("--moe-expert-cache-mib 0"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("disables GPU MoE"), "{err}");
+
+        // Explicit budget below one expert slot (huge synthetic slot config).
+        let mut huge = cfg.clone();
+        huge.n_embd = 2048;
+        huge.n_ff_expert = 2048;
+        let slot = crate::moe_cache::ExpertSlotLayout::new(&huge, GpuWeightFormat::F16)
+            .unwrap()
+            .slot_bytes;
+        assert!(slot > MIB);
+        let err = plan_moe_cache_bytes(
+            &gguf,
+            &huge,
+            64,
+            1,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            1,
+            12,
+            Some(1),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("smaller than one expert slot"), "{msg}");
+        assert!(msg.contains("--moe-expert-cache-mib"), "{msg}");
+
+        // Invalid layer counts / non-MoE cfg.
+        assert!(plan_moe_cache_bytes(
+            &gguf,
+            &cfg,
+            64,
+            1,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            0,
+            12,
+            None
+        )
+        .is_err());
+        assert!(plan_moe_cache_bytes(
+            &gguf,
+            &cfg,
+            64,
+            1,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            cfg.n_layer + 1,
+            12,
+            None
+        )
+        .is_err());
+        let mut dense = cfg.clone();
+        dense.n_expert = 0;
+        dense.n_expert_used = 0;
+        dense.n_ff_expert = 0;
+        assert!(plan_moe_cache_bytes(
+            &gguf,
+            &dense,
+            64,
+            1,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            1,
+            12,
+            None
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn plan_moe_cache_bytes_auto_remaining_and_no_room_error() {
+        let (gguf, cfg) = tiny_moe_fixture("planner-moe-cache-auto");
+        let budget_mib = 64u64;
+        let bytes = plan_moe_cache_bytes(
+            &gguf,
+            &cfg,
+            64,
+            1,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            cfg.n_layer,
+            budget_mib,
+            None,
+        )
+        .unwrap();
+        let slot = crate::moe_cache::ExpertSlotLayout::new(&cfg, GpuWeightFormat::F16)
+            .unwrap()
+            .slot_bytes;
+        assert!(
+            bytes >= slot,
+            "remaining {bytes} bytes must fit a slot {slot}"
+        );
+        let usable = budget_mib * MIB * 100 / 110;
+        assert!(bytes <= usable);
+        // The cache plan derived from this budget is valid and fits all keys.
+        let planned = crate::moe_cache::plan_expert_cache(
+            &cfg,
+            GpuWeightFormat::F16,
+            cfg.n_layer,
+            bytes,
+            crate::moe_cache::MoePoolLimits {
+                max_buffer_size: 1 << 34,
+                max_storage_binding_size: 1 << 32,
+            },
+        )
+        .unwrap();
+        assert_eq!(planned.total_slots as usize, cfg.n_layer * cfg.n_expert);
+        assert_eq!(planned.shards, 1);
+
+        // Budget too small for dense weights/KV/scratch leaves no room for a
+        // slot; the error names the relevant flags.
+        let err = plan_moe_cache_bytes(
+            &gguf,
+            &cfg,
+            1_000_000,
+            4,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            cfg.n_layer,
+            12,
+            None,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("no room for one expert slot"), "{msg}");
+        assert!(msg.contains("--vram-budget-mib"), "{msg}");
+        assert!(msg.contains("--moe-expert-cache-mib"), "{msg}");
+        assert!(msg.contains("--device cpu"), "{msg}");
     }
 }

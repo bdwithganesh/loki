@@ -1,0 +1,1460 @@
+//! Host-authoritative GPU MoE expert cache: slot layout, pool planning, LRU
+//! cache with per-wave pinning, and mmap-to-GPU-format expert packing.
+//!
+//! Pure Rust (no wgpu types) so the eviction/pinning/planning logic and the
+//! packing math are unit-testable without a GPU.
+
+use half::f16;
+use loki_gguf::quant::{dequantize_row, dequantize_row_simd, QuantError};
+use loki_gguf::{GgufFile, TensorInfo};
+use serde::{Deserialize, Serialize};
+
+use crate::config::{GpuWeightFormat, ModelConfig};
+use crate::EngineError;
+
+/// Sentinel for "no slot / no link" in the cache's u32 indices.
+pub(crate) const NONE: u32 = u32::MAX;
+/// Maximum number of sharded GPU buffers backing the expert cache. A single
+/// buffer is bounded by `max_storage_buffer_binding_size` / `max_buffer_size`.
+pub(crate) const MAX_MOE_SHARDS: u32 = 16;
+
+/// Word layout of one resident expert slot, shared by the packer and WGSL kernels.
+///
+/// A slot stores the expert's three matrices contiguously in the target GPU
+/// weight format: gate rows `[n_ff_expert, n_embd]`, up rows `[n_ff_expert,
+/// n_embd]`, then down rows `[n_embd, n_ff_expert]`. All offsets are in u32
+/// words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExpertSlotLayout {
+    /// u32 words per row of a matrix with `n_embd` columns (gate/up).
+    pub row_words_embd: u32,
+    /// u32 words per row of a matrix with `n_ff_expert` columns (down).
+    pub row_words_ff: u32,
+    pub gate_words: u32,
+    pub up_words: u32,
+    pub down_words: u32,
+    pub slot_words: u32,
+    pub slot_bytes: u64,
+}
+
+impl ExpertSlotLayout {
+    /// Validate the GPU weight-format width constraints for the expert
+    /// matrices and compute the slot layout.
+    pub(crate) fn new(cfg: &ModelConfig, fmt: GpuWeightFormat) -> Result<Self, String> {
+        let e = cfg.n_embd;
+        let ffe = cfg.n_ff_expert;
+        if cfg.n_expert == 0 {
+            return Err("MoE expert slot layout requires n_expert > 0".to_string());
+        }
+        if e == 0 || ffe == 0 {
+            return Err(format!(
+                "MoE expert slot layout requires positive n_embd/n_ff_expert, got {e}/{ffe}"
+            ));
+        }
+        let row_words = |cols: usize, what: &str| -> Result<u32, String> {
+            let words = match fmt {
+                GpuWeightFormat::F32 => cols,
+                GpuWeightFormat::F16 => {
+                    if cols % 2 != 0 {
+                        return Err(format!(
+                            "GPU f16 weights require even matrix widths, but MoE expert {what} has {cols} columns; use --gpu-weights f32 or q8_0"
+                        ));
+                    }
+                    cols / 2
+                }
+                GpuWeightFormat::Q8_0 => {
+                    if cols % 32 != 0 {
+                        return Err(format!(
+                            "GPU q8_0 weights require matrix widths divisible by 32, but MoE expert {what} has {cols} columns; use --gpu-weights f16 or f32"
+                        ));
+                    }
+                    (cols / 32) * 9
+                }
+            };
+            u32::try_from(words).map_err(|_| {
+                format!("MoE expert {what} row width {cols} exceeds 32-bit word indexing")
+            })
+        };
+        let row_words_embd = row_words(e, "gate/up input (n_embd)")?;
+        let row_words_ff = row_words(ffe, "down input (n_ff_expert)")?;
+        let words_u32 = |n: usize, per_row: u32, what: &str| -> Result<u32, String> {
+            let n = u32::try_from(n)
+                .map_err(|_| format!("MoE expert {what} row count exceeds 32-bit indexing"))?;
+            n.checked_mul(per_row)
+                .ok_or_else(|| format!("MoE expert {what} size overflow"))
+        };
+        let gate_words = words_u32(ffe, row_words_embd, "gate")?;
+        let up_words = words_u32(ffe, row_words_embd, "up")?;
+        let down_words = words_u32(e, row_words_ff, "down")?;
+        let slot_words = gate_words
+            .checked_add(up_words)
+            .and_then(|x| x.checked_add(down_words))
+            .ok_or_else(|| "MoE expert slot word size overflow".to_string())?;
+        let slot_bytes = u64::from(slot_words) * 4;
+        Ok(Self {
+            row_words_embd,
+            row_words_ff,
+            gate_words,
+            up_words,
+            down_words,
+            slot_words,
+            slot_bytes,
+        })
+    }
+}
+
+/// Device buffer limits relevant to sizing the expert pool shards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MoePoolLimits {
+    pub max_buffer_size: u64,
+    pub max_storage_binding_size: u64,
+}
+
+/// Planned expert-cache pool: sharded GPU buffers and their slot counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MoeCachePlan {
+    pub layout: ExpertSlotLayout,
+    pub shards: u32,
+    pub slots_per_shard: u32,
+    pub total_slots: u32,
+    pub shard_bytes: u64,
+    pub total_bytes: u64,
+    /// Key space size: `gpu_layers * n_expert`.
+    pub keys: u32,
+    pub gpu_layers: u32,
+    pub n_expert: u32,
+}
+
+/// Plan the sharded expert pool for a cache byte budget.
+///
+/// `wanted = min(cache_budget / slot_bytes, keys)` slots, capped so at most
+/// [`MAX_MOE_SHARDS`] shards of `min(limits) / slot_bytes` slots are needed.
+/// Shards are balanced evenly (`slots_per_shard = ceil(wanted / shards)`), so
+/// `total_slots` can be slightly larger than `wanted` due to shard rounding.
+pub(crate) fn plan_expert_cache(
+    cfg: &ModelConfig,
+    fmt: GpuWeightFormat,
+    gpu_layers: usize,
+    cache_budget_bytes: u64,
+    limits: MoePoolLimits,
+) -> Result<MoeCachePlan, String> {
+    let layout = ExpertSlotLayout::new(cfg, fmt)?;
+    if cfg.n_expert == 0 {
+        return Err("MoE expert cache requires n_expert > 0".to_string());
+    }
+    if gpu_layers == 0 || gpu_layers > cfg.n_layer {
+        return Err(format!(
+            "invalid MoE GPU layer count {gpu_layers}: model has {} layers",
+            cfg.n_layer
+        ));
+    }
+    let keys_u64 = (gpu_layers as u64)
+        .checked_mul(cfg.n_expert as u64)
+        .ok_or_else(|| "MoE expert key space overflow".to_string())?;
+    if keys_u64 == 0 || keys_u64 >= u64::from(NONE) {
+        return Err(format!(
+            "MoE expert key space {keys_u64} exceeds 32-bit cache indexing"
+        ));
+    }
+    let slot_bytes = layout.slot_bytes;
+    let max_pool = limits.max_buffer_size.min(limits.max_storage_binding_size);
+    let cap_per_shard = max_pool / slot_bytes;
+    if cap_per_shard == 0 {
+        return Err(format!(
+            "MoE expert slot needs {} bytes ({} words), above the GPU storage-buffer limit ({} bytes); use --gpu-weights f16/f32 or a smaller expert model",
+            slot_bytes, layout.slot_words, max_pool
+        ));
+    }
+    if cache_budget_bytes < slot_bytes {
+        return Err(format!(
+            "MoE expert cache budget {} bytes is smaller than one expert slot ({} bytes); raise --moe-expert-cache-mib / --vram-budget-mib or use --device cpu",
+            cache_budget_bytes, slot_bytes
+        ));
+    }
+    let wanted = (cache_budget_bytes / slot_bytes)
+        .min(keys_u64)
+        .min(cap_per_shard.saturating_mul(u64::from(MAX_MOE_SHARDS)));
+    if wanted == 0 {
+        return Err(format!(
+            "MoE expert cache budget {cache_budget_bytes} bytes fits no expert slot ({slot_bytes} bytes per slot)"
+        ));
+    }
+    let shards = wanted.div_ceil(cap_per_shard).max(1);
+    if shards > u64::from(MAX_MOE_SHARDS) {
+        return Err(format!(
+            "MoE expert cache needs {shards} shards, above the {MAX_MOE_SHARDS}-shard limit"
+        ));
+    }
+    let slots_per_shard = wanted.div_ceil(shards).max(1);
+    if slots_per_shard > cap_per_shard {
+        return Err(format!(
+            "MoE expert cache shard of {slots_per_shard} slots exceeds GPU buffer capacity {cap_per_shard}"
+        ));
+    }
+    let total_slots_u64 = shards
+        .checked_mul(slots_per_shard)
+        .ok_or_else(|| "MoE expert cache total slot count overflow".to_string())?;
+    let total_slots = u32::try_from(total_slots_u64)
+        .map_err(|_| "MoE expert cache total slot count exceeds 32-bit indexing".to_string())?;
+    let shard_bytes = slots_per_shard
+        .checked_mul(slot_bytes)
+        .ok_or_else(|| "MoE expert cache shard byte size overflow".to_string())?;
+    if shard_bytes > max_pool {
+        return Err(format!(
+            "MoE expert cache shard needs {shard_bytes} bytes, above the GPU storage-buffer limit {max_pool}"
+        ));
+    }
+    let total_bytes = shards
+        .checked_mul(shard_bytes)
+        .ok_or_else(|| "MoE expert cache total byte size overflow".to_string())?;
+    let shards_u32 =
+        u32::try_from(shards).map_err(|_| "MoE expert cache shard count overflow".to_string())?;
+    let slots_per_shard_u32 = u32::try_from(slots_per_shard)
+        .map_err(|_| "MoE expert cache slot count overflow".to_string())?;
+    Ok(MoeCachePlan {
+        layout,
+        shards: shards_u32,
+        slots_per_shard: slots_per_shard_u32,
+        total_slots,
+        shard_bytes,
+        total_bytes,
+        keys: keys_u64 as u32,
+        gpu_layers: gpu_layers as u32,
+        n_expert: cfg.n_expert as u32,
+    })
+}
+
+/// Cache statistics exposed to the engine and `/props`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoeCacheStats {
+    pub slots: u32,
+    pub shards: u32,
+    pub keys: u32,
+    pub resident: u32,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub uploads: u64,
+    pub uploaded_bytes: u64,
+    pub waves: u64,
+    /// Set when a pack/upload failure poisoned the cache (fail-stop).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poisoned: Option<String>,
+}
+
+/// Slot location inside the sharded expert pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MoeSlot {
+    pub shard: u32,
+    pub local: u32,
+}
+
+/// An expert key that missed the cache and must be packed + uploaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MoeMiss {
+    pub key: u32,
+    pub shard: u32,
+    pub local: u32,
+}
+
+/// LRU expert cache with per-wave pinning.
+///
+/// Slots are numbered `0..total_slots`; `shard = slot / slots_per_shard`,
+/// `local = slot % slots_per_shard`. Within one [`Self::acquire_wave`] call,
+/// every acquired slot (hit or miss) is pinned so later misses in the same
+/// wave cannot evict experts already reserved for that wave. A new wave starts
+/// with a fresh generation, so pins never leak across waves.
+pub(crate) struct ExpertCache {
+    plan: MoeCachePlan,
+    /// `key -> slot` or [`NONE`].
+    key_slot: Vec<u32>,
+    /// `slot -> key` or [`NONE`].
+    slot_key: Vec<u32>,
+    prev: Vec<u32>,
+    next: Vec<u32>,
+    head: u32,
+    tail: u32,
+    free_slots: Vec<u32>,
+    slot_pin: Vec<u32>,
+    wave_gen: u32,
+    resident: u32,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    uploads: u64,
+    uploaded_bytes: u64,
+    waves: u64,
+}
+
+impl ExpertCache {
+    pub(crate) fn new(plan: MoeCachePlan) -> Self {
+        let keys = plan.keys as usize;
+        let slots = plan.total_slots as usize;
+        let total_slots = plan.total_slots;
+        debug_assert!(keys > 0 && slots > 0);
+        Self {
+            plan,
+            key_slot: vec![NONE; keys],
+            slot_key: vec![NONE; slots],
+            prev: vec![NONE; slots],
+            next: vec![NONE; slots],
+            head: NONE,
+            tail: NONE,
+            free_slots: (0..total_slots).rev().collect(),
+            slot_pin: vec![0; slots],
+            wave_gen: 0,
+            resident: 0,
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            uploads: 0,
+            uploaded_bytes: 0,
+            waves: 0,
+        }
+    }
+
+    fn detach(&mut self, slot: usize) {
+        let s = slot as u32;
+        let p = self.prev[slot];
+        let n = self.next[slot];
+        if p != NONE {
+            self.next[p as usize] = n;
+        } else if self.head == s {
+            self.head = n;
+        }
+        if n != NONE {
+            self.prev[n as usize] = p;
+        } else if self.tail == s {
+            self.tail = p;
+        }
+        self.prev[slot] = NONE;
+        self.next[slot] = NONE;
+    }
+
+    fn push_front(&mut self, slot: usize) {
+        let s = slot as u32;
+        let h = self.head;
+        self.prev[slot] = NONE;
+        self.next[slot] = h;
+        if h != NONE {
+            self.prev[h as usize] = s;
+        } else {
+            self.tail = s;
+        }
+        self.head = s;
+    }
+
+    fn touch(&mut self, slot: usize) {
+        if self.head == slot as u32 {
+            return;
+        }
+        self.detach(slot);
+        self.push_front(slot);
+    }
+
+    /// Pick the least-recently-used slot that is not pinned for `gen`.
+    fn pick_victim(&self, gen: u32) -> Result<usize, String> {
+        let mut cur = self.tail;
+        while cur != NONE {
+            let s = cur as usize;
+            if self.slot_pin[s] != gen {
+                return Ok(s);
+            }
+            cur = self.prev[s];
+        }
+        Err(format!(
+            "MoE expert cache has no evictable slot: all {} slots are pinned in this wave",
+            self.plan.total_slots
+        ))
+    }
+
+    fn insert_new(&mut self, key: u32, gen: u32) -> Result<usize, String> {
+        let slot = if let Some(free) = self.free_slots.pop() {
+            self.resident += 1;
+            free as usize
+        } else {
+            let victim = self.pick_victim(gen)?;
+            let old_key = self.slot_key[victim];
+            if old_key != NONE {
+                self.key_slot[old_key as usize] = NONE;
+            }
+            self.slot_key[victim] = NONE;
+            self.detach(victim);
+            self.evictions += 1;
+            victim
+        };
+        self.key_slot[key as usize] = slot as u32;
+        self.slot_key[slot] = key;
+        self.push_front(slot);
+        self.slot_pin[slot] = gen;
+        Ok(slot)
+    }
+
+    /// Acquire all `keys` for one wave, returning their slots (aligned with
+    /// `keys`) and the misses that must be packed and uploaded before the
+    /// wave's compute is encoded.
+    ///
+    /// `keys` must be distinct and no longer than the cache's total slot
+    /// count. Hits are touched as MRU; every acquired slot is pinned for this
+    /// wave.
+    pub(crate) fn acquire_wave(
+        &mut self,
+        keys: &[u32],
+    ) -> Result<(Vec<MoeSlot>, Vec<MoeMiss>), String> {
+        let total = self.plan.total_slots as usize;
+        if keys.len() > total {
+            return Err(format!(
+                "MoE expert wave of {} keys exceeds cache capacity {total} slots",
+                keys.len()
+            ));
+        }
+        for (i, &key) in keys.iter().enumerate() {
+            if key as usize >= self.key_slot.len() {
+                return Err(format!(
+                    "MoE expert key {key} out of range (key space {})",
+                    self.key_slot.len()
+                ));
+            }
+            if keys[..i].contains(&key) {
+                return Err(format!("duplicate MoE expert key {key} in one wave"));
+            }
+        }
+        if self.wave_gen == u32::MAX {
+            self.slot_pin.fill(0);
+            self.wave_gen = 0;
+        }
+        self.wave_gen += 1;
+        let gen = self.wave_gen;
+        self.waves += 1;
+        let slots_per_shard = self.plan.slots_per_shard;
+        let mut slots = Vec::with_capacity(keys.len());
+        let mut misses = Vec::new();
+        for &key in keys {
+            let slot = if self.key_slot[key as usize] != NONE {
+                let s = self.key_slot[key as usize] as usize;
+                self.hits += 1;
+                self.touch(s);
+                self.slot_pin[s] = gen;
+                s
+            } else {
+                let s = self.insert_new(key, gen)?;
+                self.misses += 1;
+                let shard = s as u32 / slots_per_shard;
+                let local = s as u32 % slots_per_shard;
+                misses.push(MoeMiss { key, shard, local });
+                s
+            };
+            slots.push(MoeSlot {
+                shard: slot as u32 / slots_per_shard,
+                local: slot as u32 % slots_per_shard,
+            });
+        }
+        Ok((slots, misses))
+    }
+
+    /// Record one successful `write_buffer` upload of an expert slot.
+    pub(crate) fn note_upload(&mut self, bytes: u64) {
+        self.uploads += 1;
+        self.uploaded_bytes = self.uploaded_bytes.saturating_add(bytes);
+    }
+
+    pub(crate) fn stats(&self) -> MoeCacheStats {
+        MoeCacheStats {
+            slots: self.plan.total_slots,
+            shards: self.plan.shards,
+            keys: self.plan.keys,
+            resident: self.resident,
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+            uploads: self.uploads,
+            uploaded_bytes: self.uploaded_bytes,
+            waves: self.waves,
+            poisoned: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_resident(&self, key: u32) -> bool {
+        self.key_slot.get(key as usize).is_some_and(|&s| s != NONE)
+    }
+}
+
+/// Pack one f32 row into dense-layout f16 words (two f16 per u32, low half first).
+pub(crate) fn pack_f16_row(row: &[f32], out: &mut [u32]) {
+    debug_assert_eq!(row.len(), out.len() * 2);
+    for (pair, word) in row.chunks_exact(2).zip(out.iter_mut()) {
+        let lo = f16::from_f32(pair[0]).to_bits() as u32;
+        let hi = f16::from_f32(pair[1]).to_bits() as u32;
+        *word = lo | (hi << 16);
+    }
+}
+
+/// Pack one f32 row into dense-layout f32 words (bit patterns).
+pub(crate) fn pack_f32_row(row: &[f32], out: &mut [u32]) {
+    debug_assert_eq!(row.len(), out.len());
+    for (v, word) in row.iter().zip(out.iter_mut()) {
+        *word = v.to_bits();
+    }
+}
+
+/// Pack one f32 row into the dense Q8_0 GPU layout.
+///
+/// Each 32-value block becomes 9 u32 words (36 bytes = 9 bits/value): words
+/// `0..8` hold the 32 signed bytes (`q_i8 = round(x / scale).clamp(-127, 127)`)
+/// little-endian, and word 8 holds `bitcast<f32>(scale * 127.0)` where
+/// `scale = amax / 127.0`. Zero/NaN blocks are encoded as all-zero words.
+/// This is the single row-packing implementation shared by the dense weight
+/// uploader (`gpu.rs::quantize_q8_0`) and the expert cache packer.
+pub(crate) fn pack_q8_0_row(row: &[f32], out: &mut [u32]) -> Result<(), String> {
+    if row.is_empty() || row.len() % 32 != 0 {
+        return Err(format!(
+            "GPU q8_0 weights require matrix widths divisible by 32, got {} columns",
+            row.len()
+        ));
+    }
+    let blocks = row.len() / 32;
+    if out.len() != blocks * 9 {
+        return Err(format!(
+            "GPU q8_0 row of {} values needs {} words, got {}",
+            row.len(),
+            blocks * 9,
+            out.len()
+        ));
+    }
+    for (block, out_block) in row.chunks_exact(32).zip(out.chunks_exact_mut(9)) {
+        let mut amax = 0f32;
+        for &v in block {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+        if amax == 0.0 || !amax.is_finite() {
+            out_block.fill(0);
+            continue;
+        }
+        let scale = amax / 127.0;
+        let inv_scale = 1.0 / scale;
+        let stored_scale = scale * 127.0;
+        for w in 0..8 {
+            let mut word = 0u32;
+            for j in 0..4 {
+                let q = (block[w * 4 + j] * inv_scale).round().clamp(-127.0, 127.0) as i8;
+                word |= (q as u8 as u32) << (j * 8);
+            }
+            out_block[w] = word;
+        }
+        out_block[8] = stored_scale.to_bits();
+    }
+    Ok(())
+}
+
+/// Pack a row of `row.len()` f32 values into `fmt` GPU weight words.
+pub(crate) fn pack_row(row: &[f32], fmt: GpuWeightFormat, out: &mut [u32]) -> Result<(), String> {
+    match fmt {
+        GpuWeightFormat::F16 => {
+            if row.len() % 2 != 0 || out.len() != row.len() / 2 {
+                return Err(format!(
+                    "GPU f16 row pack mismatch: {} values into {} words",
+                    row.len(),
+                    out.len()
+                ));
+            }
+            pack_f16_row(row, out);
+            Ok(())
+        }
+        GpuWeightFormat::F32 => {
+            if out.len() != row.len() {
+                return Err(format!(
+                    "GPU f32 row pack mismatch: {} values into {} words",
+                    row.len(),
+                    out.len()
+                ));
+            }
+            pack_f32_row(row, out);
+            Ok(())
+        }
+        GpuWeightFormat::Q8_0 => pack_q8_0_row(row, out),
+    }
+}
+
+/// Raw source bytes for one layer's three expert tensors in the GGUF mmap.
+#[derive(Clone, Copy)]
+pub(crate) struct ExpertTensors<'a> {
+    pub gate: (&'a TensorInfo, &'a [u8]),
+    pub up: (&'a TensorInfo, &'a [u8]),
+    pub down: (&'a TensorInfo, &'a [u8]),
+}
+
+/// Resolve one model layer's expert tensors (`ffn_{gate,up,down}_exps.weight`).
+pub(crate) fn expert_tensors<'a>(
+    gguf: &'a GgufFile,
+    layer: usize,
+) -> Result<ExpertTensors<'a>, EngineError> {
+    let fetch = |suffix: &str| -> Result<(&'a TensorInfo, &'a [u8]), EngineError> {
+        let name = format!("blk.{layer}.{suffix}.weight");
+        let info = gguf
+            .tensor(&name)
+            .ok_or_else(|| EngineError::MissingTensor(name.clone()))?;
+        let bytes = gguf.tensor_bytes_of(info)?;
+        Ok((info, bytes))
+    };
+    Ok(ExpertTensors {
+        gate: fetch("ffn_gate_exps")?,
+        up: fetch("ffn_up_exps")?,
+        down: fetch("ffn_down_exps")?,
+    })
+}
+
+struct RowReader<'a> {
+    name: String,
+    ty: loki_gguf::GgmlType,
+    bytes: &'a [u8],
+    row_bytes: usize,
+    cols: usize,
+    rows: usize,
+}
+
+impl<'a> RowReader<'a> {
+    fn new(
+        name: &str,
+        info: &TensorInfo,
+        bytes: &'a [u8],
+        cols: usize,
+        rows_per_expert: usize,
+        n_expert: usize,
+    ) -> Result<Self, EngineError> {
+        let dims_string = |dims: &[u64]| {
+            dims.iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join("x")
+        };
+        let expected_dims = [cols as u64, rows_per_expert as u64, n_expert as u64];
+        if info.dims.as_slice() != expected_dims {
+            return Err(EngineError::TensorShape {
+                name: info.name.clone(),
+                actual: dims_string(&info.dims),
+                expected: dims_string(&expected_dims),
+            });
+        }
+        if !info.ty.is_supported() {
+            return Err(EngineError::UnsupportedTensorType {
+                name: info.name.clone(),
+                ty: format!("{:?}", info.ty),
+            });
+        }
+        let bs = info.ty.block_size();
+        let ts = info.ty.type_size();
+        if cols % bs != 0 {
+            return Err(EngineError::Inference(format!(
+                "MoE source tensor '{}' row width {cols} is not a multiple of {} block size {bs}",
+                info.name, info.ty as u8
+            )));
+        }
+        let row_bytes = (cols / bs).checked_mul(ts).ok_or_else(|| {
+            EngineError::Inference(format!("tensor '{}' row size overflow", info.name))
+        })?;
+        let rows = rows_per_expert.checked_mul(n_expert).ok_or_else(|| {
+            EngineError::Inference(format!("tensor '{}' row count overflow", info.name))
+        })?;
+        if bytes.len() != row_bytes.saturating_mul(rows) {
+            return Err(EngineError::Inference(format!(
+                "MoE source tensor '{}' has {} bytes, expected {} ({} rows x {} bytes)",
+                info.name,
+                bytes.len(),
+                row_bytes.saturating_mul(rows),
+                rows,
+                row_bytes
+            )));
+        }
+        Ok(Self {
+            name: name.to_string(),
+            ty: info.ty,
+            bytes,
+            row_bytes,
+            cols,
+            rows,
+        })
+    }
+
+    fn read_row(&self, row: usize, out: &mut Vec<f32>) -> Result<(), EngineError> {
+        if row >= self.rows {
+            return Err(EngineError::Inference(format!(
+                "MoE source tensor '{}' row {row} out of range ({} rows)",
+                self.name, self.rows
+            )));
+        }
+        let start = row * self.row_bytes;
+        let raw = &self.bytes[start..start + self.row_bytes];
+        out.resize(self.cols, 0.0);
+        if !dequantize_row_simd(self.ty, raw, out) {
+            dequantize_row(self.ty, raw, out).map_err(|e: QuantError| {
+                EngineError::Inference(format!(
+                    "failed to dequantize MoE source tensor '{}' row {row}: {e}",
+                    self.name
+                ))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[inline]
+fn store_words(dst: &mut [u8], word_off: usize, words: &[u32]) {
+    let start = word_off * 4;
+    for (chunk, &w) in dst[start..start + words.len() * 4]
+        .chunks_exact_mut(4)
+        .zip(words)
+    {
+        chunk.copy_from_slice(&w.to_le_bytes());
+    }
+}
+
+/// Pack one expert's gate/up/down rows from the GGUF source tensors into
+/// `dst` (exactly `layout.slot_bytes` bytes) in the target GPU weight format.
+///
+/// Source rows are dequantized with the same SIMD/scalar row path used by the
+/// CPU kernels and packed with the same row helpers as the dense GPU weight
+/// upload, so resident expert bytes are bit-identical to a fresh dense upload
+/// of those rows.
+pub(crate) fn pack_expert(
+    cfg: &ModelConfig,
+    fmt: GpuWeightFormat,
+    layout: &ExpertSlotLayout,
+    expert: usize,
+    tensors: &ExpertTensors<'_>,
+    dst: &mut [u8],
+) -> Result<(), EngineError> {
+    let e = cfg.n_embd;
+    let ffe = cfg.n_ff_expert;
+    let ne = cfg.n_expert;
+    if expert >= ne {
+        return Err(EngineError::Inference(format!(
+            "MoE expert index {expert} out of range for {ne} experts"
+        )));
+    }
+    if dst.len() != layout.slot_bytes as usize {
+        return Err(EngineError::Inference(format!(
+            "MoE expert slot buffer has {} bytes, expected {}",
+            dst.len(),
+            layout.slot_bytes
+        )));
+    }
+    let gate = RowReader::new("gate", tensors.gate.0, tensors.gate.1, e, ffe, ne)?;
+    let up = RowReader::new("up", tensors.up.0, tensors.up.1, e, ffe, ne)?;
+    let down = RowReader::new("down", tensors.down.0, tensors.down.1, ffe, e, ne)?;
+
+    let row_words_embd = layout.row_words_embd as usize;
+    let row_words_ff = layout.row_words_ff as usize;
+    let mut row_f32: Vec<f32> = Vec::new();
+    let mut row_words: Vec<u32> = vec![0u32; row_words_embd.max(row_words_ff)];
+
+    let gate_base = 0usize;
+    let up_base = layout.gate_words as usize;
+    let down_base = (layout.gate_words as usize) + (layout.up_words as usize);
+    for r in 0..ffe {
+        gate.read_row(expert * ffe + r, &mut row_f32)?;
+        pack_row(&row_f32, fmt, &mut row_words[..row_words_embd])
+            .map_err(EngineError::Inference)?;
+        store_words(
+            dst,
+            gate_base + r * row_words_embd,
+            &row_words[..row_words_embd],
+        );
+        up.read_row(expert * ffe + r, &mut row_f32)?;
+        pack_row(&row_f32, fmt, &mut row_words[..row_words_embd])
+            .map_err(EngineError::Inference)?;
+        store_words(
+            dst,
+            up_base + r * row_words_embd,
+            &row_words[..row_words_embd],
+        );
+    }
+    for r in 0..e {
+        down.read_row(expert * e + r, &mut row_f32)?;
+        pack_row(&row_f32, fmt, &mut row_words[..row_words_ff]).map_err(EngineError::Inference)?;
+        store_words(
+            dst,
+            down_base + r * row_words_ff,
+            &row_words[..row_words_ff],
+        );
+    }
+    Ok(())
+}
+
+/// Default tiny MoE configuration used by unit tests (synthetic only).
+#[cfg(test)]
+pub(crate) fn test_moe_cfg(n_embd: usize, n_ff_expert: usize, n_expert: usize) -> ModelConfig {
+    ModelConfig {
+        arch: "qwen3moe".to_string(),
+        name: "test-moe".to_string(),
+        n_vocab: 64,
+        n_embd,
+        n_layer: 2,
+        n_ff: n_ff_expert,
+        n_head: 2,
+        n_head_kv: 2,
+        key_len: 32,
+        value_len: 32,
+        rms_eps: 1e-5,
+        context_length: 64,
+        rope_freq_base: 10_000.0,
+        rope_dim: 32,
+        rope_scaling: crate::config::RopeScaling::None,
+        n_expert,
+        n_expert_used: 2,
+        n_ff_expert,
+        logit_scale: None,
+        final_logit_softcap: None,
+        file_type: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::GpuWeightFormat::{F16, F32, Q8_0};
+    use loki_gguf::GgmlType;
+
+    fn cfg_e64_ff128_ne8() -> ModelConfig {
+        test_moe_cfg(64, 128, 8)
+    }
+
+    fn huge_limits() -> MoePoolLimits {
+        MoePoolLimits {
+            max_buffer_size: 1 << 34,
+            max_storage_binding_size: 1 << 32,
+        }
+    }
+
+    #[test]
+    fn slot_layout_words_and_bytes_per_format() {
+        let cfg = cfg_e64_ff128_ne8();
+        let f32l = ExpertSlotLayout::new(&cfg, F32).unwrap();
+        assert_eq!(f32l.row_words_embd, 64);
+        assert_eq!(f32l.row_words_ff, 128);
+        assert_eq!(f32l.gate_words, 128 * 64);
+        assert_eq!(f32l.up_words, 128 * 64);
+        assert_eq!(f32l.down_words, 64 * 128);
+        assert_eq!(f32l.slot_words, 3 * 128 * 64);
+        assert_eq!(f32l.slot_bytes, 3 * 128 * 64 * 4);
+
+        let f16l = ExpertSlotLayout::new(&cfg, F16).unwrap();
+        assert_eq!(f16l.row_words_embd, 32);
+        assert_eq!(f16l.row_words_ff, 64);
+        assert_eq!(f16l.gate_words, 128 * 32);
+        assert_eq!(f16l.down_words, 64 * 64);
+        assert_eq!(f16l.slot_words, 3 * 128 * 32);
+        assert_eq!(f16l.slot_bytes, f32l.slot_bytes / 2);
+
+        let q8l = ExpertSlotLayout::new(&cfg, Q8_0).unwrap();
+        assert_eq!(q8l.row_words_embd, (64 / 32) * 9);
+        assert_eq!(q8l.row_words_ff, (128 / 32) * 9);
+        assert_eq!(q8l.gate_words, 128 * 18);
+        assert_eq!(q8l.down_words, 64 * 36);
+        assert_eq!(q8l.slot_words, 3 * 128 * 18);
+        assert_eq!(q8l.slot_bytes, q8l.slot_words as u64 * 4);
+        // 9 bits/value vs 32 bits/value.
+        assert_eq!(q8l.slot_bytes * 32, f32l.slot_bytes * 9);
+    }
+
+    #[test]
+    fn slot_layout_rejects_unsupported_widths() {
+        // q8_0 needs both n_embd and n_ff_expert divisible by 32.
+        let cfg = test_moe_cfg(48, 128, 4);
+        let err = ExpertSlotLayout::new(&cfg, Q8_0).unwrap_err();
+        assert!(err.contains("divisible by 32"), "{err}");
+        assert!(err.contains("--gpu-weights"), "{err}");
+        assert!(ExpertSlotLayout::new(&cfg, F16).is_ok());
+        assert!(ExpertSlotLayout::new(&cfg, F32).is_ok());
+
+        let cfg = test_moe_cfg(64, 112, 4);
+        let err = ExpertSlotLayout::new(&cfg, Q8_0).unwrap_err();
+        assert!(err.contains("divisible by 32"), "{err}");
+        assert!(ExpertSlotLayout::new(&cfg, F16).is_ok());
+
+        // f16 needs even gate/up/down widths.
+        let cfg = test_moe_cfg(65, 128, 4);
+        let err = ExpertSlotLayout::new(&cfg, F16).unwrap_err();
+        assert!(err.contains("even"), "{err}");
+        let cfg = test_moe_cfg(64, 127, 4);
+        let err = ExpertSlotLayout::new(&cfg, F16).unwrap_err();
+        assert!(err.contains("even"), "{err}");
+        assert!(ExpertSlotLayout::new(&cfg, F32).is_ok());
+
+        // Zero experts / dims.
+        let cfg = test_moe_cfg(64, 128, 0);
+        assert!(ExpertSlotLayout::new(&cfg, F32).is_err());
+    }
+
+    #[test]
+    fn plan_expert_cache_budgets_and_sharding() {
+        let cfg = cfg_e64_ff128_ne8();
+        let layout = ExpertSlotLayout::new(&cfg, F16).unwrap();
+        let slot = layout.slot_bytes;
+        let limits = huge_limits();
+
+        // Budget for 3 slots, keyspace 2 layers * 8 experts = 16.
+        let p = plan_expert_cache(&cfg, F16, 2, 3 * slot, limits).unwrap();
+        assert_eq!(p.shards, 1);
+        assert_eq!(p.slots_per_shard, 3);
+        assert_eq!(p.total_slots, 3);
+        assert_eq!(p.shard_bytes, 3 * slot);
+        assert_eq!(p.total_bytes, 3 * slot);
+        assert_eq!(p.keys, 16);
+        assert_eq!(p.gpu_layers, 2);
+        assert_eq!(p.n_expert, 8);
+        assert_eq!(p.layout, layout);
+
+        // Budget larger than the key space caps at keys.
+        let p = plan_expert_cache(&cfg, F16, 2, 1000 * slot, limits).unwrap();
+        assert_eq!(p.total_slots, 16);
+        assert_eq!(p.shards, 1);
+        assert_eq!(p.slots_per_shard, 16);
+
+        // Shard cap from buffer limits: 2 slots per shard, 10 wanted -> 5 shards.
+        let limited = MoePoolLimits {
+            max_buffer_size: 2 * slot,
+            max_storage_binding_size: 2 * slot,
+        };
+        let p = plan_expert_cache(&cfg, F16, 2, 10 * slot, limited).unwrap();
+        assert_eq!(p.shards, 5);
+        assert_eq!(p.slots_per_shard, 2);
+        assert_eq!(p.total_slots, 10);
+        assert_eq!(p.shard_bytes, 2 * slot);
+        assert_eq!(p.total_bytes, 10 * slot);
+        assert!(p.shard_bytes <= 2 * slot);
+
+        // Rounding: wanted 5 with 2 slots/shard -> 3 shards x 2 = 6 slots.
+        let p = plan_expert_cache(&cfg, F16, 2, 5 * slot, limited).unwrap();
+        assert_eq!(p.shards, 3);
+        assert_eq!(p.slots_per_shard, 2);
+        assert_eq!(p.total_slots, 6);
+        assert_eq!(p.total_bytes, 6 * slot);
+
+        // Shard limit: 2 slots/shard x 16 shards max = 32 slots; keyspace 32.
+        let cfg3 = ModelConfig {
+            n_layer: 4,
+            ..cfg.clone()
+        };
+        let p = plan_expert_cache(&cfg3, F16, 4, 1000 * slot, limited).unwrap();
+        assert_eq!(p.keys, 32);
+        assert_eq!(p.shards, MAX_MOE_SHARDS);
+        assert_eq!(p.slots_per_shard, 2);
+        assert_eq!(p.total_slots, 32);
+
+        // Binding limit smaller than buffer limit is the binding one.
+        let binding_tight = MoePoolLimits {
+            max_buffer_size: 1 << 34,
+            max_storage_binding_size: 3 * slot,
+        };
+        let p = plan_expert_cache(&cfg, F16, 2, 12 * slot, binding_tight).unwrap();
+        assert_eq!(p.shards, 4);
+        assert_eq!(p.slots_per_shard, 3);
+        assert_eq!(p.total_slots, 12);
+    }
+
+    #[test]
+    fn plan_expert_cache_errors() {
+        let cfg = cfg_e64_ff128_ne8();
+        let slot = ExpertSlotLayout::new(&cfg, F16).unwrap().slot_bytes;
+        let limits = huge_limits();
+
+        // Budget below one slot.
+        let err = plan_expert_cache(&cfg, F16, 2, slot - 1, limits).unwrap_err();
+        assert!(err.contains("smaller than one expert slot"), "{err}");
+        assert!(err.contains("--moe-expert-cache-mib"), "{err}");
+        let err = plan_expert_cache(&cfg, F16, 2, 0, limits).unwrap_err();
+        assert!(err.contains("smaller than one expert slot"), "{err}");
+
+        // Slot larger than both GPU pool limits.
+        let tiny_limits = MoePoolLimits {
+            max_buffer_size: slot - 1,
+            max_storage_binding_size: slot - 1,
+        };
+        let err = plan_expert_cache(&cfg, F16, 2, 10 * slot, tiny_limits).unwrap_err();
+        assert!(err.contains("above the GPU storage-buffer limit"), "{err}");
+
+        // Invalid layer counts.
+        assert!(plan_expert_cache(&cfg, F16, 0, 10 * slot, limits).is_err());
+        assert!(plan_expert_cache(&cfg, F16, cfg.n_layer + 1, 10 * slot, limits).is_err());
+    }
+
+    #[test]
+    fn expert_cache_lru_hits_misses_evictions_and_pinning() {
+        let cfg = cfg_e64_ff128_ne8();
+        let layout = ExpertSlotLayout::new(&cfg, F32).unwrap();
+        let plan = MoeCachePlan {
+            layout,
+            shards: 1,
+            slots_per_shard: 3,
+            total_slots: 3,
+            shard_bytes: layout.slot_bytes * 3,
+            total_bytes: layout.slot_bytes * 3,
+            keys: 8,
+            gpu_layers: 1,
+            n_expert: 8,
+        };
+        let mut cache = ExpertCache::new(plan.clone());
+        assert_eq!(cache.stats().resident, 0);
+
+        // Wave 1: keys 0,1 -> free slots 0,1.
+        let (slots, misses) = cache.acquire_wave(&[0, 1]).unwrap();
+        assert_eq!(
+            slots,
+            vec![
+                MoeSlot { shard: 0, local: 0 },
+                MoeSlot { shard: 0, local: 1 }
+            ]
+        );
+        assert_eq!(misses.iter().map(|m| m.key).collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(misses[0].shard, 0);
+        assert_eq!(misses[0].local, 0);
+        assert_eq!(misses[1].local, 1);
+        let st = cache.stats();
+        assert_eq!(
+            (st.hits, st.misses, st.evictions, st.resident, st.waves),
+            (0, 2, 0, 2, 1)
+        );
+
+        // Wave 2: hit on 0 touches it MRU, so 1 is now LRU.
+        let (slots, misses) = cache.acquire_wave(&[0]).unwrap();
+        assert_eq!(slots[0], MoeSlot { shard: 0, local: 0 });
+        assert!(misses.is_empty());
+        let st = cache.stats();
+        assert_eq!(
+            (st.hits, st.misses, st.evictions, st.resident, st.waves),
+            (1, 2, 0, 2, 2)
+        );
+
+        // Wave 3: keys 2,3,4 (fills all 3 slots):
+        //  2 -> free slot 2 (pinned)
+        //  3 -> evicts LRU 1 (slot 1, unpinned)
+        //  4 -> evicts LRU 0 (slot 0, unpinned); 2 stays pinned.
+        let (slots, misses) = cache.acquire_wave(&[2, 3, 4]).unwrap();
+        assert_eq!(slots[0], MoeSlot { shard: 0, local: 2 });
+        assert_eq!(slots[1], MoeSlot { shard: 0, local: 1 });
+        assert_eq!(slots[2], MoeSlot { shard: 0, local: 0 });
+        assert_eq!(misses.len(), 3);
+        let st = cache.stats();
+        assert_eq!(
+            (st.hits, st.misses, st.evictions, st.resident, st.waves),
+            (1, 5, 2, 3, 3)
+        );
+        assert!(cache.is_resident(2) && cache.is_resident(3) && cache.is_resident(4));
+        assert!(!cache.is_resident(0) && !cache.is_resident(1));
+
+        cache.note_upload(plan.layout.slot_bytes);
+        cache.note_upload(plan.layout.slot_bytes);
+        let st = cache.stats();
+        assert_eq!(st.uploads, 2);
+        assert_eq!(st.uploaded_bytes, 2 * plan.layout.slot_bytes);
+        assert_eq!(st.keys, 8);
+        assert_eq!(st.slots, 3);
+        assert_eq!(st.shards, 1);
+    }
+
+    #[test]
+    fn expert_cache_pins_whole_wave_against_eviction() {
+        let cfg = cfg_e64_ff128_ne8();
+        let layout = ExpertSlotLayout::new(&cfg, F32).unwrap();
+        let plan = MoeCachePlan {
+            layout,
+            shards: 1,
+            slots_per_shard: 2,
+            total_slots: 2,
+            shard_bytes: layout.slot_bytes * 2,
+            total_bytes: layout.slot_bytes * 2,
+            keys: 8,
+            gpu_layers: 1,
+            n_expert: 8,
+        };
+        let mut cache = ExpertCache::new(plan);
+        // Fill with 0,1 (LRU order: 0 oldest, 1 newest).
+        cache.acquire_wave(&[0, 1]).unwrap();
+        // Wave of two new keys: key 2 evicts 0 and is pinned; key 3 must
+        // evict the other unpinned slot (1), never the freshly pinned key 2.
+        let (slots, misses) = cache.acquire_wave(&[2, 3]).unwrap();
+        assert_ne!(slots[0], slots[1], "wave keys must occupy distinct slots");
+        assert_eq!(misses.len(), 2);
+        assert!(cache.is_resident(2) && cache.is_resident(3));
+        assert!(!cache.is_resident(0) && !cache.is_resident(1));
+        // Next wave: 2 and 3 are both hits (not evicted within the prior wave).
+        let (_, misses) = cache.acquire_wave(&[2, 3]).unwrap();
+        assert!(misses.is_empty());
+        let st = cache.stats();
+        assert_eq!(st.hits, 2);
+        assert_eq!(st.evictions, 2);
+
+        // Duplicate keys, out-of-range keys, and waves larger than capacity
+        // are rejected cleanly.
+        assert!(cache.acquire_wave(&[2, 2]).is_err());
+        assert!(cache.acquire_wave(&[9]).is_err());
+        assert!(cache.acquire_wave(&[0, 1, 2]).is_err());
+    }
+
+    #[test]
+    fn expert_cache_one_slot_evicts_every_new_key() {
+        let cfg = cfg_e64_ff128_ne8();
+        let layout = ExpertSlotLayout::new(&cfg, F32).unwrap();
+        let plan = MoeCachePlan {
+            layout,
+            shards: 1,
+            slots_per_shard: 1,
+            total_slots: 1,
+            shard_bytes: layout.slot_bytes,
+            total_bytes: layout.slot_bytes,
+            keys: 8,
+            gpu_layers: 1,
+            n_expert: 8,
+        };
+        let mut cache = ExpertCache::new(plan);
+        let (slots, misses) = cache.acquire_wave(&[0]).unwrap();
+        assert_eq!(slots[0], MoeSlot { shard: 0, local: 0 });
+        assert_eq!(misses.len(), 1);
+        // Same key hits; a wave longer than capacity is rejected.
+        let (_, misses) = cache.acquire_wave(&[0]).unwrap();
+        assert!(misses.is_empty());
+        assert!(cache.acquire_wave(&[0, 1]).is_err());
+        // Every different key evicts and reloads the single slot.
+        for key in [1u32, 2, 3, 0, 7] {
+            let (slots, misses) = cache.acquire_wave(&[key]).unwrap();
+            assert_eq!(slots[0], MoeSlot { shard: 0, local: 0 });
+            assert_eq!(misses.iter().map(|m| m.key).collect::<Vec<_>>(), vec![key]);
+        }
+        let st = cache.stats();
+        assert_eq!(st.slots, 1);
+        assert_eq!(st.resident, 1);
+        assert_eq!(st.hits, 1);
+        assert_eq!(st.misses, 6);
+        assert_eq!(st.evictions, 5);
+        assert_eq!(st.waves, 7);
+        assert!(!cache.is_resident(1) && cache.is_resident(7));
+    }
+
+    #[test]
+    fn expert_cache_matches_naive_lru_pinning_oracle() {
+        // Deterministic pseudo-random waves over an 8-key space with 3 slots.
+        struct Oracle {
+            slots: usize,
+            resident: Vec<Option<u32>>,
+            lru: Vec<usize>, // MRU .. LRU
+            pinned: Vec<bool>,
+            hits: u64,
+            misses: u64,
+            evictions: u64,
+            waves: u64,
+        }
+        impl Oracle {
+            fn new(slots: usize) -> Self {
+                Self {
+                    slots,
+                    resident: vec![None; slots],
+                    lru: Vec::new(),
+                    pinned: vec![false; slots],
+                    hits: 0,
+                    misses: 0,
+                    evictions: 0,
+                    waves: 0,
+                }
+            }
+            fn acquire(&mut self, keys: &[u32]) -> Vec<usize> {
+                self.waves += 1;
+                self.pinned.fill(false);
+                let mut out = Vec::new();
+                for &key in keys {
+                    let slot =
+                        if let Some(slot) = self.resident.iter().position(|k| *k == Some(key)) {
+                            self.hits += 1;
+                            self.lru.retain(|&s| s != slot);
+                            self.lru.insert(0, slot);
+                            slot
+                        } else {
+                            self.misses += 1;
+                            let slot = if let Some(free) =
+                                (0..self.slots).find(|&s| self.resident[s].is_none())
+                            {
+                                free
+                            } else {
+                                let pos = self
+                                    .lru
+                                    .iter()
+                                    .rposition(|&s| !self.pinned[s])
+                                    .expect("oracle victim");
+                                self.evictions += 1;
+                                self.lru.remove(pos)
+                            };
+                            self.resident[slot] = Some(key);
+                            self.lru.insert(0, slot);
+                            slot
+                        };
+                    self.pinned[slot] = true;
+                    out.push(slot);
+                }
+                out
+            }
+        }
+        let cfg = cfg_e64_ff128_ne8();
+        let layout = ExpertSlotLayout::new(&cfg, F32).unwrap();
+        let plan = MoeCachePlan {
+            layout,
+            shards: 1,
+            slots_per_shard: 3,
+            total_slots: 3,
+            shard_bytes: layout.slot_bytes * 3,
+            total_bytes: layout.slot_bytes * 3,
+            keys: 8,
+            gpu_layers: 1,
+            n_expert: 8,
+        };
+        let mut cache = ExpertCache::new(plan);
+        let mut oracle = Oracle::new(3);
+        let mut x = 0x1234_5678_9abc_def0u64;
+        for step in 0..250 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let len = ((x % 3) as usize) + 1; // 1..=3 keys per wave
+            let mut keys: Vec<u32> = Vec::with_capacity(len);
+            let mut k = ((x >> 33) % 8) as u32;
+            while keys.len() < len {
+                while keys.contains(&k) {
+                    k = (k + 1) % 8;
+                }
+                keys.push(k);
+                k = (k + 3) % 8;
+            }
+            let before = cache.stats();
+            let (slots, misses) = cache.acquire_wave(&keys).unwrap();
+            let expected_slots = oracle.acquire(&keys);
+            let local: Vec<usize> = slots.iter().map(|s| s.local as usize).collect();
+            assert_eq!(local, expected_slots, "step {step} keys {keys:?}");
+            for s in &slots {
+                assert_eq!(s.shard, 0, "step {step}");
+            }
+            let st = cache.stats();
+            assert_eq!(
+                misses.len() as u64,
+                st.misses - before.misses,
+                "step {step}"
+            );
+            assert_eq!(st.hits, oracle.hits, "step {step} hits");
+            assert_eq!(st.misses, oracle.misses, "step {step} misses");
+            assert_eq!(st.evictions, oracle.evictions, "step {step} evictions");
+            assert_eq!(st.waves, oracle.waves, "step {step} waves");
+            let resident = oracle.resident.iter().filter(|k| k.is_some()).count() as u32;
+            assert_eq!(st.resident, resident, "step {step} resident");
+            for (slot, expected) in oracle.resident.iter().enumerate() {
+                match expected {
+                    Some(k) => assert!(cache.is_resident(*k), "step {step} key {k} missing"),
+                    None => {}
+                }
+                let _ = slot;
+            }
+        }
+    }
+
+    #[test]
+    fn expert_cache_multishard_slot_mapping() {
+        let cfg = cfg_e64_ff128_ne8();
+        let layout = ExpertSlotLayout::new(&cfg, F32).unwrap();
+        let plan = MoeCachePlan {
+            layout,
+            shards: 2,
+            slots_per_shard: 2,
+            total_slots: 4,
+            shard_bytes: layout.slot_bytes * 2,
+            total_bytes: layout.slot_bytes * 4,
+            keys: 8,
+            gpu_layers: 1,
+            n_expert: 8,
+        };
+        let mut cache = ExpertCache::new(plan);
+        let (slots, misses) = cache.acquire_wave(&[0, 1, 2, 3]).unwrap();
+        assert_eq!(
+            slots,
+            vec![
+                MoeSlot { shard: 0, local: 0 },
+                MoeSlot { shard: 0, local: 1 },
+                MoeSlot { shard: 1, local: 0 },
+                MoeSlot { shard: 1, local: 1 },
+            ]
+        );
+        assert_eq!(
+            misses
+                .iter()
+                .map(|m| (m.shard, m.local))
+                .collect::<Vec<_>>(),
+            vec![(0, 0), (0, 1), (1, 0), (1, 1)]
+        );
+    }
+
+    #[test]
+    fn q8_0_row_pack_matches_dense_quantize_semantics() {
+        // 2 rows x 64 cols, one all-zero block row, values chosen to exercise
+        // rounding/clamping and negative values.
+        let mut values = Vec::new();
+        for i in 0..128 {
+            values.push(((i as f32 * 0.37).sin() * 1.5) + 0.01);
+        }
+        values[64..96].fill(0.0);
+        let mut packed = vec![0u32; 2 * 2 * 9];
+        for (row, out) in values.chunks_exact(64).zip(packed.chunks_exact_mut(18)) {
+            pack_q8_0_row(row, out).unwrap();
+        }
+        // Bit-identical to the packing loop the dense uploader used.
+        for (row_i, row) in values.chunks_exact(64).enumerate() {
+            for block in 0..2 {
+                let src = &row[block * 32..(block + 1) * 32];
+                let out = &packed[row_i * 18 + block * 9..row_i * 18 + block * 9 + 9];
+                let mut amax = 0f32;
+                for &v in src {
+                    amax = amax.max(v.abs());
+                }
+                if amax == 0.0 {
+                    assert!(out.iter().all(|&w| w == 0));
+                    continue;
+                }
+                let scale = amax / 127.0;
+                let inv = 1.0 / scale;
+                for w in 0..8 {
+                    let mut word = 0u32;
+                    for j in 0..4 {
+                        let q = (src[w * 4 + j] * inv).round().clamp(-127.0, 127.0) as i8;
+                        word |= (q as u8 as u32) << (j * 8);
+                    }
+                    assert_eq!(out[w], word);
+                }
+                assert_eq!(out[8], (scale * 127.0).to_bits());
+            }
+        }
+        assert!(pack_q8_0_row(&[1.0; 48], &mut [0u32; 18]).is_err());
+        assert!(pack_q8_0_row(&[1.0; 32], &mut [0u32; 8]).is_err());
+    }
+
+    #[test]
+    fn pack_expert_formats_match_dequantized_rows() {
+        use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
+        let spec = TinyMoeSpec::small_for_graph(GgmlType::F32, 64, 128, 4);
+        let (gguf, cfg) = write_tiny_moe_model_in_memory("pack-f32", &spec);
+        let tensors = expert_tensors(&gguf, 0).unwrap();
+        // Compare pack against dequantizing the source rows directly.
+        let src_gate = gguf.tensor_f32("blk.0.ffn_gate_exps.weight").unwrap();
+        let src_up = gguf.tensor_f32("blk.0.ffn_up_exps.weight").unwrap();
+        let src_down = gguf.tensor_f32("blk.0.ffn_down_exps.weight").unwrap();
+        let e = cfg.n_embd;
+        let ffe = cfg.n_ff_expert;
+        let expert = 2usize;
+
+        for fmt in [F32, F16, Q8_0] {
+            let layout = ExpertSlotLayout::new(&cfg, fmt).unwrap();
+            let mut dst = vec![0u8; layout.slot_bytes as usize];
+            pack_expert(&cfg, fmt, &layout, expert, &tensors, &mut dst).unwrap();
+            // Decode dst words and compare each matrix against the expected
+            // row packing of the dequantized source rows.
+            let words: Vec<u32> = dst
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            assert_eq!(words.len() as u32, layout.slot_words);
+            for r in 0..ffe {
+                let gate_row = &src_gate[(expert * ffe + r) * e..(expert * ffe + r + 1) * e];
+                let up_row = &src_up[(expert * ffe + r) * e..(expert * ffe + r + 1) * e];
+                let mut expected_gate = vec![0u32; layout.row_words_embd as usize];
+                let mut expected_up = vec![0u32; layout.row_words_embd as usize];
+                pack_row(gate_row, fmt, &mut expected_gate).unwrap();
+                pack_row(up_row, fmt, &mut expected_up).unwrap();
+                let go = r * layout.row_words_embd as usize;
+                let uo = layout.gate_words as usize + r * layout.row_words_embd as usize;
+                assert_eq!(
+                    &words[go..go + expected_gate.len()],
+                    &expected_gate[..],
+                    "{fmt:?} gate row {r}"
+                );
+                assert_eq!(
+                    &words[uo..uo + expected_up.len()],
+                    &expected_up[..],
+                    "{fmt:?} up row {r}"
+                );
+            }
+            for r in 0..e {
+                let down_row = &src_down[(expert * e + r) * ffe..(expert * e + r + 1) * ffe];
+                let mut expected = vec![0u32; layout.row_words_ff as usize];
+                pack_row(down_row, fmt, &mut expected).unwrap();
+                let dofs = (layout.gate_words + layout.up_words) as usize
+                    + r * layout.row_words_ff as usize;
+                assert_eq!(
+                    &words[dofs..dofs + expected.len()],
+                    &expected[..],
+                    "{fmt:?} down row {r}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pack_expert_from_quantized_sources_matches_dequantized_rows() {
+        use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
+        for (src_ty, fmt) in [
+            (GgmlType::Q8_0, F16),
+            (GgmlType::Q8_0, Q8_0),
+            (GgmlType::Q4_K, F16),
+            (GgmlType::Q4_K, Q8_0),
+            (GgmlType::Q4_K, F32),
+        ] {
+            let spec = if src_ty == GgmlType::Q4_K {
+                TinyMoeSpec::q4k("qwen3moe")
+            } else {
+                TinyMoeSpec::small_for_graph(src_ty, 64, 128, 4)
+            };
+            let (gguf, cfg) = write_tiny_moe_model_in_memory("pack-q", &spec);
+            let tensors = expert_tensors(&gguf, 1).unwrap();
+            let layout = ExpertSlotLayout::new(&cfg, fmt).unwrap();
+            let mut dst = vec![0u8; layout.slot_bytes as usize];
+            let expert = 1usize;
+            pack_expert(&cfg, fmt, &layout, expert, &tensors, &mut dst).unwrap();
+            // Re-pack expert 1's first gate row from the scalar-dequantized
+            // source; must match bit for bit (SIMD and scalar dequant produce
+            // identical f32 values per loki-gguf's contract).
+            let ffe = cfg.n_ff_expert;
+            let gate_src_row = gguf
+                .tensor_row_f32("blk.1.ffn_gate_exps.weight", expert * ffe)
+                .unwrap();
+            let mut expected = vec![0u32; layout.row_words_embd as usize];
+            pack_row(&gate_src_row, fmt, &mut expected).unwrap();
+            let dst_words: Vec<u32> = dst
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            assert_eq!(
+                &dst_words[..expected.len()],
+                &expected[..],
+                "src {src_ty:?} fmt {fmt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pack_expert_errors_on_bad_inputs() {
+        use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
+        let spec = TinyMoeSpec::small_for_graph(GgmlType::F32, 64, 128, 4);
+        let (gguf, cfg) = write_tiny_moe_model_in_memory("pack-err", &spec);
+        let tensors = expert_tensors(&gguf, 0).unwrap();
+        let layout = ExpertSlotLayout::new(&cfg, F32).unwrap();
+        let mut dst = vec![0u8; layout.slot_bytes as usize];
+        // Expert out of range.
+        assert!(pack_expert(&cfg, F32, &layout, cfg.n_expert, &tensors, &mut dst).is_err());
+        // Wrong destination size.
+        let mut short = vec![0u8; dst.len() - 4];
+        assert!(pack_expert(&cfg, F32, &layout, 0, &tensors, &mut short).is_err());
+        // Tensor shape mismatch (pretend the model expects more experts).
+        let mut wrong_cfg = cfg.clone();
+        wrong_cfg.n_expert += 1;
+        let err = pack_expert(&wrong_cfg, F32, &layout, 0, &tensors, &mut dst).unwrap_err();
+        assert!(matches!(err, EngineError::TensorShape { .. }), "{err}");
+        // Missing layer tensors.
+        assert!(expert_tensors(&gguf, 99).is_err());
+    }
+}

@@ -10,7 +10,18 @@ files/format/architectures are inspected.
 experts/MLA or GQA attention; verify per-file metadata). Implication: the critical path for
 these models is full **MoE support in Loki**, especially GPU MoE + expert cache tiering (host
 RAM + `loki-io` disk tier), because current master's MoE path is CPU-only (GPU backend rejects
-`is_moe`). Attention/KV, tokenizer and quant-type support for each specific arch follow once
+`is_moe`).
+
+**Update — Phase 1 landed on branch `feat/moe-gpu` (see `docs/MOE_GPU.md`):** GPU MoE execution
+for `qwen3moe`/`mixtral` plus a host-authoritative LRU GPU expert cache (`--moe-expert-cache-mib`,
+sharded pool, wave pinning, pack-from-mmap on misses, `/props` `moe_cache`), verified bit-exactly
+on synthetic tiny MoE fixtures for f16/f32/q8_0 GPU formats (F32/Q8_0/Q4_K sources), f16/int8 KV,
+solo decode, chunked batch prefill, speculative verify rows, hybrid suffix, multi-slot + prompt
+cache/snapshot. Still deferred for real targets: raw K-quant WGSL expert kernels, device-side
+routing/resident fast path, prefetch/prediction, disk expert tier, CPU MoE optimizations, and
+real-arch adapters (shared experts, sigmoid/group routing, MLA, dense lead layers, per-layer
+expert widths). MoE + paged KV is rejected in Phase 1. The model files are still not downloaded,
+so format/arch inspection remains the first step below. Attention/KV, tokenizer and quant-type support for each specific arch follow once
 the real files are inspected.
 
 ## Target list
@@ -18,7 +29,7 @@ the real files are inspected.
 | Model | Status | Notes |
 |---|---|---|
 | **DeepSeek** (already downloaded) | inspect when ready | Earlier known blocker: DeepSeek-V4.1 / `.ninfer` custom format needs inspection; do not claim support until metadata/format confirmed. |
-| **MiMo-V2.6-Flash** | downloading | Inspect arch, quant types, MoE layout, tokenizer, context length. |
+| **MiMo-V2.6-Flash** | downloading | Inspect arch, quant types, MoE layout, tokenizer, context length; GPU MoE Phase 1 foundation exists (synthetic-verified only). |
 | **MiniMax-M3.1-Flash** | downloading | Inspect arch, quant types, tokenizer, context length. |
 | **GLM-5.3-Flash** | downloading | Inspect arch, quant types, MoE layout, tokenizer, context length. |
 | **Qwen4-35B-A3B** | target | MoE (35B total / A3B active likely); optimize with GPU MoE + expert cache tiering + paged KV. |

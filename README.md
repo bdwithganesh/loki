@@ -43,14 +43,25 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   stored as packed **f16 by default** (half the VRAM and bandwidth; f32 accumulation), full f32 with
   `--gpu-weights f32`, or per-row **Q8_0** with `--gpu-weights q8_0` (32-value blocks of 32 int8
   quants + one f32 scale = 9 bits/value, ~1.78x smaller than f16; dedicated Q8_0 matvec,
-  gate+up+SwiGLU and embedding shaders; uploaded matrix widths must be multiples of 32). MoE models
-  currently stay on the CPU backend.
+  gate+up+SwiGLU and embedding shaders; uploaded matrix widths must be multiples of 32). **MoE GPU
+  execution (Phase 1):** `qwen3moe`/`mixtral` checkpoints run on the GPU with host-orchestrated
+  routing (GPU router matvec → readback logits → shared `moe::plan_layer_routes`) and a
+  host-authoritative LRU expert cache in a sharded GPU pool (`--moe-expert-cache-mib` / default
+  remaining VRAM budget after weights/KV/scratch; `0` disables GPU MoE). Cache misses pack expert
+  rows from the retained GGUF mmap into the configured GPU format (`f16`/`f32`/`q8_0`, from `F32`/
+  `Q8_0`/`Q4_K`/any supported GGUF source), upload into pool slots, and run `moe_gate_up_*` /
+  `moe_down_*` / `moe_combine` kernel waves; solo decode, chunked batch prefill, speculative verify
+  rows, hybrid GPU suffix, f16/int8 KV, multi-slot (MD disabled for MoE), and KV snapshots/prompt
+  caches are supported. MoE + paged KV (`--kv-page-dir`) is rejected in Phase 1; shared experts,
+  raw K-quant WGSL expert kernels, device-side routing, disk expert tiers, and real-arch MoE
+  adapters are deferred — see [docs/MOE_GPU.md](docs/MOE_GPU.md).
 - **Partial GPU layer offload (`--gpu-layers N`):** keep the last N transformer layers plus the
   output head on the GPU and run the first `n_layer - N` layers on the CPU from mmapped weights
   (hybrid CPU+GPU runner, one shared GPU weight copy across slots, separate per-slot CPU and GPU KV
   caches kept in lockstep). `--gpu-layers 0` forces pure CPU; omitted or `>= n_layer` means full GPU.
   Backend labels show `hybrid: N GPU layers (last) + M CPU layers on <adapter>`. Vector/dense
-  layers offload; MoE layers remain CPU-only.
+  layers and MoE layers offload; hybrid MoE runs the CPU prefix per token and the GPU suffix via
+  the same MoE router/expert-cache path.
 - **Auto GPU-layer planner (`--gpu-layers auto` + `--vram-budget-mib`):** wgpu does not expose the
   adapter's physical VRAM, so `auto` plans against an explicit budget (`--vram-budget-mib` /
   `LOKI_VRAM_BUDGET_MIB`, default **12288 MiB**). A pure-Rust estimator sums uploaded weights for the
@@ -220,8 +231,10 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   set; `--gpu-layers N` splits layers between CPU and GPU for hybrid offload and
   `--gpu-layers auto` fits the most layers under `--vram-budget-mib`; `--device auto` falls back to
   CPU when full/hybrid GPU initialization fails (unless KV paging is requested). GPU quantized
-  storage is Q8_0 per-row blocks (re-encoded from the dequantized weights at load time); explicit
-  host-memory caches and disk expert tiers are not yet implemented (tracked in `docs/PORTING.md`).
+  storage is Q8_0 per-row blocks (re-encoded from the dequantized weights at load time); MoE experts
+  live in a sharded GPU pool backed by a host-authoritative LRU cache (`--moe-expert-cache-mib`)
+  packed from the GGUF mmap on misses. Explicit pinned host caches, disk expert tiers, and device-
+  side routing are not yet implemented (tracked in `docs/PORTING.md` and `docs/MOE_GPU.md`).
 - **GPU page-cache & concurrency primitives (MFlashKV-inspired, pure Rust/WGSL):** `loki-engine`
   adds `gpu_lru` (a single-dispatch, single-workgroup GPU LRU directory with a device-side count,
   full-`u32` keys, replayable persistent buffers, and a read-only `view()`, equivalent to
@@ -414,14 +427,16 @@ Custom files can be downloaded with
 #           --speculative off|auto|prompt|draft   --draft-model PATH|ID   --draft-max N
 #           --prompt-cache-dir DIR --slot-save-path DIR
 #           --kv-page-dir DIR --kv-pool-mib MIB --kv-page-kib KIB
+#           --moe-expert-cache-mib MIB   (0 disables GPU MoE; default uses remaining VRAM budget)
 #           --max-concurrency 6   --api-key secret   --model-id my-model   --host 127.0.0.1
 ```
 
 Global flags (`--device`, `--gpu-weights`, `--gpu-layers`, `--kv-type`, `--vram-budget-mib`,
 `--speculative`, `--draft-model`, `--draft-max`, `--kv-page-dir`, `--kv-pool-mib`,
-`--kv-page-kib`) also read `LOKI_DEVICE`, `LOKI_GPU_WEIGHTS`,
+`--kv-page-kib`, `--moe-expert-cache-mib`) also read `LOKI_DEVICE`, `LOKI_GPU_WEIGHTS`,
 `LOKI_GPU_LAYERS`, `LOKI_KV_TYPE`, `LOKI_VRAM_BUDGET_MIB`, `LOKI_SPECULATIVE`, `LOKI_DRAFT_MODEL`,
-`LOKI_DRAFT_MAX`, `LOKI_KV_PAGE_DIR`, `LOKI_KV_POOL_MIB`, `LOKI_KV_PAGE_KIB`; `--draft-model` accepts a path, catalog id, or file name inside `--models-dir`
+`LOKI_DRAFT_MAX`, `LOKI_KV_PAGE_DIR`, `LOKI_KV_POOL_MIB`, `LOKI_KV_PAGE_KIB`,
+`LOKI_MOE_EXPERT_CACHE_MIB`; `--draft-model` accepts a path, catalog id, or file name inside `--models-dir`
 (resolved before the server config is built). Serve-only `--prompt-cache-dir DIR` and
 `--slot-save-path DIR` read `LOKI_PROMPT_CACHE_DIR` and `LOKI_SLOT_SAVE_PATH`; the startup log
 prints configured directories. `loki serve` defaults to 6 concurrent slots. Each slot
@@ -437,7 +452,10 @@ combines with both fixed and auto plans and with both KV formats).
 `gpu: NVIDIA GeForce RTX 4080 (Vulkan, DiscreteGpu)` or `cpu`) and `kv_type`; auto-planned backends
 include `(auto)` and the memory breakdown in the backend label. When KV paging is enabled the
 backend label appends the effective pool (`paged kv N pages x K KiB (...)`) and `/props` adds a
-`kv_paging` object with live residency, load/eviction/write-back and I/O byte counters.
+`kv_paging` object with live residency, load/eviction/write-back and I/O byte counters. For GPU
+MoE engines the backend label appends the expert-cache layout (`moe expert cache N slots / S
+shards`) and `/props` adds a `moe_cache` object with hits/misses/evictions/uploads/uploaded_bytes/
+waves (and `poisoned` after a pack failure); dense and CPU engines omit it.
 
 The port is bound before the model finishes loading. Until ready, every request receives
 `503` with `Retry-After: 2` and an error code of `model_loading` (OpenAI shape) or an Anthropic
@@ -573,8 +591,11 @@ slots; `--gpu-weights f32` keeps full f32 (~2.5 GB for Qwen2.5-0.5B); `--gpu-wei
 per-row Q8_0 blocks (9 bits/value, ~0.70 GB for Qwen2.5-0.5B) with native Q8_0 GPU matvec kernels.
 Per-slot GPU KV uses packed
 f16 pairs (2 bytes/value); for example Qwen3-0.6B with 8192-token context uses ~0.94 GB KV per slot,
-so 6 slots (~5.6 GB) fit on a 16 GB RTX 4080. MoE checkpoints (`qwen3moe`, `mixtral`) fall back to
-CPU under `--device auto` and fail with a clear error under `--device gpu`.
+so 6 slots (~5.6 GB) fit on a 16 GB RTX 4080. MoE checkpoints (`qwen3moe`, `mixtral`) run on the
+GPU via host-orchestrated routing + a sharded expert cache (`--moe-expert-cache-mib`, see
+[docs/MOE_GPU.md](docs/MOE_GPU.md)); Phase 1 is verified on synthetic tiny MoE fixtures, not on
+real large MoE files. `--moe-expert-cache-mib 0` disables GPU MoE (Auto falls back to CPU, explicit
+`--device gpu` errors).
 
 Partial GPU layer offload was verified on all three models: `--gpu-layers 8` with `--gpu-weights
 f32` and `f16` produced greedy output identical to the CPU and full-GPU backends; `--gpu-layers 0`
@@ -1050,13 +1071,16 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
 
 ## Known limitations (short list)
 
-- **No CUDA backend.** The GPU path is portable wgpu/WGSL (Vulkan/DX12/Metal), supporting only dense
-  `llama`/`mistral`/`qwen2`/`qwen3` models; MoE models remain CPU-only. GPU weights are re-encoded at
-  load time to packed f16 (default), f32, or per-row Q8_0 (32-value blocks with a shared f32 scale,
-  9 bits/value) with dedicated WGSL kernels; GGUF blocks are not consumed directly by the GPU and
-  there is no multi-GPU support; multi-sequence batched decode covers full-GPU slots only (see the
-  concurrency caveats below) and prompt prefill is batched only on the full-GPU path. Pure-Rust wgpu
-  performance is below hand-tuned CUDA for large models.
+- **No CUDA backend.** The GPU path is portable wgpu/WGSL (Vulkan/DX12/Metal), supporting dense
+  `llama`/`mistral`/`qwen2`/`qwen3` models and (Phase 1) `qwen3moe`/`mixtral` MoE models via
+  host-orchestrated routing + a sharded expert cache; shared-expert tensors and other MoE
+  architectures are not yet supported. GPU weights are re-encoded at load time to packed f16
+  (default), f32, or per-row Q8_0 (32-value blocks with a shared f32 scale, 9 bits/value) with
+  dedicated WGSL kernels; expert sources in `Q4_K`/`Q6_K`/etc. are dequantized on the CPU and
+  re-encoded into those GPU formats (no raw K-quant WGSL kernels yet). GGUF blocks are not consumed
+  directly by the GPU and there is no multi-GPU support; multi-sequence batched decode covers
+  full-GPU dense slots only (MD is disabled for MoE) and prompt prefill is batched only on the
+  full-GPU path. Pure-Rust wgpu performance is below hand-tuned CUDA for large models.
 - **No `.ninfer` reader and no DeepSeek-V4.1/Qwen4/Gemma4 architectures.** `C:\ninfer-all\models`
   contains `.ninfer` artifacts and a Qwen4 GGUF; none of those are loadable by Loki today.
 - **Continuous batching caveats:** full-GPU slots batch decode steps of up to 8 active slots into one
@@ -1093,6 +1117,20 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   only that slot's slice of the shared KV pool. Auto-persist writes happen while holding the slot's KV
   state and before freeing it, so a very large cached prefix adds save latency to the request that
   produced it (small prompts are ~tens–hundreds of KB in practice).
+- **MoE GPU execution (Phase 1) caveats:** `qwen3moe`/`mixtral` run on the GPU with a host-
+  authoritative LRU expert cache (`--moe-expert-cache-mib`, default remaining VRAM budget after
+  dense/attention/router weights, KV and scratch at 10% headroom; `0` disables GPU MoE so Auto
+  falls back to CPU while explicit GPU errors). Each MoE layer copies `n_expert` router logits back
+  to the host (blocking map/poll sync) and dispatches expert groups in waves capped by both pool
+  slots and the uniform-buffer binding limit; expect Phase 1 on large 35B-A3B-class models to be
+  synchronization/upload-bound (see `docs/MOE_GPU.md`). `Q4_K`/`Q6_K` expert sources are
+  dequantized and re-encoded to `f16`/`f32`/`q8_0` in the GPU pool (no raw K-quant WGSL kernels),
+  shared-expert tensors are rejected, MoE + `--kv-page-dir` is rejected in Phase 1, and MD/continuous
+  batching is disabled for MoE (multi-slot runs legacy per-slot runners sharing the expert cache
+  mutex; KV snapshots and prompt caches still work). Expert cache stats appear on `/props`
+  `moe_cache` for GPU MoE engines. Deferred: device-side routing/resident fast path, expert
+  prefetch/disk tier, real-arch adapters (shared experts, sigmoid/group routing, MLA, dense lead
+  layers, per-layer expert widths), CPU MoE AVX2/batched prefill.
 - **Paged KV cache caveats:** `--kv-page-dir` (with optional `--kv-pool-mib`/`--kv-page-kib`)
   requires the GPU backend; CPU KV paging is not implemented, `--gpu-layers 0` with paging errors,
   and `--device auto` errors instead of falling back to CPU when GPU init fails. Paged mode skips
@@ -1145,8 +1183,8 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
 - **Partial offload, Q8_0, INT8 KV, auto planning and prefill batching have caveats:** `--gpu-layers
   N` runs the last N layers + head on the GPU (f16/f32/q8_0 weights in VRAM, packed f16 or int8 KV
   per slot) and earlier layers on the CPU (mmap weights, KV in the same format; the hybrid CPU
-  runner allocates KV only for its prefix layers). Batched prefill (32-token chunks) covers full-GPU, full-CPU and
-  the CPU prefix of hybrid runners; the hybrid GPU suffix and MoE CPU prefill remain token-by-token.
+  runner allocates KV only for its prefix layers). Batched prefill (32-token chunks) covers full-GPU (dense and
+  MoE), full-CPU and the CPU prefix of hybrid runners; the hybrid GPU suffix and MoE CPU prefill remain token-by-token.
   CPU batching amortizes dequantization but uses scalar `dequantize_row` per weight row (a few MB
   extra scratch per dense slot, plus f32 attention KV gather buffers). CPU decode uses a dedicated
   low-latency pool defaulting to `min(logical CPUs, 12)` threads total (override with `LOKI_THREADS`;
@@ -1248,8 +1286,18 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (343 workspace tests — GGUF 70, CLI 10, tokenizer 7, engine 151, registry 4, server 52,
-loki-io 49, plus 2 loki-io doctests = 345 test cases), including 13 audit-fix regression tests:
+Unit tests (377 workspace tests — GGUF 70, CLI 11, tokenizer 7, engine 183, registry 4, server 53,
+loki-io 49, plus 2 loki-io doctests = 379 test cases), including **34 new MoE hybrid GPU Phase 1
+tests** (6 `moe` routing semantics/grouping tests; 13 `moe_cache` slot-layout/planning/LRU+
+pinning/randomized-oracle/q8-row-pack/pack_expert-from-F32-Q8_0-Q4_K tests; 3 MoE-aware planner +
+`plan_moe_cache_bytes` tests; 8 `gpu_moe` tests — 7 RTX 4080 GPU tests covering bit-exact cache
+invariance across formats/KV types/archs incl. Q4_K sources, 40-token chunked prefill + verify rows
+1..=8, hybrid suffix 1/2 and 2/3 + all-GPU token parity, forced multi-wave cap=2, CPU↔GPU greedy
+parity/tolerance, cache poison fail-stop, explicit errors, plus a pure wave-cap formula test — all
+7 GPU tests skip cleanly with messages under `LOKI_GPU_ADAPTER=__no_such_adapter__`; 2 engine GPU
+MoE integration tests for error paths and multi-slot/prompt-cache/snapshot restore; 1 CLI
+`--moe-expert-cache-mib` parse test; 1 serve `/props` `moe_cache` presence/absence test), including
+13 audit-fix regression tests:
 grammar oversized property/required names and enum/const limits with incremental key-trie masks;
 serve rejection of 100 KB property-name schemas, Unicode-scalar `text_offset` for non-ASCII and
 streaming (including split UTF-8), canonical/no-leading-zero `logit_bias` keys; engine duplicate

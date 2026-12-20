@@ -249,6 +249,7 @@ pub fn load_engine(
             kv_page_dir: None,
             kv_pool_mib: None,
             kv_page_kib: None,
+            moe_expert_cache_mib: None,
         },
     )
 }
@@ -283,6 +284,7 @@ mod tests {
             kv_page_dir: None,
             kv_pool_mib: None,
             kv_page_kib: None,
+            moe_expert_cache_mib: None,
         })
     }
 
@@ -574,6 +576,7 @@ mod tests {
             kv_page_dir: None,
             kv_pool_mib: None,
             kv_page_kib: None,
+            moe_expert_cache_mib: None,
         }
     }
 
@@ -609,6 +612,7 @@ mod tests {
             kv_page_dir: None,
             kv_pool_mib: None,
             kv_page_kib: None,
+            moe_expert_cache_mib: None,
         };
         let cpu_engine = Engine::load(&model, cpu_options).unwrap();
         let cpu_cfg = ServerConfig {
@@ -631,6 +635,10 @@ mod tests {
         assert!(
             v.get("kv_paging").is_none(),
             "/props must omit kv_paging when unpaged"
+        );
+        assert!(
+            v.get("moe_cache").is_none(),
+            "/props must omit moe_cache for a dense CPU engine"
         );
         assert!(v.get("default_generation_settings").is_some());
         assert_eq!(v["total_slots"], 1);
@@ -655,6 +663,7 @@ mod tests {
             kv_page_dir: Some(pages.clone()),
             kv_pool_mib: Some(1),
             kv_page_kib: Some(4),
+            moe_expert_cache_mib: None,
         };
         match Engine::load(&model, gpu_options) {
             Ok(gpu_engine) => {
@@ -693,6 +702,280 @@ mod tests {
                 eprintln!("skipping paged /props check (no usable GPU): {msg}");
             }
             Err(e) => panic!("unexpected paged engine load error: {e}"),
+        }
+        drop(app);
+        drop(cpu_state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn write_tiny_moe_serve_model(path: &std::path::Path) {
+        use loki_gguf::{GgmlType, GgufBuilder, Value};
+        const N_VOCAB: usize = 64;
+        const E: usize = 64;
+        const N_LAYER: usize = 2;
+        const N_HEAD: usize = 2;
+        const N_HEAD_KV: usize = 2;
+        const KEY_LEN: usize = 32;
+        const VALUE_LEN: usize = 32;
+        const N_EXPERT: usize = 8;
+        const N_EXPERT_USED: usize = 2;
+        const N_FF_EXPERT: usize = 128;
+        const ROPE_DIM: usize = 32;
+
+        let mut b = GgufBuilder::new();
+        b.add_metadata("general.architecture", Value::String("qwen3moe".into()));
+        b.add_metadata("general.name", Value::String("tiny-moe-serve".into()));
+        b.add_metadata("qwen3moe.embedding_length", Value::U32(E as u32));
+        b.add_metadata("qwen3moe.block_count", Value::U32(N_LAYER as u32));
+        b.add_metadata("qwen3moe.attention.head_count", Value::U32(N_HEAD as u32));
+        b.add_metadata(
+            "qwen3moe.attention.head_count_kv",
+            Value::U32(N_HEAD_KV as u32),
+        );
+        b.add_metadata("qwen3moe.attention.key_length", Value::U32(KEY_LEN as u32));
+        b.add_metadata(
+            "qwen3moe.attention.value_length",
+            Value::U32(VALUE_LEN as u32),
+        );
+        b.add_metadata(
+            "qwen3moe.feed_forward_length",
+            Value::U32(N_FF_EXPERT as u32),
+        );
+        b.add_metadata("qwen3moe.context_length", Value::U32(64));
+        b.add_metadata("qwen3moe.rope.dimension_count", Value::U32(ROPE_DIM as u32));
+        b.add_metadata("qwen3moe.expert_count", Value::U32(N_EXPERT as u32));
+        b.add_metadata(
+            "qwen3moe.expert_used_count",
+            Value::U32(N_EXPERT_USED as u32),
+        );
+        b.add_metadata(
+            "qwen3moe.expert_feed_forward_length",
+            Value::U32(N_FF_EXPERT as u32),
+        );
+        b.add_metadata(
+            "tokenizer.ggml.tokens",
+            Value::Array {
+                ty: 8,
+                values: (0..N_VOCAB)
+                    .map(|i| Value::String(format!("t{i}")))
+                    .collect(),
+            },
+        );
+        b.add_metadata(
+            "tokenizer.ggml.scores",
+            Value::Array {
+                ty: 6,
+                values: (0..N_VOCAB).map(|_| Value::F32(0.0)).collect(),
+            },
+        );
+        b.add_metadata(
+            "tokenizer.ggml.token_type",
+            Value::Array {
+                ty: 5,
+                values: (0..N_VOCAB).map(|_| Value::I32(1)).collect(),
+            },
+        );
+        let vals = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    let v = ((i * 17 + seed * 31 + 5) % 29) as f32 - 14.0;
+                    v * 0.06
+                })
+                .collect()
+        };
+        let add = |b: &mut GgufBuilder, name: &str, dims: &[u64], values: Vec<f32>| {
+            b.add_f32_tensor(name, dims, GgmlType::F32, &values)
+                .unwrap();
+        };
+        let q_dim = N_HEAD * KEY_LEN;
+        let kv_dim = N_HEAD_KV * KEY_LEN;
+        let v_dim = N_HEAD_KV * VALUE_LEN;
+        let o_dim = N_HEAD * VALUE_LEN;
+        add(
+            &mut b,
+            "token_embd.weight",
+            &[E as u64, N_VOCAB as u64],
+            vals(E * N_VOCAB, 1),
+        );
+        add(&mut b, "output_norm.weight", &[E as u64], vec![1.0; E]);
+        add(
+            &mut b,
+            "output.weight",
+            &[E as u64, N_VOCAB as u64],
+            vals(E * N_VOCAB, 2),
+        );
+        for l in 0..N_LAYER {
+            let p = |s: &str| format!("blk.{l}.{s}");
+            let lv = |n: usize, seed: usize| vals(n, seed + l * 37);
+            add(&mut b, &p("attn_norm.weight"), &[E as u64], vec![1.0; E]);
+            add(&mut b, &p("ffn_norm.weight"), &[E as u64], vec![1.0; E]);
+            add(
+                &mut b,
+                &p("attn_q.weight"),
+                &[E as u64, q_dim as u64],
+                lv(E * q_dim, 3),
+            );
+            add(
+                &mut b,
+                &p("attn_k.weight"),
+                &[E as u64, kv_dim as u64],
+                lv(E * kv_dim, 4),
+            );
+            add(
+                &mut b,
+                &p("attn_v.weight"),
+                &[E as u64, v_dim as u64],
+                lv(E * v_dim, 5),
+            );
+            add(
+                &mut b,
+                &p("attn_output.weight"),
+                &[o_dim as u64, E as u64],
+                lv(o_dim * E, 6),
+            );
+            add(
+                &mut b,
+                &p("ffn_gate_inp.weight"),
+                &[E as u64, N_EXPERT as u64],
+                lv(E * N_EXPERT, 10),
+            );
+            let experts = E * N_FF_EXPERT * N_EXPERT;
+            add(
+                &mut b,
+                &p("ffn_gate_exps.weight"),
+                &[E as u64, N_FF_EXPERT as u64, N_EXPERT as u64],
+                lv(experts, 7),
+            );
+            add(
+                &mut b,
+                &p("ffn_up_exps.weight"),
+                &[E as u64, N_FF_EXPERT as u64, N_EXPERT as u64],
+                lv(experts, 8),
+            );
+            add(
+                &mut b,
+                &p("ffn_down_exps.weight"),
+                &[N_FF_EXPERT as u64, E as u64, N_EXPERT as u64],
+                lv(experts, 9),
+            );
+        }
+        std::fs::write(path, b.build().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn props_reports_moe_cache_only_for_gpu_moe_engine() {
+        use loki_engine::{
+            Device, Engine, EngineOptions, GpuLayers, GpuWeightFormat, KvCacheType, SpeculativeMode,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("loki-serve-moe-props-{}-{}", std::process::id(), n));
+        std::fs::create_dir_all(&root).unwrap();
+        let model = root.join("tiny-moe.gguf");
+        write_tiny_moe_serve_model(&model);
+
+        let base_options = |device: Device| EngineOptions {
+            context_size: Some(64),
+            device,
+            max_slots: 1,
+            prompt_cache: false,
+            gpu_weights: GpuWeightFormat::F16,
+            gpu_layers: GpuLayers::All,
+            kv_type: KvCacheType::F16,
+            vram_budget_mib: None,
+            speculative: SpeculativeMode::Off,
+            draft_model: None,
+            draft_max: loki_engine::DEFAULT_DRAFT_MAX,
+            prompt_cache_dir: None,
+            kv_page_dir: None,
+            kv_pool_mib: None,
+            kv_page_kib: None,
+            moe_expert_cache_mib: Some(1),
+        };
+
+        // CPU MoE engine: /props has no moe_cache (and no kv_paging).
+        let mut cpu_options = base_options(Device::Cpu);
+        cpu_options.gpu_layers = GpuLayers::Fixed(0);
+        cpu_options.moe_expert_cache_mib = None;
+        let cpu_engine = Engine::load(&model, cpu_options).unwrap();
+        let cpu_cfg = ServerConfig {
+            context_size: Some(64),
+            gpu_layers: GpuLayers::Fixed(0),
+            moe_expert_cache_mib: None,
+            ..config_for_test(&model, Device::Cpu)
+        };
+        let cpu_state = AppState::new(cpu_cfg);
+        cpu_state.set_engine(cpu_engine);
+        let app = router(cpu_state.clone());
+        let (status, _, body) = call(
+            &app,
+            Request::builder()
+                .uri("/props")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            v.get("moe_cache").is_none(),
+            "CPU MoE /props must omit moe_cache: {v}"
+        );
+        assert!(v.get("kv_paging").is_none());
+
+        // GPU MoE engine: /props includes moe_cache stats. Skip cleanly when
+        // no usable GPU adapter is available.
+        if loki_engine::gpu_headless::open().is_none() {
+            eprintln!("skipping GPU MoE /props check: no usable wgpu adapter");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let gpu_options = base_options(Device::Gpu);
+        match Engine::load(&model, gpu_options) {
+            Ok(gpu_engine) => {
+                let stats = gpu_engine
+                    .moe_cache_stats()
+                    .expect("GPU MoE engine must expose moe_cache_stats");
+                assert_eq!(stats.slots, 16);
+                assert_eq!(stats.keys, 16);
+                assert_eq!(stats.shards, 1);
+                assert!(stats.poisoned.is_none());
+                let gpu_cfg = ServerConfig {
+                    context_size: Some(64),
+                    moe_expert_cache_mib: Some(1),
+                    ..config_for_test(&model, Device::Gpu)
+                };
+                let gpu_state = AppState::new(gpu_cfg);
+                gpu_state.set_engine(gpu_engine);
+                let app = router(gpu_state.clone());
+                let (status, _, body) = call(
+                    &app,
+                    Request::builder()
+                        .uri("/props")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                let v: Value = serde_json::from_slice(&body).unwrap();
+                let mc = v
+                    .get("moe_cache")
+                    .expect("/props must include moe_cache for GPU MoE");
+                assert_eq!(mc["slots"], 16);
+                assert_eq!(mc["shards"], 1);
+                assert_eq!(mc["keys"], 16);
+                assert_eq!(mc["uploads"], 0);
+                assert!(mc["poisoned"].is_null());
+                assert!(v.get("kv_paging").is_none());
+                assert_eq!(v["total_slots"], 1);
+                drop(app);
+                drop(gpu_state);
+            }
+            Err(e) => {
+                panic!("GPU MoE engine load failed despite usable adapter: {e}");
+            }
         }
         drop(app);
         drop(cpu_state);

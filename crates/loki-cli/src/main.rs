@@ -92,6 +92,15 @@ struct Cli {
         value_name = "KIB"
     )]
     kv_page_kib: Option<u32>,
+    /// GPU MoE expert-cache budget in MiB (0 disables GPU MoE; default uses remaining VRAM budget after weights/KV/scratch).
+    #[arg(
+        long = "moe-expert-cache-mib",
+        global = true,
+        env = "LOKI_MOE_EXPERT_CACHE_MIB",
+        value_parser = parse_moe_expert_cache_mib,
+        value_name = "MIB"
+    )]
+    moe_expert_cache_mib: Option<u64>,
     /// Speculative decoding for greedy requests: auto (prompt-lookup, or the draft model when --draft-model is set), off, prompt (prompt-lookup n-gram drafter), or draft (draft GGUF model, requires --draft-model).
     #[arg(
         long,
@@ -146,6 +155,15 @@ fn parse_kv_page_kib(s: &str) -> Result<u32, String> {
     Ok(v)
 }
 
+fn parse_moe_expert_cache_mib(s: &str) -> Result<u64, String> {
+    let v: u64 = s.trim().parse().map_err(|_| {
+        format!("invalid MoE expert cache size '{s}' (expected a non-negative integer in MiB)")
+    })?;
+    v.checked_mul(1024 * 1024)
+        .ok_or_else(|| format!("MoE expert cache size {v} MiB is too large"))?;
+    Ok(v)
+}
+
 fn parse_vram_budget_mib(s: &str) -> Result<u64, String> {
     let v: u64 = s
         .trim()
@@ -187,6 +205,7 @@ struct RuntimeFlags {
     kv_page_dir: Option<PathBuf>,
     kv_pool_mib: Option<u64>,
     kv_page_kib: Option<u32>,
+    moe_expert_cache_mib: Option<u64>,
     spec: SpecArgs,
 }
 
@@ -721,6 +740,7 @@ fn load_model(path: &Path, ctx: Option<usize>, rt: RuntimeFlags, announce: bool)
             kv_page_dir: rt.kv_page_dir.clone(),
             kv_pool_mib: rt.kv_pool_mib,
             kv_page_kib: rt.kv_page_kib,
+            moe_expert_cache_mib: rt.moe_expert_cache_mib,
         },
     )
     .with_context(|| format!("failed to load {}", path.display()))?;
@@ -907,6 +927,7 @@ async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Resu
         kv_page_dir: rt.kv_page_dir,
         kv_pool_mib: rt.kv_pool_mib,
         kv_page_kib: rt.kv_page_kib,
+        moe_expert_cache_mib: rt.moe_expert_cache_mib,
     };
     serve::serve(config).await
 }
@@ -1415,6 +1436,7 @@ async fn main() -> Result<()> {
         kv_page_dir: cli.kv_page_dir,
         kv_pool_mib: cli.kv_pool_mib,
         kv_page_kib: cli.kv_page_kib,
+        moe_expert_cache_mib: cli.moe_expert_cache_mib,
         spec: SpecArgs::off(),
     };
     // Speculative flags are only validated/resolved for commands that load a
@@ -1730,6 +1752,30 @@ mod tests {
         assert!(Cli::try_parse_from(["loki", "--vram-budget-mib", "lots", "run", "m"]).is_err());
         assert!(Cli::try_parse_from(["loki", "--gpu-layers", "bogus", "run", "m"]).is_err());
         assert!(Cli::try_parse_from(["loki", "--kv-type", "int4", "run", "m"]).is_err());
+    }
+
+    #[test]
+    fn moe_expert_cache_flag_parses_and_rejects_invalid() {
+        let cli =
+            Cli::try_parse_from(["loki", "--moe-expert-cache-mib", "512", "run", "m"]).unwrap();
+        assert_eq!(cli.moe_expert_cache_mib, Some(512));
+        assert!(matches!(cli.command, Commands::Run(_)));
+
+        // Global flag also works after the serve subcommand; 0 = disable GPU MoE.
+        let cli =
+            Cli::try_parse_from(["loki", "serve", "m", "--moe-expert-cache-mib", "0"]).unwrap();
+        assert_eq!(cli.moe_expert_cache_mib, Some(0));
+        assert!(matches!(cli.command, Commands::Serve(_)));
+
+        let cli = Cli::try_parse_from(["loki", "run", "m"]).unwrap();
+        assert_eq!(cli.moe_expert_cache_mib, None);
+
+        for bad in ["lots", "1.5", "18446744073709551615"] {
+            assert!(
+                Cli::try_parse_from(["loki", "--moe-expert-cache-mib", bad, "run", "m"]).is_err(),
+                "value '{bad}' should be rejected"
+            );
+        }
     }
 
     #[test]

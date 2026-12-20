@@ -8,7 +8,8 @@
 //! the final logits are copied back to the CPU for sampling.
 //!
 //! The backend supports dense architectures (`llama`, `mistral`, `qwen2`,
-//! `qwen3`); MoE models currently stay on the CPU backend.
+//! `qwen3`) and top-k MoE architectures (`qwen3moe`, `mixtral`) with
+//! host-orchestrated routing and a shared GPU expert cache (`gpu_moe.rs`).
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -26,8 +27,34 @@ use crate::kv_page::{KvPagingRequest, KvPagingStats, RestoreKvFailure};
 use crate::weights::{layer_flags, load_optional_vector, load_vector, validate_model};
 use crate::EngineError;
 
+#[path = "gpu_moe.rs"]
+mod moe_gpu;
 #[path = "gpu_paged.rs"]
 mod paged;
+
+#[cfg(test)]
+pub(crate) use moe_gpu::GPU_MOE_TEST_LOCK;
+use moe_gpu::{GpuMoe, MoeRunnerState};
+
+/// Dense per-layer GPU-resident weight suffixes.
+const DENSE_GPU_WEIGHT_SUFFIXES: [&str; 7] = [
+    "attn_q.weight",
+    "attn_k.weight",
+    "attn_v.weight",
+    "attn_output.weight",
+    "ffn_gate.weight",
+    "ffn_up.weight",
+    "ffn_down.weight",
+];
+/// MoE per-layer GPU-resident suffixes; expert tensors live in the shared
+/// expert-cache pool instead.
+const MOE_GPU_WEIGHT_SUFFIXES: [&str; 5] = [
+    "attn_q.weight",
+    "attn_k.weight",
+    "attn_v.weight",
+    "attn_output.weight",
+    "ffn_gate_inp.weight",
+];
 
 /// RAII unmap guard for GPU readback buffers. A panic while mapped data is
 /// read or copied must still unmap the buffer, otherwise later `map_async`
@@ -44,6 +71,45 @@ impl Drop for ReadbackUnmap<'_> {
 
 const WG: usize = 256;
 const NO_BIAS: u32 = u32::MAX;
+/// Serializes `request_device` calls within one process (see `GpuShared::new`).
+pub(crate) static GPU_DEVICE_INIT_LOCK: Mutex<()> = Mutex::new(());
+
+/// Test-only process-wide shared wgpu device/queue. Creating one device per
+/// test context leaks driver device slots on Windows/Vulkan when the suite
+/// creates many contexts; tests share one device (each context still owns all
+/// of its buffers, pipelines and bind groups independently).
+#[cfg(test)]
+fn test_shared_device() -> Result<(GpuAdapterInfo, Arc<wgpu::Device>, Arc<wgpu::Queue>), String> {
+    use std::sync::OnceLock;
+    static SHARED: OnceLock<Result<(GpuAdapterInfo, Arc<wgpu::Device>, Arc<wgpu::Queue>), String>> =
+        OnceLock::new();
+    let entry = SHARED.get_or_init(|| {
+        let _init_guard = GPU_DEVICE_INIT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (adapter, adapter_info) = pick_adapter()?;
+        let limits = adapter.limits();
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("loki-gpu-test-shared"),
+                required_features: wgpu::Features::empty(),
+                required_limits: limits.clone(),
+            },
+            None,
+        ))
+        .map_err(|e| format!("request_device failed on {}: {e}", adapter_info.name))?;
+        Ok((adapter_info, Arc::new(device), Arc::new(queue)))
+    });
+    entry
+        .clone()
+        .map(|(info, device, queue)| (info, device, queue))
+}
+
+/// Test-only adapter availability probe using the shared test device.
+#[cfg(test)]
+pub(crate) fn gpu_test_available() -> bool {
+    test_shared_device().is_ok()
+}
 /// Maximum tokens processed in one batched GPU prefill chunk.
 const BATCH_MAX: usize = crate::planner::GPU_BATCH_TOKENS;
 /// Tokens processed per workgroup tile in batched matvec/gate-up kernels.
@@ -525,6 +591,11 @@ struct BatchRunner {
     ops_copy: Vec<BatchOp>,
     ops_head: Vec<BatchOp>,
     logits_off: u32,
+    /// MoE-only: per-layer router matvec op and post-FFN residual + RMSNorm op.
+    router_ops: Vec<BatchOp>,
+    post_ops: Vec<Vec<BatchOp>>,
+    is_moe: bool,
+    layout: BatchLayout,
     bind_groups: Vec<wgpu::BindGroup>,
     _params: wgpu::Buffer,
 }
@@ -540,6 +611,7 @@ struct BatchLayout {
     attn_out: u32,
     ffn_act: u32,
     ffn_out: u32,
+    router: u32,
     scores: u32,
     logits: u32,
 }
@@ -571,6 +643,7 @@ struct ActLayout {
     attn_out: u32,
     ffn_act: u32,
     ffn_out: u32,
+    router: u32,
     logits: u32,
     scores: u32,
 }
@@ -1089,8 +1162,8 @@ impl<T: Send> Drop for SoloGuard<'_, T> {
 
 /// Shared immutable GPU resources for one loaded model (weights, pipelines, 1-D vectors).
 pub(crate) struct GpuShared {
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
     cfg: ModelConfig,
     capacity: usize,
     adapter_label: String,
@@ -1134,6 +1207,8 @@ pub(crate) struct GpuShared {
     coord: Option<CoordCore<Vec<f32>>>,
     /// Paged / streamed KV state (present iff KV paging is enabled).
     paged: Option<paged::PagedKv>,
+    /// Shared MoE expert cache and routing state (present iff `cfg.is_moe()`).
+    moe: Option<GpuMoe>,
 }
 
 /// Per-sequence GPU state: KV cache, activation scratch, uniform state and bind groups.
@@ -1154,8 +1229,11 @@ pub struct GpuRunner {
     embed_step: Option<Step>,
     pre_steps: Vec<Step>,
     layer_steps: Vec<Vec<Step>>,
+    /// MoE-only post-FFN residual + RMSNorm step per GPU layer.
+    post_steps: Vec<Step>,
     out_steps: Vec<Step>,
     batch: Option<BatchRunner>,
+    moe: Option<MoeRunnerState>,
     logits_cpu: Vec<f32>,
 }
 
@@ -1463,36 +1541,13 @@ fn quantize_q8_0(name: &str, values: &[f32], cols: usize) -> Result<Vec<u32>, St
     let rows = values.len() / cols;
     let mut words: Vec<u32> = vec![0u32; rows * blocks_per_row * 9];
     // Rows are independent; quantize them in parallel while preserving exact
-    // per-block arithmetic and output layout.
+    // per-block arithmetic and output layout. Row packing is the single shared
+    // implementation also used by the MoE expert cache (`moe_cache::pack_q8_0_row`).
     words
         .par_chunks_mut(blocks_per_row * 9)
         .zip(values.par_chunks(cols))
         .for_each(|(out_row, row)| {
-            for (out_block, block) in out_row.chunks_exact_mut(9).zip(row.chunks_exact(32)) {
-                let mut amax = 0f32;
-                for &v in block {
-                    let a = v.abs();
-                    if a > amax {
-                        amax = a;
-                    }
-                }
-                if amax == 0.0 || !amax.is_finite() {
-                    out_block.fill(0);
-                    continue;
-                }
-                let scale = amax / 127.0;
-                let inv_scale = 1.0 / scale;
-                let stored_scale = scale * 127.0;
-                for w in 0..8 {
-                    let mut word = 0u32;
-                    for j in 0..4 {
-                        let q = (block[w * 4 + j] * inv_scale).round().clamp(-127.0, 127.0) as i8;
-                        word |= (q as u8 as u32) << (j * 8);
-                    }
-                    out_block[w] = word;
-                }
-                out_block[8] = stored_scale.to_bits();
-            }
+            let _ = crate::moe_cache::pack_q8_0_row(row, out_row);
         });
     Ok(words)
 }
@@ -1587,7 +1642,7 @@ impl GpuShared {
         let kv_dim = cfg.kv_dim();
         let v_dim = cfg.n_head_kv * cfg.value_len;
         let o_dim = cfg.o_dim();
-        let ff = cfg.n_ff;
+        let ff = cfg.n_ff.max(cfg.n_ff_expert);
         let n_head = cfg.n_head;
         let n_head_kv = cfg.n_head_kv;
         let num_layers = self.num_layers;
@@ -1622,6 +1677,11 @@ impl GpuShared {
             attn_out: alloc(mul(BATCH_MAX, e, "attn_out")?)?,
             ffn_act: alloc(mul(BATCH_MAX, ff, "ffn_act")?)?,
             ffn_out: alloc(mul(BATCH_MAX, e, "ffn_out")?)?,
+            router: if cfg.is_moe() {
+                alloc(mul(BATCH_MAX, cfg.n_expert, "router")?)?
+            } else {
+                0
+            },
             scores: alloc(scores_len)?,
             logits: alloc(mul(VERIFY_MAX, cfg.n_vocab, "logits")?)?,
         };
@@ -1703,6 +1763,12 @@ impl GpuShared {
         );
 
         let mut layer_items: Vec<Vec<BatchPlanItem>> = Vec::with_capacity(num_layers);
+        let mut router_items: Vec<Vec<BatchPlanItem>> = Vec::new();
+        let mut post_items: Vec<Vec<BatchPlanItem>> = Vec::new();
+        if cfg.is_moe() {
+            router_items.reserve(num_layers);
+            post_items.reserve(num_layers);
+        }
         for idx in 0..num_layers {
             let l = idx; // first_layer == 0
             let lp = |s: &str| format!("blk.{l}.{s}.weight");
@@ -2027,49 +2093,97 @@ impl GpuShared {
                     _p1: 0,
                 },
             ));
-            let gate_i = self.weight_index[&lp("ffn_gate")];
-            let up_i = self.weight_index[&lp("ffn_up")];
-            items.push(push_batch_item(
-                &mut arena,
-                stride,
-                BatchBgKey::GateUp(gate_i, up_i),
-                BatchStepKind::GateUp {
-                    gx: (ff as u32).min(65535),
-                    gy: div_ceil(ff, 65535),
-                },
-                GateUpParams {
-                    rows: ff as u32,
-                    cols: e as u32,
-                    in_off: layout.norm,
-                    out_off: layout.ffn_act,
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                    _p3: 0,
-                },
-            ));
-            batch_matvec!("ffn_down", e, ff, layout.ffn_act, layout.ffn_out, NO_BIAS);
-            let next_norm = if idx + 1 < num_layers {
-                self.layer_aux[idx + 1].attn_norm
+            if cfg.is_moe() {
+                // MoE: batch attention + ffn_norm ResNorm stay in `items`; the
+                // router matvec and post-FFN residual+norm are separate ops so
+                // the host can route and run the expert cache between them.
+                let ne = cfg.n_expert;
+                let router_i = self.weight_index[&lp("ffn_gate_inp")];
+                router_items.push(vec![push_batch_item(
+                    &mut arena,
+                    stride,
+                    BatchBgKey::Weight(router_i),
+                    BatchStepKind::Matvec {
+                        gx: (ne as u32).min(65535),
+                        gy: div_ceil(ne, 65535),
+                    },
+                    MatvecParams {
+                        rows: ne as u32,
+                        cols: e as u32,
+                        in_off: layout.norm,
+                        out_off: layout.router,
+                        bias_off: NO_BIAS,
+                        _p0: 0,
+                        _p1: 0,
+                        _p2: 0,
+                    },
+                )]);
+                let next_norm = if idx + 1 < num_layers {
+                    self.layer_aux[idx + 1].attn_norm
+                } else {
+                    self.output_norm
+                };
+                post_items.push(vec![push_batch_item(
+                    &mut arena,
+                    stride,
+                    BatchBgKey::Dummy,
+                    BatchStepKind::ResNorm,
+                    ResNormParams {
+                        n: e as u32,
+                        x_off: layout.x,
+                        delta_off: layout.ffn_out,
+                        norm_off: layout.norm,
+                        weight_off: next_norm,
+                        eps: cfg.rms_eps,
+                        _p0: 0,
+                        _p1: 0,
+                    },
+                )]);
             } else {
-                self.output_norm
-            };
-            items.push(push_batch_item(
-                &mut arena,
-                stride,
-                BatchBgKey::Dummy,
-                BatchStepKind::ResNorm,
-                ResNormParams {
-                    n: e as u32,
-                    x_off: layout.x,
-                    delta_off: layout.ffn_out,
-                    norm_off: layout.norm,
-                    weight_off: next_norm,
-                    eps: cfg.rms_eps,
-                    _p0: 0,
-                    _p1: 0,
-                },
-            ));
+                let gate_i = self.weight_index[&lp("ffn_gate")];
+                let up_i = self.weight_index[&lp("ffn_up")];
+                items.push(push_batch_item(
+                    &mut arena,
+                    stride,
+                    BatchBgKey::GateUp(gate_i, up_i),
+                    BatchStepKind::GateUp {
+                        gx: (ff as u32).min(65535),
+                        gy: div_ceil(ff, 65535),
+                    },
+                    GateUpParams {
+                        rows: ff as u32,
+                        cols: e as u32,
+                        in_off: layout.norm,
+                        out_off: layout.ffn_act,
+                        _p0: 0,
+                        _p1: 0,
+                        _p2: 0,
+                        _p3: 0,
+                    },
+                ));
+                batch_matvec!("ffn_down", e, ff, layout.ffn_act, layout.ffn_out, NO_BIAS);
+                let next_norm = if idx + 1 < num_layers {
+                    self.layer_aux[idx + 1].attn_norm
+                } else {
+                    self.output_norm
+                };
+                items.push(push_batch_item(
+                    &mut arena,
+                    stride,
+                    BatchBgKey::Dummy,
+                    BatchStepKind::ResNorm,
+                    ResNormParams {
+                        n: e as u32,
+                        x_off: layout.x,
+                        delta_off: layout.ffn_out,
+                        norm_off: layout.norm,
+                        weight_off: next_norm,
+                        eps: cfg.rms_eps,
+                        _p0: 0,
+                        _p1: 0,
+                    },
+                ));
+            }
             layer_items.push(items);
         }
         let copy_item = push_batch_item(
@@ -2119,7 +2233,7 @@ impl GpuShared {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
-        let (ops_embed, ops_pre, layer_ops, ops_copy, ops_head, bind_groups) = {
+        let (ops_embed, ops_pre, layer_ops, router_ops, post_ops, ops_copy, ops_head, bind_groups) = {
             let make_bg = |key: BatchBgKey| -> wgpu::BindGroup {
                 let (act_buf, w1, w2): (&wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer) = match key {
                     BatchBgKey::Dummy => (&batch_act, &self.dummy_weight, &self.dummy_weight),
@@ -2215,12 +2329,22 @@ impl GpuShared {
             for items in layer_items {
                 layer_ops.push(to_ops(items));
             }
+            let mut router_ops = Vec::with_capacity(router_items.len());
+            for items in router_items {
+                router_ops.extend(to_ops(items));
+            }
+            let mut post_ops = Vec::with_capacity(post_items.len());
+            for items in post_items {
+                post_ops.push(to_ops(items));
+            }
             let ops_copy = to_ops(vec![copy_item]);
             let ops_head = to_ops(vec![head_item]);
             (
                 ops_embed,
                 ops_pre,
                 layer_ops,
+                router_ops,
+                post_ops,
                 ops_copy,
                 ops_head,
                 bind_groups,
@@ -2237,6 +2361,10 @@ impl GpuShared {
             ops_copy,
             ops_head,
             logits_off: layout.logits,
+            router_ops,
+            post_ops,
+            is_moe: cfg.is_moe(),
+            layout,
             bind_groups,
             _params: params_buf,
         })
@@ -2247,7 +2375,7 @@ impl GpuShared {
     /// Create the shared GPU context, upload all weights once, and compile pipelines.
     #[allow(clippy::too_many_arguments)]
     fn new(
-        gguf: &GgufFile,
+        gguf: &Arc<GgufFile>,
         cfg: ModelConfig,
         capacity: usize,
         weight_format: GpuWeightFormat,
@@ -2256,32 +2384,48 @@ impl GpuShared {
         slots: usize,
         paging: Option<&KvPagingRequest>,
         fingerprint: u64,
+        moe_cache_bytes: u64,
     ) -> Result<Self, String> {
         let weight_f16 = weight_format == GpuWeightFormat::F16;
         let weight_q8 = weight_format == GpuWeightFormat::Q8_0;
         let total_layers = cfg.n_layer;
         let num_layers = gpu_layers.max(1).min(total_layers);
         let first_layer = total_layers - num_layers;
-        if cfg.is_moe() {
-            return Err("MoE architectures are not supported by the GPU backend yet".to_string());
+        if cfg.is_moe() && paging.is_some() {
+            return Err(
+                "MoE models are not supported with paged KV in Phase 1 (--kv-page-dir); omit --kv-page-dir or use --gpu-layers 0 on CPU"
+                    .to_string(),
+            );
         }
         if capacity == 0 {
             return Err("KV cache capacity must be positive".to_string());
         }
-        validate_model(gguf, &cfg).map_err(|e| e.to_string())?;
+        validate_model(gguf.as_ref(), &cfg).map_err(|e| e.to_string())?;
         cfg.validate_gpu_kv_dims(kv_type)?;
 
-        let (adapter, adapter_info) = pick_adapter()?;
-        let limits = adapter.limits();
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("loki-gpu"),
-                required_features: wgpu::Features::empty(),
-                required_limits: limits.clone(),
-            },
-            None,
-        ))
-        .map_err(|e| format!("request_device failed on {}: {e}", adapter_info.name))?;
+        #[cfg(not(test))]
+        let (adapter_info, device, queue) = {
+            // Serialize wgpu device creation across concurrent engine
+            // initializations in this process; some drivers transiently fail
+            // request_device when many devices initialize simultaneously.
+            let _init_guard = GPU_DEVICE_INIT_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let (adapter, adapter_info) = pick_adapter()?;
+            let limits = adapter.limits();
+            let (device, queue) = pollster::block_on(adapter.request_device(
+                &wgpu::DeviceDescriptor {
+                    label: Some("loki-gpu"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: limits.clone(),
+                },
+                None,
+            ))
+            .map_err(|e| format!("request_device failed on {}: {e}", adapter_info.name))?;
+            (adapter_info, Arc::new(device), Arc::new(queue))
+        };
+        #[cfg(test)]
+        let (adapter_info, device, queue) = test_shared_device()?;
         let max_buffer = device.limits().max_buffer_size;
         let max_binding = device.limits().max_storage_buffer_binding_size as u64;
         let adapter_label = format!(
@@ -2627,7 +2771,7 @@ impl GpuShared {
         let kv_dim = cfg.kv_dim();
         let v_dim = cfg.n_head_kv * cfg.value_len;
         let o_dim = cfg.o_dim();
-        let ff = cfg.n_ff;
+        let ff = cfg.n_ff.max(cfg.n_ff_expert);
         let n_layer = cfg.n_layer;
         let vocab = cfg.n_vocab;
         let n_head = cfg.n_head;
@@ -2694,15 +2838,12 @@ impl GpuShared {
             weight_names.push("output.weight".to_string());
         }
         for l in first_layer..n_layer {
-            for suffix in [
-                "attn_q.weight",
-                "attn_k.weight",
-                "attn_v.weight",
-                "attn_output.weight",
-                "ffn_gate.weight",
-                "ffn_up.weight",
-                "ffn_down.weight",
-            ] {
+            let suffixes: &[&str] = if cfg.is_moe() {
+                &MOE_GPU_WEIGHT_SUFFIXES
+            } else {
+                &DENSE_GPU_WEIGHT_SUFFIXES
+            };
+            for suffix in suffixes {
                 weight_names.push(format!("blk.{l}.{suffix}"));
             }
         }
@@ -2821,6 +2962,11 @@ impl GpuShared {
             attn_out: alloc(e)?,
             ffn_act: alloc(ff)?,
             ffn_out: alloc(e)?,
+            router: if cfg.is_moe() {
+                alloc(cfg.n_expert)?
+            } else {
+                0
+            },
             logits: alloc(vocab)?,
             scores: alloc(scores_len)?,
         };
@@ -2938,7 +3084,19 @@ impl GpuShared {
             md: None,
             coord: None,
             paged,
+            moe: None,
         };
+        if shared.cfg.is_moe() {
+            let moe = GpuMoe::new(
+                &shared.device,
+                &shared.cfg,
+                shared.weight_format,
+                num_layers,
+                moe_cache_bytes,
+                Arc::clone(gguf),
+            )?;
+            shared.moe = Some(moe);
+        }
         shared.try_enable_md();
         Ok(shared)
     }
@@ -2965,6 +3123,7 @@ impl GpuShared {
     /// per-runner KV path.
     fn try_enable_md(&mut self) {
         if self.paged.is_some()
+            || self.cfg.is_moe()
             || self.first_layer != 0
             || self.slot_count <= 1
             || self.md.is_some()
@@ -4133,10 +4292,11 @@ impl GpuShared {
         let kv_dim = cfg.kv_dim();
         let v_dim = cfg.n_head_kv * cfg.value_len;
         let o_dim = cfg.o_dim();
-        let ff = cfg.n_ff;
+        let ff = cfg.n_ff.max(cfg.n_ff_expert);
         let vocab = cfg.n_vocab;
         let n_head = cfg.n_head;
         let n_head_kv = cfg.n_head_kv;
+        let is_moe = cfg.is_moe();
         let int8_kv = self.kv_type == KvCacheType::Int8;
         let bgl = &self._bgl;
         let aux = &self.aux;
@@ -4261,6 +4421,10 @@ impl GpuShared {
         ));
 
         let mut layer_steps: Vec<Vec<Step>> = Vec::with_capacity(num_layers);
+        let mut post_steps: Vec<Step> = Vec::new();
+        if is_moe {
+            post_steps.reserve(num_layers);
+        }
         for idx in 0..num_layers {
             let l = first_layer + idx;
             let lp = |s: &str| format!("blk.{l}.{s}.weight");
@@ -4550,53 +4714,95 @@ impl GpuShared {
                 },
                 dummy_weight,
             ));
-            // Fused gate + up projections and SwiGLU activation.
-            steps.push(builder.push2(
-                StepKind::GateUp {
-                    gx: (ff as u32).min(65535),
-                    gy: div_ceil(ff, 65535),
-                },
-                GateUpParams {
-                    rows: ff as u32,
-                    cols: e as u32,
-                    in_off: act_layout.norm,
-                    out_off: act_layout.ffn_act,
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                    _p3: 0,
-                },
-                &weight_buffers[weight_index[&lp("ffn_gate")]],
-                &weight_buffers[weight_index[&lp("ffn_up")]],
-            ));
-            steps.push(matvec!(
-                e,
-                ff,
-                act_layout.ffn_act,
-                act_layout.ffn_out,
-                NO_BIAS,
-                "ffn_down"
-            ));
-            let next_norm = if idx + 1 < num_layers {
-                layer_aux[idx + 1].attn_norm
+            if is_moe {
+                // Router matvec writes `n_expert` logits into `act.router`;
+                // the host reads them back, routes, then runs the expert FFN.
+                let ne = cfg.n_expert;
+                let (r_gx, r_gy) = row_grid(ne);
+                steps.push(builder.push(
+                    StepKind::Matvec { gx: r_gx, gy: r_gy },
+                    MatvecParams {
+                        rows: ne as u32,
+                        cols: e as u32,
+                        in_off: act_layout.norm,
+                        out_off: act_layout.router,
+                        bias_off: NO_BIAS,
+                        _p0: 0,
+                        _p1: 0,
+                        _p2: 0,
+                    },
+                    &weight_buffers[weight_index[&lp("ffn_gate_inp")]],
+                ));
+                let next_norm = if idx + 1 < num_layers {
+                    layer_aux[idx + 1].attn_norm
+                } else {
+                    output_norm
+                };
+                // Post-FFN residual add + next layer/attention or output norm,
+                // encoded separately after the host-orchestrated expert FFN.
+                post_steps.push(builder.push(
+                    StepKind::ResNorm { gx: 1 },
+                    ResNormParams {
+                        n: e as u32,
+                        x_off: act_layout.x,
+                        delta_off: act_layout.ffn_out,
+                        norm_off: act_layout.norm,
+                        weight_off: next_norm,
+                        eps: cfg.rms_eps,
+                        _p0: 0,
+                        _p1: 0,
+                    },
+                    dummy_weight,
+                ));
             } else {
-                output_norm
-            };
-            // Residual add + next layer attention norm (or final output norm).
-            steps.push(builder.push(
-                StepKind::ResNorm { gx: 1 },
-                ResNormParams {
-                    n: e as u32,
-                    x_off: act_layout.x,
-                    delta_off: act_layout.ffn_out,
-                    norm_off: act_layout.norm,
-                    weight_off: next_norm,
-                    eps: cfg.rms_eps,
-                    _p0: 0,
-                    _p1: 0,
-                },
-                dummy_weight,
-            ));
+                // Fused gate + up projections and SwiGLU activation.
+                steps.push(builder.push2(
+                    StepKind::GateUp {
+                        gx: (ff as u32).min(65535),
+                        gy: div_ceil(ff, 65535),
+                    },
+                    GateUpParams {
+                        rows: ff as u32,
+                        cols: e as u32,
+                        in_off: act_layout.norm,
+                        out_off: act_layout.ffn_act,
+                        _p0: 0,
+                        _p1: 0,
+                        _p2: 0,
+                        _p3: 0,
+                    },
+                    &weight_buffers[weight_index[&lp("ffn_gate")]],
+                    &weight_buffers[weight_index[&lp("ffn_up")]],
+                ));
+                steps.push(matvec!(
+                    e,
+                    ff,
+                    act_layout.ffn_act,
+                    act_layout.ffn_out,
+                    NO_BIAS,
+                    "ffn_down"
+                ));
+                let next_norm = if idx + 1 < num_layers {
+                    layer_aux[idx + 1].attn_norm
+                } else {
+                    output_norm
+                };
+                // Residual add + next layer attention norm (or final output norm).
+                steps.push(builder.push(
+                    StepKind::ResNorm { gx: 1 },
+                    ResNormParams {
+                        n: e as u32,
+                        x_off: act_layout.x,
+                        delta_off: act_layout.ffn_out,
+                        norm_off: act_layout.norm,
+                        weight_off: next_norm,
+                        eps: cfg.rms_eps,
+                        _p0: 0,
+                        _p1: 0,
+                    },
+                    dummy_weight,
+                ));
+            }
             layer_steps.push(steps);
         }
 
@@ -4626,6 +4832,21 @@ impl GpuShared {
         } else {
             None
         };
+        let moe = if is_moe {
+            let moe_shared = self
+                .moe
+                .as_ref()
+                .ok_or_else(|| "MoE GPU shared state missing".to_string())?;
+            Some(MoeRunnerState::new(
+                device,
+                cfg,
+                moe_shared,
+                &act,
+                batch.as_ref().map(|b| &b.act),
+            )?)
+        } else {
+            None
+        };
 
         Ok(GpuRunner {
             shared: Arc::clone(self),
@@ -4640,8 +4861,10 @@ impl GpuShared {
             embed_step,
             pre_steps,
             layer_steps,
+            post_steps,
             out_steps,
             batch,
+            moe,
             logits_cpu: Vec::new(),
         })
     }
@@ -5110,6 +5333,9 @@ impl GpuRunner {
         if self.shared.paged.is_some() {
             return self.verify_tokens_paged(tokens, start_pos);
         }
+        if self.shared.cfg.is_moe() {
+            return self.verify_tokens_moe(tokens, start_pos);
+        }
         let shared = Arc::clone(&self.shared);
         let cfg = &shared.cfg;
         if start_pos != self.pos {
@@ -5431,6 +5657,9 @@ impl GpuRunner {
                 "GPU runner has no embedding step; use forward_from_hidden".to_string(),
             ));
         }
+        if self.shared.cfg.is_moe() {
+            return self.forward_moe_core(token, pos, need_logits, None);
+        }
         let shared = Arc::clone(&self.shared);
         if shared.paged.is_some() {
             return self.forward_paged(token, pos, need_logits);
@@ -5735,6 +5964,9 @@ impl GpuRunner {
         start_pos: usize,
         need_logits: bool,
     ) -> Result<(), EngineError> {
+        if self.shared.cfg.is_moe() {
+            return self.prefill_chunk_moe(tokens, start_pos, need_logits);
+        }
         if self.shared.paged.is_some() {
             return self.prefill_chunk_paged(tokens, start_pos, need_logits);
         }
@@ -6010,6 +6242,22 @@ impl GpuRunner {
         if self.shared.paged.is_some() {
             return self.forward_from_hidden_paged(hidden, pos, need_logits);
         }
+        if self.shared.cfg.is_moe() {
+            let n_embd = self.shared.cfg.n_embd;
+            if hidden.len() != n_embd {
+                return Err(EngineError::Inference(format!(
+                    "hidden state length {} does not match embedding width {n_embd}",
+                    hidden.len()
+                )));
+            }
+            self.validate_pos(pos)?;
+            self.forward_moe_core(0, pos, need_logits, Some(hidden))?;
+            return if need_logits {
+                Ok(Some(&self.logits_cpu))
+            } else {
+                Ok(None)
+            };
+        }
         let cfg = &self.shared.cfg;
         if hidden.len() != cfg.n_embd {
             return Err(EngineError::Inference(format!(
@@ -6056,7 +6304,7 @@ impl GpuRunner {
 /// Create one shared GPU context and `slots` independent sequences sharing the weights.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_gpu_runners(
-    gguf: &GgufFile,
+    gguf: &Arc<GgufFile>,
     cfg: &ModelConfig,
     capacity: usize,
     slots: usize,
@@ -6064,6 +6312,7 @@ pub(crate) fn create_gpu_runners(
     kv_type: KvCacheType,
     paging: Option<&KvPagingRequest>,
     fingerprint: u64,
+    moe_cache_bytes: u64,
 ) -> Result<(Vec<GpuRunner>, String), String> {
     create_gpu_runners_partial(
         gguf,
@@ -6075,13 +6324,14 @@ pub(crate) fn create_gpu_runners(
         kv_type,
         paging,
         fingerprint,
+        moe_cache_bytes,
     )
 }
 
 /// Create shared partial GPU context: the last `gpu_layers` layers plus the output head.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_gpu_runners_partial(
-    gguf: &GgufFile,
+    gguf: &Arc<GgufFile>,
     cfg: &ModelConfig,
     capacity: usize,
     slots: usize,
@@ -6090,6 +6340,7 @@ pub(crate) fn create_gpu_runners_partial(
     kv_type: KvCacheType,
     paging: Option<&KvPagingRequest>,
     fingerprint: u64,
+    moe_cache_bytes: u64,
 ) -> Result<(Vec<GpuRunner>, String), String> {
     if gpu_layers == 0 || gpu_layers > cfg.n_layer {
         return Err(format!(
@@ -6108,8 +6359,9 @@ pub(crate) fn create_gpu_runners_partial(
         count,
         paging,
         fingerprint,
+        moe_cache_bytes,
     )?);
-    let label = if let Some(paged) = shared.paged.as_ref() {
+    let mut label = if let Some(paged) = shared.paged.as_ref() {
         let pool_bytes = u64::from(paged.pool_pages) * u64::from(paged.layout.page_bytes);
         let fmt_bytes = |bytes: u64| -> String {
             if bytes % (1024 * 1024) == 0 {
@@ -6130,6 +6382,14 @@ pub(crate) fn create_gpu_runners_partial(
     } else {
         shared.adapter_label.clone()
     };
+    if let Some(moe) = shared.moe.as_ref() {
+        label.push_str(&format!(
+            ", moe expert cache {} slots / {} shards ({} KiB)",
+            moe.plan.total_slots,
+            moe.plan.shards,
+            moe.plan.total_bytes / 1024
+        ));
+    }
     let mut runners = Vec::with_capacity(count);
     for slot in 0..count {
         runners.push(shared.create_runner(slot)?);
@@ -6613,7 +6873,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    fn write_tiny_paged_model(tag: &str) -> (PathBuf, GgufFile, ModelConfig) {
+    fn write_tiny_paged_model(tag: &str) -> (PathBuf, Arc<GgufFile>, ModelConfig) {
         write_tiny_paged_model_dims(tag, 32, 32)
     }
 
@@ -6621,7 +6881,7 @@ mod tests {
         tag: &str,
         key_len: usize,
         value_len: usize,
-    ) -> (PathBuf, GgufFile, ModelConfig) {
+    ) -> (PathBuf, Arc<GgufFile>, ModelConfig) {
         const N_VOCAB: usize = 64;
         const E: usize = 64;
         const N_LAYER: usize = 3;
@@ -6733,7 +6993,7 @@ mod tests {
         }
         let bytes = b.build().unwrap();
         std::fs::write(&path, bytes).unwrap();
-        let gguf = GgufFile::open(&path).unwrap();
+        let gguf = Arc::new(GgufFile::open(&path).unwrap());
         let cfg = ModelConfig::from_gguf(&gguf).unwrap();
         (dir, gguf, cfg)
     }
@@ -6757,7 +7017,7 @@ mod tests {
     }
 
     fn new_test_shared(
-        gguf: &GgufFile,
+        gguf: &Arc<GgufFile>,
         cfg: &ModelConfig,
         kv_type: KvCacheType,
         slots: usize,
@@ -6775,6 +7035,7 @@ mod tests {
                 slots,
                 paging,
                 0x1234_5678_9abc_def0,
+                0,
             )
             .unwrap(),
         )
@@ -6794,7 +7055,7 @@ mod tests {
     }
 
     fn nonpaged_reference(
-        gguf: &GgufFile,
+        gguf: &Arc<GgufFile>,
         cfg: &ModelConfig,
         kv_type: KvCacheType,
         prompt: &[u32],
@@ -7168,6 +7429,7 @@ mod tests {
             1,
             Some(&req),
             0x1111_2222_3333_4444,
+            0,
         )
         .unwrap();
         let paged = shared.paged.as_ref().unwrap();

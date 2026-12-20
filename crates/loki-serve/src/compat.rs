@@ -147,6 +147,11 @@ pub async fn props(State(state): State<AppState>) -> Response {
                 body["kv_paging"] = value;
             }
         }
+        if let Some(stats) = engine.moe_cache_stats() {
+            if let Ok(value) = serde_json::to_value(stats) {
+                body["moe_cache"] = value;
+            }
+        }
     }
     Json(body).into_response()
 }

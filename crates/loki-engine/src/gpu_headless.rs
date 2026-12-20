@@ -81,6 +81,11 @@ pub fn open_with_limits(required_limits: wgpu::Limits) -> Option<HeadlessGpu> {
 }
 
 fn open_inner(required_limits: Option<wgpu::Limits>) -> Option<HeadlessGpu> {
+    // Serialize device creation with `GpuShared::new` and other tests so many
+    // concurrent engine initializations do not race driver request_device.
+    let _init_guard = crate::gpu::GPU_DEVICE_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     for (adapter, info) in ranked_adapters() {
         let limits = required_limits.clone().unwrap_or_else(|| adapter.limits());
         let requested = pollster::block_on(adapter.request_device(

@@ -1,0 +1,65 @@
+struct Params {
+    rows: u32,
+    cols: u32,
+    down_off: u32,
+    pair_start: u32,
+    pair_len: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+    _p4: u32,
+    _p5: u32,
+    _p6: u32,
+    _p7: u32,
+    _p8: u32,
+    _p9: u32,
+    _p10: u32,
+};
+
+@group(0) @binding(2) var<uniform> p: Params;
+@group(0) @binding(3) var<storage, read> pool: array<f32>;
+@group(0) @binding(4) var<storage, read_write> moe_act: array<f32>;
+@group(0) @binding(5) var<storage, read_write> moe_tmp: array<f32>;
+
+var<workgroup> red: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid3: vec3<u32>,
+) {
+    let lid = lid3.x;
+    let row = wgid.x + wgid.y * 65535u;
+    if (row >= p.rows || wgid.z >= p.pair_len) {
+        return;
+    }
+    let pair = p.pair_start + wgid.z;
+    let base_w = p.down_off + row * p.cols;
+    let in_base = pair * p.cols;
+    var sum: f32 = 0.0;
+    var i: u32 = lid;
+    loop {
+        if (i >= p.cols) {
+            break;
+        }
+        sum = sum + pool[base_w + i] * moe_act[in_base + i];
+        i = i + 256u;
+    }
+    red[lid] = sum;
+    workgroupBarrier();
+    var stride: u32 = 128u;
+    loop {
+        if (stride == 0u) {
+            break;
+        }
+        if (lid < stride) {
+            red[lid] = red[lid] + red[lid + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if (lid == 0u) {
+        moe_tmp[pair * p.rows + row] = red[0];
+    }
+}

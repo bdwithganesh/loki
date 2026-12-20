@@ -12,6 +12,8 @@ pub mod gpu_headless;
 pub mod gpu_lru;
 pub mod grammar;
 mod kv_page;
+mod moe;
+mod moe_cache;
 #[cfg(feature = "gpu")]
 pub mod page_cache;
 mod par;
@@ -19,6 +21,8 @@ pub mod planner;
 pub mod sampler;
 mod slot_cache;
 pub mod speculative;
+#[cfg(test)]
+mod test_support;
 pub mod weights;
 
 pub use chat::{render_chat_template, ChatMessage, ChatOptions, ThinkChannel, ThinkParser};
@@ -35,6 +39,7 @@ pub use generate::{
 pub use gpu_lru::{AccessResult, AccessResults, CpuLruRef, GpuLru, GpuLruError, LruView};
 pub use grammar::{JsonConstraint, JsonState, JsonTokenMasker};
 pub use kv_page::KvPagingStats;
+pub use moe_cache::MoeCacheStats;
 #[cfg(feature = "gpu")]
 pub use page_cache::{
     BlockFetcherError, BlockFileFetcher, BlockWaveFetcher, GpuPagePool, MemoryPageFetcher,
