@@ -4,8 +4,9 @@ This document covers Loki's user-mode native Windows performance work:
 
 1. an overlapped / I/O-completion-port (IOCP) asynchronous backend in `loki-io`
    (`OverlappedFile`, `OverlappedBatch`, `OverlappedLink`),
-2. multi-block page I/O in the paged KV/page cache (`OverlappedPageFetcher`,
-   benchmarked against the existing fetchers), and
+2. multi-block page I/O in the page cache and the paged KV disk tier
+   (`OverlappedPageFetcher` and the `KvContainer` built on `OverlappedFile`,
+   benchmarked against the existing single-block `IoLink` paths), and
 3. optional CPU-affinity pinning for the low-latency worker pool in
    `loki-engine`'s `par.rs`.
 
@@ -36,7 +37,9 @@ hardware without touching the kernel:
   topology-discovered worker pinning.
 
 Nothing in this work changes GPU code, KV paging semantics, quantized CPU
-kernels, or the existing synchronous `AlignedFile` / `IoLink` API.
+kernels, or the existing synchronous `AlignedFile` / `IoLink` API. The paged
+KV disk container (`crates/loki-engine/src/kv_page.rs`) additionally uses the
+same `OverlappedFile` engine for multi-block page I/O (§4.3, `docs/PAGED_KV.md`).
 
 ## 1. IOCP backend in `loki-io`
 
@@ -506,7 +509,50 @@ the 4 KiB IOCP results above. Run-to-run variance is significant (the
 historical 4 KiB wave prefetch row was 5.62 ms vs 7.47 ms in this run with the
 same unchanged fetcher code); compare rows within one run.
 
-### 4.3 CPU affinity (`par.rs`)
+### 4.3 Paged KV disk container (`crates/loki-io/examples/paged_io_bench.rs`)
+
+`KvContainer` (`crates/loki-engine/src/kv_page.rs`) now transfers one logical page as one
+multi-block operation of `K = page_bytes / 4096` blocks through `OverlappedFile` (`Auto`: native
+Windows IOCP, synchronous `AlignedFile` fallback elsewhere/on setup failure; `LOKI_KV_PAGE_IO=sync`
+or `OverlappedEngine::SyncFallback` forces synchronous multi-block; in-memory/fault tests use
+multi-block `BlockBackend::read_at`/`write_at`). `read_pages`/`write_pages` move exact-page
+`AlignedBuffer`s from the manager's `EnsureScratch` into `OverlappedRequest`s and submit every
+page of a chunk (`max(1, 512 / K)` pages) in one `OverlappedFile::submit` call, then wait; buffers
+are restored in place on success and error (no bounce copy). `LOKI_KEEP_KV_PAGES=1`, the `.meta`
+diagnostic file, page bytes (multiples of 4096) and the `KvPageIo` host seam are unchanged.
+
+`cargo run --release -p loki-io --example paged_io_bench -- --path <container> [--size-mib N]
+[--reps N]` benchmarks the three container paths on random page order over a 128 MiB container on
+Gen5 `C:` and 64 MiB on Gen4 `E:` (best of 2 reps; `IoLink-4K` = old `K` single-block requests per
+page through the 32-worker `IoLink`; `SyncMultiBlock` = `OverlappedFile` `SyncFallback`;
+`OverlappedAuto` = native IOCP multi-block `submit` moving page buffers):
+
+| drive | page | op | old 4 KiB `IoLink` | sync multi-block | overlapped IOCP multi-block |
+|---|---:|---|---:|---:|---:|
+| Gen5 `C:` 128 MiB | 4 KiB | read | **936.5 MiB/s, 239,735 pages/s** | 78.5, 20,088 | 520.3, 133,193 |
+| | 4 KiB | write | **1,051.1 MiB/s, 269,080** | 194.2, 49,705 | 180.2, 46,121 |
+| | 16 KiB | read | 911.2 MiB/s, 58,316 | 294.7, 18,863 | **2,019.5, 129,247** (2.2x) |
+| | 16 KiB | write | **1,238.3 MiB/s, 79,253** | 734.7, 47,021 | 813.7, 52,078 |
+| | 64 KiB | read | 1,013.1 MiB/s, 16,210 | 954.1, 15,265 | **5,970.8, 95,533** (5.9x) |
+| | 64 KiB | write | 1,268.9 MiB/s, 20,303 | 2,388.3, 38,213 | **3,382.7, 54,123** (2.7x) |
+| Gen4 `E:` 64 MiB | 4 KiB | read | **774.2 MiB/s, 198,196** | 66.0, 16,885 | 518.1, 132,625 |
+| | 4 KiB | write | **1,253.1 MiB/s, 320,786** | 196.2, 50,222 | 195.7, 50,095 |
+| | 16 KiB | read | 749.1 MiB/s, 47,945 | 205.6, 13,160 | **1,878.7, 120,239** (2.5x) |
+| | 16 KiB | write | **1,342.1 MiB/s, 85,892** | 672.5, 43,038 | 662.7, 42,411 |
+| | 64 KiB | read | 649.7 MiB/s, 10,395 | 595.2, 9,523 | **2,887.0, 46,193** (4.4x) |
+| | 64 KiB | write | 1,291.8 MiB/s, 20,668 | 2,039.1, 32,626 | **3,465.9, 55,454** (2.7x) |
+
+Honest interpretation: with `K = 1` (4 KiB pages) caller-poll IOCP is single-thread syscall-bound,
+so the 32-worker `IoLink` path still wins 4 KiB reads/writes (consistent with §4.1); 16 KiB writes
+also favour the worker pool's parallel single-block writes. Multi-block IOCP wins 16 KiB reads and
+64 KiB reads/writes (the paged KV default page size is 64 KiB), 2.2-5.9x on Gen5 and 2.5-4.4x on
+Gen4. The synchronous fallback exists for portability/forced mode and only beats the old path at
+64 KiB (fewer syscalls). Live paged-KV measurements (Qwen2.5-0.5B RTX 4080/Gen5: identical output
+across resident/streamed/16 KiB/4 KiB/sync modes, streamed 64-token bench 93.9 -> 119.8 tok/s
+median, 10.65 -> 8.35 ms/token, 6-slot eviction server outputs identical, snapshot/restart parity)
+are in [`PAGED_KV.md`](PAGED_KV.md).
+
+### 4.4 CPU affinity (`par.rs`)
 
 Release `loki.exe bench` with `LOKI_THREAD_AFFINITY=0` vs `1`, alternating
 pairs on the same machine/process build, default `LOKI_THREADS` (12 total =
@@ -559,11 +605,16 @@ run-to-run noise (a few percent).
   aligned page buffer into the unaligned `PageFetcher::fetch` destination; an
   aligned-buffer pipeline API would avoid that copy but is not wired into the
   GPU staging ring.
-* **Paged KV inference (`kv_page.rs`/`gpu_paged.rs`) is unchanged.** The real
-  `--kv-page-dir` disk tier still uses `AlignedFile`/`IoBatch`/`IoLink`
-  (4 KiB-block rectangular wave writes) and host-mediated synchronous uploads;
-  the multi-block IOCP fetcher is wired into the `page_cache` benchmark/tests,
-  not yet into the inference paged-KV tier (which does not use `PageFetcher`).
+* **Paged KV disk tier now uses the multi-block IOCP container.** `KvContainer`
+  (`kv_page.rs`) issues one multi-block `OverlappedFile` request per page, submits all
+  pages of a batch together and moves the manager's aligned buffers through the batch
+  (§4.3, `docs/PAGED_KV.md`). Remaining limits: caller-poll IOCP is slower than the
+  32-worker `IoLink` path for 4 KiB single-block pages (and 16 KiB container writes),
+  so tiny-page paging does not gain; GPU upload/download remains host-mediated
+  staging with no background prefetch thread overlapping disk I/O with GPU compute
+  in the inference path; `page_cache`'s overlapped prefetch pipeline remains separate
+  from inference; `LOKI_KV_PAGE_IO=sync` / `OverlappedEngine::SyncFallback` is the
+  forced synchronous multi-block fallback.
 * **Single-run benchmark caveats.** `C:` is the Windows system volume; CPU
   time from `GetProcessTimes` has 15.6 ms tick granularity and occasional
   accounting noise in single runs; GPU benchmarks use the synthetic
@@ -582,6 +633,8 @@ run-to-run noise (a few percent).
 | `crates/loki-io/tests/overlapped.rs` | 16 IOCP / `OverlappedLink` integration tests |
 | `crates/loki-io/examples/iocp_bench.rs` | thread-pool vs IOCP benchmark with process CPU time |
 | `crates/loki-engine/src/page_cache.rs` | `OverlappedPageFetcher` (multi-block IOCP page reads), tests, 64 KiB GPU test case |
+| `crates/loki-engine/src/kv_page.rs` | `KvContainer` upgraded to multi-block `OverlappedFile` (`Auto`/`SyncFallback`, `LOKI_KV_PAGE_IO`, zero-copy buffer move/restore) + multi-block `BlockBackend` test seam; 24 `kv_page` tests |
+| `crates/loki-io/examples/paged_io_bench.rs` | old 4 KiB `IoLink` vs sync multi-block vs overlapped IOCP container benchmark (4/16/64 KiB pages) |
 | `crates/loki-engine/examples/page_cache_bench.rs` | 64 KiB suite, `OverlappedPageFetcher` reference/pipeline rows |
 | `crates/loki-engine/src/par.rs` | runtime topology-discovered worker affinity (`LOKI_THREAD_AFFINITY`), tests |
 | `crates/loki-io/README.md`, `README.md`, `docs/MFLASHKV_WINDOWS.md`, `docs/PAGED_KV.md`, `docs/PORTING.md` | documentation and test counts |

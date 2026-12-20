@@ -216,7 +216,7 @@ let mut link = OverlappedLink::new(std::sync::Arc::new(OverlappedFile::open("kvs
 | Replay without reallocation | Mutate `items_mut()[i].block` / buffers, `set_count(n)`, submit/finish again on the same `IoLink` and `IoBatch` | Full. CUDA-graph replay becomes repeated host-side submit/finish calls; no per-round allocation of batch/status storage. |
 | Device-memory request/status arrays | `DeviceIoRequest` (24 B), `DeviceIoStatus` (16 B), `DeviceIoBatchHeader` (16 B), `#[repr(C)]` | POD mirrors ready for future GPU upload; not consumed by the host engine. |
 | GPU-initiated NVMe doorbells / kernel module / raw device | — | **Out of scope** (user-mode Win32 APIs only; no kernel driver; container file only). |
-| GPU page-cache integration | `loki-engine::page_cache::{BlockFileFetcher, BlockWaveFetcher, OverlappedPageFetcher}` | Wired: `BlockFileFetcher` reads a page (1..N contiguous blocks) in one `read_at`; `BlockWaveFetcher` batches pages through `IoLink`/`IoBatch` submit/finish waves as single-block requests; `OverlappedPageFetcher` wraps an `OverlappedFile` and submits one multi-block overlapped read per page per window (no worker threads), checking per-page `IoStatus`; all feed `PagePipeline::overlapped_prefetch`. Containers store page `key` in blocks `key*K .. key*K+K` (`K = page_bytes / 4096`). See [`../../docs/MFLASHKV_WINDOWS.md`](../../docs/MFLASHKV_WINDOWS.md) and [`../../docs/NATIVE_IO.md`](../../docs/NATIVE_IO.md) for architecture and RTX 4080/Gen5 numbers. |
+| GPU page-cache + paged-KV integration | `loki-engine::page_cache::{BlockFileFetcher, BlockWaveFetcher, OverlappedPageFetcher}` and `loki-engine::kv_page::KvContainer` | Wired: `BlockFileFetcher` reads a page (1..N contiguous blocks) in one `read_at`; `BlockWaveFetcher` batches pages through `IoLink`/`IoBatch` submit/finish waves as single-block requests; `OverlappedPageFetcher` wraps an `OverlappedFile` and submits one multi-block overlapped read per page per window (no worker threads), checking per-page `IoStatus`; all feed `PagePipeline::overlapped_prefetch`. Containers store page `key` in blocks `key*K .. key*K+K` (`K = page_bytes / 4096`). `KvContainer` (paged KV disk tier) submits one `K`-block `OverlappedFile` request per page, all pages of a batch in one `submit`, moving the manager's aligned buffers through the batch; `examples/paged_io_bench.rs` compares old 4 KiB `IoLink` vs sync/overlapped multi-block for 4/16/64 KiB pages. See [`../../docs/MFLASHKV_WINDOWS.md`](../../docs/MFLASHKV_WINDOWS.md), [`../../docs/PAGED_KV.md`](../../docs/PAGED_KV.md) and [`../../docs/NATIVE_IO.md`](../../docs/NATIVE_IO.md) for architecture and RTX 4080/Gen5 numbers. |
 
 ## Batch and wave semantics
 
@@ -605,7 +605,12 @@ elsewhere):
   `BlockWaveFetcher` (windowed `IoLink`/`IoBatch` single-block reads) and
   `OverlappedPageFetcher` (windowed one multi-block IOCP read per page); all
   copy from the aligned I/O buffer into the pipeline's unaligned destination;
-  the GPU still never touches the disk directly. The POD `DeviceIo*` mirrors
+  the GPU still never touches the disk directly. The paged-KV disk tier
+  (`KvContainer`) uses `OverlappedFile` directly for one multi-block request
+  per page (buffers moved/restored, no bounce copy; `LOKI_KV_PAGE_IO=sync` for
+  the synchronous multi-block fallback; 4 KiB single-block pages remain faster
+  on `IoLink`). The POD `DeviceIo*` mirrors
   remain for future device-side request/status uploads. See
-  [`../../docs/MFLASHKV_WINDOWS.md`](../../docs/MFLASHKV_WINDOWS.md) and
+  [`../../docs/MFLASHKV_WINDOWS.md`](../../docs/MFLASHKV_WINDOWS.md),
+  [`../../docs/PAGED_KV.md`](../../docs/PAGED_KV.md) and
   [`../../docs/NATIVE_IO.md`](../../docs/NATIVE_IO.md).

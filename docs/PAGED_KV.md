@@ -97,8 +97,22 @@ The disk container is a pair of files per paged context in `--kv-page-dir`, name
 `loki-kvpages-<fingerprint>-<pid>-<seq>.bin` / `.meta`; the `.meta` header records fingerprint,
 slot count, GPU layer count, capacity, and pool pages but is **diagnostic only** — containers are
 process-local scratch files and are not reopened or validated from the meta header. Pages are
-written and read through `loki-io` block I/O (`AlignedFile`, `IoBatch`, `IoLink`, 4 KiB blocks;
-see `docs/MFLASHKV_WINDOWS.md`). **The `.bin` container is preallocated for the full logical KV:
+written and read through `loki-io`'s native container engine (`OverlappedFile`,
+`AlignedBuffer`, `OverlappedRequest`): each logical page is transferred as **one multi-block
+operation** of `blocks_per_page` (`K = page_bytes / 4096`) 4 KiB blocks — one overlapped
+`ReadFile`/`WriteFile` per page on Windows IOCP (`FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING`),
+not `K` single-block requests. File containers use `OverlappedEngine::Auto` by default (native
+Windows IOCP when available, synchronous `AlignedFile` fallback on non-Windows or setup failure);
+`LOKI_KV_PAGE_IO=sync` (or `KvContainer::create_file_with_engine(..., OverlappedEngine::SyncFallback)`)
+forces the synchronous multi-block fallback. A multi-page `read_pages`/`write_pages` batch submits
+all pages of a chunk (up to `max(1, 512 / K)` pages, i.e. at most 512 KiB of in-flight page data)
+in one `OverlappedFile::submit` call and then waits, so every page of the batch is in flight
+concurrently on Windows. Partial page writes before a failed page are possible, but the residency
+directory/table are committed only after the container call returns `Ok`. The manager's
+`EnsureScratch` page-aligned `AlignedBuffer`s are moved into the overlapped requests and returned
+in place (no bounce copy; `read_one` and oversized `> K`-block buffers use an exact-page staging
+buffer). See [`NATIVE_IO.md`](NATIVE_IO.md) and §"Native multi-block / IOCP container" below.
+**The `.bin` container is preallocated for the full logical KV:
 `logical_pages * page_bytes` = all slots x GPU layers x `ceil(capacity / P)` x `page_bytes`,
 regardless of `--kv-pool-mib`.** Paging bounds GPU residency only; it does not shrink disk
 scratch. `--kv-page-dir` must have that much free disk space (for example 6 slots x 24 layers x
@@ -146,8 +160,12 @@ Failure and poisoning contract:
 
 - During `ensure_layer`, container read/write-back, victim download, and upload/table I/O happen
   before the directory/table commit. Disk read/write-back/download errors leave the residency
-  directory and table untouched and retryable; a failed GPU upload or table update poisons the
-  manager (`poisoned` / `last_error`) without committing the directory.
+  directory and table untouched and retryable; a write-back failure keeps the dirty victim
+  resident/dirty for the next retry (tested), and a partial multi-page container write may have
+  written some pages but never commits the directory/table. A failed container read may leave the
+  manager's scratch page buffers partially overwritten, but they are only uploaded on a retry
+  whose container read succeeded. A failed GPU upload or table update poisons the manager
+  (`poisoned` / `last_error`) without committing the directory.
 - Restore differs: validation errors (bad slot/rows/payload size) happen before any mutation and
   leave the slot untouched. Once restore begins (`begin_restore`), the slot's resident pages are
   invalidated; any container write or later failure invalidates the slot's pages and `disk_valid`
@@ -388,6 +406,105 @@ Notes:
   matched baseline, as did resident hybrid `--gpu-layers 8 --kv-pool-mib 4`; hybrid
   `--speculative prompt` matched both `off` and baseline.
 
+### Native multi-block / IOCP container (branch `feat/paged-native-io`)
+
+`KvContainer` (`kv_page.rs`) now issues one multi-block operation per logical page instead of `K`
+single-block 4 KiB requests:
+
+- File containers use `OverlappedFile`: `OverlappedEngine::Auto` by default (native Windows IOCP
+  with `FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING`, synchronous `AlignedFile` fallback on
+  non-Windows or setup failure); `LOKI_KV_PAGE_IO=sync` or
+  `KvContainer::create_file_with_engine(..., OverlappedEngine::SyncFallback)` forces the
+  synchronous multi-block fallback. `read_pages`/`write_pages` move exact-page `AlignedBuffer`s
+  into `OverlappedRequest`s and submit all pages of a chunk (up to `max(1, 512 / K)` pages) in one
+  `OverlappedFile::submit` call, so every page of the chunk is in flight concurrently on Windows;
+  buffers are restored in place before returning, including on error. `KvContainer::from_backend`
+  keeps a multi-block `BlockBackend::read_at`/`write_at` path for in-memory/fault-injection tests.
+- Request validation (length mismatch, page range, buffer too small) happens before any I/O, and
+  `ensure_layer` still commits directory/LRU/stats only after container read + victim write-back
+  + upload + table update succeed. Container write-back failures keep the dirty victim resident
+  and dirty (retryable); failed multi-page writes may have touched some pages but never commit
+  the directory; restore write failures still invalidate the slot. `KvPageIo`, `.meta`
+  diagnostics, `LOKI_KEEP_KV_PAGES=1`, and page bytes (multiples of 4096) are unchanged.
+
+**Container benchmark** (`cargo run --release -p loki-io --example paged_io_bench`): random page
+order over a 128 MiB container on Gen5 `C:` (64 MiB on Gen4 `E:`), best of 2 reps; engines mirror
+the `KvContainer` paths (`IoLink-4K` = old `K` single-block requests/page through 32-worker
+`IoLink`; `SyncMultiBlock` = `OverlappedFile` `SyncFallback`; `OverlappedAuto` = native IOCP
+multi-block `submit` with moved page buffers):
+
+| drive | page | op | old 4 KiB `IoLink` (MiB/s, pages/s) | sync multi-block (MiB/s, pages/s) | overlapped IOCP multi-block (MiB/s, pages/s) |
+|---|---:|---|---:|---:|---:|
+| Gen5 `C:` 128 MiB | 4 KiB | read | **936.5, 239,735** | 78.5, 20,088 | 520.3, 133,193 |
+| | 4 KiB | write | **1,051.1, 269,080** | 194.2, 49,705 | 180.2, 46,121 |
+| | 16 KiB | read | 911.2, 58,316 | 294.7, 18,863 | **2,019.5, 129,247** (2.2x) |
+| | 16 KiB | write | **1,238.3, 79,253** | 734.7, 47,021 | 813.7, 52,078 |
+| | 64 KiB | read | 1,013.1, 16,210 | 954.1, 15,265 | **5,970.8, 95,533** (5.9x) |
+| | 64 KiB | write | 1,268.9, 20,303 | 2,388.3, 38,213 | **3,382.7, 54,123** (2.7x) |
+| Gen4 `E:` 64 MiB | 4 KiB | read | **774.2, 198,196** | 66.0, 16,885 | 518.1, 132,625 |
+| | 4 KiB | write | **1,253.1, 320,786** | 196.2, 50,222 | 195.7, 50,095 |
+| | 16 KiB | read | 749.1, 47,945 | 205.6, 13,160 | **1,878.7, 120,239** (2.5x) |
+| | 16 KiB | write | **1,342.1, 85,892** | 672.5, 43,038 | 662.7, 42,411 |
+| | 64 KiB | read | 649.7, 10,395 | 595.2, 9,523 | **2,887.0, 46,193** (4.4x) |
+| | 64 KiB | write | 1,291.8, 20,668 | 2,039.1, 32,626 | **3,465.9, 55,454** (2.7x) |
+
+Honest limits: with `K = 1` (4 KiB pages) the caller-poll IOCP engine is still single-thread
+syscall work, so the old 32-worker `IoLink` wins 4 KiB reads and writes; 16 KiB writes also
+favour the worker pool's parallel single-block writes; 16 KiB reads and both 64 KiB reads and
+writes (the paged KV default page size is 64 KiB) are large multi-block IOCP wins. The
+synchronous multi-block fallback beats the old path only at 64 KiB (fewer syscalls); it exists
+for portability and `LOKI_KV_PAGE_IO=sync`, not peak throughput.
+
+**Live RTX 4080 / Gen5 verification** (release, Qwen2.5-0.5B-Instruct Q4_K_M f16, 32/64 greedy
+tokens, `ctx 512`, page dirs under `%TEMP%` on `C:`):
+
+- **Parity**: baseline master `loki.exe` vs new non-paged, resident paged (`--kv-pool-mib 16`,
+  clamped to 96 pages = 6 MiB), streamed paged (`--kv-pool-mib 1`), 16 KiB paged
+  (`--kv-page-kib 16`, pool 2 MiB), 4 KiB paged (`--kv-page-kib 4`, pool 2 MiB), 16 KiB streamed
+  (pool 1 MiB), and `LOKI_KV_PAGE_IO=sync` all produced byte-identical 32-token output (SHA-256
+  `0668393e...59c30`, 296 bytes, prefix ` Paris. It is the largest city in Europe and the second
+  largest in the world.`).
+- **Dense/non-paged regression**: `bench --max-tokens 64 --ctx-size 512 --runs 5 --json` median
+  baseline 223.4 tok/s (runs 211.5/223.0/227.0/227.6/223.4) vs new 233.8 tok/s
+  (180.6 cold/233.8/237.3/237.2/231.8) — within run-to-run noise (first run in each process is
+  cold). Resident paged pool 16: baseline median 236.1 tok/s vs new 232.3 tok/s (-1.6%, within
+  noise).
+- **Streamed** (`--kv-pool-mib 1`, 16 pages of 64 KiB, 64-token bench, 3 runs, clean host window):
+  baseline median 93.9 tok/s / 681.3 ms decode (10.65 ms/token; runs 95.6/93.9/89.6) vs new median
+  **119.8 tok/s / 534.3 ms decode (8.35 ms/token; runs 90.4 cold/119.8/120.4)** — **+27.5%
+  throughput, -21.6% ms/token**; `LOKI_KV_PAGE_IO=sync` multi-block fallback measured 118.4 tok/s
+  median (540.6 ms = 8.45 ms/token; 119.8/118.4/115.1). Later reruns while other workloads were
+  active on the shared workstation showed large host-load outliers for both old and new binaries,
+  so this clean paired window is reported.
+- **6-slot eviction server** (`--max-concurrency 6 --ctx-size 1024 --kv-page-dir ... --kv-pool-mib 8`,
+  6 concurrent distinct prompts x 16 greedy tokens): all outputs identical to the baseline
+  non-paged and baseline paged servers; `/props` `kv_paging` identical to baseline paged:
+  `evictions 2176, page_loads 2304, writebacks 2176, bytes_read 141557760, bytes_written 142606336,
+  table_updates 2304, pages_resident 128, pool_pages 128, logical_pages 1152`. Batch wall time:
+  baseline non-paged 522 ms, baseline paged 1567 ms, new paged 1246 ms (~20% faster than old paged
+  in that run).
+- **Snapshot / auto-persist / restart**: auto file 245,920 bytes (`...-slot-0.lokikv`); cached
+  tokens 0 -> 4 -> 4 with identical text and unchanged auto-file SHA-256/size/mtime on repeat;
+  `POST /slots/0?action=save` saved 20 tokens / 245,920 bytes (payload 245,840), `erase` cleared
+  cached count to 0, `restore` returned 20 tokens, next request reported `tokens_cached 4`,
+  identical text, and lazily read 1,572,864 bytes (24 pages); restarting with the same
+  `--prompt-cache-dir` restored slot 0 with 20 cached tokens and the first request reported
+  `tokens_cached 4`, identical text, 1,572,864 bytes read.
+- **`LOKI_KEEP_KV_PAGES=1`**: leaves the 6,291,456-byte `.bin` (96 x 64 KiB) and 92-byte `.meta`
+  (`LOKI-KVP` magic, version 1) in place after process exit; normal drop removes them.
+- **Tests**: workspace **515 passed + 2 `loki-io` doctests (2 ignored helpers)** — engine 288
+  (incl. 24 `kv_page` tests: the 16 prior tests plus 8 new tests covering `LOKI_KV_PAGE_IO`
+  parsing, 4/16/64 KiB multi-block round-trips for `Auto` and `SyncFallback`, exact/oversized
+  buffers, pre-I/O validation, shared-file disjoint concurrency, cancelled/dropped batches,
+  failed-completion buffer restoration, truncated-file overlapped read failure, partial-batch
+  `BlockBackend` failure injection, and dirty-victim write-back failure/retry), GGUF 75 (incl. 1
+  ignored microbenchmark), CLI 13, tokenizer 7, registry 4, serve 54, `loki-io` 74. All 9
+  `paged_gpu` tests pass on the RTX 4080 with zero skips; with
+  `LOKI_GPU_ADAPTER=__no_such_adapter__` 9/9 pass with `skipping paged_gpu_...: no usable wgpu
+  adapter` (and the engine paged restore test passes with its skip message). `cargo fmt --all --
+  --check`, `cargo check --workspace --all-targets` (zero warnings), release builds of `loki-cli`,
+  `loki-engine --features fixtures --examples`, and `loki-io --examples` all succeed.
+
 ### Audit hardening (post-merge fixes)
 
 Independent audit fixes were applied and verified on top of the merged tree:
@@ -432,7 +549,7 @@ Independent audit fixes were applied and verified on top of the merged tree:
   hybrid suffix paging remains supported.
 - **Container preallocation:** `required_container_bytes(layout, logical_pages)` documents/computes
   `logical_pages * page_bytes`; `KvContainer::create_file` cleans both `.bin`/`.meta` on any
-  create/backend/meta failure (including simulated partial AlignedFile::create failure) and its
+  create/backend/meta failure (including simulated partial container create failure) and its
   create error includes required bytes + GiB, path, and a `--kv-page-dir` free-disk-space hint.
 - **Mid-loop restore failure:** GPU and engine fault-injection tests now fail on layer 1 after
   layer 0 page images were written (GPU test checks container bytes and stats/zero resident pages;
@@ -486,7 +603,8 @@ Unicode-scalar completion `text_offset`, LRU `storageBarrier`, and `open_with_li
 ## Deviations from `docs/PAGED_KV_DESIGN.md`
 
 - Residency uses the host-authoritative `KvPageManager` LRU rather than `GpuLru`; `StagingRing`
-  and `loki-io` `AlignedFile`/`IoBatch`/`IoLink` are reused for upload/download and disk I/O.
+  is reused for upload/download and `loki-io` `OverlappedFile`/`AlignedBuffer` (multi-block page
+  I/O, Windows IOCP with synchronous fallback) for the disk container.
 - Freshly allocated, never-written pages (`disk_valid == false`) skip disk I/O but are **not**
   zeroed/cleared; pool slots may hold stale bytes, and every position later read is written by
   the KV store first. Clean evictions preserve prior `disk_valid`; only dirty write-back sets it.
@@ -496,8 +614,9 @@ Unicode-scalar completion `text_offset`, LRU `storageBarrier`, and `open_with_li
   configuration uses `pool_mib`. The effective pool is clamped to `logical_pages`.
 - `PagedKv::new` receives both the solo and batch pipeline layouts so paged batch kernels can share
   the existing bind-group layouts; container file creation happens after GPU resources are built
-  and removes files if manager initialization fails; `Drop` drops the manager (closing `IoLink`
-  workers and file handles) before removing container files unless `LOKI_KEEP_KV_PAGES=1`.
+  and removes files if manager initialization fails; `Drop` drops the manager (closing the
+  container's `OverlappedFile` handle and backend resources) before removing container files
+  unless `LOKI_KEEP_KV_PAGES=1`.
 - Paged batch operations reuse `BatchStepKind::{Kv, Attn}` with a `paged_kv` flag and a
   `BatchBgKey::PagedKv` bind-group key; paged attention backends still iterate the existing batch
   op slots.
@@ -525,12 +644,15 @@ Unicode-scalar completion `text_offset`, LRU `storageBarrier`, and `open_with_li
   scheme that streams sub-page tiles on demand.
 - **I/O is host-mediated and synchronous within the step.** Uploads wait on staging slots and use
   blocking `StagingRing` lifetimes; write-backs copy to a readback buffer and `poll(Wait)` before
-  disk writes. There is no GPU-initiated NVMe path or overlapped prefetch thread in the KV paging
-  path (the separate `page_cache` overlapped pipeline is not wired into inference). The disk tier
-  here uses `loki-io`'s synchronous `AlignedFile`/`IoBatch`/`IoLink` path; the newer native
-  Windows overlapped/IOCP engine (`OverlappedFile`/`OverlappedLink`) and multi-block
-  `OverlappedPageFetcher` live in `loki-io`/`page_cache` and are benchmarked/tested there (see
-  [`NATIVE_IO.md`](NATIVE_IO.md)), not yet wired into `KvPageManager` or the GPU paged pipeline.
+  disk writes. The disk container now uses the native multi-block `OverlappedFile` engine (one
+  overlapped `K`-block request per page; every page of a batch submitted together on Windows IOCP;
+  `LOKI_KV_PAGE_IO=sync` forces the synchronous multi-block fallback; `KvContainer::from_backend`
+  remains a multi-block synchronous seam for in-memory/fault tests), so per-block syscall/copy
+  overhead is gone, but there is still no GPU-initiated NVMe path and no background prefetch
+  thread overlapping disk I/O with GPU compute in the KV paging path. Caller-poll IOCP is
+  single-thread syscall-bound for 4 KiB single-block pages, so 4 KiB-page containers remain slower
+  than the old 32-worker `IoLink` path (16/64 KiB pages win; see [`NATIVE_IO.md`](NATIVE_IO.md)).
+  The separate `page_cache` overlapped prefetch pipeline is still not wired into inference.
 - **Disk container is residency scratch, not a persistent cache across restarts.** Container files
   are unique per process/fingerprint and removed on failure/drop (unless `LOKI_KEEP_KV_PAGES=1`).
   They are preallocated for the full logical KV (`logical_pages * page_bytes`, independent of

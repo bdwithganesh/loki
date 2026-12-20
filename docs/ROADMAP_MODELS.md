@@ -61,6 +61,25 @@ doctests = 477 passing, 2 ignored helpers). Deferred: VNNI/BF16 dot kernels, AVX
 wideners beyond the 5 types, per-type env overrides (auto handles the 9 slower/neutral types),
 real large-model MoE benchmarks, ARM NEON.
 
+**Update - native Windows I/O / paged KV container (`feat/paged-native-io` on master `757bee3`;
+see `docs/NATIVE_IO.md` and `docs/PAGED_KV.md`):** `KvContainer` (paged KV disk tier) now uses
+`OverlappedFile` multi-block page I/O — one `K`-block overlapped request per logical page, all
+pages of a batch submitted together, exact-page `AlignedBuffer`s moved through the batch and
+restored in place (no bounce copy), Windows IOCP by default (`LOKI_KV_PAGE_IO=sync` /
+`OverlappedEngine::SyncFallback` forces synchronous multi-block `AlignedFile`; non-Windows falls
+back automatically), multi-block `BlockBackend` test seam — with identical outputs and `/props`
+`kv_paging` counters vs master and unchanged `.meta`/`LOKI_KEEP_KV_PAGES`/failure semantics.
+Container benchmark Gen5 `C:`: 16 KiB read 911 -> 2,020 MiB/s (2.2x), 64 KiB read 1,013 ->
+5,971 MiB/s (5.9x), 64 KiB write 1,269 -> 3,383 MiB/s (2.7x) over the old 4 KiB `IoLink` path
+(4 KiB pages still favour the 32-worker `IoLink` path). Live Qwen2.5-0.5B RTX 4080: byte-identical
+32-token output across baseline/non-paged/resident/streamed/16 KiB/4 KiB/sync; streamed pool
+1 MiB 64-token bench median 93.9 -> 119.8 tok/s (10.65 -> 8.35 ms/token); 6-slot eviction server
+outputs and `kv_paging` counters identical; snapshot/auto-persist restart parity verified. Full
+workspace: **515 unit/integration tests + 2 doctests (2 ignored helpers)** pass, including 24
+`kv_page` tests (8 new), 9 paged GPU tests with zero skips on the RTX 4080 (clean skip messages
+under `LOKI_GPU_ADAPTER=__no_such_adapter__`), and 74 `loki-io` tests. No MoE fast-path/AVX/par or
+autosave files were touched.
+
 **Update - Phase 2A raw GGML expert storage merged at `9bc5e3f` (see
 `docs/MOE_GPU.md`):** `--moe-expert-format auto|raw|f16|f32|q8_0` selects raw GGML expert pool slots
 (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q4_0`, `Q5_0`; gate/up same type, down any supported raw type,
