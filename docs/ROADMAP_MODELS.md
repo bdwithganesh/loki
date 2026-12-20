@@ -39,6 +39,28 @@ KV, chunks/tails, speculative verify, prompt cache and snapshots. Synthetic Q4_K
 adapters, exact multi-token quant row-reuse for MoE prefill, raw K-quant WGSL GPU expert kernels
 for types beyond Phase 2A below, device-side routing, disk expert tier.
 
+**Update - CPU AVX-512 acceleration on `feat/avx512` (see `docs/CPU_AVX512.md`):** runtime-dispatched
+AVX-512/AVX2+FMA kernels (AVX-512 requires `avx512f`/`avx512bw`/`avx512dq`/`avx512vl` + AVX2/FMA,
+`LOKI_SIMD=avx512|avx2|scalar` override; MSRV Rust 1.89+) cover all 34 SIMD GGML types (28
+block-quantized + 6 element-wise). Auto AVX-512 mode keeps 512-bit kernels for hot types but routes
+9 measured neutral/slower types (`NVFP4`, `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ1_M`, `F16`, `BF16`,
+`I16`, `I32`) to AVX2; `LOKI_SIMD=avx512` forces all 34 onto AVX-512 (`simd_backend_for(ty)` reports
+the choice). Bit-exact AVX-512 dequant wideners for Q4_0/Q5_0/Q8_0/Q4_K/Q6_K are 1.49-2.31x faster;
+an AVX-512 f32 batch-dot variant is at near parity on Zen 4 (no standalone prefill gain claimed).
+Per-type dot microbench (working set row+x <=256 KiB, combined row+4*n bytes/s): Q4_K 1.88x,
+Q5_K 2.33x, Q6_K 1.64x, Q8_0 1.76x, Q4_0 1.81x, IQ4_NL 1.80x; 27 of 34 types >=1.00x and 7 below
+1.00x (nvfp4 0.95x, iq2_xxs 0.94x, iq2_xs 0.95x, iq3_xxs 0.85x, iq1_m 0.89x, bf16 0.998x, i32
+0.99x). Dense Qwen2.5-0.5B Q4_K_M CPU decode (two alternating trials, trial-mean): baseline 86.97
+tok/s vs auto **107.16 tok/s** (1.23x) and forced avx512 106.14 (1.22x); avx2 85.88. Synthetic Q4_K
+MoE fixture (147/64 tokens, synthetic only): baseline 48.14/28.14 ms vs auto **41.30/24.79 ms**
+(1.17x prefill / 1.14x decode) and forced avx512 40.23/24.96 ms. Greedy CPU outputs byte-identical
+across baseline/auto/avx2/avx512 on Qwen2.5-0.5B, Qwen3-0.6B, SmolLM2-135M and the synthetic MoE
+fixture; GPU output unchanged; full workspace passes under default auto, `LOKI_SIMD=avx2`, and
+`LOKI_SIMD=scalar` with env override isolated in a subprocess test (475 unit/integration + 2
+doctests = 477 passing, 2 ignored helpers). Deferred: VNNI/BF16 dot kernels, AVX-512 dequant
+wideners beyond the 5 types, per-type env overrides (auto handles the 9 slower/neutral types),
+real large-model MoE benchmarks, ARM NEON.
+
 **Update - Phase 2A raw GGML expert storage merged at `9bc5e3f` (see
 `docs/MOE_GPU.md`):** `--moe-expert-format auto|raw|f16|f32|q8_0` selects raw GGML expert pool slots
 (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q4_0`, `Q5_0`; gate/up same type, down any supported raw type,
@@ -131,7 +153,7 @@ unchanged.
 4. Optimization priorities (all-MoE target set): **MoE hybrid GPU + expert cache tiering**
    (GPU-resident attention/router + expert weights in host RAM/`loki-io` disk pages, LRU/pinned
    hot experts, batched expert matmuls, prefetch overlapped with compute), paged KV cache,
-   quant kernels (AVX2 + WGSL) for expert/attention quant types, continuous batching,
+   quant kernels (AVX-512/AVX2 + WGSL) for expert/attention quant types, continuous batching,
    speculative decode, low-bit MoE/attention kernels where applicable, runtime planning for
    16 GB VRAM (RTX 4080) with 100 GB host RAM + NVMe disk tier. CPU MoE already has bit-exact
    grouped batch prefill/verify/hybrid-prefix and fused decode (`docs/MOE_CPU.md`); real-model
@@ -151,7 +173,7 @@ Planned packaging targets (to refine when we get there):
 |---|---|---|
 | **Windows** | `.msi` (WiX) and/or NSIS `.exe`, portable zip; optional winget manifest | Primary dev machine (x86_64-pc-windows-gnu/MSVC); `loki-io` uses Windows `FILE_FLAG_NO_BUFFERING` + handle pool; wgpu Vulkan/DX12. |
 | **Linux** | `.deb`, `.rpm`, `.tar.gz`, optional AppImage | `loki-io` falls back to std positional I/O on Unix (no `O_DIRECT` without libc/FFI); wgpu Vulkan. |
-| **macOS** | `.pkg` and/or `.dmg` (universal or separate arm64/x86_64), optional Homebrew formula | wgpu Metal backend; Apple Silicon needs aarch64 CPU path (AVX2 kernels are x86_64-only — add NEON/scalar fallback); `loki-io` buffered/positional fallback. |
+| **macOS** | `.pkg` and/or `.dmg` (universal or separate arm64/x86_64), optional Homebrew formula | wgpu Metal backend; Apple Silicon needs aarch64 CPU path (AVX-512/AVX2 kernels are x86_64-only - add NEON/scalar fallback); `loki-io` buffered/positional fallback. |
 
 Also needed for installers: release build/signing/notarization steps (Windows Authenticode,
 Apple codesign/notarize, Linux package signing), CI matrix builds, version metadata, `loki`

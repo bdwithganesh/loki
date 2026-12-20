@@ -4,7 +4,7 @@ use std::f64::consts::PI;
 use std::sync::Arc;
 
 use half::f16;
-use loki_gguf::quant::{dequantize_row, dot_row, dot_simd_supported};
+use loki_gguf::quant::{dequantize_row, dot_row, dot_simd_supported, simd_backend, SimdBackend};
 use loki_gguf::{GgmlType, GgufFile};
 use rayon::prelude::*;
 
@@ -606,18 +606,6 @@ impl BatchScratch {
             attn_v_f32: vec![0.0; mul(capacity, cfg.value_len, "batch attn_v_f32")?],
         })
     }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn has_avx2_fma() -> bool {
-    std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-#[inline]
-fn has_avx2_fma() -> bool {
-    false
 }
 
 /// Whether `dot_row` dispatches to the fused SIMD dequant+dot kernels.
@@ -1493,20 +1481,85 @@ unsafe fn dot_f32_row_avx2(weights: &[f32], x: &[f32]) -> f32 {
     acc
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
+unsafe fn dot_f32_row_avx512(weights: &[f32], x: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(weights.len(), x.len());
+    let n = weights.len();
+    let wp = weights.as_ptr();
+    let xp = x.as_ptr();
+    let mut acc0 = _mm512_setzero_ps();
+    let mut acc1 = _mm512_setzero_ps();
+    let mut acc2 = _mm512_setzero_ps();
+    let mut acc3 = _mm512_setzero_ps();
+    let mut i = 0usize;
+    while i + 64 <= n {
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(i)), _mm512_loadu_ps(xp.add(i)), acc0);
+        acc1 = _mm512_fmadd_ps(
+            _mm512_loadu_ps(wp.add(i + 16)),
+            _mm512_loadu_ps(xp.add(i + 16)),
+            acc1,
+        );
+        acc2 = _mm512_fmadd_ps(
+            _mm512_loadu_ps(wp.add(i + 32)),
+            _mm512_loadu_ps(xp.add(i + 32)),
+            acc2,
+        );
+        acc3 = _mm512_fmadd_ps(
+            _mm512_loadu_ps(wp.add(i + 48)),
+            _mm512_loadu_ps(xp.add(i + 48)),
+            acc3,
+        );
+        i += 64;
+    }
+    if i + 16 <= n {
+        acc0 = _mm512_fmadd_ps(_mm512_loadu_ps(wp.add(i)), _mm512_loadu_ps(xp.add(i)), acc0);
+        i += 16;
+    }
+    let sum = _mm512_add_ps(_mm512_add_ps(acc0, acc1), _mm512_add_ps(acc2, acc3));
+    let lo = _mm512_castps512_ps256(sum);
+    let hi = _mm512_extractf32x8_ps::<1>(sum);
+    let sum = _mm256_add_ps(lo, hi);
+    let lo = _mm256_castps256_ps128(sum);
+    let hi = _mm256_extractf128_ps::<1>(sum);
+    let s4 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(s4);
+    let s2 = _mm_add_ps(s4, shuf);
+    let hi2 = _mm_movehl_ps(s2, s2);
+    let total = _mm_add_ss(s2, hi2);
+    let mut acc = _mm_cvtss_f32(total);
+    while i < n {
+        acc += *wp.add(i) * *xp.add(i);
+        i += 1;
+    }
+    acc
+}
+
 type DotF32Fn = unsafe fn(&[f32], &[f32]) -> f32;
 
 unsafe fn dot_f32_row_scalar_entry(weights: &[f32], x: &[f32]) -> f32 {
     dot_f32_row(weights, x)
 }
 
-fn select_dot_f32_fn() -> DotF32Fn {
+fn select_dot_f32_fn_for(backend: SimdBackend) -> DotF32Fn {
     #[cfg(target_arch = "x86_64")]
     {
-        if has_avx2_fma() {
-            return dot_f32_row_avx2;
+        match backend {
+            SimdBackend::Avx512 => return dot_f32_row_avx512,
+            SimdBackend::Avx2 => return dot_f32_row_avx2,
+            SimdBackend::Scalar => {}
         }
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = backend;
+    }
     dot_f32_row_scalar_entry
+}
+
+fn select_dot_f32_fn() -> DotF32Fn {
+    select_dot_f32_fn_for(simd_backend())
 }
 
 /// Batched matrix-vector product over `batch` tokens sharing one weight read.
@@ -1634,7 +1687,7 @@ fn matmul_batch_view(
     // the sequential matvec path there so short prompts do not regress.
     // Speculative verification opts into `prefer_reuse` so even a handful of
     // candidate rows share one dequantized weight read.
-    if !prefer_reuse && batch < 8 && dot_row_uses_simd(ty) && has_avx2_fma() {
+    if !prefer_reuse && batch < 8 && dot_row_uses_simd(ty) {
         for b in 0..batch {
             matvec_view(
                 view,
@@ -2592,6 +2645,7 @@ mod tests {
         if !(std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("fma"))
         {
+            eprintln!("skipping dot_avx2_matches_scalar: CPU lacks AVX2+FMA");
             return;
         }
         for &n in &[1usize, 3, 7, 8, 15, 16, 17, 31, 256, 896] {
@@ -2606,6 +2660,66 @@ mod tests {
                 (scalar - avx).abs()
             );
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn dot_avx512_matches_scalar() {
+        if !(std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512dq")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma"))
+        {
+            eprintln!("skipping dot_avx512_matches_scalar: CPU lacks the AVX-512 feature set");
+            return;
+        }
+        for &n in &[
+            1usize, 3, 7, 8, 15, 16, 17, 31, 63, 64, 65, 127, 128, 129, 256, 896,
+        ] {
+            let w = make_values(n, 7);
+            let x = make_values(n, 8);
+            let scalar = dot_f32_row(&w, &x);
+            let avx = unsafe { dot_f32_row_avx512(&w, &x) };
+            let tol = 1e-4 * (1.0 + scalar.abs());
+            assert!(
+                (scalar - avx).abs() <= tol,
+                "n={n}: scalar {scalar} avx512 {avx} diff {}",
+                (scalar - avx).abs()
+            );
+        }
+    }
+
+    #[test]
+    fn select_dot_f32_fn_maps_backend() {
+        fn addr(f: DotF32Fn) -> usize {
+            f as usize
+        }
+        let scalar = select_dot_f32_fn_for(SimdBackend::Scalar) as usize;
+        assert_eq!(scalar, addr(dot_f32_row_scalar_entry));
+        #[cfg(target_arch = "x86_64")]
+        {
+            let avx2 = select_dot_f32_fn_for(SimdBackend::Avx2) as usize;
+            assert_eq!(avx2, addr(dot_f32_row_avx2));
+            let avx512 = select_dot_f32_fn_for(SimdBackend::Avx512) as usize;
+            assert_eq!(avx512, addr(dot_f32_row_avx512));
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            assert_eq!(
+                select_dot_f32_fn_for(SimdBackend::Avx2) as usize,
+                addr(dot_f32_row_scalar_entry)
+            );
+            assert_eq!(
+                select_dot_f32_fn_for(SimdBackend::Avx512) as usize,
+                addr(dot_f32_row_scalar_entry)
+            );
+        }
+        assert_eq!(
+            select_dot_f32_fn() as usize,
+            select_dot_f32_fn_for(simd_backend()) as usize
+        );
     }
 
     #[test]
