@@ -1,0 +1,348 @@
+# MoE Hybrid GPU Execution + Expert Cache Tiering — Phase 1 Blueprint
+
+Design for Loki (pure-Rust GGUF engine, wgpu 0.20/WGSL, Windows 11 + RTX 4080 16 GB, 100 GB RAM,
+NVMe). Target: MoE models (`qwen3moe`, `mixtral` now; later real target files DeepSeek /
+MiMo-V2.6-Flash / MiniMax-M3.1-Flash / GLM-5.3-Flash / Qwen4-35B-A3B once formats are known).
+Current MoE is CPU-only; GPU backend rejects `is_moe`.
+
+## Scope (Phase 1, one agent worktree)
+
+**MoE GPU execution + host-authoritative GPU expert cache backed by the GGUF mmap**, for
+existing `qwen3moe`/`mixtral` semantics and existing GPU weight formats `f16`/`f32`/`q8_0`:
+
+- Host-orchestrated routing per layer: GPU router matvec → readback `n_expert` logits →
+  shared Rust routing (`moe::route_logits`/`plan_layer_routes`, identical to CPU semantics) →
+  LRU expert cache in a globally shared GPU pool (sharded buffers, slot-addressed WGSL expert
+  kernels) → misses packed from GGUF mmap to GPU format and uploaded via `queue.write_buffer`.
+- Works for: solo decode, `prefill_tokens` chunked (tokens grouped by expert per chunk so each
+  expert uploads once), `verify_tokens` (speculative verify rows), hybrid GPU suffix
+  (`--gpu-layers N`), f16/int8 KV, multi-slot concurrency (cache mutex serializes waves; MD/coordinator
+  disabled for MoE), KV slot snapshots/prompt cache (unchanged).
+- Explicit clear errors for: paged KV (`--kv-page-dir`) + MoE in Phase 1; shared-expert tensors
+  (already rejected by `validate_model`); unsupported GPU weight widths (e.g. q8_0 requires
+  cols % 32 == 0, f16 requires even cols).
+- Deferred: raw K-quant WGSL expert kernels (Q4_K/Q6_K/...), device-side routing/resident fast
+  path, MD multi-slot batching for MoE, prefetch/prediction, disk tier (`--moe-expert-dir`),
+  CPU MoE AVX2/grouped-prefill optimizations, real-arch adapters (shared experts, sigmoid/group
+  routing, MLA, dense lead layers, per-layer expert widths, etc.).
+
+### Parity contract
+1. **Cache invariance (bit-exact):** same model/device/KV type/execution mode → GPU MoE logits
+   bit-identical for any cache size ≥ 1 slot, including forced eviction/reload every access and
+   multi-wave steps (same kernels/order/packed weights).
+2. CPU remains semantic oracle via shared `route_logits`; CPU↔GPU not claimed bit-exact
+   (different FP reductions/weights formats); synthetic tests assert greedy-token parity on
+   well-conditioned fixtures and logits within tolerance.
+3. Eviction/reload uses same per-row packing as dense weights (`dequantize_row_simd`/row →
+   f16/f32/q8_0 pack) so resident expert bytes == fresh upload bytes.
+
+## Verified current facts (at master ~`04cc1f4`)
+
+- Supported archs: `llama, mistral, qwen2, qwen3, qwen3moe, mixtral` (`config.rs:8-9`);
+  `ModelConfig` MoE fields `n_expert, n_expert_used, n_ff_expert` (`config.rs:241-243`),
+  `is_moe()` (`250-252`). Metadata keys `<arch>.expert_count`, `<arch>.expert_used_count`
+  (default 1, validated 1..=n_expert), `<arch>.expert_feed_forward_length`;
+  `<arch>.feed_forward_length` defaults to `n_ff_expert` (`config.rs:559-586`). No shared
+  expert / per-layer layout / gating function / expert scales read.
+- `validate_model` (`weights.rs:111-171`) for `is_moe` requires `blk.N.ffn_gate_inp.weight`
+  `[n_embd,n_expert]`, `ffn_gate_exps` `[n_embd,n_ff_expert,n_expert]`, `ffn_up_exps`,
+  `ffn_down_exps` `[n_ff_expert,n_embd,n_expert]`; rejects `ffn_*_shexp.weight`; dense
+  `ffn_{gate,up,down}.weight` not required for MoE layers.
+- ggml layout: `TensorInfo::cols()=dims[0]`, `rows()=product(dims[1..])`; `GgufFile::matrix`
+  flattens `[ne0,ne1,ne2]` to rows=`n_ff_expert*n_expert`/cols=`n_embd` (down rows=`n_embd*n_expert`, cols=`n_ff_expert`).
+  `GgufFile` mmap-backed; `tensor_bytes_of` slices.
+- CPU MoE (`forward.rs` `forward_layers` ~2007-2204): router matvec on `ffn_norm` state →
+  `softmax_in_place` over all n_expert → rank descending `sort_unstable_by` → truncate
+  topk=`n_expert_used.min(n_expert)` → renormalize top-k weights by their sum. Expert loop
+  sequential ranked top-k: gate/up rows `[e*ffe..(e+1)*ffe)` of flattened `[ne*ffe,n_embd]`,
+  `silu(gate)*up`, down rows `[e*n_embd..(e+1)*n_embd)` of `[ne*n_embd,ffe]`, accumulate
+  `ffn_out[i] += w*expert_tmp[i]` in ranked order; post-FFN residual add. `matvec_view` →
+  `dot_row` (AVX2/quant SIMD kernels, row-parallel ≥128 KiB via `par`). Same routing rule for
+  both archs (no per-arch branch). Prefill/verify/forward_prefix_hidden_batch fall back to
+  per-token for MoE; `run_batch_chunk` asserts `!is_moe`.
+- GPU (`gpu.rs`): `GpuShared::new` rejects MoE (~2252); weights `Vec<wgpu::Buffer>` via
+  `weight_index: HashMap<String,usize>`, dense suffixes `attn_{q,k,v,output}` +
+  `ffn_{gate,up,down}` per GPU layer + embd/head, dequant whole tensor then pack to
+  `GpuWeightFormat` (`F16/F32/Q8_0`: q8_0 = 32-value blocks, 8 words packed i8 + 1 f32 word
+  `scale*127`; width constraints: F16 even cols, Q8_0 cols%32==0).
+- Bind-group layout `bgl` bindings 0 act(rw),1 aux(ro f32),2 params(uniform),3 state(uniform),
+  4 weight ro,5 kv rw,6/7 extra ro weights. `StepKind::{Matvec,Qkv,RmsNorm,QkNorm,Embed,RopeKv,Attn,GateUp,ResNorm}`.
+  Runner fields: `act` (ActLayout), `staging` (logits readback), `pre_step/layer_steps/out_steps`,
+  `batch: Option<BatchRunner>` with `BatchLayout`, per-op `BatchOp` + `BatchBgKey`, uniform
+  params arena (stride `max(64, min_uniform_buffer_offset_alignment)`).
+- `prefill_chunk` encodes embed/pre/all layer_ops + copy last norm + out_steps + logits copy,
+  submits once, reads logits. `verify_tokens` encodes b rows into `layout.logits`, copies
+  `b*n_vocab*4`. MD multi-slot batching (`MdResources`, `try_enable_md`) only dense full-GPU
+  non-paged.
+- Planner `planner.rs`: `LAYER_WEIGHT_SUFFIXES` dense-only; `build_input` loops suffixes per
+  layer (would fail MoE `MissingTensor`); `ff = n_ff.max(n_ff_expert)`; `plan_gpu_layers`.
+- `GpuShared::new` / `create_gpu_runners*` signatures currently do not get GGUF source; CPU
+  runner holds `Arc<GgufFile>`.
+- Engine: `EngineOptions` explicit struct literals at `generate.rs` tests + CLI `load_model` +
+  serve `state.rs` / `lib.rs` tests; `load_gpu_backends`, `Engine::load` paging validation
+  (`validate_paging_options`), `Engine::kv_paging_stats` → `/props` `kv_paging`; CLI global
+  flags in `loki-cli/src/main.rs`; `ServerConfig` in `loki-serve/src/state.rs`.
+
+## Architecture
+
+### 1. Routing (`crates/loki-engine/src/moe.rs`, pure Rust, no wgpu)
+```rust
+pub(crate) fn softmax_in_place(v: &mut [f32]); // moved verbatim from forward.rs
+/// Mutates logits in place (softmax), ranks descending with deterministic tie-break on lower
+/// expert index, truncates top_k, renormalizes by sum. Writes (expert, weight) pairs.
+pub(crate) fn route_logits(logits: &mut [f32], top_k: usize, out: &mut Vec<(u32, f32)>);
+
+pub(crate) struct MoeExpertGroup { pub expert: u32, pub pair_start: u32, pub pair_len: u32 }
+pub(crate) struct MoeLayerRoutes {
+    pub topk: u32, pub tokens: u32, pub pairs: u32,
+    pub token_ids: Vec<u32>, // len pairs, grouped by expert then ascending token
+    pub pair_of: Vec<u32>,   // len pairs, indexed [t*topk + k] -> grouped pair index
+    pub weights: Vec<f32>,   // len pairs, indexed [t*topk + k] -> normalized weight
+    pub groups: Vec<MoeExpertGroup>, // ascending expert
+}
+pub(crate) fn plan_layer_routes(router_logits: &[f32], tokens: usize, n_expert: usize, top_k: usize) -> MoeLayerRoutes;
+```
+CPU `forward.rs` replaces its routing block with `route_logits` (add `routes` to `Scratch`);
+remove local softmax. Non-tied logits identical to old behavior.
+
+### 2. Expert slot layout, cache plan, LRU, packing (`crates/loki-engine/src/moe_cache.rs`, pure Rust)
+```rust
+pub(crate) struct ExpertSlotLayout {
+    pub row_words_embd: u32, pub row_words_ff: u32,
+    pub gate_words: u32, pub up_words: u32, pub down_words: u32,
+    pub slot_words: u32, pub slot_bytes: u64,
+}
+// new(): validate width constraints (F16 even e & ffe; Q8_0 e%32==0 & ffe%32==0; F32 any);
+// gate/up rows = n_ff_expert × row_words(e); down rows = n_embd × row_words(ffe).
+pub(crate) struct MoePoolLimits { pub max_buffer_size: u64, pub max_storage_binding_size: u64 }
+pub(crate) const MAX_MOE_SHARDS: u32 = 16;
+pub(crate) struct MoeCachePlan { layout, shards, slots_per_shard, total_slots, shard_bytes, total_bytes, keys, gpu_layers, n_expert }
+/// wanted = min(cache_budget/slot_bytes, keys); cap_per_shard = min(limits)/slot_bytes;
+/// shards = ceil(wanted/cap_per_shard) <= MAX_MOE_SHARDS; slots_per_shard = ceil(wanted/shards);
+/// total_slots = shards*slots_per_shard.
+pub(crate) fn plan_expert_cache(cfg, fmt, gpu_layers, cache_budget_bytes, limits) -> Result<MoeCachePlan, String>;
+pub struct MoeCacheStats { slots, shards, keys, resident, hits, misses, evictions, uploads, uploaded_bytes, waves } // serde
+pub(crate) struct MoeSlot { shard, local } ; pub(crate) struct MoeMiss { key, shard, local }
+pub(crate) struct ExpertCache { /* key_slot[keys], slot_key[slots], prev/next, lru head/tail,
+   free_slots, pool pins per wave, wave_gen, stats */ }
+// acquire_wave(keys distinct, len <= total_slots): hit -> touch MRU; miss -> take free slot or
+// evict LRU unpinned slot (never pinned in this wave), insert MRU, pin for wave, record miss.
+pub(crate) fn pack_expert(cfg, fmt, layout, expert, gate, up, down, dst: &mut [u8]) -> Result<(), EngineError>;
+```
+- Key space: local GPU layer `idx = l - first_layer`; `key = idx * n_expert + expert`.
+  Upload map: `idx = key / n_expert`, `l = first_layer + idx`.
+- Rows packed with shared row helpers matching dense GPU format exactly (factor a
+  `pack_q8_0_row` reused by `gpu.rs::quantize_q8_0`); parallel over rows (`rayon` or existing
+  pattern, threshold-guarded).
+- **Wave algorithm (cache can be smaller than one layer's unique experts, even 1 slot):**
+  split `groups` into waves of ≤ `wave_cap` groups where `wave_cap = min(total_slots,
+  uniform-arena capacity, sensible dispatch cap)` — **IMPORTANT:** cap wave size by
+  `max_uniform_buffer_binding_size` (each group needs 2 param slots × `param_stride`; plus
+  combine), e.g. `wave_cap = max(1, (max_uniform_buffer_binding_size / param_stride - 1) / 2)`
+  capped by total_slots; do NOT build an arena for all `total_slots` groups blindly.
+  Per wave under cache mutex: `acquire_wave` (pins wave slots) → pack+`queue.write_buffer`
+  misses → encode gate_up/down per group → (last wave) combine → submit; release.
+  Queue ordering makes slot reuse after eviction safe; host mmap is read-only source (no
+  write-back). On pack error poison cache state so later calls error (fail-stop).
+- `acquire_wave` pins each acquired slot for the wave so earlier keys in the same wave cannot
+  be evicted by later keys; victim selection must skip wave-pinned slots.
+
+### 3. GPU resources & kernels (`crates/loki-engine/src/gpu_moe.rs`, included from `gpu.rs` as `#[path="gpu_moe.rs"] mod moe_gpu;`)
+**Shared `GpuShared.moe: Option<GpuMoe>`:**
+- `MoePipelines { gate_up, down, combine }` compiled from `weight_format`:
+  `shaders/moe_gate_up_{f16,f32,q8}.wgsl`, `moe_down_{f16,f32,q8}.wgsl`, `moe_combine.wgsl`.
+- `shards: Vec<wgpu::Buffer>` (STORAGE|COPY_DST, `shard_bytes`), `plan`, `source: Arc<GgufFile>`,
+  `state: Mutex<MoeCacheState { experts: ExpertCache, pack_scratch: Vec<u8>, poisoned: Option<String> }>`,
+  `first_layer`, `gpu_layers`, `n_expert`.
+- New bind group layout `moe_bgl` for expert kernels (6 bindings): 0 `act` (rw storage),
+  1 `route` (ro storage u32), 2 params (uniform, dynamic offset, 64 B), 3 `pool` (ro storage,
+  a shard), 4 `moe_act` (rw f32), 5 `moe_tmp` (rw f32). Check `limits.max_storage_buffers_per_shader_stage >= 4`.
+- Params structs 64 B (`#[repr(C)] Pod`, `size_of==64` tests, mirrored field-for-field WGSL):
+  - `MoeGateUpParams { rows: u32, cols: u32, in_off: u32, out_off: u32, gate_off: u32, up_off: u32, pair_start: u32, pair_len: u32, token_ids_off: u32, _p0.._p6 }`
+  - `MoeDownParams { rows: u32, cols: u32, down_off: u32, pair_start: u32, pair_len: u32, _p0.._p10 }`
+  - `MoeCombineParams { n_embd: u32, out_off: u32, topk: u32, tokens: u32, map_off: u32, w_off: u32, _p0.._p9 }`
+  Offsets are f32 element offsets into `act`/`moe_act`/`moe_tmp`; pool offsets are u32 words.
+
+**Per-runner `GpuRunner.moe: Option<MoeRunnerState>`:**
+- `route: Buffer` (`u32`, 3*pairs_cap words: `[token_ids | pair_of | weights bits]`),
+  `moe_act: Buffer` (`f32, pairs_cap * n_ff_expert`), `moe_tmp: Buffer` (`f32, pairs_cap * n_embd`),
+  `params: Buffer` (`UNIFORM|COPY_DST`, `param_stride * max_wave_params`), `router_staging: Buffer`
+  (`MAP_READ|COPY_DST`, `BATCH_MAX * n_expert * 4`), `pairs_cap = BATCH_MAX * topk`,
+  `max_unique = min(n_expert, BATCH_MAX*topk)`, `decode_bgs: Vec<BindGroup>` per shard
+  (bindings act=runner.act, route, params, pool=shards[s], moe_act, moe_tmp),
+  `batch_bgs: Vec<BindGroup>` per shard using `batch.act` (empty if no batch).
+  `map_off = pairs_cap`, `w_off = 2*pairs_cap`, `token_ids_off = 0`.
+- WGSL kernels (same thread count/reduction order as dense kernels: 256 threads, tree reduce):
+  1. `moe_gate_up_{f16,f32,q8}.wgsl`: grid `(rows, 1, pair_len)` or `(rows, ceil, pair_len)`
+     row-tiled like dense gate_up; workgroup computes output row `row` for pair
+     `pair = pair_start + gz`: `tok = route[token_ids_off + pair]`; input `act[in_off + tok*cols..]`;
+     gate weights `pool[gate_off + row*row_words + ...]`, up `pool[up_off + row*row_words + ...]`;
+     `moe_act[pair*rows + row] = silu(g)*u`.
+  2. `moe_down_{f16,f32,q8}.wgsl`: workgroup `(row, gz)` over `rows = n_embd`, `cols = ffe`:
+     dot `pool[down_off + row*row_words + ...]` with `moe_act[(pair_start+gz)*cols + ...]`,
+     write `moe_tmp[(pair_start+gz)*rows + row]`.
+  3. `moe_combine.wgsl`: one workgroup per token `t`, 256 threads over `i < n_embd`:
+     `acc=0; for k in 0..topk { p = route[map_off + t*topk + k]; w = bitcast<f32>(route[w_off + t*topk + k]); acc += w * moe_tmp[p*n_embd + i]; }`
+     `act[out_off + t*n_embd + i] = acc` — ranked order matching CPU accumulation.
+
+**Dispatch `run_moe_ffn(layer_idx, tokens, routes, batch_mode, in_off, ffn_out_off)`**:
+1. `queue.write_buffer(route, 0, token_ids ++ pair_of ++ weights_bits)` (once per layer/index).
+2. For each wave of groups (≤ wave_cap): lock state (poison check), `acquire_wave(keys)` →
+   for each miss pack into `slot_bytes` scratch & `queue.write_buffer(shards[miss.shard],
+   miss.local*slot_bytes, scratch)`; build params arena for wave (gate_up+down per group;
+   combine params only on last wave) → one encoder/compute pass dispatch with dynamic offsets;
+   submit; release lock.
+3. `act` regions: router logits written by router matvec (`act.router`), retained across
+   `run_moe_ffn`; `ffn_out` written by combine.
+
+**Solo decode `forward_moe_core(pos, need_logits, from_hidden)`** per GPU layer `idx`:
+1. New encoder: (idx==0: embed + `pre_steps` or from_hidden copy) + `layer_attn` steps
+   (QKV→…→ResNorm(ffn_norm) producing `act.norm`) + pending previous layer's post ResNorm
+   (if any) ordered before this layer's attn? Careful ordering: post-FFN ResNorm of layer
+   idx−1 adds `ffn_out` to residual and produces `act.norm` for layer idx; place it at start
+   of layer idx's encoder before attn; initial pre_steps handle layer 0 norm; final post of
+   last layer goes in final encoder) + router matvec `StepKind::Matvec { rows: n_expert,
+   cols: n_embd, in_off: act_layout.norm, out_off: act_layout.router, bias: NO_BIAS }`
+   (weight = per-layer `ffn_gate_inp.weight`) + `copy_buffer_to_buffer` router logits →
+   `router_staging`; submit.
+2. Blocking map `router_staging` (`n_expert*4`), `plan_layer_routes(&logits, 1, n_expert, topk)`.
+3. `run_moe_ffn(idx, 1, &routes, false, act_layout.norm, act_layout.ffn_out)` (mask `need_logits`
+   irrelevant until final).
+4. Final: post ResNorm of last layer + `out_steps` + logits→staging copy; submit; set
+   `self.pos = pos + 1`; `read_logits()` if `need_logits`; on read failure roll back `pos`.
+`forward()` branches to MoE when `cfg.is_moe()`; `forward_from_hidden` (hybrid) calls
+`forward_moe_core` with the hidden input.
+
+**Batch prefill/verify `prefill_chunk_moe` / `verify_tokens_moe`** (requires `self.batch`;
+MD disabled for MoE):
+1. Write `BatchState{start_pos, tokens: b, kv_off: self.kv_slot_off}` + tokens buf.
+2. Per GPU layer idx: encoder: pending post op from prev layer → (idx==0: `ops_embed`, `ops_pre`)
+   → batch attention prefix ops incl. ResNorm(ffn_norm) → router batch op
+   (`BatchStepKind::Matvec` rows=n_expert, cols=n_embd, in_off=batch_layout.norm,
+   out_off=batch_layout.router, weight router) → copy `b*n_expert*4` → `router_staging`;
+   submit; blocking read; `plan_layer_routes(&logits, b, n_expert, topk)`;
+   `run_moe_ffn(idx, b, &routes, true, batch_layout.norm, batch_layout.ffn_out)`; remember
+   pending post op for layer idx.
+3. Final encoder: pending post of last layer → prefill (`ops_copy` last token into solo act.norm
+   → `out_steps` → logits copy → staging → read_logits) or verify (`ops_head` batch vocab →
+   `b*n_vocab*4` copy → staging → `read_logits_rows(b)`); submit; `self.pos = start_pos + b`.
+- `BatchRunner` additions: `router_ops: Vec<BatchOp>` (per layer), `post_ops: Vec<Vec<BatchOp>>`
+  (per layer single ResNorm), `is_moe: bool`; `BatchLayout.router: u32` (`BATCH_MAX*n_expert`
+  floats when MoE else 0); `ActLayout.router: u32` (`n_expert` floats when MoE else 0).
+- `try_enable_md` returns immediately if `cfg.is_moe()` (legacy per-slot KV runners; slots
+  share `Arc<GpuShared>` and cache mutex; safe).
+
+### 4. Engine / planner / CLI / serve
+- `GpuShared::new` / `create_gpu_runners*` take `gguf: &Arc<GgufFile>` (retain `source` when
+  MoE); remove `is_moe` rejection; reject `cfg.is_moe() && paging.is_some()` with clear
+  `EngineError::KvPaging`; per-layer GPU weight list for MoE: `attn_q, attn_k, attn_v,
+  attn_output, ffn_gate_inp` (no dense ffn); `ff = max(n_ff, n_ff_expert)`; create `GpuMoe`
+  after device creation with budget; backend label includes cache slots/sharding.
+- `planner.rs`: MoE-aware `build_input` (suffix list + router tensor), MoE scratch estimates
+  (`router` float regions, router_staging, route/moe_act/moe_tmp/params buffers), new:
+  `plan_moe_cache_bytes(gguf, cfg, capacity, slots, fmt, kv_type, gpu_layers, budget_mib,
+  requested_mib) -> Result<u64, EngineError>`: explicit `Some(m)`: m==0 error/disable, else
+  m MiB; `None`: usable = floor(budget * 100/(100+VRAM_HEADROOM_PERCENT)); remaining =
+  usable - dense_subtotal; error if < slot_bytes naming flags (`--vram-budget-mib`,
+  `--moe-expert-cache-mib`, `--device cpu`).
+- `EngineOptions` new field `moe_expert_cache_mib: Option<u64>`. `load_gpu_backends`: if MoE
+  and GPU layers>0: `Some(0)` → error for Device::Gpu / fall through to CPU for Auto; else
+  compute budget via `plan_moe_cache_bytes` (using `options.vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB)`)
+  and pass into runner creation. Update all EngineOptions literals.
+- `Engine::load`: `if paging.is_some() && config.is_moe()` → clear `KvPaging` error. `Inner`
+  keeps `moe_shared: Option<Arc<GpuShared>>` (cfg gpu) and `Engine::moe_cache_stats() ->
+  Option<MoeCacheStats>` (locks cache state briefly; include poisoned error if poisoned).
+- CLI global flag `--moe-expert-cache-mib <MIB>` env `LOKI_MOE_EXPERT_CACHE_MIB` (u64 MiB,
+  overflow checked; 0 = disable GPU MoE), `RuntimeFlags`, pass to EngineOptions/`cmd_serve`.
+- Serve `ServerConfig.moe_expert_cache_mib: Option<u64>` default None; `/props` adds
+  `"moe_cache"` when `engine.moe_cache_stats()` Some (omit for CPU/dense). Update test
+  literals; add `/props` presence/absence tests.
+- Docs: new `docs/MOE_GPU.md` (design, flags, cache/wave algorithm, stats, limits, test
+  results, deferred phases); update `docs/PORTING.md`, `README.md`, `docs/ROADMAP_MODELS.md`
+  (MoE status), test counts.
+
+## Files
+**New:** `engine/src/moe.rs`, `engine/src/moe_cache.rs`, `engine/src/gpu_moe.rs`,
+`engine/src/shaders/moe_gate_up_{f16,f32,q8}.wgsl`,
+`engine/src/shaders/moe_down_{f16,f32,q8}.wgsl`, `engine/src/shaders/moe_combine.wgsl`,
+`engine/src/test_support.rs` (`#[cfg(test)]` tiny MoE GGUF builder), optional
+`examples/moe_cache_bench.rs`, `docs/MOE_GPU.md`.
+**Modify:** engine `lib.rs`, `forward.rs`, `gpu.rs`, `generate.rs`, `planner.rs`; CLI
+`main.rs`; serve `state.rs`, `compat.rs`, `lib.rs`; docs `README.md`, `docs/PORTING.md`,
+`docs/ROADMAP_MODELS.md`.
+**Avoid conflicts:** master now has paged KV (`kv_page.rs`, `gpu_paged.rs`, `kv_page` tests,
+paged flags); preserve all paged/dense behavior; do not edit paged files except where engine
+interfaces require (e.g. `load_gpu_backends` signature callers, `EngineOptions` literals,
+`generate.rs` validation); non-paged dense path must stay bit-identical/perf unchanged.
+
+## Ordered steps
+1. `moe.rs` + refactor `forward.rs` MoE block to shared routing; tests pass.
+2. `moe_cache.rs`: layout, plan, ExpertCache, pack_expert (+ factor q8 row pack from gpu.rs);
+   unit tests.
+3. Planner MoE-aware + `plan_moe_cache_bytes` + tests.
+4. WGSL kernels + `gpu_moe.rs` scaffolding (pipelines, buffers, bind groups, param structs).
+5. `gpu.rs` structural changes: `&Arc<GgufFile>` in `GpuShared::new`/creators, MoE weight
+   list, `LayerPlan`/MoE runner state, `BatchRunner` MoE fields, `try_enable_md` skip,
+   `ActLayout.router`/`BatchLayout.router`, paging+MoE error, label.
+6. Decode: `forward_moe_core`, router readback, `run_moe_ffn`, post ResNorm placement,
+   `forward`/`forward_from_hidden` branches. Test full-cache vs 1-slot-cache logits bit-exact.
+7. Batch: `prefill_chunk_moe` + `verify_tokens_moe`, `prefill_chunk`/`verify_tokens` branches;
+   batch bit-exact tests (cache invariance + verify rows).
+8. Engine wiring: options field, budget/skip logic, `moe_cache_stats`, paging+MoE error; update
+   literals.
+9. CLI/serve flag + `/props` + tests.
+10. `test_support.rs` tiny MoE fixtures; full test matrix; docs; fmt/check/clippy/tests.
+11. Optional bench example + honest measured numbers on synthetic/real MoE if available.
+
+## Test matrix
+**Fixtures:** `test_support::write_tiny_moe_model` via `loki_gguf::builder`: arch
+`qwen3moe`/`mixtral`, 2–3 layers, n_expert 8, topk 2 (and topk 4 case), e=64, ffe=128,
+n_head 2, n_head_kv 2, key/value_len 32, rope_dim 32, vocab 64, ctx 64; source tensor types
+F32/Q8_0/Q4_K; distinct seeded weights per expert/layer. GPU tests skip via
+`gpu_headless::open()` guard printing skip.
+**CPU unit tests:** route_logits vs old sequence/tie-break/renorm edge cases; plan_layer_routes
+tokens=1 & 32 mapping/group invariants; layout widths/bytes/errors; plan_expert_cache budgets/
+shards/limits/errors; ExpertCache LRU/pinning/waves vs naive oracle (1-slot cache, waves==slots,
+stats); pack_expert F32/F16/Q8_0 from F32/Q8_0/Q4_K matches dense dequant + q8 row packing
+bit-equal to `quantize_q8_0`; planner MoE layer bytes + budget boundary/override/errors;
+CLI flag parse; `/props` absence (CPU/dense).
+**GPU tests (RTX 4080):**
+1. Solo decode cache invariance for f16/f32/q8_0 GPU formats (+Q4_K source), KV f16/int8,
+   both archs: full-cache vs slots {1, topk, total/2, total−1} bit-identical prefill last logits +
+   ~12 decode logits; assert misses>0/evictions>0/uploads==misses/uploaded_bytes.
+2. Batch/verify: 40-token prompt crossing >BATCH_MAX chunks; full vs 1-slot vs topk cache
+   bit-identical; `verify_tokens` 1..=8 drafts bit-identical rows full vs tiny cache.
+3. Hybrid MoE suffix (`gpu_layers=1` of 2; 2 of 3): full vs tiny cache logits bit-identical;
+   tokens equal all-GPU on conditioned fixture.
+4. Multi-slot engine (2 slots, concurrent requests tiny cache): each request greedy tokens
+   equal single-slot reference; no deadlock/poison.
+5. CPU↔GPU parity: well-conditioned fixture greedy tokens equal; logits within tolerance
+   (f16 ≤2e-2, f32 ≤1e-3) — not bit-exact.
+6. Prompt-cache/slot snapshot MoE GPU engine: restored prefix identical output.
+7. Errors: paging+MoE error; q8_0 width error (e%32≠0 / odd ffe f16); budget below 1 slot;
+   `--moe-expert-cache-mib 0` Auto→CPU / Gpu→error; shared-expert fixture still unsupported;
+   cache poisoning on pack error fails subsequent calls cleanly.
+8. `/props` `moe_cache` presence on GPU MoE (GPU-gated test if feasible) / absence CPU.
+
+## Honest performance expectation (Phase 1)
+Host routing needs 2 submits + 1 readback sync per layer (48 layers → est. 5–10 ms/token sync
+overhead even at 100% hits; small fully-resident MoE ≈ 60–120 tok/s ceiling). Miss cost:
+pack+upload an expert from mmap — f16 ~6.3 MB (for a 35B-A3B-class expert), q8_0 ~3.5 MB,
+raw Q4_K would be ~1.8 MB but not usable by Phase-1 WGSL (needs Phase-2 raw-quant kernels).
+With 10 GB cache: ~13% of 12k keys fit in f16, ~23% in q8_0. Expect Phase 1 to be sync/upload
+bound and potentially slower than optimized CPU on 35B; it is the correctness/cache foundation
+and wins on fully-resident smaller MoE and batched prefill. Phase 2 levers: raw-quant WGSL
+expert kernels, device-side routing + slot table for resident fast path, MD batching, prefetch/
+prediction, LFU/pinning, disk tier via `loki-io`, CPU MoE optimizations. Report real measured
+numbers only.
+
+## Key risks
+- Uniform arena capacity: wave_cap MUST respect `max_uniform_buffer_binding_size` and
+  `param_stride`; add tests with small forced uniform limit/wave cap.
+- Refactor `GpuShared::new` signature/Arc<GgufFile> across tests/creators carefully.
+- Format width constraints & row packing parity with dense kernels (q8_0 block words/scales).
+- Cache poison on partial upload/pack error; hold cache mutex across acquire→write→submit.
+- MoE + paged KV rejected in Phase 1 (clear error); MD disabled for MoE.
+- Cargo env for worktree: prefix `$env:CARGO_HTTP_MULTIPLEXING="false";
+  $env:CARGO_HTTP_TIMEOUT="60"; $env:CARGO_HTTP_LOW_SPEED_LIMIT="0";` (full path
+  `C:\Program Files\Rust stable GNU 1.100\bin\cargo.exe` if needed; ignore other toolchain paths).
