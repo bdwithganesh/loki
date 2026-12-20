@@ -133,14 +133,14 @@ all nine new types <=1e-4 + int8 snapshot bit-exact + poison fail-stop (IQ2_XXS/
 tests add the IQ table layout/WGSL-constant check, exhaustive `RawQuantType::ALL`/name/mapping
 completeness, Auto/Raw resolution for all supported types (now 24), explicit-raw error text names, handcrafted
 `quant.rs` dequant finiteness/edge checks, and IQ fixture scale-nibble coverage. Full workspace at final
-verification (before batch-2): **527 unit/integration tests + 2 `loki-io` doctests = 529 passing
-test cases, 2 ignored helpers** (engine 300 passed + 1 ignored; GGUF 75 passed + 1 ignored microbenchmark; CLI
-13; tokenizer 7; registry 4; server 54; loki-io 74); RTX 4080 zero skips;
-`LOKI_GPU_ADAPTER=__no_such_adapter__` emits 81 skip lines with all tests passing, including the 6
-new CPU-only low-bit tests. Deferred at that point: remaining GGML types (Q4_1/Q5_1/Q8_1/Q8_K/
-Q2_0/TQ*/PTQ1_0/NVFP4 etc.; Q4_1/Q5_1/Q8_1/Q8_K/Q2_0/Q1_0/IQ4_NL/IQ3_XXS/IQ3_S are implemented
-by the batch-2 update below), real low-bit checkpoint benchmarks and low-bit synthetic
-decode/prefill bench presets.
+verification (before batch-2; with background autosave): **563 unit/integration tests + 2
+`loki-io` doctests = 565 passing test cases, 2 ignored helpers** (engine 334 passed + 1 ignored;
+GGUF 75 passed + 1 ignored microbenchmark; CLI 13; tokenizer 7; registry 4; server 56; loki-io
+74); RTX 4080 zero skips; `LOKI_GPU_ADAPTER=__no_such_adapter__` emits 82 skip lines with all
+tests passing, including the 6 new CPU-only low-bit tests. Deferred at that point: remaining GGML
+types (Q4_1/Q5_1/Q8_1/Q8_K/Q2_0/TQ*/PTQ1_0/NVFP4 etc.; Q4_1/Q5_1/Q8_1/Q8_K/Q2_0/Q1_0/IQ4_NL/
+IQ3_XXS/IQ3_S are implemented by the batch-2 update below), real low-bit checkpoint benchmarks
+and low-bit synthetic decode/prefill bench presets.
 
 **Update - Batch-2 raw GGML experts implemented (24 raw types total; see `docs/MOE_GPU.md` Batch-2
 section):** adds `Q4_1`, `Q5_1`, `Q8_1`, `Q8_K`, `Q2_0`, `Q1_0`, `IQ4_NL`, `IQ3_XXS`, `IQ3_S` to
@@ -157,11 +157,11 @@ parity prefill 0.0012-0.0031 / decode 0.0020-0.0045 (bounds unchanged 1e-2/1.5e-
 handcrafted edge blocks prefill 0.00098-0.00208 / decode max 0.0013-0.0034 (argmax 7/7); fast
 sweep worst 4.334e-4 unchanged. CPU-only tests add batch-2 handcrafted finiteness/exact-value
 checks and extend the IQ table layout/WGSL-constant, slot padding, raw copy, ALL/name/mapping,
-Auto/Raw resolution (all 24 + error names) and fast IQ fixture nibble tests. Final workspace:
-**529 unit/integration tests + 2 `loki-io` doctests = 531 passing test cases, 2 ignored helpers**
-(engine 302 passed + 1 ignored; GGUF 75 passed + 1 ignored microbenchmark; CLI 13; tokenizer 7;
-registry 4; server 54; loki-io 74); RTX 4080 zero skips;
-`LOKI_GPU_ADAPTER=__no_such_adapter__` emits 81 skip lines with all tests passing, including the
+Auto/Raw resolution (all 24 + error names) and fast IQ fixture nibble tests. Final workspace
+(with background autosave): **565 unit/integration tests + 2 `loki-io` doctests = 567 passing
+test cases, 2 ignored helpers** (engine 336 passed + 1 ignored; GGUF 75 passed + 1 ignored
+microbenchmark; CLI 13; tokenizer 7; registry 4; server 56; loki-io 74); RTX 4080 zero skips;
+`LOKI_GPU_ADAPTER=__no_such_adapter__` emits 82 skip lines with all tests passing, including the
 2 new CPU-only batch-2 tests. Deferred: remaining GGML types (TQ1_0/TQ2_0/PTQ1_0/NVFP4/legacy
 IQ4_NL_* etc.), real batch-2 checkpoint benchmarks.
 

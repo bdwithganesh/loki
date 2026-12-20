@@ -188,6 +188,10 @@ struct InnerState {
     pub active: AtomicUsize,
     pub slot: Mutex<SlotState>,
     pub last_stats: Mutex<Option<GenerationStats>>,
+    /// Admission lane serializing `/v1/cache/clear` against new request admission.
+    /// Requests acquire it briefly to increment active counters via `begin_request`;
+    /// clear holds it from the active check through the blocking clear.
+    admission: tokio::sync::Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -219,6 +223,7 @@ impl AppState {
                     model_alias: alias,
                 }),
                 last_stats: Mutex::new(None),
+                admission: tokio::sync::Mutex::new(()),
             }),
         }
     }
@@ -354,8 +359,12 @@ impl AppState {
         self.with_engine(|e| e.tokenizer().encode_raw(prompt))
     }
 
-    /// Mark a request as running on the single execution lane.
-    pub fn begin_request(&self, rid: &str, prompt_tokens: usize) {
+    /// Mark a request as running on the single execution lane. Serialized against
+    /// `/v1/cache/clear` via the admission mutex: a clear either sees this request in
+    /// `requests_processing` and returns 409, or holds admission until it finishes so
+    /// no request can start between the active check and cache/file removal.
+    pub async fn begin_request(&self, rid: &str, prompt_tokens: usize) {
+        let _admission = self.inner.admission.lock().await;
         self.inner
             .counters
             .requests_processing
@@ -366,6 +375,11 @@ impl AppState {
             slot.prompt_tokens = prompt_tokens;
             slot.generated_tokens = 0;
         }
+    }
+
+    /// Hold the request-admission lane exclusively (used by `/v1/cache/clear`).
+    pub async fn lock_admission(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.admission.lock().await
     }
 
     /// Publish completion counters and release the lane.

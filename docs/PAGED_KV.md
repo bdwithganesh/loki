@@ -395,6 +395,29 @@ tokens with `ignore_eos`:
   tokens) at startup; the first request after restart reported `tokens_cached: 4`, identical
   content, and 24 disk page loads (1,572,864 bytes read). The auto snapshot file was
   344,256 bytes.
+- Background autosave (`feat/async-autosave`, audit follow-up): the same `--prompt-cache-dir`
+  persistence runs on the engine's `loki-autosave` worker for paged and non-paged engines alike.
+  Completed requests return/Done before the worker reads the slot's KV rows or writes the file;
+  the slot stays reserved (`/slots` `is_processing=true`) until the worker finishes, and paged
+  snapshot/restore still locks the paged state per layer on the worker (other slots proceed between
+  layers). Auto-persist files are eventually consistent: `Engine::flush_persistence()` (or engine
+  drop) waits for queued autosaves, while `/v1/cache/clear` (serialized with request admission and
+  run on `spawn_blocking`), manual `save`/`restore`/`erase`, and queued/in-flight autosaves
+  coordinate so stale snapshots cannot overwrite cleared/restored/erased state. Manual `save` waits
+  for the queued/in-flight autosave; `restore`/`erase` supersede (cancel a queued autosave, wait
+  for an in-flight one), but because the worker releases the slot to the shared free list and wakes
+  all waiters, a woken manual operation can still return `409 slot_busy` if another request or
+  waiter claims the slot first. Manual `restore` validates the snapshot before reserving the slot
+  (validation errors preserve pending autosaves); a successful restore removes the stale
+  auto-persist file (so restart does not resurrect pre-restore cache), a non-invalidating backend
+  restore failure requeues the canceled autosave only if no clear claimed a new epoch, and
+  invalidating failures clear the slot; `clear_prompt_cache` increments a clear generation and uses
+  a panic-safe clearing epoch that prevents completions during clear from re-enqueueing old-epoch
+  jobs, serializes concurrent direct callers, waits for in-flight synchronous fallback writes, and
+  ends the epoch atomically with its final wipe under the pool lock; a worker exit guard recovers
+  reserved slots, marks the worker exited, and wakes parked waiters so worker death cannot hang
+  them. See README/PORTING
+  background-autosave notes, single-slot scope, and live latency numbers.
 
 ### Streamed mode (context / working set larger than pool)
 
@@ -536,14 +559,15 @@ tokens, `ctx 512`, page dirs under `%TEMP%` on `C:`):
   `tokens_cached 4`, identical text, 1,572,864 bytes read.
 - **`LOKI_KEEP_KV_PAGES=1`**: leaves the 6,291,456-byte `.bin` (96 x 64 KiB) and 92-byte `.meta`
   (`LOKI-KVP` magic, version 1) in place after process exit; normal drop removes them.
-- **Tests**: workspace **520 passed + 2 `loki-io` doctests (2 ignored helpers)** — engine 293
+- **Tests**: workspace **565 passed + 2 `loki-io` doctests (2 ignored helpers)** — engine 336
   (incl. 29 `kv_page` tests: the 24 prior tests plus 5 audit tests covering 36 KiB/68 KiB
   non-divisor-K round-trips across all file engines, `io_engine` stats/serde + Auto engine
   reporting, missing/wrong-size overlapped completions replaced with valid exact-page buffers,
   `ensure_host_buffers` scratch repair, and two-dirty-victim partial write-back failure/retry;
   the prior `LOKI_KV_PAGE_IO` parsing test now covers `iolink`, `iocp`/`overlapped`, `sync`/
-  `sync_fallback`/aliases, invalid values and the Auto policy), GGUF 75 (incl. 1 ignored
-  microbenchmark), CLI 13, tokenizer 7, registry 4, serve 54, `loki-io` 74. All 9 `paged_gpu`
+  `sync_fallback`/aliases, invalid values and the Auto policy; plus 34 background-autosave engine
+  tests and updated paged restore expectations), GGUF 75 (incl. 1 ignored
+  microbenchmark), CLI 13, tokenizer 7, registry 4, serve 56, `loki-io` 74. All 9 `paged_gpu`
   tests pass on the RTX 4080 with zero skips; with
   `LOKI_GPU_ADAPTER=__no_such_adapter__` 9/9 pass with `skipping paged_gpu_...: no usable wgpu
   adapter` (and the engine paged restore test passes with its skip message). `cargo fmt --all --
@@ -735,8 +759,11 @@ Unicode-scalar completion `text_offset`, LRU `storageBarrier`, and `open_with_li
 - **Remaining lock scope.** Forward/prefill/verify still hold the paged I/O mutex across a full
   step (including all per-layer submits in streamed mode), so concurrent slots serialize paged
   steps; snapshot/restore release the lock per layer and `/props` uses cached non-blocking stats.
-  Prompt-cache writes still reserve their slot busily while snapshotting (other slots can proceed
-  between layers).
+  Background prompt-cache snapshots (`loki-autosave` worker) still reserve their slot busily
+  (`draining`) while reading the paged rows and writing the file; other slots can proceed between
+  layers, auto-persist files are eventually consistent until the worker finishes or
+  `Engine::flush_persistence()` returns, and `max_slots=1` sequential requests wait for the
+  draining slot (multi-slot/idle-slot workloads get the request-path win).
 - Paged mode was verified with real models on full GPU and hybrid suffix, f16/int8, speculative
   `prompt`, prompt-cache save/restore/restart; draft-model speculation under paging and hybrid
   snapshot/restore on real models use the same paged verify/snapshot primitives but were not

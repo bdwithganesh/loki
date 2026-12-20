@@ -819,11 +819,12 @@ tests to 24 raw types / 35 RAW_CASES and adds CPU-only exhaustive `RawQuantType:
 mapping, IQ table layout/WGSL-constant (now including IQ3), handcrafted `quant.rs` dequant
 finiteness/edge checks (low-bit + batch-2 exact edge-value blocks) and IQ fixture scale-nibble
 coverage), and the merged `b8ab804` CPU MoE optimizations add 12 runnable CPU MoE tests (+1
-ignored manual bench-fixture writer) plus master's AVX-512/native-I/O/paged-KV tests. Workspace:
-**529 unit/integration tests pass + 2 `loki-io` doctests = 531 passing test cases, 2 ignored
-helpers** (engine 302 passed of 303, CLI 13, GGUF 75 passed + 1 ignored microbenchmark, tokenizer
-7, registry 4, serve 54, loki-io 74); all pass with `cargo test --workspace` and with
-`LOKI_GPU_ADAPTER=__no_such_adapter__` (zero skips on the RTX 4080; under no adapter 81 skip
+ignored manual bench-fixture writer) plus master's AVX-512/native-I/O/paged-KV/background-autosave
+tests. Workspace: **565 unit/integration tests pass + 2 `loki-io` doctests = 567 passing test
+cases, 2 ignored helpers** (engine 336 passed of 337, CLI 13, GGUF 75 passed + 1 ignored
+microbenchmark, tokenizer 7, registry 4, serve 56, loki-io 74); all pass with `cargo test
+--workspace` and with `LOKI_GPU_ADAPTER=__no_such_adapter__` (zero skips on the RTX 4080; under
+no adapter 82 skip
 lines are emitted and all tests pass; GPU-gated MoE tests: 44 `gpu_moe`/audit + 6 engine
 integration = 50, including all 9 upload-ring and 13 fast-path GPU tests).
 Dense/paged regression checks on the merged release binary: Qwen2.5-0.5B GPU f16 32-token raw
@@ -1763,10 +1764,10 @@ greedy >=5/6; handcrafted edge blocks <=8e-3 / <=1.5e-2 / argmax 7/7; fast all-s
   new types) and extends the existing raw layout/copy/solo/parity/handcrafted/batch/verify/
   multiwave/multishard/fast-sweep tests from 15 to 24 raw types (22 -> 35 RAW_CASES, 24 -> 37 fast
   storage cases; `RawQuantType::ALL` 15 -> 24; table 7,712 -> 8,480 words). Final workspace
-  counts: **529 unit/integration tests passed + 2 `loki-io` doctests = 531 passing test cases, 2
-  ignored helpers** (engine 302 passed + 1 ignored; GGUF 75 passed + 1 ignored microbenchmark;
-  CLI 13; tokenizer 7; registry 4; server 54; loki-io 74). RTX 4080: zero skips;
-  `LOKI_GPU_ADAPTER=__no_such_adapter__`: 81 skip lines, all tests pass, and all new CPU-only
+  counts: **565 unit/integration tests passed + 2 `loki-io` doctests = 567 passing test cases, 2
+  ignored helpers** (engine 336 passed + 1 ignored; GGUF 75 passed + 1 ignored microbenchmark;
+  CLI 13; tokenizer 7; registry 4; server 56; loki-io 74). RTX 4080: zero skips;
+  `LOKI_GPU_ADAPTER=__no_such_adapter__`: 82 skip lines, all tests pass, and all new CPU-only
   tests run and pass without an adapter.
 
 ### Regressions (dense/paged, final release `loki.exe`)
@@ -1967,10 +1968,10 @@ types are unchanged.
   **4.3344498e-4** (2e-3 bound). `moe_gpu_fast_lowbit_hybrid_snapshot_and_poison` now loops all
   nine new types (hybrid GPU suffix Auto vs Off logits <=1e-4, argmax equal, exact fast counters,
   Off zero, evictions 0) in addition to the prior nine low-bit types.
-- **Test counts (final):** workspace **529 unit/integration tests + 2 `loki-io` doctests = 531
-  passing test cases, 2 ignored helpers** (engine 302 passed + 1 ignored; GGUF 74 unit + 1
-  integration = 75 passed + 1 ignored microbenchmark; CLI 13; tokenizer 7; registry 4; serve 54;
-  loki-io 74). RTX 4080: zero skips; `LOKI_GPU_ADAPTER=__no_such_adapter__`: all 531 pass with 81
+- **Test counts (final):** workspace **565 unit/integration tests + 2 `loki-io` doctests = 567
+  passing test cases, 2 ignored helpers** (engine 336 passed + 1 ignored; GGUF 74 unit + 1
+  integration = 75 passed + 1 ignored microbenchmark; CLI 13; tokenizer 7; registry 4; serve 56;
+  loki-io 74). RTX 4080: zero skips; `LOKI_GPU_ADAPTER=__no_such_adapter__`: all 567 pass with 82
   skip lines, including the new CPU-only batch-2 tests.
 - **Regressions (dense/paged, final release `loki.exe`):** Qwen2.5-0.5B-Instruct Q4_K_M, GPU
   f16, ctx 512, greedy, prompt `The capital of France is`: 32-token stdout is byte-identical to

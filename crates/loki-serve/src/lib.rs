@@ -587,6 +587,157 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clear_cache_serializes_with_request_admission_and_returns_409_when_busy() {
+        use loki_engine::{
+            Device, Engine, EngineOptions, GpuLayers, GpuWeightFormat, KvCacheType, SpeculativeMode,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("loki-serve-clear-{}-{}", std::process::id(), n));
+        std::fs::create_dir_all(&root).unwrap();
+        let model = root.join("tiny.gguf");
+        write_tiny_serve_model(&model);
+        let options = EngineOptions {
+            context_size: Some(32),
+            device: Device::Cpu,
+            max_slots: 1,
+            prompt_cache: true,
+            gpu_weights: GpuWeightFormat::F16,
+            gpu_layers: GpuLayers::Fixed(0),
+            kv_type: KvCacheType::F16,
+            vram_budget_mib: None,
+            speculative: SpeculativeMode::Off,
+            draft_model: None,
+            draft_max: loki_engine::DEFAULT_DRAFT_MAX,
+            prompt_cache_dir: None,
+            kv_page_dir: None,
+            kv_pool_mib: None,
+            kv_page_kib: None,
+            moe_expert_cache_mib: None,
+            moe_expert_format: loki_engine::MoeExpertFormat::Auto,
+            moe_fast_path: loki_engine::MoeFastPath::Auto,
+        };
+        let engine = Engine::load(&model, options).unwrap();
+        let cfg = ServerConfig {
+            gpu_layers: GpuLayers::Fixed(0),
+            ..config_for_test(&model, Device::Cpu)
+        };
+        let state = AppState::new(cfg);
+        state.set_engine(engine);
+        let app = router(state.clone());
+
+        // An active request makes clear return 409 cache_busy.
+        state.begin_request("req-active", 4).await;
+        let (status, _, body) = call(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/cache/clear")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"]["code"], "cache_busy");
+        state.finish_request(&Err("done".to_string()));
+
+        // Holding the admission lane blocks new request admission until released; signal
+        // immediately before awaiting admission and assert the task stays pending.
+        use std::time::Duration;
+        let admission = state.lock_admission().await;
+        let (before_tx, before_rx) = tokio::sync::oneshot::channel();
+        let state_wait = state.clone();
+        let mut begin_task = tokio::spawn(async move {
+            let _ = before_tx.send(());
+            state_wait.begin_request("req-waiting", 1).await;
+        });
+        before_rx.await.expect("begin_request task started");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut begin_task)
+                .await
+                .is_err(),
+            "begin_request must stay blocked while admission lane is held"
+        );
+        assert_eq!(state.counters_snapshot().2, 0);
+        drop(admission);
+        begin_task.await.unwrap();
+        assert_eq!(state.counters_snapshot().2, 1);
+        state.finish_request(&Err("done".to_string()));
+        assert_eq!(state.counters_snapshot().2, 0);
+
+        // Holding the admission lane also blocks a clear request until released; clear then
+        // runs on the blocking pool and succeeds.
+        let admission = state.lock_admission().await;
+        let (clear_started_tx, clear_started_rx) = tokio::sync::oneshot::channel();
+        let app_clear = app.clone();
+        let mut clear_task = tokio::spawn(async move {
+            let _ = clear_started_tx.send(());
+            call(
+                &app_clear,
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/cache/clear")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+        });
+        clear_started_rx.await.expect("clear task started");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut clear_task)
+                .await
+                .is_err(),
+            "clear must stay blocked while admission lane is held"
+        );
+        drop(admission);
+        let (status, _, body) = clear_task.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["cleared"], true);
+        assert_eq!(state.counters_snapshot().2, 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn concurrent_begin_request_admission_is_not_serialized() {
+        use loki_engine::{Device, GpuLayers};
+        let cfg = ServerConfig {
+            gpu_layers: GpuLayers::Fixed(0),
+            ..config_for_test(std::path::Path::new("unused.gguf"), Device::Cpu)
+        };
+        let state = AppState::new(cfg);
+        let n = 8usize;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut handles = Vec::new();
+        for i in 0..n {
+            let st = state.clone();
+            let tx = tx.clone();
+            handles.push(tokio::spawn(async move {
+                st.begin_request(&format!("req-{i}"), 1).await;
+                tx.send(()).unwrap();
+            }));
+        }
+        drop(tx);
+        for _ in 0..n {
+            rx.recv().await.expect("all begin_request tasks admitted");
+        }
+        // All N tasks completed begin_request and released the admission lock; the counter
+        // proves N requests are admitted simultaneously (begin_request is not serialized).
+        assert_eq!(state.counters_snapshot().2, n as u64);
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        assert_eq!(state.counters_snapshot().2, n as u64);
+        for _ in 0..n {
+            state.finish_request(&Err("done".to_string()));
+        }
+        assert_eq!(state.counters_snapshot().2, 0);
+    }
+
+    #[tokio::test]
     async fn props_reports_kv_paging_only_for_paged_engine() {
         use loki_engine::{
             Device, Engine, EngineError, EngineOptions, GpuLayers, GpuWeightFormat, KvCacheType,
