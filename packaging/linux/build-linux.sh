@@ -232,10 +232,8 @@ Source: https://github.com/loki-infer/loki
 
 Files: *
 Copyright: Loki Contributors
-License: Apache-2.0
- On Debian systems, the complete text of the Apache License 2.0 can be found in
- /usr/share/common-licenses/Apache-2.0. The upstream LICENSE file is also bundled
- in /usr/share/doc/loki/LICENSE.
+License: MIT
+ The upstream LICENSE file (MIT) is bundled in /usr/share/doc/loki/LICENSE.
 EOF
 }
 

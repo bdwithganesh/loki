@@ -44,7 +44,7 @@ CPU MoE synthetic tiny fixture 2314 tok/s decode (not representative).
 ### Step 0 (weeks 0–1): prerequisites and fact-finding
 - Land/merge 2B-1 (bench + perf counters + faster raw kernels + upload ring) from `feat/moe-2b1` after its audit fixes.
 - When downloads appear, inspect each target file without loading into RAM-heavy engines: format (GGUF vs safetensors vs
-  custom `.ninfer`), GGUF metadata, tensor types histogram, expert layout, shared experts, router type (softmax/sigmoid/
+  custom runtime artifact), GGUF metadata, tensor types histogram, expert layout, shared experts, router type (softmax/sigmoid/
   grouped), attention (MLA/GQA/DSA/CSA/KDA/GDN), MTP/draft heads, vision towers, tokenizer, tied embeddings.
 - Record a **Target dossier** table: total/active params, per-token active bytes at the file's quant, total file size,
   bytes/token with 4/8-bit dense, KV bytes/token, whether file fits in 96 GiB host RAM (likely only Qwen4-35B-A3B does at
@@ -136,7 +136,7 @@ CPU MoE synthetic tiny fixture 2314 tok/s decode (not representative).
   natively — raw MXFP4 kernel needed; hybrid SWA/global; no shared experts; MTP/DFlash); **(3) GLM-5.3-Flash** (320B/18B,
   KDA linear attention + DSA, 288 experts); **(4) MiniMax-M3.1-Flash** (428B/23B, MSA sparse attention, NVFP4/MXFP8 native
   — needs NVFP4 format without GGUF, likely a conversion step); **(5) DeepSeek-V4.1-Flash** (inspect actual download first;
-  custom `.ninfer` format is not supported by Loki/GGUF tooling — porting the format is a project of its own).
+  custom runtime-artifact format is not supported by Loki/GGUF tooling — supporting it is a project of its own).
 - **Metrics per model:** backend label, tok/s decode (1 and 4 slots), prefill tok/s, active bytes/token, traffic-weighted
   hit h, cache misses/token, sync ms/token, quality spot checks (greedy parity vs reference engine where possible).
 - **Acceptance:** for each model that loads: reproducible benchmark table in docs with honest labels; predictions vs
@@ -176,7 +176,7 @@ Stretch / model-side research (beyond pure engine work; needs training or model 
 ## 4. Risks specific to the experiments
 
 - **2B-1/2B-2 merge conflicts:** `E:\loki-wt-moe-2b` has uncommitted work; land it via its owner first.
-- **Model files not yet present / formats unknown:** DeepSeek download may be a custom `.ninfer` artifact (ROADMAP_MODELS
+- **Model files not yet present / formats unknown:** DeepSeek download may be a custom runtime artifact (ROADMAP_MODELS
   note); MiMo/MiniMax/GLM native checkpoints are MXFP4/NVFP4/FP8 safetensors, not GGUF, so a converter or native loader
   (with weight-only decode kernels) is needed; DeepSeek-V4.1-Flash at MXFP4/MXFP8 is ~500 GB (317 GB backbone + ~196 GB
   Engram). Qwen4-35B-A3B is the only target with ready GGUF files.

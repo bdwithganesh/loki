@@ -56,7 +56,7 @@ Common:
 - Rust 1.89+ and Cargo (`cargo build --release -p loki-cli --locked`). Workspace MSRV and
   metadata live in `Cargo.toml` (`[workspace.package]`: version `0.1.0`, `rust-version = "1.89"`
   because x86_64 AVX-512 target features/intrinsics were stabilized in Rust 1.89, license
-  `Apache-2.0`, repository `https://github.com/loki-infer/loki`). Packaging/CI uses stable Rust;
+  `MIT`, repository `https://github.com/loki-infer/loki`). Packaging/CI uses stable Rust;
   an MSRV check with Rust 1.89 is recommended when changing dependencies or SIMD code.
 - Git Bash is **not** required on Windows for `build-windows.ps1` (the CI workflow uses
   `shell: bash` for its small version-resolution step, which GitHub's `windows-latest` image

@@ -65,8 +65,8 @@ NVFP4/MXFP8), **GLM-5.3-Flash** (FP8 ~320 GB) and **DeepSeek-V4.1-Flash** (552B 
 ≈ 320 GB + ~196 GB Engram ≈ 500 GB class) exceed
 host RAM at native precision; they are NVMe-streaming/hot-cache-bound (roughly 0.5–10 tok/s depending on re-quantization
 and locality) unless re-quantized to ≤2-bit experts (~80–180 GB, still tight) or the working set hits cache extremely
-often. **DeepSeek** download must be inspected first (ROADMAP notes a possible `.ninfer` custom format — Loki only
-reads GGUF v1–3, and PORTING.md lists DeepSeek architectures as rejected at present).
+often. **DeepSeek** download must be inspected first (ROADMAP notes a possible custom runtime artifact
+format — Loki only reads GGUF v1–3, and PORTING.md lists DeepSeek architectures as rejected at present).
 
 **The "150 tok/s at trillion scale" statement, precisely:** it is feasible only for a model whose **active weight
 bytes per token are ≤~3.4 GB (VRAM-resident hot set) or ≤~0.31 GB (RAM-executed)**, i.e. **≤~2B active at 1.56–2 bit
@@ -327,7 +327,7 @@ Detailed experiment specs, metrics, acceptance criteria, and risks: [`docs/resea
 | **E5** | 8–16 | Real expert traces; LRU vs LFU vs pinned vs layer-pinned at 2–12 GB cache; measure traffic-weighted h | **M1.5: ≥+10 pp hit over LRU on real chat/code workload; measured h replaces assumptions** (or record H4 false) |
 | **E6** | 10–18 | MTP/DFlash/DSpark drafter ports; unique-expert multi-pair kernels; cost-aware draft selection; measure u(K), p | ≥1.5× on Qwen4 class at p≥0.7; documented break-even acceptance for 300B+; greedy-exact verification |
 | **E7** | 12–20 | NVMe cold-expert tier + prefill/long-tail prefetch (never steady-state unless hit is very high) | No steady-state regression when resident; helps 300B+ cold loads; steady-state NVMe share <1% |
-| **E8** | 14–24 | Real-model matrix: Qwen4-35B-A3B → MiMo-V2.6-Flash (MXFP4 raw) → GLM-5.3-Flash → MiniMax-M3.1-Flash → DeepSeek-V4.1-Flash (inspect `.ninfer` first) | Reproducible benchmark tables (synthetic vs real labeled); calculator updated with measured h/BW |
+| **E8** | 14–24 | Real-model matrix: Qwen4-35B-A3B → MiMo-V2.6-Flash (MXFP4 raw) → GLM-5.3-Flash → MiniMax-M3.1-Flash → DeepSeek-V4.1-Flash (inspect custom format first) | Reproducible benchmark tables (synthetic vs real labeled); calculator updated with measured h/BW |
 
 **Milestones:** **M0** synthetic 150 tok/s envelope (month 2–3) → **M0.5** low-bit raw kernels (month 3) → **M1** Qwen4-A3B
 60/100 tok/s (month 4) → **M1.5** trace-backed hot-set (month 4–5) → **M2** Qwen4-A3B 150 tok/s via hybrid + h≈0.7–0.8 +
@@ -372,9 +372,9 @@ class with hot-set pinning + Q2_K/low-bit experts + MTP if real trace hit rates 
   adapters, missing KV sparsity/quantization, missing hot-set traces/policies.
 
 **Unknowns pending actual model files [ ? ]:**
-- **DeepSeek:** which variant is downloaded (V3.2/V4-Flash/V4.1-Flash?), and in what format — GGUF, safetensors, or the
-  `.ninfer` custom artifact mentioned in `docs/ROADMAP_MODELS.md`; Loki currently rejects DeepSeek architectures and
-  cannot read `.ninfer`. If it is V4.1-Flash: 552B + 196B Engram, 8B/16B active, CSA2 + FP4 KV, mHC, DSpark — a large
+- **DeepSeek:** which variant is downloaded (V3.2/V4-Flash/V4.1-Flash?), and in what format — GGUF, safetensors, or a
+  custom runtime artifact format mentioned in `docs/ROADMAP_MODELS.md`; Loki currently rejects DeepSeek architectures and
+  cannot read legacy runtime artifacts. If it is V4.1-Flash: 552B + 196B Engram, 8B/16B active, CSA2 + FP4 KV, mHC, DSpark — a large
   adapter + probable format conversion project; disk footprint likely ~500 GB (317 GB backbone + ~196 GB Engram) →
   NVMe-bound on this rig.
 - **MiMo-V2.6-Flash:** 309B/15B, MXFP4 experts (no GGUF yet; 161 GB main checkpoint) — needs an MXFP4 raw/decode path
