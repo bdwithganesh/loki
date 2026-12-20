@@ -15,6 +15,7 @@ use std::sync::{mpsc, Arc, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use loki_gguf::GgufFile;
+use wgpu::util::DeviceExt;
 
 use crate::config::{GpuWeightFormat, ModelConfig, MoeFastPath};
 use crate::moe::{plan_layer_routes, MoeLayerRoutes};
@@ -23,6 +24,7 @@ use crate::moe_cache::ExpertSlotLayout;
 use crate::moe_cache::{
     copy_expert_raw, expert_tensors, pack_expert, plan_expert_cache_storage, ExpertCache,
     ExpertStorageMode, MoeCachePlan, MoeCacheStats, MoePoolLimits, RawQuantType,
+    MOE_RAW_TABLES_BYTES,
 };
 use crate::moe_perf::{moe_profile_enabled, MoePerfAccum, MoePerfStats};
 use crate::moe_upload::{upload_ring_disabled, MoeUploadRing};
@@ -550,6 +552,15 @@ fn raw_shader_source(ty: RawQuantType) -> &'static str {
         RawQuantType::Q8_0 => include_str!("shaders/moe_raw_q8_0.wgsl"),
         RawQuantType::Q4_0 => include_str!("shaders/moe_raw_q4_0.wgsl"),
         RawQuantType::Q5_0 => include_str!("shaders/moe_raw_q5_0.wgsl"),
+        RawQuantType::Q2_K => include_str!("shaders/moe_raw_q2k.wgsl"),
+        RawQuantType::Q3_K => include_str!("shaders/moe_raw_q3k.wgsl"),
+        RawQuantType::IQ2_XXS => include_str!("shaders/moe_raw_iq2_xxs.wgsl"),
+        RawQuantType::IQ2_XS => include_str!("shaders/moe_raw_iq2_xs.wgsl"),
+        RawQuantType::MXFP4 => include_str!("shaders/moe_raw_mxfp4.wgsl"),
+        RawQuantType::IQ4_XS => include_str!("shaders/moe_raw_iq4_xs.wgsl"),
+        RawQuantType::IQ2_S => include_str!("shaders/moe_raw_iq2_s.wgsl"),
+        RawQuantType::IQ1_S => include_str!("shaders/moe_raw_iq1_s.wgsl"),
+        RawQuantType::IQ1_M => include_str!("shaders/moe_raw_iq1_m.wgsl"),
     }
 }
 
@@ -586,6 +597,51 @@ pub(crate) struct MoeCacheState {
     test_panic_during_ring_copy: bool,
 }
 
+/// Word layout of the read-only IQ2 lookup table buffer bound at binding 6
+/// for the raw IQ2 shaders (also declared as constants in those shaders):
+/// 32 sign-table words, 256+256 IQ2_XXS grid lo/hi words, 512+512 IQ2_XS
+/// grid lo/hi words (all little-endian u32 pairs of the ggml u64 grids).
+pub(crate) const MOE_RAW_IQ2_SIGNS_OFF: usize = 0;
+pub(crate) const MOE_RAW_IQ2_XXS_LO_OFF: usize = 32;
+pub(crate) const MOE_RAW_IQ2_XXS_HI_OFF: usize = 288;
+pub(crate) const MOE_RAW_IQ2_XS_LO_OFF: usize = 544;
+pub(crate) const MOE_RAW_IQ2_XS_HI_OFF: usize = 1056;
+pub(crate) const MOE_RAW_IQ2S_LO_OFF: usize = 1568;
+pub(crate) const MOE_RAW_IQ2S_HI_OFF: usize = 2592;
+pub(crate) const MOE_RAW_IQ1S_LO_OFF: usize = 3616;
+pub(crate) const MOE_RAW_IQ1S_HI_OFF: usize = 5664;
+pub(crate) const MOE_RAW_IQ2_TABLE_WORDS: usize = 7712;
+const _: () = assert!(MOE_RAW_TABLES_BYTES == (MOE_RAW_IQ2_TABLE_WORDS as u64) * 4);
+
+fn raw_iq2_table_words() -> Vec<u32> {
+    use loki_gguf::quant_tables::{IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS};
+    let mut words = vec![0u32; MOE_RAW_IQ2_TABLE_WORDS];
+    for (i, chunk) in KSIGNS_IQ2XS.chunks(4).enumerate() {
+        let mut w = 0u32;
+        for (b, &v) in chunk.iter().enumerate() {
+            w |= u32::from(v) << (8 * b);
+        }
+        words[MOE_RAW_IQ2_SIGNS_OFF + i] = w;
+    }
+    for (i, &v) in IQ2XXS_GRID.iter().enumerate() {
+        words[MOE_RAW_IQ2_XXS_LO_OFF + i] = v as u32;
+        words[MOE_RAW_IQ2_XXS_HI_OFF + i] = (v >> 32) as u32;
+    }
+    for (i, &v) in IQ2XS_GRID.iter().enumerate() {
+        words[MOE_RAW_IQ2_XS_LO_OFF + i] = v as u32;
+        words[MOE_RAW_IQ2_XS_HI_OFF + i] = (v >> 32) as u32;
+    }
+    for (i, &v) in IQ2S_GRID.iter().enumerate() {
+        words[MOE_RAW_IQ2S_LO_OFF + i] = v as u32;
+        words[MOE_RAW_IQ2S_HI_OFF + i] = (v >> 32) as u32;
+    }
+    for (i, &v) in IQ1S_GRID.iter().enumerate() {
+        words[MOE_RAW_IQ1S_LO_OFF + i] = v as u32;
+        words[MOE_RAW_IQ1S_HI_OFF + i] = (v >> 32) as u32;
+    }
+    words
+}
+
 /// Shared MoE state: sharded expert pool, LRU cache, pipelines and source mmap.
 pub(crate) struct GpuMoe {
     pub bgl: wgpu::BindGroupLayout,
@@ -596,6 +652,9 @@ pub(crate) struct GpuMoe {
     pub _route_layout: wgpu::PipelineLayout,
     pub pipelines: MoePipelines,
     pub shards: Vec<wgpu::Buffer>,
+    /// Read-only IQ2 grid/sign lookup table words (binding 6 for raw IQ2
+    /// shaders; allocated once per shared MoE context).
+    pub raw_tables: wgpu::Buffer,
     pub plan: MoeCachePlan,
     pub source: Arc<GgufFile>,
     pub state: Mutex<MoeCacheState>,
@@ -643,9 +702,9 @@ impl GpuMoe {
         fast_path: MoeFastPath,
     ) -> Result<Self, String> {
         let limits = device.limits();
-        if limits.max_storage_buffers_per_shader_stage < 5 {
+        if limits.max_storage_buffers_per_shader_stage < 6 {
             return Err(format!(
-                "GPU MoE kernels need 5 storage buffers per shader stage, device supports {}",
+                "GPU MoE kernels need 6 storage buffers per shader stage, device supports {}",
                 limits.max_storage_buffers_per_shader_stage
             ));
         }
@@ -777,7 +836,23 @@ impl GpuMoe {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
+        });
+        let table_words = raw_iq2_table_words();
+        let raw_tables = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("loki-moe-raw-tables"),
+            contents: bytemuck::cast_slice(&table_words),
+            usage: wgpu::BufferUsages::STORAGE,
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("loki-moe-layout"),
@@ -958,6 +1033,7 @@ impl GpuMoe {
             _route_layout: route_layout,
             pipelines,
             shards,
+            raw_tables,
             plan,
             source,
             state: Mutex::new(MoeCacheState {
@@ -1474,6 +1550,10 @@ impl MoeRunnerState {
                                 binding: 5,
                                 resource: moe_tmp.as_entire_binding(),
                             },
+                            wgpu::BindGroupEntry {
+                                binding: 6,
+                                resource: moe.raw_tables.as_entire_binding(),
+                            },
                         ],
                     })
                 })
@@ -1514,6 +1594,10 @@ impl MoeRunnerState {
                             wgpu::BindGroupEntry {
                                 binding: 5,
                                 resource: moe_tmp.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 6,
+                                resource: moe.raw_tables.as_entire_binding(),
                             },
                         ],
                     })
@@ -4109,6 +4193,215 @@ mod tests_audit {
     }
 
     #[test]
+    fn moe_raw_iq_table_layout_matches_sources_and_wgsl_constants() {
+        use loki_gguf::quant_tables::{
+            IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS,
+        };
+        // Source table lengths: sign table is 128 bytes -> 32 little-endian
+        // u32 words; each u64 grid entry is stored as a lo word then a hi word.
+        assert_eq!(KSIGNS_IQ2XS.len(), 128);
+        assert_eq!(IQ2XXS_GRID.len(), 256);
+        assert_eq!(IQ2XS_GRID.len(), 512);
+        assert_eq!(IQ2S_GRID.len(), 1024);
+        assert_eq!(IQ1S_GRID.len(), 2048);
+
+        // Interval layout: contiguous, non-overlapping, exact lengths.
+        let intervals: [(&str, usize, usize); 9] = [
+            ("signs", MOE_RAW_IQ2_SIGNS_OFF, KSIGNS_IQ2XS.len() / 4),
+            ("iq2_xxs_lo", MOE_RAW_IQ2_XXS_LO_OFF, IQ2XXS_GRID.len()),
+            ("iq2_xxs_hi", MOE_RAW_IQ2_XXS_HI_OFF, IQ2XXS_GRID.len()),
+            ("iq2_xs_lo", MOE_RAW_IQ2_XS_LO_OFF, IQ2XS_GRID.len()),
+            ("iq2_xs_hi", MOE_RAW_IQ2_XS_HI_OFF, IQ2XS_GRID.len()),
+            ("iq2_s_lo", MOE_RAW_IQ2S_LO_OFF, IQ2S_GRID.len()),
+            ("iq2_s_hi", MOE_RAW_IQ2S_HI_OFF, IQ2S_GRID.len()),
+            ("iq1_s_lo", MOE_RAW_IQ1S_LO_OFF, IQ1S_GRID.len()),
+            ("iq1_s_hi", MOE_RAW_IQ1S_HI_OFF, IQ1S_GRID.len()),
+        ];
+        let mut sorted = intervals.to_vec();
+        sorted.sort_by_key(|&(_, start, _)| start);
+        let mut next = 0usize;
+        for (name, start, words) in sorted {
+            assert_eq!(start, next, "{name}: offset {start} != contiguous {next}");
+            assert!(words > 0, "{name}: empty interval");
+            next = next
+                .checked_add(words)
+                .unwrap_or_else(|| panic!("{name}: interval overflow"));
+        }
+        assert_eq!(next, MOE_RAW_IQ2_TABLE_WORDS);
+        assert_eq!(MOE_RAW_IQ2_TABLE_WORDS, 7_712);
+        assert_eq!(MOE_RAW_TABLES_BYTES, 30_848);
+        assert_eq!(MOE_RAW_TABLES_BYTES as usize, MOE_RAW_IQ2_TABLE_WORDS * 4);
+        assert_eq!(MOE_RAW_IQ2_SIGNS_OFF, 0);
+        assert_eq!(MOE_RAW_IQ2_XXS_LO_OFF, 32);
+        assert_eq!(MOE_RAW_IQ2_XXS_HI_OFF, 288);
+        assert_eq!(MOE_RAW_IQ2_XS_LO_OFF, 544);
+        assert_eq!(MOE_RAW_IQ2_XS_HI_OFF, 1056);
+        assert_eq!(MOE_RAW_IQ2S_LO_OFF, 1568);
+        assert_eq!(MOE_RAW_IQ2S_HI_OFF, 2592);
+        assert_eq!(MOE_RAW_IQ1S_LO_OFF, 3616);
+        assert_eq!(MOE_RAW_IQ1S_HI_OFF, 5664);
+
+        // Packed table words: signs bytes little-endian; grid bytes (via the
+        // same lo/hi word + shift layout as WGSL grid_byte and quant.rs
+        // grid_byte_u64) spot-checked at index 0 and the last index.
+        let words = raw_iq2_table_words();
+        assert_eq!(words.len(), MOE_RAW_IQ2_TABLE_WORDS);
+        for (i, chunk) in KSIGNS_IQ2XS.chunks(4).enumerate() {
+            let mut want = 0u32;
+            for (b, &v) in chunk.iter().enumerate() {
+                want |= u32::from(v) << (8 * b);
+            }
+            assert_eq!(words[MOE_RAW_IQ2_SIGNS_OFF + i], want, "sign word {i}");
+        }
+        for (label, lo_off, hi_off, grid) in [
+            (
+                "IQ2_XXS",
+                MOE_RAW_IQ2_XXS_LO_OFF,
+                MOE_RAW_IQ2_XXS_HI_OFF,
+                &IQ2XXS_GRID[..],
+            ),
+            (
+                "IQ2_XS",
+                MOE_RAW_IQ2_XS_LO_OFF,
+                MOE_RAW_IQ2_XS_HI_OFF,
+                &IQ2XS_GRID[..],
+            ),
+            (
+                "IQ2_S",
+                MOE_RAW_IQ2S_LO_OFF,
+                MOE_RAW_IQ2S_HI_OFF,
+                &IQ2S_GRID[..],
+            ),
+            (
+                "IQ1_S",
+                MOE_RAW_IQ1S_LO_OFF,
+                MOE_RAW_IQ1S_HI_OFF,
+                &IQ1S_GRID[..],
+            ),
+        ] {
+            for &idx in &[0usize, grid.len() - 1] {
+                let entry = grid[idx];
+                for j in 0..8usize {
+                    // quant.rs grid_byte_u64(entry, j)
+                    let want = ((entry >> (8 * j)) & 0xff) as u8;
+                    let word = if j >= 4 {
+                        words[hi_off + idx]
+                    } else {
+                        words[lo_off + idx]
+                    };
+                    let got = ((word >> ((j & 3) * 8)) & 0xff) as u8;
+                    assert_eq!(got, want, "{label} idx {idx} byte {j}");
+                }
+                // Lo word byte 0 is the low byte of the u64 and hi word byte 0
+                // is the high byte of byte 4..7 (same value as quant.rs).
+                assert_eq!(words[lo_off + idx] as u8, (entry & 0xff) as u8);
+                assert_eq!(
+                    (words[hi_off + idx] & 0xff) as u8,
+                    ((entry >> 32) & 0xff) as u8
+                );
+            }
+        }
+
+        // WGSL constants in every IQ shader must literally match the Rust
+        // offsets (parsed from `const NAME: u32 = VALUEu;`).
+        let signs = MOE_RAW_IQ2_SIGNS_OFF;
+        let xxs_lo = MOE_RAW_IQ2_XXS_LO_OFF;
+        let xxs_hi = MOE_RAW_IQ2_XXS_HI_OFF;
+        let xs_lo = MOE_RAW_IQ2_XS_LO_OFF;
+        let xs_hi = MOE_RAW_IQ2_XS_HI_OFF;
+        let iq2s_lo = MOE_RAW_IQ2S_LO_OFF;
+        let iq2s_hi = MOE_RAW_IQ2S_HI_OFF;
+        let iq1s_lo = MOE_RAW_IQ1S_LO_OFF;
+        let iq1s_hi = MOE_RAW_IQ1S_HI_OFF;
+        let shaders: [(&str, &str, &[(&str, usize)]); 5] = [
+            (
+                "moe_raw_iq2_xxs.wgsl",
+                include_str!("shaders/moe_raw_iq2_xxs.wgsl"),
+                &[
+                    ("IQ_SIGNS_OFF", signs),
+                    ("IQ2XXS_LO_OFF", xxs_lo),
+                    ("IQ2XXS_HI_OFF", xxs_hi),
+                    ("IQ2XS_LO_OFF", xs_lo),
+                    ("IQ2XS_HI_OFF", xs_hi),
+                ],
+            ),
+            (
+                "moe_raw_iq2_xs.wgsl",
+                include_str!("shaders/moe_raw_iq2_xs.wgsl"),
+                &[
+                    ("IQ_SIGNS_OFF", signs),
+                    ("IQ2XXS_LO_OFF", xxs_lo),
+                    ("IQ2XXS_HI_OFF", xxs_hi),
+                    ("IQ2XS_LO_OFF", xs_lo),
+                    ("IQ2XS_HI_OFF", xs_hi),
+                ],
+            ),
+            (
+                "moe_raw_iq2_s.wgsl",
+                include_str!("shaders/moe_raw_iq2_s.wgsl"),
+                &[
+                    ("IQ_SIGNS_OFF", signs),
+                    ("IQ2XXS_LO_OFF", xxs_lo),
+                    ("IQ2XXS_HI_OFF", xxs_hi),
+                    ("IQ2S_LO_OFF", iq2s_lo),
+                    ("IQ2S_HI_OFF", iq2s_hi),
+                ],
+            ),
+            (
+                "moe_raw_iq1_s.wgsl",
+                include_str!("shaders/moe_raw_iq1_s.wgsl"),
+                &[
+                    ("IQ_SIGNS_OFF", signs),
+                    ("IQ1S_LO_OFF", iq1s_lo),
+                    ("IQ1S_HI_OFF", iq1s_hi),
+                ],
+            ),
+            (
+                "moe_raw_iq1_m.wgsl",
+                include_str!("shaders/moe_raw_iq1_m.wgsl"),
+                &[
+                    ("IQ_SIGNS_OFF", signs),
+                    ("IQ1S_LO_OFF", iq1s_lo),
+                    ("IQ1S_HI_OFF", iq1s_hi),
+                ],
+            ),
+        ];
+        for (name, src, expected) in shaders {
+            assert!(
+                src.contains("@group(0) @binding(6) var<storage, read> iq_tables: array<u32>;"),
+                "{name}: binding-6 table declaration missing"
+            );
+            let mut expected_sorted = expected.to_vec();
+            expected_sorted.sort_unstable();
+            let mut found: Vec<(&str, usize)> = Vec::new();
+            for line in src.lines() {
+                let line = line.trim();
+                let Some(rest) = line.strip_prefix("const ") else {
+                    continue;
+                };
+                let Some((decl, value)) = rest.split_once(": u32 = ") else {
+                    continue;
+                };
+                if !decl.ends_with("_OFF") {
+                    continue;
+                }
+                let number = value
+                    .strip_suffix(';')
+                    .and_then(|v| v.strip_suffix('u'))
+                    .unwrap_or_else(|| panic!("{name}: malformed OFF constant `{line}`"))
+                    .parse::<usize>()
+                    .unwrap_or_else(|_| panic!("{name}: non-numeric OFF constant `{line}`"));
+                found.push((decl, number));
+            }
+            found.sort_unstable();
+            assert_eq!(
+                found, expected_sorted,
+                "{name}: WGSL *_OFF constants must match Rust table offsets"
+            );
+        }
+    }
+
+    #[test]
     fn gpu_production_device_create_and_release_smoke() {
         if skip("gpu_production_device_create_and_release_smoke") {
             return;
@@ -4568,7 +4861,7 @@ mod tests_raw {
     // down 3 blocks; Q6_K rows 420 B / 630 B with odd-block unaligned byte
     // offsets and row-end padding); 32-value-block cases use e=ffe=96
     // (Q8_0/Q4_0/Q5_0 rows 102/54/66 B padded to 26/14/17 words).
-    pub(super) const RAW_CASES: [(&str, GgmlType, GgmlType, usize, usize); 7] = [
+    pub(super) const RAW_CASES: [(&str, GgmlType, GgmlType, usize, usize); 22] = [
         ("raw-q4k", GgmlType::Q4_K, GgmlType::Q4_K, 512, 768),
         ("raw-q5k", GgmlType::Q5_K, GgmlType::Q5_K, 512, 768),
         ("raw-q6k", GgmlType::Q6_K, GgmlType::Q6_K, 512, 768),
@@ -4582,6 +4875,63 @@ mod tests_raw {
         ("raw-q8_0", GgmlType::Q8_0, GgmlType::Q8_0, 96, 96),
         ("raw-q4_0", GgmlType::Q4_0, GgmlType::Q4_0, 96, 96),
         ("raw-q5_0", GgmlType::Q5_0, GgmlType::Q5_0, 96, 96),
+        ("raw-q2k", GgmlType::Q2_K, GgmlType::Q2_K, 512, 768),
+        ("raw-q3k", GgmlType::Q3_K, GgmlType::Q3_K, 512, 768),
+        (
+            "raw-mixed-q2k-q6k",
+            GgmlType::Q2_K,
+            GgmlType::Q6_K,
+            512,
+            768,
+        ),
+        ("raw-mxfp4", GgmlType::MXFP4, GgmlType::MXFP4, 96, 96),
+        (
+            "raw-mixed-q8_0-mxfp4",
+            GgmlType::Q8_0,
+            GgmlType::MXFP4,
+            96,
+            96,
+        ),
+        (
+            "raw-iq2_xxs",
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ2_XXS,
+            512,
+            768,
+        ),
+        ("raw-iq2_xs", GgmlType::IQ2_XS, GgmlType::IQ2_XS, 512, 768),
+        (
+            "raw-mixed-iq2_xxs-iq2_xs",
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ2_XS,
+            512,
+            768,
+        ),
+        ("raw-iq4_xs", GgmlType::IQ4_XS, GgmlType::IQ4_XS, 512, 768),
+        ("raw-iq2_s", GgmlType::IQ2_S, GgmlType::IQ2_S, 512, 768),
+        (
+            "raw-mixed-q4k-iq4_xs",
+            GgmlType::Q4_K,
+            GgmlType::IQ4_XS,
+            512,
+            768,
+        ),
+        (
+            "raw-mixed-iq2_xxs-iq2_s",
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ2_S,
+            512,
+            768,
+        ),
+        ("raw-iq1_s", GgmlType::IQ1_S, GgmlType::IQ1_S, 512, 768),
+        ("raw-iq1_m", GgmlType::IQ1_M, GgmlType::IQ1_M, 512, 768),
+        (
+            "raw-mixed-iq1_s-iq1_m",
+            GgmlType::IQ1_S,
+            GgmlType::IQ1_M,
+            512,
+            768,
+        ),
     ];
 
     fn expected_kind(gate: GgmlType, down: GgmlType) -> RawExpertKind {
@@ -6707,7 +7057,9 @@ mod tests_ring {
         use crate::config::{KvCacheType, MoeExpertFormat, MoeFastPath};
         use crate::forward::Runner;
         use crate::moe::route_logits;
-        use crate::moe_cache::{resolve_expert_storage, ExpertCache, ExpertSlotLayout};
+        use crate::moe_cache::{
+            resolve_expert_storage, ExpertCache, ExpertSlotLayout, RawExpertKind, RawQuantType,
+        };
         use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
         use loki_gguf::GgmlType;
 
@@ -7075,6 +7427,15 @@ mod tests_ring {
                 ("q8_0", GgmlType::Q8_0),
                 ("q4_0", GgmlType::Q4_0),
                 ("q5_0", GgmlType::Q5_0),
+                ("q2k", GgmlType::Q2_K),
+                ("q3k", GgmlType::Q3_K),
+                ("iq2_xxs", GgmlType::IQ2_XXS),
+                ("iq2_xs", GgmlType::IQ2_XS),
+                ("mxfp4", GgmlType::MXFP4),
+                ("iq4_xs", GgmlType::IQ4_XS),
+                ("iq2_s", GgmlType::IQ2_S),
+                ("iq1_s", GgmlType::IQ1_S),
+                ("iq1_m", GgmlType::IQ1_M),
             ] {
                 let spec = TinyMoeSpec::raw_moe("qwen3moe", ty, ty, ty);
                 let (gguf, cfg) =
@@ -7097,6 +7458,69 @@ mod tests_ring {
                     GpuWeightFormat::F16,
                     storage,
                 ));
+            }
+            // Mixed new + existing types with multi-block rows (e=512/ffe=768
+            // for 256-value blocks; e=96/ffe=128 for 32-value blocks).
+            for (name, gate_ty, down_ty, e, ffe) in [
+                (
+                    "raw-mixed-q2k-q6k",
+                    GgmlType::Q2_K,
+                    GgmlType::Q6_K,
+                    512usize,
+                    768usize,
+                ),
+                (
+                    "raw-mixed-q8_0-mxfp4",
+                    GgmlType::Q8_0,
+                    GgmlType::MXFP4,
+                    96,
+                    128,
+                ),
+                (
+                    "raw-mixed-iq2_xxs-iq2_xs",
+                    GgmlType::IQ2_XXS,
+                    GgmlType::IQ2_XS,
+                    512,
+                    768,
+                ),
+                (
+                    "raw-mixed-q4k-iq4_xs",
+                    GgmlType::Q4_K,
+                    GgmlType::IQ4_XS,
+                    512,
+                    768,
+                ),
+                (
+                    "raw-mixed-iq2_xxs-iq2_s",
+                    GgmlType::IQ2_XXS,
+                    GgmlType::IQ2_S,
+                    512,
+                    768,
+                ),
+                (
+                    "raw-mixed-iq1_s-iq1_m",
+                    GgmlType::IQ1_S,
+                    GgmlType::IQ1_M,
+                    512,
+                    768,
+                ),
+            ] {
+                let spec =
+                    TinyMoeSpec::raw_moe_with_dims("qwen3moe", gate_ty, gate_ty, down_ty, e, ffe);
+                let (gguf, cfg) = write_tiny_moe_model_in_memory(name, &spec);
+                let gguf = Arc::new(gguf);
+                let storage =
+                    resolve_expert_storage(&gguf, &cfg, MoeExpertFormat::Raw, GpuWeightFormat::F16)
+                        .unwrap();
+                assert_eq!(
+                    storage,
+                    ExpertStorageMode::Raw(RawExpertKind {
+                        gate_ty: RawQuantType::from_ggml(gate_ty).unwrap(),
+                        down_ty: RawQuantType::from_ggml(down_ty).unwrap(),
+                    }),
+                    "{name}"
+                );
+                cases.push((name.to_string(), gguf, cfg, GpuWeightFormat::F16, storage));
             }
             for (fmt, name) in [
                 (GpuWeightFormat::F16, "f16"),
@@ -7142,14 +7566,28 @@ mod tests_ring {
                         "{name} layer-aligned"
                     );
                     let (pre_off, dec_off) = run_shared_solo(&legacy, &prompt, &decode);
-                    // Warm the complete cache with a non-logits legacy prefill
-                    // so the measured fresh runner's 40-token prefill (32+8
-                    // chunked) and decode both take the fast batch/solo paths.
-                    let mut warm = fast.create_runner(0).unwrap();
-                    warm.prefill_tokens(&prompt, 0, false).unwrap();
+                    // Warm the complete cache with non-logits prefills so the
+                    // measured fresh runner's 40-token prefill (32+8 chunked)
+                    // and decode both take the fast batch/solo paths. Low-bit
+                    // fixtures can route very sharply on the first token set,
+                    // so try a few distinct prompts until every key is touched.
+                    for attempt in 0..4u32 {
+                        let warm_tokens: Vec<u32> = match attempt {
+                            0 => prompt.clone(),
+                            1 => (0..40).map(|i| (i * 11 + 5) % 60).collect(),
+                            2 => (0..40).map(|i| (i * 13 + 7) % 60).collect(),
+                            _ => (0..40).map(|i| (i * 17 + 1) % 60).collect(),
+                        };
+                        let mut warm = fast.create_runner(0).unwrap();
+                        warm.prefill_tokens(&warm_tokens, 0, false).unwrap();
+                        if fast.moe.as_ref().unwrap().fast_ready() {
+                            break;
+                        }
+                    }
                     assert!(
                         fast.moe.as_ref().unwrap().fast_ready(),
-                        "{name} {kv:?} fast_ready after complete prefill"
+                        "{name} {kv:?} fast_ready after complete prefill: {:?}",
+                        fast.moe_cache_stats().unwrap()
                     );
                     let perf_before_prefill = fast.moe_perf_stats().unwrap();
                     let mut fast_runner = fast.create_runner(0).unwrap();
@@ -7231,7 +7669,10 @@ mod tests_ring {
                     assert!(st.hits > 0, "{name} {kv:?}: {st:?}");
                 }
             }
-            eprintln!("fast vs legacy all 9 families x f16/int8 worst logit diff: {worst:e}");
+            eprintln!(
+                "fast vs legacy all {} storage cases x f16/int8 worst logit diff: {worst:e}",
+                cases.len()
+            );
             assert!(worst <= 2e-3, "worst diff {worst}");
         }
 
@@ -8371,6 +8812,221 @@ mod tests_ring {
             assert_eq!(perf_after.fast_submits, perf_before.fast_submits);
             let st = fast.moe_cache_stats().unwrap();
             assert_eq!(st.poisoned.as_deref(), Some("injected from_hidden poison"));
+        }
+        fn warm_hybrid_lowbit(
+            shared: &Arc<GpuShared>,
+            gguf: &Arc<GgufFile>,
+            cfg: &ModelConfig,
+            kv: KvCacheType,
+        ) {
+            for attempt in 0..4u32 {
+                let warm_tokens: Vec<u32> = match attempt {
+                    0 => prompt_tokens(40),
+                    1 => (0..40).map(|i| (i * 11 + 5) % 60).collect(),
+                    2 => (0..40).map(|i| (i * 13 + 7) % 60).collect(),
+                    _ => (0..40).map(|i| (i * 17 + 1) % 60).collect(),
+                };
+                let mut cpu = Runner::new(Arc::clone(gguf), cfg.clone(), 64, kv).unwrap();
+                let mut gpu = shared.create_runner(0).unwrap();
+                let prefix_layers = gpu.first_layer();
+                for (pos, &tok) in warm_tokens.iter().enumerate() {
+                    let hidden = cpu.forward_prefix_hidden(tok, pos, prefix_layers).unwrap();
+                    gpu.forward_from_hidden(&hidden, pos, false).unwrap();
+                }
+                if shared.moe.as_ref().unwrap().fast_ready() {
+                    return;
+                }
+            }
+            panic!(
+                "hybrid low-bit cache did not complete: {:?}",
+                shared.moe_cache_stats().unwrap()
+            );
+        }
+
+        #[test]
+        fn moe_gpu_fast_lowbit_hybrid_snapshot_and_poison() {
+            if skip("moe_gpu_fast_lowbit_hybrid_snapshot_and_poison") {
+                return;
+            }
+            let _serial = GPU_MOE_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let fmt = GpuWeightFormat::F16;
+            let kv = KvCacheType::F16;
+            let tokens: Vec<u32> = prompt_tokens(6)
+                .into_iter()
+                .chain(decode_tokens(3))
+                .collect();
+            for (tag, ty) in [
+                ("q2k", GgmlType::Q2_K),
+                ("q3k", GgmlType::Q3_K),
+                ("mxfp4", GgmlType::MXFP4),
+                ("iq2_xxs", GgmlType::IQ2_XXS),
+                ("iq2_xs", GgmlType::IQ2_XS),
+                ("iq4_xs", GgmlType::IQ4_XS),
+                ("iq2_s", GgmlType::IQ2_S),
+                ("iq1_s", GgmlType::IQ1_S),
+                ("iq1_m", GgmlType::IQ1_M),
+            ] {
+                let spec = TinyMoeSpec::raw_moe("qwen3moe", ty, ty, ty);
+                let (gguf, cfg) =
+                    write_tiny_moe_model_in_memory(&format!("fast-lowbit-{tag}"), &spec);
+                let gguf = Arc::new(gguf);
+                let storage =
+                    resolve_expert_storage(&gguf, &cfg, MoeExpertFormat::Raw, fmt).unwrap();
+                let off = build_shared(
+                    &gguf,
+                    &cfg,
+                    fmt,
+                    storage,
+                    kv,
+                    1,
+                    1,
+                    full_budget(),
+                    MoeFastPath::Off,
+                );
+                let auto = build_shared(
+                    &gguf,
+                    &cfg,
+                    fmt,
+                    storage,
+                    kv,
+                    1,
+                    1,
+                    full_budget(),
+                    MoeFastPath::Auto,
+                );
+                assert!(auto.moe.as_ref().unwrap().plan.layer_aligned, "{tag}");
+                warm_hybrid_lowbit(&auto, &gguf, &cfg, kv);
+                let mut cpu = Runner::new(Arc::clone(&gguf), cfg.clone(), 64, kv).unwrap();
+                let hidden: Vec<Vec<f32>> = tokens
+                    .iter()
+                    .enumerate()
+                    .map(|(pos, &tok)| cpu.forward_prefix_hidden(tok, pos, 1).unwrap())
+                    .collect();
+                let run = |shared: &Arc<GpuShared>, check_fast: bool| -> Vec<Vec<f32>> {
+                    let mut runner = shared.create_runner(0).unwrap();
+                    let mut outs = Vec::new();
+                    for (pos, h) in hidden.iter().enumerate() {
+                        let before = check_fast.then(|| shared.moe_perf_stats().unwrap());
+                        let out = runner
+                            .forward_from_hidden(h, pos, true)
+                            .unwrap()
+                            .unwrap()
+                            .to_vec();
+                        if let Some(b) = before {
+                            let a = shared.moe_perf_stats().unwrap();
+                            assert_eq!(
+                                a.fast_calls,
+                                b.fast_calls + 1,
+                                "{tag} hybrid pos {pos} fast_calls: {a:?}"
+                            );
+                            assert_eq!(
+                                a.fast_layers,
+                                b.fast_layers + 1,
+                                "{tag} hybrid pos {pos} fast_layers: {a:?}"
+                            );
+                            assert_eq!(
+                                a.fast_submits,
+                                b.fast_submits + 1,
+                                "{tag} hybrid pos {pos} fast_submits: {a:?}"
+                            );
+                        }
+                        outs.push(out);
+                    }
+                    outs
+                };
+                let off_outs = run(&off, false);
+                let auto_outs = run(&auto, true);
+                assert_eq!(off.moe_perf_stats().unwrap().fast_calls, 0, "{tag}");
+                for (pos, (a, b)) in auto_outs.iter().zip(off_outs.iter()).enumerate() {
+                    let d = max_abs_diff(a, b);
+                    assert!(d <= 1e-4, "{tag} hybrid pos {pos} diff {d}");
+                    assert_eq!(greedy_argmax(a), greedy_argmax(b), "{tag} hybrid {pos}");
+                }
+                let st = auto.moe_cache_stats().unwrap();
+                assert!(st.poisoned.is_none(), "{tag}: {st:?}");
+                assert_eq!(st.evictions, 0, "{tag}: {st:?}");
+            }
+
+            // Representative int8-KV hybrid fast snapshot restore + poison.
+            for (tag, ty) in [("iq2_xxs", GgmlType::IQ2_XXS), ("iq1_m", GgmlType::IQ1_M)] {
+                let kv8 = KvCacheType::Int8;
+                let spec = TinyMoeSpec::raw_moe("qwen3moe", ty, ty, ty);
+                let (gguf, cfg) =
+                    write_tiny_moe_model_in_memory(&format!("fast-lowbit-{tag}"), &spec);
+                let gguf = Arc::new(gguf);
+                let storage =
+                    resolve_expert_storage(&gguf, &cfg, MoeExpertFormat::Raw, fmt).unwrap();
+                let auto = build_shared(
+                    &gguf,
+                    &cfg,
+                    fmt,
+                    storage,
+                    kv8,
+                    1,
+                    1,
+                    full_budget(),
+                    MoeFastPath::Auto,
+                );
+                assert!(auto.moe.as_ref().unwrap().plan.layer_aligned, "{tag}");
+                warm_hybrid_lowbit(&auto, &gguf, &cfg, kv8);
+                let mut cpu = Runner::new(Arc::clone(&gguf), cfg.clone(), 64, kv8).unwrap();
+                let hidden: Vec<Vec<f32>> = tokens
+                    .iter()
+                    .enumerate()
+                    .map(|(pos, &tok)| cpu.forward_prefix_hidden(tok, pos, 1).unwrap())
+                    .collect();
+                let mut r0 = auto.create_runner(0).unwrap();
+                for pos in 0..6usize {
+                    r0.forward_from_hidden(&hidden[pos], pos, false).unwrap();
+                }
+                let snap = r0.snapshot_kv_prefix(6).unwrap();
+                assert!(!snap.is_empty());
+                let mut r1 = auto.create_runner(0).unwrap();
+                r1.restore_kv_prefix(6, &snap).unwrap();
+                assert_eq!(r1.position(), 6);
+                let before0 = auto.moe_perf_stats().unwrap();
+                let out0 = r0
+                    .forward_from_hidden(&hidden[6], 6, true)
+                    .unwrap()
+                    .unwrap()
+                    .to_vec();
+                let after0 = auto.moe_perf_stats().unwrap();
+                assert_eq!(after0.fast_calls, before0.fast_calls + 1);
+                assert_eq!(after0.fast_layers, before0.fast_layers + 1);
+                assert_eq!(after0.fast_submits, before0.fast_submits + 1);
+                let before1 = auto.moe_perf_stats().unwrap();
+                let out1 = r1
+                    .forward_from_hidden(&hidden[6], 6, true)
+                    .unwrap()
+                    .unwrap()
+                    .to_vec();
+                let after1 = auto.moe_perf_stats().unwrap();
+                assert_eq!(after1.fast_calls, before1.fast_calls + 1);
+                assert_bits_eq(&out1, &out0, &format!("{tag} int8 hybrid fast snapshot"));
+                assert_eq!(r0.position(), 7);
+                let perf_before = auto.moe_perf_stats().unwrap();
+                auto.moe
+                    .as_ref()
+                    .unwrap()
+                    .set_test_poisoned("injected lowbit hybrid poison");
+                let err = r0
+                    .forward_from_hidden(&hidden[7], 7, true)
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("poisoned"), "{tag}: {err}");
+                assert_eq!(r0.position(), 7);
+                let perf_after = auto.moe_perf_stats().unwrap();
+                assert_eq!(perf_after.fast_calls, perf_before.fast_calls);
+                assert_eq!(perf_after.fast_layers, perf_before.fast_layers);
+                assert_eq!(perf_after.fast_submits, perf_before.fast_submits);
+                let st = auto.moe_cache_stats().unwrap();
+                assert_eq!(
+                    st.poisoned.as_deref(),
+                    Some("injected lowbit hybrid poison")
+                );
+            }
         }
     }
 }

@@ -50,10 +50,11 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   (up to 8 rows per step, bit-identical greedy results); `--gpu-layers N|auto` hybrid offload and
   `--vram-budget-mib` planner.
 - **MoE on GPU:** host-orchestrated routing with a sharded LRU expert cache backed by the GGUF
-  mmap, direct raw-format upload (Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q5_0; mixed gate/up + down types),
-  mapped upload ring, and cache-aware VRAM budgeting. **Phase 2B-2 fast path** moves routing
-  on-device (`moe_route.wgsl`) and executes a fully resident model with **one submit per token**
-  instead of one sync per layer.
+  mmap, direct raw-format upload across **15 GGML types** (Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q5_0, plus
+  low-bit Q2_K, Q3_K, MXFP4, IQ2_XXS, IQ2_XS, IQ2_S, IQ4_XS, IQ1_S, IQ1_M; mixed gate/up + down
+  types), mapped upload ring, and cache-aware VRAM budgeting. **Phase 2B-2 fast path** moves
+  routing on-device (`moe_route.wgsl`) and executes a fully resident model with **one submit per
+  token** instead of one sync per layer.
 - **Speculative decoding** (opt-in, greedy): prompt-lookup n-grams plus an optional draft GGUF
   model (tokenizer-compatible), adaptive cost gate, batched verification on CPU/GPU/hybrid.
   Disabled automatically for constrained/logprobs/bias requests.
@@ -244,7 +245,7 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 554 tests; GPU tests require an adapter (RTX 4080 verified), otherwise skip
+cargo test --workspace          # 561 tests; GPU tests require an adapter (RTX 4080 verified), otherwise skip
 LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior
 cargo build --release -p loki-cli
 ```
@@ -263,8 +264,7 @@ GPU tests run on the real adapter when available and print skip messages when no
   are from deterministic synthetic fixtures until checkpoints are available.
 - **MoE fast path** engages only when the complete expert keyspace is resident in a
   layer-aligned cache; partial-cache workloads stay on the host-routed path (layer-pinned partial
-  fast path, multi-slot MoE batching, low-bit raw expert kernels and MTP-style multi-token weight
-  reuse are next).
+  fast path, multi-slot MoE batching, and MTP-style multi-token weight reuse are next).
 - **GPU compute:** wgpu 0.20/WGSL has no tensor-core access; batch-1 decode is memory-bandwidth
   bound. CPU↔GPU greedy outputs are verified on real models with measured tolerances, while
   cache-invariance is bit-exact; CPU and GPU paths are not claimed bit-identical to each other.

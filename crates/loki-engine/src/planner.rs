@@ -9,7 +9,8 @@
 //!   the output head (always on the GPU when at least one layer is offloaded),
 //!   and `token_embd.weight` when full offload needs it for embeddings;
 //! * 1-D aux vectors (norms, biases, RoPE frequencies), using the full-model
-//!   sum as a conservative upper bound;
+//!   sum as a conservative upper bound, plus the shared MoE IQ lookup-table
+//!   buffer once per GPU MoE context ([`MOE_RAW_TABLES_BYTES`]);
 //! * per-slot KV caches for the GPU-resident layers in the selected KV format;
 //! * per-slot activation/staging scratch (plus the batched-prefill scratch
 //!   when all layers are on the GPU);
@@ -21,7 +22,7 @@
 use loki_gguf::{GgufFile, TensorInfo};
 
 use crate::config::{GpuWeightFormat, KvCacheType, ModelConfig, MoeExpertFormat};
-use crate::moe_cache::{ExpertSlotLayout, ExpertStorageMode};
+use crate::moe_cache::{ExpertSlotLayout, ExpertStorageMode, MOE_RAW_TABLES_BYTES};
 use crate::weights::layer_flags;
 use crate::EngineError;
 
@@ -585,12 +586,19 @@ fn build_input(
         .saturating_add(16)
         .saturating_add((GPU_BATCH_TOKENS as u64) * 4);
 
+    let mut aux_bytes = estimate_aux_bytes(gguf, cfg);
+    if cfg.is_moe() {
+        // The shared read-only IQ2/IQ1 lookup-table buffer (binding 6) is
+        // allocated once per GPU MoE context, independent of runner slots.
+        aux_bytes = aux_bytes.saturating_add(MOE_RAW_TABLES_BYTES);
+    }
+
     Ok(GpuPlanInput {
         n_layer: cfg.n_layer,
         layer_weight_bytes,
         head_weight_bytes,
         embed_weight_bytes,
-        aux_bytes: estimate_aux_bytes(gguf, cfg),
+        aux_bytes,
         kv_bytes_per_layer_per_slot: kv_one_layer,
         slots,
         decode_scratch_per_slot,
@@ -2039,6 +2047,20 @@ mod tests {
             fast_params_upper,
             (1 + 5 * cfg.n_layer as u64) * MAX_UNIFORM_ALIGNMENT_BYTES as u64
         );
+        // MoE aux includes the shared 30,848-byte IQ table buffer exactly
+        // once per shared context (not per runner slot).
+        let aux_without_tables = estimate_aux_bytes(&gguf, &cfg);
+        assert_eq!(
+            input.aux_bytes,
+            aux_without_tables + crate::moe_cache::MOE_RAW_TABLES_BYTES
+        );
+        assert_eq!(input.aux_bytes, aux_without_tables + 30_848);
+        let input_more_slots =
+            build_input(&gguf, &cfg, capacity, slots + 2, fmt, KvCacheType::F16, MIB).unwrap();
+        assert_eq!(
+            input_more_slots.aux_bytes, input.aux_bytes,
+            "shared raw IQ table aux must not scale with runner slots"
+        );
         let decode_lower = act_floats * 4
             + staging
             + route
@@ -2325,6 +2347,71 @@ mod tests {
             packed_auto.plan.moe_storage,
             Some(ExpertStorageMode::Packed(GpuWeightFormat::F16))
         );
+
+        // Low-bit raw types use their smaller slot bytes for planning, key
+        // counts and breakdown labels (e=ffe=256, 1 block/row, keys=8).
+        for (tag, gate_ty, down_ty, label) in [
+            (
+                "planner-moe-lowbit-q2k-q6k",
+                GgmlType::Q2_K,
+                GgmlType::Q6_K,
+                "Q2_K/Q6_K",
+            ),
+            (
+                "planner-moe-lowbit-iq2xxs-iq2s",
+                GgmlType::IQ2_XXS,
+                GgmlType::IQ2_S,
+                "IQ2_XXS/IQ2_S",
+            ),
+            (
+                "planner-moe-lowbit-iq1s-iq1m",
+                GgmlType::IQ1_S,
+                GgmlType::IQ1_M,
+                "IQ1_S/IQ1_M",
+            ),
+        ] {
+            let spec =
+                TinyMoeSpec::raw_moe_with_dims("qwen3moe", gate_ty, gate_ty, down_ty, 256, 256);
+            let (gguf, cfg) = write_tiny_moe_model_in_memory(tag, &spec);
+            let kind = RawExpertKind {
+                gate_ty: RawQuantType::from_ggml(gate_ty).unwrap(),
+                down_ty: RawQuantType::from_ggml(down_ty).unwrap(),
+            };
+            let storage = ExpertStorageMode::Raw(kind);
+            let raw_slot = ExpertSlotLayout::from_storage(&cfg, storage)
+                .unwrap()
+                .slot_bytes;
+            let f16_slot = ExpertSlotLayout::new(&cfg, GpuWeightFormat::F16)
+                .unwrap()
+                .slot_bytes;
+            assert!(raw_slot < f16_slot, "{tag}: {raw_slot} vs {f16_slot}");
+            let keys = (cfg.n_layer * cfg.n_expert) as u64;
+            let plan = plan_moe_gpu_layers_with_format(
+                &gguf,
+                &cfg,
+                64,
+                1,
+                GpuWeightFormat::F16,
+                KvCacheType::F16,
+                64,
+                None,
+                MoeExpertFormat::Auto,
+            )
+            .unwrap();
+            assert_eq!(plan.plan.moe_storage, Some(storage), "{tag}");
+            assert_eq!(plan.plan.gpu_layers, cfg.n_layer, "{tag}");
+            assert_eq!(plan.cache_bytes, keys * raw_slot, "{tag}");
+            assert_eq!(plan.plan.moe_cache_bytes, Some(keys * raw_slot), "{tag}");
+            assert!(keys * raw_slot < keys * f16_slot, "{tag}");
+            let breakdown = plan.plan.breakdown();
+            let want = format!("moe experts raw {label}");
+            assert!(breakdown.contains(&want), "{tag}: {breakdown}");
+            // Same expert budget fits strictly more low-bit keys than f16.
+            assert!(
+                (keys * f16_slot) / raw_slot > keys,
+                "{tag}: no key-count benefit"
+            );
+        }
     }
 
     #[test]

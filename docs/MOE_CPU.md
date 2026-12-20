@@ -200,16 +200,15 @@ writes `%TEMP%\loki-synth-moe-q4k-bench.gguf`, 11,118,848 bytes):
     reference; prompt-cache repeat/erase; slot snapshot save/erase/restore; speculative
     prompt-lookup decoding uses grouped `verify_batch` and produces identical tokens.
 
-Full workspace (at `9bc5e3f` including Phase 2A, plus Phase 2B-1/2B-2 on branches
-`feat/moe-2b1`/`feat/moe-2b2`): 468 unit/integration tests pass + 2 `loki-io` doctests = 470
-passing test cases (engine 271 passed of 272 + 1 ignored bench helper; this includes the 13 CPU
-MoE tests above, 23 raw-expert/audit tests from the raw branch, 18 Phase 2B-1
-instrumentation/synthetic-fixture/upload-ring tests and 18 Phase 2B-2 tests: 2 layer-aligned cache
-plan/dedicated-slot tests, 13 fast-path tests [12 GPU device-route/fast-path incl. route
-boundaries/stress, ready transition/rewind, full-GPU forward_from_hidden+poison + 1 CPU
-`moe_fast_dims_ok` predicate], 1 config `MoeFastPath` serde/parse test, 1 GPU engine fast Auto/Off
-test [extended with prompt-cache/snapshot/speculative], and 1 CLI `--moe-fast-path` parse test); all
-existing 397 tests from `40ccd0c` pass unchanged, including
+Full workspace (including Phase 2A/2B-1/2B-2 + AVX-512/native I/O/paged KV + low-bit raw): 561
+unit/integration tests pass + 2 `loki-io` doctests = 563 passing test cases (GGUF 75 passed + 1
+ignored microbenchmark, CLI 13, tokenizer 7, engine 332 passed of 333 + 1 ignored bench helper,
+registry 4, server 56, loki-io 74; this includes the 13 CPU MoE tests above,
+23 raw-expert/audit tests from the raw branch, 18 Phase 2B-1
+instrumentation/synthetic-fixture/upload-ring tests, 18 Phase 2B-2 tests, 1 low-bit GPU test
+(`moe_gpu_fast_lowbit_hybrid_snapshot_and_poison`) and 6 low-bit CPU-only review tests, extending
+raw fixture coverage to 15 raw types / 22 RAW_CASES / 24 fast storage cases; 2 ignored helpers
+total); all existing 397 tests from `40ccd0c` pass unchanged, including
 the RTX 4080 GPU MoE tests (which use `Runner::prefill_batch`/hybrid CPU prefix as the oracle and
 still pass because the grouped CPU path is bit-exact with the old per-token path).
 `cargo fmt --all -- --check`, `cargo check --workspace --all-targets` (zero warnings),

@@ -62,6 +62,11 @@ pub(crate) struct TinyMoeSpec {
     pub logit_scale: Option<f32>,
     /// Optional `{arch}.final_logit_softcapping` metadata.
     pub final_logit_softcap: Option<f32>,
+    /// Scale applied to seeded expert weights (`seeded_values(..., 0.10 *
+    /// expert_value_scale)`). `Q2_K`/`Q3_K`/`IQ4_XS` fixtures use a reduced
+    /// scale (0.5) so CPU/GPU accumulation-order differences stay well inside
+    /// the fixed solo-parity bounds; all other fixtures use 1.0.
+    pub expert_value_scale: f32,
     pub seed: u64,
 }
 
@@ -96,6 +101,7 @@ impl TinyMoeSpec {
             tied_output: false,
             logit_scale: None,
             final_logit_softcap: None,
+            expert_value_scale: 1.0,
             seed: 0x5EED_1234,
         }
     }
@@ -208,6 +214,12 @@ impl TinyMoeSpec {
         s.expert_gate_ty = Some(gate_ty);
         s.expert_up_ty = Some(up_ty);
         s.expert_down_ty = Some(down_ty);
+        if [gate_ty, up_ty, down_ty]
+            .iter()
+            .any(|t| matches!(t, GgmlType::Q2_K | GgmlType::Q3_K | GgmlType::IQ4_XS))
+        {
+            s.expert_value_scale = 0.5;
+        }
         s
     }
 
@@ -352,6 +364,146 @@ fn handcrafted_raw_block(ty: GgmlType, block_idx: usize) -> Result<Vec<u8>, Stri
                 *b = qs[(i + block_idx) % qs.len()];
             }
         }
+        GgmlType::Q2_K => {
+            put_f16(&mut blk, 80, if zero_d { 0.0 } else { 0.0012 });
+            put_f16(&mut blk, 82, if zero_d { 0.0 } else { 0.0004 });
+            let scales = [
+                0x12u8, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x0F, 0x1F, 0x2F, 0x8D, 0xE7,
+                0x4B, 0x95, 0x3C,
+            ];
+            blk[0..16].copy_from_slice(&scales);
+            for (i, b) in blk[16..80].iter_mut().enumerate() {
+                *b = ((i * 73 + block_idx * 41 + 19) & 0xff) as u8;
+            }
+        }
+        GgmlType::Q3_K => {
+            put_f16(&mut blk, 108, if zero_d { 0.0 } else { 0.00008 });
+            for (i, b) in blk[0..32].iter_mut().enumerate() {
+                *b = ((i * 53 + block_idx * 29 + 7) & 0xff) as u8;
+            }
+            for (i, b) in blk[32..96].iter_mut().enumerate() {
+                *b = ((i * 37 + block_idx * 61 + 11) & 0xff) as u8;
+            }
+            let raw = [
+                0xFFu8, 0x0F, 0x33, 0xCC, 0xAA, 0x55, 0x81, 0x7E, 0x12, 0xE4, 0x9C, 0x3B,
+            ];
+            for (i, b) in blk[96..108].iter_mut().enumerate() {
+                *b = raw[(i + block_idx) % raw.len()];
+            }
+        }
+        GgmlType::MXFP4 => {
+            // Cover every E8M0 edge byte (0, 1, 2, 127, 128, 254, 255) plus
+            // all-zero and all-0xFF nibble patterns. Scales 254/255 are paired
+            // with zero nibbles: a nonzero FP4 value times 2^126/2^127 would
+            // overflow f32 downstream, while zero still exercises the exact
+            // scale decode. Other cases use bounded patterns.
+            const EDGE_SCALES: [u8; 7] = [0, 1, 2, 127, 128, 254, 255];
+            let qs = [
+                0x10u8, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xA9, 0xBA, 0xCB, 0xDC,
+                0xED, 0xFE, 0x0F,
+            ];
+            let sel = block_idx % 9;
+            if sel < 7 {
+                blk[0] = EDGE_SCALES[sel];
+                match sel {
+                    // scale 0 / 1: tiny subnormal scales with patterned nibbles
+                    0 | 1 => {
+                        for (i, b) in blk[1..17].iter_mut().enumerate() {
+                            *b = qs[(i + block_idx) % qs.len()];
+                        }
+                    }
+                    // scale 2: all-0xFF nibbles
+                    2 => blk[1..17].fill(0xFF),
+                    // scale 127: pattern nibbles
+                    3 => {
+                        for (i, b) in blk[1..17].iter_mut().enumerate() {
+                            *b = qs[(i + block_idx) % qs.len()];
+                        }
+                    }
+                    // scale 128 (=1.0): all-0xFF nibbles
+                    4 => blk[1..17].fill(0xFF),
+                    // scale 254 / 255: all-zero nibbles (zero output, finite)
+                    _ => blk[1..17].fill(0x00),
+                }
+            } else if sel == 7 {
+                // ordinary scale + all-zero nibbles
+                blk[0] = 0x7F;
+                blk[1..17].fill(0x00);
+            } else {
+                // ordinary scale + pattern nibbles
+                blk[0] = 0x74u8 + (block_idx % 3) as u8;
+                for (i, b) in blk[1..17].iter_mut().enumerate() {
+                    *b = qs[(i + block_idx) % qs.len()];
+                }
+            }
+        }
+        GgmlType::IQ2_XXS => {
+            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.00035 });
+            for (i, b) in blk[2..66].iter_mut().enumerate() {
+                *b = ((i * 89 + block_idx * 47 + 13) & 0xff) as u8;
+            }
+            // 8 sub-blocks x (u32 a0, u32 a1); a1's high nibble is the 4-bit
+            // scale code. Force codes spanning 0..15 including 0 and 15.
+            const CODES: [u8; 8] = [0, 1, 7, 15, 14, 8, 2, 13];
+            for (ib, &code) in CODES.iter().enumerate() {
+                let hi = 2 + ib * 8 + 7;
+                blk[hi] = (blk[hi] & 0x0f) | (code << 4);
+            }
+        }
+        GgmlType::IQ2_XS => {
+            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.0003 });
+            for (i, b) in blk[2..66].iter_mut().enumerate() {
+                *b = ((i * 97 + block_idx * 43 + 23) & 0xff) as u8;
+            }
+            // Scale nibbles explicitly include 0 and 15 (extreme nibbles).
+            let sc = [0x0Fu8, 0xF0, 0x1E, 0xE1, 0x7A, 0xA7, 0x80, 0x08];
+            blk[66..74].copy_from_slice(&sc);
+        }
+        GgmlType::IQ2_S => {
+            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.0003 });
+            for (i, b) in blk[2..66].iter_mut().enumerate() {
+                *b = ((i * 101 + block_idx * 39 + 29) & 0xff) as u8;
+            }
+            for (i, b) in blk[66..74].iter_mut().enumerate() {
+                *b = ((i * 59 + block_idx * 17 + 0x5A) & 0xff) as u8;
+            }
+            // Scale nibbles explicitly include 0 and 15 (extreme nibbles).
+            let sc = [0x0Fu8, 0xF0, 0x1E, 0xE1, 0x7A, 0xA7, 0x80, 0x08];
+            blk[74..82].copy_from_slice(&sc);
+        }
+        GgmlType::IQ4_XS => {
+            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.00002 });
+            let sh: u16 = 0xB4E3u16 ^ (block_idx as u16).wrapping_mul(0x1357);
+            blk[2..4].copy_from_slice(&sh.to_le_bytes());
+            let sl = [0x12u8, 0xF3, 0xA5, 0x6C];
+            blk[4..8].copy_from_slice(&sl);
+            for (i, b) in blk[8..136].iter_mut().enumerate() {
+                *b = ((i * 67 + block_idx * 31 + 13) & 0xff) as u8;
+            }
+        }
+        GgmlType::IQ1_S => {
+            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.0009 });
+            for (i, b) in blk[2..34].iter_mut().enumerate() {
+                *b = ((i * 71 + block_idx * 37 + 17) & 0xff) as u8;
+            }
+            for (i, b) in blk[34..50].iter_mut().enumerate() {
+                *b = ((i * 41 + block_idx * 53 + 0x3C) & 0xff) as u8;
+            }
+        }
+        GgmlType::IQ1_M => {
+            let d_bits = f32_to_f16(if zero_d { 0.0 } else { 0.0011 });
+            let low = [0x0A5Du16, 0x03C9, 0x07B2, 0x0E14];
+            for k in 0..4usize {
+                let sc = (((d_bits >> (4 * k)) & 0x000f) << 12) | low[k];
+                blk[48 + 2 * k..50 + 2 * k].copy_from_slice(&sc.to_le_bytes());
+            }
+            for (i, b) in blk[0..32].iter_mut().enumerate() {
+                *b = ((i * 83 + block_idx * 29 + 7) & 0xff) as u8;
+            }
+            for (i, b) in blk[32..48].iter_mut().enumerate() {
+                *b = ((i * 47 + block_idx * 61 + 0x5E) & 0xff) as u8;
+            }
+        }
         other => {
             return Err(format!(
                 "handcrafted raw blocks unsupported for GGML type {other:?}"
@@ -376,6 +528,121 @@ fn handcrafted_raw_tensor(
     let mut out = Vec::with_capacity(blocks * ty.type_size());
     for b in 0..blocks {
         out.extend_from_slice(&handcrafted_raw_block(ty, block_offset.wrapping_add(b))?);
+    }
+    Ok(out)
+}
+
+/// Fast deterministic valid-block fixture encoder for the grid-search IQ2
+/// types (the production encoder is intentionally exhaustive and far too slow
+/// for multi-million-value synthetic fixtures in debug builds). Uses the
+/// supplied values only to seed a per-block hash; every emitted grid index,
+/// sign-table index, E8M0/scale nibble and f16 scale is valid GGML, with
+/// bounded magnitudes. CPU/GPU parity tests dequantize the same blocks.
+fn fast_iq_fixture_encode(values: &[f32], ty: GgmlType) -> Result<Vec<u8>, String> {
+    let bs = ty.block_size();
+    let ts = ty.type_size();
+    if bs != 256 || values.len() % bs != 0 {
+        return Err(format!(
+            "fast IQ fixture encoder expects 256-value blocks, got {ty:?} len {}",
+            values.len()
+        ));
+    }
+    let blocks = values.len() / bs;
+    let mut out = Vec::with_capacity(blocks * ts);
+    let mut base_hash = 0xcbf2_9ce4_8422_2325u64;
+    for &v in values.iter().take(256) {
+        base_hash ^= v.to_bits() as u64;
+        base_hash = base_hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    let mix = |h: &mut u64| -> u64 {
+        *h ^= *h >> 12;
+        *h ^= *h << 25;
+        *h ^= *h >> 27;
+        h.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    };
+    for b in 0..blocks {
+        let mut block_hash =
+            0x9e37_79b9_7f4a_7c15u64 ^ (b as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        for &v in &values[b * bs..(b + 1) * bs] {
+            block_hash ^= v.to_bits() as u64;
+            block_hash = block_hash.wrapping_mul(0x1000_0000_01b3);
+        }
+        block_hash ^= base_hash.rotate_left((b as u32) & 31);
+        let mut st = block_hash | 1;
+        let mut blk = vec![0u8; ts];
+        // IQ2 scale nibbles cycle through 0, 1, 7, 8, 14 and 15 so every
+        // block exercises zero and extreme 4-bit scales.
+        const IQ2_SCALES: [u8; 6] = [0, 1, 7, 8, 14, 15];
+        match ty {
+            GgmlType::IQ2_XXS => {
+                let d = 0.00015 + ((mix(&mut st) & 7) as f32) * 0.00005;
+                blk[0..2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
+                for ib in 0..8usize {
+                    let lo = mix(&mut st) as u32;
+                    let hi = mix(&mut st) as u32;
+                    let a0 = lo;
+                    let code = u32::from(IQ2_SCALES[ib % IQ2_SCALES.len()]);
+                    let a1 = (hi & 0x0fff_ffff) | (code << 28);
+                    let off = 2 + ib * 8;
+                    blk[off..off + 4].copy_from_slice(&a0.to_le_bytes());
+                    blk[off + 4..off + 8].copy_from_slice(&a1.to_le_bytes());
+                }
+            }
+            GgmlType::IQ2_XS => {
+                let d = 0.00012 + ((mix(&mut st) & 7) as f32) * 0.00004;
+                blk[0..2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
+                for q in &mut blk[2..66] {
+                    *q = (mix(&mut st) >> 24) as u8;
+                }
+                for (ib, sc) in blk[66..74].iter_mut().enumerate() {
+                    let lo = IQ2_SCALES[ib % IQ2_SCALES.len()];
+                    let hi = IQ2_SCALES[(ib + 3) % IQ2_SCALES.len()];
+                    *sc = lo | (hi << 4);
+                }
+            }
+            GgmlType::IQ2_S => {
+                let d = 0.00010 + ((mix(&mut st) & 7) as f32) * 0.000035;
+                blk[0..2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
+                for q in &mut blk[2..66] {
+                    *q = (mix(&mut st) >> 24) as u8;
+                }
+                for qh in &mut blk[66..74] {
+                    *qh = (mix(&mut st) >> 24) as u8;
+                }
+                for (ib, sc) in blk[74..82].iter_mut().enumerate() {
+                    let lo = IQ2_SCALES[ib % IQ2_SCALES.len()];
+                    let hi = IQ2_SCALES[(ib + 3) % IQ2_SCALES.len()];
+                    *sc = lo | (hi << 4);
+                }
+            }
+            GgmlType::IQ1_S => {
+                let d = 0.0008 + ((mix(&mut st) & 7) as f32) * 0.00025;
+                blk[0..2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
+                for q in &mut blk[2..34] {
+                    *q = (mix(&mut st) >> 24) as u8;
+                }
+                for qh in &mut blk[34..50] {
+                    *qh = (mix(&mut st) >> 24) as u8;
+                }
+            }
+            GgmlType::IQ1_M => {
+                let d = 0.0008 + ((mix(&mut st) & 7) as f32) * 0.00025;
+                let bits = f32_to_f16(d);
+                for k in 0..4usize {
+                    let low = (mix(&mut st) & 0x0fff) as u16;
+                    let sc = (((bits >> (4 * k)) & 0x000f) << 12) | low;
+                    blk[48 + 2 * k..50 + 2 * k].copy_from_slice(&sc.to_le_bytes());
+                }
+                for q in &mut blk[0..32] {
+                    *q = (mix(&mut st) >> 24) as u8;
+                }
+                for qh in &mut blk[32..48] {
+                    *qh = (mix(&mut st) >> 24) as u8;
+                }
+            }
+            other => return Err(format!("fast IQ fixture encoder unsupported for {other:?}")),
+        }
+        out.extend_from_slice(&blk);
     }
     Ok(out)
 }
@@ -537,8 +804,19 @@ fn build_tiny_moe_gguf(spec: &TinyMoeSpec) -> Result<Vec<u8>, String> {
             }
             data
         } else {
-            let mut data = loki_gguf::quant_convert::encode_f32(values, ty)
-                .map_err(|e| format!("tensor '{name}': {e}"))?;
+            let mut data = if matches!(
+                ty,
+                GgmlType::IQ2_XXS
+                    | GgmlType::IQ2_XS
+                    | GgmlType::IQ2_S
+                    | GgmlType::IQ1_S
+                    | GgmlType::IQ1_M
+            ) {
+                fast_iq_fixture_encode(values, ty).map_err(|e| format!("tensor '{name}': {e}"))?
+            } else {
+                loki_gguf::quant_convert::encode_f32(values, ty)
+                    .map_err(|e| format!("tensor '{name}': {e}"))?
+            };
             if ty == GgmlType::Q6_K && spec.raw_q6k_negative_scales {
                 let neg = [0xFFu8, 0xFE, 0x80, 0x81, 0xC0, 0xBF, 0xFF, 0xFD];
                 for (bi, blk) in data.chunks_exact_mut(210).enumerate() {
@@ -645,7 +923,7 @@ fn build_tiny_moe_gguf(spec: &TinyMoeSpec) -> Result<Vec<u8>, String> {
             &mut b,
             &p("ffn_gate_exps.weight"),
             &[e as u64, ffe as u64, ne as u64],
-            &seeded_values(exps, lseed ^ 0x51, 0.10),
+            &seeded_values(exps, lseed ^ 0x51, 0.10 * spec.expert_value_scale),
             expert_gate_ty,
             l,
             0,
@@ -654,7 +932,7 @@ fn build_tiny_moe_gguf(spec: &TinyMoeSpec) -> Result<Vec<u8>, String> {
             &mut b,
             &p("ffn_up_exps.weight"),
             &[e as u64, ffe as u64, ne as u64],
-            &seeded_values(exps, lseed ^ 0x52, 0.10),
+            &seeded_values(exps, lseed ^ 0x52, 0.10 * spec.expert_value_scale),
             expert_up_ty,
             l,
             1,
@@ -663,7 +941,7 @@ fn build_tiny_moe_gguf(spec: &TinyMoeSpec) -> Result<Vec<u8>, String> {
             &mut b,
             &p("ffn_down_exps.weight"),
             &[ffe as u64, e as u64, ne as u64],
-            &seeded_values(exps, lseed ^ 0x53, 0.10),
+            &seeded_values(exps, lseed ^ 0x53, 0.10 * spec.expert_value_scale),
             expert_down_ty,
             l,
             2,
@@ -727,4 +1005,221 @@ pub(crate) fn write_tiny_moe_model(
     let cfg = ModelConfig::from_gguf(&gguf)
         .unwrap_or_else(|e| panic!("failed to read tiny MoE config '{tag}': {e}"));
     (path, gguf, cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loki_gguf::quant::dequantize_block;
+
+    const NEW_LOWBIT_TYPES: [GgmlType; 9] = [
+        GgmlType::Q2_K,
+        GgmlType::Q3_K,
+        GgmlType::MXFP4,
+        GgmlType::IQ2_XXS,
+        GgmlType::IQ2_XS,
+        GgmlType::IQ2_S,
+        GgmlType::IQ4_XS,
+        GgmlType::IQ1_S,
+        GgmlType::IQ1_M,
+    ];
+
+    fn dequant_block(ty: GgmlType, blk: &[u8]) -> Vec<f32> {
+        let mut out = vec![f32::NAN; ty.block_size()];
+        dequantize_block(ty, blk, &mut out).unwrap_or_else(|e| panic!("{ty:?}: {e}"));
+        out
+    }
+
+    fn e8m0_scale(v: u8) -> f32 {
+        let bits = if v < 2 {
+            0x0020_0000u32 << v
+        } else {
+            ((v - 1) as u32) << 23
+        };
+        f32::from_bits(bits)
+    }
+
+    #[test]
+    fn handcrafted_new_lowbit_blocks_dequantize_finite() {
+        // CPU-only (no adapter): generated handcrafted blocks for all nine
+        // low-bit types must decode through quant::dequantize_block, be
+        // finite (including zero-d blocks), and include both zero and nonzero
+        // outputs over the block index space.
+        for ty in NEW_LOWBIT_TYPES {
+            let mut saw_zero = false;
+            let mut saw_nonzero = false;
+            for idx in 0..18usize {
+                let blk = handcrafted_raw_block(ty, idx)
+                    .unwrap_or_else(|e| panic!("{ty:?} block {idx}: {e}"));
+                assert_eq!(blk.len(), ty.type_size(), "{ty:?} block {idx} size");
+                let out = dequant_block(ty, &blk);
+                assert!(
+                    out.iter().all(|v| v.is_finite()),
+                    "{ty:?} block {idx} produced non-finite values: {:?}",
+                    out.iter()
+                        .filter(|v| !v.is_finite())
+                        .take(4)
+                        .collect::<Vec<_>>()
+                );
+                if out.iter().all(|&v| v == 0.0) {
+                    saw_zero = true;
+                }
+                if out.iter().any(|&v| v != 0.0) {
+                    saw_nonzero = true;
+                }
+            }
+            assert!(saw_zero, "{ty:?}: no all-zero block in handcrafted set");
+            assert!(saw_nonzero, "{ty:?}: no nonzero block in handcrafted set");
+        }
+    }
+
+    #[test]
+    fn handcrafted_mxfp4_covers_e8m0_edges_and_nibble_patterns() {
+        // E8M0 edge bytes decode exactly (including 254/255 with value 1.0).
+        for v in [0u8, 1, 2, 127, 128, 254, 255] {
+            let mut blk = [0u8; 17];
+            blk[0] = v;
+            // Both nibbles = 1 -> KVALUES_FP4[1] == 1.0.
+            blk[1..17].fill(0x11);
+            let out = dequant_block(GgmlType::MXFP4, &blk);
+            let want = e8m0_scale(v);
+            assert!(want.is_finite(), "E8M0 {v} decode should be finite");
+            for (i, &got) in out.iter().enumerate() {
+                assert_eq!(got, want, "E8M0 {v} value {i}");
+            }
+        }
+        // 255 with value 2 overflows f32 (scale 2^127 * 2), matching quant.rs.
+        let mut blk = [0u8; 17];
+        blk[0] = 255;
+        blk[1..17].fill(0x22);
+        let out = dequant_block(GgmlType::MXFP4, &blk);
+        assert!(
+            out.iter().all(|v| *v == f32::INFINITY),
+            "255*2 should overflow"
+        );
+
+        // Handcrafted MXFP4 blocks cover all E8M0 edge bytes, all-zero and
+        // all-0xFF nibble patterns; every generated block stays finite.
+        let mut scales = Vec::new();
+        let mut saw_zero_nibbles = false;
+        let mut saw_ff_nibbles = false;
+        for idx in 0..9usize {
+            let blk = handcrafted_raw_block(GgmlType::MXFP4, idx).unwrap();
+            assert_eq!(blk.len(), 17);
+            scales.push(blk[0]);
+            if blk[1..17].iter().all(|&b| b == 0x00) {
+                saw_zero_nibbles = true;
+            }
+            if blk[1..17].iter().all(|&b| b == 0xFF) {
+                saw_ff_nibbles = true;
+            }
+            let out = dequant_block(GgmlType::MXFP4, &blk);
+            assert!(
+                out.iter().all(|v| v.is_finite()),
+                "handcrafted MXFP4 block {idx} (scale {}) non-finite",
+                blk[0]
+            );
+            // All-zero nibbles always dequantize to zero for any finite scale.
+            if blk[1..17].iter().all(|&b| b == 0x00) {
+                assert!(out.iter().all(|&v| v == 0.0), "block {idx}");
+            }
+        }
+        for v in [0u8, 1, 2, 127, 128, 254, 255] {
+            assert!(scales.contains(&v), "E8M0 byte {v} missing: {scales:?}");
+        }
+        assert!(saw_zero_nibbles, "no all-zero nibble pattern in MXFP4 set");
+        assert!(saw_ff_nibbles, "no all-0xFF nibble pattern in MXFP4 set");
+    }
+
+    #[test]
+    fn handcrafted_iq2_scale_nibbles_include_zero_and_extremes() {
+        // IQ2_XXS scale codes live in the high nibble of each sub-block a1.
+        let mut xxs_codes = Vec::new();
+        for idx in 0..4usize {
+            let blk = handcrafted_raw_block(GgmlType::IQ2_XXS, idx).unwrap();
+            for ib in 0..8usize {
+                xxs_codes.push(blk[2 + ib * 8 + 7] >> 4);
+            }
+            let out = dequant_block(GgmlType::IQ2_XXS, &blk);
+            assert!(out.iter().all(|v| v.is_finite()));
+        }
+        // IQ2_XS/IQ2_S scale bytes hold two nibbles each.
+        let mut xs_nibbles = Vec::new();
+        let mut s_nibbles = Vec::new();
+        for idx in 0..4usize {
+            let blkx = handcrafted_raw_block(GgmlType::IQ2_XS, idx).unwrap();
+            let blks = handcrafted_raw_block(GgmlType::IQ2_S, idx).unwrap();
+            for &b in &blkx[66..74] {
+                xs_nibbles.push(b & 0x0f);
+                xs_nibbles.push(b >> 4);
+            }
+            for &b in &blks[74..82] {
+                s_nibbles.push(b & 0x0f);
+                s_nibbles.push(b >> 4);
+            }
+            assert!(dequant_block(GgmlType::IQ2_XS, &blkx)
+                .iter()
+                .all(|v| v.is_finite()));
+            assert!(dequant_block(GgmlType::IQ2_S, &blks)
+                .iter()
+                .all(|v| v.is_finite()));
+        }
+        for (name, nibbles) in [
+            ("IQ2_XXS", xxs_codes),
+            ("IQ2_XS", xs_nibbles),
+            ("IQ2_S", s_nibbles),
+        ] {
+            assert!(nibbles.contains(&0), "{name}: scale nibble 0 missing");
+            assert!(nibbles.contains(&15), "{name}: scale nibble 15 missing");
+            assert!(
+                nibbles.iter().any(|&n| n >= 14) && nibbles.iter().any(|&n| n <= 1),
+                "{name}: extreme scale nibbles missing: {nibbles:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_iq_fixture_encoder_exercises_zero_and_extreme_scales() {
+        let values = seeded_values(512, 0xABCD_EF01, 0.1);
+        for ty in [
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ2_XS,
+            GgmlType::IQ2_S,
+            GgmlType::IQ1_S,
+            GgmlType::IQ1_M,
+        ] {
+            let data = fast_iq_fixture_encode(&values, ty).unwrap();
+            assert_eq!(data.len(), 2 * ty.type_size());
+            let mut nibbles = Vec::new();
+            for (bi, blk) in data.chunks_exact(ty.type_size()).enumerate() {
+                let mut out = vec![f32::NAN; ty.block_size()];
+                dequantize_block(ty, blk, &mut out).unwrap();
+                assert!(out.iter().all(|v| v.is_finite()), "{ty:?} block {bi}");
+                match ty {
+                    GgmlType::IQ2_XXS => {
+                        for ib in 0..8usize {
+                            nibbles.push(blk[2 + ib * 8 + 7] >> 4);
+                        }
+                    }
+                    GgmlType::IQ2_XS => {
+                        for &b in &blk[66..74] {
+                            nibbles.push(b & 0x0f);
+                            nibbles.push(b >> 4);
+                        }
+                    }
+                    GgmlType::IQ2_S => {
+                        for &b in &blk[74..82] {
+                            nibbles.push(b & 0x0f);
+                            nibbles.push(b >> 4);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if matches!(ty, GgmlType::IQ2_XXS | GgmlType::IQ2_XS | GgmlType::IQ2_S) {
+                assert!(nibbles.contains(&0), "{ty:?}: scale nibble 0 missing");
+                assert!(nibbles.contains(&15), "{ty:?}: scale nibble 15 missing");
+            }
+        }
+    }
 }

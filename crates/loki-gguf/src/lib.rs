@@ -6,7 +6,7 @@ pub mod quant_convert;
 mod quant_simd;
 #[cfg(target_arch = "x86_64")]
 mod quant_simd_avx512;
-mod quant_tables;
+pub mod quant_tables;
 pub mod quantize;
 
 pub use builder::GgufBuilder;

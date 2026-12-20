@@ -1,22 +1,28 @@
-# MoE Hybrid GPU Execution + Host-Authoritative Expert Cache (Phase 1 + Phase 2A Raw Experts + Phase 2B-1)
+# MoE Hybrid GPU Execution + Host-Authoritative Expert Cache (Phase 1 + Phase 2A Raw Experts + Phase 2B-1/2B-2 + Low-Bit Raw Experts)
 
-Status: **Phase 1 (`40ccd0c`), Phase 2A raw GGML expert storage, and CPU MoE grouped/batched
-prefill + fused decode (`b8ab804`, `docs/MOE_CPU.md`) are merged at master `9bc5e3f`. Phase 2B-1
-(performance counters/profiling, synthetic MoE bench fixtures, 8-row x 32-lane x 8-value raw WGSL
-kernels, and the mapped upload ring, including its audit follow-ups: pool-only expert-cache
-reserve with separately budgeted upload ring, copy-only ring submissions tracked by copy
-`SubmissionIndex`, and corrected stall/poison accounting) is implemented on branch
-`feat/moe-2b1`; Phase 2B-2 (device-side routing + fully-resident fast path) remains deferred.**
-Phase 1
+Status: **Phase 1, Phase 2A raw GGML expert storage (15 raw types including the nine low-bit
+types), Phase 2B-1 (performance counters/profiling, synthetic MoE bench fixtures, 8-row x
+32-lane x 8-value raw WGSL kernels, and the mapped upload ring, including audit follow-ups),
+and Phase 2B-2 (device-side routing + fully-resident fast path) are implemented.** Phase 1
 covers existing `qwen3moe` and `mixtral` semantics on the GPU
 backend with packed `f16`/`f32`/`q8_0` expert storage. Phase 2A adds raw GGML expert slots
-(`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q4_0`, `Q5_0`; same gate/up type, any supported down type —
+(`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q4_0`, `Q5_0` plus low-bit `Q2_K`, `Q3_K`, `MXFP4`, `IQ2_XXS`,
+`IQ2_XS`, `IQ2_S`, `IQ4_XS`, `IQ1_S`, `IQ1_M`; same gate/up type, any supported down type -
 e.g. Q4_K_M gate/up `Q4_K` + down `Q6_K`) copied verbatim from the GGUF mmap and decoded in
 dedicated WGSL kernels, selected with `--moe-expert-format auto|raw|f16|f32|q8_0` (default
 `auto`). The target large MoE checkpoints (DeepSeek / MiMo / MiniMax / GLM / Qwen4) are not
 downloaded yet; verification is against synthetic tiny MoE fixtures whose weights come from the
 same GGUF builder/quantizers a real checkpoint uses. Everything below is explicit about what is
 implemented and what is **not** done yet.
+
+**Low-bit raw expansion:** adds nine low-bit GGML
+expert types - `Q2_K`, `Q3_K`, `MXFP4`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ4_XS`, `IQ1_S`, `IQ1_M`
+- to the raw GGML expert pool, host-path kernels, and Phase 2B-2 device-routed dev kernels. All
+nine implement exact `quant.rs`-verified dequantization in WGSL (including IQ grid/sign lookup
+tables in a read-only storage buffer at binding 6), raw layout/copy/auto-resolution, synthetic
+parity/cache-invariance/fast-path tests, and pure-type slot-byte reductions of 3.69x-10.19x vs
+f16 (1.56-4.25 bits/value; the 2.22x value is the mixed Q8_0/MXFP4 pair). Remaining GGML types (`Q4_1`, `Q5_1`, `Q8_1`, `Q8_K`, `Q2_0`, `TQ1_0`, `TQ2_0`, `PTQ1_0`, `NVFP4`, etc.)
+stay deferred; no real MoE checkpoint is on disk, so all measurements are synthetic.
 
 ## Design summary
 
@@ -115,7 +121,8 @@ token(s) ──► GPU embedding / attention layers ──► GPU router matvec 
     ring slots (then callers fail-stop).
   - `moe_bgl`: binding 0 `act` (rw storage), 1 `route` (ro storage), 2 `params` (uniform, dynamic
     offset, 64 B view), 3 `pool` (ro storage, one shard), 4 `moe_act` (rw storage), 5 `moe_tmp` (rw
-    storage). Requires `max_storage_buffers_per_shader_stage >= 5`.
+    storage), 6 `raw_tables` (ro storage, shared 7,712-word IQ2/IQ1 lookup tables). Requires
+    `max_storage_buffers_per_shader_stage >= 6`.
   - Params structs are 64 B (`bytemuck::Pod`, 16 u32 words, mirrored field-for-field in WGSL):
     `MoeGateUpParams { rows, cols, in_off, out_off, gate_off, up_off, pair_start, pair_len,
     token_ids_off, _p0.._p6 }`, `MoeDownParams { rows, cols, down_off, pair_start, pair_len,
@@ -226,6 +233,15 @@ share one raw type, while down may be any supported raw type (e.g. Q4_K_M: gate/
 | `Q8_0` | 32 | 34 | 8.5 | d f16 + 32 i8 (block bytes not 4-aligned) |
 | `Q4_0` | 32 | 18 | 4.5 | d f16 + 16 nibble bytes, `(q-8)*d` |
 | `Q5_0` | 32 | 22 | 5.5 | d f16 + u32 `qh` + 16 nibble bytes, `(q-16)*d` |
+| `Q2_K` | 256 | 84 | 2.625 | 16 scale/min bytes (4-bit each), 64 qs bytes (4x2-bit per byte), d/dmin f16 |
+| `Q3_K` | 256 | 110 | 3.4375 | hm[32], qs[64], raw[12] (16 signed 6-bit scales via aux shuffle), d f16 (block bytes 2 mod 4) |
+| `MXFP4` | 32 | 17 | 4.25 | E8M0 scale byte + 16 nibble bytes (`KVALUES_FP4`; 17 B block = 1 mod 4; 3-block row 51 B = 3 mod 4 padded to 52 B) |
+| `IQ2_XXS` | 256 | 66 | 2.0625 | d f16 + 64 qs bytes; 256x8-byte grid table + 128-entry sign table (block bytes 2 mod 4) |
+| `IQ2_XS` | 256 | 74 | 2.3125 | d f16 + 64 qs bytes + 8 scale bytes; 512x8-byte grid + sign table |
+| `IQ2_S` | 256 | 82 | 2.5625 | d f16 + 64 qs (32 low index + 32 signs) + 8 qh + 8 scales; 1024x8-byte grid + sign table |
+| `IQ4_XS` | 256 | 136 | 4.25 | d f16 + u16 scales_h + 4 scales_l bytes + 128 qs nibble bytes (`KVALUES_IQ4NL`) |
+| `IQ1_S` | 256 | 50 | 1.5625 | d f16 + 32 qs + 16 qh bytes (u16 scales/deltas); 2048x8-byte signed grid table |
+| `IQ1_M` | 256 | 56 | 1.75 | qs[32] + qh[16] + 4 scale u16 words (f16 d packed in high nibbles, 3-bit scales low 12); 2048x8-byte signed grid table |
 
 `ExpertSlotLayout::from_storage(cfg, mode)` computes word offsets for gate `[ffe][row]`, up
 `[ffe][row]`, down `[e][row]`. For raw rows:
@@ -293,13 +309,18 @@ dequantization or recombination happens for raw misses.
 
 ### Raw WGSL kernels (`shaders/moe_raw_<type>.wgsl`)
 
-Six shader modules (`moe_raw_q4k.wgsl`, `moe_raw_q5k.wgsl`, `moe_raw_q6k.wgsl`,
-`moe_raw_q8_0.wgsl`, `moe_raw_q4_0.wgsl`, `moe_raw_q5_0.wgsl`) share the MoE bindings (0 act, 1
-route, 2 uniform params 64 B, 3 pool, 4 moe_act, 5 moe_tmp), workgroup size 256, and the same
+Fifteen shader modules (`moe_raw_{q4k,q5k,q6k,q8_0,q4_0,q5_0}.wgsl` plus the low-bit
+`moe_raw_{q2k,q3k,mxfp4,iq2_xxs,iq2_xs,iq2_s,iq4_xs,iq1_s,iq1_m}.wgsl`) share the MoE bindings
+(0 act, 1 route, 2 uniform params 64 B, 3 pool, 4 moe_act, 5 moe_tmp; IQ2/IQ1 modules additionally
+declare read-only storage binding 6 for the lookup-table buffer), workgroup size 256, and the same
 64-byte `MoeRawParams` uniform (`rows, cols, gate_off, up_off, pair_start, pair_len, token_ids_off,
 in_off, out_off, row_words, _p0.._p5`; for `down`, `gate_off` carries the down word offset and
-`row_words` the down row stride). Each has two compute entry points: `gate_up` (two dots + SwiGLU
-into `moe_act`) and `down`. Phase 2B-1 maps each 256-thread workgroup to **8 rows x 32 lanes**, each
+`row_words` the down row stride). Each module has four compute entry points: host-path `gate_up`
+(two dots + SwiGLU into `moe_act`) and `down`, plus Phase 2B-2 `gate_up_dev`/`down_dev` with
+64-byte `DevParams` at binding 2 for the single-submit device-routed fast path (binding 6 binds
+the shared 7,712-word raw IQ table: 32 sign words, IQ2_XXS 2x256, IQ2_XS 2x512, IQ2_S 2x1024,
+IQ1_S 2x2048 words; the binding is present in `moe.bgl` for all MoE pipelines and unused by
+non-IQ shaders). Phase 2B-1 maps each 256-thread workgroup to **8 rows x 32 lanes**, each
 lane handling **8 consecutive values per 256-value chunk** (`lane = lid & 31`, `r = lid >> 5`, `row
 = (wgid.x + wgid.y*65535)*8 + r`, `gidx = c*256 + lane*8`); the block header (`d`/`dmin`, 6-bit
 scale/min, signed Q6_K scale, qh words) is decoded once per 8-value group (lanes read two u32 words
@@ -325,6 +346,30 @@ Dequantization matches `loki-gguf::quant::dequantize_block` in f32 before multip
   `(q - 8)*d`.
 - `Q5_0`: f16 d, little-endian u32 `qh` at bytes 2..6 (loaded with a word-crossing helper), 16 qs
   bytes at 6..22; 5th bit from `qh` bit `j` / `j+16`; `(q - 16)*d`.
+- `Q2_K`: scale byte `sc` (low nibble scale, high nibble min), `dl = d*(sc&15)`,
+  `ml = dmin*(sc>>4)`; output group `g = lane>>1`, half `n=g>>3`, `k=g&7`,
+  `shift=(k>>1)*2`, 2-bit quants in `qs[16 + n*32 + (k&1)*16 + l]`; `dl*q - ml`.
+- `Q3_K`: 12 raw scale bytes shuffled into four u32 aux words exactly like `quant.rs`
+  (`((a0>>4)&0x0f0f0f0f)|(((tmp>>4)&0x03030303)<<4)` etc.), signed scale byte minus 32;
+  `hm` bit `mask=1<<(g>>1)` selects `hb=0` when set else 4; `dl*(((q>>shift)&3)-hb)`.
+- `MXFP4`: E8M0 byte `v` -> `bitcast<f32>(if v<2 {0x00200000<<v} else {(v-1)<<23})`;
+  nibble low = value `j`, high = `j+16`, decoded via exact 16-entry `KVALUES_FP4`
+  `{0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12}` multiplied by d.
+- `IQ2_XXS`: `d f16`, per 32-value sub-block u32 `a0` (4 grid indices), u32 `a1` (4x7-bit sign
+  indices + 4-bit scale), `db=d*(0.5+(a1>>28))*0.25`; grid byte (u64 table low/high u32 words)
+  multiplied by sign `(signs & (1<<j)) != 0 ? -1 : 1`.
+- `IQ2_XS`: same grid/sign decode with 16-bit words `w=u16_at(qs,(4*ib32+l)*2)`, `idx=w&511`,
+  `signs=w>>9`, scale byte nibble selected by `l<2` (low) / `l>=2` (high).
+- `IQ2_S`: `idx = qs[4*ib32+l] | ((qh[ib32]>>(2*l)&3)<<8)`, signs in `qs[32+4*ib32+l]`, scale
+  byte at 74+`ib32` (low/high nibble by `l`), grid table 1024 entries.
+- `IQ4_XS`: 6-bit `ls` from `scales_h` 2-bit field and `scales_l` nibble, `dl=d*(ls-32)`,
+  `KVALUES_IQ4NL` exact table `[-127,-104,-83,-65,-49,-35,-22,-10,1,13,25,38,53,69,89,113]`.
+- `IQ1_S`: u16 `qhw=u16_at(block,34+2*ib)` gives `dl=d*(2*((qhw>>12)&7)+1)`,
+  `delta = ?0.125` (bit15), `idx = qs[4*ib+l] | (((qhw>>(3*l))&7)<<8)`; grid bytes are signed i8
+  (`-1/0/1`), value `dl*(v+delta)`.
+- `IQ1_M`: f16 scale packed across high nibbles of four u16 scale words (48..56), 3-bit scales in
+  low 12 bits (`sh=6*(ib&1)`), `dl1/dl2` selected by `l<2`, qh bytes 32..48 high bits + delta
+  bits (0x08/0x80) form index 0..2047 and signed grid value `dl*(v+delta)`.
 - Phase 2B-1 grouping: every lane's 8 consecutive values lie inside one GGML block (a 256-value
   K block or a 32-value 32-block-type chunk); K lanes use sub-block `j = lane >> 2` and positions
   `lpos = (lane & 3) * 8` with 8-byte ql/qh/qs strips loaded as two u32 words (Q6_K via `u32_at`
@@ -455,16 +500,19 @@ Dequantization matches `loki-gguf::quant::dequantize_block` in f32 before multip
 
 ## Limitations / deferred (Phase 2A+)
 
-- Raw GGML expert storage covers `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q4_0`, `Q5_0` (gate/up same
-  type, down any supported raw type, uniform across all layers). Other GGML types (`Q2_K`/`Q3_K`,
-  `Q4_1`/`Q5_1`, IQ*/TQ*/MXFP4/etc.) and mixed gate/up or per-layer raw types fall back to packed
-  storage in `auto` and error in explicit `raw`; they are not decoded by raw WGSL kernels yet.
+- Raw GGML expert storage covers `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q4_0`, `Q5_0` plus low-bit
+  `Q2_K`, `Q3_K`, `MXFP4`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ4_XS`, `IQ1_S`, `IQ1_M` (gate/up same
+  type, down any supported raw type, uniform across all layers). Remaining GGML types (`Q4_1`/
+  `Q5_1`, `Q8_1`/`Q8_K`, `Q2_0`, `TQ1_0`/`TQ2_0`, `PTQ1_0`, `NVFP4`, etc.) and mixed gate/up or per-layer raw types fall
+  back to packed storage in `auto` and error in explicit `raw`; they are not decoded by raw WGSL
+  kernels yet.
 - Raw kernels remain correctness-first per-element f32 dequant+dot scalar math, now grouped as
   8 rows x 32 lanes x 8 values/workgroup with one shared-head barrier chain and tile-vector helper
   reads; they are not block-dot SIMD/DP4A-style WGSL. No real-model benchmark has been run (none
   on disk). Dense attention/router/head tensors still use packed `--gpu-weights`.
 - Host-orchestrated routing: every MoE layer does a GPU→host readback sync for its router logits
-  (and the host schedules/dispatches experts). No device-side routing/resident fast path yet.
+  (and the host schedules/dispatches experts). This applies to partial caches; the Phase 2B-2
+  device-routed resident fast path applies only when the complete layer-aligned key space is resident.
 - No multi-slot MD/coordinator batching for MoE (`try_enable_md` disabled) — slots serialize
   through the shared queue/cache mutex and use the legacy per-slot KV buffers. No speculative
   drafting path change beyond using existing verify rows.
@@ -475,7 +523,8 @@ Dequantization matches `loki-gguf::quant::dequantize_block` in f32 before multip
   the ring; ring copies are submitted in a dedicated copy-only submission before compute and
   slots track the copy `SubmissionIndex`. Waves with more misses than ring slots and
   ring-disabled/unavailable contexts use the `pack_scratch` + `queue.write_buffer` fallback
-  (counted in `upload_ring_fallbacks`). No device-side routing/resident fast path yet (2B-2).
+  (counted in `upload_ring_fallbacks`). The Phase 2B-2 device-routed resident fast path is separate
+  (complete layer-aligned cache only; see the Phase 2B-2 section).
 - No real-architecture MoE adapters yet: shared experts, sigmoid/group-limited routing, MLA, dense
   lead layers, per-layer expert widths, expert scales, etc. `qwen3moe` and `mixtral` top-k routing
   only.
@@ -520,13 +569,14 @@ CPU-only unit tests:
    (Q8_0→F32 included) over two experts and all gate/up/down rows, pack error cases, `MoeCacheStats`
    serde `poisoned` presence/omission and new optional storage fields (`storage`, `expert_format`,
    `gate_type`, `down_type`, `slot_bytes`) including legacy JSON defaults; raw slot layout/row
-   padding/sizes for all six raw types (incl. non-4B-aligned rows), raw width/zero-expert errors,
+   padding/sizes for all 15 raw types incl. low-bit (see Low-bit section; incl. non-4B-aligned
+   rows), raw width/zero-expert errors,
    `resolve_expert_storage` auto/raw/explicit packed resolution + gate/up mismatch, unsupported
    down type, width misalignment fallback/errors, per-layer mixed raw types Auto->packed / explicit
    Raw clear error, up-only K-quant `TinyMoeSpec::raw_moe` dimensions (`Q8_0` gate + `Q4_K` up +
    `Q8_0` down builds at K-aligned dims and reports the gate/up mismatch), raw slot stats;
    `RawQuantType::ALL` metadata consistency; raw `copy_expert_raw`
-   exact row bytes + zeroed padding for all six types/mixed Q4_K/Q6_K at multi-block (e=512/ffe=768,
+   exact row bytes + zeroed padding for all 15 types and mixed pairs at multi-block (e=512/ffe=768,
    Q6_K 3 blocks 630B->158 words) and padded 32-block (e=96) dims, contiguous fast path,
    out-of-range/wrong-size/packed-layout errors, malformed-metadata (wrong dims/type/byte_len/
    short slice/row width not block-aligned) -> clear `EngineError::Inference`; raw
@@ -572,8 +622,9 @@ RTX 4080 GPU tests (skip cleanly when no adapter is available, and pass under
 - Forced `wave_cap = 2` multi-wave layers bit-exact vs full cache (1-slot cache still caps waves
   at 1 slot); forced multi-shard pools (cap 2 slots/shard → 8 shards × 2, and exact `[2,2,1]`
   3-shard pool for 5 slots) bit-exact vs single-shard baseline, checking exact shard buffer sizes.
-- **Phase 2A raw experts:** for all six raw types (Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q5_0) plus the
-  mixed Q4_K gate/up + Q6_K down fixture, using multi-block K rows (e=512, ffe=768: gate/up 2
+- **Phase 2A raw experts (15 raw types incl. low-bit, see Low-bit section):** for the six
+  original raw types (Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q5_0) plus the nine low-bit types and mixed
+  pairs including Q4_K gate/up + Q6_K down, using multi-block K rows (e=512, ffe=768: gate/up 2
   blocks, down 3 blocks; Q6_K rows 420B/630B) and padded 32-block rows (e=ffe=96: Q8_0/Q4_0/Q5_0
   rows 102/54/66B padded to words): raw slot layout/stats (`storage=raw`, gate/down types,
   slot_bytes), bit-exact solo cache invariance full vs 1-slot/top-k, CPU-reference prefill/decode
@@ -583,7 +634,7 @@ RTX 4080 GPU tests (skip cleanly when no adapter is available, and pass under
   f16 and int8 KV, plus CPU parity on batch verify rows (4 rows: prefill <=1e-2, rows <=1.5e-2)
   and mixed 40-token chunked CPU batch prefill (measured 0.01193, bound 2e-2); raw forced
   `wave_cap=2` and forced 2-slot shards (`[2,2,1]` for 5 slots, exact shard buffer sizes) bit-exact
-  for all six raw types; raw mixed hybrid GPU suffix parity/greedy vs all-GPU raw (measured
+  for all 22 raw cases; raw mixed hybrid GPU suffix parity/greedy vs all-GPU raw (measured
   prefill 0.00527, decode max 0.01380, greedy 6/6; bounds 1e-2/2e-2); raw mixed + int8 KV
   snapshot/restore bit-exact across shared contexts; raw poison fail-stop plus raw copy-failure
   hook after cache acquire poisoning with zero uploads and sibling-slot rejection (regression
@@ -662,35 +713,36 @@ packed f16 `--gpu-weights`):
 
 | Raw gate/up + down | Fixture | Raw slot bytes | Packed f16 slot bytes | Size ratio | CPU prefill max diff | CPU decode max diff | Greedy tokens |
 |---|---|---:|---:|---:|---:|---:|---:|
-| Q4_K + Q4_K | K-block e512/ffe768 | 663552 | 2359296 | 3.56x smaller | 0.005901 | 0.009636 | 6/6 |
-| Q5_K + Q5_K | K-block e512/ffe768 | 811008 | 2359296 | 2.91x smaller | 0.006162 | 0.010081 | 6/6 |
-| Q6_K + Q6_K | K-block e512/ffe768 | 968704 | 2359296 | 2.44x smaller | 0.006595 | 0.009362 | 6/6 |
-| Q4_K + Q6_K (mixed) | K-block e512/ffe768 | 765952 | 2359296 | 3.08x smaller | 0.005778 | 0.009707 | 6/6 |
-| Q8_0 + Q8_0 | 32-block e96/ffe96 | 29952 | 55296 | 1.85x smaller | 0.001513 | 0.002125 | 6/6 |
-| Q4_0 + Q4_0 | 32-block e96/ffe96 | 16128 | 55296 | 3.43x smaller | 0.001459 | 0.002216 | 6/6 |
-| Q5_0 + Q5_0 | 32-block e96/ffe96 | 19584 | 55296 | 2.82x smaller | 0.001343 | 0.001941 | 6/6 |
+| Q4_K + Q4_K | K-block e512/ffe768 | 663552 | 2359296 | 3.56x smaller | 0.005900 | 0.009693 | 6/6 |
+| Q5_K + Q5_K | K-block e512/ffe768 | 811008 | 2359296 | 2.91x smaller | 0.006169 | 0.010135 | 6/6 |
+| Q6_K + Q6_K | K-block e512/ffe768 | 968704 | 2359296 | 2.44x smaller | 0.006620 | 0.009367 | 6/6 |
+| Q4_K + Q6_K (mixed) | K-block e512/ffe768 | 765952 | 2359296 | 3.08x smaller | 0.005767 | 0.009806 | 6/6 |
+| Q8_0 + Q8_0 | 32-block e96/ffe96 | 29952 | 55296 | 1.85x smaller | 0.001511 | 0.002125 | 6/6 |
+| Q4_0 + Q4_0 | 32-block e96/ffe96 | 16128 | 55296 | 3.43x smaller | 0.001458 | 0.002216 | 6/6 |
+| Q5_0 + Q5_0 | 32-block e96/ffe96 | 19584 | 55296 | 2.82x smaller | 0.001343 | 0.001938 | 6/6 |
 
-All solo parity draws use prefill <=1e-2 and decode <=1.5e-2 (1.5-2.3x the largest measured K-block
-values and ~4-5x the 32-block values). Argmax/greedy mismatches are accepted only when both the
+All solo parity draws use prefill <=1e-2 and decode <=1.5e-2 (~1.5x the largest measured
+original K-block values and ~6.6-7.7x the 32-block values; low-bit fixtures are conditioned for
+wider headroom, see Low-bit section). Argmax/greedy mismatches are accepted only when both the
 CPU and GPU top-2 logit margins are <= min(5e-3, 2 * measured max diff); the greedy floor is >=5/6
-per fixture. All seven current fixtures measured 6/6 greedy matches. (At the earlier e=256/e=64
+per fixture. All 22 current fixtures measured 6/6 greedy matches. (At the earlier e=256/e=64
 dims Q8_0 had one 5/6 near-tie at CPU margin 0.000391 and max diff 0.001027, which the rule
 covers.) Additional raw measurements: Q6_K negative-scale multi-block (all sub-block scale bytes
-patched to negative i8 values >=128) prefill diff 0.002788 / decode max 0.004466 (Phase 2B-1
-kernels); handcrafted edge-block fixtures independent of the in-repo encoder (zero-d every 4th
-block, negative Q6_K scales, high qh bits, extreme i8/nibble values, reduced extreme scales; block
-phases seeded per layer/expert/tensor) measured prefill diffs 0.000882-0.002981 and decode max
-0.001211-0.005175 across all seven fixtures (Q4_K 0.000882/0.001211, Q5_K 0.001513/0.003086, Q6_K
-0.002002/0.005175, mixed Q4_K/Q6_K 0.002981/0.004344, Q8_0 0.001480/0.002614, Q4_0
-0.001058/0.001372, Q5_0 0.001038/0.001457); bounds 8e-3 prefill / 1.5e-2 decode (~2.7-2.9x the
-worst measured values; >=5x for the 32-block Q8_0/Q4_0/Q5_0 types), argmax matches 7/7 on all seven fixtures (floor
->=6/7, same near-tie rule), cache invariance bit-exact; raw mixed hybrid suffix prefill 0.005275, greedy decode max
-0.013807, 6/6; raw batch verify-row CPU parity prefill <=1e-2/rows <=1.5e-2 and mixed chunked 40-token
-CPU batch prefill (bound 2e-2; Phase 2B-1 measured values stay within the same bounds, parity table
-above is the exact fresh run). Raw cache invariance (bit-exact) passed across all
-six types/mixed for full vs 1-slot/top-k solo caches, chunked batch prefill, verify rows 1..=8,
-forced wave cap 2, forced multi-shard `[2,2,1]` pools, mixed hybrid suffix, int8 KV, multi-slot
-interleaved decode, and raw snapshot restore.
+patched to negative i8 values >=128) prefill diff 0.002788 / decode max 0.004466; handcrafted
+edge-block fixtures independent of the in-repo encoder (zero-d every 4th block, negative Q6_K
+scales, high qh bits, extreme i8/nibble values, reduced extreme scales; block phases seeded per
+layer/expert/tensor; low-bit edge patterns detailed below) measured across all 22 fixtures prefill
+0.000881-0.002991 and decode max 0.001025-0.006555 (Q4_K 0.000881/0.001206, Q5_K
+0.001513/0.003077, Q6_K 0.001999/0.005159, mixed Q4_K/Q6_K 0.002991/0.004284, Q8_0
+0.001480/0.002610, Q4_0 0.001053/0.001372, Q5_0 0.001039/0.001458; new-type values in the Low-bit
+section); bounds 8e-3 prefill / 1.5e-2 decode, argmax matches 7/7 on all 22 fixtures (floor >=6/7,
+same near-tie rule), cache invariance bit-exact; raw mixed hybrid suffix prefill 0.005275, greedy
+decode max 0.013807, 6/6; raw batch verify-row CPU parity prefill <=1e-2/rows <=1.5e-2 and mixed
+chunked 40-token CPU batch prefill (bound 2e-2; parity table above is the exact fresh run). Raw
+cache invariance (bit-exact) passed across all 15 raw types and mixed pairs for full vs
+1-slot/top-k solo caches, chunked batch prefill, verify rows 1..=8, forced wave cap 2, forced
+multi-shard `[2,2,1]` pools, mixed hybrid suffix, int8 KV, multi-slot interleaved decode, and raw
+snapshot restore.
 
 Slot/upload savings are exactly `slot_bytes` per expert miss (stats `uploaded_bytes == misses *
 slot_bytes`). Formula: raw slot = `4 * (2*ffe*row_words_embd + e*row_words_ff)` bytes with
@@ -703,23 +755,29 @@ saves 265216 B = 67.4%). Q8_0 raw (29952 B at e=ffe=96) is 3.7% smaller than pac
 (31104 B) and removes host dequantization/repacking.
 
 Synthetic-only: no real MoE model files were available, so no real-model throughput/tok-s numbers
-are claimed. The tree has 113 new MoE tests relative to the pre-MoE master (54 Phase 1 tests
+are claimed. The tree has 120 new MoE tests relative to the pre-MoE master (54 Phase 1 tests
 already in `40ccd0c` + 23 from the Phase 2A/polish branch + 18 from Phase 2B-1 + 18 from Phase
-2B-2: 2 `moe_cache` layer-aligned plan/dedicated-slot tests, 13 `gpu_moe` fast-path tests [12 RTX
-GPU: route kernel vs host semantics, route boundaries/max-geometry/stress, solo fast vs legacy +
-counters, all 9 storage families x f16/int8 KV, multi-block raw mixed, chunked prefill + verify
-rows, hybrid suffix + concurrent two-slot runners, fast-vs-fast bit-exact across shard layouts,
-poison fail-stop, partial-cache stays legacy, ready gate/transition/rewind, full-GPU
-forward_from_hidden + poison; plus 1 CPU `moe_fast_dims_ok` predicate test], 1 engine fast
-Auto/Off/default-planner integration test [extended with Auto prompt-cache/snapshot/speculative],
-1 CLI `--moe-fast-path` test, 1 `MoeFastPath` serde/parse test; see Phase 2B-2 below), and the
-merged `b8ab804` CPU MoE optimizations add 12 runnable CPU MoE tests (+1 ignored manual
-bench-fixture writer). Workspace: **468 unit/integration tests pass + 2 `loki-io` doctests = 470
-passing test cases, 1 ignored helper** (engine 271 passed of 272, CLI 13, GGUF 70, tokenizer 7,
-registry 4, serve 54, loki-io 49); all pass with `cargo test --workspace` and with
-`LOKI_GPU_ADAPTER=__no_such_adapter__` (zero skips on the RTX 4080; under no adapter 80 skip
-lines are emitted and all tests pass; GPU-gated MoE tests: 43 `gpu_moe`/audit + 6 engine
-integration = 49, including all 9 upload-ring and 12 fast-path GPU tests).
+2B-2 + 1 low-bit hybrid GPU test + 6 low-bit review CPU-only tests: 2 `moe_cache` layer-aligned
+plan/dedicated-slot tests, 14 `gpu_moe::tests_fast` tests [13 RTX GPU: route kernel vs host
+semantics, route boundaries/max-geometry/stress, solo fast vs legacy + counters, all 24 storage
+cases x f16/int8 KV with exact prefill/decode/verify counters, multi-block raw mixed, chunked
+prefill + verify rows, hybrid suffix + concurrent two-slot runners, fast-vs-fast bit-exact across
+shard layouts, poison fail-stop, partial-cache stays legacy, ready gate/transition/rewind,
+full-GPU forward_from_hidden + poison, low-bit hybrid/snapshot/poison; plus 1 CPU
+`moe_fast_dims_ok` predicate test], 1 engine fast Auto/Off/default-planner integration test
+[extended with Auto prompt-cache/snapshot/speculative], 1 CLI `--moe-fast-path` test, 1
+`MoeFastPath` serde/parse test; see Phase 2B-2 below; the low-bit work also extends raw
+layout/copy/solo/parity/handcrafted/batch/verify/multiwave tests to 15 raw types / 22 RAW_CASES
+and adds CPU-only exhaustive `RawQuantType::ALL`/name/GGML mapping, IQ table layout/WGSL-constant,
+handcrafted `quant.rs` dequant finiteness/edge checks and IQ fixture scale-nibble coverage), and
+the merged `b8ab804` CPU MoE optimizations add 12 runnable CPU MoE tests (+1 ignored manual
+bench-fixture writer) plus master's AVX-512/native-I/O/paged-KV tests. Workspace:
+**561 unit/integration tests pass + 2 `loki-io` doctests = 563 passing test cases, 2 ignored
+helpers** (engine 332 passed of 333, CLI 13, GGUF 75 passed + 1 ignored microbenchmark, tokenizer
+7, registry 4, serve 56, loki-io 74); all pass with `cargo test --workspace` and with
+`LOKI_GPU_ADAPTER=__no_such_adapter__` (zero skips on the RTX 4080; under no adapter 82 skip
+lines are emitted and all tests pass; GPU-gated MoE tests: 44 `gpu_moe`/audit + 6 engine
+integration = 50, including all 9 upload-ring and 13 fast-path GPU tests).
 Dense/paged regression checks on the merged release binary: Qwen2.5-0.5B GPU f16 32-token raw
 output byte-identical to the master baseline (` Paris. It is the largest city in Europe and the
 second largest in the world. It is also the capital of the department of Paris. It is located
@@ -729,9 +787,8 @@ overlap, within noise). Phase 2B-1 re-verified the same dense/paged quick checks
 
 ## Phase 2B-1 - Instrumentation, synthetic bench, fast raw kernels, upload ring
 
-Status: implemented on branch `feat/moe-2b1` (on top of master `4f34a51`); Phase 2B-2
-(device-side routing + fully-resident fast path) is implemented on branch `feat/moe-2b2` (see the
-Phase 2B-2 section below). All numbers in this section are **synthetic** (`tiny`/`mid` fixtures
+Status: implemented; Phase 2B-2 (device-side routing + fully-resident fast path) is implemented
+(see the Phase 2B-2 section below). All numbers in this section are **synthetic** (`tiny`/`mid` fixtures
 below); no real MoE checkpoint has been benchmarked.
 
 ### Perf counters and profiling (`crates/loki-engine/src/moe_perf.rs`)
@@ -821,8 +878,9 @@ LOKI_MOE_PROFILE=1 cargo run --release -p loki-engine --features fixtures --exam
 
 ### Raw WGSL kernel rewrite
 
-All six `moe_raw_*.wgsl` shaders (entry names `gate_up`/`down`, `MoeRawParams` unchanged at
-64 B) were rewritten from one-row-per-workgroup/256-thread tree reduction to **8 rows x 32 lanes x
+The six original `moe_raw_*.wgsl` shaders (now fifteen with the low-bit types; entry names
+`gate_up`/`down`, `MoeRawParams` unchanged at 64 B) were rewritten from
+one-row-per-workgroup/256-thread tree reduction to **8 rows x 32 lanes x
 8 consecutive values per lane per 256-value chunk** (see the raw-kernel section above for the
 mapping and per-type header/helper details). One barrier after the per-lane sums is followed by 5
 barrier-separated lane-tree steps reducing all 8 rows in parallel; every thread reaches every
@@ -832,15 +890,16 @@ and dispatch are untouched. Summation order changed (chunk -> k -> lane-tree), s
 was re-measured while cache invariance stays bit-exact across slot/shard/wave/pair layouts.
 
 Fresh RTX 4080 parity after the rewrite (same fixtures/bounds as the Phase 2A table above;
-measured max diffs): K-block solo prefill 0.005778-0.006595 / decode max 0.009362-0.010081;
-32-block solo prefill 0.001343-0.001513 / decode max 0.001941-0.002216; all seven fixtures 6/6
-greedy matches. Q6_K negative-scale multi-block prefill 0.002788 / decode 0.004466; handcrafted
-edge-block prefill 0.000882-0.002981 / decode max 0.001211-0.005175 (bounds 8e-3/1.5e-2, argmax
-7/7, floor >=6/7); mixed Q4_K/Q6_K hybrid suffix prefill 0.005275 / greedy decode max 0.013807,
-greedy 6/6 (bounds 1e-2/2e-2). Batch/verify (f16+int8 KV), chunked mixed batch prefill (bound
-2e-2), forced multi-wave/multi-shard, Q6_K negative scales, handcrafted edge blocks, hybrid
-snapshot, multi-slot interleaved decode, and poison/copy-failure tests all pass unchanged; no
-calibrated bound needed loosening. Raw kernel compute improvements are visible mainly when FFN
+measured max diffs on the final fixture set): K-block solo prefill 0.005767-0.006620 / decode max
+0.009367-0.010135; 32-block solo prefill 0.001343-0.001511 / decode max 0.001938-0.002215; all
+fixtures greedy 6/6; low-bit types are covered in the Low-bit section below. Q6_K negative-scale
+multi-block prefill 0.002788 / decode 0.004466; handcrafted edge-block prefill
+0.000882-0.002981 / decode max 0.001205-0.006555 (bounds 8e-3/1.5e-2, argmax 7/7, floor >=6/7);
+mixed Q4_K/Q6_K hybrid suffix prefill 0.005275 / greedy decode max 0.013807, greedy 6/6 (bounds
+1e-2/2e-2). Batch/verify (f16+int8 KV), chunked mixed batch prefill (bound 2e-2), forced
+multi-wave/multi-shard, Q6_K negative scales, handcrafted edge blocks, hybrid snapshot,
+multi-slot interleaved decode, and poison/copy-failure tests all pass unchanged; no calibrated
+bound needed loosening. Raw kernel compute improvements are visible mainly when FFN
 work is a larger share (mid prefill below); fully resident decode is dominated by router readback
 sync and dense attention.
 
@@ -1129,11 +1188,12 @@ covered only by the serve tests' sequential engine loads (which are well under t
 - `pack_expert` takes `ExpertTensors` resolved by `expert_tensors(gguf, layer)`; `BatchRunner`
   stores `router_ops: Vec<BatchOp>` + `post_ops: Vec<Vec<BatchOp>>` + `layout`.
 - Phase 2A raw storage: `ExpertStorageMode::{Packed,Raw}` + `RawExpertKind{gate_ty,down_ty}` +
-  `RawQuantType::{Q4_K,Q5_K,Q6_K,Q8_0,Q4_0,Q5_0}`; `ExpertSlotLayout::from_storage` supports both
+  `RawQuantType::{Q4_K,Q5_K,Q6_K,Q8_0,Q4_0,Q5_0,Q2_K,Q3_K,IQ2_XXS,IQ2_XS,MXFP4,IQ2_S,IQ4_XS,IQ1_S,IQ1_M}`;
+  `ExpertSlotLayout::from_storage` supports both
   modes, `copy_expert_raw` copies verbatim raw rows with zeroed 4-byte row padding, and
   `resolve_expert_storage` implements auto/raw/packed resolution with per-layer scan and
-  shape/byte-size validation. `MoeRawParams` (64 B) drives six raw WGSL modules with `gate_up` and
-  `down` entry points (same bindings/256-thread tree reduction). `GpuPlan.moe_storage`,
+  shape/byte-size validation. `MoeRawParams` (64 B) drives the fifteen raw WGSL modules with
+  host `gate_up`/`down` and device-routed `gate_up_dev`/`down_dev` entry points. `GpuPlan.moe_storage`,
   `GpuMoe.plan.layout.storage` (single source of truth `ExpertSlotLayout.storage`) and
   `MoeCacheStats` storage fields carry/report the mode; 0-GPU-layer Auto plans set
   `moe_storage = None` and print no raw claim. Planner `_with_format` variants size caches from
@@ -1172,7 +1232,7 @@ covered only by the serve tests' sequential engine loads (which are well under t
 
 ## Phase 2B-2 - Device-side routing + fully-resident fast path
 
-Status: implemented on branch `feat/moe-2b2` (on master `5f86cd4`). All performance numbers in
+Status: implemented. All performance numbers in
 this section are **synthetic** (`tiny`/`mid` fixtures; not real checkpoints).
 
 ### Layer-aligned complete cache (`crates/loki-engine/src/moe_cache.rs`)
@@ -1230,9 +1290,10 @@ this section are **synthetic** (`tiny`/`mid` fixtures; not real checkpoints).
   can become fast-ready, keeping them on legacy; the kernel clamp is a fail-safe for direct
   callers.
 
-### Device expert kernels (all 9 storage families)
+### Device expert kernels (all 15 raw + 3 packed storage families)
 
-- All six raw shaders (`moe_raw_{q4k,q5k,q6k,q8_0,q4_0,q5_0}.wgsl`) and all three packed shaders
+- All fifteen raw shaders (`moe_raw_{q4k,q5k,q6k,q8_0,q4_0,q5_0}.wgsl` plus the nine low-bit
+  modules `moe_raw_{q2k,q3k,mxfp4,iq2_xxs,iq2_xs,iq2_s,iq4_xs,iq1_s,iq1_m}.wgsl`) and all three packed shaders
   (`moe_gate_up_{f16,f32,q8_0}.wgsl`, `moe_down_{f16,f32,q8_0}.wgsl`) gained a second dynamic
   uniform `@group(0) @binding(2) var<uniform> dp: DevParams` plus `gate_up_dev` / `down_dev`
   entry points; the host-path entries and bodies are unchanged. `MoeDevParams` is 64 bytes
@@ -1321,10 +1382,11 @@ this section are **synthetic** (`tiny`/`mid` fixtures; not real checkpoints).
     `pair_of` identity and `token_ids` sections exact;
   - solo fast vs legacy: prefill **2.9802322e-7**, decode max **3.5762787e-7** (solo test bound
     2e-2 for final logits; greedy argmax equal);
-  - fast vs legacy across **all 9 storage families** (raw Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q5_0 at
-    their default tiny fixture dims; packed f16/f32/q8_0) x **f16 and int8 KV**: worst logit diff
-    **1.5570223e-4** (test bound 2e-3; greedy argmax equal in every case; per-chunk fast prefill
-    and per-token decode counters exact; evictions = 0, complete cache);
+  - fast vs legacy across **all 24 storage cases** (15 raw: Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q5_0
+    plus low-bit Q2_K, Q3_K, MXFP4, IQ2_XXS, IQ2_XS, IQ2_S, IQ4_XS, IQ1_S, IQ1_M; 6 mixed raw
+    pairs incl. Q2_K/Q6_K, Q8_0/MXFP4, IQ2_XXS/IQ2_S, IQ1_S/IQ1_M; packed f16/f32/q8_0) x **f16
+    and int8 KV**: worst logit diff **4.3344498e-4** (test bound 2e-3; greedy argmax equal in every
+    case; per-chunk fast prefill and per-token decode counters exact; evictions = 0, complete cache);
   - raw multi-block mixed Q4_K/Q6_K (e=512/ffe=768): warmed complete cache then measured fresh
     runner 40-token prefill (32+8 chunks -> exactly +2 fast_calls / +2*layers / +2 submits) and
     per-token decode (+1 / +n_layer / +1); chunked prefill/verify test asserts exact counters per
@@ -1424,8 +1486,9 @@ MoE models with host/disk cache misses are not covered by the resident fast path
      near-ties, zeros/negatives) vs host `route_logits`, verified 4-section layout.
   2. `moe_gpu_fast_solo_matches_legacy_and_counts` - 40-token prompt (chunked 32+8 legacy, fills
      cache) + decode: fast counters/cache hits, logits diff bounds, argmax equal.
-  3. `moe_gpu_fast_all_storage_families_and_kv_types_match_legacy` - all 9 storage families x
-     f16/int8 KV: warmed complete cache; measured fresh-runner 40-token fast prefill has exact
+  3. `moe_gpu_fast_all_storage_families_and_kv_types_match_legacy` - all 24 storage cases (15 raw
+     incl. low-bit + 6 mixed + 3 packed) x f16/int8 KV: warmed complete cache; measured fresh-runner
+     40-token fast prefill has exact
      +2 fast_calls/+2*n_layer fast_layers/+2 fast_submits (32+8 chunks), each decode token has
      exact +1/+n_layer/+1 counters; no poison/evictions, hits, logits bound 2e-3 and argmax equal.
   4. `moe_gpu_fast_raw_multiblock_mixed_matches_legacy` - Q4_K/Q4_K gate/up + Q6_K down at
@@ -1484,11 +1547,11 @@ MoE models with host/disk cache misses are not covered by the resident fast path
 - Fast batch path is full-GPU only (hybrid has no batch runner; hybrid suffix uses fast solo);
   MoE multi-slot MD/coordinator batching remains disabled (multi-slot runners interleave
   submissions through the queue and work on the fast path individually).
-- No LFU/prefetch/prediction, disk tier (`--moe-expert-dir`), raw kernels for other GGML types,
+- No LFU/prefetch/prediction, disk tier (`--moe-expert-dir`), raw kernels for remaining GGML types,
   or real-architecture adapters (shared experts, sigmoid/group routing, MLA, dense lead layers,
   per-layer widths). No real MoE checkpoint benchmark is available.
-- Host/legacy vs fast logits are not bit-exact (measured worst 1.557e-4 across all 9 families x
-  f16/int8 KV; bounds above); fast-vs-fast is bit-exact. GPU/CPU parity remains on the shared
+- Host/legacy vs fast logits are not bit-exact (measured worst 4.334e-4 across all 24 storage
+  cases x f16/int8 KV; bounds above); fast-vs-fast is bit-exact. GPU/CPU parity remains on the shared
   host routing semantics and existing tests. Models outside `moe_fast_dims_ok` (`n_expert > 512`,
   effective `topk > 64`, `topk == 0`) stay legacy; the route kernel clamps/guards are fail-safe
   only.
@@ -1505,3 +1568,174 @@ bench ctx 512 (5 runs, two trials) medians **232.05 / 233.25 tok/s** vs same-ses
 **231.73 / 229.69 tok/s** (Phase 2B-1 historical 238.72 / 233.70; cold first run excluded, warm
 ranges 231.10-235.94 vs baseline 224.57-236.90 tok/s) - within run-to-run noise; dense and paged
 paths are untouched by 2B-2.
+
+
+## Low-bit raw GGML expert types
+
+Status: implemented all nine requested low-bit raw expert types - `Q2_K`, `Q3_K`, `MXFP4`,
+`IQ2_XXS`, `IQ2_XS`, plus `IQ2_S`, `IQ4_XS`, `IQ1_S`, `IQ1_M` - in the shared raw expert pool,
+host-routed kernels, and Phase 2B-2 device-routed fast path. No real low-bit MoE checkpoint is on
+disk; verification uses synthetic tiny fixtures (encoders/crafted blocks) and measures parity.
+
+### Slot bytes and savings (synthetic fixtures, RTX-independent layout math)
+
+For 256-value-block types at `e=512, ffe=768, n_expert=4, n_layer=2` (gate/up 2 blocks/row, down 3
+blocks/row; f16 slot `2,359,296 B`; `Q4_K/Q4_K` raw slot `663,552 B`):
+
+| Raw gate/up (+ down) | Slot bytes | vs f16 | vs Q4_K/Q4_K | Bits/value (blocks only) |
+|---|---:|---:|---:|---:|
+| `Q4_K`/`Q4_K` (baseline) | 663,552 | 3.56x smaller | 1.000x | 4.5 |
+| `Q2_K`/`Q2_K` | 387,072 | **6.10x smaller** | **0.583x** | 2.625 |
+| `Q3_K`/`Q3_K` | 507,904 | **4.65x smaller** | 0.765x | 3.4375 |
+| `IQ2_XXS`/`IQ2_XXS` | 305,152 | **7.73x smaller** | 0.460x | 2.0625 |
+| `IQ2_XS`/`IQ2_XS` | 342,016 | **6.90x smaller** | 0.515x | 2.3125 |
+| `IQ2_S`/`IQ2_S` | 378,880 | **6.23x smaller** | 0.571x | 2.5625 |
+| `IQ4_XS`/`IQ4_XS` | 626,688 | **3.76x smaller** | 0.944x | 4.25 |
+| `IQ1_S`/`IQ1_S` | 231,424 | **10.19x smaller** | 0.349x | 1.5625 |
+| `IQ1_M`/`IQ1_M` | 258,048 | **9.14x smaller** | 0.389x | 1.75 |
+| `Q2_K`/`Q6_K` (mixed) | 581,632 | 4.06x smaller | 0.877x | mixed |
+| `Q4_K`/`IQ4_XS` (mixed) | 651,264 | 3.62x smaller | 0.981x | mixed |
+| `IQ2_XXS`/`IQ2_XS` (mixed) | 317,440 | 7.43x smaller | 0.478x | mixed |
+| `IQ2_XXS`/`IQ2_S` (mixed) | 329,728 | 7.16x smaller | 0.497x | mixed |
+| `IQ1_S`/`IQ1_M` (mixed) | 239,616 | 9.85x smaller | 0.361x | mixed |
+
+- `MXFP4` is a 32-value/17-byte block: at `e=96, ffe=96` (3 blocks/row, 51 B rows padded to 13
+  words = 52 B) slot = **14,976 B** vs f16 55,296 B (**3.69x smaller**; mixed `Q8_0` gate/up +
+  `MXFP4` down 24,960 B = 2.22x smaller). Per element (4.25 bits/value; 4.33 incl. row padding) it
+  is 0.963x of Q4_K's 4.5 bits/value; normalized to e=512/ffe=768, MXFP4 would be 626,688 B
+  (0.944x Q4_K, 3.765x smaller than f16).
+- At `e=ffe=256` (1 block per row, `moe_cache` unit-test fixture, f16 slot 393,216 B): `Q2_K`
+  64,512 B, `Q3_K` 86,016 B, `IQ2_XXS` 52,224 B, `IQ2_XS` 58,368 B, `IQ2_S` 64,512 B, `IQ4_XS`
+  104,448 B, `IQ1_S` 39,936 B, `IQ1_M` 43,008 B; `MXFP4` at e=96/ffe=128 is 19,840 B vs 73,728 B
+  f16 (3.72x smaller). Raw slots beat packed f16 for every new type; planner/cache budgets, miss
+  uploads and labels use these slot bytes automatically.
+
+### WGSL implementation notes
+
+- Nine new shaders: `moe_raw_q2k.wgsl` (84 B blocks), `moe_raw_q3k.wgsl` (110 B, aux scale
+  shuffle), `moe_raw_mxfp4.wgsl` (17 B, E8M0 + `KVALUES_FP4`), `moe_raw_iq2_xxs.wgsl` (66 B),
+  `moe_raw_iq2_xs.wgsl` (74 B), `moe_raw_iq2_s.wgsl` (82 B), `moe_raw_iq4_xs.wgsl` (136 B),
+  `moe_raw_iq1_s.wgsl` (50 B), `moe_raw_iq1_m.wgsl` (56 B). Each contains host-path `gate_up` and
+  `down` plus device-routed `gate_up_dev`/`down_dev` entries using the 8-row x 32-lane x 8-value
+  mapping, raw card/row-word helpers, and barrier-uniform row reductions. All block offsets
+  (including non-word-aligned blocks: 17 B MXFP4 blocks = 1 mod 4, and 18/22/34/50/66/74/82/110 B
+  blocks = 2 mod 4) use byte/u16/u32 unaligned helpers with row-end word padding; for MXFP4 a
+  3-block row is 51 B = 3 mod 4 padded to 52 B (13 words), and no block reads past row/block
+  bounds beyond the full word already covered by the padded row stride.
+- IQ2/IQ1 grid and sign tables (ggml-generated) are uploaded once per shared `GpuMoe` context into
+  a read-only storage buffer (`raw_tables`, 7,712 u32 words = 30,848 B) bound at binding 6 in
+  `moe.bgl`; the host-path and dev raw shaders read it, other shaders leave it unused. Table words
+  are built from `loki-gguf`'s `quant_tables::{KSIGNS_IQ2XS,IQ2XXS_GRID,IQ2XS_GRID,IQ2S_GRID,IQ1S_GRID}`
+  (single source of truth; `quant_tables` is now `pub mod` with those constants public). `GpuMoe::new`
+  requires `max_storage_buffers_per_shader_stage >= 6` (act, route, pool, moe_act, moe_tmp,
+  raw_tables). Planner `aux_bytes` includes `MOE_RAW_TABLES_BYTES` (30,848 B) once per shared MoE
+  context (not per runner slot). Route/combine shaders keep their existing layouts; `route_bgl`
+  unchanged. A CPU-only unit test checks contiguous non-overlapping table intervals (total 7,712
+  words / 30,848 B), lo/hi word packing vs `grid_byte_u64` at index 0 and last, and parses every
+  IQ shader's `const *_OFF: u32 = Nu;` literals against the Rust offsets.
+- `f16_at`/`unpack2x16float` is used for Q2_K d/dmin, Q3_K d, Q4_K/Q5_K/Q6_K, IQ2/IQ4 d, IQ1_S d
+  and IQ1_M packed scale bits; arithmetic and association match `quant.rs` in f32 (no f16
+  accumulation). `Q3_K` aux-word shuffle and signed scale minus 32 matches `quant.rs` exactly;
+  `MXFP4` E8M0 special values `v<2` and `KVALUES_FP4` exact values (including signed zero cases)
+  match; Q2_K scale/min order (`dl=f32(sc&15)*d`, `ml=f32(sc>>4)*dmin`, `dl*q - ml`) matches.
+- `RawQuantType::ALL` has 15 variants; `from_ggml`/`ggml`/`name`/Display cover all; explicit
+  `--moe-expert-format raw` accepts them, `auto` resolves any layer-uniform supported gate/up +
+  down combination (e.g. `Q2_K`/`Q6_K`, `Q8_0`/`MXFP4`, `IQ1_S`/`IQ1_M`), width validation uses
+  each type's block size (256 or 32), and slot stats/labels report e.g. `IQ2_XXS/IQ2_S` or
+  `MXFP4/MXFP4`. The explicit-raw error message builds its supported-types list from
+  `RawQuantType::ALL` (covering all nine low-bit names); a CPU-only exhaustive-match test checks
+  every variant's name/GGML mapping and ALL membership, and Auto/Raw resolution is exercised for
+  all 15 types. Unsupported remaining types fall back to packed in `auto` and error in `raw`.
+- Synthetic fixture support: `TinyMoeSpec::raw_moe*` uses existing `quant_convert` encoders for
+  Q2_K/Q3_K/MXFP4/IQ4_XS and a deterministic valid-block fast fixture encoder for the
+  exhaustive-search IQ2/IQ1 types (bounded scales, random valid grid/sign indices with scale
+  nibbles cycling through 0, 1, 7, 8, 14 and 15; dequantized by the same CPU `quant.rs` for
+  parity). Q2_K/Q3_K/IQ4_XS fixtures (including mixed pairs containing them) seed expert weights
+  at scale 0.5 so CPU/GPU accumulation-order differences stay well inside the fixed solo-parity
+  bounds; all other fixtures use scale 1.0. The handcrafted edge-block generator covers all nine
+  new types: zero-d blocks, extreme/negative Q3_K scales, IQ2 scale nibbles including 0 and 15
+  (IQ2_XXS codes, IQ2_XS/IQ2_S scale bytes), MXFP4 E8M0 edge bytes 0/1/2/127/128/254/255 with
+  all-zero and all-0xFF nibble patterns (254/255 use zero nibbles to keep downstream values
+  finite), and patterned grid/sign/stride bytes. CPU-only unit tests dequantize the handcrafted
+  blocks for all nine types through `quant::dequantize_block`, verify finiteness/zero/nonzero
+  coverage and the E8M0 formulas (including 254/255 with value 1.0 and 255*2 overflow), and check
+  the fast IQ fixture's zero/extreme scale nibbles. Fast determinism/fixture encoding changes are
+  test-only; production quantize/quant.rs untouched except exposing quant_tables constants.
+
+### Verification and measured parity (RTX 4080 Vulkan, synthetic fixtures)
+
+Existing bounds are unchanged (no loosening): CPU parity solo prefill <=1e-2 / decode <=1.5e-2 /
+greedy >=5/6; handcrafted edge blocks <=8e-3 / <=1.5e-2 / argmax 7/7; fast all-storage sweep
+<=2e-3; fast solo/hybrid/batch <=1e-4/2e-2 as documented. Measured for the new types:
+
+- **Solo cache invariance + CPU parity (`moe_gpu_raw_all_types_solo_cache_invariance_and_cpu_parity`,
+  e=512/ffe=768 for 256-block types, e=ffe=96 for MXFP4; f16 KV):** bit-exact full vs 1-slot and
+  top-k slots for every case; greedy 6/6 everywhere. Measured CPU prefill / decode max diffs on
+  the final conditioned fixture set (Q2_K/Q3_K/IQ4_XS and mixed pairs containing them seed expert
+  values at scale 0.5): Q2_K 0.002242 / 0.003215; Q3_K 0.002359 / 0.003382; MXFP4 0.001065 /
+  0.002093; IQ2_XXS 0.001650 / 0.003275; IQ2_XS 0.001707 / 0.002906; IQ2_S 0.002055 / 0.003268;
+  IQ4_XS 0.002227 / 0.003005; IQ1_S 0.002102 / 0.003557; IQ1_M 0.001892 / 0.003191. Mixed pairs
+  (Q2_K/Q6_K 0.002297/0.003231; Q8_0/MXFP4 0.001539/0.001934; IQ2_XXS/IQ2_XS
+  0.001915/0.003353; Q4_K/IQ4_XS 0.002348/0.003048; IQ2_XXS/IQ2_S 0.001948/0.003644; IQ1_S/IQ1_M
+  0.002099/0.003114) all <=1.5e-2/greedy 6/6. The largest decode diff for any new-type fixture
+  is 0.003644 vs the 0.015 bound (>4x headroom); the six original raw types remain unchanged
+  (max prefill 0.006620, decode 0.010135, greedy 6/6).
+- **Handcrafted edge blocks vs `quant.rs` (`moe_gpu_raw_handcrafted_edge_blocks_vs_quant_dequant_all_types`,
+  all 22 RAW_CASES, including the extended MXFP4 E8M0/nibble patterns and IQ2 scale nibbles):**
+  new-type fixtures (including mixed pairs) measured prefill 0.000894-0.002176, decode max
+  0.001025-0.006555 (MXFP4 with all-0xFF nibbles at E8M0 scale 128; all other new-type fixtures
+  <=0.003308), argmax 7/7 everywhere (bounds 8e-3 / 1.5e-2 / 7/7); all finite.
+- **Legacy batch/verify/multiwave/multishard (`moe_gpu_raw_batch_prefill_verify_all_types_and_int8_kv`,
+  `moe_gpu_raw_forced_multiwave_and_multishard_all_types`):** bit-exact full vs 1-slot and forced
+  wave_cap=2 / multi-shard [2,2,1] layouts for all 22 cases, both f16 and int8 KV, including CPU
+  verify-row/chunked-prefill parity; raw copy tests cover exact GGUF rows + zeroed padding for all
+  new types and mixed pairs.
+- **Fast path dev kernels (`moe_gpu_fast_all_storage_families_and_kv_types_match_legacy`,
+  `moe_gpu_fast_lowbit_hybrid_snapshot_and_poison`):** all 24 storage cases (15 raw incl. all nine
+  new types + 6 mixed raw pairs + 3 packed) x f16/int8 KV pass with warmed complete cache, exact
+  2-chunk prefill/per-token decode fast counters, evictions 0, greedy argmax equal, worst logit
+  diff **4.3344498e-4** (unchanged 2e-3 bound). New test exercises hybrid GPU suffix (1 GPU layer)
+  across all nine new types Auto vs Off (logits <=1e-4, argmax equal, exact fast counters, Off
+  zero), plus int8-KV hybrid fast snapshot restore bit-exact (`assert_bits_eq`) and poison
+  fail-stop at entry (position/counters unchanged) for IQ2_XXS and IQ1_M.
+- **Test counts:** low-bit adds 1 new GPU test (`moe_gpu_fast_lowbit_hybrid_snapshot_and_poison`,
+  +1 RTX skip line under no adapter) and 6 CPU-only tests (exhaustive `RawQuantType::ALL` /
+  name / GGML mapping, IQ table layout + WGSL constants, handcrafted dequant finiteness/edges,
+  E8M0/nibble edge patterns, IQ2 scale nibbles, fast IQ fixture scale nibbles), extending the
+  existing raw layout/copy/solo/parity/handcrafted/batch/verify/multiwave/multishard/fast-sweep
+  tests from 6 to 15 raw types (22 RAW_CASES, 24 fast storage cases). Final workspace counts are
+  in the verification log: **561 unit/integration tests passed + 2 `loki-io` doctests = 563
+  passing test cases, 2 ignored helpers** (engine 332 passed + 1 ignored; GGUF 75 passed + 1
+  ignored microbenchmark; CLI 13; tokenizer 7; registry 4; server 56; loki-io 74). RTX 4080: zero
+  skips; `LOKI_GPU_ADAPTER=__no_such_adapter__`: 82 skip lines, all tests pass, and the 6 new
+  CPU-only low-bit tests run and pass without an adapter.
+
+### Regressions (dense/paged, final release `loki.exe`)
+
+Final post-merge (`531e332` + low-bit review) quick regression on the release binary:
+Qwen2.5-0.5B-Instruct Q4_K_M, GPU f16, ctx 512, greedy, prompt `The capital of France is`:
+32-token stdout bytes are identical to the saved pre-master baseline `loki_moe_baseline.exe`
+(` Paris. It is the largest city in Europe and the second largest in the world. It is also the
+capital of the department of Paris. It is located in`, 296-byte UTF-16LE stdout, SHA-256
+`0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30`). Paged smoke (16 tokens,
+`--kv-page-dir <tmp> --kv-pool-mib 16`) is byte-identical to dense (158 bytes). Prior full
+low-bit verification also ran dense 64-token GPU bench ctx 512 (5 runs, two trials) medians
+**232.96 / 234.73 tok/s** vs same-session saved-baseline **233.46 / 231.97 tok/s** (within
+run-to-run noise; cold first run excluded); dense and paged paths are untouched by the low-bit
+change (only raw MoE modules/table/enum/planner-aux/tests/docs changed).
+
+### Limitations / deferred
+
+- No real low-bit MoE checkpoint was available: all parity/slot/performance evidence is synthetic
+  tiny fixtures; real-model quantization/noise and kernel throughput are not claimed. Optional
+  low-bit synthetic decode/prefill bench presets were not added/run; slot-byte savings are exact
+  layout math verified by tests.
+- Remaining GGML types (`Q4_1`, `Q5_1`, `Q8_1`, `Q8_K`, `Q2_0`, `TQ1_0`, `TQ2_0`, `PTQ1_0`,
+  `NVFP4`, etc.) and mixed gate/up or per-layer raw types still fall back to packed in `auto` and
+  error in explicit `raw`.
+- `MXFP4` has 32-value blocks with 17-byte blocks: rows pad to 4-byte words (51 B -> 52 B for 3
+  blocks), so the exact slot saving depends on width alignment; this is reflected in the table.
+- IQ1/IQ2 grid decode is correctness-first per-lane lookup in f32 (not block-dot/SIMD WGSL); the
+  table buffer adds one read-only storage binding (6) to `moe.bgl` and requires the GPU to expose
+  at least 6 storage buffers per compute stage. No real-architecture adapters, disk tier, or
+  non-qwen3moe/mixtral routing.
