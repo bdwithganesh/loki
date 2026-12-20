@@ -334,6 +334,28 @@ With `--workers 64` (separate run) depth 256 reached ~434k random-read IOPS,
 ~399k sequential-read IOPS and ~803k random-write IOPS (~778k sequential);
 `DEFAULT_MAX_WORKERS = 32` is the balanced default.
 
+### Kingston FURY Renegade G5 2 TB follow-up (`C:`, PCIe 5.0 x4)
+
+Same `examples/bench.rs` run on this machine's 2 TB Gen5 drive
+(`KINGSTON SFYR2S2T0`, link 5.0 x4) — full tables in
+[`docs/STORAGE_KINGSTON_GEN5.md`](../../docs/STORAGE_KINGSTON_GEN5.md):
+
+| workload (64 MiB container, 32 768 reqs) | Gen4 `CT1000P3PSSD8` 32w | Gen5 32w | Gen5 `--workers 64` |
+|---|---:|---:|---:|
+| unbuffered random 4 KiB read, depth 256 | 341k IOPS / 1 333 MiB/s | **472k / 1 844** | **636k / 2 486** |
+| unbuffered sequential 4 KiB read, depth 256 | 210k / 822 | **480k / 1 875** | **650k / 2 540** |
+| unbuffered random 4 KiB write, depth 256 | **701k / 2 738** | 611k / 2 385 | 575k / 2 246 |
+| unbuffered sequential 4 KiB write, depth 256 | 667k / 2 606 | 599k / 2 341 | 541k / 2 113 |
+
+A separate 1 GiB large-block `AlignedFile` sequential harness (multi-block
+`read_at`/`write_at`) measured **7.8 GiB/s read single-thread / 13.7 GiB/s
+read with 4 threads** and **8.1–9.6 GiB/s write** on the Gen5 drive (1–4 MiB
+blocks) versus 2.8–4.8 GiB/s read / 2.4–3.9 GiB/s write on the Gen4 drive.
+Single-run spot measurements; `C:` is the system volume and `E:` is DRAM-less
+QLC, so treat small differences and write ordering as noise. The 4 KiB engine
+remains synchronous host-worker I/O and only benefits from Gen5 fully with
+large multi-block transfers or high queue depth.
+
 How to read these numbers:
 
 * **Unbuffered rows bypass the OS page cache**, so they hit the device on every

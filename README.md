@@ -620,12 +620,20 @@ executes them on independent `IoLink`s with per-link worker pools:
   `BlockFileFetcher` (direct `read_at` per page) and `BlockWaveFetcher`
   (`IoLink`/`IoBatch` wave reads); see
   [docs/MFLASHKV_WINDOWS.md](docs/MFLASHKV_WINDOWS.md).
-* **Measured (Windows 11, Ryzen 9 7950X, 1 TB NVMe, 64 MiB container, release):**
-  4 KiB random reads scale from ~14.5k IOPS at depth 1 to ~326k IOPS at depth
-  256 (32 workers); random 4 KiB unbuffered writes from ~40k to ~672k IOPS;
-  sequential 128 MiB reads/writes reach ~206k / ~630k IOPS (~0.8 / ~2.5 GiB/s).
-  See [`crates/loki-io/README.md`](crates/loki-io/README.md) for the full
-  MFlashKV mapping table, batch semantics, benchmark table and limitations, and
+* **Measured (Windows 11, Ryzen 9 7950X, 64 MiB container, release):** on the
+  1 TB `CT1000P3PSSD8` Gen4 NVMe (`E:`) 4 KiB random reads scale from ~14.5k
+  IOPS at depth 1 to ~326k IOPS at depth 256 (32 workers); random 4 KiB
+  unbuffered writes from ~40k to ~672k IOPS; sequential 128 MiB reads/writes
+  reach ~206k / ~630k IOPS (~0.8 / ~2.5 GiB/s). On this machine's 2 TB
+  **Kingston FURY Renegade G5** (`KINGSTON SFYR2S2T0`, `C:`, PCIe 5.0 x4) the
+  same bench reached **472k random-read IOPS / 1.84 GiB/s** at depth 256 with
+  default 32 workers and **636k IOPS / 2.49 GiB/s** with `--workers 64`
+  (sequential 4 KiB 650k IOPS / 2.54 GiB/s); a large-block `AlignedFile`
+  sequential test reached **7.8 GiB/s single-thread and 13.7 GiB/s with 4
+  threads** for 1 MiB reads (vs 2.8-4.8 GiB/s on the Gen4 drive).
+  See [`docs/STORAGE_KINGSTON_GEN5.md`](docs/STORAGE_KINGSTON_GEN5.md) and
+  [`crates/loki-io/README.md`](crates/loki-io/README.md) for full tables, the
+  MFlashKV mapping, batch semantics, benchmark table and limitations, and
   `cargo run --release -p loki-io --example bench` to reproduce.
 
 ## Verified configurations
