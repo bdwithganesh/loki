@@ -352,6 +352,105 @@ fn handcrafted_raw_block(ty: GgmlType, block_idx: usize) -> Result<Vec<u8>, Stri
                 *b = qs[(i + block_idx) % qs.len()];
             }
         }
+        GgmlType::Q2_K => {
+            put_f16(&mut blk, 80, if zero_d { 0.0 } else { 0.0012 });
+            put_f16(&mut blk, 82, if zero_d { 0.0 } else { 0.0004 });
+            let scales = [
+                0x12u8, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x0F, 0x1F, 0x2F, 0x8D, 0xE7,
+                0x4B, 0x95, 0x3C,
+            ];
+            blk[0..16].copy_from_slice(&scales);
+            for (i, b) in blk[16..80].iter_mut().enumerate() {
+                *b = ((i * 73 + block_idx * 41 + 19) & 0xff) as u8;
+            }
+        }
+        GgmlType::Q3_K => {
+            put_f16(&mut blk, 108, if zero_d { 0.0 } else { 0.00008 });
+            for (i, b) in blk[0..32].iter_mut().enumerate() {
+                *b = ((i * 53 + block_idx * 29 + 7) & 0xff) as u8;
+            }
+            for (i, b) in blk[32..96].iter_mut().enumerate() {
+                *b = ((i * 37 + block_idx * 61 + 11) & 0xff) as u8;
+            }
+            let raw = [
+                0xFFu8, 0x0F, 0x33, 0xCC, 0xAA, 0x55, 0x81, 0x7E, 0x12, 0xE4, 0x9C, 0x3B,
+            ];
+            for (i, b) in blk[96..108].iter_mut().enumerate() {
+                *b = raw[(i + block_idx) % raw.len()];
+            }
+        }
+        GgmlType::MXFP4 => {
+            if zero_d {
+                blk.fill(0);
+            } else {
+                blk[0] = 0x74u8 + (block_idx % 3) as u8;
+                let qs = [
+                    0x10u8, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xA9, 0xBA, 0xCB, 0xDC,
+                    0xED, 0xFE, 0x0F,
+                ];
+                for (i, b) in blk[1..17].iter_mut().enumerate() {
+                    *b = qs[(i + block_idx) % qs.len()];
+                }
+            }
+        }
+        GgmlType::IQ2_XXS => {
+            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.00035 });
+            for (i, b) in blk[2..66].iter_mut().enumerate() {
+                *b = ((i * 89 + block_idx * 47 + 13) & 0xff) as u8;
+            }
+        }
+        GgmlType::IQ2_XS => {
+            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.0003 });
+            for (i, b) in blk[2..66].iter_mut().enumerate() {
+                *b = ((i * 97 + block_idx * 43 + 23) & 0xff) as u8;
+            }
+            let sc = [0xF1u8, 0x7E, 0xA5, 0x3C, 0x9F, 0x42, 0xD8, 0x6B];
+            blk[66..74].copy_from_slice(&sc);
+        }
+        GgmlType::IQ2_S => {
+            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.0003 });
+            for (i, b) in blk[2..66].iter_mut().enumerate() {
+                *b = ((i * 101 + block_idx * 39 + 29) & 0xff) as u8;
+            }
+            for (i, b) in blk[66..74].iter_mut().enumerate() {
+                *b = ((i * 59 + block_idx * 17 + 0x5A) & 0xff) as u8;
+            }
+            let sc = [0x71u8, 0x9E, 0x3D, 0xF2, 0x84, 0x5A, 0xC6, 0x2B];
+            blk[74..82].copy_from_slice(&sc);
+        }
+        GgmlType::IQ4_XS => {
+            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.00002 });
+            let sh: u16 = 0xB4E3u16 ^ (block_idx as u16).wrapping_mul(0x1357);
+            blk[2..4].copy_from_slice(&sh.to_le_bytes());
+            let sl = [0x12u8, 0xF3, 0xA5, 0x6C];
+            blk[4..8].copy_from_slice(&sl);
+            for (i, b) in blk[8..136].iter_mut().enumerate() {
+                *b = ((i * 67 + block_idx * 31 + 13) & 0xff) as u8;
+            }
+        }
+        GgmlType::IQ1_S => {
+            put_f16(&mut blk, 0, if zero_d { 0.0 } else { 0.0009 });
+            for (i, b) in blk[2..34].iter_mut().enumerate() {
+                *b = ((i * 71 + block_idx * 37 + 17) & 0xff) as u8;
+            }
+            for (i, b) in blk[34..50].iter_mut().enumerate() {
+                *b = ((i * 41 + block_idx * 53 + 0x3C) & 0xff) as u8;
+            }
+        }
+        GgmlType::IQ1_M => {
+            let d_bits = f32_to_f16(if zero_d { 0.0 } else { 0.0011 });
+            let low = [0x0A5Du16, 0x03C9, 0x07B2, 0x0E14];
+            for k in 0..4usize {
+                let sc = (((d_bits >> (4 * k)) & 0x000f) << 12) | low[k];
+                blk[48 + 2 * k..50 + 2 * k].copy_from_slice(&sc.to_le_bytes());
+            }
+            for (i, b) in blk[0..32].iter_mut().enumerate() {
+                *b = ((i * 83 + block_idx * 29 + 7) & 0xff) as u8;
+            }
+            for (i, b) in blk[32..48].iter_mut().enumerate() {
+                *b = ((i * 47 + block_idx * 61 + 0x5E) & 0xff) as u8;
+            }
+        }
         other => {
             return Err(format!(
                 "handcrafted raw blocks unsupported for GGML type {other:?}"
@@ -376,6 +475,120 @@ fn handcrafted_raw_tensor(
     let mut out = Vec::with_capacity(blocks * ty.type_size());
     for b in 0..blocks {
         out.extend_from_slice(&handcrafted_raw_block(ty, block_offset.wrapping_add(b))?);
+    }
+    Ok(out)
+}
+
+/// Fast deterministic valid-block fixture encoder for the grid-search IQ2
+/// types (the production encoder is intentionally exhaustive and far too slow
+/// for multi-million-value synthetic fixtures in debug builds). Uses the
+/// supplied values only to seed a per-block hash; every emitted grid index,
+/// sign-table index, E8M0/scale nibble and f16 scale is valid GGML, with
+/// bounded magnitudes. CPU/GPU parity tests dequantize the same blocks.
+fn fast_iq_fixture_encode(values: &[f32], ty: GgmlType) -> Result<Vec<u8>, String> {
+    let bs = ty.block_size();
+    let ts = ty.type_size();
+    if bs != 256 || values.len() % bs != 0 {
+        return Err(format!(
+            "fast IQ fixture encoder expects 256-value blocks, got {ty:?} len {}",
+            values.len()
+        ));
+    }
+    let blocks = values.len() / bs;
+    let mut out = Vec::with_capacity(blocks * ts);
+    let mut base_hash = 0xcbf2_9ce4_8422_2325u64;
+    for &v in values.iter().take(256) {
+        base_hash ^= v.to_bits() as u64;
+        base_hash = base_hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    let mix = |h: &mut u64| -> u64 {
+        *h ^= *h >> 12;
+        *h ^= *h << 25;
+        *h ^= *h >> 27;
+        h.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    };
+    for b in 0..blocks {
+        let mut block_hash =
+            0x9e37_79b9_7f4a_7c15u64 ^ (b as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+        for &v in &values[b * bs..(b + 1) * bs] {
+            block_hash ^= v.to_bits() as u64;
+            block_hash = block_hash.wrapping_mul(0x1000_0000_01b3);
+        }
+        block_hash ^= base_hash.rotate_left((b as u32) & 31);
+        let mut st = block_hash | 1;
+        let mut blk = vec![0u8; ts];
+        match ty {
+            GgmlType::IQ2_XXS => {
+                let d = 0.00015 + ((mix(&mut st) & 7) as f32) * 0.00005;
+                blk[0..2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
+                for ib in 0..8usize {
+                    let lo = mix(&mut st) as u32;
+                    let hi = mix(&mut st) as u32;
+                    let a0 = lo;
+                    let code = 1 + ((hi >> 28) & 7);
+                    let a1 = (hi & 0x0fff_ffff) | (code << 28);
+                    let off = 2 + ib * 8;
+                    blk[off..off + 4].copy_from_slice(&a0.to_le_bytes());
+                    blk[off + 4..off + 8].copy_from_slice(&a1.to_le_bytes());
+                }
+            }
+            GgmlType::IQ2_XS => {
+                let d = 0.00012 + ((mix(&mut st) & 7) as f32) * 0.00004;
+                blk[0..2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
+                for q in &mut blk[2..66] {
+                    *q = (mix(&mut st) >> 24) as u8;
+                }
+                for sc in &mut blk[66..74] {
+                    let r = (mix(&mut st) >> 16) as u8;
+                    let lo = 1 + (r & 7);
+                    let hi = 1 + ((r >> 3) & 7);
+                    *sc = lo | (hi << 4);
+                }
+            }
+            GgmlType::IQ2_S => {
+                let d = 0.00010 + ((mix(&mut st) & 7) as f32) * 0.000035;
+                blk[0..2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
+                for q in &mut blk[2..66] {
+                    *q = (mix(&mut st) >> 24) as u8;
+                }
+                for qh in &mut blk[66..74] {
+                    *qh = (mix(&mut st) >> 24) as u8;
+                }
+                for sc in &mut blk[74..82] {
+                    let r = (mix(&mut st) >> 16) as u8;
+                    let lo = 1 + (r & 7);
+                    let hi = 1 + ((r >> 3) & 7);
+                    *sc = lo | (hi << 4);
+                }
+            }
+            GgmlType::IQ1_S => {
+                let d = 0.0008 + ((mix(&mut st) & 7) as f32) * 0.00025;
+                blk[0..2].copy_from_slice(&f32_to_f16(d).to_le_bytes());
+                for q in &mut blk[2..34] {
+                    *q = (mix(&mut st) >> 24) as u8;
+                }
+                for qh in &mut blk[34..50] {
+                    *qh = (mix(&mut st) >> 24) as u8;
+                }
+            }
+            GgmlType::IQ1_M => {
+                let d = 0.0008 + ((mix(&mut st) & 7) as f32) * 0.00025;
+                let bits = f32_to_f16(d);
+                for k in 0..4usize {
+                    let low = (mix(&mut st) & 0x0fff) as u16;
+                    let sc = (((bits >> (4 * k)) & 0x000f) << 12) | low;
+                    blk[48 + 2 * k..50 + 2 * k].copy_from_slice(&sc.to_le_bytes());
+                }
+                for q in &mut blk[0..32] {
+                    *q = (mix(&mut st) >> 24) as u8;
+                }
+                for qh in &mut blk[32..48] {
+                    *qh = (mix(&mut st) >> 24) as u8;
+                }
+            }
+            other => return Err(format!("fast IQ fixture encoder unsupported for {other:?}")),
+        }
+        out.extend_from_slice(&blk);
     }
     Ok(out)
 }
@@ -537,8 +750,19 @@ fn build_tiny_moe_gguf(spec: &TinyMoeSpec) -> Result<Vec<u8>, String> {
             }
             data
         } else {
-            let mut data = loki_gguf::quant_convert::encode_f32(values, ty)
-                .map_err(|e| format!("tensor '{name}': {e}"))?;
+            let mut data = if matches!(
+                ty,
+                GgmlType::IQ2_XXS
+                    | GgmlType::IQ2_XS
+                    | GgmlType::IQ2_S
+                    | GgmlType::IQ1_S
+                    | GgmlType::IQ1_M
+            ) {
+                fast_iq_fixture_encode(values, ty).map_err(|e| format!("tensor '{name}': {e}"))?
+            } else {
+                loki_gguf::quant_convert::encode_f32(values, ty)
+                    .map_err(|e| format!("tensor '{name}': {e}"))?
+            };
             if ty == GgmlType::Q6_K && spec.raw_q6k_negative_scales {
                 let neg = [0xFFu8, 0xFE, 0x80, 0x81, 0xC0, 0xBF, 0xFF, 0xFD];
                 for (bi, blk) in data.chunks_exact_mut(210).enumerate() {

@@ -2325,6 +2325,71 @@ mod tests {
             packed_auto.plan.moe_storage,
             Some(ExpertStorageMode::Packed(GpuWeightFormat::F16))
         );
+
+        // Low-bit raw types use their smaller slot bytes for planning, key
+        // counts and breakdown labels (e=ffe=256, 1 block/row, keys=8).
+        for (tag, gate_ty, down_ty, label) in [
+            (
+                "planner-moe-lowbit-q2k-q6k",
+                GgmlType::Q2_K,
+                GgmlType::Q6_K,
+                "Q2_K/Q6_K",
+            ),
+            (
+                "planner-moe-lowbit-iq2xxs-iq2s",
+                GgmlType::IQ2_XXS,
+                GgmlType::IQ2_S,
+                "IQ2_XXS/IQ2_S",
+            ),
+            (
+                "planner-moe-lowbit-iq1s-iq1m",
+                GgmlType::IQ1_S,
+                GgmlType::IQ1_M,
+                "IQ1_S/IQ1_M",
+            ),
+        ] {
+            let spec =
+                TinyMoeSpec::raw_moe_with_dims("qwen3moe", gate_ty, gate_ty, down_ty, 256, 256);
+            let (gguf, cfg) = write_tiny_moe_model_in_memory(tag, &spec);
+            let kind = RawExpertKind {
+                gate_ty: RawQuantType::from_ggml(gate_ty).unwrap(),
+                down_ty: RawQuantType::from_ggml(down_ty).unwrap(),
+            };
+            let storage = ExpertStorageMode::Raw(kind);
+            let raw_slot = ExpertSlotLayout::from_storage(&cfg, storage)
+                .unwrap()
+                .slot_bytes;
+            let f16_slot = ExpertSlotLayout::new(&cfg, GpuWeightFormat::F16)
+                .unwrap()
+                .slot_bytes;
+            assert!(raw_slot < f16_slot, "{tag}: {raw_slot} vs {f16_slot}");
+            let keys = (cfg.n_layer * cfg.n_expert) as u64;
+            let plan = plan_moe_gpu_layers_with_format(
+                &gguf,
+                &cfg,
+                64,
+                1,
+                GpuWeightFormat::F16,
+                KvCacheType::F16,
+                64,
+                None,
+                MoeExpertFormat::Auto,
+            )
+            .unwrap();
+            assert_eq!(plan.plan.moe_storage, Some(storage), "{tag}");
+            assert_eq!(plan.plan.gpu_layers, cfg.n_layer, "{tag}");
+            assert_eq!(plan.cache_bytes, keys * raw_slot, "{tag}");
+            assert_eq!(plan.plan.moe_cache_bytes, Some(keys * raw_slot), "{tag}");
+            assert!(keys * raw_slot < keys * f16_slot, "{tag}");
+            let breakdown = plan.plan.breakdown();
+            let want = format!("moe experts raw {label}");
+            assert!(breakdown.contains(&want), "{tag}: {breakdown}");
+            // Same expert budget fits strictly more low-bit keys than f16.
+            assert!(
+                (keys * f16_slot) / raw_slot > keys,
+                "{tag}: no key-count benefit"
+            );
+        }
     }
 
     #[test]

@@ -80,10 +80,28 @@ and handcrafted edge blocks vs `quant.rs` dequant (measured prefill 0.000882-0.0
 max 0.001209-0.005166; bounds 8e-3/1.5e-2; argmax 7/7, floor >=6/7), non-finite-rejecting
 parity diffs, multi-slot interleaved decode/sibling poison, tightened CPU parity; engine
 Auto raw vs explicit packed labels/stats; serve `/props` raw stats). Still deferred:
-raw kernels for other GGML types (Q2_K/Q3_K/Q4_1/Q5_1/IQ*/etc.), real model downloads/benchmarks,
+raw kernels for remaining GGML types (Q4_1/Q5_1/Q2_0/TQ*/PTQ1_0 etc.; nine low-bit types are implemented on `feat/moe-lowbit`), real model downloads/benchmarks,
 device-side routing/resident fast path, expert prefetch/disk tier, real-arch adapters (shared
 experts, sigmoid/group routing, MLA, dense lead layers, per-layer expert widths). MoE + paged KV
 remains rejected.
+
+**Update - Low-bit raw GGML experts implemented on branch `feat/moe-lowbit` (on master
+`757bee3`; see `docs/MOE_GPU.md` Low-bit section):** nine new raw expert types - `Q2_K`, `Q3_K`,
+`MXFP4`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ4_XS`, `IQ1_S`, `IQ1_M` - added to `RawQuantType`,
+`ExpertSlotLayout`/`copy_expert_raw`, planner/stats labels and dedicated 15 WGSL raw modules with
+both host-path `gate_up`/`down` and Phase 2B-2 `gate_up_dev`/`down_dev` entries. IQ2/IQ1 grid/sign
+tables are uploaded once per GPU MoE context to a read-only storage buffer at binding 6 (7,712 u32
+words); all math is f32 and exact to `quant.rs`. Synthetic fixtures (`TinyMoeSpec` encoders +
+fast deterministic IQ fixture encoder + handcrafted edge blocks) cover all 22 RAW_CASES (15 raw +
+mixed) via legacy and fast paths, f16/int8 KV, multiwave/multishard, batch/verify, hybrid
+suffix/snapshot/poison. Slot savings vs f16 at e=512/ffe=768: Q2_K 6.10x, Q3_K 4.65x, IQ2_XXS
+7.73x, IQ2_XS 6.90x, IQ2_S 6.23x, IQ4_XS 3.76x, IQ1_S 10.19x, IQ1_M 9.14x; MXFP4 3.69x at
+e=ffe=96 (4.25 bits/value vs Q4_K 4.5). CPU parity measured prefill 0.0011-0.0069 / decode
+0.0021-0.0117 (bounds unchanged 1e-2/1.5e-2; greedy 6/6); handcrafted edge blocks <=0.0022/<=0.0035
+(argmax 7/7); fast all-storage sweep 24 cases x f16/int8 worst 1.557e-4; hybrid suffix Auto vs Off
+all nine new types <=1e-4 + int8 snapshot bit-exact + poison fail-stop (IQ2_XXS/IQ1_M). Deferred:
+remaining GGML types (Q4_1/Q5_1/Q2_0/TQ*/PTQ1_0/etc.), real low-bit checkpoint benchmarks and
+low-bit synthetic decode/prefill bench presets.
 
 **Update - Phase 2B-2 implemented on branch `feat/moe-2b2` (on master `5f86cd4`; see
 `docs/MOE_GPU.md` Phase 2B-2 section):** layer-aligned complete-cache plan (global slot==key, no

@@ -469,8 +469,9 @@ during integration and the independent audit:
   off/on). Phase 2B-2 adds 18 tests: 2 `moe_cache` layer-aligned plan/dedicated-slot tests (concrete
   mapping-difference assertions), 13 fast-path tests in `tests_fast` (12 RTX 4080 GPU: route
   kernel vs host semantics incl. NaN/inf/tie cases, route boundaries/max-geometry/stress
-  [512 experts/top-64, cap guard, n_expert=1], solo fast vs legacy + exact counters, all 9
-  storage families x f16/int8 KV with exact 2-chunk prefill and per-token counters, multi-block
+  [512 experts/top-64, cap guard, n_expert=1], solo fast vs legacy + exact counters, all
+  storage families x f16/int8 KV (now 24 cases including nine low-bit raw types) with exact 2-chunk
+  prefill and per-token counters, multi-block
   raw mixed, chunked prefill + verify rows with exact per-prefix/per-verify counter deltas, hybrid
   suffix + concurrent two-slot runners, fast-vs-fast bit-exact across 1/2 shard layouts, poison
   fail-stop at entry, partial-cache stays legacy, ready gate/transition/rewind, full-GPU
@@ -483,14 +484,17 @@ during integration and the independent audit:
   `fast_plan_eligible`/`moe_fast_dims_ok` (unsupported dims never publish `fast_ready`). Combined
   with the 54 Phase 1 MoE tests already in `40ccd0c`, the tree has 113 MoE tests (Phase 1 + 2A +
   2B-1 + 2B-2) plus master's 12 runnable CPU MoE tests (+1 ignored bench writer). Workspace with
-  Phase 2B-2: **468 unit/integration tests pass + 2 `loki-io` doctests = 470 passing test cases, 1
-  ignored helper** (engine 271 passed of 272, CLI 13, GGUF 70, tokenizer 7, registry 4, serve 54,
-  loki-io 49). Fast vs legacy logits measured worst 1.557e-4 across all 9 families x f16/int8 KV
-  (route weights 2.98e-8 edge / 5.96e-8 stress; solo ~3.6e-7); fast-vs-fast across shard layouts
-  is bit-exact; seated fast path requires the layer-aligned cache to be complete
-  (`resident == keys`).
-  Phase 2B-1 also rewrote all six raw
-  shaders to the 8-row/32-lane/8-value mapping (dispatch `row_grid(rows.div_ceil(8))`), added
+  Phase 2B-2 + low-bit raw (`feat/moe-lowbit` on master `757bee3`): **508 unit/integration tests
+  pass + 2 `loki-io` doctests = 510 passing test cases, 2 ignored helpers** (engine 281 passed of
+  282, CLI 13, GGUF 75 passed + 1 ignored, tokenizer 7, registry 4, serve 54, loki-io 74). Fast vs
+  legacy logits measured worst 1.557e-4 across all 24 storage cases (15 raw incl. nine low-bit +
+  6 mixed + 3 packed) x f16/int8 KV (route weights 2.98e-8 edge / 5.96e-8 stress; solo ~3.6e-7);
+  fast-vs-fast across shard layouts is bit-exact; seated fast path requires the layer-aligned cache
+  to be complete (`resident == keys`). Low-bit branch adds 1 GPU test
+  (`moe_gpu_fast_lowbit_hybrid_snapshot_and_poison`) and extends raw coverage to 15 types /
+  22 RAW_CASES; 51 `gpu_moe`/gpu/audit tests incl. 44 RTX GPU tests; no-adapter skip lines 81.
+  Phase 2B-1 also rewrote all six original raw
+  shaders (now fifteen with the low-bit branch) to the 8-row/32-lane/8-value mapping (dispatch `row_grid(rows.div_ceil(8))`), added
   `LOKI_MOE_PROFILE` host-stage timers (`/props.moe_perf`), the synthetic `tiny`/`mid` fixtures and
   `moe_cache_bench` example, and the mapped upload ring with `LOKI_MOE_UPLOAD_RING=0` / oversized-
   wave fallback (copy-only submissions tracked by copy `SubmissionIndex`, pool-only cache budget
