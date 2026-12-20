@@ -5,12 +5,9 @@
 
 **A pure-Rust GGUF LLM inference engine, OpenAI/Anthropic/llama.cpp-compatible server, and CLI.**
 
-Loki is an original, pure-Rust port of the concepts and serving surface of
-[`iamwavecut/ninfer-all`](https://github.com/iamwavecut/ninfer-all) (pinned reference commit
-`7367b5a1adffe853d64d2d995ba090412004baf4`). Upstream is a CUDA/C++ engine that consumes its own
-`.ninfer` format; Loki instead reads **GGUF** files natively on the CPU and GPU (wgpu/WGSL) with no
-C++ or CUDA dependencies. It is a real, working inference engine and server, but it is not a line-by-line
-port of all ~800K LOC of upstream: see [docs/PORTING.md](PORTING.md) for the exact parity map.
+Loki is an original, pure-Rust GGUF LLM inference engine and server. It reads **GGUF** files
+natively on the CPU and GPU (wgpu/WGSL) with no C++ or CUDA dependencies. See
+[docs/PORTING.md](PORTING.md) for the feature and implementation status map.
 
 ## Features
 
@@ -1245,8 +1242,8 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   the GPU and there is no multi-GPU support; multi-sequence batched decode covers full-GPU dense
   slots only (MD is disabled for MoE) and prompt prefill is batched only on the full-GPU path.
   Pure-Rust wgpu performance is below hand-tuned CUDA for large models.
-- **No `.ninfer` reader and no DeepSeek-V4.1/Qwen4/Gemma4 architectures.** `C:\ninfer-all\models`
-  contains `.ninfer` artifacts and a Qwen4 GGUF; none of those are loadable by Loki today.
+- **No legacy runtime-artifact reader and no DeepSeek-V4.1/Qwen4/Gemma4 architectures.** Only GGUF
+  files for the supported architectures are loadable by Loki today.
 - **Continuous batching caveats:** full-GPU slots batch decode steps of up to 8 active slots into one
   multi-row step when `--max-concurrency > 1` and the shared KV pool fits device buffer limits
   (`pool_bytes ≤ min(max_buffer_size, max_storage_buffer_binding_size)`, `kv_words × slots ≤ u32::MAX`);
@@ -1665,5 +1662,4 @@ wave semantics/multi-link/failure-halt/drop tests); `examples/bench.rs` and
 
 ## License
 
-MIT. See [LICENSE](../LICENSE). Loki is an independent clean-room reimplementation and shares no
-compiled code with upstream `ninfer-all` (which is separately licensed).
+MIT. See [LICENSE](../LICENSE).
