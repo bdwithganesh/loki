@@ -63,8 +63,10 @@ pub struct ServerConfig {
     /// GGML blocks when supported, else packed `gpu_weights`.
     pub moe_expert_format: MoeExpertFormat,
     /// GPU MoE fast path (`--moe-fast-path`): `Auto` (default) uses
-    /// device-side routing + resident fast path when eligible; `Off` forces
-    /// the host-routed legacy path.
+    /// device-side routing + resident fast path when eligible (including a
+    /// layer-pinned partial prefix for partial caches or a complete cache that
+    /// cannot be layer-aligned); `Off` forces the host-routed legacy path and
+    /// disables partial pinning/preload.
     pub moe_fast_path: MoeFastPath,
 }
 

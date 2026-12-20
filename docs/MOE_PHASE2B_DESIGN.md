@@ -48,8 +48,12 @@ fast-vs-legacy worst logit diff 4.334e-4 across all 58 storage cases (28 raw inc
 batch-2 + batch-3, 4 batch-3 multi-block solo fixtures, 10 odd-block fixtures, 13 mixed, 3 packed) x f16/int8 KV (route
 weights 2.98e-8 edge / 5.96e-8 boundaries+stress; solo ~3.6e-7); fast-vs-fast bit-exact across
 1/2-shard layer-aligned layouts; see `docs/MOE_GPU.md` Phase 2B-2 section for bench numbers and
-contract. **2C (layer-pinned partial fast path, MoE MD batching,
-LFU/disk tier, multi-pair) remains deferred.**
+contract. **2C-1 (layer-pinned partial fast path) is implemented on branch
+`feat/moe-2c-pinned` (including complete keyspaces that fail layer alignment but can hold whole
+layers, eager-preload `preload_ns`/`preload_slots`/`preload_bytes` observability, and audit
+follow-up fixes) — see [`docs/MOE_PHASE2C_DESIGN.md`](MOE_PHASE2C_DESIGN.md); 2C-2/2C-3
+(multi-pair kernels, MoE MD batching), LFU/trace-driven hot set, disk tier, and remaining 2C work
+remain deferred.**
 
 ## 1. Bottleneck analysis (code-grounded; synthetic bench confirms)
 
@@ -177,8 +181,8 @@ guard loads/stores with valid flags, all threads hit barriers.
 Optional: avoid route buffer tail writes only if cheap (not required).
 
 **2B-1 files:** new `src/moe_perf.rs`, `src/synth_moe.rs`, `examples/moe_cache_bench.rs`,
-`moe_upload.rs` (optional); modify `gpu_moe.rs`, the six original raw WGSL shaders (now 24 with
-the low-bit and batch-2 types), `lib.rs`, `generate.rs`
+`moe_upload.rs` (optional); modify `gpu_moe.rs`, the six original raw WGSL shaders (now 28 with
+the low-bit, batch-2 and batch-3 types), `lib.rs`, `generate.rs`
 (`Engine::moe_perf_stats`), serve `/props` optional `moe_perf` + tests, `Cargo.toml`
 (fixtures feature + example), docs `MOE_GPU.md`/ROADMAP/tests counts.
 
@@ -233,9 +237,10 @@ KV f16/int8, hybrid, verify rows, chunked prefill, multi-slot
   (`MOE_RAW_TABLES_BYTES`; 8,480 u32 words); batch-3 adds no table regions (same 8,480 words /
   33,920 B).
 
-### 2C deferred (not now)
+### 2C deferred (2C-1 implemented separately; 2C-2/2C-3 below still deferred)
 Layer-pinned partial fast path (pinned layers in layer-aligned static blocks, remaining cache
-LRU; same kernels), multi-slot MoE MD batching (shared arena + coordinator + run_moe_wave_ffn),
+LRU; same kernels) was implemented as Phase 2C-1 in `docs/MOE_PHASE2C_DESIGN.md`; remaining:
+multi-slot MoE MD batching (shared arena + coordinator + run_moe_wave_ffn),
 multi-pair dev/batch raw kernels (up to 8 token rows reuse decoded weights), LFU/hot pinning
 (needs real traces), disk expert tier (`loki-io`), real-arch adapters (shared experts, sigmoid/
 group routing, MLA, dense lead layers, per-layer widths).

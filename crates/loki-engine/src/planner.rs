@@ -56,9 +56,12 @@ pub(crate) fn moe_params_arena_bytes_upper() -> u64 {
     (MAX_UNIFORM_ALIGNMENT_BYTES as u64).saturating_mul((2 * MOE_WAVE_GROUP_CAP + 1) as u64)
 }
 
-/// Upper bound for one runner's Phase 2B-2 fast-path parameter buffer:
+/// Upper bound for one runner's fast-path parameter buffer (Phase 2B-2
+/// complete layer-aligned and Phase 2C-1 layer-pinned partial plans):
 /// `(1 + 5 * gpu_layers) * MAX_UNIFORM_ALIGNMENT_BYTES` (route block plus
 /// gate_up/down/combine blocks per GPU layer at the max supported stride).
+/// Partial pinned plans allocate the same capacity and fill only the pinned
+/// prefix blocks; pinning adds no buffers and no planner VRAM math.
 pub(crate) fn moe_fast_params_bytes_upper(gpu_layers: usize) -> u64 {
     (1u64.saturating_add(5u64.saturating_mul(gpu_layers as u64)))
         .saturating_mul(MAX_UNIFORM_ALIGNMENT_BYTES as u64)
@@ -545,7 +548,9 @@ fn build_input(
             .saturating_mul(ne)
             .saturating_mul(4);
         // Fast-path per-runner uniform buffer: route block plus 5 blocks per
-        // GPU layer (bounded by n_layer) at the max supported stride.
+        // GPU layer (bounded by n_layer) at the max supported stride. Covers
+        // both complete layer-aligned (Phase 2B-2) and layer-pinned partial
+        // (Phase 2C-1) plans; partial plans fill only the pinned prefix blocks.
         let fast_params_bytes = moe_fast_params_bytes_upper(cfg.n_layer);
         decode_scratch_per_slot = decode_scratch_per_slot
             .saturating_add(route_bytes)
@@ -2046,6 +2051,33 @@ mod tests {
         assert_eq!(
             fast_params_upper,
             (1 + 5 * cfg.n_layer as u64) * MAX_UNIFORM_ALIGNMENT_BYTES as u64
+        );
+        // Phase 2C-1 partial pinned plans allocate the same fast-params buffer
+        // sized by GPU layers and fill only 0..pinned_layers blocks, so the
+        // existing n_layer upper bound covers them with no scratch delta.
+        let partial_slot = crate::moe_cache::ExpertSlotLayout::new(&cfg, fmt)
+            .unwrap()
+            .slot_bytes;
+        let partial_plan = crate::moe_cache::plan_expert_cache_storage_pinned(
+            &cfg,
+            crate::moe_cache::ExpertStorageMode::Packed(fmt),
+            cfg.n_layer,
+            (ne + 1) * partial_slot,
+            crate::moe_cache::MoePoolLimits {
+                max_buffer_size: 1 << 34,
+                max_storage_binding_size: 1 << 32,
+            },
+            true,
+        )
+        .unwrap();
+        assert!(partial_plan.is_partial_pinned());
+        assert!(partial_plan.pinned_layers >= 1);
+        let partial_fast_params_bytes = (1u64 + 5u64 * partial_plan.pinned_layers as u64)
+            .saturating_mul(MAX_UNIFORM_ALIGNMENT_BYTES as u64);
+        assert!(partial_fast_params_bytes <= fast_params_upper);
+        assert_eq!(
+            fast_params_upper,
+            (1u64 + 5u64 * cfg.n_layer as u64) * MAX_UNIFORM_ALIGNMENT_BYTES as u64
         );
         // MoE aux includes the shared 33,920-byte IQ table buffer exactly
         // once per shared context (not per runner slot).

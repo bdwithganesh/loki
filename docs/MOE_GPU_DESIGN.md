@@ -8,13 +8,13 @@ low-bit, nine batch-2 and four batch-3 types), CPU MoE grouped/batched prefill +
 `docs/MOE_CPU.md`), Phase 2B-1 (instrumentation, synthetic bench fixtures, 8-row raw WGSL rewrite,
 mapped upload ring with its audit follow-ups: pool-only cache reserve + separately budgeted ring,
 copy-only ring submission tracked by copy `SubmissionIndex`, corrected stall/poison accounting;
-see `docs/MOE_GPU.md`), and Phase 2B-2 (device-side routing + fully-resident fast path:
+see `docs/MOE_GPU.md`), Phase 2B-2 (device-side routing + fully-resident fast path:
 layer-aligned complete cache, `moe_route.wgsl`, `gate_up_dev`/`down_dev` for 28 raw + 3 packed
 storage families, single-submit solo/batch fast paths, `--moe-fast-path auto|off`, `fast_*`
-counters, planner scratch) are implemented. Phase 2C (layer-pinned partial fast path, MoE MD
-batching,
-LFU/prefetch/disk tier, multi-pair kernels) remains deferred. This Phase 1 blueprint is kept for
-design rationale and history.
+counters, planner scratch), and Phase 2C-1 (layer-pinned partial fast path; see
+`docs/MOE_PHASE2C_DESIGN.md`) are implemented. Remaining deferred: 2C-2 multi-pair kernels, 2C-3
+MoE MD batching, LFU/prefetch/disk tier, and real-arch adapters. This Phase 1 blueprint is kept
+for design rationale and history.
 
 ## Scope (Phase 1, one agent worktree)
 
@@ -32,10 +32,10 @@ existing `qwen3moe`/`mixtral` semantics and existing GPU weight formats `f16`/`f
 - Explicit clear errors for: paged KV (`--kv-page-dir`) + MoE in Phase 1; shared-expert tensors
   (already rejected by `validate_model`); unsupported GPU weight widths (e.g. q8_0 requires
   cols % 32 == 0, f16 requires even cols).
-- Deferred (Phase 2C): raw WGSL expert kernels for remaining GGML types beyond the 28 supported
+- Deferred (post-2C-1): raw WGSL expert kernels for remaining GGML types beyond the 28 supported
   (only legacy repacked SIMD-layout variants `Q4_0_4_4`/`Q4_0_4_8`/`Q4_0_8_8`/`IQ4_NL_4_4`/
-  `IQ4_NL_4_8`/`IQ4_NL_8_8` and non-quant float/int remain), layer-pinned partial
-  fast path, MD multi-slot batching for MoE, prefetch/prediction, disk tier
+  `IQ4_NL_4_8`/`IQ4_NL_8_8` and non-quant float/int remain), 2C-2 multi-pair kernels,
+  2C-3 MoE MD multi-slot batching, prefetch/prediction, LFU/trace-driven hot-set policy, disk tier
   (`--moe-expert-dir`), real-arch adapters (shared experts, sigmoid/group routing, MLA, dense lead
   layers, per-layer expert widths, etc.). CPU MoE grouped/batched prefill+verify and fused decode
   are implemented (`docs/MOE_CPU.md`, merged from `b8ab804`); remaining CPU MoE deferrals are
@@ -496,7 +496,7 @@ during integration and the independent audit:
   13 mixed pairs, 3 packed) with exact 2-chunk prefill and per-token counters, multi-block
   raw mixed, chunked prefill + verify rows with exact per-prefix/per-verify counter deltas, hybrid
   suffix + concurrent two-slot runners, fast-vs-fast bit-exact across 1/2 shard layouts, poison
-  fail-stop at entry, partial-cache stays legacy, ready gate/transition/rewind, full-GPU
+  fail-stop at entry, ineligible partial cache (P=0) stays legacy, ready gate/transition/rewind, full-GPU
   forward_from_hidden fast+poison; plus 1 CPU `moe_fast_dims_ok` predicate test), 1 config
   `MoeFastPath` lowercase serde/parse test, 1 GPU engine integration test (Auto vs Off
   tokens/counters, complete cache, default planner; extended with Auto prompt-cache repeat,
@@ -505,22 +505,31 @@ during integration and the independent audit:
   distinct per-stage arrays + barrier after Pass-1 stats read; eligibility unified in
   `fast_plan_eligible`/`moe_fast_dims_ok` (unsupported dims never publish `fast_ready`). Combined
   with the 54 Phase 1 MoE tests already in `40ccd0c`, the tree has 125 MoE tests (Phase 1 + 2A +
-  2B-1 + 2B-2 + low-bit + batch-2 + batch-3) plus master's 12 runnable CPU MoE tests (+1 ignored bench
-  writer). Workspace with Phase 2B-2 + low-bit + batch-2 + batch-3 raw + background autosave:
-  **568 unit/integration tests pass + 2 `loki-io` doctests = 570 passing test cases, 2 ignored
-  helpers** (engine 339 passed of 340, CLI 13, GGUF 75 passed + 1 ignored, tokenizer 7,
-  registry 4, serve 56, loki-io 74). Fast vs
+  2B-1 + 2B-2 + low-bit + batch-2 + batch-3) plus Phase 2C-1's 16 new tests and master's 12
+  runnable CPU MoE tests (+1 ignored bench writer). Workspace with Phase 2B-2 + Phase 2C-1 +
+  low-bit + batch-2 + batch-3 raw + background autosave:
+  **584 unit/integration tests pass + 2 `loki-io` doctests = 586 passing test cases, 2 ignored
+  helpers** (engine 355 passed of 356, CLI 13, GGUF 75 passed + 1 ignored, tokenizer 7,
+  registry 4, serve 56, loki-io 74; RTX 4080 zero skips, no-adapter 90 skip lines). Fast vs
   legacy logits measured worst 4.334e-4 across all 58 storage cases (28 raw incl. nine low-bit +
   nine batch-2 + four batch-3, 4 batch-3 multi-block solo fixtures, 10 odd-block fixtures,
   13 mixed pairs, 3 packed) x f16/int8 KV (route weights 2.98e-8 edge / 5.96e-8 stress;
-  solo ~3.6e-7); fast-vs-fast across shard layouts is bit-exact; seated fast path requires the
-  layer-aligned cache to be complete (`resident == keys`). Low-bit added 1 GPU test
+  solo ~3.6e-7); fast-vs-fast across shard layouts is bit-exact; seated complete fast path requires
+  the layer-aligned cache to be complete (`resident == keys`); Phase 2C-1 adds the layer-pinned
+  partial prefix fast path (16 new tests: 8 CPU `moe_cache`, 7 RTX GPU `tests_pinned`, 1 GPU engine
+  integration; pinned prefix warmed from token 0, `fast_layers == P*fast_calls`, mixed vs Off
+  2e-3 synthetic tolerance + argmax equal, multishard vs single-shard partial bit-exact, complete
+  keyspaces that fail layer alignment also prefix-pinned, slot!=key execution covered, eager
+  preload failure/mid-call poison tested, preload stats in `moe_perf`; see
+  `docs/MOE_PHASE2C_DESIGN.md`). Low-bit added 1 GPU test
   (`moe_gpu_fast_lowbit_hybrid_snapshot_and_poison`) plus 6 CPU-only review tests; batch-2 adds 2
   CPU-only handcrafted-block tests; batch-3 adds 2 handcrafted CPU-only tests + 1 shader
   wiring/constant CPU-only test and extends raw coverage to 28 types / 52 RAW_CASES / 58 fast
   storage cases (including odd-block TQ1_0/TQ2_0/NVFP4/PTQ1_0 padded-row fixtures, negative-scale
   and all-zero/all-ones trit handcrafted blocks, E4M3/E2M1 edge values, deterministic IQ3
-  end-of-table probes); 53 `gpu_moe`/gpu/audit tests incl. 44 RTX GPU tests; no-adapter skip lines 82.
+  end-of-table probes); 53 `gpu_moe`/gpu/audit tests incl. 44 RTX GPU tests at batch-3; no-adapter
+  skip lines 82 then, 90 with Phase 2C-1 (which adds 7 `tests_pinned` RTX tests plus 1 GPU engine
+  integration test).
   Phase 2B-1 also rewrote the six original raw shaders (now twenty-eight with the low-bit,
   batch-2 and batch-3 types) to the 8-row/32-lane/8-value mapping (dispatch `row_grid(rows.div_ceil(8))`), added
   `LOKI_MOE_PROFILE` host-stage timers (`/props.moe_perf`), the synthetic `tiny`/`mid` fixtures and
