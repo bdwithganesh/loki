@@ -515,10 +515,13 @@ pub struct MoeCacheStats {
     /// Bytes per resident expert slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_bytes: Option<u64>,
-    /// Mapped upload-ring depth (`min(slots, 8)`).
+    /// Actually allocated mapped upload-ring depth at runtime (`min(total_slots, 8)` when
+    /// created; `Some(0)` when `LOKI_MOE_UPLOAD_RING` disabled it or allocation failed). The
+    /// planned/budgeted reserve is carried separately by `MoeCachePlan::upload_ring_slots`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upload_ring_slots: Option<u32>,
-    /// Mapped upload-ring byte allocation (`upload_ring_slots * slot_bytes`).
+    /// Actually allocated mapped upload-ring bytes (`upload_ring_slots * slot_bytes`; `Some(0)`
+    /// when no ring exists). Budgeted reserve lives on `MoeCachePlan::upload_ring_bytes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upload_ring_bytes: Option<u64>,
     /// Set when a pack/upload failure poisoned the cache (fail-stop).
@@ -773,8 +776,10 @@ impl ExpertCache {
             gate_type,
             down_type,
             slot_bytes: Some(self.plan.layout.slot_bytes),
-            upload_ring_slots: Some(self.plan.upload_ring_slots),
-            upload_ring_bytes: Some(self.plan.upload_ring_bytes),
+            // The cache itself owns no upload ring; `GpuMoe::stats` fills actual
+            // allocated ring slots/bytes from `MoeCacheState.upload_ring`.
+            upload_ring_slots: None,
+            upload_ring_bytes: None,
             poisoned: None,
         }
     }

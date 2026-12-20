@@ -19,8 +19,15 @@ loop; post-acquire errors/panics poison fail-stop and unmap/clean ring slots, an
 recovery marks poisoned + unmaps mapped slots; `validate_ring_args` has a pure unit test;
 multi-slot bench reports pure decode `completion/sum(slot decode_ms)` separately from
 wall/e2e; fixture cache filenames include a v2 schema/fingerprint and the `large` preset warns
-about RAM. Sections 1-4 below remain the design record; **2B-2 (device-side routing +
-fully-resident fast path) is not started.**
+about RAM. Second audit round (N1-N7): `GpuMoe::stats()` reports the actually allocated ring
+(`0/0` when disabled or allocation failed) while `MoeCachePlan`/planner keep the budgeted reserve;
+fixed-plan budget math is a pure helper with `default_moe_pool_slots` B=0/1/2/15/16 + ring-exact
+boundary tests; `is_ring_stall` has 49,999/50,000/50,001 ns tests; post-copy errors assert the
+in-flight slot count; error-after-wave `ffn_submits` is counted and tested; ring disable in tests
+uses the atomic override consulted by `upload_ring_disabled()` (env strings remain pure-tested, no
+process env mutation); CLI help documents pool-only budget + separately budgeted ring. Sections
+1-4 below remain the design record; **2B-2 (device-side routing + fully-resident fast path) is not
+started.**
 
 ## 1. Bottleneck analysis (code-grounded; synthetic bench confirms)
 

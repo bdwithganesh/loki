@@ -480,7 +480,7 @@ Custom files can be downloaded with
 #           --speculative off|auto|prompt|draft   --draft-model PATH|ID   --draft-max N
 #           --prompt-cache-dir DIR --slot-save-path DIR
 #           --kv-page-dir DIR --kv-pool-mib MIB --kv-page-kib KIB
-#           --moe-expert-cache-mib MIB   (0 disables GPU MoE; default uses remaining VRAM budget)
+#           --moe-expert-cache-mib MIB   (pool-only; upload ring budgeted additionally; 0 disables GPU MoE; default uses remaining VRAM budget)
 #           --moe-expert-format auto|raw|f16|f32|q8_0   (auto: raw expert blocks when supported)
 #           --max-concurrency 6   --api-key secret   --model-id my-model   --host 127.0.0.1
 ```
@@ -738,7 +738,7 @@ prefill median 165.304 → 45.339 ms (**3.65×**; 1.125 → 0.308 ms/token), dec
 27.657 ms (**2.69×**; 860.3 → 2314.1 tok/s), and 16 greedy tokens identical between baseline and new
 binaries. All CPU MoE parity assertions are bit-exact (`f32::to_bits`) across `qwen3moe`/`mixtral`,
 F32/Q8_0/Q4_K sources, f16/int8 KV, prompt chunks/tails, speculative verify, prompt-cache and
-snapshots; merged workspace with Phase 2B-1 447 unit/integration tests + 2 `loki-io` doctests = 449 passing test
+snapshots; merged workspace with Phase 2B-1 450 unit/integration tests + 2 `loki-io` doctests = 452 passing test
 cases pass (1 ignored bench helper). Synthetic numbers
 only — no real MoE checkpoint is on disk yet. Dense regression `bench qwen2.5-0.5b-instruct
 --device cpu --max-tokens 64 --ctx-size 512 --runs 3` (two baseline-vs-new pairs on a noisy shared
@@ -1225,8 +1225,9 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   ring (`min(pool slots,8)` mapped buffers; copy-only submissions queued before each wave's compute
   encoder and tracked by copy `SubmissionIndex`; waves with more misses than ring slots or
   `LOKI_MOE_UPLOAD_RING=0` use the `pack_scratch`+`write_buffer` fallback counted in
-  `upload_ring_fallbacks`; `upload_ring_slots`/`upload_ring_bytes` appear in cache stats and the
-  ring is budgeted separately from the pool-only `--moe-expert-cache-mib` reserve), 8-row raw
+  `upload_ring_fallbacks`; `upload_ring_slots`/`upload_ring_bytes` appear in cache stats as the
+  actually allocated ring (`0` when disabled/failed), while the plan/labels carry the separately
+  budgeted reserve for the pool-only `--moe-expert-cache-mib`), 8-row raw
   kernel dispatch, and `moe_perf` stats (`upload_submits`, thresholded `upload_ring_stalls`,
   `upload_ring_inflight_reuses`, `upload_ring_stall_ns`); synthetic bench results are labeled
   synthetic and no real MoE throughput is claimed. Deferred: raw kernels for other
@@ -1404,19 +1405,20 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (447 workspace tests - GGUF 70, CLI 12, tokenizer 7, engine 251 passed + 1 ignored
+Unit tests (450 workspace tests - GGUF 70, CLI 12, tokenizer 7, engine 254 passed + 1 ignored
 manual synthetic MoE bench-fixture writer, registry 4, server 54, loki-io 49, plus 2 loki-io
-doctests = 449 passing test cases; 1 ignored helper), including **12 runnable CPU MoE tests**
+doctests = 452 passing test cases; 1 ignored helper), including **12 runnable CPU MoE tests**
 (merged from `feat/cpu-moe` `b8ab804` at `9bc5e3f`; plus 1 ignored bench-fixture writer: exact grouped batch
 prefill/verify/hybrid-prefix and fused decode vs per-token reference bits across F32/F16/Q8_0/Q4_K,
 independent full-forward oracle, tied-output/logit-scale/softcap fixtures, 88 fixture combos, CPU
-MoE Engine greedy/cache/snapshot/speculative parity) and **92 new MoE tests (Phase 1 + Phase 2A/2B-1)**
+MoE Engine greedy/cache/snapshot/speculative parity) and **95 new MoE tests (Phase 1 + Phase 2A/2B-1)**
 (7 `moe` routing semantics/NaN+inf rules/grouping tests; 21 `moe_cache`
 slot-layout/exact-shard-distribution/planning/LRU+pinning/randomized-oracle/q8-row-pack/full-slot
 pack_expert-F32-Q8_0-Q4_K/Stats-serde + Phase 2A raw layout/row-padding/slot-size/copy/resolve/
-storage-stats/malformed-metadata/up-only-K-dims + pool/ring plan + `reserved_bytes` tests; 8 MoE-aware planner + cache-aware-auto boundary +
-scratch-lower-bound (incl. `n_expert_used=0` top-k clamp, raw-format slot-budget/breakdown, and
-0-GPU-layer raw-plan) tests; 37 `gpu_moe`/gpu/audit tests - 31 RTX 4080 GPU tests covering
+storage-stats/malformed-metadata/up-only-K-dims + pool/ring plan + `reserved_bytes` tests; 10 MoE-aware planner + cache-aware-auto boundary +
+scratch-lower-bound (incl. `n_expert_used=0` top-k clamp, raw-format slot-budget/breakdown,
+0-GPU-layer raw-plan, and `default_moe_pool_slots` B=0/1/2/15/16 + fixed-plan ring boundary) tests;
+37 `gpu_moe`/gpu/audit tests - 31 RTX 4080 GPU tests covering
 bit-exact packed cache invariance, 40-token chunked prefill + verify rows 1..=8, hybrid suffix,
 forced multi-wave/multi-shard, Q4_K+int8 KV snapshot, `top_k > n_expert`, calibrated quantized
 parity, CPU<->GPU parity/tolerance, poison fail-stop, production device smoke, plus Phase 2A raw
@@ -1429,19 +1431,20 @@ kernel-vs-`quant.rs` parity (per layer/expert/tensor block phase; measured prefi
 decode <=0.0052; bounds 8e-3/1.5e-2; argmax 7/7), multi-slot
 interleaved raw decode + sibling poison, finite-checked `max_abs_diff`/logit assertions, plus 6 CPU helper tests (wave-cap formula, packed/raw
 param layouts + Stats serde, override-guard panic safety, >4096 alignment bound)); Phase 2B-1 adds
-15 tests: 9 RTX 4080 GPU upload-ring tests inside that 37-test group (lifecycle/copy, multi-miss
+18 tests: 9 RTX 4080 GPU upload-ring tests inside that 37-test group (lifecycle/copy, multi-miss
 wrap/fallback parity, mixed ring+fallback waves in one forward, post-acquire/mid-wave
-staging/post-copy-submit error poisoning, panic mutex recovery/unmap, concurrent runners vs
-serial, packed parity, actual `LOKI_MOE_UPLOAD_RING=0` env path, profile off/on) plus 6 additional
-tests (2 `moe_perf` counters/serde/profile-env incl. `upload_submits`/inflight/stall-ns, 2
-`synth_moe` v2-fingerprint/preset-size/loadable-fixture smoke, 2 `moe_upload` pure
-depth/env/`validate_ring_args`); all 31 GPU tests skip cleanly with messages under
+staging/post-copy-submit error poisoning incl. in-flight count and multi-wave error `ffn_submits`,
+panic mutex recovery/unmap, concurrent runners vs serial, packed parity, atomic-disable override
+path, profile off/on), 2 planner fixed-plan/default-slot boundary tests, plus 7 additional tests
+(2 `moe_perf` counters/serde/profile-env incl. `upload_submits`/inflight/stall-ns, 2 `synth_moe`
+v2-fingerprint/preset-size/loadable-fixture smoke, 3 `moe_upload` pure depth/env/`validate_ring_args`/
+stall-threshold tests); all 31 GPU tests skip cleanly with messages under
 `LOKI_GPU_ADAPTER=__no_such_adapter__` (67 skip lines total); 9 engine MoE tests - 5
 GPU-gated integration tests (multi-slot, cache-aware Auto plans, Auto raw vs explicit packed
 labels/stats/hybrid, hybrid engine cache/snapshot/speculative, poisoned stats/JSON) plus 4 CPU
 error-path tests (paging/zero/shared-expert/budget, early budget 0/overflow, Auto+Fixed(1) budget
-errors, explicit raw rejection on F32 experts); 2 CLI parse tests (`--moe-expert-cache-mib`,
-`--moe-expert-format`); 2 serve `/props` tests (presence/absence + storage fields, raw-engine
+errors, explicit raw rejection on F32 experts); 2 CLI parse tests (`--moe-expert-cache-mib`
+with help-text pool-only/ring assertions, `--moe-expert-format`); 2 serve `/props` tests (presence/absence + storage fields, raw-engine
 storage fields)), including 13 audit-fix regression tests:
 grammar oversized property/required names and enum/const limits with incremental key-trie masks;
 serve rejection of 100 KB property-name schemas, Unicode-scalar `text_offset` for non-ASCII and

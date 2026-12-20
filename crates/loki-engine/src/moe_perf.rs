@@ -22,13 +22,17 @@ use serde::{Deserialize, Serialize};
 pub struct MoePerfStats {
     /// Router readback syncs (one per MoE layer execution).
     pub router_syncs: u64,
-    /// FFN layer executions that completed at least one wave submit
-    /// (`run_moe_ffn` calls with routed work); incremented after the wave loop.
+    /// FFN calls that submitted at least one compute wave (`run_moe_ffn` calls
+    /// with routed work); incremented once after the wave loop, including the
+    /// error path when earlier waves had already submitted.
     pub ffn_submits: u64,
-    /// Compute/FFN wave queue submissions inside `run_moe_ffn`.
+    /// Compute/FFN wave queue submissions inside `run_moe_ffn` (each submitted
+    /// compute encoder). A failing wave before its compute submit is not counted.
     pub wave_submits: u64,
     /// Separate copy-only queue submissions for ring-staged expert uploads
-    /// (queued before the wave's compute encoder; 0 for fallback waves).
+    /// (queued before the wave's compute encoder; 0 for fallback waves). Counted
+    /// once the copy submission commits, even if that wave later errors before
+    /// its compute submit.
     pub upload_submits: u64,
     /// Host nanoseconds blocked in router map/poll/readback.
     pub host_router_sync_ns: u64,

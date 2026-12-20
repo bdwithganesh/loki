@@ -24,7 +24,7 @@ use crate::moe_cache::{
     ExpertStorageMode, MoeCachePlan, MoeCacheStats, MoePoolLimits, RawQuantType,
 };
 use crate::moe_perf::{moe_profile_enabled, MoePerfAccum, MoePerfStats};
-use crate::moe_upload::{upload_ring_env_enabled, MoeUploadRing};
+use crate::moe_upload::{upload_ring_disabled, MoeUploadRing};
 use crate::EngineError;
 
 use super::{
@@ -449,6 +449,10 @@ pub(crate) struct MoeCacheState {
     /// encoder submit (exercises post-copy-submit poisoning/ring tracking).
     #[cfg(test)]
     test_fail_before_compute_submit: Option<String>,
+    /// Number of waves that may complete before `test_fail_before_compute_submit`
+    /// fires (lets tests inject an error after an earlier wave submitted).
+    #[cfg(test)]
+    test_fail_before_compute_submit_skip: usize,
     /// Test hook: panic after `acquire_wave` (poisons the state mutex).
     #[cfg(test)]
     test_panic_after_acquire: bool,
@@ -689,14 +693,7 @@ impl GpuMoe {
             }));
         }
         let cache = ExpertCache::new(plan.clone());
-        let ring_enabled = {
-            #[cfg(test)]
-            let test_enabled =
-                !TEST_UPLOAD_RING_DISABLED.load(std::sync::atomic::Ordering::Relaxed);
-            #[cfg(not(test))]
-            let test_enabled = true;
-            test_enabled && upload_ring_env_enabled()
-        };
+        let ring_enabled = !upload_ring_disabled();
         #[cfg(test)]
         let ring_slots = {
             let forced = TEST_UPLOAD_RING_SLOTS_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
@@ -741,6 +738,8 @@ impl GpuMoe {
                 #[cfg(test)]
                 test_fail_before_compute_submit: None,
                 #[cfg(test)]
+                test_fail_before_compute_submit_skip: 0,
+                #[cfg(test)]
                 test_panic_after_acquire: false,
                 #[cfg(test)]
                 test_panic_during_ring_copy: false,
@@ -758,6 +757,18 @@ impl GpuMoe {
     pub(crate) fn stats(&self) -> MoeCacheStats {
         let state = lock_moe_state(&self.state);
         let mut stats = state.experts.stats();
+        // Report the actually allocated ring, not the planner's budgeted
+        // reserve: disabled/failed ring creation allocates 0 slots/bytes.
+        let (ring_slots, ring_bytes) = match state.upload_ring.as_ref() {
+            Some(ring) => {
+                let slots = u32::try_from(ring.slots()).unwrap_or(u32::MAX);
+                let bytes = (ring.slots() as u64).saturating_mul(ring.slot_bytes() as u64);
+                (slots, bytes)
+            }
+            None => (0, 0),
+        };
+        stats.upload_ring_slots = Some(ring_slots);
+        stats.upload_ring_bytes = Some(ring_bytes);
         if let Some(err) = &state.poisoned {
             stats.poisoned = Some(err.clone());
         }
@@ -819,6 +830,14 @@ impl GpuMoe {
     pub(crate) fn set_test_fail_before_compute_submit(&self, msg: Option<String>) {
         let mut state = lock_moe_state(&self.state);
         state.test_fail_before_compute_submit = msg;
+        state.test_fail_before_compute_submit_skip = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_fail_before_compute_submit_after(&self, skip: usize, msg: String) {
+        let mut state = lock_moe_state(&self.state);
+        state.test_fail_before_compute_submit = Some(msg);
+        state.test_fail_before_compute_submit_skip = skip;
     }
 
     #[cfg(test)]
@@ -1099,6 +1118,21 @@ impl GpuShared {
         match self.moe.as_ref() {
             Some(moe) => {
                 moe.set_test_fail_before_compute_submit(msg);
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_moe_fail_before_compute_submit_after(
+        &self,
+        skip: usize,
+        msg: String,
+    ) -> bool {
+        match self.moe.as_ref() {
+            Some(moe) => {
+                moe.set_test_fail_before_compute_submit_after(skip, msg);
                 true
             }
             None => false,
@@ -1526,8 +1560,15 @@ impl GpuRunner {
                     ring_staged.clear();
                 }
                 #[cfg(test)]
-                if let Some(err) = cache_state.test_fail_before_compute_submit.take() {
-                    return Err(EngineError::Inference(err));
+                if cache_state.test_fail_before_compute_submit.is_some() {
+                    if cache_state.test_fail_before_compute_submit_skip == 0 {
+                        let err = cache_state
+                            .test_fail_before_compute_submit
+                            .take()
+                            .expect("checked Some");
+                        return Err(EngineError::Inference(err));
+                    }
+                    cache_state.test_fail_before_compute_submit_skip -= 1;
                 }
                 let t_ffn = profile.then(std::time::Instant::now);
                 // Build this wave's uniform parameter blocks.
@@ -1685,6 +1726,11 @@ impl GpuRunner {
                 }
                 if cache_state.poisoned.is_none() {
                     cache_state.poisoned = Some(err.to_string());
+                }
+                // A call that submitted at least one compute wave before a
+                // later wave failed still counts as one FFN submit call.
+                if waves_submitted > 0 {
+                    perf.note_ffn_submit();
                 }
                 return Err(err);
             }
@@ -4848,28 +4894,6 @@ mod tests_ring {
         m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    struct EnvGuard {
-        key: &'static str,
-        previous: Option<std::ffi::OsString>,
-    }
-
-    impl EnvGuard {
-        fn set(key: &'static str, value: &str) -> Self {
-            let previous = std::env::var_os(key);
-            std::env::set_var(key, value);
-            Self { key, previous }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.previous {
-                Some(v) => std::env::set_var(self.key, v),
-                None => std::env::remove_var(self.key),
-            }
-        }
-    }
-
     struct ProfileOverrideGuard;
 
     impl Drop for ProfileOverrideGuard {
@@ -5061,8 +5085,9 @@ mod tests_ring {
         let fb_st = fallback.moe_cache_stats().unwrap();
         let fb_perf = fallback.moe_perf_stats().unwrap();
         assert_eq!(fb_st.slots, 2);
-        assert_eq!(fb_st.upload_ring_slots, Some(2));
-        assert_eq!(fb_st.upload_ring_bytes, Some(2 * slot));
+        // Disabled ring: stats report actual allocation 0, not the planned reserve.
+        assert_eq!(fb_st.upload_ring_slots, Some(0));
+        assert_eq!(fb_st.upload_ring_bytes, Some(0));
         assert!(fb_st.uploads > 0 && fb_st.evictions > 0, "{fb_st:?}");
         assert_eq!(fb_st.uploads, fb_st.misses);
         assert_eq!(fb_st.uploaded_bytes, fb_st.misses * slot);
@@ -5179,6 +5204,11 @@ mod tests_ring {
         }
         let st = ring_shared.moe_cache_stats().unwrap();
         let perf = ring_shared.moe_perf_stats().unwrap();
+        // Plan budgets 4 ring slots (4-slot pool) but the forced ring has 2:
+        // stats report the actual allocation, plan/label keep the reserve.
+        assert_eq!(ring_shared.moe.as_ref().unwrap().plan.upload_ring_slots, 4);
+        assert_eq!(st.upload_ring_slots, Some(2), "{st:?}");
+        assert_eq!(st.upload_ring_bytes, Some(2 * slot), "{st:?}");
         assert!(st.misses >= 4, "{st:?}");
         assert_eq!(st.uploads, st.misses);
         assert_eq!(st.uploaded_bytes, st.misses * slot);
@@ -5194,6 +5224,8 @@ mod tests_ring {
         assert_eq!(perf.fast_calls, 0);
         let fb_st = fallback.moe_cache_stats().unwrap();
         let fb_perf = fallback.moe_perf_stats().unwrap();
+        assert_eq!(fb_st.upload_ring_slots, Some(0));
+        assert_eq!(fb_st.upload_ring_bytes, Some(0));
         assert_eq!(fb_perf.upload_ring_misses, 0);
         assert_eq!(fb_perf.upload_ring_fallbacks, fb_st.uploads);
         assert_eq!(fb_perf.upload_submits, 0);
@@ -5324,7 +5356,65 @@ mod tests_ring {
             let mut state = lock_raw(&before_compute.moe.as_ref().unwrap().state);
             let ring = state.upload_ring.as_mut().unwrap();
             assert_eq!(ring.mapped_count(), 0);
+            // The committed copy submission keeps the staged slot(s) tracked
+            // InFlight until the copy completes.
+            assert!(ring.has_in_flight());
+            assert_eq!(ring.in_flight_count() as u64, st.uploads, "{st:?}");
             ring.wait_all(&device);
+            assert!(!ring.has_in_flight());
+            assert_eq!(ring.in_flight_count(), 0);
+        }
+        assert!(r
+            .forward_token(4, 0)
+            .unwrap_err()
+            .to_string()
+            .contains("poisoned"));
+
+        // 4) Error in a second wave after the first wave submitted compute:
+        // the partial call still counts one ffn_submit (and its wave/upload
+        // submits that actually happened).
+        let later = {
+            let _wave = TestWaveCapOverride::set(1);
+            moe_shared_storage(
+                &gguf,
+                &cfg,
+                fmt,
+                storage,
+                KvCacheType::F16,
+                1,
+                cfg.n_layer,
+                full_budget(),
+            )
+        };
+        assert!(
+            later.set_test_moe_fail_before_compute_submit_after(
+                1,
+                "injected second-wave error".into(),
+            )
+        );
+        let mut r = later.create_runner(0).unwrap();
+        let err = r.forward_token(3, 0).unwrap_err().to_string();
+        assert!(err.contains("injected second-wave error"), "{err}");
+        let perf = later.moe_perf_stats().unwrap();
+        assert_eq!(perf.wave_submits, 1, "{perf:?}");
+        assert_eq!(perf.ffn_submits, 1, "{perf:?}");
+        assert_eq!(perf.upload_submits, 2, "{perf:?}");
+        assert_eq!(perf.upload_ring_misses, 2, "{perf:?}");
+        let st = later.moe_cache_stats().unwrap();
+        assert!(
+            st.poisoned
+                .as_deref()
+                .is_some_and(|m| m.contains("injected second-wave error")),
+            "{st:?}"
+        );
+        assert_eq!(st.uploads, 2, "{st:?}");
+        let (_info2, device2, _queue2) = crate::gpu::test_shared_device().unwrap();
+        {
+            let mut state = lock_raw(&later.moe.as_ref().unwrap().state);
+            let ring = state.upload_ring.as_mut().unwrap();
+            assert_eq!(ring.mapped_count(), 0);
+            assert_eq!(ring.in_flight_count(), 2);
+            ring.wait_all(&device2);
             assert!(!ring.has_in_flight());
         }
         assert!(r
@@ -5564,8 +5654,8 @@ mod tests_ring {
     }
 
     #[test]
-    fn moe_gpu_upload_ring_env_zero_disables_ring_end_to_end() {
-        if skip("moe_gpu_upload_ring_env_zero_disables_ring_end_to_end") {
+    fn moe_gpu_upload_ring_disabled_override_end_to_end() {
+        if skip("moe_gpu_upload_ring_disabled_override_end_to_end") {
             return;
         }
         let _serial = GPU_MOE_TEST_LOCK
@@ -5587,10 +5677,12 @@ mod tests_ring {
             cache_bytes,
         );
         let (pre_ref, dec_ref) = run_solo(&ring_shared, &prompt, &decode);
-        // Actual env path: LOKI_MOE_UPLOAD_RING=0 at context creation disables
-        // the ring (restore env immediately after creation).
-        let env_fallback = {
-            let _env = EnvGuard::set("LOKI_MOE_UPLOAD_RING", "0");
+        // Runtime disable path (the same context-creation path taken when
+        // `LOKI_MOE_UPLOAD_RING=0` parses to disabled) via the atomic test
+        // override: no process env mutation. The env string parser itself is
+        // pure-tested in `moe_upload::tests`.
+        let disabled_fallback = {
+            let _ring_off = TestUploadRingDisabled::set();
             moe_shared_storage(
                 &gguf,
                 &cfg,
@@ -5603,24 +5695,29 @@ mod tests_ring {
             )
         };
         {
-            let state = lock_raw(&env_fallback.moe.as_ref().unwrap().state);
+            let state = lock_raw(&disabled_fallback.moe.as_ref().unwrap().state);
             assert!(
                 state.upload_ring.is_none(),
-                "LOKI_MOE_UPLOAD_RING=0 must skip ring creation"
+                "disabled override must skip ring creation"
             );
         }
-        let (pre, dec) = run_solo(&env_fallback, &prompt, &decode);
-        assert_bits_eq(&pre, &pre_ref, "env ring=0 vs ring prefill");
+        let (pre, dec) = run_solo(&disabled_fallback, &prompt, &decode);
+        assert_bits_eq(&pre, &pre_ref, "disabled ring vs ring prefill");
         for (i, (a, b)) in dec.iter().zip(dec_ref.iter()).enumerate() {
-            assert_bits_eq(a, b, &format!("env ring=0 vs ring decode {i}"));
+            assert_bits_eq(a, b, &format!("disabled ring vs ring decode {i}"));
         }
-        let st = env_fallback.moe_cache_stats().unwrap();
-        let perf = env_fallback.moe_perf_stats().unwrap();
+        let st = disabled_fallback.moe_cache_stats().unwrap();
+        let perf = disabled_fallback.moe_perf_stats().unwrap();
+        assert_eq!(st.upload_ring_slots, Some(0), "{st:?}");
+        assert_eq!(st.upload_ring_bytes, Some(0), "{st:?}");
         assert!(st.uploads > 0 && st.uploads == st.misses, "{st:?}");
         assert_eq!(st.uploaded_bytes, st.misses * slot);
         assert_eq!(perf.upload_ring_misses, 0);
         assert_eq!(perf.upload_ring_fallbacks, st.uploads);
         assert_eq!(perf.upload_submits, 0);
+        let ring_st = ring_shared.moe_cache_stats().unwrap();
+        assert_eq!(ring_st.upload_ring_slots, Some(2), "{ring_st:?}");
+        assert_eq!(ring_st.upload_ring_bytes, Some(2 * slot), "{ring_st:?}");
         let ring_perf = ring_shared.moe_perf_stats().unwrap();
         assert!(ring_perf.upload_ring_misses > 0);
         assert_eq!(ring_perf.upload_ring_fallbacks, 0);

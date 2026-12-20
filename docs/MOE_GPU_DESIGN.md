@@ -454,24 +454,29 @@ during integration and the independent audit:
   helpers for 2-mod-4 block offsets.
 - **Verification/tests (merged at `9bc5e3f`; Phase 2B-1 on `feat/moe-2b1`):** the Phase 2A/polish
   branch added 23 tests over `40ccd0c` (21 engine incl. 6 audit follow-ups and 1 polish regression
-  for `raw_moe` up-type K dims, 1 CLI, 1 serve), and Phase 2B-1 adds 15 tests (2 `moe_perf`
+  for `raw_moe` up-type K dims, 1 CLI, 1 serve), and Phase 2B-1 adds 18 tests (2 `moe_perf`
   counters/serde/profile-env incl. `upload_submits`/inflight/stall-ns, 2 `synth_moe` v2-fingerprint/
-  preset-size/loadable-fixture smoke, 2 `moe_upload` pure depth/env/`validate_ring_args` tests, and
-  9 RTX 4080 GPU upload-ring tests: 2 original lifecycle/parity + 7 audit follow-ups covering mixed
-  ring/fallback waves, mid-wave staging cleanup, post-acquire/post-copy-submit error poisoning,
-  panic mutex recovery/unmap, concurrent runners, packed parity, actual `LOKI_MOE_UPLOAD_RING=0`
-  env path and profile off/on). Combined with
-  the 54 Phase 1 MoE tests already in `40ccd0c`, the tree has 92 MoE tests (Phase 1 + 2A + 2B-1)
-  plus master's 12 runnable CPU MoE tests (+1 ignored bench writer). Workspace with Phase 2B-1:
-  **447 unit/integration tests pass + 2 `loki-io` doctests = 449 passing test cases, 1 ignored
-  helper** (engine 251 passed of 252, CLI 12, serve 54, ...). Phase 2B-1 also rewrote all six raw
+  preset-size/loadable-fixture smoke, 3 `moe_upload` pure depth/env/`validate_ring_args`/stall-
+  threshold tests, 2 planner `default_moe_pool_slots`/fixed-plan ring boundary tests, and 9 RTX
+  4080 GPU upload-ring tests: 2 original lifecycle/parity + 7 audit follow-ups covering mixed
+  ring/fallback waves, mid-wave staging cleanup, post-acquire/post-copy-submit error poisoning
+  (mapped clean + in-flight count), error-after-earlier-wave `ffn_submits`, panic mutex
+  recovery/unmap, concurrent runners, packed parity, atomic disable-override path and profile
+  off/on). Combined with the 54 Phase 1 MoE tests already in `40ccd0c`, the tree has 95 MoE tests
+  (Phase 1 + 2A + 2B-1) plus master's 12 runnable CPU MoE tests (+1 ignored bench writer).
+  Workspace with Phase 2B-1: **450 unit/integration tests pass + 2 `loki-io` doctests = 452
+  passing test cases, 1 ignored helper** (engine 254 passed of 255, CLI 12, serve 54, ...).
+  Phase 2B-1 also rewrote all six raw
   shaders to the 8-row/32-lane/8-value mapping (dispatch `row_grid(rows.div_ceil(8))`), added
   `LOKI_MOE_PROFILE` host-stage timers (`/props.moe_perf`), the synthetic `tiny`/`mid` fixtures and
   `moe_cache_bench` example, and the mapped upload ring with `LOKI_MOE_UPLOAD_RING=0` / oversized-
   wave fallback (copy-only submissions tracked by copy `SubmissionIndex`, pool-only cache budget
-  with ring accounted separately, poison/stall cleanup; audit follow-ups listed in `docs/MOE_GPU.md`
-  Phase 2B-1 implementation notes); synthetic before/after tables, small-cache runs and fresh
-  parity measurements are in `docs/MOE_GPU.md` (Phase 2B-1 section). New
+  with ring accounted separately, actual allocated ring stats in `MoeCacheStats` via
+  `GpuMoe::stats()` vs budgeted reserve in plan/labels, thresholded `is_ring_stall`, error-wave
+  `ffn_submits`, atomic test override for disable, pure env parser, poison/stall cleanup; audit
+  follow-ups listed in `docs/MOE_GPU.md` Phase 2B-1 implementation notes); synthetic before/after
+  tables, small-cache runs and fresh parity measurements are in `docs/MOE_GPU.md` (Phase 2B-1
+  section). New
   Phase 2A + audit tests cover raw layout/padding/sizes at multi-block (e=512/ffe=768) and padded
   32-block (e=96/96) rows, raw copy exactness + malformed metadata/row-width errors, per-layer
   mixed-type Auto fallback / explicit Raw errors, `raw_moe` K dims including `up_ty`, auto/raw/packed

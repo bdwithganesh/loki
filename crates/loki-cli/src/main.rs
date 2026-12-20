@@ -92,7 +92,7 @@ struct Cli {
         value_name = "KIB"
     )]
     kv_page_kib: Option<u32>,
-    /// GPU MoE expert-cache budget in MiB (0 disables GPU MoE; default uses remaining VRAM budget after weights/KV/scratch).
+    /// GPU MoE expert-cache pool budget in MiB (pool-only; 0 disables GPU MoE; default uses remaining VRAM budget after weights/KV/scratch). The mapped upload ring (min(pool slots,8) slots) is budgeted additionally within --vram-budget-mib.
     #[arg(
         long = "moe-expert-cache-mib",
         global = true,
@@ -1812,6 +1812,14 @@ mod tests {
                 "value '{bad}' should be rejected"
             );
         }
+
+        // Help text documents the pool-only reserve and separately budgeted ring.
+        use clap::CommandFactory;
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("pool-only"), "{help}");
+        assert!(help.contains("upload ring"), "{help}");
+        assert!(help.contains("min(pool slots,8)"), "{help}");
+        assert!(help.contains("0 disables GPU MoE"), "{help}");
     }
 
     #[test]

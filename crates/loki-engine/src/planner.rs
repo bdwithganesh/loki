@@ -935,6 +935,71 @@ pub fn plan_moe_gpu_layers_with_format(
     Ok(mp)
 }
 
+/// Pure fixed-layer MoE cache budget calculation shared with
+/// [`plan_moe_cache_bytes_with_format`]. Operates on bytes so ring/pool
+/// boundary behavior is unit-testable without a device or GGUF fixture.
+#[allow(clippy::too_many_arguments)]
+fn plan_fixed_moe_cache_bytes(
+    budget_mib: u64,
+    budget_bytes: u64,
+    dense: u64,
+    headroom: u64,
+    slot_bytes: u64,
+    keys: u64,
+    requested_mib: Option<u64>,
+    explicit_reserve: Option<u64>,
+) -> Result<u64, EngineError> {
+    let budget_error = |cache: u64, ring_slots: u64, ring_bytes: u64, total: u64| {
+        EngineError::Inference(format!(
+            "MoE plan exceeds --vram-budget-mib {budget_mib} MiB: {} MiB GPU weights/KV/scratch + {} MiB headroom ({}%) + {} MiB expert cache pool{} + upload ring {} slots / {} KiB = {} MiB; raise --vram-budget-mib, lower --moe-expert-cache-mib, or use --device cpu",
+            dense / MIB,
+            headroom / MIB,
+            VRAM_HEADROOM_PERCENT,
+            cache / MIB,
+            requested_mib
+                .map(|m| format!(" (--moe-expert-cache-mib {m})"))
+                .unwrap_or_default(),
+            ring_slots,
+            ring_bytes.div_ceil(1024),
+            total.div_ceil(MIB)
+        ))
+    };
+    if let Some(reserve) = explicit_reserve {
+        let (_pool, ring_slots, ring_bytes) = explicit_moe_pool_and_ring(reserve, slot_bytes, keys);
+        let total = dense
+            .saturating_add(headroom)
+            .saturating_add(reserve)
+            .saturating_add(ring_bytes);
+        if total > budget_bytes {
+            return Err(budget_error(reserve, ring_slots, ring_bytes, total));
+        }
+        return Ok(reserve);
+    }
+    let usable = usable_budget_bytes(budget_bytes, VRAM_HEADROOM_PERCENT);
+    let remaining = usable.saturating_sub(dense);
+    let pool = default_moe_pool_slots(remaining, slot_bytes, keys);
+    if pool == 0 {
+        return Err(EngineError::Inference(format!(
+            "MoE expert cache has no room for one expert slot and its upload ring slot: usable VRAM budget {} MiB (after {}% headroom) minus {} MiB of GPU weights/KV/scratch leaves {remaining} bytes, but one pool slot + one ring slot need {} bytes (two slots); raise --vram-budget-mib, set --moe-expert-cache-mib, or use --device cpu",
+            usable / MIB,
+            VRAM_HEADROOM_PERCENT,
+            dense / MIB,
+            slot_bytes.saturating_mul(2)
+        )));
+    }
+    let cache = pool.saturating_mul(slot_bytes);
+    let ring_slots = moe_upload_ring_slots(pool);
+    let ring_bytes = ring_slots.saturating_mul(slot_bytes);
+    let total = dense
+        .saturating_add(headroom)
+        .saturating_add(cache)
+        .saturating_add(ring_bytes);
+    if total > budget_bytes {
+        return Err(budget_error(cache, ring_slots, ring_bytes, total));
+    }
+    Ok(cache)
+}
+
 /// Compute and validate the GPU expert-cache **pool** byte budget for a MoE
 /// model with a fixed `gpu_layers` count (or `--gpu-layers all` / explicit
 /// fixed plans). The mapped upload ring (`min(pool_slots, 8)` slots) is
@@ -1034,55 +1099,16 @@ pub fn plan_moe_cache_bytes_with_format(
     let totals = candidate_totals(&input, gpu_layers);
     let dense = dense_subtotal(&totals);
     let keys = (gpu_layers as u64).saturating_mul(cfg.n_expert as u64);
-    let budget_error = |cache: u64, ring_slots: u64, ring_bytes: u64, total: u64| {
-        EngineError::Inference(format!(
-            "MoE plan exceeds --vram-budget-mib {budget_mib} MiB: {} MiB GPU weights/KV/scratch + {} MiB headroom ({}%) + {} MiB expert cache pool{} + upload ring {} slots / {} KiB = {} MiB; raise --vram-budget-mib, lower --moe-expert-cache-mib, or use --device cpu",
-            dense / MIB,
-            totals.headroom / MIB,
-            VRAM_HEADROOM_PERCENT,
-            cache / MIB,
-            requested_mib
-                .map(|m| format!(" (--moe-expert-cache-mib {m})"))
-                .unwrap_or_default(),
-            ring_slots,
-            ring_bytes.div_ceil(1024),
-            total.div_ceil(MIB)
-        ))
-    };
-    if let Some((_, reserve)) = explicit {
-        let (_pool, ring_slots, ring_bytes) = explicit_moe_pool_and_ring(reserve, slot_bytes, keys);
-        let total = dense
-            .saturating_add(totals.headroom)
-            .saturating_add(reserve)
-            .saturating_add(ring_bytes);
-        if total > budget_bytes {
-            return Err(budget_error(reserve, ring_slots, ring_bytes, total));
-        }
-        return Ok(reserve);
-    }
-    let usable = usable_budget_bytes(budget_bytes, VRAM_HEADROOM_PERCENT);
-    let remaining = usable.saturating_sub(dense);
-    let pool = default_moe_pool_slots(remaining, slot_bytes, keys);
-    if pool == 0 {
-        return Err(EngineError::Inference(format!(
-            "MoE expert cache has no room for one expert slot and its upload ring slot: usable VRAM budget {} MiB (after {}% headroom) minus {} MiB of GPU weights/KV/scratch leaves {remaining} bytes, but one pool slot + one ring slot need {} bytes (two slots); raise --vram-budget-mib, set --moe-expert-cache-mib, or use --device cpu",
-            usable / MIB,
-            VRAM_HEADROOM_PERCENT,
-            dense / MIB,
-            slot_bytes.saturating_mul(2)
-        )));
-    }
-    let cache = pool.saturating_mul(slot_bytes);
-    let ring_slots = moe_upload_ring_slots(pool);
-    let ring_bytes = ring_slots.saturating_mul(slot_bytes);
-    let total = dense
-        .saturating_add(totals.headroom)
-        .saturating_add(cache)
-        .saturating_add(ring_bytes);
-    if total > budget_bytes {
-        return Err(budget_error(cache, ring_slots, ring_bytes, total));
-    }
-    Ok(cache)
+    plan_fixed_moe_cache_bytes(
+        budget_mib,
+        budget_bytes,
+        dense,
+        totals.headroom,
+        slot_bytes,
+        keys,
+        requested_mib,
+        explicit.map(|(_, reserve)| reserve),
+    )
 }
 
 #[cfg(test)]
@@ -1640,6 +1666,182 @@ mod tests {
         assert!(msg.contains("--vram-budget-mib"), "{msg}");
         assert!(msg.contains("--moe-expert-cache-mib"), "{msg}");
         assert!(msg.contains("--device cpu"), "{msg}");
+    }
+
+    #[test]
+    fn default_moe_pool_slots_boundaries_and_keys_cap() {
+        let slot = 100u64;
+        let keys = 1000u64;
+        // B = floor(remaining / slot). B=0,1 -> infeasible (pool 0); B=2 -> 1;
+        // B=15 -> floor(15/2)=7; B=16 -> 16-8=8; below/at the B=16 boundary.
+        assert_eq!(default_moe_pool_slots(0, slot, keys), 0);
+        assert_eq!(default_moe_pool_slots(slot - 1, slot, keys), 0);
+        assert_eq!(default_moe_pool_slots(slot, slot, keys), 0);
+        assert_eq!(default_moe_pool_slots(2 * slot - 1, slot, keys), 0);
+        assert_eq!(default_moe_pool_slots(2 * slot, slot, keys), 1);
+        assert_eq!(default_moe_pool_slots(15 * slot, slot, keys), 7);
+        assert_eq!(default_moe_pool_slots(15 * slot + slot - 1, slot, keys), 7);
+        assert_eq!(default_moe_pool_slots(16 * slot, slot, keys), 8);
+        // Pool + ring (`min(pool, 8)`) always fits within B slots.
+        for (b, expected_pool) in [
+            (0u64, 0u64),
+            (1, 0),
+            (2, 1),
+            (15, 7),
+            (16, 8),
+            (17, 9),
+            (24, 16),
+        ] {
+            let pool = default_moe_pool_slots(b * slot, slot, keys);
+            assert_eq!(pool, expected_pool, "B={b}");
+            assert!(pool + pool.min(8) <= b, "B={b} pool={pool}");
+        }
+        // Key-space cap applies after the B-based pool cap.
+        assert_eq!(default_moe_pool_slots(100 * slot, slot, keys), 92);
+        assert_eq!(default_moe_pool_slots(100 * slot, slot, 8), 8);
+        assert_eq!(default_moe_pool_slots(15 * slot, slot, 3), 3);
+        // Degenerate inputs do not divide by zero.
+        assert_eq!(default_moe_pool_slots(100 * slot, 0, keys), 0);
+        assert_eq!(default_moe_pool_slots(100 * slot, slot, 0), 0);
+    }
+
+    #[test]
+    fn plan_moe_cache_bytes_fixed_ring_boundaries() {
+        // Pure fixed-plan helper: explicit reserve total includes the pool
+        // reserve plus ring bytes (`min(pool slots, 8) * slot`). With
+        // dense=2000, headroom=200, reserve=1000, slot=500, keys=4:
+        // pool=min(2,4)=2, ring=2 slots=1000, total = 4200.
+        let dense = 2000u64;
+        let headroom = 200u64;
+        let slot = 500u64;
+        let keys = 4u64;
+        let reserve = 1000u64;
+        let total = dense + headroom + reserve + 2 * slot;
+        assert_eq!(total, 4200);
+        assert_eq!(
+            plan_fixed_moe_cache_bytes(
+                64,
+                total,
+                dense,
+                headroom,
+                slot,
+                keys,
+                Some(1),
+                Some(reserve)
+            )
+            .unwrap(),
+            reserve
+        );
+        // total - 1 (bytes) fails naming both flags and the ring.
+        let err = plan_fixed_moe_cache_bytes(
+            64,
+            total - 1,
+            dense,
+            headroom,
+            slot,
+            keys,
+            Some(1),
+            Some(reserve),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("MoE plan exceeds --vram-budget-mib"), "{err}");
+        assert!(err.contains("--vram-budget-mib"), "{err}");
+        assert!(err.contains("--moe-expert-cache-mib"), "{err}");
+        assert!(err.contains("upload ring 2 slots"), "{err}");
+        // Without counting the ring (dense+headroom+reserve = 3200) this
+        // budget would fit, proving the ring is what rejects it.
+        let err = plan_fixed_moe_cache_bytes(
+            64,
+            dense + headroom + reserve,
+            dense,
+            headroom,
+            slot,
+            keys,
+            Some(1),
+            Some(reserve),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("upload ring 2 slots"), "{err}");
+
+        // Default fixed-layers path straddling B=15/16 (dense/headroom 0,
+        // slot 100, usable = floor(budget*100/110)):
+        // budget 1759 -> usable 1599 -> B=15 -> pool 7 slots (ring 7),
+        // budget 1760 -> usable 1600 -> B=16 -> pool 8 slots (ring 8).
+        let slot = 100u64;
+        let keys = 1000u64;
+        assert_eq!(
+            plan_fixed_moe_cache_bytes(1, 1650, 0, 0, slot, keys, None, None).unwrap(),
+            700
+        );
+        assert_eq!(
+            plan_fixed_moe_cache_bytes(1, 1759, 0, 0, slot, keys, None, None).unwrap(),
+            700
+        );
+        assert_eq!(
+            plan_fixed_moe_cache_bytes(1, 1760, 0, 0, slot, keys, None, None).unwrap(),
+            800
+        );
+        // Default fixed path key-space cap (keys=5 -> pool 5 + ring 5 fits
+        // in B=90 slots and returns 5*slot).
+        assert_eq!(
+            plan_fixed_moe_cache_bytes(1, 100 * slot, 0, 0, slot, 5, None, None).unwrap(),
+            500
+        );
+
+        // Public `plan_moe_cache_bytes_with_format` boundary on a real
+        // synthetic MoE fixture: explicit 1 MiB pool reserve + ring bytes.
+        let (gguf, cfg) = tiny_moe_fixture("planner-moe-cache-fixed-ring");
+        let fmt = GpuWeightFormat::F16;
+        let slot = crate::moe_cache::ExpertSlotLayout::new(&cfg, fmt)
+            .unwrap()
+            .slot_bytes;
+        let reserve_mib = 1u64;
+        let reserve = reserve_mib * MIB;
+        let input = build_input(&gguf, &cfg, 64, 1, fmt, KvCacheType::F16, reserve).unwrap();
+        let totals = candidate_totals(&input, cfg.n_layer);
+        let dense = dense_subtotal(&totals);
+        let keys = (cfg.n_layer * cfg.n_expert) as u64;
+        let (_pool, _ring_slots, ring_bytes) = explicit_moe_pool_and_ring(reserve, slot, keys);
+        assert!(ring_bytes > 0);
+        let total = dense
+            .saturating_add(totals.headroom)
+            .saturating_add(reserve)
+            .saturating_add(ring_bytes);
+        let budget_hi = total.div_ceil(MIB).max(1);
+        let budget_lo = budget_hi - 1;
+        let ok = plan_moe_cache_bytes_with_format(
+            &gguf,
+            &cfg,
+            64,
+            1,
+            fmt,
+            KvCacheType::F16,
+            cfg.n_layer,
+            budget_hi,
+            Some(reserve_mib),
+            MoeExpertFormat::Auto,
+        )
+        .unwrap();
+        assert_eq!(ok, reserve);
+        let err = plan_moe_cache_bytes_with_format(
+            &gguf,
+            &cfg,
+            64,
+            1,
+            fmt,
+            KvCacheType::F16,
+            cfg.n_layer,
+            budget_lo,
+            Some(reserve_mib),
+            MoeExpertFormat::Auto,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("MoE plan exceeds --vram-budget-mib"), "{err}");
+        assert!(err.contains("--vram-budget-mib"), "{err}");
+        assert!(err.contains("--moe-expert-cache-mib"), "{err}");
     }
 
     #[test]

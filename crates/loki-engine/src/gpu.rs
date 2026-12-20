@@ -32,9 +32,9 @@ mod moe_gpu;
 #[path = "gpu_paged.rs"]
 mod paged;
 
-#[cfg(test)]
-pub(crate) use moe_gpu::GPU_MOE_TEST_LOCK;
 use moe_gpu::{GpuMoe, MoeRunnerState};
+#[cfg(test)]
+pub(crate) use moe_gpu::{GPU_MOE_TEST_LOCK, TEST_UPLOAD_RING_DISABLED};
 
 /// Dense per-layer GPU-resident weight suffixes.
 const DENSE_GPU_WEIGHT_SUFFIXES: [&str; 7] = [

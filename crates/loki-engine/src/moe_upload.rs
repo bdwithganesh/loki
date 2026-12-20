@@ -26,6 +26,12 @@ use std::time::Instant;
 /// `upload_ring_stall_ns`.
 pub(crate) const MOE_RING_STALL_THRESHOLD_NS: u64 = 50_000;
 
+/// Whether a measured ring remap wait counts as a stall (`>= 50 us`).
+#[inline]
+pub(crate) fn is_ring_stall(wait_ns: u64) -> bool {
+    wait_ns >= MOE_RING_STALL_THRESHOLD_NS
+}
+
 /// Whether `LOKI_MOE_UPLOAD_RING` enables the ring. Unset/enabled values
 /// enable it; `0`, `false`, `off` (case-insensitive) disable it.
 pub(crate) fn upload_ring_env_value(value: Option<&str>) -> bool {
@@ -41,6 +47,18 @@ pub(crate) fn upload_ring_env_value(value: Option<&str>) -> bool {
 /// Read `LOKI_MOE_UPLOAD_RING` once per call (context creation).
 pub(crate) fn upload_ring_env_enabled() -> bool {
     upload_ring_env_value(std::env::var("LOKI_MOE_UPLOAD_RING").ok().as_deref())
+}
+
+/// Whether the upload ring is disabled for this context. Tests route disable
+/// through the process-wide atomic override (`TestUploadRingDisabled`) instead
+/// of mutating `LOKI_MOE_UPLOAD_RING`, which could leak into parallel tests;
+/// production reads the env var. The env string parser is pure-tested.
+pub(crate) fn upload_ring_disabled() -> bool {
+    #[cfg(test)]
+    if crate::gpu::TEST_UPLOAD_RING_DISABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    !upload_ring_env_enabled()
 }
 
 /// Pure validation of ring geometry (device-independent, unit-testable).
@@ -174,7 +192,6 @@ impl MoeUploadRing {
         self.buffers.len()
     }
 
-    #[allow(dead_code)] // used by upload-ring lifecycle tests
     pub(crate) fn slot_bytes(&self) -> usize {
         self.slot_bytes
     }
@@ -195,11 +212,17 @@ impl MoeUploadRing {
         self.stall_ns
     }
 
-    #[allow(dead_code)] // used by upload-ring lifecycle/poison tests
+    #[cfg(test)]
     pub(crate) fn has_in_flight(&self) -> bool {
+        self.in_flight_count() > 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight_count(&self) -> usize {
         self.states
             .iter()
-            .any(|s| matches!(s, RingSlotState::InFlight(_)))
+            .filter(|s| matches!(s, RingSlotState::InFlight(_)))
+            .count()
     }
 
     #[allow(dead_code)] // used by upload-ring tests
@@ -223,7 +246,7 @@ impl MoeUploadRing {
                 self.inflight_reuses += 1;
                 let wait_ns = map_for_write(device, &self.buffers[idx], Some(submission))?;
                 self.stall_ns = self.stall_ns.saturating_add(wait_ns);
-                if wait_ns >= MOE_RING_STALL_THRESHOLD_NS {
+                if is_ring_stall(wait_ns) {
                     self.stalls += 1;
                 }
                 self.states[idx] = RingSlotState::Mapped;
@@ -381,5 +404,14 @@ mod tests {
         assert!(err.contains("positive multiple of 4"), "{err}");
         let err = validate_ring_args(2048, 2, 1024).unwrap_err();
         assert!(err.contains("exceeds max buffer size"), "{err}");
+    }
+
+    #[test]
+    fn ring_stall_threshold_boundaries() {
+        assert_eq!(MOE_RING_STALL_THRESHOLD_NS, 50_000);
+        assert!(!is_ring_stall(0));
+        assert!(!is_ring_stall(49_999));
+        assert!(is_ring_stall(50_000));
+        assert!(is_ring_stall(50_001));
     }
 }
