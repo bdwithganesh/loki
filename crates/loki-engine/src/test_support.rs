@@ -171,9 +171,9 @@ impl TinyMoeSpec {
     /// Tiny raw-quant MoE fixture: expert tensors use the requested GGML types
     /// while all other tensors stay F32 (so dense attention/router paths are
     /// independent of the raw expert kernels). Types with any block size > 32
-    /// (64/128/256-value blocks: Q2_0, Q1_0, Q8_K, IQ3, and the K-quants) use
-    /// the `e=256, ffe=256, n_expert=4` q4k geometry; 32-value blocks use the
-    /// standard `e=64, ffe=128, n_expert=8` small geometry.
+    /// (64/128/256-value blocks: Q2_0, Q1_0, Q8_K, IQ3, the K-quants and batch-3
+    /// TQ1_0/TQ2_0/NVFP4/PTQ1_0) use the `e=256, ffe=256, n_expert=4` q4k geometry;
+    /// 32-value blocks use the standard `e=64, ffe=128, n_expert=8` small geometry.
     pub(crate) fn raw_moe(
         arch: &'static str,
         gate_ty: GgmlType,
@@ -220,9 +220,10 @@ impl TinyMoeSpec {
         s.expert_up_ty = Some(up_ty);
         s.expert_down_ty = Some(down_ty);
         // Condition fixtures whose f32 accumulation-order differences sit
-        // closest to the fixed solo-parity bounds: Q2_K/Q3_K/IQ4_XS and the
-        // batch-2 Q8_K/Q2_0/Q1_0 fixtures (mixed pairs containing any of
-        // them too) seed expert weights at scale 0.5.
+        // closest to the fixed solo-parity bounds: Q2_K/Q3_K/IQ4_XS, the
+        // batch-2 Q8_K/Q2_0/Q1_0 fixtures and all batch-3 ternary/FP4 fixtures
+        // (TQ1_0/TQ2_0/NVFP4/PTQ1_0, mixed pairs containing any of them too)
+        // seed expert weights at scale 0.5.
         if [gate_ty, up_ty, down_ty].iter().any(|t| {
             matches!(
                 t,
@@ -232,6 +233,10 @@ impl TinyMoeSpec {
                     | GgmlType::Q8_K
                     | GgmlType::Q2_0
                     | GgmlType::Q1_0
+                    | GgmlType::TQ1_0
+                    | GgmlType::TQ2_0
+                    | GgmlType::NVFP4
+                    | GgmlType::PTQ1_0
             )
         }) {
             s.expert_value_scale = 0.5;
@@ -749,6 +754,139 @@ fn handcrafted_raw_block(ty: GgmlType, block_idx: usize) -> Result<Vec<u8>, Stri
             // Scale nibbles explicitly include 0 and 15.
             let sc = [0x0Fu8, 0xF0, 0x1E, 0xE1];
             blk[106..110].copy_from_slice(&sc);
+        }
+        GgmlType::TQ1_0 => {
+            put_f16(
+                &mut blk,
+                52,
+                if zero_d {
+                    0.0
+                } else if neg_d {
+                    -0.001
+                } else {
+                    0.001
+                },
+            );
+            let sel = block_idx % 9;
+            if sel == 0 {
+                // All 0xFF bytes: +1 trit at every pow3 position.
+                blk[0..52].fill(0xFF);
+            } else if sel == 1 {
+                // All 0x00 bytes: -1 trit at every pow3 position.
+                blk[0..52].fill(0x00);
+            } else if sel == 2 {
+                // All 0x80 bytes: q = 128 * odd mod 256 = 128 -> xi = 1 -> 0.
+                blk[0..52].fill(0x80);
+            } else {
+                for (i, b) in blk[0..48].iter_mut().enumerate() {
+                    *b = ((i * 37 + block_idx * 53 + 11) & 0xff) as u8;
+                }
+                for (i, b) in blk[48..52].iter_mut().enumerate() {
+                    *b = ((i * 29 + block_idx * 61 + 0x5A) & 0xff) as u8;
+                }
+            }
+        }
+        GgmlType::TQ2_0 => {
+            put_f16(
+                &mut blk,
+                64,
+                if zero_d {
+                    0.0
+                } else if neg_d {
+                    -0.002
+                } else {
+                    0.002
+                },
+            );
+            let sel = block_idx % 9;
+            if sel == 0 {
+                blk[0..64].fill(0xFF); // all codes 3 -> +2d
+            } else if sel == 1 {
+                blk[0..64].fill(0x00); // all codes 0 -> -d
+            } else if sel == 2 {
+                blk[0..64].fill(0xAA); // all codes 2 -> +d
+            } else if sel == 3 && !neg_d {
+                blk[0..64].fill(0x55); // all codes 1 -> 0
+            } else {
+                for (i, b) in blk[0..64].iter_mut().enumerate() {
+                    *b = ((i * 97 + block_idx * 43 + 23) & 0xff) as u8;
+                }
+            }
+        }
+        GgmlType::NVFP4 => {
+            // Four UE4M3 sub-block scale bytes at 0..4, 32 nibble bytes at
+            // 4..36. Edge scales: 0x00 zero, 0x01/0x07 subnormal, 0x38/0x40
+            // ordinary, 0x7F NaN-code -> 0, 0xFF extreme 240 paired with
+            // zero nibbles so every handcrafted block stays finite/bounded.
+            const EDGE_SCALES: [u8; 7] = [0x00, 0x01, 0x07, 0x38, 0x40, 0x7F, 0xFF];
+            let qs = [
+                0x10u8, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xA9, 0xBA, 0xCB, 0xDC,
+                0xED, 0xFE, 0x0F,
+            ];
+            let sel = block_idx % 9;
+            if zero_d {
+                blk[0..4].fill(0x00);
+                blk[4..36].fill(0x00);
+            } else if sel < 7 {
+                let sc = EDGE_SCALES[sel];
+                blk[0..4].fill(sc);
+                match sel {
+                    0 | 1 | 5 => {
+                        // 0x00 zero scale, tiny subnormal 0x01 (max |w| ~0.0117)
+                        // or NaN-code 0x7F (decodes zero) with pattern nibbles.
+                        for (i, b) in blk[4..36].iter_mut().enumerate() {
+                            *b = qs[(i + block_idx) % qs.len()];
+                        }
+                    }
+                    2 => {
+                        // Max subnormal 0x07: restrict nibble magnitudes to
+                        // codes 0..3 (max |w| 3 * 7 * 2^-10 ~0.0205).
+                        for (i, b) in blk[4..36].iter_mut().enumerate() {
+                            *b = qs[(i + block_idx) % qs.len()] & 0x33;
+                        }
+                    }
+                    // Ordinary 0x38/0x40 and extreme 0xFF scales paired with
+                    // zero nibbles: edge scale codes covered, outputs zero
+                    // (CPU-only tests cover exact nonzero values for these).
+                    _ => blk[4..36].fill(0x00),
+                }
+            } else if sel == 7 {
+                blk[0..4].fill(0x01);
+                blk[4..36].fill(0x00);
+            } else {
+                // Tiny subnormal scale 0x01 + all-0xFF nibbles: every weight
+                // is -12 * 2^-10 = -0.01171875 (bounded, finite).
+                blk[0..4].fill(0x01);
+                blk[4..36].fill(0xFF);
+            }
+        }
+        GgmlType::PTQ1_0 => {
+            put_f16(
+                &mut blk,
+                26,
+                if zero_d {
+                    0.0
+                } else if neg_d {
+                    -0.0015
+                } else {
+                    0.0015
+                },
+            );
+            let sel = block_idx % 9;
+            if sel == 0 {
+                blk[0..26].fill(0xFF);
+            } else if sel == 1 {
+                blk[0..26].fill(0x00);
+            } else if sel == 2 {
+                blk[0..26].fill(0x80);
+            } else {
+                for (i, b) in blk[0..24].iter_mut().enumerate() {
+                    *b = ((i * 89 + block_idx * 47 + 13) & 0xff) as u8;
+                }
+                for (i, b) in blk[24..26].iter_mut().enumerate() {
+                    *b = ((i * 59 + block_idx * 17 + 0x3C) & 0xff) as u8;
+                }
+            }
         }
         other => {
             return Err(format!(
@@ -1318,8 +1456,368 @@ mod tests {
         GgmlType::IQ3_S,
     ];
 
+    const BATCH3_TYPES: [GgmlType; 4] = [
+        GgmlType::TQ1_0,
+        GgmlType::TQ2_0,
+        GgmlType::NVFP4,
+        GgmlType::PTQ1_0,
+    ];
+
     fn put_f16(blk: &mut [u8], off: usize, v: f32) {
         blk[off..off + 2].copy_from_slice(&f32_to_f16(v).to_le_bytes());
+    }
+
+    fn trit_ref(byte: u8, pow3: u8) -> f32 {
+        let q = byte.wrapping_mul(pow3) as u16;
+        (((q * 3) >> 8) as i32 - 1) as f32
+    }
+
+    fn e4m3_ref(x: u8) -> f32 {
+        if x == 0 || x == 0x7F {
+            return 0.0;
+        }
+        let exp = ((x >> 3) & 0xF) as i32;
+        let man = (x & 7) as f32;
+        let raw = if exp == 0 {
+            man * 2.0f32.powi(-9)
+        } else {
+            (1.0 + man / 8.0) * 2.0f32.powi(exp - 7)
+        };
+        raw * 0.5
+    }
+
+    const KVALUES_FP4_REF: [f32; 16] = [
+        0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0,
+    ];
+
+    #[test]
+    fn handcrafted_batch3_blocks_dequantize_finite_and_sizes() {
+        assert_eq!(BATCH3_TYPES.len(), 4);
+        for ty in BATCH3_TYPES {
+            let mut saw_zero = false;
+            let mut saw_nonzero = false;
+            let mut saw_negative_scale = false;
+            for idx in 0..18usize {
+                let blk = handcrafted_raw_block(ty, idx)
+                    .unwrap_or_else(|e| panic!("{ty:?} block {idx}: {e}"));
+                assert_eq!(blk.len(), ty.type_size(), "{ty:?} block {idx} size");
+                let out = dequant_block(ty, &blk);
+                assert!(
+                    out.iter().all(|v| v.is_finite()),
+                    "{ty:?} block {idx} produced non-finite values: {:?}",
+                    out.iter()
+                        .filter(|v| !v.is_finite())
+                        .take(4)
+                        .collect::<Vec<_>>()
+                );
+                if out.iter().all(|&v| v == 0.0) {
+                    saw_zero = true;
+                }
+                if out.iter().any(|&v| v != 0.0) {
+                    saw_nonzero = true;
+                }
+                match ty {
+                    GgmlType::TQ1_0 | GgmlType::TQ2_0 | GgmlType::PTQ1_0 => {
+                        let sign_byte = match ty {
+                            GgmlType::TQ1_0 => 53,
+                            GgmlType::TQ2_0 => 65,
+                            _ => 27,
+                        };
+                        let is_neg = blk[sign_byte] & 0x80 != 0;
+                        assert_eq!(is_neg, idx % 8 == 4, "{ty:?} block {idx} negative scale");
+                        if is_neg {
+                            saw_negative_scale = true;
+                            assert!(
+                                out.iter().any(|&v| v != 0.0),
+                                "{ty:?} block {idx} negative-scale block decoded to all zeros"
+                            );
+                        }
+                    }
+                    GgmlType::NVFP4 => {
+                        // No signed scale; zero outputs come from scale byte
+                        // 0x00/0x7F or all-zero nibbles.
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            assert!(saw_zero, "{ty:?}: no all-zero block in handcrafted set");
+            assert!(saw_nonzero, "{ty:?}: no nonzero block in handcrafted set");
+            if ty != GgmlType::NVFP4 {
+                assert!(
+                    saw_negative_scale,
+                    "{ty:?}: no negative-d block in handcrafted set"
+                );
+            }
+        }
+
+        // Ternary handcrafted blocks cover all-zero, all-ones and 0x80
+        // (zero-trit) byte patterns; TQ2_0 also covers 0xAA/0x55 planes.
+        let blocks = |ty: GgmlType, range: std::ops::Range<usize>| -> Vec<Vec<u8>> {
+            range
+                .map(|i| handcrafted_raw_block(ty, i).unwrap())
+                .collect()
+        };
+        for ty in [GgmlType::TQ1_0, GgmlType::PTQ1_0] {
+            let n = if ty == GgmlType::TQ1_0 { 52 } else { 26 };
+            let bl = blocks(ty, 0..4);
+            for pat in [0x00u8, 0xFF, 0x80] {
+                assert!(
+                    bl.iter().any(|b| b[..n].iter().all(|&x| x == pat)),
+                    "{ty:?}: missing 0x{pat:02X} pattern"
+                );
+            }
+        }
+        let tq2 = blocks(GgmlType::TQ2_0, 0..5);
+        for pat in [0x00u8, 0xFF, 0xAA, 0x55] {
+            assert!(
+                tq2.iter().any(|b| b[..64].iter().all(|&x| x == pat)),
+                "TQ2_0: missing 0x{pat:02X} pattern"
+            );
+        }
+
+        // NVFP4 handcrafted set covers the E4M3 edge scale bytes and all-zero
+        // / all-0xFF nibble patterns.
+        let nv = blocks(GgmlType::NVFP4, 0..18);
+        let mut scales = Vec::new();
+        let mut saw_zero_nibbles = false;
+        let mut saw_ff_nibbles = false;
+        for blk in &nv {
+            for &sc in &blk[0..4] {
+                scales.push(sc);
+            }
+            if blk[4..36].iter().all(|&b| b == 0x00) {
+                saw_zero_nibbles = true;
+            }
+            if blk[4..36].iter().all(|&b| b == 0xFF) {
+                saw_ff_nibbles = true;
+            }
+        }
+        for v in [0u8, 1, 7, 0x38, 0x40, 0x7F, 0xFF] {
+            assert!(scales.contains(&v), "NVFP4 edge scale 0x{v:02X} missing");
+        }
+        assert!(saw_zero_nibbles, "NVFP4: no all-zero nibble pattern");
+        assert!(saw_ff_nibbles, "NVFP4: no all-0xFF nibble pattern");
+    }
+
+    #[test]
+    fn handcrafted_batch3_edge_blocks_exact_values() {
+        const POW3: [u8; 5] = [1, 3, 9, 27, 81];
+
+        // TQ1_0: base-3 trit byte 0x00 -> -d, 0x80 -> 0, 0xFF -> +d at every
+        // pow3 position; negative d; zero d.
+        let mut blk = vec![0u8; 54];
+        put_f16(&mut blk, 52, 2.0);
+        blk[0..52].fill(0xFF);
+        let out = dequant_block(GgmlType::TQ1_0, &blk);
+        assert!(out.iter().all(|&v| v == 2.0), "{out:?}");
+        blk[0..52].fill(0x00);
+        let out = dequant_block(GgmlType::TQ1_0, &blk);
+        assert!(out.iter().all(|&v| v == -2.0), "{out:?}");
+        blk[0..52].fill(0x80);
+        let out = dequant_block(GgmlType::TQ1_0, &blk);
+        assert!(out.iter().all(|&v| v == 0.0), "{out:?}");
+        put_f16(&mut blk, 52, -2.0);
+        blk[0..52].fill(0xFF);
+        let out = dequant_block(GgmlType::TQ1_0, &blk);
+        assert!(out.iter().all(|&v| v == -2.0), "{out:?}");
+        // Layout-ordering check with nontrivial bytes at every stage:
+        // qs[0..32] x5 pow3 (160), qs[32..48] x5 (80), qh[0..4] x4 (16).
+        put_f16(&mut blk, 52, 2.0);
+        for i in 0..48 {
+            blk[i] = ((i * 37 + 11) & 0xff) as u8;
+        }
+        for i in 0..4 {
+            blk[48 + i] = ((i * 61 + 0x5A) & 0xff) as u8;
+        }
+        let out = dequant_block(GgmlType::TQ1_0, &blk);
+        let mut want = Vec::new();
+        for &p in &POW3 {
+            for m in 0..32 {
+                want.push(trit_ref(blk[m], p) * 2.0);
+            }
+        }
+        for &p in &POW3 {
+            for m in 0..16 {
+                want.push(trit_ref(blk[32 + m], p) * 2.0);
+            }
+        }
+        for &p in &POW3[..4] {
+            for h in 0..4 {
+                want.push(trit_ref(blk[48 + h], p) * 2.0);
+            }
+        }
+        assert_eq!(want.len(), 256);
+        assert_eq!(out, want, "TQ1_0 layout order");
+        put_f16(&mut blk, 52, 0.0);
+        let out = dequant_block(GgmlType::TQ1_0, &blk);
+        assert!(out.iter().all(|&v| v == 0.0));
+
+        // TQ2_0: 0x00 -> -d, 0x55 -> 0, 0xAA -> +d, 0xFF -> +2d; 0xE4 packs
+        // codes [0,1,2,3] across shifts 0,2,4,6; negative d; zero d.
+        let mut blk = vec![0u8; 66];
+        put_f16(&mut blk, 64, 2.0);
+        for (pat, want) in [(0x00u8, -2.0f32), (0x55, 0.0), (0xAA, 2.0), (0xFF, 4.0)] {
+            blk[0..64].fill(pat);
+            let out = dequant_block(GgmlType::TQ2_0, &blk);
+            assert!(out.iter().all(|&v| v == want), "TQ2_0 0x{pat:02X}");
+        }
+        blk[0..64].fill(0xE4);
+        let out = dequant_block(GgmlType::TQ2_0, &blk);
+        for j in 0..256usize {
+            // chunk = j/128, l = (j%128)/32, byte m = j%32 -> same 0xE4.
+            let l = (j % 128) / 32;
+            let code = (0xE4u32 >> (2 * l)) & 3;
+            let want = (code as i32 - 1) as f32 * 2.0;
+            assert_eq!(out[j], want, "TQ2_0 value {j}");
+        }
+        // Distinct bytes per plane/byte position check layout ordering.
+        for i in 0..64 {
+            blk[i] = ((i * 43 + 17) & 0xff) as u8;
+        }
+        let out = dequant_block(GgmlType::TQ2_0, &blk);
+        let mut y = 0usize;
+        for chunk in 0..2usize {
+            for l in 0..4usize {
+                for m in 0..32usize {
+                    let q = (blk[chunk * 32 + m] >> (2 * l)) & 3;
+                    assert_eq!(out[y], (q as f32 - 1.0) * 2.0, "TQ2_0 y={y}");
+                    y += 1;
+                }
+            }
+        }
+        assert_eq!(y, 256);
+        put_f16(&mut blk, 64, -2.0);
+        blk[0..64].fill(0xFF);
+        let out = dequant_block(GgmlType::TQ2_0, &blk);
+        assert!(out.iter().all(|&v| v == -4.0), "{out:?}");
+        put_f16(&mut blk, 64, 0.0);
+        let out = dequant_block(GgmlType::TQ2_0, &blk);
+        assert!(out.iter().all(|&v| v == 0.0));
+
+        // NVFP4: all 16 E2M1 codes exact (scale 0x40 = 1.0); nibble ordering
+        // low -> values j, high -> values j+8; per-sub-block scale bytes.
+        let mut blk = vec![0u8; 36];
+        blk[0..4].fill(0x40);
+        for code in 0..16u8 {
+            blk[4..36].fill(code | (code << 4));
+            let out = dequant_block(GgmlType::NVFP4, &blk);
+            assert_eq!(blk.len(), 36);
+            let want = KVALUES_FP4_REF[code as usize];
+            for (i, &v) in out.iter().enumerate() {
+                assert_eq!(v, want, "NVFP4 code {code} value {i}");
+            }
+        }
+        // Distinct per-sub-block scales [1.0, 0.5, 0.75, 0.25] and distinct
+        // low/high nibble codes per 8-byte group.
+        blk[0] = 0x40; // 1.0
+        blk[1] = 0x38; // 0.5
+        blk[2] = 0x3C; // 0.75
+        blk[3] = 0x30; // 0.25
+        let d = [1.0f32, 0.5, 0.75, 0.25];
+        for s in 0..4usize {
+            for j in 0..8usize {
+                // low code 2 -> 2.0, high code 13 -> -6.0.
+                blk[4 + s * 8 + j] = 2 | (13 << 4);
+            }
+        }
+        let out = dequant_block(GgmlType::NVFP4, &blk);
+        for s in 0..4usize {
+            for j in 0..8usize {
+                assert_eq!(out[s * 16 + j], 2.0 * d[s], "NVFP4 low s={s} j={j}");
+                assert_eq!(out[s * 16 + j + 8], -6.0 * d[s], "NVFP4 high s={s} j={j}");
+            }
+        }
+        // E4M3 edge scale bytes (all four sub-blocks same scale, nibble code
+        // 1 -> 1.0): 0x00/0x7F/0x80 -> 0; subnormals; normals; 0xFF -> 240.
+        for x in [
+            0x00u8, 0x01, 0x07, 0x08, 0x38, 0x40, 0x78, 0x7E, 0x7F, 0x80, 0x81, 0xFF,
+        ] {
+            blk[0..4].fill(x);
+            blk[4..36].fill(0x11);
+            let out = dequant_block(GgmlType::NVFP4, &blk);
+            let want = e4m3_ref(x);
+            assert_eq!(want, e4m3_ref(x));
+            for (i, &v) in out.iter().enumerate() {
+                assert_eq!(v, want, "NVFP4 scale 0x{x:02X} value {i}");
+            }
+        }
+        assert_eq!(e4m3_ref(0x01), 1.0 / 1024.0);
+        assert_eq!(e4m3_ref(0x07), 7.0 / 1024.0);
+        assert_eq!(e4m3_ref(0x08), 1.0 / 128.0);
+        assert_eq!(e4m3_ref(0x38), 0.5);
+        assert_eq!(e4m3_ref(0x40), 1.0);
+        assert_eq!(e4m3_ref(0x78), 128.0);
+        assert_eq!(e4m3_ref(0x7E), 224.0);
+        assert_eq!(e4m3_ref(0x7F), 0.0);
+        assert_eq!(e4m3_ref(0x80), 0.0);
+        assert_eq!(e4m3_ref(0x81), 1.0 / 1024.0);
+        assert_eq!(e4m3_ref(0xFF), 240.0);
+        // Extreme scale 0xFF with max magnitude code 7 -> 2880 (finite).
+        blk[0..4].fill(0xFF);
+        blk[4..36].fill(0x77);
+        let out = dequant_block(GgmlType::NVFP4, &blk);
+        assert!(out.iter().all(|&v| v == 2880.0));
+        // 0x7F (NaN code) with nonzero nibbles decodes to zero.
+        blk[0..4].fill(0x7F);
+        blk[4..36].fill(0xFF);
+        let out = dequant_block(GgmlType::NVFP4, &blk);
+        assert!(out.iter().all(|&v| v == 0.0));
+        blk[0..4].fill(0x00);
+        let out = dequant_block(GgmlType::NVFP4, &blk);
+        assert!(out.iter().all(|&v| v == 0.0));
+
+        // PTQ1_0: qs[0..16] x5 pow3 (80), qs[16..24] x5 (40), qh[0..2] x4 (8).
+        let mut blk = vec![0u8; 28];
+        put_f16(&mut blk, 26, 2.0);
+        blk[0..26].fill(0xFF);
+        let out = dequant_block(GgmlType::PTQ1_0, &blk);
+        assert!(out.iter().all(|&v| v == 2.0), "{out:?}");
+        blk[0..26].fill(0x00);
+        let out = dequant_block(GgmlType::PTQ1_0, &blk);
+        assert!(out.iter().all(|&v| v == -2.0), "{out:?}");
+        blk[0..26].fill(0x80);
+        let out = dequant_block(GgmlType::PTQ1_0, &blk);
+        assert!(out.iter().all(|&v| v == 0.0), "{out:?}");
+        // Stage boundary pattern: qs[0..16]=+d, qs[16..24]=-d, qh=+d.
+        blk[0..16].fill(0xFF);
+        blk[16..24].fill(0x00);
+        blk[24..26].fill(0xFF);
+        let out = dequant_block(GgmlType::PTQ1_0, &blk);
+        assert!(out[..80].iter().all(|&v| v == 2.0), "{:?}", &out[..80]);
+        assert!(out[80..120].iter().all(|&v| v == -2.0));
+        assert!(out[120..128].iter().all(|&v| v == 2.0));
+        // Full layout ordering with nontrivial qs/qh bytes.
+        for i in 0..24 {
+            blk[i] = ((i * 53 + 7) & 0xff) as u8;
+        }
+        blk[24] = 0x3C;
+        blk[25] = 0xC3;
+        let out = dequant_block(GgmlType::PTQ1_0, &blk);
+        let mut want = Vec::new();
+        for &p in &POW3 {
+            for m in 0..16 {
+                want.push(trit_ref(blk[m], p) * 2.0);
+            }
+        }
+        for &p in &POW3 {
+            for m in 0..8 {
+                want.push(trit_ref(blk[16 + m], p) * 2.0);
+            }
+        }
+        for &p in &POW3[..4] {
+            for h in 0..2 {
+                want.push(trit_ref(blk[24 + h], p) * 2.0);
+            }
+        }
+        assert_eq!(want.len(), 128);
+        assert_eq!(out, want, "PTQ1_0 layout order");
+        put_f16(&mut blk, 26, -2.0);
+        blk[0..26].fill(0xFF);
+        let out = dequant_block(GgmlType::PTQ1_0, &blk);
+        assert!(out.iter().all(|&v| v == -2.0));
+        put_f16(&mut blk, 26, 0.0);
+        let out = dequant_block(GgmlType::PTQ1_0, &blk);
+        assert!(out.iter().all(|&v| v == 0.0));
     }
 
     #[test]

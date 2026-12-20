@@ -1,0 +1,410 @@
+struct RawParams {
+    rows: u32,
+    cols: u32,
+    gate_off: u32,
+    up_off: u32,
+    pair_start: u32,
+    pair_len: u32,
+    token_ids_off: u32,
+    in_off: u32,
+    out_off: u32,
+    row_words: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+    _p4: u32,
+    _p5: u32,
+};
+
+@group(0) @binding(0) var<storage, read_write> act: array<f32>;
+@group(0) @binding(1) var<storage, read> route: array<u32>;
+@group(0) @binding(2) var<uniform> p: RawParams;
+@group(0) @binding(3) var<storage, read> pool: array<u32>;
+@group(0) @binding(4) var<storage, read_write> moe_act: array<f32>;
+@group(0) @binding(5) var<storage, read_write> moe_tmp: array<f32>;
+
+var<workgroup> red_g: array<f32, 256>;
+var<workgroup> red_u: array<f32, 256>;
+var<workgroup> red: array<f32, 256>;
+
+fn byte_at(base: u32, off: u32) -> u32 {
+    return (pool[base + (off >> 2u)] >> ((off & 3u) * 8u)) & 0xffu;
+}
+
+fn u16_at(base: u32, off: u32) -> u32 {
+    let w = base + (off >> 2u);
+    let sh = (off & 3u) * 8u;
+    if (sh == 0u) {
+        return pool[w] & 0xffffu;
+    }
+    if (sh == 8u) {
+        return (pool[w] >> 8u) & 0xffffu;
+    }
+    if (sh == 16u) {
+        return (pool[w] >> 16u) & 0xffffu;
+    }
+    let lo = pool[w] >> sh;
+    let hi = pool[w + 1u] << (32u - sh);
+    return (lo | hi) & 0xffffu;
+}
+
+fn u32_at(base: u32, off: u32) -> u32 {
+    let w = base + (off >> 2u);
+    let sh = (off & 3u) * 8u;
+    if (sh == 0u) {
+        return pool[w];
+    }
+    return (pool[w] >> sh) | (pool[w + 1u] << (32u - sh));
+}
+
+fn f16_at(base: u32, off: u32) -> f32 {
+    return unpack2x16float(u16_at(base, off)).x;
+}
+
+// Raw GGML PTQ1_0 block (28 bytes): qs[24] at 0..24, qh[2] at 24..26, d f16
+// at 26..28. Base-3 trit packing (quant.rs::trit_value): the 32-byte stage
+// does not fit qs[24], so stage 16 consumes qs[0..16) -> 5 pow3 positions x
+// 16 values (0..80), stage 8 consumes qs[16..24) -> 5 positions x 8 values
+// (80..120), tail qh[0..2) x 4 positions (1,3,9,27) -> 8 values (120..128).
+// 8 rows/WG; 32 lanes/row; each lane handles 8 consecutive values of one
+// 128-value block (gidx >> 7 = block, gidx & 127 = first value index).
+fn pow3_at(i: u32) -> u32 {
+    if (i == 0u) {
+        return 1u;
+    }
+    if (i == 1u) {
+        return 3u;
+    }
+    if (i == 2u) {
+        return 9u;
+    }
+    if (i == 3u) {
+        return 27u;
+    }
+    return 81u;
+}
+
+fn trit_value(byte: u32, p: u32) -> f32 {
+    let q = (byte * p) & 0xffu;
+    let xi = (q * 3u) >> 8u;
+    return f32(xi) - 1.0;
+}
+
+fn dot8_pair(gate_row: u32, up_row: u32, x_base: u32, gidx: u32) -> vec2<f32> {
+    let b = gidx >> 7u;
+    let r = gidx & 127u;
+    let bo = b * 28u;
+    let d_g = f16_at(gate_row, bo + 26u);
+    let d_u = f16_at(up_row, bo + 26u);
+    var sg: f32 = 0.0;
+    var su: f32 = 0.0;
+    if (r < 80u) {
+        let p3 = pow3_at(r >> 4u);
+        let off = bo + (r & 15u);
+        let g0 = u32_at(gate_row, off);
+        let g1 = u32_at(gate_row, off + 4u);
+        let u0 = u32_at(up_row, off);
+        let u1 = u32_at(up_row, off + 4u);
+        for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+            let gw = select(g1, g0, k < 4u);
+            let uw = select(u1, u0, k < 4u);
+            let gb = (gw >> ((k & 3u) * 8u)) & 0xffu;
+            let ub = (uw >> ((k & 3u) * 8u)) & 0xffu;
+            let gval = trit_value(gb, p3) * d_g;
+            let uval = trit_value(ub, p3) * d_u;
+            let x = act[x_base + k];
+            sg = sg + gval * x;
+            su = su + uval * x;
+        }
+    } else if (r < 120u) {
+        let u = r - 80u;
+        let p3 = pow3_at(u >> 3u);
+        let off = bo + 16u;
+        let g0 = u32_at(gate_row, off);
+        let g1 = u32_at(gate_row, off + 4u);
+        let u0 = u32_at(up_row, off);
+        let u1 = u32_at(up_row, off + 4u);
+        for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+            let gw = select(g1, g0, k < 4u);
+            let uw = select(u1, u0, k < 4u);
+            let gb = (gw >> ((k & 3u) * 8u)) & 0xffu;
+            let ub = (uw >> ((k & 3u) * 8u)) & 0xffu;
+            let gval = trit_value(gb, p3) * d_g;
+            let uval = trit_value(ub, p3) * d_u;
+            let x = act[x_base + k];
+            sg = sg + gval * x;
+            su = su + uval * x;
+        }
+    } else {
+        for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+            let p3 = pow3_at(k >> 1u);
+            let h = k & 1u;
+            let gb = byte_at(gate_row, bo + 24u + h);
+            let ub = byte_at(up_row, bo + 24u + h);
+            let gval = trit_value(gb, p3) * d_g;
+            let uval = trit_value(ub, p3) * d_u;
+            let x = act[x_base + k];
+            sg = sg + gval * x;
+            su = su + uval * x;
+        }
+    }
+    return vec2<f32>(sg, su);
+}
+
+fn dot8(down_row: u32, x_base: u32, gidx: u32) -> f32 {
+    let b = gidx >> 7u;
+    let r = gidx & 127u;
+    let bo = b * 28u;
+    let d = f16_at(down_row, bo + 26u);
+    var sum: f32 = 0.0;
+    if (r < 80u) {
+        let p3 = pow3_at(r >> 4u);
+        let off = bo + (r & 15u);
+        let w0 = u32_at(down_row, off);
+        let w1 = u32_at(down_row, off + 4u);
+        for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+            let w = select(w1, w0, k < 4u);
+            let qb = (w >> ((k & 3u) * 8u)) & 0xffu;
+            let val = trit_value(qb, p3) * d;
+            sum = sum + val * moe_act[x_base + k];
+        }
+    } else if (r < 120u) {
+        let u = r - 80u;
+        let p3 = pow3_at(u >> 3u);
+        let off = bo + 16u;
+        let w0 = u32_at(down_row, off);
+        let w1 = u32_at(down_row, off + 4u);
+        for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+            let w = select(w1, w0, k < 4u);
+            let qb = (w >> ((k & 3u) * 8u)) & 0xffu;
+            let val = trit_value(qb, p3) * d;
+            sum = sum + val * moe_act[x_base + k];
+        }
+    } else {
+        for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+            let p3 = pow3_at(k >> 1u);
+            let h = k & 1u;
+            let qb = byte_at(down_row, bo + 24u + h);
+            let val = trit_value(qb, p3) * d;
+            sum = sum + val * moe_act[x_base + k];
+        }
+    }
+    return sum;
+}
+
+@compute @workgroup_size(256)
+fn gate_up(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid3: vec3<u32>,
+) {
+    let lid = lid3.x;
+    let lane = lid & 31u;
+    let r = lid >> 5u;
+    let row = (wgid.x + wgid.y * 65535u) * 8u + r;
+    let valid = row < p.rows && wgid.z < p.pair_len;
+    var sum_g: f32 = 0.0;
+    var sum_u: f32 = 0.0;
+    if (valid) {
+        let pair = p.pair_start + wgid.z;
+        let tok = route[p.token_ids_off + pair];
+        let gate_row = p.gate_off + row * p.row_words;
+        let up_row = p.up_off + row * p.row_words;
+        let in_base = p.in_off + tok * p.cols;
+        let chunks = (p.cols + 255u) >> 8u;
+        for (var c: u32 = 0u; c < chunks; c = c + 1u) {
+            let gidx = c * 256u + lane * 8u;
+            if (gidx < p.cols) {
+                let s = dot8_pair(gate_row, up_row, in_base + gidx, gidx);
+                sum_g = sum_g + s.x;
+                sum_u = sum_u + s.y;
+            }
+        }
+    }
+    red_g[lid] = sum_g;
+    red_u[lid] = sum_u;
+    workgroupBarrier();
+    var stride: u32 = 16u;
+    loop {
+        if (stride == 0u) {
+            break;
+        }
+        if (lane < stride) {
+            let idx = r * 32u + lane;
+            red_g[idx] = red_g[idx] + red_g[idx + stride];
+            red_u[idx] = red_u[idx] + red_u[idx + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if (lane == 0u && valid) {
+        let gv = red_g[r * 32u];
+        let uv = red_u[r * 32u];
+        let pair = p.pair_start + wgid.z;
+        moe_act[p.out_off + pair * p.rows + row] = (gv / (1.0 + exp(-gv))) * uv;
+    }
+}
+
+@compute @workgroup_size(256)
+fn down(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid3: vec3<u32>,
+) {
+    let lid = lid3.x;
+    let lane = lid & 31u;
+    let r = lid >> 5u;
+    let row = (wgid.x + wgid.y * 65535u) * 8u + r;
+    let valid = row < p.rows && wgid.z < p.pair_len;
+    var sum: f32 = 0.0;
+    if (valid) {
+        let pair = p.pair_start + wgid.z;
+        let down_row = p.gate_off + row * p.row_words;
+        let in_base = pair * p.cols;
+        let chunks = (p.cols + 255u) >> 8u;
+        for (var c: u32 = 0u; c < chunks; c = c + 1u) {
+            let gidx = c * 256u + lane * 8u;
+            if (gidx < p.cols) {
+                sum = sum + dot8(down_row, in_base + gidx, gidx);
+            }
+        }
+    }
+    red[lid] = sum;
+    workgroupBarrier();
+    var stride: u32 = 16u;
+    loop {
+        if (stride == 0u) {
+            break;
+        }
+        if (lane < stride) {
+            let idx = r * 32u + lane;
+            red[idx] = red[idx] + red[idx + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if (lane == 0u && valid) {
+        let pair = p.pair_start + wgid.z;
+        moe_tmp[pair * p.rows + row] = red[r * 32u];
+    }
+}
+
+// Phase 2B-2 device-routed expert kernels. `dp` occupies binding 2 in its own
+// entry points (per-entry-point globals do not collide with `p` above).
+struct DevParams {
+    rows: u32,
+    cols: u32,
+    in_off: u32,
+    out_off: u32,
+    experts_off: u32,
+    slot_words: u32,
+    layer_base_word: u32,
+    mat_off_words: u32,
+    row_words: u32,
+    topk: u32,
+    _p0: u32,
+    _p1: u32,
+    _p2: u32,
+    _p3: u32,
+    _p4: u32,
+    _p5: u32,
+};
+
+@group(0) @binding(2) var<uniform> dp: DevParams;
+
+@compute @workgroup_size(256)
+fn gate_up_dev(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid3: vec3<u32>,
+) {
+    let lid = lid3.x;
+    let lane = lid & 31u;
+    let r = lid >> 5u;
+    let row = (wgid.x + wgid.y * 65535u) * 8u + r;
+    let pair = wgid.z;
+    let valid = row < dp.rows;
+    var sum_g: f32 = 0.0;
+    var sum_u: f32 = 0.0;
+    if (valid) {
+        let topk = max(dp.topk, 1u);
+        let tok = pair / topk;
+        let expert = route[dp.experts_off + pair];
+        let gate_row =
+            dp.layer_base_word + expert * dp.slot_words + dp.mat_off_words + row * dp.row_words;
+        let up_row = gate_row + dp.rows * dp.row_words;
+        let in_base = dp.in_off + tok * dp.cols;
+        let chunks = (dp.cols + 255u) >> 8u;
+        for (var c: u32 = 0u; c < chunks; c = c + 1u) {
+            let gidx = c * 256u + lane * 8u;
+            if (gidx < dp.cols) {
+                let s = dot8_pair(gate_row, up_row, in_base + gidx, gidx);
+                sum_g = sum_g + s.x;
+                sum_u = sum_u + s.y;
+            }
+        }
+    }
+    red_g[lid] = sum_g;
+    red_u[lid] = sum_u;
+    workgroupBarrier();
+    var stride: u32 = 16u;
+    loop {
+        if (stride == 0u) {
+            break;
+        }
+        if (lane < stride) {
+            let idx = r * 32u + lane;
+            red_g[idx] = red_g[idx] + red_g[idx + stride];
+            red_u[idx] = red_u[idx] + red_u[idx + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if (lane == 0u && valid) {
+        let gv = red_g[r * 32u];
+        let uv = red_u[r * 32u];
+        moe_act[dp.out_off + pair * dp.rows + row] = (gv / (1.0 + exp(-gv))) * uv;
+    }
+}
+
+@compute @workgroup_size(256)
+fn down_dev(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid3: vec3<u32>,
+) {
+    let lid = lid3.x;
+    let lane = lid & 31u;
+    let r = lid >> 5u;
+    let row = (wgid.x + wgid.y * 65535u) * 8u + r;
+    let pair = wgid.z;
+    let valid = row < dp.rows;
+    var sum: f32 = 0.0;
+    if (valid) {
+        let expert = route[dp.experts_off + pair];
+        let down_row =
+            dp.layer_base_word + expert * dp.slot_words + dp.mat_off_words + row * dp.row_words;
+        let in_base = pair * dp.cols;
+        let chunks = (dp.cols + 255u) >> 8u;
+        for (var c: u32 = 0u; c < chunks; c = c + 1u) {
+            let gidx = c * 256u + lane * 8u;
+            if (gidx < dp.cols) {
+                sum = sum + dot8(down_row, in_base + gidx, gidx);
+            }
+        }
+    }
+    red[lid] = sum;
+    workgroupBarrier();
+    var stride: u32 = 16u;
+    loop {
+        if (stride == 0u) {
+            break;
+        }
+        if (lane < stride) {
+            let idx = r * 32u + lane;
+            red[idx] = red[idx] + red[idx + stride];
+        }
+        workgroupBarrier();
+        stride = stride >> 1u;
+    }
+    if (lane == 0u && valid) {
+        moe_tmp[dp.out_off + pair * dp.rows + row] = red[r * 32u];
+    }
+}

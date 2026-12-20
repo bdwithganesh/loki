@@ -2348,10 +2348,10 @@ mod tests {
             Some(ExpertStorageMode::Packed(GpuWeightFormat::F16))
         );
 
-        // Low-bit and batch-2 raw types use their smaller slot bytes for
-        // planning, key counts and breakdown labels (e=ffe=256, keys=8;
-        // 1 block/row for 256-value types, 2 for Q1_0, 4 for Q2_0, and 8 for
-        // 32-value types).
+        // Low-bit, batch-2 and batch-3 raw types use their smaller slot bytes
+        // for planning, key counts and breakdown labels (e=ffe=256, keys=8;
+        // 1 block/row for 256-value types, 2 for Q1_0/PTQ1_0, 4 for Q2_0 and
+        // NVFP4, and 8 for 32-value types).
         for (tag, gate_ty, down_ty, label) in [
             (
                 "planner-moe-lowbit-q2k-q6k",
@@ -2400,6 +2400,30 @@ mod tests {
                 GgmlType::IQ3_S,
                 GgmlType::IQ3_S,
                 "IQ3_S/IQ3_S",
+            ),
+            (
+                "planner-moe-batch3-tq1_0-tq2_0",
+                GgmlType::TQ1_0,
+                GgmlType::TQ2_0,
+                "TQ1_0/TQ2_0",
+            ),
+            (
+                "planner-moe-batch3-tq1_0-ptq1_0",
+                GgmlType::TQ1_0,
+                GgmlType::PTQ1_0,
+                "TQ1_0/PTQ1_0",
+            ),
+            (
+                "planner-moe-batch3-nvfp4-tq2_0",
+                GgmlType::NVFP4,
+                GgmlType::TQ2_0,
+                "NVFP4/TQ2_0",
+            ),
+            (
+                "planner-moe-batch3-ptq1_0-nvfp4",
+                GgmlType::PTQ1_0,
+                GgmlType::NVFP4,
+                "PTQ1_0/NVFP4",
             ),
         ] {
             let spec =

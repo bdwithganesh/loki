@@ -61,10 +61,14 @@ pub enum RawQuantType {
     IQ4_NL,
     IQ3_XXS,
     IQ3_S,
+    TQ1_0,
+    TQ2_0,
+    NVFP4,
+    PTQ1_0,
 }
 
 impl RawQuantType {
-    pub const ALL: [RawQuantType; 24] = [
+    pub const ALL: [RawQuantType; 28] = [
         RawQuantType::Q4_K,
         RawQuantType::Q5_K,
         RawQuantType::Q6_K,
@@ -89,6 +93,10 @@ impl RawQuantType {
         RawQuantType::IQ4_NL,
         RawQuantType::IQ3_XXS,
         RawQuantType::IQ3_S,
+        RawQuantType::TQ1_0,
+        RawQuantType::TQ2_0,
+        RawQuantType::NVFP4,
+        RawQuantType::PTQ1_0,
     ];
 
     pub fn from_ggml(ty: GgmlType) -> Option<Self> {
@@ -117,6 +125,10 @@ impl RawQuantType {
             GgmlType::IQ4_NL => RawQuantType::IQ4_NL,
             GgmlType::IQ3_XXS => RawQuantType::IQ3_XXS,
             GgmlType::IQ3_S => RawQuantType::IQ3_S,
+            GgmlType::TQ1_0 => RawQuantType::TQ1_0,
+            GgmlType::TQ2_0 => RawQuantType::TQ2_0,
+            GgmlType::NVFP4 => RawQuantType::NVFP4,
+            GgmlType::PTQ1_0 => RawQuantType::PTQ1_0,
             _ => return None,
         })
     }
@@ -147,6 +159,10 @@ impl RawQuantType {
             RawQuantType::IQ4_NL => GgmlType::IQ4_NL,
             RawQuantType::IQ3_XXS => GgmlType::IQ3_XXS,
             RawQuantType::IQ3_S => GgmlType::IQ3_S,
+            RawQuantType::TQ1_0 => GgmlType::TQ1_0,
+            RawQuantType::TQ2_0 => GgmlType::TQ2_0,
+            RawQuantType::NVFP4 => GgmlType::NVFP4,
+            RawQuantType::PTQ1_0 => GgmlType::PTQ1_0,
         }
     }
 
@@ -176,6 +192,10 @@ impl RawQuantType {
             RawQuantType::IQ4_NL => "IQ4_NL",
             RawQuantType::IQ3_XXS => "IQ3_XXS",
             RawQuantType::IQ3_S => "IQ3_S",
+            RawQuantType::TQ1_0 => "TQ1_0",
+            RawQuantType::TQ2_0 => "TQ2_0",
+            RawQuantType::NVFP4 => "NVFP4",
+            RawQuantType::PTQ1_0 => "PTQ1_0",
         }
     }
 
@@ -2549,9 +2569,13 @@ mod tests {
                 RawQuantType::IQ4_NL => ("IQ4_NL", GgmlType::IQ4_NL),
                 RawQuantType::IQ3_XXS => ("IQ3_XXS", GgmlType::IQ3_XXS),
                 RawQuantType::IQ3_S => ("IQ3_S", GgmlType::IQ3_S),
+                RawQuantType::TQ1_0 => ("TQ1_0", GgmlType::TQ1_0),
+                RawQuantType::TQ2_0 => ("TQ2_0", GgmlType::TQ2_0),
+                RawQuantType::NVFP4 => ("NVFP4", GgmlType::NVFP4),
+                RawQuantType::PTQ1_0 => ("PTQ1_0", GgmlType::PTQ1_0),
             }
         }
-        assert_eq!(RawQuantType::ALL.len(), 24);
+        assert_eq!(RawQuantType::ALL.len(), 28);
         for ty in RawQuantType::ALL {
             let (name, ggml) = expected(ty);
             assert_eq!(ty.name(), name, "{ty:?}");
@@ -2587,6 +2611,10 @@ mod tests {
             RawQuantType::IQ4_NL,
             RawQuantType::IQ3_XXS,
             RawQuantType::IQ3_S,
+            RawQuantType::TQ1_0,
+            RawQuantType::TQ2_0,
+            RawQuantType::NVFP4,
+            RawQuantType::PTQ1_0,
         ] {
             assert!(
                 listed.contains(&ty),
@@ -2599,7 +2627,7 @@ mod tests {
     fn raw_slot_layout_types_row_padding_and_sizes() {
         // All supported raw types are enumerated, map to supported GGML
         // layouts, and match their declared block/value metadata.
-        assert_eq!(RawQuantType::ALL.len(), 24);
+        assert_eq!(RawQuantType::ALL.len(), 28);
         for ty in RawQuantType::ALL {
             assert_eq!(RawQuantType::from_ggml(ty.ggml()), Some(ty));
             assert_eq!(ty.block_size(), ty.ggml().block_size());
@@ -2645,6 +2673,16 @@ mod tests {
             (RawQuantType::IQ3_XXS, RawQuantType::IQ3_S, 256, 256, 2),
             (RawQuantType::Q8_K, RawQuantType::Q6_K, 256, 256, 2),
             (RawQuantType::Q4_K, RawQuantType::IQ3_S, 256, 256, 2),
+            (RawQuantType::TQ1_0, RawQuantType::TQ1_0, 256, 256, 2),
+            (RawQuantType::TQ2_0, RawQuantType::TQ2_0, 256, 256, 2),
+            (RawQuantType::NVFP4, RawQuantType::NVFP4, 256, 256, 2),
+            (RawQuantType::PTQ1_0, RawQuantType::PTQ1_0, 256, 256, 2),
+            (RawQuantType::TQ1_0, RawQuantType::PTQ1_0, 256, 256, 2),
+            (RawQuantType::NVFP4, RawQuantType::TQ2_0, 256, 256, 2),
+            (RawQuantType::PTQ1_0, RawQuantType::NVFP4, 256, 256, 2),
+            (RawQuantType::TQ1_0, RawQuantType::TQ2_0, 256, 256, 2),
+            (RawQuantType::PTQ1_0, RawQuantType::NVFP4, 128, 256, 2),
+            (RawQuantType::NVFP4, RawQuantType::PTQ1_0, 256, 128, 2),
         ];
         for (g, d, e, ffe, ne) in cases {
             let cfg = test_moe_cfg(e, ffe, ne);
@@ -2670,8 +2708,8 @@ mod tests {
             assert_eq!(l.slot_words as usize, expected_words);
             assert_eq!(l.slot_bytes, expected_words as u64 * 4);
             // Raw padded slots are smaller than packed f16 for every supported
-            // raw type: 1.125-9.125 bits/value (Q8_1 9.0 and Q8_K 9.125 are
-            // the widest; all others are <= 6.5625 bits/value).
+            // raw type: 1.125-9.125 bits/value (Q8_K 9.125 and Q8_1 9.0 are the
+            // widest; all others are <= 6.5625 bits/value).
             let f16 = ExpertSlotLayout::new(&cfg, F16).unwrap();
             assert!(
                 l.slot_bytes < f16.slot_bytes,
@@ -2754,6 +2792,32 @@ mod tests {
             (RawQuantType::IQ4_NL, RawQuantType::IQ4_NL, 36, 110_592),
             (RawQuantType::IQ3_XXS, RawQuantType::IQ3_XXS, 25, 76_800),
             (RawQuantType::IQ3_S, RawQuantType::IQ3_S, 28, 86_016),
+            // Batch-3 additions at e=ffe=256 (f16 slot 393,216 B):
+            // TQ1_0 54 B -> 14 words (56 B); TQ2_0 66 B -> 17 words (68 B);
+            // NVFP4 4x36=144 B=36 words (exact); PTQ1_0 2x28=56 B=14 words
+            // (exact).
+            (RawQuantType::TQ1_0, RawQuantType::TQ1_0, 14, 43_008),
+            (RawQuantType::TQ2_0, RawQuantType::TQ2_0, 17, 52_224),
+            (RawQuantType::NVFP4, RawQuantType::NVFP4, 36, 110_592),
+            (RawQuantType::PTQ1_0, RawQuantType::PTQ1_0, 14, 43_008),
+            (
+                RawQuantType::TQ1_0,
+                RawQuantType::PTQ1_0,
+                14,
+                2 * 256 * 14 * 4 + 256 * 14 * 4,
+            ),
+            (
+                RawQuantType::NVFP4,
+                RawQuantType::TQ2_0,
+                36,
+                2 * 256 * 36 * 4 + 256 * 17 * 4,
+            ),
+            (
+                RawQuantType::PTQ1_0,
+                RawQuantType::NVFP4,
+                14,
+                2 * 256 * 14 * 4 + 256 * 36 * 4,
+            ),
             (
                 RawQuantType::Q8_K,
                 RawQuantType::IQ4_NL,
@@ -2812,6 +2876,13 @@ mod tests {
             (RawQuantType::Q8_K, [(256, 73), (512, 146), (768, 219)]),
             (RawQuantType::IQ3_XXS, [(256, 25), (512, 49), (768, 74)]),
             (RawQuantType::IQ3_S, [(256, 28), (512, 55), (768, 83)]),
+            // Batch-3 types: TQ1_0 54 B/block pads 1->14 w, 2->27 w, 3->41 w;
+            // TQ2_0 66 B pads 1->17 w, 2->33 w, 3->50 w; NVFP4 36 B is exact
+            // (9/18/27 w); PTQ1_0 28 B is exact (7/14/21 w).
+            (RawQuantType::TQ1_0, [(256, 14), (512, 27), (768, 41)]),
+            (RawQuantType::TQ2_0, [(256, 17), (512, 33), (768, 50)]),
+            (RawQuantType::NVFP4, [(64, 9), (192, 27), (256, 36)]),
+            (RawQuantType::PTQ1_0, [(128, 7), (256, 14), (384, 21)]),
         ] {
             for (cols, row_words) in blocks {
                 let cfg = test_moe_cfg(cols, cols, 2);
@@ -2900,6 +2971,8 @@ mod tests {
             RawQuantType::Q8_K,
             RawQuantType::IQ3_XXS,
             RawQuantType::IQ3_S,
+            RawQuantType::TQ1_0,
+            RawQuantType::TQ2_0,
         ] {
             let err = ExpertSlotLayout::from_storage(
                 &test_moe_cfg(128, 256, 2),
@@ -2922,6 +2995,9 @@ mod tests {
             (RawQuantType::Q5_1, 48, 64, 32),
             (RawQuantType::Q8_1, 48, 64, 32),
             (RawQuantType::IQ4_NL, 48, 64, 32),
+            // Batch-3 non-256 block widths: NVFP4 64, PTQ1_0 128.
+            (RawQuantType::NVFP4, 48, 64, 64),
+            (RawQuantType::PTQ1_0, 96, 128, 128),
         ] {
             let err = ExpertSlotLayout::from_storage(
                 &test_moe_cfg(bad_e, 256, 2),
@@ -3031,9 +3107,9 @@ mod tests {
             );
         }
 
-        // Every supported raw type (all 24 variants, including the nine
-        // low-bit and nine batch-2 types) resolves to raw storage in both
-        // Auto and explicit Raw modes.
+        // Every supported raw type (all 28 variants, including the nine
+        // low-bit, nine batch-2 and four batch-3 types) resolves to raw
+        // storage in both Auto and explicit Raw modes.
         for raw_ty in RawQuantType::ALL {
             let ty = raw_ty.ggml();
             let spec = TinyMoeSpec::raw_moe("qwen3moe", ty, ty, ty);
@@ -3082,7 +3158,7 @@ mod tests {
                 "{ty:?} missing from raw error: {err}"
             );
         }
-        // Explicitly cover the low-bit and batch-2 names.
+        // Explicitly cover the low-bit, batch-2 and batch-3 names.
         assert!(err.contains("Q4_K"), "{err}");
         assert!(err.contains("Q6_K"), "{err}");
         assert!(err.contains("IQ2_XXS"), "{err}");
@@ -3097,6 +3173,10 @@ mod tests {
         assert!(err.contains("IQ4_NL"), "{err}");
         assert!(err.contains("IQ3_XXS"), "{err}");
         assert!(err.contains("IQ3_S"), "{err}");
+        assert!(err.contains("TQ1_0"), "{err}");
+        assert!(err.contains("TQ2_0"), "{err}");
+        assert!(err.contains("NVFP4"), "{err}");
+        assert!(err.contains("PTQ1_0"), "{err}");
 
         // Gate/up type mismatch: Auto falls back; Raw explains the mismatch.
         let spec = TinyMoeSpec::raw_moe("qwen3moe", GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K);
@@ -3290,6 +3370,41 @@ mod tests {
                 768,
             ),
             (GgmlType::Q8_K, GgmlType::Q8_K, GgmlType::IQ4_NL, 512, 768),
+            // Batch-3 types: TQ1_0 (54 B/block), TQ2_0 (66 B/block), NVFP4
+            // (36 B/64-value block), PTQ1_0 (28 B/128-value block); multi-block
+            // rows at e=512/ffe=768 plus odd-block padded rows (TQ1_0/TQ2_0 1
+            // block 54->14 w / 66->17 w and 3 blocks 162->41 w / 198->50 w).
+            (GgmlType::TQ1_0, GgmlType::TQ1_0, GgmlType::TQ1_0, 512, 768),
+            (GgmlType::TQ2_0, GgmlType::TQ2_0, GgmlType::TQ2_0, 512, 768),
+            (GgmlType::NVFP4, GgmlType::NVFP4, GgmlType::NVFP4, 512, 768),
+            (
+                GgmlType::PTQ1_0,
+                GgmlType::PTQ1_0,
+                GgmlType::PTQ1_0,
+                512,
+                768,
+            ),
+            (GgmlType::TQ1_0, GgmlType::TQ1_0, GgmlType::PTQ1_0, 512, 768),
+            (GgmlType::NVFP4, GgmlType::NVFP4, GgmlType::TQ2_0, 512, 768),
+            (
+                GgmlType::PTQ1_0,
+                GgmlType::PTQ1_0,
+                GgmlType::NVFP4,
+                512,
+                768,
+            ),
+            (GgmlType::TQ1_0, GgmlType::TQ1_0, GgmlType::TQ1_0, 768, 768),
+            (GgmlType::TQ2_0, GgmlType::TQ2_0, GgmlType::TQ2_0, 768, 768),
+            (GgmlType::TQ1_0, GgmlType::TQ1_0, GgmlType::TQ2_0, 256, 256),
+            (GgmlType::NVFP4, GgmlType::NVFP4, GgmlType::NVFP4, 192, 192),
+            (
+                GgmlType::PTQ1_0,
+                GgmlType::PTQ1_0,
+                GgmlType::PTQ1_0,
+                128,
+                128,
+            ),
+            (GgmlType::NVFP4, GgmlType::NVFP4, GgmlType::PTQ1_0, 192, 128),
         ];
         for (gate_ty, up_ty, down_ty, e_dim, ffe_dim) in cases {
             let spec =
@@ -3370,6 +3485,48 @@ mod tests {
             if gate_ty == GgmlType::IQ3_S {
                 assert_eq!((gate_row_bytes, layout.row_words_embd), (220, 55));
                 assert_eq!((down_row_bytes, layout.row_words_ff), (330, 83));
+            }
+            if gate_ty == GgmlType::TQ1_0 && e_dim == 512 {
+                assert_eq!((gate_row_bytes, layout.row_words_embd), (108, 27));
+            }
+            if gate_ty == GgmlType::TQ1_0 && e_dim == 768 {
+                assert_eq!((gate_row_bytes, layout.row_words_embd), (162, 41));
+            }
+            if gate_ty == GgmlType::TQ1_0 && e_dim == 256 {
+                assert_eq!((gate_row_bytes, layout.row_words_embd), (54, 14));
+            }
+            if gate_ty == GgmlType::TQ2_0 && e_dim == 768 {
+                assert_eq!((gate_row_bytes, layout.row_words_embd), (198, 50));
+            }
+            if down_ty == GgmlType::TQ2_0 && ffe_dim == 768 {
+                assert_eq!((down_row_bytes, layout.row_words_ff), (198, 50));
+            }
+            if down_ty == GgmlType::TQ2_0 && ffe_dim == 256 {
+                assert_eq!((down_row_bytes, layout.row_words_ff), (66, 17));
+            }
+            if gate_ty == GgmlType::NVFP4 && e_dim == 512 {
+                assert_eq!((gate_row_bytes, layout.row_words_embd), (288, 72));
+            }
+            if gate_ty == GgmlType::NVFP4 && e_dim == 192 {
+                assert_eq!((gate_row_bytes, layout.row_words_embd), (108, 27));
+            }
+            if down_ty == GgmlType::NVFP4 && ffe_dim == 768 {
+                assert_eq!((down_row_bytes, layout.row_words_ff), (432, 108));
+            }
+            if down_ty == GgmlType::NVFP4 && ffe_dim == 128 {
+                assert_eq!((down_row_bytes, layout.row_words_ff), (28, 7));
+            }
+            if gate_ty == GgmlType::PTQ1_0 && e_dim == 512 {
+                assert_eq!((gate_row_bytes, layout.row_words_embd), (112, 28));
+            }
+            if gate_ty == GgmlType::PTQ1_0 && e_dim == 128 {
+                assert_eq!((gate_row_bytes, layout.row_words_embd), (28, 7));
+            }
+            if down_ty == GgmlType::PTQ1_0 && ffe_dim == 768 {
+                assert_eq!((down_row_bytes, layout.row_words_ff), (168, 42));
+            }
+            if down_ty == GgmlType::PTQ1_0 && ffe_dim == 128 {
+                assert_eq!((down_row_bytes, layout.row_words_ff), (28, 7));
             }
             let gate_stride = layout.row_words_embd as usize * 4;
             let down_stride = layout.row_words_ff as usize * 4;

@@ -29,10 +29,11 @@ process env mutation); CLI help documents pool-only budget + separately budgeted
 **2B-2 implementation status:** implemented as specified below: `MoeCachePlan.layer_aligned/layer_blocks` with dedicated slot==key complete cache
 and legacy equal-split fallback; `moe_route.wgsl` (one WG/token, shared arrays <=512 experts/topk
 <=64, host-identical NaN/+inf/-inf semantics, lower-index tie-break, 4-section route buffer);
-`MoeDevParams`/`MoeRouteParams` 64 B offsets; `gate_up_dev`/`down_dev` for all 24 raw + 3
+`MoeDevParams`/`MoeRouteParams` 64 B offsets; `gate_up_dev`/`down_dev` for all 28 raw + 3
 packed shaders (the six original raw types, low-bit Q2_K/Q3_K/MXFP4/IQ2_XXS/IQ2_XS/IQ2_S/
-IQ4_XS/IQ1_S/IQ1_M, and batch-2 Q4_1/Q5_1/Q8_1/Q8_K/Q2_0/Q1_0/IQ4_NL/IQ3_XXS/IQ3_S, with IQ
-lookups in a binding-6 read-only table buffer); `MoeFastPath::{Auto,Off}` (`--moe-fast-path`, `LOKI_MOE_FAST_PATH`, `EngineOptions`,
+IQ4_XS/IQ1_S/IQ1_M, batch-2 Q4_1/Q5_1/Q8_1/Q8_K/Q2_0/Q1_0/IQ4_NL/IQ3_XXS/IQ3_S, and batch-3
+TQ1_0/TQ2_0/NVFP4/PTQ1_0; IQ lookups use a binding-6 read-only table buffer, batch-3 needs no
+table entries); `MoeFastPath::{Auto,Off}` (`--moe-fast-path`, `LOKI_MOE_FAST_PATH`, `EngineOptions`,
 `ServerConfig`, `/props.moe_fast_path`, bench `--fast-path`; serde lowercase `"auto"`/`"off"`);
 single-encoder/submit solo + batch fast paths with `fast_layers/calls/submits` counters and fast
 hits folded into cache hits; planner scratch accounts for the 4-section route buffer and
@@ -43,8 +44,8 @@ the Pass-1 stats read (H1 WAR race fix), removes dead scratch, guards route writ
 `fast_plan_eligible`/`moe_fast_dims_ok` so unsupported dims never publish `fast_ready`, with
 fast-path tests asserting exact counters for batch prefill chunks, per-token decode, verify
 prefix/rows, and target prefill in all-family/raw tests. Measured synthetic RTX 4080
-fast-vs-legacy worst logit diff 4.334e-4 across all 41 storage cases (24 raw incl. low-bit +
-batch-2, 4 odd-block Q2_0/Q1_0 fixtures, 10 mixed, 3 packed) x f16/int8 KV (route
+fast-vs-legacy worst logit diff 4.334e-4 across all 58 storage cases (28 raw incl. low-bit +
+batch-2 + batch-3, 4 batch-3 multi-block solo fixtures, 10 odd-block fixtures, 13 mixed, 3 packed) x f16/int8 KV (route
 weights 2.98e-8 edge / 5.96e-8 boundaries+stress; solo ~3.6e-7); fast-vs-fast bit-exact across
 1/2-shard layer-aligned layouts; see `docs/MOE_GPU.md` Phase 2B-2 section for bench numbers and
 contract. **2C (layer-pinned partial fast path, MoE MD batching,
@@ -222,14 +223,15 @@ identical; release bench numbers synthetic-labeled.
   `MoePerfStats` fast counters; `/props` flag echo; test helpers pass `Off` so existing
   bit-exact tests keep proving legacy path unchanged; new fast tests (`Auto`): route kernel
   cases, fast-vs-legacy logits tolerance/tokens, fast-vs-fast bit-exact across shard layouts,
-  all 9 original storage families (now 41 cases incl. 24 raw solo types: six original + nine low-bit +
-  nine batch-2, 4 odd-block Q2_0/Q1_0 fixtures, 10 mixed pairs, 3 packed),
+  all 9 original storage families (now 58 cases incl. 28 raw solo types: six original + nine low-bit +
+  nine batch-2 + four batch-3, 4 batch-3 multi-block solo fixtures, 10 odd-block fixtures, 13 mixed pairs, 3 packed),
 KV f16/int8, hybrid, verify rows, chunked prefill, multi-slot
   concurrent fast, poison fail-stop.
 - **Planner:** update MoE scratch accounting for 4-section route buffer and fast params bytes
   `(1 + 5*gpu_layers) * MAX_UNIFORM_ALIGNMENT_BYTES`; update lower-bound tests. Low-bit and
   batch-2 add the shared 33,920-byte IQ2/IQ1/IQ3 lookup-table buffer once in `aux_bytes`
-  (`MOE_RAW_TABLES_BYTES`; 8,480 u32 words).
+  (`MOE_RAW_TABLES_BYTES`; 8,480 u32 words); batch-3 adds no table regions (same 8,480 words /
+  33,920 B).
 
 ### 2C deferred (not now)
 Layer-pinned partial fast path (pinned layers in layer-aligned static blocks, remaining cache

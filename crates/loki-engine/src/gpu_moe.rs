@@ -570,6 +570,10 @@ fn raw_shader_source(ty: RawQuantType) -> &'static str {
         RawQuantType::IQ4_NL => include_str!("shaders/moe_raw_iq4_nl.wgsl"),
         RawQuantType::IQ3_XXS => include_str!("shaders/moe_raw_iq3_xxs.wgsl"),
         RawQuantType::IQ3_S => include_str!("shaders/moe_raw_iq3_s.wgsl"),
+        RawQuantType::TQ1_0 => include_str!("shaders/moe_raw_tq1_0.wgsl"),
+        RawQuantType::TQ2_0 => include_str!("shaders/moe_raw_tq2_0.wgsl"),
+        RawQuantType::NVFP4 => include_str!("shaders/moe_raw_nvfp4.wgsl"),
+        RawQuantType::PTQ1_0 => include_str!("shaders/moe_raw_ptq1_0.wgsl"),
     }
 }
 
@@ -4458,6 +4462,71 @@ mod tests_audit {
     }
 
     #[test]
+    fn moe_raw_batch3_shader_sources_and_constants_are_wired() {
+        use crate::moe_cache::RawQuantType;
+        // Batch-3 raw types need no binding-6 lookup tables: ternary trits are
+        // computed arithmetically (quant.rs::trit_value / pow3) and NVFP4 uses
+        // the embedded 16-entry E2M1 table plus the quant.rs UE4M3 scale math.
+        // Each shader must expose the four entry points, keep the 256-thread
+        // 8-row layout, carry the u16_at sh==8 fast case and declare no *_OFF
+        // table constants; the shared table buffer size is unchanged.
+        assert_eq!(MOE_RAW_IQ2_TABLE_WORDS, 8_480);
+        assert_eq!(MOE_RAW_TABLES_BYTES, 33_920);
+        for (ty, needle) in [
+            (RawQuantType::TQ1_0, "fn trit_value("),
+            (RawQuantType::TQ2_0, "fn dot8_pair("),
+            (RawQuantType::NVFP4, "fn ue4m3_scale("),
+            (RawQuantType::PTQ1_0, "fn trit_value("),
+        ] {
+            let src = raw_shader_source(ty);
+            for entry in ["fn gate_up(", "fn down(", "fn gate_up_dev(", "fn down_dev("] {
+                assert!(src.contains(entry), "{ty:?}: missing `{entry}`");
+            }
+            assert_eq!(
+                src.matches("@compute @workgroup_size(256)").count(),
+                4,
+                "{ty:?}: entry point workgroup sizes"
+            );
+            assert!(src.contains("sh == 8u"), "{ty:?}: u16_at sh==8 case");
+            assert!(src.contains("unpack2x16float"), "{ty:?}: f16 decode");
+            assert!(src.contains(needle), "{ty:?}: missing `{needle}`");
+            assert!(
+                !src.contains("_OFF"),
+                "{ty:?}: batch-3 shader must not carry table offsets"
+            );
+            assert!(
+                !src.contains("@group(0) @binding(6)"),
+                "{ty:?}: batch-3 shader must not bind the IQ table"
+            );
+        }
+        // Exact block strides embedded in each shader's byte addressing match
+        // RawQuantType block sizes/bytes (quant.rs layout constants).
+        for (ty, block_bytes, needle) in [
+            (RawQuantType::TQ1_0, 54usize, "bo = b * 54u"),
+            (RawQuantType::TQ2_0, 66, "bo = b * 66u"),
+            (RawQuantType::NVFP4, 36, "bo = b * 36u"),
+            (RawQuantType::PTQ1_0, 28, "bo = b * 28u"),
+        ] {
+            assert_eq!(ty.block_bytes(), block_bytes, "{ty:?} block bytes");
+            let src = raw_shader_source(ty);
+            // Each dot helper computes the block byte offset from the block
+            // index with the exact raw block size (pair + single row).
+            assert!(
+                src.matches(needle).count() == 2,
+                "{ty:?}: expected two `{needle}` sites"
+            );
+        }
+        // Every supported raw type has a wired shader source with both host
+        // entry points (28 total after batch-3).
+        assert_eq!(RawQuantType::ALL.len(), 28);
+        for ty in RawQuantType::ALL {
+            let src = raw_shader_source(ty);
+            assert!(src.contains("fn gate_up("), "{ty:?}: gate_up missing");
+            assert!(src.contains("fn down("), "{ty:?}: down missing");
+        }
+    }
+
+    #[test]
     fn gpu_production_device_create_and_release_smoke() {
         if skip("gpu_production_device_create_and_release_smoke") {
             return;
@@ -4920,7 +4989,11 @@ mod tests_raw {
     // also includes odd-block padded rows for Q2_0/Q1_0: 3-block rows
     // (e=192/ffe=384: 54 B -> 14 words = 56 B with 2 B zero padding) and
     // 1-block rows (e=64/ffe=128: 18 B -> 5 words = 20 B with 2 B padding).
-    pub(super) const RAW_CASES: [(&str, GgmlType, GgmlType, usize, usize); 39] = [
+    // Batch-3 adds TQ1_0/TQ2_0/NVFP4/PTQ1_0 multi-block and odd-block rows
+    // (TQ1_0 54 B -> 14 words/block 1, 162 B -> 41 words/3 blocks; TQ2_0
+    // 66 B -> 17 words/1 block, 198 B -> 50 words/3 blocks; NVFP4 36 B exact
+    // (9 words/block); PTQ1_0 28 B exact (7 words/block)).
+    pub(super) const RAW_CASES: [(&str, GgmlType, GgmlType, usize, usize); 52] = [
         ("raw-q4k", GgmlType::Q4_K, GgmlType::Q4_K, 512, 768),
         ("raw-q5k", GgmlType::Q5_K, GgmlType::Q5_K, 512, 768),
         ("raw-q6k", GgmlType::Q6_K, GgmlType::Q6_K, 512, 768),
@@ -5068,6 +5141,75 @@ mod tests_raw {
             GgmlType::Q2_0,
             GgmlType::Q1_0,
             64,
+            128,
+        ),
+        // Batch-3 types: TQ1_0 (256-value, 54 B), TQ2_0 (256-value, 66 B),
+        // NVFP4 (64-value, 36 B), PTQ1_0 (128-value, 28 B). Multi-block rows
+        // at e=512/ffe=768: TQ1_0 2/3 blocks = 108 B=27 w / 162 B -> 41 w;
+        // TQ2_0 132 B=33 w / 198 B -> 50 w; NVFP4 8/12 blocks = 288 B=72 w /
+        // 432 B=108 w; PTQ1_0 4/6 blocks = 112 B=28 w / 168 B=42 w.
+        ("raw-tq1_0", GgmlType::TQ1_0, GgmlType::TQ1_0, 512, 768),
+        ("raw-tq2_0", GgmlType::TQ2_0, GgmlType::TQ2_0, 512, 768),
+        ("raw-nvfp4", GgmlType::NVFP4, GgmlType::NVFP4, 512, 768),
+        ("raw-ptq1_0", GgmlType::PTQ1_0, GgmlType::PTQ1_0, 512, 768),
+        (
+            "raw-mixed-tq1_0-ptq1_0",
+            GgmlType::TQ1_0,
+            GgmlType::PTQ1_0,
+            512,
+            768,
+        ),
+        (
+            "raw-mixed-nvfp4-tq2_0",
+            GgmlType::NVFP4,
+            GgmlType::TQ2_0,
+            512,
+            768,
+        ),
+        (
+            "raw-mixed-ptq1_0-nvfp4",
+            GgmlType::PTQ1_0,
+            GgmlType::NVFP4,
+            512,
+            768,
+        ),
+        // Odd-block rows: TQ1_0 3 blocks 162->164 B (41 w) / 1 block 54->56 B
+        // (14 w); TQ2_0 3 blocks 198->200 B (50 w) / 1 block 66->68 B (17 w);
+        // NVFP4 3 blocks 108 B (27 w); PTQ1_0 1 block 28 B (7 w).
+        (
+            "raw-tq1_0-3blk-odd",
+            GgmlType::TQ1_0,
+            GgmlType::TQ1_0,
+            768,
+            768,
+        ),
+        (
+            "raw-tq2_0-3blk-odd",
+            GgmlType::TQ2_0,
+            GgmlType::TQ2_0,
+            768,
+            768,
+        ),
+        (
+            "raw-mixed-tq1_0-tq2_0-1blk-odd",
+            GgmlType::TQ1_0,
+            GgmlType::TQ2_0,
+            256,
+            256,
+        ),
+        (
+            "raw-ptq1_0-1blk",
+            GgmlType::PTQ1_0,
+            GgmlType::PTQ1_0,
+            128,
+            128,
+        ),
+        ("raw-nvfp4-3blk", GgmlType::NVFP4, GgmlType::NVFP4, 192, 192),
+        (
+            "raw-mixed-nvfp4-ptq1_0-odd",
+            GgmlType::NVFP4,
+            GgmlType::PTQ1_0,
+            192,
             128,
         ),
     ];
@@ -7583,6 +7725,10 @@ mod tests_ring {
                 ("iq4_nl", GgmlType::IQ4_NL),
                 ("iq3_xxs", GgmlType::IQ3_XXS),
                 ("iq3_s", GgmlType::IQ3_S),
+                ("tq1_0", GgmlType::TQ1_0),
+                ("tq2_0", GgmlType::TQ2_0),
+                ("nvfp4", GgmlType::NVFP4),
+                ("ptq1_0", GgmlType::PTQ1_0),
             ] {
                 let spec = TinyMoeSpec::raw_moe("qwen3moe", ty, ty, ty);
                 let (gguf, cfg) =
@@ -7705,6 +7851,67 @@ mod tests_ring {
                     GgmlType::Q2_0,
                     GgmlType::Q1_0,
                     64,
+                    128,
+                ),
+                ("raw-tq1_0", GgmlType::TQ1_0, GgmlType::TQ1_0, 512, 768),
+                ("raw-tq2_0", GgmlType::TQ2_0, GgmlType::TQ2_0, 512, 768),
+                ("raw-nvfp4", GgmlType::NVFP4, GgmlType::NVFP4, 512, 768),
+                ("raw-ptq1_0", GgmlType::PTQ1_0, GgmlType::PTQ1_0, 512, 768),
+                (
+                    "raw-mixed-tq1_0-ptq1_0",
+                    GgmlType::TQ1_0,
+                    GgmlType::PTQ1_0,
+                    512,
+                    768,
+                ),
+                (
+                    "raw-mixed-nvfp4-tq2_0",
+                    GgmlType::NVFP4,
+                    GgmlType::TQ2_0,
+                    512,
+                    768,
+                ),
+                (
+                    "raw-mixed-ptq1_0-nvfp4",
+                    GgmlType::PTQ1_0,
+                    GgmlType::NVFP4,
+                    512,
+                    768,
+                ),
+                (
+                    "raw-tq1_0-3blk-odd",
+                    GgmlType::TQ1_0,
+                    GgmlType::TQ1_0,
+                    768,
+                    768,
+                ),
+                (
+                    "raw-tq2_0-3blk-odd",
+                    GgmlType::TQ2_0,
+                    GgmlType::TQ2_0,
+                    768,
+                    768,
+                ),
+                (
+                    "raw-mixed-tq1_0-tq2_0-1blk-odd",
+                    GgmlType::TQ1_0,
+                    GgmlType::TQ2_0,
+                    256,
+                    256,
+                ),
+                (
+                    "raw-ptq1_0-1blk",
+                    GgmlType::PTQ1_0,
+                    GgmlType::PTQ1_0,
+                    128,
+                    128,
+                ),
+                ("raw-nvfp4-3blk", GgmlType::NVFP4, GgmlType::NVFP4, 192, 192),
+                (
+                    "raw-mixed-nvfp4-ptq1_0-odd",
+                    GgmlType::NVFP4,
+                    GgmlType::PTQ1_0,
+                    192,
                     128,
                 ),
             ] {
@@ -9079,6 +9286,10 @@ mod tests_ring {
                 ("iq4_nl", GgmlType::IQ4_NL),
                 ("iq3_xxs", GgmlType::IQ3_XXS),
                 ("iq3_s", GgmlType::IQ3_S),
+                ("tq1_0", GgmlType::TQ1_0),
+                ("tq2_0", GgmlType::TQ2_0),
+                ("nvfp4", GgmlType::NVFP4),
+                ("ptq1_0", GgmlType::PTQ1_0),
             ] {
                 let spec = TinyMoeSpec::raw_moe("qwen3moe", ty, ty, ty);
                 let (gguf, cfg) =
@@ -9162,7 +9373,11 @@ mod tests_ring {
             }
 
             // Representative int8-KV hybrid fast snapshot restore + poison.
-            for (tag, ty) in [("iq2_xxs", GgmlType::IQ2_XXS), ("iq1_m", GgmlType::IQ1_M)] {
+            for (tag, ty) in [
+                ("iq2_xxs", GgmlType::IQ2_XXS),
+                ("iq1_m", GgmlType::IQ1_M),
+                ("nvfp4", GgmlType::NVFP4),
+            ] {
                 let kv8 = KvCacheType::Int8;
                 let spec = TinyMoeSpec::raw_moe("qwen3moe", ty, ty, ty);
                 let (gguf, cfg) =
