@@ -36,6 +36,10 @@ pub(crate) struct TinyMoeSpec {
     pub qk_norm: bool,
     /// Adds an `ffn_gate_shexp.weight` tensor (expected to be rejected).
     pub shared_expert: bool,
+    /// Builds a SentencePiece byte-token vocabulary (`<0x00>`..) so text prompts
+    /// can be encoded by the CLI/engine for synthetic benchmark fixtures.
+    /// Requires `n_vocab <= 256`.
+    pub byte_vocab: bool,
     pub seed: u64,
 }
 
@@ -60,6 +64,7 @@ impl TinyMoeSpec {
             source_ty,
             qk_norm: arch == "qwen3moe",
             shared_expert: false,
+            byte_vocab: false,
             seed: 0x5EED_1234,
         }
     }
@@ -189,25 +194,52 @@ fn build_tiny_moe_gguf(spec: &TinyMoeSpec) -> Result<Vec<u8>, String> {
         format!("{arch}.expert_feed_forward_length"),
         Value::U32(ffe as u32),
     );
-    // Minimal GPT-2 style tokenizer metadata so Engine::load can build a tokenizer.
-    b.add_metadata(
-        "tokenizer.ggml.tokens",
-        str_array((0..spec.n_vocab).map(|i| format!("t{i}")).collect()),
-    );
-    b.add_metadata(
-        "tokenizer.ggml.scores",
-        Value::Array {
-            ty: 6,
-            values: (0..spec.n_vocab).map(|_| Value::F32(0.0)).collect(),
-        },
-    );
-    b.add_metadata(
-        "tokenizer.ggml.token_type",
-        Value::Array {
-            ty: 5,
-            values: (0..spec.n_vocab).map(|_| Value::I32(1)).collect(),
-        },
-    );
+    // Minimal tokenizer metadata so Engine::load can build a tokenizer.
+    if spec.byte_vocab {
+        assert!(
+            spec.n_vocab <= 256,
+            "byte_vocab requires n_vocab <= 256 (got {})",
+            spec.n_vocab
+        );
+        b.add_metadata("tokenizer.ggml.model", Value::String("llama".to_string()));
+        b.add_metadata(
+            "tokenizer.ggml.tokens",
+            str_array((0..spec.n_vocab).map(|i| format!("<0x{i:02x}>")).collect()),
+        );
+        b.add_metadata(
+            "tokenizer.ggml.scores",
+            Value::Array {
+                ty: 6,
+                values: (0..spec.n_vocab).map(|_| Value::F32(0.0)).collect(),
+            },
+        );
+        b.add_metadata(
+            "tokenizer.ggml.token_type",
+            Value::Array {
+                ty: 5,
+                values: (0..spec.n_vocab).map(|_| Value::I32(6)).collect(),
+            },
+        );
+    } else {
+        b.add_metadata(
+            "tokenizer.ggml.tokens",
+            str_array((0..spec.n_vocab).map(|i| format!("t{i}")).collect()),
+        );
+        b.add_metadata(
+            "tokenizer.ggml.scores",
+            Value::Array {
+                ty: 6,
+                values: (0..spec.n_vocab).map(|_| Value::F32(0.0)).collect(),
+            },
+        );
+        b.add_metadata(
+            "tokenizer.ggml.token_type",
+            Value::Array {
+                ty: 5,
+                values: (0..spec.n_vocab).map(|_| Value::I32(1)).collect(),
+            },
+        );
+    }
 
     let add_f32_tensor =
         |b: &mut GgufBuilder, name: &str, dims: &[u64], values: &[f32]| -> Result<(), String> {
@@ -332,6 +364,20 @@ pub(crate) fn write_tiny_moe_model_in_memory(
     let cfg = ModelConfig::from_gguf(&gguf)
         .unwrap_or_else(|e| panic!("failed to read tiny MoE config '{tag}': {e}"));
     (gguf, cfg)
+}
+
+/// Write a synthetic tiny MoE GGUF to an explicit path (benchmark fixtures).
+pub(crate) fn write_tiny_moe_model_to(path: &std::path::Path, spec: &TinyMoeSpec) {
+    let bytes = build_tiny_moe_gguf(spec).unwrap_or_else(|e| {
+        panic!(
+            "failed to build tiny MoE fixture at {}: {e}",
+            path.display()
+        )
+    });
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, bytes).unwrap();
 }
 
 /// Write a synthetic tiny MoE GGUF to a fresh temp directory.

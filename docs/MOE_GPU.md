@@ -46,8 +46,10 @@ token(s) ──► GPU embedding / attention layers ──► GPU router matvec 
   then groups `(token, expert)` pairs by ascending expert and ascending token within a group.
   `token_ids` is in grouped pair order; `pair_of`/`weights` are indexed `[token*topk + rank]`;
   `groups` lists non-empty experts with contiguous `pair_start .. pair_start + pair_len`.
-- The CPU `forward.rs` MoE block now calls `route_logits`, so CPU and GPU share the exact same
-  routing rule. GPU logits are copied to the host and routed by `plan_layer_routes`.
+- The CPU `forward.rs` MoE path shares the exact same routing rule: single-token decode calls
+  `route_logits`, while the grouped batch prefill/verify/hybrid-prefix path (`cpu_moe.rs`, see
+  `docs/MOE_CPU.md`) calls `plan_layer_routes` on exact batched router logits. GPU logits are
+  copied to the host and routed by `plan_layer_routes`.
 
 ### 2. Expert slot layout, cache plan, LRU, packing (`crates/loki-engine/src/moe_cache.rs`)
 
@@ -271,7 +273,9 @@ solo decode (`forward_moe_core`) and batch prefill/verify (`moe_batch_layers`) a
 - No real-architecture MoE adapters yet: shared experts, sigmoid/group-limited routing, MLA, dense
   lead layers, per-layer expert widths, expert scales, etc. `qwen3moe` and `mixtral` top-k routing
   only.
-- No CPU MoE AVX2/batched-prefill optimizations; CPU MoE prefill remains token-by-token.
+- CPU MoE optimizations are tracked separately in `docs/MOE_CPU.md` (landed on `feat/cpu-moe`:
+  bit-exact grouped-token batch prefill/verify/hybrid-prefix + fused gate+up/down decode, synthetic
+  fixtures only; real-model benchmarks deferred). The GPU MoE Phase 1 path itself is unchanged.
 - MoE + paged KV not supported in Phase 1; MD/coordinator is disabled for MoE.
 
 ## Honest performance expectations
@@ -287,7 +291,8 @@ claims are made for real target models yet — they are not downloaded. Syntheti
 measurements (if any) are only smoke indicators and are labeled as synthetic in the test report;
 they are not representative of 35B-class MoE performance. Phase 2 levers: raw-quant WGSL expert
 kernels, device-side routing + slot table, MD batching, prefetch/prediction, LFU/pinning, disk
-tier via `loki-io`, CPU MoE optimizations.
+tier via `loki-io`, real-model benchmarks (CPU MoE grouped batch/fused decode has landed separately
+on `feat/cpu-moe`, see `docs/MOE_CPU.md`).
 
 ## Test coverage (Phase 1)
 
