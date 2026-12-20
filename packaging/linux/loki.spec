@@ -28,7 +28,7 @@ Name:           loki
 Version:        %{loki_version}
 Release:        %{loki_release}%{?dist}
 Summary:        Pure-Rust GGUF LLM inference engine, server and CLI
-License:        Apache-2.0
+License:        MIT
 URL:            https://github.com/loki-infer/loki
 
 %description

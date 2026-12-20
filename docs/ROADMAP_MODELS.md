@@ -160,7 +160,7 @@ unchanged.
 
 | Model | Status | Notes |
 |---|---|---|
-| **DeepSeek** (already downloaded) | inspect when ready | Earlier known blocker: DeepSeek-V4.1 / `.ninfer` custom format needs inspection; do not claim support until metadata/format confirmed. |
+| **DeepSeek** (already downloaded) | inspect when ready | Earlier known blocker: DeepSeek-V4.1 / custom runtime artifact format needs inspection; do not claim support until metadata/format confirmed. |
 | **MiMo-V2.6-Flash** | downloading | Inspect arch, quant types, MoE layout, tokenizer, context length; GPU MoE Phase 1 + Phase 2A/2B-1 raw kernels/upload ring + bit-exact grouped/batched CPU MoE exist (synthetic-verified only). |
 | **MiniMax-M3.1-Flash** | downloading | Inspect arch, quant types, tokenizer, context length. |
 | **GLM-5.3-Flash** | downloading | Inspect arch, quant types, MoE layout, tokenizer, context length. |
@@ -169,7 +169,7 @@ unchanged.
 ## First steps when files arrive
 1. Locate files (e.g. `E:\loki\models` currently has only Qwen2.5-0.5B, Qwen3-0.6B, SmolLM2-135M;
    downloads may land in `%USERPROFILE%\Downloads`, HF cache, or another drive).
-2. Inspect actual format: GGUF vs safetensors vs custom (`.ninfer`, etc.); read GGUF metadata
+2. Inspect actual format: GGUF vs safetensors vs custom runtime artifacts; read GGUF metadata
    (architecture, layers, experts, n_expert_used/top-k, shared experts, expert intermediate
    sizes, head dims, quant types, tokenizer, context).
 3. Map gaps against Loki's supported archs (`llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`,
