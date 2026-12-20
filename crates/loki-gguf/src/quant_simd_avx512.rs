@@ -1150,14 +1150,20 @@ unsafe fn dot_f32(row: &[u8], x: &[f32]) -> f32 {
         );
         i += 64;
     }
-    let mut total = sum4_512(a0, a1, a2, a3);
+    // Masked 16-lane remainder vectors (covers the 1..63 tail without scalar work).
     while i < n {
-        let off = i * 4;
-        let v = f32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
-        total += v * x[i];
-        i += 1;
+        let lanes = (n - i).min(16);
+        let mask: __mmask16 = if lanes == 16 {
+            0xFFFF
+        } else {
+            (1u16 << lanes) - 1
+        };
+        let rv = _mm512_maskz_loadu_ps(mask, rp.add(i));
+        let xv = _mm512_maskz_loadu_ps(mask, xp.add(i));
+        a0 = _mm512_fmadd_ps(rv, xv, a0);
+        i += lanes;
     }
-    total
+    sum4_512(a0, a1, a2, a3)
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
@@ -1186,14 +1192,20 @@ unsafe fn dot_f16(row: &[u8], x: &[f32]) -> f32 {
         chunk!(48, a3);
         i += 64;
     }
-    let mut total = sum4_512(a0, a1, a2, a3);
     while i < n {
-        let off = i * 2;
-        let v = f16_to_f32(u16::from_le_bytes([row[off], row[off + 1]]));
-        total += v * x[i];
-        i += 1;
+        let lanes = (n - i).min(16);
+        let mask: __mmask16 = if lanes == 16 {
+            0xFFFF
+        } else {
+            (1u16 << lanes) - 1
+        };
+        let h = _mm256_maskz_loadu_epi16(mask, rp.add(i * 2) as *const i16);
+        let rv = _mm512_cvtph_ps(h);
+        let xv = _mm512_maskz_loadu_ps(mask, xp.add(i));
+        a0 = _mm512_fmadd_ps(rv, xv, a0);
+        i += lanes;
     }
-    total
+    sum4_512(a0, a1, a2, a3)
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
@@ -1223,14 +1235,21 @@ unsafe fn dot_bf16(row: &[u8], x: &[f32]) -> f32 {
         chunk!(48, a3);
         i += 64;
     }
-    let mut total = sum4_512(a0, a1, a2, a3);
     while i < n {
-        let off = i * 2;
-        let bits = (u16::from_le_bytes([row[off], row[off + 1]]) as u32) << 16;
-        total += f32::from_bits(bits) * x[i];
-        i += 1;
+        let lanes = (n - i).min(16);
+        let mask: __mmask16 = if lanes == 16 {
+            0xFFFF
+        } else {
+            (1u16 << lanes) - 1
+        };
+        let h = _mm256_maskz_loadu_epi16(mask, rp.add(i * 2) as *const i16);
+        let bits = _mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(h));
+        let rv = _mm512_castsi512_ps(bits);
+        let xv = _mm512_maskz_loadu_ps(mask, xp.add(i));
+        a0 = _mm512_fmadd_ps(rv, xv, a0);
+        i += lanes;
     }
-    total
+    sum4_512(a0, a1, a2, a3)
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
@@ -1259,12 +1278,20 @@ unsafe fn dot_i8(row: &[u8], x: &[f32]) -> f32 {
         chunk!(48, a3);
         i += 64;
     }
-    let mut total = sum4_512(a0, a1, a2, a3);
     while i < n {
-        total += (row[i] as i8 as f32) * x[i];
-        i += 1;
+        let lanes = (n - i).min(16);
+        let mask: __mmask16 = if lanes == 16 {
+            0xFFFF
+        } else {
+            (1u16 << lanes) - 1
+        };
+        let bytes = _mm_maskz_loadu_epi8(mask, rp.add(i) as *const i8);
+        let rv = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(bytes));
+        let xv = _mm512_maskz_loadu_ps(mask, xp.add(i));
+        a0 = _mm512_fmadd_ps(rv, xv, a0);
+        i += lanes;
     }
-    total
+    sum4_512(a0, a1, a2, a3)
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
@@ -1293,14 +1320,20 @@ unsafe fn dot_i16(row: &[u8], x: &[f32]) -> f32 {
         chunk!(48, a3);
         i += 64;
     }
-    let mut total = sum4_512(a0, a1, a2, a3);
     while i < n {
-        let off = i * 2;
-        let v = i16::from_le_bytes([row[off], row[off + 1]]) as f32;
-        total += v * x[i];
-        i += 1;
+        let lanes = (n - i).min(16);
+        let mask: __mmask16 = if lanes == 16 {
+            0xFFFF
+        } else {
+            (1u16 << lanes) - 1
+        };
+        let h = _mm256_maskz_loadu_epi16(mask, rp.add(i * 2) as *const i16);
+        let rv = _mm512_cvtepi32_ps(_mm512_cvtepi16_epi32(h));
+        let xv = _mm512_maskz_loadu_ps(mask, xp.add(i));
+        a0 = _mm512_fmadd_ps(rv, xv, a0);
+        i += lanes;
     }
-    total
+    sum4_512(a0, a1, a2, a3)
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]
@@ -1329,14 +1362,20 @@ unsafe fn dot_i32(row: &[u8], x: &[f32]) -> f32 {
         chunk!(48, a3);
         i += 64;
     }
-    let mut total = sum4_512(a0, a1, a2, a3);
     while i < n {
-        let off = i * 4;
-        let v = i32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]) as f32;
-        total += v * x[i];
-        i += 1;
+        let lanes = (n - i).min(16);
+        let mask: __mmask16 = if lanes == 16 {
+            0xFFFF
+        } else {
+            (1u16 << lanes) - 1
+        };
+        let raw = _mm512_maskz_loadu_epi32(mask, rp.add(i * 4) as *const i32);
+        let rv = _mm512_cvtepi32_ps(raw);
+        let xv = _mm512_maskz_loadu_ps(mask, xp.add(i));
+        a0 = _mm512_fmadd_ps(rv, xv, a0);
+        i += lanes;
     }
-    total
+    sum4_512(a0, a1, a2, a3)
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")]

@@ -12,7 +12,7 @@ pub mod quantize;
 pub use builder::GgufBuilder;
 pub use quant::{
     dequantize_block, dequantize_row, dequantize_tensor, dot_row, f16_to_f32, f32_to_f16,
-    simd_backend, tensor_byte_len, GgmlType, QuantError, SimdBackend,
+    simd_backend, simd_backend_for, tensor_byte_len, GgmlType, QuantError, SimdBackend,
 };
 pub use quantize::{
     quantize_gguf, IncompatibleTensor, QuantRecipe, QuantTarget, QuantizeOptions, QuantizeReport,

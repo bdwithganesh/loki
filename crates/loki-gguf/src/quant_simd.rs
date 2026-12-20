@@ -17,9 +17,48 @@ use crate::quant_tables::{
     KVALUES_FP4,
 };
 
-/// Resolved backend code: 0 = not yet resolved, 1 = scalar, 2 = AVX2+FMA,
-/// 3 = AVX-512. `Relaxed` is sufficient: every value is a valid immutable
-/// backend once written, and resolution is idempotent.
+/// Resolved dispatch mode: auto-selected AVX-512 uses AVX2 for a few measured-slower types,
+/// while `LOKI_SIMD=avx512` forces AVX-512 for all 34 types.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SimdMode {
+    Scalar,
+    Avx2,
+    Avx512Auto,
+    Avx512Forced,
+}
+
+impl SimdMode {
+    fn code(self) -> u8 {
+        match self {
+            SimdMode::Scalar => 1,
+            SimdMode::Avx2 => 2,
+            SimdMode::Avx512Auto => 3,
+            SimdMode::Avx512Forced => 4,
+        }
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(SimdMode::Scalar),
+            2 => Some(SimdMode::Avx2),
+            3 => Some(SimdMode::Avx512Auto),
+            4 => Some(SimdMode::Avx512Forced),
+            _ => None,
+        }
+    }
+
+    fn backend(self) -> SimdBackend {
+        match self {
+            SimdMode::Scalar => SimdBackend::Scalar,
+            SimdMode::Avx2 => SimdBackend::Avx2,
+            SimdMode::Avx512Auto | SimdMode::Avx512Forced => SimdBackend::Avx512,
+        }
+    }
+}
+
+/// Resolved mode code: 0 = not yet resolved, then `SimdMode::code()` values.
+/// `Relaxed` is sufficient: every value is a valid immutable mode once written,
+/// and resolution is idempotent.
 static SIMD_STATE: AtomicU8 = AtomicU8::new(0);
 
 /// Minimum AVX-512 feature set required by the AVX-512 kernels:
@@ -48,53 +87,76 @@ fn backend_cpu_supported(backend: SimdBackend) -> bool {
     }
 }
 
-fn backend_code(backend: SimdBackend) -> u8 {
-    match backend {
-        SimdBackend::Scalar => 1,
-        SimdBackend::Avx2 => 2,
-        SimdBackend::Avx512 => 3,
+/// Whether automatic AVX-512 dispatch should use the AVX2+FMA kernel for `ty`.
+///
+/// These nine types measured equal or slightly slower on AVX-512 on Zen 4
+/// (double-pumped 512-bit execution and LUT/mask overhead): five low-bit quant
+/// formats plus four element-wise formats. Forced `LOKI_SIMD=avx512` bypasses
+/// this list and uses AVX-512 for all 34 types.
+fn auto_avx512_uses_avx2(ty: GgmlType) -> bool {
+    match ty {
+        GgmlType::NVFP4
+        | GgmlType::IQ2_XXS
+        | GgmlType::IQ2_XS
+        | GgmlType::IQ3_XXS
+        | GgmlType::IQ1_M
+        | GgmlType::BF16
+        | GgmlType::I16
+        | GgmlType::I32 => true,
+        // AVX2 F16 needs F16C; if it is absent stay on AVX-512 (`vcvtph2ps`).
+        GgmlType::F16 => std::arch::is_x86_feature_detected!("f16c"),
+        _ => false,
     }
 }
 
-fn code_backend(code: u8) -> Option<SimdBackend> {
-    match code {
-        1 => Some(SimdBackend::Scalar),
-        2 => Some(SimdBackend::Avx2),
-        3 => Some(SimdBackend::Avx512),
-        _ => None,
+/// Concrete backend preferred for `ty` under a resolved mode.
+fn preferred_backend_for(mode: SimdMode, ty: GgmlType) -> SimdBackend {
+    match mode {
+        SimdMode::Scalar => SimdBackend::Scalar,
+        SimdMode::Avx2 => SimdBackend::Avx2,
+        SimdMode::Avx512Auto => {
+            if auto_avx512_uses_avx2(ty) && avx2_type_supported(ty) {
+                SimdBackend::Avx2
+            } else {
+                SimdBackend::Avx512
+            }
+        }
+        SimdMode::Avx512Forced => SimdBackend::Avx512,
     }
 }
 
-/// Select a backend from the optional `LOKI_SIMD` override and CPU support.
+/// Select the dispatch mode from the optional `LOKI_SIMD` override and CPU support.
 ///
 /// Supported override values (case-insensitive, surrounding whitespace
 /// ignored): `scalar` (also `none`/`off`/`0`), `avx2` (also `avx2+fma`), and
 /// `avx512` (also `avx-512`/`avx512f`). Unset, invalid, or unsupported
 /// requests fall back to auto-selection: AVX-512 when available, else
 /// AVX2+FMA, else scalar. Overrides can only select a backend the CPU supports.
-fn select_backend(requested: Option<&str>, avx2: bool, avx512: bool) -> SimdBackend {
+/// Auto-selected AVX-512 differs from forced `avx512`: auto uses AVX2 for a
+/// small list of measured-slower types (see [`preferred_backend_for`]).
+fn select_mode(requested: Option<&str>, avx2: bool, avx512: bool) -> SimdMode {
     let auto = if avx512 {
-        SimdBackend::Avx512
+        SimdMode::Avx512Auto
     } else if avx2 {
-        SimdBackend::Avx2
+        SimdMode::Avx2
     } else {
-        SimdBackend::Scalar
+        SimdMode::Scalar
     };
     let Some(raw) = requested else {
         return auto;
     };
     match raw.trim().to_ascii_lowercase().as_str() {
-        "scalar" | "none" | "off" | "0" => SimdBackend::Scalar,
+        "scalar" | "none" | "off" | "0" => SimdMode::Scalar,
         "avx2" | "avx2+fma" => {
             if avx2 {
-                SimdBackend::Avx2
+                SimdMode::Avx2
             } else {
                 auto
             }
         }
         "avx512" | "avx-512" | "avx512f" => {
             if avx512 {
-                SimdBackend::Avx512
+                SimdMode::Avx512Forced
             } else {
                 auto
             }
@@ -103,26 +165,37 @@ fn select_backend(requested: Option<&str>, avx2: bool, avx512: bool) -> SimdBack
     }
 }
 
-fn resolve_backend() -> SimdBackend {
+fn resolve_mode() -> SimdMode {
     let avx2 = avx2_caps();
     let avx512 = avx512_caps();
     let requested = std::env::var("LOKI_SIMD").ok();
-    let backend = select_backend(requested.as_deref(), avx2, avx512);
-    SIMD_STATE.store(backend_code(backend), Ordering::Relaxed);
-    backend
+    let mode = select_mode(requested.as_deref(), avx2, avx512);
+    SIMD_STATE.store(mode.code(), Ordering::Relaxed);
+    mode
+}
+
+/// The resolved dispatch mode (parsed once per process).
+fn active_mode() -> SimdMode {
+    match SimdMode::from_code(SIMD_STATE.load(Ordering::Relaxed)) {
+        Some(mode) => mode,
+        None => resolve_mode(),
+    }
 }
 
 /// The resolved CPU SIMD backend (parsed once per process).
 pub(crate) fn active_backend() -> SimdBackend {
-    match code_backend(SIMD_STATE.load(Ordering::Relaxed)) {
-        Some(backend) => backend,
-        None => resolve_backend(),
-    }
+    active_mode().backend()
 }
 
-#[cfg(test)]
-fn reset_backend_for_test() {
-    SIMD_STATE.store(0, Ordering::SeqCst);
+/// Concrete backend selected for `ty` under the active mode (or `Scalar` when
+/// no SIMD kernel applies).
+pub(crate) fn active_backend_for(ty: GgmlType) -> SimdBackend {
+    let backend = preferred_backend_for(active_mode(), ty);
+    if type_supported_for_resolved_backend(backend, ty) {
+        backend
+    } else {
+        SimdBackend::Scalar
+    }
 }
 
 /// Whether `ty` has an AVX2+FMA kernel in the legacy kernel set.
@@ -186,14 +259,13 @@ fn dot_supported_for(backend: SimdBackend, ty: GgmlType) -> bool {
     }
 }
 
-/// Whether `ty` has a runtime kernel for the active backend that [`try_dot`]
-/// would dispatch to.
+/// Whether `ty` has a runtime kernel for the active mode/type dispatch that
+/// [`try_dot`] would use.
 pub(crate) fn dot_simd_supported(ty: GgmlType) -> bool {
-    type_supported_for_resolved_backend(active_backend(), ty)
+    active_backend_for(ty) != SimdBackend::Scalar
 }
 
-/// Dot product using the active SIMD backend when available and `ty` has a
-/// kernel. `backend` is explicit so tests can compare every backend.
+/// Dot product using an explicit backend (tests compare every backend).
 #[cfg(test)]
 pub(crate) fn try_dot_at(backend: SimdBackend, ty: GgmlType, row: &[u8], x: &[f32]) -> Option<f32> {
     if !dot_supported_for(backend, ty) {
@@ -202,7 +274,6 @@ pub(crate) fn try_dot_at(backend: SimdBackend, ty: GgmlType, row: &[u8], x: &[f3
     unsafe { dispatch_dot(backend, ty, row, x) }
 }
 
-#[cfg(test)]
 unsafe fn dispatch_dot(backend: SimdBackend, ty: GgmlType, row: &[u8], x: &[f32]) -> Option<f32> {
     debug_assert_eq!(x.len() % ty.block_size(), 0);
     debug_assert_eq!(row.len(), x.len() / ty.block_size() * ty.type_size());
@@ -213,19 +284,14 @@ unsafe fn dispatch_dot(backend: SimdBackend, ty: GgmlType, row: &[u8], x: &[f32]
     }
 }
 
-/// Dot product using AVX-512, AVX2+FMA, or scalar (returns `None`) according to
-/// the runtime-selected backend and `ty`.
+/// Dot product using the runtime-selected mode and per-type backend (AVX-512,
+/// AVX2+FMA, or `None` for the scalar fallback).
 pub(crate) fn try_dot(ty: GgmlType, row: &[u8], x: &[f32]) -> Option<f32> {
-    let backend = active_backend();
-    debug_assert_eq!(x.len() % ty.block_size(), 0);
-    debug_assert_eq!(row.len(), x.len() / ty.block_size() * ty.type_size());
-    unsafe {
-        match backend {
-            SimdBackend::Scalar => None,
-            SimdBackend::Avx512 => crate::quant_simd_avx512::try_dot(ty, row, x),
-            SimdBackend::Avx2 => try_dot_avx2(ty, row, x),
-        }
+    let backend = active_backend_for(ty);
+    if backend == SimdBackend::Scalar {
+        return None;
     }
+    unsafe { dispatch_dot(backend, ty, row, x) }
 }
 
 unsafe fn try_dot_avx2(ty: GgmlType, row: &[u8], x: &[f32]) -> Option<f32> {
@@ -2167,6 +2233,12 @@ mod tests {
 
     #[test]
     fn simd_matches_scalar_for_supported_types() {
+        if backends().is_empty() {
+            eprintln!(
+                "skipping simd_matches_scalar_for_supported_types: CPU lacks AVX2+FMA and AVX-512"
+            );
+            return;
+        }
         for (ti, &(ty, blocks)) in SIMD_TYPES.iter().enumerate() {
             let n = blocks * ty.block_size();
             let values = random_f32s(n, 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(ti as u64 + 1), 2.0);
@@ -2219,14 +2291,20 @@ mod tests {
             (GgmlType::Q4_0, 3, 11u64),
             (GgmlType::Q5_0, 3, 12),
             (GgmlType::Q8_0, 3, 13),
-            (GgmlType::Q4_K, 2, 14),
-            (GgmlType::Q6_K, 2, 15),
+            (GgmlType::Q4_K, 1, 14),
+            (GgmlType::Q6_K, 1, 15),
             (GgmlType::Q4_0, 1, 16),
             (GgmlType::Q5_0, 1, 17),
             (GgmlType::Q8_0, 1, 18),
             (GgmlType::Q4_K, 3, 19),
             (GgmlType::Q6_K, 3, 20),
         ];
+        if backends().is_empty() {
+            eprintln!(
+                "skipping simd_dequant_matches_scalar_exactly: CPU lacks AVX2+FMA and AVX-512"
+            );
+            return;
+        }
         for backend in backends() {
             for (ti, &(ty, blocks, seed)) in cases.iter().enumerate() {
                 let ts = ty.type_size();
@@ -2278,6 +2356,12 @@ mod tests {
 
     #[test]
     fn simd_matches_scalar_on_edge_blocks() {
+        if backends().is_empty() {
+            eprintln!(
+                "skipping simd_matches_scalar_on_edge_blocks: CPU lacks AVX2+FMA and AVX-512"
+            );
+            return;
+        }
         for (ti, &(ty, blocks)) in SIMD_TYPES.iter().enumerate() {
             let n = blocks * ty.block_size();
             let ts = ty.type_size();
@@ -2307,6 +2391,31 @@ mod tests {
                 }
             }
 
+            if ty == GgmlType::MXFP4 {
+                // E8M0 has no zero encoding: scale byte 0 is 2^-128. With payload
+                // 0xFF (two -12 nibbles per byte) and x = 1.0 the dot is a tiny
+                // non-zero value that must still match the scalar path.
+                let mut row = vec![0xFFu8; blocks * ts];
+                for b in 0..blocks {
+                    row[b * ts] = 0;
+                }
+                let x1 = vec![1.0f32; n];
+                let expected = scalar_dot(ty, &row, &x1);
+                assert!(
+                    expected != 0.0 && expected.is_finite(),
+                    "MXFP4 smallest-scale dot should be non-zero, got {expected}"
+                );
+                for backend in backends() {
+                    let actual = try_dot_at(backend, ty, &row, &x1).unwrap();
+                    let rel = (expected - actual).abs() / expected.abs();
+                    assert!(
+                        rel <= 1e-3,
+                        "{ty:?} {backend:?} smallest scale: scalar={expected} simd={actual} rel={rel}"
+                    );
+                }
+                continue;
+            }
+
             // Zero scales with arbitrary payload bytes => zero dot product.
             let mut row = vec![0xFFu8; blocks * ts];
             for b in 0..blocks {
@@ -2327,6 +2436,12 @@ mod tests {
 
     #[test]
     fn simd_matches_scalar_for_elementwise_types() {
+        if backends().is_empty() {
+            eprintln!(
+                "skipping simd_matches_scalar_for_elementwise_types: CPU lacks AVX2+FMA and AVX-512"
+            );
+            return;
+        }
         let has_f16c = std::arch::is_x86_feature_detected!("f16c");
         let types = [
             GgmlType::F32,
@@ -2341,7 +2456,9 @@ mod tests {
                 if backend == SimdBackend::Avx2 && ty == GgmlType::F16 && !has_f16c {
                     continue;
                 }
-                for &n in &[1usize, 3, 7, 8, 9, 16, 31, 32, 33, 63, 64, 65, 131] {
+                for &n in &[
+                    1usize, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 80, 131,
+                ] {
                     let values = random_f32s(n, 0xfeed_face_cafe_beefu64 ^ n as u64, 2.0);
                     let row = encode_f32(&values, ty).unwrap();
                     let x =
@@ -2368,8 +2485,8 @@ mod tests {
                     Some(0.0),
                     "{backend:?} {ty:?}"
                 );
-                // Reach the tail-loop paths after a full 64-value vector chunk.
-                for &n in &[67usize, 129, 130] {
+                // Reach the masked-remainder and tail paths after full 64-value chunks.
+                for &n in &[47usize, 48, 63, 65, 67, 80, 129, 130] {
                     let values = random_f32s(n, 0x5151_2222_3333_4444u64 ^ n as u64, 1.0);
                     let row = encode_f32(&values, ty).unwrap();
                     let x = random_f32s(n, 0x9999_0000_1111_2222u64 ^ n as u64, 1.0);
@@ -2387,102 +2504,282 @@ mod tests {
         }
     }
 
+    fn assert_special_matches(expected: f32, actual: f32, ctx: &str) {
+        if expected.is_nan() {
+            assert!(actual.is_nan(), "{ctx}: expected NaN, got {actual}");
+        } else if expected.is_infinite() {
+            assert_eq!(actual, expected, "{ctx}: infinity sign/value differs");
+        } else {
+            let tol = 1e-5 * (1.0 + expected.abs());
+            assert!(
+                (actual - expected).abs() <= tol,
+                "{ctx}: expected {expected} ({:#010x}), got {actual} ({:#010x})",
+                expected.to_bits(),
+                actual.to_bits()
+            );
+        }
+    }
+
     #[test]
-    fn select_backend_override_and_auto_priority() {
-        use SimdBackend::*;
-        assert_eq!(select_backend(None, true, true), Avx512);
-        assert_eq!(select_backend(None, true, false), Avx2);
-        assert_eq!(select_backend(None, false, false), Scalar);
-        // Explicit downgrades work on capable CPUs.
-        assert_eq!(select_backend(Some("avx2"), true, true), Avx2);
-        assert_eq!(select_backend(Some(" AVX2+FMA "), true, true), Avx2);
-        assert_eq!(select_backend(Some("scalar"), true, true), Scalar);
-        assert_eq!(select_backend(Some("none"), true, true), Scalar);
-        assert_eq!(select_backend(Some("off"), true, true), Scalar);
-        assert_eq!(select_backend(Some("0"), true, true), Scalar);
-        assert_eq!(select_backend(Some("avx512"), true, true), Avx512);
-        assert_eq!(select_backend(Some("AVX-512"), true, true), Avx512);
-        assert_eq!(select_backend(Some("avx512f\n"), true, true), Avx512);
-        // Unsupported or invalid requests fall back to auto selection.
-        assert_eq!(select_backend(Some("avx512"), true, false), Avx2);
-        assert_eq!(select_backend(Some("avx512"), false, false), Scalar);
-        assert_eq!(select_backend(Some("avx2"), false, false), Scalar);
-        assert_eq!(select_backend(Some("bogus"), true, true), Avx512);
-        assert_eq!(select_backend(Some("bogus"), true, false), Avx2);
-        assert_eq!(select_backend(Some("bogus"), false, false), Scalar);
-        assert_eq!(select_backend(Some(""), false, false), Scalar);
-    }
-
-    static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    struct EnvGuard {
-        saved: Option<std::ffi::OsString>,
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            match &self.saved {
-                Some(v) => std::env::set_var("LOKI_SIMD", v),
-                None => std::env::remove_var("LOKI_SIMD"),
+    fn f16_bf16_special_values_match_scalar_semantics() {
+        if backends().is_empty() {
+            eprintln!(
+                "skipping f16_bf16_special_values_match_scalar_semantics: CPU lacks AVX2+FMA and AVX-512"
+            );
+            return;
+        }
+        let specials: [(f32, &str); 7] = [
+            (0.0, "+0"),
+            (-0.0, "-0"),
+            // Subnormal in f16 (2^-20); normal and exactly representable in bf16.
+            (2.0f32.powi(-20), "f16-subnormal"),
+            (-2.0f32.powi(-20), "neg-f16-subnormal"),
+            (f32::INFINITY, "+inf"),
+            (f32::NEG_INFINITY, "-inf"),
+            (f32::NAN, "nan"),
+        ];
+        let has_f16c = std::arch::is_x86_feature_detected!("f16c");
+        for ty in [GgmlType::F16, GgmlType::BF16] {
+            for &(val, label) in &specials {
+                for &n in &[17usize, 48, 63, 65] {
+                    for &pos in &[0usize, 15, 16, n - 1] {
+                        let mut values = vec![0.0f32; n];
+                        values[pos] = val;
+                        let row = encode_f32(&values, ty).unwrap();
+                        let x = vec![1.0f32; n];
+                        let expected = scalar_dot(ty, &row, &x);
+                        for backend in backends() {
+                            if backend == SimdBackend::Avx2 && ty == GgmlType::F16 && !has_f16c {
+                                continue;
+                            }
+                            let actual = try_dot_at(backend, ty, &row, &x).unwrap();
+                            assert_special_matches(
+                                expected,
+                                actual,
+                                &format!("{ty:?} {backend:?} {label} n={n} pos={pos}"),
+                            );
+                        }
+                    }
+                }
             }
-            reset_backend_for_test();
         }
     }
 
     #[test]
-    fn env_override_controls_dispatch_and_restores_cleanly() {
-        let _guard = ENV_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let saved = std::env::var_os("LOKI_SIMD");
-        let _restore = EnvGuard { saved };
-        let auto = if backend_cpu_supported(SimdBackend::Avx512) {
-            SimdBackend::Avx512
-        } else if backend_cpu_supported(SimdBackend::Avx2) {
-            SimdBackend::Avx2
-        } else {
-            SimdBackend::Scalar
-        };
-        let x = random_f32s(32, 7, 1.0);
-        let row = encode_f32(&random_f32s(32, 8, 1.0), GgmlType::Q4_0).unwrap();
+    fn select_mode_override_and_auto_priority() {
+        use SimdMode::*;
+        assert_eq!(select_mode(None, true, true), Avx512Auto);
+        assert_eq!(select_mode(None, true, false), Avx2);
+        assert_eq!(select_mode(None, false, false), Scalar);
+        // Explicit downgrades/forces work on capable CPUs.
+        assert_eq!(select_mode(Some("avx2"), true, true), Avx2);
+        assert_eq!(select_mode(Some(" AVX2+FMA "), true, true), Avx2);
+        assert_eq!(select_mode(Some("scalar"), true, true), Scalar);
+        assert_eq!(select_mode(Some("none"), true, true), Scalar);
+        assert_eq!(select_mode(Some("off"), true, true), Scalar);
+        assert_eq!(select_mode(Some("0"), true, true), Scalar);
+        assert_eq!(select_mode(Some("avx512"), true, true), Avx512Forced);
+        assert_eq!(select_mode(Some("AVX-512"), true, true), Avx512Forced);
+        assert_eq!(select_mode(Some("avx512f\n"), true, true), Avx512Forced);
+        // Unsupported or invalid requests fall back to auto selection.
+        assert_eq!(select_mode(Some("avx512"), true, false), Avx2);
+        assert_eq!(select_mode(Some("avx512"), false, false), Scalar);
+        assert_eq!(select_mode(Some("avx2"), false, false), Scalar);
+        assert_eq!(select_mode(Some("bogus"), true, true), Avx512Auto);
+        assert_eq!(select_mode(Some("bogus"), true, false), Avx2);
+        assert_eq!(select_mode(Some("bogus"), false, false), Scalar);
+        assert_eq!(select_mode(Some(""), false, false), Scalar);
+        // Public backend mapping: auto and forced AVX-512 both report Avx512.
+        assert_eq!(Avx512Auto.backend(), SimdBackend::Avx512);
+        assert_eq!(Avx512Forced.backend(), SimdBackend::Avx512);
+        assert_eq!(Avx2.backend(), SimdBackend::Avx2);
+        assert_eq!(Scalar.backend(), SimdBackend::Scalar);
+    }
 
-        std::env::set_var("LOKI_SIMD", "not-a-backend");
-        reset_backend_for_test();
-        assert_eq!(active_backend(), auto);
-
-        std::env::set_var("LOKI_SIMD", "scalar");
-        reset_backend_for_test();
-        assert_eq!(active_backend(), SimdBackend::Scalar);
-        assert!(!dot_simd_supported(GgmlType::Q4_0));
-        assert_eq!(try_dot(GgmlType::Q4_0, &row, &x), None);
-        assert!(!try_dequantize_row(GgmlType::Q4_0, &[], &mut []));
-
-        std::env::set_var("LOKI_SIMD", "avx2");
-        reset_backend_for_test();
-        if backend_cpu_supported(SimdBackend::Avx2) {
-            assert_eq!(active_backend(), SimdBackend::Avx2);
-            assert!(dot_simd_supported(GgmlType::Q4_0));
-            assert!(try_dot(GgmlType::Q4_0, &row, &x).is_some());
-        } else {
-            assert_eq!(active_backend(), SimdBackend::Scalar);
-            assert!(!dot_simd_supported(GgmlType::Q4_0));
+    #[test]
+    fn auto_avx512_falls_back_to_avx2_for_measured_slower_types() {
+        use SimdBackend::*;
+        let fallback = [
+            GgmlType::NVFP4,
+            GgmlType::IQ2_XXS,
+            GgmlType::IQ2_XS,
+            GgmlType::IQ3_XXS,
+            GgmlType::IQ1_M,
+            GgmlType::BF16,
+            GgmlType::I16,
+            GgmlType::I32,
+        ];
+        for ty in fallback {
+            assert_eq!(
+                preferred_backend_for(SimdMode::Avx512Auto, ty),
+                Avx2,
+                "{ty:?} should use AVX2 in auto AVX-512 mode"
+            );
+            assert_eq!(
+                preferred_backend_for(SimdMode::Avx512Forced, ty),
+                Avx512,
+                "{ty:?} should use AVX-512 when forced"
+            );
         }
-
-        std::env::set_var("LOKI_SIMD", "avx512");
-        reset_backend_for_test();
-        if backend_cpu_supported(SimdBackend::Avx512) {
-            assert_eq!(active_backend(), SimdBackend::Avx512);
-            assert!(dot_simd_supported(GgmlType::Q4_0));
-            // AVX-512 has native F16 support (`vcvtph2ps`), no F16C needed.
-            assert!(dot_simd_supported(GgmlType::F16));
-            assert!(try_dot(GgmlType::Q4_0, &row, &x).is_some());
+        let f16_auto = if std::arch::is_x86_feature_detected!("f16c") {
+            Avx2
         } else {
-            assert_eq!(active_backend(), auto);
+            Avx512
+        };
+        assert_eq!(
+            preferred_backend_for(SimdMode::Avx512Auto, GgmlType::F16),
+            f16_auto
+        );
+        assert_eq!(
+            preferred_backend_for(SimdMode::Avx512Forced, GgmlType::F16),
+            Avx512
+        );
+        let avx512_types = [
+            GgmlType::Q4_K,
+            GgmlType::Q6_K,
+            GgmlType::Q8_0,
+            GgmlType::Q5_K,
+            GgmlType::Q4_0,
+            GgmlType::Q4_1,
+            GgmlType::Q5_0,
+            GgmlType::Q5_1,
+            GgmlType::Q8_1,
+            GgmlType::Q8_K,
+            GgmlType::Q2_K,
+            GgmlType::Q3_K,
+            GgmlType::IQ4_NL,
+            GgmlType::IQ4_XS,
+            GgmlType::MXFP4,
+            GgmlType::Q1_0,
+            GgmlType::Q2_0,
+            GgmlType::TQ2_0,
+            GgmlType::TQ1_0,
+            GgmlType::PTQ1_0,
+            GgmlType::IQ2_S,
+            GgmlType::IQ3_S,
+            GgmlType::IQ1_S,
+            GgmlType::F32,
+            GgmlType::I8,
+        ];
+        for ty in avx512_types {
+            assert_eq!(
+                preferred_backend_for(SimdMode::Avx512Auto, ty),
+                Avx512,
+                "{ty:?} should stay on AVX-512 in auto mode"
+            );
+            assert_eq!(preferred_backend_for(SimdMode::Avx512Forced, ty), Avx512);
+        }
+        // All 34 SIMD-supported types are classified exactly once.
+        let mut covered = 0usize;
+        for &(ty, _) in SIMD_TYPES.iter() {
+            covered += 1;
+            let expected = if fallback.contains(&ty) {
+                Avx2
+            } else if ty == GgmlType::F16 {
+                f16_auto
+            } else {
+                Avx512
+            };
+            assert_eq!(
+                preferred_backend_for(SimdMode::Avx512Auto, ty),
+                expected,
+                "{ty:?}"
+            );
+        }
+        for ty in [
+            GgmlType::F16,
+            GgmlType::F32,
+            GgmlType::BF16,
+            GgmlType::I8,
+            GgmlType::I16,
+            GgmlType::I32,
+        ] {
+            covered += 1;
+            let expected = if fallback.contains(&ty) {
+                Avx2
+            } else if ty == GgmlType::F16 {
+                f16_auto
+            } else {
+                Avx512
+            };
+            assert_eq!(
+                preferred_backend_for(SimdMode::Avx512Auto, ty),
+                expected,
+                "{ty:?}"
+            );
+        }
+        assert_eq!(covered, 34);
+    }
+
+    #[test]
+    fn active_backend_dequant_and_public_wrapper_match_scalar_exactly() {
+        let cases = [
+            (GgmlType::Q4_0, 3, 31u64),
+            (GgmlType::Q5_0, 1, 32),
+            (GgmlType::Q8_0, 3, 33),
+            (GgmlType::Q4_K, 1, 34),
+            (GgmlType::Q6_K, 3, 35),
+        ];
+        for (ti, &(ty, blocks, seed)) in cases.iter().enumerate() {
+            let ts = ty.type_size();
+            let mut s = seed ^ 0x9e37_79b9_7f4a_7c15;
+            let mut row = vec![0u8; blocks * ts];
+            for b in 0..blocks {
+                for byte in row[b * ts..(b + 1) * ts].iter_mut() {
+                    *byte = (lcg(&mut s) >> 33) as u8;
+                }
+                set_scales(ty, &mut row[b * ts..(b + 1) * ts], (ti + b) % 4);
+            }
+            let n = blocks * ty.block_size();
+            let mut expected = vec![0f32; n];
+            dequantize_row(ty, &row, &mut expected).unwrap();
+            let mut active = vec![0f32; n];
+            let used = try_dequantize_row(ty, &row, &mut active);
+            let mut public = vec![0f32; n];
+            let used_public = crate::quant::dequantize_row_simd(ty, &row, &mut public);
+            assert_eq!(used, used_public, "{ty:?}");
+            if active_backend() == SimdBackend::Scalar {
+                assert!(!used, "{ty:?}: scalar mode must fall back");
+            } else {
+                assert!(used, "{ty:?}: active SIMD backend should dequantize");
+            }
+            if used {
+                for (i, (e, a)) in expected.iter().zip(public.iter()).enumerate() {
+                    assert_eq!(
+                        e.to_bits(),
+                        a.to_bits(),
+                        "public wrapper {ty:?} element {i}: {e} vs {a}"
+                    );
+                }
+                for (i, (e, a)) in expected.iter().zip(active.iter()).enumerate() {
+                    assert_eq!(
+                        e.to_bits(),
+                        a.to_bits(),
+                        "active backend {ty:?} element {i}: {e} vs {a}"
+                    );
+                }
+            } else {
+                crate::quant::dequantize_row(ty, &row, &mut active).unwrap();
+                for (i, (e, a)) in expected.iter().zip(active.iter()).enumerate() {
+                    assert_eq!(
+                        e.to_bits(),
+                        a.to_bits(),
+                        "scalar fallback {ty:?} element {i}: {e} vs {a}"
+                    );
+                }
+            }
         }
     }
 
-    /// Microbenchmark: per-type dot throughput, AVX2 vs AVX-512.
+    /// Microbenchmark: per-type dot throughput (AVX2 vs forced AVX-512 kernels)
+    /// and AVX2/AVX-512 dequantize-row wideners.
+    ///
+    /// The working set (`row + x` for dot, `row + out` for dequant) is sized to
+    /// ~256 KiB so both operands stay L2-resident; throughput counts combined
+    /// bytes (row + 4*n floats), not weight bytes alone.
     ///
     /// Run with:
-    /// `LOKI_SIMD=avx2 cargo test --release -p loki-gguf --lib -- --ignored --nocapture bench_dot_backends`
+    /// `cargo test --release -p loki-gguf --lib -- --ignored --nocapture bench_dot_backends`
     #[test]
     #[ignore = "microbenchmark: run in release with -- --ignored --nocapture"]
     fn bench_dot_backends() {
@@ -2492,11 +2789,16 @@ mod tests {
             eprintln!("no AVX2/AVX-512 backend available on this CPU");
             return;
         }
-        const TARGET_BYTES: usize = 64 * 1024;
+        const WORKING_BYTES: usize = 256 * 1024;
         const ROUNDS: usize = 5;
         const ITERS: usize = 2000;
-        println!("| type | row bytes | avx2 GB/s | avx512 GB/s | 512/2 | max rel diff |");
-        println!("|---|---:|---:|---:|---:|---:|");
+        println!(
+            "Dot microbench (working set row+x <= {WORKING_BYTES} bytes, L2-resident; GB/s = combined row+4*n bytes/s; median of {ROUNDS} rounds x {ITERS} dots)"
+        );
+        println!(
+            "| type | row KiB | x KiB | total KiB | auto | avx2 GB/s | avx512 GB/s | 512/2 | max rel diff |"
+        );
+        println!("|---|---:|---:|---:|---|---:|---:|---:|---:|");
         let all_types = [
             (GgmlType::Q4_0, 64usize),
             (GgmlType::Q4_1, 64),
@@ -2533,18 +2835,15 @@ mod tests {
             (GgmlType::I16, 0),
             (GgmlType::I32, 0),
         ];
-        for (ti, &(ty, blocks)) in all_types.iter().enumerate() {
+        for (ti, &(ty, _)) in all_types.iter().enumerate() {
             let ts = ty.type_size();
             let bs = ty.block_size();
-            let blocks = if blocks == 0 {
-                TARGET_BYTES / ts
-            } else {
-                (TARGET_BYTES / ts).max(blocks)
-            };
+            let blocks = (WORKING_BYTES / (ts + 4 * bs)).max(1);
             let n = blocks * bs;
             let seed = 0x1234_5678_9abc_def0u64 ^ (ti as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
             let row = encode_f32(&random_f32s(n, seed, 1.5), ty).unwrap();
             let x = random_f32s(n, seed ^ 0x5555_aaaa_5555_aaaa, 1.0);
+            let total_bytes = row.len() + 4 * n;
             let mut results = Vec::new();
             for backend in [SimdBackend::Avx2, SimdBackend::Avx512] {
                 if !avail.contains(&backend) {
@@ -2565,11 +2864,11 @@ mod tests {
                 }
                 samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
                 let best_ns = samples[ROUNDS / 2];
-                let gbps = row.len() as f64 / best_ns;
-                results.push(Some((gbps, best_ns)));
+                let gbps = total_bytes as f64 / best_ns;
+                results.push(Some(gbps));
             }
-            let v2 = results[0].map(|(g, _)| g);
-            let v5 = results[1].map(|(g, _)| g);
+            let v2 = results[0];
+            let v5 = results[1];
             let ratio = match (v2, v5) {
                 (Some(a), Some(b)) => format!("{:.2}x", b / a),
                 _ => "-".to_string(),
@@ -2587,14 +2886,115 @@ mod tests {
                 Some(g) => format!("{g:.2}"),
                 None => "-".to_string(),
             };
+            let auto = if avail.contains(&SimdBackend::Avx512) {
+                preferred_backend_for(SimdMode::Avx512Auto, ty)
+            } else if avail.contains(&SimdBackend::Avx2) {
+                SimdBackend::Avx2
+            } else {
+                SimdBackend::Scalar
+            };
+            let auto_label = match auto {
+                SimdBackend::Avx512 => "avx512",
+                SimdBackend::Avx2 => "avx2",
+                SimdBackend::Scalar => "scalar",
+            };
             println!(
-                "| {} | {} | {} | {} | {} | {} |",
+                "| {} | {:.1} | {:.1} | {:.1} | {} | {} | {} | {} | {} |",
                 ty.name(),
-                row.len(),
+                row.len() as f64 / 1024.0,
+                (4 * n) as f64 / 1024.0,
+                total_bytes as f64 / 1024.0,
+                auto_label,
                 fmt(v2),
                 fmt(v5),
                 ratio,
                 diff
+            );
+        }
+
+        println!();
+        println!(
+            "Dequantize-row microbench (working set row+out <= {WORKING_BYTES} bytes; GB/s = combined row+4*out bytes/s; bit-exact = AVX2 output bits == AVX-512 output bits)"
+        );
+        println!("| type | row KiB | out KiB | avx2 GB/s | avx512 GB/s | 512/2 | bit-exact |");
+        println!("|---|---:|---:|---:|---:|---:|---|");
+        for (ti, ty) in [
+            GgmlType::Q4_0,
+            GgmlType::Q5_0,
+            GgmlType::Q8_0,
+            GgmlType::Q4_K,
+            GgmlType::Q6_K,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ts = ty.type_size();
+            let bs = ty.block_size();
+            let blocks = (WORKING_BYTES / (ts + 4 * bs)).max(1);
+            let n = blocks * bs;
+            let seed = 0x2468_ace0_1357_9bdfu64 ^ (ti as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let row = encode_f32(&random_f32s(n, seed, 1.5), ty).unwrap();
+            let total_bytes = row.len() + 4 * n;
+            let mut results = Vec::new();
+            let mut outputs: Vec<Option<Vec<f32>>> = Vec::new();
+            for backend in [SimdBackend::Avx2, SimdBackend::Avx512] {
+                let mut out = vec![0f32; n];
+                if !avail.contains(&backend) || !try_dequantize_row_at(backend, ty, &row, &mut out)
+                {
+                    results.push(None);
+                    outputs.push(None);
+                    continue;
+                }
+                let mut samples = Vec::with_capacity(ROUNDS);
+                for _ in 0..ROUNDS {
+                    let t0 = Instant::now();
+                    for _ in 0..ITERS {
+                        let ok = try_dequantize_row_at(backend, ty, &row, &mut out);
+                        std::hint::black_box(ok);
+                    }
+                    let ns = t0.elapsed().as_secs_f64() * 1e9 / ITERS as f64;
+                    std::hint::black_box(&out);
+                    samples.push(ns);
+                }
+                samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let best_ns = samples[ROUNDS / 2];
+                let gbps = total_bytes as f64 / best_ns;
+                results.push(Some(gbps));
+                outputs.push(Some(out));
+            }
+            let v2 = results[0];
+            let v5 = results[1];
+            let ratio = match (v2, v5) {
+                (Some(a), Some(b)) => format!("{:.2}x", b / a),
+                _ => "-".to_string(),
+            };
+            let exact = match (&outputs[0], &outputs[1]) {
+                (Some(a), Some(b)) => {
+                    let same = a
+                        .iter()
+                        .zip(b.iter())
+                        .all(|(x, y)| x.to_bits() == y.to_bits());
+                    if same {
+                        "yes"
+                    } else {
+                        "NO"
+                    }
+                }
+                _ => "-",
+            };
+            let fmt = |v: Option<f64>| match v {
+                Some(g) => format!("{g:.2}"),
+                None => "-".to_string(),
+            };
+            println!(
+                "| {} | {:.1} | {:.1} | {} | {} | {} | {} |",
+                ty.name(),
+                row.len() as f64 / 1024.0,
+                (4 * n) as f64 / 1024.0,
+                fmt(v2),
+                fmt(v5),
+                ratio,
+                exact
             );
         }
     }

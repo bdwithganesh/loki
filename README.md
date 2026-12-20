@@ -390,7 +390,8 @@ caches); Phase 2B-2 (device-side routing + fully-resident fast path) remains def
 
 ## Quick start
 
-Requirements: Rust 1.85+ and Cargo. Build with:
+Requirements: Rust 1.89+ and Cargo (the x86_64 AVX-512 target features/intrinsics used by the
+CPU backend were stabilized in Rust 1.89; stable toolchains are recommended). Build with:
 
 ```powershell
 cargo build --release
