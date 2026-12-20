@@ -772,8 +772,8 @@ and adds CPU-only exhaustive `RawQuantType::ALL`/name/GGML mapping, IQ table lay
 handcrafted `quant.rs` dequant finiteness/edge checks and IQ fixture scale-nibble coverage), and
 the merged `b8ab804` CPU MoE optimizations add 12 runnable CPU MoE tests (+1 ignored manual
 bench-fixture writer) plus master's AVX-512/native-I/O/paged-KV tests. Workspace:
-**561 unit/integration tests pass + 2 `loki-io` doctests = 563 passing test cases, 2 ignored
-helpers** (engine 332 passed of 333, CLI 13, GGUF 75 passed + 1 ignored microbenchmark, tokenizer
+**563 unit/integration tests pass + 2 `loki-io` doctests = 565 passing test cases, 2 ignored
+helpers** (engine 334 passed of 335, CLI 13, GGUF 75 passed + 1 ignored microbenchmark, tokenizer
 7, registry 4, serve 56, loki-io 74); all pass with `cargo test --workspace` and with
 `LOKI_GPU_ADAPTER=__no_such_adapter__` (zero skips on the RTX 4080; under no adapter 82 skip
 lines are emitted and all tests pass; GPU-gated MoE tests: 44 `gpu_moe`/audit + 6 engine
@@ -1704,8 +1704,8 @@ greedy >=5/6; handcrafted edge blocks <=8e-3 / <=1.5e-2 / argmax 7/7; fast all-s
   E8M0/nibble edge patterns, IQ2 scale nibbles, fast IQ fixture scale nibbles), extending the
   existing raw layout/copy/solo/parity/handcrafted/batch/verify/multiwave/multishard/fast-sweep
   tests from 6 to 15 raw types (22 RAW_CASES, 24 fast storage cases). Final workspace counts are
-  in the verification log: **561 unit/integration tests passed + 2 `loki-io` doctests = 563
-  passing test cases, 2 ignored helpers** (engine 332 passed + 1 ignored; GGUF 75 passed + 1
+  in the verification log: **563 unit/integration tests passed + 2 `loki-io` doctests = 565
+  passing test cases, 2 ignored helpers** (engine 334 passed + 1 ignored; GGUF 75 passed + 1
   ignored microbenchmark; CLI 13; tokenizer 7; registry 4; server 56; loki-io 74). RTX 4080: zero
   skips; `LOKI_GPU_ADAPTER=__no_such_adapter__`: 82 skip lines, all tests pass, and the 6 new
   CPU-only low-bit tests run and pass without an adapter.

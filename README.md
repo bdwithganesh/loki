@@ -245,7 +245,7 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 561 tests; GPU tests require an adapter (RTX 4080 verified), otherwise skip
+cargo test --workspace          # 563 tests; GPU tests require an adapter (RTX 4080 verified), otherwise skip
 LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior
 cargo build --release -p loki-cli
 ```

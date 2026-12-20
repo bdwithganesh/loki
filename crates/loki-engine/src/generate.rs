@@ -889,6 +889,10 @@ struct SlotPool {
     /// enqueue new autosave jobs for the old cache epoch; the clear removes files, clears
     /// tracking/caches, then resets this flag under the pool mutex.
     clearing: bool,
+    /// Monotonic cache-clear generation, incremented under the pool mutex when a clear claims
+    /// the clearing epoch. Slot operations capture it at reservation so a failed manual restore
+    /// cannot requeue a stale-epoch autosave after a clear started or completed.
+    clear_epoch: u64,
     /// Number of request-thread synchronous persistence fallbacks currently writing outside
     /// the pool mutex (worker unavailable). `clear_prompt_cache` waits for this to reach 0 so
     /// a late sync write cannot resurrect an auto file after clear removes files.
@@ -1497,6 +1501,8 @@ struct Inner {
     #[cfg(test)]
     clear_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
+    clear_after_wipe_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
     reserve_wake_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     restore_apply_hook: Mutex<Option<Arc<dyn Fn(usize) -> Result<(), EngineError> + Send + Sync>>>,
@@ -2093,6 +2099,18 @@ impl Inner {
     }
 
     #[cfg(test)]
+    fn call_clear_after_wipe_hook(&self) {
+        let hook = self
+            .clear_after_wipe_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
     fn call_reserve_wake_hook(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
         self.reserve_wake_hook
             .lock()
@@ -2120,6 +2138,18 @@ fn pool_has_persistence_work(pool: &SlotPool) -> bool {
 struct ClearingGuard<'a> {
     inner: &'a Inner,
     armed: bool,
+}
+
+impl ClearingGuard<'_> {
+    /// End the clearing epoch while the caller still holds the pool mutex that performed the
+    /// final wipe/tracking update. The final wipe and `clearing = false` are therefore atomic
+    /// with respect to slot commits; `Drop` becomes a no-op after disarming.
+    fn disarm_locked(&mut self, pool: &mut SlotPool) {
+        if self.armed {
+            pool.clearing = false;
+            self.armed = false;
+        }
+    }
 }
 
 impl Drop for ClearingGuard<'_> {
@@ -2553,6 +2583,9 @@ struct SlotOpGuard<'a> {
     /// without changing slot state (e.g. non-invalidating backend restore error) can requeue it.
     cancelled_job: Option<PersistJob>,
     requeue_job: Option<PersistJob>,
+    /// `SlotPool::clear_epoch` observed when this guard reserved the slot; a canceled autosave
+    /// may only be requeued while no clear has claimed a new epoch since then.
+    reserved_epoch: u64,
 }
 
 /// How [`SlotOpGuard::reserve`] treats a slot that is draining for background autosave.
@@ -2632,6 +2665,7 @@ impl<'a> SlotOpGuard<'a> {
             }
             break;
         }
+        let reserved_epoch = pool.clear_epoch;
         drop(pool);
         if canceled_job {
             // Canceling the job may have emptied the queue; wake any `flush_persistence` waiter.
@@ -2646,6 +2680,7 @@ impl<'a> SlotOpGuard<'a> {
             persisted_update: None,
             cancelled_job,
             requeue_job: None,
+            reserved_epoch,
         })
     }
 
@@ -2680,18 +2715,24 @@ impl<'a> SlotOpGuard<'a> {
         drop(self.runner.take());
         let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(job) = self.requeue_job.take() {
-            if self.cache_update.is_none() && self.inner.persistence_worker_alive(&pool) {
-                // Slot state is unchanged and the worker is alive: restore the canceled queued
-                // autosave so completed-request persistence is not lost. The slot stays busy and
-                // draining (out of `free`) until the worker finishes it.
+            if self.cache_update.is_none()
+                && !pool.clearing
+                && pool.clear_epoch == self.reserved_epoch
+                && self.inner.persistence_worker_alive(&pool)
+            {
+                // Slot state is unchanged, no clear claimed a new epoch, and the worker is
+                // alive: restore the canceled queued autosave so completed-request persistence
+                // is not lost. The slot stays busy and draining (out of `free`) until the
+                // worker finishes it.
                 pool.draining[self.slot] = true;
                 pool.jobs.push_back(job);
                 drop(pool);
                 self.inner.pool_cv.notify_all();
                 return;
             }
-            // Worker unavailable or state changed: leave on-disk state unknown so the next
-            // completion retries.
+            // Worker unavailable, state changed, or a clear started/finished since reservation:
+            // drop the stale-epoch job and leave on-disk state unknown so the next completion
+            // retries. Never requeue an old-epoch autosave into/after a clear.
             pool.persisted_tokens[self.slot] = None;
         }
         if let Some(tokens) = self.cache_update.take() {
@@ -3007,6 +3048,7 @@ impl Engine {
             active_job: None,
             shutdown: false,
             clearing: false,
+            clear_epoch: 0,
             sync_persist_inflight: 0,
             worker_exited: false,
             #[cfg(test)]
@@ -3093,6 +3135,8 @@ impl Engine {
             sync_persist_hook: Mutex::new(None),
             #[cfg(test)]
             clear_hook: Mutex::new(None),
+            #[cfg(test)]
+            clear_after_wipe_hook: Mutex::new(None),
             #[cfg(test)]
             reserve_wake_hook: Mutex::new(None),
             #[cfg(test)]
@@ -3317,8 +3361,10 @@ impl Engine {
     /// the on-disk auto-persist snapshot files for this model are removed so a
     /// restart does not resurrect cleared caches. A request completing while
     /// clearing skips persistence and has its cache cleared by the final epoch
-    /// pass. Concurrent direct callers serialize on the clearing epoch; the epoch
-    /// is released by an RAII guard even if the clear panics.
+    /// pass. Concurrent direct callers serialize on the clearing epoch; the final wipe and
+    /// `clearing = false` are atomic under the same pool lock, and a monotonic clear generation
+    /// prevents slot operations from requeueing old-epoch autosaves after a clear starts or
+    /// finishes. The epoch is also released by an RAII guard if the clear panics.
     pub fn clear_prompt_cache(&self) {
         if self.inner.persistence.is_none() && self.inner.prompt_cache_dir.is_none() {
             let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -3355,8 +3401,11 @@ impl Engine {
             }
         }
         // Enter the clearing epoch under the pool mutex: request completions that finish
-        // during clearing must not enqueue new old-epoch autosave jobs.
+        // during clearing must not enqueue new old-epoch autosave jobs. Increment the clear
+        // generation so slot operations that reserved before this clear cannot requeue a
+        // canceled old-epoch autosave after the clear starts/finishes.
         pool.clearing = true;
+        pool.clear_epoch = pool.clear_epoch.wrapping_add(1);
         clearing_guard.armed = true;
         // Cancel queued jobs that have not started and hand their slots back to the free
         // list; the stale auto files are removed below. New requests admitted while clearing
@@ -3430,8 +3479,10 @@ impl Engine {
             }
         }
         // Final epoch pass under the pool mutex: apply removal tracking and wipe any cache
-        // tokens written by completions during clearing. `ClearingGuard` resets the flag and
-        // wakes waiters when it drops (including on panic).
+        // tokens written by completions during clearing. End the clearing epoch under this
+        // same lock so a slot completion/restore can never observe `clearing == true` after
+        // the wipe and commit cache tokens that survive clear; `ClearingGuard`'s Drop still
+        // resets the flag on any earlier unwind.
         let mut pool = self.inner.pool.lock().unwrap_or_else(|e| e.into_inner());
         for (slot, removed) in removal_results.into_iter().enumerate() {
             pool.persisted_tokens[slot] = if removed.is_ok() {
@@ -3443,8 +3494,11 @@ impl Engine {
         for tokens in pool.cache_tokens.iter_mut() {
             tokens.clear();
         }
+        clearing_guard.disarm_locked(&mut pool);
         drop(pool);
         self.inner.pool_cv.notify_all();
+        #[cfg(test)]
+        self.inner.call_clear_after_wipe_hook();
         drop(clearing_guard);
     }
 
@@ -3509,7 +3563,8 @@ impl Engine {
     /// tokens and marks the on-disk auto-persist state unknown, and the slot
     /// remains usable for a fresh prefill on the next request. A failure before
     /// backend mutation (slot_invalidated=false) leaves the slot state unchanged
-    /// and requeues any queued autosave canceled by the supersede attempt.
+    /// and requeues any queued autosave canceled by the supersede attempt, unless
+    /// a clear claimed a new clearing epoch in the meantime.
     pub fn restore_slot_from(
         &self,
         slot_id: usize,
@@ -5222,6 +5277,14 @@ mod tests {
         *engine
             .inner
             .clear_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    fn set_clear_after_wipe_hook(engine: &Engine, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *engine
+            .inner
+            .clear_after_wipe_hook
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = hook;
     }
@@ -7663,6 +7726,285 @@ mod tests {
         }
         assert!(engine.persistence_warnings().is_empty());
         drop(engine);
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
+    }
+
+    #[test]
+    fn clear_final_wipe_ends_epoch_atomically_before_post_clear_completion() {
+        let model = temp_test_path("tiny-async-clear-atomic-epoch.gguf");
+        write_tiny_llama_model(&model);
+        let cache_dir = model.parent().unwrap().join("pcache-clear-atomic-epoch");
+        let engine = tiny_engine(&model, 1, KvCacheType::F16, Some(cache_dir.clone()));
+        let auto_path = slot_cache::auto_cache_path(&cache_dir, engine.inner.fingerprint, 0);
+
+        engine
+            .generate_text(&tiny_request(vec![3, 4, 5, 6]))
+            .unwrap();
+        engine.flush_persistence().unwrap();
+        assert!(auto_path.exists());
+        let pre_clear_tokens = engine.inner.pool.lock().unwrap().cache_tokens[0].clone();
+        assert!(!pre_clear_tokens.is_empty());
+
+        // Pause clear after its final wipe/notify and before it returns.
+        let wipe_gate = WorkerGate::new();
+        let hook_gate = wipe_gate.clone();
+        set_clear_after_wipe_hook(
+            &engine,
+            Some(Arc::new(move || {
+                (hook_gate.hook())(0);
+            })),
+        );
+        let engine_clear = engine.clone();
+        let clear_thread = std::thread::spawn(move || engine_clear.clear_prompt_cache());
+        wipe_gate.wait_started(1);
+
+        let at_hook = {
+            let pool = engine.inner.pool.lock().unwrap();
+            (
+                pool.clearing,
+                pool.clear_epoch,
+                pool.cache_tokens.iter().all(|tokens| tokens.is_empty()),
+                pool.persisted_tokens[0].clone(),
+                pool.jobs.is_empty() && pool.active_job.is_none(),
+            )
+        };
+        let auto_file_at_hook = auto_path.exists();
+
+        // A completion while clear is paused after its final wipe belongs to the new epoch:
+        // it must enqueue and persist normally. Previously it observed `clearing == true`,
+        // skipped enqueueing, and left an unpersisted cached prefix behind.
+        let out = engine
+            .generate_text(&tiny_request(vec![7, 8, 9, 10]))
+            .unwrap();
+        assert!(!out.tokens.is_empty());
+        engine.flush_persistence().unwrap();
+        let after_completion = {
+            let pool = engine.inner.pool.lock().unwrap();
+            (
+                pool.clearing,
+                pool.clear_epoch,
+                pool.cache_tokens[0].clone(),
+                pool.persisted_tokens[0].clone(),
+                pool.jobs.is_empty() && pool.active_job.is_none(),
+            )
+        };
+        let auto_file_after_completion = auto_path.exists();
+        let auto_tokens_after_completion = if auto_file_after_completion {
+            Some(auto_file_tokens(&auto_path))
+        } else {
+            None
+        };
+
+        wipe_gate.release();
+        clear_thread.join().unwrap();
+
+        assert!(
+            !at_hook.0,
+            "clearing epoch must end under the same lock as the final wipe"
+        );
+        assert_eq!(at_hook.1, 1);
+        assert!(
+            at_hook.2,
+            "pre-clear cached tokens must be wiped before the epoch ends"
+        );
+        assert_eq!(at_hook.3, Some(Vec::<u32>::new()));
+        assert!(at_hook.4);
+        assert!(!auto_file_at_hook, "pre-clear auto file must be removed");
+        assert!(!after_completion.0);
+        assert_eq!(after_completion.1, 1);
+        assert!(!after_completion.2.is_empty());
+        assert_ne!(after_completion.2, pre_clear_tokens);
+        assert_eq!(
+            after_completion.3.as_deref(),
+            Some(after_completion.2.as_slice()),
+            "post-clear completion must persist instead of skipping enqueue"
+        );
+        assert!(after_completion.4);
+        assert!(
+            auto_file_after_completion,
+            "post-clear completion must write an auto file"
+        );
+        assert_eq!(
+            auto_tokens_after_completion.as_deref(),
+            Some(after_completion.2.as_slice())
+        );
+
+        // Clear's return must not wipe the completion that committed after the epoch ended.
+        {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert!(!pool.clearing);
+            assert_eq!(pool.clear_epoch, 1);
+            assert_eq!(pool.cache_tokens[0], after_completion.2);
+            assert_eq!(
+                pool.persisted_tokens[0].as_deref(),
+                Some(after_completion.2.as_slice())
+            );
+        }
+        assert_eq!(auto_file_tokens(&auto_path), after_completion.2);
+
+        // Follow-up completion persists normally.
+        engine
+            .generate_text(&tiny_request(vec![11, 12, 13, 14]))
+            .unwrap();
+        engine.flush_persistence().unwrap();
+        {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert_eq!(auto_file_tokens(&auto_path), pool.cache_tokens[0]);
+            assert_eq!(
+                pool.persisted_tokens[0].as_deref(),
+                Some(pool.cache_tokens[0].as_slice())
+            );
+        }
+        set_clear_after_wipe_hook(&engine, None);
+        assert!(engine.persistence_warnings().is_empty());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
+    }
+
+    #[test]
+    fn restore_failure_after_concurrent_clear_does_not_requeue_old_autosave() {
+        let model = temp_test_path("tiny-async-restore-clear-epoch.gguf");
+        write_tiny_llama_model(&model);
+        let cache_dir = model.parent().unwrap().join("pcache-restore-clear-epoch");
+        let manual = model
+            .parent()
+            .unwrap()
+            .join("manual-restore-clear-epoch.lokikv");
+        let engine = tiny_engine(&model, 2, KvCacheType::F16, Some(cache_dir.clone()));
+
+        // Seed a valid manual snapshot and a persisted auto file.
+        engine
+            .generate_text(&tiny_request(vec![3, 4, 5, 6]))
+            .unwrap();
+        engine.flush_persistence().unwrap();
+        let seeded_slot = {
+            let pool = engine.inner.pool.lock().unwrap();
+            (0..2)
+                .find(|&slot| !pool.cache_tokens[slot].is_empty())
+                .expect("seeded slot has cached tokens")
+        };
+        engine.save_slot_to(seeded_slot, &manual).unwrap();
+        assert!(!auto_files(&cache_dir).is_empty());
+
+        // Pause the worker on one slot's active job, then complete a request on the other slot
+        // so its autosave sits queued behind the active job.
+        let worker_gate = WorkerGate::new();
+        set_persistence_before_job_hook(&engine, Some(worker_gate.hook()));
+        engine
+            .generate_text(&tiny_request(vec![11, 12, 13, 14]))
+            .unwrap();
+        worker_gate.wait_started(1);
+        let active_slot = engine
+            .inner
+            .pool
+            .lock()
+            .unwrap()
+            .active_job
+            .expect("worker active job");
+        engine
+            .generate_text(&tiny_request(vec![20, 21, 22, 23]))
+            .unwrap();
+        let (queued_slot, queued_tokens) = {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert_eq!(pool.jobs.len(), 1);
+            let slot = pool.jobs.front().unwrap().slot;
+            assert_ne!(slot, active_slot);
+            assert!(pool.draining[active_slot] && pool.draining[slot]);
+            assert_eq!(pool.clear_epoch, 0);
+            (slot, pool.cache_tokens[slot].clone())
+        };
+        assert!(!queued_tokens.is_empty());
+
+        // Start a Supersede restore on the queued slot: it cancels the queued autosave job and
+        // pauses inside backend apply (non-invalidating failure) while holding the slot.
+        let restore_gate = WorkerGate::new();
+        let restore_hook_gate = restore_gate.clone();
+        set_restore_apply_hook(
+            &engine,
+            Some(Arc::new(move |_slot| {
+                (restore_hook_gate.hook())(0);
+                Err(EngineError::Inference(
+                    "injected non-invalidating restore failure".to_string(),
+                ))
+            })),
+        );
+        let engine_restore = engine.clone();
+        let manual_restore = manual.clone();
+        let restore_thread = std::thread::spawn(move || {
+            engine_restore.restore_slot_from(queued_slot, &manual_restore)
+        });
+        restore_gate.wait_started(1);
+        {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert_eq!(pool.clear_epoch, 0);
+            assert!(pool.jobs.is_empty(), "restore canceled the queued job");
+            assert_eq!(pool.active_job, Some(active_slot));
+            assert!(!pool.draining[queued_slot] && pool.busy[queued_slot]);
+            assert!(pool.draining[active_slot]);
+            assert_eq!(pool.cache_tokens[queued_slot], queued_tokens);
+        }
+
+        // Let the active job finish while restore is still paused, then clear completely:
+        // no queued/active work remains, so clear removes every auto file and ends its epoch
+        // before the stale restore failure is released.
+        worker_gate.release();
+        engine.flush_persistence().unwrap();
+        set_persistence_before_job_hook(&engine, None);
+        engine.clear_prompt_cache();
+        {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert!(!pool.clearing);
+            assert_eq!(pool.clear_epoch, 1);
+            assert!(pool.cache_tokens.iter().all(|tokens| tokens.is_empty()));
+            assert!(pool
+                .persisted_tokens
+                .iter()
+                .all(|state| state == &Some(Vec::new())));
+        }
+        assert!(auto_files(&cache_dir).is_empty());
+
+        // Release the non-invalidating restore failure: the canceled old-epoch autosave must
+        // not be requeued after clear finished, and no auto file may be recreated.
+        restore_gate.release();
+        let err = restore_thread.join().unwrap().unwrap_err();
+        assert!(
+            format!("{err}").contains("injected non-invalidating restore failure"),
+            "{err}"
+        );
+        {
+            let pool = engine.inner.pool.lock().unwrap();
+            assert_eq!(pool.clear_epoch, 1);
+            assert!(pool.jobs.is_empty() && pool.active_job.is_none());
+            assert!(!pool.draining.iter().any(|&d| d));
+            assert!(!pool.busy.iter().any(|&b| b));
+            assert!(pool.free.contains(&queued_slot));
+            assert_eq!(pool.persisted_tokens[queued_slot], None);
+            assert!(pool.cache_tokens.iter().all(|tokens| tokens.is_empty()));
+        }
+        assert!(
+            auto_files(&cache_dir).is_empty(),
+            "old-epoch requeue must not recreate an auto file after clear"
+        );
+        engine.flush_persistence().unwrap();
+        assert!(auto_files(&cache_dir).is_empty());
+        assert!(engine.persistence_warnings().is_empty());
+        set_restore_apply_hook(&engine, None);
+        drop(engine);
+
+        // Restart must not resurrect pre-clear cache, and new completions persist normally.
+        let restarted = tiny_engine(&model, 2, KvCacheType::F16, Some(cache_dir.clone()));
+        assert!(restarted
+            .slot_statuses()
+            .iter()
+            .all(|status| status.cached_tokens == 0));
+        let fresh = restarted
+            .generate_text(&tiny_request(vec![7, 8, 9, 10]))
+            .unwrap();
+        assert_eq!(fresh.stats.cached_prompt_tokens, 0);
+        restarted.flush_persistence().unwrap();
+        assert_eq!(auto_files(&cache_dir).len(), 1);
+        assert!(restarted.persistence_warnings().is_empty());
+        drop(restarted);
         let _ = std::fs::remove_dir_all(model.parent().unwrap());
     }
 

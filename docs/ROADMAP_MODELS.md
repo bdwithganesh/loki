@@ -131,8 +131,8 @@ all nine new types <=1e-4 + int8 snapshot bit-exact + poison fail-stop (IQ2_XXS/
 tests add the IQ table layout/WGSL-constant check, exhaustive `RawQuantType::ALL`/name/mapping
 completeness, Auto/Raw resolution for all 15 types, explicit-raw error text names, handcrafted
 `quant.rs` dequant finiteness/edge checks, and IQ fixture scale-nibble coverage. Full workspace at final
-verification: **561 unit/integration tests + 2 `loki-io` doctests = 563 passing test cases, 2
-ignored helpers** (engine 332 passed + 1 ignored; GGUF 75 passed + 1 ignored microbenchmark; CLI
+verification: **563 unit/integration tests + 2 `loki-io` doctests = 565 passing test cases, 2
+ignored helpers** (engine 334 passed + 1 ignored; GGUF 75 passed + 1 ignored microbenchmark; CLI
 13; tokenizer 7; registry 4; server 56; loki-io 74); RTX 4080 zero skips;
 `LOKI_GPU_ADAPTER=__no_such_adapter__` emits 82 skip lines with all tests passing, including the 6
 new CPU-only low-bit tests. Deferred: remaining GGML types

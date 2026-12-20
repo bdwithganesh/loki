@@ -200,9 +200,9 @@ writes `%TEMP%\loki-synth-moe-q4k-bench.gguf`, 11,118,848 bytes):
     reference; prompt-cache repeat/erase; slot snapshot save/erase/restore; speculative
     prompt-lookup decoding uses grouped `verify_batch` and produces identical tokens.
 
-Full workspace (including Phase 2A/2B-1/2B-2 + AVX-512/native I/O/paged KV + low-bit raw): 561
-unit/integration tests pass + 2 `loki-io` doctests = 563 passing test cases (GGUF 75 passed + 1
-ignored microbenchmark, CLI 13, tokenizer 7, engine 332 passed of 333 + 1 ignored bench helper,
+Full workspace (including Phase 2A/2B-1/2B-2 + AVX-512/native I/O/paged KV + low-bit raw): 563
+unit/integration tests pass + 2 `loki-io` doctests = 565 passing test cases (GGUF 75 passed + 1
+ignored microbenchmark, CLI 13, tokenizer 7, engine 334 passed of 335 + 1 ignored bench helper,
 registry 4, server 56, loki-io 74; this includes the 13 CPU MoE tests above,
 23 raw-expert/audit tests from the raw branch, 18 Phase 2B-1
 instrumentation/synthetic-fixture/upload-ring tests, 18 Phase 2B-2 tests, 1 low-bit GPU test

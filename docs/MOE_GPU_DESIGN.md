@@ -489,9 +489,9 @@ during integration and the independent audit:
   `fast_plan_eligible`/`moe_fast_dims_ok` (unsupported dims never publish `fast_ready`). Combined
   with the 54 Phase 1 MoE tests already in `40ccd0c`, the tree has 113 MoE tests (Phase 1 + 2A +
   2B-1 + 2B-2) plus master's 12 runnable CPU MoE tests (+1 ignored bench writer). Workspace with
-  Phase 2B-2 + low-bit raw: **561 unit/integration tests
-  pass + 2 `loki-io` doctests = 563 passing test cases, 2 ignored helpers** (engine 332 passed of
-  333, CLI 13, GGUF 75 passed + 1 ignored, tokenizer 7, registry 4, serve 56, loki-io 74). Fast vs
+  Phase 2B-2 + low-bit raw: **563 unit/integration tests
+  pass + 2 `loki-io` doctests = 565 passing test cases, 2 ignored helpers** (engine 334 passed of
+  335, CLI 13, GGUF 75 passed + 1 ignored, tokenizer 7, registry 4, serve 56, loki-io 74). Fast vs
   legacy logits measured worst 4.334e-4 across all 24 storage cases (15 raw incl. nine low-bit +
   6 mixed + 3 packed) x f16/int8 KV (route weights 2.98e-8 edge / 5.96e-8 stress; solo ~3.6e-7);
   fast-vs-fast across shard layouts is bit-exact; seated fast path requires the layer-aligned cache
