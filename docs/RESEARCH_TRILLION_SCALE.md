@@ -17,8 +17,8 @@ plus **Kingston FURY Renegade G5 2 TB** (`KINGSTON SFYR2S2T0`, `C:`, PCIe 5.0 x4
 `docs/STORAGE_KINGSTON_GEN5.md`), Windows 11. The bandwidth tables below use the conservative Gen4 values
 (1.25 GB/s 4 KiB random) — see §2.5 and §4 for the ~2.5 GiB/s 4 KiB random and ~13.7 GiB/s large-block read
 update; the qualitative verdicts do not change.
-Loki: pure Rust + wgpu 0.20/WGSL (all f32 math), CPU AVX2 quant kernels for all 34 GGML types, MoE GPU Phase 1/2A
-(host-routed, LRU expert cache, six raw GGML expert types), CPU MoE grouped prefill/fused decode, paged KV.
+Loki: pure Rust + wgpu 0.20/WGSL (all f32 math), CPU AVX2 quant kernels for all 34 GGML types, MoE GPU Phase 1/2A/2B
+(raw expert cache with 15 raw GGML expert types including nine low-bit types, LRU cache, device-routed resident fast path), CPU MoE grouped prefill/fused decode, paged KV.
 
 ---
 
@@ -174,7 +174,8 @@ established vs speculative:
 - **Solvable in engineering:** effective bandwidth utilization (Loki GPU dense ~235 tok/s on Qwen2.5-0.5B f16 ≈
   235 GB/s effective, ~33% of VRAM peak — decent for wgpu f32 GEMV, still ~2× below streaming peak once dispatch,
   attention and norm overheads are counted; CPU quant kernels ~10–25 GB/s vs 55–69 GB/s achievable); the 5–10 ms/token
-  host-routed MoE sync floor (already larger than the 6.67 ms/token budget); raw low-bit GPU expert types; hybrid CPU
+  host-routed MoE sync floor (already larger than the 6.67 ms/token budget); remaining low-bit GPU expert types
+  (TQ/ternary, NVFP4, etc.; nine raw low-bit types are implemented); hybrid CPU
   expert execution; MTP/DSpark verification; real-arch adapters; KV sparsity/quantization.
 
 ---
@@ -184,16 +185,17 @@ established vs speculative:
 **Where Loki stands today (from docs, [M]):** dense GPU path works (Qwen2.5-0.5B f16 ≈ 232–240 tok/s ≈ 235 GB/s
 effective, 6-slot batching 916–947 tok/s aggregate, prompt-lookup speculation 1.8–2.2× on repetitive chat; MoE raw GPU
 kernels are unbenchmarked and described as correctness-first f32 loops); CPU quant kernels are
-correctness-first AVX2+FMA (all 34 GGML types) at ~10–25 GB/s effective; GPU MoE Phase 1/2A is host-routed per layer
-(5–10 ms/token sync), has 6 raw GGML expert types (Q4_K/Q5_K/Q6_K/Q8_0/Q4_0/Q5_0), LRU cache, no device-side routing,
-no MD batching for MoE, no hybrid CPU expert execution, no MTP/DFlash/DSpark, no real-arch adapters, no MoE KV paging.
-Phase 2B-1 (perf counters, synthetic bench, faster raw kernels, upload ring) is on `feat/moe-2b1` (`711ca58`), not yet
-merged to master; 2B-2 blueprint (device-side routing + resident fast path) is designed in `docs/MOE_PHASE2B_DESIGN.md`.
+correctness-first AVX2+FMA (all 34 GGML types) at ~10-25 GB/s effective; GPU MoE Phase 1/2A/2B has 15 raw GGML
+expert types (Q4_K/Q5_K/Q6_K/Q8_0/Q4_0/Q5_0 plus low-bit Q2_K/Q3_K/MXFP4/IQ2_XXS/IQ2_XS/IQ2_S/IQ4_XS/IQ1_S/IQ1_M),
+LRU cache, host-routed per-layer execution with a Phase 2B-2 device-routed resident fast path, no MD batching for MoE,
+no hybrid CPU expert execution, no MTP/DFlash/DSpark, no real-arch adapters, no MoE KV paging. Phase 2B-1
+(perf counters, synthetic bench, faster raw kernels, upload ring) and Phase 2B-2 are implemented and merged to master;
+remaining low-bit formats (TQ/ternary, NVFP4, etc.) and 2C tiering remain deferred (`docs/MOE_GPU.md`).
 
 | Technique | Loki component / change | Dependency / effort | Effect toward 150 tok/s | Verdict |
 |---|---|---|---|---|
 | **Device-side routing + single-submit resident fast path (2B-2)** | `moe_route.wgsl`, `moe_*_dev` kernels, layer-aligned cache, one encoder/token | 2B-1 landed; large but designed | Removes 5–10 ms/token sync floor; prerequisite for any 150 tok/s MoE | **Do first (highest ROI)** |
-| **Raw low-bit GPU expert kernels** (Q2_K, Q3_K, IQ2_XXS/XS/S, IQ1_S/M, TQ1_0/TQ2_0, Q1_0/Q2_0/PTQ1_0, MXFP4, NVFP4) | `moe_cache.rs` raw slot layouts + `moe_raw_*.wgsl` + planner/slot math + parity tests | CPU dequant/LUTs already exist; medium-high (each format has block quirks) | Halves/quarters active bytes/token vs Q4_K: 4.5 → 2.06 bits is 2.18×; enables Qwen4 Q2_K, MiMo/DS MXFP4, Kimi IQ2 | **Top 3** |
+| **Raw low-bit GPU expert kernels** (Q2_K, Q3_K, IQ2_XXS/XS/S, IQ1_S/M, IQ4_XS, MXFP4 implemented; TQ1_0/TQ2_0, Q1_0/Q2_0/PTQ1_0, NVFP4 remaining) | `moe_cache.rs` raw slot layouts + `moe_raw_*.wgsl` + planner/slot math + parity tests | CPU dequant/LUTs already exist; medium-high (each format has block quirks) | Halves/quarters active bytes/token vs Q4_K: 4.5 -> 2.06 bits is 2.18x; enables Qwen4 Q2_K, MiMo/DS MXFP4, Kimi IQ2 | **Top 3 (nine low-bit types implemented)** |
 | **Hybrid CPU+GPU expert execution without PCIe copies** | GPU: attention/router/shared/hot experts; CPU: cold experts computed in place from mmap/RAM; only activations cross PCIe | Needs CPU kernel speedups + real-arch adapter + scheduler; high effort | RAM 55 GB/s is 2.5× better than PCIe 22 GB/s and current ring 4.5 GB/s; essential for 300B+ models | **Top 3** |
 | **CPU kernels: AVX-512/VNNI, fused gate+up, multi-token row reuse** | Refactor `quant.rs`/`cpu_moe.rs`: per-expert grouped decode, exact-order multi-token verify reuse, 7950X AVX-512 paths | Medium; must preserve bit-exact oracle rules | Raises effective CPU BW from ~10–25 to ≥35–45 GB/s; unlocks 42–90 tok/s on 35B-A3B R=1 | **Top 3** |
 | **Multi-pair/dev kernels + unique-expert dedupe + MTP/DFlash/DSpark** | Verify pass groups pairs by expert, decodes each unique expert once for all K rows; drafter adapters for model-provided MTP/DFlash/DSpark heads; cost-aware draft selection | Needs 2B-2 dev kernels + real-arch MTP ports; medium-high | 1.5–2.2× on Qwen4/A3B class (f_ex≈0.30) at p=0.7–0.9; only ≥1.1–1.3× on 1T-A32B unless p≥0.9 or coactivation | **Top 5** |
@@ -205,10 +207,10 @@ merged to master; 2B-2 blueprint (device-side routing + resident fast path) is d
 | **Model-side levers** (native QAT ternary/2-bit, ultra-sparse ≤8B active at 1T, lookup-memory capacity) | Outside engine; requires training/quantization work or future released models | Research/high | The only route to a *real* 1T model at 150 tok/s on this rig | Track + evaluate when available |
 
 **Top 5 recommended research directions (ordered):**
-1. **Land 2B-1, build 2B-2** (device-side routing + resident fast path) and prove **150 tok/s on a synthetic fully-resident
-   small-active fixture at ≤3.4 GB active bytes/token** (M0). Nothing else matters until the sync floor is gone.
-2. **Low-bit raw expert formats on GPU** starting with Q2_K, IQ2_XXS, MXFP4 (then Q3_K/IQ2_XS/IQ1_S/M, TQ/ternary, NVFP4),
-   with CPU-parity test discipline and an 8×32×8 block-dot mapping.
+1. **2B-1/2B-2** (device-side routing + resident fast path) are implemented; prove **150 tok/s on a synthetic
+   fully-resident small-active fixture at <=3.4 GB active bytes/token** (M0). Nothing else matters until the sync floor is gone.
+2. **Low-bit raw expert formats on GPU**: Q2_K, Q3_K, IQ2_XXS/XS/S, IQ1_S/M, IQ4_XS and MXFP4 are implemented with
+   CPU-parity test discipline; remaining formats are TQ/ternary, Q1_0/Q2_0/PTQ1_0 and NVFP4.
 3. **Hybrid CPU+GPU expert execution** (no expert-weight PCIe copies) with AVX-512/VNNI CPU kernels and Qwen4-35B-A3B
    as the first real target; target ≥60 tok/s R=1 and ≥100 tok/s with MTP.
 4. **Real traces → hot-set policy** (LFU/pinning/layer-pinned fast path); measure traffic-weighted hit rate h at 8–12 GB
@@ -319,17 +321,17 @@ Detailed experiment specs, metrics, acceptance criteria, and risks: [`docs/resea
 
 | Exp | Weeks | What | Acceptance (definition of done) |
 |---|---|---|---|
-| **0** | 0–1 | Land 2B-1 (`feat/moe-2b1`); inspect any downloaded model files; write target dossier (format, quant histogram, active bytes/token, file size vs 96 GiB) | Dossier complete; no support claims before load+greedy parity |
+| **0** | 0-1 | Land 2B-1/2B-2 (implemented); inspect any downloaded model files; write target dossier (format, quant histogram, active bytes/token, file size vs 96 GiB) | Dossier complete; no support claims before load+greedy parity |
 | **E1** | 1–3 | Synthetic baseline via `moe_cache_bench` + new `wide_sparse_tiny` fixture (32 layers, 256 experts top-2, Q4_K/Q6_K, cache fractions 100/50/25/10/5%); stage-split timing | Stage split ±20% reproducible; effective GB/s at 100% hit reported |
 | **E2** | 3–8 | 2B-2 device-side routing + resident fast path; synthetic "trillion envelope" bench dialing active bytes 0.1–4.5 GB/token | **M0: ≥150 tok/s at ≤3.4 GB/token fully resident, ≥60% of 600 GB/s, ≤1 ms overhead**; bit-exact invariance holds |
-| **E3** | 4–10 | Raw low-bit WGSL experts: Q2_K, Q3_K, IQ2_XXS/XS/S, IQ1_S/M, TQ/ternary, Q1_0/Q2_0, MXFP4, NVFP4 | Parity bounds per type; ≥45% of 600 GB/s resident synthetic decode; cache invariance bit-exact |
+| **E3** | 4-10 | Remaining raw low-bit WGSL experts (TQ/ternary, Q1_0/Q2_0, PTQ1_0, NVFP4); nine types implemented: Q2_K, Q3_K, IQ2_XXS/XS/S, IQ1_S/M, IQ4_XS, MXFP4 | Parity bounds per type; >=45% of 600 GB/s resident synthetic decode; cache invariance bit-exact |
 | **E4** | 6–14 | Hybrid CPU+GPU experts for Qwen4-35B-A3B (in-place CPU experts, AVX-512/VNNI + multi-token row reuse) + `qwen4_moe` adapter | **M1: ≥60 tok/s single-stream Q4_K_M without speculation; ≥100 tok/s with MTP**; greedy parity; zero expert PCIe copies |
 | **E5** | 8–16 | Real expert traces; LRU vs LFU vs pinned vs layer-pinned at 2–12 GB cache; measure traffic-weighted h | **M1.5: ≥+10 pp hit over LRU on real chat/code workload; measured h replaces assumptions** (or record H4 false) |
 | **E6** | 10–18 | MTP/DFlash/DSpark drafter ports; unique-expert multi-pair kernels; cost-aware draft selection; measure u(K), p | ≥1.5× on Qwen4 class at p≥0.7; documented break-even acceptance for 300B+; greedy-exact verification |
 | **E7** | 12–20 | NVMe cold-expert tier + prefill/long-tail prefetch (never steady-state unless hit is very high) | No steady-state regression when resident; helps 300B+ cold loads; steady-state NVMe share <1% |
 | **E8** | 14–24 | Real-model matrix: Qwen4-35B-A3B → MiMo-V2.6-Flash (MXFP4 raw) → GLM-5.3-Flash → MiniMax-M3.1-Flash → DeepSeek-V4.1-Flash (inspect custom format first) | Reproducible benchmark tables (synthetic vs real labeled); calculator updated with measured h/BW |
 
-**Milestones:** **M0** synthetic 150 tok/s envelope (month 2–3) → **M0.5** low-bit raw kernels (month 3) → **M1** Qwen4-A3B
+**Milestones:** **M0** synthetic 150 tok/s envelope (month 2-3) -> **M0.5** low-bit raw kernels (nine types implemented) -> **M1** Qwen4-A3B
 60/100 tok/s (month 4) → **M1.5** trace-backed hot-set (month 4–5) → **M2** Qwen4-A3B 150 tok/s via hybrid + h≈0.7–0.8 +
 MTP, or Q2_K variant; first 300B+ real numbers (month 5–6) → **M3** 1T public model at 5–10 tok/s if a ≤2.3-bit ≤100 GB
 artifact can be produced (month 6+; otherwise report NVMe-bound 0.3–1.5 tok/s honestly). **Stretch/model-side:** evaluate
@@ -367,7 +369,7 @@ class with hot-set pinning + Q2_K/low-bit experts + MTP if real trace hit rates 
   no NVMe/GPU P2P on Windows/wgpu. No engineering trick makes 8.7–29 GB/token stream at 150 tok/s.
 - Solvable: Loki's 5–10 ms/token host-routed sync floor, dense weight throughput ~235 GB/s effective (~33% of peak,
   ~2× headroom once dispatch/norm/attention overheads are counted), 10–25 GB/s effective
-  CPU quant kernels (vs 55–69 GB/s possible), single-thread upload ring, missing low-bit GPU expert formats, missing
+  CPU quant kernels (vs 55-69 GB/s possible), single-thread upload ring, remaining low-bit GPU expert formats
   hybrid CPU expert path, missing MTP/draft heads, missing unique-expert dedupe/multi-pair kernels, missing real-arch
   adapters, missing KV sparsity/quantization, missing hot-set traces/policies.
 

@@ -3,8 +3,7 @@
 Status: design blueprint for master `4f34a51` (Phase 1 MoE GPU + Phase 2A raw GGML experts +
 CPU MoE optimizations landed).
 
-**Implementation status:** 2B-1 implemented on branch `feat/moe-2b1` (on master `4f34a51`),
-including its independent-audit follow-ups: `moe_perf.rs` counters + `LOKI_MOE_PROFILE` timers,
+**Implementation status:** 2B-1 is implemented, including its independent-audit follow-ups: `moe_perf.rs` counters + `LOKI_MOE_PROFILE` timers,
 `synth_moe.rs` + `moe_cache_bench`, the 8-row x 32-lane raw WGSL rewrite, and `moe_upload.rs`
 mapped ring with fallback; see `docs/MOE_GPU.md` Phase 2B-1 section for fresh parity measurements,
 synthetic before/after tables and small-cache runs. Audit-fix deltas from the original blueprint
@@ -27,14 +26,12 @@ in-flight slot count; error-after-wave `ffn_submits` is counted and tested; ring
 uses the atomic override consulted by `upload_ring_disabled()` (env strings remain pure-tested, no
 process env mutation); CLI help documents pool-only budget + separately budgeted ring.
 
-**2B-2 implementation status (branch `feat/moe-2b2`, on master `5f86cd4`):** implemented as
-specified below: `MoeCachePlan.layer_aligned/layer_blocks` with dedicated slot==key complete cache
+**2B-2 implementation status:** implemented as specified below: `MoeCachePlan.layer_aligned/layer_blocks` with dedicated slot==key complete cache
 and legacy equal-split fallback; `moe_route.wgsl` (one WG/token, shared arrays <=512 experts/topk
 <=64, host-identical NaN/+inf/-inf semantics, lower-index tie-break, 4-section route buffer);
-`MoeDevParams`/`MoeRouteParams` 64 B offsets; `gate_up_dev`/`down_dev` for all 6 original raw + 3
-packed shaders (low-bit branch `feat/moe-lowbit` on master `757bee3` extends dev entries to 15 raw
-types: Q2_K/Q3_K/MXFP4/IQ2_XXS/IQ2_XS/IQ2_S/IQ4_XS/IQ1_S/IQ1_M added, with IQ lookups in a
-binding-6 read-only table buffer); `MoeFastPath::{Auto,Off}` (`--moe-fast-path`, `LOKI_MOE_FAST_PATH`, `EngineOptions`,
+`MoeDevParams`/`MoeRouteParams` 64 B offsets; `gate_up_dev`/`down_dev` for all 15 raw + 3
+packed shaders (the six original raw types plus low-bit Q2_K/Q3_K/MXFP4/IQ2_XXS/IQ2_XS/IQ2_S/
+IQ4_XS/IQ1_S/IQ1_M, with IQ lookups in a binding-6 read-only table buffer); `MoeFastPath::{Auto,Off}` (`--moe-fast-path`, `LOKI_MOE_FAST_PATH`, `EngineOptions`,
 `ServerConfig`, `/props.moe_fast_path`, bench `--fast-path`; serde lowercase `"auto"`/`"off"`);
 single-encoder/submit solo + batch fast paths with `fast_layers/calls/submits` counters and fast
 hits folded into cache hits; planner scratch accounts for the 4-section route buffer and
@@ -45,7 +42,7 @@ the Pass-1 stats read (H1 WAR race fix), removes dead scratch, guards route writ
 `fast_plan_eligible`/`moe_fast_dims_ok` so unsupported dims never publish `fast_ready`, with
 fast-path tests asserting exact counters for batch prefill chunks, per-token decode, verify
 prefix/rows, and target prefill in all-family/raw tests. Measured synthetic RTX 4080
-fast-vs-legacy worst logit diff 1.557e-4 across all 24 storage cases (15 raw incl. low-bit + 6 mixed
+fast-vs-legacy worst logit diff 4.334e-4 across all 24 storage cases (15 raw incl. low-bit + 6 mixed
 + 3 packed) x f16/int8 KV (route
 weights 2.98e-8 edge / 5.96e-8 boundaries+stress; solo ~3.6e-7); fast-vs-fast bit-exact across
 1/2-shard layer-aligned layouts; see `docs/MOE_GPU.md` Phase 2B-2 section for bench numbers and
@@ -178,7 +175,8 @@ guard loads/stores with valid flags, all threads hit barriers.
 Optional: avoid route buffer tail writes only if cheap (not required).
 
 **2B-1 files:** new `src/moe_perf.rs`, `src/synth_moe.rs`, `examples/moe_cache_bench.rs`,
-`moe_upload.rs` (optional); modify `gpu_moe.rs`, 6 raw WGSL shaders, `lib.rs`, `generate.rs`
+`moe_upload.rs` (optional); modify `gpu_moe.rs`, the 6 original raw WGSL shaders (now 15 with
+low-bit), `lib.rs`, `generate.rs`
 (`Engine::moe_perf_stats`), serve `/props` optional `moe_perf` + tests, `Cargo.toml`
 (fixtures feature + example), docs `MOE_GPU.md`/ROADMAP/tests counts.
 
@@ -223,11 +221,12 @@ identical; release bench numbers synthetic-labeled.
   `MoePerfStats` fast counters; `/props` flag echo; test helpers pass `Off` so existing
   bit-exact tests keep proving legacy path unchanged; new fast tests (`Auto`): route kernel
   cases, fast-vs-legacy logits tolerance/tokens, fast-vs-fast bit-exact across shard layouts,
-  all 9 original storage families (now 24 cases incl. nine low-bit raw types on `feat/moe-lowbit`),
+  all 9 original storage families (now 24 cases incl. nine low-bit raw types),
 KV f16/int8, hybrid, verify rows, chunked prefill, multi-slot
   concurrent fast, poison fail-stop.
 - **Planner:** update MoE scratch accounting for 4-section route buffer and fast params bytes
-  `(1 + 5*gpu_layers) * MAX_UNIFORM_ALIGNMENT_BYTES`; update lower-bound tests.
+  `(1 + 5*gpu_layers) * MAX_UNIFORM_ALIGNMENT_BYTES`; update lower-bound tests. Low-bit adds
+  the shared 30,848-byte IQ lookup-table buffer once in `aux_bytes` (`MOE_RAW_TABLES_BYTES`).
 
 ### 2C deferred (not now)
 Layer-pinned partial fast path (pinned layers in layer-aligned static blocks, remaining cache

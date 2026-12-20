@@ -21,6 +21,12 @@ pub(crate) const MAX_MOE_SHARDS: u32 = 16;
 /// Maximum number of persistent slots in the mapped MoE upload ring.
 pub(crate) const MOE_UPLOAD_RING_MAX_SLOTS: u32 = 8;
 
+/// Size in bytes of the read-only IQ2/IQ1 grid/sign lookup-table buffer bound
+/// at binding 6 for raw MoE shaders (7,712 little-endian u32 words). Allocated
+/// once per shared `GpuMoe` context and accounted once in MoE planner aux
+/// sizing (`planner::build_input`).
+pub(crate) const MOE_RAW_TABLES_BYTES: u64 = 30_848;
+
 /// Upload-ring slot count for an expert cache with `pool_slots` resident pool
 /// slots: `min(pool_slots, 8)` (0 when the pool has no slots).
 pub(crate) fn upload_ring_slots_for(pool_slots: u32) -> u32 {
@@ -1345,9 +1351,16 @@ pub(crate) fn resolve_expert_storage(
     match scan_raw_experts(gguf, cfg) {
         Ok(kind) => Ok(ExpertStorageMode::Raw(kind)),
         Err(reason) => match requested {
-            MoeExpertFormat::Raw => Err(EngineError::Inference(format!(
-                "raw GPU MoE expert storage (--moe-expert-format raw) is not supported for this model: {reason}; supported raw types: Q4_K, Q5_K, Q6_K, Q8_0, Q4_0, Q5_0 (gate/up same type, down any supported type, widths block-aligned); use --moe-expert-format auto/f16/f32/q8_0 for packed storage"
-            ))),
+            MoeExpertFormat::Raw => {
+                let supported = RawQuantType::ALL
+                    .iter()
+                    .map(|ty| ty.name())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(EngineError::Inference(format!(
+                    "raw GPU MoE expert storage (--moe-expert-format raw) is not supported for this model: {reason}; supported raw types: {supported} (gate/up same type, down any supported type, widths block-aligned); use --moe-expert-format auto/f16/f32/q8_0 for packed storage"
+                )))
+            }
             _ => Ok(ExpertStorageMode::Packed(packed_format)),
         },
     }
@@ -2461,6 +2474,65 @@ mod tests {
     }
 
     #[test]
+    fn raw_quant_type_all_is_complete_and_names_match_exhaustively() {
+        // Exhaustive match over every RawQuantType variant: adding a variant
+        // without updating ALL / name() / ggml() mapping / this test fails to
+        // compile or fails the assertions below.
+        fn expected(ty: RawQuantType) -> (&'static str, GgmlType) {
+            match ty {
+                RawQuantType::Q4_K => ("Q4_K", GgmlType::Q4_K),
+                RawQuantType::Q5_K => ("Q5_K", GgmlType::Q5_K),
+                RawQuantType::Q6_K => ("Q6_K", GgmlType::Q6_K),
+                RawQuantType::Q8_0 => ("Q8_0", GgmlType::Q8_0),
+                RawQuantType::Q4_0 => ("Q4_0", GgmlType::Q4_0),
+                RawQuantType::Q5_0 => ("Q5_0", GgmlType::Q5_0),
+                RawQuantType::Q2_K => ("Q2_K", GgmlType::Q2_K),
+                RawQuantType::Q3_K => ("Q3_K", GgmlType::Q3_K),
+                RawQuantType::IQ2_XXS => ("IQ2_XXS", GgmlType::IQ2_XXS),
+                RawQuantType::IQ2_XS => ("IQ2_XS", GgmlType::IQ2_XS),
+                RawQuantType::MXFP4 => ("MXFP4", GgmlType::MXFP4),
+                RawQuantType::IQ2_S => ("IQ2_S", GgmlType::IQ2_S),
+                RawQuantType::IQ4_XS => ("IQ4_XS", GgmlType::IQ4_XS),
+                RawQuantType::IQ1_S => ("IQ1_S", GgmlType::IQ1_S),
+                RawQuantType::IQ1_M => ("IQ1_M", GgmlType::IQ1_M),
+            }
+        }
+        assert_eq!(RawQuantType::ALL.len(), 15);
+        for ty in RawQuantType::ALL {
+            let (name, ggml) = expected(ty);
+            assert_eq!(ty.name(), name, "{ty:?}");
+            assert_eq!(ty.to_string(), name, "{ty:?}");
+            assert_eq!(ty.ggml(), ggml, "{ty:?}");
+            assert_eq!(RawQuantType::from_ggml(ggml), Some(ty), "{ty:?}");
+            let occurrences = RawQuantType::ALL.iter().filter(|&&x| x == ty).count();
+            assert_eq!(occurrences, 1, "{ty:?} must appear exactly once in ALL");
+        }
+        let listed: Vec<RawQuantType> = RawQuantType::ALL.to_vec();
+        for ty in [
+            RawQuantType::Q4_K,
+            RawQuantType::Q5_K,
+            RawQuantType::Q6_K,
+            RawQuantType::Q8_0,
+            RawQuantType::Q4_0,
+            RawQuantType::Q5_0,
+            RawQuantType::Q2_K,
+            RawQuantType::Q3_K,
+            RawQuantType::IQ2_XXS,
+            RawQuantType::IQ2_XS,
+            RawQuantType::MXFP4,
+            RawQuantType::IQ2_S,
+            RawQuantType::IQ4_XS,
+            RawQuantType::IQ1_S,
+            RawQuantType::IQ1_M,
+        ] {
+            assert!(
+                listed.contains(&ty),
+                "{ty:?} missing from RawQuantType::ALL"
+            );
+        }
+    }
+
+    #[test]
     fn raw_slot_layout_types_row_padding_and_sizes() {
         // All supported raw types are enumerated, map to supported GGML
         // layouts, and match their declared block/value metadata.
@@ -2746,23 +2818,25 @@ mod tests {
             );
         }
 
-        // Same-type raw types (Q8_0, Q4_0, Q5_0, Q5_K, Q6_K) resolve too.
-        for ty in [
-            GgmlType::Q8_0,
-            GgmlType::Q4_0,
-            GgmlType::Q5_0,
-            GgmlType::Q5_K,
-            GgmlType::Q6_K,
-        ] {
+        // Every supported raw type (including all nine low-bit types)
+        // resolves to raw storage in both Auto and explicit Raw modes.
+        for raw_ty in RawQuantType::ALL {
+            let ty = raw_ty.ggml();
             let spec = TinyMoeSpec::raw_moe("qwen3moe", ty, ty, ty);
             let (gguf, cfg) = write_tiny_moe_model_in_memory("resolve-ty", &spec);
-            let raw_ty = RawQuantType::from_ggml(ty).unwrap();
+            let want = ExpertStorageMode::Raw(RawExpertKind {
+                gate_ty: raw_ty,
+                down_ty: raw_ty,
+            });
             assert_eq!(
                 resolve_expert_storage(&gguf, &cfg, MoeExpertFormat::Auto, F16).unwrap(),
-                ExpertStorageMode::Raw(RawExpertKind {
-                    gate_ty: raw_ty,
-                    down_ty: raw_ty
-                })
+                want,
+                "Auto {raw_ty:?}"
+            );
+            assert_eq!(
+                resolve_expert_storage(&gguf, &cfg, MoeExpertFormat::Raw, F16).unwrap(),
+                want,
+                "Raw {raw_ty:?}"
             );
         }
 
@@ -2784,8 +2858,22 @@ mod tests {
         assert!(err.contains("--moe-expert-format raw"), "{err}");
         assert!(err.contains("unsupported raw GGML type"), "{err}");
         assert!(err.contains("F32"), "{err}");
+        let listed = err
+            .split_once("supported raw types:")
+            .map(|(_, tail)| tail)
+            .unwrap_or_else(|| panic!("missing supported raw types list: {err}"));
+        for ty in RawQuantType::ALL {
+            assert!(
+                listed.contains(ty.name()),
+                "{ty:?} missing from raw error: {err}"
+            );
+        }
+        // Explicitly cover the previously omitted low-bit names.
         assert!(err.contains("Q4_K"), "{err}");
         assert!(err.contains("Q6_K"), "{err}");
+        assert!(err.contains("IQ2_XXS"), "{err}");
+        assert!(err.contains("IQ1_M"), "{err}");
+        assert!(err.contains("MXFP4"), "{err}");
 
         // Gate/up type mismatch: Auto falls back; Raw explains the mismatch.
         let spec = TinyMoeSpec::raw_moe("qwen3moe", GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K);

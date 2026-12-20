@@ -24,6 +24,7 @@ use crate::moe_cache::ExpertSlotLayout;
 use crate::moe_cache::{
     copy_expert_raw, expert_tensors, pack_expert, plan_expert_cache_storage, ExpertCache,
     ExpertStorageMode, MoeCachePlan, MoeCacheStats, MoePoolLimits, RawQuantType,
+    MOE_RAW_TABLES_BYTES,
 };
 use crate::moe_perf::{moe_profile_enabled, MoePerfAccum, MoePerfStats};
 use crate::moe_upload::{upload_ring_disabled, MoeUploadRing};
@@ -610,6 +611,7 @@ pub(crate) const MOE_RAW_IQ2S_HI_OFF: usize = 2592;
 pub(crate) const MOE_RAW_IQ1S_LO_OFF: usize = 3616;
 pub(crate) const MOE_RAW_IQ1S_HI_OFF: usize = 5664;
 pub(crate) const MOE_RAW_IQ2_TABLE_WORDS: usize = 7712;
+const _: () = assert!(MOE_RAW_TABLES_BYTES == (MOE_RAW_IQ2_TABLE_WORDS as u64) * 4);
 
 fn raw_iq2_table_words() -> Vec<u32> {
     use loki_gguf::quant_tables::{IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS};
@@ -4188,6 +4190,215 @@ mod tests_audit {
         assert_eq!(offset_of!(MoeRawParams, out_off), 32);
         assert_eq!(offset_of!(MoeRawParams, row_words), 36);
         assert_eq!(offset_of!(MoeRawParams, _p5), 60);
+    }
+
+    #[test]
+    fn moe_raw_iq_table_layout_matches_sources_and_wgsl_constants() {
+        use loki_gguf::quant_tables::{
+            IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, KSIGNS_IQ2XS,
+        };
+        // Source table lengths: sign table is 128 bytes -> 32 little-endian
+        // u32 words; each u64 grid entry is stored as a lo word then a hi word.
+        assert_eq!(KSIGNS_IQ2XS.len(), 128);
+        assert_eq!(IQ2XXS_GRID.len(), 256);
+        assert_eq!(IQ2XS_GRID.len(), 512);
+        assert_eq!(IQ2S_GRID.len(), 1024);
+        assert_eq!(IQ1S_GRID.len(), 2048);
+
+        // Interval layout: contiguous, non-overlapping, exact lengths.
+        let intervals: [(&str, usize, usize); 9] = [
+            ("signs", MOE_RAW_IQ2_SIGNS_OFF, KSIGNS_IQ2XS.len() / 4),
+            ("iq2_xxs_lo", MOE_RAW_IQ2_XXS_LO_OFF, IQ2XXS_GRID.len()),
+            ("iq2_xxs_hi", MOE_RAW_IQ2_XXS_HI_OFF, IQ2XXS_GRID.len()),
+            ("iq2_xs_lo", MOE_RAW_IQ2_XS_LO_OFF, IQ2XS_GRID.len()),
+            ("iq2_xs_hi", MOE_RAW_IQ2_XS_HI_OFF, IQ2XS_GRID.len()),
+            ("iq2_s_lo", MOE_RAW_IQ2S_LO_OFF, IQ2S_GRID.len()),
+            ("iq2_s_hi", MOE_RAW_IQ2S_HI_OFF, IQ2S_GRID.len()),
+            ("iq1_s_lo", MOE_RAW_IQ1S_LO_OFF, IQ1S_GRID.len()),
+            ("iq1_s_hi", MOE_RAW_IQ1S_HI_OFF, IQ1S_GRID.len()),
+        ];
+        let mut sorted = intervals.to_vec();
+        sorted.sort_by_key(|&(_, start, _)| start);
+        let mut next = 0usize;
+        for (name, start, words) in sorted {
+            assert_eq!(start, next, "{name}: offset {start} != contiguous {next}");
+            assert!(words > 0, "{name}: empty interval");
+            next = next
+                .checked_add(words)
+                .unwrap_or_else(|| panic!("{name}: interval overflow"));
+        }
+        assert_eq!(next, MOE_RAW_IQ2_TABLE_WORDS);
+        assert_eq!(MOE_RAW_IQ2_TABLE_WORDS, 7_712);
+        assert_eq!(MOE_RAW_TABLES_BYTES, 30_848);
+        assert_eq!(MOE_RAW_TABLES_BYTES as usize, MOE_RAW_IQ2_TABLE_WORDS * 4);
+        assert_eq!(MOE_RAW_IQ2_SIGNS_OFF, 0);
+        assert_eq!(MOE_RAW_IQ2_XXS_LO_OFF, 32);
+        assert_eq!(MOE_RAW_IQ2_XXS_HI_OFF, 288);
+        assert_eq!(MOE_RAW_IQ2_XS_LO_OFF, 544);
+        assert_eq!(MOE_RAW_IQ2_XS_HI_OFF, 1056);
+        assert_eq!(MOE_RAW_IQ2S_LO_OFF, 1568);
+        assert_eq!(MOE_RAW_IQ2S_HI_OFF, 2592);
+        assert_eq!(MOE_RAW_IQ1S_LO_OFF, 3616);
+        assert_eq!(MOE_RAW_IQ1S_HI_OFF, 5664);
+
+        // Packed table words: signs bytes little-endian; grid bytes (via the
+        // same lo/hi word + shift layout as WGSL grid_byte and quant.rs
+        // grid_byte_u64) spot-checked at index 0 and the last index.
+        let words = raw_iq2_table_words();
+        assert_eq!(words.len(), MOE_RAW_IQ2_TABLE_WORDS);
+        for (i, chunk) in KSIGNS_IQ2XS.chunks(4).enumerate() {
+            let mut want = 0u32;
+            for (b, &v) in chunk.iter().enumerate() {
+                want |= u32::from(v) << (8 * b);
+            }
+            assert_eq!(words[MOE_RAW_IQ2_SIGNS_OFF + i], want, "sign word {i}");
+        }
+        for (label, lo_off, hi_off, grid) in [
+            (
+                "IQ2_XXS",
+                MOE_RAW_IQ2_XXS_LO_OFF,
+                MOE_RAW_IQ2_XXS_HI_OFF,
+                &IQ2XXS_GRID[..],
+            ),
+            (
+                "IQ2_XS",
+                MOE_RAW_IQ2_XS_LO_OFF,
+                MOE_RAW_IQ2_XS_HI_OFF,
+                &IQ2XS_GRID[..],
+            ),
+            (
+                "IQ2_S",
+                MOE_RAW_IQ2S_LO_OFF,
+                MOE_RAW_IQ2S_HI_OFF,
+                &IQ2S_GRID[..],
+            ),
+            (
+                "IQ1_S",
+                MOE_RAW_IQ1S_LO_OFF,
+                MOE_RAW_IQ1S_HI_OFF,
+                &IQ1S_GRID[..],
+            ),
+        ] {
+            for &idx in &[0usize, grid.len() - 1] {
+                let entry = grid[idx];
+                for j in 0..8usize {
+                    // quant.rs grid_byte_u64(entry, j)
+                    let want = ((entry >> (8 * j)) & 0xff) as u8;
+                    let word = if j >= 4 {
+                        words[hi_off + idx]
+                    } else {
+                        words[lo_off + idx]
+                    };
+                    let got = ((word >> ((j & 3) * 8)) & 0xff) as u8;
+                    assert_eq!(got, want, "{label} idx {idx} byte {j}");
+                }
+                // Lo word byte 0 is the low byte of the u64 and hi word byte 0
+                // is the high byte of byte 4..7 (same value as quant.rs).
+                assert_eq!(words[lo_off + idx] as u8, (entry & 0xff) as u8);
+                assert_eq!(
+                    (words[hi_off + idx] & 0xff) as u8,
+                    ((entry >> 32) & 0xff) as u8
+                );
+            }
+        }
+
+        // WGSL constants in every IQ shader must literally match the Rust
+        // offsets (parsed from `const NAME: u32 = VALUEu;`).
+        let signs = MOE_RAW_IQ2_SIGNS_OFF;
+        let xxs_lo = MOE_RAW_IQ2_XXS_LO_OFF;
+        let xxs_hi = MOE_RAW_IQ2_XXS_HI_OFF;
+        let xs_lo = MOE_RAW_IQ2_XS_LO_OFF;
+        let xs_hi = MOE_RAW_IQ2_XS_HI_OFF;
+        let iq2s_lo = MOE_RAW_IQ2S_LO_OFF;
+        let iq2s_hi = MOE_RAW_IQ2S_HI_OFF;
+        let iq1s_lo = MOE_RAW_IQ1S_LO_OFF;
+        let iq1s_hi = MOE_RAW_IQ1S_HI_OFF;
+        let shaders: [(&str, &str, &[(&str, usize)]); 5] = [
+            (
+                "moe_raw_iq2_xxs.wgsl",
+                include_str!("shaders/moe_raw_iq2_xxs.wgsl"),
+                &[
+                    ("IQ_SIGNS_OFF", signs),
+                    ("IQ2XXS_LO_OFF", xxs_lo),
+                    ("IQ2XXS_HI_OFF", xxs_hi),
+                    ("IQ2XS_LO_OFF", xs_lo),
+                    ("IQ2XS_HI_OFF", xs_hi),
+                ],
+            ),
+            (
+                "moe_raw_iq2_xs.wgsl",
+                include_str!("shaders/moe_raw_iq2_xs.wgsl"),
+                &[
+                    ("IQ_SIGNS_OFF", signs),
+                    ("IQ2XXS_LO_OFF", xxs_lo),
+                    ("IQ2XXS_HI_OFF", xxs_hi),
+                    ("IQ2XS_LO_OFF", xs_lo),
+                    ("IQ2XS_HI_OFF", xs_hi),
+                ],
+            ),
+            (
+                "moe_raw_iq2_s.wgsl",
+                include_str!("shaders/moe_raw_iq2_s.wgsl"),
+                &[
+                    ("IQ_SIGNS_OFF", signs),
+                    ("IQ2XXS_LO_OFF", xxs_lo),
+                    ("IQ2XXS_HI_OFF", xxs_hi),
+                    ("IQ2S_LO_OFF", iq2s_lo),
+                    ("IQ2S_HI_OFF", iq2s_hi),
+                ],
+            ),
+            (
+                "moe_raw_iq1_s.wgsl",
+                include_str!("shaders/moe_raw_iq1_s.wgsl"),
+                &[
+                    ("IQ_SIGNS_OFF", signs),
+                    ("IQ1S_LO_OFF", iq1s_lo),
+                    ("IQ1S_HI_OFF", iq1s_hi),
+                ],
+            ),
+            (
+                "moe_raw_iq1_m.wgsl",
+                include_str!("shaders/moe_raw_iq1_m.wgsl"),
+                &[
+                    ("IQ_SIGNS_OFF", signs),
+                    ("IQ1S_LO_OFF", iq1s_lo),
+                    ("IQ1S_HI_OFF", iq1s_hi),
+                ],
+            ),
+        ];
+        for (name, src, expected) in shaders {
+            assert!(
+                src.contains("@group(0) @binding(6) var<storage, read> iq_tables: array<u32>;"),
+                "{name}: binding-6 table declaration missing"
+            );
+            let mut expected_sorted = expected.to_vec();
+            expected_sorted.sort_unstable();
+            let mut found: Vec<(&str, usize)> = Vec::new();
+            for line in src.lines() {
+                let line = line.trim();
+                let Some(rest) = line.strip_prefix("const ") else {
+                    continue;
+                };
+                let Some((decl, value)) = rest.split_once(": u32 = ") else {
+                    continue;
+                };
+                if !decl.ends_with("_OFF") {
+                    continue;
+                }
+                let number = value
+                    .strip_suffix(';')
+                    .and_then(|v| v.strip_suffix('u'))
+                    .unwrap_or_else(|| panic!("{name}: malformed OFF constant `{line}`"))
+                    .parse::<usize>()
+                    .unwrap_or_else(|_| panic!("{name}: non-numeric OFF constant `{line}`"));
+                found.push((decl, number));
+            }
+            found.sort_unstable();
+            assert_eq!(
+                found, expected_sorted,
+                "{name}: WGSL *_OFF constants must match Rust table offsets"
+            );
+        }
     }
 
     #[test]

@@ -9,7 +9,8 @@
 //!   the output head (always on the GPU when at least one layer is offloaded),
 //!   and `token_embd.weight` when full offload needs it for embeddings;
 //! * 1-D aux vectors (norms, biases, RoPE frequencies), using the full-model
-//!   sum as a conservative upper bound;
+//!   sum as a conservative upper bound, plus the shared MoE IQ lookup-table
+//!   buffer once per GPU MoE context ([`MOE_RAW_TABLES_BYTES`]);
 //! * per-slot KV caches for the GPU-resident layers in the selected KV format;
 //! * per-slot activation/staging scratch (plus the batched-prefill scratch
 //!   when all layers are on the GPU);
@@ -21,7 +22,7 @@
 use loki_gguf::{GgufFile, TensorInfo};
 
 use crate::config::{GpuWeightFormat, KvCacheType, ModelConfig, MoeExpertFormat};
-use crate::moe_cache::{ExpertSlotLayout, ExpertStorageMode};
+use crate::moe_cache::{ExpertSlotLayout, ExpertStorageMode, MOE_RAW_TABLES_BYTES};
 use crate::weights::layer_flags;
 use crate::EngineError;
 
@@ -585,12 +586,19 @@ fn build_input(
         .saturating_add(16)
         .saturating_add((GPU_BATCH_TOKENS as u64) * 4);
 
+    let mut aux_bytes = estimate_aux_bytes(gguf, cfg);
+    if cfg.is_moe() {
+        // The shared read-only IQ2/IQ1 lookup-table buffer (binding 6) is
+        // allocated once per GPU MoE context, independent of runner slots.
+        aux_bytes = aux_bytes.saturating_add(MOE_RAW_TABLES_BYTES);
+    }
+
     Ok(GpuPlanInput {
         n_layer: cfg.n_layer,
         layer_weight_bytes,
         head_weight_bytes,
         embed_weight_bytes,
-        aux_bytes: estimate_aux_bytes(gguf, cfg),
+        aux_bytes,
         kv_bytes_per_layer_per_slot: kv_one_layer,
         slots,
         decode_scratch_per_slot,
@@ -2038,6 +2046,20 @@ mod tests {
         assert_eq!(
             fast_params_upper,
             (1 + 5 * cfg.n_layer as u64) * MAX_UNIFORM_ALIGNMENT_BYTES as u64
+        );
+        // MoE aux includes the shared 30,848-byte IQ table buffer exactly
+        // once per shared context (not per runner slot).
+        let aux_without_tables = estimate_aux_bytes(&gguf, &cfg);
+        assert_eq!(
+            input.aux_bytes,
+            aux_without_tables + crate::moe_cache::MOE_RAW_TABLES_BYTES
+        );
+        assert_eq!(input.aux_bytes, aux_without_tables + 30_848);
+        let input_more_slots =
+            build_input(&gguf, &cfg, capacity, slots + 2, fmt, KvCacheType::F16, MIB).unwrap();
+        assert_eq!(
+            input_more_slots.aux_bytes, input.aux_bytes,
+            "shared raw IQ table aux must not scale with runner slots"
         );
         let decode_lower = act_floats * 4
             + staging
