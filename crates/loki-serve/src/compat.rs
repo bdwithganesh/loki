@@ -445,8 +445,16 @@ pub async fn stats(State(state): State<AppState>) -> Response {
     .into_response()
 }
 
-pub async fn clear_cache(State(state): State<AppState>) -> Response {
+pub async fn clear_cache(
+    State(state): State<AppState>,
+    Extension(rid): Extension<RequestId>,
+) -> Response {
+    // Serialize clear against request admission: holding this lane across the active
+    // check and blocking clear ensures no new request can start while files are being
+    // removed (requests arriving meanwhile wait for admission, then run post-clear).
+    let admission = state.lock_admission().await;
     if state.counters_snapshot().2 > 0 {
+        drop(admission);
         return (
             StatusCode::CONFLICT,
             Json(json!({"error": {"message": "A request is currently running.", "type": "cache_busy", "code": "cache_busy"}})),
@@ -454,8 +462,19 @@ pub async fn clear_cache(State(state): State<AppState>) -> Response {
             .into_response();
     }
     if let Ok(engine) = state.require_engine() {
-        engine.clear_prompt_cache();
+        let result = tokio::task::spawn_blocking(move || engine.clear_prompt_cache()).await;
+        if let Err(e) = result {
+            drop(admission);
+            return openai_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "internal_error",
+                format!("cache clear task failed: {e}"),
+                &rid,
+            );
+        }
     }
+    drop(admission);
     Json(json!({"model": state.model_alias(), "cleared": true})).into_response()
 }
 
@@ -1216,7 +1235,7 @@ pub async fn completion(
         logit_bias: Vec::new(),
         logprobs: None,
     };
-    state.begin_request(&rid.0, prompt_ids.len());
+    state.begin_request(&rid.0, prompt_ids.len()).await;
     let (rx, guard) = spawn_generation(state.clone(), engine, gen_req);
     if streaming {
         let meta = LlamaStreamMeta {

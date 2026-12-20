@@ -870,7 +870,7 @@ pub async fn messages(
         logit_bias: Vec::new(),
         logprobs: None,
     };
-    state.begin_request(&rid.0, prepared.prompt_ids.len());
+    state.begin_request(&rid.0, prepared.prompt_ids.len()).await;
     let (rx, guard) = spawn_generation(state.clone(), engine, gen_req);
     if streaming {
         anthropic_sse_stream(rx, guard, id, model, prepared.prompt_ids.len(), parse_tools)

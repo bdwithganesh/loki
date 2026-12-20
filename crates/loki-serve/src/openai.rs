@@ -1100,7 +1100,7 @@ pub async fn chat_completions(
         logit_bias,
         logprobs: logprobs_top.map(|top| LogprobsConfig { top }),
     };
-    state.begin_request(&rid.0, prompt_ids.len());
+    state.begin_request(&rid.0, prompt_ids.len()).await;
     let (rx, guard) = spawn_generation(state.clone(), engine, gen_req);
     if streaming {
         chat_sse_stream(rx, guard, id, created, model, include_usage, parse_tools)
@@ -1510,7 +1510,7 @@ pub async fn completions(
         logit_bias,
         logprobs: logprobs_top.map(|top| LogprobsConfig { top }),
     };
-    state.begin_request(&rid.0, prompt_ids.len());
+    state.begin_request(&rid.0, prompt_ids.len()).await;
     let (rx, guard) = spawn_generation(state.clone(), engine, gen_req);
     if streaming {
         completion_sse_stream(rx, guard, id, created, model, include_usage, prompt_text)

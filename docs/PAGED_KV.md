@@ -358,15 +358,20 @@ tokens with `ignore_eos`:
   tokens) at startup; the first request after restart reported `tokens_cached: 4`, identical
   content, and 24 disk page loads (1,572,864 bytes read). The auto snapshot file was
   344,256 bytes.
-- Background autosave (`feat/async-autosave`): the same `--prompt-cache-dir` persistence now runs
-  on the engine's `loki-autosave` worker for paged and non-paged engines alike. Completed requests
-  return/Done before the worker reads the slot's KV rows or writes the file; the slot stays
-  reserved (`/slots` `is_processing=true`) until the worker finishes, and paged snapshot/restore
-  still locks the paged state per layer on the worker (other slots proceed between layers).
-  Auto-persist files are eventually consistent: `Engine::flush_persistence()` (or engine drop)
-  waits for queued autosaves, while `/v1/cache/clear`, manual `restore`/`erase`, and queued/in-flight
-  autosaves coordinate so stale snapshots cannot overwrite cleared/restored/erased state (see
-  README/PORTING background-autosave notes and live latency numbers).
+- Background autosave (`feat/async-autosave`, audit follow-up): the same `--prompt-cache-dir`
+  persistence runs on the engine's `loki-autosave` worker for paged and non-paged engines alike.
+  Completed requests return/Done before the worker reads the slot's KV rows or writes the file;
+  the slot stays reserved (`/slots` `is_processing=true`) until the worker finishes, and paged
+  snapshot/restore still locks the paged state per layer on the worker (other slots proceed between
+  layers). Auto-persist files are eventually consistent: `Engine::flush_persistence()` (or engine
+  drop) waits for queued autosaves, while `/v1/cache/clear` (serialized with request admission and
+  run on `spawn_blocking`), manual `restore`/`erase`, and queued/in-flight autosaves coordinate so
+  stale snapshots cannot overwrite cleared/restored/erased state. Manual `restore` validates the
+  snapshot before reserving the slot (validation errors preserve pending autosaves); a successful
+  restore supersedes/cancels a queued autosave, waits for an in-flight one, and removes the stale
+  auto-persist file (so restart does not resurrect pre-restore cache); `clear_prompt_cache` uses a
+  clearing epoch that prevents completions during clear from re-enqueueing old-epoch jobs see
+  README/PORTING background-autosave notes, single-slot scope, and live latency numbers).
 
 ### Streamed mode (context / working set larger than pool)
 
@@ -576,8 +581,9 @@ Unicode-scalar completion `text_offset`, LRU `storageBarrier`, and `open_with_li
   steps; snapshot/restore release the lock per layer and `/props` uses cached non-blocking stats.
   Background prompt-cache snapshots (`loki-autosave` worker) still reserve their slot busily
   (`draining`) while reading the paged rows and writing the file; other slots can proceed between
-  layers, and auto-persist files are eventually consistent until the worker finishes or
-  `Engine::flush_persistence()` returns.
+  layers, auto-persist files are eventually consistent until the worker finishes or
+  `Engine::flush_persistence()` returns, and `max_slots=1` sequential requests wait for the
+  draining slot (multi-slot/idle-slot workloads get the request-path win).
 - Paged mode was verified with real models on full GPU and hybrid suffix, f16/int8, speculative
   `prompt`, prompt-cache save/restore/restart; draft-model speculation under paging and hybrid
   snapshot/restore on real models use the same paged verify/snapshot primitives but were not
