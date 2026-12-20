@@ -47,7 +47,9 @@ pub use page_cache::{
     StagingRing,
 };
 pub use planner::{
-    plan_gpu_layers, GpuPlan, GpuPlanInput, DEFAULT_VRAM_BUDGET_MIB, VRAM_HEADROOM_PERCENT,
+    plan_gpu_layers, plan_moe_cache_bytes, plan_moe_from_components, plan_moe_gpu_layers, GpuPlan,
+    GpuPlanInput, MoeAutoPlan, DEFAULT_VRAM_BUDGET_MIB, GPU_VERIFY_ROWS,
+    MAX_UNIFORM_ALIGNMENT_BYTES, MOE_WAVE_GROUP_CAP, VRAM_HEADROOM_PERCENT,
 };
 pub use sampler::{
     apply_logit_bias, greedy_token, is_deterministic_greedy, log_softmax_top, prepare_logits,

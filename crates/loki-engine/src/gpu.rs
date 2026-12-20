@@ -74,41 +74,62 @@ const NO_BIAS: u32 = u32::MAX;
 /// Serializes `request_device` calls within one process (see `GpuShared::new`).
 pub(crate) static GPU_DEVICE_INIT_LOCK: Mutex<()> = Mutex::new(());
 
+/// Create one fresh wgpu device/queue pair (production device lifecycle).
+/// Serialized within the process because some drivers transiently fail
+/// `request_device` when many devices initialize simultaneously.
+fn create_gpu_device() -> Result<(GpuAdapterInfo, Arc<wgpu::Device>, Arc<wgpu::Queue>), String> {
+    let _init_guard = GPU_DEVICE_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (adapter, adapter_info) = pick_adapter()?;
+    let limits = adapter.limits();
+    let (device, queue) = pollster::block_on(adapter.request_device(
+        &wgpu::DeviceDescriptor {
+            label: Some("loki-gpu"),
+            required_features: wgpu::Features::empty(),
+            required_limits: limits.clone(),
+        },
+        None,
+    ))
+    .map_err(|e| format!("request_device failed on {}: {e}", adapter_info.name))?;
+    Ok((adapter_info, Arc::new(device), Arc::new(queue)))
+}
+
 /// Test-only process-wide shared wgpu device/queue. Creating one device per
 /// test context leaks driver device slots on Windows/Vulkan when the suite
-/// creates many contexts; tests share one device (each context still owns all
-/// of its buffers, pipelines and bind groups independently).
+/// creates many contexts (device creation starts failing after ~72 devices in
+/// one test process); tests share one device (each context still owns all of
+/// its buffers, pipelines and bind groups independently). Production
+/// `GpuShared::new` uses `create_gpu_device()` (one device per engine).
 #[cfg(test)]
 fn test_shared_device() -> Result<(GpuAdapterInfo, Arc<wgpu::Device>, Arc<wgpu::Queue>), String> {
     use std::sync::OnceLock;
     static SHARED: OnceLock<Result<(GpuAdapterInfo, Arc<wgpu::Device>, Arc<wgpu::Queue>), String>> =
         OnceLock::new();
-    let entry = SHARED.get_or_init(|| {
-        let _init_guard = GPU_DEVICE_INIT_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (adapter, adapter_info) = pick_adapter()?;
-        let limits = adapter.limits();
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &wgpu::DeviceDescriptor {
-                label: Some("loki-gpu-test-shared"),
-                required_features: wgpu::Features::empty(),
-                required_limits: limits.clone(),
-            },
-            None,
-        ))
-        .map_err(|e| format!("request_device failed on {}: {e}", adapter_info.name))?;
-        Ok((adapter_info, Arc::new(device), Arc::new(queue)))
-    });
-    entry
-        .clone()
-        .map(|(info, device, queue)| (info, device, queue))
+    SHARED.get_or_init(create_gpu_device).clone()
 }
 
 /// Test-only adapter availability probe using the shared test device.
 #[cfg(test)]
 pub(crate) fn gpu_test_available() -> bool {
     test_shared_device().is_ok()
+}
+
+/// Test-only fresh production device creation/drop lifecycle smoke (one
+/// device; exercises `create_gpu_device` and release outside the shared test
+/// device).
+#[cfg(test)]
+pub(crate) fn test_fresh_device_roundtrip() -> Result<(), String> {
+    let (_info, device, queue) = create_gpu_device()?;
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("loki-gpu-fresh-smoke"),
+        size: 16,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&buf, 0, &[7u8; 16]);
+    let _ = device.poll(wgpu::Maintain::Wait);
+    Ok(())
 }
 /// Maximum tokens processed in one batched GPU prefill chunk.
 const BATCH_MAX: usize = crate::planner::GPU_BATCH_TOKENS;
@@ -117,7 +138,7 @@ const BATCH_TILE: usize = 8;
 /// Maximum tokens in one speculative-verification batch. Fits a single
 /// 8-token batch matvec tile and bounds the per-slot batch logits scratch and
 /// staging readback to `VERIFY_MAX * n_vocab` floats.
-const VERIFY_MAX: usize = 8;
+const VERIFY_MAX: usize = crate::planner::GPU_VERIFY_ROWS;
 
 /// Maximum independent rows (sequence slots) in one multi-slot batched decode
 /// step. Equal to one 8-token weight-reuse tile of the batch matvec kernels.
@@ -2393,7 +2414,7 @@ impl GpuShared {
         let first_layer = total_layers - num_layers;
         if cfg.is_moe() && paging.is_some() {
             return Err(
-                "MoE models are not supported with paged KV in Phase 1 (--kv-page-dir); omit --kv-page-dir or use --gpu-layers 0 on CPU"
+                "MoE models are not supported with paged KV in Phase 1; omit --kv-page-dir"
                     .to_string(),
             );
         }
@@ -2404,26 +2425,7 @@ impl GpuShared {
         cfg.validate_gpu_kv_dims(kv_type)?;
 
         #[cfg(not(test))]
-        let (adapter_info, device, queue) = {
-            // Serialize wgpu device creation across concurrent engine
-            // initializations in this process; some drivers transiently fail
-            // request_device when many devices initialize simultaneously.
-            let _init_guard = GPU_DEVICE_INIT_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let (adapter, adapter_info) = pick_adapter()?;
-            let limits = adapter.limits();
-            let (device, queue) = pollster::block_on(adapter.request_device(
-                &wgpu::DeviceDescriptor {
-                    label: Some("loki-gpu"),
-                    required_features: wgpu::Features::empty(),
-                    required_limits: limits.clone(),
-                },
-                None,
-            ))
-            .map_err(|e| format!("request_device failed on {}: {e}", adapter_info.name))?;
-            (adapter_info, Arc::new(device), Arc::new(queue))
-        };
+        let (adapter_info, device, queue) = create_gpu_device()?;
         #[cfg(test)]
         let (adapter_info, device, queue) = test_shared_device()?;
         let max_buffer = device.limits().max_buffer_size;

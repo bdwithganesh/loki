@@ -115,9 +115,15 @@ pub(crate) struct MoePoolLimits {
 pub(crate) struct MoeCachePlan {
     pub layout: ExpertSlotLayout,
     pub shards: u32,
-    pub slots_per_shard: u32,
+    /// Slots in each shard (length `shards`, sum `total_slots`); first
+    /// `wanted % shards` shards hold one extra slot. Every entry is at most
+    /// `min(max_buffer_size, max_storage_buffer_binding_size) / slot_bytes`.
+    pub shard_slots: Vec<u32>,
     pub total_slots: u32,
+    /// Largest per-shard buffer size in bytes (max over `shard_slots`).
     pub shard_bytes: u64,
+    /// Exact sum of all shard buffer sizes (`total_slots * slot_bytes`), which
+    /// never exceeds the requested cache budget.
     pub total_bytes: u64,
     /// Key space size: `gpu_layers * n_expert`.
     pub keys: u32,
@@ -125,12 +131,39 @@ pub(crate) struct MoeCachePlan {
     pub n_expert: u32,
 }
 
+impl MoeCachePlan {
+    /// Byte size of one shard buffer.
+    pub(crate) fn shard_byte_size(&self, shard: u32) -> u64 {
+        u64::from(self.shard_slots[shard as usize]) * self.layout.slot_bytes
+    }
+
+    /// Map a global cache slot index to `(shard, local)` using the exact
+    /// per-shard slot counts.
+    pub(crate) fn slot_location(&self, slot: u32) -> MoeSlot {
+        let mut start = 0u32;
+        for (shard, &count) in self.shard_slots.iter().enumerate() {
+            let end = start + count;
+            if slot < end {
+                return MoeSlot {
+                    shard: shard as u32,
+                    local: slot - start,
+                };
+            }
+            start = end;
+        }
+        debug_assert!(false, "slot {slot} outside planned cache pool");
+        MoeSlot { shard: 0, local: 0 }
+    }
+}
+
 /// Plan the sharded expert pool for a cache byte budget.
 ///
 /// `wanted = min(cache_budget / slot_bytes, keys)` slots, capped so at most
 /// [`MAX_MOE_SHARDS`] shards of `min(limits) / slot_bytes` slots are needed.
-/// Shards are balanced evenly (`slots_per_shard = ceil(wanted / shards)`), so
-/// `total_slots` can be slightly larger than `wanted` due to shard rounding.
+/// Shards are split exactly (`shard_slots[s] = floor(wanted / shards)` plus one
+/// for the first `wanted % shards` shards), so `total_slots == wanted` and
+/// `total_bytes == wanted * slot_bytes <= cache_budget_bytes`; there is no
+/// rounding over-budget.
 pub(crate) fn plan_expert_cache(
     cfg: &ModelConfig,
     fmt: GpuWeightFormat,
@@ -185,18 +218,33 @@ pub(crate) fn plan_expert_cache(
             "MoE expert cache needs {shards} shards, above the {MAX_MOE_SHARDS}-shard limit"
         ));
     }
-    let slots_per_shard = wanted.div_ceil(shards).max(1);
-    if slots_per_shard > cap_per_shard {
+    let base = wanted / shards;
+    let remainder = wanted % shards;
+    if base == 0 {
         return Err(format!(
-            "MoE expert cache shard of {slots_per_shard} slots exceeds GPU buffer capacity {cap_per_shard}"
+            "MoE expert cache wanted {wanted} slots across {shards} shards leaves an empty shard"
         ));
     }
-    let total_slots_u64 = shards
-        .checked_mul(slots_per_shard)
-        .ok_or_else(|| "MoE expert cache total slot count overflow".to_string())?;
+    let mut shard_slots: Vec<u32> = Vec::with_capacity(shards as usize);
+    let mut max_shard_slots = 0u64;
+    for shard in 0..shards {
+        let slots = base + u64::from(shard < remainder);
+        if slots > cap_per_shard {
+            return Err(format!(
+                "MoE expert cache shard of {slots} slots exceeds GPU buffer capacity {cap_per_shard}"
+            ));
+        }
+        max_shard_slots = max_shard_slots.max(slots);
+        shard_slots.push(
+            u32::try_from(slots)
+                .map_err(|_| "MoE expert cache shard slot count overflow".to_string())?,
+        );
+    }
+    let total_slots_u64: u64 = shard_slots.iter().map(|&s| u64::from(s)).sum();
+    debug_assert_eq!(total_slots_u64, wanted);
     let total_slots = u32::try_from(total_slots_u64)
         .map_err(|_| "MoE expert cache total slot count exceeds 32-bit indexing".to_string())?;
-    let shard_bytes = slots_per_shard
+    let shard_bytes = max_shard_slots
         .checked_mul(slot_bytes)
         .ok_or_else(|| "MoE expert cache shard byte size overflow".to_string())?;
     if shard_bytes > max_pool {
@@ -204,17 +252,15 @@ pub(crate) fn plan_expert_cache(
             "MoE expert cache shard needs {shard_bytes} bytes, above the GPU storage-buffer limit {max_pool}"
         ));
     }
-    let total_bytes = shards
-        .checked_mul(shard_bytes)
+    let total_bytes = total_slots_u64
+        .checked_mul(slot_bytes)
         .ok_or_else(|| "MoE expert cache total byte size overflow".to_string())?;
     let shards_u32 =
         u32::try_from(shards).map_err(|_| "MoE expert cache shard count overflow".to_string())?;
-    let slots_per_shard_u32 = u32::try_from(slots_per_shard)
-        .map_err(|_| "MoE expert cache slot count overflow".to_string())?;
     Ok(MoeCachePlan {
         layout,
         shards: shards_u32,
-        slots_per_shard: slots_per_shard_u32,
+        shard_slots,
         total_slots,
         shard_bytes,
         total_bytes,
@@ -259,11 +305,12 @@ pub(crate) struct MoeMiss {
 
 /// LRU expert cache with per-wave pinning.
 ///
-/// Slots are numbered `0..total_slots`; `shard = slot / slots_per_shard`,
-/// `local = slot % slots_per_shard`. Within one [`Self::acquire_wave`] call,
-/// every acquired slot (hit or miss) is pinned so later misses in the same
-/// wave cannot evict experts already reserved for that wave. A new wave starts
-/// with a fresh generation, so pins never leak across waves.
+/// Slots are numbered `0..total_slots` and mapped to a shard/local address by
+/// [`MoeCachePlan::slot_location`] (shards hold exact, possibly unequal slot
+/// counts). Within one [`Self::acquire_wave`] call, every acquired slot (hit
+/// or miss) is pinned so later misses in the same wave cannot evict experts
+/// already reserved for that wave. A new wave starts with a fresh generation,
+/// so pins never leak across waves.
 pub(crate) struct ExpertCache {
     plan: MoeCachePlan,
     /// `key -> slot` or [`NONE`].
@@ -426,7 +473,6 @@ impl ExpertCache {
         self.wave_gen += 1;
         let gen = self.wave_gen;
         self.waves += 1;
-        let slots_per_shard = self.plan.slots_per_shard;
         let mut slots = Vec::with_capacity(keys.len());
         let mut misses = Vec::new();
         for &key in keys {
@@ -439,15 +485,15 @@ impl ExpertCache {
             } else {
                 let s = self.insert_new(key, gen)?;
                 self.misses += 1;
-                let shard = s as u32 / slots_per_shard;
-                let local = s as u32 % slots_per_shard;
-                misses.push(MoeMiss { key, shard, local });
+                let location = self.plan.slot_location(s as u32);
+                misses.push(MoeMiss {
+                    key,
+                    shard: location.shard,
+                    local: location.local,
+                });
                 s
             };
-            slots.push(MoeSlot {
-                shard: slot as u32 / slots_per_shard,
-                local: slot as u32 % slots_per_shard,
-            });
+            slots.push(self.plan.slot_location(slot as u32));
         }
         Ok((slots, misses))
     }
@@ -899,7 +945,7 @@ mod tests {
         // Budget for 3 slots, keyspace 2 layers * 8 experts = 16.
         let p = plan_expert_cache(&cfg, F16, 2, 3 * slot, limits).unwrap();
         assert_eq!(p.shards, 1);
-        assert_eq!(p.slots_per_shard, 3);
+        assert_eq!(p.shard_slots, vec![3]);
         assert_eq!(p.total_slots, 3);
         assert_eq!(p.shard_bytes, 3 * slot);
         assert_eq!(p.total_bytes, 3 * slot);
@@ -907,12 +953,13 @@ mod tests {
         assert_eq!(p.gpu_layers, 2);
         assert_eq!(p.n_expert, 8);
         assert_eq!(p.layout, layout);
+        assert_eq!(p.shard_byte_size(0), 3 * slot);
 
         // Budget larger than the key space caps at keys.
         let p = plan_expert_cache(&cfg, F16, 2, 1000 * slot, limits).unwrap();
         assert_eq!(p.total_slots, 16);
         assert_eq!(p.shards, 1);
-        assert_eq!(p.slots_per_shard, 16);
+        assert_eq!(p.shard_slots, vec![16]);
 
         // Shard cap from buffer limits: 2 slots per shard, 10 wanted -> 5 shards.
         let limited = MoePoolLimits {
@@ -921,18 +968,33 @@ mod tests {
         };
         let p = plan_expert_cache(&cfg, F16, 2, 10 * slot, limited).unwrap();
         assert_eq!(p.shards, 5);
-        assert_eq!(p.slots_per_shard, 2);
+        assert_eq!(p.shard_slots, vec![2; 5]);
         assert_eq!(p.total_slots, 10);
         assert_eq!(p.shard_bytes, 2 * slot);
         assert_eq!(p.total_bytes, 10 * slot);
         assert!(p.shard_bytes <= 2 * slot);
 
-        // Rounding: wanted 5 with 2 slots/shard -> 3 shards x 2 = 6 slots.
+        // Exact distribution: wanted 5 with 2 slots/shard -> shards [2, 2, 1],
+        // total stays 5 (never 6) and total_bytes stays within budget.
         let p = plan_expert_cache(&cfg, F16, 2, 5 * slot, limited).unwrap();
         assert_eq!(p.shards, 3);
-        assert_eq!(p.slots_per_shard, 2);
-        assert_eq!(p.total_slots, 6);
-        assert_eq!(p.total_bytes, 6 * slot);
+        assert_eq!(p.shard_slots, vec![2, 2, 1]);
+        assert_eq!(p.total_slots, 5);
+        assert_eq!(p.total_bytes, 5 * slot);
+        assert_eq!(p.shard_bytes, 2 * slot);
+        assert_eq!(p.shard_byte_size(0), 2 * slot);
+        assert_eq!(p.shard_byte_size(1), 2 * slot);
+        assert_eq!(p.shard_byte_size(2), slot);
+        assert_eq!(
+            (0..5).map(|s| p.slot_location(s)).collect::<Vec<_>>(),
+            vec![
+                MoeSlot { shard: 0, local: 0 },
+                MoeSlot { shard: 0, local: 1 },
+                MoeSlot { shard: 1, local: 0 },
+                MoeSlot { shard: 1, local: 1 },
+                MoeSlot { shard: 2, local: 0 },
+            ]
+        );
 
         // Shard limit: 2 slots/shard x 16 shards max = 32 slots; keyspace 32.
         let cfg3 = ModelConfig {
@@ -942,7 +1004,7 @@ mod tests {
         let p = plan_expert_cache(&cfg3, F16, 4, 1000 * slot, limited).unwrap();
         assert_eq!(p.keys, 32);
         assert_eq!(p.shards, MAX_MOE_SHARDS);
-        assert_eq!(p.slots_per_shard, 2);
+        assert_eq!(p.shard_slots, vec![2; MAX_MOE_SHARDS as usize]);
         assert_eq!(p.total_slots, 32);
 
         // Binding limit smaller than buffer limit is the binding one.
@@ -952,8 +1014,74 @@ mod tests {
         };
         let p = plan_expert_cache(&cfg, F16, 2, 12 * slot, binding_tight).unwrap();
         assert_eq!(p.shards, 4);
-        assert_eq!(p.slots_per_shard, 3);
+        assert_eq!(p.shard_slots, vec![3; 4]);
         assert_eq!(p.total_slots, 12);
+    }
+
+    #[test]
+    fn plan_expert_cache_exact_shard_distribution_and_budget_boundaries() {
+        let cfg = cfg_e64_ff128_ne8();
+        let slot = ExpertSlotLayout::new(&cfg, F16).unwrap().slot_bytes;
+        // Capacity 2 slots per shard; exercise every wanted count 1..=16.
+        let limited = MoePoolLimits {
+            max_buffer_size: 2 * slot,
+            max_storage_binding_size: 2 * slot,
+        };
+        for wanted in 1..=16u64 {
+            let budget = wanted * slot;
+            let p = plan_expert_cache(&cfg, F16, 2, budget, limited).unwrap();
+            assert_eq!(p.total_slots as u64, wanted, "wanted {wanted}");
+            assert_eq!(p.total_bytes, wanted * slot, "wanted {wanted}");
+            assert!(p.total_bytes <= budget, "wanted {wanted} over budget");
+            assert_eq!(
+                p.shard_slots.iter().map(|&s| u64::from(s)).sum::<u64>(),
+                wanted
+            );
+            assert_eq!(p.shard_slots.len() as u32, p.shards);
+            for &n in &p.shard_slots {
+                assert!(n >= 1 && n <= 2, "wanted {wanted}: invalid shard {n}");
+                // A shard always fits the GPU buffer binding limit.
+                assert!(u64::from(n) * slot <= 2 * slot);
+            }
+            // Exact round-trip of shard/local -> global slot -> mapping.
+            let mut expected_slot = 0u32;
+            for (shard, &n) in p.shard_slots.iter().enumerate() {
+                for local in 0..n {
+                    let loc = p.slot_location(expected_slot);
+                    assert_eq!(
+                        loc,
+                        MoeSlot {
+                            shard: shard as u32,
+                            local
+                        }
+                    );
+                    expected_slot += 1;
+                }
+            }
+            assert_eq!(expected_slot, p.total_slots);
+            // Keyspace budget boundary: one extra slot is charged exactly.
+            if wanted < 16 {
+                let p_next = plan_expert_cache(&cfg, F16, 2, (wanted + 1) * slot, limited).unwrap();
+                assert_eq!(p_next.total_slots as u64, wanted + 1);
+                assert_eq!(p_next.total_bytes, (wanted + 1) * slot);
+            }
+            // Any budget between wanted-1 and wanted slots plans wanted slots.
+            if wanted > 1 {
+                let p_low = plan_expert_cache(&cfg, F16, 2, wanted * slot - 1, limited).unwrap();
+                assert_eq!(p_low.total_slots as u64, wanted - 1);
+                assert!(p_low.total_bytes <= wanted * slot - 1);
+            }
+        }
+        // Largest allowed sharded cache (32 slots with 16 shards of 2) still
+        // leaves any extra budget unused.
+        let cfg4 = ModelConfig {
+            n_layer: 4,
+            ..cfg.clone()
+        };
+        let p = plan_expert_cache(&cfg4, F16, 4, 100 * slot, limited).unwrap();
+        assert_eq!(p.total_slots, 32);
+        assert_eq!(p.total_bytes, 32 * slot);
+        assert!(p.total_bytes <= 100 * slot);
     }
 
     #[test]
@@ -989,7 +1117,7 @@ mod tests {
         let plan = MoeCachePlan {
             layout,
             shards: 1,
-            slots_per_shard: 3,
+            shard_slots: vec![3],
             total_slots: 3,
             shard_bytes: layout.slot_bytes * 3,
             total_bytes: layout.slot_bytes * 3,
@@ -1063,7 +1191,7 @@ mod tests {
         let plan = MoeCachePlan {
             layout,
             shards: 1,
-            slots_per_shard: 2,
+            shard_slots: vec![2],
             total_slots: 2,
             shard_bytes: layout.slot_bytes * 2,
             total_bytes: layout.slot_bytes * 2,
@@ -1102,7 +1230,7 @@ mod tests {
         let plan = MoeCachePlan {
             layout,
             shards: 1,
-            slots_per_shard: 1,
+            shard_slots: vec![1],
             total_slots: 1,
             shard_bytes: layout.slot_bytes,
             total_bytes: layout.slot_bytes,
@@ -1201,7 +1329,7 @@ mod tests {
         let plan = MoeCachePlan {
             layout,
             shards: 1,
-            slots_per_shard: 3,
+            shard_slots: vec![3],
             total_slots: 3,
             shard_bytes: layout.slot_bytes * 3,
             total_bytes: layout.slot_bytes * 3,
@@ -1263,7 +1391,7 @@ mod tests {
         let plan = MoeCachePlan {
             layout,
             shards: 2,
-            slots_per_shard: 2,
+            shard_slots: vec![2, 2],
             total_slots: 4,
             shard_bytes: layout.slot_bytes * 2,
             total_bytes: layout.slot_bytes * 4,
@@ -1288,6 +1416,37 @@ mod tests {
                 .map(|m| (m.shard, m.local))
                 .collect::<Vec<_>>(),
             vec![(0, 0), (0, 1), (1, 0), (1, 1)]
+        );
+
+        // Unequal shard sizes from exact distribution: [2, 1] maps slot 2 to
+        // shard 1 local 0 (never shard 0 local 2).
+        let plan = MoeCachePlan {
+            layout,
+            shards: 2,
+            shard_slots: vec![2, 1],
+            total_slots: 3,
+            shard_bytes: layout.slot_bytes * 2,
+            total_bytes: layout.slot_bytes * 3,
+            keys: 8,
+            gpu_layers: 1,
+            n_expert: 8,
+        };
+        let mut cache = ExpertCache::new(plan);
+        let (slots, misses) = cache.acquire_wave(&[5, 2, 7]).unwrap();
+        assert_eq!(
+            slots,
+            vec![
+                MoeSlot { shard: 0, local: 0 },
+                MoeSlot { shard: 0, local: 1 },
+                MoeSlot { shard: 1, local: 0 },
+            ]
+        );
+        assert_eq!(
+            misses
+                .iter()
+                .map(|m| (m.shard, m.local))
+                .collect::<Vec<_>>(),
+            vec![(0, 0), (0, 1), (1, 0)]
         );
     }
 
@@ -1395,44 +1554,82 @@ mod tests {
     }
 
     #[test]
-    fn pack_expert_from_quantized_sources_matches_dequantized_rows() {
+    fn pack_expert_full_slot_parity_all_sources_formats_and_experts() {
         use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
-        for (src_ty, fmt) in [
-            (GgmlType::Q8_0, F16),
-            (GgmlType::Q8_0, Q8_0),
-            (GgmlType::Q4_K, F16),
-            (GgmlType::Q4_K, Q8_0),
-            (GgmlType::Q4_K, F32),
-        ] {
+        // Full-slot word-for-word parity against scalar-dequantized source rows
+        // for every supported source x GPU-format combination, multiple
+        // experts, and all gate/up/down rows (including Q8_0 -> F32).
+        let combos = [
+            ("f32", GgmlType::F32),
+            ("q8", GgmlType::Q8_0),
+            ("q4k", GgmlType::Q4_K),
+        ];
+        for (tag, src_ty) in combos {
             let spec = if src_ty == GgmlType::Q4_K {
                 TinyMoeSpec::q4k("qwen3moe")
             } else {
                 TinyMoeSpec::small_for_graph(src_ty, 64, 128, 4)
             };
-            let (gguf, cfg) = write_tiny_moe_model_in_memory("pack-q", &spec);
-            let tensors = expert_tensors(&gguf, 1).unwrap();
-            let layout = ExpertSlotLayout::new(&cfg, fmt).unwrap();
-            let mut dst = vec![0u8; layout.slot_bytes as usize];
-            let expert = 1usize;
-            pack_expert(&cfg, fmt, &layout, expert, &tensors, &mut dst).unwrap();
-            // Re-pack expert 1's first gate row from the scalar-dequantized
-            // source; must match bit for bit (SIMD and scalar dequant produce
-            // identical f32 values per loki-gguf's contract).
+            let (gguf, cfg) = write_tiny_moe_model_in_memory("pack-all", &spec);
+            let tensors = expert_tensors(&gguf, 0).unwrap();
+            let e = cfg.n_embd;
             let ffe = cfg.n_ff_expert;
-            let gate_src_row = gguf
-                .tensor_row_f32("blk.1.ffn_gate_exps.weight", expert * ffe)
-                .unwrap();
-            let mut expected = vec![0u32; layout.row_words_embd as usize];
-            pack_row(&gate_src_row, fmt, &mut expected).unwrap();
-            let dst_words: Vec<u32> = dst
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
-            assert_eq!(
-                &dst_words[..expected.len()],
-                &expected[..],
-                "src {src_ty:?} fmt {fmt:?}"
-            );
+            for fmt in [F32, F16, Q8_0] {
+                let layout = ExpertSlotLayout::new(&cfg, fmt).unwrap();
+                let row_words_embd = layout.row_words_embd as usize;
+                let row_words_ff = layout.row_words_ff as usize;
+                for expert in [0usize, 2] {
+                    let mut dst = vec![0u8; layout.slot_bytes as usize];
+                    pack_expert(&cfg, fmt, &layout, expert, &tensors, &mut dst).unwrap();
+                    let dst_words: Vec<u32> = dst
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+                    assert_eq!(dst_words.len() as u32, layout.slot_words);
+                    let mut expected = vec![0u32; layout.slot_words as usize];
+                    let mut gate_base = 0usize;
+                    let mut up_base = layout.gate_words as usize;
+                    for r in 0..ffe {
+                        let gate_row = gguf
+                            .tensor_row_f32("blk.0.ffn_gate_exps.weight", expert * ffe + r)
+                            .unwrap();
+                        let up_row = gguf
+                            .tensor_row_f32("blk.0.ffn_up_exps.weight", expert * ffe + r)
+                            .unwrap();
+                        pack_row(
+                            &gate_row,
+                            fmt,
+                            &mut expected[gate_base..gate_base + row_words_embd],
+                        )
+                        .unwrap();
+                        pack_row(
+                            &up_row,
+                            fmt,
+                            &mut expected[up_base..up_base + row_words_embd],
+                        )
+                        .unwrap();
+                        gate_base += row_words_embd;
+                        up_base += row_words_embd;
+                    }
+                    let mut down_base = (layout.gate_words + layout.up_words) as usize;
+                    for r in 0..e {
+                        let down_row = gguf
+                            .tensor_row_f32("blk.0.ffn_down_exps.weight", expert * e + r)
+                            .unwrap();
+                        pack_row(
+                            &down_row,
+                            fmt,
+                            &mut expected[down_base..down_base + row_words_ff],
+                        )
+                        .unwrap();
+                        down_base += row_words_ff;
+                    }
+                    assert_eq!(
+                        dst_words, expected,
+                        "full-slot parity failed for src={tag} fmt={fmt:?} expert={expert}"
+                    );
+                }
+            }
         }
     }
 

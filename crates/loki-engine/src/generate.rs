@@ -1167,6 +1167,7 @@ fn load_gpu_backends(
     fingerprint: u64,
     moe_expert_cache_mib: Option<u64>,
     vram_budget_mib: Option<u64>,
+    planned_moe_cache_bytes: Option<u64>,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let total_layers = config.n_layer;
     let count = match gpu_layers {
@@ -1185,21 +1186,25 @@ fn load_gpu_backends(
         }
         if paging.is_some() {
             return Err(EngineError::KvPaging(
-                "MoE models are not supported with paged KV in Phase 1 (--kv-page-dir); omit --kv-page-dir or use --gpu-layers 0 on CPU".to_string(),
+                "MoE models are not supported with paged KV in Phase 1; omit --kv-page-dir"
+                    .to_string(),
             ));
         }
         let budget_mib = vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB);
-        moe_cache_bytes = crate::planner::plan_moe_cache_bytes(
-            gguf.as_ref(),
-            config,
-            capacity,
-            slots,
-            gpu_weights,
-            kv_type,
-            count,
-            budget_mib,
-            moe_expert_cache_mib,
-        )?;
+        moe_cache_bytes = match planned_moe_cache_bytes {
+            Some(bytes) => bytes,
+            None => crate::planner::plan_moe_cache_bytes(
+                gguf.as_ref(),
+                config,
+                capacity,
+                slots,
+                gpu_weights,
+                kv_type,
+                count,
+                budget_mib,
+                moe_expert_cache_mib,
+            )?,
+        };
     }
     let kv_suffix = kv_label_suffix(kv_type);
     let result = if count >= total_layers {
@@ -1297,6 +1302,7 @@ fn load_gpu_backends(
     _fingerprint: u64,
     _moe_expert_cache_mib: Option<u64>,
     _vram_budget_mib: Option<u64>,
+    _planned_moe_cache_bytes: Option<u64>,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     if paging.is_some() {
         return Err(EngineError::KvPaging(
@@ -1341,18 +1347,54 @@ fn load_backends(
     // Resolve `auto` before initializing the GPU so the plan is deterministic
     // and `Device::Gpu` can report a clear error when nothing fits.
     let mut plan: Option<crate::planner::GpuPlan> = None;
+    let mut planned_moe_cache_bytes: Option<u64> = None;
     let resolved = match gpu_layers {
         GpuLayers::Auto => {
             let budget_mib = vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB);
-            let p = plan_gpu_layers(
-                gguf.as_ref(),
-                config,
-                capacity,
-                slots,
-                gpu_weights,
-                kv_type,
-                budget_mib,
-            )?;
+            let p = if config.is_moe() {
+                if moe_expert_cache_mib == Some(0) {
+                    if paging.is_some() {
+                        return Err(EngineError::KvPaging(
+                            "MoE models are not supported with paged KV in Phase 1; omit --kv-page-dir".to_string(),
+                        ));
+                    }
+                    if device == Device::Gpu {
+                        return Err(EngineError::Inference(
+                            "GPU MoE execution is disabled by --moe-expert-cache-mib 0; use --device cpu, --gpu-layers 0, or a positive cache budget".to_string(),
+                        ));
+                    }
+                    let (runners, _) = cpu_backends(gguf, config, capacity, slots, kv_type)?;
+                    return Ok((
+                        runners,
+                        format!(
+                            "cpu (auto: GPU MoE disabled by --moe-expert-cache-mib 0){}",
+                            kv_label_suffix(kv_type)
+                        ),
+                    ));
+                }
+                let mp = crate::planner::plan_moe_gpu_layers(
+                    gguf.as_ref(),
+                    config,
+                    capacity,
+                    slots,
+                    gpu_weights,
+                    kv_type,
+                    budget_mib,
+                    moe_expert_cache_mib,
+                )?;
+                planned_moe_cache_bytes = Some(mp.cache_bytes);
+                mp.plan
+            } else {
+                plan_gpu_layers(
+                    gguf.as_ref(),
+                    config,
+                    capacity,
+                    slots,
+                    gpu_weights,
+                    kv_type,
+                    budget_mib,
+                )?
+            };
             if p.gpu_layers == 0 {
                 if paging.is_some() {
                     return Err(EngineError::KvPaging(format!(
@@ -1386,6 +1428,52 @@ fn load_backends(
         }
         other => other,
     };
+    // Validate/complete the MoE expert-cache budget before dispatching to a
+    // GPU device so explicit budget misconfiguration is reported clearly for
+    // fixed layer counts too (and never silently over-commits VRAM).
+    if config.is_moe() && device != Device::Cpu {
+        let count = match resolved {
+            GpuLayers::All | GpuLayers::Auto => config.n_layer,
+            GpuLayers::Fixed(n) => n.min(config.n_layer),
+        };
+        if count > 0 {
+            if paging.is_some() {
+                return Err(EngineError::KvPaging(
+                    "MoE models are not supported with paged KV in Phase 1; omit --kv-page-dir"
+                        .to_string(),
+                ));
+            }
+            if moe_expert_cache_mib == Some(0) {
+                if device == Device::Gpu {
+                    return Err(EngineError::Inference(
+                        "GPU MoE execution is disabled by --moe-expert-cache-mib 0; use --device cpu, --gpu-layers 0, or a positive cache budget".to_string(),
+                    ));
+                }
+                let (runners, _) = cpu_backends(gguf, config, capacity, slots, kv_type)?;
+                return Ok((
+                    runners,
+                    format!(
+                        "cpu (auto: GPU MoE disabled by --moe-expert-cache-mib 0){}",
+                        kv_label_suffix(kv_type)
+                    ),
+                ));
+            }
+            if planned_moe_cache_bytes.is_none() {
+                let budget_mib = vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB);
+                planned_moe_cache_bytes = Some(crate::planner::plan_moe_cache_bytes(
+                    gguf.as_ref(),
+                    config,
+                    capacity,
+                    slots,
+                    gpu_weights,
+                    kv_type,
+                    count,
+                    budget_mib,
+                    moe_expert_cache_mib,
+                )?);
+            }
+        }
+    }
     match device {
         Device::Cpu => cpu_backends(gguf, config, capacity, slots, kv_type),
         Device::Gpu => load_gpu_backends(
@@ -1402,6 +1490,7 @@ fn load_backends(
             fingerprint,
             moe_expert_cache_mib,
             vram_budget_mib,
+            planned_moe_cache_bytes,
         ),
         Device::Auto => {
             match load_gpu_backends(
@@ -1418,6 +1507,7 @@ fn load_backends(
                 fingerprint,
                 moe_expert_cache_mib,
                 vram_budget_mib,
+                planned_moe_cache_bytes,
             ) {
                 Ok(gpu) => Ok(gpu),
                 Err(e) if paging.is_some() => Err(e),
@@ -1976,7 +2066,8 @@ impl Engine {
         let paging = validate_paging_options(&options)?;
         if paging.is_some() && config.is_moe() {
             return Err(EngineError::KvPaging(
-                "MoE models are not supported with paged KV in Phase 1 (--kv-page-dir); omit --kv-page-dir or use --gpu-layers 0 on CPU".to_string(),
+                "MoE models are not supported with paged KV in Phase 1; omit --kv-page-dir"
+                    .to_string(),
             ));
         }
         let paging_requested = paging.is_some();
@@ -4186,14 +4277,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(model.parent().unwrap());
     }
 
-    fn moe_load_err(model: &Path, options: EngineOptions) -> EngineError {
+    pub(super) fn moe_load_err(model: &Path, options: EngineOptions) -> EngineError {
         match Engine::load(model, options) {
             Ok(_) => panic!("Engine::load unexpectedly succeeded"),
             Err(e) => e,
         }
     }
 
-    fn moe_test_options(
+    pub(super) fn moe_test_options(
         device: Device,
         max_slots: usize,
         prompt_cache: bool,
@@ -4219,7 +4310,7 @@ mod tests {
         }
     }
 
-    fn moe_request(tokens: Vec<u32>, max_tokens: usize) -> GenerateRequest {
+    pub(super) fn moe_request(tokens: Vec<u32>, max_tokens: usize) -> GenerateRequest {
         GenerateRequest {
             prompt: String::new(),
             prompt_tokens: Some(tokens),
@@ -4253,6 +4344,10 @@ mod tests {
         assert!(msg.contains("MoE"), "{msg}");
         assert!(msg.contains("Phase 1"), "{msg}");
         assert!(msg.contains("--kv-page-dir"), "{msg}");
+        assert!(
+            !msg.contains("--gpu-layers 0"),
+            "paging requires GPU; must not suggest CPU layers: {msg}"
+        );
         assert!(
             !page_dir.exists(),
             "rejected MoE paging must not create its dir"
@@ -4461,6 +4556,473 @@ mod tests {
         assert_eq!(out_ext.tokens, out_fresh.tokens);
         assert_eq!(out_ext.tokens.len(), 3);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod moe_audit_tests {
+    use super::tests::{moe_load_err, moe_request, moe_test_options};
+    use super::*;
+    use crate::config::{GpuWeightFormat, KvCacheType};
+    use crate::moe_cache::{plan_expert_cache, ExpertSlotLayout, MoePoolLimits};
+    use crate::planner::plan_moe_gpu_layers;
+    use crate::test_support::{write_tiny_moe_model, TinyMoeSpec};
+    use loki_gguf::GgmlType;
+
+    const HUGE_POOL: MoePoolLimits = MoePoolLimits {
+        max_buffer_size: 1 << 34,
+        max_storage_binding_size: 1 << 32,
+    };
+
+    #[test]
+    fn moe_auto_and_fixed_budget_validation_errors() {
+        let spec = TinyMoeSpec::small("qwen3moe", GgmlType::F32);
+        let (model, _gguf, _cfg) = write_tiny_moe_model("moe-budget-errors", &spec);
+        let base = moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16);
+
+        // Explicit cache reserve larger than the VRAM budget (fixed layers,
+        // explicit GPU): clear error naming both flags.
+        let options = EngineOptions {
+            vram_budget_mib: Some(1),
+            moe_expert_cache_mib: Some(2),
+            ..base.clone()
+        };
+        let err = moe_load_err(&model, options);
+        let msg = err.to_string();
+        assert!(msg.contains("--vram-budget-mib"), "{msg}");
+        assert!(msg.contains("--moe-expert-cache-mib"), "{msg}");
+        assert!(msg.contains("exceeds") || msg.contains("MoE plan"), "{msg}");
+
+        // Explicit cache equal to the budget still cannot cover dense scratch:
+        // no silent over-budget allocation.
+        let options = EngineOptions {
+            vram_budget_mib: Some(1),
+            moe_expert_cache_mib: Some(1),
+            ..base.clone()
+        };
+        let err = moe_load_err(&model, options);
+        let msg = err.to_string();
+        assert!(msg.contains("--vram-budget-mib"), "{msg}");
+        assert!(msg.contains("--moe-expert-cache-mib"), "{msg}");
+        assert!(msg.contains("MoE plan exceeds --vram-budget-mib"), "{msg}");
+
+        // Budget 0 is rejected even with an explicit cache override.
+        let options = EngineOptions {
+            vram_budget_mib: Some(0),
+            moe_expert_cache_mib: Some(1),
+            ..base.clone()
+        };
+        let err = moe_load_err(&model, options);
+        assert!(
+            err.to_string().contains("VRAM budget must be positive"),
+            "{err}"
+        );
+
+        // Auto layers + explicit reserve exceeding budget errors rather than
+        // silently falling back to CPU.
+        let options = EngineOptions {
+            device: Device::Auto,
+            gpu_layers: GpuLayers::Auto,
+            vram_budget_mib: Some(2),
+            moe_expert_cache_mib: Some(8),
+            ..base.clone()
+        };
+        let err = moe_load_err(&model, options);
+        let msg = err.to_string();
+        assert!(msg.contains("--vram-budget-mib"), "{msg}");
+        assert!(msg.contains("--moe-expert-cache-mib"), "{msg}");
+
+        // Fixed(1) explicit cache is validated against the budget too.
+        let options = EngineOptions {
+            gpu_layers: GpuLayers::Fixed(1),
+            vram_budget_mib: Some(1),
+            moe_expert_cache_mib: Some(2),
+            ..base.clone()
+        };
+        let err = moe_load_err(&model, options);
+        let msg = err.to_string();
+        assert!(
+            msg.contains("--vram-budget-mib") && msg.contains("--moe-expert-cache-mib"),
+            "{msg}"
+        );
+
+        // Auto default budget with no feasible GPU MoE plan (huge KV/scratch):
+        // explicit GPU errors clearly; Auto documents CPU fallback.
+        let options = EngineOptions {
+            device: Device::Gpu,
+            gpu_layers: GpuLayers::Auto,
+            context_size: Some(4096),
+            vram_budget_mib: Some(1),
+            ..base.clone()
+        };
+        let err = moe_load_err(&model, options);
+        assert!(
+            err.to_string()
+                .contains("auto GPU layer planner selected 0 GPU layers"),
+            "{err}"
+        );
+        let options = EngineOptions {
+            device: Device::Auto,
+            gpu_layers: GpuLayers::Auto,
+            context_size: Some(4096),
+            vram_budget_mib: Some(1),
+            ..base
+        };
+        let engine = Engine::load(&model, options).unwrap();
+        assert!(
+            engine
+                .info()
+                .backend
+                .starts_with("cpu (auto: 0/2 GPU layers fit"),
+            "{}",
+            engine.info().backend
+        );
+        assert!(engine.moe_cache_stats().is_none());
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
+    }
+
+    #[test]
+    fn moe_gpu_auto_planner_respects_cache_budget_and_hybrid_tokens() {
+        if !crate::gpu::gpu_test_available() {
+            eprintln!(
+                "skipping moe_gpu_auto_planner_respects_cache_budget_and_hybrid_tokens: no usable wgpu adapter"
+            );
+            return;
+        }
+        let _serial = crate::gpu::GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let spec = TinyMoeSpec::small("qwen3moe", GgmlType::F32);
+        let (model, gguf, cfg) = write_tiny_moe_model("moe-engine-auto", &spec);
+        let root = model.parent().unwrap().to_path_buf();
+        let slot_bytes = ExpertSlotLayout::new(&cfg, GpuWeightFormat::F16)
+            .unwrap()
+            .slot_bytes;
+
+        // Default cache (None), 1 MiB VRAM budget: dense n=2 exceeds the usable
+        // budget while n=1 fits with a positive expert-cache remainder.
+        let budget1 = 1u64;
+        let expected = plan_moe_gpu_layers(
+            &gguf,
+            &cfg,
+            64,
+            1,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            budget1,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            expected.plan.gpu_layers,
+            1,
+            "expected boundary 1 GPU layer: {}",
+            expected.plan.summary()
+        );
+        assert!(expected.cache_bytes >= slot_bytes);
+        assert_eq!(expected.plan.moe_cache_bytes, Some(expected.cache_bytes));
+        assert!(expected.plan.total_bytes <= budget1 * MIB);
+        assert!(expected.plan.breakdown().contains("moe cache"));
+        let expected_pool = plan_expert_cache(
+            &cfg,
+            GpuWeightFormat::F16,
+            expected.plan.gpu_layers,
+            expected.cache_bytes,
+            HUGE_POOL,
+        )
+        .unwrap();
+        assert!(expected_pool.total_bytes <= expected.cache_bytes);
+
+        let options = EngineOptions {
+            device: Device::Gpu,
+            gpu_layers: GpuLayers::Auto,
+            context_size: Some(64),
+            max_slots: 1,
+            prompt_cache: false,
+            gpu_weights: GpuWeightFormat::F16,
+            kv_type: KvCacheType::F16,
+            vram_budget_mib: Some(budget1),
+            moe_expert_cache_mib: None,
+            ..moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16)
+        };
+        let hybrid = Engine::load(&model, options.clone()).unwrap();
+        let label = hybrid.info().backend.clone();
+        assert!(
+            label.starts_with("hybrid(auto): 1 GPU layers (last) + 1 CPU layers on"),
+            "{label}"
+        );
+        assert!(label.contains("moe expert cache"), "{label}");
+        assert!(label.contains("moe cache"), "{label}");
+        let stats = hybrid.moe_cache_stats().expect("GPU MoE stats");
+        assert_eq!(stats.slots, expected_pool.total_slots, "{stats:?}");
+        assert_eq!(stats.shards, 1);
+        assert!(stats.poisoned.is_none());
+
+        // Conditioned fixture: hybrid greedy tokens match full all-GPU tokens.
+        let prompt = vec![3u32, 7, 11, 2, 5, 9];
+        let req = moe_request(prompt.clone(), 6);
+        let h_out = hybrid.generate_text(&req).unwrap();
+        let all_gpu = Engine::load(
+            &model,
+            EngineOptions {
+                gpu_layers: GpuLayers::All,
+                moe_expert_cache_mib: Some(2),
+                vram_budget_mib: None,
+                ..moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16)
+            },
+        )
+        .unwrap();
+        let g_out = all_gpu.generate_text(&req).unwrap();
+        assert_eq!(h_out.tokens.len(), 6);
+        assert_eq!(
+            h_out.tokens, g_out.tokens,
+            "hybrid vs all-GPU greedy tokens"
+        );
+
+        // Explicit cache reserve with Auto full-model budget: reserve 1 MiB,
+        // budget 4 MiB; planner picks the largest layer count fitting dense +
+        // headroom + 1 MiB reserve and total_bytes stays within budget.
+        let expected2 = plan_moe_gpu_layers(
+            &gguf,
+            &cfg,
+            64,
+            1,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            4,
+            Some(1),
+        )
+        .unwrap();
+        assert_eq!(expected2.plan.gpu_layers, cfg.n_layer);
+        assert_eq!(expected2.cache_bytes, MIB);
+        assert_eq!(expected2.plan.moe_cache_bytes, Some(MIB));
+        assert!(expected2.plan.total_bytes <= 4 * MIB);
+        let expected_pool2 = plan_expert_cache(
+            &cfg,
+            GpuWeightFormat::F16,
+            expected2.plan.gpu_layers,
+            expected2.cache_bytes,
+            HUGE_POOL,
+        )
+        .unwrap();
+        assert_eq!(
+            expected_pool2.total_slots,
+            (cfg.n_layer * cfg.n_expert) as u32
+        );
+        let auto_explicit = Engine::load(
+            &model,
+            EngineOptions {
+                device: Device::Gpu,
+                gpu_layers: GpuLayers::Auto,
+                context_size: Some(64),
+                max_slots: 1,
+                prompt_cache: false,
+                gpu_weights: GpuWeightFormat::F16,
+                kv_type: KvCacheType::F16,
+                vram_budget_mib: Some(4),
+                moe_expert_cache_mib: Some(1),
+                ..moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16)
+            },
+        )
+        .unwrap();
+        let label2 = auto_explicit.info().backend.clone();
+        assert!(label2.starts_with("gpu(auto): 2 GPU layers"), "{label2}");
+        assert!(label2.contains("moe expert cache"), "{label2}");
+        assert!(label2.contains("moe cache"), "{label2}");
+        let st2 = auto_explicit.moe_cache_stats().unwrap();
+        assert_eq!(st2.slots, expected_pool2.total_slots);
+        assert_eq!(st2.shards, 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn moe_gpu_engine_hybrid_prompt_cache_snapshot_and_speculative() {
+        if !crate::gpu::gpu_test_available() {
+            eprintln!(
+                "skipping moe_gpu_engine_hybrid_prompt_cache_snapshot_and_speculative: no usable wgpu adapter"
+            );
+            return;
+        }
+        let _serial = crate::gpu::GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let spec = TinyMoeSpec::small("qwen3moe", GgmlType::F32);
+        let (model, _gguf, cfg) = write_tiny_moe_model("moe-engine-hybrid", &spec);
+        let root = model.parent().unwrap().to_path_buf();
+        let prompt = vec![3u32, 7, 11, 2, 5, 9];
+
+        let full_engine = Engine::load(
+            &model,
+            EngineOptions {
+                gpu_layers: GpuLayers::All,
+                moe_expert_cache_mib: Some(2),
+                ..moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16)
+            },
+        )
+        .unwrap();
+        let hybrid_engine = Engine::load(
+            &model,
+            EngineOptions {
+                gpu_layers: GpuLayers::Fixed(1),
+                prompt_cache: true,
+                moe_expert_cache_mib: Some(2),
+                ..moe_test_options(Device::Gpu, 1, true, GpuWeightFormat::F16)
+            },
+        )
+        .unwrap();
+        let label = hybrid_engine.info().backend.clone();
+        assert!(
+            label.starts_with("hybrid: 1 GPU layers (last) + 1 CPU layers on"),
+            "{label}"
+        );
+        assert!(label.contains("moe expert cache"), "{label}");
+
+        // Hybrid prefill/decode matches full-GPU greedy tokens.
+        let req = moe_request(prompt.clone(), 8);
+        let full_out = full_engine.generate_text(&req).unwrap();
+        let hyb_first = hybrid_engine.generate_text(&req).unwrap();
+        assert_eq!(hyb_first.stats.cached_prompt_tokens, 0);
+        assert_eq!(
+            hyb_first.tokens, full_out.tokens,
+            "hybrid engine vs full GPU tokens"
+        );
+        // Prompt-cache repeat reuses the prefix with identical output.
+        let hyb_repeat = hybrid_engine.generate_text(&req).unwrap();
+        assert!(
+            hyb_repeat.stats.cached_prompt_tokens > 0,
+            "hybrid prompt cache not reused: {:?}",
+            hyb_repeat.stats
+        );
+        assert_eq!(hyb_repeat.tokens, hyb_first.tokens);
+
+        // Hybrid slot snapshot save/erase/restore round-trip.
+        let snap = root.join("hybrid-slot.lokikv");
+        let saved_tokens = hybrid_engine.slot_statuses()[0].cached_tokens;
+        assert!(saved_tokens >= prompt.len());
+        let info = hybrid_engine.save_slot_to(0, &snap).unwrap();
+        assert_eq!(info.tokens, saved_tokens);
+        assert_eq!(info.backend, "hybrid");
+        assert_eq!(info.kv_type, "f16");
+        assert_eq!(info.layers, cfg.n_layer);
+        hybrid_engine.erase_slot_cache(0).unwrap();
+        assert_eq!(hybrid_engine.slot_statuses()[0].cached_tokens, 0);
+        let after_erase = hybrid_engine.generate_text(&req).unwrap();
+        assert_eq!(after_erase.stats.cached_prompt_tokens, 0);
+        assert_eq!(after_erase.tokens, hyb_first.tokens);
+        let restored = hybrid_engine.restore_slot_from(0, &snap).unwrap();
+        assert_eq!(restored.tokens, saved_tokens);
+        let after_restore = hybrid_engine.generate_text(&req).unwrap();
+        assert!(after_restore.stats.cached_prompt_tokens > 0);
+        assert_eq!(after_restore.tokens, hyb_first.tokens);
+
+        // Extended prompt after restore: hybrid output matches full GPU and
+        // reuses a nonzero cached prefix.
+        let extended: Vec<u32> = prompt.iter().copied().chain([19u32, 23]).collect();
+        let ext_req = moe_request(extended, 3);
+        let h_ext = hybrid_engine.generate_text(&ext_req).unwrap();
+        let f_ext = full_engine.generate_text(&ext_req).unwrap();
+        assert!(h_ext.stats.cached_prompt_tokens > 0, "{:?}", h_ext.stats);
+        assert_eq!(h_ext.tokens, f_ext.tokens);
+
+        // Speculative prompt-lookup verify on full-GPU and hybrid GPU MoE.
+        let spec_prompt = vec![1u32, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2];
+        for (name, gpu_layers) in [("full", GpuLayers::All), ("hybrid", GpuLayers::Fixed(1))] {
+            let base_opts = || EngineOptions {
+                gpu_layers,
+                prompt_cache: false,
+                moe_expert_cache_mib: Some(2),
+                ..moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16)
+            };
+            let plain = Engine::load(
+                &model,
+                EngineOptions {
+                    speculative: SpeculativeMode::Off,
+                    ..base_opts()
+                },
+            )
+            .unwrap();
+            let spec_engine = Engine::load(
+                &model,
+                EngineOptions {
+                    speculative: SpeculativeMode::Prompt,
+                    draft_max: 4,
+                    ..base_opts()
+                },
+            )
+            .unwrap();
+            let req = moe_request(spec_prompt.clone(), 6);
+            let plain_out = plain.generate_text(&req).unwrap();
+            let spec_out = spec_engine.generate_text(&req).unwrap();
+            assert!(
+                spec_out.stats.speculative_rounds >= 1,
+                "{name}: speculative prompt-lookup did not run: {:?}",
+                spec_out.stats
+            );
+            assert_eq!(
+                spec_out.tokens, plain_out.tokens,
+                "{name}: speculative tokens differ from non-speculative"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn moe_gpu_engine_poisoned_stats_and_serialized_schema() {
+        if !crate::gpu::gpu_test_available() {
+            eprintln!(
+                "skipping moe_gpu_engine_poisoned_stats_and_serialized_schema: no usable wgpu adapter"
+            );
+            return;
+        }
+        let _serial = crate::gpu::GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let spec = TinyMoeSpec::small("qwen3moe", GgmlType::F32);
+        let (model, _gguf, _cfg) = write_tiny_moe_model("moe-engine-poison", &spec);
+        let root = model.parent().unwrap().to_path_buf();
+        let engine = Engine::load(
+            &model,
+            EngineOptions {
+                moe_expert_cache_mib: Some(2),
+                ..moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16)
+            },
+        )
+        .unwrap();
+        let shared = engine
+            .inner
+            .moe_shared
+            .as_ref()
+            .expect("GPU MoE engine must retain its shared GPU handle");
+        assert!(shared.set_test_moe_pack_failure(Some("audit injected poison".into())));
+        let err = engine
+            .generate_text(&moe_request(vec![1, 2], 2))
+            .unwrap_err();
+        assert!(err.to_string().contains("audit injected poison"), "{err}");
+        shared.clear_test_moe_pack_failure();
+        let stats = engine.moe_cache_stats().expect("/props stats available");
+        assert!(
+            stats
+                .poisoned
+                .as_deref()
+                .is_some_and(|m| m.contains("audit injected poison")),
+            "{stats:?}"
+        );
+        // Same JSON shape `/props` embeds under `moe_cache`.
+        let value = serde_json::to_value(&stats).unwrap();
+        assert!(value["poisoned"]
+            .as_str()
+            .unwrap()
+            .contains("audit injected poison"));
+        assert!(value["slots"].as_u64().unwrap() > 0);
+        assert_eq!(value["uploads"], value["misses"]);
+        // Subsequent requests fail cleanly (fail-stop) with the same poison.
+        let err = engine
+            .generate_text(&moe_request(vec![1, 2], 2))
+            .unwrap_err();
+        assert!(err.to_string().contains("poisoned"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

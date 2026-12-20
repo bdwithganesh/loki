@@ -7,18 +7,35 @@
 //! GPU path additionally groups the selected `(token, expert)` pairs by expert
 //! so a chunk only uploads/computes each touched expert once.
 
-use std::cmp::Ordering;
-
 /// Softmax over `v` in place, using the max-subtraction trick.
 ///
-/// If the maximum is not finite the slice is filled with zeros (matching the
-/// historical CPU implementation used for attention and MoE routing).
+/// Deterministic non-finite semantics (documented contract shared by CPU
+/// attention and MoE routing):
+/// * any NaN entry -> all zeros;
+/// * otherwise any `+inf` entries share the full probability mass equally and
+///   every finite/`-inf` entry becomes zero;
+/// * otherwise if no finite maximum exists (empty or all `-inf`) -> all zeros;
+/// * otherwise standard finite max-subtraction softmax (`-inf` contributes 0).
 pub(crate) fn softmax_in_place(v: &mut [f32]) {
+    if v.iter().any(|x| x.is_nan()) {
+        v.fill(0.0);
+        return;
+    }
+    let mut pos_inf = 0usize;
     let mut m = f32::NEG_INFINITY;
     for &x in v.iter() {
-        if x > m {
+        if x == f32::INFINITY {
+            pos_inf += 1;
+        } else if x > m {
             m = x;
         }
+    }
+    if pos_inf > 0 {
+        let w = 1.0 / pos_inf as f32;
+        for x in v.iter_mut() {
+            *x = if *x == f32::INFINITY { w } else { 0.0 };
+        }
+        return;
     }
     if !m.is_finite() {
         v.fill(0.0);
@@ -40,15 +57,24 @@ pub(crate) fn softmax_in_place(v: &mut [f32]) {
 
 /// Route one token's `logits` (modified in place by softmax).
 ///
-/// Ranks experts by descending probability, breaking ties deterministically by
-/// lower expert index, truncates to `top_k` (`top_k` is clamped to the number
-/// of experts), and renormalizes the kept weights by their sum (when positive).
-/// `out` is cleared and receives `(expert, weight)` pairs in ranked order.
+/// Semantics:
+/// * Any NaN in the row degenerates the whole row to all zeros before softmax
+///   (uniform routing over all experts); NaN never survives into weights.
+/// * `softmax_in_place` then applies the deterministic `+inf` / `-inf` rules
+///   documented above.
+/// * Experts are ranked by descending probability using a total-order
+///   comparison (`total_cmp`), breaking ties deterministically by lower expert
+///   index; the ranking is truncated to `top_k` (clamped to the number of
+///   experts) and kept weights are renormalized by their sum (when positive).
+/// * `out` is cleared and receives `(expert, weight)` pairs in ranked order.
 pub(crate) fn route_logits(logits: &mut [f32], top_k: usize, out: &mut Vec<(u32, f32)>) {
     out.clear();
     let ne = logits.len();
     if ne == 0 {
         return;
+    }
+    if logits.iter().any(|x| x.is_nan()) {
+        logits.fill(0.0);
     }
     softmax_in_place(logits);
     if top_k == 0 {
@@ -60,11 +86,7 @@ pub(crate) fn route_logits(logits: &mut [f32], top_k: usize, out: &mut Vec<(u32,
         .enumerate()
         .map(|(i, w)| (i as u32, w))
         .collect();
-    ranked.sort_unstable_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(Ordering::Equal)
-            .then(a.0.cmp(&b.0))
-    });
+    ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     ranked.truncate(top_k.min(ne));
     let wsum: f32 = ranked.iter().map(|&(_, w)| w).sum();
     if wsum > 0.0 {
@@ -177,11 +199,7 @@ mod tests {
             .enumerate()
             .map(|(i, w)| (i as u32, w))
             .collect();
-        ranked.sort_unstable_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
+        ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         ranked.truncate(top_k.min(logits.len()));
         let wsum: f32 = ranked.iter().map(|&(_, w)| w).sum();
         if wsum > 0.0 {
@@ -245,12 +263,58 @@ mod tests {
         let total: f32 = out.iter().map(|&(_, w)| w).sum();
         assert!((total - 1.0).abs() < 1e-6);
 
-        // Non-finite maximum: softmax fills zeros, ranking is deterministic by
-        // lower index and weights stay zero (no divide by zero).
-        let mut logits = vec![f32::NAN, 1.0, f32::INFINITY, -2.0];
+        // Mixed NaN + finite: the entire row degenerates to zeros before
+        // softmax, giving uniform weights with lower-index tie-breaking and no
+        // NaN anywhere.
+        let mut out = Vec::new();
+        let mut logits = vec![f32::NAN, 1.0, 2.0, -3.0];
+        route_logits(&mut logits, 2, &mut out);
+        assert_eq!(logits, vec![0.25; 4]);
+        assert_eq!(out, vec![(0, 0.5), (1, 0.5)]);
+
+        // +inf entries share the mass equally; finite and -inf entries are 0.
+        let mut logits = vec![f32::INFINITY, 1.0, f32::INFINITY, f32::NEG_INFINITY];
+        route_logits(&mut logits, 2, &mut out);
+        assert_eq!(logits, vec![0.5, 0.0, 0.5, 0.0]);
+        assert_eq!(out, vec![(0, 0.5), (2, 0.5)]);
+        let mut logits = vec![f32::INFINITY, 1.0, f32::INFINITY, f32::NEG_INFINITY];
+        route_logits(&mut logits, 3, &mut out);
+        assert_eq!(out, vec![(0, 0.5), (2, 0.5), (1, 0.0)]);
+
+        // All -inf (no finite maximum) fills zeros while all-NaN degenerates
+        // to a zero row before softmax (uniform weights); no NaN reaches the
+        // ranked output.
+        let mut logits = vec![f32::NEG_INFINITY; 4];
         route_logits(&mut logits, 2, &mut out);
         assert_eq!(logits, vec![0.0; 4]);
         assert_eq!(out, vec![(0, 0.0), (1, 0.0)]);
+        let mut logits = vec![f32::NAN; 3];
+        route_logits(&mut logits, 2, &mut out);
+        assert!(logits.iter().all(|&x| (x - 1.0 / 3.0).abs() < 1e-6));
+        assert_eq!(out, vec![(0, 0.5), (1, 0.5)]);
+    }
+
+    #[test]
+    fn softmax_mixed_nonfinite_semantics() {
+        // Mixed NaN always zeros, even with large finite values.
+        let mut v = [1.0f32, f32::NAN, f32::INFINITY, -2.0];
+        softmax_in_place(&mut v);
+        assert_eq!(v, [0.0; 4]);
+        // Multiple +inf: equal share; -inf and finite zero.
+        let mut v = [f32::NEG_INFINITY, f32::INFINITY, 3.0, f32::INFINITY];
+        softmax_in_place(&mut v);
+        assert_eq!(v, [0.0, 0.5, 0.0, 0.5]);
+        // Single +inf: probability 1.
+        let mut v = [f32::INFINITY, 0.0];
+        softmax_in_place(&mut v);
+        assert_eq!(v, [1.0, 0.0]);
+        // All -inf: zeros.
+        let mut v = [f32::NEG_INFINITY; 3];
+        softmax_in_place(&mut v);
+        assert_eq!(v, [0.0; 3]);
+        // Empty slice is a no-op.
+        let mut empty: [f32; 0] = [];
+        softmax_in_place(&mut empty);
     }
 
     #[test]

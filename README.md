@@ -67,8 +67,14 @@ port of all ~800K LOC of upstream: see [docs/PORTING.md](docs/PORTING.md) for th
   `LOKI_VRAM_BUDGET_MIB`, default **12288 MiB**). A pure-Rust estimator sums uploaded weights for the
   chosen weight format (per-layer matrices, output head, and `token_embd` for full offload), aux
   vectors, per-slot KV for the GPU-resident layers in the selected KV format, decode/prefill scratch
-  and a 10% safety margin, then picks the largest `n` in `0..=n_layer` that fits (full GPU, hybrid,
-  or CPU). `--device auto` with `n == 0` falls back to CPU with an explanatory label; `--device gpu`
+  (including `VERIFY_MAX` staging/batch logits and the 4096-byte uniform-alignment arena bound) and
+  a 10% safety margin, then picks the largest `n` in `0..=n_layer` that fits (full GPU, hybrid,
+  or CPU). **MoE plans are cache-aware:** the same `--vram-budget-mib` bounds dense/attention/router
+  weights + KV + scratch + headroom + the expert cache; explicit `--moe-expert-cache-mib` is
+  reserved inside that budget (validated for both `auto` and fixed layer counts; budget 0 is
+  rejected), and the default cache takes the remaining budget capped at the MoE key space. If no
+  `n >= 1` is feasible, `--device auto` falls back to CPU with a label and `--device gpu` errors.
+  `--device auto` with `n == 0` falls back to CPU with an explanatory label; `--device gpu`
   errors and suggests `--device cpu` or a larger budget. Labels include the choice and breakdown,
   e.g. `gpu(auto): 24 GPU layers on ... within 14000 MiB budget [24/24 layers on GPU (weights
   1201.8 MiB, kv 51.0 MiB int8, ...)]`, `hybrid(auto): 18 GPU layers (last) + 6 CPU layers on ...`.
@@ -1128,7 +1134,11 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   shared-expert tensors are rejected, MoE + `--kv-page-dir` is rejected in Phase 1, and MD/continuous
   batching is disabled for MoE (multi-slot runs legacy per-slot runners sharing the expert cache
   mutex; KV snapshots and prompt caches still work). Expert cache stats appear on `/props`
-  `moe_cache` for GPU MoE engines. Deferred: device-side routing/resident fast path, expert
+  `poisoned` after a pack failure), and MoE cache misses are packed from the GGUF mmap into exact
+  sharded pool buffers (`total_bytes <= budget`). Note: engine unit tests share one wgpu test device
+  to avoid a Windows/Vulkan per-process device-creation limit; production still creates one device
+  per engine (serialized by an initialization lock), covered by the serve tests and a fresh-device
+  lifecycle smoke test (see `docs/MOE_GPU.md`). Deferred: device-side routing/resident fast path, expert
   prefetch/disk tier, real-arch adapters (shared experts, sigmoid/group routing, MLA, dense lead
   layers, per-layer expert widths), CPU MoE AVX2/batched prefill.
 - **Paged KV cache caveats:** `--kv-page-dir` (with optional `--kv-pool-mib`/`--kv-page-kib`)
@@ -1227,7 +1237,12 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   back to CPU on GPU init failure). `--gpu-layers auto` is only as good as its explicit budget:
   wgpu exposes no VRAM size, the default `--vram-budget-mib` is 12288 MiB, and the estimate adds
   10% headroom with 256-byte per-buffer alignment, so choose a budget below usable VRAM on your
-  card; `--device gpu` with a plan of 0 layers is an error, `--device auto` runs CPU.
+  card; `--device gpu` with a plan of 0 layers is an error, `--device auto` runs CPU. For MoE plans
+  the planner validates dense weights/KV/scratch + headroom + expert cache (explicit or default)
+  against the same budget and rejects cache reserves larger than the budget or plans with no room
+  for one slot (naming `--vram-budget-mib` / `--moe-expert-cache-mib`); scratch includes
+  `VERIFY_MAX` staging/logits and the MoE/batch uniform arena at the supported 4096-byte alignment
+  bound (devices above that alignment are rejected for MoE).
 - No KV quantization beyond f16/int8 (no fp8/fp4/KIVI), slot save/restore, speculative decoding,
   LoRA, reranking, vision/audio, Responses API, embeddings, multi-model router, or WebUI.
 - **Structured output is a constrained-decoding subset (OpenAI `/v1/chat/completions` only):**
@@ -1286,18 +1301,24 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (377 workspace tests — GGUF 70, CLI 11, tokenizer 7, engine 183, registry 4, server 53,
-loki-io 49, plus 2 loki-io doctests = 379 test cases), including **34 new MoE hybrid GPU Phase 1
-tests** (6 `moe` routing semantics/grouping tests; 13 `moe_cache` slot-layout/planning/LRU+
-pinning/randomized-oracle/q8-row-pack/pack_expert-from-F32-Q8_0-Q4_K tests; 3 MoE-aware planner +
-`plan_moe_cache_bytes` tests; 8 `gpu_moe` tests — 7 RTX 4080 GPU tests covering bit-exact cache
-invariance across formats/KV types/archs incl. Q4_K sources, 40-token chunked prefill + verify rows
-1..=8, hybrid suffix 1/2 and 2/3 + all-GPU token parity, forced multi-wave cap=2, CPU↔GPU greedy
-parity/tolerance, cache poison fail-stop, explicit errors, plus a pure wave-cap formula test — all
-7 GPU tests skip cleanly with messages under `LOKI_GPU_ADAPTER=__no_such_adapter__`; 2 engine GPU
-MoE integration tests for error paths and multi-slot/prompt-cache/snapshot restore; 1 CLI
-`--moe-expert-cache-mib` parse test; 1 serve `/props` `moe_cache` presence/absence test), including
-13 audit-fix regression tests:
+Unit tests (393 workspace tests — GGUF 70, CLI 11, tokenizer 7, engine 199, registry 4, server 53,
+loki-io 49, plus 2 loki-io doctests = 395 test cases), including **50 new MoE hybrid GPU Phase 1
+tests** (7 `moe` routing semantics/NaN+inf rules/grouping tests; 14 `moe_cache` slot-layout/
+exact-shard-distribution/planning/LRU+pinning/randomized-oracle/q8-row-pack/full-slot
+pack_expert-F32-Q8_0-Q4_K/Stats-serde tests; 5 MoE-aware planner + cache-aware-auto boundary +
+scratch-lower-bound tests; 16 `gpu_moe`/audit tests — 13 RTX 4080 GPU tests covering bit-exact
+cache invariance across formats/KV types/archs incl. Q4_K/Q8_0 sources, 40-token chunked prefill +
+verify rows 1..=8, hybrid suffix 1/2 and 2/3 + all-GPU token parity, forced multi-wave cap=2,
+forced multi-shard `[2,2,2,2,2,2,2,2]`/`[2,2,1]` pools, Q4_K+int8 KV snapshot round-trip,
+`top_k > n_expert`, calibrated Q4_K/Q8_0-source parity, CPU↔GPU parity/tolerance, poison
+entry-barrier before KV mutation, production device create/release smoke, plus 3 CPU helper tests
+for wave-cap formula and MoE params/Stats layout; all 13 GPU tests skip cleanly with messages under
+`LOKI_GPU_ADAPTER=__no_such_adapter__`; 6 engine MoE tests — 4 GPU-gated integration tests covering
+multi-slot requests, cache-aware Auto default/explicit plans, hybrid engine prefill/prompt-cache/
+snapshot/extension + speculative verify on full and hybrid MoE, and poisoned
+`Engine::moe_cache_stats`/JSON schema, plus 2 CPU error-path tests for paging/zero-cache/shared-
+expert/budget errors; 1 CLI `--moe-expert-cache-mib` parse test; 1 serve `/props` `moe_cache`
+presence/absence test), including 13 audit-fix regression tests:
 grammar oversized property/required names and enum/const limits with incremental key-trie masks;
 serve rejection of 100 KB property-name schemas, Unicode-scalar `text_offset` for non-ASCII and
 streaming (including split UTF-8), canonical/no-leading-zero `logit_bias` keys; engine duplicate

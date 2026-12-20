@@ -31,10 +31,28 @@ pub const DEFAULT_VRAM_BUDGET_MIB: u64 = 12288;
 pub const VRAM_HEADROOM_PERCENT: u64 = 10;
 /// Tokens per batched GPU prefill chunk (matches `gpu.rs`).
 pub const GPU_BATCH_TOKENS: usize = 32;
+/// Maximum speculative verification rows staged in one batch readback
+/// (matches `VERIFY_MAX` in `gpu.rs`).
+pub const GPU_VERIFY_ROWS: usize = 8;
+/// Maximum expert groups dispatched in one uniform-arena wave (matches
+/// `MOE_WAVE_GROUP_CAP` in `gpu_moe.rs`).
+pub const MOE_WAVE_GROUP_CAP: usize = 64;
+/// Largest device `min_uniform_buffer_offset_alignment` (and therefore largest
+/// MoE/batch parameter stride) accepted by the planner/model runtime. wgpu's
+/// default is 256; 4096 covers devices reporting larger alignments while
+/// keeping the planner's scratch bound honest. `GpuMoe::new` rejects devices
+/// above this bound with a clear error.
+pub const MAX_UNIFORM_ALIGNMENT_BYTES: usize = 4096;
 /// Per-buffer allocation alignment assumed by the estimate.
 const BUFFER_ALIGNMENT: u64 = 256;
 /// Bytes in one MiB.
 pub const MIB: u64 = 1024 * 1024;
+
+/// Upper bound for one runner's MoE uniform parameter arena:
+/// `MAX_UNIFORM_ALIGNMENT_BYTES * (2 * MOE_WAVE_GROUP_CAP + 1)`.
+pub(crate) fn moe_params_arena_bytes_upper() -> u64 {
+    (MAX_UNIFORM_ALIGNMENT_BYTES as u64).saturating_mul((2 * MOE_WAVE_GROUP_CAP + 1) as u64)
+}
 
 const LAYER_WEIGHT_SUFFIXES: [&str; 7] = [
     "attn_q.weight",
@@ -159,6 +177,9 @@ pub struct GpuPlan {
     pub next_total_bytes: Option<u64>,
     pub kv_type: KvCacheType,
     pub weight_format: GpuWeightFormat,
+    /// Expert-cache reserve included in `total_bytes` for cache-aware MoE
+    /// plans (`None` for dense plans or Auto plans that chose 0 GPU layers).
+    pub moe_cache_bytes: Option<u64>,
 }
 
 impl GpuPlan {
@@ -194,6 +215,9 @@ impl GpuPlan {
             self.slots,
             self.weight_format,
         );
+        if let Some(cache) = self.moe_cache_bytes {
+            s.push_str(&format!(", moe cache {}", Self::mib(cache)));
+        }
         if let Some(next) = self.next_total_bytes {
             s.push_str(&format!(
                 "; {} layer(s) would need {}",
@@ -245,15 +269,7 @@ fn candidate_totals(input: &GpuPlanInput, n: usize) -> CandidateTotals {
         .saturating_add(aux)
         .saturating_add(kv)
         .saturating_add(scratch);
-    let headroom = if input.headroom_percent == 0 {
-        0
-    } else {
-        let raw = (subtotal as u128)
-            .saturating_mul(input.headroom_percent as u128)
-            .saturating_add(99)
-            / 100;
-        raw.min(u64::MAX as u128) as u64
-    };
+    let headroom = moe_headroom_bytes(subtotal, input.headroom_percent);
     CandidateTotals {
         weights,
         kv,
@@ -264,6 +280,52 @@ fn candidate_totals(input: &GpuPlanInput, n: usize) -> CandidateTotals {
     }
 }
 
+/// Safety headroom bytes (`ceil(subtotal * percent / 100)`).
+fn moe_headroom_bytes(subtotal: u64, percent: u64) -> u64 {
+    if percent == 0 {
+        return 0;
+    }
+    let raw = (subtotal as u128)
+        .saturating_mul(percent as u128)
+        .saturating_add(99)
+        / 100;
+    raw.min(u64::MAX as u128) as u64
+}
+
+fn dense_subtotal(totals: &CandidateTotals) -> u64 {
+    totals
+        .weights
+        .saturating_add(totals.kv)
+        .saturating_add(totals.scratch)
+        .saturating_add(totals.aux)
+}
+
+fn validate_plan_input(input: &GpuPlanInput, what: &str) -> Result<(), EngineError> {
+    if input.budget_bytes == 0 {
+        return Err(EngineError::Inference(
+            "VRAM budget must be positive (got 0 bytes)".into(),
+        ));
+    }
+    if input.n_layer == 0 {
+        return Err(EngineError::Inference(format!(
+            "{what} requires a model with at least one layer"
+        )));
+    }
+    if input.layer_weight_bytes.len() != input.n_layer {
+        return Err(EngineError::Inference(format!(
+            "{what} expected {} per-layer weight sizes, got {}",
+            input.n_layer,
+            input.layer_weight_bytes.len()
+        )));
+    }
+    if input.slots == 0 {
+        return Err(EngineError::Inference(format!(
+            "{what} requires at least one slot"
+        )));
+    }
+    Ok(())
+}
+
 /// Estimated total bytes for a candidate with `n` GPU layers.
 pub fn plan_total_for(input: &GpuPlanInput, n: usize) -> u64 {
     candidate_totals(input, n.min(input.n_layer)).total
@@ -272,28 +334,7 @@ pub fn plan_total_for(input: &GpuPlanInput, n: usize) -> u64 {
 /// Choose the largest `n` in `0..=n_layer` whose estimated total fits the
 /// budget. `n == 0` always fits a positive budget (pure CPU).
 pub fn plan_from_components(input: &GpuPlanInput) -> Result<GpuPlan, EngineError> {
-    if input.budget_bytes == 0 {
-        return Err(EngineError::Inference(
-            "VRAM budget must be positive (got 0 bytes)".into(),
-        ));
-    }
-    if input.n_layer == 0 {
-        return Err(EngineError::Inference(
-            "GPU layer planner requires a model with at least one layer".into(),
-        ));
-    }
-    if input.layer_weight_bytes.len() != input.n_layer {
-        return Err(EngineError::Inference(format!(
-            "GPU layer planner expected {} per-layer weight sizes, got {}",
-            input.n_layer,
-            input.layer_weight_bytes.len()
-        )));
-    }
-    if input.slots == 0 {
-        return Err(EngineError::Inference(
-            "GPU layer planner requires at least one slot".into(),
-        ));
-    }
+    validate_plan_input(input, "GPU layer planner")?;
 
     let mut chosen = 0usize;
     let mut chosen_totals = CandidateTotals::default();
@@ -324,6 +365,7 @@ pub fn plan_from_components(input: &GpuPlanInput) -> Result<GpuPlan, EngineError
         next_total_bytes,
         kv_type: input.kv_type,
         weight_format: input.weight_format,
+        moe_cache_bytes: None,
     })
 }
 
@@ -429,8 +471,9 @@ fn build_input(
     let scores_floats = n_head
         .checked_mul(capacity as u64)
         .ok_or_else(|| EngineError::Inference("attention score estimate overflow".into()))?;
+    // Decode ActLayout: x, norm, attn_out and ffn_out are four `n_embd` regions.
     let mut decode_floats = e
-        .saturating_mul(3)
+        .saturating_mul(4)
         .saturating_add(q_dim)
         .saturating_add(kv_dim)
         .saturating_add(v_dim)
@@ -442,7 +485,10 @@ fn build_input(
         // `ActLayout.router` region (n_expert logits).
         decode_floats = decode_floats.saturating_add(cfg.n_expert as u64);
     }
-    let staging_bytes = vocab.saturating_mul(4);
+    // Per-runner staging holds up to `VERIFY_MAX` vocabulary rows.
+    let staging_bytes = vocab
+        .saturating_mul(4)
+        .saturating_mul(GPU_VERIFY_ROWS as u64);
     // Decode act buffer + staging + state/uniform params.
     let mut decode_scratch_per_slot = decode_floats
         .saturating_mul(4)
@@ -452,7 +498,7 @@ fn build_input(
         // Per-runner MoE routing/activation scratch: route words (token ids,
         // pair map, weights), expert activations `moe_act` + `moe_tmp` over
         // `pairs_cap = GPU_BATCH_TOKENS * topk`, the router readback staging
-        // buffer, and a conservative 64 KiB uniform param arena.
+        // buffer, and the worst-case uniform parameter arena bound.
         let ne = cfg.n_expert as u64;
         let topk = cfg.n_expert_used.min(cfg.n_expert) as u64;
         let pairs = (GPU_BATCH_TOKENS as u64).saturating_mul(topk);
@@ -462,13 +508,12 @@ fn build_input(
         let router_staging_bytes = (GPU_BATCH_TOKENS as u64)
             .saturating_mul(ne)
             .saturating_mul(4);
-        let params_bytes = 64 * 1024u64;
         decode_scratch_per_slot = decode_scratch_per_slot
             .saturating_add(route_bytes)
             .saturating_add(moe_act_bytes)
             .saturating_add(moe_tmp_bytes)
             .saturating_add(router_staging_bytes)
-            .saturating_add(params_bytes);
+            .saturating_add(moe_params_arena_bytes_upper());
     }
 
     // Batched prefill scratch (only allocated when first_layer == 0).
@@ -485,16 +530,16 @@ fn build_input(
         batch_floats = batch_floats
             .saturating_add((GPU_BATCH_TOKENS as u64).saturating_mul(cfg.n_expert as u64));
     }
+    // `BatchLayout.logits`: `[VERIFY_MAX, n_vocab]` rows (verify batches).
+    batch_floats = batch_floats.saturating_add((GPU_VERIFY_ROWS as u64).saturating_mul(vocab));
     batch_floats = batch_floats.saturating_add(scores_floats);
-    let mut batch_params_bytes = (cfg.n_layer as u64)
+    // Uniform arena upper bound: `(16 + BATCH_TOKENS)` parameter slots per
+    // layer (covers dense and MoE router/post ops) plus 16 slots for
+    // embed/pre/copy/head, at the maximum supported alignment stride.
+    let batch_param_slots = (cfg.n_layer as u64)
         .saturating_mul((16 + GPU_BATCH_TOKENS) as u64)
-        .saturating_mul(64)
-        .saturating_add(1024);
-    if cfg.is_moe() {
-        // One extra router matvec op per layer in the batch uniform arena.
-        batch_params_bytes =
-            batch_params_bytes.saturating_add((cfg.n_layer as u64).saturating_mul(64));
-    }
+        .saturating_add(16);
+    let batch_params_bytes = batch_param_slots.saturating_mul(MAX_UNIFORM_ALIGNMENT_BYTES as u64);
     let batch_scratch_per_slot = batch_floats
         .saturating_mul(4)
         .saturating_add(batch_params_bytes)
@@ -550,16 +595,227 @@ fn usable_budget_bytes(budget_bytes: u64, headroom_percent: u64) -> u64 {
     }
 }
 
-/// Compute the GPU expert-cache byte budget for a MoE model with `gpu_layers`
-/// GPU-resident layers.
+/// Resolve an explicit `--moe-expert-cache-mib` value: rejects 0 ("disabled")
+/// and reserves smaller than one slot, returns the byte reserve.
+fn resolve_explicit_cache_mib(requested_mib: u64, slot_bytes: u64) -> Result<u64, EngineError> {
+    if requested_mib == 0 {
+        return Err(EngineError::Inference(
+            "--moe-expert-cache-mib 0 disables GPU MoE execution; use --device cpu, --gpu-layers 0, or a positive cache budget".into(),
+        ));
+    }
+    let bytes = requested_mib.checked_mul(MIB).ok_or_else(|| {
+        EngineError::Inference(format!(
+            "--moe-expert-cache-mib {requested_mib} MiB is too large"
+        ))
+    })?;
+    if bytes < slot_bytes {
+        return Err(EngineError::Inference(format!(
+            "MoE expert cache budget {bytes} bytes (--moe-expert-cache-mib {requested_mib}) is smaller than one expert slot ({slot_bytes} bytes); raise --moe-expert-cache-mib or --vram-budget-mib, or use --device cpu"
+        )));
+    }
+    Ok(bytes)
+}
+
+fn moe_keyspace_bytes(gpu_layers: usize, n_expert: usize, slot_bytes: u64) -> u64 {
+    (gpu_layers as u64)
+        .saturating_mul(n_expert as u64)
+        .saturating_mul(slot_bytes)
+}
+
+/// Result of cache-aware MoE `--gpu-layers auto` planning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoeAutoPlan {
+    /// Chosen plan; when `gpu_layers > 0`, `total_bytes` includes
+    /// `cache_bytes` and `moe_cache_bytes == Some(cache_bytes)`.
+    pub plan: GpuPlan,
+    /// Expert-cache byte budget handed to the GPU MoE runtime (0 when the plan
+    /// selects 0 GPU layers).
+    pub cache_bytes: u64,
+}
+
+fn moe_next_total(
+    input: &GpuPlanInput,
+    n: usize,
+    slot_bytes: u64,
+    n_expert: usize,
+    explicit_cache: Option<u64>,
+) -> u64 {
+    let totals = candidate_totals(input, n);
+    let subtotal = dense_subtotal(&totals);
+    match explicit_cache {
+        Some(cache) => subtotal
+            .saturating_add(totals.headroom)
+            .saturating_add(cache),
+        None => {
+            let usable = usable_budget_bytes(input.budget_bytes, input.headroom_percent);
+            let remaining = usable.saturating_sub(subtotal);
+            let cache = if remaining < slot_bytes {
+                // Display at least the minimum one-slot cache requirement.
+                slot_bytes
+            } else {
+                remaining.min(moe_keyspace_bytes(n, n_expert, slot_bytes))
+            };
+            subtotal
+                .saturating_add(totals.headroom)
+                .saturating_add(cache)
+        }
+    }
+}
+
+/// Pure cache-aware MoE planner over synthetic inputs.
 ///
-/// * `requested_mib == Some(m)`: explicit override in MiB (`m == 0` is rejected
-///   here as "disabled"; callers handle the disable-to-CPU fallback before
-///   calling). Returns `m * MiB` after checking it can hold at least one slot.
-/// * `requested_mib == None`: subtracts the planner's dense/attention/KV/
-///   scratch subtotal for `gpu_layers` from the usable budget
-///   (`budget * 100 / (100 + VRAM_HEADROOM_PERCENT)`); errors clearly when
-///   less than one expert slot remains.
+/// `--vram-budget-mib` bounds dense/attention/router weights + aux + KV +
+/// scratch + headroom + expert cache:
+/// * `requested_mib == Some(m)` reserves exactly `m * MiB` (`m == 0` is a
+///   disabled error; the reserve must hold at least one slot and fit the
+///   budget even at 0 GPU layers). The largest `n` with
+///   `dense_subtotal(n) + headroom(n) + reserve <= budget` is chosen; if none
+///   fits, `n = 0` (CPU fallback for `--device auto`, explicit error for GPU).
+/// * `requested_mib == None` uses `remaining = usable_budget - dense_subtotal(n)`
+///   with `usable_budget = floor(budget * 100 / (100 + headroom))`; candidates
+///   with `remaining < slot_bytes` are infeasible; the largest feasible `n`
+///   with `dense_subtotal(n) + headroom(n) + min(remaining, keys(n) * slot_bytes)
+///   <= budget` wins. If no `n >= 1` is feasible, `n = 0`.
+pub fn plan_moe_from_components(
+    input: &GpuPlanInput,
+    slot_bytes: u64,
+    n_expert: usize,
+    requested_mib: Option<u64>,
+) -> Result<MoeAutoPlan, EngineError> {
+    validate_plan_input(input, "MoE GPU layer planner")?;
+    if slot_bytes == 0 || n_expert == 0 {
+        return Err(EngineError::Inference(
+            "MoE planner requires positive slot_bytes and n_expert".into(),
+        ));
+    }
+    let explicit_cache = match requested_mib {
+        Some(mib) => {
+            let reserve = resolve_explicit_cache_mib(mib, slot_bytes)?;
+            if reserve > input.budget_bytes {
+                return Err(EngineError::Inference(format!(
+                    "MoE expert cache reserve {} MiB (--moe-expert-cache-mib {mib}) exceeds --vram-budget-mib {} MiB ({} bytes); raise --vram-budget-mib or lower --moe-expert-cache-mib",
+                    reserve / MIB,
+                    input.budget_bytes / MIB,
+                    input.budget_bytes
+                )));
+            }
+            Some(reserve)
+        }
+        None => None,
+    };
+
+    let mut chosen = 0usize;
+    let mut chosen_totals = CandidateTotals::default();
+    let mut chosen_cache = 0u64;
+    let mut chosen_total = 0u64;
+    for n in 1..=input.n_layer {
+        let totals = candidate_totals(input, n);
+        let subtotal = dense_subtotal(&totals);
+        let candidate = match explicit_cache {
+            Some(cache) => {
+                let total = subtotal
+                    .saturating_add(totals.headroom)
+                    .saturating_add(cache);
+                (total <= input.budget_bytes).then_some((cache, total))
+            }
+            None => {
+                let usable = usable_budget_bytes(input.budget_bytes, input.headroom_percent);
+                let remaining = usable.saturating_sub(subtotal);
+                if remaining < slot_bytes {
+                    None
+                } else {
+                    let cache = remaining.min(moe_keyspace_bytes(n, n_expert, slot_bytes));
+                    let total = subtotal
+                        .saturating_add(totals.headroom)
+                        .saturating_add(cache);
+                    (total <= input.budget_bytes).then_some((cache, total))
+                }
+            }
+        };
+        if let Some((cache, total)) = candidate {
+            chosen = n;
+            chosen_totals = totals;
+            chosen_cache = cache;
+            chosen_total = total;
+        }
+    }
+    let next_total_bytes = if chosen < input.n_layer {
+        Some(moe_next_total(
+            input,
+            chosen + 1,
+            slot_bytes,
+            n_expert,
+            explicit_cache,
+        ))
+    } else {
+        None
+    };
+    let plan = GpuPlan {
+        gpu_layers: chosen,
+        total_layers: input.n_layer,
+        budget_bytes: input.budget_bytes,
+        weights_bytes: chosen_totals.weights,
+        kv_bytes: chosen_totals.kv,
+        scratch_bytes: chosen_totals.scratch,
+        aux_bytes: chosen_totals.aux,
+        headroom_bytes: chosen_totals.headroom,
+        total_bytes: chosen_total,
+        headroom_percent: input.headroom_percent,
+        slots: input.slots,
+        next_total_bytes,
+        kv_type: input.kv_type,
+        weight_format: input.weight_format,
+        moe_cache_bytes: (chosen > 0).then_some(chosen_cache),
+    };
+    Ok(MoeAutoPlan {
+        plan,
+        cache_bytes: chosen_cache,
+    })
+}
+
+/// Cache-aware MoE `--gpu-layers auto` planner for a real GGUF model.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_moe_gpu_layers(
+    gguf: &GgufFile,
+    cfg: &ModelConfig,
+    capacity: usize,
+    slots: usize,
+    weight_format: GpuWeightFormat,
+    kv_type: KvCacheType,
+    budget_mib: u64,
+    requested_mib: Option<u64>,
+) -> Result<MoeAutoPlan, EngineError> {
+    if !cfg.is_moe() {
+        return Err(EngineError::Inference(
+            "MoE GPU layer planning requires a MoE model (n_expert > 0)".into(),
+        ));
+    }
+    let budget_bytes = budget_bytes_from_mib(budget_mib)?;
+    let layout = crate::moe_cache::ExpertSlotLayout::new(cfg, weight_format)
+        .map_err(EngineError::Inference)?;
+    let input = build_input(
+        gguf,
+        cfg,
+        capacity,
+        slots.max(1),
+        weight_format,
+        kv_type,
+        budget_bytes,
+    )?;
+    plan_moe_from_components(&input, layout.slot_bytes, cfg.n_expert, requested_mib)
+}
+
+/// Compute and validate the GPU expert-cache byte budget for a MoE model with
+/// a fixed `gpu_layers` count (or `--gpu-layers all` / explicit fixed plans).
+///
+/// `--vram-budget-mib` always bounds the plan, including explicit cache
+/// overrides:
+/// * `requested_mib == Some(m)`: reserve `m * MiB` (`m == 0` -> disabled error,
+///   reserve must hold at least one slot); require
+///   `dense_subtotal(n) + headroom(n) + reserve <= budget`. Returns `m * MiB`.
+/// * `requested_mib == None`: `remaining = usable - dense_subtotal(n)`, capped
+///   at `keys * slot_bytes`; errors clearly when less than one slot (or the
+///   budget cannot cover dense + headroom + cache) naming flags.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_moe_cache_bytes(
     gguf: &GgufFile,
@@ -586,23 +842,20 @@ pub fn plan_moe_cache_bytes(
     let layout = crate::moe_cache::ExpertSlotLayout::new(cfg, weight_format)
         .map_err(EngineError::Inference)?;
     let slot_bytes = layout.slot_bytes;
-    if let Some(mib) = requested_mib {
-        if mib == 0 {
-            return Err(EngineError::Inference(
-                "--moe-expert-cache-mib 0 disables GPU MoE execution; use --device cpu, --gpu-layers 0, or a positive cache budget".into(),
-            ));
-        }
-        let bytes = mib.checked_mul(MIB).ok_or_else(|| {
-            EngineError::Inference(format!("--moe-expert-cache-mib {mib} MiB is too large"))
-        })?;
-        if bytes < slot_bytes {
+    // Validate the budget even for explicit cache overrides (0 is rejected).
+    let budget_bytes = budget_bytes_from_mib(budget_mib)?;
+    let explicit = match requested_mib {
+        Some(mib) => Some((mib, resolve_explicit_cache_mib(mib, slot_bytes)?)),
+        None => None,
+    };
+    if let Some((mib, reserve)) = explicit {
+        if reserve > budget_bytes {
             return Err(EngineError::Inference(format!(
-                "MoE expert cache budget {bytes} bytes (--moe-expert-cache-mib {mib}) is smaller than one expert slot ({slot_bytes} bytes); raise --moe-expert-cache-mib or --vram-budget-mib, or use --device cpu"
+                "MoE expert cache reserve {} MiB (--moe-expert-cache-mib {mib}) exceeds --vram-budget-mib {budget_mib} MiB; raise --vram-budget-mib or lower --moe-expert-cache-mib",
+                reserve / MIB
             )));
         }
-        return Ok(bytes);
     }
-    let budget_bytes = budget_bytes_from_mib(budget_mib)?;
     let input = build_input(
         gguf,
         cfg,
@@ -613,22 +866,45 @@ pub fn plan_moe_cache_bytes(
         budget_bytes,
     )?;
     let totals = candidate_totals(&input, gpu_layers);
-    let dense_subtotal = totals
-        .weights
-        .saturating_add(totals.kv)
-        .saturating_add(totals.scratch)
-        .saturating_add(totals.aux);
+    let dense = dense_subtotal(&totals);
+    let budget_error = |cache: u64, total: u64| {
+        EngineError::Inference(format!(
+            "MoE plan exceeds --vram-budget-mib {budget_mib} MiB: {} MiB GPU weights/KV/scratch + {} MiB headroom ({}%) + {} MiB expert cache{} = {} MiB; raise --vram-budget-mib, lower --moe-expert-cache-mib, or use --device cpu",
+            dense / MIB,
+            totals.headroom / MIB,
+            VRAM_HEADROOM_PERCENT,
+            cache / MIB,
+            requested_mib
+                .map(|m| format!(" (--moe-expert-cache-mib {m})"))
+                .unwrap_or_default(),
+            total.div_ceil(MIB)
+        ))
+    };
+    if let Some((_, reserve)) = explicit {
+        let total = dense
+            .saturating_add(totals.headroom)
+            .saturating_add(reserve);
+        if total > budget_bytes {
+            return Err(budget_error(reserve, total));
+        }
+        return Ok(reserve);
+    }
     let usable = usable_budget_bytes(budget_bytes, VRAM_HEADROOM_PERCENT);
-    let remaining = usable.saturating_sub(dense_subtotal);
+    let remaining = usable.saturating_sub(dense);
     if remaining < slot_bytes {
         return Err(EngineError::Inference(format!(
             "MoE expert cache has no room for one expert slot: usable VRAM budget {} MiB (after {}% headroom) minus {} MiB of GPU weights/KV/scratch leaves {remaining} bytes, but one expert slot needs {slot_bytes} bytes; raise --vram-budget-mib, set --moe-expert-cache-mib, or use --device cpu",
             usable / MIB,
             VRAM_HEADROOM_PERCENT,
-            dense_subtotal / MIB
+            dense / MIB
         )));
     }
-    Ok(remaining)
+    let cache = remaining.min(moe_keyspace_bytes(gpu_layers, cfg.n_expert, slot_bytes));
+    let total = dense.saturating_add(totals.headroom).saturating_add(cache);
+    if total > budget_bytes {
+        return Err(budget_error(cache, total));
+    }
+    Ok(cache)
 }
 
 #[cfg(test)]
@@ -961,11 +1237,65 @@ mod tests {
             GpuWeightFormat::F16,
             KvCacheType::F16,
             cfg.n_layer,
-            1,
+            128,
             Some(64),
         )
         .unwrap();
         assert_eq!(explicit, 64 * MIB);
+
+        // Explicit cache reserve must fit --vram-budget-mib.
+        let err = plan_moe_cache_bytes(
+            &gguf,
+            &cfg,
+            64,
+            1,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            cfg.n_layer,
+            1,
+            Some(64),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("--vram-budget-mib"), "{msg}");
+        assert!(msg.contains("--moe-expert-cache-mib"), "{msg}");
+
+        // Budget equal to the explicit reserve still has to cover dense
+        // weights/KV/scratch + headroom; this is not a silent over-commit.
+        let err = plan_moe_cache_bytes(
+            &gguf,
+            &cfg,
+            64,
+            1,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            cfg.n_layer,
+            1,
+            Some(1),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("MoE plan exceeds --vram-budget-mib"), "{msg}");
+        assert!(msg.contains("--vram-budget-mib"), "{msg}");
+        assert!(msg.contains("--moe-expert-cache-mib"), "{msg}");
+
+        // Budget 0 is rejected even with an explicit cache override.
+        let err = plan_moe_cache_bytes(
+            &gguf,
+            &cfg,
+            64,
+            1,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            cfg.n_layer,
+            0,
+            Some(1),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("VRAM budget must be positive"),
+            "{err}"
+        );
 
         let err = plan_moe_cache_bytes(
             &gguf,
@@ -1077,6 +1407,27 @@ mod tests {
         );
         let usable = budget_mib * MIB * 100 / 110;
         assert!(bytes <= usable);
+        // Default cache budget is capped at the full MoE key space.
+        assert_eq!(bytes, (cfg.n_layer * cfg.n_expert) as u64 * slot);
+        // Dense subtotal + headroom + cache budget fits the VRAM budget.
+        let budget_bytes = budget_mib * MIB;
+        let input = build_input(
+            &gguf,
+            &cfg,
+            64,
+            1,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            budget_bytes,
+        )
+        .unwrap();
+        let totals = candidate_totals(&input, cfg.n_layer);
+        assert!(
+            dense_subtotal(&totals)
+                .saturating_add(totals.headroom)
+                .saturating_add(bytes)
+                <= budget_bytes
+        );
         // The cache plan derived from this budget is valid and fits all keys.
         let planned = crate::moe_cache::plan_expert_cache(
             &cfg,
@@ -1111,5 +1462,217 @@ mod tests {
         assert!(msg.contains("--vram-budget-mib"), "{msg}");
         assert!(msg.contains("--moe-expert-cache-mib"), "{msg}");
         assert!(msg.contains("--device cpu"), "{msg}");
+    }
+
+    #[test]
+    fn plan_moe_from_components_cache_aware_auto_boundaries() {
+        // Byte-scale synthetic input: dense n=1/2/3/4 totals are
+        // 2420/3960/5500/8140 bytes (10% headroom), keys(n) = 8*n experts.
+        let slot = 500u64;
+        let n_expert = 8usize;
+        let reserve_keys = |n: usize| n as u64 * n_expert as u64 * slot;
+
+        // Default budget 5000: usable = floor(5000*100/110) = 4545.
+        // n=2: dense 3600 + headroom 360 + remaining (4545-3600=945) = 4905 <= 5000.
+        // n=3: dense 5000 > usable (remaining 0 < slot) -> infeasible.
+        let plan = plan_moe_from_components(&synthetic_input(5000), slot, n_expert, None).unwrap();
+        assert_eq!(plan.cache_bytes, 945);
+        assert_eq!(plan.plan.gpu_layers, 2);
+        assert_eq!(plan.plan.moe_cache_bytes, Some(945));
+        assert_eq!(plan.plan.total_bytes, 3600 + 360 + 945);
+        assert!(plan.plan.total_bytes <= 5000);
+        assert_eq!(plan.plan.weights_bytes, 2500);
+        assert!(plan.plan.breakdown().contains("moe cache"));
+
+        // n+1 boundary: 4890 total is enough for n=2; below the remaining-slot
+        // boundary n=2 becomes infeasible (usable 4445, dense 3600 leaves 845,
+        // still >= 500, so n=2 still fits). Drop to budget 4600: usable 4181,
+        // remaining 581 >= 500 -> n=2 fits at total 3600+360+581=4541.
+        let at = plan_moe_from_components(&synthetic_input(4600), slot, n_expert, None).unwrap();
+        assert_eq!(at.plan.gpu_layers, 2);
+        assert_eq!(at.cache_bytes, 581);
+        assert_eq!(at.plan.total_bytes, 4541);
+        // Budget 4540: usable 4127, remaining 527 >= 500 -> total 4487 fits;
+        // budget 4000: usable 3636, remaining 36 < 500 -> n=2 infeasible, n=1
+        // dense 2200 remaining 1436 -> cache 1436 (<= keys 4000), total
+        // 2200+220+1436=3856 <= 4000.
+        let below = plan_moe_from_components(&synthetic_input(4000), slot, n_expert, None).unwrap();
+        assert_eq!(below.plan.gpu_layers, 1);
+        assert_eq!(below.cache_bytes, 1436);
+        assert_eq!(below.plan.total_bytes, 3856);
+        assert_eq!(below.plan.next_total_bytes, Some(3960 + 500));
+
+        // Budget large enough that the default cache budget hits the whole
+        // key-space cap instead of consuming all remaining budget.
+        let huge =
+            plan_moe_from_components(&synthetic_input(100_000), slot, n_expert, None).unwrap();
+        assert_eq!(huge.plan.gpu_layers, 4);
+        assert_eq!(huge.cache_bytes, reserve_keys(4));
+        assert_eq!(huge.cache_bytes, 16_000);
+        assert_eq!(huge.plan.total_bytes, 7400 + 740 + 16_000);
+        assert!(huge.plan.total_bytes <= 100_000);
+
+        // No feasible n >= 1 when the slot alone exceeds every remaining budget.
+        let none = plan_moe_from_components(&synthetic_input(5000), 5000, n_expert, None).unwrap();
+        assert_eq!(none.plan.gpu_layers, 0);
+        assert_eq!(none.cache_bytes, 0);
+        assert_eq!(none.plan.total_bytes, 0);
+        assert_eq!(none.plan.moe_cache_bytes, None);
+
+        // Explicit cache reserve in MiB: scale the synthetic input to MiB.
+        let mib_input = |budget_mib: u64| {
+            let mut input = synthetic_input(budget_mib * MIB);
+            input.layer_weight_bytes = vec![1000 * MIB; 4];
+            input.head_weight_bytes = 500 * MIB;
+            input.embed_weight_bytes = 400 * MIB;
+            input.aux_bytes = 100 * MIB;
+            input.kv_bytes_per_layer_per_slot = 200 * MIB;
+            input.decode_scratch_per_slot = 100 * MIB;
+            input.batch_scratch_per_slot = 300 * MIB;
+            input
+        };
+        // dense n=1: 2420 MiB; + 1 MiB reserve = 2421. Budget 2421 fits n=1
+        // exactly; n=2 needs 3961.
+        let p = plan_moe_from_components(&mib_input(2421), MIB, 8, Some(1)).unwrap();
+        assert_eq!(p.cache_bytes, MIB);
+        assert_eq!(p.plan.gpu_layers, 1);
+        assert_eq!(p.plan.moe_cache_bytes, Some(MIB));
+        assert_eq!(p.plan.total_bytes, 2421 * MIB);
+        assert_eq!(p.plan.next_total_bytes, Some(3961 * MIB));
+        // One MiB less: n=1 no longer fits -> 0 layers, reserve still valid.
+        let p = plan_moe_from_components(&mib_input(2420), MIB, 8, Some(1)).unwrap();
+        assert_eq!(p.plan.gpu_layers, 0);
+        assert_eq!(p.cache_bytes, 0);
+        // Larger explicit reserve: budget 7000; n=2 dense 3960 + 2 = 3962;
+        // n=3 5500 + 2 = 5502 fits; n=4 8140 + 2 = 8142 > 7000.
+        let p = plan_moe_from_components(&mib_input(7000), MIB, 8, Some(2)).unwrap();
+        assert_eq!(p.plan.gpu_layers, 3);
+        assert_eq!(p.cache_bytes, 2 * MIB);
+        assert_eq!(p.plan.total_bytes, 5502 * MIB);
+
+        // Errors: reserve exceeds budget even at n=0, reserve < one slot,
+        // zero disables, zero budget.
+        let err = plan_moe_from_components(&mib_input(4), MIB, 8, Some(8)).unwrap_err();
+        assert!(err.to_string().contains("--vram-budget-mib"), "{err}");
+        assert!(err.to_string().contains("--moe-expert-cache-mib"), "{err}");
+        let err = plan_moe_from_components(&synthetic_input(10_000), slot, n_expert, Some(1))
+            .unwrap_err();
+        // 1 MiB > synthetic 10,000 B budget -> reserve exceeds budget; use a
+        // budget that holds the reserve but not one slot: slot 2 MiB > 1 MiB.
+        assert!(err.to_string().contains("--vram-budget-mib"), "{err}");
+        let err = plan_moe_from_components(&mib_input(100), 2 * MIB, 8, Some(1)).unwrap_err();
+        assert!(
+            err.to_string().contains("smaller than one expert slot"),
+            "{err}"
+        );
+        let err = plan_moe_from_components(&mib_input(100), MIB, 8, Some(0)).unwrap_err();
+        assert!(
+            err.to_string().contains("--moe-expert-cache-mib 0"),
+            "{err}"
+        );
+        let err = plan_moe_from_components(&synthetic_input(0), slot, n_expert, None).unwrap_err();
+        assert!(
+            err.to_string().contains("VRAM budget must be positive"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn planner_scratch_bounds_cover_actual_buffers_and_params() {
+        let (gguf, cfg) = tiny_moe_fixture("planner-moe-scratch-bounds");
+        let capacity = 64usize;
+        let slots = 2usize;
+        let fmt = GpuWeightFormat::F16;
+        let input = build_input(&gguf, &cfg, capacity, slots, fmt, KvCacheType::F16, MIB).unwrap();
+
+        let e = cfg.n_embd as u64;
+        let q_dim = cfg.q_dim() as u64;
+        let kv_dim = cfg.kv_dim() as u64;
+        let v_dim = (cfg.n_head_kv * cfg.value_len) as u64;
+        let o_dim = cfg.o_dim() as u64;
+        let ff = cfg.n_ff.max(cfg.n_ff_expert) as u64;
+        let vocab = cfg.n_vocab as u64;
+        let ne = cfg.n_expert as u64;
+        let ffe = cfg.n_ff_expert as u64;
+        let topk = cfg.n_expert_used.min(cfg.n_expert) as u64;
+        let scores = cfg.n_head as u64 * capacity as u64;
+        let pairs = GPU_BATCH_TOKENS as u64 * topk;
+
+        // Actual decode ActLayout regions + staging + MoE per-runner buffers.
+        let act_floats = 4 * e + q_dim + kv_dim + v_dim + o_dim + ff + vocab + scores + ne;
+        let staging = vocab * 4 * GPU_VERIFY_ROWS as u64;
+        let route = pairs * 3 * 4;
+        let moe_act = pairs * ffe * 4;
+        let moe_tmp = pairs * e * 4;
+        let router_staging = GPU_BATCH_TOKENS as u64 * ne * 4;
+        let params_upper = moe_params_arena_bytes_upper();
+        assert_eq!(
+            params_upper,
+            MAX_UNIFORM_ALIGNMENT_BYTES as u64 * (2 * MOE_WAVE_GROUP_CAP as u64 + 1)
+        );
+        let decode_lower =
+            act_floats * 4 + staging + route + moe_act + moe_tmp + router_staging + params_upper;
+        assert!(
+            input.decode_scratch_per_slot >= decode_lower,
+            "decode scratch {} < lower bound {decode_lower}",
+            input.decode_scratch_per_slot
+        );
+        // Planner adds only the small state/params slack to the upper bound.
+        let expected_decode = decode_lower + 512;
+        assert_eq!(input.decode_scratch_per_slot, expected_decode);
+        // Staging must include all VERIFY_MAX rows, not a single vocab row.
+        let staging_old = vocab * 4;
+        assert!(staging >= staging_old * GPU_VERIFY_ROWS as u64);
+        assert!(input.decode_scratch_per_slot >= staging * slots as u64);
+
+        // Actual batch layout regions (including VERIFY_MAX logits rows and
+        // MoE router logits) plus batch uniform arena at supported alignments.
+        let batch_floats = GPU_BATCH_TOKENS as u64 * (4 * e + q_dim + kv_dim + v_dim + o_dim + ff)
+            + GPU_BATCH_TOKENS as u64 * ne
+            + GPU_VERIFY_ROWS as u64 * vocab
+            + scores;
+        // Dense layer item count upper bound (with QK norm): 44 ops/layer;
+        // MoE uses 43; assistant test asserts planner's 48/layer + 16 slack.
+        let actual_layer_slots = 44u64 * cfg.n_layer as u64 + 4;
+        let batch_lower = batch_floats * 4;
+        assert!(
+            input.batch_scratch_per_slot >= batch_lower + actual_layer_slots * 64 + 16,
+            "batch scratch {} < lower {}",
+            input.batch_scratch_per_slot,
+            batch_lower + actual_layer_slots * 64 + 16
+        );
+        let max_batch_arena = ((16 + GPU_BATCH_TOKENS) as u64 * cfg.n_layer as u64 + 16)
+            * MAX_UNIFORM_ALIGNMENT_BYTES as u64;
+        assert!(
+            input.batch_scratch_per_slot
+                >= batch_lower + actual_layer_slots * MAX_UNIFORM_ALIGNMENT_BYTES as u64 + 16
+        );
+        assert!(
+            input.batch_scratch_per_slot
+                < batch_lower + max_batch_arena + MAX_UNIFORM_ALIGNMENT_BYTES as u64
+        );
+
+        // Params arena upper bound covers concrete device alignments, including
+        // >256-byte alignment (1024/2048/4096) and the 64-group wave cap.
+        for align in [64usize, 128, 256, 512, 1024, 2048, 4096] {
+            let stride = align.max(64);
+            let uniform_limit = 65536usize;
+            let max_params = (uniform_limit - 64) / stride + 1;
+            let wave_uniform = ((max_params - 1) / 2).max(1);
+            let wave_cap = wave_uniform.min(16).min(64).max(1);
+            let actual = stride as u64 * (2 * wave_cap as u64 + 1);
+            assert!(
+                actual <= params_upper,
+                "align {align}: actual arena {actual} > upper {params_upper}"
+            );
+            let batch_actual = stride as u64 * actual_layer_slots;
+            assert!(batch_actual <= max_batch_arena);
+            if align == 4096 {
+                assert_eq!(params_upper, 4096 * (2 * 64 + 1));
+                assert!(batch_actual <= max_batch_arena);
+            }
+        }
+        // Unsupported alignment bound is explicit and covered by runtime check.
+        assert_eq!(MAX_UNIFORM_ALIGNMENT_BYTES, 4096);
     }
 }

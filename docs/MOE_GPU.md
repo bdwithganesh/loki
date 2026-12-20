@@ -31,11 +31,15 @@ token(s) ──► GPU embedding / attention layers ──► GPU router matvec 
 
 ### 1. Shared routing semantics (`crates/loki-engine/src/moe.rs`)
 
-- `softmax_in_place` (moved verbatim from the CPU forward pass).
-- `route_logits(logits, top_k, out)`: softmax in place over all `n_expert` logits, rank descending
-  with a deterministic tie-break on the lower expert index, truncate to `min(top_k, n_expert)`,
-  renormalize kept weights by their sum (when positive). Non-tied logits behave identically to the
-  previous CPU routing.
+- `softmax_in_place` (shared by CPU attention and routing) has documented deterministic
+  non-finite semantics: any NaN -> all zeros; otherwise any `+inf` entries share the probability
+  mass equally (other entries zero); otherwise no finite maximum (all `-inf`) -> zeros; otherwise
+  standard finite max-subtraction softmax (`-inf` contributes 0).
+- `route_logits(logits, top_k, out)`: if any logit in the row is NaN the whole row is replaced by
+  zeros before softmax (uniform routing, lowest-index tie-break, no NaN reaches weights); softmax
+  in place; rank descending with `total_cmp` and a deterministic tie-break on the lower expert
+  index; truncate to `min(top_k, n_expert)`; renormalize kept weights by their sum (when positive).
+  Conditioned finite rows behave identically to the previous CPU routing.
 - `plan_layer_routes(router_logits, tokens, n_expert, top_k) -> MoeLayerRoutes`: routes every token,
   then groups `(token, expert)` pairs by ascending expert and ascending token within a group.
   `token_ids` is in grouped pair order; `pair_of`/`weights` are indexed `[token*topk + rank]`;
@@ -57,9 +61,13 @@ token(s) ──► GPU embedding / attention layers ──► GPU router matvec 
   - `wanted = min(cache_budget_bytes / slot_bytes, keys)` where `keys = gpu_layers * n_expert`,
     capped so at most `MAX_MOE_SHARDS = 16` shards of `min(max_buffer_size,
     max_storage_buffer_binding_size) / slot_bytes` slots are needed.
-  - `shards = ceil(wanted / cap_per_shard)`, `slots_per_shard = ceil(wanted / shards)`,
-    `total_slots = shards * slots_per_shard`. Shard sizing guarantees each shard fits GPU storage
-    buffer limits; small budgets (< 1 slot) and oversized slots return clear errors.
+  - `shards = ceil(wanted / cap_per_shard)`; slots are distributed **exactly** across shards:
+    `shard_slots[s] = floor(wanted / shards) + (s < wanted % shards)` so
+    `sum(shard_slots) == total_slots == wanted`, every shard has `1..=cap_per_shard` slots, and
+    `total_bytes = wanted * slot_bytes <= cache_budget_bytes` (no shard-rounding over-budget).
+    `shard_bytes` records the largest shard buffer; each GPU buffer is allocated at its exact
+    `shard_byte_size(s)` and `slot_location(slot)` maps global slots to `(shard, local)`. Small
+    budgets (< 1 slot) and oversized slots return clear errors.
 - `ExpertCache`: key→slot and slot→key maps, intrusive LRU doubly-linked list, free-slot stack,
   per-wave pin generations, and counters (slots, shards, keys, resident, hits, misses, evictions,
   uploads, uploaded_bytes, waves, poisoned). `acquire_wave(keys)` takes a distinct key set no larger
@@ -154,26 +162,55 @@ Per wave, `run_moe_ffn` holds the cache mutex across: poisoned check → `acquir
 into `pack_scratch` + `queue.write_buffer` to each miss slot → `note_upload` → build/write params
 arena → encode per-group gate_up/down passes (+ combine on the last wave) → `queue.submit`.
 Queue ordering makes slot reuse after eviction safe. Any pack/acquire error poisons the cache
-(`poisoned: Some(msg)`) so every later MoE step fails cleanly (fail-stop) instead of using stale
-data.
+(`poisoned: Some(msg)`). A poisoned cache is checked by `GpuMoe::ensure_healthy()` **at entry to
+solo decode (`forward_moe_core`) and batch prefill/verify (`moe_batch_layers`) as well as
+`run_moe_ffn`** (inner per-wave check remains a second barrier), so subsequent calls fail cleanly
+(fail-stop) before encoding attention/router kernels, writing state, or mutating KV. Devices with
+`min_uniform_buffer_offset_alignment > 4096` bytes are rejected by `GpuMoe::new` (planner's
+supported alignment bound, see below).
 
 ## Flags and engine integration
 
 - CLI global `--moe-expert-cache-mib <MIB>` (env `LOKI_MOE_EXPERT_CACHE_MIB`), `0` allowed:
   - `0` disables GPU MoE: `--device auto` falls back to CPU; explicit `--device gpu` errors with a
     clear message naming the flag; `--gpu-layers 0`/`--device cpu` are unaffected.
-  - `> 0`: explicit expert-cache budget in MiB.
-  - unset: `plan_moe_cache_bytes` computes the usable VRAM budget
-    `floor(vram_budget_mib * 100 / (100 + 10))` (where `vram_budget_mib = --vram-budget-mib` or
-    default 12288 MiB), subtracts the planner's dense/attention/router/KV/scratch subtotal for the
-    selected GPU layer count, and uses the remainder for the expert cache. If less than one expert
-    slot remains, loading fails with an error naming `--vram-budget-mib`, `--moe-expert-cache-mib`,
-    and `--device cpu`.
-- `planner.rs` is MoE-aware: MoE layer GPU weights are `attn_{q,k,v,output}` +
-  `ffn_gate_inp` (5 tensors) and scratch estimates include `ActLayout.router`, `BatchLayout.router`,
-  `router_staging`, `route`, `moe_act`, `moe_tmp`, and the params arena. Non-MoE planner math is
-  unchanged. Exposed API: `planner::plan_moe_cache_bytes(gguf, cfg, capacity, slots,
-  weight_format, kv_type, gpu_layers, budget_mib, requested_mib) -> Result<u64, EngineError>`.
+  - `> 0`: explicit expert-cache reserve in MiB, counted inside `--vram-budget-mib` (below).
+- **VRAM budget contract (cache-aware for MoE):** `--vram-budget-mib` (or default 12288 MiB)
+  bounds dense/attention/router weights + aux + KV + scratch + **expert cache** + headroom for MoE
+  plans, for both `--gpu-layers auto` and fixed layer counts.
+  - `--gpu-layers auto` uses `planner::plan_moe_gpu_layers`: with explicit `Some(m)` it reserves
+    exactly `m*MiB` and picks the largest `n` with
+    `dense_subtotal(n) + headroom(n) + reserve <= budget` (reserve must hold one slot and fit the
+    budget even at `n=0`, else error naming both flags); with `None` it picks the largest `n` with
+    `remaining = usable - dense_subtotal(n) >= slot_bytes` (else infeasible) and
+    `dense_subtotal(n) + headroom(n) + min(remaining, keys(n)*slot_bytes) <= budget`, where
+    `usable = floor(budget * 100 / (100 + 10))`. If no `n >= 1` is feasible the plan is 0 layers:
+    explicit `Device::Gpu` errors clearly and `Device::Auto` falls back to CPU (documented as no
+    feasible GPU MoE plan; the planner evaluates every layer count, so a smaller feasible `n`
+    would have been chosen). `GpuPlan.moe_cache_bytes`/`total_bytes` include the cache reserve and
+    the breakdown label shows `moe cache ...`.
+  - Fixed layer counts (`all`, `N`) validate with `plan_moe_cache_bytes`: explicit `Some(m)`
+    requires `dense_subtotal(n) + headroom(n) + m*MiB <= budget` (error naming `--vram-budget-mib`
+    and `--moe-expert-cache-mib` otherwise, including reserve > budget and budget 0); `None`
+    requires `remaining >= slot_bytes` and returns `min(remaining, keys*slot_bytes)`; budget errors
+    on fixed plans propagate rather than silently over-committing.
+- `planner.rs` is MoE-aware and its scratch estimates cover the actual allocated buffers:
+  - MoE layer GPU weights are `attn_{q,k,v,output}` + `ffn_gate_inp` (5 tensors);
+  - decode `ActLayout` counts `4*n_embd` (x, norm, attn_out, ffn_out) + router `n_expert` floats;
+  - staging is `n_vocab * 4 * VERIFY_MAX` (`VERIFY_MAX = GPU_VERIFY_ROWS = 8`);
+  - `BatchLayout.logits` is `VERIFY_MAX * n_vocab` floats and MoE `BatchLayout.router` is
+    `BATCH_MAX * n_expert`; batch uniform arena is bounded by
+    `(n_layer*(16+BATCH_TOKENS)+16) * 4096`;
+  - MoE per-runner params arena bound is `4096 * (2*64 + 1)` bytes
+    (`_upper = MAX_UNIFORM_ALIGNMENT_BYTES * (2*MOE_WAVE_GROUP_CAP + 1)`), covering concrete
+    device alignments 64..4096 (including >256) and the 64-group wave cap; devices above 4096 are
+    rejected. The 64 KiB MoE per-runner router/activation buffers are estimated using
+    `pairs_cap = BATCH_TOKENS * topk`.
+  - Dense planner math changes only by the corrected scratch accounting (`staging` VERIFY_MAX,
+    batch logits VERIFY_MAX*n_vocab, batch params alignment bound); synthetic dense planner tests
+    are unchanged.
+  - APIs: `plan_moe_gpu_layers`, `plan_moe_from_components` (pure synthetic), `plan_moe_cache_bytes`,
+    `plan_gpu_layers` (dense/generic).
 - `EngineOptions.moe_expert_cache_mib: Option<u64>`; `Engine::moe_cache_stats() ->
   Option<MoeCacheStats>` returns stats for GPU MoE engines (CPU/paged-dense return `None`).
 - Serve `ServerConfig.moe_expert_cache_mib` and `/props`: when the engine runs GPU MoE,
@@ -182,8 +219,10 @@ data.
   CPU engines.
 - Backend labels append `, moe expert cache <N> slots / <S> shards (<K> KiB)`.
 - Explicit Phase 1 errors:
-  - MoE + paged KV (`--kv-page-dir`) is rejected at `Engine::load` (`EngineError::KvPaging`) and
-    again in `GpuShared::new` before any GPU page directory is created.
+  - MoE + paged KV (`--kv-page-dir`) is rejected at `Engine::load` (`EngineError::KvPaging`), in
+    `load_backends`/`load_gpu_backends`, and again in `GpuShared::new` before any GPU page directory
+    is created. Message: "MoE models are not supported with paged KV in Phase 1; omit
+    --kv-page-dir" (paging requires the GPU backend, so it never suggests `--gpu-layers 0`/CPU).
   - Shared-expert tensors (`ffn_*_shexp.weight`) remain rejected by `validate_model`.
   - Unsupported GPU expert widths: `f16` requires even `n_embd`/`n_ff_expert`; `q8_0` requires
     both divisible by 32; errors name `--gpu-weights f16/f32/q8_0` alternatives.
@@ -238,47 +277,124 @@ tier via `loki-io`, CPU MoE optimizations.
 
 CPU-only unit tests:
 
-- `moe::tests`: routing vs reference sequence, deterministic tie-break, edge cases (empty/zero
-  top_k/NaN), single-token/32-token route grouping/mapping invariants, clamping.
-- `moe_cache::tests`: slot layout words/bytes per format, width errors, cache planning budgets/
-  shards/slot-limit caps, 1-slot LRU, randomized oracle comparison, multi-shard slots, q8_0 row
-  pack bit-equality, `pack_expert` parity for F32/Q8_0/Q4_K sources × F32/F16/Q8_0 formats,
-  pack error cases.
-- `planner::tests`: MoE layer weight set (attention + router), MoE scratch/planner selection,
-  `plan_moe_cache_bytes` explicit override/zero/too-small/auto-remaining/no-room errors.
-- `gpu_moe` helper test: uniform-limit wave-cap formula.
-- CLI flag parse/overflow tests; serve `/props` `moe_cache` presence/absence tests.
+1. `moe::tests`: routing vs reference sequence, deterministic tie-break, mixed NaN/finite/+inf/-inf
+   semantics and total-order ties, softmax non-finite rules, single-token/32-token route
+   grouping/mapping invariants, clamping (`top_k > n_expert`).
+2. `moe_cache::tests`: slot layout words/bytes per format, width errors, cache planning budgets/
+   shards/slot-limit caps, exact shard distribution + per-budget boundaries (`total_slots <=
+   wanted`, `total_bytes <= budget`, shard capacity, `slot_location` round-trip), 1-slot LRU,
+   randomized oracle comparison, multi-shard/asymmetric-shard slots, q8_0 row pack bit-equality,
+   full-slot word-for-word `pack_expert` parity for F32/Q8_0/Q4_K sources × F32/F16/Q8_0 formats
+   (Q8_0→F32 included) over two experts and all gate/up/down rows, pack error cases, `MoeCacheStats`
+   serde `poisoned` presence/omission.
+3. `planner::tests`: MoE layer weight set (attention + router), MoE scratch/planner selection,
+   cache-aware Auto boundary tests (`plan_moe_from_components` n feasible / n+1 infeasible, key
+   space cap, explicit reserve boundaries/errors), `plan_moe_cache_bytes` explicit override/zero/
+   too-small/over-budget/budget-0/auto-remaining/no-room errors, and scratch lower-bound tests
+   covering `VERIFY_MAX` staging + batch logits, `4*n_embd` decode regions and the MoE params arena
+   upper bound for alignments 64..4096 including >256.
+4. `gpu_moe` (CPU test): uniform-limit wave-cap formula.
+5. CLI flag parse/overflow tests; serve `/props` `moe_cache` presence/absence tests.
 
 RTX 4080 GPU tests (skip cleanly when no adapter is available, and pass under
 `LOKI_GPU_ADAPTER=__no_such_adapter__` with skip messages):
 
 - Solo decode cache invariance (bit-exact) across `qwen3moe` + `mixtral`, f16/int8 KV, GPU formats
-  f16/f32/q8_0 plus Q4_K source; cache sizes 1 slot, topk, half and all-but-one for the primary
-  case; stats invariants (misses > 0, evictions > 0, uploads == misses, uploaded_bytes ==
-  misses × slot_bytes).
+  f16/f32/q8_0 plus Q4_K source; cache sizes 1 slot and topk for every combination, plus half and
+  all-but-one for the primary case; stats invariants (misses > 0, evictions > 0, uploads ==
+  misses, uploaded_bytes == misses × slot_bytes).
 - Chunked batch prefill (40 tokens crossing 32-token chunks) full vs 1-slot vs topk cache
   bit-exact, f16/int8 KV; `verify_tokens` rows 1..=8 full vs 1-slot bit-exact.
 - Hybrid GPU suffix (1 of 2 and 2 of 3 layers) full vs 1-slot cache bit-exact; hybrid greedy
   tokens equal all-GPU on a conditioned fixture.
 - Forced `wave_cap = 2` multi-wave layers bit-exact vs full cache (1-slot cache still caps waves
-  at 1 slot).
+  at 1 slot); forced multi-shard pools (cap 2 slots/shard → 8 shards × 2, and exact `[2,2,1]`
+  3-shard pool for 5 slots) bit-exact vs single-shard baseline, checking exact shard buffer sizes.
+- 64-byte/offset layout tests for `MoeGateUpParams`, `MoeDownParams`, `MoeCombineParams`.
+- Quantized-source GPU parity: Q4_K source vs F32 source (`f16` GPU weights) calibrated against
+  the CPU F32-vs-Q4_K reference; Q8_0 source vs F32 source + Q8_0→Q8_0 cache invariance; full-slot
+  pack parity CPU tests cover every source × format. Q4_K source + int8 KV snapshot restore is
+  bit-exact. `top_k > n_expert` clamps to all experts and matches `top_k = n_expert` bit-exactly.
 - CPU↔GPU greedy-token parity and logit tolerance (measured max diffs below).
 - Cache poison fail-stop: injected pack failure returns an error, marks stats poisoned, and later
-  calls (same and other slot) fail cleanly.
-- Explicit errors: f16 odd expert width, q8_0 non-×32 width, cache budget < 1 slot, MoE + paged KV,
-  shared-expert fixture.
+  calls on the same/other slot fail cleanly before attention/router encoding, without advancing
+  position or mutating KV (verified via `snapshot_kv_prefix` before/after forward/prefill/verify/
+  forward_from_hidden); stats `poisoned` serialization matches `/props` shape.
+- Production device lifecycle smoke (fresh `create_gpu_device` + buffer submit/poll + drop).
+- Explicit errors: f16 odd expert width, q8_0 non-×32 width, cache budget < 1 slot, MoE + paged KV
+  (message omits any `--gpu-layers 0` suggestion), shared-expert fixture.
 - Engine integration: MoE+paging rejection (clear `KvPaging`, no page dir), `--moe-expert-cache-mib
   0` Auto→CPU / Gpu→error, budget below slot, shared-expert rejection, multi-slot concurrent
   requests against single-slot reference with a tiny cache, prompt-cache prefix reuse, manual slot
-  snapshot save/erase/restore/extension parity.
+  snapshot save/erase/restore/extension parity; cache-aware Auto load with default and explicit
+  cache (label/breakdown/total ≤ budget/stats slots match planner) and hybrid Auto; explicit cache
+  over-budget/fixed/auto/zero-budget errors; Auto 0-layer CPU fallback vs explicit GPU error;
+  hybrid engine prompt-cache/snapshot/extension and hybrid-vs-all-GPU tokens; speculative
+  prompt-lookup verify parity on both full-GPU and hybrid MoE (`speculative_rounds >= 1`); engine
+  poisoned stats/JSON schema.
 
 Measured on the RTX 4080 (Vulkan) synthetic fixture tests: CPU↔GPU greedy tokens matched on the
 conditioned `qwen3moe`/`mixtral` fixtures; measured max logit differences were ~8.9e-4 (`f16` GPU
 weights, `qwen3moe`), ~1.1e-3 (`f16`, `mixtral`), and ~4.2e-7 (`f32`, `qwen3moe`), well inside the
-2e-2 / 1e-3 test tolerances. Cache invariance was bit-exact across all tested formats/caches.
-Synthetic-only: no real MoE model files were available, so no real-model throughput numbers are
-claimed. The 34 new tests bring the workspace total to 377 unit/integration tests + 2 `loki-io`
-doctests (379 test cases); all pass with `cargo test --workspace` and with
+2e-2 / 1e-3 test tolerances. Quantized-source GPU parity against F32-source fixtures matched the
+CPU quantization error scale: Q4_K→F16 max prefill diff 0.726 (CPU F32-vs-Q4_K reference 0.723;
+decode max diff 1.441, greedy tokens 5/7 on the random fixture); Q8_0→F16 max diff 0.0245 (CPU
+reference 0.0102; greedy tokens matched on the conditioned small fixture). Cache invariance was
+bit-exact across all tested formats/caches, including Q4_K/Q8_0 sources, multi-shard pools,
+chunked prefill, verify rows, hybrid suffix, forced wave caps and int8-KV snapshots. Synthetic-only:
+no real MoE model files were available, so no real-model throughput numbers are claimed. The 50
+new tests since master bring the workspace total to 393 unit/integration tests + 2 `loki-io`
+doctests (395 test cases); all pass with `cargo test --workspace` and with
 `LOKI_GPU_ADAPTER=__no_such_adapter__` (GPU tests skip cleanly with skip messages). Dense/paged
 regression checks on the release binary: see the commit report (dense Qwen2.5 greedy output
 identical to the master baseline, paged smoke identical, dense bench median within noise).
+
+### Test device sharing & production device lifecycle
+
+The engine unit-test binary originally created one fresh wgpu device per `GpuShared` context. On
+this Windows/Vulkan RTX 4080 environment, after roughly 72 `request_device` calls in one process
+the driver starts failing new initializations with "Connection to device was lost during
+initialization" permanently. This is a test-process scale artifact of creating many short-lived
+devices, not an engine production behavior. Therefore, under `#[cfg(test)]` only:
+
+- `GpuShared::new` obtains its `Arc<Device>`/`Arc<Queue>` from a process-wide `OnceLock` shared
+  test device (`gpu::test_shared_device`, initialized via the same `create_gpu_device()` helper as
+  production). Each `GpuShared` still owns all buffers (weights, KV, activations, expert-cache
+  shards, pipelines, bind groups) independently; tests share only the device/queue handle.
+- GPU MoE test skip guards probe `gpu::gpu_test_available()` (initializes that shared device) and
+  print the same `skipping <test>: no usable wgpu adapter` messages under
+  `LOKI_GPU_ADAPTER=__no_such_adapter__`.
+- `GPU_DEVICE_INIT_LOCK` serializes device creation across threads (also in production).
+- `moe_gpu_wave_cap_from_uniform` / wave-cap override and shard-cap override are test-only.
+
+Production builds (`cfg(not(test))`) create one fresh device per `GpuShared` via
+`create_gpu_device()` (one per engine); the `loki-engine` unit-test binary tests a fresh
+production `create_gpu_device()` create/submit/drop cycle explicitly
+(`gpu_production_device_create_and_release_smoke`), while the `loki-serve` test binary compiles
+`loki-engine` without `cfg(test)` and exercises the full production `GpuShared::new` lifecycle
+when loading and dropping GPU MoE / paged engines (`/props` tests). Residual risk: the engine unit
+test binary does not hold multiple independent production devices concurrently; that path is
+covered only by the serve tests' sequential engine loads (which are well under the driver limit).
+
+### Implementation notes / deviations from `docs/MOE_GPU_DESIGN.md`
+
+- `MoeCacheStats` includes optional `poisoned` (serde-omitted when `None`) in addition to the
+  designed counters; `Engine::moe_cache_stats` and `/props` include it when poisoned.
+- Shard distribution is exact (`shard_slots`, possibly unequal) instead of uniform
+  `slots_per_shard * shards`, so `total_bytes <= cache_budget_bytes` always; GPU shard buffers use
+  per-shard sizes.
+- Wave cap uses the exact fixed 64-byte dynamic uniform view formula
+  `max_params = floor((max_uniform_buffer_binding_size - 64) / param_stride) + 1`,
+  `wave_cap_uniform = (max_params - 1) / 2`, capped by `total_slots` and 64 groups; devices with
+  alignment > 4096 bytes are rejected with a clear error (planner bound 4096).
+- MoE Auto planning is cache-aware via `plan_moe_gpu_layers`/`plan_moe_from_components`;
+  `GpuPlan` carries `moe_cache_bytes` and the total/breakdown include the cache reserve. Fixed
+  layer plans are also validated against `--vram-budget-mib` (including explicit cache reserves).
+- `pack_expert` takes `ExpertTensors` resolved by `expert_tensors(gguf, layer)`; `BatchRunner`
+  stores `router_ops: Vec<BatchOp>` + `post_ops: Vec<Vec<BatchOp>>` + `layout`.
+- Routing non-finite semantics documented above (NaN row → zeros before softmax; +inf equal
+  share; total_cmp ordering).
+- No optional `examples/moe_cache_bench.rs` was added; no synthetic/real MoE throughput numbers
+  are claimed.
+- Engine unit tests share one test wgpu device (see above); production still creates one device
+  per `GpuShared`.

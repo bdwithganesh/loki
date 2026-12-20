@@ -346,3 +346,48 @@ numbers only.
 - Cargo env for worktree: prefix `$env:CARGO_HTTP_MULTIPLEXING="false";
   $env:CARGO_HTTP_TIMEOUT="60"; $env:CARGO_HTTP_LOW_SPEED_LIMIT="0";` (full path
   `C:\Program Files\Rust stable GNU 1.100\bin\cargo.exe` if needed; ignore other toolchain paths).
+
+## Implementation notes / audit fixes (post-`b11c9f9`)
+
+This blueprint above is retained as the original Phase 1 design. Implementation refinements made
+during integration and the independent audit:
+
+- **Cache-aware `--gpu-layers auto` for MoE:** `planner::plan_moe_gpu_layers` /
+  `plan_moe_from_components` choose the largest layer count whose dense subtotal + headroom +
+  expert-cache reserve fits `--vram-budget-mib` (default 12288 MiB). Explicit
+  `--moe-expert-cache-mib` reserves exactly that MiB and is validated against the budget for
+  Auto and fixed layer counts (`plan_moe_cache_bytes`); 0 disables GPU MoE (Auto -> CPU, explicit
+  GPU -> error); budget 0 is rejected even with explicit cache. `GpuPlan.moe_cache_bytes` and
+  `total_bytes` include the cache reserve. No feasible GPU MoE plan selects 0 layers (explicit
+  GPU errors; Auto falls back to CPU).
+- **Exact shard distribution:** `MoeCachePlan.shard_slots` holds exact (possibly unequal) per-shard
+  slot counts; `sum == total_slots == wanted` and `total_bytes == wanted * slot_bytes <= budget`.
+  GPU shard buffers use per-shard byte sizes and `slot_location` maps global slots to
+  `(shard, local)`. (Replaces uniform `slots_per_shard` rounding.)
+- **Honest scratch estimates:** planner staging is `n_vocab*4*VERIFY_MAX`; batch layout includes
+  `VERIFY_MAX*n_vocab` logits; decode `ActLayout` counts `4*n_embd`; MoE params arena upper bound
+  is `4096 * (2*64 + 1)` bytes (`MAX_UNIFORM_ALIGNMENT_BYTES = 4096`, devices above rejected);
+  batch uniform arena uses the same alignment bound. Verified by planner lower-bound tests
+  including alignments >256.
+- **Deterministic non-finite routing:** any NaN logit row -> zeros before softmax (uniform);
+  `+inf` entries share probability equally; all `-inf` -> zeros; `total_cmp` ranking with
+  lower-index ties. Shared by CPU and GPU `route_logits`.
+- **Fail-stop poison barrier:** `GpuMoe::ensure_healthy()` is checked at entry to solo decode and
+  batch prefill/verify (before attention/router encoding, state writes, or KV mutation) as well as
+  inside `run_moe_ffn` per wave. Poisoned `Engine::moe_cache_stats()`/`/props` expose `poisoned`.
+- **MoE + paged KV error wording:** "MoE models are not supported with paged KV in Phase 1; omit
+  --kv-page-dir" (paging requires the GPU backend; no misleading `--gpu-layers 0`/CPU hint).
+- **Test-only shared wgpu device:** under `#[cfg(test)]`, `GpuShared::new` shares one process-wide
+  `Arc<Device>`/`Arc<Queue>` (created by the production `create_gpu_device()` helper) because
+  Windows/Vulkan starts failing the ~72nd fresh device initialization in one test process. Each
+  context still owns all buffers/pipelines/bind groups; `GPU_DEVICE_INIT_LOCK` serializes
+  creation. Production (`cfg(not(test))`) still creates one device per `GpuShared`; the serve test
+  binary compiles the engine without `cfg(test)` and loads/drops GPU MoE/paged engines through the
+  production path, and an engine unit test exercises fresh `create_gpu_device()` create/release.
+  MoE GPU test skip guards probe `gpu::gpu_test_available()` and print the same no-adapter
+  skip messages.
+- **Docs/test claims:** full-slot pack parity is asserted for every source
+  (`F32`/`Q8_0`/`Q4_K`) x GPU format (`F32`/`F16`/`Q8_0`), including `Q8_0 -> F32`, multiple
+  experts and all gate/up/down rows. GPU quantized-source parity is calibrated against CPU
+  reference quantization error. 64-byte `size_of`/`offset_of` tests cover the three MoE params
+  structs. No optional bench example was added.
