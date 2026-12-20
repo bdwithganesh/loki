@@ -2104,6 +2104,7 @@ impl PagePipeline {
 mod tests {
     use super::*;
     use crate::gpu_headless::{open, HeadlessGpu};
+    use loki_io::OverlappedEngine;
 
     fn test_gpu() -> Option<HeadlessGpu> {
         match open() {
@@ -3078,6 +3079,93 @@ mod tests {
             assert_eq!(dst, expected);
         }
         assert_eq!(ok.windows_loaded(), 1);
+    }
+
+    #[test]
+    fn overlapped_page_fetcher_later_window_failure_after_success() {
+        let dir = TempDir::new("overlapped_later_window");
+        let path = dir.file("later.bin");
+        create_synthetic_container(&path, 4, 8192);
+        let file = Arc::new(OverlappedFile::open(&path).unwrap());
+        let keys = [0u32, 1, 2, 3];
+        let mut fetcher = OverlappedPageFetcher::new(Arc::clone(&file), 8192, &keys, 2).unwrap();
+        let mut dst = vec![0u8; 8192];
+        let mut expected = vec![0u8; 8192];
+        // First window [0, 1] succeeds and is served from cache.
+        for &key in &[0u32, 1] {
+            fetcher.fetch(key, &mut dst).unwrap();
+            fill_synthetic_page(key, &mut expected, 0);
+            assert_eq!(dst, expected);
+        }
+        assert_eq!(fetcher.windows_loaded(), 1);
+
+        // Truncate the container behind the fetcher's back (cached page
+        // capacity still says 4 pages, real EOF is now 2 pages).
+        {
+            let raw = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            raw.set_len(2 * 8192).unwrap();
+            raw.sync_all().unwrap();
+        }
+        // The later window [2, 3] fails with the failing page key; the earlier
+        // windows_loaded count is unchanged.
+        let err = fetcher.fetch(2, &mut dst).unwrap_err();
+        assert!(
+            err.contains("page 2") || err.contains("page 3"),
+            "error should name failing page: {err}"
+        );
+        assert!(err.contains("failed"), "{err}");
+        assert_eq!(fetcher.windows_loaded(), 1);
+        // Retrying the same position fails again without advancing or loading
+        // a partial window.
+        let err = fetcher.fetch(2, &mut dst).unwrap_err();
+        assert!(err.contains("failed"), "{err}");
+        assert_eq!(fetcher.windows_loaded(), 1);
+        // reset() rewinds; the first window [0, 1] is still below EOF and works
+        // again after the failed later window.
+        fetcher.reset();
+        assert_eq!(fetcher.windows_loaded(), 0);
+        for &key in &[0u32, 1] {
+            fetcher.fetch(key, &mut dst).unwrap();
+            fill_synthetic_page(key, &mut expected, 0);
+            assert_eq!(dst, expected);
+        }
+        assert_eq!(fetcher.windows_loaded(), 1);
+        assert!(fetcher.fetch(2, &mut dst).is_err());
+    }
+
+    #[test]
+    fn overlapped_page_fetcher_forced_sync_fallback_mode() {
+        let dir = TempDir::new("overlapped_fallback");
+        let path = dir.file("fallback.bin");
+        create_synthetic_container(&path, 5, 16384);
+        let file = Arc::new(
+            OverlappedFile::open_with_engine(&path, OverlappedEngine::SyncFallback).unwrap(),
+        );
+        assert!(!file.is_native_iocp());
+        assert_eq!(file.is_unbuffered(), cfg!(windows));
+        let keys = [1u32, 4, 0, 3, 2];
+        let mut fetcher = OverlappedPageFetcher::new(file, 16384, &keys, 2).unwrap();
+        assert!(!fetcher.is_native_iocp());
+        assert_eq!(fetcher.blocks_per_page(), 4);
+        assert_eq!(fetcher.window_pages(), 2);
+        assert_eq!(fetcher.planned_keys(), &keys[..]);
+        let mut dst = vec![0u8; 16384];
+        let mut expected = vec![0u8; 16384];
+        for &key in &keys {
+            fetcher.fetch(key, &mut dst).unwrap();
+            fill_synthetic_page(key, &mut expected, 0);
+            assert_eq!(dst, expected, "fallback page key {key}");
+        }
+        // 5 pages in windows of 2 => 3 windows.
+        assert_eq!(fetcher.windows_loaded(), 3);
+        fetcher.reset();
+        assert_eq!(fetcher.windows_loaded(), 0);
+        for &key in &keys {
+            fetcher.fetch(key, &mut dst).unwrap();
+            fill_synthetic_page(key, &mut expected, 0);
+            assert_eq!(dst, expected);
+        }
+        assert_eq!(fetcher.windows_loaded(), 3);
     }
 
     #[test]

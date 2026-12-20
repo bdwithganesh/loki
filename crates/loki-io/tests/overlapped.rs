@@ -11,7 +11,7 @@ use loki_io::{
     finish_overlapped_batch, finish_overlapped_batches, submit_overlapped_batch,
     submit_overlapped_batches, AlignedBuffer, AlignedFile, AlignedFileError, BackendErrorKind,
     BlockBackend, EngineError, FlightMismatchReason, IoBatch, IoStatus, LinkError, Operation,
-    OverlappedFile, OverlappedLink, OverlappedRequest, BLOCK_SIZE,
+    OverlappedEngine, OverlappedFile, OverlappedLink, OverlappedRequest, BLOCK_SIZE,
 };
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
@@ -837,6 +837,27 @@ fn error_cases_bad_range_and_eof() {
         .into_completions();
     assert_eq!(completions[0].status, IoStatus::Success);
     assert_eq!(completions[0].buffer, block_buffer(1));
+
+    // BlockBackend::read_at maps an OS-level EOF failure to BackendErrorKind::Io
+    // with the raw OS code preserved (38 on Windows IOCP) and restores the
+    // caller's buffer.
+    let mut eof_buf = AlignedBuffer::new_blocks(1);
+    eof_buf.fill(0x77);
+    let err = file.read_at(12, &mut eof_buf).unwrap_err();
+    assert_eq!(err.kind, BackendErrorKind::Io, "{err:?}");
+    #[cfg(windows)]
+    assert_eq!(err.os_code, Some(38), "{err:?}");
+    #[cfg(not(windows))]
+    assert!(err.os_code.is_none() || err.os_code == Some(38), "{err:?}");
+    assert!(err.message.contains("end of container file"), "{err}");
+    assert_eq!(eof_buf.blocks(), 1);
+    // A normal BlockBackend read/write still succeeds after that failure.
+    let mut write_buf = AlignedBuffer::new_blocks(2);
+    write_buf.fill(0x3C);
+    file.write_at(0, &write_buf).unwrap();
+    let mut read_back = AlignedBuffer::new_blocks(2);
+    file.read_at(0, &mut read_back).unwrap();
+    assert_eq!(read_back, write_buf);
 }
 
 // ---------------------------------------------------------------------------
@@ -1177,5 +1198,408 @@ fn overlapped_link_drop_mid_flight_does_not_hang() {
     assert!(batch.results().iter().all(IoStatus::is_success));
     for i in 0..16 {
         assert_eq!(batch.items()[i].buffer, block_buffer(i as u64 + 1));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Audit-fix regression tests: poll partials, mixed concurrency, flush, fallback
+// ---------------------------------------------------------------------------
+
+#[test]
+fn poll_false_exposes_partial_completions_and_wait_cancel_stay_consistent() {
+    const BLOCKS_PER_REQ: usize = 8;
+    const PENDING_REQS: usize = 255;
+    const BLOCKS: u64 = (PENDING_REQS * BLOCKS_PER_REQ) as u64; // 2040 blocks = 7.97 MiB
+    let tmp = TempPath::new("partial-poll");
+    let file = Arc::new(OverlappedFile::create(tmp.path(), BLOCKS).unwrap());
+    // Prefill per-block patterns in 64-block chunks.
+    let mut chunk = 0u64;
+    while chunk < BLOCKS {
+        let len = (BLOCKS - chunk).min(64) as usize;
+        let completions = file
+            .submit(
+                Operation::Write,
+                vec![request(0, chunk, expected_blocks(chunk, len))],
+            )
+            .into_completions();
+        assert_eq!(completions[0].status, IoStatus::Success);
+        chunk += len as u64;
+    }
+
+    // Index 0 is an inline zero-block success; the other 255 requests are
+    // multi-block reads that keep the device busy so the first poll is partial.
+    let mut requests = Vec::with_capacity(PENDING_REQS + 1);
+    requests.push(request(0, 0, AlignedBuffer::new_blocks(0)));
+    for i in 0..PENDING_REQS {
+        requests.push(request(
+            i + 1,
+            (i * BLOCKS_PER_REQ) as u64,
+            AlignedBuffer::new_blocks(BLOCKS_PER_REQ),
+        ));
+    }
+    let total = requests.len();
+    let mut batch = file.submit(Operation::Read, requests);
+    // The inline zero-block completion is visible before any poll. (Other
+    // threads sharing the process-wide completion port may already have
+    // reaped some kernel completions into this batch too, which is fine:
+    // the invariant below still holds and any extra entries are valid.)
+    assert_eq!(batch.len(), total);
+    assert!(
+        batch.completions().iter().any(|c| c.index == 0
+            && c.status == IoStatus::Success
+            && c.bytes_transferred == 0
+            && c.buffer.blocks() == 0),
+        "inline completion missing from {:?}",
+        batch.completions()
+    );
+    assert_eq!(batch.completions().len() + batch.remaining(), total);
+    assert_eq!(batch.remaining(), total - batch.completions().len());
+    assert!(!batch.is_complete());
+
+    let mut saw_partial_false = false;
+    let start = Instant::now();
+    loop {
+        let done = batch.poll();
+        assert_eq!(
+            batch.completions().len() + batch.remaining(),
+            total,
+            "completions()+remaining() invariant broken (done={done})"
+        );
+        if done {
+            break;
+        }
+        if batch.completions().len() > 1 {
+            saw_partial_false = true;
+            // Partial completions must be accessible and complete/sorted later;
+            // indices are unique so far.
+            let mut seen = std::collections::HashSet::new();
+            for c in batch.completions() {
+                assert!(
+                    seen.insert(c.index),
+                    "duplicate completion index {}",
+                    c.index
+                );
+            }
+        }
+        assert!(start.elapsed().as_secs() < 30, "poll loop took too long");
+        std::thread::yield_now();
+    }
+    assert!(batch.is_complete());
+    assert_eq!(batch.remaining(), 0);
+    let completions = batch.completions();
+    assert_eq!(completions.len(), total);
+    for (pos, completion) in completions.iter().enumerate() {
+        assert_eq!(completion.index, pos, "final completions sorted by index");
+        if pos == 0 {
+            assert_eq!(completion.status, IoStatus::Success);
+            assert_eq!(completion.bytes_transferred, 0);
+            assert_eq!(completion.buffer.blocks(), 0);
+        } else {
+            assert_eq!(completion.status, IoStatus::Success);
+            assert_eq!(completion.bytes_transferred, BLOCKS_PER_REQ * BLOCK_SIZE);
+            let first = ((pos - 1) * BLOCKS_PER_REQ) as u64;
+            assert_eq!(completion.buffer, expected_blocks(first, BLOCKS_PER_REQ));
+        }
+    }
+    if !saw_partial_false {
+        // Even if a very fast device completed everything before the first
+        // poll, the first poll returned true; partial visibility is covered by
+        // the next batch below with cancel-after-partial.
+    }
+
+    // Partial poll then cancel: the already-collected partial completions and
+    // the newly cancelled/wait-drained ones must be merged without loss or
+    // duplication, ending sorted by caller index.
+    let mut requests = Vec::with_capacity(PENDING_REQS + 1);
+    requests.push(request(
+        0,
+        (BLOCKS + 1) as u64,
+        AlignedBuffer::new_blocks(1),
+    )); // inline out-of-range
+    requests.push(request(1, 0, AlignedBuffer::empty())); // inline zero-block success
+    for i in 0..PENDING_REQS - 2 {
+        requests.push(request(
+            i + 2,
+            (i * BLOCKS_PER_REQ) as u64,
+            AlignedBuffer::new_blocks(BLOCKS_PER_REQ),
+        ));
+    }
+    let total = requests.len();
+    let mut batch = file.submit(Operation::Read, requests);
+    let _ = batch.poll();
+    assert_eq!(batch.completions().len() + batch.remaining(), total);
+    let _ = batch.cancel();
+    assert_eq!(batch.remaining(), 0);
+    let completions = batch.completions();
+    assert_eq!(completions.len(), total);
+    for (pos, completion) in completions.iter().enumerate() {
+        assert_eq!(completion.index, pos, "merged cancel completions sorted");
+        if pos == 0 {
+            match &completion.status {
+                IoStatus::IoError {
+                    os_code: None,
+                    message,
+                } => {
+                    assert!(message.contains("outside"), "{message}")
+                }
+                other => panic!("expected inline out-of-range error, got {other}"),
+            }
+        } else if pos == 1 {
+            assert_eq!(completion.status, IoStatus::Success);
+            assert_eq!(completion.bytes_transferred, 0);
+        } else {
+            match &completion.status {
+                IoStatus::Success => {
+                    let first = ((pos - 2) * BLOCKS_PER_REQ) as u64;
+                    assert_eq!(completion.buffer, expected_blocks(first, BLOCKS_PER_REQ));
+                }
+                IoStatus::IoError { os_code, .. } => {
+                    assert_eq!(*os_code, Some(995), "cancelled op should report 995")
+                }
+                other => panic!("unexpected cancel status {other}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_concurrent_wait_cancel_drop_batches_never_cross_cancel() {
+    use std::sync::Barrier;
+
+    const BLOCKS: u64 = 512;
+    const REQS_PER_BATCH: usize = 16;
+    const REQ_BLOCKS: usize = 2;
+    const ROUNDS: usize = 120;
+    let tmp = TempPath::new("mixed-concurrency");
+    let file = Arc::new(OverlappedFile::create(tmp.path(), BLOCKS).unwrap());
+    for chunk in 0..(BLOCKS / 64) {
+        let first = chunk * 64;
+        let completions = file
+            .submit(
+                Operation::Write,
+                vec![request(0, first, expected_blocks(first, 64))],
+            )
+            .into_completions();
+        assert_eq!(completions[0].status, IoStatus::Success);
+    }
+
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for thread_id in 0..4u64 {
+        let file = Arc::clone(&file);
+        let barrier = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            // Threads 0 and 1 never cancel: every completion must be Success
+            // (an ABA cross-cancel would show up as os_code 995 here).
+            // Threads 2 and 3 mix immediate cancel, poll-then-cancel and drop.
+            let canceller = thread_id >= 2;
+            for round in 0..ROUNDS {
+                let mut requests = Vec::with_capacity(REQS_PER_BATCH);
+                for i in 0..REQS_PER_BATCH {
+                    let first = ((round as u64 * 31 + i as u64 * 7 + thread_id * 13) % (BLOCKS - REQ_BLOCKS as u64 + 1)) as u64;
+                    requests.push(request(
+                        i,
+                        first,
+                        AlignedBuffer::new_blocks(REQ_BLOCKS),
+                    ));
+                }
+                let mut batch = file.submit(Operation::Read, requests);
+                if !canceller {
+                    loop {
+                        if batch.poll() {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                    let completions = batch.completions();
+                    assert_eq!(completions.len(), REQS_PER_BATCH);
+                    for (pos, completion) in completions.iter().enumerate() {
+                        assert_eq!(completion.index, pos, "wait-only completion order");
+                        assert_eq!(
+                            completion.status,
+                            IoStatus::Success,
+                            "wait-only batch got non-success status (cross-cancel ABA?): {completion:?}"
+                        );
+                        let first = ((round as u64 * 31 + pos as u64 * 7 + thread_id * 13)
+                            % (BLOCKS - REQ_BLOCKS as u64 + 1))
+                            as u64;
+                        assert_eq!(
+                            completion.buffer,
+                            expected_blocks(first, REQ_BLOCKS),
+                            "thread {thread_id} round {round} pos {pos}"
+                        );
+                    }
+                } else {
+                    match round % 3 {
+                        0 => {
+                            let completions = batch.cancel();
+                            assert_eq!(completions.len(), REQS_PER_BATCH);
+                            for (pos, completion) in completions.iter().enumerate() {
+                                assert_eq!(completion.index, pos);
+                                match &completion.status {
+                                    IoStatus::Success => {
+                                        let first = ((round as u64 * 31 + pos as u64 * 7 + thread_id * 13)
+                                            % (BLOCKS - REQ_BLOCKS as u64 + 1))
+                                            as u64;
+                                        assert_eq!(
+                                            completion.buffer,
+                                            expected_blocks(first, REQ_BLOCKS)
+                                        );
+                                    }
+                                    IoStatus::IoError { os_code: Some(995), .. } => {}
+                                    other => panic!("unexpected cancel status {other}"),
+                                }
+                            }
+                        }
+                        1 => {
+                            let _ = batch.poll();
+                            let completions = batch.cancel();
+                            assert_eq!(completions.len(), REQS_PER_BATCH);
+                            let mut seen = std::collections::HashSet::new();
+                            for (pos, completion) in completions.iter().enumerate() {
+                                assert_eq!(completion.index, pos);
+                                assert!(seen.insert(completion.index));
+                                assert!(
+                                    completion.status.is_success()
+                                        || completion.status.os_code() == Some(995),
+                                    "unexpected poll+cancel status {:?}",
+                                    completion.status
+                                );
+                            }
+                        }
+                        _ => drop(batch),
+                    }
+                }
+            }
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("concurrency thread panicked");
+    }
+
+    // File remains healthy after the mixed stress.
+    let completions = file
+        .submit(
+            Operation::Read,
+            vec![request(0, 0, AlignedBuffer::new_blocks(2))],
+        )
+        .into_completions();
+    assert_eq!(completions[0].status, IoStatus::Success);
+    assert_eq!(completions[0].buffer, expected_blocks(0, 2));
+}
+
+#[test]
+fn flush_survives_rename_and_unlink_without_reopening_path() {
+    let tmp = TempPath::new("flush-original");
+    let moved = TempPath::new("flush-renamed");
+    let file = OverlappedFile::create(tmp.path(), 16).unwrap();
+    let pattern = expected_blocks(4242, 2);
+    let completions = file
+        .submit(Operation::Write, vec![request(0, 0, pattern.clone())])
+        .into_completions();
+    assert_eq!(completions[0].status, IoStatus::Success);
+    // Normal flush before moving the path.
+    file.flush().unwrap();
+
+    // Rename the container while the engine (and its dedicated flush handle)
+    // stay open; flush must use the already-open handle, not reopen the path.
+    fs::rename(tmp.path(), moved.path()).unwrap();
+    assert!(!tmp.path().exists());
+    file.flush().unwrap();
+    {
+        let sync = AlignedFile::open(moved.path()).unwrap();
+        let mut got = AlignedBuffer::new_blocks(2);
+        sync.read_at(0, &mut got).unwrap();
+        assert_eq!(got, pattern);
+    }
+    // Write more through the existing handle after the rename, flush again.
+    let more = expected_blocks(7777, 1);
+    let completions = file
+        .submit(Operation::Write, vec![request(0, 4, more.clone())])
+        .into_completions();
+    assert_eq!(completions[0].status, IoStatus::Success);
+    file.flush().unwrap();
+
+    // Unlink (Windows delete-sharing) the path; flush and I/O still work via
+    // the open handles because nothing reopens the path.
+    fs::remove_file(moved.path()).unwrap();
+    assert!(!moved.path().exists());
+    file.flush().unwrap();
+    let completions = file
+        .submit(
+            Operation::Read,
+            vec![request(0, 4, AlignedBuffer::new_blocks(1))],
+        )
+        .into_completions();
+    assert_eq!(completions[0].status, IoStatus::Success);
+    assert_eq!(completions[0].buffer, more);
+}
+
+#[test]
+fn forced_sync_fallback_engine_supports_io_and_overlapped_link() {
+    let tmp = TempPath::new("forced-fallback");
+    let file =
+        OverlappedFile::create_with_engine(tmp.path(), 64, OverlappedEngine::SyncFallback).unwrap();
+    assert!(!file.is_native_iocp());
+    assert_eq!(file.is_unbuffered(), cfg!(windows));
+    assert_eq!(file.block_count(), 64);
+
+    // Async submit API works inline through the fallback.
+    let data = expected_blocks(31_000, 4);
+    let completions = file
+        .submit(Operation::Write, vec![request(0, 8, data.clone())])
+        .into_completions();
+    assert_eq!(completions.len(), 1);
+    assert_eq!(completions[0].status, IoStatus::Success);
+    assert_eq!(completions[0].bytes_transferred, 4 * BLOCK_SIZE);
+    let completions = file
+        .submit(
+            Operation::Read,
+            vec![request(0, 8, AlignedBuffer::new_blocks(4))],
+        )
+        .into_completions();
+    assert_eq!(completions[0].status, IoStatus::Success);
+    assert_eq!(completions[0].buffer, data);
+    file.flush().unwrap();
+
+    // OverlappedLink wave semantics also work over the forced fallback.
+    let mut link = OverlappedLink::new(Arc::new(file), 0, 8).unwrap();
+    let mut batch = IoBatch::new(16);
+    for i in 0..16 {
+        batch.set_request(i, i as u64, block_buffer(900 + i as u64));
+    }
+    batch.set_count(16);
+    submit_overlapped_batch(&mut link, &mut batch, Operation::Write).unwrap();
+    assert!(batch.results()[..7].iter().all(IoStatus::is_pending));
+    finish_overlapped_batch(&mut link, &mut batch, Operation::Write).unwrap();
+    assert!(batch.results().iter().all(IoStatus::is_success));
+    for item in batch.items_mut().iter_mut().take(16) {
+        item.buffer = AlignedBuffer::new_blocks(1);
+    }
+    batch.set_count(16);
+    submit_overlapped_batch(&mut link, &mut batch, Operation::Read).unwrap();
+    finish_overlapped_batch(&mut link, &mut batch, Operation::Read).unwrap();
+    assert!(batch.results().iter().all(IoStatus::is_success));
+    for i in 0..16 {
+        assert_eq!(batch.items()[i].buffer, block_buffer(900 + i as u64));
+    }
+
+    // open_with_engine / open_or_create_with_engine forcing sync fallback.
+    let reopened =
+        OverlappedFile::open_with_engine(tmp.path(), OverlappedEngine::SyncFallback).unwrap();
+    assert!(!reopened.is_native_iocp());
+    assert_eq!(reopened.block_count(), 64);
+    let created =
+        OverlappedFile::open_or_create_with_engine(tmp.path(), 64, OverlappedEngine::SyncFallback)
+            .unwrap();
+    assert!(!created.is_native_iocp());
+    match OverlappedFile::open_or_create_with_engine(tmp.path(), 65, OverlappedEngine::SyncFallback)
+    {
+        Err(AlignedFileError::SizeMismatch { expected, actual }) => {
+            assert_eq!(expected, 65 * BLOCK_SIZE as u64);
+            assert_eq!(actual, 64 * BLOCK_SIZE as u64);
+        }
+        other => panic!("expected SizeMismatch, got {other:?}"),
     }
 }

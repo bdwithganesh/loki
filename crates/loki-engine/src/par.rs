@@ -24,9 +24,12 @@
 //! [`DEFAULT_THREAD_AFFINITY`] (`true`: measured +5.9% median dense
 //! Qwen2.5-0.5B CPU decode and -4.9% synthetic-MoE prompt latency on a Ryzen
 //! 9 7950X, neutral ~2.3k tok/s synthetic MoE decode; see `docs/NATIVE_IO.md`).
-//! Classic `GetLogicalProcessorInformation` only spans one processor group (up
-//! to 64 logical CPUs); on larger systems topology discovery fails and
-//! affinity stays off (no-op).
+//! Classic `GetLogicalProcessorInformation` enumerates only the calling
+//! thread's processor group (up to 64 logical CPUs). Pool initialization
+//! therefore queries `GetActiveProcessorGroupCount` and disables affinity
+//! (fail-closed no-op) whenever more than one active processor group exists;
+//! workers are never pinned using a partial single-group view on systems with
+//! more than 64 logical CPUs.
 
 use std::any::Any;
 use std::cell::UnsafeCell;
@@ -97,6 +100,17 @@ fn affinity_requested(value: Option<&str>) -> bool {
             _ => DEFAULT_THREAD_AFFINITY,
         },
     }
+}
+
+/// Whether classic single-group affinity APIs may be used for the active
+/// processor group count reported by `GetActiveProcessorGroupCount`.
+///
+/// Fail-closed: only exactly one active group is supported; zero/unknown
+/// counts and multi-group systems (>64 logical CPUs) disable affinity so the
+/// single-group topology APIs are never applied to a partial view.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn affinity_allowed_for_group_count(active_groups: Option<u16>) -> bool {
+    active_groups == Some(1)
 }
 
 /// Assigns logical CPUs to `workers` from physical core groups (`cores[i]`
@@ -195,14 +209,30 @@ mod win_affinity {
             return_length: *mut Dword,
         ) -> Bool;
         fn GetCurrentProcessorNumber() -> Dword;
+        fn GetActiveProcessorGroupCount() -> u16;
         fn SetThreadAffinityMask(thread: Handle, affinity_mask: usize) -> usize;
         fn GetCurrentThread() -> Handle;
     }
 
+    /// Number of active processor groups (0 if Windows reports none).
+    pub(super) fn active_processor_group_count() -> Option<u16> {
+        // SAFETY: GetActiveProcessorGroupCount has no preconditions and no
+        // out-parameters.
+        let count = unsafe { GetActiveProcessorGroupCount() };
+        (count > 0).then_some(count)
+    }
+
     /// Discovers the physical core groups of the current processor group.
-    /// Returns `None` if Windows refuses the query (for example on systems
-    /// with more than 64 logical processors) or reports no cores.
+    ///
+    /// Fail-closed: returns `None` when there is more than one active
+    /// processor group (>64 logical CPUs), because classic
+    /// `GetLogicalProcessorInformation` / `SetThreadAffinityMask` only cover
+    /// the calling thread's group. Also returns `None` if Windows refuses the
+    /// query or reports no cores.
     pub(super) fn physical_core_groups() -> Option<Vec<Vec<usize>>> {
+        if !super::affinity_allowed_for_group_count(active_processor_group_count()) {
+            return None;
+        }
         let mut length: Dword = 0;
         // SAFETY: null buffer with a valid length pointer is the documented
         // size query; it returns FALSE with ERROR_INSUFFICIENT_BUFFER.
@@ -552,6 +582,16 @@ mod tests {
     }
 
     #[test]
+    fn affinity_group_count_is_fail_closed_for_multi_group_systems() {
+        assert!(affinity_allowed_for_group_count(Some(1)));
+        assert!(!affinity_allowed_for_group_count(Some(2)));
+        assert!(!affinity_allowed_for_group_count(Some(4)));
+        assert!(!affinity_allowed_for_group_count(Some(16)));
+        assert!(!affinity_allowed_for_group_count(Some(0)));
+        assert!(!affinity_allowed_for_group_count(None));
+    }
+
+    #[test]
     fn affinity_assignment_prefers_distinct_physical_cores() {
         // 16 physical cores x 2 SMT siblings: logical CPUs 0..16 primary,
         // 16..32 siblings (the AMD/Windows layout on a Ryzen 9 7950X, but the
@@ -604,24 +644,63 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_topology_discovery_is_consistent() {
-        if let Some(cores) = win_affinity::physical_core_groups() {
-            assert!(!cores.is_empty());
-            let mut seen = std::collections::HashSet::new();
-            for core in &cores {
-                assert!(!core.is_empty());
-                for &cpu in core {
-                    assert!(cpu < usize::BITS as usize);
-                    assert!(seen.insert(cpu), "logical CPU {cpu} appears in two cores");
-                }
+        let groups = win_affinity::active_processor_group_count();
+        assert!(
+            matches!(groups, Some(n) if n >= 1),
+            "GetActiveProcessorGroupCount returned {groups:?}"
+        );
+        let cores = win_affinity::physical_core_groups();
+        if !affinity_allowed_for_group_count(groups) {
+            // Fail-closed on multi-group (>64 logical CPU) systems.
+            assert!(
+                cores.is_none(),
+                "affinity must stay disabled when there is more than one active processor group"
+            );
+            return;
+        }
+        let cores = cores.expect("single-group Windows machine should report core topology");
+        assert!(!cores.is_empty());
+        let mut seen = std::collections::HashSet::new();
+        for core in &cores {
+            assert!(!core.is_empty());
+            for &cpu in core {
+                assert!(cpu < usize::BITS as usize);
+                assert!(seen.insert(cpu), "logical CPU {cpu} appears in two cores");
             }
-            // The caller's current logical CPU (when reported) must belong to
-            // some discovered core on a single-group machine.
-            if let Some(caller) = win_affinity::current_processor_number() {
-                if caller < usize::BITS as usize && seen.len() < usize::BITS as usize {
-                    assert!(
-                        seen.contains(&caller),
-                        "caller CPU {caller} missing from topology {cores:?}"
-                    );
+        }
+        // The caller's current logical CPU (when reported) must belong to
+        // some discovered core on a single-group machine.
+        if let Some(caller) = win_affinity::current_processor_number() {
+            if caller < usize::BITS as usize && seen.len() < usize::BITS as usize {
+                assert!(
+                    seen.contains(&caller),
+                    "caller CPU {caller} missing from topology {cores:?}"
+                );
+                // Runtime topology assignment never pins a worker to the
+                // caller's logical CPU and gives each worker a distinct core
+                // while distinct cores remain.
+                let workers = (cores.len() - 1).min(4);
+                let assigned = assign_worker_cpus(&cores, Some(caller), workers);
+                let cpus: Vec<usize> = assigned.into_iter().flatten().collect();
+                assert_eq!(cpus.len(), workers);
+                assert!(!cpus.contains(&caller), "caller CPU was assigned: {cpus:?}");
+                let unique: std::collections::HashSet<usize> = cpus.iter().copied().collect();
+                assert_eq!(unique.len(), cpus.len(), "duplicate CPU in {cpus:?}");
+                if workers <= cores.len() - 1 {
+                    // First `workers` assignments are on distinct physical cores
+                    // (none share a core with each other or the caller).
+                    let mut core_ids = std::collections::HashSet::new();
+                    for &cpu in &cpus {
+                        let core_id = cores
+                            .iter()
+                            .position(|core| core.contains(&cpu))
+                            .expect("assigned CPU must be in topology");
+                        assert!(
+                            !cores[core_id].contains(&caller),
+                            "worker {cpu} shares the caller's physical core"
+                        );
+                        assert!(core_ids.insert(core_id), "two workers share core {core_id}");
+                    }
                 }
             }
         }

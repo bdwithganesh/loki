@@ -50,11 +50,17 @@ pub struct OverlappedRequest { pub index: usize, pub first_block: u64, pub buffe
 pub struct OverlappedCompletion { pub index: usize, pub buffer: AlignedBuffer,
                                  pub bytes_transferred: usize, pub status: IoStatus }
 
+pub enum OverlappedEngine { Auto, SyncFallback }
+
 pub struct OverlappedFile { /* path, blocks, IOCP engine or sync fallback */ }
 impl OverlappedFile {
     pub fn create(path, blocks) -> Result<Self, AlignedFileError>;
     pub fn open(path) -> Result<Self, AlignedFileError>;
     pub fn open_or_create(path, blocks) -> Result<Self, AlignedFileError>;
+    // Explicit engine selection: Auto = IOCP with fallback; SyncFallback = force AlignedFile.
+    pub fn create_with_engine(path, blocks, engine: OverlappedEngine) -> Result<Self, AlignedFileError>;
+    pub fn open_with_engine(path, engine: OverlappedEngine) -> Result<Self, AlignedFileError>;
+    pub fn open_or_create_with_engine(path, blocks, engine: OverlappedEngine) -> Result<Self, AlignedFileError>;
     pub fn block_count(&self) -> u64;  pub fn byte_len(&self) -> u64;
     pub fn path(&self) -> &Path;       pub fn is_unbuffered(&self) -> bool;
     pub fn is_native_iocp(&self) -> bool;
@@ -87,9 +93,12 @@ with the **same** `IoBatch`/`IoStatus` semantics as `IoLink` (queue depth,
 single-block validation, invalid-request skipping, failure halts later waves of
 that link, replay, multi-link calls, host-level `EngineError` validation).
 Stage 1 moves the wave's buffers into one overlapped submission and returns;
-stage 2 polls all active links, blocks on one pending wave only when nothing is
-ready, restores buffers/statuses and launches the next wave. No worker threads
-are spawned.
+stage 2 polls all active links, restores buffers/statuses and launches the next
+wave. All `OverlappedFile` engines share one process-wide completion port; when
+no wave is ready the scheduler blocks on that port (via any pending wave's
+`pump_wait`, 1 ms bounded slices) and wakes on the first completion from *any*
+link, then re-polls every link, so a slow link's wide wave cannot stall a fast
+link's subsequent waves. No worker threads are spawned.
 
 ### Win32 API and safety invariants
 
@@ -107,13 +116,15 @@ Ownership and lifetime rules:
 
 * **Stable `OVERLAPPED` and buffer memory.** Before submitting an operation,
   `submit` boxes an `OpState { overlapped: Overlapped, buffer: AlignedBuffer,
-  index, batch, requested, first_block, op }` (`overlapped` is the first field)
-  and stores the `Box` in the engine's `Mutex<HashMap<usize, Box<OpState>>>`
-  keyed by the address of `overlapped`. The buffer is *moved* into the box;
-  no safe reference to it exists while I/O is in flight. The box stays in the
-  map until its completion packet is dequeued, so the kernel never writes into
-  freed memory. Raw buffer/overlapped pointers are only passed to the FFI call
-  after the box is pinned in the map.
+  index, requested, first_block, op }` (`overlapped` is the first field) and
+  stores it in the engine's `Mutex<HashMap<usize, OpEntry>>` keyed by the
+  address of `overlapped`, where `OpEntry { batch: Arc<IocpBatchState>, state:
+  Box<OpState> }` records the owning batch identity outside the kernel-written
+  `OpState`. The buffer is *moved* into the box; no safe reference to it exists
+  while I/O is in flight. The entry stays in the map until its completion
+  packet is dequeued, so the kernel never writes into freed memory. Raw
+  buffer/overlapped pointers are only passed to the FFI call after the box is
+  pinned in the map.
 * **One completion per queued operation.** `ReadFile`/`WriteFile` either return
   `TRUE` (completed synchronously or queued) or `FALSE` with
   `ERROR_IO_PENDING`; in both cases, because the handle is associated with the
@@ -122,49 +133,93 @@ Ownership and lifetime rules:
   thread removes the box from the map, removes its key from the batch's
   `unreaped` set and appends an inline `IoError` completion. Zero-block buffers
   complete inline (`Success`, 0 bytes) after the range check; out-of-range
-  ranges, offsets and >4 GiB transfers complete inline with `IoError`.
-* **Routing across concurrent batches.** Any thread calling `poll`/`wait`/`cancel`
-  pumps the shared port with `GetQueuedCompletionStatus`; the overlapped pointer
-  identifies the `Box<OpState>`, which carries an `Arc` to its owning batch
-  state. A completion dequeued by one batch's waiter for another batch is
-  routed to that batch's `unreaped` set / completion vector under its mutex.
-  Waiters re-check their own state after each packet and use a 1 ms GQCS
-  timeout so a batch whose packets were reaped by another thread wakes up
-  promptly. The engine state (`IocpEngine`: file handle, port handle, op map) is
-  held by `Arc` from both `OverlappedFile` and every pending batch, so dropping
-  the file while a batch is in flight is safe.
-* **Cancellation and Drop.** `cancel` and `Drop` snapshot the batch's unreaped
-  keys, acquire the engine op-map lock and call
-  `CancelIoEx(handle, ptr as *mut OVERLAPPED)` only for keys still present in
-  the map. Holding the map lock prevents a concurrent reaper from removing and
-  freeing a box whose address is passed to the kernel. Cancelled operations
-  complete with `ERROR_OPERATION_ABORTED` (995, reported as
+  ranges and transfers larger than `u32::MAX` bytes (the `ReadFile`/`WriteFile`
+  length field is 32-bit) or a `first_block * 4096` offset overflow complete
+  inline with `IoError`. File offsets themselves are full 64-bit
+  `OVERLAPPED.Offset`/`OffsetHigh` pairs (unit-tested for offsets above 4 GiB);
+  the same request validation is shared by the IOCP engine and the synchronous
+  fallback.
+* **Routing across concurrent batches and ABA safety.** All `OverlappedFile`
+  engines associate their file handle with one process-wide completion port,
+  using the engine id as the completion key; a registry of `Weak<IocpEngine>`
+  resolves the key, then the op-map entry is removed and routed to its owning
+  batch. Any thread calling `poll`/`pump_wait`/`wait`/`cancel` pumps that port
+  and can route completions for any batch/engine. `pump_one` uses the owning
+  batch stored in the `OpEntry` (not identity derived from the overlapped
+  pointer). Waiters re-check their own state after each packet and use a 1 ms
+  GQCS timeout so a batch whose packets were reaped by another thread wakes up
+  promptly. The engine state (`IocpEngine`: file handle, dedicated flush
+  handle, op map) is held by `Arc` from both `OverlappedFile` and every pending
+  batch, so dropping the file while a batch is in flight is safe; the global
+  port handle lives for the process lifetime (one kernel handle).
+* **Cancellation, Drop and address-reuse (ABA) protection.** `cancel` and
+  `Drop` snapshot the batch's unreaped keys, acquire the engine op-map lock and
+  call `CancelIoEx(handle, ptr as *mut OVERLAPPED)` only for keys whose op-map
+  entry is still present **and whose owning batch `Arc` is pointer-equal to
+  this batch** (`owned_pending_ptrs`). This closes an ABA race: after another
+  thread reaps a completion it removes the box from the op map before updating
+  the batch's `unreaped` set, so the allocator could reuse the same address for
+  a new op of another batch; a key-presence-only check would cancel that
+  unrelated live I/O. The lock is held across the identity check and the
+  `CancelIoEx` calls (no references into `OpState` are held while the kernel
+  may write), and a unit test plus a 4-thread mixed wait/cancel/drop stress test
+  verify wait-only batches never receive `ERROR_OPERATION_ABORTED` (995).
+  Cancelled operations complete with `ERROR_OPERATION_ABORTED` (995, reported as
   `IoError { os_code: Some(995) }`); both already-completed and cancelled ops
   are drained until `unreaped` is empty before buffers/boxes are released, so
   Drop neither hangs nor frees memory the kernel may still touch. Cancel is
-  per batch, not per file: dropping one batch does not cancel other batches on
-  the same `OverlappedFile`.
+  per batch: dropping one batch does not cancel other batches (including other
+  batches on the same `OverlappedFile` or address reuse).
+* **Polling / partial completions.** `poll()` appends every newly reaped
+  completion (including the batch's inline completions, which are moved into
+  the handle at `submit`) into `completions()` even when it returns `false`, so
+  `completions().len() + remaining() == len()` always holds; `wait`, `poll`
+  returning `true` and `cancel` merge partials, sort by caller index and leave
+  no duplicates. `remaining()` counts requests whose completion has not yet
+  been collected into the handle.
 * **EOF / short transfers.** A successful read/write with fewer bytes than
   requested is an error (`ERROR_HANDLE_EOF` 38 for a zero-byte/EOF read;
   descriptive short-read/short-write `IoError` otherwise), matching
   `AlignedFile`'s exact-read/exact-write contract. A GQCS/ReadFile/WriteFile
-  failure surfaces its raw OS code in `os_code`. `flush()` opens a synchronous
-  handle to the same path and calls `FlushFileBuffers` (explicit durability
-  barrier after pending batches have been waited on).
+  failure surfaces its raw OS code in `os_code`. `flush()` calls
+  `FlushFileBuffers` (`sync_all`) on a dedicated synchronous handle opened at
+  engine construction, so it never reopens the path and continues to work after
+  the container is renamed or unlinked (tested).
 * **Fallback.** The file is opened via `OpenOptionsExt::custom_flags(FILE_FLAG_NO_BUFFERING |
-  FILE_FLAG_OVERLAPPED)`. If `CreateIoCompletionPort` or the association fails
-  (Windows), or on non-Windows targets, `OverlappedFile` falls back to the
-  synchronous `AlignedFile` engine: `submit` executes requests inline, the batch
-  is already complete and `is_native_iocp()` is `false`. There is no separate
-  error path for callers; statuses and buffers are identical.
-* **Handle pool scope.** One `OverlappedFile` = one file handle + one completion
-  port; independent files can each have their own engine. There is no internal
-  completion worker thread in this version (caller-poll mode); see Limitations.
+  FILE_FLAG_OVERLAPPED)`. If completion-port creation/association or the
+  dedicated flush handle fails (Windows), or on non-Windows targets,
+  `OverlappedFile` falls back to the synchronous `AlignedFile` engine: `submit`
+  executes requests inline (using the same shared validation, including the
+  >`u32::MAX` transfer-length `IoError`), the batch is already complete and
+  `is_native_iocp()` is `false`. `OverlappedEngine::SyncFallback` forces this
+  engine explicitly; an injected-factory unit test exercises the automatic
+  fallback path. There is no separate error path for callers; statuses and
+  buffers are identical.
+* **Handle pool scope.** One `OverlappedFile` = one overlapped file handle +
+  one dedicated flush handle, all associated with the process-wide completion
+  port. There is no internal completion worker thread in this version
+  (caller-poll mode, including the multi-link scheduler's shared-port wait);
+  see Limitations.
 
 ### Verification of the IOCP backend
 
-`crates/loki-io/tests/overlapped.rs` adds 11 Windows/portable integration tests
-(60 integration tests + 2 doctests total in `loki-io`, up from 49 + 2):
+`crates/loki-io/tests/overlapped.rs` has 15 Windows/portable integration tests
+and `crates/loki-io/src/{overlapped,overlapped_link}.rs` add 6 `cfg(test)` unit
+tests (70 unit/integration tests + 2 doctests total in `loki-io`, up from
+49 + 2 on the pre-native-io baseline):
+* unit tests: shared `validate_request` (range / zero-block / `u32::MAX`
+  transfer-length limit / offset overflow), `status_to_backend_result` OS-code
+  mapping, 64-bit `OVERLAPPED` offset encoding above 4 GiB, deterministic
+  cancel-ownership filter for the reused-address ABA case, injected
+  completion-port factory failure -> synchronous fallback, and the slow+fast
+  two-link multi-link scheduler progress test (with a `cfg(test)` completion
+  delay hook that holds slow completions without blocking the shared port);
+* audit-fix integration tests: `poll()` returning `false` exposes partial
+  completions with `completions().len() + remaining() == len()` through poll,
+  wait and cancel; 4-thread mixed wait/poll+cancel/drop stress (wait-only
+  batches never see 995); flush after rename and unlink; forced
+  `OverlappedEngine::SyncFallback` for batches and `OverlappedLink`;
+  `BlockBackend::read_at` EOF error mapping (kind `Io`, raw code 38);
 
 * create/open/open_or_create metadata and validation, multi-block round-trip
   through `BlockBackend`, reopen via `AlignedFile`, sync↔async cross-checks,
@@ -237,10 +292,15 @@ where the fetcher is fastest (see measurements).
 Tests: `page_cache::tests::overlapped_page_fetcher_reads_multiblock_pages`
 covers 4/8/16/64 KiB pages with scrambled plans, wrong order/length errors,
 window boundaries/`windows_loaded`, exhaustion, `reset` replay, config
-validation, native-IOCP flag, and a truncated-container read error/retry. The
-GPU pipeline test now also runs `OverlappedPageFetcher` (prefetch and
-overlapped modes) for 4/16/64 KiB pages on the RTX 4080 and checks bit-exact
-outputs.
+validation, native-IOCP flag, and a truncated-container read error/retry;
+`overlapped_page_fetcher_later_window_failure_after_success` checks that a
+first window succeeds, a later window fails after the container is truncated
+without changing `windows_loaded`, retries keep failing, and `reset()` reloads
+the intact first window; `overlapped_page_fetcher_forced_sync_fallback_mode`
+runs the fetcher over `OverlappedEngine::SyncFallback` (`is_native_iocp() ==
+false`, all planned pages/windows correct). The GPU pipeline test now also runs
+`OverlappedPageFetcher` (prefetch and overlapped modes) for 4/16/64 KiB pages on
+the RTX 4080 and checks bit-exact outputs.
 
 ## 3. CPU affinity in `par.rs`
 
@@ -249,8 +309,12 @@ outputs.
 
 * Topology is discovered at pool initialization with
   `GetLogicalProcessorInformation(RelationProcessorCore, ...)` (minimal
-  `kernel32` FFI; the classic API covers one processor group, up to 64 logical
-  CPUs). No core numbers are hardcoded.
+  `kernel32` FFI; the classic API enumerates only the calling thread's
+  processor group, up to 64 logical CPUs). Pool initialization first calls
+  `GetActiveProcessorGroupCount` and disables affinity **fail-closed** whenever
+  there is more than one active processor group (or the count is unavailable),
+  so workers are never pinned from a partial single-group view on >64-logical-
+  CPU systems. No core numbers are hardcoded.
 * Pure assignment logic `assign_worker_cpus(cores, caller_cpu, workers)`:
   1. one logical CPU from each **non-caller physical core** (primary thread
      first),
@@ -344,8 +408,14 @@ Honest interpretation:
   thread, so it is syscall/CPU-bound at ~140k read / ~100k write IOPS (flat
   from depth 16 to 256), while 32-64 blocking workers issue syscalls in
   parallel. At depth 1 IOCP is slightly faster (lower latency: +5% random read,
-  +11-17% writes) and uses far less CPU in every row (IOCP ~40-90% of one core
-  vs 3-19 cores for the thread pool; per-op process CPU ~4-7 us vs ~15-35 us).
+  +11-17% writes) with modestly lower CPU (at most ~1.5x lower: 359-391 ms
+  process CPU per row vs 422-594 ms for the thread pool). The large CPU ratios
+  appear at high queue depth, where the thread pool keeps 3-19 cores busy
+  (375-1,078 ms process CPU per row, ~15-35 us/op) and single-thread IOCP uses
+  ~94-297 ms (~4-7 us/op; up to ~6x lower total process CPU on random writes,
+  e.g. 1,078 ms vs 203 ms, and ~4.4x on random reads, 750 ms vs 172 ms); that
+  lower per-op/high-QD CPU is the main benefit of the IOCP path alongside the
+  multi-block page gains.
 * **Practical consequence:** `IoLink` remains the right engine for high-QD
   small-block workloads (it is the existing inference/paged-KV path); the IOCP
   engine is used where it wins: fewer syscalls per byte (multi-block pages) and
@@ -422,8 +492,16 @@ caller + 11 workers):
 The dense decode gain and prefill reduction are the reason affinity defaults to
 auto/on; the synthetic MoE decode result is neutral and shows the pinning is
 not harmful there. These are single-machine numbers: pinning is runtime
-topology-discovered and falls back to a no-op on failure/non-Windows; use
+topology-discovered, fail-closed on multi-processor-group (>64 logical CPU)
+systems and on any failure, and falls back to a no-op on non-Windows; use
 `LOKI_THREAD_AFFINITY=0` on machines where pinning hurts.
+
+Benchmark note: IOCP/page tables above were measured on the initial native-io
+commit; the audit fixes route completions through the process-wide port and a
+`Weak` engine registry lookup per completion. A sanity rerun of `iocp_bench`
+with 4,096 requests/row on the same Gen5 drive measured QD256 OverlappedLink at
+127-128k IOPS (reads) and 95k IOPS (writes), consistent with the tables within
+run-to-run noise (a few percent).
 
 ## 5. Limitations and deferred work
 
@@ -434,12 +512,15 @@ topology-discovered and falls back to a no-op on failure/non-Windows; use
   (~140k/100k IOPS) and slower than the 32-worker `IoLink`. A completion-thread
   pool or parallel submitters could raise small-block IOCP throughput but was
   not needed for the multi-block page win and is left for future work.
-* **One handle + completion port per `OverlappedFile`.** Multiple files are
-  separate engines; there is no handle-pool rotation within one engine.
+* **One overlapped file handle (+ dedicated flush handle) per `OverlappedFile`.**
+  All engines share one process-wide completion port (the port handle lives for
+  the process lifetime); there is no handle-pool rotation within one engine.
 * **CPU affinity is single processor group.** Classic
-  `GetLogicalProcessorInformation`/`SetThreadAffinityMask` covers up to 64
-  logical CPUs; on larger systems discovery fails and affinity is silently
-  disabled. Thread priority is unchanged.
+  `GetLogicalProcessorInformation`/`SetThreadAffinityMask` covers only the
+  calling thread's processor group (up to 64 logical CPUs); pool initialization
+  checks `GetActiveProcessorGroupCount` and disables affinity fail-closed when
+  more than one active group exists (or the count is unknown). Thread priority
+  is unchanged.
 * **Page fetch copy remains.** `OverlappedPageFetcher` copies each completed
   aligned page buffer into the unaligned `PageFetcher::fetch` destination; an
   aligned-buffer pipeline API would avoid that copy but is not wired into the
@@ -461,10 +542,10 @@ topology-discovered and falls back to a no-op on failure/non-Windows; use
 
 | File | Purpose |
 |---|---|
-| `crates/loki-io/src/overlapped.rs` | `OverlappedFile`, `OverlappedBatch`, `OverlappedRequest/Completion`, minimal `kernel32` FFI, IOCP engine, synchronous fallback |
-| `crates/loki-io/src/overlapped_link.rs` | `OverlappedLink`, `submit/finish_overlapped_batch(es)` with `IoBatch` wave semantics |
+| `crates/loki-io/src/overlapped.rs` | `OverlappedFile`, `OverlappedBatch`, `OverlappedEngine`, `OverlappedRequest/Completion`, minimal `kernel32` FFI, shared-port IOCP engine, synchronous fallback, unit tests |
+| `crates/loki-io/src/overlapped_link.rs` | `OverlappedLink`, `submit/finish_overlapped_batch(es)` with `IoBatch` wave semantics, multi-link scheduler unit test |
 | `crates/loki-io/src/lib.rs` | module declarations, re-exports, crate docs |
-| `crates/loki-io/tests/overlapped.rs` | 11 IOCP / `OverlappedLink` integration tests |
+| `crates/loki-io/tests/overlapped.rs` | 15 IOCP / `OverlappedLink` integration tests |
 | `crates/loki-io/examples/iocp_bench.rs` | thread-pool vs IOCP benchmark with process CPU time |
 | `crates/loki-engine/src/page_cache.rs` | `OverlappedPageFetcher` (multi-block IOCP page reads), tests, 64 KiB GPU test case |
 | `crates/loki-engine/examples/page_cache_bench.rs` | 64 KiB suite, `OverlappedPageFetcher` reference/pipeline rows |

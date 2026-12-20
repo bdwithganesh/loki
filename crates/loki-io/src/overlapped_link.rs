@@ -350,7 +350,12 @@ pub fn finish_overlapped_batches(
     if active.is_empty() {
         return Ok(());
     }
+    // Maximum time to block on one link's completion port before re-polling
+    // every active link. Keeps a slow link's outstanding wave from stalling
+    // faster links' later waves while still sleeping when there is no work.
+    const WAVE_WAIT_SLICE_MS: u32 = 1;
     let mut relaunch: Vec<usize> = Vec::with_capacity(active.len());
+    let mut wait_cursor = 0usize;
     loop {
         let mut any_completed = false;
         let mut pending_any = false;
@@ -430,14 +435,32 @@ pub fn finish_overlapped_batches(
         if any_completed {
             continue;
         }
-        // No wave completed in this pass: block on the first pending wave.
-        for &index in &active {
-            if let Some(flight) = links[index].flight.as_mut() {
-                if let Some(wave) = flight.wave.as_mut() {
-                    wave.wait();
-                    break;
-                }
+        // No wave completed in this pass: all `OverlappedFile` engines share
+        // one process-wide completion port, so waiting on any pending wave's
+        // batch blocks on that port and wakes as soon as *any* link's
+        // completion arrives (the packet is routed to its owning batch by the
+        // engine id in the completion key). Then loop to re-poll every link so
+        // whichever link made progress launches its next wave immediately
+        // without waiting for slower links.
+        let link_count = active.len();
+        let mut waited = false;
+        for step in 0..link_count {
+            let slot = (wait_cursor + step) % link_count;
+            let index = active[slot];
+            if let Some(wave) = links[index]
+                .flight
+                .as_mut()
+                .and_then(|flight| flight.wave.as_mut())
+            {
+                wave.pump_wait(WAVE_WAIT_SLICE_MS);
+                wait_cursor = (slot + 1) % link_count;
+                waited = true;
+                break;
             }
+        }
+        if !waited {
+            // `pending_any` guarantees a pending wave; defensive break only.
+            break;
         }
     }
     Ok(())
@@ -454,4 +477,187 @@ pub fn finish_overlapped_batch(
         std::slice::from_mut(batch),
         operation,
     )
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::buffer::AlignedBuffer;
+    use crate::overlapped::{OverlappedFile, OverlappedRequest};
+    use crate::status::IoStatus;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    struct TempPath(PathBuf);
+
+    impl TempPath {
+        fn new(tag: &str) -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join("loki-io-overlapped-link-tests");
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("{tag}-{}-{unique}.bin", std::process::id()));
+            let _ = std::fs::remove_file(&path);
+            Self(path)
+        }
+    }
+
+    impl Drop for TempPath {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// Writes real (non-zero) data with unbuffered multi-block writes so
+    /// subsequent reads do not take NTFS's zero-fill fast path for unwritten
+    /// regions.
+    fn write_pattern(file: &OverlappedFile, blocks: u64) {
+        const CHUNK_BLOCKS: usize = 64;
+        let mut pattern = AlignedBuffer::new_blocks(CHUNK_BLOCKS);
+        pattern.fill(0x5A);
+        let mut requests = Vec::new();
+        let mut first = 0u64;
+        let mut index = 0usize;
+        while first < blocks {
+            let len = (blocks - first).min(CHUNK_BLOCKS as u64) as usize;
+            let buffer = if len == CHUNK_BLOCKS {
+                pattern.clone()
+            } else {
+                let mut tail = AlignedBuffer::new_blocks(len);
+                tail.fill(0x5A);
+                tail
+            };
+            requests.push(OverlappedRequest {
+                index,
+                first_block: first,
+                buffer,
+            });
+            first += len as u64;
+            index += 1;
+        }
+        let completions = file.submit(Operation::Write, requests).into_completions();
+        assert!(completions.iter().all(|c| c.status == IoStatus::Success));
+    }
+
+    /// Regression test for the multi-link scheduler: while a slow link's wave
+    /// is still pending, a fast link on another file must keep completing and
+    /// relaunching its short waves. The slow engine's completion delivery is
+    /// artificially delayed (via a `cfg(test)` hook that holds its packets
+    /// without blocking the shared completion port) so the slow wave stays
+    /// pending for ~50 ms deterministically. The old scheduler blocked on the
+    /// first pending link's whole wave, letting the fast link complete only its
+    /// first wave in that window; the shared-port scheduler keeps relaunching
+    /// it.
+    #[test]
+    fn finish_progresses_fast_link_while_slow_wave_pending() {
+        const SLOW_REQS: usize = 255; // one full wave at queue_depth 256
+        const SLOW_BLOCKS: u64 = 512;
+        const FAST_REQS: usize = 30;
+        const SLOW_DELAY_MS: u64 = 50;
+
+        let slow_path = TempPath::new("slow");
+        let fast_path = TempPath::new("fast");
+        let slow_file = Arc::new(OverlappedFile::create(&slow_path.0, SLOW_BLOCKS).unwrap());
+        let fast_file = Arc::new(OverlappedFile::create(&fast_path.0, 64).unwrap());
+        assert!(slow_file.is_native_iocp());
+        assert!(fast_file.is_native_iocp());
+        write_pattern(&slow_file, SLOW_BLOCKS);
+        write_pattern(&fast_file, 64);
+        let slow_prefill_completed = slow_file.test_completed_ops();
+        let slow_total_completed = slow_prefill_completed + SLOW_REQS as u64;
+        let fast_prefill_completed = fast_file.test_completed_ops();
+        // Hold slow-engine completion packets for 50 ms (no effect on fast).
+        slow_file.test_set_completion_delay_ms(SLOW_DELAY_MS);
+
+        let mut links = vec![
+            OverlappedLink::new(Arc::clone(&slow_file), 0, 256).unwrap(),
+            OverlappedLink::new(Arc::clone(&fast_file), 0, 2).unwrap(),
+        ];
+        assert_eq!(links[0].wave_slots(), 255);
+        assert_eq!(links[1].wave_slots(), 1);
+
+        let mut batches = vec![IoBatch::new(SLOW_REQS), IoBatch::new(FAST_REQS)];
+        for i in 0..SLOW_REQS {
+            batches[0].set_request(
+                i,
+                (i as u64 * 37) % SLOW_BLOCKS,
+                AlignedBuffer::new_blocks(1),
+            );
+        }
+        batches[0].set_count(SLOW_REQS as u32);
+        for i in 0..FAST_REQS {
+            batches[1].set_request(i, (i % 64) as u64, AlignedBuffer::new_blocks(1));
+        }
+        batches[1].set_count(FAST_REQS as u32);
+
+        submit_overlapped_batches(&mut links, &mut batches, Operation::Read).unwrap();
+        assert_eq!(batches[0].results()[0], IoStatus::Pending);
+        assert_eq!(batches[1].results()[0], IoStatus::Pending);
+
+        let fast_obs = Arc::clone(&fast_file);
+        let slow_obs = Arc::clone(&slow_file);
+        let (finish_result, batches, max_fast_while_slow) = std::thread::scope(|scope| {
+            let handle = scope.spawn(move || {
+                let result = finish_overlapped_batches(&mut links, &mut batches, Operation::Read);
+                (result, batches)
+            });
+            let mut max_fast_while_slow = 0u64;
+            loop {
+                if handle.is_finished() {
+                    break;
+                }
+                let slow_still_pending = slow_obs.test_completed_ops() < slow_total_completed;
+                if slow_still_pending {
+                    let fast_done = fast_obs
+                        .test_completed_ops()
+                        .saturating_sub(fast_prefill_completed);
+                    max_fast_while_slow = max_fast_while_slow.max(fast_done);
+                }
+                if max_fast_while_slow >= 10 || !slow_still_pending {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            let (result, batches) = handle.join().expect("finish thread panicked");
+            (result, batches, max_fast_while_slow)
+        });
+        finish_result.unwrap();
+        assert!(
+            batches[0].results().iter().all(IoStatus::is_success),
+            "slow link batch failed: {:?}",
+            batches[0]
+                .results()
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !s.is_success())
+                .take(5)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            batches[1].results().iter().all(IoStatus::is_success),
+            "fast link batch failed: {:?}",
+            batches[1]
+                .results()
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !s.is_success())
+                .take(5)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(slow_obs.test_completed_ops(), slow_total_completed);
+        assert_eq!(
+            fast_obs.test_completed_ops(),
+            fast_prefill_completed + FAST_REQS as u64
+        );
+        assert!(
+            max_fast_while_slow >= 10,
+            "fast link completed only {max_fast_while_slow} op(s) while the slow link was still pending; \
+             expected the fast link to keep launching waves (old scheduler stalled it on the slow wave)"
+        );
+
+        drop(batches);
+        drop(slow_file);
+        drop(fast_file);
+    }
 }

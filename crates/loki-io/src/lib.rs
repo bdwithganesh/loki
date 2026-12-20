@@ -173,7 +173,8 @@ pub use link::{
 };
 pub use memory::MemoryBlocks;
 pub use overlapped::{
-    OverlappedBatch, OverlappedCompletion, OverlappedFile, OverlappedRequest, FILE_FLAG_OVERLAPPED,
+    OverlappedBatch, OverlappedCompletion, OverlappedEngine, OverlappedFile, OverlappedRequest,
+    FILE_FLAG_OVERLAPPED,
 };
 pub use overlapped_link::{
     finish_overlapped_batch, finish_overlapped_batches, submit_overlapped_batch,

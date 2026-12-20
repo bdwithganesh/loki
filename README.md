@@ -630,17 +630,23 @@ executes them on independent `IoLink`s with per-link worker pools:
   device uploads.
 * **Native overlapped/IOCP backend (Windows, zero extra deps):**
   `OverlappedFile` opens `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED` and
-  associates a completion port (`CreateIoCompletionPort` /
-  `GetQueuedCompletionStatus` / `CancelIoEx` / overlapped `ReadFile`/`WriteFile`
-  through minimal `kernel32` FFI); `submit` queues multi-block owned
-  `AlignedBuffer` requests and returns an `OverlappedBatch` (`poll`, `wait`,
-  `cancel`, Drop cancels-and-drains with no use-after-free);
-  `OverlappedLink` + `submit/finish_overlapped_batch(es)` expose the same
-  `IoBatch` wave semantics without worker threads. Non-Windows or IOCP setup
-  failure falls back to synchronous `AlignedFile`. Benchmark
-  (`examples/iocp_bench.rs`): 4 KiB random/sequential read/write at depths
-  1/16/64/128/256 on the Gen5 drive — IOCP wins depth-1 latency (+5-17%) and
-  uses ~3-6x less CPU, while the 32-worker thread pool wins high-QD 4 KiB IOPS
+  associates the handle with a process-wide completion port
+  (`CreateIoCompletionPort` / `GetQueuedCompletionStatus` / `CancelIoEx` /
+  overlapped `ReadFile`/`WriteFile` through minimal `kernel32` FFI, 64-bit
+  offsets); `submit` queues multi-block owned `AlignedBuffer` requests and
+  returns an `OverlappedBatch` (`poll` exposes partial completions, `wait`,
+  `cancel` verifies batch ownership by `Arc` identity against reused-address
+  ABA, Drop cancels-and-drains with no use-after-free; `flush` uses a dedicated
+  open handle that survives rename/unlink); `OverlappedLink` +
+  `submit/finish_overlapped_batch(es)` expose the same `IoBatch` wave semantics
+  without worker threads and share the port for wait-any multi-link progress.
+  Non-Windows, IOCP setup failure or `OverlappedEngine::SyncFallback` use the
+  synchronous `AlignedFile` engine. Benchmark (`examples/iocp_bench.rs`):
+  4 KiB random/sequential read/write at depths 1/16/64/128/256 on the Gen5
+  drive — IOCP wins depth-1 latency (+5-17%) with modestly lower CPU (≤~1.5x:
+  359-391 ms vs 422-594 ms process CPU per row); at high queue depth the
+  thread pool keeps 3-19 cores busy (up to ~6x more total process CPU, ~15-35
+  µs/op vs ~4-7 µs/op) while the 32-worker thread pool wins high-QD 4 KiB IOPS
   (~425-605k vs ~97-143k); multi-block page reads are where IOCP wins
   throughput (see [docs/NATIVE_IO.md](docs/NATIVE_IO.md)).
 * **Scope:** host-issued I/O only — no GPU-initiated NVMe doorbells, kernel
@@ -1454,12 +1460,14 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (468 workspace tests - GGUF 70, CLI 13, tokenizer 7, engine 271 passed + 1 ignored
-manual synthetic MoE bench-fixture writer, registry 4, server 54, loki-io 49, plus 2 loki-io
-doctests = 470 passing test cases; 1 ignored helper), including the native I/O layer
-(11 `loki-io` overlapped/IOCP tests, `OverlappedPageFetcher` 4/8/16/64 KiB tests and a
-64 KiB GPU pipeline case, `par` affinity tests; see [docs/NATIVE_IO.md](docs/NATIVE_IO.md)),
-**12 runnable CPU MoE tests**
+Unit tests (496 workspace tests - GGUF 70, CLI 13, tokenizer 7, engine 278 passed + 1 ignored
+manual synthetic MoE bench-fixture writer, registry 4, server 54, loki-io 70 [6 library unit +
+64 integration: 11 buffer, 9 memory, 8 file, 4 device, 17 engine, 15 overlapped/IOCP], plus 2
+loki-io doctests = 498 passing test cases; 1 ignored helper), including the native I/O layer
+(6 `loki-io` overlapped unit tests + 15 IOCP/`OverlappedLink`/audit-fix integration tests,
+`OverlappedPageFetcher` 4/8/16/64 KiB + later-window-failure + forced-fallback tests and a
+64 KiB GPU pipeline case, 6 `par` affinity/topology tests; see
+[docs/NATIVE_IO.md](docs/NATIVE_IO.md)), **12 runnable CPU MoE tests**
 (merged from `feat/cpu-moe` `b8ab804` at `9bc5e3f`; plus 1 ignored bench-fixture writer: exact grouped batch
 prefill/verify/hybrid-prefix and fused decode vs per-token reference bits across F32/F16/Q8_0/Q4_K,
 independent full-forward oracle, tied-output/logit-scale/softcap fixtures, 88 fixture combos, CPU
@@ -1575,21 +1583,30 @@ bias/penalty effective-logit consistency, stream event capture, response/stream 
 validation), the multi-slot decode coordinator (solo fast path, batching/convergence from an in-flight
 solo peer, late arrival, panic/error recovery, >8-slot capping), and the resumable downloader.
 
-`loki-io`'s 60 integration tests and 2 doctests cover: 11
-aligned-buffer invariants and allocator/concurrency stress, 9 memory-backend
-round-trip/concurrency tests, 8 container-file tests including an OS-level check
-that `FILE_FLAG_NO_BUFFERING` rejects misaligned buffers/offsets/lengths with
-error 87, 4 device POD layout tests, 17 engine tests covering pending
-transitions, zero/excess counts, invalid requests, fault injection in
-first/middle/last waves, multi-link independence, replay without reallocation,
-atomic host-level validation errors, backend panics, drop mid-flight, an
-orphaned batch, a 4-thread stress test and an `AlignedFile` replay round-trip,
-and 11 overlapped/IOCP tests (create/open/validation, multi-block random
-round-trips vs `AlignedFile`, batch sizes up to 256 multi-block requests and
-`poll`/`wait`, 4-thread stress, cancel/drop cleanup and dropping the file while
-a batch is live, out-of-range/truncated-container EOF errors, and
-`OverlappedLink` wave semantics/multi-link/failure-halt/drop tests);
-`examples/bench.rs` and `examples/iocp_bench.rs` add the benchmarks.
+`loki-io`'s 70 unit/integration tests (6 library unit tests + 64 integration
+tests) and 2 doctests cover: 6 library unit tests for shared request validation
+(range / zero-block / `u32::MAX` transfer-length / offset overflow),
+`status_to_backend_result` mapping, 64-bit `OVERLAPPED` offset encoding above
+4 GiB, the reused-address cancel-ownership (ABA) filter, injected IOCP-factory
+failure fallback, and the slow+fast two-link shared-port scheduler progress
+test; 11 aligned-buffer invariants and allocator/concurrency stress, 9
+memory-backend round-trip/concurrency tests, 8 container-file tests including an
+OS-level check that `FILE_FLAG_NO_BUFFERING` rejects misaligned
+buffers/offsets/lengths with error 87, 4 device POD layout tests, 17 engine
+tests covering pending transitions, zero/excess counts, invalid requests, fault
+injection in first/middle/last waves, multi-link independence, replay without
+reallocation, atomic host-level validation errors, backend panics, drop
+mid-flight, an orphaned batch, a 4-thread stress test and an `AlignedFile`
+replay round-trip, and 15 overlapped/IOCP tests (create/open/validation,
+multi-block random round-trips vs `AlignedFile`, batch sizes up to 256
+multi-block requests and `poll`/`wait`, 4-thread stress, cancel/drop cleanup
+and dropping the file while a batch is live, out-of-range/truncated-container
+EOF errors including `BlockBackend::read_at` error mapping, partial-completion
+`poll() == false` visibility and poll+wait/cancel consistency, a 4-thread mixed
+wait/poll+cancel/drop stress test, flush after rename/unlink, forced
+`OverlappedEngine::SyncFallback`, and `OverlappedLink`
+wave semantics/multi-link/failure-halt/drop tests); `examples/bench.rs` and
+`examples/iocp_bench.rs` add the benchmarks.
 
 ## License
 
