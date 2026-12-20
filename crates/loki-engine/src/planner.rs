@@ -500,7 +500,9 @@ fn build_input(
         // `pairs_cap = GPU_BATCH_TOKENS * topk`, the router readback staging
         // buffer, and the worst-case uniform parameter arena bound.
         let ne = cfg.n_expert as u64;
-        let topk = cfg.n_expert_used.min(cfg.n_expert) as u64;
+        // Runtime runner scratch uses `n_expert_used.min(n_expert).max(1)`
+        // pairs even if a config sets `n_expert_used == 0`; mirror that.
+        let topk = cfg.n_expert_used.min(cfg.n_expert).max(1) as u64;
         let pairs = (GPU_BATCH_TOKENS as u64).saturating_mul(topk);
         let route_bytes = pairs.saturating_mul(3).saturating_mul(4);
         let moe_act_bytes = pairs.saturating_mul(ffe).saturating_mul(4);
@@ -693,7 +695,7 @@ pub fn plan_moe_from_components(
             let reserve = resolve_explicit_cache_mib(mib, slot_bytes)?;
             if reserve > input.budget_bytes {
                 return Err(EngineError::Inference(format!(
-                    "MoE expert cache reserve {} MiB (--moe-expert-cache-mib {mib}) exceeds --vram-budget-mib {} MiB ({} bytes); raise --vram-budget-mib or lower --moe-expert-cache-mib",
+                    "MoE expert cache reserve {} MiB (--moe-expert-cache-mib {mib}) exceeds --vram-budget-mib {} MiB ({} bytes); raise --vram-budget-mib, lower --moe-expert-cache-mib, or use --device cpu",
                     reserve / MIB,
                     input.budget_bytes / MIB,
                     input.budget_bytes
@@ -851,7 +853,7 @@ pub fn plan_moe_cache_bytes(
     if let Some((mib, reserve)) = explicit {
         if reserve > budget_bytes {
             return Err(EngineError::Inference(format!(
-                "MoE expert cache reserve {} MiB (--moe-expert-cache-mib {mib}) exceeds --vram-budget-mib {budget_mib} MiB; raise --vram-budget-mib or lower --moe-expert-cache-mib",
+                "MoE expert cache reserve {} MiB (--moe-expert-cache-mib {mib}) exceeds --vram-budget-mib {budget_mib} MiB; raise --vram-budget-mib, lower --moe-expert-cache-mib, or use --device cpu",
                 reserve / MIB
             )));
         }
@@ -1594,7 +1596,7 @@ mod tests {
         let vocab = cfg.n_vocab as u64;
         let ne = cfg.n_expert as u64;
         let ffe = cfg.n_ff_expert as u64;
-        let topk = cfg.n_expert_used.min(cfg.n_expert) as u64;
+        let topk = cfg.n_expert_used.min(cfg.n_expert).max(1) as u64;
         let scores = cfg.n_head as u64 * capacity as u64;
         let pairs = GPU_BATCH_TOKENS as u64 * topk;
 
@@ -1674,5 +1676,32 @@ mod tests {
         }
         // Unsupported alignment bound is explicit and covered by runtime check.
         assert_eq!(MAX_UNIFORM_ALIGNMENT_BYTES, 4096);
+    }
+
+    #[test]
+    fn planner_moe_scratch_counts_minimum_one_topk_when_configured_zero() {
+        // Runtime `MoeRunnerState::new` sizes route/moe_act/moe_tmp with
+        // `n_expert_used.min(n_expert).max(1)` pairs; planner scratch must not
+        // shrink below one pair per batch token when a config sets top-k to 0.
+        let (gguf, cfg) = tiny_moe_fixture("planner-moe-topk-zero");
+        let fmt = GpuWeightFormat::F16;
+        let base = build_input(&gguf, &cfg, 64, 1, fmt, KvCacheType::F16, MIB).unwrap();
+        let mut cfg_zero = cfg.clone();
+        cfg_zero.n_expert_used = 0;
+        let zero = build_input(&gguf, &cfg_zero, 64, 1, fmt, KvCacheType::F16, MIB).unwrap();
+        let mut cfg_one = cfg.clone();
+        cfg_one.n_expert_used = 1;
+        let one = build_input(&gguf, &cfg_one, 64, 1, fmt, KvCacheType::F16, MIB).unwrap();
+        // top-k 0 clamps up to 1, matching top-k 1 exactly instead of omitting
+        // the per-pair MoE scratch.
+        assert_eq!(zero.decode_scratch_per_slot, one.decode_scratch_per_slot);
+        assert_eq!(zero.batch_scratch_per_slot, one.batch_scratch_per_slot);
+        let per_pair = 3 * 4 + (cfg.n_ff_expert as u64 + cfg.n_embd as u64) * 4;
+        let per_topk = GPU_BATCH_TOKENS as u64 * per_pair;
+        let topk_base = cfg.n_expert_used.min(cfg.n_expert).max(1) as u64;
+        assert_eq!(
+            base.decode_scratch_per_slot - zero.decode_scratch_per_slot,
+            (topk_base - 1) * per_topk
+        );
     }
 }

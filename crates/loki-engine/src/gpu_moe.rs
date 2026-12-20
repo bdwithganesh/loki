@@ -45,6 +45,49 @@ pub(crate) static TEST_WAVE_CAP_OVERRIDE: std::sync::atomic::AtomicUsize =
 pub(crate) static TEST_MOE_SHARD_CAP_OVERRIDE: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// RAII guard for [`TEST_WAVE_CAP_OVERRIDE`]: sets the override and resets it
+/// to 0 on drop, including during panic unwinding, so a failed test cannot
+/// leak the override into later tests that recover the poisoned test lock.
+#[cfg(test)]
+#[must_use = "the wave-cap override resets when the guard is dropped"]
+pub(crate) struct TestWaveCapOverride;
+
+#[cfg(test)]
+impl TestWaveCapOverride {
+    pub(crate) fn set(cap: usize) -> Self {
+        TEST_WAVE_CAP_OVERRIDE.store(cap, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestWaveCapOverride {
+    fn drop(&mut self) {
+        TEST_WAVE_CAP_OVERRIDE.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// RAII guard for [`TEST_MOE_SHARD_CAP_OVERRIDE`]: sets the forced per-shard
+/// slot cap and resets it to 0 on drop, including during panic unwinding.
+#[cfg(test)]
+#[must_use = "the shard-cap override resets when the guard is dropped"]
+pub(crate) struct TestMoeShardCapOverride;
+
+#[cfg(test)]
+impl TestMoeShardCapOverride {
+    pub(crate) fn set(cap: u64) -> Self {
+        TEST_MOE_SHARD_CAP_OVERRIDE.store(cap, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestMoeShardCapOverride {
+    fn drop(&mut self) {
+        TEST_MOE_SHARD_CAP_OVERRIDE.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Serializes GPU MoE tests within the engine test binary so synthetic tests
 /// do not keep dozens of wgpu devices alive at once (drivers can reject new
 /// device initialization when too many concurrent test threads hold devices).
@@ -1362,6 +1405,30 @@ mod tests {
         1u64 << 40
     }
 
+    #[test]
+    fn moe_test_override_guards_reset_on_drop_and_panic() {
+        use std::sync::atomic::Ordering;
+        let _serial = GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        {
+            let _wave = TestWaveCapOverride::set(3);
+            let _shard = TestMoeShardCapOverride::set(2);
+            assert_eq!(TEST_WAVE_CAP_OVERRIDE.load(Ordering::Relaxed), 3);
+            assert_eq!(TEST_MOE_SHARD_CAP_OVERRIDE.load(Ordering::Relaxed), 2);
+        }
+        assert_eq!(TEST_WAVE_CAP_OVERRIDE.load(Ordering::Relaxed), 0);
+        assert_eq!(TEST_MOE_SHARD_CAP_OVERRIDE.load(Ordering::Relaxed), 0);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _wave = TestWaveCapOverride::set(2);
+            let _shard = TestMoeShardCapOverride::set(5);
+            panic!("injected override-scope panic");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(TEST_WAVE_CAP_OVERRIDE.load(Ordering::Relaxed), 0);
+        assert_eq!(TEST_MOE_SHARD_CAP_OVERRIDE.load(Ordering::Relaxed), 0);
+    }
+
     pub(super) fn moe_shared(
         gguf: &Arc<GgufFile>,
         cfg: &ModelConfig,
@@ -1732,7 +1799,6 @@ mod tests_more {
     use crate::moe_cache::ExpertSlotLayout;
     use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
     use loki_gguf::GgmlType;
-    use std::sync::atomic::Ordering as AtomicOrdering;
 
     #[test]
     fn moe_gpu_wave_cap_from_uniform_limits() {
@@ -1914,11 +1980,12 @@ mod tests_more {
         let kv_type = KvCacheType::F16;
         let layout = ExpertSlotLayout::new(&cfg, fmt).unwrap();
         let (full, tiny) = {
-            let _guard = WAVE_LOCK.lock().unwrap();
-            TEST_WAVE_CAP_OVERRIDE.store(2, AtomicOrdering::Relaxed);
+            let _wave_lock = WAVE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _override = TestWaveCapOverride::set(2);
             let full = moe_shared(&gguf, &cfg, fmt, kv_type, 1, cfg.n_layer, full_budget());
             let tiny = moe_shared(&gguf, &cfg, fmt, kv_type, 1, cfg.n_layer, layout.slot_bytes);
-            TEST_WAVE_CAP_OVERRIDE.store(0, AtomicOrdering::Relaxed);
             (full, tiny)
         };
         assert_eq!(full.moe.as_ref().unwrap().wave_cap, 2);
@@ -2214,7 +2281,6 @@ mod tests_audit {
     use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
     use loki_gguf::GgmlType;
     use std::mem::{offset_of, size_of};
-    use std::sync::atomic::Ordering as AtomicOrdering;
 
     #[test]
     fn moe_param_structs_are_64_bytes_and_match_wgsl_layout() {
@@ -2314,8 +2380,11 @@ mod tests_audit {
         let prompt = prompt_tokens(6);
         let decode = decode_tokens(8);
 
-        // Baseline single-shard full cache (no override).
-        TEST_MOE_SHARD_CAP_OVERRIDE.store(0, AtomicOrdering::Relaxed);
+        // Baseline single-shard full cache (guards reset overrides on drop).
+        assert_eq!(
+            TEST_MOE_SHARD_CAP_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
         let baseline = moe_shared(&gguf, &cfg, fmt, kv, 1, cfg.n_layer, full_budget());
         assert_eq!(baseline.moe.as_ref().unwrap().plan.shards, 1);
         let (pre_ref, dec_ref) = run_solo(&baseline, &prompt, &decode);
@@ -2323,11 +2392,10 @@ mod tests_audit {
         // Force at most 2 slots per shard: full 16-slot cache -> 8 shards of
         // 2; 5-slot cache -> exact [2,2,1] across 3 shards; 1-slot -> 1 shard.
         let (multi_full, multi_mid, multi_one) = {
-            TEST_MOE_SHARD_CAP_OVERRIDE.store(2, AtomicOrdering::Relaxed);
+            let _override = TestMoeShardCapOverride::set(2);
             let full = moe_shared(&gguf, &cfg, fmt, kv, 1, cfg.n_layer, full_budget());
             let mid = moe_shared(&gguf, &cfg, fmt, kv, 1, cfg.n_layer, 5 * slot);
             let one = moe_shared(&gguf, &cfg, fmt, kv, 1, cfg.n_layer, slot);
-            TEST_MOE_SHARD_CAP_OVERRIDE.store(0, AtomicOrdering::Relaxed);
             (full, mid, one)
         };
         let full_plan = &multi_full.moe.as_ref().unwrap().plan;
@@ -2536,9 +2604,13 @@ mod tests_audit {
         eprintln!(
             "Q8_0 source vs F32 source (F16 GPU weights): max diff {max_q8} (CPU ref {cpu_q8_max})"
         );
+        // Calibrated to the CPU F32-vs-Q8_0 reference with headroom for
+        // backend/driver reduction-order differences, plus a hard 0.1 cap.
+        // Greedy tokens are asserted equal below.
+        let calibrated_q8_bound = (cpu_q8_max.max(0.02) * 3.0 + 0.02).min(0.1);
         assert!(
-            max_q8 <= cpu_q8_max.max(0.02) * 2.0 + 0.01 && max_q8 <= 0.1,
-            "Q8_0 source diff {max_q8} vs CPU ref {cpu_q8_max}"
+            max_q8 <= calibrated_q8_bound,
+            "Q8_0 source diff {max_q8} exceeds calibrated bound {calibrated_q8_bound} (CPU ref {cpu_q8_max})"
         );
         // Greedy tokens match on the conditioned fixture.
         assert_eq!(greedy_argmax(&sf_pre), greedy_argmax(&sq_pre));

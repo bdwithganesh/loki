@@ -58,15 +58,21 @@ pub(crate) fn softmax_in_place(v: &mut [f32]) {
 /// Route one token's `logits` (modified in place by softmax).
 ///
 /// Semantics:
-/// * Any NaN in the row degenerates the whole row to all zeros before softmax
-///   (uniform routing over all experts); NaN never survives into weights.
+/// * Any NaN in the row zeroes every logit before softmax. Softmax of the
+///   all-zero row is uniform (`1 / n_expert`), so after the lower-index
+///   tie-break and top-k truncation (for `top_k > 0`) only the lowest
+///   `min(top_k, n_expert)` expert indices are selected, each with the same
+///   renormalized weight `1 / min(top_k, n_expert)`; NaN never survives into
+///   weights.
 /// * `softmax_in_place` then applies the deterministic `+inf` / `-inf` rules
-///   documented above.
+///   documented above (e.g. a row containing `+inf` without NaN gives each
+///   `+inf` expert an equal share, and finite logits rank accordingly).
 /// * Experts are ranked by descending probability using a total-order
 ///   comparison (`total_cmp`), breaking ties deterministically by lower expert
 ///   index; the ranking is truncated to `top_k` (clamped to the number of
 ///   experts) and kept weights are renormalized by their sum (when positive).
-/// * `out` is cleared and receives `(expert, weight)` pairs in ranked order.
+/// * `out` is cleared and receives `(expert, weight)` pairs in ranked order;
+///   `top_k == 0` or an empty row leaves `out` empty.
 pub(crate) fn route_logits(logits: &mut [f32], top_k: usize, out: &mut Vec<(u32, f32)>) {
     out.clear();
     let ne = logits.len();

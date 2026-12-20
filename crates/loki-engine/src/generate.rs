@@ -1336,6 +1336,12 @@ fn load_backends(
     moe_expert_cache_mib: Option<u64>,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let slots = slots.max(1);
+    // Validate an explicit VRAM budget up front (rejecting 0 and overflow) so
+    // the CPU / 0-layer / disabled-cache early returns below validate budgets
+    // consistently with the GPU planning paths.
+    if let Some(mib) = vram_budget_mib {
+        crate::planner::budget_bytes_from_mib(mib)?;
+    }
     if gpu_layers == GpuLayers::Fixed(0) || device == Device::Cpu {
         if paging.is_some() {
             return Err(EngineError::KvPaging(
@@ -4647,6 +4653,72 @@ mod moe_audit_tests {
             "{msg}"
         );
 
+        // Fixed-layer budget failures propagate under Device::Auto (no silent
+        // CPU fallback): explicit reserve > budget, dense+headroom+reserve >
+        // budget, and default cache with no room for one slot all surface a
+        // clear EngineError::Inference naming the relevant flags.
+        let fixed_auto_cases = [
+            (
+                "explicit reserve over budget",
+                EngineOptions {
+                    device: Device::Auto,
+                    gpu_layers: GpuLayers::Fixed(1),
+                    vram_budget_mib: Some(1),
+                    moe_expert_cache_mib: Some(2),
+                    ..base.clone()
+                },
+                vec![
+                    "--vram-budget-mib",
+                    "--moe-expert-cache-mib",
+                    "--device cpu",
+                ],
+            ),
+            (
+                "explicit reserve plus dense exceeds budget",
+                EngineOptions {
+                    device: Device::Auto,
+                    gpu_layers: GpuLayers::Fixed(1),
+                    vram_budget_mib: Some(1),
+                    moe_expert_cache_mib: Some(1),
+                    ..base.clone()
+                },
+                vec![
+                    "MoE plan exceeds --vram-budget-mib",
+                    "--vram-budget-mib",
+                    "--moe-expert-cache-mib",
+                    "--device cpu",
+                ],
+            ),
+            (
+                "default cache no room for one slot",
+                EngineOptions {
+                    device: Device::Auto,
+                    gpu_layers: GpuLayers::Fixed(1),
+                    context_size: Some(4096),
+                    vram_budget_mib: Some(1),
+                    moe_expert_cache_mib: None,
+                    ..base.clone()
+                },
+                vec![
+                    "no room for one expert slot",
+                    "--vram-budget-mib",
+                    "--moe-expert-cache-mib",
+                    "--device cpu",
+                ],
+            ),
+        ];
+        for (name, options, needles) in fixed_auto_cases {
+            let err = moe_load_err(&model, options);
+            assert!(
+                matches!(&err, EngineError::Inference(_)),
+                "{name}: expected Inference error, got {err}"
+            );
+            let msg = err.to_string();
+            for needle in needles {
+                assert!(msg.contains(needle), "{name}: missing {needle:?} in {msg}");
+            }
+        }
+
         // Auto default budget with no feasible GPU MoE plan (huge KV/scratch):
         // explicit GPU errors clearly; Auto documents CPU fallback.
         let options = EngineOptions {
@@ -4679,6 +4751,101 @@ mod moe_audit_tests {
             engine.info().backend
         );
         assert!(engine.moe_cache_stats().is_none());
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
+    }
+
+    #[test]
+    fn moe_budget_validation_runs_before_cpu_and_disabled_early_returns() {
+        let spec = TinyMoeSpec::small("qwen3moe", GgmlType::F32);
+        let (model, _gguf, _cfg) = write_tiny_moe_model("moe-budget-early", &spec);
+        let base = moe_test_options(Device::Auto, 1, false, GpuWeightFormat::F16);
+        let zero_cases = [
+            (
+                "cpu device budget 0",
+                EngineOptions {
+                    device: Device::Cpu,
+                    vram_budget_mib: Some(0),
+                    ..base.clone()
+                },
+            ),
+            (
+                "fixed zero layers budget 0",
+                EngineOptions {
+                    device: Device::Gpu,
+                    gpu_layers: GpuLayers::Fixed(0),
+                    vram_budget_mib: Some(0),
+                    ..base.clone()
+                },
+            ),
+            (
+                "auto layers cache disabled budget 0",
+                EngineOptions {
+                    device: Device::Auto,
+                    gpu_layers: GpuLayers::Auto,
+                    moe_expert_cache_mib: Some(0),
+                    vram_budget_mib: Some(0),
+                    ..base.clone()
+                },
+            ),
+            (
+                "fixed layers cache disabled budget 0",
+                EngineOptions {
+                    device: Device::Auto,
+                    gpu_layers: GpuLayers::Fixed(1),
+                    moe_expert_cache_mib: Some(0),
+                    vram_budget_mib: Some(0),
+                    ..base.clone()
+                },
+            ),
+        ];
+        for (name, options) in zero_cases {
+            let err = moe_load_err(&model, options);
+            assert!(
+                matches!(&err, EngineError::Inference(_)),
+                "{name}: expected Inference error, got {err}"
+            );
+            assert!(
+                err.to_string().contains("VRAM budget must be positive"),
+                "{name}: {err}"
+            );
+        }
+        let overflow_cases = [
+            (
+                "cpu device budget overflow",
+                EngineOptions {
+                    device: Device::Cpu,
+                    vram_budget_mib: Some(u64::MAX),
+                    ..base.clone()
+                },
+            ),
+            (
+                "fixed zero layers budget overflow",
+                EngineOptions {
+                    device: Device::Gpu,
+                    gpu_layers: GpuLayers::Fixed(0),
+                    vram_budget_mib: Some(u64::MAX),
+                    ..base.clone()
+                },
+            ),
+            (
+                "auto layers cache disabled budget overflow",
+                EngineOptions {
+                    device: Device::Auto,
+                    gpu_layers: GpuLayers::Auto,
+                    moe_expert_cache_mib: Some(0),
+                    vram_budget_mib: Some(u64::MAX),
+                    ..base
+                },
+            ),
+        ];
+        for (name, options) in overflow_cases {
+            let err = moe_load_err(&model, options);
+            assert!(
+                matches!(&err, EngineError::Inference(_)),
+                "{name}: expected Inference error, got {err}"
+            );
+            assert!(err.to_string().contains("too large"), "{name}: {err}");
+        }
         let _ = std::fs::remove_dir_all(model.parent().unwrap());
     }
 

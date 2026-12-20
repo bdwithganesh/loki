@@ -366,10 +366,14 @@ during integration and the independent audit:
   `(shard, local)`. (Replaces uniform `slots_per_shard` rounding.)
 - **Honest scratch estimates:** planner staging is `n_vocab*4*VERIFY_MAX`; batch layout includes
   `VERIFY_MAX*n_vocab` logits; decode `ActLayout` counts `4*n_embd`; MoE params arena upper bound
-  is `4096 * (2*64 + 1)` bytes (`MAX_UNIFORM_ALIGNMENT_BYTES = 4096`, devices above rejected);
-  batch uniform arena uses the same alignment bound. Verified by planner lower-bound tests
-  including alignments >256.
-- **Deterministic non-finite routing:** any NaN logit row -> zeros before softmax (uniform);
+  is `4096 * (2*64 + 1)` bytes (`MAX_UNIFORM_ALIGNMENT_BYTES = 4096`; `GpuShared::new` rejects
+  devices above the bound for all GPU runners); batch uniform arena uses the same alignment bound.
+  MoE pair scratch uses `topk = n_expert_used.min(n_expert).max(1)`, matching runtime runner
+  buffers when a config sets `n_expert_used == 0`. Verified by planner lower-bound tests including
+  alignments >256.
+- **Deterministic non-finite routing:** any NaN logit row -> all logits zeroed before softmax
+  (uniform softmax); after top-k truncation and the lower-index tie-break only the lowest
+  `min(top_k, n_expert)` expert indices are selected, each with equal renormalized weights;
   `+inf` entries share probability equally; all `-inf` -> zeros; `total_cmp` ranking with
   lower-index ties. Shared by CPU and GPU `route_logits`.
 - **Fail-stop poison barrier:** `GpuMoe::ensure_healthy()` is checked at entry to solo decode and
@@ -383,11 +387,22 @@ during integration and the independent audit:
   context still owns all buffers/pipelines/bind groups; `GPU_DEVICE_INIT_LOCK` serializes
   creation. Production (`cfg(not(test))`) still creates one device per `GpuShared`; the serve test
   binary compiles the engine without `cfg(test)` and loads/drops GPU MoE/paged engines through the
-  production path, and an engine unit test exercises fresh `create_gpu_device()` create/release.
-  MoE GPU test skip guards probe `gpu::gpu_test_available()` and print the same no-adapter
-  skip messages.
+  production path, and an engine unit test exercises fresh `create_gpu_device()`
+  create/copy-submit/poll/readback/release. MoE GPU test skip guards probe `gpu::gpu_test_available()`
+  and print the same no-adapter skip messages.
 - **Docs/test claims:** full-slot pack parity is asserted for every source
   (`F32`/`Q8_0`/`Q4_K`) x GPU format (`F32`/`F16`/`Q8_0`), including `Q8_0 -> F32`, multiple
   experts and all gate/up/down rows. GPU quantized-source parity is calibrated against CPU
-  reference quantization error. 64-byte `size_of`/`offset_of` tests cover the three MoE params
-  structs. No optional bench example was added.
+  reference quantization error: Q4_K prefill `<= ref.max(0.02)*2+0.02`, decode
+  `<= ref.max(0.02)*4+0.05`; Q8_0 `<= min(ref.max(0.02)*3+0.02, 0.1)` with greedy-token equality.
+  64-byte `size_of`/`offset_of` tests cover the three MoE params structs. No optional bench example
+  was added.
+- **Follow-up low-risk hardening:** `--vram-budget-mib` is validated via `budget_bytes_from_mib`
+  at the top of `load_backends` (0/overflow rejected even on CPU, `--gpu-layers 0`,
+  `--moe-expert-cache-mib 0`, and Auto early returns). Fixed MoE layer plans validate/plan budgets
+  before device dispatch, so `--device auto` propagates budget failures with flag-naming errors
+  instead of falling back to CPU. `GpuShared::new` enforces the 4096-byte uniform alignment bound
+  for every GPU runner (dense and MoE); test wave/shard overrides use RAII guards reset on
+  drop/unwind; the fresh-device smoke submits a real buffer copy and checks the poll result plus
+  mapped readback; Q8_0 source parity uses the widened calibrated bound and keeps greedy-token
+  assertions.

@@ -115,20 +115,55 @@ pub(crate) fn gpu_test_available() -> bool {
     test_shared_device().is_ok()
 }
 
-/// Test-only fresh production device creation/drop lifecycle smoke (one
-/// device; exercises `create_gpu_device` and release outside the shared test
-/// device).
+/// Test-only fresh production device create/submit/readback/drop lifecycle
+/// smoke (one device; exercises `create_gpu_device` and release outside the
+/// shared test device). Submits a real copy, inspects the blocking poll
+/// result, and verifies the mapped readback bytes.
 #[cfg(test)]
 pub(crate) fn test_fresh_device_roundtrip() -> Result<(), String> {
     let (_info, device, queue) = create_gpu_device()?;
-    let buf = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("loki-gpu-fresh-smoke"),
+    let src = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("loki-gpu-fresh-smoke-src"),
         size: 16,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+        usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    queue.write_buffer(&buf, 0, &[7u8; 16]);
-    let _ = device.poll(wgpu::Maintain::Wait);
+    let dst = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("loki-gpu-fresh-smoke-dst"),
+        size: 16,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let pattern = [7u8; 16];
+    queue.write_buffer(&src, 0, &pattern);
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("loki-gpu-fresh-smoke"),
+    });
+    encoder.copy_buffer_to_buffer(&src, 0, &dst, 0, pattern.len() as u64);
+    queue.submit(Some(encoder.finish()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    dst.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    // wgpu 0.20 `MaintainResult` has only success variants; an exhaustive match
+    // fails to compile if a failure variant is added later.
+    match device.poll(wgpu::Maintain::Wait) {
+        wgpu::MaintainResult::SubmissionQueueEmpty | wgpu::MaintainResult::Ok => {}
+    }
+    rx.recv()
+        .map_err(|_| "fresh device map callback dropped".to_string())?
+        .map_err(|e| format!("fresh device map failed: {e}"))?;
+    let mut actual = [0u8; 16];
+    {
+        let _unmap = ReadbackUnmap { buffer: &dst };
+        let data = dst.slice(..).get_mapped_range();
+        actual.copy_from_slice(&data[..16]);
+    }
+    if actual != pattern {
+        return Err(format!(
+            "fresh device copy readback mismatch: expected {pattern:?}, got {actual:?}"
+        ));
+    }
     Ok(())
 }
 /// Maximum tokens processed in one batched GPU prefill chunk.
@@ -154,6 +189,20 @@ fn check_md_param_alignment(uniform_offset_alignment: u32) -> Result<(), String>
     if uniform_offset_alignment as usize > MD_PARAM_STRIDE {
         return Err(format!(
             "multi-slot decode needs min_uniform_buffer_offset_alignment ({uniform_offset_alignment}) <= {MD_PARAM_STRIDE}"
+        ));
+    }
+    Ok(())
+}
+
+/// Reject devices whose dynamic-uniform offset alignment exceeds the bound
+/// assumed by the planner's uniform-arena scratch estimates (dense batch
+/// params arena and MoE params arena both use [`planner::MAX_UNIFORM_ALIGNMENT_BYTES`]).
+/// Applied to every GPU runner in `GpuShared::new` before allocations/pipelines.
+fn check_uniform_alignment_bound(uniform_offset_alignment: u32) -> Result<(), String> {
+    let bound = crate::planner::MAX_UNIFORM_ALIGNMENT_BYTES;
+    if uniform_offset_alignment as usize > bound {
+        return Err(format!(
+            "GPU min_uniform_buffer_offset_alignment {uniform_offset_alignment} bytes exceeds the supported limit of {bound} bytes (planner uniform-arena bound); use --device cpu or a different GPU/driver"
         ));
     }
     Ok(())
@@ -2428,8 +2477,10 @@ impl GpuShared {
         let (adapter_info, device, queue) = create_gpu_device()?;
         #[cfg(test)]
         let (adapter_info, device, queue) = test_shared_device()?;
-        let max_buffer = device.limits().max_buffer_size;
-        let max_binding = device.limits().max_storage_buffer_binding_size as u64;
+        let device_limits = device.limits();
+        check_uniform_alignment_bound(device_limits.min_uniform_buffer_offset_alignment)?;
+        let max_buffer = device_limits.max_buffer_size;
+        let max_binding = device_limits.max_storage_buffer_binding_size as u64;
         let adapter_label = format!(
             "{} ({}, {})",
             adapter_info.name, adapter_info.backend, adapter_info.device_type
@@ -6454,6 +6505,23 @@ mod tests {
             let err = check_md_param_alignment(bad).unwrap_err();
             assert!(err.contains("min_uniform_buffer_offset_alignment"), "{err}");
             assert!(err.contains(&bad.to_string()), "{err}");
+        }
+    }
+
+    #[test]
+    fn uniform_alignment_bound_rejects_over_planner_limit() {
+        for ok in [0u32, 64, 256, 4096] {
+            assert!(
+                check_uniform_alignment_bound(ok).is_ok(),
+                "alignment {ok} should be within the planner bound"
+            );
+        }
+        for bad in [4097u32, 8192, 16384, u32::MAX] {
+            let err = check_uniform_alignment_bound(bad).unwrap_err();
+            assert!(err.contains("min_uniform_buffer_offset_alignment"), "{err}");
+            assert!(err.contains(&bad.to_string()), "{err}");
+            assert!(err.contains("4096"), "{err}");
+            assert!(err.contains("--device cpu"), "{err}");
         }
     }
 
