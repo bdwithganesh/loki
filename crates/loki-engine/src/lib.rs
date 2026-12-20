@@ -27,8 +27,8 @@ pub mod weights;
 
 pub use chat::{render_chat_template, ChatMessage, ChatOptions, ThinkChannel, ThinkParser};
 pub use config::{
-    kv_cache_bytes, Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig, RopeScaling,
-    SUPPORTED_ARCHITECTURES,
+    kv_cache_bytes, Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig, MoeExpertFormat,
+    RopeScaling, SUPPORTED_ARCHITECTURES,
 };
 pub use forward::{KvCache, Runner};
 pub use generate::{
@@ -39,7 +39,7 @@ pub use generate::{
 pub use gpu_lru::{AccessResult, AccessResults, CpuLruRef, GpuLru, GpuLruError, LruView};
 pub use grammar::{JsonConstraint, JsonState, JsonTokenMasker};
 pub use kv_page::KvPagingStats;
-pub use moe_cache::MoeCacheStats;
+pub use moe_cache::{ExpertStorageMode, MoeCacheStats, RawExpertKind, RawQuantType};
 #[cfg(feature = "gpu")]
 pub use page_cache::{
     BlockFetcherError, BlockFileFetcher, BlockWaveFetcher, GpuPagePool, MemoryPageFetcher,
@@ -47,7 +47,8 @@ pub use page_cache::{
     StagingRing,
 };
 pub use planner::{
-    plan_gpu_layers, plan_moe_cache_bytes, plan_moe_from_components, plan_moe_gpu_layers, GpuPlan,
+    plan_gpu_layers, plan_moe_cache_bytes, plan_moe_cache_bytes_with_format,
+    plan_moe_from_components, plan_moe_gpu_layers, plan_moe_gpu_layers_with_format, GpuPlan,
     GpuPlanInput, MoeAutoPlan, DEFAULT_VRAM_BUDGET_MIB, GPU_VERIFY_ROWS,
     MAX_UNIFORM_ALIGNMENT_BYTES, MOE_WAVE_GROUP_CAP, VRAM_HEADROOM_PERCENT,
 };

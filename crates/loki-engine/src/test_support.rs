@@ -33,6 +33,11 @@ pub(crate) struct TinyMoeSpec {
     pub context_length: usize,
     /// GGML storage type of the synthetic matrices (F32, Q8_0, Q4_K, ...).
     pub source_ty: GgmlType,
+    /// Optional per-tensor raw expert overrides (default `source_ty`), used to
+    /// build mixed-quant fixtures such as gate/up Q4_K + down Q6_K.
+    pub expert_gate_ty: Option<GgmlType>,
+    pub expert_up_ty: Option<GgmlType>,
+    pub expert_down_ty: Option<GgmlType>,
     pub qk_norm: bool,
     /// Adds an `ffn_gate_shexp.weight` tensor (expected to be rejected).
     pub shared_expert: bool,
@@ -58,10 +63,26 @@ impl TinyMoeSpec {
             n_vocab: 64,
             context_length: 64,
             source_ty,
+            expert_gate_ty: None,
+            expert_up_ty: None,
+            expert_down_ty: None,
             qk_norm: arch == "qwen3moe",
             shared_expert: false,
             seed: 0x5EED_1234,
         }
+    }
+
+    /// Override gate/up/down expert tensor types independently.
+    pub(crate) fn with_expert_types(
+        mut self,
+        gate: GgmlType,
+        up: GgmlType,
+        down: GgmlType,
+    ) -> Self {
+        self.expert_gate_ty = Some(gate);
+        self.expert_up_ty = Some(up);
+        self.expert_down_ty = Some(down);
+        self
     }
 
     /// Graph dimensions used by the packing unit tests.
@@ -85,6 +106,30 @@ impl TinyMoeSpec {
             s.rope_dim -= 1;
         }
         s.qk_norm = false;
+        s
+    }
+
+    /// Tiny raw-quant MoE fixture: expert tensors use the requested GGML types
+    /// while all other tensors stay F32 (so dense attention/router paths are
+    /// independent of the raw expert kernels). K-quant 256-value blocks use
+    /// the `e=256, ffe=256, n_expert=4` geometry; 32-value blocks use the
+    /// standard `e=64, ffe=128, n_expert=8` small geometry.
+    pub(crate) fn raw_moe(
+        arch: &'static str,
+        gate_ty: GgmlType,
+        up_ty: GgmlType,
+        down_ty: GgmlType,
+    ) -> Self {
+        let needs_k = gate_ty.block_size() == 256 || down_ty.block_size() == 256;
+        let mut s = if needs_k {
+            Self::q4k(arch)
+        } else {
+            Self::small(arch, GgmlType::F32)
+        };
+        s.source_ty = GgmlType::F32;
+        s.expert_gate_ty = Some(gate_ty);
+        s.expert_up_ty = Some(up_ty);
+        s.expert_down_ty = Some(down_ty);
         s
     }
 
@@ -209,11 +254,19 @@ fn build_tiny_moe_gguf(spec: &TinyMoeSpec) -> Result<Vec<u8>, String> {
         },
     );
 
+    let add_typed_tensor = |b: &mut GgufBuilder,
+                            name: &str,
+                            dims: &[u64],
+                            values: &[f32],
+                            ty: GgmlType|
+     -> Result<(), String> {
+        b.add_f32_tensor(name, dims, ty, values)
+            .map(|_| ())
+            .map_err(|e| format!("tensor '{name}': {e}"))
+    };
     let add_f32_tensor =
         |b: &mut GgufBuilder, name: &str, dims: &[u64], values: &[f32]| -> Result<(), String> {
-            b.add_f32_tensor(name, dims, spec.source_ty, values)
-                .map(|_| ())
-                .map_err(|e| format!("tensor '{name}': {e}"))
+            add_typed_tensor(b, name, dims, values, spec.source_ty)
         };
     let add_vec_tensor = |b: &mut GgufBuilder, name: &str, values: &[f32]| -> Result<(), String> {
         b.add_f32_tensor(name, &[values.len() as u64], GgmlType::F32, values)
@@ -290,23 +343,29 @@ fn build_tiny_moe_gguf(spec: &TinyMoeSpec) -> Result<Vec<u8>, String> {
             &seeded_values(e * ne, lseed ^ 0x40, 0.25),
         )?;
         let exps = e * ffe * ne;
-        add_f32_tensor(
+        let expert_gate_ty = spec.expert_gate_ty.unwrap_or(spec.source_ty);
+        let expert_up_ty = spec.expert_up_ty.unwrap_or(spec.source_ty);
+        let expert_down_ty = spec.expert_down_ty.unwrap_or(spec.source_ty);
+        add_typed_tensor(
             &mut b,
             &p("ffn_gate_exps.weight"),
             &[e as u64, ffe as u64, ne as u64],
             &seeded_values(exps, lseed ^ 0x51, 0.10),
+            expert_gate_ty,
         )?;
-        add_f32_tensor(
+        add_typed_tensor(
             &mut b,
             &p("ffn_up_exps.weight"),
             &[e as u64, ffe as u64, ne as u64],
             &seeded_values(exps, lseed ^ 0x52, 0.10),
+            expert_up_ty,
         )?;
-        add_f32_tensor(
+        add_typed_tensor(
             &mut b,
             &p("ffn_down_exps.weight"),
             &[ffe as u64, e as u64, ne as u64],
             &seeded_values(exps, lseed ^ 0x53, 0.10),
+            expert_down_ty,
         )?;
         if spec.shared_expert {
             add_f32_tensor(

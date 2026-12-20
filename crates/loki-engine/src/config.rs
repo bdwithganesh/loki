@@ -96,6 +96,69 @@ impl std::str::FromStr for GpuWeightFormat {
     }
 }
 
+/// Storage mode requested for GPU MoE expert tensors (`--moe-expert-format`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MoeExpertFormat {
+    /// Use raw GGML expert storage when all layers are supported and
+    /// block-aligned; otherwise fall back to packed `--gpu-weights` storage.
+    #[default]
+    Auto,
+    /// Require raw GGML expert storage (error clearly if unsupported).
+    Raw,
+    /// Force packed f16 expert storage.
+    F16,
+    /// Force packed f32 expert storage.
+    F32,
+    /// Force packed q8_0 expert storage (Loki's 9-bit packed layout).
+    Q8_0,
+}
+
+impl MoeExpertFormat {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MoeExpertFormat::Auto => "auto",
+            MoeExpertFormat::Raw => "raw",
+            MoeExpertFormat::F16 => "f16",
+            MoeExpertFormat::F32 => "f32",
+            MoeExpertFormat::Q8_0 => "q8_0",
+        }
+    }
+
+    /// Packed GPU weight format when this request selects packed storage.
+    pub fn packed_format(&self) -> Option<GpuWeightFormat> {
+        match self {
+            MoeExpertFormat::F16 => Some(GpuWeightFormat::F16),
+            MoeExpertFormat::F32 => Some(GpuWeightFormat::F32),
+            MoeExpertFormat::Q8_0 => Some(GpuWeightFormat::Q8_0),
+            MoeExpertFormat::Auto | MoeExpertFormat::Raw => None,
+        }
+    }
+}
+
+impl std::fmt::Display for MoeExpertFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for MoeExpertFormat {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(MoeExpertFormat::Auto),
+            "raw" => Ok(MoeExpertFormat::Raw),
+            "f16" | "fp16" | "half" => Ok(MoeExpertFormat::F16),
+            "f32" | "fp32" | "float" => Ok(MoeExpertFormat::F32),
+            "q8_0" | "q8" | "q80" => Ok(MoeExpertFormat::Q8_0),
+            other => Err(format!(
+                "invalid MoE expert format '{other}' (expected auto, raw, f16, f32 or q8_0)"
+            )),
+        }
+    }
+}
+
 /// Element storage format for the KV cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

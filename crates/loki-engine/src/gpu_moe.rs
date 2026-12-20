@@ -20,13 +20,14 @@ use crate::moe::{plan_layer_routes, MoeLayerRoutes};
 #[cfg(test)]
 use crate::moe_cache::ExpertSlotLayout;
 use crate::moe_cache::{
-    expert_tensors, pack_expert, plan_expert_cache, ExpertCache, MoeCachePlan, MoeCacheStats,
-    MoePoolLimits,
+    copy_expert_raw, expert_tensors, pack_expert, plan_expert_cache_storage, ExpertCache,
+    ExpertStorageMode, MoeCachePlan, MoeCacheStats, MoePoolLimits, RawQuantType,
 };
 use crate::EngineError;
 
 use super::{
-    make_pipeline, BatchState, GpuRunner, GpuShared, ReadbackUnmap, BATCH_MAX, VERIFY_MAX,
+    make_pipeline, make_pipeline_entry, BatchState, GpuRunner, GpuShared, ReadbackUnmap, BATCH_MAX,
+    VERIFY_MAX,
 };
 
 /// Maximum expert groups dispatched in one uniform-arena wave, in addition to
@@ -234,10 +235,106 @@ impl MoeCombineParams {
     }
 }
 
+/// Uniform parameter block for the raw GGML expert kernels (16 u32 words).
+/// `gate_off` holds the gate word offset for `gate_up` and the down word offset
+/// for `down`; `row_words` is the padded word stride of each row.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub(crate) struct MoeRawParams {
+    pub rows: u32,
+    pub cols: u32,
+    pub gate_off: u32,
+    pub up_off: u32,
+    pub pair_start: u32,
+    pub pair_len: u32,
+    pub token_ids_off: u32,
+    pub in_off: u32,
+    pub out_off: u32,
+    pub row_words: u32,
+    pub _p0: u32,
+    pub _p1: u32,
+    pub _p2: u32,
+    pub _p3: u32,
+    pub _p4: u32,
+    pub _p5: u32,
+}
+
+impl MoeRawParams {
+    #[allow(clippy::too_many_arguments)]
+    fn gate_up(
+        rows: u32,
+        cols: u32,
+        in_off: u32,
+        gate_off: u32,
+        up_off: u32,
+        pair_start: u32,
+        pair_len: u32,
+        row_words: u32,
+    ) -> Self {
+        Self {
+            rows,
+            cols,
+            gate_off,
+            up_off,
+            pair_start,
+            pair_len,
+            token_ids_off: 0,
+            in_off,
+            out_off: 0,
+            row_words,
+            _p0: 0,
+            _p1: 0,
+            _p2: 0,
+            _p3: 0,
+            _p4: 0,
+            _p5: 0,
+        }
+    }
+
+    fn down(
+        rows: u32,
+        cols: u32,
+        down_off: u32,
+        pair_start: u32,
+        pair_len: u32,
+        row_words: u32,
+    ) -> Self {
+        Self {
+            rows,
+            cols,
+            gate_off: down_off,
+            up_off: 0,
+            pair_start,
+            pair_len,
+            token_ids_off: 0,
+            in_off: 0,
+            out_off: 0,
+            row_words,
+            _p0: 0,
+            _p1: 0,
+            _p2: 0,
+            _p3: 0,
+            _p4: 0,
+            _p5: 0,
+        }
+    }
+}
+
 pub(crate) struct MoePipelines {
     pub gate_up: wgpu::ComputePipeline,
     pub down: wgpu::ComputePipeline,
     pub combine: wgpu::ComputePipeline,
+}
+
+fn raw_shader_source(ty: RawQuantType) -> &'static str {
+    match ty {
+        RawQuantType::Q4_K => include_str!("shaders/moe_raw_q4k.wgsl"),
+        RawQuantType::Q5_K => include_str!("shaders/moe_raw_q5k.wgsl"),
+        RawQuantType::Q6_K => include_str!("shaders/moe_raw_q6k.wgsl"),
+        RawQuantType::Q8_0 => include_str!("shaders/moe_raw_q8_0.wgsl"),
+        RawQuantType::Q4_0 => include_str!("shaders/moe_raw_q4_0.wgsl"),
+        RawQuantType::Q5_0 => include_str!("shaders/moe_raw_q5_0.wgsl"),
+    }
 }
 
 pub(crate) struct MoeCacheState {
@@ -270,7 +367,7 @@ impl GpuMoe {
     pub(crate) fn new(
         device: &wgpu::Device,
         cfg: &ModelConfig,
-        weight_format: GpuWeightFormat,
+        storage: ExpertStorageMode,
         gpu_layers: usize,
         cache_budget_bytes: u64,
         source: Arc<GgufFile>,
@@ -291,7 +388,7 @@ impl GpuMoe {
             let mut limits = pool_limits_base;
             let forced_cap = TEST_MOE_SHARD_CAP_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
             if forced_cap > 0 {
-                let slot_bytes = ExpertSlotLayout::new(cfg, weight_format)?.slot_bytes;
+                let slot_bytes = ExpertSlotLayout::from_storage(cfg, storage)?.slot_bytes;
                 let cap_bytes = forced_cap.saturating_mul(slot_bytes);
                 limits.max_buffer_size = limits.max_buffer_size.min(cap_bytes);
                 limits.max_storage_binding_size = limits.max_storage_binding_size.min(cap_bytes);
@@ -300,13 +397,8 @@ impl GpuMoe {
         };
         #[cfg(not(test))]
         let pool_limits = pool_limits_base;
-        let plan = plan_expert_cache(
-            cfg,
-            weight_format,
-            gpu_layers,
-            cache_budget_bytes,
-            pool_limits,
-        )?;
+        let plan =
+            plan_expert_cache_storage(cfg, storage, gpu_layers, cache_budget_bytes, pool_limits)?;
         let first_layer = cfg.n_layer - gpu_layers;
 
         let align = limits.min_uniform_buffer_offset_alignment as usize;
@@ -422,23 +514,47 @@ impl GpuMoe {
             bind_group_layouts: &[&bgl],
             push_constant_ranges: &[],
         });
-        let (gate_up_src, down_src) = match weight_format {
-            GpuWeightFormat::F16 => (
-                include_str!("shaders/moe_gate_up_f16.wgsl"),
-                include_str!("shaders/moe_down_f16.wgsl"),
-            ),
-            GpuWeightFormat::F32 => (
-                include_str!("shaders/moe_gate_up_f32.wgsl"),
-                include_str!("shaders/moe_down_f32.wgsl"),
-            ),
-            GpuWeightFormat::Q8_0 => (
-                include_str!("shaders/moe_gate_up_q8.wgsl"),
-                include_str!("shaders/moe_down_q8.wgsl"),
+        let (gate_up_pipeline, down_pipeline) = match storage {
+            ExpertStorageMode::Packed(fmt) => {
+                let (gate_up_src, down_src) = match fmt {
+                    GpuWeightFormat::F16 => (
+                        include_str!("shaders/moe_gate_up_f16.wgsl"),
+                        include_str!("shaders/moe_down_f16.wgsl"),
+                    ),
+                    GpuWeightFormat::F32 => (
+                        include_str!("shaders/moe_gate_up_f32.wgsl"),
+                        include_str!("shaders/moe_down_f32.wgsl"),
+                    ),
+                    GpuWeightFormat::Q8_0 => (
+                        include_str!("shaders/moe_gate_up_q8.wgsl"),
+                        include_str!("shaders/moe_down_q8.wgsl"),
+                    ),
+                };
+                (
+                    make_pipeline_entry(device, &layout, "loki-moe-gate-up", gate_up_src, "main"),
+                    make_pipeline_entry(device, &layout, "loki-moe-down", down_src, "main"),
+                )
+            }
+            ExpertStorageMode::Raw(kind) => (
+                make_pipeline_entry(
+                    device,
+                    &layout,
+                    "loki-moe-gate-up",
+                    raw_shader_source(kind.gate_ty),
+                    "gate_up",
+                ),
+                make_pipeline_entry(
+                    device,
+                    &layout,
+                    "loki-moe-down",
+                    raw_shader_source(kind.down_ty),
+                    "down",
+                ),
             ),
         };
         let pipelines = MoePipelines {
-            gate_up: make_pipeline(device, &layout, "loki-moe-gate-up", gate_up_src),
-            down: make_pipeline(device, &layout, "loki-moe-down", down_src),
+            gate_up: gate_up_pipeline,
+            down: down_pipeline,
             combine: make_pipeline(
                 device,
                 &layout,
@@ -898,14 +1014,23 @@ impl GpuRunner {
                 let expert = (miss.key % n_expert as u32) as usize;
                 let pack_result = (|| -> Result<(), EngineError> {
                     let tensors = expert_tensors(&shared_moe.source, source_layer)?;
-                    pack_expert(
-                        cfg,
-                        shared.weight_format,
-                        &layout,
-                        expert,
-                        &tensors,
-                        &mut cache_state.pack_scratch,
-                    )
+                    match layout.storage {
+                        ExpertStorageMode::Packed(fmt) => pack_expert(
+                            cfg,
+                            fmt,
+                            &layout,
+                            expert,
+                            &tensors,
+                            &mut cache_state.pack_scratch,
+                        ),
+                        ExpertStorageMode::Raw(_) => copy_expert_raw(
+                            cfg,
+                            &layout,
+                            expert,
+                            &tensors,
+                            &mut cache_state.pack_scratch,
+                        ),
+                    }
                 })();
                 if let Err(err) = pack_result {
                     let msg = err.to_string();
@@ -938,26 +1063,56 @@ impl GpuRunner {
                 let down_off = up_off.checked_add(layout.up_words).ok_or_else(|| {
                     EngineError::Inference("MoE slot word offset overflow".into())
                 })?;
-                let gu = MoeGateUpParams::new(
-                    ffe as u32,
-                    e as u32,
-                    in_off,
-                    gate_off,
-                    up_off,
-                    group.pair_start,
-                    group.pair_len,
-                );
                 let gu_off = 2 * j * stride;
-                arena[gu_off..gu_off + MOE_PARAM_BYTES].copy_from_slice(bytemuck::bytes_of(&gu));
-                let dn = MoeDownParams::new(
-                    e as u32,
-                    ffe as u32,
-                    down_off,
-                    group.pair_start,
-                    group.pair_len,
-                );
                 let dn_off = (2 * j + 1) * stride;
-                arena[dn_off..dn_off + MOE_PARAM_BYTES].copy_from_slice(bytemuck::bytes_of(&dn));
+                match layout.storage {
+                    ExpertStorageMode::Packed(_) => {
+                        let gu = MoeGateUpParams::new(
+                            ffe as u32,
+                            e as u32,
+                            in_off,
+                            gate_off,
+                            up_off,
+                            group.pair_start,
+                            group.pair_len,
+                        );
+                        arena[gu_off..gu_off + MOE_PARAM_BYTES]
+                            .copy_from_slice(bytemuck::bytes_of(&gu));
+                        let dn = MoeDownParams::new(
+                            e as u32,
+                            ffe as u32,
+                            down_off,
+                            group.pair_start,
+                            group.pair_len,
+                        );
+                        arena[dn_off..dn_off + MOE_PARAM_BYTES]
+                            .copy_from_slice(bytemuck::bytes_of(&dn));
+                    }
+                    ExpertStorageMode::Raw(_) => {
+                        let gu = MoeRawParams::gate_up(
+                            ffe as u32,
+                            e as u32,
+                            in_off,
+                            gate_off,
+                            up_off,
+                            group.pair_start,
+                            group.pair_len,
+                            layout.row_words_embd,
+                        );
+                        arena[gu_off..gu_off + MOE_PARAM_BYTES]
+                            .copy_from_slice(bytemuck::bytes_of(&gu));
+                        let dn = MoeRawParams::down(
+                            e as u32,
+                            ffe as u32,
+                            down_off,
+                            group.pair_start,
+                            group.pair_len,
+                            layout.row_words_ff,
+                        );
+                        arena[dn_off..dn_off + MOE_PARAM_BYTES]
+                            .copy_from_slice(bytemuck::bytes_of(&dn));
+                    }
+                }
             }
             let nparams = 2 * gcount + usize::from(is_last);
             if is_last {
@@ -1438,6 +1593,31 @@ mod tests {
         gpu_layers: usize,
         cache_bytes: u64,
     ) -> Arc<GpuShared> {
+        moe_shared_storage(
+            gguf,
+            cfg,
+            fmt,
+            ExpertStorageMode::Packed(fmt),
+            kv_type,
+            slots,
+            gpu_layers,
+            cache_bytes,
+        )
+    }
+
+    /// Build a GPU MoE context with an explicit packed/raw expert storage mode
+    /// (dense attention/head weights still use `fmt`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn moe_shared_storage(
+        gguf: &Arc<GgufFile>,
+        cfg: &ModelConfig,
+        fmt: GpuWeightFormat,
+        storage: ExpertStorageMode,
+        kv_type: KvCacheType,
+        slots: usize,
+        gpu_layers: usize,
+        cache_bytes: u64,
+    ) -> Arc<GpuShared> {
         Arc::new(
             GpuShared::new(
                 gguf,
@@ -1450,6 +1630,7 @@ mod tests {
                 None,
                 0x1234_5678_9abc_def0,
                 cache_bytes,
+                Some(storage),
             )
             .unwrap(),
         )
@@ -1530,6 +1711,7 @@ mod tests {
                 None,
                 0x2222_3333_4444_5555,
                 cache_bytes,
+                Some(ExpertStorageMode::Packed(fmt)),
             )
             .unwrap(),
         );
@@ -1910,6 +2092,7 @@ mod tests_more {
                 None,
                 0x3333_4444_5555_6666,
                 full_budget(),
+                Some(ExpertStorageMode::Packed(fmt)),
             )
             .unwrap(),
         );
@@ -2151,6 +2334,7 @@ mod tests_more {
             None,
             1,
             cache_full,
+            Some(ExpertStorageMode::Packed(GpuWeightFormat::F16)),
         )
         .err()
         .expect("expected rejection");
@@ -2175,6 +2359,7 @@ mod tests_more {
             None,
             1,
             cache_full,
+            Some(ExpertStorageMode::Packed(GpuWeightFormat::Q8_0)),
         )
         .err()
         .expect("expected rejection");
@@ -2202,6 +2387,7 @@ mod tests_more {
                 None,
                 1,
                 budget,
+                Some(ExpertStorageMode::Packed(GpuWeightFormat::F16)),
             )
             .err()
             .expect("expected rejection");
@@ -2239,6 +2425,7 @@ mod tests_more {
             Some(&req),
             1,
             cache_full,
+            Some(ExpertStorageMode::Packed(GpuWeightFormat::F16)),
         )
         .err()
         .expect("expected rejection");
@@ -2264,6 +2451,7 @@ mod tests_more {
             None,
             1,
             cache_full,
+            Some(ExpertStorageMode::Packed(GpuWeightFormat::F16)),
         )
         .err()
         .expect("expected rejection");
@@ -2332,12 +2520,22 @@ mod tests_audit {
             uploads: 4,
             uploaded_bytes: 1234,
             waves: 5,
+            storage: Some("raw".into()),
+            expert_format: Some("Q4_K/Q6_K".into()),
+            gate_type: Some("Q4_K".into()),
+            down_type: Some("Q6_K".into()),
+            slot_bytes: Some(4096),
             poisoned: None,
         };
         let healthy = serde_json::to_value(&stats).unwrap();
         assert_eq!(healthy["slots"], 3);
         assert_eq!(healthy["shards"], 2);
         assert_eq!(healthy["uploads"], 4);
+        assert_eq!(healthy["storage"], "raw");
+        assert_eq!(healthy["expert_format"], "Q4_K/Q6_K");
+        assert_eq!(healthy["gate_type"], "Q4_K");
+        assert_eq!(healthy["down_type"], "Q6_K");
+        assert_eq!(healthy["slot_bytes"], 4096);
         assert!(healthy.get("poisoned").is_none());
         let mut bad = stats.clone();
         bad.poisoned = Some("pack failed: boom".into());
@@ -2345,9 +2543,44 @@ mod tests_audit {
         assert_eq!(value["poisoned"], "pack failed: boom");
         let round: MoeCacheStats = serde_json::from_value(value).unwrap();
         assert_eq!(round, bad);
-        // Omitted `poisoned` deserializes as None (legacy shape).
+        // Omitted `poisoned` and new storage fields deserialize as None
+        // (legacy Phase-1 shape).
+        let mut legacy = healthy.clone();
+        for key in [
+            "storage",
+            "expert_format",
+            "gate_type",
+            "down_type",
+            "slot_bytes",
+        ] {
+            legacy.as_object_mut().unwrap().remove(key);
+        }
+        let parsed: MoeCacheStats = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.poisoned, None);
+        assert_eq!(parsed.storage, None);
+        assert_eq!(parsed.expert_format, None);
+        assert_eq!(parsed.gate_type, None);
+        assert_eq!(parsed.down_type, None);
+        assert_eq!(parsed.slot_bytes, None);
+        // Current healthy shape round-trips including optional storage fields.
         let parsed: MoeCacheStats = serde_json::from_value(healthy).unwrap();
         assert_eq!(parsed, stats);
+    }
+
+    #[test]
+    fn moe_raw_params_are_64_bytes_and_match_wgsl_layout() {
+        assert_eq!(size_of::<MoeRawParams>(), 64);
+        assert_eq!(offset_of!(MoeRawParams, rows), 0);
+        assert_eq!(offset_of!(MoeRawParams, cols), 4);
+        assert_eq!(offset_of!(MoeRawParams, gate_off), 8);
+        assert_eq!(offset_of!(MoeRawParams, up_off), 12);
+        assert_eq!(offset_of!(MoeRawParams, pair_start), 16);
+        assert_eq!(offset_of!(MoeRawParams, pair_len), 20);
+        assert_eq!(offset_of!(MoeRawParams, token_ids_off), 24);
+        assert_eq!(offset_of!(MoeRawParams, in_off), 28);
+        assert_eq!(offset_of!(MoeRawParams, out_off), 32);
+        assert_eq!(offset_of!(MoeRawParams, row_words), 36);
+        assert_eq!(offset_of!(MoeRawParams, _p5), 60);
     }
 
     #[test]
@@ -2818,5 +3051,675 @@ mod tests_audit {
         let st = shared.moe_cache_stats().unwrap();
         assert!(st.poisoned.is_some());
         assert_eq!(st.uploads, st.misses);
+    }
+}
+
+#[cfg(test)]
+mod tests_raw {
+    use super::tests::*;
+    use super::*;
+    use crate::config::{KvCacheType, MoeExpertFormat};
+    use crate::forward::Runner;
+    use crate::moe_cache::{
+        resolve_expert_storage, ExpertSlotLayout, ExpertStorageMode, RawExpertKind, RawQuantType,
+    };
+    use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
+    use loki_gguf::GgmlType;
+
+    pub(super) const RAW_CASES: [(&str, GgmlType, GgmlType); 7] = [
+        ("raw-q4k", GgmlType::Q4_K, GgmlType::Q4_K),
+        ("raw-q5k", GgmlType::Q5_K, GgmlType::Q5_K),
+        ("raw-q6k", GgmlType::Q6_K, GgmlType::Q6_K),
+        ("raw-mixed-q4k-q6k", GgmlType::Q4_K, GgmlType::Q6_K),
+        ("raw-q8_0", GgmlType::Q8_0, GgmlType::Q8_0),
+        ("raw-q4_0", GgmlType::Q4_0, GgmlType::Q4_0),
+        ("raw-q5_0", GgmlType::Q5_0, GgmlType::Q5_0),
+    ];
+
+    fn expected_kind(gate: GgmlType, down: GgmlType) -> RawExpertKind {
+        RawExpertKind {
+            gate_ty: RawQuantType::from_ggml(gate).unwrap(),
+            down_ty: RawQuantType::from_ggml(down).unwrap(),
+        }
+    }
+
+    fn top2_margin(v: &[f32]) -> f32 {
+        let mut best = f32::NEG_INFINITY;
+        let mut second = f32::NEG_INFINITY;
+        for &x in v {
+            if x > best {
+                second = best;
+                best = x;
+            } else if x > second {
+                second = x;
+            }
+        }
+        best - second
+    }
+
+    #[test]
+    fn moe_gpu_raw_all_types_solo_cache_invariance_and_cpu_parity() {
+        if skip("moe_gpu_raw_all_types_solo_cache_invariance_and_cpu_parity") {
+            return;
+        }
+        let _serial = GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prompt = prompt_tokens(6);
+        let decode = decode_tokens(6);
+        let kv = KvCacheType::F16;
+        let fmt = GpuWeightFormat::F16;
+        for (tag, gate_ty, down_ty) in RAW_CASES {
+            let spec = TinyMoeSpec::raw_moe("qwen3moe", gate_ty, gate_ty, down_ty);
+            let (gguf, cfg) = write_tiny_moe_model_in_memory(tag, &spec);
+            let gguf = Arc::new(gguf);
+            let storage = resolve_expert_storage(&gguf, &cfg, MoeExpertFormat::Auto, fmt).unwrap();
+            let kind = expected_kind(gate_ty, down_ty);
+            assert_eq!(
+                storage,
+                ExpertStorageMode::Raw(kind),
+                "{tag}: resolved storage"
+            );
+            let layout = ExpertSlotLayout::from_storage(&cfg, storage).unwrap();
+            let packed_layout = ExpertSlotLayout::new(&cfg, fmt).unwrap();
+            assert!(layout.slot_bytes < packed_layout.slot_bytes, "{tag}");
+
+            let full =
+                moe_shared_storage(&gguf, &cfg, fmt, storage, kv, 1, cfg.n_layer, full_budget());
+            let (pre_ref, dec_ref) = run_solo(&full, &prompt, &decode);
+            assert_eq!(pre_ref.len(), cfg.n_vocab, "{tag}");
+            assert!(
+                pre_ref.iter().all(|v| v.is_finite()),
+                "{tag} prefill non-finite"
+            );
+            for (i, row) in dec_ref.iter().enumerate() {
+                assert_eq!(row.len(), cfg.n_vocab);
+                assert!(
+                    row.iter().all(|v| v.is_finite()),
+                    "{tag} decode {i} non-finite"
+                );
+            }
+            let st_full = full.moe_cache_stats().unwrap();
+            assert_eq!(
+                st_full.storage.as_deref(),
+                Some("raw"),
+                "{tag}: {st_full:?}"
+            );
+            assert_eq!(st_full.gate_type.as_deref(), Some(kind.gate_ty.name()));
+            assert_eq!(st_full.down_type.as_deref(), Some(kind.down_ty.name()));
+            assert_eq!(
+                st_full.expert_format.as_deref(),
+                Some(format!("{}/{}", kind.gate_ty.name(), kind.down_ty.name()).as_str())
+            );
+            assert_eq!(st_full.slot_bytes, Some(layout.slot_bytes));
+            assert_eq!(st_full.evictions, 0, "{tag}");
+            assert_eq!(st_full.uploads, st_full.misses);
+            assert_eq!(st_full.uploaded_bytes, st_full.misses * layout.slot_bytes);
+            let keys = (cfg.n_layer * cfg.n_expert) as u32;
+            assert_eq!(st_full.slots, keys);
+
+            // Bit-exact cache invariance: full vs 1 slot and top-k slots.
+            for slots in [1u64, cfg.n_expert_used as u64] {
+                let tiny = moe_shared_storage(
+                    &gguf,
+                    &cfg,
+                    fmt,
+                    storage,
+                    kv,
+                    1,
+                    cfg.n_layer,
+                    layout.slot_bytes * slots,
+                );
+                let (pre, dec) = run_solo(&tiny, &prompt, &decode);
+                assert_bits_eq(&pre, &pre_ref, &format!("{tag} slots={slots} prefill"));
+                for i in 0..dec.len() {
+                    assert_bits_eq(
+                        &dec[i],
+                        &dec_ref[i],
+                        &format!("{tag} slots={slots} decode {i}"),
+                    );
+                }
+                let st = tiny.moe_cache_stats().unwrap();
+                assert_eq!(st.slots as u64, slots, "{tag}");
+                assert!(st.misses > 0 && st.uploads == st.misses, "{tag}: {st:?}");
+                assert!(st.evictions > 0 || slots >= keys as u64, "{tag}: {st:?}");
+                assert_eq!(st.uploaded_bytes, st.misses * layout.slot_bytes);
+            }
+
+            // CPU reference parity on the conditioned tiny fixture.
+            let mut cpu = Runner::new(Arc::clone(&gguf), cfg.clone(), 64, kv).unwrap();
+            let cpu_pre = cpu.prefill_batch(&prompt, 0, true).unwrap().unwrap();
+            let pre_diff = cpu_pre
+                .iter()
+                .zip(pre_ref.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                pre_diff <= 2e-2,
+                "{tag}: raw GPU vs CPU prefill max diff {pre_diff} > 2e-2"
+            );
+            let cpu_pre_argmax = greedy_argmax(&cpu_pre);
+            if cpu_pre_argmax != greedy_argmax(&pre_ref) {
+                assert!(
+                    top2_margin(&cpu_pre) <= 5e-3,
+                    "{tag}: prefill argmax differs without a near tie (margin {})",
+                    top2_margin(&cpu_pre)
+                );
+            }
+            let mut max_dec_diff = 0f32;
+            for (step, &dtok) in decode.iter().enumerate() {
+                let pos = prompt.len() + step;
+                let cl = cpu.forward_token(dtok, pos).unwrap().to_vec();
+                let gl = &dec_ref[step];
+                let d = cl
+                    .iter()
+                    .zip(gl.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max);
+                max_dec_diff = max_dec_diff.max(d);
+                assert!(
+                    d <= 5e-2,
+                    "{tag}: raw GPU vs CPU decode {step} max diff {d} > 5e-2"
+                );
+                let ct = greedy_argmax(&cl);
+                let gt = greedy_argmax(gl);
+                if ct != gt {
+                    let margin = top2_margin(&cl);
+                    assert!(
+                        margin <= 5e-3,
+                        "{tag}: decode {step} argmax differs without a near tie (margin {margin})"
+                    );
+                }
+            }
+            // Greedy-token generation parity: feed the same greedily chosen
+            // tokens to fresh CPU/GPU runners step by step.
+            let mut cpu_g = Runner::new(Arc::clone(&gguf), cfg.clone(), 64, kv).unwrap();
+            let mut gpu_g = full.create_runner(0).unwrap();
+            let cpu_pre_g = cpu_g.prefill_batch(&prompt, 0, true).unwrap().unwrap();
+            let gpu_pre_g = gpu_g.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
+            let cpu_g_pre_argmax = greedy_argmax(&cpu_pre_g);
+            if cpu_g_pre_argmax != greedy_argmax(&gpu_pre_g) {
+                assert!(
+                    top2_margin(&cpu_pre_g) <= 5e-3,
+                    "{tag}: greedy prefill argmax differs without a near tie (margin {})",
+                    top2_margin(&cpu_pre_g)
+                );
+            }
+            let mut tok = cpu_g_pre_argmax;
+            let mut greedy_eq = 0usize;
+            for step in 0..6usize {
+                let pos = prompt.len() + step;
+                let cl = cpu_g.forward_token(tok, pos).unwrap().to_vec();
+                let gl = gpu_g.forward_token(tok, pos).unwrap().to_vec();
+                let d = cl
+                    .iter()
+                    .zip(gl.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0f32, f32::max);
+                assert!(
+                    d <= 5e-2,
+                    "{tag}: greedy parity step {step} max diff {d} > 5e-2"
+                );
+                let ct = greedy_argmax(&cl);
+                let gt = greedy_argmax(&gl);
+                if ct == gt {
+                    greedy_eq += 1;
+                } else {
+                    let margin = top2_margin(&cl);
+                    eprintln!(
+                        "{tag}: near-tie greedy mismatch step {step} (margin {margin}, max diff {d})"
+                    );
+                    assert!(
+                        margin <= 5e-3,
+                        "{tag}: greedy token mismatch at step {step} without a near tie (margin {margin})"
+                    );
+                }
+                tok = ct;
+            }
+            assert!(
+                greedy_eq >= 4,
+                "{tag}: only {greedy_eq}/6 greedy tokens matched"
+            );
+            eprintln!(
+                "{tag}: raw slot {} B vs packed f16 {} B ({:.2}x smaller); CPU parity prefill diff {pre_diff}, decode max {max_dec_diff}, greedy {greedy_eq}/6",
+                layout.slot_bytes,
+                packed_layout.slot_bytes,
+                packed_layout.slot_bytes as f64 / layout.slot_bytes as f64
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests_raw_more {
+    use super::tests::*;
+    use super::tests_raw::RAW_CASES;
+    use super::*;
+    use crate::config::{KvCacheType, MoeExpertFormat};
+    use crate::forward::Runner;
+    use crate::moe_cache::{
+        resolve_expert_storage, ExpertSlotLayout, ExpertStorageMode, RawExpertKind, RawQuantType,
+    };
+    use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
+    use loki_gguf::GgmlType;
+
+    fn raw_kind(gate: GgmlType, down: GgmlType) -> RawExpertKind {
+        RawExpertKind {
+            gate_ty: RawQuantType::from_ggml(gate).unwrap(),
+            down_ty: RawQuantType::from_ggml(down).unwrap(),
+        }
+    }
+
+    fn fixture(
+        tag: &str,
+        gate: GgmlType,
+        down: GgmlType,
+    ) -> (Arc<GgufFile>, ModelConfig, ExpertStorageMode) {
+        let spec = TinyMoeSpec::raw_moe("qwen3moe", gate, gate, down);
+        let (gguf, cfg) = write_tiny_moe_model_in_memory(tag, &spec);
+        let gguf = Arc::new(gguf);
+        let storage =
+            resolve_expert_storage(&gguf, &cfg, MoeExpertFormat::Auto, GpuWeightFormat::F16)
+                .unwrap();
+        assert_eq!(storage, ExpertStorageMode::Raw(raw_kind(gate, down)));
+        (gguf, cfg, storage)
+    }
+
+    fn top2_margin(v: &[f32]) -> f32 {
+        let mut best = f32::NEG_INFINITY;
+        let mut second = f32::NEG_INFINITY;
+        for &x in v {
+            if x > best {
+                second = best;
+                best = x;
+            } else if x > second {
+                second = x;
+            }
+        }
+        best - second
+    }
+
+    #[test]
+    fn moe_gpu_raw_batch_prefill_verify_all_types_and_int8_kv() {
+        if skip("moe_gpu_raw_batch_prefill_verify_all_types_and_int8_kv") {
+            return;
+        }
+        let _serial = GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let fmt = GpuWeightFormat::F16;
+        let prompt = prompt_tokens(40);
+        let decode = decode_tokens(4);
+        let prefix = prompt_tokens(6);
+        let drafts = decode_tokens(8);
+        for (tag, gate_ty, down_ty) in RAW_CASES {
+            let (gguf, cfg, storage) = fixture(tag, gate_ty, down_ty);
+            let layout = ExpertSlotLayout::from_storage(&cfg, storage).unwrap();
+            for kv in [KvCacheType::F16, KvCacheType::Int8] {
+                let full = moe_shared_storage(
+                    &gguf,
+                    &cfg,
+                    fmt,
+                    storage,
+                    kv,
+                    1,
+                    cfg.n_layer,
+                    full_budget(),
+                );
+                let (pre_ref, dec_ref) = run_solo(&full, &prompt, &decode);
+                let tiny = moe_shared_storage(
+                    &gguf,
+                    &cfg,
+                    fmt,
+                    storage,
+                    kv,
+                    1,
+                    cfg.n_layer,
+                    layout.slot_bytes,
+                );
+                let (pre, dec) = run_solo(&tiny, &prompt, &decode);
+                assert_bits_eq(&pre, &pre_ref, &format!("{tag} {kv:?} batch prefill"));
+                for i in 0..dec.len() {
+                    assert_bits_eq(&dec[i], &dec_ref[i], &format!("{tag} {kv:?} decode {i}"));
+                }
+                let st = tiny.moe_cache_stats().unwrap();
+                assert_eq!(st.storage.as_deref(), Some("raw"));
+                assert_eq!(st.slot_bytes, Some(layout.slot_bytes));
+                assert!(st.misses > 0 && st.evictions > 0, "{tag} {kv:?}: {st:?}");
+                assert_eq!(st.uploads, st.misses);
+                assert_eq!(st.uploaded_bytes, st.misses * layout.slot_bytes);
+
+                // Speculative verify rows 1..=8: bit-identical full vs 1 slot.
+                let full_v = moe_shared_storage(
+                    &gguf,
+                    &cfg,
+                    fmt,
+                    storage,
+                    kv,
+                    1,
+                    cfg.n_layer,
+                    full_budget(),
+                );
+                let mut rf = full_v.create_runner(0).unwrap();
+                let rf_pre = rf.prefill_tokens(&prefix, 0, true).unwrap().unwrap();
+                let tiny_v = moe_shared_storage(
+                    &gguf,
+                    &cfg,
+                    fmt,
+                    storage,
+                    kv,
+                    1,
+                    cfg.n_layer,
+                    layout.slot_bytes,
+                );
+                let mut rt = tiny_v.create_runner(0).unwrap();
+                let rt_pre = rt.prefill_tokens(&prefix, 0, true).unwrap().unwrap();
+                assert_bits_eq(&rf_pre, &rt_pre, &format!("{tag} {kv:?} verify prefill"));
+                for b in 1..=8usize {
+                    let rows_f = rf.verify_tokens(&drafts[..b], prefix.len()).unwrap();
+                    let rows_t = rt.verify_tokens(&drafts[..b], prefix.len()).unwrap();
+                    assert_eq!(rows_f.len(), b * cfg.n_vocab);
+                    assert_eq!(rows_t.len(), b * cfg.n_vocab);
+                    assert_bits_eq(&rows_f, &rows_t, &format!("{tag} {kv:?} verify rows={b}"));
+                    rf.rewind(prefix.len());
+                    rt.rewind(prefix.len());
+                }
+                let st_v = tiny_v.moe_cache_stats().unwrap();
+                assert!(
+                    st_v.misses > 0 && st_v.evictions > 0,
+                    "{tag} {kv:?}: {st_v:?}"
+                );
+                assert_eq!(st_v.uploads, st_v.misses);
+            }
+        }
+    }
+
+    #[test]
+    fn moe_gpu_raw_forced_multiwave_and_multishard_all_types() {
+        if skip("moe_gpu_raw_forced_multiwave_and_multishard_all_types") {
+            return;
+        }
+        let _serial = GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let fmt = GpuWeightFormat::F16;
+        let kv = KvCacheType::F16;
+        let prompt = prompt_tokens(14);
+        let decode = decode_tokens(4);
+        for (tag, gate_ty, down_ty) in RAW_CASES {
+            let (gguf, cfg, storage) = fixture(tag, gate_ty, down_ty);
+            let slot = ExpertSlotLayout::from_storage(&cfg, storage)
+                .unwrap()
+                .slot_bytes;
+            let baseline =
+                moe_shared_storage(&gguf, &cfg, fmt, storage, kv, 1, cfg.n_layer, full_budget());
+            let (pre_ref, dec_ref) = run_solo(&baseline, &prompt, &decode);
+            let keys = (cfg.n_layer * cfg.n_expert) as u32;
+            assert_eq!(baseline.moe_cache_stats().unwrap().slots, keys);
+
+            // Forced wave cap 2: full cache and 1-slot cache both bit-exact.
+            let (wave_full, wave_one) = {
+                let _override = TestWaveCapOverride::set(2);
+                let full = moe_shared_storage(
+                    &gguf,
+                    &cfg,
+                    fmt,
+                    storage,
+                    kv,
+                    1,
+                    cfg.n_layer,
+                    full_budget(),
+                );
+                let one = moe_shared_storage(&gguf, &cfg, fmt, storage, kv, 1, cfg.n_layer, slot);
+                (full, one)
+            };
+            assert_eq!(wave_full.moe.as_ref().unwrap().wave_cap, 2, "{tag}");
+            assert_eq!(wave_one.moe.as_ref().unwrap().wave_cap, 1, "{tag}");
+            for (name, shared) in [("wave-full", &wave_full), ("wave-one", &wave_one)] {
+                let (pre, dec) = run_solo(shared, &prompt, &decode);
+                assert_bits_eq(&pre, &pre_ref, &format!("{tag} {name} prefill"));
+                for i in 0..dec.len() {
+                    assert_bits_eq(&dec[i], &dec_ref[i], &format!("{tag} {name} decode {i}"));
+                }
+            }
+            let st_wave = wave_full.moe_cache_stats().unwrap();
+            assert_eq!(st_wave.storage.as_deref(), Some("raw"));
+            assert!(st_wave.uploads == st_wave.misses, "{tag}: {st_wave:?}");
+
+            // Forced 2-slot shards: 5-slot cache -> exact [2,2,1] shards.
+            let (shard_full, shard_mid, shard_one) = {
+                let _override = TestMoeShardCapOverride::set(2);
+                let full = moe_shared_storage(
+                    &gguf,
+                    &cfg,
+                    fmt,
+                    storage,
+                    kv,
+                    1,
+                    cfg.n_layer,
+                    full_budget(),
+                );
+                let mid =
+                    moe_shared_storage(&gguf, &cfg, fmt, storage, kv, 1, cfg.n_layer, 5 * slot);
+                let one = moe_shared_storage(&gguf, &cfg, fmt, storage, kv, 1, cfg.n_layer, slot);
+                (full, mid, one)
+            };
+            let full_plan = &shard_full.moe.as_ref().unwrap().plan;
+            assert_eq!(full_plan.shards, (keys / 2).max(1), "{tag}");
+            assert_eq!(full_plan.shard_slots, vec![2; (keys / 2) as usize], "{tag}");
+            assert_eq!(full_plan.total_bytes, u64::from(keys) * slot, "{tag}");
+            let mid_plan = &shard_mid.moe.as_ref().unwrap().plan;
+            assert_eq!(mid_plan.shards, 3, "{tag}");
+            assert_eq!(mid_plan.shard_slots, vec![2, 2, 1], "{tag}");
+            assert_eq!(mid_plan.total_bytes, 5 * slot, "{tag}");
+            let sizes: Vec<u64> = shard_mid
+                .moe
+                .as_ref()
+                .unwrap()
+                .shards
+                .iter()
+                .map(|b| b.size())
+                .collect();
+            assert_eq!(sizes, vec![2 * slot, 2 * slot, slot], "{tag}");
+            assert_eq!(shard_one.moe.as_ref().unwrap().plan.shards, 1);
+            for (name, shared) in [
+                ("shard-full", &shard_full),
+                ("shard-mid", &shard_mid),
+                ("shard-one", &shard_one),
+            ] {
+                let (pre, dec) = run_solo(shared, &prompt, &decode);
+                assert_bits_eq(&pre, &pre_ref, &format!("{tag} {name} prefill"));
+                for i in 0..dec.len() {
+                    assert_bits_eq(&dec[i], &dec_ref[i], &format!("{tag} {name} decode {i}"));
+                }
+                let st = shared.moe_cache_stats().unwrap();
+                assert_eq!(st.storage.as_deref(), Some("raw"));
+                assert_eq!(st.uploads, st.misses, "{tag} {name}");
+                assert_eq!(st.uploaded_bytes, st.misses * slot);
+            }
+            assert!(shard_mid.moe_cache_stats().unwrap().evictions > 0, "{tag}");
+        }
+    }
+
+    #[test]
+    fn moe_gpu_raw_hybrid_suffix_and_int8_kv_snapshot_roundtrip() {
+        if skip("moe_gpu_raw_hybrid_suffix_and_int8_kv_snapshot_roundtrip") {
+            return;
+        }
+        let _serial = GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Mixed Q4_K gate/up + Q6_K down (target Q4_K_M-style layout).
+        let (gguf, cfg, storage) = fixture("raw-hybrid-snap", GgmlType::Q4_K, GgmlType::Q6_K);
+        let fmt = GpuWeightFormat::F16;
+        let layout = ExpertSlotLayout::from_storage(&cfg, storage).unwrap();
+        let prompt = prompt_tokens(6);
+        let decode = decode_tokens(6);
+        let kv = KvCacheType::F16;
+        let all = moe_shared_storage(&gguf, &cfg, fmt, storage, kv, 1, cfg.n_layer, full_budget());
+        let (pre_ref, _) = run_solo(&all, &prompt, &decode);
+
+        // Hybrid raw suffix: 1 GPU layer (last) + 1 CPU prefix layer.
+        let hybrid = Arc::new(
+            GpuShared::new(
+                &gguf,
+                cfg.clone(),
+                64,
+                fmt,
+                1,
+                kv,
+                1,
+                None,
+                0x7777_8888_9999_aaaa,
+                full_budget(),
+                Some(storage),
+            )
+            .unwrap(),
+        );
+        assert_eq!(hybrid.moe.as_ref().unwrap().plan.layout.storage, storage);
+        let mut cpu = Runner::new(Arc::clone(&gguf), cfg.clone(), 64, kv).unwrap();
+        let mut gpu = hybrid.create_runner(0).unwrap();
+        let prefix_layers = gpu.first_layer();
+        assert_eq!(prefix_layers, 1);
+        let mut h_logits = Vec::new();
+        for (i, &tok) in prompt.iter().enumerate() {
+            let hidden = cpu.forward_prefix_hidden(tok, i, prefix_layers).unwrap();
+            let want = i + 1 == prompt.len();
+            if let Some(l) = gpu.forward_from_hidden(&hidden, i, want).unwrap() {
+                h_logits = l.to_vec();
+            }
+        }
+        assert_eq!(h_logits.len(), cfg.n_vocab);
+        let max_pre = h_logits
+            .iter()
+            .zip(pre_ref.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(max_pre <= 2e-2, "raw hybrid prefill diff {max_pre}");
+        assert_eq!(
+            greedy_argmax(&h_logits),
+            greedy_argmax(&pre_ref),
+            "raw hybrid prefill argmax"
+        );
+        // Greedy-token parity: feed the same greedily chosen tokens to the
+        // hybrid raw suffix runner and an all-GPU raw runner.
+        let mut all_g = all.create_runner(0).unwrap();
+        let all_pre = all_g.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
+        assert_eq!(greedy_argmax(&h_logits), greedy_argmax(&all_pre));
+        let mut tok = greedy_argmax(&h_logits);
+        let mut max_dec = 0f32;
+        for step in 0..6usize {
+            let pos = prompt.len() + step;
+            let hidden = cpu.forward_prefix_hidden(tok, pos, prefix_layers).unwrap();
+            let hl = gpu
+                .forward_from_hidden(&hidden, pos, true)
+                .unwrap()
+                .unwrap()
+                .to_vec();
+            let al = all_g.forward_token(tok, pos).unwrap().to_vec();
+            let d = hl
+                .iter()
+                .zip(al.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            max_dec = max_dec.max(d);
+            assert!(d <= 2e-2, "raw hybrid vs all-GPU step {step} diff {d}");
+            let ht = greedy_argmax(&hl);
+            let at = greedy_argmax(&al);
+            if ht != at {
+                assert!(
+                    top2_margin(&hl) <= 5e-3,
+                    "raw hybrid greedy mismatch at step {step} (margin {})",
+                    top2_margin(&hl)
+                );
+            }
+            tok = ht;
+        }
+        eprintln!("raw mixed hybrid: prefill diff {max_pre}, greedy decode max diff {max_dec}");
+
+        // Raw + int8 KV snapshot restore is bit-exact across shared contexts.
+        let kv_i8 = KvCacheType::Int8;
+        let s0 = moe_shared_storage(
+            &gguf,
+            &cfg,
+            fmt,
+            storage,
+            kv_i8,
+            1,
+            cfg.n_layer,
+            full_budget(),
+        );
+        let mut r0 = s0.create_runner(0).unwrap();
+        let pre0 = r0.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
+        let snap = r0.snapshot_kv_prefix(prompt.len()).unwrap();
+        assert!(!snap.is_empty());
+        let s1 = moe_shared_storage(
+            &gguf,
+            &cfg,
+            fmt,
+            storage,
+            kv_i8,
+            1,
+            cfg.n_layer,
+            full_budget(),
+        );
+        let mut r1 = s1.create_runner(0).unwrap();
+        r1.restore_kv_prefix(prompt.len(), &snap).unwrap();
+        assert_eq!(r1.position(), prompt.len());
+        let next = 37u32;
+        let l0 = r0.forward_token(next, prompt.len()).unwrap().to_vec();
+        let l1 = r1.forward_token(next, prompt.len()).unwrap().to_vec();
+        assert_bits_eq(&l0, &l1, "raw mixed + int8 KV restored runner");
+        assert_eq!(pre0.len(), cfg.n_vocab);
+        assert!(pre0.iter().all(|v| v.is_finite()) && l0.iter().all(|v| v.is_finite()));
+        let st = s1.moe_cache_stats().unwrap();
+        assert_eq!(st.storage.as_deref(), Some("raw"));
+        assert_eq!(st.gate_type.as_deref(), Some("Q4_K"));
+        assert_eq!(st.down_type.as_deref(), Some("Q6_K"));
+        assert_eq!(st.slot_bytes, Some(layout.slot_bytes));
+        // Hybrid raw context also uses raw storage and reports the raw type.
+        let hst = hybrid.moe_cache_stats().unwrap();
+        assert_eq!(hst.storage.as_deref(), Some("raw"));
+        assert_eq!(hst.gate_type.as_deref(), Some("Q4_K"));
+        assert_eq!(hst.down_type.as_deref(), Some("Q6_K"));
+    }
+
+    #[test]
+    fn moe_gpu_raw_poison_failstop() {
+        if skip("moe_gpu_raw_poison_failstop") {
+            return;
+        }
+        let _serial = GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (gguf, cfg, storage) = fixture("raw-poison", GgmlType::Q4_K, GgmlType::Q6_K);
+        let shared = moe_shared_storage(
+            &gguf,
+            &cfg,
+            GpuWeightFormat::F16,
+            storage,
+            KvCacheType::F16,
+            1,
+            cfg.n_layer,
+            full_budget(),
+        );
+        let mut runner = shared.create_runner(0).unwrap();
+        assert!(shared.set_test_moe_pack_failure(Some("injected raw copy failure".into())));
+        let err = runner.prefill_tokens(&[1, 2], 0, false).unwrap_err();
+        assert!(
+            err.to_string().contains("injected raw copy failure"),
+            "{err}"
+        );
+        let st = shared.moe_cache_stats().unwrap();
+        assert_eq!(st.storage.as_deref(), Some("raw"));
+        assert!(st
+            .poisoned
+            .as_deref()
+            .is_some_and(|m| m.contains("injected raw copy failure")));
+        shared.clear_test_moe_pack_failure();
+        // Poison is fail-stop: later calls reject before encoding/KV mutation.
+        let err = runner.forward_token(3, 0).unwrap_err();
+        assert!(err.to_string().contains("poisoned"), "{err}");
+        assert_eq!(runner.position(), 0);
     }
 }

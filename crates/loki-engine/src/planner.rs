@@ -20,7 +20,8 @@
 
 use loki_gguf::{GgufFile, TensorInfo};
 
-use crate::config::{GpuWeightFormat, KvCacheType, ModelConfig};
+use crate::config::{GpuWeightFormat, KvCacheType, ModelConfig, MoeExpertFormat};
+use crate::moe_cache::{ExpertSlotLayout, ExpertStorageMode};
 use crate::weights::layer_flags;
 use crate::EngineError;
 
@@ -180,6 +181,9 @@ pub struct GpuPlan {
     /// Expert-cache reserve included in `total_bytes` for cache-aware MoE
     /// plans (`None` for dense plans or Auto plans that chose 0 GPU layers).
     pub moe_cache_bytes: Option<u64>,
+    /// Resolved MoE expert storage mode (packed GPU format or raw GGML types),
+    /// carried from `plan_moe_gpu_layers_with_format` to GPU initialization.
+    pub moe_storage: Option<ExpertStorageMode>,
 }
 
 impl GpuPlan {
@@ -217,6 +221,9 @@ impl GpuPlan {
         );
         if let Some(cache) = self.moe_cache_bytes {
             s.push_str(&format!(", moe cache {}", Self::mib(cache)));
+        }
+        if let Some(ExpertStorageMode::Raw(kind)) = self.moe_storage {
+            s.push_str(&format!(", moe experts raw {}", kind.label()));
         }
         if let Some(next) = self.next_total_bytes {
             s.push_str(&format!(
@@ -366,6 +373,7 @@ pub fn plan_from_components(input: &GpuPlanInput) -> Result<GpuPlan, EngineError
         kv_type: input.kv_type,
         weight_format: input.weight_format,
         moe_cache_bytes: None,
+        moe_storage: None,
     })
 }
 
@@ -768,6 +776,7 @@ pub fn plan_moe_from_components(
         kv_type: input.kv_type,
         weight_format: input.weight_format,
         moe_cache_bytes: (chosen > 0).then_some(chosen_cache),
+        moe_storage: None,
     };
     Ok(MoeAutoPlan {
         plan,
@@ -776,6 +785,10 @@ pub fn plan_moe_from_components(
 }
 
 /// Cache-aware MoE `--gpu-layers auto` planner for a real GGUF model.
+///
+/// Uses the default `--moe-expert-format auto` (raw GGML storage when all
+/// layers are supported/block-aligned, else packed `weight_format`). Use
+/// [`plan_moe_gpu_layers_with_format`] to request an explicit expert format.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_moe_gpu_layers(
     gguf: &GgufFile,
@@ -787,14 +800,44 @@ pub fn plan_moe_gpu_layers(
     budget_mib: u64,
     requested_mib: Option<u64>,
 ) -> Result<MoeAutoPlan, EngineError> {
+    plan_moe_gpu_layers_with_format(
+        gguf,
+        cfg,
+        capacity,
+        slots,
+        weight_format,
+        kv_type,
+        budget_mib,
+        requested_mib,
+        MoeExpertFormat::Auto,
+    )
+}
+
+/// Format-aware cache-aware MoE `--gpu-layers auto` planner. Resolves the
+/// requested expert storage mode from the GGUF tensor types, sizes the expert
+/// cache from the resulting slot bytes (raw slots are smaller), and records
+/// the resolved mode in `plan.moe_storage`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_moe_gpu_layers_with_format(
+    gguf: &GgufFile,
+    cfg: &ModelConfig,
+    capacity: usize,
+    slots: usize,
+    weight_format: GpuWeightFormat,
+    kv_type: KvCacheType,
+    budget_mib: u64,
+    requested_mib: Option<u64>,
+    moe_expert_format: MoeExpertFormat,
+) -> Result<MoeAutoPlan, EngineError> {
     if !cfg.is_moe() {
         return Err(EngineError::Inference(
             "MoE GPU layer planning requires a MoE model (n_expert > 0)".into(),
         ));
     }
     let budget_bytes = budget_bytes_from_mib(budget_mib)?;
-    let layout = crate::moe_cache::ExpertSlotLayout::new(cfg, weight_format)
-        .map_err(EngineError::Inference)?;
+    let storage =
+        crate::moe_cache::resolve_expert_storage(gguf, cfg, moe_expert_format, weight_format)?;
+    let layout = ExpertSlotLayout::from_storage(cfg, storage).map_err(EngineError::Inference)?;
     let input = build_input(
         gguf,
         cfg,
@@ -804,7 +847,9 @@ pub fn plan_moe_gpu_layers(
         kv_type,
         budget_bytes,
     )?;
-    plan_moe_from_components(&input, layout.slot_bytes, cfg.n_expert, requested_mib)
+    let mut mp = plan_moe_from_components(&input, layout.slot_bytes, cfg.n_expert, requested_mib)?;
+    mp.plan.moe_storage = Some(storage);
+    Ok(mp)
 }
 
 /// Compute and validate the GPU expert-cache byte budget for a MoE model with
@@ -830,6 +875,37 @@ pub fn plan_moe_cache_bytes(
     budget_mib: u64,
     requested_mib: Option<u64>,
 ) -> Result<u64, EngineError> {
+    plan_moe_cache_bytes_with_format(
+        gguf,
+        cfg,
+        capacity,
+        slots,
+        weight_format,
+        kv_type,
+        gpu_layers,
+        budget_mib,
+        requested_mib,
+        MoeExpertFormat::Auto,
+    )
+}
+
+/// Format-aware variant of [`plan_moe_cache_bytes`]: resolves
+/// `--moe-expert-format` from the GGUF tensor types and sizes the cache budget
+/// with the selected storage's slot bytes (raw GGML slots are smaller than
+/// packed dense formats).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_moe_cache_bytes_with_format(
+    gguf: &GgufFile,
+    cfg: &ModelConfig,
+    capacity: usize,
+    slots: usize,
+    weight_format: GpuWeightFormat,
+    kv_type: KvCacheType,
+    gpu_layers: usize,
+    budget_mib: u64,
+    requested_mib: Option<u64>,
+    moe_expert_format: MoeExpertFormat,
+) -> Result<u64, EngineError> {
     if !cfg.is_moe() {
         return Err(EngineError::Inference(
             "MoE expert cache planning requires a MoE model (n_expert > 0)".into(),
@@ -841,8 +917,9 @@ pub fn plan_moe_cache_bytes(
             cfg.n_layer
         )));
     }
-    let layout = crate::moe_cache::ExpertSlotLayout::new(cfg, weight_format)
-        .map_err(EngineError::Inference)?;
+    let storage =
+        crate::moe_cache::resolve_expert_storage(gguf, cfg, moe_expert_format, weight_format)?;
+    let layout = ExpertSlotLayout::from_storage(cfg, storage).map_err(EngineError::Inference)?;
     let slot_bytes = layout.slot_bytes;
     // Validate the budget even for explicit cache overrides (0 is rejected).
     let budget_bytes = budget_bytes_from_mib(budget_mib)?;
@@ -1702,6 +1779,195 @@ mod tests {
         assert_eq!(
             base.decode_scratch_per_slot - zero.decode_scratch_per_slot,
             (topk_base - 1) * per_topk
+        );
+    }
+
+    #[test]
+    fn planner_moe_raw_expert_format_uses_raw_slot_bytes_and_breakdown() {
+        use crate::moe_cache::{RawExpertKind, RawQuantType};
+        use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
+        let spec = TinyMoeSpec::raw_moe("qwen3moe", GgmlType::Q4_K, GgmlType::Q4_K, GgmlType::Q6_K);
+        let (gguf, cfg) = write_tiny_moe_model_in_memory("planner-moe-raw", &spec);
+        let budget_mib = 64u64;
+        let raw_kind = RawExpertKind {
+            gate_ty: RawQuantType::Q4_K,
+            down_ty: RawQuantType::Q6_K,
+        };
+        let raw_storage = ExpertStorageMode::Raw(raw_kind);
+        let raw_slot = ExpertSlotLayout::from_storage(&cfg, raw_storage)
+            .unwrap()
+            .slot_bytes;
+        let packed_slot = ExpertSlotLayout::new(&cfg, GpuWeightFormat::F16)
+            .unwrap()
+            .slot_bytes;
+        assert_eq!(raw_slot, 128_000);
+        assert_eq!(packed_slot, 393_216);
+        let keys = (cfg.n_layer * cfg.n_expert) as u64;
+
+        // Auto selects raw for Q4_K gate/up + Q6_K down; the default cache is
+        // capped at keys * raw_slot, and the breakdown names the raw types.
+        let auto = plan_moe_gpu_layers_with_format(
+            &gguf,
+            &cfg,
+            64,
+            1,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            budget_mib,
+            None,
+            MoeExpertFormat::Auto,
+        )
+        .unwrap();
+        assert_eq!(auto.plan.moe_storage, Some(raw_storage));
+        assert_eq!(auto.plan.gpu_layers, cfg.n_layer);
+        assert_eq!(auto.cache_bytes, keys * raw_slot);
+        assert_eq!(auto.plan.moe_cache_bytes, Some(keys * raw_slot));
+        assert!(auto.plan.total_bytes <= budget_mib * MIB);
+        let breakdown = auto.plan.breakdown();
+        assert!(breakdown.contains("moe cache"), "{breakdown}");
+        assert!(
+            breakdown.contains("moe experts raw Q4_K/Q6_K"),
+            "{breakdown}"
+        );
+        let raw_total = auto.plan.total_bytes;
+
+        // Explicit packed f16 forces the packed slot size and omits raw text.
+        let packed = plan_moe_gpu_layers_with_format(
+            &gguf,
+            &cfg,
+            64,
+            1,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            budget_mib,
+            None,
+            MoeExpertFormat::F16,
+        )
+        .unwrap();
+        assert_eq!(
+            packed.plan.moe_storage,
+            Some(ExpertStorageMode::Packed(GpuWeightFormat::F16))
+        );
+        assert_eq!(packed.cache_bytes, keys * packed_slot);
+        assert!(packed.cache_bytes > auto.cache_bytes);
+        assert!(packed.plan.total_bytes > raw_total);
+        assert!(!packed.plan.breakdown().contains("moe experts raw"));
+
+        // Explicit Q8_0 packed format forces packed q8_0 slots.
+        let packed_q8 = plan_moe_gpu_layers_with_format(
+            &gguf,
+            &cfg,
+            64,
+            1,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            budget_mib,
+            None,
+            MoeExpertFormat::Q8_0,
+        )
+        .unwrap();
+        assert_eq!(
+            packed_q8.plan.moe_storage,
+            Some(ExpertStorageMode::Packed(GpuWeightFormat::Q8_0))
+        );
+        assert!(packed_q8.cache_bytes > auto.cache_bytes);
+
+        // Fixed-plan cache sizing also uses raw slot bytes.
+        let auto_fixed = plan_moe_cache_bytes_with_format(
+            &gguf,
+            &cfg,
+            64,
+            1,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            cfg.n_layer,
+            budget_mib,
+            None,
+            MoeExpertFormat::Auto,
+        )
+        .unwrap();
+        assert_eq!(auto_fixed, keys * raw_slot);
+        let packed_fixed = plan_moe_cache_bytes_with_format(
+            &gguf,
+            &cfg,
+            64,
+            1,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            cfg.n_layer,
+            budget_mib,
+            None,
+            MoeExpertFormat::F16,
+        )
+        .unwrap();
+        assert_eq!(packed_fixed, keys * packed_slot);
+
+        // Raw storage needs only ~1.1 MiB here; a budget between raw and
+        // packed key-space caps keeps all keys in raw but only some in packed.
+        let budget_mib = 4u64;
+        let raw_4 = plan_moe_gpu_layers_with_format(
+            &gguf,
+            &cfg,
+            64,
+            1,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            budget_mib,
+            None,
+            MoeExpertFormat::Auto,
+        )
+        .unwrap();
+        let packed_4 = plan_moe_gpu_layers_with_format(
+            &gguf,
+            &cfg,
+            64,
+            1,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            budget_mib,
+            None,
+            MoeExpertFormat::F16,
+        )
+        .unwrap();
+        assert!(raw_4.plan.gpu_layers >= packed_4.plan.gpu_layers);
+        assert_eq!(raw_4.plan.moe_storage, Some(raw_storage));
+        assert_eq!(
+            packed_4.plan.moe_storage,
+            Some(ExpertStorageMode::Packed(GpuWeightFormat::F16))
+        );
+        assert!(raw_4.cache_bytes > 0 && raw_4.cache_bytes <= keys * raw_slot);
+        assert!(packed_4.cache_bytes > 0 && packed_4.cache_bytes <= keys * packed_slot);
+
+        // Explicit Raw errors on an F32-source fixture; Auto falls back.
+        let (f32_gguf, f32_cfg) = tiny_moe_fixture("planner-moe-raw-fallback");
+        let err = plan_moe_gpu_layers_with_format(
+            &f32_gguf,
+            &f32_cfg,
+            64,
+            1,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            budget_mib,
+            None,
+            MoeExpertFormat::Raw,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--moe-expert-format raw"), "{err}");
+        let packed_auto = plan_moe_gpu_layers_with_format(
+            &f32_gguf,
+            &f32_cfg,
+            64,
+            1,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            budget_mib,
+            None,
+            MoeExpertFormat::Auto,
+        )
+        .unwrap();
+        assert_eq!(
+            packed_auto.plan.moe_storage,
+            Some(ExpertStorageMode::Packed(GpuWeightFormat::F16))
         );
     }
 }

@@ -1279,6 +1279,9 @@ pub(crate) struct GpuShared {
     paged: Option<paged::PagedKv>,
     /// Shared MoE expert cache and routing state (present iff `cfg.is_moe()`).
     moe: Option<GpuMoe>,
+    /// Resolved expert storage mode for MoE contexts (packed format or raw
+    /// GGML types); `None` for dense models.
+    moe_storage: Option<crate::moe_cache::ExpertStorageMode>,
 }
 
 /// Per-sequence GPU state: KV cache, activation scratch, uniform state and bind groups.
@@ -1548,6 +1551,16 @@ fn make_pipeline(
     label: &str,
     source: &str,
 ) -> wgpu::ComputePipeline {
+    make_pipeline_entry(device, layout, label, source, "main")
+}
+
+fn make_pipeline_entry(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    label: &str,
+    source: &str,
+    entry_point: &str,
+) -> wgpu::ComputePipeline {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -1556,7 +1569,7 @@ fn make_pipeline(
         label: Some(label),
         layout: Some(layout),
         module: &module,
-        entry_point: "main",
+        entry_point,
         compilation_options: Default::default(),
     })
 }
@@ -2455,6 +2468,7 @@ impl GpuShared {
         paging: Option<&KvPagingRequest>,
         fingerprint: u64,
         moe_cache_bytes: u64,
+        moe_storage: Option<crate::moe_cache::ExpertStorageMode>,
     ) -> Result<Self, String> {
         let weight_f16 = weight_format == GpuWeightFormat::F16;
         let weight_q8 = weight_format == GpuWeightFormat::Q8_0;
@@ -3138,16 +3152,22 @@ impl GpuShared {
             coord: None,
             paged,
             moe: None,
+            moe_storage: None,
         };
         if shared.cfg.is_moe() {
+            let storage = moe_storage.ok_or_else(|| {
+                "internal error: GPU MoE storage mode was not resolved before initialization"
+                    .to_string()
+            })?;
             let moe = GpuMoe::new(
                 &shared.device,
                 &shared.cfg,
-                shared.weight_format,
+                storage,
                 num_layers,
                 moe_cache_bytes,
                 Arc::clone(gguf),
             )?;
+            shared.moe_storage = Some(storage);
             shared.moe = Some(moe);
         }
         shared.try_enable_md();
@@ -6366,6 +6386,7 @@ pub(crate) fn create_gpu_runners(
     paging: Option<&KvPagingRequest>,
     fingerprint: u64,
     moe_cache_bytes: u64,
+    moe_storage: Option<crate::moe_cache::ExpertStorageMode>,
 ) -> Result<(Vec<GpuRunner>, String), String> {
     create_gpu_runners_partial(
         gguf,
@@ -6378,6 +6399,7 @@ pub(crate) fn create_gpu_runners(
         paging,
         fingerprint,
         moe_cache_bytes,
+        moe_storage,
     )
 }
 
@@ -6394,6 +6416,7 @@ pub(crate) fn create_gpu_runners_partial(
     paging: Option<&KvPagingRequest>,
     fingerprint: u64,
     moe_cache_bytes: u64,
+    moe_storage: Option<crate::moe_cache::ExpertStorageMode>,
 ) -> Result<(Vec<GpuRunner>, String), String> {
     if gpu_layers == 0 || gpu_layers > cfg.n_layer {
         return Err(format!(
@@ -6413,6 +6436,7 @@ pub(crate) fn create_gpu_runners_partial(
         paging,
         fingerprint,
         moe_cache_bytes,
+        moe_storage,
     )?);
     let mut label = if let Some(paged) = shared.paged.as_ref() {
         let pool_bytes = u64::from(paged.pool_pages) * u64::from(paged.layout.page_bytes);
@@ -6436,6 +6460,13 @@ pub(crate) fn create_gpu_runners_partial(
         shared.adapter_label.clone()
     };
     if let Some(moe) = shared.moe.as_ref() {
+        if let crate::moe_cache::ExpertStorageMode::Raw(kind) = moe.plan.layout.storage {
+            label.push_str(&format!(
+                ", moe experts raw {} ({} B/slot)",
+                kind.label(),
+                moe.plan.layout.slot_bytes
+            ));
+        }
         label.push_str(&format!(
             ", moe expert cache {} slots / {} shards ({} KiB)",
             moe.plan.total_slots,
@@ -7106,6 +7137,7 @@ mod tests {
                 paging,
                 0x1234_5678_9abc_def0,
                 0,
+                None,
             )
             .unwrap(),
         )
@@ -7500,6 +7532,7 @@ mod tests {
             Some(&req),
             0x1111_2222_3333_4444,
             0,
+            None,
         )
         .unwrap();
         let paged = shared.paged.as_ref().unwrap();

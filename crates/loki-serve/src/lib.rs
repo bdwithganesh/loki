@@ -250,6 +250,7 @@ pub fn load_engine(
             kv_pool_mib: None,
             kv_page_kib: None,
             moe_expert_cache_mib: None,
+            moe_expert_format: loki_engine::MoeExpertFormat::Auto,
         },
     )
 }
@@ -285,6 +286,7 @@ mod tests {
             kv_pool_mib: None,
             kv_page_kib: None,
             moe_expert_cache_mib: None,
+            moe_expert_format: loki_engine::MoeExpertFormat::Auto,
         })
     }
 
@@ -577,6 +579,7 @@ mod tests {
             kv_pool_mib: None,
             kv_page_kib: None,
             moe_expert_cache_mib: None,
+            moe_expert_format: loki_engine::MoeExpertFormat::Auto,
         }
     }
 
@@ -613,6 +616,7 @@ mod tests {
             kv_pool_mib: None,
             kv_page_kib: None,
             moe_expert_cache_mib: None,
+            moe_expert_format: loki_engine::MoeExpertFormat::Auto,
         };
         let cpu_engine = Engine::load(&model, cpu_options).unwrap();
         let cpu_cfg = ServerConfig {
@@ -664,6 +668,7 @@ mod tests {
             kv_pool_mib: Some(1),
             kv_page_kib: Some(4),
             moe_expert_cache_mib: None,
+            moe_expert_format: loki_engine::MoeExpertFormat::Auto,
         };
         match Engine::load(&model, gpu_options) {
             Ok(gpu_engine) => {
@@ -893,6 +898,7 @@ mod tests {
             kv_pool_mib: None,
             kv_page_kib: None,
             moe_expert_cache_mib: Some(1),
+            moe_expert_format: loki_engine::MoeExpertFormat::Auto,
         };
 
         // CPU MoE engine: /props has no moe_cache (and no kv_paging).
@@ -904,6 +910,7 @@ mod tests {
             context_size: Some(64),
             gpu_layers: GpuLayers::Fixed(0),
             moe_expert_cache_mib: None,
+            moe_expert_format: loki_engine::MoeExpertFormat::Auto,
             ..config_for_test(&model, Device::Cpu)
         };
         let cpu_state = AppState::new(cpu_cfg);
@@ -945,6 +952,7 @@ mod tests {
                 let gpu_cfg = ServerConfig {
                     context_size: Some(64),
                     moe_expert_cache_mib: Some(1),
+                    moe_expert_format: loki_engine::MoeExpertFormat::Auto,
                     ..config_for_test(&model, Device::Gpu)
                 };
                 let gpu_state = AppState::new(gpu_cfg);
@@ -966,6 +974,11 @@ mod tests {
                 assert_eq!(mc["slots"], 16);
                 assert_eq!(mc["shards"], 1);
                 assert_eq!(mc["keys"], 16);
+                assert_eq!(mc["storage"], "packed");
+                assert_eq!(mc["expert_format"], "f16");
+                assert_eq!(mc["slot_bytes"], stats.slot_bytes.unwrap());
+                assert!(mc.get("gate_type").is_none());
+                assert!(mc.get("down_type").is_none());
                 assert_eq!(mc["uploads"], 0);
                 assert!(mc["poisoned"].is_null());
                 assert!(v.get("kv_paging").is_none());

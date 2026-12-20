@@ -17,12 +17,31 @@ for `qwen3moe`/`mixtral` plus a host-authoritative LRU GPU expert cache (`--moe-
 sharded pool, wave pinning, pack-from-mmap on misses, `/props` `moe_cache`), verified bit-exactly
 on synthetic tiny MoE fixtures for f16/f32/q8_0 GPU formats (F32/Q8_0/Q4_K sources), f16/int8 KV,
 solo decode, chunked batch prefill, speculative verify rows, hybrid suffix, multi-slot + prompt
-cache/snapshot. Still deferred for real targets: raw K-quant WGSL expert kernels, device-side
-routing/resident fast path, prefetch/prediction, disk expert tier, CPU MoE optimizations, and
-real-arch adapters (shared experts, sigmoid/group routing, MLA, dense lead layers, per-layer
-expert widths). MoE + paged KV is rejected in Phase 1. The model files are still not downloaded,
+cache/snapshot. Still deferred for real targets after Phase 2A below: raw WGSL expert kernels for
+other GGML types, device-side routing/resident fast path, prefetch/prediction, disk expert tier,
+CPU MoE optimizations, and real-arch adapters (shared experts, sigmoid/group routing, MLA, dense
+lead layers, per-layer expert widths). MoE + paged KV is rejected in Phase 1/2A. The model files
+are still not downloaded,
 so format/arch inspection remains the first step below. Attention/KV, tokenizer and quant-type support for each specific arch follow once
 the real files are inspected.
+
+**Update - Phase 2A raw GGML expert storage landed on branch `feat/moe-rawquant` (see
+`docs/MOE_GPU.md`):** `--moe-expert-format auto|raw|f16|f32|q8_0` selects raw GGML expert pool slots
+(`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q4_0`, `Q5_0`; gate/up same type, down any supported raw type,
+e.g. Q4_K_M gate/up `Q4_K` + down `Q6_K`) copied verbatim from the GGUF mmap and decoded by
+`moe_raw_*` WGSL `gate_up`/`down` kernels. Planner/cache budgets use raw slot bytes (mixed
+Q4_K/Q6_K fixture: 128000 B vs 393216 B packed f16 at e=ffe=256, 3.07x smaller; Q4_K 3.56x, Q6_K
+2.42x, Q8_0 1.88x, Q4_0 3.56x, Q5_0 2.91x); labels/breakdown and `/props` `moe_cache`
+(`storage`, `expert_format`, `gate_type`, `down_type`, `slot_bytes`) report the mode. `auto` falls
+back to packed `--gpu-weights` for unsupported/misaligned/mixed-layout experts; explicit `raw`
+errors clearly. Verified on synthetic fixtures (all six raw types + mixed Q4_K/Q6_K: bit-exact
+cache invariance full vs tiny/topk, batch prefill/verify with f16/int8 KV, forced multi-wave and
+`[2,2,1]` multi-shard, int8 KV snapshot, hybrid suffix, poison fail-stop, CPU parity; engine Auto raw
+vs explicit packed labels/stats). Still deferred: raw kernels for other GGML types
+(Q2_K/Q3_K/Q4_1/Q5_1/IQ*/etc.), real model downloads/benchmarks, device-side routing/resident fast
+path, expert prefetch/disk tier, CPU MoE optimizations and real-arch adapters (shared experts,
+sigmoid/group routing, MLA, dense lead layers, per-layer expert widths). MoE + paged KV remains
+rejected.
 
 ## Target list
 

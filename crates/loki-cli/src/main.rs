@@ -8,8 +8,8 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use loki::engine::{
     ChatMessage, ChatOptions, Device, Engine, EngineOptions, GenerateRequest, GenerationOutput,
-    GenerationStats, GpuLayers, GpuWeightFormat, KvCacheType, SamplingParams, SpeculativeMode,
-    StreamEvent, DEFAULT_DRAFT_MAX, SPEC_MAX_DRAFTS,
+    GenerationStats, GpuLayers, GpuWeightFormat, KvCacheType, MoeExpertFormat, SamplingParams,
+    SpeculativeMode, StreamEvent, DEFAULT_DRAFT_MAX, SPEC_MAX_DRAFTS,
 };
 use loki::gguf::{quantize_gguf, GgmlType, QuantRecipe, QuantTarget, QuantizeOptions};
 use loki::registry;
@@ -101,6 +101,15 @@ struct Cli {
         value_name = "MIB"
     )]
     moe_expert_cache_mib: Option<u64>,
+    /// GPU MoE expert storage format: auto (raw GGML blocks when supported/block-aligned, else packed), raw (require raw), or f16/f32/q8_0 (force packed).
+    #[arg(
+        long = "moe-expert-format",
+        global = true,
+        env = "LOKI_MOE_EXPERT_FORMAT",
+        value_enum,
+        default_value = "auto"
+    )]
+    moe_expert_format: CliMoeExpertFormat,
     /// Speculative decoding for greedy requests: auto (prompt-lookup, or the draft model when --draft-model is set), off, prompt (prompt-lookup n-gram drafter), or draft (draft GGUF model, requires --draft-model).
     #[arg(
         long,
@@ -206,7 +215,31 @@ struct RuntimeFlags {
     kv_pool_mib: Option<u64>,
     kv_page_kib: Option<u32>,
     moe_expert_cache_mib: Option<u64>,
+    moe_expert_format: MoeExpertFormat,
     spec: SpecArgs,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+enum CliMoeExpertFormat {
+    #[default]
+    Auto,
+    Raw,
+    F16,
+    F32,
+    #[value(name = "q8_0")]
+    Q8_0,
+}
+
+impl From<CliMoeExpertFormat> for MoeExpertFormat {
+    fn from(value: CliMoeExpertFormat) -> Self {
+        match value {
+            CliMoeExpertFormat::Auto => MoeExpertFormat::Auto,
+            CliMoeExpertFormat::Raw => MoeExpertFormat::Raw,
+            CliMoeExpertFormat::F16 => MoeExpertFormat::F16,
+            CliMoeExpertFormat::F32 => MoeExpertFormat::F32,
+            CliMoeExpertFormat::Q8_0 => MoeExpertFormat::Q8_0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
@@ -741,6 +774,7 @@ fn load_model(path: &Path, ctx: Option<usize>, rt: RuntimeFlags, announce: bool)
             kv_pool_mib: rt.kv_pool_mib,
             kv_page_kib: rt.kv_page_kib,
             moe_expert_cache_mib: rt.moe_expert_cache_mib,
+            moe_expert_format: rt.moe_expert_format,
         },
     )
     .with_context(|| format!("failed to load {}", path.display()))?;
@@ -928,6 +962,7 @@ async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Resu
         kv_pool_mib: rt.kv_pool_mib,
         kv_page_kib: rt.kv_page_kib,
         moe_expert_cache_mib: rt.moe_expert_cache_mib,
+        moe_expert_format: rt.moe_expert_format,
     };
     serve::serve(config).await
 }
@@ -1437,6 +1472,7 @@ async fn main() -> Result<()> {
         kv_pool_mib: cli.kv_pool_mib,
         kv_page_kib: cli.kv_page_kib,
         moe_expert_cache_mib: cli.moe_expert_cache_mib,
+        moe_expert_format: cli.moe_expert_format.into(),
         spec: SpecArgs::off(),
     };
     // Speculative flags are only validated/resolved for commands that load a
@@ -1776,6 +1812,47 @@ mod tests {
                 "value '{bad}' should be rejected"
             );
         }
+    }
+
+    #[test]
+    fn moe_expert_format_flag_parses_defaults_and_rejects_invalid() {
+        let cli = Cli::try_parse_from(["loki", "run", "m"]).unwrap();
+        assert_eq!(cli.moe_expert_format, CliMoeExpertFormat::Auto);
+        assert_eq!(
+            MoeExpertFormat::from(cli.moe_expert_format),
+            MoeExpertFormat::Auto
+        );
+
+        for (value, expected) in [
+            ("auto", MoeExpertFormat::Auto),
+            ("raw", MoeExpertFormat::Raw),
+            ("f16", MoeExpertFormat::F16),
+            ("f32", MoeExpertFormat::F32),
+            ("q8_0", MoeExpertFormat::Q8_0),
+        ] {
+            let cli =
+                Cli::try_parse_from(["loki", "--moe-expert-format", value, "run", "m"]).unwrap();
+            assert_eq!(MoeExpertFormat::from(cli.moe_expert_format), expected);
+            let cli =
+                Cli::try_parse_from(["loki", "serve", "m", "--moe-expert-format", value]).unwrap();
+            assert_eq!(MoeExpertFormat::from(cli.moe_expert_format), expected);
+        }
+        for bad in ["packed", "q4_K", "bogus", ""] {
+            assert!(
+                Cli::try_parse_from(["loki", "--moe-expert-format", bad, "run", "m"]).is_err(),
+                "value '{bad}' should be rejected"
+            );
+        }
+        // Config-level FromStr mirrors the flag values (aliases included).
+        for (value, expected) in [
+            ("auto", MoeExpertFormat::Auto),
+            ("raw", MoeExpertFormat::Raw),
+            ("fp16", MoeExpertFormat::F16),
+            ("q8", MoeExpertFormat::Q8_0),
+        ] {
+            assert_eq!(value.parse::<MoeExpertFormat>().unwrap(), expected);
+        }
+        assert!("bogus".parse::<MoeExpertFormat>().is_err());
     }
 
     #[test]

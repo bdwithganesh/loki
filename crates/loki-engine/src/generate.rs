@@ -11,7 +11,9 @@ use loki_tokenizer::{ModelKind, StreamDecoder, Tokenizer};
 use serde::{Deserialize, Serialize};
 
 use crate::chat::{render_chat_template, ChatMessage, ChatOptions, ThinkChannel, ThinkParser};
-use crate::config::{Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig};
+use crate::config::{
+    Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig, MoeExpertFormat,
+};
 use crate::forward::Runner;
 use crate::grammar::{JsonConstraint, JsonState, JsonTokenMasker};
 use crate::kv_page::{
@@ -86,6 +88,10 @@ pub struct EngineOptions {
     /// budget minus dense weights/KV/scratch; `Some(0)` disables GPU MoE
     /// (Auto falls back to CPU, an explicit GPU device errors).
     pub moe_expert_cache_mib: Option<u64>,
+    /// GPU MoE expert storage format: `Auto` (default) uses raw GGML blocks
+    /// when all layers are supported and block-aligned, else packed
+    /// `gpu_weights`; `Raw` requires raw; `F16`/`F32`/`Q8_0` force packed.
+    pub moe_expert_format: MoeExpertFormat,
 }
 
 impl Default for EngineOptions {
@@ -107,6 +113,7 @@ impl Default for EngineOptions {
             kv_pool_mib: None,
             kv_page_kib: None,
             moe_expert_cache_mib: None,
+            moe_expert_format: MoeExpertFormat::Auto,
         }
     }
 }
@@ -1168,6 +1175,8 @@ fn load_gpu_backends(
     moe_expert_cache_mib: Option<u64>,
     vram_budget_mib: Option<u64>,
     planned_moe_cache_bytes: Option<u64>,
+    moe_expert_format: MoeExpertFormat,
+    moe_storage: Option<crate::moe_cache::ExpertStorageMode>,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let total_layers = config.n_layer;
     let count = match gpu_layers {
@@ -1178,6 +1187,7 @@ fn load_gpu_backends(
         return cpu_backends(gguf, config, capacity, slots, kv_type);
     }
     let mut moe_cache_bytes = 0u64;
+    let mut moe_storage = moe_storage;
     if config.is_moe() {
         if moe_expert_cache_mib == Some(0) {
             return Err(EngineError::Inference(
@@ -1190,10 +1200,18 @@ fn load_gpu_backends(
                     .to_string(),
             ));
         }
+        if moe_storage.is_none() {
+            moe_storage = Some(crate::moe_cache::resolve_expert_storage(
+                gguf,
+                config,
+                moe_expert_format,
+                gpu_weights,
+            )?);
+        }
         let budget_mib = vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB);
         moe_cache_bytes = match planned_moe_cache_bytes {
             Some(bytes) => bytes,
-            None => crate::planner::plan_moe_cache_bytes(
+            None => crate::planner::plan_moe_cache_bytes_with_format(
                 gguf.as_ref(),
                 config,
                 capacity,
@@ -1203,6 +1221,7 @@ fn load_gpu_backends(
                 count,
                 budget_mib,
                 moe_expert_cache_mib,
+                moe_expert_format,
             )?,
         };
     }
@@ -1218,6 +1237,7 @@ fn load_gpu_backends(
             paging,
             fingerprint,
             moe_cache_bytes,
+            moe_storage,
         )
         .map(|(runners, label)| {
             let backends: Vec<RunnerBackend> =
@@ -1247,6 +1267,7 @@ fn load_gpu_backends(
             paging,
             fingerprint,
             moe_cache_bytes,
+            moe_storage,
         )
         .and_then(|(gpu_runners, label)| {
             let cpu_layers = total_layers - count;
@@ -1303,6 +1324,8 @@ fn load_gpu_backends(
     _moe_expert_cache_mib: Option<u64>,
     _vram_budget_mib: Option<u64>,
     _planned_moe_cache_bytes: Option<u64>,
+    _moe_expert_format: MoeExpertFormat,
+    _moe_storage: Option<crate::moe_cache::ExpertStorageMode>,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     if paging.is_some() {
         return Err(EngineError::KvPaging(
@@ -1334,6 +1357,7 @@ fn load_backends(
     paging: Option<&KvPagingRequest>,
     fingerprint: u64,
     moe_expert_cache_mib: Option<u64>,
+    moe_expert_format: MoeExpertFormat,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let slots = slots.max(1);
     // Validate an explicit VRAM budget up front (rejecting 0 and overflow) so
@@ -1354,6 +1378,7 @@ fn load_backends(
     // and `Device::Gpu` can report a clear error when nothing fits.
     let mut plan: Option<crate::planner::GpuPlan> = None;
     let mut planned_moe_cache_bytes: Option<u64> = None;
+    let mut planned_moe_storage: Option<crate::moe_cache::ExpertStorageMode> = None;
     let resolved = match gpu_layers {
         GpuLayers::Auto => {
             let budget_mib = vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB);
@@ -1378,7 +1403,7 @@ fn load_backends(
                         ),
                     ));
                 }
-                let mp = crate::planner::plan_moe_gpu_layers(
+                let mp = crate::planner::plan_moe_gpu_layers_with_format(
                     gguf.as_ref(),
                     config,
                     capacity,
@@ -1387,7 +1412,9 @@ fn load_backends(
                     kv_type,
                     budget_mib,
                     moe_expert_cache_mib,
+                    moe_expert_format,
                 )?;
+                planned_moe_storage = mp.plan.moe_storage;
                 planned_moe_cache_bytes = Some(mp.cache_bytes);
                 mp.plan
             } else {
@@ -1464,9 +1491,17 @@ fn load_backends(
                     ),
                 ));
             }
+            if planned_moe_storage.is_none() {
+                planned_moe_storage = Some(crate::moe_cache::resolve_expert_storage(
+                    gguf,
+                    config,
+                    moe_expert_format,
+                    gpu_weights,
+                )?);
+            }
             if planned_moe_cache_bytes.is_none() {
                 let budget_mib = vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB);
-                planned_moe_cache_bytes = Some(crate::planner::plan_moe_cache_bytes(
+                planned_moe_cache_bytes = Some(crate::planner::plan_moe_cache_bytes_with_format(
                     gguf.as_ref(),
                     config,
                     capacity,
@@ -1476,6 +1511,7 @@ fn load_backends(
                     count,
                     budget_mib,
                     moe_expert_cache_mib,
+                    moe_expert_format,
                 )?);
             }
         }
@@ -1497,6 +1533,8 @@ fn load_backends(
             moe_expert_cache_mib,
             vram_budget_mib,
             planned_moe_cache_bytes,
+            moe_expert_format,
+            planned_moe_storage,
         ),
         Device::Auto => {
             match load_gpu_backends(
@@ -1514,6 +1552,8 @@ fn load_backends(
                 moe_expert_cache_mib,
                 vram_budget_mib,
                 planned_moe_cache_bytes,
+                moe_expert_format,
+                planned_moe_storage,
             ) {
                 Ok(gpu) => Ok(gpu),
                 Err(e) if paging.is_some() => Err(e),
@@ -2093,6 +2133,7 @@ impl Engine {
             paging.as_ref(),
             fingerprint,
             options.moe_expert_cache_mib,
+            options.moe_expert_format,
         )?;
         #[cfg(feature = "gpu")]
         let paging_shared = if paging_requested {
@@ -3441,6 +3482,7 @@ mod tests {
                 kv_pool_mib: None,
                 kv_page_kib: None,
                 moe_expert_cache_mib: None,
+                moe_expert_format: MoeExpertFormat::Auto,
             },
         )
         .unwrap()
@@ -4086,6 +4128,7 @@ mod tests {
                 kv_pool_mib: Some(1),
                 kv_page_kib: None,
                 moe_expert_cache_mib: None,
+                moe_expert_format: MoeExpertFormat::Auto,
             };
             let err = match Engine::load(&model, options) {
                 Ok(_) => panic!("paging unexpectedly loaded for {device}/{gpu_layers}"),
@@ -4129,6 +4172,7 @@ mod tests {
             kv_pool_mib: Some(1),
             kv_page_kib: Some(4),
             moe_expert_cache_mib: None,
+            moe_expert_format: MoeExpertFormat::Auto,
         };
         let engine = match Engine::load(&model, options) {
             Ok(engine) => engine,
@@ -4243,6 +4287,7 @@ mod tests {
             kv_pool_mib: Some(1),
             kv_page_kib: None,
             moe_expert_cache_mib: None,
+            moe_expert_format: MoeExpertFormat::Auto,
         };
         let err = match Engine::load(&model, options) {
             Ok(_) => panic!("--gpu-layers auto must be rejected with KV paging"),
@@ -4276,6 +4321,7 @@ mod tests {
             kv_pool_mib: Some(1),
             kv_page_kib: None,
             moe_expert_cache_mib: None,
+            moe_expert_format: MoeExpertFormat::Auto,
         };
         assert!(validate_paging_options(&fixed).unwrap().is_some());
         fixed.gpu_layers = GpuLayers::All;
@@ -4313,6 +4359,7 @@ mod tests {
             kv_pool_mib: None,
             kv_page_kib: None,
             moe_expert_cache_mib: None,
+            moe_expert_format: MoeExpertFormat::Auto,
         }
     }
 
@@ -5191,5 +5238,216 @@ mod moe_audit_tests {
             .unwrap_err();
         assert!(err.to_string().contains("poisoned"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod moe_raw_audit_tests {
+    use super::tests::{moe_load_err, moe_request, moe_test_options};
+    use super::*;
+    use crate::config::{GpuWeightFormat, MoeExpertFormat};
+    use crate::moe_cache::{ExpertSlotLayout, ExpertStorageMode, RawExpertKind, RawQuantType};
+    use crate::test_support::{write_tiny_moe_model, TinyMoeSpec};
+    use loki_gguf::GgmlType;
+
+    #[test]
+    fn moe_engine_raw_format_rejects_unsupported_experts() {
+        let spec = TinyMoeSpec::small("qwen3moe", GgmlType::F32);
+        let (model, _gguf, _cfg) = write_tiny_moe_model("moe-raw-unsupported", &spec);
+        let base = moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16);
+        let cases = [
+            (
+                "gpu fixed",
+                EngineOptions {
+                    moe_expert_format: MoeExpertFormat::Raw,
+                    moe_expert_cache_mib: Some(2),
+                    ..base.clone()
+                },
+            ),
+            (
+                "auto fixed",
+                EngineOptions {
+                    device: Device::Auto,
+                    gpu_layers: GpuLayers::Fixed(1),
+                    moe_expert_format: MoeExpertFormat::Raw,
+                    moe_expert_cache_mib: Some(2),
+                    ..base.clone()
+                },
+            ),
+            (
+                "auto layers",
+                EngineOptions {
+                    device: Device::Auto,
+                    gpu_layers: GpuLayers::Auto,
+                    moe_expert_format: MoeExpertFormat::Raw,
+                    moe_expert_cache_mib: Some(2),
+                    ..base.clone()
+                },
+            ),
+        ];
+        for (name, options) in cases {
+            let err = moe_load_err(&model, options);
+            assert!(
+                matches!(&err, EngineError::Inference(_)),
+                "{name}: expected Inference error, got {err}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("--moe-expert-format raw"), "{name}: {msg}");
+            assert!(msg.contains("unsupported raw GGML type"), "{name}: {msg}");
+            assert!(msg.contains("F32"), "{name}: {msg}");
+        }
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
+    }
+
+    #[test]
+    fn moe_engine_auto_raw_and_explicit_formats() {
+        if !crate::gpu::gpu_test_available() {
+            eprintln!("skipping moe_engine_auto_raw_and_explicit_formats: no usable wgpu adapter");
+            return;
+        }
+        let _serial = crate::gpu::GPU_MOE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let spec = TinyMoeSpec::raw_moe("qwen3moe", GgmlType::Q4_K, GgmlType::Q4_K, GgmlType::Q6_K);
+        let (model, _gguf, cfg) = write_tiny_moe_model("moe-raw-engine", &spec);
+        let root = model.parent().unwrap().to_path_buf();
+        let kind = RawExpertKind {
+            gate_ty: RawQuantType::Q4_K,
+            down_ty: RawQuantType::Q6_K,
+        };
+        let raw_slot = ExpertSlotLayout::from_storage(&cfg, ExpertStorageMode::Raw(kind))
+            .unwrap()
+            .slot_bytes;
+        let f16_slot = ExpertSlotLayout::new(&cfg, GpuWeightFormat::F16)
+            .unwrap()
+            .slot_bytes;
+        let q8_slot = ExpertSlotLayout::new(&cfg, GpuWeightFormat::Q8_0)
+            .unwrap()
+            .slot_bytes;
+        assert_eq!(raw_slot, 128_000);
+        assert_eq!(f16_slot, 393_216);
+        let keys = (cfg.n_layer * cfg.n_expert) as u32;
+        let cache_bytes = 2 * MIB;
+        let base = EngineOptions {
+            device: Device::Gpu,
+            gpu_layers: GpuLayers::All,
+            moe_expert_cache_mib: Some(2),
+            ..moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16)
+        };
+        let req = moe_request(vec![3, 7, 11, 2, 5, 9], 4);
+
+        // Auto on Q4_K/Q6_K selects raw storage, uses the smaller raw slots,
+        // and names the raw types in the backend label.
+        let auto = Engine::load(&model, base.clone()).unwrap();
+        let auto_label = auto.info().backend.clone();
+        assert!(
+            auto_label.contains("moe experts raw Q4_K/Q6_K"),
+            "{auto_label}"
+        );
+        assert!(auto_label.contains("moe expert cache"), "{auto_label}");
+        let st = auto.moe_cache_stats().unwrap();
+        assert_eq!(st.storage.as_deref(), Some("raw"));
+        assert_eq!(st.expert_format.as_deref(), Some("Q4_K/Q6_K"));
+        assert_eq!(st.gate_type.as_deref(), Some("Q4_K"));
+        assert_eq!(st.down_type.as_deref(), Some("Q6_K"));
+        assert_eq!(st.slot_bytes, Some(raw_slot));
+        let raw_slots = (cache_bytes / raw_slot).min(u64::from(keys)) as u32;
+        assert_eq!(st.slots, raw_slots);
+        assert!(raw_slots > (cache_bytes / f16_slot).min(u64::from(keys)) as u32);
+        let auto_out = auto.generate_text(&req).unwrap();
+        assert_eq!(auto_out.tokens.len(), 4);
+
+        // Explicit raw matches auto raw storage.
+        let raw = Engine::load(
+            &model,
+            EngineOptions {
+                moe_expert_format: MoeExpertFormat::Raw,
+                ..base.clone()
+            },
+        )
+        .unwrap();
+        let raw_st = raw.moe_cache_stats().unwrap();
+        assert_eq!(raw_st.storage.as_deref(), Some("raw"));
+        assert_eq!(raw_st.slot_bytes, Some(raw_slot));
+        let raw_out = raw.generate_text(&req).unwrap();
+        assert_eq!(raw_out.tokens, auto_out.tokens);
+
+        // Explicit f16/q8_0 force the packed Phase-1 path and larger slots.
+        let packed = Engine::load(
+            &model,
+            EngineOptions {
+                moe_expert_format: MoeExpertFormat::F16,
+                ..base.clone()
+            },
+        )
+        .unwrap();
+        let p_label = packed.info().backend.clone();
+        assert!(!p_label.contains("moe experts raw"), "{p_label}");
+        let pst = packed.moe_cache_stats().unwrap();
+        assert_eq!(pst.storage.as_deref(), Some("packed"));
+        assert_eq!(pst.expert_format.as_deref(), Some("f16"));
+        assert_eq!(pst.gate_type, None);
+        assert_eq!(pst.down_type, None);
+        assert_eq!(pst.slot_bytes, Some(f16_slot));
+        assert_eq!(pst.slots, 5); // floor(2 MiB / 393216)
+        let packed_out = packed.generate_text(&req).unwrap();
+        assert_eq!(packed_out.tokens.len(), 4);
+
+        let packed_q8 = Engine::load(
+            &model,
+            EngineOptions {
+                moe_expert_format: MoeExpertFormat::Q8_0,
+                ..base.clone()
+            },
+        )
+        .unwrap();
+        let q8_st = packed_q8.moe_cache_stats().unwrap();
+        assert_eq!(q8_st.storage.as_deref(), Some("packed"));
+        assert_eq!(q8_st.expert_format.as_deref(), Some("q8_0"));
+        assert_eq!(q8_st.slot_bytes, Some(q8_slot));
+        assert!(q8_slot > raw_slot && q8_slot < f16_slot);
+
+        // Fixed layer count (hybrid GPU suffix) also resolves and uses raw
+        // storage.
+        let hybrid = Engine::load(
+            &model,
+            EngineOptions {
+                gpu_layers: GpuLayers::Fixed(1),
+                ..base.clone()
+            },
+        )
+        .unwrap();
+        let h_label = hybrid.info().backend.clone();
+        assert!(h_label.starts_with("hybrid: 1 GPU layers"), "{h_label}");
+        assert!(h_label.contains("moe experts raw Q4_K/Q6_K"), "{h_label}");
+        let hst = hybrid.moe_cache_stats().unwrap();
+        assert_eq!(hst.storage.as_deref(), Some("raw"));
+        assert_eq!(hst.slot_bytes, Some(raw_slot));
+        let h_out = hybrid.generate_text(&req).unwrap();
+        assert_eq!(h_out.tokens.len(), 4);
+
+        // F32-source experts stay on the packed path with Auto.
+        let f32_spec = TinyMoeSpec::small("qwen3moe", GgmlType::F32);
+        let (f32_model, _f32_gguf, f32_cfg) = write_tiny_moe_model("moe-packed-engine", &f32_spec);
+        let f32_slot = ExpertSlotLayout::new(&f32_cfg, GpuWeightFormat::F16)
+            .unwrap()
+            .slot_bytes;
+        let f32_engine = Engine::load(
+            &f32_model,
+            EngineOptions {
+                moe_expert_cache_mib: Some(2),
+                ..moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16)
+            },
+        )
+        .unwrap();
+        let f32_label = f32_engine.info().backend.clone();
+        assert!(!f32_label.contains("moe experts raw"), "{f32_label}");
+        let fst = f32_engine.moe_cache_stats().unwrap();
+        assert_eq!(fst.storage.as_deref(), Some("packed"));
+        assert_eq!(fst.expert_format.as_deref(), Some("f16"));
+        assert_eq!(fst.slot_bytes, Some(f32_slot));
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(f32_model.parent().unwrap());
     }
 }
