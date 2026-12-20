@@ -108,5 +108,19 @@ Planned packaging targets (to refine when we get there):
 
 Also needed for installers: release build/signing/notarization steps (Windows Authenticode,
 Apple codesign/notarize, Linux package signing), CI matrix builds, version metadata, `loki`
-binary + bundled docs/licenses, and install-path smoke tests on each OS. Not started yet —
-only recorded as roadmap.
+binary + bundled docs/licenses, and install-path smoke tests on each OS.
+
+**Update - packaging scaffolding committed (branch `feat/installers`; see `docs/PACKAGING.md`):**
+cross-platform CLI + docs packaging scaffolding now exists: `packaging/windows/`
+(`build-windows.ps1`, `loki.wxs`, `loki.nsi`), `packaging/linux/` (`build-linux.sh`, `loki.spec`,
+`deb-control`), `packaging/macos/` (`build-macos.sh`) and `.github/workflows/release.yml`
+(Windows x64, Linux x86_64, macOS arm64/x86_64; artifacts + SHA256, no release publishing).
+Verified locally on Windows 11 x86_64 GNU: the portable ZIP + SHA256 is built and smoke-tested
+(zip listing/extraction, `loki --version`/`--help`), the script skips missing MSI/NSIS tools
+cleanly, and the PowerShell script parses with 0 errors; the Linux/macOS shell scripts pass
+`bash -n`; the workflow YAML parses. **Not yet built or tested:** MSI (WiX not installed), NSIS
+(`makensis` not installed), `.deb`/`.rpm` (no `dpkg-deb`/`rpmbuild`, no Linux host), `.pkg`/`.dmg`
+(no macOS host), and the CI workflow has not run. Deferred: winget manifest, Homebrew formula,
+AppImage, Inno Setup, Authenticode signing, Apple Developer ID signing/notarization (hooks exposed
+via env vars) and Linux GPG/debsign/rpm-sign, plus install/uninstall tests on real Linux/macOS
+runners.
