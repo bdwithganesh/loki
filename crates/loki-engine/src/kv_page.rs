@@ -4,10 +4,12 @@
 //! - [`KvPageLayout`] derives the page size (a power-of-two number of token
 //!   positions) and the byte layout of one `(slot, gpu_layer, position_block)`
 //!   page, plus canonical `LOKI-KV1` scatter/gather helpers.
-//! - [`KvContainer`] stores logical pages in a 4 KiB-block `loki-io`
-//!   container backend; each page is one multi-block operation (`K` blocks),
-//!   submitted through the native Windows overlapped/IOCP engine when
-//!   available (with a synchronous multi-block fallback).
+//! - [`KvContainer`] stores logical pages in a `loki-io` container backend:
+//!   4 KiB pages use the single-block `IoLink`/`IoBatch` worker pipeline by
+//!   default, while larger pages use one multi-block operation (`K` blocks)
+//!   per page through the native Windows overlapped/IOCP engine when available
+//!   (with a synchronous multi-block fallback); `LOKI_KV_PAGE_IO` selects the
+//!   engine explicitly.
 //! - [`KvPageManager`] is the host-authoritative residency directory: LRU over
 //!   physical pool slots, dirty/disk-valid tracking, page-table updates,
 //!   write-back on eviction, snapshot/restore and statistics.
@@ -19,9 +21,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-#[cfg(test)]
-use loki_io::BlockBackend;
-use loki_io::{AlignedBuffer, Operation, OverlappedEngine, OverlappedFile, OverlappedRequest};
+use loki_io::{
+    finish_batch, submit_batch, AlignedBuffer, AlignedFile, BlockBackend, IoBatch, IoLink,
+    IoRequest, Operation, OverlappedCompletion, OverlappedEngine, OverlappedFile,
+    OverlappedRequest,
+};
 
 use crate::config::{KvCacheType, ModelConfig};
 use crate::EngineError;
@@ -37,13 +41,74 @@ pub const MIN_PAGE_KIB: u32 = 4;
 pub const MAX_PAGE_KIB: u32 = 16 * 1024;
 const BLOCK_SIZE: usize = loki_io::BLOCK_SIZE;
 const NONE: u32 = u32::MAX;
-#[cfg(test)]
 const CONTAINER_QUEUE_DEPTH: usize = 64;
+/// Blocks of page requests submitted per container I/O batch: 512 x 4 KiB =
+/// 2 MiB of page data (`max(1, 512 / blocks_per_page)` pages per chunk).
 const CONTAINER_BATCH_BLOCKS: usize = 512;
 /// Environment variable selecting the paged KV container disk engine:
-/// `auto` (default: native Windows IOCP overlapped I/O with synchronous
-/// fallback) or `sync` (force the synchronous multi-block fallback).
+/// `auto` (default: `iolink` for 4 KiB pages, `overlapped` multi-block for
+/// larger pages), `iolink`, `iocp`/`overlapped`, or `sync`/`sync_fallback`.
+/// Unknown non-empty values fail container creation with a clear error.
 pub(crate) const KV_PAGE_IO_ENV: &str = "LOKI_KV_PAGE_IO";
+
+/// Disk engine selection for the paged KV [`KvContainer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KvContainerEngine {
+    /// Default policy: single-block `IoLink`/`IoBatch` worker pipeline for
+    /// 4 KiB pages (`blocks_per_page == 1`, where the 32-worker block pipeline
+    /// wins 4 KiB read/write IOPS); multi-block `OverlappedFile` (native
+    /// Windows IOCP with synchronous fallback) for pages of 2+ blocks.
+    Auto,
+    /// Force the single-block `IoLink`/`IoBatch` worker pipeline (the previous
+    /// container path: `K` single-block 4 KiB requests per page).
+    Iolink,
+    /// Force multi-block `OverlappedFile` with `OverlappedEngine::Auto`
+    /// (native Windows IOCP when available, synchronous `AlignedFile` fallback
+    /// on non-Windows or setup failure).
+    Overlapped,
+    /// Force synchronous multi-block `OverlappedFile`
+    /// (`OverlappedEngine::SyncFallback`).
+    SyncFallback,
+}
+
+impl KvContainerEngine {
+    /// Resolve [`Auto`](Self::Auto) for a page with `blocks_per_page` blocks.
+    fn resolve(self, blocks_per_page: u32) -> Self {
+        match self {
+            KvContainerEngine::Auto => match blocks_per_page {
+                0 | 1 => KvContainerEngine::Iolink,
+                _ => KvContainerEngine::Overlapped,
+            },
+            other => other,
+        }
+    }
+}
+
+pub(crate) fn parse_container_engine(value: Option<&str>) -> Result<KvContainerEngine, String> {
+    let Some(raw) = value else {
+        return Ok(KvContainerEngine::Auto);
+    };
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "" | "auto" => Ok(KvContainerEngine::Auto),
+        "iolink" | "io_link" | "io-link" => Ok(KvContainerEngine::Iolink),
+        "iocp" | "overlapped" | "overlap" => Ok(KvContainerEngine::Overlapped),
+        "sync" | "fallback" | "syncfallback" | "sync_fallback" | "sync-fallback" => {
+            Ok(KvContainerEngine::SyncFallback)
+        }
+        _ => Err(format!(
+            "invalid {KV_PAGE_IO_ENV} value '{raw}' (expected auto, iolink, iocp/overlapped, or sync/sync_fallback)"
+        )),
+    }
+}
+
+fn container_engine_from_value(value: Option<&str>) -> Result<KvContainerEngine, EngineError> {
+    parse_container_engine(value).map_err(EngineError::KvPaging)
+}
+
+fn container_engine_from_env() -> Result<KvContainerEngine, EngineError> {
+    container_engine_from_value(std::env::var(KV_PAGE_IO_ENV).ok().as_deref())
+}
 
 #[cfg(test)]
 static TEST_FAIL_CONTAINER_CREATE: std::sync::atomic::AtomicBool =
@@ -123,6 +188,12 @@ pub struct KvPagingStats {
     pub table_updates: u64,
     pub poisoned: bool,
     pub last_error: Option<String>,
+    /// Selected disk container engine name: `"iolink"` (single-block worker
+    /// pipeline, Auto for 4 KiB pages), `"iocp"` (native Windows overlapped
+    /// multi-block), `"sync-multiblock"` (synchronous multi-block fallback),
+    /// or (tests) `"block"`.
+    #[serde(default)]
+    pub io_engine: Option<String>,
 }
 
 /// Geometry of one paged KV cache (all GPU-resident layers share it).
@@ -489,6 +560,11 @@ enum ContainerBackend {
     /// or with [`OverlappedEngine::SyncFallback`] `OverlappedFile` runs the
     /// same multi-block requests synchronously over `AlignedFile`.
     Overlapped(Arc<OverlappedFile>),
+    /// File-backed container using the previous single-block `IoLink` /
+    /// `IoBatch` worker pipeline (`K` 4 KiB requests per page through a
+    /// 32-worker `IoLink`; selected by `Auto` for 4 KiB pages and by
+    /// `LOKI_KV_PAGE_IO=iolink`).
+    IoLink(IoLink),
     /// Generic [`BlockBackend`] (tests, in-memory and fault-injection
     /// backends): one multi-block `read_at`/`write_at` per page.
     #[cfg(test)]
@@ -497,45 +573,35 @@ enum ContainerBackend {
 
 /// Disk container storing logical KV pages as contiguous 4 KiB blocks.
 ///
-/// A logical page is `blocks_per_page` (`K`) contiguous 4 KiB blocks, so a
-/// page transfer is **one multi-block operation of `K` blocks** rather than
-/// `K` single-block requests. For a multi-page `read_pages`/`write_pages`
-/// call, all pages of a batch are submitted together (one `OverlappedRequest`
-/// per page through [`OverlappedFile::submit`] on the file path, which keeps
-/// every page of the batch in flight on Windows IOCP) and then waited on.
+/// A logical page is `blocks_per_page` (`K`) contiguous 4 KiB blocks. Two file
+/// engines are kept:
 ///
-/// **Zero-copy buffers.** `read_pages`/`write_pages` take aligned
-/// [`AlignedBuffer`]s of exactly `blocks_per_page` blocks and move them
-/// through the overlapped request/completion (the manager's `EnsureScratch`
-/// page buffers are already page-aligned, so no bounce copy is needed). All
-/// moved buffers are restored in place before returning, including on error.
-/// Oversized buffers (`> blocks_per_page`) are supported for compatibility by
-/// copying the first `page_bytes` through an exact-page aligned staging buffer
-/// (`read_pages` also leaves the bytes beyond `page_bytes` untouched).
+/// * **Multi-block [`OverlappedFile`]** (`Auto` for `K >= 2`,
+///   `LOKI_KV_PAGE_IO=iocp|overlapped`, or `sync`/`sync_fallback` for the
+///   synchronous fallback): one multi-block operation of `K` blocks per page.
+///   For a multi-page `read_pages`/`write_pages` call, all pages of a batch
+///   are submitted together (one `OverlappedRequest` per page through
+///   [`OverlappedFile::submit`], keeping every page of the batch in flight on
+///   Windows IOCP) and then waited on. Exact-page `AlignedBuffer`s move
+///   through the overlapped request/completion and are restored in place
+///   before returning, including on error (no bounce copy; the manager's
+///   `EnsureScratch` buffers are already page-aligned). Oversized buffers
+///   (`> blocks_per_page`) are supported for compatibility by copying the first
+///   `page_bytes` through an exact-page staging buffer (`read_pages` also
+///   leaves bytes beyond `page_bytes` untouched).
+/// * **Single-block [`IoLink`]/[`IoBatch`]** (`Auto` for `K == 1`, i.e. 4 KiB
+///   pages, or `LOKI_KV_PAGE_IO=iolink`): the previous container path issues
+///   `K` single-block requests per page through `IoLink` worker threads,
+///   copying each 4 KiB block into/out of the caller's page buffer. It keeps
+///   the 32-worker parallel path that is faster than caller-poll IOCP for
+///   4 KiB read/write IOPS and gives write-heavy 16 KiB workloads an explicit
+///   recovery option.
 pub(crate) struct KvContainer {
     backend: ContainerBackend,
     layout: KvPageLayout,
     total_pages: u32,
     path: PathBuf,
     batch_blocks: usize,
-}
-
-fn parse_container_engine(value: Option<&str>) -> OverlappedEngine {
-    match value.map(|v| v.trim().to_ascii_lowercase()) {
-        Some(value)
-            if matches!(
-                value.as_str(),
-                "sync" | "fallback" | "syncfallback" | "sync-fallback"
-            ) =>
-        {
-            OverlappedEngine::SyncFallback
-        }
-        _ => OverlappedEngine::Auto,
-    }
-}
-
-fn container_engine_from_env() -> OverlappedEngine {
-    parse_container_engine(std::env::var(KV_PAGE_IO_ENV).ok().as_deref())
 }
 
 fn kv_read_failed(page: u32, request: usize, detail: impl std::fmt::Display) -> EngineError {
@@ -605,13 +671,195 @@ fn write_chunk_block(
     Ok(())
 }
 
+fn read_chunk_iolink(
+    link: &mut IoLink,
+    pages: &[u32],
+    dst: &mut [AlignedBuffer],
+    k: usize,
+) -> Result<(), EngineError> {
+    let mut requests = Vec::with_capacity(pages.len() * k);
+    for &page in pages {
+        for b in 0..k {
+            requests.push(IoRequest::new_zeroed(page as u64 * k as u64 + b as u64));
+        }
+    }
+    let count = requests.len();
+    let mut batch = IoBatch::from_requests(requests);
+    submit_batch(link, &mut batch, Operation::Read)
+        .map_err(|e| EngineError::KvPaging(format!("KV page read submit failed: {e}")))?;
+    finish_batch(link, &mut batch, Operation::Read)
+        .map_err(|e| EngineError::KvPaging(format!("KV page read failed: {e}")))?;
+    for (i, status) in batch.results().iter().take(count).enumerate() {
+        if !status.is_success() {
+            let page = pages[i / k];
+            return Err(kv_read_failed(page, i, status));
+        }
+    }
+    for (local_pi, dst_buf) in dst.iter_mut().enumerate() {
+        for b in 0..k {
+            let src = batch.items()[local_pi * k + b].buffer.as_slice();
+            if src.len() != BLOCK_SIZE {
+                return Err(EngineError::KvPaging(format!(
+                    "KV page read returned {} bytes for one block",
+                    src.len()
+                )));
+            }
+            let off = b * BLOCK_SIZE;
+            dst_buf.as_mut_slice()[off..off + BLOCK_SIZE].copy_from_slice(src);
+        }
+    }
+    Ok(())
+}
+
+fn write_chunk_iolink(
+    link: &mut IoLink,
+    pages: &[u32],
+    src: &[AlignedBuffer],
+    k: usize,
+) -> Result<(), EngineError> {
+    let mut requests = Vec::with_capacity(pages.len() * k);
+    for (local_pi, &page) in pages.iter().enumerate() {
+        let page_src = src[local_pi].as_slice();
+        for b in 0..k {
+            let mut block_buf = AlignedBuffer::try_new_blocks(1).map_err(|e| {
+                EngineError::KvPaging(format!("KV page write buffer allocation failed: {e}"))
+            })?;
+            let off = b * BLOCK_SIZE;
+            block_buf
+                .as_mut_slice()
+                .copy_from_slice(&page_src[off..off + BLOCK_SIZE]);
+            requests.push(IoRequest::new(page as u64 * k as u64 + b as u64, block_buf));
+        }
+    }
+    let count = requests.len();
+    let mut batch = IoBatch::from_requests(requests);
+    submit_batch(link, &mut batch, Operation::Write)
+        .map_err(|e| EngineError::KvPaging(format!("KV page write submit failed: {e}")))?;
+    finish_batch(link, &mut batch, Operation::Write)
+        .map_err(|e| EngineError::KvPaging(format!("KV page write failed: {e}")))?;
+    for (i, status) in batch.results().iter().take(count).enumerate() {
+        if !status.is_success() {
+            let page = pages[i / k];
+            return Err(kv_write_failed(page, i, status));
+        }
+    }
+    Ok(())
+}
+
+/// Restore one moved exact-page slot from its overlapped completion. A missing
+/// or wrong-sized completion is replaced with a fresh exact-page buffer so the
+/// caller's slice always contains usable page buffers (never an empty
+/// placeholder that would permanently break reused scratch); the returned
+/// `Err` carries the failure detail for the caller to surface.
+fn restore_moved_slot(
+    slot: &mut AlignedBuffer,
+    restored: Option<AlignedBuffer>,
+    k: usize,
+) -> Result<(), String> {
+    match restored {
+        Some(buf) if buf.blocks() == k => {
+            *slot = buf;
+            Ok(())
+        }
+        Some(buf) => {
+            let got = buf.blocks();
+            drop(buf);
+            *slot = AlignedBuffer::try_new_blocks(k).map_err(|e| {
+                format!(
+                    "invalid {got}-block completion (expected {k}) and replacement buffer allocation failed: {e}"
+                )
+            })?;
+            Err(format!(
+                "overlapped completion returned a {got}-block buffer, expected {k} blocks"
+            ))
+        }
+        None => {
+            *slot = AlignedBuffer::try_new_blocks(k).map_err(|e| {
+                format!("missing completion and replacement buffer allocation failed: {e}")
+            })?;
+            Err("overlapped batch returned no completion for this request".to_string())
+        }
+    }
+}
+
+fn finish_overlapped_read(
+    pages: &[u32],
+    dst: &mut [AlignedBuffer],
+    moved: &[bool],
+    completions: Vec<OverlappedCompletion>,
+    k: usize,
+) -> Result<(), EngineError> {
+    let page_bytes = k * BLOCK_SIZE;
+    let mut restored: Vec<Option<AlignedBuffer>> = (0..pages.len()).map(|_| None).collect();
+    let mut failure: Option<EngineError> = None;
+    let mut returned = 0usize;
+    for completion in completions {
+        let local = completion.index;
+        if local >= pages.len() || restored[local].is_some() {
+            if failure.is_none() {
+                failure = Some(EngineError::KvPaging(format!(
+                    "KV page read failed: overlapped batch returned unexpected completion index {local}"
+                )));
+            }
+            continue;
+        }
+        if !completion.status.is_success() && failure.is_none() {
+            failure = Some(kv_read_failed(pages[local], local, &completion.status));
+        }
+        restored[local] = Some(completion.buffer);
+        returned += 1;
+    }
+    if returned != pages.len() && failure.is_none() {
+        failure = Some(EngineError::KvPaging(format!(
+            "KV page read failed: overlapped batch returned {returned} of {} completion(s)",
+            pages.len()
+        )));
+    }
+    // Always restore every moved buffer into `dst` (even after a failed read).
+    // Missing/wrong-size completions are replaced with fresh exact-page buffers
+    // and reported; oversized destinations are copied only when the whole
+    // chunk succeeded.
+    for i in 0..pages.len() {
+        if moved[i] {
+            if let Err(detail) = restore_moved_slot(&mut dst[i], restored[i].take(), k) {
+                if failure.is_none() {
+                    failure = Some(kv_read_failed(pages[i], i, detail));
+                }
+            }
+        } else if failure.is_none() {
+            match restored[i].take() {
+                Some(buf) if buf.blocks() == k && buf.len() == page_bytes => {
+                    dst[i].as_mut_slice()[..page_bytes].copy_from_slice(buf.as_slice());
+                }
+                Some(buf) => {
+                    failure = Some(EngineError::KvPaging(format!(
+                        "KV page read returned {} bytes for page {} (expected {page_bytes})",
+                        buf.len(),
+                        pages[i]
+                    )));
+                }
+                None => {
+                    failure = Some(kv_read_failed(
+                        pages[i],
+                        i,
+                        "overlapped batch returned no completion for this request",
+                    ));
+                }
+            }
+        }
+    }
+    match failure {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
 fn read_chunk_overlapped(
     file: &OverlappedFile,
     pages: &[u32],
     dst: &mut [AlignedBuffer],
     k: usize,
 ) -> Result<(), EngineError> {
-    let page_bytes = k * BLOCK_SIZE;
     // Allocate exact-page staging buffers for oversized destinations before
     // moving any caller buffer, so an allocation failure leaves `dst` intact.
     let mut temps: Vec<Option<AlignedBuffer>> = Vec::with_capacity(pages.len());
@@ -645,6 +893,16 @@ fn read_chunk_overlapped(
     // `into_completions` waits for every request and returns them sorted by
     // request index.
     let completions = file.submit(Operation::Read, requests).into_completions();
+    finish_overlapped_read(pages, dst, &moved, completions, k)
+}
+
+fn finish_overlapped_write(
+    pages: &[u32],
+    src: &mut [AlignedBuffer],
+    moved: &[bool],
+    completions: Vec<OverlappedCompletion>,
+    k: usize,
+) -> Result<(), EngineError> {
     let mut restored: Vec<Option<AlignedBuffer>> = (0..pages.len()).map(|_| None).collect();
     let mut failure: Option<EngineError> = None;
     let mut returned = 0usize;
@@ -653,44 +911,31 @@ fn read_chunk_overlapped(
         if local >= pages.len() || restored[local].is_some() {
             if failure.is_none() {
                 failure = Some(EngineError::KvPaging(format!(
-                    "KV page read failed: overlapped batch returned unexpected completion index {local}"
+                    "KV page write failed: overlapped batch returned unexpected completion index {local}"
                 )));
             }
             continue;
         }
         if !completion.status.is_success() && failure.is_none() {
-            failure = Some(kv_read_failed(pages[local], local, &completion.status));
+            failure = Some(kv_write_failed(pages[local], local, &completion.status));
         }
         restored[local] = Some(completion.buffer);
         returned += 1;
     }
     if returned != pages.len() && failure.is_none() {
         failure = Some(EngineError::KvPaging(format!(
-            "KV page read failed: overlapped batch returned {returned} of {} completion(s)",
+            "KV page write failed: overlapped batch returned {returned} of {} completion(s)",
             pages.len()
         )));
     }
-    // Always restore every moved buffer into `dst` (even after a failed read)
-    // and only copy completed pages into oversized destinations when the whole
-    // chunk succeeded.
+    // Restore every moved source buffer (replacing a missing/wrong-size
+    // completion with a fresh exact-page buffer) even when a write failed.
     for i in 0..pages.len() {
-        let Some(buf) = restored[i].take() else {
-            if moved[i] {
-                dst[i] = AlignedBuffer::empty();
-            }
-            continue;
-        };
         if moved[i] {
-            dst[i] = buf;
-        } else if failure.is_none() {
-            if buf.blocks() != k || buf.len() != page_bytes {
-                failure = Some(EngineError::KvPaging(format!(
-                    "KV page read returned {} bytes for page {} (expected {page_bytes})",
-                    buf.len(),
-                    pages[i]
-                )));
-            } else {
-                dst[i].as_mut_slice()[..page_bytes].copy_from_slice(buf.as_slice());
+            if let Err(detail) = restore_moved_slot(&mut src[i], restored[i].take(), k) {
+                if failure.is_none() {
+                    failure = Some(kv_write_failed(pages[i], i, detail));
+                }
             }
         }
     }
@@ -740,40 +985,7 @@ fn write_chunk_overlapped(
         });
     }
     let completions = file.submit(Operation::Write, requests).into_completions();
-    let mut restored: Vec<Option<AlignedBuffer>> = (0..pages.len()).map(|_| None).collect();
-    let mut failure: Option<EngineError> = None;
-    let mut returned = 0usize;
-    for completion in completions {
-        let local = completion.index;
-        if local >= pages.len() || restored[local].is_some() {
-            if failure.is_none() {
-                failure = Some(EngineError::KvPaging(format!(
-                    "KV page write failed: overlapped batch returned unexpected completion index {local}"
-                )));
-            }
-            continue;
-        }
-        if !completion.status.is_success() && failure.is_none() {
-            failure = Some(kv_write_failed(pages[local], local, &completion.status));
-        }
-        restored[local] = Some(completion.buffer);
-        returned += 1;
-    }
-    if returned != pages.len() && failure.is_none() {
-        failure = Some(EngineError::KvPaging(format!(
-            "KV page write failed: overlapped batch returned {returned} of {} completion(s)",
-            pages.len()
-        )));
-    }
-    for i in 0..pages.len() {
-        if moved[i] {
-            src[i] = restored[i].take().unwrap_or_else(AlignedBuffer::empty);
-        }
-    }
-    match failure {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
+    finish_overlapped_write(pages, src, &moved, completions, k)
 }
 
 impl KvContainer {
@@ -853,12 +1065,37 @@ impl KvContainer {
         })
     }
 
-    #[cfg(test)]
-    fn create_data_file(
+    fn from_iolink_backend(
+        backend: Arc<dyn BlockBackend>,
+        layout: KvPageLayout,
+        total_pages: u32,
+        queue_depth: usize,
+        batch_blocks: usize,
+    ) -> Result<Self, EngineError> {
+        Self::validate_geometry(backend.block_count(), layout, total_pages)?;
+        if queue_depth == 0 {
+            return Err(EngineError::KvPaging(
+                "KV container queue depth must be positive".to_string(),
+            ));
+        }
+        let link = IoLink::new(backend, 0, queue_depth)
+            .map_err(|e| EngineError::KvPaging(format!("KV page I/O link failed: {e}")))?;
+        let batch_blocks = batch_blocks.max(layout.blocks_per_page as usize).max(1);
+        Ok(Self {
+            backend: ContainerBackend::IoLink(link),
+            layout,
+            total_pages,
+            path: PathBuf::new(),
+            batch_blocks,
+        })
+    }
+
+    fn create_overlapped_data_file(
         path: &Path,
         total_blocks: u64,
         engine: OverlappedEngine,
     ) -> Result<OverlappedFile, String> {
+        #[cfg(test)]
         if TEST_FAIL_CONTAINER_CREATE.swap(false, Ordering::Relaxed) {
             // Simulate container creation failing after touching a partial file.
             let _ = std::fs::write(path, b"partial-container");
@@ -867,17 +1104,23 @@ impl KvContainer {
         OverlappedFile::create_with_engine(path, total_blocks, engine).map_err(|e| e.to_string())
     }
 
-    #[cfg(not(test))]
-    fn create_data_file(
-        path: &Path,
-        total_blocks: u64,
-        engine: OverlappedEngine,
-    ) -> Result<OverlappedFile, String> {
-        OverlappedFile::create_with_engine(path, total_blocks, engine).map_err(|e| e.to_string())
+    fn create_aligned_data_file(path: &Path, total_blocks: u64) -> Result<AlignedFile, String> {
+        #[cfg(test)]
+        if TEST_FAIL_CONTAINER_CREATE.swap(false, Ordering::Relaxed) {
+            // Simulate container creation failing after touching a partial file.
+            let _ = std::fs::write(path, b"partial-container");
+            return Err("injected container file create/set_len failure".to_string());
+        }
+        AlignedFile::create(path, total_blocks).map_err(|e| e.to_string())
     }
 
     /// Create a container data file plus a small `.meta` header file using the
-    /// engine selected by `LOKI_KV_PAGE_IO` (`auto` default / `sync`).
+    /// engine selected by `LOKI_KV_PAGE_IO` (`auto` default; `iolink`,
+    /// `iocp`/`overlapped`, `sync`/`sync_fallback`; invalid non-empty values
+    /// return a `KvPaging` error before touching files).
+    ///
+    /// `auto` selects `iolink` for 4 KiB pages (`blocks_per_page == 1`) and
+    /// multi-block `OverlappedFile` for larger pages.
     ///
     /// The data file is preallocated for the whole logical KV
     /// (`total_pages * page_bytes`), regardless of `--kv-pool-mib`; any
@@ -889,28 +1132,28 @@ impl KvContainer {
         total_pages: u32,
         header: &KvContainerHeader,
     ) -> Result<Self, EngineError> {
-        Self::create_file_with_engine(
-            path,
-            meta_path,
-            layout,
-            total_pages,
-            header,
-            container_engine_from_env(),
-        )
+        let engine = container_engine_from_env()?;
+        Self::create_file_with_engine(path, meta_path, layout, total_pages, header, engine)
     }
 
     /// Like [`create_file`](Self::create_file) with an explicit disk engine:
-    /// [`OverlappedEngine::Auto`] uses the native Windows IOCP overlapped
-    /// engine when available (synchronous `AlignedFile` fallback on non-Windows
-    /// or setup failure); [`OverlappedEngine::SyncFallback`] forces the
-    /// synchronous multi-block fallback.
+    ///
+    /// * [`KvContainerEngine::Auto`] — `iolink` for `blocks_per_page == 1`
+    ///   (4 KiB pages), multi-block `OverlappedFile` otherwise.
+    /// * [`KvContainerEngine::Iolink`] — single-block `IoLink`/`IoBatch`
+    ///   worker pipeline (old container path; `AlignedFile` backend).
+    /// * [`KvContainerEngine::Overlapped`] — multi-block `OverlappedFile` with
+    ///   `OverlappedEngine::Auto` (native Windows IOCP where available,
+    ///   synchronous `AlignedFile` fallback elsewhere or on setup failure).
+    /// * [`KvContainerEngine::SyncFallback`] — synchronous multi-block
+    ///   `OverlappedFile` (`OverlappedEngine::SyncFallback`).
     pub fn create_file_with_engine(
         path: &Path,
         meta_path: &Path,
         layout: KvPageLayout,
         total_pages: u32,
         header: &KvContainerHeader,
-        engine: OverlappedEngine,
+        engine: KvContainerEngine,
     ) -> Result<Self, EngineError> {
         if total_pages == 0 {
             return Err(EngineError::KvPaging(
@@ -928,37 +1171,76 @@ impl KvContainer {
             })?;
         let required_bytes = required_container_bytes(&layout, total_pages)?;
         let required_gib = required_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-        let file = match Self::create_data_file(path, total_blocks, engine) {
-            Ok(file) => file,
-            Err(e) => {
-                // File creation may have created/partially extended the data
-                // file before failing (and meta_path may pre-exist from a
-                // failed prior attempt); clean both, ignoring NotFound.
-                let _ = std::fs::remove_file(path);
-                let _ = std::fs::remove_file(meta_path);
-                return Err(EngineError::KvPaging(format!(
-                    "failed to create KV page container '{}' (required size {} bytes = {:.2} GiB for {total_pages} logical pages x {} KiB; ensure the --kv-page-dir has enough free disk space): {e}",
-                    path.display(),
-                    required_bytes,
-                    required_gib,
-                    layout.page_bytes / 1024
-                )));
-            }
+        let create_error = |e: String| {
+            // File creation may have created/partially extended the data file
+            // before failing (and meta_path may pre-exist from a failed prior
+            // attempt); clean both, ignoring NotFound.
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(meta_path);
+            EngineError::KvPaging(format!(
+                "failed to create KV page container '{}' (required size {} bytes = {:.2} GiB for {total_pages} logical pages x {} KiB; ensure the --kv-page-dir has enough free disk space): {e}",
+                path.display(),
+                required_bytes,
+                required_gib,
+                layout.page_bytes / 1024
+            ))
         };
-        let mut container = match Self::from_overlapped(
-            Arc::new(file),
-            layout,
-            total_pages,
-            CONTAINER_BATCH_BLOCKS,
-        ) {
-            Ok(container) => container,
-            Err(e) => {
-                // The backend (and its file handle) has been dropped; remove
-                // both paths so a failed create never leaks partial files.
-                let _ = std::fs::remove_file(path);
-                let _ = std::fs::remove_file(meta_path);
-                return Err(e);
+        let resolved = engine.resolve(layout.blocks_per_page);
+        let mut container = match resolved {
+            KvContainerEngine::Iolink => {
+                let file = match Self::create_aligned_data_file(path, total_blocks) {
+                    Ok(file) => file,
+                    Err(e) => return Err(create_error(e)),
+                };
+                let backend: Arc<dyn BlockBackend> = Arc::new(file);
+                match Self::from_iolink_backend(
+                    backend,
+                    layout,
+                    total_pages,
+                    CONTAINER_QUEUE_DEPTH,
+                    CONTAINER_BATCH_BLOCKS,
+                ) {
+                    Ok(container) => container,
+                    Err(e) => {
+                        // The backend (and its file handle) has been dropped;
+                        // remove both paths so a failed create never leaks.
+                        let _ = std::fs::remove_file(path);
+                        let _ = std::fs::remove_file(meta_path);
+                        return Err(e);
+                    }
+                }
             }
+            KvContainerEngine::Overlapped | KvContainerEngine::SyncFallback => {
+                let overlapped_engine = if resolved == KvContainerEngine::SyncFallback {
+                    OverlappedEngine::SyncFallback
+                } else {
+                    OverlappedEngine::Auto
+                };
+                let file = match Self::create_overlapped_data_file(
+                    path,
+                    total_blocks,
+                    overlapped_engine,
+                ) {
+                    Ok(file) => file,
+                    Err(e) => return Err(create_error(e)),
+                };
+                match Self::from_overlapped(
+                    Arc::new(file),
+                    layout,
+                    total_pages,
+                    CONTAINER_BATCH_BLOCKS,
+                ) {
+                    Ok(container) => container,
+                    Err(e) => {
+                        // The backend (and its file handle) has been dropped;
+                        // remove both paths so a failed create never leaks.
+                        let _ = std::fs::remove_file(path);
+                        let _ = std::fs::remove_file(meta_path);
+                        return Err(e);
+                    }
+                }
+            }
+            KvContainerEngine::Auto => unreachable!("Auto is resolved by layout"),
         };
         container.path = path.to_path_buf();
         let meta = header.encode(&layout, total_pages);
@@ -986,23 +1268,22 @@ impl KvContainer {
         self.total_pages
     }
 
-    #[cfg(test)]
-    pub fn is_native_iocp(&self) -> bool {
-        matches!(&self.backend, ContainerBackend::Overlapped(file) if file.is_native_iocp())
+    /// Canonical selected disk engine name exposed via
+    /// `KvPagingStats.io_engine`: `"iolink"`, `"iocp"`, `"sync-multiblock"`,
+    /// or (test seam) `"block"`.
+    pub(crate) fn engine_name(&self) -> &'static str {
+        match &self.backend {
+            ContainerBackend::IoLink(_) => "iolink",
+            ContainerBackend::Overlapped(file) if file.is_native_iocp() => "iocp",
+            ContainerBackend::Overlapped(_) => "sync-multiblock",
+            #[cfg(test)]
+            ContainerBackend::Block(_) => "block",
+        }
     }
 
     #[cfg(test)]
-    pub fn engine_label(&self) -> &'static str {
-        match &self.backend {
-            ContainerBackend::Overlapped(file) if file.is_native_iocp() => {
-                "overlapped IOCP (multi-block)"
-            }
-            ContainerBackend::Overlapped(file) if file.is_unbuffered() => {
-                "sync unbuffered fallback (multi-block)"
-            }
-            ContainerBackend::Overlapped(_) => "sync buffered fallback (multi-block)",
-            ContainerBackend::Block(_) => "block backend (multi-block)",
-        }
+    pub fn is_native_iocp(&self) -> bool {
+        matches!(&self.backend, ContainerBackend::Overlapped(file) if file.is_native_iocp())
     }
 
     fn check_page(&self, page: u32) -> Result<(), EngineError> {
@@ -1019,12 +1300,14 @@ impl KvContainer {
     /// `blocks_per_page` blocks per page).
     ///
     /// The whole request is validated before any I/O. Each batch of pages is
-    /// submitted as concurrent multi-block page operations (one per page) and
-    /// waited on. Exact-page (`blocks_per_page`) buffers are moved through the
-    /// overlapped batch without a copy and restored in place before returning,
-    /// including on error; a failed overlapped read may have modified those
-    /// buffers in place, but the manager treats them as scratch and keeps its
-    /// residency directory untouched.
+    /// dispatched through the selected engine: [`OverlappedFile`] submits
+    /// concurrent multi-block page operations (one per page) and waits
+    /// (exact-page buffers move through the batch without a copy and are
+    /// restored in place), while `IoLink` issues `K` single-block requests per
+    /// page through its worker pool and copies each 4 KiB block. Either way
+    /// the manager treats page buffers as scratch and keeps its residency
+    /// directory untouched on error (a failed overlapped read may have modified
+    /// moved buffers in place; a failed write may have written some pages).
     pub fn read_pages(
         &mut self,
         pages: &[u32],
@@ -1054,9 +1337,12 @@ impl KvContainer {
         for (chunk_idx, chunk_pages) in pages.chunks(pages_per_batch).enumerate() {
             let page_offset = chunk_idx * pages_per_batch;
             let dsts = &mut dst[page_offset..page_offset + chunk_pages.len()];
-            match &self.backend {
+            match &mut self.backend {
                 ContainerBackend::Overlapped(file) => {
-                    read_chunk_overlapped(file, chunk_pages, dsts, k)?;
+                    read_chunk_overlapped(file.as_ref(), chunk_pages, dsts, k)?;
+                }
+                ContainerBackend::IoLink(link) => {
+                    read_chunk_iolink(link, chunk_pages, dsts, k)?;
                 }
                 #[cfg(test)]
                 ContainerBackend::Block(backend) => {
@@ -1071,12 +1357,13 @@ impl KvContainer {
     /// `blocks_per_page` blocks per page).
     ///
     /// The whole request is validated before any I/O. Each batch of pages is
-    /// submitted as concurrent multi-block page operations (one per page) and
-    /// waited on. Exact-page (`blocks_per_page`) buffers are moved through the
-    /// overlapped batch without a copy and restored in place before returning,
-    /// including on error (a partial multi-page write may leave some pages
+    /// dispatched through the selected engine: [`OverlappedFile`] submits
+    /// concurrent multi-block page operations (one per page) and waits
+    /// (exact-page buffers move through the batch without a copy and are
+    /// restored in place), while `IoLink` issues `K` single-block requests per
+    /// page. In both cases a partial multi-page write may leave some pages
     /// written when a later page fails; the manager only commits its directory
-    /// after `write_pages` returns `Ok`).
+    /// after `write_pages` returns `Ok`.
     pub fn write_pages(
         &mut self,
         pages: &[u32],
@@ -1106,9 +1393,12 @@ impl KvContainer {
         for (chunk_idx, chunk_pages) in pages.chunks(pages_per_batch).enumerate() {
             let page_offset = chunk_idx * pages_per_batch;
             let srcs = &mut src[page_offset..page_offset + chunk_pages.len()];
-            match &self.backend {
+            match &mut self.backend {
                 ContainerBackend::Overlapped(file) => {
-                    write_chunk_overlapped(file, chunk_pages, srcs, k)?;
+                    write_chunk_overlapped(file.as_ref(), chunk_pages, srcs, k)?;
+                }
+                ContainerBackend::IoLink(link) => {
+                    write_chunk_iolink(link, chunk_pages, srcs, k)?;
                 }
                 #[cfg(test)]
                 ContainerBackend::Block(backend) => {
@@ -1183,10 +1473,20 @@ fn ensure_host_buffers(
     if bufs.len() < n {
         bufs.try_reserve(n - bufs.len())
             .map_err(|e| EngineError::KvPaging(format!("KV host buffer reserve failed: {e}")))?;
-        for _ in bufs.len()..n {
+        while bufs.len() < n {
             bufs.push(AlignedBuffer::try_new_blocks(blocks).map_err(|e| {
                 EngineError::KvPaging(format!("KV page host allocation failed: {e}"))
             })?);
+        }
+    }
+    // Repair any reusable scratch slot left with the wrong block count (for
+    // example an empty placeholder after an I/O failure) instead of handing a
+    // mis-sized buffer to the container.
+    for buf in bufs.iter_mut().take(n) {
+        if buf.blocks() != blocks {
+            *buf = AlignedBuffer::try_new_blocks(blocks).map_err(|e| {
+                EngineError::KvPaging(format!("KV page host allocation failed: {e}"))
+            })?;
         }
     }
     Ok(())
@@ -1276,6 +1576,7 @@ impl KvPageManager {
         let lp = logical_pages as usize;
         let pp = pool_pages as usize;
         let layer_count = slots as usize * gpu_layers as usize;
+        let io_engine = Some(container.engine_name().to_string());
         Ok(Self {
             layout,
             gpu_layers,
@@ -1300,6 +1601,7 @@ impl KvPageManager {
             stats: KvPagingStats {
                 pool_pages,
                 logical_pages,
+                io_engine,
                 ..KvPagingStats::default()
             },
             poisoned: None,
@@ -1646,8 +1948,15 @@ impl KvPageManager {
         let blocks = self.layout.blocks_per_page as usize;
         ensure_host_buffers(&mut scratch.read_bufs, read_count, blocks)?;
         if read_count > 0 {
-            self.container
-                .read_pages(&scratch.read_ids, &mut scratch.read_bufs[..read_count])?;
+            if let Err(e) = self
+                .container
+                .read_pages(&scratch.read_ids, &mut scratch.read_bufs[..read_count])
+            {
+                // Drop the scratch page buffers after a container error: a
+                // future ensure rebuilds exact-page buffers in `ensure_host_buffers`.
+                scratch.read_bufs.clear();
+                return Err(e);
+            }
         }
 
         // 2) Choose physical slots: O(1) free-slot stack first, then LRU victims
@@ -1712,8 +2021,15 @@ impl KvPageManager {
             ensure_host_buffers(&mut scratch.down_bufs, dcount, blocks)?;
             io.download(&scratch.dirty_phys, &mut scratch.down_bufs[..dcount])
                 .map_err(|e| EngineError::KvPaging(format!("KV victim download failed: {e}")))?;
-            self.container
-                .write_pages(&scratch.dirty_logical, &mut scratch.down_bufs[..dcount])?;
+            if let Err(e) = self
+                .container
+                .write_pages(&scratch.dirty_logical, &mut scratch.down_bufs[..dcount])
+            {
+                // Drop the scratch write-back buffers after a container error;
+                // the dirty victim stays resident for a clean retry.
+                scratch.down_bufs.clear();
+                return Err(e);
+            }
         }
 
         // 4) Upload loaded missing pages (fresh pages need no upload).
@@ -2945,6 +3261,10 @@ mod tests {
         assert_eq!(mgr.stats(), before);
         assert_eq!(io.table, table_before);
         assert_eq!(mgr.page_slot[lid0 as usize], NONE);
+        assert!(
+            mgr.scratch.read_bufs.is_empty(),
+            "scratch read buffers cleared after container error"
+        );
         // Clear fault; retry succeeds and loads original data.
         fault.fail_read.store(false, Ordering::Relaxed);
         mgr.ensure_layer(&mut io, 0, 0, 0).unwrap();
@@ -3126,8 +3446,8 @@ mod tests {
         );
         std::fs::remove_dir(&meta_path).unwrap();
 
-        // 2) from_backend failure after AlignedFile::create: mismatched layout
-        // makes from_backend reject; both data and meta paths must be absent.
+        // 2) container backend validation failure after the data file is
+        // created (mismatched layout): both data and meta paths must be absent.
         let (data_path, meta_path) = unique_container_paths(&dir, 0xBEEF);
         let mut bad_layout = layout;
         bad_layout.blocks_per_page = layout.blocks_per_page + 1;
@@ -3513,7 +3833,8 @@ mod tests {
             pool_pages: 4,
         };
 
-        // Simulated AlignedFile::create failure after touching a partial file:
+        // Simulated container data-file creation failure after touching a
+        // partial file:
         // both data and meta paths are removed and the error names the required
         // size (bytes + GiB), path, and disk-space hint.
         let (data_path, meta_path) = unique_container_paths(&dir, 0xCAFE);
@@ -3535,7 +3856,7 @@ mod tests {
         assert!(!data_path.exists(), "partial data file leaked");
         assert!(!meta_path.exists(), "meta file leaked");
 
-        // A path that is a directory makes AlignedFile::create itself fail;
+        // A path that is a directory makes container file creation itself fail;
         // the message still carries required size/path/hint and meta is cleaned.
         let (data_path, meta_path) = unique_container_paths(&dir, 0xCAFF);
         std::fs::create_dir(&data_path).unwrap();
@@ -3660,12 +3981,25 @@ mod tests {
 
     #[test]
     fn container_engine_env_parsing() {
-        assert_eq!(parse_container_engine(None), OverlappedEngine::Auto);
-        for auto in ["", "auto", "iocp", "overlapped", "AUTO", "unknown"] {
+        for auto in [None, Some(""), Some("auto"), Some("AUTO"), Some(" auto ")] {
             assert_eq!(
-                parse_container_engine(Some(auto)),
-                OverlappedEngine::Auto,
+                parse_container_engine(auto),
+                Ok(KvContainerEngine::Auto),
                 "{auto:?}"
+            );
+        }
+        for iolink in ["iolink", "IOLINK", " iolink ", "io_link", "io-link"] {
+            assert_eq!(
+                parse_container_engine(Some(iolink)),
+                Ok(KvContainerEngine::Iolink),
+                "{iolink:?}"
+            );
+        }
+        for overlapped in ["iocp", "IOCP", "overlapped", "OVERLAP", " iocp "] {
+            assert_eq!(
+                parse_container_engine(Some(overlapped)),
+                Ok(KvContainerEngine::Overlapped),
+                "{overlapped:?}"
             );
         }
         for sync in [
@@ -3674,13 +4008,72 @@ mod tests {
             " sync ",
             "fallback",
             "syncfallback",
+            "sync_fallback",
             "sync-fallback",
+            "Sync_Fallback",
         ] {
             assert_eq!(
                 parse_container_engine(Some(sync)),
-                OverlappedEngine::SyncFallback,
+                Ok(KvContainerEngine::SyncFallback),
                 "{sync:?}"
             );
+        }
+        for bad in ["unknown", "auto2", "iolnk", "sync-multi"] {
+            let err = parse_container_engine(Some(bad)).unwrap_err();
+            assert!(err.contains("LOKI_KV_PAGE_IO"), "{err}");
+            assert!(err.contains(bad), "{err}");
+            assert!(err.contains("auto"), "{err}");
+        }
+        // Auto policy: 4 KiB pages (K == 1) use the IoLink worker pipeline,
+        // larger pages use multi-block OverlappedFile; explicit engines are
+        // never rewritten.
+        assert_eq!(
+            KvContainerEngine::Auto.resolve(1),
+            KvContainerEngine::Iolink
+        );
+        assert_eq!(
+            KvContainerEngine::Auto.resolve(4),
+            KvContainerEngine::Overlapped
+        );
+        assert_eq!(
+            KvContainerEngine::Auto.resolve(16),
+            KvContainerEngine::Overlapped
+        );
+        assert_eq!(
+            KvContainerEngine::Iolink.resolve(16),
+            KvContainerEngine::Iolink
+        );
+        assert_eq!(
+            KvContainerEngine::Overlapped.resolve(1),
+            KvContainerEngine::Overlapped
+        );
+        assert_eq!(
+            KvContainerEngine::SyncFallback.resolve(1),
+            KvContainerEngine::SyncFallback
+        );
+        // Pure value-to-EngineError plumbing used by `LOKI_KV_PAGE_IO`.
+        assert_eq!(
+            container_engine_from_value(Some("sync_fallback")).unwrap(),
+            KvContainerEngine::SyncFallback
+        );
+        assert_eq!(
+            container_engine_from_value(Some("iolink")).unwrap(),
+            KvContainerEngine::Iolink
+        );
+        assert_eq!(
+            container_engine_from_value(Some("iocp")).unwrap(),
+            KvContainerEngine::Overlapped
+        );
+        assert_eq!(
+            container_engine_from_value(None).unwrap(),
+            KvContainerEngine::Auto
+        );
+        match container_engine_from_value(Some("bogus")) {
+            Err(EngineError::KvPaging(msg)) => {
+                assert!(msg.contains("LOKI_KV_PAGE_IO"), "{msg}");
+                assert!(msg.contains("bogus"), "{msg}");
+            }
+            other => panic!("expected KvPaging error, got {other:?}"),
         }
     }
 
@@ -3689,7 +4082,12 @@ mod tests {
         for page_bytes in [4096u32, 16384, 65536] {
             let layout = layout_for_page_bytes(page_bytes);
             let k = layout.blocks_per_page as usize;
-            for engine in [OverlappedEngine::Auto, OverlappedEngine::SyncFallback] {
+            for engine in [
+                KvContainerEngine::Auto,
+                KvContainerEngine::Iolink,
+                KvContainerEngine::Overlapped,
+                KvContainerEngine::SyncFallback,
+            ] {
                 let dir = temp_container_dir("multi");
                 let (data_path, meta_path) = unique_container_paths(&dir, 0x1234_5678);
                 let total_pages = 6u32;
@@ -3709,20 +4107,50 @@ mod tests {
                     engine,
                 )
                 .unwrap();
+                let expected_engine = match engine {
+                    KvContainerEngine::Iolink => "iolink",
+                    KvContainerEngine::SyncFallback => "sync-multiblock",
+                    KvContainerEngine::Overlapped => {
+                        if container.is_native_iocp() {
+                            "iocp"
+                        } else {
+                            "sync-multiblock"
+                        }
+                    }
+                    KvContainerEngine::Auto => {
+                        if k == 1 {
+                            "iolink"
+                        } else if container.is_native_iocp() {
+                            "iocp"
+                        } else {
+                            // Supported fallback when IOCP setup fails.
+                            "sync-multiblock"
+                        }
+                    }
+                };
                 assert_eq!(
-                    container.is_native_iocp(),
-                    engine == OverlappedEngine::Auto && cfg!(windows),
+                    container.engine_name(),
+                    expected_engine,
                     "page_bytes {page_bytes} engine {engine:?}"
                 );
-                if container.is_native_iocp() {
-                    assert!(container.engine_label().contains("IOCP"));
-                } else {
-                    assert!(
-                        container.engine_label().contains("sync")
-                            || container.engine_label().contains("block"),
-                        "{}",
-                        container.engine_label()
+                assert_eq!(
+                    container.is_native_iocp(),
+                    expected_engine == "iocp",
+                    "is_native_iocp must match engine_name"
+                );
+                if page_bytes == 4096 && engine == KvContainerEngine::Auto {
+                    assert_eq!(
+                        container.engine_name(),
+                        "iolink",
+                        "Auto must restore the IoLink engine for 4 KiB pages"
                     );
+                }
+                if engine == KvContainerEngine::Iolink || engine == KvContainerEngine::SyncFallback
+                {
+                    assert!(!container.is_native_iocp());
+                }
+                if !cfg!(windows) {
+                    assert!(!container.is_native_iocp());
                 }
                 assert_eq!(
                     std::fs::metadata(&data_path).unwrap().len(),
@@ -4242,6 +4670,11 @@ mod tests {
             "write-back failure must stay retryable"
         );
         assert_eq!(mgr.stats().writebacks, 0);
+        assert_eq!(mgr.stats().io_engine.as_deref(), Some("block"));
+        assert!(
+            mgr.scratch.down_bufs.is_empty(),
+            "scratch write-back buffers cleared after container error"
+        );
 
         // Clear the fault and retry: eviction succeeds and writes the pattern.
         fault.fail_write_on_call.store(0, Ordering::Relaxed);
@@ -4253,5 +4686,432 @@ mod tests {
         fill_pattern_page(&mut expected, 13, layout.page_bytes as usize);
         let disk0 = read_disk_page(&backend, &layout, lid0);
         assert_eq!(disk0, expected);
+    }
+
+    fn expected_engine_name(
+        container: &KvContainer,
+        engine: KvContainerEngine,
+        k: usize,
+    ) -> &'static str {
+        match engine {
+            KvContainerEngine::Iolink => "iolink",
+            KvContainerEngine::SyncFallback => "sync-multiblock",
+            KvContainerEngine::Overlapped => {
+                if container.is_native_iocp() {
+                    "iocp"
+                } else {
+                    "sync-multiblock"
+                }
+            }
+            KvContainerEngine::Auto => {
+                if k == 1 {
+                    "iolink"
+                } else if container.is_native_iocp() {
+                    "iocp"
+                } else {
+                    "sync-multiblock"
+                }
+            }
+        }
+    }
+
+    fn exact_page_layout(
+        n_head_kv: usize,
+        key_len: usize,
+        value_len: usize,
+        kv_type: KvCacheType,
+        capacity: usize,
+        target_bytes: usize,
+    ) -> KvPageLayout {
+        let cfg = test_cfg(n_head_kv, key_len, value_len, 3);
+        KvPageLayout::for_model(&cfg, kv_type, capacity, target_bytes).unwrap()
+    }
+
+    #[test]
+    fn container_nondivisor_page_sizes_roundtrip_file_engines() {
+        // 36 KiB = 9 blocks (int8 layout) and 68 KiB = 17 blocks (f16 layout)
+        // do not divide the 512-block container batch budget.
+        let cases = [
+            (
+                exact_page_layout(2, 64, 64, KvCacheType::Int8, 128, 36 * 1024),
+                36 * 1024u32,
+                9usize,
+            ),
+            (
+                exact_page_layout(2, 68, 68, KvCacheType::F16, 128, 68 * 1024),
+                68 * 1024u32,
+                17usize,
+            ),
+        ];
+        for (layout, page_bytes, k) in cases {
+            assert_eq!(layout.page_bytes, page_bytes);
+            assert_eq!(layout.blocks_per_page as usize, k);
+            let pages_per_batch = (CONTAINER_BATCH_BLOCKS / k).max(1);
+            assert_eq!(pages_per_batch, CONTAINER_BATCH_BLOCKS / k);
+            let total_pages = (pages_per_batch + 3) as u32;
+            for engine in [
+                KvContainerEngine::Auto,
+                KvContainerEngine::Iolink,
+                KvContainerEngine::Overlapped,
+                KvContainerEngine::SyncFallback,
+            ] {
+                let dir = temp_container_dir("nondiv");
+                let (data_path, meta_path) = unique_container_paths(&dir, 0x00D1_71A5);
+                let header = KvContainerHeader {
+                    fingerprint: 0x00D1_71A5,
+                    slots: 1,
+                    gpu_layers: 2,
+                    capacity: 128,
+                    pool_pages: 4,
+                };
+                let mut container = KvContainer::create_file_with_engine(
+                    &data_path,
+                    &meta_path,
+                    layout,
+                    total_pages,
+                    &header,
+                    engine,
+                )
+                .unwrap();
+                assert_eq!(
+                    container.engine_name(),
+                    expected_engine_name(&container, engine, k),
+                    "page_bytes {page_bytes} engine {engine:?}"
+                );
+                assert_eq!(
+                    std::fs::metadata(&data_path).unwrap().len(),
+                    u64::from(total_pages) * u64::from(page_bytes)
+                );
+                let pages: Vec<u32> = (0..total_pages).collect();
+                let mut src: Vec<AlignedBuffer> = pages
+                    .iter()
+                    .map(|&page| {
+                        let mut buf = AlignedBuffer::new_blocks(k);
+                        fill_container_page(&mut buf, page, 0x30, page_bytes as usize);
+                        buf
+                    })
+                    .collect();
+                let expected: Vec<Vec<u8>> = src.iter().map(|b| b.as_slice().to_vec()).collect();
+                // One multi-page write/read spans more than one chunk for K=9/17.
+                container.write_pages(&pages, &mut src).unwrap();
+                for (page, buf) in src.iter().enumerate() {
+                    assert_eq!(buf.blocks(), k, "source buffer {page}");
+                }
+                let mut order = pages.clone();
+                let rotate = 7 % order.len();
+                order.rotate_left(rotate);
+                order.reverse();
+                let mut dst: Vec<AlignedBuffer> =
+                    order.iter().map(|_| AlignedBuffer::new_blocks(k)).collect();
+                container.read_pages(&order, &mut dst).unwrap();
+                for (i, &page) in order.iter().enumerate() {
+                    assert_eq!(dst[i].blocks(), k, "destination buffer {i}");
+                    assert_eq!(
+                        dst[i].as_slice(),
+                        expected[page as usize].as_slice(),
+                        "page {page} engine {engine:?}"
+                    );
+                }
+                let last = total_pages - 1;
+                let mut one = vec![0u8; page_bytes as usize];
+                container.read_one(last, &mut one).unwrap();
+                assert_eq!(one, expected[last as usize]);
+
+                drop(container);
+                let _ = std::fs::remove_file(&data_path);
+                let _ = std::fs::remove_file(&meta_path);
+                let _ = std::fs::remove_dir(&dir);
+            }
+        }
+    }
+
+    #[test]
+    fn kv_paging_stats_reports_io_engine_and_serde_default() {
+        // 4 KiB Auto container reports the restored IoLink engine via stats/JSON.
+        let layout = tiny_layout(KvCacheType::F16, 64);
+        let logical = 2 * layout.pages_per_layer(64);
+        let dir = temp_container_dir("stats4k");
+        let (data_path, meta_path) = unique_container_paths(&dir, 0x57A7);
+        let header = KvContainerHeader {
+            fingerprint: 0x57A7,
+            slots: 1,
+            gpu_layers: 2,
+            capacity: 64,
+            pool_pages: 4,
+        };
+        let container = KvContainer::create_file_with_engine(
+            &data_path,
+            &meta_path,
+            layout,
+            logical,
+            &header,
+            KvContainerEngine::Auto,
+        )
+        .unwrap();
+        assert_eq!(container.engine_name(), "iolink");
+        let mgr = KvPageManager::new(layout, 2, 1, 64, 4, container).unwrap();
+        let stats = mgr.stats();
+        assert_eq!(stats.io_engine.as_deref(), Some("iolink"));
+        assert_eq!(serde_json::to_value(&stats).unwrap()["io_engine"], "iolink");
+        drop(mgr);
+        let _ = std::fs::remove_file(&data_path);
+        let _ = std::fs::remove_file(&meta_path);
+        let _ = std::fs::remove_dir(&dir);
+
+        // 16 KiB Auto container reports the multi-block Overlapped engine
+        // (native IOCP on Windows, synchronous fallback elsewhere/setup fail).
+        let layout16 = layout_for_page_bytes(16384);
+        let dir = temp_container_dir("stats16k");
+        let (data_path, meta_path) = unique_container_paths(&dir, 0x57A8);
+        let header = KvContainerHeader {
+            fingerprint: 0x57A8,
+            slots: 1,
+            gpu_layers: 2,
+            capacity: 64,
+            pool_pages: 2,
+        };
+        let container = KvContainer::create_file_with_engine(
+            &data_path,
+            &meta_path,
+            layout16,
+            2,
+            &header,
+            KvContainerEngine::Auto,
+        )
+        .unwrap();
+        let expected = container.engine_name();
+        assert_eq!(
+            expected,
+            if container.is_native_iocp() {
+                "iocp"
+            } else {
+                "sync-multiblock"
+            }
+        );
+        let mgr = KvPageManager::new(layout16, 2, 1, 64, 2, container).unwrap();
+        assert_eq!(mgr.stats().io_engine.as_deref(), Some(expected));
+        assert_eq!(
+            serde_json::to_value(mgr.stats()).unwrap()["io_engine"],
+            expected
+        );
+        drop(mgr);
+        let _ = std::fs::remove_file(&data_path);
+        let _ = std::fs::remove_file(&meta_path);
+        let _ = std::fs::remove_dir(&dir);
+
+        // Missing io_engine in older JSON falls back to None (serde default).
+        let mut legacy = serde_json::to_value(KvPagingStats::default()).unwrap();
+        assert!(legacy["io_engine"].is_null());
+        legacy.as_object_mut().unwrap().remove("io_engine");
+        let decoded: KvPagingStats = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.io_engine, None);
+    }
+
+    #[test]
+    fn overlapped_missing_and_wrong_size_completions_restore_valid_buffers() {
+        let layout = layout_for_page_bytes(16384);
+        let k = layout.blocks_per_page as usize;
+        let page_bytes = layout.page_bytes as usize;
+
+        // No completions: every moved slot gets a fresh exact-page buffer.
+        let mut dst: Vec<AlignedBuffer> =
+            vec![AlignedBuffer::new_blocks(k), AlignedBuffer::new_blocks(k)];
+        let err =
+            finish_overlapped_read(&[0, 1], &mut dst, &[true, true], Vec::new(), k).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("KV page read failed"), "{msg}");
+        for (i, buf) in dst.iter().enumerate() {
+            assert_eq!(buf.blocks(), k, "read slot {i} must not stay empty");
+        }
+
+        // Partial completion (index 1 only): index 0 is replaced, index 1 keeps
+        // the returned buffer bytes.
+        let mut returned = AlignedBuffer::new_blocks(k);
+        returned.as_mut_slice().fill(0x5A);
+        let completion = OverlappedCompletion {
+            index: 1,
+            buffer: returned,
+            bytes_transferred: page_bytes,
+            status: loki_io::IoStatus::Success,
+        };
+        let mut dst2: Vec<AlignedBuffer> =
+            vec![AlignedBuffer::new_blocks(k), AlignedBuffer::new_blocks(k)];
+        let err = finish_overlapped_read(&[0, 1], &mut dst2, &[true, true], vec![completion], k)
+            .unwrap_err();
+        assert!(format!("{err}").contains("KV page read failed"));
+        assert_eq!(dst2[0].blocks(), k);
+        assert_eq!(dst2[1].blocks(), k);
+        assert!(dst2[0].as_slice().iter().all(|&b| b == 0));
+        assert!(dst2[1].as_slice().iter().all(|&b| b == 0x5A));
+
+        // Wrong-size completion for a moved slot is replaced as well.
+        let wrong = AlignedBuffer::new_blocks(k - 1);
+        let completion = OverlappedCompletion {
+            index: 0,
+            buffer: wrong,
+            bytes_transferred: 0,
+            status: loki_io::IoStatus::Success,
+        };
+        let mut dst3 = vec![AlignedBuffer::new_blocks(k)];
+        let err =
+            finish_overlapped_read(&[0], &mut dst3, &[true], vec![completion], k).unwrap_err();
+        assert!(format!("{err}").contains("KV page read failed"));
+        assert_eq!(dst3[0].blocks(), k);
+
+        // Oversized (non-moved) destination with no completions is untouched.
+        let mut big = vec![AlignedBuffer::new_blocks(k + 1)];
+        big[0].as_mut_slice().fill(0x11);
+        let err = finish_overlapped_read(&[0], &mut big, &[false], Vec::new(), k).unwrap_err();
+        assert!(format!("{err}").contains("KV page read failed"));
+        assert_eq!(big[0].blocks(), k + 1);
+        assert!(big[0].as_slice().iter().all(|&b| b == 0x11));
+
+        // Successful oversized completion copies only the first page_bytes.
+        let mut tmp = AlignedBuffer::new_blocks(k);
+        tmp.as_mut_slice().fill(0x22);
+        let completion = OverlappedCompletion {
+            index: 0,
+            buffer: tmp,
+            bytes_transferred: page_bytes,
+            status: loki_io::IoStatus::Success,
+        };
+        let mut big2 = vec![AlignedBuffer::new_blocks(k + 1)];
+        big2[0].as_mut_slice()[page_bytes..].fill(0x44);
+        finish_overlapped_read(&[0], &mut big2, &[false], vec![completion], k).unwrap();
+        assert!(big2[0].as_slice()[..page_bytes].iter().all(|&b| b == 0x22));
+        assert!(big2[0].as_slice()[page_bytes..].iter().all(|&b| b == 0x44));
+
+        // Write path: missing/partial completions restore exact-page buffers.
+        let mut src: Vec<AlignedBuffer> =
+            vec![AlignedBuffer::new_blocks(k), AlignedBuffer::new_blocks(k)];
+        let err =
+            finish_overlapped_write(&[0, 1], &mut src, &[true, true], Vec::new(), k).unwrap_err();
+        assert!(format!("{err}").contains("KV page write failed"));
+        assert_eq!(src.len(), 2);
+        for buf in &src {
+            assert_eq!(buf.blocks(), k, "write slot must not stay empty");
+        }
+        let mut ret = AlignedBuffer::new_blocks(k);
+        ret.as_mut_slice().fill(0x33);
+        let completion = OverlappedCompletion {
+            index: 0,
+            buffer: ret,
+            bytes_transferred: page_bytes,
+            status: loki_io::IoStatus::Success,
+        };
+        let mut src2: Vec<AlignedBuffer> =
+            vec![AlignedBuffer::new_blocks(k), AlignedBuffer::new_blocks(k)];
+        let err = finish_overlapped_write(&[0, 1], &mut src2, &[true, true], vec![completion], k)
+            .unwrap_err();
+        assert!(format!("{err}").contains("KV page write failed"));
+        for buf in &src2 {
+            assert_eq!(buf.blocks(), k);
+        }
+        assert!(src2[0].as_slice().iter().all(|&b| b == 0x33));
+    }
+
+    #[test]
+    fn ensure_host_buffers_repairs_mis_sized_scratch_buffers() {
+        let mut bufs = vec![
+            AlignedBuffer::empty(),
+            AlignedBuffer::new_blocks(1),
+            AlignedBuffer::new_blocks(4),
+        ];
+        ensure_host_buffers(&mut bufs, 3, 4).unwrap();
+        assert_eq!(bufs.len(), 3);
+        assert!(bufs.iter().all(|b| b.blocks() == 4));
+        // Valid existing scratch buffers are reused, not reallocated.
+        let preserved = bufs[2].as_slice().as_ptr();
+        ensure_host_buffers(&mut bufs, 2, 4).unwrap();
+        assert_eq!(bufs.len(), 3);
+        assert_eq!(bufs[2].as_slice().as_ptr(), preserved);
+    }
+
+    #[test]
+    fn manager_two_dirty_victims_partial_writeback_failure_retries_both() {
+        let layout = tiny_layout(KvCacheType::F16, 64);
+        let pages_per_layer = layout.pages_per_layer(64);
+        let logical = 2 * pages_per_layer;
+        let blocks = logical as u64 * layout.blocks_per_page as u64;
+        let memory = Arc::new(loki_io::MemoryBlocks::new(blocks));
+        let fault = Arc::new(FaultBackend::new(memory));
+        let backend: Arc<dyn BlockBackend> = fault.clone();
+        let container = KvContainer::from_backend(
+            backend.clone(),
+            layout,
+            logical,
+            CONTAINER_QUEUE_DEPTH,
+            CONTAINER_BATCH_BLOCKS,
+        )
+        .unwrap();
+        let mut mgr = KvPageManager::new(layout, 2, 1, 64, 4, container).unwrap();
+        let mut io = FakeIo::new(4, layout.page_bytes as usize, logical);
+
+        // Fill and dirty all four layer-0 pages; pool = 4, so loading layer 1
+        // must evict and write back all four as dirty victims.
+        mgr.ensure_layer(&mut io, 0, 0, 63).unwrap();
+        let base0 = layout.table_base(0, 0, pages_per_layer, 2);
+        let phys: Vec<u32> = (0..4u32)
+            .map(|p| mgr.page_slot[(base0 + p) as usize])
+            .collect();
+        let mut expected: Vec<Vec<u8>> = Vec::new();
+        for p in 0..4u32 {
+            fill_pattern_page(
+                &mut io.pool[phys[p as usize] as usize],
+                40 + p as u8,
+                layout.page_bytes as usize,
+            );
+            expected.push(io.pool[phys[p as usize] as usize].clone());
+        }
+        mgr.mark_dirty_range(&mut io, 0, 0, 0, 63).unwrap();
+
+        let before = mgr.stats();
+        let table_before = io.table.clone();
+        fault.write_calls.store(0, Ordering::Relaxed);
+        fault.fail_write_on_call.store(2, Ordering::Relaxed);
+        let err = mgr.ensure_layer(&mut io, 0, 1, 63).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("KV page write failed"), "{msg}");
+        assert_eq!(
+            fault.write_calls.load(Ordering::Relaxed),
+            2,
+            "first victim wrote, second failed, later victims were not attempted"
+        );
+        // Partial write-back failure: directory/table/stats untouched, every
+        // dirty victim still resident and dirty, no disk_valid bits set.
+        assert_eq!(mgr.stats(), before);
+        assert_eq!(io.table, table_before);
+        for p in 0..4u32 {
+            let lid = (base0 + p) as usize;
+            assert_eq!(
+                mgr.page_slot[lid], phys[p as usize],
+                "victim {p} must stay resident"
+            );
+            assert_eq!(mgr.slot_page[phys[p as usize] as usize], base0 + p);
+            assert!(mgr.dirty[lid], "victim {p} must stay dirty");
+            assert!(
+                !mgr.disk_valid[lid],
+                "victim {p} must not become disk-valid"
+            );
+        }
+        assert!(
+            mgr.scratch.down_bufs.is_empty(),
+            "scratch write-back buffers cleared after container error"
+        );
+        assert!(mgr.poisoned().is_none());
+
+        // Retry with the fault cleared writes back every victim and commits.
+        fault.fail_write_on_call.store(0, Ordering::Relaxed);
+        mgr.ensure_layer(&mut io, 0, 1, 63).unwrap();
+        let after = mgr.stats();
+        assert_eq!(after.writebacks, 4);
+        assert_eq!(after.evictions, 4);
+        for p in 0..4u32 {
+            let lid = base0 + p;
+            assert_eq!(mgr.page_slot[lid as usize], NONE);
+            assert!(mgr.disk_valid[lid as usize]);
+            let disk = read_disk_page(&backend, &layout, lid);
+            assert_eq!(disk, expected[p as usize], "disk page {lid}");
+        }
     }
 }

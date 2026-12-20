@@ -142,15 +142,17 @@ ineligible (partial cache/2C).
   pool (streamed mode) each layer is ensured, marked, encoded and submitted in turn, loading and
   writing back pages as the pool cycles. Works with f16 and int8 KV, full-GPU and hybrid GPU suffix
   (`--gpu-layers N`), batched prefill, speculative verification, snapshot/restore, prompt-cache
-  persistence and `/slots` save/restore. The disk container uses `loki-io` `OverlappedFile` with
-  one multi-block (`K`-block) request per logical page and all pages of a batch submitted together
-  (`LOKI_KV_PAGE_IO=auto` default: native Windows IOCP with synchronous `AlignedFile` fallback;
-  `sync` forces the synchronous multi-block fallback). Dedicated paged WGSL kernels preserve the exact FP
-  expressions and ordering of the non-paged kernels (only KV address arithmetic changes), so
-  greedy outputs are bit-exact with the non-paged path. `GET /props` includes `kv_paging` counters
-  (`pool_pages`, `logical_pages`, `pages_resident`, `page_hits`, `page_loads`, `evictions`,
-  `writebacks`, `bytes_read`, `bytes_written`, `streamed_layer_submits`, `table_updates`) when
-  paging is enabled. GPU backend only: `--device cpu` or `--gpu-layers 0` with paging errors, and
+  persistence and `/slots` save/restore. The disk container engine is selected by
+  `LOKI_KV_PAGE_IO`: `auto` (default) uses the single-block `IoLink`/`IoBatch` worker pipeline
+  for 4 KiB pages (preserving 4 KiB read/write throughput) and multi-block `OverlappedFile` for
+  16/64 KiB pages (one `K`-block request per page, all pages of a batch submitted together; native
+  Windows IOCP with synchronous `AlignedFile` fallback); `iolink`, `iocp`/`overlapped`, and
+  `sync`/`sync_fallback` force the engine, and invalid non-empty values fail container creation.
+  Dedicated paged WGSL kernels preserve the exact FP expressions and ordering of the non-paged
+  kernels (only KV address arithmetic changes), so greedy outputs are bit-exact with the
+  non-paged path. `GET /props` includes `kv_paging` counters (`pool_pages`, `logical_pages`,
+  `pages_resident`, `page_hits`, `page_loads`, `evictions`, `writebacks`, `bytes_read`,
+  `bytes_written`, `streamed_layer_submits`, `table_updates`, `io_engine`) when paging is enabled. GPU backend only: `--device cpu` or `--gpu-layers 0` with paging errors, and
   `--device auto` does not silently fall back to CPU. Continuous-batching/MD coordination is
   disabled while paging is enabled; the non-paged path is unchanged and keeps batching. The
   `.bin` container is preallocated for full logical KV (`logical_pages * page_bytes`, independent
@@ -535,7 +537,8 @@ combines with both fixed and auto plans and with both KV formats).
 `gpu: NVIDIA GeForce RTX 4080 (Vulkan, DiscreteGpu)` or `cpu`) and `kv_type`; auto-planned backends
 include `(auto)` and the memory breakdown in the backend label. When KV paging is enabled the
 backend label appends the effective pool (`paged kv N pages x K KiB (...)`) and `/props` adds a
-`kv_paging` object with live residency, load/eviction/write-back and I/O byte counters. For GPU
+`kv_paging` object with live residency, load/eviction/write-back and I/O byte counters (and
+`io_engine`: `iolink`, `iocp`, or `sync-multiblock`). For GPU
 MoE engines the backend label appends the expert-cache layout (`moe expert cache N slots / S
 shards`) and `/props` adds a `moe_cache` object with hits/misses/evictions/uploads/uploaded_bytes/
 waves (and `poisoned` after a pack failure); dense and CPU engines omit it.
@@ -668,13 +671,17 @@ executes them on independent `IoLink`s with per-link worker pools:
   `loki-engine` consumes containers through `BlockFileFetcher` (direct
   multi-block `read_at` per page), `BlockWaveFetcher` (`IoLink`/`IoBatch`
   single-block waves) and `OverlappedPageFetcher` (one multi-block IOCP read
-  per page); the paged KV `KvContainer` uses the same `OverlappedFile` multi-block engine
-  (`LOKI_KV_PAGE_IO=auto|sync`, one `K`-block request per page, all pages of a batch submitted
-  together, zero-copy page-buffer move/restore). `examples/paged_io_bench.rs` compares the old
-  4 KiB `IoLink` path vs sync multi-block vs overlapped IOCP multi-block for 4/16/64 KiB pages:
-  on Gen5 `C:` 16 KiB read 911 -> 2,020 MiB/s (2.2x), 64 KiB read 1,013 -> 5,971 MiB/s (5.9x),
-  64 KiB write 1,269 -> 3,383 MiB/s (2.7x), while 4 KiB pages stay faster on the 32-worker
-  `IoLink` path (936 vs 520 MiB/s read); see [docs/MFLASHKV_WINDOWS.md](docs/MFLASHKV_WINDOWS.md),
+  per page); the paged KV `KvContainer` selects its engine by page size:
+  `LOKI_KV_PAGE_IO=auto` (default) uses the single-block `IoLink` worker pipeline for 4 KiB pages
+  and multi-block `OverlappedFile` for 16/64 KiB pages (one `K`-block request per page, all pages
+  of a batch submitted together, zero-copy page-buffer move/restore); `iolink`, `iocp`/`overlapped`
+  and `sync`/`sync_fallback` force the engine and `KvPagingStats.io_engine` reports the active
+  one in `/props`. `examples/paged_io_bench.rs` compares `IoLink4K`, `Auto(policy)`,
+  `SyncMultiBlock` and `OverlappedIOCP` for 4/16/64 KiB pages: on Gen5 `C:` Auto restores 4 KiB
+  read/write (`957`/`1,136` MiB/s vs `523`/`178` for multi-block-only), 16 KiB read is 943 ->
+  2,042 MiB/s (2.2x) but 16 KiB write regresses 1,236 -> 819 MiB/s (1.5x; force `iolink` for
+  write-heavy 16 KiB), 64 KiB read 1,050 -> 5,624 MiB/s (5.4x) and write 1,356 -> 3,446 MiB/s
+  (2.5x); see [docs/MFLASHKV_WINDOWS.md](docs/MFLASHKV_WINDOWS.md),
   [docs/PAGED_KV.md](docs/PAGED_KV.md) and [docs/NATIVE_IO.md](docs/NATIVE_IO.md).
 * **Measured (Windows 11, Ryzen 9 7950X, 64 MiB container, release):** on the
   1 TB `CT1000P3PSSD8` Gen4 NVMe (`E:`) 4 KiB random reads scale from ~14.5k
@@ -1352,18 +1359,23 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   sub-page attention: when active layer pages exceed the pool, every token may load and write back
   pages per layer (see the honest streamed ms/token and byte numbers above). Uploads/downloads are
   host-mediated and synchronous within a step (staging ring waits + mapped readback with an RAII
-  unmap guard). The disk container uses `loki-io` `OverlappedFile` with one multi-block `K`-block
-  request per logical page (`LOKI_KV_PAGE_IO=auto` default: native Windows IOCP with synchronous
-  `AlignedFile` fallback, or `sync` to force `OverlappedEngine::SyncFallback`); a multi-page
-  `read_pages`/`write_pages` batch submits all pages together and moves the manager's aligned
-  scratch buffers through the batch without a bounce copy. Gen5 `C:` `paged_io_bench` results:
-  16 KiB read 911 -> 2,020 MiB/s, 64 KiB read 1,013 -> 5,971 MiB/s, 64 KiB write 1,269 ->
-  3,383 MiB/s vs the old 4 KiB `IoLink` path; live Qwen2.5-0.5B RTX 4080 streamed 64-token bench
-  (`--kv-pool-mib 1`) median 93.9 -> 119.8 tok/s (10.65 -> 8.35 ms/token) with byte-identical
-  output across baseline/non-paged/resident/streamed/16 KiB/4 KiB/`sync`. 4 KiB pages remain
-  faster on the 32-worker `IoLink` path (caller-poll IOCP is syscall-bound for single-block
-  pages). There is still no GPU-initiated NVMe path or background prefetch thread overlapping disk
-  I/O with compute in this path. Forward/
+  unmap guard). The disk container engine is selected by `LOKI_KV_PAGE_IO=auto` (default): 4 KiB
+  pages use the single-block `IoLink` worker pipeline (restoring 4 KiB read/write throughput) and
+  16/64 KiB pages use multi-block `OverlappedFile` (one `K`-block request per page, all pages of a
+  batch submitted together, up to 512 blocks = 2 MiB in flight; exact-page manager buffers moved
+  through the batch with missing/wrong-size completions replaced and scratch repaired/cleared on
+  error; native Windows IOCP with synchronous `AlignedFile` fallback). `iolink`, `iocp`/`overlapped`
+  and `sync`/`sync_fallback` force the engine (invalid values fail container creation), and
+  `/props` `kv_paging.io_engine` reports `iolink`, `iocp`, or `sync-multiblock`. Gen5 `C:`
+  `paged_io_bench` Auto results: 4 KiB read/write 957/1,136 MiB/s (restored vs 523/178 for
+  multi-block-only), 16 KiB read 943 -> 2,042 MiB/s (2.2x) but 16 KiB write 1,236 -> 819 MiB/s
+  (1.5x regression; force `iolink` for write-heavy 16 KiB), 64 KiB read 1,050 -> 5,624 MiB/s
+  (5.4x) and write 1,356 -> 3,446 MiB/s (2.5x). Live Qwen2.5-0.5B RTX 4080 streamed 64-token
+  bench (`--kv-pool-mib 1`) median 93.9 -> 119.8 tok/s (10.65 -> 8.35 ms/token) with
+  byte-identical output across baseline/non-paged/resident/streamed/16 KiB/4 KiB/4 KiB
+  streamed/`sync_fallback`/`iolink`; `/props` observed `io_engine` `iolink` (4 KiB Auto), `iocp`
+  (64 KiB Auto) and `sync-multiblock` (`sync_fallback`). There is still no GPU-initiated NVMe path
+  or background prefetch thread overlapping disk I/O with compute in this path. Forward/
   prefill/verify hold the paged lock across a full step; snapshot/restore release it per layer, and
   `/props`/`Engine::kv_paging_stats()` return cached non-blocking stats. Container files are
   per-process residency scratch under `--kv-page-dir` (removed on create failure/drop unless
@@ -1517,11 +1529,11 @@ See [docs/PORTING.md](docs/PORTING.md) for the full list of ported and unported 
 cargo test --workspace
 ```
 
-Unit tests (515 workspace tests - GGUF 75 passed + 1 ignored microbenchmark, CLI 13, tokenizer 7,
-engine 288 passed + 1 ignored manual synthetic MoE bench-fixture writer, registry 4, server 54,
+Unit tests (520 workspace tests - GGUF 75 passed + 1 ignored microbenchmark, CLI 13, tokenizer 7,
+engine 293 passed + 1 ignored manual synthetic MoE bench-fixture writer, registry 4, server 54,
 loki-io 74 [9 library unit tests: 3 portable + 6 Windows-only; 65 integration: 11 buffer,
 9 memory, 8 file, 4 device, 17 engine, 16 overlapped/IOCP], plus 2 loki-io doctests =
-517 passing test cases; 2 ignored helpers), including the **AVX-512/AVX2/SIMD dispatch,
+522 passing test cases; 2 ignored helpers), including the **AVX-512/AVX2/SIMD dispatch,
 parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512
 per-type fallback, subprocess `LOKI_SIMD` integration test, all 34 dot kernels on
 encoded/edge/zero-scale rows, 5 bit-exact dequant kernels, F16/BF16 special values,
@@ -1529,12 +1541,15 @@ active-backend dequant, AVX-512 f32 row dot/selector, ignored `bench_dot_backend
 native I/O layer (9 `loki-io` overlapped unit tests + 16 IOCP/`OverlappedLink`/audit-fix
 integration tests, `OverlappedPageFetcher` 4/8/16/64 KiB + later-window-failure +
 forced-fallback tests and a 64 KiB GPU pipeline case, 6 `par` affinity/topology tests; see
-[docs/NATIVE_IO.md](docs/NATIVE_IO.md)), paged KV multi-block `OverlappedFile` container tests
-(8 new `kv_page` tests, 24 `kv_page` tests total: `LOKI_KV_PAGE_IO` parsing, 4/16/64 KiB
-multi-block round-trips for `Auto` and `SyncFallback`, exact/oversized buffers, pre-I/O
-validation, shared-file disjoint concurrency, cancelled/dropped batches, failed-completion buffer
-restoration, truncated-file overlapped read failure, partial-batch `BlockBackend` failure
-injection, dirty-victim write-back failure/retry; see [docs/PAGED_KV.md](docs/PAGED_KV.md)), and
+[docs/NATIVE_IO.md](docs/NATIVE_IO.md)), paged KV container engine tests (13 new `kv_page` tests,
+29 `kv_page` tests total: `LOKI_KV_PAGE_IO` parsing including `iolink`/`iocp`/`overlapped`/
+`sync_fallback`/invalid values and Auto policy, 4/16/64 KiB multi-block round-trips across all
+file engines, 36 KiB/68 KiB non-divisor-K round-trips, exact/oversized buffers, pre-I/O
+validation, shared-file disjoint concurrency, cancelled/dropped batches, failed/missing/short
+completions restored with valid buffers, `ensure_host_buffers` scratch repair and scratch clear on
+container error, truncated-file overlapped read failure, partial-batch `BlockBackend` failure
+injection, single and two-dirty-victim partial write-back failure/retry, and `io_engine`
+stats/serde; see [docs/PAGED_KV.md](docs/PAGED_KV.md)), and
 **12 runnable CPU MoE tests**
 (merged from `feat/cpu-moe` `b8ab804` at `9bc5e3f`; plus 1 ignored bench-fixture writer: exact grouped batch
 prefill/verify/hybrid-prefix and fused decode vs per-token reference bits across F32/F16/Q8_0/Q4_K,

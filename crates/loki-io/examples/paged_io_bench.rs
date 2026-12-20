@@ -13,16 +13,20 @@
 //! (`--size-mib`, default 128 MiB) with three engines that mirror
 //! `KvContainer`'s read/write implementations:
 //!
-//! * `IoLink-4K (old)`: one single-block `IoBatch` request per 4 KiB block
+//! * `IoLink` (old): one single-block `IoBatch` request per 4 KiB block
 //!   (`K` requests per page through `IoLink` workers, per-block buffers and
 //!   copies) — the pre-native I/O paged-KV container.
 //! * `SyncMultiBlock`: one `K`-block `AlignedFile` `read_at`/`write_at` per
 //!   page, submitted via `OverlappedFile` with `OverlappedEngine::SyncFallback`
-//!   (the `LOKI_KV_PAGE_IO=sync` container engine and the non-Windows fallback).
-//! * `OverlappedAuto`: one `K`-block overlapped request per page through
-//!   `OverlappedFile::submit` (Windows IOCP; synchronous fallback elsewhere),
-//!   moving each page buffer through the batch with no copy — the default
-//!   `KvContainer` engine.
+//!   (`LOKI_KV_PAGE_IO=sync` / `sync_fallback`).
+//! * `OverlappedIOCP`: one `K`-block overlapped request per page through
+//!   `OverlappedFile::submit` (`OverlappedEngine::Auto`: native Windows IOCP
+//!   where available, synchronous fallback elsewhere/setup failure), moving
+//!   each page buffer through the batch with no copy.
+//! * `Auto (policy)`: `KvContainer`'s default selection — `IoLink` for
+//!   `K == 1` (4 KiB pages), `OverlappedIOCP` for `K >= 2`. The observed
+//!   `is_native_iocp`/fallback state is printed at start and is never a hard
+//!   assertion (a synchronous IOCP fallback is supported on every platform).
 //!
 //! Batch sizing matches `KvContainer`: `(512 blocks / K).max(1)` pages are
 //! submitted together, then waited on. Every row is best-of-`--reps` and the
@@ -231,17 +235,29 @@ fn multi_block_write_pages(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Engine {
-    OldIoLink,
+    IoLink,
     SyncMultiBlock,
-    OverlappedAuto,
+    Overlapped,
+    Auto,
 }
 
 impl Engine {
     fn label(self) -> &'static str {
         match self {
-            Engine::OldIoLink => "IoLink-4K (old)",
+            Engine::IoLink => "IoLink4K",
             Engine::SyncMultiBlock => "SyncMultiBlock",
-            Engine::OverlappedAuto => "OverlappedAuto",
+            Engine::Overlapped => "OverlappedIOCP",
+            Engine::Auto => "Auto(policy)",
+        }
+    }
+
+    /// `KvContainer` Auto policy: IoLink for 4 KiB pages (`K == 1`),
+    /// multi-block overlapped for larger pages.
+    fn resolve(self, k: usize) -> Self {
+        match self {
+            Engine::Auto if k == 1 => Engine::IoLink,
+            Engine::Auto => Engine::Overlapped,
+            other => other,
         }
     }
 }
@@ -290,9 +306,10 @@ fn run_engine_once(
     buffers: &mut [AlignedBuffer],
 ) -> Duration {
     let k = page_bytes / BLOCK_SIZE;
+    let mode = engine.resolve(k);
     let warm = pages.len().min(64);
-    match engine {
-        Engine::OldIoLink => {
+    match mode {
+        Engine::IoLink => {
             let file = Arc::new(AlignedFile::open(path).expect("open aligned container"));
             let mut link = IoLink::new(file, 0, CONTAINER_QUEUE_DEPTH).expect("IoLink::new");
             match op {
@@ -314,16 +331,16 @@ fn run_engine_once(
                 }
             }
         }
-        Engine::SyncMultiBlock | Engine::OverlappedAuto => {
-            let file = match engine {
+        Engine::SyncMultiBlock | Engine::Overlapped | Engine::Auto => {
+            let file = match mode {
                 Engine::SyncMultiBlock => {
                     OverlappedFile::open_with_engine(path, OverlappedEngine::SyncFallback)
                         .expect("open sync-fallback container")
                 }
-                Engine::OverlappedAuto => {
+                Engine::Overlapped => {
                     OverlappedFile::open(path).expect("open overlapped container")
                 }
-                Engine::OldIoLink => unreachable!(),
+                Engine::IoLink | Engine::Auto => unreachable!(),
             };
             match op {
                 Operation::Read => {
@@ -465,7 +482,7 @@ fn main() {
 
     let auto_probe = OverlappedFile::open(&path).expect("open overlapped engine probe");
     println!(
-        "engines: {} | {} | {}",
+        "engines: {} | {} | {} (observed is_native_iocp={}, supported fallback otherwise)",
         format_args!("IoLink 4 KiB blocks (qd {CONTAINER_QUEUE_DEPTH})"),
         format_args!(
             "OverlappedFile SyncFallback: {}",
@@ -480,14 +497,13 @@ fn main() {
             if auto_probe.is_native_iocp() {
                 "native Windows IOCP multi-block"
             } else {
-                "synchronous fallback multi-block"
+                "synchronous multi-block fallback"
             }
-        )
+        ),
+        auto_probe.is_native_iocp()
     );
-    assert_eq!(
-        auto_probe.is_native_iocp(),
-        cfg!(windows),
-        "expected native IOCP on Windows (or synchronous fallback elsewhere)"
+    println!(
+        "Auto policy: 4 KiB pages -> IoLink; 16/64 KiB pages -> OverlappedFile (IOCP or synchronous fallback)"
     );
     drop(auto_probe);
     println!();
@@ -506,9 +522,10 @@ fn main() {
             .collect();
         for op in [Operation::Read, Operation::Write] {
             for engine in [
-                Engine::OldIoLink,
+                Engine::IoLink,
+                Engine::Auto,
                 Engine::SyncMultiBlock,
-                Engine::OverlappedAuto,
+                Engine::Overlapped,
             ] {
                 let row = run_row(engine, &path, page_bytes, op, &sequence, &mut buffers, reps);
                 print_row(&row);

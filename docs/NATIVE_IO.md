@@ -511,46 +511,65 @@ same unchanged fetcher code); compare rows within one run.
 
 ### 4.3 Paged KV disk container (`crates/loki-io/examples/paged_io_bench.rs`)
 
-`KvContainer` (`crates/loki-engine/src/kv_page.rs`) now transfers one logical page as one
-multi-block operation of `K = page_bytes / 4096` blocks through `OverlappedFile` (`Auto`: native
-Windows IOCP, synchronous `AlignedFile` fallback elsewhere/on setup failure; `LOKI_KV_PAGE_IO=sync`
-or `OverlappedEngine::SyncFallback` forces synchronous multi-block; in-memory/fault tests use
-multi-block `BlockBackend::read_at`/`write_at`). `read_pages`/`write_pages` move exact-page
-`AlignedBuffer`s from the manager's `EnsureScratch` into `OverlappedRequest`s and submit every
-page of a chunk (`max(1, 512 / K)` pages) in one `OverlappedFile::submit` call, then wait; buffers
-are restored in place on success and error (no bounce copy). `LOKI_KEEP_KV_PAGES=1`, the `.meta`
-diagnostic file, page bytes (multiples of 4096) and the `KvPageIo` host seam are unchanged.
+`KvContainer` (`crates/loki-engine/src/kv_page.rs`) selects its disk engine per page size and
+`LOKI_KV_PAGE_IO`:
+
+* `auto` (default): 4 KiB pages (`blocks_per_page == 1`) keep the previous single-block
+  `IoLink`/`IoBatch` worker pipeline (`K = 1` single-block request per page through 32 workers,
+  preserving the 4 KiB read/write path); pages of 2+ blocks use multi-block `OverlappedFile`
+  (one `K`-block request per page; native Windows IOCP `FILE_FLAG_OVERLAPPED |
+  FILE_FLAG_NO_BUFFERING`, synchronous `AlignedFile` fallback elsewhere or setup failure).
+* explicit `iolink`, `iocp`/`overlapped`, or `sync`/`sync_fallback`/`sync-fallback`/`fallback`
+  (`OverlappedEngine::SyncFallback`); invalid non-empty values fail container creation with a
+  clear `invalid LOKI_KV_PAGE_IO value` error. `KvContainer::create_file_with_engine` takes the
+  explicit `KvContainerEngine`; in-memory/fault tests use `BlockBackend::read_at`/`write_at`
+  (multi-block) through `from_backend`.
+
+The multi-block engine moves exact-page `AlignedBuffer`s from the manager's `EnsureScratch` into
+`OverlappedRequest`s, submits all pages of a chunk (`max(1, 512 / K)` pages = 512 blocks = 2 MiB
+of in-flight page data) in one `OverlappedFile::submit` call and waits; buffers are restored in
+place on success and error (no bounce copy; missing or wrong-size completions are replaced with
+fresh exact-page buffers and reported). `KvContainer` also reports the active engine in
+`KvPagingStats.io_engine` (`"iolink"`, `"iocp"`, `"sync-multiblock"`; `"block"` test seam) via
+`Engine::kv_paging_stats()` and `/props` `kv_paging.io_engine`. `LOKI_KEEP_KV_PAGES=1`, `.meta`
+diagnostics, page bytes (multiples of 4096) and the `KvPageIo` host seam are unchanged.
 
 `cargo run --release -p loki-io --example paged_io_bench -- --path <container> [--size-mib N]
-[--reps N]` benchmarks the three container paths on random page order over a 128 MiB container on
-Gen5 `C:` and 64 MiB on Gen4 `E:` (best of 2 reps; `IoLink-4K` = old `K` single-block requests per
-page through the 32-worker `IoLink`; `SyncMultiBlock` = `OverlappedFile` `SyncFallback`;
-`OverlappedAuto` = native IOCP multi-block `submit` moving page buffers):
+[--reps N]` benchmarks random page order over a 128 MiB container on Gen5 `C:` and 64 MiB on
+Gen4 `E:` (best of 2 reps; `IoLink4K` = old `K` single-block requests/page through 32-worker
+`IoLink`; `Auto(policy)` = K==1 IoLink, K>=2 OverlappedIOCP; `SyncMultiBlock` =
+`OverlappedFile` `SyncFallback`; `OverlappedIOCP` = multi-block overlapped submit moving page
+buffers). The benchmark prints the observed `is_native_iocp`/fallback state and never hard-asserts
+native IOCP (a synchronous fallback is a supported outcome):
 
-| drive | page | op | old 4 KiB `IoLink` | sync multi-block | overlapped IOCP multi-block |
-|---|---:|---|---:|---:|---:|
-| Gen5 `C:` 128 MiB | 4 KiB | read | **936.5 MiB/s, 239,735 pages/s** | 78.5, 20,088 | 520.3, 133,193 |
-| | 4 KiB | write | **1,051.1 MiB/s, 269,080** | 194.2, 49,705 | 180.2, 46,121 |
-| | 16 KiB | read | 911.2 MiB/s, 58,316 | 294.7, 18,863 | **2,019.5, 129,247** (2.2x) |
-| | 16 KiB | write | **1,238.3 MiB/s, 79,253** | 734.7, 47,021 | 813.7, 52,078 |
-| | 64 KiB | read | 1,013.1 MiB/s, 16,210 | 954.1, 15,265 | **5,970.8, 95,533** (5.9x) |
-| | 64 KiB | write | 1,268.9 MiB/s, 20,303 | 2,388.3, 38,213 | **3,382.7, 54,123** (2.7x) |
-| Gen4 `E:` 64 MiB | 4 KiB | read | **774.2 MiB/s, 198,196** | 66.0, 16,885 | 518.1, 132,625 |
-| | 4 KiB | write | **1,253.1 MiB/s, 320,786** | 196.2, 50,222 | 195.7, 50,095 |
-| | 16 KiB | read | 749.1 MiB/s, 47,945 | 205.6, 13,160 | **1,878.7, 120,239** (2.5x) |
-| | 16 KiB | write | **1,342.1 MiB/s, 85,892** | 672.5, 43,038 | 662.7, 42,411 |
-| | 64 KiB | read | 649.7 MiB/s, 10,395 | 595.2, 9,523 | **2,887.0, 46,193** (4.4x) |
-| | 64 KiB | write | 1,291.8 MiB/s, 20,668 | 2,039.1, 32,626 | **3,465.9, 55,454** (2.7x) |
+| drive | page | op | IoLink4K MiB/s, pages/s | Auto(policy) | SyncMultiBlock | OverlappedIOCP |
+|---|---:|---|---:|---:|---:|---:|
+| Gen5 `C:` 128 MiB | 4 KiB | read | **970.0, 248,332** | 957.4, 245,085 | 78.8, 20,172 | 522.9, 133,860 |
+| | 4 KiB | write | **1,223.5, 313,216** | 1,135.6, 290,715 | 192.7, 49,331 | 177.7, 45,483 |
+| | 16 KiB | read | 943.4, 60,381 | **2,041.8, 130,678** | 302.6, 19,368 | 2,031.5, 130,014 |
+| | 16 KiB | write | **1,236.1, 79,110** | 818.8, 52,405 | 750.8, 48,053 | 811.9, 51,961 |
+| | 64 KiB | read | 1,049.8, 16,797 | **5,624.4, 89,991** | 961.2, 15,380 | 5,993.1, 95,889 |
+| | 64 KiB | write | 1,355.7, 21,692 | **3,445.7, 55,132** | 2,618.8, 41,901 | 3,418.4, 54,694 |
+| Gen4 `E:` 64 MiB | 4 KiB | read | **823.7, 210,871** | 796.0, 203,775 | 63.6, 16,293 | 538.9, 137,970 |
+| | 4 KiB | write | **1,326.1, 339,489** | 1,190.5, 304,778 | 197.2, 50,473 | 192.4, 49,266 |
+| | 16 KiB | read | 774.0, 49,535 | **1,935.7, 123,882** | 137.5, 8,801 | 1,877.8, 120,177 |
+| | 16 KiB | write | **1,295.4, 82,907** | 655.6, 41,959 | 665.0, 42,562 | 661.4, 42,331 |
+| | 64 KiB | read | 652.8, 10,445 | **2,936.0, 46,975** | 579.1, 9,265 | 2,959.2, 47,346 |
+| | 64 KiB | write | 1,427.0, 22,832 | **3,432.9, 54,927** | 2,082.9, 33,327 | 3,554.5, 56,872 |
 
-Honest interpretation: with `K = 1` (4 KiB pages) caller-poll IOCP is single-thread syscall-bound,
-so the 32-worker `IoLink` path still wins 4 KiB reads/writes (consistent with §4.1); 16 KiB writes
-also favour the worker pool's parallel single-block writes. Multi-block IOCP wins 16 KiB reads and
-64 KiB reads/writes (the paged KV default page size is 64 KiB), 2.2-5.9x on Gen5 and 2.5-4.4x on
-Gen4. The synchronous fallback exists for portability/forced mode and only beats the old path at
-64 KiB (fewer syscalls). Live paged-KV measurements (Qwen2.5-0.5B RTX 4080/Gen5: identical output
-across resident/streamed/16 KiB/4 KiB/sync modes, streamed 64-token bench 93.9 -> 119.8 tok/s
-median, 10.65 -> 8.35 ms/token, 6-slot eviction server outputs identical, snapshot/restart parity)
-are in [`PAGED_KV.md`](PAGED_KV.md).
+Honest interpretation: Auto restores the previous 32-worker `IoLink` behavior for 4 KiB pages
+(the small IoLink4K vs Auto gap is run-to-run noise; Auto delegates to the same pipeline), fixing
+the 1.8x read / 5.8x write 4 KiB regression of a multi-block-only default. For 16 KiB pages Auto
+uses multi-block IOCP: reads win 2.2x (Gen5) / 2.5x (Gen4), but writes regress ~1.5-2.0x vs the
+old worker pool (1,236 -> 819 MiB/s Gen5, 1,295 -> 656 MiB/s Gen4) - `LOKI_KV_PAGE_IO=iolink` is
+the explicit recovery option for write-heavy 16 KiB workloads. 64 KiB reads/writes win 5.4x/2.5x
+(Gen5) and 4.5x/2.4x (Gen4). `sync` is a portability/forced fallback and only beats the old path
+at 64 KiB. Live paged-KV measurements (Qwen2.5-0.5B RTX 4080/Gen5: byte-identical outputs across
+baseline/non-paged/resident/streamed/16 KiB/4 KiB/`sync_fallback`/`iolink`; streamed 64-token
+bench 93.9 -> 119.8 tok/s median, 10.65 -> 8.35 ms/token; 6-slot eviction server outputs and
+`kv_paging` counters identical; snapshot/restart parity; `/props` `io_engine` observed
+`iolink`/`iocp`/`sync-multiblock`; invalid `LOKI_KV_PAGE_IO` rejected) are in
+[`PAGED_KV.md`](PAGED_KV.md).
 
 ### 4.4 CPU affinity (`par.rs`)
 
@@ -605,17 +624,18 @@ run-to-run noise (a few percent).
   aligned page buffer into the unaligned `PageFetcher::fetch` destination; an
   aligned-buffer pipeline API would avoid that copy but is not wired into the
   GPU staging ring.
-* **Paged KV disk tier now uses the multi-block IOCP container.** `KvContainer`
-  (`kv_page.rs`) issues one multi-block `OverlappedFile` request per page, submits all
-  pages of a batch together and moves the manager's aligned buffers through the batch
-  (§4.3, `docs/PAGED_KV.md`). Remaining limits: caller-poll IOCP is slower than the
-  32-worker `IoLink` path for 4 KiB single-block pages (and 16 KiB container writes),
-  so tiny-page paging does not gain; GPU upload/download remains host-mediated
-  staging with no background prefetch thread overlapping disk I/O with GPU compute
-  in the inference path; `page_cache`'s overlapped prefetch pipeline remains separate
-  from inference; `LOKI_KV_PAGE_IO=sync` / `OverlappedEngine::SyncFallback` is the
-  forced synchronous multi-block fallback.
-* **Single-run benchmark caveats.** `C:` is the Windows system volume; CPU
+* **Paged KV disk tier: Auto by page size.** `KvContainer` (`kv_page.rs`) uses the
+  single-block `IoLink` pipeline for 4 KiB pages (`K == 1`) and multi-block
+  `OverlappedFile` for 16/64 KiB pages (one overlapped `K`-block request per page,
+  all pages of a batch submitted together, exact-page buffers moved/restored; 2 MiB
+  max per batch; `KvPagingStats.io_engine` reports `iolink`/`iocp`/`sync-multiblock`).
+  Remaining limits: 16 KiB container writes regress ~1.5-2.0x under caller-poll IOCP vs
+  the old worker pool (force `LOKI_KV_PAGE_IO=iolink` to recover); 4 KiB pages stay on
+  the old pipeline so the multi-block engine does not apply there; GPU upload/download
+  remains host-mediated staging with no background prefetch thread overlapping disk I/O
+  with GPU compute in the inference path; `page_cache`'s overlapped prefetch pipeline
+  remains separate from inference; `LOKI_KV_PAGE_IO=sync`/`sync_fallback` or
+  `OverlappedEngine::SyncFallback` forces the synchronous multi-block fallback.* **Single-run benchmark caveats.** `C:` is the Windows system volume; CPU
   time from `GetProcessTimes` has 15.6 ms tick granularity and occasional
   accounting noise in single runs; GPU benchmarks use the synthetic
   `PageTransform` consumer, not a real attention kernel.
@@ -633,8 +653,8 @@ run-to-run noise (a few percent).
 | `crates/loki-io/tests/overlapped.rs` | 16 IOCP / `OverlappedLink` integration tests |
 | `crates/loki-io/examples/iocp_bench.rs` | thread-pool vs IOCP benchmark with process CPU time |
 | `crates/loki-engine/src/page_cache.rs` | `OverlappedPageFetcher` (multi-block IOCP page reads), tests, 64 KiB GPU test case |
-| `crates/loki-engine/src/kv_page.rs` | `KvContainer` upgraded to multi-block `OverlappedFile` (`Auto`/`SyncFallback`, `LOKI_KV_PAGE_IO`, zero-copy buffer move/restore) + multi-block `BlockBackend` test seam; 24 `kv_page` tests |
-| `crates/loki-io/examples/paged_io_bench.rs` | old 4 KiB `IoLink` vs sync multi-block vs overlapped IOCP container benchmark (4/16/64 KiB pages) |
+| `crates/loki-engine/src/kv_page.rs` | `KvContainer` with Auto-policy disk engines (`iolink` 4 KiB / multi-block `OverlappedFile` `iocp` or sync fallback, `LOKI_KV_PAGE_IO`, exact-page buffer move/restore, missing-completion replacement) + multi-block `BlockBackend` test seam; 29 `kv_page` tests |
+| `crates/loki-io/examples/paged_io_bench.rs` | IoLink4K / Auto-policy / sync multi-block / overlapped IOCP container benchmark (4/16/64 KiB pages; prints observed IOCP/fallback state) |
 | `crates/loki-engine/examples/page_cache_bench.rs` | 64 KiB suite, `OverlappedPageFetcher` reference/pipeline rows |
 | `crates/loki-engine/src/par.rs` | runtime topology-discovered worker affinity (`LOKI_THREAD_AFFINITY`), tests |
 | `crates/loki-io/README.md`, `README.md`, `docs/MFLASHKV_WINDOWS.md`, `docs/PAGED_KV.md`, `docs/PORTING.md` | documentation and test counts |
