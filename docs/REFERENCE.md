@@ -508,8 +508,8 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
 - **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`
   (Qwen4-35B-A3B, CPU backend only; see the Qwen4exp note below and
   [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md)), `mimo2` (hybrid sliding-window/full-attention MoE,
-  CPU backend only, GGUF-only; see the `mimo2` note below and
-  [docs/MIMO2_CPU.md](MIMO2_CPU.md)), `glm5-next` (GLM-5.3-Flash, CPU backend only, split
+  GGUF-only; CPU backend and full-GPU/hybrid prefix backend; see the `mimo2` note below and
+  [docs/MIMO2_CPU.md](MIMO2_CPU.md) / [docs/MIMO2_GPU.md](MIMO2_GPU.md)), `glm5-next` (GLM-5.3-Flash, CPU backend only, split
   GGUF shard sets; see the GLM5-next note below and [docs/GLM5_NEXT_CPU.md](GLM5_NEXT_CPU.md)),
   and `minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU backend only, split GGUF shard sets; see the
   MiniMax-M3 note below and [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md)).
@@ -653,7 +653,7 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   deferred and rejected with clear `UnsupportedFeature` errors. Verification results, measured
   CPU throughput and the documented near-tie divergence are in
   [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md).
-- **`mimo2` (hybrid sliding-window/full-attention MoE) CPU backend:** strict validation of 32
+- **`mimo2` (hybrid sliding-window/full-attention MoE) CPU + GPU/hybrid backend:** strict validation of 32
   required metadata keys (22 `mimo2.*` architecture keys, 8 tokenizer keys + `general.architecture`/
   `general.type`; optional `general.name`/`file_type`/`quantization_version` and optional
   `add_bos_token`/`add_eos_token` default false) covering 51 blocks = 48 text layers + 3 validated,
@@ -672,7 +672,8 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   `validate_tensor_directory` for header-only validation). `loki info` adds a `mimo2` summary,
   `file_bytes`, a warning that NextN blocks are not executed and the actual `f32` KV type (serve
   `/props` follows; `Mimo2Runner::kv_type()` returns `KvCacheType::F32`, an internal variant not
-  accepted by `--kv-type`); backend label `cpu (mimo2)`. The tokenizer uses the existing `qwen2`
+  accepted by `--kv-type`); CPU backend label `cpu (mimo2)`, GPU/hybrid labels
+  `gpu (mimo2, ...)` / `hybrid (mimo2, ...)` with `ModelInfo.mimo2_gpu`. The tokenizer uses the existing `qwen2`
   pre-tokenizer; chat templates render via minijinja with a custom Python-compatible `tojson`
   filter registered globally (defaults follow Python `json.dumps` `ensure_ascii=true` for
   non-MiniMax templates; MiniMax-M3 templates default bare `tojson` to `ensure_ascii=false`,
@@ -683,17 +684,27 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   positions crossing the sliding ring; quantized synthetic coverage runs Q8_0/Q3_K/Q4_K/Q5_K
   weights against a dequantized F32 twin (max diff 0) and an independent f64 expert-slicing
   reference across all four experts (hidden 512 / expert width 256 row-stride check with
-  per-expert perturbations); `Mimo2Runner::new` rejects invalid hand-built configs.
-  `--device gpu`, explicit `--gpu-layers all|auto|N>0`, `--kv-type int8`, paged KV,
-  `--prompt-cache-dir`/snapshots, speculative/draft options, GPU MoE/VRAM flags and vision/audio
-  are deferred and rejected with clear `UnsupportedFeature` errors. Real-checkpoint tests are
-  env-gated by `LOKI_MIMO2_MODEL`: a header-only test runs on the final file or a header-complete
+  per-expert perturbations); `Mimo2Runner::new` rejects invalid hand-built configs. The GPU/hybrid
+  backend (`--device gpu|auto`, `--gpu-layers all|auto|N|0`, `--vram-budget-mib`,
+  `--moe-expert-cache-mib`, `--moe-expert-format auto|raw`, `--moe-fast-path auto|off`) runs
+  embeddings, QKV/attention/RoPE/KV/dense FFN/output head in WGSL on raw Q8_0/F32 weights and
+  routed raw Q3_K gate/up + Q4_K/Q5_K down experts through a sharded VRAM LRU cache + chunked
+  host mmap staging; synthetic GPU parity is 2.68e-7 (tiny F32) / 4.47e-8 (quantized) max abs
+  logits, real single-token GPU vs CPU cosine 0.9999999995 (max diff 7.95e-4), and greedy France
+  returns `Paris` on full GPU, `--gpu-layers auto`, and hybrid `--gpu-layers 47`; measured on
+  RTX 4080: load 3.3-9.5 s, 21-token prompt prefill 15.5-19.8 s warm (33-44 s first-touch), decode
+  ~1.0 tok/s reported with `--ignore-eos --max-tokens 5` (warm loop 0.55-0.95 s/token),
+  vs the recorded CPU 136.9 s cold prefill / ~0.2 tok/s. `--kv-type int8`, paged KV,
+  `--prompt-cache-dir`/snapshots, speculative/draft options and vision/audio remain deferred and
+  rejected with clear `UnsupportedFeature` errors; NextN/MTP blocks are validated but not
+  executed. Real-checkpoint tests are env-gated by `LOKI_MIMO2_MODEL`: a header-only test runs on the final file or a header-complete
   `.incomplete` download (raw 22-key metadata/values, 508-tensor directory, real tokenizer/chat
   goldens, option rejection; verified on a partial prefix during download and on the complete
   file), while complete-file tests require the exact 151,608,437,152-byte file (Engine load,
   summary, greedy France `Paris` check; verified with token `[59604]` / `"Paris"` / `Stop` and
-  release CLI inspect/info/tokenize/run sanity). Details in
-  [docs/MIMO2_CPU.md](MIMO2_CPU.md).
+  release CLI inspect/info/tokenize/run sanity; plus an env-gated GPU greedy test that reports
+  prompt/decode statistics). Details in [docs/MIMO2_CPU.md](MIMO2_CPU.md) and
+  [docs/MIMO2_GPU.md](MIMO2_GPU.md).
 - **GLM5-next (`glm5-next`, GLM-5.3-Flash) CPU backend:** loads split or single-file GGUF
   checkpoints through the split-aware `GgufFile`; validates 41 `glm5-next.*` geometry keys and
   12 tokenizer keys (reference 46 blocks, hidden 4,096, vocab 154,880, context 1,048,576, 45 text
@@ -1681,11 +1692,13 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   containers (`qwen4exp`) are loadable by Loki today. Other legacy v3 architectures (e.g.
   DeepSeek V4.1 text containers, component-only Engram tables), legacy GGML and ONNX files and
   split GGUF checkpoints without an adapter are inspect-only with clear hints; `loki convert`
-  supports the same Qwen4 legacy v3 containers. `qwen4exp`, `mimo2`, `glm5-next` and
-  `minimaxm31_sakura` are supported on the CPU backend only; GPU/hybrid execution,
-  MTP/NextN/DSpark drafting (including the validated GLM-5.3-Flash block 45), paged KV,
-  snapshots, int8 KV and vision are deferred and rejected at load (`mimo2` is GGUF-only and has
-  no Hugging Face conversion path; MiniMax-M3 rejects contexts above 32768 tokens per slot).
+  supports the same Qwen4 legacy v3 containers. `qwen4exp`, `glm5-next` and
+  `minimaxm31_sakura` are supported on the CPU backend only; `mimo2` supports CPU and
+  GPU/hybrid execution (see [docs/MIMO2_GPU.md](MIMO2_GPU.md)). GPU/hybrid execution for the
+  other dedicated backends, MTP/NextN/DSpark drafting (including the validated GLM-5.3-Flash
+  block 45), paged KV, snapshots, int8 KV and vision are deferred and rejected at load
+  (`mimo2` is GGUF-only and has no Hugging Face conversion path; MiniMax-M3 rejects contexts
+  above 32768 tokens per slot).
 - **Continuous batching caveats:** full-GPU slots batch decode steps of up to 8 active slots into one
   multi-row step when `--max-concurrency > 1` and the shared KV pool fits device buffer limits
   (`pool_bytes ≤ min(max_buffer_size, max_storage_buffer_binding_size)`, `kv_words × slots ≤ u32::MAX`);

@@ -354,8 +354,21 @@ impl Mimo2Runner {
         self.state.byte_size(&self.cfg, capacity)
     }
 
+    /// Exact CPU KV bytes for layers `start_layer..text_layers` only (used by
+    /// the GPU-prefix + CPU-tail hybrid runner so reported KV bytes match the
+    /// layers the CPU actually executes).
+    pub fn state_bytes_from_layer(&self, capacity: usize, start_layer: usize) -> usize {
+        self.state
+            .byte_size_from_layer(&self.cfg, capacity, start_layer)
+    }
+
     pub fn logits(&self) -> &[f32] {
         &self.logits
+    }
+
+    /// Retained token prefix (used by hybrid rewind coordination).
+    pub(crate) fn tokens_snapshot(&self) -> &[u32] {
+        &self.tokens
     }
 
     pub fn forward_token(&mut self, token: u32, pos: usize) -> Result<&[f32], EngineError> {
@@ -431,13 +444,7 @@ impl Mimo2Runner {
             });
         }
         let gguf = Arc::clone(&self.gguf);
-        let cfg = &self.cfg;
-        let weights = &self.weights;
-        let state = &mut self.state;
-        let hidden = cfg.n_embd;
-        let n_head = cfg.n_head;
-        let hd = cfg.head_dim;
-        let vhd = cfg.v_head_dim;
+        let hidden = self.cfg.n_embd;
 
         let mut h = vec![0.0f32; hidden];
         {
@@ -457,6 +464,71 @@ impl Mimo2Runner {
                 .ok_or_else(|| EngineError::Inference("embedding row out of range".into()))?;
             dequantize_row(view.ty, row, &mut h)?;
         }
+        self.forward_layers(h, token, pos, 0, need_logits)
+    }
+
+    /// Execute only layers `start_layer..text_layers` from an externally
+    /// supplied hidden state (GPU-prefix + CPU-tail hybrid execution).
+    ///
+    /// The caller must pass the exact residual-stream hidden state after
+    /// layers `0..start_layer`; this runner owns the CPU KV state for the
+    /// layers it executes. Position/token bookkeeping and logits semantics are
+    /// identical to [`Self::forward_token`].
+    pub(crate) fn forward_tail_from_hidden(
+        &mut self,
+        h: Vec<f32>,
+        token: u32,
+        pos: usize,
+        start_layer: usize,
+        need_logits: bool,
+    ) -> Result<(), EngineError> {
+        if token as usize >= self.cfg.n_vocab {
+            return Err(EngineError::InvalidToken(token));
+        }
+        if pos != self.pos {
+            return Err(EngineError::Inference(format!(
+                "mimo2 position mismatch: expected {pos}, runner is at {}",
+                self.pos
+            )));
+        }
+        if pos >= self.capacity {
+            return Err(EngineError::ContextLengthExceeded {
+                needed: pos + 1,
+                capacity: self.capacity,
+            });
+        }
+        if start_layer > self.cfg.text_layers {
+            return Err(EngineError::Inference(format!(
+                "mimo2 start layer {start_layer} exceeds text layers {}",
+                self.cfg.text_layers
+            )));
+        }
+        if h.len() != self.cfg.n_embd {
+            return Err(EngineError::Inference(format!(
+                "mimo2 hybrid hidden state has {} values, expected {}",
+                h.len(),
+                self.cfg.n_embd
+            )));
+        }
+        self.forward_layers(h, token, pos, start_layer, need_logits)
+    }
+
+    fn forward_layers(
+        &mut self,
+        mut h: Vec<f32>,
+        token: u32,
+        pos: usize,
+        start_layer: usize,
+        need_logits: bool,
+    ) -> Result<(), EngineError> {
+        let gguf = Arc::clone(&self.gguf);
+        let cfg = &self.cfg;
+        let weights = &self.weights;
+        let state = &mut self.state;
+        let hidden = cfg.n_embd;
+        let n_head = cfg.n_head;
+        let hd = cfg.head_dim;
+        let vhd = cfg.v_head_dim;
 
         // Reusable scratch buffers: cleared and resized per use so their
         // allocations are retained across layers/tokens. Every buffer is
@@ -475,7 +547,7 @@ impl Mimo2Runner {
         let mut act = Vec::new();
         let mut down = Vec::new();
 
-        for layer in 0..cfg.text_layers {
+        for layer in start_layer..cfg.text_layers {
             let names = &weights.layer_names[layer];
             // Attention block: pre-attention RMSNorm, fused QKV projection.
             normed.clear();

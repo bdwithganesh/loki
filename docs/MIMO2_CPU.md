@@ -3,10 +3,14 @@
 Status: **CPU-only text inference implemented** in `crates/loki-engine/src/mimo2/`.
 The model loads from a `mimo2` GGUF checkpoint (`general.architecture = mimo2`),
 strictly validates the metadata and tensor inventory, and runs greedy/sampled text
-generation on the existing CPU quantization kernels. GPU execution, hybrid offload,
-NextN/MTP drafting, speculative decoding, paged KV, slot snapshots, int8 KV and
-vision/audio input are deferred; the loader rejects those options explicitly instead
-of silently ignoring them.
+generation on the existing CPU quantization kernels. A GPU/hybrid backend (wgpu/WGSL
+dense/attention kernels + existing raw Q3_K/Q4_K/Q5_K expert kernels, VRAM LRU
+expert cache + host mmap/parallel staging, full 48-layer GPU and prefix-hybrid
+CPU-tail modes) is implemented in `crates/loki-engine/src/mimo2/gpu.rs` and
+documented in [`MIMO2_GPU.md`](MIMO2_GPU.md); `--device cpu` (and `--gpu-layers 0`)
+keeps this CPU path unchanged. NextN/MTP drafting, speculative decoding, paged KV,
+slot snapshots, int8 KV and vision/audio input are deferred; the loader rejects
+those options explicitly instead of silently ignoring them.
 
 ## Geometry and schedule
 
@@ -213,9 +217,13 @@ unit tests.
 
 - `Engine::load` probes `general.architecture = mimo2` before the legacy
   configuration parser, validates metadata and tensors, and builds `Mimo2Runner`
-  slots. `Device::Auto` resolves to `cpu (mimo2)`; `ModelInfo.mimo2` carries the
-  `Mimo2Summary` (layers, schedules, KV heads, dims, experts, ...); `kv_type` is
-  reported as `f32`; a non-fatal warning notes that NextN blocks are not executed.
+  slots. On the CPU path (explicit `--device cpu` or no usable GPU for
+  `--device auto`) the label is `cpu (mimo2)`; `--device gpu`/`--gpu-layers`
+  select the GPU/hybrid runner documented in [`MIMO2_GPU.md`](MIMO2_GPU.md).
+  `ModelInfo.mimo2` carries the `Mimo2Summary` (layers, schedules, KV heads, dims,
+  experts, ...); `kv_type` is reported as `f32`; a non-fatal warning notes that
+  NextN blocks are not executed. GPU/hybrid runs also populate
+  `ModelInfo.mimo2_gpu`.
 - `loki info` prints the summary via the normal `ModelInfo` JSON; serve `/props`
   reports the backend and `kv_type`; `run`/`chat`/`bench`/`serve`/`tokenize`
   accept the GGUF path like other architectures.
@@ -224,14 +232,20 @@ unit tests.
 - `loki convert` keeps its existing behavior for GGUF inputs (already GGUF; use
   direct loading or `loki quantize`); Hugging Face/SafeTensors conversion for this
   architecture is not implemented (GGUF-only support).
-- The CLI rejects explicit non-CPU `--gpu-layers` (`all`, `auto`, `N > 0`) for
-  `mimo2` (and `qwen4exp`).
+- `--device auto` resolves to `cpu (mimo2)` on this CPU path; `--device gpu` and
+  `--gpu-layers all|auto|N` select the GPU/hybrid backend documented in
+  [`MIMO2_GPU.md`](MIMO2_GPU.md). With `--device cpu` (or `--gpu-layers 0`) the CLI
+  rejects explicit GPU layer/VRAM/expert-cache options as before; explicit
+  non-CPU `--gpu-layers` is still rejected for `qwen4exp`, `minimaxm31_sakura` and
+  `glm5-next`.
 - Deferred options fail fast with `EngineError::UnsupportedFeature` naming the
-  architecture: GPU device, hybrid/GPU layers (`Fixed(n > 0)`, `Auto`), speculative
-  decoding/draft model, paged KV flags, prompt-cache directory/snapshots, int8 KV
-  ("mimo2 uses an f32 KV cache"), MoE expert cache/format/fast-path options, VRAM
-  budget and non-default GPU weight formats. Snapshot and speculative verification
-  APIs also return clear unsupported errors.
+  architecture: speculative decoding/draft model, paged KV flags, prompt-cache
+  directory/snapshots, int8 KV ("mimo2 uses an f32 KV cache"), non-default GPU weight
+  formats and, on the CPU path, MoE expert cache/GPU layer/VRAM options. Snapshot and
+  speculative verification APIs also return clear unsupported errors. NextN/MTP
+  execution, vision/audio input, Hugging Face/SafeTensors conversion and (on the
+  GPU/hybrid backend) packed expert formats remain deferred; GPU/hybrid coverage,
+  option validation and measured performance are in [`MIMO2_GPU.md`](MIMO2_GPU.md).
 
 ## Verification
 
@@ -296,9 +310,11 @@ Always-run tests (no real checkpoint required):
   sort_keys, separators, `none`/bool-as-int/positional indent, unknown kwargs),
   the deliberate no-argument Python defaults on a non-mimo
   template (`ensure_ascii=true`, literal `<>&'`), and template tools rendering.
-- `generate.rs` unit tests cover deferred-option rejection for `mimo2`.
-- `loki-cli` unit test covers the explicit `--gpu-layers` guard for `mimo2` and
-  `qwen4exp`.
+- `generate.rs` unit tests cover `mimo2` option validation (GPU/hybrid acceptance
+  plus deferred-feature rejection on CPU and GPU paths).
+- `loki-cli` unit test covers the explicit `--gpu-layers` guard for the remaining
+  CPU-only architectures (`qwen4exp`, `minimaxm31_sakura`, `glm5-next`) and
+  accepts explicit GPU layers for `mimo2`.
 
 Env-gated real-checkpoint tests in `crates/loki-engine/tests/mimo2.rs`:
 
@@ -312,7 +328,7 @@ Env-gated real-checkpoint tests in `crates/loki-engine/tests/mimo2.rs`:
   (exact dtype histogram Q8_0 119 / F32 248 / Q3_K 94 / Q4_K 45 / Q5_K 2 and
   sample shapes/types) via `validate_tensor_directory`, raw tokenizer metadata,
   `Mimo2Config` summary, real tokenizer/chat-template golden prompts, and
-  deferred-option rejection + `Device::Auto` acceptance via
+  deferred-option rejection plus GPU/hybrid option acceptance via
   `validate_mimo2_options`. On a partial file it also asserts full
   `validate_tensors` fails the payload range check; on the complete file it
   asserts `validate_tensors` succeeds.
@@ -321,8 +337,12 @@ Env-gated real-checkpoint tests in `crates/loki-engine/tests/mimo2.rs`:
   `ModelInfo.mimo2` summary, `kv_type = "f32"`, NextN warning, chat/tokenizer
   golden prompts, a short 8-token greedy France run (thinking off) with first-token
   top-k logprobs + timing/output logged and an assertion that the decoded answer
-  contains `Paris`, and deferred-option rejection plus
-  `Device::Auto -> cpu (mimo2)`.
+  contains `Paris`; deferred-option rejection with explicit CPU remaining
+  `cpu (mimo2)`; and `Device::Auto` selecting the GPU/hybrid backend (with
+  `ModelInfo.mimo2_gpu`) when an adapter is available or falling back to
+  `cpu (mimo2)` otherwise. The env-gated `mimo2_real_gpu_greedy_reports_speed`
+  test (documented in [`MIMO2_GPU.md`](MIMO2_GPU.md)) exercises the full 48-layer
+  GPU path on the France prompt and reports measured prompt/decode statistics.
 
 **Measured real-checkpoint results (complete 151,608,437,152-byte file):**
 
@@ -370,12 +390,13 @@ Chunked prefill/grouped MoE and an optional CPU expert LRU cache are deferred.
 
 ## Limits and deferred work
 
-- **Deferred**: GPU/hybrid execution and WGSL kernels; NextN/MTP execution and
-  speculative verification; paged KV; slot snapshots and prompt-cache directory;
-  int8 KV; MoE expert cache/format/fast-path options; chunked prefill/grouped MoE
-  CPU optimization and expert cache; vision/audio input (media tokens render only
-  as template placeholders, no mmproj support); Hugging Face/SafeTensors
-  conversion for `mimo2`.
+- **Deferred**: on the CPU backend, GPU/hybrid execution (see
+  [`MIMO2_GPU.md`](MIMO2_GPU.md) for the implemented GPU/hybrid path); on all
+  backends, NextN/MTP execution and speculative verification, paged KV, slot
+  snapshots and prompt-cache directory, int8 KV, packed GPU expert formats,
+  chunked prefill/grouped MoE CPU optimization and explicit host expert cache,
+  vision/audio input (media tokens render only as template placeholders, no
+  mmproj support), and Hugging Face/SafeTensors conversion for `mimo2`.
 - **Open probes**: long-context sliding-window boundary parity against other
   engines (distance 128 vs 127; HF semantics implemented, `swa_prev` configurable);
   rope theta 1e7 vs the older 5e6 upstream config default; NextN/MTP drafting

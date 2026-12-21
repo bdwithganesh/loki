@@ -175,6 +175,16 @@ impl SlotState {
     /// Full layers reserve `capacity` rows; sliding layers reserve
     /// `min(capacity, swa_span)` rows.
     pub fn byte_size(&self, cfg: &Mimo2Config, capacity: usize) -> usize {
+        self.byte_size_from_layer(cfg, capacity, 0)
+    }
+
+    /// Exact resident bytes for layers `start_layer..cfg.text_layers`.
+    pub fn byte_size_from_layer(
+        &self,
+        cfg: &Mimo2Config,
+        capacity: usize,
+        start_layer: usize,
+    ) -> usize {
         let full_row = cfg
             .kv_full
             .saturating_mul(cfg.head_dim.saturating_add(cfg.v_head_dim))
@@ -183,14 +193,15 @@ impl SlotState {
             .kv_swa
             .saturating_mul(cfg.head_dim.saturating_add(cfg.v_head_dim))
             .saturating_mul(std::mem::size_of::<f32>());
-        let full_bytes = self
-            .full_layer_count()
+        let start = start_layer.min(cfg.text_layers);
+        let full_layers = self.full[start..].iter().flatten().count();
+        let swa_layers = self.swa[start..].iter().flatten().count();
+        let full_bytes = full_layers
             .checked_mul(capacity)
             .and_then(|v| v.checked_mul(full_row))
             .unwrap_or(usize::MAX);
         let swa_positions = capacity.min(cfg.swa_span);
-        let swa_bytes = self
-            .swa_layer_count()
+        let swa_bytes = swa_layers
             .checked_mul(swa_positions)
             .and_then(|v| v.checked_mul(swa_row))
             .unwrap_or(usize::MAX);
