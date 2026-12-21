@@ -1581,3 +1581,272 @@ fn gpu_virtual_gguf_matches_gguf_for_dense_hf_dir() {
     drop(hf);
     cleanup(&gguf_path, &hf_dir);
 }
+
+// ---------------------------------------------------------------------------
+// PyTorch .bin (torch.save zip + pickle) HF directory parity
+// ---------------------------------------------------------------------------
+
+fn torch_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn torch_zip_stored(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in entries {
+        let off = out.len() as u32;
+        let crc = torch_crc32(data);
+        let n = data.len() as u32;
+        out.extend_from_slice(&0x04034b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&[0u8; 4]);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+        central.extend_from_slice(&0x02014b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&[0u8; 4]);
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&n.to_le_bytes());
+        central.extend_from_slice(&n.to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&[0u8; 12]);
+        central.extend_from_slice(&off.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let cd_off = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x06054b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_off.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn torch_pickle_u(out: &mut Vec<u8>, s: &str) {
+    out.push(b'X');
+    out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn torch_pickle_i(out: &mut Vec<u8>, v: i64) {
+    if (0..=255).contains(&v) {
+        out.push(b'K');
+        out.push(v as u8);
+    } else if (0..=65535).contains(&v) {
+        out.push(b'M');
+        out.extend_from_slice(&(v as u16).to_le_bytes());
+    } else {
+        out.push(b'J');
+        out.extend_from_slice(&(v as i32).to_le_bytes());
+    }
+}
+
+fn torch_pickle_tuple(out: &mut Vec<u8>, vals: &[i64]) {
+    if vals.is_empty() {
+        out.push(b')');
+    } else {
+        out.push(b'(');
+        for &v in vals {
+            torch_pickle_i(out, v);
+        }
+        out.push(b't');
+    }
+}
+
+/// Write an HF directory's logical tensors as a PyTorch zip checkpoint
+/// (`pytorch_model.bin`, protocol-2 pickle, contiguous per-tensor storages),
+/// copying config/tokenizer sidecars from `hf_dir`.
+fn write_torch_dir(hf_dir: &Path, tensors: &[HfTensor], dtype: Dtype, tag: &str) -> PathBuf {
+    let dir = hf_dir.parent().unwrap().join(tag);
+    fs::create_dir_all(&dir).unwrap();
+    for entry in fs::read_dir(hf_dir).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() == "model.safetensors" {
+            continue;
+        }
+        fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
+    }
+    let class = match dtype {
+        Dtype::F32 => "FloatStorage",
+        Dtype::Bf16 => "BFloat16Storage",
+    };
+    let elem = match dtype {
+        Dtype::F32 => 4,
+        Dtype::Bf16 => 2,
+    };
+    let mut pkl = vec![0x80, 0x02];
+    pkl.extend_from_slice(b"ccollections\nOrderedDict\nq\x00)Rq\x01(");
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for (i, t) in tensors.iter().enumerate() {
+        torch_pickle_u(&mut pkl, &t.name);
+        pkl.extend_from_slice(b"ctorch._utils\n_rebuild_tensor_v2\n((");
+        torch_pickle_u(&mut pkl, "storage");
+        pkl.extend_from_slice(b"ctorch\n");
+        pkl.extend_from_slice(class.as_bytes());
+        pkl.push(b'\n');
+        torch_pickle_u(&mut pkl, &i.to_string());
+        torch_pickle_u(&mut pkl, "cpu");
+        torch_pickle_i(&mut pkl, (t.data.len() / elem) as i64);
+        pkl.extend_from_slice(b"tQ");
+        torch_pickle_i(&mut pkl, 0);
+        let shape: Vec<i64> = t.shape.iter().map(|&d| d as i64).collect();
+        torch_pickle_tuple(&mut pkl, &shape);
+        let mut stride = vec![1i64; shape.len()];
+        let mut acc = 1i64;
+        for d in (0..shape.len()).rev() {
+            stride[d] = acc;
+            acc *= shape[d];
+        }
+        torch_pickle_tuple(&mut pkl, &stride);
+        pkl.extend_from_slice(b"\x89ccollections\nOrderedDict\n)R");
+        pkl.extend_from_slice(b"tR");
+        entries.push((format!("pytorch_model/data/{i}"), t.data.clone()));
+    }
+    pkl.extend_from_slice(b"u.");
+    let mut all = vec![
+        ("pytorch_model/data.pkl".to_string(), pkl),
+        ("pytorch_model/version".to_string(), b"3\n".to_vec()),
+        ("pytorch_model/byteorder".to_string(), b"little".to_vec()),
+    ];
+    all.extend(entries);
+    fs::write(dir.join("pytorch_model.bin"), torch_zip_stored(&all)).unwrap();
+    dir
+}
+
+#[test]
+fn torch_bin_hf_dir_parity_dense() {
+    let cases: [(&str, &str, &str, &str, Dtype, bool, bool); 2] = [
+        (
+            "qwen2",
+            "qwen2",
+            "Qwen2ForCausalLM",
+            "qwen2",
+            Dtype::F32,
+            true,
+            false,
+        ),
+        (
+            "qwen3",
+            "qwen3",
+            "Qwen3ForCausalLM",
+            "qwen2",
+            Dtype::Bf16,
+            false,
+            true,
+        ),
+    ];
+    for (arch, model_type, class, pre, dtype, qkv_bias, qk_norm) in cases {
+        let f = Fixture {
+            arch,
+            model_type,
+            class,
+            pre,
+            pre_json: qwen2_pre(),
+            dtype,
+            qkv_bias,
+            qk_norm,
+            moe: None,
+            tie: false,
+        };
+        let tag = format!("torch-bin-{arch}");
+        let (gguf_path, hf_dir, hf_tensors) = build_models(&f, &tag);
+        let torch_dir = write_torch_dir(&hf_dir, &hf_tensors, dtype, "torch");
+        let gg = Engine::load(&gguf_path, engine_options(None)).unwrap();
+        let torch = Engine::load(&torch_dir, engine_options(None)).unwrap();
+        assert_eq!(torch.info().format, "hf-dir");
+        assert_eq!(torch.info().architecture, f.arch);
+        assert_info_parity(&gg, &torch, &f);
+        assert_generation_parity(&gg, &torch);
+        let report = loki_formats::inspect(&torch_dir).unwrap();
+        assert_eq!(report.format, "hf-dir");
+        assert_eq!(report.container, "torch_bin");
+        assert_eq!(report.tensor_count, hf_tensors.len());
+        assert_eq!(report.architecture.as_deref(), Some(f.arch));
+        assert!(report.loadable, "{:?}", report.hint);
+        assert_eq!(report.dtypes.len(), 1);
+        assert_eq!(report.dtypes.get(dtype.name()), Some(&hf_tensors.len()));
+        drop(torch);
+        drop(gg);
+        cleanup(&gguf_path, &hf_dir);
+    }
+}
+
+#[test]
+fn torch_bin_moe_materialization_and_parity() {
+    let f = Fixture {
+        arch: "qwen3moe",
+        model_type: "qwen3_moe",
+        class: "Qwen3MoeForCausalLM",
+        pre: "qwen2",
+        pre_json: qwen2_pre(),
+        dtype: Dtype::F32,
+        qkv_bias: false,
+        qk_norm: true,
+        moe: Some(MoeKind::Qwen3Moe),
+        tie: false,
+    };
+    let (gguf_path, hf_dir, hf_tensors) = build_models(&f, "torch-bin-qwen3moe");
+    // Interleave per-expert tensors by sorting names so expert ranges are not
+    // adjacent and synthesis must materialize them.
+    let mut interleaved = hf_tensors.clone();
+    interleaved.sort_by(|a, b| a.name.cmp(&b.name));
+    let torch_dir = write_torch_dir(&hf_dir, &interleaved, f.dtype, "torch-moe");
+    let err = match loki_formats::open_model_with(
+        &torch_dir,
+        &loki_formats::OpenOptions {
+            max_materialize_bytes: 0,
+        },
+    ) {
+        Err(e) => e,
+        Ok(_) => panic!("zero-budget interleaved torch-bin MoE unexpectedly loaded"),
+    };
+    match err {
+        FormatError::MaterializationRequired { needed, budget } => {
+            assert!(needed > 0);
+            assert_eq!(budget, 0);
+        }
+        other => panic!("expected MaterializationRequired, got {other:?}"),
+    }
+    let opened = loki_formats::open_model(&torch_dir).unwrap();
+    assert!(opened.materialized_bytes > 0);
+    assert_eq!(opened.format, loki_formats::ModelFormat::TorchBin);
+    drop(opened);
+
+    let gg = Engine::load(&gguf_path, engine_options(None)).unwrap();
+    let torch = Engine::load(&torch_dir, engine_options(None)).unwrap();
+    assert_eq!(torch.info().format, "hf-dir");
+    assert_info_parity(&gg, &torch, &f);
+    assert_generation_parity(&gg, &torch);
+    let report = loki_formats::inspect(&torch_dir).unwrap();
+    assert_eq!(report.container, "torch_bin");
+    assert!(report.loadable);
+    drop(torch);
+    drop(gg);
+    cleanup(&gguf_path, &hf_dir);
+}

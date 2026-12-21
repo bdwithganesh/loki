@@ -1,7 +1,9 @@
-//! Header-only model inspection (`loki inspect`) shared by GGUF and
-//! SafeTensors/Hugging Face inputs.
+//! Header-only model inspection (`loki inspect`) shared by GGUF, SafeTensors,
+//! PyTorch `.bin`, Hugging Face directories, legacy GGML and ONNX inputs.
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 use loki_gguf::GgufFile;
@@ -9,9 +11,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::detect::{detect_format, ModelFormat};
 use crate::error::FormatError;
+use crate::ggml_legacy::GgmlHeader;
 use crate::hf::config::{peek_config_from_json, read_config_lenient};
-use crate::safetensors::SafeTensorsModel;
+use crate::onnx::OnnxSummary;
 use crate::synthesize::analyze_hf;
+use crate::weights::open_hf_weights;
 use crate::DEFAULT_MAX_MATERIALIZE_BYTES;
 
 /// One weight file/shard in a [`ModelReport`].
@@ -29,7 +33,7 @@ pub struct ModelReport {
     /// High-level format label: `"gguf"`, `"safetensors"`, `"hf-dir"`, ...
     pub format: String,
     /// Weight container description (`"gguf"`, `"safetensors"`,
-    /// `"safetensors-sharded"`).
+    /// `"safetensors-sharded"`, `"torch_bin"`, `"torch_bin-sharded"`, ...).
     pub container: String,
     pub path: String,
     pub architecture: Option<String>,
@@ -97,24 +101,31 @@ pub fn inspect(path: &Path) -> Result<ModelReport, FormatError> {
     let detection = detect_format(path)?;
     match detection.format {
         ModelFormat::Gguf => inspect_gguf(&detection.entry),
-        ModelFormat::SafeTensors => inspect_safetensors(&detection.entry, detection.is_dir),
-        ModelFormat::Unknown => Err(FormatError::UnsupportedFormat {
-            detail: format!(
-                "{} does not look like a recognized model file",
-                path.display()
-            ),
+        ModelFormat::SafeTensors | ModelFormat::TorchBin => {
+            inspect_hf(path, &detection.entry, detection.is_dir)
+        }
+        ModelFormat::GgmlLegacy => inspect_ggml(&detection.entry, path),
+        ModelFormat::Onnx => inspect_onnx(&detection.entry, path),
+        ModelFormat::Unknown => {
+            if let Some(report) = inspect_known_nonloadable(path)? {
+                return Ok(report);
+            }
+            Err(FormatError::UnsupportedFormat {
+                detail: format!(
+                    "{} does not look like a recognized model file",
+                    path.display()
+                ),
+                hint: Some(
+                    "inspectable formats: GGUF, SafeTensors, PyTorch .bin, legacy GGML, ONNX; Hugging Face directories"
+                        .into(),
+                ),
+            })
+        }
+        ModelFormat::LegacyV3 => Err(FormatError::UnsupportedFormat {
+            detail: "inspection for format 'legacy_v3' is planned for a future release".to_string(),
             hint: Some(
-                "supported formats in this build: GGUF and SafeTensors / Hugging Face directories"
+                "this build inspects GGUF, SafeTensors, PyTorch .bin, legacy GGML and ONNX inputs"
                     .into(),
-            ),
-        }),
-        other => Err(FormatError::UnsupportedFormat {
-            detail: format!(
-                "inspection for format '{}' is planned for a future release",
-                other.as_str()
-            ),
-            hint: Some(
-                "this build inspects GGUF and SafeTensors / Hugging Face directories".into(),
             ),
         }),
     }
@@ -216,21 +227,27 @@ fn error_hint(err: &FormatError) -> String {
             format!("tensor '{tensor}' has dtype {dtype}; only F64/F32/F16/BF16/I64/I32/I16/I8 are supported")
         }
         FormatError::MaterializationRequired { needed, budget } => format!(
-            "requires materializing {needed} bytes (budget {budget}); increase --max-materialize-mib for direct loading (the planned `loki convert` command is not yet available)"
+            "requires materializing {needed} bytes (budget {budget}); increase --max-materialize-mib for direct loading, or run `loki convert <src> -o model.gguf`"
         ),
         other => other.to_string(),
     }
 }
 
-fn inspect_safetensors(path: &Path, is_dir: bool) -> Result<ModelReport, FormatError> {
-    let model = SafeTensorsModel::open(path)?;
-    let dir = model.dir().to_path_buf();
-    let container = if is_dir && model.index_path().is_some() {
-        "safetensors-sharded"
-    } else {
-        "safetensors"
+fn inspect_hf(path: &Path, entry: &Path, is_dir: bool) -> Result<ModelReport, FormatError> {
+    let (weight_format, detected_is_dir, model) = open_hf_weights(entry)?;
+    let is_dir = is_dir || detected_is_dir;
+    let base = match weight_format {
+        ModelFormat::SafeTensors => "safetensors",
+        ModelFormat::TorchBin => "torch_bin",
+        other => other.as_str(),
     };
-    let format = if is_dir { "hf-dir" } else { "safetensors" };
+    let container = if is_dir && model.index_path().is_some() {
+        format!("{base}-sharded")
+    } else {
+        base.to_string()
+    };
+    let format = if is_dir { "hf-dir" } else { base };
+    let dir = model.dir().to_path_buf();
 
     let mut total_params = 0u64;
     let mut dtypes: BTreeMap<String, usize> = BTreeMap::new();
@@ -239,24 +256,26 @@ fn inspect_safetensors(path: &Path, is_dir: bool) -> Result<ModelReport, FormatE
         *dtypes.entry(info.dtype.name().to_string()).or_insert(0) += 1;
     }
 
-    let mut shards = Vec::with_capacity(model.shards().len());
-    for shard in model.shards() {
-        let file = if is_dir {
-            shard
-                .path()
-                .strip_prefix(&dir)
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| file_name_of(shard.path()))
-        } else {
-            file_name_of(shard.path())
-        };
-        shards.push(ShardInfo {
-            file,
-            bytes: shard.file_len(),
-            tensor_bytes: shard.data_len(),
-            tensors: shard.tensors().len(),
-        });
-    }
+    let shards: Vec<ShardInfo> = model
+        .shards()
+        .into_iter()
+        .map(|s| {
+            let file = if is_dir {
+                s.path
+                    .strip_prefix(&dir)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| file_name_of(s.path))
+            } else {
+                file_name_of(s.path)
+            };
+            ShardInfo {
+                file,
+                bytes: s.file_len,
+                tensor_bytes: s.tensor_bytes,
+                tensors: s.tensors,
+            }
+        })
+        .collect();
 
     let config_json = read_config_lenient(&dir);
     let peek = config_json.as_ref().map(peek_config_from_json);
@@ -271,12 +290,13 @@ fn inspect_safetensors(path: &Path, is_dir: bool) -> Result<ModelReport, FormatE
             .map(str::to_string)
     });
 
-    let analysis = analyze_hf(&model);
-    let (loadable, hint, warnings) = match analysis {
+    let mut warnings = model.warnings().to_vec();
+    let analysis = analyze_hf(model.as_ref());
+    let (loadable, hint) = match analysis {
         Ok(analysis) => {
             architecture = Some(analysis.config.arch.clone());
             name = Some(analysis.config.name.clone());
-            let mut warnings = analysis.warnings;
+            warnings.extend(analysis.warnings);
             if analysis.materialized_bytes > DEFAULT_MAX_MATERIALIZE_BYTES {
                 warnings.push(format!(
                     "requires materializing {} bytes, above the default {} byte budget",
@@ -285,19 +305,18 @@ fn inspect_safetensors(path: &Path, is_dir: bool) -> Result<ModelReport, FormatE
                 (
                     false,
                     Some(format!(
-                        "raise --max-materialize-mib to at least {} MiB for direct loading (materialization {} bytes); the planned `loki convert` command is not yet available",
+                        "raise --max-materialize-mib to at least {} MiB for direct loading (materialization {} bytes), or run `loki convert <src> -o model.gguf`",
                         analysis.materialized_bytes.div_ceil(1024 * 1024),
                         analysis.materialized_bytes
                     )),
-                    warnings,
                 )
             } else {
-                (true, None, warnings)
+                (true, None)
             }
         }
         Err(err) => {
             let hint = error_hint(&err);
-            let mut warnings = vec![format!("not loadable: {err}")];
+            warnings.push(format!("not loadable: {err}"));
             if let Some(peek) = &peek {
                 if architecture.is_none() {
                     architecture = peek.model_type.clone();
@@ -306,21 +325,27 @@ fn inspect_safetensors(path: &Path, is_dir: bool) -> Result<ModelReport, FormatE
                     warnings.push(format!("model class {class}"));
                 }
             }
-            (false, Some(hint), warnings)
+            (false, Some(hint))
         }
     };
 
     let resources = sidecar_resources(&dir);
+    let tensor_count = model.tensor_count();
+    let total_tensor_bytes = model
+        .shards()
+        .iter()
+        .map(|s| s.tensor_bytes)
+        .fold(0u64, u64::saturating_add);
 
     Ok(ModelReport {
         format: format.to_string(),
-        container: container.to_string(),
+        container,
         path: path.display().to_string(),
         architecture,
         name,
-        tensor_count: model.tensor_count(),
+        tensor_count,
         total_params,
-        total_tensor_bytes: model.total_tensor_bytes(),
+        total_tensor_bytes,
         dtypes,
         shards,
         resources,
@@ -328,4 +353,229 @@ fn inspect_safetensors(path: &Path, is_dir: bool) -> Result<ModelReport, FormatE
         hint,
         warnings,
     })
+}
+
+fn inspect_ggml(entry: &Path, path: &Path) -> Result<ModelReport, FormatError> {
+    let header = GgmlHeader::parse(entry)?;
+    let mut total_params = 0u64;
+    let mut total_tensor_bytes = 0u64;
+    let mut dtypes: BTreeMap<String, usize> = BTreeMap::new();
+    for t in &header.tensors {
+        total_params = total_params.saturating_add(t.numel);
+        total_tensor_bytes = total_tensor_bytes.saturating_add(t.byte_len);
+        *dtypes.entry(t.ty.name().to_string()).or_insert(0) += 1;
+    }
+    let mut warnings = vec![
+        format!("legacy GGML container: {}", header.format_label()),
+        format!(
+            "hyperparameters: n_vocab={}, n_embd={}, n_mult={}, n_head={}, n_layer={}, n_rot={}, n_ff={}, ftype={} ({})",
+            header.n_vocab,
+            header.n_embd,
+            header.n_mult,
+            header.n_head,
+            header.n_layer,
+            header.n_rot,
+            header.n_ff,
+            header.ftype,
+            header.ftype_name
+        ),
+        format!(
+            "vocabulary: {} entries{}",
+            header.n_vocab,
+            if header.vocab_has_scores {
+                " with scores"
+            } else {
+                " without scores"
+            }
+        ),
+        "inspect-only: legacy GGML tensors are not loaded".to_string(),
+    ];
+    let hint = header.hint();
+    warnings.shrink_to_fit();
+    Ok(ModelReport {
+        format: "ggml_legacy".to_string(),
+        container: format!("{}-v{}", header.format.name(), header.version),
+        path: path.display().to_string(),
+        architecture: Some("llama".to_string()),
+        name: None,
+        tensor_count: header.tensors.len(),
+        total_params,
+        total_tensor_bytes,
+        dtypes,
+        shards: vec![ShardInfo {
+            file: file_name_of(path),
+            bytes: header.file_len,
+            tensor_bytes: total_tensor_bytes,
+            tensors: header.tensors.len(),
+        }],
+        resources: Vec::new(),
+        loadable: false,
+        hint: Some(hint),
+        warnings,
+    })
+}
+
+fn inspect_onnx(entry: &Path, path: &Path) -> Result<ModelReport, FormatError> {
+    let summary = OnnxSummary::parse(entry)?;
+    let mut total_params = 0u64;
+    let mut total_tensor_bytes = 0u64;
+    let mut dtypes: BTreeMap<String, usize> = BTreeMap::new();
+    for t in &summary.initializers {
+        total_params = total_params.saturating_add(t.numel);
+        total_tensor_bytes = total_tensor_bytes.saturating_add(t.byte_len);
+        *dtypes
+            .entry(crate::onnx::dtype_name(t.data_type))
+            .or_insert(0) += 1;
+    }
+    let mut warnings =
+        vec!["inspect-only: ONNX graphs and initializer payloads are not loaded".to_string()];
+    if let Some(v) = summary.ir_version {
+        warnings.push(format!("ir_version: {v}"));
+    }
+    let mut producer = Vec::new();
+    if let Some(p) = &summary.producer_name {
+        producer.push(p.clone());
+    }
+    if let Some(v) = &summary.producer_version {
+        producer.push(v.clone());
+    }
+    if !producer.is_empty() {
+        warnings.push(format!("producer: {}", producer.join(" ")));
+    }
+    if let Some(d) = &summary.domain {
+        if !d.is_empty() {
+            warnings.push(format!("model domain: {d}"));
+        }
+    }
+    if let Some(v) = summary.model_version {
+        warnings.push(format!("model_version: {v}"));
+    }
+    if !summary.opsets.is_empty() {
+        let ops: Vec<String> = summary
+            .opsets
+            .iter()
+            .map(|(d, v)| {
+                if d.is_empty() {
+                    format!("ai.onnx v{v}")
+                } else {
+                    format!("{d} v{v}")
+                }
+            })
+            .collect();
+        warnings.push(format!("opset imports: {}", ops.join(", ")));
+    }
+    if let Some(g) = &summary.graph_name {
+        if !g.is_empty() {
+            warnings.push(format!("graph name: {g}"));
+        }
+    }
+    warnings.push(format!("graph nodes: {}", summary.node_count));
+    const MAX_IO_LISTED: usize = 32;
+    let describe_io = |label: &str, items: &[crate::onnx::OnnxValueInfo]| -> String {
+        let shown: Vec<String> = items
+            .iter()
+            .take(MAX_IO_LISTED)
+            .map(|v| v.describe())
+            .collect();
+        let more = items.len().saturating_sub(shown.len());
+        if more > 0 {
+            format!(
+                "{label} ({}): {} ... and {more} more",
+                items.len(),
+                shown.join(", ")
+            )
+        } else {
+            format!("{label} ({}): {}", items.len(), shown.join(", "))
+        }
+    };
+    warnings.push(describe_io("inputs", &summary.inputs));
+    warnings.push(describe_io("outputs", &summary.outputs));
+    if summary.sparse_initializer_count > 0 {
+        warnings.push(format!(
+            "sparse initializers: {}",
+            summary.sparse_initializer_count
+        ));
+    }
+    Ok(ModelReport {
+        format: "onnx".to_string(),
+        container: "onnx".to_string(),
+        path: path.display().to_string(),
+        architecture: None,
+        name: summary.graph_name.clone().filter(|s| !s.is_empty()),
+        tensor_count: summary.initializers.len(),
+        total_params,
+        total_tensor_bytes,
+        dtypes,
+        shards: vec![ShardInfo {
+            file: file_name_of(path),
+            bytes: summary.file_len,
+            tensor_bytes: total_tensor_bytes,
+            tensors: summary.initializers.len(),
+        }],
+        resources: Vec::new(),
+        loadable: false,
+        hint: Some(summary.hint()),
+        warnings,
+    })
+}
+
+/// Non-loadable containers recognized by extension or magic; `inspect`
+/// reports only their kind and file size.
+fn inspect_known_nonloadable(path: &Path) -> Result<Option<ModelReport>, FormatError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let mut kind: Option<&str> = match ext.as_str() {
+        "tflite" => Some("tflite"),
+        "pb" => Some("tensorflow-pb"),
+        "h5" | "hdf5" => Some("hdf5"),
+        "npz" => Some("numpy-npz"),
+        "msgpack" => Some("msgpack"),
+        "paddle" | "pdparams" | "pdmodel" => Some("paddle"),
+        _ => None,
+    };
+    if kind.is_none() {
+        let mut head = [0u8; 8];
+        let n = File::open(path)
+            .and_then(|mut f| f.read(&mut head))
+            .map_err(|e| crate::error::io_at(path, e))?;
+        if n >= 8 && &head[..8] == b"\x89HDF\r\n\x1a\n" {
+            kind = Some("hdf5");
+        } else if n >= 8 && &head[4..8] == b"TFL3" {
+            kind = Some("tflite");
+        }
+    }
+    let Some(kind) = kind else {
+        return Ok(None);
+    };
+    let bytes = std::fs::metadata(path)
+        .map_err(|e| crate::error::io_at(path, e))?
+        .len();
+    Ok(Some(ModelReport {
+        format: kind.to_string(),
+        container: format!("{kind}-uninspected"),
+        path: path.display().to_string(),
+        architecture: None,
+        name: None,
+        tensor_count: 0,
+        total_params: 0,
+        total_tensor_bytes: 0,
+        dtypes: BTreeMap::new(),
+        shards: vec![ShardInfo {
+            file: file_name_of(path),
+            bytes,
+            tensor_bytes: 0,
+            tensors: 0,
+        }],
+        resources: Vec::new(),
+        loadable: false,
+        hint: Some(format!(
+            "unrecognized non-loadable model container ({kind}); only file metadata is reported — convert to GGUF or a supported Hugging Face checkpoint"
+        )),
+        warnings: vec![format!(
+            "unsupported container kind '{kind}': no parser is available (inspect-only metadata)"
+        )],
+    }))
 }

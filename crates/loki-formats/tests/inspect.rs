@@ -114,13 +114,13 @@ fn detect_format_covers_files_dirs_and_magic() {
         FormatError::MissingConfig { .. }
     ));
 
-    // Planned formats are detected (not loadable yet).
+    // PyTorch zip checkpoints are detected by extension and by PK magic.
     let zip = dir.join("pytorch_model.bin");
     fs::write(&zip, b"PK\x03\x04rest").unwrap();
     let d = detect_format(&zip).unwrap();
     assert_eq!(d.format, ModelFormat::TorchBin);
     assert!(
-        d.notes.iter().any(|n| n.contains("planned")),
+        d.notes.iter().any(|n| n.contains("PyTorch zip archive")),
         "{:?}",
         d.notes
     );
@@ -158,10 +158,28 @@ fn detect_format_covers_files_dirs_and_magic() {
         detect_format(&ggml).unwrap().format,
         ModelFormat::GgmlLegacy
     );
-
+    let ggjt_rev = dir.join("old-rev.bin");
+    fs::write(&ggjt_rev, b"tjgg\x03\x00\x00\x00").unwrap();
+    assert_eq!(
+        detect_format(&ggjt_rev).unwrap().format,
+        ModelFormat::GgmlLegacy
+    );
+    let ggml_old = dir.join("old-ggml.bin");
+    fs::write(&ggml_old, b"lmgg\x03\x00\x00\x00").unwrap();
+    assert_eq!(
+        detect_format(&ggml_old).unwrap().format,
+        ModelFormat::GgmlLegacy
+    );
     let onnx = dir.join("model.onnx");
     fs::write(&onnx, b"\x08\x07\x12\x00").unwrap();
     assert_eq!(detect_format(&onnx).unwrap().format, ModelFormat::Onnx);
+
+    let h5 = dir.join("weights.h5");
+    fs::write(&h5, b"\x89HDF\r\n\x1a\nrest").unwrap();
+    assert_eq!(detect_format(&h5).unwrap().format, ModelFormat::Unknown);
+    let tflite = dir.join("m.tflite");
+    fs::write(&tflite, b"\x00\x00\x00\x00TFL3rest").unwrap();
+    assert_eq!(detect_format(&tflite).unwrap().format, ModelFormat::Unknown);
 
     let unknown = dir.join("random.dat");
     fs::write(&unknown, b"hello world").unwrap();
@@ -178,33 +196,73 @@ fn detect_format_covers_files_dirs_and_magic() {
 }
 
 #[test]
-fn planned_formats_open_and_inspect_are_rejected_clearly() {
+fn unsupported_and_planned_formats_are_rejected_clearly() {
     let dir = temp_dir("planned");
-    let cases: [(&str, &[u8], ModelFormat); 5] = [
-        ("m.bin", b"PK\x03\x04xx", ModelFormat::TorchBin),
-        ("m.ninfer", b"NINFER\0\x03xx", ModelFormat::LegacyV3),
-        ("m.ggml", b"ggml\x01\x00\x00\x00", ModelFormat::GgmlLegacy),
-        ("m.onnx", b"\x08\x07", ModelFormat::Onnx),
-        ("m.unknown", b"garbage", ModelFormat::Unknown),
-    ];
-    for (name, bytes, expected) in cases {
-        let path = write_file(&dir, name, bytes);
-        assert_eq!(detect_format(&path).unwrap().format, expected);
-        match open_model(&path).unwrap_err() {
-            FormatError::UnsupportedFormat { detail, hint } => {
-                assert!(
-                    detail.contains("planned") || detail.contains("unrecognized"),
-                    "{name}: {detail}"
-                );
-                assert!(hint.is_some(), "{name}");
-            }
-            other => panic!("{name}: expected UnsupportedFormat, got {other:?}"),
+    // Legacy v3 loading/inspection is still planned (next phase).
+    let ninfer = write_file(&dir, "m.ninfer", b"NINFER\0\x03xx");
+    assert_eq!(
+        detect_format(&ninfer).unwrap().format,
+        ModelFormat::LegacyV3
+    );
+    match open_model(&ninfer).unwrap_err() {
+        FormatError::UnsupportedFormat { detail, hint } => {
+            assert!(detail.contains("planned"), "{detail}");
+            assert!(hint.is_some());
         }
-        match inspect(&path).unwrap_err() {
-            FormatError::UnsupportedFormat { .. } => {}
-            other => panic!("{name}: expected UnsupportedFormat from inspect, got {other:?}"),
-        }
+        other => panic!("expected UnsupportedFormat, got {other:?}"),
     }
+    assert!(matches!(
+        inspect(&ninfer).unwrap_err(),
+        FormatError::UnsupportedFormat { .. }
+    ));
+
+    // Unknown garbage stays an unrecognized format.
+    let unknown = write_file(&dir, "m.unknown", b"garbage");
+    assert_eq!(
+        detect_format(&unknown).unwrap().format,
+        ModelFormat::Unknown
+    );
+    match open_model(&unknown).unwrap_err() {
+        FormatError::UnsupportedFormat { detail, hint } => {
+            assert!(detail.contains("recognized"), "{detail}");
+            assert!(hint.is_some());
+        }
+        other => panic!("expected UnsupportedFormat, got {other:?}"),
+    }
+    assert!(matches!(
+        inspect(&unknown).unwrap_err(),
+        FormatError::UnsupportedFormat { .. }
+    ));
+
+    // Corrupt zip/pickle, legacy GGML and ONNX now surface parse errors.
+    let bad_zip = write_file(&dir, "m.bin", b"PK\x03\x04xx");
+    assert_eq!(
+        detect_format(&bad_zip).unwrap().format,
+        ModelFormat::TorchBin
+    );
+    assert!(matches!(
+        open_model(&bad_zip).unwrap_err(),
+        FormatError::Zip { .. }
+    ));
+    assert!(matches!(
+        inspect(&bad_zip).unwrap_err(),
+        FormatError::Zip { .. }
+    ));
+    let bad_ggml = write_file(&dir, "m.ggml", b"ggml\x01\x00\x00\x00");
+    assert_eq!(
+        detect_format(&bad_ggml).unwrap().format,
+        ModelFormat::GgmlLegacy
+    );
+    assert!(matches!(
+        open_model(&bad_ggml).unwrap_err(),
+        FormatError::Container { .. }
+    ));
+    let bad_onnx = write_file(&dir, "m.onnx", b"\x08\x07");
+    assert_eq!(detect_format(&bad_onnx).unwrap().format, ModelFormat::Onnx);
+    assert!(matches!(
+        open_model(&bad_onnx).unwrap_err(),
+        FormatError::Container { .. }
+    ));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -369,16 +427,615 @@ fn missing_explicit_gguf_keeps_gguf_io_error() {
 }
 
 #[test]
-fn materialization_hints_point_to_planned_convert() {
+fn materialization_hints_point_to_convert() {
     let msg = FormatError::MaterializationRequired {
         needed: 4096,
         budget: 1024,
     }
     .to_string();
     assert!(msg.contains("--max-materialize-mib"), "{msg}");
+    assert!(msg.contains("loki convert <src> -o model.gguf"), "{msg}");
+    assert!(!msg.contains("not yet available"), "{msg}");
+}
+
+// ---------------------------------------------------------------------------
+// Legacy GGML and ONNX inspect-only tests
+// ---------------------------------------------------------------------------
+
+use loki_formats::ggml_legacy::GgmlHeader;
+use loki_formats::onnx::OnnxSummary;
+
+struct LegacyTensorSpec {
+    name: &'static str,
+    dims: &'static [u32],
+    dtype: u32,
+    data: &'static [u8],
+}
+
+static LEGACY_F32_512: [u8; 512] = [0u8; 512];
+static LEGACY_F16_128: [u8; 128] = [0u8; 128];
+static LEGACY_Q4_36: [u8; 36] = [0u8; 36];
+
+fn legacy_tensors() -> Vec<LegacyTensorSpec> {
+    vec![
+        LegacyTensorSpec {
+            name: "tok_embeddings.weight",
+            dims: &[8, 16],
+            dtype: 0,
+            data: &LEGACY_F32_512,
+        },
+        LegacyTensorSpec {
+            name: "layers.0.feed_forward.w1.weight",
+            dims: &[8, 16],
+            dtype: 0,
+            data: &LEGACY_F32_512,
+        },
+        LegacyTensorSpec {
+            name: "layers.0.attention.wq.weight",
+            dims: &[8, 8],
+            dtype: 1,
+            data: &LEGACY_F16_128,
+        },
+        LegacyTensorSpec {
+            name: "layers.0.attention.wv.weight",
+            dims: &[32, 2],
+            dtype: 2,
+            data: &LEGACY_Q4_36,
+        },
+    ]
+}
+
+fn build_legacy_ggml(
+    magic: &[u8; 4],
+    version: Option<u32>,
+    ftype: u32,
+    with_scores: bool,
+    pad: bool,
+    tensors: &[LegacyTensorSpec],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(magic);
+    if let Some(v) = version {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for x in [3u32, 8, 4, 2, 1, 4, ftype] {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    for tok in [&b"<unk>"[..], &b"<s>"[..], &b"</s>"[..]] {
+        out.extend_from_slice(&(tok.len() as u32).to_le_bytes());
+        out.extend_from_slice(tok);
+        if with_scores {
+            out.extend_from_slice(&0.5f32.to_le_bytes());
+        }
+    }
+    for t in tensors {
+        out.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(t.name.len() as u32).to_le_bytes());
+        out.extend_from_slice(&t.dtype.to_le_bytes());
+        for d in t.dims {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(t.name.as_bytes());
+        if pad {
+            while out.len() % 32 != 0 {
+                out.push(0);
+            }
+        }
+        out.extend_from_slice(t.data);
+    }
+    out
+}
+
+#[test]
+fn legacy_ggml_inspect_and_rejections() {
+    let dir = temp_dir("ggml-legacy");
+    let tensors = legacy_tensors();
+    let ggjt = build_legacy_ggml(b"tjgg", Some(3), 2, true, true, &tensors);
+    let path = write_file(&dir, "model.ggjt.bin", &ggjt);
+    let header = GgmlHeader::parse(&path).unwrap();
+    assert_eq!(header.format_label(), "ggjt v3");
+    assert_eq!(header.n_vocab, 3);
+    assert_eq!(header.n_embd, 8);
+    assert_eq!(header.n_layer, 1);
+    assert_eq!(header.n_ff, 16);
+    assert_eq!(header.ftype_name, "mostly_q4_0");
+    assert!(header.vocab_has_scores);
+    assert_eq!(header.tensors.len(), 4);
+    assert_eq!(header.tensors[0].name, "tok_embeddings.weight");
+    assert_eq!(header.tensors[0].dims, vec![8, 16]);
+    assert_eq!(header.tensors[0].ty, GgmlType::F32);
+    assert_eq!(header.tensors[0].numel, 128);
+    assert_eq!(header.tensors[0].byte_len, 512);
+    assert_eq!(header.tensors[3].ty, GgmlType::Q4_0);
+    assert_eq!(header.tensors[3].byte_len, 36);
+
+    let report = inspect(&path).unwrap();
+    assert_eq!(report.format, "ggml_legacy");
+    assert_eq!(report.container, "ggjt-v3");
+    assert_eq!(report.architecture.as_deref(), Some("llama"));
+    assert_eq!(report.tensor_count, 4);
+    assert_eq!(report.total_params, 384);
+    assert_eq!(report.total_tensor_bytes, 1188);
+    assert_eq!(report.dtypes.get("f32"), Some(&2));
+    assert_eq!(report.dtypes.get("f16"), Some(&1));
+    assert_eq!(report.dtypes.get("q4_0"), Some(&1));
+    assert!(!report.loadable);
+    assert!(report
+        .hint
+        .as_deref()
+        .unwrap()
+        .contains("legacy pre-GGUF checkpoint"));
+    assert!(report.hint.as_deref().unwrap().contains("convert to GGUF"));
     assert!(
-        msg.contains("planned") && msg.contains("not yet available"),
-        "{msg}"
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("n_vocab=3") && w.contains("n_ff=16")),
+        "{:?}",
+        report.warnings
     );
-    assert!(!msg.contains("run `loki convert"), "{msg}");
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("ftype=2 (mostly_q4_0)")),
+        "{:?}",
+        report.warnings
+    );
+    assert!(
+        report.warnings.iter().any(|w| w.contains("with scores")),
+        "{:?}",
+        report.warnings
+    );
+    assert_eq!(report.shards.len(), 1);
+    assert_eq!(report.shards[0].bytes, ggjt.len() as u64);
+    let json = serde_json::to_string(&report).unwrap();
+    let back: loki_formats::ModelReport = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.tensor_count, 4);
+    match open_model(&path).unwrap_err() {
+        FormatError::NotLoadable { format, hint, .. } => {
+            assert_eq!(format, "ggml_legacy");
+            assert!(hint.unwrap().contains("original toolchain"));
+        }
+        other => panic!("expected NotLoadable, got {other:?}"),
+    }
+
+    // Original ggml magic has no version field and no vocab scores / padding.
+    let old = build_legacy_ggml(b"lmgg", None, 1, false, false, &tensors);
+    let old_path = write_file(&dir, "old.ggml", &old);
+    let h = GgmlHeader::parse(&old_path).unwrap();
+    assert_eq!(h.format_label(), "ggml v1");
+    assert!(!h.vocab_has_scores);
+    assert_eq!(h.n_ff, 16);
+    let rep = inspect(&old_path).unwrap();
+    assert_eq!(rep.container, "ggml-v1");
+    assert!(
+        rep.warnings.iter().any(|w| w.contains("without scores")),
+        "{:?}",
+        rep.warnings
+    );
+
+    // ggmf v1 (scores, no padding) and ggla v1 (scores + padding), plus the
+    // human-readable magic spelling.
+    for (magic, version, scores, pad, label) in [
+        (&b"fmgg"[..], 1u32, true, false, "ggmf v1"),
+        (&b"aglg"[..], 1u32, true, true, "ggla v1"),
+        (&b"ggjt"[..], 3u32, true, true, "ggjt v3"),
+    ] {
+        let bytes = build_legacy_ggml(
+            magic.try_into().unwrap(),
+            Some(version),
+            0,
+            scores,
+            pad,
+            &tensors,
+        );
+        let p = write_file(&dir, &format!("m-{label}.bin"), &bytes);
+        assert_eq!(
+            inspect(&p).unwrap().container,
+            label.replace(' ', "-"),
+            "{label}"
+        );
+        assert_eq!(detect_format(&p).unwrap().format, ModelFormat::GgmlLegacy);
+    }
+
+    // Rejections.
+    let err = inspect(&write_file(&dir, "trunc-header.ggml", &ggjt[..20])).unwrap_err();
+    assert!(matches!(err, FormatError::Container { .. }), "{err:?}");
+    let bad_ver = build_legacy_ggml(b"tjgg", Some(4), 0, true, true, &tensors);
+    let err = inspect(&write_file(&dir, "bad-ver.ggml", &bad_ver)).unwrap_err();
+    assert!(
+        err.to_string().contains("unsupported ggjt version 4"),
+        "{err}"
+    );
+    let bad_ftype = build_legacy_ggml(b"tjgg", Some(3), 99, true, true, &tensors);
+    let err = inspect(&write_file(&dir, "bad-ftype.ggml", &bad_ftype)).unwrap_err();
+    assert!(
+        err.to_string().contains("unsupported legacy GGML ftype 99"),
+        "{err}"
+    );
+    let err = inspect(&write_file(&dir, "bad-magic.ggml", b"XXXX00000000")).unwrap_err();
+    assert!(err.to_string().contains("unrecognized magic"), "{err}");
+    // Truncated tensor payload.
+    let err = inspect(&write_file(
+        &dir,
+        "trunc-data.ggml",
+        &ggjt[..ggjt.len() - 10],
+    ))
+    .unwrap_err();
+    assert!(err.to_string().contains("payload needs"), "{err}");
+    // Clone with zero dimension / bugus dtype / absurd n_vocab.
+    let mut zero_tensors = legacy_tensors();
+    zero_tensors[0].dims = &[0, 16];
+    zero_tensors[0].data = &[];
+    let err = inspect(&write_file(
+        &dir,
+        "zero-dim.ggml",
+        &build_legacy_ggml(b"tjgg", Some(3), 0, true, true, &zero_tensors),
+    ))
+    .unwrap_err();
+    assert!(err.to_string().contains("zero dimension"), "{err}");
+    let mut bad_dtype = legacy_tensors();
+    bad_dtype[0].dtype = 999;
+    bad_dtype[0].data = &[];
+    let err = inspect(&write_file(
+        &dir,
+        "bad-dtype.ggml",
+        &build_legacy_ggml(b"tjgg", Some(3), 0, true, true, &bad_dtype),
+    ))
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("unknown GGML type id 999"),
+        "{err}"
+    );
+    let mut huge_vocab = ggjt.clone();
+    // magic(4) + version(4) -> n_vocab at offset 8
+    huge_vocab[8..12].copy_from_slice(&3_000_000u32.to_le_bytes());
+    let err = inspect(&write_file(&dir, "huge-vocab.ggml", &huge_vocab)).unwrap_err();
+    assert!(err.to_string().contains("invalid n_vocab"), "{err}");
+    // n_dims = 5
+    let five_dims = build_legacy_ggml(
+        b"tjgg",
+        Some(3),
+        0,
+        true,
+        true,
+        &[LegacyTensorSpec {
+            name: "x",
+            dims: &[1, 1, 1, 1, 1],
+            dtype: 0,
+            data: &[0u8; 4],
+        }],
+    );
+    let err = inspect(&write_file(&dir, "five-dims.ggml", &five_dims)).unwrap_err();
+    assert!(
+        err.to_string().contains("invalid dimension count 5"),
+        "{err}"
+    );
+    // Invalid UTF-8 tensor name.
+    let name_off = {
+        // magic(4) + version(4) + hparams(28) + vocab(3 entries: 36) +
+        // tensor header(12) + one dim(4) => first byte of the tensor name.
+        8 + 28 + 36 + 12 + 4
+    };
+    let mut bad_utf8 = build_legacy_ggml(
+        b"tjgg",
+        Some(3),
+        0,
+        true,
+        true,
+        &[LegacyTensorSpec {
+            name: "x",
+            dims: &[1],
+            dtype: 0,
+            data: &[0u8; 4],
+        }],
+    );
+    assert_eq!(&bad_utf8[name_off..name_off + 1], b"x");
+    bad_utf8[name_off] = 0xff;
+    let err = inspect(&write_file(&dir, "bad-utf8-name.ggml", &bad_utf8)).unwrap_err();
+    assert!(err.to_string().contains("not valid UTF-8"), "{err}");
+}
+
+// --- minimal protobuf encoding for ONNX fixtures ---
+
+fn onnx_varint(mut v: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            break;
+        }
+        out.push(b | 0x80);
+    }
+    out
+}
+
+fn onnx_varint_field(field: u64, v: u64) -> Vec<u8> {
+    let mut out = onnx_varint((field << 3) | 0);
+    out.extend_from_slice(&onnx_varint(v));
+    out
+}
+
+fn onnx_len_field(field: u64, data: &[u8]) -> Vec<u8> {
+    let mut out = onnx_varint((field << 3) | 2);
+    out.extend_from_slice(&onnx_varint(data.len() as u64));
+    out.extend_from_slice(data);
+    out
+}
+
+fn onnx_tensor(
+    name: &str,
+    dtype: Option<u64>,
+    dims: &[u64],
+    packed_dims: bool,
+    raw_len: usize,
+) -> Vec<u8> {
+    let mut t = Vec::new();
+    if packed_dims {
+        let mut packed = Vec::new();
+        for &d in dims {
+            packed.extend_from_slice(&onnx_varint(d));
+        }
+        t.extend_from_slice(&onnx_len_field(1, &packed));
+    } else {
+        for &d in dims {
+            t.extend_from_slice(&onnx_varint_field(1, d));
+        }
+    }
+    if let Some(dt) = dtype {
+        t.extend_from_slice(&onnx_varint_field(2, dt));
+    }
+    t.extend_from_slice(&onnx_len_field(8, name.as_bytes()));
+    if raw_len > 0 {
+        t.extend_from_slice(&onnx_len_field(9, &vec![0u8; raw_len]));
+    }
+    t
+}
+
+/// `dims`: `(label, numeric_value_or_symbol)`.
+fn onnx_value_info(name: &str, elem_type: u64, dims: &[(&str, Option<i64>)]) -> Vec<u8> {
+    let mut shape = Vec::new();
+    for (label, value) in dims {
+        let mut dim = Vec::new();
+        match value {
+            Some(v) => dim.extend_from_slice(&onnx_varint_field(1, *v as u64)),
+            None => dim.extend_from_slice(&onnx_len_field(2, label.as_bytes())),
+        }
+        shape.extend_from_slice(&onnx_len_field(1, &dim));
+    }
+    let mut tensor_type = onnx_varint_field(1, elem_type);
+    tensor_type.extend_from_slice(&onnx_len_field(2, &shape));
+    let type_proto = onnx_len_field(1, &tensor_type);
+    let mut vi = onnx_len_field(1, name.as_bytes());
+    vi.extend_from_slice(&onnx_len_field(2, &type_proto));
+    vi
+}
+
+fn build_onnx_model() -> Vec<u8> {
+    let mut graph = Vec::new();
+    // Two nodes (NodeProto bytes are counted, not interpreted).
+    graph.extend_from_slice(&onnx_len_field(1, &onnx_len_field(3, b"Add")));
+    graph.extend_from_slice(&onnx_len_field(1, &onnx_len_field(3, b"MatMul")));
+    graph.extend_from_slice(&onnx_len_field(2, b"tiny_graph"));
+    graph.extend_from_slice(&onnx_len_field(
+        5,
+        &onnx_tensor("W", Some(1), &[4, 8], true, 128),
+    ));
+    graph.extend_from_slice(&onnx_len_field(
+        5,
+        &onnx_tensor("bias", Some(10), &[8], false, 0),
+    ));
+    graph.extend_from_slice(&onnx_len_field(
+        5,
+        &onnx_tensor("ids", Some(7), &[4], false, 0),
+    ));
+    graph.extend_from_slice(&onnx_len_field(
+        11,
+        &onnx_value_info("input_ids", 7, &[("batch", None), ("4", Some(4))]),
+    ));
+    graph.extend_from_slice(&onnx_len_field(
+        12,
+        &onnx_value_info("logits", 1, &[("batch", None), ("16", Some(16))]),
+    ));
+    let mut opset = onnx_varint_field(2, 17);
+    opset.extend_from_slice(&onnx_len_field(1, b""));
+    let mut model = Vec::new();
+    model.extend_from_slice(&onnx_varint_field(1, 8));
+    model.extend_from_slice(&onnx_len_field(2, b"loki-test"));
+    model.extend_from_slice(&onnx_len_field(3, b"1.0"));
+    model.extend_from_slice(&onnx_len_field(7, &graph));
+    model.extend_from_slice(&onnx_len_field(8, &opset));
+    model
+}
+
+#[test]
+fn onnx_inspect_and_rejections() {
+    let dir = temp_dir("onnx");
+    let bytes = build_onnx_model();
+    let path = write_file(&dir, "model.onnx", &bytes);
+    assert_eq!(detect_format(&path).unwrap().format, ModelFormat::Onnx);
+    let summary = OnnxSummary::parse(&path).unwrap();
+    assert_eq!(summary.ir_version, Some(8));
+    assert_eq!(summary.producer_name.as_deref(), Some("loki-test"));
+    assert_eq!(summary.producer_version.as_deref(), Some("1.0"));
+    assert_eq!(summary.opsets, vec![(String::new(), 17)]);
+    assert_eq!(summary.graph_name.as_deref(), Some("tiny_graph"));
+    assert_eq!(summary.node_count, 2);
+    assert_eq!(summary.inputs.len(), 1);
+    assert_eq!(summary.inputs[0].describe(), "input_ids: INT64[batch, 4]");
+    assert_eq!(summary.outputs.len(), 1);
+    assert_eq!(summary.outputs[0].describe(), "logits: FLOAT[batch, 16]");
+    assert_eq!(summary.initializers.len(), 3);
+    assert_eq!(summary.initializers[0].name, "W");
+    assert_eq!(summary.initializers[0].dims, vec![4, 8]);
+    assert_eq!(summary.initializers[0].byte_len, 128);
+    assert!(summary.initializers[0].has_raw_data);
+
+    let report = inspect(&path).unwrap();
+    assert_eq!(report.format, "onnx");
+    assert_eq!(report.container, "onnx");
+    assert_eq!(report.architecture, None);
+    assert_eq!(report.name.as_deref(), Some("tiny_graph"));
+    assert_eq!(report.tensor_count, 3);
+    assert_eq!(report.total_params, 44);
+    assert_eq!(report.total_tensor_bytes, 176);
+    assert_eq!(report.dtypes.get("FLOAT"), Some(&1));
+    assert_eq!(report.dtypes.get("FLOAT16"), Some(&1));
+    assert_eq!(report.dtypes.get("INT64"), Some(&1));
+    assert!(!report.loadable);
+    assert!(report.hint.as_deref().unwrap().contains("inspect-only"));
+    assert!(
+        report.warnings.iter().any(|w| w.contains("ir_version: 8")),
+        "{:?}",
+        report.warnings
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("producer: loki-test 1.0")),
+        "{:?}",
+        report.warnings
+    );
+    assert!(
+        report.warnings.iter().any(|w| w.contains("ai.onnx v17")),
+        "{:?}",
+        report.warnings
+    );
+    assert!(
+        report.warnings.iter().any(|w| w.contains("graph nodes: 2")),
+        "{:?}",
+        report.warnings
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("inputs (1): input_ids: INT64[batch, 4]")),
+        "{:?}",
+        report.warnings
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("outputs (1): logits: FLOAT[batch, 16]")),
+        "{:?}",
+        report.warnings
+    );
+    assert_eq!(report.shards[0].bytes, bytes.len() as u64);
+    assert_eq!(report.shards[0].tensor_bytes, 176);
+    assert_eq!(report.shards[0].file, "model.onnx");
+    match open_model(&path).unwrap_err() {
+        FormatError::NotLoadable { format, .. } => assert_eq!(format, "onnx"),
+        other => panic!("expected NotLoadable, got {other:?}"),
+    }
+
+    // Malformed inputs.
+    let cases: Vec<(&str, Vec<u8>, &str)> = vec![
+        ("empty.onnx", Vec::new(), "empty"),
+        ("trunc-varint.onnx", vec![0x08, 0x80], "truncated varint"),
+        ("group.onnx", vec![0x0b], "group"),
+        ("no-graph.onnx", vec![0x08, 0x07], "no graph"),
+        (
+            "trunc-len.onnx",
+            vec![0x12, 0x10, b'a'],
+            "truncated length-delimited",
+        ),
+        (
+            "bad-utf8.onnx",
+            {
+                let mut m = onnx_len_field(2, b"\xff\xfe");
+                m.extend_from_slice(&onnx_len_field(7, &[]));
+                m
+            },
+            "UTF-8",
+        ),
+        (
+            "bad-tensor.onnx",
+            {
+                let mut g = onnx_len_field(5, &onnx_varint_field(1, 2));
+                g.extend_from_slice(&onnx_len_field(8, b"x"));
+                let mut m = onnx_len_field(7, &g);
+                m.truncate(m.len());
+                m
+            },
+            "data_type",
+        ),
+        (
+            "neg-dim.onnx",
+            {
+                let mut packed = Vec::new();
+                packed.extend_from_slice(&onnx_varint(u64::MAX));
+                let mut t = onnx_len_field(1, &packed);
+                t.extend_from_slice(&onnx_varint_field(2, 1));
+                let g = onnx_len_field(5, &t);
+                onnx_len_field(7, &g)
+            },
+            "out of range",
+        ),
+        (
+            "rank65.onnx",
+            {
+                let mut packed = Vec::new();
+                for _ in 0..65 {
+                    packed.extend_from_slice(&onnx_varint(1));
+                }
+                let mut t = onnx_len_field(1, &packed);
+                t.extend_from_slice(&onnx_varint_field(2, 1));
+                let g = onnx_len_field(5, &t);
+                onnx_len_field(7, &g)
+            },
+            "rank exceeds",
+        ),
+    ];
+    for (name, data, needle) in cases {
+        let p = write_file(&dir, name, &data);
+        let err = inspect(&p).unwrap_err();
+        assert!(
+            matches!(err, FormatError::Container { .. }),
+            "{name}: {err:?}"
+        );
+        assert!(
+            err.to_string()
+                .to_lowercase()
+                .contains(&needle.to_lowercase()),
+            "{name}: {err}"
+        );
+    }
+}
+
+#[test]
+fn unknown_nonloadable_containers_report_metadata() {
+    let dir = temp_dir("nonloadable");
+    let cases: [(&str, &[u8], &str); 4] = [
+        ("m.tflite", b"\x00\x00\x00\x00TFL3rest", "tflite"),
+        ("m.pb", b"arbitrary protobuf", "tensorflow-pb"),
+        ("m.h5", b"\x89HDF\r\n\x1a\nrest", "hdf5"),
+        ("m.npz", b"PK\x03\x04not-a-model", "numpy-npz"),
+    ];
+    for (name, bytes, kind) in cases {
+        let p = write_file(&dir, name, bytes);
+        assert_eq!(
+            detect_format(&p).unwrap().format,
+            ModelFormat::Unknown,
+            "{name}"
+        );
+        let rep = inspect(&p).unwrap();
+        assert_eq!(rep.format, kind, "{name}");
+        assert!(!rep.loadable);
+        assert_eq!(rep.tensor_count, 0);
+        assert_eq!(rep.shards[0].bytes, bytes.len() as u64);
+        assert!(
+            rep.hint.as_deref().unwrap().contains("non-loadable"),
+            "{name}"
+        );
+        assert!(matches!(
+            open_model(&p).unwrap_err(),
+            FormatError::UnsupportedFormat { .. }
+        ));
+    }
 }

@@ -12,9 +12,8 @@ use loki_gguf::{tensor_byte_len, GgmlType};
 
 use super::config::HfConfig;
 use crate::error::FormatError;
-use crate::safetensors::{
-    ggml_type_for, is_prequantized_tensor_name, SafeTensorInfo, SafeTensorsModel,
-};
+use crate::safetensors::{ggml_type_for, is_prequantized_tensor_name, SafeTensorInfo};
+use crate::weights::HfWeights;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ByteRange {
@@ -137,12 +136,8 @@ fn take_required<'a>(
         .ok_or_else(|| FormatError::MissingTensor(gguf_name.to_string()))
 }
 
-fn absolute_range(model: &SafeTensorsModel, src: &SourceTensor) -> Result<(u64, u64), FormatError> {
-    let shard = model
-        .shards()
-        .get(src.shard)
-        .ok_or_else(|| corrupt(&src.raw, "internal shard index out of range"))?;
-    shard.abs_range(src.info)
+fn absolute_range(model: &dyn HfWeights, src: &SourceTensor) -> Result<(u64, u64), FormatError> {
+    model.abs_range(src.shard, src.info)
 }
 
 fn expected_bytes(ty: GgmlType, numel: u64, _raw: &str) -> Result<u64, FormatError> {
@@ -150,7 +145,7 @@ fn expected_bytes(ty: GgmlType, numel: u64, _raw: &str) -> Result<u64, FormatErr
 }
 
 fn plan_matrix(
-    model: &SafeTensorsModel,
+    model: &dyn HfWeights,
     src: &SourceTensor,
     expected_hf_shape: &[u64],
     gguf_name: &str,
@@ -193,7 +188,7 @@ fn plan_matrix(
 }
 
 fn plan_vector(
-    model: &SafeTensorsModel,
+    model: &dyn HfWeights,
     src: &SourceTensor,
     expected_len: u64,
     gguf_name: &str,
@@ -219,7 +214,7 @@ fn check_shape_only(
 }
 
 fn plan_stacked_3d(
-    model: &SafeTensorsModel,
+    model: &dyn HfWeights,
     src: &SourceTensor,
     expected_hf_shape: &[u64],
     gguf_name: &str,
@@ -272,7 +267,7 @@ fn plan_stacked_3d(
 }
 
 fn plan_stacked_experts(
-    model: &SafeTensorsModel,
+    model: &dyn HfWeights,
     sources: &[SourceTensor],
     expected_hf_shape: &[u64],
     gguf_name: &str,
@@ -363,7 +358,7 @@ fn plan_stacked_experts(
 /// Split a fused `[E, 2*ff, H]` gate_up tensor into per-expert gate and up
 /// slices, returning `(gate_plan, up_plan)`.
 fn plan_fused_gate_up(
-    model: &SafeTensorsModel,
+    model: &dyn HfWeights,
     src: &SourceTensor,
     n_expert: usize,
     ff: usize,
@@ -454,12 +449,13 @@ fn plan_fused_gate_up(
 }
 
 /// Plan the complete GGUF tensor set for a validated HF config and weights.
-pub fn plan_tensors(cfg: &HfConfig, model: &SafeTensorsModel) -> Result<TensorPlan, FormatError> {
+pub fn plan_tensors(cfg: &HfConfig, model: &dyn HfWeights) -> Result<TensorPlan, FormatError> {
     let mut warnings = Vec::new();
 
     // Pre-quantized checkpoints (GPTQ/AWQ/bitsandbytes/FP8) must be rejected
     // before dtype mapping so the message explains the real problem.
-    for (_, info) in model.tensors() {
+    let all_tensors = model.tensors();
+    for (_, info) in &all_tensors {
         if is_prequantized_tensor_name(&info.name) {
             return Err(FormatError::PreQuantized {
                 reason: format!(
@@ -479,15 +475,19 @@ pub fn plan_tensors(cfg: &HfConfig, model: &SafeTensorsModel) -> Result<TensorPl
     let mut normalized: Vec<Norm> = Vec::with_capacity(model.tensor_count());
     let mut wrapper: Option<&'static str> = None;
     let mut tower_style: Option<bool> = None;
-    for (shard, info) in model.tensors() {
+    for (shard, info) in &all_tensors {
+        let shard = *shard;
         let raw = info.name.as_str();
-        if raw.ends_with(".rotary_emb.inv_freq")
-            || raw.ends_with(".rotary_emb.cos_cached")
-            || raw.ends_with(".rotary_emb.sin_cached")
+        // DataParallel-saved PyTorch state dicts wrap every parameter in
+        // `module.`; strip one leading wrapper before scheme detection.
+        let base = raw.strip_prefix("module.").unwrap_or(raw);
+        if base.ends_with(".rotary_emb.inv_freq")
+            || base.ends_with(".rotary_emb.cos_cached")
+            || base.ends_with(".rotary_emb.sin_cached")
         {
             continue;
         }
-        let (w, mut rest) = strip_outer_wrapper(raw);
+        let (w, mut rest) = strip_outer_wrapper(base);
         match wrapper {
             None => wrapper = Some(w),
             Some(prev) if prev == w => {}

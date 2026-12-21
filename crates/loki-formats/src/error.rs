@@ -59,14 +59,22 @@ pub enum FormatError {
     PreQuantized { reason: String },
     #[error("shard {}: {detail}", .file.display())]
     Shard { file: PathBuf, detail: String },
+    #[error("invalid PyTorch zip archive ({member}): {detail}")]
+    Zip { member: String, detail: String },
+    #[error("invalid pickle at byte {offset}: {detail}")]
+    Pickle { offset: usize, detail: String },
+    #[error("invalid container: {detail}")]
+    Container { detail: String },
+    #[error("output file already exists: {} (pass --force to overwrite)", .path.display())]
+    OutputExists { path: PathBuf },
     #[error("unsupported model layout: {detail}")]
     UnsupportedLayout { detail: String },
     #[error("missing required tensor '{0}'")]
     MissingTensor(String),
     #[error(
         "materialization of {needed} bytes exceeds the maximum of {budget} bytes; \
-         increase --max-materialize-mib (or LOKI_MAX_MATERIALIZE_MIB) for direct loading \
-         (the planned `loki convert` command is not yet available)"
+         increase --max-materialize-mib (or LOKI_MAX_MATERIALIZE_MIB) for direct loading, \
+         or run `loki convert <src> -o model.gguf` to write a GGUF first"
     )]
     MaterializationRequired { needed: u64, budget: u64 },
     #[error("limit exceeded: {what} (limit {limit})")]

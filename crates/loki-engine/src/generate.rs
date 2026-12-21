@@ -904,7 +904,8 @@ pub struct ModelInfo {
     /// Architecture-specific summary for `qwen4exp` checkpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qwen4exp: Option<crate::qwen4exp::Qwen4ExpSummary>,
-    /// Source model format label: `"gguf"`, `"safetensors"`, or `"hf-dir"`.
+    /// Source model format label: `"gguf"`, `"safetensors"`, `"torch_bin"`, or
+    /// `"hf-dir"` (for SafeTensors or PyTorch weight directories).
     #[serde(default)]
     pub format: String,
     /// Non-fatal warnings from model synthesis (e.g. ignored duplicate tied

@@ -12,8 +12,10 @@ use crate::safetensors::MAX_HEADER_BYTES;
 
 /// Recognized model container formats.
 ///
-/// Formats marked "planned" are detected and reported by [`crate::detect_format`]
-/// but direct loading is implemented incrementally; see `docs/MODEL_FORMATS.md`.
+/// Direct loading is implemented for GGUF, SafeTensors and PyTorch `.bin`
+/// (including Hugging Face directories); legacy GGML and ONNX are inspect-only;
+/// legacy v3 containers (`.ninfer`) are detected and planned for the next
+/// phase. See `docs/MODEL_FORMATS.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelFormat {
@@ -39,16 +41,14 @@ impl ModelFormat {
         }
     }
 
-    /// True for formats detected today whose reader/loader is planned for a
-    /// future milestone (not yet loadable in this build).
+    /// True for formats whose direct loader is planned for a future milestone.
     pub fn is_planned_direct_load(self) -> bool {
-        matches!(
-            self,
-            ModelFormat::TorchBin
-                | ModelFormat::LegacyV3
-                | ModelFormat::GgmlLegacy
-                | ModelFormat::Onnx
-        )
+        matches!(self, ModelFormat::LegacyV3)
+    }
+
+    /// True for formats that are supported by `loki inspect` only.
+    pub fn is_inspect_only(self) -> bool {
+        matches!(self, ModelFormat::GgmlLegacy | ModelFormat::Onnx)
     }
 }
 
@@ -143,7 +143,13 @@ fn detect_dir(dir: &Path) -> Result<Detection, FormatError> {
         });
     }
     if has_index_bin || !torch_bins.is_empty() {
-        notes.push("PyTorch .bin loading is planned for a future release".to_string());
+        if has_index_bin {
+            notes.push("indexed PyTorch .bin shards".to_string());
+        } else if torch_bins.iter().any(|n| n == "pytorch_model.bin") {
+            notes.push("pytorch_model.bin".to_string());
+        } else {
+            notes.push(format!("PyTorch weight files: {}", torch_bins.join(", ")));
+        }
         return Ok(Detection {
             format: ModelFormat::TorchBin,
             entry: dir.to_path_buf(),
@@ -154,11 +160,11 @@ fn detect_dir(dir: &Path) -> Result<Detection, FormatError> {
     if dir.join("config.json").is_file() {
         return Err(FormatError::UnsupportedFormat {
             detail: format!(
-                "{} has config.json but no SafeTensors weights (expected model.safetensors, *.safetensors, or model.safetensors.index.json)",
+                "{} has config.json but no supported weights (expected model.safetensors(.index.json), pytorch_model.bin(.index.json), or a single *.safetensors / *.bin / *.pt / *.pth file)",
                 dir.display()
             ),
             hint: Some(
-                "PyTorch .bin, legacy v3 container and ONNX loading are planned for a future release"
+                "SafeTensors and PyTorch .bin checkpoints are loadable; legacy v3 containers, old GGML and ONNX are detected separately"
                     .into(),
             ),
         });
@@ -205,9 +211,16 @@ fn detect_file(path: &Path, file_len: u64) -> Result<Detection, FormatError> {
         });
     }
     // Magic markers for legacy containers win over ambiguous extensions (e.g.
-    // old GGML `.bin` files or a legacy v3 container named `.dat`).
-    if n >= 4 && matches!(&head[..4], b"ggml" | b"ggjt" | b"ggmf" | b"ggla") {
-        notes.push("legacy GGML checkpoint (inspect-only; planned)".into());
+    // old GGML `.bin` files or a legacy v3 container named `.dat`). Historical
+    // tools wrote the legacy GGML magic in reversed byte order (`lmgg`, `fmgg`,
+    // `tjgg`, `aglg`); both orientations are recognized.
+    if n >= 4
+        && matches!(
+            &head[..4],
+            b"ggml" | b"ggjt" | b"ggmf" | b"ggla" | b"lmgg" | b"tjgg" | b"fmgg" | b"aglg"
+        )
+    {
+        notes.push("legacy GGML checkpoint (inspect-only)".into());
         return Ok(Detection {
             format: ModelFormat::GgmlLegacy,
             entry: path.to_path_buf(),
@@ -219,6 +232,28 @@ fn detect_file(path: &Path, file_len: u64) -> Result<Detection, FormatError> {
         notes.push("legacy v3 container loading is planned for a future release".into());
         return Ok(Detection {
             format: ModelFormat::LegacyV3,
+            entry: path.to_path_buf(),
+            is_dir: false,
+            notes,
+        });
+    }
+    // Recognized non-loadable containers with distinctive magic.
+    if n >= 8 && &head[..8] == b"\x89HDF\r\n\x1a\n" {
+        notes.push(
+            "unrecognized non-loadable model container (HDF5); inspect reports file metadata only"
+                .into(),
+        );
+        return Ok(Detection {
+            format: ModelFormat::Unknown,
+            entry: path.to_path_buf(),
+            is_dir: false,
+            notes,
+        });
+    }
+    if n >= 8 && &head[4..8] == b"TFL3" {
+        notes.push("unrecognized non-loadable model container (TFLite); inspect reports file metadata only".into());
+        return Ok(Detection {
+            format: ModelFormat::Unknown,
             entry: path.to_path_buf(),
             is_dir: false,
             notes,
@@ -242,7 +277,7 @@ fn detect_file(path: &Path, file_len: u64) -> Result<Detection, FormatError> {
         });
     }
     if ext == "onnx" {
-        notes.push("ONNX inspection is planned for a future release".to_string());
+        notes.push("ONNX model (inspect-only)".to_string());
         return Ok(Detection {
             format: ModelFormat::Onnx,
             entry: path.to_path_buf(),
@@ -250,11 +285,37 @@ fn detect_file(path: &Path, file_len: u64) -> Result<Detection, FormatError> {
             notes,
         });
     }
+    if ext == "ggml" {
+        notes.push("legacy GGML checkpoint (inspect-only)".to_string());
+        return Ok(Detection {
+            format: ModelFormat::GgmlLegacy,
+            entry: path.to_path_buf(),
+            is_dir: false,
+            notes,
+        });
+    }
+    if matches!(
+        ext.as_str(),
+        "tflite" | "pb" | "h5" | "hdf5" | "npz" | "msgpack" | "paddle" | "pdparams" | "ptl"
+    ) {
+        notes.push(format!(
+            "unrecognized non-loadable model container (*.{ext}); inspect reports file metadata only"
+        ));
+        return Ok(Detection {
+            format: ModelFormat::Unknown,
+            entry: path.to_path_buf(),
+            is_dir: false,
+            notes,
+        });
+    }
     if matches!(ext.as_str(), "bin" | "pt" | "pth") {
         if n >= 4 && &head[..4] == b"PK\x03\x04" {
-            notes.push("PyTorch zip archive; loading is planned for a future release".into());
+            notes.push("PyTorch zip archive (torch.save state_dict)".into());
         } else {
-            notes.push("non-zip PyTorch file; loading is planned for a future release".into());
+            notes.push(
+                "non-zip PyTorch file (legacy pickle checkpoints must be re-saved with torch>=1.6 zip serialization)"
+                    .into(),
+            );
         }
         return Ok(Detection {
             format: ModelFormat::TorchBin,
@@ -268,7 +329,7 @@ fn detect_file(path: &Path, file_len: u64) -> Result<Detection, FormatError> {
     if n >= 4 {
         let magic = &head[..4];
         if magic == b"PK\x03\x04" {
-            notes.push("PyTorch zip archive; loading is planned for a future release".into());
+            notes.push("PyTorch zip archive (torch.save state_dict)".into());
             return Ok(Detection {
                 format: ModelFormat::TorchBin,
                 entry: path.to_path_buf(),
@@ -285,8 +346,11 @@ fn detect_file(path: &Path, file_len: u64) -> Result<Detection, FormatError> {
                 notes,
             });
         }
-        if matches!(magic, b"ggml" | b"ggjt" | b"ggmf" | b"ggla") {
-            notes.push("legacy GGML checkpoint (inspect-only; planned)".into());
+        if matches!(
+            magic,
+            b"ggml" | b"ggjt" | b"ggmf" | b"ggla" | b"lmgg" | b"tjgg" | b"fmgg" | b"aglg"
+        ) {
+            notes.push("legacy GGML checkpoint (inspect-only)".into());
             return Ok(Detection {
                 format: ModelFormat::GgmlLegacy,
                 entry: path.to_path_buf(),

@@ -9,7 +9,7 @@ unsupported so the project can be judged honestly.
 
 | Area | Status |
 |---|---|
-| Native file format | Loki reads **GGUF v1–v3** natively with mmap (unchanged code path) and loads Hugging Face **SafeTensors** checkpoints directly for `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral` via a read-only virtual GGUF view (`loki-formats`): dense weights are zero-copy mmap slices, MoE expert stacking / fused `gate_up_proj` splits materialize within `--max-materialize-mib` (default 16 GiB), and `loki inspect` reports GGUF/SafeTensors/HF directories without loading weights. PyTorch `.bin`, legacy-v3 containers, old GGML, ONNX and `loki convert` are detected/rejected only and planned for later phases — see `docs/MODEL_FORMATS.md`. |
+| Native file format | Loki reads **GGUF v1–v3** natively with mmap (unchanged code path), loads Hugging Face **SafeTensors** and **PyTorch `.bin`** checkpoints (single files, indexed shards or directories) directly for `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral` via a read-only virtual GGUF view (`loki-formats`) and converts them to canonical GGUF with streaming `loki convert`. Dense weights are zero-copy mmap slices, MoE expert stacking / fused `gate_up_proj` splits / non-contiguous PyTorch views materialize within `--max-materialize-mib` (default 16 GiB; convert streams without that budget). `loki inspect` reports GGUF, SafeTensors, PyTorch `.bin` and HF directories, plus inspect-only legacy GGML (`ggml`/`ggmf`/`ggjt`/`ggla`) and ONNX summaries and file-size-only metadata for `.tflite`/`.pb`/HDF5/`.npz`/`.msgpack`. Legacy-v3 containers are detected only (next phase) — see `docs/MODEL_FORMATS.md`. |
 | Execution device | Upstream: custom CUDA/C++ engine with sm75–sm120a kernels and multi-GPU. Loki: **CPU** (Rayon + runtime-dispatched AVX-512/AVX2+FMA kernels with scalar fallback) and a **pure-Rust GPU backend via wgpu/WGSL** (Vulkan/DX12/Metal) for dense `llama`/`mistral`/`qwen2`/`qwen3` models and MoE `qwen3moe`/`mixtral` (Phase 1 + Phase 2A raw GGML experts) via host-orchestrated routing + a sharded GPU expert cache (`--moe-expert-cache-mib`, `--moe-expert-format`). Device selection: `--device auto|cpu|gpu` / `LOKI_DEVICE` / `LOKI_GPU_ADAPTER`, and `loki devices` lists adapters. MoE + paged KV (`--kv-page-dir`) is rejected in Phase 1; shared experts and real target MoE architectures remain unsupported. |
 | Multi-tier offload (GPU/CPU/RAM/disk) | **Partially ported.** CPU mode uses mmap so weights are demand-paged between disk and RAM and shared across CPU slots; GPU mode shares one f16/f32/Q8_0 weight copy per process across slots with per-slot packed f16 or int8 KV; `--gpu-layers N` keeps the last N layers + output head on the GPU and runs the first layers on the CPU via a hybrid runner (separate CPU/GPU KV in lockstep, same KV format); `--gpu-layers auto` + `--vram-budget-mib N` plans the most GPU layers fitting an explicit VRAM budget (default 12288 MiB, 10% headroom; wgpu has no VRAM query) and can choose full GPU, hybrid, or CPU; `--device auto` falls back to CPU when GPU init fails. **GPU MoE expert cache (Phase 1 + Phase 2A raw experts):** `qwen3moe`/`mixtral` GPU execution with host routing, an LRU `ExpertCache` in a sharded GPU pool, per-wave pinning, and misses packed from the GGUF mmap into `f16`/`f32`/`q8_0` slots (`--moe-expert-cache-mib` / `LOKI_MOE_EXPERT_CACHE_MIB`; `/props` `moe_cache`); bit-exact cache invariance, chunked prefill/verify, hybrid suffix, multi-slot (MD disabled), snapshots/prompt cache; Phase 2A adds raw GGML expert slots (`--moe-expert-format auto|raw|f16|f32|q8_0`; 28 raw types: Q4_K/Q5_K/Q6_K/Q8_0/Q4_0/Q5_0, low-bit Q2_K/Q3_K/MXFP4/IQ2_XXS/IQ2_XS/IQ2_S/IQ4_XS/IQ1_S/IQ1_M, batch-2 Q4_1/Q5_1/Q8_1/Q8_K/Q2_0/Q1_0/IQ4_NL/IQ3_XXS/IQ3_S, batch-3 TQ1_0/TQ2_0/NVFP4/PTQ1_0, gate/up same type + any supported down type, e.g. Q4_K_M or Q8_K/IQ4_NL) copied verbatim from the mmap with `moe_raw_*` WGSL host and device-routed kernels and raw-sized planner slots/stats; unsupported/mixed layouts fall back to packed, explicit raw errors, and raw kernels for remaining GGML types (legacy repacked layout variants + non-quant float/int) and RAM/disk expert tiers remain deferred (`docs/MOE_GPU.md`); **Phase 2B-2 + 2C-1:** a layer-aligned complete cache runs device-routed fast path (single submit per token/chunk), and when the complete pool does not fit or cannot be layer-aligned, `--moe-fast-path auto` pins a deterministic prefix of GPU layers as eagerly preloaded static blocks (device-routed with no host sync/cache lock) while remaining layers stay host-routed; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_bytes` (2C-1; partial caches too small for one whole layer + one dynamic slot or `off` stay legacy; remaining GGML types are only legacy repacked layout variants and non-quant float/int; 2C-2 Scope A legacy host-routed multi-row batch kernels implemented (per-pair bit-exact on the tested RTX 4080 Vulkan adapter, `batch_*` counters; `docs/MOE_PHASE2C_DESIGN.md` §12); 2C-2b fast-path grouping, 2C-3 MoE MD batching and trace-driven hot-set/LFU remain deferred; `docs/MOE_PHASE2C_DESIGN.md`). **Paged KV disk tier (partially ported):** `--kv-page-dir`/`--kv-pool-mib`/`--kv-page-kib` (`LOKI_KV_PAGE_DIR`/`LOKI_KV_POOL_MIB`/`LOKI_KV_PAGE_KIB`) back GPU KV (f16/int8, full-GPU and hybrid GPU suffix) with a bounded GPU page pool, logical page table, host-authoritative LRU eviction/dirty write-back and a `loki-io` disk container; resident mode submits once per step when active layer-pages fit the pool, streamed per-layer mode otherwise; bit-exact greedy outputs, batched prefill/verify, snapshots and prompt-cache persistence are preserved; CPU KV paging is not implemented, `--device auto` does not fall back to CPU when paging is requested, MD/continuous batching is disabled in paged mode, and MoE + paging is rejected in Phase 1. **Not ported:** direct GGML-block GPU storage for dense weights (re-encoded at load time; MoE experts support raw GGML blocks), raw kernels for other GGML types, pinned host caches, expert RAM/disk tiers. |
 Inference engine | Working dense + top-k MoE transformer forward pass, f16 (default) or symmetric per-head int8 KV cache (`--kv-type int8`), GQA, RoPE (none/linear/yarn), RMSNorm, SwiGLU, QK-norm, q/k/v/o biases, tied embeddings. |
@@ -18,13 +18,13 @@ Inference engine | Working dense + top-k MoE transformer forward pass, f16 (defa
 | Tokenizer | GPT-2 byte-level BPE and SentencePiece (`llama`), streaming UTF-8 decode. |
 | Chat templates | minijinja rendering with `raise_exception` and `strftime_now`; ChatML fallback; `enable_thinking` and tool definitions passed to templates. |
 | HTTP server | OpenAI Chat/Completions, Anthropic Messages/Count Tokens, llama.cpp completion/tokenizer/props/slots/metrics, SSE, API key, readiness 503, request IDs. |
-| CLI | `run`, `serve`, `download`, `models`, `devices`, `info`, `inspect`, `tokenize`, `chat`, `bench`, `quantize`. Model arguments accept GGUF files, SafeTensors files or Hugging Face model directories (plus catalog ids/names for GGUF catalog entries). |
+| CLI | `run`, `serve`, `download`, `models`, `devices`, `info`, `inspect`, `tokenize`, `chat`, `bench`, `quantize`, `convert`. Model arguments accept GGUF files, SafeTensors files, PyTorch `.bin` files or Hugging Face model directories (plus catalog ids/names for GGUF catalog entries). `inspect` also covers inspect-only legacy GGML and ONNX; `convert` streams SafeTensors/PyTorch `.bin`/HF directories to GGUF (`copy` or casts/quant types/recipes). |
 | Catalog/downloads | Curated small GGUF catalog + resumable Hugging Face downloader (rustls + ring). |
 
 The test suite (`cargo test --workspace`) covers GGUF parsing/bounds, quant kernels, tokenizer
 round-trips, chat/thinking/stop parsing, sampling, the downloader, and multi-format
-detection/SafeTensors/HF synthesis. Real-model checks are described in
-[Verification](#verification).
+detection/SafeTensors/PyTorch `.bin`/HF synthesis, streaming conversion, and legacy GGML/ONNX
+inspection. Real-model checks are described in [Verification](#verification).
 
 ## Multi-format loading (Phase A: M0 + M1 + M2)
 
@@ -146,6 +146,89 @@ A non-null `sliding_window` is treated as inert when `use_sliding_window: false`
   GGML/ONNX inspect (M5).
 
 
+## Multi-format loading (Phase B: M3 + M5)
+
+Implemented on top of Phase A (Phase C — legacy-v3 container + canonical Qwen4 mapping — is next):
+
+- **M3 — PyTorch `.bin` (`torch_zip.rs`, `pickle.rs`, `torch_bin.rs`).** Hand-written ZIP/ZIP64
+  reader (EOCD scan, ZIP64 locator/EOCD/extra, strict central+local header validation, UTF-8 names
+  with traversal/duplicate rejection, stored zero-copy mmap slices, raw deflate via
+  `flate2::read::DeflateDecoder`, CRC32 + declared-size checks, encryption/multi-disk/unsupported
+  method rejection, ≤100k members, total uncompressed ≤ `min(128 GiB, 4*file_len + 1 GiB)`,
+  per-entry ratio guard `1000*compressed + 1 MiB`). Prefix `<name>/` is discovered from
+  `*/data.pkl`; `version` (1–3) is required, `byteorder` missing/little accepted and big-endian
+  rejected, `code/` (TorchScript) members rejected, legacy non-zip files get a re-save message.
+  The restricted pickle VM implements protocol 0–5 state-dict opcodes with an allowlist
+  (`collections.OrderedDict`, `torch.Size`, `torch._utils._rebuild_tensor_v2/_v3`,
+  `_rebuild_parameter`, `_rebuild_parameter_with_state`, `_codecs.encode` latin1 only,
+  `torch.{Float,Half,BFloat16,Double,Long,Int,Short,Char,Byte,Bool}Storage`, torch dtype markers),
+  rejecting arbitrary REDUCE/BUILD/NEWOBJ/OBJ/INST/EXT targets, `_rebuild_qtensor`, unknown globals
+  and out-of-band buffers; limits 50M ops, stack 1024, memo 2M, strings/bytes 64 MiB, containers
+  10M, depth 64, rank 8. Tensors map storage classes to F32/F16/BF16/F64/I64/I32/I16/I8/U8/BOOL;
+  contiguous views become zero-copy ranges (tied storages alias), size-1 strides are allowed,
+  scalar shapes are single elements, and non-contiguous views are gathered row-major into owned
+  buffers capped at 256 MiB per tensor (counted against `--max-materialize-mib` with a warning).
+  Zero-sized shapes, negative strides/offsets, rank mismatches, out-of-storage ranges, missing or
+  inconsistently referenced storage members and storage-size mismatches are rejected. Sharded
+  `pytorch_model.bin.index.json` mirrors the SafeTensors index validation; HF directories prefer
+  SafeTensors when both exist; standalone `.bin`/`.pt`/`.pth` read sibling config/tokenizer files.
+  `TorchBinModel` implements the shared `HfWeights` trait (`weights.rs`), so HF config/tensor/
+  tokenizer synthesis, `general.source_format = "torch_bin"`, virtual GGUF views, engine loading
+  and conversion are shared with SafeTensors unchanged. `module.` DataParallel prefixes are
+  stripped before HF name mapping.
+- **M5 — `loki convert` (`convert.rs` + CLI `convert`).** Converts SafeTensors/PyTorch `.bin`
+  files or HF directories using the same synthesis plan (no materialization budget) into a GGUF
+  v3 written through `GgufStreamBuilder` to `<output>.partial`, `sync_all`, and rename (old target
+  removed only with `--force` after the temp file is complete; partial removed on error; same-path
+  conversion and GGUF inputs rejected). `copy` preserves metadata/tensor order/dims/types and
+  bytes exactly (gathered/split tensors stream source ranges); cast/quant targets dequantize and
+  re-encode rows in parallel rayon batches of ≤8 MiB source bytes using `dequantize_row` +
+  `quant_convert::encode_f32`, supporting single live GGML types and recipes (`q4_k_m`, ...).
+  Tensors whose `dims[0]` is not divisible by the target block size fall back to F32 and are
+  reported in `ConvertReport.fallback[]` and CLI logs. Unknown/unsupported `--quant` specs, `--to`
+  other than `gguf`, ONNX/legacy-GGML inputs (`NotLoadable`) and legacy-v3 inputs (planned) fail
+  clearly.
+- **M5 — old GGML and ONNX inspect-only (`ggml_legacy.rs`, `onnx.rs`).** Legacy GGML parser for
+  `ggml`/`ggmf`/`ggjt`/`ggla` (both historical little-endian byte order `lmgg`/`fmgg`/`tjgg`/`aglg`
+  and the human-readable spelling; `.ggml` extension) reads version, 7×u32 hparams, ftype name,
+  vocabulary (with/without scores), tensor directory with 32-byte alignment for GGJT/GGLA and
+  bounded dims/products/payloads, and reports `ggml_legacy` summary + dtype histogram +
+  `loadable: false` hint; `open_model` returns `NotLoadable`. ONNX reader is a bounded protobuf
+  wire parser (ModelProto ir_version/producer/domain/opset/graph; GraphProto name/node count/
+  initializers/inputs/outputs; TensorProto dims/data_type/name/raw_data presence;
+  ValueInfoProto/TypeProto/TensorShapeProto dims) with wire-type, varint, length, count, rank and
+  depth limits; `open_model` returns `NotLoadable`. `.tflite`/`.pb`/HDF5/`.npz`/`.msgpack`/Paddle
+  report kind + file size + `loadable: false`.
+- **Deviations/additions to the blueprint:** `docs/MODEL_FORMATS.md` (Phase A's document) is kept
+  instead of adding a second `docs/FORMATS.md`; format label for single PyTorch files is
+  `"torch_bin"` (matching `ModelFormat::as_str`, blueprint `ModelInfo.format`) with containers
+  `"torch_bin"`/`"torch_bin-sharded"`; non-contiguous PyTorch views are materialized at open time
+  and counted/budgeted through `extra_materialized_bytes` (instead of plan-time gather ranges);
+  actual historical GGML files use reversed magic bytes, so both orientations are accepted;
+  `ConvertQuant` accepts any live GGML single type or recipe (matching `loki quantize`), not only
+  the five example names; `--to gguf` is accepted (default) and other values rejected; the
+  progress line reports tensor i/N, types, bytes and GiB; `FormatError` adds `Zip`, `Pickle`,
+  `Container` and `OutputExists`; `MaterializationRequired` hints now point to the real
+  `loki convert <src> -o model.gguf` command.
+- **Verification (Phase B):** `cargo fmt --all -- --check` clean; `cargo check --workspace
+  --all-targets` and `cargo check -p loki-engine --features fixtures --all-targets` zero warnings;
+  `cargo test --workspace` = **708 passed, 0 failed, 2 ignored** (706 unit/integration + 2
+  `loki-io` doctests; RTX 4080 present with zero skip lines): `loki-formats` 47 (6 lib unit tests,
+  2 `convert`, 15 `hf_mapping`, 9 `inspect`, 9 `safetensors`, 6 `torch_bin`), `loki-cli` 20 (14
+  lib + 6 `formats_cli`), `loki-engine` 410 passed + 1 ignored (390 lib + 14 `formats` + 6
+  `qwen4exp`), `loki-gguf` 86 passed + 1 ignored (85 lib + 1 `simd_env`), `loki-tokenizer` 9,
+  `loki-registry` 4, `loki-serve` 56, `loki-io` 74 + 2 doctests; `LOKI_GPU_ADAPTER=
+  __no_such_adapter__` run keeps the same passes with clean GPU skips; real DSpark SafeTensors
+  inspect still reports 97 tensors/2,301,852,674 tensor bytes/`loadable:false`; release `loki-cli`
+  and `loki-engine --features fixtures --examples` builds succeed; dense/paged RTX 4080 regression
+  matches the baseline SHA-256 `0668393e...` and paged 16-token smoke is byte-identical to dense.
+  Real PyTorch 2.13 `torch.save` `.bin` archives with transposed/sliced/tied views, `_metadata`
+  BUILD state and `nn.Parameter` rebuilds were also validated manually from `%TEMP%` fixtures
+  (synthetic committed tests use handcrafted ZIP/pickle builders only; no model weights committed).
+- **Deferred to Phase C:** legacy-v3 `.ninfer` container reader/inspection/loading and canonical
+  `qwen4exp` mapping (+ PLE Q8_0 acceptance).
+
+
 ## Architecture support
 
 Implemented (`loki-engine/src/config.rs`):
@@ -209,7 +292,7 @@ slow on large models.
 
 | Upstream feature | Loki status |
 |---|---|
-| Other runtime artifact formats (v3/v4) and conversion tools | **Partially ported (Phase A).** GGUF v1–v3 is the native format. Hugging Face SafeTensors single/sharded/HF directories load directly via virtual GGUF views (`loki-formats`) for `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral`; `loki inspect` covers GGUF and SafeTensors. PyTorch `.bin`, legacy-v3 containers, old GGML, ONNX and `loki convert` are planned for later phases (`docs/MODEL_FORMATS.md`). |
+| Other runtime artifact formats (v3/v4) and conversion tools | **Partially ported (Phases A + B).** GGUF v1–v3 is the native format. Hugging Face SafeTensors and PyTorch `.bin` single/sharded/HF directories load directly via virtual GGUF views (`loki-formats`) for `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral`; `loki inspect` covers GGUF, SafeTensors, PyTorch `.bin`, legacy GGML and ONNX; `loki convert` streams SafeTensors/PyTorch `.bin`/HF directories to GGUF (`copy` or casts/quant types/recipes with F32 fallback). Legacy-v3 containers (`.ninfer`) are detected only and planned for Phase C (`docs/MODEL_FORMATS.md`). |
 | GGUF loading | Partially matches llama.cpp's GGUF reader: v1–v3 metadata, aligned tensor data, mmap. |
 | CUDA kernels, tensor cores, CUDA graphs, multi-GPU, NVLink | **Not ported.** CPU forward pass plus portable wgpu/WGSL compute kernels for dense architectures only (fused gate+up+SwiGLU, fused attention scores+softmax+V, fused residual+RMSNorm, packed f16/f32/Q8_0 GPU weights, packed f16 or int8 KV, 32-token batched GPU prompt prefill with 8-token weight-reuse tiles on the full-GPU path, 32-token batched CPU prefill with row-reuse matmuls / AVX2+FMA f32 dots, and fused decode kernels for QKV projection, RoPE+KV store and Q/K RMSNorm: 8 decode passes per layer (9 for Qwen3), 27–30% fewer dispatches per token). No CUDA-specific or GSQ-RCO kernels, no Qwen4/DeepSeek-V4.1 executors. |
 | CPU SIMD/threading | Runtime-dispatched AVX-512/AVX2+FMA dot kernels (x86_64; AVX-512 requires `avx512f`/`avx512bw`/`avx512dq`/`avx512vl` + AVX2/FMA, `LOKI_SIMD=avx512|avx2|scalar` override; auto AVX-512 routes `NVFP4`/`IQ2_XXS`/`IQ2_XS`/`IQ3_XXS`/`IQ1_M`/`F16`/`BF16`/`I16`/`I32` to AVX2 while forced `avx512` uses 512-bit for all 34) for all block-quantized types (`Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q8_0`/`Q8_1`/`Q8_K`, `Q2_K`–`Q6_K`, `IQ1_S`/`IQ1_M`, `IQ2_XXS`/`IQ2_XS`/`IQ2_S`, `IQ3_XXS`/`IQ3_S`, `IQ4_NL`/`IQ4_XS`, `MXFP4`/`NVFP4`, `Q1_0`/`Q2_0`, `TQ1_0`/`TQ2_0`, `PTQ1_0`) plus element-wise `F32`/`F16` (native `vcvtph2ps` on AVX-512, F16C-gated on AVX2)/`BF16`/`I8`/`I16`/`I32` (34 SIMD types total); only `I64`/`F64` remain scalar. Kernels use **4 independent accumulators** (broken FMA chains; Q5_0/Q5_1 high-bit expansion via a 256-entry mask LUT; nibble codebooks via `vpshufb` LUTs; IQ grids via table lookup + sign LUT; ternary trits via packed arithmetic); AVX-512 kernels mirror those algorithms with 512-bit vectors (16 f32 lanes, four independent accumulators, mask-driven Q5 high bits, 128-bit `pshufb` codebooks, paired-grid IQ widening into 16 lanes, two vectors per 32-value block) for all 34 SIMD types, plus bit-exact AVX-512 dequantize-row wideners for Q4_0/Q5_0/Q8_0/Q4_K/Q6_K (`docs/CPU_AVX512.md`); portable scalar/autovectorized fallback on non-x86_64 or CPUs without AVX2+FMA. Decode matvecs are row-parallel above 128 KiB on a custom low-latency persistent worker pool (`engine/src/par.rs`; caller + up to `min(logical CPUs, 12) − 1` workers, `LOKI_THREADS` override, brief spin then 5 ms timed park); Q/K/V and dense gate/up projections run in one parallel region (`matvec_many`). Attention gathers each KV head's prefix once per layer-step via F16C f16→f32 (scalar fallback) and reuses it across the GQA query-head group; int8 KV gathers/dequantizes `i8 * scale` into the same f32 buffers per KV head and shares them across the GQA group; dot/softmax loops remain scalar. Batched prefill (32-token chunks, dense models) dequantizes each weight row once into a reusable f32 buffer and dots it against all chunk tokens via a runtime AVX-512 or AVX2+FMA f32 kernel (8-way unrolled scalar fallback; F32 dot near parity on Zen 4, batched-prefill gain measured from AVX-512 dequant wideners at 1.49-2.31x), with Rayon across rows when `rows*row_bytes ≥ 4 MiB` or `rows*batch*cols*4 ≥ 32 MiB`; batches `< 8` on types reported by `quant::dot_simd_supported` (all fused-kernel types; `F16` only when F16C is available) use the per-token fused SIMD kernels instead. Hybrid `--gpu-layers N` uses this for its CPU prefix. **CPU MoE (bit-exact oracle/fallback, `docs/MOE_CPU.md`):** `prefill_batch`, `verify_batch` and `forward_prefix_hidden_batch` batch MoE chunks too with exact per-row batched projections (`dot_row` per token, bit-identical to single-token decode), shared `moe::plan_layer_routes`, grouped experts computed once per chunk in two fused low-latency-pool phases (gate+up+SiLU for every `(pair, ffe row)`, then down for every `(pair, n_embd row)`) with disjoint writes and ranked top-k combine order preserved; single-token MoE decode fuses gate+up+SiLU across all ranked experts and down across all pairs in two pool phases with reusable per-pair scratch (serial below the 192 KiB fused-phase threshold). All CPU MoE logits/hidden states/KV snapshots are bit-exact vs the historical per-token sequence across F32/Q8_0/Q4_K sources, `qwen3moe`/`mixtral`, f16/int8 KV, chunks/tails, speculative verify, prompt cache and snapshots. Synthetic Q4_K MoE fixture baseline vs new: 3.65x faster prefill (147 tok) and 2.69x faster decode (64 tok), synthetic only. Measured ~4.0–4.8× faster decode (CPU and hybrid) with identical greedy outputs on original Q4_K_M models, plus 4.1–7.7× faster CPU decode on converted quant types (see Verification). Speculative verification opts into row reuse (`prefer_reuse`) even for small batches on dense models, running on the low-latency decode pool with a per-thread dequantized row buffer, AVX-512/AVX2 dequant wideners for Q4_0/Q5_0/Q8_0/Q4_K/Q6_K (bit-identical to the scalar dequantizers; other types fall back to scalar) and batched output norm/head; MoE verification uses the exact batched path; both use the active KV type (f16 or int8) through the same `store_kv`/`attention` helpers as batched prefill. |
@@ -368,6 +451,8 @@ single-target types and heuristic mixed recipes/fallback).
 ## Verification
 
 This section records the full verification history.
+
+- Multi-format Phase B (`feat/formats-b`, M3 PyTorch `.bin` + M5 `loki convert`/legacy GGML/ONNX inspect): `cargo test --workspace` = **708 passed, 0 failed, 2 ignored** (706 unit/integration + 2 `loki-io` doctests; RTX 4080 zero skips; no-adapter run same passes with 100 skip lines). New tests: `loki-formats` 47 total (+6 lib unit tests for pickle/ZIP validation, +2 `convert`, +3 `inspect` [legacy GGML, ONNX, non-loadable containers], +6 `torch_bin`), `loki-engine/tests/formats.rs` 14 (+2 PyTorch `.bin` HF-dir parity tests: dense F32/BF16 and interleaved `qwen3moe` materialization), `loki-cli/tests/formats_cli.rs` 6 (+3: PyTorch `.bin` inspect/info/run parity, `convert` copy/f16/q8_0 logs + parity + overwrite/atomic failures, legacy GGML/ONNX inspect-only). `LOKI_GPU_ADAPTER=__no_such_adapter__` skip lines unchanged at 100. Real DSpark SafeTensors inspect unchanged; release dense/paged RTX 4080 regression unchanged (`0668393e...`). Details in `docs/MODEL_FORMATS.md`.
 
 - Native Windows I/O + audit-fix follow-up (`feat/native-io`, merged master `e2231ba`/`29c7444`, see [`NATIVE_IO.md`](NATIVE_IO.md)): user-mode Win32 IOCP backend (`OverlappedFile`/`OverlappedEngine`/`OverlappedLink`, process-wide completion port, per-batch cancel ownership/ABA guard, shared-port multi-link scheduler, dedicated flush handle, partial-poll visibility), multi-block `OverlappedPageFetcher` (4/8/16/64 KiB), and runtime topology-discovered `par.rs` worker affinity (`LOKI_THREAD_AFFINITY`, default auto/on, fail-closed on multi-group >64-CPU systems; dense CPU decode +5.9% median, synthetic MoE decode neutral). No kernel/GPU driver, raw disk access, or GPU NVMe doorbells were added. Details/measurements in [`NATIVE_IO.md`](NATIVE_IO.md).
 - Paged KV container engine audit follow-up (`feat/paged-native-io`, see [`PAGED_KV.md`](PAGED_KV.md) and [`NATIVE_IO.md`](NATIVE_IO.md)): `KvContainer` selects its disk engine via `LOKI_KV_PAGE_IO=auto` (default: 4 KiB pages use the retained single-block `IoLink`/`IoBatch` worker pipeline, restoring 4 KiB read/write throughput; 16/64 KiB pages use one multi-block `OverlappedFile` request per page with all pages of a chunk submitted together, up to 512 blocks = 2 MiB, native Windows IOCP with synchronous fallback) or explicit `iolink`/`iocp`/`overlapped`/`sync`/`sync_fallback` (invalid values fail container creation). Missing/wrong-size overlapped completions are replaced with fresh exact-page buffers and reported; `ensure_host_buffers` repairs mis-sized scratch and the manager clears scratch read/write buffers after container errors. `KvPagingStats.io_engine` (`serde(default)`) exposes `iolink`/`iocp`/`sync-multiblock` (`block` test seam) in `/props`. Bench (`examples/paged_io_bench.rs`, `Auto(policy)` row): Gen5 `C:` Auto 4 KiB read/write 957/1,136 MiB/s (IoLink restored vs 523/178 multi-block-only), 16 KiB read 943 -> 2,042 MiB/s (2.2x) but write regresses 1,236 -> 819 MiB/s (1.5x; force `iolink`), 64 KiB read 1,050 -> 5,624 MiB/s (5.4x), write 1,356 -> 3,446 MiB/s (2.5x); Gen4 `E:` 64 KiB read 653 -> 2,936 MiB/s (4.5x), write 1,427 -> 3,433 MiB/s (2.4x). Live Qwen2.5-0.5B RTX 4080 parity re-verified: 32-token output identical to baseline for 4 KiB resident/64 KiB streamed/`sync_fallback`/`iolink`, 4 KiB streamed (128 tokens) identical to baseline 128-token output, invalid env rejected, `/props io_engine` observed `iolink`/`iocp`/`sync-multiblock`; prior streamed 64-token bench 93.9 -> 119.8 tok/s and 6-slot/snapshot parity remain unchanged (64 KiB path unchanged). Adds 5 audit `kv_page` tests (29 total): 36/68 KiB non-divisor-K all-engine round-trips, `io_engine` stats/serde/Auto reporting, missing/wrong-size completion replacement, scratch repair, two-dirty-victim partial write-back failure/retry; env parsing covers aliases/invalid/Auto.

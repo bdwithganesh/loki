@@ -653,3 +653,664 @@ pub fn write_tiny_qwen3moe_interleaved(tag: &str) -> (PathBuf, u64) {
     // 3 projections * 4 experts * per-matrix bytes * 2 layers
     (dir, 3 * ne as u64 * per_matrix * 2)
 }
+
+// ---------------------------------------------------------------------------
+// ZIP / PyTorch .bin synthetic archive builders
+// ---------------------------------------------------------------------------
+
+use flate2::write::DeflateEncoder;
+use flate2::Compression;
+use std::io::Write as _;
+
+pub fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = flate2::Crc::new();
+    crc.update(bytes);
+    crc.sum()
+}
+
+fn deflate_raw(bytes: &[u8]) -> Vec<u8> {
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(bytes).unwrap();
+    enc.finish().unwrap()
+}
+
+/// Low-level ZIP member specification for handcrafted archives (including
+/// intentionally corrupt header fields for negative tests).
+#[derive(Clone)]
+pub struct ZipSpec {
+    pub name: String,
+    /// Bytes written after the local header (stored bytes or raw deflate stream).
+    pub payload: Vec<u8>,
+    pub method: u16,
+    pub flags: u16,
+    pub crc: u32,
+    pub comp_size: u64,
+    pub uncomp_size: u64,
+    /// Override the name written in the local file header (mismatch tests).
+    pub local_name: Option<String>,
+    /// Force ZIP64 records for the whole archive.
+    pub zip64: bool,
+}
+
+impl ZipSpec {
+    pub fn stored(name: impl Into<String>, data: &[u8]) -> Self {
+        Self {
+            name: name.into(),
+            payload: data.to_vec(),
+            method: 0,
+            flags: 0,
+            crc: crc32(data),
+            comp_size: data.len() as u64,
+            uncomp_size: data.len() as u64,
+            local_name: None,
+            zip64: false,
+        }
+    }
+
+    pub fn deflated(name: impl Into<String>, data: &[u8]) -> Self {
+        let payload = deflate_raw(data);
+        Self {
+            name: name.into(),
+            payload,
+            method: 8,
+            flags: 0,
+            crc: crc32(data),
+            comp_size: 0, // filled below
+            uncomp_size: data.len() as u64,
+            local_name: None,
+            zip64: false,
+        }
+        .with_payload_len()
+    }
+
+    fn with_payload_len(mut self) -> Self {
+        self.comp_size = self.payload.len() as u64;
+        self
+    }
+
+    /// Raw method/payload with explicit declared sizes and CRC.
+    pub fn raw(
+        name: impl Into<String>,
+        method: u16,
+        payload: Vec<u8>,
+        uncomp_size: u64,
+        crc: u32,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            comp_size: payload.len() as u64,
+            payload,
+            method,
+            flags: 0,
+            crc,
+            uncomp_size,
+            local_name: None,
+            zip64: false,
+        }
+    }
+
+    pub fn with_flags(mut self, flags: u16) -> Self {
+        self.flags = flags;
+        self
+    }
+
+    pub fn with_zip64(mut self, zip64: bool) -> Self {
+        self.zip64 = zip64;
+        self
+    }
+
+    pub fn with_local_name(mut self, name: impl Into<String>) -> Self {
+        self.local_name = Some(name.into());
+        self
+    }
+}
+
+/// Build a complete ZIP archive from member specs. Supports stored/deflate,
+/// arbitrary declared metadata, local-name mismatches and ZIP64 records.
+pub fn build_zip(specs: &[ZipSpec]) -> Vec<u8> {
+    let zip64 = specs.iter().any(|s| s.zip64);
+    let mut out: Vec<u8> = Vec::new();
+    let mut central: Vec<u8> = Vec::new();
+    for spec in specs {
+        let local_off = out.len() as u64;
+        let local_name = spec.local_name.as_deref().unwrap_or(&spec.name);
+        assert!(spec.name.len() <= u16::MAX as usize);
+        let mut extra = Vec::new();
+        if zip64 {
+            extra.extend_from_slice(&0x0001u16.to_le_bytes());
+            extra.extend_from_slice(&16u16.to_le_bytes());
+            extra.extend_from_slice(&spec.uncomp_size.to_le_bytes());
+            extra.extend_from_slice(&spec.comp_size.to_le_bytes());
+        }
+        out.extend_from_slice(&0x04034b50u32.to_le_bytes());
+        out.extend_from_slice(&(if zip64 { 45u16 } else { 20u16 }).to_le_bytes());
+        out.extend_from_slice(&spec.flags.to_le_bytes());
+        out.extend_from_slice(&spec.method.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&spec.crc.to_le_bytes());
+        if zip64 {
+            out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        } else {
+            out.extend_from_slice(&(spec.comp_size as u32).to_le_bytes());
+            out.extend_from_slice(&(spec.uncomp_size as u32).to_le_bytes());
+        }
+        out.extend_from_slice(&(local_name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+        out.extend_from_slice(local_name.as_bytes());
+        out.extend_from_slice(&extra);
+        out.extend_from_slice(&spec.payload);
+
+        let mut cextra = Vec::new();
+        if zip64 {
+            cextra.extend_from_slice(&0x0001u16.to_le_bytes());
+            cextra.extend_from_slice(&24u16.to_le_bytes());
+            cextra.extend_from_slice(&spec.uncomp_size.to_le_bytes());
+            cextra.extend_from_slice(&spec.comp_size.to_le_bytes());
+            cextra.extend_from_slice(&local_off.to_le_bytes());
+        }
+        central.extend_from_slice(&0x02014b50u32.to_le_bytes());
+        central.extend_from_slice(&(if zip64 { 45u16 } else { 20u16 }).to_le_bytes());
+        central.extend_from_slice(&(if zip64 { 45u16 } else { 20u16 }).to_le_bytes());
+        central.extend_from_slice(&spec.flags.to_le_bytes());
+        central.extend_from_slice(&spec.method.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&spec.crc.to_le_bytes());
+        if zip64 {
+            central.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            central.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        } else {
+            central.extend_from_slice(&(spec.comp_size as u32).to_le_bytes());
+            central.extend_from_slice(&(spec.uncomp_size as u32).to_le_bytes());
+        }
+        central.extend_from_slice(&(spec.name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&(cextra.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        if zip64 {
+            central.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        } else {
+            central.extend_from_slice(&(local_off as u32).to_le_bytes());
+        }
+        central.extend_from_slice(&spec.name.as_bytes());
+        central.extend_from_slice(&cextra);
+    }
+    let cd_off = out.len() as u64;
+    let cd_size = central.len() as u64;
+    out.extend_from_slice(&central);
+    if zip64 {
+        let eocd64_off = out.len() as u64;
+        out.extend_from_slice(&0x06064b50u32.to_le_bytes());
+        out.extend_from_slice(&44u64.to_le_bytes());
+        out.extend_from_slice(&45u16.to_le_bytes());
+        out.extend_from_slice(&45u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(specs.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(specs.len() as u64).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0x07064b50u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&eocd64_off.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&0x06054b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        out.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        out.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+    } else {
+        out.extend_from_slice(&0x06054b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(specs.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(specs.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(cd_size as u32).to_le_bytes());
+        out.extend_from_slice(&(cd_off as u32).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TorchTensorKind {
+    TensorV2,
+    TensorV3,
+    Parameter,
+    ParameterWithState,
+}
+
+#[derive(Clone)]
+pub struct TorchTensorSpec {
+    pub name: String,
+    pub storage_key: String,
+    /// Torch storage class name, e.g. `FloatStorage`, `HalfStorage`.
+    pub storage_class: String,
+    pub offset: i64,
+    pub size: Vec<u64>,
+    pub stride: Vec<i64>,
+    pub kind: TorchTensorKind,
+    /// `torch.float32`-style dtype name for `_rebuild_tensor_v3`.
+    pub v3_dtype: Option<String>,
+    pub requires_grad: bool,
+}
+
+impl TorchTensorSpec {
+    /// Contiguous tensor referencing its own storage.
+    pub fn new(
+        name: impl Into<String>,
+        key: impl Into<String>,
+        storage_class: &str,
+        shape: &[u64],
+    ) -> Self {
+        let stride = contiguous_stride(shape);
+        Self {
+            name: name.into(),
+            storage_key: key.into(),
+            storage_class: storage_class.to_string(),
+            offset: 0,
+            size: shape.to_vec(),
+            stride,
+            kind: TorchTensorKind::TensorV2,
+            v3_dtype: None,
+            requires_grad: false,
+        }
+    }
+
+    pub fn offset(mut self, offset: i64) -> Self {
+        self.offset = offset;
+        self
+    }
+
+    pub fn stride(mut self, stride: &[i64]) -> Self {
+        self.stride = stride.to_vec();
+        self
+    }
+
+    pub fn kind(mut self, kind: TorchTensorKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    pub fn v3_dtype(mut self, dtype: &str) -> Self {
+        self.v3_dtype = Some(dtype.to_string());
+        self
+    }
+}
+
+pub fn contiguous_stride(shape: &[u64]) -> Vec<i64> {
+    let mut stride = vec![1i64; shape.len()];
+    let mut acc = 1i64;
+    for i in (0..shape.len()).rev() {
+        stride[i] = acc;
+        acc *= shape[i] as i64;
+    }
+    stride
+}
+
+fn p_unicode(out: &mut Vec<u8>, s: &str) {
+    out.push(b'X');
+    out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn p_global(out: &mut Vec<u8>, module: &str, name: &str) {
+    out.push(b'c');
+    out.extend_from_slice(module.as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(name.as_bytes());
+    out.push(b'\n');
+}
+
+fn p_int(out: &mut Vec<u8>, v: i64) {
+    if (0..=255).contains(&v) {
+        out.push(b'K');
+        out.push(v as u8);
+    } else if (0..=65535).contains(&v) {
+        out.push(b'M');
+        out.extend_from_slice(&(v as u16).to_le_bytes());
+    } else if (i32::MIN as i64..=i32::MAX as i64).contains(&v) {
+        out.push(b'J');
+        out.extend_from_slice(&(v as i32).to_le_bytes());
+    } else {
+        // LONG1 signed little-endian.
+        let mut bytes = v.to_le_bytes().to_vec();
+        while bytes.len() > 1
+            && ((bytes.last() == Some(&0) && bytes[bytes.len() - 2] & 0x80 == 0)
+                || (bytes.last() == Some(&0xff) && bytes[bytes.len() - 2] & 0x80 != 0))
+        {
+            bytes.pop();
+        }
+        out.push(0x8a);
+        out.push(bytes.len() as u8);
+        out.extend_from_slice(&bytes);
+    }
+}
+
+fn p_int_tuple(out: &mut Vec<u8>, vals: &[i64]) {
+    if vals.is_empty() {
+        out.push(b')');
+        return;
+    }
+    out.push(b'(');
+    for &v in vals {
+        p_int(out, v);
+    }
+    out.push(b't');
+}
+
+fn p_hooks(out: &mut Vec<u8>) {
+    p_global(out, "collections", "OrderedDict");
+    out.push(b')');
+    out.push(b'R');
+}
+
+fn p_tensor(out: &mut Vec<u8>, t: &TorchTensorSpec, numel: u64) {
+    if t.kind == TorchTensorKind::TensorV3 {
+        p_global(out, "torch._utils", "_rebuild_tensor_v3");
+    } else {
+        p_global(out, "torch._utils", "_rebuild_tensor_v2");
+    }
+    out.push(b'(');
+    // Persistent id tuple.
+    out.push(b'(');
+    p_unicode(out, "storage");
+    p_global(out, "torch", &t.storage_class);
+    p_unicode(out, &t.storage_key);
+    p_unicode(out, "cpu");
+    p_int(out, numel as i64);
+    out.push(b't');
+    out.push(b'Q');
+    p_int(out, t.offset);
+    let size: Vec<i64> = t.size.iter().map(|&d| d as i64).collect();
+    p_int_tuple(out, &size);
+    p_int_tuple(out, &t.stride);
+    out.push(if t.requires_grad { 0x88 } else { 0x89 });
+    p_hooks(out);
+    match t.kind {
+        TorchTensorKind::TensorV3 => {
+            let dtype = t.v3_dtype.as_deref().unwrap_or("float32");
+            p_global(out, "torch", dtype);
+        }
+        TorchTensorKind::ParameterWithState => {
+            // state: empty OrderedDict
+            p_hooks(out);
+        }
+        _ => {}
+    }
+    out.push(b't');
+    out.push(b'R');
+}
+
+/// Emit a complete protocol-2 state-dict pickle for the given tensor specs.
+/// `numels` maps storage key -> storage element count (declared in persistent
+/// ids).
+pub fn torch_pickle_bytes(
+    tensors: &[TorchTensorSpec],
+    numels: &[(String, u64)],
+    with_metadata_state: bool,
+) -> Vec<u8> {
+    let numel_of = |key: &str| -> u64 {
+        numels
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, n)| *n)
+            .unwrap_or(0)
+    };
+    let mut out = Vec::new();
+    out.push(0x80);
+    out.push(2); // PROTO 2
+                 // OrderedDict()
+    p_global(&mut out, "collections", "OrderedDict");
+    out.push(b'q');
+    out.push(0);
+    out.push(b')');
+    out.push(b'R');
+    out.push(b'q');
+    out.push(1);
+    // items
+    out.push(b'(');
+    for t in tensors {
+        p_unicode(&mut out, &t.name);
+        match t.kind {
+            TorchTensorKind::TensorV2 | TorchTensorKind::TensorV3 => {
+                p_tensor(&mut out, t, numel_of(&t.storage_key));
+            }
+            TorchTensorKind::Parameter => {
+                // _rebuild_parameter(_rebuild_tensor_v2(...), bool, hooks)
+                p_global(&mut out, "torch._utils", "_rebuild_parameter");
+                out.push(b'(');
+                let mut inner = t.clone();
+                inner.kind = TorchTensorKind::TensorV2;
+                p_tensor(&mut out, &inner, numel_of(&t.storage_key));
+                out.push(if t.requires_grad { 0x88 } else { 0x89 });
+                p_hooks(&mut out);
+                out.push(b't');
+                out.push(b'R');
+            }
+            TorchTensorKind::ParameterWithState => {
+                p_global(&mut out, "torch._utils", "_rebuild_parameter_with_state");
+                out.push(b'(');
+                let mut inner = t.clone();
+                inner.kind = TorchTensorKind::TensorV2;
+                p_tensor(&mut out, &inner, numel_of(&t.storage_key));
+                out.push(if t.requires_grad { 0x88 } else { 0x89 });
+                p_hooks(&mut out);
+                p_hooks(&mut out); // state: OrderedDict()
+                out.push(b't');
+                out.push(b'R');
+            }
+        }
+    }
+    out.push(b'u');
+    if with_metadata_state {
+        // BUILD with state {"_metadata": {"": {"version": 1}}}
+        out.push(b'}');
+        p_unicode(&mut out, "_metadata");
+        out.push(b'}');
+        p_unicode(&mut out, "");
+        out.push(b'}');
+        p_unicode(&mut out, "version");
+        p_int(&mut out, 1);
+        out.push(b's');
+        out.push(b's');
+        out.push(b's');
+        out.push(b'b');
+    }
+    out.push(b'.');
+    out
+}
+
+/// Build a complete synthetic PyTorch zip archive.
+///
+/// `storages` are `(key, storage_class, raw_bytes)`. `pickle` overrides the
+/// generated pickle stream when set (for malicious/corrupt pickle tests).
+pub struct TorchArchiveSpec {
+    /// Archive member prefix without slash (e.g. `pytorch_model`); empty for root.
+    pub prefix: String,
+    pub storages: Vec<(String, String, Vec<u8>)>,
+    pub tensors: Vec<TorchTensorSpec>,
+    pub pickle: Option<Vec<u8>>,
+    pub deflate: bool,
+    pub include_version: bool,
+    pub version_text: String,
+    pub byteorder: Option<String>,
+    /// Extra members with names relative to the prefix.
+    pub extra_members: Vec<(String, Vec<u8>)>,
+    pub metadata_state: bool,
+    pub zip64: bool,
+}
+
+impl TorchArchiveSpec {
+    pub fn new(prefix: &str) -> Self {
+        Self {
+            prefix: prefix.to_string(),
+            storages: Vec::new(),
+            tensors: Vec::new(),
+            pickle: None,
+            deflate: false,
+            include_version: true,
+            version_text: "3\n".into(),
+            byteorder: Some("little".into()),
+            extra_members: Vec::new(),
+            metadata_state: false,
+            zip64: false,
+        }
+    }
+
+    pub fn storage(mut self, key: &str, storage_class: &str, bytes: Vec<u8>) -> Self {
+        self.storages
+            .push((key.to_string(), storage_class.to_string(), bytes));
+        self
+    }
+
+    pub fn tensor(mut self, tensor: TorchTensorSpec) -> Self {
+        self.tensors.push(tensor);
+        self
+    }
+
+    pub fn build(&self) -> Vec<u8> {
+        let p = if self.prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", self.prefix)
+        };
+        let numels: Vec<(String, u64)> = self
+            .storages
+            .iter()
+            .map(|(k, class, bytes)| {
+                let elem = storage_elem_size(class);
+                (k.clone(), (bytes.len() as u64) / elem)
+            })
+            .collect();
+        let pkl = self
+            .pickle
+            .clone()
+            .unwrap_or_else(|| torch_pickle_bytes(&self.tensors, &numels, self.metadata_state));
+        let mut specs = Vec::new();
+        let add = |specs: &mut Vec<ZipSpec>, name: String, data: &[u8]| {
+            let spec = if self.deflate {
+                ZipSpec::deflated(name, data)
+            } else {
+                ZipSpec::stored(name, data)
+            };
+            specs.push(spec.with_zip64(self.zip64));
+        };
+        add(&mut specs, format!("{p}data.pkl"), &pkl);
+        if self.include_version {
+            add(
+                &mut specs,
+                format!("{p}version"),
+                self.version_text.as_bytes(),
+            );
+        }
+        if let Some(bo) = &self.byteorder {
+            add(&mut specs, format!("{p}byteorder"), bo.as_bytes());
+        }
+        for (key, _class, bytes) in &self.storages {
+            add(&mut specs, format!("{p}data/{key}"), bytes);
+        }
+        for (name, bytes) in &self.extra_members {
+            add(&mut specs, format!("{p}{name}"), bytes);
+        }
+        build_zip(&specs)
+    }
+}
+
+pub fn storage_elem_size(class: &str) -> u64 {
+    match class {
+        "FloatStorage" | "IntStorage" => 4,
+        "HalfStorage" | "BFloat16Storage" | "ShortStorage" => 2,
+        "DoubleStorage" | "LongStorage" => 8,
+        _ => 1, // CharStorage, ByteStorage, BoolStorage
+    }
+}
+
+pub fn storage_class_for_dtype(dtype: &str) -> &'static str {
+    match dtype {
+        "F32" => "FloatStorage",
+        "F16" => "HalfStorage",
+        "BF16" => "BFloat16Storage",
+        "F64" => "DoubleStorage",
+        "I64" => "LongStorage",
+        "I32" => "IntStorage",
+        "I16" => "ShortStorage",
+        "I8" => "CharStorage",
+        "U8" => "ByteStorage",
+        "BOOL" => "BoolStorage",
+        other => panic!("unsupported torch storage dtype {other}"),
+    }
+}
+
+/// Build a synthetic PyTorch archive for a list of logical tensors (each gets
+/// its own storage). Used for HF-dir parity tests.
+pub fn build_torch_bin(tensors: &[StTensor], prefix: &str, deflate: bool) -> Vec<u8> {
+    let mut spec = TorchArchiveSpec::new(prefix);
+    spec.deflate = deflate;
+    for (i, t) in tensors.iter().enumerate() {
+        let key = i.to_string();
+        let class = storage_class_for_dtype(&t.dtype);
+        spec = spec.storage(&key, class, t.data.clone());
+        spec = spec.tensor(TorchTensorSpec::new(t.name.clone(), key, class, &t.shape));
+    }
+    spec.build()
+}
+
+pub fn write_torch_bin(path: &Path, tensors: &[StTensor], deflate: bool) {
+    let prefix = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("archive");
+    fs::write(path, build_torch_bin(tensors, prefix, deflate)).unwrap();
+}
+
+/// Write a tiny dense `qwen2` HF directory using PyTorch `.bin` weights.
+/// Tensor data mirrors `write_tiny_dense_hf_dir` layout but allows custom
+/// geometry through `dtype` and `deflate`.
+pub fn write_tiny_dense_hf_torch_dir(tag: &str, dtype: &str, deflate: bool) -> PathBuf {
+    let dir = write_tiny_dense_hf_dir(tag, dtype);
+    let st = dir.join("model.safetensors");
+    let bytes = fs::read(&st).unwrap();
+    let tensors = parse_safetensors_fixture(&bytes);
+    fs::remove_file(&st).unwrap();
+    write_torch_bin(&dir.join("pytorch_model.bin"), &tensors, deflate);
+    dir
+}
+
+/// Decode a SafeTensors fixture written by [`build_safetensors`] back into
+/// logical tensors (test helper for re-encoding as PyTorch `.bin`).
+pub fn parse_safetensors_fixture(bytes: &[u8]) -> Vec<StTensor> {
+    let hlen = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+    let header: Value = serde_json::from_slice(&bytes[8..8 + hlen]).unwrap();
+    let data = &bytes[8 + hlen..];
+    let mut out = Vec::new();
+    for (name, v) in header.as_object().unwrap() {
+        if name == "__metadata__" {
+            continue;
+        }
+        let dtype = v["dtype"].as_str().unwrap().to_string();
+        let shape: Vec<u64> = v["shape"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d.as_u64().unwrap())
+            .collect();
+        let begin = v["data_offsets"][0].as_u64().unwrap() as usize;
+        let end = v["data_offsets"][1].as_u64().unwrap() as usize;
+        out.push(StTensor::new(
+            name.clone(),
+            &dtype,
+            &shape,
+            data[begin..end].to_vec(),
+        ));
+    }
+    out
+}

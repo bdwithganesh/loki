@@ -1,30 +1,39 @@
-//! Hugging Face SafeTensors -> virtual GGUF synthesis.
+//! Hugging Face checkpoint (SafeTensors or PyTorch `.bin`) -> virtual GGUF
+//! synthesis.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use loki_gguf::{GgufFile, VirtualTensorData, VirtualTensorSpec};
+use loki_gguf::{GgufFile, Value, VirtualTensorData, VirtualTensorSpec};
 
 use crate::error::{io_at, FormatError};
 use crate::hf::config::{load_config, HfConfig};
 use crate::hf::tensors::{plan_tensors, PlannedData, TensorPlan};
 use crate::hf::tokenizer::{synthesize_tokenizer, SynthTokenizer};
-use crate::safetensors::SafeTensorsModel;
-use crate::{ModelFormat, OpenOptions, OpenedModel};
+use crate::weights::{open_hf_weights, HfWeights};
+use crate::{OpenOptions, OpenedModel};
 
 /// Result of validating config, tokenizer and tensor mapping without copying
-/// any tensor data. Used by `loki inspect` and by direct loading.
+/// any tensor data. Used by `loki inspect`, direct loading and `loki convert`.
 pub struct HfAnalysis {
     pub config: HfConfig,
     pub tokenizer: SynthTokenizer,
     pub plan: TensorPlan,
     pub warnings: Vec<String>,
+    /// Total bytes that must be materialized to load directly: planned gathers
+    /// plus any bytes already materialized while opening the container
+    /// (non-contiguous PyTorch views).
     pub materialized_bytes: u64,
 }
 
-pub fn analyze_hf(model: &SafeTensorsModel) -> Result<HfAnalysis, FormatError> {
+pub fn analyze_hf(model: &dyn HfWeights) -> Result<HfAnalysis, FormatError> {
     let dir = model.dir();
-    let cfg = load_config(dir)?;
+    let mut cfg = load_config(dir)?;
+    // Stabilize slot-cache fingerprints and report the real container.
+    cfg.metadata.insert(
+        "general.source_format".into(),
+        Value::String(model.format().as_str().to_string()),
+    );
     let mut tok = synthesize_tokenizer(dir, &cfg)?;
     if tok.vocab_size > cfg.vocab_size {
         return Err(FormatError::InvalidConfig {
@@ -50,11 +59,24 @@ pub fn analyze_hf(model: &SafeTensorsModel) -> Result<HfAnalysis, FormatError> {
         None
     };
     let plan = plan_tensors(&cfg, model)?;
-    let materialized_bytes = plan.materialize_bytes;
+    let extra_materialized = model.extra_materialized_bytes();
+    let materialized_bytes = plan
+        .materialize_bytes
+        .checked_add(extra_materialized)
+        .ok_or_else(|| FormatError::Limits {
+            what: "materialized byte count".into(),
+            limit: u64::MAX,
+        })?;
     let mut warnings = Vec::new();
     warnings.extend(cfg.warnings.iter().cloned());
     warnings.extend(plan.warnings.iter().cloned());
     warnings.extend(tok.warnings.iter().cloned());
+    warnings.extend(model.warnings().iter().cloned());
+    if extra_materialized > 0 {
+        warnings.push(format!(
+            "materialized {extra_materialized} bytes for non-contiguous PyTorch tensor views"
+        ));
+    }
     if let Some(note) = pad_note {
         warnings.push(note);
     }
@@ -69,12 +91,12 @@ pub fn analyze_hf(model: &SafeTensorsModel) -> Result<HfAnalysis, FormatError> {
 
 pub fn open_hf_model(
     path: &Path,
-    is_dir: bool,
+    _is_dir: bool,
     opts: &OpenOptions,
 ) -> Result<OpenedModel, FormatError> {
     let _ = std::fs::metadata(path).map_err(|e| io_at(path, e))?;
-    let model = SafeTensorsModel::open(path)?;
-    let analysis = analyze_hf(&model)?;
+    let (format, is_dir, model) = open_hf_weights(path)?;
+    let analysis = analyze_hf(model.as_ref())?;
     if analysis.materialized_bytes > opts.max_materialize_bytes {
         return Err(FormatError::MaterializationRequired {
             needed: analysis.materialized_bytes,
@@ -82,18 +104,17 @@ pub fn open_hf_model(
         });
     }
 
-    let mut metadata: BTreeMap<String, loki_gguf::Value> = analysis.config.metadata.clone();
+    let mut metadata: BTreeMap<String, Value> = analysis.config.metadata.clone();
     for (k, v) in analysis.tokenizer.metadata {
         metadata.insert(k, v);
     }
-    let warnings = analysis.warnings;
+    let mut warnings = analysis.warnings;
 
-    let (backings, source_bytes, model_warnings) = model.into_backings();
-    let mut warnings = warnings;
+    let (backings, source_bytes, model_warnings, extra_mat) = model.into_backings();
     warnings.extend(model_warnings);
 
     let mut specs = Vec::with_capacity(analysis.plan.tensors.len());
-    let mut materialized_bytes = 0u64;
+    let mut materialized_bytes = extra_mat;
     for t in analysis.plan.tensors {
         let data = match t.data {
             PlannedData::Range(r) => {
@@ -174,7 +195,7 @@ pub fn open_hf_model(
     let gguf = GgufFile::from_virtual(backings, metadata, specs)?;
     Ok(OpenedModel {
         gguf,
-        format: ModelFormat::SafeTensors,
+        format,
         is_dir,
         source_bytes,
         materialized_bytes,

@@ -979,7 +979,7 @@ fn moe_interleaved_materializes_and_stacked_or_fused_variants() {
     }
     assert!(err.to_string().contains("--max-materialize-mib"), "{err}");
     assert!(
-        err.to_string().contains("planned") && err.to_string().contains("not yet available"),
+        err.to_string().contains("loki convert") && err.to_string().contains("-o model.gguf"),
         "{err}"
     );
     // Sufficient budget succeeds and copies expert data in expert order.

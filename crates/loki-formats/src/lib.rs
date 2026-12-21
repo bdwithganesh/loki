@@ -1,32 +1,45 @@
 //! Multi-format model support for Loki.
 //!
 //! This crate detects model container formats, inspects them without loading
-//! weights, and synthesizes read-only virtual GGUF views for Hugging Face
-//! SafeTensors checkpoints (single file, indexed shards, or a full model
-//! directory with `config.json` and tokenizer files). The engine, tokenizer,
-//! GPU/MoE paths and caches continue to consume `loki_gguf::GgufFile`.
+//! weights, synthesizes read-only virtual GGUF views for Hugging Face
+//! SafeTensors and PyTorch `.bin` checkpoints (single file, indexed shards, or
+//! a full model directory with `config.json` and tokenizer files), converts
+//! those checkpoints into canonical GGUF files with streaming writes, and
+//! provides inspect-only summaries for legacy pre-GGUF GGML and ONNX files.
+//! The engine, tokenizer, GPU/MoE paths and caches continue to consume
+//! `loki_gguf::GgufFile`.
 //!
-//! Supported for direct loading in this build: GGUF (unchanged native path)
-//! and SafeTensors / Hugging Face directories for `llama`, `mistral`, `qwen2`,
-//! `qwen3`, `qwen3moe` and `mixtral`. Other formats (PyTorch `.bin`, legacy v3
-//! containers, old GGML, ONNX) are recognized by detection and planned for
-//! later phases; see `docs/MODEL_FORMATS.md`.
+//! Supported for direct loading: GGUF (unchanged native path), SafeTensors and
+//! PyTorch `.bin` / Hugging Face directories for `llama`, `mistral`, `qwen2`,
+//! `qwen3`, `qwen3moe` and `mixtral`. Legacy GGML and ONNX are inspect-only;
+//! legacy v3 containers (`.ninfer`) are detected and planned for the next
+//! phase; see `docs/MODEL_FORMATS.md`.
 
+pub mod convert;
 pub mod detect;
 pub mod error;
+pub mod ggml_legacy;
 pub mod hf;
 pub mod inspect;
+pub mod onnx;
+pub mod pickle;
 pub mod safetensors;
 pub mod synthesize;
+pub mod torch_bin;
+pub mod torch_zip;
+pub mod weights;
 
 use std::path::Path;
 
 use loki_gguf::GgufFile;
 
+pub use convert::{convert_to_gguf, ConvertFallback, ConvertOptions, ConvertQuant, ConvertReport};
 pub use detect::{detect_format, Detection, ModelFormat};
 pub use error::FormatError;
 pub use inspect::{inspect, inspect_model, ModelReport, ModelSummary, ShardInfo};
 pub use safetensors::{SafeDType, SafeTensorsFile, SafeTensorsModel};
+pub use torch_bin::{TorchBinModel, TorchBinTensor, TorchShardFile};
+pub use weights::{HfWeights, WeightShardRef};
 
 /// Default materialization budget (16 GiB) for gathers such as MoE expert
 /// stacking when the source tensors are not adjacent in a shard.
@@ -63,8 +76,8 @@ pub struct OpenedModel {
 }
 
 impl OpenedModel {
-    /// Label used by `ModelInfo.format`: `"gguf"`, `"safetensors"` or
-    /// `"hf-dir"`.
+    /// Label used by `ModelInfo.format`: `"gguf"`, `"safetensors"`,
+    /// `"torch_bin"` or `"hf-dir"`.
     pub fn format_label(&self) -> &'static str {
         if self.is_dir {
             "hf-dir"
@@ -79,10 +92,12 @@ pub fn open_model(path: &Path) -> Result<OpenedModel, FormatError> {
     open_model_with(path, &OpenOptions::default())
 }
 
-/// Open a GGUF, SafeTensors file, or Hugging Face model directory.
+/// Open a GGUF, SafeTensors or PyTorch `.bin` file, or a Hugging Face model
+/// directory (which may contain either weight format).
 ///
 /// GGUF inputs always go through [`GgufFile::open`] so existing parsing,
-/// validation and error behavior are unchanged.
+/// validation and error behavior are unchanged. Legacy GGML and ONNX inputs are
+/// validated and rejected as `NotLoadable` (inspect-only).
 pub fn open_model_with(path: &Path, opts: &OpenOptions) -> Result<OpenedModel, FormatError> {
     // Explicit `.gguf` paths go straight to the native GGUF reader so missing,
     // unreadable and malformed GGUF files keep their existing `GgufError`
@@ -117,16 +132,28 @@ pub fn open_model_with(path: &Path, opts: &OpenOptions) -> Result<OpenedModel, F
                 warnings: Vec::new(),
             })
         }
-        ModelFormat::SafeTensors => {
+        ModelFormat::SafeTensors | ModelFormat::TorchBin => {
             synthesize::open_hf_model(&detection.entry, detection.is_dir, opts)
         }
-        other => Err(FormatError::UnsupportedFormat {
+        ModelFormat::GgmlLegacy => Err(ggml_legacy::GgmlHeader::parse(&detection.entry)?
+            .not_loadable_error()),
+        ModelFormat::Onnx => Err(onnx::OnnxSummary::parse(&detection.entry)?
+            .not_loadable_error()),
+        ModelFormat::LegacyV3 => Err(FormatError::UnsupportedFormat {
+            detail: "direct loading for format 'legacy_v3' is planned for a future release"
+                .to_string(),
+            hint: Some(
+                "this build loads GGUF, SafeTensors and PyTorch .bin checkpoints directly; `loki inspect` reports legacy v3 container metadata in a later phase"
+                    .into(),
+            ),
+        }),
+        ModelFormat::Unknown => Err(FormatError::UnsupportedFormat {
             detail: format!(
-                "direct loading for format '{}' is planned for a future release",
-                other.as_str()
+                "{} does not look like a recognized model file",
+                path.display()
             ),
             hint: Some(
-                "this build loads GGUF and SafeTensors / Hugging Face model directories directly"
+                "this build loads GGUF, SafeTensors and PyTorch .bin checkpoints directly; legacy GGML and ONNX are inspect-only"
                     .into(),
             ),
         }),

@@ -763,10 +763,7 @@ fn cli_materialization_budget_enforced_for_interleaved_moe() {
         err.contains("materialization of") && err.contains("--max-materialize-mib"),
         "{err}"
     );
-    assert!(
-        err.contains("planned") && err.contains("not yet available"),
-        "{err}"
-    );
+    assert!(err.contains("loki convert <src> -o model.gguf"), "{err}");
 
     // `run` enforces the same budget and emits no generation output.
     let over_run = Command::new(loki_bin())
@@ -858,4 +855,525 @@ fn cli_materialization_budget_enforced_for_interleaved_moe() {
     }
 
     let _ = fs::remove_dir_all(&root);
+}
+
+// ---------------------------------------------------------------------------
+// PyTorch .bin, convert and inspect-only CLI tests
+// ---------------------------------------------------------------------------
+
+fn crc32_simple(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// Minimal stored-only ZIP writer for CLI fixtures.
+fn zip_stored(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (name, data) in entries {
+        let off = out.len() as u32;
+        let crc = crc32_simple(data);
+        let n = data.len() as u32;
+        out.extend_from_slice(&0x04034b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+
+        central.extend_from_slice(&0x02014b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&n.to_le_bytes());
+        central.extend_from_slice(&n.to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&off.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let cd_off = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x06054b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_off.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn pickle_unicode(out: &mut Vec<u8>, s: &str) {
+    out.push(b'X');
+    out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn pickle_int(out: &mut Vec<u8>, v: i64) {
+    if (0..=255).contains(&v) {
+        out.push(b'K');
+        out.push(v as u8);
+    } else if (0..=65535).contains(&v) {
+        out.push(b'M');
+        out.extend_from_slice(&(v as u16).to_le_bytes());
+    } else {
+        out.push(b'J');
+        out.extend_from_slice(&(v as i32).to_le_bytes());
+    }
+}
+
+fn pickle_tuple(out: &mut Vec<u8>, vals: &[i64]) {
+    if vals.is_empty() {
+        out.push(b')');
+    } else {
+        out.push(b'(');
+        for &v in vals {
+            pickle_int(out, v);
+        }
+        out.push(b't');
+    }
+}
+
+/// Re-encode the fixture's `model.safetensors` tensors as a PyTorch zip
+/// checkpoint in `out_path` (F32 -> FloatStorage, protocol-2 pickle).
+fn write_torch_bin_from_fixture(dir: &Path, out_path: &Path) {
+    let st = fs::read(dir.join("model.safetensors")).unwrap();
+    let hlen = u64::from_le_bytes(st[..8].try_into().unwrap()) as usize;
+    let header: Json = serde_json::from_slice(&st[8..8 + hlen]).unwrap();
+    let data = &st[8 + hlen..];
+    let mut tensors: Vec<(String, Vec<i64>, Vec<u8>)> = Vec::new();
+    for (name, v) in header.as_object().unwrap() {
+        if name == "__metadata__" {
+            continue;
+        }
+        assert_eq!(v["dtype"], "F32");
+        let shape: Vec<i64> = v["shape"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d.as_i64().unwrap())
+            .collect();
+        let begin = v["data_offsets"][0].as_u64().unwrap() as usize;
+        let end = v["data_offsets"][1].as_u64().unwrap() as usize;
+        tensors.push((name.clone(), shape, data[begin..end].to_vec()));
+    }
+    let mut pkl = vec![0x80, 0x02];
+    pkl.extend_from_slice(b"ccollections\nOrderedDict\nq\x00)Rq\x01(");
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for (i, (name, shape, bytes)) in tensors.iter().enumerate() {
+        pickle_unicode(&mut pkl, name);
+        pkl.extend_from_slice(b"ctorch._utils\n_rebuild_tensor_v2\n((");
+        pickle_unicode(&mut pkl, "storage");
+        pkl.extend_from_slice(b"ctorch\nFloatStorage\n");
+        pickle_unicode(&mut pkl, &i.to_string());
+        pickle_unicode(&mut pkl, "cpu");
+        pickle_int(&mut pkl, (bytes.len() / 4) as i64);
+        pkl.extend_from_slice(b"tQ");
+        pickle_int(&mut pkl, 0);
+        pickle_tuple(&mut pkl, shape);
+        let mut stride = vec![1i64; shape.len()];
+        let mut acc = 1i64;
+        for d in (0..shape.len()).rev() {
+            stride[d] = acc;
+            acc *= shape[d];
+        }
+        pickle_tuple(&mut pkl, &stride);
+        pkl.extend_from_slice(b"\x89ccollections\nOrderedDict\n)R");
+        pkl.extend_from_slice(b"tR");
+        entries.push((format!("archive/data/{i}"), bytes.clone()));
+    }
+    pkl.extend_from_slice(b"u.");
+    // Build entries with data.pkl first, then version/byteorder/data.
+    let mut all = vec![
+        ("archive/data.pkl".to_string(), pkl),
+        ("archive/version".to_string(), b"3\n".to_vec()),
+        ("archive/byteorder".to_string(), b"little".to_vec()),
+    ];
+    all.extend(entries);
+    fs::write(out_path, zip_stored(&all)).unwrap();
+}
+
+#[test]
+fn cli_torch_bin_inspect_info_and_run_parity() {
+    let (gguf_path, hf_dir) = build_fixture("torch-cli");
+    let root = hf_dir.parent().unwrap();
+    let torch_dir = root.join("torch-dir");
+    fs::create_dir_all(&torch_dir).unwrap();
+    for f in ["config.json", "tokenizer.json", "tokenizer_config.json"] {
+        fs::copy(hf_dir.join(f), torch_dir.join(f)).unwrap();
+    }
+    write_torch_bin_from_fixture(&hf_dir, &torch_dir.join("pytorch_model.bin"));
+
+    // inspect: HF dir with PyTorch zip weights.
+    let out = run(&["inspect", torch_dir.to_str().unwrap(), "--json"]);
+    let v: Json = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["format"], "hf-dir");
+    assert_eq!(v["container"], "torch_bin");
+    assert_eq!(v["architecture"], "qwen2");
+    assert_eq!(v["tensor_count"], 27);
+    assert_eq!(v["dtypes"]["F32"], 27);
+    assert_eq!(v["loadable"], true);
+    assert_eq!(v["shards"][0]["file"], "pytorch_model.bin");
+    let human = run(&["inspect", torch_dir.to_str().unwrap()]);
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains("Format: hf-dir (torch_bin)"), "{text}");
+    assert!(text.contains("Tensors: 27"), "{text}");
+    assert!(text.contains("Loadable: yes"), "{text}");
+
+    // info reports format + source warnings (none) and source_format tag.
+    let info = run(&[
+        "--device",
+        "cpu",
+        "--gpu-layers",
+        "0",
+        "info",
+        torch_dir.to_str().unwrap(),
+    ]);
+    let info_v: Json = serde_json::from_slice(&info.stdout).unwrap();
+    assert_eq!(info_v["format"], "hf-dir");
+    assert_eq!(info_v["architecture"], "qwen2");
+    assert_eq!(info_v["warnings"], json!([]));
+
+    // run parity against the equivalent GGUF.
+    let run_args = |model: &str| {
+        vec![
+            "--device".to_string(),
+            "cpu".to_string(),
+            "--gpu-layers".to_string(),
+            "0".to_string(),
+            "run".to_string(),
+            model.to_string(),
+            "--prompt".to_string(),
+            "hello".to_string(),
+            "--max-tokens".to_string(),
+            "4".to_string(),
+            "--greedy".to_string(),
+        ]
+    };
+    let t_args = run_args(torch_dir.to_str().unwrap());
+    let t_ref: Vec<&str> = t_args.iter().map(String::as_str).collect();
+    let run_torch = run(&t_ref);
+    let g_args = run_args(gguf_path.to_str().unwrap());
+    let g_ref: Vec<&str> = g_args.iter().map(String::as_str).collect();
+    let run_gg = run(&g_ref);
+    assert_eq!(run_torch.stdout, run_gg.stdout);
+    assert!(!run_torch.stdout.is_empty());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn cli_convert_hf_dir_to_gguf_and_run_parity() {
+    let (gguf_path, hf_dir) = build_fixture("convert-cli");
+    let root = hf_dir.parent().unwrap();
+    let model = hf_dir.to_str().unwrap();
+    let out = root.join("converted.gguf");
+    let out_str = out.to_str().unwrap();
+
+    let conv = run(&["convert", model, "-o", out_str]);
+    let err = String::from_utf8_lossy(&conv.stderr);
+    assert!(err.contains("Converting"), "{err}");
+    assert!(err.contains("tensor 27/27"), "{err}");
+    assert!(err.contains("Done in"), "{err}");
+    assert!(err.contains("Wrote"), "{err}");
+    assert!(
+        err.contains("27 tensors (27 copied, 0 converted, 0 fallback"),
+        "{err}"
+    );
+    assert!(out.is_file());
+    assert!(!root.join("converted.gguf.partial").exists());
+
+    let rep = run(&["inspect", out_str, "--json"]);
+    let rv: Json = serde_json::from_slice(&rep.stdout).unwrap();
+    assert_eq!(rv["format"], "gguf");
+    assert_eq!(rv["container"], "gguf");
+    assert_eq!(rv["architecture"], "qwen2");
+    assert_eq!(rv["tensor_count"], 27);
+    assert_eq!(rv["loadable"], true);
+
+    // Converted copy GGUF produces byte-identical greedy output to the source.
+    let run_args = |model: &str| {
+        vec![
+            "--device".to_string(),
+            "cpu".to_string(),
+            "--gpu-layers".to_string(),
+            "0".to_string(),
+            "run".to_string(),
+            model.to_string(),
+            "--prompt".to_string(),
+            "hello".to_string(),
+            "--max-tokens".to_string(),
+            "4".to_string(),
+            "--greedy".to_string(),
+        ]
+    };
+    let c_args = run_args(out_str);
+    let c_ref: Vec<&str> = c_args.iter().map(String::as_str).collect();
+    let run_c = run(&c_ref);
+    let g_args = run_args(gguf_path.to_str().unwrap());
+    let g_ref: Vec<&str> = g_args.iter().map(String::as_str).collect();
+    let run_g = run(&g_ref);
+    assert_eq!(run_c.stdout, run_g.stdout);
+    assert!(!run_c.stdout.is_empty());
+
+    // Overwrite refused without --force; accepted with --force.
+    let before = fs::read(&out).unwrap();
+    let again = Command::new(loki_bin())
+        .args(["convert", model, "-o", out_str])
+        .output()
+        .unwrap();
+    assert!(!again.status.success());
+    let msg = String::from_utf8_lossy(&again.stderr);
+    assert!(
+        msg.contains("already exists") && msg.contains("--force"),
+        "{msg}"
+    );
+    assert_eq!(fs::read(&out).unwrap(), before);
+
+    let forced = run(&["convert", model, "-o", out_str, "--force", "--quant", "f16"]);
+    let ferr = String::from_utf8_lossy(&forced.stderr);
+    assert!(ferr.contains("quant: f16"), "{ferr}");
+    assert!(
+        ferr.contains("15 converted") || ferr.contains("27 converted"),
+        "{ferr}"
+    );
+    assert!(ferr.contains("Wrote"), "{ferr}");
+    let rep = run(&["inspect", out_str, "--json"]);
+    let rv: Json = serde_json::from_slice(&rep.stdout).unwrap();
+    assert_eq!(rv["dtypes"]["f16"], 27, "{rv}");
+    assert_eq!(rv["loadable"], true);
+    let run_f16 = run(&c_ref);
+    assert!(!run_f16.stdout.is_empty());
+
+    // q8_0 with row-size fallbacks (tiny fixture rows are 16/32 elements).
+    let out_q8 = root.join("converted-q8_0.gguf");
+    let conv_q8 = run(&[
+        "convert",
+        model,
+        "-o",
+        out_q8.to_str().unwrap(),
+        "--quant",
+        "q8_0",
+    ]);
+    let qerr = String::from_utf8_lossy(&conv_q8.stderr);
+    assert!(
+        qerr.contains("fallback: blk.0.attn_k.bias requested q8_0 -> f32"),
+        "{qerr}"
+    );
+    assert!(qerr.contains("Done in"), "{qerr}");
+    let rep = run(&["inspect", out_q8.to_str().unwrap(), "--json"]);
+    let rv: Json = serde_json::from_slice(&rep.stdout).unwrap();
+    assert_eq!(rv["loadable"], true);
+    assert!(rv["dtypes"]["q8_0"].as_u64().unwrap() > 0, "{rv}");
+    assert!(rv["dtypes"]["f32"].as_u64().unwrap() > 0, "{rv}");
+
+    // GGUF input, invalid quant, invalid --to and missing output dir errors.
+    let bad_gguf = Command::new(loki_bin())
+        .args([
+            "convert",
+            gguf_path.to_str().unwrap(),
+            "-o",
+            root.join("x.gguf").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_gguf.status.success());
+    let msg = String::from_utf8_lossy(&bad_gguf.stderr);
+    assert!(
+        msg.contains("already a GGUF") && msg.contains("loki quantize"),
+        "{msg}"
+    );
+    let bad_quant = Command::new(loki_bin())
+        .args([
+            "convert",
+            model,
+            "-o",
+            root.join("x.gguf").to_str().unwrap(),
+            "--quant",
+            "bogus",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_quant.status.success());
+    assert!(String::from_utf8_lossy(&bad_quant.stderr).contains("unknown conversion target"));
+    let bad_to = Command::new(loki_bin())
+        .args([
+            "convert",
+            model,
+            "-o",
+            root.join("x.gguf").to_str().unwrap(),
+            "--to",
+            "safetensors",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_to.status.success());
+    assert!(String::from_utf8_lossy(&bad_to.stderr).contains("only 'gguf'"));
+    let bad_dir = Command::new(loki_bin())
+        .args([
+            "convert",
+            model,
+            "-o",
+            root.join("no-such-dir").join("x.gguf").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_dir.status.success());
+    assert!(!root.join("x.gguf").exists());
+
+    // Stale `.partial` is replaced by a successful conversion.
+    fs::write(root.join("converted.gguf.partial"), b"stale").unwrap();
+    let _ = run(&["convert", model, "-o", out_str, "--force"]);
+    assert!(!root.join("converted.gguf.partial").exists());
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn cli_inspect_legacy_ggml_and_onnx_inspect_only() {
+    let root = temp_dir("inspect-only");
+
+    // Minimal valid legacy ggjt v3 header: 1 tensor, 1 vocab entry.
+    let mut ggml = Vec::new();
+    ggml.extend_from_slice(b"tjgg");
+    ggml.extend_from_slice(&3u32.to_le_bytes());
+    for x in [1u32, 8, 4, 2, 1, 4, 1] {
+        ggml.extend_from_slice(&x.to_le_bytes()); // n_vocab..ftype (mostly_f16)
+    }
+    ggml.extend_from_slice(&2u32.to_le_bytes());
+    ggml.extend_from_slice(b"hi");
+    ggml.extend_from_slice(&0.0f32.to_le_bytes());
+    ggml.extend_from_slice(&2u32.to_le_bytes()); // n_dims
+    ggml.extend_from_slice(&5u32.to_le_bytes()); // name_len
+    ggml.extend_from_slice(&0u32.to_le_bytes()); // F32
+    ggml.extend_from_slice(&2u32.to_le_bytes());
+    ggml.extend_from_slice(&2u32.to_le_bytes());
+    ggml.extend_from_slice(b"layer");
+    while ggml.len() % 32 != 0 {
+        ggml.push(0);
+    }
+    ggml.extend_from_slice(&[0u8; 16]);
+    let ggml_path = root.join("old.ggml");
+    fs::write(&ggml_path, ggml).unwrap();
+    let out = run(&["inspect", ggml_path.to_str().unwrap()]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("Format: ggml_legacy (ggjt-v3)"), "{text}");
+    assert!(text.contains("Architecture: llama"), "{text}");
+    assert!(text.contains("Tensors: 1 (4 params, 16 bytes)"), "{text}");
+    assert!(text.contains("Loadable: no"), "{text}");
+    assert!(text.contains("convert to GGUF"), "{text}");
+    let json_out = run(&["inspect", ggml_path.to_str().unwrap(), "--json"]);
+    let v: Json = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(v["format"], "ggml_legacy");
+    assert_eq!(v["loadable"], false);
+    assert_eq!(v["dtypes"]["f32"], 1);
+    let failed_run = Command::new(loki_bin())
+        .args([
+            "--device",
+            "cpu",
+            "--gpu-layers",
+            "0",
+            "info",
+            ggml_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!failed_run.status.success());
+    assert!(String::from_utf8_lossy(&failed_run.stderr).contains("legacy pre-GGUF"));
+
+    // Minimal ONNX ModelProto: ir_version 8, graph with name + one input.
+    fn vi(field: u64, v: u64) -> Vec<u8> {
+        let mut out = vec![((field << 3) | 0) as u8];
+        let mut v = v;
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+        out
+    }
+    fn lf(field: u64, data: &[u8]) -> Vec<u8> {
+        let mut out = vec![((field << 3) | 2) as u8];
+        let mut v = data.len() as u64;
+        loop {
+            let b = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+        out.extend_from_slice(data);
+        out
+    }
+    let mut vi_msg = lf(1, b"input_ids");
+    vi_msg.extend_from_slice(&lf(2, &lf(1, &vi(1, 7))));
+    let mut graph = lf(2, b"cli_graph");
+    graph.extend_from_slice(&lf(11, &vi_msg));
+    let mut onnx = vi(1, 8);
+    onnx.extend_from_slice(&lf(2, b"cli-producer"));
+    onnx.extend_from_slice(&lf(7, &graph));
+    let onnx_path = root.join("model.onnx");
+    fs::write(&onnx_path, onnx).unwrap();
+    let out = run(&["inspect", onnx_path.to_str().unwrap()]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("Format: onnx"), "{text}");
+    assert!(text.contains("Name: cli_graph"), "{text}");
+    assert!(text.contains("Loadable: no"), "{text}");
+    assert!(text.contains("inspect-only"), "{text}");
+    let json_out = run(&["inspect", onnx_path.to_str().unwrap(), "--json"]);
+    let v: Json = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(v["format"], "onnx");
+    assert_eq!(v["container"], "onnx");
+    assert_eq!(v["loadable"], false);
+    assert_eq!(
+        v["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w == "ir_version: 8"),
+        true
+    );
+
+    // Unknown non-loadable container reports metadata and loadable=false.
+    let tfl = root.join("m.tflite");
+    fs::write(&tfl, b"\x00\x00\x00\x00TFL3rest").unwrap();
+    let out = run(&["inspect", tfl.to_str().unwrap(), "--json"]);
+    let v: Json = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["format"], "tflite");
+    assert_eq!(v["loadable"], false);
+
+    let _ = fs::remove_dir_all(root);
 }

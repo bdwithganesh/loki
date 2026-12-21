@@ -844,7 +844,7 @@ impl SafeTensorsModel {
     }
 }
 
-fn validate_shard_name(name: &str) -> Result<PathBuf, String> {
+pub(crate) fn validate_shard_name(name: &str) -> Result<PathBuf, String> {
     if name.is_empty() {
         return Err("empty shard name".into());
     }

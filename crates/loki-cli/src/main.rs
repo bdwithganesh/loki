@@ -127,7 +127,7 @@ struct Cli {
         default_value_t = CliSpeculative::default()
     )]
     speculative: CliSpeculative,
-    /// Maximum number of bytes materialized when loading SafeTensors checkpoints (MiB; default 16384 = 16 GiB). Zero-copy checkpoints ignore this budget.
+    /// Maximum number of bytes materialized when loading SafeTensors or PyTorch .bin checkpoints (MiB; default 16384 = 16 GiB). Zero-copy checkpoints ignore this budget.
     #[arg(
         long = "max-materialize-mib",
         global = true,
@@ -407,7 +407,7 @@ enum Commands {
     Download(DownloadArgs),
     /// List the built-in model catalog.
     Models(ModelsArgs),
-    /// Print model metadata extracted from a GGUF file.
+    /// Print model metadata as JSON after loading/validating the model.
     Info(InfoArgs),
     /// Inspect any supported model file or Hugging Face directory without loading weights.
     Inspect(InspectArgs),
@@ -419,6 +419,8 @@ enum Commands {
     Bench(BenchArgs),
     /// Re-quantize a GGUF model to another quantization type.
     Quantize(QuantizeArgs),
+    /// Convert a SafeTensors or PyTorch .bin checkpoint (or Hugging Face directory) to a single GGUF file.
+    Convert(ConvertArgs),
 }
 
 #[derive(Args, Debug, Clone, Default)]
@@ -499,7 +501,7 @@ impl SamplingArgs {
 
 #[derive(Args, Debug)]
 struct RunArgs {
-    /// Model file (GGUF, SafeTensors) or Hugging Face model directory, catalog id, or file name inside the models directory.
+    /// Model file (GGUF, SafeTensors, PyTorch .bin) or Hugging Face model directory, catalog id, or file name inside the models directory.
     model: String,
     /// Raw text prompt (or user message when --system/--messages are used).
     #[arg(long)]
@@ -528,7 +530,7 @@ struct RunArgs {
 
 #[derive(Args, Debug)]
 struct ServeArgs {
-    /// Model file (GGUF, SafeTensors) or Hugging Face model directory, catalog id, or file name inside the models directory.
+    /// Model file (GGUF, SafeTensors, PyTorch .bin) or Hugging Face model directory, catalog id, or file name inside the models directory.
     model: String,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
@@ -591,13 +593,13 @@ struct DevicesArgs {
 
 #[derive(Args, Debug)]
 struct InfoArgs {
-    /// Model file (GGUF, SafeTensors) or Hugging Face model directory, catalog id, or file name inside the models directory.
+    /// Model file (GGUF, SafeTensors, PyTorch .bin) or Hugging Face model directory, catalog id, or file name inside the models directory.
     model: String,
 }
 
 #[derive(Args, Debug)]
 struct InspectArgs {
-    /// Model file (GGUF, SafeTensors) or Hugging Face model directory.
+    /// Model file (GGUF, SafeTensors, PyTorch .bin, legacy GGML, ONNX) or Hugging Face model directory.
     model: String,
     /// Print the inspection report as JSON.
     #[arg(long)]
@@ -605,8 +607,26 @@ struct InspectArgs {
 }
 
 #[derive(Args, Debug)]
+struct ConvertArgs {
+    /// Source model: SafeTensors or PyTorch .bin file, or a Hugging Face model directory.
+    model: String,
+    /// Output GGUF path.
+    #[arg(long, short = 'o', value_name = "PATH")]
+    output: PathBuf,
+    /// Output container format (only `gguf` is supported).
+    #[arg(long, default_value = "gguf", value_name = "FORMAT")]
+    to: String,
+    /// Tensor encoding: copy (default, byte-identical), f32, f16, bf16, q8_0, q4_0, q4_k, ... or a mixed recipe (q4_k_m, q5_k_m, ...). Tensors whose row length is not divisible by the target block size fall back to f32.
+    #[arg(long, default_value = "copy", value_name = "QUANT")]
+    quant: String,
+    /// Overwrite an existing output file (the old file is removed only after the temporary output is complete).
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Args, Debug)]
 struct TokenizeArgs {
-    /// Model file (GGUF, SafeTensors) or Hugging Face model directory, catalog id, or file name inside the models directory.
+    /// Model file (GGUF, SafeTensors, PyTorch .bin) or Hugging Face model directory, catalog id, or file name inside the models directory.
     model: String,
     /// Text to tokenize (reads stdin when omitted).
     text: Option<String>,
@@ -626,7 +646,7 @@ struct TokenizeArgs {
 
 #[derive(Args, Debug)]
 struct ChatArgs {
-    /// Model file (GGUF, SafeTensors) or Hugging Face model directory, catalog id, or file name inside the models directory.
+    /// Model file (GGUF, SafeTensors, PyTorch .bin) or Hugging Face model directory, catalog id, or file name inside the models directory.
     model: String,
     #[arg(long)]
     system: Option<String>,
@@ -640,7 +660,7 @@ struct ChatArgs {
 
 #[derive(Args, Debug)]
 struct BenchArgs {
-    /// Model file (GGUF, SafeTensors) or Hugging Face model directory, catalog id, or file name inside the models directory.
+    /// Model file (GGUF, SafeTensors, PyTorch .bin) or Hugging Face model directory, catalog id, or file name inside the models directory.
     model: String,
     #[arg(long, default_value = "The capital of France is")]
     prompt: String,
@@ -1226,6 +1246,60 @@ fn cmd_inspect(args: InspectArgs, models_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn cmd_convert(args: ConvertArgs, models_dir: &Path) -> Result<()> {
+    let started = Instant::now();
+    if !args.to.eq_ignore_ascii_case("gguf") {
+        bail!(
+            "unsupported --to '{}': only 'gguf' output is supported",
+            args.to
+        );
+    }
+    let quant = loki::formats::ConvertQuant::parse(&args.quant)
+        .with_context(|| format!("invalid --quant '{}'", args.quant))?;
+    let input = resolve_model(&args.model, models_dir)?;
+    let output = args.output.clone();
+    eprintln!(
+        "Converting {} -> {} (quant: {})",
+        input.display(),
+        output.display(),
+        quant.name()
+    );
+    let opts = loki::formats::ConvertOptions {
+        quant,
+        force: args.force,
+    };
+    let report = loki::formats::convert_to_gguf(&input, &output, &opts)
+        .with_context(|| format!("failed to convert {}", input.display()))?;
+    for w in &report.warnings {
+        eprintln!("warning: {w}");
+    }
+    for f in &report.fallback {
+        eprintln!(
+            "fallback: {} requested {} -> {} ({})",
+            f.name, f.requested, f.actual, f.reason
+        );
+    }
+    let elapsed = started.elapsed();
+    eprintln!(
+        "Done in {:.2}s: {} tensors ({} copied, {} converted, {} fallback to f32), input {} ({}) -> GGUF {:.1}% of source size, {} tensor bytes",
+        elapsed.as_secs_f64(),
+        report.tensor_count,
+        report.copied_tensors,
+        report.converted_tensors,
+        report.fallback.len(),
+        registry::format_bytes(report.source_bytes),
+        report.input_format.as_str(),
+        if report.source_bytes > 0 {
+            report.output_bytes as f64 / report.source_bytes as f64 * 100.0
+        } else {
+            0.0
+        },
+        registry::format_bytes(report.tensor_bytes)
+    );
+    eprintln!("Wrote {}", report.output.display());
+    Ok(())
+}
+
 fn cmd_info(args: InfoArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
     reject_explicit_gpu_layers_for_qwen4exp(&path, rt.gpu_layers, rt.gpu_layers_explicit)?;
@@ -1654,6 +1728,7 @@ async fn main() -> Result<()> {
         Commands::Chat(args) => cmd_chat(args, &models_dir, resolve(&rt)?),
         Commands::Bench(args) => cmd_bench(args, &models_dir, resolve(&rt)?),
         Commands::Quantize(args) => cmd_quantize(args, &models_dir),
+        Commands::Convert(args) => cmd_convert(args, &models_dir),
     }
 }
 
