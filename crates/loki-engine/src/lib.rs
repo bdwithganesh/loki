@@ -15,6 +15,7 @@ pub mod gpu_lru;
 pub mod grammar;
 mod kv_page;
 pub mod mimo2;
+pub mod minimaxm3;
 mod moe;
 mod moe_cache;
 pub mod moe_perf;
@@ -35,8 +36,8 @@ mod test_support;
 pub mod weights;
 
 pub use chat::{
-    prompt_ends_with_open_think, render_chat_template, ChatMessage, ChatOptions, ThinkChannel,
-    ThinkParser,
+    prompt_ends_with_open_think, render_chat_template, rendered_chat_starts_in_reasoning,
+    ChatMessage, ChatOptions, RenderedChat, ThinkChannel, ThinkParser,
 };
 pub use config::{
     kv_cache_bytes, Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig, MoeExpertFormat,

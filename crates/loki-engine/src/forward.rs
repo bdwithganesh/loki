@@ -1271,6 +1271,44 @@ pub(crate) fn mat_view<'a>(gguf: &'a GgufFile, name: &str) -> Result<MatView<'a>
     })
 }
 
+/// Build a matrix view over raw tensor bytes (for example a cached expert
+/// slice) with `cols` columns; the row count is derived from `bytes.len()`.
+pub(crate) fn mat_view_from_bytes<'a>(
+    ty: GgmlType,
+    cols: usize,
+    bytes: &'a [u8],
+) -> Result<MatView<'a>, EngineError> {
+    if !ty.is_supported() {
+        return Err(EngineError::Inference(format!(
+            "mat_view_from_bytes: unsupported quantization type {}",
+            ty.name()
+        )));
+    }
+    let bs = ty.block_size();
+    let ts = ty.type_size();
+    if cols == 0 || cols % bs != 0 {
+        return Err(EngineError::Inference(format!(
+            "mat_view_from_bytes: {cols} columns is not a positive multiple of block size {bs} for {}",
+            ty.name()
+        )));
+    }
+    let row_bytes = cols / bs * ts;
+    if bytes.is_empty() || bytes.len() % row_bytes != 0 {
+        return Err(EngineError::Inference(format!(
+            "mat_view_from_bytes: {} bytes is not a positive multiple of row size {row_bytes} (cols {cols}, type {})",
+            bytes.len(),
+            ty.name()
+        )));
+    }
+    Ok(MatView {
+        bytes,
+        rows: bytes.len() / row_bytes,
+        cols,
+        ty,
+        row_bytes,
+    })
+}
+
 pub(crate) fn matvec_view(
     view: &MatView<'_>,
     row_start: usize,

@@ -91,7 +91,7 @@ struct Cli {
         value_name = "KIB"
     )]
     kv_page_kib: Option<u32>,
-    /// GPU MoE expert-cache pool budget in MiB (pool-only; 0 disables GPU MoE; default uses remaining VRAM budget after weights/KV/scratch). The mapped upload ring (min(pool slots,8) slots) is budgeted additionally within --vram-budget-mib.
+    /// MoE expert-cache budget in MiB: GPU MoE pool-only budget (0 disables GPU MoE; default uses remaining VRAM budget after weights/KV/scratch; the mapped upload ring of min(pool slots,8) slots is budgeted additionally within --vram-budget-mib), or the CPU MiniMax-M3 shared raw routed-expert LRU cache budget (0 disables the cache; default 32 GiB).
     #[arg(
         long = "moe-expert-cache-mib",
         global = true,
@@ -918,25 +918,27 @@ fn resolve_model(arg: &str, models_dir: &Path) -> Result<PathBuf> {
     )
 }
 
+fn cpu_only_arch_name(arch: Option<&str>) -> Option<&str> {
+    match arch {
+        Some(arch @ ("qwen4exp" | "mimo2" | "minimaxm31_sakura" | "deepseek_v41")) => Some(arch),
+        _ => None,
+    }
+}
+
 fn explicit_gpu_layers_guard(arch: Option<&str>, explicit: bool, layers: GpuLayers) -> Result<()> {
-    if explicit
-        && matches!(
-            arch,
-            Some("qwen4exp") | Some("mimo2") | Some("deepseek_v41")
-        )
-        && layers != GpuLayers::Fixed(0)
-    {
-        let arch = arch.unwrap_or("this architecture");
-        bail!(
-            "{arch} uses the CPU backend only; omit --gpu-layers (or pass --gpu-layers 0): explicit --gpu-layers {layers} is not supported"
-        );
+    if explicit && layers != GpuLayers::Fixed(0) {
+        if let Some(arch) = cpu_only_arch_name(arch) {
+            bail!(
+                "{arch} uses the CPU backend only; omit --gpu-layers (or pass --gpu-layers 0): explicit --gpu-layers {layers} is not supported"
+            );
+        }
     }
     Ok(())
 }
 
 /// Reject explicit GPU-layer requests for CPU-only architectures
-/// (`qwen4exp`, `mimo2`) at the CLI boundary, where the implicit all-layers
-/// default is distinguishable from a flag.
+/// (`qwen4exp`, `mimo2`, `minimaxm31_sakura`, `deepseek_v41`) at the CLI boundary, where the
+/// implicit all-layers default is distinguishable from a flag.
 fn reject_explicit_gpu_layers_for_cpu_only(
     path: &Path,
     layers: GpuLayers,
@@ -1111,7 +1113,7 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
         extra: None,
     };
 
-    let prompt = if let Some(messages_json) = &args.messages {
+    let (prompt, starts_in_reasoning) = if let Some(messages_json) = &args.messages {
         let mut msgs: Vec<ChatMessage> = serde_json::from_str(messages_json)
             .context("--messages must be a JSON array of {role, content} objects")?;
         if let Some(system) = &args.system {
@@ -1119,7 +1121,8 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
                 msgs.insert(0, ChatMessage::new("system", system.clone()));
             }
         }
-        engine.render_chat(&msgs, &chat_opts)?
+        let rendered = engine.render_chat_for_generation(&msgs, &chat_opts)?;
+        (rendered.prompt, rendered.starts_in_reasoning)
     } else if let Some(prompt) = &args.prompt {
         if args.system.is_some() || args.chat_template.is_some() {
             let mut msgs = Vec::new();
@@ -1129,9 +1132,12 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
                 }
             }
             msgs.push(ChatMessage::new("user", prompt.clone()));
-            engine.render_chat(&msgs, &chat_opts)?
+            let rendered = engine.render_chat_for_generation(&msgs, &chat_opts)?;
+            (rendered.prompt, rendered.starts_in_reasoning)
         } else {
-            prompt.clone()
+            // A raw completion prompt is not a chat header, even if it ends
+            // with a literal `<think>` string.
+            (prompt.clone(), false)
         }
     } else {
         bail!("provide --prompt or --messages");
@@ -1142,6 +1148,7 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
         prompt_tokens: None,
         params,
         parse_reasoning: !args.raw,
+        starts_in_reasoning: starts_in_reasoning && !args.raw,
         json_constraint: None,
         logit_bias: Vec::new(),
         logprobs: None,
@@ -1523,7 +1530,7 @@ fn cmd_chat(args: ChatArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
             _ => {}
         }
         messages.push(ChatMessage::new("user", input.to_string()));
-        let rendered = match engine.render_chat(&messages, &opts) {
+        let rendered = match engine.render_chat_for_generation(&messages, &opts) {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("chat template error: {e}");
@@ -1531,7 +1538,7 @@ fn cmd_chat(args: ChatArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
                 continue;
             }
         };
-        let prompt_ids = engine.tokenizer().encode_raw(&rendered);
+        let prompt_ids = engine.tokenizer().encode_raw(&rendered.prompt);
         if prompt_ids.len() > engine.info().context_capacity {
             eprintln!(
                 "context limit reached ({} prompt tokens > capacity {})",
@@ -1542,10 +1549,11 @@ fn cmd_chat(args: ChatArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
             continue;
         }
         let req = GenerateRequest {
-            prompt: rendered,
+            prompt: rendered.prompt,
             prompt_tokens: Some(prompt_ids),
             params: params.clone(),
             parse_reasoning: true,
+            starts_in_reasoning: rendered.starts_in_reasoning,
             json_constraint: None,
             logit_bias: Vec::new(),
             logprobs: None,
@@ -1619,6 +1627,7 @@ fn cmd_bench(args: BenchArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()>
             prompt_tokens: None,
             params: params.clone(),
             parse_reasoning: false,
+            starts_in_reasoning: false,
             json_constraint: None,
             logit_bias: Vec::new(),
             logprobs: None,
@@ -2348,7 +2357,7 @@ mod tests {
 
     #[test]
     fn explicit_gpu_layers_guard_rejects_cpu_only_architectures() {
-        for arch in ["qwen4exp", "mimo2", "deepseek_v41"] {
+        for arch in ["qwen4exp", "mimo2", "minimaxm31_sakura", "deepseek_v41"] {
             for layers in [GpuLayers::All, GpuLayers::Auto, GpuLayers::Fixed(4)] {
                 let err = explicit_gpu_layers_guard(Some(arch), true, layers)
                     .expect_err("explicit GPU layer request must be rejected");

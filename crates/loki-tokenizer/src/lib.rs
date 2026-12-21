@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use fancy_regex::Regex;
 use loki_gguf::{GgufFile, Value};
 use thiserror::Error;
+use unicode_normalization::UnicodeNormalization;
 
 pub const TOKEN_TYPE_NORMAL: u8 = 1;
 pub const TOKEN_TYPE_UNKNOWN: u8 = 2;
@@ -26,14 +27,8 @@ pub const DEEPSEEK_V41_CJK_PATTERN: &str =
     r"[\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}]+";
 pub const DEEPSEEK_V41_MAIN_PATTERN: &str = r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"##;
 
-enum Pretok {
-    Single(Regex),
-    DeepSeekV41 {
-        digits: Regex,
-        cjk: Regex,
-        main: Regex,
-    },
-}
+const MINIMAX_M2_PATTERN_1: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const MINIMAX_M2_PATTERN_2: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 #[derive(Debug, Error)]
 pub enum TokenizerError {
@@ -86,25 +81,6 @@ pub fn gpt2_byte_to_unicode() -> [char; 256] {
     table
 }
 
-/// Split `text` by `re` using Hugging Face `Split(Isolated)` semantics: every
-/// regex match and every non-empty gap between matches becomes its own piece.
-fn split_isolated(re: &Regex, text: &str, out: &mut Vec<String>) {
-    let mut last = 0usize;
-    for m in re.find_iter(text) {
-        let Ok(m) = m else { break };
-        if m.start() > last {
-            out.push(text[last..m.start()].to_string());
-        }
-        if m.end() > m.start() {
-            out.push(m.as_str().to_string());
-        }
-        last = m.end();
-    }
-    if last < text.len() {
-        out.push(text[last..].to_string());
-    }
-}
-
 fn parse_byte_token(token: &str) -> Option<u8> {
     let bytes = token.as_bytes();
     if bytes.len() == 6 && &bytes[..3] == b"<0x" && bytes[5] == b'>' {
@@ -127,7 +103,10 @@ pub struct Tokenizer {
     byte_token_ids: [Option<u32>; 256],
     merge_ranks: HashMap<(String, String), u32>,
     specials: Vec<SpecialToken>,
-    pretok: Option<Pretok>,
+    /// Sequential pre-tokenizer split stages (empty for non-BPE tokenizers).
+    pretok: Vec<Regex>,
+    /// Apply NFC normalization to unmatched segments before pre-tokenizing.
+    nfc: bool,
     byte_encoder: [char; 256],
     byte_decoder: HashMap<char, u8>,
     bos_id: Option<u32>,
@@ -320,29 +299,29 @@ impl Tokenizer {
             .get_str("tokenizer.ggml.pre")
             .unwrap_or("default")
             .to_string();
-        let pretok = if kind == ModelKind::Bpe {
-            if pre_type == "deepseek-v41" {
-                let make =
-                    |p: &str| Regex::new(p).map_err(|e| TokenizerError::BadRegex(e.to_string()));
-                Some(Pretok::DeepSeekV41 {
-                    digits: make(DEEPSEEK_V41_DIGITS_PATTERN)?,
-                    cjk: make(DEEPSEEK_V41_CJK_PATTERN)?,
-                    main: make(DEEPSEEK_V41_MAIN_PATTERN)?,
-                })
-            } else {
-                let pattern = match pre_type.as_str() {
-                    p if p.contains("llama") => LLAMA3_PATTERN,
-                    p if p.contains("qwen4") => QWEN4_PATTERN,
-                    p if p.contains("qwen") => QWEN2_PATTERN,
-                    _ => GPT2_PATTERN,
-                };
-                Some(Pretok::Single(
+        let mut pretok = Vec::new();
+        if kind == ModelKind::Bpe {
+            let patterns: &[&str] = match pre_type.as_str() {
+                "minimax-m2" => &[MINIMAX_M2_PATTERN_1, MINIMAX_M2_PATTERN_2],
+                "deepseek-v41" => &[
+                    DEEPSEEK_V41_DIGITS_PATTERN,
+                    DEEPSEEK_V41_CJK_PATTERN,
+                    DEEPSEEK_V41_MAIN_PATTERN,
+                ],
+                p if p.contains("llama") => &[LLAMA3_PATTERN],
+                p if p.contains("qwen4") => &[QWEN4_PATTERN],
+                p if p.contains("qwen") => &[QWEN2_PATTERN],
+                _ => &[GPT2_PATTERN],
+            };
+            for pattern in patterns {
+                pretok.push(
                     Regex::new(pattern).map_err(|e| TokenizerError::BadRegex(e.to_string()))?,
-                ))
+                );
             }
-        } else {
-            None
-        };
+        }
+        let nfc = gguf
+            .get_bool("tokenizer.ggml.normalizer.nfc")
+            .unwrap_or(false);
 
         let byte_encoder = gpt2_byte_to_unicode();
         let mut byte_decoder = HashMap::with_capacity(256);
@@ -371,6 +350,7 @@ impl Tokenizer {
             merge_ranks,
             specials,
             pretok,
+            nfc,
             byte_encoder,
             byte_decoder,
             bos_id,
@@ -680,46 +660,55 @@ impl Tokenizer {
             return;
         }
         match self.kind {
-            ModelKind::Bpe => match &self.pretok {
-                Some(Pretok::Single(re)) => {
-                    let mut last = 0usize;
-                    for m in re.find_iter(text) {
-                        let Ok(m) = m else { break };
-                        if m.start() > last {
-                            // Unmatched gap (should not happen with these patterns); encode directly.
-                            self.bpe_piece(&text[last..m.start()], out);
-                        }
-                        if m.end() > m.start() {
-                            self.bpe_piece(m.as_str(), out);
-                        }
-                        last = m.end();
-                    }
-                    if last < text.len() {
-                        self.bpe_piece(&text[last..], out);
-                    }
+            ModelKind::Bpe => {
+                let normalized;
+                let text = if self.nfc {
+                    normalized = text.nfc().collect::<String>();
+                    normalized.as_str()
+                } else {
+                    text
+                };
+                if text.is_empty() {
+                    return;
                 }
-                Some(Pretok::DeepSeekV41 { digits, cjk, main }) => {
-                    // Hugging Face `Split(Isolated)` keeps both the matched slices
-                    // and the gaps between them as pieces; each subsequent split
-                    // runs on every piece produced by the previous one.
-                    let mut first = Vec::new();
-                    split_isolated(digits, text, &mut first);
-                    let mut second = Vec::new();
-                    for piece in &first {
-                        split_isolated(cjk, piece, &mut second);
-                    }
-                    let mut third = Vec::new();
-                    for piece in &second {
-                        split_isolated(main, piece, &mut third);
-                    }
-                    for piece in &third {
-                        self.bpe_piece(piece, out);
-                    }
+                if self.pretok.is_empty() {
+                    self.bpe_piece(text, out);
+                    return;
                 }
-                None => self.bpe_piece(text, out),
-            },
+                let mut pieces: Vec<&str> = self.regex_split(&self.pretok[0], text);
+                for re in &self.pretok[1..] {
+                    let mut next: Vec<&str> = Vec::with_capacity(pieces.len());
+                    for piece in pieces {
+                        next.extend(self.regex_split(re, piece));
+                    }
+                    pieces = next;
+                }
+                for piece in pieces {
+                    self.bpe_piece(piece, out);
+                }
+            }
             ModelKind::SentencePiece => self.spm_segment(text, out),
         }
+    }
+
+    /// Split `text` into matched pieces and unmatched gaps, preserving order.
+    fn regex_split<'a>(&self, re: &Regex, text: &'a str) -> Vec<&'a str> {
+        let mut pieces = Vec::new();
+        let mut last = 0usize;
+        for m in re.find_iter(text) {
+            let Ok(m) = m else { break };
+            if m.start() > last {
+                pieces.push(&text[last..m.start()]);
+            }
+            if m.end() > m.start() {
+                pieces.push(&text[m.start()..m.end()]);
+            }
+            last = m.end();
+        }
+        if last < text.len() {
+            pieces.push(&text[last..]);
+        }
+        pieces
     }
 
     fn bpe_piece(&self, piece: &str, out: &mut Vec<u32>) {
@@ -1078,6 +1067,77 @@ mod tests {
         assert!(!ids.is_empty());
     }
 
+    fn tiny_minimax_bpe(nfc: bool) -> Tokenizer {
+        let table = gpt2_byte_to_unicode();
+        let mut tokens: Vec<String> = table.iter().map(|c| c.to_string()).collect();
+        let mut types = vec![TOKEN_TYPE_NORMAL as i32; tokens.len()];
+        let merges = Vec::<String>::new();
+        // Byte-level specials used by the MiniMax template.
+        for special in ["]<]minimax[>[", "<mm:think>", "</mm:think>", "]~b]", "[e~["] {
+            tokens.push(special.to_string());
+            types.push(TOKEN_TYPE_CONTROL as i32);
+        }
+        let mut b = GgufBuilder::new();
+        b.add_metadata("tokenizer.ggml.model", Value::String("gpt2".into()));
+        b.add_metadata("tokenizer.ggml.pre", Value::String("minimax-m2".into()));
+        b.add_metadata(
+            "tokenizer.ggml.tokens",
+            str_array(&tokens.iter().map(|s| s.as_str()).collect::<Vec<_>>()),
+        );
+        b.add_metadata(
+            "tokenizer.ggml.token_type",
+            Value::Array {
+                ty: 5,
+                values: types.into_iter().map(Value::I32).collect(),
+            },
+        );
+        b.add_metadata(
+            "tokenizer.ggml.merges",
+            str_array(&merges.iter().map(|s| s.as_str()).collect::<Vec<_>>()),
+        );
+        b.add_metadata("tokenizer.ggml.normalizer.nfc", Value::Bool(nfc));
+        b.add_metadata("tokenizer.ggml.bos_token_id", Value::U32(0));
+        b.add_metadata(
+            "tokenizer.ggml.eos_token_id",
+            Value::U32((tokens.len() - 1) as u32),
+        );
+        let bytes = b.build().unwrap();
+        let gguf = GgufFile::from_bytes(bytes).unwrap();
+        Tokenizer::from_gguf(&gguf).unwrap()
+    }
+
+    #[test]
+    fn minimax_m2_pre_nfc_and_specials() {
+        let tok = tiny_minimax_bpe(true);
+        assert_eq!(tok.pre_type(), "minimax-m2");
+        // NFC folds "e" + combining acute into the precomposed "é" (2 UTF-8
+        // bytes instead of 3), so both spellings encode identically.
+        let composed = tok.encode("caf\u{00e9}");
+        let decomposed = tok.encode("cafe\u{0301}");
+        assert_eq!(composed, decomposed);
+        assert_eq!(tok.decode(&composed, true), "caf\u{00e9}");
+        // Without NFC the combining mark stays a separate byte sequence.
+        let plain = tiny_minimax_bpe(false);
+        assert_ne!(plain.encode("caf\u{00e9}"), plain.encode("cafe\u{0301}"));
+        // Specials are matched literally before pre-tokenization, including
+        // the namespace token and the MiniMax think markers.
+        let ids = tok.encode("]~b]user\n]<]minimax[>[<tool_call><mm:think>hi</mm:think>[e~[");
+        let ns = tok.special_token_id("]<]minimax[>[").unwrap();
+        let think = tok.special_token_id("<mm:think>").unwrap();
+        let think_end = tok.special_token_id("</mm:think>").unwrap();
+        let bos = tok.special_token_id("]~b]").unwrap();
+        let eos = tok.special_token_id("[e~[").unwrap();
+        assert_eq!(ids[0], bos);
+        assert!(ids.contains(&ns));
+        assert!(ids.contains(&think));
+        assert!(ids.contains(&think_end));
+        assert_eq!(*ids.last().unwrap(), eos);
+        assert_eq!(
+            tok.decode(&[think, think_end], false),
+            "<mm:think></mm:think>"
+        );
+    }
+
     #[test]
     fn bpe_special_tokens() {
         let tok = tiny_bpe();
@@ -1287,9 +1347,24 @@ mod tests {
         assert_eq!(tok.token_bytes(a9, false), &[0xA9]);
     }
 
+    /// Hugging Face `Split(Isolated)` semantics: every regex match and every
+    /// non-empty gap between matches becomes its own piece.
     fn deepseek_split_pieces(pattern: &Regex, text: &str) -> Vec<String> {
         let mut out = Vec::new();
-        split_isolated(pattern, text, &mut out);
+        let mut last = 0usize;
+        for m in pattern.find_iter(text) {
+            let Ok(m) = m else { break };
+            if m.start() > last {
+                out.push(text[last..m.start()].to_string());
+            }
+            if m.end() > m.start() {
+                out.push(m.as_str().to_string());
+            }
+            last = m.end();
+        }
+        if last < text.len() {
+            out.push(text[last..].to_string());
+        }
         out
     }
 

@@ -147,6 +147,11 @@ pub async fn props(State(state): State<AppState>) -> Response {
         "endpoint_metrics": true,
         "cors_proxy_enabled": false,
     });
+    if let Some(info) = state.model_info() {
+        if let Some(minimax) = info.minimaxm3 {
+            body["minimaxm3"] = serde_json::to_value(minimax).unwrap_or(serde_json::Value::Null);
+        }
+    }
     if let Ok(engine) = state.require_engine() {
         if let Some(stats) = engine.kv_paging_stats() {
             if let Ok(value) = serde_json::to_value(stats) {
@@ -1236,6 +1241,7 @@ pub async fn completion(
         prompt_tokens: Some(prompt_ids.clone()),
         params: params.clone(),
         parse_reasoning: false,
+        starts_in_reasoning: false,
         json_constraint: None,
         logit_bias: Vec::new(),
         logprobs: None,

@@ -37,8 +37,9 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
 
 ### Engine & models
 - **Native GGUF** (mmap-backed) with validation — dense **`llama`, `mistral`, `qwen2`, `qwen3`** and
-  MoE **`qwen3moe`, `mixtral`**, plus **`qwen4exp`** (Qwen4-35B-A3B, CPU backend), **`mimo2`**
-  (hybrid sliding-window/full-attention MoE, CPU backend) and **`deepseek_v41`**
+  MoE **`qwen3moe`, `mixtral`**, plus **`qwen4exp`** (Qwen4-35B-A3B, CPU backend),
+  **`mimo2`** (hybrid sliding-window/full-attention MoE, CPU backend), **`minimaxm31_sakura`**
+  (MiniMax-M3.1-Flash, CPU backend, including split GGUF shard sets) and **`deepseek_v41`**
   (DeepSeek-V4.1-Flash CPU backend from two legacy v3 `.ninfer` containers: main text model plus
   Engram table companion; DSpark/vision/GPU deferred). Unsupported architectures are rejected
   with clear errors.
@@ -150,6 +151,22 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   GPU/hybrid execution, MTP drafting, paged KV, snapshots, int8 KV and vision are deferred and
   rejected with clear errors (explicit `--gpu-layers all|auto|N>0` included); see
   [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md).
+- **`minimaxm31_sakura` (MiniMax-M3.1-Flash) CPU backend:** split Q3_K_M GGUF support (1188
+  tensors across 5 shards; F32 595 / Q3_K 355 / Q4_K 232 / Q5_K 5 / Q6_K 1), strict
+  `minimax-m3.*` metadata and tensor-inventory validation, 60 layers of MSA sparse indexed
+  attention (64 Q / 4 KV heads x 128, partial RoPE 64, per-layer 4-head indexer with 128-token
+  blocks, top-16 blocks total including 1 forced local block), 3 leading dense SwiGLU-OAI
+  layers + 57 layers of
+  128-expert top-4 sigmoid-routed MoE (selection bias, unbiased normalized weights scaled 2.0,
+  one shared expert), untied Q6_K 200064-token head, f16 K/V + f32 indexer state
+  (153,600 B/token; 8192-token default = 1,258,291,200 B per slot), a shared raw routed-expert
+  LRU cache (`--moe-expert-cache-mib`, default 32 GiB, bit-exact), `minimax-m2` two-stage
+  pre-tokenizer with NFC normalization, MiniMax chat-template compatibility
+  (tojson/Python string methods/OpenAI tool-call argument normalization),
+  `<mm:think>`/`</mm:think>` thinking parser and MiniMax XML tool-call parsing (streaming).
+  DSpark drafting, vision `mmproj`, GPU/hybrid, paged KV, slot snapshots, int8 KV, speculative
+  decoding and contexts above 32768 tokens per slot are deferred and rejected with clear errors;
+  see [`docs/MINIMAX_M3_CPU.md`](docs/MINIMAX_M3_CPU.md).
 - **`mimo2` (hybrid sliding-window/full-attention MoE) CPU backend:** strict validation of 22
   `mimo2.*` geometry/schedule keys, tokenizer metadata and the derived 508-tensor inventory
   including checked full-file byte-range bounds (51 blocks: 48 text layers + 3 validated,
@@ -243,6 +260,7 @@ context, and host load. Full tables and methodology are in [`docs/`](docs/).
 | Paged KV 4 KiB pages (Auto → `IoLink`) | **957 / 1,136 MiB/s** container read/write | restores single-block pipeline (vs 523 / 178 MiB/s multi-block-only) |
 | Gen5 NVMe (64 KiB paged I/O) | **up to 5.9×** over the 4 KiB wave baseline | 1 MiB × 4-thread sequential read **13.7 GiB/s** |
 | Qwen4-35B-A3B (`qwen4exp`) CPU, 40 layers, 64-token greedy | **~8.8 tok/s decode · ~7.0 tok/s prefill** (warm OS cache; cold first touch ~1 tok/s) | single slot, f32 state, sequential prefill; MTP/GPU deferred; details in [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) |
+| `minimaxm31_sakura` (MiniMax-M3.1-Flash) Q3_K_M split (203.5 GB), CPU, 5-token prompt + greedy decode | **13.7 s warm / 60.1 s cold-ish** total; decode **~1.2 tok/s warm (~0.36 tok/s cold-ish)** from 7.7 s/48.9 s prompt | single slot, f16 K/V, raw expert cache disabled (`--moe-expert-cache-mib 0`); ~13.3 GB active reads/token, 203.5 GB disk-bound; first 3 greedy tokens ` a ___ of` match pinned reference runtime; details in [`docs/MINIMAX_M3_CPU.md`](docs/MINIMAX_M3_CPU.md) |
 
 Synthetic fixtures are labeled as such: no real MoE checkpoints were on disk when those numbers
 were recorded. See [`docs/MOE_GPU.md`](docs/MOE_GPU.md), [`docs/MOE_CPU.md`](docs/MOE_CPU.md),
@@ -382,6 +400,7 @@ flowchart LR
 | [`docs/PACKAGING.md`](docs/PACKAGING.md) | Native installer/Packaging builds, signing, notarization |
 | [`docs/RESEARCH_TRILLION_SCALE.md`](docs/RESEARCH_TRILLION_SCALE.md) | Feasibility of 150+ tok/s at trillion-parameter scale on consumer hardware |
 | [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) | Qwen4-35B-A3B (`qwen4exp`) CPU backend: metadata/tensor validation, math, state, parity and measured performance |
+| [`docs/MINIMAX_M3_CPU.md`](docs/MINIMAX_M3_CPU.md) | `minimaxm31_sakura` (MiniMax-M3.1-Flash) CPU backend: split GGUF inventory, MSA/MoE math, state, expert cache, tokenizer/chat/tools, parity and measured performance |
 | [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md) | `mimo2` (hybrid sliding-window/full-attention MoE) CPU backend: metadata/tensor validation, math, state, chat/tokenizer goldens, limits |
 | [`docs/DEEPSEEK_V41_CPU.md`](docs/DEEPSEEK_V41_CPU.md) | DeepSeek-V4.1-Flash (`deepseek_v41`) CPU backend: two-container `.ninfer` + Engram companion mapping, math, tokenizer/chat goldens, state, memory/streaming, real-run validation and measured performance |
 | [`docs/ROADMAP_MODELS.md`](docs/ROADMAP_MODELS.md) | Roadmap: MoE models, installers, platform support |
@@ -391,7 +410,7 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 806 unit/integration + 2 doctests = 808 tests (2 ignored helpers; real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (107 skip lines)
+cargo test --workspace          # 846 unit/integration + 2 doctests = 848 tests (2 ignored helpers; real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (108 skip lines)
 LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior
 cargo build --release -p loki-cli
 ```
@@ -406,7 +425,8 @@ GPU tests run on the real adapter when available and print skip messages when no
   been built/tested here yet.
 - **Models:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`
   (Qwen4-35B-A3B, CPU backend only), `mimo2` (hybrid sliding-window/full-attention MoE, CPU
-  backend only) and `deepseek_v41` (DeepSeek-V4.1-Flash from legacy v3 `.ninfer` main + Engram
+  backend only), `minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU backend only, split GGUF
+  supported) and `deepseek_v41` (DeepSeek-V4.1-Flash from legacy v3 `.ninfer` main + Engram
   companion containers, CPU backend only) are supported. Additional MoE architectures need dedicated
   adapters; split GGUF checkpoints for architectures without an adapter still inspect cleanly
   (merged tensors/dtypes/bytes, shard list, `loadable: false` with a hint) and can be merged to a

@@ -213,13 +213,13 @@ fn patch_jinja_string_methods(template: &str) -> String {
 /// rewrites when the embedded template uses supported `.strip()`/`.lstrip()`/
 /// `.rstrip()` forms that minijinja does not implement (e.g. Qwen3 templates
 /// when tool history contains assistant messages).
-pub(crate) fn render_chat_compat(
+pub(crate) fn render_chat_compat_for_generation(
     engine: &loki_engine::Engine,
     messages: &[loki_engine::ChatMessage],
     opts: &loki_engine::ChatOptions,
-) -> Result<String, loki_engine::EngineError> {
-    match engine.render_chat(messages, opts) {
-        Ok(prompt) => Ok(prompt),
+) -> Result<loki_engine::RenderedChat, loki_engine::EngineError> {
+    match engine.render_chat_for_generation(messages, opts) {
+        Ok(rendered) => Ok(rendered),
         Err(loki_engine::EngineError::Template(msg))
             if opts.template.is_none()
                 && (msg.contains("has no method named strip")
@@ -231,11 +231,12 @@ pub(crate) fn render_chat_compat(
             };
             let mut patched = opts.clone();
             patched.template = Some(patch_jinja_string_methods(template));
-            engine.render_chat(messages, &patched)
+            engine.render_chat_for_generation(messages, &patched)
         }
         Err(other) => Err(other),
     }
 }
+
 
 #[cfg(test)]
 mod tests {
