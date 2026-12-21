@@ -309,8 +309,42 @@ fn python_json(value: &serde_json::Value, style: &PythonJsonStyle) -> String {
     out
 }
 
+/// Parse the `indent` argument of `tojson` with Python `json.dumps` semantics:
+/// `none`/`undefined` is compact, booleans are integers (`true` -> 1 space,
+/// `false` -> 0 spaces with newlines), and non-negative integers set the width.
+fn parse_tojson_indent(value: Option<minijinja::Value>) -> Result<Option<usize>, minijinja::Error> {
+    let Some(v) = value else {
+        return Ok(None);
+    };
+    if v.is_none() || v.is_undefined() {
+        return Ok(None);
+    }
+    if let Ok(b) = bool::try_from(v.clone()) {
+        return Ok(Some(usize::from(b)));
+    }
+    let width = usize::try_from(v).map_err(|_| {
+        minijinja::Error::new(
+            minijinja::ErrorKind::InvalidOperation,
+            "invalid tojson indent (expected none, a boolean or a non-negative integer)",
+        )
+    })?;
+    Ok(Some(width))
+}
+
 /// Custom `tojson` filter accepting the Python keyword arguments used by chat
 /// templates (`ensure_ascii`, `indent`, `separators`, `sort_keys`).
+///
+/// This filter is deliberately registered for **all** minijinja chat templates
+/// (not only `mimo2`): the embedded `mimo2` template calls
+/// `tojson(ensure_ascii=False)`, which minijinja's builtin rejects, and Python
+/// `json.dumps` semantics are used as the single consistent behavior. Compared
+/// with minijinja's builtin this changes defaults for templates that call
+/// `tojson` without arguments: `ensure_ascii` defaults to `true` (escaping
+/// non-ASCII code points), `<`, `>`, `&`, `'` are emitted literally (no HTML
+/// escaping), separators are Python's `", "` / `": "`, and `indent` accepts
+/// `none`, booleans-as-integers and widths. No other template in the tree used
+/// `tojson` before this override; the default-argument behavior is pinned by a
+/// regression test.
 fn template_tojson(
     value: &minijinja::Value,
     indent_arg: Option<minijinja::Value>,
@@ -324,21 +358,10 @@ fn template_tojson(
         None => args.get("indent")?,
     };
     args.assert_all_used()?;
-    let indent = match indent_value {
-        None => None,
-        Some(v) => match bool::try_from(v.clone()) {
-            Ok(true) => Some(2),
-            Ok(false) => None,
-            Err(_) => Some(usize::try_from(v).map_err(|_| {
-                minijinja::Error::new(
-                    minijinja::ErrorKind::InvalidOperation,
-                    "invalid tojson indent (expected a boolean or non-negative integer)",
-                )
-            })?),
-        },
-    };
+    let indent = parse_tojson_indent(indent_value)?;
     let separators = match separators {
         None => None,
+        Some(v) if v.is_none() || v.is_undefined() => None,
         Some(v) => {
             let j = serde_json::to_value(&v).map_err(|e| {
                 minijinja::Error::new(
@@ -811,6 +834,8 @@ pub fn render_chat_template(
     env.add_function("strftime_now", |fmt: String| -> String {
         strftime_now(&fmt)
     });
+    // Deliberate global override for every minijinja chat template; see
+    // `template_tojson` for the Python json.dumps semantics and defaults.
     env.add_filter("tojson", template_tojson);
 
     let msgs = serde_json::to_value(messages)
@@ -1309,11 +1334,99 @@ mod tests {
             render_python_tojson("indent=2, sort_keys=True", &nested).unwrap(),
             "{\n  \"a\": {},\n  \"b\": [\n    1,\n    {\n      \"c\": [],\n      \"d\": 2\n    }\n  ]\n}"
         );
+        // Python bool indent semantics: true -> 1 space, false -> 0 spaces
+        // (still pretty-printed with newlines); none -> compact.
+        assert_eq!(
+            render_python_tojson("indent=True", &ordered).unwrap(),
+            "{\n \"z\": 1,\n \"a\": 2\n}"
+        );
+        assert_eq!(
+            render_python_tojson("indent=False", &ordered).unwrap(),
+            "{\n\"z\": 1,\n\"a\": 2\n}"
+        );
+        assert_eq!(
+            render_python_tojson("indent=0", &ordered).unwrap(),
+            "{\n\"z\": 1,\n\"a\": 2\n}"
+        );
+        assert_eq!(
+            render_python_tojson("indent=None, ensure_ascii=False", &ordered).unwrap(),
+            r#"{"z": 1, "a": 2}"#
+        );
+        assert_eq!(
+            render_python_tojson("none, ensure_ascii=False", &ordered).unwrap(),
+            r#"{"z": 1, "a": 2}"#
+        );
+        assert_eq!(
+            render_python_tojson("true", &ordered).unwrap(),
+            "{\n \"z\": 1,\n \"a\": 2\n}"
+        );
+        assert_eq!(
+            render_python_tojson("false", &ordered).unwrap(),
+            "{\n\"z\": 1,\n\"a\": 2\n}"
+        );
+        assert_eq!(
+            render_python_tojson("separators=None, ensure_ascii=False", &ordered).unwrap(),
+            r#"{"z": 1, "a": 2}"#
+        );
         // Unknown keyword arguments are rejected like minijinja's builtin.
         assert!(matches!(
             render_python_tojson("foo=1", &ordered),
             Err(EngineError::Template(_))
         ));
+    }
+
+    #[test]
+    fn tojson_default_arguments_and_non_mimo_templates_use_python_semantics() {
+        // The `tojson` override is deliberately global for all minijinja chat
+        // templates. With no arguments it follows Python json.dumps defaults:
+        // ensure_ascii=true (non-ASCII escaped with lowercase \uXXXX), literal
+        // `<>&'` (no minijinja HTML-safe escaping), `", "`/`": "` separators
+        // and insertion-order object keys.
+        let tools = serde_json::json!([{
+            "name": "café",
+            "html": "<>&'",
+            "nested": {"z": 1, "a": 2}
+        }]);
+        let msgs = vec![ChatMessage::new("user", "hi")];
+        let opts = ChatOptions {
+            tools: Some(tools),
+            ..ChatOptions::default()
+        };
+        let rendered = render_chat_template(
+            Some("{{ tools | tojson }}"),
+            &tiny_tokenizer(),
+            &msgs,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(
+            rendered,
+            r#"[{"name": "caf\u00e9", "html": "<>&'", "nested": {"z": 1, "a": 2}}]"#
+        );
+        // Explicit ensure_ascii=False emits literal UTF-8 and still no HTML escapes.
+        let rendered = render_chat_template(
+            Some("{{ tools | tojson(ensure_ascii=False) }}"),
+            &tiny_tokenizer(),
+            &msgs,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(
+            rendered,
+            r#"[{"name": "café", "html": "<>&'", "nested": {"z": 1, "a": 2}}]"#
+        );
+        // Positional indent keeps Python bool-as-int semantics.
+        let rendered = render_chat_template(
+            Some("{{ tools | tojson(true, ensure_ascii=False) }}"),
+            &tiny_tokenizer(),
+            &msgs,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(
+            rendered,
+            "[\n {\n  \"name\": \"café\",\n  \"html\": \"<>&'\",\n  \"nested\": {\n   \"z\": 1,\n   \"a\": 2\n  }\n }\n]"
+        );
     }
 
     #[test]

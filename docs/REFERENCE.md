@@ -642,29 +642,44 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   deferred and rejected with clear `UnsupportedFeature` errors. Verification results, measured
   CPU throughput and the documented near-tie divergence are in
   [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md).
-- **`mimo2` (hybrid sliding-window/full-attention MoE) CPU backend:** strict validation of 22
-  `mimo2.*` keys (51 blocks = 48 text layers + 3 validated, non-executed NextN/MTP blocks; 9
-  full-attention blocks with 4 KV heads and 39 main sliding-window blocks with 8 KV heads +
-  attention sinks; hidden 4096, vocab 152,576, dense FF 16,384, 64 query heads, 192/128 QK/V head
-  dims, partial RoPE on 64 dims with theta 1e7 full / 1e4 sliding, sliding window 128 previous
-  tokens = 129-position span, value scale 0.707, 256 routed experts top-8 with sigmoid gating +
-  selection bias, expert width 2,048, no shared expert), tokenizer metadata (GPT-2 BPE, `qwen2`
+- **`mimo2` (hybrid sliding-window/full-attention MoE) CPU backend:** strict validation of 32
+  required metadata keys (22 `mimo2.*` architecture keys, 8 tokenizer keys + `general.architecture`/
+  `general.type`; optional `general.name`/`file_type`/`quantization_version` and optional
+  `add_bos_token`/`add_eos_token` default false) covering 51 blocks = 48 text layers + 3 validated,
+  non-executed NextN/MTP blocks; 9 full-attention blocks with 4 KV heads and 39 main
+  sliding-window blocks with 8 KV heads + attention sinks; hidden 4096, vocab 152,576, dense FF
+  16,384, 64 query heads, 192/128 QK/V head dims, partial RoPE on 64 dims with theta 1e7 full /
+  1e4 sliding, sliding window 128 previous tokens = 129-position span, value scale 0.707, 256
+  routed experts top-8 with sigmoid gating + selection bias, expert width 2,048, no shared expert.
+  The GGUF header is authoritative where older published configs diverge (RMS epsilon 1e-6, not
+  1e-5; full RoPE theta 1e7, not 5e6); unknown `mimo2.*` keys (the reference header has exactly
+  the 22 keys, no vision/audio keys) are rejected; tokenizer metadata requires GPT-2 BPE, `qwen2`
   pre-tokenizer, 152,576 tokens, 151,387 merges, eos 151,645, pad 151,643, add_bos/eos false,
-  special tokens, non-empty chat template) and the derived 508-tensor inventory (fused
-  `attn_qkv` rows `[Q | K | V]`; norms/sinks/router F32; supported block-aligned matrix storage
-  types with Q3_K gate/up + Q4_K/Q5_K down experts in the reference file; checked full-file
-  byte-range bounds). `loki info` adds a `mimo2` summary, `file_bytes`, a warning that NextN
-  blocks are not executed and the actual `f32` KV type (serve `/props` follows); backend label
-  `cpu (mimo2)`. The tokenizer uses the existing `qwen2` pre-tokenizer; chat templates render via
-  minijinja with a custom Python-compatible `tojson` filter (`ensure_ascii`, `indent`,
-  `separators`, `sort_keys`, insertion-order keys, literal UTF-8, no HTML escaping) and match the
-  golden France (19 ids), thinking-off (21 ids), tools (92 ids) and assistant-history (36 ids)
-  renders. Goldens: tiny fp32 reference logits match to 2.38e-7 max abs error across 8 positions
-  crossing the sliding ring; quantized synthetic coverage runs Q8_0/Q3_K/Q4_K/Q5_K weights.
+  special tokens, non-empty chat template. The derived 508-tensor inventory (fused `attn_qkv` rows
+  `[Q | K | V]`; norms/sinks/router F32; supported block-aligned matrix storage types with Q3_K
+  gate/up + Q4_K/Q5_K down experts in the reference file; checked full-file byte-range bounds;
+  `validate_tensor_directory` for header-only validation). `loki info` adds a `mimo2` summary,
+  `file_bytes`, a warning that NextN blocks are not executed and the actual `f32` KV type (serve
+  `/props` follows; `Mimo2Runner::kv_type()` returns `KvCacheType::F32`, an internal variant not
+  accepted by `--kv-type`); backend label `cpu (mimo2)`. The tokenizer uses the existing `qwen2`
+  pre-tokenizer; chat templates render via minijinja with a custom Python-compatible `tojson`
+  filter registered globally (defaults follow Python `json.dumps`: `ensure_ascii=true`, literal
+  `<>&'` with no HTML escaping, Python separators; `indent` accepts none/bools-as-int/widths) and
+  match the golden France (19 ids), thinking-off (21 ids), tools (92 ids) and assistant-history
+  (36 ids) renders. Goldens: tiny fp32 reference logits match to 2.38e-7 max abs error across 8
+  positions crossing the sliding ring; quantized synthetic coverage runs Q8_0/Q3_K/Q4_K/Q5_K
+  weights against a dequantized F32 twin (max diff 0) and an independent f64 expert-slicing
+  reference across all four experts (hidden 512 / expert width 256 row-stride check with
+  per-expert perturbations); `Mimo2Runner::new` rejects invalid hand-built configs.
   `--device gpu`, explicit `--gpu-layers all|auto|N>0`, `--kv-type int8`, paged KV,
   `--prompt-cache-dir`/snapshots, speculative/draft options, GPU MoE/VRAM flags and vision/audio
   are deferred and rejected with clear `UnsupportedFeature` errors. Real-checkpoint tests are
-  env-gated by `LOKI_MIMO2_MODEL` (complete 151,608,437,152-byte file); details in
+  env-gated by `LOKI_MIMO2_MODEL`: a header-only test runs on the final file or a header-complete
+  `.incomplete` download (raw 22-key metadata/values, 508-tensor directory, real tokenizer/chat
+  goldens, option rejection; verified on a partial prefix during download and on the complete
+  file), while complete-file tests require the exact 151,608,437,152-byte file (Engine load,
+  summary, greedy France `Paris` check; verified with token `[59604]` / `"Paris"` / `Stop` and
+  release CLI inspect/info/tokenize/run sanity). Details in
   [docs/MIMO2_CPU.md](MIMO2_CPU.md).
 
 ## Quick start

@@ -371,7 +371,7 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 800 unit/integration + 2 doctests = 802 tests (2 ignored helpers; real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (106 skip lines)
+cargo test --workspace          # 806 unit/integration + 2 doctests = 808 tests (2 ignored helpers; real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (107 skip lines)
 LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior
 cargo build --release -p loki-cli
 ```
@@ -408,12 +408,16 @@ GPU tests run on the real adapter when available and print skip messages when no
   vision are deferred; those options are rejected cleanly at load. For `mimo2` (GGUF-only, no
   Hugging Face conversion), GPU/hybrid execution, NextN/MTP execution, speculative decoding,
   paged KV, snapshots, int8 KV, MoE cache options and vision/audio input are deferred and rejected
-  cleanly at load; its real-checkpoint tests are env-gated (`LOKI_MIMO2_MODEL`) pending the
-  complete file. No real large MoE checkpoint benchmarks are claimed beyond
-  the measured CPU numbers in [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md); other GPU MoE
+  cleanly at load; its real-checkpoint tests are env-gated (`LOKI_MIMO2_MODEL`): the header-only
+  check ran on the real header (including a partial download prefix) and the complete
+  151,608,437,152-byte file's greedy France check returns `Paris` (`[59604]`, stop), with
+  release CLI `inspect`/`info`/`tokenize`/`run` verified. That is a single cold correctness run
+  (21-token prompt prefill 136.9 s on the 141 GiB file), not a steady-state benchmark; no other
+  real large MoE checkpoint benchmarks are claimed beyond the measured CPU numbers in
+  [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md); other GPU MoE
   numbers are from deterministic synthetic fixtures. See
-  [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md) for the `mimo2` synthetic golden parity, validation
-  and deferred list.
+  [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md) for the `mimo2` synthetic golden parity, validation,
+  real-checkpoint evidence and deferred list.
 - **MoE fast path** runs all layers device-routed when the complete expert keyspace is resident in
   a layer-aligned cache, or a deterministic prefix of GPU layers when a partial cache (or a
   complete key space that cannot be layer-aligned) fits at least one whole layer plus one dynamic

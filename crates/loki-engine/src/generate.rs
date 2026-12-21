@@ -1900,8 +1900,12 @@ fn mimo2_backends(
     Ok((runners, "cpu (mimo2)".to_string()))
 }
 
-/// Reject options whose backend paths are not implemented for `mimo2` yet.
-fn validate_mimo2_options(options: &EngineOptions) -> Result<(), EngineError> {
+/// Validate engine options for the `mimo2` CPU backend, rejecting deferred
+/// GPU/hybrid/speculative/paged/snapshot/int8/MoE-cache/VRAM options.
+///
+/// Public so tooling and header-only real-checkpoint tests can verify option
+/// rejection without materializing tensor payloads.
+pub fn validate_mimo2_options(options: &EngineOptions) -> Result<(), EngineError> {
     let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("mimo2: {msg}"));
     if options.device == Device::Gpu {
         return Err(unsupported(
@@ -2041,6 +2045,11 @@ fn load_backends(
     }
     if gguf.architecture() == Some(QWEN4EXP_ARCH) {
         return qwen4exp_backends(gguf, capacity, slots);
+    }
+    if kv_type == KvCacheType::F32 {
+        return Err(EngineError::UnsupportedFeature(
+            "f32 KV cache is only implemented by the dedicated qwen4exp/mimo2 CPU runners; pass --kv-type f16|int8 for standard models".into(),
+        ));
     }
     // Validate an explicit VRAM budget up front (rejecting 0 and overflow) so
     // the CPU / 0-layer / disabled-cache early returns below validate budgets

@@ -5,6 +5,7 @@
 //! complete 151,608,437,152-byte GGUF checkpoint; otherwise they print a skip
 //! line and return so the default workspace test run stays self-contained.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -192,7 +193,7 @@ fn mimo2_tiny_golden_matches_reference_logits_and_ring_wrap() {
 
     let mut runner = Mimo2Runner::new(Arc::clone(&gguf), g.cfg.clone(), 16).unwrap();
     assert_eq!(runner.kv_type_label(), "f32");
-    assert_eq!(runner.kv_type(), KvCacheType::F16);
+    assert_eq!(runner.kv_type(), KvCacheType::F32);
     assert_eq!(runner.position(), 0);
     assert_eq!(runner.capacity(), 16);
     // 1 full layer (kv=1, head 16+8) = 96 B/pos; 1 SWA layer (kv=2) = 192 B/row
@@ -568,18 +569,37 @@ fn quant_gguf(table: &[QuantTensor]) -> GgufFile {
     GgufFile::from_bytes(b.build().unwrap()).unwrap()
 }
 
+/// Build an F32 twin whose matrix/vector values are the dequantized values of
+/// every tensor in `gguf` (norms and F32 tensors are copied unchanged).
+fn dequantized_twin_gguf(gguf: &GgufFile) -> GgufFile {
+    let mut b = GgufBuilder::new();
+    for info in gguf.tensors() {
+        let values = gguf
+            .tensor_f32(&info.name)
+            .unwrap_or_else(|e| panic!("dequantize {}: {e}", info.name));
+        add_f32_tensor(&mut b, &info.name, &info.dims, &values);
+    }
+    GgufFile::from_bytes(b.build().unwrap()).unwrap()
+}
+
 #[test]
 fn mimo2_quantized_synthetic_runner_executes_dense_moe_and_ring_paths() {
     let cfg = quant_config(256);
     let table = quant_tensors(256);
     let gguf = Arc::new(quant_gguf(&table));
     cfg.validate_tensors(&gguf).expect("quant inventory valid");
+    // F32 twin of the same weights (dequantized rows) as an independent
+    // numeric oracle for the quantized runner beyond the tiny fp32 golden.
+    let twin_gguf = Arc::new(dequantized_twin_gguf(&gguf));
+    cfg.validate_tensors(&twin_gguf)
+        .expect("dequantized F32 twin inventory valid");
 
     let tokens = [3u32, 7, 11, 13, 17, 19, 23];
     let mut runner = Mimo2Runner::new(Arc::clone(&gguf), cfg.clone(), 16).unwrap();
     // Full layer 1 x kv 2 x (32+32) x 4B = 512 B/pos; two SWA layers
     // x kv 4 x 64 x 4B = 1024 B/row over a 5-row ring.
     assert_eq!(runner.state_bytes_at(16), 16 * 512 + 2 * 5 * 1024);
+    assert_eq!(runner.kv_type(), KvCacheType::F32);
 
     let prefill = runner
         .prefill_batch(&tokens, 0, true)
@@ -589,10 +609,28 @@ fn mimo2_quantized_synthetic_runner_executes_dense_moe_and_ring_paths() {
     assert!(prefill.iter().all(|v| v.is_finite()));
 
     let mut seq = Mimo2Runner::new(Arc::clone(&gguf), cfg.clone(), 16).unwrap();
+    let mut twin_seq = Mimo2Runner::new(Arc::clone(&twin_gguf), cfg.clone(), 16).unwrap();
     let mut last = Vec::new();
+    let mut twin_last = Vec::new();
+    let mut twin_diff = 0.0f32;
     for (i, &tok) in tokens.iter().enumerate() {
         last = seq.forward_token(tok, i).unwrap().to_vec();
+        twin_last = twin_seq.forward_token(tok, i).unwrap().to_vec();
+        let diff = max_abs_diff(&last, &twin_last);
+        twin_diff = twin_diff.max(diff);
+        assert!(
+            diff < 2e-2,
+            "position {i}: quantized vs dequantized F32 twin max abs logit diff {diff}"
+        );
+        assert_eq!(
+            argmax(&last),
+            argmax(&twin_last),
+            "position {i}: argmax differs from dequantized F32 twin"
+        );
     }
+    println!("mimo2 quantized vs F32 twin max abs logit diff: {twin_diff:e}");
+    assert!(max_abs_diff(&prefill, &twin_last) < 2e-2);
+    assert_eq!(argmax(&prefill), argmax(&twin_last));
     assert_eq!(
         prefill.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
         last.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
@@ -696,6 +734,399 @@ fn mimo2_validate_tensors_rejects_missing_extra_bad_dims_types_and_alignment() {
         }
         other => panic!("expected block-alignment rejection, got {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Independent expert-slicing reference and runner-config validation
+// ---------------------------------------------------------------------------
+
+fn expert_fixture_config() -> Mimo2Config {
+    Mimo2Config {
+        name: "synthetic-expert-slicing".into(),
+        n_vocab: 4,
+        n_embd: 512,
+        text_layers: 2,
+        block_count: 2,
+        nextn_layers: 0,
+        n_head: 8,
+        head_dim: 32,
+        v_head_dim: 32,
+        kv_full: 2,
+        kv_swa: 4,
+        n_ff_dense: 256,
+        n_expert: 4,
+        n_expert_used: 2,
+        n_ff_expert: 256,
+        context_length: 16,
+        rms_eps: 1e-6,
+        rope_theta: 1.0e7,
+        rope_theta_swa: 1.0e4,
+        rope_dim: 8,
+        swa_prev: 4,
+        swa_span: 5,
+        value_scale: 0.707,
+        gating_func: 2,
+        layer_kinds: vec![LayerKind::Sliding, LayerKind::Sliding],
+        moe_layers: vec![true, true],
+        eos_token_id: 3,
+        pad_token_id: 2,
+        file_type: None,
+        quantization_version: None,
+    }
+}
+
+/// Two-layer MoE fixture with zero attention (so the residual stream is a
+/// simple embedding -> MoE -> MoE -> norm -> head chain), hidden 512 and
+/// expert width 256 (so gate/up expert row stride `expert*ff` differs from
+/// down expert row stride `expert*hidden`). Router weights and selection bias
+/// make the four tokens select all four experts.
+fn expert_fixture_tensors() -> Vec<QuantTensor> {
+    let hidden = 512usize;
+    let vocab = 4usize;
+    let ff = 256usize;
+    let n_expert = 4usize;
+    let mut lcg = 987_654_321u64;
+    let mut rnd = |scale: f32| {
+        lcg = lcg
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (((lcg >> 33) & 0x7fff) as f32 / 16384.0 - 1.0) * scale
+    };
+    let mut t = Vec::new();
+    let f32t = |t: &mut Vec<QuantTensor>, name: &str, dims: Vec<u64>, values: Vec<f32>| {
+        t.push(QuantTensor {
+            name: name.to_string(),
+            dims,
+            ty: GgmlType::F32,
+            values,
+        });
+    };
+
+    // Token embeddings: distinct strong coordinate per token plus small noise.
+    let mut emb = vec![0.0f32; hidden * vocab];
+    for tok in 0..vocab {
+        for d in 0..hidden {
+            emb[tok * hidden + d] = rnd(0.04);
+        }
+        emb[tok * hidden + tok] = 2.0;
+    }
+    f32t(
+        &mut t,
+        "token_embd.weight",
+        vec![hidden as u64, vocab as u64],
+        emb,
+    );
+    // Output head rows read coordinates 0..3.
+    let mut out = vec![0.0f32; hidden * vocab];
+    for j in 0..vocab {
+        for d in 0..hidden {
+            out[j * hidden + d] = rnd(0.05);
+        }
+        out[j * hidden + j] = 1.5;
+    }
+    f32t(
+        &mut t,
+        "output.weight",
+        vec![hidden as u64, vocab as u64],
+        out,
+    );
+    let mut out_norm: Vec<f32> = (0..hidden).map(|_| 1.0 + rnd(0.2)).collect();
+    out_norm[0] = 1.0;
+    f32t(&mut t, "output_norm.weight", vec![hidden as u64], out_norm);
+
+    for layer in 0..2usize {
+        let p = format!("blk.{layer}.");
+        let attn_norm: Vec<f32> = (0..hidden).map(|_| 1.0 + rnd(0.15)).collect();
+        let ffn_norm: Vec<f32> = (0..hidden).map(|_| 1.0 + rnd(0.15)).collect();
+        f32t(
+            &mut t,
+            &format!("{p}attn_norm.weight"),
+            vec![hidden as u64],
+            attn_norm,
+        );
+        f32t(
+            &mut t,
+            &format!("{p}ffn_norm.weight"),
+            vec![hidden as u64],
+            ffn_norm,
+        );
+        // Zero attention weights keep the residual stream deterministic.
+        let qkv_rows = (8 * 32 + 4 * 32 + 4 * 32) as u64;
+        f32t(
+            &mut t,
+            &format!("{p}attn_qkv.weight"),
+            vec![hidden as u64, qkv_rows],
+            vec![0.0; hidden * qkv_rows as usize],
+        );
+        f32t(
+            &mut t,
+            &format!("{p}attn_output.weight"),
+            vec![256, hidden as u64],
+            vec![0.0; 256 * hidden],
+        );
+        f32t(
+            &mut t,
+            &format!("{p}attn_sinks.weight"),
+            vec![8],
+            vec![0.0; 8],
+        );
+
+        let mut router = vec![0.0f32; hidden * n_expert];
+        for e in 0..n_expert {
+            for d in 0..hidden {
+                router[e * hidden + d] = rnd(0.03);
+            }
+            router[e * hidden + e] = 3.0;
+        }
+        f32t(
+            &mut t,
+            &format!("{p}ffn_gate_inp.weight"),
+            vec![hidden as u64, n_expert as u64],
+            router,
+        );
+        f32t(
+            &mut t,
+            &format!("{p}exp_probs_b.bias"),
+            vec![n_expert as u64],
+            vec![0.0, 0.2, 0.4, 0.6],
+        );
+        t.push(qmat(
+            &format!("{p}ffn_gate_exps.weight"),
+            &[hidden as u64, ff as u64, n_expert as u64],
+            GgmlType::Q3_K,
+            10_000 + layer as u64 * 100,
+            0.12,
+        ));
+        t.push(qmat(
+            &format!("{p}ffn_up_exps.weight"),
+            &[hidden as u64, ff as u64, n_expert as u64],
+            GgmlType::Q3_K,
+            20_000 + layer as u64 * 100,
+            0.12,
+        ));
+        let down_ty = if layer == 0 {
+            GgmlType::Q4_K
+        } else {
+            GgmlType::Q5_K
+        };
+        t.push(qmat(
+            &format!("{p}ffn_down_exps.weight"),
+            &[ff as u64, hidden as u64, n_expert as u64],
+            down_ty,
+            30_000 + layer as u64 * 100,
+            0.12,
+        ));
+    }
+    t
+}
+
+fn ref_rms_norm(x: &[f64], w: &[f32], eps: f64) -> Vec<f64> {
+    let n = x.len();
+    let ss: f64 = x.iter().map(|&v| v * v).sum();
+    let inv = 1.0 / (ss / n as f64 + eps).sqrt();
+    x.iter()
+        .zip(w.iter())
+        .map(|(&v, &g)| v * inv * g as f64)
+        .collect()
+}
+
+fn ref_matvec(w: &[f32], cols: usize, row_start: usize, rows: usize, x: &[f64]) -> Vec<f64> {
+    let mut out = vec![0.0f64; rows];
+    for (r, dst) in out.iter_mut().enumerate() {
+        let base = (row_start + r) * cols;
+        assert!(
+            base + cols <= w.len(),
+            "reference matvec slice out of range: base={base} cols={cols} len={}",
+            w.len()
+        );
+        let mut s = 0.0f64;
+        for c in 0..cols {
+            s += w[base + c] as f64 * x[c];
+        }
+        *dst = s;
+    }
+    out
+}
+
+/// Independent f64 reference forward for the zero-attention MoE fixture:
+/// embedding -> RMSNorm -> sigmoid+bias top-k routing -> per-expert SwiGLU
+/// with explicit expert-major row slices (`expert*ff` for gate/up,
+/// `expert*hidden` for down) -> residual -> final norm -> output head.
+fn reference_mimo2_logits(gguf: &GgufFile, cfg: &Mimo2Config, token: u32) -> Vec<f64> {
+    let hidden = cfg.n_embd;
+    let emb = gguf.tensor_f32("token_embd.weight").unwrap();
+    let mut h: Vec<f64> = emb[(token as usize) * hidden..(token as usize + 1) * hidden]
+        .iter()
+        .map(|&v| v as f64)
+        .collect();
+    for layer in 0..cfg.text_layers {
+        let p = format!("blk.{layer}.");
+        let ffn_norm = gguf.tensor_f32(&format!("{p}ffn_norm.weight")).unwrap();
+        let x = ref_rms_norm(&h, &ffn_norm, cfg.rms_eps as f64);
+        let router = gguf.tensor_f32(&format!("{p}ffn_gate_inp.weight")).unwrap();
+        let logits = ref_matvec(&router, hidden, 0, cfg.n_expert, &x);
+        let bias = gguf.tensor_f32(&format!("{p}exp_probs_b.bias")).unwrap();
+        let scores: Vec<f64> = logits.iter().map(|&v| 1.0 / (1.0 + (-v).exp())).collect();
+        let mut order: Vec<usize> = (0..cfg.n_expert).collect();
+        order.sort_by(|&a, &b| {
+            let ca = scores[a] + bias[a] as f64;
+            let cb = scores[b] + bias[b] as f64;
+            cb.total_cmp(&ca).then_with(|| a.cmp(&b))
+        });
+        let mut selected = order[..cfg.n_expert_used].to_vec();
+        selected.sort_unstable();
+        let denom: f64 = selected.iter().map(|&e| scores[e]).sum::<f64>() + 1e-20;
+        let ff = cfg.n_ff_expert;
+        let gate_w = gguf
+            .tensor_f32(&format!("{p}ffn_gate_exps.weight"))
+            .unwrap();
+        let up_w = gguf.tensor_f32(&format!("{p}ffn_up_exps.weight")).unwrap();
+        let down_w = gguf
+            .tensor_f32(&format!("{p}ffn_down_exps.weight"))
+            .unwrap();
+        for &e in &selected {
+            let w = scores[e] / denom;
+            let gate = ref_matvec(&gate_w, hidden, e * ff, ff, &x);
+            let up = ref_matvec(&up_w, hidden, e * ff, ff, &x);
+            let act: Vec<f64> = gate
+                .iter()
+                .zip(up.iter())
+                .map(|(&g, &u)| g / (1.0 + (-g).exp()) * u)
+                .collect();
+            let down = ref_matvec(&down_w, ff, e * hidden, hidden, &act);
+            for i in 0..hidden {
+                h[i] += w * down[i];
+            }
+        }
+    }
+    let out_norm = gguf.tensor_f32("output_norm.weight").unwrap();
+    let x = ref_rms_norm(&h, &out_norm, cfg.rms_eps as f64);
+    let out_w = gguf.tensor_f32("output.weight").unwrap();
+    ref_matvec(&out_w, hidden, 0, cfg.n_vocab, &x)
+}
+
+fn assert_logits_close(got: &[f32], want: &[f32], label: &str) {
+    let scale = want.iter().fold(0.0f32, |m, &v| m.max(v.abs())).max(1.0);
+    let diff = max_abs_diff(got, want);
+    assert!(
+        diff <= 5e-3 * scale + 5e-3,
+        "{label}: max abs diff {diff} (scale {scale})"
+    );
+}
+
+#[test]
+fn mimo2_expert_slicing_matches_independent_reference_across_experts_and_quant_types() {
+    let cfg = expert_fixture_config();
+    let baseline_table = expert_fixture_tensors();
+    let tokens = [0u32, 1, 2, 3];
+
+    let run_and_check = |table: &[QuantTensor], label: &str| -> Vec<Vec<f32>> {
+        let gguf = Arc::new(quant_gguf(table));
+        cfg.validate_tensors(&gguf)
+            .expect("fixture inventory valid");
+        let mut runner = Mimo2Runner::new(Arc::clone(&gguf), cfg.clone(), 16).unwrap();
+        let mut rows = Vec::new();
+        for (pos, &tok) in tokens.iter().enumerate() {
+            let got = runner.forward_token(tok, pos).unwrap().to_vec();
+            let want: Vec<f32> = reference_mimo2_logits(&gguf, &cfg, tok)
+                .iter()
+                .map(|&v| v as f32)
+                .collect();
+            assert_logits_close(&got, &want, &format!("{label} token {tok}"));
+            assert_eq!(
+                argmax(&got),
+                argmax(&want),
+                "{label} token {tok}: argmax mismatch vs independent reference"
+            );
+            rows.push(got);
+        }
+        rows
+    };
+
+    let baseline = run_and_check(&baseline_table, "baseline");
+    // Perturb one expert block at a time in both layers (gate/up Q3_K and
+    // down Q4_K/Q5_K); every expert must affect at least one token, and the
+    // quantized runner must continue matching the independent reference.
+    for expert in 0..4usize {
+        let mut perturbed = baseline_table.clone();
+        for t in &mut perturbed {
+            if t.name.ends_with("ffn_gate_exps.weight")
+                || t.name.ends_with("ffn_up_exps.weight")
+                || t.name.ends_with("ffn_down_exps.weight")
+            {
+                let block = (t.dims[0] * t.dims[1]) as usize;
+                let start = expert * block;
+                for v in &mut t.values[start..start + block] {
+                    *v = *v * 1.5 + 0.05;
+                }
+            }
+        }
+        let changed = run_and_check(&perturbed, &format!("expert {expert} perturbed"));
+        let mut max_change = 0.0f32;
+        for (a, b) in baseline.iter().zip(changed.iter()) {
+            max_change = max_change.max(max_abs_diff(a, b));
+        }
+        println!("mimo2 expert {expert} perturbation max logit change: {max_change:e}");
+        assert!(
+            max_change > 1e-3,
+            "expert {expert} did not affect any token output (max change {max_change})"
+        );
+    }
+}
+
+#[test]
+fn mimo2_runner_new_rejects_invalid_hand_built_configs() {
+    let base = quant_config(256);
+    let empty = Arc::new(GgufFile::from_bytes(GgufBuilder::new().build().unwrap()).unwrap());
+    let check_err =
+        |cfg: Mimo2Config, needle: &str| match Mimo2Runner::new(Arc::clone(&empty), cfg, 8) {
+            Err(EngineError::Inference(msg)) => {
+                assert!(msg.contains("mimo2 config"), "{msg}");
+                assert!(msg.contains(needle), "{msg}");
+            }
+            Err(other) => panic!("expected config Inference error, got {other:?}"),
+            Ok(_) => panic!("invalid hand-built config was accepted"),
+        };
+    let mut c = base.clone();
+    c.kv_full = 0;
+    check_err(c, "KV head counts");
+    let mut c = base.clone();
+    c.kv_swa = 0;
+    check_err(c, "KV head counts");
+    let mut c = base.clone();
+    c.kv_swa = 3; // 8 % 3 != 0
+    check_err(c, "divisible");
+    let mut c = base.clone();
+    c.kv_full = 16; // > n_head, not dividing 8
+    check_err(c, "divisible");
+    let mut c = base.clone();
+    c.rope_dim = 64; // > head_dim 32
+    check_err(c, "rotary dimension");
+    let mut c = base.clone();
+    c.rope_dim = 7; // odd
+    check_err(c, "rotary dimension");
+    let mut c = base.clone();
+    c.swa_span = 4; // != swa_prev + 1
+    check_err(c, "sliding-window span");
+    let mut c = base.clone();
+    c.n_head = 0;
+    check_err(c, "dimensions");
+    let mut c = base.clone();
+    c.n_expert_used = 5; // > n_expert 4
+    check_err(c, "expert");
+    let mut c = base.clone();
+    c.n_expert = 0;
+    c.n_expert_used = 1;
+    check_err(c, "expert");
+    let mut c = base.clone();
+    c.n_ff_expert = 0;
+    check_err(c, "feed-forward");
+    let mut c = base.clone();
+    c.rms_eps = f32::NAN;
+    check_err(c, "RMS epsilon");
+    let mut c = base;
+    c.value_scale = f32::INFINITY;
+    check_err(c, "value scale");
 }
 
 // ---------------------------------------------------------------------------
@@ -978,6 +1409,476 @@ fn mimo2_rejects_truncated_gguf_early() {
 }
 
 // ---------------------------------------------------------------------------
+// Real-checkpoint tests
+// ---------------------------------------------------------------------------
+
+/// Expected `mimo2.*` metadata key set in the reference checkpoint header.
+const EXPECTED_MIMO2_KEYS: [&str; 22] = [
+    "mimo2.attention.head_count",
+    "mimo2.attention.head_count_kv",
+    "mimo2.attention.key_length",
+    "mimo2.attention.layer_norm_rms_epsilon",
+    "mimo2.attention.sliding_window",
+    "mimo2.attention.sliding_window_pattern",
+    "mimo2.attention.value_length",
+    "mimo2.attention.value_scale",
+    "mimo2.block_count",
+    "mimo2.context_length",
+    "mimo2.embedding_length",
+    "mimo2.expert_count",
+    "mimo2.expert_feed_forward_length",
+    "mimo2.expert_gating_func",
+    "mimo2.expert_group_count",
+    "mimo2.expert_group_used_count",
+    "mimo2.expert_used_count",
+    "mimo2.feed_forward_length",
+    "mimo2.nextn_predict_layers",
+    "mimo2.rope.dimension_count",
+    "mimo2.rope.freq_base",
+    "mimo2.rope.freq_base_swa",
+];
+
+fn mimo2_base_options() -> EngineOptions {
+    EngineOptions {
+        device: Device::Cpu,
+        context_size: Some(64),
+        max_slots: 1,
+        prompt_cache: false,
+        ..EngineOptions::default()
+    }
+}
+
+fn check_mimo2_rejected_cases(validate: impl Fn(&EngineOptions) -> Result<(), EngineError>) {
+    let base = mimo2_base_options();
+    let reject = |opts: EngineOptions, needle: &str, label: &str| match validate(&opts) {
+        Err(EngineError::UnsupportedFeature(msg)) => {
+            assert!(msg.starts_with("mimo2:"), "{label}: {msg}");
+            assert!(
+                msg.contains(needle),
+                "{label}: expected {needle:?} in {msg}"
+            );
+        }
+        other => panic!("{label}: expected UnsupportedFeature, got {other:?}"),
+    };
+    let mut o = base.clone();
+    o.device = Device::Gpu;
+    reject(o, "GPU execution", "gpu device");
+    let mut o = base.clone();
+    o.gpu_layers = GpuLayers::Fixed(4);
+    reject(o, "hybrid/GPU layer offload", "fixed gpu layers");
+    let mut o = base.clone();
+    o.gpu_layers = GpuLayers::Auto;
+    reject(o, "GPU layer planning", "auto gpu layers");
+    let mut o = base.clone();
+    o.speculative = loki_engine::SpeculativeMode::Prompt;
+    reject(o, "speculative decoding", "speculative prompt");
+    let mut o = base.clone();
+    o.speculative = loki_engine::SpeculativeMode::Draft;
+    o.draft_model = Some(PathBuf::from("draft.gguf"));
+    reject(o, "speculative decoding", "draft model");
+    let mut o = base.clone();
+    o.prompt_cache_dir = Some(PathBuf::from("unused-cache-dir"));
+    reject(o, "prompt-cache snapshots", "prompt cache dir");
+    let mut o = base.clone();
+    o.kv_page_dir = Some(PathBuf::from("unused-page-dir"));
+    reject(o, "paged KV cache", "paged kv dir");
+    let mut o = base.clone();
+    o.kv_pool_mib = Some(64);
+    reject(o, "paged KV cache", "kv pool mib");
+    let mut o = base.clone();
+    o.kv_page_kib = Some(16);
+    reject(o, "paged KV cache", "kv page kib");
+    let mut o = base.clone();
+    o.kv_type = KvCacheType::Int8;
+    reject(o, "f32 KV cache", "int8 kv");
+    let mut o = base.clone();
+    o.kv_type = KvCacheType::F32;
+    reject(o, "f32 KV cache", "f32 request");
+    let mut o = base.clone();
+    o.moe_expert_cache_mib = Some(1024);
+    reject(o, "MoE expert cache", "moe cache budget");
+    let mut o = base.clone();
+    o.moe_expert_format = MoeExpertFormat::Raw;
+    reject(o, "MoE expert cache", "moe expert format");
+    let mut o = base.clone();
+    o.moe_fast_path = MoeFastPath::Off;
+    reject(o, "MoE expert cache", "moe fast path");
+    let mut o = base.clone();
+    o.vram_budget_mib = Some(1024);
+    reject(o, "GPU memory/weight", "vram budget");
+    let mut o = base;
+    o.gpu_weights = GpuWeightFormat::F32;
+    reject(o, "GPU memory/weight", "gpu weights");
+}
+
+fn check_mimo2_rejections(validate: impl Fn(&EngineOptions) -> Result<(), EngineError>) {
+    let base = mimo2_base_options();
+    validate(&base).expect("base CPU options accepted for mimo2");
+    let mut auto = base.clone();
+    auto.device = Device::Auto;
+    validate(&auto).expect("Device::Auto accepted for mimo2");
+    let mut fixed0 = base;
+    fixed0.gpu_layers = GpuLayers::Fixed(0);
+    validate(&fixed0).expect("Fixed(0) accepted for mimo2");
+    check_mimo2_rejected_cases(validate);
+}
+
+/// Resolve `LOKI_MIMO2_MODEL` for header-only tests: the path may be the final
+/// file or an in-progress `.incomplete` file whose header/tensor directory is
+/// complete. Skips only when the variable is unset, unreadable, or the header
+/// cannot be parsed.
+fn header_model_for_test(test: &str) -> Option<(PathBuf, GgufFile)> {
+    let Some(value) = std::env::var_os("LOKI_MIMO2_MODEL") else {
+        eprintln!("skipping {test}: LOKI_MIMO2_MODEL is not set");
+        return None;
+    };
+    let path = PathBuf::from(value);
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => {}
+        Ok(meta) if meta.is_file() => {
+            eprintln!("skipping {test}: {} is empty", path.display());
+            return None;
+        }
+        _ => {
+            eprintln!("skipping {test}: LOKI_MIMO2_MODEL is not a file");
+            return None;
+        }
+    }
+    match GgufFile::open_header_only(&path) {
+        Ok(header) => Some((path, header)),
+        Err(error) => {
+            eprintln!(
+                "skipping {test}: header unavailable/unparsable from {}: {error}",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
+#[test]
+fn mimo2_real_header_metadata_inventory_tokenizer_and_options() {
+    let Some((path, header)) =
+        header_model_for_test("mimo2_real_header_metadata_inventory_tokenizer_and_options")
+    else {
+        return;
+    };
+    let file_len = std::fs::metadata(&path).unwrap().len();
+    assert_eq!(header.file_len(), file_len);
+    let metadata = header.metadata();
+
+    // Exact 22-key architecture namespace, no vision/audio keys in this header.
+    let mut mimo2_keys: Vec<&str> = metadata
+        .keys()
+        .filter(|k| k.starts_with("mimo2."))
+        .map(String::as_str)
+        .collect();
+    mimo2_keys.sort_unstable();
+    let mut expected_keys = EXPECTED_MIMO2_KEYS.to_vec();
+    expected_keys.sort_unstable();
+    assert_eq!(mimo2_keys, expected_keys);
+    assert_eq!(
+        metadata
+            .keys()
+            .filter(|k| k.starts_with("mimo2.vision"))
+            .count(),
+        0
+    );
+
+    // Raw general metadata values.
+    assert_eq!(header.architecture(), Some("mimo2"));
+    assert_eq!(header.get_str("general.type"), Some("model"));
+    assert_eq!(header.get_str("general.name"), Some("MiMo V2.6 Flash MOPD"));
+    assert_eq!(header.get_u32("general.file_type"), Some(12));
+    assert_eq!(header.get_u32("general.quantization_version"), Some(2));
+
+    // Raw architecture values (GGUF is authoritative over older reference configs).
+    assert_eq!(header.get_u32("mimo2.block_count"), Some(51));
+    assert_eq!(header.get_u32("mimo2.nextn_predict_layers"), Some(3));
+    assert_eq!(header.get_u32("mimo2.context_length"), Some(1_048_576));
+    assert_eq!(header.get_u32("mimo2.embedding_length"), Some(4096));
+    assert_eq!(header.get_u32("mimo2.feed_forward_length"), Some(16_384));
+    assert_eq!(header.get_u32("mimo2.attention.head_count"), Some(64));
+    assert_eq!(header.get_u32("mimo2.attention.key_length"), Some(192));
+    assert_eq!(header.get_u32("mimo2.attention.value_length"), Some(128));
+    assert_eq!(header.get_u32("mimo2.rope.dimension_count"), Some(64));
+    assert_eq!(header.get_u32("mimo2.attention.sliding_window"), Some(128));
+    assert_eq!(header.get_u32("mimo2.expert_count"), Some(256));
+    assert_eq!(header.get_u32("mimo2.expert_used_count"), Some(8));
+    assert_eq!(header.get_u32("mimo2.expert_group_count"), Some(1));
+    assert_eq!(header.get_u32("mimo2.expert_group_used_count"), Some(1));
+    assert_eq!(header.get_u32("mimo2.expert_gating_func"), Some(2));
+    assert_eq!(
+        header.get_u32("mimo2.expert_feed_forward_length"),
+        Some(2048)
+    );
+    let eps = header
+        .get("mimo2.attention.layer_norm_rms_epsilon")
+        .unwrap()
+        .as_f32()
+        .unwrap();
+    assert!((eps - 1e-6).abs() < 1e-12, "eps = {eps}");
+    assert!(
+        (eps - 1e-5).abs() > 1e-6,
+        "GGUF stores 1e-6; the older 1e-5 reference-config value must not be accepted"
+    );
+    let theta = header
+        .get("mimo2.rope.freq_base")
+        .unwrap()
+        .as_f32()
+        .unwrap();
+    assert!((theta - 1.0e7).abs() < 1.0, "theta = {theta}");
+    assert!(
+        (theta - 5.0e6).abs() > 1.0,
+        "GGUF stores 1e7, not the older 5e6 reference-config default"
+    );
+    let theta_swa = header
+        .get("mimo2.rope.freq_base_swa")
+        .unwrap()
+        .as_f32()
+        .unwrap();
+    assert!((theta_swa - 1.0e4).abs() < 1.0, "theta_swa = {theta_swa}");
+    let value_scale = header
+        .get("mimo2.attention.value_scale")
+        .unwrap()
+        .as_f32()
+        .unwrap();
+    assert!(
+        (value_scale - 0.707).abs() < 1e-4,
+        "value_scale = {value_scale}"
+    );
+    let full_layers = [0usize, 5, 11, 17, 23, 29, 35, 41, 47];
+    let pattern: Vec<u64> = header
+        .get("mimo2.attention.sliding_window_pattern")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap())
+        .collect();
+    assert_eq!(pattern.len(), 51);
+    assert_eq!(
+        pattern,
+        (0..51)
+            .map(|i| u64::from(!full_layers.contains(&i)))
+            .collect::<Vec<_>>()
+    );
+    let kv_heads: Vec<u64> = header
+        .get("mimo2.attention.head_count_kv")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap())
+        .collect();
+    assert_eq!(kv_heads.len(), 51);
+    assert_eq!(
+        kv_heads,
+        (0..51)
+            .map(|i| if full_layers.contains(&i) { 4 } else { 8 })
+            .collect::<Vec<_>>()
+    );
+
+    // Raw tokenizer metadata values.
+    assert_eq!(header.get_str("tokenizer.ggml.model"), Some("gpt2"));
+    assert_eq!(header.get_str("tokenizer.ggml.pre"), Some("qwen2"));
+    assert_eq!(
+        header
+            .get("tokenizer.ggml.tokens")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        152_576
+    );
+    assert_eq!(
+        header
+            .get("tokenizer.ggml.token_type")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        152_576
+    );
+    assert_eq!(
+        header
+            .get("tokenizer.ggml.merges")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        151_387
+    );
+    assert_eq!(header.get_u32("tokenizer.ggml.eos_token_id"), Some(151_645));
+    assert_eq!(
+        header.get_u32("tokenizer.ggml.padding_token_id"),
+        Some(151_643)
+    );
+    assert_eq!(header.get_bool("tokenizer.ggml.add_bos_token"), Some(false));
+    assert_eq!(header.get_bool("tokenizer.ggml.add_eos_token"), Some(false));
+    let template = header
+        .get_str("tokenizer.chat_template")
+        .expect("chat template");
+    assert_eq!(template.len(), 3867);
+
+    // Strict config validation accepts the real header and derives the schedule.
+    let cfg = Mimo2Config::from_gguf(&header).expect("strict mimo2 metadata validation");
+    let summary = cfg.summary();
+    assert_eq!(summary.hidden_size, 4096);
+    assert_eq!(summary.vocab_size, 152_576);
+    assert_eq!(summary.text_layers, 48);
+    assert_eq!(summary.nextn_blocks, 3);
+    assert_eq!(summary.dense_layers, 4);
+    assert_eq!(summary.moe_layers, 47);
+    assert_eq!(summary.full_attention_layers, 9);
+    assert_eq!(summary.sliding_attention_layers, 42);
+    assert_eq!(summary.kv_heads_full, 4);
+    assert_eq!(summary.kv_heads_swa, 8);
+    assert_eq!(summary.head_dim, 192);
+    assert_eq!(summary.v_head_dim, 128);
+    assert_eq!(summary.rotary_dim, 64);
+    assert_eq!(summary.experts, 256);
+    assert_eq!(summary.experts_per_token, 8);
+    assert_eq!(summary.expert_ff, 2048);
+    assert_eq!(summary.dense_ff, 16_384);
+    assert!(!summary.shared_expert);
+    assert_eq!(summary.sliding_window_prev, 128);
+    assert_eq!(summary.gating, "sigmoid");
+    assert_eq!(cfg.swa_span, 129);
+    assert_eq!(cfg.layer_kinds.len(), 51);
+
+    // Header-only tensor-directory validation (no payload byte-range check).
+    assert_eq!(header.tensors().len(), 508);
+    let mut type_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for info in header.tensors() {
+        *type_counts.entry(info.ty.name()).or_insert(0) += 1;
+    }
+    assert_eq!(type_counts.get("q8_0"), Some(&119));
+    assert_eq!(type_counts.get("f32"), Some(&248));
+    assert_eq!(type_counts.get("q3_K"), Some(&94));
+    assert_eq!(type_counts.get("q4_K"), Some(&45));
+    assert_eq!(type_counts.get("q5_K"), Some(&2));
+    let check_tensor = |name: &str, dims: &[u64], ty: GgmlType| {
+        let info = header
+            .tensor(name)
+            .unwrap_or_else(|| panic!("missing tensor {name}"));
+        assert_eq!(info.dims, dims, "{name} dims");
+        assert_eq!(info.ty, ty, "{name} type");
+    };
+    check_tensor("token_embd.weight", &[4096, 152_576], GgmlType::Q8_0);
+    check_tensor("output.weight", &[4096, 152_576], GgmlType::Q8_0);
+    check_tensor("output_norm.weight", &[4096], GgmlType::F32);
+    check_tensor("blk.0.attn_qkv.weight", &[4096, 13_568], GgmlType::Q8_0);
+    check_tensor("blk.1.attn_qkv.weight", &[4096, 14_848], GgmlType::Q8_0);
+    check_tensor("blk.1.attn_sinks.weight", &[64], GgmlType::F32);
+    check_tensor(
+        "blk.1.ffn_gate_exps.weight",
+        &[4096, 2048, 256],
+        GgmlType::Q3_K,
+    );
+    check_tensor(
+        "blk.1.ffn_down_exps.weight",
+        &[2048, 4096, 256],
+        GgmlType::Q5_K,
+    );
+    check_tensor(
+        "blk.3.ffn_down_exps.weight",
+        &[2048, 4096, 256],
+        GgmlType::Q4_K,
+    );
+    check_tensor("blk.48.attn_qkv.weight", &[4096, 14_848], GgmlType::Q8_0);
+    check_tensor("blk.48.layer_output_norm.weight", &[4096], GgmlType::F32);
+    check_tensor("blk.48.nextn.eh_proj.weight", &[8192, 4096], GgmlType::Q8_0);
+    cfg.validate_tensor_directory(&header)
+        .expect("real tensor directory matches mimo2 inventory");
+    if file_len == REAL_MODEL_BYTES {
+        cfg.validate_tensors(&header)
+            .expect("complete file payload byte ranges valid");
+    } else {
+        assert!(
+            cfg.validate_tensors(&header).is_err(),
+            "partial file must fail full payload byte-range validation"
+        );
+    }
+
+    // Real tokenizer and chat-template goldens are available from the header alone.
+    let tokenizer = loki_tokenizer::Tokenizer::from_gguf(&header).expect("real tokenizer");
+    assert_eq!(tokenizer.vocab_size(), 152_576);
+    assert_eq!(tokenizer.pre_type(), "qwen2");
+    assert_eq!(tokenizer.eos_token_id(), Some(151_645));
+    assert_eq!(tokenizer.pad_token_id(), Some(151_643));
+    let goldens: Json = serde_json::from_str(CHAT_GOLDENS).expect("chat goldens");
+    for name in ["france", "france_nothink", "system_tools", "assistant_hist"] {
+        let (messages, opts) = chat_scenario(name);
+        let rendered = render_chat_template(Some(template), &tokenizer, &messages, &opts)
+            .unwrap_or_else(|e| panic!("render {name}: {e}"));
+        assert_eq!(
+            rendered,
+            goldens[name]["text"].as_str().unwrap(),
+            "rendered text mismatch for {name}"
+        );
+        let want_ids: Vec<u32> = goldens[name]["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+        assert_eq!(
+            tokenizer.encode(&rendered),
+            want_ids,
+            "token ids mismatch for {name}"
+        );
+    }
+
+    // Deferred option rejection + Device::Auto acceptance are validated without
+    // needing tensor payloads (complete-file Engine::load also asserts Auto).
+    check_mimo2_rejections(|opts| loki_engine::generate::validate_mimo2_options(opts));
+    println!(
+        "mimo2 real header evidence: {} bytes present, 508 tensors, 22 mimo2 keys, tokenizer goldens ok",
+        file_len
+    );
+
+    // Complete-file sanity: full validation includes payload byte ranges.
+    let _ = path;
+}
+
+#[test]
+fn mimo2_engine_load_rejects_deferred_options_before_metadata_validation() {
+    // Minimal complete GGUF with enough tokenizer metadata for the loader to
+    // reach the mimo2 branch but without any `mimo2.*` architecture keys.
+    let mut b = GgufBuilder::new();
+    b.add_metadata("general.architecture", Value::String("mimo2".into()));
+    b.add_metadata("general.type", Value::String("model".into()));
+    b.add_metadata("tokenizer.ggml.model", Value::String("gpt2".into()));
+    b.add_metadata("tokenizer.ggml.pre", Value::String("qwen2".into()));
+    b.add_metadata(
+        "tokenizer.ggml.tokens",
+        Value::Array {
+            ty: 8,
+            values: vec![
+                Value::String("a".into()),
+                Value::String("<|im_end|>".into()),
+            ],
+        },
+    );
+    b.add_metadata("tokenizer.ggml.eos_token_id", Value::U32(1));
+    let bytes = b.build().unwrap();
+    let path = std::env::temp_dir().join(format!("loki-mimo2-options-{}.gguf", std::process::id()));
+    std::fs::write(&path, &bytes).unwrap();
+    check_mimo2_rejected_cases(|opts| Engine::load(&path, opts.clone()).map(|_| ()));
+    let mut valid = mimo2_base_options();
+    valid.device = Device::Auto;
+    match Engine::load(&path, valid) {
+        Err(EngineError::MissingMetadata(key)) => {
+            assert!(key.starts_with("mimo2."), "unexpected missing key {key}");
+        }
+        Err(other) => panic!("expected strict mimo2 metadata rejection, got {other:?}"),
+        Ok(_) => panic!("model without mimo2 architecture metadata unexpectedly loaded"),
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+// ---------------------------------------------------------------------------
 // Real-checkpoint tests (skipped with a message when the model is absent or
 // the download is incomplete)
 // ---------------------------------------------------------------------------
@@ -1116,12 +2017,12 @@ fn mimo2_france_greedy_sanity() {
         .as_str()
         .unwrap()
         .to_string();
-    let req = GenerateRequest::new("", SamplingParams::greedy(4));
     let req = GenerateRequest {
         prompt,
         prompt_tokens: Some(ids),
         parse_reasoning: false,
-        ..req
+        logprobs: Some(loki_engine::LogprobsConfig { top: 4 }),
+        ..GenerateRequest::new("", SamplingParams::greedy(8))
     };
     let started = std::time::Instant::now();
     let out = engine.generate_text(&req).expect("greedy decode");
@@ -1132,13 +2033,27 @@ fn mimo2_france_greedy_sanity() {
         out.finish_reason,
         started.elapsed()
     );
+    if let Some(first) = out.token_logprobs.first() {
+        let top: Vec<(u32, f32)> = first.top.iter().map(|t| (t.token_id, t.logprob)).collect();
+        println!("mimo2 France first-token top-k: {top:?}");
+        assert_eq!(first.token_id, out.tokens[0]);
+        assert!(!first.top.is_empty());
+    }
     assert!(!out.tokens.is_empty());
-    assert!(out.tokens.len() <= 4);
+    assert!(out.tokens.len() <= 8);
     assert!(out.tokens.iter().all(|&t| (t as usize) < 152_576));
     assert!(matches!(
         out.finish_reason,
         FinishReason::Stop | FinishReason::Length
     ));
+    // Reference expectation for the thinking-off France prompt: the answer is
+    // "Paris" (tokenized as token 59604 or 12095 " Paris"). Wrong QKV/RoPE/
+    // attention/softmax behavior would not reproduce this.
+    assert!(
+        text.to_lowercase().contains("paris"),
+        "expected a Paris answer, got {text:?} tokens {:?}",
+        out.tokens
+    );
 }
 
 #[test]
@@ -1146,55 +2061,9 @@ fn mimo2_rejects_gpu_and_deferred_options() {
     let Some(path) = skip_without_real_model("mimo2_rejects_gpu_and_deferred_options") else {
         return;
     };
-    let base = EngineOptions {
-        device: Device::Cpu,
-        context_size: Some(64),
-        prompt_cache: false,
-        ..EngineOptions::default()
-    };
-    let err = |opts: EngineOptions| {
-        Engine::load(&path, opts)
-            .err()
-            .unwrap_or_else(|| panic!("expected mimo2 load to reject unsupported options"))
-    };
-    let mut o = base.clone();
-    o.device = Device::Gpu;
-    assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
-    let mut o = base.clone();
-    o.kv_type = KvCacheType::Int8;
-    match err(o) {
-        EngineError::UnsupportedFeature(msg) => assert!(msg.contains("f32 KV cache"), "{msg}"),
-        other => panic!("expected unsupported feature, got {other}"),
-    }
-    let mut o = base.clone();
-    o.gpu_layers = GpuLayers::Fixed(4);
-    assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
-    let mut o = base.clone();
-    o.gpu_layers = GpuLayers::Auto;
-    assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
-    let mut o = base.clone();
-    o.prompt_cache_dir = Some(PathBuf::from("unused-cache-dir"));
-    assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
-    let mut o = base.clone();
-    o.kv_page_dir = Some(PathBuf::from("unused-page-dir"));
-    assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
-    let mut o = base.clone();
-    o.speculative = loki_engine::SpeculativeMode::Prompt;
-    assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
-    let mut o = base.clone();
-    o.moe_expert_format = MoeExpertFormat::Raw;
-    assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
-    let mut o = base.clone();
-    o.moe_fast_path = MoeFastPath::Off;
-    assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
-    let mut o = base.clone();
-    o.vram_budget_mib = Some(1024);
-    assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
-    let mut o = base.clone();
-    o.gpu_weights = GpuWeightFormat::F32;
-    assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
+    check_mimo2_rejections(|opts| Engine::load(&path, opts.clone()).map(|_| ()));
 
-    let mut o = base;
+    let mut o = mimo2_base_options();
     o.device = Device::Auto;
     let engine = Engine::load(&path, o).expect("auto selects cpu");
     assert_eq!(engine.info().backend, "cpu (mimo2)");

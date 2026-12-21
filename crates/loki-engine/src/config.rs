@@ -225,6 +225,10 @@ pub enum KvCacheType {
     /// Symmetric signed 8-bit values (1 byte per value) with one f32 absmax
     /// scale per token per KV head: roughly half the memory of f16.
     Int8,
+    /// Unpacked f32 values (4 bytes per value), used internally by the
+    /// dedicated `qwen4exp` and `mimo2` CPU runners. Not a selectable
+    /// dense/GPU KV format (`--kv-type` still accepts only `f16`/`int8`).
+    F32,
 }
 
 impl KvCacheType {
@@ -232,6 +236,7 @@ impl KvCacheType {
         match self {
             KvCacheType::F16 => "f16",
             KvCacheType::Int8 => "int8",
+            KvCacheType::F32 => "f32",
         }
     }
 
@@ -240,6 +245,7 @@ impl KvCacheType {
         match self {
             KvCacheType::F16 => 2,
             KvCacheType::Int8 => 1,
+            KvCacheType::F32 => 4,
         }
     }
 
@@ -427,6 +433,12 @@ impl ModelConfig {
                         self.name, self.key_len, self.value_len
                     ));
                 }
+            }
+            KvCacheType::F32 => {
+                return Err(format!(
+                    "GPU f32 KV cache is not supported, but '{}' requested it; use --kv-type f16|int8 or the dedicated qwen4exp/mimo2 CPU backends",
+                    self.name
+                ));
             }
         }
         Ok(())
@@ -836,6 +848,13 @@ mod tests {
         assert_eq!(KvCacheType::Int8.to_string(), "int8");
         assert_eq!(KvCacheType::F16.value_bytes(), 2);
         assert_eq!(KvCacheType::Int8.value_bytes(), 1);
+        assert_eq!(KvCacheType::F32.value_bytes(), 4);
+        assert_eq!(KvCacheType::F32.to_string(), "f32");
+        assert_eq!(KvCacheType::F32.as_str(), "f32");
+        assert!(!KvCacheType::F32.is_int8());
+        // `--kv-type` parsing still accepts only the user-selectable formats.
+        assert!("f32".parse::<KvCacheType>().is_err());
+        assert_eq!(serde_json::to_string(&KvCacheType::F32).unwrap(), "\"f32\"");
         assert_eq!(
             serde_json::to_string(&KvCacheType::Int8).unwrap(),
             "\"int8\""
@@ -921,6 +940,8 @@ mod tests {
         let mut cfg = synthetic_cfg();
         assert!(cfg.validate_gpu_kv_dims(KvCacheType::F16).is_ok());
         assert!(cfg.validate_gpu_kv_dims(KvCacheType::Int8).is_ok());
+        let err = cfg.validate_gpu_kv_dims(KvCacheType::F32).unwrap_err();
+        assert!(err.contains("f32 KV cache is not supported"), "{err}");
 
         cfg.key_len = 6;
         cfg.value_len = 6;

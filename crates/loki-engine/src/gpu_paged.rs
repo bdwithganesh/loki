@@ -553,6 +553,7 @@ impl PagedKv {
                 include_str!("shaders/kv_store_batch_i8_paged.wgsl"),
                 include_str!("shaders/attn_batch_i8_paged.wgsl"),
             ),
+            KvCacheType::F32 => unreachable!("paged GPU KV cache rejects f32"),
         };
         let pipelines = PagedPipelines {
             rope_kv: make_pipeline(device, solo_layout, "loki-paged-rope-kv", rope_src),

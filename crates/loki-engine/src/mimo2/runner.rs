@@ -36,6 +36,117 @@ fn read_vec(gguf: &GgufFile, name: &str, expected: usize) -> Result<Vec<f32>, En
     Ok(values)
 }
 
+fn invalid_cfg(msg: &str) -> EngineError {
+    EngineError::Inference(format!("mimo2 config: {msg}"))
+}
+
+/// Validate a runner configuration before weight loading or state allocation.
+///
+/// Hand-built configurations (for example in tests or tooling) must satisfy
+/// the invariants the runner relies on: positive dimensions, non-zero KV head
+/// counts dividing the query head count, an even rotary span within the head
+/// dimension, a sliding ring matching `swa_prev + 1`, and usable expert counts
+/// for MoE layers.
+fn validate_runner_config(cfg: &Mimo2Config) -> Result<(), EngineError> {
+    if cfg.n_embd == 0
+        || cfg.n_vocab == 0
+        || cfg.n_head == 0
+        || cfg.head_dim == 0
+        || cfg.v_head_dim == 0
+    {
+        return Err(invalid_cfg(
+            "hidden, vocab, head and head dimensions must be positive",
+        ));
+    }
+    if cfg.kv_full == 0 || cfg.kv_swa == 0 {
+        return Err(invalid_cfg("KV head counts must be positive"));
+    }
+    if cfg.n_head % cfg.kv_full != 0 || cfg.n_head % cfg.kv_swa != 0 {
+        return Err(invalid_cfg(
+            "query head count must be divisible by full and sliding KV head counts",
+        ));
+    }
+    if cfg.rope_dim > cfg.head_dim || cfg.rope_dim % 2 != 0 {
+        return Err(invalid_cfg(
+            "rotary dimension must be even and no larger than the head dimension",
+        ));
+    }
+    if !(cfg.rope_theta.is_finite() && cfg.rope_theta > 0.0)
+        || !(cfg.rope_theta_swa.is_finite() && cfg.rope_theta_swa > 0.0)
+    {
+        return Err(invalid_cfg("RoPE theta values must be finite and positive"));
+    }
+    if !cfg.rms_eps.is_finite() || cfg.rms_eps < 0.0 {
+        return Err(invalid_cfg("RMS epsilon must be finite and non-negative"));
+    }
+    if !cfg.value_scale.is_finite() {
+        return Err(invalid_cfg("value scale must be finite"));
+    }
+    if cfg.swa_span == 0 || cfg.swa_prev.checked_add(1) != Some(cfg.swa_span) {
+        return Err(invalid_cfg(
+            "sliding-window span must equal the previous-token count + 1",
+        ));
+    }
+    if cfg.text_layers > cfg.block_count
+        || cfg.layer_kinds.len() < cfg.block_count
+        || cfg.moe_layers.len() < cfg.block_count
+    {
+        return Err(invalid_cfg("block schedule is inconsistent"));
+    }
+    for layer in 0..cfg.text_layers {
+        if cfg.is_moe(layer) {
+            if cfg.n_expert == 0 || cfg.n_expert_used == 0 || cfg.n_expert_used > cfg.n_expert {
+                return Err(invalid_cfg(
+                    "MoE expert count and used-expert count are invalid",
+                ));
+            }
+            if cfg.n_ff_expert == 0 {
+                return Err(invalid_cfg("expert feed-forward width must be positive"));
+            }
+        } else if cfg.n_ff_dense == 0 {
+            return Err(invalid_cfg("dense feed-forward width must be positive"));
+        }
+    }
+    Ok(())
+}
+
+/// Preformatted tensor names for one layer (avoids `format!` in the token
+/// hot loop).
+struct LayerTensorNames {
+    attn_qkv: String,
+    attn_output: String,
+    ffn_gate_inp: String,
+    ffn_gate_exps: String,
+    ffn_up_exps: String,
+    ffn_down_exps: String,
+    ffn_gate: String,
+    ffn_up: String,
+    ffn_down: String,
+    nextn_enorm: String,
+    nextn_hnorm: String,
+    layer_output_norm: String,
+}
+
+impl LayerTensorNames {
+    fn new(layer: usize) -> Self {
+        let p = format!("blk.{layer}.");
+        Self {
+            attn_qkv: format!("{p}attn_qkv.weight"),
+            attn_output: format!("{p}attn_output.weight"),
+            ffn_gate_inp: format!("{p}ffn_gate_inp.weight"),
+            ffn_gate_exps: format!("{p}ffn_gate_exps.weight"),
+            ffn_up_exps: format!("{p}ffn_up_exps.weight"),
+            ffn_down_exps: format!("{p}ffn_down_exps.weight"),
+            ffn_gate: format!("{p}ffn_gate.weight"),
+            ffn_up: format!("{p}ffn_up.weight"),
+            ffn_down: format!("{p}ffn_down.weight"),
+            nextn_enorm: format!("{p}nextn.enorm.weight"),
+            nextn_hnorm: format!("{p}nextn.hnorm.weight"),
+            layer_output_norm: format!("{p}layer_output_norm.weight"),
+        }
+    }
+}
+
 struct RunnerWeights {
     attn_norm: Vec<Vec<f32>>,
     ffn_norm: Vec<Vec<f32>>,
@@ -47,6 +158,7 @@ struct RunnerWeights {
     nextn_enorm: Vec<Option<Vec<f32>>>,
     nextn_hnorm: Vec<Option<Vec<f32>>>,
     layer_output_norm: Vec<Option<Vec<f32>>>,
+    layer_names: Vec<LayerTensorNames>,
 }
 
 impl RunnerWeights {
@@ -59,8 +171,10 @@ impl RunnerWeights {
         let mut nextn_enorm = Vec::with_capacity(cfg.block_count);
         let mut nextn_hnorm = Vec::with_capacity(cfg.block_count);
         let mut layer_output_norm = Vec::with_capacity(cfg.block_count);
+        let mut layer_names = Vec::with_capacity(cfg.block_count);
         for layer in 0..cfg.block_count {
             let p = format!("blk.{layer}.");
+            let names = LayerTensorNames::new(layer);
             attn_norm.push(read_vec(gguf, &format!("{p}attn_norm.weight"), hidden)?);
             ffn_norm.push(read_vec(gguf, &format!("{p}ffn_norm.weight"), hidden)?);
             if cfg.is_swa(layer) {
@@ -82,26 +196,15 @@ impl RunnerWeights {
                 router_bias.push(None);
             }
             if cfg.is_nextn(layer) {
-                nextn_enorm.push(Some(read_vec(
-                    gguf,
-                    &format!("{p}nextn.enorm.weight"),
-                    hidden,
-                )?));
-                nextn_hnorm.push(Some(read_vec(
-                    gguf,
-                    &format!("{p}nextn.hnorm.weight"),
-                    hidden,
-                )?));
-                layer_output_norm.push(Some(read_vec(
-                    gguf,
-                    &format!("{p}layer_output_norm.weight"),
-                    hidden,
-                )?));
+                nextn_enorm.push(Some(read_vec(gguf, &names.nextn_enorm, hidden)?));
+                nextn_hnorm.push(Some(read_vec(gguf, &names.nextn_hnorm, hidden)?));
+                layer_output_norm.push(Some(read_vec(gguf, &names.layer_output_norm, hidden)?));
             } else {
                 nextn_enorm.push(None);
                 nextn_hnorm.push(None);
                 layer_output_norm.push(None);
             }
+            layer_names.push(names);
         }
         let output_norm = read_vec(gguf, "output_norm.weight", hidden)?;
         Ok(Self {
@@ -113,6 +216,7 @@ impl RunnerWeights {
             nextn_enorm,
             nextn_hnorm,
             layer_output_norm,
+            layer_names,
         })
     }
 }
@@ -142,14 +246,7 @@ impl Mimo2Runner {
                 "mimo2 context capacity must be positive".into(),
             ));
         }
-        if cfg.text_layers > cfg.block_count
-            || cfg.layer_kinds.len() < cfg.block_count
-            || cfg.moe_layers.len() < cfg.block_count
-        {
-            return Err(EngineError::Inference(
-                "mimo2 config block schedule is inconsistent".into(),
-            ));
-        }
+        validate_runner_config(&cfg)?;
         let weights = RunnerWeights::load(&gguf, &cfg)?;
         let inv_freq_full = rope_inv_freq(cfg.rope_theta, cfg.rope_dim);
         let inv_freq_swa = rope_inv_freq(cfg.rope_theta_swa, cfg.rope_dim);
@@ -239,14 +336,12 @@ impl Mimo2Runner {
         Some((e, h, o))
     }
 
-    /// Legacy snapshot trait label. Snapshots are unsupported for `mimo2`;
-    /// the actual KV cache is stored and reported as `f32` (see
-    /// [`Self::kv_type_label`]).
+    /// KV-cache element type: this runner always stores f32 K/V rows.
     pub fn kv_type(&self) -> KvCacheType {
-        KvCacheType::F16
+        KvCacheType::F32
     }
 
-    /// Actual KV-cache element type reported to callers and `/props`.
+    /// KV-cache element type label reported to callers and `/props`.
     pub fn kv_type_label(&self) -> &'static str {
         "f32"
     }
@@ -363,14 +458,33 @@ impl Mimo2Runner {
             dequantize_row(view.ty, row, &mut h)?;
         }
 
+        // Reusable scratch buffers: cleared and resized per use so their
+        // allocations are retained across layers/tokens. Every buffer is
+        // fully overwritten before being read.
+        let mut normed = Vec::new();
+        let mut qkv = Vec::new();
+        let mut attn_out = Vec::new();
+        let mut attn_scores = Vec::new();
+        let mut proj = Vec::new();
+        let mut normed2 = Vec::new();
+        let mut router_logits = Vec::new();
+        let mut top_idx = Vec::new();
+        let mut top_w = Vec::new();
+        let mut gate = Vec::new();
+        let mut up = Vec::new();
+        let mut act = Vec::new();
+        let mut down = Vec::new();
+
         for layer in 0..cfg.text_layers {
-            let p = format!("blk.{layer}.");
+            let names = &weights.layer_names[layer];
             // Attention block: pre-attention RMSNorm, fused QKV projection.
-            let mut normed = vec![0.0f32; hidden];
+            normed.clear();
+            normed.resize(hidden, 0.0);
             rms_norm(&h, &weights.attn_norm[layer], cfg.rms_eps, &mut normed);
             let qkv_rows = cfg.qkv_rows(layer);
-            let mut qkv = vec![0.0f32; qkv_rows];
-            mv(&gguf, &format!("{p}attn_qkv.weight"), 0, &normed, &mut qkv)?;
+            qkv.clear();
+            qkv.resize(qkv_rows, 0.0);
+            mv(&gguf, &names.attn_qkv, 0, &normed, &mut qkv)?;
 
             let (q_rows, k_rows, v_rows) = cfg.qkv_layout(layer);
             let kv_heads = cfg.kv_heads(layer);
@@ -407,20 +521,15 @@ impl Mimo2Runner {
             } else {
                 0
             };
-            let positions: Vec<usize> = (window_start..=pos).collect();
             let scale = 1.0 / (hd as f32).sqrt();
             let group = n_head / kv_heads;
-            let mut attn_out = vec![0.0f32; n_head * vhd];
+            attn_out.clear();
+            attn_out.resize(n_head * vhd, 0.0);
 
             if is_swa {
                 let st = state.swa[layer].as_mut().ok_or_else(|| {
                     EngineError::Inference(format!("mimo2: missing SWA state for layer {layer}"))
                 })?;
-                if span == 0 {
-                    return Err(EngineError::Inference(
-                        "mimo2: sliding-window span must be positive".into(),
-                    ));
-                }
                 st.store(pos, span, k_slice, v_slice);
                 let k_cache: &[f32] = &st.k;
                 let v_cache: &[f32] = &st.v;
@@ -434,7 +543,7 @@ impl Mimo2Runner {
                     let out_h = &mut attn_out[h_idx * vhd..(h_idx + 1) * vhd];
                     attention_head(
                         qh,
-                        &positions,
+                        window_start..=pos,
                         scale,
                         sink,
                         |j| {
@@ -446,6 +555,7 @@ impl Mimo2Runner {
                             &v_cache[base..base + vhd]
                         },
                         out_h,
+                        &mut attn_scores,
                     );
                 }
             } else {
@@ -465,7 +575,7 @@ impl Mimo2Runner {
                     let out_h = &mut attn_out[h_idx * vhd..(h_idx + 1) * vhd];
                     attention_head(
                         qh,
-                        &positions,
+                        window_start..=pos,
                         scale,
                         None,
                         |j| {
@@ -477,63 +587,61 @@ impl Mimo2Runner {
                             &v_cache[base..base + vhd]
                         },
                         out_h,
+                        &mut attn_scores,
                     );
                 }
             }
-            let mut proj = vec![0.0f32; hidden];
-            mv(
-                &gguf,
-                &format!("{p}attn_output.weight"),
-                0,
-                &attn_out,
-                &mut proj,
-            )?;
+            proj.clear();
+            proj.resize(hidden, 0.0);
+            mv(&gguf, &names.attn_output, 0, &attn_out, &mut proj)?;
             for i in 0..hidden {
                 h[i] += proj[i];
             }
 
             // Feed-forward block: pre-FFN RMSNorm, dense MLP or routed MoE.
-            let mut normed2 = vec![0.0f32; hidden];
+            normed2.clear();
+            normed2.resize(hidden, 0.0);
             rms_norm(&h, &weights.ffn_norm[layer], cfg.rms_eps, &mut normed2);
             if cfg.is_moe(layer) {
-                let mut logits = vec![0.0f32; cfg.n_expert];
-                mv(
-                    &gguf,
-                    &format!("{p}ffn_gate_inp.weight"),
-                    0,
-                    &normed2,
-                    &mut logits,
-                )?;
+                router_logits.clear();
+                router_logits.resize(cfg.n_expert, 0.0);
+                mv(&gguf, &names.ffn_gate_inp, 0, &normed2, &mut router_logits)?;
                 let bias = weights.router_bias[layer].as_deref().ok_or_else(|| {
                     EngineError::Inference(format!("mimo2: missing router bias for layer {layer}"))
                 })?;
-                let mut top_idx = vec![0usize; cfg.n_expert_used];
-                let mut top_w = vec![0.0f32; cfg.n_expert_used];
-                moe_route(&logits, bias, cfg.n_expert_used, &mut top_idx, &mut top_w);
+                top_idx.clear();
+                top_idx.resize(cfg.n_expert_used, 0);
+                top_w.clear();
+                top_w.resize(cfg.n_expert_used, 0.0);
+                moe_route(
+                    &router_logits,
+                    bias,
+                    cfg.n_expert_used,
+                    &mut top_idx,
+                    &mut top_w,
+                );
                 let ff = cfg.n_ff_expert;
-                let mut gate = vec![0.0f32; ff];
-                let mut up = vec![0.0f32; ff];
-                let mut act = vec![0.0f32; ff];
-                let mut down = vec![0.0f32; hidden];
+                gate.clear();
+                gate.resize(ff, 0.0);
+                up.clear();
+                up.resize(ff, 0.0);
+                act.clear();
+                act.resize(ff, 0.0);
+                down.clear();
+                down.resize(hidden, 0.0);
                 for (rank, &expert) in top_idx.iter().enumerate() {
                     mv(
                         &gguf,
-                        &format!("{p}ffn_gate_exps.weight"),
+                        &names.ffn_gate_exps,
                         expert * ff,
                         &normed2,
                         &mut gate,
                     )?;
-                    mv(
-                        &gguf,
-                        &format!("{p}ffn_up_exps.weight"),
-                        expert * ff,
-                        &normed2,
-                        &mut up,
-                    )?;
+                    mv(&gguf, &names.ffn_up_exps, expert * ff, &normed2, &mut up)?;
                     swiglu(&gate, &up, &mut act);
                     mv(
                         &gguf,
-                        &format!("{p}ffn_down_exps.weight"),
+                        &names.ffn_down_exps,
                         expert * hidden,
                         &act,
                         &mut down,
@@ -545,31 +653,30 @@ impl Mimo2Runner {
                 }
             } else {
                 let ff = cfg.n_ff_dense;
-                let mut gate = vec![0.0f32; ff];
-                let mut up = vec![0.0f32; ff];
-                let mut act = vec![0.0f32; ff];
-                mv(
-                    &gguf,
-                    &format!("{p}ffn_gate.weight"),
-                    0,
-                    &normed2,
-                    &mut gate,
-                )?;
-                mv(&gguf, &format!("{p}ffn_up.weight"), 0, &normed2, &mut up)?;
+                gate.clear();
+                gate.resize(ff, 0.0);
+                up.clear();
+                up.resize(ff, 0.0);
+                act.clear();
+                act.resize(ff, 0.0);
+                mv(&gguf, &names.ffn_gate, 0, &normed2, &mut gate)?;
+                mv(&gguf, &names.ffn_up, 0, &normed2, &mut up)?;
                 swiglu(&gate, &up, &mut act);
-                let mut down = vec![0.0f32; hidden];
-                mv(&gguf, &format!("{p}ffn_down.weight"), 0, &act, &mut down)?;
+                down.clear();
+                down.resize(hidden, 0.0);
+                mv(&gguf, &names.ffn_down, 0, &act, &mut down)?;
                 for i in 0..hidden {
                     h[i] += down[i];
                 }
             }
         }
 
-        let mut head_in = vec![0.0f32; hidden];
-        rms_norm(&h, &weights.output_norm, cfg.rms_eps, &mut head_in);
+        normed.clear();
+        normed.resize(hidden, 0.0);
+        rms_norm(&h, &weights.output_norm, cfg.rms_eps, &mut normed);
         if need_logits {
             let view = mat_view(&gguf, "output.weight")?;
-            matvec_view(&view, 0, &head_in, &mut self.logits)?;
+            matvec_view(&view, 0, &normed, &mut self.logits)?;
         }
         self.pos = pos + 1;
         self.tokens.push(token);

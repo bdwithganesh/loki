@@ -111,26 +111,29 @@ pub fn sliding_window_start(pos: usize, swa_prev: usize) -> usize {
     pos.saturating_sub(swa_prev)
 }
 
-/// Attention for one query head.
+/// Attention for one query head over a contiguous inclusive position range.
 ///
 /// `q` has `head_dim` elements, each `key_at(pos)` slice has the same length,
 /// and each `value_at(pos)` slice has `out.len()` elements (`v_head_dim`).
 /// Scores are `(q . k) * scale` over `positions`, followed by softmax with an
-/// optional raw sink logit, and `out = sum_j p_j * v_j`.
+/// optional raw sink logit, and `out = sum_j p_j * v_j`. `scores` is a reusable
+/// scratch buffer (cleared on entry) to avoid per-head allocations.
+#[allow(clippy::too_many_arguments)]
 pub fn attention_head<'a, K, V>(
     q: &[f32],
-    positions: &[usize],
+    positions: std::ops::RangeInclusive<usize>,
     scale: f32,
     sink: Option<f32>,
     key_at: K,
     value_at: V,
     out: &mut [f32],
+    scores: &mut Vec<f32>,
 ) where
     K: Fn(usize) -> &'a [f32],
     V: Fn(usize) -> &'a [f32],
 {
-    let mut scores = Vec::with_capacity(positions.len());
-    for &pos in positions {
+    scores.clear();
+    for pos in positions.clone() {
         let key = key_at(pos);
         debug_assert_eq!(key.len(), q.len());
         let mut dot = 0.0f32;
@@ -139,9 +142,9 @@ pub fn attention_head<'a, K, V>(
         }
         scores.push(dot * scale);
     }
-    sink_softmax_weights(&mut scores, sink);
+    sink_softmax_weights(scores, sink);
     out.fill(0.0);
-    for (i, &pos) in positions.iter().enumerate() {
+    for (i, pos) in positions.enumerate() {
         let w = scores[i];
         let value = value_at(pos);
         debug_assert_eq!(value.len(), out.len());
@@ -345,17 +348,19 @@ mod tests {
         let values = [[1.0f32, 2.0, 3.0], [-1.0f32, 0.5, 4.0], [9.0f32, 9.0, 9.0]];
         let scale = 1.0 / (4.0f32).sqrt();
         for sink in [None, Some(-0.7f32), Some(1.3f32)] {
-            let positions = [0usize, 1];
             let mut out = [0.0f32; 3];
+            let mut scores = Vec::new();
             attention_head(
                 &q,
-                &positions,
+                0..=1,
                 scale,
                 sink,
                 |p| &keys[p],
                 |p| &values[p],
                 &mut out,
+                &mut scores,
             );
+            assert_eq!(scores.len(), 2);
             let d0: f64 = q
                 .iter()
                 .zip(keys[0].iter())
@@ -384,6 +389,21 @@ mod tests {
                 );
             }
         }
+        // An empty range produces zero output and an empty score buffer.
+        let mut out = [7.0f32; 3];
+        let mut scores = vec![1.0f32; 5];
+        attention_head(
+            &q,
+            4..=3,
+            scale,
+            Some(0.5),
+            |p| &keys[p],
+            |p| &values[p],
+            &mut out,
+            &mut scores,
+        );
+        assert_eq!(out, [0.0f32; 3]);
+        assert!(scores.is_empty());
     }
 
     #[test]

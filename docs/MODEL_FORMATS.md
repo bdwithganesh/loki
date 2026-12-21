@@ -921,24 +921,40 @@ would also be rejected if the architecture checked out).
 `mimo2` (hybrid sliding-window/full-attention MoE) is supported natively from GGUF only; there is
 no Hugging Face SafeTensors/PyTorch `.bin` synthesis or `loki convert` mapping for this
 architecture yet (`loki convert` keeps rejecting GGUF inputs with its "already a GGUF file" hint).
-The loader validates 22 `mimo2.*` keys (51 blocks = 48 text layers + 3 validated, non-executed
-NextN/MTP blocks; 9 full-attention blocks with 4 KV heads and 39 main sliding-window blocks with
-8 KV heads + sinks; hidden 4096, vocab 152,576, 64 query heads, 192/128 QK/V head dims, partial
-RoPE on 64 dims, theta 1e7/1e4, sliding window 128, value scale 0.707, 256 experts top-8 with
-sigmoid gating + selection bias, expert width 2,048, dense FF 16,384, gating func 2), tokenizer
+The loader validates 32 required metadata keys (22 `mimo2.*` keys, 8 tokenizer keys +
+`general.architecture`/`general.type`; optional `general.name`/`file_type`/
+`quantization_version` and optional `add_bos_token`/`add_eos_token` default false) covering 51
+blocks = 48 text layers + 3 validated, non-executed NextN/MTP blocks; 9 full-attention blocks
+with 4 KV heads and 39 main sliding-window blocks with 8 KV heads + sinks; hidden 4096, vocab
+152,576, 64 query heads, 192/128 QK/V head dims, partial RoPE on 64 dims, theta 1e7/1e4, sliding
+window 128, value scale 0.707, 256 experts top-8 with sigmoid gating + selection bias, expert
+width 2,048, dense FF 16,384, gating func 2. The GGUF header is authoritative where older
+published configs diverge (RMS epsilon 1e-6 vs 1e-5; full RoPE theta 1e7 vs 5e6). Tokenizer
 metadata (GPT-2 BPE, `qwen2` pre-tokenizer, 152,576 tokens, 151,387 merges, eos 151,645, pad
 151,643, add_bos/eos false, special token strings, non-empty chat template) and the derived
-508-tensor inventory with checked byte ranges; unknown `mimo2.*` keys are rejected and
-`caliper.*`/sampling/split metadata is ignored. Matrix tensors accept any supported block-aligned
-storage type (reference file: Q8_0 embeddings/head/attention/dense, Q3_K gate/up experts, Q4_K/Q5_K
-down experts, F32 norms/sinks/router). Fused `attn_qkv` rows are contiguous `[Q | K | V]`.
-The CPU runner reports `kv_type = "f32"` (9 full caches + 39 fixed 129-row sliding rings per
-slot), adds `ModelInfo.mimo2` summary fields, warns that NextN blocks are not executed, and
-rejects GPU/hybrid layers, speculative/MTP, paged KV, prompt-cache/snapshots, int8 KV, MoE cache
-options, VRAM budget and non-default GPU weight formats. The embedded chat template is rendered
-with minijinja using a Python-compatible `tojson` filter (insertion order, `", "`/`": "` spacing,
-literal UTF-8 for `ensure_ascii=false`, no HTML escaping). Details, golden fixtures and deferred
-work are in `docs/MIMO2_CPU.md`.
+508-tensor inventory with checked byte ranges are validated; unknown `mimo2.*` keys (the reference
+header carries exactly the 22 keys, no vision keys) are rejected and `caliper.*`/sampling/split
+metadata is ignored. `GgufFile::open_header_only` plus `Mimo2Config::validate_tensor_directory`
+allow the env-gated header-only real test to verify the 22 keys/values, the 508-tensor directory
+(dtype histogram Q8_0 119 / F32 248 / Q3_K 94 / Q4_K 45 / Q5_K 2), tokenizer/chat goldens and
+option rejection against the final file or a header-complete `.incomplete` download. Verified on
+the completed 151,608,437,152-byte checkpoint: header metadata/inventory/tokenizer goldens pass,
+`Engine::load` validates full payload ranges, `loki inspect` reports `loadable: true` (508
+tensors), `loki info --device cpu` reports `cpu (mimo2)` / `kv_type: f32`, and greedy France
+returns `Paris`. Matrix
+tensors accept any supported block-aligned storage type (reference file: Q8_0
+embeddings/head/attention/dense, Q3_K gate/up experts, Q4_K/Q5_K down experts, F32
+norms/sinks/router). Fused `attn_qkv` rows are contiguous `[Q | K | V]`.
+The CPU runner reports `kv_type = "f32"` (`Mimo2Runner::kv_type()` returns the internal
+`KvCacheType::F32` variant, not accepted by `--kv-type`; dense/GPU paths reject it) with 9 full
+caches + 39 fixed 129-row sliding rings per slot, adds `ModelInfo.mimo2` summary fields, warns
+that NextN blocks are not executed, and rejects GPU/hybrid layers, speculative/MTP, paged KV,
+prompt-cache/snapshots, int8 KV, MoE cache options, VRAM budget and non-default GPU weight
+formats. The embedded chat template is rendered with minijinja using a Python-compatible `tojson`
+filter registered for all templates (defaults follow Python `json.dumps`: `ensure_ascii=true`,
+literal `<>&'`, no HTML escaping, Python separators; insertion order, literal UTF-8 for
+`ensure_ascii=false`; `indent` accepts none/bools-as-int/widths). Details, golden fixtures and
+deferred work are in `docs/MIMO2_CPU.md`.
 
 ## Limits and caveats
 

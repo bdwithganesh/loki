@@ -26,7 +26,7 @@ of silently ignoring them.
 
 ## Metadata validation
 
-Metadata validation requires 34 keys: 22 `mimo2.*` architecture keys
+Metadata validation requires 32 keys: 22 `mimo2.*` architecture keys
 (`block_count`, `context_length`, `embedding_length`, `feed_forward_length`,
 `attention.head_count`, `attention.head_count_kv`, `attention.key_length`,
 `attention.value_length`, `attention.sliding_window`,
@@ -34,18 +34,32 @@ Metadata validation requires 34 keys: 22 `mimo2.*` architecture keys
 `attention.value_scale`, `rope.freq_base`, `rope.freq_base_swa`,
 `rope.dimension_count`, `expert_count`, `expert_used_count`,
 `expert_feed_forward_length`, `expert_group_count`, `expert_group_used_count`,
-`expert_gating_func`, `nextn_predict_layers`), 10 tokenizer keys (`model`, `pre`,
-`tokens`, `token_type`, `merges`, `eos_token_id`, `padding_token_id`,
-`add_bos_token`, `add_eos_token`, `chat_template`) and `general.architecture` +
-`general.type`. Optional `general.name`, `general.file_type` and
-`general.quantization_version` (must be 2 when present) are validated when present.
-Other namespaces (`caliper.*`, sampling/license/tags/size-label keys, split-file
-keys) are ignored; unknown `mimo2.*` keys are rejected.
+`expert_gating_func`, `nextn_predict_layers`), 8 required tokenizer keys (`model`,
+`pre`, `tokens`, `token_type`, `merges`, `eos_token_id`, `padding_token_id`,
+`chat_template`) and `general.architecture` + `general.type`. Optional
+`general.name`, `general.file_type`, `general.quantization_version` (must be 2
+when present), `tokenizer.ggml.add_bos_token` and `tokenizer.ggml.add_eos_token`
+(default false when absent; a present `true` or non-boolean value is rejected) are
+validated when present. Other namespaces (`caliper.*`, sampling/license/tags/
+size-label keys, split-file keys) are ignored; unknown `mimo2.*` keys are rejected.
+The reference header carries exactly the 22 `mimo2.*` keys above (no
+`mimo2.vision.*` or other optional architecture-namespace keys), so unknown
+architecture keys are refused rather than silently ignored.
 
 Geometry is checked against the implemented constants (51 blocks, 3 NextN layers,
 4096 hidden, 152,576 vocab, 16,384 dense FF, 64 heads, 192/128 key/value head dims,
 64 rotary dims, 256 experts top-8, 2,048 expert FF, gating 2, value scale within
-1e-4 of 0.707, epsilon 1e-6, theta 1e7 / 1e4, sliding window 128). The 51-entry
+1e-4 of 0.707, epsilon 1e-6, theta 1e7 / 1e4, sliding window 128). The GGUF
+metadata is authoritative where older published reference configs diverge: the
+checkpoint stores RMS epsilon **1e-6** (not the 1e-5 value in an older published
+config) and full-attention RoPE theta **1e7** (not the older 5e6 default);
+sliding-window theta is 1e4. Both raw header values are asserted by the env-gated
+header-only real test (`mimo2_real_header_metadata_inventory_tokenizer_and_options`),
+which uses `GgufFile::open_header_only` on the final file or a header-complete
+`.incomplete` download and checks the raw metadata, the exact 22-key namespace,
+the 508-tensor directory (name/shape/type/dtype histogram) via
+`validate_tensor_directory` (no payload byte-range requirement), the real
+tokenizer/chat-template goldens, and deferred-option rejection. The 51-entry
 `sliding_window_pattern` must be exactly 0 on the nine full-attention blocks and 1
 elsewhere; the 51-entry `head_count_kv` must be 4 on full blocks and 8 on sliding
 blocks. Tokenizer metadata must be GPT-2 BPE with `pre = qwen2`, 152,576 tokens,
@@ -129,7 +143,12 @@ vectors loaded, but never executed; `ModelInfo.warnings` reports this on load. A
   fixture uses window 5 (4 previous) and crosses its ring boundary, verifying the
   boundary and ring indexing together.
 - **RoPE theta**: the GGUF metadata (1e7 full / 1e4 sliding) is authoritative; the
-  older upstream configuration default of 5e6 is not used.
+  older upstream configuration default of 5e6 is not used. Likewise RMS epsilon is
+  the GGUF value 1e-6, not the older published config's 1e-5.
+- **Unknown architecture keys**: the reference header has exactly 22 `mimo2.*`
+  keys; unknown `mimo2.*` keys (including would-be `mimo2.vision.*`/audio geometry)
+  are rejected so future architecture semantics are never silently misread. Vision
+  and audio tokens remain template placeholders (text-only support).
 - **Value scale placement**: multiplied into V before cache store (reference
   placement); mathematically equivalent to scaling after the output projection for
   f32 KV, but fixed here so future quantized KV matches the reference.
@@ -148,9 +167,12 @@ vectors loaded, but never executed; `ModelInfo.warnings` reports this on load. A
 
 NextN blocks allocate no state. `loki info`/`/props` report the estimate
 `9*capacity*4*320*4 + 39*min(capacity,129)*8*320*4` bytes as `kv_cache_bytes` with
-`kv_type = "f32"`. The internal snapshot trait label is inert; snapshots are
-rejected. `reset()` clears both caches; `rewind(pos)` replays the retained token
-prefix from position 0.
+`kv_type = "f32"`. `Mimo2Runner::kv_type()` truthfully returns `KvCacheType::F32`
+(an internal variant not selectable via `--kv-type`, which still accepts only
+`f16`/`int8`); dense `KvCache`/GPU paths reject the f32 variant explicitly.
+Snapshots are rejected (`snapshot_kv_prefix` returns `UnsupportedFeature`);
+`reset()` clears both caches and `rewind(pos)` replays the retained token prefix
+from position 0.
 
 ## Tokenizer and chat
 
@@ -165,8 +187,14 @@ The embedded chat template is rendered through `minijinja` with a custom `tojson
 filter that reproduces Python `json.dumps` semantics (`ensure_ascii`, `indent`,
 `separators`, `sort_keys`, default `", "`/`": "` separators, insertion-order keys,
 literal UTF-8 when `ensure_ascii=false`, no HTML escaping, lowercase
-`\uXXXX`/surrogate escapes when `ensure_ascii=true`). The `minijinja`
-`preserve_order` feature keeps object key insertion order. The template renders
+`\uXXXX`/surrogate escapes when `ensure_ascii=true`, Python bool-as-int indent
+`true` -> 1 space / `false` -> 0 spaces, `none`/`undefined` -> compact). The
+`tojson` override is deliberately registered for **all** minijinja chat templates
+(not only `mimo2`): its no-argument defaults are Python `json.dumps` defaults
+(`ensure_ascii=true`, literal `<>&'` with no HTML escaping, Python separators) and
+are pinned by a regression test; no other bundled template used `tojson` before the
+override. The `minijinja` `preserve_order` feature keeps object key insertion
+order. The template renders
 `<|im_start|>role\n...<|im_end|>` turns, a leading system tools block
 (`<tools>\n{json}\n</tools>`), assistant `<think>reasoning</think>content` plus
 `<tool_call><function=NAME>...` blocks, and generation prompt
@@ -236,30 +264,90 @@ Always-run tests (no real checkpoint required):
   - quantized synthetic model (hidden 256, 3 layers: full dense + 2 sliding MoE)
     with Q8_0 attention/embeddings/dense FFN, Q3_K expert gate/up, Q4_K (layer 1)
     and Q5_K (layer 2) expert down, F32 norms/sinks/router; validates inventory,
-    runs prefill/token/rewind deterministically, and checks `validate_tensors`
-    rejects missing/extra tensors, wrong shapes, non-F32 where F32 is required,
-    mismatched expert gate/up types and non-block-aligned matrix rows;
+    runs prefill/token/rewind deterministically, compares every position against a
+    dequantized F32 twin (max abs logit difference **0**, argmax identical), and
+    checks `validate_tensors` rejects missing/extra tensors, wrong shapes, non-F32
+    where F32 is required, mismatched expert gate/up types and non-block-aligned
+    matrix rows;
+  - independent expert-slicing oracle: a zero-attention two-layer MoE fixture
+    (hidden 512, expert width 256, so gate/up row stride `expert*ff` differs from
+    down row stride `expert*hidden`; Q3_K gate/up + Q4_K/Q5_K down; router/bias
+    selects all four experts across four tokens) is compared token-by-token
+    against a test-local f64 reference that explicitly slices expert rows; each of
+    the four experts is then perturbed in both layers and re-checked (all four
+    perturbations change outputs and still match the reference);
+  - `Mimo2Runner::new` rejects invalid hand-built configs (zero KV heads,
+    non-dividing head counts, oversized/odd rotary dims, mismatched sliding span,
+    invalid expert counts, non-finite eps/value scale) with `Inference` errors;
   - chat template render + tokenizer encode match all four golden scenarios
     (France 19, no-think 21, tools 92, assistant history 36 ids) using a sparse
     4.4 KiB tokenizer fixture (227 token strings + 177 merges in original rank
     order extracted from the full checkpoint vocabulary);
   - content-part/media marker rendering and undefined `enable_thinking` behavior;
   - `loki inspect` reports `mimo2` loadable; truncated GGUF is rejected early by
-    `Engine::load`.
+    `Engine::load`; a minimal synthetic `mimo2` GGUF without architecture keys
+    proves `Engine::load` rejects every deferred option before metadata/tensor
+    validation and reaches strict metadata validation with valid options;
+  - `loki-gguf` unit test covers `GgufFile::open_header_only` (parses metadata and
+    tensor descriptors from a payload-truncated file while full `open` rejects it).
 - `chat.rs` unit tests cover the Python-compatible `tojson` filter (ordering,
   UTF-8, ASCII escaping, surrogate pairs, control characters, no HTML escaping,
-  sort_keys, separators, indentation, unknown kwargs) and template tools rendering.
+  sort_keys, separators, `none`/bool-as-int/positional indent, unknown kwargs),
+  the deliberate no-argument Python defaults on a non-mimo
+  template (`ensure_ascii=true`, literal `<>&'`), and template tools rendering.
 - `generate.rs` unit tests cover deferred-option rejection for `mimo2`.
 - `loki-cli` unit test covers the explicit `--gpu-layers` guard for `mimo2` and
   `qwen4exp`.
 
-Env-gated real-checkpoint tests in `crates/loki-engine/tests/mimo2.rs` run only
-when `LOKI_MIMO2_MODEL` names a file of exactly 151,608,437,152 bytes (otherwise
-they print a skip line and return): metadata/tensor validation, `ModelInfo.mimo2`
-summary, `kv_type = "f32"`, NextN warning, chat/tokenizer golden prompts, a short
-4-token greedy France run with timing/output logged, and deferred-option rejection
-plus `Device::Auto -> cpu (mimo2)`. No real-checkpoint performance numbers are
-claimed until the full file is available and those tests are run.
+Env-gated real-checkpoint tests in `crates/loki-engine/tests/mimo2.rs`:
+
+- **Header-only test** (`mimo2_real_header_metadata_inventory_tokenizer_and_options`)
+  runs whenever `LOKI_MIMO2_MODEL` names a readable file whose GGUF header/tensor
+  directory parses via `GgufFile::open_header_only` (the final file or a
+  header-complete `.incomplete` download; skipped with a message only when the
+  variable is unset/unreadable or the header is unparsable). It asserts the raw
+  general + 22 `mimo2.*` metadata values (including eps 1e-6 vs 1e-5 and theta 1e7
+  vs 5e6 divergences), 51-entry schedule/KV arrays, the 508-tensor directory
+  (exact dtype histogram Q8_0 119 / F32 248 / Q3_K 94 / Q4_K 45 / Q5_K 2 and
+  sample shapes/types) via `validate_tensor_directory`, raw tokenizer metadata,
+  `Mimo2Config` summary, real tokenizer/chat-template golden prompts, and
+  deferred-option rejection + `Device::Auto` acceptance via
+  `validate_mimo2_options`. On a partial file it also asserts full
+  `validate_tensors` fails the payload range check; on the complete file it
+  asserts `validate_tensors` succeeds.
+- **Complete-file tests** run only when the file is exactly 151,608,437,152 bytes
+  (otherwise print a skip line): metadata/tensor validation with `Engine::load`,
+  `ModelInfo.mimo2` summary, `kv_type = "f32"`, NextN warning, chat/tokenizer
+  golden prompts, a short 8-token greedy France run (thinking off) with first-token
+  top-k logprobs + timing/output logged and an assertion that the decoded answer
+  contains `Paris`, and deferred-option rejection plus
+  `Device::Auto -> cpu (mimo2)`.
+
+**Measured real-checkpoint results (complete 151,608,437,152-byte file):**
+
+- Header-only test passed on a 149,610,352,396-byte `.incomplete` prefix during the
+  download (header/tensor directory + real tokenizer/chat goldens + option checks)
+  and again on the complete file; complete file also passes full payload byte-range
+  `validate_tensors`.
+- Complete-file real tests passed (debug build): `mimo2_france_greedy_sanity` with
+  the thinking-off France prompt produced tokens `[59604]`, decoded text `"Paris"`,
+  finish `Stop`, first-token logprob -0.000557 (runner-up token 334 at -8.39),
+  elapsed 280.9 s with a cold 141 GiB file (includes prompt prefill + one decode
+  forward); metadata/summary/chat-golden and deferred-option tests passed.
+- Release CLI on the real file: `loki inspect --json` 1.37 s (`loadable: true`, 508
+  tensors, 151,602,456,064 tensor bytes, 309,766,601,088 params);
+  `loki info --device cpu` 0.38 s (`backend: cpu (mimo2)`, `kv_type: f32`,
+  `kv_cache_bytes: 429,004,800`, `rms_eps: 0.000001`, `rope_freq_base: 1e7`,
+  NextN warning, full `mimo2` summary); `loki tokenize "Paris"` -> `[59604]`;
+  `loki run --device cpu --ctx-size 128 --messages <France chat> --no-thinking
+  --greedy --max-tokens 1 --raw` printed `Paris` (21-token chat prompt prefill
+  136.9 s cold disk, 0.2 tok/s, decode stat 3.9 ms). This is a single cold
+  correctness sanity run, not a steady-state throughput benchmark; no warm-cache
+  tok/s claim is made for the 141 GiB file.
+
+Expected performance in steady state (warm OS cache) remains the honest estimate
+above (~1-3 tok/s warm, ~0.5-1 tok/s cold-ish); no claim beyond the measured
+single cold run is made.
 
 ## Performance and memory expectations
 

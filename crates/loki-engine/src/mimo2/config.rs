@@ -146,12 +146,6 @@ fn req_f32(gguf: &GgufFile, key: &str) -> Result<f32, EngineError> {
         .ok_or_else(|| invalid(key, "expected a finite number"))
 }
 
-fn req_bool(gguf: &GgufFile, key: &str) -> Result<bool, EngineError> {
-    req_key(gguf, key)?
-        .as_bool()
-        .ok_or_else(|| invalid(key, "expected a boolean"))
-}
-
 fn req_u64_array(gguf: &GgufFile, key: &str) -> Result<Vec<u64>, EngineError> {
     let arr = req_key(gguf, key)?
         .as_array()
@@ -235,11 +229,19 @@ pub struct Mimo2Summary {
 }
 
 /// Metadata keys required and validated for the implemented checkpoint layout
-/// (22 `mimo2.*` architecture keys, 10 tokenizer keys, and the architecture /
-/// type keys). Optional general/quantizer metadata and keys from other
-/// namespaces (for example `caliper.*`, sampling or split-file keys) are
-/// ignored; unknown `mimo2.*` keys are rejected because they may affect
-/// geometry or semantics.
+/// (22 `mimo2.*` architecture keys, 8 tokenizer keys, and the architecture /
+/// type keys). Optional `tokenizer.ggml.add_bos_token` and
+/// `tokenizer.ggml.add_eos_token` default to false when absent. Optional
+/// general/quantizer metadata and keys from other namespaces (for example
+/// `caliper.*`, sampling or split-file keys) are ignored; unknown `mimo2.*`
+/// keys are rejected because they may affect geometry or semantics (the
+/// reference checkpoint header carries exactly the 22 keys below and no
+/// vision/audio architecture keys).
+///
+/// Note on reference-config divergences: the GGUF metadata is authoritative
+/// for this checkpoint, so RMS epsilon is validated as 1e-6 (not the 1e-5
+/// value in an older published model config) and RoPE theta as 1e7 on full
+/// layers (not the older 5e6 config default); sliding-window RoPE theta is 1e4.
 const REQUIRED_METADATA_KEYS: &[&str] = &[
     "general.architecture",
     "general.type",
@@ -272,8 +274,6 @@ const REQUIRED_METADATA_KEYS: &[&str] = &[
     "tokenizer.ggml.merges",
     "tokenizer.ggml.eos_token_id",
     "tokenizer.ggml.padding_token_id",
-    "tokenizer.ggml.add_bos_token",
-    "tokenizer.ggml.add_eos_token",
     "tokenizer.chat_template",
 ];
 
@@ -290,7 +290,7 @@ impl Mimo2Config {
         }
 
         let required_keys: BTreeSet<&str> = REQUIRED_METADATA_KEYS.iter().copied().collect();
-        if required_keys.len() != 34 {
+        if required_keys.len() != 32 {
             return Err(EngineError::Inference(
                 "mimo2 metadata validation table is inconsistent".into(),
             ));
@@ -357,6 +357,9 @@ impl Mimo2Config {
         let _ = req_usize_exact(gguf, "mimo2.attention.value_length", V_HEAD_DIM)?;
         let rope_dim = req_usize_exact(gguf, "mimo2.rope.dimension_count", ROTARY_DIM)?;
 
+        // RMS epsilon and RoPE theta are GGUF-authoritative: the checkpoint
+        // stores 1e-6 and 1e7/1e4 even where older published model configs
+        // used 1e-5 or 5e6 (see the module metadata note above).
         let rms_eps = req_f32(gguf, "mimo2.attention.layer_norm_rms_epsilon")?;
         if (rms_eps - RMS_EPS).abs() > 1e-9 {
             return Err(unsupported(format!(
@@ -484,9 +487,17 @@ impl Mimo2Config {
             req_usize_exact(gguf, "tokenizer.ggml.eos_token_id", EOS_TOKEN as usize)? as u32;
         let pad_token_id =
             req_usize_exact(gguf, "tokenizer.ggml.padding_token_id", PAD_TOKEN as usize)? as u32;
-        if req_bool(gguf, "tokenizer.ggml.add_bos_token")?
-            || req_bool(gguf, "tokenizer.ggml.add_eos_token")?
-        {
+        // add_bos_token / add_eos_token are optional tokenizer keys: missing
+        // means false (matching the tokenizer loader); true is rejected.
+        let opt_bool = |key: &str| -> Result<bool, EngineError> {
+            match gguf.get(key) {
+                Some(value) => value
+                    .as_bool()
+                    .ok_or_else(|| invalid(key, "expected a boolean")),
+                None => Ok(false),
+            }
+        };
+        if opt_bool("tokenizer.ggml.add_bos_token")? || opt_bool("tokenizer.ggml.add_eos_token")? {
             return Err(unsupported(
                 "tokenizer.ggml.add_bos_token/add_eos_token: only false/false is supported",
             ));
@@ -668,8 +679,15 @@ impl Mimo2Config {
         }
     }
 
-    /// Validate every expected tensor name, shape and storage type exactly.
-    pub fn validate_tensors(&self, gguf: &GgufFile) -> Result<(), EngineError> {
+    /// Validate every expected tensor name, shape and storage type against
+    /// the parsed tensor directory without checking payload byte ranges.
+    ///
+    /// This is the header-only counterpart of [`Self::validate_tensors`],
+    /// usable on an in-progress checkpoint whose tensor payload is not yet
+    /// fully present (for example via `GgufFile::open_header_only`). It still
+    /// requires the exact expected tensor inventory, shapes, storage rules
+    /// and expert gate/up type equality.
+    pub fn validate_tensor_directory(&self, gguf: &GgufFile) -> Result<(), EngineError> {
         let expected = self.expected_tensors();
         let mut seen = BTreeSet::new();
         for info in gguf.tensors() {
@@ -730,7 +748,6 @@ impl Mimo2Config {
                     ty: format!("{:?}", info.ty),
                 });
             }
-            validate_tensor_in_file(gguf, info)?;
             seen.insert(info.name.clone());
         }
         for name in expected.keys() {
@@ -766,6 +783,16 @@ impl Mimo2Config {
                     gt, ut
                 )));
             }
+        }
+        Ok(())
+    }
+
+    /// Validate every expected tensor name, shape, storage type and payload
+    /// byte range against the file length.
+    pub fn validate_tensors(&self, gguf: &GgufFile) -> Result<(), EngineError> {
+        self.validate_tensor_directory(gguf)?;
+        for info in gguf.tensors() {
+            validate_tensor_in_file(gguf, info)?;
         }
         Ok(())
     }
@@ -1110,11 +1137,13 @@ pub(crate) mod tests {
         let cfg = Mimo2Config::from_gguf(&gguf).unwrap();
         assert_eq!(cfg.name, "MiMo V2.6 Flash MOPD");
         assert_eq!(cfg.file_type, Some(12));
-        // Optional general/quantizer metadata may be absent.
+        // Optional general/quantizer/tokenizer metadata may be absent.
         for key in [
             "general.name",
             "general.file_type",
             "general.quantization_version",
+            "tokenizer.ggml.add_bos_token",
+            "tokenizer.ggml.add_eos_token",
         ] {
             let gguf = synthetic_gguf(&[], Some(key), None);
             let cfg = Mimo2Config::from_gguf(&gguf).unwrap();
@@ -1128,6 +1157,19 @@ pub(crate) mod tests {
                 assert_eq!(cfg.quantization_version, None);
             }
         }
+        // A present non-boolean add_bos_token/add_eos_token value is invalid.
+        let gguf = synthetic_gguf(
+            &[],
+            None,
+            Some((
+                "tokenizer.ggml.add_bos_token",
+                Value::String("false".into()),
+            )),
+        );
+        assert!(matches!(
+            Mimo2Config::from_gguf(&gguf),
+            Err(EngineError::InvalidMetadata { key, .. }) if key == "tokenizer.ggml.add_bos_token"
+        ));
     }
 
     #[test]
@@ -1172,6 +1214,8 @@ pub(crate) mod tests {
             ("mimo2.rope.freq_base", Value::F32(5.0e6)),
             ("mimo2.rope.freq_base_swa", Value::F32(1.0e6)),
             ("mimo2.rope.dimension_count", Value::U32(32)),
+            // GGUF metadata stores 1e-6; the older published reference config
+            // value 1e-5 is intentionally rejected.
             ("mimo2.attention.layer_norm_rms_epsilon", Value::F32(1e-5)),
             ("mimo2.attention.value_scale", Value::F32(0.8)),
             ("mimo2.attention.sliding_window", Value::U32(64)),
@@ -1327,16 +1371,15 @@ pub(crate) mod tests {
 
     #[test]
     fn rejects_unknown_architecture_namespaced_metadata() {
-        let gguf = synthetic_gguf(
-            &[("mimo2.future_geometry_flag", Value::Bool(true))],
-            None,
-            None,
-        );
-        match Mimo2Config::from_gguf(&gguf) {
-            Err(EngineError::UnsupportedFeature(msg)) => {
-                assert!(msg.contains("mimo2.future_geometry_flag"))
+        // The GGUF header is authoritative and carries exactly the 22 keys in
+        // REQUIRED_METADATA_KEYS (no `mimo2.vision.*` or other optional
+        // architecture namespace keys); unknown `mimo2.*` keys are rejected.
+        for key in ["mimo2.future_geometry_flag", "mimo2.vision.head_count"] {
+            let gguf = synthetic_gguf(&[(key, Value::Bool(true))], None, None);
+            match Mimo2Config::from_gguf(&gguf) {
+                Err(EngineError::UnsupportedFeature(msg)) => assert!(msg.contains(key)),
+                other => panic!("expected unknown architecture key rejection, got {other:?}"),
             }
-            other => panic!("expected unknown architecture key rejection, got {other:?}"),
         }
     }
 
