@@ -217,6 +217,48 @@ pub struct Qwen4ExpConfig {
     pub quantization_version: Option<u32>,
 }
 
+/// Upper bound accepted for `--moe-expert-cache-mib` on the `qwen4exp` GPU
+/// runner (applies to CPU-only builds for option validation too).
+pub const MAX_QWEN4_EXPERT_CACHE_MIB: u64 = 131_072;
+
+/// Reported GPU/hybrid memory layout of the `qwen4exp` wgpu runner.
+///
+/// The runner is a hybrid: Q8_0/F32 dense weights, recurrent/attention state
+/// and a VRAM-resident routed-expert cache live on the GPU, while the 14 GiB
+/// PLE n-gram table stays in host RAM/mmap and is gathered by the CPU; router
+/// top-k selection, indexer block selection and expert cache eviction are
+/// host-orchestrated. Nothing here claims full-GPU execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Qwen4ExpGpuLayout {
+    /// `"wgpu hybrid"`.
+    pub backend: String,
+    /// Selected wgpu adapter name.
+    pub adapter: String,
+    /// wgpu device type label (for example `DiscreteGpu`).
+    pub device_type: String,
+    /// wgpu backend label (for example `Vulkan`).
+    pub api: String,
+    /// Always false for the hybrid runner.
+    pub full_gpu: bool,
+    /// Always true for this runner.
+    pub hybrid: bool,
+    /// Bytes of dense (non-routed-expert) weights resident in VRAM.
+    pub dense_vram_bytes: u64,
+    /// Bytes of the VRAM routed-expert cache (all layers).
+    pub expert_cache_bytes: u64,
+    /// Number of expert slots in the VRAM cache.
+    pub expert_cache_slots: usize,
+    /// Bytes per expert cache slot (gate + up + down for the largest layer).
+    pub expert_slot_bytes: u64,
+    /// Total routed-expert weight bytes in the checkpoint (served from host
+    /// mmap/RAM on cache misses and uploaded into a VRAM slot).
+    pub routed_expert_bytes_total: u64,
+    /// Implementation-defined GPU kernels / data placement.
+    pub gpu_ops: Vec<String>,
+    /// Operations kept on the CPU (host orchestration or host-resident data).
+    pub cpu_ops: Vec<String>,
+}
+
 /// Condensed architecture summary included in engine model info.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Qwen4ExpSummary {
@@ -238,6 +280,10 @@ pub struct Qwen4ExpSummary {
     pub indexer_heads: usize,
     pub indexer_budget: usize,
     pub context_length: usize,
+    /// Present when the wgpu hybrid runner is active; absent for the CPU
+    /// runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<Qwen4ExpGpuLayout>,
 }
 
 /// Metadata keys required and validated for the implemented checkpoint layout
@@ -805,6 +851,7 @@ impl Qwen4ExpConfig {
             indexer_heads: self.indexer_heads,
             indexer_budget: self.indexer_budget,
             context_length: self.context_length,
+            gpu: None,
         }
     }
 

@@ -1,11 +1,16 @@
 # Qwen4-35B-A3B (`qwen4exp`) CPU backend
 
-Status: **CPU-only inference implemented** in `crates/loki-engine/src/qwen4exp/`.
-The model loads from a Qwen4-35B-A3B GGUF checkpoint with `general.architecture = qwen4exp`,
+Status: **CPU backend implemented** in `crates/loki-engine/src/qwen4exp/`. The
+model loads from a Qwen4-35B-A3B GGUF checkpoint with `general.architecture = qwen4exp`,
 validates all metadata and tensor layouts, and runs greedy/sampled text generation on the
-existing CPU quantization kernels. GPU execution, hybrid offload, MTP/next-token drafting,
-paged KV, slot snapshots, speculative decoding, and vision are deferred; the loader rejects
-those options explicitly instead of silently ignoring them.
+existing CPU quantization kernels. A wgpu/WGSL **hybrid GPU runner** for the same
+architecture lives in `crates/loki-engine/src/qwen4exp/gpu.rs` (dense weights, recurrent/
+attention state and a VRAM routed-expert cache on the GPU; PLE n-gram table and small
+routing/selection steps on the CPU) and is documented in
+[`QWEN4EXP_GPU.md`](QWEN4EXP_GPU.md); `--device cpu` preserves this CPU path
+bit-identically. MTP/next-token drafting, partial per-layer offload, paged KV, slot
+snapshots, speculative decoding, and vision are still deferred; the loader rejects those
+options explicitly instead of silently ignoring them.
 
 ## Geometry and schedule
 
@@ -148,8 +153,13 @@ tokens, matching the reference prompt token count; the Eiffel prompt below rende
 ## Engine and CLI integration
 
 - `Engine::load` probes `general.architecture = qwen4exp` before the legacy configuration
-  parser, validates metadata and tensors, and builds `Qwen4ExpRunner` slots. `Device::Auto`
-  resolves to the CPU backend with the label `cpu (qwen4exp)`.
+  parser, validates metadata and tensors, and builds `Qwen4ExpRunner` slots for the CPU
+  path. `Device::Cpu` (and `--gpu-layers 0`) select the CPU runner with label
+  `cpu (qwen4exp)`. `Device::Gpu` and `Device::Auto` select the wgpu hybrid runner when
+  the `gpu` feature is compiled and a matching adapter is visible (`Device::Auto` falls
+  back to the CPU runner on machines without an adapter); its label, VRAM layout and
+  operation coverage are reported through `ModelInfo.backend` and
+  `ModelInfo.qwen4exp.gpu` and documented in [`QWEN4EXP_GPU.md`](QWEN4EXP_GPU.md).
 - Canonical Qwen4-35B-A3B **legacy v3 containers** (`.ninfer`) load directly: `loki-formats`
   parses the container header/metadata, synthesizes the same GGUF metadata (tokenizer and chat
   template come from embedded container resources) and maps/transforms the 912 tensors into a
@@ -173,15 +183,18 @@ tokens, matching the reference prompt token count; the Eiffel prompt below rende
   same loader with its default CPU-capable options (`/health`, `/props` and
   `/v1/chat/completions` were smoke-tested: the France chat request returns `Paris` with
   `finish_reason: stop`).
-- Deferred features fail fast with `EngineError::UnsupportedFeature` naming the flag:
-  `--device gpu`, `--gpu-layers N` with `N > 0`, `--gpu-layers auto`, explicit
-  `--gpu-layers all` on the CLI/serve commands (the implicit all-layers default is inert for
-  the CPU backend), `--kv-type int8` (the runner always uses f32 KV), `--kv-page-dir` /
+- Deferred features still fail fast with `EngineError::UnsupportedFeature` naming the
+  flag: `--kv-type int8` (the runner always uses f32 KV), `--kv-page-dir` /
   `--kv-pool-mib` / `--kv-page-kib`, `--prompt-cache-dir`, `--speculative auto|prompt|draft`
-  or `--draft-model`, GPU MoE cache/format/fast-path options, `--vram-budget-mib` and
-  non-default GPU weight formats. `EngineOptions` callers that leave `gpu_layers` at its
-  `All` default are treated as unspecified; `Auto` and `Fixed(n > 0)` are always rejected.
-  Slot snapshot APIs and speculative verification also return clear unsupported errors.
+  or `--draft-model`, GPU MoE expert format/fast-path flags, non-default GPU weight
+  formats, partial GPU layer offload (`--gpu-layers N` with `1 <= N < 40`), and the
+  snapshot/speculative-verification APIs. On the CPU-only path (`--device cpu` or
+  `--gpu-layers 0`), GPU options such as `--gpu-layers auto`/`N > 0`, explicit
+  `--vram-budget-mib` and `--moe-expert-cache-mib` are also rejected. On the wgpu hybrid
+  path `--vram-budget-mib` and `--moe-expert-cache-mib` are validated instead (see
+  [`QWEN4EXP_GPU.md`](QWEN4EXP_GPU.md)). `EngineOptions` callers that leave `gpu_layers`
+  at its `All` default on a CPU device keep the CPU runner; `Device::Auto` with `All`
+  picks the GPU when available.
 
 ## Slot state
 
@@ -251,8 +264,12 @@ default workspace run stays self-contained):
   and share 22 initial tokens with the f32 CPU path, while keeping the GDN recurrent state in
   fp16 moves its first divergence to token 22. The divergence is therefore at a
   precision-sensitive near-tie rather than a structural mismatch;
-- deferred-option rejection (GPU device, int8 KV, `Fixed(n > 0)`, `Auto`, paged KV,
-  snapshots, speculative, MoE format, VRAM budget) and `Device::Auto -> cpu (qwen4exp)`.
+- deferred-option rejection on the CPU path (int8 KV, `Fixed(n > 0)`, `Auto`
+  layers, paged KV, snapshots, speculative, MoE format, VRAM budget), GPU-path
+  option validation and `Device::Auto` resolution (GPU hybrid when an adapter is
+  visible, CPU fallback otherwise); the real GPU smoke/speed test and synthetic
+  GPU-vs-CPU parity test live in the same file and are described in
+  [`QWEN4EXP_GPU.md`](QWEN4EXP_GPU.md).
 
 The measured CPU results on this machine (Windows 11, Ryzen 9 7950X, 96 GiB RAM, 12 worker
 threads, `target/release/loki.exe`) are in the next section.
@@ -281,17 +298,20 @@ of this single socket. Prefill processes prompt tokens sequentially (no cross-to
 batching), so its per-token cost is similar to decode until the output head and attention
 costs shift the balance. First-touch page faults from disk dominate unscientific first runs;
 the cold numbers above are reported for honesty, and the warm numbers are the steady-state
-CPU result. No GPU or hybrid numbers are claimed for this architecture.
+CPU result. The wgpu hybrid GPU runner's measured GPU vs CPU numbers are reported separately
+in [`QWEN4EXP_GPU.md`](QWEN4EXP_GPU.md).
 
 ## Limits and deferred work
 
-- GPU/hybrid execution, WGSL kernels and expert caching for this architecture are not
-  implemented; all such options are rejected at load.
+- GPU/hybrid execution is implemented as the wgpu/WGSL hybrid runner documented in
+  [`QWEN4EXP_GPU.md`](QWEN4EXP_GPU.md) (dense weights, recurrent/attention state and a
+  VRAM routed-expert cache on the GPU; 14 GiB PLE table lookup and small routing/selection
+  steps on the CPU). Partial per-layer offload (`1 <= N < 40`) is not implemented.
 - MTP/nextn block 40 is parsed and validated but not executed; speculative decoding and
   drafting are rejected.
 - Vision/mmproj input and image tokens are ignored (vision is deferred).
 - Paged KV, slot snapshots/persistent prompt caches and int8 KV are not implemented for this
-  architecture; the CPU runner uses an in-memory f32 KV cache.
+  architecture; the runners use an in-memory f32 KV cache.
 - Sparse indexer selection beyond the 2048-token dense-equivalent range is covered by unit
   tests (selection, causality, tail handling) but has not been benchmarked on a real
   long-context prompt; the f32 CPU path is expected to be slow at long contexts because

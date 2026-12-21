@@ -37,7 +37,7 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
 
 ### Engine & models
 - **Native GGUF** (mmap-backed) with validation — dense **`llama`, `mistral`, `qwen2`, `qwen3`** and
-  MoE **`qwen3moe`, `mixtral`**, plus **`qwen4exp`** (Qwen4-35B-A3B, CPU backend),
+  MoE **`qwen3moe`, `mixtral`**, plus **`qwen4exp`** (Qwen4-35B-A3B, CPU and wgpu hybrid GPU backend),
   **`mimo2`** (hybrid sliding-window/full-attention MoE, CPU backend), **`glm5-next`**
   (GLM-5.3-Flash, CPU backend; split GGUF shard sets) and **`minimaxm31_sakura`**
   (MiniMax-M3.1-Flash, CPU backend, including split GGUF shard sets). Unsupported
@@ -133,18 +133,30 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
 - **Speculative decoding** (opt-in, greedy): prompt-lookup n-grams plus an optional draft GGUF
   model (tokenizer-compatible), adaptive cost gate, batched verification on CPU/GPU/hybrid.
   Disabled automatically for constrained/logprobs/bias requests.
-- **Qwen4-35B-A3B (`qwen4exp`) CPU backend:** validation of the required geometry/schedule/
+- **Qwen4-35B-A3B (`qwen4exp`) CPU and wgpu hybrid GPU backends:** validation of the required geometry/schedule/
   tokenizer metadata and the 912-tensor inventory (including full byte-range bounds; optional
   auxiliary/split keys are ignored and unknown `qwen4exp.*` keys rejected);
   30 gated-delta-rule linear-attention layers + 10 indexed sparse-attention layers (partial
   RoPE, 4-head indexer, top-512 compressed blocks), 4-stream hyper-connections, 16-head hashed
   n-gram PLE table (Q5_0 in GGUF or Q8_0 from legacy v3 containers), 256-expert top-8 + shared MoE
-  over Q4_K/Q5_K/Q6_K, BF16 indexer/PLE
+  over Q4_K/Q5_K/Q6_K (plus Q8_0/F32 fixture weights), BF16 indexer/PLE
   projections, Qwen4 pre-tokenizer and native chat rendering with template-compatible JSON for
   tools/tool calls, and f32 per-slot recurrent/KV/indexer/PLE state reported as `f32` KV.
-  GPU/hybrid execution, MTP drafting, paged KV, snapshots, int8 KV and vision are deferred and
-  rejected with clear errors (explicit `--gpu-layers all|auto|N>0` included); see
-  [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md).
+  The wgpu/WGSL **hybrid GPU runner** (`--device gpu|auto`, `--gpu-layers all|auto|N>=40`, default
+  on machines with an adapter) executes embedding, hyper-connections, GDN recurrence, QSA
+  attention/indexer, PLE projections, shared expert and rank-batched raw Q4_K/Q5_K/Q6_K/Q8_0
+  routed experts on the GPU through VRAM-resident dense weights, f32 state and an
+  LRU routed-expert VRAM cache (`--moe-expert-cache-mib` / `--vram-budget-mib`); the 14.08 GB
+  PLE n-gram table stays in host RAM/mmap and is gathered on the CPU together with router
+  top-k selection, indexer block selection and cache scheduling. Measured on the RTX 4080:
+  warm France decode **24–32 tok/s** vs ~9.4 CPU, 15-token Eiffel decode **~16–19 tok/s** vs
+  8–10 CPU, with identical greedy tokens (single-run range; isolated clean runs vs shared-GPU
+  caveat); full coverage, layout, caveats and limits are in
+  [`docs/QWEN4EXP_GPU.md`](docs/QWEN4EXP_GPU.md). `--device cpu` keeps this CPU backend
+  unchanged. MTP drafting, partial per-layer offload (`N < 40`), paged KV, snapshots, int8
+  KV and vision remain deferred and rejected with clear errors; see
+  [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) and
+  [`docs/QWEN4EXP_GPU.md`](docs/QWEN4EXP_GPU.md).
 - **`minimaxm31_sakura` (MiniMax-M3.1-Flash) CPU backend:** split Q3_K_M GGUF support (1188
   tensors across 5 shards; F32 595 / Q3_K 355 / Q4_K 232 / Q5_K 5 / Q6_K 1), strict
   `minimax-m3.*` metadata and tensor-inventory validation, 60 layers of MSA sparse indexed
@@ -262,7 +274,8 @@ context, and host load. Full tables and methodology are in [`docs/`](docs/).
 | Paged KV streamed mode (Qwen2.5 GPU, 64 tok) | **10.65 → 8.35 ms/token** (+27.5%) | Gen5 multi-block container (Auto: 64 KiB pages → `OverlappedFile`) |
 | Paged KV 4 KiB pages (Auto → `IoLink`) | **957 / 1,136 MiB/s** container read/write | restores single-block pipeline (vs 523 / 178 MiB/s multi-block-only) |
 | Gen5 NVMe (64 KiB paged I/O) | **up to 5.9×** over the 4 KiB wave baseline | 1 MiB × 4-thread sequential read **13.7 GiB/s** |
-| Qwen4-35B-A3B (`qwen4exp`) CPU, 40 layers, 64-token greedy | **~8.8 tok/s decode · ~7.0 tok/s prefill** (warm OS cache; cold first touch ~1 tok/s) | single slot, f32 state, sequential prefill; MTP/GPU deferred; details in [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) |
+| Qwen4-35B-A3B (`qwen4exp`) CPU, 40 layers, 64-token greedy | **~8.8 tok/s decode · ~7.0 tok/s prefill** (warm OS cache; cold first touch ~1 tok/s) | single slot, f32 state, sequential prefill; MTP deferred; details in [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) |
+| Qwen4-35B-A3B (`qwen4exp`) **wgpu hybrid GPU** (RTX 4080 16 GB, 40 layers), single-run warm-OS-cache | France warm cache: prefill **~32–37 tok/s**, decode **~24–32 tok/s** (31–41 ms); Eiffel 15-token decode **~16–19 tok/s** (53–61 ms/tok) vs **~8–10 tok/s** CPU; France cold cache: prefill ~8–9 tok/s, decode ~14 tok/s | dense 2.89 GiB + 8.21 GiB expert cache (3731 slots) in VRAM, 19.08 GiB routed experts host mmap, 14.08 GB PLE table host RAM; output tokens identical to CPU; GPU only, no full-GPU claim; single-run range and shared-GPU caveat in [`docs/QWEN4EXP_GPU.md`](docs/QWEN4EXP_GPU.md) |
 | GLM-5.3-Flash (`glm5-next`) CPU, 45 layers, 137.4 GiB split Q3_K_XL | load **0.26-0.28 s**; raw 1-token prompt forward **6.3-7.3 s** warm (23.8 s one diagnostic); 17-token chat prefill **53.4 s** (3.1 s/token avg), following warm forward ~**0.7-1.4 s**; 19-token R1 chat prompt **81.9 s** cold / **36.3 s** warm prefill and 24-token France prompt **18.4 s** warm (4-token reasoning prefix `The user is asking`) | single slot, f32 recurrent/latent state, sequential prefill, demand-paged split GGUF shards; MTP/GPU deferred; raw `Hi` predicts `[gMASK]` while chat prompts generate `The user is asking`; real-weight parity and single-run measurements in [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md) |
 | `minimaxm31_sakura` (MiniMax-M3.1-Flash) Q3_K_M split (203.5 GB), CPU, 5-token prompt + greedy decode | **13.7 s warm / 60.1 s cold-ish** total; decode **~1.2 tok/s warm (~0.36 tok/s cold-ish)** from 7.7 s/48.9 s prompt | single slot, f16 K/V, raw expert cache disabled (`--moe-expert-cache-mib 0`); ~13.3 GB active reads/token, 203.5 GB disk-bound; first 3 greedy tokens ` a ___ of` match pinned reference runtime; details in [`docs/MINIMAX_M3_CPU.md`](docs/MINIMAX_M3_CPU.md) |
 
@@ -404,6 +417,7 @@ flowchart LR
 | [`docs/PACKAGING.md`](docs/PACKAGING.md) | Native installer/Packaging builds, signing, notarization |
 | [`docs/RESEARCH_TRILLION_SCALE.md`](docs/RESEARCH_TRILLION_SCALE.md) | Feasibility of 150+ tok/s at trillion-parameter scale on consumer hardware |
 | [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) | Qwen4-35B-A3B (`qwen4exp`) CPU backend: metadata/tensor validation, math, state, parity and measured performance |
+| [`docs/QWEN4EXP_GPU.md`](docs/QWEN4EXP_GPU.md) | Qwen4-35B-A3B (`qwen4exp`) wgpu/WGSL hybrid GPU backend: coverage, VRAM/host layout, options, design, parity tests, measured speed and remaining TODOs |
 | [`docs/MINIMAX_M3_CPU.md`](docs/MINIMAX_M3_CPU.md) | `minimaxm31_sakura` (MiniMax-M3.1-Flash) CPU backend: split GGUF inventory, MSA/MoE math, state, expert cache, tokenizer/chat/tools, parity and measured performance |
 | [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md) | `mimo2` (hybrid sliding-window/full-attention MoE) CPU backend: metadata/tensor validation, math, state, chat/tokenizer goldens, limits |
 | [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md) | GLM-5.3-Flash (`glm5-next`) CPU backend: split-shard metadata/tensor validation, KDA/MLA/indexer/mHC/MoE math, state, tokenizer/chat goldens, real-weight parity and measured performance |
@@ -414,8 +428,8 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 875 unit/integration + 2 doctests = 877 tests (2 ignored helpers; real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (114 skip lines)
-LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior (same 877 pass, 114 skip lines)
+cargo test --workspace          # 877 unit/integration + 2 doctests = 879 passed (2 ignored helpers; real-model tests are env-gated, including the qwen4exp wgpu hybrid smoke/speed test via LOKI_QWEN4EXP_MODEL); GPU tests require an adapter (RTX 4080 verified, zero adapter skips), otherwise skip (117 skip lines with --nocapture)
+LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior (same 879 pass, 117 skip lines)
 cargo build --release -p loki-cli
 ```
 
@@ -428,7 +442,7 @@ GPU tests run on the real adapter when available and print skip messages when no
   portability fallbacks and packaging scripts/CI, but native installers on those OSes have not
   been built/tested here yet.
 - **Models:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`
-  (Qwen4-35B-A3B, CPU backend only), `mimo2` (hybrid sliding-window/full-attention MoE, CPU
+  (Qwen4-35B-A3B, CPU and wgpu hybrid GPU backends), `mimo2` (hybrid sliding-window/full-attention MoE, CPU
   backend only), `glm5-next` (GLM-5.3-Flash, CPU backend only, split GGUF shard sets) and
   `minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU backend only, split GGUF shard sets) are
   supported. Additional MoE architectures need dedicated
@@ -449,8 +463,12 @@ GPU tests run on the real adapter when available and print skip messages when no
   8 MiB; `copy` is byte-identical but does not fuse or reorder tensors beyond the standard
   HF→GGUF mapping. Output commits use a unique temp file and atomic replace (force) / no-replace
   hard link (without force). For
-  `qwen4exp`, GPU/hybrid execution, MTP/next-token drafting, paged KV, snapshots, int8 KV and
-  vision are deferred; those options are rejected cleanly at load. For `mimo2` (GGUF-only, no
+  `qwen4exp`, GPU/hybrid execution is implemented as the wgpu hybrid runner (dense weights,
+  f32 state and an LRU routed-expert VRAM cache on the GPU; PLE n-gram table and small
+  routing/selection steps on the CPU — see
+  [`docs/QWEN4EXP_GPU.md`](docs/QWEN4EXP_GPU.md)); MTP/next-token drafting, partial per-layer
+  offload (`--gpu-layers N` with `1 <= N < 40`), paged KV, snapshots, int8 KV and vision
+  remain deferred and rejected cleanly at load. For `mimo2` (GGUF-only, no
   Hugging Face conversion), GPU/hybrid execution, NextN/MTP execution, speculative decoding,
   paged KV, snapshots, int8 KV, MoE cache options and vision/audio input are deferred and rejected
   cleanly at load; its real-checkpoint tests are env-gated (`LOKI_MIMO2_MODEL`): the header-only
@@ -458,8 +476,9 @@ GPU tests run on the real adapter when available and print skip messages when no
   151,608,437,152-byte file's greedy France check returns `Paris` (`[59604]`, stop), with
   release CLI `inspect`/`info`/`tokenize`/`run` verified. That is a single cold correctness run
   (21-token prompt prefill 136.9 s on the 141 GiB file), not a steady-state benchmark; no other
-  real large MoE checkpoint benchmarks are claimed beyond the measured CPU numbers in
-  [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md); other GPU MoE
+  real large MoE checkpoint benchmarks are claimed beyond the single-run CPU/GPU numbers in
+  [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) and
+  [`docs/QWEN4EXP_GPU.md`](docs/QWEN4EXP_GPU.md); other GPU MoE
   numbers are from deterministic synthetic fixtures. See
   [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md) for the `mimo2` synthetic golden parity, validation,
   real-checkpoint evidence and deferred list. For `glm5-next`, GPU/hybrid execution, MTP/NextN
@@ -469,7 +488,8 @@ GPU tests run on the real adapter when available and print skip messages when no
   real-weight layer parity plus the verified raw greedy token (`[gMASK]`) and chat-template
   behavior; details in [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md). No real large MoE
   checkpoint benchmarks are claimed beyond the single-run CPU numbers in
-  [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) and
+  [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md), the single-run hybrid GPU numbers in
+  [`docs/QWEN4EXP_GPU.md`](docs/QWEN4EXP_GPU.md), and
   [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md); other GPU MoE numbers are from deterministic
   synthetic fixtures.
 - **MoE fast path** runs all layers device-routed when the complete expert keyspace is resident in

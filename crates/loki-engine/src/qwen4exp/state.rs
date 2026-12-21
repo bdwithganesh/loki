@@ -158,26 +158,51 @@ impl SlotState {
 
     /// Approximate resident bytes for the state at `capacity` positions.
     pub fn byte_size(&self, cfg: &Qwen4ExpConfig, capacity: usize) -> usize {
-        let mut bytes = 0usize;
-        for state in self.gdn.iter().flatten() {
-            bytes = bytes
-                .saturating_add(state.conv.len() * std::mem::size_of::<f32>())
-                .saturating_add(state.ssm.len() * std::mem::size_of::<f32>());
-        }
-        let kv_per_pos = cfg.kv_dim() * 2 * std::mem::size_of::<f32>();
-        let pooled_per_block = cfg.indexer_head_dim * std::mem::size_of::<f32>();
-        let blocks = capacity / cfg.indexer_compress_ratio + 1;
-        for state in self.qsa.iter().flatten() {
-            bytes = bytes
-                .saturating_add(capacity.saturating_mul(kv_per_pos))
-                .saturating_add(blocks.saturating_mul(pooled_per_block))
-                .saturating_add(state.tail_sum.len() * std::mem::size_of::<f32>());
-        }
-        if let Some(ple) = self.ple.as_ref() {
-            bytes = bytes.saturating_add(ple.conv_history.len() * std::mem::size_of::<f32>());
-        }
-        bytes
+        state_bytes(cfg, capacity)
     }
+}
+
+/// Approximate resident bytes for one slot's recurrent/attention state at
+/// `capacity` positions (shared by the CPU and GPU runners' size reporting).
+pub fn state_bytes(cfg: &Qwen4ExpConfig, capacity: usize) -> usize {
+    let v_heads = cfg.gdn_v_heads;
+    let hd = cfg.gdn_head_dim;
+    let gdn_layers = cfg.gdn_layers();
+    let gdn_conv_len = cfg.gdn_conv_channels() * 3;
+    let gdn_ssm_len = v_heads * hd * hd;
+    let mut bytes = 0usize;
+    bytes = bytes.saturating_add(
+        gdn_layers.saturating_mul(
+            gdn_conv_len
+                .saturating_mul(std::mem::size_of::<f32>())
+                .saturating_add(gdn_ssm_len.saturating_mul(std::mem::size_of::<f32>())),
+        ),
+    );
+    let kv_per_pos = cfg.kv_dim() * 2 * std::mem::size_of::<f32>();
+    let pooled_per_block = cfg.indexer_head_dim * std::mem::size_of::<f32>();
+    let blocks = capacity / cfg.indexer_compress_ratio + 1;
+    let qsa_layers = cfg.qsa_layers();
+    bytes = bytes.saturating_add(
+        qsa_layers.saturating_mul(
+            capacity
+                .saturating_mul(kv_per_pos)
+                .saturating_add(blocks.saturating_mul(pooled_per_block))
+                .saturating_add(
+                    cfg.indexer_head_dim
+                        .saturating_mul(std::mem::size_of::<f32>()),
+                ),
+        ),
+    );
+    if cfg.ple_layers.contains(&PLE_LAYER_INDEX) {
+        let width = cfg.hc_width();
+        let state_len = (cfg.ple_conv_kernel - 1) * cfg.ple_ngram_size;
+        bytes = bytes.saturating_add(
+            width
+                .saturating_mul(state_len)
+                .saturating_mul(std::mem::size_of::<f32>()),
+        );
+    }
+    bytes
 }
 
 /// Zero-based decoder layer index carrying the PLE block (metadata `ple.layers`

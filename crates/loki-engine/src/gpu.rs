@@ -77,7 +77,8 @@ pub(crate) static GPU_DEVICE_INIT_LOCK: Mutex<()> = Mutex::new(());
 /// Create one fresh wgpu device/queue pair (production device lifecycle).
 /// Serialized within the process because some drivers transiently fail
 /// `request_device` when many devices initialize simultaneously.
-fn create_gpu_device() -> Result<(GpuAdapterInfo, Arc<wgpu::Device>, Arc<wgpu::Queue>), String> {
+pub(crate) fn create_gpu_device(
+) -> Result<(GpuAdapterInfo, Arc<wgpu::Device>, Arc<wgpu::Queue>), String> {
     let _init_guard = GPU_DEVICE_INIT_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());

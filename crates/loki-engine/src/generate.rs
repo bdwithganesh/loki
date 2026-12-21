@@ -32,7 +32,9 @@ use crate::minimaxm3::config::{
 };
 use crate::minimaxm3::runner::{MinimaxM3Model, MinimaxM3Runner};
 use crate::planner::{plan_gpu_layers, DEFAULT_VRAM_BUDGET_MIB, MIB};
-use crate::qwen4exp::config::{Qwen4ExpConfig, ARCH as QWEN4EXP_ARCH};
+use crate::qwen4exp::config::{Qwen4ExpConfig, ARCH as QWEN4EXP_ARCH, MAX_QWEN4_EXPERT_CACHE_MIB};
+#[cfg(feature = "gpu")]
+use crate::qwen4exp::gpu::Qwen4ExpGpuRunner;
 use crate::qwen4exp::runner::Qwen4ExpRunner;
 use crate::sampler::{
     apply_logit_bias, greedy_token, is_deterministic_greedy, log_softmax_top, prepare_logits,
@@ -463,6 +465,8 @@ impl HybridRunner {
 enum RunnerBackend {
     Cpu(Runner),
     Qwen4Exp(Box<Qwen4ExpRunner>),
+    #[cfg(feature = "gpu")]
+    Qwen4ExpGpu(Box<Qwen4ExpGpuRunner>),
     MinimaxM3(Box<MinimaxM3Runner>),
     Mimo2(Box<Mimo2Runner>),
     Glm5Next(Box<Glm5NextRunner>),
@@ -477,6 +481,8 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.reset(),
             RunnerBackend::Qwen4Exp(r) => r.reset(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(r) => r.reset(),
             RunnerBackend::MinimaxM3(r) => r.reset(),
             RunnerBackend::Mimo2(r) => r.reset(),
             RunnerBackend::Glm5Next(r) => r.reset(),
@@ -495,6 +501,12 @@ impl RunnerBackend {
             // position check surfaces the mismatch to the caller instead of
             // panicking.
             RunnerBackend::Qwen4Exp(r) => {
+                if r.rewind(pos).is_err() {
+                    r.reset();
+                }
+            }
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(r) => {
                 if r.rewind(pos).is_err() {
                     r.reset();
                 }
@@ -525,6 +537,8 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.position(),
             RunnerBackend::Qwen4Exp(r) => r.position(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(r) => r.position(),
             RunnerBackend::MinimaxM3(r) => r.position(),
             RunnerBackend::Mimo2(r) => r.position(),
             RunnerBackend::Glm5Next(r) => r.position(),
@@ -539,6 +553,8 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.kv_bytes(),
             RunnerBackend::Qwen4Exp(r) => r.kv_bytes(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(r) => r.kv_bytes(),
             RunnerBackend::MinimaxM3(r) => r.kv_bytes(),
             RunnerBackend::Mimo2(r) => r.kv_bytes(),
             RunnerBackend::Glm5Next(r) => r.kv_bytes(),
@@ -553,6 +569,8 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.kv_type(),
             RunnerBackend::Qwen4Exp(r) => r.kv_type(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(r) => r.kv_type(),
             RunnerBackend::MinimaxM3(r) => r.kv_type(),
             RunnerBackend::Mimo2(r) => r.kv_type(),
             RunnerBackend::Glm5Next(r) => r.kv_type(),
@@ -571,6 +589,8 @@ impl RunnerBackend {
             | RunnerBackend::Mimo2(_)
             | RunnerBackend::Glm5Next(_) => SnapshotBackend::Cpu,
             #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(_) => SnapshotBackend::Cpu,
+            #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(_) => SnapshotBackend::Gpu,
             #[cfg(feature = "gpu")]
             RunnerBackend::Hybrid(_) => SnapshotBackend::Hybrid,
@@ -586,6 +606,8 @@ impl RunnerBackend {
             | RunnerBackend::Mimo2(_)
             | RunnerBackend::Glm5Next(_) => 0,
             #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(_) => 0,
+            #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(_) => 0,
             #[cfg(feature = "gpu")]
             RunnerBackend::Hybrid(h) => h.cpu.kv_layers(),
@@ -597,6 +619,10 @@ impl RunnerBackend {
             RunnerBackend::Cpu(r) => r.snapshot_kv_prefix(rows),
             RunnerBackend::Qwen4Exp(_) => Err(EngineError::UnsupportedFeature(
                 "qwen4exp slot snapshots are not implemented on the CPU backend".into(),
+            )),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(_) => Err(EngineError::UnsupportedFeature(
+                "qwen4exp slot snapshots are not implemented on the GPU runner".into(),
             )),
             RunnerBackend::MinimaxM3(_) => Err(EngineError::UnsupportedFeature(
                 "minimaxm3 slot snapshots are not implemented on the CPU backend".into(),
@@ -633,6 +659,13 @@ impl RunnerBackend {
                 ),
                 slot_invalidated: false,
             }),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(_) => Err(RestoreKvFailure {
+                error: EngineError::UnsupportedFeature(
+                    "qwen4exp slot snapshots are not implemented on the GPU runner".into(),
+                ),
+                slot_invalidated: false,
+            }),
             RunnerBackend::MinimaxM3(_) => Err(RestoreKvFailure {
                 error: EngineError::UnsupportedFeature(
                     "minimaxm3 slot snapshots are not implemented on the CPU backend".into(),
@@ -662,6 +695,8 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.forward_token(token, pos),
             RunnerBackend::Qwen4Exp(r) => r.forward_token(token, pos),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(r) => r.forward_token(token, pos),
             RunnerBackend::MinimaxM3(r) => r.forward_token(token, pos),
             RunnerBackend::Mimo2(r) => r.forward_token(token, pos),
             RunnerBackend::Glm5Next(r) => r.forward_token(token, pos),
@@ -681,6 +716,8 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
             RunnerBackend::Qwen4Exp(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
             RunnerBackend::MinimaxM3(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
             RunnerBackend::Mimo2(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
             RunnerBackend::Glm5Next(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
@@ -714,6 +751,10 @@ impl RunnerBackend {
             RunnerBackend::Qwen4Exp(_) => Err(EngineError::UnsupportedFeature(
                 "qwen4exp speculative verification is not implemented on the CPU backend".into(),
             )),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(_) => Err(EngineError::UnsupportedFeature(
+                "qwen4exp speculative verification is not implemented on the GPU runner".into(),
+            )),
             RunnerBackend::MinimaxM3(_) => Err(EngineError::UnsupportedFeature(
                 "minimaxm3 speculative verification is not implemented on the CPU backend".into(),
             )),
@@ -739,6 +780,14 @@ impl RunnerBackend {
     }
 
     #[cfg(feature = "gpu")]
+    fn qwen4exp_gpu_layout(&self) -> Option<crate::qwen4exp::Qwen4ExpGpuLayout> {
+        match self {
+            RunnerBackend::Qwen4ExpGpu(r) => Some(r.gpu_layout().clone()),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "gpu")]
     fn paging_shared(&self) -> Option<Arc<crate::gpu::GpuShared>> {
         match self {
             RunnerBackend::Cpu(_)
@@ -746,6 +795,8 @@ impl RunnerBackend {
             | RunnerBackend::MinimaxM3(_)
             | RunnerBackend::Mimo2(_)
             | RunnerBackend::Glm5Next(_) => None,
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(_) => None,
             RunnerBackend::Gpu(g) => Some(g.shared_handle()),
             RunnerBackend::Hybrid(h) => Some(h.gpu.shared_handle()),
         }
@@ -759,6 +810,8 @@ impl RunnerBackend {
             | RunnerBackend::MinimaxM3(_)
             | RunnerBackend::Mimo2(_)
             | RunnerBackend::Glm5Next(_) => None,
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(_) => None,
             RunnerBackend::Gpu(g) => {
                 let shared = g.shared_handle();
                 if shared.moe_cache_stats().is_some() {
@@ -1944,12 +1997,12 @@ fn load_gpu_backends(
     }
 }
 
-fn qwen4exp_backends(
+fn qwen4exp_cpu_backends(
     gguf: &Arc<GgufFile>,
+    cfg: &Qwen4ExpConfig,
     capacity: usize,
     slots: usize,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
-    let cfg = Qwen4ExpConfig::from_gguf(gguf)?;
     let mut runners = Vec::with_capacity(slots);
     for _ in 0..slots {
         runners.push(RunnerBackend::Qwen4Exp(Box::new(Qwen4ExpRunner::new(
@@ -1959,6 +2012,103 @@ fn qwen4exp_backends(
         )?)));
     }
     Ok((runners, "cpu (qwen4exp)".to_string()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn qwen4exp_backends(
+    gguf: &Arc<GgufFile>,
+    cfg: &Qwen4ExpConfig,
+    capacity: usize,
+    slots: usize,
+    device: Device,
+    gpu_layers: GpuLayers,
+    vram_budget_mib: Option<u64>,
+    moe_expert_cache_mib: Option<u64>,
+) -> Result<(Vec<RunnerBackend>, String), EngineError> {
+    let use_cpu = device == Device::Cpu || gpu_layers == GpuLayers::Fixed(0);
+    if use_cpu {
+        return qwen4exp_cpu_backends(gguf, cfg, capacity, slots);
+    }
+    if let GpuLayers::Fixed(n) = gpu_layers {
+        if n > 0 && n < cfg.n_layer {
+            return Err(EngineError::UnsupportedFeature(format!(
+                "qwen4exp: partial GPU layer offload ({n} of {} text layers) is not implemented; the wgpu runner executes the full text stack as a hybrid (dense weights in VRAM + VRAM routed-expert cache + host RAM/mmap remainder); use --gpu-layers all, auto or 0",
+                cfg.n_layer
+            )));
+        }
+    }
+    #[cfg(feature = "gpu")]
+    {
+        if !crate::qwen4exp::gpu::gpu_available() {
+            if device == Device::Auto {
+                let (runners, _) = qwen4exp_cpu_backends(gguf, cfg, capacity, slots)?;
+                return Ok((
+                    runners,
+                    "cpu (qwen4exp; auto: no GPU adapter available)".to_string(),
+                ));
+            }
+            return Err(EngineError::Inference(
+                "qwen4exp GPU runner requested but no suitable GPU adapter is available (set LOKI_GPU_ADAPTER or use --device cpu)".into(),
+            ));
+        }
+        let shared = match crate::qwen4exp::gpu::Qwen4ExpGpuShared::new(
+            Arc::clone(gguf),
+            cfg.clone(),
+            capacity,
+            slots,
+            vram_budget_mib,
+            moe_expert_cache_mib,
+        ) {
+            Ok(shared) => shared,
+            Err(error) if device == Device::Auto => {
+                let text = error.to_string();
+                if text.contains("no suitable GPU adapter")
+                    || text.contains("request_device failed")
+                {
+                    let (runners, _) = qwen4exp_cpu_backends(gguf, cfg, capacity, slots)?;
+                    return Ok((
+                        runners,
+                        format!("cpu (qwen4exp; auto: GPU unavailable: {error})"),
+                    ));
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        let layout = shared.layout().clone();
+        let mut runners = Vec::with_capacity(slots);
+        for _ in 0..slots {
+            runners.push(RunnerBackend::Qwen4ExpGpu(Box::new(
+                crate::qwen4exp::gpu::Qwen4ExpGpuRunner::from_shared(
+                    Arc::clone(&shared),
+                    capacity,
+                )?,
+            )));
+        }
+        let label = format!(
+            "gpu (qwen4exp hybrid: {} {}; dense {:.2} GiB + expert cache {} slots/{:.2} GiB in VRAM, PLE table/routing on CPU)",
+            layout.adapter,
+            layout.api,
+            layout.dense_vram_bytes as f64 / 1073741824.0,
+            layout.expert_cache_slots,
+            layout.expert_cache_bytes as f64 / 1073741824.0,
+        );
+        Ok((runners, label))
+    }
+    #[cfg(not(feature = "gpu"))]
+    {
+        let _ = (vram_budget_mib, moe_expert_cache_mib);
+        if device == Device::Auto {
+            let (runners, _) = qwen4exp_cpu_backends(gguf, cfg, capacity, slots)?;
+            return Ok((
+                runners,
+                "cpu (qwen4exp; auto: GPU support is not compiled in)".to_string(),
+            ));
+        }
+        Err(EngineError::Inference(
+            "qwen4exp GPU runner requested but GPU support is not compiled in (build loki-engine with the `gpu` feature); use --device cpu".into(),
+        ))
+    }
 }
 
 fn minimaxm3_backends(
@@ -2208,26 +2358,16 @@ pub fn validate_glm5_next_options(options: &EngineOptions) -> Result<(), EngineE
     Ok(())
 }
 
-/// Reject options whose backend paths are not implemented for `qwen4exp` yet.
+/// Validate options for the `qwen4exp` architecture.
+///
+/// GPU/hybrid execution (`--device gpu|auto` with `--gpu-layers all|auto` or
+/// `N >= n_layer`, or the default `Auto`/`All`) accepts `--vram-budget-mib`
+/// and `--moe-expert-cache-mib`. The pure CPU path keeps rejecting those
+/// GPU-only options, and paged KV, snapshots, speculative decoding, int8 KV,
+/// GPU weight-format selection and MoE expert format/fast-path flags stay
+/// rejected on both paths.
 fn validate_qwen4exp_options(options: &EngineOptions) -> Result<(), EngineError> {
     let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("qwen4exp: {msg}"));
-    if options.device == Device::Gpu {
-        return Err(unsupported(
-            "GPU execution is not implemented; use --device cpu or --device auto",
-        ));
-    }
-    if let GpuLayers::Fixed(n) = options.gpu_layers {
-        if n > 0 {
-            return Err(unsupported(
-                "hybrid/GPU layer offload is not implemented; omit --gpu-layers or pass --gpu-layers 0",
-            ));
-        }
-    }
-    if options.gpu_layers == GpuLayers::Auto {
-        return Err(unsupported(
-            "GPU layer planning is not implemented; omit --gpu-layers or pass --gpu-layers 0",
-        ));
-    }
     if options.speculative != SpeculativeMode::Off || options.draft_model.is_some() {
         return Err(unsupported(
             "speculative decoding and MTP drafting are not implemented; use --speculative off",
@@ -2251,15 +2391,55 @@ fn validate_qwen4exp_options(options: &EngineOptions) -> Result<(), EngineError>
             "qwen4exp uses an f32 KV cache; the int8 KV option is not implemented",
         ));
     }
-    if options.moe_expert_cache_mib.is_some()
-        || options.moe_expert_format != MoeExpertFormat::Auto
+    if options.moe_expert_format != MoeExpertFormat::Auto
         || options.moe_fast_path != MoeFastPath::Auto
     {
+        return Err(unsupported(
+            "MoE expert format/fast-path flags are not supported by the qwen4exp raw-expert cache",
+        ));
+    }
+    if options.gpu_weights != GpuWeightFormat::F16 {
+        return Err(unsupported(
+            "GPU weight-format selection is not supported; qwen4exp executes the stored Q8_0/F32/k-quant weights directly",
+        ));
+    }
+    let gpu_selected = options.device != Device::Cpu && options.gpu_layers != GpuLayers::Fixed(0);
+    if gpu_selected {
+        if let Some(0) = options.moe_expert_cache_mib {
+            return Err(unsupported(
+                "a zero expert cache budget cannot execute the routed-expert hybrid; use --device cpu or a positive --moe-expert-cache-mib",
+            ));
+        }
+        if let Some(mib) = options.moe_expert_cache_mib {
+            if mib > MAX_QWEN4_EXPERT_CACHE_MIB {
+                return Err(unsupported(&format!(
+                    "--moe-expert-cache-mib {mib} exceeds the supported maximum {MAX_QWEN4_EXPERT_CACHE_MIB} MiB"
+                )));
+            }
+        }
+        if let Some(0) = options.vram_budget_mib {
+            return Err(unsupported("--vram-budget-mib must be positive"));
+        }
+        return Ok(());
+    }
+    if let GpuLayers::Fixed(n) = options.gpu_layers {
+        if n > 0 {
+            return Err(unsupported(
+                "hybrid/GPU layer offload is not implemented on the CPU-only path; omit --gpu-layers or pass --gpu-layers 0, or select --device gpu",
+            ));
+        }
+    }
+    if options.gpu_layers == GpuLayers::Auto {
+        return Err(unsupported(
+            "GPU layer planning is not implemented on the CPU-only path; omit --gpu-layers or pass --gpu-layers 0, or select --device gpu",
+        ));
+    }
+    if options.moe_expert_cache_mib.is_some() {
         return Err(unsupported(
             "MoE expert cache options are not supported on the CPU backend",
         ));
     }
-    if options.vram_budget_mib.is_some() || options.gpu_weights != GpuWeightFormat::F16 {
+    if options.vram_budget_mib.is_some() {
         return Err(unsupported(
             "GPU memory/weight options are not supported on the CPU backend",
         ));
@@ -2289,7 +2469,17 @@ fn load_backends(
         return mimo2_backends(gguf, capacity, slots);
     }
     if gguf.architecture() == Some(QWEN4EXP_ARCH) {
-        return qwen4exp_backends(gguf, capacity, slots);
+        let qcfg = Qwen4ExpConfig::from_gguf(gguf)?;
+        return qwen4exp_backends(
+            gguf,
+            &qcfg,
+            capacity,
+            slots,
+            device,
+            gpu_layers,
+            vram_budget_mib,
+            moe_expert_cache_mib,
+        );
     }
     if gguf.architecture() == Some(GLM5_NEXT_ARCH) {
         return glm5_next_backends(gguf, capacity, slots);
@@ -3564,6 +3754,16 @@ impl Engine {
             options.moe_fast_path,
         )?;
         #[cfg(feature = "gpu")]
+        let qwen4exp_summary = {
+            let mut summary = qwen4exp_summary;
+            if let Some(s) = summary.as_mut() {
+                if let Some(layout) = runners.first().and_then(|r| r.qwen4exp_gpu_layout()) {
+                    s.gpu = Some(layout);
+                }
+            }
+            summary
+        };
+        #[cfg(feature = "gpu")]
         let paging_shared = if paging_requested {
             runners.iter().find_map(|r| r.paging_shared())
         } else {
@@ -4278,6 +4478,8 @@ impl Engine {
             .unwrap_or_else(|e| e.into_inner());
         match &*slot {
             RunnerBackend::Qwen4Exp(r) => Some(r.state_bytes_at(capacity)),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(r) => Some(r.state_bytes_at(capacity)),
             RunnerBackend::MinimaxM3(r) => Some(r.state_bytes_at(capacity)),
             RunnerBackend::Mimo2(r) => Some(r.state_bytes_at(capacity)),
             RunnerBackend::Glm5Next(r) => Some(r.state_bytes_at(capacity)),

@@ -38,7 +38,7 @@ pre-GGUF GGML and ONNX files (inspect-only).
 > explicit errors.
 
 **GGUF direct-load architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`,
-`mixtral`, `qwen4exp` (CPU backend), `mimo2` (hybrid sliding-window/full-attention MoE, CPU
+`mixtral`, `qwen4exp` (CPU and wgpu hybrid GPU backend), `mimo2` (hybrid sliding-window/full-attention MoE, CPU
 backend, GGUF-only), `glm5-next` (GLM-5.3-Flash, CPU backend, split GGUF shard sets) and
 `minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU backend, split GGUF shard sets). `loki inspect` marks a GGUF file loadable when its architecture is in this
 list, all tensor storage types are supported, and `tokenizer.ggml.tokens` is present.

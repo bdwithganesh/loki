@@ -556,6 +556,116 @@ fn argmax(logits: &[f32]) -> u32 {
     best
 }
 
+#[cfg(feature = "gpu")]
+fn gpu_available() -> bool {
+    loki_engine::qwen4exp::gpu::gpu_available()
+}
+
+#[cfg(feature = "gpu")]
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max)
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn qwen4exp_synthetic_gpu_runner_matches_cpu() {
+    use loki_engine::qwen4exp::{Qwen4ExpGpuRunner, Qwen4ExpGpuShared};
+    if !gpu_available() {
+        eprintln!("skipping qwen4exp_synthetic_gpu_runner_matches_cpu: no GPU adapter");
+        return;
+    }
+    let gguf = Arc::new(tiny_gguf());
+    let cfg = tiny_config();
+    let mut cpu = Qwen4ExpRunner::new(Arc::clone(&gguf), cfg.clone(), 8).unwrap();
+    let shared = Qwen4ExpGpuShared::new(Arc::clone(&gguf), cfg.clone(), 8, 1, None, Some(1))
+        .expect("qwen4exp gpu shared");
+    assert_eq!(shared.layout().full_gpu, false);
+    assert_eq!(shared.layout().hybrid, true);
+    assert!(shared.layout().expert_cache_slots >= cfg.n_expert_used);
+    assert!(shared.layout().dense_vram_bytes > 0);
+    let mut gpu = Qwen4ExpGpuRunner::from_shared(Arc::clone(&shared), 8).unwrap();
+    assert_eq!(gpu.kv_type_label(), "f32");
+    assert_eq!(gpu.position(), 0);
+    assert_eq!(gpu.capacity(), 8);
+    assert_eq!(gpu.kv_bytes(), cpu.kv_bytes());
+
+    // First token logits parity + argmax.
+    let cpu_l0 = cpu.forward_token(3, 0).unwrap().to_vec();
+    let gpu_l0 = gpu.forward_token(3, 0).unwrap().to_vec();
+    let diff0 = max_abs_diff(&cpu_l0, &gpu_l0);
+    eprintln!("qwen4exp synthetic GPU first-token max abs logit diff = {diff0:.6}");
+    assert!(diff0 < 2e-3, "first-token logits differ by {diff0}");
+    assert_eq!(argmax(&cpu_l0), argmax(&gpu_l0));
+
+    // Greedy 6-token trajectory matches the CPU runner token-for-token.
+    let mut cpu_tokens = vec![3u32];
+    let mut gpu_tokens = vec![3u32];
+    for step in 1..7usize {
+        let ct = argmax(cpu.logits());
+        let gt = argmax(gpu.logits());
+        assert_eq!(gt, ct, "greedy divergence at position {step}");
+        cpu.forward_token(ct, step).unwrap();
+        gpu.forward_token(gt, step).unwrap();
+        cpu_tokens.push(ct);
+        gpu_tokens.push(gt);
+    }
+    assert_eq!(cpu_tokens, gpu_tokens);
+    let final_diff = max_abs_diff(cpu.logits(), gpu.logits());
+    eprintln!("qwen4exp synthetic GPU final logits max abs diff = {final_diff:.6}");
+    assert!(final_diff < 1e-2, "final logits differ by {final_diff}");
+
+    // GPU determinism: a fresh runner reproduces the first-token logits
+    // bit-for-bit.
+    let mut again = Qwen4ExpGpuRunner::from_shared(Arc::clone(&shared), 8).unwrap();
+    let again_l0 = again.forward_token(3, 0).unwrap().to_vec();
+    assert_eq!(again_l0, gpu_l0);
+
+    // Reset + prefill equality and rewind replay.
+    again.reset();
+    assert_eq!(again.position(), 0);
+    let prefill = again
+        .prefill_batch(&[3, cpu_tokens[1], cpu_tokens[2]], 0, true)
+        .unwrap()
+        .unwrap();
+    let mut fresh = Qwen4ExpGpuRunner::from_shared(Arc::clone(&shared), 8).unwrap();
+    for (i, &t) in [3u32, cpu_tokens[1], cpu_tokens[2]].iter().enumerate() {
+        fresh.forward_token(t, i).unwrap();
+    }
+    assert_eq!(prefill, fresh.logits().to_vec());
+    fresh.rewind(1).unwrap();
+    assert_eq!(fresh.position(), 1);
+    fresh.forward_token(cpu_tokens[1], 1).unwrap();
+    fresh.forward_token(cpu_tokens[2], 2).unwrap();
+    assert!(max_abs_diff(&prefill, fresh.logits()) < 2e-3);
+
+    // Budget/validation errors are reported before any slot is created.
+    let bad = Qwen4ExpGpuShared::new(Arc::clone(&gguf), cfg.clone(), 8, 1, None, Some(0));
+    assert!(matches!(bad, Err(EngineError::UnsupportedFeature(_))));
+    let bad = Qwen4ExpGpuShared::new(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        8,
+        1,
+        None,
+        Some(loki_engine::qwen4exp::config::MAX_QWEN4_EXPERT_CACHE_MIB + 1),
+    );
+    assert!(matches!(bad, Err(EngineError::UnsupportedFeature(_))));
+    let bad = Qwen4ExpGpuShared::new(Arc::clone(&gguf), cfg.clone(), 8, 1, Some(1), Some(1024));
+    assert!(matches!(bad, Err(EngineError::UnsupportedFeature(_))));
+
+    // Capacity overflow error parity.
+    let mut small = Qwen4ExpGpuRunner::from_shared(Arc::clone(&shared), 2).unwrap();
+    small.forward_token(3, 0).unwrap();
+    small.forward_token(3, 1).unwrap();
+    assert!(matches!(
+        small.forward_token(3, 2),
+        Err(EngineError::ContextLengthExceeded { .. })
+    ));
+}
+
 #[test]
 fn qwen4exp_synthetic_runner_forward_greedy_reset_rewind_and_edges() {
     let gguf = Arc::new(tiny_gguf());
@@ -1003,9 +1113,6 @@ fn qwen4exp_rejects_gpu_and_deferred_options() {
             .unwrap_or_else(|| panic!("expected qwen4exp load to reject unsupported options"))
     };
     let mut o = base.clone();
-    o.device = Device::Gpu;
-    assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
-    let mut o = base.clone();
     o.kv_type = KvCacheType::Int8;
     match err(o) {
         EngineError::UnsupportedFeature(msg) => {
@@ -1035,16 +1142,207 @@ fn qwen4exp_rejects_gpu_and_deferred_options() {
     o.vram_budget_mib = Some(1024);
     assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
 
-    // Auto resolves to the CPU backend for this architecture, and the reported
-    // KV type is the actual f32 cache.
-    let mut o = base;
+    // Auto resolves to the wgpu hybrid runner when a GPU adapter exists and
+    // falls back to the CPU runner otherwise; the reported KV type is the
+    // actual f32 cache and the slot estimate matches state_bytes_at.
+    #[cfg(feature = "gpu")]
+    let gpu_available = gpu_available();
+    #[cfg(not(feature = "gpu"))]
+    let gpu_available = false;
+    let mut o = base.clone();
     o.device = Device::Auto;
-    let engine = Engine::load(&path, o).expect("auto selects cpu");
-    assert_eq!(engine.info().backend, "cpu (qwen4exp)");
-    assert_eq!(engine.info().kv_type, "f32");
+    let gpu_engine = Engine::load(&path, o.clone()).expect("auto load");
+    let info = gpu_engine.info();
+    if gpu_available {
+        assert!(
+            info.backend.starts_with("gpu (qwen4exp hybrid"),
+            "unexpected auto backend: {}",
+            info.backend
+        );
+        let summary = info.qwen4exp.as_ref().expect("qwen4exp summary");
+        let layout = summary.gpu.as_ref().expect("gpu layout reported");
+        assert_eq!(layout.backend, "wgpu hybrid");
+        assert_eq!(layout.full_gpu, false);
+        assert_eq!(layout.hybrid, true);
+        assert!(layout.dense_vram_bytes > 0);
+        assert!(layout.expert_cache_slots >= summary.experts_per_token);
+        assert!(layout.routed_expert_bytes_total > 0);
+        assert!(!layout.gpu_ops.is_empty());
+        assert!(!layout.cpu_ops.is_empty());
+        assert!(layout.cpu_ops.iter().any(|s| s.contains("PLE")));
+    } else {
+        assert!(
+            info.backend.starts_with("cpu (qwen4exp"),
+            "unexpected auto backend: {}",
+            info.backend
+        );
+        assert!(info.qwen4exp.as_ref().unwrap().gpu.is_none());
+    }
+    assert_eq!(info.kv_type, "f32");
     assert_eq!(
-        engine.kv_cache_bytes_at(64, KvCacheType::F16).unwrap(),
-        engine.info().kv_cache_bytes
+        gpu_engine.kv_cache_bytes_at(64, KvCacheType::F16).unwrap(),
+        info.kv_cache_bytes
+    );
+
+    // Explicit --device gpu / --gpu-layers validation.
+    if gpu_available {
+        let mut o = base.clone();
+        o.device = Device::Gpu;
+        o.gpu_layers = GpuLayers::Fixed(4);
+        match err(o) {
+            EngineError::UnsupportedFeature(msg) => {
+                assert!(msg.contains("partial GPU layer offload"), "{msg}");
+            }
+            other => panic!("expected unsupported feature, got {other}"),
+        }
+        let mut o = base.clone();
+        o.device = Device::Gpu;
+        o.vram_budget_mib = Some(0);
+        assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
+        let mut o = base.clone();
+        o.device = Device::Gpu;
+        o.moe_expert_cache_mib = Some(0);
+        assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
+        let mut o = base.clone();
+        o.device = Device::Gpu;
+        o.moe_expert_cache_mib =
+            Some(loki_engine::qwen4exp::config::MAX_QWEN4_EXPERT_CACHE_MIB + 1);
+        assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
+        // --device gpu --gpu-layers 0 selects the CPU runner.
+        let mut o = base.clone();
+        o.device = Device::Gpu;
+        o.gpu_layers = GpuLayers::Fixed(0);
+        let cpu_engine = Engine::load(&path, o).expect("fixed 0 selects cpu");
+        assert_eq!(cpu_engine.info().backend, "cpu (qwen4exp)");
+        assert!(cpu_engine.info().qwen4exp.as_ref().unwrap().gpu.is_none());
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn qwen4exp_gpu_real_smoke_and_speed() {
+    if !loki_engine::qwen4exp::gpu::gpu_available() {
+        eprintln!("skipping qwen4exp_gpu_real_smoke_and_speed: no GPU adapter");
+        return;
+    }
+    let Some(path) = skip_without_model("qwen4exp_gpu_real_smoke_and_speed") else {
+        return;
+    };
+    let cpu = load(&path, 512);
+    let load_started = std::time::Instant::now();
+    let gpu = Engine::load(
+        &path,
+        EngineOptions {
+            device: Device::Gpu,
+            // Explicit all-layer request (>= n_layer) exercises the full
+            // hybrid stack; the result is the same as --gpu-layers all.
+            gpu_layers: GpuLayers::Fixed(40),
+            context_size: Some(512),
+            prompt_cache: false,
+            ..EngineOptions::default()
+        },
+    )
+    .expect("load qwen4exp GPU runner");
+    let gpu_load = load_started.elapsed();
+    let info = gpu.info();
+    eprintln!(
+        "qwen4exp GPU load+VRAM upload: {gpu_load:?}, backend: {}",
+        info.backend
+    );
+    if let Some(layout) = info.qwen4exp.as_ref().and_then(|s| s.gpu.as_ref()) {
+        eprintln!(
+            "qwen4exp GPU layout: adapter={} api={} dense={:.2} GiB expert_cache={} slots/{:.2} GiB slot_bytes={} routed_host={:.2} GiB full_gpu={} hybrid={}",
+            layout.adapter,
+            layout.api,
+            layout.dense_vram_bytes as f64 / 1073741824.0,
+            layout.expert_cache_slots,
+            layout.expert_cache_bytes as f64 / 1073741824.0,
+            layout.expert_slot_bytes,
+            layout.routed_expert_bytes_total as f64 / 1073741824.0,
+            layout.full_gpu,
+            layout.hybrid,
+        );
+    }
+    assert!(
+        info.backend.starts_with("gpu (qwen4exp hybrid"),
+        "{}",
+        info.backend
+    );
+    let layout = info
+        .qwen4exp
+        .as_ref()
+        .unwrap()
+        .gpu
+        .as_ref()
+        .expect("layout");
+    assert_eq!(layout.full_gpu, false);
+    assert_eq!(layout.hybrid, true);
+    assert_eq!(info.kv_type, "f32");
+
+    // France greedy: cold expert cache (first request), then warm cache.
+    let req_for = |engine: &Engine| GenerateRequest {
+        prompt: render_user_chat(engine, FRANCE_PROMPT),
+        parse_reasoning: false,
+        ..GenerateRequest::new("", SamplingParams::greedy(8))
+    };
+    let req = req_for(&gpu);
+    let t = std::time::Instant::now();
+    let cold = gpu.generate_text(&req).expect("gpu france cold");
+    let cold_wall = t.elapsed();
+    eprintln!(
+        "qwen4exp GPU France cold: tokens={:?} content={:?} prompt_ms={:.1} decode_ms={:.1} tok/s={:.2} cached_prompt={} wall={:?}",
+        cold.tokens, cold.content, cold.stats.prompt_ms, cold.stats.decode_ms, cold.stats.tokens_per_second, cold.stats.cached_prompt_tokens, cold_wall
+    );
+    assert_eq!(cold.tokens, GOLDEN_FRANCE_TOKENS);
+    assert_eq!(cold.content, "Paris");
+    let t = std::time::Instant::now();
+    let warm = gpu.generate_text(&req).expect("gpu france warm");
+    let warm_wall = t.elapsed();
+    eprintln!(
+        "qwen4exp GPU France warm: tokens={:?} prompt_ms={:.1} decode_ms={:.1} tok/s={:.2} cached_prompt={} wall={:?}",
+        warm.tokens, warm.stats.prompt_ms, warm.stats.decode_ms, warm.stats.tokens_per_second, warm.stats.cached_prompt_tokens, warm_wall
+    );
+    assert_eq!(warm.tokens, GOLDEN_FRANCE_TOKENS);
+    assert_eq!(warm.content, "Paris");
+    let cpu_req = req_for(&cpu);
+    let cpu_france = cpu.generate_text(&cpu_req).expect("cpu france");
+    assert_eq!(cpu_france.tokens, GOLDEN_FRANCE_TOKENS);
+
+    // Eiffel 16-token greedy: GPU vs CPU vs golden 15-token prefix.
+    let eiffel_req = |engine: &Engine| GenerateRequest {
+        prompt: render_user_chat(engine, EIFFEL_PROMPT),
+        parse_reasoning: false,
+        ..GenerateRequest::new("", SamplingParams::greedy(16))
+    };
+    let t = std::time::Instant::now();
+    let gpu_out = gpu.generate_text(&eiffel_req(&gpu)).expect("gpu eiffel");
+    let gpu_wall = t.elapsed();
+    eprintln!(
+        "qwen4exp GPU Eiffel16: tokens={:?} content={:?} prompt_ms={:.1} decode_ms={:.1} tok/s={:.2} cached_prompt={} wall={:?}",
+        gpu_out.tokens, gpu_out.content, gpu_out.stats.prompt_ms, gpu_out.stats.decode_ms, gpu_out.stats.tokens_per_second, gpu_out.stats.cached_prompt_tokens, gpu_wall
+    );
+    let t = std::time::Instant::now();
+    let cpu_out = cpu.generate_text(&eiffel_req(&cpu)).expect("cpu eiffel");
+    let cpu_wall = t.elapsed();
+    eprintln!(
+        "qwen4exp CPU Eiffel16: tokens={:?} prompt_ms={:.1} decode_ms={:.1} tok/s={:.2} wall={:?}",
+        cpu_out.tokens,
+        cpu_out.stats.prompt_ms,
+        cpu_out.stats.decode_ms,
+        cpu_out.stats.tokens_per_second,
+        cpu_wall
+    );
+    assert!(gpu_out.tokens.len() >= 15, "{:?}", gpu_out.tokens);
+    assert!(cpu_out.tokens.len() >= 15, "{:?}", cpu_out.tokens);
+    assert_eq!(&gpu_out.tokens[..15], GOLDEN_EIFFEL_PREFIX);
+    assert_eq!(&cpu_out.tokens[..15], GOLDEN_EIFFEL_PREFIX);
+    let divergence = gpu_out
+        .tokens
+        .iter()
+        .zip(cpu_out.tokens.iter())
+        .position(|(a, b)| a != b);
+    eprintln!(
+        "qwen4exp GPU-vs-CPU Eiffel16 first divergence index: {divergence:?} (near-tie tolerance documented)"
     );
 }
 

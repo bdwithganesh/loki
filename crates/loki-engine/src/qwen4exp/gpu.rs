@@ -1,0 +1,2901 @@
+//! wgpu/WGSL GPU/hybrid execution for Qwen4-35B-A3B (`qwen4exp`).
+//!
+//! Coverage (honest hybrid, see `docs/QWEN4EXP_GPU.md`):
+//! - On the GPU: token embedding lookup, all dense Q8_0/F32 projections
+//!   (hyper-connection down/up/inject, GDN qkv/beta/alpha/out, QSA q/k/v/out,
+//!   indexer q/k projections, PLE key/value projections, shared expert,
+//!   router logits and the output head), RMS/L2 norms, partial RoPE,
+//!   hyper-connection mixing/write, GDN depthwise convolution and gated
+//!   delta-rule recurrence, QSA attention and indexer scoring/pooling, PLE
+//!   gating/convolution/injection, SiLU/gating/epilogues, and routed MoE
+//!   experts through VRAM-cached raw Q4_K/Q5_K/Q6_K/Q8_0/F32 weights.
+//! - On the CPU (host orchestrated): the 14 GiB PLE n-gram table row gather
+//!   (`lookup_rows` on the mmap), n-gram id hashing, router softmax/top-k
+//!   selection, indexer top-k block selection and attended-position list
+//!   construction, expert-cache LRU/upload decisions and the logits readback.
+//!
+//! The GPU never allocates expert tensors for every layer in VRAM: routed
+//! experts live in the host mmap and move into an LRU-managed VRAM slot on a
+//! cache miss (`--moe-expert-cache-mib` / `--vram-budget-mib`).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use loki_gguf::{GgmlType, GgufFile};
+use wgpu::util::DeviceExt;
+
+use crate::gpu::create_gpu_device;
+use crate::qwen4exp::config::{Qwen4ExpConfig, Qwen4ExpGpuLayout, HC_STREAMS, PLE_LAYER};
+use crate::qwen4exp::ngram::lookup_rows;
+use crate::qwen4exp::ops::{
+    indexer_attended_positions, moe_route, rope_inv_freq, select_indexer_blocks,
+};
+use crate::qwen4exp::state::state_bytes;
+use crate::EngineError;
+
+/// Default routed-expert VRAM cache budget (MiB) when neither
+/// `--moe-expert-cache-mib` nor `--vram-budget-mib` is given.
+pub const DEFAULT_QWEN4_EXPERT_CACHE_MIB: u64 = 8192;
+pub const MAX_QWEN4_EXPERT_CACHE_MIB: u64 = crate::qwen4exp::config::MAX_QWEN4_EXPERT_CACHE_MIB;
+/// True when at least one non-CPU wgpu adapter matches the optional
+/// `LOKI_GPU_ADAPTER` substring filter (same rule `pick_adapter` uses).
+pub fn gpu_available() -> bool {
+    let needle = std::env::var("LOKI_GPU_ADAPTER")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    crate::gpu::list_adapters()
+        .iter()
+        .any(|a| needle.is_empty() || a.name.to_ascii_lowercase().contains(&needle))
+}
+
+const CHUNK_TARGET_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ATTENDED: usize = 2056;
+const GEMV_UNIFORM_WORDS: usize = 24;
+const OPS_UNIFORM_WORDS: usize = 32;
+/// Uniform slots reserved per `Batch` (each slot is `shared.uniform_stride`
+/// bytes; 256 slots cover the largest per-layer batch with headroom).
+const BATCH_UNIFORM_SLOTS: usize = 256;
+/// Total uniform arena size per model (32 MiB, wrapped after a device wait).
+const UNIFORM_ARENA_BYTES: u64 = 32 * 1024 * 1024;
+/// Process-unique runner ids so bind-group cache keys never collide between
+/// runners (even if runner allocations reuse stack addresses).
+static NEXT_RUNNER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn mib(v: u64) -> u64 {
+    v.saturating_mul(1024 * 1024)
+}
+
+fn align4(n: usize) -> usize {
+    (n + 3) & !3
+}
+
+fn storage_buffer(device: &wgpu::Device, label: &str, size: u64) -> wgpu::Buffer {
+    let size = size.max(16);
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    })
+}
+
+fn storage_init(device: &wgpu::Device, label: &str, bytes: &[u8]) -> wgpu::Buffer {
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some(label),
+        contents: bytes,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+    })
+}
+
+fn readback_buffer(device: &wgpu::Device, label: &str, words: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: (words.max(4) * 4) as u64,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+/// GEMV kernel families implemented by `qwen4_gemv.wgsl`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GemvKind {
+    Q8_0,
+    F32,
+    Q4K,
+    Q5K,
+    Q6K,
+}
+
+impl GemvKind {
+    fn entry(self) -> &'static str {
+        match self {
+            GemvKind::Q8_0 => "gemv_q8_0",
+            GemvKind::F32 => "gemv_f32",
+            GemvKind::Q4K => "gemv_q4k",
+            GemvKind::Q5K => "gemv_q5k",
+            GemvKind::Q6K => "gemv_q6k",
+        }
+    }
+
+    fn expert_gate_up_entry(self) -> &'static str {
+        match self {
+            GemvKind::Q8_0 => "experts_gate_up_q8_0",
+            GemvKind::F32 => "experts_gate_up_f32",
+            GemvKind::Q4K => "experts_gate_up_q4k",
+            GemvKind::Q5K => "experts_gate_up_q5k",
+            GemvKind::Q6K => "experts_gate_up_q6k",
+        }
+    }
+
+    fn expert_down_entry(self) -> &'static str {
+        match self {
+            GemvKind::Q8_0 => "experts_down_q8_0",
+            GemvKind::F32 => "experts_down_f32",
+            GemvKind::Q4K => "experts_down_q4k",
+            GemvKind::Q5K => "experts_down_q5k",
+            GemvKind::Q6K => "experts_down_q6k",
+        }
+    }
+
+    fn row_bytes(self, cols: usize) -> Result<usize, String> {
+        match self {
+            GemvKind::Q8_0 => {
+                if cols == 0 || cols % 32 != 0 {
+                    return Err(format!("Q8_0 row width {cols} is not a multiple of 32"));
+                }
+                Ok(cols / 32 * 34)
+            }
+            GemvKind::F32 => Ok(cols * 4),
+            GemvKind::Q4K => {
+                if cols == 0 || cols % 256 != 0 {
+                    return Err(format!("Q4_K row width {cols} is not a multiple of 256"));
+                }
+                Ok(cols / 256 * 144)
+            }
+            GemvKind::Q5K => {
+                if cols == 0 || cols % 256 != 0 {
+                    return Err(format!("Q5_K row width {cols} is not a multiple of 256"));
+                }
+                Ok(cols / 256 * 176)
+            }
+            GemvKind::Q6K => {
+                if cols == 0 || cols % 256 != 0 {
+                    return Err(format!("Q6_K row width {cols} is not a multiple of 256"));
+                }
+                Ok(cols / 256 * 210)
+            }
+        }
+    }
+
+    fn row_words(self, cols: usize) -> Result<u32, String> {
+        let rb = self.row_bytes(cols)?;
+        if rb % 4 != 0 {
+            return Err(format!(
+                "row byte stride {rb} for {self:?} width {cols} is not 4-byte aligned"
+            ));
+        }
+        Ok((rb / 4) as u32)
+    }
+}
+
+fn row_grid(rows: usize) -> (u32, u32) {
+    (rows.min(65535) as u32, rows.div_ceil(65535) as u32)
+}
+
+fn grid_1d(threads: usize, wg: usize) -> (u32, u32) {
+    (threads.div_ceil(wg) as u32, 1)
+}
+
+/// Dense (non-routed-expert) weight matrix uploaded to VRAM.
+struct Dense {
+    buf: wgpu::Buffer,
+    kind: GemvKind,
+    rows: usize,
+    cols: usize,
+}
+
+#[derive(Clone)]
+struct GdnLayerW {
+    /// Concatenated `attn_qkv_gate` + `ssm_beta_alpha` (rows sum, same cols).
+    qkv_beta: usize,
+    ssm_out: usize,
+    ssma_off: u32,
+    dt_bias_off: u32,
+    ssm_norm_off: u32,
+    conv_taps_off: u32,
+}
+
+#[derive(Clone)]
+struct QsaLayerW {
+    /// Concatenated `attn_q` + `attn_k` + `attn_v`.
+    attn_qkv: usize,
+    attn_out: usize,
+    /// Concatenated `indexer.q_proj` + `indexer.k_proj` (F32 on GPU).
+    indexer_qk: usize,
+    q_norm_off: u32,
+    k_norm_off: u32,
+    iq_norm_off: u32,
+    ik_norm_off: u32,
+}
+
+#[derive(Clone)]
+enum MixerW {
+    Gdn(GdnLayerW),
+    Qsa(QsaLayerW),
+}
+
+/// Routed expert tensor metadata; weights stay in the host mmap and are
+/// uploaded per-expert into the VRAM cache.
+#[derive(Clone)]
+struct ExpertTensor {
+    name: String,
+    kind: GemvKind,
+    rows_per_expert: usize,
+    cols: usize,
+    sub_bytes: usize,
+    total_bytes: u64,
+}
+
+impl ExpertTensor {
+    fn new(
+        gguf: &GgufFile,
+        name: &str,
+        n_expert: usize,
+        rows_per_expert: usize,
+    ) -> Result<Self, EngineError> {
+        let info = gguf
+            .tensor(name)
+            .ok_or_else(|| EngineError::MissingTensor(name.to_string()))?;
+        let cols = info.ne(0) as usize;
+        let total_rows = info.rows() as usize;
+        let expected_rows = n_expert
+            .checked_mul(rows_per_expert)
+            .ok_or_else(|| EngineError::Inference("expert row count overflow".into()))?;
+        if total_rows != expected_rows {
+            return Err(EngineError::Inference(format!(
+                "qwen4exp gpu: tensor '{name}' has {total_rows} rows, expected {expected_rows}"
+            )));
+        }
+        let kind = match info.ty {
+            GgmlType::Q8_0 => GemvKind::Q8_0,
+            GgmlType::F32 => GemvKind::F32,
+            GgmlType::Q4_K => GemvKind::Q4K,
+            GgmlType::Q5_K => GemvKind::Q5K,
+            GgmlType::Q6_K => GemvKind::Q6K,
+            other => {
+                return Err(EngineError::UnsupportedFeature(format!(
+                    "qwen4exp gpu: routed expert tensor '{name}' uses unsupported type {other:?}"
+                )))
+            }
+        };
+        let expected_row_bytes = kind.row_bytes(cols).map_err(EngineError::Inference)?;
+        let total_bytes = gguf.tensor_bytes(name)?.len() as u64;
+        if total_bytes != (total_rows as u64).saturating_mul(expected_row_bytes as u64) {
+            return Err(EngineError::Inference(format!(
+                "qwen4exp gpu: tensor '{name}' byte size {total_bytes} does not match {} rows x {expected_row_bytes} bytes",
+                total_rows
+            )));
+        }
+        let sub_bytes = rows_per_expert
+            .checked_mul(expected_row_bytes)
+            .ok_or_else(|| EngineError::Inference("expert slice size overflow".into()))?;
+        if sub_bytes == 0 || sub_bytes % 4 != 0 {
+            return Err(EngineError::Inference(format!(
+                "qwen4exp gpu: tensor '{name}' per-expert slice {sub_bytes} is not word-aligned"
+            )));
+        }
+        Ok(Self {
+            name: name.to_string(),
+            kind,
+            rows_per_expert,
+            cols,
+            sub_bytes,
+            total_bytes,
+        })
+    }
+}
+
+struct MoeW {
+    gate_inp: usize,
+    shexp_score_off: u32,
+    /// Concatenated shared gate + up rows (gate rows first).
+    sh_gateup: usize,
+    sh_down: usize,
+    gate_exps: ExpertTensor,
+    up_exps: ExpertTensor,
+    down_exps: ExpertTensor,
+    /// Size in bytes of one expert slot for this layer.
+    slot_need: usize,
+}
+
+struct LayerW {
+    attn_hc_norm: u32,
+    ffn_hc_norm: u32,
+    hc_attn_down: usize,
+    hc_attn_up: usize,
+    hc_ffn_down: usize,
+    hc_ffn_up: usize,
+    mixer: MixerW,
+    moe: MoeW,
+}
+
+struct PleW {
+    /// Concatenated `ple_key` + `ple_value` (key rows first).
+    keyvalue: usize,
+    norm_key: u32,
+    norm_query: u32,
+    norm_conv: u32,
+    conv_taps: u32,
+}
+
+struct AuxBuilder {
+    words: Vec<u32>,
+}
+
+impl AuxBuilder {
+    fn new() -> Self {
+        Self { words: Vec::new() }
+    }
+    fn push_f32(&mut self, values: &[f32]) -> u32 {
+        let off = self.words.len() as u32;
+        self.words.extend(values.iter().map(|v| v.to_bits()));
+        off
+    }
+}
+
+fn read_vec(gguf: &GgufFile, name: &str, expected: usize) -> Result<Vec<f32>, EngineError> {
+    let values = gguf.tensor_f32(name)?;
+    if values.len() != expected {
+        return Err(EngineError::Inference(format!(
+            "tensor '{name}' has {} values, expected {expected}",
+            values.len()
+        )));
+    }
+    Ok(values)
+}
+
+fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+/// Expert cache entry key: (layer, expert).
+type ExpertKey = (usize, usize);
+
+struct ExpertCache {
+    chunks: Vec<wgpu::Buffer>,
+    slots_per_chunk: usize,
+    slot_bytes: usize,
+    keys: Vec<Option<ExpertKey>>,
+    stamps: Vec<u64>,
+    map: HashMap<ExpertKey, usize>,
+    tick: u64,
+}
+
+impl ExpertCache {
+    fn new(device: &wgpu::Device, total_slots: usize, slot_bytes: usize) -> Self {
+        let slots_per_chunk = ((CHUNK_TARGET_BYTES / slot_bytes as u64) as usize).max(1);
+        let chunk_bytes = (slots_per_chunk * slot_bytes) as u64;
+        let chunk_count = total_slots.div_ceil(slots_per_chunk);
+        let mut chunks = Vec::with_capacity(chunk_count);
+        for i in 0..chunk_count {
+            chunks.push(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("loki-qwen4-expert-cache-{i}")),
+                size: chunk_bytes,
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            }));
+        }
+        Self {
+            chunks,
+            slots_per_chunk,
+            slot_bytes,
+            keys: vec![None; total_slots],
+            stamps: vec![0; total_slots],
+            map: HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    fn slot_location(&self, slot: usize) -> (usize, u64) {
+        let chunk = slot / self.slots_per_chunk;
+        let local = slot % self.slots_per_chunk;
+        (chunk, (local * self.slot_bytes) as u64)
+    }
+
+    /// Claim a cache slot for `(layer, expert)`: returns `(slot, hit)`.
+    /// On a miss the caller uploads the expert into the active buffer and
+    /// mirrors it into the returned cache slot.
+    fn acquire(&mut self, layer: usize, expert: usize) -> (usize, bool) {
+        let key = (layer, expert);
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(&slot) = self.map.get(&key) {
+            self.stamps[slot] = tick;
+            return (slot, true);
+        }
+        let slot = if let Some(free) = self.keys.iter().position(|k| k.is_none()) {
+            free
+        } else {
+            let mut victim = 0usize;
+            let mut oldest = u64::MAX;
+            for (i, &stamp) in self.stamps.iter().enumerate() {
+                if stamp < oldest {
+                    oldest = stamp;
+                    victim = i;
+                }
+            }
+            victim
+        };
+        if let Some(old) = self.keys[slot] {
+            self.map.remove(&old);
+        }
+        self.keys[slot] = Some(key);
+        self.map.insert(key, slot);
+        self.stamps[slot] = tick;
+        (slot, false)
+    }
+}
+
+impl MoeW {
+    fn gate_off(&self) -> usize {
+        0
+    }
+    fn up_off(&self) -> usize {
+        align4(self.gate_exps.sub_bytes)
+    }
+    fn down_off(&self) -> usize {
+        self.up_off() + align4(self.up_exps.sub_bytes)
+    }
+}
+
+/// Shared immutable GPU resources and the expert cache for one loaded model.
+pub struct Qwen4ExpGpuShared {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    cfg: Qwen4ExpConfig,
+    gguf: Arc<GgufFile>,
+    bgl: wgpu::BindGroupLayout,
+    _layout: wgpu::PipelineLayout,
+    pipes: HashMap<&'static str, wgpu::ComputePipeline>,
+    dummy: wgpu::Buffer,
+    aux: wgpu::Buffer,
+    perm: wgpu::Buffer,
+    weights: Vec<Dense>,
+    layers: Vec<LayerW>,
+    embed: usize,
+    output: usize,
+    out_hc_down: usize,
+    out_hc_up: usize,
+    out_hc_norm: u32,
+    ple: Option<PleW>,
+    inv_freq_off: u32,
+    cache: Mutex<ExpertCache>,
+    layout_info: Qwen4ExpGpuLayout,
+    dense_bytes: u64,
+    uniform_arena: wgpu::Buffer,
+    uniform_stride: u64,
+    uniform_cursor: Mutex<u64>,
+    bg_cache: Mutex<HashMap<[usize; 9], Arc<wgpu::BindGroup>>>,
+}
+
+/// Op uniform parameter words (matches `OpsParams` in `qwen4_ops.wgsl`).
+#[derive(Clone, Copy)]
+struct OpParams([u32; OPS_UNIFORM_WORDS]);
+
+impl OpParams {
+    fn new() -> Self {
+        Self([0; OPS_UNIFORM_WORDS])
+    }
+    fn set(mut self, index: usize, v: u32) -> Self {
+        self.0[index] = v;
+        self
+    }
+    fn n(self, v: usize) -> Self {
+        self.set(0, v as u32)
+    }
+    fn k(self, v: usize) -> Self {
+        self.set(1, v as u32)
+    }
+    fn groups(self, v: usize) -> Self {
+        self.set(2, v as u32)
+    }
+    fn gs(self, v: usize) -> Self {
+        self.set(3, v as u32)
+    }
+    fn off(self, idx: usize, v: u32) -> Self {
+        self.set(4 + idx, v)
+    }
+    fn a(self, v: u32) -> Self {
+        self.set(12, v)
+    }
+    fn b(self, v: u32) -> Self {
+        self.set(13, v)
+    }
+    fn c(self, v: u32) -> Self {
+        self.set(14, v)
+    }
+    fn d(self, v: u32) -> Self {
+        self.set(15, v)
+    }
+    fn e(self, v: u32) -> Self {
+        self.set(16, v)
+    }
+    fn f0(self, v: f32) -> Self {
+        self.set(20, v.to_bits())
+    }
+    fn f1(self, v: f32) -> Self {
+        self.set(21, v.to_bits())
+    }
+}
+
+/// One compute dispatch queued in a batch: pipeline entry, cached bind group
+/// (dynamic uniform offset already resolved) and workgroup grid.
+struct DispatchRec {
+    entry: &'static str,
+    bg: Arc<wgpu::BindGroup>,
+    offset: u32,
+    grid: (u32, u32),
+}
+
+/// One command encoder accumulating compute dispatches. Uniform parameters
+/// are packed stride-aligned and uploaded once at submit into the shared
+/// uniform arena; a single compute pass encodes every dispatch in order.
+struct Batch<'a> {
+    shared: &'a Qwen4ExpGpuShared,
+    gpu_id: u64,
+    base: u64,
+    uniform: Vec<u8>,
+    records: Vec<DispatchRec>,
+    encoder: wgpu::CommandEncoder,
+}
+
+impl<'a> Batch<'a> {
+    fn new(shared: &'a Qwen4ExpGpuShared, gpu_id: u64) -> Self {
+        let base = shared.reserve_uniform_region();
+        Self {
+            shared,
+            gpu_id,
+            base,
+            uniform: Vec::new(),
+            records: Vec::new(),
+            encoder: shared
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("loki-qwen4-gpu"),
+                }),
+        }
+    }
+
+    fn dispatch(
+        &mut self,
+        entry: &'static str,
+        uniform: &[u32],
+        buffers: [&wgpu::Buffer; 8],
+        grid: (u32, u32),
+    ) {
+        if grid.0 == 0 || grid.1 == 0 {
+            return;
+        }
+        let stride = self.shared.uniform_stride as usize;
+        let slot = self.uniform.len();
+        if slot + stride > BATCH_UNIFORM_SLOTS * stride {
+            panic!("qwen4exp gpu: batch uniform budget exceeded for '{entry}'");
+        }
+        self.uniform
+            .extend_from_slice(bytemuck::cast_slice(uniform));
+        self.uniform.resize(slot + stride, 0);
+        let bg = self.shared.bind_group_for(self.gpu_id, buffers);
+        let offset = self.base + slot as u64;
+        self.records.push(DispatchRec {
+            entry,
+            bg,
+            offset: offset as u32,
+            grid,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemv(
+        &mut self,
+        kind: GemvKind,
+        weight: &wgpu::Buffer,
+        rows: usize,
+        cols: usize,
+        w_word_off: u32,
+        x_buf: &wgpu::Buffer,
+        x_off: u32,
+        y_buf: &wgpu::Buffer,
+        y_off: u32,
+    ) {
+        self.gemv_epi(
+            kind, weight, rows, cols, w_word_off, x_buf, x_off, y_buf, y_off, 0, 0.0,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_epi(
+        &mut self,
+        kind: GemvKind,
+        weight: &wgpu::Buffer,
+        rows: usize,
+        cols: usize,
+        w_word_off: u32,
+        x_buf: &wgpu::Buffer,
+        x_off: u32,
+        y_buf: &wgpu::Buffer,
+        y_off: u32,
+        epilogue: u32,
+        fval: f32,
+    ) {
+        let mut p = [0u32; GEMV_UNIFORM_WORDS];
+        p[0] = rows as u32;
+        p[1] = cols as u32;
+        p[2] = w_word_off;
+        p[3] = x_off;
+        p[4] = y_off;
+        p[5] = epilogue;
+        p[6] = fval.to_bits();
+        let d = &self.shared.dummy;
+        self.dispatch(
+            kind.entry(),
+            &p,
+            [weight, x_buf, y_buf, d, d, d, d, d],
+            row_grid(rows),
+        );
+    }
+
+    /// Rank-batched gate+up expert GEMV with fused SiLU(gate)*up output.
+    #[allow(clippy::too_many_arguments)]
+    fn experts_gate_up(
+        &mut self,
+        kind: GemvKind,
+        weight: &wgpu::Buffer,
+        ranks: u32,
+        rows: usize,
+        cols: usize,
+        gate_word_off: u32,
+        up_word_off: u32,
+        rank_words: u32,
+        x_buf: &wgpu::Buffer,
+        x_off: u32,
+        x_rank_stride: u32,
+        y_buf: &wgpu::Buffer,
+        y_off: u32,
+        y_rank_stride: u32,
+    ) {
+        let mut p = [0u32; GEMV_UNIFORM_WORDS];
+        p[0] = rows as u32;
+        p[1] = cols as u32;
+        p[2] = gate_word_off;
+        p[3] = x_off;
+        p[4] = y_off;
+        p[7] = up_word_off;
+        p[8] = rank_words;
+        p[9] = x_rank_stride;
+        p[10] = y_rank_stride;
+        let d = &self.shared.dummy;
+        self.dispatch(
+            kind.expert_gate_up_entry(),
+            &p,
+            [weight, x_buf, y_buf, d, d, d, d, d],
+            (rows as u32, ranks),
+        );
+    }
+
+    /// Rank-batched down expert GEMV writing unweighted per-rank outputs.
+    #[allow(clippy::too_many_arguments)]
+    fn experts_down(
+        &mut self,
+        kind: GemvKind,
+        weight: &wgpu::Buffer,
+        ranks: u32,
+        rows: usize,
+        cols: usize,
+        down_word_off: u32,
+        rank_words: u32,
+        x_buf: &wgpu::Buffer,
+        x_off: u32,
+        x_rank_stride: u32,
+        y_buf: &wgpu::Buffer,
+        y_off: u32,
+        y_rank_stride: u32,
+    ) {
+        let mut p = [0u32; GEMV_UNIFORM_WORDS];
+        p[0] = rows as u32;
+        p[1] = cols as u32;
+        p[2] = down_word_off;
+        p[3] = x_off;
+        p[4] = y_off;
+        p[8] = rank_words;
+        p[9] = x_rank_stride;
+        p[10] = y_rank_stride;
+        let d = &self.shared.dummy;
+        self.dispatch(
+            kind.expert_down_entry(),
+            &p,
+            [weight, x_buf, y_buf, d, d, d, d, d],
+            (rows as u32, ranks),
+        );
+    }
+
+    fn copy_buffer(
+        &mut self,
+        src: &wgpu::Buffer,
+        src_off: u64,
+        dst: &wgpu::Buffer,
+        dst_off: u64,
+        size: u64,
+    ) {
+        if size > 0 {
+            self.encoder
+                .copy_buffer_to_buffer(src, src_off, dst, dst_off, size);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ops(
+        &mut self,
+        entry: &'static str,
+        params: OpParams,
+        buffers: [&wgpu::Buffer; 8],
+        grid: (u32, u32),
+    ) {
+        self.dispatch(entry, &params.0, buffers, grid);
+    }
+
+    fn submit(&mut self) {
+        if !self.records.is_empty() {
+            self.shared
+                .queue
+                .write_buffer(&self.shared.uniform_arena, self.base, &self.uniform);
+            {
+                let mut pass = self
+                    .encoder
+                    .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("loki-qwen4-gpu"),
+                        timestamp_writes: None,
+                    });
+                for rec in &self.records {
+                    let pipeline = self.shared.pipes.get(rec.entry).unwrap_or_else(|| {
+                        panic!("qwen4exp gpu: missing pipeline '{}'", rec.entry)
+                    });
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, rec.bg.as_ref(), &[rec.offset]);
+                    pass.dispatch_workgroups(rec.grid.0, rec.grid.1, 1);
+                }
+            }
+            self.records.clear();
+            self.uniform.clear();
+        }
+        let next = self
+            .shared
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("loki-qwen4-gpu"),
+            });
+        let finished = std::mem::replace(&mut self.encoder, next).finish();
+        self.shared.queue.submit(Some(finished));
+        self.base = self.shared.reserve_uniform_region();
+    }
+}
+
+fn make_pipe(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    entry: &'static str,
+) -> wgpu::ComputePipeline {
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(entry),
+        layout: Some(layout),
+        module,
+        entry_point: entry,
+        compilation_options: Default::default(),
+    })
+}
+
+/// Flush helper: submit an empty queue batch to release growable staging
+/// memory accumulated by `queue.write_buffer` during weight upload.
+fn flush_writes(queue: &wgpu::Queue) {
+    queue.submit(None::<wgpu::CommandBuffer>);
+}
+
+fn validate_gpu_geometry(cfg: &Qwen4ExpConfig) -> Result<(), EngineError> {
+    let unsupported = |msg: String| EngineError::UnsupportedFeature(format!("qwen4exp gpu: {msg}"));
+    if cfg.n_embd == 0 || cfg.n_layer == 0 || cfg.n_vocab == 0 {
+        return Err(unsupported("zero hidden/layer/vocab dimension".into()));
+    }
+    if cfg.hc_count != HC_STREAMS {
+        return Err(unsupported(format!(
+            "hyper-connection stream count {} is not supported (expected {HC_STREAMS})",
+            cfg.hc_count
+        )));
+    }
+    if cfg.head_dim == 0 || cfg.head_dim > 256 {
+        return Err(unsupported(format!(
+            "attention head_dim {} is outside the 1..=256 kernel range",
+            cfg.head_dim
+        )));
+    }
+    if cfg.indexer_head_dim == 0 || cfg.indexer_head_dim > 256 {
+        return Err(unsupported(format!(
+            "indexer head_dim {} is outside the 1..=256 kernel range",
+            cfg.indexer_head_dim
+        )));
+    }
+    if cfg.rope_dim == 0 || cfg.rope_dim % 2 != 0 || cfg.rope_dim > cfg.head_dim {
+        return Err(unsupported(format!(
+            "partial RoPE dim {} is not a positive even value <= head_dim {}",
+            cfg.rope_dim, cfg.head_dim
+        )));
+    }
+    if cfg.qsa_layers() > 0 {
+        if cfg.rope_dim > cfg.indexer_head_dim {
+            return Err(unsupported(format!(
+                "partial RoPE dim {} exceeds indexer head dim {}",
+                cfg.rope_dim, cfg.indexer_head_dim
+            )));
+        }
+        if cfg.n_head_kv == 0 || cfg.n_head % cfg.n_head_kv != 0 {
+            return Err(unsupported(format!(
+                "query/kv head counts {} / {} are not divisible",
+                cfg.n_head, cfg.n_head_kv
+            )));
+        }
+        if cfg.indexer_compress_ratio == 0 || cfg.indexer_heads == 0 || cfg.indexer_budget == 0 {
+            return Err(unsupported(
+                "indexer heads/budget/compression ratio must be positive".into(),
+            ));
+        }
+        let ratio = cfg.indexer_compress_ratio;
+        let budget_blocks = cfg.indexer_budget / ratio;
+        let max_attended = budget_blocks
+            .saturating_mul(ratio)
+            .saturating_add(ratio.saturating_sub(1));
+        if max_attended > MAX_ATTENDED {
+            return Err(unsupported(format!(
+                "indexer budget {} with compression ratio {ratio} needs up to {max_attended} attended positions; the GPU attention kernel supports at most {MAX_ATTENDED}",
+                cfg.indexer_budget
+            )));
+        }
+    }
+    if cfg.gdn_layers() > 0 {
+        if cfg.gdn_head_dim == 0
+            || cfg.gdn_k_heads == 0
+            || cfg.gdn_v_heads == 0
+            || cfg.gdn_v_heads % cfg.gdn_k_heads != 0
+        {
+            return Err(unsupported(format!(
+                "gated-delta head geometry k_heads={} v_heads={} head_dim={} is invalid",
+                cfg.gdn_k_heads, cfg.gdn_v_heads, cfg.gdn_head_dim
+            )));
+        }
+        if cfg.gdn_conv_kernel != 4 {
+            return Err(unsupported(format!(
+                "gated-delta convolution kernel {} is not supported (expected 4)",
+                cfg.gdn_conv_kernel
+            )));
+        }
+    }
+    if cfg.n_expert == 0
+        || cfg.n_expert_used == 0
+        || cfg.n_expert_used > cfg.n_expert
+        || cfg.n_ff_expert == 0
+        || cfg.n_ff_shared == 0
+    {
+        return Err(unsupported(format!(
+            "MoE geometry experts={} top_k={} ff={} shared_ff={} is invalid",
+            cfg.n_expert, cfg.n_expert_used, cfg.n_ff_expert, cfg.n_ff_shared
+        )));
+    }
+    if cfg.ple_layers.contains(&PLE_LAYER) && (cfg.ple_conv_kernel != 4 || cfg.ple_ngram_size == 0)
+    {
+        return Err(unsupported(format!(
+            "PLE convolution kernel {} / n-gram stride {} is not supported",
+            cfg.ple_conv_kernel, cfg.ple_ngram_size
+        )));
+    }
+    Ok(())
+}
+
+impl Qwen4ExpGpuShared {
+    /// Load the architecture's dense weights into VRAM, build the wgpu
+    /// pipelines and allocate the routed-expert cache.
+    ///
+    /// `capacity` is the KV/state context capacity per slot and `slots` the
+    /// number of engine slots (used only for VRAM budget accounting).
+    pub fn new(
+        gguf: Arc<GgufFile>,
+        cfg: Qwen4ExpConfig,
+        capacity: usize,
+        slots: usize,
+        vram_budget_mib: Option<u64>,
+        moe_cache_mib: Option<u64>,
+    ) -> Result<Arc<Self>, EngineError> {
+        validate_gpu_geometry(&cfg)?;
+        if capacity == 0 {
+            return Err(EngineError::Inference(
+                "qwen4exp context capacity must be positive".into(),
+            ));
+        }
+        let (adapter, device, queue) = create_gpu_device()
+            .map_err(|e| EngineError::Inference(format!("qwen4exp gpu: {e}")))?;
+        let limits = device.limits();
+        let max_storage_bind = limits.max_storage_buffer_binding_size as u64;
+        let hidden = cfg.n_embd;
+        let width = cfg.hc_width();
+        let hd = cfg.gdn_head_dim;
+        let k_heads = cfg.gdn_k_heads;
+        let v_heads = cfg.gdn_v_heads;
+        let per_key = v_heads / k_heads.max(1);
+        let perm: Vec<usize> = (0..v_heads)
+            .map(|h| (h % per_key) * k_heads + h / per_key)
+            .collect();
+
+        let mut dense: Vec<Dense> = Vec::new();
+        let mut dense_bytes: u64 = 0;
+        let mut added_since_flush: u64 = 0;
+        let mut add_dense_many = |names: &[&str]| -> Result<usize, EngineError> {
+            let mut kind: Option<GemvKind> = None;
+            let mut cols_total: usize = 0;
+            let mut rows_total: usize = 0;
+            let mut payload: Vec<u8> = Vec::new();
+            let mut converted_any = false;
+            for name in names {
+                let info = gguf
+                    .tensor(name)
+                    .ok_or_else(|| EngineError::MissingTensor((*name).to_string()))?;
+                let cols = info.ne(0) as usize;
+                let rows = info.rows() as usize;
+                let bytes = gguf.tensor_bytes(name)?;
+                let this_kind = match info.ty {
+                    GgmlType::Q8_0 => GemvKind::Q8_0,
+                    GgmlType::F32 => GemvKind::F32,
+                    GgmlType::BF16 => GemvKind::F32,
+                    other => {
+                        return Err(EngineError::UnsupportedFeature(format!(
+                            "qwen4exp gpu: dense tensor '{name}' uses unsupported type {other:?}"
+                        )))
+                    }
+                };
+                match kind {
+                    None => {
+                        kind = Some(this_kind);
+                        cols_total = cols;
+                    }
+                    Some(k) => {
+                        if k != this_kind || cols != cols_total {
+                            return Err(EngineError::Inference(format!(
+                                "qwen4exp gpu: cannot concatenate dense tensor '{name}' (kind {this_kind:?}, cols {cols}) with kind {k:?}, cols {cols_total}"
+                            )));
+                        }
+                    }
+                }
+                let row_bytes = this_kind.row_bytes(cols).map_err(EngineError::Inference)?;
+                if row_bytes % 4 != 0 {
+                    return Err(EngineError::Inference(format!(
+                        "qwen4exp gpu: tensor '{name}' row stride {row_bytes} is not word-aligned"
+                    )));
+                }
+                match info.ty {
+                    GgmlType::Q8_0 | GgmlType::F32 => {
+                        let expected = rows.checked_mul(row_bytes).ok_or_else(|| {
+                            EngineError::Inference("tensor byte size overflow".into())
+                        })?;
+                        if bytes.len() != expected {
+                            return Err(EngineError::Inference(format!(
+                                "qwen4exp gpu: tensor '{name}' has {} bytes, expected {expected}",
+                                bytes.len()
+                            )));
+                        }
+                        payload.extend_from_slice(bytes);
+                    }
+                    GgmlType::BF16 => {
+                        let expected = rows
+                            .checked_mul(cols)
+                            .and_then(|n| n.checked_mul(2))
+                            .ok_or_else(|| {
+                                EngineError::Inference("tensor byte size overflow".into())
+                            })?;
+                        if bytes.len() != expected {
+                            return Err(EngineError::Inference(format!(
+                                "qwen4exp gpu: BF16 tensor '{name}' has {} bytes, expected {expected}",
+                                bytes.len()
+                            )));
+                        }
+                        converted_any = true;
+                        for pair in bytes.chunks_exact(2) {
+                            let bits = u16::from_le_bytes([pair[0], pair[1]]);
+                            payload.extend_from_slice(&bf16_to_f32(bits).to_le_bytes());
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                rows_total = rows_total.saturating_add(rows);
+            }
+            let kind =
+                kind.ok_or_else(|| EngineError::Inference("empty dense tensor list".into()))?;
+            if payload.len() as u64 > max_storage_bind {
+                return Err(EngineError::UnsupportedFeature(format!(
+                    "qwen4exp gpu: dense tensor group '{}' ({} bytes) exceeds the adapter storage binding limit {max_storage_bind}",
+                    names.join("+"),
+                    payload.len()
+                )));
+            }
+            let label = if converted_any {
+                "loki-qwen4-dense-c"
+            } else {
+                "loki-qwen4-dense"
+            };
+            let buf = storage_init(&device, label, &payload);
+            let stored = buf.size();
+            let idx = dense.len();
+            dense.push(Dense {
+                buf,
+                kind,
+                rows: rows_total,
+                cols: cols_total,
+            });
+            dense_bytes = dense_bytes.saturating_add(stored);
+            added_since_flush = added_since_flush.saturating_add(stored);
+            if added_since_flush >= 256 * 1024 * 1024 {
+                flush_writes(&queue);
+                added_since_flush = 0;
+            }
+            Ok(idx)
+        };
+
+        let mut aux = AuxBuilder::new();
+        let mut layers: Vec<LayerW> = Vec::with_capacity(cfg.n_layer);
+        for layer in 0..cfg.n_layer {
+            let p = format!("blk.{layer}.");
+            let attn_hc_norm =
+                aux.push_f32(&read_vec(&gguf, &format!("{p}hc_attn_norm.weight"), width)?);
+            let ffn_hc_norm =
+                aux.push_f32(&read_vec(&gguf, &format!("{p}hc_ffn_norm.weight"), width)?);
+            let shexp_score_off = aux.push_f32(&read_vec(
+                &gguf,
+                &format!("{p}ffn_gate_inp_shexp.weight"),
+                hidden,
+            )?);
+
+            let p0 = format!("{p}hc_attn_down_inject.weight");
+            let hc_attn_down = add_dense_many(&[&p0])?;
+            let p0 = format!("{p}hc_attn_up.weight");
+            let hc_attn_up = add_dense_many(&[&p0])?;
+            let p0 = format!("{p}hc_ffn_down_inject.weight");
+            let hc_ffn_down = add_dense_many(&[&p0])?;
+            let p0 = format!("{p}hc_ffn_up.weight");
+            let hc_ffn_up = add_dense_many(&[&p0])?;
+
+            let mixer = if cfg.is_qsa(layer) {
+                let q_norm_off = aux.push_f32(&read_vec(
+                    &gguf,
+                    &format!("{p}attn_q_norm.weight"),
+                    cfg.head_dim,
+                )?);
+                let k_norm_off = aux.push_f32(&read_vec(
+                    &gguf,
+                    &format!("{p}attn_k_norm.weight"),
+                    cfg.head_dim,
+                )?);
+                let iq_norm_off = aux.push_f32(&read_vec(
+                    &gguf,
+                    &format!("{p}indexer.q_norm.weight"),
+                    cfg.indexer_head_dim,
+                )?);
+                let ik_norm_off = aux.push_f32(&read_vec(
+                    &gguf,
+                    &format!("{p}indexer.k_norm.weight"),
+                    cfg.indexer_head_dim,
+                )?);
+                let n0 = format!("{p}attn_q.weight");
+                let n1 = format!("{p}attn_k.weight");
+                let n2 = format!("{p}attn_v.weight");
+                let attn_qkv = add_dense_many(&[n0.as_str(), n1.as_str(), n2.as_str()])?;
+                let n0 = format!("{p}attn_output.weight");
+                let attn_out = add_dense_many(&[n0.as_str()])?;
+                let n0 = format!("{p}indexer.q_proj.weight");
+                let n1 = format!("{p}indexer.k_proj.weight");
+                let indexer_qk = add_dense_many(&[n0.as_str(), n1.as_str()])?;
+                MixerW::Qsa(QsaLayerW {
+                    attn_qkv,
+                    attn_out,
+                    indexer_qk,
+                    q_norm_off,
+                    k_norm_off,
+                    iq_norm_off,
+                    ik_norm_off,
+                })
+            } else {
+                let raw_a = read_vec(&gguf, &format!("{p}ssm_a"), v_heads)?;
+                let mut ssm_a = vec![0.0f32; v_heads];
+                for (h, dst) in ssm_a.iter_mut().enumerate() {
+                    let value = raw_a[perm[h]];
+                    if !value.is_finite() || value >= 0.0 {
+                        return Err(EngineError::UnsupportedFeature(format!(
+                            "{p}ssm_a[{h}] = {value}; expected a strictly negative decay rate"
+                        )));
+                    }
+                    *dst = value;
+                }
+                let raw_dt = read_vec(&gguf, &format!("{p}ssm_dt.bias"), v_heads)?;
+                let dt_bias: Vec<f32> = perm.iter().map(|&row| raw_dt[row]).collect();
+                let norm = read_vec(&gguf, &format!("{p}ssm_norm.weight"), hd)?;
+                let channels = cfg.gdn_conv_channels();
+                let raw_conv = read_vec(&gguf, &format!("{p}ssm_conv1d.weight"), channels * 4)?;
+                let key_dim = cfg.gdn_key_dim();
+                let mut conv_taps = vec![0.0f32; channels * 4];
+                for c in 0..channels {
+                    let stored = if c < 2 * key_dim {
+                        c
+                    } else {
+                        let r = c - 2 * key_dim;
+                        2 * key_dim + perm[r / hd] * hd + r % hd
+                    };
+                    conv_taps[c * 4..c * 4 + 4]
+                        .copy_from_slice(&raw_conv[stored * 4..stored * 4 + 4]);
+                }
+                let ssma_off = aux.push_f32(&ssm_a);
+                let dt_bias_off = aux.push_f32(&dt_bias);
+                let ssm_norm_off = aux.push_f32(&norm);
+                let conv_taps_off = aux.push_f32(&conv_taps);
+                let n0 = format!("{p}attn_qkv_gate.weight");
+                let n1 = format!("{p}ssm_beta_alpha.weight");
+                let qkv_beta = add_dense_many(&[n0.as_str(), n1.as_str()])?;
+                let n0 = format!("{p}ssm_out.weight");
+                let ssm_out = add_dense_many(&[n0.as_str()])?;
+                MixerW::Gdn(GdnLayerW {
+                    qkv_beta,
+                    ssm_out,
+                    ssma_off,
+                    dt_bias_off,
+                    ssm_norm_off,
+                    conv_taps_off,
+                })
+            };
+
+            let n0 = format!("{p}ffn_gate_inp.weight");
+            let gate_inp = add_dense_many(&[n0.as_str()])?;
+            let n0 = format!("{p}ffn_gate_shexp.weight");
+            let n1 = format!("{p}ffn_up_shexp.weight");
+            let sh_gateup = add_dense_many(&[n0.as_str(), n1.as_str()])?;
+            let n0 = format!("{p}ffn_down_shexp.weight");
+            let sh_down = add_dense_many(&[n0.as_str()])?;
+            let gate_exps = ExpertTensor::new(
+                &gguf,
+                &format!("{p}ffn_gate_exps.weight"),
+                cfg.n_expert,
+                cfg.n_ff_expert,
+            )?;
+            let up_exps = ExpertTensor::new(
+                &gguf,
+                &format!("{p}ffn_up_exps.weight"),
+                cfg.n_expert,
+                cfg.n_ff_expert,
+            )?;
+            let down_exps = ExpertTensor::new(
+                &gguf,
+                &format!("{p}ffn_down_exps.weight"),
+                cfg.n_expert,
+                hidden,
+            )?;
+            if gate_exps.kind != up_exps.kind || gate_exps.cols != up_exps.cols {
+                return Err(EngineError::Inference(format!(
+                    "qwen4exp gpu: layer {layer} gate/up expert tensors differ in layout"
+                )));
+            }
+            let slot_need = align4(gate_exps.sub_bytes)
+                + align4(up_exps.sub_bytes)
+                + align4(down_exps.sub_bytes);
+            layers.push(LayerW {
+                attn_hc_norm,
+                ffn_hc_norm,
+                hc_attn_down,
+                hc_attn_up,
+                hc_ffn_down,
+                hc_ffn_up,
+                mixer,
+                moe: MoeW {
+                    gate_inp,
+                    shexp_score_off,
+                    sh_gateup,
+                    sh_down,
+                    gate_exps,
+                    up_exps,
+                    down_exps,
+                    slot_need,
+                },
+            });
+        }
+
+        let n0 = "token_embd.weight";
+        let embed = add_dense_many(&[n0])?;
+        let n0 = "output.weight";
+        let output = add_dense_many(&[n0])?;
+        let n0 = "output_hc_down.weight";
+        let out_hc_down = add_dense_many(&[n0])?;
+        let n0 = "output_hc_up.weight";
+        let out_hc_up = add_dense_many(&[n0])?;
+        let out_hc_norm = aux.push_f32(&read_vec(&gguf, "output_hc_norm.weight", width)?);
+
+        let ple = if cfg.ple_layers.contains(&PLE_LAYER) {
+            let p = format!("blk.{PLE_LAYER}.");
+            let norm_key =
+                aux.push_f32(&read_vec(&gguf, &format!("{p}ple_norm_key.weight"), width)?);
+            let norm_query = aux.push_f32(&read_vec(
+                &gguf,
+                &format!("{p}ple_norm_query.weight"),
+                width,
+            )?);
+            let norm_conv = aux.push_f32(&read_vec(
+                &gguf,
+                &format!("{p}ple_norm_conv.weight"),
+                width,
+            )?);
+            let bytes = gguf.tensor_bytes(&format!("{p}ple_conv1d.weight"))?;
+            let expected = width * 4 * 2;
+            if bytes.len() != expected {
+                return Err(EngineError::Inference(format!(
+                    "tensor '{p}ple_conv1d.weight' has {} bytes, expected {expected}",
+                    bytes.len()
+                )));
+            }
+            let mut conv = vec![0.0f32; width * 4];
+            for c in 0..width {
+                for j in 0..4 {
+                    let off = (c * 4 + j) * 2;
+                    let bits = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
+                    conv[c * 4 + j] = bf16_to_f32(bits);
+                }
+            }
+            let conv_taps = aux.push_f32(&conv);
+            let n0 = format!("{p}ple_key.weight");
+            let n1 = format!("{p}ple_value.weight");
+            let keyvalue = add_dense_many(&[n0.as_str(), n1.as_str()])?;
+            Some(PleW {
+                keyvalue,
+                norm_key,
+                norm_query,
+                norm_conv,
+                conv_taps,
+            })
+        } else {
+            None
+        };
+        let inv_freq_off = aux.push_f32(&rope_inv_freq(cfg.rope_theta, cfg.rope_dim));
+        drop(add_dense_many);
+
+        // ---- expert cache sizing ----
+        let slot_bytes = layers
+            .iter()
+            .map(|l| l.moe.slot_need)
+            .max()
+            .unwrap_or(0)
+            .max(4);
+        if slot_bytes as u64 > max_storage_bind {
+            return Err(EngineError::UnsupportedFeature(
+                "qwen4exp gpu: expert slot exceeds adapter storage binding limit".into(),
+            ));
+        }
+        let routed_total: u64 = layers
+            .iter()
+            .map(|l| {
+                l.moe
+                    .gate_exps
+                    .total_bytes
+                    .saturating_add(l.moe.up_exps.total_bytes)
+                    .saturating_add(l.moe.down_exps.total_bytes)
+            })
+            .sum();
+        let state_slot_bytes = state_bytes(&cfg, capacity) as u64;
+        let total_state = state_slot_bytes.saturating_mul(slots.max(1) as u64);
+        let min_cache = (cfg.n_expert_used.max(1) as u64).saturating_mul(slot_bytes as u64);
+        let cache_bytes = if let Some(budget_mib) = vram_budget_mib {
+            if budget_mib == 0 {
+                return Err(EngineError::UnsupportedFeature(
+                    "qwen4exp gpu: --vram-budget-mib must be positive".into(),
+                ));
+            }
+            let budget = budget_mib.checked_mul(1024 * 1024).ok_or_else(|| {
+                EngineError::UnsupportedFeature(
+                    "qwen4exp gpu: --vram-budget-mib overflows bytes".into(),
+                )
+            })?;
+            let floor = dense_bytes
+                .saturating_add(total_state)
+                .saturating_add(min_cache);
+            if budget < floor {
+                return Err(EngineError::UnsupportedFeature(format!(
+                        "qwen4exp gpu: --vram-budget-mib {budget_mib} is too small: dense weights {:.1} MiB + per-slot state {:.1} MiB x {} slot(s) + minimum {}-slot expert cache {:.1} MiB = {:.1} MiB",
+                        dense_bytes as f64 / 1048576.0,
+                        state_slot_bytes as f64 / 1048576.0,
+                        slots.max(1),
+                        cfg.n_expert_used,
+                        min_cache as f64 / 1048576.0,
+                        floor as f64 / 1048576.0,
+                    )));
+            }
+            let avail = budget - dense_bytes - total_state;
+            match moe_cache_mib {
+                Some(c) => {
+                    let requested = c.checked_mul(1024 * 1024).ok_or_else(|| {
+                        EngineError::UnsupportedFeature(
+                            "qwen4exp gpu: --moe-expert-cache-mib overflows bytes".into(),
+                        )
+                    })?;
+                    if requested > avail {
+                        return Err(EngineError::UnsupportedFeature(format!(
+                                "qwen4exp gpu: --moe-expert-cache-mib {c} exceeds the VRAM left by --vram-budget-mib {budget_mib} after dense weights and state ({:.1} MiB)",
+                                avail as f64 / 1048576.0
+                            )));
+                    }
+                    requested
+                }
+                None => avail.min(mib(DEFAULT_QWEN4_EXPERT_CACHE_MIB)),
+            }
+        } else {
+            match moe_cache_mib {
+                    Some(0) => {
+                        return Err(EngineError::UnsupportedFeature(
+                            "qwen4exp gpu: --moe-expert-cache-mib 0 disables the routed expert cache; use --device cpu or a positive cache budget".into(),
+                        ))
+                    }
+                    Some(c) => {
+                        if c > MAX_QWEN4_EXPERT_CACHE_MIB {
+                            return Err(EngineError::UnsupportedFeature(format!(
+                                "qwen4exp gpu: --moe-expert-cache-mib {c} exceeds the supported maximum {MAX_QWEN4_EXPERT_CACHE_MIB} MiB"
+                            )));
+                        }
+                        mib(c)
+                    }
+                    None => mib(DEFAULT_QWEN4_EXPERT_CACHE_MIB),
+                }
+        };
+        if cache_bytes < min_cache {
+            return Err(EngineError::UnsupportedFeature(format!(
+                    "qwen4exp gpu: expert cache budget {:.1} MiB is too small for the {} slots required by top-{} routing ({:.1} MiB)",
+                    cache_bytes as f64 / 1048576.0,
+                    cfg.n_expert_used,
+                    cfg.n_expert_used,
+                    min_cache as f64 / 1048576.0
+                )));
+        }
+        let total_slots = (cache_bytes / slot_bytes as u64) as usize;
+        let cache = ExpertCache::new(&device, total_slots, slot_bytes);
+        let cache_alloc: u64 = cache.chunks.iter().map(|b| b.size()).sum();
+
+        let aux_buf = storage_init(&device, "loki-qwen4-aux", bytemuck::cast_slice(&aux.words));
+        let perm_u32: Vec<u32> = perm.iter().map(|&v| v as u32).collect();
+        let perm_buf = storage_init(&device, "loki-qwen4-perm", bytemuck::cast_slice(&perm_u32));
+        let dummy = storage_init(&device, "loki-qwen4-dummy", &[0u8; 16]);
+        let min_align = device.limits().min_uniform_buffer_offset_alignment as u64;
+        let uniform_stride = (min_align.max(256) + 255) / 256 * 256;
+        let arena_slots = (UNIFORM_ARENA_BYTES / uniform_stride).max(BATCH_UNIFORM_SLOTS as u64);
+        let uniform_arena = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("loki-qwen4-uniform-arena"),
+            size: arena_slots * uniform_stride,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        if uniform_stride * BATCH_UNIFORM_SLOTS as u64 > uniform_arena.size() {
+            return Err(EngineError::UnsupportedFeature(
+                "qwen4exp gpu: uniform alignment exceeds the uniform arena".into(),
+            ));
+        }
+
+        // ---- bind group layout + pipelines (shared universal layout) ----
+        let mut bgl_entries: Vec<wgpu::BindGroupLayoutEntry> = Vec::with_capacity(9);
+        bgl_entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: true,
+                min_binding_size: None,
+            },
+            count: None,
+        });
+        for binding in 1..=8u32 {
+            bgl_entries.push(wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            });
+        }
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("loki-qwen4-bgl"),
+            entries: &bgl_entries,
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("loki-qwen4-layout"),
+            bind_group_layouts: &[&bgl],
+            push_constant_ranges: &[],
+        });
+        let gemv_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("loki-qwen4-gemv"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/qwen4_gemv.wgsl").into()),
+        });
+        let ops_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("loki-qwen4-ops"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/qwen4_ops.wgsl").into()),
+        });
+        let mut pipes: HashMap<&'static str, wgpu::ComputePipeline> = HashMap::new();
+        for entry in [
+            "gemv_q8_0",
+            "gemv_f32",
+            "gemv_q4k",
+            "gemv_q5k",
+            "gemv_q6k",
+            "experts_gate_up_q8_0",
+            "experts_gate_up_f32",
+            "experts_gate_up_q4k",
+            "experts_gate_up_q5k",
+            "experts_gate_up_q6k",
+            "experts_down_q8_0",
+            "experts_down_f32",
+            "experts_down_q4k",
+            "experts_down_q5k",
+            "experts_down_q6k",
+        ] {
+            pipes.insert(entry, make_pipe(&device, &layout, &gemv_module, entry));
+        }
+        for entry in [
+            "embed_row_q8_0",
+            "embed_row_f32",
+            "rms_norm_groups",
+            "l2norm_heads",
+            "gdn_conv",
+            "gdn_delta",
+            "gdn_out_norm",
+            "hc_mix",
+            "hc_write",
+            "ple_norm_gate",
+            "ple_gate_rmsnorm",
+            "ple_conv_write",
+            "qsa_q_norm_rope_gate",
+            "qsa_k_norm_rope_store",
+            "indexer_q_norm_rope",
+            "indexer_tail_pool",
+            "indexer_scores",
+            "qsa_attention",
+            "moe_combine",
+            "zero_f32",
+        ] {
+            pipes.insert(entry, make_pipe(&device, &layout, &ops_module, entry));
+        }
+
+        let layout_info = Qwen4ExpGpuLayout {
+                backend: "wgpu hybrid".to_string(),
+                adapter: adapter.name.clone(),
+                device_type: adapter.device_type.clone(),
+                api: adapter.backend.clone(),
+                full_gpu: false,
+                hybrid: true,
+                dense_vram_bytes: dense_bytes,
+                expert_cache_bytes: cache_alloc,
+                expert_cache_slots: total_slots,
+                expert_slot_bytes: slot_bytes as u64,
+                routed_expert_bytes_total: routed_total,
+                gpu_ops: vec![
+                    "dense Q8_0/F32 GEMV (embedding, hyper-connection, GDN/QSA/PLE projections, shared expert, router logits, output head)".into(),
+                    "RMSNorm/L2Norm, partial RoPE, SiLU/sigmoid/gating".into(),
+                    "hyper-connection mixing/injection/write".into(),
+                    "GDN depthwise convolution, gated delta-rule recurrence, gated output norm".into(),
+                    "QSA attention, indexer q/k RoPE, block pooling and block scoring".into(),
+                    "PLE key/value projections, stream gate, dilated convolution and injection".into(),
+                    "routed and shared MoE experts via fused weight-concatenated/rank-batched raw Q4_K/Q5_K/Q6_K/Q8_0/F32 GEMV kernels over VRAM-cached expert slots (GPU copy on hits, host mmap upload on misses)".into(),
+                ],
+                cpu_ops: vec![
+                    "PLE n-gram id hashing and 14 GiB table row gather (lookup_rows on host mmap/RAM)".into(),
+                    "MoE router softmax/top-k selection and weight renormalization".into(),
+                    "indexer top-k block selection and attended-position list construction".into(),
+                    "expert cache LRU/upload decisions and host-to-VRAM expert staging".into(),
+                    "sampling and the final logits readback".into(),
+                ],
+            };
+
+        let shared = Arc::new(Self {
+            device: Arc::clone(&device),
+            queue: Arc::clone(&queue),
+            cfg,
+            gguf,
+            bgl,
+            _layout: layout,
+            pipes,
+            dummy,
+            aux: aux_buf,
+            perm: perm_buf,
+            weights: dense,
+            layers,
+            embed,
+            output,
+            out_hc_down,
+            out_hc_up,
+            out_hc_norm,
+            ple,
+            inv_freq_off,
+            cache: Mutex::new(cache),
+            layout_info,
+            dense_bytes,
+            uniform_arena,
+            uniform_stride,
+            uniform_cursor: Mutex::new(0),
+            bg_cache: Mutex::new(HashMap::new()),
+        });
+        Ok(shared)
+    }
+
+    /// Report the GPU/hybrid memory layout.
+    pub fn layout(&self) -> &Qwen4ExpGpuLayout {
+        &self.layout_info
+    }
+
+    /// Dense weight bytes resident in VRAM.
+    pub fn dense_bytes(&self) -> u64 {
+        self.dense_bytes
+    }
+
+    fn reserve_uniform_region(&self) -> u64 {
+        let reserve = self.uniform_stride * BATCH_UNIFORM_SLOTS as u64;
+        let mut cur = self
+            .uniform_cursor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *cur + reserve > self.uniform_arena.size() {
+            let _ = self.device.poll(wgpu::Maintain::Wait);
+            *cur = 0;
+        }
+        let base = *cur;
+        *cur += reserve;
+        base
+    }
+
+    fn bind_group_for(&self, gpu_id: u64, buffers: [&wgpu::Buffer; 8]) -> Arc<wgpu::BindGroup> {
+        let key: [usize; 9] = [
+            gpu_id as usize,
+            buffers[0] as *const wgpu::Buffer as usize,
+            buffers[1] as *const wgpu::Buffer as usize,
+            buffers[2] as *const wgpu::Buffer as usize,
+            buffers[3] as *const wgpu::Buffer as usize,
+            buffers[4] as *const wgpu::Buffer as usize,
+            buffers[5] as *const wgpu::Buffer as usize,
+            buffers[6] as *const wgpu::Buffer as usize,
+            buffers[7] as *const wgpu::Buffer as usize,
+        ];
+        let mut cache = self
+            .bg_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(bg) = cache.get(&key) {
+            return Arc::clone(bg);
+        }
+        let mut entries: Vec<wgpu::BindGroupEntry> = Vec::with_capacity(9);
+        entries.push(wgpu::BindGroupEntry {
+            binding: 0,
+            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &self.uniform_arena,
+                offset: 0,
+                size: std::num::NonZeroU64::new(self.uniform_stride),
+            }),
+        });
+        for (i, buf) in buffers.iter().enumerate() {
+            entries.push(wgpu::BindGroupEntry {
+                binding: i as u32 + 1,
+                resource: buf.as_entire_binding(),
+            });
+        }
+        let bg = Arc::new(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("loki-qwen4-bg"),
+            layout: &self.bgl,
+            entries: &entries,
+        }));
+        cache.insert(key, Arc::clone(&bg));
+        bg
+    }
+
+    /// Architecture configuration.
+    pub fn config(&self) -> &Qwen4ExpConfig {
+        &self.cfg
+    }
+}
+
+/// Scratch arena offsets (f32/u32 word units) inside one runner's buffer.
+#[derive(Clone, Copy)]
+struct ScratchOffsets {
+    stack: u32,
+    mixed: u32,
+    mixed2: u32,
+    y: u32,
+    y2: u32,
+    xnorm: u32,
+    hc_low: u32,
+    hc_mix: u32,
+    hc_raw: u32,
+    qkv: u32,
+    beta_alpha: u32,
+    conv: u32,
+    core: u32,
+    x_tiled: u32,
+    q_gate_raw: u32,
+    q_normed: u32,
+    gate_sig: u32,
+    k_raw: u32,
+    v_raw: u32,
+    iq_raw: u32,
+    iq: u32,
+    ik_raw: u32,
+    scores: u32,
+    positions: u32,
+    attn_out: u32,
+    router_logits: u32,
+    sh_h: u32,
+    sh_down: u32,
+    dot: u32,
+    exp_h_all: u32,
+    exp_down_tmp: u32,
+    top_w: u32,
+    ple_emb: u32,
+    ple_key: u32,
+    ple_value: u32,
+    ple_gate: u32,
+    ple_gated: u32,
+    ple_gated_normed: u32,
+    logits: u32,
+    total_words: u32,
+}
+
+fn build_scratch(cfg: &Qwen4ExpConfig, capacity: usize) -> ScratchOffsets {
+    let hidden = cfg.n_embd;
+    let width = cfg.hc_width();
+    let vdim = cfg.gdn_value_dim();
+    let channels = cfg.gdn_conv_channels();
+    let qdim = cfg.q_dim();
+    let kvdim = cfg.kv_dim();
+    let iqdim = cfg.indexer_q_dim();
+    let idim = cfg.indexer_head_dim;
+    let ratio = cfg.indexer_compress_ratio.max(1);
+    let max_blocks = capacity / ratio + 1;
+    let mut cur: u32 = 0;
+    let mut alloc = |n: usize| -> u32 {
+        let off = cur;
+        cur = cur.wrapping_add(n as u32);
+        off
+    };
+    let stack = alloc(width);
+    let mixed = alloc(hidden);
+    let mixed2 = alloc(hidden);
+    let y = alloc(hidden);
+    let y2 = alloc(hidden);
+    let xnorm = alloc(width);
+    let hc_low = alloc(cfg.hc_lowrank);
+    let hc_mix = alloc(width);
+    let hc_raw = alloc(HC_STREAMS);
+    let qkv = alloc(channels + vdim);
+    let beta_alpha = alloc(2 * cfg.gdn_v_heads);
+    let conv = alloc(channels);
+    let core = alloc(vdim);
+    let x_tiled = alloc(vdim);
+    // QSA fused-projection output rows must stay contiguous: q_gate|k|v and
+    // iq|ik.
+    let q_gate_raw = alloc(2 * qdim);
+    let k_raw = alloc(kvdim);
+    let v_raw = alloc(kvdim);
+    let q_normed = alloc(qdim);
+    let gate_sig = alloc(qdim);
+    let iq_raw = alloc(iqdim);
+    let ik_raw = alloc(idim);
+    let iq = alloc(iqdim);
+    let scores = alloc(max_blocks);
+    let positions = alloc(MAX_ATTENDED);
+    let attn_out = alloc(qdim);
+    let router_logits = alloc(cfg.n_expert);
+    let top_k = cfg.n_expert_used.max(1);
+    let sh_h = alloc(cfg.n_ff_shared);
+    let sh_down = alloc(hidden);
+    let dot = alloc(1);
+    let exp_h_all = alloc(top_k * cfg.n_ff_expert);
+    let exp_down_tmp = alloc(top_k * hidden);
+    let top_w = alloc(top_k);
+    let ple_emb = alloc(hidden);
+    let ple_key = alloc(width);
+    let ple_value = alloc(hidden);
+    let ple_gate = alloc(HC_STREAMS);
+    let ple_gated = alloc(width);
+    let ple_gated_normed = alloc(width);
+    let logits = alloc(cfg.n_vocab);
+    ScratchOffsets {
+        stack,
+        mixed,
+        mixed2,
+        y,
+        y2,
+        xnorm,
+        hc_low,
+        hc_mix,
+        hc_raw,
+        qkv,
+        beta_alpha,
+        conv,
+        core,
+        x_tiled,
+        q_gate_raw,
+        q_normed,
+        gate_sig,
+        k_raw,
+        v_raw,
+        iq_raw,
+        iq,
+        ik_raw,
+        scores,
+        positions,
+        attn_out,
+        router_logits,
+        sh_h,
+        sh_down,
+        dot,
+        exp_h_all,
+        exp_down_tmp,
+        top_w,
+        ple_emb,
+        ple_key,
+        ple_value,
+        ple_gate,
+        ple_gated,
+        ple_gated_normed,
+        logits,
+        total_words: cur,
+    }
+}
+
+/// GPU/hybrid runner for one sequence slot of Qwen4-35B-A3B.
+pub struct Qwen4ExpGpuRunner {
+    shared: Arc<Qwen4ExpGpuShared>,
+    gpu_id: u64,
+    capacity: usize,
+    pos: usize,
+    tokens: Vec<u32>,
+    logits: Vec<f32>,
+    ngram_previous: Vec<i32>,
+    scratch: wgpu::Buffer,
+    gdn_state: wgpu::Buffer,
+    kv_k: wgpu::Buffer,
+    kv_v: wgpu::Buffer,
+    pooled: wgpu::Buffer,
+    tail: wgpu::Buffer,
+    ple_history: wgpu::Buffer,
+    active_experts: wgpu::Buffer,
+    router_rb: wgpu::Buffer,
+    scores_rb: wgpu::Buffer,
+    logits_rb: wgpu::Buffer,
+    so: ScratchOffsets,
+    max_blocks: usize,
+}
+
+impl Qwen4ExpGpuRunner {
+    pub fn from_shared(
+        shared: Arc<Qwen4ExpGpuShared>,
+        capacity: usize,
+    ) -> Result<Self, EngineError> {
+        if capacity == 0 {
+            return Err(EngineError::Inference(
+                "qwen4exp context capacity must be positive".into(),
+            ));
+        }
+        let cfg = shared.cfg.clone();
+        let so = build_scratch(&cfg, capacity);
+        let device = &shared.device;
+        let scratch = storage_buffer(device, "loki-qwen4-scratch", so.total_words as u64 * 4);
+        let gdn_conv_len = cfg.gdn_conv_channels() * 3;
+        let gdn_ssm_len = cfg.gdn_v_heads * cfg.gdn_head_dim * cfg.gdn_head_dim;
+        let gdn_words = cfg.gdn_layers() * (gdn_conv_len + gdn_ssm_len);
+        let gdn_state = storage_buffer(device, "loki-qwen4-gdn-state", gdn_words as u64 * 4);
+        let ratio = cfg.indexer_compress_ratio.max(1);
+        let max_blocks = capacity / ratio + 1;
+        let qsa = cfg.qsa_layers();
+        let kv_words = qsa * capacity * cfg.kv_dim();
+        let kv_k = storage_buffer(device, "loki-qwen4-kv-k", kv_words as u64 * 4);
+        let kv_v = storage_buffer(device, "loki-qwen4-kv-v", kv_words as u64 * 4);
+        let pooled_words = qsa * max_blocks * cfg.indexer_head_dim;
+        let pooled = storage_buffer(device, "loki-qwen4-pooled", pooled_words as u64 * 4);
+        let tail_words = qsa * cfg.indexer_head_dim;
+        let tail = storage_buffer(device, "loki-qwen4-tail", tail_words as u64 * 4);
+        let ple_words = if cfg.ple_layers.contains(&PLE_LAYER) {
+            cfg.hc_width() * (cfg.ple_conv_kernel - 1) * cfg.ple_ngram_size
+        } else {
+            0
+        };
+        let ple_history = storage_buffer(device, "loki-qwen4-ple-history", ple_words as u64 * 4);
+        let top_k = cfg.n_expert_used.max(1);
+        let active_bytes = (top_k as u64).saturating_mul(shared.layout_info.expert_slot_bytes);
+        let active_experts = storage_buffer(device, "loki-qwen4-active-experts", active_bytes);
+        let router_rb = readback_buffer(device, "loki-qwen4-router-rb", cfg.n_expert);
+        let scores_rb = readback_buffer(device, "loki-qwen4-scores-rb", max_blocks);
+        let logits_rb = readback_buffer(device, "loki-qwen4-logits-rb", cfg.n_vocab);
+        let ngram_previous = vec![cfg.ple_eos_token_id as i32; cfg.ngram.context_len()];
+        let logits = vec![0.0f32; cfg.n_vocab];
+        let mut runner = Self {
+            gpu_id: NEXT_RUNNER_ID.fetch_add(1, Ordering::Relaxed),
+            shared,
+            capacity,
+            pos: 0,
+            tokens: Vec::new(),
+            logits,
+            ngram_previous,
+            scratch,
+            gdn_state,
+            kv_k,
+            kv_v,
+            pooled,
+            tail,
+            ple_history,
+            active_experts,
+            router_rb,
+            scores_rb,
+            logits_rb,
+            so,
+            max_blocks,
+        };
+        runner.reset_state_gpu()?;
+        Ok(runner)
+    }
+
+    pub fn reset(&mut self) {
+        let _ = self.reset_state_gpu();
+    }
+
+    fn reset_state_gpu(&mut self) -> Result<(), EngineError> {
+        let shared = Arc::clone(&self.shared);
+        let mut batch = Batch::new(&shared, self.gpu_id);
+        dispatch_zero(
+            &shared,
+            &mut batch,
+            &self.gdn_state,
+            (self.gdn_state.size() / 4) as usize,
+        );
+        dispatch_zero(
+            &shared,
+            &mut batch,
+            &self.tail,
+            (self.tail.size() / 4) as usize,
+        );
+        dispatch_zero(
+            &shared,
+            &mut batch,
+            &self.ple_history,
+            (self.ple_history.size() / 4) as usize,
+        );
+        batch.submit();
+        self.pos = 0;
+        self.tokens.clear();
+        let eos = self.shared.cfg.ple_eos_token_id as i32;
+        self.ngram_previous.fill(eos);
+        Ok(())
+    }
+
+    pub fn config(&self) -> &Qwen4ExpConfig {
+        &self.shared.cfg
+    }
+
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn kv_type(&self) -> crate::config::KvCacheType {
+        crate::config::KvCacheType::F16
+    }
+
+    pub fn kv_type_label(&self) -> &'static str {
+        "f32"
+    }
+
+    pub fn kv_bytes(&self) -> usize {
+        state_bytes(&self.shared.cfg, self.capacity)
+    }
+
+    pub fn state_bytes_at(&self, capacity: usize) -> usize {
+        state_bytes(&self.shared.cfg, capacity)
+    }
+
+    pub fn logits(&self) -> &[f32] {
+        &self.logits
+    }
+
+    pub fn gpu_layout(&self) -> &Qwen4ExpGpuLayout {
+        self.shared.layout()
+    }
+
+    pub fn forward_token(&mut self, token: u32, pos: usize) -> Result<&[f32], EngineError> {
+        if pos != self.pos {
+            return Err(EngineError::Inference(format!(
+                "qwen4exp position mismatch: expected {pos}, runner is at {}",
+                self.pos
+            )));
+        }
+        self.forward_inner(token, pos, true)?;
+        Ok(&self.logits)
+    }
+
+    pub fn prefill_batch(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        need_last_logits: bool,
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        if start_pos != self.pos {
+            return Err(EngineError::Inference(format!(
+                "qwen4exp position mismatch: expected {start_pos}, runner is at {}",
+                self.pos
+            )));
+        }
+        if tokens.is_empty() {
+            if need_last_logits {
+                return Err(EngineError::Inference(
+                    "qwen4exp prefill of zero tokens cannot produce logits".into(),
+                ));
+            }
+            return Ok(None);
+        }
+        let end = start_pos
+            .checked_add(tokens.len())
+            .ok_or_else(|| EngineError::Inference("qwen4exp position overflow".into()))?;
+        if end > self.capacity {
+            return Err(EngineError::ContextLengthExceeded {
+                needed: end,
+                capacity: self.capacity,
+            });
+        }
+        for (i, &token) in tokens.iter().enumerate() {
+            let want = need_last_logits && i + 1 == tokens.len();
+            self.forward_inner(token, start_pos + i, want)?;
+        }
+        Ok(if need_last_logits {
+            Some(self.logits.clone())
+        } else {
+            None
+        })
+    }
+
+    pub fn rewind(&mut self, pos: usize) -> Result<(), EngineError> {
+        if pos > self.pos {
+            return Err(EngineError::Inference(format!(
+                "qwen4exp rewind position {pos} exceeds current position {}",
+                self.pos
+            )));
+        }
+        if pos == self.pos {
+            return Ok(());
+        }
+        if pos == 0 {
+            self.reset();
+            return Ok(());
+        }
+        let prefix: Vec<u32> = self
+            .tokens
+            .get(..pos)
+            .ok_or_else(|| {
+                EngineError::Inference(format!(
+                    "qwen4exp rewind prefix of {pos} tokens is unavailable"
+                ))
+            })?
+            .to_vec();
+        self.reset();
+        for (i, &token) in prefix.iter().enumerate() {
+            if let Err(error) = self.forward_inner(token, i, false) {
+                self.reset();
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn read_words(
+        &self,
+        src: &wgpu::Buffer,
+        src_word: u32,
+        count: usize,
+        rb: &wgpu::Buffer,
+    ) -> Result<Vec<f32>, EngineError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let bytes = (count * 4) as u64;
+        if bytes > rb.size() {
+            return Err(EngineError::Inference(format!(
+                "qwen4exp gpu: readback of {bytes} bytes exceeds buffer {} bytes",
+                rb.size()
+            )));
+        }
+        let mut encoder =
+            self.shared
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("loki-qwen4-readback"),
+                });
+        encoder.copy_buffer_to_buffer(src, src_word as u64 * 4, rb, 0, bytes);
+        self.shared.queue.submit(Some(encoder.finish()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        rb.slice(0..bytes)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+        let _ = self.shared.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|_| EngineError::Inference("qwen4exp gpu: readback callback dropped".into()))?
+            .map_err(|e| {
+                EngineError::Inference(format!("qwen4exp gpu: readback map failed: {e}"))
+            })?;
+        let out: Vec<f32> = {
+            let view = rb.slice(0..bytes).get_mapped_range();
+            view.chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+        rb.unmap();
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hc_read(
+        &self,
+        batch: &mut Batch<'_>,
+        down_idx: usize,
+        up_idx: usize,
+        norm_off: u32,
+        out_mixed: u32,
+        out_raw: Option<u32>,
+    ) -> Result<(), EngineError> {
+        let shared = &self.shared;
+        let cfg = &shared.cfg;
+        let so = &self.so;
+        let scratch = &self.scratch;
+        let aux = &shared.aux;
+        let d = &shared.dummy;
+        let hidden = cfg.n_embd;
+        let width = cfg.hc_width();
+        let streams = cfg.hc_count;
+        let lowrank = cfg.hc_lowrank;
+        let p = OpParams::new()
+            .n(width)
+            .groups(streams)
+            .gs(hidden)
+            .off(0, so.stack)
+            .off(1, norm_off)
+            .off(2, so.xnorm)
+            .f0(cfg.rms_eps)
+            .a(0);
+        batch.ops(
+            "rms_norm_groups",
+            p,
+            [scratch, aux, scratch, d, d, d, d, d],
+            (streams as u32, 1),
+        );
+        let down = &shared.weights[down_idx];
+        batch.gemv_epi(
+            down.kind,
+            &down.buf,
+            lowrank,
+            down.cols,
+            0,
+            scratch,
+            so.xnorm,
+            scratch,
+            so.hc_low,
+            1,
+            1.0 / streams as f32,
+        );
+        let up = &shared.weights[up_idx];
+        // Sigmoid epilogue produces the stream mixing weights directly.
+        batch.gemv_epi(
+            up.kind, &up.buf, up.rows, up.cols, 0, scratch, so.hc_low, scratch, so.hc_mix, 2, 0.0,
+        );
+        let p = OpParams::new()
+            .n(hidden)
+            .groups(streams)
+            .off(0, so.xnorm)
+            .off(1, so.hc_mix)
+            .off(2, out_mixed);
+        batch.ops(
+            "hc_mix",
+            p,
+            [scratch, scratch, scratch, d, d, d, d, d],
+            grid_1d(hidden, 256),
+        );
+        if let Some(raw) = out_raw {
+            let rw = down
+                .kind
+                .row_words(down.cols)
+                .map_err(EngineError::Inference)?;
+            let woff = (lowrank as u32).checked_mul(rw).ok_or_else(|| {
+                EngineError::Inference("qwen4exp gpu: inject offset overflow".into())
+            })?;
+            batch.gemv(
+                down.kind, &down.buf, streams, down.cols, woff, scratch, so.xnorm, scratch, raw,
+            );
+        }
+        Ok(())
+    }
+
+    fn dispatch_attention(
+        &self,
+        batch: &mut Batch<'_>,
+        attended: &[usize],
+        kv_layer_off: u32,
+    ) -> Result<(), EngineError> {
+        if attended.len() > MAX_ATTENDED {
+            return Err(EngineError::Inference(format!(
+                "qwen4exp gpu: {} attended positions exceed kernel capacity {MAX_ATTENDED}",
+                attended.len()
+            )));
+        }
+        let shared = &self.shared;
+        let cfg = &shared.cfg;
+        let so = &self.so;
+        let bytes: Vec<u8> = attended
+            .iter()
+            .flat_map(|&p| (p as u32).to_le_bytes())
+            .collect();
+        shared
+            .queue
+            .write_buffer(&self.scratch, so.positions as u64 * 4, &bytes);
+        let hd = cfg.head_dim;
+        let p = OpParams::new()
+            .n(attended.len())
+            .k(hd)
+            .a(cfg.n_head as u32)
+            .b(cfg.n_head_kv as u32)
+            .c(cfg.kv_dim() as u32)
+            .off(0, so.q_normed)
+            .off(1, so.gate_sig)
+            .off(2, kv_layer_off)
+            .off(3, kv_layer_off)
+            .off(4, so.positions)
+            .off(5, so.attn_out)
+            .f0(1.0 / (hd as f32).sqrt());
+        let d = &shared.dummy;
+        batch.ops(
+            "qsa_attention",
+            p,
+            [
+                &self.scratch,
+                &self.scratch,
+                &self.kv_k,
+                &self.kv_v,
+                &self.scratch,
+                &self.scratch,
+                d,
+                d,
+            ],
+            (cfg.n_head as u32, 1),
+        );
+        Ok(())
+    }
+
+    fn forward_inner(
+        &mut self,
+        token: u32,
+        pos: usize,
+        need_logits: bool,
+    ) -> Result<(), EngineError> {
+        let shared = Arc::clone(&self.shared);
+        let cfg = &shared.cfg;
+        if token as usize >= cfg.n_vocab {
+            return Err(EngineError::InvalidToken(token));
+        }
+        if pos != self.pos {
+            return Err(EngineError::Inference(format!(
+                "qwen4exp position mismatch: expected {pos}, runner is at {}",
+                self.pos
+            )));
+        }
+        if pos >= self.capacity {
+            return Err(EngineError::ContextLengthExceeded {
+                needed: pos + 1,
+                capacity: self.capacity,
+            });
+        }
+        let so = self.so;
+        let hidden = cfg.n_embd;
+        let width = cfg.hc_width();
+        let streams = cfg.hc_count;
+        let kdim = cfg.gdn_key_dim();
+        let vdim = cfg.gdn_value_dim();
+        let channels = cfg.gdn_conv_channels();
+        let kvdim = cfg.kv_dim();
+        let idim = cfg.indexer_head_dim;
+        let qsa_hd = cfg.head_dim;
+        let n_head = cfg.n_head;
+        let n_head_kv = cfg.n_head_kv;
+        let gdn_hd = cfg.gdn_head_dim;
+        let k_heads = cfg.gdn_k_heads;
+        let v_heads = cfg.gdn_v_heads;
+        let ff_shared = cfg.n_ff_shared;
+        let ratio = cfg.indexer_compress_ratio.max(1);
+        let scratch = &self.scratch;
+        let aux = &shared.aux;
+        let dummy = &shared.dummy;
+        let mut batch = Batch::new(&shared, self.gpu_id);
+
+        // Token embedding lookup + 4-stream expansion.
+        let emb_w = &shared.weights[shared.embed];
+        let embed_entry = if emb_w.kind == GemvKind::Q8_0 {
+            "embed_row_q8_0"
+        } else {
+            "embed_row_f32"
+        };
+        let p = OpParams::new()
+            .n(hidden)
+            .a(token)
+            .groups(streams)
+            .off(0, 0)
+            .off(1, so.stack);
+        batch.ops(
+            embed_entry,
+            p,
+            [
+                &emb_w.buf, scratch, dummy, dummy, dummy, dummy, dummy, dummy,
+            ],
+            grid_1d(hidden, 256),
+        );
+
+        let gdn_conv_len = channels * 3;
+        let gdn_ssm_len = v_heads * gdn_hd * gdn_hd;
+        let gdn_layer_stride = gdn_conv_len + gdn_ssm_len;
+        let mut gdn_idx = 0usize;
+        let mut qsa_idx = 0usize;
+
+        for layer in 0..cfg.n_layer {
+            if layer == PLE_LAYER {
+                if let Some(ple_w) = shared.ple.as_ref() {
+                    let mut rows = vec![0u64; cfg.ngram_heads()];
+                    cfg.ngram
+                        .row_ids(
+                            &mut self.ngram_previous,
+                            token,
+                            cfg.ple_eos_token_id as i32,
+                            cfg.n_vocab as u32,
+                            &mut rows,
+                        )
+                        .map_err(|e| {
+                            EngineError::Inference(format!("qwen4exp n-gram hash: {e}"))
+                        })?;
+                    let mut ple_emb = vec![0.0f32; hidden];
+                    lookup_rows(
+                        &shared.gguf,
+                        "per_layer_token_embd.weight",
+                        &rows,
+                        &mut ple_emb,
+                    )
+                    .map_err(|e| EngineError::Inference(format!("qwen4exp n-gram table: {e}")))?;
+                    shared.queue.write_buffer(
+                        scratch,
+                        so.ple_emb as u64 * 4,
+                        bytemuck::cast_slice(&ple_emb),
+                    );
+                    let kv = &shared.weights[ple_w.keyvalue];
+                    batch.gemv(
+                        kv.kind, &kv.buf, kv.rows, kv.cols, 0, scratch, so.ple_emb, scratch,
+                        so.ple_key,
+                    );
+                    let p = OpParams::new()
+                        .n(hidden)
+                        .groups(streams)
+                        .off(0, so.ple_key)
+                        .off(1, ple_w.norm_key)
+                        .off(2, so.stack)
+                        .off(3, ple_w.norm_query)
+                        .off(4, so.ple_gate)
+                        .f0(cfg.rms_eps)
+                        .f1(1.0 / (hidden as f32).sqrt());
+                    batch.ops(
+                        "ple_norm_gate",
+                        p,
+                        [scratch, aux, scratch, aux, scratch, dummy, dummy, dummy],
+                        (streams as u32, 1),
+                    );
+                    let p = OpParams::new()
+                        .n(hidden)
+                        .groups(streams)
+                        .off(0, so.ple_value)
+                        .off(1, so.ple_gate)
+                        .off(2, ple_w.norm_conv)
+                        .off(3, so.ple_gated)
+                        .off(4, so.ple_gated_normed)
+                        .f0(cfg.rms_eps);
+                    batch.ops(
+                        "ple_gate_rmsnorm",
+                        p,
+                        [scratch, scratch, aux, scratch, scratch, dummy, dummy, dummy],
+                        (streams as u32, 1),
+                    );
+                    let hlen = (cfg.ple_conv_kernel - 1) * cfg.ple_ngram_size;
+                    let p = OpParams::new()
+                        .n(width)
+                        .a(cfg.ple_ngram_size as u32)
+                        .c(hlen as u32)
+                        .off(0, so.ple_gated_normed)
+                        .off(1, so.ple_gated)
+                        .off(2, ple_w.conv_taps)
+                        .off(3, 0)
+                        .off(4, so.stack);
+                    batch.ops(
+                        "ple_conv_write",
+                        p,
+                        [
+                            scratch,
+                            scratch,
+                            aux,
+                            &self.ple_history,
+                            scratch,
+                            dummy,
+                            dummy,
+                            dummy,
+                        ],
+                        grid_1d(width, 256),
+                    );
+                }
+            }
+
+            let layer_w = &shared.layers[layer];
+            self.hc_read(
+                &mut batch,
+                layer_w.hc_attn_down,
+                layer_w.hc_attn_up,
+                layer_w.attn_hc_norm,
+                so.mixed,
+                Some(so.hc_raw),
+            )?;
+
+            match &layer_w.mixer {
+                MixerW::Gdn(w) => {
+                    let qkv = &shared.weights[w.qkv_beta];
+                    batch.gemv(
+                        qkv.kind, &qkv.buf, qkv.rows, qkv.cols, 0, scratch, so.mixed, scratch,
+                        so.qkv,
+                    );
+                    let base = gdn_idx * gdn_layer_stride;
+                    let p = OpParams::new()
+                        .n(channels)
+                        .a((2 * kdim) as u32)
+                        .b(gdn_hd as u32)
+                        .off(0, so.qkv)
+                        .off(1, base as u32)
+                        .off(2, so.conv)
+                        .off(3, w.conv_taps_off)
+                        .off(4, 0);
+                    batch.ops(
+                        "gdn_conv",
+                        p,
+                        [
+                            scratch,
+                            &self.gdn_state,
+                            scratch,
+                            aux,
+                            &shared.perm,
+                            dummy,
+                            dummy,
+                            dummy,
+                        ],
+                        grid_1d(channels, 256),
+                    );
+                    let koff = so.conv + kdim as u32;
+                    let p = OpParams::new()
+                        .n(2 * k_heads)
+                        .k(gdn_hd)
+                        .b(k_heads as u32)
+                        .off(0, so.conv)
+                        .off(1, so.conv)
+                        .f0(1e-6)
+                        .f1(1.0 / (gdn_hd as f32).sqrt());
+                    batch.ops(
+                        "l2norm_heads",
+                        p,
+                        [scratch, scratch, dummy, dummy, dummy, dummy, dummy, dummy],
+                        ((2 * k_heads) as u32, 1),
+                    );
+                    let per_key = (v_heads / k_heads.max(1)) as u32;
+                    let p = OpParams::new()
+                        .n(v_heads)
+                        .k(gdn_hd)
+                        .a(per_key)
+                        .off(0, so.conv)
+                        .off(1, koff)
+                        .off(2, so.conv + (2 * kdim) as u32)
+                        .off(3, so.beta_alpha)
+                        .off(4, (base + gdn_conv_len) as u32)
+                        .off(5, so.core)
+                        .off(6, w.ssma_off)
+                        .off(7, w.dt_bias_off);
+                    batch.ops(
+                        "gdn_delta",
+                        p,
+                        [
+                            scratch,
+                            &self.gdn_state,
+                            aux,
+                            &shared.perm,
+                            dummy,
+                            dummy,
+                            dummy,
+                            dummy,
+                        ],
+                        (v_heads as u32, 1),
+                    );
+                    let z_start = (2 * kdim + vdim) as u32;
+                    let p = OpParams::new()
+                        .n(v_heads)
+                        .k(gdn_hd)
+                        .a(k_heads as u32)
+                        .c(z_start)
+                        .off(0, so.core)
+                        .off(1, so.qkv)
+                        .off(2, w.ssm_norm_off)
+                        .off(4, so.x_tiled)
+                        .f0(cfg.rms_eps);
+                    batch.ops(
+                        "gdn_out_norm",
+                        p,
+                        [
+                            scratch,
+                            scratch,
+                            aux,
+                            &shared.perm,
+                            scratch,
+                            dummy,
+                            dummy,
+                            dummy,
+                        ],
+                        (v_heads as u32, 1),
+                    );
+                    let outw = &shared.weights[w.ssm_out];
+                    batch.gemv(
+                        outw.kind, &outw.buf, outw.rows, outw.cols, 0, scratch, so.x_tiled,
+                        scratch, so.y,
+                    );
+                    gdn_idx += 1;
+                }
+                MixerW::Qsa(w) => {
+                    let wqkv = &shared.weights[w.attn_qkv];
+                    batch.gemv(
+                        wqkv.kind,
+                        &wqkv.buf,
+                        wqkv.rows,
+                        wqkv.cols,
+                        0,
+                        scratch,
+                        so.mixed,
+                        scratch,
+                        so.q_gate_raw,
+                    );
+                    let wiqk = &shared.weights[w.indexer_qk];
+                    batch.gemv(
+                        wiqk.kind, &wiqk.buf, wiqk.rows, wiqk.cols, 0, scratch, so.mixed, scratch,
+                        so.iq_raw,
+                    );
+                    let p = OpParams::new()
+                        .n(n_head)
+                        .k(qsa_hd)
+                        .a(cfg.rope_dim as u32)
+                        .b(pos as u32)
+                        .off(0, so.q_gate_raw)
+                        .off(1, w.q_norm_off)
+                        .off(2, shared.inv_freq_off)
+                        .off(3, so.q_normed)
+                        .off(4, so.gate_sig)
+                        .f0(cfg.rms_eps);
+                    batch.ops(
+                        "qsa_q_norm_rope_gate",
+                        p,
+                        [scratch, aux, aux, scratch, scratch, dummy, dummy, dummy],
+                        (n_head as u32, 1),
+                    );
+                    let kv_layer_off = (qsa_idx * self.capacity * kvdim) as u32;
+                    let p = OpParams::new()
+                        .n(n_head_kv)
+                        .k(qsa_hd)
+                        .a(cfg.rope_dim as u32)
+                        .b(pos as u32)
+                        .c(kvdim as u32)
+                        .off(0, so.k_raw)
+                        .off(1, so.v_raw)
+                        .off(2, w.k_norm_off)
+                        .off(3, shared.inv_freq_off)
+                        .off(4, kv_layer_off)
+                        .off(5, kv_layer_off)
+                        .f0(cfg.rms_eps);
+                    batch.ops(
+                        "qsa_k_norm_rope_store",
+                        p,
+                        [
+                            scratch, scratch, aux, aux, &self.kv_k, &self.kv_v, dummy, dummy,
+                        ],
+                        (n_head_kv as u32, 1),
+                    );
+                    let p = OpParams::new()
+                        .n(cfg.indexer_heads)
+                        .k(idim)
+                        .a(cfg.rope_dim as u32)
+                        .b(pos as u32)
+                        .off(0, so.iq_raw)
+                        .off(1, w.iq_norm_off)
+                        .off(2, shared.inv_freq_off)
+                        .off(3, so.iq)
+                        .f0(cfg.rms_eps);
+                    batch.ops(
+                        "indexer_q_norm_rope",
+                        p,
+                        [scratch, aux, aux, scratch, dummy, dummy, dummy, dummy],
+                        (cfg.indexer_heads as u32, 1),
+                    );
+                    let total_tokens = pos + 1;
+                    let complete_blocks = total_tokens / ratio;
+                    let tail_after = total_tokens % ratio;
+                    let write_block = tail_after == 0;
+                    let block_start = if write_block {
+                        (pos + 1 - ratio) as u32
+                    } else {
+                        (pos + 1) as u32
+                    };
+                    let block_index = if write_block {
+                        (complete_blocks - 1) as u32
+                    } else {
+                        0
+                    };
+                    let pool_layer_off = (qsa_idx * self.max_blocks * idim) as u32;
+                    let tail_layer_off = (qsa_idx * idim) as u32;
+                    let p = OpParams::new()
+                        .k(idim)
+                        .a(cfg.rope_dim as u32)
+                        .b(block_start)
+                        .c(if write_block { 1 } else { 0 })
+                        .d(ratio as u32)
+                        .e(block_index)
+                        .off(0, so.ik_raw)
+                        .off(1, tail_layer_off)
+                        .off(2, w.ik_norm_off)
+                        .off(3, shared.inv_freq_off)
+                        .off(4, pool_layer_off)
+                        .f0(cfg.rms_eps);
+                    batch.ops(
+                        "indexer_tail_pool",
+                        p,
+                        [
+                            scratch,
+                            &self.tail,
+                            aux,
+                            aux,
+                            &self.pooled,
+                            dummy,
+                            dummy,
+                            dummy,
+                        ],
+                        (1, 1),
+                    );
+                    let budget_blocks = cfg.indexer_budget / ratio;
+                    if complete_blocks > budget_blocks {
+                        let p = OpParams::new()
+                            .n(complete_blocks)
+                            .k(idim)
+                            .a(cfg.indexer_heads as u32)
+                            .off(0, so.iq)
+                            .off(1, pool_layer_off)
+                            .off(2, so.scores)
+                            .f0(1.0 / (idim as f32).sqrt());
+                        batch.ops(
+                            "indexer_scores",
+                            p,
+                            [
+                                scratch,
+                                &self.pooled,
+                                scratch,
+                                dummy,
+                                dummy,
+                                dummy,
+                                dummy,
+                                dummy,
+                            ],
+                            (complete_blocks as u32, 1),
+                        );
+                        batch.submit();
+                        let scores =
+                            self.read_words(scratch, so.scores, complete_blocks, &self.scores_rb)?;
+                        let selected = select_indexer_blocks(&scores, budget_blocks);
+                        let attended = indexer_attended_positions(
+                            complete_blocks,
+                            tail_after,
+                            ratio,
+                            &selected,
+                        );
+                        self.dispatch_attention(&mut batch, &attended, kv_layer_off)?;
+                    } else {
+                        let attended: Vec<usize> = (0..=pos).collect();
+                        self.dispatch_attention(&mut batch, &attended, kv_layer_off)?;
+                    }
+                    let wo = &shared.weights[w.attn_out];
+                    batch.gemv(
+                        wo.kind,
+                        &wo.buf,
+                        wo.rows,
+                        wo.cols,
+                        0,
+                        scratch,
+                        so.attn_out,
+                        scratch,
+                        so.y,
+                    );
+                    qsa_idx += 1;
+                }
+            }
+
+            // Hyper-connection write of the mixer output.
+            let p = OpParams::new()
+                .n(hidden)
+                .groups(streams)
+                .off(0, so.stack)
+                .off(1, so.y)
+                .off(2, so.hc_raw);
+            batch.ops(
+                "hc_write",
+                p,
+                [scratch, scratch, scratch, dummy, dummy, dummy, dummy, dummy],
+                grid_1d(width, 256),
+            );
+
+            // FFN hyper-connection read + MoE router logits.
+            self.hc_read(
+                &mut batch,
+                layer_w.hc_ffn_down,
+                layer_w.hc_ffn_up,
+                layer_w.ffn_hc_norm,
+                so.mixed2,
+                Some(so.hc_raw),
+            )?;
+            let rw = &shared.weights[layer_w.moe.gate_inp];
+            batch.gemv(
+                rw.kind,
+                &rw.buf,
+                rw.rows,
+                rw.cols,
+                0,
+                scratch,
+                so.mixed2,
+                scratch,
+                so.router_logits,
+            );
+
+            batch.submit();
+            let mut router_logits =
+                self.read_words(scratch, so.router_logits, cfg.n_expert, &self.router_rb)?;
+            let (top_idx, top_w) = moe_route(&mut router_logits, cfg.n_expert_used);
+
+            // Routing weights live in the scratch arena for the combine kernel.
+            let top_bytes: Vec<u8> = top_w.iter().flat_map(|w| w.to_le_bytes()).collect();
+            shared
+                .queue
+                .write_buffer(scratch, so.top_w as u64 * 4, &top_bytes);
+
+            // Resolve the routed experts in the VRAM cache, stage every expert
+            // for this layer into the single active-expert buffer (host upload
+            // on a miss, GPU copy on a hit; misses are mirrored into the cache
+            // by a GPU copy), then encode the whole MoE block in one batch.
+            let moe = &layer_w.moe;
+            let slot_bytes_u64 = shared.layout_info.expert_slot_bytes;
+            let rank_words = (slot_bytes_u64 / 4) as u32;
+            let gate_off = moe.gate_off();
+            let up_off = moe.up_off();
+            let down_off = moe.down_off();
+            let gate_word_off = (gate_off / 4) as u32;
+            let up_word_off = (up_off / 4) as u32;
+            let down_word_off = (down_off / 4) as u32;
+            let top_k = top_idx.len();
+            let mut cache_guard = shared.cache.lock().map_err(|_| EngineError::LockPoisoned)?;
+            let cache = &mut *cache_guard;
+            let mut mbatch = Batch::new(&shared, self.gpu_id);
+            for (rank, &expert) in top_idx.iter().enumerate() {
+                let (slot, hit) = cache.acquire(layer, expert);
+                let (chunk_idx, slot_byte) = cache.slot_location(slot);
+                let active_base = (rank as u64) * slot_bytes_u64;
+                if hit {
+                    mbatch.copy_buffer(
+                        &cache.chunks[chunk_idx],
+                        slot_byte,
+                        &self.active_experts,
+                        active_base,
+                        moe.slot_need as u64,
+                    );
+                } else {
+                    for (tensor, sub_off) in [
+                        (&moe.gate_exps, gate_off),
+                        (&moe.up_exps, up_off),
+                        (&moe.down_exps, down_off),
+                    ] {
+                        let bytes = shared.gguf.tensor_bytes(&tensor.name)?;
+                        let start = expert.checked_mul(tensor.sub_bytes).ok_or_else(|| {
+                            EngineError::Inference("expert byte offset overflow".into())
+                        })?;
+                        let end = start.checked_add(tensor.sub_bytes).ok_or_else(|| {
+                            EngineError::Inference("expert byte offset overflow".into())
+                        })?;
+                        let slice = bytes.get(start..end).ok_or_else(|| {
+                            EngineError::Inference(format!(
+                                "qwen4exp gpu: expert {expert} slice {start}..{end} out of range for '{}'",
+                                tensor.name
+                            ))
+                        })?;
+                        shared.queue.write_buffer(
+                            &self.active_experts,
+                            active_base + sub_off as u64,
+                            slice,
+                        );
+                    }
+                    mbatch.copy_buffer(
+                        &self.active_experts,
+                        active_base,
+                        &cache.chunks[chunk_idx],
+                        slot_byte,
+                        moe.slot_need as u64,
+                    );
+                }
+            }
+
+            // Shared expert gate+up (fused SiLU(gate)*up), down, score dot.
+            let mg = &shared.weights[moe.sh_gateup];
+            let mg_rw = mg.kind.row_words(mg.cols).map_err(EngineError::Inference)?;
+            let shared_up_word = (ff_shared as u32) * mg_rw;
+            mbatch.experts_gate_up(
+                mg.kind,
+                &mg.buf,
+                1,
+                ff_shared,
+                mg.cols,
+                0,
+                shared_up_word,
+                0,
+                scratch,
+                so.mixed2,
+                0,
+                scratch,
+                so.sh_h,
+                ff_shared as u32,
+            );
+            let gd = &shared.weights[moe.sh_down];
+            mbatch.gemv(
+                gd.kind, &gd.buf, gd.rows, gd.cols, 0, scratch, so.sh_h, scratch, so.sh_down,
+            );
+            mbatch.gemv(
+                GemvKind::F32,
+                aux,
+                1,
+                hidden,
+                moe.shexp_score_off,
+                scratch,
+                so.mixed2,
+                scratch,
+                so.dot,
+            );
+            // All top-k routed experts in two rank-batched dispatches.
+            let ge = &moe.gate_exps;
+            let de = &moe.down_exps;
+            mbatch.experts_gate_up(
+                ge.kind,
+                &self.active_experts,
+                top_k as u32,
+                ge.rows_per_expert,
+                ge.cols,
+                gate_word_off,
+                up_word_off,
+                rank_words,
+                scratch,
+                so.mixed2,
+                0,
+                scratch,
+                so.exp_h_all,
+                ge.rows_per_expert as u32,
+            );
+            mbatch.experts_down(
+                de.kind,
+                &self.active_experts,
+                top_k as u32,
+                de.rows_per_expert,
+                de.cols,
+                down_word_off,
+                rank_words,
+                scratch,
+                so.exp_h_all,
+                ge.rows_per_expert as u32,
+                scratch,
+                so.exp_down_tmp,
+                de.rows_per_expert as u32,
+            );
+            let p = OpParams::new()
+                .n(hidden)
+                .a(top_k as u32)
+                .off(0, so.exp_down_tmp)
+                .off(1, so.sh_down)
+                .off(2, so.dot)
+                .off(3, so.top_w)
+                .off(4, so.y2);
+            mbatch.ops(
+                "moe_combine",
+                p,
+                [
+                    scratch, scratch, scratch, scratch, scratch, dummy, dummy, dummy,
+                ],
+                grid_1d(hidden, 256),
+            );
+            let p = OpParams::new()
+                .n(hidden)
+                .groups(streams)
+                .off(0, so.stack)
+                .off(1, so.y2)
+                .off(2, so.hc_raw);
+            mbatch.ops(
+                "hc_write",
+                p,
+                [scratch, scratch, scratch, dummy, dummy, dummy, dummy, dummy],
+                grid_1d(width, 256),
+            );
+            mbatch.submit();
+            drop(cache_guard);
+        }
+
+        // Final collapse and output head.
+        self.hc_read(
+            &mut batch,
+            shared.out_hc_down,
+            shared.out_hc_up,
+            shared.out_hc_norm,
+            so.mixed,
+            None,
+        )?;
+        if need_logits {
+            let outw = &shared.weights[shared.output];
+            batch.gemv(
+                outw.kind, &outw.buf, outw.rows, outw.cols, 0, scratch, so.mixed, scratch,
+                so.logits,
+            );
+        }
+        batch.submit();
+        if need_logits {
+            let logits = self.read_words(scratch, so.logits, cfg.n_vocab, &self.logits_rb)?;
+            self.logits.copy_from_slice(&logits);
+        }
+        self.pos = pos + 1;
+        self.tokens.push(token);
+        Ok(())
+    }
+}
+
+fn dispatch_zero(
+    shared: &Qwen4ExpGpuShared,
+    batch: &mut Batch<'_>,
+    target: &wgpu::Buffer,
+    words: usize,
+) {
+    if words == 0 {
+        return;
+    }
+    let d = &shared.dummy;
+    let p = OpParams::new().n(words).off(0, 0);
+    batch.ops(
+        "zero_f32",
+        p,
+        [target, d, d, d, d, d, d, d],
+        grid_1d(words, 256),
+    );
+}
