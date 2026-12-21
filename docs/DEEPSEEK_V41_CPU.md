@@ -390,6 +390,16 @@ Default (self-contained) tests:
   required without companion info), and `ThinkParser` initial-reasoning
   streaming.
 
+Full workspace on the merged master `e1903d7` (GLM-5.3, MiniMax-M3, MiMo2, split GGUF,
+CRLF fixture handling): `cargo test --workspace` = **922 passed, 0 failed, 2 ignored**
+(920 unit/integration + 2 `loki-io` doctests; RTX 4080 default run with zero skip lines).
+That is **45 DeepSeek tests** over the 877-test master baseline: `loki-cli` +2 (16 lib +
+9 `formats_cli`), `loki-engine` 454 lib passed + 1 ignored (+16 tests over 438) and 14
+`tests/deepseek_v41.rs`, `loki-formats` 100 (+11: 9 `legacy_v3_deepseek` + 2 lib), and
+`loki-tokenizer` 13 (+2). `cargo fmt --all -- --check` is clean, `cargo check --workspace
+--all-targets` and `cargo check -p loki-engine --features fixtures --all-targets` report zero
+warnings, and release `loki-cli` + `loki-engine --features fixtures --examples` builds succeed.
+
 Env-gated real-artifact tests (never hardcode paths):
 
 * `LOKI_DEEPSEEK_V41_MODEL` + `LOKI_DEEPSEEK_V41_ENGRAM` for

@@ -486,7 +486,7 @@ an ambiguity error. `architecture_of()` returns `qwen4exp` for matching Qwen4 ma
   not verified)`), DeepSeek V4.1 text container 74 ms (1,218 tensors, 6 resources, `loadable:
   false`, inspect-only hint, companion note naming `DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-
   ninfer-v3.ninfer`) and Engram container 81 ms (1 tensor, 1 resource, `loadable: false`); a
-  `C:\project-hero` Qwen4 variant with 208 experts and an `iq4_nl` table is rejected by geometry
+  an alternate Qwen4 variant with 208 experts and an `iq4_nl` table is rejected by geometry
   checks (`loadable: false`, naming `num_experts`). Release `LOKI_QWEN4EXP_NINFER` test: load
   6.2 s warm (18.0 s after heavy disk I/O), greedy France `Paris` + stop 248046, 64-token Eiffel
   stream identical to the Q5_0 GGUF checkpoint (including first divergent token 5995). Real
