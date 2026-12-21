@@ -25,6 +25,13 @@ const CHAT_GOLDENS: &str = include_str!("fixtures/mimo2_chat_goldens.json");
 const CHAT_TEMPLATE: &str = include_str!("fixtures/mimo2_chat_template.jinja");
 const SPARSE_TOKENIZER: &str = include_str!("fixtures/mimo2_tokenizer_sparse.json");
 
+/// Normalize embedded `.jinja` fixture text to LF. `.gitattributes` pins
+/// `*.jinja` to `eol=lf`, but normalizing defensively keeps the LF goldens
+/// passing even if a checkout materializes CRLF on Windows.
+fn lf_fixture(raw: &str) -> String {
+    raw.replace("\r\n", "\n")
+}
+
 const REAL_MODEL_BYTES: u64 = 151_608_437_152;
 
 // ---------------------------------------------------------------------------
@@ -1194,7 +1201,7 @@ fn sparse_tokenizer_gguf() -> GgufFile {
     b.add_metadata("tokenizer.ggml.add_eos_token", Value::Bool(false));
     b.add_metadata(
         "tokenizer.chat_template",
-        Value::String(CHAT_TEMPLATE.into()),
+        Value::String(lf_fixture(CHAT_TEMPLATE)),
     );
     GgufFile::from_bytes(b.build().unwrap()).unwrap()
 }
@@ -1277,10 +1284,14 @@ fn mimo2_chat_template_and_tokenizer_goldens_match() {
     assert_eq!(tokenizer.eos_token_id(), Some(151_645));
     assert_eq!(tokenizer.pad_token_id(), Some(151_643));
 
+    // `.gitattributes` pins `*.jinja` to LF; normalize defensively so a CRLF
+    // checkout still matches the LF goldens.
+    let template = lf_fixture(CHAT_TEMPLATE);
+    assert!(!template.contains('\r'));
     let goldens: Json = serde_json::from_str(CHAT_GOLDENS).expect("chat goldens");
     for name in ["france", "france_nothink", "system_tools", "assistant_hist"] {
         let (messages, opts) = chat_scenario(name);
-        let rendered = render_chat_template(Some(CHAT_TEMPLATE), &tokenizer, &messages, &opts)
+        let rendered = render_chat_template(Some(&template), &tokenizer, &messages, &opts)
             .unwrap_or_else(|e| panic!("render {name}: {e}"));
         let want_text = goldens[name]["text"].as_str().expect("golden text");
         assert_eq!(rendered, want_text, "rendered text mismatch for {name}");
@@ -1304,16 +1315,13 @@ fn mimo2_chat_template_and_tokenizer_goldens_match() {
 #[test]
 fn mimo2_chat_template_handles_content_parts_and_unknown_thinking_var() {
     let tokenizer = loki_tokenizer::Tokenizer::from_gguf(&sparse_tokenizer_gguf()).unwrap();
+    let template = lf_fixture(CHAT_TEMPLATE);
+    assert!(!template.contains('\r'));
     // enable_thinking is undefined in this render (no kwarg) and must not
     // trigger an error in the template's `enable_thinking is false` test.
     let msg = ChatMessage::new("user", "plain");
-    let rendered = render_chat_template(
-        Some(CHAT_TEMPLATE),
-        &tokenizer,
-        &[msg],
-        &ChatOptions::default(),
-    )
-    .unwrap();
+    let rendered =
+        render_chat_template(Some(&template), &tokenizer, &[msg], &ChatOptions::default()).unwrap();
     assert_eq!(
         rendered,
         "<|im_start|>user\nplain<|im_end|><|im_start|>assistant\n"
@@ -1341,7 +1349,7 @@ fn mimo2_chat_template_handles_content_parts_and_unknown_thinking_var() {
         "add_generation_prompt": true,
     });
     let out = env
-        .render_str(CHAT_TEMPLATE, minijinja::value::Serde(&ctx))
+        .render_str(&template, minijinja::value::Serde(&ctx))
         .unwrap();
     assert_eq!(
         out,
