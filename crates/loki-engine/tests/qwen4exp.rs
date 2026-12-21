@@ -1,23 +1,71 @@
-//! Real-checkpoint tests for the CPU `qwen4exp` backend.
+//! Real-checkpoint and synthetic tests for the CPU `qwen4exp` backend.
 //!
-//! These tests run only when `LOKI_QWEN4EXP_MODEL` names a Qwen4-35B-A3B GGUF
-//! checkpoint; otherwise they return immediately so the default workspace test
-//! run stays self-contained.
+//! The real-checkpoint tests run only when `LOKI_QWEN4EXP_MODEL` names a
+//! Qwen4-35B-A3B GGUF checkpoint; otherwise they print a skip line and return
+//! so the default workspace test run stays self-contained. The synthetic
+//! runner test builds a tiny GGUF entirely in memory.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use loki_engine::chat::{ChatMessage, ChatOptions};
-use loki_engine::config::{Device, KvCacheType, MoeExpertFormat};
+use loki_engine::config::{Device, GpuLayers, KvCacheType, MoeExpertFormat};
 use loki_engine::generate::{Engine, EngineOptions, FinishReason, GenerateRequest};
+use loki_engine::qwen4exp::ngram::NgramConstants;
+use loki_engine::qwen4exp::{MixerKind, Qwen4ExpConfig, Qwen4ExpRunner};
 use loki_engine::sampler::SamplingParams;
+use loki_engine::EngineError;
+use loki_gguf::{GgmlType, GgufBuilder, GgufFile};
 
 const FRANCE_PROMPT: &str = "What is the capital of France? Answer with one word.";
 const EIFFEL_PROMPT: &str = "Write a factual paragraph about the Eiffel Tower.";
 
-fn model_path() -> Option<PathBuf> {
+/// Golden token ids of the rendered thinking-off chat prompts (embedded
+/// template + `qwen4` pre-tokenizer).
+const GOLDEN_FRANCE_PROMPT_IDS: &[u32] = &[
+    248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198, 248045, 846, 198,
+    3710, 369, 279, 6511, 314, 9338, 30, 21134, 440, 799, 3299, 13, 248046, 198, 248045, 74455,
+    198, 248068, 248069,
+];
+const GOLDEN_EIFFEL_PROMPT_IDS: &[u32] = &[
+    248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 974, 13, 248046, 198, 248045, 846, 198,
+    7734, 264, 57879, 13901, 883, 279, 242476, 300, 21262, 13, 248046, 198, 248045, 74455, 198,
+    248068, 248069,
+];
+/// Reference greedy tokens: France emits token 57590 ("Paris") then stops on
+/// 248046 (`<|im_end|>`); the Eiffel run shares its first 15 tokens, and the
+/// reference's first divergent choice is token 3055 (" along").
+const GOLDEN_FRANCE_TOKENS: &[u32] = &[57590];
+const GOLDEN_STOP_TOKEN: u32 = 248046;
+const GOLDEN_EIFFEL_PREFIX: &[u32] = &[
+    760, 242476, 300, 21262, 12965, 383, 279, 53723, 401, 20403, 303, 11751, 11, 9338, 11,
+];
+const OUR_EIFFEL_DIVERGENT_TOKEN: u32 = 5995;
+const REFERENCE_EIFFEL_DIVERGENT_TOKEN: u32 = 3055;
+const GOLDEN_EIFFEL_PREFIX_TEXT: &str =
+    "The Eiffel Tower stands on the Champ de Mars in Paris, France,";
+
+fn model_path(test: &str) -> Option<PathBuf> {
     let value = std::env::var_os("LOKI_QWEN4EXP_MODEL")?;
     let path = PathBuf::from(value);
-    path.is_file().then_some(path)
+    if path.is_file() {
+        Some(path)
+    } else {
+        eprintln!("skipping {test}: LOKI_QWEN4EXP_MODEL is not a file");
+        None
+    }
+}
+
+fn skip_without_model(test: &str) -> Option<PathBuf> {
+    match model_path(test) {
+        Some(path) => Some(path),
+        None => {
+            if std::env::var_os("LOKI_QWEN4EXP_MODEL").is_none() {
+                eprintln!("skipping {test}: LOKI_QWEN4EXP_MODEL is not set");
+            }
+            None
+        }
+    }
 }
 
 fn load(path: &PathBuf, ctx: usize) -> Engine {
@@ -45,9 +93,636 @@ fn render_user_chat(engine: &Engine, content: &str) -> String {
         .expect("render qwen4 chat template")
 }
 
+// ---------------------------------------------------------------------------
+// Synthetic tiny runner fixture (no real checkpoint needed)
+// ---------------------------------------------------------------------------
+
+fn tiny_config() -> Qwen4ExpConfig {
+    Qwen4ExpConfig {
+        name: "tiny-qwen4exp".into(),
+        n_vocab: 64,
+        n_embd: 32,
+        n_layer: 2,
+        block_count: 2,
+        n_head: 1,
+        n_head_kv: 1,
+        head_dim: 4,
+        nextn_predict_layers: 0,
+        context_length: 16,
+        rms_eps: 1e-6,
+        rope_theta: 10_000.0,
+        rope_dim: 4,
+        rope_sections: [1, 1, 0, 0],
+        full_attention_interval: 2,
+        recurrent_layers: vec![true, false],
+        compress_ratios: vec![0, 2],
+        layer_types: vec![MixerKind::GatedDeltaNet, MixerKind::SparseAttention],
+        gdn_k_heads: 1,
+        gdn_v_heads: 2,
+        gdn_head_dim: 4,
+        gdn_conv_kernel: 4,
+        gdn_groups: 1,
+        hc_count: 4,
+        hc_lowrank: 4,
+        indexer_heads: 1,
+        indexer_kv_heads: 1,
+        indexer_head_dim: 4,
+        indexer_budget: 4,
+        indexer_compress_ratio: 2,
+        n_expert: 2,
+        n_expert_used: 2,
+        n_ff_expert: 8,
+        n_ff_shared: 8,
+        ple_layers: vec![1],
+        ple_embed_dim: 32,
+        ple_ngram_size: 2,
+        ple_heads_per_ngram: 1,
+        ple_conv_kernel: 4,
+        ple_eos_token_id: 63,
+        ple_image_token_id: 62,
+        ngram: NgramConstants {
+            order: 2,
+            heads_per_order: 1,
+            multipliers: vec![3, 5],
+            head_vocab: vec![64],
+            head_offset: vec![0],
+            rows: 64,
+        },
+        eos_token_id: 63,
+        endoftext_token_id: 63,
+        file_type: None,
+        quantization_version: None,
+    }
+}
+
+fn tiny_values(n: usize, seed: u64, scale: f32, bias: f32) -> Vec<f32> {
+    (0..n)
+        .map(|i| {
+            let x = seed
+                .wrapping_add(i as u64)
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((x >> 33) & 0x7fff) as f32 / 16384.0 - 1.0;
+            bias + u * scale
+        })
+        .collect()
+}
+
+fn tiny_add_f32(b: &mut GgufBuilder, name: &str, dims: &[u64], seed: u64, scale: f32, bias: f32) {
+    let n: usize = dims.iter().product::<u64>() as usize;
+    let values = tiny_values(n, seed, scale, bias);
+    let mut bytes = Vec::with_capacity(n * 4);
+    for v in values {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    b.add_tensor(name, dims, GgmlType::F32, bytes);
+}
+
+fn tiny_add_bf16(b: &mut GgufBuilder, name: &str, dims: &[u64], seed: u64, scale: f32, bias: f32) {
+    let n: usize = dims.iter().product::<u64>() as usize;
+    let values = tiny_values(n, seed, scale, bias);
+    let mut bytes = Vec::with_capacity(n * 2);
+    for v in values {
+        let bits = (v.to_bits() >> 16) as u16;
+        bytes.extend_from_slice(&bits.to_le_bytes());
+    }
+    b.add_tensor(name, dims, GgmlType::BF16, bytes);
+}
+
+fn tiny_gguf() -> GgufFile {
+    let mut b = GgufBuilder::new();
+    let hidden = 32u64;
+    let width = 128u64;
+    let vocab = 64u64;
+    let lowrank = 4u64;
+    let streams = 4u64;
+    let ff = 8u64;
+    let experts = 2u64;
+    let mut seed = 1u64;
+    let mut next_seed = || {
+        seed += 17;
+        seed
+    };
+
+    // Global tensors.
+    tiny_add_f32(
+        &mut b,
+        "token_embd.weight",
+        &[hidden, vocab],
+        next_seed(),
+        0.15,
+        0.0,
+    );
+    tiny_add_f32(
+        &mut b,
+        "output.weight",
+        &[hidden, vocab],
+        next_seed(),
+        0.05,
+        0.0,
+    );
+    tiny_add_f32(
+        &mut b,
+        "output_hc_norm.weight",
+        &[width],
+        next_seed(),
+        0.05,
+        1.0,
+    );
+    tiny_add_f32(
+        &mut b,
+        "output_hc_down.weight",
+        &[width, lowrank],
+        next_seed(),
+        0.05,
+        0.0,
+    );
+    tiny_add_f32(
+        &mut b,
+        "output_hc_up.weight",
+        &[lowrank, width],
+        next_seed(),
+        0.05,
+        0.0,
+    );
+    tiny_add_f32(
+        &mut b,
+        "per_layer_token_embd.weight",
+        &[hidden, vocab],
+        next_seed(),
+        0.05,
+        0.0,
+    );
+
+    for layer in 0..2u64 {
+        let p = |s: &str| format!("blk.{layer}.{s}");
+        let is_qsa = layer == 1;
+        tiny_add_f32(
+            &mut b,
+            &p("hc_attn_norm.weight"),
+            &[width],
+            next_seed(),
+            0.05,
+            1.0,
+        );
+        tiny_add_f32(
+            &mut b,
+            &p("hc_ffn_norm.weight"),
+            &[width],
+            next_seed(),
+            0.05,
+            1.0,
+        );
+        tiny_add_f32(
+            &mut b,
+            &p("hc_attn_down_inject.weight"),
+            &[width, lowrank + streams],
+            next_seed(),
+            0.05,
+            0.0,
+        );
+        tiny_add_f32(
+            &mut b,
+            &p("hc_attn_up.weight"),
+            &[lowrank, width],
+            next_seed(),
+            0.05,
+            0.0,
+        );
+        tiny_add_f32(
+            &mut b,
+            &p("hc_ffn_down_inject.weight"),
+            &[width, lowrank + streams],
+            next_seed(),
+            0.05,
+            0.0,
+        );
+        tiny_add_f32(
+            &mut b,
+            &p("hc_ffn_up.weight"),
+            &[lowrank, width],
+            next_seed(),
+            0.05,
+            0.0,
+        );
+        tiny_add_f32(
+            &mut b,
+            &p("ffn_gate_inp.weight"),
+            &[hidden, experts],
+            next_seed(),
+            0.1,
+            0.0,
+        );
+        tiny_add_f32(
+            &mut b,
+            &p("ffn_gate_inp_shexp.weight"),
+            &[hidden],
+            next_seed(),
+            0.1,
+            0.0,
+        );
+        tiny_add_f32(
+            &mut b,
+            &p("ffn_gate_shexp.weight"),
+            &[hidden, ff],
+            next_seed(),
+            0.1,
+            0.0,
+        );
+        tiny_add_f32(
+            &mut b,
+            &p("ffn_up_shexp.weight"),
+            &[hidden, ff],
+            next_seed(),
+            0.1,
+            0.0,
+        );
+        tiny_add_f32(
+            &mut b,
+            &p("ffn_down_shexp.weight"),
+            &[ff, hidden],
+            next_seed(),
+            0.1,
+            0.0,
+        );
+        tiny_add_f32(
+            &mut b,
+            &p("ffn_gate_exps.weight"),
+            &[hidden, ff, experts],
+            next_seed(),
+            0.08,
+            0.0,
+        );
+        tiny_add_f32(
+            &mut b,
+            &p("ffn_up_exps.weight"),
+            &[hidden, ff, experts],
+            next_seed(),
+            0.08,
+            0.0,
+        );
+        tiny_add_f32(
+            &mut b,
+            &p("ffn_down_exps.weight"),
+            &[ff, hidden, experts],
+            next_seed(),
+            0.08,
+            0.0,
+        );
+        if is_qsa {
+            tiny_add_f32(
+                &mut b,
+                &p("attn_q.weight"),
+                &[hidden, 8],
+                next_seed(),
+                0.08,
+                0.0,
+            );
+            tiny_add_f32(
+                &mut b,
+                &p("attn_k.weight"),
+                &[hidden, 4],
+                next_seed(),
+                0.08,
+                0.0,
+            );
+            tiny_add_f32(
+                &mut b,
+                &p("attn_v.weight"),
+                &[hidden, 4],
+                next_seed(),
+                0.08,
+                0.0,
+            );
+            tiny_add_f32(
+                &mut b,
+                &p("attn_output.weight"),
+                &[4, hidden],
+                next_seed(),
+                0.08,
+                0.0,
+            );
+            tiny_add_f32(
+                &mut b,
+                &p("attn_q_norm.weight"),
+                &[4],
+                next_seed(),
+                0.05,
+                1.0,
+            );
+            tiny_add_f32(
+                &mut b,
+                &p("attn_k_norm.weight"),
+                &[4],
+                next_seed(),
+                0.05,
+                1.0,
+            );
+            tiny_add_f32(
+                &mut b,
+                &p("indexer.q_proj.weight"),
+                &[hidden, 4],
+                next_seed(),
+                0.08,
+                0.0,
+            );
+            tiny_add_f32(
+                &mut b,
+                &p("indexer.k_proj.weight"),
+                &[hidden, 4],
+                next_seed(),
+                0.08,
+                0.0,
+            );
+            tiny_add_f32(
+                &mut b,
+                &p("indexer.q_norm.weight"),
+                &[4],
+                next_seed(),
+                0.05,
+                1.0,
+            );
+            tiny_add_f32(
+                &mut b,
+                &p("indexer.k_norm.weight"),
+                &[4],
+                next_seed(),
+                0.05,
+                1.0,
+            );
+            // PLE tensors live on block 1.
+            tiny_add_f32(
+                &mut b,
+                &p("ple_key.weight"),
+                &[hidden, width],
+                next_seed(),
+                0.05,
+                0.0,
+            );
+            tiny_add_f32(
+                &mut b,
+                &p("ple_value.weight"),
+                &[hidden, hidden],
+                next_seed(),
+                0.05,
+                0.0,
+            );
+            tiny_add_f32(
+                &mut b,
+                &p("ple_norm_key.weight"),
+                &[width],
+                next_seed(),
+                0.05,
+                1.0,
+            );
+            tiny_add_f32(
+                &mut b,
+                &p("ple_norm_query.weight"),
+                &[width],
+                next_seed(),
+                0.05,
+                1.0,
+            );
+            tiny_add_f32(
+                &mut b,
+                &p("ple_norm_conv.weight"),
+                &[width],
+                next_seed(),
+                0.05,
+                1.0,
+            );
+            tiny_add_bf16(
+                &mut b,
+                &p("ple_conv1d.weight"),
+                &[4, width],
+                next_seed(),
+                0.05,
+                0.0,
+            );
+        } else {
+            // Gated-delta-rule layer.
+            tiny_add_f32(
+                &mut b,
+                &p("attn_qkv_gate.weight"),
+                &[hidden, 24],
+                next_seed(),
+                0.08,
+                0.0,
+            );
+            tiny_add_f32(
+                &mut b,
+                &p("ssm_beta_alpha.weight"),
+                &[hidden, 4],
+                next_seed(),
+                0.1,
+                0.0,
+            );
+            let ssm_a: Vec<u8> = [-1.0f32, -0.5]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            b.add_tensor(&p("ssm_a"), &[2], GgmlType::F32, ssm_a);
+            tiny_add_f32(&mut b, &p("ssm_dt.bias"), &[2], next_seed(), 0.05, 0.0);
+            tiny_add_f32(
+                &mut b,
+                &p("ssm_conv1d.weight"),
+                &[4, 16],
+                next_seed(),
+                0.05,
+                0.0,
+            );
+            tiny_add_f32(&mut b, &p("ssm_norm.weight"), &[4], next_seed(), 0.05, 1.0);
+            tiny_add_f32(
+                &mut b,
+                &p("ssm_out.weight"),
+                &[8, hidden],
+                next_seed(),
+                0.05,
+                0.0,
+            );
+        }
+    }
+    let bytes = b.build().unwrap();
+    GgufFile::from_bytes(bytes).unwrap()
+}
+
+fn argmax(logits: &[f32]) -> u32 {
+    let mut best = 0u32;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > logits[best as usize] {
+            best = i as u32;
+        }
+    }
+    best
+}
+
+#[test]
+fn qwen4exp_synthetic_runner_forward_greedy_reset_rewind_and_edges() {
+    let gguf = Arc::new(tiny_gguf());
+    let cfg = tiny_config();
+    let mut runner = Qwen4ExpRunner::new(Arc::clone(&gguf), cfg.clone(), 8).unwrap();
+    assert_eq!(runner.kv_type_label(), "f32");
+    assert_eq!(runner.position(), 0);
+    assert_eq!(runner.capacity(), 8);
+
+    // Empty prefill validates position and the logits request before returning.
+    assert!(matches!(runner.prefill_batch(&[], 0, false), Ok(None)));
+    assert!(matches!(
+        runner.prefill_batch(&[], 1, false),
+        Err(EngineError::Inference(_))
+    ));
+    assert!(matches!(
+        runner.prefill_batch(&[], 0, true),
+        Err(EngineError::Inference(_))
+    ));
+    assert_eq!(runner.position(), 0);
+
+    // One-token prefill matches a single forward step bit-for-bit.
+    let prefill_one = runner.prefill_batch(&[3], 0, true).unwrap().unwrap();
+    assert_eq!(prefill_one.len(), 64);
+    assert!(prefill_one.iter().all(|v| v.is_finite()));
+    assert_eq!(runner.position(), 1);
+    let mut fresh = Qwen4ExpRunner::new(Arc::clone(&gguf), cfg.clone(), 8).unwrap();
+    let forward_one = fresh.forward_token(3, 0).unwrap().to_vec();
+    assert_eq!(
+        prefill_one.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        forward_one.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+
+    // Multi-token prefill equals token-by-token forward and supports rewind.
+    let mut chunked = Qwen4ExpRunner::new(Arc::clone(&gguf), cfg.clone(), 8).unwrap();
+    chunked.prefill_batch(&[3, 7], 0, false).unwrap();
+    let after_chunked = chunked.forward_token(11, 2).unwrap().to_vec();
+    assert_eq!(chunked.position(), 3);
+    let mut sequential = Qwen4ExpRunner::new(Arc::clone(&gguf), cfg.clone(), 8).unwrap();
+    sequential.forward_token(3, 0).unwrap();
+    sequential.forward_token(7, 1).unwrap();
+    let after_sequential = sequential.forward_token(11, 2).unwrap().to_vec();
+    assert_eq!(
+        after_chunked
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        after_sequential
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    );
+
+    // Rewind replays the retained prefix: tokens 5, 6 then 7, 8.
+    let mut rewind_runner = Qwen4ExpRunner::new(Arc::clone(&gguf), cfg.clone(), 8).unwrap();
+    rewind_runner.forward_token(5, 0).unwrap();
+    rewind_runner.forward_token(6, 1).unwrap();
+    rewind_runner.forward_token(7, 2).unwrap();
+    let full_logits = rewind_runner.forward_token(8, 3).unwrap().to_vec();
+    assert_eq!(rewind_runner.position(), 4);
+    assert!(rewind_runner.rewind(5).is_err());
+    assert_eq!(rewind_runner.position(), 4);
+    rewind_runner.rewind(2).unwrap();
+    assert_eq!(rewind_runner.position(), 2);
+    let tail = rewind_runner
+        .prefill_batch(&[7, 8], 2, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        full_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        tail.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    rewind_runner.rewind(4).unwrap();
+    assert_eq!(rewind_runner.position(), 4);
+    rewind_runner.rewind(0).unwrap();
+    assert_eq!(rewind_runner.position(), 0);
+
+    // Greedy argmax decode is deterministic and repeatable after reset.
+    let greedy = |runner: &mut Qwen4ExpRunner| -> Vec<u32> {
+        runner.reset();
+        let mut out = Vec::new();
+        let mut logits = runner.forward_token(5, 0).unwrap().to_vec();
+        for step in 0..6 {
+            let next = argmax(&logits);
+            out.push(next);
+            if step + 1 < 6 {
+                logits = runner.forward_token(next, step + 1).unwrap().to_vec();
+            }
+        }
+        out
+    };
+    let first = greedy(&mut runner);
+    let second = greedy(&mut runner);
+    assert_eq!(first.len(), 6);
+    assert_eq!(first, second);
+    assert!(first.iter().all(|&t| t < 64));
+
+    // EOS tokens inside the PLE n-gram window still advance cleanly.
+    let mut eos_runner = Qwen4ExpRunner::new(Arc::clone(&gguf), cfg.clone(), 8).unwrap();
+    let eos_logits = eos_runner
+        .prefill_batch(&[63, 5, 63, 7, 8], 0, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(eos_logits.len(), 64);
+    assert!(eos_logits.iter().all(|v| v.is_finite()));
+    assert_eq!(eos_runner.position(), 5);
+
+    // Invalid token, position mismatch and capacity overflow errors.
+    runner.reset();
+    assert!(matches!(
+        runner.forward_token(64, 0),
+        Err(EngineError::InvalidToken(64))
+    ));
+    assert!(matches!(
+        runner.forward_token(1, 5),
+        Err(EngineError::Inference(_))
+    ));
+    let mut small = Qwen4ExpRunner::new(Arc::clone(&gguf), cfg.clone(), 2).unwrap();
+    assert!(small.prefill_batch(&[1, 2], 0, true).is_ok());
+    assert!(matches!(
+        small.prefill_batch(&[3], 2, false),
+        Err(EngineError::ContextLengthExceeded {
+            needed: 3,
+            capacity: 2
+        })
+    ));
+}
+
+#[test]
+fn qwen4exp_rejects_truncated_gguf_early() {
+    let mut b = GgufBuilder::new();
+    b.add_metadata(
+        "general.architecture",
+        loki_gguf::Value::String("qwen4exp".into()),
+    );
+    b.add_tensor("t", &[32], GgmlType::F32, vec![0u8; 128]);
+    let mut bytes = b.build().unwrap();
+    bytes.truncate(bytes.len() - 16);
+    let path = std::env::temp_dir().join(format!(
+        "loki-qwen4exp-truncated-{}.gguf",
+        std::process::id()
+    ));
+    std::fs::write(&path, &bytes).unwrap();
+    let result = Engine::load(
+        &path,
+        EngineOptions {
+            device: Device::Cpu,
+            context_size: Some(8),
+            prompt_cache: false,
+            ..EngineOptions::default()
+        },
+    );
+    let _ = std::fs::remove_file(&path);
+    match result {
+        Err(EngineError::Gguf(_)) => {}
+        Err(other) => panic!("expected early GGUF truncation error, got {other}"),
+        Ok(_) => panic!("truncated GGUF unexpectedly loaded"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real-checkpoint tests (skipped with a message when the model is absent)
+// ---------------------------------------------------------------------------
+
 #[test]
 fn qwen4exp_metadata_chat_template_and_prompt_tokens() {
-    let Some(path) = model_path() else {
+    let Some(path) = skip_without_model("qwen4exp_metadata_chat_template_and_prompt_tokens") else {
         return;
     };
     let engine = load(&path, 512);
@@ -60,6 +735,7 @@ fn qwen4exp_metadata_chat_template_and_prompt_tokens() {
     assert_eq!(info.n_expert, 256);
     assert_eq!(info.n_expert_used, 8);
     assert_eq!(info.backend, "cpu (qwen4exp)");
+    assert_eq!(info.kv_type, "f32");
     assert_eq!(info.tokenizer_pre, "qwen4");
     let summary = info.qwen4exp.as_ref().expect("qwen4exp summary");
     assert_eq!(summary.text_layers, 40);
@@ -88,15 +764,16 @@ fn qwen4exp_metadata_chat_template_and_prompt_tokens() {
     assert_eq!(prompt, expected);
 
     let ids = engine.tokenize(&prompt, false);
-    println!("qwen4exp France prompt ids ({}): {ids:?}", ids.len());
-    assert_eq!(ids.len(), 35, "reference prompt token count");
-    assert_eq!(ids[0], 248_045, "<|im_start|>");
-    assert!(ids.contains(&248_046), "<|im_end|>");
-    assert_eq!(&ids[ids.len() - 2..], &[248_068, 248_069]);
+    assert_eq!(ids, GOLDEN_FRANCE_PROMPT_IDS);
     // The tokenizer stops on both <|im_end|> and <|endoftext|>.
     let eos = engine.tokenizer().eos_token_ids();
-    assert!(eos.contains(&248_046));
+    assert!(eos.contains(&GOLDEN_STOP_TOKEN));
     assert!(eos.contains(&248_044));
+
+    // The Eiffel prompt renders to its golden 33-token vector.
+    let eiffel_prompt = render_user_chat(&engine, EIFFEL_PROMPT);
+    let eiffel_ids = engine.tokenize(&eiffel_prompt, false);
+    assert_eq!(eiffel_ids, GOLDEN_EIFFEL_PROMPT_IDS);
 
     // A raw (un-templated) prompt tokenizes without special markers.
     let raw_ids = engine.tokenize("What is the capital of France?", false);
@@ -109,7 +786,7 @@ fn qwen4exp_metadata_chat_template_and_prompt_tokens() {
 
 #[test]
 fn qwen4exp_france_greedy_parity() {
-    let Some(path) = model_path() else {
+    let Some(path) = skip_without_model("qwen4exp_france_greedy_parity") else {
         return;
     };
     let engine = load(&path, 512);
@@ -126,31 +803,87 @@ fn qwen4exp_france_greedy_parity() {
     let out = engine.generate_text(&req).expect("generate");
     let text = engine.detokenize(&out.tokens, true).unwrap();
     println!("qwen4exp France tokens: {:?} text={text:?}", out.tokens);
+    assert_eq!(out.tokens, vec![57590, GOLDEN_STOP_TOKEN]);
+    assert_eq!(
+        out.tokens,
+        [GOLDEN_FRANCE_TOKENS, &[GOLDEN_STOP_TOKEN]].concat()
+    );
     assert_eq!(text, "Paris");
-    assert_eq!(*out.tokens.last().unwrap(), 248_046, "<|im_end|>");
 
     // Normal stop-token handling terminates on <|im_end|> without emitting it.
     let req = GenerateRequest {
-        prompt,
+        prompt: prompt.clone(),
         parse_reasoning: false,
         ..GenerateRequest::new("", SamplingParams::greedy(8))
     };
     let out = engine.generate_text(&req).expect("generate");
     assert_eq!(out.finish_reason, FinishReason::Stop);
     assert_eq!(out.content, "Paris");
+    assert_eq!(out.tokens, GOLDEN_FRANCE_TOKENS);
     assert_eq!(engine.detokenize(&out.tokens, true).unwrap(), "Paris");
+
+    // Stop-string handling with logprobs: the first token "Paris" contains the
+    // stop string "Par", so no text is emitted and the stop sequence is recorded.
+    let req = GenerateRequest {
+        prompt: prompt.clone(),
+        parse_reasoning: false,
+        logprobs: Some(loki_engine::LogprobsConfig { top: 3 }),
+        ..GenerateRequest::new(
+            "",
+            SamplingParams {
+                stop: vec!["Par".into()],
+                ..SamplingParams::greedy(4)
+            },
+        )
+    };
+    let out = engine
+        .generate_text(&req)
+        .expect("generate with stop string");
+    assert_eq!(out.finish_reason, FinishReason::Stop);
+    assert_eq!(out.content, "");
+    assert_eq!(out.stats.stop_sequence.as_deref(), Some("Par"));
+    assert_eq!(out.tokens, GOLDEN_FRANCE_TOKENS);
+    assert_eq!(out.token_logprobs.len(), 1);
+    assert_eq!(out.token_logprobs[0].token_id, 57590);
+    assert!(!out.token_logprobs[0].top.is_empty());
+
+    // Non-greedy sampling path with a fixed seed and logprobs.
+    let req = GenerateRequest {
+        prompt,
+        parse_reasoning: false,
+        logprobs: Some(loki_engine::LogprobsConfig { top: 2 }),
+        ..GenerateRequest::new(
+            "",
+            SamplingParams {
+                max_tokens: 2,
+                temperature: 0.8,
+                top_p: 0.9,
+                seed: Some(1234),
+                ignore_eos: true,
+                ..SamplingParams::default()
+            },
+        )
+    };
+    let out = engine.generate_text(&req).expect("sampled generate");
+    assert_eq!(out.tokens.len(), 2);
+    assert_eq!(out.finish_reason, FinishReason::Length);
+    assert_eq!(out.token_logprobs.len(), 2);
+    for entry in &out.token_logprobs {
+        assert!(!entry.top.is_empty());
+        assert!(entry.top[0].logprob >= entry.top[1].logprob);
+    }
+    assert!(out.tokens.iter().all(|&id| id < 248_320));
 }
 
 #[test]
 fn qwen4exp_eiffel_long_parity() {
-    let Some(path) = model_path() else {
+    let Some(path) = skip_without_model("qwen4exp_eiffel_long_parity") else {
         return;
     };
     let engine = load(&path, 512);
     let prompt = render_user_chat(&engine, EIFFEL_PROMPT);
     let ids = engine.tokenize(&prompt, false);
-    println!("qwen4exp Eiffel prompt ids ({}): {ids:?}", ids.len());
-    assert_eq!(ids.len(), 33, "reference prompt token count");
+    assert_eq!(ids, GOLDEN_EIFFEL_PROMPT_IDS);
 
     let req = GenerateRequest {
         prompt: prompt.clone(),
@@ -178,6 +911,41 @@ fn qwen4exp_eiffel_long_parity() {
     assert_eq!(out.tokens.len(), 64);
     assert_eq!(out.finish_reason, FinishReason::Length);
     assert_eq!(engine.detokenize(&out.tokens, true).unwrap(), out.content);
+
+    // Exact reference token prefix through token 14, then the documented
+    // near-tie divergence at token 15 (chosen 5995 vs runner-up 3055).
+    assert_eq!(
+        &out.tokens[..GOLDEN_EIFFEL_PREFIX.len()],
+        GOLDEN_EIFFEL_PREFIX
+    );
+    assert_eq!(
+        out.tokens[GOLDEN_EIFFEL_PREFIX.len()],
+        OUR_EIFFEL_DIVERGENT_TOKEN
+    );
+    let prefix_text: String = engine
+        .detokenize(&out.tokens[..GOLDEN_EIFFEL_PREFIX.len()], true)
+        .unwrap();
+    assert_eq!(prefix_text, GOLDEN_EIFFEL_PREFIX_TEXT);
+    let divergent = &out.token_logprobs[GOLDEN_EIFFEL_PREFIX.len()];
+    assert_eq!(divergent.token_id, OUR_EIFFEL_DIVERGENT_TOKEN);
+    let mut tops: Vec<(u32, f32)> = divergent
+        .top
+        .iter()
+        .map(|t| (t.token_id, t.logprob))
+        .collect();
+    tops.sort_by(|a, b| b.1.total_cmp(&a.1));
+    assert_eq!(tops[0].0, OUR_EIFFEL_DIVERGENT_TOKEN);
+    assert_eq!(tops[1].0, REFERENCE_EIFFEL_DIVERGENT_TOKEN);
+    let gap = tops[0].1 - tops[1].1;
+    println!(
+        "qwen4exp first divergent step chosen {} lp {:.4}, runner-up {} lp {:.4}, logit gap {:.4}",
+        tops[0].0, tops[0].1, tops[1].0, tops[1].1, gap
+    );
+    assert!(
+        (gap - 0.1117).abs() < 0.05,
+        "near-tie logit gap changed: {gap}"
+    );
+
     if let Some(expected_path) = std::env::var_os("LOKI_QWEN4EXP_REF_LONG") {
         let raw = std::fs::read(&expected_path).expect("reference text");
         let expected = if raw.starts_with(&[0xFF, 0xFE]) {
@@ -196,36 +964,19 @@ fn qwen4exp_eiffel_long_parity() {
             .zip(want.chars())
             .take_while(|(a, b)| a == b)
             .count();
-        let ref_ids = engine.tokenize(want, false);
-        let shared_tokens = out
-            .tokens
-            .iter()
-            .zip(ref_ids.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
         println!(
-            "qwen4exp Eiffel vs reference: {shared_tokens} shared token ids, {shared_chars} shared characters (first divergence at token {shared_tokens} / char {shared_chars})"
+            "qwen4exp Eiffel vs reference text: {shared_chars} shared characters before first divergence"
         );
+        assert!(got.starts_with(GOLDEN_EIFFEL_PREFIX_TEXT));
+        assert!(want.starts_with(GOLDEN_EIFFEL_PREFIX_TEXT));
+        // Both continuations begin with a space (" designed" vs " along"), so
+        // the shared character prefix is the 62-character golden text plus the
+        // leading space of the divergent token.
         assert_eq!(
-            got.chars().take(shared_chars).collect::<String>(),
-            want.chars().take(shared_chars).collect::<String>()
+            shared_chars,
+            GOLDEN_EIFFEL_PREFIX_TEXT.chars().count() + 1,
+            "documented divergence position changed"
         );
-        if let Some(entry) = out.token_logprobs.get(shared_tokens) {
-            let mut tops: Vec<(u32, f32)> =
-                entry.top.iter().map(|t| (t.token_id, t.logprob)).collect();
-            tops.sort_by(|a, b| b.1.total_cmp(&a.1));
-            if let Some(second) = tops.get(1) {
-                println!(
-                    "  first divergent step chosen {} lp {:.4}, runner-up {} lp {:.4}, logit gap {:.4}",
-                    tops[0].0, tops[0].1, second.0, second.1, tops[0].1 - second.1
-                );
-            }
-        }
-        let _ = want;
-        // The reference GPU path uses reduced-precision activations and KV;
-        // the f32 CPU path has matched every shared prefix token on this
-        // prompt. The strict flag requires the full run to be identical.
-        assert!(got.starts_with("The Eiffel Tower stands on the Champ de Mars in Paris, France,"));
         if std::env::var_os("LOKI_QWEN4EXP_STRICT_LONG").is_some() {
             assert_eq!(
                 got, want,
@@ -237,7 +988,7 @@ fn qwen4exp_eiffel_long_parity() {
 
 #[test]
 fn qwen4exp_rejects_gpu_and_deferred_options() {
-    let Some(path) = model_path() else {
+    let Some(path) = skip_without_model("qwen4exp_rejects_gpu_and_deferred_options") else {
         return;
     };
     let base = EngineOptions {
@@ -253,58 +1004,44 @@ fn qwen4exp_rejects_gpu_and_deferred_options() {
     };
     let mut o = base.clone();
     o.device = Device::Gpu;
-    assert!(matches!(
-        err(o),
-        loki_engine::EngineError::UnsupportedFeature(_)
-    ));
+    assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
     let mut o = base.clone();
     o.kv_type = KvCacheType::Int8;
-    assert!(matches!(
-        err(o),
-        loki_engine::EngineError::UnsupportedFeature(_)
-    ));
+    match err(o) {
+        EngineError::UnsupportedFeature(msg) => {
+            assert!(msg.contains("f32 KV cache"), "{msg}");
+        }
+        other => panic!("expected unsupported feature, got {other}"),
+    }
     let mut o = base.clone();
-    o.gpu_layers = loki_engine::GpuLayers::Fixed(4);
-    assert!(matches!(
-        err(o),
-        loki_engine::EngineError::UnsupportedFeature(_)
-    ));
+    o.gpu_layers = GpuLayers::Fixed(4);
+    assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
+    let mut o = base.clone();
+    o.gpu_layers = GpuLayers::Auto;
+    assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
     let mut o = base.clone();
     o.prompt_cache_dir = Some(PathBuf::from("unused-cache-dir"));
-    assert!(matches!(
-        err(o),
-        loki_engine::EngineError::UnsupportedFeature(_)
-    ));
+    assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
     let mut o = base.clone();
     o.kv_page_dir = Some(PathBuf::from("unused-page-dir"));
-    assert!(matches!(
-        err(o),
-        loki_engine::EngineError::UnsupportedFeature(_)
-    ));
+    assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
     let mut o = base.clone();
     o.speculative = loki_engine::SpeculativeMode::Prompt;
-    assert!(matches!(
-        err(o),
-        loki_engine::EngineError::UnsupportedFeature(_)
-    ));
+    assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
     let mut o = base.clone();
     o.moe_expert_format = MoeExpertFormat::Raw;
-    assert!(matches!(
-        err(o),
-        loki_engine::EngineError::UnsupportedFeature(_)
-    ));
+    assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
     let mut o = base.clone();
     o.vram_budget_mib = Some(1024);
-    assert!(matches!(
-        err(o),
-        loki_engine::EngineError::UnsupportedFeature(_)
-    ));
+    assert!(matches!(err(o), EngineError::UnsupportedFeature(_)));
 
-    // Auto resolves to the CPU backend for this architecture.
+    // Auto resolves to the CPU backend for this architecture, and the reported
+    // KV type is the actual f32 cache.
     let mut o = base;
     o.device = Device::Auto;
     let engine = Engine::load(&path, o).expect("auto selects cpu");
     assert_eq!(engine.info().backend, "cpu (qwen4exp)");
+    assert_eq!(engine.info().kv_type, "f32");
     assert_eq!(
         engine.kv_cache_bytes_at(64, KvCacheType::F16).unwrap(),
         engine.info().kv_cache_bytes

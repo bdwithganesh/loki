@@ -37,7 +37,8 @@ Implemented (`loki-engine/src/config.rs`):
 - `mixtral` (top-k routed experts)
 - `qwen4exp` (Qwen4-35B-A3B; CPU backend only: 30 gated-delta-rule + 10 indexed sparse-attention
   layers, 4-stream hyper-connections, 16-head n-gram PLE table, 256-expert top-8 + shared MoE,
-  strict 66-key/912-tensor validation, `qwen4` pre-tokenizer and native chat renderer; see
+  required geometry/schedule/tokenizer metadata, full 912-tensor inventory and byte-range
+  validation, `qwen4` pre-tokenizer and native chat renderer; see
   [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md)). GPU/hybrid execution, MTP drafting, paged KV,
   snapshots, int8 KV and vision are deferred and rejected cleanly at load.
 
@@ -216,14 +217,18 @@ single-target types and heuristic mixed recipes/fallback).
 
 ## Qwen4exp (`qwen4exp`) CPU backend
 
-- **Implemented:** `Qwen4ExpConfig::from_gguf` + `validate_tensors` (strict 66 metadata keys,
-  derived n-gram hash constants, exact 912-tensor names/shapes/types and 30/10/1 layer schedule),
+- **Implemented:** `Qwen4ExpConfig::from_gguf` + `validate_tensors` (required
+  geometry/schedule/tokenizer metadata with optional auxiliary/split keys ignored and unknown
+  `qwen4exp.*` keys rejected, derived n-gram hash constants, exact 912-tensor names/shapes/types
+  with checked full-file byte-range validation and 30/10/1 layer schedule),
   a CPU runner with 4-stream hyper-connections, gated-delta-rule layers (convolution, gating,
   delta recurrence, gated RMSNorm), indexed sparse attention (partial RoPE, per-head norms,
   compression-block pooling, top-512 block selection, f32 KV cache), 16-head n-gram PLE lookup
   and injection, 256-expert top-8 + shared MoE, and the output head. `loki info` reports a
-  `qwen4exp` summary and `file_bytes`; `loki run`/`serve` use the normal engine paths with the
-  `qwen4` pre-tokenizer and native chat rendering (thinking off/on, roles, reasoning, tools).
+  `qwen4exp` summary, `file_bytes` and the actual `f32` KV type (serve `/props` follows);
+  `loki run`/`serve` use the normal engine paths with the `qwen4` pre-tokenizer and native chat
+  rendering (thinking off/on, roles, reasoning, tools, and template-compatible JSON spacing,
+  key order and UTF-8 literals).
 - **Measured parity:** France prompt (`--no-thinking`) generates `Paris` and stops on token
   248,046, matching the reference `Paris<|im_end|>` output; the rendered prompt tokenizes to the
   reference count of 35 tokens. The Eiffel 64-token greedy run matches the reference for the
@@ -234,9 +239,10 @@ single-target types and heuristic mixed recipes/fallback).
 - **Measured CPU throughput:** ~0.3 s load, ~7 tok/s warm prefill and ~8.8–9.4 tok/s warm
   decode on the development machine (single slot, sequential prefill, f32 state); cold OS file
   cache runs are ~0.5–1 tok/s. Details in [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md).
-- **Deferred / rejected:** GPU/hybrid execution and WGSL kernels, MTP/nextn drafting,
-  speculative decoding, paged KV, slot snapshots/persistent prompt caches, int8 KV, vision.
-  The nextn block 40 tensors are validated but not executed.
+- **Deferred / rejected:** GPU/hybrid execution and WGSL kernels (including explicit
+  `--gpu-layers all|auto|N>0` on CLI/serve commands while the implicit CLI/EngineOptions default
+  stays inert), MTP/nextn drafting, speculative decoding, paged KV, slot snapshots/persistent
+  prompt caches, int8 KV, vision. The nextn block 40 tensors are validated but not executed.
 
 ## Verification
 

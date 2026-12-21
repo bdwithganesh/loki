@@ -49,10 +49,9 @@ struct Cli {
         global = true,
         env = "LOKI_GPU_LAYERS",
         value_parser = parse_gpu_layers,
-        default_value = "all",
         value_name = "N|auto"
     )]
-    gpu_layers: GpuLayers,
+    gpu_layers: Option<GpuLayers>,
     /// KV cache element format: f16 (default) or int8 (roughly half the KV memory; symmetric per-head scales).
     #[arg(
         long = "kv-type",
@@ -218,6 +217,9 @@ struct RuntimeFlags {
     device: Device,
     gpu_weights: GpuWeightFormat,
     gpu_layers: GpuLayers,
+    /// True when `--gpu-layers` / `LOKI_GPU_LAYERS` was supplied explicitly
+    /// (as opposed to the implicit all-layers default).
+    gpu_layers_explicit: bool,
     kv_type: KvCacheType,
     vram_budget_mib: Option<u64>,
     kv_page_dir: Option<PathBuf>,
@@ -776,7 +778,33 @@ fn resolve_model(arg: &str, models_dir: &Path) -> Result<PathBuf> {
     )
 }
 
+fn explicit_gpu_layers_guard(arch: Option<&str>, explicit: bool, layers: GpuLayers) -> Result<()> {
+    if explicit && arch == Some("qwen4exp") && layers != GpuLayers::Fixed(0) {
+        bail!(
+            "qwen4exp uses the CPU backend only; omit --gpu-layers (or pass --gpu-layers 0): explicit --gpu-layers {layers} is not supported"
+        );
+    }
+    Ok(())
+}
+
+/// Reject explicit GPU-layer requests for `qwen4exp` at the CLI boundary,
+/// where the implicit all-layers default is distinguishable from a flag.
+fn reject_explicit_gpu_layers_for_qwen4exp(
+    path: &Path,
+    layers: GpuLayers,
+    explicit: bool,
+) -> Result<()> {
+    if !explicit || layers == GpuLayers::Fixed(0) {
+        return Ok(());
+    }
+    let arch = loki::gguf::GgufFile::open(path)
+        .ok()
+        .and_then(|gguf| gguf.architecture().map(str::to_string));
+    explicit_gpu_layers_guard(arch.as_deref(), explicit, layers)
+}
+
 fn load_model(path: &Path, ctx: Option<usize>, rt: RuntimeFlags, announce: bool) -> Result<Engine> {
+    reject_explicit_gpu_layers_for_qwen4exp(path, rt.gpu_layers, rt.gpu_layers_explicit)?;
     if announce {
         eprintln!("Loading {} ...", path.display());
     }
@@ -967,6 +995,7 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
 
 async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
+    reject_explicit_gpu_layers_for_qwen4exp(&path, rt.gpu_layers, rt.gpu_layers_explicit)?;
     let config = ServerConfig {
         host: args.host,
         port: args.port,
@@ -1111,11 +1140,13 @@ fn cmd_devices(args: DevicesArgs) -> Result<()> {
 
 fn cmd_info(args: InfoArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
+    reject_explicit_gpu_layers_for_qwen4exp(&path, rt.gpu_layers, rt.gpu_layers_explicit)?;
     // Load with a 1-token cache just to validate weights; report the default
     // capacity (min(context_length, 8192)) that `run`/`serve` use.
     let cpu_rt = RuntimeFlags {
         device: Device::Cpu,
         gpu_layers: GpuLayers::Fixed(0),
+        gpu_layers_explicit: false,
         kv_page_dir: None,
         kv_pool_mib: None,
         kv_page_kib: None,
@@ -1135,9 +1166,11 @@ fn cmd_info(args: InfoArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
 
 fn cmd_tokenize(args: TokenizeArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
+    reject_explicit_gpu_layers_for_qwen4exp(&path, rt.gpu_layers, rt.gpu_layers_explicit)?;
     let cpu_rt = RuntimeFlags {
         device: Device::Cpu,
         gpu_layers: GpuLayers::Fixed(0),
+        gpu_layers_explicit: false,
         kv_page_dir: None,
         kv_pool_mib: None,
         kv_page_kib: None,
@@ -1492,7 +1525,8 @@ async fn main() -> Result<()> {
     let rt = RuntimeFlags {
         device: cli.device.into(),
         gpu_weights: cli.gpu_weights.into(),
-        gpu_layers: cli.gpu_layers,
+        gpu_layers: cli.gpu_layers.unwrap_or(GpuLayers::All),
+        gpu_layers_explicit: cli.gpu_layers.is_some(),
         kv_type: cli.kv_type.into(),
         vram_budget_mib: cli.vram_budget_mib,
         kv_page_dir: cli.kv_page_dir,
@@ -1793,24 +1827,24 @@ mod tests {
             "hi",
         ])
         .unwrap();
-        assert_eq!(cli.gpu_layers, GpuLayers::Auto);
+        assert_eq!(cli.gpu_layers, Some(GpuLayers::Auto));
         assert_eq!(KvCacheType::from(cli.kv_type), KvCacheType::Int8);
         assert_eq!(cli.vram_budget_mib, Some(900));
         assert!(matches!(cli.command, Commands::Run(_)));
 
         let cli = Cli::try_parse_from(["loki", "--gpu-layers", "8", "serve", "m"]).unwrap();
-        assert_eq!(cli.gpu_layers, GpuLayers::Fixed(8));
+        assert_eq!(cli.gpu_layers, Some(GpuLayers::Fixed(8)));
         assert_eq!(KvCacheType::from(cli.kv_type), KvCacheType::F16);
         assert_eq!(cli.vram_budget_mib, None);
 
         let cli = Cli::try_parse_from(["loki", "run", "m", "--prompt", "x"]).unwrap();
-        assert_eq!(cli.gpu_layers, GpuLayers::All);
+        assert_eq!(cli.gpu_layers, None);
         assert_eq!(KvCacheType::from(cli.kv_type), KvCacheType::F16);
 
         let cli = Cli::try_parse_from(["loki", "--kv-type", "i8", "info", "m"]).unwrap();
         assert_eq!(KvCacheType::from(cli.kv_type), KvCacheType::Int8);
         let cli = Cli::try_parse_from(["loki", "--gpu-layers", "0", "info", "m"]).unwrap();
-        assert_eq!(cli.gpu_layers, GpuLayers::Fixed(0));
+        assert_eq!(cli.gpu_layers, Some(GpuLayers::Fixed(0)));
 
         assert!(Cli::try_parse_from(["loki", "--vram-budget-mib", "0", "run", "m"]).is_err());
         assert!(Cli::try_parse_from(["loki", "--vram-budget-mib", "lots", "run", "m"]).is_err());
@@ -2013,7 +2047,20 @@ mod tests {
             "m",
         ])
         .unwrap();
-        assert_eq!(cli.gpu_layers, GpuLayers::Auto);
+        assert_eq!(cli.gpu_layers, Some(GpuLayers::Auto));
         assert_eq!(cli.kv_page_dir.as_deref(), Some(Path::new("d")));
+    }
+
+    #[test]
+    fn explicit_gpu_layers_guard_rejects_qwen4exp_non_cpu_requests() {
+        for layers in [GpuLayers::All, GpuLayers::Auto, GpuLayers::Fixed(4)] {
+            let err = explicit_gpu_layers_guard(Some("qwen4exp"), true, layers)
+                .expect_err("explicit GPU layer request must be rejected for qwen4exp");
+            assert!(err.to_string().contains("qwen4exp"), "{err}");
+        }
+        assert!(explicit_gpu_layers_guard(Some("qwen4exp"), true, GpuLayers::Fixed(0)).is_ok());
+        assert!(explicit_gpu_layers_guard(Some("qwen4exp"), false, GpuLayers::All).is_ok());
+        assert!(explicit_gpu_layers_guard(Some("llama"), true, GpuLayers::All).is_ok());
+        assert!(explicit_gpu_layers_guard(None, true, GpuLayers::Auto).is_ok());
     }
 }

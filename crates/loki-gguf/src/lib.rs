@@ -587,6 +587,11 @@ impl GgufFile {
         self.alignment
     }
 
+    /// Total size in bytes of the mapped/owned file storage backing this GGUF.
+    pub fn file_len(&self) -> u64 {
+        self.storage.len() as u64
+    }
+
     pub fn data_offset(&self) -> usize {
         self.data_offset
     }

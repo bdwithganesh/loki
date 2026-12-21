@@ -135,7 +135,10 @@ pub async fn props(State(state): State<AppState>) -> Response {
         "modalities": {"vision": false, "audio": false},
         "build_info": SERVER_VERSION,
         "backend": state.model_info().map(|i| i.backend).unwrap_or_else(|| "loading".to_string()),
-        "kv_type": state.config().kv_type.as_str(),
+        "kv_type": state
+            .model_info()
+            .map(|i| i.kv_type)
+            .unwrap_or_else(|| state.config().kv_type.as_str().to_string()),
         "moe_fast_path": state.config().moe_fast_path.as_str(),
         "endpoint_slots": true,
         "endpoint_props": true,

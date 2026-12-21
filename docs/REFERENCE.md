@@ -498,18 +498,24 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   re-quantizer (`loki quantize <model> --to <type|recipe> [--fallback TYPE] [--output PATH] [--force]`)
   covering every live GGML target type plus mixed recipes (`q4_k_m`, `q4_k_s`, `q5_k_m`, `q5_k_s`,
   `q3_k_m`, `q3_k_s`).
-- **Qwen4exp (`qwen4exp`, Qwen4-35B-A3B) CPU backend:** strict validation of the 66-key metadata
-  and 912-tensor layout, 40 text layers (30 gated-delta-rule linear-attention + 10 indexed
+- **Qwen4exp (`qwen4exp`, Qwen4-35B-A3B) CPU backend:** validation of the required
+  geometry/schedule/tokenizer metadata (53 keys; optional `general.name`/`file_type`/
+  `quantization_version` validated when present, other auxiliary/split keys ignored, unknown
+  `qwen4exp.*` keys rejected) and the 912-tensor layout including checked full-file byte-range
+  checks, 40 text layers (30 gated-delta-rule linear-attention + 10 indexed
   sparse-attention at 3, 7, ..., 39) plus the parsed/validated nextn block 40, hidden 2048,
   vocab 248,320, context 1,048,576, 16 query / 2 KV heads at head dim 256 with partial RoPE on
   64 dims, 256 routed experts top-8 + shared expert per block, 4-stream hyper-connections
   (low-rank 256), and a 16-head hashed n-gram PLE table (Q5_0, 160,003,584 rows) on block 1.
   The CPU runner uses the existing quantization kernels for Q8_0/Q4_K/Q5_K/Q6_K/Q5_0/BF16/F32,
   f32 per-slot GDN conv/delta state, f32 sparse KV + indexer block pools and PLE history.
-  `loki info` adds a `qwen4exp` summary and `file_bytes`; `loki run`/`serve` work with the
+  `loki info` adds a `qwen4exp` summary and `file_bytes` and reports the actual `f32` KV type
+  (serve `/props` follows); `loki run`/`serve` work with the
   default CPU path (backend label `cpu (qwen4exp)`), the `qwen4` tokenizer pre-tokenizer and
-  native chat-template rendering (thinking-off prefix, reasoning/tool handling), and stop ids
-  248,046 + 248,044. `--device gpu`, `--gpu-layers N>0`, `--kv-type int8`, paged KV,
+  native chat-template rendering (thinking-off prefix, reasoning/tool handling, and
+  template-compatible JSON spacing/key-order/literal UTF-8 for tools and tool calls), and stop
+  ids 248,046 + 248,044. `--device gpu`, explicit `--gpu-layers all|auto|N>0` (the implicit
+  CLI default is inert; `EngineOptions::default()` still loads), `--kv-type int8`, paged KV,
   `--prompt-cache-dir`/snapshots, speculative/draft options, GPU MoE/VRAM flags and vision are
   deferred and rejected with clear `UnsupportedFeature` errors. Verification results, measured
   CPU throughput and the documented near-tie divergence are in
@@ -1757,12 +1763,15 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (618 unit/integration tests - GGUF 75 passed + 1 ignored microbenchmark, CLI 13,
-tokenizer 9, engine 383 passed + 1 ignored manual synthetic MoE bench-fixture writer plus 4
-`qwen4exp` integration tests (env-gated on `LOKI_QWEN4EXP_MODEL`), registry 4, server 56,
-loki-io 74 [9 library unit tests: 3 portable + 6 Windows-only; 65 integration: 11 buffer,
-9 memory, 8 file, 4 device, 17 engine, 16 overlapped/IOCP], plus 2 loki-io doctests =
-620 passing test cases; 2 ignored helpers; 95 no-adapter skip lines), including the
+Unit tests (627 unit/integration tests - GGUF 75 passed + 1 ignored microbenchmark [74 library
++ 1 `simd_env` integration], CLI 14, tokenizer 9, engine 389 passed + 1 ignored manual
+synthetic MoE bench-fixture writer plus 6 `qwen4exp` integration tests [2 synthetic/truncated
+tests that always run and 4 real-checkpoint tests env-gated on `LOKI_QWEN4EXP_MODEL`; all 6
+passed in a release run with the environment set], registry 4, server 56, loki-io 74 [9
+library unit tests: 3 portable + 6 Windows-only; 65 integration: 11 buffer, 9 memory, 8 file,
+4 device, 17 engine, 16 overlapped/IOCP], plus 2 loki-io doctests =
+629 passing test cases; 2 ignored helpers; 95 GPU no-adapter skip lines [plus 4 env-gated
+qwen4exp model-test notices with the model variable unset]), including the
 **AVX-512/AVX2/SIMD dispatch,
 parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512
 per-type fallback, subprocess `LOKI_SIMD` integration test, all 34 dot kernels on

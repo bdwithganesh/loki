@@ -6,9 +6,7 @@ use loki_gguf::{quant::dequantize_row, GgufFile};
 
 use crate::config::KvCacheType;
 use crate::forward::{mat_view, matvec_view};
-use crate::qwen4exp::config::{
-    Qwen4ExpConfig, GDN_CONV_KERNEL, GDN_HEAD_DIM, HC_STREAMS, PLE_LAYER,
-};
+use crate::qwen4exp::config::{Qwen4ExpConfig, HC_STREAMS, PLE_LAYER};
 use crate::qwen4exp::ngram::lookup_rows;
 use crate::qwen4exp::ops::{
     conv3_step_channel, conv_dilated_step_channel, gated_delta_step, gdn_gated_norm,
@@ -279,8 +277,6 @@ fn gdn_layer(
     let hd = cfg.gdn_head_dim;
     let channels = cfg.gdn_conv_channels();
     debug_assert_eq!(channels, 2 * kdim + vdim);
-    debug_assert_eq!(hd, GDN_HEAD_DIM);
-    debug_assert_eq!(GDN_CONV_KERNEL, 4);
 
     let mut qkv_raw = vec![0.0f32; channels + vdim];
     mv(
@@ -774,20 +770,41 @@ impl Qwen4ExpRunner {
     }
 
     /// Rewind to a previous position by replaying the retained token prefix.
-    pub fn rewind(&mut self, pos: usize) {
-        if pos >= self.pos {
-            return;
+    ///
+    /// Returns an error when `pos` exceeds the current position or when a
+    /// replay step fails; on a replay failure the runner is left reset at
+    /// position 0 so callers never observe partially rewound state.
+    pub fn rewind(&mut self, pos: usize) -> Result<(), EngineError> {
+        if pos > self.pos {
+            return Err(EngineError::Inference(format!(
+                "qwen4exp rewind position {pos} exceeds current position {}",
+                self.pos
+            )));
+        }
+        if pos == self.pos {
+            return Ok(());
         }
         if pos == 0 {
             self.reset();
-            return;
+            return Ok(());
         }
-        let prefix: Vec<u32> = self.tokens[..pos].to_vec();
+        let prefix: Vec<u32> = self
+            .tokens
+            .get(..pos)
+            .ok_or_else(|| {
+                EngineError::Inference(format!(
+                    "qwen4exp rewind prefix of {pos} tokens is unavailable"
+                ))
+            })?
+            .to_vec();
         self.reset();
         for (i, &token) in prefix.iter().enumerate() {
-            self.forward_inner(token, i, false)
-                .expect("qwen4exp replay after validation should not fail");
+            if let Err(error) = self.forward_inner(token, i, false) {
+                self.reset();
+                return Err(error);
+            }
         }
+        Ok(())
     }
 
     pub fn position(&self) -> usize {
@@ -802,8 +819,16 @@ impl Qwen4ExpRunner {
         &self.cfg
     }
 
+    /// Legacy snapshot trait label. Snapshots are unsupported for `qwen4exp`;
+    /// the actual KV cache is stored and reported as `f32` (see
+    /// [`Self::kv_type_label`]).
     pub fn kv_type(&self) -> KvCacheType {
         KvCacheType::F16
+    }
+
+    /// Actual KV-cache element type reported to callers and `/props`.
+    pub fn kv_type_label(&self) -> &'static str {
+        "f32"
     }
 
     pub fn kv_bytes(&self) -> usize {
@@ -835,14 +860,19 @@ impl Qwen4ExpRunner {
         start_pos: usize,
         need_last_logits: bool,
     ) -> Result<Option<Vec<f32>>, EngineError> {
-        if tokens.is_empty() {
-            return Ok(None);
-        }
         if start_pos != self.pos {
             return Err(EngineError::Inference(format!(
                 "qwen4exp position mismatch: expected {start_pos}, runner is at {}",
                 self.pos
             )));
+        }
+        if tokens.is_empty() {
+            if need_last_logits {
+                return Err(EngineError::Inference(
+                    "qwen4exp prefill of zero tokens cannot produce logits".into(),
+                ));
+            }
+            return Ok(None);
         }
         let end = start_pos
             .checked_add(tokens.len())

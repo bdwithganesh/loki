@@ -466,7 +466,14 @@ impl RunnerBackend {
     fn rewind(&mut self, pos: usize) {
         match self {
             RunnerBackend::Cpu(r) => r.rewind(pos),
-            RunnerBackend::Qwen4Exp(r) => r.rewind(pos),
+            // The trait method cannot report an error; the qwen4exp runner
+            // resets itself on replay failure and the following position check
+            // surfaces the mismatch to the caller instead of panicking.
+            RunnerBackend::Qwen4Exp(r) => {
+                if r.rewind(pos).is_err() {
+                    r.reset();
+                }
+            }
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.rewind(pos),
             #[cfg(feature = "gpu")]
@@ -1841,9 +1848,14 @@ fn validate_qwen4exp_options(options: &EngineOptions) -> Result<(), EngineError>
     if let GpuLayers::Fixed(n) = options.gpu_layers {
         if n > 0 {
             return Err(unsupported(
-                "hybrid/GPU layer offload is not implemented; use --gpu-layers 0 or --device cpu",
+                "hybrid/GPU layer offload is not implemented; omit --gpu-layers or pass --gpu-layers 0",
             ));
         }
+    }
+    if options.gpu_layers == GpuLayers::Auto {
+        return Err(unsupported(
+            "GPU layer planning is not implemented; omit --gpu-layers or pass --gpu-layers 0",
+        ));
     }
     if options.speculative != SpeculativeMode::Off || options.draft_model.is_some() {
         return Err(unsupported(
@@ -1865,7 +1877,7 @@ fn validate_qwen4exp_options(options: &EngineOptions) -> Result<(), EngineError>
     }
     if options.kv_type != KvCacheType::F16 {
         return Err(unsupported(
-            "only the default f16 KV-cache option is available; int8 KV cache is not implemented",
+            "qwen4exp uses an f32 KV cache; the int8 KV option is not implemented",
         ));
     }
     if options.moe_expert_cache_mib.is_some()
@@ -3144,7 +3156,11 @@ impl Engine {
             chat_template: chat_template.is_some(),
             backend: backend_label,
             max_slots: slot_count,
-            kv_type: options.kv_type.to_string(),
+            kv_type: if qwen4exp {
+                "f32".to_string()
+            } else {
+                options.kv_type.to_string()
+            },
             speculative: mode.as_str().to_string(),
             draft_model: draft.as_ref().map(|d| d.path.clone()),
             draft_max: options.draft_max,

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use loki_gguf::{GgmlType, GgufFile, Value};
+use loki_gguf::{GgmlType, GgufFile, TensorInfo, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{ModelConfig, RopeScaling};
@@ -77,6 +77,44 @@ fn invalid(key: &str, reason: impl Into<String>) -> EngineError {
 
 fn unsupported(msg: impl Into<String>) -> EngineError {
     EngineError::UnsupportedFeature(msg.into())
+}
+
+/// Verify one tensor's full byte range lies inside the file using checked
+/// arithmetic; errors name the tensor and the needed/available byte counts.
+fn validate_tensor_range(
+    name: &str,
+    data_offset: u64,
+    tensor_offset: u64,
+    byte_len: u64,
+    file_len: u64,
+) -> Result<(), EngineError> {
+    let key = format!("tensor '{name}'");
+    let start = data_offset
+        .checked_add(tensor_offset)
+        .ok_or_else(|| invalid(&key, "tensor offset overflow"))?;
+    let end = start
+        .checked_add(byte_len)
+        .ok_or_else(|| invalid(&key, "tensor byte range overflow"))?;
+    if end > file_len {
+        let available = file_len.saturating_sub(start);
+        return Err(invalid(
+            &key,
+            format!(
+                "truncated tensor data: needs {byte_len} bytes at file offset {start} (ends at {end}), only {available} bytes available in the {file_len}-byte file"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_tensor_in_file(gguf: &GgufFile, info: &TensorInfo) -> Result<(), EngineError> {
+    validate_tensor_range(
+        &info.name,
+        gguf.data_offset() as u64,
+        info.offset,
+        info.byte_len,
+        gguf.file_len(),
+    )
 }
 
 fn req_key<'a>(gguf: &'a GgufFile, key: &str) -> Result<&'a Value, EngineError> {
@@ -202,19 +240,14 @@ pub struct Qwen4ExpSummary {
     pub context_length: usize,
 }
 
-/// Every metadata key the implemented checkpoint layout carries.
-const EXPECTED_METADATA_KEYS: &[&str] = &[
+/// Metadata keys required and validated for the implemented checkpoint layout
+/// (39 architecture keys, 12 tokenizer keys, and the architecture/type keys).
+/// Optional general/quantizer metadata and keys from other namespaces (for
+/// example split-file or description keys) are ignored; unknown `qwen4exp.*`
+/// keys are rejected because they may affect geometry or semantics.
+const REQUIRED_METADATA_KEYS: &[&str] = &[
     "general.architecture",
     "general.type",
-    "general.sampling.top_k",
-    "general.sampling.top_p",
-    "general.sampling.temp",
-    "general.size_label",
-    "general.license",
-    "general.tags",
-    "general.quantization_version",
-    "general.file_type",
-    "general.name",
     "qwen4exp.block_count",
     "qwen4exp.context_length",
     "qwen4exp.embedding_length",
@@ -266,10 +299,6 @@ const EXPECTED_METADATA_KEYS: &[&str] = &[
     "tokenizer.ggml.add_eos_token",
     "tokenizer.chat_template",
     "tokenizer.ggml.clean_spaces",
-    "quantize.imatrix.file",
-    "quantize.imatrix.dataset",
-    "quantize.imatrix.entries_count",
-    "quantize.imatrix.chunks_count",
 ];
 
 impl Qwen4ExpConfig {
@@ -284,21 +313,21 @@ impl Qwen4ExpConfig {
             )));
         }
 
-        let expected_keys: BTreeSet<&str> = EXPECTED_METADATA_KEYS.iter().copied().collect();
-        if expected_keys.len() != 66 {
+        let required_keys: BTreeSet<&str> = REQUIRED_METADATA_KEYS.iter().copied().collect();
+        if required_keys.len() != 53 {
             return Err(EngineError::Inference(
                 "qwen4exp metadata validation table is inconsistent".into(),
             ));
         }
-        for key in &expected_keys {
+        for key in &required_keys {
             if !gguf.metadata().contains_key(*key) {
                 return Err(EngineError::MissingMetadata((*key).to_string()));
             }
         }
         for key in gguf.metadata().keys() {
-            if !expected_keys.contains(key.as_str()) {
+            if key.starts_with("qwen4exp.") && !required_keys.contains(key.as_str()) {
                 return Err(unsupported(format!(
-                    "unexpected metadata key '{key}': only the implemented Qwen4-35B-A3B layout is supported"
+                    "unknown metadata key '{key}': refusing an unrecognized architecture key that may affect geometry or semantics"
                 )));
             }
         }
@@ -306,12 +335,34 @@ impl Qwen4ExpConfig {
         if gguf.get_str("general.type") != Some("model") {
             return Err(invalid("general.type", "expected \"model\""));
         }
-        let name = gguf
-            .get_str("general.name")
-            .ok_or_else(|| invalid("general.name", "expected a string"))?
-            .to_string();
-        let file_type = gguf.get_u32("general.file_type");
-        if let Some(qv) = gguf.get_u32("general.quantization_version") {
+        let name = match gguf.get("general.name") {
+            Some(value) => value
+                .as_str()
+                .ok_or_else(|| invalid("general.name", "expected a string"))?
+                .to_string(),
+            None => ARCH.to_string(),
+        };
+        let file_type = match gguf.get("general.file_type") {
+            Some(value) => Some(
+                value
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        invalid("general.file_type", "expected an unsigned 32-bit integer")
+                    })?,
+            ),
+            None => None,
+        };
+        if let Some(value) = gguf.get("general.quantization_version") {
+            let qv = value
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| {
+                    invalid(
+                        "general.quantization_version",
+                        "expected an unsigned 32-bit integer",
+                    )
+                })?;
             if qv != 2 {
                 return Err(unsupported(format!(
                     "general.quantization_version = {qv}; only 2 is supported"
@@ -828,6 +879,7 @@ impl Qwen4ExpConfig {
                     ty: format!("{:?}", info.ty),
                 });
             }
+            validate_tensor_in_file(gguf, info)?;
             seen.insert(info.name.clone());
         }
         for name in expected.keys() {
@@ -1269,188 +1321,315 @@ pub(crate) mod tests {
         ));
     }
 
+    fn synthetic_gguf(
+        extra: &[(&str, Value)],
+        omit: Option<&str>,
+        override_kv: Option<(&str, Value)>,
+    ) -> GgufFile {
+        let mut b = GgufBuilder::new();
+        {
+            let mut add = |k: &str, v: Value| {
+                if omit == Some(k) {
+                    return;
+                }
+                let v = match &override_kv {
+                    Some((key, value)) if *key == k => value.clone(),
+                    _ => v,
+                };
+                b.add_metadata(k, v);
+            };
+            add("general.architecture", Value::String(ARCH.into()));
+            add("general.type", Value::String("model".into()));
+            add("general.sampling.top_k", Value::I32(20));
+            add("general.sampling.top_p", Value::F32(0.95));
+            add("general.sampling.temp", Value::F32(1.0));
+            add("general.size_label", Value::String("256x23B".into()));
+            add("general.license", Value::String("apache-2.0".into()));
+            add(
+                "general.tags",
+                Value::Array {
+                    ty: 8,
+                    values: vec![Value::String("image-text-to-text".into())],
+                },
+            );
+            add("general.quantization_version", Value::U32(2));
+            add("general.file_type", Value::U32(15));
+            add("general.name", Value::String("Qwen4-35B-A3B".into()));
+            add("qwen4exp.block_count", Value::U32(41));
+            add("qwen4exp.context_length", Value::U32(1_048_576));
+            add("qwen4exp.embedding_length", Value::U32(2048));
+            add("qwen4exp.attention.head_count", Value::U32(16));
+            add("qwen4exp.attention.head_count_kv", Value::U32(2));
+            add(
+                "qwen4exp.rope.dimension_sections",
+                Value::Array {
+                    ty: 4,
+                    values: ROPE_SECTIONS
+                        .iter()
+                        .map(|v| Value::U32(*v as u32))
+                        .collect(),
+                },
+            );
+            add("qwen4exp.rope.freq_base", Value::F32(1.0e7));
+            add(
+                "qwen4exp.attention.layer_norm_rms_epsilon",
+                Value::F32(1e-6),
+            );
+            add("qwen4exp.expert_count", Value::U32(256));
+            add("qwen4exp.expert_used_count", Value::U32(8));
+            add("qwen4exp.attention.key_length", Value::U32(256));
+            add("qwen4exp.attention.value_length", Value::U32(256));
+            add("qwen4exp.expert_feed_forward_length", Value::U32(512));
+            add(
+                "qwen4exp.expert_shared_feed_forward_length",
+                Value::U32(512),
+            );
+            add("qwen4exp.nextn_predict_layers", Value::U32(1));
+            add("qwen4exp.ssm.conv_kernel", Value::U32(4));
+            add("qwen4exp.ssm.state_size", Value::U32(128));
+            add("qwen4exp.ssm.group_count", Value::U32(16));
+            add("qwen4exp.ssm.time_step_rank", Value::U32(32));
+            add("qwen4exp.ssm.inner_size", Value::U32(4096));
+            add(
+                "qwen4exp.attention.recurrent_layers",
+                Value::Array {
+                    ty: 7,
+                    values: (0..41).map(|i| Value::Bool(i < 40 && i % 4 != 3)).collect(),
+                },
+            );
+            add("qwen4exp.full_attention_interval", Value::U32(4));
+            add("qwen4exp.rope.dimension_count", Value::U32(64));
+            add("qwen4exp.hyper_connection.count", Value::U32(4));
+            add("qwen4exp.hyper_connection.low_rank", Value::U32(256));
+            add("qwen4exp.attention.indexer.head_count", Value::U32(4));
+            add("qwen4exp.attention.indexer.key_length", Value::U32(128));
+            add("qwen4exp.attention.indexer.top_k", Value::U32(2048));
+            add(
+                "qwen4exp.attention.compress_ratios",
+                Value::Array {
+                    ty: 5,
+                    values: (0..41)
+                        .map(|i| {
+                            Value::I32(if i == 40 || (i < 40 && i % 4 == 3) {
+                                4
+                            } else {
+                                0
+                            })
+                        })
+                        .collect(),
+                },
+            );
+            add(
+                "qwen4exp.ple.layers",
+                Value::Array {
+                    ty: 4,
+                    values: vec![Value::U32(1)],
+                },
+            );
+            add("qwen4exp.ple.ngram_size", Value::U32(3));
+            add("qwen4exp.ple.heads_per_ngram", Value::U32(8));
+            add("qwen4exp.ple.conv_kernel", Value::U32(4));
+            add("qwen4exp.ple.eos_token_id", Value::U32(PLE_EOS_TOKEN));
+            add("qwen4exp.ple.image_token_id", Value::U32(PLE_IMAGE_TOKEN));
+            add("qwen4exp.embedding_length_per_layer_input", Value::U32(128));
+            let derived = NgramConstants::derive(&NgramHashSpec {
+                vocab_size: VOCAB_SIZE as u64,
+                ngram_size: 3,
+                heads_per_ngram: 8,
+                ple_layer_index: 0,
+                vocab_base: PLE_VOCAB_BASE,
+                divisible_by: PLE_TABLE_DIVISOR,
+                seed: PLE_NGRAM_SEED,
+            })
+            .unwrap();
+            add(
+                "qwen4exp.ple.layer_multipliers",
+                Value::Array {
+                    ty: 10,
+                    values: derived.multipliers.iter().map(|v| Value::U64(*v)).collect(),
+                },
+            );
+            add(
+                "qwen4exp.ple.head_offsets",
+                Value::Array {
+                    ty: 10,
+                    values: derived.head_offset.iter().map(|v| Value::U64(*v)).collect(),
+                },
+            );
+            add(
+                "qwen4exp.ple.head_vocab_sizes",
+                Value::Array {
+                    ty: 10,
+                    values: derived.head_vocab.iter().map(|v| Value::U64(*v)).collect(),
+                },
+            );
+            add("tokenizer.ggml.model", Value::String("gpt2".into()));
+            add("tokenizer.ggml.pre", Value::String("qwen4".into()));
+            let mut tokens: Vec<Value> =
+                (0..VOCAB_SIZE).map(|_| Value::String("x".into())).collect();
+            tokens[ENDOFTEXT_TOKEN as usize] = Value::String("<|endoftext|>".into());
+            tokens[248_045] = Value::String("<|im_start|>".into());
+            tokens[EOS_TOKEN as usize] = Value::String("<|im_end|>".into());
+            add(
+                "tokenizer.ggml.tokens",
+                Value::Array {
+                    ty: 8,
+                    values: tokens,
+                },
+            );
+            add(
+                "tokenizer.ggml.token_type",
+                Value::Array {
+                    ty: 5,
+                    values: (0..VOCAB_SIZE).map(|_| Value::I32(1)).collect(),
+                },
+            );
+            add(
+                "tokenizer.ggml.merges",
+                Value::Array {
+                    ty: 8,
+                    values: (0..247_587).map(|_| Value::String("a b".into())).collect(),
+                },
+            );
+            add("tokenizer.ggml.eos_token_id", Value::U32(EOS_TOKEN));
+            add(
+                "tokenizer.ggml.padding_token_id",
+                Value::U32(ENDOFTEXT_TOKEN),
+            );
+            add("tokenizer.ggml.bos_token_id", Value::U32(ENDOFTEXT_TOKEN));
+            add("tokenizer.ggml.add_bos_token", Value::Bool(false));
+            add("tokenizer.ggml.add_eos_token", Value::Bool(false));
+            add("tokenizer.chat_template", Value::String("x".into()));
+            add("tokenizer.ggml.clean_spaces", Value::Bool(false));
+            add(
+                "quantize.imatrix.file",
+                Value::String("imatrix.gguf".into()),
+            );
+            add(
+                "quantize.imatrix.dataset",
+                Value::String("calib.txt".into()),
+            );
+            add("quantize.imatrix.entries_count", Value::U32(1));
+            add("quantize.imatrix.chunks_count", Value::U32(1));
+        }
+        for (k, v) in extra {
+            b.add_metadata(*k, v.clone());
+        }
+        let bytes = b.build().unwrap();
+        GgufFile::from_bytes(bytes).unwrap()
+    }
+
     /// Build a synthetic metadata set matching the implemented geometry and
     /// parse the resulting configuration (shared by config/state/ops tests).
     pub(crate) fn synthetic_config() -> Qwen4ExpConfig {
-        let mut b = GgufBuilder::new();
-        let mut add = |k: &str, v: Value| {
-            b.add_metadata(k, v);
-        };
-        add("general.architecture", Value::String(ARCH.into()));
-        add("general.type", Value::String("model".into()));
-        add("general.sampling.top_k", Value::I32(20));
-        add("general.sampling.top_p", Value::F32(0.95));
-        add("general.sampling.temp", Value::F32(1.0));
-        add("general.size_label", Value::String("256x23B".into()));
-        add("general.license", Value::String("apache-2.0".into()));
-        add(
-            "general.tags",
-            Value::Array {
-                ty: 8,
-                values: vec![Value::String("image-text-to-text".into())],
-            },
-        );
-        add("general.quantization_version", Value::U32(2));
-        add("general.file_type", Value::U32(15));
-        add("general.name", Value::String("Qwen4-35B-A3B".into()));
-        add("qwen4exp.block_count", Value::U32(41));
-        add("qwen4exp.context_length", Value::U32(1_048_576));
-        add("qwen4exp.embedding_length", Value::U32(2048));
-        add("qwen4exp.attention.head_count", Value::U32(16));
-        add("qwen4exp.attention.head_count_kv", Value::U32(2));
-        add(
-            "qwen4exp.rope.dimension_sections",
-            Value::Array {
-                ty: 4,
-                values: ROPE_SECTIONS
-                    .iter()
-                    .map(|v| Value::U32(*v as u32))
-                    .collect(),
-            },
-        );
-        add("qwen4exp.rope.freq_base", Value::F32(1.0e7));
-        add(
-            "qwen4exp.attention.layer_norm_rms_epsilon",
-            Value::F32(1e-6),
-        );
-        add("qwen4exp.expert_count", Value::U32(256));
-        add("qwen4exp.expert_used_count", Value::U32(8));
-        add("qwen4exp.attention.key_length", Value::U32(256));
-        add("qwen4exp.attention.value_length", Value::U32(256));
-        add("qwen4exp.expert_feed_forward_length", Value::U32(512));
-        add(
-            "qwen4exp.expert_shared_feed_forward_length",
-            Value::U32(512),
-        );
-        add("qwen4exp.nextn_predict_layers", Value::U32(1));
-        add("qwen4exp.ssm.conv_kernel", Value::U32(4));
-        add("qwen4exp.ssm.state_size", Value::U32(128));
-        add("qwen4exp.ssm.group_count", Value::U32(16));
-        add("qwen4exp.ssm.time_step_rank", Value::U32(32));
-        add("qwen4exp.ssm.inner_size", Value::U32(4096));
-        add(
-            "qwen4exp.attention.recurrent_layers",
-            Value::Array {
-                ty: 7,
-                values: (0..41).map(|i| Value::Bool(i < 40 && i % 4 != 3)).collect(),
-            },
-        );
-        add("qwen4exp.full_attention_interval", Value::U32(4));
-        add("qwen4exp.rope.dimension_count", Value::U32(64));
-        add("qwen4exp.hyper_connection.count", Value::U32(4));
-        add("qwen4exp.hyper_connection.low_rank", Value::U32(256));
-        add("qwen4exp.attention.indexer.head_count", Value::U32(4));
-        add("qwen4exp.attention.indexer.key_length", Value::U32(128));
-        add("qwen4exp.attention.indexer.top_k", Value::U32(2048));
-        add(
-            "qwen4exp.attention.compress_ratios",
-            Value::Array {
-                ty: 5,
-                values: (0..41)
-                    .map(|i| {
-                        Value::I32(if i == 40 || (i < 40 && i % 4 == 3) {
-                            4
-                        } else {
-                            0
-                        })
-                    })
-                    .collect(),
-            },
-        );
-        add(
-            "qwen4exp.ple.layers",
-            Value::Array {
-                ty: 4,
-                values: vec![Value::U32(1)],
-            },
-        );
-        add("qwen4exp.ple.ngram_size", Value::U32(3));
-        add("qwen4exp.ple.heads_per_ngram", Value::U32(8));
-        add("qwen4exp.ple.conv_kernel", Value::U32(4));
-        add("qwen4exp.ple.eos_token_id", Value::U32(PLE_EOS_TOKEN));
-        add("qwen4exp.ple.image_token_id", Value::U32(PLE_IMAGE_TOKEN));
-        add("qwen4exp.embedding_length_per_layer_input", Value::U32(128));
-        let derived = NgramConstants::derive(&NgramHashSpec {
-            vocab_size: VOCAB_SIZE as u64,
-            ngram_size: 3,
-            heads_per_ngram: 8,
-            ple_layer_index: 0,
-            vocab_base: PLE_VOCAB_BASE,
-            divisible_by: PLE_TABLE_DIVISOR,
-            seed: PLE_NGRAM_SEED,
-        })
-        .unwrap();
-        add(
-            "qwen4exp.ple.layer_multipliers",
-            Value::Array {
-                ty: 10,
-                values: derived.multipliers.iter().map(|v| Value::U64(*v)).collect(),
-            },
-        );
-        add(
-            "qwen4exp.ple.head_offsets",
-            Value::Array {
-                ty: 10,
-                values: derived.head_offset.iter().map(|v| Value::U64(*v)).collect(),
-            },
-        );
-        add(
-            "qwen4exp.ple.head_vocab_sizes",
-            Value::Array {
-                ty: 10,
-                values: derived.head_vocab.iter().map(|v| Value::U64(*v)).collect(),
-            },
-        );
-        add("tokenizer.ggml.model", Value::String("gpt2".into()));
-        add("tokenizer.ggml.pre", Value::String("qwen4".into()));
-        let mut tokens: Vec<Value> = (0..VOCAB_SIZE).map(|_| Value::String("x".into())).collect();
-        tokens[ENDOFTEXT_TOKEN as usize] = Value::String("<|endoftext|>".into());
-        tokens[248_045] = Value::String("<|im_start|>".into());
-        tokens[EOS_TOKEN as usize] = Value::String("<|im_end|>".into());
-        add(
-            "tokenizer.ggml.tokens",
-            Value::Array {
-                ty: 8,
-                values: tokens,
-            },
-        );
-        add(
-            "tokenizer.ggml.token_type",
-            Value::Array {
-                ty: 5,
-                values: (0..VOCAB_SIZE).map(|_| Value::I32(1)).collect(),
-            },
-        );
-        add(
-            "tokenizer.ggml.merges",
-            Value::Array {
-                ty: 8,
-                values: (0..247_587).map(|_| Value::String("a b".into())).collect(),
-            },
-        );
-        add("tokenizer.ggml.eos_token_id", Value::U32(EOS_TOKEN));
-        add(
-            "tokenizer.ggml.padding_token_id",
-            Value::U32(ENDOFTEXT_TOKEN),
-        );
-        add("tokenizer.ggml.bos_token_id", Value::U32(ENDOFTEXT_TOKEN));
-        add("tokenizer.ggml.add_bos_token", Value::Bool(false));
-        add("tokenizer.ggml.add_eos_token", Value::Bool(false));
-        add("tokenizer.chat_template", Value::String("x".into()));
-        add("tokenizer.ggml.clean_spaces", Value::Bool(false));
-        add(
-            "quantize.imatrix.file",
-            Value::String("imatrix.gguf".into()),
-        );
-        add(
-            "quantize.imatrix.dataset",
-            Value::String("calib.txt".into()),
-        );
-        add("quantize.imatrix.entries_count", Value::U32(1));
-        add("quantize.imatrix.chunks_count", Value::U32(1));
-        let bytes = b.build().unwrap();
-        let gguf = GgufFile::from_bytes(bytes).unwrap();
+        let gguf = synthetic_gguf(&[], None, None);
         Qwen4ExpConfig::from_gguf(&gguf).unwrap()
+    }
+
+    #[test]
+    fn accepts_benign_extra_metadata_and_missing_optional_metadata() {
+        let gguf = synthetic_gguf(
+            &[
+                ("split.no", Value::U32(0)),
+                ("split.count", Value::U32(2)),
+                ("split.tensors.count", Value::U32(0)),
+                ("general.description", Value::String("split shard".into())),
+                ("general.extra", Value::String("qualifier".into())),
+                ("quantize.custom", Value::U32(1)),
+            ],
+            None,
+            None,
+        );
+        assert!(Qwen4ExpConfig::from_gguf(&gguf).is_ok());
+        // Optional general/quantizer metadata may be absent in re-quantized or
+        // stripped files.
+        let gguf = synthetic_gguf(&[], Some("quantize.imatrix.file"), None);
+        assert!(Qwen4ExpConfig::from_gguf(&gguf).is_ok());
+        let gguf = synthetic_gguf(&[], Some("general.name"), None);
+        let cfg = Qwen4ExpConfig::from_gguf(&gguf).unwrap();
+        assert_eq!(cfg.name, ARCH);
+        assert_eq!(cfg.file_type, Some(15));
+    }
+
+    #[test]
+    fn rejects_missing_required_and_corrupt_geometry_metadata() {
+        let gguf = synthetic_gguf(&[], Some("qwen4exp.block_count"), None);
+        match Qwen4ExpConfig::from_gguf(&gguf) {
+            Err(EngineError::MissingMetadata(k)) => assert_eq!(k, "qwen4exp.block_count"),
+            other => panic!("expected missing required key, got {other:?}"),
+        }
+        let gguf = synthetic_gguf(&[], Some("general.type"), None);
+        assert!(matches!(
+            Qwen4ExpConfig::from_gguf(&gguf),
+            Err(EngineError::MissingMetadata(_))
+        ));
+        let gguf = synthetic_gguf(&[], None, Some(("qwen4exp.block_count", Value::U32(40))));
+        match Qwen4ExpConfig::from_gguf(&gguf) {
+            Err(EngineError::UnsupportedFeature(msg)) => assert!(msg.contains("block_count")),
+            other => panic!("expected geometry rejection, got {other:?}"),
+        }
+        let gguf = synthetic_gguf(
+            &[],
+            None,
+            Some(("qwen4exp.embedding_length", Value::String("2048".into()))),
+        );
+        match Qwen4ExpConfig::from_gguf(&gguf) {
+            Err(EngineError::InvalidMetadata { key, .. }) => {
+                assert_eq!(key, "qwen4exp.embedding_length")
+            }
+            other => panic!("expected invalid metadata type, got {other:?}"),
+        }
+        let gguf = synthetic_gguf(
+            &[],
+            None,
+            Some(("general.quantization_version", Value::U32(3))),
+        );
+        assert!(matches!(
+            Qwen4ExpConfig::from_gguf(&gguf),
+            Err(EngineError::UnsupportedFeature(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_unknown_architecture_namespaced_metadata() {
+        let gguf = synthetic_gguf(
+            &[("qwen4exp.future_geometry_flag", Value::Bool(true))],
+            None,
+            None,
+        );
+        match Qwen4ExpConfig::from_gguf(&gguf) {
+            Err(EngineError::UnsupportedFeature(msg)) => {
+                assert!(msg.contains("qwen4exp.future_geometry_flag"))
+            }
+            other => panic!("expected unknown architecture key rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tensor_range_validation_rejects_truncated_and_overflowing_ranges() {
+        assert!(validate_tensor_range("w", 100, 50, 200, 400).is_ok());
+        assert!(validate_tensor_range("w", 100, 50, 250, 400).is_ok());
+        match validate_tensor_range("truncated", 100, 50, 251, 400) {
+            Err(EngineError::InvalidMetadata { key, reason }) => {
+                assert_eq!(key, "tensor 'truncated'");
+                assert!(reason.contains("needs 251 bytes"));
+                assert!(reason.contains("only 250 bytes available"));
+                assert!(reason.contains("400-byte file"));
+            }
+            other => panic!("expected truncated range error, got {other:?}"),
+        }
+        assert!(matches!(
+            validate_tensor_range("before_data", 100, 0, 10, 50),
+            Err(EngineError::InvalidMetadata { .. })
+        ));
+        assert!(matches!(
+            validate_tensor_range("overflow_offset", u64::MAX, 1, 1, u64::MAX),
+            Err(EngineError::InvalidMetadata { .. })
+        ));
+        assert!(matches!(
+            validate_tensor_range("overflow_end", 0, u64::MAX, 1, u64::MAX),
+            Err(EngineError::InvalidMetadata { .. })
+        ));
     }
 
     #[test]

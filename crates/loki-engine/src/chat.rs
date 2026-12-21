@@ -119,11 +119,91 @@ fn json_truthy(v: &serde_json::Value) -> bool {
     }
 }
 
+/// Append a JSON string using the reference template filter's escaping:
+/// UTF-8 literal non-ASCII text with only the standard JSON escapes.
+fn qwen4_json_escape(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Serialize a JSON value the way the embedded template's `tojson` filter does
+/// (`ensure_ascii=False`, default `", "` / `": "` separators, insertion-order
+/// object keys, no HTML escaping).
+fn qwen4_json(value: &serde_json::Value) -> String {
+    let mut out = String::new();
+    fn write_value(value: &serde_json::Value, out: &mut String) {
+        match value {
+            serde_json::Value::Null => out.push_str("null"),
+            serde_json::Value::Bool(true) => out.push_str("true"),
+            serde_json::Value::Bool(false) => out.push_str("false"),
+            serde_json::Value::Number(n) => out.push_str(&n.to_string()),
+            serde_json::Value::String(s) => qwen4_json_escape(s, out),
+            serde_json::Value::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    write_value(item, out);
+                }
+                out.push(']');
+            }
+            serde_json::Value::Object(map) => {
+                out.push('{');
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    qwen4_json_escape(k, out);
+                    out.push_str(": ");
+                    write_value(v, out);
+                }
+                out.push('}');
+            }
+        }
+    }
+    write_value(value, &mut out);
+    out
+}
+
+/// Python/Jinja `| string` conversion for scalar JSON values.
+fn jinja_string_value(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Null => "None".to_string(),
+        serde_json::Value::Bool(true) => "True".to_string(),
+        serde_json::Value::Bool(false) => "False".to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        other => qwen4_json(other),
+    }
+}
+
 fn json_to_text(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::String(s) => s.clone(),
-        other => serde_json::to_string(other).unwrap_or_default(),
+        other => qwen4_json(other),
     }
+}
+
+fn qwen4_content_type_error(ty: &str) -> EngineError {
+    EngineError::Template(format!(
+        "Unexpected content part type {ty}. Supported types are text, image, image_url, video, video_url, audio and audio_url."
+    ))
 }
 
 fn qwen4_render_content(content: Option<&serde_json::Value>) -> Result<String, EngineError> {
@@ -139,7 +219,8 @@ fn qwen4_render_content(content: Option<&serde_json::Value>) -> Result<String, E
                 match item {
                     serde_json::Value::String(s) => out.push_str(s),
                     serde_json::Value::Object(map) => {
-                        let ty = map.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        let type_value = map.get("type");
+                        let ty = type_value.and_then(|v| v.as_str()).unwrap_or("");
                         match ty {
                             "text" => {
                                 if let Some(t) = map.get("text").and_then(|v| v.as_str()) {
@@ -155,14 +236,15 @@ fn qwen4_render_content(content: Option<&serde_json::Value>) -> Result<String, E
                             "audio" | "audio_url" => {
                                 out.push_str("<|audio_start|><|audio_pad|><|audio_end|>")
                             }
-                            other => {
-                                return Err(EngineError::Template(format!(
-                                    "Unexpected content part type {other}. Supported types are text, image, image_url, video, video_url, audio and audio_url."
-                                )))
+                            _ => {
+                                let ty = type_value
+                                    .map(jinja_string_value)
+                                    .unwrap_or_else(|| "None".to_string());
+                                return Err(qwen4_content_type_error(&ty));
                             }
                         }
                     }
-                    other => out.push_str(&json_to_text(other)),
+                    _ => return Err(qwen4_content_type_error("None")),
                 }
             }
             Ok(out)
@@ -221,7 +303,7 @@ fn qwen4_render_tools(tools: &serde_json::Value) -> Result<String, EngineError> 
         } else {
             serde_json::json!({"type": "function", "function": tool})
         };
-        out.push_str(&serde_json::to_string(&value).unwrap_or_default());
+        out.push_str(&qwen4_json(&value));
         out.push('\n');
     }
     out.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
@@ -240,17 +322,13 @@ fn qwen4_render_tool_calls(tool_calls: &serde_json::Value) -> Result<String, Eng
             .and_then(|v| v.as_object());
         let (name, arguments) = match function {
             Some(f) => (
-                f.get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
+                f.get("name").map(jinja_string_value).unwrap_or_default(),
                 f.get("arguments"),
             ),
             None => (
                 map.and_then(|m| m.get("name"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
+                    .map(jinja_string_value)
+                    .unwrap_or_default(),
                 map.and_then(|m| m.get("arguments")),
             ),
         };
@@ -366,7 +444,7 @@ fn render_qwen4_template(
                     for call in calls {
                         if let Some(id) = call.get("id") {
                             if !id.is_null() {
-                                call_ids.push(json_to_text(id));
+                                call_ids.push(jinja_string_value(id));
                             }
                         }
                     }
@@ -394,7 +472,7 @@ fn render_qwen4_template(
         }
         let cid = message.get("tool_call_id").filter(|v| !v.is_null());
         let position = cid.and_then(|cid| {
-            let cid = json_to_text(cid);
+            let cid = jinja_string_value(cid);
             call_ids.iter().position(|call_id| *call_id == cid)
         });
         if position.is_none() {
@@ -823,6 +901,126 @@ mod tests {
         )
         .unwrap();
         assert!(s.ends_with(&format!("{QWEN4_THINK_OPEN}{QWEN4_THINK_CLOSE}")));
+    }
+
+    const GOLDEN_TOOLS_JSON: &str = r#"[
+        {"name": "get_weather", "description": "Get weather — café 世界", "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}, "required": ["city", "unit"], "additionalProperties": false}},
+        {"type": "function", "function": {"name": "搜索", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "default": 5}}, "required": ["query"]}}}
+    ]"#;
+
+    // Golden output of the embedded template for the tools/tool-call/result
+    // conversation built below (reference separators, insertion-order keys and
+    // literal UTF-8 text).
+    const GOLDEN_CASE_A: &str = concat!(
+        "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\n",
+        "You may call one or more functions to assist with the user query.\n\n",
+        "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+        "{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get weather — café 世界\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\", \"unit\"], \"additionalProperties\": false}}}\n",
+        "{\"type\": \"function\", \"function\": {\"name\": \"搜索\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\", \"default\": 5}}, \"required\": [\"query\"]}}}\n",
+        "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n",
+        "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
+        "</tool_call><|im_end|>\n<|im_start|>user\nWhat's the weather in Paris? 你好<|im_end|>\n",
+        "<|im_start|>assistant\n<think>Need to call the tool.</think><tool_call>\n<function=get_weather>\n",
+        "<parameter=unit>\ncelsius\n</parameter>\n<parameter=city>\nParis\n</parameter>\n<parameter=nested>\n",
+        "{\"b\": 2, \"a\": [1, 2, 3], \"note\": \"non-ASCII: café\"}\n</parameter>\n</function>\n</tool_call><|im_end|>\n",
+        "<|im_start|>tool\n{\"temp\": 21, \"unit\": \"celsius\"}\n<|im_end|>\n<|im_start|>assistant\n<think></think>",
+    );
+
+    const GOLDEN_CASE_B_CONTENT: &str = concat!(
+        "{\"z\": 1, \"a\": \"café 世界\", \"nested\": {\"b\": [1, 2, {\"y\": true, \"x\": null}], \"a\": false}, \"esc\": \"quote\\\" slash\\\\ newline\\n tab\\t ctrl\\u0001\"}",
+    );
+
+    const GOLDEN_CASE_C_CONTENT: &str =
+        "hello café<|vision_start|><|image_pad|><|vision_end|> 世界";
+
+    const GOLDEN_CASE_E: &str = concat!(
+        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>assistant\n",
+        "<think></think><tool_call>\n<function=f>\n<parameter=k>\nv\n</parameter>\n</function>\n",
+        "</tool_call><tool_call>\n<function=g>\n</function>\n</tool_call><|im_end|>\n<|im_start|>tool\nA\n",
+        "<|im_end|>\n<|im_start|>tool\nB\n<|im_end|>\n",
+    );
+
+    #[test]
+    fn qwen4_native_renderer_matches_golden_tools_and_tool_calls() {
+        let tools: serde_json::Value = serde_json::from_str(GOLDEN_TOOLS_JSON).unwrap();
+        let tool_calls: serde_json::Value = serde_json::from_str(
+            r#"[{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": {"unit": "celsius", "city": "Paris", "nested": {"b": 2, "a": [1, 2, 3], "note": "non-ASCII: café"}}}}]"#,
+        )
+        .unwrap();
+        let mut assistant = ChatMessage::new("assistant", "");
+        assistant.reasoning_content = Some("Need to call the tool.".into());
+        assistant.tool_calls = Some(tool_calls);
+        let mut tool_result = ChatMessage::new("tool", "{\"temp\": 21, \"unit\": \"celsius\"}");
+        tool_result.tool_call_id = Some("call_1".into());
+        let msgs = vec![
+            ChatMessage::new("user", "What's the weather in Paris? 你好"),
+            assistant,
+            tool_result,
+        ];
+        let mut opts = qwen4_options(Some(false));
+        opts.tools = Some(tools);
+        let rendered = render_qwen4_template(&msgs, &opts).unwrap();
+        assert_eq!(rendered, GOLDEN_CASE_A);
+
+        // Golden tool-result ordering: results are reordered to the matching
+        // assistant tool-call order even when they arrive reversed.
+        let calls: serde_json::Value = serde_json::from_str(
+            r#"[{"id": "a", "type": "function", "function": {"name": "f", "arguments": {"k": "v"}}}, {"id": "b", "type": "function", "function": {"name": "g", "arguments": {}}}]"#,
+        )
+        .unwrap();
+        let mut assistant = ChatMessage::new("assistant", "");
+        assistant.tool_calls = Some(calls);
+        let mut result_b = ChatMessage::new("tool", "B");
+        result_b.tool_call_id = Some("b".into());
+        let mut result_a = ChatMessage::new("tool", "A");
+        result_a.tool_call_id = Some("a".into());
+        let msgs = vec![assistant, result_b, result_a];
+        let mut opts = qwen4_options(Some(false));
+        opts.add_generation_prompt = false;
+        let rendered = render_qwen4_template(&msgs, &opts).unwrap();
+        assert_eq!(rendered, GOLDEN_CASE_E);
+    }
+
+    #[test]
+    fn qwen4_json_filter_matches_golden_separators_order_and_utf8() {
+        // Parsed objects must keep insertion order (the `preserve_order`
+        // feature) and serialize with `", "` / `": "` separators and literal
+        // UTF-8 text, including standard escapes only.
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{"z": 1, "a": "café 世界", "nested": {"b": [1, 2, {"y": true, "x": null}], "a": false}, "esc": "quote\" slash\\ newline\n tab\t ctrl\u0001"}"#,
+        )
+        .unwrap();
+        assert_eq!(qwen4_json(&value), GOLDEN_CASE_B_CONTENT);
+        assert_eq!(
+            qwen4_render_content(Some(&value)).unwrap(),
+            GOLDEN_CASE_B_CONTENT
+        );
+        let ordered: serde_json::Value = serde_json::from_str(r#"{"z":1,"a":2}"#).unwrap();
+        assert_eq!(qwen4_json(&ordered), r#"{"z": 1, "a": 2}"#);
+        // Arrays of content parts keep the template's markers and text.
+        let parts: serde_json::Value = serde_json::from_str(
+            r#"["hello ", {"type": "text", "text": "café"}, {"type": "image", "url": "x"}, " 世界"]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            qwen4_render_content(Some(&parts)).unwrap(),
+            GOLDEN_CASE_C_CONTENT
+        );
+        // Unknown part types fail like the template's raise_exception.
+        let bad: serde_json::Value = serde_json::from_str(r#"[{"type": "blob"}]"#).unwrap();
+        assert!(matches!(
+            qwen4_render_content(Some(&bad)),
+            Err(EngineError::Template(_))
+        ));
+        // Reasoning arrays render text parts and JSON-serialize other objects.
+        let reasoning: serde_json::Value = serde_json::from_str(
+            r#"["think ", {"type": "text", "text": "more"}, {"type": "blob", "z": 1, "a": 2}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            qwen4_render_reasoning(Some(&reasoning)).unwrap(),
+            r#"think more{"type": "blob", "z": 1, "a": 2}"#
+        );
     }
 
     fn tiny_tokenizer() -> Tokenizer {

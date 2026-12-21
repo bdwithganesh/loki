@@ -22,13 +22,21 @@ those options explicitly instead of silently ignoring them.
 | Per-layer embedding | PLE on block 1; 16 n-gram hash heads x 128 = 2048; table 160,003,584 rows x 128 in Q5_0 |
 | Quantization | Q8_0, Q4_K, Q5_K, Q6_K, Q5_0, BF16 and F32, as stored by the checkpoint |
 
-Metadata validation is strict: the loader requires the complete 66-key metadata set for this
-checkpoint layout, derives the n-gram hash constants from the declared specification and
+Metadata validation requires the geometry, schedule, PLE and tokenizer keys for this
+checkpoint layout (39 `qwen4exp.*` keys, 12 tokenizer keys, `general.architecture` and
+`general.type`), derives the n-gram hash constants from the declared specification and
 compares them with the stored multipliers/primes/offsets/row count, validates the tokenizer
 metadata (GPT-2 BPE, `qwen4` pre-tokenizer, 248,320 tokens, 247,587 merges, special ids
 248,044 `<|endoftext|>`, 248,045 `<|im_start|>`, 248,046 `<|im_end|>`), and validates the exact
 912-tensor inventory (names, shapes and storage types, including per-layer expert quantization
-types and the nextn block tensors).
+types and the nextn block tensors). Of the auxiliary keys, only `general.name`,
+`general.file_type` and `general.quantization_version` are validated when present and
+defaulted when absent; all other non-architecture metadata (sampling/license/description keys,
+quantizer imatrix keys and namespaces such as split-file keys) is ignored, so split or
+re-quantized files with the same geometry load correctly. Unknown `qwen4exp.*` keys are
+rejected explicitly because they may affect geometry or semantics. Every tensor's computed byte range
+(`data_offset + offset + byte_len`, checked arithmetic) is verified against the file length
+at load, with errors naming the tensor and the needed/available bytes.
 
 ## Tensor map and stored layout conventions
 
@@ -126,7 +134,9 @@ The embedded chat template uses a `generation` loss-mask block that generic Jinj
 without that extension reject, so `loki-engine` renders the Qwen4 chat layout natively when the
 template markers are present. It supports system/developer/user/assistant/tool messages,
 assistant reasoning blocks, `enable_thinking`, `reasoning_effort`, `preserve_thinking`, tool
-definitions and tool calls. With thinking disabled (`--no-thinking` /
+definitions and tool calls. Tool definitions, tool-call arguments and object/array content are
+serialized as JSON with the embedded template's spacing (`", "` / `": "`), insertion-order
+keys and literal UTF-8 text (standard escapes only). With thinking disabled (`--no-thinking` /
 `enable_thinking=false`) the generation prefix ends with the open think tag
 immediately followed by the close think tag; with thinking enabled it ends with the
 open think tag only. For a single user prompt of
@@ -140,7 +150,9 @@ tokens, matching the reference prompt token count; the Eiffel prompt below rende
   resolves to the CPU backend with the label `cpu (qwen4exp)`.
 - `loki info` reports the usual model fields plus a `qwen4exp` summary (30 GDN + 10 sparse
   layers, 1 nextn block, 256 experts top-8 + shared, PLE heads/table rows, indexer budget)
-  and the file/tensor byte counts.
+  and the file/tensor byte counts. `loki info` and serve `/props` report the actual KV cache
+  type as `f32` for `qwen4exp` (the CPU runner stores f32 KV rows; the internal snapshot
+  placeholder is never exposed).
 - `loki run <gguf> --device cpu|auto --messages ...` / `--system ...` / `--no-thinking` /
   `--raw` / `--greedy` / `--max-tokens` work through the normal sampling, streaming, stop-token
   and chat paths; the embedded tokenizer and chat renderer are reused. `loki serve` uses the
@@ -148,19 +160,23 @@ tokens, matching the reference prompt token count; the Eiffel prompt below rende
   `/v1/chat/completions` were smoke-tested: the France chat request returns `Paris` with
   `finish_reason: stop`).
 - Deferred features fail fast with `EngineError::UnsupportedFeature` naming the flag:
-  `--device gpu`, `--gpu-layers N` with `N > 0`, `--kv-type int8`, `--kv-page-dir` /
+  `--device gpu`, `--gpu-layers N` with `N > 0`, `--gpu-layers auto`, explicit
+  `--gpu-layers all` on the CLI/serve commands (the implicit all-layers default is inert for
+  the CPU backend), `--kv-type int8` (the runner always uses f32 KV), `--kv-page-dir` /
   `--kv-pool-mib` / `--kv-page-kib`, `--prompt-cache-dir`, `--speculative auto|prompt|draft`
   or `--draft-model`, GPU MoE cache/format/fast-path options, `--vram-budget-mib` and
-  non-default GPU weight formats. Slot snapshot APIs and speculative verification also return
-  clear unsupported errors.
+  non-default GPU weight formats. `EngineOptions` callers that leave `gpu_layers` at its
+  `All` default are treated as unspecified; `Auto` and `Fixed(n > 0)` are always rejected.
+  Slot snapshot APIs and speculative verification also return clear unsupported errors.
 
 ## Slot state
 
 | Component | Per slot |
 |---|---|
-| GDN layers (30) | per layer: conv history 8192 x 3 f32 (96 KiB) + delta matrix 32 x 128 x 128 f32 (2 MiB) = ~65.9 MiB total |
-| Sparse layers (10) | f32 KV cache 4 KiB per token per layer (40 KiB/token; ~20 MiB at 512 tokens) + pooled indexer rows 128 B/token/layer + tail 128 f32/layer |
-| PLE | conv history 8192 x 9 f32 (~288 KiB) + 2-token n-gram context |
+| GDN layers (30) | per layer: conv history 8192 x 3 f32 (96 KiB) + delta matrix 32 x 128 x 128 f32 (2 MiB) = 2.094 MiB/layer, **62.81 MiB** for 30 layers |
+| PLE | conv history 8192 x 9 f32 = **0.28 MiB** (288 KiB) + 2-token n-gram context |
+| Fixed state total | **63.09 MiB** (~63.1 MiB) |
+| Sparse layers (10) | f32 KV cache 4 KiB per token per layer (40 KiB/token) + pooled indexer rows 128 B/token/layer + tail 128 f32/layer; at 512 positions ≈ **20.63 MiB** (20.0 MiB KV + 0.63 MiB pooled/tail) |
 | Logits/scratch | 248,320 f32 logits (~1 MiB) plus per-call scratch |
 
 The state estimate reported by `loki info` (`kv_cache_bytes`) includes the fixed GDN/PLE
@@ -171,8 +187,10 @@ configured capacity does not allocate unused cache rows.
 
 CPU-only unit tests cover:
 
-- metadata validation, key/shape/type inventory (912 tensors), PLE n-gram constant derivation
-  and row-count arithmetic;
+- metadata validation (required geometry/schedule/tokenizer keys, ignored auxiliary/split
+  keys, rejected missing required keys, corrupt geometry values and unknown `qwen4exp.*`
+  keys), tensor bounds helper (truncated/overflowing ranges), key/shape/type inventory (912
+  tensors), PLE n-gram constant derivation and row-count arithmetic;
 - n-gram row ids including EOS cuts, wrapping u64 arithmetic and the stored multiplier
   vectors;
 - RMSNorm (rows and per-stream groups), L2 norm, partial RoPE, gated delta step against an
@@ -182,28 +200,45 @@ CPU-only unit tests cover:
   renormalization), indexer per-block scoring, top-k block selection, attended position
   construction and dense equivalence for every position up to 2048 tokens;
 - tokenizer `qwen4` pre-tokenization (combining marks), extra stop ids, native chat rendering
-  for thinking-off/on/conflict and role handling, and the `ThinkParser`.
+  for thinking-off/on/conflict and role handling, and the `ThinkParser`;
+- golden chat-template renders for tools definitions (multiple tools, nested parameters,
+  non-ASCII text, insertion-order keys), assistant tool calls with nested JSON arguments,
+  tool-result reordering, object/array content values and reasoning arrays, matching the
+  embedded template's JSON spacing, UTF-8 text and key order.
+
+Synthetic tests (always run, no real checkpoint needed) build a tiny two-layer `qwen4exp`
+GGUF in memory (tiny hidden/head/vocab/expert dims, one gated-delta layer + one sparse layer
+with PLE) and cover forward/token-by-token prefill equality, greedy argmax determinism, state
+reset, rewind replay and invalid rewind positions, empty/single-token prefill errors, EOS
+tokens in the PLE context, invalid tokens, position mismatches and capacity overflow. A
+separate test writes a truncated GGUF and asserts `Engine::load` fails early.
 
 Real-checkpoint tests live in `crates/loki-engine/tests/qwen4exp.rs` and run only when
-`LOKI_QWEN4EXP_MODEL` points to the GGUF (the default workspace run returns early):
+`LOKI_QWEN4EXP_MODEL` points to the GGUF (otherwise each prints a skip line and returns; the
+default workspace run stays self-contained):
 
-- metadata and tensor validation, `loki info` summary fields, 35-token rendered France
-  prompt and 33-token Eiffel prompt ids;
-- France greedy: generated tokens `[57590, 248046]`; the normal run stops on 248,046 and
-  emits `Paris`, matching the reference output `Paris<|im_end|>` (the terminal stop token is
-  not part of the Loki text output);
+- metadata and tensor validation, `loki info` summary fields including `kv_type = "f32"`,
+  exact golden 35-token France and 33-token Eiffel rendered prompt id vectors, and stop ids
+  248,046 + 248,044;
+- France greedy: generated tokens `[57590, 248046]` with EOS ignored; the normal run stops on
+  248,046 and emits `Paris`, matching the reference output `Paris<|im_end|>` (the terminal
+  stop token is not part of the Loki text output); a stop-string request with logprobs and a
+  fixed-seed non-greedy request exercise those paths;
 - Eiffel 64-token greedy run: the first 15 tokens match the reference token-for-token
-  ("The Eiffel Tower stands on the Champ de Mars in Paris, France,"). The first divergence is
-  token 16 (0-based 15): the f32 CPU path chose token 5995 (" designed", log-probability
-  -0.9156) while the runner-up token 3055 (" along", log-probability -1.0273) is only 0.1117
-  nats behind, and the reduced-precision reference chose " along". The strict full-64-token
-  comparison is therefore not claimed; it is available via `LOKI_QWEN4EXP_STRICT_LONG=1` and
-  the measured result is documented here. Reduced-precision reference variants behave the
-  same way: switching the reference to an int8 KV cache makes it choose token 5995
-  (" designed") as well and share 22 initial tokens with the f32 CPU path, while keeping the
-  GDN recurrent state in fp16 moves its first divergence to token 22. The divergence is
-  therefore at a precision-sensitive near-tie rather than a structural mismatch;
-- deferred-option rejection and `Device::Auto -> cpu (qwen4exp)`.
+  (golden prefix `[760, 242476, 300, 21262, 12965, 383, 279, 53723, 401, 20403, 303, 11751,
+  11, 9338, 11]`, text "The Eiffel Tower stands on the Champ de Mars in Paris, France,"). The
+  first divergence is token 16 (0-based 15): the f32 CPU path chose token 5995 (" designed",
+  log-probability -0.9156) while the runner-up token 3055 (" along", log-probability -1.0273)
+  is only 0.1117 nats behind, and the reduced-precision reference chose " along". The test
+  asserts the 15-token prefix, the chosen/runner-up ids and the near-tie gap; the strict
+  full-64-token comparison is available via `LOKI_QWEN4EXP_STRICT_LONG=1` and the measured
+  result is documented here. Reduced-precision reference variants behave the same way:
+  switching the reference to an int8 KV cache makes it choose token 5995 (" designed") as well
+  and share 22 initial tokens with the f32 CPU path, while keeping the GDN recurrent state in
+  fp16 moves its first divergence to token 22. The divergence is therefore at a
+  precision-sensitive near-tie rather than a structural mismatch;
+- deferred-option rejection (GPU device, int8 KV, `Fixed(n > 0)`, `Auto`, paged KV,
+  snapshots, speculative, MoE format, VRAM budget) and `Device::Auto -> cpu (qwen4exp)`.
 
 The measured CPU results on this machine (Windows 11, Ryzen 9 7950X, 96 GiB RAM, 12 worker
 threads, `target/release/loki.exe`) are in the next section.
@@ -222,7 +257,7 @@ statistics line; total wall time adds process startup and model load.
 | Eiffel chat prompt (33 tokens) + 64 greedy tokens, warm | prefill 4.62–4.72 s (**7.0–7.1 tok/s**), decode 7.17–7.25 s (**8.83–8.93 tok/s**), 13.8–14.1 s wall |
 | Raw 5-token prompt + 32 greedy tokens, warm | prefill 1.25 s (**4.0 tok/s**), decode 4.06 s (**7.88 tok/s**), 6.95 s wall |
 | Same runs with a cold OS file cache (first touch of active weights) | roughly **0.5–1.0 tok/s** for both prefill and decode; a single 5-token prompt + 32 tokens took 41.9 s wall and the 35-token France run took 36.7 s |
-| `loki info` reported slot estimate at 512 positions | 83.73 MiB (65.9 MiB fixed GDN/PLE state + sparse KV/indexer growth) |
+| `loki info` reported slot estimate at 512 positions | 83.73 MiB (63.09 MiB fixed GDN/PLE state + 20.63 MiB sparse KV/indexer growth + tails) |
 
 The workload reads roughly 3 GB of active weights per token (output head ~540 MB, GDN
 projections ~1.1 GB, routed experts ~0.6 GB, shared expert/attention/hyper-connection

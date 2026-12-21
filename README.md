@@ -74,13 +74,16 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
 - **Speculative decoding** (opt-in, greedy): prompt-lookup n-grams plus an optional draft GGUF
   model (tokenizer-compatible), adaptive cost gate, batched verification on CPU/GPU/hybrid.
   Disabled automatically for constrained/logprobs/bias requests.
-- **Qwen4-35B-A3B (`qwen4exp`) CPU backend:** strict 66-key metadata and 912-tensor validation;
+- **Qwen4-35B-A3B (`qwen4exp`) CPU backend:** validation of the required geometry/schedule/
+  tokenizer metadata and the 912-tensor inventory (including full byte-range bounds; optional
+  auxiliary/split keys are ignored and unknown `qwen4exp.*` keys rejected);
   30 gated-delta-rule linear-attention layers + 10 indexed sparse-attention layers (partial
   RoPE, 4-head indexer, top-512 compressed blocks), 4-stream hyper-connections, 16-head hashed
   n-gram PLE table (Q5_0), 256-expert top-8 + shared MoE over Q4_K/Q5_K/Q6_K, BF16 indexer/PLE
-  projections, Qwen4 pre-tokenizer and native chat template rendering, and f32 per-slot
-  recurrent/KV/indexer/PLE state. GPU/hybrid execution, MTP drafting, paged KV, snapshots, int8
-  KV and vision are deferred and rejected with clear errors; see
+  projections, Qwen4 pre-tokenizer and native chat rendering with template-compatible JSON for
+  tools/tool calls, and f32 per-slot recurrent/KV/indexer/PLE state reported as `f32` KV.
+  GPU/hybrid execution, MTP drafting, paged KV, snapshots, int8 KV and vision are deferred and
+  rejected with clear errors (explicit `--gpu-layers all|auto|N>0` included); see
   [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md).
 
 ### Serving & structured output
@@ -273,7 +276,7 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 618 unit/integration + 2 doctests = 620 tests (2 ignored helpers); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (95 skip lines)
+cargo test --workspace          # 627 unit/integration + 2 doctests = 629 tests (2 ignored helpers; qwen4exp real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (95 GPU skip lines)
 LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior
 cargo build --release -p loki-cli
 ```
