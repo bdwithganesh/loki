@@ -102,6 +102,10 @@ pub struct EngineOptions {
     /// layer-aligned cache, or a layer-pinned partial prefix for partial
     /// caches); `Off` forces host routing and disables partial pinning/preload.
     pub moe_fast_path: MoeFastPath,
+    /// Materialization budget for gathered tensors (e.g. non-adjacent MoE
+    /// expert stacking from Hugging Face SafeTensors checkpoints). `None`
+    /// uses `loki_formats::DEFAULT_MAX_MATERIALIZE_BYTES` (16 GiB).
+    pub max_materialize_bytes: Option<u64>,
 }
 
 impl Default for EngineOptions {
@@ -125,6 +129,7 @@ impl Default for EngineOptions {
             moe_expert_cache_mib: None,
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Auto,
+            max_materialize_bytes: None,
         }
     }
 }
@@ -899,6 +904,13 @@ pub struct ModelInfo {
     /// Architecture-specific summary for `qwen4exp` checkpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qwen4exp: Option<crate::qwen4exp::Qwen4ExpSummary>,
+    /// Source model format label: `"gguf"`, `"safetensors"`, or `"hf-dir"`.
+    #[serde(default)]
+    pub format: String,
+    /// Non-fatal warnings from model synthesis (e.g. ignored duplicate tied
+    /// output head, materialization fallbacks).
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 struct SlotPool {
@@ -1444,12 +1456,13 @@ impl DraftModel {
         capacity: usize,
     ) -> Result<Self, EngineError> {
         let err = |msg: String| EngineError::DraftModel(msg);
-        let gguf = Arc::new(GgufFile::open(path).map_err(|e| {
+        let opened = loki_formats::open_model(path).map_err(|e| {
             err(format!(
                 "failed to open draft model '{}': {e}",
                 path.display()
             ))
-        })?);
+        })?;
+        let gguf = Arc::new(opened.gguf);
         let tokenizer = Tokenizer::from_gguf(&gguf).map_err(|e| {
             err(format!(
                 "failed to load draft tokenizer '{}': {e}",
@@ -3010,7 +3023,19 @@ fn validate_paging_options(
 impl Engine {
     pub fn load(path: impl AsRef<Path>, options: EngineOptions) -> Result<Self, EngineError> {
         let path = path.as_ref();
-        let gguf = Arc::new(GgufFile::open(path)?);
+        let open_options = loki_formats::OpenOptions {
+            max_materialize_bytes: options
+                .max_materialize_bytes
+                .unwrap_or(loki_formats::DEFAULT_MAX_MATERIALIZE_BYTES),
+        };
+        let opened = loki_formats::open_model_with(path, &open_options).map_err(|e| match e {
+            loki_formats::FormatError::Gguf(g) => EngineError::Gguf(g),
+            other => EngineError::Format(other),
+        })?;
+        let format_label = opened.format_label().to_string();
+        let warnings = opened.warnings.clone();
+        let file_size = opened.source_bytes;
+        let gguf = Arc::new(opened.gguf);
         let mut tokenizer = Tokenizer::from_gguf(&gguf)?;
         let qwen4exp = gguf.architecture() == Some(QWEN4EXP_ARCH);
         let (config, qwen4exp_summary) = if qwen4exp {
@@ -3022,7 +3047,6 @@ impl Engine {
         } else {
             (ModelConfig::from_gguf(&gguf)?, None)
         };
-        let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         let fingerprint = slot_cache::model_fingerprint(&gguf, &config, file_size);
         if tokenizer.vocab_size() != config.n_vocab {
             return Err(EngineError::VocabMismatch {
@@ -3165,6 +3189,8 @@ impl Engine {
             draft_model: draft.as_ref().map(|d| d.path.clone()),
             draft_max: options.draft_max,
             qwen4exp: qwen4exp_summary,
+            format: format_label,
+            warnings,
         };
         let slots: Vec<Arc<Mutex<RunnerBackend>>> = runners
             .into_iter()
@@ -4836,6 +4862,7 @@ mod tests {
                 moe_expert_cache_mib: None,
                 moe_expert_format: MoeExpertFormat::Auto,
                 moe_fast_path: MoeFastPath::Off,
+                max_materialize_bytes: None,
             },
         )
         .unwrap()
@@ -7206,6 +7233,7 @@ mod tests {
             moe_expert_cache_mib: None,
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Off,
+            max_materialize_bytes: None,
         };
         let engine = match Engine::load(&model, options) {
             Ok(engine) => engine,
@@ -8277,6 +8305,7 @@ mod tests {
                 moe_expert_cache_mib: None,
                 moe_expert_format: MoeExpertFormat::Auto,
                 moe_fast_path: MoeFastPath::Off,
+                max_materialize_bytes: None,
             };
             let err = match Engine::load(&model, options) {
                 Ok(_) => panic!("paging unexpectedly loaded for {device}/{gpu_layers}"),
@@ -8322,6 +8351,7 @@ mod tests {
             moe_expert_cache_mib: None,
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Off,
+            max_materialize_bytes: None,
         };
         let engine = match Engine::load(&model, options) {
             Ok(engine) => engine,
@@ -8439,6 +8469,7 @@ mod tests {
             moe_expert_cache_mib: None,
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Off,
+            max_materialize_bytes: None,
         };
         let err = match Engine::load(&model, options) {
             Ok(_) => panic!("--gpu-layers auto must be rejected with KV paging"),
@@ -8474,6 +8505,7 @@ mod tests {
             moe_expert_cache_mib: None,
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Off,
+            max_materialize_bytes: None,
         };
         assert!(validate_paging_options(&fixed).unwrap().is_some());
         fixed.gpu_layers = GpuLayers::All;
@@ -8513,6 +8545,7 @@ mod tests {
             moe_expert_cache_mib: None,
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Off,
+            max_materialize_bytes: None,
         }
     }
 
@@ -9486,6 +9519,7 @@ mod moe_audit_tests {
             &model,
             EngineOptions {
                 moe_fast_path: MoeFastPath::Auto,
+                max_materialize_bytes: None,
                 ..base.clone()
             },
         )
@@ -9494,6 +9528,7 @@ mod moe_audit_tests {
             &model,
             EngineOptions {
                 moe_fast_path: MoeFastPath::Off,
+                max_materialize_bytes: None,
                 ..base.clone()
             },
         )
@@ -9527,6 +9562,7 @@ mod moe_audit_tests {
             &model,
             EngineOptions {
                 moe_fast_path: MoeFastPath::Auto,
+                max_materialize_bytes: None,
                 ..moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16)
             },
         )
@@ -9548,6 +9584,7 @@ mod moe_audit_tests {
             EngineOptions {
                 prompt_cache: true,
                 moe_fast_path: MoeFastPath::Auto,
+                max_materialize_bytes: None,
                 ..base.clone()
             },
         )
@@ -9597,6 +9634,7 @@ mod moe_audit_tests {
                     speculative,
                     draft_max: 4,
                     moe_fast_path: MoeFastPath::Auto,
+                    max_materialize_bytes: None,
                     ..base.clone()
                 },
             )
@@ -9661,6 +9699,7 @@ mod moe_audit_tests {
             &model,
             EngineOptions {
                 moe_fast_path: MoeFastPath::Off,
+                max_materialize_bytes: None,
                 ..base.clone()
             },
         )
@@ -9669,6 +9708,7 @@ mod moe_audit_tests {
             &model,
             EngineOptions {
                 moe_fast_path: MoeFastPath::Auto,
+                max_materialize_bytes: None,
                 ..base.clone()
             },
         )
@@ -9750,6 +9790,7 @@ mod moe_audit_tests {
             EngineOptions {
                 prompt_cache: true,
                 moe_fast_path: MoeFastPath::Auto,
+                max_materialize_bytes: None,
                 ..base.clone()
             },
         )
@@ -9886,6 +9927,7 @@ mod moe_raw_audit_tests {
                 EngineOptions {
                     moe_expert_format: MoeExpertFormat::Raw,
                     moe_fast_path: MoeFastPath::Off,
+                    max_materialize_bytes: None,
                     moe_expert_cache_mib: Some(2),
                     ..base.clone()
                 },
@@ -9897,6 +9939,7 @@ mod moe_raw_audit_tests {
                     gpu_layers: GpuLayers::Fixed(1),
                     moe_expert_format: MoeExpertFormat::Raw,
                     moe_fast_path: MoeFastPath::Off,
+                    max_materialize_bytes: None,
                     moe_expert_cache_mib: Some(2),
                     ..base.clone()
                 },
@@ -9908,6 +9951,7 @@ mod moe_raw_audit_tests {
                     gpu_layers: GpuLayers::Auto,
                     moe_expert_format: MoeExpertFormat::Raw,
                     moe_fast_path: MoeFastPath::Off,
+                    max_materialize_bytes: None,
                     moe_expert_cache_mib: Some(2),
                     ..base.clone()
                 },
@@ -9991,6 +10035,7 @@ mod moe_raw_audit_tests {
             EngineOptions {
                 moe_expert_format: MoeExpertFormat::Raw,
                 moe_fast_path: MoeFastPath::Off,
+                max_materialize_bytes: None,
                 ..base.clone()
             },
         )
@@ -10007,6 +10052,7 @@ mod moe_raw_audit_tests {
             EngineOptions {
                 moe_expert_format: MoeExpertFormat::F16,
                 moe_fast_path: MoeFastPath::Off,
+                max_materialize_bytes: None,
                 ..base.clone()
             },
         )
@@ -10028,6 +10074,7 @@ mod moe_raw_audit_tests {
             EngineOptions {
                 moe_expert_format: MoeExpertFormat::Q8_0,
                 moe_fast_path: MoeFastPath::Off,
+                max_materialize_bytes: None,
                 ..base.clone()
             },
         )

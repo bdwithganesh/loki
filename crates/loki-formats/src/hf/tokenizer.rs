@@ -1,0 +1,1361 @@
+//! Hugging Face tokenizer files -> GGUF `tokenizer.ggml.*` metadata.
+//!
+//! Supported inputs (in preference order):
+//! 1. `tokenizer.json` with a byte-level BPE model (`model.type == "BPE"`),
+//! 2. `tokenizer.model` SentencePiece BPE (`TrainerSpec.model_type == BPE`),
+//! with special tokens / chat template from `tokenizer_config.json`,
+//! `added_tokens.json`, `generation_config.json` and `chat_template.jinja`.
+//!
+//! Unigram / WordPiece / WordLevel tokenizers, unknown pre-tokenizer regexes,
+//! and non-isolated splits are rejected with explicit errors rather than
+//! guessed.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+use loki_gguf::Value;
+use serde_json::Value as Json;
+
+use super::config::HfConfig;
+use crate::error::{io_at, FormatError};
+
+pub const MAX_VOCAB: usize = 2_000_000;
+
+pub const TOKEN_TYPE_NORMAL: u8 = 1;
+pub const TOKEN_TYPE_UNKNOWN: u8 = 2;
+pub const TOKEN_TYPE_CONTROL: u8 = 3;
+pub const TOKEN_TYPE_USER_DEFINED: u8 = 4;
+pub const TOKEN_TYPE_UNUSED: u8 = 5;
+pub const TOKEN_TYPE_BYTE: u8 = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SynthTokenizerKind {
+    Gpt2Bpe,
+    SentencePiece,
+}
+
+impl SynthTokenizerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SynthTokenizerKind::Gpt2Bpe => "gpt2",
+            SynthTokenizerKind::SentencePiece => "llama",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SynthTokenizer {
+    pub metadata: BTreeMap<String, Value>,
+    pub kind: SynthTokenizerKind,
+    pub pre_type: Option<String>,
+    pub vocab_size: usize,
+    pub warnings: Vec<String>,
+}
+
+fn tok_err(path: &Path, detail: impl Into<String>) -> FormatError {
+    FormatError::InvalidTokenizer {
+        path: path.to_path_buf(),
+        detail: detail.into(),
+    }
+}
+
+fn unsupported(detail: impl Into<String>, hint: impl Into<String>) -> FormatError {
+    FormatError::UnsupportedFormat {
+        detail: detail.into(),
+        hint: Some(hint.into()),
+    }
+}
+
+fn str_array(values: Vec<String>) -> Value {
+    Value::Array {
+        ty: 8,
+        values: values.into_iter().map(Value::String).collect(),
+    }
+}
+
+fn f32_array(values: &[f32]) -> Value {
+    Value::Array {
+        ty: 6,
+        values: values.iter().map(|&v| Value::F32(v)).collect(),
+    }
+}
+
+fn i32_array(values: &[u8]) -> Value {
+    Value::Array {
+        ty: 5,
+        values: values.iter().map(|&v| Value::I32(v as i32)).collect(),
+    }
+}
+
+struct FinalVocab {
+    tokens: Vec<String>,
+    token_types: Vec<u8>,
+    by_token: HashMap<String, u32>,
+}
+
+struct VocabBuilder {
+    path: PathBuf,
+    entries: HashMap<u32, (String, u8)>,
+    by_token: HashMap<String, u32>,
+}
+
+impl VocabBuilder {
+    fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            entries: HashMap::new(),
+            by_token: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, id: u32, token: &str, ty: u8) -> Result<(), FormatError> {
+        if (id as usize) >= MAX_VOCAB {
+            return Err(FormatError::Limits {
+                what: format!("tokenizer vocabulary size in {}", self.path.display()),
+                limit: MAX_VOCAB as u64,
+            });
+        }
+        if let Some((existing, existing_ty)) = self.entries.get_mut(&id) {
+            if existing != token {
+                return Err(tok_err(
+                    &self.path,
+                    format!("token id {id} collision: existing {existing:?} vs new {token:?}"),
+                ));
+            }
+            if *existing_ty == TOKEN_TYPE_NORMAL && ty != TOKEN_TYPE_NORMAL {
+                *existing_ty = ty;
+            } else if ty == TOKEN_TYPE_CONTROL {
+                *existing_ty = TOKEN_TYPE_CONTROL;
+            }
+            return Ok(());
+        }
+        if let Some(&existing_id) = self.by_token.get(token) {
+            if existing_id != id {
+                return Err(tok_err(
+                    &self.path,
+                    format!("token {token:?} maps to both id {existing_id} and id {id}"),
+                ));
+            }
+        }
+        self.by_token.insert(token.to_string(), id);
+        self.entries.insert(id, (token.to_string(), ty));
+        Ok(())
+    }
+
+    /// Insert an added token: `special` tokens get CONTROL (3), other added
+    /// tokens get USER_DEFINED (4).
+    fn insert_added(&mut self, id: u32, token: &str, special: bool) -> Result<(), FormatError> {
+        if let Some(&existing_id) = self.by_token.get(token) {
+            if existing_id != id {
+                return Err(tok_err(
+                    &self.path,
+                    format!(
+                        "added token {token:?} at id {id} conflicts with existing id {existing_id}"
+                    ),
+                ));
+            }
+        }
+        let ty = if special {
+            TOKEN_TYPE_CONTROL
+        } else {
+            TOKEN_TYPE_USER_DEFINED
+        };
+        self.insert(id, token, ty)
+    }
+
+    fn finalize(self) -> Result<FinalVocab, FormatError> {
+        if self.entries.is_empty() {
+            return Err(tok_err(&self.path, "tokenizer vocabulary is empty"));
+        }
+        let max_id = *self.entries.keys().max().expect("non-empty");
+        let len = max_id as usize + 1;
+        if len > MAX_VOCAB {
+            return Err(FormatError::Limits {
+                what: format!("tokenizer vocabulary size in {}", self.path.display()),
+                limit: MAX_VOCAB as u64,
+            });
+        }
+        if let Some(missing) = (0..=max_id).find(|id| !self.entries.contains_key(id)) {
+            return Err(tok_err(
+                &self.path,
+                format!(
+                    "tokenizer vocabulary has a gap: id {missing} is missing (max id {max_id})"
+                ),
+            ));
+        }
+        let mut tokens = vec![String::new(); len];
+        let mut token_types = vec![TOKEN_TYPE_NORMAL; len];
+        for (id, (tok, ty)) in self.entries {
+            tokens[id as usize] = tok;
+            token_types[id as usize] = ty;
+        }
+        Ok(FinalVocab {
+            tokens,
+            token_types,
+            by_token: self.by_token,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// tokenizer.json (byte-level BPE)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct PreScan {
+    split_regex: Option<String>,
+    byte_level: bool,
+}
+
+fn scan_pre_tokenizer(v: &Json, scan: &mut PreScan) -> Result<(), FormatError> {
+    match v {
+        Json::Object(o) => {
+            let ty = o.get("type").and_then(|x| x.as_str()).unwrap_or("");
+            match ty {
+                "Sequence" => {
+                    let Some(Json::Array(items)) = o.get("pretokenizers") else {
+                        return Err(unsupported(
+                            "pre_tokenizer Sequence is missing its pretokenizers array",
+                            "unsupported tokenizer.json pre_tokenizer",
+                        ));
+                    };
+                    for item in items {
+                        scan_pre_tokenizer(item, scan)?;
+                    }
+                }
+                "Split" => {
+                    if let Some(behavior) = o.get("behavior").and_then(|x| x.as_str()) {
+                        if behavior != "isolated" {
+                            return Err(unsupported(
+                                format!(
+                                    "pre_tokenizer Split behavior '{behavior}' is not supported"
+                                ),
+                                "only isolated regex splits are implemented",
+                            ));
+                        }
+                    }
+                    if o.get("invert").and_then(|x| x.as_bool()) == Some(true) {
+                        return Err(unsupported(
+                            "pre_tokenizer Split with invert=true is not supported",
+                            "only isolated non-inverted regex splits are implemented",
+                        ));
+                    }
+                    let Some(pattern) = o.get("pattern").and_then(|p| p.as_object()) else {
+                        return Err(unsupported(
+                            "pre_tokenizer Split has no pattern object",
+                            "unsupported tokenizer.json pre_tokenizer",
+                        ));
+                    };
+                    if let Some(re) = pattern.get("Regex").and_then(|r| r.as_str()) {
+                        if let Some(prev) = &scan.split_regex {
+                            if prev != re {
+                                return Err(unsupported(
+                                    "pre_tokenizer contains multiple different Split regexes",
+                                    "only one regex split class is supported",
+                                ));
+                            }
+                        } else {
+                            scan.split_regex = Some(re.to_string());
+                        }
+                    } else {
+                        return Err(unsupported(
+                            "pre_tokenizer Split pattern is not a Regex",
+                            "only regex-based splits are supported",
+                        ));
+                    }
+                }
+                "ByteLevel" => {
+                    scan.byte_level = true;
+                }
+                "Regex" => {
+                    let re = o
+                        .get("pattern")
+                        .and_then(|p| p.as_object())
+                        .and_then(|p| p.get("Regex"))
+                        .and_then(|r| r.as_str());
+                    let Some(re) = re else {
+                        return Err(unsupported(
+                            "pre_tokenizer Regex has no Regex pattern",
+                            "unsupported tokenizer.json pre_tokenizer",
+                        ));
+                    };
+                    if let Some(prev) = &scan.split_regex {
+                        if prev != re {
+                            return Err(unsupported(
+                                "pre_tokenizer contains multiple different regexes",
+                                "only one regex split class is supported",
+                            ));
+                        }
+                    } else {
+                        scan.split_regex = Some(re.to_string());
+                    }
+                }
+                "" => {
+                    return Err(unsupported(
+                        "pre_tokenizer component is missing its type",
+                        "unsupported tokenizer.json pre_tokenizer",
+                    ))
+                }
+                other => {
+                    return Err(unsupported(
+                        format!("pre_tokenizer type '{other}' is not supported"),
+                        "only ByteLevel and regex Split pre-tokenizers are implemented",
+                    ))
+                }
+            }
+            Ok(())
+        }
+        _ => Err(unsupported(
+            "pre_tokenizer must be an object",
+            "unsupported tokenizer.json pre_tokenizer",
+        )),
+    }
+}
+
+fn has_bare_number_class(pattern: &str) -> bool {
+    let needle = "\\p{N}";
+    let mut from = 0usize;
+    while let Some(pos) = pattern[from..].find(needle) {
+        let abs = from + pos;
+        let after = abs + needle.len();
+        let rest = &pattern[after..];
+        match rest.chars().next() {
+            Some('|') => return true,
+            Some(']') | Some('-') | Some('{') | Some('*') | Some('?') => {}
+            Some('+') => {
+                // `\p{N}++|` (possessive variant) matches the same single-digit
+                // structural class; plain `\p{N}+` is a GPT-2-style number run.
+                let after_plus = rest[1..].trim_start_matches('+');
+                if after_plus.starts_with('|') {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        from = after;
+    }
+    false
+}
+
+/// Classify a pre-tokenizer regex into one of the engine's allowlisted
+/// classes, or `None` if it is not recognized.
+fn classify_regex(pattern: &str) -> Option<&'static str> {
+    let p = pattern.trim();
+    if p.contains("\\p{M}") {
+        return Some("qwen4");
+    }
+    if p.contains("\\p{N}{1,3}") {
+        return Some("llama-bpe");
+    }
+    // Classic GPT-2 pattern: case-sensitive contractions, ` ?\p{L}+`, ` ?\p{N}+`.
+    if p.contains("'s|'t|'re|'ve|'m|'ll|'d")
+        && !p.contains("(?i:")
+        && p.contains("\\p{L}+")
+        && p.contains("\\p{N}+")
+    {
+        return Some("gpt2");
+    }
+    if p.contains("\\p{L}") && has_bare_number_class(p) {
+        return Some("qwen2");
+    }
+    None
+}
+
+fn classify_pre_tokenizer(root: &Json) -> Result<String, FormatError> {
+    let pre = root.get("pre_tokenizer");
+    let Some(pre) = pre else {
+        return Err(unsupported(
+            "tokenizer.json has no pre_tokenizer; cannot classify pre-tokenization",
+            "add a GPT-2/Qwen/Llama-style BPE pre_tokenizer",
+        ));
+    };
+    if pre.is_null() {
+        return Err(unsupported(
+            "tokenizer.json has a null pre_tokenizer; cannot classify pre-tokenization",
+            "add a GPT-2/Qwen/Llama-style BPE pre_tokenizer",
+        ));
+    }
+    let mut scan = PreScan::default();
+    scan_pre_tokenizer(pre, &mut scan)?;
+    if let Some(re) = &scan.split_regex {
+        if let Some(pre_type) = classify_regex(re) {
+            return Ok(pre_type.to_string());
+        }
+        return Err(unsupported(
+            format!("unrecognized pre-tokenizer regex: {re}"),
+            "supported classes: GPT-2, Qwen2 single-digit, Qwen4 letter+mark, llama-bpe {1,3} digits",
+        ));
+    }
+    if scan.byte_level {
+        return Ok("gpt2".to_string());
+    }
+    Err(unsupported(
+        "pre_tokenizer has neither a regex Split nor ByteLevel",
+        "only regex Split and ByteLevel pre-tokenizers are implemented",
+    ))
+}
+
+struct ParsedBpe {
+    builder: VocabBuilder,
+    merges: Vec<String>,
+    pre_type: String,
+    unk_token: Option<String>,
+}
+
+fn parse_tokenizer_json(path: &Path) -> Result<ParsedBpe, FormatError> {
+    let bytes = std::fs::read(path).map_err(|e| io_at(path, e))?;
+    let root: Json = serde_json::from_slice(&bytes)
+        .map_err(|e| tok_err(path, format!("malformed JSON: {e}")))?;
+    let Some(root_obj) = root.as_object() else {
+        return Err(tok_err(path, "top-level JSON value must be an object"));
+    };
+    let Some(model) = root_obj.get("model").and_then(|v| v.as_object()) else {
+        return Err(tok_err(path, "missing 'model' object"));
+    };
+    let model_type = model
+        .get("type")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| tok_err(path, "model.type is missing or not a string"))?;
+    if model_type != "BPE" {
+        return Err(unsupported(
+            format!(
+                "tokenizer.json model type '{model_type}' is not supported (only BPE is implemented)"
+            ),
+            "Unigram/WordPiece/WordLevel tokenizers are not supported; provide a BPE tokenizer.json or SentencePiece BPE tokenizer.model",
+        ));
+    }
+    if let Some(dropout) = model.get("dropout") {
+        if let Some(obj) = dropout.as_object() {
+            if obj.get("p").and_then(|p| p.as_f64()).unwrap_or(0.0) > 0.0 {
+                return Err(unsupported(
+                    "tokenizer dropout is not supported",
+                    "use a deterministic BPE tokenizer without dropout",
+                ));
+            }
+        } else if !dropout.is_null() {
+            return Err(tok_err(path, "model.dropout must be an object or null"));
+        }
+    }
+    if model.get("byte_fallback").and_then(|v| v.as_bool()) == Some(true) {
+        return Err(unsupported(
+            "tokenizer byte_fallback=true is not supported for tokenizer.json BPE models",
+            "byte coverage must be provided by the vocabulary itself",
+        ));
+    }
+    if model.get("fuse_unk").and_then(|v| v.as_bool()) == Some(true) {
+        return Err(unsupported(
+            "tokenizer fuse_unk=true is not supported",
+            "use a standard BPE tokenizer without fused unknown tokens",
+        ));
+    }
+    if model.get("ignore_merges").and_then(|v| v.as_bool()) == Some(true) {
+        return Err(unsupported(
+            "tokenizer ignore_merges=true is not supported",
+            "use a standard BPE tokenizer",
+        ));
+    }
+    for key in ["continuing_subword_prefix", "end_of_word_suffix"] {
+        if let Some(v) = model.get(key) {
+            if !v.is_null() && v.as_str() != Some("") {
+                return Err(unsupported(
+                    format!("model.{key} is non-empty and not supported"),
+                    "only plain byte-level BPE tokenizers are supported",
+                ));
+            }
+        }
+    }
+    let unk_token = match model.get("unk_token") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(s)) => Some(s.clone()),
+        Some(_) => return Err(tok_err(path, "model.unk_token must be a string or null")),
+    };
+
+    let Some(vocab) = model.get("vocab").and_then(|v| v.as_object()) else {
+        return Err(tok_err(path, "model.vocab is missing or not an object"));
+    };
+    if vocab.is_empty() {
+        return Err(tok_err(path, "model.vocab is empty"));
+    }
+    if vocab.len() > MAX_VOCAB {
+        return Err(FormatError::Limits {
+            what: format!("tokenizer vocabulary in {}", path.display()),
+            limit: MAX_VOCAB as u64,
+        });
+    }
+    let mut builder = VocabBuilder::new(path);
+    for (token, id_val) in vocab {
+        let id = id_val
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| {
+                tok_err(
+                    path,
+                    format!("vocab entry {token:?} has a non-integer or out-of-range id"),
+                )
+            })?;
+        builder.insert(id, token, TOKEN_TYPE_NORMAL)?;
+    }
+
+    // `json!`-style preserve_order is enabled workspace-wide, but the order of
+    // added_tokens is explicit anyway.
+    if let Some(added) = root_obj.get("added_tokens") {
+        if let Some(items) = added.as_array() {
+            for (i, item) in items.iter().enumerate() {
+                let obj = item
+                    .as_object()
+                    .ok_or_else(|| tok_err(path, format!("added_tokens[{i}] must be an object")))?;
+                let id = obj
+                    .get("id")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| {
+                        tok_err(
+                            path,
+                            format!("added_tokens[{i}].id must be a 32-bit integer"),
+                        )
+                    })?;
+                let content = obj.get("content").and_then(|v| v.as_str()).ok_or_else(|| {
+                    tok_err(path, format!("added_tokens[{i}].content must be a string"))
+                })?;
+                let special = obj
+                    .get("special")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                builder.insert_added(id, content, special)?;
+            }
+        } else if !added.is_null() {
+            return Err(tok_err(path, "added_tokens must be an array"));
+        }
+    }
+
+    let mut merges = Vec::new();
+    if let Some(m) = model.get("merges") {
+        match m {
+            Json::Null => {}
+            Json::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    let (a, b) = match item {
+                        Json::String(s) => {
+                            let (a, b) = s.split_once(' ').ok_or_else(|| {
+                                tok_err(
+                                    path,
+                                    format!("merges[{i}] {s:?} is not a 'left right' pair"),
+                                )
+                            })?;
+                            (a.to_string(), b.to_string())
+                        }
+                        Json::Array(pair) if pair.len() == 2 => {
+                            let a = pair[0].as_str().ok_or_else(|| {
+                                tok_err(path, format!("merges[{i}][0] must be a string"))
+                            })?;
+                            let b = pair[1].as_str().ok_or_else(|| {
+                                tok_err(path, format!("merges[{i}][1] must be a string"))
+                            })?;
+                            (a.to_string(), b.to_string())
+                        }
+                        _ => {
+                            return Err(tok_err(
+                                path,
+                                format!("merges[{i}] must be a string or a 2-string array"),
+                            ))
+                        }
+                    };
+                    if a.is_empty() || b.is_empty() {
+                        return Err(tok_err(
+                            path,
+                            format!("merges[{i}] has an empty token part"),
+                        ));
+                    }
+                    if a.contains(' ') || b.contains(' ') {
+                        return Err(tok_err(
+                            path,
+                            format!(
+                                "merges[{i}] token contains a space and cannot be encoded in GGUF"
+                            ),
+                        ));
+                    }
+                    if !builder.by_token.contains_key(&a) {
+                        return Err(tok_err(
+                            path,
+                            format!("merges[{i}] references unknown token {a:?}"),
+                        ));
+                    }
+                    if !builder.by_token.contains_key(&b) {
+                        return Err(tok_err(
+                            path,
+                            format!("merges[{i}] references unknown token {b:?}"),
+                        ));
+                    }
+                    merges.push(format!("{a} {b}"));
+                }
+            }
+            _ => return Err(tok_err(path, "model.merges must be an array")),
+        }
+    }
+
+    let pre_type = classify_pre_tokenizer(&root)?;
+    Ok(ParsedBpe {
+        builder,
+        merges,
+        pre_type,
+        unk_token,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// tokenizer.model (SentencePiece protobuf)
+// ---------------------------------------------------------------------------
+
+struct ProtoReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ProtoReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.pos >= self.data.len()
+    }
+
+    fn read_varint(&mut self) -> Result<u64, String> {
+        let mut result = 0u64;
+        let mut shift = 0u32;
+        loop {
+            if self.pos >= self.data.len() {
+                return Err("truncated varint".into());
+            }
+            let b = self.data[self.pos];
+            self.pos += 1;
+            if shift == 63 && b > 1 {
+                return Err("varint overflow".into());
+            }
+            result |= ((b & 0x7f) as u64) << shift;
+            if b & 0x80 == 0 {
+                return Ok(result);
+            }
+            shift += 7;
+            if shift >= 64 {
+                return Err("varint too long".into());
+            }
+        }
+    }
+
+    fn read_tag(&mut self) -> Result<(u64, u32), String> {
+        let tag = self.read_varint()?;
+        let field = tag >> 3;
+        let wire = (tag & 7) as u32;
+        if field == 0 {
+            return Err("invalid protobuf field number 0".into());
+        }
+        if !matches!(wire, 0 | 1 | 2 | 5) {
+            return Err(format!("unsupported protobuf wire type {wire}"));
+        }
+        Ok((field, wire))
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| "length overflow".to_string())?;
+        if end > self.data.len() {
+            return Err("truncated message".into());
+        }
+        let slice = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_fixed32(&mut self) -> Result<u32, String> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_len(&mut self) -> Result<&'a [u8], String> {
+        let len = self.read_varint()?;
+        let len = usize::try_from(len).map_err(|_| "length overflow".to_string())?;
+        self.take(len)
+    }
+
+    fn skip(&mut self, wire: u32) -> Result<(), String> {
+        match wire {
+            0 => {
+                self.read_varint()?;
+            }
+            1 => {
+                self.take(8)?;
+            }
+            2 => {
+                self.read_len()?;
+            }
+            5 => {
+                self.take(4)?;
+            }
+            other => return Err(format!("unsupported protobuf wire type {other}")),
+        }
+        Ok(())
+    }
+}
+
+struct SpmPiece {
+    piece: String,
+    score: f32,
+    sp_type: u32,
+}
+
+fn parse_spm_piece(msg: &[u8]) -> Result<SpmPiece, String> {
+    let mut r = ProtoReader::new(msg);
+    let mut piece: Option<String> = None;
+    let mut score = 0.0f32;
+    let mut sp_type = 1u32;
+    while !r.is_empty() {
+        let (field, wire) = r.read_tag()?;
+        match (field, wire) {
+            (1, 2) => {
+                let b = r.read_len()?;
+                let s =
+                    std::str::from_utf8(b).map_err(|_| "piece is not valid UTF-8".to_string())?;
+                piece = Some(s.to_string());
+            }
+            (2, 5) => {
+                score = f32::from_bits(r.read_fixed32()?);
+            }
+            (3, 0) => {
+                let v = r.read_varint()?;
+                sp_type = u32::try_from(v).map_err(|_| "piece type out of range".to_string())?;
+            }
+            _ => r.skip(wire)?,
+        }
+    }
+    let piece =
+        piece.ok_or_else(|| "SentencePiece entry is missing its piece string".to_string())?;
+    if !score.is_finite() {
+        return Err("SentencePiece score is not finite".into());
+    }
+    if !(1..=6).contains(&sp_type) {
+        return Err(format!("invalid SentencePiece type {sp_type}"));
+    }
+    Ok(SpmPiece {
+        piece,
+        score,
+        sp_type,
+    })
+}
+
+fn parse_spm_trainer_spec(msg: &[u8]) -> Result<Option<u32>, String> {
+    let mut r = ProtoReader::new(msg);
+    let mut model_type = None;
+    while !r.is_empty() {
+        let (field, wire) = r.read_tag()?;
+        match (field, wire) {
+            (3, 0) => {
+                let v = r.read_varint()?;
+                model_type =
+                    Some(u32::try_from(v).map_err(|_| "model_type out of range".to_string())?);
+            }
+            _ => r.skip(wire)?,
+        }
+    }
+    Ok(model_type)
+}
+
+struct SpmNormalizer {
+    add_dummy_prefix: bool,
+    remove_extra_whitespaces: bool,
+    escape_whitespaces: bool,
+}
+
+fn parse_spm_normalizer_spec(msg: &[u8]) -> Result<SpmNormalizer, String> {
+    let mut r = ProtoReader::new(msg);
+    let mut out = SpmNormalizer {
+        add_dummy_prefix: true,
+        remove_extra_whitespaces: true,
+        escape_whitespaces: true,
+    };
+    while !r.is_empty() {
+        let (field, wire) = r.read_tag()?;
+        match (field, wire) {
+            (3, 0) => out.add_dummy_prefix = r.read_varint()? != 0,
+            (4, 0) => out.remove_extra_whitespaces = r.read_varint()? != 0,
+            (5, 0) => out.escape_whitespaces = r.read_varint()? != 0,
+            _ => r.skip(wire)?,
+        }
+    }
+    Ok(out)
+}
+
+struct ParsedSpm {
+    builder: VocabBuilder,
+    scores: Vec<f32>,
+    add_space_prefix: bool,
+}
+
+fn parse_sentencepiece_model(path: &Path) -> Result<ParsedSpm, FormatError> {
+    let bytes = std::fs::read(path).map_err(|e| io_at(path, e))?;
+    if bytes.len() > 256 * 1024 * 1024 {
+        return Err(FormatError::Limits {
+            what: format!("tokenizer.model size ({})", path.display()),
+            limit: 256 * 1024 * 1024,
+        });
+    }
+    let mut r = ProtoReader::new(&bytes);
+    let mut pieces: Vec<SpmPiece> = Vec::new();
+    let mut model_type: Option<u32> = None;
+    let mut normalizer: Option<SpmNormalizer> = None;
+    while !r.is_empty() {
+        let (field, wire) = r
+            .read_tag()
+            .map_err(|e| tok_err(path, format!("malformed protobuf: {e}")))?;
+        match (field, wire) {
+            (1, 2) => {
+                let msg = r
+                    .read_len()
+                    .map_err(|e| tok_err(path, format!("malformed piece: {e}")))?;
+                let piece = parse_spm_piece(msg)
+                    .map_err(|e| tok_err(path, format!("malformed piece: {e}")))?;
+                if pieces.len() >= MAX_VOCAB {
+                    return Err(FormatError::Limits {
+                        what: format!("SentencePiece vocabulary in {}", path.display()),
+                        limit: MAX_VOCAB as u64,
+                    });
+                }
+                pieces.push(piece);
+            }
+            (2, 2) => {
+                let msg = r
+                    .read_len()
+                    .map_err(|e| tok_err(path, format!("malformed trainer_spec: {e}")))?;
+                if let Some(mt) = parse_spm_trainer_spec(msg)
+                    .map_err(|e| tok_err(path, format!("malformed trainer_spec: {e}")))?
+                {
+                    model_type = Some(mt);
+                }
+            }
+            (3, 2) => {
+                let msg = r
+                    .read_len()
+                    .map_err(|e| tok_err(path, format!("malformed normalizer_spec: {e}")))?;
+                normalizer = Some(
+                    parse_spm_normalizer_spec(msg)
+                        .map_err(|e| tok_err(path, format!("malformed normalizer_spec: {e}")))?,
+                );
+            }
+            _ => r
+                .skip(wire)
+                .map_err(|e| tok_err(path, format!("malformed protobuf: {e}")))?,
+        }
+    }
+    let model_type = model_type.unwrap_or(1);
+    if model_type != 2 {
+        let name = match model_type {
+            1 => "UNIGRAM",
+            2 => "BPE",
+            3 => "WORD",
+            4 => "CHAR",
+            _ => "UNKNOWN",
+        };
+        return Err(unsupported(
+            format!(
+                "tokenizer.model trainer model_type is {name} (only SentencePiece BPE is supported)"
+            ),
+            "Unigram/Word/Char SentencePiece tokenizers are not supported; provide a BPE tokenizer.model",
+        ));
+    }
+    if pieces.is_empty() {
+        return Err(tok_err(path, "tokenizer.model contains no pieces"));
+    }
+    let mut builder = VocabBuilder::new(path);
+    let mut scores = Vec::with_capacity(pieces.len());
+    for (i, p) in pieces.into_iter().enumerate() {
+        let gguf_ty = match p.sp_type {
+            1 => TOKEN_TYPE_NORMAL,
+            2 => TOKEN_TYPE_UNKNOWN,
+            3 => TOKEN_TYPE_CONTROL,
+            4 => TOKEN_TYPE_USER_DEFINED,
+            5 => TOKEN_TYPE_BYTE,
+            6 => TOKEN_TYPE_UNUSED,
+            other => return Err(tok_err(path, format!("invalid SentencePiece type {other}"))),
+        };
+        builder.insert(i as u32, &p.piece, gguf_ty)?;
+        scores.push(p.score);
+    }
+    let norm = normalizer.unwrap_or(SpmNormalizer {
+        add_dummy_prefix: true,
+        remove_extra_whitespaces: true,
+        escape_whitespaces: true,
+    });
+    if !norm.remove_extra_whitespaces || !norm.escape_whitespaces {
+        return Err(unsupported(
+            "tokenizer.model normalizer disables whitespace normalization or escaping",
+            "only standard SentencePiece normalization (add_dummy_prefix, escaped spaces) is supported",
+        ));
+    }
+    Ok(ParsedSpm {
+        builder,
+        scores,
+        add_space_prefix: norm.add_dummy_prefix,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// tokenizer_config.json / added_tokens.json / generation_config.json
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct TokenizerConfig {
+    bos: Vec<String>,
+    eos: Vec<String>,
+    pad: Vec<String>,
+    unk: Vec<String>,
+    add_bos: Option<bool>,
+    add_eos: Option<bool>,
+    chat_template: Option<String>,
+    added_tokens: Vec<(u32, String, bool)>,
+}
+
+fn parse_special_field(root: &Json, key: &str, path: &Path) -> Result<Vec<String>, FormatError> {
+    fn push(v: &Json, key: &str, path: &Path, out: &mut Vec<String>) -> Result<(), FormatError> {
+        match v {
+            Json::Null => Ok(()),
+            Json::String(s) => {
+                out.push(s.clone());
+                Ok(())
+            }
+            Json::Object(o) => {
+                let content = o.get("content").and_then(|c| c.as_str()).ok_or_else(|| {
+                    tok_err(
+                        path,
+                        format!("'{key}' object is missing the string field 'content'"),
+                    )
+                })?;
+                out.push(content.to_string());
+                Ok(())
+            }
+            Json::Array(items) => {
+                for item in items {
+                    push(item, key, path, out)?;
+                }
+                Ok(())
+            }
+            _ => Err(tok_err(
+                path,
+                format!("'{key}' must be a token string, object with content, or array of those"),
+            )),
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(v) = root.get(key) {
+        push(v, key, path, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn parse_chat_template_field(v: &Json) -> Option<String> {
+    match v {
+        Json::String(s) => Some(s.clone()),
+        Json::Array(items) => {
+            let mut first = None;
+            for item in items {
+                match item {
+                    Json::String(s) => {
+                        if first.is_none() {
+                            first = Some(s.clone());
+                        }
+                    }
+                    Json::Object(o) => {
+                        let Some(template) = o.get("template").and_then(|t| t.as_str()) else {
+                            continue;
+                        };
+                        if o.get("name").and_then(|n| n.as_str()) == Some("default") {
+                            return Some(template.to_string());
+                        }
+                        if first.is_none() {
+                            first = Some(template.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            first
+        }
+        Json::Object(o) => o
+            .get("template")
+            .and_then(|t| t.as_str())
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
+fn read_tokenizer_config(dir: &Path) -> Result<TokenizerConfig, FormatError> {
+    let path = dir.join("tokenizer_config.json");
+    if !path.is_file() {
+        return Ok(TokenizerConfig::default());
+    }
+    let bytes = std::fs::read(&path).map_err(|e| io_at(&path, e))?;
+    let root: Json = serde_json::from_slice(&bytes)
+        .map_err(|e| tok_err(&path, format!("malformed JSON: {e}")))?;
+    let Some(obj) = root.as_object() else {
+        return Err(tok_err(&path, "top-level JSON value must be an object"));
+    };
+    let mut out = TokenizerConfig {
+        bos: parse_special_field(&root, "bos_token", &path)?,
+        eos: parse_special_field(&root, "eos_token", &path)?,
+        pad: parse_special_field(&root, "pad_token", &path)?,
+        unk: parse_special_field(&root, "unk_token", &path)?,
+        add_bos: None,
+        add_eos: None,
+        chat_template: obj.get("chat_template").and_then(parse_chat_template_field),
+        added_tokens: Vec::new(),
+    };
+    for (key, slot) in [
+        ("add_bos_token", &mut out.add_bos),
+        ("add_eos_token", &mut out.add_eos),
+    ] {
+        match obj.get(key) {
+            None | Some(Json::Null) => {}
+            Some(Json::Bool(b)) => *slot = Some(*b),
+            Some(_) => return Err(tok_err(&path, format!("'{key}' must be a boolean"))),
+        }
+    }
+    match obj.get("added_tokens_decoder") {
+        None | Some(Json::Null) => {}
+        Some(Json::Object(map)) => {
+            for (key, value) in map {
+                let id: u32 = key.parse().map_err(|_| {
+                    tok_err(
+                        &path,
+                        format!("added_tokens_decoder key {key:?} is not a token id"),
+                    )
+                })?;
+                let entry = value.as_object().ok_or_else(|| {
+                    tok_err(
+                        &path,
+                        format!("added_tokens_decoder[{key}] must be an object"),
+                    )
+                })?;
+                let content = entry
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        tok_err(
+                            &path,
+                            format!("added_tokens_decoder[{key}].content must be a string"),
+                        )
+                    })?;
+                let special = entry
+                    .get("special")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                out.added_tokens.push((id, content.to_string(), special));
+            }
+        }
+        Some(_) => return Err(tok_err(&path, "added_tokens_decoder must be an object")),
+    }
+    Ok(out)
+}
+
+fn apply_added_tokens_json(dir: &Path, builder: &mut VocabBuilder) -> Result<(), FormatError> {
+    let path = dir.join("added_tokens.json");
+    if !path.is_file() {
+        return Ok(());
+    }
+    let bytes = std::fs::read(&path).map_err(|e| io_at(&path, e))?;
+    let root: Json = serde_json::from_slice(&bytes)
+        .map_err(|e| tok_err(&path, format!("malformed JSON: {e}")))?;
+    let Some(obj) = root.as_object() else {
+        return Err(tok_err(&path, "top-level JSON value must be an object"));
+    };
+    for (token, id_val) in obj {
+        let id = id_val
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| {
+                tok_err(
+                    &path,
+                    format!("added token {token:?} has a non-integer or out-of-range id"),
+                )
+            })?;
+        builder.insert_added(id, token, false)?;
+    }
+    Ok(())
+}
+
+fn read_generation_config_eos(dir: &Path) -> Option<Vec<u32>> {
+    let bytes = std::fs::read(dir.join("generation_config.json")).ok()?;
+    let value: Json = serde_json::from_slice(&bytes).ok()?;
+    match value.get("eos_token_id")? {
+        Json::Number(n) => n
+            .as_u64()
+            .and_then(|x| u32::try_from(x).ok())
+            .map(|id| vec![id]),
+        Json::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(item.as_u64().and_then(|x| u32::try_from(x).ok())?);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn validate_id(id: u32, vocab_len: usize, what: &str, warnings: &mut Vec<String>) -> Option<u32> {
+    if (id as usize) < vocab_len {
+        Some(id)
+    } else {
+        warnings.push(format!(
+            "{what} token id {id} is outside the {vocab_len}-token vocabulary; ignored"
+        ));
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthesis
+// ---------------------------------------------------------------------------
+
+/// Build GGUF tokenizer metadata from the tokenizer files in `dir`.
+pub fn synthesize_tokenizer(dir: &Path, cfg: &HfConfig) -> Result<SynthTokenizer, FormatError> {
+    let tokenizer_json = dir.join("tokenizer.json");
+    let tokenizer_model = dir.join("tokenizer.model");
+    let has_json = tokenizer_json.is_file();
+    let has_model = tokenizer_model.is_file();
+    if !has_json && !has_model {
+        return Err(FormatError::MissingTokenizer {
+            dir: dir.to_path_buf(),
+        });
+    }
+    let mut tc = read_tokenizer_config(dir)?;
+    let mut warnings = Vec::new();
+
+    enum Parsed {
+        Bpe(ParsedBpe),
+        Spm(ParsedSpm),
+    }
+    let parsed = if has_json {
+        Parsed::Bpe(parse_tokenizer_json(&tokenizer_json)?)
+    } else {
+        Parsed::Spm(parse_sentencepiece_model(&tokenizer_model)?)
+    };
+
+    let (mut builder, kind, merges, scores, pre_type, add_space_prefix, unk_token_from_file) =
+        match parsed {
+            Parsed::Bpe(bpe) => (
+                bpe.builder,
+                SynthTokenizerKind::Gpt2Bpe,
+                Some(bpe.merges),
+                None,
+                Some(bpe.pre_type),
+                false,
+                bpe.unk_token,
+            ),
+            Parsed::Spm(spm) => (
+                spm.builder,
+                SynthTokenizerKind::SentencePiece,
+                None,
+                Some(spm.scores),
+                None,
+                spm.add_space_prefix,
+                None,
+            ),
+        };
+
+    // Extra added tokens from tokenizer_config.json and added_tokens.json.
+    for (id, content, special) in tc.added_tokens.drain(..) {
+        builder.insert_added(id, &content, special)?;
+    }
+    apply_added_tokens_json(dir, &mut builder)?;
+
+    let final_vocab = builder.finalize()?;
+    let vocab_len = final_vocab.tokens.len();
+
+    let resolve_tokens = |names: &[String], field: &str, warnings: &mut Vec<String>| -> Vec<u32> {
+        let mut ids = Vec::new();
+        for name in names {
+            match final_vocab.by_token.get(name) {
+                Some(&id) => {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+                None => warnings.push(format!(
+                    "tokenizer_config.json {field} token {name:?} is not in the vocabulary"
+                )),
+            }
+        }
+        ids
+    };
+
+    // BOS: tokenizer_config token string, else config.json bos_token_id.
+    let mut bos_id = resolve_tokens(&tc.bos, "bos_token", &mut warnings)
+        .first()
+        .copied();
+    if bos_id.is_none() {
+        if let Some(id) = cfg.bos_token_id {
+            bos_id = validate_id(id, vocab_len, "bos", &mut warnings);
+        }
+    }
+
+    // EOS: tokenizer_config strings, else config.json eos_token_id, else generation_config.
+    let mut eos_ids = resolve_tokens(&tc.eos, "eos_token", &mut warnings);
+    if eos_ids.is_empty() {
+        for &id in &cfg.eos_token_ids {
+            if let Some(v) = validate_id(id, vocab_len, "eos", &mut warnings) {
+                if !eos_ids.contains(&v) {
+                    eos_ids.push(v);
+                }
+            }
+        }
+    }
+    if eos_ids.is_empty() {
+        if let Some(ids) = read_generation_config_eos(dir) {
+            for id in ids {
+                if let Some(v) = validate_id(id, vocab_len, "eos", &mut warnings) {
+                    if !eos_ids.contains(&v) {
+                        eos_ids.push(v);
+                    }
+                }
+            }
+        }
+    }
+
+    // PAD.
+    let mut pad_id = resolve_tokens(&tc.pad, "pad_token", &mut warnings)
+        .first()
+        .copied();
+    if pad_id.is_none() {
+        if let Some(id) = cfg.pad_token_id {
+            pad_id = validate_id(id, vocab_len, "pad", &mut warnings);
+        }
+    }
+
+    // UNK: tokenizer_config unk_token, else tokenizer.json model.unk_token,
+    // else the first UNKNOWN-typed token (SentencePiece `<unk>`).
+    let mut unk_id = resolve_tokens(&tc.unk, "unk_token", &mut warnings)
+        .first()
+        .copied();
+    if unk_id.is_none() {
+        if let Some(tok) = &unk_token_from_file {
+            unk_id = final_vocab.by_token.get(tok).copied();
+        }
+    }
+    if unk_id.is_none() {
+        unk_id = final_vocab
+            .token_types
+            .iter()
+            .position(|&t| t == TOKEN_TYPE_UNKNOWN)
+            .map(|i| i as u32);
+    }
+
+    let add_bos = tc
+        .add_bos
+        .unwrap_or(kind == SynthTokenizerKind::SentencePiece);
+    let add_eos = tc.add_eos.unwrap_or(false);
+
+    // Chat template: tokenizer_config.json chat_template, else chat_template.jinja.
+    let mut chat_template = tc.chat_template;
+    if chat_template.is_none() {
+        let jinja = dir.join("chat_template.jinja");
+        if jinja.is_file() {
+            match std::fs::read_to_string(&jinja) {
+                Ok(s) if !s.is_empty() => chat_template = Some(s),
+                Ok(_) => {}
+                Err(e) => warnings.push(format!(
+                    "failed to read chat template {}: {e}",
+                    jinja.display()
+                )),
+            }
+        }
+    }
+
+    let mut token_types = final_vocab.token_types;
+    if let Some(id) = unk_id {
+        let slot = &mut token_types[id as usize];
+        if *slot == TOKEN_TYPE_NORMAL {
+            *slot = TOKEN_TYPE_UNKNOWN;
+        }
+    }
+
+    let mut metadata = BTreeMap::new();
+    metadata.insert(
+        "tokenizer.ggml.model".to_string(),
+        Value::String(kind.as_str().to_string()),
+    );
+    if let Some(pre) = &pre_type {
+        metadata.insert("tokenizer.ggml.pre".to_string(), Value::String(pre.clone()));
+    }
+    metadata.insert(
+        "tokenizer.ggml.tokens".to_string(),
+        str_array(final_vocab.tokens),
+    );
+    metadata.insert(
+        "tokenizer.ggml.token_type".to_string(),
+        i32_array(&token_types),
+    );
+    if let Some(merges) = merges {
+        metadata.insert("tokenizer.ggml.merges".to_string(), str_array(merges));
+    }
+    if let Some(scores) = scores {
+        metadata.insert("tokenizer.ggml.scores".to_string(), f32_array(&scores));
+    }
+    if let Some(bos) = bos_id {
+        metadata.insert("tokenizer.ggml.bos_token_id".to_string(), Value::U32(bos));
+    }
+    if eos_ids.len() == 1 {
+        metadata.insert(
+            "tokenizer.ggml.eos_token_id".to_string(),
+            Value::U32(eos_ids[0]),
+        );
+    } else if eos_ids.len() > 1 {
+        metadata.insert(
+            "tokenizer.ggml.eos_token_id".to_string(),
+            Value::Array {
+                ty: 4,
+                values: eos_ids.iter().map(|&id| Value::U32(id)).collect(),
+            },
+        );
+    }
+    if let Some(unk) = unk_id {
+        metadata.insert(
+            "tokenizer.ggml.unknown_token_id".to_string(),
+            Value::U32(unk),
+        );
+    }
+    if let Some(pad) = pad_id {
+        metadata.insert(
+            "tokenizer.ggml.padding_token_id".to_string(),
+            Value::U32(pad),
+        );
+    }
+    metadata.insert(
+        "tokenizer.ggml.add_bos_token".to_string(),
+        Value::Bool(add_bos),
+    );
+    metadata.insert(
+        "tokenizer.ggml.add_eos_token".to_string(),
+        Value::Bool(add_eos),
+    );
+    metadata.insert(
+        "tokenizer.ggml.add_space_prefix".to_string(),
+        Value::Bool(add_space_prefix),
+    );
+    if let Some(template) = chat_template {
+        if !template.is_empty() {
+            metadata.insert(
+                "tokenizer.chat_template".to_string(),
+                Value::String(template),
+            );
+        }
+    }
+
+    Ok(SynthTokenizer {
+        metadata,
+        kind,
+        pre_type,
+        vocab_size: vocab_len,
+        warnings,
+    })
+}

@@ -1177,6 +1177,7 @@ name = "loki"
 version = "0.1.0"
 dependencies = [
  "loki-engine",
+ "loki-formats",
  "loki-gguf",
  "loki-registry",
  "loki-serve",
@@ -1202,6 +1203,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "half",
+ "loki-formats",
  "loki-gguf",
  "loki-io",
  "loki-tokenizer",
@@ -1212,6 +1214,19 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "wgpu",
+]
+
+[[package]]
+name = "loki-formats"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "loki-gguf",
+ "loki-tokenizer",
+ "memmap2",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

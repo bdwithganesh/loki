@@ -1,0 +1,19 @@
+[package]
+name = "loki-formats"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Multi-format model detection, inspection, and Hugging Face SafeTensors synthesis for Loki"
+
+[dependencies]
+loki-gguf = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+memmap2 = { workspace = true }
+
+[dev-dependencies]
+loki-tokenizer = { workspace = true }
+half = { workspace = true }

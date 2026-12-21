@@ -520,6 +520,7 @@ fn run() -> Result<(), String> {
                 } else {
                     MoeFastPath::Auto
                 },
+                max_materialize_bytes: None,
             };
             let engine = Engine::load(&model_path, options)
                 .map_err(|e| format!("load synthetic fixture: {e}"))?;

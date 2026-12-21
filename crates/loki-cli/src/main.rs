@@ -127,6 +127,15 @@ struct Cli {
         default_value_t = CliSpeculative::default()
     )]
     speculative: CliSpeculative,
+    /// Maximum number of bytes materialized when loading SafeTensors checkpoints (MiB; default 16384 = 16 GiB). Zero-copy checkpoints ignore this budget.
+    #[arg(
+        long = "max-materialize-mib",
+        global = true,
+        env = "LOKI_MAX_MATERIALIZE_MIB",
+        value_parser = parse_max_materialize_mib,
+        value_name = "MIB"
+    )]
+    max_materialize_mib: Option<u64>,
     /// Draft GGUF model for speculative decoding: path, catalog id, or file name inside --models-dir (used by --speculative auto|draft).
     #[arg(long = "draft-model", global = true, env = "LOKI_DRAFT_MODEL")]
     draft_model: Option<String>,
@@ -181,6 +190,14 @@ fn parse_moe_expert_cache_mib(s: &str) -> Result<u64, String> {
     Ok(v)
 }
 
+fn parse_max_materialize_mib(s: &str) -> Result<u64, String> {
+    let v: u64 = s.trim().parse().map_err(|_| {
+        format!("invalid materialization budget '{s}' (expected a non-negative integer in MiB)")
+    })?;
+    v.checked_mul(1024 * 1024)
+        .ok_or_else(|| format!("materialization budget {v} MiB is too large"))
+}
+
 fn parse_vram_budget_mib(s: &str) -> Result<u64, String> {
     let v: u64 = s
         .trim()
@@ -228,6 +245,7 @@ struct RuntimeFlags {
     moe_expert_cache_mib: Option<u64>,
     moe_expert_format: MoeExpertFormat,
     moe_fast_path: MoeFastPath,
+    max_materialize_bytes: Option<u64>,
     spec: SpecArgs,
 }
 
@@ -391,6 +409,8 @@ enum Commands {
     Models(ModelsArgs),
     /// Print model metadata extracted from a GGUF file.
     Info(InfoArgs),
+    /// Inspect any supported model file or Hugging Face directory without loading weights.
+    Inspect(InspectArgs),
     /// Tokenize text with the model's tokenizer.
     Tokenize(TokenizeArgs),
     /// Start an interactive multi-turn chat session.
@@ -479,7 +499,7 @@ impl SamplingArgs {
 
 #[derive(Args, Debug)]
 struct RunArgs {
-    /// Model file path, catalog id, or file name inside the models directory.
+    /// Model file (GGUF, SafeTensors) or Hugging Face model directory, catalog id, or file name inside the models directory.
     model: String,
     /// Raw text prompt (or user message when --system/--messages are used).
     #[arg(long)]
@@ -508,7 +528,7 @@ struct RunArgs {
 
 #[derive(Args, Debug)]
 struct ServeArgs {
-    /// Model file path, catalog id, or file name inside the models directory.
+    /// Model file (GGUF, SafeTensors) or Hugging Face model directory, catalog id, or file name inside the models directory.
     model: String,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
@@ -571,13 +591,22 @@ struct DevicesArgs {
 
 #[derive(Args, Debug)]
 struct InfoArgs {
-    /// Model file path, catalog id, or file name inside the models directory.
+    /// Model file (GGUF, SafeTensors) or Hugging Face model directory, catalog id, or file name inside the models directory.
     model: String,
 }
 
 #[derive(Args, Debug)]
+struct InspectArgs {
+    /// Model file (GGUF, SafeTensors) or Hugging Face model directory.
+    model: String,
+    /// Print the inspection report as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args, Debug)]
 struct TokenizeArgs {
-    /// Model file path, catalog id, or file name inside the models directory.
+    /// Model file (GGUF, SafeTensors) or Hugging Face model directory, catalog id, or file name inside the models directory.
     model: String,
     /// Text to tokenize (reads stdin when omitted).
     text: Option<String>,
@@ -597,7 +626,7 @@ struct TokenizeArgs {
 
 #[derive(Args, Debug)]
 struct ChatArgs {
-    /// Model file path, catalog id, or file name inside the models directory.
+    /// Model file (GGUF, SafeTensors) or Hugging Face model directory, catalog id, or file name inside the models directory.
     model: String,
     #[arg(long)]
     system: Option<String>,
@@ -611,7 +640,7 @@ struct ChatArgs {
 
 #[derive(Args, Debug)]
 struct BenchArgs {
-    /// Model file path, catalog id, or file name inside the models directory.
+    /// Model file (GGUF, SafeTensors) or Hugging Face model directory, catalog id, or file name inside the models directory.
     model: String,
     #[arg(long, default_value = "The capital of France is")]
     prompt: String,
@@ -754,12 +783,12 @@ fn is_slow_bruteforce_target(target: GgmlType) -> bool {
 
 fn resolve_model(arg: &str, models_dir: &Path) -> Result<PathBuf> {
     let direct = PathBuf::from(arg);
-    if direct.is_file() {
+    if direct.is_file() || direct.is_dir() {
         return Ok(direct);
     }
     if let Some(entry) = registry::find(arg) {
         let p = registry::model_path(models_dir, entry);
-        if p.is_file() {
+        if p.is_file() || p.is_dir() {
             return Ok(p);
         }
         bail!(
@@ -770,11 +799,11 @@ fn resolve_model(arg: &str, models_dir: &Path) -> Result<PathBuf> {
         );
     }
     let in_dir = models_dir.join(arg);
-    if in_dir.is_file() {
+    if in_dir.is_file() || in_dir.is_dir() {
         return Ok(in_dir);
     }
     bail!(
-        "model '{arg}' not found: not an existing file and not a known catalog id (run `loki models`)"
+        "model '{arg}' not found: not an existing model file or Hugging Face model directory, and not a known catalog id (run `loki models`)"
     )
 }
 
@@ -797,9 +826,7 @@ fn reject_explicit_gpu_layers_for_qwen4exp(
     if !explicit || layers == GpuLayers::Fixed(0) {
         return Ok(());
     }
-    let arch = loki::gguf::GgufFile::open(path)
-        .ok()
-        .and_then(|gguf| gguf.architecture().map(str::to_string));
+    let arch = loki::formats::architecture_of(path);
     explicit_gpu_layers_guard(arch.as_deref(), explicit, layers)
 }
 
@@ -830,9 +857,13 @@ fn load_model(path: &Path, ctx: Option<usize>, rt: RuntimeFlags, announce: bool)
             moe_expert_cache_mib: rt.moe_expert_cache_mib,
             moe_expert_format: rt.moe_expert_format,
             moe_fast_path: rt.moe_fast_path,
+            max_materialize_bytes: rt.max_materialize_bytes,
         },
     )
     .with_context(|| format!("failed to load {}", path.display()))?;
+    for warning in &engine.info().warnings {
+        eprintln!("warning: {warning}");
+    }
     if announce {
         let info = engine.info();
         let mut extra = format!(", speculative {}", info.speculative);
@@ -1020,6 +1051,7 @@ async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Resu
         moe_expert_cache_mib: rt.moe_expert_cache_mib,
         moe_expert_format: rt.moe_expert_format,
         moe_fast_path: rt.moe_fast_path,
+        max_materialize_bytes: rt.max_materialize_bytes,
     };
     serve::serve(config).await
 }
@@ -1134,6 +1166,62 @@ fn cmd_devices(args: DevicesArgs) -> Result<()> {
                 a.name, a.backend, a.device_type, a.vendor, a.device, a.driver, a.driver_info
             );
         }
+    }
+    Ok(())
+}
+
+fn cmd_inspect(args: InspectArgs, models_dir: &Path) -> Result<()> {
+    let path = resolve_model(&args.model, models_dir)?;
+    let report = loki::formats::inspect(&path)
+        .with_context(|| format!("failed to inspect {}", path.display()))?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    let container = if report.container != report.format {
+        format!(" ({})", report.container)
+    } else {
+        String::new()
+    };
+    println!("Format: {}{container}", report.format);
+    println!("Path: {}", report.path);
+    if let Some(arch) = &report.architecture {
+        println!("Architecture: {arch}");
+    }
+    if let Some(name) = &report.name {
+        println!("Name: {name}");
+    }
+    println!(
+        "Tensors: {} ({} params, {} bytes)",
+        report.tensor_count,
+        format_params(report.total_params),
+        report.total_tensor_bytes
+    );
+    if !report.dtypes.is_empty() {
+        let dtypes: Vec<String> = report
+            .dtypes
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect();
+        println!("Dtypes: {}", dtypes.join(", "));
+    }
+    if !report.shards.is_empty() {
+        let shards: Vec<String> = report
+            .shards
+            .iter()
+            .map(|s| format!("{} ({} bytes, {} tensors)", s.file, s.bytes, s.tensors))
+            .collect();
+        println!("Shards: {}", shards.join("; "));
+    }
+    if !report.resources.is_empty() {
+        println!("Resources: {}", report.resources.join(", "));
+    }
+    println!("Loadable: {}", if report.loadable { "yes" } else { "no" });
+    if let Some(hint) = &report.hint {
+        println!("Hint: {hint}");
+    }
+    for warning in &report.warnings {
+        println!("Warning: {warning}");
     }
     Ok(())
 }
@@ -1535,6 +1623,7 @@ async fn main() -> Result<()> {
         moe_expert_cache_mib: cli.moe_expert_cache_mib,
         moe_expert_format: cli.moe_expert_format.into(),
         moe_fast_path: cli.moe_fast_path.into(),
+        max_materialize_bytes: cli.max_materialize_mib.map(|m| m * 1024 * 1024),
         spec: SpecArgs::off(),
     };
     // Speculative flags are only validated/resolved for commands that load a
@@ -1560,6 +1649,7 @@ async fn main() -> Result<()> {
         Commands::Models(args) => cmd_models(args, &models_dir),
         Commands::Devices(args) => cmd_devices(args),
         Commands::Info(args) => cmd_info(args, &models_dir, rt),
+        Commands::Inspect(args) => cmd_inspect(args, &models_dir),
         Commands::Tokenize(args) => cmd_tokenize(args, &models_dir, rt),
         Commands::Chat(args) => cmd_chat(args, &models_dir, resolve(&rt)?),
         Commands::Bench(args) => cmd_bench(args, &models_dir, resolve(&rt)?),

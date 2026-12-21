@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/loki-gguf",
+    "crates/loki-formats",
     "crates/loki-tokenizer",
     "crates/loki-engine",
     "crates/loki-io",
@@ -20,6 +21,7 @@ repository = "https://github.com/loki-infer/loki"
 
 [workspace.dependencies]
 loki-gguf = { path = "crates/loki-gguf", version = "0.1.0" }
+loki-formats = { path = "crates/loki-formats", version = "0.1.0" }
 loki-tokenizer = { path = "crates/loki-tokenizer", version = "0.1.0" }
 loki-engine = { path = "crates/loki-engine", version = "0.1.0" }
 loki-io = { path = "crates/loki-io", version = "0.1.0" }

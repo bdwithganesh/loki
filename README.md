@@ -17,11 +17,11 @@ One native binary. No Python, Node, C++ runtime, or vendor GPU SDK.
 
 ---
 
-**Loki** runs dense and mixture-of-experts (MoE) transformer models from **GGUF** files on
-consumer hardware. It executes the whole forward pass in Rust — on the CPU with runtime-dispatched
-**AVX-512 / AVX2+FMA** kernels, and on the GPU through **wgpu + WGSL** compute shaders (Vulkan on
-Windows) — then serves the model through **OpenAI- and Anthropic-compatible** HTTP APIs plus
-local-inference endpoints.
+**Loki** runs dense and mixture-of-experts (MoE) transformer models from **GGUF** files and
+Hugging Face **SafeTensors** directories on consumer hardware. It executes the whole forward pass
+in Rust — on the CPU with runtime-dispatched **AVX-512 / AVX2+FMA** kernels, and on the GPU through
+**wgpu + WGSL** compute shaders (Vulkan on Windows) — then serves the model through **OpenAI- and
+Anthropic-compatible** HTTP APIs plus local-inference endpoints.
 
 Loki is developed on a Windows 11 desktop (Ryzen 9 7950X, 96 GiB DDR5, RTX 4080 16 GB, NVMe Gen5)
 with **native Windows performance as a first-class goal**: unbuffered aligned I/O, an overlapped
@@ -38,6 +38,17 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
 - **Native GGUF** (mmap-backed) with validation — dense **`llama`, `mistral`, `qwen2`, `qwen3`** and
   MoE **`qwen3moe`, `mixtral`**, plus **`qwen4exp`** (Qwen4-35B-A3B, CPU backend). Unsupported
   architectures are rejected with clear errors.
+- **Multi-format loading (`loki-formats`):** Hugging Face **SafeTensors** checkpoints — a single
+  file, indexed shards, or a model directory with `config.json` + tokenizer files — load directly
+  for `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe` and `mixtral` by synthesizing a read-only
+  **virtual GGUF view** (dense weights are zero-copy mmap slices; non-adjacent MoE expert stacking
+  and fused `gate_up_proj` splits materialize within `--max-materialize-mib`, default 16 GiB).
+  GPTQ/AWQ/FP8/bitsandbytes checkpoints, sliding-window attention, non-linear/yarn RoPE scaling,
+  shared experts and non-SiLU activations are rejected clearly. **`loki inspect <file|dir> [--json]`**
+  summarizes GGUF, SafeTensors and HF directories without loading weights; `run`/`chat`/`bench`/
+  `serve`/`info`/`tokenize` accept files or directories. PyTorch `.bin`, legacy-v3 containers, old
+  GGML and ONNX are detected only and planned for later phases — see
+  [`docs/MODEL_FORMATS.md`](docs/MODEL_FORMATS.md).
 - **34 GGML quantization types** on CPU (dequant/dot kernels, AVX-512 with automatic per-type
   AVX2 fallback, scalar fallback), plus a `loki quantize` re-quantizer with single types and mixed
   `q4_k_m`/`q4_k_s`/`q5_k_m`/`q5_k_s`/`q3_k_m`/`q3_k_s` recipes and `--fallback`.
@@ -190,9 +201,14 @@ cargo build --release
 
 # Re-quantize to another GGML type or mixed recipe
 .\target\release\loki.exe quantize qwen2.5-0.5b-instruct --to q4_k_m --fallback q5_0 --output .\models\qwen-q4km.gguf
+
+# Inspect a model header and run a Hugging Face SafeTensors directory directly
+.\target\release\loki.exe inspect .\models\hf-model --json
+.\target\release\loki.exe run .\models\hf-model --prompt "The capital of France is" --max-tokens 32 --temperature 0
 ```
 
-Local GGUF paths work too (`loki run .\models\model.gguf ...`), and `--models-dir DIR` /
+Local GGUF paths, SafeTensors files and Hugging Face model directories all work
+(`loki run .\models\model.gguf ...` or `loki run .\models\hf-model ...`), and `--models-dir DIR` /
 `LOKI_MODELS_DIR` changes the model directory. On Linux/macOS use `./target/release/loki`.
 See [`packaging/`](packaging/) and [`docs/PACKAGING.md`](docs/PACKAGING.md) for native
 installers (Windows ZIP/MSI/NSIS, Linux `.tar.gz`/`.deb`/`.rpm`, macOS `.pkg`/`.dmg` packaging
@@ -221,7 +237,8 @@ Also supported: SSE streaming (`"stream": true`), OpenAI `/v1/completions`, Anth
 --prompt-cache-dir DIR      --slot-save-path DIR
 --kv-page-dir DIR           --kv-pool-mib MIB              --kv-page-kib KIB
 --moe-expert-cache-mib MIB  --moe-expert-format auto|raw|f16|f32|q8_0
---moe-fast-path auto|off    --max-concurrency N            --api-key SECRET
+--moe-fast-path auto|off    --max-materialize-mib MIB
+--max-concurrency N         --api-key SECRET
 ```
 
 Full endpoint/flag/status-code reference: [`docs/REFERENCE.md`](docs/REFERENCE.md).
@@ -244,7 +261,8 @@ flowchart LR
 
 | Crate | Role |
 |---|---|
-| `loki-gguf` | GGUF parser/builder, quantization encode/decode/dot kernels (AVX-512, AVX2, scalar) |
+| `loki-gguf` | GGUF parser/builder, virtual GGUF backing, streaming writer, quantization encode/decode/dot kernels (AVX-512, AVX2, scalar) |
+| `loki-formats` | format detection/inspection, SafeTensors reader (single/sharded/HF dir), HF config/tensor/tokenizer → virtual GGUF synthesis |
 | `loki-tokenizer` | BPE (`gpt2`) and SentencePiece (`llama`) tokenizer + streaming decoder |
 | `loki-engine` | model config/validation, CPU/GPU forward pass, MoE runtime, KV cache, paged KV, sampler, grammar, speculative decoding |
 | `loki-io` | 4 KiB block I/O engine: aligned buffers, unbuffered files, wave batching, Windows IOCP/overlapped backend |
@@ -258,6 +276,7 @@ flowchart LR
 | Document | What's inside |
 |---|---|
 | [`docs/REFERENCE.md`](docs/REFERENCE.md) | Detailed feature, CLI, server API, and verification reference |
+| [`docs/MODEL_FORMATS.md`](docs/MODEL_FORMATS.md) | Multi-format support matrix, SafeTensors/HF direct loading, virtual GGUF view, config/tensor/tokenizer mapping, limits, planned phases |
 | [`docs/PORTING.md`](docs/PORTING.md) | Architecture mapping, supported features/limits, full verification history |
 | [`docs/MOE_GPU.md`](docs/MOE_GPU.md) | GPU MoE routing, raw expert cache, complete + layer-pinned partial fast paths, benchmarks, limits |
 | [`docs/MOE_PHASE2C_DESIGN.md`](docs/MOE_PHASE2C_DESIGN.md) | Phase 2C-1 layer-pinned partial fast path design and implementation record |
@@ -276,7 +295,7 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 627 unit/integration + 2 doctests = 629 tests (2 ignored helpers; qwen4exp real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (95 GPU skip lines)
+cargo test --workspace          # 673 unit/integration + 2 doctests = 675 tests (2 ignored helpers; qwen4exp real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (99 skip lines)
 LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior
 cargo build --release -p loki-cli
 ```
@@ -291,9 +310,11 @@ GPU tests run on the real adapter when available and print skip messages when no
   been built/tested here yet.
 - **Models:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral` and `qwen4exp`
   (Qwen4-35B-A3B, CPU backend only) are supported. Additional MoE architectures need dedicated
-  adapters, and non-GGUF checkpoints need conversion or native loaders. For `qwen4exp`, GPU/hybrid
-  execution, MTP/next-token drafting, paged KV, snapshots, int8 KV and vision are deferred; those
-  options are rejected cleanly at load. No real large MoE checkpoint benchmarks are claimed beyond
+  adapters. SafeTensors / Hugging Face directories for the six dense/MoE architectures load
+  directly; PyTorch `.bin`, legacy-v3 containers, old GGML and ONNX are detected only (inspect or
+  conversion support is planned — see [`docs/MODEL_FORMATS.md`](docs/MODEL_FORMATS.md)). For
+  `qwen4exp`, GPU/hybrid execution, MTP/next-token drafting, paged KV, snapshots, int8 KV and
+  vision are deferred; those options are rejected cleanly at load. No real large MoE checkpoint benchmarks are claimed beyond
   the measured CPU numbers in [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md); other GPU MoE
   numbers are from deterministic synthetic fixtures.
 - **MoE fast path** runs all layers device-routed when the complete expert keyspace is resident in

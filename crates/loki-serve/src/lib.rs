@@ -252,6 +252,7 @@ pub fn load_engine(
             moe_expert_cache_mib: None,
             moe_expert_format: loki_engine::MoeExpertFormat::Auto,
             moe_fast_path: loki_engine::MoeFastPath::Auto,
+            max_materialize_bytes: None,
         },
     )
 }
@@ -289,6 +290,7 @@ mod tests {
             moe_expert_cache_mib: None,
             moe_expert_format: loki_engine::MoeExpertFormat::Auto,
             moe_fast_path: loki_engine::MoeFastPath::Auto,
+            max_materialize_bytes: None,
         })
     }
 
@@ -583,6 +585,7 @@ mod tests {
             moe_expert_cache_mib: None,
             moe_expert_format: loki_engine::MoeExpertFormat::Auto,
             moe_fast_path: loki_engine::MoeFastPath::Auto,
+            max_materialize_bytes: None,
         }
     }
 
@@ -618,6 +621,7 @@ mod tests {
             moe_expert_cache_mib: None,
             moe_expert_format: loki_engine::MoeExpertFormat::Auto,
             moe_fast_path: loki_engine::MoeFastPath::Auto,
+            max_materialize_bytes: None,
         };
         let engine = Engine::load(&model, options).unwrap();
         let cfg = ServerConfig {
@@ -772,6 +776,7 @@ mod tests {
             moe_expert_cache_mib: None,
             moe_expert_format: loki_engine::MoeExpertFormat::Auto,
             moe_fast_path: loki_engine::MoeFastPath::Auto,
+            max_materialize_bytes: None,
         };
         let cpu_engine = Engine::load(&model, cpu_options).unwrap();
         let cpu_cfg = ServerConfig {
@@ -807,6 +812,8 @@ mod tests {
         assert_eq!(v["total_slots"], 1);
         assert_eq!(v["kv_type"], "f16");
         assert_eq!(v["moe_fast_path"], "auto");
+        assert_eq!(v["format"], "gguf");
+        assert_eq!(v["warnings"], serde_json::json!([]));
 
         // Paged GPU engine: /props includes kv_paging counters. Skips cleanly
         // when no GPU adapter is available.
@@ -830,6 +837,7 @@ mod tests {
             moe_expert_cache_mib: None,
             moe_expert_format: loki_engine::MoeExpertFormat::Auto,
             moe_fast_path: loki_engine::MoeFastPath::Auto,
+            max_materialize_bytes: None,
         };
         match Engine::load(&model, gpu_options) {
             Ok(gpu_engine) => {
@@ -1071,6 +1079,7 @@ mod tests {
             moe_expert_cache_mib: Some(1),
             moe_expert_format: loki_engine::MoeExpertFormat::Auto,
             moe_fast_path: loki_engine::MoeFastPath::Auto,
+            max_materialize_bytes: None,
         };
 
         // CPU MoE engine: /props has no moe_cache (and no kv_paging).
@@ -1084,6 +1093,7 @@ mod tests {
             moe_expert_cache_mib: None,
             moe_expert_format: loki_engine::MoeExpertFormat::Auto,
             moe_fast_path: loki_engine::MoeFastPath::Auto,
+            max_materialize_bytes: None,
             ..config_for_test(&model, Device::Cpu)
         };
         let cpu_state = AppState::new(cpu_cfg);
@@ -1135,6 +1145,7 @@ mod tests {
                     moe_expert_cache_mib: Some(1),
                     moe_expert_format: loki_engine::MoeExpertFormat::Auto,
                     moe_fast_path: loki_engine::MoeFastPath::Auto,
+                    max_materialize_bytes: None,
                     ..config_for_test(&model, Device::Gpu)
                 };
                 let gpu_state = AppState::new(gpu_cfg);
@@ -1216,6 +1227,7 @@ mod tests {
                     moe_expert_cache_mib: Some(1),
                     moe_expert_format: loki_engine::MoeExpertFormat::Auto,
                     moe_fast_path: loki_engine::MoeFastPath::Auto,
+                    max_materialize_bytes: None,
                     ..config_for_test(&model, Device::Gpu)
                 };
                 let partial_state = AppState::new(partial_cfg);
@@ -1309,6 +1321,7 @@ mod tests {
             moe_expert_cache_mib: Some(1),
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: loki_engine::MoeFastPath::Auto,
+            max_materialize_bytes: None,
         };
         let engine = Engine::load(&model, options).expect("raw MoE engine load");
         let stats = engine
@@ -1326,6 +1339,7 @@ mod tests {
             moe_expert_cache_mib: Some(1),
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: loki_engine::MoeFastPath::Auto,
+            max_materialize_bytes: None,
             ..config_for_test(&model, Device::Gpu)
         };
         let state = AppState::new(cfg);

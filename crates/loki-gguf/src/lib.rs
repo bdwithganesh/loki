@@ -8,6 +8,7 @@ mod quant_simd;
 mod quant_simd_avx512;
 pub mod quant_tables;
 pub mod quantize;
+pub mod stream;
 
 pub use builder::GgufBuilder;
 pub use quant::{
@@ -18,6 +19,7 @@ pub use quantize::{
     quantize_gguf, IncompatibleTensor, QuantRecipe, QuantTarget, QuantizeOptions, QuantizeReport,
     TensorReport, TensorStatus,
 };
+pub use stream::GgufStreamBuilder;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -83,6 +85,18 @@ pub enum GgufError {
     IncompatibleTensor { name: String, reason: String },
     #[error("invalid alignment: {0}")]
     InvalidAlignment(String),
+    #[error("tensor '{0}' is duplicated")]
+    DuplicateTensor(String),
+    #[error("tensor '{name}' size mismatch: expected {expected} bytes, got {actual}")]
+    VirtualSizeMismatch {
+        name: String,
+        expected: u64,
+        actual: u64,
+    },
+    #[error("tensor '{name}' range is outside its backing buffer")]
+    BackingRange { name: String },
+    #[error("virtual GGUF metadata is missing general.architecture")]
+    MissingArchitecture,
 }
 
 /// A typed GGUF metadata value.
@@ -319,9 +333,100 @@ impl Deref for Storage {
     }
 }
 
-/// A parsed, memory-mapped (or owned) GGUF file.
+/// Read-only byte backing for a GGUF file or for a virtual tensor source
+/// (memory-mapped file or owned buffer). Shared by any number of virtual views.
+pub struct Backing(Storage);
+
+impl Backing {
+    /// Memory-map a non-empty file read-only.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, GgufError> {
+        let file = File::open(path.as_ref())?;
+        let len = file.metadata()?.len();
+        if len == 0 {
+            return Err(GgufError::UnexpectedEof("backing"));
+        }
+        // SAFETY: the mapping is read-only; concurrent external truncation is
+        // undefined behaviour, as with any mmap-based reader.
+        let mmap = unsafe { Mmap::map(&file)? };
+        Ok(Self(Storage::Mmap(mmap)))
+    }
+
+    /// Wrap an owned byte buffer.
+    pub fn from_vec(bytes: Vec<u8>) -> Self {
+        Self(Storage::Owned(bytes))
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for Backing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Backing")
+            .field("len", &self.0.len())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Segment {
+    buffer: u32,
+    offset: u64,
+    len: u64,
+}
+
+enum FileStorage {
+    /// A regular GGUF file: tensor offsets are relative to `data_offset`.
+    Contiguous(Backing),
+    /// A synthesized read-only view: every tensor maps to one segment of one
+    /// caller-owned backing buffer (offsets are absolute in that buffer).
+    Virtual {
+        buffers: Vec<Backing>,
+        segments: Vec<Segment>,
+    },
+}
+
+impl FileStorage {
+    fn backing_bytes(&self) -> u64 {
+        match self {
+            FileStorage::Contiguous(b) => b.len() as u64,
+            FileStorage::Virtual { buffers, .. } => buffers.iter().map(|b| b.len() as u64).sum(),
+        }
+    }
+}
+
+/// One tensor of a virtual GGUF view.
+#[derive(Debug, Clone)]
+pub struct VirtualTensorSpec {
+    pub name: String,
+    /// Dimensions in ggml order: `dims[0]` is the contiguous (row) dimension.
+    pub dims: Vec<u64>,
+    pub ty: GgmlType,
+    pub data: VirtualTensorData,
+}
+
+/// Where a virtual tensor's bytes live.
+#[derive(Debug, Clone)]
+pub enum VirtualTensorData {
+    /// Slice `[offset, offset + len)` of `buffers[buffer]`.
+    Range { buffer: u32, offset: u64, len: u64 },
+    /// Materialized bytes (moved into the virtual view's backing list).
+    Owned(Vec<u8>),
+}
+
+/// A parsed GGUF file: memory-mapped from disk, owned in memory, or a virtual
+/// read-only view synthesized from another model format.
 pub struct GgufFile {
-    storage: Storage,
+    storage: FileStorage,
     version: u32,
     metadata: BTreeMap<String, Value>,
     tensors: Vec<TensorInfo>,
@@ -337,6 +442,7 @@ impl std::fmt::Debug for GgufFile {
             .field("metadata_entries", &self.metadata.len())
             .field("tensors", &self.tensors.len())
             .field("data_offset", &self.data_offset)
+            .field("virtual", &self.is_virtual())
             .finish()
     }
 }
@@ -455,7 +561,7 @@ impl GgufFile {
         let mmap = unsafe { Mmap::map(&file)? };
         let mut gguf = Self::parse(&mmap)?;
         // Keep the mapping alive by re-wrapping it as the storage.
-        gguf.storage = Storage::Mmap(mmap);
+        gguf.storage = FileStorage::Contiguous(Backing(Storage::Mmap(mmap)));
         Ok(gguf)
     }
 
@@ -463,9 +569,124 @@ impl GgufFile {
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, GgufError> {
         Self::parse(&bytes).map(|mut g| {
             // Parse borrowed from `bytes`, then move ownership in.
-            g.storage = Storage::Owned(bytes);
+            g.storage = FileStorage::Contiguous(Backing(Storage::Owned(bytes)));
             g
         })
+    }
+
+    /// Synthesize a read-only GGUF view from arbitrary backing buffers and
+    /// tensor segments. Existing GGUF parsing and its validation are
+    /// unchanged; this constructor validates its own invariants up front.
+    pub fn from_virtual(
+        buffers: Vec<Backing>,
+        metadata: BTreeMap<String, Value>,
+        tensors: Vec<VirtualTensorSpec>,
+    ) -> Result<Self, GgufError> {
+        if metadata.len() > 1_000_000 {
+            return Err(GgufError::TooManyEntries(metadata.len() as u64));
+        }
+        if tensors.len() > 10_000_000 {
+            return Err(GgufError::TooManyEntries(tensors.len() as u64));
+        }
+        if !metadata
+            .get("general.architecture")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Err(GgufError::MissingArchitecture);
+        }
+        let mut buffers = buffers;
+        let mut infos = Vec::with_capacity(tensors.len());
+        let mut segments: Vec<Segment> = Vec::with_capacity(tensors.len());
+        let mut index: HashMap<String, usize> = HashMap::with_capacity(tensors.len());
+        for spec in tensors {
+            if index.contains_key(&spec.name) {
+                return Err(GgufError::DuplicateTensor(spec.name));
+            }
+            if spec.dims.is_empty() || spec.dims.len() > 8 || spec.dims.iter().any(|&d| d == 0) {
+                return Err(GgufError::BadTensorShape(spec.name));
+            }
+            let mut numel: u64 = 1;
+            for &d in &spec.dims {
+                numel = numel
+                    .checked_mul(d)
+                    .ok_or_else(|| GgufError::BadTensorShape(spec.name.clone()))?;
+            }
+            let expected = tensor_byte_len(spec.ty, numel)?;
+            let (segment, actual) = match spec.data {
+                VirtualTensorData::Range {
+                    buffer,
+                    offset,
+                    len,
+                } => {
+                    let Some(buf) = buffers.get(buffer as usize) else {
+                        return Err(GgufError::BackingRange { name: spec.name });
+                    };
+                    let end = offset
+                        .checked_add(len)
+                        .ok_or_else(|| GgufError::BackingRange {
+                            name: spec.name.clone(),
+                        })?;
+                    if end > buf.len() as u64 {
+                        return Err(GgufError::BackingRange { name: spec.name });
+                    }
+                    (
+                        Segment {
+                            buffer,
+                            offset,
+                            len,
+                        },
+                        len,
+                    )
+                }
+                VirtualTensorData::Owned(bytes) => {
+                    let len = bytes.len() as u64;
+                    let buffer = u32::try_from(buffers.len())
+                        .map_err(|_| GgufError::TooManyEntries(buffers.len() as u64))?;
+                    buffers.push(Backing::from_vec(bytes));
+                    (
+                        Segment {
+                            buffer,
+                            offset: 0,
+                            len,
+                        },
+                        len,
+                    )
+                }
+            };
+            if actual != expected {
+                return Err(GgufError::VirtualSizeMismatch {
+                    name: spec.name,
+                    expected,
+                    actual,
+                });
+            }
+            let idx = infos.len();
+            index.insert(spec.name.clone(), idx);
+            segments.push(segment);
+            infos.push(TensorInfo {
+                name: spec.name,
+                dims: spec.dims,
+                ty: spec.ty,
+                offset: idx as u64,
+                numel,
+                byte_len: expected,
+            });
+        }
+        Ok(Self {
+            storage: FileStorage::Virtual { buffers, segments },
+            version: 3,
+            metadata,
+            tensors: infos,
+            index,
+            data_offset: 0,
+            alignment: 1,
+        })
+    }
+
+    /// True when this view was synthesized by [`GgufFile::from_virtual`].
+    pub fn is_virtual(&self) -> bool {
+        matches!(self.storage, FileStorage::Virtual { .. })
     }
 
     fn parse(bytes: &[u8]) -> Result<Self, GgufError> {
@@ -569,7 +790,7 @@ impl GgufFile {
         }
 
         Ok(Self {
-            storage: Storage::Owned(Vec::new()),
+            storage: FileStorage::Contiguous(Backing::from_vec(Vec::new())),
             version,
             metadata,
             tensors,
@@ -587,9 +808,10 @@ impl GgufFile {
         self.alignment
     }
 
-    /// Total size in bytes of the mapped/owned file storage backing this GGUF.
+    /// Total size in bytes of the mapped/owned file storage backing this GGUF,
+    /// or the sum of backing buffer bytes for a virtual view.
     pub fn file_len(&self) -> u64 {
-        self.storage.len() as u64
+        self.storage.backing_bytes()
     }
 
     pub fn data_offset(&self) -> usize {
@@ -691,20 +913,60 @@ impl GgufFile {
     }
 
     pub fn tensor_bytes_of(&self, info: &TensorInfo) -> Result<&[u8], GgufError> {
-        let offset = usize::try_from(info.offset)
-            .map_err(|_| GgufError::BadTensorShape(info.name.clone()))?;
-        let len = usize::try_from(info.byte_len)
-            .map_err(|_| GgufError::BadTensorShape(info.name.clone()))?;
-        let start = self
-            .data_offset
-            .checked_add(offset)
-            .ok_or_else(|| GgufError::BadTensorShape(info.name.clone()))?;
-        let end = start
-            .checked_add(len)
-            .ok_or_else(|| GgufError::BadTensorShape(info.name.clone()))?;
-        self.storage
-            .get(start..end)
-            .ok_or_else(|| GgufError::BadTensorShape(info.name.clone()))
+        match &self.storage {
+            FileStorage::Contiguous(backing) => {
+                let offset = usize::try_from(info.offset)
+                    .map_err(|_| GgufError::BadTensorShape(info.name.clone()))?;
+                let len = usize::try_from(info.byte_len)
+                    .map_err(|_| GgufError::BadTensorShape(info.name.clone()))?;
+                let start = self
+                    .data_offset
+                    .checked_add(offset)
+                    .ok_or_else(|| GgufError::BadTensorShape(info.name.clone()))?;
+                let end = start
+                    .checked_add(len)
+                    .ok_or_else(|| GgufError::BadTensorShape(info.name.clone()))?;
+                backing
+                    .as_slice()
+                    .get(start..end)
+                    .ok_or_else(|| GgufError::BadTensorShape(info.name.clone()))
+            }
+            FileStorage::Virtual { buffers, segments } => {
+                let idx = usize::try_from(info.offset)
+                    .map_err(|_| GgufError::BadTensorShape(info.name.clone()))?;
+                let seg = segments.get(idx).ok_or_else(|| GgufError::BackingRange {
+                    name: info.name.clone(),
+                })?;
+                if seg.len != info.byte_len {
+                    return Err(GgufError::BackingRange {
+                        name: info.name.clone(),
+                    });
+                }
+                let backing =
+                    buffers
+                        .get(seg.buffer as usize)
+                        .ok_or_else(|| GgufError::BackingRange {
+                            name: info.name.clone(),
+                        })?;
+                let start = usize::try_from(seg.offset).map_err(|_| GgufError::BackingRange {
+                    name: info.name.clone(),
+                })?;
+                let len = usize::try_from(seg.len).map_err(|_| GgufError::BackingRange {
+                    name: info.name.clone(),
+                })?;
+                let end = start
+                    .checked_add(len)
+                    .ok_or_else(|| GgufError::BackingRange {
+                        name: info.name.clone(),
+                    })?;
+                backing
+                    .as_slice()
+                    .get(start..end)
+                    .ok_or_else(|| GgufError::BackingRange {
+                        name: info.name.clone(),
+                    })
+            }
+        }
     }
 
     /// Dequantize a full tensor to f32.
@@ -934,5 +1196,433 @@ mod tests {
         let mut b = GgufBuilder::new();
         b.add_tensor("huge", &[u64::MAX, 2], GgmlType::F16, Vec::new());
         assert!(matches!(b.build(), Err(GgufError::BadTensorShape(_))));
+    }
+
+    fn virtual_metadata(arch: &str) -> BTreeMap<String, Value> {
+        let mut md = BTreeMap::new();
+        md.insert(
+            "general.architecture".to_string(),
+            Value::String(arch.to_string()),
+        );
+        md.insert("general.name".to_string(), Value::String("virtual".into()));
+        md.insert(format!("{arch}.block_count"), Value::U32(1));
+        md
+    }
+
+    #[test]
+    fn virtual_view_matches_contiguous_gguf_semantics() {
+        // Build an equivalent contiguous GGUF with the builder, then a virtual
+        // view over separate backing buffers and compare every accessor.
+        let f32_a: Vec<f32> = (0..12).map(|i| i as f32 * 0.5).collect();
+        let f32_a_bytes: Vec<u8> = f32_a.iter().flat_map(|v| v.to_le_bytes()).collect();
+        // 2x3 f32 matrix in ggml order [ne0=2, ne1=3] (3 rows of 2 f32).
+        let f32_b: Vec<f32> = (0..6).map(|i| (i as f32) - 2.0).collect();
+        let f32_b_bytes: Vec<u8> = f32_b.iter().flat_map(|v| v.to_le_bytes()).collect();
+        // 64 f32 values -> Q8_0 (2 blocks, 68 bytes).
+        let q8_src: Vec<f32> = (0..64).map(|i| ((i as f32) - 31.5) * 0.125).collect();
+        let q8_bytes = crate::quant_convert::encode_f32(&q8_src, GgmlType::Q8_0).unwrap();
+
+        let mut b = GgufBuilder::new();
+        for (k, v) in virtual_metadata("llama") {
+            b.add_metadata(k, v);
+        }
+        b.add_metadata(
+            "custom.array",
+            Value::Array {
+                ty: 6,
+                values: vec![Value::F32(1.0), Value::F32(2.0)],
+            },
+        );
+        b.add_tensor("a", &[12], GgmlType::F32, f32_a_bytes.clone());
+        b.add_tensor("b", &[2, 3], GgmlType::F32, f32_b_bytes.clone());
+        b.add_tensor("q", &[64], GgmlType::Q8_0, q8_bytes.clone());
+        let contiguous = GgufFile::from_bytes(b.build().unwrap()).unwrap();
+
+        // Virtual view: buffer 0 holds tensor `a` plus an unrelated prefix; buffer 1
+        // is a memory-mapped temp file holding `b` and `q` back to back.
+        let prefix = [0xAAu8; 5];
+        let mut buf0 = prefix.to_vec();
+        buf0.extend_from_slice(&f32_a_bytes);
+        let tmp = std::env::temp_dir().join(format!("loki-virtual-{}.bin", std::process::id()));
+        let mut file_bytes = Vec::new();
+        file_bytes.extend_from_slice(&f32_b_bytes);
+        file_bytes.extend_from_slice(&q8_bytes);
+        std::fs::write(&tmp, &file_bytes).unwrap();
+        let mapped = Backing::open(&tmp).unwrap();
+        std::fs::remove_file(&tmp).unwrap();
+
+        let mut md = virtual_metadata("llama");
+        md.insert(
+            "custom.array".to_string(),
+            Value::Array {
+                ty: 6,
+                values: vec![Value::F32(1.0), Value::F32(2.0)],
+            },
+        );
+        let virtual_view = GgufFile::from_virtual(
+            vec![Backing::from_vec(buf0), mapped],
+            md,
+            vec![
+                VirtualTensorSpec {
+                    name: "a".into(),
+                    dims: vec![12],
+                    ty: GgmlType::F32,
+                    data: VirtualTensorData::Range {
+                        buffer: 0,
+                        offset: prefix.len() as u64,
+                        len: f32_a_bytes.len() as u64,
+                    },
+                },
+                VirtualTensorSpec {
+                    name: "b".into(),
+                    dims: vec![2, 3],
+                    ty: GgmlType::F32,
+                    data: VirtualTensorData::Range {
+                        buffer: 1,
+                        offset: 0,
+                        len: f32_b_bytes.len() as u64,
+                    },
+                },
+                VirtualTensorSpec {
+                    name: "q".into(),
+                    dims: vec![64],
+                    ty: GgmlType::Q8_0,
+                    data: VirtualTensorData::Range {
+                        buffer: 1,
+                        offset: f32_b_bytes.len() as u64,
+                        len: q8_bytes.len() as u64,
+                    },
+                },
+            ],
+        )
+        .unwrap();
+
+        assert!(virtual_view.is_virtual());
+        assert!(!contiguous.is_virtual());
+        assert_eq!(virtual_view.version(), 3);
+        assert_eq!(virtual_view.alignment(), 1);
+        assert_eq!(virtual_view.data_offset(), 0);
+        assert_eq!(
+            virtual_view.file_len(),
+            (prefix.len() + f32_a_bytes.len() + f32_b_bytes.len() + q8_bytes.len()) as u64
+        );
+        assert_eq!(virtual_view.metadata(), contiguous.metadata());
+        assert_eq!(virtual_view.architecture(), Some("llama"));
+        assert_eq!(virtual_view.arch_u32("block_count"), Some(1));
+        assert_eq!(
+            virtual_view.tensor_names().collect::<Vec<_>>(),
+            contiguous.tensor_names().collect::<Vec<_>>()
+        );
+
+        for name in ["a", "b", "q"] {
+            let v = virtual_view.tensor(name).unwrap();
+            let c = contiguous.tensor(name).unwrap();
+            assert_eq!(v.dims, c.dims);
+            assert_eq!(v.ty, c.ty);
+            assert_eq!(v.numel, c.numel);
+            assert_eq!(v.byte_len, c.byte_len);
+            assert_eq!(v.rows(), c.rows());
+            assert_eq!(v.cols(), c.cols());
+            assert_eq!(
+                virtual_view.tensor_bytes(name).unwrap(),
+                contiguous.tensor_bytes(name).unwrap()
+            );
+            assert_eq!(
+                virtual_view.tensor_bytes_of(v).unwrap(),
+                contiguous.tensor_bytes_of(c).unwrap()
+            );
+            assert_eq!(
+                virtual_view.tensor_f32(name).unwrap(),
+                contiguous.tensor_f32(name).unwrap()
+            );
+        }
+        for row in 0..3 {
+            assert_eq!(
+                virtual_view.tensor_row_f32("b", row).unwrap(),
+                contiguous.tensor_row_f32("b", row).unwrap()
+            );
+        }
+        let (vi, vb, vr, vc) = virtual_view.matrix("b").unwrap();
+        let (ci, cb, cr, cc) = contiguous.matrix("b").unwrap();
+        assert_eq!((vi.dims.clone(), vr, vc), (ci.dims.clone(), cr, cc));
+        assert_eq!(vb, cb);
+        // Q8_0 matrix/row through the virtual path.
+        assert_eq!(virtual_view.tensor_row_f32("q", 0).unwrap().len(), 64);
+        assert!(matches!(
+            virtual_view.matrix("a"),
+            Err(GgufError::NotMatrix(_))
+        ));
+        assert!(matches!(
+            virtual_view.tensor_bytes("missing"),
+            Err(GgufError::TensorNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn virtual_view_accepts_owned_payloads_and_quant_rows() {
+        // Owned tensor data lives in implicit backing buffers; rows/matrix on a
+        // Q4_0 2-D matrix still dequantize through the shared path.
+        let src: Vec<f32> = (0..64).map(|i| ((i as f32) - 20.0) * 0.25).collect();
+        let q4 = crate::quant_convert::encode_f32(&src, GgmlType::Q4_0).unwrap();
+        let mut md = BTreeMap::new();
+        md.insert(
+            "general.architecture".to_string(),
+            Value::String("qwen2".into()),
+        );
+        let f = GgufFile::from_virtual(
+            Vec::new(),
+            md,
+            vec![
+                VirtualTensorSpec {
+                    name: "m".into(),
+                    dims: vec![32, 2],
+                    ty: GgmlType::Q4_0,
+                    data: VirtualTensorData::Owned(q4.clone()),
+                },
+                VirtualTensorSpec {
+                    name: "v".into(),
+                    dims: vec![2],
+                    ty: GgmlType::F32,
+                    data: VirtualTensorData::Owned(8u64.to_le_bytes().to_vec()),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(f.file_len(), (q4.len() + 8) as u64);
+        assert_eq!(f.tensor_bytes("m").unwrap(), &q4[..]);
+        let row0 = f.tensor_row_f32("m", 0).unwrap();
+        let row1 = f.tensor_row_f32("m", 1).unwrap();
+        assert_eq!(row0.len(), 32);
+        assert_eq!(row1.len(), 32);
+        let reference = dequantize_tensor(GgmlType::Q4_0, &q4, 64).unwrap();
+        assert_eq!(row0, reference[..32]);
+        assert_eq!(row1, reference[32..]);
+        let (_, bytes, rows, cols) = f.matrix("m").unwrap();
+        assert_eq!((rows, cols, bytes.len()), (2, 32, q4.len()));
+        assert!(matches!(
+            f.tensor_row_f32("m", 2),
+            Err(GgufError::BadTensorShape(_))
+        ));
+    }
+
+    #[test]
+    fn virtual_view_validation_errors() {
+        let md = virtual_metadata("llama");
+        // Missing/blank architecture.
+        let mut no_arch = md.clone();
+        no_arch.remove("general.architecture");
+        assert!(matches!(
+            GgufFile::from_virtual(Vec::new(), no_arch, Vec::new()),
+            Err(GgufError::MissingArchitecture)
+        ));
+        let mut empty_arch = md.clone();
+        empty_arch.insert(
+            "general.architecture".to_string(),
+            Value::String(String::new()),
+        );
+        assert!(matches!(
+            GgufFile::from_virtual(Vec::new(), empty_arch, Vec::new()),
+            Err(GgufError::MissingArchitecture)
+        ));
+
+        // Duplicate tensor names.
+        let owned = |name: &str| VirtualTensorSpec {
+            name: name.into(),
+            dims: vec![4],
+            ty: GgmlType::F32,
+            data: VirtualTensorData::Owned(vec![0u8; 16]),
+        };
+        assert!(matches!(
+            GgufFile::from_virtual(Vec::new(), md.clone(), vec![owned("x"), owned("x")]),
+            Err(GgufError::DuplicateTensor(n)) if n == "x"
+        ));
+
+        // Payload size mismatch (owned).
+        assert!(matches!(
+            GgufFile::from_virtual(
+                Vec::new(),
+                md.clone(),
+                vec![VirtualTensorSpec {
+                    name: "x".into(),
+                    dims: vec![4],
+                    ty: GgmlType::F32,
+                    data: VirtualTensorData::Owned(vec![0u8; 15]),
+                }]
+            ),
+            Err(GgufError::VirtualSizeMismatch {
+                expected: 16,
+                actual: 15,
+                ..
+            })
+        ));
+
+        // Range bounds: buffer index out of range, offset+len overflow, end past buffer.
+        let backing = Backing::from_vec(vec![0u8; 16]);
+        for data in [
+            VirtualTensorData::Range {
+                buffer: 1,
+                offset: 0,
+                len: 16,
+            },
+            VirtualTensorData::Range {
+                buffer: 0,
+                offset: u64::MAX,
+                len: 1,
+            },
+            VirtualTensorData::Range {
+                buffer: 0,
+                offset: 8,
+                len: 16,
+            },
+        ] {
+            assert!(matches!(
+                GgufFile::from_virtual(
+                    vec![Backing::from_vec(vec![0u8; 16])],
+                    md.clone(),
+                    vec![VirtualTensorSpec {
+                        name: "x".into(),
+                        dims: vec![4],
+                        ty: GgmlType::F32,
+                        data,
+                    }]
+                ),
+                Err(GgufError::BackingRange { .. })
+            ));
+        }
+        // A valid slice at the exact end of a buffer succeeds, the buffer prefix/suffix
+        // stays untouched.
+        let ok = GgufFile::from_virtual(
+            vec![backing],
+            md.clone(),
+            vec![VirtualTensorSpec {
+                name: "x".into(),
+                dims: vec![2],
+                ty: GgmlType::F32,
+                data: VirtualTensorData::Range {
+                    buffer: 0,
+                    offset: 8,
+                    len: 8,
+                },
+            }],
+        )
+        .unwrap();
+        assert_eq!(ok.tensor_bytes("x").unwrap(), &[0u8; 8]);
+
+        // Shape errors: zero dims, >8 dims, overflowing numel.
+        for dims in [vec![], vec![0], vec![1; 9], vec![u64::MAX, 2]] {
+            assert!(matches!(
+                GgufFile::from_virtual(
+                    Vec::new(),
+                    md.clone(),
+                    vec![VirtualTensorSpec {
+                        name: "bad".into(),
+                        dims,
+                        ty: GgmlType::F32,
+                        data: VirtualTensorData::Owned(Vec::new()),
+                    }]
+                ),
+                Err(GgufError::BadTensorShape(_))
+            ));
+        }
+        // Misaligned quantized element count surfaces the quant error.
+        assert!(matches!(
+            GgufFile::from_virtual(
+                Vec::new(),
+                md.clone(),
+                vec![VirtualTensorSpec {
+                    name: "q".into(),
+                    dims: vec![33],
+                    ty: GgmlType::Q8_0,
+                    data: VirtualTensorData::Owned(vec![0u8; 34]),
+                }]
+            ),
+            Err(GgufError::Quant(QuantError::MisalignedRow { .. }))
+        ));
+        // Overflowing quantized byte size.
+        assert!(matches!(
+            GgufFile::from_virtual(
+                Vec::new(),
+                md.clone(),
+                vec![VirtualTensorSpec {
+                    name: "q".into(),
+                    dims: vec![u64::MAX - (u64::MAX % 32)],
+                    ty: GgmlType::Q8_0,
+                    data: VirtualTensorData::Owned(Vec::new()),
+                }]
+            ),
+            Err(GgufError::Quant(QuantError::SizeOverflow { .. }))
+        ));
+
+        // Empty virtual view is valid when metadata is present.
+        let empty = GgufFile::from_virtual(Vec::new(), md, Vec::new()).unwrap();
+        assert!(empty.is_virtual());
+        assert!(empty.tensors().is_empty());
+        assert_eq!(empty.file_len(), 0);
+        assert_eq!(empty.version(), 3);
+        assert_eq!(empty.alignment(), 1);
+        assert_eq!(empty.data_offset(), 0);
+    }
+
+    #[test]
+    fn backing_open_rejects_empty_file_and_maps_nonempty() {
+        let dir = std::env::temp_dir().join(format!("loki-backing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("empty.bin");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(matches!(
+            Backing::open(&empty),
+            Err(GgufError::UnexpectedEof("backing"))
+        ));
+        let data = dir.join("data.bin");
+        std::fs::write(&data, b"hello backing").unwrap();
+        let b = Backing::open(&data).unwrap();
+        assert_eq!(b.as_slice(), b"hello backing");
+        assert_eq!(b.len(), 13);
+        assert!(!b.is_empty());
+        let v = Backing::from_vec(Vec::new());
+        assert!(v.is_empty());
+        assert_eq!(v.len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn contiguous_parse_and_error_behavior_unchanged() {
+        // `from_bytes` / `open` still behave byte-identically for standard GGUF,
+        // setting is_virtual() = false and preserving existing errors.
+        let mut b = GgufBuilder::new();
+        b.add_metadata("general.architecture", Value::String("llama".into()));
+        b.add_tensor("t", &[4], GgmlType::F32, vec![7u8; 16]);
+        let bytes = b.build().unwrap();
+        let f = GgufFile::from_bytes(bytes.clone()).unwrap();
+        assert!(!f.is_virtual());
+        assert_eq!(f.file_len(), bytes.len() as u64);
+        assert_eq!(f.tensor_bytes("t").unwrap(), &[7u8; 16]);
+
+        let path = std::env::temp_dir().join(format!("loki-contig-{}.gguf", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let opened = GgufFile::open(&path).unwrap();
+        assert!(!opened.is_virtual());
+        assert_eq!(opened.file_len(), bytes.len() as u64);
+        assert_eq!(opened.data_offset(), f.data_offset());
+        assert_eq!(
+            opened.tensor_bytes("t").unwrap(),
+            f.tensor_bytes("t").unwrap()
+        );
+        let _ = std::fs::remove_file(&path);
+
+        // Existing parse errors keep their variants on the contiguous path.
+        assert!(matches!(
+            GgufFile::from_bytes(b"XXXX0000000000000000000000".to_vec()),
+            Err(GgufError::InvalidMagic(_))
+        ));
+        // Duplicate names in a contiguous GGUF still follow the legacy
+        // "last wins" index behavior (from_virtual rejects them instead).
+        let mut dup = GgufBuilder::new();
+        dup.add_metadata("general.architecture", Value::String("llama".into()));
+        dup.add_tensor("d", &[1], GgmlType::F32, 1f32.to_le_bytes().to_vec());
+        dup.add_tensor("d", &[1], GgmlType::F32, 2f32.to_le_bytes().to_vec());
+        let parsed = GgufFile::from_bytes(dup.build().unwrap()).unwrap();
+        assert_eq!(parsed.tensors().len(), 2);
+        assert_eq!(parsed.tensor_f32("d").unwrap(), vec![2.0]);
     }
 }

@@ -68,6 +68,9 @@ pub struct ServerConfig {
     /// cannot be layer-aligned); `Off` forces the host-routed legacy path and
     /// disables partial pinning/preload.
     pub moe_fast_path: MoeFastPath,
+    /// Materialization budget for Hugging Face SafeTensors synthesis
+    /// (`--max-materialize-mib`); `None` uses the 16 GiB default.
+    pub max_materialize_bytes: Option<u64>,
 }
 
 impl ServerConfig {
@@ -96,6 +99,7 @@ impl ServerConfig {
             moe_expert_cache_mib: None,
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Auto,
+            max_materialize_bytes: None,
         }
     }
 }
@@ -517,6 +521,7 @@ pub fn spawn_model_load(
             moe_expert_cache_mib: state.config().moe_expert_cache_mib,
             moe_expert_format: state.config().moe_expert_format,
             moe_fast_path: state.config().moe_fast_path,
+            max_materialize_bytes: state.config().max_materialize_bytes,
         };
         match Engine::load(&model_path, options) {
             Ok(engine) => {

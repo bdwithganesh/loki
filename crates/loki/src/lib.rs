@@ -9,6 +9,7 @@
 //! - [`loki_serve`] (`serve`): OpenAI / Anthropic / llama.cpp-compatible HTTP server
 
 pub use loki_engine as engine;
+pub use loki_formats as formats;
 pub use loki_gguf as gguf;
 pub use loki_registry as registry;
 pub use loki_serve as serve;

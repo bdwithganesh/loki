@@ -6,8 +6,12 @@
 **A pure-Rust GGUF LLM inference engine, OpenAI/Anthropic/llama.cpp-compatible server, and CLI.**
 
 Loki is an original, pure-Rust GGUF LLM inference engine and server. It reads **GGUF** files
-natively on the CPU and GPU (wgpu/WGSL) with no C++ or CUDA dependencies. See
-[docs/PORTING.md](PORTING.md) for the feature and implementation status map.
+natively on the CPU and GPU (wgpu/WGSL) without C++ or vendor SDK dependencies, and also loads Hugging
+Face **SafeTensors** checkpoints (single file, indexed shards, or a model directory with
+`config.json` + tokenizer files) directly for `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral`
+via a read-only virtual GGUF view (`loki-formats`). See
+[docs/PORTING.md](PORTING.md) for the feature and implementation status map and
+[docs/MODEL_FORMATS.md](MODEL_FORMATS.md) for the format matrix and mapping rules.
 
 ## Features
 
@@ -17,6 +21,19 @@ natively on the CPU and GPU (wgpu/WGSL) with no C++ or CUDA dependencies. See
   `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, `TQ1_0`, `TQ2_0`, `MXFP4`, `NVFP4`,
   `Q1_0`, `Q2_0`, and `PTQ1_0`. Only the legacy repacked ids (`Q4_0_4_4`/`4_8`/`8_8`,
   `IQ4_NL_4_4`/`4_8`/`8_8`, removed from current ggml/GGUF files) are rejected.
+- **Multi-format loading (`loki-formats`)** — Hugging Face **SafeTensors** (single file, sharded
+  with `model.safetensors.index.json`, or a model directory) for `llama`, `mistral`, `qwen2`,
+  `qwen3`, `qwen3moe`, `mixtral` maps `config.json`, tensor names/dims and tokenizer files into a
+  read-only virtual `GgufFile` consumed by the unchanged engine/tokenizer/GPU/MoE/slot-cache code.
+  Dense weights are zero-copy mmap slices; non-adjacent MoE expert stacking and fused
+  `gate_up_proj` splits materialize within `--max-materialize-mib` (`LOKI_MAX_MATERIALIZE_MIB`,
+  default 16384 MiB) and otherwise error with a budget hint. Unsupported configs (sliding window,
+  RoPE scaling other than linear/yarn, shared experts, non-SiLU activations, non-BPE tokenizers,
+  unknown pre-tokenizer regexes) and pre-quantized GPTQ/AWQ/bitsandbytes/FP8 checkpoints are
+  rejected with explicit errors. `loki inspect <file|dir> [--json]` reports GGUF/SafeTensors/HF
+  summaries without loading weights. PyTorch `.bin`, legacy-v3 containers, old GGML and ONNX are
+  detected only and planned for later phases; `loki convert` is not yet implemented. Details:
+  [docs/MODEL_FORMATS.md](MODEL_FORMATS.md).
 - **CPU inference** with f16 (default) or int8 KV cache and GQA, RoPE (none/linear/yarn), RMSNorm, SwiGLU, QK-norm
   (Qwen3), optional Q/K/V/O biases (Qwen2), tied embeddings, and top-k MoE routing (Qwen3-MoE /
   Mixtral). Runtime-dispatched **AVX-512** and **AVX2+FMA** dot kernels (x86_64; AVX-512 requires
@@ -493,11 +510,17 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   `/apply-template`, `/props`, `/slots`, `/metrics`, `/health`, `/v1/models`, `/v1/load`, `/stats`,
   `/v1/cache/clear`. SSE streaming with keep-alive, optional API-key auth, request-id headers, and
   `503 model_loading` while weights load.
-- **CLI:** `loki run | serve | download | models | info | tokenize | chat | bench | quantize`, with
-  a curated catalog of small GGUF models, a resumable Hugging Face downloader, and a GGUF
-  re-quantizer (`loki quantize <model> --to <type|recipe> [--fallback TYPE] [--output PATH] [--force]`)
-  covering every live GGML target type plus mixed recipes (`q4_k_m`, `q4_k_s`, `q5_k_m`, `q5_k_s`,
-  `q3_k_m`, `q3_k_s`).
+- **CLI:** `loki run | serve | download | models | devices | info | inspect | tokenize | chat |
+  bench | quantize`, with a curated catalog of small GGUF models, a resumable Hugging Face
+  downloader, and a GGUF re-quantizer (`loki quantize <model> --to <type|recipe> [--fallback TYPE]
+  [--output PATH] [--force]`) covering every live GGML target type plus mixed recipes (`q4_k_m`,
+  `q4_k_s`, `q5_k_m`, `q5_k_s`, `q3_k_m`, `q3_k_s`). `run`/`serve`/`bench`/`info`/`tokenize`/`chat`
+  accept a GGUF file, a SafeTensors file, or a Hugging Face model directory (plus catalog ids/file
+  names for GGUF entries). `loki inspect <path> [--json]` prints a JSON-serializable `ModelReport`
+  (format, container, architecture, name, tensor/param counts, dtype histogram, shards, resources,
+  loadable, hint, warnings) using headers only. Global `--max-materialize-mib MIB` sets the
+  SafeTensors materialization budget. `ModelInfo` (and `/props`) include `format`
+  (`"gguf"`/`"safetensors"`/`"hf-dir"`) and synthesis `warnings`.
 - **Qwen4exp (`qwen4exp`, Qwen4-35B-A3B) CPU backend:** validation of the required
   geometry/schedule/tokenizer metadata (53 keys; optional `general.name`/`file_type`/
   `quantization_version` validated when present, other auxiliary/split keys ignored, unknown
@@ -644,7 +667,9 @@ can fit across GPU + CPU; `--gpu-layers auto` picks the largest N (or full GPU /
 combines with both fixed and auto plans and with both KV formats).
 
 `GET /props` and `GET /v1/models` report the active backend (for example
-`gpu: NVIDIA GeForce RTX 4080 (Vulkan, DiscreteGpu)` or `cpu`) and `kv_type`; auto-planned backends
+`gpu: NVIDIA GeForce RTX 4080 (Vulkan, DiscreteGpu)` or `cpu`) and `kv_type`; `format`
+(`"gguf"`, `"safetensors"` or `"hf-dir"`, or `"loading"` before load) and `warnings` (model
+synthesis warnings, `[]` normally); auto-planned backends
 include `(auto)` and the memory breakdown in the backend label. When KV paging is enabled the
 backend label appends the effective pool (`paged kv N pages x K KiB (...)`) and `/props` adds a
 `kv_paging` object with live residency, load/eviction/write-back and I/O byte counters (and
@@ -726,7 +751,8 @@ takes `logprobs: true` with `top_logprobs: 0..=20`, while `/v1/completions` take
 
 | Crate | Role |
 |---|---|
-| `loki-gguf` | GGUF parser, tensor views, quantization dequant/dot kernels, GGUF builder |
+| `loki-gguf` | GGUF parser, tensor views, virtual GGUF backing, streaming GGUF writer (`GgufStreamBuilder`), quantization dequant/dot kernels, GGUF builder |
+| `loki-formats` | format detection/inspection, SafeTensors reader (single/sharded/HF directory), Hugging Face config/tensor/tokenizer → virtual GGUF synthesis, materialization budget |
 | `loki-tokenizer` | BPE (`gpt2`) and SentencePiece (`llama`) tokenizer + streaming decoder |
 | `loki-engine` | config extraction, weight validation, CPU forward pass, wgpu GPU backend + WGSL shaders, KV cache, sampler, chat templates, generation loop |
 | `loki-io` | pure-Rust 4 KiB block I/O engine: Windows unbuffered positional I/O, native overlapped/IOCP async backend (`OverlappedFile`/`OverlappedLink`), MFlashKV-style two-stage batched wave pipeline, per-request statuses, multi-link scheduling |

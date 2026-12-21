@@ -9,7 +9,7 @@ unsupported so the project can be judged honestly.
 
 | Area | Status |
 |---|---|
-| Native file format | Loki reads **GGUF v1–v3** natively with mmap; other runtime artifact formats are not read. |
+| Native file format | Loki reads **GGUF v1–v3** natively with mmap (unchanged code path) and loads Hugging Face **SafeTensors** checkpoints directly for `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral` via a read-only virtual GGUF view (`loki-formats`): dense weights are zero-copy mmap slices, MoE expert stacking / fused `gate_up_proj` splits materialize within `--max-materialize-mib` (default 16 GiB), and `loki inspect` reports GGUF/SafeTensors/HF directories without loading weights. PyTorch `.bin`, legacy-v3 containers, old GGML, ONNX and `loki convert` are detected/rejected only and planned for later phases — see `docs/MODEL_FORMATS.md`. |
 | Execution device | Upstream: custom CUDA/C++ engine with sm75–sm120a kernels and multi-GPU. Loki: **CPU** (Rayon + runtime-dispatched AVX-512/AVX2+FMA kernels with scalar fallback) and a **pure-Rust GPU backend via wgpu/WGSL** (Vulkan/DX12/Metal) for dense `llama`/`mistral`/`qwen2`/`qwen3` models and MoE `qwen3moe`/`mixtral` (Phase 1 + Phase 2A raw GGML experts) via host-orchestrated routing + a sharded GPU expert cache (`--moe-expert-cache-mib`, `--moe-expert-format`). Device selection: `--device auto|cpu|gpu` / `LOKI_DEVICE` / `LOKI_GPU_ADAPTER`, and `loki devices` lists adapters. MoE + paged KV (`--kv-page-dir`) is rejected in Phase 1; shared experts and real target MoE architectures remain unsupported. |
 | Multi-tier offload (GPU/CPU/RAM/disk) | **Partially ported.** CPU mode uses mmap so weights are demand-paged between disk and RAM and shared across CPU slots; GPU mode shares one f16/f32/Q8_0 weight copy per process across slots with per-slot packed f16 or int8 KV; `--gpu-layers N` keeps the last N layers + output head on the GPU and runs the first layers on the CPU via a hybrid runner (separate CPU/GPU KV in lockstep, same KV format); `--gpu-layers auto` + `--vram-budget-mib N` plans the most GPU layers fitting an explicit VRAM budget (default 12288 MiB, 10% headroom; wgpu has no VRAM query) and can choose full GPU, hybrid, or CPU; `--device auto` falls back to CPU when GPU init fails. **GPU MoE expert cache (Phase 1 + Phase 2A raw experts):** `qwen3moe`/`mixtral` GPU execution with host routing, an LRU `ExpertCache` in a sharded GPU pool, per-wave pinning, and misses packed from the GGUF mmap into `f16`/`f32`/`q8_0` slots (`--moe-expert-cache-mib` / `LOKI_MOE_EXPERT_CACHE_MIB`; `/props` `moe_cache`); bit-exact cache invariance, chunked prefill/verify, hybrid suffix, multi-slot (MD disabled), snapshots/prompt cache; Phase 2A adds raw GGML expert slots (`--moe-expert-format auto|raw|f16|f32|q8_0`; 28 raw types: Q4_K/Q5_K/Q6_K/Q8_0/Q4_0/Q5_0, low-bit Q2_K/Q3_K/MXFP4/IQ2_XXS/IQ2_XS/IQ2_S/IQ4_XS/IQ1_S/IQ1_M, batch-2 Q4_1/Q5_1/Q8_1/Q8_K/Q2_0/Q1_0/IQ4_NL/IQ3_XXS/IQ3_S, batch-3 TQ1_0/TQ2_0/NVFP4/PTQ1_0, gate/up same type + any supported down type, e.g. Q4_K_M or Q8_K/IQ4_NL) copied verbatim from the mmap with `moe_raw_*` WGSL host and device-routed kernels and raw-sized planner slots/stats; unsupported/mixed layouts fall back to packed, explicit raw errors, and raw kernels for remaining GGML types (legacy repacked layout variants + non-quant float/int) and RAM/disk expert tiers remain deferred (`docs/MOE_GPU.md`); **Phase 2B-2 + 2C-1:** a layer-aligned complete cache runs device-routed fast path (single submit per token/chunk), and when the complete pool does not fit or cannot be layer-aligned, `--moe-fast-path auto` pins a deterministic prefix of GPU layers as eagerly preloaded static blocks (device-routed with no host sync/cache lock) while remaining layers stay host-routed; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_bytes` (2C-1; partial caches too small for one whole layer + one dynamic slot or `off` stay legacy; remaining GGML types are only legacy repacked layout variants and non-quant float/int; 2C-2 Scope A legacy host-routed multi-row batch kernels implemented (per-pair bit-exact on the tested RTX 4080 Vulkan adapter, `batch_*` counters; `docs/MOE_PHASE2C_DESIGN.md` §12); 2C-2b fast-path grouping, 2C-3 MoE MD batching and trace-driven hot-set/LFU remain deferred; `docs/MOE_PHASE2C_DESIGN.md`). **Paged KV disk tier (partially ported):** `--kv-page-dir`/`--kv-pool-mib`/`--kv-page-kib` (`LOKI_KV_PAGE_DIR`/`LOKI_KV_POOL_MIB`/`LOKI_KV_PAGE_KIB`) back GPU KV (f16/int8, full-GPU and hybrid GPU suffix) with a bounded GPU page pool, logical page table, host-authoritative LRU eviction/dirty write-back and a `loki-io` disk container; resident mode submits once per step when active layer-pages fit the pool, streamed per-layer mode otherwise; bit-exact greedy outputs, batched prefill/verify, snapshots and prompt-cache persistence are preserved; CPU KV paging is not implemented, `--device auto` does not fall back to CPU when paging is requested, MD/continuous batching is disabled in paged mode, and MoE + paging is rejected in Phase 1. **Not ported:** direct GGML-block GPU storage for dense weights (re-encoded at load time; MoE experts support raw GGML blocks), raw kernels for other GGML types, pinned host caches, expert RAM/disk tiers. |
 Inference engine | Working dense + top-k MoE transformer forward pass, f16 (default) or symmetric per-head int8 KV cache (`--kv-type int8`), GQA, RoPE (none/linear/yarn), RMSNorm, SwiGLU, QK-norm, q/k/v/o biases, tied embeddings. |
@@ -18,12 +18,82 @@ Inference engine | Working dense + top-k MoE transformer forward pass, f16 (defa
 | Tokenizer | GPT-2 byte-level BPE and SentencePiece (`llama`), streaming UTF-8 decode. |
 | Chat templates | minijinja rendering with `raise_exception` and `strftime_now`; ChatML fallback; `enable_thinking` and tool definitions passed to templates. |
 | HTTP server | OpenAI Chat/Completions, Anthropic Messages/Count Tokens, llama.cpp completion/tokenizer/props/slots/metrics, SSE, API key, readiness 503, request IDs. |
-| CLI | `run`, `serve`, `download`, `models`, `info`, `tokenize`, `chat`, `bench`. |
+| CLI | `run`, `serve`, `download`, `models`, `devices`, `info`, `inspect`, `tokenize`, `chat`, `bench`, `quantize`. Model arguments accept GGUF files, SafeTensors files or Hugging Face model directories (plus catalog ids/names for GGUF catalog entries). |
 | Catalog/downloads | Curated small GGUF catalog + resumable Hugging Face downloader (rustls + ring). |
 
 The test suite (`cargo test --workspace`) covers GGUF parsing/bounds, quant kernels, tokenizer
-round-trips, chat/thinking/stop parsing, sampling, and the downloader. Real-model checks are
-described in [Verification](#verification).
+round-trips, chat/thinking/stop parsing, sampling, the downloader, and multi-format
+detection/SafeTensors/HF synthesis. Real-model checks are described in
+[Verification](#verification).
+
+## Multi-format loading (Phase A: M0 + M1 + M2)
+
+Implemented on top of the unchanged GGUF path:
+
+- **M0 — virtual GGUF backing (`loki-gguf`).** `GgufFile` storage is either the existing
+  contiguous file (`Backing::open`/`from_vec`) or a virtual view of caller-owned backing buffers
+  with per-tensor `(buffer, offset, len)` segments (`GgufFile::from_virtual`,
+  `VirtualTensorSpec`, `VirtualTensorData::{Range, Owned}`, `is_virtual()`). All existing
+  accessors (`tensor_bytes`, `tensor_f32`, `tensor_row_f32`, `matrix`, metadata getters) work
+  unchanged; virtual views report `version() == 3`, `alignment() == 1`, `data_offset() == 0` and
+  `file_len()` equal to the backing bytes. New errors: `DuplicateTensor`,
+  `VirtualSizeMismatch`, `BackingRange` and `MissingArchitecture` (small addition; missing
+  `general.architecture` is rejected up front). `GgufStreamBuilder` (`loki-gguf/src/stream.rs`)
+  streams GGUF v3 headers/tensors with deterministic alignment padding for the planned converter.
+  GGUF `open`/parse validation, duplicate-name tolerance and error variants are byte-identical.
+- **M1 — `loki-formats` crate + SafeTensors + `loki inspect`.** `detect_format` recognizes
+  GGUF, SafeTensors files/directories, and planned formats (PyTorch `.bin`/zip, legacy-v3
+  container magic, old GGML, ONNX, unknown). The SafeTensors reader validates header bounds
+  (≤ 100 MiB), strict JSON (duplicate tensor names detected), 64-bit offsets, shape/dtype byte
+  math, exact data-section tiling (no gaps/overlaps/trailing bytes), dtype table, and indexes
+  (`model.safetensors.index.json`: relative shard paths confined to the model directory, each
+  shard opened once and containing exactly its mapped tensors, `metadata.total_size` checked).
+  `inspect`/`inspect_model` returns a JSON-serializable `ModelReport` (format, container,
+  architecture, name, tensor/param counts, dtype histogram, shards, resources, loadable, hint,
+  warnings) without loading weights. `loki inspect <path> [--json]` is wired in the CLI.
+  Reader-level dtypes include U8/F8_E4M3/F8_E5M2/BOOL so auxiliary components inspect cleanly;
+  GGUF mapping accepts F64/F32/F16/BF16/I64/I32/I16/I8 and rejects the rest (`UnsupportedDType`),
+  and GPTQ/AWQ/bitsandbytes/FP8-style tensor suffixes reject as `PreQuantized`.
+- **M2 — Hugging Face synthesis + direct load.** `hf/config.rs` maps `config.json` for
+  `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral` to the exact GGUF metadata keys
+  read by `ModelConfig::from_gguf`, maps `rope_scaling` `linear`/`yarn`, and rejects unsupported
+  features with specific errors (sliding window, other RoPE scaling types, `mscale_all_dim`,
+  non-SiLU activations, MLP bias, shared experts, non-uniform MoE step/`mlp_only_layers`,
+  mismatched `model_type`/`architectures`, DSpark/Qwen4 Hugging Face components).
+A non-null `sliding_window` is treated as inert when `use_sliding_window: false` is explicitly set
+(Qwen2.5-style configs); active sliding-window configs are rejected.
+  `hf/tensors.rs` maps HF names/dims to GGUF tensors (prefix variants `model.`/bare/wrapped
+  `language_model.`, attention biases/norms, dense MLP, Qwen3MoE per-expert + stacked 3-D +
+  fused `gate_up_proj` split, Mixtral `w1`/`w3`/`w2`), verifies every shape against config
+  geometry, coalesces adjacent expert ranges zero-copy, and enforces the materialization budget
+  (`MaterializationRequired { needed, budget }`, `--max-materialize-mib` /
+  `LOKI_MAX_MATERIALIZE_MIB`, default 16384 MiB). `hf/tokenizer.rs` synthesizes
+  `tokenizer.ggml.*` from `tokenizer.json` byte-level BPE (allowlisted pre-tokenizer regex
+  classification: `gpt2`, `qwen2`, `llama-bpe`, `qwen4`; dense id validation; merges;
+  added tokens; chat template) or from SentencePiece `tokenizer.model` BPE (hand-written bounded
+  protobuf reader), rejecting Unigram/WordPiece/WordLevel/unknown regex/pre-tokenizer forms;
+  special ids/chat template come from `tokenizer_config.json`, `added_tokens.json`,
+  `generation_config.json` and `chat_template.jinja`.
+  `Engine::load` now opens models through `loki_formats::open_model_with` while mapping
+  `FormatError::Gguf` back to `EngineError::Gguf` (existing GGUF error tests unchanged), uses the
+  same `GgufFile` downstream (CPU/GPU/MoE/qwen4exp/tokenizer/chat/slot-cache), and `ModelInfo`
+  gains `format` (`"gguf"`, `"safetensors"`, `"hf-dir"`) and `warnings`. `DraftModel::load` uses
+  the same opener for draft GGUF/SafeTensors paths. `loki-serve` `/props` exposes `format` and
+  `warnings`; `ServerConfig` gains `max_materialize_bytes`.
+- **Deviations/additions to the blueprint:** added error variants `MissingArchitecture` (GGUF
+  virtual validation), `InvalidConfig`/`InvalidTokenizer`/`MissingTokenizer`/`MissingTensor`
+  (clear config/tokenizer diagnostics); `GgufStreamBuilder` is included in M0 as the blueprint
+  lists; SafeTensors reader accepts unsupported-for-load dtypes for inspection and rejects them
+  at mapping; `GgufFile::from_virtual` requires non-empty `general.architecture`.
+- **Current verification:** `cargo test --workspace` = **675 passed, 0 failed, 2 ignored**
+  (673 unit/integration + 2 `loki-io` doctests; 2 ignored helpers; RTX 4080 adapter present with
+  zero skip lines); with `LOKI_GPU_ADAPTER=__no_such_adapter__` the same 675 pass and GPU tests
+  skip cleanly. New tests: `loki-gguf` +10 (virtual backing + stream builder, 84 lib passed + 1
+  ignored microbenchmark), `loki-formats` 25 (12 `hf_mapping`, 4 `inspect`, 9 `safetensors`),
+  `loki-engine/tests/formats.rs` 9 parity tests, `loki-cli/tests/formats_cli.rs` 2 tests;
+  existing 629-test baseline preserved. Deferred to later phases: PyTorch `.bin` (M3), legacy-v3
+  container + `qwen4exp` mapping (M4), `loki convert` + old GGML/ONNX inspect (M5).
+
 
 ## Architecture support
 
@@ -88,7 +158,7 @@ slow on large models.
 
 | Upstream feature | Loki status |
 |---|---|
-| Other runtime artifact formats (v3/v4) and conversion tools | **Not implemented.** GGUF v1–v3 is the native format. |
+| Other runtime artifact formats (v3/v4) and conversion tools | **Partially ported (Phase A).** GGUF v1–v3 is the native format. Hugging Face SafeTensors single/sharded/HF directories load directly via virtual GGUF views (`loki-formats`) for `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral`; `loki inspect` covers GGUF and SafeTensors. PyTorch `.bin`, legacy-v3 containers, old GGML, ONNX and `loki convert` are planned for later phases (`docs/MODEL_FORMATS.md`). |
 | GGUF loading | Partially matches llama.cpp's GGUF reader: v1–v3 metadata, aligned tensor data, mmap. |
 | CUDA kernels, tensor cores, CUDA graphs, multi-GPU, NVLink | **Not ported.** CPU forward pass plus portable wgpu/WGSL compute kernels for dense architectures only (fused gate+up+SwiGLU, fused attention scores+softmax+V, fused residual+RMSNorm, packed f16/f32/Q8_0 GPU weights, packed f16 or int8 KV, 32-token batched GPU prompt prefill with 8-token weight-reuse tiles on the full-GPU path, 32-token batched CPU prefill with row-reuse matmuls / AVX2+FMA f32 dots, and fused decode kernels for QKV projection, RoPE+KV store and Q/K RMSNorm: 8 decode passes per layer (9 for Qwen3), 27–30% fewer dispatches per token). No CUDA-specific or GSQ-RCO kernels, no Qwen4/DeepSeek-V4.1 executors. |
 | CPU SIMD/threading | Runtime-dispatched AVX-512/AVX2+FMA dot kernels (x86_64; AVX-512 requires `avx512f`/`avx512bw`/`avx512dq`/`avx512vl` + AVX2/FMA, `LOKI_SIMD=avx512|avx2|scalar` override; auto AVX-512 routes `NVFP4`/`IQ2_XXS`/`IQ2_XS`/`IQ3_XXS`/`IQ1_M`/`F16`/`BF16`/`I16`/`I32` to AVX2 while forced `avx512` uses 512-bit for all 34) for all block-quantized types (`Q4_0`/`Q4_1`/`Q5_0`/`Q5_1`/`Q8_0`/`Q8_1`/`Q8_K`, `Q2_K`–`Q6_K`, `IQ1_S`/`IQ1_M`, `IQ2_XXS`/`IQ2_XS`/`IQ2_S`, `IQ3_XXS`/`IQ3_S`, `IQ4_NL`/`IQ4_XS`, `MXFP4`/`NVFP4`, `Q1_0`/`Q2_0`, `TQ1_0`/`TQ2_0`, `PTQ1_0`) plus element-wise `F32`/`F16` (native `vcvtph2ps` on AVX-512, F16C-gated on AVX2)/`BF16`/`I8`/`I16`/`I32` (34 SIMD types total); only `I64`/`F64` remain scalar. Kernels use **4 independent accumulators** (broken FMA chains; Q5_0/Q5_1 high-bit expansion via a 256-entry mask LUT; nibble codebooks via `vpshufb` LUTs; IQ grids via table lookup + sign LUT; ternary trits via packed arithmetic); AVX-512 kernels mirror those algorithms with 512-bit vectors (16 f32 lanes, four independent accumulators, mask-driven Q5 high bits, 128-bit `pshufb` codebooks, paired-grid IQ widening into 16 lanes, two vectors per 32-value block) for all 34 SIMD types, plus bit-exact AVX-512 dequantize-row wideners for Q4_0/Q5_0/Q8_0/Q4_K/Q6_K (`docs/CPU_AVX512.md`); portable scalar/autovectorized fallback on non-x86_64 or CPUs without AVX2+FMA. Decode matvecs are row-parallel above 128 KiB on a custom low-latency persistent worker pool (`engine/src/par.rs`; caller + up to `min(logical CPUs, 12) − 1` workers, `LOKI_THREADS` override, brief spin then 5 ms timed park); Q/K/V and dense gate/up projections run in one parallel region (`matvec_many`). Attention gathers each KV head's prefix once per layer-step via F16C f16→f32 (scalar fallback) and reuses it across the GQA query-head group; int8 KV gathers/dequantizes `i8 * scale` into the same f32 buffers per KV head and shares them across the GQA group; dot/softmax loops remain scalar. Batched prefill (32-token chunks, dense models) dequantizes each weight row once into a reusable f32 buffer and dots it against all chunk tokens via a runtime AVX-512 or AVX2+FMA f32 kernel (8-way unrolled scalar fallback; F32 dot near parity on Zen 4, batched-prefill gain measured from AVX-512 dequant wideners at 1.49-2.31x), with Rayon across rows when `rows*row_bytes ≥ 4 MiB` or `rows*batch*cols*4 ≥ 32 MiB`; batches `< 8` on types reported by `quant::dot_simd_supported` (all fused-kernel types; `F16` only when F16C is available) use the per-token fused SIMD kernels instead. Hybrid `--gpu-layers N` uses this for its CPU prefix. **CPU MoE (bit-exact oracle/fallback, `docs/MOE_CPU.md`):** `prefill_batch`, `verify_batch` and `forward_prefix_hidden_batch` batch MoE chunks too with exact per-row batched projections (`dot_row` per token, bit-identical to single-token decode), shared `moe::plan_layer_routes`, grouped experts computed once per chunk in two fused low-latency-pool phases (gate+up+SiLU for every `(pair, ffe row)`, then down for every `(pair, n_embd row)`) with disjoint writes and ranked top-k combine order preserved; single-token MoE decode fuses gate+up+SiLU across all ranked experts and down across all pairs in two pool phases with reusable per-pair scratch (serial below the 192 KiB fused-phase threshold). All CPU MoE logits/hidden states/KV snapshots are bit-exact vs the historical per-token sequence across F32/Q8_0/Q4_K sources, `qwen3moe`/`mixtral`, f16/int8 KV, chunks/tails, speculative verify, prompt cache and snapshots. Synthetic Q4_K MoE fixture baseline vs new: 3.65x faster prefill (147 tok) and 2.69x faster decode (64 tok), synthetic only. Measured ~4.0–4.8× faster decode (CPU and hybrid) with identical greedy outputs on original Q4_K_M models, plus 4.1–7.7× faster CPU decode on converted quant types (see Verification). Speculative verification opts into row reuse (`prefer_reuse`) even for small batches on dense models, running on the low-latency decode pool with a per-thread dequantized row buffer, AVX-512/AVX2 dequant wideners for Q4_0/Q5_0/Q8_0/Q4_K/Q6_K (bit-identical to the scalar dequantizers; other types fall back to scalar) and batched output norm/head; MoE verification uses the exact batched path; both use the active KV type (f16 or int8) through the same `store_kv`/`attention` helpers as batched prefill. |

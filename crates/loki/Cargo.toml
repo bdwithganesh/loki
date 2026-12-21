@@ -9,6 +9,7 @@ description = "Loki crate loki"
 
 [dependencies]
  loki-gguf = { workspace = true }
+ loki-formats = { workspace = true }
  loki-tokenizer = { workspace = true }
  loki-engine = { workspace = true }
  loki-registry = { workspace = true }

@@ -1,0 +1,897 @@
+//! Hugging Face tensor-name -> Loki GGUF tensor mapping and zero-copy plan.
+//!
+//! HF Linear weights are stored row-major `[out, in]`; GGML dims `[ne0, ne1]`
+//! describe the same bytes as `[in, out]` with the dimensions reversed, so a
+//! dense checkpoint maps to a zero-copy virtual GGUF view. The only planned
+//! copies are gathers: MoE expert stacking when the per-expert tensors are not
+//! adjacent in the shard, and splitting a fused `gate_up_proj` tensor.
+
+use std::collections::{BTreeMap, HashSet};
+
+use loki_gguf::{tensor_byte_len, GgmlType};
+
+use super::config::HfConfig;
+use crate::error::FormatError;
+use crate::safetensors::{
+    ggml_type_for, is_prequantized_tensor_name, SafeTensorInfo, SafeTensorsModel,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByteRange {
+    pub shard: usize,
+    /// Absolute byte offset in the shard's mmap backing.
+    pub offset: u64,
+    pub len: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum PlannedData {
+    /// One contiguous zero-copy range.
+    Range(ByteRange),
+    /// Materialized by concatenating these ranges in order.
+    Copy(Vec<ByteRange>),
+}
+
+impl PlannedData {
+    pub fn is_copy(&self) -> bool {
+        matches!(self, PlannedData::Copy(_))
+    }
+
+    pub fn ranges(&self) -> &[ByteRange] {
+        match self {
+            PlannedData::Range(r) => std::slice::from_ref(r),
+            PlannedData::Copy(v) => v,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PlannedTensor {
+    pub name: String,
+    pub dims: Vec<u64>,
+    pub ty: GgmlType,
+    pub numel: u64,
+    pub byte_len: u64,
+    pub data: PlannedData,
+    /// Source HF tensor name(s) for diagnostics.
+    pub source: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct TensorPlan {
+    pub tensors: Vec<PlannedTensor>,
+    pub materialize_bytes: u64,
+    pub warnings: Vec<String>,
+    pub tied_output: bool,
+}
+
+fn layout_err(detail: impl Into<String>) -> FormatError {
+    FormatError::UnsupportedLayout {
+        detail: detail.into(),
+    }
+}
+
+fn corrupt(name: &str, detail: impl Into<String>) -> FormatError {
+    FormatError::CorruptTensor {
+        name: name.to_string(),
+        detail: detail.into(),
+    }
+}
+
+fn prod(dims: &[u64]) -> Result<u64, FormatError> {
+    let mut n = 1u64;
+    for &d in dims {
+        n = n
+            .checked_mul(d)
+            .ok_or_else(|| layout_err(format!("tensor shape {dims:?} overflows u64")))?;
+    }
+    Ok(n)
+}
+
+fn reject_feature_or_layout(raw: &str, fallback: &str) -> FormatError {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("shared_expert")
+        || lower.contains("e_score_correction")
+        || lower.ends_with(".sinks")
+        || lower.contains("gate.bias")
+    {
+        return FormatError::UnsupportedFormat {
+            detail: format!(
+                "tensor '{raw}' (shared expert / router bias / attention sink) is not supported"
+            ),
+            hint: Some(
+                "only plain dense/MoE checkpoints without shared experts, router biases or attention sinks can be loaded directly"
+                    .into(),
+            ),
+        };
+    }
+    FormatError::UnsupportedLayout {
+        detail: fallback.to_string(),
+    }
+}
+
+const OUTER_WRAPPERS: &[&str] = &["language_model.", "model.language_model."];
+
+fn strip_outer_wrapper(name: &str) -> (&'static str, &str) {
+    for w in OUTER_WRAPPERS {
+        if let Some(rest) = name.strip_prefix(w) {
+            return (w, rest);
+        }
+    }
+    ("", name)
+}
+
+#[derive(Clone)]
+struct SourceTensor<'a> {
+    raw: String,
+    shard: usize,
+    info: &'a SafeTensorInfo,
+}
+
+fn take_required<'a>(
+    map: &mut BTreeMap<String, SourceTensor<'a>>,
+    hf_key: &str,
+    gguf_name: &str,
+) -> Result<SourceTensor<'a>, FormatError> {
+    map.remove(hf_key)
+        .ok_or_else(|| FormatError::MissingTensor(gguf_name.to_string()))
+}
+
+fn absolute_range(model: &SafeTensorsModel, src: &SourceTensor) -> Result<(u64, u64), FormatError> {
+    let shard = model
+        .shards()
+        .get(src.shard)
+        .ok_or_else(|| corrupt(&src.raw, "internal shard index out of range"))?;
+    shard.abs_range(src.info)
+}
+
+fn expected_bytes(ty: GgmlType, numel: u64, _raw: &str) -> Result<u64, FormatError> {
+    tensor_byte_len(ty, numel).map_err(|e| FormatError::Gguf(loki_gguf::GgufError::Quant(e)))
+}
+
+fn plan_matrix(
+    model: &SafeTensorsModel,
+    src: &SourceTensor,
+    expected_hf_shape: &[u64],
+    gguf_name: &str,
+) -> Result<PlannedTensor, FormatError> {
+    if src.info.shape.as_slice() != expected_hf_shape {
+        return Err(corrupt(
+            &src.raw,
+            format!(
+                "shape {:?} does not match expected {:?} for {gguf_name}",
+                src.info.shape, expected_hf_shape
+            ),
+        ));
+    }
+    let ty = ggml_type_for(src.info.dtype, &src.raw)?;
+    let byte_len = expected_bytes(ty, src.info.numel, &src.raw)?;
+    let (start, end) = absolute_range(model, src)?;
+    if end - start != byte_len || src.info.byte_len != byte_len {
+        return Err(corrupt(
+            &src.raw,
+            format!(
+                "byte length {} does not match expected {byte_len} for {gguf_name}",
+                end - start
+            ),
+        ));
+    }
+    let dims: Vec<u64> = src.info.shape.iter().rev().copied().collect();
+    Ok(PlannedTensor {
+        name: gguf_name.to_string(),
+        dims,
+        ty,
+        numel: src.info.numel,
+        byte_len,
+        data: PlannedData::Range(ByteRange {
+            shard: src.shard,
+            offset: start,
+            len: byte_len,
+        }),
+        source: src.raw.clone(),
+    })
+}
+
+fn plan_vector(
+    model: &SafeTensorsModel,
+    src: &SourceTensor,
+    expected_len: u64,
+    gguf_name: &str,
+) -> Result<PlannedTensor, FormatError> {
+    plan_matrix(model, src, &[expected_len], gguf_name)
+}
+
+fn check_shape_only(
+    src: &SourceTensor,
+    expected_hf_shape: &[u64],
+    what: &str,
+) -> Result<(), FormatError> {
+    if src.info.shape.as_slice() != expected_hf_shape {
+        return Err(corrupt(
+            &src.raw,
+            format!(
+                "shape {:?} does not match expected {:?} for {what}",
+                src.info.shape, expected_hf_shape
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn plan_stacked_3d(
+    model: &SafeTensorsModel,
+    src: &SourceTensor,
+    expected_hf_shape: &[u64],
+    gguf_name: &str,
+    gguf_dims: Vec<u64>,
+) -> Result<PlannedTensor, FormatError> {
+    if src.info.shape.as_slice() != expected_hf_shape {
+        return Err(corrupt(
+            &src.raw,
+            format!(
+                "shape {:?} does not match expected {:?} for stacked expert tensor {gguf_name}",
+                src.info.shape, expected_hf_shape
+            ),
+        ));
+    }
+    let ty = ggml_type_for(src.info.dtype, &src.raw)?;
+    let numel = prod(&gguf_dims)?;
+    if numel != src.info.numel {
+        return Err(corrupt(
+            &src.raw,
+            format!(
+                "stacked expert element count {numel} does not match source {}",
+                src.info.numel
+            ),
+        ));
+    }
+    let byte_len = expected_bytes(ty, numel, &src.raw)?;
+    let (start, end) = absolute_range(model, src)?;
+    if end - start != byte_len {
+        return Err(corrupt(
+            &src.raw,
+            format!(
+                "stacked expert byte length {} does not match expected {byte_len}",
+                end - start
+            ),
+        ));
+    }
+    Ok(PlannedTensor {
+        name: gguf_name.to_string(),
+        dims: gguf_dims,
+        ty,
+        numel,
+        byte_len,
+        data: PlannedData::Range(ByteRange {
+            shard: src.shard,
+            offset: start,
+            len: byte_len,
+        }),
+        source: src.raw.clone(),
+    })
+}
+
+fn plan_stacked_experts(
+    model: &SafeTensorsModel,
+    sources: &[SourceTensor],
+    expected_hf_shape: &[u64],
+    gguf_name: &str,
+    gguf_dims: Vec<u64>,
+    materialize_bytes: &mut u64,
+) -> Result<PlannedTensor, FormatError> {
+    if sources.is_empty() {
+        return Err(FormatError::MissingTensor(gguf_name.to_string()));
+    }
+    let first = &sources[0];
+    let dtype = first.info.dtype;
+    let ty = ggml_type_for(dtype, &first.raw)?;
+    let mut ranges = Vec::with_capacity(sources.len());
+    for src in sources {
+        if src.info.shape.as_slice() != expected_hf_shape {
+            return Err(corrupt(
+                &src.raw,
+                format!(
+                    "shape {:?} does not match expected {:?} for {gguf_name}",
+                    src.info.shape, expected_hf_shape
+                ),
+            ));
+        }
+        if src.info.dtype != dtype {
+            return Err(layout_err(format!(
+                "experts for {gguf_name} have mixed dtypes ({} vs {})",
+                dtype.name(),
+                src.info.dtype.name()
+            )));
+        }
+        let len = expected_bytes(ty, src.info.numel, &src.raw)?;
+        let (start, end) = absolute_range(model, src)?;
+        if end - start != len {
+            return Err(corrupt(
+                &src.raw,
+                format!(
+                    "expert byte length {} does not match expected {len}",
+                    end - start
+                ),
+            ));
+        }
+        ranges.push(ByteRange {
+            shard: src.shard,
+            offset: start,
+            len,
+        });
+    }
+    let numel = prod(&gguf_dims)?;
+    let expected_numel = first.info.numel.saturating_mul(sources.len() as u64);
+    if numel != expected_numel {
+        return Err(layout_err(format!(
+            "stacked expert dims {gguf_dims:?} ({numel} elements) do not match {expected_numel} source elements"
+        )));
+    }
+    let byte_len = expected_bytes(ty, numel, &first.raw)?;
+    let sum: u64 = ranges.iter().map(|r| r.len).sum();
+    if sum != byte_len {
+        return Err(layout_err(format!(
+            "stacked expert bytes {sum} do not match expected {byte_len} for {gguf_name}"
+        )));
+    }
+    let coalesced = ranges
+        .windows(2)
+        .all(|w| w[0].shard == w[1].shard && w[0].offset + w[0].len == w[1].offset);
+    let data = if coalesced {
+        PlannedData::Range(ByteRange {
+            shard: ranges[0].shard,
+            offset: ranges[0].offset,
+            len: byte_len,
+        })
+    } else {
+        *materialize_bytes = materialize_bytes
+            .checked_add(byte_len)
+            .ok_or_else(|| layout_err("materialization byte count overflows u64"))?;
+        PlannedData::Copy(ranges)
+    };
+    Ok(PlannedTensor {
+        name: gguf_name.to_string(),
+        dims: gguf_dims,
+        ty,
+        numel,
+        byte_len,
+        data,
+        source: format!("{gguf_name} <- {} expert tensors", sources.len()),
+    })
+}
+
+/// Split a fused `[E, 2*ff, H]` gate_up tensor into per-expert gate and up
+/// slices, returning `(gate_plan, up_plan)`.
+fn plan_fused_gate_up(
+    model: &SafeTensorsModel,
+    src: &SourceTensor,
+    n_expert: usize,
+    ff: usize,
+    hidden: usize,
+    gate_name: &str,
+    up_name: &str,
+    materialize_bytes: &mut u64,
+) -> Result<(PlannedTensor, PlannedTensor), FormatError> {
+    let expected_hf = [n_expert as u64, 2 * ff as u64, hidden as u64];
+    if src.info.shape.as_slice() != expected_hf {
+        return Err(layout_err(format!(
+            "fused tensor '{}' has shape {:?}, expected {:?} ([experts, 2*ff, hidden]) for {gate_name}/{up_name}",
+            src.raw, src.info.shape, expected_hf
+        )));
+    }
+    let ty = ggml_type_for(src.info.dtype, &src.raw)?;
+    let esize = src.info.dtype.size();
+    let (start, end) = absolute_range(model, src)?;
+    let per_expert = (2 * ff as u64)
+        .checked_mul(hidden as u64)
+        .and_then(|v| v.checked_mul(esize))
+        .ok_or_else(|| layout_err("fused gate_up byte size overflows u64"))?;
+    let half = per_expert / 2;
+    let total = per_expert
+        .checked_mul(n_expert as u64)
+        .ok_or_else(|| layout_err("fused gate_up byte size overflows u64"))?;
+    if end - start != total || src.info.byte_len != total {
+        return Err(corrupt(
+            &src.raw,
+            format!(
+                "fused tensor byte length {} does not match expected {total}",
+                end - start
+            ),
+        ));
+    }
+    let numel = (n_expert as u64)
+        .checked_mul(ff as u64)
+        .and_then(|v| v.checked_mul(hidden as u64))
+        .ok_or_else(|| layout_err("fused gate_up element count overflows u64"))?;
+    let byte_len = expected_bytes(ty, numel, &src.raw)?;
+    if byte_len != half * n_expert as u64 {
+        return Err(layout_err(format!(
+            "fused gate_up per-projection bytes {} do not match expected {byte_len}",
+            half * n_expert as u64
+        )));
+    }
+    let dims = vec![hidden as u64, ff as u64, n_expert as u64];
+    let mut gate_ranges = Vec::with_capacity(n_expert);
+    let mut up_ranges = Vec::with_capacity(n_expert);
+    for e in 0..n_expert as u64 {
+        let base = start + e * per_expert;
+        gate_ranges.push(ByteRange {
+            shard: src.shard,
+            offset: base,
+            len: half,
+        });
+        up_ranges.push(ByteRange {
+            shard: src.shard,
+            offset: base + half,
+            len: half,
+        });
+    }
+    let added = byte_len
+        .checked_mul(2)
+        .ok_or_else(|| layout_err("materialization byte count overflows u64"))?;
+    *materialize_bytes = materialize_bytes
+        .checked_add(added)
+        .ok_or_else(|| layout_err("materialization byte count overflows u64"))?;
+    let gate = PlannedTensor {
+        name: gate_name.to_string(),
+        dims: dims.clone(),
+        ty,
+        numel,
+        byte_len,
+        data: PlannedData::Copy(gate_ranges),
+        source: format!("{} (fused gate half)", src.raw),
+    };
+    let up = PlannedTensor {
+        name: up_name.to_string(),
+        dims,
+        ty,
+        numel,
+        byte_len,
+        data: PlannedData::Copy(up_ranges),
+        source: format!("{} (fused up half)", src.raw),
+    };
+    Ok((gate, up))
+}
+
+/// Plan the complete GGUF tensor set for a validated HF config and weights.
+pub fn plan_tensors(cfg: &HfConfig, model: &SafeTensorsModel) -> Result<TensorPlan, FormatError> {
+    let mut warnings = Vec::new();
+
+    // Pre-quantized checkpoints (GPTQ/AWQ/bitsandbytes/FP8) must be rejected
+    // before dtype mapping so the message explains the real problem.
+    for (_, info) in model.tensors() {
+        if is_prequantized_tensor_name(&info.name) {
+            return Err(FormatError::PreQuantized {
+                reason: format!(
+                    "tensor '{}' is a GPTQ/AWQ/bitsandbytes/FP8 pre-quantized parameter; only dense f16/bf16/f32 or plain integer checkpoints can be loaded directly",
+                    info.name
+                ),
+            });
+        }
+    }
+
+    struct Norm<'a> {
+        raw: String,
+        shard: usize,
+        info: &'a SafeTensorInfo,
+        rel: String,
+    }
+    let mut normalized: Vec<Norm> = Vec::with_capacity(model.tensor_count());
+    let mut wrapper: Option<&'static str> = None;
+    let mut tower_style: Option<bool> = None;
+    for (shard, info) in model.tensors() {
+        let raw = info.name.as_str();
+        if raw.ends_with(".rotary_emb.inv_freq")
+            || raw.ends_with(".rotary_emb.cos_cached")
+            || raw.ends_with(".rotary_emb.sin_cached")
+        {
+            continue;
+        }
+        let (w, mut rest) = strip_outer_wrapper(raw);
+        match wrapper {
+            None => wrapper = Some(w),
+            Some(prev) if prev == w => {}
+            Some(prev) => {
+                return Err(layout_err(format!(
+                    "mixed prefix schemes: tensor '{raw}' uses wrapper '{w}' but earlier tensors used '{prev}'"
+                )))
+            }
+        }
+        if rest.starts_with("lm_head.") {
+            if rest != "lm_head.weight" {
+                return Err(layout_err(format!(
+                    "unsupported output-head tensor '{raw}'"
+                )));
+            }
+            normalized.push(Norm {
+                raw: raw.to_string(),
+                shard,
+                info,
+                rel: "lm_head.weight".to_string(),
+            });
+            continue;
+        }
+        let style = if let Some(s) = rest.strip_prefix("model.") {
+            rest = s;
+            true
+        } else {
+            false
+        };
+        match tower_style {
+            None => tower_style = Some(style),
+            Some(prev) if prev == style => {}
+            Some(prev) => {
+                return Err(layout_err(format!(
+                    "mixed prefix schemes: tensor '{raw}' uses the {} tower form but earlier tensors use the {} form",
+                    if style { "'model.'-prefixed" } else { "bare" },
+                    if prev { "'model.'-prefixed" } else { "bare" }
+                )))
+            }
+        }
+        normalized.push(Norm {
+            raw: raw.to_string(),
+            shard,
+            info,
+            rel: rest.to_string(),
+        });
+    }
+
+    let mut globals: BTreeMap<String, SourceTensor> = BTreeMap::new();
+    let mut layers: BTreeMap<usize, BTreeMap<String, SourceTensor>> = BTreeMap::new();
+    for n in normalized {
+        let src = SourceTensor {
+            raw: n.raw,
+            shard: n.shard,
+            info: n.info,
+        };
+        if matches!(
+            n.rel.as_str(),
+            "embed_tokens.weight" | "norm.weight" | "lm_head.weight"
+        ) {
+            if let Some(prev) = globals.insert(n.rel.clone(), src) {
+                return Err(layout_err(format!(
+                    "duplicate tensor mapping for '{}' ('{}')",
+                    n.rel, prev.raw
+                )));
+            }
+            continue;
+        }
+        if let Some(rest) = n.rel.strip_prefix("layers.") {
+            let Some((idx_str, sub)) = rest.split_once('.') else {
+                return Err(layout_err(format!(
+                    "unrecognized tensor name '{}'",
+                    src.raw
+                )));
+            };
+            let Ok(l) = idx_str.parse::<usize>() else {
+                return Err(layout_err(format!(
+                    "unrecognized tensor name '{}'",
+                    src.raw
+                )));
+            };
+            if l >= cfg.n_layer {
+                return Err(layout_err(format!(
+                    "tensor '{}' references layer {l}, but the model has {} layers",
+                    src.raw, cfg.n_layer
+                )));
+            }
+            if let Some(prev) = layers.entry(l).or_default().insert(sub.to_string(), src) {
+                return Err(layout_err(format!(
+                    "duplicate tensor in layer {l}: '{}' and '{}'",
+                    prev.raw, n.rel
+                )));
+            }
+            continue;
+        }
+        return Err(layout_err(format!(
+            "unsupported tensor '{}' (unrecognized model tensor name)",
+            src.raw
+        )));
+    }
+
+    let e = cfg.n_embd as u64;
+    let n_expert = cfg.n_expert;
+    let ff = cfg.n_ff as u64;
+    let ffe = cfg.n_ff_expert as u64;
+    let vocab = cfg.vocab_size as u64;
+    let mut planned: Vec<PlannedTensor> = Vec::new();
+    let mut materialize_bytes = 0u64;
+
+    let embed = globals
+        .remove("embed_tokens.weight")
+        .ok_or_else(|| FormatError::MissingTensor("token_embd.weight".into()))?;
+    planned.push(plan_matrix(
+        model,
+        &embed,
+        &[vocab, e],
+        "token_embd.weight",
+    )?);
+    let norm = globals
+        .remove("norm.weight")
+        .ok_or_else(|| FormatError::MissingTensor("output_norm.weight".into()))?;
+    planned.push(plan_vector(model, &norm, e, "output_norm.weight")?);
+
+    let lm_head = globals.remove("lm_head.weight");
+    let tied_output = match lm_head {
+        Some(src) => {
+            check_shape_only(&src, &[vocab, e], "output.weight")?;
+            if cfg.tie_word_embeddings {
+                warnings.push(format!(
+                    "tie_word_embeddings=true: ignoring duplicate tensor '{}'",
+                    src.raw
+                ));
+                true
+            } else {
+                planned.push(plan_matrix(model, &src, &[vocab, e], "output.weight")?);
+                false
+            }
+        }
+        None => {
+            warnings.push(
+                "lm_head.weight is missing: the output head reuses token_embd.weight".to_string(),
+            );
+            true
+        }
+    };
+
+    let qd = (cfg.n_head * cfg.key_len) as u64;
+    let kvd = (cfg.n_head_kv * cfg.key_len) as u64;
+    let vd = (cfg.n_head_kv * cfg.value_len) as u64;
+    let od = (cfg.n_head * cfg.value_len) as u64;
+
+    for l in 0..cfg.n_layer {
+        let mut lm = layers.remove(&l).ok_or_else(|| {
+            FormatError::MissingTensor(format!("blk.{l}.* (layer {l} tensors are missing)"))
+        })?;
+        let p = |s: &str| format!("blk.{l}.{s}");
+
+        let attn_norm = take_required(&mut lm, "input_layernorm.weight", &p("attn_norm.weight"))?;
+        planned.push(plan_vector(model, &attn_norm, e, &p("attn_norm.weight"))?);
+        let ffn_norm = take_required(
+            &mut lm,
+            "post_attention_layernorm.weight",
+            &p("ffn_norm.weight"),
+        )?;
+        planned.push(plan_vector(model, &ffn_norm, e, &p("ffn_norm.weight"))?);
+
+        let q = take_required(&mut lm, "self_attn.q_proj.weight", &p("attn_q.weight"))?;
+        planned.push(plan_matrix(model, &q, &[qd, e], &p("attn_q.weight"))?);
+        let k = take_required(&mut lm, "self_attn.k_proj.weight", &p("attn_k.weight"))?;
+        planned.push(plan_matrix(model, &k, &[kvd, e], &p("attn_k.weight"))?);
+        let v = take_required(&mut lm, "self_attn.v_proj.weight", &p("attn_v.weight"))?;
+        planned.push(plan_matrix(model, &v, &[vd, e], &p("attn_v.weight"))?);
+        let o = take_required(&mut lm, "self_attn.o_proj.weight", &p("attn_output.weight"))?;
+        planned.push(plan_matrix(model, &o, &[e, od], &p("attn_output.weight"))?);
+
+        for (hf_key, gguf_suffix, len) in [
+            ("self_attn.q_proj.bias", "attn_q.bias", qd),
+            ("self_attn.k_proj.bias", "attn_k.bias", kvd),
+            ("self_attn.v_proj.bias", "attn_v.bias", vd),
+            ("self_attn.o_proj.bias", "attn_output.bias", e),
+        ] {
+            if let Some(src) = lm.remove(hf_key) {
+                planned.push(plan_vector(model, &src, len, &p(gguf_suffix))?);
+            }
+        }
+        for (hf_key, gguf_suffix) in [
+            ("self_attn.q_norm.weight", "attn_q_norm.weight"),
+            ("self_attn.k_norm.weight", "attn_k_norm.weight"),
+        ] {
+            if let Some(src) = lm.remove(hf_key) {
+                planned.push(plan_vector(
+                    model,
+                    &src,
+                    cfg.key_len as u64,
+                    &p(gguf_suffix),
+                )?);
+            }
+        }
+
+        if cfg.is_moe() {
+            let (router_key, expert_projs): (&str, [(&str, &str); 3]) = if cfg.arch == "mixtral" {
+                (
+                    "block_sparse_moe.gate.weight",
+                    [
+                        ("w1", "ffn_gate_exps.weight"),
+                        ("w3", "ffn_up_exps.weight"),
+                        ("w2", "ffn_down_exps.weight"),
+                    ],
+                )
+            } else {
+                (
+                    "mlp.gate.weight",
+                    [
+                        ("gate_proj", "ffn_gate_exps.weight"),
+                        ("up_proj", "ffn_up_exps.weight"),
+                        ("down_proj", "ffn_down_exps.weight"),
+                    ],
+                )
+            };
+            let router = take_required(&mut lm, router_key, &p("ffn_gate_inp.weight"))?;
+            planned.push(plan_matrix(
+                model,
+                &router,
+                &[n_expert as u64, e],
+                &p("ffn_gate_inp.weight"),
+            )?);
+
+            let has_fused_qwen = cfg.arch == "qwen3moe"
+                && (lm.contains_key("mlp.experts.gate_up_proj.weight")
+                    || lm.contains_key("mlp.experts.gate_up_proj"));
+            let has_stacked3d_qwen = cfg.arch == "qwen3moe"
+                && [
+                    "mlp.experts.gate_proj.weight",
+                    "mlp.experts.up_proj.weight",
+                    "mlp.experts.down_proj.weight",
+                ]
+                .iter()
+                .any(|k| lm.contains_key(*k));
+            if has_fused_qwen {
+                if lm.contains_key("mlp.experts.gate_proj.weight")
+                    || lm.contains_key("mlp.experts.up_proj.weight")
+                {
+                    return Err(layout_err(format!(
+                        "layer {l}: fused mlp.experts.gate_up_proj cannot be mixed with stacked gate_proj/up_proj"
+                    )));
+                }
+                let key = if lm.contains_key("mlp.experts.gate_up_proj.weight") {
+                    "mlp.experts.gate_up_proj.weight"
+                } else {
+                    "mlp.experts.gate_up_proj"
+                };
+                let src = lm.remove(key).expect("checked presence");
+                let (gate, up) = plan_fused_gate_up(
+                    model,
+                    &src,
+                    n_expert,
+                    cfg.n_ff_expert,
+                    cfg.n_embd,
+                    &p("ffn_gate_exps.weight"),
+                    &p("ffn_up_exps.weight"),
+                    &mut materialize_bytes,
+                )?;
+                planned.push(gate);
+                planned.push(up);
+                // Fused gate_up_proj must still supply down experts (per-expert
+                // tensors or one stacked 3-D tensor).
+                let down_stacked_key = "mlp.experts.down_proj.weight";
+                let down_plan = if lm.contains_key(down_stacked_key) {
+                    let src = lm.remove(down_stacked_key).unwrap();
+                    plan_stacked_3d(
+                        model,
+                        &src,
+                        &[n_expert as u64, e, ffe],
+                        &p("ffn_down_exps.weight"),
+                        vec![ffe, e, n_expert as u64],
+                    )?
+                } else {
+                    let mut sources = Vec::with_capacity(n_expert);
+                    for expert in 0..n_expert {
+                        let key = format!("mlp.experts.{expert}.down_proj.weight");
+                        sources.push(take_required(&mut lm, &key, &p("ffn_down_exps.weight"))?);
+                    }
+                    plan_stacked_experts(
+                        model,
+                        &sources,
+                        &[e, ffe],
+                        &p("ffn_down_exps.weight"),
+                        vec![ffe, e, n_expert as u64],
+                        &mut materialize_bytes,
+                    )?
+                };
+                planned.push(down_plan);
+            } else if has_stacked3d_qwen {
+                // Stacked [E, out, in] tensors map zero-copy (bytes equal GGUF layout).
+                let gate = lm
+                    .remove("mlp.experts.gate_proj.weight")
+                    .ok_or_else(|| FormatError::MissingTensor(p("ffn_gate_exps.weight")))?;
+                planned.push(plan_stacked_3d(
+                    model,
+                    &gate,
+                    &[n_expert as u64, ffe, e],
+                    &p("ffn_gate_exps.weight"),
+                    vec![e, ffe, n_expert as u64],
+                )?);
+                let up = lm
+                    .remove("mlp.experts.up_proj.weight")
+                    .ok_or_else(|| FormatError::MissingTensor(p("ffn_up_exps.weight")))?;
+                planned.push(plan_stacked_3d(
+                    model,
+                    &up,
+                    &[n_expert as u64, ffe, e],
+                    &p("ffn_up_exps.weight"),
+                    vec![e, ffe, n_expert as u64],
+                )?);
+                let down = lm
+                    .remove("mlp.experts.down_proj.weight")
+                    .ok_or_else(|| FormatError::MissingTensor(p("ffn_down_exps.weight")))?;
+                planned.push(plan_stacked_3d(
+                    model,
+                    &down,
+                    &[n_expert as u64, e, ffe],
+                    &p("ffn_down_exps.weight"),
+                    vec![ffe, e, n_expert as u64],
+                )?);
+            } else {
+                // Per-expert HF tensors: gate/up are [ff, H], down is [H, ff].
+                for (proj, gguf_suffix, hf_shape, gguf_dims) in [
+                    (
+                        expert_projs[0].0,
+                        expert_projs[0].1,
+                        vec![ffe, e],
+                        vec![e, ffe, n_expert as u64],
+                    ),
+                    (
+                        expert_projs[1].0,
+                        expert_projs[1].1,
+                        vec![ffe, e],
+                        vec![e, ffe, n_expert as u64],
+                    ),
+                    (
+                        expert_projs[2].0,
+                        expert_projs[2].1,
+                        vec![e, ffe],
+                        vec![ffe, e, n_expert as u64],
+                    ),
+                ] {
+                    let prefix = if cfg.arch == "mixtral" {
+                        format!("block_sparse_moe.experts.")
+                    } else {
+                        "mlp.experts.".to_string()
+                    };
+                    let mut sources = Vec::with_capacity(n_expert);
+                    for expert in 0..n_expert {
+                        let key = format!("{prefix}{expert}.{proj}.weight");
+                        sources.push(take_required(&mut lm, &key, &p(gguf_suffix))?);
+                    }
+                    planned.push(plan_stacked_experts(
+                        model,
+                        &sources,
+                        &hf_shape,
+                        &p(gguf_suffix),
+                        gguf_dims,
+                        &mut materialize_bytes,
+                    )?);
+                }
+            }
+        } else {
+            let gate = take_required(&mut lm, "mlp.gate_proj.weight", &p("ffn_gate.weight"))?;
+            planned.push(plan_matrix(model, &gate, &[ff, e], &p("ffn_gate.weight"))?);
+            let up = take_required(&mut lm, "mlp.up_proj.weight", &p("ffn_up.weight"))?;
+            planned.push(plan_matrix(model, &up, &[ff, e], &p("ffn_up.weight"))?);
+            let down = take_required(&mut lm, "mlp.down_proj.weight", &p("ffn_down.weight"))?;
+            planned.push(plan_matrix(model, &down, &[e, ff], &p("ffn_down.weight"))?);
+        }
+
+        if let Some((_, src)) = lm.iter().next() {
+            return Err(reject_feature_or_layout(
+                &src.raw,
+                &format!("unsupported tensor '{}' in layer {l}", src.raw),
+            ));
+        }
+    }
+    if let Some((l, lm)) = layers.iter().next() {
+        let src = lm.values().next().map(|s| s.raw.as_str()).unwrap_or("?");
+        return Err(layout_err(format!(
+            "tensor '{src}' belongs to out-of-range layer {l}"
+        )));
+    }
+
+    // Guard against accidental duplicate output names.
+    let mut seen = HashSet::with_capacity(planned.len());
+    for t in &planned {
+        if !seen.insert(t.name.clone()) {
+            return Err(layout_err(format!(
+                "duplicate GGUF tensor name '{}' produced by mapping",
+                t.name
+            )));
+        }
+    }
+
+    Ok(TensorPlan {
+        tensors: planned,
+        materialize_bytes,
+        warnings,
+        tied_output,
+    })
+}

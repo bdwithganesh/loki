@@ -79,6 +79,8 @@ use thiserror::Error;
 pub enum EngineError {
     #[error("GGUF error: {0}")]
     Gguf(#[from] loki_gguf::GgufError),
+    #[error("model format error: {0}")]
+    Format(#[from] loki_formats::FormatError),
     #[error("tokenizer error: {0}")]
     Tokenizer(#[from] loki_tokenizer::TokenizerError),
     #[error("quantization error: {0}")]

@@ -14,6 +14,7 @@ fixtures = []
 
 [dependencies]
  loki-gguf = { workspace = true }
+ loki-formats = { workspace = true }
  loki-io = { workspace = true }
  loki-tokenizer = { workspace = true }
  thiserror.workspace = true

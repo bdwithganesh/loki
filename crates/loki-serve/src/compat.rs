@@ -132,6 +132,8 @@ pub async fn props(State(state): State<AppState>) -> Response {
         "total_slots": state.max_concurrency(),
         "model_alias": state.model_alias(),
         "model_path": state.config().model_path.display().to_string(),
+        "format": state.model_info().map(|i| i.format.clone()).unwrap_or_else(|| "loading".to_string()),
+        "warnings": state.model_info().map(|i| i.warnings.clone()).unwrap_or_default(),
         "modalities": {"vision": false, "audio": false},
         "build_info": SERVER_VERSION,
         "backend": state.model_info().map(|i| i.backend).unwrap_or_else(|| "loading".to_string()),
