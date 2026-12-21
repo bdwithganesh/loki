@@ -65,3 +65,32 @@ no production code.
   200,064 tokens / 199,744 merges, NFC normalization, `regex` 2026.12.19 with
   the two sequential `minimax-m2` pre-tokenizer patterns; both the first-only
   and two-stage splits agree on every sample).
+
+# Muse-Glimmer (`muse-glimmer`) test fixtures
+
+- `muse_glimmer_tiny_goldens.json` - deterministic tiny-model reference logits
+  and greedy tokens from an offline PyTorch/transformers
+  `MuseGlimmerTextModel` oracle (transformers 5.27.1, torch 2.13) plus an untied
+  output head, converted with the GGUF conventions (Q/K row un-permute, `+1`
+  centered norm gains, synthesized Q/K norm weights) and the same FNV-1a
+  name-seeded LCG weights built by `crates/loki-engine/tests/muse_glimmer.rs`.
+  `main`: vocab 64, hidden 32, FFN 48, 8 layers (sliding window 4, RoPE theta
+  500,000, full-attention NoPE layers 3 and 7, 4 query / 2 KV heads x 8) with
+  a short prompt and an 80-token long prompt crossing the sliding-ring wrap;
+  `edge`: 6 layers, FFN 40, window 3, full layers 1 and 5. Observed max abs
+  logit difference at most 1.8e-6 (test tolerance 1e-4); greedy sequences and
+  prefill/rewind parity are checked.
+- `muse_glimmer_chat_goldens.json` - 34 cases (messages, options, expected
+  rendered text or template error) rendered offline with Jinja2 3.1.6 from the
+  checkpoint's 290-line chat template (generation tags stripped, fixed dates
+  supplied, `tojson` as literal-UTF-8 Python JSON). Covers system preamble and
+  instruction rewrite, reasoning efforts, the Loki no-thinking extension (the
+  oracle pre-applies the same effort mapping), assistant history, ATEM tool
+  calls, tool results by name/id, tool/namespace definitions and deferral
+  modes, `response_format`, timestamps/escaping and template errors.
+- `crates/loki-tokenizer/tests/fixtures/llama4_tiny.json` - tiny tokenizer
+  fixture generated with Python `tokenizers` for the `llama4` (GPT-4o/o200k)
+  byte-level BPE pre-tokenizer: token strings/types, merges, special ids and
+  expected ids for ASCII, contractions, digit runs, punctuation, newlines,
+  slashes, accented/Latin, CJK, Cyrillic/Greek/Arabic, combining marks, emoji
+  and special tokens (`llama4_pre.rs`).

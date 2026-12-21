@@ -60,6 +60,10 @@ pub struct SlotState {
     pub layers: Vec<LayerKv>,
     /// Next position to generate; number of tokens currently in the KV cache.
     pub pos: usize,
+    /// Highest position ever written plus one since the last reset. Rewinds
+    /// lower `pos` without overwriting ring rows, so retention must be judged
+    /// from this high-water mark rather than from `pos`.
+    pub high_water: usize,
 }
 
 impl SlotState {
@@ -67,7 +71,11 @@ impl SlotState {
         let layers = (0..cfg.n_layer)
             .map(|layer| LayerKv::new(cfg, layer, capacity))
             .collect();
-        Self { layers, pos: 0 }
+        Self {
+            layers,
+            pos: 0,
+            high_water: 0,
+        }
     }
 
     /// Store `k`/`v` for `(pos, layer_idx)` in the proper table/ring row.
@@ -83,12 +91,17 @@ impl SlotState {
         let start = slot * kv_dim;
         layer.k[start..start + kv_dim].copy_from_slice(k);
         layer.v[start..start + kv_dim].copy_from_slice(v);
+        let written = pos.saturating_add(1);
+        if written > self.high_water {
+            self.high_water = written;
+        }
     }
 
     /// Reset the sequence position. KV rows are left in place; positions past
     /// `pos` are unreachable and later stores overwrite ring rows.
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.high_water = 0;
     }
 
     /// Exact resident KV bytes for `capacity` positions (one slot).
@@ -112,12 +125,14 @@ impl SlotState {
     /// Rewind to `pos` without replaying tokens.
     ///
     /// Full-attention layers retain every position. Sliding ring layers retain
-    /// only the most recent `ring_len` positions, so a rewind is refused when
-    /// any sliding layer would need a position older than its retained ring
-    /// (`current - ring_len > pos - (window - 1)`). On success `pos` is
-    /// updated; later stores overwrite the rewound ring rows.
+    /// only the most recent `ring_len` positions since the last reset (tracked
+    /// by `high_water`, which never regresses on rewind), so a rewind is
+    /// refused when any sliding layer would need a position older than its
+    /// retained ring (`high_water - ring_len > pos - (window - 1)`). On success
+    /// `pos` is updated; later stores overwrite the rewound ring rows.
     pub fn rewind(&mut self, pos: usize) -> Result<(), EngineError> {
         let current = self.pos;
+        let high_water = self.high_water;
         if pos > current {
             return Err(EngineError::Inference(format!(
                 "muse-glimmer rewind position {pos} exceeds current position {current}"
@@ -134,7 +149,7 @@ impl SlotState {
             if !layer.sliding {
                 continue;
             }
-            let avail_start = current.saturating_sub(layer.ring_len);
+            let avail_start = high_water.saturating_sub(layer.ring_len);
             let need_start = pos.saturating_sub(layer.window.saturating_sub(1));
             if avail_start > need_start {
                 return Err(EngineError::UnsupportedFeature(
@@ -254,6 +269,7 @@ mod tests {
                                  // is current - 8. Need_start = pos - 3.
         let mut state = SlotState::new(&cfg, 8);
         state.pos = 8;
+        state.high_water = 8;
         // pos=3: need_start=0, avail_start=0 -> allowed.
         assert!(state.rewind(3).is_ok());
         assert_eq!(state.pos, 3);
@@ -274,6 +290,7 @@ mod tests {
         // avail_start=4. pos=6 needs 3 < 4 => refused; pos=7 needs 4 => allowed.
         let mut small = SlotState::new(&cfg, 4);
         small.pos = 8;
+        small.high_water = 8;
         let err = small.rewind(6).unwrap_err();
         assert!(matches!(err, EngineError::UnsupportedFeature(_)));
         assert_eq!(small.pos, 8, "failed rewind leaves position unchanged");
@@ -290,8 +307,61 @@ mod tests {
         w1.sliding_window = 1;
         let mut s = SlotState::new(&w1, 4);
         s.pos = 8;
+        s.high_water = 8;
         assert!(s.rewind(4).is_ok());
         s.pos = 8;
         assert!(s.rewind(3).is_err());
+    }
+
+    #[test]
+    fn chained_rewind_uses_high_water_not_current_position() {
+        // Tiny window 4 + margin 64 => sliding ring 68 with capacity 128.
+        let cfg = tiny_config();
+        let kv_dim = cfg.kv_dim();
+        let mut state = SlotState::new(&cfg, 128);
+        let mut kv = vec![0.0f32; kv_dim];
+        // Request A writes 80 positions (high-water 80).
+        for pos in 0..80 {
+            kv.fill(pos as f32);
+            for layer in 0..cfg.n_layer {
+                state.store(pos, layer, &kv, &kv);
+            }
+        }
+        state.pos = 80;
+        assert_eq!(state.high_water, 80);
+        // Request B rewinds to 78 (need_start 75, avail_start 12: allowed),
+        // overwrites position 78 and ends at 79. High-water stays 80.
+        assert!(state.rewind(78).is_ok());
+        kv.fill(777.0);
+        for layer in 0..cfg.n_layer {
+            state.store(78, layer, &kv, &kv);
+        }
+        state.pos = 79;
+        assert_eq!(state.high_water, 80);
+        // Request C wants to rewind to 14. With `current = 79`, the old
+        // formula allowed this (79 - 68 = 11 <= 14 - 3 = 11), but ring slot 11
+        // still holds position 79 (written by A) rather than position 11.
+        // The high-water mark gives 80 - 68 = 12 > 11 and refuses.
+        let err = state.rewind(14).unwrap_err();
+        assert!(matches!(err, EngineError::UnsupportedFeature(_)), "{err:?}");
+        assert_eq!(state.pos, 79, "refused rewind leaves position unchanged");
+        // Boundary: pos=15 needs position 12 which is retained (avail 12).
+        assert!(state.rewind(15).is_ok());
+        assert_eq!(state.pos, 15);
+        assert_eq!(state.high_water, 80);
+        // A reset clears both position and the high-water mark, allowing the
+        // next sequence to reuse the ring from scratch.
+        state.reset();
+        assert_eq!(state.pos, 0);
+        assert_eq!(state.high_water, 0);
+        for pos in 0..20 {
+            kv.fill(pos as f32);
+            for layer in 0..cfg.n_layer {
+                state.store(pos, layer, &kv, &kv);
+            }
+        }
+        state.pos = 20;
+        assert!(state.rewind(20).is_ok());
+        assert!(state.rewind(1).is_ok());
     }
 }

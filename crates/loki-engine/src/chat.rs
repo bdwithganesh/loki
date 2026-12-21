@@ -28,6 +28,9 @@ pub struct ChatMessage {
     pub end_turn: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub render_timestamp: Option<bool>,
+    /// Optional display timestamp string for the Muse template's
+    /// `render_timestamp` branch; non-string datetime objects (and their
+    /// `strftime` formatting) are not representable in `ChatMessage`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp: Option<String>,
 }
@@ -1063,6 +1066,13 @@ fn muse_tojson_string(value: &str) -> String {
     muse_tojson(&serde_json::Value::String(value.to_string()))
 }
 
+/// Print an optional JSON value the way Jinja prints an absent field (empty
+/// string) versus an explicit value/null (`jinja_string_value`, so null
+/// becomes "None" like Python).
+fn muse_opt_string(value: Option<&serde_json::Value>) -> String {
+    value.map(jinja_string_value).unwrap_or_default()
+}
+
 fn muse_message_reasoning(message: &ChatMessage) -> Option<&str> {
     match message
         .reasoning_content
@@ -1085,9 +1095,20 @@ fn muse_render_atem(tc: &serde_json::Value) -> Result<String, EngineError> {
                 "tool_call is missing a function object with name and arguments".into(),
             )
         })?;
-    let name = jinja_string_value(function.get("name").unwrap_or(&serde_json::Value::Null));
-    let args = match function.get("arguments") {
-        Some(serde_json::Value::Object(map)) => map,
+    let name = muse_opt_string(function.get("name"));
+    // OpenAI/Anthropic wire history stores function.arguments as a JSON
+    // string; the template expects a mapping. Accept a JSON-object string
+    // here (equivalent to deserializing before apply_chat_template) and keep
+    // rejecting anything that is not an object mapping.
+    let parsed_args = function
+        .get("arguments")
+        .and_then(|value| value.as_str())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+    let args = match (function.get("arguments"), parsed_args.as_ref()) {
+        (Some(serde_json::Value::Object(map)), _) => std::borrow::Cow::Borrowed(map),
+        (Some(serde_json::Value::String(_)), Some(serde_json::Value::Object(map))) => {
+            std::borrow::Cow::Owned(map.clone())
+        }
         _ => {
             return Err(EngineError::Template(
                 "This chat template requires tool_call.function.arguments to be a dict (mapping). The jinja sandbox has no JSON parser, so deserialize the arguments string before calling apply_chat_template."
@@ -1098,7 +1119,7 @@ fn muse_render_atem(tc: &serde_json::Value) -> Result<String, EngineError> {
     let mut out = String::from("<atem:function_calls>\n<atem:invoke name=\"");
     out.push_str(&muse_esc_attr(&name));
     out.push_str("\">\n");
-    for (key, value) in args {
+    for (key, value) in args.iter() {
         out.push_str("<atem:parameter name=\"");
         out.push_str(&muse_esc_attr(key));
         out.push_str("\">");
@@ -1191,12 +1212,16 @@ fn muse_render_tool_defs(tools: &serde_json::Value, mode: &str) -> Result<String
                 .filter(|v| json_truthy(v))
                 .map(jinja_string_value)
                 .unwrap_or_default();
-            let members: &[serde_json::Value] = object
-                .get("tools")
-                .filter(|v| json_truthy(v))
-                .and_then(|v| v.as_array())
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
+            let members: &[serde_json::Value] = match object.get("tools").filter(|v| json_truthy(v))
+            {
+                Some(serde_json::Value::Array(items)) => items.as_slice(),
+                Some(_) => {
+                    return Err(EngineError::Template(
+                        "namespace tool 'tools' must be an array".into(),
+                    ))
+                }
+                None => &[],
+            };
             let mut flags_t = false;
             let mut flags_f = false;
             for member in members {
@@ -1224,8 +1249,7 @@ fn muse_render_tool_defs(tools: &serde_json::Value, mode: &str) -> Result<String
                     ns_desc = format!("{prefix}[deferred: use tool_search to discover functions]");
                 }
             }
-            let tool_name =
-                jinja_string_value(object.get("name").unwrap_or(&serde_json::Value::Null));
+            let tool_name = muse_opt_string(object.get("name"));
             meta.push_str("\n{\"name\": ");
             meta.push_str(&muse_esc(&muse_tojson_string(&tool_name)));
             meta.push_str(", \"description\": ");
@@ -1257,8 +1281,7 @@ fn muse_render_tool_defs(tools: &serde_json::Value, mode: &str) -> Result<String
                     .is_some_and(|v| matches!(v, serde_json::Value::Bool(false)));
                 let eager = flags_t && flags_f && explicit_false;
                 if !ns_deferred || eager || mode == "tool_name_only" {
-                    let member_name =
-                        jinja_string_value(mfn_obj.get("name").unwrap_or(&serde_json::Value::Null));
+                    let member_name = muse_opt_string(mfn_obj.get("name"));
                     let deferred = if ns_deferred {
                         !eager
                     } else {
@@ -1282,7 +1305,7 @@ fn muse_render_tool_defs(tools: &serde_json::Value, mode: &str) -> Result<String
                 loose = true;
             }
             let deferred = function.get("defer_loading").is_some_and(json_truthy);
-            let name = jinja_string_value(function.get("name").unwrap_or(&serde_json::Value::Null));
+            let name = muse_opt_string(function.get("name"));
             fns.push_str(&muse_fn_line(&name, function, deferred, mode));
         }
     }
@@ -1308,14 +1331,11 @@ fn muse_render_valid_recipients(tools: Option<&serde_json::Value>) -> String {
             for tool in items {
                 let ty = tool.get("type").and_then(|v| v.as_str()).unwrap_or("");
                 if ty == "namespace" {
-                    let name =
-                        jinja_string_value(tool.get("name").unwrap_or(&serde_json::Value::Null));
+                    let name = muse_opt_string(tool.get("name"));
                     names.push(format!("{name}.*"));
                 } else if first.is_none() {
                     let function = tool.get("function").unwrap_or(tool);
-                    let name = jinja_string_value(
-                        function.get("name").unwrap_or(&serde_json::Value::Null),
-                    );
+                    let name = muse_opt_string(function.get("name"));
                     first = Some(name.clone());
                     names.push(format!("[func_name] (e.g., {name})"));
                 }
@@ -1392,9 +1412,13 @@ fn muse_resolve_effort(
 ///
 /// The embedded template contains a `{% generation %}` loss-mask block that
 /// generic Jinja engines without that extension reject; this function
-/// reproduces its output directly. `enable_thinking=false` or a reasoning
-/// effort of `none`/`off` selects the template's least-reasoning (low = 8)
-/// path and closes an empty `to=self` message in the generation prompt.
+/// reproduces its layout for template-valid inputs. It also implements Loki
+/// extensions the embedded template lacks: effort aliases `minimal`/`max`,
+/// and `enable_thinking=false` or reasoning effort `none`/`off` selecting the
+/// least-reasoning (low = 8) path with an empty closed `to=self` message in
+/// the generation prompt. This public entry point uses the literal
+/// `<|begin_of_text|>`; the tokenizer-aware `render_chat_template` dispatch
+/// substitutes the checkpoint's BOS token text.
 pub fn render_muse_glimmer_template(
     messages: &[ChatMessage],
     opts: &ChatOptions,
@@ -1444,12 +1468,15 @@ fn render_muse_glimmer_with_bos(
     let mut sys_parts: Vec<String> = vec![
         "You are an open source large language model trained by Meta Superintelligence Labs"
             .to_string(),
-        format!("Knowledge cutoff: {}.", jinja_string_value(&cutoff_date)),
+        format!(
+            "Knowledge cutoff: {}.",
+            muse_esc(&jinja_string_value(&cutoff_date))
+        ),
     ];
     if json_truthy(&current_date) {
         sys_parts.push(format!(
             "Current date: {}.",
-            jinja_string_value(&current_date)
+            muse_esc(&jinja_string_value(&current_date))
         ));
     }
     if let Some(instructions) = &instructions {
@@ -1540,11 +1567,9 @@ fn render_muse_glimmer_with_bos(
                                     .and_then(|v| v.as_str())
                                     .is_some_and(|id| id == tcid);
                                 if id_matches {
-                                    if let Some(name) =
-                                        tc.get("function").and_then(|f| f.get("name"))
-                                    {
-                                        resolved = jinja_string_value(name);
-                                    }
+                                    resolved = muse_opt_string(
+                                        tc.get("function").and_then(|f| f.get("name")),
+                                    );
                                 }
                             }
                         }
@@ -1593,9 +1618,7 @@ fn render_muse_glimmer_with_bos(
                                         .into(),
                                 )
                             })?;
-                        let name = jinja_string_value(
-                            function.get("name").unwrap_or(&serde_json::Value::Null),
-                        );
+                        let name = muse_opt_string(function.get("name"));
                         out.push_str("<|start|>assistant to=");
                         out.push_str(&muse_esc_header(&name));
                         out.push_str("<|message|>");

@@ -606,9 +606,13 @@ impl Tokenizer {
             // already starts with the BOS token recognized as a special token.
             let already_has_bos = parse_special
                 && self.bos_id.is_some_and(|bos| {
-                    self.tokens.get(bos as usize).is_some_and(|bos_text| {
-                        !bos_text.is_empty() && text.starts_with(bos_text.as_str())
-                    })
+                    // Only recognize the literal when that id is actually a
+                    // special token in this checkpoint; an odd token-type table
+                    // that marks BOS as normal must not suppress BOS insertion.
+                    self.specials.iter().any(|special| special.id == bos)
+                        && self.tokens.get(bos as usize).is_some_and(|bos_text| {
+                            !bos_text.is_empty() && text.starts_with(bos_text.as_str())
+                        })
                 });
             if let Some(b) = self.bos_id {
                 if !already_has_bos {

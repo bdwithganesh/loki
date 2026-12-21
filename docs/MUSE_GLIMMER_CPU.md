@@ -107,16 +107,19 @@ layout `[kv_head * head_dim]` (256 K floats + 256 V floats = 512 floats =
 - Full-attention layers keep every position: `13 * capacity * 512 * 4` bytes
   (26 KiB/token; 208 MiB at 8,192; 3.25 GiB at 131,072; 26 GiB at 1,048,576).
 - Sliding layers use a ring of `min(capacity, 2048 + 64)` rows
-  (2,112 rows at real capacity): `39 * 2112 * 2048 = 168,673,280` bytes
+  (2,112 rows at real capacity): `39 * 2112 * 2048 = 168,689,664` bytes
   (~160.9 MiB) regardless of context above 2,112.
 - Total per slot: **386,793,472 bytes** (~368.9 MiB) at 8,192, ~3.41 GiB at
   131,072, ~26.2 GiB at 1,048,576. `max_slots` multiplies memory; each slot owns a
   full `SlotState` and scratch buffers.
 
 `SlotState::rewind(pos)` retains full-layer rows and accepts a rewind only if
-every sliding layer still has `current - ring_len <= pos - (window - 1)`
-(meaning all positions needed by the next query are still in the ring); `pos = 0`
-always resets and `pos > current` errors. `RunnerBackend::rewind` resets on a
+every sliding layer still has `high_water - ring_len <= pos - (window - 1)`,
+where `high_water` is the highest position written plus one since the last
+reset (meaning all positions needed by the next query are still in the ring
+and no earlier rewind can have left stale rows); `high_water` never regresses
+on rewind, `pos = 0` resets both position and high-water mark, and
+`pos > current` errors. `RunnerBackend::rewind` resets on a
 refused rewind, and `Engine::generate` checks the runner position after rewind
 and falls back to a full prefill from position 0 (`reused = 0`) when the
 bounded ring cannot retain the cached prefix. Slot snapshots, persistent prompt
@@ -137,9 +140,11 @@ caches and paging are not implemented for this backend and report
   `<|message|>` 200023.
 - `render_muse_glimmer_template` (in `chat.rs`, dispatched automatically when
   the embedded template contains `atem:function_calls`, `Reasoning effort` and
-  `<|start|>system`) reproduces the 291-line template natively because minijinja
-  does not support its `{% generation %}` loss-mask block. The output matches
-  the Python Jinja2 oracle byte-for-byte for:
+  `<|start|>system`) reproduces the embedded 290-line template layout natively
+  for template-valid inputs because minijinja does not support its
+  `{% generation %}` loss-mask block. Output matches the Python Jinja2 oracle
+  byte-for-byte for template-valid inputs; Loki-specific extensions are marked
+  below and applied before the same layout:
   - the synthetic system preamble (`You are an open source large language model
     trained by Meta Superintelligence Labs`, `Knowledge cutoff`, `Current date`,
     `Reasoning strength`, valid recipients list);
@@ -165,8 +170,22 @@ caches and paging are not implemented for this backend and report
     and template-compatible JSON spacing / key order / UTF-8 literals;
   - common template errors (tool message without name/id, non-mapping tool
     arguments).
+  - Extensions beyond the embedded Jinja template: reasoning-effort aliases
+    `minimal` mapped to `low` and `max` mapped to `xhigh`, and no-thinking
+    mode (`none`/`off` effort or `enable_thinking=false`) are handled before
+    rendering because the embedded template rejects unknown efforts and has no
+    reasoning-off branch (the Python oracle applies the same mapping first).
+    OpenAI/Anthropic tool-call history with JSON-string `function.arguments` is
+    parsed to a mapping (invalid or non-object strings still raise a template
+    error). Namespace tool `tools` must be an array (a truthy non-array value
+    raises a template error). Absent optional tool/function names render as
+    empty strings rather than `None`. The public
+    `render_muse_glimmer_template` uses `<|begin_of_text|>` literally while
+    `render_chat_template` substitutes the tokenizer's BOS token.
 - `ChatMessage` carries optional `recipient`, `end_turn`, `reasoning`,
   `render_timestamp` and `timestamp` fields for the template branches.
+  `timestamp` is a display string only; non-string datetime objects and their
+  `strftime` formatting are not representable in `ChatMessage`.
 - The native ATEM **output parser** (turning generated `to=self` /
   `to=<tool>` messages into reasoning/content/tool-call events) is deferred:
   generation currently emits the raw markup through the normal decoder. Serve
@@ -190,7 +209,7 @@ caches and paging are not implemented for this backend and report
   inert), speculative modes/draft models, persistent prompt-cache directories,
   paged KV flags, int8 KV, MoE cache/format/fast-path options, VRAM budgets and
   non-default GPU weight formats. Explicit `--gpu-layers all|auto|N>0` on
-  CPU-only architectures (`qwen4exp`, `muse-glimmer`) is rejected at the CLI
+  CPU-only architectures (`qwen4exp`, `mimo2`, `minimaxm31_sakura`, `muse-glimmer`) is rejected at the CLI
   boundary by the generalized guard.
 - Slot snapshot save/restore and speculative verification return clear
   unsupported errors.
@@ -233,15 +252,18 @@ Always-run tests (`cargo test --workspace`):
 - `loki-formats` inspect test reports `muse-glimmer` GGUF as loadable; CLI guard
   unit test covers both CPU-only architectures.
 
-Real-checkpoint tests (`crates/loki-engine/tests/muse_glimmer.rs`) run when
-`LOKI_MUSE_GLIMMER_MODEL` points to the GGUF, or when the default
-`E:\loki\models\muse-glimmer\Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf` exists
-with the expected final size 15,218,454,464 bytes; otherwise each prints a skip
+Real-checkpoint tests (`crates/loki-engine/tests/muse_glimmer.rs`) run only
+when the `LOKI_MUSE_GLIMMER_MODEL` environment variable points to the GGUF
+checkpoint (no workstation path is committed); otherwise each prints a skip
 line and returns. They assert the 731-tensor / IQ4_XS 365 + Q5_K 52 + Q6_K 1 +
 F32 313 inventory, `loki inspect` loadability, real geometry/summary/KV sizes,
 special ids, France prompt rendering/token ids (166 tokens) and plain tokenizer
-goldens, greedy generation with deterministic reruns, and short
-token-by-token/prefill parity.
+goldens, greedy generation matching the recorded raw-prompt token sequence
+`[200007, 200022, 140680, 328, 76976, 200023, 65811]` with finish `Stop` and
+deterministic reruns, and short token-by-token/prefill parity. Setting
+`LOKI_MUSE_GLIMMER_CHAT_GREEDY=1` additionally runs the heavier 166-token
+chat-prefill golden asserting `[328, 19669, 200023, 2991, 1657, 328, 3168, 38]`
+with finish `Length`.
 
 **Measured on the complete IQ4_XS artifact (15,218,454,464 bytes, byte-exact
 final size; release `loki-cli` / release test binary, Windows 11, Ryzen 9

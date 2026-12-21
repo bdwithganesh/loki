@@ -17,6 +17,17 @@ pub const DEFAULT_EOT_TOKEN_ID: u32 = 200_008;
 /// Sliding layers keep `min(capacity, sliding_window + RING_MARGIN)` KV rows.
 pub const RING_MARGIN: usize = 64;
 
+/// Conservative geometry ceilings applied before any tensor inventory or
+/// state allocation is built from checkpoint metadata.
+pub const MAX_LAYERS: usize = 512;
+pub const MAX_HIDDEN: usize = 1 << 20;
+pub const MAX_INTERMEDIATE: usize = 1 << 24;
+pub const MAX_HEADS: usize = 4096;
+pub const MAX_HEAD_DIM: usize = 4096;
+pub const MAX_PROJECTION: usize = 1 << 24;
+pub const MAX_VOCAB: usize = 1 << 24;
+pub const MAX_CONTEXT: usize = 1 << 24;
+
 /// Metadata keys required for the implemented checkpoint layout (architecture
 /// keys, `general.architecture` / `general.type`, and the tokenizer keys the
 /// runner relies on).
@@ -340,6 +351,49 @@ impl MuseGlimmerConfig {
         let head_dim = key_length;
         let rope_dim = head_dim;
 
+        // Reject out-of-range or overflowing geometry before tokenizer/tensor
+        // validation or any inventory/state allocation.
+        for (key, value, max) in [
+            ("muse-glimmer.block_count", n_layer, MAX_LAYERS),
+            ("muse-glimmer.embedding_length", n_embd, MAX_HIDDEN),
+            ("muse-glimmer.feed_forward_length", n_ff, MAX_INTERMEDIATE),
+            ("muse-glimmer.context_length", context_length, MAX_CONTEXT),
+            ("muse-glimmer.attention.head_count", n_head, MAX_HEADS),
+            ("muse-glimmer.attention.head_count_kv", n_head_kv, MAX_HEADS),
+            ("muse-glimmer.attention.key_length", head_dim, MAX_HEAD_DIM),
+        ] {
+            if value > max {
+                return Err(invalid(
+                    key,
+                    format!("{value} exceeds the supported maximum {max}"),
+                ));
+            }
+        }
+        let q_dim = n_head.checked_mul(head_dim).ok_or_else(|| {
+            invalid(
+                "muse-glimmer.attention.head_count",
+                format!("head_count ({n_head}) * key_length ({head_dim}) overflows usize"),
+            )
+        })?;
+        if q_dim > MAX_PROJECTION {
+            return Err(invalid(
+                "muse-glimmer.attention.head_count",
+                format!("head_count * key_length ({q_dim}) exceeds the supported maximum {MAX_PROJECTION}"),
+            ));
+        }
+        let kv_dim = n_head_kv.checked_mul(head_dim).ok_or_else(|| {
+            invalid(
+                "muse-glimmer.attention.head_count_kv",
+                format!("head_count_kv ({n_head_kv}) * key_length ({head_dim}) overflows usize"),
+            )
+        })?;
+        if kv_dim > MAX_PROJECTION {
+            return Err(invalid(
+                "muse-glimmer.attention.head_count_kv",
+                format!("head_count_kv * key_length ({kv_dim}) exceeds the supported maximum {MAX_PROJECTION}"),
+            ));
+        }
+
         let rms_eps = req_f32(gguf, "muse-glimmer.attention.layer_norm_rms_epsilon")?;
         if rms_eps <= 0.0 {
             return Err(invalid(
@@ -452,7 +506,7 @@ impl MuseGlimmerConfig {
             }
         }
 
-        Ok(Self {
+        let cfg = Self {
             name,
             n_vocab,
             n_embd,
@@ -473,15 +527,168 @@ impl MuseGlimmerConfig {
             eos_token_id,
             eot_token_id,
             file_type,
-        })
+        };
+        cfg.validate_geometry()?;
+        Ok(cfg)
+    }
+
+    /// Validate dimensions, ceilings and checked projection arithmetic.
+    ///
+    /// Called by `from_gguf` and again before tensor validation/allocation so
+    /// malformed or hand-constructed configs cannot wrap `head_count *
+    /// head_dim` or build an unbounded tensor inventory.
+    pub fn validate_geometry(&self) -> Result<(), EngineError> {
+        let bad = |key: &str, reason: String| EngineError::InvalidMetadata {
+            key: key.to_string(),
+            reason,
+        };
+        let check_range = |key: &str, value: usize, max: usize| -> Result<(), EngineError> {
+            if value == 0 || value > max {
+                return Err(bad(
+                    key,
+                    format!("{value} is outside the supported range 1..={max}"),
+                ));
+            }
+            Ok(())
+        };
+        check_range("muse-glimmer.block_count", self.n_layer, MAX_LAYERS)?;
+        check_range("muse-glimmer.embedding_length", self.n_embd, MAX_HIDDEN)?;
+        check_range(
+            "muse-glimmer.feed_forward_length",
+            self.n_ff,
+            MAX_INTERMEDIATE,
+        )?;
+        check_range(
+            "muse-glimmer.context_length",
+            self.context_length,
+            MAX_CONTEXT,
+        )?;
+        check_range("token_embd.weight", self.n_vocab, MAX_VOCAB)?;
+        check_range("muse-glimmer.attention.head_count", self.n_head, MAX_HEADS)?;
+        check_range(
+            "muse-glimmer.attention.head_count_kv",
+            self.n_head_kv,
+            MAX_HEADS,
+        )?;
+        check_range(
+            "muse-glimmer.attention.key_length",
+            self.head_dim,
+            MAX_HEAD_DIM,
+        )?;
+        if self.n_head % self.n_head_kv != 0 {
+            return Err(bad(
+                "muse-glimmer.attention.head_count",
+                format!(
+                    "head_count ({}) must be divisible by head_count_kv ({})",
+                    self.n_head, self.n_head_kv
+                ),
+            ));
+        }
+        let q_dim = self.n_head.checked_mul(self.head_dim).ok_or_else(|| {
+            bad(
+                "muse-glimmer.attention.head_count",
+                format!(
+                    "head_count ({}) * key_length ({}) overflows usize",
+                    self.n_head, self.head_dim
+                ),
+            )
+        })?;
+        if q_dim > MAX_PROJECTION {
+            return Err(bad(
+                "muse-glimmer.attention.head_count",
+                format!(
+                    "head_count * key_length ({q_dim}) exceeds supported maximum {MAX_PROJECTION}"
+                ),
+            ));
+        }
+        let kv_dim = self.n_head_kv.checked_mul(self.head_dim).ok_or_else(|| {
+            bad(
+                "muse-glimmer.attention.head_count_kv",
+                format!(
+                    "head_count_kv ({}) * key_length ({}) overflows usize",
+                    self.n_head_kv, self.head_dim
+                ),
+            )
+        })?;
+        if kv_dim > MAX_PROJECTION {
+            return Err(bad(
+                "muse-glimmer.attention.head_count_kv",
+                format!("head_count_kv * key_length ({kv_dim}) exceeds supported maximum {MAX_PROJECTION}"),
+            ));
+        }
+        if self.sliding.len() != self.n_layer {
+            return Err(bad(
+                "muse-glimmer.attention.sliding_window_pattern",
+                format!(
+                    "has {} entries; expected block_count ({})",
+                    self.sliding.len(),
+                    self.n_layer
+                ),
+            ));
+        }
+        if self.sliding.iter().any(|&s| s) && self.sliding_window == 0 {
+            return Err(bad(
+                "muse-glimmer.attention.sliding_window",
+                "must be positive when any layer uses sliding-window attention".into(),
+            ));
+        }
+        if self.rope_dim == 0 || self.rope_dim % 2 != 0 || self.rope_dim > self.head_dim {
+            return Err(bad(
+                "muse-glimmer.attention.key_length",
+                format!(
+                    "rope_dim {} must be even, positive and <= head_dim {}",
+                    self.rope_dim, self.head_dim
+                ),
+            ));
+        }
+        if !(self.rms_eps > 0.0 && self.rms_eps.is_finite()) {
+            return Err(bad(
+                "muse-glimmer.attention.layer_norm_rms_epsilon",
+                "must be finite and positive".into(),
+            ));
+        }
+        if !(self.rope_theta > 0.0 && self.rope_theta.is_finite()) {
+            return Err(bad(
+                "muse-glimmer.rope.freq_base",
+                "must be finite and positive".into(),
+            ));
+        }
+        if let Some(scale) = self.logit_scale {
+            if !(scale > 0.0 && scale.is_finite()) {
+                return Err(bad(
+                    "muse-glimmer.logit_scale",
+                    "must be finite and positive".into(),
+                ));
+            }
+        }
+        if let Some(cap) = self.final_logit_softcap {
+            if !(cap > 0.0 && cap.is_finite()) {
+                return Err(bad(
+                    "muse-glimmer.final_logit_softcapping",
+                    "must be finite and positive".into(),
+                ));
+            }
+        }
+        if self
+            .n_layer
+            .checked_mul(14)
+            .and_then(|v| v.checked_add(3))
+            .is_none()
+        {
+            return Err(bad(
+                "muse-glimmer.block_count",
+                "tensor inventory size overflow".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn q_dim(&self) -> usize {
-        self.n_head * self.head_dim
+        self.n_head.saturating_mul(self.head_dim)
     }
 
     pub fn kv_dim(&self) -> usize {
-        self.n_head_kv * self.head_dim
+        self.n_head_kv.saturating_mul(self.head_dim)
     }
 
     pub fn sliding_layers(&self) -> usize {
@@ -538,6 +745,7 @@ impl MuseGlimmerConfig {
 
     /// Validate every expected tensor name, shape, storage type and byte range.
     pub fn validate_tensors(&self, gguf: &GgufFile) -> Result<(), EngineError> {
+        self.validate_geometry()?;
         let expected = self.expected_tensors();
         let expected_count = 3usize
             .checked_add(self.n_layer.checked_mul(14).ok_or_else(|| {
@@ -1033,6 +1241,60 @@ pub(crate) mod tests {
         assert!(matches!(
             MuseGlimmerConfig::from_gguf(&gguf),
             Err(EngineError::MissingTensor(ref name)) if name == "token_embd.weight"
+        ));
+    }
+
+    #[test]
+    fn rejects_geometry_overflow_and_out_of_range_bounds() {
+        let cfg = tiny_config();
+        for (key, value) in [
+            ("muse-glimmer.block_count", Value::U32(513)),
+            ("muse-glimmer.block_count", Value::U32(u32::MAX)),
+            ("muse-glimmer.feed_forward_length", Value::U32(u32::MAX)),
+            ("muse-glimmer.embedding_length", Value::U32(u32::MAX)),
+            ("muse-glimmer.context_length", Value::U32(u32::MAX)),
+            (
+                "muse-glimmer.attention.head_count",
+                Value::U32(u32::MAX - 1),
+            ),
+            (
+                "muse-glimmer.attention.head_count",
+                Value::U32(MAX_HEADS as u32 + 2),
+            ),
+        ] {
+            let gguf = metadata_only_gguf(&cfg, &[], None, Some((key, value)));
+            match MuseGlimmerConfig::from_gguf(&gguf) {
+                Err(EngineError::InvalidMetadata { .. }) => {}
+                other => panic!("{key}: expected InvalidMetadata, got {other:?}"),
+            }
+        }
+
+        // Hand-built overflow: q_dim()/kv_dim() saturate instead of wrapping,
+        // and geometry validation rejects the config before any inventory or
+        // state allocation.
+        let mut bad = tiny_config();
+        bad.n_head = (1usize << 63) + 16;
+        bad.head_dim = 2;
+        bad.rope_dim = 2;
+        bad.n_head_kv = 2;
+        assert_eq!(bad.q_dim(), usize::MAX);
+        assert_eq!(bad.kv_dim(), 4);
+        assert!(matches!(
+            bad.validate_geometry(),
+            Err(EngineError::InvalidMetadata { .. })
+        ));
+        let mut zero_heads = tiny_config();
+        zero_heads.n_head = 0;
+        assert!(matches!(
+            zero_heads.validate_geometry(),
+            Err(EngineError::InvalidMetadata { .. })
+        ));
+        let mut too_deep = tiny_config();
+        too_deep.n_layer = MAX_LAYERS + 1;
+        too_deep.sliding = vec![true; MAX_LAYERS + 1];
+        assert!(matches!(
+            too_deep.validate_geometry(),
+            Err(EngineError::InvalidMetadata { .. })
         ));
     }
 }

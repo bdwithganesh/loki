@@ -161,3 +161,62 @@ fn bos_is_not_duplicated_when_text_starts_with_bos_token() {
     assert!(!ordinary.contains(&bos));
     assert!(!ordinary.is_empty());
 }
+
+#[test]
+fn bos_dedup_requires_bos_id_to_be_a_special_token() {
+    let fixture: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+    let tokens: Vec<String> = fixture["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    let bos = fixture["bos_id"].as_u64().unwrap() as u32;
+    let merges: Vec<String> = fixture["merges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    let mut token_types: Vec<i32> = fixture["token_types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_i64().unwrap() as i32)
+        .collect();
+    // Odd checkpoint: BOS id exists in the vocabulary but is marked as a byte
+    // token (not control/user-defined/unknown), so it is not in `specials`.
+    token_types[bos as usize] = loki_tokenizer::TOKEN_TYPE_BYTE as i32;
+    let mut b = GgufBuilder::new();
+    b.add_metadata("tokenizer.ggml.model", Value::String("gpt2".into()));
+    b.add_metadata("tokenizer.ggml.pre", Value::String("llama4".into()));
+    b.add_metadata("tokenizer.ggml.tokens", string_array(&tokens));
+    b.add_metadata(
+        "tokenizer.ggml.token_type",
+        Value::Array {
+            ty: 5,
+            values: token_types.into_iter().map(Value::I32).collect(),
+        },
+    );
+    b.add_metadata("tokenizer.ggml.merges", string_array(&merges));
+    b.add_metadata("tokenizer.ggml.bos_token_id", Value::U32(bos));
+    b.add_metadata(
+        "tokenizer.ggml.eos_token_id",
+        Value::U32(fixture["eos_id"].as_u64().unwrap() as u32),
+    );
+    b.add_metadata(
+        "tokenizer.ggml.padding_token_id",
+        Value::U32(fixture["pad_id"].as_u64().unwrap() as u32),
+    );
+    b.add_metadata("tokenizer.ggml.add_bos_token", Value::Bool(true));
+    let gguf = GgufFile::from_bytes(b.build().unwrap()).unwrap();
+    let tok = Tokenizer::from_gguf(&gguf).unwrap();
+
+    let text = "<|begin_of_text|>Hello world!";
+    let body = tok.encode_with_flags(text, true, false, false);
+    let mut expected = vec![bos];
+    expected.extend_from_slice(&body);
+    let raw = tok.encode_raw(text);
+    assert_eq!(raw[0], bos, "automatic BOS must still be prepended");
+    assert_eq!(raw, expected);
+}

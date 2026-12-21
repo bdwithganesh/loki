@@ -239,6 +239,13 @@ impl MuseGlimmerRunner {
                 capacity: self.capacity,
             });
         }
+        // Validate the whole batch before mutating any KV state so an invalid
+        // mid-batch token leaves the runner position and cache untouched.
+        for &token in tokens {
+            if token as usize >= self.cfg.n_vocab {
+                return Err(EngineError::InvalidToken(token));
+            }
+        }
         for (i, &token) in tokens.iter().enumerate() {
             let want = need_last_logits && i + 1 == tokens.len();
             self.forward_inner(token, start_pos + i, want)?;

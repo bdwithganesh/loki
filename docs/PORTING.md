@@ -846,16 +846,21 @@ single-target types and heuristic mixed recipes/fallback).
 - **State:** one `SlotState` per slot with f32 KV (`[layer][pos][kv_head*head_dim]`), sliding
   rings of `min(capacity, 2048+64)` rows and full tables of `capacity` rows; ~369 MiB at 8,192
   context, ~3.41 GiB at 131,072, ~26.2 GiB at 1,048,576. Rewind keeps full rows and accepts only
-  sliding rewinds whose needed window is still retained; refused far rewinds reset the runner and
-  `Engine::generate` falls back to a full prefill (`reused = 0`). Snapshots/persistence are
-  unsupported and rejected clearly.
+  sliding rewinds whose needed window is still retained, measured from a high-water mark that
+  never regresses on rewind (chained/partial rewinds cannot read stale ring rows); refused far
+  rewinds reset the runner and `Engine::generate` falls back to a full prefill (`reused = 0`).
+  Snapshots/persistence are unsupported and rejected clearly.
 - **Tokenizer/chat:** `llama4` (GPT-4o/o200k) pre-tokenizer routing with `gpt-4o`/`kanana2`/
   `talkie` aliases, BOS-literal dedup in `encode_raw`, EOS 200001 + EOT 200008 stop ids (EOM
-  200007 not stopping), native `render_muse_glimmer_template` matching the embedded 291-line
-  template byte-for-byte (system rewrite, effort mapping 8/32/256/512 with `minimal`/`max`
-  aliases, no-thinking strength 8 with closed empty `to=self` message, user timestamps, assistant
-  reasoning/content/recipients/end_turn, ATEM tool calls, tool results by id/name, tool/namespace
-  definitions with deferral modes, empty schemas, `response_format` JSON schema, escaping).
+  200007 not stopping), native `render_muse_glimmer_template` reproducing the embedded 290-line
+  template byte-for-byte for template-valid inputs (system rewrite, effort mapping 8/32/256/512;
+  Loki extensions for `minimal`/`max` aliases and no-thinking strength 8 with closed empty
+  `to=self` message are applied before rendering because the template rejects or does not define
+  them; JSON-string tool-call arguments are normalized to mappings, non-array namespace `tools`
+  and invalid/non-object argument strings raise template errors; user timestamp strings,
+  assistant reasoning/content/recipients/end_turn, ATEM tool calls, tool results by id/name,
+  tool/namespace definitions with deferral modes, empty schemas, `response_format` JSON schema,
+  escaping; non-string datetime timestamps are not representable and absent names render empty).
 - **Measured on the complete IQ4_XS artifact (15,218,454,464 bytes):** `loki
   inspect --json` 1.37 s, 731 tensors / IQ4_XS 365 + Q5_K 52 + Q6_K 1 + F32 313,
   loadable; `loki info` 1.66 s (runner load 0.38–0.53 s in release tests),
