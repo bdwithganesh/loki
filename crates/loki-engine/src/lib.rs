@@ -22,6 +22,7 @@ mod moe_upload;
 pub mod page_cache;
 mod par;
 pub mod planner;
+pub mod qwen4exp;
 pub mod sampler;
 mod slot_cache;
 pub mod speculative;

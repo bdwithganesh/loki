@@ -35,11 +35,17 @@ Implemented (`loki-engine/src/config.rs`):
 - `qwen3` (per-head QK RMSNorm, explicit `attention.key_length`/`value_length`)
 - `qwen3moe` (top-k routed experts)
 - `mixtral` (top-k routed experts)
+- `qwen4exp` (Qwen4-35B-A3B; CPU backend only: 30 gated-delta-rule + 10 indexed sparse-attention
+  layers, 4-stream hyper-connections, 16-head n-gram PLE table, 256-expert top-8 + shared MoE,
+  strict 66-key/912-tensor validation, `qwen4` pre-tokenizer and native chat renderer; see
+  [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md)). GPU/hybrid execution, MTP drafting, paged KV,
+  snapshots, int8 KV and vision are deferred and rejected cleanly at load.
 
 Rejected at load time with `UnsupportedArchitecture` or `UnsupportedFeature`:
 
 - Gemma / Gemma 2 / Gemma 4, DeepSeek (V2/V3/V4), Mistral 3/5, Flint, Inkling 2, Muse Glimmer,
-  Qwen3.5/Qwen4 hybrid and other families in upstream's documentation.
+  Qwen3.5 and other families in upstream's documentation, and Qwen4 geometries outside the
+  validated `qwen4exp` layout.
 - Fused QKV projections (`attn_qkv.weight`).
 - Shared-expert tensors (`ffn_*_shexp.weight`).
 - Per-layer varying `attention.head_count_kv` (only uniform GQA is accepted).
@@ -208,7 +214,33 @@ toggles (Loki's GPU flags are `--device`, `--gpu-weights f16|f32|q8_0`, `--gpu-l
 config file loading, and external model conversion/imatrix tooling (Loki has `loki quantize` with
 single-target types and heuristic mixed recipes/fallback).
 
+## Qwen4exp (`qwen4exp`) CPU backend
+
+- **Implemented:** `Qwen4ExpConfig::from_gguf` + `validate_tensors` (strict 66 metadata keys,
+  derived n-gram hash constants, exact 912-tensor names/shapes/types and 30/10/1 layer schedule),
+  a CPU runner with 4-stream hyper-connections, gated-delta-rule layers (convolution, gating,
+  delta recurrence, gated RMSNorm), indexed sparse attention (partial RoPE, per-head norms,
+  compression-block pooling, top-512 block selection, f32 KV cache), 16-head n-gram PLE lookup
+  and injection, 256-expert top-8 + shared MoE, and the output head. `loki info` reports a
+  `qwen4exp` summary and `file_bytes`; `loki run`/`serve` use the normal engine paths with the
+  `qwen4` pre-tokenizer and native chat rendering (thinking off/on, roles, reasoning, tools).
+- **Measured parity:** France prompt (`--no-thinking`) generates `Paris` and stops on token
+  248,046, matching the reference `Paris<|im_end|>` output; the rendered prompt tokenizes to the
+  reference count of 35 tokens. The Eiffel 64-token greedy run matches the reference for the
+  first 15 tokens and then diverges at a near-tie (chosen token log-probability -0.9156 vs
+  runner-up -1.0273, 0.1117 nats); the reduced-precision reference itself changes token choice
+  under its int8-KV/fp16-GDN variants, and the CPU f32 path's first divergent token matches the
+  int8-KV reference's choice for 22 initial tokens. No bit-exact full-64-token claim is made.
+- **Measured CPU throughput:** ~0.3 s load, ~7 tok/s warm prefill and ~8.8–9.4 tok/s warm
+  decode on the development machine (single slot, sequential prefill, f32 state); cold OS file
+  cache runs are ~0.5–1 tok/s. Details in [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md).
+- **Deferred / rejected:** GPU/hybrid execution and WGSL kernels, MTP/nextn drafting,
+  speculative decoding, paged KV, slot snapshots/persistent prompt caches, int8 KV, vision.
+  The nextn block 40 tensors are validated but not executed.
+
 ## Verification
+
+This section records the full verification history.
 
 - Native Windows I/O + audit-fix follow-up (`feat/native-io`, merged master `e2231ba`/`29c7444`, see [`NATIVE_IO.md`](NATIVE_IO.md)): user-mode Win32 IOCP backend (`OverlappedFile`/`OverlappedEngine`/`OverlappedLink`, process-wide completion port, per-batch cancel ownership/ABA guard, shared-port multi-link scheduler, dedicated flush handle, partial-poll visibility), multi-block `OverlappedPageFetcher` (4/8/16/64 KiB), and runtime topology-discovered `par.rs` worker affinity (`LOKI_THREAD_AFFINITY`, default auto/on, fail-closed on multi-group >64-CPU systems; dense CPU decode +5.9% median, synthetic MoE decode neutral). No kernel/GPU driver, raw disk access, or GPU NVMe doorbells were added. Details/measurements in [`NATIVE_IO.md`](NATIVE_IO.md).
 - Paged KV container engine audit follow-up (`feat/paged-native-io`, see [`PAGED_KV.md`](PAGED_KV.md) and [`NATIVE_IO.md`](NATIVE_IO.md)): `KvContainer` selects its disk engine via `LOKI_KV_PAGE_IO=auto` (default: 4 KiB pages use the retained single-block `IoLink`/`IoBatch` worker pipeline, restoring 4 KiB read/write throughput; 16/64 KiB pages use one multi-block `OverlappedFile` request per page with all pages of a chunk submitted together, up to 512 blocks = 2 MiB, native Windows IOCP with synchronous fallback) or explicit `iolink`/`iocp`/`overlapped`/`sync`/`sync_fallback` (invalid values fail container creation). Missing/wrong-size overlapped completions are replaced with fresh exact-page buffers and reported; `ensure_host_buffers` repairs mis-sized scratch and the manager clears scratch read/write buffers after container errors. `KvPagingStats.io_engine` (`serde(default)`) exposes `iolink`/`iocp`/`sync-multiblock` (`block` test seam) in `/props`. Bench (`examples/paged_io_bench.rs`, `Auto(policy)` row): Gen5 `C:` Auto 4 KiB read/write 957/1,136 MiB/s (IoLink restored vs 523/178 multi-block-only), 16 KiB read 943 -> 2,042 MiB/s (2.2x) but write regresses 1,236 -> 819 MiB/s (1.5x; force `iolink`), 64 KiB read 1,050 -> 5,624 MiB/s (5.4x), write 1,356 -> 3,446 MiB/s (2.5x); Gen4 `E:` 64 KiB read 653 -> 2,936 MiB/s (4.5x), write 1,427 -> 3,433 MiB/s (2.4x). Live Qwen2.5-0.5B RTX 4080 parity re-verified: 32-token output identical to baseline for 4 KiB resident/64 KiB streamed/`sync_fallback`/`iolink`, 4 KiB streamed (128 tokens) identical to baseline 128-token output, invalid env rejected, `/props io_engine` observed `iolink`/`iocp`/`sync-multiblock`; prior streamed 64-token bench 93.9 -> 119.8 tok/s and 6-slot/snapshot parity remain unchanged (64 KiB path unchanged). Adds 5 audit `kv_page` tests (29 total): 36/68 KiB non-divisor-K all-engine round-trips, `io_engine` stats/serde/Auto reporting, missing/wrong-size completion replacement, scratch repair, two-dirty-victim partial write-back failure/retry; env parsing covers aliases/invalid/Auto.

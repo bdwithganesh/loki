@@ -36,7 +36,8 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
 
 ### Engine & models
 - **Native GGUF** (mmap-backed) with validation — dense **`llama`, `mistral`, `qwen2`, `qwen3`** and
-  MoE **`qwen3moe`, `mixtral`**. Unsupported architectures are rejected with clear errors.
+  MoE **`qwen3moe`, `mixtral`**, plus **`qwen4exp`** (Qwen4-35B-A3B, CPU backend). Unsupported
+  architectures are rejected with clear errors.
 - **34 GGML quantization types** on CPU (dequant/dot kernels, AVX-512 with automatic per-type
   AVX2 fallback, scalar fallback), plus a `loki quantize` re-quantizer with single types and mixed
   `q4_k_m`/`q4_k_s`/`q5_k_m`/`q5_k_s`/`q3_k_m`/`q3_k_s` recipes and `--fallback`.
@@ -73,6 +74,14 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
 - **Speculative decoding** (opt-in, greedy): prompt-lookup n-grams plus an optional draft GGUF
   model (tokenizer-compatible), adaptive cost gate, batched verification on CPU/GPU/hybrid.
   Disabled automatically for constrained/logprobs/bias requests.
+- **Qwen4-35B-A3B (`qwen4exp`) CPU backend:** strict 66-key metadata and 912-tensor validation;
+  30 gated-delta-rule linear-attention layers + 10 indexed sparse-attention layers (partial
+  RoPE, 4-head indexer, top-512 compressed blocks), 4-stream hyper-connections, 16-head hashed
+  n-gram PLE table (Q5_0), 256-expert top-8 + shared MoE over Q4_K/Q5_K/Q6_K, BF16 indexer/PLE
+  projections, Qwen4 pre-tokenizer and native chat template rendering, and f32 per-slot
+  recurrent/KV/indexer/PLE state. GPU/hybrid execution, MTP drafting, paged KV, snapshots, int8
+  KV and vision are deferred and rejected with clear errors; see
+  [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md).
 
 ### Serving & structured output
 - **OpenAI:** `/v1/chat/completions`, `/v1/completions`, `/v1/models` (+ streaming SSE, tools,
@@ -138,6 +147,7 @@ context, and host load. Full tables and methodology are in [`docs/`](docs/).
 | Paged KV streamed mode (Qwen2.5 GPU, 64 tok) | **10.65 → 8.35 ms/token** (+27.5%) | Gen5 multi-block container (Auto: 64 KiB pages → `OverlappedFile`) |
 | Paged KV 4 KiB pages (Auto → `IoLink`) | **957 / 1,136 MiB/s** container read/write | restores single-block pipeline (vs 523 / 178 MiB/s multi-block-only) |
 | Gen5 NVMe (64 KiB paged I/O) | **up to 5.9×** over the 4 KiB wave baseline | 1 MiB × 4-thread sequential read **13.7 GiB/s** |
+| Qwen4-35B-A3B (`qwen4exp`) CPU, 40 layers, 64-token greedy | **~8.8 tok/s decode · ~7.0 tok/s prefill** (warm OS cache; cold first touch ~1 tok/s) | single slot, f32 state, sequential prefill; MTP/GPU deferred; details in [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) |
 
 Synthetic fixtures are labeled as such: no real MoE checkpoints were on disk when those numbers
 were recorded. See [`docs/MOE_GPU.md`](docs/MOE_GPU.md), [`docs/MOE_CPU.md`](docs/MOE_CPU.md),
@@ -255,6 +265,7 @@ flowchart LR
 | [`docs/STORAGE_KINGSTON_GEN5.md`](docs/STORAGE_KINGSTON_GEN5.md) | Gen5 vs Gen4 NVMe measurements |
 | [`docs/PACKAGING.md`](docs/PACKAGING.md) | Native installer/Packaging builds, signing, notarization |
 | [`docs/RESEARCH_TRILLION_SCALE.md`](docs/RESEARCH_TRILLION_SCALE.md) | Feasibility of 150+ tok/s at trillion-parameter scale on consumer hardware |
+| [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) | Qwen4-35B-A3B (`qwen4exp`) CPU backend: metadata/tensor validation, math, state, parity and measured performance |
 | [`docs/ROADMAP_MODELS.md`](docs/ROADMAP_MODELS.md) | Roadmap: MoE models, installers, platform support |
 
 ## Development
@@ -262,7 +273,7 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 592 unit/integration + 2 doctests = 594 tests (2 ignored helpers); GPU tests require an adapter (RTX 4080 verified), otherwise skip (95 skip lines)
+cargo test --workspace          # 618 unit/integration + 2 doctests = 620 tests (2 ignored helpers); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (95 skip lines)
 LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior
 cargo build --release -p loki-cli
 ```
@@ -275,10 +286,13 @@ GPU tests run on the real adapter when available and print skip messages when no
 - **Verified vs scaffolded:** Windows 11 + Vulkan is verified end-to-end. Linux/macOS have
   portability fallbacks and packaging scripts/CI, but native installers on those OSes have not
   been built/tested here yet.
-- **Models:** only `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral` are supported.
-  Additional MoE architectures need dedicated adapters, and non-GGUF checkpoints need conversion
-  or native loaders. No real large MoE checkpoint benchmarks are claimed yet — GPU MoE numbers
-  are from deterministic synthetic fixtures until checkpoints are available.
+- **Models:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral` and `qwen4exp`
+  (Qwen4-35B-A3B, CPU backend only) are supported. Additional MoE architectures need dedicated
+  adapters, and non-GGUF checkpoints need conversion or native loaders. For `qwen4exp`, GPU/hybrid
+  execution, MTP/next-token drafting, paged KV, snapshots, int8 KV and vision are deferred; those
+  options are rejected cleanly at load. No real large MoE checkpoint benchmarks are claimed beyond
+  the measured CPU numbers in [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md); other GPU MoE
+  numbers are from deterministic synthetic fixtures.
 - **MoE fast path** runs all layers device-routed when the complete expert keyspace is resident in
   a layer-aligned cache, or a deterministic prefix of GPU layers when a partial cache (or a
   complete key space that cannot be layer-aligned) fits at least one whole layer plus one dynamic

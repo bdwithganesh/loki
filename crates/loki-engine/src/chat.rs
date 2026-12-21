@@ -105,6 +105,392 @@ fn strftime_now(fmt: &str) -> String {
         .replace("%S", &format!("{ss:02}"))
 }
 
+const QWEN4_THINK_OPEN: &str = concat!("<think", ">");
+const QWEN4_THINK_CLOSE: &str = concat!("</think", ">");
+
+fn json_truthy(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => n.as_f64().is_some_and(|x| x != 0.0),
+        serde_json::Value::String(s) => !s.is_empty(),
+        serde_json::Value::Array(a) => !a.is_empty(),
+        serde_json::Value::Object(o) => !o.is_empty(),
+    }
+}
+
+fn json_to_text(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+fn qwen4_render_content(content: Option<&serde_json::Value>) -> Result<String, EngineError> {
+    let Some(content) = content else {
+        return Ok(String::new());
+    };
+    match content {
+        serde_json::Value::Null => Ok(String::new()),
+        serde_json::Value::String(s) => Ok(s.clone()),
+        serde_json::Value::Array(items) => {
+            let mut out = String::new();
+            for item in items {
+                match item {
+                    serde_json::Value::String(s) => out.push_str(s),
+                    serde_json::Value::Object(map) => {
+                        let ty = map.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        match ty {
+                            "text" => {
+                                if let Some(t) = map.get("text").and_then(|v| v.as_str()) {
+                                    out.push_str(t);
+                                }
+                            }
+                            "image" | "image_url" => {
+                                out.push_str("<|vision_start|><|image_pad|><|vision_end|>")
+                            }
+                            "video" | "video_url" => {
+                                out.push_str("<|vision_start|><|video_pad|><|vision_end|>")
+                            }
+                            "audio" | "audio_url" => {
+                                out.push_str("<|audio_start|><|audio_pad|><|audio_end|>")
+                            }
+                            other => {
+                                return Err(EngineError::Template(format!(
+                                    "Unexpected content part type {other}. Supported types are text, image, image_url, video, video_url, audio and audio_url."
+                                )))
+                            }
+                        }
+                    }
+                    other => out.push_str(&json_to_text(other)),
+                }
+            }
+            Ok(out)
+        }
+        other => Ok(json_to_text(other)),
+    }
+}
+
+fn qwen4_render_reasoning(reasoning: Option<&serde_json::Value>) -> Result<String, EngineError> {
+    let Some(reasoning) = reasoning else {
+        return Ok(String::new());
+    };
+    match reasoning {
+        serde_json::Value::Null => Ok(String::new()),
+        serde_json::Value::String(s) => Ok(s.clone()),
+        serde_json::Value::Array(items) => {
+            let mut out = String::new();
+            for item in items {
+                match item {
+                    serde_json::Value::String(s) => out.push_str(s),
+                    serde_json::Value::Object(map) => {
+                        let ty = map.get("type").and_then(|v| v.as_str());
+                        if ty.is_none() || ty == Some("text") {
+                            if let Some(t) = map.get("text").and_then(|v| v.as_str()) {
+                                out.push_str(t);
+                            }
+                        } else {
+                            out.push_str(&json_to_text(item));
+                        }
+                    }
+                    other => out.push_str(&json_to_text(other)),
+                }
+            }
+            Ok(out)
+        }
+        other => Ok(json_to_text(other)),
+    }
+}
+
+fn qwen4_render_tools(tools: &serde_json::Value) -> Result<String, EngineError> {
+    let mut out = String::from(
+        "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+    );
+    let items = tools
+        .as_array()
+        .ok_or_else(|| EngineError::Template("tools must be an array".into()))?;
+    for tool in items {
+        let map = tool.as_object().ok_or_else(|| {
+            EngineError::Template("Unexpected tool spec. Expected a function schema dict.".into())
+        })?;
+        let ty = map.get("type").and_then(|v| v.as_str());
+        let value = if ty == Some("function") && map.contains_key("function") {
+            tool.clone()
+        } else if let Some(f) = map.get("function") {
+            serde_json::json!({"type": "function", "function": f})
+        } else {
+            serde_json::json!({"type": "function", "function": tool})
+        };
+        out.push_str(&serde_json::to_string(&value).unwrap_or_default());
+        out.push('\n');
+    }
+    out.push_str("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+    Ok(out)
+}
+
+fn qwen4_render_tool_calls(tool_calls: &serde_json::Value) -> Result<String, EngineError> {
+    let Some(calls) = tool_calls.as_array() else {
+        return Ok(String::new());
+    };
+    let mut out = String::new();
+    for call in calls {
+        let map = call.as_object();
+        let function = map
+            .and_then(|m| m.get("function"))
+            .and_then(|v| v.as_object());
+        let (name, arguments) = match function {
+            Some(f) => (
+                f.get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                f.get("arguments"),
+            ),
+            None => (
+                map.and_then(|m| m.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                map.and_then(|m| m.get("arguments")),
+            ),
+        };
+        out.push_str("<tool_call>\n<function=");
+        out.push_str(&name);
+        out.push_str(">\n");
+        match arguments {
+            Some(serde_json::Value::Object(args)) => {
+                for (arg_name, arg_value) in args {
+                    out.push_str("<parameter=");
+                    out.push_str(&json_to_text(&serde_json::Value::String(arg_name.clone())));
+                    out.push_str(">\n");
+                    out.push_str(&match arg_value {
+                        serde_json::Value::String(s) => s.clone(),
+                        other => json_to_text(other),
+                    });
+                    out.push_str("\n</parameter>\n");
+                }
+            }
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(s)) if s.trim().is_empty() => {}
+            Some(_) => {
+                return Err(EngineError::Template(
+                    "Unexpected argument types. Expected dict.".into(),
+                ))
+            }
+        }
+        out.push_str("</function>\n</tool_call>");
+    }
+    Ok(out)
+}
+
+/// Native renderer for the Qwen4 chat template embedded in the GGUF metadata.
+/// The template uses a `{% generation %}` loss-mask block that Jinja engines
+/// without that extension reject (and a few constructs with differing
+/// semantics), so the text layout is reproduced directly here.
+fn render_qwen4_template(
+    messages: &[ChatMessage],
+    opts: &ChatOptions,
+) -> Result<String, EngineError> {
+    let extra = opts.extra.as_ref();
+    let reasoning_effort = match extra.and_then(|m| m.get("reasoning_effort")) {
+        None => None,
+        Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s))
+            if matches!(s.as_str(), "xhigh" | "high" | "low" | "off") =>
+        {
+            Some(s.clone())
+        }
+        Some(other) => {
+            return Err(EngineError::Template(format!(
+            "Unexpected reasoning effort {other}. Supported efforts are xhigh, high, low and off."
+        )))
+        }
+    };
+    let effort =
+        match (opts.enable_thinking, reasoning_effort.as_deref()) {
+            (None, Some(e)) => e.to_string(),
+            (None, None) => "high".to_string(),
+            (Some(true), Some("off")) => return Err(EngineError::Template(
+                "Conflicting thinking settings: enable_thinking=true with reasoning_effort=off."
+                    .into(),
+            )),
+            (Some(true), Some(e)) => e.to_string(),
+            (Some(true), None) => "high".to_string(),
+            (Some(false), Some(e)) if e != "off" => {
+                return Err(EngineError::Template(format!(
+                "Conflicting thinking settings: enable_thinking=false with reasoning_effort={e}."
+            )))
+            }
+            (Some(false), _) => "off".to_string(),
+        };
+    let preserve_thinking = match extra.and_then(|m| m.get("preserve_thinking")) {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(EngineError::Template(
+                "Unexpected preserve_thinking. Expected true, false or none.".into(),
+            ))
+        }
+    };
+
+    let raw_messages = serde_json::to_value(messages)
+        .map_err(|e| EngineError::Template(format!("failed to serialize messages: {e}")))?;
+    let raw_messages = raw_messages
+        .as_array()
+        .ok_or_else(|| EngineError::Template("messages must be an array".into()))?;
+
+    // Resolve tool-result runs against the explicit tool_call ids of the
+    // preceding assistant message.
+    let mut ordered: Vec<serde_json::Value> = Vec::with_capacity(raw_messages.len());
+    let mut call_ids: Vec<String> = Vec::new();
+    let mut pending: Vec<(Option<usize>, serde_json::Value)> = Vec::new();
+    let mut unresolved = false;
+    let flush = |ordered: &mut Vec<serde_json::Value>,
+                 pending: &mut Vec<(Option<usize>, serde_json::Value)>,
+                 unresolved: &mut bool| {
+        if !*unresolved {
+            pending.sort_by_key(|(pos, _)| *pos);
+        }
+        for (_, msg) in pending.drain(..) {
+            ordered.push(msg);
+        }
+        *unresolved = false;
+    };
+    for (index, message) in raw_messages.iter().enumerate() {
+        let is_tool = message.get("role").and_then(|v| v.as_str()) == Some("tool");
+        if !is_tool {
+            flush(&mut ordered, &mut pending, &mut unresolved);
+            call_ids.clear();
+            if message.get("role").and_then(|v| v.as_str()) == Some("assistant") {
+                if let Some(calls) = message.get("tool_calls").and_then(|v| v.as_array()) {
+                    for call in calls {
+                        if let Some(id) = call.get("id") {
+                            if !id.is_null() {
+                                call_ids.push(json_to_text(id));
+                            }
+                        }
+                    }
+                }
+            }
+            ordered.push(message.clone());
+            continue;
+        }
+        match message.get("content") {
+            Some(serde_json::Value::String(_)) | None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::Array(parts)) => {
+                for part in parts {
+                    let text_part = part.is_string()
+                        || part
+                            .as_object()
+                            .and_then(|m| m.get("type"))
+                            .and_then(|v| v.as_str())
+                            == Some("text");
+                    if !text_part {
+                        unresolved = true;
+                    }
+                }
+            }
+            Some(_) => unresolved = true,
+        }
+        let cid = message.get("tool_call_id").filter(|v| !v.is_null());
+        let position = cid.and_then(|cid| {
+            let cid = json_to_text(cid);
+            call_ids.iter().position(|call_id| *call_id == cid)
+        });
+        if position.is_none() {
+            unresolved = true;
+        }
+        pending.push((position, message.clone()));
+        let _ = index;
+    }
+    flush(&mut ordered, &mut pending, &mut unresolved);
+
+    let mut last_user: Option<usize> = None;
+    if !preserve_thinking {
+        for (idx, message) in ordered.iter().enumerate() {
+            if message.get("role").and_then(|v| v.as_str()) == Some("user") {
+                last_user = Some(idx);
+            }
+        }
+    }
+
+    let tools_value = opts.tools.as_ref().filter(|t| json_truthy(t));
+    let mut out = String::new();
+    out.push_str("<|im_start|>system\nReasoning effort is set to ");
+    out.push_str(&effort);
+    out.push('.');
+    if let Some(tools) = tools_value {
+        out.push_str("\n\n");
+        out.push_str(&qwen4_render_tools(tools)?);
+    }
+    out.push_str("<|im_end|>\n");
+
+    for (index, message) in ordered.iter().enumerate() {
+        let raw_role = message
+            .get("role")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| EngineError::Template("message is missing a string role".into()))?;
+        let role = if raw_role == "developer" {
+            "system"
+        } else {
+            raw_role
+        };
+        let content = qwen4_render_content(message.get("content"))?;
+        match role {
+            "system" | "user" => {
+                out.push_str("<|im_start|>");
+                out.push_str(role);
+                out.push('\n');
+                out.push_str(&content);
+                out.push_str("<|im_end|>\n");
+            }
+            "assistant" => {
+                let reasoning = if !preserve_thinking && last_user.is_some_and(|u| index < u) {
+                    String::new()
+                } else if let Some(v) = message.get("reasoning_content") {
+                    qwen4_render_reasoning(Some(v))?.trim().to_string()
+                } else if let Some(v) = message.get("reasoning") {
+                    qwen4_render_reasoning(Some(v))?.trim().to_string()
+                } else {
+                    String::new()
+                };
+                out.push_str("<|im_start|>assistant\n");
+                out.push_str(QWEN4_THINK_OPEN);
+                let completion = if effort == "off" && reasoning.is_empty() {
+                    out.push_str(QWEN4_THINK_CLOSE);
+                    String::new()
+                } else {
+                    format!("{reasoning}{QWEN4_THINK_CLOSE}")
+                };
+                out.push_str(&completion);
+                out.push_str(content.trim());
+                if let Some(calls) = message.get("tool_calls").filter(|v| json_truthy(v)) {
+                    out.push_str(&qwen4_render_tool_calls(calls)?);
+                }
+                out.push_str("<|im_end|>\n");
+            }
+            "tool" => {
+                out.push_str("<|im_start|>tool\n");
+                out.push_str(&content);
+                out.push_str("\n<|im_end|>\n");
+            }
+            other => {
+                return Err(EngineError::Template(format!(
+                    "Unexpected message role {other}. Supported roles are system, developer, user, assistant and tool."
+                )))
+            }
+        }
+    }
+    if opts.add_generation_prompt {
+        out.push_str("<|im_start|>assistant\n");
+        out.push_str(QWEN4_THINK_OPEN);
+        if effort == "off" {
+            out.push_str(QWEN4_THINK_CLOSE);
+        }
+    }
+    Ok(out)
+}
+
 /// Render chat messages with the model's Jinja template (or a ChatML fallback).
 pub fn render_chat_template(
     template: Option<&str>,
@@ -116,6 +502,12 @@ pub fn render_chat_template(
     let Some(template) = template else {
         return Ok(chatml_fallback(messages, opts.add_generation_prompt));
     };
+    if template.contains("Reasoning effort is set to ")
+        && template.contains("preserve_thinking")
+        && template.contains("enable_thinking")
+    {
+        return render_qwen4_template(messages, opts);
+    }
 
     let mut env = minijinja::Environment::new();
     env.add_function(
@@ -347,5 +739,108 @@ mod tests {
         let msgs = vec![ChatMessage::new("user", "hi")];
         let s = chatml_fallback(&msgs, true);
         assert_eq!(s, "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n");
+    }
+
+    fn qwen4_options(enable_thinking: Option<bool>) -> ChatOptions {
+        ChatOptions {
+            add_generation_prompt: true,
+            enable_thinking,
+            template: None,
+            tools: None,
+            extra: None,
+        }
+    }
+
+    #[test]
+    fn qwen4_native_renderer_thinking_off_emits_closed_prefix() {
+        let msgs = vec![ChatMessage::new("user", "hi")];
+        let s = render_qwen4_template(&msgs, &qwen4_options(Some(false))).unwrap();
+        let expected = format!(
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n\
+             <|im_start|>user\nhi<|im_end|>\n\
+             <|im_start|>assistant\n{QWEN4_THINK_OPEN}{QWEN4_THINK_CLOSE}"
+        );
+        assert_eq!(s, expected);
+    }
+
+    #[test]
+    fn qwen4_native_renderer_default_thinking_and_roles() {
+        let msgs = vec![
+            ChatMessage::new("developer", "be brief"),
+            ChatMessage::new("user", "hi"),
+        ];
+        let s = render_qwen4_template(&msgs, &qwen4_options(None)).unwrap();
+        let expected = format!(
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n\
+             <|im_start|>system\nbe brief<|im_end|>\n\
+             <|im_start|>user\nhi<|im_end|>\n\
+             <|im_start|>assistant\n{QWEN4_THINK_OPEN}"
+        );
+        assert_eq!(s, expected);
+        // An assistant turn with reasoning and content keeps both inside the
+        // think block and trims the content.
+        let mut assistant = ChatMessage::new("assistant", " answer ");
+        assistant.reasoning_content = Some(" why ".into());
+        let msgs = vec![ChatMessage::new("user", "q"), assistant];
+        let mut opts = qwen4_options(Some(true));
+        opts.add_generation_prompt = false;
+        let s = render_qwen4_template(&msgs, &opts).unwrap();
+        let expected = format!(
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n\
+             <|im_start|>user\nq<|im_end|>\n\
+             <|im_start|>assistant\n{QWEN4_THINK_OPEN}why{QWEN4_THINK_CLOSE}answer<|im_end|>\n"
+        );
+        assert_eq!(s, expected);
+    }
+
+    #[test]
+    fn qwen4_native_renderer_rejects_conflicting_thinking_settings() {
+        let msgs = vec![ChatMessage::new("user", "hi")];
+        let mut opts = qwen4_options(Some(false));
+        opts.extra = Some(serde_json::Map::from_iter([(
+            "reasoning_effort".to_string(),
+            serde_json::Value::String("high".into()),
+        )]));
+        assert!(matches!(
+            render_qwen4_template(&msgs, &opts),
+            Err(EngineError::Template(_))
+        ));
+        let mut opts = qwen4_options(Some(false));
+        opts.extra = Some(serde_json::Map::from_iter([(
+            "reasoning_effort".to_string(),
+            serde_json::Value::String("off".into()),
+        )]));
+        let s = render_qwen4_template(&msgs, &opts).unwrap();
+        assert!(s.contains("Reasoning effort is set to off."));
+        // A template with the embedded template's markers dispatches to the
+        // native renderer instead of a Jinja engine that lacks generation tags.
+        let fake = "Reasoning effort is set to preserve_thinking enable_thinking";
+        let s = render_chat_template(
+            Some(fake),
+            &tiny_tokenizer(),
+            &msgs,
+            &qwen4_options(Some(false)),
+        )
+        .unwrap();
+        assert!(s.ends_with(&format!("{QWEN4_THINK_OPEN}{QWEN4_THINK_CLOSE}")));
+    }
+
+    fn tiny_tokenizer() -> Tokenizer {
+        // Minimal placeholder tokenizer; the native renderer never inspects it.
+        let mut b = loki_gguf::GgufBuilder::new();
+        b.add_metadata(
+            "tokenizer.ggml.model",
+            loki_gguf::Value::String("gpt2".into()),
+        );
+        b.add_metadata(
+            "tokenizer.ggml.tokens",
+            loki_gguf::Value::Array {
+                ty: 8,
+                values: vec![loki_gguf::Value::String("a".into())],
+            },
+        );
+        let bytes = b.build().unwrap();
+        let gguf = loki_gguf::GgufFile::from_bytes(bytes).unwrap();
+        Tokenizer::from_gguf(&gguf).unwrap()
     }
 }

@@ -21,6 +21,8 @@ use crate::kv_page::{
     KvPagingRequest, KvPagingStats, RestoreKvFailure, MAX_PAGE_KIB, MIN_PAGE_KIB,
 };
 use crate::planner::{plan_gpu_layers, DEFAULT_VRAM_BUDGET_MIB, MIB};
+use crate::qwen4exp::config::{Qwen4ExpConfig, ARCH as QWEN4EXP_ARCH};
+use crate::qwen4exp::runner::Qwen4ExpRunner;
 use crate::sampler::{
     apply_logit_bias, greedy_token, is_deterministic_greedy, log_softmax_top, prepare_logits,
     sample_from_prepared_logits, sample_token, validate_logit_bias, Rng, SamplingParams,
@@ -442,6 +444,7 @@ impl HybridRunner {
 /// CPU, full-GPU or hybrid execution backend behind one engine slot.
 enum RunnerBackend {
     Cpu(Runner),
+    Qwen4Exp(Box<Qwen4ExpRunner>),
     #[cfg(feature = "gpu")]
     Gpu(crate::gpu::GpuRunner),
     #[cfg(feature = "gpu")]
@@ -452,6 +455,7 @@ impl RunnerBackend {
     fn reset(&mut self) {
         match self {
             RunnerBackend::Cpu(r) => r.reset(),
+            RunnerBackend::Qwen4Exp(r) => r.reset(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.reset(),
             #[cfg(feature = "gpu")]
@@ -462,6 +466,7 @@ impl RunnerBackend {
     fn rewind(&mut self, pos: usize) {
         match self {
             RunnerBackend::Cpu(r) => r.rewind(pos),
+            RunnerBackend::Qwen4Exp(r) => r.rewind(pos),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.rewind(pos),
             #[cfg(feature = "gpu")]
@@ -472,6 +477,7 @@ impl RunnerBackend {
     fn position(&self) -> usize {
         match self {
             RunnerBackend::Cpu(r) => r.position(),
+            RunnerBackend::Qwen4Exp(r) => r.position(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.position(),
             #[cfg(feature = "gpu")]
@@ -482,6 +488,7 @@ impl RunnerBackend {
     fn kv_bytes(&self) -> usize {
         match self {
             RunnerBackend::Cpu(r) => r.kv_bytes(),
+            RunnerBackend::Qwen4Exp(r) => r.kv_bytes(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.kv_bytes(),
             #[cfg(feature = "gpu")]
@@ -492,6 +499,7 @@ impl RunnerBackend {
     fn kv_type(&self) -> KvCacheType {
         match self {
             RunnerBackend::Cpu(r) => r.kv_type(),
+            RunnerBackend::Qwen4Exp(r) => r.kv_type(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.kv_type(),
             #[cfg(feature = "gpu")]
@@ -501,7 +509,7 @@ impl RunnerBackend {
 
     fn snapshot_backend(&self) -> SnapshotBackend {
         match self {
-            RunnerBackend::Cpu(_) => SnapshotBackend::Cpu,
+            RunnerBackend::Cpu(_) | RunnerBackend::Qwen4Exp(_) => SnapshotBackend::Cpu,
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(_) => SnapshotBackend::Gpu,
             #[cfg(feature = "gpu")]
@@ -513,6 +521,7 @@ impl RunnerBackend {
     fn snapshot_cpu_layers(&self) -> usize {
         match self {
             RunnerBackend::Cpu(r) => r.kv_layers(),
+            RunnerBackend::Qwen4Exp(_) => 0,
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(_) => 0,
             #[cfg(feature = "gpu")]
@@ -523,6 +532,9 @@ impl RunnerBackend {
     fn snapshot_kv_prefix(&mut self, rows: usize) -> Result<Vec<u8>, EngineError> {
         match self {
             RunnerBackend::Cpu(r) => r.snapshot_kv_prefix(rows),
+            RunnerBackend::Qwen4Exp(_) => Err(EngineError::UnsupportedFeature(
+                "qwen4exp slot snapshots are not implemented on the CPU backend".into(),
+            )),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.snapshot_kv_prefix(rows),
             #[cfg(feature = "gpu")]
@@ -543,6 +555,12 @@ impl RunnerBackend {
                         slot_invalidated: false,
                     })
             }
+            RunnerBackend::Qwen4Exp(_) => Err(RestoreKvFailure {
+                error: EngineError::UnsupportedFeature(
+                    "qwen4exp slot snapshots are not implemented on the CPU backend".into(),
+                ),
+                slot_invalidated: false,
+            }),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.restore_kv_prefix_checked(rows, payload),
             #[cfg(feature = "gpu")]
@@ -553,6 +571,7 @@ impl RunnerBackend {
     fn forward_token(&mut self, token: u32, pos: usize) -> Result<&[f32], EngineError> {
         match self {
             RunnerBackend::Cpu(r) => r.forward_token(token, pos),
+            RunnerBackend::Qwen4Exp(r) => r.forward_token(token, pos),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.forward_token(token, pos),
             #[cfg(feature = "gpu")]
@@ -568,6 +587,7 @@ impl RunnerBackend {
     ) -> Result<Option<Vec<f32>>, EngineError> {
         match self {
             RunnerBackend::Cpu(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
+            RunnerBackend::Qwen4Exp(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => {
                 if g.has_embed_step() {
@@ -595,6 +615,9 @@ impl RunnerBackend {
     fn verify_tokens(&mut self, tokens: &[u32], start_pos: usize) -> Result<Vec<f32>, EngineError> {
         match self {
             RunnerBackend::Cpu(r) => r.verify_batch(tokens, start_pos),
+            RunnerBackend::Qwen4Exp(_) => Err(EngineError::UnsupportedFeature(
+                "qwen4exp speculative verification is not implemented on the CPU backend".into(),
+            )),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => {
                 if g.has_embed_step() {
@@ -613,7 +636,7 @@ impl RunnerBackend {
     #[cfg(feature = "gpu")]
     fn paging_shared(&self) -> Option<Arc<crate::gpu::GpuShared>> {
         match self {
-            RunnerBackend::Cpu(_) => None,
+            RunnerBackend::Cpu(_) | RunnerBackend::Qwen4Exp(_) => None,
             RunnerBackend::Gpu(g) => Some(g.shared_handle()),
             RunnerBackend::Hybrid(h) => Some(h.gpu.shared_handle()),
         }
@@ -622,7 +645,7 @@ impl RunnerBackend {
     #[cfg(feature = "gpu")]
     fn moe_shared(&self) -> Option<Arc<crate::gpu::GpuShared>> {
         match self {
-            RunnerBackend::Cpu(_) => None,
+            RunnerBackend::Cpu(_) | RunnerBackend::Qwen4Exp(_) => None,
             RunnerBackend::Gpu(g) => {
                 let shared = g.shared_handle();
                 if shared.moe_cache_stats().is_some() {
@@ -841,6 +864,9 @@ pub struct ModelInfo {
     pub file_type: Option<u32>,
     pub quantization: Vec<String>,
     pub tensor_bytes: u64,
+    /// Size of the GGUF file on disk in bytes.
+    #[serde(default)]
+    pub file_bytes: u64,
     pub kv_cache_bytes: usize,
     pub tokenizer_kind: String,
     pub tokenizer_pre: String,
@@ -863,6 +889,9 @@ pub struct ModelInfo {
     /// Maximum draft tokens proposed per speculative round.
     #[serde(default)]
     pub draft_max: usize,
+    /// Architecture-specific summary for `qwen4exp` checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qwen4exp: Option<crate::qwen4exp::Qwen4ExpSummary>,
 }
 
 struct SlotPool {
@@ -1784,6 +1813,77 @@ fn load_gpu_backends(
     }
 }
 
+fn qwen4exp_backends(
+    gguf: &Arc<GgufFile>,
+    capacity: usize,
+    slots: usize,
+) -> Result<(Vec<RunnerBackend>, String), EngineError> {
+    let cfg = Qwen4ExpConfig::from_gguf(gguf)?;
+    let mut runners = Vec::with_capacity(slots);
+    for _ in 0..slots {
+        runners.push(RunnerBackend::Qwen4Exp(Box::new(Qwen4ExpRunner::new(
+            Arc::clone(gguf),
+            cfg.clone(),
+            capacity,
+        )?)));
+    }
+    Ok((runners, "cpu (qwen4exp)".to_string()))
+}
+
+/// Reject options whose backend paths are not implemented for `qwen4exp` yet.
+fn validate_qwen4exp_options(options: &EngineOptions) -> Result<(), EngineError> {
+    let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("qwen4exp: {msg}"));
+    if options.device == Device::Gpu {
+        return Err(unsupported(
+            "GPU execution is not implemented; use --device cpu or --device auto",
+        ));
+    }
+    if let GpuLayers::Fixed(n) = options.gpu_layers {
+        if n > 0 {
+            return Err(unsupported(
+                "hybrid/GPU layer offload is not implemented; use --gpu-layers 0 or --device cpu",
+            ));
+        }
+    }
+    if options.speculative != SpeculativeMode::Off || options.draft_model.is_some() {
+        return Err(unsupported(
+            "speculative decoding and MTP drafting are not implemented; use --speculative off",
+        ));
+    }
+    if options.prompt_cache_dir.is_some() {
+        return Err(unsupported(
+            "persistent prompt-cache snapshots are not implemented; omit --prompt-cache-dir",
+        ));
+    }
+    if options.kv_page_dir.is_some()
+        || options.kv_pool_mib.is_some()
+        || options.kv_page_kib.is_some()
+    {
+        return Err(unsupported(
+            "paged KV cache is not implemented; omit --kv-page-dir",
+        ));
+    }
+    if options.kv_type != KvCacheType::F16 {
+        return Err(unsupported(
+            "only the default f16 KV-cache option is available; int8 KV cache is not implemented",
+        ));
+    }
+    if options.moe_expert_cache_mib.is_some()
+        || options.moe_expert_format != MoeExpertFormat::Auto
+        || options.moe_fast_path != MoeFastPath::Auto
+    {
+        return Err(unsupported(
+            "MoE expert cache options are not supported on the CPU backend",
+        ));
+    }
+    if options.vram_budget_mib.is_some() || options.gpu_weights != GpuWeightFormat::F16 {
+        return Err(unsupported(
+            "GPU memory/weight options are not supported on the CPU backend",
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn load_backends(
     gguf: &Arc<GgufFile>,
@@ -1802,6 +1902,9 @@ fn load_backends(
     moe_fast_path: MoeFastPath,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let slots = slots.max(1);
+    if gguf.architecture() == Some(QWEN4EXP_ARCH) {
+        return qwen4exp_backends(gguf, capacity, slots);
+    }
     // Validate an explicit VRAM budget up front (rejecting 0 and overflow) so
     // the CPU / 0-layer / disabled-cache early returns below validate budgets
     // consistently with the GPU planning paths.
@@ -2896,8 +2999,17 @@ impl Engine {
     pub fn load(path: impl AsRef<Path>, options: EngineOptions) -> Result<Self, EngineError> {
         let path = path.as_ref();
         let gguf = Arc::new(GgufFile::open(path)?);
-        let tokenizer = Tokenizer::from_gguf(&gguf)?;
-        let config = ModelConfig::from_gguf(&gguf)?;
+        let mut tokenizer = Tokenizer::from_gguf(&gguf)?;
+        let qwen4exp = gguf.architecture() == Some(QWEN4EXP_ARCH);
+        let (config, qwen4exp_summary) = if qwen4exp {
+            validate_qwen4exp_options(&options)?;
+            let qcfg = Qwen4ExpConfig::from_gguf(&gguf)?;
+            qcfg.validate_tensors(&gguf)?;
+            tokenizer.add_eos_token_id(qcfg.endoftext_token_id);
+            (qcfg.to_model_config(), Some(qcfg.summary()))
+        } else {
+            (ModelConfig::from_gguf(&gguf)?, None)
+        };
         let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         let fingerprint = slot_cache::model_fingerprint(&gguf, &config, file_size);
         if tokenizer.vocab_size() != config.n_vocab {
@@ -3025,6 +3137,7 @@ impl Engine {
             file_type: config.file_type,
             quantization: stats.quantization,
             tensor_bytes: stats.tensor_bytes,
+            file_bytes: file_size,
             kv_cache_bytes,
             tokenizer_kind,
             tokenizer_pre: tokenizer.pre_type().to_string(),
@@ -3035,6 +3148,7 @@ impl Engine {
             speculative: mode.as_str().to_string(),
             draft_model: draft.as_ref().map(|d| d.path.clone()),
             draft_max: options.draft_max,
+            qwen4exp: qwen4exp_summary,
         };
         let slots: Vec<Arc<Mutex<RunnerBackend>>> = runners
             .into_iter()
@@ -3664,6 +3778,24 @@ impl Engine {
 
     pub fn config(&self) -> &ModelConfig {
         &self.inner.config
+    }
+
+    /// KV-cache size estimate for `capacity` positions. For `qwen4exp` this
+    /// includes the recurrent gated-delta and indexer state.
+    pub fn kv_cache_bytes_at(&self, capacity: usize, kv_type: KvCacheType) -> Option<usize> {
+        let slot = self
+            .inner
+            .slots
+            .first()?
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match &*slot {
+            RunnerBackend::Qwen4Exp(r) => Some(r.state_bytes_at(capacity)),
+            _ => self
+                .inner
+                .config
+                .kv_cache_bytes(capacity, self.inner.config.n_layer, kv_type),
+        }
     }
 
     pub fn tokenizer(&self) -> &Tokenizer {

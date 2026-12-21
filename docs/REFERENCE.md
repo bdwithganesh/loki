@@ -413,7 +413,9 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   invariants and measured IOCP-vs-threads numbers. The staging ring and `loki-io`
   container path also power the real paged/streamed KV cache above; see
   [docs/PAGED_KV.md](PAGED_KV.md).
-- **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`.
+- **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, and `qwen4exp`
+  (Qwen4-35B-A3B, CPU backend only; see the Qwen4exp note below and
+  [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md)).
 - **Tokenizers:** GPT-2 byte-level BPE (with GPT-2 / Llama-3 / Qwen pre-tokenizer patterns) and
   SentencePiece (`llama`) vocabularies, including streaming UTF-8-safe decode.
 - **Chat:** minijinja chat templates embedded in the GGUF (ChatML fallback), `thinking` reasoning
@@ -496,6 +498,22 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   re-quantizer (`loki quantize <model> --to <type|recipe> [--fallback TYPE] [--output PATH] [--force]`)
   covering every live GGML target type plus mixed recipes (`q4_k_m`, `q4_k_s`, `q5_k_m`, `q5_k_s`,
   `q3_k_m`, `q3_k_s`).
+- **Qwen4exp (`qwen4exp`, Qwen4-35B-A3B) CPU backend:** strict validation of the 66-key metadata
+  and 912-tensor layout, 40 text layers (30 gated-delta-rule linear-attention + 10 indexed
+  sparse-attention at 3, 7, ..., 39) plus the parsed/validated nextn block 40, hidden 2048,
+  vocab 248,320, context 1,048,576, 16 query / 2 KV heads at head dim 256 with partial RoPE on
+  64 dims, 256 routed experts top-8 + shared expert per block, 4-stream hyper-connections
+  (low-rank 256), and a 16-head hashed n-gram PLE table (Q5_0, 160,003,584 rows) on block 1.
+  The CPU runner uses the existing quantization kernels for Q8_0/Q4_K/Q5_K/Q6_K/Q5_0/BF16/F32,
+  f32 per-slot GDN conv/delta state, f32 sparse KV + indexer block pools and PLE history.
+  `loki info` adds a `qwen4exp` summary and `file_bytes`; `loki run`/`serve` work with the
+  default CPU path (backend label `cpu (qwen4exp)`), the `qwen4` tokenizer pre-tokenizer and
+  native chat-template rendering (thinking-off prefix, reasoning/tool handling), and stop ids
+  248,046 + 248,044. `--device gpu`, `--gpu-layers N>0`, `--kv-type int8`, paged KV,
+  `--prompt-cache-dir`/snapshots, speculative/draft options, GPU MoE/VRAM flags and vision are
+  deferred and rejected with clear `UnsupportedFeature` errors. Verification results, measured
+  CPU throughput and the documented near-tie divergence are in
+  [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md).
 
 ## Quick start
 
@@ -1397,8 +1415,10 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   the GPU and there is no multi-GPU support; multi-sequence batched decode covers full-GPU dense
   slots only (MD is disabled for MoE) and prompt prefill is batched only on the full-GPU path.
   Pure-Rust wgpu performance is below hand-tuned CUDA for large models.
-- **No legacy runtime-artifact reader and no DeepSeek-V4.1/Qwen4/Gemma4 architectures.** Only GGUF
-  files for the supported architectures are loadable by Loki today.
+- **No legacy container reader and no DeepSeek-V4.1/Gemma4 architectures.** Only GGUF
+  files for the supported architectures are loadable by Loki today. `qwen4exp` is supported on the
+  CPU backend only; GPU/hybrid execution, MTP drafting, paged KV, snapshots and vision are
+  deferred and rejected at load.
 - **Continuous batching caveats:** full-GPU slots batch decode steps of up to 8 active slots into one
   multi-row step when `--max-concurrency > 1` and the shared KV pool fits device buffer limits
   (`pool_bytes ≤ min(max_buffer_size, max_storage_buffer_binding_size)`, `kv_words × slots ≤ u32::MAX`);
@@ -1716,8 +1736,9 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   text, counting the decoded token text of each entry (including the echoed prompt when
   `echo:true`); stop-string truncation mid-token can make the triggering token entry extend past
   the truncated text. Zero-completion streaming chunks keep `logprobs: null`.
-- Models outside `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral` are rejected with an explicit
-  `UnsupportedArchitecture` error (for example Gemma, DeepSeek, Mistral 3/5, Flint, Inkling, Qwen4).
+- Models outside `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral`/`qwen4exp` are rejected
+  with an explicit `UnsupportedArchitecture` error (for example Gemma, DeepSeek, Mistral 3/5,
+  Flint, Inkling, or other Qwen4 geometries outside the validated `qwen4exp` layout).
 - **Tool-call parsing covers `<tool_call>` blocks only:** markup from Qwen2.5/Qwen3/Hermes-style
   templates is parsed into OpenAI `tool_calls` / Anthropic `tool_use`; bare JSON without tags,
   Llama-3 `<|python_tag|>` / Mistral `[TOOL_CALLS]` native formats, code-fence-wrapped JSON, and
@@ -1736,11 +1757,13 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (592 unit/integration tests - GGUF 75 passed + 1 ignored microbenchmark, CLI 13,
-tokenizer 7, engine 363 passed + 1 ignored manual synthetic MoE bench-fixture writer, registry 4,
-server 56, loki-io 74 [9 library unit tests: 3 portable + 6 Windows-only; 65 integration: 11 buffer,
+Unit tests (618 unit/integration tests - GGUF 75 passed + 1 ignored microbenchmark, CLI 13,
+tokenizer 9, engine 383 passed + 1 ignored manual synthetic MoE bench-fixture writer plus 4
+`qwen4exp` integration tests (env-gated on `LOKI_QWEN4EXP_MODEL`), registry 4, server 56,
+loki-io 74 [9 library unit tests: 3 portable + 6 Windows-only; 65 integration: 11 buffer,
 9 memory, 8 file, 4 device, 17 engine, 16 overlapped/IOCP], plus 2 loki-io doctests =
-594 passing test cases; 2 ignored helpers; 95 no-adapter skip lines), including the **AVX-512/AVX2/SIMD dispatch,
+620 passing test cases; 2 ignored helpers; 95 no-adapter skip lines), including the
+**AVX-512/AVX2/SIMD dispatch,
 parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512
 per-type fallback, subprocess `LOKI_SIMD` integration test, all 34 dot kernels on
 encoded/edge/zero-scale rows, 5 bit-exact dequant kernels, F16/BF16 special values,

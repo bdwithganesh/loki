@@ -157,7 +157,10 @@ established vs speculative:
   (79× smaller than Kimi K2's MLA); Qwen4-35B-A3B keeps KV only on 10 of 40 layers (~20 KiB/token) plus fixed
   linear-attention state; Kimi K3 has 24 MLA + 69 KDA layers (~27 KiB/token) [L6, L9, L11, L66].
 - KV **quantization**: KIVI (2-bit asymmetric), PolarQuant, TurboQuant (3.5 bits/channel near-neutral, 2.5 marginal)
-  [L63–L64]. Loki currently supports only f16/int8 KV and no MLA/DSA/CSA/GDN/KDA; this is both a capacity and
+  [L63–L64]. Loki's GPU path supports f16/int8 KV and no MLA/DSA/CSA/GDN/KDA; the CPU
+  `qwen4exp` backend now implements the Qwen4-35B-A3B gated-delta-rule and indexed
+  sparse-attention layers with an f32 CPU KV cache (see [QWEN4EXP_CPU.md](QWEN4EXP_CPU.md)),
+  but GPU GDN/DSA kernels and long-context paging remain deferred — this is both a capacity and
   bandwidth problem at 32K+ context (see §4.4).
 
 ### 2.5 Hardware / platform limits (what is blocked vs solvable)
@@ -317,6 +320,12 @@ order of magnitude [S; L40]. **On this rig, no public ≥671B model's 1.5–2-bi
   f_ex=0.65 of active bytes, 8B active, 2.34 b/p, K=8): p=1.0 → 1.56× (0.648× bytes/token); p=0.95 → 1.32×; **p=0.90 →
   1.11×; p=0.85 → 0.95× (slower); p=0.80 → 0.81× (20% slower)**. For 1T-A32B (f_ex≈0.65–0.7, E=384–896) break-even is
   even higher (~90–93% per-position acceptance under uniform routing).
+- **Loki Qwen4-35B-A3B CPU baseline (measured):** the CPU-only `qwen4exp` backend (f32 state,
+  sequential prefill, no GPU/hybrid/MTP) measures **~7 tok/s warm prefill and ~8.8–9.4 tok/s warm
+  decode** on the development machine after the OS file cache holds the active weights (cold
+  first-touch ~0.5–1 tok/s), at ~3 GB/token of active weight traffic; the projection above
+  (42–60 tok/s at R=1) assumes GPU/hybrid expert residency and multi-row reuse that are still
+  deferred. See [QWEN4EXP_CPU.md](QWEN4EXP_CPU.md).
 - For Qwen4-35B-A3B (f_ex≈0.30 because GDN/attention/head/shared dominate active bytes, K=4, h=0.4): p=1.0 → 2.16×;
   p=0.9 → **1.86×**; p=0.8 → 1.59×; p=0.7 → 1.37×. **This class is where model-provided MTP (Qwen4, GLM, MiMo, DeepSeek
   DSpark, MiniMax DSpark) is the most valuable.**

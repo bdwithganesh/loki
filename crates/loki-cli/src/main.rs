@@ -1127,8 +1127,7 @@ fn cmd_info(args: InfoArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let capacity = info.context_length.min(8192);
     info.context_capacity = capacity;
     info.kv_cache_bytes = engine
-        .config()
-        .kv_cache_bytes(capacity, engine.config().n_layer, rt.kv_type)
+        .kv_cache_bytes_at(capacity, rt.kv_type)
         .context("KV cache size overflow")?;
     println!("{}", serde_json::to_string_pretty(&info)?);
     Ok(())

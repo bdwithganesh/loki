@@ -18,6 +18,7 @@ const GPT2_PATTERN: &str =
     r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
 const LLAMA3_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN2_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const QWEN4_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 #[derive(Debug, Error)]
 pub enum TokenizerError {
@@ -288,6 +289,7 @@ impl Tokenizer {
         let pretok = if kind == ModelKind::Bpe {
             let pattern = match pre_type.as_str() {
                 p if p.contains("llama") => LLAMA3_PATTERN,
+                p if p.contains("qwen4") => QWEN4_PATTERN,
                 p if p.contains("qwen") => QWEN2_PATTERN,
                 _ => GPT2_PATTERN,
             };
@@ -416,6 +418,14 @@ impl Tokenizer {
 
     pub fn eos_token_ids(&self) -> &[u32] {
         &self.eos_ids
+    }
+
+    /// Register an additional end-of-sequence token id (ignored when it is out
+    /// of range or already present).
+    pub fn add_eos_token_id(&mut self, id: u32) {
+        if (id as usize) < self.tokens.len() && !self.eos_ids.contains(&id) {
+            self.eos_ids.push(id);
+        }
     }
 
     pub fn eos_token_id(&self) -> Option<u32> {
@@ -1015,6 +1025,70 @@ mod tests {
         // encode_ordinary must not treat it as a special token
         let ord = tok.encode_ordinary("<|im_end|>");
         assert!(!ord.contains(&ids[1]));
+    }
+
+    #[test]
+    fn qwen4_pre_tokenizer_groups_combining_marks() {
+        // Two merges chain the ASCII letter onto the two UTF-8 bytes of a
+        // combining acute accent. Only the qwen4 pre-tokenizer keeps the mark
+        // in the same pre-token as the letter, so only there the chain applies.
+        let table = gpt2_byte_to_unicode();
+        let cc = table[0xCC].to_string();
+        let c81 = table[0x81].to_string();
+        let sym_a = table[b'a' as usize].to_string();
+        let joined1 = format!("{sym_a}{cc}");
+        let joined2 = format!("{joined1}{c81}");
+        let merges = [format!("{sym_a} {cc}"), format!("{joined1} {c81}")];
+        let build = |pre: &str| -> Tokenizer {
+            let mut tokens: Vec<String> = table.iter().map(|c| c.to_string()).collect();
+            let mut types = vec![TOKEN_TYPE_NORMAL as i32; tokens.len()];
+            tokens.push(joined1.clone());
+            types.push(TOKEN_TYPE_NORMAL as i32);
+            tokens.push(joined2.clone());
+            types.push(TOKEN_TYPE_NORMAL as i32);
+            let mut b = GgufBuilder::new();
+            b.add_metadata("tokenizer.ggml.model", Value::String("gpt2".into()));
+            b.add_metadata("tokenizer.ggml.pre", Value::String(pre.into()));
+            b.add_metadata(
+                "tokenizer.ggml.tokens",
+                str_array(&tokens.iter().map(|s| s.as_str()).collect::<Vec<_>>()),
+            );
+            b.add_metadata(
+                "tokenizer.ggml.token_type",
+                Value::Array {
+                    ty: 5,
+                    values: types.into_iter().map(Value::I32).collect(),
+                },
+            );
+            b.add_metadata(
+                "tokenizer.ggml.merges",
+                str_array(&merges.iter().map(|s| s.as_str()).collect::<Vec<_>>()),
+            );
+            let bytes = b.build().unwrap();
+            let gguf = GgufFile::from_bytes(bytes).unwrap();
+            Tokenizer::from_gguf(&gguf).unwrap()
+        };
+        let text = format!("{sym_a}\u{301}");
+        let qwen4 = build("qwen4");
+        let ids = qwen4.encode(&text);
+        assert_eq!(ids.len(), 1);
+        assert_eq!(qwen4.token(ids[0]), Some(joined2.as_str()));
+        assert_eq!(qwen4.decode(&ids, true), text);
+        let qwen2 = build("qwen2");
+        assert_eq!(qwen2.encode(&text).len(), 3);
+    }
+
+    #[test]
+    fn add_eos_token_id_is_deduplicated_and_range_checked() {
+        let mut tok = tiny_bpe();
+        let before = tok.eos_token_ids().to_vec();
+        let new_id = tok.vocab_size() as u32 - 2;
+        tok.add_eos_token_id(new_id);
+        assert_eq!(tok.eos_token_ids(), &[before[0], new_id][..]);
+        tok.add_eos_token_id(new_id);
+        assert_eq!(tok.eos_token_ids().len(), before.len() + 1);
+        tok.add_eos_token_id(u32::MAX);
+        assert_eq!(tok.eos_token_ids().len(), before.len() + 1);
     }
 
     #[test]

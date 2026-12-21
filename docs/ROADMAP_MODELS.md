@@ -349,7 +349,7 @@ host-routed path is otherwise unchanged.
 | **MiMo-V2.6-Flash** | downloading | Inspect arch, quant types, MoE layout, tokenizer, context length; GPU MoE Phase 1 + Phase 2A/2B-1 raw kernels/upload ring + bit-exact grouped/batched CPU MoE exist (synthetic-verified only). |
 | **MiniMax-M3.1-Flash** | downloading | Inspect arch, quant types, tokenizer, context length. |
 | **GLM-5.3-Flash** | downloading | Inspect arch, quant types, MoE layout, tokenizer, context length. |
-| **Qwen4-35B-A3B** | target | MoE (35B total / A3B active likely); optimize with GPU MoE + expert cache tiering + paged KV. |
+| **Qwen4-35B-A3B** | **CPU backend implemented (`qwen4exp`)** | 66-key/912-tensor strict validation, 30 GDN + 10 sparse attention, 4-stream HC, 16-head PLE, 256-expert top-8 + shared MoE; France greedy matches `Paris<|im_end|>`, Eiffel first 15 tokens match before a documented near-tie divergence; ~7 tok/s warm prefill / ~8.8 tok/s warm decode. GPU/hybrid, MTP drafting, paged KV, snapshots, int8 KV and vision deferred (rejected cleanly). See `docs/QWEN4EXP_CPU.md`. |
 
 ## First steps when files arrive
 1. Locate files (e.g. `E:\loki\models` currently has only Qwen2.5-0.5B, Qwen3-0.6B, SmolLM2-135M;
