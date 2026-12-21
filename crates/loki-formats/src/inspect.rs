@@ -142,6 +142,7 @@ const GGUF_SUPPORTED_ARCHS: &[&str] = &[
     "qwen4exp",
     "mimo2",
     "minimaxm31_sakura",
+    "glm5-next",
     "deepseek_v41",
 ];
 

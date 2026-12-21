@@ -6,6 +6,7 @@ mod cpu_moe;
 pub mod deepseek_v41;
 pub mod forward;
 pub mod generate;
+pub mod glm5_next;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 #[cfg(feature = "gpu")]
@@ -14,6 +15,7 @@ pub mod gpu_headless;
 pub mod gpu_lru;
 pub mod grammar;
 mod kv_page;
+mod math_ops;
 pub mod mimo2;
 pub mod minimaxm3;
 mod moe;

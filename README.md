@@ -38,7 +38,8 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
 ### Engine & models
 - **Native GGUF** (mmap-backed) with validation — dense **`llama`, `mistral`, `qwen2`, `qwen3`** and
   MoE **`qwen3moe`, `mixtral`**, plus **`qwen4exp`** (Qwen4-35B-A3B, CPU backend),
-  **`mimo2`** (hybrid sliding-window/full-attention MoE, CPU backend), **`minimaxm31_sakura`**
+  **`mimo2`** (hybrid sliding-window/full-attention MoE, CPU backend), **`glm5-next`**
+  (GLM-5.3-Flash, CPU backend; split GGUF shard sets), **`minimaxm31_sakura`**
   (MiniMax-M3.1-Flash, CPU backend, including split GGUF shard sets) and **`deepseek_v41`**
   (DeepSeek-V4.1-Flash CPU backend from two legacy v3 `.ninfer` containers: main text model plus
   Engram table companion; DSpark/vision/GPU deferred). Unsupported architectures are rejected
@@ -197,6 +198,27 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   The Engram companion requirement, GPU/hybrid, DSpark execution, paged KV, snapshots, int8 KV,
   persistent caches, batched dense prefill/expert grouping and an explicit expert LRU are deferred
   and rejected/recorded cleanly; see [`docs/DEEPSEEK_V41_CPU.md`](docs/DEEPSEEK_V41_CPU.md).
+- **GLM-5.3-Flash (`glm5-next`) CPU backend:** loads split (or single-file) GGUF shard sets with
+  strict validation of the 41 `glm5-next.*` geometry keys and 12 tokenizer keys (reference
+  46-block checkpoint: hidden 4,096, vocab 154,880, context 1,048,576; text-only 45-block
+  conversions with `nextn_predict_layers = 0` are accepted; unknown `glm5-next.*` keys rejected)
+  and the exact **1,412-tensor** inventory (1,383 without the validated-but-skipped NextN/MTP
+  block 45, reported in `warnings`). 45 text layers: 34 KDA linear-attention layers (64 heads x
+  128, causal depthwise conv kernel 4, bounded forget gate, delta-rule state) + 11 NoPE MLA/DSA
+  layers at 3, 7, ..., 43 (q-LoRA 1,536, 512-dim latent cache, absorbed attention, 32-head x 128
+  indexer with 4-token key pools, 2,048-token / 512-group budget and always-selected unfinished
+  tail), 4-stream mHC hyper-connections (20-pass Sinkhorn mixing), dense leading MLP layers 0-2
+  and 288-expert top-8 sigmoid MoE (+1 shared expert, normalized weights scaled by 2.5, clamped
+  SwiGLU) for layers 3-44; F32/Q8_0/Q3_K/Q4_K/Q6_K/IQ3_XXS/IQ4_XS weights, `glm4` pre-tokenizer,
+  native chat-template rendering (reasoning effort, `clear_thinking`, tools, tool-call history
+  sorting), thinking-aware streaming parser and stop tokens 154820/154827/154829. Per-slot f32
+  KDA recurrent + latent/indexer state is reported as `f32` KV (`KvCacheType::F32` from
+  `kv_type()`, `loki info` adds a `glm5_next` summary). Real-weight parity probes against
+  PyTorch/transformers pinned in [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md) cover mHC, KDA,
+  MLA absorption, sparse indexer selection, MoE routing/experts, dense MLP, final norm and head
+  (max abs delta 8.6e-6; top-20 identical). GPU/hybrid execution, MTP drafting, paged KV,
+  snapshots, int8 KV, speculative decoding and MoE cache options are deferred and rejected with
+  clear errors.
 
 ### Serving & structured output
 - **OpenAI:** `/v1/chat/completions`, `/v1/completions`, `/v1/models` (+ streaming SSE, tools,
@@ -263,6 +285,7 @@ context, and host load. Full tables and methodology are in [`docs/`](docs/).
 | Paged KV 4 KiB pages (Auto → `IoLink`) | **957 / 1,136 MiB/s** container read/write | restores single-block pipeline (vs 523 / 178 MiB/s multi-block-only) |
 | Gen5 NVMe (64 KiB paged I/O) | **up to 5.9×** over the 4 KiB wave baseline | 1 MiB × 4-thread sequential read **13.7 GiB/s** |
 | Qwen4-35B-A3B (`qwen4exp`) CPU, 40 layers, 64-token greedy | **~8.8 tok/s decode · ~7.0 tok/s prefill** (warm OS cache; cold first touch ~1 tok/s) | single slot, f32 state, sequential prefill; MTP/GPU deferred; details in [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) |
+| GLM-5.3-Flash (`glm5-next`) CPU, 45 layers, 137.4 GiB split Q3_K_XL | load **0.26-0.28 s**; raw 1-token prompt forward **6.3-7.3 s** warm (23.8 s one diagnostic); 17-token chat prefill **53.4 s** (3.1 s/token avg), following warm forward ~**0.7-1.4 s**; 19-token R1 chat prompt **81.9 s** cold / **36.3 s** warm prefill and 24-token France prompt **18.4 s** warm (4-token reasoning prefix `The user is asking`) | single slot, f32 recurrent/latent state, sequential prefill, demand-paged split GGUF shards; MTP/GPU deferred; raw `Hi` predicts `[gMASK]` while chat prompts generate `The user is asking`; real-weight parity and single-run measurements in [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md) |
 | `minimaxm31_sakura` (MiniMax-M3.1-Flash) Q3_K_M split (203.5 GB), CPU, 5-token prompt + greedy decode | **13.7 s warm / 60.1 s cold-ish** total; decode **~1.2 tok/s warm (~0.36 tok/s cold-ish)** from 7.7 s/48.9 s prompt | single slot, f16 K/V, raw expert cache disabled (`--moe-expert-cache-mib 0`); ~13.3 GB active reads/token, 203.5 GB disk-bound; first 3 greedy tokens ` a ___ of` match pinned reference runtime; details in [`docs/MINIMAX_M3_CPU.md`](docs/MINIMAX_M3_CPU.md) |
 
 Synthetic fixtures are labeled as such: no real MoE checkpoints were on disk when those numbers
@@ -405,6 +428,7 @@ flowchart LR
 | [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) | Qwen4-35B-A3B (`qwen4exp`) CPU backend: metadata/tensor validation, math, state, parity and measured performance |
 | [`docs/MINIMAX_M3_CPU.md`](docs/MINIMAX_M3_CPU.md) | `minimaxm31_sakura` (MiniMax-M3.1-Flash) CPU backend: split GGUF inventory, MSA/MoE math, state, expert cache, tokenizer/chat/tools, parity and measured performance |
 | [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md) | `mimo2` (hybrid sliding-window/full-attention MoE) CPU backend: metadata/tensor validation, math, state, chat/tokenizer goldens, limits |
+| [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md) | GLM-5.3-Flash (`glm5-next`) CPU backend: split-shard metadata/tensor validation, KDA/MLA/indexer/mHC/MoE math, state, tokenizer/chat goldens, real-weight parity and measured performance |
 | [`docs/DEEPSEEK_V41_CPU.md`](docs/DEEPSEEK_V41_CPU.md) | DeepSeek-V4.1-Flash (`deepseek_v41`) CPU backend: two-container `.ninfer` + Engram companion mapping, math, tokenizer/chat goldens, state, memory/streaming, real-run validation and measured performance |
 | [`docs/ROADMAP_MODELS.md`](docs/ROADMAP_MODELS.md) | Roadmap: MoE models, installers, platform support |
 
@@ -413,8 +437,8 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 846 unit/integration + 2 doctests = 848 tests (2 ignored helpers; real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (108 skip lines)
-LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior
+cargo test --workspace          # 875 unit/integration + 2 doctests = 877 tests (2 ignored helpers; real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (114 skip lines)
+LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior (same 877 pass, 114 skip lines)
 cargo build --release -p loki-cli
 ```
 
@@ -428,9 +452,10 @@ GPU tests run on the real adapter when available and print skip messages when no
   been built/tested here yet.
 - **Models:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`
   (Qwen4-35B-A3B, CPU backend only), `mimo2` (hybrid sliding-window/full-attention MoE, CPU
-  backend only), `minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU backend only, split GGUF
-  supported) and `deepseek_v41` (DeepSeek-V4.1-Flash from legacy v3 `.ninfer` main + Engram
-  companion containers, CPU backend only) are supported. Additional MoE architectures need dedicated
+  backend only), `glm5-next` (GLM-5.3-Flash, CPU backend only, split GGUF shard sets),
+  `minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU backend only, split GGUF shard sets) and
+  `deepseek_v41` (DeepSeek-V4.1-Flash from legacy v3 `.ninfer` main + Engram companion
+  containers, CPU backend only) are supported. Additional MoE architectures need dedicated
   adapters; split GGUF checkpoints for architectures without an adapter still inspect cleanly
   (merged tensors/dtypes/bytes, shard list, `loadable: false` with a hint) and can be merged to a
   single GGUF with `loki convert`. SafeTensors and PyTorch `.bin` files/Hugging Face directories
@@ -461,7 +486,17 @@ GPU tests run on the real adapter when available and print skip messages when no
   [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md); other GPU MoE
   numbers are from deterministic synthetic fixtures. See
   [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md) for the `mimo2` synthetic golden parity, validation,
-  real-checkpoint evidence and deferred list. For `deepseek_v41` the Engram table companion
+  real-checkpoint evidence and deferred list. For `glm5-next`, GPU/hybrid execution, MTP/NextN
+  execution (block 45 validated but skipped), speculative decoding, paged KV, snapshots, int8 KV,
+  MoE cache options and multimodal inputs are deferred and rejected cleanly; real-checkpoint
+  tests are env-gated (`LOKI_GLM5_MODEL` + `LOKI_GLM5_RUN_SMOKE=1`) and pin independent
+  real-weight layer parity plus the verified raw greedy token (`[gMASK]`) and chat-template
+  behavior; details in [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md). No real large MoE
+  checkpoint benchmarks are claimed beyond the single-run CPU numbers in
+  [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) and
+  [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md); other GPU MoE numbers are from deterministic
+  synthetic fixtures.
+  For `deepseek_v41` the Engram table companion
   container is required for non-degraded loading (strict sibling discovery rejecting ambiguity and
   digest mismatches, `--engram-table`, or `LOKI_ENGRAM_TABLE`/`LOKI_DEEPSEEK_V41_ENGRAM` only for
   DeepSeek mains; `--no-engram` skips companion resolution and runs degraded with zero

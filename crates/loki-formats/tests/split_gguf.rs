@@ -314,20 +314,52 @@ fn split_gguf_detection_inspect_and_open() {
 #[test]
 fn split_gguf_unsupported_arch_reports_hint() {
     let dir = TempDir::new("arch");
-    let (paths, _) = build_fixture(dir.path(), "glm-like", "glm5-next", true);
+    // Synthetic architecture id with no engine adapter (MiniMax becomes
+    // loadable in its own branch, so it is not a stable unsupported probe).
+    let (paths, _) = build_fixture(
+        dir.path(),
+        "unsupported-like",
+        "unsupported-test-arch",
+        true,
+    );
     let report = inspect(&paths[0]).unwrap();
-    assert_eq!(report.architecture.as_deref(), Some("glm5-next"));
+    assert_eq!(
+        report.architecture.as_deref(),
+        Some("unsupported-test-arch")
+    );
     assert_eq!(report.tensor_count, 5);
     assert_eq!(report.container, "gguf-sharded");
     assert_eq!(report.shards.len(), 3);
     assert!(!report.loadable);
     let hint = report.hint.as_deref().unwrap();
-    assert!(hint.contains("glm5-next"), "{hint}");
+    assert!(hint.contains("unsupported-test-arch"), "{hint}");
     assert!(hint.contains("not supported"), "{hint}");
     // Opening is header/tensor-metadata-only; no adapter is required to inspect.
     let opened = open_model(&paths[1]).unwrap();
-    assert_eq!(opened.gguf.architecture(), Some("glm5-next"));
+    assert_eq!(opened.gguf.architecture(), Some("unsupported-test-arch"));
     assert_eq!(opened.gguf.tensors().len(), 5);
+
+    // `glm5-next` now has an engine adapter and inspects as loadable without a
+    // hint; the synthetic fixture carries tokenizer metadata and supported types.
+    let dir = TempDir::new("arch-glm");
+    let (paths, _) = build_fixture(dir.path(), "glm-like", "glm5-next", true);
+    let report = inspect(&paths[0]).unwrap();
+    assert_eq!(report.architecture.as_deref(), Some("glm5-next"));
+    assert_eq!(report.tensor_count, 5);
+    assert_eq!(report.container, "gguf-sharded");
+    assert!(report.loadable, "hint: {:?}", report.hint);
+    assert!(report.hint.is_none(), "{:?}", report.hint);
+
+    // `minimaxm31_sakura` also has a CPU adapter and inspects as loadable for
+    // synthetic split fixtures carrying tokenizer metadata and supported types.
+    let dir = TempDir::new("arch-minimax");
+    let (paths, _) = build_fixture(dir.path(), "minimax-like", "minimaxm31_sakura", true);
+    let report = inspect(&paths[0]).unwrap();
+    assert_eq!(report.architecture.as_deref(), Some("minimaxm31_sakura"));
+    assert_eq!(report.tensor_count, 5);
+    assert_eq!(report.container, "gguf-sharded");
+    assert!(report.loadable, "hint: {:?}", report.hint);
+    assert!(report.hint.is_none(), "{:?}", report.hint);
 }
 
 #[test]
@@ -513,10 +545,13 @@ fn real_glm_split_inspect_env_gated() {
         "dtype histogram total"
     );
     assert!(report.total_tensor_bytes > 140_000_000_000);
-    assert!(!report.loadable);
-    let hint = report.hint.as_deref().unwrap();
-    assert!(hint.contains("glm5-next"), "{hint}");
-    assert!(hint.contains("not supported"), "{hint}");
+    assert!(report.loadable, "glm5-next is a supported CPU architecture");
+    assert!(report.hint.is_none(), "{:?}", report.hint);
+    assert_eq!(report.total_tensor_bytes, 147_526_401_400);
+    assert_eq!(
+        report.shards.iter().map(|s| s.tensors).collect::<Vec<_>>(),
+        vec![0, 496, 469, 447]
+    );
     let dir = if path.is_dir() {
         path.clone()
     } else {
