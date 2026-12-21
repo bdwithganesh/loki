@@ -1088,10 +1088,7 @@ pub struct RenderedChat {
 /// Compute the initial reasoning state for a chat-rendered prompt. Only
 /// rendered chat prompts with a generation prompt can start inside `<think>`;
 /// raw completion prompts never do, even if they happen to end in `<think>`.
-pub fn rendered_chat_starts_in_reasoning(
-    prompt: &str,
-    add_generation_prompt: bool,
-) -> bool {
+pub fn rendered_chat_starts_in_reasoning(prompt: &str, add_generation_prompt: bool) -> bool {
     add_generation_prompt && prompt_ends_with_open_think(prompt)
 }
 
@@ -1953,6 +1950,63 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rendered, "\"café\"");
+    }
+
+    #[test]
+    fn python_method_callback_supports_items_without_rewriting_template_text() {
+        let tok = tiny_tokenizer();
+        let msgs = [ChatMessage::new("user", "cafAc")];
+        let opts = ChatOptions {
+            add_generation_prompt: true,
+            ..ChatOptions::default()
+        };
+        // Previously a blind `.replace(".items()", "|items")` corrupted this
+        // literal string and any non-mapping receiver; the method callback must
+        // leave literal text intact while still handling mapping `.items()`.
+        let tpl = "literal .items() stays|{% for k, v in messages[0].items() %}{{ k }}={{ v }};{% endfor %}";
+        let rendered = render_chat_template(Some(tpl), &tok, &msgs, &opts).unwrap();
+        assert!(
+            rendered.starts_with("literal .items() stays|"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("role=user;"), "{rendered}");
+        assert!(rendered.contains("content=cafAc;"), "{rendered}");
+        // A string literal containing `.items()` inside an expression is not
+        // rewritten either.
+        let rendered =
+            render_chat_template(Some("{{ 'keep .items() here' }}"), &tok, &msgs, &opts).unwrap();
+        assert_eq!(rendered, "keep .items() here");
+        // Calling `.items()` on a non-mapping is a proper error, not a textual
+        // rewrite into a filter on an unrelated receiver.
+        let err =
+            render_chat_template(Some("{{ 'abc'.items() }}"), &tok, &msgs, &opts).unwrap_err();
+        assert!(matches!(err, EngineError::Template(_)), "{err:?}");
+    }
+
+    #[test]
+    fn rendered_chat_starts_in_reasoning_only_for_generation_prompts() {
+        assert!(!prompt_ends_with_open_think("abc"));
+        assert!(prompt_ends_with_open_think("abc<think>"));
+        assert!(rendered_chat_starts_in_reasoning(
+            "<|Assistant|><think>",
+            true
+        ));
+        assert!(!rendered_chat_starts_in_reasoning(
+            "<|Assistant|><think>",
+            false
+        ));
+        assert!(!rendered_chat_starts_in_reasoning(
+            "<|Assistant|></think>",
+            true
+        ));
+        // Raw prompts end with literal user text; only chat callers set the
+        // initial-reasoning flag, so a raw prompt ending in `<think>` does not
+        // start in reasoning (covered at the engine layer too).
+        let tok = tiny_tokenizer();
+        let msgs = [ChatMessage::new("user", "write <think> literally")];
+        let rendered = render_chat_template(None, &tok, &msgs, &ChatOptions::default()).unwrap();
+        assert!(rendered.contains("write <think> literally"));
+        assert!(!rendered_chat_starts_in_reasoning(&rendered, false));
     }
 
     fn tiny_tokenizer() -> Tokenizer {

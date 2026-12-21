@@ -11,6 +11,8 @@ pub mod engram;
 pub mod ops;
 pub mod runner;
 pub mod state;
+#[cfg(test)]
+mod test_fixture;
 
 pub use config::{DSparkConfig, DeepSeekV41Config, DeepSeekV41Summary};
 pub use engram::{EngramCacheStats, EngramTable};

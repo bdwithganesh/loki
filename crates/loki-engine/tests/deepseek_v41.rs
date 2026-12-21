@@ -20,532 +20,12 @@ use loki_engine::{
     validate_deepseek_v41_options, DeepSeekLoadExtras, Device, Engine, EngineOptions, GpuLayers,
     GpuWeightFormat, KvCacheType, MoeExpertFormat, MoeFastPath, SpeculativeMode,
 };
-use loki_gguf::{GgmlType, GgufBuilder, GgufFile, Value};
+use loki_gguf::{GgufBuilder, GgufFile, Value};
 use serde_json::json;
 
-const HIDDEN: u64 = 32;
-const VOCAB: u64 = 64;
-const LAYERS: usize = 4;
-const HEADS: u64 = 2;
-const HEAD_DIM: u64 = 32;
-const ROPE_DIM: u64 = 8;
-const Q_LORA: u64 = 16;
-const O_LORA: u64 = 8;
-const O_GROUPS: u64 = 2;
-const WINDOW: u64 = 4;
-const HC: u64 = 2;
-const HC_ITER: u64 = 3;
-const MOE_INTER: u64 = 8;
-const EXPERTS: u64 = 4;
-const EXPERTS_USED: u64 = 2;
-const INDEX_HEADS: u64 = 2;
-const INDEX_HEAD_DIM: u64 = 32;
-const INDEX_TOPK: u64 = 4;
-const CAND_BLOCKS: u64 = 4;
-const CAND_BLOCK_SIZE: u64 = 2;
-const CAND_SOURCE: u64 = 2;
-const ENGRAM_LAYER: u64 = 1;
-const ENGRAM_NGRAM: u64 = 3;
-const ENGRAM_HEADS: u64 = 2;
-const ENGRAM_HEAD_DIM: u64 = 32;
-const ENGRAM_TABLE_ROWS: u64 = 36;
-
-fn values(n: usize, seed: u64, scale: f32, bias: f32) -> Vec<f32> {
-    (0..n)
-        .map(|i| {
-            let mut x = (i as u64)
-                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                .wrapping_add(seed.wrapping_mul(0xBF58_476D_1CE4_E5B9))
-                .wrapping_add(0x94D0_49BB_1331_11EB)
-                ^ (seed << 13);
-            x ^= x >> 30;
-            x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            x ^= x >> 27;
-            let u = ((x >> 33) & 0xffff) as f32 / 32768.0 - 1.0;
-            bias + u * scale
-        })
-        .collect()
-}
-
-fn add_f32(b: &mut GgufBuilder, name: &str, dims: &[u64], seed: u64, scale: f32, bias: f32) {
-    let n: usize = dims.iter().product::<u64>() as usize;
-    let vals = values(n, seed, scale, bias);
-    let mut bytes = Vec::with_capacity(n * 4);
-    for v in vals {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    b.add_tensor(name, dims, GgmlType::F32, bytes);
-}
-
-fn add_u32_array(b: &mut GgufBuilder, name: &str, vals: &[u32]) {
-    b.add_metadata(
-        name,
-        Value::Array {
-            ty: 4,
-            values: vals.iter().map(|&v| Value::U32(v)).collect(),
-        },
-    );
-}
-
-fn add_u64_array(b: &mut GgufBuilder, name: &str, vals: &[u64]) {
-    b.add_metadata(
-        name,
-        Value::Array {
-            ty: 10,
-            values: vals.iter().map(|&v| Value::U64(v)).collect(),
-        },
-    );
-}
-
-fn add_f32_array(b: &mut GgufBuilder, name: &str, vals: &[f32]) {
-    b.add_metadata(
-        name,
-        Value::Array {
-            ty: 6,
-            values: vals.iter().map(|&v| Value::F32(v)).collect(),
-        },
-    );
-}
-
-fn tiny_metadata(b: &mut GgufBuilder, extra: Option<(&str, Value)>) {
-    macro_rules! add {
-        ($k:expr, $v:expr) => {
-            b.add_metadata($k, $v)
-        };
-    }
-    add!("general.architecture", Value::String("deepseek_v41".into()));
-    add!("general.type", Value::String("model".into()));
-    add!("general.name", Value::String("tiny-ds41".into()));
-    add!("deepseek_v41.block_count", Value::U32(LAYERS as u32));
-    add!("deepseek_v41.context_length", Value::U32(64));
-    add!("deepseek_v41.embedding_length", Value::U32(HIDDEN as u32));
-    add!("deepseek_v41.vocab_size", Value::U32(VOCAB as u32));
-    add!(
-        "deepseek_v41.attention.head_count",
-        Value::U32(HEADS as u32)
-    );
-    add!("deepseek_v41.attention.head_count_kv", Value::U32(1));
-    add!(
-        "deepseek_v41.attention.key_length",
-        Value::U32(HEAD_DIM as u32)
-    );
-    add!(
-        "deepseek_v41.attention.value_length",
-        Value::U32(HEAD_DIM as u32)
-    );
-    add!(
-        "deepseek_v41.rope.dimension_count",
-        Value::U32(ROPE_DIM as u32)
-    );
-    add!("deepseek_v41.rope.freq_base", Value::F32(10000.0));
-    add!(
-        "deepseek_v41.rope.scaling.type",
-        Value::String("yarn".into())
-    );
-    add!("deepseek_v41.rope.scaling.factor", Value::F32(16.0));
-    add!(
-        "deepseek_v41.rope.scaling.original_context_length",
-        Value::U32(65536)
-    );
-    add!("deepseek_v41.rope.scaling.yarn_beta_fast", Value::F32(32.0));
-    add!("deepseek_v41.rope.scaling.yarn_beta_slow", Value::F32(1.0));
-    add!(
-        "deepseek_v41.attention.compress_rope_freq_base",
-        Value::F32(160000.0)
-    );
-    add!(
-        "deepseek_v41.attention.layer_norm_rms_epsilon",
-        Value::F32(1e-20)
-    );
-    add!(
-        "deepseek_v41.attention.sliding_window",
-        Value::U32(WINDOW as u32)
-    );
-    add!(
-        "deepseek_v41.attention.compress_ratios",
-        Value::Array {
-            ty: 5,
-            values: vec![Value::I32(0), Value::I32(2), Value::I32(1), Value::I32(1)],
-        }
-    );
-    add_u32_array(b, "deepseek_v41.kv_source_layer_ids", &[1, 2]);
-    add_u32_array(b, "deepseek_v41.index_source_layer_ids", &[1, 2, 3]);
-    add!(
-        "deepseek_v41.attention.indexer.head_count",
-        Value::U32(INDEX_HEADS as u32)
-    );
-    add!(
-        "deepseek_v41.attention.indexer.key_length",
-        Value::U32(INDEX_HEAD_DIM as u32)
-    );
-    add!(
-        "deepseek_v41.attention.indexer.top_k",
-        Value::U32(INDEX_TOPK as u32)
-    );
-    add!(
-        "deepseek_v41.attention.candidate_block_size",
-        Value::U32(CAND_BLOCK_SIZE as u32)
-    );
-    add!(
-        "deepseek_v41.attention.candidate_topk_blocks",
-        Value::U32(CAND_BLOCKS as u32)
-    );
-    add!(
-        "deepseek_v41.attention.candidate_source_layer_id",
-        Value::U32(CAND_SOURCE as u32)
-    );
-    add!(
-        "deepseek_v41.attention.q_lora_rank",
-        Value::U32(Q_LORA as u32)
-    );
-    add!(
-        "deepseek_v41.attention.output_group_count",
-        Value::U32(O_GROUPS as u32)
-    );
-    add!(
-        "deepseek_v41.attention.output_lora_rank",
-        Value::U32(O_LORA as u32)
-    );
-    add!("deepseek_v41.expert_count", Value::U32(EXPERTS as u32));
-    add!(
-        "deepseek_v41.expert_used_count",
-        Value::U32(EXPERTS_USED as u32)
-    );
-    add!(
-        "deepseek_v41.expert_feed_forward_length",
-        Value::U32(MOE_INTER as u32)
-    );
-    add!("deepseek_v41.expert_shared_count", Value::U32(1));
-    add!("deepseek_v41.expert_gating_func", Value::U32(4));
-    add!("deepseek_v41.expert_weights_norm", Value::Bool(true));
-    add!("deepseek_v41.expert_weights_scale", Value::F32(1.5));
-    add_f32_array(b, "deepseek_v41.swiglu_clamp_exp", &[10.0; LAYERS]);
-    add_f32_array(b, "deepseek_v41.swiglu_clamp_shexp", &[10.0; LAYERS]);
-    add!("deepseek_v41.hyper_connection.count", Value::U32(HC as u32));
-    add!(
-        "deepseek_v41.hyper_connection.sinkhorn_iterations",
-        Value::U32(HC_ITER as u32)
-    );
-    add!("deepseek_v41.hyper_connection.epsilon", Value::F32(1e-6));
-    add_u32_array(b, "deepseek_v41.engram_layer_ids", &[ENGRAM_LAYER as u32]);
-    add_u64_array(
-        b,
-        "deepseek_v41.engram_num_embeddings",
-        &[ENGRAM_TABLE_ROWS],
-    );
-    add!(
-        "deepseek_v41.engram_max_ngram_size",
-        Value::U32(ENGRAM_NGRAM as u32)
-    );
-    add!(
-        "deepseek_v41.engram_n_heads",
-        Value::U32(ENGRAM_HEADS as u32)
-    );
-    add!(
-        "deepseek_v41.engram_head_dim",
-        Value::U32(ENGRAM_HEAD_DIM as u32)
-    );
-    add!("deepseek_v41.engram_pad_token_id", Value::U32(2));
-    add!("deepseek_v41.engram_compressed_vocab_size", Value::U32(16));
-    add_u64_array(b, "deepseek_v41.engram.multipliers", &[3, 5, 7]);
-    add_u64_array(b, "deepseek_v41.engram.primes", &[5, 7, 11, 13]);
-    add_u64_array(b, "deepseek_v41.engram.offsets", &[0, 5, 12, 23]);
-    add!(
-        "deepseek_v41.engram.table_rows",
-        Value::U64(ENGRAM_TABLE_ROWS)
-    );
-    add!("deepseek_v41.engram.hot_profile", Value::Bool(false));
-    add!("deepseek_v41.table_attached", Value::Bool(true));
-    // Tokenizer contract.
-    add!("tokenizer.ggml.pre", Value::String("deepseek-v41".into()));
-    add!("tokenizer.ggml.model", Value::String("gpt2".into()));
-    let tokens: Vec<Value> = (0..VOCAB as usize)
-        .map(|i| Value::String(format!("t{i}")))
-        .collect();
-    add!(
-        "tokenizer.ggml.tokens",
-        Value::Array {
-            ty: 8,
-            values: tokens
-        }
-    );
-    add!("tokenizer.ggml.bos_token_id", Value::U32(0));
-    add!("tokenizer.ggml.eos_token_id", Value::U32(1));
-    add!("tokenizer.ggml.padding_token_id", Value::U32(2));
-    add!("tokenizer.ggml.add_bos_token", Value::Bool(false));
-    add!("tokenizer.ggml.add_eos_token", Value::Bool(false));
-    add!(
-        "tokenizer.chat_template",
-        Value::String("{{ messages }}".into())
-    );
-    if let Some((k, v)) = extra {
-        add!(k, v);
-    }
-}
-
-fn tiny_config_gguf(extra: Option<(&str, Value)>) -> GgufFile {
-    let mut b = GgufBuilder::new();
-    tiny_metadata(&mut b, extra);
-    let bytes = b.build().unwrap();
-    GgufFile::from_bytes(bytes).unwrap()
-}
-
-fn tiny_gguf() -> GgufFile {
-    let mut b = GgufBuilder::new();
-    tiny_metadata(&mut b, None);
-    let mut seed = 1u64;
-    let mut next = || {
-        seed += 13;
-        seed
-    };
-    // Globals.
-    add_f32(
-        &mut b,
-        "token_embd.weight",
-        &[HIDDEN, VOCAB],
-        next(),
-        0.2,
-        0.0,
-    );
-    add_f32(&mut b, "output.weight", &[HIDDEN, VOCAB], next(), 0.15, 0.0);
-    add_f32(&mut b, "output_norm.weight", &[HIDDEN], next(), 0.05, 1.0);
-    // Virtual Engram token map: compressed ids below 16 with pad token 2 -> 2.
-    let mut map = Vec::with_capacity(VOCAB as usize * 4);
-    for i in 0..VOCAB as u32 {
-        let v = i % 8;
-        map.extend_from_slice(&v.to_le_bytes());
-    }
-    b.add_tensor("engram_token_map", &[VOCAB], GgmlType::I32, map);
-    add_f32(
-        &mut b,
-        "engram_table.weight",
-        &[ENGRAM_HEAD_DIM, ENGRAM_TABLE_ROWS],
-        next(),
-        0.4,
-        0.0,
-    );
-    for layer in 0..LAYERS as u64 {
-        let p = |s: &str| format!("blk.{layer}.{s}");
-        let mix = (2 + HC) * HC;
-        let hc_width = HC * HIDDEN;
-        let q_rows = HEADS * HEAD_DIM;
-        let group_dim = q_rows / O_GROUPS;
-        let o_rows = O_GROUPS * O_LORA;
-        add_f32(&mut b, &p("attn_norm.weight"), &[HIDDEN], next(), 0.05, 1.0);
-        add_f32(&mut b, &p("ffn_norm.weight"), &[HIDDEN], next(), 0.05, 1.0);
-        add_f32(
-            &mut b,
-            &p("hc_attn_fn.weight"),
-            &[hc_width, mix],
-            next(),
-            0.05,
-            0.0,
-        );
-        add_f32(&mut b, &p("hc_attn_base.weight"), &[mix], next(), 0.05, 0.0);
-        add_f32(&mut b, &p("hc_attn_scale.weight"), &[3], next(), 0.05, 0.5);
-        add_f32(
-            &mut b,
-            &p("hc_ffn_fn.weight"),
-            &[hc_width, mix],
-            next(),
-            0.05,
-            0.0,
-        );
-        add_f32(&mut b, &p("hc_ffn_base.weight"), &[mix], next(), 0.05, 0.0);
-        add_f32(&mut b, &p("hc_ffn_scale.weight"), &[3], next(), 0.05, 0.5);
-        add_f32(
-            &mut b,
-            &p("attn_q_a.weight"),
-            &[HIDDEN, Q_LORA],
-            next(),
-            0.1,
-            0.0,
-        );
-        add_f32(
-            &mut b,
-            &p("attn_kv.weight"),
-            &[HIDDEN, HEAD_DIM],
-            next(),
-            0.1,
-            0.0,
-        );
-        add_f32(
-            &mut b,
-            &p("attn_q_a_norm.weight"),
-            &[Q_LORA],
-            next(),
-            0.05,
-            1.0,
-        );
-        add_f32(
-            &mut b,
-            &p("attn_kv_a_norm.weight"),
-            &[HEAD_DIM],
-            next(),
-            0.05,
-            1.0,
-        );
-        add_f32(
-            &mut b,
-            &p("attn_q_b.weight"),
-            &[Q_LORA, q_rows],
-            next(),
-            0.1,
-            0.0,
-        );
-        add_f32(
-            &mut b,
-            &p("attn_output_a.weight"),
-            &[group_dim, o_rows],
-            next(),
-            0.1,
-            0.0,
-        );
-        add_f32(
-            &mut b,
-            &p("attn_output_b.weight"),
-            &[o_rows, HIDDEN],
-            next(),
-            0.1,
-            0.0,
-        );
-        add_f32(&mut b, &p("attn_sinks.weight"), &[HEADS], next(), 0.3, 0.0);
-        add_f32(
-            &mut b,
-            &p("ffn_gate_inp.weight"),
-            &[HIDDEN, EXPERTS],
-            next(),
-            0.3,
-            0.0,
-        );
-        add_f32(&mut b, &p("exp_probs_b.bias"), &[EXPERTS], next(), 0.1, 0.0);
-        add_f32(
-            &mut b,
-            &p("ffn_gate_up_exps.weight"),
-            &[HIDDEN, 2 * MOE_INTER, EXPERTS],
-            next(),
-            0.15,
-            0.0,
-        );
-        add_f32(
-            &mut b,
-            &p("ffn_down_exps.weight"),
-            &[MOE_INTER, HIDDEN, EXPERTS],
-            next(),
-            0.15,
-            0.0,
-        );
-        add_f32(
-            &mut b,
-            &p("ffn_gate_shexp.weight"),
-            &[HIDDEN, MOE_INTER],
-            next(),
-            0.15,
-            0.0,
-        );
-        add_f32(
-            &mut b,
-            &p("ffn_up_shexp.weight"),
-            &[HIDDEN, MOE_INTER],
-            next(),
-            0.15,
-            0.0,
-        );
-        add_f32(
-            &mut b,
-            &p("ffn_down_shexp.weight"),
-            &[MOE_INTER, HIDDEN],
-            next(),
-            0.15,
-            0.0,
-        );
-        if layer == 1 || layer == 2 {
-            add_f32(
-                &mut b,
-                &p("attn_compressor_kv.weight"),
-                &[HIDDEN, HEAD_DIM],
-                next(),
-                0.1,
-                0.0,
-            );
-            add_f32(
-                &mut b,
-                &p("attn_compressor_norm.weight"),
-                &[HEAD_DIM],
-                next(),
-                0.05,
-                1.0,
-            );
-            if layer == 1 {
-                add_f32(
-                    &mut b,
-                    &p("attn_compressor_gate.weight"),
-                    &[HIDDEN, HEAD_DIM],
-                    next(),
-                    0.1,
-                    0.0,
-                );
-            }
-        }
-        if layer == 1 || layer == 2 || layer == 3 {
-            add_f32(
-                &mut b,
-                &p("indexer.attn_q_b.weight"),
-                &[Q_LORA, INDEX_HEADS * INDEX_HEAD_DIM],
-                next(),
-                0.1,
-                0.0,
-            );
-            add_f32(
-                &mut b,
-                &p("indexer.proj.weight"),
-                &[HIDDEN, INDEX_HEADS],
-                next(),
-                0.2,
-                0.0,
-            );
-            if layer == 1 || layer == 2 {
-                add_f32(
-                    &mut b,
-                    &p("indexer.attn_k.weight"),
-                    &[HEAD_DIM, INDEX_HEAD_DIM],
-                    next(),
-                    0.1,
-                    0.0,
-                );
-                add_f32(
-                    &mut b,
-                    &p("indexer.k_norm.weight"),
-                    &[INDEX_HEAD_DIM],
-                    next(),
-                    0.05,
-                    1.0,
-                );
-            }
-        }
-        if layer == ENGRAM_LAYER {
-            let hash_in = (ENGRAM_NGRAM - 1) * ENGRAM_HEADS * ENGRAM_HEAD_DIM;
-            add_f32(
-                &mut b,
-                &p("engram_kv.weight"),
-                &[hash_in, (HC + 1) * HIDDEN],
-                next(),
-                0.1,
-                0.0,
-            );
-            add_f32(
-                &mut b,
-                &p("engram_gate.weight"),
-                &[HIDDEN, HC],
-                next(),
-                0.1,
-                0.0,
-            );
-        }
-    }
-    let bytes = b.build().unwrap();
-    GgufFile::from_bytes(bytes).unwrap()
-}
+#[path = "../src/deepseek_v41/test_fixture.rs"]
+mod test_fixture;
+use test_fixture::*;
 
 fn small_config() -> DeepSeekV41Config {
     DeepSeekV41Config {
@@ -686,6 +166,107 @@ fn synthetic_config_rejects_invalid_engram_and_geometry_metadata() {
 }
 
 #[test]
+fn synthetic_empty_engram_layers_still_validates_ngram_size() {
+    let empty = |max_ngram: u32| {
+        tiny_config_gguf_multi(&[
+            (
+                "deepseek_v41.engram_layer_ids",
+                Value::Array {
+                    ty: 4,
+                    values: vec![],
+                },
+            ),
+            (
+                "deepseek_v41.engram_num_embeddings",
+                Value::Array {
+                    ty: 10,
+                    values: vec![],
+                },
+            ),
+            (
+                "deepseek_v41.engram.multipliers",
+                Value::Array {
+                    ty: 10,
+                    values: vec![],
+                },
+            ),
+            (
+                "deepseek_v41.engram.primes",
+                Value::Array {
+                    ty: 10,
+                    values: vec![],
+                },
+            ),
+            (
+                "deepseek_v41.engram.offsets",
+                Value::Array {
+                    ty: 10,
+                    values: vec![],
+                },
+            ),
+            ("deepseek_v41.engram_max_ngram_size", Value::U32(max_ngram)),
+            ("deepseek_v41.table_attached", Value::Bool(false)),
+        ])
+    };
+    // Crafted no-Engram config with ngram=0 used to panic on hash_cols
+    // underflow; it must be rejected by metadata validation.
+    match DeepSeekV41Config::from_gguf(&empty(0)).unwrap_err() {
+        EngineError::UnsupportedFeature(msg) => {
+            assert!(msg.contains("engram_max_ngram_size"), "{msg}")
+        }
+        other => panic!("expected UnsupportedFeature, got {other:?}"),
+    }
+    // ngram=1 is valid when no Engram layers are declared and engram_hash_cols
+    // is safely zero (no underflow/over-allocation). Constructing a runner
+    // exercises Scratch sizing with engram_hash_cols() == 0.
+    let empty_meta: Vec<(&str, Value)> = vec![
+        (
+            "deepseek_v41.engram_layer_ids",
+            Value::Array {
+                ty: 4,
+                values: vec![],
+            },
+        ),
+        (
+            "deepseek_v41.engram_num_embeddings",
+            Value::Array {
+                ty: 10,
+                values: vec![],
+            },
+        ),
+        (
+            "deepseek_v41.engram.multipliers",
+            Value::Array {
+                ty: 10,
+                values: vec![],
+            },
+        ),
+        (
+            "deepseek_v41.engram.primes",
+            Value::Array {
+                ty: 10,
+                values: vec![],
+            },
+        ),
+        (
+            "deepseek_v41.engram.offsets",
+            Value::Array {
+                ty: 10,
+                values: vec![],
+            },
+        ),
+        ("deepseek_v41.engram_max_ngram_size", Value::U32(1)),
+        ("deepseek_v41.table_attached", Value::Bool(false)),
+    ];
+    let gguf = Arc::new(tiny_gguf_with_metadata(&empty_meta));
+    let cfg = DeepSeekV41Config::from_gguf(&gguf).unwrap();
+    assert!(cfg.engram_layers.is_empty());
+    assert_eq!(cfg.engram_hash_cols(), 0);
+    let runner = DeepSeekV41Runner::new(gguf, cfg, 8, None, 2).unwrap();
+    assert!(runner.engram_table().is_none());
+}
+
+#[test]
 fn synthetic_validate_tensors_enforces_exact_inventory_and_types() {
     let cfg = small_config();
     let gguf = tiny_gguf();
@@ -729,6 +310,7 @@ fn synthetic_runner_prefill_chunks_equivalence_rewind_and_edges() {
         3,
     )
     .unwrap();
+    assert_eq!(runner.kv_type(), KvCacheType::F32);
     assert_eq!(runner.kv_type_label(), "f32 (latent)");
     assert_eq!(runner.position(), 0);
     assert_eq!(runner.capacity(), 16);
@@ -907,7 +489,6 @@ fn synthetic_runner_greedy_is_deterministic_and_reset_repeats() {
 fn synthetic_slot_state_byte_size_scales_and_resets() {
     let cfg = small_config();
     let mut state = SlotState::new(&cfg, 2);
-    assert_eq!(state.pre_mix, vec![1.0, 0.0]);
     assert_eq!(state.engram_history, [2, 2, 2]);
     assert!(state.compress_kv[1].is_some());
     assert!(state.compress_kv[0].is_none());
@@ -926,14 +507,107 @@ fn synthetic_slot_state_byte_size_scales_and_resets() {
         .as_mut()
         .unwrap()
         .extend_from_slice(&[1.0; 32]);
-    state.pre_mix = vec![0.0, 1.0];
     state.engram_history = [7, 7, 7];
     state.reset(&cfg, 5);
     assert!(state.window.iter().all(|&v| v == 0.0));
     assert!(state.compress_kv[1].as_ref().unwrap().is_empty());
     assert!(state.index_k[2].as_ref().unwrap().is_empty());
-    assert_eq!(state.pre_mix, vec![1.0, 0.0]);
     assert_eq!(state.engram_history, [5, 5, 5]);
+}
+
+#[test]
+fn synthetic_engine_load_degraded_no_engram_skips_companion() {
+    let dir = std::env::temp_dir().join(format!(
+        "loki-ds41-engine-degraded-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tiny-quant.gguf");
+    std::fs::write(&path, tiny_quant_gguf_bytes_with_metadata(&[])).unwrap();
+    let options = EngineOptions {
+        device: Device::Cpu,
+        gpu_layers: GpuLayers::Fixed(0),
+        context_size: Some(16),
+        max_slots: 1,
+        ..EngineOptions::default()
+    };
+    // With Engram required (default) and no companion info available, loading
+    // the synthetic quant fixture fails before creating a runner.
+    let extras_required = DeepSeekLoadExtras {
+        engram_cache_mib: Some(0),
+        ..DeepSeekLoadExtras::default()
+    };
+    let err = match Engine::load_with_engram(&path, options.clone(), &extras_required) {
+        Ok(_) => panic!("required Engram with no companion info must fail"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("companion info could not be resolved") || err.contains("Engram companion"),
+        "{err}"
+    );
+    // no_engram skips companion resolution and creates the degraded runner
+    // without touching any companion path.
+    let extras = DeepSeekLoadExtras {
+        engram_cache_mib: Some(0),
+        no_engram: true,
+        ..DeepSeekLoadExtras::default()
+    };
+    let engine = Engine::load_with_engram(&path, options, &extras).unwrap();
+    assert_eq!(engine.info().architecture, "deepseek_v41");
+    assert_eq!(engine.info().backend, "cpu (deepseek_v41)");
+    assert_eq!(engine.info().kv_type, "f32");
+    let summary = engine.info().deepseek_v41.as_ref().unwrap();
+    assert!(summary.engram_disabled);
+    assert_eq!(summary.engram_cache_rows, 0);
+    assert!(engine
+        .info()
+        .warnings
+        .iter()
+        .any(|w| w.contains("Engram contributions disabled")));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn synthetic_engram_table_cache_budget_eviction_and_oversubscription() {
+    let gguf = Arc::new(tiny_gguf());
+    let cfg = small_config();
+    let row_bytes = ENGRAM_HEAD_DIM as usize * 4;
+    // Budget for exactly two raw rows.
+    let table = EngramTable::new(Arc::clone(&gguf), &cfg, 2 * row_bytes as u64, None).unwrap();
+    assert_eq!(table.stats().capacity_rows, 2);
+    let mut out = vec![0.0f32; 4 * ENGRAM_HEAD_DIM as usize];
+    // 1 (miss, cache [1]), 2 (miss, [1,2]), 1 (hit, FIFO order unchanged),
+    // 3 (miss, evicts 1 -> [2,3]).
+    table.lookup(&[1, 2, 1, 3], &mut out).unwrap();
+    let stats = table.stats();
+    assert_eq!(stats.misses, 3);
+    assert_eq!(stats.hits, 1);
+    assert_eq!(stats.cached_rows, 2);
+    // Row 1 was evicted by row 3; row 2 is still cached.
+    let mut again = vec![0.0f32; ENGRAM_HEAD_DIM as usize];
+    table.lookup(&[2], &mut again).unwrap();
+    assert_eq!(table.stats().hits, 2);
+    table.lookup(&[1], &mut again).unwrap();
+    assert_eq!(table.stats().misses, 4);
+    // That miss evicted row 2 (oldest), so row 2 now misses too.
+    table.lookup(&[2], &mut again).unwrap();
+    assert_eq!(table.stats().misses, 5);
+
+    // Oversubscribed budget clamps to the table's row count (and u32 slot
+    // capacity) instead of overflowing or reserving absurd memory.
+    let huge = EngramTable::new(Arc::clone(&gguf), &cfg, u64::MAX, None).unwrap();
+    assert_eq!(huge.stats().capacity_rows, ENGRAM_TABLE_ROWS as usize);
+    // Zero budget disables caching entirely.
+    let zero = EngramTable::new(Arc::clone(&gguf), &cfg, 0, None).unwrap();
+    let mut probe = vec![0.0f32; ENGRAM_HEAD_DIM as usize];
+    zero.lookup(&[0], &mut probe).unwrap();
+    assert_eq!(zero.stats().capacity_rows, 0);
+    assert_eq!(zero.stats().misses, 1);
+    assert_eq!(zero.stats().cached_rows, 0);
 }
 
 #[test]
@@ -1328,7 +1002,9 @@ fn real_deepseek_v41_engine_load_summary_tokenizer_and_chat_goldens() {
         tools: None,
         extra: None,
     };
-    let rendered_on = engine.render_chat(&msgs, &opts_on).unwrap();
+    let rendered_on_result = engine.render_chat_for_generation(&msgs, &opts_on).unwrap();
+    assert!(rendered_on_result.starts_in_reasoning);
+    let rendered_on = rendered_on_result.prompt;
     assert_eq!(
         rendered_on,
         "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n<｜User｜>What is the capital of France?<｜Assistant｜><think>"
@@ -1342,7 +1018,9 @@ fn real_deepseek_v41_engine_load_summary_tokenizer_and_chat_goldens() {
         enable_thinking: Some(false),
         ..opts_on.clone()
     };
-    let rendered_off = engine.render_chat(&msgs, &opts_off).unwrap();
+    let rendered_off_result = engine.render_chat_for_generation(&msgs, &opts_off).unwrap();
+    assert!(!rendered_off_result.starts_in_reasoning);
+    let rendered_off = rendered_off_result.prompt;
     assert_eq!(
         rendered_off,
         "<｜begin▁of▁sentence｜><｜User｜>What is the capital of France?<｜Assistant｜></think>"
@@ -1449,7 +1127,9 @@ fn real_deepseek_v41_engine_load_summary_tokenizer_and_chat_goldens() {
         },
         loki_engine::ChatMessage::new("user", "What is 2+2?"),
     ];
-    let rendered_multi = engine.render_chat(&multi, &opts_on).unwrap();
+    let rendered_multi_result = engine.render_chat_for_generation(&multi, &opts_on).unwrap();
+    assert!(rendered_multi_result.starts_in_reasoning);
+    let rendered_multi = rendered_multi_result.prompt;
     assert_eq!(
         rendered_multi,
         "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\nBe concise.<｜User｜>Hi<｜Assistant｜></think>Hello!<｜end▁of▁sentence｜><｜User｜>What is 2+2?<｜Assistant｜><think>"
@@ -1475,6 +1155,37 @@ fn real_deepseek_v41_engine_load_summary_tokenizer_and_chat_goldens() {
         Err(EngineError::UnsupportedFeature(_))
     ));
 
+    // --no-engram skips companion resolution entirely: even an explicit
+    // nonexistent table path is ignored and the text model loads degraded.
+    let degraded_extras = DeepSeekLoadExtras {
+        engram_table: Some(std::path::PathBuf::from(
+            "loki-missing-engram-companion.ninfer",
+        )),
+        engram_cache_mib: Some(0),
+        no_engram: true,
+        ..DeepSeekLoadExtras::default()
+    };
+    let degraded = Engine::load_with_engram(&model, options.clone(), &degraded_extras)
+        .expect("degraded load with --no-engram must not touch the companion");
+    assert_eq!(degraded.info().kv_type, "f32");
+    let dsum = degraded
+        .info()
+        .deepseek_v41
+        .as_ref()
+        .expect("degraded deepseek summary");
+    assert!(dsum.engram_disabled);
+    assert_eq!(dsum.engram_cache_rows, 0);
+    assert!(degraded
+        .info()
+        .warnings
+        .iter()
+        .any(|w| w.contains("Engram contributions disabled")));
+    assert!(degraded
+        .info()
+        .warnings
+        .iter()
+        .all(|w| !w.contains("companion validation failed")));
+
     // Optional short greedy run (slow: streams the active weights from disk).
     if std::env::var_os("LOKI_DEEPSEEK_V41_RUN_REAL").is_some() {
         use loki_engine::{GenerateRequest, SamplingParams};
@@ -1489,7 +1200,14 @@ fn real_deepseek_v41_engine_load_summary_tokenizer_and_chat_goldens() {
             "real greedy run: tokens={:?} content={:?} stats={:?}",
             out.tokens, out.content, out.stats
         );
-        assert_eq!(out.tokens.len(), 2);
-        assert!(out.stats.prompt_tokens > 0);
+        // Pinned on the verified real container pair and this CPU f32 path
+        // (--engram-cache-mib 0): near-tie divergence from reference
+        // bf16/fp8/fp4 arithmetic is possible on other builds/checkpoints, so
+        // update this pair together with docs/DEEPSEEK_V41_CPU.md when needed.
+        assert_eq!(out.tokens, vec![11111, 16], "tokens changed: {out:?}");
+        assert_eq!(out.content, " Paris.");
+        assert_eq!(out.stats.prompt_tokens, 5);
+        assert_eq!(out.stats.completion_tokens, 2);
+        assert_eq!(out.finish_reason, loki_engine::FinishReason::Length);
     }
 }

@@ -625,6 +625,8 @@ fn inspect_legacy_v3(entry: &Path, path: &Path) -> Result<ModelReport, FormatErr
     let companion = if file.component("engram").is_some()
         && !file.bindings().keys().any(|k| k.starts_with("engram/"))
     {
+        // Main text container declaring an external table: discover and
+        // validate a matching sibling companion.
         let dir = entry.parent().unwrap_or_else(|| Path::new("."));
         let found = crate::engram_companion::find_companion_engram(dir, entry, &file, None);
         match found {
@@ -644,6 +646,24 @@ fn inspect_legacy_v3(entry: &Path, path: &Path) -> Result<ModelReport, FormatErr
                         .to_string(),
                 );
                 None
+            }
+            Err(err) => {
+                warnings.push(format!("engram companion validation failed: {err}"));
+                None
+            }
+        }
+    } else if matches!(&class, LegacyArchitecture::DeepseekV41Engram) {
+        // Standalone component-only Engram container: validate the table
+        // binding/shape/type/bytes and hot profile directly so inspect reports
+        // real validation (still inspect-only, loadable: false).
+        let expected = crate::engram_companion::EngramExpectation::default();
+        match crate::engram_companion::validate_engram_container(entry, &file, &expected) {
+            Ok(info) => {
+                warnings.push(format!(
+                    "engram companion container validated: {} rows x {}, {} bytes, format {}",
+                    info.rows, info.row_width, info.table_bytes, info.table_format
+                ));
+                Some(info)
             }
             Err(err) => {
                 warnings.push(format!("engram companion validation failed: {err}"));

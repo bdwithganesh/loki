@@ -425,19 +425,17 @@ fn prepare_prompt(engine: &Engine, req: &MessagesRequest) -> Result<AnthropicPro
             messages.pop();
         }
     }
-    let mut rendered =
-        crate::common::render_chat_compat_for_generation(engine, &messages, &opts).map_err(|e| {
-            match e {
-                EngineError::Template(msg) => format!("chat template failed: {msg}"),
-                other => other.to_string(),
-            }
-        })?;
+    let mut rendered = crate::common::render_chat_compat_for_generation(engine, &messages, &opts)
+        .map_err(|e| match e {
+        EngineError::Template(msg) => format!("chat template failed: {msg}"),
+        other => other.to_string(),
+    })?;
     let mut prompt = std::mem::take(&mut rendered.prompt);
     if let Some(text) = prefill {
         prompt.push_str(&text);
     }
-    let starts_in_reasoning = rendered.starts_in_reasoning
-        && loki_engine::prompt_ends_with_open_think(&prompt);
+    let starts_in_reasoning =
+        rendered.starts_in_reasoning && loki_engine::prompt_ends_with_open_think(&prompt);
     let prompt_ids = engine.tokenizer().encode_raw(&prompt);
     if prompt_ids.is_empty() {
         return Err("The rendered prompt is empty.".to_string());

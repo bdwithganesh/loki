@@ -575,6 +575,12 @@ impl DeepSeekV41Config {
                 "engram_layer_ids and engram_num_embeddings must have equal length",
             ));
         }
+        // Validate the n-gram size even when no Engram layers are declared:
+        // scratch sizing and hash-column helpers must never underflow on a
+        // crafted `engram_layer_ids: []` config with `engram_max_ngram_size: 0`.
+        if engram_max_ngram == 0 {
+            return Err(unsupported("engram_max_ngram_size must be at least 1"));
+        }
         if !engram_layers.is_empty() {
             if engram_max_ngram < 2 || engram_max_ngram > 4 {
                 return Err(unsupported(format!(
@@ -850,7 +856,12 @@ impl DeepSeekV41Config {
     }
 
     pub fn engram_hash_cols(&self) -> usize {
-        (self.engram_max_ngram - 1) * self.engram_n_heads
+        if self.engram_layers.is_empty() {
+            return 0;
+        }
+        self.engram_max_ngram
+            .saturating_sub(1)
+            .saturating_mul(self.engram_n_heads)
     }
 
     pub fn is_kv_source(&self, layer: usize) -> bool {

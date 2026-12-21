@@ -2800,6 +2800,7 @@ pub fn open_deepseek_v41(
         source_bytes,
         materialized_bytes,
         warnings: analysis.plan.warnings,
+        engram_companion: table.cloned(),
     })
 }
 

@@ -98,7 +98,9 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   DeepSeek-V4.1-Flash-1214 containers load directly into the `deepseek_v41` backend as a
   zero-copy two-mmap virtual GGUF (1037 consumed bindings -> 1039 tensors: 962 text, 2 virtual
   Engram table/token-map, 75 inert DSpark; 299 vision bindings ignored) with a companion Engram
-  table container auto-discovered or passed via `--engram-table`/env; other legacy-v3 text
+  table container resolved once by strict sibling discovery (ambiguous matches rejected, declared
+  `table_sha256` must match) or `--engram-table`/env (env applies only to DeepSeek mains, and
+  `--no-engram` skips companion resolution entirely); other legacy-v3 text
   architectures and standalone component-only tables are inspect-only with a clear hint, and
   `loki convert` does not convert DeepSeek-V4.1 legacy v3 containers. `loki convert` streams the
   same Qwen4 transforms to GGUF without whole-tensor copies. See
@@ -185,15 +187,16 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
 - **DeepSeek-V4.1-Flash-1214 (`deepseek_v41`) CPU backend:** two-container legacy v3 loading
   (main 40-layer text model + DSpark + ignored vision, and the ~103 GiB Engram table companion),
   zero-copy virtual GGUF with 1039 tensors and 0 bytes materialized, strict geometry/schedule/
-  Engram-hash validation, mHC 4-stream Sinkhorn blocks, sparse compressed attention with a
-  two-level indexer/candidate-block prefilter and attention sinks, 384-expert top-6 + shared MoE
-  with sqrt-softplus routing and SwiGLU clamps, Engram n-gram lookups at layers 1/14 with a
-  hot-row cache seeded from the companion `NFNGHOT1` profile, three-regex DeepSeek pre-tokenizer,
-  generic minijinja chat rendering goldens (thinking/reasoning effort/tools/DSML tool calls) and
-  `ThinkParser` initial-reasoning streaming. The Engram companion requirement, GPU/hybrid,
-  DSpark execution, paged KV, snapshots, int8 KV, persistent caches, batched dense prefill/expert
-  grouping and an explicit expert LRU are deferred and rejected/recorded cleanly; see
-  [`docs/DEEPSEEK_V41_CPU.md`](docs/DEEPSEEK_V41_CPU.md).
+  Engram-hash validation, per-token identity-reset mHC 4-stream Sinkhorn blocks, sparse compressed
+  attention with a two-level indexer/candidate-block prefilter and attention sinks, 384-expert
+  top-6 + shared MoE with sqrt-softplus routing and SwiGLU clamps, Engram n-gram lookups at
+  layers 1/14 with an exact-budget hot-row cache seeded from the companion `NFNGHOT1` profile
+  (ambiguity/digest-enforcing companion resolution; `--no-engram` skips it entirely), shared
+  multi-regex DeepSeek pre-tokenizer, generic minijinja chat rendering with method-callback
+  `.items()` support (no template rewrite) and chat-gated `ThinkParser` initial reasoning.
+  The Engram companion requirement, GPU/hybrid, DSpark execution, paged KV, snapshots, int8 KV,
+  persistent caches, batched dense prefill/expert grouping and an explicit expert LRU are deferred
+  and rejected/recorded cleanly; see [`docs/DEEPSEEK_V41_CPU.md`](docs/DEEPSEEK_V41_CPU.md).
 
 ### Serving & structured output
 - **OpenAI:** `/v1/chat/completions`, `/v1/completions`, `/v1/models` (+ streaming SSE, tools,
@@ -459,8 +462,10 @@ GPU tests run on the real adapter when available and print skip messages when no
   numbers are from deterministic synthetic fixtures. See
   [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md) for the `mimo2` synthetic golden parity, validation,
   real-checkpoint evidence and deferred list. For `deepseek_v41` the Engram table companion
-  container is required for non-degraded loading (auto-discovered sibling, `--engram-table`, or
-  `LOKI_DEEPSEEK_V41_ENGRAM`; `--no-engram` runs degraded with zero contributions); DSpark
+  container is required for non-degraded loading (strict sibling discovery rejecting ambiguity and
+  digest mismatches, `--engram-table`, or `LOKI_ENGRAM_TABLE`/`LOKI_DEEPSEEK_V41_ENGRAM` only for
+  DeepSeek mains; `--no-engram` skips companion resolution and runs degraded with zero
+  contributions); DSpark
   execution, vision, GPU/hybrid execution, speculative decoding, paged KV, snapshots, int8 KV and
   the bounded routed-expert LRU are deferred (rejected/recorded cleanly; routed experts use mmap
   demand paging in v1). Real-model tests are env-gated (`LOKI_DEEPSEEK_V41_MODEL`,

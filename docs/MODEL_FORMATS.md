@@ -556,16 +556,19 @@ value are classified as an unsupported text architecture (`architecture` = the n
 | No `text` component (other component-only table containers) | `loadable: false`, component-only hint | `NotLoadable` (no text model component) |
 
 External Engram tables are separate legacy v3 containers: the main container's `engram` component
-declares no inline table, and `loki inspect` looks for a deterministic sibling match among `.ninfer`
-files whose name contains `engram` (case-insensitive) or shares the main container's leading
-`<prefix>-` name prefix, opening them in sorted file-name order and accepting the first
-component-only `engram` container whose `layers`, `layer_rows` and `rows` match the main `engram`
-component config (or, when absent there, the text config's `engram_layer_ids` and
-`engram_num_embeddings`). The same helper validates `rows`/`row_width`/`format`/`table_sha256`
-when present and (for direct loading) the companion's `engram/table` tensor shape/type/bytes and
-`NFNGHOT1` hot-profile header/ids. `architecture_of()` recognizes `qwen4exp` and `deepseek_v41`
-main containers (used by the CLI GPU-layer guard); other legacy v3 files return `None` (the
-DeepSeek companion is reported as `deepseek_v41_engram`).
+declares no inline table, and `loki inspect` looks for sibling matches among `.ninfer` files whose
+name contains `engram` (case-insensitive) or shares the main container's leading `<prefix>-` name
+prefix. Every component-only `engram` container whose `layers`, `layer_rows` and `rows` match the
+main `engram` component config (or, when absent there, the text config's `engram_layer_ids` and
+`engram_num_embeddings`), whose `table_sha256` equals the main-declared digest when the main
+declares one (missing or mismatched digests are rejected), and whose `engram/table` binding,
+shape/type/bytes and `NFNGHOT1` hot-profile header/ids validate is collected. Exactly one valid
+match is attached; more than one is an ambiguous-companion error naming all candidates (pass
+`--engram-table` to choose explicitly). `validate_engram_container` enforces the same
+rows/format/shape/bytes/digest/hot-profile rules for explicit paths and for `inspect` of a
+standalone companion. `architecture_of()` recognizes `qwen4exp` and `deepseek_v41` main
+containers (used by the CLI GPU-layer guard); other legacy v3 files return `None` (the DeepSeek
+companion is reported as `deepseek_v41_engram`).
 
 ### Qwen4-35B-A3B (`qwen4exp`) mapping
 
@@ -701,12 +704,14 @@ ranges. Synthesized metadata uses `general.architecture=deepseek_v41`,
 rejected), and the embedded tokenizer contract (`tokenizer.ggml.pre=deepseek-v41`, 129,280
 tokens, 127,741 merges, BOS 0 / EOS 1 / PAD 2, chat template). `source_bytes = main + engram`.
 
-An explicit `--engram-table` path is validated strictly; otherwise deterministic sibling discovery
-attaches the matching companion. Without a companion the main container is still inspectable
-(`loadable: false` with a companion hint); a degraded direct load is possible through
-`Engine::load_with_engram` with `no_engram` (`--no-engram`). `loki convert` rejects these
-containers with a clear two-container hint. Engine/CLI usage, forward math, state, streaming
-memory and measured performance are documented in
+An explicit `--engram-table` path is validated strictly (including the digest policy); otherwise
+sibling discovery collects all valid matches and rejects ambiguity. The validated companion is
+resolved once while opening the main container and carried in `OpenedModel.engram_companion`.
+Without a companion the main container is still inspectable (`loadable: false` with a companion
+hint); a degraded direct load is possible through `Engine::load_with_engram` with `no_engram`
+(`--no-engram`), which skips companion discovery and validation entirely (even an explicit table
+path is ignored). `loki convert` rejects these containers with a clear two-container hint.
+Engine/CLI usage, forward math, state, streaming memory and measured performance are documented in
 [`DEEPSEEK_V41_CPU.md`](DEEPSEEK_V41_CPU.md).
 
 ## Conversion (`loki convert`)
@@ -827,18 +832,20 @@ nodes, inputs/outputs with dtypes and dims (and unknown-size initializer count w
 and reports components (with each component's `architectures[0]`/`model_type`), tensor/resource
 counts, binding counts (with element-part count), `uses` count, metadata JSON size, payload start
 and digest, payload `files` status, dtype histogram, params/bytes, referenced resource object ids
-and warnings. For a text component whose architecture is not Qwen4-35B-A3B (for example
-`DeepseekV41ForCausalLM` / `deepseek_v41`, or a container missing/mismatching either Qwen4 marker)
-the report has `loadable: false` and an inspect-only hint (architecture adapter pending); `open_model`
-returns `UnsupportedArchitecture`. A container without a `text` component (component-only tables
+and warnings. For a directly supported text architecture (`qwen4exp`, `deepseek_v41`, or the CPU MiniMax path
+when present in the legacy container) the report includes adapter counts/requirements; unsupported
+text architectures and containers missing/mismatching their architecture markers report
+`loadable: false` with an inspect-only hint; `open_model` returns `UnsupportedArchitecture`. A container without a `text` component (component-only tables
 such as an external Engram table) reports `loadable: false` with a component-only hint and
 `open_model` returns `NotLoadable`. A main container whose `engram` component declares an external
-table notes a deterministic sibling component-only Engram container whose prefiltered name
-(`engram` in the name or shared leading `<prefix>-`) and `layers`/`layer_rows`/`rows` config match
-the main container's engram component config or text `engram_layer_ids`/`engram_num_embeddings`.
-Real DeepSeek V4.1 containers report 1,218 tensors / 6 resources (main, 148.1 GB, companion note
-naming the Engram table container in the same directory) and 1 tensor / 1 resource
-(`resource/engram/hot_profile`, 110.9 GB) and are inspected header-only in well under a second.
+table reports the validated sibling component-only Engram container (or a validation/ambiguity
+warning) using the same name prefilter, config matching and digest policy as direct loading.
+Inspect on a standalone companion validates its table binding/shape/type/bytes and `NFNGHOT1`
+profile directly (reporting `engram table validated`) while staying `loadable: false`
+inspect-only. Real DeepSeek V4.1 containers report 1,218 tensors / 6 resources (main, 148.1 GB,
+companion note naming the Engram table container in the same directory) and 1 tensor / 1 resource
+(`resource/engram/hot_profile`, 110.9 GB); companion inspect now scans the 86.4M-row hot profile
+(~0.15 s warm) rather than being header-only.
 
 ### Other non-loadable containers
 
@@ -1129,12 +1136,13 @@ deferred work are in `docs/MIMO2_CPU.md`.
   architecture/model_type predicate cases, external files), limits and JSON semantics
   (64/65 components, 4096/4097 contiguous parts, large accepted object/binding counts, duplicate
   binding key last-wins), deterministic sibling Engram detection (name prefilter, config match,
-  sorted selection, text-config fallback, no-match note), env-only real-artifact inspect tests
+  ambiguity error for multiple valid matches, digest presence/equality, malformed `NFNGHOT1`
+  negatives, text-config fallback, no-match note), env-only real-artifact inspect tests
   (Qwen4: 1,185 tensors, 1,191 objects, 32,934 bindings, 6 resources, 912 mapped GGUF tensors,
   consumed 32,491 / ignored 443 vision+proposal bindings, 14,611,213,824 materialized bytes,
   zero-copy PLE table and routed down experts, scalar EOS 248046, `MaterializationRequired` under
-  a lowered budget, loadable; DeepSeek V4.1 main and Engram containers inspect-only with
-  header-only timing and companion Engram note) and permutation/transform unit tests (`attn_q`,
+  a lowered budget, loadable; DeepSeek V4.1 main/Engram inspect-only, companion inspect
+  validates table/hot profile and reports `engram table validated`) and permutation/transform unit tests (`attn_q`,
   `attn_qkv_gate` and `beta_alpha` row bijections, GDN channel map, `F32Op` evaluators, 912-tensor
   inventory), plus unit tests for the K-quant fallback (Q8_0 row 128 kept as Q8_0 under `q4_k_m`
   with accurate fallback entry and output parity; BF16 row 16 still falls back to F32) and exact

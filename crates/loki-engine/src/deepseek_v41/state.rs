@@ -4,7 +4,6 @@
 //! store time, matching the reference's fp8/fp4 activation caches).
 
 use crate::deepseek_v41::config::DeepSeekV41Config;
-use crate::deepseek_v41::ops::identity_pre_mix;
 
 /// Partial-group compressor state for a KV-source layer (`ratio > 1`).
 #[derive(Debug, Clone)]
@@ -32,8 +31,6 @@ impl CompressorState {
 /// Everything a single sequence slot carries between tokens.
 #[derive(Debug, Clone)]
 pub struct SlotState {
-    /// mHC pre-mix collapse weights produced by the previous layer's FFN.
-    pub pre_mix: Vec<f32>,
     /// Sliding-window ring buffer per layer: `[n_layer][window][head_dim]`.
     pub window: Vec<f32>,
     /// Compressed KV cache per KV-source layer: flattened `[group][head_dim]`.
@@ -77,7 +74,6 @@ impl SlotState {
             }
         }
         Self {
-            pre_mix: identity_pre_mix(cfg.hc_mult),
             window,
             compress_kv,
             index_k,
@@ -86,8 +82,7 @@ impl SlotState {
         }
     }
 
-    pub fn reset(&mut self, cfg: &DeepSeekV41Config, pad_compressed: u32) {
-        self.pre_mix = identity_pre_mix(cfg.hc_mult);
+    pub fn reset(&mut self, _cfg: &DeepSeekV41Config, pad_compressed: u32) {
         self.window.fill(0.0);
         for cache in self.compress_kv.iter_mut().flatten() {
             cache.clear();
@@ -136,7 +131,6 @@ impl SlotState {
                 );
             }
         }
-        bytes = bytes.saturating_add(cfg.hc_mult * f32b);
         bytes = bytes.saturating_add(3 * f32b);
         bytes = bytes.saturating_add(cfg.n_vocab.saturating_mul(f32b));
         bytes = bytes.saturating_add(crate::deepseek_v41::runner::scratch_bytes(cfg));

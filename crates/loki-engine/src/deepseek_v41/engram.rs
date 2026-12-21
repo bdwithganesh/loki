@@ -22,26 +22,47 @@ pub const TABLE_TENSOR: &str = "engram_table.weight";
 struct RowCache {
     capacity_rows: usize,
     row_bytes: usize,
-    /// Row id -> slot index in `data`.
+    /// Row id -> slot index in `data` (`map.len() <= capacity_rows <= u32::MAX`).
     map: HashMap<u32, u32>,
-    /// Packed raw rows (`capacity_rows`-bounded slots, reused via `free`).
+    /// Packed raw rows (`capacity_rows`-bounded slots).
     data: Vec<u8>,
-    free: Vec<u32>,
     order: VecDeque<u32>,
     seeded_rows: usize,
 }
 
+/// Convert a byte budget into a row capacity bounded by the table row count
+/// and by `u32::MAX` (slot indices are stored as `u32`).
+fn cache_capacity_rows(cache_bytes: u64, row_bytes: usize, rows: usize) -> usize {
+    if row_bytes == 0 {
+        return 0;
+    }
+    let by_bytes = cache_bytes / row_bytes as u64;
+    let clamped = by_bytes.min(u32::MAX as u64).min(rows as u64);
+    usize::try_from(clamped).unwrap_or(0)
+}
+
 impl RowCache {
-    fn new(capacity_rows: usize, row_bytes: usize) -> Self {
-        Self {
+    fn new(capacity_rows: usize, row_bytes: usize) -> Result<Self, EngineError> {
+        let capacity_rows = capacity_rows.min(u32::MAX as usize);
+        let reserve_bytes = capacity_rows.checked_mul(row_bytes).ok_or_else(|| {
+            EngineError::Inference("deepseek_v41 engram cache capacity overflows usize".into())
+        })?;
+        let mut data = Vec::new();
+        if reserve_bytes > 0 {
+            data.try_reserve_exact(reserve_bytes).map_err(|e| {
+                EngineError::Inference(format!(
+                    "deepseek_v41 engram hot-row cache could not reserve {reserve_bytes} bytes for {capacity_rows} rows: {e}"
+                ))
+            })?;
+        }
+        Ok(Self {
             capacity_rows,
             row_bytes,
             map: HashMap::new(),
-            data: Vec::new(),
-            free: Vec::new(),
+            data,
             order: VecDeque::new(),
             seeded_rows: 0,
-        }
+        })
     }
 
     fn get(&self, id: u32) -> Option<&[u8]> {
@@ -54,11 +75,7 @@ impl RowCache {
         if self.capacity_rows == 0 || self.row_bytes == 0 || self.map.contains_key(&id) {
             return;
         }
-        let slot = if let Some(slot) = self.free.pop() {
-            let start = slot as usize * self.row_bytes;
-            self.data[start..start + self.row_bytes].copy_from_slice(bytes);
-            slot
-        } else if self.map.len() < self.capacity_rows {
+        let slot = if self.map.len() < self.capacity_rows {
             let slot = self.map.len() as u32;
             self.data.extend_from_slice(bytes);
             slot
@@ -143,12 +160,8 @@ impl EngramTable {
                 "deepseek_v41 engram table byte length mismatch".into(),
             ));
         }
-        let capacity_rows = if row_bytes == 0 {
-            0
-        } else {
-            usize::try_from(cache_bytes / row_bytes as u64).unwrap_or(usize::MAX)
-        };
-        let mut cache = RowCache::new(capacity_rows, row_bytes);
+        let capacity_rows = cache_capacity_rows(cache_bytes, row_bytes, rows);
+        let mut cache = RowCache::new(capacity_rows, row_bytes)?;
         if let Some((path, hp)) = hot_profile {
             if capacity_rows > 0 {
                 // Eager seeding is capped: hottest rows are spread uniformly over
@@ -273,5 +286,44 @@ impl EngramTable {
             self.misses.fetch_add(misses, Ordering::Relaxed);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_capacity_clamps_to_u32_and_table_rows() {
+        // 144-byte rows: > 618 GiB would overflow u32 slot counts.
+        assert_eq!(cache_capacity_rows(u64::MAX, 144, 768_022_850), 768_022_850);
+        assert_eq!(
+            cache_capacity_rows((u32::MAX as u64 + 10) * 144, 144, usize::MAX),
+            u32::MAX as usize
+        );
+        // The table row count also bounds the capacity.
+        assert_eq!(cache_capacity_rows(1_000_000, 144, 3), 3);
+        assert_eq!(cache_capacity_rows(10, 0, 100), 0);
+        assert_eq!(cache_capacity_rows(287, 144, 100), 1);
+    }
+
+    #[test]
+    fn row_cache_evicts_fifo_and_reserves_budget_without_free_list() {
+        let mut cache = RowCache::new(2, 4).unwrap();
+        cache.insert(1, b"aaaa");
+        cache.insert(2, b"bbbb");
+        assert_eq!(cache.get(1), Some(&b"aaaa"[..]));
+        assert_eq!(cache.get(2), Some(&b"bbbb"[..]));
+        cache.insert(3, b"cccc");
+        assert_eq!(cache.get(1), None);
+        assert_eq!(cache.get(2), Some(&b"bbbb"[..]));
+        assert_eq!(cache.get(3), Some(&b"cccc"[..]));
+        assert_eq!(cache.map.len(), 2);
+        assert_eq!(cache.data.capacity(), 8);
+        assert!(cache.data.len() <= 8);
+        // Duplicate insert is ignored and does not refresh/evict.
+        cache.insert(2, b"zzzz");
+        assert_eq!(cache.get(2), Some(&b"bbbb"[..]));
+        assert_eq!(cache.order.iter().copied().collect::<Vec<_>>(), vec![2, 3]);
     }
 }

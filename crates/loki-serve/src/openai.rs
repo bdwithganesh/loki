@@ -1039,7 +1039,8 @@ pub async fn chat_completions(
         Err(msg) => return bad_request("invalid_request_error", msg, &rid),
     };
     let opts = build_chat_options(&req);
-    let rendered = match crate::common::render_chat_compat_for_generation(&engine, &messages, &opts) {
+    let rendered = match crate::common::render_chat_compat_for_generation(&engine, &messages, &opts)
+    {
         Ok(rendered) => rendered,
         Err(e) => return engine_error(&e, &rid),
     };

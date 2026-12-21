@@ -124,12 +124,11 @@ pub fn engram_config_matches(candidate: &LegacyV3File, expected: &EngramExpectat
         }
     }
     if let Some(expected_sha) = &expected.table_sha256 {
-        // Containers produced by older exporters omit the digest; only reject
-        // when the candidate carries a different one.
-        if let Some(got) = cfg.get("table_sha256").and_then(|v| v.as_str()) {
-            if !got.eq_ignore_ascii_case(expected_sha) {
-                return false;
-            }
+        // A companion must declare the same digest as the text model; a
+        // candidate with a stripped/omitted digest is not a valid match.
+        match cfg.get("table_sha256").and_then(|v| v.as_str()) {
+            Some(got) if got.eq_ignore_ascii_case(expected_sha) => {}
+            _ => return false,
         }
     }
     true
@@ -412,11 +411,17 @@ pub fn validate_engram_container(
         ))
     })?;
     if let Some(want) = &expected.table_sha256 {
-        if let Some(got) = &sha {
-            if !got.eq_ignore_ascii_case(want) {
+        match &sha {
+            Some(got) if got.eq_ignore_ascii_case(want) => {}
+            Some(got) => {
                 return Err(layout(format!(
                     "Engram companion table_sha256 {got} does not match the text model's {want}"
-                )));
+                )))
+            }
+            None => {
+                return Err(layout(format!(
+                    "Engram companion is missing table_sha256; the text model requires {want}"
+                )))
             }
         }
     }
@@ -531,8 +536,11 @@ pub fn is_companion_engram_name(main_name: &str, candidate_name: &str) -> bool {
 /// * `explicit`: when set, the path is validated strictly and errors are
 ///   returned (never silently ignored).
 /// * Otherwise sibling `.ninfer` files whose names look like an Engram table
-///   are visited in sorted file-name order; the first non-text container whose
-///   Engram config matches the expectation and whose table validates wins.
+///   are visited in sorted file-name order; every non-text container whose
+///   Engram config matches the expectation and whose table validates is
+///   collected, and exactly one valid match must exist. Zero matches returns
+///   `Ok(None)`; more than one valid match is ambiguous and returns an error
+///   naming the candidates (pass `--engram-table` to choose explicitly).
 pub fn find_companion_engram(
     dir: &Path,
     main_path: &Path,
@@ -585,6 +593,7 @@ pub fn find_companion_engram(
         candidates.push((name.to_string(), path));
     }
     candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut valid: Vec<EngramCompanionInfo> = Vec::new();
     for (_, path) in candidates {
         let Ok(other) = LegacyV3File::open(&path) else {
             continue;
@@ -595,12 +604,31 @@ pub fn find_companion_engram(
         if !engram_config_matches(&other, &expected) {
             continue;
         }
-        match validate_engram_container(&path, &other, &expected) {
-            Ok(info) => return Ok(Some(info)),
-            Err(_) => continue,
+        if let Ok(info) = validate_engram_container(&path, &other, &expected) {
+            valid.push(info);
         }
     }
-    Ok(None)
+    match valid.len() {
+        0 => Ok(None),
+        1 => Ok(Some(valid.remove(0))),
+        _ => {
+            let names: Vec<String> = valid
+                .iter()
+                .map(|info| {
+                    info.path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| info.path.display().to_string())
+                })
+                .collect();
+            Err(layout(format!(
+                "ambiguous Engram companion for {}: {} sibling containers match and validate ({}); remove the extra copies or pass --engram-table to choose explicitly",
+                main_path.display(),
+                names.len(),
+                names.join(", ")
+            )))
+        }
+    }
 }
 
 /// Resolve the companion Engram table for a main container path without

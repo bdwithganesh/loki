@@ -81,6 +81,9 @@ pub struct OpenedModel {
     /// zero-copy SafeTensors checkpoints).
     pub materialized_bytes: u64,
     pub warnings: Vec<String>,
+    /// Validated Engram companion resolved while opening a DeepSeek-V4.1 text
+    /// container (never re-opened or re-validated by the engine).
+    pub engram_companion: Option<crate::engram_companion::EngramCompanionInfo>,
 }
 
 impl OpenedModel {
@@ -158,6 +161,7 @@ pub fn open_model_with_engram_opt(
             source_bytes,
             materialized_bytes: 0,
             warnings: Vec::new(),
+            engram_companion: None,
         });
     }
     let detection = detect_format(path)?;
@@ -182,6 +186,7 @@ pub fn open_model_with_engram_opt(
                 source_bytes,
                 materialized_bytes: 0,
                 warnings: Vec::new(),
+                engram_companion: None,
             })
         }
         ModelFormat::SafeTensors | ModelFormat::TorchBin => {

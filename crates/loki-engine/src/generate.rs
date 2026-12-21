@@ -3531,15 +3531,17 @@ impl Engine {
         let format_label = opened.format_label().to_string();
         let mut warnings = opened.warnings.clone();
         let file_size = opened.source_bytes;
+        // The Engram companion was resolved and fully validated (including the
+        // hot-profile row-id scan) while opening the main container; reuse that
+        // result instead of re-opening and re-scanning it here.
+        let opened_companion = opened.engram_companion.clone();
         let gguf = Arc::new(opened.gguf);
         let mut tokenizer = Tokenizer::from_gguf(&gguf)?;
         let qwen4exp = gguf.architecture() == Some(QWEN4EXP_ARCH);
         let minimaxm3 = !qwen4exp && gguf.architecture() == Some(MINIMAXM3_ARCH);
         let mimo2 = !qwen4exp && !minimaxm3 && gguf.architecture() == Some(MIMO2_ARCH);
-        let deepseek_v41 = !qwen4exp
-            && !minimaxm3
-            && !mimo2
-            && gguf.architecture() == Some(DEEPSEEK_V41_ARCH);
+        let deepseek_v41 =
+            !qwen4exp && !minimaxm3 && !mimo2 && gguf.architecture() == Some(DEEPSEEK_V41_ARCH);
         let mut mimo2_nextn = 0usize;
         let mut deepseek_cfg: Option<DeepSeekV41Config> = None;
         let mut deepseek_summary: Option<DeepSeekV41Summary> = None;
@@ -3681,26 +3683,12 @@ impl Engine {
         let (runners, backend_label) = if deepseek_v41 {
             let dcfg = deepseek_cfg.as_ref().expect("deepseek config built above");
             let companion = if !extras.no_engram && dcfg.table_attached {
-                loki_formats::engram_companion::resolve_engram_for_main(
-                    path,
-                    extras.engram_table.as_deref(),
-                )
-                .map_err(|e| {
-                    EngineError::Inference(format!(
-                        "deepseek_v41: Engram companion validation failed: {e}"
-                    ))
-                })?
+                opened_companion.as_ref()
             } else {
                 None
             };
-            let (runners, label, runtime) = deepseek_v41_backends(
-                &gguf,
-                dcfg,
-                capacity,
-                max_slots,
-                extras,
-                companion.as_ref(),
-            )?;
+            let (runners, label, runtime) =
+                deepseek_v41_backends(&gguf, dcfg, capacity, max_slots, extras, companion)?;
             deepseek_runtime = Some(runtime);
             (runners, label)
         } else {
@@ -5521,6 +5509,25 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn raw_prompt_ending_in_think_does_not_start_in_reasoning() {
+        let model = temp_test_path("raw-think.gguf");
+        write_tiny_llama_model(&model);
+        let engine = tiny_engine(&model, 1, KvCacheType::F16, None);
+        let mut params = SamplingParams::greedy(4);
+        params.max_tokens = 4;
+        let req = GenerateRequest::new("t1 t2 <think>", params);
+        assert!(req.parse_reasoning);
+        assert!(!req.starts_in_reasoning);
+        let out = engine.generate_text(&req).unwrap();
+        assert!(!out.tokens.is_empty());
+        // No reasoning parser engaged: all decoded text is on the content
+        // channel even though the raw prompt string ends in `<think>`.
+        assert_eq!(out.reasoning, "");
+        assert!(!out.content.is_empty());
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
     }
 
     fn tiny_request(tokens: Vec<u32>) -> GenerateRequest {

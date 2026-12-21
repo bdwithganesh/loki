@@ -11,7 +11,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use loki_formats::engram_companion::{
-    find_companion_engram, HOT_PROFILE_HEADER_BYTES, HOT_PROFILE_MAGIC,
+    engram_config_matches, find_companion_engram, validate_engram_at, EngramExpectation,
+    HOT_PROFILE_HEADER_BYTES, HOT_PROFILE_MAGIC,
 };
 use loki_formats::legacy_v3::LegacyV3File;
 use loki_formats::legacy_v3_deepseek::{
@@ -300,6 +301,527 @@ fn deepseek_v41_classification_requires_both_fields_and_recognizes_engram_contai
     let _ = fs::remove_dir_all(&dir);
 }
 
+const TEST_ENGRAM_SHA: &str = "7deeffdb8df6c375fcffa8d0a43799063461dacc26b58b76fcdb2343c267407e";
+const HEADER_PAYLOAD_BYTES: u64 = 16;
+
+fn iq4_row_bytes(width: u64) -> u64 {
+    width / 32 * 18
+}
+
+#[derive(Clone)]
+struct CompanionSpec {
+    rows: u64,
+    layers: Vec<u64>,
+    layer_rows: Vec<u64>,
+    cfg_format: String,
+    cfg_row_width: u64,
+    cfg_sha: Option<String>,
+    tensor_format: String,
+    tensor_shape: Option<Vec<u64>>,
+    tensor_bytes: Option<u64>,
+    hot: Option<Vec<u8>>,
+    include_table_binding: bool,
+}
+
+impl CompanionSpec {
+    fn valid(rows: u64, layer_rows: &[u64], sha: Option<&str>) -> Self {
+        Self {
+            rows,
+            layers: vec![1, 14],
+            layer_rows: layer_rows.to_vec(),
+            cfg_format: "gguf_iq4_nl".into(),
+            cfg_row_width: 256,
+            cfg_sha: sha.map(str::to_string),
+            tensor_format: "gguf_iq4_nl".into(),
+            tensor_shape: None,
+            tensor_bytes: None,
+            hot: None,
+            include_table_binding: true,
+        }
+    }
+
+    fn build(&self) -> Vec<u8> {
+        let shape = self
+            .tensor_shape
+            .clone()
+            .unwrap_or_else(|| vec![self.rows, 256]);
+        let row_bytes = iq4_row_bytes(*shape.last().unwrap_or(&256));
+        let default_bytes = shape[0] * row_bytes;
+        let tensor_bytes = self.tensor_bytes.unwrap_or(default_bytes);
+        let mut payload = vec![0u8; tensor_bytes as usize];
+        let mut objects = vec![json!({
+            "id": "tensor/engram.table",
+            "kind": "tensor",
+            "shape": shape,
+            "format": self.tensor_format,
+            "layout": "gguf_blocks_v1",
+            "offset": 0,
+            "bytes": tensor_bytes,
+        })];
+        let mut resources = serde_json::Map::new();
+        if let Some(hot) = &self.hot {
+            let offset = payload.len() as u64;
+            payload.extend_from_slice(hot);
+            objects.push(json!({
+                "id": "resource/engram/hot_profile",
+                "kind": "resource",
+                "encoding": "raw_bytes_v1",
+                "offset": offset,
+                "bytes": hot.len() as u64,
+            }));
+            resources.insert(
+                "hot_profile".to_string(),
+                json!("resource/engram/hot_profile"),
+            );
+        }
+        let mut cfg = json!({
+            "architectures": ["DeepseekV41EngramTable"],
+            "model_type": "deepseek_v41_engram",
+            "layers": self.layers,
+            "layer_rows": self.layer_rows,
+            "rows": self.rows,
+            "row_width": self.cfg_row_width,
+            "format": self.cfg_format,
+        });
+        if let Some(sha) = &self.cfg_sha {
+            cfg["table_sha256"] = json!(sha);
+        }
+        let bindings = if self.include_table_binding {
+            json!({"engram/table": {"object": "tensor/engram.table"}})
+        } else {
+            json!({})
+        };
+        let meta = json!({
+            "components": {
+                "engram": {
+                    "config": cfg,
+                    "resources": resources,
+                }
+            },
+            "objects": objects,
+            "bindings": bindings,
+            "files": [{"path": null, "payload_bytes": payload.len()}]
+        });
+        build_container_bytes(meta.to_string().as_bytes(), &payload)
+    }
+}
+
+fn small_expectation(rows: u64, layer_rows: &[u64], sha: Option<&str>) -> EngramExpectation {
+    EngramExpectation {
+        layers: Some(vec![1, 14]),
+        layer_rows: Some(layer_rows.to_vec()),
+        rows: Some(rows),
+        row_width: Some(256),
+        format: Some("gguf_iq4_nl".into()),
+        table_sha256: sha.map(str::to_string),
+    }
+}
+
+fn hot_profile_bytes(magic: &[u8; 8], table_rows: u64, header_count: u64, ids: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(40 + ids.len() * 4);
+    out.extend_from_slice(magic);
+    out.extend_from_slice(&table_rows.to_le_bytes());
+    out.extend_from_slice(&7u64.to_le_bytes());
+    out.extend_from_slice(&100u64.to_le_bytes());
+    out.extend_from_slice(&header_count.to_le_bytes());
+    for &id in ids {
+        out.extend_from_slice(&id.to_le_bytes());
+    }
+    out
+}
+
+fn write_valid_companion(dir: &std::path::Path, name: &str, spec: &CompanionSpec) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, spec.build()).unwrap();
+    path
+}
+
+fn main_header_with_expectation(
+    dir: &std::path::Path,
+    name: &str,
+    rows: u64,
+    layer_rows: &[u64],
+    sha: &str,
+) -> PathBuf {
+    let payload = vec![0u8; HEADER_PAYLOAD_BYTES as usize];
+    let meta = json!({
+        "components": {
+            "text": {
+                "config": {
+                    "architectures": ["DeepseekV41ForCausalLM"],
+                    "model_type": "deepseek_v41",
+                    "engram_layer_ids": [1, 14],
+                    "engram_num_embeddings": layer_rows,
+                },
+                "resources": {}
+            },
+            "engram": {
+                "config": {
+                    "architectures": ["DeepseekV41EngramTable"],
+                    "model_type": "deepseek_v41_engram",
+                    "layers": [1, 14],
+                    "layer_rows": layer_rows,
+                    "rows": rows,
+                    "row_width": 256,
+                    "format": "gguf_iq4_nl",
+                    "table_sha256": sha,
+                },
+                "resources": {}
+            }
+        },
+        "objects": [],
+        "bindings": {},
+        "files": [{"path": null, "payload_bytes": payload.len()}]
+    });
+    let path = dir.join(name);
+    fs::write(
+        &path,
+        build_container_bytes(meta.to_string().as_bytes(), &payload),
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn deepseek_v41_engram_hot_profile_rejects_malformed_headers_and_ids() {
+    let dir = temp_dir("hot-profile");
+    let expected = small_expectation(2, &[1, 1], None);
+    let make = |name: &str, hot: Vec<u8>| -> PathBuf {
+        let mut spec = CompanionSpec::valid(2, &[1, 1], None);
+        spec.hot = Some(hot);
+        write_valid_companion(&dir, name, &spec)
+    };
+
+    // Valid profile: count 2, ids [1, 0], all in range.
+    let valid = make(
+        "valid.ninfer",
+        hot_profile_bytes(HOT_PROFILE_MAGIC, 2, 2, &[1, 0]),
+    );
+    let info = validate_engram_at(&valid, &expected).unwrap();
+    let hp = info.hot_profile.expect("valid hot profile");
+    assert_eq!(hp.table_rows, 2);
+    assert_eq!(hp.count, 2);
+    assert_eq!(hp.corpus_tokens, 100);
+    assert_eq!(hp.bytes, HOT_PROFILE_HEADER_BYTES + 2 * 4);
+    assert_eq!(info.table_bytes, 2 * 144);
+    assert_eq!(info.table_abs_offset % 4096, 0);
+
+    // Bad magic.
+    let bad_magic = make(
+        "bad-magic.ninfer",
+        hot_profile_bytes(b"NFNGHOT0", 2, 1, &[0]),
+    );
+    let err = validate_engram_at(&bad_magic, &expected)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("magic") && err.contains("NFNGHOT1"), "{err}");
+
+    // Truncated hot-profile resource (shorter than the 40-byte header).
+    let truncated = make("truncated.ninfer", vec![0xAB; 20]);
+    let err = validate_engram_at(&truncated, &expected)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("shorter than") && err.contains("header"),
+        "{err}"
+    );
+
+    // Header count says 2 ids, but the resource only carries 1 id (bytes mismatch).
+    let count_mismatch = make(
+        "count-mismatch.ninfer",
+        hot_profile_bytes(HOT_PROFILE_MAGIC, 2, 2, &[0]),
+    );
+    let err = validate_engram_at(&count_mismatch, &expected)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("requires") && err.contains("bytes"), "{err}");
+
+    // Row id equal to table rows is out of range.
+    let oob = make(
+        "oob-id.ninfer",
+        hot_profile_bytes(HOT_PROFILE_MAGIC, 2, 1, &[2]),
+    );
+    let err = validate_engram_at(&oob, &expected).unwrap_err().to_string();
+    assert!(err.contains("outside") && err.contains("row id"), "{err}");
+
+    // Header table_rows must match the table object row count.
+    let wrong_rows = make(
+        "wrong-table-rows.ninfer",
+        hot_profile_bytes(HOT_PROFILE_MAGIC, 3, 1, &[0]),
+    );
+    let err = validate_engram_at(&wrong_rows, &expected)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("table_rows") && err.contains("rows"), "{err}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deepseek_v41_engram_companion_rejects_field_shape_and_byte_mismatches() {
+    let dir = temp_dir("mismatch");
+    let expected = small_expectation(2, &[1, 1], Some(TEST_ENGRAM_SHA));
+
+    // Matching digest (case-insensitive) succeeds.
+    let ok = CompanionSpec::valid(2, &[1, 1], Some(&TEST_ENGRAM_SHA.to_uppercase()));
+    let ok_path = write_valid_companion(&dir, "ok.ninfer", &ok);
+    assert!(validate_engram_at(&ok_path, &expected).is_ok());
+
+    // Rows mismatch vs expectation.
+    let rows = CompanionSpec::valid(2, &[1, 1], Some(TEST_ENGRAM_SHA));
+    let rows_path = write_valid_companion(&dir, "rows.ninfer", &rows);
+    let wrong_rows = small_expectation(3, &[1, 1], Some(TEST_ENGRAM_SHA));
+    let err = validate_engram_at(&rows_path, &wrong_rows)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("rows 2") || err.contains("rows"), "{err}");
+
+    // Format mismatch between config and expectation.
+    let mut format = CompanionSpec::valid(2, &[1, 1], Some(TEST_ENGRAM_SHA));
+    format.cfg_format = "gguf_q8_0".into();
+    let format_path = write_valid_companion(&dir, "format.ninfer", &format);
+    let err = validate_engram_at(&format_path, &expected)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("format") && err.contains("gguf_q8_0"), "{err}");
+
+    // Shape mismatch: config row_width says 256 but the table object is [2, 128].
+    let mut shape = CompanionSpec::valid(2, &[1, 1], Some(TEST_ENGRAM_SHA));
+    shape.tensor_shape = Some(vec![2, 128]);
+    let shape_path = write_valid_companion(&dir, "shape.ninfer", &shape);
+    let err = validate_engram_at(&shape_path, &expected)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("shape") || err.contains("byte length"),
+        "{err}"
+    );
+
+    // Byte-length mismatch: object claims one byte short of its shape needs.
+    let mut bytes = CompanionSpec::valid(2, &[1, 1], Some(TEST_ENGRAM_SHA));
+    bytes.tensor_bytes = Some(2 * 144 - 1);
+    let bytes_path = write_valid_companion(&dir, "bytes.ninfer", &bytes);
+    let err = validate_engram_at(&bytes_path, &expected)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("byte") || err.contains("288"), "{err}");
+
+    // Missing engram/table binding.
+    let mut no_binding = CompanionSpec::valid(2, &[1, 1], Some(TEST_ENGRAM_SHA));
+    no_binding.include_table_binding = false;
+    let no_binding_path = write_valid_companion(&dir, "no-binding.ninfer", &no_binding);
+    let err = validate_engram_at(&no_binding_path, &expected)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("engram/table"), "{err}");
+
+    // Digest policy: main declares table_sha256, companion must declare the same.
+    let missing_sha = CompanionSpec::valid(2, &[1, 1], None);
+    let missing_path = write_valid_companion(&dir, "missing-sha.ninfer", &missing_sha);
+    let missing_file = LegacyV3File::open(&missing_path).unwrap();
+    assert!(!engram_config_matches(&missing_file, &expected));
+    let err = validate_engram_at(&missing_path, &expected)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("missing table_sha256"), "{err}");
+
+    let mut wrong_sha = CompanionSpec::valid(2, &[1, 1], Some("deadbeef"));
+    wrong_sha.cfg_sha = Some("deadbeef".into());
+    let wrong_path = write_valid_companion(&dir, "wrong-sha.ninfer", &wrong_sha);
+    let wrong_file = LegacyV3File::open(&wrong_path).unwrap();
+    assert!(!engram_config_matches(&wrong_file, &expected));
+    let err = validate_engram_at(&wrong_path, &expected)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("table_sha256") && err.contains("does not match"),
+        "{err}"
+    );
+
+    // A companion that declines to require a digest still validates when the
+    // main expectation does not declare one.
+    let no_sha_expectation = small_expectation(2, &[1, 1], None);
+    assert!(validate_engram_at(&missing_path, &no_sha_expectation).is_ok());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deepseek_v41_engram_companion_sibling_discovery_rejects_ambiguity() {
+    let dir = temp_dir("ambiguous");
+    let main = main_header_with_expectation(&dir, "Main-Model.ninfer", 2, &[1, 1], TEST_ENGRAM_SHA);
+    let file = LegacyV3File::open(&main).unwrap();
+    let spec = CompanionSpec::valid(2, &[1, 1], Some(TEST_ENGRAM_SHA));
+
+    // No companion yet.
+    assert!(find_companion_engram(&dir, &main, &file, None)
+        .unwrap()
+        .is_none());
+
+    // One valid sibling is selected deterministically.
+    let a = write_valid_companion(&dir, "engram-a.ninfer", &spec);
+    let found = find_companion_engram(&dir, &main, &file, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.path, a);
+
+    // A malformed/mismatching sibling is skipped, not treated as ambiguous.
+    let mut bad = spec.clone();
+    bad.cfg_sha = None;
+    write_valid_companion(&dir, "engram-bad.ninfer", &bad);
+    let found = find_companion_engram(&dir, &main, &file, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.path, a);
+
+    // A second fully valid sibling is ambiguous; explicit selection still works.
+    let b = write_valid_companion(&dir, "engram-b.ninfer", &spec);
+    let err = find_companion_engram(&dir, &main, &file, None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("ambiguous"), "{err}");
+    assert!(
+        err.contains("engram-a.ninfer") && err.contains("engram-b.ninfer"),
+        "{err}"
+    );
+    let explicit = find_companion_engram(&dir, &main, &file, Some(&b))
+        .unwrap()
+        .unwrap();
+    assert_eq!(explicit.path, b);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deepseek_v41_engram_explicit_table_rejected_for_gguf_and_qwen4() {
+    let dir = temp_dir("explicit-other");
+    let dummy_table = dir.join("engram.ninfer");
+    fs::write(&dummy_table, b"not opened").unwrap();
+    let opts = OpenOptions::default();
+
+    // GGUF: explicit --engram-table is rejected before opening the GGUF.
+    let gguf = dir.join("tiny.gguf");
+    fs::write(&gguf, b"not opened").unwrap();
+    let err = open_model_with_engram_opt(&gguf, &opts, Some(&dummy_table), true)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("--engram-table") && err.contains("GGUF"),
+        "{err}"
+    );
+
+    // Qwen4 legacy v3: explicit --engram-table is rejected with a Qwen4 hint.
+    let payload = vec![0u8; HEADER_PAYLOAD_BYTES as usize];
+    let meta = json!({
+        "components": {"text": {
+            "config": {
+                "architectures": ["Qwen4ExpForCausalLM"],
+                "model_type": "qwen4_exp_text"
+            },
+            "resources": {}
+        }},
+        "objects": [],
+        "bindings": {},
+        "files": [{"path": null, "payload_bytes": payload.len()}]
+    });
+    let qwen = dir.join("qwen4.ninfer");
+    fs::write(
+        &qwen,
+        build_container_bytes(meta.to_string().as_bytes(), &payload),
+    )
+    .unwrap();
+    let err = open_model_with_engram_opt(&qwen, &opts, Some(&dummy_table), true)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("--engram-table") && err.contains("Qwen4"),
+        "{err}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deepseek_v41_engram_companion_inspect_validates_table_and_shape() {
+    let dir = temp_dir("inspect-engram");
+    let mut valid = CompanionSpec::valid(2, &[1, 1], Some(TEST_ENGRAM_SHA));
+    valid.hot = Some(hot_profile_bytes(HOT_PROFILE_MAGIC, 2, 1, &[1]));
+    let path = write_valid_companion(&dir, "engram.ninfer", &valid);
+    let report = inspect(&path).unwrap();
+    assert_eq!(
+        report.architecture.as_deref(),
+        Some("DeepseekV41EngramTable")
+    );
+    assert!(
+        !report.loadable,
+        "standalone companion must stay inspect-only"
+    );
+    assert!(
+        report.warnings.iter().any(|w| {
+            w.contains("engram companion container validated") && w.contains("2 rows x 256")
+        }),
+        "{:?}",
+        report.warnings
+    );
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| { w.contains("engram table validated") && w.contains("288 bytes") }),
+        "{:?}",
+        report.warnings
+    );
+    assert!(report.hint.unwrap().contains("component-only"));
+
+    // Shape corruption is reported by inspect (no longer a dead branch) and
+    // keeps loadable: false inspect-only semantics.
+    let mut bad = CompanionSpec::valid(2, &[1, 1], Some(TEST_ENGRAM_SHA));
+    bad.tensor_shape = Some(vec![2, 128]);
+    let bad_path = write_valid_companion(&dir, "engram-bad.ninfer", &bad);
+    let report = inspect(&bad_path).unwrap();
+    assert_eq!(
+        report.architecture.as_deref(),
+        Some("DeepseekV41EngramTable")
+    );
+    assert!(!report.loadable);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("engram companion validation failed") && w.contains("shape")),
+        "{:?}",
+        report.warnings
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deepseek_v41_degraded_open_skips_companion_resolution_entirely() {
+    let dir = temp_dir("degraded-skip");
+    let main = main_header_with_expectation(&dir, "Main-Model.ninfer", 2, &[1, 1], TEST_ENGRAM_SHA);
+    let spec = CompanionSpec::valid(2, &[1, 1], Some(TEST_ENGRAM_SHA));
+    // Two valid siblings would be an ambiguity error if discovery ran.
+    let _a = write_valid_companion(&dir, "engram-a.ninfer", &spec);
+    let _b = write_valid_companion(&dir, "engram-b.ninfer", &spec);
+    let opts = OpenOptions::default();
+    // require_engram=false skips discovery and explicit-table validation; this
+    // minimal main then fails later in geometry validation, not on companions.
+    let err = open_model_with_engram_opt(&main, &opts, None, false)
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains("ambiguous"), "{err}");
+    assert!(!err.to_lowercase().contains("companion"), "{err}");
+    // Explicit path is ignored in degraded mode (even a nonexistent one).
+    let missing = dir.join("does-not-exist.ninfer");
+    let err = open_model_with_engram_opt(&main, &opts, Some(&missing), false)
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains("does-not-exist"), "{err}");
+    assert!(!err.to_lowercase().contains("companion"), "{err}");
+    // With require_engram=true the same directory reports the ambiguity.
+    let err = open_model_with_engram_opt(&main, &opts, None, true)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("ambiguous"), "{err}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn env_path(key: &str, test: &str) -> Option<PathBuf> {
     match std::env::var_os(key) {
         Some(v) if !v.is_empty() => Some(PathBuf::from(v)),
@@ -388,6 +910,7 @@ fn real_deepseek_v41_inspect_open_and_tokenizer_goldens() {
     };
     assert_eq!(opened.format_label(), "legacy_v3");
     assert_eq!(opened.materialized_bytes, 0);
+    assert!(opened.engram_companion.is_some());
     assert_eq!(opened.gguf.architecture(), Some("deepseek_v41"));
     assert_eq!(opened.gguf.tensor_names().count(), 1039);
     let names: Vec<&str> = opened.gguf.tensor_names().collect();
@@ -592,11 +1115,23 @@ fn real_deepseek_v41_inspect_open_and_tokenizer_goldens() {
         }
     }
 
-    // Degraded open (no table required) works without a companion and still
-    // attaches one when present.
+    // Degraded open (no table required) skips companion resolution entirely:
+    // no companion is attached, and even a nonexistent explicit table path is
+    // ignored rather than opened/validated.
     let opened_degraded =
         open_model_with_engram_opt(&main_path, &opts, engram_path.as_deref(), false).unwrap();
     assert_eq!(opened_degraded.materialized_bytes, 0);
+    assert!(opened_degraded.engram_companion.is_none());
+    assert!(opened_degraded
+        .warnings
+        .iter()
+        .any(|w| w.contains("degraded mode")));
+    let missing = main_path
+        .parent()
+        .unwrap()
+        .join("loki-missing-engram-companion.ninfer");
+    let opened_skip = open_model_with_engram_opt(&main_path, &opts, Some(&missing), false).unwrap();
+    assert!(opened_skip.engram_companion.is_none());
 
     // Convert rejects DeepSeek legacy v3 with a clear two-container hint.
     let out = std::env::temp_dir().join(format!("loki-ds41-convert-{}.gguf", std::process::id()));

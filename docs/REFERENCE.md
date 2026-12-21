@@ -693,35 +693,48 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   (`DeepseekV41EngramTable`/`deepseek_v41_engram`, IQ4_NL 768,022,850 rows x 256, `NFNGHOT1`
   hot profile) synthesize one read-only virtual GGUF over two mmaps: 1037 consumed bindings
   (962 text + 75 inert DSpark) + 2 virtual Engram tensors = 1039 tensors, 0 bytes materialized,
-  299 vision bindings ignored. Engine and container validation enforce canonical geometry
-  (40 layers, hidden 5120, vocab 129,280, 64 heads x 512 with rope tail 64, q/o LoRA 1280/1024
-  with 8 groups, window 128, ratios `[0,0,2x18,1x20]`, KV sources 2/8/14/20, index sources
-  2/8/14/20/24/28/32/36, candidate source 20 / 2048 blocks of 8, indexer 32x128 top-512,
-  384 experts top-6 + shared, mHC 4 streams / 20 Sinkhorn iterations, Engram layers 1/14 with
+  299 vision bindings ignored. Container/engine validation enforces canonical geometry (40
+  layers, hidden 5120, vocab 129,280, 64 heads x 512 with rope tail 64, q/o LoRA 1280/1024 with
+  8 groups, window 128, ratios `[0,0,2x18,1x20]`, KV sources 2/8/14/20, index sources
+  2/8/14/20/24/28/32/36, candidate source 20 / 2048 blocks of 8, indexer 32x128 top-512, 384
+  experts top-6 + shared, mHC 4 streams / 20 Sinkhorn iterations, Engram layers 1/14 with
   validated primes/offsets/multipliers summing to 384,006,168 + 384,016,682 rows, RoPE theta
-  10000 / compressed 160000 YaRN 16x), tokenizer metadata (`deepseek-v41` three-regex split
-  pre-tokenizer, 129,280 tokens, 127,741 merges, BOS 0 / EOS 1 / PAD 2), exact tensor inventory
-  and mixed quant types (Q5_K/Q8_0/F32/I32/IQ4_NL/IQ1_M/IQ2_XXS/IQ2_XS/bf16 + DSpark MXFP4).
-  The CPU runner implements mHC Sinkhorn blocks, sparse compressed attention (ratio 1/2
+  10000 / compressed 160000 YaRN 16x) and rejects unknown config keys or `engram_max_ngram_size=0`
+  even with `engram_layer_ids: []`. Companion resolution validates `engram/table`
+  shape/type/bytes and the `NFNGHOT1` profile, collects all valid matching siblings (more than one
+  is an ambiguity error naming candidates), requires the companion `table_sha256` to match when
+  declared by the main container (missing/mismatched rejected; the real pair shares digest
+  `7deeffdb...267407e`), and carries the validated `EngramCompanionInfo` in
+  `OpenedModel.engram_companion` so the hot-profile scan runs once. `--no-engram` skips companion
+  discovery/validation entirely (even an explicit path); ambient `LOKI_ENGRAM_TABLE`/
+  `LOKI_DEEPSEEK_V41_ENGRAM`/`LOKI_NO_ENGRAM` apply only to DeepSeek-V4.1 mains (explicit
+  `--engram-table` on GGUF/Qwen4 still errors). The CPU runner implements mHC Sinkhorn blocks with
+  identity layer-0 `pre_mix` reset on every token, sparse compressed attention (ratio 1/2
   compressors, shared latent KV sources, FP8 window KV, FP4 compressed/index keys), two-level
   indexer + candidate-block prefilter + top-k reuse, attention sinks, grouped FP8 output
   projection, sqrt-softplus top-6 MoE with clamps and shared expert, Engram hash/lookup/gate at
-  layers 1/14 with a hot-row raw cache (default 2048 MiB budget) and f32 latent slot state
-  (~61.3 MiB at 8192). `Engine::load_with_engram(path, options, &DeepSeekLoadExtras {
-  engram_table, engram_cache_mib, expert_cache_mib, no_engram, prefill_chunk, expert_io_threads })`
-  keeps `EngineOptions` unchanged; CLI adds `--engram-table`/`LOKI_ENGRAM_TABLE`/
-  `LOKI_DEEPSEEK_V41_ENGRAM`, `--no-engram`, `--engram-cache-mib`, `--expert-cache-mib`,
-  `--prefill-chunk`, `--expert-io-threads` (expert budget/threads are recorded only in v1:
-  routed experts use mmap demand paging). `loki info` adds a `deepseek_v41` summary; backend
-  label `cpu (deepseek_v41)`, `kv_type=f32`. Chat uses generic minijinja rendering with the
-  embedded template and `ThinkParser` initial-reasoning state for prompts ending in `<think>`;
-  goldens cover thinking/non-thinking/reasoning-effort/tools/DSML tool-call/multi-turn renders
-  and token ids. `--device gpu`, explicit `--gpu-layers all|auto|N>0`, `--kv-type int8`, paged
-  KV, `--prompt-cache-dir`/snapshots, speculative/DSpark options, GPU MoE/VRAM flags and vision
-  are deferred and rejected; `loki convert` rejects DeepSeek-V4.1 with a two-container hint.
-  Verification results, real-run coherence (` Paris. The capital` for the France prompt, greedy
-  4 tokens) and measured low demand-paging throughput are in
-  [docs/DEEPSEEK_V41_CPU.md](DEEPSEEK_V41_CPU.md).
+  layers 1/14 with a raw hot-row cache (default 2048 MiB budget; exact fallible reservation,
+  clamped to table rows/`u32::MAX`, FIFO slot reuse), and f32 latent slot state with no
+  persistent `pre_mix` (~61.3 MiB at 8192). `Engine::load_with_engram(path, options,
+  &DeepSeekLoadExtras { engram_table, engram_cache_mib, expert_cache_mib, no_engram,
+  prefill_chunk, expert_io_threads })` keeps `EngineOptions` unchanged; `KvCacheType::F32` is
+  reported internally (`kv_type="f32"`, label `f32 (latent)`; default `--kv-type f16` accepted,
+  int8 rejected). CLI adds `--engram-table`/`LOKI_ENGRAM_TABLE`/`LOKI_DEEPSEEK_V41_ENGRAM`,
+  `--no-engram`, `--engram-cache-mib`, `--expert-cache-mib`, `--prefill-chunk`,
+  `--expert-io-threads` (expert budget/threads are recorded only in v1: routed experts use mmap
+  demand paging). `loki info` adds a `deepseek_v41` summary. Chat uses generic minijinja
+  rendering with shared Python `tojson` semantics and a generic unknown-method callback for
+  mapping `.items()`/Python string methods (no textual template rewrite; literal `.items()`
+  preserved); `Engine::render_chat_for_generation` returns `RenderedChat { prompt,
+  starts_in_reasoning }` and chat callers propagate that flag into
+  `GenerateRequest.starts_in_reasoning` (raw prompts ending literal `<think>` stay content-only).
+  `loki inspect` on a standalone companion validates its table/hot profile and keeps
+  `loadable: false`. `--device gpu`, explicit `--gpu-layers all|auto|N>0`, `--kv-type int8`,
+  paged KV, `--prompt-cache-dir`/snapshots, speculative/DSpark options, GPU MoE/VRAM flags and
+  vision are deferred and rejected; `loki convert` rejects DeepSeek-V4.1 with a two-container
+  hint. Verification results, post-fix real output (` Paris. The capital` for the France prompt,
+  greedy 4 tokens; `[11111, 16]` -> `" Paris."` pinned for 2 tokens; warm demand-paging timings)
+  and limits are in [docs/DEEPSEEK_V41_CPU.md](DEEPSEEK_V41_CPU.md).
 - **MiniMax-M3.1-Flash (`minimaxm31_sakura`) CPU backend:** strict validation of the 25
   `minimax-m3.*` keys (unknown keys rejected) and the 1188-tensor layout of the real 5-shard
   Q3_K_M checkpoint (F32 595 / Q3_K 355 / Q4_K 232 / Q5_K 5 / Q6_K 1; tokenizer `minimax-m2`

@@ -237,7 +237,6 @@ pub(crate) fn render_chat_compat_for_generation(
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

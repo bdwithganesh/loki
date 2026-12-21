@@ -2807,15 +2807,17 @@ pub fn open_legacy_v3(path: &Path, opts: &OpenOptions) -> Result<OpenedModel, Fo
         source_bytes: analysis.source_bytes,
         materialized_bytes,
         warnings: analysis.plan.warnings,
+        engram_companion: None,
     })
 }
 
 /// Open a legacy v3 container, attaching an explicit or auto-discovered
 /// Engram companion table for DeepSeek-V4.1 text containers.
 ///
-/// `require_engram == false` permits a degraded DeepSeek-V4.1 load when no
-/// companion container is available (the runner then contributes zeros at
-/// Engram layers). Qwen4 containers ignore `engram`.
+/// `require_engram == false` performs a degraded DeepSeek-V4.1 load: companion
+/// resolution is skipped entirely (no sibling discovery, header open, mmap or
+/// 345 MB hot-profile scan, and any explicit `engram` path is ignored) so the
+/// runner contributes zeros at Engram layers. Qwen4 containers ignore `engram`.
 pub fn open_legacy_v3_with_engram(
     path: &Path,
     opts: &OpenOptions,
@@ -2836,8 +2838,14 @@ pub fn open_legacy_v3_with_engram(
             open_legacy_v3(path, opts)
         }
         LegacyArchitecture::DeepseekV41 => {
-            let dir = path.parent().unwrap_or_else(|| Path::new("."));
-            let table = crate::engram_companion::find_companion_engram(dir, path, &file, engram)?;
+            let table = if require_engram {
+                let dir = path.parent().unwrap_or_else(|| Path::new("."));
+                crate::engram_companion::find_companion_engram(dir, path, &file, engram)?
+            } else {
+                // --no-engram / degraded mode: skip companion resolution
+                // entirely (no open, mmap or hot-profile validation).
+                None
+            };
             crate::legacy_v3_deepseek::open_deepseek_v41(path, opts, table.as_ref(), require_engram)
         }
         other => match analyze_legacy_v3(path) {

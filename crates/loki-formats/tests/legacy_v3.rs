@@ -1372,7 +1372,8 @@ fn sibling_engram_detection_is_deterministic_and_config_matched() {
     );
     // Right name, invalid container bytes.
     write_file(&dir, "Bad-Engram.ninfer", b"not a legacy v3 container");
-    // Two matching candidates: deterministic sorted order picks A before B.
+    // Two valid matching candidates: ambiguity must be reported, never
+    // silently resolved by file-name order.
     write_file(
         &dir,
         "Model-Engram-A.ninfer",
@@ -1387,9 +1388,20 @@ fn sibling_engram_detection_is_deterministic_and_config_matched() {
     for _ in 0..3 {
         let report = inspect(&main_path).unwrap();
         assert!(
-            report.warnings.iter().any(|w| w.contains(
-                "companion component-only container found nearby: Model-Engram-A.ninfer"
-            )),
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("ambiguous Engram companion")
+                    && w.contains("Model-Engram-A.ninfer")
+                    && w.contains("Model-Engram-B.ninfer")),
+            "{:?}",
+            report.warnings
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .all(|w| !w.contains("companion component-only container found nearby")),
             "{:?}",
             report.warnings
         );

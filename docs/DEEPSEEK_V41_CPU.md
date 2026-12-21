@@ -103,9 +103,9 @@ The companion `.ninfer` holds only an `engram` component
 (`DeepseekV41EngramTable` / `deepseek_v41_engram`) with one `engram/table`
 binding `[768022850, 256]` IQ4_NL (110,595,290,400 bytes) and a `hot_profile`
 resource. The adapter validates component/config agreement (layers, per-layer
-rows, total rows, width 256, format `gguf_iq4_nl`, optional `table_sha256`),
-the tensor binding/shape/type/byte length, absence of other bindings, and the
-`NFNGHOT1` profile:
+rows, total rows, width 256, format `gguf_iq4_nl`, `table_sha256`), the tensor
+binding/shape/type/byte length, absence of other bindings, and the `NFNGHOT1`
+profile:
 
 ```
 offset 0   magic[8] = "NFNGHOT1"
@@ -122,14 +122,34 @@ profile has 86,355,715 rows for 3,734,454 corpus tokens.
 Resolution order: explicit `--engram-table` / `LOKI_ENGRAM_TABLE` /
 `LOKI_DEEPSEEK_V41_ENGRAM` (strictly validated), otherwise sibling `.ninfer`
 files whose names mention `engram` or share the main container's leading name
-prefix are visited in sorted order and the first text-less container whose
-Engram config matches (layers/rows/width/format/sha256) and whose table
-validates is attached. `loki inspect` reports the companion (or its absence) and
-whether the main container is loadable; `loki inspect` on the companion reports
-it as an inspect-only component-only container. `loki convert` rejects
-DeepSeek-V4.1 legacy v3 containers with an explicit two-container hint (direct
-loading only in v1). `--no-engram` / `LOKI_NO_ENGRAM=1` loads the text model in
-a degraded mode with zero Engram contributions and a loud warning.
+prefix are visited in sorted order; every text-less container whose Engram
+config matches (layers/rows/width/format/sha256) and whose `engram/table`
+binding/shape/type/bytes and `NFNGHOT1` profile validate is collected. Exactly
+one valid match is attached; more than one valid match is reported as an
+ambiguous-companion error naming every candidate (pass `--engram-table` to
+choose explicitly). Digest policy: when the main text container declares
+`table_sha256` (the real main and companion containers declare the same digest
+`7deeffdb...267407e`), the companion must declare that same digest; a missing
+or mismatched digest is rejected for both sibling discovery and explicit paths.
+A companion may omit `table_sha256` only when the main container declares none.
+The companion is resolved and validated once while opening the main container;
+`OpenedModel.engram_companion` carries the `EngramCompanionInfo` into the engine
+so the 345 MB hot-profile scan is not repeated at load.
+
+`--no-engram` / `LOKI_NO_ENGRAM=1` loads the text model in degraded mode with
+zero Engram contributions and a loud warning, skipping companion resolution
+entirely (no sibling discovery, no companion header open/mmap, no hot-profile
+validation; even an explicit `--engram-table` is ignored). Ambient Engram
+environment variables (`LOKI_ENGRAM_TABLE`, `LOKI_DEEPSEEK_V41_ENGRAM`,
+`LOKI_NO_ENGRAM`) apply only when loading a `deepseek_v41` main container; for
+GGUF/HF/Qwen4 and other architectures they are ignored silently, while an
+explicit CLI `--engram-table` flag is still forwarded and rejected with a clear
+error. `loki inspect` reports the companion (or its absence/ambiguity) and
+whether the main container is loadable; inspect on a standalone companion
+validates its table binding/shape/type/bytes and `NFNGHOT1` profile itself
+(reporting `engram table validated`) while keeping `loadable: false`
+inspect-only semantics. `loki convert` rejects DeepSeek-V4.1 legacy v3
+containers with an explicit two-container hint (direct loading only in v1).
 
 ## Forward semantics
 
@@ -153,8 +173,10 @@ first) and quant-dequant emulation where the reference does it:
   from the current stack, collapses with the previous layer's `pre_mix`, runs
   the attention sub-block, expands via `hc_post`; FFN mixes come from the
   updated stack, FFN input collapses with this layer's `attn_pre`, and the next
-  layer's `pre_mix` is the FFN `pre`. Initial `pre_mix = [1,0,0,0]`; final
-  `hc_pre` uses the last FFN `pre_mix`.
+  layer's `pre_mix` is the FFN `pre`. Every token's forward starts from the
+  identity pre-mix `[1,0,...]` at layer 0 (equivalent to the reference
+  `make_identity_pre_mix`); it is never carried across tokens in slot state.
+  The final `hc_pre` uses this token's last (layer-39) FFN `pre_mix`.
 * **Engram injection** happens at layers 1 and 14 before that layer's attention:
   24 hash rows (3 n-gram sizes x 8 heads) using signed 64-bit products, XOR and
   `rem_euclid` floor-mod, added to layer base 0 / 384,006,168; 24 rows of 256
@@ -207,7 +229,11 @@ class with literal CR/LF bytes inside its character classes) followed by
 `ByteLevel(use_regex=false)`. `loki-formats` accepts this shape only when the
 three regexes match exactly and the trailing ByteLevel has `use_regex=false`;
 single-regex classes and plain ByteLevel are unchanged. Every split stage keeps
-both matches and gaps as pieces and runs the next stage on each piece.
+both matches and gaps as pieces and runs the next stage on each piece. After
+merging master's multi-regex tokenizer, `deepseek-v41` maps to three entries in
+the shared sequential `Vec<Regex>` `regex_split` table (no dedicated
+pre-tokenizer enum); single-regex architecture patterns and the MiniMax-M2
+two-stage + NFC path are unchanged.
 
 Golden token ids verified against the official prompt encoder (plain / thinking
 / non-thinking on `"What is the capital of France?"`):
@@ -222,29 +248,39 @@ The embedded chat template is rendered by the generic minijinja path with
 `enable_thinking` from `--thinking`/`--no-thinking`/`ChatOptions.enable_thinking` and
 `reasoning_effort` (`low|high|max` -> 50/75/100, default 75) and
 `preserve_thinking` through `ChatOptions.extra`; default is thinking on. Because
-minijinja exposes mapping iteration as a filter, `.items()` in the template is
-rewritten to `|items` before rendering; Python-compatible `tojson` and
+minijinja exposes mapping iteration as a filter while Python-Jinja templates
+call `.items()`, the renderer registers a generic unknown-method callback
+providing mapping `.items()` (plus Python string methods) instead of textually
+rewriting template source, so literal `.items()` text and string literals are
+preserved. Python-compatible `tojson` (shared default `ensure_ascii=true`,
+literal `<>&'`, `", "`/`": "` separators; explicit kwargs override) and
 `raise_exception` are wired by the engine. Rendered prompts match the official
 encoder byte-for-byte for system/reasoning-effort headers, multi-turn assistant
 `</think>` handling, tool schemas and DSML tool calls (assistant
 `function.arguments` should be a JSON object to render parameters; pass-through
 of an OpenAI JSON-string argument is a documented template limitation).
 
-`ThinkParser::with_initial_reasoning(enabled, in_think)` fixes streaming when a
-rendered prompt ends with the open `<think>` tag (DeepSeek thinking-mode
-assistant headers): generation starts in the reasoning channel and switches to
-content at `</think>`, including tags split across streamed deltas. Prompt-aware
-tokenization (same-named special tokens inside user text encoded as ordinary
-text) is deferred; plain `Tokenizer::encode` treats literal control-token
-spellings as special tokens.
+`ThinkParser::with_initial_reasoning(enabled, in_think)` (and the combined
+`with_options(enabled, minimax, in_think)` carrying master's MiniMax marker
+handling) fixes streaming when a rendered chat prompt ends with the open
+`<think>` tag (DeepSeek thinking-mode assistant headers): generation starts in
+the reasoning channel and switches to content at `</think>`, including tags
+split across streamed deltas. `Engine::render_chat_for_generation` returns
+`RenderedChat { prompt, starts_in_reasoning }`; only chat callers propagate that
+flag into `GenerateRequest.starts_in_reasoning`, and only with
+`parse_reasoning` enabled. Raw completion prompts (CLI `--prompt` without chat,
+`/v1/completions`, or any raw prompt string ending in literal `<think>`) never
+start in reasoning. Prompt-aware tokenization (same-named special tokens inside
+user text encoded as ordinary text) is deferred; plain `Tokenizer::encode`
+treats literal control-token spellings as special tokens.
 
 ## Slot state
 
 One slot's state is f32 "latent" (quant-dequant values are applied at store
 time): 40 window rings `[128, 512]` (10 MiB), compressed KV caches for sources
 2/8/14 (ratio 2) and 20 (ratio 1) (40 MiB at 8192), index-key caches for owners
-2/8/14/20 (10 MiB at 8192), compressor partial groups, mHC `pre_mix`, three
-Engram compressed-token history slots, logits `[129280]` (0.5 MiB) and reusable
+2/8/14/20 (10 MiB at 8192), compressor partial groups, three Engram
+compressed-token history slots, logits `[129280]` (0.5 MiB) and reusable
 scratch buffers. `Engine::kv_cache_bytes_at(8192)` reports **64,287,212 bytes
 (~61.3 MiB)** for the real model; capacity scales the compressed and index
 caches only. `reset()` clears everything; `rewind(pos)` resets and replays the
@@ -262,7 +298,11 @@ page-cache-backed; routed experts are read directly through the virtual GGUF
 `--expert-io-threads` are recorded and reported only). Engram rows come from the
 companion mmap; the hot-row cache stores raw 144-byte rows in packed slots with
 a hot-profile-seeded budget (`--engram-cache-mib`, default 2048 MiB => about
-14.9M rows; `0` disables the cache). Eager seeding at load is capped at the
+14.9M rows; `0` disables the cache). Capacity rows are clamped to the table row
+count and `u32::MAX`; the raw-row buffer reserves exactly
+`capacity_rows * row_bytes` with a fallible allocation (no `Vec` geometric
+doubling / budget overshoot), and eviction reuses the evicted FIFO slot in
+place (no unused free list). Eager seeding at load is capped at the
 131,072 hottest rows from `hot_profile` (fetched in parallel; ~0.5-1 s) because
 the hottest rows are spread uniformly over the 110 GB table and faulting
 millions of pages at load would take minutes; the rest of the budget fills
@@ -276,24 +316,29 @@ entirely. The default context capacity is `min(context_length, 8192)`.
   expert_io_threads })`; `Engine::load` delegates with defaults. Existing
   `EngineOptions` literals are unchanged.
 * `RunnerBackend::DeepSeekV41`, backend label **`cpu (deepseek_v41)`**,
-  `ModelInfo.format = "legacy_v3"`, `kv_type = "f32"` (runner label
-  `f32 (latent)`), and a `deepseek_v41` summary in `ModelInfo` (geometry,
+  `ModelInfo.format = "legacy_v3"`, `kv_type = "f32"` (`KvCacheType::F32`
+  internally, runner label `f32 (latent)`), and a `deepseek_v41` summary in
+  `ModelInfo` (geometry,
   schedules, Engram table/cache state, DSpark mapped/inert, prefill chunk,
   expert execution mode). `loki info` prints the summary; `loki inspect`
   reports adapter counts/requirements without loading.
 * `validate_deepseek_v41_options` rejects `--device gpu`, `--gpu-layers auto`
   or any positive count, speculative modes/draft models, `--prompt-cache-dir`,
-  paged KV options, non-f16 KV requests (the backend always uses its f32 latent
-  cache), GPU MoE cache options and VRAM/weight options with
+  paged KV options, non-f16 KV requests (the default `--kv-type f16` is accepted
+  while the backend always reports/uses its f32 latent cache, matching the
+  MiMo2/Qwen4 internal-F32 pattern; int8 is rejected), GPU MoE cache options
+  and VRAM/weight options with
   `deepseek_v41: ...` errors. Explicit `--gpu-layers` for `deepseek_v41` is also
   rejected at the CLI boundary.
 * Global CLI flags: `--engram-table <PATH>` (env `LOKI_ENGRAM_TABLE`, plus
-  `LOKI_DEEPSEEK_V41_ENGRAM` fallback), `--no-engram` (`LOKI_NO_ENGRAM=1`),
-  `--engram-cache-mib <N>` (default 2048), `--expert-cache-mib <N>` (default
-  57344, recorded), `--prefill-chunk <N>` (default 512), `--expert-io-threads
-  <N>` (default 8, recorded). `loki inspect`, `info`, `tokenize`, `run`,
-  `chat`, `bench` and `serve` all pass the extras through; `serve` exposes them
-  on `ServerConfig.deepseek`.
+  `LOKI_DEEPSEEK_V41_ENGRAM` fallback, both env vars only for DeepSeek-V4.1),
+  `--no-engram` (`LOKI_NO_ENGRAM=1`), `--engram-cache-mib <N>` (default 2048),
+  `--expert-cache-mib <N>` (default 57344, recorded), `--prefill-chunk <N>`
+  (default 512), `--expert-io-threads <N>` (default 8, recorded).
+  `loki inspect`, `info`, `tokenize`, `run`, `chat`, `bench` and `serve` all
+  pass the extras through; `serve` exposes them on `ServerConfig.deepseek`.
+  Ambient env is ignored for non-DeepSeek architectures; an explicit
+  `--engram-table` flag on GGUF/Qwen4 is still rejected by the loader.
 * `loki convert` rejects DeepSeek-V4.1 `.ninfer` inputs (two containers, direct
   loading only).
 
@@ -304,10 +349,17 @@ Default (self-contained) tests:
 * `loki-formats`: synthetic-header geometry acceptance/rejection (missing and
   mutated dimensions, schedules, rope scaling, Engram primes/offsets/multipliers,
   wrong special fields), classification requiring both architecture markers,
-  companion container classification/inspect hint, tokenizer pre-tokenizer
-  allowlist accept/reject, 1039-tensor inventory count/type/name checks and
-  unit mapping invariants (`tests/legacy_v3_deepseek.rs` +
-  `legacy_v3_deepseek.rs` tests).
+  standalone companion classification/inspect validation (table binding, shape,
+  format/bytes, hot profile, `loadable: false` semantics) and inspect hint,
+  tokenizer pre-tokenizer allowlist accept/reject, 1039-tensor inventory
+  count/type/name checks, 912-tensor Qwen4 inventory checks, and always-run
+  negative companion coverage (`tests/legacy_v3_deepseek.rs`): malformed
+  `NFNGHOT1` (bad magic, truncated header, count/byte mismatch, out-of-range
+  row id, wrong table_rows), companion rows/format/shape/byte/binding/digest
+  mismatches (missing and wrong `table_sha256` rejected when the main declares
+  one), ambiguous valid siblings (and explicit selection), explicit
+  `--engram-table` rejected for GGUF/Qwen4, and `require_engram=false` skipping
+  sibling discovery/explicit validation entirely.
 * `loki-tokenizer`: three-regex split pieces (`"Hello, world! 12345 中文"`,
   CJK runs, whitespace/punctuation), byte-level round trip, added token parsing
   with `pre_type = "deepseek-v41"`.
@@ -316,55 +368,79 @@ Default (self-contained) tests:
   RNE tables, all three quant-dequant helpers, Sinkhorn mHC vs explicit f64
   reference loop, hc_pre/hc_post, MoE selection/ties/renormalize/scale, top-k
   ordering, candidate blocks (pinned last block, -inf drops, empty), Engram
-  hash golden vectors + negative-XOR floor-mod and signed-sqrt gate.
+  hash golden vectors + negative-XOR floor-mod and signed-sqrt gate; Engram
+  cache capacity clamping (`u32::MAX`/table rows) and exact-budget FIFO row
+  cache eviction without a free list; raw-prompt `<think>` gating (tiny llama
+  engine), runtime `tojson`/method-callback tests (literal `.items()` preserved,
+  non-mapping `.items()` errors, chat-only initial-reasoning helper), and a
+  forward trace regression asserting layer-0 mHC `pre_mix` is `[1, 0, ...]` on
+  every token position (including token >= 2, rewind replay and reset) on the
+  shared tiny fixture.
 * `loki-engine` integration (`tests/deepseek_v41.rs`): tiny 4-layer synthetic
-  GGUF + tiny Engram table; metadata parsing and unknown-key rejection;
-  strict tensor inventory/type rejection; chunked prefill (chunks 1/3/512)
-  bit-identical logits, greedy determinism, reset/rewind replay, invalid
-  token/context errors, degraded no-Engram equivalence, state byte-size
-  scaling/reset, Engram row cache hits/misses/range checks, deferred option
-  rejection, and `ThinkParser` initial-reasoning streaming.
+  GGUF + tiny Engram table; metadata parsing and unknown-key rejection; strict
+  tensor inventory/type rejection; empty `engram_layer_ids` with
+  `engram_max_ngram_size: 0` rejected and `ngram=1` safely sizing scratch with
+  `engram_hash_cols() == 0`; chunked prefill (chunks 1/3/512) bit-identical
+  logits, greedy determinism, reset/rewind replay, invalid token/context
+  errors, degraded no-Engram equivalence, `KvCacheType::F32` reporting, state
+  byte-size scaling/reset, Engram row cache hits/misses/range checks, exact
+  two-row budget eviction and oversubscribed/zero budget clamping, deferred
+  option rejection, a quant-typed tiny fixture that successfully loads through
+  `Engine::load_with_engram` with `no_engram: true` (and fails when Engram is
+  required without companion info), and `ThinkParser` initial-reasoning
+  streaming.
 
 Env-gated real-artifact tests (never hardcode paths):
 
 * `LOKI_DEEPSEEK_V41_MODEL` + `LOKI_DEEPSEEK_V41_ENGRAM` for
-  `loki-formats/tests/legacy_v3_deepseek.rs`: inspect timing/loadability,
-  1039 tensors, 0 materialized bytes, warnings (299 vision ignored, 75 DSpark
-  inert, Engram attached), metadata keys, dims/types spot checks, sampled
-  zero-copy byte equality against container binding offsets, tokenizer goldens,
-  companion auto-discovery/hot-profile validation/prefix read, degraded open,
-  convert rejection.
-* Same env vars for `loki-engine/tests/deepseek_v41.rs`: full `Engine` load,
+  `loki-formats/tests/legacy_v3_deepseek.rs`: inspect timing/loadability, 1039
+  tensors, 0 materialized bytes, warnings (299 vision ignored, 75 DSpark inert,
+  Engram attached), metadata keys, dims/types spot checks, sampled zero-copy
+  byte equality against container binding offsets, tokenizer goldens, companion
+  sibling discovery/digest validation/hot-profile validation/prefix read,
+  companion inspect validation warnings, degraded open (`require_engram=false`)
+  skipping the companion (no `engram_companion`, nonexistent explicit table
+  ignored, degraded warning), and convert rejection.
+* Same env vars for `loki-engine/tests/deepseek_v41.rs`: full `Engine` load
+  (carrying the already-validated `OpenedModel.engram_companion`),
   `ModelInfo`/summary, warnings, tokenizer ids, chat template goldens
-  (thinking/non-thinking/reasoning effort/tools/DSML tool call/multi-turn),
-  rejected GPU option, and an optional 2-token greedy run when
-  `LOKI_DEEPSEEK_V41_RUN_REAL=1`.
+  (thinking/non-thinking/reasoning effort/tools/DSML tool call/multi-turn) and
+  `render_chat_for_generation` initial-reasoning flags (true for thinking-mode
+  chat renders, false for no-thinking), rejected GPU option, degraded no-engram
+  load with a nonexistent explicit table path ignored, and an optional 2-token
+  greedy run when `LOKI_DEEPSEEK_V41_RUN_REAL=1` asserting pinned tokens
+  `[11111, 16]` -> `" Paris."` (near-tie caveat documented in the test).
 
-Measured on the real containers (release CLI, Windows 11, Ryzen 9 7950X,
-93.6 GB DDR5, Gen5 NVMe; 64/128-token context, `--engram-cache-mib 0` unless
-noted):
+Measured on the real containers after the audit fixes (release CLI, Windows 11,
+Ryzen 9 7950X, 93.6 GB DDR5, Gen5 NVMe; 64/128-token context, `--engram-cache-mib 0`
+unless noted; disk page-cache state varies between runs):
 
-* `loki inspect <main>`: ~0.36 s warm (~1.5 s first cold, which includes the
-  cold hot-profile scan); `inspect <engram>`: ~0.07 s.
-* `loki info`: ~0.7 s warm with `--engram-cache-mib 0` (or ~0.7 s warm with
-  the default 2048 MiB budget once the hottest rows are cached; the first cold
-  default-budget run took ~4.6 s to fault the 131,072 eager-seeded rows);
-  `kv_cache_bytes` at 8192 = 64,287,212 bytes (~61.3 MiB).
-* `loki tokenize "What is the capital of France?"`: `3085 344 270 6102 294 8760 33`.
-* `loki run <main> --prompt "The capital of France is" --greedy --max-tokens 4`:
-  output ` Paris. The capital`; prefill 5 tokens ~5.6 s warm (~0.9 tok/s),
-  decode ~1.1 tok/s warm; first cold run took ~10 s prefill / ~2 s per token.
-  The env-gated release engine test with a 2-token greedy run returns tokens
-  `[11111, 16]` -> `" Paris."` (prompt 5 tok in 5.53 s, decode 2 tok in
-  0.70 s).
+* `loki inspect <main>`: ~0.39 s warm (release test 301 ms); `loki inspect
+  <engram>`: ~0.15 s (now validates the table binding/shape/bytes and scans the
+  86.4M-row hot profile, not just the header). `loki info`: ~0.55 s warm with
+  `--engram-cache-mib 0`; the default 2048 MiB budget eagerly seeds 131,072
+  hottest rows (first cold run ~4.6 s in the earlier pass) with a lazy budget
+  cap of 14,913,080 rows; `kv_cache_bytes` at 8192 = 64,287,212 bytes (~61.3 MiB).
+* `loki tokenize "What is the capital of France?"`: `3085 344 270 6102 294 8760
+  33` (~0.54 s warm).
+* `loki run <main> --prompt "The capital of France is" --greedy --max-tokens 4`
+  (post-C1 fix): output ` Paris. The capital`; warm run prefill 5 tokens
+  15.43 s (0.3 tok/s), decode 4 tokens 6.39 s (0.63 tok/s); the first cold run
+  after rebuilding took 39.8 s prefill / 13.1 s decode. The tokens/text for
+  this short greedy prompt did not change after the C1 fix, but layer-0 mHC
+  inputs are now correct for every token >= 2 (trace-tested; longer/other
+  prompts are not guaranteed identical to the old buggy behavior).
+* Env-gated release engine test with `LOKI_DEEPSEEK_V41_RUN_REAL=1` (post-C1):
+  tokens `[11111, 16]` -> `" Paris."`; prompt 5 tokens in ~5.8-6.2 s, decode 2
+  tokens in ~0.84-0.97 s across runs.
 * Chat (`--prompt "What is the capital of France?" --system "Be concise."`):
-  no-thinking rendered 15 prompt tokens (prefill 14.5 s) and generated
-  `"Paris."` with finish `stop` in ~1.0 tok/s warm decode; default thinking
-  rendered 40 prompt tokens (prefill 48.9 s) and streaming put the first three
-  generated tokens (`"The user asks"`) on the reasoning channel and then
-  content tokens, confirming the initial-reasoning `ThinkParser` path.
+  `--no-thinking` rendered 15 prompt tokens (prefill 19.5 s), generated
+  `"Paris."` with finish `stop` (decode 2 tokens, 2.29 s); default thinking
+  rendered 40 prompt tokens (prefill 42.6 s), put the first three generated
+  tokens (`"The user asks"`) on the reasoning channel with empty stdout content
+  (decode 3 tokens, 1.93 s), confirming the chat-gated initial-reasoning path.
 * This is honest demand-paging throughput (8.69 GB active weights per token,
-  no expert cache/prefetch, no batched prefill, no GPU/hybrid path) — it is
+  no expert cache/prefetch, no batched prefill, no GPU/hybrid path) - it is
   not advertised as a production-speed configuration.
 
 ## Limits and deferred work

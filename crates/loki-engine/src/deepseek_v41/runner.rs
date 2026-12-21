@@ -19,9 +19,9 @@ use crate::deepseek_v41::config::DeepSeekV41Config;
 use crate::deepseek_v41::engram::EngramTable;
 use crate::deepseek_v41::ops::{
     engram_gate_dot, engram_hash_rows, engram_signed_sqrt_gate, hc_mixes, hc_post, hc_pre,
-    qd_fp4_16_e4m3, qd_fp4_32_e8m0, qd_fp8_32, rms_norm, rope_inv_freq, rope_tail, route_weights,
-    select_candidate_mask, select_experts, silu, sqrt_softplus_scores, topk_sorted_indices,
-    YarnParams,
+    identity_pre_mix, qd_fp4_16_e4m3, qd_fp4_32_e8m0, qd_fp8_32, rms_norm, rope_inv_freq,
+    rope_tail, route_weights, select_candidate_mask, select_experts, silu, sqrt_softplus_scores,
+    topk_sorted_indices, YarnParams,
 };
 use crate::deepseek_v41::state::SlotState;
 use crate::forward::{mat_view, matvec_view};
@@ -214,6 +214,9 @@ struct Scratch {
     w_ffn_pre: Vec<f32>,
     w_ffn_post: Vec<f32>,
     w_ffn_comb: Vec<f32>,
+    /// Test-only capture of the layer-0 mHC pre-mix used by the latest token.
+    #[cfg(test)]
+    layer0_pre_mix_trace: Vec<f32>,
 }
 
 impl Scratch {
@@ -274,6 +277,8 @@ impl Scratch {
             w_ffn_pre: vec![0.0; hc],
             w_ffn_post: vec![0.0; hc],
             w_ffn_comb: vec![0.0; hc * hc],
+            #[cfg(test)]
+            layer0_pre_mix_trace: Vec::new(),
         }
     }
 
@@ -490,7 +495,7 @@ impl DeepSeekV41Runner {
     }
 
     pub fn kv_type(&self) -> KvCacheType {
-        KvCacheType::F16
+        KvCacheType::F32
     }
 
     pub fn kv_type_label(&self) -> &'static str {
@@ -983,7 +988,10 @@ fn forward_core(
             scratch.stack[s * hidden..(s + 1) * hidden].copy_from_slice(emb);
         }
     }
-    let mut pre_mix = state.pre_mix.clone();
+    // Official `Transformer.forward` starts every token's mHC collapse from
+    // the identity stream mix `[1, 0, ...]`; a previous token's final FFN pre
+    // mix must never leak into the next token's layer-0 attention.
+    let mut pre_mix = identity_pre_mix(hc);
     let max_ngram = cfg.engram_max_ngram;
     let mut cvals = [weights.pad_compressed; 8];
     if !cfg.engram_layers.is_empty() {
@@ -1034,6 +1042,11 @@ fn forward_core(
             &mut scratch.w_attn_comb,
         );
         hc_pre(&scratch.stack, hc, hidden, &pre_mix, &mut scratch.xin);
+        #[cfg(test)]
+        if layer == 0 {
+            scratch.layer0_pre_mix_trace.clear();
+            scratch.layer0_pre_mix_trace.extend_from_slice(&pre_mix);
+        }
         rms_norm(&scratch.xin, &lw.attn_norm, eps, &mut scratch.xin2);
         scratch.xin.copy_from_slice(&scratch.xin2); // xin = normalized attention input
 
@@ -1378,7 +1391,6 @@ fn forward_core(
     if need_logits {
         mv(gguf, "output.weight", 0, &scratch.xin2, logits)?;
     }
-    state.pre_mix.copy_from_slice(&pre_mix);
     if !cfg.engram_layers.is_empty() && max_ngram > 1 {
         let hist = state.engram_history;
         let mut next = [weights.pad_compressed; 3];
@@ -1388,4 +1400,101 @@ fn forward_core(
         state.engram_history = next;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::deepseek_v41::config::DeepSeekV41Config;
+    use crate::deepseek_v41::test_fixture::tiny_gguf;
+    use crate::deepseek_v41::test_fixture::*;
+
+    fn small_config() -> DeepSeekV41Config {
+        DeepSeekV41Config {
+            name: "tiny-ds41".into(),
+            n_layer: LAYERS,
+            n_vocab: VOCAB as usize,
+            n_embd: HIDDEN as usize,
+            context_length: 64,
+            n_head: HEADS as usize,
+            n_head_kv: 1,
+            head_dim: HEAD_DIM as usize,
+            rope_dim: ROPE_DIM as usize,
+            rope_theta: 10000.0,
+            compress_rope_theta: 160000.0,
+            rope_factor: 16.0,
+            rope_beta_fast: 32.0,
+            rope_beta_slow: 1.0,
+            rope_orig_ctx: 65536,
+            rms_eps: 1e-20,
+            q_lora_rank: Q_LORA as usize,
+            o_lora_rank: O_LORA as usize,
+            o_groups: O_GROUPS as usize,
+            window: WINDOW as usize,
+            compress_ratios: vec![0, 2, 1, 1],
+            kv_source_layers: vec![1, 2],
+            index_source_layers: vec![1, 2, 3],
+            candidate_source_layer: CAND_SOURCE as usize,
+            index_heads: INDEX_HEADS as usize,
+            index_head_dim: INDEX_HEAD_DIM as usize,
+            index_topk: INDEX_TOPK as usize,
+            candidate_block_size: CAND_BLOCK_SIZE as usize,
+            candidate_topk_blocks: CAND_BLOCKS as usize,
+            n_expert: EXPERTS as usize,
+            n_expert_used: EXPERTS_USED as usize,
+            moe_inter: MOE_INTER as usize,
+            n_expert_shared: 1,
+            expert_weights_norm: true,
+            routed_scale: 1.5,
+            swiglu_clamp_exp: vec![10.0; LAYERS],
+            swiglu_clamp_shexp: vec![10.0; LAYERS],
+            hc_mult: HC as usize,
+            hc_iters: HC_ITER as usize,
+            hc_eps: 1e-6,
+            engram_layers: vec![ENGRAM_LAYER as usize],
+            engram_num_embeddings: vec![ENGRAM_TABLE_ROWS],
+            engram_max_ngram: ENGRAM_NGRAM as usize,
+            engram_n_heads: ENGRAM_HEADS as usize,
+            engram_head_dim: ENGRAM_HEAD_DIM as usize,
+            engram_pad_token_id: 2,
+            engram_compressed_vocab: 16,
+            engram_multipliers: vec![3, 5, 7],
+            engram_primes: vec![5, 7, 11, 13],
+            engram_offsets: vec![0, 5, 12, 23],
+            engram_table_rows: ENGRAM_TABLE_ROWS,
+            engram_hot_profile: false,
+            table_attached: true,
+            dspark: None,
+            vision_ignored: false,
+        }
+    }
+
+    #[test]
+    fn every_token_starts_layer0_from_identity_pre_mix() {
+        // Regression for C1: the official Transformer.forward resets the mHC
+        // pre-mix to [1, 0, ...] on every forward, so token 1, 2, ... must not
+        // inherit the previous token's layer-39 FFN pre-mix at layer 0.
+        let gguf = Arc::new(tiny_gguf());
+        let cfg = small_config();
+        let mut runner = DeepSeekV41Runner::new(gguf, cfg, 16, None, 2).unwrap();
+        for (pos, token) in [3u32, 7, 11, 5, 9].into_iter().enumerate() {
+            runner.forward_token(token, pos).unwrap();
+            assert_eq!(
+                runner.scratch.layer0_pre_mix_trace,
+                vec![1.0, 0.0],
+                "layer-0 pre_mix at token position {pos}"
+            );
+            assert!(runner.logits().iter().all(|v| v.is_finite()));
+        }
+        // Rewind replay and fresh reset also restart from identity on every
+        // token, with the same trace invariant.
+        runner.rewind(2).unwrap();
+        runner.forward_token(11, 2).unwrap();
+        assert_eq!(runner.scratch.layer0_pre_mix_trace, vec![1.0, 0.0]);
+        runner.reset();
+        runner.forward_token(3, 0).unwrap();
+        assert_eq!(runner.scratch.layer0_pre_mix_trace, vec![1.0, 0.0]);
+        runner.forward_token(7, 1).unwrap();
+        assert_eq!(runner.scratch.layer0_pre_mix_trace, vec![1.0, 0.0]);
+    }
 }

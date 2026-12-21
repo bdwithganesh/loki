@@ -147,12 +147,11 @@ struct Cli {
         default_value_t = DEFAULT_DRAFT_MAX
     )]
     draft_max: usize,
-    /// DeepSeek-V4.1 Engram companion table container path (auto-discovered sibling when omitted; env LOKI_DEEPSEEK_V41_ENGRAM is also honored).
+    /// DeepSeek-V4.1 Engram companion table container path (auto-discovered sibling when omitted; env LOKI_ENGRAM_TABLE and LOKI_DEEPSEEK_V41_ENGRAM are honored only when loading DeepSeek-V4.1).
     #[arg(
         long = "engram-table",
         alias = "engram",
         global = true,
-        env = "LOKI_ENGRAM_TABLE",
         value_name = "PATH"
     )]
     engram_table: Option<PathBuf>,
@@ -304,22 +303,46 @@ struct RuntimeFlags {
     deepseek_expert_io_threads: usize,
 }
 
+fn nonempty_env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn truthy_env(key: &str) -> bool {
+    std::env::var(key)
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
 impl RuntimeFlags {
-    fn deepseek_extras(&self) -> loki::engine::DeepSeekLoadExtras {
-        let engram_table = self.deepseek_engram_table.clone().or_else(|| {
-            std::env::var_os("LOKI_DEEPSEEK_V41_ENGRAM")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        });
-        let no_engram = self.deepseek_no_engram
-            || std::env::var("LOKI_NO_ENGRAM")
-                .map(|v| {
-                    matches!(
-                        v.trim().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "yes" | "on"
-                    )
-                })
-                .unwrap_or(false);
+    /// DeepSeek-V4.1 load extras for `path`.
+    ///
+    /// Ambient Engram environment variables (`LOKI_ENGRAM_TABLE`,
+    /// `LOKI_DEEPSEEK_V41_ENGRAM`, `LOKI_NO_ENGRAM`) are honored only for a
+    /// DeepSeek-V4.1 main container; for every other architecture they are
+    /// ignored silently so e.g. `LOKI_ENGRAM_TABLE` in the environment cannot
+    /// break GGUF/HF/Qwen4 loads. An explicit `--engram-table` flag is still
+    /// forwarded to the engine for other architectures so the loader rejects
+    /// that explicit misuse with a clear error.
+    fn deepseek_extras_for(&self, path: &Path) -> loki::engine::DeepSeekLoadExtras {
+        let is_deepseek = loki::formats::architecture_of(path).as_deref() == Some("deepseek_v41");
+        let (engram_table, no_engram) = if is_deepseek {
+            let table = self
+                .deepseek_engram_table
+                .clone()
+                .or_else(|| nonempty_env_path("LOKI_ENGRAM_TABLE"))
+                .or_else(|| nonempty_env_path("LOKI_DEEPSEEK_V41_ENGRAM"));
+            let no_engram = self.deepseek_no_engram || truthy_env("LOKI_NO_ENGRAM");
+            (table, no_engram)
+        } else {
+            (self.deepseek_engram_table.clone(), false)
+        };
         loki::engine::DeepSeekLoadExtras {
             engram_table,
             engram_cache_mib: Some(self.deepseek_engram_cache_mib),
@@ -957,7 +980,7 @@ fn load_model(path: &Path, ctx: Option<usize>, rt: RuntimeFlags, announce: bool)
         eprintln!("Loading {} ...", path.display());
     }
     let t = Instant::now();
-    let extras = rt.deepseek_extras();
+    let extras = rt.deepseek_extras_for(path);
     let engine = Engine::load_with_engram(
         path,
         EngineOptions {
@@ -1161,7 +1184,7 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
 async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
     reject_explicit_gpu_layers_for_cpu_only(&path, rt.gpu_layers, rt.gpu_layers_explicit)?;
-    let deepseek = rt.deepseek_extras();
+    let deepseek = rt.deepseek_extras_for(&path);
     let config = ServerConfig {
         host: args.host,
         port: args.port,
@@ -2368,6 +2391,166 @@ mod tests {
         }
         assert!(explicit_gpu_layers_guard(Some("llama"), true, GpuLayers::All).is_ok());
         assert!(explicit_gpu_layers_guard(None, true, GpuLayers::Auto).is_ok());
+    }
+
+    fn test_runtime_flags() -> RuntimeFlags {
+        RuntimeFlags {
+            device: Device::Cpu,
+            gpu_weights: GpuWeightFormat::F16,
+            gpu_layers: GpuLayers::Fixed(0),
+            gpu_layers_explicit: false,
+            kv_type: KvCacheType::F16,
+            vram_budget_mib: None,
+            kv_page_dir: None,
+            kv_pool_mib: None,
+            kv_page_kib: None,
+            moe_expert_cache_mib: None,
+            moe_expert_format: MoeExpertFormat::Auto,
+            moe_fast_path: MoeFastPath::Auto,
+            max_materialize_bytes: None,
+            spec: SpecArgs::off(),
+            deepseek_engram_table: None,
+            deepseek_no_engram: false,
+            deepseek_engram_cache_mib: 64,
+            deepseek_expert_cache_mib: 1024,
+            deepseek_prefill_chunk: 128,
+            deepseek_expert_io_threads: 4,
+        }
+    }
+
+    fn tiny_legacy_header(text_config: serde_json::Value) -> Vec<u8> {
+        let payload = [0u8; 16];
+        let meta = serde_json::json!({
+            "components": {"text": {"config": text_config, "resources": {}}},
+            "objects": [], "bindings": {},
+            "files": [{"path": null, "payload_bytes": payload.len()}]
+        });
+        let json = meta.to_string();
+        let payload_start = (32 + json.len() + 4095) & !4095;
+        let mut out = Vec::with_capacity(payload_start + payload.len());
+        out.extend_from_slice(b"NINFER\0\x03");
+        out.extend_from_slice(&(json.len() as u64).to_le_bytes());
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(json.as_bytes());
+        out.resize(payload_start, 0);
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    #[test]
+    fn deepseek_env_vars_only_apply_to_deepseek_v41_models() {
+        let dir = std::env::temp_dir().join(format!(
+            "loki-cli-ds-env-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let llama = dir.join("llama.gguf");
+        let mut b = loki::gguf::GgufBuilder::new();
+        b.add_metadata(
+            "general.architecture",
+            loki::gguf::Value::String("llama".into()),
+        );
+        std::fs::write(&llama, b.build().unwrap()).unwrap();
+        assert_eq!(
+            loki::formats::architecture_of(&llama).as_deref(),
+            Some("llama")
+        );
+        let deepseek = dir.join("deepseek.ninfer");
+        std::fs::write(
+            &deepseek,
+            tiny_legacy_header(serde_json::json!({
+                "architectures": ["DeepseekV41ForCausalLM"],
+                "model_type": "deepseek_v41"
+            })),
+        )
+        .unwrap();
+        assert_eq!(
+            loki::formats::architecture_of(&deepseek).as_deref(),
+            Some("deepseek_v41")
+        );
+        let dummy_table = dir.join("engram.ninfer");
+        std::fs::write(&dummy_table, b"not opened").unwrap();
+
+        let keys = [
+            "LOKI_ENGRAM_TABLE",
+            "LOKI_DEEPSEEK_V41_ENGRAM",
+            "LOKI_NO_ENGRAM",
+        ];
+        let saved: Vec<Option<std::ffi::OsString>> =
+            keys.iter().map(|k| std::env::var_os(k)).collect();
+        let restore = || {
+            for (k, v) in keys.iter().zip(saved.iter()) {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        };
+        std::env::set_var("LOKI_ENGRAM_TABLE", &dummy_table);
+        std::env::set_var("LOKI_DEEPSEEK_V41_ENGRAM", &dummy_table);
+        std::env::set_var("LOKI_NO_ENGRAM", "1");
+
+        // Ambient env is ignored for non-DeepSeek architectures: no explicit
+        // table reaches the loader and no_engram is not forwarded.
+        let rt = test_runtime_flags();
+        let extras = rt.deepseek_extras_for(&llama);
+        assert!(extras.engram_table.is_none());
+        assert!(!extras.no_engram);
+        // Opening the GGUF without an explicit table succeeds: the ambient env
+        // did not break a non-DeepSeek load.
+        let opened = loki::formats::open_model_with_engram_opt(
+            &llama,
+            &loki::formats::OpenOptions::default(),
+            extras.engram_table.as_deref(),
+            !extras.no_engram,
+        )
+        .unwrap();
+        assert!(opened.engram_companion.is_none());
+
+        // An explicit CLI flag is still forwarded to the loader so it is
+        // rejected for GGUF/HF/Qwen models.
+        let mut explicit = rt.clone();
+        explicit.deepseek_engram_table = Some(dummy_table.clone());
+        let extras = explicit.deepseek_extras_for(&llama);
+        assert_eq!(extras.engram_table.as_deref(), Some(dummy_table.as_path()));
+        let err = loki::formats::open_model_with_engram_opt(
+            &llama,
+            &loki::formats::OpenOptions::default(),
+            extras.engram_table.as_deref(),
+            !extras.no_engram,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("--engram-table") && err.contains("GGUF"),
+            "{err}"
+        );
+
+        // For a DeepSeek-V4.1 main container the ambient env is honored.
+        let extras = rt.deepseek_extras_for(&deepseek);
+        assert_eq!(extras.engram_table.as_deref(), Some(dummy_table.as_path()));
+        assert!(extras.no_engram);
+        assert_eq!(extras.engram_cache_mib, Some(64));
+        assert_eq!(extras.expert_cache_mib, Some(1024));
+        assert_eq!(extras.prefill_chunk, Some(128));
+        assert_eq!(extras.expert_io_threads, Some(4));
+        // The explicit CLI flag takes precedence over the env.
+        let other = dir.join("other-engram.ninfer");
+        explicit.deepseek_engram_table = Some(other.clone());
+        let extras = explicit.deepseek_extras_for(&deepseek);
+        assert_eq!(extras.engram_table.as_deref(), Some(other.as_path()));
+        // LOKI_ENGRAM_TABLE is preferred over LOKI_DEEPSEEK_V41_ENGRAM.
+        std::env::set_var("LOKI_ENGRAM_TABLE", &other);
+        let rt_no_flag = test_runtime_flags();
+        let extras = rt_no_flag.deepseek_extras_for(&deepseek);
+        assert_eq!(extras.engram_table.as_deref(), Some(other.as_path()));
+
+        restore();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
