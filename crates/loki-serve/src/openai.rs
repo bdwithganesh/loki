@@ -184,8 +184,13 @@ pub fn build_chat_messages(req: &ChatCompletionRequest) -> Result<Vec<ChatMessag
             content,
             name: m.name.clone(),
             reasoning_content,
+            reasoning: None,
             tool_calls,
             tool_call_id,
+            recipient: None,
+            end_turn: None,
+            render_timestamp: None,
+            timestamp: None,
         });
     }
     Ok(out)
@@ -204,6 +209,16 @@ pub fn build_chat_options(req: &ChatCompletionRequest) -> ChatOptions {
         extra
             .entry("reasoning_effort".to_string())
             .or_insert_with(|| Value::String(effort.clone()));
+    }
+    // Expose the JSON-schema response format to templates (Muse-Glimmer's
+    // template adds a schema instruction to its system message). Other
+    // response_format variants (text/json_object) stay grammar-only.
+    if let Some(format) = &req.response_format {
+        if format.get("type").and_then(Value::as_str) == Some("json_schema") {
+            extra
+                .entry("response_format".to_string())
+                .or_insert_with(|| format.clone());
+        }
     }
     let enable_thinking = if let Some(flag) = req.enable_thinking {
         Some(flag)
@@ -1039,10 +1054,12 @@ pub async fn chat_completions(
         Err(msg) => return bad_request("invalid_request_error", msg, &rid),
     };
     let opts = build_chat_options(&req);
-    let prompt = match crate::common::render_chat_compat(&engine, &messages, &opts) {
-        Ok(p) => p,
+    let rendered = match crate::common::render_chat_compat_for_generation(&engine, &messages, &opts)
+    {
+        Ok(rendered) => rendered,
         Err(e) => return engine_error(&e, &rid),
     };
+    let prompt = rendered.prompt.clone();
     let prompt_ids = engine.tokenizer().encode_raw(&prompt);
     if prompt_ids.is_empty() {
         return engine_error(&EngineError::EmptyPrompt, &rid);
@@ -1098,6 +1115,7 @@ pub async fn chat_completions(
         prompt_tokens: Some(prompt_ids.clone()),
         params,
         parse_reasoning: true,
+        starts_in_reasoning: rendered.starts_in_reasoning,
         json_constraint,
         logit_bias,
         logprobs: logprobs_top.map(|top| LogprobsConfig { top }),
@@ -1521,6 +1539,7 @@ pub async fn completions(
         prompt_tokens: Some(prompt_ids.clone()),
         params,
         parse_reasoning: false,
+        starts_in_reasoning: false,
         json_constraint: None,
         logit_bias,
         logprobs: logprobs_top.map(|top| LogprobsConfig { top }),
@@ -1704,6 +1723,63 @@ mod tests {
         assert_eq!(opts.enable_thinking, Some(true));
         assert!(opts.tools.is_some());
         assert_eq!(opts.extra.unwrap().get("foo").unwrap(), "bar");
+    }
+
+    #[test]
+    fn response_format_json_schema_is_forwarded_to_template_extra() {
+        let mut req = ChatCompletionRequest::default();
+        let schema = json!({
+            "type": "json_schema",
+            "json_schema": {"name": "out", "schema": {"type": "object", "properties": {"a": {"type": "string"}}}}
+        });
+        req.response_format = Some(schema.clone());
+        let opts = build_chat_options(&req);
+        assert_eq!(
+            opts.extra
+                .as_ref()
+                .and_then(|m| m.get("response_format"))
+                .cloned(),
+            Some(schema)
+        );
+        // text/json_object formats stay grammar-only and are not forwarded.
+        req.response_format = Some(json!({"type": "json_object"}));
+        assert!(build_chat_options(&req)
+            .extra
+            .as_ref()
+            .and_then(|m| m.get("response_format"))
+            .is_none());
+        req.response_format = None;
+        assert!(build_chat_options(&req).extra.is_none());
+    }
+
+    #[test]
+    fn openai_tool_history_string_arguments_render_for_muse_template() {
+        let req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "muse-glimmer",
+            "messages": [
+                {"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": null, "tool_calls": [{
+                    "id": "call_1", "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\":\"Oslo\",\"days\":3}"}
+                }]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "sunny"}
+            ],
+            "tools": [{"type": "function", "function": {
+                "name": "get_weather", "description": "weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }}]
+        }))
+        .unwrap();
+        let messages = build_chat_messages(&req).unwrap();
+        let opts = build_chat_options(&req);
+        let rendered = loki_engine::render_muse_glimmer_template(&messages, &opts)
+            .expect("OpenAI history with JSON-string arguments must render");
+        assert!(rendered.contains(
+            "<|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Oslo</atem:parameter>\n<atem:parameter name=\"days\">3</atem:parameter>"
+        ), "{rendered}");
+        assert!(rendered.contains(
+            "<|start|>tool get_weather<|message|><tool_output name=\"get_weather\">\nsunny\n</tool_output><|eot|>"
+        ), "{rendered}");
     }
 
     #[test]

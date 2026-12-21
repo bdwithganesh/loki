@@ -20,6 +20,16 @@ const GPT2_PATTERN: &str =
 const LLAMA3_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN2_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN4_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// GPT-4o / Llama 4 (o200k) pre-tokenizer: case-aware word runs, 1-3 digit
+/// groups, punctuation runs keeping `/` and newlines, and whitespace.
+const LLAMA4_PATTERN: &str = r"(?:[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*)(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// DeepSeek-V4.1 pre-tokenization: three isolated regex splits applied in
+/// sequence (digits, CJK, general word/punctuation) followed by byte-level BPE.
+pub const DEEPSEEK_V41_DIGITS_PATTERN: &str = r"\p{N}{1,3}";
+pub const DEEPSEEK_V41_CJK_PATTERN: &str =
+    r"[\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}]+";
+pub const DEEPSEEK_V41_MAIN_PATTERN: &str = r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"##;
+
 /// GLM-4 / GLM-5.3-Flash pre-tokenizer: letters (without combining marks),
 /// digits grouped up to three per token, the usual contractions and
 /// punctuation/whitespace runs (identical in structure to the llama-3 regex).
@@ -98,7 +108,7 @@ pub struct Tokenizer {
     /// Normal-token lookup used for BPE merging (excludes control/special tokens).
     merge_ids: HashMap<String, u32>,
     byte_token_ids: [Option<u32>; 256],
-    merge_ranks: HashMap<(String, String), u32>,
+    merge_ranks: HashMap<String, HashMap<String, u32>>,
     specials: Vec<SpecialToken>,
     /// Sequential pre-tokenizer split stages (empty for non-BPE tokenizers).
     pretok: Vec<Regex>,
@@ -279,13 +289,15 @@ impl Tokenizer {
         // Longest match first for greedy special token scanning.
         specials.sort_by(|a, b| b.text.len().cmp(&a.text.len()).then(a.id.cmp(&b.id)));
 
-        let mut merge_ranks = HashMap::new();
+        let mut merge_ranks: HashMap<String, HashMap<String, u32>> = HashMap::new();
         if let Some(merges_val) = gguf.get("tokenizer.ggml.merges") {
             if let Some(merges) = merges_val.as_string_array() {
                 for (rank, m) in merges.iter().enumerate() {
                     if let Some((a, b)) = m.split_once(' ') {
                         merge_ranks
-                            .entry((a.to_string(), b.to_string()))
+                            .entry(a.to_string())
+                            .or_default()
+                            .entry(b.to_string())
                             .or_insert(rank as u32);
                     }
                 }
@@ -300,6 +312,12 @@ impl Tokenizer {
         if kind == ModelKind::Bpe {
             let patterns: &[&str] = match pre_type.as_str() {
                 "minimax-m2" => &[MINIMAX_M2_PATTERN_1, MINIMAX_M2_PATTERN_2],
+                "llama4" | "gpt-4o" | "kanana2" | "talkie" => &[LLAMA4_PATTERN],
+                "deepseek-v41" => &[
+                    DEEPSEEK_V41_DIGITS_PATTERN,
+                    DEEPSEEK_V41_CJK_PATTERN,
+                    DEEPSEEK_V41_MAIN_PATTERN,
+                ],
                 p if p.contains("llama") => &[LLAMA3_PATTERN],
                 p if p.contains("glm4") => &[GLM4_PATTERN],
                 p if p.contains("qwen4") => &[QWEN4_PATTERN],
@@ -600,8 +618,23 @@ impl Tokenizer {
     ) -> Vec<u32> {
         let mut out = Vec::new();
         if add_bos {
+            // Some chat templates (Muse-Glimmer's included) render the BOS
+            // literal themselves; do not prepend a second copy when the text
+            // already starts with the BOS token recognized as a special token.
+            let already_has_bos = parse_special
+                && self.bos_id.is_some_and(|bos| {
+                    // Only recognize the literal when that id is actually a
+                    // special token in this checkpoint; an odd token-type table
+                    // that marks BOS as normal must not suppress BOS insertion.
+                    self.specials.iter().any(|special| special.id == bos)
+                        && self.tokens.get(bos as usize).is_some_and(|bos_text| {
+                            !bos_text.is_empty() && text.starts_with(bos_text.as_str())
+                        })
+                });
             if let Some(b) = self.bos_id {
-                out.push(b);
+                if !already_has_bos {
+                    out.push(b);
+                }
             }
         }
         if text.is_empty() {
@@ -717,7 +750,8 @@ impl Tokenizer {
             for i in 0..syms.len().saturating_sub(1) {
                 if let Some(&rank) = self
                     .merge_ranks
-                    .get(&(syms[i].clone(), syms[i + 1].clone()))
+                    .get(&syms[i])
+                    .and_then(|right| right.get(syms[i + 1].as_str()))
                 {
                     if best.is_none_or(|(br, _)| rank < br) {
                         best = Some((rank, i));
@@ -1434,6 +1468,112 @@ mod tests {
         let a9 = tok.token_to_id(&table[0xA9].to_string()).unwrap();
         assert_eq!(tok.token_bytes(c3, false), &[0xC3]);
         assert_eq!(tok.token_bytes(a9, false), &[0xA9]);
+    }
+
+    /// Hugging Face `Split(Isolated)` semantics: every regex match and every
+    /// non-empty gap between matches becomes its own piece.
+    fn deepseek_split_pieces(pattern: &Regex, text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut last = 0usize;
+        for m in pattern.find_iter(text) {
+            let Ok(m) = m else { break };
+            if m.start() > last {
+                out.push(text[last..m.start()].to_string());
+            }
+            if m.end() > m.start() {
+                out.push(m.as_str().to_string());
+            }
+            last = m.end();
+        }
+        if last < text.len() {
+            out.push(text[last..].to_string());
+        }
+        out
+    }
+
+    #[test]
+    fn deepseek_v41_three_regex_split_sequence() {
+        let digits = Regex::new(DEEPSEEK_V41_DIGITS_PATTERN).unwrap();
+        let cjk = Regex::new(DEEPSEEK_V41_CJK_PATTERN).unwrap();
+        let main = Regex::new(DEEPSEEK_V41_MAIN_PATTERN).unwrap();
+        let text = "Hello, world! 12345 中文";
+        let first = deepseek_split_pieces(&digits, text);
+        // Digits are isolated in runs of at most three.
+        assert_eq!(first, vec!["Hello, world! ", "123", "45", " 中文"]);
+        let mut second = Vec::new();
+        for piece in &first {
+            second.extend(deepseek_split_pieces(&cjk, piece));
+        }
+        assert!(second.contains(&"中文".to_string()));
+        assert!(second.contains(&" ".to_string()));
+        let mut third = Vec::new();
+        for piece in &second {
+            third.extend(deepseek_split_pieces(&main, piece));
+        }
+        assert_eq!(
+            third,
+            vec!["Hello", ",", " world", "!", " ", "123", "45", " ", "中文"]
+        );
+
+        // CJK runs are kept together; digits inside CJK text split off.
+        let cjk_pieces = deepseek_split_pieces(&cjk, "ab中文日本cd");
+        assert_eq!(cjk_pieces, vec!["ab", "中文日本", "cd"]);
+
+        // The general class handles whitespace runs and punctuation runs.
+        let main_pieces = deepseek_split_pieces(&main, "  hello\n\nworld!!  ");
+        assert_eq!(
+            main_pieces,
+            vec![" ", " hello", "\n\n", "world", "!!", "  "]
+        );
+        // Every original byte appears in the pieces in order.
+        for (pattern, source) in [
+            (&digits, text),
+            (&cjk, "ab中文日本cd 123"),
+            (&main, "  hello\n\nworld!!  "),
+        ] {
+            let pieces = deepseek_split_pieces(pattern, source);
+            assert_eq!(pieces.concat(), source);
+        }
+    }
+
+    #[test]
+    fn deepseek_v41_pre_type_roundtrips_and_parses_added_tokens() {
+        // Build a byte-complete tokenizer whose pre_type selects the DeepSeek
+        // sequence, plus one USER_DEFINED added token.
+        let table = gpt2_byte_to_unicode();
+        let mut tokens: Vec<String> = table.iter().map(|c| c.to_string()).collect();
+        let mut types = vec![TOKEN_TYPE_NORMAL as i32; tokens.len()];
+        tokens.push("<｜User｜>".to_string());
+        types.push(TOKEN_TYPE_USER_DEFINED as i32);
+        let mut b = GgufBuilder::new();
+        b.add_metadata("tokenizer.ggml.model", Value::String("gpt2".into()));
+        b.add_metadata("tokenizer.ggml.pre", Value::String("deepseek-v41".into()));
+        b.add_metadata(
+            "tokenizer.ggml.tokens",
+            str_array(&tokens.iter().map(|s| s.as_str()).collect::<Vec<_>>()),
+        );
+        b.add_metadata(
+            "tokenizer.ggml.token_type",
+            Value::Array {
+                ty: 5,
+                values: types.into_iter().map(Value::I32).collect(),
+            },
+        );
+        b.add_metadata("tokenizer.ggml.merges", str_array(&[]));
+        let gguf = GgufFile::from_bytes(b.build().unwrap()).unwrap();
+        let tok = Tokenizer::from_gguf(&gguf).unwrap();
+        assert_eq!(tok.pre_type(), "deepseek-v41");
+        assert_eq!(tok.encode("12345 中文"), tok.encode_ordinary("12345 中文"));
+        let ids = tok.encode("ab<｜User｜>cd");
+        assert_eq!(ids.len(), 5);
+        assert_eq!(ids[2], 256);
+        let decoded = tok.decode(&ids, true);
+        assert_eq!(decoded, "abcd");
+        assert_eq!(tok.decode(&ids, false), "ab<｜User｜>cd");
+        for text in ["Hello, world! 12345 中文", "  hello\n\nworld!!  ", "é 12"] {
+            let ids = tok.encode_ordinary(text);
+            assert_eq!(tok.decode(&ids, true), text);
+        }
     }
 
     #[test]

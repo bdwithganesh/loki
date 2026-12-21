@@ -13,3 +13,6 @@ description = "Loki crate loki-tokenizer"
  serde.workspace = true
  fancy-regex.workspace = true
  unicode-normalization.workspace = true
+
+[dev-dependencies]
+ serde_json.workspace = true

@@ -266,6 +266,17 @@ explicit kwargs win), MiniMax XML/tool/thinking handling and all MIMO2/GLM APIs 
 `\r\n`?`\n` defensively (simulated CRLF working-copy template passed 6/6 GLM tests and the
 real tokenizer/template test).
 
+On the later `feat/muse-glimmer-cpu` merges (`e1903d7`, then `bafca31` adding DeepSeek-V4.1),
+the workspace totals are: `cargo test --workspace` (with `LOKI_MUSE_GLIMMER_MODEL` set) = **953
+passed, 0 failed, 2 ignored** (951 unit/integration + 2 `loki-io` doctests; RTX 4080 zero GPU
+skips); `loki-engine` 566 passed + 1 ignored (467 lib + 1 ignored helper, 14 `deepseek_v41`, 15
+`formats`, 6 `glm5_next`, 6 `glm5_next_config`, 9 `glm5_next_ops`, 5 `glm5_next_real`, 15
+`mimo2`, 10 `minimaxm3`, 12 `muse_glimmer`, 7 `qwen4exp`), `loki-formats` 101, `loki-gguf` 101
++ 1 ignored, `loki-io` 74 + 2 doctests, `loki-serve` 64, `loki-cli` 25, `loki-tokenizer` 16,
+`loki-registry` 4; no-adapter (`LOKI_GPU_ADAPTER=__no_such_adapter__`, env unset, `-- --nocapture`)
+passes the same 953 tests with **118 skip lines** (96 GPU + 22 env-gated, 20 with
+`LOKI_MUSE_GLIMMER_MODEL` set). See `docs/MUSE_GLIMMER_CPU.md` and `docs/PORTING.md`.
+
 CPU-only synthetic tests (always run):
 
 - `tests/glm5_next_config.rs` (6 tests): accepts real-shaped metadata and checks all summary /

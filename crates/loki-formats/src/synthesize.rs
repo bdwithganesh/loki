@@ -130,6 +130,7 @@ pub fn open_hf_model(
         source_bytes,
         materialized_bytes,
         warnings,
+        engram_companion: None,
     })
 }
 

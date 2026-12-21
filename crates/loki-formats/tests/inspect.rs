@@ -350,6 +350,21 @@ fn inspect_gguf_reports_fields_and_loadability() {
 }
 
 #[test]
+fn muse_glimmer_gguf_reports_loadable() {
+    let dir = temp_dir("inspect-muse-glimmer");
+    let path = dir.join("muse-glimmer.gguf");
+    tiny_gguf(&path, "muse-glimmer", true);
+    let report = inspect(&path).unwrap();
+    assert_eq!(report.format, "gguf");
+    assert_eq!(report.architecture.as_deref(), Some("muse-glimmer"));
+    assert!(report.loadable, "hint: {:?}", report.hint);
+    assert!(report.hint.is_none());
+    assert_eq!(report.tensor_count, 1);
+    assert_eq!(architecture_of(&path).as_deref(), Some("muse-glimmer"));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn architecture_of_reads_headers_only() {
     let dir = temp_dir("arch-of");
     // GGUF.
