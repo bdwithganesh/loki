@@ -221,6 +221,11 @@ pub fn deinterleave_halves_order() -> [usize; 32] {
 pub enum LegacyArchitecture {
     /// Canonical Qwen4-35B-A3B layout; loadable through the `qwen4exp` adapter.
     Qwen4exp,
+    /// Canonical DeepSeek-V4.1-Flash text container; loadable through the
+    /// `deepseek_v41` adapter with its Engram companion table.
+    DeepseekV41,
+    /// Component-only DeepSeek-V4.1 Engram table companion container.
+    DeepseekV41Engram,
     /// Text component with an architecture that has no adapter yet.
     UnsupportedText { model_type: String },
     /// No text component (auxiliary component tables only).
@@ -232,9 +237,21 @@ fn is_qwen4_text(arch: Option<&str>, model_type: Option<&str>) -> bool {
     arch == Some("Qwen4ExpForCausalLM") && model_type == Some("qwen4_exp_text")
 }
 
+/// Canonical DeepSeek-V4.1 text architecture marker: both config fields agree.
+fn is_deepseek_v41_text(arch: Option<&str>, model_type: Option<&str>) -> bool {
+    arch == Some("DeepseekV41ForCausalLM") && model_type == Some("deepseek_v41")
+}
+
 /// Classify a parsed container from its component configs only.
 pub fn classify(file: &LegacyV3File) -> LegacyArchitecture {
     let Some(text) = file.component("text") else {
+        if let Some(engram) = file.component("engram") {
+            if engram.architecture.as_deref() == Some("DeepseekV41EngramTable")
+                && engram.model_type.as_deref() == Some("deepseek_v41_engram")
+            {
+                return LegacyArchitecture::DeepseekV41Engram;
+            }
+        }
         let components: Vec<String> = file.components().keys().cloned().collect();
         return LegacyArchitecture::NoTextComponent { components };
     };
@@ -242,6 +259,9 @@ pub fn classify(file: &LegacyV3File) -> LegacyArchitecture {
     let model_type = text.model_type.as_deref();
     if is_qwen4_text(arch, model_type) {
         return LegacyArchitecture::Qwen4exp;
+    }
+    if is_deepseek_v41_text(arch, model_type) {
+        return LegacyArchitecture::DeepseekV41;
     }
     let label = model_type
         .filter(|s| !s.is_empty())
@@ -256,6 +276,9 @@ pub fn classify(file: &LegacyV3File) -> LegacyArchitecture {
 pub fn architecture_label(file: &LegacyV3File) -> Option<String> {
     match classify(file) {
         LegacyArchitecture::Qwen4exp => Some(ARCH.to_string()),
+        LegacyArchitecture::DeepseekV41 => Some(crate::legacy_v3_deepseek::ARCH.to_string()),
+        // Preserve the component architecture label for component-only tables.
+        LegacyArchitecture::DeepseekV41Engram => Some("DeepseekV41EngramTable".to_string()),
         LegacyArchitecture::UnsupportedText { model_type } => Some(model_type),
         LegacyArchitecture::NoTextComponent { .. } => {
             // Auxiliary component table (e.g. an external Engram table).
@@ -2714,11 +2737,18 @@ pub fn analyze_legacy_v3(path: &Path) -> Result<LegacyV3Analysis, FormatError> {
     let file = LegacyV3File::open(path)?;
     match classify(&file) {
         LegacyArchitecture::Qwen4exp => {}
+        LegacyArchitecture::DeepseekV41 => {
+            return Err(FormatError::UnsupportedArchitecture {
+                model_type: crate::legacy_v3_deepseek::ARCH.to_string(),
+                hint: "DeepSeek-V4.1 legacy v3 containers are loaded directly through the deepseek_v41 CPU adapter (with the Engram companion table); legacy v3 -> GGUF conversion is deferred for this two-container model"
+                    .into(),
+            });
+        }
         LegacyArchitecture::UnsupportedText { model_type } => {
             return Err(FormatError::UnsupportedArchitecture {
                 model_type,
                 hint: format!(
-                    "loki inspect {} shows components/resources; this legacy v3 architecture is inspect-only (architecture adapter pending). Direct loading currently supports Qwen4-35B-A3B legacy v3 containers",
+                    "loki inspect {} shows components/resources; this legacy v3 architecture is inspect-only (architecture adapter pending). Direct loading currently supports Qwen4-35B-A3B and DeepSeek-V4.1-Flash legacy v3 containers",
                     path.display()
                 ),
             });
@@ -2732,6 +2762,16 @@ pub fn analyze_legacy_v3(path: &Path) -> Result<LegacyV3Analysis, FormatError> {
                 ),
                 hint: Some(
                     "this container holds auxiliary component tables only; `loki inspect` reports its components and resources"
+                        .into(),
+                ),
+            });
+        }
+        LegacyArchitecture::DeepseekV41Engram => {
+            return Err(FormatError::NotLoadable {
+                format: "legacy_v3".to_string(),
+                reason: "container has no text model component (components: engram)".to_string(),
+                hint: Some(
+                    "this is a DeepSeek-V4.1 Engram table companion container; load the text container and pass this file via --engram-table or place it next to the text container"
                         .into(),
                 ),
             });
@@ -2767,7 +2807,54 @@ pub fn open_legacy_v3(path: &Path, opts: &OpenOptions) -> Result<OpenedModel, Fo
         source_bytes: analysis.source_bytes,
         materialized_bytes,
         warnings: analysis.plan.warnings,
+        engram_companion: None,
     })
+}
+
+/// Open a legacy v3 container, attaching an explicit or auto-discovered
+/// Engram companion table for DeepSeek-V4.1 text containers.
+///
+/// `require_engram == false` performs a degraded DeepSeek-V4.1 load: companion
+/// resolution is skipped entirely (no sibling discovery, header open, mmap or
+/// 345 MB hot-profile scan, and any explicit `engram` path is ignored) so the
+/// runner contributes zeros at Engram layers. Qwen4 containers ignore `engram`.
+pub fn open_legacy_v3_with_engram(
+    path: &Path,
+    opts: &OpenOptions,
+    engram: Option<&Path>,
+    require_engram: bool,
+) -> Result<OpenedModel, FormatError> {
+    // Fast path: non-text / unsupported containers keep their existing errors.
+    let file = LegacyV3File::open(path)?;
+    match classify(&file) {
+        LegacyArchitecture::Qwen4exp => {
+            if let Some(table) = engram {
+                return Err(layout(format!(
+                    "--engram-table {} was given, but {} is a Qwen4 container (Engram tables apply only to DeepSeek-V4.1 containers)",
+                    table.display(),
+                    path.display()
+                )));
+            }
+            open_legacy_v3(path, opts)
+        }
+        LegacyArchitecture::DeepseekV41 => {
+            let table = if require_engram {
+                let dir = path.parent().unwrap_or_else(|| Path::new("."));
+                crate::engram_companion::find_companion_engram(dir, path, &file, engram)?
+            } else {
+                // --no-engram / degraded mode: skip companion resolution
+                // entirely (no open, mmap or hot-profile validation).
+                None
+            };
+            crate::legacy_v3_deepseek::open_deepseek_v41(path, opts, table.as_ref(), require_engram)
+        }
+        other => match analyze_legacy_v3(path) {
+            Err(error) => Err(error),
+            Ok(_) => Err(layout(format!(
+                "legacy v3 container has unsupported classification {other:?}"
+            ))),
+        },
+    }
 }
 
 /// Format a materialized byte count as GiB for warnings/diagnostics.

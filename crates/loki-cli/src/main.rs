@@ -147,6 +147,53 @@ struct Cli {
         default_value_t = DEFAULT_DRAFT_MAX
     )]
     draft_max: usize,
+    /// DeepSeek-V4.1 Engram companion table container path (auto-discovered sibling when omitted; env LOKI_ENGRAM_TABLE and LOKI_DEEPSEEK_V41_ENGRAM are honored only when loading DeepSeek-V4.1).
+    #[arg(
+        long = "engram-table",
+        alias = "engram",
+        global = true,
+        value_name = "PATH"
+    )]
+    engram_table: Option<PathBuf>,
+    /// Disable DeepSeek-V4.1 Engram contributions (degraded zero-contribution text path).
+    #[arg(long = "no-engram", global = true)]
+    no_engram: bool,
+    /// DeepSeek-V4.1 Engram hot-row cache budget in MiB (0 disables the hot-row cache).
+    #[arg(
+        long = "engram-cache-mib",
+        global = true,
+        env = "LOKI_ENGRAM_CACHE_MIB",
+        default_value_t = loki::engine::DEFAULT_DEEPSEEK_V41_ENGRAM_CACHE_MIB,
+        value_name = "MIB"
+    )]
+    engram_cache_mib: u64,
+    /// DeepSeek-V4.1 routed-expert cache budget in MiB (v1 reads routed experts via mmap demand paging; budget is recorded/reported).
+    #[arg(
+        long = "expert-cache-mib",
+        global = true,
+        env = "LOKI_EXPERT_CACHE_MIB",
+        default_value_t = loki::engine::DEFAULT_DEEPSEEK_V41_EXPERT_CACHE_MIB,
+        value_name = "MIB"
+    )]
+    expert_cache_mib: u64,
+    /// DeepSeek-V4.1 prefill chunk size in tokens.
+    #[arg(
+        long = "prefill-chunk",
+        global = true,
+        env = "LOKI_PREFILL_CHUNK",
+        default_value_t = loki::engine::DEFAULT_DEEPSEEK_V41_PREFILL_CHUNK,
+        value_name = "N"
+    )]
+    prefill_chunk: usize,
+    /// DeepSeek-V4.1 expert I/O worker count (v1 mmap path; recorded/reported).
+    #[arg(
+        long = "expert-io-threads",
+        global = true,
+        env = "LOKI_EXPERT_IO_THREADS",
+        default_value_t = loki::engine::DEFAULT_DEEPSEEK_V41_EXPERT_IO_THREADS,
+        value_name = "N"
+    )]
+    expert_io_threads: usize,
     #[command(subcommand)]
     command: Commands,
 }
@@ -247,6 +294,64 @@ struct RuntimeFlags {
     moe_fast_path: MoeFastPath,
     max_materialize_bytes: Option<u64>,
     spec: SpecArgs,
+    /// DeepSeek-V4.1 Engram companion path (explicit or env).
+    deepseek_engram_table: Option<PathBuf>,
+    deepseek_no_engram: bool,
+    deepseek_engram_cache_mib: u64,
+    deepseek_expert_cache_mib: u64,
+    deepseek_prefill_chunk: usize,
+    deepseek_expert_io_threads: usize,
+}
+
+fn nonempty_env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn truthy_env(key: &str) -> bool {
+    std::env::var(key)
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+impl RuntimeFlags {
+    /// DeepSeek-V4.1 load extras for `path`.
+    ///
+    /// Ambient Engram environment variables (`LOKI_ENGRAM_TABLE`,
+    /// `LOKI_DEEPSEEK_V41_ENGRAM`, `LOKI_NO_ENGRAM`) are honored only for a
+    /// DeepSeek-V4.1 main container; for every other architecture they are
+    /// ignored silently so e.g. `LOKI_ENGRAM_TABLE` in the environment cannot
+    /// break GGUF/HF/Qwen4 loads. An explicit `--engram-table` flag is still
+    /// forwarded to the engine for other architectures so the loader rejects
+    /// that explicit misuse with a clear error.
+    fn deepseek_extras_for(&self, path: &Path) -> loki::engine::DeepSeekLoadExtras {
+        let is_deepseek = loki::formats::architecture_of(path).as_deref() == Some("deepseek_v41");
+        let (engram_table, no_engram) = if is_deepseek {
+            let table = self
+                .deepseek_engram_table
+                .clone()
+                .or_else(|| nonempty_env_path("LOKI_ENGRAM_TABLE"))
+                .or_else(|| nonempty_env_path("LOKI_DEEPSEEK_V41_ENGRAM"));
+            let no_engram = self.deepseek_no_engram || truthy_env("LOKI_NO_ENGRAM");
+            (table, no_engram)
+        } else {
+            (self.deepseek_engram_table.clone(), false)
+        };
+        loki::engine::DeepSeekLoadExtras {
+            engram_table,
+            engram_cache_mib: Some(self.deepseek_engram_cache_mib),
+            expert_cache_mib: Some(self.deepseek_expert_cache_mib),
+            no_engram,
+            prefill_chunk: Some(self.deepseek_prefill_chunk),
+            expert_io_threads: Some(self.deepseek_expert_io_threads),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -521,6 +626,9 @@ struct RunArgs {
     /// Disable thinking mode for chat templates that support it.
     #[arg(long)]
     no_thinking: bool,
+    /// Enable thinking mode explicitly (default follows the chat template).
+    #[arg(long, conflicts_with = "no_thinking")]
+    thinking: bool,
     /// Do not split  reasoning from content (raw output).
     #[arg(long)]
     raw: bool,
@@ -654,6 +762,9 @@ struct ChatArgs {
     ctx_size: Option<usize>,
     #[arg(long)]
     no_thinking: bool,
+    /// Enable thinking mode explicitly (default follows the chat template).
+    #[arg(long, conflicts_with = "no_thinking")]
+    thinking: bool,
     #[command(flatten)]
     sampling: SamplingArgs,
 }
@@ -673,6 +784,9 @@ struct BenchArgs {
     /// Disable thinking mode for chat templates that support it.
     #[arg(long)]
     no_thinking: bool,
+    /// Enable thinking mode explicitly (default follows the chat template).
+    #[arg(long, conflicts_with = "no_thinking")]
+    thinking: bool,
     #[arg(long, default_value_t = 64)]
     max_tokens: usize,
     #[arg(long, alias = "max-context")]
@@ -829,7 +943,10 @@ fn resolve_model(arg: &str, models_dir: &Path) -> Result<PathBuf> {
 
 fn cpu_only_arch_name(arch: Option<&str>) -> Option<&str> {
     match arch {
-        Some(arch @ ("qwen4exp" | "minimaxm31_sakura" | "glm5-next")) => Some(arch),
+        Some(
+            arch @ ("qwen4exp" | "minimaxm31_sakura" | "glm5-next" | "muse-glimmer"
+            | "deepseek_v41"),
+        ) => Some(arch),
         _ => None,
     }
 }
@@ -846,9 +963,10 @@ fn explicit_gpu_layers_guard(arch: Option<&str>, explicit: bool, layers: GpuLaye
 }
 
 /// Reject explicit GPU-layer requests for CPU-only architectures
-/// (`qwen4exp`, `minimaxm31_sakura`, `glm5-next`) at the CLI boundary, where
-/// the implicit all-layers default is distinguishable from a flag. `mimo2`
-/// implements a GPU/hybrid backend and accepts explicit GPU-layer requests.
+/// (`qwen4exp`, `minimaxm31_sakura`, `glm5-next`, `muse-glimmer`, `deepseek_v41`) at the
+/// CLI boundary, where the implicit all-layers default is distinguishable from a flag.
+/// `mimo2` implements a GPU/hybrid backend and accepts explicit GPU-layer requests.
+/// (Once the Qwen4 GPU backend merges, remove `qwen4exp` from this guard.)
 fn reject_explicit_gpu_layers_for_cpu_only(
     path: &Path,
     layers: GpuLayers,
@@ -867,7 +985,8 @@ fn load_model(path: &Path, ctx: Option<usize>, rt: RuntimeFlags, announce: bool)
         eprintln!("Loading {} ...", path.display());
     }
     let t = Instant::now();
-    let engine = Engine::load(
+    let extras = rt.deepseek_extras_for(path);
+    let engine = Engine::load_with_engram(
         path,
         EngineOptions {
             context_size: ctx,
@@ -890,6 +1009,7 @@ fn load_model(path: &Path, ctx: Option<usize>, rt: RuntimeFlags, announce: bool)
             moe_fast_path: rt.moe_fast_path,
             max_materialize_bytes: rt.max_materialize_bytes,
         },
+        &extras,
     )
     .with_context(|| format!("failed to load {}", path.display()))?;
     for warning in &engine.info().warnings {
@@ -1009,13 +1129,19 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     };
     let chat_opts = ChatOptions {
         add_generation_prompt: true,
-        enable_thinking: if args.no_thinking { Some(false) } else { None },
+        enable_thinking: if args.no_thinking {
+            Some(false)
+        } else if args.thinking {
+            Some(true)
+        } else {
+            None
+        },
         template,
         tools: None,
         extra: None,
     };
 
-    let prompt = if let Some(messages_json) = &args.messages {
+    let (prompt, starts_in_reasoning) = if let Some(messages_json) = &args.messages {
         let mut msgs: Vec<ChatMessage> = serde_json::from_str(messages_json)
             .context("--messages must be a JSON array of {role, content} objects")?;
         if let Some(system) = &args.system {
@@ -1023,7 +1149,8 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
                 msgs.insert(0, ChatMessage::new("system", system.clone()));
             }
         }
-        engine.render_chat(&msgs, &chat_opts)?
+        let rendered = engine.render_chat_for_generation(&msgs, &chat_opts)?;
+        (rendered.prompt, rendered.starts_in_reasoning)
     } else if let Some(prompt) = &args.prompt {
         if args.system.is_some() || args.chat_template.is_some() {
             let mut msgs = Vec::new();
@@ -1033,9 +1160,12 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
                 }
             }
             msgs.push(ChatMessage::new("user", prompt.clone()));
-            engine.render_chat(&msgs, &chat_opts)?
+            let rendered = engine.render_chat_for_generation(&msgs, &chat_opts)?;
+            (rendered.prompt, rendered.starts_in_reasoning)
         } else {
-            prompt.clone()
+            // A raw completion prompt is not a chat header, even if it ends
+            // with a literal `<think>` string.
+            (prompt.clone(), false)
         }
     } else {
         bail!("provide --prompt or --messages");
@@ -1046,6 +1176,7 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
         prompt_tokens: None,
         params,
         parse_reasoning: !args.raw,
+        starts_in_reasoning: starts_in_reasoning && !args.raw,
         json_constraint: None,
         logit_bias: Vec::new(),
         logprobs: None,
@@ -1058,6 +1189,7 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
 async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
     reject_explicit_gpu_layers_for_cpu_only(&path, rt.gpu_layers, rt.gpu_layers_explicit)?;
+    let deepseek = rt.deepseek_extras_for(&path);
     let config = ServerConfig {
         host: args.host,
         port: args.port,
@@ -1083,6 +1215,7 @@ async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Resu
         moe_expert_format: rt.moe_expert_format,
         moe_fast_path: rt.moe_fast_path,
         max_materialize_bytes: rt.max_materialize_bytes,
+        deepseek,
     };
     serve::serve(config).await
 }
@@ -1386,7 +1519,13 @@ fn cmd_chat(args: ChatArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let params = args.sampling.to_params()?;
     let opts = ChatOptions {
         add_generation_prompt: true,
-        enable_thinking: if args.no_thinking { Some(false) } else { None },
+        enable_thinking: if args.no_thinking {
+            Some(false)
+        } else if args.thinking {
+            Some(true)
+        } else {
+            None
+        },
         ..ChatOptions::default()
     };
     let mut messages: Vec<ChatMessage> = Vec::new();
@@ -1419,7 +1558,7 @@ fn cmd_chat(args: ChatArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
             _ => {}
         }
         messages.push(ChatMessage::new("user", input.to_string()));
-        let rendered = match engine.render_chat(&messages, &opts) {
+        let rendered = match engine.render_chat_for_generation(&messages, &opts) {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("chat template error: {e}");
@@ -1427,7 +1566,7 @@ fn cmd_chat(args: ChatArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
                 continue;
             }
         };
-        let prompt_ids = engine.tokenizer().encode_raw(&rendered);
+        let prompt_ids = engine.tokenizer().encode_raw(&rendered.prompt);
         if prompt_ids.len() > engine.info().context_capacity {
             eprintln!(
                 "context limit reached ({} prompt tokens > capacity {})",
@@ -1438,10 +1577,11 @@ fn cmd_chat(args: ChatArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
             continue;
         }
         let req = GenerateRequest {
-            prompt: rendered,
+            prompt: rendered.prompt,
             prompt_tokens: Some(prompt_ids),
             params: params.clone(),
             parse_reasoning: true,
+            starts_in_reasoning: rendered.starts_in_reasoning,
             json_constraint: None,
             logit_bias: Vec::new(),
             logprobs: None,
@@ -1476,7 +1616,13 @@ fn cmd_bench(args: BenchArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()>
     params.validate()?;
     let chat_opts = ChatOptions {
         add_generation_prompt: true,
-        enable_thinking: if args.no_thinking { Some(false) } else { None },
+        enable_thinking: if args.no_thinking {
+            Some(false)
+        } else if args.thinking {
+            Some(true)
+        } else {
+            None
+        },
         template: None,
         tools: None,
         extra: None,
@@ -1509,6 +1655,7 @@ fn cmd_bench(args: BenchArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()>
             prompt_tokens: None,
             params: params.clone(),
             parse_reasoning: false,
+            starts_in_reasoning: false,
             json_constraint: None,
             logit_bias: Vec::new(),
             logprobs: None,
@@ -1713,6 +1860,12 @@ async fn main() -> Result<()> {
         moe_fast_path: cli.moe_fast_path.into(),
         max_materialize_bytes: cli.max_materialize_mib,
         spec: SpecArgs::off(),
+        deepseek_engram_table: cli.engram_table,
+        deepseek_no_engram: cli.no_engram,
+        deepseek_engram_cache_mib: cli.engram_cache_mib,
+        deepseek_expert_cache_mib: cli.expert_cache_mib,
+        deepseek_prefill_chunk: cli.prefill_chunk,
+        deepseek_expert_io_threads: cli.expert_io_threads,
     };
     // Speculative flags are only validated/resolved for commands that load a
     // model for generation, so e.g. `loki --speculative draft models` still
@@ -2232,7 +2385,13 @@ mod tests {
 
     #[test]
     fn explicit_gpu_layers_guard_rejects_cpu_only_architectures() {
-        for arch in ["qwen4exp", "minimaxm31_sakura", "glm5-next"] {
+        for arch in [
+            "qwen4exp",
+            "minimaxm31_sakura",
+            "glm5-next",
+            "muse-glimmer",
+            "deepseek_v41",
+        ] {
             for layers in [GpuLayers::All, GpuLayers::Auto, GpuLayers::Fixed(4)] {
                 let err = explicit_gpu_layers_guard(Some(arch), true, layers)
                     .expect_err("explicit GPU layer request must be rejected");
@@ -2250,5 +2409,206 @@ mod tests {
         assert_eq!(cpu_only_arch_name(Some("mimo2")), None);
         assert_eq!(cpu_only_arch_name(Some("llama")), None);
         assert_eq!(cpu_only_arch_name(None), None);
+    }
+
+    fn test_runtime_flags() -> RuntimeFlags {
+        RuntimeFlags {
+            device: Device::Cpu,
+            gpu_weights: GpuWeightFormat::F16,
+            gpu_layers: GpuLayers::Fixed(0),
+            gpu_layers_explicit: false,
+            kv_type: KvCacheType::F16,
+            vram_budget_mib: None,
+            kv_page_dir: None,
+            kv_pool_mib: None,
+            kv_page_kib: None,
+            moe_expert_cache_mib: None,
+            moe_expert_format: MoeExpertFormat::Auto,
+            moe_fast_path: MoeFastPath::Auto,
+            max_materialize_bytes: None,
+            spec: SpecArgs::off(),
+            deepseek_engram_table: None,
+            deepseek_no_engram: false,
+            deepseek_engram_cache_mib: 64,
+            deepseek_expert_cache_mib: 1024,
+            deepseek_prefill_chunk: 128,
+            deepseek_expert_io_threads: 4,
+        }
+    }
+
+    fn tiny_legacy_header(text_config: serde_json::Value) -> Vec<u8> {
+        let payload = [0u8; 16];
+        let meta = serde_json::json!({
+            "components": {"text": {"config": text_config, "resources": {}}},
+            "objects": [], "bindings": {},
+            "files": [{"path": null, "payload_bytes": payload.len()}]
+        });
+        let json = meta.to_string();
+        let payload_start = (32 + json.len() + 4095) & !4095;
+        let mut out = Vec::with_capacity(payload_start + payload.len());
+        out.extend_from_slice(b"NINFER\0\x03");
+        out.extend_from_slice(&(json.len() as u64).to_le_bytes());
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(json.as_bytes());
+        out.resize(payload_start, 0);
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    #[test]
+    fn deepseek_env_vars_only_apply_to_deepseek_v41_models() {
+        let dir = std::env::temp_dir().join(format!(
+            "loki-cli-ds-env-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let llama = dir.join("llama.gguf");
+        let mut b = loki::gguf::GgufBuilder::new();
+        b.add_metadata(
+            "general.architecture",
+            loki::gguf::Value::String("llama".into()),
+        );
+        std::fs::write(&llama, b.build().unwrap()).unwrap();
+        assert_eq!(
+            loki::formats::architecture_of(&llama).as_deref(),
+            Some("llama")
+        );
+        let deepseek = dir.join("deepseek.ninfer");
+        std::fs::write(
+            &deepseek,
+            tiny_legacy_header(serde_json::json!({
+                "architectures": ["DeepseekV41ForCausalLM"],
+                "model_type": "deepseek_v41"
+            })),
+        )
+        .unwrap();
+        assert_eq!(
+            loki::formats::architecture_of(&deepseek).as_deref(),
+            Some("deepseek_v41")
+        );
+        let dummy_table = dir.join("engram.ninfer");
+        std::fs::write(&dummy_table, b"not opened").unwrap();
+
+        let keys = [
+            "LOKI_ENGRAM_TABLE",
+            "LOKI_DEEPSEEK_V41_ENGRAM",
+            "LOKI_NO_ENGRAM",
+        ];
+        let saved: Vec<Option<std::ffi::OsString>> =
+            keys.iter().map(|k| std::env::var_os(k)).collect();
+        let restore = || {
+            for (k, v) in keys.iter().zip(saved.iter()) {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        };
+        std::env::set_var("LOKI_ENGRAM_TABLE", &dummy_table);
+        std::env::set_var("LOKI_DEEPSEEK_V41_ENGRAM", &dummy_table);
+        std::env::set_var("LOKI_NO_ENGRAM", "1");
+
+        // Ambient env is ignored for non-DeepSeek architectures: no explicit
+        // table reaches the loader and no_engram is not forwarded.
+        let rt = test_runtime_flags();
+        let extras = rt.deepseek_extras_for(&llama);
+        assert!(extras.engram_table.is_none());
+        assert!(!extras.no_engram);
+        // Opening the GGUF without an explicit table succeeds: the ambient env
+        // did not break a non-DeepSeek load.
+        let opened = loki::formats::open_model_with_engram_opt(
+            &llama,
+            &loki::formats::OpenOptions::default(),
+            extras.engram_table.as_deref(),
+            !extras.no_engram,
+        )
+        .unwrap();
+        assert!(opened.engram_companion.is_none());
+
+        // An explicit CLI flag is still forwarded to the loader so it is
+        // rejected for GGUF/HF/Qwen models.
+        let mut explicit = rt.clone();
+        explicit.deepseek_engram_table = Some(dummy_table.clone());
+        let extras = explicit.deepseek_extras_for(&llama);
+        assert_eq!(extras.engram_table.as_deref(), Some(dummy_table.as_path()));
+        let err = loki::formats::open_model_with_engram_opt(
+            &llama,
+            &loki::formats::OpenOptions::default(),
+            extras.engram_table.as_deref(),
+            !extras.no_engram,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("--engram-table") && err.contains("GGUF"),
+            "{err}"
+        );
+
+        // For a DeepSeek-V4.1 main container the ambient env is honored.
+        let extras = rt.deepseek_extras_for(&deepseek);
+        assert_eq!(extras.engram_table.as_deref(), Some(dummy_table.as_path()));
+        assert!(extras.no_engram);
+        assert_eq!(extras.engram_cache_mib, Some(64));
+        assert_eq!(extras.expert_cache_mib, Some(1024));
+        assert_eq!(extras.prefill_chunk, Some(128));
+        assert_eq!(extras.expert_io_threads, Some(4));
+        // The explicit CLI flag takes precedence over the env.
+        let other = dir.join("other-engram.ninfer");
+        explicit.deepseek_engram_table = Some(other.clone());
+        let extras = explicit.deepseek_extras_for(&deepseek);
+        assert_eq!(extras.engram_table.as_deref(), Some(other.as_path()));
+        // LOKI_ENGRAM_TABLE is preferred over LOKI_DEEPSEEK_V41_ENGRAM.
+        std::env::set_var("LOKI_ENGRAM_TABLE", &other);
+        let rt_no_flag = test_runtime_flags();
+        let extras = rt_no_flag.deepseek_extras_for(&deepseek);
+        assert_eq!(extras.engram_table.as_deref(), Some(other.as_path()));
+
+        restore();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deepseek_v41_cli_flags_parse_and_resolve_extras() {
+        let cli = Cli::try_parse_from([
+            "loki",
+            "--engram-table",
+            "engram.ninfer",
+            "--no-engram",
+            "--engram-cache-mib",
+            "64",
+            "--expert-cache-mib",
+            "1024",
+            "--prefill-chunk",
+            "128",
+            "--expert-io-threads",
+            "4",
+            "run",
+            "model.ninfer",
+            "--prompt",
+            "hi",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.engram_table.as_deref(),
+            Some(Path::new("engram.ninfer"))
+        );
+        assert!(cli.no_engram);
+        assert_eq!(cli.engram_cache_mib, 64);
+        assert_eq!(cli.expert_cache_mib, 1024);
+        assert_eq!(cli.prefill_chunk, 128);
+        assert_eq!(cli.expert_io_threads, 4);
+
+        let defaults =
+            Cli::try_parse_from(["loki", "run", "model.ninfer", "--prompt", "hi"]).unwrap();
+        assert_eq!(defaults.engram_table, None);
+        assert!(!defaults.no_engram);
+        assert_eq!(defaults.engram_cache_mib, 2048);
+        assert_eq!(defaults.expert_cache_mib, 57_344);
+        assert_eq!(defaults.prefill_chunk, 512);
+        assert_eq!(defaults.expert_io_threads, 8);
     }
 }

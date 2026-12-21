@@ -1241,6 +1241,7 @@ pub async fn completion(
         prompt_tokens: Some(prompt_ids.clone()),
         params: params.clone(),
         parse_reasoning: false,
+        starts_in_reasoning: false,
         json_constraint: None,
         logit_bias: Vec::new(),
         logprobs: None,

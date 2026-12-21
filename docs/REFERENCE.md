@@ -13,7 +13,9 @@ Hugging Face **SafeTensors** and **PyTorch `.bin`** checkpoints (single file, in
 model directory with `config.json` + tokenizer files) directly for
 `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral` via a read-only virtual GGUF view
 (`loki-formats`), plus canonical Qwen4-35B-A3B **legacy v3 containers** (`.ninfer`) directly for
-`qwen4exp`. `loki convert` streams those checkpoints (and split GGUF shard sets, merged into one
+`qwen4exp`, and GGUF checkpoints directly for `muse-glimmer` (Muse-Glimmer 1.5 30B
+dense text, CPU-only text backend) and `mimo2` (hybrid sliding-window/full-attention MoE,
+CPU backend). `loki convert` streams those checkpoints (and split GGUF shard sets, merged into one
 single-file GGUF) into canonical GGUF; `loki inspect`
 also summarizes legacy GGML and ONNX files (inspect-only), legacy v3 containers for other
 architectures (inspect-only), split GGUF shard sets whose architecture adapter is still pending
@@ -511,17 +513,25 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   GGUF-only; CPU backend and full-GPU/hybrid prefix backend; see the `mimo2` note below and
   [docs/MIMO2_CPU.md](MIMO2_CPU.md) / [docs/MIMO2_GPU.md](MIMO2_GPU.md)), `glm5-next` (GLM-5.3-Flash, CPU backend only, split
   GGUF shard sets; see the GLM5-next note below and [docs/GLM5_NEXT_CPU.md](GLM5_NEXT_CPU.md)),
-  and `minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU backend only, split GGUF shard sets; see the
-  MiniMax-M3 note below and [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md)).
-- **Tokenizers:** GPT-2 byte-level BPE (with GPT-2 / Llama-3 / Llama-4 / Qwen / GLM-4
-  pre-tokenizer patterns) and `minimax-m2` two-stage patterns + optional NFC, and SentencePiece
-  (`llama`) vocabularies, including streaming UTF-8-safe decode.
+  `minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU backend only, split GGUF shard sets; see the
+  MiniMax-M3 note below and [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md)), `deepseek_v41`
+  (DeepSeek-V4.1-Flash-1214 from legacy v3 `.ninfer` main + Engram companion containers, CPU
+  backend only; see the `deepseek_v41` note below and
+  [docs/DEEPSEEK_V41_CPU.md](DEEPSEEK_V41_CPU.md)), and `muse-glimmer` (Muse-Glimmer 1.5 30B
+  dense text, CPU backend only; see [docs/MUSE_GLIMMER_CPU.md](MUSE_GLIMMER_CPU.md)).
+- **Tokenizers:** GPT-2 byte-level BPE (with GPT-2 / Llama-3 / Llama-4/GPT-4o `llama4` / Qwen
+  / GLM-4 / DeepSeek-V4.1 three-stage pre-tokenizer patterns) and `minimax-m2` two-stage patterns
+  + optional NFC (plus BOS-literal dedup for templates that render BOS themselves), and
+  SentencePiece (`llama`) vocabularies, including streaming UTF-8-safe decode.
 - **Chat:** minijinja chat templates embedded in the GGUF (ChatML fallback) with a Python
   `json.dumps`-compatible `tojson` filter (arch-aware MiniMax default, explicit kwargs win) and
-  loop controls, native rendering for the Qwen4, GLM-5.3-Flash and MiniMax templates,
-  `ThinkParser` reasoning parsing for `...` and `<mm:think>...</mm:think>` output (plus
-  GLM-5.3-Flash chat streams that begin inside an open reasoning block), MiniMax XML tool-call
-  parsing, and tool definitions passed to templates.
+  loop controls, native rendering for the Qwen4, GLM-5.3-Flash, MiniMax and Muse-Glimmer
+  `<|start|>`/`to=RECIPIENT` templates (Muse: reasoning strengths, no-thinking mode,
+  tools/ATEM markup, `response_format`), Python method-callback mapping `.items()`/string methods
+  without template rewriting, `ThinkParser` reasoning parsing for `...`, `<mm:think>...</mm:think>`
+  and chat-gated initial reasoning (DeepSeek-V4.1 ` thinking`, GLM open thinking token), MiniMax
+  XML tool-call parsing, and tool definitions passed to templates. Muse-Glimmer ATEM output
+  parsing is deferred (raw markup is decoded).
 - **Tool calling (Qwen/Hermes `<tool_call>` markup):** parses generated
   `<tool_call>{"name": "...", "arguments": {...}}</tool_call>` blocks (one or more calls, pretty or
   compact JSON, nested braces, escaped quotes; malformed blocks stay literal text) into OpenAI
@@ -653,6 +663,29 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   deferred and rejected with clear `UnsupportedFeature` errors. Verification results, measured
   CPU throughput and the documented near-tie divergence are in
   [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md).
+- **Muse-Glimmer 1.5 30B (`muse-glimmer`, dense text) CPU backend:** strict validation of the 14
+  required `muse-glimmer.*` architecture keys plus tokenizer metadata (`gpt2`, `llama4`, token
+  array length) and the exact `3 + 14 * 52 = 731`-tensor inventory (names/shapes/F32 norms,
+  supported quantized matrix types, full-file byte ranges; unknown `muse-glimmer.*` rejected,
+  optional `atomic.*`/`quantize.*` ignored). 52 blocks: 39 sliding-window attention layers
+  (window 2,048, interleaved RoPE theta 500k in stored GGUF layout) and 13 full-attention NoPE
+  layers at 3, 7, ..., 51; GQA 32 query / 2 KV heads × 128, per-head QK scaleless RMSNorm with
+  stored 3.87/1.0 gains, sigmoid attention gate, centered RMSNorm gains stored as `1+w`, post
+  norms eps 1e-8, SwiGLU FFN, untied head with logit scale 0.1961161345243454 then 20·tanh
+  softcap. The CPU runner uses f32 activations/residual/KV with bounded sliding rings
+  (`min(capacity, 2048+64)` rows per sliding layer) and safe rewind; a refused far rewind falls
+  back to a full prefill. `ModelInfo.muse_glimmer` summarizes geometry; `kv_type` is `f32`;
+  backend label is `cpu (muse-glimmer)`. The `llama4` pre-tokenizer, BOS-literal dedup, EOS
+  200001 + EOT 200008 stops (EOM 200007 is not a stop), and a native renderer for the embedded
+  Muse-Glimmer chat template (reasoning strength 8/32/256/512 with `minimal`/`max` aliases,
+  no-thinking level 8 with closed empty `to=self` message, system rewrite, tools/ATEM/namespaces,
+  `response_format`, escaping, tool results) are implemented. GPU/hybrid execution, vision
+  `mmproj`, DFlash2 drafting/speculation, paged KV, snapshots/persistent caches, int8/F16 KV,
+  HF SafeTensors/PyTorch mapping and the native ATEM output parser are deferred; explicit
+  `--gpu-layers all|auto|N>0` is rejected by the CLI guard. Verification details, tiny-model HF
+  parity, measured real-artifact timings (`loki inspect` 1.37 s, `loki info` 1.66 s, 166-token
+  chat prompt greedy 63.9 s first / 2.9 s cached, raw prompt returns `Paris` at 3.78 tok/s
+  decode) and gated tests are in [docs/MUSE_GLIMMER_CPU.md](MUSE_GLIMMER_CPU.md).
 - **`mimo2` (hybrid sliding-window/full-attention MoE) CPU + GPU/hybrid backend:** strict validation of 32
   required metadata keys (22 `mimo2.*` architecture keys, 8 tokenizer keys + `general.architecture`/
   `general.type`; optional `general.name`/`file_type`/`quantization_version` and optional
@@ -734,6 +767,53 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   absorption + sparse indexer selection + MoE router/8 experts, dense MLP, final norm/head;
   max abs <= 8.6e-6, top-20 head ids identical), `[gMASK]` raw-prompt diagnosis, state-size
   formulas and measured CPU timings are in [docs/GLM5_NEXT_CPU.md](GLM5_NEXT_CPU.md).
+- **DeepSeek-V4.1-Flash-1214 (`deepseek_v41`) CPU backend:** legacy v3 text container
+  (`DeepseekV41ForCausalLM`/`deepseek_v41`) plus an externally attached Engram table companion
+  (`DeepseekV41EngramTable`/`deepseek_v41_engram`, IQ4_NL 768,022,850 rows x 256, `NFNGHOT1`
+  hot profile) synthesize one read-only virtual GGUF over two mmaps: 1037 consumed bindings
+  (962 text + 75 inert DSpark) + 2 virtual Engram tensors = 1039 tensors, 0 bytes materialized,
+  299 vision bindings ignored. Container/engine validation enforces canonical geometry (40
+  layers, hidden 5120, vocab 129,280, 64 heads x 512 with rope tail 64, q/o LoRA 1280/1024 with
+  8 groups, window 128, ratios `[0,0,2x18,1x20]`, KV sources 2/8/14/20, index sources
+  2/8/14/20/24/28/32/36, candidate source 20 / 2048 blocks of 8, indexer 32x128 top-512, 384
+  experts top-6 + shared, mHC 4 streams / 20 Sinkhorn iterations, Engram layers 1/14 with
+  validated primes/offsets/multipliers summing to 384,006,168 + 384,016,682 rows, RoPE theta
+  10000 / compressed 160000 YaRN 16x) and rejects unknown config keys or `engram_max_ngram_size=0`
+  even with `engram_layer_ids: []`. Companion resolution validates `engram/table`
+  shape/type/bytes and the `NFNGHOT1` profile, collects all valid matching siblings (more than one
+  is an ambiguity error naming candidates), requires the companion `table_sha256` to match when
+  declared by the main container (missing/mismatched rejected; the real pair shares digest
+  `7deeffdb...267407e`), and carries the validated `EngramCompanionInfo` in
+  `OpenedModel.engram_companion` so the hot-profile scan runs once. `--no-engram` skips companion
+  discovery/validation entirely (even an explicit path); ambient `LOKI_ENGRAM_TABLE`/
+  `LOKI_DEEPSEEK_V41_ENGRAM`/`LOKI_NO_ENGRAM` apply only to DeepSeek-V4.1 mains (explicit
+  `--engram-table` on GGUF/Qwen4 still errors). The CPU runner implements mHC Sinkhorn blocks with
+  identity layer-0 `pre_mix` reset on every token, sparse compressed attention (ratio 1/2
+  compressors, shared latent KV sources, FP8 window KV, FP4 compressed/index keys), two-level
+  indexer + candidate-block prefilter + top-k reuse, attention sinks, grouped FP8 output
+  projection, sqrt-softplus top-6 MoE with clamps and shared expert, Engram hash/lookup/gate at
+  layers 1/14 with a raw hot-row cache (default 2048 MiB budget; exact fallible reservation,
+  clamped to table rows/`u32::MAX`, FIFO slot reuse), and f32 latent slot state with no
+  persistent `pre_mix` (~61.3 MiB at 8192). `Engine::load_with_engram(path, options,
+  &DeepSeekLoadExtras { engram_table, engram_cache_mib, expert_cache_mib, no_engram,
+  prefill_chunk, expert_io_threads })` keeps `EngineOptions` unchanged; `KvCacheType::F32` is
+  reported internally (`kv_type="f32"`, label `f32 (latent)`; default `--kv-type f16` accepted,
+  int8 rejected). CLI adds `--engram-table`/`LOKI_ENGRAM_TABLE`/`LOKI_DEEPSEEK_V41_ENGRAM`,
+  `--no-engram`, `--engram-cache-mib`, `--expert-cache-mib`, `--prefill-chunk`,
+  `--expert-io-threads` (expert budget/threads are recorded only in v1: routed experts use mmap
+  demand paging). `loki info` adds a `deepseek_v41` summary. Chat uses generic minijinja
+  rendering with shared Python `tojson` semantics and a generic unknown-method callback for
+  mapping `.items()`/Python string methods (no textual template rewrite; literal `.items()`
+  preserved); `Engine::render_chat_for_generation` returns `RenderedChat { prompt,
+  starts_in_reasoning }` and chat callers propagate that flag into
+  `GenerateRequest.starts_in_reasoning` (raw prompts ending literal `<think>` stay content-only).
+  `loki inspect` on a standalone companion validates its table/hot profile and keeps
+  `loadable: false`. `--device gpu`, explicit `--gpu-layers all|auto|N>0`, `--kv-type int8`,
+  paged KV, `--prompt-cache-dir`/snapshots, speculative/DSpark options, GPU MoE/VRAM flags and
+  vision are deferred and rejected; `loki convert` rejects DeepSeek-V4.1 with a two-container
+  hint. Verification results, post-fix real output (` Paris. The capital` for the France prompt,
+  greedy 4 tokens; `[11111, 16]` -> `" Paris."` pinned for 2 tokens; warm demand-paging timings)
+  and limits are in [docs/DEEPSEEK_V41_CPU.md](DEEPSEEK_V41_CPU.md).
 - **MiniMax-M3.1-Flash (`minimaxm31_sakura`) CPU backend:** strict validation of the 25
   `minimax-m3.*` keys (unknown keys rejected) and the 1188-tensor layout of the real 5-shard
   Q3_K_M checkpoint (F32 595 / Q3_K 355 / Q4_K 232 / Q5_K 5 / Q6_K 1; tokenizer `minimax-m2`
@@ -1669,10 +1749,11 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
 - **No CUDA backend.** The GPU path is portable wgpu/WGSL (Vulkan/DX12/Metal), supporting dense
   `llama`/`mistral`/`qwen2`/`qwen3` models and `qwen3moe`/`mixtral` MoE models (Phase 1 + Phase 2A
   raw experts) via host-orchestrated routing + a sharded expert cache; shared-expert tensors and
-  other MoE architectures are not yet supported. `qwen4exp`, `mimo2`, `glm5-next` and
-  `minimaxm31_sakura` are CPU-only backends (DSpark/MTP drafting, vision `mmproj`, paged/int8 KV,
-  snapshots and speculation are deferred for MiniMax-M3; GLM-5.3-Flash block 45 and vision are
-  skipped/deferred; MiniMax rejects contexts above 32768 tokens per slot). Dense weights are re-encoded at load time to
+  other MoE architectures are not yet supported. `qwen4exp`, `mimo2`, `glm5-next`,
+  `minimaxm31_sakura`, `deepseek_v41` and `muse-glimmer` are CPU-only backends (DSpark/MTP/NextN
+  drafting, vision `mmproj`, GPU/hybrid execution, paged/int8 KV, snapshots and speculation are
+  deferred; GLM-5.3-Flash block 45 and vision are skipped/deferred; MiniMax rejects contexts above
+  32768 tokens per slot; Muse-Glimmer ATEM output parsing is deferred). Dense weights are re-encoded at load time to
   packed f16 (default), f32, or per-row Q8_0 (32-value blocks with a shared f32 scale, 9 bits/value)
   with dedicated WGSL kernels. MoE experts default (`--moe-expert-format auto`) to raw GGML block
   storage for 28 raw types (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`Q4_0`/`Q5_0`, low-bit `Q2_K`/`Q3_K`/
@@ -1685,20 +1766,23 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   the GPU and there is no multi-GPU support; multi-sequence batched decode covers full-GPU dense
   slots only (MD is disabled for MoE) and prompt prefill is batched only on the full-GPU path.
   Pure-Rust wgpu performance is below hand-tuned CUDA for large models.
-- **No DeepSeek-V4.1/Gemma4 runtime architectures; legacy-v3 support is limited to canonical
-  Qwen4-35B-A3B.** GGUF files for the supported architectures (including `glm5-next` and
-  `minimaxm31_sakura`, CPU-only), SafeTensors/PyTorch `.bin`/HF directories for
-  `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral`, and canonical Qwen4 legacy v3 `.ninfer`
-  containers (`qwen4exp`) are loadable by Loki today. Other legacy v3 architectures (e.g.
-  DeepSeek V4.1 text containers, component-only Engram tables), legacy GGML and ONNX files and
-  split GGUF checkpoints without an adapter are inspect-only with clear hints; `loki convert`
-  supports the same Qwen4 legacy v3 containers. `qwen4exp`, `glm5-next` and
-  `minimaxm31_sakura` are supported on the CPU backend only; `mimo2` supports CPU and
-  GPU/hybrid execution (see [docs/MIMO2_GPU.md](MIMO2_GPU.md)). GPU/hybrid execution for the
-  other dedicated backends, MTP/NextN/DSpark drafting (including the validated GLM-5.3-Flash
-  block 45), paged KV, snapshots, int8 KV and vision are deferred and rejected at load
-  (`mimo2` is GGUF-only and has no Hugging Face conversion path; MiniMax-M3 rejects contexts
-  above 32768 tokens per slot).
+- **No Gemma4 runtime architecture; legacy-v3 direct load covers canonical Qwen4-35B-A3B and
+  DeepSeek-V4.1-Flash main + Engram companion containers.** GGUF files for the supported
+  architectures (including `glm5-next`, `minimaxm31_sakura`, `deepseek_v41` and `muse-glimmer`,
+  CPU-only; `mimo2` CPU + GPU/hybrid), SafeTensors/PyTorch `.bin`/HF directories for
+  `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral`, canonical Qwen4 legacy v3 `.ninfer`
+  containers (`qwen4exp`) and DeepSeek-V4.1 main + Engram companion containers (`deepseek_v41`)
+  are loadable by Loki today. Other legacy v3 architectures (standalone component-only Engram
+  tables or non-DeepSeek text containers), legacy GGML and ONNX files and split GGUF checkpoints
+  without an adapter are inspect-only with clear hints; `loki convert` supports the same Qwen4
+  legacy v3 containers and rejects the DeepSeek two-container pair with a clear hint.
+  `qwen4exp`, `glm5-next`, `minimaxm31_sakura`, `deepseek_v41` and `muse-glimmer` are
+  supported on the CPU backend only; `mimo2` supports CPU and GPU/hybrid execution (see
+  [docs/MIMO2_GPU.md](MIMO2_GPU.md)). GPU/hybrid execution for the other dedicated backends,
+  MTP/NextN/DSpark drafting (including the validated GLM-5.3-Flash block 45), paged KV,
+  snapshots, int8 KV and vision are deferred and rejected at load (`mimo2` and `muse-glimmer`
+  are GGUF-only; `muse-glimmer` native ATEM output parsing is deferred; MiniMax-M3 rejects
+  contexts above 32768 tokens per slot).
 - **Continuous batching caveats:** full-GPU slots batch decode steps of up to 8 active slots into one
   multi-row step when `--max-concurrency > 1` and the shared KV pool fits device buffer limits
   (`pool_bytes ≤ min(max_buffer_size, max_storage_buffer_binding_size)`, `kv_words × slots ≤ u32::MAX`);
@@ -2017,10 +2101,10 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   `echo:true`); stop-string truncation mid-token can make the triggering token entry extend past
   the truncated text. Zero-completion streaming chunks keep `logprobs: null`.
 - Models outside
-  `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral`/`qwen4exp`/`mimo2`/`glm5-next`/`minimaxm31_sakura`
-  are rejected with an explicit `UnsupportedArchitecture` error (for example Gemma, DeepSeek,
-  Mistral 3/5, Flint, Inkling, or other Qwen4/MiMo/GLM/MiniMax geometries outside the validated
-  `qwen4exp`/`mimo2`/`glm5-next`/`minimaxm31_sakura` layouts).
+  `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral`/`qwen4exp`/`mimo2`/`glm5-next`/`minimaxm31_sakura`/`deepseek_v41`/`muse-glimmer`
+  are rejected with an explicit `UnsupportedArchitecture` error (for example Gemma, DeepSeek
+  V2/V3, Mistral 3/5, Flint, Inkling, or other Qwen4/MiMo/GLM/MiniMax/DeepSeek/Muse geometries
+  outside the validated layouts).
 - **Tool-call parsing covers `<tool_call>` blocks only:** markup from Qwen2.5/Qwen3/Hermes-style
   templates is parsed into OpenAI `tool_calls` / Anthropic `tool_use`; for `minimaxm31_sakura`
   the handlers instead dispatch to the MiniMax XML format (`]<]minimax[>[<tool_call>` with
@@ -2042,16 +2126,17 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (**875 unit/integration tests + 2 loki-io doctests = 877 passing test cases; 2 ignored
-helpers; RTX 4080 zero skips; 114 GPU/env no-adapter skip lines** - split GGUF + multi-format +
-MiniMax-M3 + MiMo2 + GLM5-next counts: `loki-formats` 89 [22 lib unit tests + 4 `convert` + 16
-`hf_mapping` + 10 `inspect` + 11 `legacy_v3` + 9 `safetensors` + 7 `split_gguf` + 10
-`torch_bin`], `loki-cli` 23 [14 lib + 9 `formats_cli`], `loki-engine` 511 passed + 1 ignored [438
-lib passed + 1 ignored helper (incl. GLM native-renderer edge test and env-gated real-weight
-parity test), 15 `formats`, 15 `mimo2`, 10 `minimaxm3`, 7 `qwen4exp`, 6 `glm5_next`, 6
-`glm5_next_config`, 9 `glm5_next_ops`, 5 `glm5_next_real`], `loki-gguf` 101 passed + 1 ignored
-helper [89 lib + 1 `simd_env` + 11 `split`], `loki-tokenizer` 11, `loki-registry` 4,
-`loki-serve` 62, `loki-io` 74 + 2 doctests): the following historical baseline summary records the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,
+Unit tests (**951 unit/integration tests + 2 loki-io doctests = 953 passing test cases; 2 ignored
+helpers; RTX 4080 zero GPU skips; 118 GPU/env no-adapter skip lines with real-model env vars
+unset** - split GGUF + multi-format + MiniMax-M3 + MiMo2 + GLM5-next + DeepSeek-V4.1 + Muse-Glimmer counts:
+`loki-formats` 101 [24 lib unit tests + 4 `convert` + 16 `hf_mapping` + 11 `inspect` + 11
+`legacy_v3` + 9 `legacy_v3_deepseek` + 9 `safetensors` + 7 `split_gguf` + 10 `torch_bin`],
+`loki-cli` 25 [16 lib + 9 `formats_cli`], `loki-engine` 566 passed + 1 ignored [467 lib passed +
+1 ignored helper (incl. GLM/DeepSeek/Muse unit tests and env-gated real-weight parity tests), 14
+`deepseek_v41`, 15 `formats`, 6 `glm5_next`, 6 `glm5_next_config`, 9 `glm5_next_ops`, 5
+`glm5_next_real`, 15 `mimo2`, 10 `minimaxm3`, 12 `muse_glimmer`, 7 `qwen4exp`], `loki-gguf` 101
+passed + 1 ignored helper [89 lib + 1 `simd_env` + 11 `split`], `loki-tokenizer` 16 [13 lib + 3
+`llama4_pre`], `loki-registry` 4, `loki-serve` 64, `loki-io` 74 + 2 doctests): the following historical baseline summary records the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,
 parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512
 per-type fallback, subprocess `LOKI_SIMD` integration test, all 34 dot kernels on
 encoded/edge/zero-scale rows, 5 bit-exact dequant kernels, F16/BF16 special values,

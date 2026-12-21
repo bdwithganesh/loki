@@ -198,8 +198,13 @@ fn convert_anthropic_messages(req: &MessagesRequest) -> Result<Vec<ChatMessage>,
                                         content: result_text,
                                         name: None,
                                         reasoning_content: None,
+                                        reasoning: None,
                                         tool_calls: None,
                                         tool_call_id: Some(tool_use_id.to_string()),
+                                        recipient: None,
+                                        end_turn: None,
+                                        render_timestamp: None,
+                                        timestamp: None,
                                     });
                                 }
                                 "image" => {
@@ -307,12 +312,17 @@ fn convert_anthropic_messages(req: &MessagesRequest) -> Result<Vec<ChatMessage>,
                     content: text,
                     name: None,
                     reasoning_content: if reasoning.is_empty() { None } else { Some(reasoning) },
+                    reasoning: None,
                     tool_calls: if tool_calls.is_empty() {
                         None
                     } else {
                         Some(Value::Array(tool_calls))
                     },
                     tool_call_id: None,
+                    recipient: None,
+                    end_turn: None,
+                    render_timestamp: None,
+                    timestamp: None,
                 });
             }
             other => {
@@ -408,6 +418,7 @@ fn build_anthropic_options(req: &MessagesRequest) -> Result<ChatOptions, String>
 struct AnthropicPrompt {
     prompt: String,
     prompt_ids: Vec<u32>,
+    starts_in_reasoning: bool,
 }
 
 fn prepare_prompt(engine: &Engine, req: &MessagesRequest) -> Result<AnthropicPrompt, String> {
@@ -424,19 +435,26 @@ fn prepare_prompt(engine: &Engine, req: &MessagesRequest) -> Result<AnthropicPro
             messages.pop();
         }
     }
-    let mut prompt =
-        crate::common::render_chat_compat(engine, &messages, &opts).map_err(|e| match e {
-            EngineError::Template(msg) => format!("chat template failed: {msg}"),
-            other => other.to_string(),
-        })?;
+    let mut rendered = crate::common::render_chat_compat_for_generation(engine, &messages, &opts)
+        .map_err(|e| match e {
+        EngineError::Template(msg) => format!("chat template failed: {msg}"),
+        other => other.to_string(),
+    })?;
+    let mut prompt = std::mem::take(&mut rendered.prompt);
     if let Some(text) = prefill {
         prompt.push_str(&text);
     }
+    let starts_in_reasoning =
+        rendered.starts_in_reasoning && loki_engine::prompt_ends_with_open_think(&prompt);
     let prompt_ids = engine.tokenizer().encode_raw(&prompt);
     if prompt_ids.is_empty() {
         return Err("The rendered prompt is empty.".to_string());
     }
-    Ok(AnthropicPrompt { prompt, prompt_ids })
+    Ok(AnthropicPrompt {
+        prompt,
+        prompt_ids,
+        starts_in_reasoning,
+    })
 }
 
 fn build_sampling(req: &MessagesRequest) -> Result<SamplingParams, EngineError> {
@@ -868,6 +886,7 @@ pub async fn messages(
         prompt_tokens: Some(prepared.prompt_ids.clone()),
         params,
         parse_reasoning: true,
+        starts_in_reasoning: prepared.starts_in_reasoning,
         json_constraint: None,
         logit_bias: Vec::new(),
         logprobs: None,

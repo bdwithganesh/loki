@@ -486,6 +486,18 @@ fn prepare_conversion(
             })
         }
         ModelFormat::LegacyV3 => {
+            let parsed = crate::legacy_v3::LegacyV3File::open(input)?;
+            if crate::legacy_v3_map::classify(&parsed)
+                == crate::legacy_v3_map::LegacyArchitecture::DeepseekV41
+            {
+                return Err(FormatError::UnsupportedFormat {
+                    detail: "converting a DeepSeek-V4.1-Flash legacy v3 container to GGUF is not supported: the model is split across two containers (main text+DSpark ~138 GiB plus the Engram table companion ~103 GiB, ~241 GiB total) and direct loading keeps both zero-copy".to_string(),
+                    hint: Some(
+                        "load the .ninfer containers directly with Loki (auto-discovered sibling Engram table, --engram-table <path>, or LOKI_DEEPSEEK_V41_ENGRAM); legacy v3 -> GGUF conversion is deferred for DeepSeek-V4.1"
+                            .into(),
+                    ),
+                });
+            }
             let analysis = crate::legacy_v3_map::analyze_legacy_v3(input)?;
             let warnings = analysis.plan.warnings.clone();
             let backings = vec![Backing::open(input)?];

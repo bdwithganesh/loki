@@ -39,9 +39,11 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
 - **Native GGUF** (mmap-backed) with validation — dense **`llama`, `mistral`, `qwen2`, `qwen3`** and
   MoE **`qwen3moe`, `mixtral`**, plus **`qwen4exp`** (Qwen4-35B-A3B, CPU backend),
   **`mimo2`** (hybrid sliding-window/full-attention MoE, CPU + GPU/hybrid backend), **`glm5-next`**
-  (GLM-5.3-Flash, CPU backend; split GGUF shard sets) and **`minimaxm31_sakura`**
-  (MiniMax-M3.1-Flash, CPU backend, including split GGUF shard sets). Unsupported
-  architectures are rejected with clear errors.
+  (GLM-5.3-Flash, CPU backend; split GGUF shard sets), **`minimaxm31_sakura`**
+  (MiniMax-M3.1-Flash, CPU backend, including split GGUF shard sets), **`deepseek_v41`**
+  (DeepSeek-V4.1-Flash CPU backend from two legacy v3 `.ninfer` containers: main text model plus
+  Engram table companion; DSpark/vision/GPU deferred) and **`muse-glimmer`** (Muse-Glimmer 1.5
+  30B dense text, CPU backend). Unsupported architectures are rejected with clear errors.
 - **Split GGUF shard sets** (`<prefix>-NNNNN-of-MMMMM.gguf`): open zero-copy from any shard path or
   a directory containing the shards, with validated `split.no`/`split.count`/`split.tensors.count`
   metadata, duplicate-tensor and per-shard data-bounds checks, and clear missing/extra/truncated
@@ -94,9 +96,16 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   `eh_proj` row interleave) with 14,611,213,824 bytes (13.61 GiB) materialized inside the default
   16 GiB budget while the 21.76 GiB Q8_0 PLE table and routed down experts stay zero-copy; the
   tokenizer and chat template come from the container resources and reproduce the GGUF tokenizer.
-  Unsupported legacy-v3 text architectures and component-only tables (e.g. external Engram tables)
-  are inspect-only with a clear hint. `loki convert` streams the same transforms to GGUF without
-  whole-tensor copies. See [`docs/MODEL_FORMATS.md`](docs/MODEL_FORMATS.md).
+  DeepSeek-V4.1-Flash-1214 containers load directly into the `deepseek_v41` backend as a
+  zero-copy two-mmap virtual GGUF (1037 consumed bindings -> 1039 tensors: 962 text, 2 virtual
+  Engram table/token-map, 75 inert DSpark; 299 vision bindings ignored) with a companion Engram
+  table container resolved once by strict sibling discovery (ambiguous matches rejected, declared
+  `table_sha256` must match) or `--engram-table`/env (env applies only to DeepSeek mains, and
+  `--no-engram` skips companion resolution entirely); other legacy-v3 text
+  architectures and standalone component-only tables are inspect-only with a clear hint, and
+  `loki convert` does not convert DeepSeek-V4.1 legacy v3 containers. `loki convert` streams the
+  same Qwen4 transforms to GGUF without whole-tensor copies. See
+  [`docs/MODEL_FORMATS.md`](docs/MODEL_FORMATS.md).
 - **34 GGML quantization types** on CPU (dequant/dot kernels, AVX-512 with automatic per-type
   AVX2 fallback, scalar fallback), plus a `loki quantize` re-quantizer with single types and mixed
   `q4_k_m`/`q4_k_s`/`q5_k_m`/`q5_k_s`/`q3_k_m`/`q3_k_s` recipes and `--fallback`.
@@ -145,6 +154,20 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   GPU/hybrid execution, MTP drafting, paged KV, snapshots, int8 KV and vision are deferred and
   rejected with clear errors (explicit `--gpu-layers all|auto|N>0` included); see
   [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md).
+- **Muse-Glimmer 1.5 30B (`muse-glimmer`) CPU backend:** strict validation of the 14 required
+  architecture keys + tokenizer keys and the exact 731-tensor inventory (52 layers × 14 + 3
+  globals, IQ4_XS/Q5_K/Q6_K/F32 and other supported GGML matrix types, F32 norms, full checked
+  byte ranges, unknown `muse-glimmer.*` keys rejected); 39 sliding-window layers (window 2048,
+  interleaved RoPE theta 500k, centered RMSNorm gains stored as `1+w`) and 13 full-attention
+  NoPE layers, per-head QK norm (3.87/1.0), sigmoid attention gate, SwiGLU MLP, post-norm eps
+  1e-8, untied head with logit scale + tanh softcap 20, f32 KV with bounded sliding rings
+  (2,112 rows) and safe rewind / engine full-prefill fallback. The `llama4` (GPT-4o/o200k)
+  pre-tokenizer, BOS dedup, EOS+`<|eot|>` stops (not `<|eom|>`) and a native renderer for the
+  embedded `<|start|>`/`to=RECIPIENT` template (reasoning strengths 8/32/256/512, no-thinking
+  low-strength closed self message, tools/ATEM markup, `response_format`, escaping) are
+  implemented. GPU/hybrid execution, vision (`mmproj`), DFlash2 drafting, paged KV, snapshots,
+  persistent prompt caches, int8/F16 KV and the native ATEM output parser are deferred and
+  rejected/deferred explicitly; see [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md).
 - **`minimaxm31_sakura` (MiniMax-M3.1-Flash) CPU backend:** split Q3_K_M GGUF support (1188
   tensors across 5 shards; F32 595 / Q3_K 355 / Q4_K 232 / Q5_K 5 / Q6_K 1), strict
   `minimax-m3.*` metadata and tensor-inventory validation, 60 layers of MSA sparse indexed
@@ -183,6 +206,19 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   paged KV, snapshots, int8 KV, packed expert formats, vision/audio input and Hugging
   Face/SafeTensors conversion are deferred and rejected with clear errors; see
   [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md) and [`docs/MIMO2_GPU.md`](docs/MIMO2_GPU.md).
+- **DeepSeek-V4.1-Flash-1214 (`deepseek_v41`) CPU backend:** two-container legacy v3 loading
+  (main 40-layer text model + DSpark + ignored vision, and the ~103 GiB Engram table companion),
+  zero-copy virtual GGUF with 1039 tensors and 0 bytes materialized, strict geometry/schedule/
+  Engram-hash validation, per-token identity-reset mHC 4-stream Sinkhorn blocks, sparse compressed
+  attention with a two-level indexer/candidate-block prefilter and attention sinks, 384-expert
+  top-6 + shared MoE with sqrt-softplus routing and SwiGLU clamps, Engram n-gram lookups at
+  layers 1/14 with an exact-budget hot-row cache seeded from the companion `NFNGHOT1` profile
+  (ambiguity/digest-enforcing companion resolution; `--no-engram` skips it entirely), shared
+  multi-regex DeepSeek pre-tokenizer, generic minijinja chat rendering with method-callback
+  `.items()` support (no template rewrite) and chat-gated `ThinkParser` initial reasoning.
+  The Engram companion requirement, GPU/hybrid, DSpark execution, paged KV, snapshots, int8 KV,
+  persistent caches, batched dense prefill/expert grouping and an explicit expert LRU are deferred
+  and rejected/recorded cleanly; see [`docs/DEEPSEEK_V41_CPU.md`](docs/DEEPSEEK_V41_CPU.md).
 - **GLM-5.3-Flash (`glm5-next`) CPU backend:** loads split (or single-file) GGUF shard sets with
   strict validation of the 41 `glm5-next.*` geometry keys and 12 tokenizer keys (reference
   46-block checkpoint: hidden 4,096, vocab 154,880, context 1,048,576; text-only 45-block
@@ -270,6 +306,7 @@ context, and host load. Full tables and methodology are in [`docs/`](docs/).
 | Paged KV 4 KiB pages (Auto → `IoLink`) | **957 / 1,136 MiB/s** container read/write | restores single-block pipeline (vs 523 / 178 MiB/s multi-block-only) |
 | Gen5 NVMe (64 KiB paged I/O) | **up to 5.9×** over the 4 KiB wave baseline | 1 MiB × 4-thread sequential read **13.7 GiB/s** |
 | Qwen4-35B-A3B (`qwen4exp`) CPU, 40 layers, 64-token greedy | **~8.8 tok/s decode · ~7.0 tok/s prefill** (warm OS cache; cold first touch ~1 tok/s) | single slot, f32 state, sequential prefill; MTP/GPU deferred; details in [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) |
+| Muse-Glimmer 1.5 30B (`muse-glimmer`) CPU, ctx 512, release | **Chat 166-token prompt + 8 greedy: 63.94 s first run, 2.89 s cached rerun (3.17 tok/s decode stat) · Raw 15-token prompt: 5.89 s prefill / 1.85 s decode (3.78 tok/s), output `Paris`** | single slot, f32 KV, sequential prefill; ATEM output parser deferred; synthetic HF oracle parity ≤1.8e-6; see [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md) |
 | GLM-5.3-Flash (`glm5-next`) CPU, 45 layers, 137.4 GiB split Q3_K_XL | load **0.26-0.28 s**; raw 1-token prompt forward **6.3-7.3 s** warm (23.8 s one diagnostic); 17-token chat prefill **53.4 s** (3.1 s/token avg), following warm forward ~**0.7-1.4 s**; 19-token R1 chat prompt **81.9 s** cold / **36.3 s** warm prefill and 24-token France prompt **18.4 s** warm (4-token reasoning prefix `The user is asking`) | single slot, f32 recurrent/latent state, sequential prefill, demand-paged split GGUF shards; MTP/GPU deferred; raw `Hi` predicts `[gMASK]` while chat prompts generate `The user is asking`; real-weight parity and single-run measurements in [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md) |
 | `minimaxm31_sakura` (MiniMax-M3.1-Flash) Q3_K_M split (203.5 GB), CPU, 5-token prompt + greedy decode | **13.7 s warm / 60.1 s cold-ish** total; decode **~1.2 tok/s warm (~0.36 tok/s cold-ish)** from 7.7 s/48.9 s prompt | single slot, f16 K/V, raw expert cache disabled (`--moe-expert-cache-mib 0`); ~13.3 GB active reads/token, 203.5 GB disk-bound; first 3 greedy tokens ` a ___ of` match pinned reference runtime; details in [`docs/MINIMAX_M3_CPU.md`](docs/MINIMAX_M3_CPU.md) |
 | MiMo-V2.6-Flash (`mimo2`) 151.6 GB Q3_K_M, RTX 4080 16 GB, 48 GPU layers, ctx 128 | load **3.3-9.5 s**; 21-token chat prompt prefill **15.5-19.8 s warm** (1.1-1.4 tok/s; 33-44 s first-touch); decode **~1.0 tok/s** CLI-reported with `--ignore-eos --max-tokens 5` (warm loop **0.55-0.95 s/token**); CPU baseline recorded **136.9 s cold prefill (~0.15 tok/s) / ~0.2 tok/s** | sharded VRAM LRU expert cache (388 slots / 4801 MiB default) + host mmap parallel staging; 48/48 layers GPU, `--gpu-layers auto` and hybrid `--gpu-layers 47` all return `Paris`; synthetic parity 2.68e-7/4.47e-8, real single-token GPU-vs-CPU cosine 0.9999999995; details in [`docs/MIMO2_GPU.md`](docs/MIMO2_GPU.md) |
@@ -412,10 +449,12 @@ flowchart LR
 | [`docs/PACKAGING.md`](docs/PACKAGING.md) | Native installer/Packaging builds, signing, notarization |
 | [`docs/RESEARCH_TRILLION_SCALE.md`](docs/RESEARCH_TRILLION_SCALE.md) | Feasibility of 150+ tok/s at trillion-parameter scale on consumer hardware |
 | [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) | Qwen4-35B-A3B (`qwen4exp`) CPU backend: metadata/tensor validation, math, state, parity and measured performance |
+| [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md) | Muse-Glimmer 1.5 30B (`muse-glimmer`) CPU backend: geometry, tensor conventions, math, KV rings, tokenizer/chat, verification and deferred features |
 | [`docs/MINIMAX_M3_CPU.md`](docs/MINIMAX_M3_CPU.md) | `minimaxm31_sakura` (MiniMax-M3.1-Flash) CPU backend: split GGUF inventory, MSA/MoE math, state, expert cache, tokenizer/chat/tools, parity and measured performance |
 | [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md) | `mimo2` (hybrid sliding-window/full-attention MoE) CPU backend: metadata/tensor validation, math, state, chat/tokenizer goldens, limits |
 | [`docs/MIMO2_GPU.md`](docs/MIMO2_GPU.md) | `mimo2` GPU/hybrid backend: WGSL dense/attention + raw Q3_K/Q4_K/Q5_K expert kernels, VRAM LRU expert cache + host mmap staging, option validation, parity and measured RTX 4080 performance |
 | [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md) | GLM-5.3-Flash (`glm5-next`) CPU backend: split-shard metadata/tensor validation, KDA/MLA/indexer/mHC/MoE math, state, tokenizer/chat goldens, real-weight parity and measured performance |
+| [`docs/DEEPSEEK_V41_CPU.md`](docs/DEEPSEEK_V41_CPU.md) | DeepSeek-V4.1-Flash (`deepseek_v41`) CPU backend: two-container `.ninfer` + Engram companion mapping, math, tokenizer/chat goldens, state, memory/streaming, real-run validation and measured performance |
 | [`docs/ROADMAP_MODELS.md`](docs/ROADMAP_MODELS.md) | Roadmap: MoE models, installers, platform support |
 
 ## Development
@@ -423,8 +462,8 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 878 unit/integration + 2 doctests = 880 tests (2 ignored helpers; real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero adapter skips), otherwise skip (118 skip lines under __no_such_adapter__)
-LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior (same 880 pass, 118 skip lines)
+cargo test --workspace          # final counts updated below after merge/audit tests
+LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture   # verify clean GPU-skip behavior
 cargo build --release -p loki-cli
 ```
 
@@ -438,14 +477,16 @@ GPU tests run on the real adapter when available and print skip messages when no
   been built/tested here yet.
 - **Models:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`
   (Qwen4-35B-A3B, CPU backend only), `mimo2` (hybrid sliding-window/full-attention MoE, CPU +
-  GPU/hybrid backend), `glm5-next` (GLM-5.3-Flash, CPU backend only, split GGUF shard sets) and
-  `minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU backend only, split GGUF shard sets) are
-  supported. Additional MoE architectures need dedicated
-  adapters; split GGUF checkpoints for architectures without an adapter still inspect cleanly
-  (merged tensors/dtypes/bytes, shard list, `loadable: false` with a hint) and can be merged to a
-  single GGUF with `loki convert`. SafeTensors and PyTorch `.bin` files/Hugging Face directories
-  for the six dense/MoE architectures load directly and convert to GGUF with `loki convert`;
-  canonical Qwen4-35B-A3B
+  GPU/hybrid backend), `glm5-next` (GLM-5.3-Flash, CPU backend only, split GGUF shard sets),
+  `minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU backend only, split GGUF shard sets),
+  `deepseek_v41` (DeepSeek-V4.1-Flash from legacy v3 `.ninfer` main + Engram companion
+  containers, CPU backend only) and `muse-glimmer` (Muse-Glimmer 1.5 30B dense text, CPU backend
+  only) are supported. Additional MoE architectures need dedicated adapters; split GGUF
+  checkpoints for architectures without an adapter still inspect cleanly (merged
+  tensors/dtypes/bytes, shard list, `loadable: false` with a hint) and can be merged to a single
+  GGUF with `loki convert`. SafeTensors and PyTorch `.bin` files/Hugging Face directories for the
+  six dense/MoE architectures load directly and convert to GGUF with `loki convert`; canonical
+  Qwen4-35B-A3B
   legacy v3 `.ninfer` containers load directly into the `qwen4exp` backend (13.61 GiB
   materialized inside the default 16 GiB budget; the embedded tokenizer/chat template reproduce
   the GGUF tokenizer) and convert to GGUF with `loki convert`; other legacy v3 architectures and
@@ -473,16 +514,33 @@ GPU tests run on the real adapter when available and print skip messages when no
   (`--ignore-eos --max-tokens 5`) and 0.55-0.95 s/token in warm repeated loops on the same
   141 GiB file (not a controlled cold-cache benchmark); details and per-run labels are in
   [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md) and
-  [`docs/MIMO2_GPU.md`](docs/MIMO2_GPU.md). For `glm5-next`, GPU/hybrid execution, MTP/NextN
-  execution (block 45 validated but skipped), speculative decoding, paged KV, snapshots, int8 KV,
-  MoE cache options and multimodal inputs are deferred and rejected cleanly; real-checkpoint
-  tests are env-gated (`LOKI_GLM5_MODEL` + `LOKI_GLM5_RUN_SMOKE=1`) and pin independent
-  real-weight layer parity plus the verified raw greedy token (`[gMASK]`) and chat-template
-  behavior; details in [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md). No real large MoE
-  checkpoint benchmarks are claimed beyond the single-run CPU numbers in
-  [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) and
-  [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md); other GPU MoE numbers are from deterministic
-  synthetic fixtures.
+  [`docs/MIMO2_GPU.md`](docs/MIMO2_GPU.md). For `muse-glimmer`, GPU/hybrid execution, vision
+  (`mmproj`), DFlash2 drafting, paged KV, snapshots, persistent prompt caches, int8/F16 KV and
+  the native ATEM output parser are deferred; the complete IQ4_XS artifact loaded and passed the
+  gated inspect/tokenizer/template/greedy sanity tests (166-token prompt, 8-token greedy 63.94 s
+  first run / 2.89 s cached rerun; see
+  [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md)). For `glm5-next`, GPU/hybrid execution,
+  MTP/NextN execution (block 45 validated but skipped), speculative decoding, paged KV, snapshots,
+  int8 KV, MoE cache options and multimodal inputs are deferred and rejected cleanly;
+  real-checkpoint tests are env-gated (`LOKI_GLM5_MODEL` + `LOKI_GLM5_RUN_SMOKE=1`) and pin
+  independent real-weight layer parity plus the verified raw greedy token (`[gMASK]`) and
+  chat-template behavior; details in [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md). No other
+  real large MoE checkpoint benchmarks are claimed beyond the measured CPU numbers in
+  [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md), the GPU numbers in
+  [`docs/MIMO2_GPU.md`](docs/MIMO2_GPU.md) and the single-run evidence above; other GPU MoE
+  numbers are from deterministic synthetic fixtures. See
+  [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md) for the `mimo2` synthetic golden parity, validation,
+  real-checkpoint evidence and deferred list. For `deepseek_v41` the Engram table companion
+  container is required for non-degraded loading (strict sibling discovery rejecting ambiguity and
+  digest mismatches, `--engram-table`, or `LOKI_ENGRAM_TABLE`/`LOKI_DEEPSEEK_V41_ENGRAM` only for
+  DeepSeek mains; `--no-engram` skips companion resolution and runs degraded with zero
+  contributions); DSpark
+  execution, vision, GPU/hybrid execution, speculative decoding, paged KV, snapshots, int8 KV and
+  the bounded routed-expert LRU are deferred (rejected/recorded cleanly; routed experts use mmap
+  demand paging in v1). Real-model tests are env-gated (`LOKI_DEEPSEEK_V41_MODEL`,
+  `LOKI_DEEPSEEK_V41_ENGRAM`); the release CLI inspect/info/tokenize/run smoke and measured
+  low-tokens-per-second demand-paging numbers are in
+  [`docs/DEEPSEEK_V41_CPU.md`](docs/DEEPSEEK_V41_CPU.md), not a production-speed claim.
 - **MoE fast path** runs all layers device-routed when the complete expert keyspace is resident in
   a layer-aligned cache, or a deterministic prefix of GPU layers when a partial cache (or a
   complete key space that cannot be layer-aligned) fits at least one whole layer plus one dynamic
