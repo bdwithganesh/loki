@@ -62,6 +62,34 @@ pub struct SynthTokenizer {
     pub warnings: Vec<String>,
 }
 
+/// Special-token id hints supplied by the model config (mirrors the fields of
+/// `HfConfig` used by tokenizer synthesis).
+#[derive(Debug, Clone, Default)]
+pub struct TokenizerIds {
+    pub bos_token_id: Option<u32>,
+    pub eos_token_ids: Vec<u32>,
+    pub pad_token_id: Option<u32>,
+}
+
+/// Raw tokenizer resource files, either read from a Hugging Face directory or
+/// extracted from a legacy v3 container. Missing optional fields behave like
+/// absent files.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TokenizerResources<'a> {
+    pub tokenizer_json: Option<&'a [u8]>,
+    pub tokenizer_model: Option<&'a [u8]>,
+    pub tokenizer_config: Option<&'a [u8]>,
+    pub added_tokens: Option<&'a [u8]>,
+    pub generation_config: Option<&'a [u8]>,
+    pub chat_template_jinja: Option<&'a [u8]>,
+    /// Accept `model.ignore_merges = true` in `tokenizer.json`. Legacy v3
+    /// containers embed a compatibility export of the GGUF tokenizer that
+    /// carries `ignore_merges = true` next to the complete merge list; the
+    /// embedded merges are used as usual. Hugging Face checkpoints keep
+    /// rejecting that flag because it changes BPE semantics there.
+    pub allow_ignore_merges: bool,
+}
+
 impl SynthTokenizer {
     /// Pad tokenizer metadata from its current vocabulary size up to
     /// `target_vocab` with UNUSED (type 5) `[PAD{id}]` tokens (and zero
@@ -352,7 +380,9 @@ fn scan_pre_tokenizer(v: &Json, scan: &mut PreScan) -> Result<(), FormatError> {
                 }
                 "Split" => {
                     if let Some(behavior) = o.get("behavior").and_then(|x| x.as_str()) {
-                        if behavior != "isolated" {
+                        // Hugging Face tokenizers serializes the enum as
+                        // "Isolated"; older exports use lowercase "isolated".
+                        if !behavior.eq_ignore_ascii_case("isolated") {
                             return Err(unsupported(
                                 format!(
                                     "pre_tokenizer Split behavior '{behavior}' is not supported"
@@ -529,10 +559,24 @@ struct ParsedBpe {
     unk_token: Option<String>,
 }
 
-fn parse_tokenizer_json(path: &Path) -> Result<ParsedBpe, FormatError> {
-    let bytes = read_file_capped(path, MAX_TOKENIZER_JSON_BYTES)?;
-    let root: Json = serde_json::from_slice(&bytes)
-        .map_err(|e| tok_err(path, format!("malformed JSON: {e}")))?;
+fn check_embedded_len(path: &Path, len: usize, limit: u64) -> Result<(), FormatError> {
+    if len as u64 > limit {
+        return Err(FormatError::Limits {
+            what: format!("size of {}", path.display()),
+            limit,
+        });
+    }
+    Ok(())
+}
+
+fn parse_tokenizer_json(
+    path: &Path,
+    bytes: &[u8],
+    allow_ignore_merges: bool,
+) -> Result<ParsedBpe, FormatError> {
+    check_embedded_len(path, bytes.len(), MAX_TOKENIZER_JSON_BYTES)?;
+    let root: Json =
+        serde_json::from_slice(bytes).map_err(|e| tok_err(path, format!("malformed JSON: {e}")))?;
     let Some(root_obj) = root.as_object() else {
         return Err(tok_err(path, "top-level JSON value must be an object"));
     };
@@ -575,7 +619,7 @@ fn parse_tokenizer_json(path: &Path) -> Result<ParsedBpe, FormatError> {
             "use a standard BPE tokenizer without fused unknown tokens",
         ));
     }
-    if model.get("ignore_merges").and_then(|v| v.as_bool()) == Some(true) {
+    if model.get("ignore_merges").and_then(|v| v.as_bool()) == Some(true) && !allow_ignore_merges {
         return Err(unsupported(
             "tokenizer ignore_merges=true is not supported",
             "use a standard BPE tokenizer",
@@ -932,9 +976,9 @@ struct ParsedSpm {
     add_space_prefix: bool,
 }
 
-fn parse_sentencepiece_model(path: &Path) -> Result<ParsedSpm, FormatError> {
-    let bytes = read_file_capped(path, MAX_TOKENIZER_MODEL_BYTES)?;
-    let mut r = ProtoReader::new(&bytes);
+fn parse_sentencepiece_model(path: &Path, bytes: &[u8]) -> Result<ParsedSpm, FormatError> {
+    check_embedded_len(path, bytes.len(), MAX_TOKENIZER_MODEL_BYTES)?;
+    let mut r = ProtoReader::new(bytes);
     let mut pieces: Vec<SpmPiece> = Vec::new();
     let mut model_type: Option<u32> = None;
     let mut normalizer: Option<SpmNormalizer> = None;
@@ -1122,14 +1166,10 @@ fn parse_chat_template_field(v: &Json) -> Option<String> {
     }
 }
 
-fn read_tokenizer_config(dir: &Path) -> Result<TokenizerConfig, FormatError> {
-    let path = dir.join("tokenizer_config.json");
-    if !path.is_file() {
-        return Ok(TokenizerConfig::default());
-    }
-    let bytes = read_file_capped(&path, MAX_TOKENIZER_AUX_BYTES)?;
-    let root: Json = serde_json::from_slice(&bytes)
-        .map_err(|e| tok_err(&path, format!("malformed JSON: {e}")))?;
+fn parse_tokenizer_config(path: &Path, bytes: &[u8]) -> Result<TokenizerConfig, FormatError> {
+    check_embedded_len(path, bytes.len(), MAX_TOKENIZER_AUX_BYTES)?;
+    let root: Json =
+        serde_json::from_slice(bytes).map_err(|e| tok_err(path, format!("malformed JSON: {e}")))?;
     let Some(obj) = root.as_object() else {
         return Err(tok_err(&path, "top-level JSON value must be an object"));
     };
@@ -1196,14 +1236,17 @@ fn read_tokenizer_config(dir: &Path) -> Result<TokenizerConfig, FormatError> {
     Ok(out)
 }
 
-fn apply_added_tokens_json(dir: &Path, builder: &mut VocabBuilder) -> Result<(), FormatError> {
-    let path = dir.join("added_tokens.json");
-    if !path.is_file() {
+fn apply_added_tokens_json(
+    path: &Path,
+    bytes: Option<&[u8]>,
+    builder: &mut VocabBuilder,
+) -> Result<(), FormatError> {
+    let Some(bytes) = bytes else {
         return Ok(());
-    }
-    let bytes = read_file_capped(&path, MAX_TOKENIZER_AUX_BYTES)?;
-    let root: Json = serde_json::from_slice(&bytes)
-        .map_err(|e| tok_err(&path, format!("malformed JSON: {e}")))?;
+    };
+    check_embedded_len(path, bytes.len(), MAX_TOKENIZER_AUX_BYTES)?;
+    let root: Json =
+        serde_json::from_slice(bytes).map_err(|e| tok_err(path, format!("malformed JSON: {e}")))?;
     let Some(obj) = root.as_object() else {
         return Err(tok_err(&path, "top-level JSON value must be an object"));
     };
@@ -1228,10 +1271,8 @@ fn apply_added_tokens_json(dir: &Path, builder: &mut VocabBuilder) -> Result<(),
     Ok(())
 }
 
-fn read_generation_config_eos(dir: &Path) -> Option<Vec<u32>> {
-    let path = dir.join("generation_config.json");
-    let bytes = read_file_capped(&path, MAX_TOKENIZER_AUX_BYTES).ok()?;
-    let value: Json = serde_json::from_slice(&bytes).ok()?;
+fn parse_generation_config_eos(bytes: &[u8]) -> Option<Vec<u32>> {
+    let value: Json = serde_json::from_slice(bytes).ok()?;
     match value.get("eos_token_id")? {
         Json::Number(n) => n
             .as_u64()
@@ -1263,28 +1304,99 @@ fn validate_id(id: u32, vocab_len: usize, what: &str, warnings: &mut Vec<String>
 // Synthesis
 // ---------------------------------------------------------------------------
 
+fn optional_file(dir: &Path, name: &str, limit: u64) -> Result<Option<Vec<u8>>, FormatError> {
+    let path = dir.join(name);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    read_file_capped(&path, limit).map(Some)
+}
+
 /// Build GGUF tokenizer metadata from the tokenizer files in `dir`.
 pub fn synthesize_tokenizer(dir: &Path, cfg: &HfConfig) -> Result<SynthTokenizer, FormatError> {
-    let tokenizer_json = dir.join("tokenizer.json");
-    let tokenizer_model = dir.join("tokenizer.model");
-    let has_json = tokenizer_json.is_file();
-    let has_model = tokenizer_model.is_file();
+    let ids = TokenizerIds {
+        bos_token_id: cfg.bos_token_id,
+        eos_token_ids: cfg.eos_token_ids.clone(),
+        pad_token_id: cfg.pad_token_id,
+    };
+    let tokenizer_json = optional_file(dir, "tokenizer.json", MAX_TOKENIZER_JSON_BYTES)?;
+    let tokenizer_model = optional_file(dir, "tokenizer.model", MAX_TOKENIZER_MODEL_BYTES)?;
+    let tokenizer_config = optional_file(dir, "tokenizer_config.json", MAX_TOKENIZER_AUX_BYTES)?;
+    let added_tokens = optional_file(dir, "added_tokens.json", MAX_TOKENIZER_AUX_BYTES)?;
+    let generation_config = optional_file(dir, "generation_config.json", MAX_TOKENIZER_AUX_BYTES)?;
+    let mut jinja_text: Option<String> = None;
+    let mut jinja_error: Option<String> = None;
+    let jinja = dir.join("chat_template.jinja");
+    if jinja.is_file() {
+        match std::fs::read_to_string(&jinja) {
+            Ok(s) if !s.is_empty() => jinja_text = Some(s),
+            Ok(_) => {}
+            Err(e) => {
+                jinja_error = Some(format!(
+                    "failed to read chat template {}: {e}",
+                    jinja.display()
+                ))
+            }
+        }
+    }
+    let resources = TokenizerResources {
+        tokenizer_json: tokenizer_json.as_deref(),
+        tokenizer_model: tokenizer_model.as_deref(),
+        tokenizer_config: tokenizer_config.as_deref(),
+        added_tokens: added_tokens.as_deref(),
+        generation_config: generation_config.as_deref(),
+        chat_template_jinja: jinja_text.as_deref().map(str::as_bytes),
+        allow_ignore_merges: false,
+    };
+    let mut synth = synthesize_tokenizer_from_resources(dir, &resources, &ids)?;
+    if let Some(message) = jinja_error {
+        if !synth.metadata.contains_key("tokenizer.chat_template") {
+            synth.warnings.push(message);
+        }
+    }
+    Ok(synth)
+}
+
+/// Build GGUF tokenizer metadata from in-memory tokenizer resources.
+///
+/// `label` is used only for diagnostics and error paths. `resources` carries
+/// the raw bytes of `tokenizer.json` or `tokenizer.model` plus optional
+/// auxiliary files; missing optional resources are treated like absent files.
+pub fn synthesize_tokenizer_from_resources(
+    label: &Path,
+    resources: &TokenizerResources<'_>,
+    ids: &TokenizerIds,
+) -> Result<SynthTokenizer, FormatError> {
+    let has_json = resources.tokenizer_json.is_some();
+    let has_model = resources.tokenizer_model.is_some();
     if !has_json && !has_model {
         return Err(FormatError::MissingTokenizer {
-            dir: dir.to_path_buf(),
+            dir: label.to_path_buf(),
         });
     }
-    let mut tc = read_tokenizer_config(dir)?;
+    let config_path = label.join("tokenizer_config.json");
+    let mut tc = match resources.tokenizer_config {
+        Some(bytes) => parse_tokenizer_config(&config_path, bytes)?,
+        None => TokenizerConfig::default(),
+    };
     let mut warnings = Vec::new();
 
     enum Parsed {
         Bpe(ParsedBpe),
         Spm(ParsedSpm),
     }
-    let parsed = if has_json {
-        Parsed::Bpe(parse_tokenizer_json(&tokenizer_json)?)
+    let parsed = if let Some(bytes) = resources.tokenizer_json {
+        Parsed::Bpe(parse_tokenizer_json(
+            &label.join("tokenizer.json"),
+            bytes,
+            resources.allow_ignore_merges,
+        )?)
     } else {
-        Parsed::Spm(parse_sentencepiece_model(&tokenizer_model)?)
+        let bytes = resources.tokenizer_model.unwrap_or(&[]);
+        Parsed::Spm(parse_sentencepiece_model(
+            &label.join("tokenizer.model"),
+            bytes,
+        )?)
     };
 
     let (mut builder, kind, merges, scores, pre_type, add_space_prefix, unk_token_from_file) =
@@ -1313,7 +1425,11 @@ pub fn synthesize_tokenizer(dir: &Path, cfg: &HfConfig) -> Result<SynthTokenizer
     for (id, content, special) in tc.added_tokens.drain(..) {
         builder.insert_added(id, &content, special)?;
     }
-    apply_added_tokens_json(dir, &mut builder)?;
+    apply_added_tokens_json(
+        &label.join("added_tokens.json"),
+        resources.added_tokens,
+        &mut builder,
+    )?;
 
     let final_vocab = builder.finalize()?;
     let vocab_len = final_vocab.tokens.len();
@@ -1340,7 +1456,7 @@ pub fn synthesize_tokenizer(dir: &Path, cfg: &HfConfig) -> Result<SynthTokenizer
         .first()
         .copied();
     if bos_id.is_none() {
-        if let Some(id) = cfg.bos_token_id {
+        if let Some(id) = ids.bos_token_id {
             bos_id = validate_id(id, vocab_len, "bos", &mut warnings);
         }
     }
@@ -1351,18 +1467,22 @@ pub fn synthesize_tokenizer(dir: &Path, cfg: &HfConfig) -> Result<SynthTokenizer
     // commonly name one token in tokenizer_config while listing extra stop ids
     // in config.json / generation_config.json.
     let mut eos_ids = resolve_tokens(&tc.eos, "eos_token", &mut warnings);
-    for &id in &cfg.eos_token_ids {
+    for &id in &ids.eos_token_ids {
         if let Some(v) = validate_id(id, vocab_len, "eos", &mut warnings) {
             if !eos_ids.contains(&v) {
                 eos_ids.push(v);
             }
         }
     }
-    if let Some(ids) = read_generation_config_eos(dir) {
-        for id in ids {
-            if let Some(v) = validate_id(id, vocab_len, "eos", &mut warnings) {
-                if !eos_ids.contains(&v) {
-                    eos_ids.push(v);
+    if let Some(bytes) = resources.generation_config {
+        if (bytes.len() as u64) <= MAX_TOKENIZER_AUX_BYTES {
+            if let Some(gen_ids) = parse_generation_config_eos(bytes) {
+                for id in gen_ids {
+                    if let Some(v) = validate_id(id, vocab_len, "eos", &mut warnings) {
+                        if !eos_ids.contains(&v) {
+                            eos_ids.push(v);
+                        }
+                    }
                 }
             }
         }
@@ -1373,7 +1493,7 @@ pub fn synthesize_tokenizer(dir: &Path, cfg: &HfConfig) -> Result<SynthTokenizer
         .first()
         .copied();
     if pad_id.is_none() {
-        if let Some(id) = cfg.pad_token_id {
+        if let Some(id) = ids.pad_token_id {
             pad_id = validate_id(id, vocab_len, "pad", &mut warnings);
         }
     }
@@ -1404,14 +1524,13 @@ pub fn synthesize_tokenizer(dir: &Path, cfg: &HfConfig) -> Result<SynthTokenizer
     // Chat template: tokenizer_config.json chat_template, else chat_template.jinja.
     let mut chat_template = tc.chat_template;
     if chat_template.is_none() {
-        let jinja = dir.join("chat_template.jinja");
-        if jinja.is_file() {
-            match std::fs::read_to_string(&jinja) {
-                Ok(s) if !s.is_empty() => chat_template = Some(s),
+        if let Some(bytes) = resources.chat_template_jinja {
+            match std::str::from_utf8(bytes) {
+                Ok(s) if !s.is_empty() => chat_template = Some(s.to_string()),
                 Ok(_) => {}
                 Err(e) => warnings.push(format!(
                     "failed to read chat template {}: {e}",
-                    jinja.display()
+                    label.join("chat_template.jinja").display()
                 )),
             }
         }

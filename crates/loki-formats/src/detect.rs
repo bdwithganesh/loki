@@ -13,9 +13,9 @@ use crate::safetensors::MAX_HEADER_BYTES;
 /// Recognized model container formats.
 ///
 /// Direct loading is implemented for GGUF, SafeTensors and PyTorch `.bin`
-/// (including Hugging Face directories); legacy GGML and ONNX are inspect-only;
-/// legacy v3 containers (`.ninfer`) are detected and planned for the next
-/// phase. See `docs/MODEL_FORMATS.md`.
+/// (including Hugging Face directories) and canonical Qwen4-35B-A3B legacy v3
+/// containers (`.ninfer`); legacy GGML, ONNX and other legacy v3 architectures
+/// are inspect-only. See `docs/MODEL_FORMATS.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModelFormat {
@@ -39,11 +39,6 @@ impl ModelFormat {
             ModelFormat::Onnx => "onnx",
             ModelFormat::Unknown => "unknown",
         }
-    }
-
-    /// True for formats whose direct loader is planned for a future milestone.
-    pub fn is_planned_direct_load(self) -> bool {
-        matches!(self, ModelFormat::LegacyV3)
     }
 
     /// True for formats that are supported by `loki inspect` only.
@@ -229,7 +224,10 @@ fn detect_file(path: &Path, file_len: u64) -> Result<Detection, FormatError> {
         });
     }
     if n >= 8 && &head[..8] == b"NINFER\0\x03" {
-        notes.push("legacy v3 container loading is planned for a future release".into());
+        notes.push(
+            "legacy v3 container (.ninfer): Qwen4-35B-A3B containers load directly; other architectures are inspect-only"
+                .into(),
+        );
         return Ok(Detection {
             format: ModelFormat::LegacyV3,
             entry: path.to_path_buf(),
@@ -268,7 +266,10 @@ fn detect_file(path: &Path, file_len: u64) -> Result<Detection, FormatError> {
         });
     }
     if ext == "ninfer" {
-        notes.push("legacy v3 container loading is planned for a future release".to_string());
+        notes.push(
+            "legacy v3 container (.ninfer): Qwen4-35B-A3B containers load directly; other architectures are inspect-only"
+                .to_string(),
+        );
         return Ok(Detection {
             format: ModelFormat::LegacyV3,
             entry: path.to_path_buf(),
@@ -338,7 +339,10 @@ fn detect_file(path: &Path, file_len: u64) -> Result<Detection, FormatError> {
             });
         }
         if &head[..8] == b"NINFER\0\x03" {
-            notes.push("legacy v3 container loading is planned for a future release".into());
+            notes.push(
+                "legacy v3 container (.ninfer): Qwen4-35B-A3B containers load directly; other architectures are inspect-only"
+                    .into(),
+            );
             return Ok(Detection {
                 format: ModelFormat::LegacyV3,
                 entry: path.to_path_buf(),

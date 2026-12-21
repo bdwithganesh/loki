@@ -10,9 +10,11 @@ natively on the CPU and GPU (wgpu/WGSL) without C++ or vendor SDK dependencies, 
 Hugging Face **SafeTensors** and **PyTorch `.bin`** checkpoints (single file, indexed shards, or a
 model directory with `config.json` + tokenizer files) directly for
 `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral` via a read-only virtual GGUF view
-(`loki-formats`). `loki convert` streams those checkpoints into canonical GGUF; `loki inspect`
-also summarizes legacy GGML and ONNX files (inspect-only) and uses a metadata-only PyTorch view
-(no storage decompression or tensor gathers). See
+(`loki-formats`), plus canonical Qwen4-35B-A3B **legacy v3 containers** (`.ninfer`) directly for
+`qwen4exp`. `loki convert` streams those checkpoints into canonical GGUF; `loki inspect`
+also summarizes legacy GGML and ONNX files (inspect-only), legacy v3 containers for other
+architectures (inspect-only), and uses a metadata-only PyTorch view (no storage decompression or
+tensor gathers). See
 [docs/PORTING.md](PORTING.md) for the feature and implementation status map and
 [docs/MODEL_FORMATS.md](MODEL_FORMATS.md) for the format matrix and mapping rules.
 
@@ -59,8 +61,24 @@ also summarizes legacy GGML and ONNX files (inspect-only) and uses a metadata-on
   fallback for block-incompatible rows and reject rows whose source/target/f32 scratch exceed
   8 MiB; container materialization applies the global `--max-materialize-mib` budget; output uses a
   unique `.partial` temp file and atomic force-replace rename or no-replace hard link + unlink,
-  never pre-deleting the old target). Legacy-v3 containers are detected only and planned for the
-  next phase. Details: [docs/MODEL_FORMATS.md](MODEL_FORMATS.md).
+  never pre-deleting the old target). **Legacy v3 containers** (`.ninfer`, magic `NINFER\0\x03`)
+  are parsed header-only (32-byte header with 16-byte digest, JSON metadata capped at 64 MiB,
+  4 KiB-aligned inline payload, packed tensor objects in GGUF block layouts or contiguous
+  element layouts, raw-byte resources, and bindings with whole objects or element-range parts
+  concatenated when contiguous). Canonical Qwen4-35B-A3B containers load directly into
+  `qwen4exp` via the same virtual GGUF view: the embedded tokenizer/chat-template resources
+  synthesize the Qwen4 tokenizer metadata, all 912 GGUF tensors are mapped with the legacy
+  container's layout transforms (value/z head and QSA query/gate head reorders, beta/alpha row
+  permutation, `a_log` de-interleave + `-exp`, `dt_bias` de-interleave, GDN conv channel/tap
+  reorder, HC `down+inject` concats, gate/up expert de-interleave, MTP `eh_proj` row interleave,
+  BF16→F32 casts and `+1` gain offsets), materializing 14,611,213,824 bytes (13.61 GiB) inside
+  the default 16 GiB `--max-materialize-mib` budget while the Q8_0 PLE table (21.76 GiB) and
+  routed down experts stay zero-copy. `loki inspect` reports components/objects/bindings/
+  resources, adapter plan, loadability and warnings for every `.ninfer`; unsupported text
+  architectures (`UnsupportedArchitecture`, inspect-only hint) and component-only tables
+  (`NotLoadable`) are inspect-only. `loki convert` streams the same legacy transforms
+  (including `F32Op` casts/`-exp`/convolution reorder) into GGUF without materializing whole
+  tensors. Details: [docs/MODEL_FORMATS.md](MODEL_FORMATS.md).
 - **CPU inference** with f16 (default) or int8 KV cache and GQA, RoPE (none/linear/yarn), RMSNorm, SwiGLU, QK-norm
   (Qwen3), optional Q/K/V/O biases (Qwen2), tied embeddings, and top-k MoE routing (Qwen3-MoE /
   Mixtral). Runtime-dispatched **AVX-512** and **AVX2+FMA** dot kernels (x86_64; AVX-512 requires
@@ -543,17 +561,22 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   TYPE] [--output PATH] [--force]`) covering every live GGML target type plus mixed recipes
   (`q4_k_m`, `q4_k_s`, `q5_k_m`, `q5_k_s`, `q3_k_m`, `q3_k_s`).
   `run`/`serve`/`bench`/`info`/`tokenize`/`chat` accept a GGUF file, a SafeTensors file, a PyTorch
-  `.bin` file, or a Hugging Face model directory (plus catalog ids/file names for GGUF entries).
+  `.bin` file, a Qwen4 legacy v3 `.ninfer` container, or a Hugging Face model directory (plus
+  catalog ids/file names for GGUF entries).
   `loki inspect <path> [--json]` prints a JSON-serializable `ModelReport` (format, container,
   architecture, name, tensor/param counts, dtype histogram, shards, resources, loadable, hint,
-  warnings) using headers only, including legacy GGML and ONNX inspect-only reports.
+  warnings) using headers only, including legacy v3 `.ninfer`, legacy GGML and ONNX report
+  variants.
   `loki convert <src> -o out.gguf [--to gguf] [--quant copy|f32|f16|bf16|q8_0|q4_k_m|...]
-  [--force]` converts SafeTensors/PyTorch `.bin` files or HF directories into a single GGUF with
-  streaming writes; `copy` is byte-identical, other targets cast/re-encode rows (rows whose
-  source/target/f32 scratch exceed 8 MiB are rejected clearly) and report F32 fallbacks.
+  [--force]` converts SafeTensors/PyTorch `.bin` files, HF directories or canonical Qwen4
+  `.ninfer` containers into a single GGUF with streaming writes; `copy` is byte-identical, other
+  targets cast/re-encode rows (rows whose source/target/f32 scratch exceed 8 MiB are rejected
+  clearly) and report F32 fallbacks.
   Global `--max-materialize-mib MIB` sets the direct-load and convert budget for PyTorch deflated
-  storage / non-contiguous gathers (planned convert tensors stream without materializing).
-  `ModelInfo` (and `/props`) include `format` (`"gguf"`/`"safetensors"`/`"torch_bin"`/`"hf-dir"`)
+  storage / non-contiguous gathers and legacy v3 materialized transforms (planned convert tensors
+  stream without materializing).
+  `ModelInfo` (and `/props`) include `format`
+  (`"gguf"`/`"safetensors"`/`"torch_bin"`/`"legacy_v3"`/`"hf-dir"`)
   and synthesis `warnings` (each container warning included once).
 - **Qwen4exp (`qwen4exp`, Qwen4-35B-A3B) CPU backend:** validation of the required
   geometry/schedule/tokenizer metadata (53 keys; optional `general.name`/`file_type`/
@@ -563,9 +586,15 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   sparse-attention at 3, 7, ..., 39) plus the parsed/validated nextn block 40, hidden 2048,
   vocab 248,320, context 1,048,576, 16 query / 2 KV heads at head dim 256 with partial RoPE on
   64 dims, 256 routed experts top-8 + shared expert per block, 4-stream hyper-connections
-  (low-rank 256), and a 16-head hashed n-gram PLE table (Q5_0, 160,003,584 rows) on block 1.
+  (low-rank 256), and a 16-head hashed n-gram PLE table (Q5_0 in GGUF files or Q8_0 from legacy
+  v3 containers, 160,003,584 rows) on block 1.
   The CPU runner uses the existing quantization kernels for Q8_0/Q4_K/Q5_K/Q6_K/Q5_0/BF16/F32,
   f32 per-slot GDN conv/delta state, f32 sparse KV + indexer block pools and PLE history.
+  Canonical Qwen4 legacy v3 `.ninfer` containers load directly through `loki-formats` into the
+  same validated `qwen4exp` backend (`ModelInfo.format = "legacy_v3"`, 13.61 GiB materialized;
+  measured release parity with the Q5_0 GGUF checkpoint: identical greedy France `Paris` + stop
+  248,046 and identical 64-token Eiffel stream) and convert with `loki convert`; other legacy v3
+  architectures are inspect-only.
   `loki info` adds a `qwen4exp` summary and `file_bytes` and reports the actual `f32` KV type
   (serve `/props` follows); `loki run`/`serve` work with the
   default CPU path (backend label `cpu (qwen4exp)`), the `qwen4` tokenizer pre-tokenizer and
@@ -806,7 +835,7 @@ takes `logprobs: true` with `top_logprobs: 0..=20`, while `/v1/completions` take
 | Crate | Role |
 |---|---|
 | `loki-gguf` | GGUF parser, tensor views, virtual GGUF backing, streaming GGUF writer (`GgufStreamBuilder`), quantization dequant/dot kernels, GGUF builder |
-| `loki-formats` | format detection/inspection, SafeTensors + PyTorch `.bin` readers (ZIP/ZIP64, restricted pickle, pure-Rust `flate2`), Hugging Face config/tensor/tokenizer -> virtual GGUF synthesis, materialization budget, `loki convert`, legacy GGML/ONNX inspect |
+| `loki-formats` | format detection/inspection, SafeTensors + PyTorch `.bin` readers (ZIP/ZIP64, restricted pickle, pure-Rust `flate2`), legacy v3 `.ninfer` reader + Qwen4 `qwen4exp` mapping, Hugging Face config/tensor/tokenizer -> virtual GGUF synthesis, materialization budget, `loki convert`, legacy GGML/ONNX inspect |
 | `loki-tokenizer` | BPE (`gpt2`) and SentencePiece (`llama`) tokenizer + streaming decoder |
 | `loki-engine` | config extraction, weight validation, CPU forward pass, wgpu GPU backend + WGSL shaders, KV cache, sampler, chat templates, generation loop |
 | `loki-io` | pure-Rust 4 KiB block I/O engine: Windows unbuffered positional I/O, native overlapped/IOCP async backend (`OverlappedFile`/`OverlappedLink`), MFlashKV-style two-stage batched wave pipeline, per-request statuses, multi-link scheduling |
@@ -1843,14 +1872,14 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (**721 unit/integration tests + 2 loki-io doctests = 723 passing test cases; 2 ignored
-helpers; RTX 4080 zero skips; 100 GPU no-adapter skip lines** — Phase B multi-format counts:
-`loki-formats` 61 [13 lib unit tests + 4 `convert` + 15 `hf_mapping` + 10 `inspect` + 9
-`safetensors` + 10 `torch_bin`], `loki-cli` 21 [14 lib + 7 `formats_cli`], `loki-engine` 410
-passed + 1 ignored [390 lib passed + 1 ignored helper, 14 `formats`, 6 `qwen4exp`], `loki-gguf` 86
-passed + 1 ignored helper [85 lib + 1 `simd_env`], `loki-tokenizer` 9, `loki-registry` 4,
-`loki-serve` 56, `loki-io` 74 + 2 doctests): the following historical baseline summary records
-the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,
+Unit tests (**741 unit/integration tests + 2 loki-io doctests = 743 passing test cases; 2 ignored
+helpers; RTX 4080 zero skips; 101 GPU no-adapter skip lines** — Phase C multi-format counts:
+`loki-formats` 77 [21 lib unit tests + 4 `convert` + 15 `hf_mapping` + 10 `inspect` + 8
+`legacy_v3` + 9 `safetensors` + 10 `torch_bin`], `loki-cli` 22 [14 lib + 8 `formats_cli`],
+`loki-engine` 413 passed + 1 ignored [392 lib passed + 1 ignored helper, 14 `formats`, 7
+`qwen4exp`], `loki-gguf` 86 passed + 1 ignored helper [85 lib + 1 `simd_env`], `loki-tokenizer`
+9, `loki-registry` 4, `loki-serve` 56, `loki-io` 74 + 2 doctests): the following historical
+baseline summary records the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,
 parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512
 per-type fallback, subprocess `LOKI_SIMD` integration test, all 34 dot kernels on
 encoded/edge/zero-scale rows, 5 bit-exact dequant kernels, F16/BF16 special values,

@@ -2,11 +2,14 @@
 
 Loki natively loads **GGUF** files and, through the `loki-formats` crate, loads dense and MoE
 Hugging Face **SafeTensors** and **PyTorch `.bin`** checkpoints directly through a read-only
-**virtual GGUF view**. The engine, tokenizer, GPU/MoE execution paths, paged KV cache,
+**virtual GGUF view**. **Legacy-v3 containers** (`.ninfer`) are also detected, inspected, and
+loaded directly for the canonical Qwen4-35B-A3B (`qwen4exp`) layout; other legacy-v3
+architectures are inspect-only. The engine, tokenizer, GPU/MoE execution paths, paged KV cache,
 autosave/persistence and slot-cache fingerprints all keep consuming `loki_gguf::GgufFile`; only
 the storage backing and tensor mapping are synthesized by `loki-formats`. **`loki convert`** writes
-a canonical GGUF from SafeTensors or PyTorch `.bin` inputs with streaming, bounded-memory output,
-and **`loki inspect`** also reports legacy pre-GGUF GGML and ONNX files (inspect-only).
+a canonical GGUF from SafeTensors, PyTorch `.bin` or canonical Qwen4 `.ninfer` inputs with
+streaming, bounded-memory output, and **`loki inspect`** also reports legacy pre-GGUF GGML and ONNX
+files (inspect-only).
 
 ## Supported-format matrix
 
@@ -16,15 +19,16 @@ and **`loki inspect`** also reports legacy pre-GGUF GGML and ONNX files (inspect
 | **SafeTensors** single file | Yes (`.safetensors`, header sniff) | Yes | **Yes** for `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral` | **Yes** (`copy`, casts, quant types/recipes) | Zero-copy mmap-backed virtual GGUF view; `config.json` and tokenizer files are read from the same directory |
 | **SafeTensors** sharded / Hugging Face directory | Yes (`model.safetensors.index.json`, `model.safetensors`, or a single `*.safetensors`) | Yes | **Yes** (same architectures) | **Yes** | Index is cross-validated against every shard's header and tiling |
 | **PyTorch `.bin`** (zip archive: single, sharded, or HF directory) | Yes (`PK\x03\x04` + `data.pkl`; `pytorch_model.bin.index.json`, `pytorch_model.bin`, single `*.bin`/`*.pt`/`*.pth`) | Yes | **Yes** (same architectures; HF dirs prefer SafeTensors when both exist) | **Yes** | Hand-written ZIP + ZIP64 reader and restricted pickle VM; stored members zero-copy, deflate via pure-Rust `flate2` |
-| **Legacy-v3 container** (`.ninfer`) | Detected only | Planned (next phase) | **Planned** (not yet in this build) | Planned | Magic/extension detection is reserved in this build |
+| **Legacy-v3 container** (`.ninfer`, magic `NINFER\0\x03`) | Yes (magic or `.ninfer` extension) | **Yes** — components, objects, bindings, resources, adapter plan/materialization estimate | **Yes** for canonical Qwen4-35B-A3B (`qwen4exp`) containers; other architectures (e.g. DeepSeek V4.1, component-only Engram tables) are inspect-only with a clear hint | **Yes** for canonical Qwen4 (`copy`, casts, quant types/recipes) | Header-only reader (JSON metadata capped at 64 MiB); embedded tokenizer/chat template resources; zero-copy for ~30 GiB of weights, ~13.61 GiB materialized for packed/reordered/cast tensors |
 | **Old GGML checkpoints** (`ggml`, `ggmf`, `ggjt`, `ggla` magics, either byte order) | Yes | **Yes** (inspect-only) | No | No | Bounded header/hparams/vocab/tensor-directory summary; hint to convert with its original toolchain |
 | **ONNX** (`.onnx`) | Yes | **Yes** (inspect-only) | No | No | Minimal bounded protobuf wire reader: graph, opsets, inputs/outputs, initializer dtypes/shapes |
 | Other files (`.tflite`, `.pb`, `.h5`/`.hdf5`, `.npz`, `.msgpack`, Paddle) | Extension / HDF5/TFLite magic | Yes — kind + file size only, `loadable: false` | No | No | Clear unknown/not-loadable report |
 
-> **Not yet implemented in this commit:** legacy-v3 container inspection/loading (including its
-> canonical `qwen4exp` mapping) is the next phase. Legacy non-zip PyTorch checkpoints (torch<1.6
-> pickle), big-endian `.bin` archives, encrypted zips, TorchScript (`code/`) archives, GPTQ/AWQ/
-> bitsandbytes/FP8 and quantized (`_rebuild_qtensor`) tensors are rejected with explicit errors.
+> **Not loadable in this build:** legacy-v3 containers for architectures other than Qwen4-35B-A3B
+> (inspect-only; architecture adapter pending) and component-only tables. Legacy non-zip PyTorch
+> checkpoints (torch<1.6 pickle), big-endian `.bin` archives, encrypted zips, TorchScript (`code/`)
+> archives, GPTQ/AWQ/bitsandbytes/FP8 and quantized (`_rebuild_qtensor`) tensors are rejected with
+> explicit errors.
 
 ## CLI overview
 
@@ -51,9 +55,16 @@ loki convert path\to\pytorch_model.bin -o model-f16.gguf --quant f16
 loki convert path\to\hf-model-dir -o model-q8_0.gguf --quant q8_0
 loki convert path\to\hf-model-dir -o model-q4km.gguf --quant q4_k_m --force
 
-# Materialization budget for PyTorch deflated storage / gathers and planned
-# MoE gathers (MiB; default 16384 = 16 GiB; applies to direct loading and convert)
-loki --max-materialize-mib 4096 run path\to\hf-moe-dir --prompt "Hello"
+# Inspect / run / convert legacy v3 containers (.ninfer)
+loki inspect path\to\model.ninfer --json
+loki info path\to\qwen4.ninfer --device cpu
+loki run path\to\qwen4.ninfer --prompt "The capital of France is" --max-tokens 32 --temperature 0
+loki convert path\to\qwen4.ninfer -o qwen4.gguf --quant copy
+
+# Materialization budget for PyTorch deflated storage / gathers, HF MoE gathers
+# and legacy v3 packed/reordered/cast tensors (MiB; default 16384 = 16 GiB;
+# applies to direct loading and convert)
+loki --max-materialize-mib 4096 run path\to\qwen4.ninfer --prompt "Hello"
 # or LOKI_MAX_MATERIALIZE_MIB=4096
 ```
 
@@ -66,7 +77,8 @@ CRC32/size/decompression on use). ONNX inspection skips initializer payloads and
 inspection skips tensor data. `loki info` loads through the engine on CPU to validate the model
 and print `ModelInfo`, which includes:
 
-- `format`: `"gguf"`, `"safetensors"` / `"torch_bin"` (single file), or `"hf-dir"` (directory)
+- `format`: `"gguf"`, `"safetensors"` / `"torch_bin"` (single file), `"hf-dir"` (directory) or
+  `"legacy_v3"` (`.ninfer` container)
 - `warnings`: non-fatal synthesis notes (tied output head reusing `token_embd.weight`, gathered
   non-contiguous PyTorch views with their materialized byte count, padded tokenizer vocabulary, ...)
 
@@ -87,7 +99,10 @@ path → detect_format
   │     → virtual plan → GgufFile::from_virtual (zero-copy ranges + owned copies)
   │     → Engine::load (tokenizer/config/validate_model/backends unchanged)
   ├─ old GGML / ONNX → header-only summary (inspect-only; open_model → NotLoadable)
-  ├─ legacy v3 → detected; support planned for the next phase
+  ├─ legacy v3 (.ninfer) → LegacyV3File (header-only) → classify architecture
+  │     ├─ Qwen4-35B-A3B → embedded tokenizer synthesis + legacy_v3_map plan
+  │     │     → virtual plan → GgufFile::from_virtual → Engine::load (unchanged)
+  │     └─ other architectures / component-only tables → inspect-only (clear error)
   └─ unknown → clear unsupported error
 ```
 
@@ -379,10 +394,165 @@ rejected for loading with `UnsupportedDType`). Pre-quantized tensor suffixes (`.
 - `general.source_format` is set to `"torch_bin"` (vs `"safetensors"`) to keep slot-cache
   fingerprints distinct.
 
+## Legacy v3 container (`.ninfer`)
+
+The reader (`legacy_v3.rs`) is header-only and bounded; direct loading adds a read-only mmap of
+the payload. Nothing is decompressed and no weight bytes are read during `loki inspect`.
+
+### Container layout and validation
+
+- Header (32 bytes): magic `NINFER\0\x03` (8 bytes), little-endian `u64` JSON metadata length,
+  16-byte digest (recorded as hex; not verified). JSON metadata starts at offset 32;
+  `payload_start = align_up(32 + json_len, 4096)`; `payload_len = file_len - payload_start`.
+  `json_len` must be `2..=64 MiB`; the JSON is parsed with `serde_json` (UTF-8 enforced, bounded
+  depth) into typed structs that ignore unknown fields.
+- `components`: map name → `{config, resources: {alias: resource_object_id}}` (plus ignored
+  fields such as `target`/`proposal`). The first `architectures[0]` and `model_type` are read for
+  classification and geometry checks. Every referenced resource must be a `resource` object.
+- `objects`: unique ids; `kind` is `tensor` or `resource`.
+  - `resource`: `encoding == "raw_bytes_v1"`, `offset + bytes <= payload_len` (resources and
+    tensors share the payload).
+  - `tensor`: `shape` (1–4 positive dims), `offset`, `bytes`, `format`, `layout`. Formats
+    `gguf_q4_0`/`gguf_q4_1`/`gguf_q5_0`/`gguf_q5_1`/`gguf_q8_0`/`gguf_q8_1`/`gguf_q2_k`/
+    `gguf_q3_k`/`gguf_q4_k`/`gguf_q5_k`/`gguf_q6_k`/`gguf_q8_k`/`gguf_iq1_s`/`gguf_iq1_m`/
+    `gguf_iq2_xxs`/`gguf_iq2_xs`/`gguf_iq2_s`/`gguf_iq3_xxs`/`gguf_iq3_s`/`gguf_iq4_nl`/
+    `gguf_iq4_xs`/`gguf_mxfp4`/`gguf_nvfp4`/`gguf_tq1_0`/`gguf_tq2_0`/`gguf_q1_0`/`gguf_q2_0`/
+    `gguf_ptq1_0` map to the corresponding `loki-gguf` block type and require layout
+    `gguf_blocks_v1`; `fp32`/`fp16`/`bf16`/`int8`/`int16`/`int32`/`int64`/`fp64` map to element
+    types and require layout `contiguous_le_v1`. The innermost shape dimension must be a multiple
+    of the block size; `bytes` must equal `tensor_byte_len(ty, numel)`. Object ranges are sorted
+    and must not overlap (alignment gaps such as 4 KiB/128-byte padding are allowed).
+  - Limits: 1,000,000 objects, 5,000,000 bindings, 4,096 parts per binding, 64 components, 64 MiB
+    JSON; all offset/length/alignment arithmetic is checked over `u64`.
+- `bindings`: parameter name → `{object}` (whole object) or `{parts: [{object, range:
+  [start_elem, end_elem]}]}`. **Ranges are flat element indices in the object's logical
+  row-major `[out, in]` tensor, not byte ranges.** Each part must satisfy `0 <= start < end <=
+  numel`, `start % block_size == 0` and `(end - start) % block_size == 0`; multi-part bindings
+  are accepted only when all parts reference the same object and are consecutive/contiguous
+  (concatenated as one slice), otherwise rejected as `UnsupportedLayout`. Derived part shape is
+  `[count / last_dim, last_dim]` when the object has rank ≥ 2 and the count divides evenly, else
+  `[count]`.
+- `files`: exactly one entry `{path: null, payload_bytes}` with `payload_bytes == payload_len`
+  for direct loading and conversion (multi-file or non-null `path` → `UnsupportedLayout
+  ("external container files")`; `loki inspect` still reports the container and flags it).
+- `uses` is counted; `provenance` is retained but unused; unknown fields are ignored.
+
+### Architecture classification and direct loading
+
+Classification depends only on the `text` component's `config.architectures[0]` / `model_type`:
+
+| Container | `loki inspect` | Direct load / `loki convert` |
+|---|---|---|
+| `text` with `Qwen4ExpForCausalLM` / `qwen4_exp_text` (+ `ngram`, `mtp` components) | `architecture: "qwen4exp"`, `loadable` from the adapter plan/budget | **Yes** — mapped to the canonical `qwen4exp` virtual GGUF view |
+| `text` with another architecture (e.g. `DeepseekV41ForCausalLM` / `deepseek_v41`) | `loadable: false`, inspect-only hint, all components/resources listed | `UnsupportedArchitecture` with an inspect-only hint (architecture adapter pending) |
+| No `text` component (component-only table containers such as an external Engram table) | `loadable: false`, component-only hint | `NotLoadable` (no text model component) |
+
+External Engram tables are separate legacy v3 containers: the main container's `engram` component
+declares no inline table, and `loki inspect` notes a sibling component-only Engram container when
+one is found next to it. `architecture_of()` recognizes only `qwen4exp` containers (used by the
+CLI GPU-layer guard); other legacy v3 files return `None`.
+
+### Qwen4-35B-A3B (`qwen4exp`) mapping
+
+Preconditions (errors name the offending config field as `UnsupportedFormat: unsupported legacy v3
+qwen4 geometry '<field>'`): text config `Qwen4ExpForCausalLM` / `qwen4_exp_text` with hidden 2048,
+vocab 248320, 40 layers, context 1048576, 16 heads / 2 kv / head_dim 256, partial RoPE 64 dims
+with M-RoPE sections `[11,11,10]`, GDN 16 key / 32 value heads × 128, conv kernel 4, 256 experts
+top-8, FF 512, shared FF 512, HC 4 streams / lowrank 256, indexer 4×128 top-2048 / ratio 4,
+schedule `linear_attention` except every 4th layer (`full_attention`), PLE layer `[1]`, n-gram
+3/8, seed 1234, base 10,000,000, divisor 512, `rms_norm_eps` 1e-6, `tie_word_embeddings=false`,
+`gdn_gate_silu=false`; `ngram` config `Qwen4ExpNgramTable` with 16 prime head vocabs, rows
+160,003,584, row width 128 and table format `gguf_q8_0` (or `gguf_q5_0`); `mtp` config
+`Qwen4ExpMTP` with 256 experts and theta 1e7. The `vision` component is ignored (its bindings are
+counted in a warning). Any binding outside the rule table (other than ignored `vision/*` and
+`proposal/*` bindings) fails the load with `UnsupportedLayout` listing up to five names; variants
+can never load silently with a partial rule match. Missing bindings are named, and the produced
+plan is self-checked against the 912-tensor `qwen4exp` inventory (names, dims, types, expert type
+grouping).
+
+Synthesized metadata: `general.architecture=qwen4exp`, `general.type=model`, `general.name` from
+the container `metadata.name`, `general.source_format=legacy_v3`, the 39 required `qwen4exp.*`
+keys from the component configs (block_count 41, context_length, embedding_length, head counts
+and key/value lengths, RMS epsilon, rope freq/dim/sections, expert counts/lengths, nextn 1, SSM
+geometry, 41-entry recurrent schedule, interval 4, HC count/low_rank, indexer geometry,
+compress ratios, PLE layers/ngram size/heads/conv kernel/eos 248044/image 248056/embedding width
+128/multipliers/head offsets/head vocab sizes) and the tokenizer keys below.
+
+Tokenizer synthesis reads `text` resources (`tokenizer.json`, `tokenizer_config.json`,
+`chat_template.jinja`; aliases or `resource/text/<name>` object ids): the embedded compatibility
+export carries `model.ignore_merges=true` and `Split` behavior `"Isolated"`, both accepted for
+legacy resources (Hugging Face directories keep rejecting `ignore_merges=true`; `Isolated` is the
+standard enum spelling everywhere). The base 248,044-token BPE vocabulary plus 33 added tokens
+(248,077) is padded to 248,320 with 243 `UNUSED` entries, matching the GGUF tokenizer;
+`tokenizer.ggml.model=gpt2`, `pre=qwen4`, `eos_token_id=248046`, `bos/padding=248044`,
+`add_bos/add_eos=false`, `clean_spaces=false`, merged qwen4 tokenizer, and `tokenizer.chat_template`
+from `chat_template.jinja`. Prompt rendering and token ids are identical to the canonical GGUF.
+
+Tensor mapping (`P = text/layers/L` or `mtp/layer` for block 40; `blk = blk.L`):
+
+| Container binding | GGUF tensor (dims) | Mode |
+|---|---|---|
+| `text/token_embedding`, `text/output_head` | `token_embd.weight`, `output.weight` `[2048, 248320]` Q8_0 | zero-copy |
+| `text/final_mixer/{down,up}` | `output_hc_{down,up}.weight` `[8192,256]` / `[256,8192]` Q8_0 | zero-copy |
+| `text/final_mixer/norm` | `output_hc_norm.weight` `[8192]` F32 | BF16 → F32 with **+1.0** |
+| `ngram/table` `[rows,128]` Q8_0 | `per_layer_token_embd.weight` `[128,160003584]` Q8_0 | zero-copy; the engine now accepts Q5_0 or Q8_0 tables |
+| `{P}/attn_hc/norm`, `mlp_hc/norm` | `{blk}.hc_{attn,ffn}_norm.weight` `[8192]` F32 | BF16 → F32 **+1.0** |
+| `{P}/{attn_hc,mlp_hc}/{down,inject}` | `{blk}.hc_{attn,ffn}_down_inject.weight` `[8192,260]` Q8_0 | concat `down` (256 rows) ++ `inject` (4 rows) |
+| `{P}/{attn_hc,mlp_hc}/up` | `{blk}.hc_{attn,ffn}_up.weight` `[256,8192]` Q8_0 | zero-copy |
+| `{P}/moe/router` | `{blk}.ffn_gate_inp.weight` `[2048,256]` F32 | BF16 row slice → F32 cast |
+| `{P}/moe/shared_score` | `{blk}.ffn_gate_inp_shexp.weight` `[2048]` F32 | BF16 row slice → F32 cast |
+| `{P}/moe/shared/{gate,up}` | `{blk}.ffn_{gate,up}_shexp.weight` `[2048,512]` Q8_0 | zero-copy row slices of one packed object |
+| `{P}/moe/shared/down` | `{blk}.ffn_down_shexp.weight` `[512,2048]` Q8_0 | zero-copy |
+| `{P}/moe/experts/E/down` | `{blk}.ffn_down_exps.weight` `[512,2048,256]` K-quant (block 40: Q8_0) | zero-copy whole object (expert-major parts tile it) |
+| `{P}/moe/experts/E/{gate,up}` | `{blk}.ffn_{gate,up}_exps.weight` `[2048,512,256]` (same type, K-quant; block 40 Q8_0) | de-interleave 256 expert chunks of 512 rows from the packed gate\|up object (one byte copy) |
+| `{P}/gdn/{query,key,value,z}` | `{blk}.attn_qkv_gate.weight` `[2048,12288]` Q8_0 | packed `[q\|k\|v\|z]`; query/key zero-copy order, value/z 128-row head blocks de-interleaved (16-head halves: legacy order `h0,h16,h1,h17,...`) |
+| `{P}/gdn/a_log` `[32]` F32 | `{blk}.ssm_a` `[32]` F32 | de-interleave even/odd halves then `-exp(x)` in F32 |
+| `{P}/gdn/dt_bias` `[32]` F32 | `{blk}.ssm_dt.bias` `[32]` F32 | de-interleave even/odd halves |
+| `{P}/gdn/{a_projection,b_projection}` | `{blk}.ssm_beta_alpha.weight` `[2048,64]` Q8_0 | 64-row permutation: container `[alpha interleaved 16-row halves \| beta interleaved]` → GGUF `[beta 0..31 \| alpha 0..31]` |
+| `{P}/gdn/convolution` `[4,8192]` BF16 | `{blk}.ssm_conv1d.weight` `[4,8192]` F32 | BF16 → F32 + tap-major→channel-major transpose + GDN value-channel order |
+| `{P}/gdn/norm` `[128]` BF16 | `{blk}.ssm_norm.weight` `[128]` F32 | plain BF16 → F32 cast |
+| `{P}/gdn/output` | `{blk}.ssm_out.weight` `[4096,2048]` Q8_0 | zero-copy |
+| `{P}/attention/{query,gate}` | `{blk}.attn_q.weight` `[2048,8192]` Q8_0 | 32 head blocks of 256 rows: legacy stores even heads then odd heads; GGUF stores heads in natural order |
+| `{P}/attention/{key,value}` | `{blk}.attn_{k,v}.weight` `[2048,512]` Q8_0 | zero-copy row slices of one packed object |
+| `{P}/attention/output` | `{blk}.attn_output.weight` `[4096,2048]` Q8_0 | zero-copy |
+| `{P}/attention/{query,key}_norm` | `{blk}.attn_{q,k}_norm.weight` `[256]` F32 | BF16 → F32 **+1.0** |
+| `{P}/indexer/{query,key}` | `{blk}.indexer.{q,k}_proj.weight` `[2048,512]` / `[2048,128]` BF16 | zero-copy row slices of one packed object |
+| `{P}/indexer/{query,key}_norm` | `{blk}.indexer.{q,k}_norm.weight` `[128]` F32 | BF16 → F32 **+1.0** |
+| `text/layers/1/ple/{key,value}` | `blk.1.ple_{key,value}.weight` `[2048,8192]` / `[2048,2048]` Q8_0 | zero-copy row slices of one packed object |
+| `text/layers/1/ple/norm_{key,query,conv}` | `blk.1.ple_norm_*.weight` `[8192]` F32 | BF16 → F32 **+1.0** |
+| `text/layers/1/ple/convolution` `[8192,4]` BF16 | `blk.1.ple_conv1d.weight` `[4,8192]` BF16 | zero-copy (identical bytes) |
+| `mtp/{embedding_norm,hidden_norm}` | `blk.40.nextn.{enorm,hnorm}.weight` `[2048]` / `[8192]` F32 | BF16 → F32 **+1.0** |
+| `mtp/final_mixer/norm` | `blk.40.nextn.hc_head_norm.weight` `[8192]` F32 | BF16 → F32 **+1.0** |
+| `mtp/final_mixer/{down,up}` | `blk.40.nextn.hc_head_{down,up}.weight` `[8192,256]` / `[256,8192]` Q8_0 | zero-copy |
+| `mtp/fc_embedding` + `mtp/fc_hidden` `[2048,2048]` Q8_0 | `blk.40.nextn.eh_proj.weight` `[4096,2048]` Q8_0 | row interleave: GGUF row `r` = embedding row `r` ++ hidden row `r` (two 2176-byte Q8_0 rows) |
+
+Numeric-transform tensors are small and use three element operations (`F32Op`): BF16→F32 with
+`+1.0` (all HC/attention/indexer/PLE gain vectors and the MTP norms), 32-value F32 `-exp` after
+de-interleaving (`a_log`), and the GDN convolution reorder. Everything else is either zero-copy
+or byte-range concatenation (de-interleave/concat/interleave rows or blocks).
+
+**Cost on the real Qwen4-35B-A3B container** (47,398,967,040 bytes; 1191 objects = 1185 tensors +
+6 resources; 32,934 bindings): 912 GGUF tensors, **14,611,213,824 bytes (13.61 GiB) materialized**
+(12.41 GiB gate/up de-interleave, 0.74 GiB GDN `attn_qkv_gate` head reorder, 0.18 GiB
+`attn_q` head reorder, 0.17 GiB HC `down+inject` concats, MTP `eh_proj` interleave and casts),
+while the PLE table (21.76 GiB Q8_0), routed `down` experts (7.47 GiB), embeddings/head and the
+remaining tensors stay zero-copy mmap slices. The default 16 GiB `--max-materialize-mib` budget
+covers it; lowering the budget below 13.61 GiB fails with `MaterializationRequired` (hint: raise
+the budget or run `loki convert <src> -o model.gguf`). With the container's Q8_0 PLE table the
+greedy France answer is `Paris` + stop 248046; PLE row values differ from Q5_0 GGUF files by
+quantization noise only.
+
+Conversion (`loki convert qwen4.ninfer -o out.gguf [--quant ...]`) uses the same plan without
+materializing whole tensors: `copy` streams raw ranges/concatenations in 8 MiB chunks, casts and
+`F32Op` tensors are evaluated per tensor (≤128 KiB) and written or row-encoded to the requested
+quantization target; the Q8_0 PLE table stays Q8_0 with `--quant copy` (or is re-encoded with an
+explicit target such as `--quant q5_0`). `ConvertReport.input_format` is `legacy_v3`.
+
 ## Conversion (`loki convert`)
 
 `convert_to_gguf(input, output, opts)` (CLI `loki convert <src> -o out.gguf [--quant Q] [--to gguf]
-[--force]`) supports SafeTensors and PyTorch `.bin` files and Hugging Face directories:
+[--force]`) supports SafeTensors and PyTorch `.bin` files, Hugging Face directories and canonical
+Qwen4 legacy v3 (`.ninfer`) containers:
 
 - The synthesis plan is identical to direct loading. Planned tensor copies/casts/quantization are
   streamed into `GgufStreamBuilder` (no whole-tensor materialization), while container
@@ -390,7 +560,9 @@ rejected for loading with `UnsupportedDType`). Pre-quantized tensor suffixes (`.
   against `ConvertOptions.max_materialize_bytes` (CLI: global `--max-materialize-mib`, default
   16 GiB) before each allocation; over-budget inputs fail with `MaterializationRequired` and no
   output/temp file. Metadata (config + tokenizer), tensor names, dims, order and payloads are
-  copied.
+  copied. For legacy v3 inputs, legacy transforms (row/block reorders, casts, `+1`, `-exp`,
+  convolution reorder, gate/up de-interleave) are streamed or computed per small tensor without
+  materializing the 12+ GiB of gathered weights.
 - `--quant copy` (default) preserves each synthesized tensor's type and bytes exactly (for gathered
   or split tensors the bytes are streamed from the source ranges in GGUF order).
 - `--quant f32|f16|bf16|f64|i8|...` casts every tensor per row via `dequantize_row` →
@@ -474,6 +646,22 @@ at 65,536 each, sparse initializers at 1M, and nesting at depth 16. `loki inspec
 nodes, inputs/outputs with dtypes and dims (and unknown-size initializer count when present).
 `open_model` returns `NotLoadable`.
 
+### Legacy v3 containers for other architectures
+
+`loki inspect` parses any legacy v3 container (same header/JSON/object/binding validation as above)
+and reports components (with each component's `architectures[0]`/`model_type`), tensor/resource
+counts, binding counts (with element-part count), `uses` count, metadata JSON size, payload start
+and digest, payload `files` status, dtype histogram, params/bytes, referenced resource object ids
+and warnings. For a text component whose architecture is not Qwen4-35B-A3B (for example
+`DeepseekV41ForCausalLM` / `deepseek_v41`) the report has `loadable: false` and an inspect-only
+hint (architecture adapter pending); `open_model` returns `UnsupportedArchitecture`. A container
+without a `text` component (component-only tables such as an external Engram table) reports
+`loadable: false` with a component-only hint and `open_model` returns `NotLoadable`. A main
+container whose `engram` component declares an external table notes a sibling component-only
+Engram container when one is present next to it. Real DeepSeek V4.1 containers report 1,218
+tensors / 6 resources (main, 148.1 GB) and 1 tensor / 1 resource (`resource/engram/hot_profile`,
+110.9 GB) and are inspected header-only in well under a second.
+
 ### Other non-loadable containers
 
 `.tflite`, `.pb`, `.h5`/`.hdf5`, `.npz`, `.msgpack` and Paddle extensions (and HDF5/TFLite magic
@@ -529,7 +717,12 @@ defaults `add_bos=true`), `added_tokens_decoder` and `chat_template`
 `chat_template.jinja` is a template fallback.
 `bos_token_id`/`pad_token_id` from `config.json` are fallbacks when
 `tokenizer_config.json` does not resolve a token string. Out-of-range ids are
-warned about and ignored.
+warned about and ignored. Legacy v3 Qwen4 containers pass the same embedded files
+(`tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`) directly from container
+resources instead of a directory; their compatibility `tokenizer.json` uses `Split` behavior
+`"Isolated"` (standard enum spelling, also accepted for directories) and
+`model.ignore_merges=true` (accepted only for legacy resources; the complete embedded merge list
+is used as usual).
 
 ## Inspection (`loki inspect`)
 
@@ -552,6 +745,17 @@ warned about and ignored.
   if they plus planned gathers exceed the default 16 GiB budget the report is `loadable: false`
   with the raise-budget/convert hint. Container warnings are included exactly once. `resources`
   lists present sidecar files.
+- **Legacy v3 (`.ninfer`)**: format/container `"legacy_v3"`; architecture `"qwen4exp"` for
+  Qwen4-35B-A3B text components, otherwise the text `model_type` (or the auxiliary component's
+  architecture class for component-only containers). `tensor_count`/`total_params`/
+  `total_tensor_bytes`/`dtypes` count the container's tensor objects (resources excluded);
+  `resources` lists referenced resource object ids; `shards` has one entry for the container
+  file. For Qwen4 the full adapter plan is validated without materializing weights: the report
+  is loadable when the plan succeeds and `materialize_bytes` fits the default 16 GiB budget
+  (warnings include the mapped tensor count and exact materialization bytes; over budget yields
+  the raise-budget/convert hint). `warnings` also summarize components, object/binding counts,
+  header/JSON/payload alignment/digest, `files` status, ignored vision/proposal bindings and
+  tokenizer padding.
 - **Legacy GGML**: format `"ggml_legacy"`, container `ggml-v1`/`ggmf-v1`/`ggjt-v3`/`ggla-v1`, etc.
 - **ONNX**: format/container `"onnx"` with graph/opset/IO/initializer summary in `warnings`.
 - **Other non-loadable containers**: kind name (`tflite`, `tensorflow-pb`, `hdf5`, `numpy-npz`, ...)
@@ -590,8 +794,14 @@ would also be rejected if the architecture checked out).
 - Pickle security/resource limits are arena-based (no deep-clone amplification): 50M opcodes,
   stack 1024, memo 2M, per-value strings/bytes 64 MiB, cumulative string/bytes allocation 512 MiB,
   8M arena values, 10M container items, structural depth 64. Legacy GGML and ONNX are inspect-only:
-  their tensors are never loaded or converted by this build.
-  Legacy-v3 containers are detected only; their reader/loader is the next phase.
+  their tensors are never loaded or converted by this build. Legacy v3 containers are parsed
+  header-only (JSON metadata ≤64 MiB, ≤1M objects, ≤5M bindings, ≤4096 parts per binding, shape
+  rank 1–4); only `text` components for the canonical Qwen4-35B-A3B layout load or convert, and
+  only self-contained single-payload containers (`files` with one inline entry) are loadable.
+  Direct loading a real Qwen4 `.ninfer` materializes 14,611,213,824 bytes (13.61 GiB) inside the
+  default 16 GiB budget; `loki convert` streams the same transforms without materializing whole
+  tensors. Other legacy v3 architectures remain inspect-only until an architecture adapter is
+  added.
 - Vision towers/mmproj, shared-expert MoE, sliding-window attention, non-SiLU
   activations, and pre-quantized GPTQ/AWQ/FP8/bitsandbytes checkpoints are not
   supported. Legacy non-zip PyTorch checkpoints (torch<1.6), big-endian `.bin` archives,
@@ -610,10 +820,13 @@ would also be rejected if the architecture checked out).
 - ZIP header parsing, the pickle VM, legacy GGML and ONNX protobuf readers are implemented in
   `loki-formats` with no extra third-party crates.
 
-## Planned phases (not in this commit)
+## Remaining work (not in this commit)
 
-- **Legacy-v3 container** (`.ninfer`): header/objects/bindings/resources reader and the canonical
-  `qwen4exp` tensor mapping (Phase C).
+- Legacy v3 architecture adapters beyond Qwen4-35B-A3B (for example DeepSeek V4.1 and Engram
+  component tables) are inspect-only; vision towers and MTP drafting execution remain out of
+  scope. Legacy non-zip PyTorch checkpoints, big-endian archives, encrypted zips, TorchScript
+  archives, GPTQ/AWQ/FP8/bitsandbytes checkpoints and HF MoE checkpoints whose gathers exceed the
+  materialization budget are rejected with explicit hints (use `loki convert`).
 
 ## Testing
 
@@ -647,6 +860,22 @@ would also be rejected if the architecture checked out).
   tensor mapping/coalescing/fused split, budget enforcement, padded-vocab and multi-EOS tokenizer
   synthesis, tokenizer.json/merge caps, GPT-2/Qwen/SentencePiece tokenizer synthesis and chat
   templates, format detection/inspection and GGUF I/O error preservation.
+- `crates/loki-formats/tests/legacy_v3.rs` plus unit tests in `legacy_v3.rs` / `legacy_v3_map.rs`
+  / `hf/tensors.rs`: synthetic legacy v3 container builder (header/JSON/4 KiB alignment, resource
+  + fp32/bf16/q8_0 tensors, whole-object, single element-range part and contiguous multi-part
+  bindings), header/corruption rejections (bad magic, truncated header, JSON length minimum /
+  64 MiB cap / past EOF, non-UTF-8/malformed/wrong-shape JSON, missing alignment padding, zero or
+  oversized shapes, layout/format mismatches, block misalignment, byte-size mismatch, zero-byte
+  objects, overlaps, past-payload ranges, offset overflow, duplicate ids, unknown kinds/encodings,
+  missing/dangling/non-tensor binding targets, empty/reversed/out-of-range/misaligned ranges,
+  non-contiguous and multi-object parts, missing component resources, external/multi-file
+  payloads), classification (unsupported text architecture → `UnsupportedArchitecture`,
+  component-only table → `NotLoadable`, Qwen4 geometry mismatch, external files), real-artifact
+  inspect tests (Qwen4: 1,185 tensors, 1,191 objects, 32,934 bindings, 6 resources, 912 mapped
+  GGUF tensors, 14,611,213,824 materialized bytes, zero-copy PLE table and routed down experts,
+  loadable; DeepSeek V4.1 main and Engram containers inspect-only with header-only timing) and
+  permutation/transform unit tests (`attn_q`, `attn_qkv_gate` and `beta_alpha` row bijections,
+  GDN channel map, `F32Op` evaluators, 912-tensor inventory).
 - `crates/loki-engine/tests/formats.rs`: synthetic GGUF vs equivalent SafeTensors/HF-dir parity
   across `llama`, `mistral`, `qwen2`, `qwen3` (BF16 + QK-norm), `qwen3moe` (F32 + interleaved
   budget test), `mixtral` (BF16), tied output, and sharded SafeTensors — greedy tokens, decoded
@@ -654,6 +883,10 @@ would also be rejected if the architecture checked out).
   `qwen2` (F32 biases) and `qwen3` (BF16 QK-norm) and interleaved `qwen3moe` (materialization
   budget + parity); controlled padded-vocab / multi-EOS stop test, renamed-directory slot-cache
   identity test, and an adapter-gated GPU virtual-GGUF parity test (skip line when no adapter).
+  `tests/qwen4exp.rs` additionally covers the Q8_0 PLE table rule and row decode (`config.rs`,
+  `ngram.rs` unit tests) and an env-gated (`LOKI_QWEN4EXP_NINFER`) real canonical Qwen4 legacy v3
+  container load: `ModelInfo.format == "legacy_v3"`, embedded tokenizer/chat template goldens,
+  greedy France `Paris` + stop 248046 and the Eiffel prefix (compared with the Q5_0 GGUF run).
 - `crates/loki-cli/tests/formats_cli.rs`: `loki inspect` (JSON/human, GGUF/SafeTensors/PyTorch
   `.bin`/HF dirs/legacy GGML/ONNX/TFLite metadata), `loki info`, `loki tokenize`, `loki run` on
   SafeTensors and PyTorch `.bin` directories with stdout parity against the equivalent GGUF,

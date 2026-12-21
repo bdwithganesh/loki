@@ -1047,3 +1047,150 @@ fn qwen4exp_rejects_gpu_and_deferred_options() {
         engine.info().kv_cache_bytes
     );
 }
+
+fn skip_without_ninfer(test: &str) -> Option<PathBuf> {
+    match std::env::var_os("LOKI_QWEN4EXP_NINFER") {
+        Some(value) => {
+            let path = PathBuf::from(value);
+            if path.is_file() {
+                Some(path)
+            } else {
+                eprintln!("skipping {test}: LOKI_QWEN4EXP_NINFER is not a file");
+                None
+            }
+        }
+        None => {
+            eprintln!("skipping {test}: LOKI_QWEN4EXP_NINFER is not set");
+            None
+        }
+    }
+}
+
+#[test]
+fn qwen4exp_ninfer_load_metadata_and_greedy_parity() {
+    let Some(path) = skip_without_ninfer("qwen4exp_ninfer_load_metadata_and_greedy_parity") else {
+        return;
+    };
+    let load_started = std::time::Instant::now();
+    let engine = load(&path, 512);
+    println!(
+        "qwen4exp ninfer load took {:?} (materialized bytes reported via info)",
+        load_started.elapsed()
+    );
+    let info = engine.info();
+    assert_eq!(info.format, "legacy_v3");
+    assert_eq!(info.architecture, "qwen4exp");
+    assert_eq!(info.n_vocab, 248_320);
+    assert_eq!(info.n_embd, 2048);
+    assert_eq!(info.n_layer, 40);
+    assert_eq!(info.context_length, 1_048_576);
+    assert_eq!(info.n_expert, 256);
+    assert_eq!(info.n_expert_used, 8);
+    assert_eq!(info.backend, "cpu (qwen4exp)");
+    assert_eq!(info.kv_type, "f32");
+    assert_eq!(info.tokenizer_pre, "qwen4");
+    assert_eq!(info.file_bytes, 47_398_967_040);
+    assert!(
+        info.warnings
+            .iter()
+            .any(|w| w.contains("ignored 441 bindings")),
+        "{:?}",
+        info.warnings
+    );
+    assert!(
+        info.warnings
+            .iter()
+            .any(|w| w.contains("ignored 2 proposal-head")),
+        "{:?}",
+        info.warnings
+    );
+    let summary = info.qwen4exp.as_ref().expect("qwen4exp summary");
+    assert_eq!(summary.text_layers, 40);
+    assert_eq!(summary.gated_delta_layers, 30);
+    assert_eq!(summary.sparse_attention_layers, 10);
+    assert_eq!(summary.nextn_blocks, 1);
+    assert_eq!(summary.experts, 256);
+    assert_eq!(summary.experts_per_token, 8);
+    assert!(summary.shared_expert);
+    assert_eq!(summary.ple_layers, vec![1]);
+    assert_eq!(summary.ple_ngram_heads, 16);
+    assert_eq!(summary.ple_table_rows, 160_003_584);
+
+    // The embedded tokenizer/chat template reproduce the GGUF tokenizer
+    // exactly: rendered prompts and golden token ids match.
+    let prompt = render_user_chat(&engine, FRANCE_PROMPT);
+    let expected_prompt = concat!(
+        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n",
+        "<|im_start|>user\nWhat is the capital of France? Answer with one word.<|im_end|>\n",
+        "<|im_start|>assistant\n",
+        "<think",
+        ">",
+        "</think",
+        ">"
+    );
+    assert_eq!(prompt, expected_prompt);
+    assert_eq!(engine.tokenize(&prompt, false), GOLDEN_FRANCE_PROMPT_IDS);
+    let eiffel_prompt = render_user_chat(&engine, EIFFEL_PROMPT);
+    assert_eq!(
+        engine.tokenize(&eiffel_prompt, false),
+        GOLDEN_EIFFEL_PROMPT_IDS
+    );
+
+    // Greedy France: "Paris" then stop on <|im_end|> (248046).
+    let req = GenerateRequest {
+        prompt: prompt.clone(),
+        parse_reasoning: false,
+        ..GenerateRequest::new("", SamplingParams::greedy(8))
+    };
+    let out = engine.generate_text(&req).expect("generate");
+    println!(
+        "qwen4exp ninfer France: tokens={:?} finish={:?} content={:?}",
+        out.tokens, out.finish_reason, out.content
+    );
+    assert_eq!(out.finish_reason, FinishReason::Stop);
+    assert_eq!(out.tokens, GOLDEN_FRANCE_TOKENS);
+    assert_eq!(out.content, "Paris");
+    assert_eq!(engine.detokenize(&out.tokens, true).unwrap(), "Paris");
+
+    // Ignoring EOS for one extra step exposes the stop token id 248046.
+    let mut params = SamplingParams::greedy(2);
+    params.ignore_eos = true;
+    let req = GenerateRequest {
+        prompt,
+        parse_reasoning: false,
+        ..GenerateRequest::new("", params)
+    };
+    let out = engine.generate_text(&req).expect("generate");
+    assert_eq!(out.tokens, vec![57590, GOLDEN_STOP_TOKEN]);
+
+    // Greedy Eiffel paragraph: uses the Q8_0 PLE table stored by the container
+    // (GGUF files use Q5_0), so near-ties may differ slightly from the GGUF
+    // run; record the measured stream and require the documented prefix.
+    let req = GenerateRequest {
+        prompt: eiffel_prompt,
+        parse_reasoning: false,
+        ..GenerateRequest::new("", SamplingParams::greedy(64))
+    };
+    let out = engine.generate_text(&req).expect("generate");
+    println!(
+        "qwen4exp ninfer Eiffel: finish={:?} tokens={:?}",
+        out.finish_reason, out.tokens
+    );
+    assert_eq!(out.finish_reason, FinishReason::Length);
+    assert_eq!(out.tokens.len(), 64);
+    assert_eq!(
+        &out.tokens[..GOLDEN_EIFFEL_PREFIX.len()],
+        GOLDEN_EIFFEL_PREFIX,
+        "Eiffel greedy prefix differs on the Q8_0 PLE container: {:?}",
+        out.tokens
+    );
+    assert!(
+        out.content.starts_with(GOLDEN_EIFFEL_PREFIX_TEXT),
+        "Eiffel content: {:?}",
+        out.content
+    );
+    // Measured release parity: the 64-token greedy stream of this Q8_0 PLE
+    // container is identical to the Q5_0 GGUF checkpoint's stream, including
+    // the documented first divergent token 5995.
+    assert_eq!(out.tokens[15], OUR_EIFFEL_DIVERGENT_TOKEN);
+}

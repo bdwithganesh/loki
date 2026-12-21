@@ -641,7 +641,7 @@ impl SafeTensorsModel {
                     dir.display()
                 ),
                 hint: Some(
-                    "PyTorch .bin and legacy container loading are planned for a future release"
+                    "use model.safetensors, model.safetensors.index.json, pytorch_model.bin(.index.json), a single Qwen4 legacy v3 .ninfer container, or a supported Hugging Face model directory"
                         .into(),
                 ),
             }),

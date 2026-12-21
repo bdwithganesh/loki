@@ -23,23 +23,130 @@ pub struct ByteRange {
     pub len: u64,
 }
 
+/// Element-level F32 synthesis operations used by legacy v3 containers whose
+/// stored tensor layout differs from the canonical GGUF tensor layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum F32Op {
+    /// BF16 vector -> F32 with +1.0 added to every element (normalized gains).
+    Bf16AddOne,
+    /// 32-value F32 vector: read even positions first, then odd positions, and
+    /// compute `-exp(x)` in F32 for each value.
+    F32NegExpDeinterleave,
+    /// BF16 `[4, 8192]` tap-major convolution -> F32 GGUF linear order
+    /// (`channel * 4 + tap`) with the value-channel permutation applied to
+    /// channels `4096..8192`.
+    GdnConv1d,
+}
+
+impl F32Op {
+    /// Evaluate the operation over the raw source bytes, returning F32 output
+    /// values in canonical GGUF order.
+    pub fn eval(self, input: &[u8]) -> Result<Vec<f32>, String> {
+        match self {
+            F32Op::Bf16AddOne => {
+                if input.len() % 2 != 0 {
+                    return Err(format!(
+                        "BF16 input length {} is not a multiple of 2 bytes",
+                        input.len()
+                    ));
+                }
+                let mut out = Vec::with_capacity(input.len() / 2);
+                for chunk in input.chunks_exact(2) {
+                    let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    out.push(f32::from_bits((bits as u32) << 16) + 1.0);
+                }
+                Ok(out)
+            }
+            F32Op::F32NegExpDeinterleave => {
+                if input.len() != 32 * 4 {
+                    return Err(format!(
+                        "expected {} source bytes, found {}",
+                        32 * 4,
+                        input.len()
+                    ));
+                }
+                let mut values = [0f32; 32];
+                for (i, slot) in values.iter_mut().enumerate() {
+                    let b = &input[i * 4..i * 4 + 4];
+                    *slot = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                }
+                let mut out = Vec::with_capacity(32);
+                for i in 0..16 {
+                    out.push(-values[2 * i].exp());
+                }
+                for i in 0..16 {
+                    out.push(-values[2 * i + 1].exp());
+                }
+                Ok(out)
+            }
+            F32Op::GdnConv1d => {
+                if input.len() != 4 * 8192 * 2 {
+                    return Err(format!(
+                        "expected {} source bytes, found {}",
+                        4 * 8192 * 2,
+                        input.len()
+                    ));
+                }
+                let mut bf = [0f32; 4 * 8192];
+                for (i, slot) in bf.iter_mut().enumerate() {
+                    let b = &input[i * 2..i * 2 + 2];
+                    let bits = u16::from_le_bytes([b[0], b[1]]);
+                    *slot = f32::from_bits((bits as u32) << 16);
+                }
+                let mut out = vec![0f32; 4 * 8192];
+                for tap in 0..4 {
+                    for channel in 0..8192 {
+                        let channel_out = map_gdn_qkv_channel(channel);
+                        out[channel_out * 4 + tap] = bf[tap * 8192 + channel];
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+/// Maps a legacy v3 GDN packed channel (`[q | k | v | z]`, with the 32 value
+/// heads stored as interleaved 16-head halves) to the canonical GGUF channel.
+pub fn map_gdn_qkv_channel(channel: usize) -> usize {
+    if channel < 4096 {
+        return channel;
+    }
+    let v = channel - 4096;
+    let block = v / 128;
+    let offset = v % 128;
+    let head = block / 2 + (block % 2) * 16;
+    4096 + head * 128 + offset
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct F32OpPlan {
+    pub op: F32Op,
+    /// Source byte range in the container backing.
+    pub range: ByteRange,
+}
+
 #[derive(Debug, Clone)]
 pub enum PlannedData {
     /// One contiguous zero-copy range.
     Range(ByteRange),
     /// Materialized by concatenating these ranges in order.
     Copy(Vec<ByteRange>),
+    /// Materialized F32 output computed by an element-level operation.
+    F32Op(F32OpPlan),
 }
 
 impl PlannedData {
     pub fn is_copy(&self) -> bool {
-        matches!(self, PlannedData::Copy(_))
+        matches!(self, PlannedData::Copy(_) | PlannedData::F32Op(_))
     }
 
+    /// Source byte ranges consumed by this tensor (in order).
     pub fn ranges(&self) -> &[ByteRange] {
         match self {
             PlannedData::Range(r) => std::slice::from_ref(r),
             PlannedData::Copy(v) => v,
+            PlannedData::F32Op(p) => std::slice::from_ref(&p.range),
         }
     }
 }
@@ -48,11 +155,17 @@ impl PlannedData {
 pub struct PlannedTensor {
     pub name: String,
     pub dims: Vec<u64>,
+    /// Canonical GGUF output storage type.
     pub ty: GgmlType,
+    /// Storage type of the raw source bytes (`Range`/`Copy`). Equal to `ty`
+    /// unless the container stores the tensor in another type that is cast to
+    /// `ty` during synthesis (for example BF16 router rows mapped to F32).
+    pub source_ty: GgmlType,
     pub numel: u64,
+    /// Byte length of the canonical output tensor (`ty`).
     pub byte_len: u64,
     pub data: PlannedData,
-    /// Source HF tensor name(s) for diagnostics.
+    /// Source container parameter name(s) for diagnostics.
     pub source: String,
 }
 
@@ -176,6 +289,7 @@ fn plan_matrix(
         name: gguf_name.to_string(),
         dims,
         ty,
+        source_ty: ty,
         numel: src.info.numel,
         byte_len,
         data: PlannedData::Range(ByteRange {
@@ -255,6 +369,7 @@ fn plan_stacked_3d(
         name: gguf_name.to_string(),
         dims: gguf_dims,
         ty,
+        source_ty: ty,
         numel,
         byte_len,
         data: PlannedData::Range(ByteRange {
@@ -348,6 +463,7 @@ fn plan_stacked_experts(
         name: gguf_name.to_string(),
         dims: gguf_dims,
         ty,
+        source_ty: ty,
         numel,
         byte_len,
         data,
@@ -431,6 +547,7 @@ fn plan_fused_gate_up(
         name: gate_name.to_string(),
         dims: dims.clone(),
         ty,
+        source_ty: ty,
         numel,
         byte_len,
         data: PlannedData::Copy(gate_ranges),
@@ -440,6 +557,7 @@ fn plan_fused_gate_up(
         name: up_name.to_string(),
         dims,
         ty,
+        source_ty: ty,
         numel,
         byte_len,
         data: PlannedData::Copy(up_ranges),

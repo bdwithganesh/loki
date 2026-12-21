@@ -8,6 +8,7 @@
 //! (copy targets stream source ranges directly, cast/quant targets convert
 //! in row batches with rayon).
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -16,13 +17,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use loki_gguf::quant_convert::encode_f32;
 use loki_gguf::{
-    dequantize_row, tensor_byte_len, Backing, GgmlType, GgufStreamBuilder, QuantRecipe, QuantTarget,
+    dequantize_row, tensor_byte_len, Backing, GgmlType, GgufStreamBuilder, QuantRecipe,
+    QuantTarget, Value,
 };
 use rayon::prelude::*;
 
 use crate::detect::{detect_format, ModelFormat};
 use crate::error::{io_at, FormatError};
-use crate::hf::tensors::{ByteRange, PlannedData};
+use crate::hf::tensors::{ByteRange, PlannedData, TensorPlan};
 use crate::synthesize::analyze_hf;
 use crate::weights::open_hf_weights;
 
@@ -308,6 +310,9 @@ struct OutTensor {
     /// Target byte length in the output GGUF.
     byte_len: u64,
     data: PlannedData,
+    /// True when the output bytes can be copied directly from the source
+    /// ranges (no cast, quantization or element transform).
+    raw_copy: bool,
 }
 
 fn io_invalid(msg: impl Into<String>) -> std::io::Error {
@@ -434,15 +439,77 @@ impl<'a> Iterator for CopyChunks<'a> {
     }
 }
 
-fn ranges_of(data: &PlannedData) -> &[ByteRange] {
-    match data {
-        PlannedData::Range(r) => std::slice::from_ref(r),
-        PlannedData::Copy(v) => v.as_slice(),
+/// Prepared conversion input shared by Hugging Face checkpoints and legacy v3
+/// containers.
+struct PreparedConversion {
+    input_format: ModelFormat,
+    layer_count: usize,
+    metadata: BTreeMap<String, Value>,
+    plan: TensorPlan,
+    backings: Vec<Backing>,
+    source_bytes: u64,
+    warnings: Vec<String>,
+    /// Bytes materialized while opening the container (streamed conversion
+    /// transforms are not charged here).
+    materialized_bytes: u64,
+}
+
+fn prepare_conversion(
+    input: &Path,
+    format: ModelFormat,
+    max_materialize_bytes: u64,
+) -> Result<PreparedConversion, FormatError> {
+    match format {
+        ModelFormat::SafeTensors | ModelFormat::TorchBin => {
+            let (input_format, _is_dir, model) =
+                open_hf_weights(input, max_materialize_bytes)?;
+            let analysis = analyze_hf(model.as_ref())?;
+            let mut metadata = analysis.config.metadata.clone();
+            for (k, v) in &analysis.tokenizer.metadata {
+                metadata.insert(k.clone(), v.clone());
+            }
+            let layer_count = analysis.config.n_layer;
+            let warnings = analysis.warnings;
+            let (backings, source_bytes, _model_warnings, extra_materialized) =
+                model.into_backings();
+            Ok(PreparedConversion {
+                input_format,
+                layer_count,
+                metadata,
+                plan: analysis.plan,
+                backings,
+                source_bytes,
+                warnings,
+                materialized_bytes: extra_materialized,
+            })
+        }
+        ModelFormat::LegacyV3 => {
+            let analysis = crate::legacy_v3_map::analyze_legacy_v3(input)?;
+            let warnings = analysis.plan.warnings.clone();
+            let backings = vec![Backing::open(input)?];
+            Ok(PreparedConversion {
+                input_format: ModelFormat::LegacyV3,
+                layer_count: crate::legacy_v3_map::BLOCK_COUNT,
+                metadata: analysis.metadata,
+                plan: analysis.plan,
+                backings,
+                source_bytes: analysis.source_bytes,
+                warnings,
+                materialized_bytes: 0,
+            })
+        }
+        other => Err(FormatError::UnsupportedFormat {
+            detail: format!("format '{}' cannot be converted", other.as_str()),
+            hint: Some(
+                "loki convert accepts SafeTensors, PyTorch .bin, Hugging Face model directories and Qwen4 legacy v3 containers"
+                    .into(),
+            ),
+        }),
     }
 }
 
 /// Convert a SafeTensors or PyTorch `.bin` checkpoint (file or Hugging Face
-/// directory) to a canonical GGUF v3 file.
+/// directory) or a Qwen4 legacy v3 container to a canonical GGUF v3 file.
 pub fn convert_to_gguf(
     input: &Path,
     output: &Path,
@@ -485,7 +552,7 @@ pub fn convert_to_gguf(
 
     let detection = detect_format(input)?;
     match detection.format {
-        ModelFormat::SafeTensors | ModelFormat::TorchBin => {}
+        ModelFormat::SafeTensors | ModelFormat::TorchBin | ModelFormat::LegacyV3 => {}
         ModelFormat::Gguf => {
             return Err(FormatError::UnsupportedFormat {
                 detail: format!(
@@ -493,7 +560,7 @@ pub fn convert_to_gguf(
                     input.display()
                 ),
                 hint: Some(
-                    "use `loki quantize` to re-quantize GGUF files; `loki convert` accepts SafeTensors and PyTorch .bin checkpoints or Hugging Face model directories"
+                    "use `loki quantize` to re-quantize GGUF files; `loki convert` accepts SafeTensors, PyTorch .bin, Qwen4 legacy v3 containers or Hugging Face model directories"
                         .into(),
                 ),
             })
@@ -506,42 +573,48 @@ pub fn convert_to_gguf(
             return Err(crate::onnx::OnnxSummary::parse(&detection.entry)?
                 .not_loadable_error())
         }
-        ModelFormat::LegacyV3 => {
-            return Err(FormatError::UnsupportedFormat {
-                detail: "conversion from legacy v3 containers is planned for a future release"
-                    .to_string(),
-                hint: Some(
-                    "this build converts SafeTensors and PyTorch .bin checkpoints or Hugging Face model directories"
-                        .into(),
-                ),
-            })
-        }
         ModelFormat::Unknown => {
             return Err(FormatError::UnsupportedFormat {
                 detail: format!("{} is not a convertible model format", input.display()),
                 hint: Some(
-                    "loki convert accepts SafeTensors and PyTorch .bin checkpoints or Hugging Face model directories"
+                    "loki convert accepts SafeTensors, PyTorch .bin, Qwen4 legacy v3 containers or Hugging Face model directories"
                         .into(),
                 ),
             })
         }
     }
 
-    let (input_format, _is_dir, model) = open_hf_weights(input, opts.max_materialize_bytes)?;
-    let analysis = analyze_hf(model.as_ref())?;
-    let layer_count = analysis.config.n_layer;
-    let warnings = analysis.warnings;
-    let mut metadata = analysis.config.metadata.clone();
-    for (k, v) in analysis.tokenizer.metadata {
-        metadata.insert(k, v);
-    }
+    let prepared = prepare_conversion(input, detection.format, opts.max_materialize_bytes)?;
+    convert_prepared(input, output, opts, prepared)
+}
+
+/// Write a prepared synthesis plan to a canonical GGUF file: raw ranges and
+/// concatenations are streamed unchanged for `copy`, casts/quantization are
+/// encoded in bounded row batches, and legacy v3 `F32Op` transforms are
+/// evaluated per tensor.
+fn convert_prepared(
+    input: &Path,
+    output: &Path,
+    opts: &ConvertOptions,
+    prepared: PreparedConversion,
+) -> Result<ConvertReport, FormatError> {
+    let PreparedConversion {
+        input_format,
+        layer_count,
+        metadata,
+        plan,
+        backings,
+        source_bytes,
+        warnings,
+        materialized_bytes: container_materialized_bytes,
+    } = prepared;
 
     // Decide each output tensor's target type before writing headers.
-    let mut out_tensors: Vec<OutTensor> = Vec::with_capacity(analysis.plan.tensors.len());
+    let mut out_tensors: Vec<OutTensor> = Vec::with_capacity(plan.tensors.len());
     let mut fallback: Vec<ConvertFallback> = Vec::new();
     let mut copied_tensors = 0usize;
     let mut converted_tensors = 0usize;
-    for t in analysis.plan.tensors {
+    for t in plan.tensors {
         let requested = match opts.quant {
             ConvertQuant::Copy => t.ty,
             ConvertQuant::Target(target) => target.target_for_tensor(&t.name, layer_count),
@@ -580,21 +653,36 @@ pub fn convert_to_gguf(
                 name: t.name.clone(),
                 detail: format!("cannot compute {} tensor size: {e}", dst_ty.name()),
             })?;
-        if dst_ty != t.ty {
-            validate_row_limits(&t.name, row_len, t.ty, dst_ty)?;
+        let raw_copy =
+            !matches!(t.data, PlannedData::F32Op(_)) && dst_ty == t.ty && t.source_ty == t.ty;
+        if !raw_copy {
+            validate_row_limits(&t.name, row_len, t.source_ty, dst_ty)?;
             converted_tensors += 1;
         } else {
             copied_tensors += 1;
         }
+        let src_byte_len = match &t.data {
+            PlannedData::F32Op(_) => t.byte_len,
+            _ => t
+                .data
+                .ranges()
+                .iter()
+                .try_fold(0u64, |acc, r| acc.checked_add(r.len))
+                .ok_or_else(|| FormatError::CorruptTensor {
+                    name: t.name.clone(),
+                    detail: "source byte count overflows u64".into(),
+                })?,
+        };
         out_tensors.push(OutTensor {
             name: t.name,
             dims: t.dims,
-            src_ty: t.ty,
+            src_ty: t.source_ty,
             dst_ty,
             numel: t.numel,
-            src_byte_len: t.byte_len,
+            src_byte_len,
             byte_len,
             data: t.data,
+            raw_copy,
         });
     }
 
@@ -623,11 +711,6 @@ pub fn convert_to_gguf(
         let mut writer = BufWriter::with_capacity(1 << 20, partial_file);
         builder.write_header(&mut writer)?;
 
-        let (backings, source_bytes, _model_warnings, extra_materialized) = model.into_backings();
-        // `warnings` already includes model/container warnings once via
-        // `analyze_hf`.
-        let warnings = warnings;
-
         let total = out_tensors.len();
         let mut done_bytes: u64 = 0;
         for (i, t) in out_tensors.iter().enumerate() {
@@ -642,7 +725,7 @@ pub fn convert_to_gguf(
                 done_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
                 total_tensor_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             );
-            if t.dst_ty == t.src_ty {
+            if t.raw_copy {
                 match &t.data {
                     PlannedData::Range(r) => {
                         let backing =
@@ -695,9 +778,101 @@ pub fn convert_to_gguf(
                         };
                         builder.write_tensor_chunks(&mut writer, i, chunks)?;
                     }
+                    PlannedData::F32Op(_) => {
+                        unreachable!("raw_copy excludes element-transform tensors")
+                    }
                 }
+            } else if let PlannedData::F32Op(op) = &t.data {
+                let range = &op.range;
+                let backing =
+                    backings
+                        .get(range.shard)
+                        .ok_or_else(|| FormatError::CorruptTensor {
+                            name: t.name.clone(),
+                            detail: "source backing index out of range".into(),
+                        })?;
+                let start = usize::try_from(range.offset).map_err(|_| FormatError::Limits {
+                    what: format!("offset of tensor '{}'", t.name),
+                    limit: usize::MAX as u64,
+                })?;
+                let len = usize::try_from(range.len).map_err(|_| FormatError::Limits {
+                    what: format!("length of tensor '{}'", t.name),
+                    limit: usize::MAX as u64,
+                })?;
+                let end = start
+                    .checked_add(len)
+                    .ok_or_else(|| FormatError::CorruptTensor {
+                        name: t.name.clone(),
+                        detail: "source range overflow".into(),
+                    })?;
+                let slice = backing.as_slice().get(start..end).ok_or_else(|| {
+                    FormatError::CorruptTensor {
+                        name: t.name.clone(),
+                        detail: "source range is outside its backing buffer".into(),
+                    }
+                })?;
+                let values = op.op.eval(slice).map_err(|e| FormatError::CorruptTensor {
+                    name: t.name.clone(),
+                    detail: format!("element transform failed: {e}"),
+                })?;
+                if values.len() as u64 != t.numel {
+                    return Err(FormatError::CorruptTensor {
+                        name: t.name.clone(),
+                        detail: format!(
+                            "element transform produced {} values, expected {}",
+                            values.len(),
+                            t.numel
+                        ),
+                    });
+                }
+                let bytes: Vec<u8> = if t.dst_ty == GgmlType::F32 {
+                    let mut out = Vec::with_capacity(values.len() * 4);
+                    for v in &values {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                    out
+                } else {
+                    let row_len = usize::try_from(t.dims[0]).map_err(|_| FormatError::Limits {
+                        what: format!("row length of tensor '{}'", t.name),
+                        limit: usize::MAX as u64,
+                    })?;
+                    if row_len == 0 || values.len() % row_len != 0 {
+                        return Err(FormatError::CorruptTensor {
+                            name: t.name.clone(),
+                            detail: "tensor element count is not a multiple of its row length"
+                                .into(),
+                        });
+                    }
+                    let encoded: Result<Vec<Vec<u8>>, String> = values
+                        .par_chunks(row_len)
+                        .map(|row| {
+                            encode_f32(row, t.dst_ty)
+                                .map_err(|e| format!("encode {} row failed: {e}", t.dst_ty.name()))
+                        })
+                        .collect();
+                    let parts = encoded.map_err(|e| FormatError::CorruptTensor {
+                        name: t.name.clone(),
+                        detail: e,
+                    })?;
+                    let mut out = Vec::with_capacity(usize::try_from(t.byte_len).unwrap_or(0));
+                    for p in parts {
+                        out.extend_from_slice(&p);
+                    }
+                    out
+                };
+                if bytes.len() as u64 != t.byte_len {
+                    return Err(FormatError::CorruptTensor {
+                        name: t.name.clone(),
+                        detail: format!(
+                            "transformed {} bytes but expected {}",
+                            bytes.len(),
+                            t.byte_len
+                        ),
+                    });
+                }
+                builder.write_tensor(&mut writer, i, &bytes)?;
             } else {
-                let ranges: &[ByteRange] = ranges_of(&t.data);
+                let ranges: &[ByteRange] = t.data.ranges();
                 let row_len = t.dims[0];
                 let rows = t.numel / row_len;
                 if rows * row_len != t.numel {
@@ -829,7 +1004,7 @@ pub fn convert_to_gguf(
             source_bytes,
             output_bytes,
             tensor_bytes,
-            materialized_bytes: extra_materialized,
+            materialized_bytes: container_materialized_bytes,
             warnings,
         })
     }
@@ -960,5 +1135,274 @@ mod tests {
         let err = validate_row_limits("q8big", limit / 4 + 32 * 17, GgmlType::Q8_0, GgmlType::F32)
             .unwrap_err();
         assert!(err.to_string().contains("q8big"), "{err}");
+    }
+
+    /// Build a tiny plan exercising legacy-v3 streaming: BF16 -> F32 cast
+    /// ranges, `F32Op` transforms (`+1`, `-exp` de-interleave, GDN conv
+    /// reorder) and a concatenated multi-range copy.
+    fn synthetic_legacy_plan() -> (Vec<u8>, TensorPlan) {
+        use crate::hf::tensors::{F32Op, F32OpPlan, PlannedTensor};
+
+        let mut bytes: Vec<u8> = Vec::new();
+        // 1) BF16 [4, 2] source for a plain BF16 -> F32 cast.
+        let cast_off = bytes.len() as u64;
+        let cast_vals = [1.0f32, 2.0, 3.0, 4.0, -1.0, 0.5, 0.0, -0.5];
+        for v in cast_vals {
+            let bits = (v.to_bits() >> 16) as u16;
+            bytes.extend_from_slice(&bits.to_le_bytes());
+        }
+        // 2) BF16 8192-vector for the +1 transform.
+        let addone_off = bytes.len() as u64;
+        for i in 0..8192 {
+            let bits: u16 = if i % 2 == 0 { 0x3F80 } else { 0xBF00 }; // 1.0 / -0.5
+            bytes.extend_from_slice(&bits.to_le_bytes());
+        }
+        // 3) F32 32-vector for -exp de-interleave.
+        let alog_off = bytes.len() as u64;
+        let mut alog = [0f32; 32];
+        for (i, slot) in alog.iter_mut().enumerate() {
+            *slot = if i % 2 == 0 {
+                i as f32 * 0.125
+            } else {
+                -0.5 + i as f32 * 0.0625
+            };
+            bytes.extend_from_slice(&slot.to_le_bytes());
+        }
+        // 4) F32 concatenated copy with a gap between the two source ranges.
+        let copy_a = bytes.len() as u64;
+        for v in [10.0f32, 20.0, 30.0, 40.0] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        bytes.extend_from_slice(&[0xEE; 16]); // never read
+        let copy_b = bytes.len() as u64;
+        for v in [50.0f32, 60.0, 70.0, 80.0] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        // 5) BF16 [4, 8192] tap-major convolution for the GDN reorder op.
+        let conv_off = bytes.len() as u64;
+        for i in 0..4 * 8192 {
+            // Integers <= 251 are exact in BF16.
+            let bits = (((i % 251) as f32).to_bits() >> 16) as u16;
+            bytes.extend_from_slice(&bits.to_le_bytes());
+        }
+
+        let span = |offset: u64, len: u64| ByteRange {
+            shard: 0,
+            offset,
+            len,
+        };
+        let tensor =
+            |name: &str, dims: Vec<u64>, ty: GgmlType, source_ty: GgmlType, data: PlannedData| {
+                PlannedTensor {
+                    numel: dims.iter().product(),
+                    byte_len: tensor_byte_len(ty, dims.iter().product::<u64>()).unwrap(),
+                    name: name.to_string(),
+                    dims,
+                    ty,
+                    source_ty,
+                    data,
+                    source: format!("synthetic {name}"),
+                }
+            };
+        let tensors = vec![
+            tensor(
+                "cast.weight",
+                vec![4, 2],
+                GgmlType::F32,
+                GgmlType::BF16,
+                PlannedData::Range(span(cast_off, 16)),
+            ),
+            tensor(
+                "addone.weight",
+                vec![8192],
+                GgmlType::F32,
+                GgmlType::BF16,
+                PlannedData::F32Op(F32OpPlan {
+                    op: F32Op::Bf16AddOne,
+                    range: span(addone_off, 8192 * 2),
+                }),
+            ),
+            tensor(
+                "blk.0.ssm_a",
+                vec![32],
+                GgmlType::F32,
+                GgmlType::F32,
+                PlannedData::F32Op(F32OpPlan {
+                    op: F32Op::F32NegExpDeinterleave,
+                    range: span(alog_off, 32 * 4),
+                }),
+            ),
+            tensor(
+                "copy.weight",
+                vec![8],
+                GgmlType::F32,
+                GgmlType::F32,
+                PlannedData::Copy(vec![span(copy_a, 16), span(copy_b, 16)]),
+            ),
+            tensor(
+                "blk.0.ssm_conv1d.weight",
+                vec![4, 8192],
+                GgmlType::F32,
+                GgmlType::BF16,
+                PlannedData::F32Op(F32OpPlan {
+                    op: F32Op::GdnConv1d,
+                    range: span(conv_off, 4 * 8192 * 2),
+                }),
+            ),
+        ];
+        (
+            bytes,
+            TensorPlan {
+                tensors,
+                materialize_bytes: 0,
+                warnings: Vec::new(),
+                tied_output: false,
+            },
+        )
+    }
+
+    fn prepared_from_plan(bytes: &[u8], plan: TensorPlan) -> PreparedConversion {
+        let mut metadata = std::collections::BTreeMap::new();
+        metadata.insert(
+            "general.architecture".to_string(),
+            Value::String("test".into()),
+        );
+        PreparedConversion {
+            input_format: ModelFormat::LegacyV3,
+            layer_count: 41,
+            metadata,
+            plan,
+            backings: vec![Backing::from_vec(bytes.to_vec())],
+            source_bytes: bytes.len() as u64,
+            warnings: Vec::new(),
+            materialized_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn legacy_f32_ops_casts_and_copy_ranges_stream_correctly() {
+        use crate::hf::tensors::F32Op;
+        use loki_gguf::GgufFile;
+
+        let dir = test_dir("legacy-plan");
+        let input = dir.join("input.ninfer");
+        fs::write(&input, b"placeholder").unwrap();
+        let copy_opts = || ConvertOptions {
+            quant: ConvertQuant::Copy,
+            force: false,
+            max_materialize_bytes: crate::DEFAULT_MAX_MATERIALIZE_BYTES,
+        };
+
+        // --quant copy: canonical F32 output for every tensor.
+        let (bytes, plan) = synthetic_legacy_plan();
+        let out = dir.join("copy.gguf");
+        let report =
+            convert_prepared(&input, &out, &copy_opts(), prepared_from_plan(&bytes, plan)).unwrap();
+        assert_eq!(report.input_format, ModelFormat::LegacyV3);
+        assert_eq!(report.tensor_count, 5);
+        assert_eq!(report.copied_tensors, 1, "only copy.weight is raw copy");
+        assert_eq!(report.converted_tensors, 4);
+        let gguf = GgufFile::open(&out).unwrap();
+        for (name, dims) in [
+            ("cast.weight", vec![4u64, 2]),
+            ("addone.weight", vec![8192]),
+            ("blk.0.ssm_a", vec![32]),
+            ("copy.weight", vec![8]),
+            ("blk.0.ssm_conv1d.weight", vec![4, 8192]),
+        ] {
+            let info = gguf.tensor(name).expect(name);
+            assert_eq!(info.dims, dims, "{name}");
+            assert_eq!(info.ty, GgmlType::F32, "{name}");
+        }
+        assert_eq!(
+            gguf.tensor_f32("cast.weight").unwrap(),
+            vec![1.0, 2.0, 3.0, 4.0, -1.0, 0.5, 0.0, -0.5]
+        );
+        let addone = gguf.tensor_f32("addone.weight").unwrap();
+        assert_eq!(addone.len(), 8192);
+        assert!(addone.chunks(2).all(|c| c[0] == 2.0 && c[1] == 0.5));
+        assert_eq!(
+            gguf.tensor_f32("copy.weight").unwrap(),
+            vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0]
+        );
+        // F32Op outputs equal direct evaluation of the source bytes from the
+        // synthetic backing layout.
+        let backing = Backing::from_vec(bytes.clone());
+        let raw = backing.as_slice();
+        let alog_off = 16 + 8192 * 2;
+        let alog_raw = &raw[alog_off..alog_off + 128];
+        let expected_alog = F32Op::F32NegExpDeinterleave.eval(alog_raw).unwrap();
+        assert_eq!(gguf.tensor_f32("blk.0.ssm_a").unwrap(), expected_alog);
+        let conv_off = alog_off + 128 + 16 + 16 + 16;
+        let conv_raw = &raw[conv_off..conv_off + 4 * 8192 * 2];
+        let expected_conv = F32Op::GdnConv1d.eval(conv_raw).unwrap();
+        assert_eq!(
+            gguf.tensor_f32("blk.0.ssm_conv1d.weight").unwrap(),
+            expected_conv
+        );
+        // Spot-check the GDN channel/tap mapping in the written file:
+        // container channel 1, tap 2 holds bf16((2 * 8192 + 1) % 251) = 70.0.
+        let ch1_out = crate::hf::tensors::map_gdn_qkv_channel(1);
+        assert_eq!(expected_conv[ch1_out * 4 + 2], 70.0);
+        let ch512_out = crate::hf::tensors::map_gdn_qkv_channel(4096 + 128);
+        assert_eq!(ch512_out, 4096 + 16 * 128);
+        // Container channel 4096 + 128 (v head 16, first channel), tap 0.
+        let idx = (4096 + 128) % 251;
+        assert_eq!(expected_conv[ch512_out * 4], idx as f32);
+
+        // --quant f16: every tensor is re-encoded per row (including F32Op and
+        // cast rows) in bounded memory.
+        let (bytes, plan) = synthetic_legacy_plan();
+        let out16 = dir.join("f16.gguf");
+        let report = convert_prepared(
+            &input,
+            &out16,
+            &ConvertOptions {
+                quant: ConvertQuant::Target(loki_gguf::QuantTarget::Single(GgmlType::F16)),
+                force: false,
+                max_materialize_bytes: crate::DEFAULT_MAX_MATERIALIZE_BYTES,
+            },
+            prepared_from_plan(&bytes, plan),
+        )
+        .unwrap();
+        assert_eq!(report.tensor_count, 5);
+        assert_eq!(report.copied_tensors, 0);
+        assert_eq!(report.converted_tensors, 5);
+        let gguf = GgufFile::open(&out16).unwrap();
+        for info in gguf.tensors() {
+            assert_eq!(info.ty, GgmlType::F16, "{}", info.name);
+        }
+        // All cast values are exact in F16 as well.
+        assert_eq!(
+            gguf.tensor_f32("cast.weight").unwrap(),
+            vec![1.0, 2.0, 3.0, 4.0, -1.0, 0.5, 0.0, -0.5]
+        );
+        assert_eq!(
+            gguf.tensor_f32("copy.weight").unwrap(),
+            vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0]
+        );
+        let a_log_f16 = gguf.tensor_f32("blk.0.ssm_a").unwrap();
+        // F16 has less precision than F32 but the shape/content order holds.
+        assert_eq!(a_log_f16.len(), 32);
+        assert!((a_log_f16[0] - expected_alog[0]).abs() < 0.01);
+
+        // F32Op tensors are not accepted as raw copies on a destination-type
+        // mismatch beyond supported casts; sanity-check the error path by
+        // verifying a malformed F32Op range is rejected during conversion.
+        let (_, mut bad_plan) = synthetic_legacy_plan();
+        if let PlannedData::F32Op(op) = &mut bad_plan.tensors[2].data {
+            op.range.len -= 4;
+        }
+        let bad_out = dir.join("bad.gguf");
+        let err = convert_prepared(
+            &input,
+            &bad_out,
+            &copy_opts(),
+            prepared_from_plan(&bytes, bad_plan),
+        )
+        .unwrap_err();
+        assert!(matches!(err, FormatError::CorruptTensor { .. }), "{err:?}");
+        assert!(!bad_out.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

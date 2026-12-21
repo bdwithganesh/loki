@@ -1485,3 +1485,98 @@ fn cli_inspect_legacy_ggml_and_onnx_inspect_only() {
 
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn legacy_v3_ninfer_inspect_info_and_convert_cli() {
+    let root = temp_dir("legacy-v3");
+    let payload = vec![0u8; 32];
+    let meta = json!({
+        "components": {
+            "text": {
+                "config": {"architectures": ["SomeOtherForCausalLM"], "model_type": "some_other_arch"},
+                "resources": {"tokenizer.json": "resource/text/tokenizer.json"}
+            }
+        },
+        "objects": [
+            {"id": "resource/text/tokenizer.json", "kind": "resource", "encoding": "raw_bytes_v1", "offset": 0, "bytes": 16},
+            {"id": "weight/000000", "kind": "tensor", "shape": [4], "format": "fp32", "layout": "contiguous_le_v1", "offset": 16, "bytes": 16}
+        ],
+        "bindings": {"text/test": {"object": "weight/000000"}},
+        "uses": [],
+        "metadata": {"name": "cli-legacy"},
+        "files": [{"path": null, "payload_bytes": payload.len() as u64}]
+    });
+    let json = serde_json::to_vec(&meta).unwrap();
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"NINFER\0\x03");
+    bytes.extend_from_slice(&(json.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(&[0x5A; 16]);
+    bytes.extend_from_slice(&json);
+    while bytes.len() % 4096 != 0 {
+        bytes.push(0);
+    }
+    bytes.extend_from_slice(&payload);
+    let path = root.join("other.ninfer");
+    fs::write(&path, &bytes).unwrap();
+
+    // JSON inspect: legacy v3 fields, components/resources, inspect-only hint.
+    let out = run(&["inspect", path.to_str().unwrap(), "--json"]);
+    let v: Json = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["format"], "legacy_v3");
+    assert_eq!(v["container"], "legacy_v3");
+    assert_eq!(v["architecture"], "some_other_arch");
+    assert_eq!(v["name"], "cli-legacy");
+    assert_eq!(v["tensor_count"], 1);
+    assert_eq!(v["total_params"], 4);
+    assert_eq!(v["total_tensor_bytes"], 16);
+    assert_eq!(v["loadable"], false);
+    assert!(v["hint"].as_str().unwrap().contains("inspect-only"));
+    assert_eq!(v["resources"][0], "resource/text/tokenizer.json");
+    assert!(v["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w.as_str().unwrap().contains("components:")));
+    assert!(v["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w.as_str().unwrap().contains("1 tensors + 1 resources")));
+
+    // Human inspect output.
+    let human = run(&["inspect", path.to_str().unwrap()]);
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains("Format: legacy_v3"), "{text}");
+    assert!(text.contains("Architecture: some_other_arch"), "{text}");
+    assert!(text.contains("Loadable: no"), "{text}");
+
+    // Unsupported legacy v3 architectures fail loading/conversion clearly.
+    let info = Command::new(loki_bin())
+        .args(["info", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!info.status.success());
+    let err = String::from_utf8_lossy(&info.stderr);
+    assert!(
+        err.contains("some_other_arch") && err.contains("inspect-only"),
+        "{err}"
+    );
+    let out_gguf = root.join("out.gguf");
+    let conv = Command::new(loki_bin())
+        .args([
+            "convert",
+            path.to_str().unwrap(),
+            "-o",
+            out_gguf.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!conv.status.success());
+    let err = String::from_utf8_lossy(&conv.stderr);
+    assert!(
+        err.contains("some_other_arch") && err.contains("inspect-only"),
+        "{err}"
+    );
+    assert!(!out_gguf.exists());
+    let _ = fs::remove_dir_all(root);
+}

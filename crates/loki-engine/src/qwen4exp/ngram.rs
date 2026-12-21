@@ -453,6 +453,65 @@ mod tests {
     }
 
     #[test]
+    fn lookup_rows_decodes_q8_0_table_rows_exactly() {
+        use loki_gguf::quant_convert::encode_f32;
+        use loki_gguf::{GgmlType, GgufBuilder, Value};
+
+        let rows = 4usize;
+        let width = 128usize;
+        let mut raw_rows: Vec<Vec<u8>> = Vec::new();
+        let mut decoded_rows: Vec<Vec<f32>> = Vec::new();
+        for r in 0..rows {
+            let vals: Vec<f32> = (0..width)
+                .map(|i| ((r * 131 + i * 7) % 97) as f32 * 0.03125 - 1.5)
+                .collect();
+            let encoded = encode_f32(&vals, GgmlType::Q8_0).unwrap();
+            // 128 values = 4 Q8_0 blocks x 34 bytes = 136 bytes per row.
+            assert_eq!(encoded.len(), width / 32 * 34);
+            let mut decoded = vec![0f32; width];
+            dequantize_row(GgmlType::Q8_0, &encoded, &mut decoded).unwrap();
+            raw_rows.push(encoded);
+            decoded_rows.push(decoded);
+        }
+        let mut data = Vec::new();
+        for row in &raw_rows {
+            data.extend_from_slice(row);
+        }
+        let mut b = GgufBuilder::new();
+        b.add_metadata("general.architecture", Value::String("test".into()));
+        b.add_tensor(
+            "per_layer_token_embd.weight",
+            &[width as u64, rows as u64],
+            GgmlType::Q8_0,
+            data,
+        );
+        let gguf = GgufFile::from_bytes(b.build().unwrap()).unwrap();
+
+        let ids = [2u64, 0, 3];
+        let mut out = vec![0f32; ids.len() * width];
+        lookup_rows(&gguf, "per_layer_token_embd.weight", &ids, &mut out).unwrap();
+        for (slot, &row) in ids.iter().enumerate() {
+            let got = &out[slot * width..(slot + 1) * width];
+            assert_eq!(got, decoded_rows[row as usize].as_slice());
+            // The lookup must also match the raw Q8_0 row bytes directly.
+            let raw = &raw_rows[row as usize];
+            let mut direct = vec![0f32; width];
+            dequantize_row(GgmlType::Q8_0, raw, &mut direct).unwrap();
+            assert_eq!(got, direct.as_slice());
+        }
+        // Row out of range and wrong output length are rejected.
+        let mut one = vec![0f32; width];
+        assert!(lookup_rows(
+            &gguf,
+            "per_layer_token_embd.weight",
+            &[rows as u64],
+            &mut one
+        )
+        .is_err());
+        assert!(lookup_rows(&gguf, "per_layer_token_embd.weight", &[0, 1], &mut one).is_err());
+    }
+
+    #[test]
     fn row_ids_wrap_like_u64_and_reject_bad_inputs() {
         let c = model_constants();
         let eos = 248_044i32;

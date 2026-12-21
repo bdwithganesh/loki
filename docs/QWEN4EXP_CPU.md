@@ -19,8 +19,8 @@ those options explicitly instead of silently ignoring them.
 | Gated delta rule | 16 key heads / 32 value heads, head dim 128, depthwise causal conv kernel 4, 16 key groups; value head `v` reads key head `v / 2` |
 | Hyper-connections | 4 residual streams (width 8192), low-rank 256, per-sublayer norm/down/up/inject |
 | MoE | 256 routed experts, top-8, expert width 512, plus one shared expert width 512; every text block |
-| Per-layer embedding | PLE on block 1; 16 n-gram hash heads x 128 = 2048; table 160,003,584 rows x 128 in Q5_0 |
-| Quantization | Q8_0, Q4_K, Q5_K, Q6_K, Q5_0, BF16 and F32, as stored by the checkpoint |
+| Per-layer embedding | PLE on block 1; 16 n-gram hash heads x 128 = 2048; table 160,003,584 rows x 128 in Q5_0 (GGUF) or Q8_0 (legacy v3 containers) |
+| Quantization | Q8_0, Q4_K, Q5_K, Q6_K, Q5_0, BF16 and F32, as stored by the checkpoint (the PLE table may be Q5_0 or Q8_0) |
 
 Metadata validation requires the geometry, schedule, PLE and tokenizer keys for this
 checkpoint layout (39 `qwen4exp.*` keys, 12 tokenizer keys, `general.architecture` and
@@ -42,7 +42,9 @@ at load, with errors naming the tensor and the needed/available bytes.
 
 Global tensors: `token_embd.weight` [2048, 248320] Q8_0, `output.weight` [2048, 248320] Q8_0,
 `output_hc_norm.weight` [8192] F32, `output_hc_down.weight` [8192, 256] Q8_0,
-`output_hc_up.weight` [256, 8192] Q8_0, `per_layer_token_embd.weight` [128, 160003584] Q5_0.
+`output_hc_up.weight` [256, 8192] Q8_0, `per_layer_token_embd.weight` [128, 160003584] Q5_0 or
+Q8_0 (GGUF checkpoints store Q5_0; legacy v3 `.ninfer` containers store Q8_0 and both decode
+row-wise with the same row lookup).
 
 Every block carries its two hyper-connection sets (`hc_attn_*`, `hc_ffn_*`): F32 norm [8192],
 down/inject Q8_0 [8192, 260] where rows 0..255 are the low-rank down matrix and rows 256..259
@@ -88,7 +90,7 @@ reference engine runs the same math with reduced-precision activations and KV):
 2. For each block:
    - On block 1 only: run the PLE layer. The 16 n-gram row ids are hashed from the current
      token and its two predecessors (EOS-delimited; initialized to 248,044), looked up as 128
-     Q5_0 values per head, projected to a shared 8192-wide key and 2048-wide value, gated per
+     Q5_0 or Q8_0 values per head, projected to a shared 8192-wide key and 2048-wide value, gated per
      stream by a signed-sqrt dot product of normalized key/query, normalized again, passed
      through the dilated depthwise convolution (kernel 4, dilation 3, 9-step history) with
      SiLU, and added to the four streams.
@@ -148,6 +150,15 @@ tokens, matching the reference prompt token count; the Eiffel prompt below rende
 - `Engine::load` probes `general.architecture = qwen4exp` before the legacy configuration
   parser, validates metadata and tensors, and builds `Qwen4ExpRunner` slots. `Device::Auto`
   resolves to the CPU backend with the label `cpu (qwen4exp)`.
+- Canonical Qwen4-35B-A3B **legacy v3 containers** (`.ninfer`) load directly: `loki-formats`
+  parses the container header/metadata, synthesizes the same GGUF metadata (tokenizer and chat
+  template come from embedded container resources) and maps/transforms the 912 tensors into a
+  read-only virtual `GgufFile` (`ModelInfo.format = "legacy_v3"`, `general.source_format =
+  "legacy_v3"`). Direct loading materializes 14,611,213,824 bytes (13.61 GiB: gate/up
+  de-interleave, head/row reorders, concats, casts and `-exp`/`+1` transforms) inside the default
+  16 GiB budget while the 21.76 GiB Q8_0 PLE table and routed down experts stay zero-copy;
+  `loki convert` streams the same transforms to a canonical GGUF without whole-tensor copies.
+  Other legacy v3 architectures are inspect-only (`docs/MODEL_FORMATS.md`).
 - `loki info` reports the usual model fields plus a `qwen4exp` summary (30 GDN + 10 sparse
   layers, 1 nextn block, 256 experts top-8 + shared, PLE heads/table rows, indexer budget)
   and the file/tensor byte counts. `loki info` and serve `/props` report the actual KV cache
@@ -261,7 +272,7 @@ statistics line; total wall time adds process startup and model load.
 
 The workload reads roughly 3 GB of active weights per token (output head ~540 MB, GDN
 projections ~1.1 GB, routed experts ~0.6 GB, shared expert/attention/hyper-connection
-projections the remainder, plus the Q5_0 n-gram table row lookup). Warm decode therefore
+projections the remainder, plus the Q5_0/Q8_0 n-gram table row lookup). Warm decode therefore
 runs at roughly 25–30 GB/s of effective weight traffic, close to the memory-bandwidth limit
 of this single socket. Prefill processes prompt tokens sequentially (no cross-token
 batching), so its per-token cost is similar to decode until the output head and attention

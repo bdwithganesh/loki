@@ -318,7 +318,7 @@ fn convert_copy_preserves_metadata_tensors_and_bytes() {
             &opts(ConvertQuant::Copy, false)
         )
         .unwrap_err(),
-        FormatError::UnsupportedFormat { .. }
+        FormatError::Container { .. }
     ));
     let onnx = write_file(&root, "x.onnx", b"\x08\x07");
     assert!(matches!(

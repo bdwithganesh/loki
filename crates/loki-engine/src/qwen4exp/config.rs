@@ -1005,7 +1005,10 @@ impl Qwen4ExpConfig {
             &mut out,
             "per_layer_token_embd.weight".into(),
             vec![self.ple_embed_dim as u64, self.ngram.rows],
-            TypeRule::Exact(GgmlType::Q5_0),
+            // GGUF checkpoints store the table as Q5_0; legacy v3 containers
+            // store the same table as Q8_0 and both are decoded row-wise with
+            // dequantize_row (no re-quantization needed).
+            TypeRule::OneOf(&[GgmlType::Q5_0, GgmlType::Q8_0]),
         );
 
         for layer in 0..self.block_count {
@@ -1630,6 +1633,32 @@ pub(crate) mod tests {
             validate_tensor_range("overflow_end", 0, u64::MAX, 1, u64::MAX),
             Err(EngineError::InvalidMetadata { .. })
         ));
+    }
+
+    #[test]
+    fn per_layer_token_embedding_accepts_q5_0_and_q8_0_only() {
+        let cfg = synthetic_config();
+        let table = cfg.expected_tensors();
+        let (dims, rule) = table
+            .get("per_layer_token_embd.weight")
+            .expect("PLE table in expected inventory");
+        assert_eq!(dims, &vec![128, 160_003_584]);
+        let accepts = |ty: GgmlType| match rule {
+            TypeRule::Exact(t) => *t == ty,
+            TypeRule::OneOf(tys) => tys.contains(&ty),
+        };
+        assert!(accepts(GgmlType::Q5_0));
+        assert!(accepts(GgmlType::Q8_0));
+        for ty in [
+            GgmlType::Q4_0,
+            GgmlType::Q4_K,
+            GgmlType::Q5_K,
+            GgmlType::Q6_K,
+            GgmlType::BF16,
+            GgmlType::F32,
+        ] {
+            assert!(!accepts(ty), "unexpected PLE table acceptance of {ty:?}");
+        }
     }
 
     #[test]

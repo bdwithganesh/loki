@@ -1,4 +1,4 @@
-//! Format detection, `inspect`, planned-format rejection and `architecture_of`.
+//! Format detection, `inspect`, inspect-only rejection and `architecture_of`.
 
 mod common;
 
@@ -198,22 +198,21 @@ fn detect_format_covers_files_dirs_and_magic() {
 #[test]
 fn unsupported_and_planned_formats_are_rejected_clearly() {
     let dir = temp_dir("planned");
-    // Legacy v3 loading/inspection is still planned (next phase).
+    // Legacy v3 containers are parsed; a truncated header is a container error.
     let ninfer = write_file(&dir, "m.ninfer", b"NINFER\0\x03xx");
     assert_eq!(
         detect_format(&ninfer).unwrap().format,
         ModelFormat::LegacyV3
     );
     match open_model(&ninfer).unwrap_err() {
-        FormatError::UnsupportedFormat { detail, hint } => {
-            assert!(detail.contains("planned"), "{detail}");
-            assert!(hint.is_some());
+        FormatError::Container { detail } => {
+            assert!(detail.contains("shorter than"), "{detail}");
         }
-        other => panic!("expected UnsupportedFormat, got {other:?}"),
+        other => panic!("expected Container, got {other:?}"),
     }
     assert!(matches!(
         inspect(&ninfer).unwrap_err(),
-        FormatError::UnsupportedFormat { .. }
+        FormatError::Container { .. }
     ));
 
     // Unknown garbage stays an unrecognized format.

@@ -3,17 +3,18 @@
 //! This crate detects model container formats, inspects them without loading
 //! weights, synthesizes read-only virtual GGUF views for Hugging Face
 //! SafeTensors and PyTorch `.bin` checkpoints (single file, indexed shards, or
-//! a full model directory with `config.json` and tokenizer files), converts
-//! those checkpoints into canonical GGUF files with streaming writes, and
-//! provides inspect-only summaries for legacy pre-GGUF GGML and ONNX files.
-//! The engine, tokenizer, GPU/MoE paths and caches continue to consume
-//! `loki_gguf::GgufFile`.
+//! a full model directory with `config.json` and tokenizer files) and for
+//! canonical Qwen4-35B-A3B legacy v3 containers (`.ninfer`), converts those
+//! checkpoints into canonical GGUF files with streaming writes, and provides
+//! inspect-only summaries for legacy v3 containers of other architectures,
+//! legacy pre-GGUF GGML and ONNX files. The engine, tokenizer, GPU/MoE paths
+//! and caches continue to consume `loki_gguf::GgufFile`.
 //!
 //! Supported for direct loading: GGUF (unchanged native path), SafeTensors and
 //! PyTorch `.bin` / Hugging Face directories for `llama`, `mistral`, `qwen2`,
-//! `qwen3`, `qwen3moe` and `mixtral`. Legacy GGML and ONNX are inspect-only;
-//! legacy v3 containers (`.ninfer`) are detected and planned for the next
-//! phase; see `docs/MODEL_FORMATS.md`.
+//! `qwen3`, `qwen3moe` and `mixtral`, and canonical Qwen4-35B-A3B legacy v3
+//! containers for `qwen4exp`. Legacy GGML, ONNX and other legacy v3
+//! architectures are inspect-only; see `docs/MODEL_FORMATS.md`.
 
 pub mod convert;
 pub mod detect;
@@ -21,6 +22,8 @@ pub mod error;
 pub mod ggml_legacy;
 pub mod hf;
 pub mod inspect;
+pub mod legacy_v3;
+pub mod legacy_v3_map;
 pub mod onnx;
 pub mod pickle;
 pub mod safetensors;
@@ -37,6 +40,7 @@ pub use convert::{convert_to_gguf, ConvertFallback, ConvertOptions, ConvertQuant
 pub use detect::{detect_format, Detection, ModelFormat};
 pub use error::FormatError;
 pub use inspect::{inspect, inspect_model, ModelReport, ModelSummary, ShardInfo};
+pub use legacy_v3::LegacyV3File;
 pub use safetensors::{SafeDType, SafeTensorsFile, SafeTensorsModel};
 pub use torch_bin::{TorchBinModel, TorchBinTensor, TorchShardFile};
 pub use weights::{HfWeights, WeightShardRef};
@@ -77,7 +81,7 @@ pub struct OpenedModel {
 
 impl OpenedModel {
     /// Label used by `ModelInfo.format`: `"gguf"`, `"safetensors"`,
-    /// `"torch_bin"` or `"hf-dir"`.
+    /// `"torch_bin"`, `"legacy_v3"` or `"hf-dir"`.
     pub fn format_label(&self) -> &'static str {
         if self.is_dir {
             "hf-dir"
@@ -139,14 +143,7 @@ pub fn open_model_with(path: &Path, opts: &OpenOptions) -> Result<OpenedModel, F
             .not_loadable_error()),
         ModelFormat::Onnx => Err(onnx::OnnxSummary::parse(&detection.entry)?
             .not_loadable_error()),
-        ModelFormat::LegacyV3 => Err(FormatError::UnsupportedFormat {
-            detail: "direct loading for format 'legacy_v3' is planned for a future release"
-                .to_string(),
-            hint: Some(
-                "this build loads GGUF, SafeTensors and PyTorch .bin checkpoints directly; `loki inspect` reports legacy v3 container metadata in a later phase"
-                    .into(),
-            ),
-        }),
+        ModelFormat::LegacyV3 => legacy_v3_map::open_legacy_v3(&detection.entry, opts),
         ModelFormat::Unknown => Err(FormatError::UnsupportedFormat {
             detail: format!(
                 "{} does not look like a recognized model file",
@@ -178,15 +175,34 @@ pub fn architecture_of(path: &Path) -> Option<String> {
             .and_then(|g| g.architecture().map(str::to_string));
     }
     let mut file = std::fs::File::open(path).ok()?;
-    let mut magic = [0u8; 4];
-    {
+    let mut magic = [0u8; 8];
+    let read_len = {
         use std::io::Read;
-        file.read_exact(&mut magic).ok()?;
-    }
-    if &magic == b"GGUF" {
+        let mut read = 0usize;
+        while read < magic.len() {
+            match file.read(&mut magic[read..]) {
+                Ok(0) => break,
+                Ok(n) => read += n,
+                Err(_) => return None,
+            }
+        }
+        read
+    };
+    if read_len >= 4 && &magic[..4] == b"GGUF" {
         return GgufFile::open(path)
             .ok()
             .and_then(|g| g.architecture().map(str::to_string));
+    }
+    let is_ninfer_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("ninfer"));
+    if (read_len >= 8 && &magic == legacy_v3::MAGIC) || is_ninfer_ext {
+        let parsed = LegacyV3File::open(path).ok()?;
+        return match legacy_v3_map::classify(&parsed) {
+            legacy_v3_map::LegacyArchitecture::Qwen4exp => Some("qwen4exp".to_string()),
+            _ => None,
+        };
     }
     let dir = path.parent()?;
     let value = hf::config::read_config_lenient(dir)?;

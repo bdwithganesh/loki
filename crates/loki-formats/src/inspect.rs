@@ -13,6 +13,8 @@ use crate::detect::{detect_format, ModelFormat};
 use crate::error::FormatError;
 use crate::ggml_legacy::GgmlHeader;
 use crate::hf::config::{peek_config_from_json, read_config_lenient};
+use crate::legacy_v3::{LegacyV3File, Object};
+use crate::legacy_v3_map::{self, LegacyArchitecture};
 use crate::onnx::OnnxSummary;
 use crate::synthesize::analyze_hf;
 use crate::weights::open_hf_weights_metadata;
@@ -106,6 +108,7 @@ pub fn inspect(path: &Path) -> Result<ModelReport, FormatError> {
         }
         ModelFormat::GgmlLegacy => inspect_ggml(&detection.entry, path),
         ModelFormat::Onnx => inspect_onnx(&detection.entry, path),
+        ModelFormat::LegacyV3 => inspect_legacy_v3(&detection.entry, path),
         ModelFormat::Unknown => {
             if let Some(report) = inspect_known_nonloadable(path)? {
                 return Ok(report);
@@ -116,18 +119,11 @@ pub fn inspect(path: &Path) -> Result<ModelReport, FormatError> {
                     path.display()
                 ),
                 hint: Some(
-                    "inspectable formats: GGUF, SafeTensors, PyTorch .bin, legacy GGML, ONNX; Hugging Face directories"
+                    "inspectable formats: GGUF, SafeTensors, PyTorch .bin, legacy v3 (.ninfer), legacy GGML, ONNX; Hugging Face directories"
                         .into(),
                 ),
             })
         }
-        ModelFormat::LegacyV3 => Err(FormatError::UnsupportedFormat {
-            detail: "inspection for format 'legacy_v3' is planned for a future release".to_string(),
-            hint: Some(
-                "this build inspects GGUF, SafeTensors, PyTorch .bin, legacy GGML and ONNX inputs"
-                    .into(),
-            ),
-        }),
     }
 }
 
@@ -528,6 +524,193 @@ fn inspect_onnx(entry: &Path, path: &Path) -> Result<ModelReport, FormatError> {
         resources: Vec::new(),
         loadable: false,
         hint: Some(summary.hint()),
+        warnings,
+    })
+}
+
+/// Look for a sibling component-only legacy v3 Engram container next to a
+/// container that declares an `engram` component without an inline table.
+fn find_companion_engram(entry: &Path) -> Option<String> {
+    let dir = entry.parent()?;
+    let own = entry.file_name()?.to_os_string();
+    let mut checked = 0usize;
+    let mut found = None;
+    for item in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = item.path();
+        if !path.is_file() || path.file_name() == Some(own.as_os_str()) {
+            continue;
+        }
+        let is_ninfer = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ninfer"));
+        if !is_ninfer {
+            continue;
+        }
+        checked += 1;
+        if checked > 8 {
+            break;
+        }
+        if let Ok(other) = LegacyV3File::open(&path) {
+            if other.component("text").is_none() && other.component("engram").is_some() {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    found = Some(name.to_string());
+                    break;
+                }
+            }
+        }
+    }
+    found
+}
+
+fn inspect_legacy_v3(entry: &Path, path: &Path) -> Result<ModelReport, FormatError> {
+    let file = LegacyV3File::open(entry)?;
+    let mut total_params = 0u64;
+    let mut total_tensor_bytes = 0u64;
+    let mut tensor_count = 0usize;
+    let mut resource_count = 0usize;
+    let mut dtypes: BTreeMap<String, usize> = BTreeMap::new();
+    for obj in file.objects() {
+        match obj {
+            Object::Tensor(t) => {
+                tensor_count += 1;
+                total_params = total_params.saturating_add(t.numel);
+                total_tensor_bytes = total_tensor_bytes.saturating_add(t.bytes);
+                *dtypes.entry(t.ty.name().to_string()).or_insert(0) += 1;
+            }
+            Object::Resource(_) => resource_count += 1,
+        }
+    }
+    let architecture = legacy_v3_map::architecture_label(&file);
+    let name = file.name().map(str::to_string);
+    let resources: Vec<String> = file
+        .referenced_resources()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+    let mut warnings: Vec<String> = Vec::new();
+    let mut comp_desc: Vec<String> = Vec::new();
+    for (cname, comp) in file.components() {
+        let arch = comp
+            .architecture
+            .as_deref()
+            .or(comp.model_type.as_deref())
+            .unwrap_or("(no architecture)");
+        comp_desc.push(format!("{cname} ({arch})"));
+    }
+    warnings.push(format!(
+        "components: {}",
+        if comp_desc.is_empty() {
+            "(none)".to_string()
+        } else {
+            comp_desc.join(", ")
+        }
+    ));
+    warnings.push(format!(
+        "objects: {tensor_count} tensors + {resource_count} resources; bindings: {} ({} with element parts); uses: {}",
+        file.bindings().len(),
+        file.bindings_with_parts(),
+        file.uses_count()
+    ));
+    warnings.push(format!(
+        "container: legacy v3 header, metadata JSON {} bytes, payload starts at byte {} (4 KiB aligned), digest {}",
+        file.json_len(),
+        file.payload_start(),
+        file.digest_hex()
+    ));
+    match file.self_contained_issue() {
+        None => warnings.push(format!(
+            "files: 1 inline payload ({} bytes)",
+            file.payload_len()
+        )),
+        Some(issue) => warnings.push(format!("files: {issue}")),
+    }
+
+    let class = legacy_v3_map::classify(&file);
+    let mut loadable = false;
+    let mut hint: Option<String> = None;
+    match &class {
+        LegacyArchitecture::Qwen4exp => match legacy_v3_map::build_qwen4_plan(&file) {
+            Ok((_metadata, plan)) => {
+                let needed = plan.materialize_bytes;
+                warnings.push(format!(
+                    "qwen4exp adapter: maps {} bindings to {} GGUF tensors; direct loading materializes {} bytes ({:.2} GiB) and keeps the remaining tensors zero-copy",
+                    file.bindings().len(),
+                    plan.tensors.len(),
+                    needed,
+                    legacy_v3_map::gib(needed)
+                ));
+                warnings.extend(plan.warnings.iter().cloned());
+                if needed > DEFAULT_MAX_MATERIALIZE_BYTES {
+                    hint = Some(format!(
+                        "raise --max-materialize-mib to at least {} MiB for direct loading (materialization {needed} bytes), or run `loki convert <src> -o model.gguf`",
+                        needed.div_ceil(1024 * 1024)
+                    ));
+                } else {
+                    loadable = true;
+                }
+            }
+            Err(err) => {
+                let h = error_hint(&err);
+                warnings.push(format!("not loadable: {err}"));
+                hint = Some(h);
+            }
+        },
+        LegacyArchitecture::UnsupportedText { model_type } => {
+            warnings.push(format!(
+                "text architecture '{model_type}' is inspect-only: no direct-loading architecture adapter exists in this build"
+            ));
+            hint = Some(format!(
+                "legacy v3 architecture '{model_type}' is inspect-only (architecture adapter pending); Qwen4-35B-A3B containers load directly as qwen4exp"
+            ));
+        }
+        LegacyArchitecture::NoTextComponent { components } => {
+            warnings.push(format!(
+                "container has no text model component (components: {})",
+                components.join(", ")
+            ));
+            hint = Some(format!(
+                "auxiliary component-only container ({}) is inspect-only; Qwen4-35B-A3B containers load directly as qwen4exp",
+                components.join(", ")
+            ));
+        }
+    }
+    if file.component("engram").is_some() && class != LegacyArchitecture::Qwen4exp {
+        let has_engram_table = file.bindings().keys().any(|k| k.starts_with("engram/"));
+        if !has_engram_table {
+            if let Some(companion) = find_companion_engram(entry) {
+                warnings.push(format!(
+                    "engram component declares an external table; companion component-only container found nearby: {companion}"
+                ));
+            } else {
+                warnings.push(
+                    "engram component declares an external table (stored in a separate component-only container)"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    Ok(ModelReport {
+        format: "legacy_v3".to_string(),
+        container: "legacy_v3".to_string(),
+        path: path.display().to_string(),
+        architecture,
+        name,
+        tensor_count,
+        total_params,
+        total_tensor_bytes,
+        dtypes,
+        shards: vec![ShardInfo {
+            file: file_name_of(path),
+            bytes: file.file_len(),
+            tensor_bytes: total_tensor_bytes,
+            tensors: tensor_count,
+        }],
+        resources,
+        loadable,
+        hint,
         warnings,
     })
 }
