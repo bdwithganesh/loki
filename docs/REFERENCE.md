@@ -484,9 +484,11 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   invariants and measured IOCP-vs-threads numbers. The staging ring and `loki-io`
   container path also power the real paged/streamed KV cache above; see
   [docs/PAGED_KV.md](PAGED_KV.md).
-- **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, and `qwen4exp`
+- **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`
   (Qwen4-35B-A3B, CPU backend only; see the Qwen4exp note below and
-  [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md)).
+  [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md)), and `mimo2` (hybrid sliding-window/full-attention
+  MoE, CPU backend only, GGUF-only; see the `mimo2` note below and
+  [docs/MIMO2_CPU.md](MIMO2_CPU.md)).
 - **Tokenizers:** GPT-2 byte-level BPE (with GPT-2 / Llama-3 / Qwen pre-tokenizer patterns) and
   SentencePiece (`llama`) vocabularies, including streaming UTF-8-safe decode.
 - **Chat:** minijinja chat templates embedded in the GGUF (ChatML fallback), `thinking` reasoning
@@ -617,6 +619,30 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   deferred and rejected with clear `UnsupportedFeature` errors. Verification results, measured
   CPU throughput and the documented near-tie divergence are in
   [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md).
+- **`mimo2` (hybrid sliding-window/full-attention MoE) CPU backend:** strict validation of 22
+  `mimo2.*` keys (51 blocks = 48 text layers + 3 validated, non-executed NextN/MTP blocks; 9
+  full-attention blocks with 4 KV heads and 39 main sliding-window blocks with 8 KV heads +
+  attention sinks; hidden 4096, vocab 152,576, dense FF 16,384, 64 query heads, 192/128 QK/V head
+  dims, partial RoPE on 64 dims with theta 1e7 full / 1e4 sliding, sliding window 128 previous
+  tokens = 129-position span, value scale 0.707, 256 routed experts top-8 with sigmoid gating +
+  selection bias, expert width 2,048, no shared expert), tokenizer metadata (GPT-2 BPE, `qwen2`
+  pre-tokenizer, 152,576 tokens, 151,387 merges, eos 151,645, pad 151,643, add_bos/eos false,
+  special tokens, non-empty chat template) and the derived 508-tensor inventory (fused
+  `attn_qkv` rows `[Q | K | V]`; norms/sinks/router F32; supported block-aligned matrix storage
+  types with Q3_K gate/up + Q4_K/Q5_K down experts in the reference file; checked full-file
+  byte-range bounds). `loki info` adds a `mimo2` summary, `file_bytes`, a warning that NextN
+  blocks are not executed and the actual `f32` KV type (serve `/props` follows); backend label
+  `cpu (mimo2)`. The tokenizer uses the existing `qwen2` pre-tokenizer; chat templates render via
+  minijinja with a custom Python-compatible `tojson` filter (`ensure_ascii`, `indent`,
+  `separators`, `sort_keys`, insertion-order keys, literal UTF-8, no HTML escaping) and match the
+  golden France (19 ids), thinking-off (21 ids), tools (92 ids) and assistant-history (36 ids)
+  renders. Goldens: tiny fp32 reference logits match to 2.38e-7 max abs error across 8 positions
+  crossing the sliding ring; quantized synthetic coverage runs Q8_0/Q3_K/Q4_K/Q5_K weights.
+  `--device gpu`, explicit `--gpu-layers all|auto|N>0`, `--kv-type int8`, paged KV,
+  `--prompt-cache-dir`/snapshots, speculative/draft options, GPU MoE/VRAM flags and vision/audio
+  are deferred and rejected with clear `UnsupportedFeature` errors. Real-checkpoint tests are
+  env-gated by `LOKI_MIMO2_MODEL` (complete 151,608,437,152-byte file); details in
+  [docs/MIMO2_CPU.md](MIMO2_CPU.md).
 
 ## Quick start
 
@@ -1547,8 +1573,9 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   legacy v3 `.ninfer` containers (`qwen4exp`) are loadable by Loki today. Other legacy v3
   architectures (e.g. DeepSeek V4.1 text containers, component-only Engram tables), legacy GGML
   and ONNX files are inspect-only with clear hints; `loki convert` supports the same Qwen4 legacy
-  v3 containers. `qwen4exp` is supported on the CPU backend only; GPU/hybrid execution, MTP
-  drafting, paged KV, snapshots and vision are deferred and rejected at load.
+  v3 containers. `qwen4exp` and `mimo2` are supported on the CPU backend only; GPU/hybrid
+  execution, MTP/NextN drafting, paged KV, snapshots, int8 KV and vision are deferred and
+  rejected at load (`mimo2` is GGUF-only and has no Hugging Face conversion path).
 - **Continuous batching caveats:** full-GPU slots batch decode steps of up to 8 active slots into one
   multi-row step when `--max-concurrency > 1` and the shared KV pool fits device buffer limits
   (`pool_bytes ≤ min(max_buffer_size, max_storage_buffer_binding_size)`, `kv_words × slots ≤ u32::MAX`);
@@ -1866,9 +1893,10 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   text, counting the decoded token text of each entry (including the echoed prompt when
   `echo:true`); stop-string truncation mid-token can make the triggering token entry extend past
   the truncated text. Zero-completion streaming chunks keep `logprobs: null`.
-- Models outside `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral`/`qwen4exp` are rejected
-  with an explicit `UnsupportedArchitecture` error (for example Gemma, DeepSeek, Mistral 3/5,
-  Flint, Inkling, or other Qwen4 geometries outside the validated `qwen4exp` layout).
+- Models outside `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral`/`qwen4exp`/`mimo2` are
+  rejected with an explicit `UnsupportedArchitecture` error (for example Gemma, DeepSeek,
+  Mistral 3/5, Flint, Inkling, or other Qwen4/MiMo geometries outside the validated `qwen4exp` /
+  `mimo2` layouts).
 - **Tool-call parsing covers `<tool_call>` blocks only:** markup from Qwen2.5/Qwen3/Hermes-style
   templates is parsed into OpenAI `tool_calls` / Anthropic `tool_use`; bare JSON without tags,
   Llama-3 `<|python_tag|>` / Mistral `[TOOL_CALLS]` native formats, code-fence-wrapped JSON, and

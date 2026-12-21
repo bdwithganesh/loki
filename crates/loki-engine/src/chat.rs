@@ -181,6 +181,217 @@ fn qwen4_json(value: &serde_json::Value) -> String {
     out
 }
 
+/// Python-style JSON string escaping: optional ASCII-only output, literal
+/// UTF-8 otherwise, standard JSON escapes, no HTML escaping.
+fn python_json_escape(s: &str, ensure_ascii: bool, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c if ensure_ascii && (c as u32) > 0x7e => {
+                let cp = c as u32;
+                if cp <= 0xffff {
+                    out.push_str(&format!("\\u{cp:04x}"));
+                } else {
+                    let v = cp - 0x10000;
+                    let hi = 0xd800 + (v >> 10);
+                    let lo = 0xdc00 + (v & 0x3ff);
+                    out.push_str(&format!("\\u{hi:04x}\\u{lo:04x}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+struct PythonJsonStyle<'a> {
+    ensure_ascii: bool,
+    indent: Option<usize>,
+    item_sep: &'a str,
+    key_sep: &'a str,
+    sort_keys: bool,
+}
+
+fn write_python_json(
+    value: &serde_json::Value,
+    out: &mut String,
+    style: &PythonJsonStyle,
+    level: usize,
+) {
+    match value {
+        serde_json::Value::Null => out.push_str("null"),
+        serde_json::Value::Bool(true) => out.push_str("true"),
+        serde_json::Value::Bool(false) => out.push_str("false"),
+        serde_json::Value::Number(n) => out.push_str(&n.to_string()),
+        serde_json::Value::String(s) => python_json_escape(s, style.ensure_ascii, out),
+        serde_json::Value::Array(items) => {
+            if items.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            out.push('[');
+            let mut first = true;
+            for item in items {
+                if !first {
+                    out.push_str(style.item_sep);
+                }
+                first = false;
+                if let Some(width) = style.indent {
+                    out.push('\n');
+                    for _ in 0..width * (level + 1) {
+                        out.push(' ');
+                    }
+                }
+                write_python_json(item, out, style, level + 1);
+            }
+            if let Some(width) = style.indent {
+                out.push('\n');
+                for _ in 0..width * level {
+                    out.push(' ');
+                }
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            out.push('{');
+            let mut keys: Vec<&String> = map.keys().collect();
+            if style.sort_keys {
+                keys.sort();
+            }
+            let mut first = true;
+            for key in keys {
+                if !first {
+                    out.push_str(style.item_sep);
+                }
+                first = false;
+                if let Some(width) = style.indent {
+                    out.push('\n');
+                    for _ in 0..width * (level + 1) {
+                        out.push(' ');
+                    }
+                }
+                python_json_escape(key, style.ensure_ascii, out);
+                out.push_str(style.key_sep);
+                write_python_json(&map[key], out, style, level + 1);
+            }
+            if let Some(width) = style.indent {
+                out.push('\n');
+                for _ in 0..width * level {
+                    out.push(' ');
+                }
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// Serialize JSON with Python `json.dumps` semantics (used by the embedded
+/// chat templates' `tojson(ensure_ascii=False)` calls): insertion-order keys,
+/// `", "` / `": "` separators by default, literal UTF-8 when
+/// `ensure_ascii=false`, and no HTML escaping.
+fn python_json(value: &serde_json::Value, style: &PythonJsonStyle) -> String {
+    let mut out = String::new();
+    write_python_json(value, &mut out, style, 0);
+    out
+}
+
+/// Custom `tojson` filter accepting the Python keyword arguments used by chat
+/// templates (`ensure_ascii`, `indent`, `separators`, `sort_keys`).
+fn template_tojson(
+    value: &minijinja::Value,
+    indent_arg: Option<minijinja::Value>,
+    args: minijinja::value::Kwargs,
+) -> Result<minijinja::Value, minijinja::Error> {
+    let ensure_ascii: Option<bool> = args.get("ensure_ascii")?;
+    let sort_keys: Option<bool> = args.get("sort_keys")?;
+    let separators: Option<minijinja::Value> = args.get("separators")?;
+    let indent_value = match indent_arg {
+        Some(v) => Some(v),
+        None => args.get("indent")?,
+    };
+    args.assert_all_used()?;
+    let indent = match indent_value {
+        None => None,
+        Some(v) => match bool::try_from(v.clone()) {
+            Ok(true) => Some(2),
+            Ok(false) => None,
+            Err(_) => Some(usize::try_from(v).map_err(|_| {
+                minijinja::Error::new(
+                    minijinja::ErrorKind::InvalidOperation,
+                    "invalid tojson indent (expected a boolean or non-negative integer)",
+                )
+            })?),
+        },
+    };
+    let separators = match separators {
+        None => None,
+        Some(v) => {
+            let j = serde_json::to_value(&v).map_err(|e| {
+                minijinja::Error::new(
+                    minijinja::ErrorKind::InvalidOperation,
+                    format!("invalid tojson separators: {e}"),
+                )
+            })?;
+            match j.as_array() {
+                Some(items) if items.len() == 2 => {
+                    let item = items[0].as_str().ok_or_else(|| {
+                        minijinja::Error::new(
+                            minijinja::ErrorKind::InvalidOperation,
+                            "tojson separators must be two strings",
+                        )
+                    })?;
+                    let key = items[1].as_str().ok_or_else(|| {
+                        minijinja::Error::new(
+                            minijinja::ErrorKind::InvalidOperation,
+                            "tojson separators must be two strings",
+                        )
+                    })?;
+                    Some((item.to_string(), key.to_string()))
+                }
+                _ => {
+                    return Err(minijinja::Error::new(
+                        minijinja::ErrorKind::InvalidOperation,
+                        "tojson separators must be a pair of strings",
+                    ))
+                }
+            }
+        }
+    };
+    let (item_sep, key_sep) = match (&separators, indent) {
+        (Some((item, key)), _) => (item.as_str(), key.as_str()),
+        (None, Some(_)) => (",", ": "),
+        (None, None) => (", ", ": "),
+    };
+    let json = serde_json::to_value(value).map_err(|e| {
+        minijinja::Error::new(
+            minijinja::ErrorKind::InvalidOperation,
+            format!("cannot serialize to JSON: {e}"),
+        )
+    })?;
+    let style = PythonJsonStyle {
+        ensure_ascii: ensure_ascii.unwrap_or(true),
+        indent,
+        item_sep,
+        key_sep,
+        sort_keys: sort_keys.unwrap_or(false),
+    };
+    Ok(minijinja::Value::from(python_json(&json, &style)))
+}
+
 /// Python/Jinja `| string` conversion for scalar JSON values.
 fn jinja_string_value(v: &serde_json::Value) -> String {
     match v {
@@ -600,6 +811,7 @@ pub fn render_chat_template(
     env.add_function("strftime_now", |fmt: String| -> String {
         strftime_now(&fmt)
     });
+    env.add_filter("tojson", template_tojson);
 
     let msgs = serde_json::to_value(messages)
         .map_err(|e| EngineError::Template(format!("failed to serialize messages: {e}")))?;
@@ -1021,6 +1233,105 @@ mod tests {
             qwen4_render_reasoning(Some(&reasoning)).unwrap(),
             r#"think more{"type": "blob", "z": 1, "a": 2}"#
         );
+    }
+
+    const MIMO_TEMPLATE: &str = include_str!("../tests/fixtures/mimo2_chat_template.jinja");
+
+    fn render_python_tojson(args: &str, value: &serde_json::Value) -> Result<String, EngineError> {
+        let mut env = minijinja::Environment::new();
+        env.add_filter("tojson", template_tojson);
+        let ctx = serde_json::json!({"v": value});
+        env.render_str(
+            &format!("{{{{ v | tojson({args}) }}}}"),
+            minijinja::value::Serde(&ctx),
+        )
+        .map_err(|e| EngineError::Template(e.to_string()))
+    }
+
+    #[test]
+    fn python_tojson_filter_matches_reference_json_semantics() {
+        let value: serde_json::Value = serde_json::from_str(
+            r#"{"z":1,"a":"café 世界","nested":{"b":[1,2,{"y":true,"x":null}],"a":false},"esc":"quote\" slash\\ newline\n tab\t ctrl\u0001","html":"<>&'"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            render_python_tojson("ensure_ascii=False", &value).unwrap(),
+            "{\"z\": 1, \"a\": \"café 世界\", \"nested\": {\"b\": [1, 2, {\"y\": true, \"x\": null}], \"a\": false}, \"esc\": \"quote\\\" slash\\\\ newline\\n tab\\t ctrl\\u0001\", \"html\": \"<>&'\"}"
+        );
+        // Default ensure_ascii=true escapes non-ASCII and DEL but not HTML.
+        let ascii = render_python_tojson("", &value).unwrap();
+        assert!(ascii.contains("\"caf\\u00e9 \\u4e16\\u754c\""), "{ascii}");
+        assert!(ascii.contains("\"html\": \"<>&'\""), "{ascii}");
+        assert_eq!(
+            render_python_tojson(
+                "ensure_ascii=True",
+                &serde_json::Value::String("\u{7f}😀é".into())
+            )
+            .unwrap(),
+            "\"\\u007f\\ud83d\\ude00\\u00e9\""
+        );
+        assert_eq!(
+            render_python_tojson(
+                "ensure_ascii=False",
+                &serde_json::Value::String("\u{7f}😀é".into())
+            )
+            .unwrap(),
+            "\"\u{7f}😀é\""
+        );
+        // sort_keys sorts recursively; insertion order is kept otherwise.
+        let ordered: serde_json::Value = serde_json::from_str(r#"{"z":1,"a":2}"#).unwrap();
+        assert_eq!(
+            render_python_tojson("sort_keys=True", &ordered).unwrap(),
+            r#"{"a": 2, "z": 1}"#
+        );
+        assert_eq!(
+            render_python_tojson("ensure_ascii=False", &ordered).unwrap(),
+            r#"{"z": 1, "a": 2}"#
+        );
+        // separators and indentation follow Python json.dumps.
+        assert_eq!(
+            render_python_tojson("separators=[\",\", \": \"], ensure_ascii=False", &ordered)
+                .unwrap(),
+            r#"{"z": 1,"a": 2}"#
+        );
+        let pretty = "{\n  \"z\": 1,\n  \"a\": 2\n}";
+        assert_eq!(
+            render_python_tojson("indent=2, ensure_ascii=False", &ordered).unwrap(),
+            pretty
+        );
+        assert_eq!(
+            render_python_tojson("2, ensure_ascii=False", &ordered).unwrap(),
+            pretty
+        );
+        let nested: serde_json::Value =
+            serde_json::from_str(r#"{"b":[1,{"d":2,"c":[]}],"a":{}}"#).unwrap();
+        assert_eq!(
+            render_python_tojson("indent=2, sort_keys=True", &nested).unwrap(),
+            "{\n  \"a\": {},\n  \"b\": [\n    1,\n    {\n      \"c\": [],\n      \"d\": 2\n    }\n  ]\n}"
+        );
+        // Unknown keyword arguments are rejected like minijinja's builtin.
+        assert!(matches!(
+            render_python_tojson("foo=1", &ordered),
+            Err(EngineError::Template(_))
+        ));
+    }
+
+    #[test]
+    fn mimo_chat_template_uses_python_tojson_for_tools() {
+        let tools: serde_json::Value = serde_json::from_str(
+            r#"[{"z": 1, "a": "café 世界", "nested": {"b": [1, 2, {"y": true, "x": null}], "a": false}, "esc": "quote\" slash\\ newline\n tab\t ctrl\u0001", "html": "<>&'", "emoji": "😀"}]"#,
+        )
+        .unwrap();
+        let msgs = vec![ChatMessage::new("user", "hi")];
+        let opts = ChatOptions {
+            tools: Some(tools),
+            ..ChatOptions::default()
+        };
+        let rendered =
+            render_chat_template(Some(MIMO_TEMPLATE), &tiny_tokenizer(), &msgs, &opts).unwrap();
+        let expected = "<|im_start|>system\nYou are provided with the following tools:\n\n<tools>\n{\"z\": 1, \"a\": \"café 世界\", \"nested\": {\"b\": [1, 2, {\"y\": true, \"x\": null}], \"a\": false}, \"esc\": \"quote\\\" slash\\\\ newline\\n tab\\t ctrl\\u0001\", \"html\": \"<>&'\", \"emoji\": \"😀\"}\n</tools><|im_end|><|im_start|>user\nhi<|im_end|><|im_start|>assistant\n";
+        assert_eq!(rendered, expected);
+        assert!(!rendered.contains("\\u003c") && !rendered.contains("\\u0026"));
     }
 
     fn tiny_tokenizer() -> Tokenizer {

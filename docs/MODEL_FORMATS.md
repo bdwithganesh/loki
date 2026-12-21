@@ -30,6 +30,11 @@ files (inspect-only).
 > archives, GPTQ/AWQ/bitsandbytes/FP8 and quantized (`_rebuild_qtensor`) tensors are rejected with
 > explicit errors.
 
+**GGUF direct-load architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`,
+`mixtral`, `qwen4exp` (CPU backend) and `mimo2` (hybrid sliding-window/full-attention MoE, CPU
+backend, GGUF-only). `loki inspect` marks a GGUF file loadable when its architecture is in this
+list, all tensor storage types are supported, and `tokenizer.ggml.tokens` is present.
+
 ## CLI overview
 
 ```powershell
@@ -775,7 +780,7 @@ container test).
 `bytes`, `tensor_bytes`, `tensors`), `resources` (sidecar files present),
 `loadable`, `hint`, and `warnings`. Detection, inspection and
 `architecture_of()` (used by the CLI guard for explicit GPU-layer flags on
-`qwen4exp`) are header-only.
+`qwen4exp` and `mimo2`) are header-only.
 
 - **GGUF**: format/container `"gguf"`, shards = the file.
 - **SafeTensors / PyTorch `.bin` / HF directories**: format `"hf-dir"` for directories or
@@ -815,6 +820,30 @@ component rather than a causal language model. Direct loading rejects it with
 `UnsupportedArchitecture` before touching tensor payloads (and F8/U8 dtypes
 would also be rejected if the architecture checked out).
 
+### `mimo2` GGUF backend
+
+`mimo2` (hybrid sliding-window/full-attention MoE) is supported natively from GGUF only; there is
+no Hugging Face SafeTensors/PyTorch `.bin` synthesis or `loki convert` mapping for this
+architecture yet (`loki convert` keeps rejecting GGUF inputs with its "already a GGUF file" hint).
+The loader validates 22 `mimo2.*` keys (51 blocks = 48 text layers + 3 validated, non-executed
+NextN/MTP blocks; 9 full-attention blocks with 4 KV heads and 39 main sliding-window blocks with
+8 KV heads + sinks; hidden 4096, vocab 152,576, 64 query heads, 192/128 QK/V head dims, partial
+RoPE on 64 dims, theta 1e7/1e4, sliding window 128, value scale 0.707, 256 experts top-8 with
+sigmoid gating + selection bias, expert width 2,048, dense FF 16,384, gating func 2), tokenizer
+metadata (GPT-2 BPE, `qwen2` pre-tokenizer, 152,576 tokens, 151,387 merges, eos 151,645, pad
+151,643, add_bos/eos false, special token strings, non-empty chat template) and the derived
+508-tensor inventory with checked byte ranges; unknown `mimo2.*` keys are rejected and
+`caliper.*`/sampling/split metadata is ignored. Matrix tensors accept any supported block-aligned
+storage type (reference file: Q8_0 embeddings/head/attention/dense, Q3_K gate/up experts, Q4_K/Q5_K
+down experts, F32 norms/sinks/router). Fused `attn_qkv` rows are contiguous `[Q | K | V]`.
+The CPU runner reports `kv_type = "f32"` (9 full caches + 39 fixed 129-row sliding rings per
+slot), adds `ModelInfo.mimo2` summary fields, warns that NextN blocks are not executed, and
+rejects GPU/hybrid layers, speculative/MTP, paged KV, prompt-cache/snapshots, int8 KV, MoE cache
+options, VRAM budget and non-default GPU weight formats. The embedded chat template is rendered
+with minijinja using a Python-compatible `tojson` filter (insertion order, `", "`/`": "` spacing,
+literal UTF-8 for `ensure_ascii=false`, no HTML escaping). Details, golden fixtures and deferred
+work are in `docs/MIMO2_CPU.md`.
+
 ## Limits and caveats
 
 - Materializing non-adjacent MoE experts, fused `gate_up_proj` tensors, non-contiguous PyTorch
@@ -851,7 +880,8 @@ would also be rejected if the architecture checked out).
   added.
 - Vision towers/mmproj, shared-expert MoE, sliding-window attention, non-SiLU
   activations, and pre-quantized GPTQ/AWQ/FP8/bitsandbytes checkpoints are not
-  supported. Legacy non-zip PyTorch checkpoints (torch<1.6), big-endian `.bin` archives,
+  supported by the Hugging Face synthesis path (dedicated GGUF architectures such as `qwen4exp`
+  and `mimo2` have their own validated loaders; `mimo2` is GGUF-only). Legacy non-zip PyTorch checkpoints (torch<1.6), big-endian `.bin` archives,
   encrypted zips and TorchScript archives are rejected.
 
 ## Dependencies and licenses

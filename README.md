@@ -37,8 +37,9 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
 
 ### Engine & models
 - **Native GGUF** (mmap-backed) with validation — dense **`llama`, `mistral`, `qwen2`, `qwen3`** and
-  MoE **`qwen3moe`, `mixtral`**, plus **`qwen4exp`** (Qwen4-35B-A3B, CPU backend). Unsupported
-  architectures are rejected with clear errors.
+  MoE **`qwen3moe`, `mixtral`**, plus **`qwen4exp`** (Qwen4-35B-A3B, CPU backend) and **`mimo2`**
+  (hybrid sliding-window/full-attention MoE, CPU backend). Unsupported architectures are rejected
+  with clear errors.
 - **Multi-format loading (`loki-formats`):** Hugging Face **SafeTensors** and **PyTorch `.bin`**
   checkpoints — a single file, indexed shards, or a model directory with `config.json` + tokenizer
   files — load directly for `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe` and `mixtral` by
@@ -130,6 +131,21 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   GPU/hybrid execution, MTP drafting, paged KV, snapshots, int8 KV and vision are deferred and
   rejected with clear errors (explicit `--gpu-layers all|auto|N>0` included); see
   [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md).
+- **`mimo2` (hybrid sliding-window/full-attention MoE) CPU backend:** strict validation of 22
+  `mimo2.*` geometry/schedule keys, tokenizer metadata and the derived 508-tensor inventory
+  including checked full-file byte-range bounds (51 blocks: 48 text layers + 3 validated,
+  non-executed NextN/MTP blocks; 9 full-attention layers with 4 KV heads + 39 main sliding-window
+  layers with 8 KV heads and attention sinks; 64 query heads, 192/128 QK/V head dims, partial
+  RoPE on 64 dims with theta 1e7 full / 1e4 sliding, fused QKV projection, sliding window 128
+  previous tokens = 129-position span, value scale 0.707, dense SwiGLU on block 0 and 256-expert
+  top-8 sigmoid+bias MoE on blocks 1..47 with Q3_K/Q4_K/Q5_K experts), `qwen2` pre-tokenizer and
+  minijinja chat rendering with a Python-compatible `tojson(ensure_ascii=False)` filter (golden
+  France/thinking-off/tools/assistant-history renders and token ids), f32 KV with full-attention
+  caches + 129-row sliding rings reported as `f32` KV, and NextN warning on load. GPU/hybrid
+  execution, NextN/MTP drafting, speculative decoding, paged KV, snapshots, int8 KV, MoE cache
+  options, vision/audio input and Hugging Face/SafeTensors conversion are deferred and rejected
+  with clear errors (explicit `--gpu-layers all|auto|N>0` included); see
+  [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md).
 
 ### Serving & structured output
 - **OpenAI:** `/v1/chat/completions`, `/v1/completions`, `/v1/models` (+ streaming SSE, tools,
@@ -332,6 +348,7 @@ flowchart LR
 | [`docs/PACKAGING.md`](docs/PACKAGING.md) | Native installer/Packaging builds, signing, notarization |
 | [`docs/RESEARCH_TRILLION_SCALE.md`](docs/RESEARCH_TRILLION_SCALE.md) | Feasibility of 150+ tok/s at trillion-parameter scale on consumer hardware |
 | [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) | Qwen4-35B-A3B (`qwen4exp`) CPU backend: metadata/tensor validation, math, state, parity and measured performance |
+| [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md) | `mimo2` (hybrid sliding-window/full-attention MoE) CPU backend: metadata/tensor validation, math, state, chat/tokenizer goldens, limits |
 | [`docs/ROADMAP_MODELS.md`](docs/ROADMAP_MODELS.md) | Roadmap: MoE models, installers, platform support |
 
 ## Development
@@ -339,7 +356,7 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 746 unit/integration + 2 doctests = 748 tests (2 ignored helpers; real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (103 skip lines)
+cargo test --workspace          # 776 unit/integration + 2 doctests = 778 tests (2 ignored helpers; real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (106 skip lines)
 LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior
 cargo build --release -p loki-cli
 ```
@@ -352,8 +369,9 @@ GPU tests run on the real adapter when available and print skip messages when no
 - **Verified vs scaffolded:** Windows 11 + Vulkan is verified end-to-end. Linux/macOS have
   portability fallbacks and packaging scripts/CI, but native installers on those OSes have not
   been built/tested here yet.
-- **Models:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral` and `qwen4exp`
-  (Qwen4-35B-A3B, CPU backend only) are supported. Additional MoE architectures need dedicated
+- **Models:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`
+  (Qwen4-35B-A3B, CPU backend only) and `mimo2` (hybrid sliding-window/full-attention MoE, CPU
+  backend only) are supported. Additional MoE architectures need dedicated
   adapters. SafeTensors and PyTorch `.bin` files/Hugging Face directories for the six dense/MoE
   architectures load directly and convert to GGUF with `loki convert`; canonical Qwen4-35B-A3B
   legacy v3 `.ninfer` containers load directly into the `qwen4exp` backend (13.61 GiB
@@ -369,9 +387,15 @@ GPU tests run on the real adapter when available and print skip messages when no
   HF→GGUF mapping. Output commits use a unique temp file and atomic replace (force) / no-replace
   hard link (without force). For
   `qwen4exp`, GPU/hybrid execution, MTP/next-token drafting, paged KV, snapshots, int8 KV and
-  vision are deferred; those options are rejected cleanly at load. No real large MoE checkpoint benchmarks are claimed beyond
+  vision are deferred; those options are rejected cleanly at load. For `mimo2` (GGUF-only, no
+  Hugging Face conversion), GPU/hybrid execution, NextN/MTP execution, speculative decoding,
+  paged KV, snapshots, int8 KV, MoE cache options and vision/audio input are deferred and rejected
+  cleanly at load; its real-checkpoint tests are env-gated (`LOKI_MIMO2_MODEL`) pending the
+  complete file. No real large MoE checkpoint benchmarks are claimed beyond
   the measured CPU numbers in [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md); other GPU MoE
-  numbers are from deterministic synthetic fixtures.
+  numbers are from deterministic synthetic fixtures. See
+  [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md) for the `mimo2` synthetic golden parity, validation
+  and deferred list.
 - **MoE fast path** runs all layers device-routed when the complete expert keyspace is resident in
   a layer-aligned cache, or a deterministic prefix of GPU layers when a partial cache (or a
   complete key space that cannot be layer-aligned) fits at least one whole layer plus one dynamic
