@@ -12,17 +12,21 @@
 //!
 //! Supported for direct loading: GGUF (unchanged native path), SafeTensors and
 //! PyTorch `.bin` / Hugging Face directories for `llama`, `mistral`, `qwen2`,
-//! `qwen3`, `qwen3moe` and `mixtral`, and canonical Qwen4-35B-A3B legacy v3
-//! containers for `qwen4exp`. Legacy GGML, ONNX and other legacy v3
-//! architectures are inspect-only; see `docs/MODEL_FORMATS.md`.
+//! `qwen3`, `qwen3moe` and `mixtral`; canonical Qwen4-35B-A3B legacy v3
+//! containers for `qwen4exp`; and canonical DeepSeek-V4.1-Flash legacy v3
+//! containers (main text + external Engram table companion) for
+//! `deepseek_v41`. Legacy GGML, ONNX and other legacy v3 architectures are
+//! inspect-only; see `docs/MODEL_FORMATS.md`.
 
 pub mod convert;
 pub mod detect;
+pub mod engram_companion;
 pub mod error;
 pub mod ggml_legacy;
 pub mod hf;
 pub mod inspect;
 pub mod legacy_v3;
+pub mod legacy_v3_deepseek;
 pub mod legacy_v3_map;
 pub mod onnx;
 pub mod pickle;
@@ -103,6 +107,30 @@ pub fn open_model(path: &Path) -> Result<OpenedModel, FormatError> {
 /// validation and error behavior are unchanged. Legacy GGML and ONNX inputs are
 /// validated and rejected as `NotLoadable` (inspect-only).
 pub fn open_model_with(path: &Path, opts: &OpenOptions) -> Result<OpenedModel, FormatError> {
+    open_model_with_engram_opt(path, opts, None, true)
+}
+
+/// Open a model like [`open_model_with`], optionally attaching a DeepSeek-V4.1
+/// Engram companion table container. When `engram_table` is `None` the
+/// companion is auto-discovered next to the text container by its Engram
+/// component config (deterministic sorted file-name match).
+pub fn open_model_with_engram(
+    path: &Path,
+    opts: &OpenOptions,
+    engram_table: Option<&Path>,
+) -> Result<OpenedModel, FormatError> {
+    open_model_with_engram_opt(path, opts, engram_table, true)
+}
+
+/// Like [`open_model_with_engram`], with an explicit `require_engram` switch.
+/// `require_engram == false` allows a degraded DeepSeek-V4.1 load without a
+/// companion table (Engram contributions are skipped with a warning).
+pub fn open_model_with_engram_opt(
+    path: &Path,
+    opts: &OpenOptions,
+    engram_table: Option<&Path>,
+    require_engram: bool,
+) -> Result<OpenedModel, FormatError> {
     // Explicit `.gguf` paths go straight to the native GGUF reader so missing,
     // unreadable and malformed GGUF files keep their existing `GgufError`
     // variants (instead of surfacing a format-layer I/O error from detection).
@@ -111,6 +139,16 @@ pub fn open_model_with(path: &Path, opts: &OpenOptions) -> Result<OpenedModel, F
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
     if is_gguf_ext {
+        if let Some(table) = engram_table {
+            return Err(FormatError::UnsupportedFormat {
+                detail: format!(
+                    "--engram-table {} was given, but {} is a GGUF file (Engram companions apply only to DeepSeek-V4.1 legacy v3 containers)",
+                    table.display(),
+                    path.display()
+                ),
+                hint: None,
+            });
+        }
         let gguf = GgufFile::open(path)?;
         let source_bytes = gguf.file_len();
         return Ok(OpenedModel {
@@ -125,6 +163,16 @@ pub fn open_model_with(path: &Path, opts: &OpenOptions) -> Result<OpenedModel, F
     let detection = detect_format(path)?;
     match detection.format {
         ModelFormat::Gguf => {
+            if let Some(table) = engram_table {
+                return Err(FormatError::UnsupportedFormat {
+                    detail: format!(
+                        "--engram-table {} was given, but {} is a GGUF file (Engram companions apply only to DeepSeek-V4.1 legacy v3 containers)",
+                        table.display(),
+                        path.display()
+                    ),
+                    hint: None,
+                });
+            }
             let gguf = GgufFile::open(&detection.entry)?;
             let source_bytes = gguf.file_len();
             Ok(OpenedModel {
@@ -137,13 +185,28 @@ pub fn open_model_with(path: &Path, opts: &OpenOptions) -> Result<OpenedModel, F
             })
         }
         ModelFormat::SafeTensors | ModelFormat::TorchBin => {
+            if let Some(table) = engram_table {
+                return Err(FormatError::UnsupportedFormat {
+                    detail: format!(
+                        "--engram-table {} was given, but {} is a Hugging Face checkpoint (Engram companions apply only to DeepSeek-V4.1 legacy v3 containers)",
+                        table.display(),
+                        path.display()
+                    ),
+                    hint: None,
+                });
+            }
             synthesize::open_hf_model(&detection.entry, detection.is_dir, opts)
         }
         ModelFormat::GgmlLegacy => Err(ggml_legacy::GgmlHeader::parse(&detection.entry)?
             .not_loadable_error()),
         ModelFormat::Onnx => Err(onnx::OnnxSummary::parse(&detection.entry)?
             .not_loadable_error()),
-        ModelFormat::LegacyV3 => legacy_v3_map::open_legacy_v3(&detection.entry, opts),
+        ModelFormat::LegacyV3 => legacy_v3_map::open_legacy_v3_with_engram(
+            &detection.entry,
+            opts,
+            engram_table,
+            require_engram,
+        ),
         ModelFormat::Unknown => Err(FormatError::UnsupportedFormat {
             detail: format!(
                 "{} does not look like a recognized model file",
@@ -206,6 +269,10 @@ pub fn architecture_of(path: &Path) -> Option<String> {
         let parsed = LegacyV3File::open(path).ok()?;
         return match legacy_v3_map::classify(&parsed) {
             legacy_v3_map::LegacyArchitecture::Qwen4exp => Some("qwen4exp".to_string()),
+            legacy_v3_map::LegacyArchitecture::DeepseekV41 => Some("deepseek_v41".to_string()),
+            legacy_v3_map::LegacyArchitecture::DeepseekV41Engram => {
+                Some("deepseek_v41_engram".to_string())
+            }
             _ => None,
         };
     }

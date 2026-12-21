@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use loki_gguf::GgufFile;
 use serde::{Deserialize, Serialize};
@@ -133,7 +133,15 @@ pub fn inspect_model(path: &Path) -> Result<ModelSummary, FormatError> {
 }
 
 const GGUF_SUPPORTED_ARCHS: &[&str] = &[
-    "llama", "mistral", "qwen2", "qwen3", "qwen3moe", "mixtral", "qwen4exp", "mimo2",
+    "llama",
+    "mistral",
+    "qwen2",
+    "qwen3",
+    "qwen3moe",
+    "mixtral",
+    "qwen4exp",
+    "mimo2",
+    "deepseek_v41",
 ];
 
 fn inspect_gguf(path: &Path) -> Result<ModelReport, FormatError> {
@@ -546,135 +554,6 @@ fn inspect_onnx(entry: &Path, path: &Path) -> Result<ModelReport, FormatError> {
     })
 }
 
-#[derive(Debug, Default)]
-struct EngramExpectation {
-    layers: Option<Vec<u64>>,
-    layer_rows: Option<Vec<u64>>,
-    rows: Option<u64>,
-}
-
-fn json_u64_array(value: Option<&serde_json::Value>) -> Option<Vec<u64>> {
-    let items = value?.as_array()?;
-    items.iter().map(|v| v.as_u64()).collect()
-}
-
-fn json_u64(value: Option<&serde_json::Value>) -> Option<u64> {
-    value?.as_u64()
-}
-
-/// Engram table config declared by the main container: prefer the `engram`
-/// component config (`layers`, `layer_rows`, `rows`), falling back to the text
-/// config's `engram_layer_ids` / `engram_num_embeddings`.
-fn main_engram_expectation(file: &LegacyV3File) -> EngramExpectation {
-    let engram_cfg = file.component("engram").and_then(|c| c.config.as_ref());
-    let text_cfg = file.component("text").and_then(|c| c.config.as_ref());
-    let layers = engram_cfg
-        .and_then(|c| json_u64_array(c.get("layers")))
-        .or_else(|| text_cfg.and_then(|c| json_u64_array(c.get("engram_layer_ids"))));
-    let layer_rows = engram_cfg
-        .and_then(|c| json_u64_array(c.get("layer_rows")))
-        .or_else(|| text_cfg.and_then(|c| json_u64_array(c.get("engram_num_embeddings"))));
-    let rows = engram_cfg
-        .and_then(|c| json_u64(c.get("rows")))
-        .or_else(|| {
-            layer_rows
-                .as_ref()
-                .and_then(|v| v.iter().try_fold(0u64, |acc, &n| acc.checked_add(n)))
-        });
-    EngramExpectation {
-        layers,
-        layer_rows,
-        rows,
-    }
-}
-
-fn engram_config_matches(candidate: &LegacyV3File, expected: &EngramExpectation) -> bool {
-    let Some(cfg) = candidate
-        .component("engram")
-        .and_then(|c| c.config.as_ref())
-    else {
-        return false;
-    };
-    if let Some(layers) = &expected.layers {
-        if json_u64_array(cfg.get("layers")).as_ref() != Some(layers) {
-            return false;
-        }
-    }
-    if let Some(layer_rows) = &expected.layer_rows {
-        if json_u64_array(cfg.get("layer_rows")).as_ref() != Some(layer_rows) {
-            return false;
-        }
-    }
-    if let Some(rows) = expected.rows {
-        if json_u64(cfg.get("rows")) != Some(rows) {
-            return false;
-        }
-    }
-    true
-}
-
-/// Prefilter sibling names before opening headers: the file name must mention
-/// "engram" (case-insensitive) or share the main container's leading name
-/// prefix (e.g. `Model-` for `Model-Main.ninfer`).
-fn is_companion_engram_name(main_name: &str, candidate_name: &str) -> bool {
-    if candidate_name.to_ascii_lowercase().contains("engram") {
-        return true;
-    }
-    let main_stem = Path::new(main_name)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(main_name);
-    match main_stem.split_once('-') {
-        Some((head, _)) if !head.is_empty() => candidate_name.starts_with(&format!("{head}-")),
-        _ => false,
-    }
-}
-
-/// Look for a sibling component-only legacy v3 Engram container next to a
-/// container that declares an `engram` component without an inline table.
-/// Candidates are visited in sorted file-name order; the first whose engram
-/// config matches the main container's declared layers/rows wins.
-fn find_companion_engram(entry: &Path, file: &LegacyV3File) -> Option<String> {
-    let dir = entry.parent()?;
-    let own = entry.file_name()?;
-    let main_name = own.to_str()?;
-    let expected = main_engram_expectation(file);
-    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
-    for item in std::fs::read_dir(dir).ok()?.flatten() {
-        let path = item.path();
-        if !path.is_file() || path.file_name() == Some(own) {
-            continue;
-        }
-        let is_ninfer = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("ninfer"));
-        if !is_ninfer {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !is_companion_engram_name(main_name, name) {
-            continue;
-        }
-        candidates.push((name.to_string(), path));
-    }
-    candidates.sort_by(|a, b| a.0.cmp(&b.0));
-    for (name, path) in candidates {
-        let Ok(other) = LegacyV3File::open(&path) else {
-            continue;
-        };
-        if other.component("text").is_some() || other.component("engram").is_none() {
-            continue;
-        }
-        if engram_config_matches(&other, &expected) {
-            return Some(name);
-        }
-    }
-    None
-}
-
 fn inspect_legacy_v3(entry: &Path, path: &Path) -> Result<ModelReport, FormatError> {
     let file = LegacyV3File::open(entry)?;
     let mut total_params = 0u64;
@@ -742,6 +621,37 @@ fn inspect_legacy_v3(entry: &Path, path: &Path) -> Result<ModelReport, FormatErr
     let class = legacy_v3_map::classify(&file);
     let mut loadable = false;
     let mut hint: Option<String> = None;
+    let companion = if file.component("engram").is_some()
+        && !file.bindings().keys().any(|k| k.starts_with("engram/"))
+    {
+        let dir = entry.parent().unwrap_or_else(|| Path::new("."));
+        let found = crate::engram_companion::find_companion_engram(dir, entry, &file, None);
+        match found {
+            Ok(Some(info)) => {
+                warnings.push(format!(
+                    "engram component declares an external table; companion component-only container found nearby: {}",
+                    info.path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| info.path.display().to_string())
+                ));
+                Some(info)
+            }
+            Ok(None) => {
+                warnings.push(
+                    "engram component declares an external table (stored in a separate component-only container)"
+                        .to_string(),
+                );
+                None
+            }
+            Err(err) => {
+                warnings.push(format!("engram companion validation failed: {err}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
     match &class {
         LegacyArchitecture::Qwen4exp => match legacy_v3_map::build_qwen4_plan(&file) {
             Ok((_metadata, plan)) => {
@@ -775,12 +685,97 @@ fn inspect_legacy_v3(entry: &Path, path: &Path) -> Result<ModelReport, FormatErr
                 hint = Some(h);
             }
         },
+        LegacyArchitecture::DeepseekV41 => {
+            let table = companion.as_ref();
+            match crate::legacy_v3_deepseek::build_deepseek_v41_plan(&file, table, table.is_some())
+            {
+                Ok(analysis) => {
+                    let plan = &analysis.plan;
+                    warnings.push(format!(
+                        "deepseek_v41 adapter: consumed {} container bindings ({} vision bindings ignored) -> {} GGUF tensors; direct loading materializes 0 bytes (0.00 GiB) and keeps every tensor zero-copy",
+                        analysis.bindings_consumed,
+                        analysis.vision_bindings_ignored,
+                        plan.tensors.len()
+                    ));
+                    if let Some(info) = table {
+                        warnings.push(format!(
+                            "deepseek_v41 requirements: Engram companion attached ({} rows x {}, {} bytes, {}){}; CPU-first text path; DSpark ({} tensors mapped, inert), vision (deferred) and GPU execution are deferred",
+                            info.rows,
+                            info.row_width,
+                            info.table_bytes,
+                            info.table_format,
+                            info.hot_profile
+                                .as_ref()
+                                .map(|hp| format!(
+                                    ", hot_profile {} rows / {} corpus tokens",
+                                    hp.count, hp.corpus_tokens
+                                ))
+                                .unwrap_or_default(),
+                            analysis.dspark_tensors
+                        ));
+                    } else {
+                        warnings.push(format!(
+                            "deepseek_v41 requirements: Engram companion table NOT attached; CPU-first text path needs the sibling Engram container (or --engram-table / LOKI_DEEPSEEK_V41_ENGRAM); degraded --no-engram runs are possible; DSpark ({} tensors mapped, inert), vision (deferred) and GPU execution are deferred",
+                            analysis.dspark_tensors
+                        ));
+                    }
+                    for w in &plan.warnings {
+                        // Companion discovery and adapter summaries above already
+                        // report the table; keep the remaining plan notes.
+                        warnings.push(w.clone());
+                    }
+                    if table.is_some() {
+                        loadable = true;
+                    } else {
+                        hint = Some(
+                            "DeepSeek-V4.1-Flash requires its Engram companion table container: place the matching Engram .ninfer next to the text container, pass --engram-table <path>, or set LOKI_DEEPSEEK_V41_ENGRAM"
+                                .to_string(),
+                        );
+                    }
+                }
+                Err(err) => {
+                    let h = error_hint(&err);
+                    warnings.push(format!("not loadable: {err}"));
+                    hint = Some(h);
+                }
+            }
+        }
+        LegacyArchitecture::DeepseekV41Engram => {
+            let engram_cfg = file.component("engram").and_then(|c| c.config.as_ref());
+            let desc = engram_cfg
+                .and_then(|c| {
+                    let rows = c.get("rows")?.as_u64()?;
+                    let width = c.get("row_width")?.as_u64()?;
+                    let format = c.get("format").and_then(|f| f.as_str()).unwrap_or("?");
+                    Some(format!("{rows} rows x {width}, format {format}"))
+                })
+                .unwrap_or_else(|| "table config unavailable".to_string());
+            warnings.push(format!(
+                "DeepSeek-V4.1 Engram companion table container: {desc}; load the text container with this companion (auto-discovered as a sibling or passed via --engram-table)"
+            ));
+            if let Some(info) = &companion {
+                warnings.push(format!(
+                    "engram table validated: {} bytes at offset {}, hot_profile {} rows ({} corpus tokens)",
+                    info.table_bytes,
+                    info.table_abs_offset,
+                    info.hot_profile.as_ref().map(|hp| hp.count).unwrap_or(0),
+                    info.hot_profile
+                        .as_ref()
+                        .map(|hp| hp.corpus_tokens)
+                        .unwrap_or(0)
+                ));
+            }
+            hint = Some(
+                "auxiliary component-only Engram table container: load the DeepSeek-V4.1 text container directly (this companion is discovered next to it or passed via --engram-table)"
+                    .to_string(),
+            );
+        }
         LegacyArchitecture::UnsupportedText { model_type } => {
             warnings.push(format!(
                 "text architecture '{model_type}' is inspect-only: no direct-loading architecture adapter exists in this build"
             ));
             hint = Some(format!(
-                "legacy v3 architecture '{model_type}' is inspect-only (architecture adapter pending); Qwen4-35B-A3B containers load directly as qwen4exp"
+                "legacy v3 architecture '{model_type}' is inspect-only (architecture adapter pending); Qwen4-35B-A3B and DeepSeek-V4.1-Flash containers load directly"
             ));
         }
         LegacyArchitecture::NoTextComponent { components } => {
@@ -789,27 +784,11 @@ fn inspect_legacy_v3(entry: &Path, path: &Path) -> Result<ModelReport, FormatErr
                 components.join(", ")
             ));
             hint = Some(format!(
-                "auxiliary component-only container ({}) is inspect-only; Qwen4-35B-A3B containers load directly as qwen4exp",
+                "auxiliary component-only container ({}) is inspect-only; Qwen4-35B-A3B and DeepSeek-V4.1-Flash containers load directly",
                 components.join(", ")
             ));
         }
     }
-    if file.component("engram").is_some() && class != LegacyArchitecture::Qwen4exp {
-        let has_engram_table = file.bindings().keys().any(|k| k.starts_with("engram/"));
-        if !has_engram_table {
-            if let Some(companion) = find_companion_engram(entry, &file) {
-                warnings.push(format!(
-                    "engram component declares an external table; companion component-only container found nearby: {companion}"
-                ));
-            } else {
-                warnings.push(
-                    "engram component declares an external table (stored in a separate component-only container)"
-                        .to_string(),
-                );
-            }
-        }
-    }
-
     Ok(ModelReport {
         format: "legacy_v3".to_string(),
         container: "legacy_v3".to_string(),

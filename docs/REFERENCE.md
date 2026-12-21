@@ -505,9 +505,11 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   [docs/PAGED_KV.md](PAGED_KV.md).
 - **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`
   (Qwen4-35B-A3B, CPU backend only; see the Qwen4exp note below and
-  [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md)), and `mimo2` (hybrid sliding-window/full-attention
+  [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md)), `mimo2` (hybrid sliding-window/full-attention
   MoE, CPU backend only, GGUF-only; see the `mimo2` note below and
-  [docs/MIMO2_CPU.md](MIMO2_CPU.md)).
+  [docs/MIMO2_CPU.md](MIMO2_CPU.md)), and `deepseek_v41` (DeepSeek-V4.1-Flash-1214 from legacy
+  v3 `.ninfer` main + Engram companion containers, CPU backend only; see the `deepseek_v41` note
+  below and [docs/DEEPSEEK_V41_CPU.md](DEEPSEEK_V41_CPU.md)).
 - **Tokenizers:** GPT-2 byte-level BPE (with GPT-2 / Llama-3 / Qwen pre-tokenizer patterns) and
   SentencePiece (`llama`) vocabularies, including streaming UTF-8-safe decode.
 - **Chat:** minijinja chat templates embedded in the GGUF (ChatML fallback), `thinking` reasoning
@@ -681,6 +683,40 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   summary, greedy France `Paris` check; verified with token `[59604]` / `"Paris"` / `Stop` and
   release CLI inspect/info/tokenize/run sanity). Details in
   [docs/MIMO2_CPU.md](MIMO2_CPU.md).
+- **DeepSeek-V4.1-Flash-1214 (`deepseek_v41`) CPU backend:** legacy v3 text container
+  (`DeepseekV41ForCausalLM`/`deepseek_v41`) plus an externally attached Engram table companion
+  (`DeepseekV41EngramTable`/`deepseek_v41_engram`, IQ4_NL 768,022,850 rows x 256, `NFNGHOT1`
+  hot profile) synthesize one read-only virtual GGUF over two mmaps: 1037 consumed bindings
+  (962 text + 75 inert DSpark) + 2 virtual Engram tensors = 1039 tensors, 0 bytes materialized,
+  299 vision bindings ignored. Engine and container validation enforce canonical geometry
+  (40 layers, hidden 5120, vocab 129,280, 64 heads x 512 with rope tail 64, q/o LoRA 1280/1024
+  with 8 groups, window 128, ratios `[0,0,2x18,1x20]`, KV sources 2/8/14/20, index sources
+  2/8/14/20/24/28/32/36, candidate source 20 / 2048 blocks of 8, indexer 32x128 top-512,
+  384 experts top-6 + shared, mHC 4 streams / 20 Sinkhorn iterations, Engram layers 1/14 with
+  validated primes/offsets/multipliers summing to 384,006,168 + 384,016,682 rows, RoPE theta
+  10000 / compressed 160000 YaRN 16x), tokenizer metadata (`deepseek-v41` three-regex split
+  pre-tokenizer, 129,280 tokens, 127,741 merges, BOS 0 / EOS 1 / PAD 2), exact tensor inventory
+  and mixed quant types (Q5_K/Q8_0/F32/I32/IQ4_NL/IQ1_M/IQ2_XXS/IQ2_XS/bf16 + DSpark MXFP4).
+  The CPU runner implements mHC Sinkhorn blocks, sparse compressed attention (ratio 1/2
+  compressors, shared latent KV sources, FP8 window KV, FP4 compressed/index keys), two-level
+  indexer + candidate-block prefilter + top-k reuse, attention sinks, grouped FP8 output
+  projection, sqrt-softplus top-6 MoE with clamps and shared expert, Engram hash/lookup/gate at
+  layers 1/14 with a hot-row raw cache (default 2048 MiB budget) and f32 latent slot state
+  (~61.3 MiB at 8192). `Engine::load_with_engram(path, options, &DeepSeekLoadExtras {
+  engram_table, engram_cache_mib, expert_cache_mib, no_engram, prefill_chunk, expert_io_threads })`
+  keeps `EngineOptions` unchanged; CLI adds `--engram-table`/`LOKI_ENGRAM_TABLE`/
+  `LOKI_DEEPSEEK_V41_ENGRAM`, `--no-engram`, `--engram-cache-mib`, `--expert-cache-mib`,
+  `--prefill-chunk`, `--expert-io-threads` (expert budget/threads are recorded only in v1:
+  routed experts use mmap demand paging). `loki info` adds a `deepseek_v41` summary; backend
+  label `cpu (deepseek_v41)`, `kv_type=f32`. Chat uses generic minijinja rendering with the
+  embedded template and `ThinkParser` initial-reasoning state for prompts ending in `<think>`;
+  goldens cover thinking/non-thinking/reasoning-effort/tools/DSML tool-call/multi-turn renders
+  and token ids. `--device gpu`, explicit `--gpu-layers all|auto|N>0`, `--kv-type int8`, paged
+  KV, `--prompt-cache-dir`/snapshots, speculative/DSpark options, GPU MoE/VRAM flags and vision
+  are deferred and rejected; `loki convert` rejects DeepSeek-V4.1 with a two-container hint.
+  Verification results, real-run coherence (` Paris. The capital` for the France prompt, greedy
+  4 tokens) and measured low demand-paging throughput are in
+  [docs/DEEPSEEK_V41_CPU.md](DEEPSEEK_V41_CPU.md).
 
 ## Quick start
 

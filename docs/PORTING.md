@@ -1501,6 +1501,48 @@ tests (object-mode/schema subset, union types, numbers/integers, enum/const, esc
 - If a model uses an unsupported architecture/feature/quant type, loading fails with a specific
   error naming the missing tensor or architecture rather than producing garbage output.
 
+## DeepSeek-V4.1-Flash-1214 (`deepseek_v41`)
+
+- **Formats (`loki-formats`):** `legacy_v3_deepseek.rs` validates the canonical text/dspark/Engram
+  geometry (dimensions, compression/index/candidate schedules, Engram primes/offsets/multipliers
+  sum/bounds, RoPE/YaRN, tokenizer contract) and maps 1037 consumed bindings to 1039 virtual GGUF
+  tensors over two mmaps (main + Engram companion) with 0 bytes materialized; fused
+  `query_a`/`kv` and `shared_gate`/`shared_up` objects become zero-copy row slices and 299 vision
+  bindings are ignored with a warning. `engram_companion.rs` owns deterministic sibling discovery
+  and strict companion validation (component/config, `engram/table` shape/type/bytes,
+  `NFNGHOT1` hot-profile header + parallel range check of all row ids). `hf/tokenizer.rs`
+  recognizes the exact DeepSeek three-regex Split sequence + `ByteLevel(use_regex=false)` and
+  synthesizes `pre="deepseek-v41"`. `inspect` reports the adapter summary/requirements and
+  companion status; `open_model_with_engram`/`open_model_with_engram_opt` attach the companion
+  (required by default, optional for degraded `--no-engram`); `loki convert` rejects DeepSeek
+  legacy v3 with a two-container hint; `architecture_of` returns `deepseek_v41`.
+- **Tokenizer (`loki-tokenizer`):** `Pretok::DeepSeekV41` applies the three isolated regex splits
+  in sequence (matches and gaps kept as pieces, next regex applied to every piece) before the
+  existing byte-level BPE; single-regex and plain ByteLevel paths are unchanged.
+- **Engine (`deepseek_v41` module):** config + exact inventory validation, scalar ops
+  (FP8/FP4 quant-dequant with E4M3/E2M1 RNE tables and IEEE bit scale rounding, YaRN/plain RoPE,
+  Sinkhorn mHC, deterministic MoE/indexer/candidate selection with lowest-index ties, Engram hash
+  with `rem_euclid` and signed-sqrt gate), packed raw-row Engram hot cache seeded from
+  `hot_profile`, f32 latent slot state (window rings, compressed KV caches, index-key caches,
+  compressor partial groups, Engram history, scratch) and a token-sequential chunked runner over
+  direct mmap expert/dense access. `Engine::load_with_engram` + `DeepSeekLoadExtras` keep
+  `EngineOptions` unchanged; deferred options are rejected; `ModelInfo` adds a `deepseek_v41`
+  summary; CLI adds the Engram/expert/prefill flags; serve forwards them through
+  `ServerConfig.deepseek`. Chat uses the generic minijinja template path (`.items()` -> `|items`
+  shim for Python-Jinja mapping iteration) and `ThinkParser::with_initial_reasoning` for prompts
+  ending in `<think>`.
+- **Verification:** synthetic unit/integration coverage for ops golden formulas, geometry
+  rejection, tokenizer/chat goldens, chunked-prefill bit equality, rewind/reset, degraded mode,
+  state sizing and option rejection; env-gated real tests cover inspect/open/zero-copy byte
+  equality/tokenizer/chat goldens/engine load; release CLI real smoke: `inspect` ~0.36 s warm
+  (~1.5 s first cold), `info` ~0.7 s warm, `tokenize` exact France ids,
+  `run` (`The capital of France is` -> ` Paris. The capital`, greedy 4 tokens, ~1.1 tok/s warm
+  decode / ~0.9 tok/s warm prefill with demand paging, Engram hot cache disabled in the smoke),
+  chat no-thinking -> `Paris.` stop and thinking -> reasoning-channel prefix; env-gated release
+  formats + engine real tests with `LOKI_DEEPSEEK_V41_RUN_REAL=1` -> `[11111, 16]` `" Paris."`).
+  DSpark/vision/GPU/hybrid/speculative/paged/snapshots/int8/persistent caches/batched prefill/
+  bounded expert LRU remain deferred. Details in [DEEPSEEK_V41_CPU.md](DEEPSEEK_V41_CPU.md).
+
 ## Notes on upstream compatibility
 
 - Upstream uses CUDA-specific numerics (fp16/bf16/int8 attention, custom quantization) and a

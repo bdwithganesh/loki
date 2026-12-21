@@ -1,0 +1,277 @@
+//! Engram n-gram table access with an optional hot-row raw-byte cache.
+//!
+//! The 768M-row IQ4_NL table lives in a separate companion mmap; rows are read
+//! as zero-copy slices and dequantized to f32 on lookup. A configurable hot-row
+//! cache stores raw 144-byte rows (seeded hottest-first from the companion's
+//! `NFNGHOT1` profile and filled on demand up to a byte budget).
+
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use loki_formats::engram_companion::{read_hot_profile_prefix, HotProfileInfo};
+use loki_gguf::quant::dequantize_row;
+use loki_gguf::{GgmlType, GgufFile};
+
+use crate::deepseek_v41::config::DeepSeekV41Config;
+use crate::EngineError;
+
+pub const TABLE_TENSOR: &str = "engram_table.weight";
+
+struct RowCache {
+    capacity_rows: usize,
+    row_bytes: usize,
+    /// Row id -> slot index in `data`.
+    map: HashMap<u32, u32>,
+    /// Packed raw rows (`capacity_rows`-bounded slots, reused via `free`).
+    data: Vec<u8>,
+    free: Vec<u32>,
+    order: VecDeque<u32>,
+    seeded_rows: usize,
+}
+
+impl RowCache {
+    fn new(capacity_rows: usize, row_bytes: usize) -> Self {
+        Self {
+            capacity_rows,
+            row_bytes,
+            map: HashMap::new(),
+            data: Vec::new(),
+            free: Vec::new(),
+            order: VecDeque::new(),
+            seeded_rows: 0,
+        }
+    }
+
+    fn get(&self, id: u32) -> Option<&[u8]> {
+        let slot = *self.map.get(&id)? as usize;
+        let start = slot * self.row_bytes;
+        self.data.get(start..start + self.row_bytes)
+    }
+
+    fn insert(&mut self, id: u32, bytes: &[u8]) {
+        if self.capacity_rows == 0 || self.row_bytes == 0 || self.map.contains_key(&id) {
+            return;
+        }
+        let slot = if let Some(slot) = self.free.pop() {
+            let start = slot as usize * self.row_bytes;
+            self.data[start..start + self.row_bytes].copy_from_slice(bytes);
+            slot
+        } else if self.map.len() < self.capacity_rows {
+            let slot = self.map.len() as u32;
+            self.data.extend_from_slice(bytes);
+            slot
+        } else {
+            let Some(old) = self.order.pop_front() else {
+                return;
+            };
+            let Some(slot) = self.map.remove(&old) else {
+                return;
+            };
+            let start = slot as usize * self.row_bytes;
+            self.data[start..start + self.row_bytes].copy_from_slice(bytes);
+            slot
+        };
+        self.map.insert(id, slot);
+        self.order.push_back(id);
+    }
+}
+
+/// Read-only view over the companion Engram table with a shared hot-row cache.
+pub struct EngramTable {
+    gguf: Arc<GgufFile>,
+    rows: u64,
+    row_bytes: usize,
+    ty: GgmlType,
+    head_dim: usize,
+    cache: Mutex<RowCache>,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+/// Statistics snapshot for diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngramCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub cached_rows: usize,
+    pub capacity_rows: usize,
+    pub seeded_rows: usize,
+}
+
+impl std::fmt::Debug for EngramTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngramTable")
+            .field("rows", &self.rows)
+            .field("row_bytes", &self.row_bytes)
+            .field("ty", &self.ty)
+            .field("head_dim", &self.head_dim)
+            .finish()
+    }
+}
+
+impl EngramTable {
+    /// Open the table view from `gguf` and optionally seed the hot-row cache.
+    pub fn new(
+        gguf: Arc<GgufFile>,
+        cfg: &DeepSeekV41Config,
+        cache_bytes: u64,
+        hot_profile: Option<(&Path, &HotProfileInfo)>,
+    ) -> Result<Self, EngineError> {
+        let (info, bytes, rows, cols) = gguf
+            .matrix(TABLE_TENSOR)
+            .map_err(|e| EngineError::Inference(format!("deepseek_v41 engram table: {e}")))?;
+        let ty = info.ty;
+        let bs = ty.block_size();
+        let ts = ty.type_size();
+        if cols != cfg.engram_head_dim || cols % bs != 0 {
+            return Err(EngineError::Inference(format!(
+                "deepseek_v41 engram table has {} columns, expected {} (block-aligned)",
+                cols, cfg.engram_head_dim
+            )));
+        }
+        if rows as u64 != cfg.engram_table_rows {
+            return Err(EngineError::Inference(format!(
+                "deepseek_v41 engram table has {rows} rows, expected {}",
+                cfg.engram_table_rows
+            )));
+        }
+        let row_bytes = cols / bs * ts;
+        if bytes.len() != rows.saturating_mul(row_bytes) {
+            return Err(EngineError::Inference(
+                "deepseek_v41 engram table byte length mismatch".into(),
+            ));
+        }
+        let capacity_rows = if row_bytes == 0 {
+            0
+        } else {
+            usize::try_from(cache_bytes / row_bytes as u64).unwrap_or(usize::MAX)
+        };
+        let mut cache = RowCache::new(capacity_rows, row_bytes);
+        if let Some((path, hp)) = hot_profile {
+            if capacity_rows > 0 {
+                // Eager seeding is capped: hottest rows are spread uniformly over
+                // the table, so faulting millions of pages at load would cost
+                // minutes of random reads. The rest of the budget fills lazily on
+                // lookups (FIFO eviction once full).
+                const MAX_EAGER_HOT_SEED_ROWS: usize = 131_072;
+                let want = (hp.count as usize)
+                    .min(capacity_rows)
+                    .min(MAX_EAGER_HOT_SEED_ROWS);
+                if want > 0 {
+                    let ids = read_hot_profile_prefix(path, hp, want).map_err(|e| {
+                        EngineError::Inference(format!(
+                            "deepseek_v41 engram hot_profile seeding failed: {e}"
+                        ))
+                    })?;
+                    use rayon::prelude::*;
+                    let fetched: Vec<(u32, Vec<u8>)> = ids
+                        .par_iter()
+                        .filter_map(|&id| {
+                            if (id as usize) >= rows {
+                                return None;
+                            }
+                            let start = id as usize * row_bytes;
+                            bytes
+                                .get(start..start + row_bytes)
+                                .map(|row| (id, row.to_vec()))
+                        })
+                        .collect();
+                    cache.data.reserve(fetched.len().saturating_mul(row_bytes));
+                    for (id, row) in fetched {
+                        if cache.map.contains_key(&id) {
+                            continue;
+                        }
+                        let before = cache.map.len();
+                        cache.insert(id, &row);
+                        if cache.map.len() > before {
+                            cache.seeded_rows += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            gguf,
+            rows: rows as u64,
+            row_bytes,
+            ty,
+            head_dim: cols,
+            cache: Mutex::new(cache),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        })
+    }
+
+    pub fn rows(&self) -> u64 {
+        self.rows
+    }
+
+    pub fn row_bytes(&self) -> usize {
+        self.row_bytes
+    }
+
+    pub fn stats(&self) -> EngramCacheStats {
+        let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        EngramCacheStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            cached_rows: cache.map.len(),
+            capacity_rows: cache.capacity_rows,
+            seeded_rows: cache.seeded_rows,
+        }
+    }
+
+    /// Dequantize `row_ids.len()` table rows into `out` (f32, row-major).
+    pub fn lookup(&self, row_ids: &[u64], out: &mut [f32]) -> Result<(), EngineError> {
+        let hd = self.head_dim;
+        if out.len() != row_ids.len() * hd {
+            return Err(EngineError::Inference(format!(
+                "engram lookup output has {} values, expected {}",
+                out.len(),
+                row_ids.len() * hd
+            )));
+        }
+        let (_, bytes, _, _) = self
+            .gguf
+            .matrix(TABLE_TENSOR)
+            .map_err(|e| EngineError::Inference(format!("deepseek_v41 engram table: {e}")))?;
+        let rb = self.row_bytes;
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+        for (i, &id) in row_ids.iter().enumerate() {
+            if id >= self.rows {
+                return Err(EngineError::Inference(format!(
+                    "deepseek_v41 engram row id {id} is outside the {} -row table",
+                    self.rows
+                )));
+            }
+            let id32 = id as u32;
+            let dst = &mut out[i * hd..(i + 1) * hd];
+            if let Some(raw) = cache.get(id32) {
+                dequantize_row(self.ty, raw, dst)?;
+                hits += 1;
+            } else {
+                let start = id as usize * rb;
+                let row = bytes
+                    .get(start..start + rb)
+                    .ok_or_else(|| EngineError::Inference("engram row out of range".into()))?;
+                dequantize_row(self.ty, row, dst)?;
+                misses += 1;
+                if cache.capacity_rows > 0 {
+                    cache.insert(id32, row);
+                }
+            }
+        }
+        drop(cache);
+        if hits > 0 {
+            self.hits.fetch_add(hits, Ordering::Relaxed);
+        }
+        if misses > 0 {
+            self.misses.fetch_add(misses, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+}

@@ -15,7 +15,7 @@ use loki_formats::error::FormatError;
 use loki_formats::legacy_v3::{LegacyV3File, Object, MAX_COMPONENTS, MAX_PARTS_PER_BINDING};
 use loki_formats::{
     architecture_of, convert_to_gguf, detect_format, inspect, open_model, open_model_with,
-    ConvertOptions, ModelFormat, OpenOptions,
+    open_model_with_engram, ConvertOptions, ModelFormat, OpenOptions,
 };
 use serde_json::{json, Value};
 
@@ -810,7 +810,7 @@ fn unsupported_and_component_only_containers_are_inspect_only() {
 
     // Unsupported text architecture.
     let meta = meta_doc(
-        json!({"text": {"config": {"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41"},
+        json!({"text": {"config": {"architectures": ["DeepseekV3ForCausalLM"], "model_type": "deepseek_v3"},
                         "resources": {"tokenizer.json": "resource/text/tokenizer.json"}}}),
         vec![resource_obj("resource/text/tokenizer.json", 0, 16)],
         json!({}),
@@ -820,7 +820,7 @@ fn unsupported_and_component_only_containers_are_inspect_only() {
     let p = write_file(&dir, "other.ninfer", &bytes);
     match open_model(&p).unwrap_err() {
         FormatError::UnsupportedArchitecture { model_type, hint } => {
-            assert_eq!(model_type, "deepseek_v41");
+            assert_eq!(model_type, "deepseek_v3");
             assert!(hint.contains("inspect"), "{hint}");
             assert!(hint.contains("architecture adapter pending"), "{hint}");
         }
@@ -832,7 +832,7 @@ fn unsupported_and_component_only_containers_are_inspect_only() {
     ));
     let report = inspect(&p).unwrap();
     assert_eq!(report.format, "legacy_v3");
-    assert_eq!(report.architecture.as_deref(), Some("deepseek_v41"));
+    assert_eq!(report.architecture.as_deref(), Some("deepseek_v3"));
     assert!(!report.loadable);
     assert!(report.hint.as_deref().unwrap().contains("inspect-only"));
     assert_eq!(report.resources, vec!["resource/text/tokenizer.json"]);
@@ -1117,16 +1117,18 @@ fn real_unsupported_legacy_v3_containers_are_inspect_only_and_fast() {
     let elapsed = started.elapsed();
     eprintln!("inspect {} took {:?}", text_path.display(), elapsed);
     // Header-only: the file is ~148 GB, inspect must stay well below a second
-    // on an unloaded machine (allow generous headroom for loaded CI disks).
-    assert!(elapsed.as_secs() < 5, "inspect took {elapsed:?}");
+    // on an unloaded machine (allow generous headroom for loaded CI disks and
+    // debug builds).
+    let limit_secs = if cfg!(debug_assertions) { 20 } else { 5 };
+    assert!(elapsed.as_secs() < limit_secs, "inspect took {elapsed:?}");
     assert_eq!(report.format, "legacy_v3");
     assert_eq!(report.architecture.as_deref(), Some("deepseek_v41"));
     assert_eq!(report.tensor_count, 1218);
     assert_eq!(report.resources.len(), 6);
-    assert!(!report.loadable);
-    let hint = report.hint.as_deref().unwrap();
-    assert!(hint.contains("inspect-only"), "{hint}");
-    assert!(hint.contains("architecture adapter pending"), "{hint}");
+    assert!(report
+        .warnings
+        .iter()
+        .any(|w| w.contains("deepseek_v41 adapter: consumed 1037 container bindings")));
     assert!(report
         .warnings
         .iter()
@@ -1142,14 +1144,10 @@ fn real_unsupported_legacy_v3_containers_are_inspect_only_and_fast() {
     assert_eq!(report.dtypes.get("iq1_m"), Some(&44));
     assert_eq!(report.dtypes.get("iq2_xxs"), Some(&25));
     assert_eq!(report.dtypes.get("mxfp4"), Some(&6));
-    match open_model(&text_path).unwrap_err() {
-        FormatError::UnsupportedArchitecture { model_type, hint } => {
-            assert_eq!(model_type, "deepseek_v41");
-            assert!(hint.contains("inspect"));
-        }
-        other => panic!("expected UnsupportedArchitecture, got {other:?}"),
-    }
-    assert_eq!(architecture_of(&text_path), None);
+    assert_eq!(
+        architecture_of(&text_path),
+        Some("deepseek_v41".to_string())
+    );
 
     let Some(engram_path) = env_path(
         "LOKI_LEGACY_V3_ENGRAM",
@@ -1157,10 +1155,12 @@ fn real_unsupported_legacy_v3_containers_are_inspect_only_and_fast() {
     ) else {
         return;
     };
-    // When both real containers sit in the same directory, the deterministic
-    // name/config-matched companion note names the Engram table container.
+    // When both real containers sit in the same directory (or an explicit
+    // companion is given), the deterministic config-matched companion is used
+    // and the text container is loadable.
     let companion_prefix = "companion component-only container found nearby:";
-    if text_path.parent() == engram_path.parent() {
+    let same_dir = text_path.parent() == engram_path.parent();
+    if same_dir {
         let engram_name = engram_path
             .file_name()
             .expect("engram path has a file name")
@@ -1173,13 +1173,21 @@ fn real_unsupported_legacy_v3_containers_are_inspect_only_and_fast() {
             "{:?}",
             report.warnings
         );
-    } else {
-        assert!(
-            report.warnings.iter().any(|w| w.contains(companion_prefix)
-                || w.contains("engram component declares an external table")),
-            "{:?}",
-            report.warnings
-        );
+        assert!(report.loadable, "hint: {:?}", report.hint);
+    }
+    let opts = OpenOptions::default();
+    match open_model_with_engram(&text_path, &opts, Some(&engram_path)) {
+        Ok(opened) => {
+            assert_eq!(opened.gguf.tensor_names().count(), 1039);
+            assert_eq!(opened.materialized_bytes, 0);
+            assert_eq!(opened.gguf.architecture(), Some("deepseek_v41"));
+        }
+        Err(FormatError::NotLoadable { .. }) => {
+            // Only possible when the supplied companion does not match the
+            // text container's declaration.
+            assert!(!same_dir);
+        }
+        Err(other) => panic!("unexpected open error: {other:?}"),
     }
     let started = std::time::Instant::now();
     let report = inspect(&engram_path).unwrap();
@@ -1290,14 +1298,25 @@ fn engram_config(layers: [u64; 2], layer_rows: [u64; 2], rows: u64) -> Value {
 }
 
 fn component_only_engram_bytes(layers: [u64; 2], layer_rows: [u64; 2], rows: u64) -> Vec<u8> {
-    let payload = vec![0u8; 16];
+    // Table bytes for 333 rows x 256 IQ4_NL values (144 bytes/row); other row
+    // counts are only used for config-mismatch candidates.
+    let table_bytes = rows * 144;
+    let payload = vec![0u8; table_bytes as usize];
     let meta = meta_doc(
         json!({"engram": {
             "config": engram_config(layers, layer_rows, rows),
             "resources": {}
         }}),
-        vec![],
-        json!({}),
+        vec![json!({
+            "id": "weight/000000",
+            "shape": [rows, 256],
+            "format": "gguf_iq4_nl",
+            "layout": "gguf_blocks_v1",
+            "offset": 0,
+            "bytes": table_bytes,
+            "kind": "tensor"
+        })],
+        json!({"engram/table": {"object": "weight/000000"}}),
         payload.len() as u64,
     );
     build_container(&meta, &payload)

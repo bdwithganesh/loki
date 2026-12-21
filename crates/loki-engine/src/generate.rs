@@ -15,6 +15,11 @@ use crate::chat::{render_chat_template, ChatMessage, ChatOptions, ThinkChannel, 
 use crate::config::{
     Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig, MoeExpertFormat, MoeFastPath,
 };
+use crate::deepseek_v41::config::{
+    DeepSeekV41Config, DeepSeekV41Summary, ARCH as DEEPSEEK_V41_ARCH,
+};
+use crate::deepseek_v41::engram::EngramTable;
+use crate::deepseek_v41::runner::DeepSeekV41Runner;
 use crate::forward::Runner;
 use crate::grammar::{JsonConstraint, JsonState, JsonTokenMasker};
 use crate::kv_page::{
@@ -39,6 +44,37 @@ use crate::EngineError;
 
 /// Default KV-cache capacity when `context_size` is not given explicitly.
 pub const DEFAULT_CONTEXT_CAP: usize = 8192;
+
+/// Default Engram hot-row cache budget (MiB) for DeepSeek-V4.1.
+pub const DEFAULT_DEEPSEEK_V41_ENGRAM_CACHE_MIB: u64 = 2048;
+/// Default routed-expert cache budget (MiB) for DeepSeek-V4.1. Recorded and
+/// reported; v1 reads experts via direct mmap demand paging.
+pub const DEFAULT_DEEPSEEK_V41_EXPERT_CACHE_MIB: u64 = 57_344;
+/// Default prefill chunk size (tokens) for DeepSeek-V4.1.
+pub const DEFAULT_DEEPSEEK_V41_PREFILL_CHUNK: usize = 512;
+/// Default DeepSeek-V4.1 expert I/O worker count (recorded; mmap path).
+pub const DEFAULT_DEEPSEEK_V41_EXPERT_IO_THREADS: usize = 8;
+
+/// DeepSeek-V4.1-specific load extras passed to [`Engine::load_with_engram`].
+///
+/// Kept as a separate struct (and defaulted) so existing [`EngineOptions`]
+/// literals stay unchanged.
+#[derive(Debug, Clone, Default)]
+pub struct DeepSeekLoadExtras {
+    /// Explicit Engram companion table container. `None` auto-discovers the
+    /// deterministic sibling match next to the text container.
+    pub engram_table: Option<PathBuf>,
+    /// Engram hot-row cache budget in MiB (`None` uses 2048).
+    pub engram_cache_mib: Option<u64>,
+    /// Routed-expert cache budget in MiB (`None` uses 57344; v1 mmap path).
+    pub expert_cache_mib: Option<u64>,
+    /// Disable Engram contributions (degraded zero-contribution text path).
+    pub no_engram: bool,
+    /// Prefill chunk size in tokens (`None` uses 512).
+    pub prefill_chunk: Option<usize>,
+    /// Expert I/O worker count (`None` uses 8; v1 mmap path).
+    pub expert_io_threads: Option<usize>,
+}
 
 #[derive(Debug, Clone)]
 pub struct EngineOptions {
@@ -453,6 +489,7 @@ enum RunnerBackend {
     Cpu(Runner),
     Qwen4Exp(Box<Qwen4ExpRunner>),
     Mimo2(Box<Mimo2Runner>),
+    DeepSeekV41(Box<DeepSeekV41Runner>),
     #[cfg(feature = "gpu")]
     Gpu(crate::gpu::GpuRunner),
     #[cfg(feature = "gpu")]
@@ -465,6 +502,7 @@ impl RunnerBackend {
             RunnerBackend::Cpu(r) => r.reset(),
             RunnerBackend::Qwen4Exp(r) => r.reset(),
             RunnerBackend::Mimo2(r) => r.reset(),
+            RunnerBackend::DeepSeekV41(r) => r.reset(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.reset(),
             #[cfg(feature = "gpu")]
@@ -489,6 +527,11 @@ impl RunnerBackend {
                     r.reset();
                 }
             }
+            RunnerBackend::DeepSeekV41(r) => {
+                if r.rewind(pos).is_err() {
+                    r.reset();
+                }
+            }
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.rewind(pos),
             #[cfg(feature = "gpu")]
@@ -501,6 +544,7 @@ impl RunnerBackend {
             RunnerBackend::Cpu(r) => r.position(),
             RunnerBackend::Qwen4Exp(r) => r.position(),
             RunnerBackend::Mimo2(r) => r.position(),
+            RunnerBackend::DeepSeekV41(r) => r.position(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.position(),
             #[cfg(feature = "gpu")]
@@ -513,6 +557,7 @@ impl RunnerBackend {
             RunnerBackend::Cpu(r) => r.kv_bytes(),
             RunnerBackend::Qwen4Exp(r) => r.kv_bytes(),
             RunnerBackend::Mimo2(r) => r.kv_bytes(),
+            RunnerBackend::DeepSeekV41(r) => r.kv_bytes(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.kv_bytes(),
             #[cfg(feature = "gpu")]
@@ -525,6 +570,7 @@ impl RunnerBackend {
             RunnerBackend::Cpu(r) => r.kv_type(),
             RunnerBackend::Qwen4Exp(r) => r.kv_type(),
             RunnerBackend::Mimo2(r) => r.kv_type(),
+            RunnerBackend::DeepSeekV41(r) => r.kv_type(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.kv_type(),
             #[cfg(feature = "gpu")]
@@ -534,9 +580,10 @@ impl RunnerBackend {
 
     fn snapshot_backend(&self) -> SnapshotBackend {
         match self {
-            RunnerBackend::Cpu(_) | RunnerBackend::Qwen4Exp(_) | RunnerBackend::Mimo2(_) => {
-                SnapshotBackend::Cpu
-            }
+            RunnerBackend::Cpu(_)
+            | RunnerBackend::Qwen4Exp(_)
+            | RunnerBackend::Mimo2(_)
+            | RunnerBackend::DeepSeekV41(_) => SnapshotBackend::Cpu,
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(_) => SnapshotBackend::Gpu,
             #[cfg(feature = "gpu")]
@@ -548,7 +595,9 @@ impl RunnerBackend {
     fn snapshot_cpu_layers(&self) -> usize {
         match self {
             RunnerBackend::Cpu(r) => r.kv_layers(),
-            RunnerBackend::Qwen4Exp(_) | RunnerBackend::Mimo2(_) => 0,
+            RunnerBackend::Qwen4Exp(_)
+            | RunnerBackend::Mimo2(_)
+            | RunnerBackend::DeepSeekV41(_) => 0,
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(_) => 0,
             #[cfg(feature = "gpu")]
@@ -564,6 +613,9 @@ impl RunnerBackend {
             )),
             RunnerBackend::Mimo2(_) => Err(EngineError::UnsupportedFeature(
                 "mimo2 slot snapshots are not implemented on the CPU backend".into(),
+            )),
+            RunnerBackend::DeepSeekV41(_) => Err(EngineError::UnsupportedFeature(
+                "deepseek_v41 slot snapshots are not implemented on the CPU backend".into(),
             )),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.snapshot_kv_prefix(rows),
@@ -597,6 +649,12 @@ impl RunnerBackend {
                 ),
                 slot_invalidated: false,
             }),
+            RunnerBackend::DeepSeekV41(_) => Err(RestoreKvFailure {
+                error: EngineError::UnsupportedFeature(
+                    "deepseek_v41 slot snapshots are not implemented on the CPU backend".into(),
+                ),
+                slot_invalidated: false,
+            }),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.restore_kv_prefix_checked(rows, payload),
             #[cfg(feature = "gpu")]
@@ -609,6 +667,7 @@ impl RunnerBackend {
             RunnerBackend::Cpu(r) => r.forward_token(token, pos),
             RunnerBackend::Qwen4Exp(r) => r.forward_token(token, pos),
             RunnerBackend::Mimo2(r) => r.forward_token(token, pos),
+            RunnerBackend::DeepSeekV41(r) => r.forward_token(token, pos),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.forward_token(token, pos),
             #[cfg(feature = "gpu")]
@@ -626,6 +685,7 @@ impl RunnerBackend {
             RunnerBackend::Cpu(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
             RunnerBackend::Qwen4Exp(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
             RunnerBackend::Mimo2(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
+            RunnerBackend::DeepSeekV41(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => {
                 if g.has_embed_step() {
@@ -659,6 +719,10 @@ impl RunnerBackend {
             RunnerBackend::Mimo2(_) => Err(EngineError::UnsupportedFeature(
                 "mimo2 speculative verification is not implemented on the CPU backend".into(),
             )),
+            RunnerBackend::DeepSeekV41(_) => Err(EngineError::UnsupportedFeature(
+                "deepseek_v41 speculative verification is not implemented on the CPU backend"
+                    .into(),
+            )),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => {
                 if g.has_embed_step() {
@@ -677,7 +741,10 @@ impl RunnerBackend {
     #[cfg(feature = "gpu")]
     fn paging_shared(&self) -> Option<Arc<crate::gpu::GpuShared>> {
         match self {
-            RunnerBackend::Cpu(_) | RunnerBackend::Qwen4Exp(_) | RunnerBackend::Mimo2(_) => None,
+            RunnerBackend::Cpu(_)
+            | RunnerBackend::Qwen4Exp(_)
+            | RunnerBackend::Mimo2(_)
+            | RunnerBackend::DeepSeekV41(_) => None,
             RunnerBackend::Gpu(g) => Some(g.shared_handle()),
             RunnerBackend::Hybrid(h) => Some(h.gpu.shared_handle()),
         }
@@ -686,7 +753,10 @@ impl RunnerBackend {
     #[cfg(feature = "gpu")]
     fn moe_shared(&self) -> Option<Arc<crate::gpu::GpuShared>> {
         match self {
-            RunnerBackend::Cpu(_) | RunnerBackend::Qwen4Exp(_) | RunnerBackend::Mimo2(_) => None,
+            RunnerBackend::Cpu(_)
+            | RunnerBackend::Qwen4Exp(_)
+            | RunnerBackend::Mimo2(_)
+            | RunnerBackend::DeepSeekV41(_) => None,
             RunnerBackend::Gpu(g) => {
                 let shared = g.shared_handle();
                 if shared.moe_cache_stats().is_some() {
@@ -936,6 +1006,9 @@ pub struct ModelInfo {
     /// Architecture-specific summary for `mimo2` checkpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mimo2: Option<crate::mimo2::Mimo2Summary>,
+    /// Architecture-specific summary for `deepseek_v41` checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deepseek_v41: Option<DeepSeekV41Summary>,
     /// Source model format label: `"gguf"`, `"safetensors"`, `"torch_bin"`, or
     /// `"hf-dir"` (for SafeTensors or PyTorch weight directories).
     #[serde(default)]
@@ -2020,6 +2093,155 @@ fn validate_qwen4exp_options(options: &EngineOptions) -> Result<(), EngineError>
         ));
     }
     Ok(())
+}
+
+/// Reject engine options whose backend paths are not implemented for
+/// `deepseek_v41` (CPU-first text path; GPU/hybrid/speculative/paged/snapshot/
+/// int8/MoE-cache options deferred).
+///
+/// Public so tooling and header-only real-checkpoint tests can verify option
+/// rejection without materializing tensor payloads.
+pub fn validate_deepseek_v41_options(options: &EngineOptions) -> Result<(), EngineError> {
+    let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("deepseek_v41: {msg}"));
+    if options.device == Device::Gpu {
+        return Err(unsupported(
+            "GPU execution is not implemented; use --device cpu or --device auto",
+        ));
+    }
+    if let GpuLayers::Fixed(n) = options.gpu_layers {
+        if n > 0 {
+            return Err(unsupported(
+                "hybrid/GPU layer offload is not implemented; omit --gpu-layers or pass --gpu-layers 0",
+            ));
+        }
+    }
+    if options.gpu_layers == GpuLayers::Auto {
+        return Err(unsupported(
+            "GPU layer planning is not implemented; omit --gpu-layers or pass --gpu-layers 0",
+        ));
+    }
+    if options.speculative != SpeculativeMode::Off || options.draft_model.is_some() {
+        return Err(unsupported(
+            "speculative decoding and DSpark drafting are not implemented; use --speculative off",
+        ));
+    }
+    if options.prompt_cache_dir.is_some() {
+        return Err(unsupported(
+            "persistent prompt-cache snapshots are not implemented; omit --prompt-cache-dir",
+        ));
+    }
+    if options.kv_page_dir.is_some()
+        || options.kv_pool_mib.is_some()
+        || options.kv_page_kib.is_some()
+    {
+        return Err(unsupported(
+            "paged KV cache is not implemented; omit --kv-page-dir",
+        ));
+    }
+    if options.kv_type != KvCacheType::F16 {
+        return Err(unsupported(
+            "deepseek_v41 uses an f32 latent KV cache; the int8 KV option is not implemented",
+        ));
+    }
+    if options.moe_expert_cache_mib.is_some()
+        || options.moe_expert_format != MoeExpertFormat::Auto
+        || options.moe_fast_path != MoeFastPath::Auto
+    {
+        return Err(unsupported(
+            "GPU MoE expert cache options are not supported on the CPU backend",
+        ));
+    }
+    if options.vram_budget_mib.is_some() || options.gpu_weights != GpuWeightFormat::F16 {
+        return Err(unsupported(
+            "GPU memory/weight options are not supported on the CPU backend",
+        ));
+    }
+    Ok(())
+}
+
+struct DeepSeekRuntime {
+    engram_cache_mib: u64,
+    engram_cache_rows: u64,
+    engram_seeded_rows: u64,
+    engram_disabled: bool,
+    expert_cache_mib: u64,
+    prefill_chunk: usize,
+    expert_io_threads: usize,
+}
+
+fn deepseek_v41_backends(
+    gguf: &Arc<GgufFile>,
+    cfg: &DeepSeekV41Config,
+    capacity: usize,
+    slots: usize,
+    extras: &DeepSeekLoadExtras,
+    companion: Option<&loki_formats::engram_companion::EngramCompanionInfo>,
+) -> Result<(Vec<RunnerBackend>, String, DeepSeekRuntime), EngineError> {
+    let prefill_chunk = extras
+        .prefill_chunk
+        .unwrap_or(DEFAULT_DEEPSEEK_V41_PREFILL_CHUNK);
+    if prefill_chunk == 0 {
+        return Err(EngineError::UnsupportedFeature(
+            "deepseek_v41: prefill_chunk must be positive".into(),
+        ));
+    }
+    let expert_io_threads = extras
+        .expert_io_threads
+        .unwrap_or(DEFAULT_DEEPSEEK_V41_EXPERT_IO_THREADS);
+    if expert_io_threads == 0 {
+        return Err(EngineError::UnsupportedFeature(
+            "deepseek_v41: expert_io_threads must be positive".into(),
+        ));
+    }
+    let engram_cache_mib = extras
+        .engram_cache_mib
+        .unwrap_or(DEFAULT_DEEPSEEK_V41_ENGRAM_CACHE_MIB);
+    let expert_cache_mib = extras
+        .expert_cache_mib
+        .unwrap_or(DEFAULT_DEEPSEEK_V41_EXPERT_CACHE_MIB);
+    let engram_enabled = !extras.no_engram && cfg.table_attached;
+    let table = if engram_enabled {
+        let info = companion.ok_or_else(|| {
+            EngineError::Inference(
+                "deepseek_v41: Engram table is attached but companion info could not be resolved"
+                    .into(),
+            )
+        })?;
+        let cache_bytes = engram_cache_mib.saturating_mul(1024 * 1024);
+        Some(Arc::new(EngramTable::new(
+            Arc::clone(gguf),
+            cfg,
+            cache_bytes,
+            info.hot_profile
+                .as_ref()
+                .map(|hp| (info.path.as_path(), hp)),
+        )?))
+    } else {
+        None
+    };
+    let stats = table.as_ref().map(|t| t.stats());
+    let mut runners = Vec::with_capacity(slots);
+    for _ in 0..slots {
+        runners.push(RunnerBackend::DeepSeekV41(Box::new(
+            DeepSeekV41Runner::new(
+                Arc::clone(gguf),
+                cfg.clone(),
+                capacity,
+                table.clone(),
+                prefill_chunk,
+            )?,
+        )));
+    }
+    let runtime = DeepSeekRuntime {
+        engram_cache_mib,
+        engram_cache_rows: stats.as_ref().map(|s| s.capacity_rows as u64).unwrap_or(0),
+        engram_seeded_rows: stats.as_ref().map(|s| s.seeded_rows as u64).unwrap_or(0),
+        engram_disabled: !engram_enabled,
+        expert_cache_mib,
+        prefill_chunk,
+        expert_io_threads,
+    };
+    Ok((runners, "cpu (deepseek_v41)".to_string(), runtime))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3143,13 +3365,30 @@ fn validate_paging_options(
 
 impl Engine {
     pub fn load(path: impl AsRef<Path>, options: EngineOptions) -> Result<Self, EngineError> {
+        Self::load_with_engram(path, options, &DeepSeekLoadExtras::default())
+    }
+
+    /// Load a model, passing DeepSeek-V4.1-specific extras (explicit Engram
+    /// companion path, cache budgets, prefill chunk, degraded `--no-engram`).
+    /// For every other architecture the extras are ignored.
+    pub fn load_with_engram(
+        path: impl AsRef<Path>,
+        options: EngineOptions,
+        extras: &DeepSeekLoadExtras,
+    ) -> Result<Self, EngineError> {
         let path = path.as_ref();
         let open_options = loki_formats::OpenOptions {
             max_materialize_bytes: options
                 .max_materialize_bytes
                 .unwrap_or(loki_formats::DEFAULT_MAX_MATERIALIZE_BYTES),
         };
-        let opened = loki_formats::open_model_with(path, &open_options).map_err(|e| match e {
+        let opened = loki_formats::open_model_with_engram_opt(
+            path,
+            &open_options,
+            extras.engram_table.as_deref(),
+            !extras.no_engram,
+        )
+        .map_err(|e| match e {
             loki_formats::FormatError::Gguf(g) => EngineError::Gguf(g),
             other => EngineError::Format(other),
         })?;
@@ -3160,7 +3399,10 @@ impl Engine {
         let mut tokenizer = Tokenizer::from_gguf(&gguf)?;
         let qwen4exp = gguf.architecture() == Some(QWEN4EXP_ARCH);
         let mimo2 = gguf.architecture() == Some(MIMO2_ARCH);
+        let deepseek_v41 = gguf.architecture() == Some(DEEPSEEK_V41_ARCH);
         let mut mimo2_nextn = 0usize;
+        let mut deepseek_cfg: Option<DeepSeekV41Config> = None;
+        let mut deepseek_summary: Option<DeepSeekV41Summary> = None;
         let (config, qwen4exp_summary, mimo2_summary) = if qwen4exp {
             validate_qwen4exp_options(&options)?;
             let qcfg = Qwen4ExpConfig::from_gguf(&gguf)?;
@@ -3173,6 +3415,31 @@ impl Engine {
             mcfg.validate_tensors(&gguf)?;
             mimo2_nextn = mcfg.nextn_layers;
             (mcfg.to_model_config(), None, Some(mcfg.summary()))
+        } else if deepseek_v41 {
+            validate_deepseek_v41_options(&options)?;
+            let dcfg = DeepSeekV41Config::from_gguf(&gguf)?;
+            dcfg.validate_tensors(&gguf)?;
+            if tokenizer.pre_type() != "deepseek-v41" {
+                return Err(EngineError::UnsupportedFeature(format!(
+                    "deepseek_v41: tokenizer pre-tokenizer is {:?}, expected \"deepseek-v41\"",
+                    tokenizer.pre_type()
+                )));
+            }
+            if tokenizer.bos_token_id() != Some(0)
+                || tokenizer.eos_token_ids() != [1]
+                || tokenizer.pad_token_id() != Some(2)
+            {
+                return Err(EngineError::UnsupportedFeature(format!(
+                    "deepseek_v41: tokenizer special ids bos={:?} eos={:?} pad={:?} do not match 0/1/2",
+                    tokenizer.bos_token_id(),
+                    tokenizer.eos_token_ids(),
+                    tokenizer.pad_token_id()
+                )));
+            }
+            deepseek_summary = Some(dcfg.summary());
+            let mc = dcfg.to_model_config();
+            deepseek_cfg = Some(dcfg);
+            (mc, None, None)
         } else {
             (ModelConfig::from_gguf(&gguf)?, None, None)
         };
@@ -3180,6 +3447,20 @@ impl Engine {
             warnings.push(format!(
                 "mimo2: {mimo2_nextn} NextN/MTP blocks are validated but not executed by the text-only CPU runner"
             ));
+        }
+        if deepseek_v41 {
+            let dcfg = deepseek_cfg.as_ref().expect("deepseek config built above");
+            if extras.no_engram {
+                warnings.push(
+                    "deepseek_v41: Engram contributions disabled (--no-engram / degraded mode); output quality differs from the trained model"
+                        .to_string(),
+                );
+            } else if !dcfg.table_attached {
+                warnings.push(
+                    "deepseek_v41: no Engram companion table attached; running degraded with zero Engram contributions"
+                        .to_string(),
+                );
+            }
         }
         let fingerprint = slot_cache::model_fingerprint(&gguf, &config, file_size);
         if tokenizer.vocab_size() != config.n_vocab {
@@ -3243,22 +3524,75 @@ impl Engine {
         let stats = collect_weight_stats(&gguf);
         let chat_template = extract_template(&gguf);
         let max_slots = options.max_slots.max(1);
-        let (runners, backend_label) = load_backends(
-            &gguf,
-            &config,
-            capacity,
-            max_slots,
-            options.device,
-            options.gpu_weights,
-            options.gpu_layers,
-            options.kv_type,
-            options.vram_budget_mib,
-            paging.as_ref(),
-            fingerprint,
-            options.moe_expert_cache_mib,
-            options.moe_expert_format,
-            options.moe_fast_path,
-        )?;
+        let mut deepseek_runtime: Option<DeepSeekRuntime> = None;
+        let (runners, backend_label) = if deepseek_v41 {
+            let dcfg = deepseek_cfg.as_ref().expect("deepseek config built above");
+            let companion = if !extras.no_engram && dcfg.table_attached {
+                loki_formats::engram_companion::resolve_engram_for_main(
+                    path,
+                    extras.engram_table.as_deref(),
+                )
+                .map_err(|e| {
+                    EngineError::Inference(format!(
+                        "deepseek_v41: Engram companion validation failed: {e}"
+                    ))
+                })?
+            } else {
+                None
+            };
+            let (runners, label, runtime) = deepseek_v41_backends(
+                &gguf,
+                dcfg,
+                capacity,
+                max_slots,
+                extras,
+                companion.as_ref(),
+            )?;
+            deepseek_runtime = Some(runtime);
+            (runners, label)
+        } else {
+            load_backends(
+                &gguf,
+                &config,
+                capacity,
+                max_slots,
+                options.device,
+                options.gpu_weights,
+                options.gpu_layers,
+                options.kv_type,
+                options.vram_budget_mib,
+                paging.as_ref(),
+                fingerprint,
+                options.moe_expert_cache_mib,
+                options.moe_expert_format,
+                options.moe_fast_path,
+            )?
+        };
+        if let (Some(summary), Some(runtime)) =
+            (deepseek_summary.as_mut(), deepseek_runtime.as_ref())
+        {
+            summary.engram_cache_mib = runtime.engram_cache_mib;
+            summary.engram_cache_rows = runtime.engram_cache_rows;
+            summary.engram_disabled = runtime.engram_disabled;
+            summary.expert_cache_mib = runtime.expert_cache_mib;
+            summary.expert_execution =
+                "mmap demand paging (expert cache deferred in v1)".to_string();
+            summary.prefill_chunk = runtime.prefill_chunk;
+            summary.expert_io_threads = runtime.expert_io_threads;
+            if runtime.engram_seeded_rows > 0 {
+                warnings.push(format!(
+                    "deepseek_v41: Engram hot-row cache holds {} rows ({} MiB budget, {} seeded hottest-first from hot_profile)",
+                    runtime.engram_cache_rows,
+                    runtime.engram_cache_mib,
+                    runtime.engram_seeded_rows
+                ));
+            } else if !runtime.engram_disabled && runtime.engram_cache_mib > 0 {
+                warnings.push(format!(
+                    "deepseek_v41: Engram hot-row cache budget {} MiB enabled ({} rows capacity) without hot_profile seeding",
+                    runtime.engram_cache_mib, runtime.engram_cache_rows
+                ));
+            }
+        }
         #[cfg(feature = "gpu")]
         let paging_shared = if paging_requested {
             runners.iter().find_map(|r| r.paging_shared())
@@ -3314,7 +3648,7 @@ impl Engine {
             chat_template: chat_template.is_some(),
             backend: backend_label,
             max_slots: slot_count,
-            kv_type: if qwen4exp || mimo2 {
+            kv_type: if qwen4exp || mimo2 || deepseek_v41 {
                 "f32".to_string()
             } else {
                 options.kv_type.to_string()
@@ -3324,6 +3658,7 @@ impl Engine {
             draft_max: options.draft_max,
             qwen4exp: qwen4exp_summary,
             mimo2: mimo2_summary,
+            deepseek_v41: deepseek_summary,
             format: format_label,
             warnings,
         };
@@ -3970,6 +4305,7 @@ impl Engine {
         match &*slot {
             RunnerBackend::Qwen4Exp(r) => Some(r.state_bytes_at(capacity)),
             RunnerBackend::Mimo2(r) => Some(r.state_bytes_at(capacity)),
+            RunnerBackend::DeepSeekV41(r) => Some(r.state_bytes_at(capacity)),
             _ => self
                 .inner
                 .config
@@ -4164,6 +4500,7 @@ impl Engine {
         for &id in &prompt_ids {
             counts[id as usize] = counts[id as usize].saturating_add(1);
         }
+        let starts_in_reasoning = crate::chat::prompt_ends_with_open_think(&req.prompt);
         let mut sink = TokenSink::new(
             tok,
             req.parse_reasoning && constraint.is_none(),
@@ -4171,6 +4508,7 @@ impl Engine {
             &stop_ids,
             n_vocab,
             req.logprobs.map(|c| c.top),
+            starts_in_reasoning,
         );
         let mut finish_reason = FinishReason::Length;
         let mut speculative_rounds = 0usize;
@@ -4544,6 +4882,7 @@ struct TokenSink<'a> {
 }
 
 impl<'a> TokenSink<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         tok: &'a Tokenizer,
         parse_reasoning: bool,
@@ -4551,13 +4890,14 @@ impl<'a> TokenSink<'a> {
         stop_ids: &[u32],
         n_vocab: usize,
         logprobs_top: Option<usize>,
+        starts_in_reasoning: bool,
     ) -> Self {
         let grammar_masker = constraint.map(|c| JsonTokenMasker::new(c, tok, stop_ids, n_vocab));
         let grammar_state = constraint.map(|c| c.initial_state());
         Self {
             tok,
             decoder: tok.stream_decoder(),
-            parser: ThinkParser::new(parse_reasoning),
+            parser: ThinkParser::with_initial_reasoning(parse_reasoning, starts_in_reasoning),
             content: String::new(),
             reasoning: String::new(),
             all_text: String::new(),

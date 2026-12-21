@@ -3,6 +3,7 @@
 pub mod chat;
 pub mod config;
 mod cpu_moe;
+pub mod deepseek_v41;
 pub mod forward;
 pub mod generate;
 #[cfg(feature = "gpu")]
@@ -33,15 +34,22 @@ pub mod synth_moe;
 mod test_support;
 pub mod weights;
 
-pub use chat::{render_chat_template, ChatMessage, ChatOptions, ThinkChannel, ThinkParser};
+pub use chat::{
+    prompt_ends_with_open_think, render_chat_template, ChatMessage, ChatOptions, ThinkChannel,
+    ThinkParser,
+};
 pub use config::{
     kv_cache_bytes, Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig, MoeExpertFormat,
     MoeFastPath, RopeScaling, SUPPORTED_ARCHITECTURES,
 };
+pub use deepseek_v41::{DeepSeekV41Config, DeepSeekV41Runner, DeepSeekV41Summary, EngramTable};
 pub use forward::{KvCache, Runner};
 pub use generate::{
-    Engine, EngineOptions, FinishReason, GenerateRequest, GenerationOutput, GenerationStats,
-    LogprobsConfig, ModelInfo, SlotStatus, StreamEvent, TokenLogprobEntry, TokenLogprobTop,
+    validate_deepseek_v41_options, DeepSeekLoadExtras, Engine, EngineOptions, FinishReason,
+    GenerateRequest, GenerationOutput, GenerationStats, LogprobsConfig, ModelInfo, SlotStatus,
+    StreamEvent, TokenLogprobEntry, TokenLogprobTop, DEFAULT_DEEPSEEK_V41_ENGRAM_CACHE_MIB,
+    DEFAULT_DEEPSEEK_V41_EXPERT_CACHE_MIB, DEFAULT_DEEPSEEK_V41_EXPERT_IO_THREADS,
+    DEFAULT_DEEPSEEK_V41_PREFILL_CHUNK,
 };
 #[cfg(feature = "gpu")]
 pub use gpu_lru::{AccessResult, AccessResults, CpuLruRef, GpuLru, GpuLruError, LruView};

@@ -876,8 +876,25 @@ pub fn render_chat_template(
         }
     }
     let ctx_value = serde_json::Value::Object(ctx);
+    // The embedded DeepSeek-V4.1 template (and a few other Python-Jinja
+    // templates) call `.items()` on mappings, which minijinja exposes as the
+    // `items` filter instead of a method. Rewrite that one idiom.
+    let rendered_template;
+    let template = if template.contains(".items()") {
+        rendered_template = template.replace(".items()", "|items");
+        rendered_template.as_str()
+    } else {
+        template
+    };
     env.render_str(template, minijinja::value::Serde(&ctx_value))
         .map_err(|e| EngineError::Template(e.to_string()))
+}
+
+/// Whether a rendered prompt ends with an open `<think>` tag, meaning the
+/// first generated tokens belong to the reasoning channel until the closing
+/// `</think>` tag appears.
+pub fn prompt_ends_with_open_think(prompt: &str) -> bool {
+    prompt.trim_end().ends_with("<think>")
 }
 
 /// Which channel a piece of generated text belongs to.
@@ -899,9 +916,16 @@ pub struct ThinkParser {
 
 impl ThinkParser {
     pub fn new(enabled: bool) -> Self {
+        Self::with_initial_reasoning(enabled, false)
+    }
+
+    /// Create a parser that may start already inside a reasoning block, for
+    /// prompts that end with an open ` thinking` tag (DeepSeek-V4.1/Qwen
+    /// thinking-mode assistant headers).
+    pub fn with_initial_reasoning(enabled: bool, in_think: bool) -> Self {
         Self {
             enabled,
-            in_think: false,
+            in_think: enabled && in_think,
             buf: String::new(),
         }
     }

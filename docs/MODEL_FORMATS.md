@@ -6,7 +6,8 @@ Hugging Face **SafeTensors** and **PyTorch `.bin`** checkpoints directly through
 `split.no`/`split.count`/`split.tensors.count`) are opened zero-copy from any shard or from the
 shard directory, validated across shards and merged behind the same `GgufFile` API.
 **Legacy-v3 containers** (`.ninfer`) are also detected, inspected, and
-loaded directly for the canonical Qwen4-35B-A3B (`qwen4exp`) layout; other legacy-v3
+loaded directly for the canonical Qwen4-35B-A3B (`qwen4exp`) and DeepSeek-V4.1-Flash-1214
+(`deepseek_v41`, main container + Engram table companion) layouts; other legacy-v3
 architectures are inspect-only. The engine, tokenizer, GPU/MoE execution paths, paged KV cache,
 autosave/persistence and slot-cache fingerprints all keep consuming `loki_gguf::GgufFile`; only
 the storage backing and tensor mapping are synthesized by `loki-formats`. **`loki convert`** writes
@@ -23,7 +24,7 @@ pre-GGUF GGML and ONNX files (inspect-only).
 | **SafeTensors** single file | Yes (`.safetensors`, header sniff) | Yes | **Yes** for `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral` | **Yes** (`copy`, casts, quant types/recipes) | Zero-copy mmap-backed virtual GGUF view; `config.json` and tokenizer files are read from the same directory |
 | **SafeTensors** sharded / Hugging Face directory | Yes (`model.safetensors.index.json`, `model.safetensors`, or a single `*.safetensors`) | Yes | **Yes** (same architectures) | **Yes** | Index is cross-validated against every shard's header and tiling |
 | **PyTorch `.bin`** (zip archive: single, sharded, or HF directory) | Yes (`PK\x03\x04` + `data.pkl`; `pytorch_model.bin.index.json`, `pytorch_model.bin`, single `*.bin`/`*.pt`/`*.pth`) | Yes | **Yes** (same architectures; HF dirs prefer SafeTensors when both exist) | **Yes** | Hand-written ZIP + ZIP64 reader and restricted pickle VM; stored members zero-copy, deflate via pure-Rust `flate2` |
-| **Legacy-v3 container** (`.ninfer`, magic `NINFER\0\x03`) | Yes (magic or `.ninfer` extension) | **Yes** — components, objects, bindings, resources, adapter plan/materialization estimate | **Yes** for canonical Qwen4-35B-A3B (`qwen4exp`) containers; other architectures (e.g. DeepSeek V4.1, component-only Engram tables) are inspect-only with a clear hint | **Yes** for canonical Qwen4 (`copy`, casts, quant types/recipes) | Header-only reader (JSON metadata capped at 64 MiB); embedded tokenizer/chat template resources; zero-copy for ~30 GiB of weights, ~13.61 GiB materialized for packed/reordered/cast tensors |
+| **Legacy-v3 container** (`.ninfer`, magic `NINFER\0\x03`) | Yes (magic or `.ninfer` extension) | **Yes** - components, objects, bindings, resources, adapter plan/materialization estimate | **Yes** for canonical Qwen4-35B-A3B (`qwen4exp`, materialized transforms) and DeepSeek-V4.1-Flash main + Engram companion containers (`deepseek_v41`, zero-copy over two mmaps); other architectures are inspect-only with a clear hint | **Yes** for canonical Qwen4 (`copy`, casts, quant types/recipes); DeepSeek-V4.1 is rejected with a two-container hint (direct load only) | Header-only reader (JSON metadata capped at 64 MiB); embedded tokenizer/chat template resources; zero-copy for ~30 GiB of Qwen4 weights, ~13.61 GiB materialized for packed/reordered/cast tensors; DeepSeek-V4.1 maps 1039 tensors with 0 bytes materialized |
 | **Old GGML checkpoints** (`ggml`, `ggmf`, `ggjt`, `ggla` magics, either byte order) | Yes | **Yes** (inspect-only) | No | No | Bounded header/hparams/vocab/tensor-directory summary; hint to convert with its original toolchain |
 | **ONNX** (`.onnx`) | Yes | **Yes** (inspect-only) | No | No | Minimal bounded protobuf wire reader: graph, opsets, inputs/outputs, initializer dtypes/shapes |
 | Other files (`.tflite`, `.pb`, `.h5`/`.hdf5`, `.npz`, `.msgpack`, Paddle) | Extension / HDF5/TFLite magic | Yes — kind + file size only, `loadable: false` | No | No | Clear unknown/not-loadable report |
@@ -37,8 +38,10 @@ pre-GGUF GGML and ONNX files (inspect-only).
 > explicit errors.
 
 **GGUF direct-load architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`,
-`mixtral`, `qwen4exp` (CPU backend) and `mimo2` (hybrid sliding-window/full-attention MoE, CPU
-backend, GGUF-only). `loki inspect` marks a GGUF file loadable when its architecture is in this
+`mixtral`, `qwen4exp` (CPU backend), `mimo2` (hybrid sliding-window/full-attention MoE, CPU
+backend, GGUF-only) and `deepseek_v41` (DeepSeek-V4.1-Flash CPU backend; the real model is
+loaded from legacy v3 `.ninfer` main + Engram companion containers, GGUF metadata/tensor
+validation follows the same strict inventory). `loki inspect` marks a GGUF file loadable when its architecture is in this
 list, all tensor storage types are supported, and `tokenizer.ggml.tokens` is present.
 
 ## CLI overview
@@ -545,8 +548,10 @@ value are classified as an unsupported text architecture (`architecture` = the n
 | Container | `loki inspect` | Direct load / `loki convert` |
 |---|---|---|
 | `text` with `architectures[0] = Qwen4ExpForCausalLM` **and** `model_type = qwen4_exp_text` (+ `ngram`, `mtp` components) | `architecture: "qwen4exp"`, `loadable` from the adapter plan/budget | **Yes** — mapped to the canonical `qwen4exp` virtual GGUF view |
-| `text` with another architecture (e.g. `DeepseekV41ForCausalLM` and `deepseek_v41`), or missing/mismatched Qwen4 markers | `loadable: false`, inspect-only hint, all components/resources listed | `UnsupportedArchitecture` with an inspect-only hint (architecture adapter pending) |
-| No `text` component (component-only table containers such as an external Engram table) | `loadable: false`, component-only hint | `NotLoadable` (no text model component) |
+| `text` with `architectures[0] = DeepseekV41ForCausalLM` **and** `model_type = deepseek_v41` (+ `engram`, optional `dspark`/`vision`) | `architecture: "deepseek_v41"`, `loadable: true` when the Engram companion is found/valid, adapter counts/requirements in warnings | **Yes** - 1039-tensor zero-copy virtual GGUF over main + companion mmaps (`--engram-table` / sibling auto-discovery; `--no-engram` allows degraded load) |
+| Component-only DeepSeek-V4.1 Engram companion (`DeepseekV41EngramTable` / `deepseek_v41_engram`) | `architecture: "DeepseekV41EngramTable"`, `loadable: false`, validated table/hot-profile notes | `NotLoadable` (load the text container; companion is attached automatically or via `--engram-table`) |
+| `text` with another architecture or missing/mismatched Qwen4/DeepSeek markers | `loadable: false`, inspect-only hint, all components/resources listed | `UnsupportedArchitecture` with an inspect-only hint (architecture adapter pending) |
+| No `text` component (other component-only table containers) | `loadable: false`, component-only hint | `NotLoadable` (no text model component) |
 
 External Engram tables are separate legacy v3 containers: the main container's `engram` component
 declares no inline table, and `loki inspect` looks for a deterministic sibling match among `.ninfer`
@@ -554,8 +559,11 @@ files whose name contains `engram` (case-insensitive) or shares the main contain
 `<prefix>-` name prefix, opening them in sorted file-name order and accepting the first
 component-only `engram` container whose `layers`, `layer_rows` and `rows` match the main `engram`
 component config (or, when absent there, the text config's `engram_layer_ids` and
-`engram_num_embeddings`). `architecture_of()` recognizes only `qwen4exp` containers (used by the
-CLI GPU-layer guard); other legacy v3 files return `None`.
+`engram_num_embeddings`). The same helper validates `rows`/`row_width`/`format`/`table_sha256`
+when present and (for direct loading) the companion's `engram/table` tensor shape/type/bytes and
+`NFNGHOT1` hot-profile header/ids. `architecture_of()` recognizes `qwen4exp` and `deepseek_v41`
+main containers (used by the CLI GPU-layer guard); other legacy v3 files return `None` (the
+DeepSeek companion is reported as `deepseek_v41_engram`).
 
 ### Qwen4-35B-A3B (`qwen4exp`) mapping
 
@@ -665,6 +673,39 @@ with actual `q8_0` and reason `kept source quantization q8_0`. On the real conta
 q4_k_m` reports a preflight/written size of 42,230,493,952 bytes with 144 fallbacks (1 kept source
 quantization = the Q8_0 PLE table, 143 small-row F32 casts) and the PLE tensor remains Q8_0.
 `ConvertReport.input_format` is `legacy_v3`.
+
+### DeepSeek-V4.1-Flash-1214 (`deepseek_v41`) mapping
+
+Preconditions: text config `architectures[0] = DeepseekV41ForCausalLM` and
+`model_type = deepseek_v41` with the canonical geometry and schedules (40 layers, hidden 5120,
+vocab 129280, 64 heads x 512, q/o LoRA 1280/1024 with 8 groups, window 128, ratios
+`[0,0,2x18,1x20]`, KV sources `[2,8,14,20]`, index sources `[2,8,14,20,24,28,32,36]`,
+candidate source 20 / 2048 blocks of 8, indexer 32x128 top-512, 384 experts top-6 + 1 shared,
+mHC 4 streams / 20 iterations, Engram layers `[1,14]` with validated multipliers/primes/offsets
+that sum to 384,006,168 + 384,016,682 rows, RoPE theta 10000 / compressed 160000 with YaRN 16x
+orig 65536 beta 32/1, rms eps 1e-20, hc eps 1e-6, swiglu clamp 10, routed scale 1.5, untied
+head). Optional `dspark` component (`DeepseekV41DSpark`: 3 stages, block 5, markov 256, 128
+experts top-3, noise 128799, target layers 37/38/39) adds 75 `dspark.*` tensors mapped and
+validated but inert; `vision/*` bindings (299 in the real container) are ignored with a warning.
+
+The mapper consumes 962 text bindings + 75 DSpark bindings and adds two virtual tensors
+(`engram_token_map` I32 `[129280]` over the embedded resource bytes, `engram_table.weight` IQ4_NL
+`[256, 768022850]` over the companion container mmap) = **1039 tensors, 0 bytes materialized**.
+Fused `attention/{query_a,kv}` and `moe/{shared_gate,shared_up}` objects are split into zero-copy
+row-slice ranges; `output_b` uses Q8_0 for layers 0..31 and Q5_K for 32..39, `shared_down` uses
+Q5_K for layers 0..9 and Q8_0 for 10..39; routed experts are whole-object IQ1_M/IQ2_XXS/IQ2_XS
+ranges. Synthesized metadata uses `general.architecture=deepseek_v41`,
+`general.source_format=legacy_v3`, validated `deepseek_v41.*` keys (unknown namespaced keys
+rejected), and the embedded tokenizer contract (`tokenizer.ggml.pre=deepseek-v41`, 129,280
+tokens, 127,741 merges, BOS 0 / EOS 1 / PAD 2, chat template). `source_bytes = main + engram`.
+
+An explicit `--engram-table` path is validated strictly; otherwise deterministic sibling discovery
+attaches the matching companion. Without a companion the main container is still inspectable
+(`loadable: false` with a companion hint); a degraded direct load is possible through
+`Engine::load_with_engram` with `no_engram` (`--no-engram`). `loki convert` rejects these
+containers with a clear two-container hint. Engine/CLI usage, forward math, state, streaming
+memory and measured performance are documented in
+[`DEEPSEEK_V41_CPU.md`](DEEPSEEK_V41_CPU.md).
 
 ## Conversion (`loki convert`)
 

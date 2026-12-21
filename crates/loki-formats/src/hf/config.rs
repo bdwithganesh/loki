@@ -196,6 +196,11 @@ pub fn arch_of_config_json(value: &Json) -> Option<String> {
     if matches!(model_type, "qwen4_exp_text" | "qwen4_moe") || class == "Qwen4ExpForCausalLM" {
         return Some("qwen4exp".to_string());
     }
+    if matches!(model_type, "deepseek_v41" | "deepseek_v41_text")
+        || class == "DeepseekV41ForCausalLM"
+    {
+        return Some("deepseek_v41".to_string());
+    }
     arch_from_class_name(class).map(str::to_string)
 }
 

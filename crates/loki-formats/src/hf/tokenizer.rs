@@ -469,6 +469,69 @@ fn scan_pre_tokenizer(v: &Json, scan: &mut PreScan) -> Result<(), FormatError> {
     }
 }
 
+/// Byte-level `ByteLevel(use_regex=false)` trailing step of the DeepSeek
+/// pre-tokenizer, with the three isolated regex splits in order.
+fn deepseek_v41_pre_tokenizer(pre: &Json) -> bool {
+    const DIGITS: &str = r"\p{N}{1,3}";
+    // `[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+` after JSON unescaping.
+    const CJK: &str = "[\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}]+";
+    // The tokenizer.json pattern embeds literal CR/LF characters inside its
+    // character classes (JSON `\r\n` escapes), so build the allowlist string
+    // with the same literal bytes.
+    const MAIN: &str = concat!(
+        r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^"##,
+        "\r\n",
+        r##"\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+["##,
+        "\r\n",
+        r##"]*|\s*["##,
+        "\r\n",
+        r##"]+|\s+(?!\S)|\s+"##,
+    );
+    let Some(obj) = pre.as_object() else {
+        return false;
+    };
+    if obj.get("type").and_then(|v| v.as_str()) != Some("Sequence") {
+        return false;
+    }
+    let Some(items) = obj.get("pretokenizers").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    if items.len() != 4 {
+        return false;
+    }
+    for (i, want) in [DIGITS, CJK, MAIN].into_iter().enumerate() {
+        let Some(split) = items[i].as_object() else {
+            return false;
+        };
+        if split.get("type").and_then(|v| v.as_str()) != Some("Split") {
+            return false;
+        }
+        let behavior_ok = split
+            .get("behavior")
+            .and_then(|v| v.as_str())
+            .is_some_and(|b| b.eq_ignore_ascii_case("isolated"));
+        if !behavior_ok {
+            return false;
+        }
+        if split.get("invert").and_then(|v| v.as_bool()) == Some(true) {
+            return false;
+        }
+        let regex = split
+            .get("pattern")
+            .and_then(|v| v.as_object())
+            .and_then(|p| p.get("Regex"))
+            .and_then(|v| v.as_str());
+        if regex != Some(want) {
+            return false;
+        }
+    }
+    let Some(byte_level) = items[3].as_object() else {
+        return false;
+    };
+    byte_level.get("type").and_then(|v| v.as_str()) == Some("ByteLevel")
+        && byte_level.get("use_regex").and_then(|v| v.as_bool()) == Some(false)
+}
+
 fn has_bare_number_class(pattern: &str) -> bool {
     let needle = "\\p{N}";
     let mut from = 0usize;
@@ -531,6 +594,9 @@ fn classify_pre_tokenizer(root: &Json) -> Result<String, FormatError> {
             "tokenizer.json has a null pre_tokenizer; cannot classify pre-tokenization",
             "add a GPT-2/Qwen/Llama-style BPE pre_tokenizer",
         ));
+    }
+    if deepseek_v41_pre_tokenizer(pre) {
+        return Ok("deepseek-v41".to_string());
     }
     let mut scan = PreScan::default();
     scan_pre_tokenizer(pre, &mut scan)?;
@@ -1646,4 +1712,85 @@ pub fn synthesize_tokenizer_from_resources(
         vocab_size: vocab_len,
         warnings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ds_pre(
+        digits: &str,
+        cjk: &str,
+        main: &str,
+        byte_level: serde_json::Value,
+    ) -> serde_json::Value {
+        json!({
+            "type": "Sequence",
+            "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": digits}, "behavior": "Isolated", "invert": false},
+                {"type": "Split", "pattern": {"Regex": cjk}, "behavior": "Isolated", "invert": false},
+                {"type": "Split", "pattern": {"Regex": main}, "behavior": "Isolated", "invert": false},
+                byte_level
+            ]
+        })
+    }
+
+    const DS_DIGITS: &str = r"\p{N}{1,3}";
+    const DS_CJK: &str = "[\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}]+";
+    const DS_MAIN: &str = concat!(
+        r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^"##,
+        "\r\n",
+        r##"\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+["##,
+        "\r\n",
+        r##"]*|\s*["##,
+        "\r\n",
+        r##"]+|\s+(?!\S)|\s+"##,
+    );
+
+    #[test]
+    fn deepseek_v41_pre_tokenizer_allowlist_accepts_exact_sequence_only() {
+        let ok_byte_level = json!({"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false});
+        let root =
+            json!({"pre_tokenizer": ds_pre(DS_DIGITS, DS_CJK, DS_MAIN, ok_byte_level.clone())});
+        assert_eq!(classify_pre_tokenizer(&root).unwrap(), "deepseek-v41");
+
+        // Reject any deviation: wrong regex, wrong order, wrong behavior,
+        // invert=true, ByteLevel with regex, extra/missing step.
+        let reject = |pre: serde_json::Value| {
+            let root = json!({"pre_tokenizer": pre});
+            assert!(classify_pre_tokenizer(&root).is_err(), "{root}");
+        };
+        reject(ds_pre(
+            r"\p{N}{1,4}",
+            DS_CJK,
+            DS_MAIN,
+            ok_byte_level.clone(),
+        ));
+        reject(ds_pre(
+            DS_DIGITS,
+            "[一-龥]+",
+            DS_MAIN,
+            ok_byte_level.clone(),
+        ));
+        reject(ds_pre(DS_CJK, DS_DIGITS, DS_MAIN, ok_byte_level.clone()));
+        let mut main_alt = ok_byte_level.clone();
+        main_alt["use_regex"] = json!(true);
+        reject(ds_pre(DS_DIGITS, DS_CJK, DS_MAIN, main_alt));
+        let mut pre = ds_pre(DS_DIGITS, DS_CJK, DS_MAIN, ok_byte_level.clone());
+        pre["pretokenizers"][0]["start"] = json!("Isolated");
+        pre["pretokenizers"][0]["behavior"] = json!("Removed");
+        reject(pre.clone());
+        let mut pre = ds_pre(DS_DIGITS, DS_CJK, DS_MAIN, ok_byte_level.clone());
+        pre["pretokenizers"][1]["invert"] = json!(true);
+        reject(pre);
+        let mut pre = ds_pre(DS_DIGITS, DS_CJK, DS_MAIN, ok_byte_level.clone());
+        pre["pretokenizers"].as_array_mut().unwrap().pop();
+        reject(pre);
+        // The classic single-regex and plain ByteLevel paths are unchanged.
+        let qwen2 = json!({"pre_tokenizer": {"type": "Split", "pattern": {"Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}, "behavior": "Isolated"}});
+        assert_eq!(classify_pre_tokenizer(&qwen2).unwrap(), "qwen2");
+        let gpt2 = json!({"pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false}});
+        assert_eq!(classify_pre_tokenizer(&gpt2).unwrap(), "gpt2");
+    }
 }
