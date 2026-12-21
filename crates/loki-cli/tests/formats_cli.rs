@@ -530,3 +530,332 @@ fn cli_max_materialize_flag_is_accepted_for_dense_zero_copy() {
     assert!(!bad.status.success());
     let _ = fs::remove_dir_all(hf_dir.parent().unwrap());
 }
+
+fn take_seeded(seed: &mut usize, n: usize) -> Vec<f32> {
+    let v = seeded(n, *seed);
+    *seed += 1;
+    v
+}
+
+fn write_moe_tokenizer_files(hf_dir: &Path) {
+    let mut vocab = serde_json::Map::new();
+    for (i, tok) in gpt2_tokens().iter().enumerate() {
+        vocab.insert(tok.clone(), json!(i));
+    }
+    for (id, tok) in [(256u32, "</s>"), (257, "<|im_start|>"), (258, "<|im_end|>")] {
+        vocab.insert(tok.to_string(), json!(id));
+    }
+    let added: Vec<Json> = [(256u32, "</s>"), (257, "<|im_start|>"), (258, "<|im_end|>")]
+        .iter()
+        .map(|(id, content)| json!({"id": id, "content": content, "special": true}))
+        .collect();
+    let tok_json = json!({
+        "version": "1.0",
+        "added_tokens": added,
+        "normalizer": null,
+        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+        "post_processor": null,
+        "decoder": {"type": "ByteLevel"},
+        "model": {
+            "type": "BPE",
+            "dropout": null,
+            "unk_token": null,
+            "continuing_subword_prefix": null,
+            "end_of_word_suffix": null,
+            "fuse_unk": false,
+            "byte_fallback": false,
+            "ignore_merges": false,
+            "vocab": Json::Object(vocab),
+            "merges": [],
+        },
+    });
+    fs::write(
+        hf_dir.join("tokenizer.json"),
+        serde_json::to_vec(&tok_json).unwrap(),
+    )
+    .unwrap();
+    let tok_cfg = json!({
+        "bos_token": null,
+        "eos_token": "</s>",
+        "pad_token": null,
+        "unk_token": null,
+        "add_bos_token": false,
+        "add_eos_token": false,
+    });
+    fs::write(
+        hf_dir.join("tokenizer_config.json"),
+        serde_json::to_vec(&tok_cfg).unwrap(),
+    )
+    .unwrap();
+}
+
+/// Interleaved per-expert Qwen3MoE HF directory whose expert ranges are not
+/// adjacent, forcing materialization of > 1 MiB (and <= 2 MiB).
+fn build_moe_materialize_fixture(tag: &str) -> (PathBuf, PathBuf, u64) {
+    let root = temp_dir(tag);
+    let hf_dir = root.join("hf-moe");
+    fs::create_dir_all(&hf_dir).unwrap();
+    const E: usize = 128;
+    const L: usize = 3;
+    const NH: usize = 4;
+    const NKV: usize = 1;
+    const HD: usize = 32;
+    const FFE: usize = 64;
+    const NE: usize = 4;
+    const V: usize = 259;
+    let cfg = json!({
+        "model_type": "qwen3_moe",
+        "architectures": ["Qwen3MoeForCausalLM"],
+        "_name_or_path": "tiny-cli-moe",
+        "hidden_size": E,
+        "intermediate_size": E,
+        "moe_intermediate_size": FFE,
+        "num_hidden_layers": L,
+        "num_attention_heads": NH,
+        "num_key_value_heads": NKV,
+        "head_dim": HD,
+        "vocab_size": V,
+        "max_position_embeddings": 64,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10000.0,
+        "tie_word_embeddings": false,
+        "bos_token_id": null,
+        "eos_token_id": 256,
+        "pad_token_id": null,
+        "num_experts": NE,
+        "num_experts_per_tok": 2,
+        "norm_topk_prob": true,
+    });
+    fs::write(
+        hf_dir.join("config.json"),
+        serde_json::to_string_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+    write_moe_tokenizer_files(&hf_dir);
+
+    let mut tensors: Vec<(String, Vec<u64>, Vec<f32>)> = Vec::new();
+    let mut seed = 1usize;
+    tensors.push((
+        "model.embed_tokens.weight".into(),
+        vec![V as u64, E as u64],
+        take_seeded(&mut seed, E * V),
+    ));
+    tensors.push((
+        "model.norm.weight".into(),
+        vec![E as u64],
+        norm_vals(E, seed),
+    ));
+    seed += 1;
+    tensors.push((
+        "lm_head.weight".into(),
+        vec![V as u64, E as u64],
+        take_seeded(&mut seed, E * V),
+    ));
+    let q_dim = NH * HD;
+    let kv_dim = NKV * HD;
+    for l in 0..L {
+        let p = |s: &str| format!("model.layers.{l}.{s}");
+        tensors.push((
+            p("input_layernorm.weight"),
+            vec![E as u64],
+            norm_vals(E, seed),
+        ));
+        seed += 1;
+        tensors.push((
+            p("post_attention_layernorm.weight"),
+            vec![E as u64],
+            norm_vals(E, seed),
+        ));
+        seed += 1;
+        tensors.push((
+            p("self_attn.q_proj.weight"),
+            vec![q_dim as u64, E as u64],
+            take_seeded(&mut seed, q_dim * E),
+        ));
+        tensors.push((
+            p("self_attn.k_proj.weight"),
+            vec![kv_dim as u64, E as u64],
+            take_seeded(&mut seed, kv_dim * E),
+        ));
+        tensors.push((
+            p("self_attn.v_proj.weight"),
+            vec![kv_dim as u64, E as u64],
+            take_seeded(&mut seed, kv_dim * E),
+        ));
+        tensors.push((
+            p("self_attn.o_proj.weight"),
+            vec![E as u64, q_dim as u64],
+            take_seeded(&mut seed, E * q_dim),
+        ));
+        tensors.push((
+            p("mlp.gate.weight"),
+            vec![NE as u64, E as u64],
+            take_seeded(&mut seed, NE * E),
+        ));
+        // Interleave gate/up/down per expert so expert ranges are not adjacent.
+        for e in 0..NE {
+            let ep = |s: &str| format!("model.layers.{l}.mlp.experts.{e}.{s}");
+            tensors.push((
+                ep("gate_proj.weight"),
+                vec![FFE as u64, E as u64],
+                take_seeded(&mut seed, FFE * E),
+            ));
+            tensors.push((
+                ep("up_proj.weight"),
+                vec![FFE as u64, E as u64],
+                take_seeded(&mut seed, FFE * E),
+            ));
+            tensors.push((
+                ep("down_proj.weight"),
+                vec![E as u64, FFE as u64],
+                take_seeded(&mut seed, E * FFE),
+            ));
+        }
+    }
+    let mut data = Vec::new();
+    let mut header = serde_json::Map::new();
+    for (name, shape, vals) in &tensors {
+        let bytes = f32_bytes(vals);
+        let begin = data.len() as u64;
+        data.extend_from_slice(&bytes);
+        let end = data.len() as u64;
+        header.insert(
+            name.clone(),
+            json!({"dtype": "F32", "shape": shape, "data_offsets": [begin, end]}),
+        );
+    }
+    let json_header = serde_json::to_string(&Json::Object(header)).unwrap();
+    let mut st = Vec::new();
+    st.extend_from_slice(&(json_header.len() as u64).to_le_bytes());
+    st.extend_from_slice(json_header.as_bytes());
+    st.extend_from_slice(&data);
+    fs::write(hf_dir.join("model.safetensors"), st).unwrap();
+    let needed = (L * 3 * NE * FFE * E * 4) as u64;
+    (root, hf_dir, needed)
+}
+
+#[test]
+fn cli_materialization_budget_enforced_for_interleaved_moe() {
+    let (root, hf_dir, needed) = build_moe_materialize_fixture("moe-budget");
+    assert!(
+        needed > 1024 * 1024 && needed <= 2 * 1024 * 1024,
+        "needed={needed}"
+    );
+    let model = hf_dir.to_str().unwrap();
+
+    // A 1 MiB budget is smaller than the required materialization.
+    let over = Command::new(loki_bin())
+        .args([
+            "--max-materialize-mib",
+            "1",
+            "--device",
+            "cpu",
+            "--gpu-layers",
+            "0",
+            "info",
+            model,
+        ])
+        .output()
+        .unwrap();
+    assert!(!over.status.success(), "1 MiB budget unexpectedly accepted");
+    let err = String::from_utf8_lossy(&over.stderr);
+    assert!(
+        err.contains("materialization of") && err.contains("--max-materialize-mib"),
+        "{err}"
+    );
+    assert!(
+        err.contains("planned") && err.contains("not yet available"),
+        "{err}"
+    );
+
+    // `run` enforces the same budget and emits no generation output.
+    let over_run = Command::new(loki_bin())
+        .args([
+            "--max-materialize-mib",
+            "1",
+            "--device",
+            "cpu",
+            "--gpu-layers",
+            "0",
+            "run",
+            model,
+            "--prompt",
+            "hello",
+            "--max-tokens",
+            "2",
+            "--greedy",
+        ])
+        .output()
+        .unwrap();
+    assert!(!over_run.status.success());
+    assert!(
+        over_run.stdout.is_empty(),
+        "rejected run must not emit output: {}",
+        String::from_utf8_lossy(&over_run.stdout)
+    );
+
+    // 2 MiB covers the ~1.125 MiB materialization: info and run succeed.
+    let ok = run(&[
+        "--max-materialize-mib",
+        "2",
+        "--device",
+        "cpu",
+        "--gpu-layers",
+        "0",
+        "info",
+        model,
+    ]);
+    let v: Json = serde_json::from_slice(&ok.stdout).unwrap();
+    assert_eq!(v["format"], "hf-dir");
+    assert_eq!(v["architecture"], "qwen3moe");
+    assert_eq!(v["n_expert"], 4);
+    let run_ok = run(&[
+        "--max-materialize-mib",
+        "2",
+        "--device",
+        "cpu",
+        "--gpu-layers",
+        "0",
+        "run",
+        model,
+        "--prompt",
+        "hello",
+        "--max-tokens",
+        "2",
+        "--greedy",
+    ]);
+    assert!(run_ok.status.success());
+
+    // 0 MiB rejects any materialization.
+    let zero = Command::new(loki_bin())
+        .args([
+            "--max-materialize-mib",
+            "0",
+            "--device",
+            "cpu",
+            "--gpu-layers",
+            "0",
+            "info",
+            model,
+        ])
+        .output()
+        .unwrap();
+    assert!(!zero.status.success());
+
+    // Overflowing MiB values are rejected by the parser, never wrapped.
+    for huge in [
+        "18446744073709551615",
+        "18014398509481984",
+        "17592186044416",
+    ] {
+        let out = Command::new(loki_bin())
+            .args(["--max-materialize-mib", huge, "inspect", model])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{huge} unexpectedly accepted");
+        let msg = String::from_utf8_lossy(&out.stderr);
+        assert!(msg.contains("too large"), "{huge}: {msg}");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

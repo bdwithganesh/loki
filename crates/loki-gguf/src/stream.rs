@@ -38,6 +38,10 @@ pub struct GgufStreamBuilder {
     header_written: bool,
     data_offset: u64,
     data_written: u64,
+    /// Set when any fallible operation fails. Once poisoned, every further
+    /// fallible call returns an error so a partially written stream (padding,
+    /// chunks, or a partial header) can never be retried or finished.
+    failed: bool,
 }
 
 impl Default for GgufStreamBuilder {
@@ -55,12 +59,23 @@ impl GgufStreamBuilder {
             header_written: false,
             data_offset: 0,
             data_written: 0,
+            failed: false,
         }
     }
 
     pub fn add_metadata(&mut self, key: impl Into<String>, value: Value) -> &mut Self {
         self.metadata.push((key.into(), value));
         self
+    }
+
+    fn check_usable(&self) -> Result<(), GgufError> {
+        if self.failed {
+            Err(invalid_input(
+                "GGUF stream builder is in a failed state after an earlier error; discard it",
+            ))
+        } else {
+            Ok(())
+        }
     }
 
     /// Declare a tensor whose payload will be streamed later. `dims` follows
@@ -73,6 +88,23 @@ impl GgufStreamBuilder {
         ty: GgmlType,
         byte_len: u64,
     ) -> Result<&mut Self, GgufError> {
+        self.check_usable()?;
+        match self.push_tensor_header(name, dims, ty, byte_len) {
+            Ok(()) => Ok(self),
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
+
+    fn push_tensor_header(
+        &mut self,
+        name: impl Into<String>,
+        dims: &[u64],
+        ty: GgmlType,
+        byte_len: u64,
+    ) -> Result<(), GgufError> {
         if self.header_written {
             return Err(invalid_input(
                 "tensor headers cannot be added after write_header",
@@ -107,7 +139,7 @@ impl GgufStreamBuilder {
             offset: 0,
         });
         self.written.push(false);
-        Ok(self)
+        Ok(())
     }
 
     pub fn tensor_count(&self) -> usize {
@@ -208,7 +240,21 @@ impl GgufStreamBuilder {
     /// Compute deterministic aligned offsets, write the complete GGUF v3
     /// header (including alignment padding to the data section), and return
     /// the data-section offset from the start of the file.
+    ///
+    /// Any error (including an I/O failure while writing the header) poisons
+    /// the builder; discard it and start over.
     pub fn write_header<W: Write + ?Sized>(&mut self, out: &mut W) -> Result<u64, GgufError> {
+        self.check_usable()?;
+        match self.write_header_inner(out) {
+            Ok(offset) => Ok(offset),
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
+
+    fn write_header_inner<W: Write + ?Sized>(&mut self, out: &mut W) -> Result<u64, GgufError> {
         if self.header_written {
             return Err(invalid_input("GGUF header has already been written"));
         }
@@ -305,8 +351,24 @@ impl GgufStreamBuilder {
     }
 
     /// Stream one complete tensor payload. `bytes.len()` must equal the
-    /// tensor's declared `byte_len`.
+    /// tensor's declared `byte_len`. Any error poisons the builder.
     pub fn write_tensor<W: Write + ?Sized>(
+        &mut self,
+        out: &mut W,
+        index: usize,
+        bytes: &[u8],
+    ) -> Result<(), GgufError> {
+        self.check_usable()?;
+        match self.write_tensor_inner(out, index, bytes) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
+
+    fn write_tensor_inner<W: Write + ?Sized>(
         &mut self,
         out: &mut W,
         index: usize,
@@ -331,8 +393,28 @@ impl GgufStreamBuilder {
     }
 
     /// Stream one tensor payload from chunks whose combined length must equal
-    /// the declared `byte_len`.
+    /// the declared `byte_len`. Any error (including a chunk or I/O error or a
+    /// length mismatch after partial output) poisons the builder.
     pub fn write_tensor_chunks<W: Write + ?Sized, I>(
+        &mut self,
+        out: &mut W,
+        index: usize,
+        chunks: I,
+    ) -> Result<(), GgufError>
+    where
+        I: IntoIterator<Item = Result<Vec<u8>, std::io::Error>>,
+    {
+        self.check_usable()?;
+        match self.write_tensor_chunks_inner(out, index, chunks) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
+
+    fn write_tensor_chunks_inner<W: Write + ?Sized, I>(
         &mut self,
         out: &mut W,
         index: usize,
@@ -372,8 +454,20 @@ impl GgufStreamBuilder {
         Ok(())
     }
 
-    /// Verify that every declared tensor was written.
+    /// Verify that every declared tensor was written. Failing here poisons the
+    /// builder.
     pub fn finish(&mut self) -> Result<(), GgufError> {
+        self.check_usable()?;
+        match self.finish_inner() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.failed = true;
+                Err(e)
+            }
+        }
+    }
+
+    fn finish_inner(&self) -> Result<(), GgufError> {
         if !self.header_written {
             return Err(invalid_input("write_header has not been called"));
         }
@@ -469,10 +563,10 @@ mod tests {
     }
 
     #[test]
-    fn stream_rejects_bad_usage() {
+    fn stream_rejects_bad_usage_and_poisons_builder() {
+        // Wrong byte_len at declaration poisons immediately.
         let mut b = GgufStreamBuilder::new();
         b.add_metadata("general.architecture", Value::String("llama".into()));
-        // Wrong byte_len at declaration.
         assert!(matches!(
             b.add_tensor_header("t", &[4], GgmlType::F32, 15),
             Err(GgufError::VirtualSizeMismatch {
@@ -481,48 +575,100 @@ mod tests {
                 ..
             })
         ));
-        // Duplicate name.
+        assert!(b.add_tensor_header("t", &[4], GgmlType::F32, 16).is_err());
+        assert!(b.write_header(&mut Vec::new()).is_err());
+        assert!(b.finish().is_err());
+
+        // Duplicate name poisons.
+        let mut b = GgufStreamBuilder::new();
+        b.add_metadata("general.architecture", Value::String("llama".into()));
         b.add_tensor_header("t", &[4], GgmlType::F32, 16).unwrap();
         assert!(matches!(
             b.add_tensor_header("t", &[4], GgmlType::F32, 16),
             Err(GgufError::DuplicateTensor(_))
         ));
-        // Zero dimension.
+        assert!(b
+            .add_tensor_header("other", &[4], GgmlType::F32, 16)
+            .is_err());
+        assert!(b.finish().is_err());
+
+        // Zero dimension poisons.
+        let mut b = GgufStreamBuilder::new();
+        b.add_metadata("general.architecture", Value::String("llama".into()));
         assert!(matches!(
             b.add_tensor_header("z", &[0], GgmlType::F32, 0),
             Err(GgufError::BadTensorShape(_))
         ));
+        assert!(b.add_tensor_header("ok", &[4], GgmlType::F32, 16).is_err());
 
+        // Writing before header poisons.
+        let mut b = GgufStreamBuilder::new();
+        b.add_metadata("general.architecture", Value::String("llama".into()));
+        b.add_tensor_header("t", &[4], GgmlType::F32, 16).unwrap();
         let mut out = Vec::new();
-        // Writing before header fails.
         assert!(b.write_tensor(&mut out, 0, &[0u8; 16]).is_err());
+        assert!(b.write_header(&mut out).is_err());
+        assert!(b.finish().is_err());
+
+        // Wrong payload size after header poisons; retry must not append bytes.
+        let mut b = GgufStreamBuilder::new();
+        b.add_metadata("general.architecture", Value::String("llama".into()));
+        b.add_tensor_header("t", &[4], GgmlType::F32, 16).unwrap();
+        let mut out = Vec::new();
         b.write_header(&mut out).unwrap();
-        // Wrong payload size.
+        let len_after_header = out.len();
         assert!(matches!(
             b.write_tensor(&mut out, 0, &[0u8; 15]),
             Err(GgufError::VirtualSizeMismatch { .. })
         ));
-        // Not written yet.
-        assert!(b.finish().is_err());
-        b.write_tensor(&mut out, 0, &[0u8; 16]).unwrap();
-        // Double write.
         assert!(b.write_tensor(&mut out, 0, &[0u8; 16]).is_err());
-        // Duplicate header write.
+        assert_eq!(out.len(), len_after_header, "poisoned retry must not write");
+        assert!(b.finish().is_err());
+
+        // Double write poisons; a clean builder still finishes correctly.
+        let mut b = GgufStreamBuilder::new();
+        b.add_metadata("general.architecture", Value::String("llama".into()));
+        b.add_tensor_header("t", &[4], GgmlType::F32, 16).unwrap();
+        let mut out = Vec::new();
+        b.write_header(&mut out).unwrap();
+        b.write_tensor(&mut out, 0, &[0u8; 16]).unwrap();
+        assert!(b.write_tensor(&mut out, 0, &[0u8; 16]).is_err());
+        assert!(b.finish().is_err());
+
+        // Duplicate header write poisons.
+        let mut b = GgufStreamBuilder::new();
+        b.add_metadata("general.architecture", Value::String("llama".into()));
+        b.add_tensor_header("t", &[4], GgmlType::F32, 16).unwrap();
+        let mut out = Vec::new();
+        b.write_header(&mut out).unwrap();
         assert!(b.write_header(&mut out).is_err());
-        b.finish().unwrap();
+        assert!(b.write_tensor(&mut out, 0, &[0u8; 16]).is_err());
+        assert!(b.finish().is_err());
+
+        // finish() before all tensors are written fails and poisons.
+        let mut b = GgufStreamBuilder::new();
+        b.add_metadata("general.architecture", Value::String("llama".into()));
+        b.add_tensor_header("t", &[4], GgmlType::F32, 16).unwrap();
+        let mut out = Vec::new();
+        b.write_header(&mut out).unwrap();
+        assert!(b.finish().is_err());
+        assert!(b.write_tensor(&mut out, 0, &[0u8; 16]).is_err());
     }
 
     #[test]
-    fn stream_rejects_wrong_chunk_total_and_out_of_order() {
+    fn stream_rejects_wrong_chunk_total_out_of_order_and_chunk_errors() {
+        // Out-of-order write fails and poisons.
         let mut b = GgufStreamBuilder::new();
         b.add_metadata("general.architecture", Value::String("llama".into()));
         b.add_tensor_header("a", &[4], GgmlType::F32, 16).unwrap();
         b.add_tensor_header("b", &[4], GgmlType::F32, 16).unwrap();
         let mut out = Vec::new();
         b.write_header(&mut out).unwrap();
-        // Out-of-order write fails.
         assert!(b.write_tensor(&mut out, 1, &[0u8; 16]).is_err());
-        // Short chunks fail after writing available bytes.
+        assert!(b.write_tensor(&mut out, 0, &[0u8; 16]).is_err());
+        assert!(b.finish().is_err());
+
+        // Short chunks fail after writing available bytes; retry/finish are rejected.
         let mut b2 = GgufStreamBuilder::new();
         b2.add_metadata("general.architecture", Value::String("llama".into()));
         b2.add_tensor_header("a", &[4], GgmlType::F32, 16).unwrap();
@@ -537,6 +683,104 @@ mod tests {
                 ..
             })
         ));
+        let len_after_failure = out2.len();
+        assert!(b2.finish().is_err());
+        assert!(b2.write_tensor(&mut out2, 0, &[0u8; 16]).is_err());
+        assert_eq!(out2.len(), len_after_failure);
+
+        // Oversized chunks fail and poison.
+        let mut b3 = GgufStreamBuilder::new();
+        b3.add_metadata("general.architecture", Value::String("llama".into()));
+        b3.add_tensor_header("a", &[4], GgmlType::F32, 16).unwrap();
+        let mut out3 = Vec::new();
+        b3.write_header(&mut out3).unwrap();
+        let err = b3.write_tensor_chunks(&mut out3, 0, vec![Ok(vec![0u8; 20])]);
+        assert!(matches!(
+            err,
+            Err(GgufError::VirtualSizeMismatch {
+                expected: 16,
+                actual: 20,
+                ..
+            })
+        ));
+        assert!(b3
+            .write_tensor_chunks(&mut out3, 0, vec![Ok(vec![0u8; 16])])
+            .is_err());
+        assert!(b3.finish().is_err());
+
+        // A chunk iterator error after partial output poisons; no retry.
+        let mut b4 = GgufStreamBuilder::new();
+        b4.add_metadata("general.architecture", Value::String("llama".into()));
+        b4.add_tensor_header("a", &[4], GgmlType::F32, 16).unwrap();
+        let mut out4 = Vec::new();
+        b4.write_header(&mut out4).unwrap();
+        let chunks = vec![
+            Ok(vec![1u8; 8]),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "injected chunk error",
+            )),
+            Ok(vec![2u8; 8]),
+        ];
+        let len_before = out4.len();
+        assert!(b4.write_tensor_chunks(&mut out4, 0, chunks).is_err());
+        assert_eq!(
+            out4.len(),
+            len_before + 8,
+            "only the first chunk is emitted"
+        );
+        assert!(b4.write_tensor(&mut out4, 0, &[0u8; 16]).is_err());
+        assert!(b4.finish().is_err());
+        assert_eq!(out4.len(), len_before + 8);
+    }
+
+    struct FailingWriter {
+        allow: usize,
+        written: usize,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.written >= self.allow {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "injected header write failure",
+                ));
+            }
+            let n = (self.allow - self.written).min(buf.len());
+            self.written += n;
+            if n < buf.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "injected partial header write failure",
+                ));
+            }
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn stream_header_write_error_poisons_builder() {
+        for allow in [0usize, 10] {
+            let mut b = GgufStreamBuilder::new();
+            b.add_metadata("general.architecture", Value::String("llama".into()));
+            b.add_tensor_header("a", &[4], GgmlType::F32, 16).unwrap();
+            let mut failing = FailingWriter { allow, written: 0 };
+            assert!(b.write_header(&mut failing).is_err());
+            // Retrying the header or writing tensors/finish must all fail and
+            // must not emit a second (or complete) header.
+            let mut out = Vec::new();
+            assert!(b.write_header(&mut out).is_err());
+            assert!(out.is_empty());
+            assert!(b.write_tensor(&mut out, 0, &[0u8; 16]).is_err());
+            assert!(b.add_tensor_header("b", &[4], GgmlType::F32, 16).is_err());
+            assert!(b.finish().is_err());
+            assert!(out.is_empty());
+        }
     }
 
     #[test]
@@ -549,5 +793,8 @@ mod tests {
             b.write_header(&mut out),
             Err(GgufError::InvalidAlignment(_))
         ));
+        // Alignment failure poisons too.
+        assert!(b.write_header(&mut out).is_err());
+        assert!(b.write_tensor(&mut out, 0, &[]).is_err());
     }
 }

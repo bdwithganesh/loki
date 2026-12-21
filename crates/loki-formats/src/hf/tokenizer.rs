@@ -11,6 +11,7 @@
 //! guessed.
 
 use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use loki_gguf::Value;
@@ -20,6 +21,15 @@ use super::config::HfConfig;
 use crate::error::{io_at, FormatError};
 
 pub const MAX_VOCAB: usize = 2_000_000;
+/// Maximum accepted `tokenizer.json` size (64 MiB).
+pub const MAX_TOKENIZER_JSON_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum accepted SentencePiece `tokenizer.model` size (256 MiB).
+pub const MAX_TOKENIZER_MODEL_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum accepted tokenizer sidecar JSON (`tokenizer_config.json`,
+/// `added_tokens.json`, `generation_config.json`) size (16 MiB).
+pub const MAX_TOKENIZER_AUX_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum accepted BPE merge rules in `tokenizer.json`.
+pub const MAX_MERGES: usize = 1_000_000;
 
 pub const TOKEN_TYPE_NORMAL: u8 = 1;
 pub const TOKEN_TYPE_UNKNOWN: u8 = 2;
@@ -52,6 +62,98 @@ pub struct SynthTokenizer {
     pub warnings: Vec<String>,
 }
 
+impl SynthTokenizer {
+    /// Pad tokenizer metadata from its current vocabulary size up to
+    /// `target_vocab` with UNUSED (type 5) `[PAD{id}]` tokens (and zero
+    /// SentencePiece scores when present). Hugging Face checkpoints such as
+    /// Qwen2.5 have embedding rows beyond the tokenizer vocabulary; keeping
+    /// the tokenizer arrays dense and aligned with the embedding table avoids
+    /// a vocabulary-size mismatch at engine load while UNUSED tokens are never
+    /// produced by encoding.
+    pub fn pad_vocab(&mut self, target_vocab: usize) -> Result<usize, FormatError> {
+        if target_vocab < self.vocab_size {
+            return Err(FormatError::Limits {
+                what: "tokenizer vocabulary padding target".into(),
+                limit: target_vocab as u64,
+            });
+        }
+        if target_vocab > MAX_VOCAB {
+            return Err(FormatError::Limits {
+                what: "padded tokenizer vocabulary size".into(),
+                limit: MAX_VOCAB as u64,
+            });
+        }
+        let added = target_vocab - self.vocab_size;
+        if added == 0 {
+            return Ok(0);
+        }
+        let current = self.vocab_size;
+        match self.metadata.get_mut("tokenizer.ggml.tokens") {
+            Some(Value::Array { values, .. }) => {
+                if values.len() != current {
+                    return Err(FormatError::CorruptTensor {
+                        name: "tokenizer.ggml.tokens".into(),
+                        detail: format!(
+                            "token array has {} entries, expected {current}",
+                            values.len()
+                        ),
+                    });
+                }
+                values.reserve(added);
+                for id in current..target_vocab {
+                    values.push(Value::String(format!("[PAD{id}]")));
+                }
+            }
+            _ => {
+                return Err(FormatError::CorruptTensor {
+                    name: "tokenizer.ggml.tokens".into(),
+                    detail: "missing or malformed token array".into(),
+                })
+            }
+        }
+        match self.metadata.get_mut("tokenizer.ggml.token_type") {
+            Some(Value::Array { values, .. }) => {
+                if values.len() != current {
+                    return Err(FormatError::CorruptTensor {
+                        name: "tokenizer.ggml.token_type".into(),
+                        detail: format!(
+                            "token type array has {} entries, expected {current}",
+                            values.len()
+                        ),
+                    });
+                }
+                values.reserve(added);
+                for _ in current..target_vocab {
+                    values.push(Value::I32(TOKEN_TYPE_UNUSED as i32));
+                }
+            }
+            _ => {
+                return Err(FormatError::CorruptTensor {
+                    name: "tokenizer.ggml.token_type".into(),
+                    detail: "missing or malformed token type array".into(),
+                })
+            }
+        }
+        if let Some(Value::Array { values, .. }) = self.metadata.get_mut("tokenizer.ggml.scores") {
+            if values.len() != current {
+                return Err(FormatError::CorruptTensor {
+                    name: "tokenizer.ggml.scores".into(),
+                    detail: format!(
+                        "score array has {} entries, expected {current}",
+                        values.len()
+                    ),
+                });
+            }
+            values.reserve(added);
+            for _ in current..target_vocab {
+                values.push(Value::F32(0.0));
+            }
+        }
+        self.vocab_size = target_vocab;
+        Ok(added)
+    }
+}
+
 fn tok_err(path: &Path, detail: impl Into<String>) -> FormatError {
     FormatError::InvalidTokenizer {
         path: path.to_path_buf(),
@@ -64,6 +166,31 @@ fn unsupported(detail: impl Into<String>, hint: impl Into<String>) -> FormatErro
         detail: detail.into(),
         hint: Some(hint.into()),
     }
+}
+
+/// Read a file with a hard size cap checked both before and after reading so
+/// a growing file cannot cause an unbounded allocation.
+fn read_file_capped(path: &Path, limit: u64) -> Result<Vec<u8>, FormatError> {
+    let file = std::fs::File::open(path).map_err(|e| io_at(path, e))?;
+    let meta_len = file.metadata().map_err(|e| io_at(path, e))?.len();
+    if meta_len > limit {
+        return Err(FormatError::Limits {
+            what: format!("size of {}", path.display()),
+            limit,
+        });
+    }
+    let mut bytes = Vec::with_capacity(meta_len as usize);
+    let mut limited = file.take(limit.saturating_add(1));
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|e| io_at(path, e))?;
+    if bytes.len() as u64 > limit {
+        return Err(FormatError::Limits {
+            what: format!("size of {}", path.display()),
+            limit,
+        });
+    }
+    Ok(bytes)
 }
 
 fn str_array(values: Vec<String>) -> Value {
@@ -403,7 +530,7 @@ struct ParsedBpe {
 }
 
 fn parse_tokenizer_json(path: &Path) -> Result<ParsedBpe, FormatError> {
-    let bytes = std::fs::read(path).map_err(|e| io_at(path, e))?;
+    let bytes = read_file_capped(path, MAX_TOKENIZER_JSON_BYTES)?;
     let root: Json = serde_json::from_slice(&bytes)
         .map_err(|e| tok_err(path, format!("malformed JSON: {e}")))?;
     let Some(root_obj) = root.as_object() else {
@@ -500,6 +627,12 @@ fn parse_tokenizer_json(path: &Path) -> Result<ParsedBpe, FormatError> {
     // added_tokens is explicit anyway.
     if let Some(added) = root_obj.get("added_tokens") {
         if let Some(items) = added.as_array() {
+            if items.len() > MAX_VOCAB {
+                return Err(FormatError::Limits {
+                    what: format!("added_tokens count in {}", path.display()),
+                    limit: MAX_VOCAB as u64,
+                });
+            }
             for (i, item) in items.iter().enumerate() {
                 let obj = item
                     .as_object()
@@ -533,6 +666,12 @@ fn parse_tokenizer_json(path: &Path) -> Result<ParsedBpe, FormatError> {
         match m {
             Json::Null => {}
             Json::Array(items) => {
+                if items.len() > MAX_MERGES {
+                    return Err(FormatError::Limits {
+                        what: format!("merges count in {}", path.display()),
+                        limit: MAX_MERGES as u64,
+                    });
+                }
                 for (i, item) in items.iter().enumerate() {
                     let (a, b) = match item {
                         Json::String(s) => {
@@ -794,13 +933,7 @@ struct ParsedSpm {
 }
 
 fn parse_sentencepiece_model(path: &Path) -> Result<ParsedSpm, FormatError> {
-    let bytes = std::fs::read(path).map_err(|e| io_at(path, e))?;
-    if bytes.len() > 256 * 1024 * 1024 {
-        return Err(FormatError::Limits {
-            what: format!("tokenizer.model size ({})", path.display()),
-            limit: 256 * 1024 * 1024,
-        });
-    }
+    let bytes = read_file_capped(path, MAX_TOKENIZER_MODEL_BYTES)?;
     let mut r = ProtoReader::new(&bytes);
     let mut pieces: Vec<SpmPiece> = Vec::new();
     let mut model_type: Option<u32> = None;
@@ -994,7 +1127,7 @@ fn read_tokenizer_config(dir: &Path) -> Result<TokenizerConfig, FormatError> {
     if !path.is_file() {
         return Ok(TokenizerConfig::default());
     }
-    let bytes = std::fs::read(&path).map_err(|e| io_at(&path, e))?;
+    let bytes = read_file_capped(&path, MAX_TOKENIZER_AUX_BYTES)?;
     let root: Json = serde_json::from_slice(&bytes)
         .map_err(|e| tok_err(&path, format!("malformed JSON: {e}")))?;
     let Some(obj) = root.as_object() else {
@@ -1023,6 +1156,12 @@ fn read_tokenizer_config(dir: &Path) -> Result<TokenizerConfig, FormatError> {
     match obj.get("added_tokens_decoder") {
         None | Some(Json::Null) => {}
         Some(Json::Object(map)) => {
+            if map.len() > MAX_VOCAB {
+                return Err(FormatError::Limits {
+                    what: format!("added_tokens_decoder count in {}", path.display()),
+                    limit: MAX_VOCAB as u64,
+                });
+            }
             for (key, value) in map {
                 let id: u32 = key.parse().map_err(|_| {
                     tok_err(
@@ -1062,12 +1201,18 @@ fn apply_added_tokens_json(dir: &Path, builder: &mut VocabBuilder) -> Result<(),
     if !path.is_file() {
         return Ok(());
     }
-    let bytes = std::fs::read(&path).map_err(|e| io_at(&path, e))?;
+    let bytes = read_file_capped(&path, MAX_TOKENIZER_AUX_BYTES)?;
     let root: Json = serde_json::from_slice(&bytes)
         .map_err(|e| tok_err(&path, format!("malformed JSON: {e}")))?;
     let Some(obj) = root.as_object() else {
         return Err(tok_err(&path, "top-level JSON value must be an object"));
     };
+    if obj.len() > MAX_VOCAB {
+        return Err(FormatError::Limits {
+            what: format!("added_tokens count in {}", path.display()),
+            limit: MAX_VOCAB as u64,
+        });
+    }
     for (token, id_val) in obj {
         let id = id_val
             .as_u64()
@@ -1084,7 +1229,8 @@ fn apply_added_tokens_json(dir: &Path, builder: &mut VocabBuilder) -> Result<(),
 }
 
 fn read_generation_config_eos(dir: &Path) -> Option<Vec<u32>> {
-    let bytes = std::fs::read(dir.join("generation_config.json")).ok()?;
+    let path = dir.join("generation_config.json");
+    let bytes = read_file_capped(&path, MAX_TOKENIZER_AUX_BYTES).ok()?;
     let value: Json = serde_json::from_slice(&bytes).ok()?;
     match value.get("eos_token_id")? {
         Json::Number(n) => n
@@ -1199,24 +1345,24 @@ pub fn synthesize_tokenizer(dir: &Path, cfg: &HfConfig) -> Result<SynthTokenizer
         }
     }
 
-    // EOS: tokenizer_config strings, else config.json eos_token_id, else generation_config.
+    // EOS: union (deduplicated, deterministic order) of tokenizer_config.json
+    // eos_token strings, config.json eos_token_id (int or list) and
+    // generation_config.json eos_token_id (int or list). Qwen2.5 checkpoints
+    // commonly name one token in tokenizer_config while listing extra stop ids
+    // in config.json / generation_config.json.
     let mut eos_ids = resolve_tokens(&tc.eos, "eos_token", &mut warnings);
-    if eos_ids.is_empty() {
-        for &id in &cfg.eos_token_ids {
-            if let Some(v) = validate_id(id, vocab_len, "eos", &mut warnings) {
-                if !eos_ids.contains(&v) {
-                    eos_ids.push(v);
-                }
+    for &id in &cfg.eos_token_ids {
+        if let Some(v) = validate_id(id, vocab_len, "eos", &mut warnings) {
+            if !eos_ids.contains(&v) {
+                eos_ids.push(v);
             }
         }
     }
-    if eos_ids.is_empty() {
-        if let Some(ids) = read_generation_config_eos(dir) {
-            for id in ids {
-                if let Some(v) = validate_id(id, vocab_len, "eos", &mut warnings) {
-                    if !eos_ids.contains(&v) {
-                        eos_ids.push(v);
-                    }
+    if let Some(ids) = read_generation_config_eos(dir) {
+        for id in ids {
+            if let Some(v) = validate_id(id, vocab_len, "eos", &mut warnings) {
+                if !eos_ids.contains(&v) {
+                    eos_ids.push(v);
                 }
             }
         }

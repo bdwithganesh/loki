@@ -30,7 +30,10 @@ via a read-only virtual GGUF view (`loki-formats`). See
   default 16384 MiB) and otherwise error with a budget hint. Unsupported configs (sliding window,
   RoPE scaling other than linear/yarn, shared experts, non-SiLU activations, non-BPE tokenizers,
   unknown pre-tokenizer regexes) and pre-quantized GPTQ/AWQ/bitsandbytes/FP8 checkpoints are
-  rejected with explicit errors. `loki inspect <file|dir> [--json]` reports GGUF/SafeTensors/HF
+  rejected with explicit errors (also `qwen3moe` without `norm_topk_prob=true`); padded
+  tokenizer vocabularies get UNUSED `[PAD{id}]` entries up to `vocab_size`, and EOS ids are
+  unioned from tokenizer/config/generation config metadata. `loki inspect <file|dir> [--json]`
+  reports GGUF/SafeTensors/HF
   summaries without loading weights. PyTorch `.bin`, legacy-v3 containers, old GGML and ONNX are
   detected only and planned for later phases; `loki convert` is not yet implemented. Details:
   [docs/MODEL_FORMATS.md](MODEL_FORMATS.md).

@@ -491,8 +491,21 @@ fn parse_rope_scaling(
                     "'rope_scaling.beta_fast'/'beta_slow' must be positive",
                 ));
             }
-            let attn_factor = rs_f64("attention_factor")?;
-            if let Some(a) = attn_factor {
+            // `truncate` selects whether the correction range is truncated
+            // (floored/ceiled); the engine always uses the truncated range, so
+            // reject `truncate: false` clearly.
+            match rs.get("truncate") {
+                None | Some(Json::Null) | Some(Json::Bool(true)) => {}
+                Some(Json::Bool(false)) => {
+                    return Err(unsupported(
+                        "rope_scaling.truncate=false is not supported",
+                        "the engine always truncates the yarn correction range; use truncate=true (default)",
+                    ))
+                }
+                Some(_) => return Err(invalid(path, "'rope_scaling.truncate' must be a boolean")),
+            }
+            let explicit_attn_factor = rs_f64("attention_factor")?;
+            if let Some(a) = explicit_attn_factor {
                 if a <= 0.0 {
                     return Err(invalid(
                         path,
@@ -500,24 +513,62 @@ fn parse_rope_scaling(
                     ));
                 }
             }
-            if let Some(v) = rs.get("mscale_all_dim") {
-                if !v.is_null() {
-                    let x = v.as_f64().ok_or_else(|| {
-                        invalid(path, "'rope_scaling.mscale_all_dim' must be a number")
-                    })?;
-                    if x != 0.0 {
-                        return Err(unsupported(
-                            "rope_scaling.mscale_all_dim is not supported (yarn log multiplier semantics differ)",
-                            "set mscale_all_dim to 0/null or use a GGUF produced by a supported converter",
+            let mscale = rs_f64("mscale")?;
+            let mscale_all_dim = rs_f64("mscale_all_dim")?;
+            for (key, value) in [("mscale", mscale), ("mscale_all_dim", mscale_all_dim)] {
+                if let Some(v) = value {
+                    if v < 0.0 {
+                        return Err(invalid(
+                            path,
+                            format!("'rope_scaling.{key}' must be non-negative"),
                         ));
                     }
                 }
             }
-            let mscale = rs_f64("mscale")?;
-            let log_multiplier = mscale.unwrap_or(1.0);
-            if log_multiplier <= 0.0 {
-                return Err(invalid(path, "'rope_scaling.mscale' must be positive"));
+            // HF `_compute_yarn_parameters` semantics: an explicit
+            // attention_factor wins; otherwise when both mscale and
+            // mscale_all_dim are truthy use
+            // get_mscale(factor, mscale) / get_mscale(factor, mscale_all_dim);
+            // otherwise use the paper default
+            // get_mscale(factor) = 1 + 0.1*ln(factor) (factor 4 -> 1.138629...).
+            let get_mscale = |scale: f64, m: f64| -> f64 {
+                if scale <= 1.0 {
+                    1.0
+                } else {
+                    1.0 + 0.1 * m * scale.ln()
+                }
+            };
+            let attn_factor = match explicit_attn_factor {
+                Some(a) => a,
+                None => {
+                    let both = mscale.is_some_and(|v| v != 0.0)
+                        && mscale_all_dim.is_some_and(|v| v != 0.0);
+                    let a = if both {
+                        get_mscale(factor, mscale.unwrap_or(1.0))
+                            / get_mscale(factor, mscale_all_dim.unwrap_or(1.0))
+                    } else {
+                        get_mscale(factor, 1.0)
+                    };
+                    if !a.is_finite() || a <= 0.0 {
+                        return Err(invalid(
+                            path,
+                            "computed yarn attention_factor is not positive and finite",
+                        ));
+                    }
+                    a
+                }
+            };
+            let attn_factor_f32 = attn_factor as f32;
+            if !attn_factor_f32.is_finite() || attn_factor_f32 <= 0.0 {
+                return Err(invalid(
+                    path,
+                    "yarn attention_factor is out of range for f32",
+                ));
             }
+            let log_multiplier = match mscale {
+                Some(v) if v > 0.0 => v,
+                _ => 1.0,
+            };
             keys.push((
                 format!("{arch}.rope.scaling.type"),
                 Value::String("yarn".into()),
@@ -538,12 +589,10 @@ fn parse_rope_scaling(
                 format!("{arch}.rope.scaling.yarn_beta_slow"),
                 Value::F32(beta_slow as f32),
             ));
-            if let Some(a) = attn_factor {
-                keys.push((
-                    format!("{arch}.rope.scaling.attn_factor"),
-                    Value::F32(a as f32),
-                ));
-            }
+            keys.push((
+                format!("{arch}.rope.scaling.attn_factor"),
+                Value::F32(attn_factor_f32),
+            ));
             keys.push((
                 format!("{arch}.rope.scaling.yarn_log_multiplier"),
                 Value::F32(log_multiplier as f32),
@@ -555,7 +604,7 @@ fn parse_rope_scaling(
                     beta_fast: beta_fast as f32,
                     beta_slow: beta_slow as f32,
                     log_multiplier: log_multiplier as f32,
-                    attn_factor: attn_factor.map(|a| a as f32),
+                    attn_factor: Some(attn_factor_f32),
                 },
                 keys,
             ))
@@ -724,6 +773,24 @@ fn parse_config(cfg: &Json, dir: &Path, path: &Path) -> Result<HfConfig, FormatE
                         "mlp_only_layers is non-empty (mixed dense/MoE layers are not supported)",
                         "only models with MoE layers throughout can be loaded directly",
                     ));
+                }
+            }
+            // The engine always renormalizes the selected top-k expert
+            // weights after routing, which matches Qwen3MoE only when
+            // `norm_topk_prob` is true.
+            match opt_bool(cfg, "norm_topk_prob", path)? {
+                Some(true) => {}
+                Some(false) => {
+                    return Err(unsupported(
+                        "qwen3moe norm_topk_prob=false is not supported",
+                        "the engine always renormalizes the selected top-k expert weights; use a checkpoint with norm_topk_prob=true",
+                    ))
+                }
+                None => {
+                    return Err(unsupported(
+                        "qwen3moe requires norm_topk_prob=true (field is missing or null)",
+                        "the engine always renormalizes the selected top-k expert weights; set norm_topk_prob=true or use a checkpoint/config that does",
+                    ))
                 }
             }
         }

@@ -42,6 +42,7 @@ fn config_mapping_for_all_supported_architectures() {
             cfg["num_experts"] = json!(4);
             cfg["num_experts_per_tok"] = json!(2);
             cfg["moe_intermediate_size"] = json!(8);
+            cfg["norm_topk_prob"] = json!(true);
         }
         if arch == "mixtral" {
             cfg["num_local_experts"] = json!(4);
@@ -219,12 +220,89 @@ fn config_rejections_are_clear_and_specific() {
         );
         assert!(err.to_string().contains(rope_type), "{err}");
     }
-    let err = parse_mut("cfg-yarn-mscale", &|c| {
+    // YaRN: HF default attention_factor = 1 + 0.1*ln(factor). mscale /
+    // mscale_all_dim ratio applies only when attention_factor is absent and
+    // both are truthy. truncate=false is rejected (engine always truncates).
+    let yarn_default = parse_mut("cfg-yarn-default", &|c| {
+        c["rope_scaling"] =
+            json!({"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32768});
+    })
+    .unwrap();
+    let expected_default = 1.0f64 + 0.1 * 4.0f64.ln();
+    match yarn_default.rope_scaling {
+        HfRopeScaling::Yarn {
+            attn_factor: Some(a),
+            ..
+        } => {
+            assert!(
+                (a as f64 - expected_default).abs() < 1e-6,
+                "{a} vs {expected_default}"
+            );
+        }
+        other => panic!("expected yarn scaling, got {other:?}"),
+    }
+    let md_default = &yarn_default.metadata;
+    let af = md_default
+        .get("llama.rope.scaling.attn_factor")
+        .and_then(|v| v.as_f32())
+        .unwrap();
+    assert!(
+        (af as f64 - expected_default).abs() < 1e-5,
+        "{af} vs {expected_default}"
+    );
+    assert_eq!(
+        md_default
+            .get("llama.rope.scaling.yarn_log_multiplier")
+            .and_then(|v| v.as_f32()),
+        Some(1.0)
+    );
+
+    let yarn_ratio = parse_mut("cfg-yarn-mscale", &|c| {
+        c["rope_scaling"] =
+            json!({"rope_type": "yarn", "factor": 4.0, "mscale": 2.0, "mscale_all_dim": 1.0});
+    })
+    .unwrap();
+    let expected_ratio = (1.0f64 + 0.1 * 2.0 * 4.0f64.ln()) / (1.0 + 0.1 * 4.0f64.ln());
+    match yarn_ratio.rope_scaling {
+        HfRopeScaling::Yarn {
+            attn_factor: Some(a),
+            log_multiplier,
+            ..
+        } => {
+            assert!(
+                (a as f64 - expected_ratio).abs() < 1e-6,
+                "{a} vs {expected_ratio}"
+            );
+            assert_eq!(log_multiplier, 2.0);
+        }
+        other => panic!("expected yarn scaling, got {other:?}"),
+    }
+    // mscale_all_dim alone (mscale absent/falsy) falls back to the default.
+    let yarn_only_all = parse_mut("cfg-yarn-all-dim", &|c| {
         c["rope_scaling"] = json!({"rope_type": "yarn", "factor": 4.0, "mscale_all_dim": 1.0});
     })
+    .unwrap();
+    match yarn_only_all.rope_scaling {
+        HfRopeScaling::Yarn {
+            attn_factor: Some(a),
+            ..
+        } => {
+            assert!(
+                (a as f64 - expected_default).abs() < 1e-6,
+                "{a} vs {expected_default}"
+            );
+        }
+        other => panic!("expected yarn scaling, got {other:?}"),
+    }
+    let err = parse_mut("cfg-yarn-truncate", &|c| {
+        c["rope_scaling"] = json!({"rope_type": "yarn", "factor": 4.0, "truncate": false});
+    })
     .unwrap_err();
-    assert!(matches!(err, FormatError::UnsupportedFormat { .. }));
-    assert!(err.to_string().contains("mscale_all_dim"), "{err}");
+    assert!(
+        matches!(err, FormatError::UnsupportedFormat { .. }),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("truncate"), "{err}");
 
     // Supported rope scaling mappings.
     let linear = parse_mut("cfg-linear", &|c| {
@@ -334,6 +412,7 @@ fn config_rejections_are_clear_and_specific() {
         c["num_experts"] = json!(4);
         c["num_experts_per_tok"] = json!(2);
         c["moe_intermediate_size"] = json!(8);
+        c["norm_topk_prob"] = json!(true);
         c["shared_expert_intermediate_size"] = json!(16);
     })
     .unwrap_err();
@@ -346,6 +425,7 @@ fn config_rejections_are_clear_and_specific() {
         c["num_experts"] = json!(4);
         c["num_experts_per_tok"] = json!(2);
         c["moe_intermediate_size"] = json!(8);
+        c["norm_topk_prob"] = json!(true);
         c["decoder_sparse_step"] = json!(2);
     })
     .unwrap_err();
@@ -367,6 +447,49 @@ fn config_rejections_are_clear_and_specific() {
     .unwrap_err();
     assert!(matches!(err, FormatError::InvalidConfig { .. }));
     assert!(err.to_string().contains("num_experts_per_tok"), "{err}");
+
+    // Qwen3MoE requires norm_topk_prob=true because the engine always
+    // renormalizes selected top-k expert weights.
+    let qwen3moe_base = |c: &mut Json| {
+        c["model_type"] = json!("qwen3_moe");
+        c["architectures"] = json!(["Qwen3MoeForCausalLM"]);
+        c["num_experts"] = json!(4);
+        c["num_experts_per_tok"] = json!(2);
+        c["moe_intermediate_size"] = json!(8);
+    };
+    let err = parse_mut("cfg-normtopk-missing", &|c| qwen3moe_base(c)).unwrap_err();
+    assert!(
+        matches!(err, FormatError::UnsupportedFormat { .. }),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("norm_topk_prob"), "{err}");
+    let err = parse_mut("cfg-normtopk-false", &|c| {
+        qwen3moe_base(c);
+        c["norm_topk_prob"] = json!(false);
+    })
+    .unwrap_err();
+    assert!(
+        matches!(err, FormatError::UnsupportedFormat { .. }),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("norm_topk_prob"), "{err}");
+    let ok = parse_mut("cfg-normtopk-true", &|c| {
+        qwen3moe_base(c);
+        c["norm_topk_prob"] = json!(true);
+    })
+    .unwrap();
+    assert_eq!(ok.arch, "qwen3moe");
+    assert_eq!(ok.n_expert, 4);
+    // Mixtral routing is unaffected and does not require norm_topk_prob.
+    let mixtral = parse_mut("cfg-mixtral-no-normtopk", &|c| {
+        c["model_type"] = json!("mixtral");
+        c["architectures"] = json!(["MixtralForCausalLM"]);
+        c["num_local_experts"] = json!(4);
+        c["num_experts_per_tok"] = json!(2);
+        c["intermediate_size"] = json!(8);
+    })
+    .unwrap();
+    assert_eq!(mixtral.arch, "mixtral");
 
     // Optional logit scale/softcap + config token IDs parse.
     let with_scale = parse_mut("cfg-scale", &|c| {
@@ -855,6 +978,10 @@ fn moe_interleaved_materializes_and_stacked_or_fused_variants() {
         other => panic!("expected MaterializationRequired, got {other:?}"),
     }
     assert!(err.to_string().contains("--max-materialize-mib"), "{err}");
+    assert!(
+        err.to_string().contains("planned") && err.to_string().contains("not yet available"),
+        "{err}"
+    );
     // Sufficient budget succeeds and copies expert data in expert order.
     let opened = open_model_with(
         &dir,
@@ -891,6 +1018,7 @@ fn moe_interleaved_materializes_and_stacked_or_fused_variants() {
     cfg["num_experts"] = json!(4);
     cfg["num_experts_per_tok"] = json!(2);
     cfg["moe_intermediate_size"] = json!(8);
+    cfg["norm_topk_prob"] = json!(true);
     cfg["eos_token_id"] = json!(256);
     write_config(&dir, &cfg);
     let (tok, _) = tiny_tokenizer_json();
@@ -1023,12 +1151,21 @@ fn moe_interleaved_materializes_and_stacked_or_fused_variants() {
     let _ = fs::remove_dir_all(&dir);
 
     // Stacked 3D expert tensors are zero-copy; fused gate_up_proj materializes.
-    for (tag, fused) in [("moe-stacked3d", false), ("moe-fused-gateup", true)] {
+    // Layouts: 0 = stacked 3-D; 1 = fused `gate_up_proj.weight` + per-expert
+    // down `.weight`; 2 = raw fused `gate_up_proj` + stacked raw `down_proj`
+    // (Transformers v5 / VeOmni-style parameter names without `.weight`).
+    for (tag, layout) in [
+        ("moe-stacked3d", 0u8),
+        ("moe-fused-gateup", 1),
+        ("moe-fused-gateup-raw", 2),
+    ] {
+        let fused = layout != 0;
         let dir = temp_dir(tag);
         let mut cfg = tiny_config("qwen3_moe", "Qwen3MoeForCausalLM");
         cfg["num_experts"] = json!(4);
         cfg["num_experts_per_tok"] = json!(2);
         cfg["moe_intermediate_size"] = json!(8);
+        cfg["norm_topk_prob"] = json!(true);
         cfg["eos_token_id"] = json!(256);
         write_config(&dir, &cfg);
         let (tok, _) = tiny_tokenizer_json();
@@ -1115,19 +1252,34 @@ fn moe_interleaved_materializes_and_stacked_or_fused_variants() {
             );
             if fused {
                 // [E, 2*ff, H] gate rows then up rows per expert.
+                let gu_key = if layout == 1 {
+                    "mlp.experts.gate_up_proj.weight"
+                } else {
+                    "mlp.experts.gate_up_proj"
+                };
                 add(
                     &mut tensors,
-                    p("mlp.experts.gate_up_proj.weight"),
+                    p(gu_key),
                     &[ne as u64, 2 * ff as u64, e as u64],
                     vals(ne * 2 * ff * e),
                 );
-                for expert in 0..ne {
+                if layout == 2 {
+                    // Raw stacked down parameter without `.weight`.
                     add(
                         &mut tensors,
-                        p(&format!("mlp.experts.{expert}.down_proj.weight")),
-                        &[e as u64, ff as u64],
-                        vals(e * ff),
+                        p("mlp.experts.down_proj"),
+                        &[ne as u64, e as u64, ff as u64],
+                        vals(ne * e * ff),
                     );
+                } else {
+                    for expert in 0..ne {
+                        add(
+                            &mut tensors,
+                            p(&format!("mlp.experts.{expert}.down_proj.weight")),
+                            &[e as u64, ff as u64],
+                            vals(e * ff),
+                        );
+                    }
                 }
             } else {
                 add(
@@ -1213,9 +1365,12 @@ fn moe_interleaved_materializes_and_stacked_or_fused_variants() {
             // Check the gate/up split: first half of each expert's fused block is gate.
             let gate_bytes = g.tensor_bytes("blk.0.ffn_gate_exps.weight").unwrap();
             let up_bytes = g.tensor_bytes("blk.0.ffn_up_exps.weight").unwrap();
-            let fused_src = &model
-                .tensor("model.layers.0.mlp.experts.gate_up_proj.weight")
-                .unwrap();
+            let gu_key = if layout == 1 {
+                "mlp.experts.gate_up_proj.weight"
+            } else {
+                "mlp.experts.gate_up_proj"
+            };
+            let fused_src = &model.tensor(&format!("model.layers.0.{gu_key}")).unwrap();
             let src_bytes = model.bytes_of(fused_src.0, fused_src.1).unwrap();
             let half_expert = ff * e * 4;
             let full_expert = 2 * half_expert;
@@ -1231,6 +1386,140 @@ fn moe_interleaved_materializes_and_stacked_or_fused_variants() {
                 );
             }
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // Fused raw names reject ambiguous duplicates (`down_proj` and `.weight`,
+    // or `gate_up_proj` and `.weight`).
+    for (tag, extra_name, extra_shape, extra_len) in [
+        (
+            "moe-fused-dup-down",
+            "mlp.experts.down_proj.weight",
+            vec![4u64, 16, 8],
+            4 * 16 * 8,
+        ),
+        (
+            "moe-fused-dup-gateup",
+            "mlp.experts.gate_up_proj.weight",
+            vec![4u64, 16, 16],
+            4 * 16 * 16,
+        ),
+    ] {
+        let dir = temp_dir(tag);
+        let mut cfg = tiny_config("qwen3_moe", "Qwen3MoeForCausalLM");
+        cfg["num_experts"] = json!(4);
+        cfg["num_experts_per_tok"] = json!(2);
+        cfg["moe_intermediate_size"] = json!(8);
+        cfg["norm_topk_prob"] = json!(true);
+        cfg["eos_token_id"] = json!(256);
+        write_config(&dir, &cfg);
+        let (tok, _) = tiny_tokenizer_json();
+        write_file(&dir, "tokenizer.json", &tok);
+        let e = 16usize;
+        let vocab = 259usize;
+        let q_dim = 16usize;
+        let kv_dim = 8usize;
+        let ff = 8usize;
+        let ne = 4usize;
+        let mut tensors = Vec::new();
+        let mut seed = 1usize;
+        let mut vals = |n: usize| -> Vec<f32> {
+            let out: Vec<f32> = (0..n)
+                .map(|i| (((i * 17 + seed * 31 + 5) % 29) as f32 - 14.0) * 0.01)
+                .collect();
+            seed += 1;
+            out
+        };
+        let add = |tensors: &mut Vec<StTensor>, name: String, shape: &[u64], values: Vec<f32>| {
+            tensors.push(StTensor::f32(name, shape, &values));
+        };
+        add(
+            &mut tensors,
+            "model.embed_tokens.weight".into(),
+            &[vocab as u64, e as u64],
+            vals(e * vocab),
+        );
+        add(
+            &mut tensors,
+            "model.norm.weight".into(),
+            &[e as u64],
+            vec![1.0; e],
+        );
+        add(
+            &mut tensors,
+            "lm_head.weight".into(),
+            &[vocab as u64, e as u64],
+            vals(e * vocab),
+        );
+        for l in 0..2 {
+            let p = |s: &str| format!("model.layers.{l}.{s}");
+            add(
+                &mut tensors,
+                p("input_layernorm.weight"),
+                &[e as u64],
+                vec![1.0; e],
+            );
+            add(
+                &mut tensors,
+                p("post_attention_layernorm.weight"),
+                &[e as u64],
+                vec![1.0; e],
+            );
+            add(
+                &mut tensors,
+                p("self_attn.q_proj.weight"),
+                &[q_dim as u64, e as u64],
+                vals(q_dim * e),
+            );
+            add(
+                &mut tensors,
+                p("self_attn.k_proj.weight"),
+                &[kv_dim as u64, e as u64],
+                vals(kv_dim * e),
+            );
+            add(
+                &mut tensors,
+                p("self_attn.v_proj.weight"),
+                &[kv_dim as u64, e as u64],
+                vals(kv_dim * e),
+            );
+            add(
+                &mut tensors,
+                p("self_attn.o_proj.weight"),
+                &[e as u64, q_dim as u64],
+                vals(e * q_dim),
+            );
+            add(
+                &mut tensors,
+                p("mlp.gate.weight"),
+                &[ne as u64, e as u64],
+                vals(ne * e),
+            );
+            if l == 0 {
+                // First (raw) fused pair.
+                add(
+                    &mut tensors,
+                    p("mlp.experts.gate_up_proj"),
+                    &[ne as u64, 2 * ff as u64, e as u64],
+                    vals(ne * 2 * ff * e),
+                );
+                add(
+                    &mut tensors,
+                    p("mlp.experts.down_proj"),
+                    &[ne as u64, e as u64, ff as u64],
+                    vals(ne * e * ff),
+                );
+            }
+            // Ambiguous duplicate name on the same layer as the raw fused pair.
+            add(&mut tensors, p(extra_name), &extra_shape, vals(extra_len));
+        }
+        write_safetensors(&dir.join("model.safetensors"), &tensors);
+        let err = open_model(&dir).unwrap_err();
+        assert!(
+            matches!(err, FormatError::UnsupportedLayout { .. }),
+            "{tag}: {err:?}"
+        );
+        assert!(err.to_string().contains("both"), "{tag}: {err}");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1446,11 +1735,17 @@ fn tokenizer_json_bpe_merges_specials_and_chat_template() {
             .and_then(|v| v.as_u64()),
         Some(257)
     );
-    assert_eq!(
-        md.get("tokenizer.ggml.eos_token_id")
-            .and_then(|v| v.as_u64()),
-        Some(259)
-    );
+    // write_tokenizer_dir's config.json sets eos_token_id=257; the tokenizer
+    // EOS token (</s>=259) and config EOS id are unioned in deterministic order.
+    let eos: Vec<u32> = md
+        .get("tokenizer.ggml.eos_token_id")
+        .unwrap()
+        .as_array()
+        .expect("multi-eos array")
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    assert_eq!(eos, vec![259, 257]);
     assert_eq!(
         md.get("tokenizer.ggml.padding_token_id")
             .and_then(|v| v.as_u64()),
@@ -2136,5 +2431,291 @@ fn failure_modes_for_open_model_and_inspect() {
         open_model(&dir).unwrap_err(),
         FormatError::InvalidConfig { .. }
     ));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn padded_vocab_is_synthesized_with_unused_pad_entries() {
+    // Qwen2.5-style fixture: config vocab_size (262) is larger than the
+    // tokenizer vocabulary (259).
+    let dir = write_tiny_dense_hf_dir("padded-vocab", "F32");
+    let mut cfg: Json =
+        serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap();
+    cfg["vocab_size"] = json!(262);
+    write_file(
+        &dir,
+        "config.json",
+        serde_json::to_string_pretty(&cfg).unwrap().as_bytes(),
+    );
+    let st_path = dir.join("model.safetensors");
+    let f = loki_formats::SafeTensorsFile::open(&st_path).unwrap();
+    let mut tensors: Vec<StTensor> = f
+        .tensors()
+        .iter()
+        .map(|t| {
+            StTensor::new(
+                t.name.clone(),
+                t.dtype.name(),
+                &t.shape,
+                f.bytes_of(t).unwrap().to_vec(),
+            )
+        })
+        .collect();
+    drop(f);
+    for t in &mut tensors {
+        if t.name == "model.embed_tokens.weight" || t.name == "lm_head.weight" {
+            t.shape = vec![262, 16];
+            t.data.extend_from_slice(&vec![0x11u8; 3 * 16 * 4]);
+        }
+    }
+    write_safetensors(&st_path, &tensors);
+
+    let opened = open_model(&dir).unwrap();
+    let g = &opened.gguf;
+    assert_eq!(g.tensor("token_embd.weight").unwrap().dims, vec![16, 262]);
+    assert_eq!(g.tensor("output.weight").unwrap().dims, vec![16, 262]);
+    let tokens = g
+        .get("tokenizer.ggml.tokens")
+        .unwrap()
+        .as_string_array()
+        .unwrap();
+    assert_eq!(tokens.len(), 262);
+    assert_eq!(tokens[259..], ["[PAD259]", "[PAD260]", "[PAD261]"]);
+    let types = g
+        .get("tokenizer.ggml.token_type")
+        .unwrap()
+        .as_i32_array()
+        .unwrap();
+    assert_eq!(types.len(), 262);
+    assert_eq!(types[256..259], [3, 3, 3]);
+    assert_eq!(types[259..], [5, 5, 5]);
+    assert!(
+        opened
+            .warnings
+            .iter()
+            .any(|w| w.contains("padded") && w.contains("[PAD")),
+        "{:?}",
+        opened.warnings
+    );
+
+    let tok = Tokenizer::from_gguf(g).unwrap();
+    assert_eq!(tok.vocab_size(), 262);
+    for id in [259u32, 260, 261] {
+        assert_eq!(tok.token_type(id), Some(5));
+        assert!(!tok.is_special(id));
+        let expected = format!("[PAD{id}]");
+        assert_eq!(tok.token(id), Some(expected.as_str()));
+    }
+    // Encoding never emits padded UNUSED ids.
+    let ids = tok.encode("hello world\n<|im_start|>test<|im_end|>");
+    assert!(!ids.is_empty());
+    assert!(ids.iter().all(|&id| (id as usize) < 259), "{ids:?}");
+
+    // inspect reports the padded model as loadable with a warning.
+    let report = inspect(&dir).unwrap();
+    assert!(report.loadable);
+    assert_eq!(report.tensor_count, 27);
+    assert!(
+        report.warnings.iter().any(|w| w.contains("padded")),
+        "{:?}",
+        report.warnings
+    );
+    let _ = fs::remove_dir_all(&dir);
+
+    // Tokenizer larger than config vocab_size is still a clear error.
+    let dir = write_tiny_dense_hf_dir("tokenizer-too-big", "F32");
+    let mut cfg: Json =
+        serde_json::from_slice(&fs::read(dir.join("config.json")).unwrap()).unwrap();
+    cfg["vocab_size"] = json!(258);
+    write_file(
+        &dir,
+        "config.json",
+        serde_json::to_string(&cfg).unwrap().as_bytes(),
+    );
+    let err = open_model(&dir).unwrap_err();
+    assert!(matches!(err, FormatError::InvalidConfig { .. }), "{err:?}");
+    assert!(
+        err.to_string().contains("exceeds config vocab_size"),
+        "{err}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+
+    // SentencePiece scores are padded with zeros as well.
+    let pieces = [("\u{2581}", 0.0f32, 1u32), ("a", 0.5, 1)];
+    let model = build_tokenizer_model(&pieces, 2, true);
+    let dir = temp_dir("tok-spm-pad");
+    write_file(
+        &dir,
+        "config.json",
+        serde_json::to_string(&tiny_config("llama", "LlamaForCausalLM"))
+            .unwrap()
+            .as_bytes(),
+    );
+    write_file(&dir, "tokenizer.model", &model);
+    let cfg = load_config(&dir).unwrap();
+    let mut synth = loki_formats::hf::tokenizer::synthesize_tokenizer(&dir, &cfg).unwrap();
+    assert_eq!(synth.pad_vocab(4).unwrap(), 2);
+    assert_eq!(synth.vocab_size, 4);
+    let scores = synth
+        .metadata
+        .get("tokenizer.ggml.scores")
+        .unwrap()
+        .as_f32_array()
+        .unwrap();
+    assert_eq!(scores, vec![0.0, 0.5, 0.0, 0.0]);
+    let tokens = synth
+        .metadata
+        .get("tokenizer.ggml.tokens")
+        .unwrap()
+        .as_string_array()
+        .unwrap();
+    assert_eq!(tokens, vec!["\u{2581}", "a", "[PAD2]", "[PAD3]"]);
+    assert_eq!(
+        synth
+            .metadata
+            .get("tokenizer.ggml.token_type")
+            .unwrap()
+            .as_i32_array()
+            .unwrap(),
+        vec![1, 1, 5, 5]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn multi_eos_ids_are_unioned_from_all_sources() {
+    // Qwen2.5-style: tokenizer_config names one EOS token, config.json lists
+    // stop ids and generation_config.json lists more; all are kept in order.
+    let (tok_json, added) = tiny_bpe_tokenizer_json(
+        &[],
+        &[
+            ("</s>", true),
+            ("<|im_end|>", true),
+            ("<|endoftext|>", true),
+        ],
+        byte_level_pre_tokenizer(),
+    );
+    assert_eq!(added, vec![256, 257, 258]);
+    let dir = temp_dir("tok-eos-union");
+    let mut cfg_json = tiny_config("qwen2", "Qwen2ForCausalLM");
+    cfg_json["eos_token_id"] = json!([257, 258]);
+    write_file(
+        &dir,
+        "config.json",
+        serde_json::to_string(&cfg_json).unwrap().as_bytes(),
+    );
+    write_file(&dir, "tokenizer.json", &tok_json);
+    write_file(&dir, "tokenizer_config.json", br#"{"eos_token":"</s>"}"#);
+    write_file(
+        &dir,
+        "generation_config.json",
+        br#"{"eos_token_id": [256, 257]}"#,
+    );
+    let cfg = load_config(&dir).unwrap();
+    let synth = loki_formats::hf::tokenizer::synthesize_tokenizer(&dir, &cfg).unwrap();
+    let eos = synth
+        .metadata
+        .get("tokenizer.ggml.eos_token_id")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect::<Vec<_>>();
+    assert_eq!(eos, vec![256, 257, 258]);
+    let tok = tokenizer_from_metadata(synth.metadata);
+    assert_eq!(tok.eos_token_ids(), &[256, 257, 258]);
+    assert_eq!(tok.eos_token_id(), Some(256));
+    for id in [256u32, 257, 258] {
+        assert_eq!(tok.token_type(id), Some(3));
+    }
+    // Single EOS stays a scalar metadata value.
+    let dir2 = temp_dir("tok-eos-single");
+    let mut cfg2 = tiny_config("qwen2", "Qwen2ForCausalLM");
+    cfg2["eos_token_id"] = json!(256);
+    write_file(
+        &dir2,
+        "config.json",
+        serde_json::to_string(&cfg2).unwrap().as_bytes(),
+    );
+    write_file(&dir2, "tokenizer.json", &tok_json);
+    write_file(&dir2, "tokenizer_config.json", br#"{"eos_token":"</s>"}"#);
+    let cfg2 = load_config(&dir2).unwrap();
+    let synth2 = loki_formats::hf::tokenizer::synthesize_tokenizer(&dir2, &cfg2).unwrap();
+    assert_eq!(
+        synth2
+            .metadata
+            .get("tokenizer.ggml.eos_token_id")
+            .and_then(|v| v.as_u64()),
+        Some(256)
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn tokenizer_json_size_and_merge_count_caps() {
+    // Oversized tokenizer.json is rejected from its file size before reading.
+    let dir = temp_dir("tok-json-too-big");
+    write_file(
+        &dir,
+        "config.json",
+        serde_json::to_string(&tiny_config("llama", "LlamaForCausalLM"))
+            .unwrap()
+            .as_bytes(),
+    );
+    let path = dir.join("tokenizer.json");
+    let f = fs::File::create(&path).unwrap();
+    f.set_len(loki_formats::hf::tokenizer::MAX_TOKENIZER_JSON_BYTES + 1)
+        .unwrap();
+    drop(f);
+    let cfg = load_config(&dir).unwrap();
+    let err = loki_formats::hf::tokenizer::synthesize_tokenizer(&dir, &cfg).unwrap_err();
+    assert!(matches!(err, FormatError::Limits { .. }), "{err:?}");
+    assert!(err.to_string().contains("tokenizer.json"), "{err}");
+    let _ = fs::remove_dir_all(&dir);
+
+    // Oversized auxiliary JSON (tokenizer_config.json) is capped too.
+    let dir = temp_dir("tok-cfg-too-big");
+    write_file(
+        &dir,
+        "config.json",
+        serde_json::to_string(&tiny_config("llama", "LlamaForCausalLM"))
+            .unwrap()
+            .as_bytes(),
+    );
+    let (tok_json, _) = tiny_bpe_tokenizer_json(&[], &[], byte_level_pre_tokenizer());
+    write_file(&dir, "tokenizer.json", &tok_json);
+    let path = dir.join("tokenizer_config.json");
+    let f = fs::File::create(&path).unwrap();
+    f.set_len(loki_formats::hf::tokenizer::MAX_TOKENIZER_AUX_BYTES + 1)
+        .unwrap();
+    drop(f);
+    let cfg = load_config(&dir).unwrap();
+    let err = loki_formats::hf::tokenizer::synthesize_tokenizer(&dir, &cfg).unwrap_err();
+    assert!(matches!(err, FormatError::Limits { .. }), "{err:?}");
+    assert!(err.to_string().contains("tokenizer_config.json"), "{err}");
+    let _ = fs::remove_dir_all(&dir);
+
+    // Merge count over the cap is rejected before per-merge validation.
+    let merge_count = loki_formats::hf::tokenizer::MAX_MERGES + 1;
+    let mut doc = String::from(
+        r#"{"pre_tokenizer":{"type":"ByteLevel","use_regex":true},"model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":["#,
+    );
+    doc.push_str(&vec!["\"a b\""; merge_count].join(","));
+    doc.push_str("]}}");
+    let dir = temp_dir("tok-too-many-merges");
+    write_file(
+        &dir,
+        "config.json",
+        serde_json::to_string(&tiny_config("llama", "LlamaForCausalLM"))
+            .unwrap()
+            .as_bytes(),
+    );
+    write_file(&dir, "tokenizer.json", doc.as_bytes());
+    let cfg = load_config(&dir).unwrap();
+    let err = loki_formats::hf::tokenizer::synthesize_tokenizer(&dir, &cfg).unwrap_err();
+    assert!(matches!(err, FormatError::Limits { .. }), "{err:?}");
+    assert!(err.to_string().contains("merges"), "{err}");
     let _ = fs::remove_dir_all(&dir);
 }

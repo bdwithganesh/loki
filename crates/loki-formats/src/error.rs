@@ -65,7 +65,8 @@ pub enum FormatError {
     MissingTensor(String),
     #[error(
         "materialization of {needed} bytes exceeds the maximum of {budget} bytes; \
-         pass --max-materialize-mib with a larger budget or run `loki convert <src> -o model.gguf`"
+         increase --max-materialize-mib (or LOKI_MAX_MATERIALIZE_MIB) for direct loading \
+         (the planned `loki convert` command is not yet available)"
     )]
     MaterializationRequired { needed: u64, budget: u64 },
     #[error("limit exceeded: {what} (limit {limit})")]

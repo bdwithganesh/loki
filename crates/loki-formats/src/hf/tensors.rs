@@ -727,6 +727,13 @@ pub fn plan_tensors(cfg: &HfConfig, model: &SafeTensorsModel) -> Result<TensorPl
                 .iter()
                 .any(|k| lm.contains_key(*k));
             if has_fused_qwen {
+                if lm.contains_key("mlp.experts.gate_up_proj.weight")
+                    && lm.contains_key("mlp.experts.gate_up_proj")
+                {
+                    return Err(layout_err(format!(
+                        "layer {l}: both 'mlp.experts.gate_up_proj' and 'mlp.experts.gate_up_proj.weight' are present"
+                    )));
+                }
                 if lm.contains_key("mlp.experts.gate_proj.weight")
                     || lm.contains_key("mlp.experts.up_proj.weight")
                 {
@@ -752,11 +759,24 @@ pub fn plan_tensors(cfg: &HfConfig, model: &SafeTensorsModel) -> Result<TensorPl
                 )?;
                 planned.push(gate);
                 planned.push(up);
-                // Fused gate_up_proj must still supply down experts (per-expert
-                // tensors or one stacked 3-D tensor).
-                let down_stacked_key = "mlp.experts.down_proj.weight";
-                let down_plan = if lm.contains_key(down_stacked_key) {
-                    let src = lm.remove(down_stacked_key).unwrap();
+                // Fused gate_up_proj must still supply down experts: a stacked
+                // 3-D tensor named `down_proj` or `down_proj.weight` (newer
+                // Transformers/VeOmni-style raw parameters omit `.weight`), or
+                // per-expert `experts.{e}.down_proj.weight` tensors.
+                let has_down_weight = lm.contains_key("mlp.experts.down_proj.weight");
+                let has_down_raw = lm.contains_key("mlp.experts.down_proj");
+                if has_down_weight && has_down_raw {
+                    return Err(layout_err(format!(
+                        "layer {l}: both 'mlp.experts.down_proj' and 'mlp.experts.down_proj.weight' are present"
+                    )));
+                }
+                let down_plan = if has_down_weight || has_down_raw {
+                    let key = if has_down_weight {
+                        "mlp.experts.down_proj.weight"
+                    } else {
+                        "mlp.experts.down_proj"
+                    };
+                    let src = lm.remove(key).expect("checked presence");
                     plan_stacked_3d(
                         model,
                         &src,

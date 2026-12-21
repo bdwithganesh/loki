@@ -43,8 +43,12 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   for `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe` and `mixtral` by synthesizing a read-only
   **virtual GGUF view** (dense weights are zero-copy mmap slices; non-adjacent MoE expert stacking
   and fused `gate_up_proj` splits materialize within `--max-materialize-mib`, default 16 GiB).
-  GPTQ/AWQ/FP8/bitsandbytes checkpoints, sliding-window attention, non-linear/yarn RoPE scaling,
-  shared experts and non-SiLU activations are rejected clearly. **`loki inspect <file|dir> [--json]`**
+  Real per-expert-interleaved Qwen3-MoE/Mixtral checkpoints do not coalesce zero-copy: their
+  expert stacks are materialized within the budget (the default 16 GiB may reject large
+  checkpoints; raise the budget or use the planned `loki convert` path once available).
+  GPTQ/AWQ/FP8/bitsandbytes checkpoints, sliding-window attention, RoPE scaling other than
+  linear/yarn, shared experts and non-SiLU activations are rejected clearly.
+  **`loki inspect <file|dir> [--json]`**
   summarizes GGUF, SafeTensors and HF directories without loading weights; `run`/`chat`/`bench`/
   `serve`/`info`/`tokenize` accept files or directories. PyTorch `.bin`, legacy-v3 containers, old
   GGML and ONNX are detected only and planned for later phases — see
@@ -295,7 +299,7 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 673 unit/integration + 2 doctests = 675 tests (2 ignored helpers; qwen4exp real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (99 skip lines)
+cargo test --workspace          # 684 unit/integration + 2 doctests = 686 tests (2 ignored helpers; qwen4exp real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (100 skip lines)
 LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior
 cargo build --release -p loki-cli
 ```

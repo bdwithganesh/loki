@@ -345,6 +345,40 @@ fn architecture_of_reads_headers_only() {
     fs::create_dir_all(&bad_cfg).unwrap();
     write_file(&bad_cfg, "config.json", b"{not json");
     assert!(architecture_of(&bad_cfg).is_none());
-
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn missing_explicit_gguf_keeps_gguf_io_error() {
+    let dir = temp_dir("open-missing-gguf");
+    let missing = dir.join("missing.gguf");
+    match open_model(&missing).unwrap_err() {
+        FormatError::Gguf(loki_gguf::GgufError::Io(_)) => {}
+        other => panic!("expected Gguf(Io) for missing .gguf, got {other:?}"),
+    }
+    match inspect(&missing).unwrap_err() {
+        FormatError::Gguf(loki_gguf::GgufError::Io(_)) => {}
+        other => panic!("expected Gguf(Io) from inspect(missing .gguf), got {other:?}"),
+    }
+    // Non-GGUF missing paths still use the format-layer I/O error.
+    match open_model(&dir.join("missing.safetensors")).unwrap_err() {
+        FormatError::Io(_) => {}
+        other => panic!("expected FormatError::Io, got {other:?}"),
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn materialization_hints_point_to_planned_convert() {
+    let msg = FormatError::MaterializationRequired {
+        needed: 4096,
+        budget: 1024,
+    }
+    .to_string();
+    assert!(msg.contains("--max-materialize-mib"), "{msg}");
+    assert!(
+        msg.contains("planned") && msg.contains("not yet available"),
+        "{msg}"
+    );
+    assert!(!msg.contains("run `loki convert"), "{msg}");
 }

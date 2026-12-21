@@ -523,6 +523,7 @@ pub fn write_tiny_qwen3moe_interleaved(tag: &str) -> (PathBuf, u64) {
     cfg["num_experts"] = json!(4);
     cfg["num_experts_per_tok"] = json!(2);
     cfg["moe_intermediate_size"] = json!(8);
+    cfg["norm_topk_prob"] = json!(true);
     cfg["eos_token_id"] = json!(256);
     write_file(
         &dir,

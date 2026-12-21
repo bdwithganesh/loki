@@ -85,14 +85,65 @@ A non-null `sliding_window` is treated as inert when `use_sliding_window: false`
   (clear config/tokenizer diagnostics); `GgufStreamBuilder` is included in M0 as the blueprint
   lists; SafeTensors reader accepts unsupported-for-load dtypes for inspection and rejects them
   at mapping; `GgufFile::from_virtual` requires non-empty `general.architecture`.
-- **Current verification:** `cargo test --workspace` = **675 passed, 0 failed, 2 ignored**
-  (673 unit/integration + 2 `loki-io` doctests; 2 ignored helpers; RTX 4080 adapter present with
-  zero skip lines); with `LOKI_GPU_ADAPTER=__no_such_adapter__` the same 675 pass and GPU tests
-  skip cleanly. New tests: `loki-gguf` +10 (virtual backing + stream builder, 84 lib passed + 1
-  ignored microbenchmark), `loki-formats` 25 (12 `hf_mapping`, 4 `inspect`, 9 `safetensors`),
-  `loki-engine/tests/formats.rs` 9 parity tests, `loki-cli/tests/formats_cli.rs` 2 tests;
-  existing 629-test baseline preserved. Deferred to later phases: PyTorch `.bin` (M3), legacy-v3
-  container + `qwen4exp` mapping (M4), `loki convert` + old GGML/ONNX inspect (M5).
+- **Audit hardening (independent review of the Phase A commit):**
+  - H1: CLI `--max-materialize-mib` is converted MiB→bytes exactly once by the checked parser
+    (the runtime no longer multiplies again); overflow values are rejected instead of wrapping.
+    `loki-cli` tests use an interleaved Qwen3-MoE fixture requiring ~1.125 MiB of expert
+    stacking: `--max-materialize-mib 1` fails with `MaterializationRequired` (no output on
+    `run`), `2` succeeds, `0` fails, and huge MiB values are rejected by the parser.
+  - H2: Hugging Face vocabulary padding — when `tokenizer.vocab_size < config.vocab_size`
+    (Qwen2.5-style), tokenizer synthesis pads `tokenizer.ggml.tokens` with `[PAD{id}]` and
+    `tokenizer.ggml.token_type` with UNUSED (5) (SentencePiece `scores` with `0.0`) up to
+    `vocab_size`, with a warning; a tokenizer larger than config still errors. Tests cover
+    padded dense fixtures (load/inspect/encode, UNUSED ids never encoded) and SentencePiece
+    score padding.
+  - H3: fused Qwen3MoE `gate_up_proj` accepts raw `mlp.experts.down_proj` (no `.weight` suffix)
+    as well as `down_proj.weight`, and rejects both being present (likewise duplicate
+    `gate_up_proj`/`gate_up_proj.weight`).
+  - M1: YaRN synthesis follows HF `_compute_yarn_parameters`: explicit `attention_factor` wins;
+    when absent and both `mscale`/`mscale_all_dim` are truthy the factor is
+    `get_mscale(factor,mscale)/get_mscale(factor,mscale_all_dim)`; otherwise the paper default
+    `1 + 0.1*ln(factor)` (factor 4 → 1.138629...) is emitted as `rope.scaling.attn_factor`.
+    `rope_scaling.truncate=false` is rejected (engine always truncates the correction range).
+  - M2: Qwen3MoE requires `norm_topk_prob: true` (missing/false rejected) because the engine
+    always renormalizes selected top-k expert weights; Mixtral is unaffected.
+  - M3: EOS ids are the deduplicated union of tokenizer_config EOS tokens, `config.json`
+    `eos_token_id` (int/list) and `generation_config.json` `eos_token_id` (int/list), emitted as
+    a scalar or array in `tokenizer.ggml.eos_token_id`; engine generation already stops on all
+    tokenizer EOS ids. Tests stop on each of the three sources.
+  - L1: `GgufStreamBuilder` becomes permanently failed/poisoned after any error (validation,
+    partial header write, chunk iterator error, size mismatch, failed `finish`); retries and
+    `finish` return errors and emit no extra bytes.
+  - L2: `tokenizer.json` capped at 64 MiB, `tokenizer.model` at 256 MiB, sidecar JSON at 16 MiB
+    (checked before and during bounded reads), merges capped at 1,000,000, and token/vocabulary/
+    added-token counts bounded; oversized fixtures reject with `Limits`.
+  - L3: materialization/inspection hints refer to raising `--max-materialize-mib` and the
+    planned (not yet available) `loki convert` command rather than suggesting it can be run.
+  - L4: explicit `.gguf` paths bypass format detection in `open_model_with`/`inspect` so missing,
+    unreadable and malformed GGUF files keep their existing `GgufError` variants (missing
+    `.gguf` → `EngineError::Gguf(Io)`); non-GGUF missing paths still report format-layer I/O.
+  - L5: virtual GGUF fingerprints exclude `cfg.name` and the `general.name` metadata entry, so
+    renaming a self-contained Hugging Face directory keeps the same fingerprint and slot-cache
+    snapshot identity (display name still follows the directory basename); contiguous GGUF
+    fingerprints are unchanged. Unit test covers virtual vs contiguous; an engine integration
+    test renames an HF directory with autosave enabled and restores prompt cache tokens from the
+    same snapshot file.
+  - Docs: `README.md`/`docs/MODEL_FORMATS.md` state explicitly that real per-expert-interleaved
+    Qwen3-MoE/Mixtral checkpoints do not coalesce zero-copy and materialize expert stacks within
+    the budget (default 16 GiB may reject large ones until conversion is available). An
+    adapter-gated small dense virtual-GGUF GPU parity test was added (skips cleanly when no
+    adapter is present).
+- **Current verification:** `cargo test --workspace` = **686 passed, 0 failed, 2 ignored**
+  (684 unit/integration + 2 `loki-io` doctests; 2 ignored helpers; RTX 4080 adapter present with
+  zero skip lines); with `LOKI_GPU_ADAPTER=__no_such_adapter__` the same 686 pass and GPU tests
+  skip cleanly. Test counts: `loki-gguf` 85 lib passed + 1 ignored microbenchmark (+1 stream
+  poison test; +10 over the pre-formats baseline), `loki-formats` 30 (15 `hf_mapping`, 6
+  `inspect`, 9 `safetensors`), `loki-engine` lib 390 passed + 1 ignored (+1 fingerprint unit
+  test), `loki-engine/tests/formats.rs` 12 (incl. padded-vocab/multi-EOS, renamed-directory
+  cache identity, adapter-gated GPU virtual parity), `loki-cli/tests/formats_cli.rs` 3 (incl.
+  interleaved MoE materialization budget), existing crates unchanged. Deferred to later phases:
+  PyTorch `.bin` (M3), legacy-v3 container + `qwen4exp` mapping (M4), `loki convert` + old
+  GGML/ONNX inspect (M5).
 
 
 ## Architecture support

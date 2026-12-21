@@ -84,6 +84,25 @@ pub fn open_model(path: &Path) -> Result<OpenedModel, FormatError> {
 /// GGUF inputs always go through [`GgufFile::open`] so existing parsing,
 /// validation and error behavior are unchanged.
 pub fn open_model_with(path: &Path, opts: &OpenOptions) -> Result<OpenedModel, FormatError> {
+    // Explicit `.gguf` paths go straight to the native GGUF reader so missing,
+    // unreadable and malformed GGUF files keep their existing `GgufError`
+    // variants (instead of surfacing a format-layer I/O error from detection).
+    let is_gguf_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    if is_gguf_ext {
+        let gguf = GgufFile::open(path)?;
+        let source_bytes = gguf.file_len();
+        return Ok(OpenedModel {
+            gguf,
+            format: ModelFormat::Gguf,
+            is_dir: false,
+            source_bytes,
+            materialized_bytes: 0,
+            warnings: Vec::new(),
+        });
+    }
     let detection = detect_format(path)?;
     match detection.format {
         ModelFormat::Gguf => {

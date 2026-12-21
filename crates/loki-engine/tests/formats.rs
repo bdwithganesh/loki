@@ -615,6 +615,7 @@ fn build_models(f: &Fixture, tag: &str) -> (PathBuf, PathBuf, Vec<HfTensor>) {
             cfg["moe_intermediate_size"] = json!(FFE);
             cfg["num_experts"] = json!(N_EXPERT);
             cfg["num_experts_per_tok"] = json!(TOP_K);
+            cfg["norm_topk_prob"] = json!(true);
         }
         Some(MoeKind::Mixtral) => {
             cfg["intermediate_size"] = json!(FFE);
@@ -1131,6 +1132,20 @@ fn engine_load_preserves_gguf_errors_and_surfaces_format_errors() {
         Ok(_) => panic!("malformed GGUF unexpectedly loaded"),
     }
 
+    // Missing `.gguf` keeps EngineError::Gguf(Io), not Format(Io).
+    let missing_gguf = root.join("missing.gguf");
+    match Engine::load(&missing_gguf, engine_options(None)) {
+        Err(EngineError::Gguf(loki_gguf::GgufError::Io(_))) => {}
+        Err(other) => panic!("expected EngineError::Gguf(Io), got {other:?}"),
+        Ok(_) => panic!("missing GGUF unexpectedly loaded"),
+    }
+    // Non-GGUF missing paths surface the format-layer I/O error.
+    match Engine::load(&root.join("missing.safetensors"), engine_options(None)) {
+        Err(EngineError::Format(FormatError::Io(_))) => {}
+        Err(other) => panic!("expected EngineError::Format(Io), got {other:?}"),
+        Ok(_) => panic!("missing SafeTensors unexpectedly loaded"),
+    }
+
     // Truncated `.gguf` keeps EngineError::Gguf(UnexpectedEof).
     let f = Fixture {
         arch: "llama",
@@ -1180,4 +1195,389 @@ fn engine_load_preserves_gguf_errors_and_surfaces_format_errors() {
     }
 
     let _ = fs::remove_dir_all(&root);
+}
+
+fn hf_tensor_f32(name: &str, shape: &[u64], vals: &[f32]) -> HfTensor {
+    assert_eq!(
+        vals.len() as u64,
+        shape.iter().product::<u64>(),
+        "shape mismatch for {name}"
+    );
+    HfTensor {
+        name: name.to_string(),
+        shape: shape.to_vec(),
+        data: Dtype::F32.encode(vals),
+    }
+}
+
+/// Minimal controlled Qwen2 HF directory whose output head only scores
+/// `eos_target` (logit ~40 vs 0 for every other row). The tokenizer has 259
+/// real tokens, while config/embeddings have 261 rows (2 padded UNUSED rows),
+/// and EOS ids come from tokenizer_config (256), config (258) and
+/// generation_config (257).
+fn write_controlled_qwen2_dir(root: &Path, name: &str, eos_target: u32) -> PathBuf {
+    const E: usize = 16;
+    const V: usize = 261;
+    let dir = root.join(name);
+    fs::create_dir_all(&dir).unwrap();
+    let cfg = json!({
+        "model_type": "qwen2",
+        "architectures": ["Qwen2ForCausalLM"],
+        "_name_or_path": "controlled",
+        "hidden_size": E,
+        "intermediate_size": 16,
+        "num_hidden_layers": 1,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 8,
+        "vocab_size": V,
+        "max_position_embeddings": 64,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 10000.0,
+        "tie_word_embeddings": false,
+        "bos_token_id": null,
+        "eos_token_id": 258,
+        "pad_token_id": null,
+    });
+    fs::write(
+        dir.join("config.json"),
+        serde_json::to_vec_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+    let mut vocab = serde_json::Map::new();
+    for (i, tok) in gpt2_tokens().iter().enumerate() {
+        vocab.insert(tok.clone(), json!(i));
+    }
+    for (id, tok) in [(256u32, "</s>"), (257, "<|im_start|>"), (258, "<|im_end|>")] {
+        vocab.insert(tok.to_string(), json!(id));
+    }
+    let added: Vec<Json> = [(256u32, "</s>"), (257, "<|im_start|>"), (258, "<|im_end|>")]
+        .iter()
+        .map(|(id, content)| json!({"id": id, "content": content, "special": true}))
+        .collect();
+    let tok_json = json!({
+        "version": "1.0",
+        "added_tokens": added,
+        "normalizer": null,
+        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+        "post_processor": null,
+        "decoder": {"type": "ByteLevel"},
+        "model": {
+            "type": "BPE",
+            "dropout": null,
+            "unk_token": null,
+            "continuing_subword_prefix": null,
+            "end_of_word_suffix": null,
+            "fuse_unk": false,
+            "byte_fallback": false,
+            "ignore_merges": false,
+            "vocab": Json::Object(vocab),
+            "merges": [],
+        },
+    });
+    fs::write(
+        dir.join("tokenizer.json"),
+        serde_json::to_vec(&tok_json).unwrap(),
+    )
+    .unwrap();
+    let tok_cfg = json!({
+        "bos_token": null,
+        "eos_token": "</s>",
+        "pad_token": null,
+        "unk_token": null,
+        "add_bos_token": false,
+        "add_eos_token": false,
+        "chat_template": CHAT_TEMPLATE,
+    });
+    fs::write(
+        dir.join("tokenizer_config.json"),
+        serde_json::to_vec(&tok_cfg).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("generation_config.json"),
+        br#"{"eos_token_id": [257]}"#,
+    )
+    .unwrap();
+
+    let mut embed = vec![0.0f32; V * E];
+    for row in embed.chunks_exact_mut(E) {
+        row[0] = 1.0;
+    }
+    let mut lm = vec![0.0f32; V * E];
+    lm[eos_target as usize * E] = 10.0;
+    let zeros = |n: usize| vec![0.0f32; n];
+    let ones = vec![1.0f32; E];
+    let tensors = vec![
+        hf_tensor_f32("model.embed_tokens.weight", &[V as u64, E as u64], &embed),
+        hf_tensor_f32("model.norm.weight", &[E as u64], &ones),
+        hf_tensor_f32("lm_head.weight", &[V as u64, E as u64], &lm),
+        hf_tensor_f32("model.layers.0.input_layernorm.weight", &[E as u64], &ones),
+        hf_tensor_f32(
+            "model.layers.0.post_attention_layernorm.weight",
+            &[E as u64],
+            &ones,
+        ),
+        hf_tensor_f32(
+            "model.layers.0.self_attn.q_proj.weight",
+            &[16, 16],
+            &zeros(16 * 16),
+        ),
+        hf_tensor_f32(
+            "model.layers.0.self_attn.k_proj.weight",
+            &[8, 16],
+            &zeros(8 * 16),
+        ),
+        hf_tensor_f32(
+            "model.layers.0.self_attn.v_proj.weight",
+            &[8, 16],
+            &zeros(8 * 16),
+        ),
+        hf_tensor_f32(
+            "model.layers.0.self_attn.o_proj.weight",
+            &[16, 16],
+            &zeros(16 * 16),
+        ),
+        hf_tensor_f32(
+            "model.layers.0.mlp.gate_proj.weight",
+            &[16, 16],
+            &zeros(16 * 16),
+        ),
+        hf_tensor_f32(
+            "model.layers.0.mlp.up_proj.weight",
+            &[16, 16],
+            &zeros(16 * 16),
+        ),
+        hf_tensor_f32(
+            "model.layers.0.mlp.down_proj.weight",
+            &[16, 16],
+            &zeros(16 * 16),
+        ),
+    ];
+    write_safetensors_file(&dir.join("model.safetensors"), &tensors, Dtype::F32);
+    dir
+}
+
+#[test]
+fn controlled_padded_vocab_stops_on_all_eos_sources() {
+    let root = temp_dir("padded-eos");
+    // Union order: tokenizer_config (</s>=256), config.json (258),
+    // generation_config.json (257).
+    let expected_order = vec![256u32, 258, 257];
+    for (tag, eos_target) in [("eos-tc", 256u32), ("eos-config", 258), ("eos-gen", 257)] {
+        let dir = write_controlled_qwen2_dir(&root, tag, eos_target);
+        let engine = Engine::load(&dir, engine_options(None)).unwrap();
+        let info = engine.info();
+        assert_eq!(info.format, "hf-dir");
+        assert_eq!(info.n_vocab, 261);
+        assert!(
+            info.warnings
+                .iter()
+                .any(|w| w.contains("padded") && w.contains("[PAD")),
+            "{:?}",
+            info.warnings
+        );
+        assert_eq!(engine.tokenizer().vocab_size(), 261);
+        assert_eq!(engine.tokenizer().eos_token_ids(), &expected_order[..]);
+        for id in [259u32, 260] {
+            assert_eq!(engine.tokenizer().token_type(id), Some(5));
+            let expected = format!("[PAD{id}]");
+            assert_eq!(engine.tokenizer().token(id), Some(expected.as_str()));
+            assert!(!engine.tokenizer().is_special(id));
+        }
+        let prompt = "hello".to_string();
+        let ids = engine.tokenizer().encode_raw(&prompt);
+        assert!(!ids.is_empty());
+        assert!(ids.iter().all(|&id| id < 259), "{ids:?}");
+        let req = GenerateRequest {
+            prompt,
+            prompt_tokens: Some(ids),
+            params: SamplingParams {
+                max_tokens: 4,
+                temperature: 0.0,
+                ignore_eos: false,
+                ..SamplingParams::default()
+            },
+            parse_reasoning: false,
+            json_constraint: None,
+            logit_bias: Vec::new(),
+            logprobs: None,
+        };
+        let out = engine.generate(&req, None, |_| {}).unwrap();
+        assert!(
+            out.tokens.is_empty(),
+            "{tag}: expected first-token EOS {eos_target}, got tokens {:?}",
+            out.tokens
+        );
+        assert_eq!(out.finish_reason.as_str(), "stop", "{tag}");
+        assert_eq!(out.content, "", "{tag}");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn simple_request(engine: &Engine) -> GenerateRequest {
+    let prompt = "hello world".to_string();
+    let ids = engine.tokenizer().encode_raw(&prompt);
+    GenerateRequest {
+        prompt,
+        prompt_tokens: Some(ids),
+        params: SamplingParams {
+            max_tokens: 5,
+            temperature: 0.0,
+            ignore_eos: true,
+            ..SamplingParams::default()
+        },
+        parse_reasoning: false,
+        json_constraint: None,
+        logit_bias: Vec::new(),
+        logprobs: None,
+    }
+}
+
+#[test]
+fn renamed_hf_directory_keeps_slot_cache_identity() {
+    let f = Fixture {
+        arch: "qwen2",
+        model_type: "qwen2",
+        class: "Qwen2ForCausalLM",
+        pre: "qwen2",
+        pre_json: qwen2_pre(),
+        dtype: Dtype::F32,
+        qkv_bias: true,
+        qk_norm: false,
+        moe: None,
+        tie: false,
+    };
+    let (_gg, hf_dir, _tensors) = build_models(&f, "rename-fp");
+    let root = hf_dir.parent().unwrap().to_path_buf();
+    // Remove _name_or_path so the display name falls back to the dir basename.
+    let cfg_path = hf_dir.join("config.json");
+    let mut cfg: Json = serde_json::from_slice(&fs::read(&cfg_path).unwrap()).unwrap();
+    cfg.as_object_mut().unwrap().remove("_name_or_path");
+    fs::write(&cfg_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let cache_dir = root.join("cache");
+    let mut opts = engine_options(None);
+    opts.prompt_cache = true;
+    opts.prompt_cache_dir = Some(cache_dir.clone());
+
+    let engine1 = Engine::load(&hf_dir, opts.clone()).unwrap();
+    let old_name = hf_dir.file_name().unwrap().to_str().unwrap().to_string();
+    assert_eq!(engine1.info().name, old_name);
+    let out1 = engine1
+        .generate(&simple_request(&engine1), None, |_| {})
+        .unwrap();
+    engine1.flush_persistence().unwrap();
+    assert!(
+        engine1.persistence_warnings().is_empty(),
+        "{:?}",
+        engine1.persistence_warnings()
+    );
+    drop(engine1);
+
+    let list_snapshots = || -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(&cache_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.ends_with(".lokikv"))
+            .collect();
+        v.sort();
+        v
+    };
+    let before = list_snapshots();
+    assert_eq!(before.len(), 1, "{before:?}");
+
+    let renamed = root.join("renamed-hf-directory");
+    fs::rename(&hf_dir, &renamed).unwrap();
+    let engine2 = Engine::load(&renamed, opts).unwrap();
+    assert_eq!(engine2.info().name, "renamed-hf-directory");
+    assert_ne!(engine2.info().name, old_name);
+    let out2 = engine2
+        .generate(&simple_request(&engine2), None, |_| {})
+        .unwrap();
+    engine2.flush_persistence().unwrap();
+    assert!(
+        engine2.persistence_warnings().is_empty(),
+        "{:?}",
+        engine2.persistence_warnings()
+    );
+    let after = list_snapshots();
+    assert_eq!(
+        after, before,
+        "renaming the HF directory must keep the same fingerprint/snapshot file"
+    );
+    assert_eq!(out2.tokens, out1.tokens);
+    assert!(
+        out2.stats.cached_prompt_tokens > 0,
+        "restored snapshot should supply cached prompt tokens: {:?}",
+        out2.stats
+    );
+    drop(engine2);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_virtual_gguf_matches_gguf_for_dense_hf_dir() {
+    if loki_engine::gpu_headless::open().is_none() {
+        eprintln!(
+            "skipping gpu_virtual_gguf_matches_gguf_for_dense_hf_dir: no usable wgpu adapter"
+        );
+        return;
+    }
+    let f = Fixture {
+        arch: "qwen2",
+        model_type: "qwen2",
+        class: "Qwen2ForCausalLM",
+        pre: "qwen2",
+        pre_json: qwen2_pre(),
+        dtype: Dtype::F32,
+        qkv_bias: true,
+        qk_norm: false,
+        moe: None,
+        tie: false,
+    };
+    let (gguf_path, hf_dir, _tensors) = build_models(&f, "gpu-virtual");
+    let mut opts = engine_options(None);
+    opts.device = Device::Gpu;
+    opts.gpu_layers = GpuLayers::All;
+    opts.gpu_weights = GpuWeightFormat::F16;
+    let gg = Engine::load(&gguf_path, opts.clone()).unwrap();
+    let hf = Engine::load(&hf_dir, opts).unwrap();
+    assert_eq!(hf.info().format, "hf-dir");
+    assert_eq!(gg.info().backend, hf.info().backend);
+    assert!(
+        hf.info().backend.starts_with("gpu:"),
+        "expected GPU backend, got {}",
+        hf.info().backend
+    );
+    let messages = [ChatMessage::new("user", "hello world")];
+    let chat_opts = ChatOptions {
+        add_generation_prompt: true,
+        ..ChatOptions::default()
+    };
+    let rendered = gg.render_chat(&messages, &chat_opts).unwrap();
+    assert_eq!(rendered, hf.render_chat(&messages, &chat_opts).unwrap());
+    let ids = gg.tokenizer().encode_raw(&rendered);
+    let out_gg = gg
+        .generate(&chat_request(rendered.clone(), ids.clone()), None, |_| {})
+        .unwrap();
+    let out_hf = hf
+        .generate(&chat_request(rendered, ids), None, |_| {})
+        .unwrap();
+    assert_eq!(out_gg.tokens, out_hf.tokens);
+    assert_eq!(out_gg.content, out_hf.content);
+    assert_eq!(out_gg.token_logprobs.len(), out_hf.token_logprobs.len());
+    for (a, b) in out_gg.token_logprobs.iter().zip(&out_hf.token_logprobs) {
+        assert_eq!(a.token_id, b.token_id);
+        assert_eq!(a.logprob.to_bits(), b.logprob.to_bits());
+        assert_eq!(a.top.len(), b.top.len());
+        for (ta, tb) in a.top.iter().zip(&b.top) {
+            assert_eq!(ta.token_id, tb.token_id);
+            assert_eq!(ta.logprob.to_bits(), tb.logprob.to_bits());
+        }
+    }
+    drop(gg);
+    drop(hf);
+    cleanup(&gguf_path, &hf_dir);
 }

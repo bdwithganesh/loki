@@ -80,8 +80,15 @@ path → detect_format
 - **Hard budget.** Planned copies are summed before copying. If
   `materialized_bytes > max_materialize_bytes` the load fails with
   `MaterializationRequired { needed, budget }` and a hint to raise
-  `--max-materialize-mib` or convert to GGUF in a later phase. The default budget
-  is 16 GiB.
+  `--max-materialize-mib` (the planned `loki convert` command is not yet available). The default
+  budget is 16 GiB. The CLI parses the MiB value once with checked overflow arithmetic, so huge
+  values are rejected instead of wrapping.
+  **Real-checkpoint note:** per-expert-interleaved Qwen3-MoE and Mixtral checkpoints store
+  `experts.{e}.{proj}` tensors interleaved per expert (not grouped by projection), so expert
+  ranges are not adjacent and do not coalesce zero-copy; their gate/up/down stacks are
+  materialized within the budget. Large BF16 MoE checkpoints can therefore exceed the default
+  16 GiB and be rejected with `MaterializationRequired` (raise `--max-materialize-mib` or use the
+  planned conversion path once available).
 - **Virtual view invariants.** `GgufFile::is_virtual() == true`, `version() == 3`,
   `alignment() == 1`, `data_offset() == 0`, `file_len()` is the sum of backing
   buffer bytes, and `TensorInfo.offset` is the segment index. All accessors
@@ -90,6 +97,11 @@ path → detect_format
 - **Fingerprints.** `Engine::load` uses the opened `source_bytes` (for GGUF this
   equals the file length) for slot-cache fingerprints; synthesized metadata
   includes `general.source_format = "safetensors"` to keep fingerprints stable.
+  For virtual GGUF views the fingerprint excludes the display name (`general.name`
+  metadata and the config name), so renaming a self-contained Hugging Face
+  directory — whose fallback display name is the directory basename — does not
+  change snapshot identity while `ModelInfo.name` still shows the directory
+  name. Contiguous GGUF fingerprints are unchanged (they still include the name).
   `/props` and `ModelInfo` report the source format.
 
 ## Hugging Face configuration mapping
@@ -128,11 +140,18 @@ Mapped fields: `hidden_size` → `embedding_length`, `num_hidden_layers` →
 - `yarn` → `rope.scaling.type = "yarn"`, `factor`,
   `original_context_length` (from `original_max_position_embeddings` or
   `max_position_embeddings`), `yarn_beta_fast`/`yarn_beta_slow`
-  (`beta_fast`/`beta_slow`, defaults 32/1), optional `attn_factor`
-  (`attention_factor`), and `yarn_log_multiplier` (`mscale`, default 1.0);
+  (`beta_fast`/`beta_slow`, defaults 32/1), and `yarn_log_multiplier` (`mscale`,
+  default 1.0). The emitted `attn_factor` follows Hugging Face
+  `_compute_yarn_parameters`: an explicit `attention_factor` wins; otherwise if
+  both `mscale` and `mscale_all_dim` are present and non-zero the factor is
+  `get_mscale(factor, mscale) / get_mscale(factor, mscale_all_dim)` where
+  `get_mscale(s, m) = 1 + 0.1*m*ln(s)` (1.0 for `s <= 1`); otherwise the paper
+  default `get_mscale(factor, 1) = 1 + 0.1*ln(factor)` is emitted (factor 4 →
+  1.138629...). `truncate: true` (default) is supported; `truncate: false` is
+  rejected because the engine always truncates the correction range;
+  `mscale`/`mscale_all_dim` must be finite and non-negative;
 - `llama3`, `dynamic`, `longrope`, `mrope`, `su` and unknown types are rejected
-  with clear errors; `mscale_all_dim != 0` is rejected because its semantics do
-  not match the engine's yarn log multiplier.
+  with clear errors.
 
 Explicit rejections (never silently ignored): `use_sliding_window: true`, or a
 non-null `sliding_window` without `use_sliding_window: false` (Qwen2.5-style
@@ -140,9 +159,13 @@ configs that carry a numeric window but explicitly disable it with
 `use_sliding_window: false` are accepted, since the window is inert);
 `hidden_act` other than `silu`; `mlp_bias: true`;
 `shared_expert_intermediate_size > 0`; `decoder_sparse_step != 1`;
-non-empty `mlp_only_layers`; experts declared for a dense architecture; and
+non-empty `mlp_only_layers`; `rope_scaling.truncate: false`; Qwen3MoE without
+`norm_topk_prob: true` (the engine always renormalizes selected top-k expert
+weights, so missing or false `norm_topk_prob` is rejected); experts declared
+for a dense architecture; and
 unknown/unsupported `model_type`/`architectures` (including DSpark draft
 components and Qwen4 Hugging Face checkpoints, each with a specific hint).
+Mixtral routing is unaffected (`norm_topk_prob` is not required there).
 `tie_word_embeddings: true` ignores a duplicate `lm_head.weight` (shape-checked)
 with a warning; a missing `lm_head.weight` ties the output head to the token
 embedding with a warning.
@@ -172,7 +195,12 @@ tensor.
 | Qwen3MoE `mlp.gate.weight` | `blk.l.ffn_gate_inp.weight` | `[E,H]` → `[H,E]` |
 | Qwen3MoE `mlp.experts.e.{gate,up,down}_proj.weight` | stacked `blk.l.ffn_{gate,up,down}_exps.weight` | `[H,ff,E]`, `[H,ff,E]`, `[ff,H,E]` |
 | Qwen3MoE stacked 3-D `mlp.experts.{gate,up,down}_proj.weight` | same stacked names (zero-copy) | `[E,ff,H]` → `[H,ff,E]`; `[E,H,ff]` → `[ff,H,E]` |
-| Qwen3MoE fused `mlp.experts.gate_up_proj(.weight)` (`[E,2*ff,H]`) + `mlp.experts.{e,}.down_proj` | gate/up split into `ffn_gate_exps`/`ffn_up_exps`; down stacked | `[H,ff,E]`, `[ff,H,E]` |
+| Qwen3MoE fused `mlp.experts.gate_up_proj(.weight)` (`[E,2*ff,H]`) + stacked `mlp.experts.down_proj(.weight)` (`[E,H,ff]`) or per-expert `mlp.experts.{e}.down_proj.weight` | gate/up split into `ffn_gate_exps`/`ffn_up_exps`; down stacked | `[H,ff,E]`, `[ff,H,E]` |
+
+Fused Qwen3MoE checkpoints may name the stacked expert parameters with or without
+a `.weight` suffix (Transformers v5 / raw-parameter style: `mlp.experts.gate_up_proj` and
+`mlp.experts.down_proj`). Both forms are accepted; providing both `down_proj` and
+`down_proj.weight` (or both `gate_up_proj` and `gate_up_proj.weight`) is rejected as ambiguous.
 | Mixtral `block_sparse_moe.gate.weight` | `blk.l.ffn_gate_inp.weight` | `[E,H]` → `[H,E]` |
 | Mixtral `block_sparse_moe.experts.e.{w1,w3,w2}.weight` | `ffn_{gate,up,down}_exps.weight` (w1=gate, w3=up, w2=down) | `[H,ff,E]`, `[H,ff,E]`, `[ff,H,E]` |
 
@@ -218,6 +246,23 @@ norms), matching GGUF conventions.
 Tokenizers are synthesized into `tokenizer.ggml.*` metadata and consumed by the
 existing `loki-tokenizer`:
 
+- **Padded vocabularies.** Hugging Face checkpoints may have more embedding/output rows
+  (`config.vocab_size`) than tokenizer vocabulary entries (e.g. Qwen2.5 sets `vocab_size`
+  larger than the tokenizer's 151,665 entries). Synthesis pads `tokenizer.ggml.tokens` with
+  `[PAD{id}]` entries and `tokenizer.ggml.token_type` with UNUSED (5) up to `vocab_size`
+  (SentencePiece scores are padded with `0.0`), so engine validation succeeds while UNUSED
+  tokens are excluded from merges/specials and encoding. A tokenizer larger than
+  `config.vocab_size` is still rejected with a clear error.
+- **Multiple EOS ids.** EOS ids are the deduplicated union, in deterministic order, of
+  tokenizer_config token strings, `config.json` `eos_token_id` (int or list), and
+  `generation_config.json` `eos_token_id` (int or list); all ids are stored in
+  `tokenizer.ggml.eos_token_id` (scalar for one, array for several) and all stop greedy
+  generation.
+- **Input limits.** `tokenizer.json` is capped at 64 MiB, SentencePiece `tokenizer.model` at
+  256 MiB, and sidecar JSON (`tokenizer_config.json`, `added_tokens.json`,
+  `generation_config.json`) at 16 MiB; token id/vocabulary and added-token counts are bounded
+  by 2,000,000 and merge rules by 1,000,000, with `Limits` errors before large allocations.
+
 1. `tokenizer.json` (byte-level BPE, `model.type == "BPE"`) — dense id space
    required (no gaps, collisions rejected), merges as `"a b"` or `[a, b]`,
    `added_tokens` with `CONTROL` (special) or `USER_DEFINED` (non-special)
@@ -240,10 +285,11 @@ existing `loki-tokenizer`:
 defaults `add_bos=true`), `added_tokens_decoder` and `chat_template`
 (string, `{name, template}` list preferring `default`, else the first).
 `added_tokens.json` extends the vocabulary; `generation_config.json`
-`eos_token_id` is an EOS fallback; `chat_template.jinja` is a template fallback.
-`bos_token_id`/`eos_token_id`/`pad_token_id` from `config.json` are fallbacks
-when `tokenizer_config.json` does not resolve a token string. Out-of-range ids
-are warned about and ignored.
+`eos_token_id` contributes to the EOS union as described above;
+`chat_template.jinja` is a template fallback.
+`bos_token_id`/`pad_token_id` from `config.json` are fallbacks when
+`tokenizer_config.json` does not resolve a token string. Out-of-range ids are
+warned about and ignored.
 
 ## Inspection (`loki inspect`)
 
@@ -265,9 +311,11 @@ would also be rejected if the architecture checked out).
 ## Limits and caveats
 
 - Materializing non-adjacent MoE experts or fused `gate_up_proj` tensors can
-  exceed RAM for large BF16 MoE checkpoints; the budget error points at the
-  future `loki convert` path (streaming GGUF writer is already in
-  `loki-gguf::GgufStreamBuilder`).
+  exceed RAM for large BF16 MoE checkpoints; the budget error points at raising
+  `--max-materialize-mib` and notes that the planned `loki convert` command is
+  not yet available (the streaming GGUF writer is already in
+  `loki-gguf::GgufStreamBuilder`). Per-expert-interleaved Qwen3-MoE/Mixtral
+  checkpoints do not coalesce zero-copy.
 - Mmap-backed files assume no concurrent external truncation (same caveat as
   GGUF).
 - `serde_json` silently overwrites duplicate JSON object keys in
@@ -295,14 +343,21 @@ would also be rejected if the architecture checked out).
   equivalence) and `GgufStreamBuilder` round-trips.
 - `crates/loki-formats/tests/{safetensors,hf_mapping,inspect}.rs`: SafeTensors
   parser/corruptions/index/shard rules, real DSpark header test (path/env
-  gated), config mapping and rejections, tensor mapping/coalescing/fused split,
-  budget enforcement, GPT-2/Qwen/SentencePiece tokenizer synthesis and chat
-  templates, format detection/inspection.
+  gated), config mapping and rejections (incl. YaRN default/mscale factors,
+  `truncate:false`, `qwen3moe` `norm_topk_prob`), tensor mapping/coalescing/fused
+  split (`.weight` and raw no-suffix names), budget enforcement, padded-vocab
+  and multi-EOS tokenizer synthesis, tokenizer.json/merge caps, GPT-2/Qwen/
+  SentencePiece tokenizer synthesis and chat templates, format
+  detection/inspection and GGUF I/O error preservation.
 - `crates/loki-engine/tests/formats.rs`: synthetic GGUF vs equivalent
   SafeTensors/HF-dir parity across `llama`, `mistral`, `qwen2`, `qwen3`
   (BF16 + QK-norm), `qwen3moe` (F32 + interleaved budget test), `mixtral`
   (BF16), tied output, and sharded SafeTensors — greedy tokens, decoded content
-  and chosen/top log-probabilities are bit-exact.
+  and chosen/top log-probabilities are bit-exact; controlled padded-vocab /
+  multi-EOS stop test, renamed-directory slot-cache identity test, and an
+  adapter-gated GPU virtual-GGUF parity test (skip line when no adapter).
 - `crates/loki-cli/tests/formats_cli.rs`: `loki inspect` (JSON/human),
   `loki info`, `loki tokenize`, `loki run` on an HF directory with stdout parity
-  against the equivalent GGUF, and `--max-materialize-mib`.
+  against the equivalent GGUF, and `--max-materialize-mib` (zero-copy dense
+  model, plus an interleaved Qwen3-MoE fixture proving the MiB budget is applied
+  once, rejects under-budget loads, and rejects overflowing values).

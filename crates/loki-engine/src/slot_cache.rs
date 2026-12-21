@@ -736,10 +736,18 @@ pub(crate) fn model_fingerprint(gguf: &GgufFile, cfg: &ModelConfig, file_size: u
     }
 
     let mut hash = fnv1a_update(FNV_OFFSET, MAGIC);
+    let virtual_view = gguf.is_virtual();
     hash_u64(&mut hash, FORMAT_VERSION as u64);
     hash_u64(&mut hash, file_size);
     hash_str(&mut hash, &cfg.arch);
-    hash_str(&mut hash, &cfg.name);
+    // Directory-renamable Hugging Face directories synthesize a virtual GGUF
+    // whose display name falls back to the directory basename. Exclude that
+    // name (and the corresponding `general.name` metadata entry) from the
+    // virtual-view fingerprint so renaming the directory keeps snapshot
+    // identity. Contiguous GGUF fingerprints are unchanged.
+    if !virtual_view {
+        hash_str(&mut hash, &cfg.name);
+    }
     for value in [
         cfg.n_vocab,
         cfg.n_embd,
@@ -774,6 +782,9 @@ pub(crate) fn model_fingerprint(gguf: &GgufFile, cfg: &ModelConfig, file_size: u
 
     hash_u64(&mut hash, gguf.metadata().len() as u64);
     for (key, value) in gguf.metadata() {
+        if virtual_view && key == "general.name" {
+            continue;
+        }
         hash_str(&mut hash, key);
         hash_value(&mut hash, value);
     }
@@ -1072,6 +1083,89 @@ mod tests {
             .unwrap();
         let gguf2 = GgufFile::from_bytes(b2.build().unwrap()).unwrap();
         assert_ne!(fp1, model_fingerprint(&gguf2, &cfg, 1234));
+    }
+
+    #[test]
+    fn virtual_fingerprint_ignores_display_name_for_directory_renames() {
+        use loki_gguf::{GgmlType, GgufFile, Value, VirtualTensorData, VirtualTensorSpec};
+
+        let make_virtual = |name: &str| {
+            let mut metadata = std::collections::BTreeMap::new();
+            metadata.insert(
+                "general.architecture".to_string(),
+                Value::String("llama".into()),
+            );
+            metadata.insert("general.name".to_string(), Value::String(name.into()));
+            metadata.insert(
+                "general.source_format".to_string(),
+                Value::String("safetensors".into()),
+            );
+            metadata.insert("llama.block_count".to_string(), Value::U32(2));
+            GgufFile::from_virtual(
+                Vec::new(),
+                metadata,
+                vec![VirtualTensorSpec {
+                    name: "w".into(),
+                    dims: vec![4, 4],
+                    ty: GgmlType::F32,
+                    data: VirtualTensorData::Owned(vec![0u8; 64]),
+                }],
+            )
+            .unwrap()
+        };
+
+        let mut cfg = test_cfg();
+        cfg.name = "dir-a".into();
+        let a = make_virtual("dir-a");
+        let fp_a = model_fingerprint(&a, &cfg, 1234);
+        // Same weights/config under a renamed directory (different display name).
+        cfg.name = "dir-b".into();
+        let b = make_virtual("dir-b");
+        let fp_b = model_fingerprint(&b, &cfg, 1234);
+        assert!(a.is_virtual() && b.is_virtual());
+        assert_eq!(
+            fp_a, fp_b,
+            "renaming the HF directory must not change the fingerprint"
+        );
+        assert_eq!(
+            fp_a,
+            model_fingerprint(&a, &cfg, 1234),
+            "virtual fingerprint stays deterministic"
+        );
+
+        // Other virtual-view identity inputs remain part of the fingerprint.
+        assert_ne!(fp_a, model_fingerprint(&a, &cfg, 1235));
+        let mut cfg_changed = cfg.clone();
+        cfg_changed.n_layer += 1;
+        assert_ne!(fp_a, model_fingerprint(&a, &cfg_changed, 1234));
+        let other = make_virtual("dir-b");
+        // Missing/modified metadata is not ignored for virtual views.
+        let mut metadata_diff = std::collections::BTreeMap::new();
+        metadata_diff.insert(
+            "general.architecture".to_string(),
+            Value::String("llama".into()),
+        );
+        metadata_diff.insert("general.name".to_string(), Value::String("dir-b".into()));
+        metadata_diff.insert(
+            "general.source_format".to_string(),
+            Value::String("safetensors".into()),
+        );
+        metadata_diff.insert("llama.block_count".to_string(), Value::U32(3));
+        let c = GgufFile::from_virtual(
+            Vec::new(),
+            metadata_diff,
+            vec![VirtualTensorSpec {
+                name: "w".into(),
+                dims: vec![4, 4],
+                ty: GgmlType::F32,
+                data: VirtualTensorData::Owned(vec![0u8; 64]),
+            }],
+        )
+        .unwrap();
+        assert_ne!(
+            model_fingerprint(&other, &cfg, 1234),
+            model_fingerprint(&c, &cfg, 1234)
+        );
     }
 
     #[test]

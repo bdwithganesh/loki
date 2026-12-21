@@ -85,6 +85,15 @@ fn file_name_of(path: &Path) -> String {
 
 /// Inspect a model file or Hugging Face directory without loading weights.
 pub fn inspect(path: &Path) -> Result<ModelReport, FormatError> {
+    // Explicit `.gguf` paths use the native reader directly so missing or
+    // unreadable files keep the existing GGUF error variant.
+    let is_gguf_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
+    if is_gguf_ext {
+        return inspect_gguf(path);
+    }
     let detection = detect_format(path)?;
     match detection.format {
         ModelFormat::Gguf => inspect_gguf(&detection.entry),
@@ -207,7 +216,7 @@ fn error_hint(err: &FormatError) -> String {
             format!("tensor '{tensor}' has dtype {dtype}; only F64/F32/F16/BF16/I64/I32/I16/I8 are supported")
         }
         FormatError::MaterializationRequired { needed, budget } => format!(
-            "requires materializing {needed} bytes (budget {budget}); pass --max-materialize-mib or convert to GGUF"
+            "requires materializing {needed} bytes (budget {budget}); increase --max-materialize-mib for direct loading (the planned `loki convert` command is not yet available)"
         ),
         other => other.to_string(),
     }
@@ -276,7 +285,7 @@ fn inspect_safetensors(path: &Path, is_dir: bool) -> Result<ModelReport, FormatE
                 (
                     false,
                     Some(format!(
-                        "run with --max-materialize-mib {} or `loki convert` to a GGUF (materialization {})",
+                        "raise --max-materialize-mib to at least {} MiB for direct loading (materialization {} bytes); the planned `loki convert` command is not yet available",
                         analysis.materialized_bytes.div_ceil(1024 * 1024),
                         analysis.materialized_bytes
                     )),

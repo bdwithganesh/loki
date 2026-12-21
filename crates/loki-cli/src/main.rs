@@ -1623,7 +1623,7 @@ async fn main() -> Result<()> {
         moe_expert_cache_mib: cli.moe_expert_cache_mib,
         moe_expert_format: cli.moe_expert_format.into(),
         moe_fast_path: cli.moe_fast_path.into(),
-        max_materialize_bytes: cli.max_materialize_mib.map(|m| m * 1024 * 1024),
+        max_materialize_bytes: cli.max_materialize_mib,
         spec: SpecArgs::off(),
     };
     // Speculative flags are only validated/resolved for commands that load a

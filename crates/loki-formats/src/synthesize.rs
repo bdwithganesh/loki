@@ -25,22 +25,39 @@ pub struct HfAnalysis {
 pub fn analyze_hf(model: &SafeTensorsModel) -> Result<HfAnalysis, FormatError> {
     let dir = model.dir();
     let cfg = load_config(dir)?;
-    let tok = synthesize_tokenizer(dir, &cfg)?;
-    if tok.vocab_size != cfg.vocab_size {
+    let mut tok = synthesize_tokenizer(dir, &cfg)?;
+    if tok.vocab_size > cfg.vocab_size {
         return Err(FormatError::InvalidConfig {
             path: cfg.config_path.clone(),
             detail: format!(
-                "vocab_size {} does not match the tokenizer vocabulary size {}",
-                cfg.vocab_size, tok.vocab_size
+                "tokenizer vocabulary size {} exceeds config vocab_size {}",
+                tok.vocab_size, cfg.vocab_size
             ),
         });
     }
+    // Hugging Face checkpoints (notably Qwen2.5) may have embedding/output
+    // rows beyond the tokenizer vocabulary. Pad the tokenizer with UNUSED
+    // `[PAD{id}]` entries so both sides agree on `n_vocab`; UNUSED tokens are
+    // excluded from BPE merges, specials and encoding.
+    let pad_note = if tok.vocab_size < cfg.vocab_size {
+        let real_vocab = tok.vocab_size;
+        let padded = tok.pad_vocab(cfg.vocab_size)?;
+        Some(format!(
+            "tokenizer vocabulary ({real_vocab} tokens) padded with {padded} UNUSED [PAD#] entries to match config vocab_size {}",
+            cfg.vocab_size
+        ))
+    } else {
+        None
+    };
     let plan = plan_tensors(&cfg, model)?;
     let materialized_bytes = plan.materialize_bytes;
     let mut warnings = Vec::new();
     warnings.extend(cfg.warnings.iter().cloned());
     warnings.extend(plan.warnings.iter().cloned());
     warnings.extend(tok.warnings.iter().cloned());
+    if let Some(note) = pad_note {
+        warnings.push(note);
+    }
     Ok(HfAnalysis {
         config: cfg,
         tokenizer: tok,
