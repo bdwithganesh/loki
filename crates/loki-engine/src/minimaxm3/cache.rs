@@ -107,6 +107,19 @@ fn tensor_per_expert_bytes(
         .map_err(|_| EngineError::Inference(format!("tensor '{name}' slice size overflow")))
 }
 
+/// Fallibly allocate an expert-slice buffer so an oversized cache budget or
+/// host memory pressure yields an `EngineError::Inference` instead of an
+/// aborting `Vec` allocation.
+fn reserve_expert_vec(len: usize, what: &str) -> Result<Vec<u8>, EngineError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| {
+        EngineError::Inference(format!(
+            "minimaxm3 expert cache allocation failed for '{what}' ({len} bytes); reduce --moe-expert-cache-mib"
+        ))
+    })?;
+    Ok(out)
+}
+
 impl ExpertCache {
     pub fn new(
         gguf: &GgufFile,
@@ -247,7 +260,9 @@ impl ExpertCache {
                     bytes.len()
                 ))
             })?;
-            Ok(slice.to_vec())
+            let mut out = reserve_expert_vec(per, &name)?;
+            out.extend_from_slice(slice);
+            Ok(out)
         };
         Ok(ExpertWeights {
             gate: copy(format!("{base}ffn_gate_exps.weight"), sizes.gate_per_expert)?,
@@ -425,6 +440,20 @@ mod tests {
         let cache2 = ExpertCache::with_budget_bytes(&gguf, &cfg, 1024, 0).unwrap();
         assert!(cache2.get_or_load(&gguf, &cfg, 1, 2).is_err());
         assert!(cache2.get_or_load(&gguf, &cfg, 0, 0).is_err());
+    }
+
+    #[test]
+    fn expert_slice_allocation_is_fallible() {
+        let mut v = reserve_expert_vec(16, "slice").unwrap();
+        v.extend_from_slice(&[7u8; 16]);
+        assert_eq!(v, vec![7u8; 16]);
+        let err = reserve_expert_vec(usize::MAX, "huge").unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, EngineError::Inference(_)));
+        assert!(
+            msg.contains("allocation failed") && msg.contains("huge"),
+            "{msg}"
+        );
     }
 
     #[test]

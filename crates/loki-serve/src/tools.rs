@@ -633,9 +633,14 @@ fn parse_xml_attr(attrs: &str, key: &str) -> Result<String, String> {
     Err(format!("missing attribute '{key}'"))
 }
 
+/// Maximum XML element nesting accepted in a MiniMax tool-call block.
+/// Deeper blocks are rejected as malformed instead of risking stack overflow.
+const MINIMAX_XML_MAX_DEPTH: usize = 64;
+
 struct MiniMaxXmlCursor<'a> {
     text: &'a str,
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> MiniMaxXmlCursor<'a> {
@@ -664,9 +669,17 @@ impl<'a> MiniMaxXmlCursor<'a> {
         {
             return Err(format!("invalid XML element name '{tag}'"));
         }
+        if self.depth >= MINIMAX_XML_MAX_DEPTH {
+            return Err(format!(
+                "XML nesting exceeds the maximum depth of {MINIMAX_XML_MAX_DEPTH}"
+            ));
+        }
         let name = tag.to_string();
         self.pos = end + 1;
-        let (children, text) = self.parse_nodes(Some(&name))?;
+        self.depth += 1;
+        let parsed = self.parse_nodes(Some(&name));
+        self.depth -= 1;
+        let (children, text) = parsed?;
         let value = match children.is_empty() {
             // Leaf values keep their exact text so values with meaningful
             // leading/trailing whitespace round-trip through the template's
@@ -736,6 +749,7 @@ fn parse_minimax_block_content(body: &str, id_prefix: &str) -> Result<Vec<ToolCa
     let mut cursor = MiniMaxXmlCursor {
         text: &cleaned,
         pos: 0,
+        depth: 0,
     };
     let mut calls = Vec::new();
     loop {
@@ -983,6 +997,12 @@ impl MiniMaxStreamToolParser {
                         continue;
                     }
                     if rest.len() < MINIMAX_OPEN_TAG.len() && MINIMAX_OPEN_TAG.starts_with(rest) {
+                        // A namespace token followed by a partial `<tool_call>`
+                        // tag must stay pending as a unit: emit only the text
+                        // before the namespace token and leave
+                        // `NS + partial-tag` for the next delta (so malformed
+                        // blocks keep their namespace prefix consistent with
+                        // non-streaming parsing).
                         let text = pending[..n].to_string();
                         self.append_text(&text, &mut out);
                         self.consume_pending(n);
@@ -1025,7 +1045,10 @@ impl MiniMaxStreamToolParser {
             raw.push_str(self.pending_str());
             raw
         } else {
-            self.pending_str().to_string()
+            // Outside a tool block, stray namespace tokens are stripped just
+            // like non-streaming parsing (`parse_minimax_tool_calls_with_prefix`).
+            // A partial namespace prefix at end of stream stays literal.
+            self.pending_str().replace(MINIMAX_NS_TOKEN, "")
         };
         if self.leading_buffer.is_some() && self.calls.is_empty() {
             let mut buf = self.leading_buffer.take().expect("checked above");
@@ -1525,6 +1548,70 @@ mod tests {
         assert!(finish.calls.is_empty());
         text.push_str(&finish.text);
         assert_eq!(text, expected.text);
+    }
+
+    #[test]
+    fn minimax_stream_chunk_boundary_namespace_parity() {
+        for raw in [
+            format!("pre {}<tool_call>bad</tool_call>", MINIMAX_NS_TOKEN),
+            format!("hello {}", MINIMAX_NS_TOKEN),
+            format!(
+                "pre {}<tool_call>{}<invoke name=\"x\"></invoke></tool_call> tail {}",
+                MINIMAX_NS_TOKEN, MINIMAX_NS_TOKEN, MINIMAX_NS_TOKEN
+            ),
+        ] {
+            let expected = parse_minimax_tool_calls_with_prefix(&raw, "call_");
+            for chunk in [1usize, 2, 3, 5, 7, 64] {
+                let (mut text, finish) = run_minimax_stream(&raw, chunk);
+                text.push_str(&finish.text);
+                assert_eq!(
+                    finish.calls.len(),
+                    expected.calls.len(),
+                    "chunk {chunk} raw {raw:?}"
+                );
+                for (a, b) in finish.calls.iter().zip(expected.calls.iter()) {
+                    assert_eq!(a.name, b.name);
+                    assert_eq!(a.input, b.input);
+                }
+                assert_eq!(text, expected.text, "chunk {chunk} raw {raw:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn minimax_xml_deep_nesting_is_rejected_as_malformed() {
+        let deep = format!(
+            "{}<tool_call>{}<invoke name=\"f\">{}{}{}{}</invoke></tool_call>",
+            MINIMAX_NS_TOKEN,
+            MINIMAX_NS_TOKEN,
+            MINIMAX_NS_TOKEN,
+            "<a>".repeat(10_000),
+            "</a>".repeat(10_000),
+            MINIMAX_NS_TOKEN,
+        );
+        let parsed = parse_minimax_tool_calls_with_prefix(&deep, "call_");
+        assert!(parsed.calls.is_empty());
+        assert_eq!(parsed.text, deep);
+        // Streaming must also pass the malformed block through unchanged.
+        let (mut text, finish) = run_minimax_stream(&deep, 4096);
+        assert!(finish.calls.is_empty());
+        text.push_str(&finish.text);
+        assert_eq!(text, deep);
+        // Just under the limit remains valid.
+        let depth = MINIMAX_XML_MAX_DEPTH - 1;
+        let nested = format!("{}{}{}", "<a>".repeat(depth), "x", "</a>".repeat(depth));
+        let ok = format!(
+            "{}<tool_call>{}<invoke name=\"f\">{}<deep>{}{}</deep>{}</invoke></tool_call>",
+            MINIMAX_NS_TOKEN,
+            MINIMAX_NS_TOKEN,
+            MINIMAX_NS_TOKEN,
+            nested,
+            MINIMAX_NS_TOKEN,
+            MINIMAX_NS_TOKEN,
+        );
+        let parsed = parse_minimax_tool_calls_with_prefix(&ok, "call_");
+        assert_eq!(parsed.calls.len(), 1);
+        assert_eq!(parsed.calls[0].name, "f");
     }
 
     #[test]

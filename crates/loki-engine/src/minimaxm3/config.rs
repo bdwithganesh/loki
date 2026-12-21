@@ -15,8 +15,8 @@ pub const METADATA_PREFIX: &str = "minimax-m3.";
 pub const DEFAULT_CONTEXT_CAP: usize = 8192;
 /// Default CPU raw-expert cache budget in MiB (32 GiB).
 pub const DEFAULT_EXPERT_CACHE_MIB: u64 = 32 * 1024;
-/// Upper bound accepted for `--moe-expert-cache-mib` (1 TiB).
-pub const MAX_EXPERT_CACHE_MIB: u64 = 1 << 20;
+/// Upper bound accepted for `--moe-expert-cache-mib` (256 GiB).
+pub const MAX_EXPERT_CACHE_MIB: u64 = 256 * 1024;
 /// Maximum state bytes per sequence slot (64 GiB).
 pub const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 /// Maximum supported per-slot context capacity for the CPU runner (32K tokens).
@@ -94,6 +94,21 @@ fn req_bool(gguf: &GgufFile, key: &str) -> Result<bool, EngineError> {
     req_key(gguf, key)?
         .as_bool()
         .ok_or_else(|| invalid(key, "expected a boolean"))
+}
+
+/// Checked product of two GGUF-derived dimensions; overflow is reported as
+/// invalid metadata instead of panicking or wrapping.
+fn checked_dim_product(key: &str, a: usize, b: usize) -> Result<usize, EngineError> {
+    a.checked_mul(b).ok_or_else(|| {
+        invalid(
+            key,
+            format!("derived dimension overflow ({a} * {b} does not fit in usize)"),
+        )
+    })
+}
+
+fn dim_to_u64(key: &str, value: usize) -> Result<u64, EngineError> {
+    u64::try_from(value).map_err(|_| invalid(key, format!("dimension {value} does not fit in u64")))
 }
 
 /// One parsed and validated MiniMax-M3 configuration.
@@ -381,6 +396,21 @@ impl MinimaxM3Config {
             )));
         }
 
+        // Validate every derived dimension product with checked arithmetic so
+        // malformed metadata cannot overflow later geometry/layout calculations.
+        let _ = checked_dim_product("minimax-m3.attention.head_count", n_head, head_dim)?;
+        let _ = checked_dim_product("minimax-m3.attention.head_count_kv", n_head_kv, head_dim)?;
+        let _ = checked_dim_product(
+            "minimax-m3.attention.indexer.head_count",
+            indexer_heads,
+            indexer_head_dim,
+        )?;
+        let _ = checked_dim_product(
+            "minimax-m3.expert_feed_forward_length",
+            n_ff_expert,
+            n_expert_shared,
+        )?;
+
         // Tokenizer descriptors (encode/decode lives in loki-tokenizer).
         if gguf.get_str("tokenizer.ggml.model") != Some("gpt2") {
             return Err(unsupported("minimax-m3: tokenizer.ggml.model must be gpt2"));
@@ -497,15 +527,15 @@ impl MinimaxM3Config {
     }
 
     pub fn q_dim(&self) -> usize {
-        self.n_head * self.head_dim
+        self.n_head.saturating_mul(self.head_dim)
     }
 
     pub fn kv_dim(&self) -> usize {
-        self.n_head_kv * self.head_dim
+        self.n_head_kv.saturating_mul(self.head_dim)
     }
 
     pub fn indexer_q_dim(&self) -> usize {
-        self.indexer_heads * self.indexer_head_dim
+        self.indexer_heads.saturating_mul(self.indexer_head_dim)
     }
 
     pub fn is_dense_layer(&self, layer: usize) -> bool {
@@ -602,7 +632,7 @@ impl MinimaxM3Config {
 
     /// Validate every expected tensor name, shape and storage type exactly.
     pub fn validate_tensors(&self, gguf: &GgufFile) -> Result<(), EngineError> {
-        let expected = self.expected_tensors();
+        let expected = self.expected_tensors()?;
         let mut seen = BTreeSet::new();
         for info in gguf.tensors() {
             let Some((dims, rule)) = expected.get(&info.name) else {
@@ -645,10 +675,31 @@ impl MinimaxM3Config {
                 return Err(EngineError::MissingTensor(name.clone()));
             }
         }
-        let expected_count = 3
-            + self.n_layer * 12
-            + self.leading_dense_blocks * 3
-            + (self.n_layer - self.leading_dense_blocks) * 8;
+        let dense_tensors = self
+            .leading_dense_blocks
+            .checked_mul(3)
+            .ok_or_else(|| unsupported("minimax-m3: leading dense tensor count overflow"))?;
+        let moe_layers = self
+            .n_layer
+            .checked_sub(self.leading_dense_blocks)
+            .ok_or_else(|| {
+                invalid(
+                    "minimax-m3.leading_dense_block_count",
+                    "exceeds block_count",
+                )
+            })?;
+        let moe_tensors = moe_layers
+            .checked_mul(8)
+            .ok_or_else(|| unsupported("minimax-m3: MoE tensor count overflow"))?;
+        let layer_tensors = self
+            .n_layer
+            .checked_mul(12)
+            .ok_or_else(|| unsupported("minimax-m3: layer tensor count overflow"))?;
+        let expected_count = 3usize
+            .checked_add(layer_tensors)
+            .and_then(|v| v.checked_add(dense_tensors))
+            .and_then(|v| v.checked_add(moe_tensors))
+            .ok_or_else(|| unsupported("minimax-m3: total tensor count overflow"))?;
         if seen.len() != expected_count {
             return Err(unsupported(format!(
                 "validated {} tensors; expected {expected_count} for the implemented layout",
@@ -656,7 +707,11 @@ impl MinimaxM3Config {
             )));
         }
         // Routed expert tensors must split evenly into per-expert byte ranges.
-        let experts = self.n_expert as u64;
+        let experts = u64::try_from(self.n_expert)
+            .map_err(|_| unsupported("minimax-m3: expert count does not fit in u64"))?;
+        if experts == 0 {
+            return Err(invalid("minimax-m3.expert_count", "must be positive"));
+        }
         for layer in self.leading_dense_blocks..self.n_layer {
             for name in [
                 format!("blk.{layer}.ffn_gate_exps.weight"),
@@ -677,10 +732,10 @@ impl MinimaxM3Config {
         Ok(())
     }
 
-    fn expected_tensors(&self) -> BTreeMap<String, (Vec<u64>, TypeRule)> {
+    fn expected_tensors(&self) -> Result<BTreeMap<String, (Vec<u64>, TypeRule)>, EngineError> {
         let mut out = BTreeMap::new();
-        let hidden = self.n_embd as u64;
-        let vocab = self.n_vocab as u64;
+        let hidden = dim_to_u64("minimax-m3.embedding_length", self.n_embd)?;
+        let vocab = dim_to_u64("tokenizer.ggml.tokens", self.n_vocab)?;
         let f32t = TypeRule::Exact(GgmlType::F32);
         let supported = TypeRule::Supported;
         let add = |out: &mut BTreeMap<String, (Vec<u64>, TypeRule)>,
@@ -709,15 +764,46 @@ impl MinimaxM3Config {
             f32t.clone(),
         );
 
-        let q_rows = self.q_dim() as u64;
-        let kv_rows = self.kv_dim() as u64;
-        let idx_q_rows = self.indexer_q_dim() as u64;
-        let idx_rows = self.indexer_head_dim as u64;
-        let ff = self.n_ff as u64;
-        let ff_exp = self.n_ff_expert as u64;
-        let shared = (self.n_ff_expert * self.n_expert_shared) as u64;
-        let experts = self.n_expert as u64;
-        let head_dim = self.head_dim as u64;
+        let q_rows = dim_to_u64(
+            "minimax-m3.attention.head_count",
+            checked_dim_product(
+                "minimax-m3.attention.head_count",
+                self.n_head,
+                self.head_dim,
+            )?,
+        )?;
+        let kv_rows = dim_to_u64(
+            "minimax-m3.attention.head_count_kv",
+            checked_dim_product(
+                "minimax-m3.attention.head_count_kv",
+                self.n_head_kv,
+                self.head_dim,
+            )?,
+        )?;
+        let idx_q_rows = dim_to_u64(
+            "minimax-m3.attention.indexer.head_count",
+            checked_dim_product(
+                "minimax-m3.attention.indexer.head_count",
+                self.indexer_heads,
+                self.indexer_head_dim,
+            )?,
+        )?;
+        let idx_rows = dim_to_u64(
+            "minimax-m3.attention.indexer.key_length",
+            self.indexer_head_dim,
+        )?;
+        let ff = dim_to_u64("minimax-m3.feed_forward_length", self.n_ff)?;
+        let ff_exp = dim_to_u64("minimax-m3.expert_feed_forward_length", self.n_ff_expert)?;
+        let shared = dim_to_u64(
+            "minimax-m3.expert_feed_forward_length",
+            checked_dim_product(
+                "minimax-m3.expert_feed_forward_length",
+                self.n_ff_expert,
+                self.n_expert_shared,
+            )?,
+        )?;
+        let experts = dim_to_u64("minimax-m3.expert_count", self.n_expert)?;
+        let head_dim = dim_to_u64("minimax-m3.attention.key_length", self.head_dim)?;
 
         for layer in 0..self.n_layer {
             let p = |s: &str| format!("blk.{layer}.{s}");
@@ -833,7 +919,7 @@ impl MinimaxM3Config {
                 );
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -972,7 +1058,118 @@ pub(crate) mod tests {
         assert!(cfg.validate_capacity(8192).is_ok());
         assert!(cfg.validate_capacity(32768).is_ok());
         assert!(cfg.validate_capacity(32769).is_err());
-        let expected = cfg.expected_tensors();
+        let expected = cfg.expected_tensors().unwrap();
         assert_eq!(expected.len(), 1188);
+    }
+
+    fn minimal_metadata_gguf(
+        head_count: Value,
+        head_dim: Value,
+        indexer_head_dim: Value,
+    ) -> GgufFile {
+        use loki_gguf::GgufBuilder;
+        let mut b = GgufBuilder::new();
+        let s = |b: &mut GgufBuilder, k: &str, v: &str| {
+            b.add_metadata(k, Value::String(v.into()));
+        };
+        let u = |b: &mut GgufBuilder, k: &str, v: u32| {
+            b.add_metadata(k, Value::U32(v));
+        };
+        s(&mut b, "general.architecture", ARCH);
+        s(&mut b, "general.type", "model");
+        u(&mut b, "minimax-m3.block_count", 2);
+        u(&mut b, "minimax-m3.context_length", 256);
+        u(&mut b, "minimax-m3.embedding_length", 64);
+        u(&mut b, "minimax-m3.feed_forward_length", 48);
+        b.add_metadata("minimax-m3.attention.head_count", head_count);
+        u(&mut b, "minimax-m3.attention.head_count_kv", 2);
+        b.add_metadata("minimax-m3.attention.key_length", head_dim.clone());
+        b.add_metadata("minimax-m3.attention.value_length", head_dim);
+        b.add_metadata(
+            "minimax-m3.attention.layer_norm_rms_epsilon",
+            Value::F32(1e-6),
+        );
+        b.add_metadata("minimax-m3.rope.freq_base", Value::F32(1e7));
+        u(&mut b, "minimax-m3.rope.dimension_count", 8);
+        u(&mut b, "minimax-m3.expert_count", 4);
+        u(&mut b, "minimax-m3.expert_used_count", 2);
+        u(&mut b, "minimax-m3.expert_gating_func", 2);
+        u(&mut b, "minimax-m3.expert_feed_forward_length", 16);
+        u(&mut b, "minimax-m3.expert_shared_count", 1);
+        b.add_metadata("minimax-m3.expert_weights_scale", Value::F32(2.0));
+        b.add_metadata("minimax-m3.expert_weights_norm", Value::Bool(true));
+        u(&mut b, "minimax-m3.leading_dense_block_count", 1);
+        u(&mut b, "minimax-m3.attention.indexer.head_count", 2);
+        b.add_metadata("minimax-m3.attention.indexer.key_length", indexer_head_dim);
+        u(&mut b, "minimax-m3.attention.indexer.top_k", 2);
+        u(&mut b, "minimax-m3.attention.indexer.block_size", 4);
+        u(&mut b, "minimax-m3.attention.indexer.local_blocks", 1);
+        u(&mut b, "minimax-m3.attention.indexer.first_layer", 0);
+        s(&mut b, "tokenizer.ggml.model", "gpt2");
+        s(&mut b, "tokenizer.ggml.pre", "minimax-m2");
+        let tokens: Vec<Value> = (0..32).map(|i| Value::String(format!("t{i}"))).collect();
+        b.add_metadata(
+            "tokenizer.ggml.tokens",
+            Value::Array {
+                ty: 8,
+                values: tokens,
+            },
+        );
+        u(&mut b, "tokenizer.ggml.bos_token_id", 1);
+        u(&mut b, "tokenizer.ggml.eos_token_id", 2);
+        u(&mut b, "tokenizer.ggml.padding_token_id", 0);
+        u(&mut b, "tokenizer.ggml.unknown_token_id", 2);
+        b.add_metadata("tokenizer.ggml.normalizer.nfc", Value::Bool(true));
+        b.add_metadata("tokenizer.ggml.clean_spaces", Value::Bool(false));
+        s(&mut b, "tokenizer.chat_template", "template");
+        GgufFile::from_bytes(b.build().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn from_gguf_rejects_derived_dimension_overflow() {
+        // head_count * head_dim does not fit in usize.
+        let gguf = minimal_metadata_gguf(Value::U64(1 << 62), Value::U64(16), Value::U32(16));
+        let err = MinimaxM3Config::from_gguf(&gguf).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("overflow"), "{msg}");
+
+        // indexer_heads * indexer_head_dim does not fit in usize.
+        let gguf =
+            minimal_metadata_gguf(Value::U32(4), Value::U64(16), Value::U64((1u64 << 63) + 1));
+        let err = MinimaxM3Config::from_gguf(&gguf).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("overflow"), "{msg}");
+
+        // Sanity: the same minimal metadata with small dimensions parses.
+        let gguf = minimal_metadata_gguf(Value::U32(4), Value::U32(16), Value::U32(16));
+        let cfg = MinimaxM3Config::from_gguf(&gguf).unwrap();
+        assert_eq!(cfg.n_head, 4);
+    }
+
+    #[test]
+    fn expected_tensors_rejects_manual_overflowing_geometry() {
+        let mut cfg = synthetic_config();
+        cfg.n_head = usize::MAX / 2;
+        cfg.head_dim = 4;
+        let err = cfg.expected_tensors().unwrap_err().to_string();
+        assert!(err.contains("overflow"), "{err}");
+
+        let mut cfg = synthetic_config();
+        cfg.n_head_kv = usize::MAX / 2;
+        cfg.head_dim = 4;
+        let err = cfg.expected_tensors().unwrap_err().to_string();
+        assert!(err.contains("overflow"), "{err}");
+
+        let mut cfg = synthetic_config();
+        cfg.indexer_head_dim = usize::MAX / 2;
+        cfg.indexer_heads = 4;
+        let err = cfg.expected_tensors().unwrap_err().to_string();
+        assert!(err.contains("overflow"), "{err}");
+
+        let mut cfg = synthetic_config();
+        cfg.n_ff_expert = usize::MAX / 2;
+        cfg.n_expert_shared = 4;
+        let err = cfg.expected_tensors().unwrap_err().to_string();
+        assert!(err.contains("overflow"), "{err}");
     }
 }

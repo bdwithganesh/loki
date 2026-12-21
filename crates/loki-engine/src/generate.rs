@@ -20,12 +20,12 @@ use crate::grammar::{JsonConstraint, JsonState, JsonTokenMasker};
 use crate::kv_page::{
     KvPagingRequest, KvPagingStats, RestoreKvFailure, MAX_PAGE_KIB, MIN_PAGE_KIB,
 };
+use crate::mimo2::config::{Mimo2Config, ARCH as MIMO2_ARCH};
+use crate::mimo2::runner::Mimo2Runner;
 use crate::minimaxm3::config::{
     MinimaxM3Config, ARCH as MINIMAXM3_ARCH, DEFAULT_EXPERT_CACHE_MIB, MAX_EXPERT_CACHE_MIB,
 };
 use crate::minimaxm3::runner::{MinimaxM3Model, MinimaxM3Runner};
-use crate::mimo2::config::{Mimo2Config, ARCH as MIMO2_ARCH};
-use crate::mimo2::runner::Mimo2Runner;
 use crate::planner::{plan_gpu_layers, DEFAULT_VRAM_BUDGET_MIB, MIB};
 use crate::qwen4exp::config::{Qwen4ExpConfig, ARCH as QWEN4EXP_ARCH};
 use crate::qwen4exp::runner::Qwen4ExpRunner;
@@ -550,9 +550,10 @@ impl RunnerBackend {
 
     fn snapshot_backend(&self) -> SnapshotBackend {
         match self {
-            RunnerBackend::Cpu(_) | RunnerBackend::Qwen4Exp(_) | RunnerBackend::MinimaxM3(_) | RunnerBackend::Mimo2(_) => {
-                SnapshotBackend::Cpu
-            }
+            RunnerBackend::Cpu(_)
+            | RunnerBackend::Qwen4Exp(_)
+            | RunnerBackend::MinimaxM3(_)
+            | RunnerBackend::Mimo2(_) => SnapshotBackend::Cpu,
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(_) => SnapshotBackend::Gpu,
             #[cfg(feature = "gpu")]
@@ -3307,7 +3308,12 @@ impl Engine {
             let cache_mib = options
                 .moe_expert_cache_mib
                 .unwrap_or(DEFAULT_EXPERT_CACHE_MIB);
-            (mcfg.to_model_config(), None, Some(mcfg.summary(cache_mib)), None)
+            (
+                mcfg.to_model_config(),
+                None,
+                Some(mcfg.summary(cache_mib)),
+                None,
+            )
         } else if mimo2 {
             validate_mimo2_options(&options)?;
             let mcfg = Mimo2Config::from_gguf(&gguf)?;
@@ -4312,6 +4318,7 @@ impl Engine {
         let mut sink = TokenSink::new(
             tok,
             req.parse_reasoning && constraint.is_none(),
+            self.inner.config.arch == MINIMAXM3_ARCH,
             constraint,
             &stop_ids,
             n_vocab,
@@ -4692,6 +4699,7 @@ impl<'a> TokenSink<'a> {
     fn new(
         tok: &'a Tokenizer,
         parse_reasoning: bool,
+        minimax: bool,
         constraint: Option<&'a JsonConstraint>,
         stop_ids: &[u32],
         n_vocab: usize,
@@ -4702,7 +4710,7 @@ impl<'a> TokenSink<'a> {
         Self {
             tok,
             decoder: tok.stream_decoder(),
-            parser: ThinkParser::new(parse_reasoning),
+            parser: ThinkParser::with_minimax(parse_reasoning, minimax),
             content: String::new(),
             reasoning: String::new(),
             all_text: String::new(),

@@ -176,9 +176,11 @@ mmapped GGUF slices directly. Each cached entry stores exact copies of the
 `(layer, expert)` gate/up/down slices keyed `(layer: u8, expert: u8)`; real
 slot size is 26,836,992 bytes so 32 GiB holds ~1,280 experts. Capacity is
 `floor(budget_bytes / max_slice_bytes)`; a positive budget smaller than one
-expert is rejected with a clear error. Copying happens outside the lock with a
-double-check insert; eviction picks the least-recently-used entry (tie broken
-deterministically by key). Because cached bytes are exact copies of the mmap
+expert is rejected with a clear error, and budgets above 256 GiB are rejected.
+Copying happens outside the lock with a double-check insert, using fallible
+`try_reserve_exact` allocations so memory pressure returns
+`EngineError::Inference` instead of aborting; eviction picks the
+least-recently-used entry (tie broken deterministically by key). Because cached bytes are exact copies of the mmap
 slices and the batch kernels are identical, cache-enabled and cache-disabled
 runs are **bit-identical** (covered by tiny F32 and synthetic K-quant tests).
 Stats (`hits`, `misses`, `evictions`, `entries`, `loaded_bytes`, `slot_bytes`,
@@ -202,33 +204,43 @@ host RAM pinned outside the OS file cache.
   Verified against an independent Python oracle (NFC, CJK, code, emoji,
   whitespace, contractions, XML tool markup, specials) on 14 sample strings.
 - **Chat template (`chat.rs`)**: the embedded MiniMax template is rendered by
-  minijinja with: `| tojson(ensure_ascii=False)` rewritten to `| tojson`
-  (minijinja rejects the keyword), `minijinja`'s `preserve_order` feature
-  enabled, a custom `tojson` filter matching the reference `json.dumps(...,
-  ensure_ascii=False)` with insertion-order keys, default `", "`/`": "`
-  separators and literal UTF-8 (no HTML escaping), an unknown-method callback
-  for Python `str.split/strip/lstrip/rstrip/replace/startswith/endswith/lower/
-  upper` and mapping `.items()`, and tool-call normalization (JSON-string
-  `arguments` parsed into mappings/arrays; null-valued argument keys dropped
-  recursively). `reasoning_effort`, `effort` and `model_identity` pass through
-  `ChatOptions.extra`. Golden renders match the Python/Jinja2 reference
-  byte-for-byte for system/developer/tools/tool-call/tool-result/inline-think/
-  effort/model-identity cases.
+  minijinja with `preserve_order`, the shared Python-`json.dumps`-compatible
+  `tojson` filter (supporting `ensure_ascii`, `indent`, `separators`,
+  `sort_keys`, insertion-order keys, default `", "`/`": "` separators and no
+  HTML escaping), an unknown-method callback for Python
+  `str.split/strip/lstrip/rstrip/replace/startswith/endswith/lower/upper` and
+  mapping `.items()`, and tool-call normalization (JSON-string `arguments`
+  parsed into mappings/arrays; null-valued argument keys dropped recursively).
+  The template is left untouched: its explicit `tojson(ensure_ascii=False)`
+  calls work through the shared kwargs filter, and for MiniMax templates bare
+  `| tojson` uses the reference default `ensure_ascii=False` (the filter is
+  arch-aware: every other architecture keeps Python's bare default
+  `ensure_ascii=True`; explicit kwargs win for both). `reasoning_effort`,
+  `effort` and `model_identity` pass through `ChatOptions.extra`. Golden renders
+  match the Python/Jinja2 reference byte-for-byte for
+  system/developer/tools/tool-call/tool-result/inline-think/effort/
+  model-identity cases.
 - **ThinkParser**: recognizes both `<think>`/`</think>` (including the Qwen
-  newline-style markers) and exact `<mm:think>`/`</mm:think>`, buffers partial
-  tags across streaming deltas, and drops stray closing markers outside a
-  reasoning span (for example the `</mm:think>` prefix of a non-thinking
-  MiniMax turn).
+  newline-style markers) and exact `<mm:think>`/`</mm:think>`, and buffers
+  partial tags across streaming deltas. Stray `</mm:think>` closing markers
+  outside a reasoning span are dropped **only** for MiniMax models
+  (`ThinkParser::with_minimax`, selected from `ModelInfo.architecture` in the
+  engine generation sink); for all other architectures stray `</think>` or
+  `</mm:think>` text in content (for example documentation/code answers) is
+  emitted literally.
 - **XML tool calls (`loki-serve`)**: for `minimaxm31_sakura`, OpenAI/Anthropic
   handlers dispatch to a MiniMax parser for
   `]<]minimax[>[<tool_call> ... <invoke name="fn"><key>value</key></invoke>
   ... </tool_call>` blocks with namespace tokens between tags. It parses
   recursive XML into arguments (nested objects, arrays via repeated `<item>`,
-  leaf strings), supports multiple invokes per block and multiple blocks,
-  strips namespace tokens from content, and passes malformed blocks through
-  literally. Both non-streaming and incremental streaming parsers exist and
-  agree across arbitrary chunk boundaries; the JSON `<tool_call>` parser is
-  unchanged for all other architectures.
+  leaf strings preserved verbatim), supports multiple invokes per block and
+  multiple blocks, strips namespace tokens from content, and passes malformed
+  blocks through literally. XML nesting is capped at 64 levels; deeper input
+  is rejected as malformed (literal passthrough) without recursive stack
+  growth. Both non-streaming and incremental streaming parsers exist and agree
+  across arbitrary chunk boundaries (including partial `<tool_call>` tags
+  preceded by a namespace token and trailing stray namespace tokens); the JSON
+  `<tool_call>` parser is unchanged for all other architectures.
 
 ## Engine / CLI / serve integration
 
@@ -312,47 +324,73 @@ optimization target after the shared SIMD dot kernels.
 
 ## Validation
 
-- `cargo test -p loki-engine --lib minimaxm3` (16 tests): config/state bytes
+- `cargo test -p loki-engine --lib minimaxm3` (19 tests): config/state bytes
   for synthetic and real geometry, capacity guards, f16 saturation,
   RMSNorm/partial RoPE/SwiGLU-OAI clamp edges, router bias/tie/unbiased weights/
   scale/clamp, indexer dense/sparse/local/tie-break selection, dense-equivalent
-  GQA attention and head mapping, cache hits/misses/evictions/exact bytes.
-- `cargo test -p loki-engine --test minimaxm3` (7 tests): tiny fixture config
-  and inventory, golden logits for all 12 positions against PyTorch
-  `MiniMaxM3VLForCausalLM` (max abs diff **7.02e-4**; reference uses f32 K/V
+  GQA attention and head mapping, cache hits/misses/evictions/exact bytes,
+  derived-dimension overflow rejection (GGUF metadata and manual config),
+  fallible expert-slice allocation.
+- `cargo test -p loki-engine --test minimaxm3` (10 tests): tiny fixture config
+  and inventory, negative tensor validation (missing/extra/wrong shape/wrong
+  type), golden logits for all 12 positions against PyTorch
+  `MiniMaxM3VLForCausalLM` (max abs diff **7.019e-4**; reference uses f32 K/V
   while the runner stores f16 K/V; blueprint tolerance for F16-KV fixtures was
-  ≤5e-3), chunked prefill/rewind/reset determinism, error paths, expert-cache
-  bit-exact invariance, synthetic quantized fixture exercising Q3_K/Q4_K/Q5_K/
-  Q6_K (F32 vs quantized max abs diff 2.64e-2 on reference max 10.02) with
-  cache invariance, and engine load/generation/chat/options/snapshot checks.
+  ≤5e-3), chunked prefill/rewind/reset determinism, 70-token multi-chunk
+  (32+32+6) and 35+35 split prefill bit-exact vs sequential, cross-chunk
+  failure rollback after a successful first chunk (state position restored to
+  pre-call position and retry logits bit-identical to a fresh runner),
+  expert-cache bit-exact invariance, synthetic quantized fixture exercising
+  Q3_K/Q4_K/Q5_K/Q6_K (F32 vs quantized max abs diff 2.64e-2 on reference max
+  10.02) with cache invariance, and engine load/generation/chat/options/snapshot
+  checks.
 - `cargo test -p loki-engine --lib chat::tests`: MiniMax template goldens
   (A: simple, B: full tools/tool-call with JSON-string arguments + null keys,
   C: inline `<mm:think>` split/strip, D: effort/model_identity, orphan tool
-  error) and ThinkParser `<mm:think>`/stray-closing streaming tests.
+  error), arch-aware `tojson` default tests (MiniMax bare `| tojson` literal
+  UTF-8 vs Python default `ensure_ascii=True` for other templates; explicit
+  kwargs override both), and ThinkParser `<mm:think>`/stray-closing streaming
+  tests plus non-MiniMax literal preservation of stray `</think>` / `</mm:think>`.
 - `cargo test -p loki-tokenizer`: NFC + two-stage `minimax-m2` pre-tokenizer +
-  special token tests. Env-gated real test
-  (`LOKI_MINIMAX_M3_MODEL=<part1 or dir>`) verifies 1188 tensors, 5 shards,
-  type histogram, config summary, tokenizer goldens and chat golden; the heavy
-  CPU generation test additionally requires `LOKI_MINIMAX_M3_RUN=1`.
+  special token tests. Fixture provenance: `tests/fixtures/README.md` documents
+  the committed deterministic generator `tests/fixtures/gen_minimaxm3_tiny.py`
+  (byte-identical tiny GGUF and logits JSON regeneration with torch 2.13.0 and
+  transformers 5.27.1, seed 1234) plus tokenizer/chat golden oracle versions.
+  Env-gated real test (`LOKI_MINIMAX_M3_MODEL=<part1 or dir>`) verifies 1188
+  tensors, 5 shards, type histogram, config summary, tokenizer goldens and chat
+  golden; the heavy CPU generation test additionally requires
+  `LOKI_MINIMAX_M3_RUN=1` and asserts the 3-token greedy parity prefix
+  `[258, 92517, 300]` (`" a ___ of"`).
 - `cargo test -p loki-serve`: MiniMax XML parser (nested args, arrays, multiple
   invokes/blocks, malformed passthrough, streaming parity at chunk sizes
-  1/2/3/5/8/13/64/1024) and architecture dispatch.
+  1/2/3/5/8/13/64/1024, namespace-token chunk-boundary parity for malformed
+  blocks and trailing stray tokens, 64-level XML nesting cap rejecting
+  10,000-deep input as malformed passthrough) and architecture dispatch.
 - Full verification: `cargo fmt --all -- --check` clean;
-  `cargo check --workspace --all-targets` zero warnings; `cargo test --workspace` = **802
-  passed, 0 failed, 2 ignored** (800 unit/integration + 2 doctests; RTX 4080 zero skips;
-  `LOKI_GPU_ADAPTER=__no_such_adapter__` passes the same 802 with 104 skip lines). Env-gated
-  real test (`LOKI_MINIMAX_M3_MODEL=<dir or part 1>`, `LOKI_MINIMAX_M3_RUN=1`) passes 7/7
-  including the short CPU run (`" a ___"`, 119.5 s in the unoptimized debug test build).
-  Release `loki-cli` and `loki-engine --features fixtures --examples` builds succeed.
+  `cargo check --workspace --all-targets` and
+  `cargo check -p loki-engine --features fixtures --all-targets` zero warnings;
+  `cargo test --workspace` = **848 passed, 0 failed, 2 ignored** (846
+  unit/integration + 2 `loki-io` doctests; RTX 4080 zero skip lines;
+  `LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture`
+  passes the same 848 tests with 108 skip lines). Env-gated real test
+  (`LOKI_MINIMAX_M3_MODEL=<dir or part 1>`, `LOKI_MINIMAX_M3_RUN=1`) passes
+  **10/10** including the short CPU run asserting greedy tokens
+  `[258, 92517, 300]` (`" a ___ of"`, 142.9 s in the unoptimized debug test
+  build). Release `loki-cli` and `loki-engine --features fixtures --examples`
+  builds succeed; dense/paged RTX 4080 regression tests (recorded baseline
+  hashes) pass unchanged.
 
 Deviations from the original design notes:
 - The golden tiny fixture uses f16 K/V state (as specified for the real
   backend), so its maximum absolute logit error vs the f32 PyTorch reference is
   7.02e-4 rather than 2e-4; this is well inside the 5e-3 F16-KV tolerance.
 - Minijinja's built-in `tojson` HTML-escapes strings and sorts keys without
-  `preserve_order`; the implementation enables `preserve_order` and overrides
-  `tojson` for MiniMax templates to match the reference Python serializer
-  (literal UTF-8, insertion order, no HTML escaping).
+  `preserve_order`; the implementation enables `preserve_order` and uses the
+  shared Python-`json.dumps`-compatible `tojson` filter for all templates with
+  an arch-aware bare default: MiniMax templates default to
+  `ensure_ascii=False` (literal UTF-8), while MiMo2 and every other template
+  keep Python's `ensure_ascii=True`; explicit kwargs override both and the
+  MiniMax template text is no longer rewritten.
 - Per-slot context is capped at 32,768 tokens in addition to the 64 GiB state
   cap, so the 1M-token training context is rejected with a clear error.
 - The indexer/attention inner loops are scalar in this milestone; vectorization

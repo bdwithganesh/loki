@@ -666,7 +666,9 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   `/props` follows; `Mimo2Runner::kv_type()` returns `KvCacheType::F32`, an internal variant not
   accepted by `--kv-type`); backend label `cpu (mimo2)`. The tokenizer uses the existing `qwen2`
   pre-tokenizer; chat templates render via minijinja with a custom Python-compatible `tojson`
-  filter registered globally (defaults follow Python `json.dumps`: `ensure_ascii=true`, literal
+  filter registered globally (defaults follow Python `json.dumps` `ensure_ascii=true` for
+  non-MiniMax templates; MiniMax-M3 templates default bare `tojson` to `ensure_ascii=false`,
+  with explicit kwargs winning for both, literal
   `<>&'` with no HTML escaping, Python separators; `indent` accepts none/bools-as-int/widths) and
   match the golden France (19 ids), thinking-off (21 ids), tools (92 ids) and assistant-history
   (36 ids) renders. Goldens: tiny fp32 reference logits match to 2.38e-7 max abs error across 8
@@ -689,7 +691,8 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   Q3_K_M checkpoint (F32 595 / Q3_K 355 / Q4_K 232 / Q5_K 5 / Q6_K 1; tokenizer `minimax-m2`
   + NFC, bos 200019 / eos 200020 / pad 200000 / vocab 200064, embedded 11,629-byte chat
   template), 60 layers of MSA sparse indexed attention (64 Q / 4 KV heads x 128, partial RoPE
-  64 dims, per-layer 4x128 indexer with 128-token blocks, top-16 blocks + 1 local block),
+  64 dims, per-layer 4x128 indexer with 128-token blocks, top-16 blocks total including 1
+  forced local block),
   3 leading dense SwiGLU-OAI layers + 57 MoE layers (128 experts, top-4 sigmoid selection with
   `exp_probs_b.bias`, unbiased normalized weights scaled 2.0, one shared expert), untied Q6_K
   200064-token output head, f16 K/V + f32 indexer per-slot state (153,600 B/token; default 8192
@@ -1639,9 +1642,10 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   legacy v3 `.ninfer` containers (`qwen4exp`) are loadable by Loki today. Other legacy v3
   architectures (e.g. DeepSeek V4.1 text containers, component-only Engram tables), legacy GGML
   and ONNX files are inspect-only with clear hints; `loki convert` supports the same Qwen4 legacy
-  v3 containers. `qwen4exp` and `mimo2` are supported on the CPU backend only; GPU/hybrid
-  execution, MTP/NextN drafting, paged KV, snapshots, int8 KV and vision are deferred and
-  rejected at load (`mimo2` is GGUF-only and has no Hugging Face conversion path).
+  v3 containers. `qwen4exp`, `mimo2` and `minimaxm31_sakura` are supported on the CPU backend
+  only; GPU/hybrid execution, MTP/NextN/DSpark drafting, paged KV, snapshots, int8 KV and
+  vision are deferred and rejected at load (`mimo2` is GGUF-only and has no Hugging Face
+  conversion path; MiniMax-M3 rejects contexts above 32768 tokens per slot).
 - **Continuous batching caveats:** full-GPU slots batch decode steps of up to 8 active slots into one
   multi-row step when `--max-concurrency > 1` and the shared KV pool fits device buffer limits
   (`pool_bytes ≤ min(max_buffer_size, max_storage_buffer_binding_size)`, `kv_words × slots ≤ u32::MAX`);
@@ -1984,15 +1988,14 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (**800 unit/integration tests + 2 loki-io doctests = 802 passing test cases; 2 ignored
-helpers; RTX 4080 zero skips; 104 GPU/env no-adapter skip lines** — split GGUF + multi-format + MiniMax-M3 counts:
-`loki-formats` 89 [22 lib unit tests + 4 `convert` + 16 `hf_mapping` + 10 `inspect` + 11
-`legacy_v3` + 9 `safetensors` + 7 `split_gguf` + 10 `torch_bin`], `loki-cli` 23 [14 lib + 9
-`formats_cli`], `loki-engine` 440 passed + 1 ignored [411 lib passed + 1 ignored helper incl. 16
-`minimaxm3` unit tests and 2 MiniMax chat/template parser tests, 15 `formats`, 7 `qwen4exp`, 7
-`minimaxm3`], `loki-gguf` 100 passed + 1 ignored helper [88 lib + 1 `simd_env` + 11
-`split`], `loki-tokenizer`
-10, `loki-registry` 4, `loki-serve` 60, `loki-io` 74 + 2 doctests): the following historical
+Unit tests (**846 unit/integration tests + 2 loki-io doctests = 848 passing test cases; 2 ignored
+helpers; RTX 4080 zero skips; 108 GPU/env no-adapter skip lines** — split GGUF + multi-format +
+MiniMax-M3 + MiMo2 counts: `loki-formats` 89 [22 lib unit tests + 4 `convert` + 16 `hf_mapping` +
+10 `inspect` + 11 `legacy_v3` + 9 `safetensors` + 7 `split_gguf` + 10 `torch_bin`], `loki-cli` 23
+[14 lib + 9 `formats_cli`], `loki-engine` 483 passed + 1 ignored [436 lib passed + 1 ignored
+helper incl. 19 `minimaxm3` unit tests, 15 `formats`, 15 `mimo2`, 10 `minimaxm3`, 7 `qwen4exp`],
+`loki-gguf` 101 passed + 1 ignored helper [89 lib + 1 `simd_env` + 11 `split`], `loki-tokenizer`
+10, `loki-registry` 4, `loki-serve` 62, `loki-io` 74 + 2 doctests): the following historical
 baseline summary records the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,
 parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512
 per-type fallback, subprocess `LOKI_SIMD` integration test, all 34 dot kernels on

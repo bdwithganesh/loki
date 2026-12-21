@@ -15,6 +15,7 @@ use loki_engine::config::{Device, GpuLayers, KvCacheType};
 use loki_engine::generate::{Engine, EngineOptions, GenerateRequest};
 use loki_engine::minimaxm3::{MinimaxM3Config, MinimaxM3Model, MinimaxM3Runner, ARCH};
 use loki_engine::sampler::SamplingParams;
+use loki_engine::EngineError;
 use loki_gguf::{GgmlType, GgufBuilder, GgufFile, Value};
 use serde_json::Value as JsonValue;
 
@@ -113,8 +114,189 @@ fn tiny_fixture_config_and_inventory() {
     assert_eq!(summary.rope_dim, 8);
     assert_eq!(summary.kv_state_bytes_per_token, 384);
     assert!(!summary.sharded);
-    // remove a tensor -> missing tensor error; extra tensor -> rejected.
     assert_eq!(cfg.validate_capacity(256).unwrap(), 256 * 384);
+}
+
+fn tiny_tensor_specs(gguf: &GgufFile) -> Vec<(String, Vec<u64>, GgmlType, Vec<u8>)> {
+    gguf.tensors()
+        .iter()
+        .map(|info| {
+            (
+                info.name.clone(),
+                info.dims.clone(),
+                info.ty,
+                gguf.tensor_bytes(&info.name).unwrap().to_vec(),
+            )
+        })
+        .collect()
+}
+
+fn build_gguf_from_specs(specs: &[(String, Vec<u64>, GgmlType, Vec<u8>)]) -> GgufFile {
+    let mut b = GgufBuilder::new();
+    for (name, dims, ty, data) in specs {
+        b.add_tensor(name.clone(), dims, *ty, data.clone());
+    }
+    GgufFile::from_bytes(b.build().unwrap()).unwrap()
+}
+
+fn rebuilt_tiny_tensors(
+    mutate: impl FnOnce(&mut Vec<(String, Vec<u64>, GgmlType, Vec<u8>)>),
+) -> GgufFile {
+    let (gguf, _) = tiny_gguf();
+    let mut specs = tiny_tensor_specs(&gguf);
+    mutate(&mut specs);
+    build_gguf_from_specs(&specs)
+}
+
+#[test]
+fn tiny_tensor_validation_rejects_missing_extra_shape_and_type() {
+    let (_, cfg) = tiny_gguf();
+
+    let missing = rebuilt_tiny_tensors(|specs| {
+        specs.retain(|(name, _, _, _)| name != "blk.1.ffn_gate_exps.weight");
+    });
+    let err = cfg.validate_tensors(&missing).unwrap_err();
+    assert!(
+        matches!(&err, EngineError::MissingTensor(name) if name == "blk.1.ffn_gate_exps.weight"),
+        "{err}"
+    );
+
+    let extra = rebuilt_tiny_tensors(|specs| {
+        specs.push((
+            "blk.2.attn_norm.weight".into(),
+            vec![64],
+            GgmlType::F32,
+            vec![0u8; 64 * 4],
+        ));
+    });
+    let err = cfg.validate_tensors(&extra).unwrap_err();
+    assert!(
+        matches!(&err, EngineError::UnsupportedFeature(msg) if msg.contains("blk.2.attn_norm.weight")),
+        "{err}"
+    );
+
+    let wrong_shape = rebuilt_tiny_tensors(|specs| {
+        let (_, dims, ty, data) = specs
+            .iter_mut()
+            .find(|(name, _, _, _)| name == "blk.0.attn_q.weight")
+            .unwrap();
+        *dims = vec![64, 32];
+        *ty = GgmlType::F32;
+        *data = vec![0u8; 64 * 32 * 4];
+    });
+    let err = cfg.validate_tensors(&wrong_shape).unwrap_err();
+    assert!(
+        matches!(&err, EngineError::TensorShape { name, .. } if name == "blk.0.attn_q.weight"),
+        "{err}"
+    );
+
+    let wrong_type = rebuilt_tiny_tensors(|specs| {
+        let (_, _, ty, data) = specs
+            .iter_mut()
+            .find(|(name, _, _, _)| name == "blk.0.attn_norm.weight")
+            .unwrap();
+        *ty = GgmlType::F16;
+        *data = vec![0u8; 64 * 2];
+    });
+    let err = cfg.validate_tensors(&wrong_type).unwrap_err();
+    assert!(
+        matches!(&err, EngineError::UnsupportedTensorType { name, ty } if name == "blk.0.attn_norm.weight" && ty.contains("F16")),
+        "{err}"
+    );
+}
+
+#[test]
+fn tiny_multichunk_prefill_matches_sequential_and_split_prefill() {
+    let (gguf, cfg) = tiny_gguf();
+    let model = Arc::new(MinimaxM3Model::new(Arc::new(gguf), cfg, 0).unwrap());
+    // 70 tokens exercise 32-token chunks and MSA selection across >16 blocks
+    // (block size 4, top-2 blocks, 1 forced local block).
+    let ids: Vec<u32> = (0..70).map(|i| ((i * 7 + 3) % 30 + 1) as u32).collect();
+
+    let mut sequential = MinimaxM3Runner::new(Arc::clone(&model), 256).unwrap();
+    let mut seq_last = Vec::new();
+    for (pos, &token) in ids.iter().enumerate() {
+        seq_last = sequential.forward_token(token, pos).unwrap().to_vec();
+    }
+    assert_eq!(sequential.position(), ids.len());
+
+    // One prefill call spanning 3 chunks (32 + 32 + 6).
+    let mut chunked = MinimaxM3Runner::new(Arc::clone(&model), 256).unwrap();
+    let chunk_last = chunked.prefill_batch(&ids, 0, true).unwrap().unwrap();
+    assert_eq!(chunked.position(), ids.len());
+    assert_eq!(
+        chunk_last, seq_last,
+        "chunked prefill must match sequential"
+    );
+
+    // Two explicit prefill calls (35 + 35) spanning chunk boundaries.
+    let mut split = MinimaxM3Runner::new(Arc::clone(&model), 256).unwrap();
+    split.prefill_batch(&ids[..35], 0, false).unwrap();
+    let split_last = split.prefill_batch(&ids[35..], 35, true).unwrap().unwrap();
+    assert_eq!(split.position(), ids.len());
+    assert_eq!(split_last, seq_last, "split prefill must match sequential");
+
+    // Rewind to a chunk boundary and replay the tail bit-exactly.
+    chunked.rewind(35).unwrap();
+    let replayed = chunked
+        .prefill_batch(&ids[35..], 35, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(replayed, seq_last);
+}
+
+#[test]
+fn tiny_prefill_failure_after_first_chunk_rolls_back_and_retry_is_identical() {
+    // Build a model whose embedding table has 32 rows but whose vocabulary is
+    // 40 tokens (output head padded to 40 rows). Tokens < 32 work; token 35
+    // fails in the embedding lookup during the second prefill chunk.
+    let (_, cfg) = tiny_gguf();
+    let padded_output = {
+        let (gguf, _) = tiny_gguf();
+        let mut specs = tiny_tensor_specs(&gguf);
+        let (_, dims, ty, data) = specs
+            .iter_mut()
+            .find(|(name, _, _, _)| name == "output.weight")
+            .unwrap();
+        assert_eq!(*dims, vec![64, 32]);
+        *dims = vec![64, 40];
+        *ty = GgmlType::F32;
+        let mut padded = data.clone();
+        padded.resize(40 * 64 * 4, 0);
+        *data = padded;
+        build_gguf_from_specs(&specs)
+    };
+    let mut bad_cfg = cfg;
+    bad_cfg.n_vocab = 40;
+    let bad_model = Arc::new(MinimaxM3Model::new(Arc::new(padded_output), bad_cfg, 0).unwrap());
+    let prefix: Vec<u32> = (0..10).map(|i| (i % 30 + 1) as u32).collect();
+    let tail: Vec<u32> = (0..70).map(|i| ((i * 5 + 2) % 30 + 1) as u32).collect();
+
+    let mut runner = MinimaxM3Runner::new(Arc::clone(&bad_model), 256).unwrap();
+    runner.prefill_batch(&prefix, 0, false).unwrap();
+    assert_eq!(runner.position(), prefix.len());
+
+    let mut attempted = tail.clone();
+    attempted[40] = 35; // valid for cfg (40) but outside the 32-row embedding
+    let err = runner.prefill_batch(&attempted, prefix.len(), true);
+    assert!(err.is_err(), "token 35 must fail during the second chunk");
+    // Rollback restores the pre-call position (not the second chunk start).
+    assert_eq!(runner.position(), prefix.len());
+
+    // Retrying valid tokens from the restored position succeeds and produces
+    // the same logits as a fresh runner doing prefix + tail.
+    let retry = runner
+        .prefill_batch(&tail, prefix.len(), true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(runner.position(), prefix.len() + tail.len());
+    let mut fresh = MinimaxM3Runner::new(bad_model, 256).unwrap();
+    fresh.prefill_batch(&prefix, 0, false).unwrap();
+    let expected = fresh
+        .prefill_batch(&tail, prefix.len(), true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry, expected);
 }
 
 #[test]
@@ -136,7 +318,7 @@ fn tiny_fixture_matches_reference_logits_all_positions() {
         let logits = runner.forward_token(token, pos).unwrap().to_vec();
         assert_eq!(runner.position(), pos + 1);
         // The reference uses f32 K/V while the Loki state stores K/V as f16;
-        // observed max absolute logit error is printed below (~3e-4).
+        // observed max absolute logit error is printed below (7.019e-4).
         let diff = assert_close(&logits, &expected[pos], 1.0e-3);
         max_diff = max_diff.max(diff);
         sequential.push(logits);
@@ -182,13 +364,12 @@ fn tiny_fixture_matches_reference_logits_all_positions() {
     assert!(r.prefill_batch(&[], 0, false).unwrap().is_none());
     r.prefill_batch(&ids, 0, false).unwrap();
     assert!(r.forward_token(1, ids.len()).is_err());
-    // Failed multi-chunk prefill restores the original position.
+    // Out-of-vocabulary tokens are rejected before any chunk runs.
     let mut r2 = MinimaxM3Runner::new(Arc::clone(&model), 256).unwrap();
     let mut bad = ids.clone();
     bad.extend_from_slice(&[1u32; 40]); // > PREFILL_CHUNK
     bad.push(999); // invalid token in second chunk
     assert!(r2.prefill_batch(&bad, 0, true).is_err());
-    // Token validation happens before any chunk runs.
     assert_eq!(r2.position(), 0);
 }
 
@@ -1045,7 +1226,7 @@ fn real_checkpoint_short_cpu_run() {
     let out = engine
         .generate_text(&GenerateRequest {
             prompt_tokens: Some(prompt_ids),
-            ..GenerateRequest::new("", SamplingParams::greedy(2))
+            ..GenerateRequest::new("", SamplingParams::greedy(3))
         })
         .expect("real CPU generation");
     eprintln!(
@@ -1055,5 +1236,14 @@ fn real_checkpoint_short_cpu_run() {
         out.tokens,
         out.content
     );
-    assert!(!out.tokens.is_empty());
+    // Greedy parity with the pinned patched reference runtime on the same
+    // GGUF/prompt (CPU, f16 K/V, no sampling): " a ___ of" = [258, 92517, 300].
+    // This is a real-checkpoint parity check, not a quality claim for the
+    // lossy Q3_K_M requantization; near-ties can diverge on other prompts.
+    assert_eq!(
+        out.tokens,
+        vec![258, 92517, 300],
+        "content: {:?}",
+        out.content
+    );
 }

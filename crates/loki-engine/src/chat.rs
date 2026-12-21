@@ -1081,7 +1081,12 @@ enum ThinkMarker {
 const THINK_MARKERS_OUT: &[(&str, ThinkMarker)] = &[
     ("<think", ThinkMarker::FlexOpen),
     ("<mm:think>", ThinkMarker::ExactOpen),
-    ("</think", ThinkMarker::FlexClose),
+];
+
+const THINK_MARKERS_OUT_MINIMAX: &[(&str, ThinkMarker)] = &[
+    ("<think", ThinkMarker::FlexOpen),
+    ("<mm:think>", ThinkMarker::ExactOpen),
+    // MiniMax non-thinking turns start with a stray closing marker.
     ("</mm:think>", ThinkMarker::ExactClose),
 ];
 
@@ -1095,21 +1100,31 @@ const THINK_MARKERS_IN: &[(&str, ThinkMarker)] = &[
 ///
 /// Recognises both `<think>` and the `thinking`-style marker (tag followed by
 /// newline) used by Qwen3 templates, plus the exact MiniMax `<mm:think>` /
-/// `</mm:think>` markers. Stray closing markers seen outside a reasoning span
-/// (for example the leading `</mm:think>` of a non-thinking MiniMax turn) are
-/// dropped.
+/// `</mm:think>` markers. For MiniMax models ([`Self::with_minimax`]) a stray
+/// `</mm:think>` seen outside a reasoning span (the leading prefix of a
+/// non-thinking MiniMax turn) is dropped; for every other architecture stray
+/// closing tags such as `</think>` (or `</mm:think>`) are emitted literally.
 pub struct ThinkParser {
     enabled: bool,
     in_think: bool,
     buf: String,
+    /// MiniMax-only stray `</mm:think>` prefix dropping.
+    minimax: bool,
 }
 
 impl ThinkParser {
     pub fn new(enabled: bool) -> Self {
+        Self::with_minimax(enabled, false)
+    }
+
+    /// Construct a parser with architecture-specific marker handling
+    /// (`minimax = true` drops a stray leading `</mm:think>`).
+    pub fn with_minimax(enabled: bool, minimax: bool) -> Self {
         Self {
             enabled,
             in_think: false,
             buf: String::new(),
+            minimax,
         }
     }
 
@@ -1145,6 +1160,8 @@ impl ThinkParser {
         loop {
             let markers = if self.in_think {
                 THINK_MARKERS_IN
+            } else if self.minimax {
+                THINK_MARKERS_OUT_MINIMAX
             } else {
                 THINK_MARKERS_OUT
             };
@@ -1770,7 +1787,7 @@ mod tests {
 
     #[test]
     fn think_parser_mm_think_markers_and_stray_closing_prefix() {
-        let mut p = ThinkParser::new(true);
+        let mut p = ThinkParser::with_minimax(true, true);
         let mut all = Vec::new();
         for chunk in ["Hi <mm:thi", "nk>let me think</mm:th", "ink> there!"] {
             all.extend(p.feed(chunk));
@@ -1789,7 +1806,7 @@ mod tests {
 
         // Non-thinking MiniMax turns start with a stray closing marker that
         // must be dropped, including when split across deltas.
-        let mut p = ThinkParser::new(true);
+        let mut p = ThinkParser::with_minimax(true, true);
         let mut all = Vec::new();
         for chunk in ["</mm:th", "ink>answer", " done"] {
             all.extend(p.feed(chunk));
@@ -1810,6 +1827,75 @@ mod tests {
         all.extend(p.finish());
         let text: String = all.into_iter().map(|(_, t)| t).collect();
         assert_eq!(text, "a <mmx b");
+    }
+
+    #[test]
+    fn think_parser_preserves_stray_closing_tags_for_non_minimax() {
+        for raw in [
+            "Use </think> in docs",
+            "literal </mm:think> marker",
+            "thinking\n\n</think\n\nAnswer",
+        ] {
+            let mut p = ThinkParser::new(true);
+            let mut all = p.feed(raw);
+            all.extend(p.finish());
+            let mut content = String::new();
+            for (ch, text) in all {
+                assert_eq!(ch, ThinkChannel::Content, "raw {raw:?}");
+                content.push_str(&text);
+            }
+            assert_eq!(content, raw);
+        }
+        // MiniMax still drops the leading stray marker.
+        let mut p = ThinkParser::with_minimax(true, true);
+        let mut all = p.feed("</mm:think>answer");
+        all.extend(p.finish());
+        let text: String = all.into_iter().map(|(_, t)| t).collect();
+        assert_eq!(text, "answer");
+    }
+
+    #[test]
+    fn minimax_tojson_default_is_arch_aware_and_explicit_kwargs_win() {
+        let tok = tiny_tokenizer();
+        let msgs = [ChatMessage::new("user", "café")];
+        let mut opts = ChatOptions::default();
+        opts.add_generation_prompt = false;
+        // MiniMax bare `tojson` defaults to ensure_ascii=False (literal UTF-8).
+        let rendered = render_chat_template(
+            Some("{{ messages[0].content | tojson }}<mm:think>"),
+            &tok,
+            &msgs,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(rendered, "\"café\"<mm:think>");
+        // Explicit kwargs still override the MiniMax default.
+        let rendered = render_chat_template(
+            Some("{{ messages[0].content | tojson(ensure_ascii=True) }}<mm:think>"),
+            &tok,
+            &msgs,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(rendered, "\"caf\\u00e9\"<mm:think>");
+        // Every other template keeps the Python json.dumps default
+        // ensure_ascii=True for bare `tojson`.
+        let rendered = render_chat_template(
+            Some("{{ messages[0].content | tojson }}"),
+            &tok,
+            &msgs,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(rendered, "\"caf\\u00e9\"");
+        let rendered = render_chat_template(
+            Some("{{ messages[0].content | tojson(ensure_ascii=False) }}"),
+            &tok,
+            &msgs,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(rendered, "\"café\"");
     }
 
     fn tiny_tokenizer() -> Tokenizer {

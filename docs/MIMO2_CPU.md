@@ -189,12 +189,13 @@ filter that reproduces Python `json.dumps` semantics (`ensure_ascii`, `indent`,
 literal UTF-8 when `ensure_ascii=false`, no HTML escaping, lowercase
 `\uXXXX`/surrogate escapes when `ensure_ascii=true`, Python bool-as-int indent
 `true` -> 1 space / `false` -> 0 spaces, `none`/`undefined` -> compact). The
-`tojson` override is deliberately registered for **all** minijinja chat templates
-(not only `mimo2`): its no-argument defaults are Python `json.dumps` defaults
-(`ensure_ascii=true`, literal `<>&'` with no HTML escaping, Python separators) and
-are pinned by a regression test; no other bundled template used `tojson` before the
-override. The `minijinja` `preserve_order` feature keeps object key insertion
-order. The template renders
+`tojson` override is registered for **all** minijinja chat templates (not only
+`mimo2`): `mimo2` and every non-MiniMax template keep Python `json.dumps`
+no-argument defaults (`ensure_ascii=true`, literal `<>&'` with no HTML escaping,
+Python separators), pinned by a regression test; MiniMax-M3 templates use the
+same filter with their reference bare default `ensure_ascii=false` and explicit
+kwargs always win. The `minijinja` `preserve_order` feature keeps object key
+insertion order. The template renders
 `<|im_start|>role\n...<|im_end|>` turns, a leading system tools block
 (`<tools>\n{json}\n</tools>`), assistant `<think>reasoning</think>content` plus
 `<tool_call><function=NAME>...` blocks, and generation prompt
