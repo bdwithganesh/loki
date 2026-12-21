@@ -1,0 +1,301 @@
+# Muse-Glimmer 1.5 30B (`muse-glimmer`) CPU backend
+
+Status: **CPU-only text inference implemented** in `crates/loki-engine/src/muse_glimmer/`.
+The model loads from a GGUF checkpoint with `general.architecture = muse-glimmer`,
+validates the full metadata and tensor contract, and runs greedy/sampled text
+generation through the existing CPU quantization kernels and engine/CLI/serve
+paths. Vision (`mmproj`), the DFlash2 drafter, GPU/hybrid execution, paged KV,
+slot snapshots, persistent prompt caches, int8/F16 KV and speculative decoding
+are deferred and rejected by the loader.
+
+## Geometry and schedule
+
+| Item | Value |
+|---|---|
+| Checkpoint geometry | hidden 6656, vocab 202,048, layers 52, feed-forward 19,968, context 1,048,576 |
+| Attention | 32 query heads / 2 KV heads (GQA group 16), head dim 128, scale `1/sqrt(128)` |
+| Layer schedule | 39 sliding-window attention layers (window 2048) + 13 full-attention **NoPE** layers at indices 3, 7, ..., 51 |
+| Positional encoding | Sliding layers only: interleaved adjacent-pair RoPE, theta 500,000, layout stored in GGUF (HF `rotate_half` rows un-permuted at conversion) |
+| Norms | RMS epsilon 1e-5; post-attention / post-FFN norms epsilon 1e-8; final norm epsilon 1e-5 |
+| Output | Untied head (`output.weight`); `0.1961161345243454 * logits`, then `20 * tanh(logits / 20)` |
+| Quantization | Supported GGML matrix types (real IQ4_XS file: 365 IQ4_XS + 52 Q5_K + 1 Q6_K + 313 F32 norms); synthetic F32 checkpoints supported |
+| Tokenizer | GPT-2 byte-level BPE, `tokenizer.ggml.pre = "llama4"` (GPT-4o/o200k pre-tokenizer) |
+| Chat | Embedded Muse-Glimmer template (`<|start|>ROLE [to=RECIPIENT]<|message|>BODY<|eom|>/<|eot|>`), rendered natively |
+
+`MuseGlimmerConfig::from_gguf` requires all of the real checkpoint's architecture
+keys (`muse-glimmer.block_count`, `context_length`, `embedding_length`,
+`feed_forward_length`, `attention.head_count`, `attention.head_count_kv`,
+`attention.key_length`, `attention.value_length`,
+`attention.layer_norm_rms_epsilon`, `attention.sliding_window`,
+`attention.sliding_window_pattern`, `rope.freq_base`,
+`final_logit_softcapping`, `logit_scale`) plus `general.architecture = muse-glimmer`,
+`general.type = model` and the tokenizer keys (`model = gpt2`, `pre = llama4`,
+`tokens`). Unknown `muse-glimmer.*` keys are rejected; other namespaces
+(`general.*` auxiliary/sampling fields, `atomic.*` abliteration metadata,
+`quantize.*` importance matrices, split-file keys) are ignored because the
+edit/importance metadata is already baked into the stored weights. Geometry is
+validated (positive dimensions, `key_length == value_length`, even head dim,
+`head_count % head_count_kv == 0`, pattern length == block count, positive
+window when any sliding layer exists, finite positive epsilon/theta/scale/cap).
+Only for the real 52-layer geometry is the `[sliding, sliding, sliding, full] * 13`
+schedule enforced; tiny synthetic fixtures may carry any explicit pattern.
+Vocabulary size is derived from `token_embd.weight` `[hidden, vocab]`, and the
+optional special ids (`eos_token_id`, `eot_token_id`) must fall inside it.
+
+## Tensor map and stored conventions
+
+Global tensors (3): `token_embd.weight` `[hidden, vocab]`,
+`output_norm.weight` `[hidden]` F32, `output.weight` `[hidden, vocab]` (untied).
+
+Per block `blk.N.*` (14, N = 0..51): `attn_norm.weight` `[hidden]` F32,
+`attn_q.weight` `[hidden, 4096]`, `attn_k.weight` `[hidden, 256]`,
+`attn_v.weight` `[hidden, 256]`, `attn_output.weight` `[4096, hidden]`,
+`attn_gate.weight` `[hidden, 4096]`, `attn_q_norm.weight` `[128]` F32,
+`attn_k_norm.weight` `[128]` F32, `post_attention_norm.weight` `[hidden]` F32,
+`ffn_norm.weight` `[hidden]` F32, `ffn_gate.weight` `[hidden, 19968]`,
+`ffn_up.weight` `[hidden, 19968]`, `ffn_down.weight` `[19968, hidden]`,
+`post_ffw_norm.weight` `[hidden]` F32. No biases, no MoE/MTP/vision tensors.
+`validate_tensors` checks the exact inventory (3 + 14 * layers), every name,
+shape, storage type and full-file byte range; norm tensors must be F32 and
+matrix tensors must use a supported floating/quantized GGML type.
+
+Stored conventions (already transformed in the GGUF; do not apply HF transforms
+again):
+
+- The four centered per-layer norms (`attn_norm`, `post_attention_norm`,
+  `ffn_norm`, `post_ffw_norm`) store `1 + weight` gains. `output_norm.weight`
+  is an ordinary RMSNorm gain without the shift.
+- `attn_q_norm.weight` is synthesized as all `3.87` (`qk_scale_factor`) and
+  `attn_k_norm.weight` as all `1.0`. Both are applied as per-head scaleless
+  RMSNorm gains (eps 1e-5), absorbing the query scale factor.
+- Q/K projection rows are stored in the interleaved GGML-NORM layout
+  (`real_0, imag_0, real_1, imag_1, ...`) rather than HF's split-half
+  `rotate_half` order. The runner applies adjacent-pair RoPE directly in this
+  stored layout. Full-attention layers skip RoPE entirely (NoPE).
+
+## Forward semantics
+
+All activations, residuals, logits and KV rows are f32:
+
+1. Embedding row lookup, then weightless RMSNorm (`eps = 1e-5`): no gain before
+   layer 0.
+2. For each layer:
+   - `h = rms(x, attn_norm)`; project `q = W_q h`, `k = W_k h`, `v = W_v h`.
+   - Per-head Q/K RMSNorm with the stored gain vectors (query 3.87, key 1.0),
+     then interleaved RoPE on sliding layers only (position `pos`, theta 500k).
+   - Store K/V at `pos` in the layer's f32 cache; GQA head `h` reads KV head
+     `h / 16`. Sliding layers attend `j in [max(0, pos - 2047), pos]`; full
+     layers attend `j in [0, pos]`. Dot product scale `1/sqrt(128)`, f32
+     softmax and value accumulation.
+   - Gate: `sigmoid(W_gate h)` multiplies the attention output before
+     `W_output`; the gate input is the pre-attention normed `h`.
+   - `x = residual + rms(attn_out, post_attention_norm, eps = 1e-8)`.
+   - FFN: `h2 = rms(x, ffn_norm, eps = 1e-5)`,
+     `f = (silu(W_gate h2) * (W_up h2)) W_down`, then
+     `x = residual + rms(f, post_ffw_norm, eps = 1e-8)`.
+3. Final `h = rms(x, output_norm, eps = 1e-5)`, untied head `logits = W_out h`,
+   then multiply by `logit_scale` (0.1961161345243454) followed by
+   `softcap * tanh(logits / softcap)` (20.0). The runner leaves logits raw if a
+   manually constructed config has neither option.
+
+## KV state and memory
+
+One `SlotState` per engine slot owns f32 K and V tables in the per-position
+layout `[kv_head * head_dim]` (256 K floats + 256 V floats = 512 floats =
+2 KiB per layer per position for the real geometry):
+
+- Full-attention layers keep every position: `13 * capacity * 512 * 4` bytes
+  (26 KiB/token; 208 MiB at 8,192; 3.25 GiB at 131,072; 26 GiB at 1,048,576).
+- Sliding layers use a ring of `min(capacity, 2048 + 64)` rows
+  (2,112 rows at real capacity): `39 * 2112 * 2048 = 168,673,280` bytes
+  (~160.9 MiB) regardless of context above 2,112.
+- Total per slot: **386,793,472 bytes** (~368.9 MiB) at 8,192, ~3.41 GiB at
+  131,072, ~26.2 GiB at 1,048,576. `max_slots` multiplies memory; each slot owns a
+  full `SlotState` and scratch buffers.
+
+`SlotState::rewind(pos)` retains full-layer rows and accepts a rewind only if
+every sliding layer still has `current - ring_len <= pos - (window - 1)`
+(meaning all positions needed by the next query are still in the ring); `pos = 0`
+always resets and `pos > current` errors. `RunnerBackend::rewind` resets on a
+refused rewind, and `Engine::generate` checks the runner position after rewind
+and falls back to a full prefill from position 0 (`reused = 0`) when the
+bounded ring cannot retain the cached prefix. Slot snapshots, persistent prompt
+caches and paging are not implemented for this backend and report
+`UnsupportedFeature`.
+
+## Tokenizer and chat rendering
+
+- `loki-tokenizer` maps `llama4` (and aliases `gpt-4o`, `kanana2`, `talkie`) to
+  the GPT-4o/o200k pre-tokenizer pattern: case-aware word runs, 1–3 digit
+  groups, punctuation + `/\r\n` runs, newline handling and whitespace. `llama3`
+  and the other existing pre-tokenizers are unchanged. `encode_raw` skips
+  prepending BOS when the text already starts with the BOS token literal
+  (Muse-Glimmer templates render `<|begin_of_text|>` themselves).
+- Special ids: BOS 200000 `<|begin_of_text|>`, EOS 200001 `<|end_of_text|>`,
+  `<|eom|>` 200007 (message separator, **not** a stop id), `<|eot|>` 200008
+  (registered as an extra stop id at engine load), `<|start|>` 200022,
+  `<|message|>` 200023.
+- `render_muse_glimmer_template` (in `chat.rs`, dispatched automatically when
+  the embedded template contains `atem:function_calls`, `Reasoning effort` and
+  `<|start|>system`) reproduces the 291-line template natively because minijinja
+  does not support its `{% generation %}` loss-mask block. The output matches
+  the Python Jinja2 oracle byte-for-byte for:
+  - the synthetic system preamble (`You are an open source large language model
+    trained by Meta Superintelligence Labs`, `Knowledge cutoff`, `Current date`,
+    `Reasoning strength`, valid recipients list);
+  - first-message system/developer instructions folded into the preamble with
+    the four `Reasoning effort` → `Reasoning strength` rewrites; subsequent
+    system/developer messages emitted as role messages;
+  - reasoning effort `low`=8, `medium`=32, `high`=256, `xhigh`=512 (default),
+    aliases `minimal`→`low` and `max`→`xhigh`; unknown values raise
+    `Template("Unsupported reasoning_effort: ...")`;
+  - no-thinking mode (`enable_thinking = false`, or effort `none`/`off`): uses
+    low strength (8) and, when `add_generation_prompt` is true, appends the
+    closed empty reasoning message
+    `<|start|>assistant to=self<|message|><|eom|><|start|>assistant`;
+  - user messages (with optional `render_timestamp` string prefix), assistant
+    reasoning (`reasoning_content` or `reasoning`) as `to=self ... <|eom|>`,
+    content to user/commentary/self/custom recipients with `end_turn`, ATEM
+    tool calls (`<atem:function_calls>...`) with mapping-only arguments and
+    typed JSON values, tool results by name or matched `tool_call_id`;
+  - tool definitions (function and `namespace` tools, deferred/ eager members,
+    `tool_name_only` deferred-render mode, empty parameter schemas and
+    `additionalProperties: false` insertion), `response_format` JSON-schema
+    instruction, escaping of `<|`, media placeholders, headers and attributes,
+    and template-compatible JSON spacing / key order / UTF-8 literals;
+  - common template errors (tool message without name/id, non-mapping tool
+    arguments).
+- `ChatMessage` carries optional `recipient`, `end_turn`, `reasoning`,
+  `render_timestamp` and `timestamp` fields for the template branches.
+- The native ATEM **output parser** (turning generated `to=self` /
+  `to=<tool>` messages into reasoning/content/tool-call events) is deferred:
+  generation currently emits the raw markup through the normal decoder. Serve
+  tool-call event conversion and the Qwen-style reasoning parser are unchanged.
+
+## Engine and CLI integration
+
+- `Engine::load` detects `general.architecture = muse-glimmer`, validates
+  options, config and tensors, registers the `<|eot|>` stop id, builds
+  `MuseGlimmerRunner` slots with backend label `cpu (muse-glimmer)` and reports
+  `ModelInfo.kv_type = "f32"` plus a `muse_glimmer` summary (`hidden_size`,
+  `vocab_size`, `layers`, `sliding_layers`, `full_attention_layers`, `heads`,
+  `kv_heads`, `head_dim`, `intermediate_size`, `sliding_window`,
+  `context_length`). `/props` and `loki info` expose the same summary.
+- `loki-formats` lists `muse-glimmer` among supported GGUF architectures, so
+  `loki inspect` reports `architecture: muse-glimmer`, `loadable: true` and the
+  tensor/type inventory for GGUF files. HF SafeTensors/PyTorch directory
+  conversion for `muse_glimmer` is deferred; GGUF is the supported input.
+- Deferred options are rejected with `UnsupportedFeature("muse-glimmer: ...")`:
+  GPU device, `--gpu-layers N>0` / `auto` (the implicit `all` default stays
+  inert), speculative modes/draft models, persistent prompt-cache directories,
+  paged KV flags, int8 KV, MoE cache/format/fast-path options, VRAM budgets and
+  non-default GPU weight formats. Explicit `--gpu-layers all|auto|N>0` on
+  CPU-only architectures (`qwen4exp`, `muse-glimmer`) is rejected at the CLI
+  boundary by the generalized guard.
+- Slot snapshot save/restore and speculative verification return clear
+  unsupported errors.
+
+## Verification
+
+Always-run tests (`cargo test --workspace`):
+
+- `muse_glimmer` unit tests: no-gain RMSNorm, per-head 3.87/1.0 QK norm,
+  interleaved RoPE vs HF split-half on the un-permuted layout, gate/SwiGLU,
+  softcap range/order, sliding-window bounds, ring lengths/memory formulas,
+  rewind boundaries, metadata rejection matrix (missing/unknown/bad fields,
+  schedule check, tokenizer constraints, 52-layer schedule).
+- Synthetic tiny model oracle: an 8-layer 32-hidden model (window 4, full NoPE
+  layers at 3 and 7) and a 6-layer non-multiple-of-4 edge model built from the
+  same deterministic seed/LCG specification as an offline HF
+  `MuseGlimmerTextModel` oracle. The golden file stores logits for every prompt
+  position, a long 80-token prompt (positions across the sliding-ring wrap) and
+  greedy sequences. Observed maximum absolute logit difference ≈ 1.8e-6
+  (test tolerance 1e-4); token-by-token, full `prefill_batch`, chunked prefill
+  and post-reset logits are bitwise identical; greedy ids match HF. Rewind
+  replay is bitwise identical and rewind refusal boundaries are checked.
+- Tiny tokenizer fixture generated by Python `tokenizers` with the llama4
+  pre-tokenizer: exact id parity for ASCII, contractions, digit runs,
+  punctuation, newlines, slashes, accented/Latin, CJK, Cyrillic/Greek/Arabic,
+  combining marks, emoji and special tokens; BOS dedup; alias pre-types;
+  llama3 still differs.
+- 34 chat-template golden cases from Python Jinja2 (generation tags stripped,
+  reference `tojson`): simple France prompt (823 chars), system rewrite,
+  strength-line omission, effort values/aliases, no-thinking variants, assistant
+  reasoning/content/recipients/end_turn, consecutive messages, ATEM tool calls
+  with nested/typed/escaped arguments, tool results by id/name, complex
+  tool/namespace/deferral definitions (both deferred modes), response formats,
+  timestamps/escaping, cutoff/date handling and template errors.
+- Synthetic engine tests: `Engine::load` metadata/ModeInfo/summary, KV byte
+  estimates, stop-id registration (EOS + EOT, not EOM), native chat dispatch,
+  greedy parity through `Engine::generate`, the full deferred-option rejection
+  matrix, snapshot rejection, safe prompt-cache reuse and far-rewind fallback
+  matching a fresh engine.
+- `loki-formats` inspect test reports `muse-glimmer` GGUF as loadable; CLI guard
+  unit test covers both CPU-only architectures.
+
+Real-checkpoint tests (`crates/loki-engine/tests/muse_glimmer.rs`) run when
+`LOKI_MUSE_GLIMMER_MODEL` points to the GGUF, or when the default
+`E:\loki\models\muse-glimmer\Muse-Glimmer-1.5-30B-Uncensored-IQ4_XS.gguf` exists
+with the expected final size 15,218,454,464 bytes; otherwise each prints a skip
+line and returns. They assert the 731-tensor / IQ4_XS 365 + Q5_K 52 + Q6_K 1 +
+F32 313 inventory, `loki inspect` loadability, real geometry/summary/KV sizes,
+special ids, France prompt rendering/token ids (166 tokens) and plain tokenizer
+goldens, greedy generation with deterministic reruns, and short
+token-by-token/prefill parity.
+
+**Measured on the complete IQ4_XS artifact (15,218,454,464 bytes, byte-exact
+final size; release `loki-cli` / release test binary, Windows 11, Ryzen 9
+7950X, 96 GiB RAM):**
+
+- `loki inspect --json` (header-only): **1,372 ms** — architecture
+  `muse-glimmer`, 731 tensors, 27,854,794,240 parameters, 15,205,315,840 tensor
+  bytes, dtypes `f32: 313`, `iq4_xs: 365`, `q5_K: 52`, `q6_K: 1`, `loadable:
+  true`.
+- `loki info` (engine load + validation + runner init, default 8,192 context):
+  **1,662 ms**, `kv_cache_bytes = 386,793,472`, `kv_type = "f32"`, backend
+  `cpu (muse-glimmer)`, tokenizer `gpt2`/`llama4`, `muse_glimmer` summary
+  (52 layers, 39 sliding, 13 full, 32/2 heads, head dim 128, FFN 19,968,
+  window 2,048, context 1,048,576).
+- `loki tokenize "What is the capital of France?" --json`: **572 ms**, ids
+  `[3668, 373, 290, 7963, 323, 11698, 43]` matching the offline reference
+  tokenizer exactly.
+- Real gated tests (`real_muse_glimmer_inspect_info_and_tokenizer`,
+  `real_muse_glimmer_greedy_sanity`): **both pass**. Engine load 533 ms (inspect
+  test) / 381 ms (greedy test); the rendered 823-char France chat prompt
+  tokenizes to the expected **166 ids** (`REAL_FRANCE_PROMPT_IDS`); greedy
+  8-token budget with 512 context: first request (166-token prefill + 7 decode
+  forwards) **63.94 s**, cached deterministic rerun **2.89 s**, reported
+  **3.167 tok/s** decode; generated tokens
+  `[328, 19669, 200023, 2991, 1657, 328, 3168, 38]` (decoded with specials
+  skipped: `" to=selfWe need to answer:"`; the model starts a reasoning turn
+  `to=self<|message|>We need to answer:` and stops on the token budget because
+  the native ATEM output parser is deferred). Short 4-token token-by-token vs
+  `prefill_batch` logits are bitwise identical. No independent full-model logit
+  oracle exists locally, so this is a load/tokenizer/template/greedy sanity
+  check rather than a numerical parity claim; tokenizer and chat-template
+  goldens are exact against offline reference oracles.
+- Release CLI smoke on the complete artifact: `loki inspect --json` 1.37 s,
+  `loki info` 1.66 s, `loki tokenize ... --json` 572 ms; explicit
+  `--gpu-layers all` / `--gpu-layers 2` on `run`/`serve` rejected by the CLI
+  CPU-only guard; `loki run <gguf> --prompt "What is the capital of France?
+  Reply with only the city name." --max-tokens 8 --temperature 0 --ctx-size 512`
+  reported 15-token prefill 5.89 s (2.5 tok/s) and 7-token decode 1.85 s
+  (3.78 tok/s), finished on stop, and printed `Paris` after the raw ATEM
+  prefix `<|eom|><|start|>assistant to=user<|message|>` (special tokens still
+  appear in raw CLI output because the native ATEM output parser is deferred).
+
+## Deferred / limits
+
+- Vision tower and `mmproj` projectors, DFlash2 drafter/speculative decoding,
+  adapter/LoRA files, MTP.
+- GPU and hybrid execution, GPU kernels for Muse-Glimmer, batched/parallel
+  prefill (token loop is sequential; each token streams the full ~14.2 GiB
+  weights from the mmap/OS cache), F16/int8 KV, paged KV, slot snapshots,
+  persistent prompt caches.
+- Native ATEM output parser/tool-call extraction in engine/serve; raw decoded
+  markup until that lands.
+- Hugging Face SafeTensors / PyTorch `.bin` directory loading or conversion for
+  `muse_glimmer`; only GGUF is supported.
+- Real-model numbers in `docs/MUSE_GLIMMER_CPU.md` are from a single measured
+  CPU run on the complete IQ4_XS artifact; no full-model logit reference was
+  available locally.

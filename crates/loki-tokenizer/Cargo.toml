@@ -12,3 +12,6 @@ description = "Loki crate loki-tokenizer"
  thiserror.workspace = true
  serde.workspace = true
  fancy-regex.workspace = true
+
+[dev-dependencies]
+ serde_json.workspace = true

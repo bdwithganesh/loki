@@ -11,7 +11,8 @@ Hugging Face **SafeTensors** and **PyTorch `.bin`** checkpoints (single file, in
 model directory with `config.json` + tokenizer files) directly for
 `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral` via a read-only virtual GGUF view
 (`loki-formats`), plus canonical Qwen4-35B-A3B **legacy v3 containers** (`.ninfer`) directly for
-`qwen4exp`. `loki convert` streams those checkpoints into canonical GGUF; `loki inspect`
+`qwen4exp`, and GGUF Muse-Glimmer 1.5 30B text checkpoints directly for `muse-glimmer`
+(CPU-only text backend). `loki convert` streams those checkpoints into canonical GGUF; `loki inspect`
 also summarizes legacy GGML and ONNX files (inspect-only), legacy v3 containers for other
 architectures (inspect-only), and uses a metadata-only PyTorch view (no storage decompression or
 tensor gathers). See
@@ -484,13 +485,18 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   invariants and measured IOCP-vs-threads numbers. The staging ring and `loki-io`
   container path also power the real paged/streamed KV cache above; see
   [docs/PAGED_KV.md](PAGED_KV.md).
-- **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, and `qwen4exp`
+- **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`
   (Qwen4-35B-A3B, CPU backend only; see the Qwen4exp note below and
-  [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md)).
-- **Tokenizers:** GPT-2 byte-level BPE (with GPT-2 / Llama-3 / Qwen pre-tokenizer patterns) and
+  [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md)) and `muse-glimmer` (Muse-Glimmer 1.5 30B dense text,
+  CPU backend only; see [docs/MUSE_GLIMMER_CPU.md](MUSE_GLIMMER_CPU.md)).
+- **Tokenizers:** GPT-2 byte-level BPE (with GPT-2 / Llama-3 / Llama-4/GPT-4o `llama4` / Qwen
+  pre-tokenizer patterns, BOS-literal dedup for templates that render BOS themselves) and
   SentencePiece (`llama`) vocabularies, including streaming UTF-8-safe decode.
-- **Chat:** minijinja chat templates embedded in the GGUF (ChatML fallback), `thinking` reasoning
-  parsing for Qwen3-style `...` output, and tool definitions passed to templates.
+- **Chat:** minijinja chat templates embedded in the GGUF (ChatML fallback), a native renderer
+  for the embedded Muse-Glimmer `<|start|>`/`to=RECIPIENT` template (reasoning strengths,
+  no-thinking mode, tools/ATEM markup, `response_format`), `thinking` reasoning
+  parsing for Qwen3-style `...` output, and tool definitions passed to templates. Muse-Glimmer
+  ATEM output parsing is deferred (raw markup is decoded).
 - **Tool calling (Qwen/Hermes `<tool_call>` markup):** parses generated
   `<tool_call>{"name": "...", "arguments": {...}}</tool_call>` blocks (one or more calls, pretty or
   compact JSON, nested braces, escaped quotes; malformed blocks stay literal text) into OpenAI
@@ -617,6 +623,29 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   deferred and rejected with clear `UnsupportedFeature` errors. Verification results, measured
   CPU throughput and the documented near-tie divergence are in
   [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md).
+- **Muse-Glimmer 1.5 30B (`muse-glimmer`, dense text) CPU backend:** strict validation of the 14
+  required `muse-glimmer.*` architecture keys plus tokenizer metadata (`gpt2`, `llama4`, token
+  array length) and the exact `3 + 14 * 52 = 731`-tensor inventory (names/shapes/F32 norms,
+  supported quantized matrix types, full-file byte ranges; unknown `muse-glimmer.*` rejected,
+  optional `atomic.*`/`quantize.*` ignored). 52 blocks: 39 sliding-window attention layers
+  (window 2,048, interleaved RoPE theta 500k in stored GGUF layout) and 13 full-attention NoPE
+  layers at 3, 7, ..., 51; GQA 32 query / 2 KV heads × 128, per-head QK scaleless RMSNorm with
+  stored 3.87/1.0 gains, sigmoid attention gate, centered RMSNorm gains stored as `1+w`, post
+  norms eps 1e-8, SwiGLU FFN, untied head with logit scale 0.1961161345243454 then 20·tanh
+  softcap. The CPU runner uses f32 activations/residual/KV with bounded sliding rings
+  (`min(capacity, 2048+64)` rows per sliding layer) and safe rewind; a refused far rewind falls
+  back to a full prefill. `ModelInfo.muse_glimmer` summarizes geometry; `kv_type` is `f32`;
+  backend label is `cpu (muse-glimmer)`. The `llama4` pre-tokenizer, BOS-literal dedup, EOS
+  200001 + EOT 200008 stops (EOM 200007 is not a stop), and a native renderer for the embedded
+  Muse-Glimmer chat template (reasoning strength 8/32/256/512 with `minimal`/`max` aliases,
+  no-thinking level 8 with closed empty `to=self` message, system rewrite, tools/ATEM/namespaces,
+  `response_format`, escaping, tool results) are implemented. GPU/hybrid execution, vision
+  `mmproj`, DFlash2 drafting/speculation, paged KV, snapshots/persistent caches, int8/F16 KV,
+  HF SafeTensors/PyTorch mapping and the native ATEM output parser are deferred; explicit
+  `--gpu-layers all|auto|N>0` is rejected by the CLI guard. Verification details, tiny-model HF
+  parity, measured real-artifact timings (`loki inspect` 1.37 s, `loki info` 1.66 s, 166-token
+  chat prompt greedy 63.9 s first / 2.9 s cached, raw prompt returns `Paris` at 3.78 tok/s
+  decode) and gated tests are in [docs/MUSE_GLIMMER_CPU.md](MUSE_GLIMMER_CPU.md).
 
 ## Quick start
 

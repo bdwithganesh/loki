@@ -17,9 +17,19 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_turn: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_timestamp: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
 }
 
 impl ChatMessage {
@@ -29,8 +39,13 @@ impl ChatMessage {
             content: content.into(),
             name: None,
             reasoning_content: None,
+            reasoning: None,
             tool_calls: None,
             tool_call_id: None,
+            recipient: None,
+            end_turn: None,
+            render_timestamp: None,
+            timestamp: None,
         }
     }
 }
@@ -569,6 +584,643 @@ fn render_qwen4_template(
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Muse-Glimmer native chat template renderer
+// ---------------------------------------------------------------------------
+
+const MUSE_BOS_FALLBACK: &str = "<|begin_of_text|>";
+const MUSE_TOOL_DEFS_PREAMBLE: &str = concat!(
+    "In this environment you have access to a set of tools you can use to answer the user's question.\n\n",
+    "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n",
+    "<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n",
+    "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n",
+    "...\n</atem:invoke>\n</atem:function_calls>\n\n",
+    "String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n",
+    "Here are the functions available in JSONSchema format:\n",
+);
+const MUSE_TOOL_DEFS_EPILOGUE: &str = concat!(
+    "\n\n",
+    "Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n",
+    "(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n",
+    "to=example_tool_name_1.example_function_name_1\n\n",
+    "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n",
+    "<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n",
+    "</atem:invoke>\n</atem:function_calls>\n\n",
+    "to=example_tool_name_2.example_function_name_2\n\n",
+    "<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n",
+    "<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n",
+    "<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n",
+    "</atem:invoke>\n</atem:function_calls>\n\n",
+    "Tool Use Constraints:\n",
+    "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.",
+);
+
+/// Neutralise control sequences in caller-supplied text (`esc` macro).
+fn muse_esc(value: &str) -> String {
+    value
+        .replace("<|", "< |")
+        .replace("<image>", "< image>")
+        .replace("<video>", "< video>")
+}
+
+/// Header escaping (`esc_header` macro): `esc` plus newlines to spaces.
+fn muse_esc_header(value: &str) -> String {
+    muse_esc(value).replace('\r', " ").replace('\n', " ")
+}
+
+/// Attribute escaping (`esc_attr` macro): `esc_header` plus HTML entities.
+fn muse_esc_attr(value: &str) -> String {
+    muse_esc_header(value)
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn muse_tojson(value: &serde_json::Value) -> String {
+    qwen4_json(value)
+}
+
+fn muse_tojson_string(value: &str) -> String {
+    qwen4_json(&serde_json::Value::String(value.to_string()))
+}
+
+fn muse_message_reasoning(message: &ChatMessage) -> Option<&str> {
+    match message
+        .reasoning_content
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        Some(value) => Some(value),
+        None => message.reasoning.as_deref().filter(|s| !s.is_empty()),
+    }
+}
+
+/// Render one assistant tool call as ATEM markup (`render_atem` macro).
+fn muse_render_atem(tc: &serde_json::Value) -> Result<String, EngineError> {
+    let function = tc
+        .as_object()
+        .and_then(|m| m.get("function"))
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| {
+            EngineError::Template(
+                "tool_call is missing a function object with name and arguments".into(),
+            )
+        })?;
+    let name = jinja_string_value(function.get("name").unwrap_or(&serde_json::Value::Null));
+    let args = match function.get("arguments") {
+        Some(serde_json::Value::Object(map)) => map,
+        _ => {
+            return Err(EngineError::Template(
+                "This chat template requires tool_call.function.arguments to be a dict (mapping). The jinja sandbox has no JSON parser, so deserialize the arguments string before calling apply_chat_template."
+                    .into(),
+            ))
+        }
+    };
+    let mut out = String::from("<atem:function_calls>\n<atem:invoke name=\"");
+    out.push_str(&muse_esc_attr(&name));
+    out.push_str("\">\n");
+    for (key, value) in args {
+        out.push_str("<atem:parameter name=\"");
+        out.push_str(&muse_esc_attr(key));
+        out.push_str("\">");
+        match value {
+            serde_json::Value::Bool(true) => out.push_str("true"),
+            serde_json::Value::Bool(false) => out.push_str("false"),
+            serde_json::Value::Null => out.push_str("null"),
+            serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
+                out.push_str(&muse_esc(&muse_tojson(value)));
+            }
+            serde_json::Value::Number(n) => out.push_str(&muse_esc(&n.to_string())),
+            serde_json::Value::String(s) => out.push_str(&muse_esc(s)),
+        }
+        out.push_str("</atem:parameter>\n");
+    }
+    out.push_str("</atem:invoke>\n</atem:function_calls>");
+    Ok(out)
+}
+
+/// One function line in the tool metadata/schema sections (`fn_line` macro).
+fn muse_fn_line(
+    name: &str,
+    function: &serde_json::Map<String, serde_json::Value>,
+    deferred: bool,
+    mode: &str,
+) -> String {
+    let description_value = function
+        .get("description")
+        .filter(|v| json_truthy(v))
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::String(String::new()));
+    let description = jinja_string_value(&description_value);
+    if deferred {
+        let desc = if mode == "tool_name_only" {
+            "[deferred: use tool_search to load full schema]".to_string()
+        } else {
+            format!("{description} [deferred: use tool_search to load full schema]")
+        };
+        format!(
+            "\n{{\"name\": {}, \"description\": {}, \"defer_loading\": true}}",
+            muse_esc(&muse_tojson_string(name)),
+            muse_esc(&muse_tojson_string(&desc))
+        )
+    } else {
+        let parameters = function
+            .get("parameters")
+            .filter(|v| json_truthy(v))
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        let params_str = match &parameters {
+            serde_json::Value::Object(map) if map.is_empty() => {
+                "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}"
+                    .to_string()
+            }
+            serde_json::Value::Object(map) if !map.contains_key("additionalProperties") => {
+                let json = muse_tojson(&parameters);
+                format!(
+                    "{}, \"additionalProperties\": false}}",
+                    &json[..json.len().saturating_sub(1)]
+                )
+            }
+            other => muse_tojson(other),
+        };
+        format!(
+            "\n{{\"name\": {}, \"description\": {}, \"parameters\": {}}}",
+            muse_esc(&muse_tojson_string(name)),
+            muse_esc(&muse_tojson(&description_value)),
+            muse_esc(&params_str)
+        )
+    }
+}
+
+/// Tool definitions block (`render_tool_defs` macro).
+fn muse_render_tool_defs(tools: &serde_json::Value, mode: &str) -> Result<String, EngineError> {
+    let items = tools
+        .as_array()
+        .ok_or_else(|| EngineError::Template("tools must be an array".into()))?;
+    let mut meta = String::new();
+    let mut fns = String::new();
+    let mut loose = false;
+    for tool in items {
+        let object = tool
+            .as_object()
+            .ok_or_else(|| EngineError::Template("tool definition must be an object".into()))?;
+        let is_namespace = object.get("type").and_then(|v| v.as_str()) == Some("namespace");
+        if is_namespace {
+            let ns_deferred = object.get("defer_loading").is_some_and(json_truthy);
+            let mut ns_desc = object
+                .get("description")
+                .filter(|v| json_truthy(v))
+                .map(jinja_string_value)
+                .unwrap_or_default();
+            let members: &[serde_json::Value] = object
+                .get("tools")
+                .filter(|v| json_truthy(v))
+                .and_then(|v| v.as_array())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut flags_t = false;
+            let mut flags_f = false;
+            for member in members {
+                let mfn = member
+                    .as_object()
+                    .and_then(|m| m.get("function"))
+                    .unwrap_or(member);
+                let d_is_false = mfn
+                    .as_object()
+                    .and_then(|m| m.get("defer_loading"))
+                    .is_some_and(|v| matches!(v, serde_json::Value::Bool(false)));
+                flags_t |= !d_is_false;
+                flags_f |= d_is_false;
+            }
+            if ns_deferred {
+                if mode == "tool_name_only" {
+                    ns_desc =
+                        "[deferred: use tool_search to load descriptions and schemas]".to_string();
+                } else {
+                    let prefix = if ns_desc.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{ns_desc} ")
+                    };
+                    ns_desc = format!("{prefix}[deferred: use tool_search to discover functions]");
+                }
+            }
+            let tool_name =
+                jinja_string_value(object.get("name").unwrap_or(&serde_json::Value::Null));
+            meta.push_str("\n{\"name\": ");
+            meta.push_str(&muse_esc(&muse_tojson_string(&tool_name)));
+            meta.push_str(", \"description\": ");
+            meta.push_str(&muse_esc(&muse_tojson_string(&ns_desc)));
+            if ns_deferred {
+                meta.push_str(", \"has_deferred_functions\": true}");
+            } else {
+                meta.push('}');
+            }
+            for member in members {
+                let mfn_obj = match member.as_object() {
+                    Some(m) => match m.get("function") {
+                        Some(serde_json::Value::Object(f)) => f,
+                        Some(_) => {
+                            return Err(EngineError::Template(
+                                "namespace tool member field 'function' must be an object".into(),
+                            ))
+                        }
+                        None => m,
+                    },
+                    None => {
+                        return Err(EngineError::Template(
+                            "namespace tool member must be an object".into(),
+                        ))
+                    }
+                };
+                let explicit_false = mfn_obj
+                    .get("defer_loading")
+                    .is_some_and(|v| matches!(v, serde_json::Value::Bool(false)));
+                let eager = flags_t && flags_f && explicit_false;
+                if !ns_deferred || eager || mode == "tool_name_only" {
+                    let member_name =
+                        jinja_string_value(mfn_obj.get("name").unwrap_or(&serde_json::Value::Null));
+                    let deferred = if ns_deferred {
+                        !eager
+                    } else {
+                        mfn_obj.get("defer_loading").is_some_and(json_truthy)
+                    };
+                    fns.push_str(&muse_fn_line(
+                        &format!("{tool_name}.{member_name}"),
+                        mfn_obj,
+                        deferred,
+                        mode,
+                    ));
+                }
+            }
+        } else {
+            let function = object
+                .get("function")
+                .and_then(|v| v.as_object())
+                .unwrap_or(object);
+            if !loose {
+                meta.push_str("\n{\"name\": \"\", \"description\": \"\"}");
+                loose = true;
+            }
+            let deferred = function.get("defer_loading").is_some_and(json_truthy);
+            let name = jinja_string_value(function.get("name").unwrap_or(&serde_json::Value::Null));
+            fns.push_str(&muse_fn_line(&name, function, deferred, mode));
+        }
+    }
+    let mut out = String::from(MUSE_TOOL_DEFS_PREAMBLE);
+    out.push_str("// Tool metadata");
+    out.push_str(&meta);
+    out.push_str("\n// Function schemas");
+    out.push_str(&fns);
+    out.push_str(MUSE_TOOL_DEFS_EPILOGUE);
+    Ok(out)
+}
+
+/// Valid recipients block (`render_valid_recipients` macro).
+fn muse_render_valid_recipients(tools: Option<&serde_json::Value>) -> String {
+    let mut out = String::from("Use the appropriate recipient for each message:\n\n");
+    let mut recipients: Vec<String> = vec!["\"self\"".to_string(), "\"commentary\"".to_string()];
+    out.push_str("- \"self\": private reasoning and tool planning.\n");
+    out.push_str("- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n");
+    if let Some(tools) = tools {
+        if let Some(items) = tools.as_array() {
+            let mut first: Option<String> = None;
+            let mut names: Vec<String> = Vec::new();
+            for tool in items {
+                let ty = tool.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if ty == "namespace" {
+                    let name =
+                        jinja_string_value(tool.get("name").unwrap_or(&serde_json::Value::Null));
+                    names.push(format!("{name}.*"));
+                } else if first.is_none() {
+                    let function = tool.get("function").unwrap_or(tool);
+                    let name = jinja_string_value(
+                        function.get("name").unwrap_or(&serde_json::Value::Null),
+                    );
+                    first = Some(name.clone());
+                    names.push(format!("[func_name] (e.g., {name})"));
+                }
+            }
+            names.sort();
+            names.dedup();
+            for name in &names {
+                recipients.push(format!("\"{}\"", muse_esc_header(name)));
+            }
+            out.push_str("- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+        }
+    }
+    recipients.push("\"user\"".to_string());
+    out.push_str("- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n");
+    out.push_str("\n# Valid recipients: ");
+    out.push_str(&recipients.join(", "));
+    out.push('.');
+    out
+}
+
+fn muse_rewrite_instructions(text: &str) -> String {
+    text.replace("Reasoning effort", "Reasoning strength")
+        .replace("Reasoning Effort", "Reasoning Strength")
+        .replace("reasoning effort", "reasoning strength")
+        .replace("REASONING EFFORT", "REASONING STRENGTH")
+}
+
+/// Resolve `(no_thinking, strength)` from `ChatOptions`. The template has no
+/// reasoning-off mode, so disabled thinking / effort `none`/`off` renders the
+/// low strength (8) with a closed empty self message in the generation prompt.
+fn muse_resolve_effort(
+    extra: Option<&serde_json::Map<String, serde_json::Value>>,
+    enable_thinking: Option<bool>,
+) -> Result<(bool, u32), EngineError> {
+    let raw = match extra.and_then(|m| m.get("reasoning_effort")) {
+        Some(value) if json_truthy(value) => {
+            if let Some(s) = value.as_str() {
+                s.to_string()
+            } else {
+                return Err(EngineError::Template(format!(
+                    "Unsupported reasoning_effort: {}. Expected one of: low, medium, high, xhigh.",
+                    jinja_string_value(value)
+                )));
+            }
+        }
+        _ => "xhigh".to_string(),
+    };
+    let effort = match raw.as_str() {
+        "minimal" => "low",
+        "max" => "xhigh",
+        "none" | "off" => {
+            return Ok((true, 8));
+        }
+        "low" | "medium" | "high" | "xhigh" => raw.as_str(),
+        other => {
+            return Err(EngineError::Template(format!(
+                "Unsupported reasoning_effort: {other}. Expected one of: low, medium, high, xhigh."
+            )))
+        }
+    };
+    if enable_thinking == Some(false) {
+        return Ok((true, 8));
+    }
+    let strength = match effort {
+        "low" => 8,
+        "medium" => 32,
+        "high" => 256,
+        _ => 512,
+    };
+    Ok((false, strength))
+}
+
+/// Native renderer for the Muse-Glimmer chat template embedded in the GGUF.
+///
+/// The embedded template contains a `{% generation %}` loss-mask block that
+/// generic Jinja engines without that extension reject; this function
+/// reproduces its output directly. `enable_thinking=false` or a reasoning
+/// effort of `none`/`off` selects the template's least-reasoning (low = 8)
+/// path and closes an empty `to=self` message in the generation prompt.
+pub fn render_muse_glimmer_template(
+    messages: &[ChatMessage],
+    opts: &ChatOptions,
+) -> Result<String, EngineError> {
+    render_muse_glimmer_with_bos(messages, opts, MUSE_BOS_FALLBACK)
+}
+
+fn render_muse_glimmer_with_bos(
+    messages: &[ChatMessage],
+    opts: &ChatOptions,
+    bos_token: &str,
+) -> Result<String, EngineError> {
+    let extra = opts.extra.as_ref();
+    let (no_thinking, strength) = muse_resolve_effort(extra, opts.enable_thinking)?;
+    let deferred_mode = match extra.and_then(|m| m.get("deferred_render_mode")) {
+        Some(value) if json_truthy(value) => jinja_string_value(value),
+        _ => "tool_name_and_description".to_string(),
+    };
+    let tools = opts.tools.as_ref().filter(|t| json_truthy(t));
+
+    let mut out = String::new();
+    out.push_str(bos_token);
+
+    // First system/developer message becomes the rewritten instructions part.
+    let mut rest = messages;
+    let mut instructions: Option<String> = None;
+    if let Some(first) = messages.first() {
+        if first.role == "system" || first.role == "developer" {
+            let rendered = muse_esc(&first.content);
+            let rewritten = muse_rewrite_instructions(&rendered);
+            if !rewritten.is_empty() {
+                instructions = Some(rewritten);
+            }
+            rest = &messages[1..];
+        }
+    }
+
+    let cutoff_date = extra
+        .and_then(|m| m.get("cutoff_date"))
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::String("2026-02-28".into()));
+    let current_date = match extra.and_then(|m| m.get("current_date")) {
+        Some(value) => value.clone(),
+        None => serde_json::Value::String(strftime_now("%Y-%m-%d")),
+    };
+
+    let mut sys_parts: Vec<String> = vec![
+        "You are an open source large language model trained by Meta Superintelligence Labs"
+            .to_string(),
+        format!("Knowledge cutoff: {}.", jinja_string_value(&cutoff_date)),
+    ];
+    if json_truthy(&current_date) {
+        sys_parts.push(format!(
+            "Current date: {}.",
+            jinja_string_value(&current_date)
+        ));
+    }
+    if let Some(instructions) = &instructions {
+        sys_parts.push(instructions.clone());
+    }
+    if let Some(tools) = tools {
+        let rendered = muse_render_tool_defs(tools, &deferred_mode)?;
+        sys_parts.push(rendered.trim().to_string());
+    }
+    if let Some(response_format) = extra.and_then(|m| m.get("response_format")) {
+        let matched = response_format
+            .as_object()
+            .filter(|m| m.get("type").and_then(|v| v.as_str()) == Some("json_schema"))
+            .and_then(|m| m.get("json_schema"))
+            .and_then(|v| v.as_object())
+            .and_then(|m| m.get("schema"))
+            .and_then(|v| v.as_object());
+        if let Some(schema) = matched {
+            let schema_value = serde_json::Value::Object(schema.clone());
+            sys_parts.push(format!(
+                "In your final response to the user's latest message the output must adhere to the following json schema: {}",
+                muse_esc(&muse_tojson(&schema_value))
+            ));
+        }
+    }
+    let strength_present = instructions
+        .as_deref()
+        .is_some_and(|text| text.to_lowercase().contains("reasoning strength:"));
+    if !strength_present {
+        sys_parts.push(format!("Reasoning strength: {strength}."));
+    }
+    sys_parts.push(muse_render_valid_recipients(tools).trim().to_string());
+    out.push_str("<|start|>system<|message|>");
+    out.push_str(&sys_parts.join("\n\n"));
+    out.push_str("<|eot|>");
+
+    // Message loop over `ns.rest`.
+    for (index, message) in rest.iter().enumerate() {
+        let role = message.role.as_str();
+        let end_token = if index + 1 < rest.len() && rest[index + 1].role == role {
+            "<|eom|>"
+        } else {
+            "<|eot|>"
+        };
+        match role {
+            "system" | "developer" => {
+                out.push_str("<|start|>");
+                out.push_str(role);
+                out.push_str("<|message|>");
+                out.push_str(&muse_esc(&message.content));
+                out.push_str("<|eot|>");
+            }
+            "user" => {
+                out.push_str("<|start|>user<|message|>");
+                if message.render_timestamp.unwrap_or(false) {
+                    if let Some(ts) = message.timestamp.as_deref().filter(|s| !s.is_empty()) {
+                        out.push('[');
+                        out.push_str(&muse_esc_header(ts));
+                        out.push_str("] ");
+                    }
+                }
+                out.push_str(&muse_esc(&message.content));
+                out.push_str("<|eot|>");
+            }
+            "tool" => {
+                let mut tname = message
+                    .name
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_default();
+                if tname.is_empty() {
+                    if let Some(tcid) = &message.tool_call_id {
+                        // The template initializes the resolved name to the
+                        // supplied tool_call_id and overwrites it only when a
+                        // prior tool call's id matches.
+                        let mut resolved = tcid.clone();
+                        for m in messages {
+                            let Some(calls) = m.tool_calls.as_ref().filter(|v| json_truthy(v))
+                            else {
+                                continue;
+                            };
+                            let Some(calls) = calls.as_array() else {
+                                continue;
+                            };
+                            for tc in calls {
+                                let id_matches = tc
+                                    .get("id")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|id| id == tcid);
+                                if id_matches {
+                                    if let Some(name) =
+                                        tc.get("function").and_then(|f| f.get("name"))
+                                    {
+                                        resolved = jinja_string_value(name);
+                                    }
+                                }
+                            }
+                        }
+                        tname = resolved;
+                    }
+                }
+                if tname.is_empty() {
+                    return Err(EngineError::Template(
+                        "tool message has no name and no matching tool_call_id".into(),
+                    ));
+                }
+                out.push_str("<|start|>tool ");
+                out.push_str(&muse_esc_header(&tname));
+                out.push_str("<|message|><tool_output name=\"");
+                out.push_str(&muse_esc_attr(&tname));
+                out.push_str("\">\n");
+                out.push_str(&muse_esc(&message.content));
+                out.push_str("\n</tool_output><|eot|>");
+            }
+            "assistant" => {
+                let reasoning = muse_message_reasoning(message);
+                if let Some(reasoning) = reasoning {
+                    out.push_str("<|start|>assistant to=self<|message|>");
+                    out.push_str(&muse_esc(reasoning));
+                    out.push_str("<|eom|>");
+                }
+                let body = muse_esc(&message.content);
+                let tool_calls = message.tool_calls.as_ref().filter(|v| json_truthy(v));
+                if let Some(calls) = tool_calls {
+                    let calls = calls.as_array().ok_or_else(|| {
+                        EngineError::Template("assistant tool_calls must be an array".into())
+                    })?;
+                    if !body.is_empty() {
+                        out.push_str("<|start|>assistant to=commentary<|message|>");
+                        out.push_str(&body);
+                        out.push_str("<|eom|>");
+                    }
+                    for (call_index, tc) in calls.iter().enumerate() {
+                        let function = tc
+                            .as_object()
+                            .and_then(|m| m.get("function"))
+                            .and_then(|v| v.as_object())
+                            .ok_or_else(|| {
+                                EngineError::Template(
+                                    "tool_call is missing a function object with name and arguments"
+                                        .into(),
+                                )
+                            })?;
+                        let name = jinja_string_value(
+                            function.get("name").unwrap_or(&serde_json::Value::Null),
+                        );
+                        out.push_str("<|start|>assistant to=");
+                        out.push_str(&muse_esc_header(&name));
+                        out.push_str("<|message|>");
+                        out.push_str(&muse_render_atem(tc)?);
+                        out.push_str(if call_index + 1 == calls.len() {
+                            end_token
+                        } else {
+                            "<|eom|>"
+                        });
+                    }
+                } else if !body.is_empty() || reasoning.is_none() {
+                    let recipient_raw = message
+                        .recipient
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("user");
+                    let end_turn = match recipient_raw {
+                        "user" => true,
+                        "self" | "commentary" => false,
+                        _ => message.end_turn.unwrap_or(false),
+                    };
+                    out.push_str("<|start|>assistant to=");
+                    out.push_str(&muse_esc_header(recipient_raw));
+                    out.push_str("<|message|>");
+                    out.push_str(&body);
+                    out.push_str(if end_turn { "<|eot|>" } else { "<|eom|>" });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if opts.add_generation_prompt {
+        if no_thinking {
+            out.push_str("<|start|>assistant to=self<|message|><|eom|><|start|>assistant");
+        } else {
+            out.push_str("<|start|>assistant");
+        }
+    }
+    Ok(out)
+}
+
 /// Render chat messages with the model's Jinja template (or a ChatML fallback).
 pub fn render_chat_template(
     template: Option<&str>,
@@ -585,6 +1237,17 @@ pub fn render_chat_template(
         && template.contains("enable_thinking")
     {
         return render_qwen4_template(messages, opts);
+    }
+    if template.contains("atem:function_calls")
+        && template.contains("Reasoning effort")
+        && template.contains("<|start|>system")
+    {
+        let bos_token = tokenizer
+            .bos_token_id()
+            .and_then(|id| tokenizer.token(id))
+            .filter(|text| !text.is_empty())
+            .unwrap_or(MUSE_BOS_FALLBACK);
+        return render_muse_glimmer_with_bos(messages, opts, bos_token);
     }
 
     let mut env = minijinja::Environment::new();

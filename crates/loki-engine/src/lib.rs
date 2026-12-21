@@ -18,6 +18,7 @@ mod moe_cache;
 pub mod moe_perf;
 #[cfg(feature = "gpu")]
 mod moe_upload;
+pub mod muse_glimmer;
 #[cfg(feature = "gpu")]
 pub mod page_cache;
 mod par;
@@ -32,7 +33,10 @@ pub mod synth_moe;
 mod test_support;
 pub mod weights;
 
-pub use chat::{render_chat_template, ChatMessage, ChatOptions, ThinkChannel, ThinkParser};
+pub use chat::{
+    render_chat_template, render_muse_glimmer_template, ChatMessage, ChatOptions, ThinkChannel,
+    ThinkParser,
+};
 pub use config::{
     kv_cache_bytes, Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig, MoeExpertFormat,
     MoeFastPath, RopeScaling, SUPPORTED_ARCHITECTURES,

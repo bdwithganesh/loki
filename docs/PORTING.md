@@ -523,10 +523,18 @@ Implemented (`loki-engine/src/config.rs`):
   validation, `qwen4` pre-tokenizer and native chat renderer; see
   [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md)). GPU/hybrid execution, MTP drafting, paged KV,
   snapshots, int8 KV and vision are deferred and rejected cleanly at load.
+- `muse-glimmer` (Muse-Glimmer 1.5 30B dense text; CPU backend only: strict 14-key geometry +
+  tokenizer metadata and 731-tensor validation, 39 sliding-window RoPE layers + 13 full NoPE
+  layers, GQA 32/2 × 128, gate, centered norms, SwiGLU, untied head with multiplier + softcap,
+  `llama4` pre-tokenizer with BOS dedup, native Muse chat renderer with reasoning strengths,
+  no-thinking mode, tools/ATEM markup and `response_format`; see
+  [docs/MUSE_GLIMMER_CPU.md](MUSE_GLIMMER_CPU.md)). GPU/hybrid execution, vision (`mmproj`),
+  DFlash2 drafting/speculation, paged KV, snapshots/persistent caches, int8/F16 KV and the native
+  ATEM output parser are deferred and rejected/deferred explicitly.
 
 Rejected at load time with `UnsupportedArchitecture` or `UnsupportedFeature`:
 
-- Gemma / Gemma 2 / Gemma 4, DeepSeek (V2/V3/V4), Mistral 3/5, Flint, Inkling 2, Muse Glimmer,
+- Gemma / Gemma 2 / Gemma 4, DeepSeek (V2/V3/V4), Mistral 3/5, Flint, Inkling 2,
   Qwen3.5 and other families in upstream's documentation, and Qwen4 geometries outside the
   validated `qwen4exp` layout.
 - Fused QKV projections (`attn_qkv.weight`).
@@ -725,6 +733,53 @@ single-target types and heuristic mixed recipes/fallback).
   `--gpu-layers all|auto|N>0` on CLI/serve commands while the implicit CLI/EngineOptions default
   stays inert), MTP/nextn drafting, speculative decoding, paged KV, slot snapshots/persistent
   prompt caches, int8 KV, vision. The nextn block 40 tensors are validated but not executed.
+
+## Muse-Glimmer (`muse-glimmer`) CPU backend
+
+- **Implemented:** `MuseGlimmerConfig::from_gguf` + `validate_tensors` (14 required
+  `muse-glimmer.*` keys plus `general.architecture`/`general.type` and tokenizer keys, unknown
+  `muse-glimmer.*` rejected, `general.*`/`atomic.*`/`quantize.*` ignored, exact
+  `3 + 14 * layer` tensor inventory for 52 layers = 731 tensors with F32 norms and supported
+  quantized matrix types, full checked byte ranges) and a f32 CPU runner (weightless embedding
+  RMSNorm; per-layer centered pre-attention norm, Q/K/V projections, per-head 3.87/1.0 QK norm,
+  interleaved RoPE on sliding layers, full-attention NoPE layers, GQA f32 softmax attention over
+  sliding window 2,048 or full context, sigmoid gate before output projection, post-attention
+  norm eps 1e-8, SwiGLU MLP, post-FFN norm eps 1e-8, untied head with logit multiplier
+  0.1961161345243454 and `20*tanh` softcap). `loki info` reports a `muse_glimmer` geometry
+  summary and actual `f32` KV type; backend label is `cpu (muse-glimmer)`.
+- **State:** one `SlotState` per slot with f32 KV (`[layer][pos][kv_head*head_dim]`), sliding
+  rings of `min(capacity, 2048+64)` rows and full tables of `capacity` rows; ~369 MiB at 8,192
+  context, ~3.41 GiB at 131,072, ~26.2 GiB at 1,048,576. Rewind keeps full rows and accepts only
+  sliding rewinds whose needed window is still retained; refused far rewinds reset the runner and
+  `Engine::generate` falls back to a full prefill (`reused = 0`). Snapshots/persistence are
+  unsupported and rejected clearly.
+- **Tokenizer/chat:** `llama4` (GPT-4o/o200k) pre-tokenizer routing with `gpt-4o`/`kanana2`/
+  `talkie` aliases, BOS-literal dedup in `encode_raw`, EOS 200001 + EOT 200008 stop ids (EOM
+  200007 not stopping), native `render_muse_glimmer_template` matching the embedded 291-line
+  template byte-for-byte (system rewrite, effort mapping 8/32/256/512 with `minimal`/`max`
+  aliases, no-thinking strength 8 with closed empty `to=self` message, user timestamps, assistant
+  reasoning/content/recipients/end_turn, ATEM tool calls, tool results by id/name, tool/namespace
+  definitions with deferral modes, empty schemas, `response_format` JSON schema, escaping).
+- **Measured on the complete IQ4_XS artifact (15,218,454,464 bytes):** `loki
+  inspect --json` 1.37 s, 731 tensors / IQ4_XS 365 + Q5_K 52 + Q6_K 1 + F32 313,
+  loadable; `loki info` 1.66 s (runner load 0.38–0.53 s in release tests),
+  `kv_cache_bytes` 386,793,472 (f32, default 8,192 context); 823-char France chat
+  prompt renders and tokenizes to 166 ids matching the offline reference
+  tokenizer; greedy 8 tokens (512 context) `[328, 19669, 200023, 2991, 1657, 328,
+  3168, 38]` = `" to=selfWe need to answer:"` (specials skipped; reasoning turn
+  start; ATEM output parser deferred), 63.94 s first run (166-token prefill + 7
+  decode forwards), 2.89 s cached rerun, 3.167 tok/s decode stat, deterministic
+  across reruns, 4-token prefill vs token-by-token bitwise identical; raw CLI
+  `loki run --prompt "What is the capital of France? ..."` (15-token prefill,
+  8-token budget) 5.89 s prefill / 1.85 s decode (3.78 tok/s), finishes on stop
+  and outputs `Paris` after the raw ATEM prefix. No independent full-model logit
+  oracle was available locally; synthetic HF oracle parity, tokenizer and chat
+  goldens are exact. Details in [docs/MUSE_GLIMMER_CPU.md](MUSE_GLIMMER_CPU.md).
+- **Deferred / rejected:** GPU/hybrid execution and kernels, vision `mmproj`, DFlash2
+  drafting/speculation, paged KV, snapshots/persistent prompt caches, int8/F16 KV, speculative
+  verification, HF SafeTensors/PyTorch mapping/conversion for `muse_glimmer`, and native ATEM
+  output parsing (raw markup currently decoded). Details and verification in
+  [docs/MUSE_GLIMMER_CPU.md](MUSE_GLIMMER_CPU.md).
 
 ## Verification
 

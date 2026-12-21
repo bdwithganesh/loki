@@ -198,8 +198,13 @@ fn convert_anthropic_messages(req: &MessagesRequest) -> Result<Vec<ChatMessage>,
                                         content: result_text,
                                         name: None,
                                         reasoning_content: None,
+                                        reasoning: None,
                                         tool_calls: None,
                                         tool_call_id: Some(tool_use_id.to_string()),
+                                        recipient: None,
+                                        end_turn: None,
+                                        render_timestamp: None,
+                                        timestamp: None,
                                     });
                                 }
                                 "image" => {
@@ -307,12 +312,17 @@ fn convert_anthropic_messages(req: &MessagesRequest) -> Result<Vec<ChatMessage>,
                     content: text,
                     name: None,
                     reasoning_content: if reasoning.is_empty() { None } else { Some(reasoning) },
+                    reasoning: None,
                     tool_calls: if tool_calls.is_empty() {
                         None
                     } else {
                         Some(Value::Array(tool_calls))
                     },
                     tool_call_id: None,
+                    recipient: None,
+                    end_turn: None,
+                    render_timestamp: None,
+                    timestamp: None,
                 });
             }
             other => {

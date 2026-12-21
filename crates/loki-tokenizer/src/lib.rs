@@ -19,6 +19,9 @@ const GPT2_PATTERN: &str =
 const LLAMA3_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN2_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const QWEN4_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// GPT-4o / Llama 4 (o200k) pre-tokenizer: case-aware word runs, 1-3 digit
+/// groups, punctuation runs keeping `/` and newlines, and whitespace.
+const LLAMA4_PATTERN: &str = r"(?:[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*)(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 #[derive(Debug, Error)]
 pub enum TokenizerError {
@@ -91,7 +94,7 @@ pub struct Tokenizer {
     /// Normal-token lookup used for BPE merging (excludes control/special tokens).
     merge_ids: HashMap<String, u32>,
     byte_token_ids: [Option<u32>; 256],
-    merge_ranks: HashMap<(String, String), u32>,
+    merge_ranks: HashMap<String, HashMap<String, u32>>,
     specials: Vec<SpecialToken>,
     pretok: Option<Regex>,
     byte_encoder: [char; 256],
@@ -269,13 +272,15 @@ impl Tokenizer {
         // Longest match first for greedy special token scanning.
         specials.sort_by(|a, b| b.text.len().cmp(&a.text.len()).then(a.id.cmp(&b.id)));
 
-        let mut merge_ranks = HashMap::new();
+        let mut merge_ranks: HashMap<String, HashMap<String, u32>> = HashMap::new();
         if let Some(merges_val) = gguf.get("tokenizer.ggml.merges") {
             if let Some(merges) = merges_val.as_string_array() {
                 for (rank, m) in merges.iter().enumerate() {
                     if let Some((a, b)) = m.split_once(' ') {
                         merge_ranks
-                            .entry((a.to_string(), b.to_string()))
+                            .entry(a.to_string())
+                            .or_default()
+                            .entry(b.to_string())
                             .or_insert(rank as u32);
                     }
                 }
@@ -288,6 +293,7 @@ impl Tokenizer {
             .to_string();
         let pretok = if kind == ModelKind::Bpe {
             let pattern = match pre_type.as_str() {
+                "llama4" | "gpt-4o" | "kanana2" | "talkie" => LLAMA4_PATTERN,
                 p if p.contains("llama") => LLAMA3_PATTERN,
                 p if p.contains("qwen4") => QWEN4_PATTERN,
                 p if p.contains("qwen") => QWEN2_PATTERN,
@@ -581,8 +587,19 @@ impl Tokenizer {
     ) -> Vec<u32> {
         let mut out = Vec::new();
         if add_bos {
+            // Some chat templates (Muse-Glimmer's included) render the BOS
+            // literal themselves; do not prepend a second copy when the text
+            // already starts with the BOS token recognized as a special token.
+            let already_has_bos = parse_special
+                && self.bos_id.is_some_and(|bos| {
+                    self.tokens.get(bos as usize).is_some_and(|bos_text| {
+                        !bos_text.is_empty() && text.starts_with(bos_text.as_str())
+                    })
+                });
             if let Some(b) = self.bos_id {
-                out.push(b);
+                if !already_has_bos {
+                    out.push(b);
+                }
             }
         }
         if text.is_empty() {
@@ -671,7 +688,8 @@ impl Tokenizer {
             for i in 0..syms.len().saturating_sub(1) {
                 if let Some(&rank) = self
                     .merge_ranks
-                    .get(&(syms[i].clone(), syms[i + 1].clone()))
+                    .get(&syms[i])
+                    .and_then(|right| right.get(syms[i + 1].as_str()))
                 {
                     if best.is_none_or(|(br, _)| rank < br) {
                         best = Some((rank, i));

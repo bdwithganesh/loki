@@ -37,8 +37,9 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
 
 ### Engine & models
 - **Native GGUF** (mmap-backed) with validation — dense **`llama`, `mistral`, `qwen2`, `qwen3`** and
-  MoE **`qwen3moe`, `mixtral`**, plus **`qwen4exp`** (Qwen4-35B-A3B, CPU backend). Unsupported
-  architectures are rejected with clear errors.
+  MoE **`qwen3moe`, `mixtral`**, plus **`qwen4exp`** (Qwen4-35B-A3B, CPU backend) and
+  **`muse-glimmer`** (Muse-Glimmer 1.5 30B dense text, CPU backend). Unsupported architectures
+  are rejected with clear errors.
 - **Multi-format loading (`loki-formats`):** Hugging Face **SafeTensors** and **PyTorch `.bin`**
   checkpoints — a single file, indexed shards, or a model directory with `config.json` + tokenizer
   files — load directly for `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe` and `mixtral` by
@@ -130,6 +131,20 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   GPU/hybrid execution, MTP drafting, paged KV, snapshots, int8 KV and vision are deferred and
   rejected with clear errors (explicit `--gpu-layers all|auto|N>0` included); see
   [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md).
+- **Muse-Glimmer 1.5 30B (`muse-glimmer`) CPU backend:** strict validation of the 14 required
+  architecture keys + tokenizer keys and the exact 731-tensor inventory (52 layers × 14 + 3
+  globals, IQ4_XS/Q5_K/Q6_K/F32 and other supported GGML matrix types, F32 norms, full checked
+  byte ranges, unknown `muse-glimmer.*` keys rejected); 39 sliding-window layers (window 2048,
+  interleaved RoPE theta 500k, centered RMSNorm gains stored as `1+w`) and 13 full-attention
+  NoPE layers, per-head QK norm (3.87/1.0), sigmoid attention gate, SwiGLU MLP, post-norm eps
+  1e-8, untied head with logit scale + tanh softcap 20, f32 KV with bounded sliding rings
+  (2,112 rows) and safe rewind / engine full-prefill fallback. The `llama4` (GPT-4o/o200k)
+  pre-tokenizer, BOS dedup, EOS+`<|eot|>` stops (not `<|eom|>`) and a native renderer for the
+  embedded `<|start|>`/`to=RECIPIENT` template (reasoning strengths 8/32/256/512, no-thinking
+  low-strength closed self message, tools/ATEM markup, `response_format`, escaping) are
+  implemented. GPU/hybrid execution, vision (`mmproj`), DFlash2 drafting, paged KV, snapshots,
+  persistent prompt caches, int8/F16 KV and the native ATEM output parser are deferred and
+  rejected/deferred explicitly; see [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md).
 
 ### Serving & structured output
 - **OpenAI:** `/v1/chat/completions`, `/v1/completions`, `/v1/models` (+ streaming SSE, tools,
@@ -196,6 +211,7 @@ context, and host load. Full tables and methodology are in [`docs/`](docs/).
 | Paged KV 4 KiB pages (Auto → `IoLink`) | **957 / 1,136 MiB/s** container read/write | restores single-block pipeline (vs 523 / 178 MiB/s multi-block-only) |
 | Gen5 NVMe (64 KiB paged I/O) | **up to 5.9×** over the 4 KiB wave baseline | 1 MiB × 4-thread sequential read **13.7 GiB/s** |
 | Qwen4-35B-A3B (`qwen4exp`) CPU, 40 layers, 64-token greedy | **~8.8 tok/s decode · ~7.0 tok/s prefill** (warm OS cache; cold first touch ~1 tok/s) | single slot, f32 state, sequential prefill; MTP/GPU deferred; details in [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) |
+| Muse-Glimmer 1.5 30B (`muse-glimmer`) CPU, ctx 512, release | **Chat 166-token prompt + 8 greedy: 63.94 s first run, 2.89 s cached rerun (3.17 tok/s decode stat) · Raw 15-token prompt: 5.89 s prefill / 1.85 s decode (3.78 tok/s), output `Paris`** | single slot, f32 KV, sequential prefill; ATEM output parser deferred; synthetic HF oracle parity ≤1.8e-6; see [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md) |
 
 Synthetic fixtures are labeled as such: no real MoE checkpoints were on disk when those numbers
 were recorded. See [`docs/MOE_GPU.md`](docs/MOE_GPU.md), [`docs/MOE_CPU.md`](docs/MOE_CPU.md),
@@ -332,6 +348,7 @@ flowchart LR
 | [`docs/PACKAGING.md`](docs/PACKAGING.md) | Native installer/Packaging builds, signing, notarization |
 | [`docs/RESEARCH_TRILLION_SCALE.md`](docs/RESEARCH_TRILLION_SCALE.md) | Feasibility of 150+ tok/s at trillion-parameter scale on consumer hardware |
 | [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) | Qwen4-35B-A3B (`qwen4exp`) CPU backend: metadata/tensor validation, math, state, parity and measured performance |
+| [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md) | Muse-Glimmer 1.5 30B (`muse-glimmer`) CPU backend: geometry, tensor conventions, math, KV rings, tokenizer/chat, verification and deferred features |
 | [`docs/ROADMAP_MODELS.md`](docs/ROADMAP_MODELS.md) | Roadmap: MoE models, installers, platform support |
 
 ## Development
@@ -352,8 +369,9 @@ GPU tests run on the real adapter when available and print skip messages when no
 - **Verified vs scaffolded:** Windows 11 + Vulkan is verified end-to-end. Linux/macOS have
   portability fallbacks and packaging scripts/CI, but native installers on those OSes have not
   been built/tested here yet.
-- **Models:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral` and `qwen4exp`
-  (Qwen4-35B-A3B, CPU backend only) are supported. Additional MoE architectures need dedicated
+- **Models:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`
+  (Qwen4-35B-A3B, CPU backend only) and `muse-glimmer` (Muse-Glimmer 1.5 30B dense text, CPU
+  backend only) are supported. Additional MoE architectures need dedicated
   adapters. SafeTensors and PyTorch `.bin` files/Hugging Face directories for the six dense/MoE
   architectures load directly and convert to GGUF with `loki convert`; canonical Qwen4-35B-A3B
   legacy v3 `.ninfer` containers load directly into the `qwen4exp` backend (13.61 GiB
@@ -369,7 +387,12 @@ GPU tests run on the real adapter when available and print skip messages when no
   HF→GGUF mapping. Output commits use a unique temp file and atomic replace (force) / no-replace
   hard link (without force). For
   `qwen4exp`, GPU/hybrid execution, MTP/next-token drafting, paged KV, snapshots, int8 KV and
-  vision are deferred; those options are rejected cleanly at load. No real large MoE checkpoint benchmarks are claimed beyond
+  vision are deferred; those options are rejected cleanly at load. For `muse-glimmer`, GPU/hybrid
+  execution, vision (`mmproj`), DFlash2 drafting, paged KV, snapshots, persistent prompt caches,
+  int8/F16 KV and the native ATEM output parser are deferred; the complete IQ4_XS artifact loaded and
+  passed the gated inspect/tokenizer/template/greedy sanity tests (166-token prompt, 8-token greedy
+  63.94 s first run / 2.89 s cached rerun; see [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md)).
+  No real large MoE checkpoint benchmarks are claimed beyond
   the measured CPU numbers in [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md); other GPU MoE
   numbers are from deterministic synthetic fixtures.
 - **MoE fast path** runs all layers device-routed when the complete expert keyspace is resident in

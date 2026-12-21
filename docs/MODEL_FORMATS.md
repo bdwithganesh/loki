@@ -15,7 +15,7 @@ files (inspect-only).
 
 | Format | Detection | `loki inspect` | Direct load (`run`/`chat`/`bench`/`serve`/`info`/`tokenize`) | `loki convert` | Notes |
 |---|---|---|---|---|---|
-| **GGUF** (v1–v3) | Yes (`.gguf`, `GGUF` magic) | Yes | **Yes** — unchanged native mmap parser | No (already GGUF; use `loki quantize`) | Existing GGUF parsing/validation/error behavior is byte-identical |
+| **GGUF** (v1–v3) | Yes (`.gguf`, `GGUF` magic) | Yes | **Yes** — unchanged native mmap parser (dense `llama`/`mistral`/`qwen2`/`qwen3`, MoE `qwen3moe`/`mixtral`, dedicated CPU `qwen4exp` and `muse-glimmer`) | No (already GGUF; use `loki quantize`) | Existing GGUF parsing/validation/error behavior is byte-identical |
 | **SafeTensors** single file | Yes (`.safetensors`, header sniff) | Yes | **Yes** for `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral` | **Yes** (`copy`, casts, quant types/recipes) | Zero-copy mmap-backed virtual GGUF view; `config.json` and tokenizer files are read from the same directory |
 | **SafeTensors** sharded / Hugging Face directory | Yes (`model.safetensors.index.json`, `model.safetensors`, or a single `*.safetensors`) | Yes | **Yes** (same architectures) | **Yes** | Index is cross-validated against every shard's header and tiling |
 | **PyTorch `.bin`** (zip archive: single, sharded, or HF directory) | Yes (`PK\x03\x04` + `data.pkl`; `pytorch_model.bin.index.json`, `pytorch_model.bin`, single `*.bin`/`*.pt`/`*.pth`) | Yes | **Yes** (same architectures; HF dirs prefer SafeTensors when both exist) | **Yes** | Hand-written ZIP + ZIP64 reader and restricted pickle VM; stored members zero-copy, deflate via pure-Rust `flate2` |
@@ -25,10 +25,12 @@ files (inspect-only).
 | Other files (`.tflite`, `.pb`, `.h5`/`.hdf5`, `.npz`, `.msgpack`, Paddle) | Extension / HDF5/TFLite magic | Yes — kind + file size only, `loadable: false` | No | No | Clear unknown/not-loadable report |
 
 > **Not loadable in this build:** legacy-v3 containers for architectures other than Qwen4-35B-A3B
-> (inspect-only; architecture adapter pending) and component-only tables. Legacy non-zip PyTorch
+> (inspect-only; architecture adapter pending) and component-only tables; legacy non-zip PyTorch
 > checkpoints (torch<1.6 pickle), big-endian `.bin` archives, encrypted zips, TorchScript (`code/`)
 > archives, GPTQ/AWQ/bitsandbytes/FP8 and quantized (`_rebuild_qtensor`) tensors are rejected with
-> explicit errors.
+> explicit errors. GGUF `muse-glimmer` checkpoints load through the dedicated CPU backend
+> (`docs/MUSE_GLIMMER_CPU.md`); SafeTensors/PyTorch conversion for `muse_glimmer` is not yet
+> synthesized (inspect-only / deferred) and vision `mmproj` / DFlash2 draft GGUFs are not loaded.
 
 ## CLI overview
 
@@ -569,6 +571,30 @@ q4_k_m` reports a preflight/written size of 42,230,493,952 bytes with 144 fallba
 quantization = the Q8_0 PLE table, 143 small-row F32 casts) and the PLE tensor remains Q8_0.
 `ConvertReport.input_format` is `legacy_v3`.
 
+## Muse-Glimmer (`muse-glimmer`) GGUF checkpoints
+
+Muse-Glimmer 1.5 30B GGUF files (`general.architecture = muse-glimmer`) bypass the generic
+`ModelConfig` path and load through `loki_engine::muse_glimmer` (`docs/MUSE_GLIMMER_CPU.md`).
+`loki-formats` includes `muse-glimmer` in the GGUF supported-architecture list, so `loki inspect`
+reports the architecture, 731-tensor/quantization histogram and `loadable: true`.
+`MuseGlimmerConfig::from_gguf` + `validate_tensors` strictly require the 14 architecture keys
+(block count, context/embedding/FFN lengths, head count/kv, key/value lengths, RMS epsilon,
+sliding window + boolean pattern, RoPE theta, logit scale and final softcap), tokenizer metadata
+(`model = gpt2`, `pre = llama4`, token array length matching `token_embd.weight`), the exact
+`3 + 14 * layer` tensor names/shapes and F32 norms with supported matrix types, plus checked
+full-file byte ranges; unknown `muse-glimmer.*` keys are rejected while `general.*` auxiliary,
+`atomic.*` ablation and `quantize.*` importance metadata are ignored because edits are already
+baked into the stored weights. Hugging Face SafeTensors/PyTorch input for `muse_glimmer` is not
+mapped by this build (a future conversion would need to invert the stored conventions: Q/K RoPE
+row un-permutation, `+1` centered norm gains, synthesized 3.87/1.0 Q/K norm vectors and interleaved
+RoPE). The `tokenizer.ggml.pre = llama4` byte-level BPE pre-tokenizer (GPT-4o/o200k regex,
+aliases `gpt-4o`/`kanana2`/`talkie`) is implemented in `loki-tokenizer` and the native chat
+renderer lives in `loki-engine/src/chat.rs`. The complete IQ4_XS file (15,218,454,464 bytes)
+inspects in 1.37 s as 731 tensors (`f32` 313, `iq4_xs` 365, `q5_K` 52, `q6_K` 1, loadable),
+loads with `kv_type = "f32"` and 386,793,472 KV bytes at 8,192 context, tokenizes the rendered
+823-char France chat prompt to the expected 166 ids, and passes greedy sanity (raw CLI prompt
+returns `Paris`); real-model timing and test details are in `docs/MUSE_GLIMMER_CPU.md`.
+
 ## Conversion (`loki convert`)
 
 `convert_to_gguf(input, output, opts)` (CLI `loki convert <src> -o out.gguf [--quant Q] [--to gguf]
@@ -775,7 +801,7 @@ container test).
 `bytes`, `tensor_bytes`, `tensors`), `resources` (sidecar files present),
 `loadable`, `hint`, and `warnings`. Detection, inspection and
 `architecture_of()` (used by the CLI guard for explicit GPU-layer flags on
-`qwen4exp`) are header-only.
+`qwen4exp` and `muse-glimmer`) are header-only.
 
 - **GGUF**: format/container `"gguf"`, shards = the file.
 - **SafeTensors / PyTorch `.bin` / HF directories**: format `"hf-dir"` for directories or
@@ -871,7 +897,8 @@ would also be rejected if the architecture checked out).
 
 - Legacy v3 architecture adapters beyond Qwen4-35B-A3B (for example DeepSeek V4.1 and Engram
   component tables) are inspect-only; vision towers and MTP drafting execution remain out of
-  scope. Legacy non-zip PyTorch checkpoints, big-endian archives, encrypted zips, TorchScript
+  scope. Hugging Face SafeTensors/PyTorch conversion for `muse_glimmer` is not mapped yet
+  (`muse-glimmer` GGUF files load directly through the dedicated CPU backend). Legacy non-zip PyTorch checkpoints, big-endian archives, encrypted zips, TorchScript
   archives, GPTQ/AWQ/FP8/bitsandbytes checkpoints and HF MoE checkpoints whose gathers exceed the
   materialization budget are rejected with explicit hints (use `loki convert`).
 
@@ -881,7 +908,7 @@ would also be rejected if the architecture checked out).
   multi-buffer ranges, quantized rows/matrix, validation errors, contiguous-path
   equivalence) and `GgufStreamBuilder` round-trips.
 - `crates/loki-formats/tests/{safetensors,hf_mapping,inspect,torch_bin,convert}.rs` plus crate
-  unit tests: SafeTensors parser/corruptions/index/shard rules; PyTorch handcrafted ZIP+pickle
+  unit tests: (including a `muse-glimmer` GGUF inspect/loadable check) SafeTensors parser/corruptions/index/shard rules; PyTorch handcrafted ZIP+pickle
   fixtures (stored/deflate/ZIP64, f32/f16/bf16/bool, tied/sliced/strided/parameter/v3 layouts,
   sharded index, HF dir, gather/deflate budget ordering) and corrupt/security rejections (CRC,
   truncation, zip bomb ratio/size, path traversal, encrypted, unsupported method, duplicate

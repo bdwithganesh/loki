@@ -184,8 +184,13 @@ pub fn build_chat_messages(req: &ChatCompletionRequest) -> Result<Vec<ChatMessag
             content,
             name: m.name.clone(),
             reasoning_content,
+            reasoning: None,
             tool_calls,
             tool_call_id,
+            recipient: None,
+            end_turn: None,
+            render_timestamp: None,
+            timestamp: None,
         });
     }
     Ok(out)
