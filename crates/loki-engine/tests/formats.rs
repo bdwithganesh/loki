@@ -821,6 +821,7 @@ fn chat_request(prompt: String, ids: Vec<u32>) -> GenerateRequest {
             ..SamplingParams::default()
         },
         parse_reasoning: false,
+        starts_in_reasoning: false,
         json_constraint: None,
         logit_bias: Vec::new(),
         logprobs: Some(LogprobsConfig { top: 2 }),
@@ -1399,6 +1400,7 @@ fn controlled_padded_vocab_stops_on_all_eos_sources() {
                 ..SamplingParams::default()
             },
             parse_reasoning: false,
+            starts_in_reasoning: false,
             json_constraint: None,
             logit_bias: Vec::new(),
             logprobs: None,
@@ -1428,6 +1430,7 @@ fn simple_request(engine: &Engine) -> GenerateRequest {
             ..SamplingParams::default()
         },
         parse_reasoning: false,
+        starts_in_reasoning: false,
         json_constraint: None,
         logit_bias: Vec::new(),
         logprobs: None,

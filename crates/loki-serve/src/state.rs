@@ -71,6 +71,9 @@ pub struct ServerConfig {
     /// Materialization budget for Hugging Face SafeTensors synthesis
     /// (`--max-materialize-mib`); `None` uses the 16 GiB default.
     pub max_materialize_bytes: Option<u64>,
+    /// DeepSeek-V4.1 load extras (Engram companion path, cache budgets,
+    /// prefill chunk, degraded mode); defaults auto-discover the sibling table.
+    pub deepseek: loki_engine::DeepSeekLoadExtras,
 }
 
 impl ServerConfig {
@@ -100,6 +103,7 @@ impl ServerConfig {
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Auto,
             max_materialize_bytes: None,
+            deepseek: loki_engine::DeepSeekLoadExtras::default(),
         }
     }
 }
@@ -523,7 +527,8 @@ pub fn spawn_model_load(
             moe_fast_path: state.config().moe_fast_path,
             max_materialize_bytes: state.config().max_materialize_bytes,
         };
-        match Engine::load(&model_path, options) {
+        let extras = state.config().deepseek.clone();
+        match Engine::load_with_engram(&model_path, options, &extras) {
             Ok(engine) => {
                 state.set_engine(engine);
                 // Dropping `tx` without sending signals success to the server loop.

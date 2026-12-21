@@ -184,6 +184,7 @@ fn synthetic_request(prompt_tokens: Vec<u32>, max_tokens: usize) -> GenerateRequ
             ..SamplingParams::greedy(max_tokens)
         },
         parse_reasoning: false,
+        starts_in_reasoning: false,
         json_constraint: None,
         logit_bias: Vec::new(),
         logprobs: None,

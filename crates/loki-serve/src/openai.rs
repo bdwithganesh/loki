@@ -1054,10 +1054,12 @@ pub async fn chat_completions(
         Err(msg) => return bad_request("invalid_request_error", msg, &rid),
     };
     let opts = build_chat_options(&req);
-    let prompt = match crate::common::render_chat_compat(&engine, &messages, &opts) {
-        Ok(p) => p,
+    let rendered = match crate::common::render_chat_compat_for_generation(&engine, &messages, &opts)
+    {
+        Ok(rendered) => rendered,
         Err(e) => return engine_error(&e, &rid),
     };
+    let prompt = rendered.prompt.clone();
     let prompt_ids = engine.tokenizer().encode_raw(&prompt);
     if prompt_ids.is_empty() {
         return engine_error(&EngineError::EmptyPrompt, &rid);
@@ -1113,6 +1115,7 @@ pub async fn chat_completions(
         prompt_tokens: Some(prompt_ids.clone()),
         params,
         parse_reasoning: true,
+        starts_in_reasoning: rendered.starts_in_reasoning,
         json_constraint,
         logit_bias,
         logprobs: logprobs_top.map(|top| LogprobsConfig { top }),
@@ -1536,6 +1539,7 @@ pub async fn completions(
         prompt_tokens: Some(prompt_ids.clone()),
         params,
         parse_reasoning: false,
+        starts_in_reasoning: false,
         json_constraint: None,
         logit_bias,
         logprobs: logprobs_top.map(|top| LogprobsConfig { top }),

@@ -1254,9 +1254,9 @@ fn normalize_minimax_tool_calls(messages: &mut [serde_json::Value]) {
     }
 }
 
-/// Python string/mapping methods used by the MiniMax template that minijinja
-/// does not provide natively.
-fn minimax_method_callback(
+/// Python string/mapping methods used by chat templates (for example the
+/// MiniMax and DeepSeek-V4.1 templates) that minijinja does not provide natively.
+fn python_method_callback(
     state: &mut minijinja::State,
     value: &minijinja::Value,
     method: &str,
@@ -2069,12 +2069,17 @@ pub fn render_chat_template(
         // MiniMax templates keep the reference's Python json.dumps default
         // (`ensure_ascii=False`) and use Python string/mapping methods.
         env.add_filter("tojson", minimax_tojson);
-        env.set_unknown_method_callback(minimax_method_callback);
     } else {
         // Shared Python json.dumps override for every other minijinja chat
         // template; see `template_tojson` for semantics and defaults.
         env.add_filter("tojson", template_tojson);
     }
+    // Python string/mapping method compatibility (for example `.items()` on
+    // mappings, used by the DeepSeek-V4.1 template, and `.split()`/`.strip()`
+    // used by templates such as MiniMax). Registered as a method callback
+    // instead of rewriting template text so string literals and arbitrary
+    // template content are never altered.
+    env.set_unknown_method_callback(python_method_callback);
 
     let mut msgs = serde_json::to_value(messages)
         .map_err(|e| EngineError::Template(format!("failed to serialize messages: {e}")))?;
@@ -2121,6 +2126,30 @@ pub fn render_chat_template(
     let ctx_value = serde_json::Value::Object(ctx);
     env.render_str(template, minijinja::value::Serde(&ctx_value))
         .map_err(|e| EngineError::Template(e.to_string()))
+}
+
+/// Whether a rendered prompt ends with an open `<think>` tag, meaning the
+/// first generated tokens belong to the reasoning channel until the closing
+/// `</think>` tag appears.
+pub fn prompt_ends_with_open_think(prompt: &str) -> bool {
+    prompt.trim_end().ends_with("<think>")
+}
+
+/// Result of rendering a chat prompt for generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedChat {
+    pub prompt: String,
+    /// True when this prompt was rendered with a generation prompt and leaves
+    /// the model inside an open `<think>` reasoning block (for example the
+    /// DeepSeek-V4.1 and Qwen4exp thinking-mode assistant headers).
+    pub starts_in_reasoning: bool,
+}
+
+/// Compute the initial reasoning state for a chat-rendered prompt. Only
+/// rendered chat prompts with a generation prompt can start inside `<think>`;
+/// raw completion prompts never do, even if they happen to end in `<think>`.
+pub fn rendered_chat_starts_in_reasoning(prompt: &str, add_generation_prompt: bool) -> bool {
+    add_generation_prompt && prompt_ends_with_open_think(prompt)
 }
 
 /// Which channel a piece of generated text belongs to.
@@ -2174,15 +2203,28 @@ pub struct ThinkParser {
 
 impl ThinkParser {
     pub fn new(enabled: bool) -> Self {
-        Self::with_minimax(enabled, false)
+        Self::with_options(enabled, false, false)
     }
 
     /// Construct a parser with architecture-specific marker handling
     /// (`minimax = true` drops a stray leading `</mm:think>`).
     pub fn with_minimax(enabled: bool, minimax: bool) -> Self {
+        Self::with_options(enabled, minimax, false)
+    }
+
+    /// Create a parser that may start already inside a reasoning block, for
+    /// prompts that end with an open `<think>` tag (thinking-mode chat
+    /// assistant headers rendered by a thinking-capable template).
+    pub fn with_initial_reasoning(enabled: bool, in_think: bool) -> Self {
+        Self::with_options(enabled, false, in_think)
+    }
+
+    /// Construct a parser with both architecture-specific marker handling and
+    /// an explicit initial reasoning state.
+    pub fn with_options(enabled: bool, minimax: bool, in_think: bool) -> Self {
         Self {
             enabled,
-            in_think: false,
+            in_think: enabled && in_think,
             buf: String::new(),
             minimax,
         }
@@ -3064,6 +3106,63 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rendered, "\"café\"");
+    }
+
+    #[test]
+    fn python_method_callback_supports_items_without_rewriting_template_text() {
+        let tok = tiny_tokenizer();
+        let msgs = [ChatMessage::new("user", "cafAc")];
+        let opts = ChatOptions {
+            add_generation_prompt: true,
+            ..ChatOptions::default()
+        };
+        // Previously a blind `.replace(".items()", "|items")` corrupted this
+        // literal string and any non-mapping receiver; the method callback must
+        // leave literal text intact while still handling mapping `.items()`.
+        let tpl = "literal .items() stays|{% for k, v in messages[0].items() %}{{ k }}={{ v }};{% endfor %}";
+        let rendered = render_chat_template(Some(tpl), &tok, &msgs, &opts).unwrap();
+        assert!(
+            rendered.starts_with("literal .items() stays|"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("role=user;"), "{rendered}");
+        assert!(rendered.contains("content=cafAc;"), "{rendered}");
+        // A string literal containing `.items()` inside an expression is not
+        // rewritten either.
+        let rendered =
+            render_chat_template(Some("{{ 'keep .items() here' }}"), &tok, &msgs, &opts).unwrap();
+        assert_eq!(rendered, "keep .items() here");
+        // Calling `.items()` on a non-mapping is a proper error, not a textual
+        // rewrite into a filter on an unrelated receiver.
+        let err =
+            render_chat_template(Some("{{ 'abc'.items() }}"), &tok, &msgs, &opts).unwrap_err();
+        assert!(matches!(err, EngineError::Template(_)), "{err:?}");
+    }
+
+    #[test]
+    fn rendered_chat_starts_in_reasoning_only_for_generation_prompts() {
+        assert!(!prompt_ends_with_open_think("abc"));
+        assert!(prompt_ends_with_open_think("abc<think>"));
+        assert!(rendered_chat_starts_in_reasoning(
+            "<|Assistant|><think>",
+            true
+        ));
+        assert!(!rendered_chat_starts_in_reasoning(
+            "<|Assistant|><think>",
+            false
+        ));
+        assert!(!rendered_chat_starts_in_reasoning(
+            "<|Assistant|></think>",
+            true
+        ));
+        // Raw prompts end with literal user text; only chat callers set the
+        // initial-reasoning flag, so a raw prompt ending in `<think>` does not
+        // start in reasoning (covered at the engine layer too).
+        let tok = tiny_tokenizer();
+        let msgs = [ChatMessage::new("user", "write <think> literally")];
+        let rendered = render_chat_template(None, &tok, &msgs, &ChatOptions::default()).unwrap();
+        assert!(rendered.contains("write <think> literally"));
+        assert!(!rendered_chat_starts_in_reasoning(&rendered, false));
     }
 
     fn tiny_tokenizer() -> Tokenizer {

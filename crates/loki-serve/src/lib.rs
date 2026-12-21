@@ -267,6 +267,7 @@ mod tests {
 
     fn loading_state() -> AppState {
         AppState::new(ServerConfig {
+            deepseek: Default::default(),
             host: "127.0.0.1".to_string(),
             port: 0,
             model_path: PathBuf::from("nonexistent.gguf"),
@@ -562,6 +563,7 @@ mod tests {
 
     fn config_for_test(model: &std::path::Path, device: loki_engine::Device) -> ServerConfig {
         ServerConfig {
+            deepseek: Default::default(),
             host: "127.0.0.1".to_string(),
             port: 0,
             model_path: model.to_path_buf(),
@@ -625,6 +627,7 @@ mod tests {
         };
         let engine = Engine::load(&model, options).unwrap();
         let cfg = ServerConfig {
+            deepseek: Default::default(),
             gpu_layers: GpuLayers::Fixed(0),
             ..config_for_test(&model, Device::Cpu)
         };
@@ -709,6 +712,7 @@ mod tests {
     async fn concurrent_begin_request_admission_is_not_serialized() {
         use loki_engine::{Device, GpuLayers};
         let cfg = ServerConfig {
+            deepseek: Default::default(),
             gpu_layers: GpuLayers::Fixed(0),
             ..config_for_test(std::path::Path::new("unused.gguf"), Device::Cpu)
         };
@@ -780,6 +784,7 @@ mod tests {
         };
         let cpu_engine = Engine::load(&model, cpu_options).unwrap();
         let cpu_cfg = ServerConfig {
+            deepseek: Default::default(),
             gpu_layers: GpuLayers::Fixed(0),
             ..config_for_test(&model, Device::Cpu)
         };
@@ -842,6 +847,7 @@ mod tests {
         match Engine::load(&model, gpu_options) {
             Ok(gpu_engine) => {
                 let gpu_cfg = ServerConfig {
+                    deepseek: Default::default(),
                     kv_page_dir: Some(pages),
                     kv_pool_mib: Some(1),
                     kv_page_kib: Some(4),
@@ -1088,6 +1094,7 @@ mod tests {
         cpu_options.moe_expert_cache_mib = None;
         let cpu_engine = Engine::load(&model, cpu_options).unwrap();
         let cpu_cfg = ServerConfig {
+            deepseek: Default::default(),
             context_size: Some(64),
             gpu_layers: GpuLayers::Fixed(0),
             moe_expert_cache_mib: None,
@@ -1141,6 +1148,7 @@ mod tests {
                     .expect("GPU MoE engine must expose moe_perf_stats");
                 assert_eq!(perf.router_syncs, 0);
                 let gpu_cfg = ServerConfig {
+                    deepseek: Default::default(),
                     context_size: Some(64),
                     moe_expert_cache_mib: Some(1),
                     moe_expert_format: loki_engine::MoeExpertFormat::Auto,
@@ -1222,6 +1230,7 @@ mod tests {
                 assert_eq!(pstats.evictions, 0, "{pstats:?}");
                 assert!(pstats.poisoned.is_none(), "{pstats:?}");
                 let partial_cfg = ServerConfig {
+                    deepseek: Default::default(),
                     context_size: Some(64),
                     gpu_weights: GpuWeightFormat::F32,
                     moe_expert_cache_mib: Some(1),
@@ -1335,6 +1344,7 @@ mod tests {
         assert_eq!(slot_bytes, 26_112);
         assert_eq!(stats.slots, 16);
         let cfg = ServerConfig {
+            deepseek: Default::default(),
             context_size: Some(64),
             moe_expert_cache_mib: Some(1),
             moe_expert_format: MoeExpertFormat::Auto,

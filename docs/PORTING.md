@@ -330,12 +330,14 @@ Implemented on top of Phases A + B:
   ids), computes the Qwen4 adapter plan without materializing weights (loadable when the plan
   validates and its materialized bytes fit the default 16 GiB budget; adapter warning reports
   consumed container bindings, ignored vision/proposal bindings, output GGUF tensor count and
-  materialization), and deterministically notes a sibling component-only Engram container:
-  candidates are sorted by file name, prefiltered to names containing `engram` (case-insensitive)
-  or sharing the main `<prefix>-` name prefix, and the first whose `engram` config
-  `layers`/`layer_rows`/`rows` matches the main `engram` component config (or text
-  `engram_layer_ids`/`engram_num_embeddings`) wins (no arbitrary sibling cap). `architecture_of()`
-  returns `qwen4exp` only for containers where both markers match.
+  materialization), and reports a validated sibling component-only Engram container (or a
+validation/ambiguity warning): candidates are prefiltered to names containing `engram`
+(case-insensitive) or sharing the main `<prefix>-` name prefix, matched on
+`layers`/`layer_rows`/`rows` (or text `engram_layer_ids`/`engram_num_embeddings`) and, when the
+main declares one, the same `table_sha256`; all valid matches are collected and more than one is
+an ambiguity error. `architecture_of()` returns `qwen4exp` for matching Qwen4 markers and
+`deepseek_v41` for DeepSeek-V4.1 main containers.
+
 - **Tokenizer from container resources.** `hf/tokenizer.rs` was split into a directory wrapper
   and `synthesize_tokenizer_from_resources(label, resources, ids)` over raw bytes. The Qwen4
   adapter reads `tokenizer.json`, `tokenizer_config.json` and `chat_template.jinja` from the
@@ -451,10 +453,10 @@ Implemented on top of Phases A + B:
   the real container). L4: checked arithmetic in `legacy_v3.rs::resolve` (returns `Result`;
   checked sub/mul/add), `synthesize.rs::tensor_numel` (checked product) and `Copy` range sum
   (`try_fold checked_add`). L5: `find_companion_engram` visits sorted `.ninfer` candidates
-  prefiltered by `engram`-in-name or the main `<prefix>-`, parses headers and returns the first
-  component-only engram container whose `layers`/`layer_rows`/`rows` match the main engram
-  component config (or text `engram_layer_ids`/`engram_num_embeddings`); no 8-sibling cap;
-  deterministic fixture test + real DeepSeek companion note verified. L6: inspect adapter warning
+  prefiltered by `engram`-in-name or the main `<prefix>-` and matches
+  `layers`/`layer_rows`/`rows` plus text-config fallback; later DeepSeek-V4.1 audit fixes changed
+  selection to collect all valid matches (ambiguity error) and require matching `table_sha256`
+  when declared (see the DeepSeek-V4.1 section). L6: inspect adapter warning
   reports consumed bindings, ignored vision/proposal bindings and output GGUF tensors separately
   (`consumed 32491 container bindings (443 vision/proposal bindings ignored) -> 912 GGUF
   tensors`). L7: docs updated (`REFERENCE.md` known limitation, `MODEL_FORMATS.md` F32Op size
@@ -484,7 +486,7 @@ Implemented on top of Phases A + B:
   not verified)`), DeepSeek V4.1 text container 74 ms (1,218 tensors, 6 resources, `loadable:
   false`, inspect-only hint, companion note naming `DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-
   ninfer-v3.ninfer`) and Engram container 81 ms (1 tensor, 1 resource, `loadable: false`); a
-  `C:\project-hero` Qwen4 variant with 208 experts and an `iq4_nl` table is rejected by geometry
+  an alternate Qwen4 variant with 208 experts and an `iq4_nl` table is rejected by geometry
   checks (`loadable: false`, naming `num_experts`). Release `LOKI_QWEN4EXP_NINFER` test: load
   6.2 s warm (18.0 s after heavy disk I/O), greedy France `Paris` + stop 248046, 64-token Eiffel
   stream identical to the Q5_0 GGUF checkpoint (including first divergent token 5995). Real
@@ -641,10 +643,10 @@ Implemented (`loki-engine/src/config.rs`):
 
 Rejected at load time with `UnsupportedArchitecture` or `UnsupportedFeature`:
 
-- Gemma / Gemma 2 / Gemma 4, DeepSeek (V2/V3/V4), Mistral 3/5, Flint, Inkling 2, Qwen3.5 and
-  other families in upstream's documentation, and Qwen4/MiMo/GLM/MiniMax/Muse geometries outside
-  the validated `qwen4exp` / `mimo2` / `glm5-next` / `minimaxm31_sakura` / `muse-glimmer`
-  layouts. (Split GGUF checkpoints for these
+- Gemma / Gemma 2 / Gemma 4, DeepSeek (V2/V3), Mistral 3/5, Flint, Inkling 2, Qwen3.5 and
+  other families in upstream's documentation, and Qwen4/MiMo/GLM/MiniMax/DeepSeek-V4.1/Muse
+  geometries outside the validated `qwen4exp` / `mimo2` / `glm5-next` / `minimaxm31_sakura` /
+  `deepseek_v41` / `muse-glimmer` layouts. (Split GGUF checkpoints for these
   architectures still open/inspect/convert; only execution needs an adapter.)
 - Fused QKV projections (`attn_qkv.weight`).
 - Shared-expert tensors (`ffn_*_shexp.weight`).
@@ -1030,6 +1032,38 @@ single-target types and heuristic mixed recipes/fallback).
 
 This section records the full verification history.
 
+- Merge master `bafca31` (DeepSeek-V4.1-Flash `deepseek_v41` on top of `e1903d7`, 922 master tests)
+  into `feat/muse-glimmer-cpu` (Muse-Glimmer): conflict resolutions keep both backends and all
+  earlier GLM/MiniMax/MiMo2/Muse/DeepSeek features: `generate.rs` 7-tuple `Engine::load` summaries
+  `(config, qwen4exp, muse_glimmer, minimaxm3, mimo2, glm5_next, deepseek_summary)` with the
+  `Engine::load_with_engram`/`DeepSeekLoadExtras`/`DeepSeekRuntime` paths, all
+  `RunnerBackend::{Glm5Next,MuseGlimmer,DeepSeekV41}` arms, `load_backends` Muse branch, f32 KV
+  for `qwen4exp`/`muse-glimmer`/`mimo2`/`glm5-next`/`deepseek_v41` and f16 for `minimaxm3`,
+  `TokenSink` options and prompt-cache rewind fallback; `chat.rs` keeps Muse dispatch after
+  Qwen4/before GLM/MiniMax/generic Jinja, the GLM/Muse native renderers, `RenderedChat`/
+  `render_chat_for_generation`, generic `python_method_callback` and arch-aware `tojson`; CLI
+  guard includes `qwen4exp|mimo2|minimaxm31_sakura|glm5-next|muse-glimmer|deepseek_v41`; inspect
+  allowlist unions `deepseek_v41` + `muse-glimmer`; tokenizer keeps `deepseek-v41` three-stage,
+  `llama4` and `glm4` patterns; serve keeps DeepSeek `ServerConfig.deepseek` forwarding plus Muse
+  `response_format`/ChatMessage fields; split/legacy-v3/inspect tests and docs union
+  split+MiMo2+MiniMax+GLM+DeepSeek+Muse facts. Verification on the merged tree: `cargo fmt --all
+  -- --check` clean; `cargo check --workspace --all-targets` and `cargo check -p loki-engine
+  --features fixtures --all-targets` zero warnings; `cargo test --workspace` (with
+  `LOKI_MUSE_GLIMMER_MODEL` set) = **953 passed, 0 failed, 2 ignored** (951 unit/integration + 2
+  `loki-io` doctests; RTX 4080 zero GPU skips); breakdown: `loki-formats` 101, `loki-cli` 25 (16
+  lib + 9 `formats_cli`), `loki-engine` 566 passed + 1 ignored (467 lib + 1 ignored helper, 14
+  `deepseek_v41`, 15 `formats`, 6 `glm5_next`, 6 `glm5_next_config`, 9 `glm5_next_ops`, 5
+  `glm5_next_real`, 15 `mimo2`, 10 `minimaxm3`, 12 `muse_glimmer`, 7 `qwen4exp`), `loki-gguf` 101
+  passed + 1 ignored helper (89 lib + 1 `simd_env` + 11 `split`), `loki-tokenizer` 16 (13 lib + 3
+  `llama4_pre`), `loki-registry` 4, `loki-serve` 64, `loki-io` 74 + 2 doctests;
+  `LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture` (env unset) passes
+  the same 953 tests with **118 skip lines** (96 GPU + 22 env-gated: 6 GLM, 4 MiMo2, 5 Qwen4, 2
+  Muse, 2 DeepSeek, 2 legacy-v3, 1 MiniMax-M3); release `loki-cli` + `loki-engine --features
+  fixtures --examples` builds succeed; real IQ4_XS release tests with `LOKI_MUSE_GLIMMER_MODEL` +
+  `LOKI_MUSE_GLIMMER_CHAT_GREEDY=1` pass 12/12; dense/paged RTX 4080 hashes unchanged
+  (`0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30` /
+  `6545d742cf22510b7f176cc045175df25cdbaf4b67e0d4d6fe15d7b2c62da5d8`); repo-wide banned-name grep
+  0 and README forbidden names 0.
 - Merge master `e1903d7` (GLM-5.3-Flash `glm5-next`, MiniMax-M3.1, MiMo2, split GGUF and `.jinja`
   LF enforcement) into `feat/muse-glimmer-cpu` (Muse-Glimmer): conflict resolutions keep the Muse
   backend/audit fixes alongside GLM/MiniMax/MiMo2: `generate.rs` 6-tuple `Engine::load` summaries
@@ -1841,6 +1875,71 @@ tests (object-mode/schema subset, union types, numbers/integers, enum/const, esc
   with Qwen3 thinking output.
 - If a model uses an unsupported architecture/feature/quant type, loading fails with a specific
   error naming the missing tensor or architecture rather than producing garbage output.
+
+## DeepSeek-V4.1-Flash-1214 (`deepseek_v41`)
+
+- **Formats (`loki-formats`):** `legacy_v3_deepseek.rs` validates the canonical text/dspark/Engram
+  geometry (dimensions, compression/index/candidate schedules, Engram primes/offsets/multipliers
+  sum/bounds, RoPE/YaRN, tokenizer contract) and maps 1037 consumed bindings to 1039 virtual GGUF
+  tensors over two mmaps (main + Engram companion) with 0 bytes materialized; fused
+  `query_a`/`kv` and `shared_gate`/`shared_up` objects become zero-copy row slices and 299 vision
+  bindings are ignored with a warning. `engram_companion.rs` owns sibling discovery and strict
+  companion validation (component/config, `engram/table` shape/type/bytes, `NFNGHOT1` header +
+  parallel range check of all row ids): all valid matching siblings are collected and more than
+  one is an ambiguity error naming candidates; when the main declares `table_sha256` the companion
+  must declare the same digest (missing/mismatched rejected). `OpenedModel.engram_companion`
+  carries the validated info from open to engine so the 345 MB hot-profile scan runs once;
+  `require_engram=false` (`--no-engram`) skips companion resolution/validation entirely (including
+  an explicit path). `hf/tokenizer.rs` recognizes the exact DeepSeek three-regex Split sequence +
+  `ByteLevel(use_regex=false)` and synthesizes `pre="deepseek-v41"`. `inspect` reports adapter
+  summary/requirements and companion status, and validates standalone companion tables/hot
+  profiles while keeping `loadable: false`; `loki convert` rejects DeepSeek legacy v3 with a
+  two-container hint; `architecture_of` returns `deepseek_v41`.
+- **Tokenizer (`loki-tokenizer`):** after merging master's shared multi-regex tokenizer,
+  `"deepseek-v41"` maps to the three patterns (digits, CJK, general word/punctuation) in the
+  sequential `Vec<Regex>` `regex_split` table; matches and gaps are kept as pieces and each next
+  stage runs on every piece before byte-level BPE. Single-regex architecture patterns and the
+  MiniMax-M2 two-stage + NFC path are unchanged; no dedicated pre-tokenizer enum remains.
+- **Engine (`deepseek_v41` module):** config + exact inventory validation (empty
+  `engram_layer_ids` still rejects `engram_max_ngram_size=0`; `engram_hash_cols()` returns 0 with
+  no layers), scalar ops (FP8/FP4 quant-dequant with E4M3/E2M1 RNE tables and IEEE bit scale
+  rounding, YaRN/plain RoPE, Sinkhorn mHC, deterministic MoE/indexer/candidate selection with
+  lowest-index ties, Engram hash with `rem_euclid` and signed-sqrt gate), packed raw-row Engram hot
+  cache seeded from `hot_profile` with exact fallible budget reservation, capacity clamped to table
+  rows/`u32::MAX`, and FIFO slot reuse, f32 latent slot state (window rings, compressed KV caches,
+  index-key caches, compressor partial groups, Engram history, scratch; no persistent `pre_mix`:
+  every token starts layer 0 from identity `[1,0,...]`), and a token-sequential chunked runner
+  over direct mmap expert/dense access. `KvCacheType::F32` is reported internally (label `f32
+  (latent)`; default `--kv-type f16` accepted, int8 rejected). `Engine::load_with_engram` +
+  `DeepSeekLoadExtras` keep `EngineOptions` unchanged; deferred options are rejected; `ModelInfo`
+  adds a `deepseek_v41` summary; CLI adds the Engram/expert/prefill flags with ambient Engram env
+  applied only to DeepSeek-V4.1 main containers (ignored for other architectures; explicit
+  `--engram-table` still rejected by the loader for non-DeepSeek); serve forwards them through
+  `ServerConfig.deepseek`. Chat uses the generic minijinja path with a generic unknown-method
+  callback for mapping `.items()`/Python string methods (no textual template rewrite;
+  `tojson` shared Python semantics from master) and
+  `ThinkParser::with_options`/`with_initial_reasoning`: `Engine::render_chat_for_generation`
+  returns `RenderedChat { prompt, starts_in_reasoning }`, propagated into
+  `GenerateRequest.starts_in_reasoning` only by chat callers, so raw prompts ending `<think>` stay
+  on the content channel.
+- **Verification:** synthetic unit/integration coverage includes the layer-0 identity-pre-mix
+  trace test on every token position (including >=2, rewind, reset), raw-prompt `<think>` gating,
+  literal-`.items()` callback rendering, empty-Engram-layer validation, cache budget/eviction and
+  oversubscription, chunked-prefill bit equality, rewind/reset, degraded mode, state sizing and
+  option rejection; `loki-formats` adds malformed `NFNGHOT1`, companion field/shape/bytes/digest
+  mismatches, ambiguous siblings, explicit non-DeepSeek table rejection, degraded skip, and
+  standalone companion inspect validation tests. Env-gated real tests cover inspect/open/zero-copy
+  byte equality/digest policy/tokenizer/chat goldens/engine load (with `render_chat_for_generation`
+  flags and a degraded no-engram load ignoring a nonexistent explicit path); release real smoke:
+  `inspect` ~0.39 s warm (engram ~0.15 s with table/hot-profile validation), `info` ~0.55 s warm,
+  `tokenize` exact France ids (~0.54 s), `run` (`The capital of France is` -> ` Paris. The
+  capital`, greedy 4 tokens, post-fix warm 15.4 s prefill / 6.4 s decode with demand paging,
+  Engram hot cache disabled), chat no-thinking -> `Paris.` stop and thinking -> reasoning-channel
+  `"The user asks"` prefix; env-gated release tests with `LOKI_DEEPSEEK_V41_RUN_REAL=1` pin
+  `[11111, 16]` -> `" Paris."` (5-token prompt ~5.8-6.2 s, 2-token decode ~0.84-0.97 s; near-tie
+  caveat documented in the test). DSpark/vision/GPU/hybrid/speculative/paged/snapshots/int8/
+  persistent caches/batched prefill/bounded expert LRU remain deferred. Details in
+  [DEEPSEEK_V41_CPU.md](DEEPSEEK_V41_CPU.md).
 
 ## Notes on upstream compatibility
 

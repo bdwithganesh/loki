@@ -252,21 +252,23 @@ Always-run tests (`cargo test --workspace`):
 - `loki-formats` inspect test reports `muse-glimmer` GGUF as loadable; CLI guard
   unit test covers the CPU-only architectures.
 
-Full workspace after merging master `e1903d7` (GLM-5.3-Flash `glm5-next`,
-MiniMax-M3.1, MiMo2, split GGUF and `.jinja` LF enforcement): `cargo test
---workspace` (with `LOKI_MUSE_GLIMMER_MODEL` set) = **908 passed, 0 failed, 2
-ignored** (906 unit/integration + 2 `loki-io` doctests; RTX 4080 zero GPU skips):
-`loki-engine` 536 passed + 1 ignored (451 lib + 1 ignored helper, 15 `formats`,
-6 `glm5_next`, 6 `glm5_next_config`, 9 `glm5_next_ops`, 5 `glm5_next_real`, 15
-`mimo2`, 10 `minimaxm3`, 12 `muse_glimmer`, 7 `qwen4exp`), `loki-formats` 90,
-`loki-gguf` 101 + 1 ignored, `loki-io` 74 + 2 doctests, `loki-serve` 64,
-`loki-cli` 23, `loki-tokenizer` 14, `loki-registry` 4. No-adapter
+Full workspace after merging master `bafca31` (DeepSeek-V4.1-Flash `deepseek_v41`,
+GLM-5.3-Flash `glm5-next`, MiniMax-M3.1, MiMo2, split GGUF and `.jinja` LF
+enforcement): `cargo test --workspace` (with `LOKI_MUSE_GLIMMER_MODEL` set) =
+**953 passed, 0 failed, 2 ignored** (951 unit/integration + 2 `loki-io` doctests;
+RTX 4080 zero GPU skips): `loki-engine` 566 passed + 1 ignored (467 lib + 1
+ignored helper, 14 `deepseek_v41`, 15 `formats`, 6 `glm5_next`, 6
+`glm5_next_config`, 9 `glm5_next_ops`, 5 `glm5_next_real`, 15 `mimo2`, 10
+`minimaxm3`, 12 `muse_glimmer`, 7 `qwen4exp`), `loki-formats` 101, `loki-gguf`
+101 + 1 ignored, `loki-io` 74 + 2 doctests, `loki-serve` 64, `loki-cli` 25,
+`loki-tokenizer` 16, `loki-registry` 4. No-adapter
 (`LOKI_GPU_ADAPTER=__no_such_adapter__`, env unset, `-- --nocapture`) passes the
-same 908 tests with **116 skip lines** (96 GPU-adapter + 20 env-gated, incl. 2
-Muse and 6 GLM real-checkpoint skips; 18 when `LOKI_MUSE_GLIMMER_MODEL` is set).
-Release builds (`loki-cli`, `loki-engine --features fixtures --examples`),
-dense/paged regression hashes and real IQ4_XS release tests (12/12, including
-the env-gated chat greedy golden) pass on the merged tree.
+same 953 tests with **118 skip lines** (96 GPU-adapter + 22 env-gated, incl. 2
+Muse, 6 GLM and 2 DeepSeek real-checkpoint skips; 20 when
+`LOKI_MUSE_GLIMMER_MODEL` is set). Release builds (`loki-cli`, `loki-engine
+--features fixtures --examples`), dense/paged regression hashes and real IQ4_XS
+release tests (12/12, including the env-gated chat greedy golden) pass on the
+merged tree.
 
 Real-checkpoint tests (`crates/loki-engine/tests/muse_glimmer.rs`) run only
 when the `LOKI_MUSE_GLIMMER_MODEL` environment variable points to the GGUF
