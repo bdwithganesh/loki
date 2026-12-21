@@ -668,7 +668,7 @@ pub fn crc32(bytes: &[u8]) -> u32 {
     crc.sum()
 }
 
-fn deflate_raw(bytes: &[u8]) -> Vec<u8> {
+pub fn deflate_raw(bytes: &[u8]) -> Vec<u8> {
     let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
     enc.write_all(bytes).unwrap();
     enc.finish().unwrap()
@@ -1057,6 +1057,17 @@ pub fn torch_pickle_bytes(
     numels: &[(String, u64)],
     with_metadata_state: bool,
 ) -> Vec<u8> {
+    torch_pickle_bytes_with_extras(tensors, numels, with_metadata_state, &[])
+}
+
+/// Like [`torch_pickle_bytes`] but appends non-tensor string entries
+/// (`extras`) to the top-level OrderedDict (for warning/ignored-entry tests).
+pub fn torch_pickle_bytes_with_extras(
+    tensors: &[TorchTensorSpec],
+    numels: &[(String, u64)],
+    with_metadata_state: bool,
+    extras: &[(&str, &str)],
+) -> Vec<u8> {
     let numel_of = |key: &str| -> u64 {
         numels
             .iter()
@@ -1108,6 +1119,10 @@ pub fn torch_pickle_bytes(
                 out.push(b'R');
             }
         }
+    }
+    for (k, v) in extras {
+        p_unicode(&mut out, k);
+        p_unicode(&mut out, v);
     }
     out.push(b'u');
     if with_metadata_state {

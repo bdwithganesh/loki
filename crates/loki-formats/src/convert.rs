@@ -8,9 +8,11 @@
 //! (copy targets stream source ranges directly, cast/quant targets convert
 //! in row batches with rayon).
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use loki_gguf::quant_convert::encode_f32;
 use loki_gguf::{
@@ -24,8 +26,13 @@ use crate::hf::tensors::{ByteRange, PlannedData};
 use crate::synthesize::analyze_hf;
 use crate::weights::open_hf_weights;
 
-/// Target bytes per streamed tensor chunk.
+/// Target bytes per streamed tensor chunk (also the per-row source/target/scratch
+/// limit for cast/quant row conversion).
 pub const CONVERT_CHUNK_BYTES: usize = 8 << 20;
+/// Maximum accepted source row, target row and f32 scratch bytes per row.
+pub const MAX_CONVERT_ROW_BYTES: u64 = CONVERT_CHUNK_BYTES as u64;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Per-tensor progress is printed to stderr by [`convert_to_gguf`].
 
 /// Tensor encoding selected for `loki convert`.
@@ -118,9 +125,16 @@ fn all_ggml_types() -> Vec<GgmlType> {
 #[derive(Debug, Clone, Copy)]
 pub struct ConvertOptions {
     pub quant: ConvertQuant,
-    /// Replace an existing output file (the old file is removed only after the
-    /// temporary output is completely written and synced).
+    /// Replace an existing output file atomically (a rename over the old target
+    /// after the temporary output is completely written and synced; the old
+    /// output is never deleted before the replacement is ready).
     pub force: bool,
+    /// Budget for bytes that must be materialized while opening the source
+    /// container (PyTorch deflated storage decompression and non-contiguous
+    /// tensor gathers). Exceeding it fails with `MaterializationRequired`
+    /// before the offending allocation. Streamed copy/cast/quant conversion of
+    /// planned tensors is not charged to this budget.
+    pub max_materialize_bytes: u64,
 }
 
 impl Default for ConvertOptions {
@@ -128,6 +142,7 @@ impl Default for ConvertOptions {
         Self {
             quant: ConvertQuant::Copy,
             force: false,
+            max_materialize_bytes: crate::DEFAULT_MAX_MATERIALIZE_BYTES,
         }
     }
 }
@@ -156,17 +171,77 @@ pub struct ConvertReport {
     pub source_bytes: u64,
     pub output_bytes: u64,
     pub tensor_bytes: u64,
-    /// Bytes already materialized while opening the container (non-contiguous
-    /// PyTorch tensor views); streamed copy/cast/quant conversion does not
-    /// materialize whole tensors.
+    /// Bytes materialized while opening the container (PyTorch deflated
+    /// storage decompression plus non-contiguous tensor gathers); streamed
+    /// copy/cast/quant conversion does not materialize whole tensors.
     pub materialized_bytes: u64,
     pub warnings: Vec<String>,
 }
 
-fn partial_path(output: &Path) -> PathBuf {
-    let mut os = output.as_os_str().to_os_string();
-    os.push(".partial");
-    PathBuf::from(os)
+/// Create a unique partial file next to `output` with `create_new` so
+/// concurrent conversions never share a temporary path.
+fn create_partial_file(output: &Path) -> Result<(PathBuf, File), FormatError> {
+    let Some(file_name) = output.file_name() else {
+        return Err(FormatError::UnsupportedFormat {
+            detail: format!("output path {} has no file name", output.display()),
+            hint: Some("pass a file path such as model.gguf".into()),
+        });
+    };
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = file_name.to_string_lossy();
+    for _ in 0..64 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!("{file_name}.{pid}.{nanos}.{seq}.partial"));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io_at(&path, e)),
+        }
+    }
+    Err(FormatError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "could not allocate a unique temporary output next to {}",
+            output.display()
+        ),
+    )))
+}
+
+/// Install a finished temporary file at `output`.
+///
+/// `force` uses an atomic rename/replace (`MoveFileExW(REPLACE_EXISTING)` on
+/// Windows, `rename(2)` on Unix); the previous target is never deleted first.
+/// Without `force` the file is installed with an atomic no-replace hard link
+/// (`link(2)`/`CreateHardLinkW`) followed by unlinking the temporary name, so a
+/// target created concurrently after the pre-check is never overwritten.
+fn install_partial(partial: &Path, output: &Path, force: bool) -> Result<(), FormatError> {
+    if force {
+        return fs::rename(partial, output).map_err(|e| io_at(output, e));
+    }
+    match fs::hard_link(partial, output) {
+        Ok(()) => {
+            let _ = fs::remove_file(partial);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(FormatError::OutputExists {
+            path: output.to_path_buf(),
+        }),
+        Err(e) => Err(FormatError::Io(std::io::Error::new(
+            e.kind(),
+            format!(
+                "cannot install {} without overwriting: atomic no-replace hard link failed ({e})",
+                output.display()
+            ),
+        ))),
+    }
 }
 
 struct PartialGuard {
@@ -180,6 +255,47 @@ impl Drop for PartialGuard {
             let _ = fs::remove_file(&self.path);
         }
     }
+}
+
+/// Reject cast/quant rows whose source bytes, target bytes or f32 scratch row
+/// would exceed the bounded-memory per-row limit.
+fn validate_row_limits(
+    name: &str,
+    row_len: u64,
+    src_ty: GgmlType,
+    dst_ty: GgmlType,
+) -> Result<(), FormatError> {
+    let row_src = tensor_byte_len(src_ty, row_len).map_err(|e| FormatError::CorruptTensor {
+        name: name.to_string(),
+        detail: format!("source row size invalid for {}: {e}", src_ty.name()),
+    })?;
+    let row_dst = tensor_byte_len(dst_ty, row_len).map_err(|e| FormatError::CorruptTensor {
+        name: name.to_string(),
+        detail: format!("target row size invalid for {}: {e}", dst_ty.name()),
+    })?;
+    let scratch = row_len
+        .checked_mul(std::mem::size_of::<f32>() as u64)
+        .ok_or_else(|| FormatError::CorruptTensor {
+            name: name.to_string(),
+            detail: "f32 row scratch size overflows u64".into(),
+        })?;
+    if row_src > MAX_CONVERT_ROW_BYTES
+        || row_dst > MAX_CONVERT_ROW_BYTES
+        || scratch > MAX_CONVERT_ROW_BYTES
+    {
+        return Err(FormatError::UnsupportedFormat {
+            detail: format!(
+                "tensor '{name}' row is too large to convert in bounded memory: source row {row_src} bytes, target row {row_dst} bytes, f32 scratch {scratch} bytes ({} -> {}, limit {MAX_CONVERT_ROW_BYTES} bytes per row)",
+                src_ty.name(),
+                dst_ty.name()
+            ),
+            hint: Some(
+                "use --quant copy (streams arbitrary tensor sizes unchanged) or convert a model with smaller rows"
+                    .into(),
+            ),
+        });
+    }
+    Ok(())
 }
 
 struct OutTensor {
@@ -411,7 +527,7 @@ pub fn convert_to_gguf(
         }
     }
 
-    let (input_format, _is_dir, model) = open_hf_weights(input)?;
+    let (input_format, _is_dir, model) = open_hf_weights(input, opts.max_materialize_bytes)?;
     let analysis = analyze_hf(model.as_ref())?;
     let layer_count = analysis.config.n_layer;
     let warnings = analysis.warnings;
@@ -464,10 +580,11 @@ pub fn convert_to_gguf(
                 name: t.name.clone(),
                 detail: format!("cannot compute {} tensor size: {e}", dst_ty.name()),
             })?;
-        if dst_ty == t.ty {
-            copied_tensors += 1;
-        } else {
+        if dst_ty != t.ty {
+            validate_row_limits(&t.name, row_len, t.ty, dst_ty)?;
             converted_tensors += 1;
+        } else {
+            copied_tensors += 1;
         }
         out_tensors.push(OutTensor {
             name: t.name,
@@ -497,19 +614,19 @@ pub fn convert_to_gguf(
                 })?;
     }
 
-    let partial = partial_path(output);
+    let (partial, partial_file) = create_partial_file(output)?;
     let mut guard = PartialGuard {
         path: partial.clone(),
         committed: false,
     };
     {
-        let file = File::create(&partial).map_err(|e| io_at(&partial, e))?;
-        let mut writer = BufWriter::with_capacity(1 << 20, file);
+        let mut writer = BufWriter::with_capacity(1 << 20, partial_file);
         builder.write_header(&mut writer)?;
 
-        let (backings, source_bytes, model_warnings, extra_materialized) = model.into_backings();
-        let mut warnings = warnings;
-        warnings.extend(model_warnings);
+        let (backings, source_bytes, _model_warnings, extra_materialized) = model.into_backings();
+        // `warnings` already includes model/container warnings once via
+        // `analyze_hf`.
+        let warnings = warnings;
 
         let total = out_tensors.len();
         let mut done_bytes: u64 = 0;
@@ -623,7 +740,17 @@ pub fn convert_to_gguf(
                     what: format!("row length of tensor '{}'", t.name),
                     limit: usize::MAX as u64,
                 })?;
-                let batch_rows = (CONVERT_CHUNK_BYTES / row_src_bytes_usize.max(1)).max(1) as u64;
+                let row_dst_bytes_usize =
+                    usize::try_from(row_dst_bytes).map_err(|_| FormatError::Limits {
+                        what: format!("target row length of tensor '{}'", t.name),
+                        limit: usize::MAX as u64,
+                    })?;
+                // Bound both the source batch and the encoded output batch to
+                // <= CONVERT_CHUNK_BYTES (a small source row can expand when
+                // cast to f32).
+                let batch_rows = ((CONVERT_CHUNK_BYTES / row_src_bytes_usize.max(1))
+                    .min(CONVERT_CHUNK_BYTES / row_dst_bytes_usize.max(1))
+                    .max(1)) as u64;
                 let mut cursor = SourceCursor::new(&backings, ranges);
                 let mut batch_src: Vec<u8> = Vec::new();
                 let mut rows_left = rows;
@@ -683,11 +810,9 @@ pub fn convert_to_gguf(
         file.sync_all().map_err(|e| io_at(&partial, e))?;
         drop(file);
 
-        // Commit: only now remove an existing target (with --force) and rename.
-        if opts.force && output.exists() {
-            fs::remove_file(output).map_err(|e| io_at(output, e))?;
-        }
-        fs::rename(&partial, output).map_err(|e| io_at(output, e))?;
+        // Commit: atomic replace (force) or atomic no-replace hard link. The
+        // previous output is never removed before the replacement is ready.
+        install_partial(&partial, output, opts.force)?;
         guard.committed = true;
 
         let output_bytes = fs::metadata(output).map_err(|e| io_at(output, e))?.len();
@@ -707,5 +832,133 @@ pub fn convert_to_gguf(
             materialized_bytes: extra_materialized,
             warnings,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dir(tag: &str) -> PathBuf {
+        let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "loki-convert-unit-{}-{}-{}",
+            std::process::id(),
+            tag,
+            n
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn install_partial_force_atomically_replaces_existing_target() {
+        let dir = test_dir("force");
+        let target = dir.join("model.gguf");
+        let partial = dir.join("model.gguf.1.2.3.partial");
+        fs::write(&target, b"old-model").unwrap();
+        fs::write(&partial, b"new-model").unwrap();
+        install_partial(&partial, &target, true).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new-model");
+        assert!(!partial.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_partial_no_force_preserves_target_created_after_precheck() {
+        // Simulates a concurrent writer creating the target after the early
+        // existence check and before commit: the no-replace hard link fails
+        // with OutputExists and leaves the target untouched.
+        let dir = test_dir("race");
+        let target = dir.join("model.gguf");
+        let partial = dir.join("model.gguf.1.2.3.partial");
+        fs::write(&target, b"concurrent-target").unwrap();
+        fs::write(&partial, b"our-output").unwrap();
+        let err = install_partial(&partial, &target, false).unwrap_err();
+        match err {
+            FormatError::OutputExists { path } => assert_eq!(path, target),
+            other => panic!("expected OutputExists, got {other:?}"),
+        }
+        assert_eq!(fs::read(&target).unwrap(), b"concurrent-target");
+        assert!(
+            partial.exists(),
+            "failed install must leave temp for guard cleanup"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_partial_no_force_installs_into_free_name() {
+        let dir = test_dir("noforce");
+        let target = dir.join("model.gguf");
+        let partial = dir.join("model.gguf.1.2.3.partial");
+        fs::write(&partial, b"fresh-output").unwrap();
+        install_partial(&partial, &target, false).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"fresh-output");
+        assert!(!partial.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_files_have_unique_names_and_guard_removes_uncommitted_temp() {
+        let dir = test_dir("unique");
+        let output = dir.join("model.gguf");
+        let (p1, _f1) = create_partial_file(&output).unwrap();
+        let (p2, _f2) = create_partial_file(&output).unwrap();
+        assert_ne!(p1, p2);
+        assert_eq!(p1.parent(), Some(dir.as_path()));
+        assert_eq!(p2.parent(), Some(dir.as_path()));
+        let name = p1.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.starts_with("model.gguf."), "{name}");
+        assert!(name.ends_with(".partial"), "{name}");
+        assert!(name.contains(&std::process::id().to_string()), "{name}");
+        assert_ne!(p1, output.with_extension("gguf.partial"));
+        assert!(p1.exists() && p2.exists());
+        // An uncommitted guard removes only its own temp file.
+        let mut guard = PartialGuard {
+            path: p1.clone(),
+            committed: false,
+        };
+        drop(_f1);
+        drop(guard);
+        assert!(!p1.exists());
+        assert!(p2.exists());
+        // A committed guard leaves its file in place.
+        drop(_f2);
+        guard = PartialGuard {
+            path: p2.clone(),
+            committed: true,
+        };
+        drop(guard);
+        assert!(p2.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn row_limits_reject_oversized_source_target_or_scratch_rows() {
+        let limit = MAX_CONVERT_ROW_BYTES;
+        assert_eq!(limit, 8 << 20);
+        // 8 MiB f32 row: source 8 MiB, f16 target 4 MiB, f32 scratch 8 MiB: ok.
+        let max_f32_row = limit / 4;
+        validate_row_limits("ok", max_f32_row, GgmlType::F32, GgmlType::F16).unwrap();
+        // One more element exceeds source row and scratch limits.
+        let err =
+            validate_row_limits("big", max_f32_row + 1, GgmlType::F32, GgmlType::F16).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("big") && msg.contains("too large"), "{msg}");
+        assert!(msg.contains(&(limit + 4).to_string()), "{msg}");
+        assert!(msg.contains(&limit.to_string()), "{msg}");
+
+        // 8 MiB f16 row has a 16 MiB f32 target row/scratch: rejected even
+        // though the source row itself fits.
+        let err = validate_row_limits("wide", limit / 2, GgmlType::F16, GgmlType::F32).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("wide") && msg.contains("too large"), "{msg}");
+        assert!(msg.contains(&(limit * 2).to_string()), "{msg}");
+        // Q8_0 -> f32 with an oversized row is rejected on scratch as well.
+        let err = validate_row_limits("q8big", limit / 4 + 32 * 17, GgmlType::Q8_0, GgmlType::F32)
+            .unwrap_err();
+        assert!(err.to_string().contains("q8big"), "{err}");
     }
 }

@@ -196,9 +196,22 @@ fn deflate_member(
 }
 
 impl ZipArchive {
-    /// Open and fully validate a ZIP archive (central directory, local headers
-    /// and every member's size + CRC32).
+    /// Open and validate a ZIP archive's structure (EOCD/ZIP64, central and
+    /// local headers, member names and bounds). Member payloads are NOT read
+    /// or decompressed here; [`ZipArchive::read_member`] and
+    /// [`ZipArchive::verify_member`] perform declared-size and CRC32 checks
+    /// when payload data is actually accessed.
     pub fn open(path: &Path) -> Result<Self, FormatError> {
+        Self::open_internal(path)
+    }
+
+    /// Header-only open (identical structural validation to [`ZipArchive::open`]);
+    /// provided as the explicit metadata-only entry point for inspection.
+    pub fn open_metadata(path: &Path) -> Result<Self, FormatError> {
+        Self::open_internal(path)
+    }
+
+    fn open_internal(path: &Path) -> Result<Self, FormatError> {
         let path = path.to_path_buf();
         let backing = match Backing::open(&path) {
             Ok(b) => b,
@@ -604,37 +617,13 @@ impl ZipArchive {
             ));
         }
 
-        let archive = Self {
+        Ok(Self {
             path,
             backing,
             file_len,
             members,
             index,
-        };
-        // Validate every member's data (declared size + CRC32) up front.
-        for idx in 0..archive.members.len() {
-            let m = &archive.members[idx];
-            if m.method == 0 {
-                let slice = archive.member_slice(idx).ok_or_else(|| {
-                    zip_err(&m.name, "stored member range is outside the archive")
-                })?;
-                let actual = crc_of_slice(slice);
-                if actual != m.crc32 {
-                    return Err(zip_err(
-                        &m.name,
-                        format!(
-                            "CRC32 mismatch: expected {:#010x}, computed {actual:#010x}",
-                            m.crc32
-                        ),
-                    ));
-                }
-            } else {
-                let compressed = &archive.backing.as_slice()
-                    [m.data_start as usize..(m.data_start + m.comp_size) as usize];
-                deflate_member(compressed, m.uncomp_size, m.crc32, &m.name, false)?;
-            }
-        }
-        Ok(archive)
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -679,6 +668,51 @@ impl ZipArchive {
         self.backing.as_slice().get(start..end)
     }
 
+    /// Verify a member's payload size and CRC32 without retaining it (stored
+    /// members are checksummed over the mmap slice; deflated members are
+    /// stream-decompressed and discarded). Bounds/structural headers were
+    /// already validated by [`ZipArchive::open`].
+    pub fn verify_member(&self, idx: usize) -> Result<(), FormatError> {
+        let m = self.members.get(idx).ok_or_else(|| {
+            zip_err(
+                "<archive>",
+                format!("internal member index {idx} out of range"),
+            )
+        })?;
+        if m.method == 0 {
+            let slice = self
+                .member_slice(idx)
+                .ok_or_else(|| zip_err(&m.name, "stored member range is outside the archive"))?;
+            let actual = crc_of_slice(slice);
+            if actual != m.crc32 {
+                return Err(zip_err(
+                    &m.name,
+                    format!(
+                        "CRC32 mismatch: expected {:#010x}, computed {actual:#010x}",
+                        m.crc32
+                    ),
+                ));
+            }
+            Ok(())
+        } else {
+            let len = usize::try_from(m.comp_size).map_err(|_| FormatError::Limits {
+                what: format!("compressed size of zip member '{}'", m.name),
+                limit: usize::MAX as u64,
+            })?;
+            let start = usize::try_from(m.data_start).map_err(|_| FormatError::Limits {
+                what: format!("offset of zip member '{}'", m.name),
+                limit: usize::MAX as u64,
+            })?;
+            let compressed = self
+                .backing
+                .as_slice()
+                .get(start..start + len)
+                .ok_or_else(|| zip_err(&m.name, "deflate member range is outside the archive"))?;
+            deflate_member(compressed, m.uncomp_size, m.crc32, &m.name, false)?;
+            Ok(())
+        }
+    }
+
     /// Read and validate one member, decompressing deflated members. The
     /// returned bytes are independent of the archive backing.
     pub fn read_member(&self, idx: usize) -> Result<Vec<u8>, FormatError> {
@@ -692,6 +726,16 @@ impl ZipArchive {
             let slice = self
                 .member_slice(idx)
                 .ok_or_else(|| zip_err(&m.name, "stored member range is outside the archive"))?;
+            let actual = crc_of_slice(slice);
+            if actual != m.crc32 {
+                return Err(zip_err(
+                    &m.name,
+                    format!(
+                        "CRC32 mismatch: expected {:#010x}, computed {actual:#010x}",
+                        m.crc32
+                    ),
+                ));
+            }
             return Ok(slice.to_vec());
         }
         let len = usize::try_from(m.comp_size).map_err(|_| FormatError::Limits {

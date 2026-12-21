@@ -1039,3 +1039,114 @@ fn unknown_nonloadable_containers_report_metadata() {
         ));
     }
 }
+
+#[test]
+fn onnx_repeated_field_caps_and_unknown_initializer_sizes() {
+    // Flood opset_import with cap+1 empty entries (tiny payload, must reject
+    // before unbounded allocation).
+    let mut opset_flood = Vec::new();
+    let empty_opset = onnx_len_field(8, &[]);
+    for _ in 0..=loki_formats::onnx::MAX_OPSETS {
+        opset_flood.extend_from_slice(&empty_opset);
+    }
+    opset_flood.extend_from_slice(&onnx_len_field(7, &[]));
+    let err = loki_formats::onnx::OnnxSummary::parse_bytes(&opset_flood).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("opset_import count exceeds limit 1024"),
+        "{err}"
+    );
+
+    // Flood graph inputs and outputs with cap+1 empty ValueInfos each.
+    let cap = loki_formats::onnx::MAX_IO;
+    let mut graph_flood = Vec::new();
+    let empty_input = onnx_len_field(11, &[]);
+    for _ in 0..=cap {
+        graph_flood.extend_from_slice(&empty_input);
+    }
+    let model_inputs = onnx_len_field(7, &graph_flood);
+    let err = loki_formats::onnx::OnnxSummary::parse_bytes(&model_inputs).unwrap_err();
+    assert!(
+        err.to_string().contains("graph input count exceeds limit"),
+        "{err}"
+    );
+    let mut graph_out = Vec::new();
+    let empty_output = onnx_len_field(12, &[]);
+    for _ in 0..=cap {
+        graph_out.extend_from_slice(&empty_output);
+    }
+    let model_outputs = onnx_len_field(7, &graph_out);
+    let err = loki_formats::onnx::OnnxSummary::parse_bytes(&model_outputs).unwrap_err();
+    assert!(
+        err.to_string().contains("graph output count exceeds limit"),
+        "{err}"
+    );
+
+    // Unknown-size initializers: STRING with string_data, INT4/UINT4 sub-byte
+    // types, and external-data FLOAT must not contribute fabricated bytes.
+    let mut t_string = Vec::new();
+    t_string.extend_from_slice(&onnx_len_field(1, &onnx_varint(2)));
+    t_string.extend_from_slice(&onnx_varint_field(2, 8)); // STRING
+    t_string.extend_from_slice(&onnx_len_field(6, b"ab")); // string_data
+    t_string.extend_from_slice(&onnx_len_field(8, b"s"));
+    let mut t_int4 = Vec::new();
+    t_int4.extend_from_slice(&onnx_len_field(1, &onnx_varint(8)));
+    t_int4.extend_from_slice(&onnx_varint_field(2, 22)); // INT4
+    t_int4.extend_from_slice(&onnx_len_field(8, b"i4"));
+    let mut t_uint4 = Vec::new();
+    t_uint4.extend_from_slice(&onnx_len_field(1, &onnx_varint(8)));
+    t_uint4.extend_from_slice(&onnx_varint_field(2, 21)); // UINT4
+    t_uint4.extend_from_slice(&onnx_len_field(8, b"u4"));
+    let mut t_ext = Vec::new();
+    t_ext.extend_from_slice(&onnx_len_field(1, &onnx_varint(2)));
+    t_ext.extend_from_slice(&onnx_varint_field(2, 1)); // FLOAT
+    t_ext.extend_from_slice(&onnx_len_field(8, b"ext"));
+    t_ext.extend_from_slice(&onnx_len_field(13, b"location\x00weights.bin"));
+    let t_known = onnx_tensor("w", Some(1), &[2], true, 8);
+
+    let mut graph = onnx_len_field(2, b"types_graph");
+    for t in [&t_string, &t_int4, &t_uint4, &t_ext, &t_known] {
+        graph.extend_from_slice(&onnx_len_field(5, t));
+    }
+    let model_bytes = onnx_len_field(7, &graph);
+
+    let summary = loki_formats::onnx::OnnxSummary::parse_bytes(&model_bytes).unwrap();
+    let by_name = |name: &str| {
+        summary
+            .initializers
+            .iter()
+            .find(|t| t.name == name)
+            .unwrap_or_else(|| panic!("missing initializer {name}"))
+    };
+    for name in ["s", "i4", "u4", "ext"] {
+        let t = by_name(name);
+        assert!(t.unknown_size, "{name} must have unknown size");
+        assert_eq!(t.byte_len, 0, "{name} must not fabricate byte_len");
+    }
+    let w = by_name("w");
+    assert!(!w.unknown_size);
+    assert_eq!(w.byte_len, 8);
+
+    let dir = temp_dir("onnx-types");
+    let p = write_file(&dir, "types.onnx", &model_bytes);
+    let report = inspect(&p).unwrap();
+    assert_eq!(report.format, "onnx");
+    assert_eq!(report.tensor_count, 5);
+    assert_eq!(report.total_params, 2 + 8 + 8 + 2 + 2);
+    // Only the known FLOAT [2] initializer contributes bytes (2 * 4 = 8).
+    assert_eq!(report.total_tensor_bytes, 8);
+    assert_eq!(report.dtypes.get("STRING"), Some(&1));
+    assert_eq!(report.dtypes.get("INT4"), Some(&1));
+    assert_eq!(report.dtypes.get("UINT4"), Some(&1));
+    assert_eq!(report.dtypes.get("FLOAT"), Some(&2));
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w.contains("4 initializer(s) have variable-width")
+                && w.contains("excluded from total_tensor_bytes")),
+        "{:?}",
+        report.warnings
+    );
+    assert_eq!(report.shards[0].tensor_bytes, 8);
+}

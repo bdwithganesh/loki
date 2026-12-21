@@ -41,8 +41,14 @@ pub trait HfWeights {
     fn index_path(&self) -> Option<&Path>;
     fn warnings(&self) -> &[String];
     /// Bytes already materialized while opening the container (for example
-    /// gathered non-contiguous PyTorch tensor views).
+    /// decompressed PyTorch deflated storage and gathered non-contiguous
+    /// tensor views). For metadata-only views this reports the bytes that
+    /// loading would need to materialize.
     fn extra_materialized_bytes(&self) -> u64;
+    /// True for metadata-only inspection views that hold no payload buffers.
+    fn is_metadata_only(&self) -> bool {
+        false
+    }
     /// Consume the model and return `(backings, source_file_bytes, warnings,
     /// extra_materialized_bytes)`.
     fn into_backings(self: Box<Self>) -> (Vec<Backing>, u64, Vec<String>, u64);
@@ -107,15 +113,48 @@ impl HfWeights for SafeTensorsModel {
 }
 
 /// Detect and open a SafeTensors or PyTorch `.bin` checkpoint (file or
-/// Hugging Face directory). Returns the detected format, whether the input was
-/// a directory, and the weight view.
+/// Hugging Face directory) for loading/conversion. `max_materialize_bytes`
+/// bounds PyTorch deflated-storage decompression and non-contiguous gathers
+/// before each allocation; SafeTensors opens zero-copy (its planned gathers
+/// are budgeted later during synthesis). Returns the detected format, whether
+/// the input was a directory, and the weight view.
 pub fn open_hf_weights(
+    path: &Path,
+    max_materialize_bytes: u64,
+) -> Result<(ModelFormat, bool, Box<dyn HfWeights>), FormatError> {
+    let detection = crate::detect::detect_format(path)?;
+    let model: Box<dyn HfWeights> = match detection.format {
+        ModelFormat::SafeTensors => Box::new(SafeTensorsModel::open(&detection.entry)?),
+        ModelFormat::TorchBin => Box::new(TorchBinModel::open_with_budget(
+            &detection.entry,
+            max_materialize_bytes,
+        )?),
+        other => {
+            return Err(FormatError::UnsupportedFormat {
+                detail: format!(
+                    "format '{}' has no Hugging Face weight reader",
+                    other.as_str()
+                ),
+                hint: Some(
+                    "supported weight containers: SafeTensors and PyTorch zip .bin checkpoints"
+                        .into(),
+                ),
+            })
+        }
+    };
+    Ok((detection.format, detection.is_dir, model))
+}
+
+/// Open a SafeTensors or PyTorch `.bin` checkpoint for `loki inspect`:
+/// SafeTensors is header/mmap-only; PyTorch uses the metadata-only view (ZIP
+/// headers + pickle metadata, no storage decompression or tensor gathers).
+pub fn open_hf_weights_metadata(
     path: &Path,
 ) -> Result<(ModelFormat, bool, Box<dyn HfWeights>), FormatError> {
     let detection = crate::detect::detect_format(path)?;
     let model: Box<dyn HfWeights> = match detection.format {
         ModelFormat::SafeTensors => Box::new(SafeTensorsModel::open(&detection.entry)?),
-        ModelFormat::TorchBin => Box::new(TorchBinModel::open(&detection.entry)?),
+        ModelFormat::TorchBin => Box::new(TorchBinModel::open_metadata(&detection.entry)?),
         other => {
             return Err(FormatError::UnsupportedFormat {
                 detail: format!(

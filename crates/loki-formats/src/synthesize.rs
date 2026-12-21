@@ -72,9 +72,9 @@ pub fn analyze_hf(model: &dyn HfWeights) -> Result<HfAnalysis, FormatError> {
     warnings.extend(plan.warnings.iter().cloned());
     warnings.extend(tok.warnings.iter().cloned());
     warnings.extend(model.warnings().iter().cloned());
-    if extra_materialized > 0 {
+    if extra_materialized > 0 && !model.is_metadata_only() {
         warnings.push(format!(
-            "materialized {extra_materialized} bytes for non-contiguous PyTorch tensor views"
+            "materialized {extra_materialized} bytes for PyTorch deflated storage / non-contiguous tensor views"
         ));
     }
     if let Some(note) = pad_note {
@@ -95,7 +95,7 @@ pub fn open_hf_model(
     opts: &OpenOptions,
 ) -> Result<OpenedModel, FormatError> {
     let _ = std::fs::metadata(path).map_err(|e| io_at(path, e))?;
-    let (format, is_dir, model) = open_hf_weights(path)?;
+    let (format, is_dir, model) = open_hf_weights(path, opts.max_materialize_bytes)?;
     let analysis = analyze_hf(model.as_ref())?;
     if analysis.materialized_bytes > opts.max_materialize_bytes {
         return Err(FormatError::MaterializationRequired {
@@ -108,10 +108,11 @@ pub fn open_hf_model(
     for (k, v) in analysis.tokenizer.metadata {
         metadata.insert(k, v);
     }
-    let mut warnings = analysis.warnings;
+    let warnings = analysis.warnings;
 
-    let (backings, source_bytes, model_warnings, extra_mat) = model.into_backings();
-    warnings.extend(model_warnings);
+    // `analysis.warnings` already includes the container's own warnings
+    // (model.warnings() is merged once in `analyze_hf`).
+    let (backings, source_bytes, _model_warnings, extra_mat) = model.into_backings();
 
     let mut specs = Vec::with_capacity(analysis.plan.tensors.len());
     let mut materialized_bytes = extra_mat;

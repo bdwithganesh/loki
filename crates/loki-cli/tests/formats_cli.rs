@@ -876,37 +876,56 @@ fn crc32_simple(bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// Minimal stored-only ZIP writer for CLI fixtures.
-fn zip_stored(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+/// One raw-deflate final stored block (BTYPE=00); used to build tiny deflated
+/// ZIP fixtures without a compression dependency in the CLI test crate.
+fn deflate_stored_block(data: &[u8]) -> Vec<u8> {
+    assert!(data.len() <= u16::MAX as usize);
+    let mut out = Vec::with_capacity(data.len() + 5);
+    out.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+    let len = data.len() as u16;
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&(!len).to_le_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+/// Minimal ZIP writer for CLI fixtures (stored, or raw-deflate stored blocks).
+fn zip_entries(entries: &[(String, Vec<u8>)], deflate: bool) -> Vec<u8> {
     let mut out = Vec::new();
     let mut central = Vec::new();
     for (name, data) in entries {
         let off = out.len() as u32;
         let crc = crc32_simple(data);
         let n = data.len() as u32;
+        let (method, payload): (u16, Vec<u8>) = if deflate {
+            (8, deflate_stored_block(data))
+        } else {
+            (0, data.clone())
+        };
+        let comp = payload.len() as u32;
         out.extend_from_slice(&0x04034b50u32.to_le_bytes());
         out.extend_from_slice(&20u16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&n.to_le_bytes());
+        out.extend_from_slice(&comp.to_le_bytes());
         out.extend_from_slice(&n.to_le_bytes());
         out.extend_from_slice(&(name.len() as u16).to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(name.as_bytes());
-        out.extend_from_slice(data);
+        out.extend_from_slice(&payload);
 
         central.extend_from_slice(&0x02014b50u32.to_le_bytes());
         central.extend_from_slice(&20u16.to_le_bytes());
         central.extend_from_slice(&20u16.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&method.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
         central.extend_from_slice(&crc.to_le_bytes());
-        central.extend_from_slice(&n.to_le_bytes());
+        central.extend_from_slice(&comp.to_le_bytes());
         central.extend_from_slice(&n.to_le_bytes());
         central.extend_from_slice(&(name.len() as u16).to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes());
@@ -965,6 +984,10 @@ fn pickle_tuple(out: &mut Vec<u8>, vals: &[i64]) {
 /// Re-encode the fixture's `model.safetensors` tensors as a PyTorch zip
 /// checkpoint in `out_path` (F32 -> FloatStorage, protocol-2 pickle).
 fn write_torch_bin_from_fixture(dir: &Path, out_path: &Path) {
+    write_torch_bin_from_fixture_ex(dir, out_path, false);
+}
+
+fn write_torch_bin_from_fixture_ex(dir: &Path, out_path: &Path, deflate: bool) {
     let st = fs::read(dir.join("model.safetensors")).unwrap();
     let hlen = u64::from_le_bytes(st[..8].try_into().unwrap()) as usize;
     let header: Json = serde_json::from_slice(&st[8..8 + hlen]).unwrap();
@@ -1018,7 +1041,7 @@ fn write_torch_bin_from_fixture(dir: &Path, out_path: &Path) {
         ("archive/byteorder".to_string(), b"little".to_vec()),
     ];
     all.extend(entries);
-    fs::write(out_path, zip_stored(&all)).unwrap();
+    fs::write(out_path, zip_entries(&all, deflate)).unwrap();
 }
 
 #[test]
@@ -1108,7 +1131,20 @@ fn cli_convert_hf_dir_to_gguf_and_run_parity() {
         "{err}"
     );
     assert!(out.is_file());
-    assert!(!root.join("converted.gguf.partial").exists());
+    let leftover_partials = |root: &Path| -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|n| n.ends_with(".partial"))
+            .collect();
+        v.sort();
+        v
+    };
+    assert!(
+        leftover_partials(root).is_empty(),
+        "{:?}",
+        leftover_partials(root)
+    );
 
     let rep = run(&["inspect", out_str, "--json"]);
     let rv: Json = serde_json::from_slice(&rep.stdout).unwrap();
@@ -1248,10 +1284,82 @@ fn cli_convert_hf_dir_to_gguf_and_run_parity() {
     assert!(!bad_dir.status.success());
     assert!(!root.join("x.gguf").exists());
 
-    // Stale `.partial` is replaced by a successful conversion.
-    fs::write(root.join("converted.gguf.partial"), b"stale").unwrap();
+    // Concurrent-safe unique temp files: successful conversions leave no
+    // *.partial files behind (previous crash leftovers with old fixed names
+    // are not touched, and no pre-delete of an existing target happens on
+    // failure).
     let _ = run(&["convert", model, "-o", out_str, "--force"]);
-    assert!(!root.join("converted.gguf.partial").exists());
+    assert!(
+        leftover_partials(root).is_empty(),
+        "{:?}",
+        leftover_partials(root)
+    );
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn cli_convert_respects_materialize_budget_for_deflated_torch() {
+    let (_gguf_path, hf_dir) = build_fixture("convert-cli-budget");
+    let root = hf_dir.parent().unwrap();
+    let torch_dir = root.join("torch-deflate");
+    fs::create_dir_all(&torch_dir).unwrap();
+    for f in ["config.json", "tokenizer.json", "tokenizer_config.json"] {
+        fs::copy(hf_dir.join(f), torch_dir.join(f)).unwrap();
+    }
+    write_torch_bin_from_fixture_ex(&hf_dir, &torch_dir.join("pytorch_model.bin"), true);
+    let torch = torch_dir.to_str().unwrap();
+    let out = root.join("deflated.gguf");
+    let out_s = out.to_str().unwrap();
+
+    // Metadata-only inspect works on the deflated archive without payloads.
+    let ins = run(&["inspect", torch, "--json"]);
+    let v: Json = serde_json::from_slice(&ins.stdout).unwrap();
+    assert_eq!(v["container"], "torch_bin");
+    assert_eq!(v["tensor_count"], 27);
+    assert_eq!(v["loadable"], true);
+
+    // Budget 0 rejects before decompression and writes no output/temp file.
+    let fail = Command::new(loki_bin())
+        .args(["--max-materialize-mib", "0", "convert", torch, "-o", out_s])
+        .output()
+        .unwrap();
+    assert!(!fail.status.success());
+    let msg = String::from_utf8_lossy(&fail.stderr);
+    assert!(
+        msg.contains("materialization of") && msg.contains("--max-materialize-mib"),
+        "{msg}"
+    );
+    assert!(!out.exists());
+    assert!(!root.join("deflated.gguf.0.0.0.partial").exists());
+
+    // 1 MiB budget covers the tiny fixture: conversion succeeds and removes
+    // its unique temporary file.
+    let ok = run(&["--max-materialize-mib", "1", "convert", torch, "-o", out_s]);
+    let err = String::from_utf8_lossy(&ok.stderr);
+    assert!(err.contains("Done in") && err.contains("Wrote"), "{err}");
+    assert!(out.is_file());
+    let v: Json = serde_json::from_slice(&run(&["inspect", out_s, "--json"]).stdout).unwrap();
+    assert_eq!(v["loadable"], true);
+    assert_eq!(v["tensor_count"], 27);
+
+    // Force + budget 0 on an existing target fails and preserves the old file
+    // (no pre-delete on failure).
+    let before = fs::read(&out).unwrap();
+    let fail2 = Command::new(loki_bin())
+        .args([
+            "--max-materialize-mib",
+            "0",
+            "convert",
+            torch,
+            "-o",
+            out_s,
+            "--force",
+        ])
+        .output()
+        .unwrap();
+    assert!(!fail2.status.success());
+    assert_eq!(fs::read(&out).unwrap(), before);
 
     let _ = fs::remove_dir_all(root);
 }

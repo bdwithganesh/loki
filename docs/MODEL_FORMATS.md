@@ -51,14 +51,20 @@ loki convert path\to\pytorch_model.bin -o model-f16.gguf --quant f16
 loki convert path\to\hf-model-dir -o model-q8_0.gguf --quant q8_0
 loki convert path\to\hf-model-dir -o model-q4km.gguf --quant q4_k_m --force
 
-# Materialization budget for gathers (MiB; default 16384 = 16 GiB; direct loading only)
+# Materialization budget for PyTorch deflated storage / gathers and planned
+# MoE gathers (MiB; default 16384 = 16 GiB; applies to direct loading and convert)
 loki --max-materialize-mib 4096 run path\to\hf-moe-dir --prompt "Hello"
 # or LOKI_MAX_MATERIALIZE_MIB=4096
 ```
 
-`loki inspect` reads only headers/config/tokenizer metadata; it never loads tensor payloads (for
-ONNX it skips initializer payloads; for old GGML it skips tensor data). `loki info` loads through
-the engine on CPU to validate the model and print `ModelInfo`, which includes:
+`loki inspect` reads only container headers, JSON/pickle metadata and tokenizer metadata; it
+never decompresses or gathers storage payloads. For PyTorch `.bin` inputs it uses a metadata-only
+view (ZIP headers + the `data.pkl` pickle only): deflated storage and non-contiguous views are
+reported as required materialization with warnings instead of being loaded, and declared tensor
+metadata is summarized even if a storage payload is corrupt (actual loading validates payload
+CRC32/size/decompression on use). ONNX inspection skips initializer payloads and old-GGML
+inspection skips tensor data. `loki info` loads through the engine on CPU to validate the model
+and print `ModelInfo`, which includes:
 
 - `format`: `"gguf"`, `"safetensors"` / `"torch_bin"` (single file), or `"hf-dir"` (directory)
 - `warnings`: non-fatal synthesis notes (tied output head reusing `token_embd.weight`, gathered
@@ -97,22 +103,25 @@ path → detect_format
   range. Fused `gate_up_proj` tensors are split into gate/up tensors (a copy).
   Stacked 3-D expert tensors (`[E, out, in]`) already match the GGUF layout and
   stay zero-copy.
-- **Hard budget.** Planned copies are summed before copying (plus bytes already
-  materialized while opening PyTorch checkpoints for non-contiguous views). If
-  `materialized_bytes > max_materialize_bytes` the load fails with
-  `MaterializationRequired { needed, budget }` and a hint to raise
-  `--max-materialize-mib` or run `loki convert <src> -o model.gguf`. The default
+- **Hard budget.** Planned copies plus container materialization are accounted before copying.
+  PyTorch deflated storage decompression and non-contiguous tensor gathers are charged against the
+  remaining budget **before each allocation** across all shards (cumulative decompressed + gathered
+  bytes); exceeding the budget fails immediately with
+  `MaterializationRequired { needed, budget }` and allocates no partial extras. After the container
+  opens, planned HF gathers are summed and checked against the same budget (the hint points to
+  raising `--max-materialize-mib` or running `loki convert <src> -o model.gguf`). The default
   budget is 16 GiB. The CLI parses the MiB value once with checked overflow arithmetic, so huge
-  values are rejected instead of wrapping. `loki convert` does not need the budget: it streams
-  each synthesized tensor into the GGUF writer (copy targets stream source ranges directly;
-  cast/quant targets convert row batches with rayon), so large MoE checkpoints convert in bounded
-  memory.
+  values are rejected instead of wrapping. `loki convert` applies the same budget (default 16 GiB,
+  or the global `--max-materialize-mib` value) to PyTorch deflated storage / non-contiguous gathers;
+  its planned tensor copies/casts/quantization are streamed into the GGUF writer without
+  materializing whole tensors, so large MoE checkpoints convert in bounded memory once the gather
+  budget is satisfied.
   **Real-checkpoint note:** per-expert-interleaved Qwen3-MoE and Mixtral checkpoints store
   `experts.{e}.{proj}` tensors interleaved per expert (not grouped by projection), so expert
   ranges are not adjacent and do not coalesce zero-copy; their gate/up/down stacks are
   materialized within the budget. Large BF16 MoE checkpoints can therefore exceed the default
   16 GiB and be rejected with `MaterializationRequired` (raise `--max-materialize-mib` or use
-  `loki convert`).
+  `loki convert` with an adequate budget).
 - **Virtual view invariants.** `GgufFile::is_virtual() == true`, `version() == 3`,
   `alignment() == 1`, `data_offset() == 0`, `file_len()` is the sum of backing
   buffer bytes, and `TensorInfo.offset` is the segment index. All accessors
@@ -289,9 +298,13 @@ prefer `model.safetensors(.index.json)` when present; otherwise `pytorch_model.b
   `<prefix>version` member is required (1–3) and `code/` members (TorchScript) are rejected.
 - Limits: ≤ 100,000 members, total uncompressed bytes ≤ `min(128 GiB, 4 * file_len + 1 GiB)`,
   per-entry ratio guard `uncompressed ≤ 1000 * compressed + 1 MiB`, and decompression is
-  streamed with a declared-size bound. Every member's size and CRC32 are validated on open;
-  stored members remain zero-copy slices of the shard mmap, deflated members are decompressed once
-  into owned backing buffers when referenced.
+  streamed with a declared-size bound. Opening validates ZIP structure/headers (EOCD, ZIP64,
+  central + local headers, member names, bounds) without reading payloads. Member payload CRC32
+  and declared size are verified lazily when the member is actually used: `data.pkl`/`version`/
+  `byteorder` on read (capped at 256 MiB / 4 KiB), referenced stored storage members once before
+  exposing zero-copy slices, and deflated storage members during their single streamed
+  decompression (CRC32 + exact declared size). `loki inspect` uses the metadata-only path and does
+  not read or decompress storage payloads at all. Unreferenced members are not decoded.
 - Legacy non-zip PyTorch files (torch < 1.6 pickle format) are rejected with a message to re-save
   with torch >= 1.6 zip serialization.
 
@@ -314,14 +327,25 @@ resolved against a strict allowlist and everything else fails with
   (accepted only in `_rebuild_tensor_v3` where they must match the storage element size).
 
 `_rebuild_qtensor`, arbitrary REDUCE/BUILD/NEWOBJ/OBJ/INST targets, EXT opcodes, out-of-band
-buffers and unknown storage classes (e.g. `torch.UntypedStorage`) are rejected. Resource limits:
-50M opcodes, stack 1024, memo 2M entries, strings/bytes 64 MiB each, 10M container items, nesting
-depth 64, maximum tensor rank 8. `BINPERSID` accepts only
+buffers and unknown storage classes (e.g. `torch.UntypedStorage`) are rejected. Values live in an
+arena and the stack/memo hold small ids, so `DUP`, memo puts/gets and shared references are O(1)
+with no deep cloning; container mutations update the shared node in place (matching Python alias
+semantics) and hash/equality/extraction use visited + depth guards so shared or cyclic containers
+are handled safely without recursive drops. `BINPERSID` accepts only
 `('storage', storage_type, key, 'cpu', numel)`; non-CPU locations, text `PERSID` values used as
 storage, missing storage members, mismatched storage element counts, inconsistent storage type
 re-use and invalid keys (path separators/`..`) fail with clear errors. `BUILD` is accepted only
 for the state dict's `_metadata` attribute (ignored). Non-tensor top-level entries are ignored
-with a warning; non-string keys, duplicate keys and non-mapping top-level objects are rejected.
+with a warning (included exactly once in reports/errors); non-string keys, duplicate keys and
+non-mapping top-level objects are rejected.
+
+Resource limits: 50M opcodes, stack 1024, memo 2M entries, strings/bytes 64 MiB each, 512 MiB
+cumulative string/bytes allocation, 8M arena values, 10M container items, structural nesting
+depth 64, maximum tensor rank 8. Structural depth is tracked per container:
+creating/wrapping a container computes `1 + max(child depth)`, while mutation opcodes
+(`SETITEM(S)`, `APPEND(S)`, `ADDITEMS`) and `BUILD` preserve the container's existing depth
+(`max(existing, new_child + 1)`), so flat state dicts serialized in many `SETITEMS` batches or
+repeated `APPEND` calls are accepted; genuinely nested structures beyond 64 levels are rejected.
 
 ### Tensor reconstruction (`torch_bin.rs`)
 
@@ -339,8 +363,14 @@ rejected for loading with `UnsupportedDType`). Pre-quantized tensor suffixes (`.
 - Negative strides, negative offsets, zero-sized dimensions, out-of-storage ranges, size/stride
   rank mismatches, missing storage members and storage-size mismatches are rejected. Non-contiguous
   views (transposes, column slices, ...) are gathered into an owned buffer (row-major output order)
-  up to **256 MiB** per tensor; gathered bytes count as materialized bytes against
-  `--max-materialize-mib` and are reported in warnings. Larger gathers fail with `UnsupportedLayout`.
+  up to **256 MiB** per tensor. Decompressed deflated storage and gathered bytes are charged
+  cumulatively against `--max-materialize-mib` **before** each decompression/gather allocation and
+  reported in warnings; over-budget archives fail immediately with `MaterializationRequired` (no
+  partial extras). The metadata-only view (`open_metadata`, used by `loki inspect`) computes the
+  same required bytes and synthetic buffer ids without decompressing or gathering payloads and adds
+  `metadata-only inspection: ... require decompression/gathering to load` warnings; if the
+  required bytes exceed the default 16 GiB budget `inspect` reports `loadable: false` with the
+  raise-budget/convert hint. Larger single gathers fail with `UnsupportedLayout`.
 - Sharded `pytorch_model.bin.index.json` uses the same validation as SafeTensors (`weight_map`,
   relative shard names confined to the model directory, exact per-shard tensor sets, optional
   `metadata.total_size` cross-checked against the sum of tensor bytes). Shards are opened once and
@@ -354,9 +384,13 @@ rejected for loading with `UnsupportedDType`). Pre-quantized tensor suffixes (`.
 `convert_to_gguf(input, output, opts)` (CLI `loki convert <src> -o out.gguf [--quant Q] [--to gguf]
 [--force]`) supports SafeTensors and PyTorch `.bin` files and Hugging Face directories:
 
-- The synthesis plan is identical to direct loading, with no materialization budget: every output
-  tensor is streamed into `GgufStreamBuilder`, copying metadata (config + tokenizer), tensor names,
-  dims, order and payloads.
+- The synthesis plan is identical to direct loading. Planned tensor copies/casts/quantization are
+  streamed into `GgufStreamBuilder` (no whole-tensor materialization), while container
+  materialization (PyTorch deflated storage decompression + non-contiguous gathers) is charged
+  against `ConvertOptions.max_materialize_bytes` (CLI: global `--max-materialize-mib`, default
+  16 GiB) before each allocation; over-budget inputs fail with `MaterializationRequired` and no
+  output/temp file. Metadata (config + tokenizer), tensor names, dims, order and payloads are
+  copied.
 - `--quant copy` (default) preserves each synthesized tensor's type and bytes exactly (for gathered
   or split tensors the bytes are streamed from the source ranges in GGUF order).
 - `--quant f32|f16|bf16|f64|i8|...` casts every tensor per row via `dequantize_row` →
@@ -365,17 +399,29 @@ rejected for loading with `UnsupportedDType`). Pre-quantized tensor suffixes (`.
   `q3_k_m`, `q3_k_s`) re-encode every tensor whose contiguous row length (`dims[0]`) is divisible
   by the target block size; other tensors fall back to F32 and are listed in
   `ConvertReport.fallback[]` and printed by the CLI (`requested → f32` with the row length reason).
-- Rows are converted in parallel batches of up to 8 MiB source bytes with rayon; copy targets
-  stream ranges in 8 MiB chunks. Peak memory is bounded by the batch plus per-row scratch.
-- Output is written to `<output>.partial` in the destination directory, flushed, `sync_all`'d, and
-  renamed into place; a failure removes the partial file. An existing output is refused with
-  `FormatError::OutputExists` unless `--force` is passed, in which case the old target is removed
-  only after the temporary output is complete. Converting a file onto itself (even with `--force`)
-  and converting GGUF inputs (use `loki quantize`) are rejected. Progress (`tensor i/N`, types,
-  bytes, cumulative GiB) goes to stderr.
+- Bounded row conversion: a converted row must fit `MAX_CONVERT_ROW_BYTES` (8 MiB) for its source
+  bytes, target bytes and f32 scratch row; larger rows are rejected before any output/temp file
+  is created with an error naming the tensor and row byte counts (hint: use `--quant copy`, which
+  streams arbitrary sizes unchanged). Batches are sized by `min(8 MiB / source_row,
+  8 MiB / target_row)` (at least one row), so both the source batch and encoded output batch stay
+  ≤ 8 MiB; rayon workers allocate one f32 scratch row (≤ 8 MiB) each. Copy targets stream ranges in
+  8 MiB chunks.
+- Output is written to a unique temporary file in the destination directory,
+  `<output>.<pid>.<nanos>.<seq>.partial` (created with `create_new`, so concurrent conversions
+  never share a temp path), flushed, `sync_all`'d, and committed atomically. With `--force` the
+  commit is an atomic rename/replace (`MoveFileExW(REPLACE_EXISTING)` on Windows, `rename(2)` on
+  Unix); the previous output is never deleted first, so a failed commit leaves it untouched. An
+  existing output is refused with `FormatError::OutputExists` unless `--force` is passed; without
+  `--force` the commit uses an atomic no-replace hard link plus unlink of the temp name, so a
+  target created concurrently after the pre-check is never overwritten (a filesystem without hard
+  links returns a clear error instead of falling back to an overwriting rename). A failure removes
+  the unique temp file via a drop guard. Converting a file onto itself (even with `--force`) and
+  converting GGUF inputs (use `loki quantize`) are rejected. Progress (`tensor i/N`, types, bytes,
+  cumulative GiB) goes to stderr.
 - `ConvertReport` records input format, quant label, tensor count, copied/converted counts,
-  fallback records, source/output/tensor bytes, materialized bytes and warnings. The converted file
-  opens through the native `GgufFile::open` path.
+  fallback records, source/output/tensor bytes, materialized bytes (decompressed + gathered) and
+  warnings (container/pickle warnings appear exactly once). The converted file opens through the
+  native `GgufFile::open` path.
 
 ## Inspect-only formats
 
@@ -410,17 +456,23 @@ Minimal bounded protobuf wire reader (~400 LOC, no protobuf dependency) over an 
 - `GraphProto`: node count (field 1 counted only), graph name (2), initializers (5), inputs (11),
   outputs (12), sparse-initializer count (15); unknown fields skipped by wire type.
 - `TensorProto`: dims (field 1, unpacked or packed varints), `data_type` (2), `name` (8), presence
-  of `raw_data` (9); payload bytes are never copied. Rank ≤ 64, dims 0..=2^40, checked numel/byte
-  size, dtype name/size table (FLOAT/UINT8/INT8/UINT16/INT16/INT32/INT64/STRING/BOOL/FLOAT16/
-  DOUBLE/UINT32/UINT64/COMPLEX64/COMPLEX128/BFLOAT16/FP8/UINT4/INT4/FLOAT4E2M1/...).
+  of `raw_data` (9), `external_data` (13) / `data_location` (14); payload bytes are never copied.
+  Rank ≤ 64, dims 0..=2^40, checked numel/byte size, dtype name table (FLOAT/UINT8/INT8/UINT16/
+  INT16/INT32/INT64/STRING/BOOL/FLOAT16/DOUBLE/UINT32/UINT64/COMPLEX64/COMPLEX128/BFLOAT16/FP8/
+  UINT4/INT4/FLOAT4E2M1/...). `byte_len` is computed only for fixed-width local dtypes; `STRING`
+  (variable-width), sub-byte (`INT4`/`UINT4`/`INT2`/`UINT2`/`FLOAT4E2M1`) and external-data
+  initializers are flagged `unknown_size`, contribute **0** to `total_tensor_bytes` (never a
+  fabricated size), and `loki inspect` adds a warning with their count.
 - `ValueInfoProto`/`TypeProto`/`TensorShapeProto`: name, element type, dims as numeric values,
   symbolic names or `?`.
 
 Only wire types 0/1/2/5 are accepted (groups rejected), varints are capped at 10 bytes, strings at
-1 MiB, initializers at 1M, nodes at 10M and nesting at depth 16. `loki inspect` reports format
+1 MiB, initializers at 1M, nodes at 10M, `opset_import` entries at 1024, graph inputs and outputs
+at 65,536 each, sparse initializers at 1M, and nesting at depth 16. `loki inspect` reports format
 `onnx`, container `onnx`, graph name, initializer count/params/bytes/dtype histogram,
 `loadable: false`, inspect-only hint, and warnings summarizing IR version, producer, opsets, graph
-nodes, inputs/outputs with dtypes and dims. `open_model` returns `NotLoadable`.
+nodes, inputs/outputs with dtypes and dims (and unknown-size initializer count when present).
+`open_model` returns `NotLoadable`.
 
 ### Other non-loadable containers
 
@@ -495,7 +547,11 @@ warned about and ignored.
   (`"safetensors-sharded"`), `"torch_bin"` (`"torch_bin-sharded"`). Tensor counts/dtypes come from
   the container headers (including U8/BOOL/F8 for auxiliary components); `loadable` reflects full
   HF synthesis validation (config, tokenizer, tensor mapping, dtype, pre-quantization, materialize
-  budget). `resources` lists present sidecar files.
+  budget). PyTorch inspection is metadata-only: ZIP headers + `data.pkl`, no storage decompression
+  or gathers; required decompression/gather bytes are reported through metadata-only warnings, and
+  if they plus planned gathers exceed the default 16 GiB budget the report is `loadable: false`
+  with the raise-budget/convert hint. Container warnings are included exactly once. `resources`
+  lists present sidecar files.
 - **Legacy GGML**: format `"ggml_legacy"`, container `ggml-v1`/`ggmf-v1`/`ggjt-v3`/`ggla-v1`, etc.
 - **ONNX**: format/container `"onnx"` with graph/opset/IO/initializer summary in `warnings`.
 - **Other non-loadable containers**: kind name (`tflite`, `tensorflow-pb`, `hdf5`, `numpy-npz`, ...)
@@ -510,24 +566,31 @@ would also be rejected if the architecture checked out).
 
 ## Limits and caveats
 
-- Materializing non-adjacent MoE experts, fused `gate_up_proj` tensors or non-contiguous PyTorch
-  views can exceed RAM for large BF16 MoE checkpoints; the budget error points at raising
-  `--max-materialize-mib` or running `loki convert <src> -o model.gguf` (streaming, bounded
-  memory). Per-expert-interleaved Qwen3-MoE/Mixtral checkpoints do not coalesce zero-copy.
-- PyTorch `.bin`: stored members stay mmap-backed; deflated members are decompressed into owned
-  buffers (validated at open and bounded by the archive total-uncompressed and per-entry ratio
-  limits; decompression is container decoding and is not charged against the gather materialization
-  budget). Validation scans every member once for CRC32, so opening very large stored archives pays
-  a one-time checksum pass. Non-contiguous views are gathered up to 256 MiB per tensor (charged
-  against `--max-materialize-mib`). Tied weights alias the same storage with no extra copy. Negative
-  strides, rank > 8, zero-sized dimensions, quantized tensors and unrecognized storage/dtype
-  classes are rejected.
+- Materializing non-adjacent MoE experts, fused `gate_up_proj` tensors, non-contiguous PyTorch
+  views or deflated PyTorch storage can exceed RAM for large checkpoints; the budget error points
+  at raising `--max-materialize-mib` or running `loki convert <src> -o model.gguf` (which applies
+  the same materialization budget to container decode/gathers and streams planned tensors).
+  Per-expert-interleaved Qwen3-MoE/Mixtral checkpoints do not coalesce zero-copy.
+- PyTorch `.bin`: stored members stay mmap-backed; referenced stored payloads are CRC32-checked
+  once before zero-copy use. Deflated members are decompressed once into owned buffers (CRC32 +
+  declared-size validated during decompression; bounded by the archive total-uncompressed and
+  per-entry ratio limits) and, like gathered non-contiguous views (≤ 256 MiB per tensor), are
+  charged cumulatively against `--max-materialize-mib` **before** allocation in both direct loading
+  and `loki convert`. Over-budget archives fail immediately without partial extras. `loki inspect`
+  is metadata-only and never decompresses/gathers storage payloads (so a syntactically valid
+  archive with a corrupt storage payload still inspects by metadata; loading reports the payload
+  error). Tied weights alias the same storage with no extra copy. Negative strides, rank > 8,
+  zero-sized dimensions, quantized tensors and unrecognized storage/dtype classes are rejected.
+  `data.pkl` is capped at 256 MiB; `version`/`byteorder` at 4 KiB.
 - Mmap-backed files assume no concurrent external truncation (same caveat as
   GGUF).
 - `serde_json` silently overwrites duplicate JSON object keys in
   `model.safetensors.index.json`, `pytorch_model.bin.index.json` and `config.json`; SafeTensors
   headers are parsed with a duplicate-detecting visitor, and pickle dicts reject duplicate keys.
-- Legacy GGML and ONNX are inspect-only: their tensors are never loaded or converted by this build.
+- Pickle security/resource limits are arena-based (no deep-clone amplification): 50M opcodes,
+  stack 1024, memo 2M, per-value strings/bytes 64 MiB, cumulative string/bytes allocation 512 MiB,
+  8M arena values, 10M container items, structural depth 64. Legacy GGML and ONNX are inspect-only:
+  their tensors are never loaded or converted by this build.
   Legacy-v3 containers are detected only; their reader/loader is the next phase.
 - Vision towers/mmproj, shared-expert MoE, sliding-window attention, non-SiLU
   activations, and pre-quantized GPTQ/AWQ/FP8/bitsandbytes checkpoints are not
@@ -560,20 +623,30 @@ would also be rejected if the architecture checked out).
 - `crates/loki-formats/tests/{safetensors,hf_mapping,inspect,torch_bin,convert}.rs` plus crate
   unit tests: SafeTensors parser/corruptions/index/shard rules; PyTorch handcrafted ZIP+pickle
   fixtures (stored/deflate/ZIP64, f32/f16/bf16/bool, tied/sliced/strided/parameter/v3 layouts,
-  sharded index, HF dir, gather budget) and corrupt/security rejections (CRC, truncation, zip
-  bomb ratio/size, path traversal, encrypted, unsupported method, duplicate members, scripted
-  `code/`, legacy non-zip, big-endian, disallowed globals, `_rebuild_qtensor`, stack/nesting/opcode
-  limits, duplicate keys, bad strides/ranks/storage, U8 inspect + `UnsupportedDType`, pre-quantized
-  suffix, inconsistent storage); `loki convert` copy byte-equality with virtual metadata/tensors,
-  PyTorch deflate source, f16/bf16/f32 casts, q8_0 with fallback reporting, `q4_k_m` recipe types
-  and tolerances, overwrite/force/same-path/GGUF-input/error cleanup; legacy GGML handcrafted
-  headers (all magics, vocab scores/padding, bad versions/ftypes/dims/payloads) and ONNX protobuf
-  fixtures (model/graph/inputs/outputs/initializers, malformed inputs); real DSpark header test
-  (path/env gated); config mapping and rejections (incl. YaRN default/mscale factors,
-  `truncate:false`, `qwen3moe` `norm_topk_prob`), tensor mapping/coalescing/fused split,
-  budget enforcement, padded-vocab and multi-EOS tokenizer synthesis, tokenizer.json/merge caps,
-  GPT-2/Qwen/SentencePiece tokenizer synthesis and chat templates, format
-  detection/inspection and GGUF I/O error preservation.
+  sharded index, HF dir, gather/deflate budget ordering) and corrupt/security rejections (CRC,
+  truncation, zip bomb ratio/size, path traversal, encrypted, unsupported method, duplicate
+  members, scripted `code/`, legacy non-zip, big-endian, disallowed globals, `_rebuild_qtensor`,
+  stack/nesting/opcode/allocation limits, duplicate keys, bad strides/ranks/storage, U8 inspect +
+  `UnsupportedDType`, pre-quantized suffix, inconsistent storage); budget tests cover deflated
+  storage budget 0 rejected before decompression (corrupt payload untouched), 64 strided views
+  sharing a 1 MiB storage rejected at the third view under a 2 MiB budget, metadata-only inspect of
+  valid and payload-corrupt deflated archives, and warning-once checks for non-tensor entries;
+  pickle unit tests cover a flat OrderedDict with 70 `SETITEMS` batches (6,600 keys) and 70
+  repeated `APPEND`s accepted while 70-level nesting is rejected, 1 MiB string + 20k DUP/memo
+  loops without clone amplification, shared-container alias mutation and safe self-cycle handling;
+  `loki convert` copy byte-equality with virtual metadata/tensors, PyTorch deflate source, f16/
+  bf16/f32 casts, q8_0 with fallback reporting, `q4_k_m` recipe types and tolerances, materialize
+  budget enforcement (deflated and strided sources, no output/temp on failure), atomic install
+  unit tests (no-force preserves a concurrently created target, force replaces, unique partial
+  names, guard cleanup), oversized-row limit tests, overwrite/force/same-path/GGUF-input/error
+  cleanup; legacy GGML handcrafted headers (all magics, vocab scores/padding, bad
+  versions/ftypes/dims/payloads) and ONNX protobuf fixtures (model/graph/inputs/outputs/
+  initializers, malformed inputs, repeated-field cap floods, STRING/INT4/UINT4/external
+  unknown-size byte accounting); real DSpark header test (path/env gated); config mapping and
+  rejections (incl. YaRN default/mscale factors, `truncate:false`, `qwen3moe` `norm_topk_prob`),
+  tensor mapping/coalescing/fused split, budget enforcement, padded-vocab and multi-EOS tokenizer
+  synthesis, tokenizer.json/merge caps, GPT-2/Qwen/SentencePiece tokenizer synthesis and chat
+  templates, format detection/inspection and GGUF I/O error preservation.
 - `crates/loki-engine/tests/formats.rs`: synthetic GGUF vs equivalent SafeTensors/HF-dir parity
   across `llama`, `mistral`, `qwen2`, `qwen3` (BF16 + QK-norm), `qwen3moe` (F32 + interleaved
   budget test), `mixtral` (BF16), tied output, and sharded SafeTensors — greedy tokens, decoded
@@ -585,6 +658,8 @@ would also be rejected if the architecture checked out).
   `.bin`/HF dirs/legacy GGML/ONNX/TFLite metadata), `loki info`, `loki tokenize`, `loki run` on
   SafeTensors and PyTorch `.bin` directories with stdout parity against the equivalent GGUF,
   `loki convert` copy/f16/q8_0 with progress/fallback logs, converted-GGUF run parity, overwrite
-  refusal/`--force`/stale `.partial`, invalid quant/`--to`/GGUF-input errors, and
+  refusal/`--force`, no leftover `*.partial` temp files, invalid quant/`--to`/GGUF-input errors,
+  `--max-materialize-mib` budget enforcement for deflated PyTorch convert (budget 0 rejected with
+  no output; sufficient budget converts; failed `--force` preserves the existing target), and
   `--max-materialize-mib` (zero-copy dense model plus an interleaved Qwen3-MoE fixture proving the
   MiB budget is applied once, rejects under-budget loads, and rejects overflowing values).

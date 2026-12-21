@@ -44,22 +44,30 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   synthesizing a read-only **virtual GGUF view** (dense weights are zero-copy mmap slices;
   non-adjacent MoE expert stacking, fused `gate_up_proj` splits and non-contiguous PyTorch views
   materialize within `--max-materialize-mib`, default 16 GiB). PyTorch `.bin` reading uses a
-  hand-written ZIP/ZIP64 reader (stored zero-copy, deflate via pure-Rust `flate2`, CRC32 and
-  zip-bomb guards) and a strict allowlisted pickle VM (no Python execution; quantized/pre-quantized,
-  scripted, encrypted, big-endian and legacy non-zip checkpoints are rejected clearly).
-  Real per-expert-interleaved Qwen3-MoE/Mixtral checkpoints do not coalesce zero-copy: their
+  hand-written ZIP/ZIP64 reader (stored zero-copy, deflate via pure-Rust `flate2`, lazy payload CRC32
+  and zip-bomb guards) and a strict allowlisted arena-based pickle VM (no Python execution, O(1)
+  DUP/memo with no clone amplification, shared/cyclic containers handled safely; quantized/
+  pre-quantized, scripted, encrypted, big-endian and legacy non-zip checkpoints are rejected
+  clearly). Deflated storage decompression and non-contiguous PyTorch gathers are charged against
+  `--max-materialize-mib` **before** each allocation (no partial extras), in both direct loading and
+  `loki convert`; `loki inspect` uses a metadata-only PyTorch view that never decompresses or gathers
+  storage payloads (reports required bytes/loadability from metadata). Real
+  per-expert-interleaved Qwen3-MoE/Mixtral checkpoints do not coalesce zero-copy: their
   expert stacks are materialized within the budget (the default 16 GiB may reject large
   checkpoints; raise the budget or run `loki convert`). GPTQ/AWQ/FP8/bitsandbytes checkpoints,
   sliding-window attention, RoPE scaling other than linear/yarn, shared experts and non-SiLU
   activations are rejected clearly.
   **`loki inspect <file|dir> [--json]`** summarizes GGUF, SafeTensors, PyTorch `.bin` and HF
-  directories without loading weights, and inspects legacy pre-GGUF **GGML** (`ggml`/`ggmf`/`ggjt`/
-  `ggla`) and **ONNX** models as inspect-only summaries; `run`/`chat`/`bench`/`serve`/`info`/
-  `tokenize` accept files or directories. **`loki convert <src> -o out.gguf [--quant copy|f32|f16|
-  bf16|q8_0|q4_k_m|...] [--force]`** streams SafeTensors/PyTorch `.bin` checkpoints into a
-  canonical GGUF (byte-identical `copy` or row-wise casts/quantization with F32 fallback for
-  block-incompatible rows; atomic `.partial` + rename). Legacy-v3 containers are detected only and
-  planned for the next phase — see [`docs/MODEL_FORMATS.md`](docs/MODEL_FORMATS.md).
+  directories from headers/metadata without loading weights, and inspects legacy pre-GGUF **GGML**
+  (`ggml`/`ggmf`/`ggjt`/`ggla`) and **ONNX** models as inspect-only summaries (unknown STRING/
+  sub-byte/external initializer sizes are excluded rather than fabricated); `run`/`chat`/`bench`/
+  `serve`/`info`/`tokenize` accept files or directories. **`loki convert <src> -o out.gguf
+  [--quant copy|f32|f16|bf16|q8_0|q4_k_m|...] [--force]`** streams SafeTensors/PyTorch `.bin`
+  checkpoints into a canonical GGUF (byte-identical `copy` or row-wise casts/quantization with F32
+  fallback for block-incompatible rows; rows whose source/target/f32-scratch exceed 8 MiB are
+  rejected clearly; unique temp file + atomic force-replace rename or no-replace hard link, never
+  pre-deleting the old target). Legacy-v3 containers are detected only and planned for the next
+  phase — see [`docs/MODEL_FORMATS.md`](docs/MODEL_FORMATS.md).
 - **34 GGML quantization types** on CPU (dequant/dot kernels, AVX-512 with automatic per-type
   AVX2 fallback, scalar fallback), plus a `loki quantize` re-quantizer with single types and mixed
   `q4_k_m`/`q4_k_s`/`q5_k_m`/`q5_k_s`/`q3_k_m`/`q3_k_s` recipes and `--fallback`.
@@ -311,7 +319,7 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 706 unit/integration + 2 doctests = 708 tests (2 ignored helpers; qwen4exp real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (100 skip lines)
+cargo test --workspace          # 721 unit/integration + 2 doctests = 723 tests (2 ignored helpers; qwen4exp real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (100 skip lines)
 LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior
 cargo build --release -p loki-cli
 ```
@@ -330,9 +338,14 @@ GPU tests run on the real adapter when available and print skip messages when no
   architectures load directly and convert to GGUF with `loki convert`; legacy GGML and ONNX are
   inspect-only; legacy-v3 containers are detected only (inspection/loading and the canonical
   Qwen4 mapping are planned for the next phase — see
-  [`docs/MODEL_FORMATS.md`](docs/MODEL_FORMATS.md)). `loki convert` casts/quants rows with F32
-  fallback when a row is not block-aligned (reported per tensor); `copy` is byte-identical but
-  does not fuse or reorder tensors beyond the standard HF→GGUF mapping. For
+  [`docs/MODEL_FORMATS.md`](docs/MODEL_FORMATS.md)). `loki inspect` for PyTorch `.bin` is
+  metadata-only (no payload decompression/gathers); direct loading and `loki convert` charge
+  PyTorch deflated storage + non-contiguous gathers against `--max-materialize-mib` before each
+  allocation (default 16 GiB). `loki convert` casts/quants rows with F32 fallback when a row is
+  not block-aligned (reported per tensor) and rejects rows whose source/target/f32 scratch exceed
+  8 MiB; `copy` is byte-identical but does not fuse or reorder tensors beyond the standard
+  HF→GGUF mapping. Output commits use a unique temp file and atomic replace (force) / no-replace
+  hard link (without force). For
   `qwen4exp`, GPU/hybrid execution, MTP/next-token drafting, paged KV, snapshots, int8 KV and
   vision are deferred; those options are rejected cleanly at load. No real large MoE checkpoint benchmarks are claimed beyond
   the measured CPU numbers in [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md); other GPU MoE

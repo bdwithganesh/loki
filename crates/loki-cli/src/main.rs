@@ -127,7 +127,7 @@ struct Cli {
         default_value_t = CliSpeculative::default()
     )]
     speculative: CliSpeculative,
-    /// Maximum number of bytes materialized when loading SafeTensors or PyTorch .bin checkpoints (MiB; default 16384 = 16 GiB). Zero-copy checkpoints ignore this budget.
+    /// Maximum number of bytes materialized when loading SafeTensors or PyTorch .bin checkpoints (MiB; default 16384 = 16 GiB), and when converting PyTorch deflated storage / non-contiguous views. Zero-copy checkpoints ignore this budget.
     #[arg(
         long = "max-materialize-mib",
         global = true,
@@ -1246,7 +1246,7 @@ fn cmd_inspect(args: InspectArgs, models_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cmd_convert(args: ConvertArgs, models_dir: &Path) -> Result<()> {
+fn cmd_convert(args: ConvertArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let started = Instant::now();
     if !args.to.eq_ignore_ascii_case("gguf") {
         bail!(
@@ -1267,6 +1267,9 @@ fn cmd_convert(args: ConvertArgs, models_dir: &Path) -> Result<()> {
     let opts = loki::formats::ConvertOptions {
         quant,
         force: args.force,
+        max_materialize_bytes: rt
+            .max_materialize_bytes
+            .unwrap_or(loki::formats::DEFAULT_MAX_MATERIALIZE_BYTES),
     };
     let report = loki::formats::convert_to_gguf(&input, &output, &opts)
         .with_context(|| format!("failed to convert {}", input.display()))?;
@@ -1728,7 +1731,7 @@ async fn main() -> Result<()> {
         Commands::Chat(args) => cmd_chat(args, &models_dir, resolve(&rt)?),
         Commands::Bench(args) => cmd_bench(args, &models_dir, resolve(&rt)?),
         Commands::Quantize(args) => cmd_quantize(args, &models_dir),
-        Commands::Convert(args) => cmd_convert(args, &models_dir),
+        Commands::Convert(args) => cmd_convert(args, &models_dir, rt),
     }
 }
 

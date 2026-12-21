@@ -15,7 +15,7 @@ use crate::ggml_legacy::GgmlHeader;
 use crate::hf::config::{peek_config_from_json, read_config_lenient};
 use crate::onnx::OnnxSummary;
 use crate::synthesize::analyze_hf;
-use crate::weights::open_hf_weights;
+use crate::weights::open_hf_weights_metadata;
 use crate::DEFAULT_MAX_MATERIALIZE_BYTES;
 
 /// One weight file/shard in a [`ModelReport`].
@@ -234,7 +234,9 @@ fn error_hint(err: &FormatError) -> String {
 }
 
 fn inspect_hf(path: &Path, entry: &Path, is_dir: bool) -> Result<ModelReport, FormatError> {
-    let (weight_format, detected_is_dir, model) = open_hf_weights(entry)?;
+    // Metadata-only for PyTorch (no storage decompression/gathers) and
+    // header/mmap-only for SafeTensors.
+    let (weight_format, detected_is_dir, model) = open_hf_weights_metadata(entry)?;
     let is_dir = is_dir || detected_is_dir;
     let base = match weight_format {
         ModelFormat::SafeTensors => "safetensors",
@@ -290,13 +292,14 @@ fn inspect_hf(path: &Path, entry: &Path, is_dir: bool) -> Result<ModelReport, Fo
             .map(str::to_string)
     });
 
-    let mut warnings = model.warnings().to_vec();
     let analysis = analyze_hf(model.as_ref());
+    let mut warnings = Vec::new();
     let (loadable, hint) = match analysis {
         Ok(analysis) => {
             architecture = Some(analysis.config.arch.clone());
             name = Some(analysis.config.name.clone());
-            warnings.extend(analysis.warnings);
+            // `analysis.warnings` already includes container warnings once.
+            warnings = analysis.warnings;
             if analysis.materialized_bytes > DEFAULT_MAX_MATERIALIZE_BYTES {
                 warnings.push(format!(
                     "requires materializing {} bytes, above the default {} byte budget",
@@ -315,6 +318,7 @@ fn inspect_hf(path: &Path, entry: &Path, is_dir: bool) -> Result<ModelReport, Fo
             }
         }
         Err(err) => {
+            warnings.extend(model.warnings().iter().cloned());
             let hint = error_hint(&err);
             warnings.push(format!("not loadable: {err}"));
             if let Some(peek) = &peek {
@@ -420,15 +424,24 @@ fn inspect_onnx(entry: &Path, path: &Path) -> Result<ModelReport, FormatError> {
     let mut total_params = 0u64;
     let mut total_tensor_bytes = 0u64;
     let mut dtypes: BTreeMap<String, usize> = BTreeMap::new();
+    let mut unknown_size_count = 0usize;
     for t in &summary.initializers {
         total_params = total_params.saturating_add(t.numel);
         total_tensor_bytes = total_tensor_bytes.saturating_add(t.byte_len);
+        if t.unknown_size {
+            unknown_size_count += 1;
+        }
         *dtypes
             .entry(crate::onnx::dtype_name(t.data_type))
             .or_insert(0) += 1;
     }
     let mut warnings =
         vec!["inspect-only: ONNX graphs and initializer payloads are not loaded".to_string()];
+    if unknown_size_count > 0 {
+        warnings.push(format!(
+            "{unknown_size_count} initializer(s) have variable-width (STRING), sub-byte or external storage; their byte sizes are excluded from total_tensor_bytes"
+        ));
+    }
     if let Some(v) = summary.ir_version {
         warnings.push(format!("ir_version: {v}"));
     }

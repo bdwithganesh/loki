@@ -9,7 +9,8 @@ use common::*;
 use loki_formats::safetensors::SafeDType;
 use loki_formats::torch_bin::TorchBinModel;
 use loki_formats::{
-    detect_format, inspect, open_model, open_model_with, FormatError, ModelFormat, OpenOptions,
+    convert_to_gguf, detect_format, inspect, open_model, open_model_with, ConvertOptions,
+    ConvertQuant, FormatError, ModelFormat, OpenOptions,
 };
 
 fn f32_bytes(vals: &[f32]) -> Vec<u8> {
@@ -59,7 +60,22 @@ fn hf_dir_stored_and_deflate_match_safetensors() {
             st_open.gguf.get_str("general.source_format"),
             Some("safetensors")
         );
-        assert_eq!(th_open.materialized_bytes, 0);
+        let opened = open_model(&th_dir).unwrap();
+        // Only the deflated BF16 archive materializes its storage buffers.
+        if deflate {
+            assert!(opened.materialized_bytes > 0);
+            assert!(
+                opened
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("materialized") && w.contains("deflated")),
+                "{:?}",
+                opened.warnings
+            );
+        } else {
+            assert_eq!(opened.materialized_bytes, 0);
+            assert!(opened.warnings.is_empty(), "{:?}", opened.warnings);
+        }
         assert_eq!(st_open.gguf.tensors().len(), th_open.gguf.tensors().len());
         assert_eq!(st_open.gguf.tensors().len(), 27);
         for (a, b) in st_open
@@ -188,8 +204,47 @@ fn handcrafted_layouts_tied_slices_gathers_parameters_and_zip64() {
         let path = write_archive(&dir, "weights.bin", &spec.build());
         let model = TorchBinModel::open(&path).unwrap_or_else(|e| panic!("{tag}: {e}"));
         assert_eq!(model.tensor_count(), 12, "{tag}");
-        // transposed (48 bytes) + col (12 bytes) are gathered.
-        assert_eq!(model.materialized_bytes(), 60, "{tag}");
+        // transposed (48 bytes) + col (12 bytes) are gathered; deflated
+        // storage buffers are materialized too (96 + 12 + 12 + 3 = 123 bytes).
+        let expected_materialized = if deflate { 60 + 123 } else { 60 };
+        assert_eq!(model.materialized_bytes(), expected_materialized, "{tag}");
+        if deflate {
+            assert_eq!(model.decompressed_bytes(), 123, "{tag}");
+            assert_eq!(model.gathered_bytes(), 60, "{tag}");
+        } else {
+            assert_eq!(model.decompressed_bytes(), 0, "{tag}");
+            assert_eq!(model.gathered_bytes(), 60, "{tag}");
+        }
+        // Metadata-only open reports the same required bytes without payloads.
+        let meta = TorchBinModel::open_metadata(&path).unwrap_or_else(|e| panic!("{tag}: {e}"));
+        assert!(meta.is_metadata_only(), "{tag}");
+        assert_eq!(meta.tensor_count(), 12, "{tag}");
+        assert_eq!(meta.materialized_bytes(), expected_materialized, "{tag}");
+        assert_eq!(
+            meta.decompressed_bytes(),
+            model.decompressed_bytes(),
+            "{tag}"
+        );
+        assert_eq!(meta.gathered_bytes(), 60, "{tag}");
+        assert!(meta.bytes_of("a").is_err(), "{tag}");
+        if deflate {
+            assert!(
+                meta.warnings()
+                    .iter()
+                    .any(|w| w.contains("metadata-only") && w.contains("deflated")),
+                "{:?}",
+                meta.warnings()
+            );
+        }
+        if model.gathered_bytes() > 0 {
+            assert!(
+                meta.warnings()
+                    .iter()
+                    .any(|w| w.contains("metadata-only") && w.contains("non-contiguous")),
+                "{:?}",
+                meta.warnings()
+            );
+        }
         assert_eq!(model.warnings(), &[] as &[String], "{tag}");
 
         let get = |name: &str| -> &[u8] {
@@ -475,22 +530,41 @@ fn corrupt_zip_and_container_rejections() {
     assert!(matches!(err, FormatError::Limits { .. }), "{err:?}");
     assert!(err.to_string().contains("ratio"), "{err}");
 
-    // Zip bomb: declared size larger than the actual deflate output.
-    let deflated = ZipSpec::deflated("x", &vec![0u8; 16]);
+    // Zip bomb: the deflate stream expands past its declared (storage-sized)
+    // uncompressed size.
+    let declared_storage = f32_bytes(&[1.0, 2.0, 3.0, 4.0]);
     let bomb_size = build_zip(&[
         ZipSpec::stored("archive/data.pkl", &pkl),
         ZipSpec::stored("archive/version", b"3\n"),
         ZipSpec::raw(
             "archive/data/0",
             8,
-            deflated.payload,
-            20,
-            crc32(&vec![0u8; 16]),
+            deflate_raw(&[0u8; 20]),
+            16,
+            crc32(&declared_storage),
         ),
     ]);
     let err = open_err("bomb-size.bin", &bomb_size);
     assert!(matches!(err, FormatError::Zip { .. }), "{err:?}");
-    assert!(err.to_string().contains("decompressed size"), "{err}");
+    assert!(err.to_string().contains("exceeds declared size"), "{err}");
+
+    // Bad CRC32 on a stored storage member (not data.pkl) is caught when the
+    // referenced storage is opened.
+    let bad_storage_crc = build_zip(&[
+        ZipSpec::stored("archive/data.pkl", &pkl),
+        ZipSpec::stored("archive/version", b"3\n"),
+        ZipSpec::stored("archive/byteorder", b"little"),
+        ZipSpec::raw(
+            "archive/data/0",
+            0,
+            declared_storage.clone(),
+            16,
+            0x1234_5678,
+        ),
+    ]);
+    let err = open_err("bad-storage-crc.bin", &bad_storage_crc);
+    assert!(matches!(err, FormatError::Zip { .. }), "{err:?}");
+    assert!(err.to_string().contains("CRC32 mismatch"), "{err}");
 
     // Path traversal / absolute / backslash member names.
     for bad_name in ["archive/../evil", "/absolute", "archive\\evil"] {
@@ -725,6 +799,16 @@ fn pickle_security_and_state_dict_rejections() {
         model.warnings()[0].contains("note"),
         "{:?}",
         model.warnings()
+    );
+    let rep = inspect(&p).unwrap();
+    assert_eq!(
+        rep.warnings
+            .iter()
+            .filter(|w| w.contains("ignoring non-tensor state entry 'note'"))
+            .count(),
+        1,
+        "{:?}",
+        rep.warnings
     );
 
     // Text PERSID in a tensor rebuild is not a storage reference.
@@ -997,10 +1081,390 @@ fn hf_dir_torch_rejections_unsupported_dtype_prequant_and_gather_budget() {
     let b = opened.gguf.tensor_bytes("token_embd.weight").unwrap();
     assert_eq!(a, b);
     let rep = inspect(&gather_dir).unwrap();
-    assert!(rep.loadable);
+    assert!(rep.loadable, "{:?}", rep.hint);
     assert!(
-        rep.warnings.iter().any(|w| w.contains("materialized")),
+        rep.warnings.iter().any(|w| w.contains("metadata-only")
+            && w.contains("non-contiguous")
+            && w.contains("gathering")),
         "{:?}",
         rep.warnings
     );
+
+    // `convert` applies the same materialize budget to the gathered view:
+    // needed-1 fails before allocating, needed succeeds with one warning.
+    let out = gather_dir.join("converted.gguf");
+    let err = convert_to_gguf(
+        &gather_dir,
+        &out,
+        &ConvertOptions {
+            quant: ConvertQuant::Copy,
+            force: false,
+            max_materialize_bytes: needed - 1,
+        },
+    )
+    .unwrap_err();
+    match err {
+        FormatError::MaterializationRequired { needed: n, budget } => {
+            assert_eq!(n, needed);
+            assert_eq!(budget, needed - 1);
+        }
+        other => panic!("expected MaterializationRequired from convert, got {other:?}"),
+    }
+    assert!(!out.exists());
+    let report = convert_to_gguf(
+        &gather_dir,
+        &out,
+        &ConvertOptions {
+            quant: ConvertQuant::Copy,
+            force: false,
+            max_materialize_bytes: needed,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.materialized_bytes, needed);
+    assert_eq!(
+        report
+            .warnings
+            .iter()
+            .filter(|w| w.contains("materialized") && w.contains("non-contiguous"))
+            .count(),
+        1,
+        "{:?}",
+        report.warnings
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Audit H1 / L3: budgeted decompression/gathers, metadata-only inspect
+// ---------------------------------------------------------------------------
+
+fn hf_torch_dir_from_spec(
+    tag: &str,
+    base_dir: &Path,
+    spec: &TorchArchiveSpec,
+) -> std::path::PathBuf {
+    let dir = temp_dir(tag);
+    for f in ["config.json", "tokenizer.json", "tokenizer_config.json"] {
+        fs::copy(base_dir.join(f), dir.join(f)).unwrap();
+    }
+    fs::write(dir.join("pytorch_model.bin"), spec.build()).unwrap();
+    dir
+}
+
+fn hf_torch_spec_from_tensors(
+    tensors: &[StTensor],
+    deflate: bool,
+) -> (TorchArchiveSpec, Vec<(String, u64)>) {
+    let mut spec = TorchArchiveSpec::new("pytorch_model");
+    spec.deflate = deflate;
+    let mut specs = Vec::new();
+    let mut numels = Vec::new();
+    for (i, t) in tensors.iter().enumerate() {
+        let key = i.to_string();
+        let class = storage_class_for_dtype(&t.dtype);
+        let elem = storage_elem_size(class);
+        spec.storages
+            .push((key.clone(), class.to_string(), t.data.clone()));
+        numels.push((key.clone(), (t.data.len() as u64) / elem));
+        specs.push(TorchTensorSpec::new(t.name.clone(), &key, class, &t.shape));
+    }
+    spec.tensors = specs;
+    (spec, numels)
+}
+
+#[test]
+fn deflated_storage_budget_is_checked_before_decompression() {
+    let dir = temp_dir("torch-h1-deflate-order");
+    let pkl = torch_pickle_bytes(
+        &[TorchTensorSpec::new("a", "0", "FloatStorage", &[2, 2])],
+        &[("0".to_string(), 4)],
+        false,
+    );
+    let corrupt_storage = build_zip(&[
+        ZipSpec::stored("archive/data.pkl", &pkl),
+        ZipSpec::stored("archive/version", b"3\n"),
+        ZipSpec::stored("archive/byteorder", b"little"),
+        // Header declares a valid 16-byte storage but the deflate payload is
+        // invalid. Budget 0 must reject on metadata before touching it.
+        ZipSpec::raw("archive/data/0", 8, b"not-deflate".to_vec(), 16, 0),
+    ]);
+    let path = write_archive(&dir, "weights.bin", &corrupt_storage);
+
+    // Budget 0: charged before read/decompression -> MaterializationRequired.
+    let err = TorchBinModel::open_with_budget(&path, 0).unwrap_err();
+    match err {
+        FormatError::MaterializationRequired { needed, budget } => {
+            assert_eq!(needed, 16);
+            assert_eq!(budget, 0);
+        }
+        other => panic!("expected MaterializationRequired before decompression, got {other:?}"),
+    }
+    // With enough budget the corrupt deflate stream is actually decoded and
+    // rejected with a ZIP error (CRC / deflate failure).
+    let err = TorchBinModel::open_with_budget(&path, 16).unwrap_err();
+    assert!(matches!(err, FormatError::Zip { .. }), "{err:?}");
+
+    // Metadata-only open parses descriptors without decoding the payload.
+    let meta = TorchBinModel::open_metadata(&path).unwrap();
+    assert!(meta.is_metadata_only());
+    assert_eq!(meta.tensor_count(), 1);
+    assert_eq!(meta.decompressed_bytes(), 16);
+    assert_eq!(meta.materialized_bytes(), 16);
+    assert!(meta.bytes_of("a").is_err());
+    assert!(meta
+        .warnings()
+        .iter()
+        .any(|w| w.contains("metadata-only") && w.contains("deflated") && w.contains("16 bytes")));
+
+    // `inspect` uses the metadata-only path and therefore succeeds even though
+    // the storage payload cannot be decoded (missing config makes it
+    // non-loadable, but the metadata warning appears once).
+    let rep = inspect(&path).unwrap();
+    assert_eq!(rep.tensor_count, 1);
+    assert_eq!(rep.dtypes.get("F32"), Some(&1));
+    assert!(!rep.loadable);
+    assert_eq!(
+        rep.warnings
+            .iter()
+            .filter(|w| w.contains("metadata-only") && w.contains("deflated"))
+            .count(),
+        1,
+        "{:?}",
+        rep.warnings
+    );
+}
+
+#[test]
+fn many_strided_views_charge_budget_before_allocating() {
+    let dir = temp_dir("torch-h1-strided");
+    let storage_bytes = vec![0u8; 1 << 20];
+    let mut spec = TorchArchiveSpec::new("archive");
+    spec.storages = vec![("0".into(), "FloatStorage".into(), storage_bytes.clone())];
+    spec.tensors = (0..64)
+        .map(|i| {
+            TorchTensorSpec::new(format!("t{i}"), "0", "FloatStorage", &[512, 512])
+                .stride(&[1, 512])
+        })
+        .collect();
+    let path = write_archive(&dir, "strided.bin", &spec.build());
+
+    // Each view gathers 1 MiB from the same 1 MiB storage. A 2 MiB budget
+    // accepts two views and rejects the third with needed=3 MiB BEFORE
+    // allocating the remaining 61 MiB.
+    let start = std::time::Instant::now();
+    let err = TorchBinModel::open_with_budget(&path, 2 << 20).unwrap_err();
+    match err {
+        FormatError::MaterializationRequired { needed, budget } => {
+            assert_eq!(needed, 3 << 20);
+            assert_eq!(budget, 2 << 20);
+        }
+        other => panic!("expected MaterializationRequired at third view, got {other:?}"),
+    }
+    assert!(
+        start.elapsed().as_secs() < 5,
+        "budget rejection was too slow: {:?}",
+        start.elapsed()
+    );
+
+    // Metadata-only mode computes the full requirement (64 MiB gathered, no
+    // storage decompression) without allocating payload buffers.
+    let meta = TorchBinModel::open_metadata(&path).unwrap();
+    assert_eq!(meta.tensor_count(), 64);
+    assert_eq!(meta.gathered_bytes(), 64 << 20);
+    assert_eq!(meta.decompressed_bytes(), 0);
+    assert_eq!(meta.materialized_bytes(), 64 << 20);
+    assert!(meta.bytes_of("t0").is_err());
+    assert!(meta.warnings().iter().any(|w| w.contains("metadata-only")
+        && w.contains("non-contiguous")
+        && w.contains(&(64u64 << 20).to_string())));
+
+    // Exact budget succeeds and every gathered view is readable.
+    let ok = TorchBinModel::open_with_budget(&path, 64 << 20).unwrap();
+    assert_eq!(ok.tensor_count(), 64);
+    assert_eq!(ok.gathered_bytes(), 64 << 20);
+    assert_eq!(ok.materialized_bytes(), 64 << 20);
+    assert_eq!(ok.bytes_of("t0").unwrap().len(), 1 << 20);
+    assert_eq!(ok.bytes_of("t63").unwrap().len(), 1 << 20);
+    assert!(ok.warnings().is_empty(), "{:?}", ok.warnings());
+}
+
+#[test]
+fn hf_dir_deflated_torch_budget_and_metadata_only_inspect() {
+    let base_dir = write_tiny_dense_hf_dir("torch-h1-sf-base", "F32");
+    let tensors = parse_safetensors_fixture(&fs::read(base_dir.join("model.safetensors")).unwrap());
+    let total_storage: u64 = tensors.iter().map(|t| t.data.len() as u64).sum();
+
+    // Valid deflated torch dir: full open materializes storage bytes within
+    // budget; budget total-1 is rejected (needed == total).
+    let (spec, _) = hf_torch_spec_from_tensors(&tensors, true);
+    let deflate_dir = hf_torch_dir_from_spec("torch-h1-deflate-dir", &base_dir, &spec);
+    let opened = open_model(&deflate_dir).unwrap();
+    assert_eq!(opened.format, ModelFormat::TorchBin);
+    assert_eq!(opened.materialized_bytes, total_storage);
+    assert_eq!(
+        opened
+            .warnings
+            .iter()
+            .filter(|w| w.contains("materialized") && w.contains("deflated"))
+            .count(),
+        1,
+        "{:?}",
+        opened.warnings
+    );
+    match open_model_with(
+        &deflate_dir,
+        &OpenOptions {
+            max_materialize_bytes: 0,
+        },
+    )
+    .unwrap_err()
+    {
+        FormatError::MaterializationRequired { needed, budget } => {
+            assert!(needed > 0);
+            assert_eq!(budget, 0);
+        }
+        other => panic!("expected MaterializationRequired at budget 0, got {other:?}"),
+    }
+    match open_model_with(
+        &deflate_dir,
+        &OpenOptions {
+            max_materialize_bytes: total_storage - 1,
+        },
+    )
+    .unwrap_err()
+    {
+        FormatError::MaterializationRequired { needed, budget } => {
+            assert_eq!(needed, total_storage);
+            assert_eq!(budget, total_storage - 1);
+        }
+        other => panic!("expected MaterializationRequired at total-1, got {other:?}"),
+    }
+    let exact = open_model_with(
+        &deflate_dir,
+        &OpenOptions {
+            max_materialize_bytes: total_storage,
+        },
+    )
+    .unwrap();
+    assert_eq!(exact.materialized_bytes, total_storage);
+
+    // Metadata-only inspect of the valid deflated dir reports the metadata
+    // warning once and remains loadable.
+    let rep = inspect(&deflate_dir).unwrap();
+    assert_eq!(rep.format, "hf-dir");
+    assert_eq!(rep.container, "torch_bin");
+    assert_eq!(rep.tensor_count, 27);
+    assert!(rep.loadable, "{:?}", rep.hint);
+    assert_eq!(
+        rep.warnings
+            .iter()
+            .filter(|w| w.contains("metadata-only") && w.contains("deflated"))
+            .count(),
+        1,
+        "{:?}",
+        rep.warnings
+    );
+
+    // Build an otherwise valid HF dir where every deflated storage payload is
+    // garbage. Metadata-only `inspect` still reports the model metadata and
+    // loadability without touching storage payloads; loading fails on the
+    // payload (or earlier on budget), proving payloads are not read by inspect.
+    let (_, numels) = hf_torch_spec_from_tensors(&tensors, false);
+    let specs_t: Vec<TorchTensorSpec> = tensors
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let key = i.to_string();
+            let class = storage_class_for_dtype(&t.dtype);
+            TorchTensorSpec::new(t.name.clone(), &key, class, &t.shape)
+        })
+        .collect();
+    let pkl = torch_pickle_bytes(&specs_t, &numels, false);
+    let mut zspecs = vec![
+        ZipSpec::stored("pytorch_model/data.pkl", &pkl),
+        ZipSpec::stored("pytorch_model/version", b"3\n"),
+        ZipSpec::stored("pytorch_model/byteorder", b"little"),
+    ];
+    for (i, t) in tensors.iter().enumerate() {
+        zspecs.push(ZipSpec::raw(
+            format!("pytorch_model/data/{i}"),
+            8,
+            b"not-deflate".to_vec(),
+            t.data.len() as u64,
+            crc32(&t.data),
+        ));
+    }
+    let corrupt_zip = build_zip(&zspecs);
+    let corrupt_dir = temp_dir("torch-h1-corrupt-deflate-hf");
+    for f in ["config.json", "tokenizer.json", "tokenizer_config.json"] {
+        fs::copy(base_dir.join(f), corrupt_dir.join(f)).unwrap();
+    }
+    fs::write(corrupt_dir.join("pytorch_model.bin"), corrupt_zip).unwrap();
+    let rep = inspect(&corrupt_dir).unwrap();
+    assert_eq!(rep.format, "hf-dir");
+    assert_eq!(rep.container, "torch_bin");
+    assert_eq!(rep.tensor_count, 27);
+    assert_eq!(rep.architecture.as_deref(), Some("qwen2"));
+    assert!(rep.loadable, "{:?}", rep.hint);
+    assert_eq!(
+        rep.warnings
+            .iter()
+            .filter(|w| w.contains("metadata-only") && w.contains("deflated"))
+            .count(),
+        1,
+        "{:?}",
+        rep.warnings
+    );
+    // Budget 0 rejects before attempting decompression (MaterializationRequired,
+    // not a Zip error).
+    match open_model_with(
+        &corrupt_dir,
+        &OpenOptions {
+            max_materialize_bytes: 0,
+        },
+    )
+    .unwrap_err()
+    {
+        FormatError::MaterializationRequired { budget, .. } => assert_eq!(budget, 0),
+        other => panic!("expected MaterializationRequired, got {other:?}"),
+    }
+    // Actual loading attempts to decode the corrupt storage and fails in ZIP.
+    let err = open_model(&corrupt_dir).unwrap_err();
+    assert!(matches!(err, FormatError::Zip { .. }), "{err:?}");
+}
+
+#[test]
+fn model_warnings_are_included_exactly_once() {
+    let base_dir = write_tiny_dense_hf_dir("torch-l3-sf-base", "F32");
+    let tensors = parse_safetensors_fixture(&fs::read(base_dir.join("model.safetensors")).unwrap());
+    let (mut spec, numels) = hf_torch_spec_from_tensors(&tensors, false);
+    spec.pickle = Some(torch_pickle_bytes_with_extras(
+        &spec.tensors,
+        &numels,
+        false,
+        &[("note", "hello")],
+    ));
+    let dir = hf_torch_dir_from_spec("torch-l3-dir", &base_dir, &spec);
+    let opened = open_model(&dir).unwrap();
+    let count = |warnings: &[String]| {
+        warnings
+            .iter()
+            .filter(|w| w.contains("ignoring non-tensor state entry 'note' (str)"))
+            .count()
+    };
+    assert_eq!(count(&opened.warnings), 1, "{:?}", opened.warnings);
+    let rep = inspect(&dir).unwrap();
+    assert_eq!(count(&rep.warnings), 1, "{:?}", rep.warnings);
+    let out = dir.join("out.gguf");
+    let report = convert_to_gguf(
+        &dir,
+        &out,
+        &ConvertOptions {
+            quant: ConvertQuant::Copy,
+            force: false,
+            max_materialize_bytes: loki_formats::DEFAULT_MAX_MATERIALIZE_BYTES,
+        },
+    )
+    .unwrap();
+    assert_eq!(count(&report.warnings), 1, "{:?}", report.warnings);
 }

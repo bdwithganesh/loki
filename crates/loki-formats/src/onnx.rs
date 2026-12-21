@@ -16,6 +16,10 @@ pub const MAX_DEPTH: usize = 16;
 pub const MAX_STRING_BYTES: u64 = 1 << 20;
 pub const MAX_TENSORS: usize = 1_000_000;
 pub const MAX_NODES: usize = 10_000_000;
+/// Maximum `opset_import` entries accepted in a `ModelProto`.
+pub const MAX_OPSETS: usize = 1_024;
+/// Maximum graph inputs or outputs accepted (each list separately).
+pub const MAX_IO: usize = 65_536;
 pub const MAX_RANK: usize = 64;
 pub const MAX_DIMS_VALUE: u64 = 1 << 40;
 
@@ -59,11 +63,13 @@ pub fn dtype_name(data_type: i32) -> String {
     }
 }
 
-/// Element size in bytes for fixed-width ONNX data types.
+/// Element size in bytes for fixed-width ONNX data types. Returns `None` for
+/// variable-width (`STRING`), sub-byte (`INT4`/`UINT4`/`INT2`/`UINT2`/
+/// `FLOAT4E2M1`) and unknown data types so byte totals are never fabricated.
 pub fn dtype_size(data_type: i32) -> Option<u64> {
     Some(match data_type {
         1 => 4,
-        2 | 3 | 8 | 9 | 17 | 18 | 19 | 20 | 24 => 1,
+        2 | 3 | 9 | 17 | 18 | 19 | 20 | 24 => 1,
         4 | 5 | 10 | 16 => 2,
         6 | 12 => 4,
         7 | 11 | 13 | 14 => 8,
@@ -78,7 +84,11 @@ pub struct OnnxTensor {
     pub data_type: i32,
     pub dims: Vec<u64>,
     pub numel: u64,
+    /// Byte size for fixed-width local initializers; `0` when `unknown_size`.
     pub byte_len: u64,
+    /// True for variable-width (`STRING`), sub-byte or externally stored
+    /// initializers whose byte size cannot be derived from metadata alone.
+    pub unknown_size: bool,
     pub has_raw_data: bool,
 }
 
@@ -179,6 +189,11 @@ impl OnnxSummary {
                     parse_graph(graph, &mut summary, 1).map_err(oerr)?;
                 }
                 (8, 2) => {
+                    if summary.opsets.len() >= MAX_OPSETS {
+                        return Err(oerr(format!(
+                            "opset_import count exceeds limit {MAX_OPSETS}"
+                        )));
+                    }
                     let op = cur.bytes().map_err(oerr)?;
                     let (domain, version) = parse_opset(op).map_err(oerr)?;
                     summary.opsets.push((domain, version));
@@ -236,14 +251,27 @@ fn parse_graph(bytes: &[u8], summary: &mut OnnxSummary, depth: usize) -> Result<
                 summary.initializers.push(init);
             }
             (11, 2) => {
+                if summary.inputs.len() >= MAX_IO {
+                    return Err(format!("graph input count exceeds limit {MAX_IO}"));
+                }
                 let v = cur.bytes()?;
-                summary.inputs.push(parse_value_info(v, depth + 1)?);
+                let input = parse_value_info(v, depth + 1)?;
+                summary.inputs.push(input);
             }
             (12, 2) => {
+                if summary.outputs.len() >= MAX_IO {
+                    return Err(format!("graph output count exceeds limit {MAX_IO}"));
+                }
                 let v = cur.bytes()?;
-                summary.outputs.push(parse_value_info(v, depth + 1)?);
+                let output = parse_value_info(v, depth + 1)?;
+                summary.outputs.push(output);
             }
             (15, 2) => {
+                if summary.sparse_initializer_count >= MAX_TENSORS {
+                    return Err(format!(
+                        "sparse initializer count exceeds limit {MAX_TENSORS}"
+                    ));
+                }
                 let _ = cur.bytes()?;
                 summary.sparse_initializer_count += 1;
             }
@@ -262,6 +290,8 @@ fn parse_tensor(bytes: &[u8], depth: usize) -> Result<OnnxTensor, String> {
     let mut data_type: Option<i32> = None;
     let mut name = String::new();
     let mut has_raw_data = false;
+    let mut has_external_data = false;
+    let mut data_location = 0u64;
     while let Some((field, wire)) = cur.tag()? {
         match (field, wire) {
             (1, 0) => {
@@ -300,6 +330,13 @@ fn parse_tensor(bytes: &[u8], depth: usize) -> Result<OnnxTensor, String> {
                     has_raw_data = true;
                 }
             }
+            (13, 2) => {
+                let _ = cur.bytes()?;
+                has_external_data = true;
+            }
+            (14, 0) => {
+                data_location = cur.varint()?;
+            }
             (_, w) => cur.skip(w, depth)?,
         }
     }
@@ -310,11 +347,24 @@ fn parse_tensor(bytes: &[u8], depth: usize) -> Result<OnnxTensor, String> {
             .checked_mul(d)
             .ok_or_else(|| format!("initializer '{name}' shape overflows u64"))?;
     }
-    let byte_len = match dtype_size(data_type) {
-        Some(sz) => numel
-            .checked_mul(sz)
-            .ok_or_else(|| format!("initializer '{name}' byte size overflows u64"))?,
-        None => 0,
+    // STRING is variable-width; sub-byte and unknown dtypes have no fixed
+    // element size; external data (field 13 or data_location == 1) is not
+    // stored in this file. Report those as unknown rather than inventing a
+    // byte total.
+    let external = has_external_data || data_location == 1;
+    let element_size = if external || data_type == 8 {
+        None
+    } else {
+        dtype_size(data_type)
+    };
+    let (byte_len, unknown_size) = match element_size {
+        Some(sz) => (
+            numel
+                .checked_mul(sz)
+                .ok_or_else(|| format!("initializer '{name}' byte size overflows u64"))?,
+            false,
+        ),
+        None => (0, true),
     };
     Ok(OnnxTensor {
         name,
@@ -322,6 +372,7 @@ fn parse_tensor(bytes: &[u8], depth: usize) -> Result<OnnxTensor, String> {
         dims,
         numel,
         byte_len,
+        unknown_size,
         has_raw_data,
     })
 }

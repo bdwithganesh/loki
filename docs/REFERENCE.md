@@ -11,7 +11,8 @@ Hugging Face **SafeTensors** and **PyTorch `.bin`** checkpoints (single file, in
 model directory with `config.json` + tokenizer files) directly for
 `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral` via a read-only virtual GGUF view
 (`loki-formats`). `loki convert` streams those checkpoints into canonical GGUF; `loki inspect`
-also summarizes legacy GGML and ONNX files (inspect-only). See
+also summarizes legacy GGML and ONNX files (inspect-only) and uses a metadata-only PyTorch view
+(no storage decompression or tensor gathers). See
 [docs/PORTING.md](PORTING.md) for the feature and implementation status map and
 [docs/MODEL_FORMATS.md](MODEL_FORMATS.md) for the format matrix and mapping rules.
 
@@ -30,25 +31,36 @@ also summarizes legacy GGML and ONNX files (inspect-only). See
   by the unchanged engine/tokenizer/GPU/MoE/slot-cache code. Dense weights are zero-copy mmap
   slices; non-adjacent MoE expert stacking, fused `gate_up_proj` splits and non-contiguous PyTorch
   views (gathered up to 256 MiB per tensor) materialize within `--max-materialize-mib`
-  (`LOKI_MAX_MATERIALIZE_MIB`, default 16384 MiB) and otherwise error with a budget hint that
-  points to `--max-materialize-mib` or `loki convert <src> -o model.gguf`. PyTorch `.bin` files are
-  parsed with a hand-written ZIP/ZIP64 reader (stored zero-copy, raw deflate via pure-Rust
-  `flate2`, CRC32/size/ratio/zip-bomb guards, encryption/traversal/multi-disk rejection) and a
-  restricted pickle VM with a strict global allowlist (no Python execution; quantized
-  `_rebuild_qtensor`, unknown storage classes, EXT opcodes and arbitrary REDUCE/BUILD rejected).
-  Unsupported configs (sliding window, RoPE scaling other than linear/yarn, shared experts,
-  non-SiLU activations, non-BPE tokenizers, unknown pre-tokenizer regexes) and pre-quantized
-  GPTQ/AWQ/bitsandbytes/FP8 checkpoints are rejected with explicit errors (also `qwen3moe` without
-  `norm_topk_prob=true`); padded tokenizer vocabularies get UNUSED `[PAD{id}]` entries up to
-  `vocab_size`, and EOS ids are unioned from tokenizer/config/generation config metadata.
-  `loki inspect <file|dir> [--json]` reports GGUF/SafeTensors/PyTorch `.bin`/HF summaries without
-  loading weights and covers legacy GGML (`ggml`/`ggmf`/`ggjt`/`ggla`, inspect-only) and ONNX
-  (bounded protobuf wire summary, inspect-only) plus file-size-only metadata for `.tflite`/`.pb`/
-  HDF5/`.npz`/`.msgpack`. `loki convert <src> -o out.gguf [--quant copy|f32|f16|bf16|q8_0|q4_k_m|
-  ...] [--force]` streams the same synthesis plan into a canonical GGUF via `GgufStreamBuilder`
-  (copy is byte-identical; casts/quantization convert row batches with F32 fallback for
-  block-incompatible rows; atomic `.partial` + rename). Legacy-v3 containers are detected only and
-  planned for the next phase. Details: [docs/MODEL_FORMATS.md](MODEL_FORMATS.md).
+  (`LOKI_MAX_MATERIALIZE_MIB`, default 16384 MiB). PyTorch deflated storage decompression and
+  non-contiguous gathers are charged against the remaining budget **before** each allocation
+  (cumulative decompressed + gathered bytes across shards) and fail immediately with
+  `MaterializationRequired` without partial extras; the hint points to `--max-materialize-mib` or
+  `loki convert <src> -o model.gguf`. PyTorch `.bin` files are parsed with a hand-written ZIP/ZIP64
+  reader (stored zero-copy, raw deflate via pure-Rust `flate2`, lazy payload CRC32/size checks,
+  ratio/total zip-bomb guards, encryption/traversal/multi-disk rejection) and an arena-based
+  restricted pickle VM with a strict global allowlist (no Python execution, O(1) DUP/memo without
+  deep-clone amplification, shared/cyclic containers handled safely with visited/depth guards,
+  structural depth preserved across mutation opcodes, cumulative string/bytes and node caps;
+  quantized `_rebuild_qtensor`, unknown storage classes, EXT opcodes and arbitrary REDUCE/BUILD
+  rejected). Unsupported configs (sliding window, RoPE scaling other than linear/yarn, shared
+  experts, non-SiLU activations, non-BPE tokenizers, unknown pre-tokenizer regexes) and
+  pre-quantized GPTQ/AWQ/bitsandbytes/FP8 checkpoints are rejected with explicit errors (also
+  `qwen3moe` without `norm_topk_prob=true`); padded tokenizer vocabularies get UNUSED `[PAD{id}]`
+  entries up to `vocab_size`, and EOS ids are unioned from tokenizer/config/generation config
+  metadata. `loki inspect <file|dir> [--json]` reports GGUF/SafeTensors/PyTorch `.bin`/HF summaries
+  from headers/config/tokenizer metadata without loading weights (PyTorch inspection is
+  metadata-only: no storage decompression or gathers, required materialization bytes reported as
+  warnings/loadability) and covers legacy GGML (`ggml`/`ggmf`/`ggjt`/`ggla`, inspect-only) and ONNX
+  (bounded protobuf wire summary with repeated-field caps; variable-width/external/sub-byte
+  initializers excluded from byte totals, inspect-only) plus file-size-only metadata for
+  `.tflite`/`.pb`/HDF5/`.npz`/`.msgpack`. `loki convert <src> -o out.gguf [--quant copy|f32|f16|
+  bf16|q8_0|q4_k_m|...] [--force]` streams the same synthesis plan into a canonical GGUF via
+  `GgufStreamBuilder` (copy is byte-identical; casts/quantization convert row batches with F32
+  fallback for block-incompatible rows and reject rows whose source/target/f32 scratch exceed
+  8 MiB; container materialization applies the global `--max-materialize-mib` budget; output uses a
+  unique `.partial` temp file and atomic force-replace rename or no-replace hard link + unlink,
+  never pre-deleting the old target). Legacy-v3 containers are detected only and planned for the
+  next phase. Details: [docs/MODEL_FORMATS.md](MODEL_FORMATS.md).
 - **CPU inference** with f16 (default) or int8 KV cache and GQA, RoPE (none/linear/yarn), RMSNorm, SwiGLU, QK-norm
   (Qwen3), optional Q/K/V/O biases (Qwen2), tied embeddings, and top-k MoE routing (Qwen3-MoE /
   Mixtral). Runtime-dispatched **AVX-512** and **AVX2+FMA** dot kernels (x86_64; AVX-512 requires
@@ -537,10 +549,12 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   warnings) using headers only, including legacy GGML and ONNX inspect-only reports.
   `loki convert <src> -o out.gguf [--to gguf] [--quant copy|f32|f16|bf16|q8_0|q4_k_m|...]
   [--force]` converts SafeTensors/PyTorch `.bin` files or HF directories into a single GGUF with
-  streaming writes; `copy` is byte-identical, other targets cast/re-encode rows and report F32
-  fallbacks. Global `--max-materialize-mib MIB` sets the direct-load materialization budget
-  (convert streams without materializing whole tensors). `ModelInfo` (and `/props`) include
-  `format` (`"gguf"`/`"safetensors"`/`"torch_bin"`/`"hf-dir"`) and synthesis `warnings`.
+  streaming writes; `copy` is byte-identical, other targets cast/re-encode rows (rows whose
+  source/target/f32 scratch exceed 8 MiB are rejected clearly) and report F32 fallbacks.
+  Global `--max-materialize-mib MIB` sets the direct-load and convert budget for PyTorch deflated
+  storage / non-contiguous gathers (planned convert tensors stream without materializing).
+  `ModelInfo` (and `/props`) include `format` (`"gguf"`/`"safetensors"`/`"torch_bin"`/`"hf-dir"`)
+  and synthesis `warnings` (each container warning included once).
 - **Qwen4exp (`qwen4exp`, Qwen4-35B-A3B) CPU backend:** validation of the required
   geometry/schedule/tokenizer metadata (53 keys; optional `general.name`/`file_type`/
   `quantization_version` validated when present, other auxiliary/split keys ignored, unknown
@@ -636,12 +650,20 @@ the current verification status (only the Windows portable ZIP is built and smok
 .\target\release\loki.exe quantize qwen2.5-0.5b-instruct --to q4_k_m --fallback q5_0 --output .\models\qwen-q4km.gguf
 ```
 
-`loki convert` streams through `GgufStreamBuilder` to `<output>.partial`, syncs and renames
-atomically, refuses existing outputs without `--force` (removing the old target only after the
-temporary file is complete), copies metadata/tensor order/dims, keeps `copy` byte-identical, and
-for f16/bf16/f32/quant targets converts rows with rayon batches, falling back to F32 (with a
-reported reason) when a tensor's row length is not divisible by the target block size. `--to`
-accepts only `gguf`; GGUF inputs are rejected in favor of `loki quantize`.
+`loki convert` streams through `GgufStreamBuilder` to a unique sibling temp file
+(`<output>.<pid>.<nanos>.<seq>.partial`, created with `create_new`), syncs and commits atomically:
+with `--force` via rename/replace (`MoveFileExW(REPLACE_EXISTING)` on Windows, `rename(2)` on
+Unix; the old target is never deleted first), without `--force` via an atomic no-replace hard
+link + unlink (existing targets are refused with `OutputExists`, including targets that appear
+after the pre-check; filesystems without hard links return a clear error rather than an
+overwriting fallback). A failed run removes its temp file via a guard and leaves any existing
+output untouched. `loki convert` copies metadata/tensor order/dims, keeps `copy` byte-identical,
+applies `--max-materialize-mib` to PyTorch deflated storage / non-contiguous gathers before each
+allocation, and for f16/bf16/f32/quant targets converts rows with rayon batches (source and
+target batches ≤ 8 MiB, f32 scratch row ≤ 8 MiB per worker), falling back to F32 (with a reported
+reason) when a tensor's row length is not divisible by the target block size and rejecting rows
+whose source/target/f32 scratch exceed 8 MiB. `--to` accepts only `gguf`; GGUF inputs are rejected
+in favor of `loki quantize`.
 
 `loki quantize` copies all metadata, defaults to a new output file, and overwrites only with
 `--force`. `--to` accepts any live GGML type or a Loki heuristic mixed recipe (`q4_k_m`, `q4_k_s`,
@@ -1821,10 +1843,10 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (**706 unit/integration tests + 2 loki-io doctests = 708 passing test cases; 2 ignored
+Unit tests (**721 unit/integration tests + 2 loki-io doctests = 723 passing test cases; 2 ignored
 helpers; RTX 4080 zero skips; 100 GPU no-adapter skip lines** — Phase B multi-format counts:
-`loki-formats` 47 [6 lib unit tests + 2 `convert` + 15 `hf_mapping` + 9 `inspect` + 9
-`safetensors` + 6 `torch_bin`], `loki-cli` 20 [14 lib + 6 `formats_cli`], `loki-engine` 410
+`loki-formats` 61 [13 lib unit tests + 4 `convert` + 15 `hf_mapping` + 10 `inspect` + 9
+`safetensors` + 10 `torch_bin`], `loki-cli` 21 [14 lib + 7 `formats_cli`], `loki-engine` 410
 passed + 1 ignored [390 lib passed + 1 ignored helper, 14 `formats`, 6 `qwen4exp`], `loki-gguf` 86
 passed + 1 ignored helper [85 lib + 1 `simd_env`], `loki-tokenizer` 9, `loki-registry` 4,
 `loki-serve` 56, `loki-io` 74 + 2 doctests): the following historical baseline summary records

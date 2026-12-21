@@ -175,7 +175,11 @@ fn make_hf_dir(
 }
 
 fn opts(quant: ConvertQuant, force: bool) -> ConvertOptions {
-    ConvertOptions { quant, force }
+    ConvertOptions {
+        quant,
+        force,
+        max_materialize_bytes: loki_formats::DEFAULT_MAX_MATERIALIZE_BYTES,
+    }
 }
 
 fn convert_ok(
@@ -523,4 +527,157 @@ fn convert_casts_q8_0_and_recipe_roundtrip() {
     assert_eq!(report.format, "gguf");
     assert!(report.loadable);
     assert_eq!(report.architecture.as_deref(), Some("qwen2"));
+}
+
+fn partial_files(dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd {
+            let e = e.unwrap();
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.ends_with(".partial") {
+                out.push(name);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn convert_respects_materialize_budget_for_deflated_torch() {
+    let (dir, tensors) = make_hf_dir("convert-budget", 32, 1, 2, 1, 16, 64, 259);
+    let total_storage: u64 = tensors.iter().map(|t| t.data.len() as u64).sum();
+    let torch_dir = temp_dir("convert-budget-torch");
+    for f in ["config.json", "tokenizer.json", "tokenizer_config.json"] {
+        fs::copy(dir.join(f), torch_dir.join(f)).unwrap();
+    }
+    write_torch_bin(&torch_dir.join("pytorch_model.bin"), &tensors, true);
+    let root = temp_dir("convert-budget-out");
+    let out = root.join("model.gguf");
+
+    // Budget 0 rejects before decompressing any storage and creates no output
+    // or temporary file.
+    let err = convert_to_gguf(
+        &torch_dir,
+        &out,
+        &ConvertOptions {
+            quant: ConvertQuant::Copy,
+            force: false,
+            max_materialize_bytes: 0,
+        },
+    )
+    .unwrap_err();
+    match err {
+        FormatError::MaterializationRequired { needed, budget } => {
+            assert!(needed > 0);
+            assert_eq!(budget, 0);
+        }
+        other => panic!("expected MaterializationRequired, got {other:?}"),
+    }
+    assert!(!out.exists());
+    assert!(
+        partial_files(&root).is_empty(),
+        "{:?}",
+        partial_files(&root)
+    );
+
+    // total-1 is rejected at the cumulative total; exact budget succeeds.
+    let err = convert_to_gguf(
+        &torch_dir,
+        &out,
+        &ConvertOptions {
+            quant: ConvertQuant::Copy,
+            force: false,
+            max_materialize_bytes: total_storage - 1,
+        },
+    )
+    .unwrap_err();
+    match err {
+        FormatError::MaterializationRequired { needed, budget } => {
+            assert_eq!(needed, total_storage);
+            assert_eq!(budget, total_storage - 1);
+        }
+        other => panic!("expected MaterializationRequired, got {other:?}"),
+    }
+    assert!(!out.exists());
+
+    let report = convert_to_gguf(
+        &torch_dir,
+        &out,
+        &ConvertOptions {
+            quant: ConvertQuant::Copy,
+            force: false,
+            max_materialize_bytes: total_storage,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.materialized_bytes, total_storage);
+    assert_eq!(
+        report
+            .warnings
+            .iter()
+            .filter(|w| w.contains("materialized") && w.contains("deflated"))
+            .count(),
+        1,
+        "{:?}",
+        report.warnings
+    );
+    assert!(
+        partial_files(&root).is_empty(),
+        "{:?}",
+        partial_files(&root)
+    );
+    let written = GgufFile::open(&out).unwrap();
+    let src = open_model(&dir).unwrap();
+    for (a, b) in src.gguf.tensors().iter().zip(written.tensors().iter()) {
+        assert_eq!(a.name, b.name);
+        assert_eq!(
+            src.gguf.tensor_bytes_of(a).unwrap(),
+            written.tensor_bytes_of(b).unwrap()
+        );
+    }
+}
+
+#[test]
+fn convert_atomic_failure_preserves_existing_output_and_cleans_temp() {
+    let (dir, _) = make_hf_dir("convert-atomic", 32, 1, 2, 1, 16, 64, 259);
+    let root = temp_dir("convert-atomic-out");
+    let out = root.join("model.gguf");
+    fs::write(&out, b"OLD-OUTPUT").unwrap();
+
+    // Failure with --force (unsupported input) leaves the old target intact
+    // and creates no temporary files.
+    let bad = write_file(&root, "bad.dat", b"garbage");
+    let err = convert_to_gguf(
+        &bad,
+        &out,
+        &ConvertOptions {
+            quant: ConvertQuant::Copy,
+            force: true,
+            max_materialize_bytes: loki_formats::DEFAULT_MAX_MATERIALIZE_BYTES,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, FormatError::UnsupportedFormat { .. }),
+        "{err:?}"
+    );
+    assert_eq!(fs::read(&out).unwrap(), b"OLD-OUTPUT");
+    assert!(
+        partial_files(&root).is_empty(),
+        "{:?}",
+        partial_files(&root)
+    );
+
+    // Successful --force atomically replaces the old content with no temp left.
+    let report = convert_ok(&dir, &out, "copy", true);
+    assert_eq!(report.tensor_count, 15);
+    assert_eq!(&fs::read(&out).unwrap()[..4], b"GGUF");
+    assert!(
+        partial_files(&root).is_empty(),
+        "{:?}",
+        partial_files(&root)
+    );
+    assert!(GgufFile::open(&out).is_ok());
 }

@@ -4,10 +4,15 @@
 //! Each shard is a ZIP archive containing `{prefix}data.pkl` (a restricted
 //! pickle state dict), `{prefix}byteorder`, `{prefix}version` and
 //! `{prefix}data/{storage_key}` raw storage payloads. Stored members are
-//! referenced zero-copy inside the shard's mmap; deflated storage members are
-//! decompressed once into owned backing buffers; non-contiguous tensor views
-//! are gathered into an owned buffer (counted as pre-materialized bytes, capped
-//! at 256 MiB per tensor).
+//! referenced zero-copy inside the shard's mmap (payload CRC32 verified before
+//! first use); deflated storage members are decompressed once into owned
+//! backing buffers; non-contiguous tensor views are gathered into an owned
+//! buffer (capped at 256 MiB per tensor). Both decompression and gathers are
+//! charged against the remaining materialization budget BEFORE allocating and
+//! rejected with `MaterializationRequired` when over budget. A metadata-only
+//! open mode parses headers/pickle and computes descriptor metadata and the
+//! bytes that loading would require without reading or decompressing storage
+//! payloads (used by `loki inspect`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
@@ -26,6 +31,67 @@ use crate::ModelFormat;
 
 /// Maximum bytes materialized for a single non-contiguous tensor view.
 pub const MAX_GATHER_BYTES: u64 = 256 << 20;
+/// Maximum accepted uncompressed size of `data.pkl` metadata (256 MiB).
+pub const MAX_PICKLE_BYTES: u64 = 256 << 20;
+/// Maximum accepted size of the tiny `version` / `byteorder` members.
+const MAX_META_MEMBER_BYTES: u64 = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenMode {
+    /// Decode/resolve payloads into real backings under the materialization
+    /// budget.
+    Materialize,
+    /// Parse metadata only: do not decompress or gather payloads (no backing
+    /// buffers are populated); required materialization bytes are still
+    /// computed for inspection.
+    MetadataOnly,
+}
+
+/// Cumulative materialization budget shared across all shards of a model.
+struct MaterializeBudget {
+    limit: u64,
+    used: u64,
+    enforce: bool,
+}
+
+impl MaterializeBudget {
+    fn materialize(limit: u64) -> Self {
+        Self {
+            limit,
+            used: 0,
+            enforce: true,
+        }
+    }
+
+    fn metadata_only() -> Self {
+        Self {
+            limit: u64::MAX,
+            used: 0,
+            enforce: false,
+        }
+    }
+
+    /// Charge `bytes` BEFORE the corresponding decompression/gather
+    /// allocation. In materialize mode this fails immediately when the
+    /// cumulative total would exceed the budget.
+    fn charge(&mut self, bytes: u64) -> Result<(), FormatError> {
+        let needed = self
+            .used
+            .checked_add(bytes)
+            .ok_or(FormatError::MaterializationRequired {
+                needed: u64::MAX,
+                budget: self.limit,
+            })?;
+        if self.enforce && needed > self.limit {
+            return Err(FormatError::MaterializationRequired {
+                needed,
+                budget: self.limit,
+            });
+        }
+        self.used = needed;
+        Ok(())
+    }
+}
 
 fn corrupt(name: &str, detail: impl Into<String>) -> FormatError {
     FormatError::CorruptTensor {
@@ -82,6 +148,8 @@ struct TorchBinFile {
     entries: Vec<TorchBinTensor>,
     index: HashMap<String, usize>,
     tensor_bytes: u64,
+    decompressed_bytes: u64,
+    gathered_bytes: u64,
     materialized_bytes: u64,
     warnings: Vec<String>,
 }
@@ -113,6 +181,10 @@ fn resolve_storage(
     storage_ref: &crate::pickle::StorageRef,
     cache: &mut HashMap<String, StorageBinding>,
     extras: &mut ExtraBuffers,
+    mode: OpenMode,
+    budget: &mut MaterializeBudget,
+    next_synthetic_buffer: &mut usize,
+    decompressed_bytes: &mut u64,
     tensor_name: &str,
 ) -> Result<StorageBinding, FormatError> {
     if let Some(b) = cache.get(&storage_ref.key) {
@@ -172,6 +244,11 @@ fn resolve_storage(
         ));
     }
     let binding = if member.method == 0 {
+        if mode == OpenMode::Materialize {
+            // Verify the stored storage payload's CRC32 before exposing it as
+            // a zero-copy slice (one pass per referenced storage).
+            archive.verify_member(member_idx)?;
+        }
         StorageBinding {
             storage_type: storage_ref.storage_type,
             numel: storage_ref.numel,
@@ -180,22 +257,51 @@ fn resolve_storage(
             len: expected,
         }
     } else {
-        let bytes = archive.read_member(member_idx)?;
-        if bytes.len() as u64 != expected {
-            return Err(corrupt(
-                tensor_name,
-                format!(
-                    "deflated storage member '{}' decompressed to {} bytes, expected {expected}",
-                    member.name,
-                    bytes.len()
-                ),
-            ));
-        }
-        extras.vecs.push(bytes);
+        // Charge the decompression BEFORE allocating the owned buffer, so an
+        // over-budget archive (e.g. budget 0) is rejected without touching
+        // deflated storage bytes.
+        budget.charge(expected)?;
+        *decompressed_bytes =
+            decompressed_bytes
+                .checked_add(expected)
+                .ok_or(FormatError::Limits {
+                    what: "decompressed PyTorch storage bytes".into(),
+                    limit: u64::MAX,
+                })?;
+        let buffer = match mode {
+            OpenMode::Materialize => {
+                let bytes = archive.read_member(member_idx)?;
+                if bytes.len() as u64 != expected {
+                    return Err(corrupt(
+                        tensor_name,
+                        format!(
+                            "deflated storage member '{}' decompressed to {} bytes, expected {expected}",
+                            member.name,
+                            bytes.len()
+                        ),
+                    ));
+                }
+                extras.vecs.push(bytes);
+                extras.vecs.len()
+            }
+            OpenMode::MetadataOnly => {
+                // Synthetic buffer index matching the materialized numbering,
+                // without decompressing or allocating the payload.
+                let idx = *next_synthetic_buffer;
+                *next_synthetic_buffer =
+                    next_synthetic_buffer
+                        .checked_add(1)
+                        .ok_or(FormatError::Limits {
+                            what: "synthetic buffer index".into(),
+                            limit: usize::MAX as u64,
+                        })?;
+                idx
+            }
+        };
         StorageBinding {
             storage_type: storage_ref.storage_type,
             numel: storage_ref.numel,
-            buffer: extras.vecs.len(),
+            buffer,
             offset: 0,
             len: expected,
         }
@@ -226,7 +332,13 @@ pub struct TorchBinModel {
     locations: HashMap<String, usize>,
     index_path: Option<PathBuf>,
     single_file: bool,
+    /// True for a metadata-only view (`open_metadata` / `inspect`): payload
+    /// buffers are not populated and `extra_materialized_bytes` reports the
+    /// bytes that loading would need to materialize.
+    metadata_only: bool,
     total_tensor_bytes: u64,
+    decompressed_bytes: u64,
+    gathered_bytes: u64,
     materialized_bytes: u64,
     warnings: Vec<String>,
 }
@@ -245,14 +357,60 @@ impl std::fmt::Debug for TorchBinModel {
 
 impl TorchBinModel {
     /// Open a standalone `.bin`/`.pt`/`.pth` file or a Hugging Face model
-    /// directory containing PyTorch weights.
+    /// directory containing PyTorch weights with the default materialization
+    /// budget (16 GiB).
     pub fn open(path: &Path) -> Result<Self, FormatError> {
+        Self::open_with_budget(path, crate::DEFAULT_MAX_MATERIALIZE_BYTES)
+    }
+
+    /// Open a PyTorch checkpoint under an explicit materialization budget.
+    /// Deflated storage decompression and non-contiguous tensor gathers are
+    /// charged against `max_materialize_bytes` before each allocation and
+    /// fail with `MaterializationRequired` as soon as the cumulative total
+    /// would exceed the budget (leaving no partially allocated extras).
+    pub fn open_with_budget(path: &Path, max_materialize_bytes: u64) -> Result<Self, FormatError> {
+        Self::open_with_mode(path, OpenMode::Materialize, max_materialize_bytes)
+    }
+
+    /// Open a metadata-only view for header-only inspection: parses ZIP
+    /// headers and the state-dict pickle, resolves tensor metadata and
+    /// computes required decompression/gather bytes, but never decompresses or
+    /// gathers storage payloads and allocates no payload buffers.
+    pub fn open_metadata(path: &Path) -> Result<Self, FormatError> {
+        Self::open_with_mode(path, OpenMode::MetadataOnly, u64::MAX)
+    }
+
+    fn open_with_mode(
+        path: &Path,
+        mode: OpenMode,
+        max_materialize_bytes: u64,
+    ) -> Result<Self, FormatError> {
         let metadata = std::fs::metadata(path).map_err(|e| io_at(path, e))?;
-        if metadata.is_dir() {
-            Self::open_dir(path)
+        let mut budget = match mode {
+            OpenMode::Materialize => MaterializeBudget::materialize(max_materialize_bytes),
+            OpenMode::MetadataOnly => MaterializeBudget::metadata_only(),
+        };
+        let mut model = if metadata.is_dir() {
+            Self::open_dir(path, mode, &mut budget)?
         } else {
-            Self::open_single(path, true)
+            Self::open_single(path, true, mode, &mut budget)?
+        };
+        model.metadata_only = mode == OpenMode::MetadataOnly;
+        if model.metadata_only {
+            if model.decompressed_bytes > 0 {
+                model.warnings.push(format!(
+                    "metadata-only inspection: {} bytes of deflated PyTorch storage require decompression to load",
+                    model.decompressed_bytes
+                ));
+            }
+            if model.gathered_bytes > 0 {
+                model.warnings.push(format!(
+                    "metadata-only inspection: {} bytes of non-contiguous PyTorch tensor views require gathering to load",
+                    model.gathered_bytes
+                ));
+            }
         }
+        Ok(model)
     }
 
     fn empty(dir: PathBuf) -> Self {
@@ -264,7 +422,10 @@ impl TorchBinModel {
             locations: HashMap::new(),
             index_path: None,
             single_file: false,
+            metadata_only: false,
             total_tensor_bytes: 0,
+            decompressed_bytes: 0,
+            gathered_bytes: 0,
             materialized_bytes: 0,
             warnings: Vec::new(),
         }
@@ -312,12 +473,31 @@ impl TorchBinModel {
                 what: "materialized byte count".into(),
                 limit: u64::MAX,
             })?;
+        self.decompressed_bytes = self
+            .decompressed_bytes
+            .checked_add(file.decompressed_bytes)
+            .ok_or_else(|| FormatError::Limits {
+                what: "decompressed byte count".into(),
+                limit: u64::MAX,
+            })?;
+        self.gathered_bytes = self
+            .gathered_bytes
+            .checked_add(file.gathered_bytes)
+            .ok_or_else(|| FormatError::Limits {
+                what: "gathered byte count".into(),
+                limit: u64::MAX,
+            })?;
         self.warnings.extend(file.warnings);
         Ok(())
     }
 
-    fn open_single(path: &Path, single_file: bool) -> Result<Self, FormatError> {
-        let file = open_torch_file(path)?;
+    fn open_single(
+        path: &Path,
+        single_file: bool,
+        mode: OpenMode,
+        budget: &mut MaterializeBudget,
+    ) -> Result<Self, FormatError> {
+        let file = open_torch_file(path, mode, budget)?;
         let dir = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -329,14 +509,18 @@ impl TorchBinModel {
         Ok(model)
     }
 
-    fn open_dir(dir: &Path) -> Result<Self, FormatError> {
+    fn open_dir(
+        dir: &Path,
+        mode: OpenMode,
+        budget: &mut MaterializeBudget,
+    ) -> Result<Self, FormatError> {
         let index = dir.join("pytorch_model.bin.index.json");
         if index.is_file() {
-            return Self::open_indexed(dir, index);
+            return Self::open_indexed(dir, index, mode, budget);
         }
         let model_file = dir.join("pytorch_model.bin");
         if model_file.is_file() {
-            return Self::open_single(&model_file, false);
+            return Self::open_single(&model_file, false, mode, budget);
         }
         let mut candidates = Vec::new();
         for entry in std::fs::read_dir(dir).map_err(|e| io_at(dir, e))? {
@@ -363,7 +547,7 @@ impl TorchBinModel {
                     "SafeTensors weights (model.safetensors) are preferred when present".into(),
                 ),
             }),
-            1 => Self::open_single(&candidates[0], false),
+            1 => Self::open_single(&candidates[0], false, mode, budget),
             _ => Err(FormatError::InvalidIndex {
                 path: dir.to_path_buf(),
                 detail: format!(
@@ -378,7 +562,12 @@ impl TorchBinModel {
         }
     }
 
-    fn open_indexed(dir: &Path, index_path: PathBuf) -> Result<Self, FormatError> {
+    fn open_indexed(
+        dir: &Path,
+        index_path: PathBuf,
+        mode: OpenMode,
+        budget: &mut MaterializeBudget,
+    ) -> Result<Self, FormatError> {
         let index_err = |detail: String| FormatError::InvalidIndex {
             path: index_path.clone(),
             detail,
@@ -426,7 +615,7 @@ impl TorchBinModel {
                     detail: "resolved shard path escapes the model directory".into(),
                 });
             }
-            let file = match open_torch_file(&resolved) {
+            let file = match open_torch_file(&resolved, mode, budget) {
                 Ok(f) => f,
                 Err(FormatError::Io(e)) => {
                     return Err(FormatError::Shard {
@@ -511,6 +700,18 @@ impl TorchBinModel {
         self.materialized_bytes
     }
 
+    pub fn decompressed_bytes(&self) -> u64 {
+        self.decompressed_bytes
+    }
+
+    pub fn gathered_bytes(&self) -> u64 {
+        self.gathered_bytes
+    }
+
+    pub fn is_metadata_only(&self) -> bool {
+        self.metadata_only
+    }
+
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }
@@ -523,6 +724,12 @@ impl TorchBinModel {
 
     /// Zero-copy bytes of a contiguous tensor (for tests/diagnostics).
     pub fn bytes_of(&self, name: &str) -> Result<&[u8], FormatError> {
+        if self.metadata_only {
+            return Err(corrupt(
+                name,
+                "metadata-only view has no payload buffers; open the model to read tensor bytes",
+            ));
+        }
         let &idx = self
             .locations
             .get(name)
@@ -561,12 +768,26 @@ impl HfWeights for TorchBinModel {
     }
 
     fn abs_range(&self, buffer: usize, info: &SafeTensorInfo) -> Result<(u64, u64), FormatError> {
+        let (start, end) = info.data_offsets;
+        if self.metadata_only {
+            // Metadata-only descriptors use synthetic buffer ids for deflated
+            // and gathered tensors; validate the declared range shape only.
+            if start > end || end.saturating_sub(start) != info.byte_len {
+                return Err(corrupt(
+                    &info.name,
+                    format!(
+                        "metadata tensor range [{start}, {end}) does not match byte length {}",
+                        info.byte_len
+                    ),
+                ));
+            }
+            return Ok((start, end));
+        }
         let len = self
             .buffers
             .get(buffer)
             .ok_or_else(|| corrupt(&info.name, "internal buffer index out of range"))?
             .len() as u64;
-        let (start, end) = info.data_offsets;
         if start > end || end > len {
             return Err(corrupt(
                 &info.name,
@@ -602,6 +823,10 @@ impl HfWeights for TorchBinModel {
         self.materialized_bytes
     }
 
+    fn is_metadata_only(&self) -> bool {
+        self.metadata_only
+    }
+
     fn into_backings(self: Box<Self>) -> (Vec<Backing>, u64, Vec<String>, u64) {
         let source_bytes = self.files.iter().map(|f| f.file_len).sum();
         (
@@ -617,7 +842,11 @@ impl HfWeights for TorchBinModel {
 // Shard opening
 // ---------------------------------------------------------------------------
 
-fn open_torch_file(path: &Path) -> Result<TorchBinFile, FormatError> {
+fn open_torch_file(
+    path: &Path,
+    mode: OpenMode,
+    budget: &mut MaterializeBudget,
+) -> Result<TorchBinFile, FormatError> {
     // Give non-zip (legacy pickle) checkpoints an actionable message before
     // the ZIP parser reports a generic EOCD error.
     let mut magic = [0u8; 4];
@@ -633,7 +862,10 @@ fn open_torch_file(path: &Path) -> Result<TorchBinFile, FormatError> {
             ),
         });
     }
-    let archive = ZipArchive::open(path)?;
+    let archive = match mode {
+        OpenMode::Materialize => ZipArchive::open(path)?,
+        OpenMode::MetadataOnly => ZipArchive::open_metadata(path)?,
+    };
     let file_len = archive.file_len();
 
     let mut pkl_matches: Vec<(usize, String)> = Vec::new();
@@ -685,6 +917,14 @@ fn open_torch_file(path: &Path) -> Result<TorchBinFile, FormatError> {
             ),
         });
     };
+    if let Some(m) = archive.member(version_idx) {
+        if m.uncomp_size > MAX_META_MEMBER_BYTES {
+            return Err(FormatError::Limits {
+                what: format!("'{version_member}' member size"),
+                limit: MAX_META_MEMBER_BYTES,
+            });
+        }
+    }
     let version_bytes = archive.read_member(version_idx)?;
     let version_str = std::str::from_utf8(&version_bytes)
         .map_err(|_| FormatError::Zip {
@@ -707,6 +947,14 @@ fn open_torch_file(path: &Path) -> Result<TorchBinFile, FormatError> {
 
     let byteorder_member = format!("{prefix}byteorder");
     if let Some(bo_idx) = archive.member_index(&byteorder_member) {
+        if let Some(m) = archive.member(bo_idx) {
+            if m.uncomp_size > MAX_META_MEMBER_BYTES {
+                return Err(FormatError::Limits {
+                    what: format!("'{byteorder_member}' member size"),
+                    limit: MAX_META_MEMBER_BYTES,
+                });
+            }
+        }
         let bytes = archive.read_member(bo_idx)?;
         let text = std::str::from_utf8(&bytes)
             .map_err(|_| FormatError::Zip {
@@ -733,6 +981,13 @@ fn open_torch_file(path: &Path) -> Result<TorchBinFile, FormatError> {
         }
     }
 
+    let pkl_size = archive.member(pkl_idx).map(|m| m.uncomp_size).unwrap_or(0);
+    if pkl_size > MAX_PICKLE_BYTES {
+        return Err(FormatError::Limits {
+            what: format!("data.pkl size in {}", path.display()),
+            limit: MAX_PICKLE_BYTES,
+        });
+    }
     let pkl_bytes = archive.read_member(pkl_idx)?;
     let parsed = parse_state_dict(&pkl_bytes)?;
     if parsed.entries.len() > MAX_TENSORS {
@@ -747,7 +1002,9 @@ fn open_torch_file(path: &Path) -> Result<TorchBinFile, FormatError> {
     let mut entries: Vec<TorchBinTensor> = Vec::with_capacity(parsed.entries.len());
     let mut index: HashMap<String, usize> = HashMap::with_capacity(parsed.entries.len());
     let mut tensor_bytes: u64 = 0;
-    let mut materialized_bytes: u64 = 0;
+    let mut decompressed_bytes: u64 = 0;
+    let mut gathered_bytes: u64 = 0;
+    let mut next_synthetic_buffer: usize = 1;
 
     for (name, t) in &parsed.entries {
         if index.contains_key(name) {
@@ -762,6 +1019,10 @@ fn open_torch_file(path: &Path) -> Result<TorchBinFile, FormatError> {
             &t.storage,
             &mut storage_cache,
             &mut extras,
+            mode,
+            budget,
+            &mut next_synthetic_buffer,
+            &mut decompressed_bytes,
             name,
         )?;
         let dtype = t.dtype;
@@ -856,9 +1117,12 @@ fn open_torch_file(path: &Path) -> Result<TorchBinFile, FormatError> {
             let end = start
                 .checked_add(byte_len)
                 .ok_or_else(|| corrupt(name, "tensor absolute end overflows u64"))?;
-            // Bounds check against the resolved backing buffer.
+            // Bounds check against the resolved backing buffer (or the
+            // synthetic storage length in metadata-only mode).
             let buf_len = if binding.buffer == 0 {
                 archive.file_len()
+            } else if mode == OpenMode::MetadataOnly {
+                binding.len
             } else {
                 extras
                     .vecs
@@ -900,69 +1164,84 @@ fn open_torch_file(path: &Path) -> Result<TorchBinFile, FormatError> {
                     ),
                 });
             }
-            let src = {
-                // Resolve the storage slice inside either the archive mmap or
-                // an extra owned buffer.
-                let start = usize::try_from(binding.offset)
-                    .map_err(|_| corrupt(name, "storage offset too large"))?;
-                let len = usize::try_from(binding.len)
-                    .map_err(|_| corrupt(name, "storage size too large"))?;
-                let end = start
-                    .checked_add(len)
-                    .ok_or_else(|| corrupt(name, "storage range overflow"))?;
-                let buf: &[u8] = if binding.buffer == 0 {
-                    archive
-                        .backing_range(binding.offset, binding.offset + binding.len)
-                        .ok_or_else(|| {
-                            corrupt(name, "storage range is outside the archive backing")
-                        })?
-                } else {
-                    extras
-                        .vecs
-                        .get(binding.buffer - 1)
-                        .and_then(|v| v.get(start..end))
-                        .ok_or_else(|| {
-                            corrupt(name, "storage range is outside its backing buffer")
-                        })?
-                };
-                buf
-            };
-            let esize_usize = esize as usize;
-            let byte_len_usize = usize::try_from(byte_len)
-                .map_err(|_| corrupt(name, "gather size does not fit in memory"))?;
-            let mut gathered = Vec::with_capacity(byte_len_usize.min(64 << 20));
-            for linear in 0..numel {
-                let mut rem = linear;
-                let mut elem_idx = storage_offset;
-                for i in (0..shape.len()).rev() {
-                    let coord = rem % shape[i];
-                    rem /= shape[i];
-                    elem_idx += coord * stride[i];
-                }
-                let start = usize::try_from(elem_idx)
-                    .ok()
-                    .and_then(|v| v.checked_mul(esize_usize))
-                    .ok_or_else(|| corrupt(name, "gathered element offset overflow"))?;
-                let end = start
-                    .checked_add(esize_usize)
-                    .ok_or_else(|| corrupt(name, "gathered element end overflow"))?;
-                let elem = src.get(start..end).ok_or_else(|| {
-                    corrupt(name, "gathered element lies outside the storage member")
-                })?;
-                gathered.extend_from_slice(elem);
-            }
-            if gathered.len() as u64 != byte_len {
-                return Err(corrupt(name, "gathered byte length mismatch"));
-            }
-            extras.vecs.push(gathered);
-            materialized_bytes =
-                materialized_bytes
+            // Charge BEFORE gathering/allocating. Metadata-only mode computes
+            // the required bytes and a synthetic buffer id without gathering.
+            budget.charge(byte_len)?;
+            gathered_bytes =
+                gathered_bytes
                     .checked_add(byte_len)
                     .ok_or_else(|| FormatError::Limits {
-                        what: "materialized byte count".into(),
+                        what: "gathered PyTorch tensor bytes".into(),
                         limit: u64::MAX,
                     })?;
-            (extras.vecs.len(), (0, byte_len))
+            if mode == OpenMode::MetadataOnly {
+                let idx = next_synthetic_buffer;
+                next_synthetic_buffer =
+                    next_synthetic_buffer
+                        .checked_add(1)
+                        .ok_or(FormatError::Limits {
+                            what: "synthetic buffer index".into(),
+                            limit: usize::MAX as u64,
+                        })?;
+                (idx, (0, byte_len))
+            } else {
+                let src = {
+                    // Resolve the storage slice inside either the archive mmap
+                    // or an extra owned buffer.
+                    let start = usize::try_from(binding.offset)
+                        .map_err(|_| corrupt(name, "storage offset too large"))?;
+                    let len = usize::try_from(binding.len)
+                        .map_err(|_| corrupt(name, "storage size too large"))?;
+                    let end = start
+                        .checked_add(len)
+                        .ok_or_else(|| corrupt(name, "storage range overflow"))?;
+                    let buf: &[u8] = if binding.buffer == 0 {
+                        archive
+                            .backing_range(binding.offset, binding.offset + binding.len)
+                            .ok_or_else(|| {
+                                corrupt(name, "storage range is outside the archive backing")
+                            })?
+                    } else {
+                        extras
+                            .vecs
+                            .get(binding.buffer - 1)
+                            .and_then(|v| v.get(start..end))
+                            .ok_or_else(|| {
+                                corrupt(name, "storage range is outside its backing buffer")
+                            })?
+                    };
+                    buf
+                };
+                let esize_usize = esize as usize;
+                let byte_len_usize = usize::try_from(byte_len)
+                    .map_err(|_| corrupt(name, "gather size does not fit in memory"))?;
+                let mut gathered = Vec::with_capacity(byte_len_usize.min(64 << 20));
+                for linear in 0..numel {
+                    let mut rem = linear;
+                    let mut elem_idx = storage_offset;
+                    for i in (0..shape.len()).rev() {
+                        let coord = rem % shape[i];
+                        rem /= shape[i];
+                        elem_idx += coord * stride[i];
+                    }
+                    let start = usize::try_from(elem_idx)
+                        .ok()
+                        .and_then(|v| v.checked_mul(esize_usize))
+                        .ok_or_else(|| corrupt(name, "gathered element offset overflow"))?;
+                    let end = start
+                        .checked_add(esize_usize)
+                        .ok_or_else(|| corrupt(name, "gathered element end overflow"))?;
+                    let elem = src.get(start..end).ok_or_else(|| {
+                        corrupt(name, "gathered element lies outside the storage member")
+                    })?;
+                    gathered.extend_from_slice(elem);
+                }
+                if gathered.len() as u64 != byte_len {
+                    return Err(corrupt(name, "gathered byte length mismatch"));
+                }
+                extras.vecs.push(gathered);
+                (extras.vecs.len(), (0, byte_len))
+            }
         };
         let idx = entries.len();
         index.insert(name.clone(), idx);
@@ -987,11 +1266,23 @@ fn open_torch_file(path: &Path) -> Result<TorchBinFile, FormatError> {
     }
 
     let archive_backing = archive.into_backing();
-    let mut buffers = Vec::with_capacity(1 + extras.vecs.len());
-    buffers.push(archive_backing);
-    for v in extras.vecs {
-        buffers.push(Backing::from_vec(v));
+    let mut buffers = if mode == OpenMode::Materialize {
+        Vec::with_capacity(1 + extras.vecs.len())
+    } else {
+        Vec::new()
+    };
+    if mode == OpenMode::Materialize {
+        buffers.push(archive_backing);
+        for v in extras.vecs {
+            buffers.push(Backing::from_vec(v));
+        }
     }
+    let materialized_bytes = decompressed_bytes
+        .checked_add(gathered_bytes)
+        .ok_or_else(|| FormatError::Limits {
+            what: "materialized byte count".into(),
+            limit: u64::MAX,
+        })?;
     Ok(TorchBinFile {
         path: path.to_path_buf(),
         file_len,
@@ -999,6 +1290,8 @@ fn open_torch_file(path: &Path) -> Result<TorchBinFile, FormatError> {
         entries,
         index,
         tensor_bytes,
+        decompressed_bytes,
+        gathered_bytes,
         materialized_bytes,
         warnings: parsed.warnings,
     })
