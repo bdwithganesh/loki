@@ -174,6 +174,11 @@ impl KvCache {
                     v_scales: vec![0.0f32; scales_len],
                 }
             }
+            KvCacheType::F32 => {
+                return Err(EngineError::UnsupportedFeature(
+                    "f32 KV cache is only implemented by the dedicated qwen4exp/mimo2 CPU runners; use --kv-type f16 or int8 for standard models".into(),
+                ));
+            }
         };
         Ok(Self {
             capacity,
@@ -237,6 +242,7 @@ impl KvCache {
             KvCacheType::Int8 => k
                 .checked_add(v)?
                 .checked_add(rows.checked_mul(self.n_head_kv)?.checked_mul(8)?),
+            KvCacheType::F32 => k.checked_mul(4)?.checked_add(v.checked_mul(4)?),
         }
     }
 

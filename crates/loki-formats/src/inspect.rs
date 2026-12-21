@@ -140,6 +140,7 @@ const GGUF_SUPPORTED_ARCHS: &[&str] = &[
     "qwen3moe",
     "mixtral",
     "qwen4exp",
+    "mimo2",
     "minimaxm31_sakura",
 ];
 
