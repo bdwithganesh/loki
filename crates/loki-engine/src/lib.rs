@@ -1,5 +1,7 @@
 //! Loki inference engine: GGUF model loading, CPU forward pass, sampling, chat.
 
+#![cfg_attr(not(feature = "gpu"), allow(dead_code))]
+
 pub mod chat;
 pub mod config;
 mod cpu_moe;

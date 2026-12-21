@@ -166,7 +166,7 @@ vectors loaded, but never executed; `ModelInfo.warnings` reports this on load. A
 | Component | Per slot |
 |---|---|
 | Full layers (9) | f32 KV `[pos][4 kv heads][192 + 128]`: 5,120 B/pos/layer = **45 KiB per token** across 9 layers; grows lazily with `pos`, bounded by capacity |
-| Sliding layers (39) | fixed f32 ring `129 rows x 8 kv heads x (192 + 128)` per layer = 1,320,960 B/layer x 39 = **49.1 MiB fixed** |
+| Sliding layers (39) | f32 ring `min(capacity, 129) rows x 8 kv heads x (192 + 128)` per layer = 1,320,960 B/layer x 39 = **49.1 MiB fixed** once capacity >= 129; smaller contexts allocate only `capacity` rows (matching the reported formula) |
 | At capacity 8192 | 377.5 MB full KV + 51.5 MB rings = **429.0 MB (409 MiB) per slot** |
 
 NextN blocks allocate no state. `loki info`/`/props` report the estimate

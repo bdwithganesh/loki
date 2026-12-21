@@ -24,7 +24,8 @@ use wgpu::util::DeviceExt;
 use crate::config::{KvCacheType, MoeFastPath};
 use crate::mimo2::config::Mimo2Config;
 use crate::mimo2::ops::{moe_route, rope_inv_freq};
-use crate::mimo2::runner::Mimo2Runner;
+use crate::mimo2::runner::{validate_runner_config, Mimo2Runner};
+use crate::mimo2::Mimo2GpuSummary;
 use crate::planner::{budget_bytes_from_mib, DEFAULT_VRAM_BUDGET_MIB, MIB, VRAM_HEADROOM_PERCENT};
 use crate::EngineError;
 
@@ -40,24 +41,101 @@ fn align_up_u64(n: u64, align: u64) -> u64 {
     }
 }
 
-/// Static GPU/hybrid layout summary reported in `ModelInfo.mimo2_gpu`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Mimo2GpuSummary {
-    /// `"gpu"` (all text layers on GPU) or `"hybrid"` (GPU prefix + CPU tail).
-    pub backend: String,
-    pub adapter: String,
-    pub gpu_layers: usize,
-    pub cpu_layers: usize,
-    pub kv_bytes_gpu: usize,
-    pub kv_bytes_cpu: usize,
-    pub dense_weight_bytes: u64,
-    pub expert_format: String,
-    pub expert_cache_slots: u32,
-    pub expert_cache_slot_bytes: u64,
-    pub expert_cache_bytes: u64,
-    pub expert_cache_shards: u32,
-    pub vram_budget_mib: u64,
-    pub prefetch: bool,
+/// Optional tuning knobs for the public GPU/hybrid runners.
+#[derive(Debug, Clone, Copy)]
+pub struct Mimo2GpuOptions {
+    pub vram_budget_mib: Option<u64>,
+    pub expert_cache_mib: Option<u64>,
+    pub fast_path: MoeFastPath,
+    /// Test/tuning cap on VRAM expert-cache slots (0 = no cache).
+    pub max_cache_slots: Option<u32>,
+    /// Test/tuning cap on slots per cache shard.
+    pub shard_slot_limit: Option<u32>,
+}
+
+impl Default for Mimo2GpuOptions {
+    fn default() -> Self {
+        Self {
+            vram_budget_mib: None,
+            expert_cache_mib: None,
+            fast_path: MoeFastPath::Auto,
+            max_cache_slots: None,
+            shard_slot_limit: None,
+        }
+    }
+}
+
+/// Exact per-layer f32 KV bytes for `capacity` positions: full layers reserve
+/// `capacity` rows, sliding layers reserve `min(capacity, swa_span)` rows (both
+/// the CPU `SlotState` and the GPU KV buffer use this same formula).
+pub(crate) fn mimo2_kv_layer_bytes(cfg: &Mimo2Config, layer: usize, capacity: usize) -> u64 {
+    let rows = if cfg.is_swa(layer) {
+        capacity.min(cfg.swa_span) as u64
+    } else {
+        capacity as u64
+    };
+    rows.saturating_mul(cfg.kv_heads(layer) as u64)
+        .saturating_mul((cfg.head_dim + cfg.v_head_dim) as u64)
+        .saturating_mul(4)
+}
+
+/// Exact f32 KV bytes for text layers `start_layer..end_layer`.
+pub(crate) fn mimo2_kv_layers_bytes(
+    cfg: &Mimo2Config,
+    capacity: usize,
+    start_layer: usize,
+    end_layer: usize,
+) -> u64 {
+    let start = start_layer.min(cfg.text_layers);
+    let end = end_layer.min(cfg.text_layers).max(start);
+    let mut total = 0u64;
+    for layer in start..end {
+        total = total.saturating_add(mimo2_kv_layer_bytes(cfg, layer, capacity));
+    }
+    total
+}
+
+/// Exact float count of the aux buffer (norms/sinks/router biases/inv freqs).
+fn aux_float_count(cfg: &Mimo2Config, layers: usize) -> Result<u64, EngineError> {
+    let layers = layers.min(cfg.text_layers);
+    let mut total = 0u64;
+    for layer in 0..layers {
+        total = total
+            .checked_add(2 * cfg.n_embd as u64)
+            .ok_or_else(|| gpu_err("aux layout overflow"))?;
+        if cfg.is_swa(layer) {
+            total = total
+                .checked_add(cfg.n_head as u64)
+                .ok_or_else(|| gpu_err("aux layout overflow"))?;
+        }
+        if cfg.is_moe(layer) {
+            total = total
+                .checked_add(cfg.n_expert as u64)
+                .ok_or_else(|| gpu_err("aux layout overflow"))?;
+        }
+    }
+    total = total
+        .checked_add(cfg.n_embd as u64)
+        .and_then(|v| v.checked_add(cfg.rope_dim as u64))
+        .ok_or_else(|| gpu_err("aux layout overflow"))?;
+    Ok(total)
+}
+
+/// Validate a storage-buffer allocation against device limits (pure helper
+/// used by both the runtime allocator and tests).
+fn check_storage_size(
+    label: &str,
+    size: u64,
+    max_buffer: u64,
+    max_binding: u64,
+) -> Result<(), String> {
+    let limit = max_buffer.min(max_binding);
+    if size > limit {
+        return Err(format!(
+            "{label} needs {size} bytes, above the device storage buffer limit {limit} bytes (max_buffer_size {max_buffer}, max_storage_buffer_binding_size {max_binding})"
+        ));
+    }
+    Ok(())
 }
 
 /// Runtime routed-expert cache counters.
@@ -370,12 +448,7 @@ fn make_storage(
     let limits = device.limits();
     let max_buffer = limits.max_buffer_size;
     let max_binding = limits.max_storage_buffer_binding_size as u64;
-    if size > max_buffer {
-        return Err(gpu_err(format!(
-            "{label} needs {size} bytes, above the device max buffer size {max_buffer}"
-        )));
-    }
-    let _ = max_binding;
+    check_storage_size(label, size, max_buffer, max_binding).map_err(gpu_err)?;
     Ok(device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
         size: size.max(4),
@@ -750,10 +823,18 @@ fn upload_matrix(
         )));
     }
     let bytes = gguf.tensor_bytes(name)?;
-    let padded = align_up_u64(bytes.len() as u64, 4);
+    let padded = align_up_u64(bytes.len() as u64, 4).max(4);
+    let limits = device.limits();
+    check_storage_size(
+        name,
+        padded,
+        limits.max_buffer_size,
+        limits.max_storage_buffer_binding_size as u64,
+    )
+    .map_err(gpu_err)?;
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(name),
-        size: padded.max(4),
+        size: padded,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
@@ -821,6 +902,7 @@ fn build_aux(gguf: &GgufFile, cfg: &Mimo2Config, layers: usize) -> Result<AuxLay
         }
         if cfg.is_moe(layer) {
             let b = read(&format!("{p}exp_probs_b.bias"), cfg.n_expert)?;
+            let _ = push(&b);
             bias_host.push(Some(b));
         } else {
             bias_host.push(None);
@@ -847,6 +929,7 @@ fn build_aux(gguf: &GgufFile, cfg: &Mimo2Config, layers: usize) -> Result<AuxLay
 // Expert metadata, slot layout, cache
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 #[allow(dead_code)]
 struct ExpertLayerMeta {
     gate_name: String,
@@ -1039,12 +1122,6 @@ fn raw_slot_layout(
     }))
 }
 
-#[derive(Clone, Copy, Debug)]
-enum SlotDecision {
-    Hit(u32),
-    Miss(Option<u32>),
-}
-
 struct ExpertCache {
     slots: Vec<Option<u32>>,
     key_map: HashMap<u32, u32>,
@@ -1101,18 +1178,32 @@ impl ExpertCache {
         (shard as u32, global - self.shard_offsets[shard])
     }
 
-    fn acquire(&mut self, key: u32) -> SlotDecision {
+    /// Read-only lookup used before host staging; does not touch LRU state or
+    /// publish a missing key.
+    fn lookup_hit(&self, key: u32) -> Option<u32> {
+        self.key_map.get(&key).copied()
+    }
+
+    /// Refresh the LRU stamp of an existing key and return its slot.
+    fn touch_key(&mut self, key: u32) -> Option<u32> {
+        let slot = *self.key_map.get(&key)?;
+        self.last_used[slot as usize] = self.clock;
+        self.clock = self.clock.wrapping_add(1);
+        Some(slot)
+    }
+
+    /// Publish a miss after its host staging data is ready; returns the
+    /// global slot (or the existing slot if a duplicate key was committed
+    /// earlier in the same layer). Returns `None` when no cache slots exist.
+    fn commit_miss(&mut self, key: u32) -> Option<u32> {
         if self.slots.is_empty() {
-            self.misses += 1;
-            return SlotDecision::Miss(None);
+            return None;
         }
         if let Some(&slot) = self.key_map.get(&key) {
             self.last_used[slot as usize] = self.clock;
             self.clock = self.clock.wrapping_add(1);
-            self.hits += 1;
-            return SlotDecision::Hit(slot);
+            return Some(slot);
         }
-        self.misses += 1;
         let mut victim: Option<u32> = None;
         for (i, slot) in self.slots.iter().enumerate() {
             if slot.is_none() {
@@ -1135,12 +1226,12 @@ impl ExpertCache {
             }
             victim = Some(best);
         }
-        let slot = victim.unwrap_or(0);
+        let slot = victim?;
         self.slots[slot as usize] = Some(key);
         self.key_map.insert(key, slot);
         self.last_used[slot as usize] = self.clock;
         self.clock = self.clock.wrapping_add(1);
-        SlotDecision::Miss(Some(slot))
+        Some(slot)
     }
 
     fn stats(&self) -> Mimo2ExpertCacheStats {
@@ -1214,12 +1305,16 @@ impl Mimo2GpuShared {
         gguf: Arc<GgufFile>,
         cfg: Mimo2Config,
         capacity: usize,
+        slots: usize,
         layers: usize,
         budget_mib: u64,
         expert_cache_mib: Option<u64>,
         prefetch: bool,
         cpu_kv_bytes: usize,
+        max_cache_slots: Option<u32>,
+        shard_slot_limit: Option<u32>,
     ) -> Result<Arc<Self>, EngineError> {
+        validate_runner_config(&cfg)?;
         if capacity == 0 {
             return Err(gpu_err("context capacity must be positive"));
         }
@@ -1229,6 +1324,7 @@ impl Mimo2GpuShared {
                 cfg.text_layers
             )));
         }
+        let slots = slots.max(1);
         let budget_bytes = budget_bytes_from_mib(budget_mib)?;
         let allowed = budget_bytes
             .saturating_mul(100)
@@ -1255,6 +1351,9 @@ impl Mimo2GpuShared {
         let pipelines = build_pipelines(&device, &layouts);
 
         let aux_layout = build_aux(&gguf, &cfg, layers)?;
+        if aux_layout.values.len() as u64 != aux_float_count(&cfg, layers)? {
+            return Err(gpu_err("aux layout float count mismatch"));
+        }
         let aux = make_storage(
             &device,
             "mimo2-aux",
@@ -1318,7 +1417,7 @@ impl Mimo2GpuShared {
             let k_row = kv_heads * cfg.head_dim as u32;
             let v_row = kv_heads * cfg.v_head_dim as u32;
             let rows = if cfg.is_swa(layer) {
-                cfg.swa_span as u32
+                capacity.min(cfg.swa_span) as u32
             } else {
                 capacity as u32
             };
@@ -1338,18 +1437,25 @@ impl Mimo2GpuShared {
             kv_info.push((k_off, v_off, k_row, v_row, rows));
         }
         let kv_total_floats = kv_cur;
-        let kv_bytes_gpu = kv_total_floats as u64 * 4;
+        let kv_bytes_gpu_slot = kv_total_floats as u64 * 4;
+        let kv_bytes_gpu = usize::try_from(kv_bytes_gpu_slot)
+            .map_err(|_| gpu_err("mimo2 GPU KV cache size overflow"))?;
         let max_buffer = limits.max_buffer_size;
         let max_binding = limits.max_storage_buffer_binding_size as u64;
-        if kv_bytes_gpu > max_buffer || kv_bytes_gpu > max_binding {
+        if kv_bytes_gpu_slot > max_buffer || kv_bytes_gpu_slot > max_binding {
             return Err(gpu_err(format!(
-                "mimo2 GPU KV cache needs {} MiB for context {} and {} GPU layers, above device buffer limit {} MiB; lower --ctx-size",
-                kv_bytes_gpu / MIB,
+                "mimo2 GPU KV cache needs {} MiB per slot for context {} and {} GPU layers, above device buffer limit {} MiB; lower --ctx-size",
+                kv_bytes_gpu_slot / MIB,
                 capacity,
                 layers,
                 (max_buffer.min(max_binding)) / MIB
             )));
         }
+        let kv_bytes_gpu_total_u64 = kv_bytes_gpu_slot
+            .checked_mul(slots as u64)
+            .ok_or_else(|| gpu_err("mimo2 GPU KV cache slot total overflow"))?;
+        let kv_bytes_gpu_total = usize::try_from(kv_bytes_gpu_total_u64)
+            .map_err(|_| gpu_err("mimo2 GPU KV cache slot total overflow"))?;
 
         // Expert slot layout / cache budget.
         let raw_layout = raw_slot_layout(&gguf, &cfg, layers)?;
@@ -1407,15 +1513,15 @@ impl Mimo2GpuShared {
             + 2 * MIB;
         let fixed_total = dense_weight_bytes
             .saturating_add(fixed_f32_expert)
-            .saturating_add(kv_bytes_gpu)
+            .saturating_add(kv_bytes_gpu_total_u64)
             .saturating_add(fixed_other);
         if fixed_total > allowed {
             return Err(gpu_err(format!(
-                "mimo2 GPU layers {layers}/{} need about {} MiB (weights {} MiB, KV {} MiB, scratch {} MiB) which exceeds the {} MiB VRAM budget after {:.0}% headroom; lower --ctx-size, lower --gpu-layers, or raise --vram-budget-mib",
+                "mimo2 GPU layers {layers}/{} x {slots} slot(s) need about {} MiB (weights {} MiB, KV {} MiB, scratch {} MiB) which exceeds the {} MiB VRAM budget after {:.0}% headroom; lower --ctx-size, lower --gpu-layers, lower --max-slots, or raise --vram-budget-mib",
                 cfg.text_layers,
                 fixed_total.div_ceil(MIB),
                 (dense_weight_bytes + fixed_f32_expert).div_ceil(MIB),
-                kv_bytes_gpu.div_ceil(MIB),
+                kv_bytes_gpu_total_u64.div_ceil(MIB),
                 fixed_other.div_ceil(MIB),
                 budget_mib,
                 VRAM_HEADROOM_PERCENT
@@ -1423,7 +1529,8 @@ impl Mimo2GpuShared {
         }
 
         let total_keys = raw_layout.as_ref().map(|l| l.total_keys).unwrap_or(0);
-        let (planned_slots, requested_cache_bytes) = match expert_cache_mib {
+        let topk_u32 = topk as u32;
+        let mut planned_slots = match expert_cache_mib {
             Some(mib) => {
                 let bytes = mib
                     .checked_mul(MIB)
@@ -1433,43 +1540,66 @@ impl Mimo2GpuShared {
                         "--moe-expert-cache-mib {mib} requested but these GPU layers contain no raw-cached MoE experts"
                     )));
                 }
-                let slots = if slot_bytes == 0 {
+                if mib > 0 && bytes > allowed.saturating_sub(fixed_total) {
+                    return Err(gpu_err(format!(
+                        "mimo2 VRAM budget {} MiB is too small for fixed allocations ({} MiB) plus requested expert cache ({} MiB) after headroom; reduce --moe-expert-cache-mib or raise --vram-budget-mib",
+                        budget_mib,
+                        fixed_total.div_ceil(MIB),
+                        bytes.div_ceil(MIB)
+                    )));
+                }
+                if slot_bytes == 0 {
                     0
                 } else {
                     (bytes / slot_bytes).min(total_keys as u64) as u32
-                };
-                if mib > 0 && slots == 0 {
-                    return Err(gpu_err(format!(
-                        "--moe-expert-cache-mib {mib} MiB is smaller than one expert slot ({:.2} MiB)",
-                        slot_bytes as f64 / MIB as f64
-                    )));
                 }
-                (slots, slots as u64 * slot_bytes)
             }
             None => {
                 if slot_bytes == 0 || total_keys == 0 {
-                    (0, 0)
+                    0
                 } else {
                     let leftover = allowed.saturating_sub(fixed_total);
-                    let slots = (leftover / slot_bytes).min(total_keys as u64) as u32;
-                    (slots, slots as u64 * slot_bytes)
+                    (leftover / slot_bytes).min(total_keys as u64) as u32
                 }
             }
         };
-        if fixed_total.saturating_add(requested_cache_bytes) > allowed {
+        if let Some(cap) = max_cache_slots {
+            planned_slots = planned_slots.min(cap);
+        }
+        if planned_slots > 0 && planned_slots < topk_u32 {
+            if expert_cache_mib.is_some() {
+                return Err(gpu_err(format!(
+                    "mimo2 expert cache needs at least one top-k wave ({topk_u32} slots); the budget/cap allows only {planned_slots} slot(s)"
+                )));
+            }
+            planned_slots = 0;
+        }
+        let actual_cache_bytes: u64 = planned_slots as u64 * slot_bytes;
+        if let Some(mib) = expert_cache_mib {
+            if mib > 0 && planned_slots == 0 {
+                return Err(gpu_err(format!(
+                    "--moe-expert-cache-mib {mib} MiB is smaller than one expert slot ({:.2} MiB)",
+                    slot_bytes as f64 / MIB as f64
+                )));
+            }
+        }
+        if fixed_total.saturating_add(actual_cache_bytes) > allowed {
             return Err(gpu_err(format!(
                 "mimo2 VRAM budget {} MiB is too small for fixed allocations ({} MiB) plus requested expert cache ({} MiB) after headroom; reduce --moe-expert-cache-mib or raise --vram-budget-mib",
                 budget_mib,
                 fixed_total.div_ceil(MIB),
-                requested_cache_bytes.div_ceil(MIB)
+                actual_cache_bytes.div_ceil(MIB)
             )));
         }
-        let shard_cap = if slot_bytes > 0 {
+        let mut shard_cap = if slot_bytes > 0 {
             let limit = max_buffer.min(max_binding);
             (limit / slot_bytes).max(1) as u32
         } else {
             1
         };
+        if let Some(limit) = shard_slot_limit {
+            shard_cap = shard_cap.min(limit.max(1));
+        }
         let mut shard_slots: Vec<u32> = Vec::new();
         let mut left = planned_slots;
         while left > 0 {
@@ -1477,7 +1607,6 @@ impl Mimo2GpuShared {
             shard_slots.push(take);
             left -= take;
         }
-        let actual_cache_bytes: u64 = planned_slots as u64 * slot_bytes;
 
         // Upload dense matrices and build layer structures.
         let embed_mat = upload_matrix(&device, &queue, &gguf, "token_embd.weight")?;
@@ -2299,7 +2428,9 @@ impl Mimo2GpuShared {
             adapter: adapter_label.clone(),
             gpu_layers: layers,
             cpu_layers: cfg.text_layers - layers,
-            kv_bytes_gpu: kv_bytes_gpu as usize,
+            slots,
+            kv_bytes_gpu,
+            kv_bytes_gpu_total,
             kv_bytes_cpu: cpu_kv_bytes,
             dense_weight_bytes: dense_weight_bytes + fixed_f32_expert,
             expert_format,
@@ -2343,7 +2474,7 @@ impl Mimo2GpuShared {
                 readback_elems,
             }),
             kv_total_floats,
-            kv_bytes_gpu: kv_bytes_gpu as usize,
+            kv_bytes_gpu,
             dense_weight_bytes: dense_weight_bytes + fixed_f32_expert,
             budget_mib,
             prefetch,
@@ -2374,6 +2505,9 @@ impl Mimo2GpuShared {
             ));
         } else if s.expert_cache_slot_bytes > 0 {
             label.push_str(", expert cache disabled (streaming)");
+        }
+        if s.slots > 1 {
+            label.push_str(&format!(", {} engine slots", s.slots));
         }
         label.push_str(&format!(", vram budget {} MiB", s.vram_budget_mib));
         if s.prefetch {
@@ -2535,17 +2669,46 @@ impl Mimo2GpuRunner {
         vram_budget_mib: Option<u64>,
         expert_cache_mib: Option<u64>,
     ) -> Result<Self, EngineError> {
-        let budget_mib = vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB);
-        let layers = gpu_layers.min(cfg.text_layers);
+        Self::new_with_options(
+            gguf,
+            cfg,
+            capacity,
+            gpu_layers,
+            Mimo2GpuOptions {
+                vram_budget_mib,
+                expert_cache_mib,
+                ..Mimo2GpuOptions::default()
+            },
+        )
+    }
+
+    pub fn new_with_options(
+        gguf: Arc<GgufFile>,
+        cfg: Mimo2Config,
+        capacity: usize,
+        gpu_layers: usize,
+        options: Mimo2GpuOptions,
+    ) -> Result<Self, EngineError> {
+        if gpu_layers == 0 || gpu_layers > cfg.text_layers {
+            return Err(gpu_err(format!(
+                "GPU layer count {gpu_layers} is outside 1..={}",
+                cfg.text_layers
+            )));
+        }
+        let budget_mib = options.vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB);
+        let prefetch = options.fast_path != MoeFastPath::Off;
         let shared = Mimo2GpuShared::new(
             gguf,
             cfg,
             capacity,
-            layers,
+            1,
+            gpu_layers,
             budget_mib,
-            expert_cache_mib,
-            true,
+            options.expert_cache_mib,
+            prefetch,
             0,
+            options.max_cache_slots,
+            options.shard_slot_limit,
         )?;
         shared.create_runner()
     }
@@ -2610,6 +2773,13 @@ impl Mimo2GpuRunner {
 
     pub fn kv_bytes(&self) -> usize {
         self.shared.kv_bytes_gpu
+    }
+
+    /// Exact per-slot GPU KV bytes at `capacity` positions (matches the CPU
+    /// `state_bytes_at` formula and the GPU allocation).
+    pub fn kv_bytes_at(&self, capacity: usize) -> usize {
+        let bytes = mimo2_kv_layers_bytes(&self.shared.cfg, capacity, 0, self.shared.layers);
+        usize::try_from(bytes).unwrap_or(usize::MAX)
     }
 
     pub fn logits(&self) -> &[f32] {
@@ -2693,6 +2863,11 @@ impl Mimo2GpuRunner {
     /// state after layer `layers - 1` (used for the hybrid CPU tail and for
     /// partial GPU runners).
     pub fn forward_hidden(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, EngineError> {
+        if self.layers == self.shared.cfg.text_layers {
+            return Err(gpu_err(
+                "full mimo2 GPU runner produces logits; use forward_token or Mimo2HybridRunner for hidden states",
+            ));
+        }
         if pos != self.pos {
             return Err(gpu_err(format!(
                 "position mismatch: expected {pos}, runner is at {}",
@@ -2700,7 +2875,7 @@ impl Mimo2GpuRunner {
             )));
         }
         let hidden = self.forward_gpu_inner(token, pos, false)?;
-        Ok(hidden.unwrap_or_default())
+        hidden.ok_or_else(|| gpu_err("partial mimo2 GPU runner did not return a hidden state"))
     }
 
     fn forward_gpu_inner(
@@ -3032,97 +3207,82 @@ impl Mimo2GpuRunner {
         let topk = top_idx.len();
         let n_expert = cfg.n_expert as u32;
 
-        let mut decisions: Vec<(usize, SlotDecision)> = Vec::with_capacity(topk);
-        for (rank, &expert) in top_idx.iter().enumerate() {
+        let mut keys: Vec<u32> = Vec::with_capacity(topk);
+        for &expert in top_idx {
             let key = (layer as u32)
                 .checked_mul(n_expert)
                 .and_then(|v| v.checked_add(expert as u32))
                 .ok_or_else(|| gpu_err("expert cache key overflow"))?;
-            let decision = exec.cache.acquire(key);
-            decisions.push((rank, decision));
+            keys.push(key);
         }
+        // Read-only cache lookup; misses are not published until host staging
+        // succeeds (a staging error leaves the LRU/cache untouched).
+        let initial_hits: Vec<Option<u32>> =
+            keys.iter().map(|&key| exec.cache.lookup_hit(key)).collect();
 
-        // Host-materialization of misses into the reuse staging slab. The
-        // default fast path fan-outs across the selected experts on rayon so
-        // NVMe/page-fault latency overlaps; --moe-fast-path off fills serially.
-        if !exec.staging.is_empty() {
-            let gguf = &shared.gguf;
-            let staging = &mut exec.staging;
-            if shared.prefetch {
-                use rayon::prelude::*;
-                let trio = (
-                    meta.gate_name.as_str(),
-                    meta.up_name.as_str(),
-                    meta.down_name.as_str(),
-                );
-                let results: Result<Vec<()>, EngineError> = staging
-                    .par_chunks_mut(slot_bytes as usize)
-                    .take(topk)
-                    .enumerate()
-                    .map(|(rank, chunk)| match decisions[rank].1 {
-                        SlotDecision::Hit(_) => Ok(()),
-                        SlotDecision::Miss(_) => {
-                            let expert = top_idx[rank];
-                            let gate_bytes = gguf.tensor_bytes(trio.0)?;
-                            let up_bytes = gguf.tensor_bytes(trio.1)?;
-                            let down_bytes = gguf.tensor_bytes(trio.2)?;
-                            pack_expert_slot(chunk, meta, expert, gate_bytes, up_bytes, down_bytes)
-                        }
-                    })
-                    .collect();
-                results?;
-            } else {
-                let gate_bytes = gguf.tensor_bytes(&meta.gate_name)?;
-                let up_bytes = gguf.tensor_bytes(&meta.up_name)?;
-                let down_bytes = gguf.tensor_bytes(&meta.down_name)?;
-                for (rank, chunk) in staging
-                    .chunks_mut(slot_bytes as usize)
-                    .take(topk)
-                    .enumerate()
-                {
-                    if matches!(decisions[rank].1, SlotDecision::Miss(_)) {
-                        pack_expert_slot(
-                            chunk,
-                            meta,
-                            top_idx[rank],
-                            gate_bytes,
-                            up_bytes,
-                            down_bytes,
-                        )?;
-                    }
+        stage_missing_experts(
+            &shared.gguf,
+            meta,
+            top_idx,
+            &initial_hits,
+            &mut exec.staging,
+            slot_bytes,
+            shared.prefetch,
+        )?;
+
+        // Staging succeeded: touch hits first (protecting them from this
+        // layer's own miss insertions) and then publish misses/evictions.
+        let mut hit_now = vec![false; topk];
+        let mut slots_for_rank = vec![0u32; topk];
+        let mut hit_count = 0u64;
+        for rank in 0..topk {
+            if initial_hits[rank].is_some() {
+                let slot = exec
+                    .cache
+                    .touch_key(keys[rank])
+                    .ok_or_else(|| gpu_err("expert cache entry disappeared"))?;
+                slots_for_rank[rank] = slot;
+                hit_now[rank] = true;
+                hit_count += 1;
+            }
+        }
+        let mut miss_count = 0u64;
+        for rank in 0..topk {
+            if !hit_now[rank] {
+                miss_count += 1;
+                if let Some(slot) = exec.cache.commit_miss(keys[rank]) {
+                    slots_for_rank[rank] = slot;
                 }
             }
         }
+        exec.cache.hits += hit_count;
+        exec.cache.misses += miss_count;
 
-        let mut miss_count = 0u64;
         // Upload misses, encode cache <-> active copies.
-        for &(rank, decision) in &decisions {
-            match decision {
-                SlotDecision::Hit(global_slot) => {
-                    let (shard, local) = exec.cache.location(global_slot);
+        let cache_enabled = exec.cache.total_slots() > 0;
+        for rank in 0..topk {
+            if hit_now[rank] {
+                let (shard, local) = exec.cache.location(slots_for_rank[rank]);
+                encoder.copy_buffer_to_buffer(
+                    &raw.shards[shard as usize],
+                    local as u64 * slot_bytes,
+                    &raw.active,
+                    rank as u64 * slot_bytes,
+                    slot_bytes,
+                );
+            } else {
+                let chunk =
+                    &exec.staging[rank * slot_bytes as usize..(rank + 1) * slot_bytes as usize];
+                queue.write_buffer(&raw.active, rank as u64 * slot_bytes, chunk);
+                if cache_enabled {
+                    let (shard, local) = exec.cache.location(slots_for_rank[rank]);
                     encoder.copy_buffer_to_buffer(
-                        &raw.shards[shard as usize],
-                        local as u64 * slot_bytes,
                         &raw.active,
                         rank as u64 * slot_bytes,
+                        &raw.shards[shard as usize],
+                        local as u64 * slot_bytes,
                         slot_bytes,
                     );
-                }
-                SlotDecision::Miss(cache_slot) => {
-                    let chunk =
-                        &exec.staging[rank * slot_bytes as usize..(rank + 1) * slot_bytes as usize];
-                    queue.write_buffer(&raw.active, rank as u64 * slot_bytes, chunk);
-                    miss_count += 1;
-                    if let Some(global_slot) = cache_slot {
-                        let (shard, local) = exec.cache.location(global_slot);
-                        encoder.copy_buffer_to_buffer(
-                            &raw.active,
-                            rank as u64 * slot_bytes,
-                            &raw.shards[shard as usize],
-                            local as u64 * slot_bytes,
-                            slot_bytes,
-                        );
-                    }
                 }
             }
         }
@@ -3228,6 +3388,69 @@ fn read_act_f32(
     Ok(result)
 }
 
+/// Host-materialize the missed experts of one routed wave into `staging`.
+/// Pure with respect to the expert cache: callers publish/evict cache
+/// entries only after this returns `Ok`.
+fn stage_missing_experts(
+    gguf: &GgufFile,
+    meta: &ExpertLayerMeta,
+    top_idx: &[usize],
+    initial_hits: &[Option<u32>],
+    staging: &mut [u8],
+    slot_bytes: u64,
+    prefetch: bool,
+) -> Result<(), EngineError> {
+    let topk = top_idx.len();
+    if staging.is_empty() {
+        if initial_hits.iter().any(|hit| hit.is_none()) {
+            return Err(gpu_err("expert staging buffer is missing for a cache miss"));
+        }
+        return Ok(());
+    }
+    let stride = slot_bytes as usize;
+    if staging.len() < topk.saturating_mul(stride) {
+        return Err(gpu_err(format!(
+            "expert staging slab has {} bytes, needs {} for {topk} slots",
+            staging.len(),
+            topk.saturating_mul(stride)
+        )));
+    }
+    if prefetch {
+        use rayon::prelude::*;
+        let trio = (
+            meta.gate_name.as_str(),
+            meta.up_name.as_str(),
+            meta.down_name.as_str(),
+        );
+        let results: Result<Vec<()>, EngineError> = staging
+            .par_chunks_mut(stride)
+            .take(topk)
+            .enumerate()
+            .map(|(rank, chunk)| match initial_hits[rank] {
+                Some(_) => Ok(()),
+                None => {
+                    let expert = top_idx[rank];
+                    let gate_bytes = gguf.tensor_bytes(trio.0)?;
+                    let up_bytes = gguf.tensor_bytes(trio.1)?;
+                    let down_bytes = gguf.tensor_bytes(trio.2)?;
+                    pack_expert_slot(chunk, meta, expert, gate_bytes, up_bytes, down_bytes)
+                }
+            })
+            .collect();
+        results?;
+    } else {
+        let gate_bytes = gguf.tensor_bytes(&meta.gate_name)?;
+        let up_bytes = gguf.tensor_bytes(&meta.up_name)?;
+        let down_bytes = gguf.tensor_bytes(&meta.down_name)?;
+        for (rank, chunk) in staging.chunks_mut(stride).take(topk).enumerate() {
+            if initial_hits[rank].is_none() {
+                pack_expert_slot(chunk, meta, top_idx[rank], gate_bytes, up_bytes, down_bytes)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pack_expert_slot(
     dst: &mut [u8],
@@ -3316,21 +3539,38 @@ pub(crate) fn plan_mimo2_gpu_prefix_layers(
     gguf: &GgufFile,
     cfg: &Mimo2Config,
     capacity: usize,
+    slots: usize,
     budget_mib: u64,
+    explicit_cache_bytes: Option<u64>,
+    kv_buffer_limit: u64,
 ) -> Result<usize, EngineError> {
+    let slots = slots.max(1);
     let budget_bytes = budget_bytes_from_mib(budget_mib)?;
     let allowed = budget_bytes
         .saturating_mul(100)
         .checked_div(100 + VRAM_HEADROOM_PERCENT)
         .unwrap_or(0);
     for layers in (1..=cfg.text_layers).rev() {
-        let bytes = match estimate_fixed_bytes(gguf, cfg, capacity, layers) {
-            Ok(b) => b,
-            Err(_) => continue,
-        };
-        if bytes <= allowed {
+        let kv_per_slot = mimo2_kv_layers_bytes(cfg, capacity, 0, layers);
+        if kv_per_slot > kv_buffer_limit {
+            continue;
+        }
+        let bytes = estimate_fixed_bytes(gguf, cfg, capacity, slots, layers)?;
+        let total = bytes.saturating_add(explicit_cache_bytes.unwrap_or(0));
+        if total <= allowed {
             return Ok(layers);
         }
+    }
+    if let Some(cache_bytes) = explicit_cache_bytes {
+        return Err(gpu_err(format!(
+            "mimo2 auto GPU planner: no 1..={} layer prefix fits the {} MiB VRAM budget (after {}% headroom, {} slot(s), KV binding limit {} MiB) with the requested expert cache ({} MiB); lower --ctx-size/--moe-expert-cache-mib, use --gpu-layers 0, or raise --vram-budget-mib",
+            cfg.text_layers,
+            budget_mib,
+            VRAM_HEADROOM_PERCENT,
+            slots,
+            kv_buffer_limit / MIB,
+            cache_bytes / MIB
+        )));
     }
     Ok(0)
 }
@@ -3339,8 +3579,10 @@ fn estimate_fixed_bytes(
     gguf: &GgufFile,
     cfg: &Mimo2Config,
     capacity: usize,
+    slots: usize,
     layers: usize,
 ) -> Result<u64, EngineError> {
+    let slots = slots.max(1) as u64;
     let mut dense = 0u64;
     dense += tensor_bytes_for(gguf, "token_embd.weight")?;
     if layers == cfg.text_layers {
@@ -3371,27 +3613,10 @@ fn estimate_fixed_bytes(
     let topk = cfg.n_expert_used.max(1);
     let moe_act_bytes = (topk * cfg.n_ff_expert) as u64 * 4;
     let moe_tmp_bytes = (topk * cfg.n_embd) as u64 * 4;
-    let aux_bytes = (layers as u64 * 2 * cfg.n_embd as u64
-        + cfg.n_embd as u64
-        + layers as u64
-            * (if cfg.n_head > cfg.n_expert {
-                cfg.n_head
-            } else {
-                cfg.n_expert
-            }) as u64
-        + cfg.rope_dim as u64)
-        * 4
-        + 4096;
-    let mut kv_bytes = 0u64;
-    for layer in 0..layers {
-        let rows = if cfg.is_swa(layer) {
-            cfg.swa_span as u64
-        } else {
-            capacity as u64
-        };
-        let per_row = cfg.kv_heads(layer) as u64 * (cfg.head_dim + cfg.v_head_dim) as u64 * 4;
-        kv_bytes += rows * per_row;
-    }
+    let aux_bytes = aux_float_count(cfg, layers)?
+        .checked_mul(4)
+        .ok_or_else(|| gpu_err("aux byte estimate overflow"))?;
+    let kv_bytes = mimo2_kv_layers_bytes(cfg, capacity, 0, layers).saturating_mul(slots);
     let raw_layout = raw_slot_layout(gguf, cfg, layers)?;
     let active_bytes = raw_layout
         .as_ref()
@@ -3429,6 +3654,26 @@ impl Mimo2HybridRunner {
         vram_budget_mib: Option<u64>,
         expert_cache_mib: Option<u64>,
     ) -> Result<Self, EngineError> {
+        Self::new_with_options(
+            gguf,
+            cfg,
+            capacity,
+            gpu_layers,
+            Mimo2GpuOptions {
+                vram_budget_mib,
+                expert_cache_mib,
+                ..Mimo2GpuOptions::default()
+            },
+        )
+    }
+
+    pub fn new_with_options(
+        gguf: Arc<GgufFile>,
+        cfg: Mimo2Config,
+        capacity: usize,
+        gpu_layers: usize,
+        options: Mimo2GpuOptions,
+    ) -> Result<Self, EngineError> {
         let split = gpu_layers;
         if split == 0 || split >= cfg.text_layers {
             return Err(gpu_err(format!(
@@ -3436,18 +3681,22 @@ impl Mimo2HybridRunner {
                 cfg.text_layers
             )));
         }
-        let budget_mib = vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB);
+        let budget_mib = options.vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB);
+        let prefetch = options.fast_path != MoeFastPath::Off;
         let cpu = Mimo2Runner::new(Arc::clone(&gguf), cfg.clone(), capacity)?;
         let cpu_kv_bytes = cpu.state_bytes_from_layer(capacity, split);
         let shared = Mimo2GpuShared::new(
             gguf,
             cfg.clone(),
             capacity,
+            1,
             split,
             budget_mib,
-            expert_cache_mib,
-            true,
+            options.expert_cache_mib,
+            prefetch,
             cpu_kv_bytes,
+            options.max_cache_slots,
+            options.shard_slot_limit,
         )?;
         let gpu = shared.create_runner()?;
         Ok(Self {
@@ -3528,7 +3777,22 @@ impl Mimo2HybridRunner {
     }
 
     pub fn kv_bytes(&self) -> usize {
-        self.gpu.kv_bytes() + self.cpu.state_bytes_from_layer(self.capacity, self.split)
+        self.kv_bytes_at(self.capacity)
+    }
+
+    /// Exact per-slot hybrid KV bytes at `capacity`: GPU prefix KV + CPU-tail
+    /// KV (`min(capacity, swa_span)` sliding rings on both tiers).
+    pub fn kv_bytes_at(&self, capacity: usize) -> usize {
+        self.gpu_kv_bytes_at(capacity)
+            .saturating_add(self.cpu_kv_bytes_at(capacity))
+    }
+
+    pub fn gpu_kv_bytes_at(&self, capacity: usize) -> usize {
+        self.gpu.kv_bytes_at(capacity)
+    }
+
+    pub fn cpu_kv_bytes_at(&self, capacity: usize) -> usize {
+        self.cpu.state_bytes_from_layer(capacity, self.split)
     }
 
     pub fn logits(&self) -> &[f32] {
@@ -3571,9 +3835,22 @@ impl Mimo2HybridRunner {
                 capacity: self.capacity,
             });
         }
-        let hidden = self.gpu.forward_hidden(token, pos)?;
-        self.cpu
-            .forward_tail_from_hidden(hidden, token, pos, self.split, need_logits)
+        let hidden = match self.gpu.forward_hidden(token, pos) {
+            Ok(hidden) => hidden,
+            Err(error) => {
+                self.reset();
+                return Err(error);
+            }
+        };
+        if let Err(error) =
+            self.cpu
+                .forward_tail_from_hidden(hidden, token, pos, self.split, need_logits)
+        {
+            // Both tiers must stay in lockstep on a CPU-tail failure.
+            self.reset();
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn forward_token(&mut self, token: u32, pos: usize) -> Result<&[f32], EngineError> {
@@ -3627,19 +3904,47 @@ impl Mimo2HybridRunner {
 }
 
 // Re-export helpers used by engine integration.
+pub(crate) fn mimo2_gpu_storage_limit() -> Result<u64, EngineError> {
+    #[cfg(test)]
+    {
+        let (_, device, _) = crate::gpu::test_shared_device().map_err(gpu_err)?;
+        let limits = device.limits();
+        return Ok(limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size as u64));
+    }
+    #[cfg(not(test))]
+    {
+        crate::gpu::adapter_storage_limit().map_err(gpu_err)
+    }
+}
+
 pub(crate) fn mimo2_gpu_plan_layers(
     gguf: &GgufFile,
     cfg: &Mimo2Config,
     capacity: usize,
+    slots: usize,
     budget_mib: u64,
+    explicit_cache_bytes: Option<u64>,
+    kv_buffer_limit: u64,
 ) -> Result<usize, EngineError> {
-    plan_mimo2_gpu_prefix_layers(gguf, cfg, capacity, budget_mib)
+    plan_mimo2_gpu_prefix_layers(
+        gguf,
+        cfg,
+        capacity,
+        slots,
+        budget_mib,
+        explicit_cache_bytes,
+        kv_buffer_limit,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn mimo2_gpu_create_shared(
     gguf: Arc<GgufFile>,
     cfg: Mimo2Config,
     capacity: usize,
+    slots: usize,
     layers: usize,
     budget_mib: u64,
     expert_cache_mib: Option<u64>,
@@ -3651,11 +3956,14 @@ pub(crate) fn mimo2_gpu_create_shared(
         gguf,
         cfg,
         capacity,
+        slots,
         layers,
         budget_mib,
         expert_cache_mib,
         prefetch,
         cpu_kv_bytes,
+        None,
+        None,
     )
 }
 
@@ -3667,4 +3975,399 @@ pub(crate) fn mimo2_gpu_shared_create_runner(
 
 pub(crate) fn mimo2_gpu_shared_label(shared: &Arc<Mimo2GpuShared>) -> String {
     shared.label()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mimo2::config::LayerKind;
+    use crate::mimo2::runner::Mimo2Runner;
+    use loki_gguf::{GgmlType, GgufBuilder};
+
+    fn dense_cfg(text_layers: usize) -> Mimo2Config {
+        let layer_kinds = (0..text_layers)
+            .map(|l| {
+                if l == 0 {
+                    LayerKind::Full
+                } else {
+                    LayerKind::Sliding
+                }
+            })
+            .collect();
+        Mimo2Config {
+            name: "tiny-dense-gpu".into(),
+            n_vocab: 32,
+            n_embd: 16,
+            text_layers,
+            block_count: text_layers,
+            nextn_layers: 0,
+            n_head: 2,
+            head_dim: 16,
+            v_head_dim: 8,
+            kv_full: 1,
+            kv_swa: 2,
+            n_ff_dense: 24,
+            n_expert: 0,
+            n_expert_used: 0,
+            n_ff_expert: 0,
+            context_length: 64,
+            rms_eps: 1e-6,
+            rope_theta: 1.0e7,
+            rope_theta_swa: 1.0e4,
+            rope_dim: 8,
+            swa_prev: 4,
+            swa_span: 5,
+            value_scale: 0.707,
+            gating_func: 2,
+            layer_kinds,
+            moe_layers: vec![false; text_layers],
+            eos_token_id: 31,
+            pad_token_id: 30,
+            file_type: None,
+            quantization_version: None,
+        }
+    }
+
+    fn synth(n: usize, seed: u64) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let x = seed
+                    .wrapping_add(i as u64)
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (((x >> 33) & 0x7fff) as f32 / 16384.0 - 1.0) * 0.05
+            })
+            .collect()
+    }
+
+    fn add_f32(b: &mut GgufBuilder, name: &str, dims: &[u64], values: &[f32]) {
+        let mut bytes = Vec::with_capacity(values.len() * 4);
+        for v in values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        b.add_tensor(name, dims, GgmlType::F32, bytes);
+    }
+
+    fn tiny_dense_gguf(cfg: &Mimo2Config) -> GgufFile {
+        let mut b = GgufBuilder::new();
+        let hidden = cfg.n_embd as u64;
+        let vocab = cfg.n_vocab as u64;
+        add_f32(
+            &mut b,
+            "token_embd.weight",
+            &[hidden, vocab],
+            &synth(cfg.n_embd * cfg.n_vocab, 1),
+        );
+        add_f32(
+            &mut b,
+            "output.weight",
+            &[hidden, vocab],
+            &synth(cfg.n_embd * cfg.n_vocab, 2),
+        );
+        add_f32(
+            &mut b,
+            "output_norm.weight",
+            &[hidden],
+            &synth(cfg.n_embd, 3),
+        );
+        for layer in 0..cfg.text_layers {
+            let p = format!("blk.{layer}.");
+            add_f32(
+                &mut b,
+                &format!("{p}attn_norm.weight"),
+                &[hidden],
+                &synth(cfg.n_embd, 10 + layer as u64),
+            );
+            add_f32(
+                &mut b,
+                &format!("{p}ffn_norm.weight"),
+                &[hidden],
+                &synth(cfg.n_embd, 20 + layer as u64),
+            );
+            let qkv_rows = cfg.qkv_rows(layer) as u64;
+            add_f32(
+                &mut b,
+                &format!("{p}attn_qkv.weight"),
+                &[hidden, qkv_rows],
+                &synth(cfg.n_embd * qkv_rows as usize, 30 + layer as u64),
+            );
+            let attn_out_rows = (cfg.n_head * cfg.v_head_dim) as u64;
+            add_f32(
+                &mut b,
+                &format!("{p}attn_output.weight"),
+                &[attn_out_rows, hidden],
+                &synth(attn_out_rows as usize * cfg.n_embd, 40 + layer as u64),
+            );
+            if cfg.is_swa(layer) {
+                add_f32(
+                    &mut b,
+                    &format!("{p}attn_sinks.weight"),
+                    &[cfg.n_head as u64],
+                    &synth(cfg.n_head, 50 + layer as u64),
+                );
+            }
+            let ff = cfg.n_ff_dense as u64;
+            add_f32(
+                &mut b,
+                &format!("{p}ffn_gate.weight"),
+                &[hidden, ff],
+                &synth(cfg.n_embd * cfg.n_ff_dense, 60 + layer as u64),
+            );
+            add_f32(
+                &mut b,
+                &format!("{p}ffn_up.weight"),
+                &[hidden, ff],
+                &synth(cfg.n_embd * cfg.n_ff_dense, 70 + layer as u64),
+            );
+            add_f32(
+                &mut b,
+                &format!("{p}ffn_down.weight"),
+                &[ff, hidden],
+                &synth(cfg.n_ff_dense * cfg.n_embd, 80 + layer as u64),
+            );
+        }
+        GgufFile::from_bytes(b.build().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn storage_limit_and_aux_count_helpers_are_exact() {
+        assert!(check_storage_size("x", 100, 100, 100).is_ok());
+        assert!(check_storage_size("x", 101, 100, 1000).is_err());
+        assert!(check_storage_size("x", 101, 1000, 100).is_err());
+        assert!(check_storage_size("x", 100, u64::MAX, 100).is_ok());
+
+        // Two layers, the second both SWA (n_head sinks) and MoE (n_expert bias).
+        let mut cfg = dense_cfg(2);
+        let base = aux_float_count(&cfg, 2).unwrap();
+        // 2 layers x 2 hidden norms = 64, one SWA sink = 2, output_norm = 16,
+        // inv_freq_full + inv_freq_swa = rope_dim = 8.
+        assert_eq!(base, 2 * 2 * 16 + 2 + 16 + 8);
+        cfg.moe_layers[1] = true;
+        cfg.n_expert = 4;
+        cfg.n_expert_used = 2;
+        cfg.n_ff_expert = 12;
+        assert_eq!(aux_float_count(&cfg, 2).unwrap(), base + 4);
+        assert_eq!(aux_float_count(&cfg, 1).unwrap(), 2 * 16 + 16 + 8);
+    }
+
+    #[test]
+    fn planner_scales_kv_with_slots_and_checks_kv_binding_and_cache_budget() {
+        let mut cfg = dense_cfg(2);
+        cfg.text_layers = 1;
+        cfg.block_count = 1;
+        cfg.layer_kinds = vec![LayerKind::Full];
+        cfg.moe_layers = vec![false];
+        let gguf = tiny_dense_gguf(&cfg);
+        let capacity = 8192usize;
+        let kv_slot = mimo2_kv_layers_bytes(&cfg, capacity, 0, 1);
+        assert_eq!(kv_slot, 8192 * 1 * 24 * 4);
+        let fixed1 = estimate_fixed_bytes(&gguf, &cfg, capacity, 1, 1).unwrap();
+        let fixed8 = estimate_fixed_bytes(&gguf, &cfg, capacity, 8, 1).unwrap();
+        assert_eq!(fixed8 - fixed1, kv_slot * 7);
+
+        let limit = 1u64 << 30;
+        // 6 MiB budget fits one slot (~2.9 MiB) but not eight (~8.4 MiB).
+        assert_eq!(
+            plan_mimo2_gpu_prefix_layers(&gguf, &cfg, capacity, 1, 6, None, limit).unwrap(),
+            1
+        );
+        assert_eq!(
+            plan_mimo2_gpu_prefix_layers(&gguf, &cfg, capacity, 8, 6, None, limit).unwrap(),
+            0
+        );
+        // KV binding limit smaller than one slot's KV prevents any GPU prefix.
+        assert_eq!(
+            plan_mimo2_gpu_prefix_layers(&gguf, &cfg, capacity, 1, 128, None, kv_slot - 1).unwrap(),
+            0
+        );
+        // Explicit cache budget is included in the planner; no fit is an error.
+        let err = plan_mimo2_gpu_prefix_layers(&gguf, &cfg, capacity, 1, 6, Some(4 << 20), limit)
+            .unwrap_err();
+        assert!(err.to_string().contains("expert cache"), "{err}");
+        assert_eq!(
+            plan_mimo2_gpu_prefix_layers(&gguf, &cfg, capacity, 1, 6, Some(0), limit).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn shared_multi_slot_accounts_kv_in_budget() {
+        if !crate::gpu::gpu_test_available() {
+            eprintln!("skipping shared_multi_slot_accounts_kv_in_budget: no GPU adapter");
+            return;
+        }
+        let mut cfg = dense_cfg(2);
+        cfg.text_layers = 1;
+        cfg.block_count = 1;
+        cfg.layer_kinds = vec![LayerKind::Full];
+        cfg.moe_layers = vec![false];
+        let gguf = Arc::new(tiny_dense_gguf(&cfg));
+        let capacity = 16384usize;
+        let kv_slot = mimo2_kv_layers_bytes(&cfg, capacity, 0, 1); // ~1.5 MiB
+                                                                   // 5 MiB budget (allowed ~4.55 MiB) fits 1 slot (~3.6 MiB) not 2.
+        let one = Mimo2GpuShared::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            capacity,
+            1,
+            1,
+            5,
+            None,
+            true,
+            0,
+            None,
+            None,
+        );
+        match one {
+            Ok(shared) => drop(shared),
+            Err(error) => panic!("one-slot load should fit: {error}"),
+        }
+        let two = Mimo2GpuShared::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            capacity,
+            2,
+            1,
+            5,
+            None,
+            true,
+            0,
+            None,
+            None,
+        );
+        match two {
+            Err(EngineError::Inference(msg)) => {
+                assert!(msg.contains("VRAM budget"), "{msg}");
+            }
+            Err(other) => panic!("expected budget error, got {other:?}"),
+            Ok(_) => panic!("two-slot load must account for both KV buffers"),
+        }
+        // 7 MiB budget fits both slots; each runner owns its own KV buffer and
+        // the summary reports per-slot and total KV honestly.
+        let shared = Mimo2GpuShared::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            capacity,
+            2,
+            1,
+            7,
+            None,
+            true,
+            0,
+            None,
+            None,
+        )
+        .expect("two-slot load fits 7 MiB");
+        let r0 = shared.create_runner().unwrap();
+        let r1 = shared.create_runner().unwrap();
+        assert_eq!(r0.kv_bytes(), kv_slot as usize);
+        assert_eq!(r1.kv_bytes(), kv_slot as usize);
+        let summary = shared.summary();
+        assert_eq!(summary.slots, 2);
+        assert_eq!(summary.kv_bytes_gpu, kv_slot as usize);
+        assert_eq!(summary.kv_bytes_gpu_total, 2 * kv_slot as usize);
+    }
+
+    #[test]
+    fn staging_failure_leaves_cache_untouched_and_retry_stages_fresh() {
+        let mut b = GgufBuilder::new();
+        add_f32(&mut b, "g", &[2], &[1.0, 2.0]);
+        add_f32(&mut b, "u", &[2], &[3.0, 4.0]);
+        add_f32(&mut b, "d", &[2], &[5.0, 6.0]);
+        let gguf = GgufFile::from_bytes(b.build().unwrap()).unwrap();
+        let good = ExpertLayerMeta {
+            gate_name: "g".into(),
+            up_name: "u".into(),
+            down_name: "d".into(),
+            gate_ty: GgmlType::F32,
+            down_ty: GgmlType::F32,
+            gate_rows: 1,
+            down_rows: 1,
+            gate_row_bytes: 4,
+            down_row_bytes: 4,
+            gate_row_words: 1,
+            down_row_words: 1,
+            gate_mat_words: 1,
+            gate_per_expert_bytes: 4,
+            up_per_expert_bytes: 4,
+            down_per_expert_bytes: 4,
+        };
+        let bad = ExpertLayerMeta {
+            gate_per_expert_bytes: 8,
+            ..good.clone()
+        };
+        let slot_bytes = align_up_u64((2 + 1) * 4, 256);
+        let mut cache = ExpertCache::new(vec![2], slot_bytes);
+        let mut staging = vec![0u8; 2 * slot_bytes as usize];
+        assert!(stage_missing_experts(
+            &gguf,
+            &bad,
+            &[0, 1],
+            &[None, None],
+            &mut staging,
+            slot_bytes,
+            false
+        )
+        .is_err());
+        // The failed staging attempt must not publish keys or LRU state.
+        assert_eq!(cache.lookup_hit(0), None);
+        assert_eq!(cache.lookup_hit(1), None);
+        let st = cache.stats();
+        assert_eq!(st.slots, 2);
+        assert_eq!(st.resident, 0);
+        assert_eq!(st.hits, 0);
+        assert_eq!(st.misses, 0);
+        assert_eq!(st.evictions, 0);
+        assert_eq!(st.uploads, 0);
+        // Retry with valid metadata succeeds and only then commits entries.
+        stage_missing_experts(
+            &gguf,
+            &good,
+            &[0, 1],
+            &[None, None],
+            &mut staging,
+            slot_bytes,
+            true,
+        )
+        .unwrap();
+        assert_eq!(cache.lookup_hit(0), None);
+        assert_eq!(cache.commit_miss(0), Some(0));
+        assert_eq!(cache.commit_miss(1), Some(1));
+        assert_eq!(cache.lookup_hit(0), Some(0));
+        assert_eq!(cache.lookup_hit(1), Some(1));
+    }
+
+    #[test]
+    fn hybrid_tail_error_resets_both_tiers_and_full_forward_hidden_errors() {
+        if !crate::gpu::gpu_test_available() {
+            eprintln!("skipping hybrid_tail_error_resets_both_tiers_and_full_forward_hidden_errors: no GPU adapter");
+            return;
+        }
+        let cfg = dense_cfg(2);
+        let gguf = Arc::new(tiny_dense_gguf(&cfg));
+        let gpu = Mimo2GpuRunner::new(Arc::clone(&gguf), cfg.clone(), 16, 1, None, None).unwrap();
+        let cpu = Mimo2Runner::new(Arc::clone(&gguf), cfg.clone(), 4).unwrap();
+        let mut hybrid = Mimo2HybridRunner::from_parts(gpu, cpu, 1, 16);
+        for pos in 0..4 {
+            hybrid.forward_token(3 + pos as u32, pos).unwrap();
+        }
+        // GPU prefix still has capacity (16) but the CPU tail capacity is 4:
+        // the CPU-tail error must reset both tiers rather than leave the GPU
+        // position ahead of the CPU position.
+        let err = hybrid.forward_token(9, 4).unwrap_err();
+        assert!(
+            matches!(err, EngineError::ContextLengthExceeded { .. }),
+            "{err}"
+        );
+        assert_eq!(hybrid.position(), 0);
+        hybrid
+            .forward_token(3, 0)
+            .expect("post-error token at pos 0");
+        assert_eq!(hybrid.position(), 1);
+
+        let mut full =
+            Mimo2GpuRunner::new(Arc::clone(&gguf), cfg.clone(), 16, 2, None, None).unwrap();
+        let err = full.forward_hidden(3, 0).unwrap_err();
+        assert!(err.to_string().contains("produces logits"), "{err}");
+    }
 }

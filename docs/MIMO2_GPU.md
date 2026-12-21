@@ -15,7 +15,7 @@ vision/audio input remain deferred and are rejected explicitly.
 | Pre-attention RMSNorm | GPU f32 | existing `rmsnorm.wgsl` |
 | Fused `attn_qkv` projection | GPU (raw Q8_0 or F32 GEMV) | `mimo2_gemv_q8.wgsl`, `mimo2_gemv_f32.wgsl` |
 | Partial RoPE (first 64 dims, per-layer theta) + V `value_scale` | GPU | `mimo2_rope_kv.wgsl` |
-| KV cache store | GPU-resident f32: full caches `[pos][kv][192]` / `[pos][kv][128]`; SWA 129-row rings | `mimo2_rope_kv.wgsl` |
+| KV cache store | GPU-resident f32: full caches `[pos][kv][192]` / `[pos][kv][128]`; SWA `min(capacity, 129)`-row rings | `mimo2_rope_kv.wgsl` |
 | GQA attention (full causal + sliding window 129 + raw `attn_sinks` logits dropped from probabilities) | GPU | `mimo2_attn.wgsl` |
 | `attn_output` projection + residual | GPU GEMV with residual add | `mimo2_gemv_*.wgsl` |
 | Dense SwiGLU FFN (block 0; any non-MoE text block) | GPU gate/up GEMV + SiLU-mul + down GEMV with residual | existing `silu_mul.wgsl` + GEMV |
@@ -45,21 +45,33 @@ Q3_K 94 / Q4_K 45 / Q5_K 2) on an RTX 4080 16 GB + 96 GB RAM.
   uploaded).
 - **VRAM (KV):** f32 KV aligned to the CPU layout: 9 full-attention layers
   (`capacity` rows, 4 KV heads x `(192 + 128)` f32) and 39 sliding-window
-  rings (129 rows, 8 KV heads x `(192 + 128)` f32) = **54.76 MiB at ctx 128**
-  and **409.0 MiB at ctx 8192** per slot. The whole GPU KV lives in one
-  storage buffer; it must fit the device storage-binding limit (2 GiB on the
-  tested Vulkan adapter, roughly 46k context tokens for the full layers) or
-  load returns a clear error suggesting `--ctx-size`.
+  rings (`min(capacity, 129)` rows, 8 KV heads x `(192 + 128)` f32) per slot.
+  That is **27.19 MiB at ctx 64**, **54.38 MiB at ctx 128** and
+  **409.1 MiB at ctx 8192** per slot. Every engine slot owns its own GPU KV
+  buffer and the VRAM budget accounts `kv_bytes_gpu * slots`; the CPU
+  `SlotState` allocates the same `min(capacity, swa_span)` ring rows, and
+  `Engine::kv_cache_bytes_at(capacity, _)` returns this exact per-slot formula
+  for the CPU, full-GPU and hybrid runners (`ModelInfo.kv_cache_bytes` matches
+  it). The whole GPU KV lives in one storage buffer per slot; it must fit the
+  device storage-binding limit (2 GiB on the tested Vulkan adapter, roughly
+  46k context tokens for the full layers) or load returns a clear error
+  suggesting `--ctx-size`; the Auto planner also rejects prefixes whose
+  per-slot KV would exceed that binding limit.
 - **VRAM (experts, LRU):** a bounded LRU cache of uniform expert slots
   (`2 x Q3_K gate/up + max down` packed rows, **12,976,128 B/slot** for the
   reference model). It is sharded into <=2 GiB buffers to respect the storage
   binding limit. By default the cache fills the remaining VRAM budget after
-  dense weights, KV, scratch, active wave and 10% headroom; `--vram-budget-mib`
-  changes the budget and `--moe-expert-cache-mib` sets/limits the cache
-  explicitly (`0` disables the VRAM cache and streams every expert). On the
-  reference checkpoint at ctx 128 with the default 12288 MiB budget the planner
-  allocates **388 slots / 4801 MiB in 3 shards**; one token touches 47 x 8 =
-  376 expert slots, so this cache holds about one full token's working set.
+  dense weights, KV (for all engine slots), scratch, active wave and 10%
+  headroom; `--vram-budget-mib` changes the budget and
+  `--moe-expert-cache-mib` sets/limits the cache explicitly (`0` disables the
+  VRAM cache and streams every expert). On the reference checkpoint at ctx 128
+  with the default 12288 MiB budget and one slot the planner allocates
+  **388 slots / 4801 MiB in 3 shards**; one token touches 47 x 8 = 376 expert
+  slots, so this cache holds about one full token's working set. A non-empty
+  cache needs at least one top-k wave (`topk` slots); smaller auto budgets
+  disable the cache, while explicit cache budgets or tuning caps smaller than
+  one wave are rejected. Cache entries are published only after host staging
+  succeeds, so a staging error leaves the LRU/cache untouched for retry.
 - **Active wave:** the 8 routed experts of the current layer are copied into a
   contiguous buffer (`8 x 12,976,128 B = 103,809,024 B`) so the batched raw
   WGSL kernels address all 8 pairs in one dispatch. Cache hits are copied
@@ -88,20 +100,32 @@ Q3_K 94 / Q4_K 45 / Q5_K 2) on an RTX 4080 16 GB + 96 GB RAM.
   `0..N-1` and returns the 4096-value residual stream; the CPU runner executes
   layers `N..47` plus output norm/head with the exact CPU kernels. GPU and CPU
   each own KV for the layers they execute and advance in lockstep (`reset`,
-  `rewind`, `prefill_batch` replay work). `--gpu-layers 0` is the CPU-only
-  path.
+  `rewind`, `prefill_batch` replay work; a CPU-tail failure resets both tiers so
+  positions can never skew). `--gpu-layers 0` is the CPU-only path; values
+  above 48 are rejected explicitly instead of being clamped.
 - `--gpu-layers auto`: picks the largest GPU prefix whose dense weights (plus
-  embedding, KV, scratch and active wave) fit `--vram-budget-mib` (default
-  12288 MiB) with 10% headroom; on the reference checkpoint at ctx <= 8192 it
-  selects all 48 layers. A 0-layer plan falls back to CPU for `--device auto`
-  and errors clearly for `--device gpu`.
-- `--vram-budget-mib N`: budget for GPU weights/KV/scratch/cache (validated
-  positive; 10% headroom reserved). Fixed GPU allocations plus the expert cache
-  must fit; errors name the weights/KV/scratch/cache breakdown.
+  embedding, KV for **all slots**, scratch and active wave), per-slot KV binding
+  limit and any explicit `--moe-expert-cache-mib` budget fit
+  `--vram-budget-mib` (default 12288 MiB) with 10% headroom; the aux estimate
+  counts the exact per-layer norm/sink/router-bias/inv-freq floats. On the
+  reference checkpoint at ctx <= 8192, one slot, it selects all 48 layers. A
+  0-layer plan from budget alone falls back to CPU for `--device auto` (with an
+  explicit `cpu (mimo2 auto: 0/48 ...)` label) and errors clearly for
+  `--device gpu`; option-driven planner/init errors (explicit cache budget too
+  large, KV binding overflow, invalid options) are returned as errors rather
+  than silently falling back to CPU. `--device auto` falls back to CPU only
+  when no usable GPU adapter is available.
+- `--vram-budget-mib N`: budget for GPU weights/KV for all slots/scratch/cache
+  (validated positive; 10% headroom reserved). Fixed GPU allocations plus the
+  expert cache must fit; errors name the weights/KV/scratch/cache breakdown and
+  slot count. All storage allocations are checked against the adapter's
+  `max_buffer_size` and `max_storage_buffer_binding_size` and fail with a clear
+  error instead of a validation panic.
 - `--moe-expert-cache-mib N`: VRAM expert LRU budget in MiB (`0` = streaming
   without a VRAM cache; omitted = auto-fill leftover; a positive value smaller
-  than one slot or exceeding `--vram-budget-mib` errors). Maximum accepted
-  value matches the 256 GiB option bound.
+  than one slot/top-k wave or exceeding `--vram-budget-mib` errors, as does a
+  planner prefix that cannot fit the requested cache). Maximum accepted value
+  matches the 256 GiB option bound.
 - `--moe-expert-format auto|raw`: raw GGUF expert storage is used. Forced
   `f16`/`f32`/`q8_0` packed expert formats are rejected for `mimo2`.
 - `--moe-fast-path auto|off`: `auto` = parallel host staging (prefetch on);
@@ -117,14 +141,18 @@ Q3_K 94 / Q4_K 45 / Q5_K 2) on an RTX 4080 16 GB + 96 GB RAM.
   (3 shards), vram budget 12288 MiB, prefetch on)` or `hybrid (mimo2, ...,
   N GPU layers (first) + M CPU layers, ...)`; the CPU backend keeps
   `cpu (mimo2)`. `ModelInfo.mimo2_gpu` carries the structured layout summary
-  (`backend`, `adapter`, `gpu_layers`, `cpu_layers`, `kv_bytes_gpu`,
-  `kv_bytes_cpu`, `dense_weight_bytes`, `expert_format`, cache slots/bytes/
-  shards, `vram_budget_mib`, `prefetch`); `ModelInfo.mimo2` and
-  `kv_type = "f32"` are unchanged, and `kv_cache_bytes` counts GPU KV plus any
-  CPU-tail KV (matches `kv_cache_bytes_at` for the reported f32 type).
-  NextN warning text now says "text-only runner". `loki-info` keeps its
-  existing CPU-probe behavior; `run`/`chat`/`bench`/`serve` report the actual
-  loaded GPU/hybrid backend.
+  (`backend`, `adapter`, `gpu_layers`, `cpu_layers`, `slots`, per-slot
+  `kv_bytes_gpu`, total `kv_bytes_gpu_total = kv_bytes_gpu * slots`, per-slot
+  `kv_bytes_cpu`, `dense_weight_bytes`, `expert_format`, cache
+  slots/bytes/shards, `vram_budget_mib`, `prefetch`); `ModelInfo.mimo2` and
+  `kv_type = "f32"` are unchanged, and `kv_cache_bytes` is the per-slot f32
+  KV bytes (GPU prefix + CPU tail) matching `kv_cache_bytes_at` at the reported
+  capacity. NextN warning text now says "text-only runner". `loki-info` keeps
+  its existing CPU-probe behavior; `run`/`chat`/`bench`/`serve` report the
+  actual loaded GPU/hybrid backend.
+- `Mimo2GpuOptions` exposes tuning/test knobs on the public runner constructors
+  (`vram_budget_mib`, `expert_cache_mib`, `fast_path`, plus optional
+  cache-slot and per-shard slot caps used by the eviction/sharding tests).
 - The CLI `--gpu-layers` guard still rejects explicit GPU layers for
   `qwen4exp`, `minimaxm31_sakura` and `glm5-next`; `mimo2` is no longer
   rejected. `loki inspect` is unchanged.
@@ -198,9 +226,11 @@ staging).
   Prefetch is within the current layer's 8 routed experts (router output is
   needed before the next layer's experts are known).
 - **Hybrid direction:** `--gpu-layers N` puts the **first** N layers on the
-  GPU (opposite of the dense last-N suffix convention); the CPU tail keeps its
-  own full state allocation while reporting only its used layers in
-  `kv_bytes_cpu`/`kv_cache_bytes`.
+  GPU (opposite of the dense last-N suffix convention); the CPU tail owns its
+  own state (full caches grow lazily, sliding rings allocate the same
+  `min(capacity, swa_span)` rows) while reporting only its used layers in
+  `kv_bytes_cpu`/`kv_cache_bytes`. A CPU-tail error resets both GPU and CPU
+  tiers.
 - **Model info command:** `loki info` still loads with the CPU probe path to
   validate weights without uploading them; use `run`/`serve` or
   `Engine::load(Device::Gpu)` to see the GPU/hybrid backend label and
@@ -212,16 +242,34 @@ Added/updated in this branch:
 
 - `tests/mimo2.rs`: `mimo2_tiny_golden_gpu_parity_determinism_and_hybrid`,
   `mimo2_quantized_synthetic_gpu_parity_and_hybrid`,
+  `mimo2_gpu_kv_accounting_matches_cpu_for_capacities` (CPU/GPU/hybrid
+  `kv_bytes_at` equality at ctx 3/4/5/16/64/128/8192 including
+  capacity-below-ring), `mimo2_gpu_cache_eviction_sharding_streaming_and_serial_staging`
+  (3-slot/3-shard evictions, `expert_cache_mib=0` streaming, parallel vs serial
+  staging bitwise, replay determinism),
+  `mimo2_gpu_runner_new_rejects_invalid_hand_built_configs`, and
   `mimo2_real_gpu_greedy_reports_speed` (env-gated by `LOKI_MIMO2_MODEL`; runs
   the 21-token France prompt with `max_tokens=4, ignore_eos`, asserts `Paris`
-  and prints prompt/decode stats; skips cleanly when no GPU adapter is
-  available). Option/guard helpers were updated for GPU/hybrid acceptance and
-  continued deferred-feature rejection.
+  and prints prompt/decode stats, then loads hybrid `--gpu-layers 47`, checks
+  `kv_cache_bytes_at`/GPU+CPU KV consistency, asserts `Paris`, and skips
+  cleanly when no GPU adapter is available). All GPU tests are gated on the
+  `gpu` feature. Option/guard helpers were updated for GPU/hybrid acceptance,
+  `--gpu-layers 49` rejection and continued deferred-feature rejection.
+- `mimo2/gpu.rs` unit tests: storage-limit and exact aux-count helpers,
+  planner multi-slot KV / KV-binding / explicit-cache-budget checks, shared
+  multi-slot VRAM budget + summary totals on the GPU, induced staging failure
+  leaving the cache untouched before a successful retry, and hybrid CPU-tail
+  error resetting both tiers (`forward_hidden` on a full runner errors).
+- `mimo2::state` unit test for capacity-shorter-than-window ring allocation and
+  byte accounting.
 - `generate.rs` unit test `validate_mimo2_options_accepts_gpu_hybrid_and_rejects_deferred_features`;
   `loki-cli` guard test now rejects only `qwen4exp`/`minimaxm31_sakura`/
-  `glm5-next` and accepts explicit `--gpu-layers` for `mimo2`.
+  `glm5-next`/`muse-glimmer`/`deepseek_v41` and accepts explicit
+  `--gpu-layers` for `mimo2`.
 - Existing CPU golden/quantized/chat parity tests are unchanged and still pass
   bit-for-bit; dense/paged GPU regression hashes remain unchanged.
 
 No-adapter skip: with `LOKI_GPU_ADAPTER=__no_such_adapter__` the GPU tests
-print skip lines and the suite still passes (CPU fallback for `--device auto`).
+print skip lines and the suite still passes (CPU fallback for `--device auto`
+occurs only because adapter probing fails). `cargo check --no-default-features`
+(and `--all-targets`) compiles with zero warnings; GPU tests are cfg-gated out.

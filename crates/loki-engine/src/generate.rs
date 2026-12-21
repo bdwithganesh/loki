@@ -1,4 +1,4 @@
-//! High-level engine API: loading, chat rendering, generation and streaming.
+﻿//! High-level engine API: loading, chat rendering, generation and streaming.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::io::Write as _;
@@ -30,13 +30,15 @@ use crate::grammar::{JsonConstraint, JsonState, JsonTokenMasker};
 use crate::kv_page::{
     KvPagingRequest, KvPagingStats, RestoreKvFailure, MAX_PAGE_KIB, MIN_PAGE_KIB,
 };
-use crate::mimo2::config::{Mimo2Config, ARCH as MIMO2_ARCH};
+use crate::mimo2::config::{Mimo2Config, ARCH as MIMO2_ARCH, TEXT_LAYERS as MIMO2_TEXT_LAYERS};
 #[cfg(feature = "gpu")]
 use crate::mimo2::gpu::{
     mimo2_gpu_create_shared, mimo2_gpu_plan_layers, mimo2_gpu_shared_create_runner,
-    mimo2_gpu_shared_label, Mimo2GpuRunner, Mimo2GpuSummary, Mimo2HybridRunner,
+    mimo2_gpu_shared_label, mimo2_gpu_storage_limit, mimo2_kv_layers_bytes, Mimo2GpuRunner,
+    Mimo2HybridRunner,
 };
 use crate::mimo2::runner::Mimo2Runner;
+use crate::mimo2::Mimo2GpuSummary;
 use crate::minimaxm3::config::{
     MinimaxM3Config, ARCH as MINIMAXM3_ARCH, DEFAULT_EXPERT_CACHE_MIB, MAX_EXPERT_CACHE_MIB,
 };
@@ -2120,6 +2122,7 @@ fn load_gpu_backends(
     _planned_moe_cache_bytes: Option<u64>,
     _moe_expert_format: MoeExpertFormat,
     _moe_storage: Option<crate::moe_cache::ExpertStorageMode>,
+    _moe_fast_path: MoeFastPath,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     if paging.is_some() {
         return Err(EngineError::KvPaging(
@@ -2296,43 +2299,67 @@ fn mimo2_backends(
     #[cfg(feature = "gpu")]
     {
         let budget_mib = vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB);
-        let fallback_cpu = |gguf: &Arc<GgufFile>,
-                            cfg: &Mimo2Config,
-                            slots: usize,
-                            label: String|
-         -> Result<(Vec<RunnerBackend>, String), EngineError> {
-            let runners = mimo2_cpu_runners(gguf, cfg, capacity, slots)?;
-            Ok((runners, label))
+        // Probe adapter limits up front. Falling back to the CPU backend is
+        // reserved for genuine adapter unavailability; option/budget/init
+        // errors below surface clearly to the caller instead of silently
+        // running CPU.
+        let kv_buffer_limit = match mimo2_gpu_storage_limit() {
+            Ok(limit) => limit,
+            Err(e) => {
+                if device == Device::Gpu {
+                    return Err(EngineError::Inference(format!(
+                        "GPU backend requested but failed to initialize: {e}"
+                    )));
+                }
+                let runners = mimo2_cpu_runners(gguf, &cfg, capacity, slots)?;
+                return Ok((runners, "cpu (mimo2)".to_string()));
+            }
         };
         let resolved = match gpu_layers {
             GpuLayers::All => cfg.text_layers,
-            GpuLayers::Fixed(n) => n.min(cfg.text_layers),
+            GpuLayers::Fixed(n) => {
+                if n == 0 || n > cfg.text_layers {
+                    return Err(EngineError::Inference(format!(
+                        "mimo2 GPU layer count {n} is outside 1..={}",
+                        cfg.text_layers
+                    )));
+                }
+                n
+            }
             GpuLayers::Auto => {
-                match mimo2_gpu_plan_layers(gguf.as_ref(), &cfg, capacity, budget_mib) {
+                let explicit_cache_bytes = match moe_expert_cache_mib {
+                    Some(mib) => Some(mib.checked_mul(MIB).ok_or_else(|| {
+                        EngineError::Inference("mimo2: expert cache budget overflow".into())
+                    })?),
+                    None => None,
+                };
+                match mimo2_gpu_plan_layers(
+                    gguf.as_ref(),
+                    &cfg,
+                    capacity,
+                    slots,
+                    budget_mib,
+                    explicit_cache_bytes,
+                    kv_buffer_limit,
+                ) {
                     Ok(0) => {
                         if device == Device::Gpu {
                             return Err(EngineError::Inference(format!(
-                            "mimo2 auto GPU layer planner selected 0 layers within {} MiB budget; use --device cpu or raise --vram-budget-mib",
-                            budget_mib
-                        )));
+                                "mimo2 auto GPU layer planner selected 0 layers within {} MiB budget; use --device cpu or raise --vram-budget-mib",
+                                budget_mib
+                            )));
                         }
-                        return fallback_cpu(
-                            gguf,
-                            &cfg,
-                            slots,
+                        let runners = mimo2_cpu_runners(gguf, &cfg, capacity, slots)?;
+                        return Ok((
+                            runners,
                             format!(
                                 "cpu (mimo2 auto: 0/{} GPU layers fit within {} MiB budget)",
                                 cfg.text_layers, budget_mib
                             ),
-                        );
+                        ));
                     }
                     Ok(n) => n,
-                    Err(e) => {
-                        if device == Device::Gpu {
-                            return Err(e);
-                        }
-                        return fallback_cpu(gguf, &cfg, slots, "cpu (mimo2)".to_string());
-                    }
+                    Err(e) => return Err(e),
                 }
             }
         };
@@ -2342,63 +2369,47 @@ fn mimo2_backends(
         }
         let _ = moe_expert_format;
         let cpu_kv_bytes = if resolved < cfg.text_layers {
-            let full_layers = (resolved..cfg.text_layers)
-                .filter(|&l| !cfg.is_swa(l))
-                .count();
-            let swa_layers = (resolved..cfg.text_layers)
-                .filter(|&l| cfg.is_swa(l))
-                .count();
-            let full_row = cfg.kv_full * (cfg.head_dim + cfg.v_head_dim) * 4;
-            let swa_row = cfg.kv_swa * (cfg.head_dim + cfg.v_head_dim) * 4;
-            full_layers
-                .checked_mul(capacity)
-                .and_then(|v| v.checked_mul(full_row))
-                .unwrap_or(usize::MAX)
-                .saturating_add(
-                    swa_layers
-                        .checked_mul(capacity.min(cfg.swa_span))
-                        .and_then(|v| v.checked_mul(swa_row))
-                        .unwrap_or(usize::MAX),
-                )
+            usize::try_from(mimo2_kv_layers_bytes(
+                &cfg,
+                capacity,
+                resolved,
+                cfg.text_layers,
+            ))
+            .unwrap_or(usize::MAX)
         } else {
             0
         };
-        let result: Result<(Vec<RunnerBackend>, String), EngineError> = (|| {
-            let shared = mimo2_gpu_create_shared(
-                Arc::clone(gguf),
-                cfg.clone(),
-                capacity,
-                resolved,
-                budget_mib,
-                moe_expert_cache_mib,
-                moe_fast_path,
-                cpu_kv_bytes,
-            )?;
-            let label = mimo2_gpu_shared_label(&shared);
-            let mut runners = Vec::with_capacity(slots);
-            if resolved == cfg.text_layers {
-                for _ in 0..slots {
-                    let gpu = mimo2_gpu_shared_create_runner(&shared)?;
-                    runners.push(RunnerBackend::Mimo2Gpu(Box::new(gpu)));
-                }
-            } else {
-                for _ in 0..slots {
-                    let gpu = mimo2_gpu_shared_create_runner(&shared)?;
-                    let cpu = Mimo2Runner::new(Arc::clone(gguf), cfg.clone(), capacity)?;
-                    runners.push(RunnerBackend::Mimo2Hybrid(Box::new(
-                        Mimo2HybridRunner::from_parts(gpu, cpu, resolved, capacity),
-                    )));
-                }
+        let shared = mimo2_gpu_create_shared(
+            Arc::clone(gguf),
+            cfg.clone(),
+            capacity,
+            slots,
+            resolved,
+            budget_mib,
+            moe_expert_cache_mib,
+            moe_fast_path,
+            cpu_kv_bytes,
+        )
+        .map_err(|e| {
+            EngineError::Inference(format!("mimo2 GPU backend failed to initialize: {e}"))
+        })?;
+        let label = mimo2_gpu_shared_label(&shared);
+        let mut runners = Vec::with_capacity(slots);
+        if resolved == cfg.text_layers {
+            for _ in 0..slots {
+                let gpu = mimo2_gpu_shared_create_runner(&shared)?;
+                runners.push(RunnerBackend::Mimo2Gpu(Box::new(gpu)));
             }
-            Ok((runners, label))
-        })();
-        match result {
-            Ok(v) => Ok(v),
-            Err(e) if device == Device::Gpu => Err(EngineError::Inference(format!(
-                "GPU backend requested but failed to initialize: {e}"
-            ))),
-            Err(_) => fallback_cpu(gguf, &cfg, slots, "cpu (mimo2)".to_string()),
+        } else {
+            for _ in 0..slots {
+                let gpu = mimo2_gpu_shared_create_runner(&shared)?;
+                let cpu = Mimo2Runner::new(Arc::clone(gguf), cfg.clone(), capacity)?;
+                runners.push(RunnerBackend::Mimo2Hybrid(Box::new(
+                    Mimo2HybridRunner::from_parts(gpu, cpu, resolved, capacity),
+                )));
+            }
         }
+        Ok((runners, label))
     }
 }
 
@@ -2443,6 +2454,13 @@ pub fn validate_mimo2_options(options: &EngineOptions) -> Result<(), EngineError
         return Err(unsupported(
             "GPU memory/weight formats other than the default raw GGUF storage (f16) are not supported",
         ));
+    }
+    if let GpuLayers::Fixed(n) = options.gpu_layers {
+        if n > MIMO2_TEXT_LAYERS {
+            return Err(unsupported(&format!(
+                "--gpu-layers {n} exceeds mimo2 text layers ({MIMO2_TEXT_LAYERS})"
+            )));
+        }
     }
     let gpu_enabled = options.device != Device::Cpu && options.gpu_layers != GpuLayers::Fixed(0);
     if !gpu_enabled {
@@ -4258,6 +4276,7 @@ impl Engine {
                     .to_string(),
             ));
         }
+        #[cfg(feature = "gpu")]
         let paging_requested = paging.is_some();
         let stats = collect_weight_stats(&gguf);
         let chat_template = extract_template(&gguf);
@@ -5044,6 +5063,10 @@ impl Engine {
             RunnerBackend::Mimo2(r) => Some(r.state_bytes_at(capacity)),
             RunnerBackend::DeepSeekV41(r) => Some(r.state_bytes_at(capacity)),
             RunnerBackend::Glm5Next(r) => Some(r.state_bytes_at(capacity)),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Mimo2Gpu(r) => Some(r.kv_bytes_at(capacity)),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Mimo2Hybrid(r) => Some(r.kv_bytes_at(capacity)),
             _ => self
                 .inner
                 .config
@@ -10051,6 +10074,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "gpu")]
     fn moe_gpu_engine_multislot_prompt_cache_and_snapshot() {
         use crate::test_support::{write_tiny_moe_model, TinyMoeSpec};
         use loki_gguf::GgmlType;
@@ -10203,6 +10227,7 @@ mod tests {
 
 #[cfg(test)]
 mod moe_audit_tests {
+    #![allow(unused_imports)]
     use super::tests::{moe_load_err, moe_request, moe_test_options};
     use super::*;
     use crate::config::{GpuWeightFormat, KvCacheType, MoeFastPath};
@@ -10485,6 +10510,7 @@ mod moe_audit_tests {
     }
 
     #[test]
+    #[cfg(feature = "gpu")]
     fn moe_gpu_auto_planner_respects_cache_budget_and_hybrid_tokens() {
         if !crate::gpu::gpu_test_available() {
             eprintln!(
@@ -10640,6 +10666,7 @@ mod moe_audit_tests {
     }
 
     #[test]
+    #[cfg(feature = "gpu")]
     fn moe_gpu_engine_hybrid_prompt_cache_snapshot_and_speculative() {
         if !crate::gpu::gpu_test_available() {
             eprintln!(
@@ -10772,6 +10799,7 @@ mod moe_audit_tests {
     }
 
     #[test]
+    #[cfg(feature = "gpu")]
     fn moe_gpu_fast_path_auto_vs_off_engine_and_default_planner() {
         if !crate::gpu::gpu_test_available() {
             eprintln!(
@@ -10943,6 +10971,7 @@ mod moe_audit_tests {
     }
 
     #[test]
+    #[cfg(feature = "gpu")]
     fn moe_gpu_pinned_partial_fast_path_engine_and_prompt_cache() {
         use crate::test_support::{write_tiny_moe_model, TinyMoeSpec};
         use loki_gguf::GgmlType;
@@ -11127,6 +11156,7 @@ mod moe_audit_tests {
     }
 
     #[test]
+    #[cfg(feature = "gpu")]
     fn moe_gpu_engine_poisoned_stats_and_serialized_schema() {
         if !crate::gpu::gpu_test_available() {
             eprintln!(
@@ -11186,6 +11216,7 @@ mod moe_audit_tests {
 
 #[cfg(test)]
 mod moe_raw_audit_tests {
+    #![allow(unused_imports)]
     use super::tests::{moe_load_err, moe_request, moe_test_options};
     use super::*;
     use crate::config::{GpuWeightFormat, MoeExpertFormat};
@@ -11249,6 +11280,7 @@ mod moe_raw_audit_tests {
     }
 
     #[test]
+    #[cfg(feature = "gpu")]
     fn moe_engine_auto_raw_and_explicit_formats() {
         if !crate::gpu::gpu_test_available() {
             eprintln!("skipping moe_engine_auto_raw_and_explicit_formats: no usable wgpu adapter");
@@ -11468,6 +11500,10 @@ mod moe_raw_audit_tests {
         o.vram_budget_mib = Some(8192);
         reject(o, "GPU memory/weight");
         // GPU path still rejects packed weight/expert formats and bad budgets.
+        let mut o = base.clone();
+        o.device = Device::Gpu;
+        o.gpu_layers = GpuLayers::Fixed(49);
+        reject(o, "exceeds mimo2 text layers");
         let mut o = base.clone();
         o.device = Device::Gpu;
         o.moe_expert_format = MoeExpertFormat::Q8_0;

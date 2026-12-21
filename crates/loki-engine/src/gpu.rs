@@ -1475,6 +1475,15 @@ fn create_instance() -> wgpu::Instance {
     })
 }
 
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn adapter_storage_limit() -> Result<u64, String> {
+    let (adapter, _info) = pick_adapter()?;
+    let limits = adapter.limits();
+    Ok(limits
+        .max_buffer_size
+        .min(limits.max_storage_buffer_binding_size as u64))
+}
+
 /// Enumerate non-CPU graphics adapters visible to wgpu.
 pub fn list_adapters() -> Vec<GpuAdapterInfo> {
     let instance = create_instance();

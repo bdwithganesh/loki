@@ -462,8 +462,8 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # final counts updated below after merge/audit tests
-LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture   # verify clean GPU-skip behavior
+cargo test --workspace          # 963 unit/integration + 2 doctests = 965 tests (2 ignored helpers; real-model tests are env-gated; set LOKI_MUSE_GLIMMER_MODEL for the 2 Muse real tests); GPU tests require an adapter (RTX 4080 verified, zero adapter skips), otherwise skip (126 skip lines with real-model env vars unset under __no_such_adapter__)
+LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture   # verify clean GPU-skip behavior (same 965 pass, 126 skip lines)
 cargo build --release -p loki-cli
 ```
 

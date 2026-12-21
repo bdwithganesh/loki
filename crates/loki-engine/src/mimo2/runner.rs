@@ -47,7 +47,7 @@ fn invalid_cfg(msg: &str) -> EngineError {
 /// counts dividing the query head count, an even rotary span within the head
 /// dimension, a sliding ring matching `swa_prev + 1`, and usable expert counts
 /// for MoE layers.
-fn validate_runner_config(cfg: &Mimo2Config) -> Result<(), EngineError> {
+pub(crate) fn validate_runner_config(cfg: &Mimo2Config) -> Result<(), EngineError> {
     if cfg.n_embd == 0
         || cfg.n_vocab == 0
         || cfg.n_head == 0
@@ -251,7 +251,7 @@ impl Mimo2Runner {
         let inv_freq_full = rope_inv_freq(cfg.rope_theta, cfg.rope_dim);
         let inv_freq_swa = rope_inv_freq(cfg.rope_theta_swa, cfg.rope_dim);
         let logits = vec![0.0f32; cfg.n_vocab];
-        let state = SlotState::new(&cfg);
+        let state = SlotState::new_for_capacity(&cfg, capacity);
         Ok(Self {
             gguf,
             cfg,
@@ -367,6 +367,7 @@ impl Mimo2Runner {
     }
 
     /// Retained token prefix (used by hybrid rewind coordination).
+    #[cfg(feature = "gpu")]
     pub(crate) fn tokens_snapshot(&self) -> &[u32] {
         &self.tokens
     }
@@ -474,6 +475,7 @@ impl Mimo2Runner {
     /// layers `0..start_layer`; this runner owns the CPU KV state for the
     /// layers it executes. Position/token bookkeeping and logits semantics are
     /// identical to [`Self::forward_token`].
+    #[cfg(feature = "gpu")]
     pub(crate) fn forward_tail_from_hidden(
         &mut self,
         h: Vec<f32>,
