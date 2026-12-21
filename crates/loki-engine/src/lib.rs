@@ -15,6 +15,7 @@ pub mod gpu_lru;
 pub mod grammar;
 mod kv_page;
 mod math_ops;
+pub mod mimo2;
 mod moe;
 mod moe_cache;
 pub mod moe_perf;

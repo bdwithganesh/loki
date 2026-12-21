@@ -180,6 +180,7 @@ impl SnapshotHeader {
         out[13] = match self.kv_type {
             KvCacheType::F16 => 0,
             KvCacheType::Int8 => 1,
+            KvCacheType::F32 => 2,
         };
         out[16..24].copy_from_slice(&self.fingerprint.to_le_bytes());
         out[24..28].copy_from_slice(&self.n_layer.to_le_bytes());
@@ -222,6 +223,7 @@ impl SnapshotHeader {
         let kv_type = match bytes[13] {
             0 => KvCacheType::F16,
             1 => KvCacheType::Int8,
+            2 => KvCacheType::F32,
             other => {
                 return Err(EngineError::InvalidSnapshot(format!(
                     "invalid snapshot KV type {other}"

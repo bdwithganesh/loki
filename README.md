@@ -37,9 +37,9 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
 
 ### Engine & models
 - **Native GGUF** (mmap-backed) with validation — dense **`llama`, `mistral`, `qwen2`, `qwen3`** and
-  MoE **`qwen3moe`, `mixtral`**, plus **`qwen4exp`** (Qwen4-35B-A3B, CPU backend) and
-  **`glm5-next`** (GLM-5.3-Flash, CPU backend; split GGUF shard sets). Unsupported
-  architectures are rejected with clear errors.
+  MoE **`qwen3moe`, `mixtral`**, plus **`qwen4exp`** (Qwen4-35B-A3B, CPU backend) and **`mimo2`**
+  (hybrid sliding-window/full-attention MoE, CPU backend). Unsupported architectures are rejected
+  with clear errors.
 - **Split GGUF shard sets** (`<prefix>-NNNNN-of-MMMMM.gguf`): open zero-copy from any shard path or
   a directory containing the shards, with validated `split.no`/`split.count`/`split.tensors.count`
   metadata, duplicate-tensor and per-shard data-bounds checks, and clear missing/extra/truncated
@@ -143,23 +143,21 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   GPU/hybrid execution, MTP drafting, paged KV, snapshots, int8 KV and vision are deferred and
   rejected with clear errors (explicit `--gpu-layers all|auto|N>0` included); see
   [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md).
-- **GLM-5.3-Flash (`glm5-next`) CPU backend:** loads split (or single-file) GGUF shard sets with
-  strict validation of the 41 `glm5-next.*` geometry keys and 12 tokenizer keys (46 blocks,
-  hidden 4,096, vocab 154,880, context 1,048,576; unknown `glm5-next.*` keys rejected) and the
-  exact **1,412-tensor** inventory (block 45 NextN/MTP tensors are validated but skipped and
-  reported in `warnings`). 45 text layers: 34 KDA linear-attention layers (64 heads x 128,
-  causal depthwise conv kernel 4, bounded forget gate, delta-rule state) + 11 NoPE MLA/DSA layers
-  at 3, 7, ..., 43 (q-LoRA 1,536, 512-dim latent cache, absorbed attention, 32-head x 128 indexer
-  with 4-token key pools, 2,048-token / 512-group budget and always-selected unfinished tail),
-  4-stream mHC residual hyper-connections (20-pass Sinkhorn mixing), dense leading MLP layers
-  0–2 and 288-expert top-8 sigmoid MoE (+1 shared expert, normalized weights scaled by 2.5,
-  clamped SwiGLU) for layers 3–44; F32/Q8_0/Q3_K/Q4_K/Q6_K/IQ3_XXS/IQ4_XS weights, `glm4`
-  pre-tokenizer, native chat-template rendering (reasoning effort, `clear_thinking`, tools,
-  tool-call history sorting), thinking-aware streaming parser and stop tokens 154820/154827/
-  154829. Per-slot f32 KDA recurrent + latent/indexer state is reported as `f32` KV
-  (`loki info` adds a `glm5_next` summary). GPU/hybrid execution, MTP drafting, paged KV,
-  snapshots, int8 KV, speculative decoding and MoE cache options are deferred and rejected with
-  clear errors; see [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md).
+- **`mimo2` (hybrid sliding-window/full-attention MoE) CPU backend:** strict validation of 22
+  `mimo2.*` geometry/schedule keys, tokenizer metadata and the derived 508-tensor inventory
+  including checked full-file byte-range bounds (51 blocks: 48 text layers + 3 validated,
+  non-executed NextN/MTP blocks; 9 full-attention layers with 4 KV heads + 39 main sliding-window
+  layers with 8 KV heads and attention sinks; 64 query heads, 192/128 QK/V head dims, partial
+  RoPE on 64 dims with theta 1e7 full / 1e4 sliding, fused QKV projection, sliding window 128
+  previous tokens = 129-position span, value scale 0.707, dense SwiGLU on block 0 and 256-expert
+  top-8 sigmoid+bias MoE on blocks 1..47 with Q3_K/Q4_K/Q5_K experts), `qwen2` pre-tokenizer and
+  minijinja chat rendering with a Python-compatible `tojson(ensure_ascii=False)` filter (golden
+  France/thinking-off/tools/assistant-history renders and token ids), f32 KV with full-attention
+  caches + 129-row sliding rings reported as `f32` KV, and NextN warning on load. GPU/hybrid
+  execution, NextN/MTP drafting, speculative decoding, paged KV, snapshots, int8 KV, MoE cache
+  options, vision/audio input and Hugging Face/SafeTensors conversion are deferred and rejected
+  with clear errors (explicit `--gpu-layers all|auto|N>0` included); see
+  [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md).
 
 ### Serving & structured output
 - **OpenAI:** `/v1/chat/completions`, `/v1/completions`, `/v1/models` (+ streaming SSE, tools,
@@ -226,7 +224,6 @@ context, and host load. Full tables and methodology are in [`docs/`](docs/).
 | Paged KV 4 KiB pages (Auto → `IoLink`) | **957 / 1,136 MiB/s** container read/write | restores single-block pipeline (vs 523 / 178 MiB/s multi-block-only) |
 | Gen5 NVMe (64 KiB paged I/O) | **up to 5.9×** over the 4 KiB wave baseline | 1 MiB × 4-thread sequential read **13.7 GiB/s** |
 | Qwen4-35B-A3B (`qwen4exp`) CPU, 40 layers, 64-token greedy | **~8.8 tok/s decode · ~7.0 tok/s prefill** (warm OS cache; cold first touch ~1 tok/s) | single slot, f32 state, sequential prefill; MTP/GPU deferred; details in [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) |
-| GLM-5.3-Flash (`glm5-next`) CPU, 45 layers, 137.4 GiB split Q3_K_XL | load **0.28 s**; 1-token raw prompt forward **7.3 s**; 17-token chat prefill **53.4 s** (3.1 s/token avg), subsequent forward ~**0.7–1.4 s** | single slot, f32 recurrent/latent state, sequential prefill, demand-paged split GGUF shards; MTP/GPU deferred; single-run measurements in [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md) |
 
 Synthetic fixtures are labeled as such: no real MoE checkpoints were on disk when those numbers
 were recorded. See [`docs/MOE_GPU.md`](docs/MOE_GPU.md), [`docs/MOE_CPU.md`](docs/MOE_CPU.md),
@@ -366,7 +363,7 @@ flowchart LR
 | [`docs/PACKAGING.md`](docs/PACKAGING.md) | Native installer/Packaging builds, signing, notarization |
 | [`docs/RESEARCH_TRILLION_SCALE.md`](docs/RESEARCH_TRILLION_SCALE.md) | Feasibility of 150+ tok/s at trillion-parameter scale on consumer hardware |
 | [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) | Qwen4-35B-A3B (`qwen4exp`) CPU backend: metadata/tensor validation, math, state, parity and measured performance |
-| [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md) | GLM-5.3-Flash (`glm5-next`) CPU backend: split-shard metadata/tensor validation, KDA/MLA/indexer/mHC/MoE math, state, tokenizer/chat goldens, parity and measured performance |
+| [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md) | `mimo2` (hybrid sliding-window/full-attention MoE) CPU backend: metadata/tensor validation, math, state, chat/tokenizer goldens, limits |
 | [`docs/ROADMAP_MODELS.md`](docs/ROADMAP_MODELS.md) | Roadmap: MoE models, installers, platform support |
 
 ## Development
@@ -374,8 +371,8 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 797 unit/integration + 2 doctests = 799 tests (2 ignored helpers; real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (108 skip lines)
-LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior (same 799 pass, 108 skip lines)
+cargo test --workspace          # 806 unit/integration + 2 doctests = 808 tests (2 ignored helpers; real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (107 skip lines)
+LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior
 cargo build --release -p loki-cli
 ```
 
@@ -388,8 +385,8 @@ GPU tests run on the real adapter when available and print skip messages when no
   portability fallbacks and packaging scripts/CI, but native installers on those OSes have not
   been built/tested here yet.
 - **Models:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`
-  (Qwen4-35B-A3B, CPU backend only) and `glm5-next` (GLM-5.3-Flash, CPU backend only, split
-  GGUF shard sets) are supported. Additional MoE architectures need dedicated
+  (Qwen4-35B-A3B, CPU backend only) and `mimo2` (hybrid sliding-window/full-attention MoE, CPU
+  backend only) are supported. Additional MoE architectures need dedicated
   adapters; split GGUF checkpoints for architectures without an adapter still inspect cleanly
   (merged tensors/dtypes/bytes, shard list, `loadable: false` with a hint) and can be merged to a
   single GGUF with `loki convert`. SafeTensors and PyTorch `.bin` files/Hugging Face directories
@@ -408,12 +405,19 @@ GPU tests run on the real adapter when available and print skip messages when no
   HF→GGUF mapping. Output commits use a unique temp file and atomic replace (force) / no-replace
   hard link (without force). For
   `qwen4exp`, GPU/hybrid execution, MTP/next-token drafting, paged KV, snapshots, int8 KV and
-  vision are deferred; those options are rejected cleanly at load. The same deferral applies to
-  `glm5-next` (including the validated-but-skipped NextN/MTP block 45 and multimodal inputs). No
+  vision are deferred; those options are rejected cleanly at load. For `mimo2` (GGUF-only, no
+  Hugging Face conversion), GPU/hybrid execution, NextN/MTP execution, speculative decoding,
+  paged KV, snapshots, int8 KV, MoE cache options and vision/audio input are deferred and rejected
+  cleanly at load; its real-checkpoint tests are env-gated (`LOKI_MIMO2_MODEL`): the header-only
+  check ran on the real header (including a partial download prefix) and the complete
+  151,608,437,152-byte file's greedy France check returns `Paris` (`[59604]`, stop), with
+  release CLI `inspect`/`info`/`tokenize`/`run` verified. That is a single cold correctness run
+  (21-token prompt prefill 136.9 s on the 141 GiB file), not a steady-state benchmark; no other
   real large MoE checkpoint benchmarks are claimed beyond the measured CPU numbers in
-  [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) and
-  [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md); other GPU MoE numbers are from deterministic
-  synthetic fixtures.
+  [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md); other GPU MoE
+  numbers are from deterministic synthetic fixtures. See
+  [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md) for the `mimo2` synthetic golden parity, validation,
+  real-checkpoint evidence and deferred list.
 - **MoE fast path** runs all layers device-routed when the complete expert keyspace is resident in
   a layer-aligned cache, or a deterministic prefix of GPU layers when a partial cache (or a
   complete key space that cannot be layer-aligned) fits at least one whole layer plus one dynamic

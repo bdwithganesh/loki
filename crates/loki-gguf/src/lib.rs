@@ -752,6 +752,38 @@ impl GgufFile {
         Ok(gguf)
     }
 
+    /// Memory-map and parse only the GGUF header (metadata and tensor
+    /// directory) of a single-file checkpoint without requiring the tensor
+    /// payload bytes to be present.
+    ///
+    /// This is intended for header-complete files that are still being
+    /// written or downloaded: [`metadata`](Self::metadata) and
+    /// [`tensors`](Self::tensors) are parsed and validated the same way as
+    /// [`open`](Self::open) (including per-tensor `numel`/`byte_len`
+    /// derivation from dimensions and type), but tensor payload byte ranges
+    /// are not required to lie inside the mapped file prefix. Normal loads
+    /// must use [`open`](Self::open), which keeps the full range validation.
+    pub fn open_header_only(path: impl AsRef<Path>) -> Result<Self, GgufError> {
+        let path = path.as_ref();
+        if path.is_dir() {
+            return Err(GgufError::SplitDiscovery {
+                path: path.to_path_buf(),
+                detail: "header-only parsing requires a single GGUF file path".into(),
+            });
+        }
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        if len == 0 {
+            return Err(GgufError::UnexpectedEof("header"));
+        }
+        // SAFETY: the mapping is read-only; concurrent external truncation is
+        // undefined behaviour, as with any mmap-based reader.
+        let mmap = unsafe { Mmap::map(&file)? };
+        let mut gguf = Self::parse_impl(&mmap, false)?;
+        gguf.storage = FileStorage::Contiguous(Backing(Storage::Mmap(mmap)));
+        Ok(gguf)
+    }
+
     /// Open and validate a complete ordered set of split GGUF shards. When
     /// `preopened` holds the already parsed shard that triggered discovery its
     /// mmap and header parse are reused instead of parsed a second time.
@@ -1068,6 +1100,10 @@ impl GgufFile {
     }
 
     fn parse(bytes: &[u8]) -> Result<Self, GgufError> {
+        Self::parse_impl(bytes, true)
+    }
+
+    fn parse_impl(bytes: &[u8], check_tensor_ranges: bool) -> Result<Self, GgufError> {
         // Parse against an empty owned buffer; caller swaps in the real storage.
         // Because `parse` only inspects `bytes`, this is sound and avoids self-referential structs.
         let mut cur = Cursor {
@@ -1157,13 +1193,15 @@ impl GgufFile {
             }
         }
         let data_len = (bytes.len() - data_offset) as u64;
-        for t in &tensors {
-            let end = t
-                .offset
-                .checked_add(t.byte_len)
-                .ok_or_else(|| GgufError::BadTensorShape(t.name.clone()))?;
-            if end > data_len {
-                return Err(GgufError::UnexpectedEof("tensor data"));
+        if check_tensor_ranges {
+            for t in &tensors {
+                let end = t
+                    .offset
+                    .checked_add(t.byte_len)
+                    .ok_or_else(|| GgufError::BadTensorShape(t.name.clone()))?;
+                if end > data_len {
+                    return Err(GgufError::UnexpectedEof("tensor data"));
+                }
             }
         }
 
@@ -1529,6 +1567,37 @@ mod tests {
         assert_eq!(vals, vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
         let row = f.tensor_row_f32("weight", 2).unwrap();
         assert_eq!(row, vec![4.0, 5.0]);
+    }
+
+    #[test]
+    fn open_header_only_reads_header_of_truncated_file_without_payload_validation() {
+        let mut b = GgufBuilder::new();
+        b.add_metadata("general.architecture", Value::String("llama".into()));
+        b.add_metadata("general.name", Value::String("header-only".into()));
+        let data: Vec<u8> = (0..32u32).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        b.add_tensor("weight", &[32], GgmlType::F32, data);
+        let mut bytes = b.build().unwrap();
+        // Keep the header/tensor directory plus only 16 bytes of the 128-byte payload.
+        bytes.truncate(bytes.len() - 128 + 16);
+        let path =
+            std::env::temp_dir().join(format!("loki-gguf-header-only-{}.gguf", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let open_result = GgufFile::open(&path);
+        let header = GgufFile::open_header_only(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            open_result.is_err(),
+            "full open must reject truncated payload"
+        );
+        let header = header.expect("header-only parse");
+        assert_eq!(header.architecture(), Some("llama"));
+        assert_eq!(header.get_str("general.name"), Some("header-only"));
+        let info = header.tensor("weight").expect("tensor descriptor");
+        assert_eq!(info.dims, vec![32]);
+        assert_eq!(info.ty, GgmlType::F32);
+        assert_eq!(info.byte_len, 128);
+        assert_eq!(header.file_len(), bytes.len() as u64);
+        assert!(header.tensor_bytes("weight").is_err());
     }
 
     #[test]

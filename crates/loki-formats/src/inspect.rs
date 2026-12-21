@@ -133,14 +133,7 @@ pub fn inspect_model(path: &Path) -> Result<ModelSummary, FormatError> {
 }
 
 const GGUF_SUPPORTED_ARCHS: &[&str] = &[
-    "llama",
-    "mistral",
-    "qwen2",
-    "qwen3",
-    "qwen3moe",
-    "mixtral",
-    "qwen4exp",
-    "glm5-next",
+    "llama", "mistral", "qwen2", "qwen3", "qwen3moe", "mixtral", "qwen4exp", "mimo2", "glm5-next",
 ];
 
 fn inspect_gguf(path: &Path) -> Result<ModelReport, FormatError> {

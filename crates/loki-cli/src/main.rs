@@ -828,12 +828,12 @@ fn resolve_model(arg: &str, models_dir: &Path) -> Result<PathBuf> {
 }
 
 fn is_cpu_only_arch(arch: Option<&str>) -> bool {
-    matches!(arch, Some("qwen4exp" | "glm5-next"))
+    matches!(arch, Some("qwen4exp" | "mimo2" | "glm5-next"))
 }
 
 fn explicit_gpu_layers_guard(arch: Option<&str>, explicit: bool, layers: GpuLayers) -> Result<()> {
     if explicit && is_cpu_only_arch(arch) && layers != GpuLayers::Fixed(0) {
-        let arch = arch.unwrap_or("model");
+        let arch = arch.unwrap_or("this architecture");
         bail!(
             "{arch} uses the CPU backend only; omit --gpu-layers (or pass --gpu-layers 0): explicit --gpu-layers {layers} is not supported"
         );
@@ -842,7 +842,7 @@ fn explicit_gpu_layers_guard(arch: Option<&str>, explicit: bool, layers: GpuLaye
 }
 
 /// Reject explicit GPU-layer requests for CPU-only architectures
-/// (`qwen4exp`, `glm5-next`) at the CLI boundary, where the implicit
+/// (`qwen4exp`, `mimo2`, `glm5-next`) at the CLI boundary, where the implicit
 /// all-layers default is distinguishable from a flag.
 fn reject_explicit_gpu_layers_for_cpu_only(
     path: &Path,
@@ -2226,14 +2226,16 @@ mod tests {
     }
 
     #[test]
-    fn explicit_gpu_layers_guard_rejects_qwen4exp_non_cpu_requests() {
-        for layers in [GpuLayers::All, GpuLayers::Auto, GpuLayers::Fixed(4)] {
-            let err = explicit_gpu_layers_guard(Some("qwen4exp"), true, layers)
-                .expect_err("explicit GPU layer request must be rejected for qwen4exp");
-            assert!(err.to_string().contains("qwen4exp"), "{err}");
+    fn explicit_gpu_layers_guard_rejects_cpu_only_architectures() {
+        for arch in ["qwen4exp", "mimo2"] {
+            for layers in [GpuLayers::All, GpuLayers::Auto, GpuLayers::Fixed(4)] {
+                let err = explicit_gpu_layers_guard(Some(arch), true, layers)
+                    .expect_err("explicit GPU layer request must be rejected");
+                assert!(err.to_string().contains(arch), "{err}");
+            }
+            assert!(explicit_gpu_layers_guard(Some(arch), true, GpuLayers::Fixed(0)).is_ok());
+            assert!(explicit_gpu_layers_guard(Some(arch), false, GpuLayers::All).is_ok());
         }
-        assert!(explicit_gpu_layers_guard(Some("qwen4exp"), true, GpuLayers::Fixed(0)).is_ok());
-        assert!(explicit_gpu_layers_guard(Some("qwen4exp"), false, GpuLayers::All).is_ok());
         assert!(explicit_gpu_layers_guard(Some("llama"), true, GpuLayers::All).is_ok());
         assert!(explicit_gpu_layers_guard(None, true, GpuLayers::Auto).is_ok());
     }
