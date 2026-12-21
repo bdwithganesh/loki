@@ -2630,6 +2630,7 @@ impl GpuShared {
                 match kv_type {
                     KvCacheType::F16 => include_str!("shaders/rope_kv_store.wgsl"),
                     KvCacheType::Int8 => include_str!("shaders/rope_kv_store_i8.wgsl"),
+                    KvCacheType::F32 => unreachable!("GPU KV cache rejects f32"),
                 },
             ),
             attn: make_pipeline(
@@ -2639,6 +2640,7 @@ impl GpuShared {
                 match kv_type {
                     KvCacheType::F16 => include_str!("shaders/attn_fused.wgsl"),
                     KvCacheType::Int8 => include_str!("shaders/attn_fused_i8.wgsl"),
+                    KvCacheType::F32 => unreachable!("GPU KV cache rejects f32"),
                 },
             ),
             gate_up: make_pipeline(
@@ -2813,6 +2815,7 @@ impl GpuShared {
                 match kv_type {
                     KvCacheType::F16 => include_str!("shaders/kv_store_batch.wgsl"),
                     KvCacheType::Int8 => include_str!("shaders/kv_store_batch_i8.wgsl"),
+                    KvCacheType::F32 => unreachable!("GPU KV cache rejects f32"),
                 },
             ),
             attn: make_pipeline(
@@ -2822,6 +2825,7 @@ impl GpuShared {
                 match kv_type {
                     KvCacheType::F16 => include_str!("shaders/attn_batch.wgsl"),
                     KvCacheType::Int8 => include_str!("shaders/attn_batch_i8.wgsl"),
+                    KvCacheType::F32 => unreachable!("GPU KV cache rejects f32"),
                 },
             ),
             copy_last: make_pipeline(
@@ -3069,6 +3073,9 @@ impl GpuShared {
         let (k_words_tok, v_words_tok, k_scale_layer, v_scale_layer) = match kv_type {
             KvCacheType::F16 => (kv_dim / 2, v_dim / 2, 0usize, 0usize),
             KvCacheType::Int8 => (kv_dim / 4, v_dim / 4, scale_layer, scale_layer),
+            KvCacheType::F32 => {
+                return Err("f32 KV cache is not supported on the GPU backend".to_string())
+            }
         };
         let k_layer_words = capacity
             .checked_mul(k_words_tok)
@@ -3416,6 +3423,7 @@ impl GpuShared {
                 match self.kv_type {
                     KvCacheType::F16 => include_str!("shaders/md_rope_kv.wgsl"),
                     KvCacheType::Int8 => include_str!("shaders/md_rope_kv_i8.wgsl"),
+                    KvCacheType::F32 => unreachable!("GPU KV cache rejects f32"),
                 },
             ),
             attn: make_pipeline(
@@ -3425,6 +3433,7 @@ impl GpuShared {
                 match self.kv_type {
                     KvCacheType::F16 => include_str!("shaders/md_attn.wgsl"),
                     KvCacheType::Int8 => include_str!("shaders/md_attn_i8.wgsl"),
+                    KvCacheType::F32 => unreachable!("GPU KV cache rejects f32"),
                 },
             ),
             qk_norm: make_pipeline(
@@ -3716,6 +3725,9 @@ impl GpuShared {
             let k_base_layer = self.k_data_base(idx);
             let v_base_layer = self.v_data_base(idx);
             match self.kv_type {
+                KvCacheType::F32 => {
+                    return Err("f32 KV cache is not supported on the GPU backend".to_string())
+                }
                 KvCacheType::F16 => {
                     items.push(push_md_item(
                         &mut arena,
@@ -5052,6 +5064,7 @@ impl GpuRunner {
         let (k_row_bytes, v_row_bytes) = match shared.kv_type {
             KvCacheType::F16 => (k_dim * 2, v_dim * 2),
             KvCacheType::Int8 => (k_dim, v_dim),
+            KvCacheType::F32 => (k_dim * 4, v_dim * 4),
         };
         let k_bytes = rows * k_row_bytes;
         let v_bytes = rows * v_row_bytes;
@@ -5219,6 +5232,7 @@ impl GpuRunner {
         let (k_row_bytes, v_row_bytes) = match shared.kv_type {
             KvCacheType::F16 => (k_dim * 2, v_dim * 2),
             KvCacheType::Int8 => (k_dim, v_dim),
+            KvCacheType::F32 => (k_dim * 4, v_dim * 4),
         };
         let k_bytes = rows * k_row_bytes;
         let v_bytes = rows * v_row_bytes;

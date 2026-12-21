@@ -419,7 +419,7 @@ enum Commands {
     Bench(BenchArgs),
     /// Re-quantize a GGUF model to another quantization type.
     Quantize(QuantizeArgs),
-    /// Convert a SafeTensors or PyTorch .bin checkpoint, canonical Qwen4 legacy v3 .ninfer container (or Hugging Face directory) to a single GGUF file.
+    /// Convert a SafeTensors or PyTorch .bin checkpoint, split GGUF shard set, canonical Qwen4 legacy v3 .ninfer container (or Hugging Face directory) to a single GGUF file.
     Convert(ConvertArgs),
 }
 
@@ -599,7 +599,7 @@ struct InfoArgs {
 
 #[derive(Args, Debug)]
 struct InspectArgs {
-    /// Model file (GGUF, SafeTensors, PyTorch .bin, legacy v3 .ninfer, legacy GGML, ONNX) or Hugging Face model directory.
+    /// Model file (GGUF, split GGUF shard, SafeTensors, PyTorch .bin, legacy v3 .ninfer, legacy GGML, ONNX) or Hugging Face / split-GGUF model directory.
     model: String,
     /// Print the inspection report as JSON.
     #[arg(long)]
@@ -608,7 +608,7 @@ struct InspectArgs {
 
 #[derive(Args, Debug)]
 struct ConvertArgs {
-    /// Source model: SafeTensors or PyTorch .bin file, Qwen4 legacy v3 .ninfer container, or a Hugging Face model directory.
+    /// Source model: SafeTensors or PyTorch .bin file, split GGUF shard/directory, Qwen4 legacy v3 .ninfer container, or a Hugging Face model directory.
     model: String,
     /// Output GGUF path.
     #[arg(long, short = 'o', value_name = "PATH")]
@@ -828,7 +828,7 @@ fn resolve_model(arg: &str, models_dir: &Path) -> Result<PathBuf> {
 }
 
 fn explicit_gpu_layers_guard(arch: Option<&str>, explicit: bool, layers: GpuLayers) -> Result<()> {
-    if let Some(name) = arch.filter(|a| matches!(*a, "qwen4exp" | "muse-glimmer")) {
+    if let Some(name) = arch.filter(|a| matches!(*a, "qwen4exp" | "mimo2" | "muse-glimmer")) {
         if explicit && layers != GpuLayers::Fixed(0) {
             bail!(
                 "{name} uses the CPU backend only; omit --gpu-layers (or pass --gpu-layers 0): explicit --gpu-layers {layers} is not supported"
@@ -839,7 +839,7 @@ fn explicit_gpu_layers_guard(arch: Option<&str>, explicit: bool, layers: GpuLaye
 }
 
 /// Reject explicit GPU-layer requests for CPU-only architectures
-/// (`qwen4exp`, `muse-glimmer`) at the CLI boundary, where the implicit
+/// (`qwen4exp`, `mimo2`, `muse-glimmer`) at the CLI boundary, where the implicit
 /// all-layers default is distinguishable from a flag.
 fn reject_explicit_gpu_layers_for_cpu_only(
     path: &Path,
@@ -2224,7 +2224,7 @@ mod tests {
 
     #[test]
     fn explicit_gpu_layers_guard_rejects_cpu_only_architectures() {
-        for arch in ["qwen4exp", "muse-glimmer"] {
+        for arch in ["qwen4exp", "mimo2", "muse-glimmer"] {
             for layers in [GpuLayers::All, GpuLayers::Auto, GpuLayers::Fixed(4)] {
                 let err = explicit_gpu_layers_guard(Some(arch), true, layers)
                     .expect_err("explicit GPU layer request must be rejected");

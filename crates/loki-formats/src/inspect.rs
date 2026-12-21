@@ -140,6 +140,7 @@ const GGUF_SUPPORTED_ARCHS: &[&str] = &[
     "qwen3moe",
     "mixtral",
     "qwen4exp",
+    "mimo2",
     "muse-glimmer",
 ];
 
@@ -199,9 +200,32 @@ fn inspect_gguf(path: &Path) -> Result<ModelReport, FormatError> {
         ));
     }
 
+    let shards = if gguf.is_sharded() {
+        gguf.shards()
+            .iter()
+            .map(|s| ShardInfo {
+                file: file_name_of(&s.path),
+                bytes: s.file_len,
+                tensor_bytes: s.tensor_bytes,
+                tensors: s.tensor_count,
+            })
+            .collect()
+    } else {
+        vec![ShardInfo {
+            file: file_name_of(path),
+            bytes: gguf.file_len(),
+            tensor_bytes: total_tensor_bytes,
+            tensors: tensor_count,
+        }]
+    };
+
     Ok(ModelReport {
         format: "gguf".to_string(),
-        container: "gguf".to_string(),
+        container: if gguf.is_sharded() {
+            "gguf-sharded".to_string()
+        } else {
+            "gguf".to_string()
+        },
         path: path.display().to_string(),
         architecture,
         name,
@@ -209,12 +233,7 @@ fn inspect_gguf(path: &Path) -> Result<ModelReport, FormatError> {
         total_params,
         total_tensor_bytes,
         dtypes,
-        shards: vec![ShardInfo {
-            file: file_name_of(path),
-            bytes: gguf.file_len(),
-            tensor_bytes: total_tensor_bytes,
-            tensors: tensor_count,
-        }],
+        shards,
         resources: Vec::new(),
         loadable,
         hint,

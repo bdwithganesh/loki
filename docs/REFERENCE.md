@@ -6,16 +6,21 @@
 **A pure-Rust GGUF LLM inference engine, OpenAI/Anthropic/llama.cpp-compatible server, and CLI.**
 
 Loki is an original, pure-Rust GGUF LLM inference engine and server. It reads **GGUF** files
-natively on the CPU and GPU (wgpu/WGSL) without C++ or vendor SDK dependencies, and also loads
+natively on the CPU and GPU (wgpu/WGSL) without C++ or vendor SDK dependencies — single files and
+**split GGUF shard sets** (`<prefix>-NNNNN-of-MMMMM.gguf`, opened from any shard or the shard
+directory with one zero-copy mmap per shard) — and also loads
 Hugging Face **SafeTensors** and **PyTorch `.bin`** checkpoints (single file, indexed shards, or a
 model directory with `config.json` + tokenizer files) directly for
 `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral` via a read-only virtual GGUF view
 (`loki-formats`), plus canonical Qwen4-35B-A3B **legacy v3 containers** (`.ninfer`) directly for
-`qwen4exp`, and GGUF Muse-Glimmer 1.5 30B text checkpoints directly for `muse-glimmer`
-(CPU-only text backend). `loki convert` streams those checkpoints into canonical GGUF; `loki inspect`
+`qwen4exp`, and GGUF checkpoints directly for `muse-glimmer` (Muse-Glimmer 1.5 30B
+dense text, CPU-only text backend) and `mimo2` (hybrid sliding-window/full-attention MoE,
+CPU backend). `loki convert` streams those checkpoints (and split GGUF shard sets, merged into one
+single-file GGUF) into canonical GGUF; `loki inspect`
 also summarizes legacy GGML and ONNX files (inspect-only), legacy v3 containers for other
-architectures (inspect-only), and uses a metadata-only PyTorch view (no storage decompression or
-tensor gathers). See
+architectures (inspect-only), split GGUF shard sets whose architecture adapter is still pending
+(for example `glm5-next` / MiniMax: merged tensors/bytes/shards with `loadable: false` hint), and
+uses a metadata-only PyTorch view (no storage decompression or tensor gathers). See
 [docs/PORTING.md](PORTING.md) for the feature and implementation status map and
 [docs/MODEL_FORMATS.md](MODEL_FORMATS.md) for the format matrix and mapping rules.
 
@@ -27,6 +32,21 @@ tensor gathers). See
   `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, `TQ1_0`, `TQ2_0`, `MXFP4`, `NVFP4`,
   `Q1_0`, `Q2_0`, and `PTQ1_0`. Only the legacy repacked ids (`Q4_0_4_4`/`4_8`/`8_8`,
   `IQ4_NL_4_4`/`4_8`/`8_8`, removed from current ggml/GGUF files) are rejected.
+- **Split GGUF shard sets** (`split.count > 1`): `GgufFile::open` resolves siblings from any
+  standard-named shard path or scans a directory for the shard set (ignoring non-matching
+  companions, cache subdirectories and `*.incomplete` files), validates `split.no`/`split.count`/
+  `split.tensors.count` consistency, unique tensor names and per-shard data bounds, and exposes
+  the merged view through the unchanged accessors backed by one mmap per shard
+  (`FileStorage::Sharded`, `is_sharded()`, `shards() -> &[GgufShardInfo]`,
+  `tensor_backing_range`). Missing shards report `SplitMissingShard` naming every absent
+  `-NNNNN-of-MMMMM.gguf` file; extra/conflicting sets report `SplitDiscovery`; truncated/empty
+  shards report `SplitShard` with the path; metadata/tensor-count problems report `SplitMetadata`/
+  `SplitTensorCount`. Single-file GGUF parsing, validation, errors and fingerprints are unchanged.
+  `loki inspect` reports merged totals plus one `shards[]` entry per shard (`container:
+  "gguf-sharded"`); `loki convert` merges a split shard set into one canonical GGUF and strips
+  `split.*` metadata; `loki quantize` on a split input also writes a single GGUF. Slot-cache
+  fingerprints are stable across which shard is opened and across shard directory/prefix renames
+  (metadata from shard 0 + per-shard tensor layout + summed shard bytes, never paths).
 - **Multi-format loading (`loki-formats`)** — Hugging Face **SafeTensors** and **PyTorch `.bin`**
   (single file, sharded with `model.safetensors.index.json` / `pytorch_model.bin.index.json`, or a
   model directory) for `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral` map
@@ -487,7 +507,9 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   [docs/PAGED_KV.md](PAGED_KV.md).
 - **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`
   (Qwen4-35B-A3B, CPU backend only; see the Qwen4exp note below and
-  [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md)) and `muse-glimmer` (Muse-Glimmer 1.5 30B dense text,
+  [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md)), `mimo2` (hybrid sliding-window/full-attention MoE,
+  CPU backend only, GGUF-only; see the `mimo2` note below and
+  [docs/MIMO2_CPU.md](MIMO2_CPU.md)), and `muse-glimmer` (Muse-Glimmer 1.5 30B dense text,
   CPU backend only; see [docs/MUSE_GLIMMER_CPU.md](MUSE_GLIMMER_CPU.md)).
 - **Tokenizers:** GPT-2 byte-level BPE (with GPT-2 / Llama-3 / Llama-4/GPT-4o `llama4` / Qwen
   pre-tokenizer patterns, BOS-literal dedup for templates that render BOS themselves) and
@@ -575,20 +597,24 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   Face downloader, and a GGUF re-quantizer (`loki quantize <model> --to <type|recipe> [--fallback
   TYPE] [--output PATH] [--force]`) covering every live GGML target type plus mixed recipes
   (`q4_k_m`, `q4_k_s`, `q5_k_m`, `q5_k_s`, `q3_k_m`, `q3_k_s`).
-  `run`/`serve`/`bench`/`info`/`tokenize`/`chat` accept a GGUF file, a SafeTensors file, a PyTorch
+  `run`/`serve`/`bench`/`info`/`tokenize`/`chat` accept a GGUF file (single or split shard path),
+  a split GGUF shard directory, a SafeTensors file, a PyTorch
   `.bin` file, a Qwen4 legacy v3 `.ninfer` container, or a Hugging Face model directory (plus
   catalog ids/file names for GGUF entries).
   `loki inspect <path> [--json]` prints a JSON-serializable `ModelReport` (format, container,
   architecture, name, tensor/param counts, dtype histogram, shards, resources, loadable, hint,
-  warnings) using headers only, including legacy v3 `.ninfer`, legacy GGML and ONNX report
-  variants.
+  warnings) using headers only, including split GGUF (`container: "gguf-sharded"`, shard list,
+  merged totals, `loadable: false` hint for architectures without adapters such as `glm5-next`),
+  legacy v3 `.ninfer`, legacy GGML and ONNX report variants.
   `loki convert <src> -o out.gguf [--to gguf] [--quant copy|f32|f16|bf16|q8_0|q4_k_m|...]
-  [--force]` converts SafeTensors/PyTorch `.bin` files, HF directories or canonical Qwen4
+  [--force]` converts SafeTensors/PyTorch `.bin` files, HF directories, split GGUF shard
+  sets/shard directories (merged into a single GGUF) or canonical Qwen4
   `.ninfer` containers into a single GGUF with streaming writes; `copy` is byte-identical, other
   targets cast/re-encode rows (rows whose source/target/f32 scratch exceed 8 MiB are rejected
   clearly), keep the block-aligned source quantization for incompatible quantized rows, fall back
   to F32 only for incompatible unquantized rows, and print preflight size/fallback estimates before
-  writing plus fallback records (`requested`/`actual`/`reason`).
+  writing plus fallback records (`requested`/`actual`/`reason`). Single-file GGUF inputs remain
+  rejected as already-GGUF (use `loki quantize`); split GGUF inputs are accepted and merged.
   Global `--max-materialize-mib MIB` sets the direct-load and convert budget for PyTorch deflated
   storage / non-contiguous gathers and legacy v3 materialized transforms (planned convert tensors
   stream without materializing).
@@ -646,6 +672,45 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   parity, measured real-artifact timings (`loki inspect` 1.37 s, `loki info` 1.66 s, 166-token
   chat prompt greedy 63.9 s first / 2.9 s cached, raw prompt returns `Paris` at 3.78 tok/s
   decode) and gated tests are in [docs/MUSE_GLIMMER_CPU.md](MUSE_GLIMMER_CPU.md).
+- **`mimo2` (hybrid sliding-window/full-attention MoE) CPU backend:** strict validation of 32
+  required metadata keys (22 `mimo2.*` architecture keys, 8 tokenizer keys + `general.architecture`/
+  `general.type`; optional `general.name`/`file_type`/`quantization_version` and optional
+  `add_bos_token`/`add_eos_token` default false) covering 51 blocks = 48 text layers + 3 validated,
+  non-executed NextN/MTP blocks; 9 full-attention blocks with 4 KV heads and 39 main
+  sliding-window blocks with 8 KV heads + attention sinks; hidden 4096, vocab 152,576, dense FF
+  16,384, 64 query heads, 192/128 QK/V head dims, partial RoPE on 64 dims with theta 1e7 full /
+  1e4 sliding, sliding window 128 previous tokens = 129-position span, value scale 0.707, 256
+  routed experts top-8 with sigmoid gating + selection bias, expert width 2,048, no shared expert.
+  The GGUF header is authoritative where older published configs diverge (RMS epsilon 1e-6, not
+  1e-5; full RoPE theta 1e7, not 5e6); unknown `mimo2.*` keys (the reference header has exactly
+  the 22 keys, no vision/audio keys) are rejected; tokenizer metadata requires GPT-2 BPE, `qwen2`
+  pre-tokenizer, 152,576 tokens, 151,387 merges, eos 151,645, pad 151,643, add_bos/eos false,
+  special tokens, non-empty chat template. The derived 508-tensor inventory (fused `attn_qkv` rows
+  `[Q | K | V]`; norms/sinks/router F32; supported block-aligned matrix storage types with Q3_K
+  gate/up + Q4_K/Q5_K down experts in the reference file; checked full-file byte-range bounds;
+  `validate_tensor_directory` for header-only validation). `loki info` adds a `mimo2` summary,
+  `file_bytes`, a warning that NextN blocks are not executed and the actual `f32` KV type (serve
+  `/props` follows; `Mimo2Runner::kv_type()` returns `KvCacheType::F32`, an internal variant not
+  accepted by `--kv-type`); backend label `cpu (mimo2)`. The tokenizer uses the existing `qwen2`
+  pre-tokenizer; chat templates render via minijinja with a custom Python-compatible `tojson`
+  filter registered globally (defaults follow Python `json.dumps`: `ensure_ascii=true`, literal
+  `<>&'` with no HTML escaping, Python separators; `indent` accepts none/bools-as-int/widths) and
+  match the golden France (19 ids), thinking-off (21 ids), tools (92 ids) and assistant-history
+  (36 ids) renders. Goldens: tiny fp32 reference logits match to 2.38e-7 max abs error across 8
+  positions crossing the sliding ring; quantized synthetic coverage runs Q8_0/Q3_K/Q4_K/Q5_K
+  weights against a dequantized F32 twin (max diff 0) and an independent f64 expert-slicing
+  reference across all four experts (hidden 512 / expert width 256 row-stride check with
+  per-expert perturbations); `Mimo2Runner::new` rejects invalid hand-built configs.
+  `--device gpu`, explicit `--gpu-layers all|auto|N>0`, `--kv-type int8`, paged KV,
+  `--prompt-cache-dir`/snapshots, speculative/draft options, GPU MoE/VRAM flags and vision/audio
+  are deferred and rejected with clear `UnsupportedFeature` errors. Real-checkpoint tests are
+  env-gated by `LOKI_MIMO2_MODEL`: a header-only test runs on the final file or a header-complete
+  `.incomplete` download (raw 22-key metadata/values, 508-tensor directory, real tokenizer/chat
+  goldens, option rejection; verified on a partial prefix during download and on the complete
+  file), while complete-file tests require the exact 151,608,437,152-byte file (Engine load,
+  summary, greedy France `Paris` check; verified with token `[59604]` / `"Paris"` / `Stop` and
+  release CLI inspect/info/tokenize/run sanity). Details in
+  [docs/MIMO2_CPU.md](MIMO2_CPU.md).
 
 ## Quick start
 
@@ -1576,8 +1641,9 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   legacy v3 `.ninfer` containers (`qwen4exp`) are loadable by Loki today. Other legacy v3
   architectures (e.g. DeepSeek V4.1 text containers, component-only Engram tables), legacy GGML
   and ONNX files are inspect-only with clear hints; `loki convert` supports the same Qwen4 legacy
-  v3 containers. `qwen4exp` is supported on the CPU backend only; GPU/hybrid execution, MTP
-  drafting, paged KV, snapshots and vision are deferred and rejected at load.
+  v3 containers. `qwen4exp` and `mimo2` are supported on the CPU backend only; GPU/hybrid
+  execution, MTP/NextN drafting, paged KV, snapshots, int8 KV and vision are deferred and
+  rejected at load (`mimo2` is GGUF-only and has no Hugging Face conversion path).
 - **Continuous batching caveats:** full-GPU slots batch decode steps of up to 8 active slots into one
   multi-row step when `--max-concurrency > 1` and the shared KV pool fits device buffer limits
   (`pool_bytes ≤ min(max_buffer_size, max_storage_buffer_binding_size)`, `kv_words × slots ≤ u32::MAX`);
@@ -1895,9 +1961,10 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   text, counting the decoded token text of each entry (including the echoed prompt when
   `echo:true`); stop-string truncation mid-token can make the triggering token entry extend past
   the truncated text. Zero-completion streaming chunks keep `logprobs: null`.
-- Models outside `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral`/`qwen4exp` are rejected
-  with an explicit `UnsupportedArchitecture` error (for example Gemma, DeepSeek, Mistral 3/5,
-  Flint, Inkling, or other Qwen4 geometries outside the validated `qwen4exp` layout).
+- Models outside `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral`/`qwen4exp`/`mimo2` are
+  rejected with an explicit `UnsupportedArchitecture` error (for example Gemma, DeepSeek,
+  Mistral 3/5, Flint, Inkling, or other Qwen4/MiMo geometries outside the validated `qwen4exp` /
+  `mimo2` layouts).
 - **Tool-call parsing covers `<tool_call>` blocks only:** markup from Qwen2.5/Qwen3/Hermes-style
   templates is parsed into OpenAI `tool_calls` / Anthropic `tool_use`; bare JSON without tags,
   Llama-3 `<|python_tag|>` / Mistral `[TOOL_CALLS]` native formats, code-fence-wrapped JSON, and
@@ -1916,12 +1983,13 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (**746 unit/integration tests + 2 loki-io doctests = 748 passing test cases; 2 ignored
-helpers; RTX 4080 zero skips; 103 GPU/env no-adapter skip lines** — Phase C multi-format counts:
-`loki-formats` 82 [22 lib unit tests + 4 `convert` + 16 `hf_mapping` + 10 `inspect` + 11
-`legacy_v3` + 9 `safetensors` + 10 `torch_bin`], `loki-cli` 22 [14 lib + 8 `formats_cli`],
-`loki-engine` 413 passed + 1 ignored [392 lib passed + 1 ignored helper, 14 `formats`, 7
-`qwen4exp`], `loki-gguf` 86 passed + 1 ignored helper [85 lib + 1 `simd_env`], `loki-tokenizer`
+Unit tests (**770 unit/integration tests + 2 loki-io doctests = 772 passing test cases; 2 ignored
+helpers; RTX 4080 zero skips; 103 GPU/env no-adapter skip lines** — split GGUF + multi-format counts:
+`loki-formats` 89 [22 lib unit tests + 4 `convert` + 16 `hf_mapping` + 10 `inspect` + 11
+`legacy_v3` + 9 `safetensors` + 7 `split_gguf` + 10 `torch_bin`], `loki-cli` 23 [14 lib + 9
+`formats_cli`], `loki-engine` 415 passed + 1 ignored [393 lib passed + 1 ignored helper, 15
+`formats`, 7 `qwen4exp`], `loki-gguf` 100 passed + 1 ignored helper [88 lib + 1 `simd_env` + 11
+`split`], `loki-tokenizer`
 9, `loki-registry` 4, `loki-serve` 56, `loki-io` 74 + 2 doctests): the following historical
 baseline summary records the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,
 parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512

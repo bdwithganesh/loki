@@ -37,9 +37,20 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
 
 ### Engine & models
 - **Native GGUF** (mmap-backed) with validation — dense **`llama`, `mistral`, `qwen2`, `qwen3`** and
-  MoE **`qwen3moe`, `mixtral`**, plus **`qwen4exp`** (Qwen4-35B-A3B, CPU backend) and
-  **`muse-glimmer`** (Muse-Glimmer 1.5 30B dense text, CPU backend). Unsupported architectures
-  are rejected with clear errors.
+  MoE **`qwen3moe`, `mixtral`**, plus **`qwen4exp`** (Qwen4-35B-A3B, CPU backend),
+  **`mimo2`** (hybrid sliding-window/full-attention MoE, CPU backend) and **`muse-glimmer`**
+  (Muse-Glimmer 1.5 30B dense text, CPU backend). Unsupported architectures are rejected with
+  clear errors.
+- **Split GGUF shard sets** (`<prefix>-NNNNN-of-MMMMM.gguf`): open zero-copy from any shard path or
+  a directory containing the shards, with validated `split.no`/`split.count`/`split.tensors.count`
+  metadata, duplicate-tensor and per-shard data-bounds checks, and clear missing/extra/truncated
+  shard errors naming the offending file. All existing `GgufFile` accessors and the engine consume
+  the merged view unchanged; `loki inspect` reports merged tensor/dtype/byte totals plus the shard
+  list, and `loki convert` merges a split shard set into a single canonical GGUF. Split
+  checkpoints whose architecture has no adapter yet inspect cleanly with `loadable: false` and a
+  clear hint; shard directories ignore non-matching companions (such as single-file `mmproj-*.gguf`),
+  1-of-1 single-file names, download caches and `*.incomplete` files, group prefixes
+  case-insensitively, and reject split-named companion shard sets as ambiguous.
 - **Multi-format loading (`loki-formats`):** Hugging Face **SafeTensors** and **PyTorch `.bin`**
   checkpoints — a single file, indexed shards, or a model directory with `config.json` + tokenizer
   files — load directly for `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe` and `mixtral` by
@@ -59,13 +70,15 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   checkpoints; raise the budget or run `loki convert`). GPTQ/AWQ/FP8/bitsandbytes checkpoints,
   sliding-window attention, RoPE scaling other than linear/yarn, shared experts and non-SiLU
   activations are rejected clearly.
-  **`loki inspect <file|dir> [--json]`** summarizes GGUF, SafeTensors, PyTorch `.bin`, legacy v3
+  **`loki inspect <file|dir> [--json]`** summarizes GGUF (single file or split shard set/shard
+  directory, including shard names/sizes/tensor counts), SafeTensors, PyTorch `.bin`, legacy v3
   (`.ninfer`) and HF directories from headers/metadata without loading weights, and inspects legacy
   pre-GGUF **GGML** (`ggml`/`ggmf`/`ggjt`/`ggla`) and **ONNX** models as inspect-only summaries
   (unknown STRING/sub-byte/external initializer sizes are excluded rather than fabricated);
   `run`/`chat`/`bench`/`serve`/`info`/`tokenize` accept files or directories. **`loki convert <src>
   -o out.gguf [--quant copy|f32|f16|bf16|q8_0|q4_k_m|...] [--force]`** streams SafeTensors,
-  PyTorch `.bin` and canonical Qwen4 `.ninfer` inputs into a canonical GGUF (byte-identical `copy`
+  PyTorch `.bin`, split GGUF shard sets and canonical Qwen4 `.ninfer` inputs into a canonical GGUF
+  (byte-identical `copy`
   or row-wise casts/quantization; block-incompatible already-quantized source rows keep their
   block-aligned source type, e.g. the Q8_0 PLE table under K-quant recipes, while unquantized
   rows fall back to F32, with fallbacks reported and a preflight size estimate printed before
@@ -145,6 +158,21 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   implemented. GPU/hybrid execution, vision (`mmproj`), DFlash2 drafting, paged KV, snapshots,
   persistent prompt caches, int8/F16 KV and the native ATEM output parser are deferred and
   rejected/deferred explicitly; see [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md).
+- **`mimo2` (hybrid sliding-window/full-attention MoE) CPU backend:** strict validation of 22
+  `mimo2.*` geometry/schedule keys, tokenizer metadata and the derived 508-tensor inventory
+  including checked full-file byte-range bounds (51 blocks: 48 text layers + 3 validated,
+  non-executed NextN/MTP blocks; 9 full-attention layers with 4 KV heads + 39 main sliding-window
+  layers with 8 KV heads and attention sinks; 64 query heads, 192/128 QK/V head dims, partial
+  RoPE on 64 dims with theta 1e7 full / 1e4 sliding, fused QKV projection, sliding window 128
+  previous tokens = 129-position span, value scale 0.707, dense SwiGLU on block 0 and 256-expert
+  top-8 sigmoid+bias MoE on blocks 1..47 with Q3_K/Q4_K/Q5_K experts), `qwen2` pre-tokenizer and
+  minijinja chat rendering with a Python-compatible `tojson(ensure_ascii=False)` filter (golden
+  France/thinking-off/tools/assistant-history renders and token ids), f32 KV with full-attention
+  caches + 129-row sliding rings reported as `f32` KV, and NextN warning on load. GPU/hybrid
+  execution, NextN/MTP drafting, speculative decoding, paged KV, snapshots, int8 KV, MoE cache
+  options, vision/audio input and Hugging Face/SafeTensors conversion are deferred and rejected
+  with clear errors (explicit `--gpu-layers all|auto|N>0` included); see
+  [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md).
 
 ### Serving & structured output
 - **OpenAI:** `/v1/chat/completions`, `/v1/completions`, `/v1/models` (+ streaming SSE, tools,
@@ -262,11 +290,14 @@ cargo build --release
 .\target\release\loki.exe inspect .\models\qwen4.ninfer --json   # legacy v3: Qwen4 loads directly; other architectures inspect-only
 .\target\release\loki.exe run .\models\qwen4.ninfer --prompt "The capital of France is" --max-tokens 32 --temperature 0
 .\target\release\loki.exe convert .\models\qwen4.ninfer -o .\models\qwen4.gguf --quant copy
+.\target\release\loki.exe inspect .\models\split-model-00001-of-00004.gguf --json   # split GGUF shard set
+.\target\release\loki.exe run .\models\split-dir --prompt "The capital of France is" --max-tokens 32
+.\target\release\loki.exe convert .\models\split-dir -o .\models\split-merged.gguf
 ```
 
-Local GGUF paths, SafeTensors or PyTorch `.bin` files, canonical Qwen4 legacy v3 `.ninfer`
-containers and Hugging Face model directories all work
-(`loki run .\models\model.gguf ...`, `loki run .\models\hf-model ...`,
+Local GGUF paths (single files or split shard paths/directories), SafeTensors or PyTorch `.bin`
+files, canonical Qwen4 legacy v3 `.ninfer` containers and Hugging Face model directories all work
+(`loki run .\models\model.gguf ...`, `loki run .\models\split-dir ...`, `loki run .\models\hf-model ...`,
 `loki run .\models\pytorch_model.bin ...` or `loki run .\models\qwen4.ninfer ...`), and
 `--models-dir DIR` /
 `LOKI_MODELS_DIR` changes the model directory. On Linux/macOS use `./target/release/loki`.
@@ -321,8 +352,8 @@ flowchart LR
 
 | Crate | Role |
 |---|---|
-| `loki-gguf` | GGUF parser/builder, virtual GGUF backing, streaming writer, quantization encode/decode/dot kernels (AVX-512, AVX2, scalar) |
-| `loki-formats` | format detection/inspection, SafeTensors + PyTorch `.bin` readers (single/sharded/HF dir; ZIP/ZIP64 + restricted pickle + pure-Rust `flate2`), legacy v3 `.ninfer` reader + Qwen4 `qwen4exp` mapping, HF config/tensor/tokenizer → virtual GGUF synthesis, streaming `loki convert`, legacy GGML/ONNX inspect |
+| `loki-gguf` | GGUF parser/builder, split GGUF multi-shard discovery/mmap backing, virtual GGUF backing, streaming writer, quantization encode/decode/dot kernels (AVX-512, AVX2, scalar) |
+| `loki-formats` | format detection/inspection, split GGUF inspect/merge, SafeTensors + PyTorch `.bin` readers (single/sharded/HF dir; ZIP/ZIP64 + restricted pickle + pure-Rust `flate2`), legacy v3 `.ninfer` reader + Qwen4 `qwen4exp` mapping, HF config/tensor/tokenizer → virtual GGUF synthesis, streaming `loki convert`, legacy GGML/ONNX inspect |
 | `loki-tokenizer` | BPE (`gpt2`) and SentencePiece (`llama`) tokenizer + streaming decoder |
 | `loki-engine` | model config/validation, CPU/GPU forward pass, MoE runtime, KV cache, paged KV, sampler, grammar, speculative decoding |
 | `loki-io` | 4 KiB block I/O engine: aligned buffers, unbuffered files, wave batching, Windows IOCP/overlapped backend |
@@ -336,7 +367,7 @@ flowchart LR
 | Document | What's inside |
 |---|---|
 | [`docs/REFERENCE.md`](docs/REFERENCE.md) | Detailed feature, CLI, server API, and verification reference |
-| [`docs/MODEL_FORMATS.md`](docs/MODEL_FORMATS.md) | Multi-format support matrix, SafeTensors/PyTorch `.bin`/HF and legacy v3 `.ninfer` direct loading, virtual GGUF view, config/tensor/tokenizer mapping, `loki convert`, legacy GGML/ONNX inspect, limits, dependency/license notes |
+| [`docs/MODEL_FORMATS.md`](docs/MODEL_FORMATS.md) | Multi-format support matrix, split GGUF shard discovery/validation/inspect/merge, SafeTensors/PyTorch `.bin`/HF and legacy v3 `.ninfer` direct loading, virtual GGUF view, config/tensor/tokenizer mapping, `loki convert`, legacy GGML/ONNX inspect, limits, dependency/license notes |
 | [`docs/PORTING.md`](docs/PORTING.md) | Architecture mapping, supported features/limits, full verification history |
 | [`docs/MOE_GPU.md`](docs/MOE_GPU.md) | GPU MoE routing, raw expert cache, complete + layer-pinned partial fast paths, benchmarks, limits |
 | [`docs/MOE_PHASE2C_DESIGN.md`](docs/MOE_PHASE2C_DESIGN.md) | Phase 2C-1 layer-pinned partial fast path design and implementation record |
@@ -349,6 +380,7 @@ flowchart LR
 | [`docs/RESEARCH_TRILLION_SCALE.md`](docs/RESEARCH_TRILLION_SCALE.md) | Feasibility of 150+ tok/s at trillion-parameter scale on consumer hardware |
 | [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) | Qwen4-35B-A3B (`qwen4exp`) CPU backend: metadata/tensor validation, math, state, parity and measured performance |
 | [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md) | Muse-Glimmer 1.5 30B (`muse-glimmer`) CPU backend: geometry, tensor conventions, math, KV rings, tokenizer/chat, verification and deferred features |
+| [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md) | `mimo2` (hybrid sliding-window/full-attention MoE) CPU backend: metadata/tensor validation, math, state, chat/tokenizer goldens, limits |
 | [`docs/ROADMAP_MODELS.md`](docs/ROADMAP_MODELS.md) | Roadmap: MoE models, installers, platform support |
 
 ## Development
@@ -356,7 +388,7 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 746 unit/integration + 2 doctests = 748 tests (2 ignored helpers; real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (103 skip lines)
+cargo test --workspace          # 806 unit/integration + 2 doctests = 808 tests (2 ignored helpers; real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (107 skip lines)
 LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior
 cargo build --release -p loki-cli
 ```
@@ -370,9 +402,12 @@ GPU tests run on the real adapter when available and print skip messages when no
   portability fallbacks and packaging scripts/CI, but native installers on those OSes have not
   been built/tested here yet.
 - **Models:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`
-  (Qwen4-35B-A3B, CPU backend only) and `muse-glimmer` (Muse-Glimmer 1.5 30B dense text, CPU
-  backend only) are supported. Additional MoE architectures need dedicated
-  adapters. SafeTensors and PyTorch `.bin` files/Hugging Face directories for the six dense/MoE
+  (Qwen4-35B-A3B, CPU backend only), `mimo2` (hybrid sliding-window/full-attention MoE, CPU
+  backend only) and `muse-glimmer` (Muse-Glimmer 1.5 30B dense text, CPU backend only) are
+  supported. Additional MoE architectures need dedicated adapters; split GGUF checkpoints for
+  architectures without an adapter still inspect cleanly (merged tensors/dtypes/bytes, shard
+  list, `loadable: false` with a hint) and can be merged to a single GGUF with `loki convert`.
+  SafeTensors and PyTorch `.bin` files/Hugging Face directories for the six dense/MoE
   architectures load directly and convert to GGUF with `loki convert`; canonical Qwen4-35B-A3B
   legacy v3 `.ninfer` containers load directly into the `qwen4exp` backend (13.61 GiB
   materialized inside the default 16 GiB budget; the embedded tokenizer/chat template reproduce
@@ -387,14 +422,23 @@ GPU tests run on the real adapter when available and print skip messages when no
   HF→GGUF mapping. Output commits use a unique temp file and atomic replace (force) / no-replace
   hard link (without force). For
   `qwen4exp`, GPU/hybrid execution, MTP/next-token drafting, paged KV, snapshots, int8 KV and
-  vision are deferred; those options are rejected cleanly at load. For `muse-glimmer`, GPU/hybrid
-  execution, vision (`mmproj`), DFlash2 drafting, paged KV, snapshots, persistent prompt caches,
-  int8/F16 KV and the native ATEM output parser are deferred; the complete IQ4_XS artifact loaded and
-  passed the gated inspect/tokenizer/template/greedy sanity tests (166-token prompt, 8-token greedy
-  63.94 s first run / 2.89 s cached rerun; see [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md)).
-  No real large MoE checkpoint benchmarks are claimed beyond
-  the measured CPU numbers in [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md); other GPU MoE
-  numbers are from deterministic synthetic fixtures.
+  vision are deferred; those options are rejected cleanly at load. For `mimo2` (GGUF-only, no
+  Hugging Face conversion), GPU/hybrid execution, NextN/MTP execution, speculative decoding,
+  paged KV, snapshots, int8 KV, MoE cache options and vision/audio input are deferred and rejected
+  cleanly at load; its real-checkpoint tests are env-gated (`LOKI_MIMO2_MODEL`): the header-only
+  check ran on the real header (including a partial download prefix) and the complete
+  151,608,437,152-byte file's greedy France check returns `Paris` (`[59604]`, stop), with
+  release CLI `inspect`/`info`/`tokenize`/`run` verified. That is a single cold correctness run
+  (21-token prompt prefill 136.9 s on the 141 GiB file), not a steady-state benchmark. For
+  `muse-glimmer`, GPU/hybrid execution, vision (`mmproj`), DFlash2 drafting, paged KV, snapshots,
+  persistent prompt caches, int8/F16 KV and the native ATEM output parser are deferred; the
+  complete IQ4_XS artifact loaded and passed the gated inspect/tokenizer/template/greedy sanity
+  tests (166-token prompt, 8-token greedy 63.94 s first run / 2.89 s cached rerun; see
+  [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md)). No other real large MoE checkpoint
+  benchmarks are claimed beyond the measured CPU numbers in
+  [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) and the single-run evidence above; other GPU MoE
+  numbers are from deterministic synthetic fixtures. See [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md)
+  for the `mimo2` synthetic golden parity, validation, real-checkpoint evidence and deferred list.
 - **MoE fast path** runs all layers device-routed when the complete expert keyspace is resident in
   a layer-aligned cache, or a deterministic prefix of GPU layers when a partial cache (or a
   complete key space that cannot be layer-aligned) fits at least one whole layer plus one dynamic

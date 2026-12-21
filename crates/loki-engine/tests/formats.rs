@@ -1850,3 +1850,123 @@ fn torch_bin_moe_materialization_and_parity() {
     drop(gg);
     cleanup(&gguf_path, &hf_dir);
 }
+
+fn write_split_gguf(single: &Path, out_dir: &Path, prefix: &str, count: usize) -> Vec<PathBuf> {
+    fs::create_dir_all(out_dir).unwrap();
+    let g = loki_gguf::GgufFile::open(single).unwrap();
+    assert!(!g.is_sharded());
+    let metadata: Vec<(String, Value)> = g
+        .metadata()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let tensors = g.tensors().to_vec();
+    let total = tensors.len();
+    let base = total / count;
+    let rem = total % count;
+    let mut idx = 0usize;
+    let mut paths = Vec::with_capacity(count);
+    for i in 0..count {
+        let n = base + usize::from(i < rem);
+        let mut b = GgufBuilder::new();
+        if i == 0 {
+            for (k, v) in &metadata {
+                b.add_metadata(k.clone(), v.clone());
+            }
+        } else {
+            b.add_metadata(
+                "general.abliterated_by".to_string(),
+                Value::String("shard-only".into()),
+            );
+        }
+        b.add_metadata("split.no", Value::U32(i as u32));
+        b.add_metadata("split.count", Value::U32(count as u32));
+        b.add_metadata("split.tensors.count", Value::U64(total as u64));
+        for t in &tensors[idx..idx + n] {
+            b.add_tensor(
+                t.name.clone(),
+                &t.dims,
+                t.ty,
+                g.tensor_bytes_of(t).unwrap().to_vec(),
+            );
+        }
+        idx += n;
+        let path = out_dir.join(format!("{prefix}-{:05}-of-{:05}.gguf", i + 1, count));
+        fs::write(&path, b.build().unwrap()).unwrap();
+        paths.push(path);
+    }
+    paths
+}
+
+#[test]
+fn split_gguf_shards_and_directory_load_match_single_gguf() {
+    let f = Fixture {
+        arch: "llama",
+        model_type: "llama",
+        class: "LlamaForCausalLM",
+        pre: "llama-bpe",
+        pre_json: llama3_pre(),
+        dtype: Dtype::F32,
+        qkv_bias: false,
+        qk_norm: false,
+        moe: None,
+        tie: false,
+    };
+    let (gguf_path, hf_dir, _) = build_models(&f, "split-llama");
+    let split_dir = gguf_path.parent().unwrap().join("split");
+    let paths = write_split_gguf(&gguf_path, &split_dir, "tiny-parity", 3);
+    let single = Engine::load(&gguf_path, engine_options(None)).unwrap();
+    let split_part1 = Engine::load(&paths[0], engine_options(None)).unwrap();
+    let split_part2 = Engine::load(&paths[1], engine_options(None)).unwrap();
+    let split_last = Engine::load(&paths[2], engine_options(None)).unwrap();
+    let split_dir_engine = Engine::load(&split_dir, engine_options(None)).unwrap();
+    let single_v = serde_json::to_value(single.info()).unwrap();
+    let expected_file_bytes: u64 = paths.iter().map(|p| fs::metadata(p).unwrap().len()).sum();
+    let mut single_cmp = single_v.clone();
+    {
+        let obj = single_cmp.as_object_mut().unwrap();
+        obj.remove("path");
+        obj.remove("file_bytes");
+    }
+    for (label, eng) in [
+        ("part1", &split_part1),
+        ("part2", &split_part2),
+        ("part3", &split_last),
+        ("dir", &split_dir_engine),
+    ] {
+        let info = eng.info();
+        assert_eq!(info.format, "gguf", "{label}");
+        assert_eq!(info.file_bytes, expected_file_bytes, "{label}");
+        let mut v = serde_json::to_value(info).unwrap();
+        {
+            let obj = v.as_object_mut().unwrap();
+            obj.remove("path");
+            obj.remove("file_bytes");
+        }
+        assert_eq!(v, single_cmp, "{label}: ModelInfo fields");
+        assert_generation_parity(eng, &single);
+    }
+
+    // Missing shard: shard path and directory both surface the split error
+    // through EngineError::Gguf.
+    fs::remove_file(&paths[1]).unwrap();
+    for (label, target) in [("part1", &paths[0]), ("dir", &split_dir)] {
+        match Engine::load(target, engine_options(None)) {
+            Err(EngineError::Gguf(loki_gguf::GgufError::SplitMissingShard {
+                count,
+                missing,
+                ..
+            })) => {
+                assert_eq!(count, 3, "{label}");
+                assert!(
+                    missing.contains("tiny-parity-00002-of-00003.gguf"),
+                    "{missing}"
+                );
+            }
+            Err(other) => panic!("{label}: expected SplitMissingShard, got {other:?}"),
+            Ok(_) => panic!("{label}: incomplete split GGUF unexpectedly loaded"),
+        }
+    }
+    let _ = fs::remove_dir_all(gguf_path.parent().unwrap());
+    let _ = fs::remove_dir_all(&hf_dir);
+}

@@ -180,6 +180,7 @@ impl SnapshotHeader {
         out[13] = match self.kv_type {
             KvCacheType::F16 => 0,
             KvCacheType::Int8 => 1,
+            KvCacheType::F32 => 2,
         };
         out[16..24].copy_from_slice(&self.fingerprint.to_le_bytes());
         out[24..28].copy_from_slice(&self.n_layer.to_le_bytes());
@@ -222,6 +223,7 @@ impl SnapshotHeader {
         let kv_type = match bytes[13] {
             0 => KvCacheType::F16,
             1 => KvCacheType::Int8,
+            2 => KvCacheType::F32,
             other => {
                 return Err(EngineError::InvalidSnapshot(format!(
                     "invalid snapshot KV type {other}"
@@ -701,7 +703,10 @@ pub(crate) fn auto_cache_path(dir: &Path, fingerprint: u64, slot: usize) -> Path
 /// Model/layout fingerprint: FNV-1a 64 over file size, model config, sorted
 /// GGUF metadata entries and tensor layout metadata (names, dims, types,
 /// offsets/sizes). The path itself is not included so moving a file keeps the
-/// same snapshot identity.
+/// same snapshot identity. For a split GGUF, `file_size` is the sum of shard
+/// lengths, metadata comes from shard 0 and tensor offsets are per-shard, so
+/// opening a different shard or renaming/moving the shard set keeps the same
+/// fingerprint as long as the merged metadata/layout and total bytes match.
 pub(crate) fn model_fingerprint(gguf: &GgufFile, cfg: &ModelConfig, file_size: u64) -> u64 {
     fn hash_str(hash: &mut u64, s: &str) {
         *hash = fnv1a_update(*hash, &(s.len() as u64).to_le_bytes());
@@ -1330,5 +1335,98 @@ mod tests {
         let payload = sf.read_payload(&path).unwrap();
         assert_eq!(payload.len() as u64, sf.header.payload_len);
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn split_gguf_fingerprint_is_stable_across_shard_path_and_rename() {
+        use loki_gguf::{GgmlType, GgufBuilder, GgufFile, Value};
+
+        fn write_split(dir: &Path, prefix: &str) -> (PathBuf, PathBuf) {
+            fs::create_dir_all(dir).unwrap();
+            let shards: [(&str, &[u64], Vec<u8>); 3] = [
+                ("a", &[4], vec![1u8; 16]),
+                ("b", &[2, 2], vec![2u8; 16]),
+                ("c", &[8], vec![3u8; 32]),
+            ];
+            let mut paths = Vec::new();
+            for (i, (name, dims, bytes)) in shards.iter().enumerate() {
+                let mut b = GgufBuilder::new();
+                if i == 0 {
+                    b.add_metadata("general.architecture", Value::String("llama".into()));
+                    b.add_metadata("general.name", Value::String("split-model".into()));
+                    b.add_metadata("llama.block_count", Value::U32(2));
+                }
+                b.add_metadata("split.no", Value::U32(i as u32));
+                b.add_metadata("split.count", Value::U32(3));
+                b.add_metadata("split.tensors.count", Value::U64(3));
+                b.add_tensor(*name, dims, GgmlType::F32, bytes.clone());
+                let path = dir.join(format!("{prefix}-{:05}-of-00003.gguf", i + 1));
+                fs::write(&path, b.build().unwrap()).unwrap();
+                paths.push(path);
+            }
+            (paths[0].clone(), paths[1].clone())
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "loki-slot-split-fp-{}-{}",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let (a1, a2) = write_split(&root.join("model-a"), "split-model");
+        let (b1, _) = write_split(&root.join("renamed-dir"), "renamed-prefix");
+
+        let mut cfg = test_cfg();
+        cfg.name = "split-model".into();
+        let g1 = GgufFile::open(&a1).unwrap();
+        let g2 = GgufFile::open(&a2).unwrap();
+        let g3 = GgufFile::open(&b1).unwrap();
+        assert!(g1.is_sharded() && g2.is_sharded() && g3.is_sharded());
+        let file_len = g1.file_len();
+        let fp1 = model_fingerprint(&g1, &cfg, file_len);
+        // Opening a different shard of the same model or renaming the shard
+        // directory/prefix preserves the fingerprint: it hashes merged metadata,
+        // tensor layout and total shard bytes, never file paths.
+        assert_eq!(fp1, model_fingerprint(&g2, &cfg, file_len));
+        assert_eq!(fp1, model_fingerprint(&g3, &cfg, file_len));
+        assert_eq!(fp1, model_fingerprint(&g1, &cfg, file_len));
+        assert_ne!(fp1, model_fingerprint(&g1, &cfg, file_len + 1));
+        let mut cfg_changed = cfg.clone();
+        cfg_changed.n_layer += 1;
+        assert_ne!(fp1, model_fingerprint(&g1, &cfg_changed, file_len));
+        // A different shard layout (different per-tensor offsets/sizes) changes it.
+        fs::create_dir_all(root.join("altered")).unwrap();
+        let mut b0 = GgufBuilder::new();
+        b0.add_metadata("general.architecture", Value::String("llama".into()));
+        b0.add_metadata("general.name", Value::String("split-model".into()));
+        b0.add_metadata("llama.block_count", Value::U32(2));
+        b0.add_metadata("split.no", Value::U32(0));
+        b0.add_metadata("split.count", Value::U32(3));
+        b0.add_metadata("split.tensors.count", Value::U64(3));
+        // Two tensors in shard 0 instead of one.
+        b0.add_tensor("a", &[4], GgmlType::F32, vec![1u8; 16]);
+        b0.add_tensor("b", &[2, 2], GgmlType::F32, vec![2u8; 16]);
+        fs::write(
+            root.join("altered/split-model-00001-of-00003.gguf"),
+            b0.build().unwrap(),
+        )
+        .unwrap();
+        for i in 1..3 {
+            let mut b = GgufBuilder::new();
+            b.add_metadata("split.no", Value::U32(i));
+            b.add_metadata("split.count", Value::U32(3));
+            b.add_metadata("split.tensors.count", Value::U64(3));
+            if i == 1 {
+                b.add_tensor("c", &[8], GgmlType::F32, vec![3u8; 32]);
+            }
+            fs::write(
+                root.join(format!("altered/split-model-{:05}-of-00003.gguf", i + 1)),
+                b.build().unwrap(),
+            )
+            .unwrap();
+        }
+        let altered = GgufFile::open(root.join("altered/split-model-00001-of-00003.gguf")).unwrap();
+        assert_ne!(fp1, model_fingerprint(&altered, &cfg, altered.file_len()));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
