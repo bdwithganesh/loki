@@ -3,18 +3,19 @@
 //! classification tests.
 //!
 //! Synthetic containers are tiny and self-contained. Real-artifact inspect
-//! tests run only when the corresponding file exists (environment override or
-//! the workstation path) and print a skip line otherwise.
+//! tests are env-only: they run only when the corresponding environment
+//! variable (`LOKI_QWEN4EXP_NINFER`, `LOKI_LEGACY_V3_TEXT`,
+//! `LOKI_LEGACY_V3_ENGRAM`) points to a file and print a skip line otherwise.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use loki_formats::error::FormatError;
-use loki_formats::legacy_v3::{LegacyV3File, Object};
+use loki_formats::legacy_v3::{LegacyV3File, Object, MAX_COMPONENTS, MAX_PARTS_PER_BINDING};
 use loki_formats::{
-    architecture_of, convert_to_gguf, detect_format, inspect, open_model, ConvertOptions,
-    ModelFormat,
+    architecture_of, convert_to_gguf, detect_format, inspect, open_model, open_model_with,
+    ConvertOptions, ModelFormat, OpenOptions,
 };
 use serde_json::{json, Value};
 
@@ -39,10 +40,9 @@ fn write_file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     path
 }
 
-/// Build a legacy v3 container: 32-byte header, JSON metadata, zero padding to
-/// the 4 KiB payload alignment, and the payload bytes.
-fn build_container(meta: &Value, payload: &[u8]) -> Vec<u8> {
-    let json = serde_json::to_vec(meta).unwrap();
+/// Build a legacy v3 container: 32-byte header, raw JSON metadata, zero
+/// padding to the 4 KiB payload alignment, and the payload bytes.
+fn build_container_bytes(json: &[u8], payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(b"NINFER\0\x03");
     out.extend_from_slice(&(json.len() as u64).to_le_bytes());
@@ -50,12 +50,17 @@ fn build_container(meta: &Value, payload: &[u8]) -> Vec<u8> {
     for i in 0..16u8 {
         out.push(0xA0 + i);
     }
-    out.extend_from_slice(&json);
+    out.extend_from_slice(json);
     while out.len() % 4096 != 0 {
         out.push(0);
     }
     out.extend_from_slice(payload);
     out
+}
+
+fn build_container(meta: &Value, payload: &[u8]) -> Vec<u8> {
+    let json = serde_json::to_vec(meta).unwrap();
+    build_container_bytes(&json, payload)
 }
 
 fn resource_obj(id: &str, offset: u64, bytes: u64) -> Value {
@@ -882,6 +887,7 @@ fn unsupported_and_component_only_containers_are_inspect_only() {
         other => panic!("expected UnsupportedFormat, got {other:?}"),
     }
     let report = inspect(&p).unwrap();
+    assert_eq!(report.architecture.as_deref(), Some("qwen4exp"));
     assert!(!report.loadable);
     assert!(report
         .warnings
@@ -932,30 +938,22 @@ fn unsupported_and_component_only_containers_are_inspect_only() {
 // Real-artifact inspect tests (skipped with a message when absent)
 // ---------------------------------------------------------------------------
 
-fn candidate_path(env_key: &str, default: &str, test: &str) -> Option<PathBuf> {
-    if let Some(value) = std::env::var_os(env_key) {
-        let path = PathBuf::from(value);
-        if path.is_file() {
-            return Some(path);
-        }
-        eprintln!("skipping {test}: {env_key} is not a file");
+fn env_path(env_key: &str, test: &str) -> Option<PathBuf> {
+    let Some(value) = std::env::var_os(env_key) else {
+        eprintln!("skipping {test}: {env_key} is not set");
         return None;
-    }
-    let path = PathBuf::from(default);
+    };
+    let path = PathBuf::from(value);
     if path.is_file() {
         Some(path)
     } else {
-        eprintln!("skipping {test}: {env_key} is not set and default path is absent");
+        eprintln!("skipping {test}: {env_key} is not a file");
         None
     }
 }
 
 fn qwen4_path(test: &str) -> Option<PathBuf> {
-    candidate_path(
-        "LOKI_QWEN4EXP_NINFER",
-        r"C:\ninfer-all\models\Qwen4-35B-A3B-v2-AD-Q4_K_M-ninfer-v3.ninfer",
-        test,
-    )
+    env_path("LOKI_QWEN4EXP_NINFER", test)
 }
 
 #[test]
@@ -980,10 +978,17 @@ fn real_qwen4_legacy_v3_inspect_and_plan() {
     assert_eq!(report.shards.len(), 1);
     assert_eq!(report.shards[0].bytes, 47_398_967_040);
     assert!(
+        report.warnings.iter().any(|w| w.contains(
+            "qwen4exp adapter: consumed 32491 container bindings (443 vision/proposal bindings ignored) -> 912 GGUF tensors"
+        )),
+        "{:?}",
+        report.warnings
+    );
+    assert!(
         report
             .warnings
             .iter()
-            .any(|w| w.contains("maps") && w.contains("912 GGUF tensors")),
+            .any(|w| w.contains("digest ") && w.contains("(recorded, not verified)")),
         "{:?}",
         report.warnings
     );
@@ -993,6 +998,10 @@ fn real_qwen4_legacy_v3_inspect_and_plan() {
         .find(|w| w.contains("qwen4exp adapter:"))
         .expect("adapter warning");
     assert!(report_text.contains("14611213824 bytes"), "{report_text}");
+    assert!(
+        report_text.contains("443 vision/proposal bindings ignored"),
+        "{report_text}"
+    );
     assert!(
         report
             .warnings
@@ -1041,6 +1050,30 @@ fn real_qwen4_legacy_v3_inspect_and_plan() {
             .and_then(|v| v.as_str()),
         Some("legacy_v3")
     );
+    // Qwen4exp uses the scalar EOS 248046 from tokenizer_config.json; the
+    // container's generation_config.json (eos list [248046, 248044]) is
+    // intentionally ignored by the legacy adapter.
+    assert_eq!(
+        metadata.get("tokenizer.ggml.eos_token_id"),
+        Some(&loki_gguf::Value::U32(248046)),
+        "legacy Qwen4 tokenizer EOS must be the scalar 248046"
+    );
+    // Lowering the direct-load budget below the plan's materialized bytes
+    // fails with MaterializationRequired before any allocation.
+    match open_model_with(
+        &path,
+        &OpenOptions {
+            max_materialize_bytes: 1 << 20,
+        },
+    )
+    .unwrap_err()
+    {
+        FormatError::MaterializationRequired { needed, budget } => {
+            assert_eq!(needed, 14_611_213_824);
+            assert_eq!(budget, 1 << 20);
+        }
+        other => panic!("expected MaterializationRequired, got {other:?}"),
+    }
     let table = plan
         .tensors
         .iter()
@@ -1073,9 +1106,8 @@ fn real_qwen4_legacy_v3_inspect_and_plan() {
 
 #[test]
 fn real_unsupported_legacy_v3_containers_are_inspect_only_and_fast() {
-    let Some(text_path) = candidate_path(
+    let Some(text_path) = env_path(
         "LOKI_LEGACY_V3_TEXT",
-        r"C:\ninfer-all\models\DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-IQ2_XXS-ninfer-v3.ninfer",
         "real_unsupported_legacy_v3_containers_are_inspect_only_and_fast",
     ) else {
         return;
@@ -1102,6 +1134,10 @@ fn real_unsupported_legacy_v3_containers_are_inspect_only_and_fast() {
     assert!(report
         .warnings
         .iter()
+        .any(|w| w.contains("digest ") && w.contains("(recorded, not verified)")));
+    assert!(report
+        .warnings
+        .iter()
         .any(|w| w.contains("1218 tensors + 6 resources")));
     assert_eq!(report.dtypes.get("iq1_m"), Some(&44));
     assert_eq!(report.dtypes.get("iq2_xxs"), Some(&25));
@@ -1115,13 +1151,36 @@ fn real_unsupported_legacy_v3_containers_are_inspect_only_and_fast() {
     }
     assert_eq!(architecture_of(&text_path), None);
 
-    let Some(engram_path) = candidate_path(
+    let Some(engram_path) = env_path(
         "LOKI_LEGACY_V3_ENGRAM",
-        r"C:\ninfer-all\models\DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-ninfer-v3.ninfer",
         "real_unsupported_legacy_v3_containers_are_inspect_only_and_fast",
     ) else {
         return;
     };
+    // When both real containers sit in the same directory, the deterministic
+    // name/config-matched companion note names the Engram table container.
+    let companion_prefix = "companion component-only container found nearby:";
+    if text_path.parent() == engram_path.parent() {
+        let engram_name = engram_path
+            .file_name()
+            .expect("engram path has a file name")
+            .to_string_lossy();
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| { w.contains(companion_prefix) && w.contains(engram_name.as_ref()) }),
+            "{:?}",
+            report.warnings
+        );
+    } else {
+        assert!(
+            report.warnings.iter().any(|w| w.contains(companion_prefix)
+                || w.contains("engram component declares an external table")),
+            "{:?}",
+            report.warnings
+        );
+    }
     let started = std::time::Instant::now();
     let report = inspect(&engram_path).unwrap();
     eprintln!(
@@ -1148,4 +1207,393 @@ fn real_unsupported_legacy_v3_containers_are_inspect_only_and_fast() {
         }
         other => panic!("expected NotLoadable, got {other:?}"),
     }
+}
+
+#[test]
+fn qwen4_classification_requires_both_architecture_and_model_type() {
+    let dir = temp_dir("classify-predicate");
+    let payload = vec![0u8; 32];
+
+    let mut missing_arch = qwen4_text_config(2048);
+    missing_arch
+        .as_object_mut()
+        .unwrap()
+        .remove("architectures");
+    let mut wrong_model_type = qwen4_text_config(2048);
+    wrong_model_type["model_type"] = json!("something_else");
+    let mut missing_model_type = qwen4_text_config(2048);
+    missing_model_type
+        .as_object_mut()
+        .unwrap()
+        .remove("model_type");
+
+    let cases = [
+        (missing_arch, "qwen4_exp_text"),
+        (wrong_model_type, "something_else"),
+        (missing_model_type, "Qwen4ExpForCausalLM"),
+    ];
+    for (i, (cfg, expected_label)) in cases.into_iter().enumerate() {
+        let meta = meta_doc(
+            json!({"text": {"config": cfg, "resources": {}}}),
+            vec![],
+            json!({}),
+            payload.len() as u64,
+        );
+        let p = write_file(
+            &dir,
+            &format!("pred-{i}.ninfer"),
+            &build_container(&meta, &payload),
+        );
+        let report = inspect(&p).unwrap();
+        assert_eq!(
+            report.architecture.as_deref(),
+            Some(expected_label),
+            "case {i}"
+        );
+        assert!(!report.loadable, "case {i}");
+        assert!(
+            report.hint.as_deref().unwrap().contains("inspect-only"),
+            "case {i}: {:?}",
+            report.hint
+        );
+        assert_eq!(architecture_of(&p), None, "case {i}");
+        match open_model(&p).unwrap_err() {
+            FormatError::UnsupportedArchitecture { model_type, hint } => {
+                assert_eq!(model_type, expected_label, "case {i}");
+                assert!(hint.contains("inspect"), "case {i}: {hint}");
+            }
+            other => panic!("case {i}: expected UnsupportedArchitecture, got {other:?}"),
+        }
+        assert!(matches!(
+            convert_to_gguf(
+                &p,
+                &dir.join(format!("pred-{i}.gguf")),
+                &ConvertOptions::default()
+            )
+            .unwrap_err(),
+            FormatError::UnsupportedArchitecture { .. }
+        ));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn engram_config(layers: [u64; 2], layer_rows: [u64; 2], rows: u64) -> Value {
+    json!({
+        "architectures": ["DeepseekV41EngramTable"],
+        "model_type": "deepseek_v41_engram",
+        "layers": layers,
+        "layer_rows": layer_rows,
+        "rows": rows,
+        "row_width": 256,
+        "format": "gguf_iq4_nl"
+    })
+}
+
+fn component_only_engram_bytes(layers: [u64; 2], layer_rows: [u64; 2], rows: u64) -> Vec<u8> {
+    let payload = vec![0u8; 16];
+    let meta = meta_doc(
+        json!({"engram": {
+            "config": engram_config(layers, layer_rows, rows),
+            "resources": {}
+        }}),
+        vec![],
+        json!({}),
+        payload.len() as u64,
+    );
+    build_container(&meta, &payload)
+}
+
+fn main_engram_bytes(include_engram_config: bool) -> Vec<u8> {
+    let payload = vec![0u8; 16];
+    let engram = if include_engram_config {
+        json!({
+            "config": engram_config([1, 14], [111, 222], 333),
+            "resources": {}
+        })
+    } else {
+        json!({"resources": {}})
+    };
+    let meta = meta_doc(
+        json!({
+            "text": {
+                "config": {
+                    "architectures": ["DeepseekV41ForCausalLM"],
+                    "model_type": "deepseek_v41",
+                    "engram_layer_ids": [1, 14],
+                    "engram_num_embeddings": [111, 222]
+                },
+                "resources": {}
+            },
+            "engram": engram
+        }),
+        vec![],
+        json!({}),
+        payload.len() as u64,
+    );
+    build_container(&meta, &payload)
+}
+
+#[test]
+fn sibling_engram_detection_is_deterministic_and_config_matched() {
+    let dir = temp_dir("engram-sibling");
+    let main_bytes = main_engram_bytes(true);
+    let main_path = write_file(&dir, "Model-Main.ninfer", &main_bytes);
+    // Matching engram config, but neither an "engram" name nor the main
+    // "Model-" prefix: must be prefiltered out before any header parse.
+    write_file(
+        &dir,
+        "AAA-Zzz.ninfer",
+        &component_only_engram_bytes([1, 14], [111, 222], 333),
+    );
+    // Right name shape, wrong rows config.
+    write_file(
+        &dir,
+        "A-Engram-wrong.ninfer",
+        &component_only_engram_bytes([1, 14], [111, 222], 999),
+    );
+    // Right name, invalid container bytes.
+    write_file(&dir, "Bad-Engram.ninfer", b"not a legacy v3 container");
+    // Two matching candidates: deterministic sorted order picks A before B.
+    write_file(
+        &dir,
+        "Model-Engram-A.ninfer",
+        &component_only_engram_bytes([1, 14], [111, 222], 333),
+    );
+    write_file(
+        &dir,
+        "Model-Engram-B.ninfer",
+        &component_only_engram_bytes([1, 14], [111, 222], 333),
+    );
+
+    for _ in 0..3 {
+        let report = inspect(&main_path).unwrap();
+        assert!(
+            report.warnings.iter().any(|w| w.contains(
+                "companion component-only container found nearby: Model-Engram-A.ninfer"
+            )),
+            "{:?}",
+            report.warnings
+        );
+    }
+
+    // Without any config-matching sibling, only the external-table note is
+    // emitted (no arbitrary sibling is accepted).
+    let dir2 = temp_dir("engram-none");
+    let main2 = write_file(&dir2, "Model-Main.ninfer", &main_bytes);
+    write_file(
+        &dir2,
+        "AAA-Zzz.ninfer",
+        &component_only_engram_bytes([1, 14], [111, 222], 333),
+    );
+    write_file(
+        &dir2,
+        "A-Engram-wrong.ninfer",
+        &component_only_engram_bytes([1, 14], [111, 222], 999),
+    );
+    write_file(&dir2, "Bad-Engram.ninfer", b"not a legacy v3 container");
+    let report = inspect(&main2).unwrap();
+    assert!(
+        report.warnings.iter().any(|w| w.contains(
+            "engram component declares an external table (stored in a separate component-only container)"
+        )),
+        "{:?}",
+        report.warnings
+    );
+    assert!(
+        !report
+            .warnings
+            .iter()
+            .any(|w| w.contains("companion component-only container found nearby")),
+        "{:?}",
+        report.warnings
+    );
+
+    // When the main engram component has no config, the text component's
+    // engram_layer_ids / engram_num_embeddings still drive the config match.
+    let dir3 = temp_dir("engram-text-config");
+    let main3 = write_file(&dir3, "Model-Main.ninfer", &main_engram_bytes(false));
+    write_file(
+        &dir3,
+        "Model-Engram-C.ninfer",
+        &component_only_engram_bytes([1, 14], [111, 222], 333),
+    );
+    let report = inspect(&main3).unwrap();
+    assert!(
+        report.warnings.iter().any(|w| w
+            .contains("companion component-only container found nearby: Model-Engram-C.ninfer")),
+        "{:?}",
+        report.warnings
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&dir2);
+    let _ = fs::remove_dir_all(&dir3);
+}
+
+#[test]
+fn limits_and_duplicate_json_keys_are_handled() {
+    let dir = temp_dir("limits");
+    let payload = vec![0u8; 16];
+
+    // 64 components is feasible; 65 exceeds MAX_COMPONENTS.
+    let comps_ok: serde_json::Map<String, Value> = (0..MAX_COMPONENTS)
+        .map(|i| (format!("c{i}"), json!({})))
+        .collect();
+    let meta = meta_doc(
+        Value::Object(comps_ok),
+        vec![],
+        json!({}),
+        payload.len() as u64,
+    );
+    let p = write_file(
+        &dir,
+        "components-ok.ninfer",
+        &build_container(&meta, &payload),
+    );
+    let file = LegacyV3File::open(&p).unwrap();
+    assert_eq!(file.components().len(), MAX_COMPONENTS);
+
+    let comps_bad: serde_json::Map<String, Value> = (0..=MAX_COMPONENTS)
+        .map(|i| (format!("c{i}"), json!({})))
+        .collect();
+    let meta = meta_doc(
+        Value::Object(comps_bad),
+        vec![],
+        json!({}),
+        payload.len() as u64,
+    );
+    let p = write_file(
+        &dir,
+        "components-bad.ninfer",
+        &build_container(&meta, &payload),
+    );
+    match LegacyV3File::open(&p).unwrap_err() {
+        FormatError::Limits { what, limit } => {
+            assert!(what.contains("component count"), "{what}");
+            assert_eq!(limit, MAX_COMPONENTS as u64);
+        }
+        other => panic!("expected Limits, got {other:?}"),
+    }
+
+    // 4096 contiguous parts is feasible; 4097 exceeds MAX_PARTS_PER_BINDING.
+    let q8_row = 32usize;
+    let rows = MAX_PARTS_PER_BINDING;
+    let numel = (rows * q8_row) as u64;
+    let tensor_bytes = numel / 32 * 34;
+    let big_payload = vec![0u8; tensor_bytes as usize];
+    let objects = vec![tensor_obj(
+        "w",
+        &[rows as u64, 32],
+        "gguf_q8_0",
+        "gguf_blocks_v1",
+        0,
+        tensor_bytes,
+    )];
+    let parts_ok: Vec<Value> = (0..rows)
+        .map(|i| {
+            json!({
+                "object": "w",
+                "range": [(i * q8_row) as u64, ((i + 1) * q8_row) as u64]
+            })
+        })
+        .collect();
+    let meta = meta_doc(
+        json!({}),
+        objects.clone(),
+        json!({"p": {"parts": parts_ok}}),
+        big_payload.len() as u64,
+    );
+    let p = write_file(
+        &dir,
+        "parts-ok.ninfer",
+        &build_container(&meta, &big_payload),
+    );
+    let file = LegacyV3File::open(&p).unwrap();
+    assert_eq!(file.bindings_with_parts(), 1);
+    let resolved = file.resolve_binding("p").unwrap();
+    assert_eq!(resolved.shape, vec![rows as u64, 32]);
+    assert_eq!(resolved.byte_len, tensor_bytes);
+    assert_eq!(resolved.elem_count, numel);
+
+    let parts_bad: Vec<Value> = (0..=MAX_PARTS_PER_BINDING)
+        .map(|_| json!({"object": "w", "range": [0, 32]}))
+        .collect();
+    let meta = meta_doc(
+        json!({}),
+        objects,
+        json!({"p": {"parts": parts_bad}}),
+        big_payload.len() as u64,
+    );
+    let p = write_file(
+        &dir,
+        "parts-bad.ninfer",
+        &build_container(&meta, &big_payload),
+    );
+    match LegacyV3File::open(&p).unwrap_err() {
+        FormatError::Limits { what, limit } => {
+            assert!(what.contains("parts in binding 'p'"), "{what}");
+            assert_eq!(limit, MAX_PARTS_PER_BINDING as u64);
+        }
+        other => panic!("expected Limits, got {other:?}"),
+    }
+
+    // Large accepted object/binding counts (well above the small fixtures,
+    // below the 1M-object / 5M-binding limits enforced before validation).
+    let big_count_objects = 1000usize;
+    let big_count_bindings = 10_000usize;
+    let big_count_payload = vec![0u8; 16 + big_count_objects];
+    let mut big_count_objs = Vec::with_capacity(big_count_objects + 1);
+    big_count_objs.push(tensor_obj("w", &[4], "fp32", "contiguous_le_v1", 0, 16));
+    for i in 0..big_count_objects {
+        big_count_objs.push(resource_obj(&format!("r{i}"), 16 + i as u64, 1));
+    }
+    let big_bindings: serde_json::Map<String, Value> = (0..big_count_bindings)
+        .map(|i| (format!("b{i:05}"), json!({"object": "w"})))
+        .collect();
+    let meta = meta_doc(
+        json!({}),
+        big_count_objs,
+        Value::Object(big_bindings),
+        big_count_payload.len() as u64,
+    );
+    let p = write_file(
+        &dir,
+        "big-counts.ninfer",
+        &build_container(&meta, &big_count_payload),
+    );
+    let file = LegacyV3File::open(&p).unwrap();
+    assert_eq!(file.objects().len(), big_count_objects + 1);
+    assert_eq!(file.bindings().len(), big_count_bindings);
+    assert_eq!(file.tensor_count(), 1);
+    assert_eq!(file.resource_count(), big_count_objects);
+
+    // Duplicate JSON object keys follow serde_json's last-wins semantics: the
+    // second "p" binding overrides the first.
+    let dup_payload = vec![0u8; 32];
+    let json = r#"{
+        "components": {},
+        "objects": [
+            {"id":"a","kind":"tensor","shape":[4],"format":"fp32","layout":"contiguous_le_v1","offset":0,"bytes":16},
+            {"id":"b","kind":"tensor","shape":[4],"format":"fp32","layout":"contiguous_le_v1","offset":16,"bytes":16}
+        ],
+        "bindings": {"p": {"object": "a"}, "p": {"object": "b"}},
+        "uses": [],
+        "metadata": {"name": "dup"},
+        "files": [{"path": null, "payload_bytes": 32}]
+    }"#;
+    let p = write_file(
+        &dir,
+        "dup.ninfer",
+        &build_container_bytes(json.as_bytes(), &dup_payload),
+    );
+    let file = LegacyV3File::open(&p).unwrap();
+    let b = file.binding("p").unwrap();
+    assert_eq!(b.object, file.object_index("b").unwrap());
+    assert_ne!(b.object, file.object_index("a").unwrap());
+    assert_eq!(
+        file.resolve_binding("p").unwrap().abs_offset,
+        file.payload_start() + 16
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

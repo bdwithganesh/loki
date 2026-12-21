@@ -2719,3 +2719,66 @@ fn tokenizer_json_size_and_merge_count_caps() {
     assert!(err.to_string().contains("merges"), "{err}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn oversized_optional_generation_config_warns_and_is_ignored() {
+    use loki_formats::hf::tokenizer::{
+        synthesize_tokenizer_from_resources, TokenizerIds, TokenizerResources,
+        MAX_TOKENIZER_AUX_BYTES,
+    };
+
+    // HF directory path: an oversized optional generation_config.json is
+    // ignored with a warning instead of failing the load.
+    let dir = temp_dir("tok-gencfg-too-big");
+    write_file(
+        &dir,
+        "config.json",
+        serde_json::to_string(&tiny_config("llama", "LlamaForCausalLM"))
+            .unwrap()
+            .as_bytes(),
+    );
+    let (tok_json, _) = tiny_tokenizer_json();
+    write_file(&dir, "tokenizer.json", &tok_json);
+    let path = dir.join("generation_config.json");
+    let f = fs::File::create(&path).unwrap();
+    f.set_len(MAX_TOKENIZER_AUX_BYTES + 1).unwrap();
+    drop(f);
+    let cfg = load_config(&dir).unwrap();
+    let synth = loki_formats::hf::tokenizer::synthesize_tokenizer(&dir, &cfg).unwrap();
+    assert!(
+        synth
+            .warnings
+            .iter()
+            .any(|w| w.contains("ignoring generation_config.json") && w.contains("size exceeds")),
+        "{:?}",
+        synth.warnings
+    );
+
+    // Shared in-memory resource path: an oversized generation_config slice is
+    // ignored with the same warning (never silently skipped or hard-failed).
+    let ids = TokenizerIds {
+        bos_token_id: None,
+        eos_token_ids: vec![257],
+        pad_token_id: None,
+    };
+    let big = vec![b' '; (MAX_TOKENIZER_AUX_BYTES + 1) as usize];
+    let resources = TokenizerResources {
+        tokenizer_json: Some(&tok_json),
+        tokenizer_model: None,
+        tokenizer_config: None,
+        added_tokens: None,
+        generation_config: Some(&big),
+        chat_template_jinja: None,
+        allow_ignore_merges: false,
+    };
+    let synth = synthesize_tokenizer_from_resources(&dir, &resources, &ids).unwrap();
+    assert!(
+        synth
+            .warnings
+            .iter()
+            .any(|w| w == "ignoring generation_config.json: size exceeds the 16777216-byte limit"),
+        "{:?}",
+        synth.warnings
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

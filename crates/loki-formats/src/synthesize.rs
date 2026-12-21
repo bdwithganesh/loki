@@ -205,8 +205,14 @@ fn cast_raw_to_f32(
     Ok(out)
 }
 
-fn tensor_numel(t: &PlannedTensor) -> u64 {
-    t.dims.iter().copied().product()
+fn tensor_numel(t: &PlannedTensor) -> Result<u64, FormatError> {
+    t.dims
+        .iter()
+        .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| FormatError::Limits {
+            what: format!("element count of tensor '{}'", t.name),
+            limit: u64::MAX,
+        })
 }
 
 /// Materialize a synthesis plan into virtual GGUF tensor specs.
@@ -257,7 +263,7 @@ pub fn materialize_tensors(
                             ),
                         });
                     }
-                    let numel = tensor_numel(t);
+                    let numel = tensor_numel(t)?;
                     let bytes = cast_raw_to_f32(&t.name, t.source_ty, numel, slice)?;
                     if bytes.len() as u64 != t.byte_len {
                         return Err(FormatError::CorruptTensor {
@@ -280,7 +286,13 @@ pub fn materialize_tensors(
                 }
             }
             PlannedData::Copy(ranges) => {
-                let source_len: u64 = ranges.iter().map(|r| r.len).sum();
+                let source_len = ranges
+                    .iter()
+                    .try_fold(0u64, |acc, r| acc.checked_add(r.len))
+                    .ok_or_else(|| FormatError::CorruptTensor {
+                        name: t.name.clone(),
+                        detail: "source byte count overflows u64".into(),
+                    })?;
                 let cap = usize::try_from(source_len.max(t.byte_len)).map_err(|_| {
                     FormatError::Limits {
                         what: format!("materialized tensor '{}' size", t.name),
@@ -314,7 +326,7 @@ pub fn materialize_tensors(
                             ),
                         });
                     }
-                    cast_raw_to_f32(&t.name, t.source_ty, tensor_numel(t), &buf)?
+                    cast_raw_to_f32(&t.name, t.source_ty, tensor_numel(t)?, &buf)?
                 };
                 *materialized_bytes =
                     materialized_bytes.checked_add(t.byte_len).ok_or_else(|| {
@@ -340,7 +352,7 @@ pub fn materialize_tensors(
                     name: t.name.clone(),
                     detail: format!("element transform failed: {e}"),
                 })?;
-                if values.len() as u64 != t.numel || tensor_numel(t) != t.numel {
+                if values.len() as u64 != t.numel || tensor_numel(t)? != t.numel {
                     return Err(FormatError::CorruptTensor {
                         name: t.name.clone(),
                         detail: format!(

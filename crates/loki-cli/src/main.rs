@@ -1284,7 +1284,7 @@ fn cmd_convert(args: ConvertArgs, models_dir: &Path, rt: RuntimeFlags) -> Result
     }
     let elapsed = started.elapsed();
     eprintln!(
-        "Done in {:.2}s: {} tensors ({} copied, {} converted, {} fallback to f32), input {} ({}) -> GGUF {:.1}% of source size, {} tensor bytes",
+        "Done in {:.2}s: {} tensors ({} copied, {} converted, {} fallback), input {} ({}) -> GGUF {:.1}% of source size, {} tensor bytes",
         elapsed.as_secs_f64(),
         report.tensor_count,
         report.copied_tensors,

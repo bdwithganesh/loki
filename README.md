@@ -65,9 +65,11 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   `run`/`chat`/`bench`/`serve`/`info`/`tokenize` accept files or directories. **`loki convert <src>
   -o out.gguf [--quant copy|f32|f16|bf16|q8_0|q4_k_m|...] [--force]`** streams SafeTensors,
   PyTorch `.bin` and canonical Qwen4 `.ninfer` inputs into a canonical GGUF (byte-identical `copy`
-  or row-wise casts/quantization with F32 fallback for block-incompatible rows; rows whose
-  source/target/f32-scratch exceed 8 MiB are rejected clearly; unique temp file + atomic
-  force-replace rename or no-replace hard link, never pre-deleting the old target).
+  or row-wise casts/quantization; block-incompatible already-quantized source rows keep their
+  block-aligned source type, e.g. the Q8_0 PLE table under K-quant recipes, while unquantized
+  rows fall back to F32, with fallbacks reported and a preflight size estimate printed before
+  writing; rows whose source/target/f32-scratch exceed 8 MiB are rejected clearly; unique temp
+  file + atomic force-replace rename or no-replace hard link, never pre-deleting the old target).
   **Legacy v3 containers (`.ninfer`)** are parsed header-only (32-byte header, inline payload
   aligned to 4 KiB, JSON metadata capped at 64 MiB, packed tensor objects, parameter bindings with
   element-range parts, embedded tokenizer/chat-template resources). Canonical Qwen4-35B-A3B
@@ -337,7 +339,7 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 741 unit/integration + 2 doctests = 743 tests (2 ignored helpers; real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (101 skip lines)
+cargo test --workspace          # 746 unit/integration + 2 doctests = 748 tests (2 ignored helpers; real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (103 skip lines)
 LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior
 cargo build --release -p loki-cli
 ```

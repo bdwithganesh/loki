@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use loki_gguf::GgufFile;
 use serde::{Deserialize, Serialize};
@@ -528,16 +528,103 @@ fn inspect_onnx(entry: &Path, path: &Path) -> Result<ModelReport, FormatError> {
     })
 }
 
+#[derive(Debug, Default)]
+struct EngramExpectation {
+    layers: Option<Vec<u64>>,
+    layer_rows: Option<Vec<u64>>,
+    rows: Option<u64>,
+}
+
+fn json_u64_array(value: Option<&serde_json::Value>) -> Option<Vec<u64>> {
+    let items = value?.as_array()?;
+    items.iter().map(|v| v.as_u64()).collect()
+}
+
+fn json_u64(value: Option<&serde_json::Value>) -> Option<u64> {
+    value?.as_u64()
+}
+
+/// Engram table config declared by the main container: prefer the `engram`
+/// component config (`layers`, `layer_rows`, `rows`), falling back to the text
+/// config's `engram_layer_ids` / `engram_num_embeddings`.
+fn main_engram_expectation(file: &LegacyV3File) -> EngramExpectation {
+    let engram_cfg = file.component("engram").and_then(|c| c.config.as_ref());
+    let text_cfg = file.component("text").and_then(|c| c.config.as_ref());
+    let layers = engram_cfg
+        .and_then(|c| json_u64_array(c.get("layers")))
+        .or_else(|| text_cfg.and_then(|c| json_u64_array(c.get("engram_layer_ids"))));
+    let layer_rows = engram_cfg
+        .and_then(|c| json_u64_array(c.get("layer_rows")))
+        .or_else(|| text_cfg.and_then(|c| json_u64_array(c.get("engram_num_embeddings"))));
+    let rows = engram_cfg
+        .and_then(|c| json_u64(c.get("rows")))
+        .or_else(|| {
+            layer_rows
+                .as_ref()
+                .and_then(|v| v.iter().try_fold(0u64, |acc, &n| acc.checked_add(n)))
+        });
+    EngramExpectation {
+        layers,
+        layer_rows,
+        rows,
+    }
+}
+
+fn engram_config_matches(candidate: &LegacyV3File, expected: &EngramExpectation) -> bool {
+    let Some(cfg) = candidate
+        .component("engram")
+        .and_then(|c| c.config.as_ref())
+    else {
+        return false;
+    };
+    if let Some(layers) = &expected.layers {
+        if json_u64_array(cfg.get("layers")).as_ref() != Some(layers) {
+            return false;
+        }
+    }
+    if let Some(layer_rows) = &expected.layer_rows {
+        if json_u64_array(cfg.get("layer_rows")).as_ref() != Some(layer_rows) {
+            return false;
+        }
+    }
+    if let Some(rows) = expected.rows {
+        if json_u64(cfg.get("rows")) != Some(rows) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Prefilter sibling names before opening headers: the file name must mention
+/// "engram" (case-insensitive) or share the main container's leading name
+/// prefix (e.g. `Model-` for `Model-Main.ninfer`).
+fn is_companion_engram_name(main_name: &str, candidate_name: &str) -> bool {
+    if candidate_name.to_ascii_lowercase().contains("engram") {
+        return true;
+    }
+    let main_stem = Path::new(main_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(main_name);
+    match main_stem.split_once('-') {
+        Some((head, _)) if !head.is_empty() => candidate_name.starts_with(&format!("{head}-")),
+        _ => false,
+    }
+}
+
 /// Look for a sibling component-only legacy v3 Engram container next to a
 /// container that declares an `engram` component without an inline table.
-fn find_companion_engram(entry: &Path) -> Option<String> {
+/// Candidates are visited in sorted file-name order; the first whose engram
+/// config matches the main container's declared layers/rows wins.
+fn find_companion_engram(entry: &Path, file: &LegacyV3File) -> Option<String> {
     let dir = entry.parent()?;
-    let own = entry.file_name()?.to_os_string();
-    let mut checked = 0usize;
-    let mut found = None;
+    let own = entry.file_name()?;
+    let main_name = own.to_str()?;
+    let expected = main_engram_expectation(file);
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
     for item in std::fs::read_dir(dir).ok()?.flatten() {
         let path = item.path();
-        if !path.is_file() || path.file_name() == Some(own.as_os_str()) {
+        if !path.is_file() || path.file_name() == Some(own) {
             continue;
         }
         let is_ninfer = path
@@ -547,20 +634,27 @@ fn find_companion_engram(entry: &Path) -> Option<String> {
         if !is_ninfer {
             continue;
         }
-        checked += 1;
-        if checked > 8 {
-            break;
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !is_companion_engram_name(main_name, name) {
+            continue;
         }
-        if let Ok(other) = LegacyV3File::open(&path) {
-            if other.component("text").is_none() && other.component("engram").is_some() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    found = Some(name.to_string());
-                    break;
-                }
-            }
+        candidates.push((name.to_string(), path));
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, path) in candidates {
+        let Ok(other) = LegacyV3File::open(&path) else {
+            continue;
+        };
+        if other.component("text").is_some() || other.component("engram").is_none() {
+            continue;
+        }
+        if engram_config_matches(&other, &expected) {
+            return Some(name);
         }
     }
-    found
+    None
 }
 
 fn inspect_legacy_v3(entry: &Path, path: &Path) -> Result<ModelReport, FormatError> {
@@ -614,7 +708,7 @@ fn inspect_legacy_v3(entry: &Path, path: &Path) -> Result<ModelReport, FormatErr
         file.uses_count()
     ));
     warnings.push(format!(
-        "container: legacy v3 header, metadata JSON {} bytes, payload starts at byte {} (4 KiB aligned), digest {}",
+        "container: legacy v3 header, metadata JSON {} bytes, payload starts at byte {} (4 KiB aligned), digest {} (recorded, not verified)",
         file.json_len(),
         file.payload_start(),
         file.digest_hex()
@@ -634,9 +728,15 @@ fn inspect_legacy_v3(entry: &Path, path: &Path) -> Result<ModelReport, FormatErr
         LegacyArchitecture::Qwen4exp => match legacy_v3_map::build_qwen4_plan(&file) {
             Ok((_metadata, plan)) => {
                 let needed = plan.materialize_bytes;
+                let total_bindings = file.bindings().len();
+                let ignored_bindings = file
+                    .bindings()
+                    .keys()
+                    .filter(|k| k.starts_with("vision/") || k.starts_with("proposal/"))
+                    .count();
+                let consumed_bindings = total_bindings.saturating_sub(ignored_bindings);
                 warnings.push(format!(
-                    "qwen4exp adapter: maps {} bindings to {} GGUF tensors; direct loading materializes {} bytes ({:.2} GiB) and keeps the remaining tensors zero-copy",
-                    file.bindings().len(),
+                    "qwen4exp adapter: consumed {consumed_bindings} container bindings ({ignored_bindings} vision/proposal bindings ignored) -> {} GGUF tensors; direct loading materializes {} bytes ({:.2} GiB) and keeps the remaining tensors zero-copy",
                     plan.tensors.len(),
                     needed,
                     legacy_v3_map::gib(needed)
@@ -679,7 +779,7 @@ fn inspect_legacy_v3(entry: &Path, path: &Path) -> Result<ModelReport, FormatErr
     if file.component("engram").is_some() && class != LegacyArchitecture::Qwen4exp {
         let has_engram_table = file.bindings().keys().any(|k| k.starts_with("engram/"));
         if !has_engram_table {
-            if let Some(companion) = find_companion_engram(entry) {
+            if let Some(companion) = find_companion_engram(entry, &file) {
                 warnings.push(format!(
                     "engram component declares an external table; companion component-only container found nearby: {companion}"
                 ));

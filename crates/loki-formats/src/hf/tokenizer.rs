@@ -1323,7 +1323,23 @@ pub fn synthesize_tokenizer(dir: &Path, cfg: &HfConfig) -> Result<SynthTokenizer
     let tokenizer_model = optional_file(dir, "tokenizer.model", MAX_TOKENIZER_MODEL_BYTES)?;
     let tokenizer_config = optional_file(dir, "tokenizer_config.json", MAX_TOKENIZER_AUX_BYTES)?;
     let added_tokens = optional_file(dir, "added_tokens.json", MAX_TOKENIZER_AUX_BYTES)?;
-    let generation_config = optional_file(dir, "generation_config.json", MAX_TOKENIZER_AUX_BYTES)?;
+    // generation_config.json is optional (only contributes extra EOS ids); an
+    // oversized file is ignored with a warning instead of failing the load.
+    let mut extra_warnings: Vec<String> = Vec::new();
+    let generation_config = match optional_file(
+        dir,
+        "generation_config.json",
+        MAX_TOKENIZER_AUX_BYTES,
+    ) {
+        Ok(bytes) => bytes,
+        Err(FormatError::Limits { .. }) => {
+            extra_warnings.push(format!(
+                    "ignoring generation_config.json: size exceeds the {MAX_TOKENIZER_AUX_BYTES}-byte limit"
+                ));
+            None
+        }
+        Err(e) => return Err(e),
+    };
     let mut jinja_text: Option<String> = None;
     let mut jinja_error: Option<String> = None;
     let jinja = dir.join("chat_template.jinja");
@@ -1349,6 +1365,11 @@ pub fn synthesize_tokenizer(dir: &Path, cfg: &HfConfig) -> Result<SynthTokenizer
         allow_ignore_merges: false,
     };
     let mut synth = synthesize_tokenizer_from_resources(dir, &resources, &ids)?;
+    if !extra_warnings.is_empty() {
+        let mut all = extra_warnings;
+        all.append(&mut synth.warnings);
+        synth.warnings = all;
+    }
     if let Some(message) = jinja_error {
         if !synth.metadata.contains_key("tokenizer.chat_template") {
             synth.warnings.push(message);
@@ -1475,13 +1496,15 @@ pub fn synthesize_tokenizer_from_resources(
         }
     }
     if let Some(bytes) = resources.generation_config {
-        if (bytes.len() as u64) <= MAX_TOKENIZER_AUX_BYTES {
-            if let Some(gen_ids) = parse_generation_config_eos(bytes) {
-                for id in gen_ids {
-                    if let Some(v) = validate_id(id, vocab_len, "eos", &mut warnings) {
-                        if !eos_ids.contains(&v) {
-                            eos_ids.push(v);
-                        }
+        if (bytes.len() as u64) > MAX_TOKENIZER_AUX_BYTES {
+            warnings.push(format!(
+                "ignoring generation_config.json: size exceeds the {MAX_TOKENIZER_AUX_BYTES}-byte limit"
+            ));
+        } else if let Some(gen_ids) = parse_generation_config_eos(bytes) {
+            for id in gen_ids {
+                if let Some(v) = validate_id(id, vocab_len, "eos", &mut warnings) {
+                    if !eos_ids.contains(&v) {
+                        eos_ids.push(v);
                     }
                 }
             }

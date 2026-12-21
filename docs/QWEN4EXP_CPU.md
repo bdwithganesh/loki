@@ -157,7 +157,10 @@ tokens, matching the reference prompt token count; the Eiffel prompt below rende
   "legacy_v3"`). Direct loading materializes 14,611,213,824 bytes (13.61 GiB: gate/up
   de-interleave, head/row reorders, concats, casts and `-exp`/`+1` transforms) inside the default
   16 GiB budget while the 21.76 GiB Q8_0 PLE table and routed down experts stay zero-copy;
-  `loki convert` streams the same transforms to a canonical GGUF without whole-tensor copies.
+  `loki convert` streams the same transforms to a canonical GGUF without whole-tensor copies
+  (a preflight line prints the estimated output size and fallbacks; block-incompatible
+  already-quantized rows such as the Q8_0 PLE table under `--quant q4_k_m` keep their source
+  quantization instead of being inflated to F32).
   Other legacy v3 architectures are inspect-only (`docs/MODEL_FORMATS.md`).
 - `loki info` reports the usual model fields plus a `qwen4exp` summary (30 GDN + 10 sparse
   layers, 1 nextn block, 256 experts top-8 + shared, PLE heads/table rows, indexer budget)

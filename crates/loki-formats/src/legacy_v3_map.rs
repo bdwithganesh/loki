@@ -227,6 +227,11 @@ pub enum LegacyArchitecture {
     NoTextComponent { components: Vec<String> },
 }
 
+/// Canonical Qwen4 text architecture marker: both config fields must agree.
+fn is_qwen4_text(arch: Option<&str>, model_type: Option<&str>) -> bool {
+    arch == Some("Qwen4ExpForCausalLM") && model_type == Some("qwen4_exp_text")
+}
+
 /// Classify a parsed container from its component configs only.
 pub fn classify(file: &LegacyV3File) -> LegacyArchitecture {
     let Some(text) = file.component("text") else {
@@ -235,9 +240,7 @@ pub fn classify(file: &LegacyV3File) -> LegacyArchitecture {
     };
     let arch = text.architecture.as_deref();
     let model_type = text.model_type.as_deref();
-    if arch == Some("Qwen4ExpForCausalLM")
-        || (arch.is_none() && model_type == Some("qwen4_exp_text"))
-    {
+    if is_qwen4_text(arch, model_type) {
         return LegacyArchitecture::Qwen4exp;
     }
     let label = model_type
@@ -510,17 +513,17 @@ pub fn validate_qwen4_geometry(file: &LegacyV3File) -> Result<Qwen4Geometry, For
         return Err(geometry_error("text.config", "config is not a JSON object"));
     }
     let arch = first_architecture(cfg, "architectures")?;
-    if arch != "Qwen4ExpForCausalLM" {
-        return Err(geometry_error(
-            "text.architectures",
-            format!("architecture '{arch}' is not Qwen4ExpForCausalLM"),
-        ));
-    }
     let model_type = cfg
         .get("model_type")
         .and_then(|v| v.as_str())
         .ok_or_else(|| geometry_error("text.model_type", "missing field"))?;
-    if model_type != "qwen4_exp_text" {
+    if !is_qwen4_text(Some(&arch), Some(model_type)) {
+        if arch != "Qwen4ExpForCausalLM" {
+            return Err(geometry_error(
+                "text.architectures",
+                format!("architecture '{arch}' is not Qwen4ExpForCausalLM"),
+            ));
+        }
         return Err(geometry_error(
             "text.model_type",
             format!("model_type '{model_type}' is not qwen4_exp_text"),
@@ -726,6 +729,11 @@ pub fn synthesize_qwen4_tokenizer(
         tokenizer_model: None,
         tokenizer_config: tokenizer_config.as_deref(),
         added_tokens: None,
+        // Intentionally ignore the embedded generation_config.json: this
+        // export lists eos_token_id as [248046, 248044], while qwen4exp's
+        // tokenizer contract is the scalar EOS 248046 supplied by
+        // tokenizer_config.json. Merging the generation_config list would make
+        // tokenizer.ggml.eos_token_id an array (plus an extra stop id).
         generation_config: None,
         chat_template_jinja: chat_template.as_deref(),
         allow_ignore_merges: true,
@@ -1431,7 +1439,7 @@ impl<'a> Mapper<'a> {
             )));
         };
         self.used.insert(name.to_string());
-        Ok(self.file.resolve(binding))
+        self.file.resolve(binding)
     }
 
     fn object_tensor(&self, s: &ResolvedBinding) -> &'a TensorObject {

@@ -1130,6 +1130,26 @@ fn cli_convert_hf_dir_to_gguf_and_run_parity() {
         err.contains("27 tensors (27 copied, 0 converted, 0 fallback"),
         "{err}"
     );
+    let preflight_line = err
+        .lines()
+        .find(|l| l.contains("convert: preflight:"))
+        .expect("preflight line");
+    let after = preflight_line
+        .split("estimated output ")
+        .nth(1)
+        .expect("estimated output in preflight");
+    let estimated: u64 = after
+        .split(' ')
+        .next()
+        .unwrap()
+        .parse()
+        .expect("numeric estimated bytes");
+    assert_eq!(
+        estimated,
+        fs::metadata(&out).unwrap().len(),
+        "preflight estimate must equal the written GGUF size: {preflight_line}"
+    );
+    assert!(err.find("convert: preflight:").unwrap() < err.find("tensor 1/").unwrap());
     assert!(out.is_file());
     let leftover_partials = |root: &Path| -> Vec<String> {
         let mut v: Vec<String> = fs::read_dir(root)

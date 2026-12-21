@@ -149,8 +149,10 @@ impl Default for ConvertOptions {
     }
 }
 
-/// One tensor whose requested quantization target fell back to F32 because its
-/// row length is not divisible by the target block size.
+/// One tensor whose requested quantization target could not be applied because
+/// its row length is not divisible by the target block size. Quantized sources
+/// keep their block-aligned source type (for example the Q8_0 PLE table under
+/// `--quant q4_k_m`); unquantized sources fall back to F32.
 #[derive(Debug, Clone)]
 pub struct ConvertFallback {
     pub name: String,
@@ -588,43 +590,175 @@ pub fn convert_to_gguf(
     convert_prepared(input, output, opts, prepared)
 }
 
-/// Write a prepared synthesis plan to a canonical GGUF file: raw ranges and
-/// concatenations are streamed unchanged for `copy`, casts/quantization are
-/// encoded in bounded row batches, and legacy v3 `F32Op` transforms are
-/// evaluated per tensor.
-fn convert_prepared(
-    input: &Path,
-    output: &Path,
-    opts: &ConvertOptions,
-    prepared: PreparedConversion,
-) -> Result<ConvertReport, FormatError> {
-    let PreparedConversion {
-        input_format,
-        layer_count,
-        metadata,
-        plan,
-        backings,
-        source_bytes,
-        warnings,
-        materialized_bytes: container_materialized_bytes,
-    } = prepared;
+/// Preflight estimate of the GGUF file size, mirroring `GgufStreamBuilder`'s
+/// header layout and tensor alignment exactly.
+struct PreflightEstimate {
+    header_bytes: u64,
+    data_bytes: u64,
+    total_bytes: u64,
+}
 
-    // Decide each output tensor's target type before writing headers.
+/// Default GGUF data-section alignment (mirrors `loki-gguf`'s stream writer).
+const PREFLIGHT_DEFAULT_ALIGNMENT: u64 = 32;
+/// Maximum accepted `general.alignment` (mirrors `loki-gguf`).
+const PREFLIGHT_MAX_ALIGNMENT: u64 = 1 << 20;
+
+fn gguf_coerced_len(ty: u32, value: &Value) -> u64 {
+    match ty {
+        0 | 1 | 7 => 1,
+        2 | 3 => 2,
+        4 | 5 | 6 => 4,
+        8 => 8 + value.as_str().unwrap_or_default().len() as u64,
+        10 | 11 | 12 => 8,
+        _ => 0,
+    }
+}
+
+fn gguf_value_len(value: &Value) -> u64 {
+    match value {
+        Value::U8(_) | Value::I8(_) | Value::Bool(_) => 1,
+        Value::U16(_) | Value::I16(_) => 2,
+        Value::U32(_) | Value::I32(_) | Value::F32(_) => 4,
+        Value::String(s) => 8 + s.len() as u64,
+        Value::U64(_) | Value::I64(_) | Value::F64(_) => 8,
+        Value::Array { ty, values } => {
+            let item_ty = *ty;
+            let mut total: u64 = 4 + 8;
+            for item in values {
+                if item.type_id() != item_ty {
+                    total = total.saturating_add(gguf_coerced_len(item_ty, item));
+                } else {
+                    total = total.saturating_add(gguf_value_len(item));
+                }
+            }
+            total
+        }
+    }
+}
+
+fn estimate_gguf_size(
+    metadata: &BTreeMap<String, Value>,
+    out_tensors: &[OutTensor],
+) -> Result<PreflightEstimate, FormatError> {
+    let mut alignment: Option<u64> = None;
+    for (key, value) in metadata {
+        if key != "general.alignment" {
+            continue;
+        }
+        let Some(a) = value
+            .as_u64()
+            .filter(|a| *a > 0 && a.is_power_of_two() && *a <= PREFLIGHT_MAX_ALIGNMENT)
+        else {
+            return Err(FormatError::UnsupportedFormat {
+                detail: format!(
+                    "general.alignment metadata must be a positive power-of-two integer, got {value:?}"
+                ),
+                hint: None,
+            });
+        };
+        match alignment {
+            Some(prev) if prev != a => {
+                return Err(FormatError::UnsupportedFormat {
+                    detail: format!(
+                        "conflicting general.alignment metadata values: {prev} and {a}"
+                    ),
+                    hint: None,
+                });
+            }
+            _ => alignment = Some(a),
+        }
+    }
+    let alignment = alignment.unwrap_or(PREFLIGHT_DEFAULT_ALIGNMENT);
+    let overflow = || FormatError::Limits {
+        what: "estimated GGUF output size".into(),
+        limit: u64::MAX,
+    };
+    // magic(4) + version(4) + tensor count(8) + metadata count(8)
+    let mut header_len: u64 = 24;
+    for (key, value) in metadata {
+        let entry = 8u64
+            .checked_add(key.len() as u64)
+            .and_then(|v| v.checked_add(4))
+            .and_then(|v| v.checked_add(gguf_value_len(value)))
+            .ok_or_else(overflow)?;
+        header_len = header_len.checked_add(entry).ok_or_else(overflow)?;
+    }
+    for t in out_tensors {
+        let name_len = 8u64.checked_add(t.name.len() as u64).ok_or_else(overflow)?;
+        let dims_len = (t.dims.len() as u64).checked_mul(8).ok_or_else(overflow)?;
+        let entry = name_len
+            .checked_add(4)
+            .and_then(|v| v.checked_add(dims_len))
+            .and_then(|v| v.checked_add(4))
+            .and_then(|v| v.checked_add(8))
+            .ok_or_else(overflow)?;
+        header_len = header_len.checked_add(entry).ok_or_else(overflow)?;
+    }
+    let pad = (alignment - (header_len % alignment)) % alignment;
+    header_len = header_len.checked_add(pad).ok_or_else(overflow)?;
+
+    let mut running = 0u64;
+    for t in out_tensors {
+        let aligned = running
+            .checked_next_multiple_of(alignment)
+            .ok_or_else(overflow)?;
+        running = aligned.checked_add(t.byte_len).ok_or_else(overflow)?;
+    }
+    let total_bytes = header_len.checked_add(running).ok_or_else(overflow)?;
+    Ok(PreflightEstimate {
+        header_bytes: header_len,
+        data_bytes: running,
+        total_bytes,
+    })
+}
+
+struct PlannedOutput {
+    tensors: Vec<OutTensor>,
+    fallback: Vec<ConvertFallback>,
+    copied_tensors: usize,
+    converted_tensors: usize,
+}
+
+/// Decide each output tensor's target type, byte length and copy/convert mode.
+fn plan_output_tensors(
+    plan: TensorPlan,
+    layer_count: usize,
+    quant: ConvertQuant,
+) -> Result<PlannedOutput, FormatError> {
     let mut out_tensors: Vec<OutTensor> = Vec::with_capacity(plan.tensors.len());
     let mut fallback: Vec<ConvertFallback> = Vec::new();
     let mut copied_tensors = 0usize;
     let mut converted_tensors = 0usize;
     for t in plan.tensors {
-        let requested = match opts.quant {
+        let requested = match quant {
             ConvertQuant::Copy => t.ty,
             ConvertQuant::Target(target) => target.target_for_tensor(&t.name, layer_count),
         };
         let row_len = t.dims.first().copied().unwrap_or(0);
         let block_ok = row_len > 0 && row_len % requested.block_size() as u64 == 0;
+        let src_bs = t.source_ty.block_size() as u64;
+        let source_quantized_aligned =
+            t.source_ty == t.ty && src_bs > 1 && row_len > 0 && row_len % src_bs == 0;
         let dst_ty = if requested == t.ty {
             t.ty
         } else if block_ok {
             requested
+        } else if source_quantized_aligned {
+            // Keep the already-quantized, block-aligned source type instead of
+            // inflating it to F32 (e.g. the Q8_0 PLE table [128, 160003584]
+            // under a K-quant recipe whose block size is 256).
+            fallback.push(ConvertFallback {
+                name: t.name.clone(),
+                requested: requested.name().to_string(),
+                actual: t.source_ty.name().to_string(),
+                reason: format!(
+                    "row length {row_len} is not divisible by {} block size {}; kept source quantization {}",
+                    requested.name(),
+                    requested.block_size(),
+                    t.source_ty.name()
+                ),
+            });
+            t.source_ty
         } else {
             fallback.push(ConvertFallback {
                 name: t.name.clone(),
@@ -685,6 +819,41 @@ fn convert_prepared(
             raw_copy,
         });
     }
+    Ok(PlannedOutput {
+        tensors: out_tensors,
+        fallback,
+        copied_tensors,
+        converted_tensors,
+    })
+}
+
+/// Write a prepared synthesis plan to a canonical GGUF file: raw ranges and
+/// concatenations are streamed unchanged for `copy`, casts/quantization are
+/// encoded in bounded row batches, and legacy v3 `F32Op` transforms are
+/// evaluated per tensor.
+fn convert_prepared(
+    input: &Path,
+    output: &Path,
+    opts: &ConvertOptions,
+    prepared: PreparedConversion,
+) -> Result<ConvertReport, FormatError> {
+    let PreparedConversion {
+        input_format,
+        layer_count,
+        metadata,
+        plan,
+        backings,
+        source_bytes,
+        warnings,
+        materialized_bytes: container_materialized_bytes,
+    } = prepared;
+
+    let PlannedOutput {
+        tensors: out_tensors,
+        fallback,
+        copied_tensors,
+        converted_tensors,
+    } = plan_output_tensors(plan, layer_count, opts.quant)?;
 
     let mut builder = GgufStreamBuilder::new();
     for (k, v) in &metadata {
@@ -700,6 +869,38 @@ fn convert_prepared(
                     what: "output tensor bytes".into(),
                     limit: u64::MAX,
                 })?;
+    }
+
+    // Preflight before creating any output file: estimated size and fallbacks.
+    let estimate = estimate_gguf_size(&metadata, &out_tensors)?;
+    let preserved_fallbacks = fallback
+        .iter()
+        .filter(|f| f.actual != GgmlType::F32.name())
+        .count();
+    let f32_fallbacks = fallback.len() - preserved_fallbacks;
+    eprintln!(
+        "convert: preflight: {} tensors ({} copied, {} converted), estimated output {} bytes ({:.2} GiB: {} header/metadata + {} tensor bytes), source {} bytes ({})",
+        out_tensors.len(),
+        copied_tensors,
+        converted_tensors,
+        estimate.total_bytes,
+        estimate.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        estimate.header_bytes,
+        estimate.data_bytes,
+        source_bytes,
+        input_format.as_str(),
+    );
+    if !fallback.is_empty() {
+        eprintln!(
+            "convert: preflight fallback: {} tensor(s) ({preserved_fallbacks} kept source quantization, {f32_fallbacks} to f32)",
+            fallback.len()
+        );
+        for f in &fallback {
+            eprintln!(
+                "convert: preflight fallback: {} requested {} -> {} ({})",
+                f.name, f.requested, f.actual, f.reason
+            );
+        }
     }
 
     let (partial, partial_file) = create_partial_file(output)?;
@@ -991,6 +1192,10 @@ fn convert_prepared(
         guard.committed = true;
 
         let output_bytes = fs::metadata(output).map_err(|e| io_at(output, e))?.len();
+        debug_assert_eq!(
+            estimate.total_bytes, output_bytes,
+            "preflight estimate must match written GGUF size"
+        );
         let tensor_bytes = total_tensor_bytes;
         Ok(ConvertReport {
             input: input.to_path_buf(),
@@ -1403,6 +1608,169 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, FormatError::CorruptTensor { .. }), "{err:?}");
         assert!(!bad_out.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Synthetic plan with a Q8_0 [128, 2] table (row length 128, like the PLE
+    /// table but tiny) and a BF16 [16] norm row (unquantized, small row).
+    fn synthetic_quantized_plan() -> (Vec<u8>, TensorPlan) {
+        use crate::hf::tensors::PlannedTensor;
+
+        let row: Vec<f32> = (0..128).map(|i| ((i as f32) - 64.0) * 0.05).collect();
+        let q8_block = encode_f32(&row, GgmlType::Q8_0).unwrap();
+        assert_eq!(q8_block.len(), 136);
+        let mut q8_rows = Vec::new();
+        for _ in 0..2 {
+            q8_rows.extend_from_slice(&q8_block);
+        }
+        assert_eq!(q8_rows.len(), 272);
+        let mut bytes = Vec::new();
+        let q8_off = bytes.len() as u64;
+        bytes.extend_from_slice(&q8_rows);
+        let bf16_off = bytes.len() as u64;
+        for i in 0..16u16 {
+            bytes.extend_from_slice(&(0x3F80u16.wrapping_add(i)).to_le_bytes());
+        }
+        let span = |offset: u64, len: u64| ByteRange {
+            shard: 0,
+            offset,
+            len,
+        };
+        let tensor =
+            |name: &str, dims: Vec<u64>, ty: GgmlType, source_ty: GgmlType, data: PlannedData| {
+                PlannedTensor {
+                    numel: dims.iter().product(),
+                    byte_len: tensor_byte_len(ty, dims.iter().product::<u64>()).unwrap(),
+                    name: name.to_string(),
+                    dims,
+                    ty,
+                    source_ty,
+                    data,
+                    source: format!("synthetic {name}"),
+                }
+            };
+        let tensors = vec![
+            tensor(
+                "per_layer_token_embd.weight",
+                vec![128, 2],
+                GgmlType::Q8_0,
+                GgmlType::Q8_0,
+                PlannedData::Range(span(q8_off, q8_rows.len() as u64)),
+            ),
+            tensor(
+                "blk.0.small_norm.weight",
+                vec![16],
+                GgmlType::F32,
+                GgmlType::BF16,
+                PlannedData::Range(span(bf16_off, 32)),
+            ),
+        ];
+        (
+            bytes,
+            TensorPlan {
+                tensors,
+                materialize_bytes: 0,
+                warnings: Vec::new(),
+                tied_output: false,
+            },
+        )
+    }
+
+    #[test]
+    fn kquant_fallback_preserves_quantized_source_and_preflight_is_exact() {
+        use loki_gguf::GgufFile;
+
+        let dir = test_dir("quant-fallback");
+        let input = dir.join("input.ninfer");
+        fs::write(&input, b"placeholder").unwrap();
+        let q4 = ConvertQuant::parse("q4_k_m").unwrap();
+
+        // The preflight estimate derived from the planned output tensors
+        // matches the GGUF actually written.
+        let metadata = {
+            let mut m = BTreeMap::new();
+            m.insert(
+                "general.architecture".to_string(),
+                Value::String("test".into()),
+            );
+            m
+        };
+        let (_, plan) = synthetic_quantized_plan();
+        let planned = plan_output_tensors(plan, 41, q4).unwrap();
+        assert_eq!(planned.tensors.len(), 2);
+        assert_eq!(planned.copied_tensors, 1, "PLE stays a raw Q8_0 copy");
+        assert_eq!(planned.converted_tensors, 1, "BF16 norm row is cast");
+        let estimate = estimate_gguf_size(&metadata, &planned.tensors).unwrap();
+
+        let (bytes, plan) = synthetic_quantized_plan();
+        let out = dir.join("q4km.gguf");
+        let report = convert_prepared(
+            &input,
+            &out,
+            &ConvertOptions {
+                quant: q4,
+                force: false,
+                max_materialize_bytes: crate::DEFAULT_MAX_MATERIALIZE_BYTES,
+            },
+            prepared_from_plan(&bytes, plan),
+        )
+        .unwrap();
+        assert_eq!(estimate.total_bytes, report.output_bytes);
+        assert_eq!(report.tensor_count, 2);
+        assert_eq!(report.copied_tensors, 1);
+        assert_eq!(report.converted_tensors, 1);
+        assert_eq!(report.fallback.len(), 2, "{:?}", report.fallback);
+        let ple = report
+            .fallback
+            .iter()
+            .find(|f| f.name == "per_layer_token_embd.weight")
+            .unwrap();
+        assert_eq!(ple.requested, "q4_K");
+        assert_eq!(ple.actual, "q8_0");
+        assert!(
+            ple.reason
+                .contains("row length 128 is not divisible by q4_K block size 256"),
+            "{}",
+            ple.reason
+        );
+        assert!(
+            ple.reason.contains("kept source quantization q8_0"),
+            "{}",
+            ple.reason
+        );
+        let norm = report
+            .fallback
+            .iter()
+            .find(|f| f.name == "blk.0.small_norm.weight")
+            .unwrap();
+        assert_eq!(norm.requested, "q4_K");
+        assert_eq!(norm.actual, "f32");
+        assert_eq!(
+            norm.reason,
+            "row length 16 is not divisible by q4_K block size 256"
+        );
+
+        let gguf = GgufFile::open(&out).unwrap();
+        let ple_info = gguf.tensor("per_layer_token_embd.weight").unwrap();
+        assert_eq!(ple_info.ty, GgmlType::Q8_0);
+        assert_eq!(ple_info.dims, vec![128, 2]);
+        assert_eq!(ple_info.byte_len, 272);
+        let norm_info = gguf.tensor("blk.0.small_norm.weight").unwrap();
+        assert_eq!(norm_info.ty, GgmlType::F32);
+        assert_eq!(norm_info.dims, vec![16]);
+        // Parity: the preserved PLE rows dequantize to the exact original
+        // Q8_0 values; the BF16 norm row is cast to F32 unchanged.
+        let vals = gguf.tensor_f32("per_layer_token_embd.weight").unwrap();
+        let mut expected_row = vec![0f32; 128];
+        loki_gguf::dequantize_row(GgmlType::Q8_0, &bytes[..136], &mut expected_row).unwrap();
+        assert_eq!(&vals[..128], &expected_row[..]);
+        assert_eq!(&vals[128..], &expected_row[..]);
+        let mut expected_norm = vec![0f32; 16];
+        loki_gguf::dequantize_row(GgmlType::BF16, &bytes[272..304], &mut expected_norm).unwrap();
+        assert_eq!(
+            gguf.tensor_f32("blk.0.small_norm.weight").unwrap(),
+            expected_norm
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

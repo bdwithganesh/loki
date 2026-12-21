@@ -49,7 +49,8 @@ tensor gathers). See
   pre-quantized GPTQ/AWQ/bitsandbytes/FP8 checkpoints are rejected with explicit errors (also
   `qwen3moe` without `norm_topk_prob=true`); padded tokenizer vocabularies get UNUSED `[PAD{id}]`
   entries up to `vocab_size`, and EOS ids are unioned from tokenizer/config/generation config
-  metadata. `loki inspect <file|dir> [--json]` reports GGUF/SafeTensors/PyTorch `.bin`/HF summaries
+  metadata. `loki inspect <file|dir> [--json]` reports GGUF/SafeTensors/PyTorch `.bin`/HF/legacy v3
+  (`.ninfer`: Qwen4 adapter plan or inspect-only summary) summaries
   from headers/config/tokenizer metadata without loading weights (PyTorch inspection is
   metadata-only: no storage decompression or gathers, required materialization bytes reported as
   warnings/loadability) and covers legacy GGML (`ggml`/`ggmf`/`ggjt`/`ggla`, inspect-only) and ONNX
@@ -57,28 +58,36 @@ tensor gathers). See
   initializers excluded from byte totals, inspect-only) plus file-size-only metadata for
   `.tflite`/`.pb`/HDF5/`.npz`/`.msgpack`. `loki convert <src> -o out.gguf [--quant copy|f32|f16|
   bf16|q8_0|q4_k_m|...] [--force]` streams the same synthesis plan into a canonical GGUF via
-  `GgufStreamBuilder` (copy is byte-identical; casts/quantization convert row batches with F32
-  fallback for block-incompatible rows and reject rows whose source/target/f32 scratch exceed
-  8 MiB; container materialization applies the global `--max-materialize-mib` budget; output uses a
-  unique `.partial` temp file and atomic force-replace rename or no-replace hard link + unlink,
-  never pre-deleting the old target). **Legacy v3 containers** (`.ninfer`, magic `NINFER\0\x03`)
-  are parsed header-only (32-byte header with 16-byte digest, JSON metadata capped at 64 MiB,
-  4 KiB-aligned inline payload, packed tensor objects in GGUF block layouts or contiguous
+  `GgufStreamBuilder` (copy is byte-identical; casts/quantization convert row batches, keep the
+  block-aligned source quantization for incompatible already-quantized rows such as the Q8_0 PLE
+  table under K-quant recipes, and fall back to F32 only for block-incompatible unquantized rows;
+  rows whose source/target/f32 scratch exceed 8 MiB are rejected; a preflight line prints the
+  estimated output size and fallback estimates before writing; container materialization applies
+  the global `--max-materialize-mib` budget; output uses a unique `.partial` temp file and atomic
+  force-replace rename or no-replace hard link + unlink, never pre-deleting the old target).
+  **Legacy v3 containers** (`.ninfer`, magic `NINFER\0\x03`) are parsed header-only (32-byte
+  header with 16-byte digest recorded but not verified, JSON metadata capped at 64 MiB, 4 KiB-aligned
+  inline payload, packed tensor objects in GGUF block layouts or contiguous
   element layouts, raw-byte resources, and bindings with whole objects or element-range parts
   concatenated when contiguous). Canonical Qwen4-35B-A3B containers load directly into
-  `qwen4exp` via the same virtual GGUF view: the embedded tokenizer/chat-template resources
-  synthesize the Qwen4 tokenizer metadata, all 912 GGUF tensors are mapped with the legacy
-  container's layout transforms (value/z head and QSA query/gate head reorders, beta/alpha row
-  permutation, `a_log` de-interleave + `-exp`, `dt_bias` de-interleave, GDN conv channel/tap
-  reorder, HC `down+inject` concats, gate/up expert de-interleave, MTP `eh_proj` row interleave,
-  BF16→F32 casts and `+1` gain offsets), materializing 14,611,213,824 bytes (13.61 GiB) inside
-  the default 16 GiB `--max-materialize-mib` budget while the Q8_0 PLE table (21.76 GiB) and
-  routed down experts stay zero-copy. `loki inspect` reports components/objects/bindings/
-  resources, adapter plan, loadability and warnings for every `.ninfer`; unsupported text
-  architectures (`UnsupportedArchitecture`, inspect-only hint) and component-only tables
-  (`NotLoadable`) are inspect-only. `loki convert` streams the same legacy transforms
-  (including `F32Op` casts/`-exp`/convolution reorder) into GGUF without materializing whole
-  tensors. Details: [docs/MODEL_FORMATS.md](MODEL_FORMATS.md).
+  `qwen4exp` via the same virtual GGUF view: both text markers
+  (`architectures[0] = Qwen4ExpForCausalLM` and `model_type = qwen4_exp_text`) must match; the
+  embedded tokenizer/chat-template resources synthesize the Qwen4 tokenizer metadata (the embedded
+  `generation_config.json` is intentionally ignored so EOS stays scalar 248046); all 912 GGUF
+  tensors are mapped with the legacy container's layout transforms (value/z head and QSA
+  query/gate head reorders, beta/alpha row permutation, `a_log` de-interleave + `-exp`, `dt_bias`
+  de-interleave, GDN conv channel/tap reorder, HC `down+inject` concats, gate/up expert
+  de-interleave, MTP `eh_proj` row interleave, BF16→F32 casts and `+1` gain offsets),
+  materializing 14,611,213,824 bytes (13.61 GiB) inside the default 16 GiB `--max-materialize-mib`
+  budget while the Q8_0 PLE table (21.76 GiB) and routed down experts stay zero-copy. `loki
+  inspect` reports components/objects/bindings/resources, adapter plan (consumed bindings,
+  ignored vision/proposal bindings, output GGUF tensor count, materialization), loadability and
+  warnings for every `.ninfer` (including the digest `(recorded, not verified)` caveat and a
+  deterministic name/config-matched sibling Engram container note); unsupported text architectures
+  (`UnsupportedArchitecture`, inspect-only hint) and component-only tables (`NotLoadable`) are
+  inspect-only. `loki convert` streams the same legacy transforms (including `F32Op`
+  casts/`-exp`/convolution reorder) into GGUF without materializing whole tensors. Details:
+  [docs/MODEL_FORMATS.md](MODEL_FORMATS.md).
 - **CPU inference** with f16 (default) or int8 KV cache and GQA, RoPE (none/linear/yarn), RMSNorm, SwiGLU, QK-norm
   (Qwen3), optional Q/K/V/O biases (Qwen2), tied embeddings, and top-k MoE routing (Qwen3-MoE /
   Mixtral). Runtime-dispatched **AVX-512** and **AVX2+FMA** dot kernels (x86_64; AVX-512 requires
@@ -571,7 +580,9 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   [--force]` converts SafeTensors/PyTorch `.bin` files, HF directories or canonical Qwen4
   `.ninfer` containers into a single GGUF with streaming writes; `copy` is byte-identical, other
   targets cast/re-encode rows (rows whose source/target/f32 scratch exceed 8 MiB are rejected
-  clearly) and report F32 fallbacks.
+  clearly), keep the block-aligned source quantization for incompatible quantized rows, fall back
+  to F32 only for incompatible unquantized rows, and print preflight size/fallback estimates before
+  writing plus fallback records (`requested`/`actual`/`reason`).
   Global `--max-materialize-mib MIB` sets the direct-load and convert budget for PyTorch deflated
   storage / non-contiguous gathers and legacy v3 materialized transforms (planned convert tensors
   stream without materializing).
@@ -1530,10 +1541,14 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   the GPU and there is no multi-GPU support; multi-sequence batched decode covers full-GPU dense
   slots only (MD is disabled for MoE) and prompt prefill is batched only on the full-GPU path.
   Pure-Rust wgpu performance is below hand-tuned CUDA for large models.
-- **No legacy container reader and no DeepSeek-V4.1/Gemma4 architectures.** Only GGUF
-  files for the supported architectures are loadable by Loki today. `qwen4exp` is supported on the
-  CPU backend only; GPU/hybrid execution, MTP drafting, paged KV, snapshots and vision are
-  deferred and rejected at load.
+- **No DeepSeek-V4.1/Gemma4 runtime architectures; legacy-v3 support is limited to canonical
+  Qwen4-35B-A3B.** GGUF files for the supported architectures, SafeTensors/PyTorch `.bin`/HF
+  directories for `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral`, and canonical Qwen4
+  legacy v3 `.ninfer` containers (`qwen4exp`) are loadable by Loki today. Other legacy v3
+  architectures (e.g. DeepSeek V4.1 text containers, component-only Engram tables), legacy GGML
+  and ONNX files are inspect-only with clear hints; `loki convert` supports the same Qwen4 legacy
+  v3 containers. `qwen4exp` is supported on the CPU backend only; GPU/hybrid execution, MTP
+  drafting, paged KV, snapshots and vision are deferred and rejected at load.
 - **Continuous batching caveats:** full-GPU slots batch decode steps of up to 8 active slots into one
   multi-row step when `--max-concurrency > 1` and the shared KV pool fits device buffer limits
   (`pool_bytes ≤ min(max_buffer_size, max_storage_buffer_binding_size)`, `kv_words × slots ≤ u32::MAX`);
@@ -1872,9 +1887,9 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (**741 unit/integration tests + 2 loki-io doctests = 743 passing test cases; 2 ignored
-helpers; RTX 4080 zero skips; 101 GPU no-adapter skip lines** — Phase C multi-format counts:
-`loki-formats` 77 [21 lib unit tests + 4 `convert` + 15 `hf_mapping` + 10 `inspect` + 8
+Unit tests (**746 unit/integration tests + 2 loki-io doctests = 748 passing test cases; 2 ignored
+helpers; RTX 4080 zero skips; 103 GPU/env no-adapter skip lines** — Phase C multi-format counts:
+`loki-formats` 82 [22 lib unit tests + 4 `convert` + 16 `hf_mapping` + 10 `inspect` + 11
 `legacy_v3` + 9 `safetensors` + 10 `torch_bin`], `loki-cli` 22 [14 lib + 8 `formats_cli`],
 `loki-engine` 413 passed + 1 ignored [392 lib passed + 1 ignored helper, 14 `formats`, 7
 `qwen4exp`], `loki-gguf` 86 passed + 1 ignored helper [85 lib + 1 `simd_env`], `loki-tokenizer`

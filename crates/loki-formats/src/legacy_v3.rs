@@ -898,13 +898,18 @@ impl LegacyV3File {
     }
 
     /// Resolve a binding to its contiguous byte slice and derived shape.
-    pub fn resolve(&self, binding: &Binding) -> ResolvedBinding {
+    pub fn resolve(&self, binding: &Binding) -> Result<ResolvedBinding, FormatError> {
         let tensor = match &self.objects[binding.object] {
             Object::Tensor(t) => t,
-            Object::Resource(_) => unreachable!("bindings are validated to reference tensors"),
+            Object::Resource(_) => {
+                return Err(layout(format!(
+                    "binding references non-tensor object #{}",
+                    binding.object
+                )))
+            }
         };
         if binding.parts.is_empty() {
-            return ResolvedBinding {
+            return Ok(ResolvedBinding {
                 object_index: binding.object,
                 ty: tensor.ty,
                 abs_offset: tensor.abs_offset,
@@ -913,7 +918,7 @@ impl LegacyV3File {
                 elem_start: 0,
                 elem_count: tensor.numel,
                 full_object: true,
-            };
+            });
         }
         let bs = tensor.ty.block_size() as u64;
         let ts = tensor.ty.type_size() as u64;
@@ -923,9 +928,22 @@ impl LegacyV3File {
             .expect("parts is non-empty")
             .elem_start;
         let end = binding.parts.last().expect("parts is non-empty").elem_end;
-        let elem_count = end - start;
-        let rel_bytes = (start / bs) * ts;
-        let byte_len = (elem_count / bs) * ts;
+        let elem_count = end.checked_sub(start).ok_or_else(|| {
+            corrupt(
+                &tensor.id,
+                format!("binding element range {start}..{end} underflows"),
+            )
+        })?;
+        let rel_bytes = (start / bs)
+            .checked_mul(ts)
+            .ok_or_else(|| corrupt(&tensor.id, "binding byte offset overflows u64"))?;
+        let byte_len = (elem_count / bs)
+            .checked_mul(ts)
+            .ok_or_else(|| corrupt(&tensor.id, "binding byte length overflows u64"))?;
+        let abs_offset = tensor
+            .abs_offset
+            .checked_add(rel_bytes)
+            .ok_or_else(|| corrupt(&tensor.id, "binding file offset overflows u64"))?;
         let shape = if tensor.shape.len() >= 2 {
             let cols = *tensor.shape.last().expect("rank >= 2");
             if cols > 0 && elem_count % cols == 0 {
@@ -936,20 +954,23 @@ impl LegacyV3File {
         } else {
             vec![elem_count]
         };
-        ResolvedBinding {
+        Ok(ResolvedBinding {
             object_index: binding.object,
             ty: tensor.ty,
-            abs_offset: tensor.abs_offset + rel_bytes,
+            abs_offset,
             byte_len,
             shape,
             elem_start: start,
             elem_count,
             full_object: false,
-        }
+        })
     }
 
-    pub fn resolve_binding(&self, name: &str) -> Option<ResolvedBinding> {
-        self.bindings.get(name).map(|b| self.resolve(b))
+    pub fn resolve_binding(&self, name: &str) -> Result<ResolvedBinding, FormatError> {
+        let Some(binding) = self.bindings.get(name) else {
+            return Err(container(format!("binding '{name}' does not exist")));
+        };
+        self.resolve(binding)
     }
 
     /// Resolve a component resource alias to its resource object.
