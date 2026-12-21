@@ -510,8 +510,8 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
 - **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`
   (Qwen4-35B-A3B, CPU and wgpu hybrid GPU backends; see the Qwen4exp note below and
   [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md) / [docs/QWEN4EXP_GPU.md](QWEN4EXP_GPU.md)), `mimo2` (hybrid sliding-window/full-attention MoE,
-  CPU backend only, GGUF-only; see the `mimo2` note below and
-  [docs/MIMO2_CPU.md](MIMO2_CPU.md)), `glm5-next` (GLM-5.3-Flash, CPU backend only, split
+  GGUF-only; CPU backend and full-GPU/hybrid prefix backend; see the `mimo2` note below and
+  [docs/MIMO2_CPU.md](MIMO2_CPU.md) / [docs/MIMO2_GPU.md](MIMO2_GPU.md)), `glm5-next` (GLM-5.3-Flash, CPU backend only, split
   GGUF shard sets; see the GLM5-next note below and [docs/GLM5_NEXT_CPU.md](GLM5_NEXT_CPU.md)),
   `minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU backend only, split GGUF shard sets; see the
   MiniMax-M3 note below and [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md)), `deepseek_v41`
@@ -651,12 +651,15 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   with an adapter) executes embedding, hyper-connections, GDN recurrence, QSA attention/indexer
   (except block selection), PLE projections/gating/convolution, shared expert and rank-batched
   raw Q4_K/Q5_K/Q6_K/Q8_0 routed experts on the GPU through VRAM-resident dense weights (2.89 GiB),
-  f32 state (83.73 MiB at capacity 512) and an LRU routed-expert VRAM cache (default 8.00 GiB /
-  3,731 slots via `--moe-expert-cache-mib` or `--vram-budget-mib`); the 14.08 GB PLE n-gram table
-  stays in host RAM/mmap and is gathered on the CPU together with router top-k, indexer block
-  selection and cache scheduling. `ModelInfo.qwen4exp.gpu` reports the layout honestly
-  (`full_gpu: false`, `hybrid: true`, VRAM/host bytes and GPU/CPU op lists). Measured RTX 4080
-  release: warm France decode ~24-35 tok/s vs ~9.4 CPU, 15-token Eiffel decode ~16-21 vs
+  f32 state (83.73 MiB at capacity 512) and an LRU routed-expert VRAM cache (default exact
+  8.00 GiB / 3,731 slots via `--moe-expert-cache-mib` or `--vram-budget-mib`; default budget
+  12,288 MiB); the 14.08 GB PLE n-gram table stays in host RAM/mmap and is gathered on the CPU
+  together with router top-k, indexer block selection and cache scheduling. `ModelInfo.qwen4exp.gpu`
+  reports the layout honestly (`full_gpu: false`, `hybrid: true`, exact VRAM/host bytes, per-slot
+  state/scratch/active-expert bytes and GPU/CPU op lists). Exact-size cache chunks, full budget
+  accounting, device buffer/binding/u32-limit validation and wgpu error-scope handling convert
+  oversize/invalid configurations into clean `UnsupportedFeature` errors. Measured RTX 4080
+  release: warm France decode ~24-36 tok/s vs ~9.4 CPU, 15-token Eiffel decode ~16-21 vs
   8-10 tok/s with identical greedy tokens (single-run range; shared-GPU caveat); details and
   remaining TODOs in [docs/QWEN4EXP_GPU.md](QWEN4EXP_GPU.md).
   Canonical Qwen4 legacy v3 `.ninfer` containers load directly through `loki-formats` into the
@@ -674,10 +677,12 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   CPU otherwise. `--kv-type int8`, paged KV, `--prompt-cache-dir`/snapshots,
   speculative/draft options, MoE expert format/fast-path and non-default GPU weight-format
   flags, partial GPU offload (`--gpu-layers N` with `1 <= N < 40`), MTP/nextn execution and
-  vision remain deferred and rejected with clear `UnsupportedFeature` errors. Verification
-  results, measured CPU throughput and the documented near-tie divergence are in
-  [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md); the hybrid GPU coverage table, options, layout and
-  measured GPU-vs-CPU numbers are in [docs/QWEN4EXP_GPU.md](QWEN4EXP_GPU.md).
+  vision remain deferred and rejected with clear `UnsupportedFeature` errors. `loki info`/
+  `loki tokenize` validate on CPU and clear GPU-only flags; the hybrid layout is reported by
+  `run`/`serve` `/props`. Verification results, measured CPU throughput and the documented
+  near-tie divergence are in [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md); the hybrid GPU coverage
+  table, options, layout and measured GPU-vs-CPU numbers are in
+  [docs/QWEN4EXP_GPU.md](QWEN4EXP_GPU.md).
 - **Muse-Glimmer 1.5 30B (`muse-glimmer`, dense text) CPU backend:** strict validation of the 14
   required `muse-glimmer.*` architecture keys plus tokenizer metadata (`gpt2`, `llama4`, token
   array length) and the exact `3 + 14 * 52 = 731`-tensor inventory (names/shapes/F32 norms,
@@ -701,7 +706,7 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   parity, measured real-artifact timings (`loki inspect` 1.37 s, `loki info` 1.66 s, 166-token
   chat prompt greedy 63.9 s first / 2.9 s cached, raw prompt returns `Paris` at 3.78 tok/s
   decode) and gated tests are in [docs/MUSE_GLIMMER_CPU.md](MUSE_GLIMMER_CPU.md).
-- **`mimo2` (hybrid sliding-window/full-attention MoE) CPU backend:** strict validation of 32
+- **`mimo2` (hybrid sliding-window/full-attention MoE) CPU + GPU/hybrid backend:** strict validation of 32
   required metadata keys (22 `mimo2.*` architecture keys, 8 tokenizer keys + `general.architecture`/
   `general.type`; optional `general.name`/`file_type`/`quantization_version` and optional
   `add_bos_token`/`add_eos_token` default false) covering 51 blocks = 48 text layers + 3 validated,
@@ -720,7 +725,8 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   `validate_tensor_directory` for header-only validation). `loki info` adds a `mimo2` summary,
   `file_bytes`, a warning that NextN blocks are not executed and the actual `f32` KV type (serve
   `/props` follows; `Mimo2Runner::kv_type()` returns `KvCacheType::F32`, an internal variant not
-  accepted by `--kv-type`); backend label `cpu (mimo2)`. The tokenizer uses the existing `qwen2`
+  accepted by `--kv-type`); CPU backend label `cpu (mimo2)`, GPU/hybrid labels
+  `gpu (mimo2, ...)` / `hybrid (mimo2, ...)` with `ModelInfo.mimo2_gpu`. The tokenizer uses the existing `qwen2`
   pre-tokenizer; chat templates render via minijinja with a custom Python-compatible `tojson`
   filter registered globally (defaults follow Python `json.dumps` `ensure_ascii=true` for
   non-MiniMax templates; MiniMax-M3 templates default bare `tojson` to `ensure_ascii=false`,
@@ -731,17 +737,27 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   positions crossing the sliding ring; quantized synthetic coverage runs Q8_0/Q3_K/Q4_K/Q5_K
   weights against a dequantized F32 twin (max diff 0) and an independent f64 expert-slicing
   reference across all four experts (hidden 512 / expert width 256 row-stride check with
-  per-expert perturbations); `Mimo2Runner::new` rejects invalid hand-built configs.
-  `--device gpu`, explicit `--gpu-layers all|auto|N>0`, `--kv-type int8`, paged KV,
-  `--prompt-cache-dir`/snapshots, speculative/draft options, GPU MoE/VRAM flags and vision/audio
-  are deferred and rejected with clear `UnsupportedFeature` errors. Real-checkpoint tests are
-  env-gated by `LOKI_MIMO2_MODEL`: a header-only test runs on the final file or a header-complete
+  per-expert perturbations); `Mimo2Runner::new` rejects invalid hand-built configs. The GPU/hybrid
+  backend (`--device gpu|auto`, `--gpu-layers all|auto|N|0`, `--vram-budget-mib`,
+  `--moe-expert-cache-mib`, `--moe-expert-format auto|raw`, `--moe-fast-path auto|off`) runs
+  embeddings, QKV/attention/RoPE/KV/dense FFN/output head in WGSL on raw Q8_0/F32 weights and
+  routed raw Q3_K gate/up + Q4_K/Q5_K down experts through a sharded VRAM LRU cache + chunked
+  host mmap staging; synthetic GPU parity is 2.68e-7 (tiny F32) / 4.47e-8 (quantized) max abs
+  logits, real single-token GPU vs CPU cosine 0.9999999995 (max diff 7.95e-4), and greedy France
+  returns `Paris` on full GPU, `--gpu-layers auto`, and hybrid `--gpu-layers 47`; measured on
+  RTX 4080: load 3.3-9.5 s, 21-token prompt prefill 15.5-19.8 s warm (33-44 s first-touch), decode
+  ~1.0 tok/s reported with `--ignore-eos --max-tokens 5` (warm loop 0.55-0.95 s/token),
+  vs the recorded CPU 136.9 s cold prefill / ~0.2 tok/s. `--kv-type int8`, paged KV,
+  `--prompt-cache-dir`/snapshots, speculative/draft options and vision/audio remain deferred and
+  rejected with clear `UnsupportedFeature` errors; NextN/MTP blocks are validated but not
+  executed. Real-checkpoint tests are env-gated by `LOKI_MIMO2_MODEL`: a header-only test runs on the final file or a header-complete
   `.incomplete` download (raw 22-key metadata/values, 508-tensor directory, real tokenizer/chat
   goldens, option rejection; verified on a partial prefix during download and on the complete
   file), while complete-file tests require the exact 151,608,437,152-byte file (Engine load,
   summary, greedy France `Paris` check; verified with token `[59604]` / `"Paris"` / `Stop` and
-  release CLI inspect/info/tokenize/run sanity). Details in
-  [docs/MIMO2_CPU.md](MIMO2_CPU.md).
+  release CLI inspect/info/tokenize/run sanity; plus an env-gated GPU greedy test that reports
+  prompt/decode statistics). Details in [docs/MIMO2_CPU.md](MIMO2_CPU.md) and
+  [docs/MIMO2_GPU.md](MIMO2_GPU.md).
 - **GLM5-next (`glm5-next`, GLM-5.3-Flash) CPU backend:** loads split or single-file GGUF
   checkpoints through the split-aware `GgufFile`; validates 41 `glm5-next.*` geometry keys and
   12 tokenizer keys (reference 46 blocks, hidden 4,096, vocab 154,880, context 1,048,576, 45 text
@@ -1754,10 +1770,10 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   `llama`/`mistral`/`qwen2`/`qwen3` models and `qwen3moe`/`mixtral` MoE models (Phase 1 + Phase 2A
   raw experts) via host-orchestrated routing + a sharded expert cache; shared-expert tensors and
   other MoE architectures are not yet supported (the `qwen4exp` architecture has its own wgpu
-  hybrid runner documented below). `mimo2`, `glm5-next`,
-  `minimaxm31_sakura`, `deepseek_v41` and `muse-glimmer` are CPU-only backends (DSpark/MTP/NextN
-  drafting, vision `mmproj`, GPU/hybrid execution, paged/int8 KV, snapshots and speculation are
-  deferred; GLM-5.3-Flash block 45 and vision are skipped/deferred; MiniMax rejects contexts above
+  hybrid runner documented below, and `mimo2` has CPU + full-GPU/prefix-hybrid backends).
+  `glm5-next`, `minimaxm31_sakura`, `deepseek_v41` and `muse-glimmer` are CPU-only backends
+  (DSpark/MTP/NextN drafting, vision `mmproj`, GPU/hybrid execution, paged/int8 KV, snapshots
+  and speculation are deferred; GLM-5.3-Flash block 45 and vision are skipped/deferred; MiniMax rejects contexts above
   32768 tokens per slot; Muse-Glimmer ATEM output parsing is deferred). Dense weights are re-encoded at load time to
   packed f16 (default), f32, or per-row Q8_0 (32-value blocks with a shared f32 scale, 9 bits/value)
   with dedicated WGSL kernels. MoE experts default (`--moe-expert-format auto`) to raw GGML block
@@ -1774,20 +1790,22 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
 - **No Gemma4 runtime architecture; legacy-v3 direct load covers canonical Qwen4-35B-A3B and
   DeepSeek-V4.1-Flash main + Engram companion containers.** GGUF files for the supported
   architectures (including `glm5-next`, `minimaxm31_sakura`, `deepseek_v41` and `muse-glimmer`,
-  CPU-only), SafeTensors/PyTorch `.bin`/HF directories for
+  CPU-only; `mimo2` CPU + GPU/hybrid), SafeTensors/PyTorch `.bin`/HF directories for
   `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral`, canonical Qwen4 legacy v3 `.ninfer`
   containers (`qwen4exp`) and DeepSeek-V4.1 main + Engram companion containers (`deepseek_v41`)
   are loadable by Loki today. Other legacy v3 architectures (standalone component-only Engram
   tables or non-DeepSeek text containers), legacy GGML and ONNX files and split GGUF checkpoints
   without an adapter are inspect-only with clear hints; `loki convert` supports the same Qwen4
   legacy v3 containers and rejects the DeepSeek two-container pair with a clear hint.
-  `mimo2`, `glm5-next`, `minimaxm31_sakura`, `deepseek_v41` and `muse-glimmer` are
-  supported on the CPU backend only (`qwen4exp` adds the wgpu hybrid runner with dense
-  weights/state/routed-expert cache in VRAM and PLE table/routing on the CPU, no full-GPU
-  claim); MTP/NextN/DSpark drafting (including the validated GLM-5.3-Flash block 45), paged KV,
+  `glm5-next`, `minimaxm31_sakura`, `deepseek_v41` and `muse-glimmer` are
+  supported on the CPU backend only; `qwen4exp` adds the wgpu hybrid runner (dense
+  weights/state/routed-expert cache in VRAM, PLE table/routing on the CPU, no full-GPU claim)
+  and `mimo2` supports CPU and GPU/hybrid execution (see [docs/MIMO2_GPU.md](MIMO2_GPU.md) and
+  [docs/QWEN4EXP_GPU.md](QWEN4EXP_GPU.md)); GPU/hybrid execution for the other dedicated backends,
+  MTP/NextN/DSpark drafting (including the validated GLM-5.3-Flash block 45), paged KV,
   snapshots, int8 KV, partial per-layer offload and vision are deferred and rejected at load
-  (`mimo2` and `muse-glimmer` are GGUF-only; `muse-glimmer` native ATEM output
-  parsing is deferred; MiniMax-M3 rejects contexts above 32768 tokens per slot).
+  (`mimo2` and `muse-glimmer` are GGUF-only; `muse-glimmer` native ATEM output parsing is
+  deferred; MiniMax-M3 rejects contexts above 32768 tokens per slot).
 - **Continuous batching caveats:** full-GPU slots batch decode steps of up to 8 active slots into one
   multi-row step when `--max-concurrency > 1` and the shared KV pool fits device buffer limits
   (`pool_bytes ≤ min(max_buffer_size, max_storage_buffer_binding_size)`, `kv_words × slots ≤ u32::MAX`);
@@ -2131,15 +2149,15 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (**961 unit/integration tests + 2 loki-io doctests = 963 passing test cases; 2 ignored
-helpers; RTX 4080 zero GPU skips; 124 GPU/env no-adapter skip lines with real-model env vars
-unset** - split GGUF + multi-format + MiniMax-M3 + MiMo2 + GLM5-next + DeepSeek-V4.1 + Muse-Glimmer counts:
+Unit tests (**973 unit/integration tests + 2 loki-io doctests = 975 passing test cases; 2 ignored
+helpers; RTX 4080 zero GPU adapter skips; 131 GPU/env no-adapter skip lines with real-model env vars
+unset** - split GGUF + multi-format + MiniMax-M3 + MiMo2 CPU/GPU + GLM5-next + DeepSeek-V4.1 + Muse-Glimmer + Qwen4exp CPU/GPU counts:
 `loki-formats` 101 [24 lib unit tests + 4 `convert` + 16 `hf_mapping` + 11 `inspect` + 11
 `legacy_v3` + 9 `legacy_v3_deepseek` + 9 `safetensors` + 7 `split_gguf` + 10 `torch_bin`],
-`loki-cli` 26 [17 lib + 9 `formats_cli`], `loki-engine` 575 passed + 1 ignored [471 lib passed +
-1 ignored helper (incl. GLM/DeepSeek/Muse unit tests and env-gated real-weight parity tests), 14
+`loki-cli` 26 [17 lib + 9 `formats_cli`], `loki-engine` 587 passed + 1 ignored [477 lib passed +
+1 ignored helper (incl. GLM/DeepSeek/Muse/Qwen4 GPU unit tests and env-gated real-weight parity tests), 14
 `deepseek_v41`, 15 `formats`, 6 `glm5_next`, 6 `glm5_next_config`, 9 `glm5_next_ops`, 5
-`glm5_next_real`, 15 `mimo2`, 10 `minimaxm3`, 12 `muse_glimmer`, 12 `qwen4exp`], `loki-gguf` 101
+`glm5_next_real`, 21 `mimo2`, 10 `minimaxm3`, 12 `muse_glimmer`, 12 `qwen4exp`], `loki-gguf` 101
 passed + 1 ignored helper [89 lib + 1 `simd_env` + 11 `split`], `loki-tokenizer` 16 [13 lib + 3
 `llama4_pre`], `loki-registry` 4, `loki-serve` 64, `loki-io` 74 + 2 doctests): the following historical baseline summary records the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,
 parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512

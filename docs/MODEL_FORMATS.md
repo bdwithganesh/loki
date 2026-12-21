@@ -41,9 +41,9 @@ pre-GGUF GGML and ONNX files (inspect-only).
 > synthesized (inspect-only / deferred) and vision `mmproj` / DFlash2 draft GGUFs are not loaded.
 
 **GGUF direct-load architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`,
-`mixtral`, `qwen4exp` (CPU and wgpu hybrid GPU backend), `mimo2` (hybrid sliding-window/full-attention MoE, CPU
-backend, GGUF-only), `glm5-next` (GLM-5.3-Flash, CPU backend, split GGUF shard sets),
-`minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU backend, split GGUF shard sets) and
+`mixtral`, `qwen4exp` (CPU and wgpu hybrid GPU backend), `mimo2` (hybrid sliding-window/full-attention MoE, CPU +
+GPU/hybrid backend, GGUF-only), `glm5-next` (GLM-5.3-Flash, CPU backend, split GGUF shard sets),
+`minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU backend, split GGUF shard sets),
 `deepseek_v41` (DeepSeek-V4.1-Flash CPU backend; the real model is loaded from legacy v3
 `.ninfer` main + Engram companion containers, GGUF metadata/tensor validation follows the same
 strict inventory) and `muse-glimmer` (Muse-Glimmer 1.5 30B dense text, CPU backend, GGUF-only).
@@ -1024,22 +1024,31 @@ option rejection against the final file or a header-complete `.incomplete` downl
 the completed 151,608,437,152-byte checkpoint: header metadata/inventory/tokenizer goldens pass,
 `Engine::load` validates full payload ranges, `loki inspect` reports `loadable: true` (508
 tensors), `loki info --device cpu` reports `cpu (mimo2)` / `kv_type: f32`, and greedy France
-returns `Paris`. Matrix
+returns `Paris` on both the unchanged CPU runner and the 48-layer GPU/hybrid backend. Matrix
 tensors accept any supported block-aligned storage type (reference file: Q8_0
 embeddings/head/attention/dense, Q3_K gate/up experts, Q4_K/Q5_K down experts, F32
 norms/sinks/router). Fused `attn_qkv` rows are contiguous `[Q | K | V]`.
-The CPU runner reports `kv_type = "f32"` (`Mimo2Runner::kv_type()` returns the internal
+Both runners report `kv_type = "f32"` (`Mimo2Runner::kv_type()` returns the internal
 `KvCacheType::F32` variant, not accepted by `--kv-type`; dense/GPU paths reject it) with 9 full
-caches + 39 fixed 129-row sliding rings per slot, adds `ModelInfo.mimo2` summary fields, warns
-that NextN blocks are not executed, and rejects GPU/hybrid layers, speculative/MTP, paged KV,
-prompt-cache/snapshots, int8 KV, MoE cache options, VRAM budget and non-default GPU weight
-formats. The embedded chat template is rendered with minijinja using a Python-compatible `tojson`
+caches + 39 fixed 129-row sliding rings per slot and add `ModelInfo.mimo2` summary fields; GPU
+and prefix-hybrid runs also populate `ModelInfo.mimo2_gpu` and report `gpu (mimo2, ...)` /
+`hybrid (mimo2, ...)` backend labels. CPU execution (`--device cpu` or `--gpu-layers 0`) rejects
+GPU/hybrid layers, VRAM/expert-cache options, speculative/MTP decoding, paged KV,
+prompt-cache/snapshots, int8 KV and non-default GPU weight formats. The GPU/hybrid backend
+(`--device gpu|auto`, `--gpu-layers all|auto|N|0`, `--vram-budget-mib`,
+`--moe-expert-cache-mib`, `--moe-expert-format auto|raw`, `--moe-fast-path auto|off`) uploads
+raw Q8_0/F32 non-expert weights to VRAM, keeps the f32 KV on the GPU per slot, runs dense/QKV/
+attention/RoPE/dense-FFN and routed raw Q3_K/Q4_K/Q5_K expert kernels in WGSL, and streams
+experts from mmap through a sharded VRAM LRU cache plus parallel host staging; NextN/MTP,
+speculative decoding, paged KV, snapshots, int8 KV, packed expert formats and vision/audio
+remain deferred and rejected. See `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`. The embedded chat
+template is rendered with minijinja using a Python-compatible `tojson`
 filter registered for all templates (defaults follow Python `json.dumps` `ensure_ascii=true`
 for non-MiniMax templates; MiniMax-M3 templates default bare `tojson` to `ensure_ascii=false`
 with explicit kwargs winning for both,
 literal `<>&'`, no HTML escaping, Python separators; insertion order, literal UTF-8 for
 `ensure_ascii=false`; `indent` accepts none/bools-as-int/widths). Details, golden fixtures and
-deferred work are in `docs/MIMO2_CPU.md`.
+deferred work are in `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`.
 
 ## Limits and caveats
 

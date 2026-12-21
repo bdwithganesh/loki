@@ -192,6 +192,418 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
         .fold(0.0f32, f32::max)
 }
 
+#[cfg(feature = "gpu")]
+#[test]
+fn mimo2_tiny_golden_gpu_parity_determinism_and_hybrid() {
+    use loki_engine::mimo2::{Mimo2GpuRunner, Mimo2HybridRunner};
+    let g = parse_tiny_golden();
+    let gguf = Arc::new(tiny_gguf(&g));
+    let mut gpu = match Mimo2GpuRunner::new(
+        Arc::clone(&gguf),
+        g.cfg.clone(),
+        16,
+        g.cfg.text_layers,
+        None,
+        None,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("no suitable GPU adapter")
+                || msg.contains("request_device failed")
+                || msg.contains("GPU support is not compiled")
+            {
+                eprintln!("skipping mimo2_tiny_golden_gpu_parity_determinism_and_hybrid: {msg}");
+                return;
+            }
+            panic!("tiny mimo2 GPU runner init failed: {msg}");
+        }
+    };
+    let mut max_err = 0.0f32;
+    for (pos, &tok) in g.tokens.iter().enumerate() {
+        let got = gpu.forward_token(tok, pos).expect("gpu token").to_vec();
+        let want = &g.logits[pos];
+        let err = max_abs_diff(&got, want);
+        max_err = max_err.max(err);
+        assert_eq!(argmax(&got), argmax(want), "argmax at pos {pos}");
+    }
+    println!("mimo2 tiny GPU max abs logit error vs golden: {max_err:e}");
+    assert!(max_err < 5e-3, "tiny GPU logits max abs error {max_err}");
+
+    // Batch prefill matches sequential forward bit-for-bit on the GPU.
+    gpu.reset();
+    let batch = gpu
+        .prefill_batch(&g.tokens, 0, true)
+        .unwrap()
+        .expect("logits");
+    assert!(
+        gpu.forward_hidden(g.tokens[0], 0).is_err(),
+        "forward_hidden must reject a full-GPU runner"
+    );
+    gpu.reset();
+    let mut last = Vec::new();
+    for (pos, &tok) in g.tokens.iter().enumerate() {
+        last = gpu.forward_token(tok, pos).unwrap().to_vec();
+    }
+    assert_eq!(
+        batch.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        last.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "GPU prefill_batch must equal sequential forward bit-for-bit"
+    );
+    // Repeat for deterministic GPU output.
+    gpu.reset();
+    let again = gpu.prefill_batch(&g.tokens, 0, true).unwrap().unwrap();
+    assert_eq!(
+        batch.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        again.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "GPU output must be deterministic"
+    );
+    // Rewind replays exactly.
+    gpu.rewind(4).unwrap();
+    let tail = gpu.prefill_batch(&g.tokens[4..], 4, true).unwrap().unwrap();
+    assert_eq!(
+        tail.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        last.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+
+    // Hybrid GPU-prefix + CPU-tail at every split matches the CPU/golden
+    // output within the GPU tolerance.
+    for split in 1..g.cfg.text_layers {
+        let mut hyb =
+            Mimo2HybridRunner::new(Arc::clone(&gguf), g.cfg.clone(), 16, split, None, None)
+                .expect("hybrid runner");
+        let got = hyb.prefill_batch(&g.tokens, 0, true).unwrap().unwrap();
+        let err = max_abs_diff(&got, &last);
+        println!("mimo2 tiny hybrid split {split} max abs logit diff vs GPU: {err:e}");
+        assert!(err < 5e-3, "hybrid split {split} max abs diff {err}");
+        assert_eq!(argmax(&got), argmax(&last), "hybrid split {split} argmax");
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn mimo2_quantized_synthetic_gpu_parity_and_hybrid() {
+    use loki_engine::mimo2::{Mimo2GpuRunner, Mimo2HybridRunner};
+    let cfg = quant_config(256);
+    let gguf = Arc::new(quant_gguf(&quant_tensors(256)));
+    cfg.validate_tensors(&gguf).expect("quant inventory valid");
+    let tokens = [3u32, 7, 11, 13, 17, 19, 23];
+    let cpu_steps: Vec<Vec<f32>> = (0..tokens.len())
+        .map(|i| cpu_logits_at(&tokens[..=i], &gguf, &cfg))
+        .collect();
+    let mut gpu = match Mimo2GpuRunner::new(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        16,
+        cfg.text_layers,
+        None,
+        None,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("no suitable GPU adapter")
+                || msg.contains("request_device failed")
+                || msg.contains("GPU support is not compiled")
+            {
+                eprintln!("skipping mimo2_quantized_synthetic_gpu_parity_and_hybrid: {msg}");
+                return;
+            }
+            panic!("quant mimo2 GPU runner init failed: {msg}");
+        }
+    };
+    let mut max_diff = 0.0f32;
+    for (i, &tok) in tokens.iter().enumerate() {
+        let got = gpu.forward_token(tok, i).expect("gpu token").to_vec();
+        let cpu_step = &cpu_steps[i];
+        let d = max_abs_diff(&got, cpu_step);
+        max_diff = max_diff.max(d);
+        assert_eq!(argmax(&got), argmax(cpu_step), "argmax at pos {i}");
+    }
+    println!("mimo2 quantized GPU vs CPU max abs logit diff: {max_diff:e}");
+    assert!(max_diff < 5e-2, "quantized GPU vs CPU max diff {max_diff}");
+    // GPU determinism.
+    gpu.reset();
+    let batch = gpu.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+    gpu.reset();
+    let again = gpu.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+    assert_eq!(
+        batch.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        again.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    // Hybrid splits (2 GPU layers + 1 CPU tail, 1 GPU + 2 CPU).
+    for split in 1..cfg.text_layers {
+        let mut hyb = Mimo2HybridRunner::new(Arc::clone(&gguf), cfg.clone(), 16, split, None, None)
+            .unwrap_or_else(|e| panic!("hybrid split {split}: {e}"));
+        let got = hyb.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+        let diff = max_abs_diff(&got, &batch);
+        println!("mimo2 quantized hybrid split {split} max abs diff vs GPU: {diff:e}");
+        assert!(diff < 1e-2, "hybrid split {split} diff {diff}");
+        assert_eq!(argmax(&got), argmax(&batch));
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn skip_gpu_error<T>(result: Result<T, EngineError>, test: &str) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            let msg = error.to_string();
+            if msg.contains("no suitable GPU adapter")
+                || msg.contains("request_device failed")
+                || msg.contains("GPU support is not compiled")
+            {
+                eprintln!("skipping {test}: {msg}");
+                None
+            } else {
+                panic!("{test}: {msg}");
+            }
+        }
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn mimo2_gpu_kv_accounting_matches_cpu_for_capacities() {
+    use loki_engine::mimo2::{Mimo2GpuRunner, Mimo2HybridRunner};
+    let cfg = quant_config(256);
+    let gguf = Arc::new(quant_gguf(&quant_tensors(256)));
+    cfg.validate_tensors(&gguf).expect("quant inventory valid");
+    let cpu = Mimo2Runner::new(Arc::clone(&gguf), cfg.clone(), 8192).unwrap();
+    let Some(gpu) = skip_gpu_error(
+        Mimo2GpuRunner::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            8192,
+            cfg.text_layers,
+            None,
+            None,
+        ),
+        "mimo2_gpu_kv_accounting_matches_cpu_for_capacities",
+    ) else {
+        return;
+    };
+    let Some(hybrid) = skip_gpu_error(
+        Mimo2HybridRunner::new(Arc::clone(&gguf), cfg.clone(), 8192, 1, None, None),
+        "mimo2_gpu_kv_accounting_matches_cpu_for_capacities",
+    ) else {
+        return;
+    };
+    // ctx 3/4 are below the 5-row sliding ring; 16/64/128/8192 are above it.
+    for capacity in [3usize, 4, 5, 16, 64, 128, 8192] {
+        let cpu_bytes = cpu.state_bytes_at(capacity);
+        assert_eq!(
+            gpu.kv_bytes_at(capacity),
+            cpu_bytes,
+            "GPU full KV mismatch at capacity {capacity}"
+        );
+        assert_eq!(
+            hybrid.kv_bytes_at(capacity),
+            cpu_bytes,
+            "hybrid KV mismatch at capacity {capacity}"
+        );
+        assert_eq!(
+            hybrid.kv_bytes_at(capacity),
+            hybrid.gpu_kv_bytes_at(capacity) + hybrid.cpu_kv_bytes_at(capacity)
+        );
+    }
+    assert_eq!(gpu.kv_bytes(), gpu.kv_bytes_at(8192));
+    assert_eq!(hybrid.kv_bytes(), hybrid.kv_bytes_at(8192));
+    let gs = gpu.summary();
+    assert_eq!(gs.slots, 1);
+    assert_eq!(gs.kv_bytes_gpu, gpu.kv_bytes());
+    assert_eq!(gs.kv_bytes_gpu_total, gpu.kv_bytes());
+    assert_eq!(gs.kv_bytes_cpu, 0);
+    let hs = hybrid.summary();
+    assert_eq!(hs.kv_bytes_gpu + hs.kv_bytes_cpu, hybrid.kv_bytes());
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn mimo2_gpu_cache_eviction_sharding_streaming_and_serial_staging() {
+    use loki_engine::mimo2::{Mimo2GpuOptions, Mimo2GpuRunner};
+    let cfg = quant_config(256);
+    let gguf = Arc::new(quant_gguf(&quant_tensors(256)));
+    cfg.validate_tensors(&gguf).expect("quant inventory valid");
+    let tokens = [3u32, 7, 11, 13, 17, 19, 23];
+    let cpu_steps: Vec<Vec<f32>> = (0..tokens.len())
+        .map(|i| cpu_logits_at(&tokens[..=i], &gguf, &cfg))
+        .collect();
+
+    // Streaming path: VRAM expert cache disabled (--moe-expert-cache-mib 0).
+    let Some(mut stream) = skip_gpu_error(
+        Mimo2GpuRunner::new_with_options(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            16,
+            cfg.text_layers,
+            Mimo2GpuOptions {
+                expert_cache_mib: Some(0),
+                ..Mimo2GpuOptions::default()
+            },
+        ),
+        "mimo2_gpu_cache_eviction_sharding_streaming_and_serial_staging",
+    ) else {
+        return;
+    };
+    for (i, &tok) in tokens.iter().enumerate() {
+        let got = stream.forward_token(tok, i).unwrap().to_vec();
+        assert!(max_abs_diff(&got, &cpu_steps[i]) < 5e-2);
+        assert_eq!(argmax(&got), argmax(&cpu_steps[i]));
+    }
+    let st = stream.expert_cache_stats();
+    assert_eq!(st.slots, 0);
+    assert_eq!(st.hits, 0);
+    assert!(st.misses > 0 && st.uploads > 0);
+
+    // Tiny 3-slot cache split across 3 shards (1 slot/shard) forces both
+    // evictions and cross-shard hit copies while keeping topk=2 <= 3 slots.
+    let Some(mut evict) = skip_gpu_error(
+        Mimo2GpuRunner::new_with_options(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            16,
+            cfg.text_layers,
+            Mimo2GpuOptions {
+                max_cache_slots: Some(3),
+                shard_slot_limit: Some(1),
+                ..Mimo2GpuOptions::default()
+            },
+        ),
+        "mimo2_gpu_cache_eviction_sharding_streaming_and_serial_staging",
+    ) else {
+        return;
+    };
+    let mut last = Vec::new();
+    for (i, &tok) in tokens.iter().enumerate() {
+        last = evict.forward_token(tok, i).unwrap().to_vec();
+        assert!(max_abs_diff(&last, &cpu_steps[i]) < 5e-2);
+        assert_eq!(argmax(&last), argmax(&cpu_steps[i]));
+    }
+    let est = evict.expert_cache_stats();
+    assert_eq!(est.slots, 3);
+    assert_eq!(est.shards, 3);
+    assert_eq!(est.resident, 3);
+    assert!(est.evictions > 0, "expected evictions: {est:?}");
+    assert!(est.misses > 0);
+    // Output is independent of cache state and deterministic across replays.
+    evict.reset();
+    let replay = evict.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+    assert_eq!(
+        replay.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        last.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+
+    // Serial host staging (--moe-fast-path off) is bit-identical to parallel
+    // staging with the same streaming cache configuration.
+    let Some(mut par) = skip_gpu_error(
+        Mimo2GpuRunner::new_with_options(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            16,
+            cfg.text_layers,
+            Mimo2GpuOptions {
+                expert_cache_mib: Some(0),
+                fast_path: MoeFastPath::Auto,
+                ..Mimo2GpuOptions::default()
+            },
+        ),
+        "mimo2_gpu_cache_eviction_sharding_streaming_and_serial_staging",
+    ) else {
+        return;
+    };
+    let Some(mut serial) = skip_gpu_error(
+        Mimo2GpuRunner::new_with_options(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            16,
+            cfg.text_layers,
+            Mimo2GpuOptions {
+                expert_cache_mib: Some(0),
+                fast_path: MoeFastPath::Off,
+                ..Mimo2GpuOptions::default()
+            },
+        ),
+        "mimo2_gpu_cache_eviction_sharding_streaming_and_serial_staging",
+    ) else {
+        return;
+    };
+    assert!(par.summary().prefetch);
+    assert!(!serial.summary().prefetch);
+    let par_out = par.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+    let ser_out = serial.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+    assert_eq!(
+        par_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        ser_out.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn mimo2_gpu_runner_new_rejects_invalid_hand_built_configs() {
+    use loki_engine::mimo2::Mimo2GpuRunner;
+    let base = quant_config(256);
+    let empty = Arc::new(GgufFile::from_bytes(GgufBuilder::new().build().unwrap()).unwrap());
+    let check_err = |cfg: Mimo2Config, needle: &str| match Mimo2GpuRunner::new(
+        Arc::clone(&empty),
+        cfg,
+        8,
+        2,
+        None,
+        None,
+    ) {
+        Err(EngineError::Inference(msg)) => {
+            assert!(msg.contains("mimo2 config"), "{msg}");
+            assert!(msg.contains(needle), "{msg}");
+        }
+        Err(other) => panic!("expected config Inference error, got {other:?}"),
+        Ok(_) => panic!("invalid hand-built GPU config was accepted"),
+    };
+    let mut c = base.clone();
+    c.kv_full = 0;
+    check_err(c, "KV head counts");
+    let mut c = base.clone();
+    c.kv_swa = 0;
+    check_err(c, "KV head counts");
+    let mut c = base.clone();
+    c.rope_dim = 64;
+    check_err(c, "rotary dimension");
+    let mut c = base.clone();
+    c.swa_span = 0;
+    check_err(c, "sliding-window span");
+    let mut c = base.clone();
+    c.n_head = 0;
+    check_err(c, "dimensions");
+    // Layer-count bounds are rejected before tensor loading.
+    match Mimo2GpuRunner::new(Arc::clone(&empty), base.clone(), 8, 0, None, None) {
+        Err(EngineError::Inference(msg)) => assert!(msg.contains("outside 1..="), "{msg}"),
+        Ok(_) => panic!("expected layer bound error, got Ok"),
+        Err(other) => panic!("expected layer bound error, got {other:?}"),
+    }
+    match Mimo2GpuRunner::new(
+        Arc::clone(&empty),
+        base.clone(),
+        8,
+        base.text_layers + 1,
+        None,
+        None,
+    ) {
+        Err(EngineError::Inference(msg)) => assert!(msg.contains("outside 1..="), "{msg}"),
+        Ok(_) => panic!("expected layer bound error, got Ok"),
+        Err(other) => panic!("expected layer bound error, got {other:?}"),
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn cpu_logits_at(tokens: &[u32], gguf: &Arc<GgufFile>, cfg: &Mimo2Config) -> Vec<f32> {
+    let mut r = Mimo2Runner::new(Arc::clone(gguf), cfg.clone(), 16).unwrap();
+    let mut last = Vec::new();
+    for (i, &tok) in tokens.iter().enumerate() {
+        last = r.forward_token(tok, i).unwrap().to_vec();
+    }
+    last
+}
+
 #[test]
 fn mimo2_tiny_golden_matches_reference_logits_and_ring_wrap() {
     let g = parse_tiny_golden();
@@ -1468,40 +1880,17 @@ fn check_mimo2_rejected_cases(validate: impl Fn(&EngineOptions) -> Result<(), En
         }
         other => panic!("{label}: expected UnsupportedFeature, got {other:?}"),
     };
-    let mut o = base.clone();
-    o.device = Device::Gpu;
-    reject(o, "GPU execution", "gpu device");
+    // CPU-path GPU/cache options are still rejected when the CPU backend is
+    // selected explicitly.
     let mut o = base.clone();
     o.gpu_layers = GpuLayers::Fixed(4);
     reject(o, "hybrid/GPU layer offload", "fixed gpu layers");
     let mut o = base.clone();
+    o.gpu_layers = GpuLayers::Fixed(49);
+    reject(o, "exceeds mimo2 text layers", "fixed gpu layers above 48");
+    let mut o = base.clone();
     o.gpu_layers = GpuLayers::Auto;
     reject(o, "GPU layer planning", "auto gpu layers");
-    let mut o = base.clone();
-    o.speculative = loki_engine::SpeculativeMode::Prompt;
-    reject(o, "speculative decoding", "speculative prompt");
-    let mut o = base.clone();
-    o.speculative = loki_engine::SpeculativeMode::Draft;
-    o.draft_model = Some(PathBuf::from("draft.gguf"));
-    reject(o, "speculative decoding", "draft model");
-    let mut o = base.clone();
-    o.prompt_cache_dir = Some(PathBuf::from("unused-cache-dir"));
-    reject(o, "prompt-cache snapshots", "prompt cache dir");
-    let mut o = base.clone();
-    o.kv_page_dir = Some(PathBuf::from("unused-page-dir"));
-    reject(o, "paged KV cache", "paged kv dir");
-    let mut o = base.clone();
-    o.kv_pool_mib = Some(64);
-    reject(o, "paged KV cache", "kv pool mib");
-    let mut o = base.clone();
-    o.kv_page_kib = Some(16);
-    reject(o, "paged KV cache", "kv page kib");
-    let mut o = base.clone();
-    o.kv_type = KvCacheType::Int8;
-    reject(o, "f32 KV cache", "int8 kv");
-    let mut o = base.clone();
-    o.kv_type = KvCacheType::F32;
-    reject(o, "f32 KV cache", "f32 request");
     let mut o = base.clone();
     o.moe_expert_cache_mib = Some(1024);
     reject(o, "MoE expert cache", "moe cache budget");
@@ -1514,9 +1903,54 @@ fn check_mimo2_rejected_cases(validate: impl Fn(&EngineOptions) -> Result<(), En
     let mut o = base.clone();
     o.vram_budget_mib = Some(1024);
     reject(o, "GPU memory/weight", "vram budget");
-    let mut o = base;
+    let mut o = base.clone();
     o.gpu_weights = GpuWeightFormat::F32;
     reject(o, "GPU memory/weight", "gpu weights");
+    // GPU path rejects packed expert formats and non-default weight formats.
+    let mut o = base.clone();
+    o.device = Device::Gpu;
+    o.moe_expert_format = MoeExpertFormat::Q8_0;
+    reject(o, "MoE expert cache", "gpu moe packed format");
+    let mut o = base.clone();
+    o.device = Device::Gpu;
+    o.gpu_weights = GpuWeightFormat::F32;
+    reject(o, "GPU memory/weight", "gpu weights gpu path");
+    // Deferred features fail on both CPU and GPU paths.
+    for device in [Device::Cpu, Device::Gpu] {
+        let mut o = base.clone();
+        o.device = device;
+        o.speculative = loki_engine::SpeculativeMode::Prompt;
+        reject(o, "speculative decoding", "speculative prompt");
+        let mut o = base.clone();
+        o.device = device;
+        o.speculative = loki_engine::SpeculativeMode::Draft;
+        o.draft_model = Some(PathBuf::from("draft.gguf"));
+        reject(o, "speculative decoding", "draft model");
+        let mut o = base.clone();
+        o.device = device;
+        o.prompt_cache_dir = Some(PathBuf::from("unused-cache-dir"));
+        reject(o, "prompt-cache snapshots", "prompt cache dir");
+        let mut o = base.clone();
+        o.device = device;
+        o.kv_page_dir = Some(PathBuf::from("unused-page-dir"));
+        reject(o, "paged KV cache", "paged kv dir");
+        let mut o = base.clone();
+        o.device = device;
+        o.kv_pool_mib = Some(64);
+        reject(o, "paged KV cache", "kv pool mib");
+        let mut o = base.clone();
+        o.device = device;
+        o.kv_page_kib = Some(16);
+        reject(o, "paged KV cache", "kv page kib");
+        let mut o = base.clone();
+        o.device = device;
+        o.kv_type = KvCacheType::Int8;
+        reject(o, "f32 KV cache", "int8 kv");
+        let mut o = base.clone();
+        o.device = device;
+        o.kv_type = KvCacheType::F32;
+        reject(o, "f32 KV cache", "f32 request");
+    }
 }
 
 fn check_mimo2_rejections(validate: impl Fn(&EngineOptions) -> Result<(), EngineError>) {
@@ -1525,9 +1959,30 @@ fn check_mimo2_rejections(validate: impl Fn(&EngineOptions) -> Result<(), Engine
     let mut auto = base.clone();
     auto.device = Device::Auto;
     validate(&auto).expect("Device::Auto accepted for mimo2");
-    let mut fixed0 = base;
+    let mut fixed0 = base.clone();
     fixed0.gpu_layers = GpuLayers::Fixed(0);
     validate(&fixed0).expect("Fixed(0) accepted for mimo2");
+    // Accepted GPU/hybrid option combinations.
+    let mut gpu_all = base.clone();
+    gpu_all.device = Device::Gpu;
+    gpu_all.gpu_layers = GpuLayers::All;
+    validate(&gpu_all).expect("Device::Gpu All accepted for mimo2");
+    let mut gpu_auto = base.clone();
+    gpu_auto.device = Device::Auto;
+    gpu_auto.gpu_layers = GpuLayers::Auto;
+    gpu_auto.vram_budget_mib = Some(8192);
+    gpu_auto.moe_expert_cache_mib = Some(1024);
+    gpu_auto.moe_expert_format = MoeExpertFormat::Raw;
+    gpu_auto.moe_fast_path = MoeFastPath::Off;
+    validate(&gpu_auto).expect("Auto GPU planning/cache options accepted for mimo2");
+    let mut gpu_hybrid = base.clone();
+    gpu_hybrid.device = Device::Gpu;
+    gpu_hybrid.gpu_layers = GpuLayers::Fixed(4);
+    validate(&gpu_hybrid).expect("hybrid Fixed(4) accepted for mimo2");
+    let mut gpu0 = base;
+    gpu0.device = Device::Gpu;
+    gpu0.gpu_layers = GpuLayers::Fixed(0);
+    validate(&gpu0).expect("Device::Gpu Fixed(0) accepted for mimo2");
     check_mimo2_rejected_cases(validate);
 }
 
@@ -2008,6 +2463,151 @@ fn mimo2_metadata_chat_template_and_prompt_tokens() {
     }
 }
 
+#[cfg(feature = "gpu")]
+#[test]
+fn mimo2_real_gpu_greedy_reports_speed() {
+    let Some(path) = skip_without_real_model("mimo2_real_gpu_greedy_reports_speed") else {
+        return;
+    };
+    let options = EngineOptions {
+        device: Device::Gpu,
+        context_size: Some(128),
+        max_slots: 1,
+        prompt_cache: false,
+        ..EngineOptions::default()
+    };
+    let engine = match Engine::load(&path, options) {
+        Ok(engine) => engine,
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("no suitable GPU adapter")
+                || msg.contains("request_device failed")
+                || msg.contains("GPU support is not compiled")
+            {
+                eprintln!("skipping mimo2_real_gpu_greedy_reports_speed: {msg}");
+                return;
+            }
+            panic!("real mimo2 GPU load failed: {msg}");
+        }
+    };
+    let info = engine.info();
+    let gpu = info
+        .mimo2_gpu
+        .as_ref()
+        .expect("real GPU engine must report mimo2_gpu layout");
+    assert_eq!(gpu.backend, "gpu");
+    assert_eq!(gpu.gpu_layers, 48);
+    assert_eq!(gpu.cpu_layers, 0);
+    assert!(
+        gpu.expert_cache_slots >= 376,
+        "cache should hold one token's experts: {gpu:?}"
+    );
+    assert!(gpu.expert_format.contains("Q3_K"));
+    assert!(info.backend.starts_with("gpu (mimo2"), "{}", info.backend);
+    assert_eq!(info.kv_type, "f32");
+    assert_eq!(
+        engine.kv_cache_bytes_at(128, KvCacheType::F16).unwrap(),
+        info.kv_cache_bytes,
+        "info.kv_cache_bytes must match kv_cache_bytes_at for the full GPU runner"
+    );
+    let backend_label = info.backend.clone();
+    let goldens: Json = serde_json::from_str(CHAT_GOLDENS).unwrap();
+    let ids: Vec<u32> = goldens["france_nothink"]["ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    let prompt = goldens["france_nothink"]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ids_hybrid = ids.clone();
+    let prompt_hybrid = prompt.clone();
+    let mut params = SamplingParams::greedy(4);
+    params.ignore_eos = true;
+    let req = GenerateRequest {
+        prompt,
+        prompt_tokens: Some(ids),
+        parse_reasoning: false,
+        ..GenerateRequest::new("", params)
+    };
+    let started = std::time::Instant::now();
+    let out = engine.generate_text(&req).expect("GPU greedy decode");
+    let text = engine.detokenize(&out.tokens, true).unwrap();
+    let elapsed = started.elapsed();
+    println!(
+        "mimo2 real GPU tokens={:?} text={text:?} elapsed={elapsed:?} prompt_tokens={} prompt_ms={:.1} decode_tokens={} decode_ms={:.1} tok/s={:.3} backend={backend_label}",
+        out.tokens,
+        out.stats.prompt_tokens,
+        out.stats.prompt_ms,
+        out.stats.completion_tokens,
+        out.stats.decode_ms,
+        out.stats.tokens_per_second,
+    );
+    assert!(!out.tokens.is_empty());
+    assert!(out.tokens.iter().all(|&t| (t as usize) < 152_576));
+    assert!(
+        text.to_lowercase().contains("paris"),
+        "expected Paris from GPU decode, got {text:?} tokens {:?}",
+        out.tokens
+    );
+    drop(engine);
+
+    // Real hybrid smoke: 47 GPU prefix layers + 1 CPU tail layer + CPU head.
+    let hybrid_opts = EngineOptions {
+        device: Device::Gpu,
+        context_size: Some(128),
+        max_slots: 1,
+        prompt_cache: false,
+        gpu_layers: GpuLayers::Fixed(47),
+        ..EngineOptions::default()
+    };
+    let hybrid = Engine::load(&path, hybrid_opts).expect("real hybrid mimo2 load");
+    let hinfo = hybrid.info();
+    let hgpu = hinfo
+        .mimo2_gpu
+        .as_ref()
+        .expect("hybrid engine must report mimo2_gpu layout");
+    assert_eq!(hgpu.backend, "hybrid");
+    assert_eq!(hgpu.gpu_layers, 47);
+    assert_eq!(hgpu.cpu_layers, 1);
+    assert!(hgpu.kv_bytes_cpu > 0);
+    assert_eq!(hgpu.kv_bytes_gpu + hgpu.kv_bytes_cpu, hinfo.kv_cache_bytes);
+    assert!(
+        hinfo.backend.starts_with("hybrid (mimo2"),
+        "{}",
+        hinfo.backend
+    );
+    assert_eq!(
+        hybrid.kv_cache_bytes_at(128, KvCacheType::F16).unwrap(),
+        hinfo.kv_cache_bytes,
+        "info.kv_cache_bytes must match kv_cache_bytes_at for the hybrid runner"
+    );
+    let hreq = GenerateRequest {
+        prompt: prompt_hybrid,
+        prompt_tokens: Some(ids_hybrid),
+        parse_reasoning: false,
+        ..GenerateRequest::new("", SamplingParams::greedy(1))
+    };
+    let hstarted = std::time::Instant::now();
+    let hout = hybrid.generate_text(&hreq).expect("hybrid greedy decode");
+    let htext = hybrid.detokenize(&hout.tokens, true).unwrap();
+    println!(
+        "mimo2 real hybrid(47+1) tokens={:?} text={htext:?} elapsed={:?} prompt_ms={:.1} backend={}",
+        hout.tokens,
+        hstarted.elapsed(),
+        hout.stats.prompt_ms,
+        hinfo.backend
+    );
+    assert!(!hout.tokens.is_empty());
+    assert!(
+        htext.to_lowercase().contains("paris"),
+        "expected Paris from hybrid decode, got {htext:?} tokens {:?}",
+        hout.tokens
+    );
+}
+
 #[test]
 fn mimo2_france_greedy_sanity() {
     let Some(path) = skip_without_real_model("mimo2_france_greedy_sanity") else {
@@ -2069,15 +2669,40 @@ fn mimo2_rejects_gpu_and_deferred_options() {
     let Some(path) = skip_without_real_model("mimo2_rejects_gpu_and_deferred_options") else {
         return;
     };
-    check_mimo2_rejections(|opts| Engine::load(&path, opts.clone()).map(|_| ()));
+    check_mimo2_rejected_cases(|opts| Engine::load(&path, opts.clone()).map(|_| ()));
 
+    // Explicit CPU remains the unchanged CPU backend.
+    let mut cpu = mimo2_base_options();
+    cpu.device = Device::Cpu;
+    let cpu_engine = Engine::load(&path, cpu).expect("cpu mimo2 load");
+    assert_eq!(cpu_engine.info().backend, "cpu (mimo2)");
+    assert!(cpu_engine.info().mimo2_gpu.is_none());
+
+    // Auto selects the GPU/hybrid backend when available, else falls back to
+    // the CPU backend; either way KV metadata stays honest (f32).
     let mut o = mimo2_base_options();
     o.device = Device::Auto;
-    let engine = Engine::load(&path, o).expect("auto selects cpu");
-    assert_eq!(engine.info().backend, "cpu (mimo2)");
-    assert_eq!(engine.info().kv_type, "f32");
+    let engine = Engine::load(&path, o).expect("auto mimo2 load");
+    let info = engine.info();
+    if let Some(gpu) = info.mimo2_gpu.as_ref() {
+        assert!(
+            info.backend.starts_with("gpu (mimo2") || info.backend.starts_with("hybrid (mimo2"),
+            "unexpected gpu backend label: {}",
+            info.backend
+        );
+        assert_eq!(gpu.gpu_layers + gpu.cpu_layers, 48);
+        assert_eq!(
+            gpu.kv_bytes_cpu, 0,
+            "default Auto fits all 48 layers on GPU"
+        );
+        assert!(gpu.expert_cache_slots > 0);
+        assert!(gpu.expert_format.contains("Q3_K"));
+    } else {
+        assert_eq!(info.backend, "cpu (mimo2)");
+    }
+    assert_eq!(info.kv_type, "f32");
     assert_eq!(
         engine.kv_cache_bytes_at(64, KvCacheType::F16).unwrap(),
-        engine.info().kv_cache_bytes
+        info.kv_cache_bytes
     );
 }

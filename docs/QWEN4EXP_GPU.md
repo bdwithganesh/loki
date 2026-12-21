@@ -127,7 +127,9 @@ state fits the adapter limits (the default min(context, 8192) fits easily).
   `--gpu-weights` (raw Q8_0/Q4_K/Q5_K/Q6_K/F32 weights are executed directly),
   snapshots. Nextn block 40 is still validated and skipped; vision is deferred.
 - `loki-cli` no longer lists `qwen4exp` in the CPU-only explicit `--gpu-layers`
-  guard; `mimo2`, `minimaxm31_sakura` and `glm5-next` remain guarded.
+  guard; after merging the `mimo2` GPU work the guard rejects only
+  `minimaxm31_sakura`, `glm5-next`, `muse-glimmer` and `deepseek_v41`, and accepts
+  explicit `--gpu-layers` for both `qwen4exp` and `mimo2`.
 
 ## Execution design
 
@@ -240,7 +242,7 @@ so these are one-to-two-run observations, not a controlled multi-run benchmark).
 |---|---|---|---|
 | France prompt (35 tok) cold expert cache: prefill | 3,724–4,321 ms (8.1–9.4 tok/s) | ~4.6 s (7.7 tok/s, CPU doc) | ~1.1x |
 | France prompt warm (same prompt re-prefill): prefill | 874–1,083 ms (32–40 tok/s) | ~4.6 s | ~4.4x |
-| France decode token (warm cache) | 29–41 ms (**24–35 tok/s**) | ~106 ms (9.4 tok/s) | ~2.6–3.4x |
+| France decode token (warm cache) | 29–41 ms (**24–36 tok/s**) | ~106 ms (9.4 tok/s) | ~2.6–3.4x |
 | Eiffel prompt (33 tok) prefill (warm prefix from France run) | 1,710–2,259 ms (14.6–19.3 tok/s) | 2,780–3,883 ms (8.5–11.9 tok/s) | 1.6–1.7x |
 | Eiffel 15-token decode | 778–916 ms (**16.4–20.6 tok/s**, stats 17.5–20.6) | 1,601–1,913 ms (7.8–9.4 tok/s, stats 10.0–10.4) | 2.0x |
 | Eiffel total (16 tokens + prompt) | 2.49–3.18 s wall | 4.38–5.80 s wall | 1.7–1.8x |
@@ -258,7 +260,7 @@ Honest reading of these numbers: on cache-hit tokens the workload is now
 GPU-compute/dispatch bound (~23–27 ms/token on the 40-layer stack, of which
 ~6–8 ms is host encode/submit and ~16 ms is GPU work including 41 router
 readbacks); cold-cache or miss-heavy rows add host-to-VRAM expert transfer and
-are limited by PCIe/upload throughput. Warm France decode reached **24–35
+are limited by PCIe/upload throughput. Warm France decode reached **24–36
 tok/s** and the 15-token Eiffel decode averaged **~16–21 tok/s**, versus
 ~8–10 tok/s CPU. That is a real ~2–3x speedup and a large step toward the
 40–100 tok/s full-stack roofline, but the full target is **not yet reached**;

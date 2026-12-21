@@ -561,6 +561,7 @@ fn argmax(logits: &[f32]) -> u32 {
 // BF16 indexer/PLE conv, Q5_0 PLE table) for GPU quant-path + eviction tests
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "gpu")]
 fn quant_tiny_config() -> Qwen4ExpConfig {
     Qwen4ExpConfig {
         name: "tiny-quant-qwen4exp".into(),
@@ -619,6 +620,7 @@ fn quant_tiny_config() -> Qwen4ExpConfig {
     }
 }
 
+#[cfg(feature = "gpu")]
 fn quant_tiny_gguf() -> GgufFile {
     let b = std::cell::RefCell::new(GgufBuilder::new());
     let hidden = 256u64;

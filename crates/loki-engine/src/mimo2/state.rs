@@ -87,13 +87,18 @@ pub struct SwaLayerState {
 }
 
 impl SwaLayerState {
+    #[cfg(test)]
     fn new(cfg: &Mimo2Config) -> Self {
+        Self::with_rows(cfg, cfg.swa_span)
+    }
+
+    fn with_rows(cfg: &Mimo2Config, rows: usize) -> Self {
         let k_row = cfg.kv_swa * cfg.head_dim;
         let v_row = cfg.kv_swa * cfg.v_head_dim;
-        let span = cfg.swa_span;
+        let rows = rows.max(1);
         Self {
-            k: vec![0.0; span * k_row].into_boxed_slice(),
-            v: vec![0.0; span * v_row].into_boxed_slice(),
+            k: vec![0.0; rows * k_row].into_boxed_slice(),
+            v: vec![0.0; rows * v_row].into_boxed_slice(),
         }
     }
 
@@ -139,12 +144,24 @@ pub struct SlotState {
 
 impl SlotState {
     pub fn new(cfg: &Mimo2Config) -> Self {
+        Self::with_capacity_rows(cfg, cfg.swa_span)
+    }
+
+    /// Allocate each sliding ring with `min(capacity, swa_span)` rows (the
+    /// exact-resident formula reported by [`Self::byte_size`]). When
+    /// `capacity < swa_span` only positions `< capacity` are ever stored, so
+    /// the `pos % swa_span` ring index always lands inside the shorter ring.
+    pub fn new_for_capacity(cfg: &Mimo2Config, capacity: usize) -> Self {
+        Self::with_capacity_rows(cfg, capacity.min(cfg.swa_span))
+    }
+
+    fn with_capacity_rows(cfg: &Mimo2Config, swa_rows: usize) -> Self {
         let mut full = Vec::with_capacity(cfg.text_layers);
         let mut swa = Vec::with_capacity(cfg.text_layers);
         for layer in 0..cfg.text_layers {
             if cfg.is_swa(layer) {
                 full.push(None);
-                swa.push(Some(SwaLayerState::new(cfg)));
+                swa.push(Some(SwaLayerState::with_rows(cfg, swa_rows)));
             } else {
                 full.push(Some(FullLayerState::new()));
                 swa.push(None);
@@ -175,6 +192,16 @@ impl SlotState {
     /// Full layers reserve `capacity` rows; sliding layers reserve
     /// `min(capacity, swa_span)` rows.
     pub fn byte_size(&self, cfg: &Mimo2Config, capacity: usize) -> usize {
+        self.byte_size_from_layer(cfg, capacity, 0)
+    }
+
+    /// Exact resident bytes for layers `start_layer..cfg.text_layers`.
+    pub fn byte_size_from_layer(
+        &self,
+        cfg: &Mimo2Config,
+        capacity: usize,
+        start_layer: usize,
+    ) -> usize {
         let full_row = cfg
             .kv_full
             .saturating_mul(cfg.head_dim.saturating_add(cfg.v_head_dim))
@@ -183,14 +210,15 @@ impl SlotState {
             .kv_swa
             .saturating_mul(cfg.head_dim.saturating_add(cfg.v_head_dim))
             .saturating_mul(std::mem::size_of::<f32>());
-        let full_bytes = self
-            .full_layer_count()
+        let start = start_layer.min(cfg.text_layers);
+        let full_layers = self.full[start..].iter().flatten().count();
+        let swa_layers = self.swa[start..].iter().flatten().count();
+        let full_bytes = full_layers
             .checked_mul(capacity)
             .and_then(|v| v.checked_mul(full_row))
             .unwrap_or(usize::MAX);
         let swa_positions = capacity.min(cfg.swa_span);
-        let swa_bytes = self
-            .swa_layer_count()
+        let swa_bytes = swa_layers
             .checked_mul(swa_positions)
             .and_then(|v| v.checked_mul(swa_row))
             .unwrap_or(usize::MAX);
@@ -243,6 +271,26 @@ mod tests {
         st.reset();
         assert_eq!(st.positions(3), 0);
         assert!(st.k.is_empty() && st.v.is_empty());
+    }
+
+    #[test]
+    fn slot_state_capacity_shorter_than_window_allocates_exact_rows() {
+        let cfg = synthetic_tiny_config();
+        let state = SlotState::new_for_capacity(&cfg, 3);
+        // One full layer lazy cache (0 resident rows yet) + one 3-row ring.
+        let ring = state.swa[1].as_ref().unwrap();
+        assert_eq!(ring.k.len(), 3 * cfg.kv_swa * cfg.head_dim);
+        assert_eq!(ring.v.len(), 3 * cfg.kv_swa * cfg.v_head_dim);
+        assert_eq!(
+            state.byte_size(&cfg, 3),
+            3 * 96 + 3 * 192,
+            "accounting must match the actual 3-row ring allocation"
+        );
+        // At capacity >= span the full 5-row ring is allocated.
+        let state = SlotState::new_for_capacity(&cfg, 8);
+        let ring = state.swa[1].as_ref().unwrap();
+        assert_eq!(ring.k.len(), cfg.swa_span * cfg.kv_swa * cfg.head_dim);
+        assert_eq!(state.byte_size(&cfg, 8), 8 * 96 + cfg.swa_span * 192);
     }
 
     #[test]
