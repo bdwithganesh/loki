@@ -840,6 +840,362 @@ fn render_qwen4_template(
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Native renderer for the GLM-5.3-Flash (`glm5-next`) embedded chat template
+// ---------------------------------------------------------------------------
+
+fn glm5_tool_to_json(tool: &serde_json::Value) -> Result<String, EngineError> {
+    let map = tool.as_object().ok_or_else(|| {
+        EngineError::Template("glm5-next tool definition must be a JSON object".into())
+    })?;
+    let mut out = String::from("{");
+    let mut first = true;
+    for (key, value) in map {
+        if key == "defer_loading" || key == "strict" {
+            continue;
+        }
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        out.push('"');
+        out.push_str(key);
+        out.push_str("\": ");
+        out.push_str(&qwen4_json(value));
+    }
+    out.push('}');
+    Ok(out)
+}
+
+/// The reference template compares `id_of(tc) == target` using Jinja's
+/// rendered string values, so numeric ids (`1`) match string result ids
+/// (`"1"`). Render both sides through the same string conversion.
+fn glm5_id_of_tool_call(tc: &serde_json::Value) -> Option<String> {
+    let map = tc.as_object()?;
+    for key in ["tool_call_id", "id"] {
+        if let Some(value) = map.get(key) {
+            if json_truthy(value) {
+                return Some(jinja_string_value(value));
+            }
+        }
+    }
+    None
+}
+
+fn glm5_id_of_message(message: &ChatMessage) -> Option<String> {
+    message
+        .tool_call_id
+        .as_ref()
+        .filter(|id| !id.is_empty())
+        .cloned()
+}
+
+fn glm5_tc_id_exists(tcs: &[serde_json::Value], target: &str) -> bool {
+    tcs.iter()
+        .any(|tc| glm5_id_of_tool_call(tc).as_deref() == Some(target))
+}
+
+fn glm5_has_dup_tool_result_id(
+    messages: &[ChatMessage],
+    lo: usize,
+    hi: usize,
+    target: &str,
+) -> bool {
+    let mut count = 0usize;
+    for message in &messages[lo..=hi] {
+        if glm5_id_of_message(message).as_deref() == Some(target) {
+            count += 1;
+            if count > 1 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn glm5_tool_response(text: &str) -> String {
+    format!("<tool_response>{text}</tool_response>")
+}
+
+/// Render the `tool_calls` of an assistant turn. The template emits one
+/// leading newline before the call list and one newline after every call.
+fn glm5_render_tool_calls(tool_calls: &serde_json::Value) -> Result<String, EngineError> {
+    let calls = tool_calls.as_array().ok_or_else(|| {
+        EngineError::Template("glm5-next assistant tool_calls must be a JSON array".into())
+    })?;
+    let mut out = String::from("\n");
+    for call in calls {
+        if !call.is_object() {
+            return Err(EngineError::Template(
+                "glm5-next tool call entries must be JSON objects".into(),
+            ));
+        }
+        let target = match call.get("function") {
+            Some(value) if json_truthy(value) => {
+                if !value.is_object() {
+                    return Err(EngineError::Template(
+                        "glm5-next tool call 'function' must be a JSON object".into(),
+                    ));
+                }
+                value
+            }
+            _ => call,
+        };
+        let name = match target.get("name") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            _ => {
+                return Err(EngineError::Template(
+                    "glm5-next tool call is missing a string name".into(),
+                ))
+            }
+        };
+        out.push_str("<tool_call>");
+        out.push_str(&name);
+        // The reference template iterates `tc.arguments.items()`. Incoming
+        // OpenAI-style tool calls frequently carry `arguments` as a JSON
+        // string, so parse object strings and treat missing/null as empty.
+        let args_map: Option<serde_json::Map<String, serde_json::Value>> = match target
+            .get("arguments")
+        {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Object(map)) => Some(map.clone()),
+            Some(serde_json::Value::String(text)) => {
+                let parsed: serde_json::Value = serde_json::from_str(text).map_err(|e| {
+                    EngineError::Template(format!(
+                        "glm5-next tool call '{name}' has non-JSON string arguments: {e}"
+                    ))
+                })?;
+                match parsed {
+                        serde_json::Value::Object(map) => Some(map),
+                        _ => {
+                            return Err(EngineError::Template(format!(
+                                "glm5-next tool call '{name}' string arguments must decode to a JSON object"
+                            )))
+                        }
+                    }
+            }
+            Some(_) => {
+                return Err(EngineError::Template(format!(
+                    "glm5-next tool call '{name}' arguments must be a JSON object"
+                )))
+            }
+        };
+        if let Some(map) = args_map {
+            for (key, value) in &map {
+                out.push_str("<arg_key>");
+                out.push_str(key);
+                out.push_str("</arg_key><arg_value>");
+                match value {
+                    serde_json::Value::String(text) => out.push_str(text),
+                    other => out.push_str(&qwen4_json(other)),
+                }
+                out.push_str("</arg_value>");
+            }
+        }
+        out.push_str("</tool_call>");
+    }
+    out.push('\n');
+    Ok(out)
+}
+
+/// Native renderer for the GLM-5.3-Flash chat template embedded in the GGUF
+/// metadata. The template uses Python methods (`str.strip`, `dict.items`)
+/// that minijinja does not provide, so the exact text layout is reproduced
+/// directly here (matching the reference Python Jinja render byte-for-byte).
+fn render_glm5_template(
+    messages: &[ChatMessage],
+    opts: &ChatOptions,
+) -> Result<String, EngineError> {
+    let extra = opts.extra.as_ref();
+    let effort = match extra.and_then(|m| m.get("reasoning_effort")) {
+        Some(serde_json::Value::String(s)) if matches!(s.as_str(), "low" | "high") => s.as_str(),
+        _ => "max",
+    };
+    let capitalize = |s: &str| {
+        let mut chars = s.chars();
+        match chars.next() {
+            Some(first) => {
+                first.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase()
+            }
+            None => String::new(),
+        }
+    };
+    let clear_thinking = extra
+        .and_then(|m| m.get("clear_thinking"))
+        .is_some_and(json_truthy);
+
+    let mut out = String::from("[gMASK]<sop>");
+    out.push_str("<|system|>Reasoning Effort: ");
+    out.push_str(&capitalize(effort));
+
+    if let Some(tools) = opts.tools.as_ref().filter(|t| json_truthy(t)) {
+        let tools_arr = tools
+            .as_array()
+            .ok_or_else(|| EngineError::Template("glm5-next tools must be a JSON array".into()))?;
+        out.push_str(
+            "<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+        );
+        for tool in tools_arr {
+            if !tool.is_object() {
+                return Err(EngineError::Template(
+                    "glm5-next tool definitions must be JSON objects".into(),
+                ));
+            }
+            let target = tool.get("function").unwrap_or(tool);
+            let defer = target
+                .get("defer_loading")
+                .map(json_truthy)
+                .unwrap_or(false);
+            if !defer {
+                out.push('\n');
+                out.push_str(&glm5_tool_to_json(target)?);
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+        out.push_str(
+            "\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>",
+        );
+    }
+
+    let last_user_index: Option<usize> = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, m)| m.role == "user")
+        .map(|(i, _)| i);
+
+    let mut index = 0usize;
+    while index < messages.len() {
+        let message = &messages[index];
+        match message.role.as_str() {
+            "user" => {
+                out.push_str("<|user|>");
+                out.push_str(&message.content);
+            }
+            "assistant" => {
+                out.push_str("<|assistant|>");
+                let mut content = message.content.clone();
+                let mut reasoning: Option<String> = message.reasoning_content.clone();
+                if reasoning.is_none() && content.contains("</think>") {
+                    let before = content.split("</think>").next().unwrap_or("");
+                    let extracted = before
+                        .rsplit_once("<think>")
+                        .map(|(_, after)| after)
+                        .unwrap_or(before);
+                    reasoning = Some(extracted.to_string());
+                    content = content
+                        .rsplit_once("</think>")
+                        .map(|(_, after)| after)
+                        .unwrap_or("")
+                        .to_string();
+                }
+                let keep_reasoning = (!clear_thinking || last_user_index.is_none_or(|u| index > u))
+                    && reasoning.is_some();
+                if keep_reasoning {
+                    out.push_str("<think>");
+                    out.push_str(reasoning.as_deref().unwrap_or(""));
+                    out.push_str("</think>");
+                } else {
+                    out.push_str("<think></think>");
+                }
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    out.push_str(trimmed);
+                }
+                if let Some(calls) = message.tool_calls.as_ref().filter(|v| json_truthy(v)) {
+                    out.push_str(&glm5_render_tool_calls(calls)?);
+                }
+            }
+            "tool" => {
+                let starts_run = index == 0 || messages[index - 1].role != "tool";
+                if starts_run {
+                    out.push_str("<|observation|>");
+                    let block_start = index;
+                    let mut block_end = block_start;
+                    for (j, m) in messages.iter().enumerate().skip(block_start) {
+                        if m.role == "tool" {
+                            block_end = j;
+                        } else {
+                            break;
+                        }
+                    }
+                    let tool_calls: Option<&Vec<serde_json::Value>> =
+                        if block_start > 0 && messages[block_start - 1].role == "assistant" {
+                            messages[block_start - 1]
+                                .tool_calls
+                                .as_ref()
+                                .filter(|v| json_truthy(v))
+                                .and_then(|v| v.as_array())
+                        } else {
+                            None
+                        };
+                    let mut can_sort = tool_calls.is_some();
+                    if let Some(tcs) = tool_calls {
+                        for m in &messages[block_start..=block_end] {
+                            match glm5_id_of_message(m) {
+                                None => can_sort = false,
+                                Some(id) => {
+                                    if glm5_has_dup_tool_result_id(
+                                        messages,
+                                        block_start,
+                                        block_end,
+                                        &id,
+                                    ) || !glm5_tc_id_exists(tcs, &id)
+                                    {
+                                        can_sort = false;
+                                    }
+                                }
+                            }
+                        }
+                        for (i, tc) in tcs.iter().enumerate() {
+                            let Some(tc_id) = glm5_id_of_tool_call(tc) else {
+                                can_sort = false;
+                                continue;
+                            };
+                            for other in tcs.iter().skip(i + 1) {
+                                if glm5_id_of_tool_call(other).as_deref() == Some(tc_id.as_str()) {
+                                    can_sort = false;
+                                }
+                            }
+                        }
+                    }
+                    if can_sort {
+                        let tcs = tool_calls.expect("can_sort implies tool calls");
+                        for tc in tcs {
+                            let tc_id = glm5_id_of_tool_call(tc);
+                            for m in &messages[block_start..=block_end] {
+                                if tc_id
+                                    .as_deref()
+                                    .is_some_and(|id| glm5_id_of_message(m).as_deref() == Some(id))
+                                {
+                                    out.push_str(&glm5_tool_response(&m.content));
+                                }
+                            }
+                        }
+                    } else {
+                        for m in &messages[block_start..=block_end] {
+                            out.push_str(&glm5_tool_response(&m.content));
+                        }
+                    }
+                    // Skip the rest of this consecutive tool run.
+                    index = block_end;
+                }
+            }
+            "system" => {
+                out.push_str("<|system|>");
+                out.push_str(&message.content);
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    if opts.add_generation_prompt {
+        out.push_str("<|assistant|><think>");
+    }
+    Ok(out)
+}
+
 /// Whether `template` is the MiniMax-M3 chat template family.
 fn is_minimax_template(template: &str) -> bool {
     template.contains("]<]minimax[>[") || template.contains("<mm:think>")
@@ -1688,6 +2044,12 @@ pub fn render_chat_template(
             .unwrap_or(MUSE_BOS_FALLBACK);
         return render_muse_glimmer_with_bos(messages, opts, bos_token);
     }
+    if template.contains("Reasoning Effort: ")
+        && template.contains("clear_thinking")
+        && template.contains("<|observation|>")
+    {
+        return render_glm5_template(messages, opts);
+    }
     let minimax = is_minimax_template(template);
 
     let mut env = minijinja::Environment::new();
@@ -1823,6 +2185,18 @@ impl ThinkParser {
             in_think: false,
             buf: String::new(),
             minimax,
+        }
+    }
+
+    /// Parser that starts inside a reasoning block (used when the rendered
+    /// chat generation prompt already ends with an open thinking marker such
+    /// as GLM-5.3-Flash's `<|assistant|> thinking`).
+    pub fn new_in_reasoning(enabled: bool) -> Self {
+        Self {
+            enabled,
+            in_think: enabled,
+            buf: String::new(),
+            minimax: false,
         }
     }
 
@@ -2003,6 +2377,24 @@ mod tests {
         let msgs = vec![ChatMessage::new("user", "hi")];
         let s = chatml_fallback(&msgs, true);
         assert_eq!(s, "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n");
+
+        // Generic minijinja rendering: Python-compatible tojson accepts
+        // keyword arguments (ensure_ascii, indent, sort_keys, separators).
+        let msgs = vec![ChatMessage::new("user", "café")];
+        let opts = ChatOptions {
+            add_generation_prompt: false,
+            enable_thinking: None,
+            template: Some(
+                "{{ messages[0].content | tojson(ensure_ascii=False) }}|{{ messages[0].content | tojson(ensure_ascii=True) }}|{{ {'b': 1, 'a': [1, 2]} | tojson(indent=2) }}|{{ {'b': 1, 'a': 2} | tojson(sort_keys=True) }}".into(),
+            ),
+            tools: None,
+            extra: None,
+        };
+        let rendered = render_chat_template(None, &tiny_tokenizer(), &msgs, &opts).unwrap();
+        assert_eq!(
+            rendered,
+            "\"café\"|\"caf\\u00e9\"|{\n  \"b\": 1,\n  \"a\": [\n    1,\n    2\n  ]\n}|{\"a\": 2, \"b\": 1}"
+        );
     }
 
     fn qwen4_options(enable_thinking: Option<bool>) -> ChatOptions {
@@ -2403,6 +2795,72 @@ mod tests {
         let expected = "<|im_start|>system\nYou are provided with the following tools:\n\n<tools>\n{\"z\": 1, \"a\": \"café 世界\", \"nested\": {\"b\": [1, 2, {\"y\": true, \"x\": null}], \"a\": false}, \"esc\": \"quote\\\" slash\\\\ newline\\n tab\\t ctrl\\u0001\", \"html\": \"<>&'\", \"emoji\": \"😀\"}\n</tools><|im_end|><|im_start|>user\nhi<|im_end|><|im_start|>assistant\n";
         assert_eq!(rendered, expected);
         assert!(!rendered.contains("\\u003c") && !rendered.contains("\\u0026"));
+    }
+
+    #[test]
+    fn glm5_native_renderer_numeric_ids_and_tool_call_edges() {
+        // Tool-call ids are compared as rendered Jinja strings, so numeric
+        // `id: 1` matches a tool result `tool_call_id: "1"`; results are then
+        // reordered to the assistant's call order.
+        let calls = serde_json::json!([
+            {"id": 1, "function": {"name": "f", "arguments": {"k": "v"}}},
+            {"id": "2", "function": {"name": "g", "arguments": {}}}
+        ]);
+        let mut assistant = ChatMessage::new("assistant", "");
+        assistant.tool_calls = Some(calls);
+        let mut result_two = ChatMessage::new("tool", "two");
+        result_two.tool_call_id = Some("2".into());
+        let mut result_one = ChatMessage::new("tool", "one");
+        result_one.tool_call_id = Some("1".into());
+        let msgs = vec![assistant, result_two, result_one];
+        let opts = ChatOptions {
+            add_generation_prompt: false,
+            ..ChatOptions::default()
+        };
+        let rendered = render_glm5_template(&msgs, &opts).unwrap();
+        assert!(rendered.contains(
+            "<|observation|><tool_response>one</tool_response><tool_response>two</tool_response>"
+        ));
+
+        // A truthy non-object `function` and a missing/non-string name raise
+        // like the reference Jinja template instead of emitting an empty call.
+        let mut bad = ChatMessage::new("assistant", "");
+        bad.tool_calls = Some(
+            serde_json::json!([{"id": "a", "function": "oops", "name": "x", "arguments": {}}]),
+        );
+        assert!(matches!(
+            render_glm5_template(&[bad], &opts),
+            Err(EngineError::Template(_))
+        ));
+        let mut bad = ChatMessage::new("assistant", "");
+        bad.tool_calls =
+            Some(serde_json::json!([{"id": "a", "function": {"arguments": {"k": "v"}}}]));
+        assert!(matches!(
+            render_glm5_template(&[bad], &opts),
+            Err(EngineError::Template(_))
+        ));
+        let mut bad = ChatMessage::new("assistant", "");
+        bad.tool_calls =
+            Some(serde_json::json!([{"id": "a", "function": {"name": 7, "arguments": {}}}]));
+        assert!(matches!(
+            render_glm5_template(&[bad], &opts),
+            Err(EngineError::Template(_))
+        ));
+
+        // The documented permissive extension still accepts missing/null or
+        // JSON-string arguments for OpenAI-style tool-call payloads.
+        let mut flexible = ChatMessage::new("assistant", "");
+        flexible.tool_calls = Some(serde_json::json!([
+            {"id": "a", "function": {"name": "f"}},
+            {"id": "b", "function": {"name": "g", "arguments": "{\"k\":1}"}}
+        ]));
+        let rendered = render_glm5_template(&[flexible], &opts).unwrap();
+        assert!(rendered.contains("<tool_call>f</tool_call>"), "{rendered}");
+        assert!(
+            rendered
+                .contains("<tool_call>g<arg_key>k</arg_key><arg_value>1</arg_value></tool_call>"),
+            "{rendered}"
+        );
     }
 
     const MINIMAX_TEMPLATE: &str = include_str!("../tests/data/minimaxm3_chat_template.jinja");

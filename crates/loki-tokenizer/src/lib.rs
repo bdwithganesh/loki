@@ -23,6 +23,10 @@ const QWEN4_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p
 /// GPT-4o / Llama 4 (o200k) pre-tokenizer: case-aware word runs, 1-3 digit
 /// groups, punctuation runs keeping `/` and newlines, and whitespace.
 const LLAMA4_PATTERN: &str = r"(?:[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*)(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+/// GLM-4 / GLM-5.3-Flash pre-tokenizer: letters (without combining marks),
+/// digits grouped up to three per token, the usual contractions and
+/// punctuation/whitespace runs (identical in structure to the llama-3 regex).
+const GLM4_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const MINIMAX_M2_PATTERN_1: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const MINIMAX_M2_PATTERN_2: &str = r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
@@ -303,6 +307,7 @@ impl Tokenizer {
                 "minimax-m2" => &[MINIMAX_M2_PATTERN_1, MINIMAX_M2_PATTERN_2],
                 "llama4" | "gpt-4o" | "kanana2" | "talkie" => &[LLAMA4_PATTERN],
                 p if p.contains("llama") => &[LLAMA3_PATTERN],
+                p if p.contains("glm4") => &[GLM4_PATTERN],
                 p if p.contains("qwen4") => &[QWEN4_PATTERN],
                 p if p.contains("qwen") => &[QWEN2_PATTERN],
                 _ => &[GPT2_PATTERN],
@@ -1210,6 +1215,102 @@ mod tests {
         assert_eq!(qwen4.decode(&ids, true), text);
         let qwen2 = build("qwen2");
         assert_eq!(qwen2.encode(&text).len(), 3);
+    }
+
+    #[test]
+    fn glm4_pre_tokenizer_digit_groups_combining_marks_and_specials() {
+        // Digit grouping: merges chain a whole three-digit pre-token (`123`)
+        // and leave the trailing digit separate, unlike the single-digit
+        // qwen2/qwen4 pre-tokenizer.
+        let table = gpt2_byte_to_unicode();
+        let d1 = table[b'1' as usize].to_string();
+        let d2 = table[b'2' as usize].to_string();
+        let d3 = table[b'3' as usize].to_string();
+        let d4 = table[b'4' as usize].to_string();
+        let cc = table[0xCC].to_string();
+        let c81 = table[0x81].to_string();
+        let sym_a = table[b'a' as usize].to_string();
+        let joined12 = format!("{d1}{d2}");
+        let joined123 = format!("{joined12}{d3}");
+        let joined_a_cc = format!("{sym_a}{cc}");
+        let joined_a_cc_c81 = format!("{joined_a_cc}{c81}");
+        let merges = [
+            format!("{d1} {d2}"),
+            format!("{joined12} {d3}"),
+            format!("{sym_a} {cc}"),
+            format!("{joined_a_cc} {c81}"),
+        ];
+        let build = |pre: &str| -> Tokenizer {
+            let mut tokens: Vec<String> = table.iter().map(|c| c.to_string()).collect();
+            let mut types = vec![TOKEN_TYPE_NORMAL as i32; tokens.len()];
+            for extra in [&joined12, &joined123, &joined_a_cc, &joined_a_cc_c81] {
+                tokens.push(extra.clone());
+                types.push(TOKEN_TYPE_NORMAL as i32);
+            }
+            for special in ["[gMASK]", "<sop>", "<think"] {
+                tokens.push(special.to_string());
+                types.push(TOKEN_TYPE_CONTROL as i32);
+            }
+            let mut b = GgufBuilder::new();
+            b.add_metadata("tokenizer.ggml.model", Value::String("gpt2".into()));
+            b.add_metadata("tokenizer.ggml.pre", Value::String(pre.into()));
+            b.add_metadata(
+                "tokenizer.ggml.tokens",
+                str_array(&tokens.iter().map(|s| s.as_str()).collect::<Vec<_>>()),
+            );
+            b.add_metadata(
+                "tokenizer.ggml.token_type",
+                Value::Array {
+                    ty: 5,
+                    values: types.into_iter().map(Value::I32).collect(),
+                },
+            );
+            b.add_metadata(
+                "tokenizer.ggml.merges",
+                str_array(&merges.iter().map(|s| s.as_str()).collect::<Vec<_>>()),
+            );
+            let bytes = b.build().unwrap();
+            let gguf = GgufFile::from_bytes(bytes).unwrap();
+            Tokenizer::from_gguf(&gguf).unwrap()
+        };
+        let glm4 = build("glm4");
+        assert_eq!(glm4.pre_type(), "glm4");
+        let id_123 = tokens_id(&glm4, &joined123);
+        let id_4 = tokens_id(&glm4, &d4);
+        assert_eq!(glm4.encode_ordinary("1234"), vec![id_123, id_4]);
+        // Combining marks are not joined to letters by the glm4 pattern.
+        let text = format!("{sym_a}\u{301}");
+        assert_eq!(glm4.encode_ordinary(&text).len(), 3);
+        // The qwen4 pattern instead keeps the combining mark on the letter.
+        let qwen4 = build("qwen4");
+        assert_eq!(qwen4.encode_ordinary(&text).len(), 1);
+        // Special/template tokens are atomic and map to their control ids.
+        let ids = glm4.encode("[gMASK]<sop><think");
+        assert!(ids.len() >= 3);
+        assert_eq!(ids[0], tokens_id(&glm4, "[gMASK]"));
+        assert_eq!(ids[1], tokens_id(&glm4, "<sop>"));
+        // `<think` is recognized atomically wherever it starts a match.
+        let think_continue = glm4.encode("[gMASK]<think");
+        assert_eq!(glm4.token(think_continue[0]), Some("[gMASK]"));
+        assert_eq!(glm4.token(think_continue[1]), Some("<think"));
+        // The tokenizer's special-token table includes those tokens sorted by
+        // descending text length so prefix-overlapping tags stay atomic.
+        let specials: Vec<&str> = glm4
+            .special_tokens()
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(specials.len(), 3);
+        assert_eq!(specials[0], "[gMASK]");
+        let ids = glm4.encode("[gMASK]<sop>");
+        assert_eq!(ids.len(), 2);
+        assert_eq!(glm4.token(ids[0]), Some("[gMASK]"));
+        assert_eq!(glm4.token(ids[1]), Some("<sop>"));
+    }
+
+    fn tokens_id(tok: &Tokenizer, text: &str) -> u32 {
+        tok.token_to_id(text)
+            .unwrap_or_else(|| panic!("missing token {text:?}"))
     }
 
     #[test]

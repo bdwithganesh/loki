@@ -209,7 +209,7 @@ caches and paging are not implemented for this backend and report
   inert), speculative modes/draft models, persistent prompt-cache directories,
   paged KV flags, int8 KV, MoE cache/format/fast-path options, VRAM budgets and
   non-default GPU weight formats. Explicit `--gpu-layers all|auto|N>0` on
-  CPU-only architectures (`qwen4exp`, `mimo2`, `minimaxm31_sakura`, `muse-glimmer`) is rejected at the CLI
+  CPU-only architectures (`qwen4exp`, `mimo2`, `minimaxm31_sakura`, `glm5-next`, `muse-glimmer`) is rejected at the CLI
   boundary by the generalized guard.
 - Slot snapshot save/restore and speculative verification return clear
   unsupported errors.
@@ -250,7 +250,23 @@ Always-run tests (`cargo test --workspace`):
   matrix, snapshot rejection, safe prompt-cache reuse and far-rewind fallback
   matching a fresh engine.
 - `loki-formats` inspect test reports `muse-glimmer` GGUF as loadable; CLI guard
-  unit test covers both CPU-only architectures.
+  unit test covers the CPU-only architectures.
+
+Full workspace after merging master `e1903d7` (GLM-5.3-Flash `glm5-next`,
+MiniMax-M3.1, MiMo2, split GGUF and `.jinja` LF enforcement): `cargo test
+--workspace` (with `LOKI_MUSE_GLIMMER_MODEL` set) = **908 passed, 0 failed, 2
+ignored** (906 unit/integration + 2 `loki-io` doctests; RTX 4080 zero GPU skips):
+`loki-engine` 536 passed + 1 ignored (451 lib + 1 ignored helper, 15 `formats`,
+6 `glm5_next`, 6 `glm5_next_config`, 9 `glm5_next_ops`, 5 `glm5_next_real`, 15
+`mimo2`, 10 `minimaxm3`, 12 `muse_glimmer`, 7 `qwen4exp`), `loki-formats` 90,
+`loki-gguf` 101 + 1 ignored, `loki-io` 74 + 2 doctests, `loki-serve` 64,
+`loki-cli` 23, `loki-tokenizer` 14, `loki-registry` 4. No-adapter
+(`LOKI_GPU_ADAPTER=__no_such_adapter__`, env unset, `-- --nocapture`) passes the
+same 908 tests with **116 skip lines** (96 GPU-adapter + 20 env-gated, incl. 2
+Muse and 6 GLM real-checkpoint skips; 18 when `LOKI_MUSE_GLIMMER_MODEL` is set).
+Release builds (`loki-cli`, `loki-engine --features fixtures --examples`),
+dense/paged regression hashes and real IQ4_XS release tests (12/12, including
+the env-gated chat greedy golden) pass on the merged tree.
 
 Real-checkpoint tests (`crates/loki-engine/tests/muse_glimmer.rs`) run only
 when the `LOKI_MUSE_GLIMMER_MODEL` environment variable points to the GGUF

@@ -16,6 +16,11 @@ use crate::config::{
     Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig, MoeExpertFormat, MoeFastPath,
 };
 use crate::forward::Runner;
+use crate::glm5_next::config::{
+    Glm5NextConfig, ARCH as GLM5_NEXT_ARCH, ASSISTANT_TOKEN_ID as GLM5_ASSISTANT_TOKEN_ID,
+    THINK_OPEN_TOKEN_ID as GLM5_THINK_OPEN_TOKEN_ID,
+};
+use crate::glm5_next::runner::Glm5NextRunner;
 use crate::grammar::{JsonConstraint, JsonState, JsonTokenMasker};
 use crate::kv_page::{
     KvPagingRequest, KvPagingStats, RestoreKvFailure, MAX_PAGE_KIB, MIN_PAGE_KIB,
@@ -460,9 +465,10 @@ impl HybridRunner {
 enum RunnerBackend {
     Cpu(Runner),
     Qwen4Exp(Box<Qwen4ExpRunner>),
-    MuseGlimmer(Box<MuseGlimmerRunner>),
     MinimaxM3(Box<MinimaxM3Runner>),
     Mimo2(Box<Mimo2Runner>),
+    Glm5Next(Box<Glm5NextRunner>),
+    MuseGlimmer(Box<MuseGlimmerRunner>),
     #[cfg(feature = "gpu")]
     Gpu(crate::gpu::GpuRunner),
     #[cfg(feature = "gpu")]
@@ -474,9 +480,10 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.reset(),
             RunnerBackend::Qwen4Exp(r) => r.reset(),
-            RunnerBackend::MuseGlimmer(r) => r.reset(),
             RunnerBackend::MinimaxM3(r) => r.reset(),
             RunnerBackend::Mimo2(r) => r.reset(),
+            RunnerBackend::Glm5Next(r) => r.reset(),
+            RunnerBackend::MuseGlimmer(r) => r.reset(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.reset(),
             #[cfg(feature = "gpu")]
@@ -514,6 +521,11 @@ impl RunnerBackend {
                     r.reset();
                 }
             }
+            RunnerBackend::Glm5Next(r) => {
+                if r.rewind(pos).is_err() {
+                    r.reset();
+                }
+            }
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.rewind(pos),
             #[cfg(feature = "gpu")]
@@ -525,9 +537,10 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.position(),
             RunnerBackend::Qwen4Exp(r) => r.position(),
-            RunnerBackend::MuseGlimmer(r) => r.position(),
             RunnerBackend::MinimaxM3(r) => r.position(),
             RunnerBackend::Mimo2(r) => r.position(),
+            RunnerBackend::Glm5Next(r) => r.position(),
+            RunnerBackend::MuseGlimmer(r) => r.position(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.position(),
             #[cfg(feature = "gpu")]
@@ -539,9 +552,10 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.kv_bytes(),
             RunnerBackend::Qwen4Exp(r) => r.kv_bytes(),
-            RunnerBackend::MuseGlimmer(r) => r.kv_bytes(),
             RunnerBackend::MinimaxM3(r) => r.kv_bytes(),
             RunnerBackend::Mimo2(r) => r.kv_bytes(),
+            RunnerBackend::Glm5Next(r) => r.kv_bytes(),
+            RunnerBackend::MuseGlimmer(r) => r.kv_bytes(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.kv_bytes(),
             #[cfg(feature = "gpu")]
@@ -553,9 +567,10 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.kv_type(),
             RunnerBackend::Qwen4Exp(r) => r.kv_type(),
-            RunnerBackend::MuseGlimmer(r) => r.kv_type(),
             RunnerBackend::MinimaxM3(r) => r.kv_type(),
             RunnerBackend::Mimo2(r) => r.kv_type(),
+            RunnerBackend::Glm5Next(r) => r.kv_type(),
+            RunnerBackend::MuseGlimmer(r) => r.kv_type(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.kv_type(),
             #[cfg(feature = "gpu")]
@@ -567,9 +582,10 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(_)
             | RunnerBackend::Qwen4Exp(_)
-            | RunnerBackend::MuseGlimmer(_)
             | RunnerBackend::MinimaxM3(_)
-            | RunnerBackend::Mimo2(_) => SnapshotBackend::Cpu,
+            | RunnerBackend::Mimo2(_)
+            | RunnerBackend::Glm5Next(_)
+            | RunnerBackend::MuseGlimmer(_) => SnapshotBackend::Cpu,
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(_) => SnapshotBackend::Gpu,
             #[cfg(feature = "gpu")]
@@ -582,9 +598,10 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.kv_layers(),
             RunnerBackend::Qwen4Exp(_)
-            | RunnerBackend::MuseGlimmer(_)
             | RunnerBackend::MinimaxM3(_)
-            | RunnerBackend::Mimo2(_) => 0,
+            | RunnerBackend::Mimo2(_)
+            | RunnerBackend::Glm5Next(_)
+            | RunnerBackend::MuseGlimmer(_) => 0,
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(_) => 0,
             #[cfg(feature = "gpu")]
@@ -606,6 +623,9 @@ impl RunnerBackend {
             )),
             RunnerBackend::Mimo2(_) => Err(EngineError::UnsupportedFeature(
                 "mimo2 slot snapshots are not implemented on the CPU backend".into(),
+            )),
+            RunnerBackend::Glm5Next(_) => Err(EngineError::UnsupportedFeature(
+                "glm5-next slot snapshots are not implemented on the CPU backend".into(),
             )),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.snapshot_kv_prefix(rows),
@@ -651,6 +671,12 @@ impl RunnerBackend {
                 ),
                 slot_invalidated: false,
             }),
+            RunnerBackend::Glm5Next(_) => Err(RestoreKvFailure {
+                error: EngineError::UnsupportedFeature(
+                    "glm5-next slot snapshots are not implemented on the CPU backend".into(),
+                ),
+                slot_invalidated: false,
+            }),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.restore_kv_prefix_checked(rows, payload),
             #[cfg(feature = "gpu")]
@@ -662,9 +688,10 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.forward_token(token, pos),
             RunnerBackend::Qwen4Exp(r) => r.forward_token(token, pos),
-            RunnerBackend::MuseGlimmer(r) => r.forward_token(token, pos),
             RunnerBackend::MinimaxM3(r) => r.forward_token(token, pos),
             RunnerBackend::Mimo2(r) => r.forward_token(token, pos),
+            RunnerBackend::Glm5Next(r) => r.forward_token(token, pos),
+            RunnerBackend::MuseGlimmer(r) => r.forward_token(token, pos),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.forward_token(token, pos),
             #[cfg(feature = "gpu")]
@@ -681,9 +708,10 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
             RunnerBackend::Qwen4Exp(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
-            RunnerBackend::MuseGlimmer(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
             RunnerBackend::MinimaxM3(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
             RunnerBackend::Mimo2(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
+            RunnerBackend::Glm5Next(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
+            RunnerBackend::MuseGlimmer(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => {
                 if g.has_embed_step() {
@@ -724,6 +752,9 @@ impl RunnerBackend {
             RunnerBackend::Mimo2(_) => Err(EngineError::UnsupportedFeature(
                 "mimo2 speculative verification is not implemented on the CPU backend".into(),
             )),
+            RunnerBackend::Glm5Next(_) => Err(EngineError::UnsupportedFeature(
+                "glm5-next speculative verification is not implemented on the CPU backend".into(),
+            )),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => {
                 if g.has_embed_step() {
@@ -746,7 +777,8 @@ impl RunnerBackend {
             | RunnerBackend::Qwen4Exp(_)
             | RunnerBackend::MuseGlimmer(_)
             | RunnerBackend::MinimaxM3(_)
-            | RunnerBackend::Mimo2(_) => None,
+            | RunnerBackend::Mimo2(_)
+            | RunnerBackend::Glm5Next(_) => None,
             RunnerBackend::Gpu(g) => Some(g.shared_handle()),
             RunnerBackend::Hybrid(h) => Some(h.gpu.shared_handle()),
         }
@@ -759,7 +791,8 @@ impl RunnerBackend {
             | RunnerBackend::Qwen4Exp(_)
             | RunnerBackend::MuseGlimmer(_)
             | RunnerBackend::MinimaxM3(_)
-            | RunnerBackend::Mimo2(_) => None,
+            | RunnerBackend::Mimo2(_)
+            | RunnerBackend::Glm5Next(_) => None,
             RunnerBackend::Gpu(g) => {
                 let shared = g.shared_handle();
                 if shared.moe_cache_stats().is_some() {
@@ -1015,6 +1048,9 @@ pub struct ModelInfo {
     /// Architecture-specific summary for `mimo2` checkpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mimo2: Option<crate::mimo2::Mimo2Summary>,
+    /// Architecture-specific summary for `glm5-next` checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glm5_next: Option<crate::glm5_next::Glm5NextSummary>,
     /// Source model format label: `"gguf"`, `"safetensors"`, `"torch_bin"`, or
     /// `"hf-dir"` (for SafeTensors or PyTorch weight directories).
     #[serde(default)]
@@ -1962,80 +1998,6 @@ fn qwen4exp_backends(
     Ok((runners, "cpu (qwen4exp)".to_string()))
 }
 
-fn muse_glimmer_backends(
-    gguf: &Arc<GgufFile>,
-    capacity: usize,
-    slots: usize,
-) -> Result<(Vec<RunnerBackend>, String), EngineError> {
-    let cfg = MuseGlimmerConfig::from_gguf(gguf)?;
-    let mut runners = Vec::with_capacity(slots);
-    for _ in 0..slots {
-        runners.push(RunnerBackend::MuseGlimmer(Box::new(
-            MuseGlimmerRunner::new(Arc::clone(gguf), cfg.clone(), capacity)?,
-        )));
-    }
-    Ok((runners, "cpu (muse-glimmer)".to_string()))
-}
-
-/// Reject options whose backend paths are not implemented for `muse-glimmer` yet.
-fn validate_muse_options(options: &EngineOptions) -> Result<(), EngineError> {
-    let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("muse-glimmer: {msg}"));
-    if options.device == Device::Gpu {
-        return Err(unsupported(
-            "GPU execution is not implemented; use --device cpu or --device auto",
-        ));
-    }
-    if let GpuLayers::Fixed(n) = options.gpu_layers {
-        if n > 0 {
-            return Err(unsupported(
-                "hybrid/GPU layer offload is not implemented; omit --gpu-layers or pass --gpu-layers 0",
-            ));
-        }
-    }
-    if options.gpu_layers == GpuLayers::Auto {
-        return Err(unsupported(
-            "GPU layer planning is not implemented; omit --gpu-layers or pass --gpu-layers 0",
-        ));
-    }
-    if options.speculative != SpeculativeMode::Off || options.draft_model.is_some() {
-        return Err(unsupported(
-            "speculative decoding, DFlash2 drafting and MTP are not implemented; use --speculative off",
-        ));
-    }
-    if options.prompt_cache_dir.is_some() {
-        return Err(unsupported(
-            "persistent prompt-cache snapshots are not implemented; omit --prompt-cache-dir",
-        ));
-    }
-    if options.kv_page_dir.is_some()
-        || options.kv_pool_mib.is_some()
-        || options.kv_page_kib.is_some()
-    {
-        return Err(unsupported(
-            "paged KV cache is not implemented; omit --kv-page-dir",
-        ));
-    }
-    if options.kv_type != KvCacheType::F16 {
-        return Err(unsupported(
-            "muse-glimmer uses an f32 KV cache; the int8 KV option is not implemented",
-        ));
-    }
-    if options.moe_expert_cache_mib.is_some()
-        || options.moe_expert_format != MoeExpertFormat::Auto
-        || options.moe_fast_path != MoeFastPath::Auto
-    {
-        return Err(unsupported(
-            "MoE expert cache options are not supported on the CPU backend",
-        ));
-    }
-    if options.vram_budget_mib.is_some() || options.gpu_weights != GpuWeightFormat::F16 {
-        return Err(unsupported(
-            "GPU memory/weight options are not supported on the CPU backend",
-        ));
-    }
-    Ok(())
-}
-
 fn minimaxm3_backends(
     gguf: &Arc<GgufFile>,
     cfg: &MinimaxM3Config,
@@ -2202,6 +2164,161 @@ pub fn validate_mimo2_options(options: &EngineOptions) -> Result<(), EngineError
     }
     Ok(())
 }
+
+fn glm5_next_backends(
+    gguf: &Arc<GgufFile>,
+    capacity: usize,
+    slots: usize,
+) -> Result<(Vec<RunnerBackend>, String), EngineError> {
+    let cfg = Glm5NextConfig::from_gguf(gguf)?;
+    let mut runners = Vec::with_capacity(slots);
+    for _ in 0..slots {
+        runners.push(RunnerBackend::Glm5Next(Box::new(Glm5NextRunner::new(
+            Arc::clone(gguf),
+            cfg.clone(),
+            capacity,
+        )?)));
+    }
+    Ok((runners, "cpu (glm5-next)".to_string()))
+}
+
+/// Validate engine options for the `glm5-next` CPU backend, rejecting deferred
+/// GPU/hybrid/speculative/paged/snapshot/int8/MoE-cache/VRAM options.
+///
+/// Public so tooling and header-only real-checkpoint tests can verify option
+/// rejection without materializing tensor payloads.
+pub fn validate_glm5_next_options(options: &EngineOptions) -> Result<(), EngineError> {
+    let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("glm5-next: {msg}"));
+    if options.device == Device::Gpu {
+        return Err(unsupported(
+            "GPU execution is not implemented; use --device cpu or --device auto",
+        ));
+    }
+    if let GpuLayers::Fixed(n) = options.gpu_layers {
+        if n > 0 {
+            return Err(unsupported(
+                "hybrid/GPU layer offload is not implemented; omit --gpu-layers or pass --gpu-layers 0",
+            ));
+        }
+    }
+    if options.gpu_layers == GpuLayers::Auto {
+        return Err(unsupported(
+            "GPU layer planning is not implemented; omit --gpu-layers or pass --gpu-layers 0",
+        ));
+    }
+    if options.speculative != SpeculativeMode::Off || options.draft_model.is_some() {
+        return Err(unsupported(
+            "speculative decoding and MTP/NextN drafting are not implemented; use --speculative off",
+        ));
+    }
+    if options.prompt_cache_dir.is_some() {
+        return Err(unsupported(
+            "persistent prompt-cache snapshots are not implemented; omit --prompt-cache-dir",
+        ));
+    }
+    if options.kv_page_dir.is_some()
+        || options.kv_pool_mib.is_some()
+        || options.kv_page_kib.is_some()
+    {
+        return Err(unsupported(
+            "paged KV cache is not implemented; omit --kv-page-dir",
+        ));
+    }
+    if options.kv_type != KvCacheType::F16 {
+        return Err(unsupported(
+            "glm5-next uses an f32 latent/recurrent cache; the int8 KV option is not implemented",
+        ));
+    }
+    if options.moe_expert_cache_mib.is_some()
+        || options.moe_expert_format != MoeExpertFormat::Auto
+        || options.moe_fast_path != MoeFastPath::Auto
+    {
+        return Err(unsupported(
+            "MoE expert cache options are not supported on the CPU backend",
+        ));
+    }
+    if options.vram_budget_mib.is_some() || options.gpu_weights != GpuWeightFormat::F16 {
+        return Err(unsupported(
+            "GPU memory/weight options are not supported on the CPU backend",
+        ));
+    }
+    Ok(())
+}
+
+fn muse_glimmer_backends(
+    gguf: &Arc<GgufFile>,
+    capacity: usize,
+    slots: usize,
+) -> Result<(Vec<RunnerBackend>, String), EngineError> {
+    let cfg = MuseGlimmerConfig::from_gguf(gguf)?;
+    let mut runners = Vec::with_capacity(slots);
+    for _ in 0..slots {
+        runners.push(RunnerBackend::MuseGlimmer(Box::new(
+            MuseGlimmerRunner::new(Arc::clone(gguf), cfg.clone(), capacity)?,
+        )));
+    }
+    Ok((runners, "cpu (muse-glimmer)".to_string()))
+}
+
+/// Reject options whose backend paths are not implemented for `muse-glimmer` yet.
+fn validate_muse_options(options: &EngineOptions) -> Result<(), EngineError> {
+    let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("muse-glimmer: {msg}"));
+    if options.device == Device::Gpu {
+        return Err(unsupported(
+            "GPU execution is not implemented; use --device cpu or --device auto",
+        ));
+    }
+    if let GpuLayers::Fixed(n) = options.gpu_layers {
+        if n > 0 {
+            return Err(unsupported(
+                "hybrid/GPU layer offload is not implemented; omit --gpu-layers or pass --gpu-layers 0",
+            ));
+        }
+    }
+    if options.gpu_layers == GpuLayers::Auto {
+        return Err(unsupported(
+            "GPU layer planning is not implemented; omit --gpu-layers or pass --gpu-layers 0",
+        ));
+    }
+    if options.speculative != SpeculativeMode::Off || options.draft_model.is_some() {
+        return Err(unsupported(
+            "speculative decoding, DFlash2 drafting and MTP are not implemented; use --speculative off",
+        ));
+    }
+    if options.prompt_cache_dir.is_some() {
+        return Err(unsupported(
+            "persistent prompt-cache snapshots are not implemented; omit --prompt-cache-dir",
+        ));
+    }
+    if options.kv_page_dir.is_some()
+        || options.kv_pool_mib.is_some()
+        || options.kv_page_kib.is_some()
+    {
+        return Err(unsupported(
+            "paged KV cache is not implemented; omit --kv-page-dir",
+        ));
+    }
+    if options.kv_type != KvCacheType::F16 {
+        return Err(unsupported(
+            "muse-glimmer uses an f32 KV cache; the int8 KV option is not implemented",
+        ));
+    }
+    if options.moe_expert_cache_mib.is_some()
+        || options.moe_expert_format != MoeExpertFormat::Auto
+        || options.moe_fast_path != MoeFastPath::Auto
+    {
+        return Err(unsupported(
+            "MoE expert cache options are not supported on the CPU backend",
+        ));
+    }
+    if options.vram_budget_mib.is_some() || options.gpu_weights != GpuWeightFormat::F16 {
+        return Err(unsupported(
+            "GPU memory/weight options are not supported on the CPU backend",
+        ));
+    }
+    Ok(())
+}
+
 /// Reject options whose backend paths are not implemented for `qwen4exp` yet.
 fn validate_qwen4exp_options(options: &EngineOptions) -> Result<(), EngineError> {
     let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("qwen4exp: {msg}"));
@@ -2285,6 +2402,9 @@ fn load_backends(
     if gguf.architecture() == Some(QWEN4EXP_ARCH) {
         return qwen4exp_backends(gguf, capacity, slots);
     }
+    if gguf.architecture() == Some(GLM5_NEXT_ARCH) {
+        return glm5_next_backends(gguf, capacity, slots);
+    }
     if gguf.architecture() == Some(MINIMAXM3_ARCH) {
         let cfg = MinimaxM3Config::from_gguf(gguf)?;
         cfg.validate_tensors(gguf)?;
@@ -2296,7 +2416,7 @@ fn load_backends(
     }
     if kv_type == KvCacheType::F32 {
         return Err(EngineError::UnsupportedFeature(
-            "f32 KV cache is only implemented by the dedicated qwen4exp/mimo2/muse-glimmer CPU runners; pass --kv-type f16|int8 for standard models".into(),
+            "f32 KV cache is only implemented by the dedicated qwen4exp/mimo2/muse-glimmer/glm5-next CPU runners; pass --kv-type f16|int8 for standard models".into(),
         ));
     }
     // Validate an explicit VRAM budget up front (rejecting 0 and overflow) so
@@ -3411,64 +3531,100 @@ impl Engine {
         let minimaxm3 = !qwen4exp && !muse_glimmer && gguf.architecture() == Some(MINIMAXM3_ARCH);
         let mimo2 =
             !qwen4exp && !muse_glimmer && !minimaxm3 && gguf.architecture() == Some(MIMO2_ARCH);
+        let glm5_next = !qwen4exp
+            && !muse_glimmer
+            && !minimaxm3
+            && !mimo2
+            && gguf.architecture() == Some(GLM5_NEXT_ARCH);
         let mut mimo2_nextn = 0usize;
-        let (config, qwen4exp_summary, muse_glimmer_summary, minimaxm3_summary, mimo2_summary) =
-            if qwen4exp {
-                validate_qwen4exp_options(&options)?;
-                let qcfg = Qwen4ExpConfig::from_gguf(&gguf)?;
-                qcfg.validate_tensors(&gguf)?;
-                tokenizer.add_eos_token_id(qcfg.endoftext_token_id);
-                (
-                    qcfg.to_model_config(),
-                    Some(qcfg.summary()),
-                    None,
-                    None,
-                    None,
-                )
-            } else if muse_glimmer {
-                validate_muse_options(&options)?;
-                let mcfg = MuseGlimmerConfig::from_gguf(&gguf)?;
-                mcfg.validate_tensors(&gguf)?;
-                tokenizer.add_eos_token_id(
-                    mcfg.eot_token_id
-                        .unwrap_or(crate::muse_glimmer::config::DEFAULT_EOT_TOKEN_ID),
-                );
-                (
-                    mcfg.to_model_config(),
-                    None,
-                    Some(mcfg.summary()),
-                    None,
-                    None,
-                )
-            } else if minimaxm3 {
-                validate_minimaxm3_options(&options)?;
-                let mcfg = MinimaxM3Config::from_gguf(&gguf)?;
-                mcfg.validate_tensors(&gguf)?;
-                let cache_mib = options
-                    .moe_expert_cache_mib
-                    .unwrap_or(DEFAULT_EXPERT_CACHE_MIB);
-                (
-                    mcfg.to_model_config(),
-                    None,
-                    None,
-                    Some(mcfg.summary(cache_mib)),
-                    None,
-                )
-            } else if mimo2 {
-                validate_mimo2_options(&options)?;
-                let mcfg = Mimo2Config::from_gguf(&gguf)?;
-                mcfg.validate_tensors(&gguf)?;
-                mimo2_nextn = mcfg.nextn_layers;
-                (
-                    mcfg.to_model_config(),
-                    None,
-                    None,
-                    None,
-                    Some(mcfg.summary()),
-                )
-            } else {
-                (ModelConfig::from_gguf(&gguf)?, None, None, None, None)
-            };
+        let (
+            config,
+            qwen4exp_summary,
+            muse_glimmer_summary,
+            minimaxm3_summary,
+            mimo2_summary,
+            glm5_next_summary,
+        ) = if qwen4exp {
+            validate_qwen4exp_options(&options)?;
+            let qcfg = Qwen4ExpConfig::from_gguf(&gguf)?;
+            qcfg.validate_tensors(&gguf)?;
+            tokenizer.add_eos_token_id(qcfg.endoftext_token_id);
+            (
+                qcfg.to_model_config(),
+                Some(qcfg.summary()),
+                None,
+                None,
+                None,
+                None,
+            )
+        } else if muse_glimmer {
+            validate_muse_options(&options)?;
+            let mcfg = MuseGlimmerConfig::from_gguf(&gguf)?;
+            mcfg.validate_tensors(&gguf)?;
+            tokenizer.add_eos_token_id(
+                mcfg.eot_token_id
+                    .unwrap_or(crate::muse_glimmer::config::DEFAULT_EOT_TOKEN_ID),
+            );
+            (
+                mcfg.to_model_config(),
+                None,
+                Some(mcfg.summary()),
+                None,
+                None,
+                None,
+            )
+        } else if minimaxm3 {
+            validate_minimaxm3_options(&options)?;
+            let mcfg = MinimaxM3Config::from_gguf(&gguf)?;
+            mcfg.validate_tensors(&gguf)?;
+            let cache_mib = options
+                .moe_expert_cache_mib
+                .unwrap_or(DEFAULT_EXPERT_CACHE_MIB);
+            (
+                mcfg.to_model_config(),
+                None,
+                None,
+                Some(mcfg.summary(cache_mib)),
+                None,
+                None,
+            )
+        } else if mimo2 {
+            validate_mimo2_options(&options)?;
+            let mcfg = Mimo2Config::from_gguf(&gguf)?;
+            mcfg.validate_tensors(&gguf)?;
+            mimo2_nextn = mcfg.nextn_layers;
+            (
+                mcfg.to_model_config(),
+                None,
+                None,
+                None,
+                Some(mcfg.summary()),
+                None,
+            )
+        } else if glm5_next {
+            validate_glm5_next_options(&options)?;
+            let gcfg = Glm5NextConfig::from_gguf(&gguf)?;
+            gcfg.validate_tensors(&gguf)?;
+            tokenizer.add_eos_token_id(gcfg.eot_token_id);
+            tokenizer.add_eos_token_id(gcfg.eom_token_id);
+            if gcfg.nextn_layers > 0 {
+                warnings.push(format!(
+                    "glm5-next: validated {} MTP/NextN block(s) (block {}) but text-only CPU decoding skips them; MTP execution is not implemented",
+                    gcfg.nextn_layers,
+                    gcfg.mtp_layer.unwrap_or(gcfg.text_layers)
+                ));
+            }
+            (
+                gcfg.to_model_config(),
+                None,
+                None,
+                None,
+                None,
+                Some(gcfg.summary()),
+            )
+        } else {
+            (ModelConfig::from_gguf(&gguf)?, None, None, None, None, None)
+        };
         if mimo2_nextn > 0 {
             warnings.push(format!(
                 "mimo2: {mimo2_nextn} NextN/MTP blocks are validated but not executed by the text-only CPU runner"
@@ -3607,7 +3763,7 @@ impl Engine {
             chat_template: chat_template.is_some(),
             backend: backend_label,
             max_slots: slot_count,
-            kv_type: if qwen4exp || muse_glimmer || mimo2 {
+            kv_type: if qwen4exp || muse_glimmer || mimo2 || glm5_next {
                 "f32".to_string()
             } else if minimaxm3 {
                 "f16".to_string()
@@ -3621,6 +3777,7 @@ impl Engine {
             muse_glimmer: muse_glimmer_summary,
             minimaxm3: minimaxm3_summary,
             mimo2: mimo2_summary,
+            glm5_next: glm5_next_summary,
             format: format_label,
             warnings,
         };
@@ -4256,7 +4413,8 @@ impl Engine {
 
     /// KV-cache size estimate for `capacity` positions. For `qwen4exp` this
     /// includes the recurrent gated-delta and indexer state; for `mimo2` it
-    /// includes the full-attention rows and sliding-window rings.
+    /// includes the full-attention rows and sliding-window rings; for
+    /// `glm5-next` it includes the KDA recurrent/latent/indexer state.
     pub fn kv_cache_bytes_at(&self, capacity: usize, kv_type: KvCacheType) -> Option<usize> {
         let slot = self
             .inner
@@ -4269,6 +4427,7 @@ impl Engine {
             RunnerBackend::MuseGlimmer(r) => Some(r.state_bytes_at(capacity)),
             RunnerBackend::MinimaxM3(r) => Some(r.state_bytes_at(capacity)),
             RunnerBackend::Mimo2(r) => Some(r.state_bytes_at(capacity)),
+            RunnerBackend::Glm5Next(r) => Some(r.state_bytes_at(capacity)),
             _ => self
                 .inner
                 .config
@@ -4471,9 +4630,18 @@ impl Engine {
         for &id in &prompt_ids {
             counts[id as usize] = counts[id as usize].saturating_add(1);
         }
+        // GLM-5.3-Flash chat prompts end with `<|assistant|>` followed by
+        // the open thinking token; start the parser inside reasoning so
+        // streamed tokens split at the first closing tag without emitting
+        // an opening marker.
+        let starts_in_reasoning = inner.config.arch == GLM5_NEXT_ARCH
+            && prompt_ids.len() >= 2
+            && prompt_ids[prompt_ids.len() - 2] == GLM5_ASSISTANT_TOKEN_ID
+            && prompt_ids[prompt_ids.len() - 1] == GLM5_THINK_OPEN_TOKEN_ID;
         let mut sink = TokenSink::new(
             tok,
             req.parse_reasoning && constraint.is_none(),
+            starts_in_reasoning,
             self.inner.config.arch == MINIMAXM3_ARCH,
             constraint,
             &stop_ids,
@@ -4855,6 +5023,7 @@ impl<'a> TokenSink<'a> {
     fn new(
         tok: &'a Tokenizer,
         parse_reasoning: bool,
+        starts_in_reasoning: bool,
         minimax: bool,
         constraint: Option<&'a JsonConstraint>,
         stop_ids: &[u32],
@@ -4866,7 +5035,11 @@ impl<'a> TokenSink<'a> {
         Self {
             tok,
             decoder: tok.stream_decoder(),
-            parser: ThinkParser::with_minimax(parse_reasoning, minimax),
+            parser: if starts_in_reasoning {
+                ThinkParser::new_in_reasoning(parse_reasoning)
+            } else {
+                ThinkParser::with_minimax(parse_reasoning, minimax)
+            },
             content: String::new(),
             reasoning: String::new(),
             all_text: String::new(),
