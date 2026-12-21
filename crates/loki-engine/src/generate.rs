@@ -20,6 +20,10 @@ use crate::grammar::{JsonConstraint, JsonState, JsonTokenMasker};
 use crate::kv_page::{
     KvPagingRequest, KvPagingStats, RestoreKvFailure, MAX_PAGE_KIB, MIN_PAGE_KIB,
 };
+use crate::minimaxm3::config::{
+    MinimaxM3Config, ARCH as MINIMAXM3_ARCH, DEFAULT_EXPERT_CACHE_MIB, MAX_EXPERT_CACHE_MIB,
+};
+use crate::minimaxm3::runner::{MinimaxM3Model, MinimaxM3Runner};
 use crate::planner::{plan_gpu_layers, DEFAULT_VRAM_BUDGET_MIB, MIB};
 use crate::qwen4exp::config::{Qwen4ExpConfig, ARCH as QWEN4EXP_ARCH};
 use crate::qwen4exp::runner::Qwen4ExpRunner;
@@ -91,7 +95,9 @@ pub struct EngineOptions {
     pub kv_page_kib: Option<u32>,
     /// Optional GPU MoE expert-cache budget in MiB. `None` uses the VRAM
     /// budget minus dense weights/KV/scratch; `Some(0)` disables GPU MoE
-    /// (Auto falls back to CPU, an explicit GPU device errors).
+    /// (Auto falls back to CPU, an explicit GPU device errors). For the CPU
+    /// MiniMax-M3 backend this is the shared raw routed-expert LRU cache
+    /// budget: `None` uses 32 GiB, `Some(0)` disables the cache.
     pub moe_expert_cache_mib: Option<u64>,
     /// GPU MoE expert storage format: `Auto` (default) uses raw GGML blocks
     /// when all layers are supported and block-aligned, else packed
@@ -450,6 +456,7 @@ impl HybridRunner {
 enum RunnerBackend {
     Cpu(Runner),
     Qwen4Exp(Box<Qwen4ExpRunner>),
+    MinimaxM3(Box<MinimaxM3Runner>),
     #[cfg(feature = "gpu")]
     Gpu(crate::gpu::GpuRunner),
     #[cfg(feature = "gpu")]
@@ -461,6 +468,7 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.reset(),
             RunnerBackend::Qwen4Exp(r) => r.reset(),
+            RunnerBackend::MinimaxM3(r) => r.reset(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.reset(),
             #[cfg(feature = "gpu")]
@@ -479,6 +487,11 @@ impl RunnerBackend {
                     r.reset();
                 }
             }
+            RunnerBackend::MinimaxM3(r) => {
+                if r.rewind(pos).is_err() {
+                    r.reset();
+                }
+            }
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.rewind(pos),
             #[cfg(feature = "gpu")]
@@ -490,6 +503,7 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.position(),
             RunnerBackend::Qwen4Exp(r) => r.position(),
+            RunnerBackend::MinimaxM3(r) => r.position(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.position(),
             #[cfg(feature = "gpu")]
@@ -501,6 +515,7 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.kv_bytes(),
             RunnerBackend::Qwen4Exp(r) => r.kv_bytes(),
+            RunnerBackend::MinimaxM3(r) => r.kv_bytes(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.kv_bytes(),
             #[cfg(feature = "gpu")]
@@ -512,6 +527,7 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.kv_type(),
             RunnerBackend::Qwen4Exp(r) => r.kv_type(),
+            RunnerBackend::MinimaxM3(r) => r.kv_type(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.kv_type(),
             #[cfg(feature = "gpu")]
@@ -521,7 +537,9 @@ impl RunnerBackend {
 
     fn snapshot_backend(&self) -> SnapshotBackend {
         match self {
-            RunnerBackend::Cpu(_) | RunnerBackend::Qwen4Exp(_) => SnapshotBackend::Cpu,
+            RunnerBackend::Cpu(_) | RunnerBackend::Qwen4Exp(_) | RunnerBackend::MinimaxM3(_) => {
+                SnapshotBackend::Cpu
+            }
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(_) => SnapshotBackend::Gpu,
             #[cfg(feature = "gpu")]
@@ -533,7 +551,7 @@ impl RunnerBackend {
     fn snapshot_cpu_layers(&self) -> usize {
         match self {
             RunnerBackend::Cpu(r) => r.kv_layers(),
-            RunnerBackend::Qwen4Exp(_) => 0,
+            RunnerBackend::Qwen4Exp(_) | RunnerBackend::MinimaxM3(_) => 0,
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(_) => 0,
             #[cfg(feature = "gpu")]
@@ -546,6 +564,9 @@ impl RunnerBackend {
             RunnerBackend::Cpu(r) => r.snapshot_kv_prefix(rows),
             RunnerBackend::Qwen4Exp(_) => Err(EngineError::UnsupportedFeature(
                 "qwen4exp slot snapshots are not implemented on the CPU backend".into(),
+            )),
+            RunnerBackend::MinimaxM3(_) => Err(EngineError::UnsupportedFeature(
+                "minimaxm3 slot snapshots are not implemented on the CPU backend".into(),
             )),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.snapshot_kv_prefix(rows),
@@ -573,6 +594,12 @@ impl RunnerBackend {
                 ),
                 slot_invalidated: false,
             }),
+            RunnerBackend::MinimaxM3(_) => Err(RestoreKvFailure {
+                error: EngineError::UnsupportedFeature(
+                    "minimaxm3 slot snapshots are not implemented on the CPU backend".into(),
+                ),
+                slot_invalidated: false,
+            }),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.restore_kv_prefix_checked(rows, payload),
             #[cfg(feature = "gpu")]
@@ -584,6 +611,7 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.forward_token(token, pos),
             RunnerBackend::Qwen4Exp(r) => r.forward_token(token, pos),
+            RunnerBackend::MinimaxM3(r) => r.forward_token(token, pos),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.forward_token(token, pos),
             #[cfg(feature = "gpu")]
@@ -600,6 +628,7 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
             RunnerBackend::Qwen4Exp(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
+            RunnerBackend::MinimaxM3(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => {
                 if g.has_embed_step() {
@@ -630,6 +659,9 @@ impl RunnerBackend {
             RunnerBackend::Qwen4Exp(_) => Err(EngineError::UnsupportedFeature(
                 "qwen4exp speculative verification is not implemented on the CPU backend".into(),
             )),
+            RunnerBackend::MinimaxM3(_) => Err(EngineError::UnsupportedFeature(
+                "minimaxm3 speculative verification is not implemented on the CPU backend".into(),
+            )),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => {
                 if g.has_embed_step() {
@@ -648,7 +680,9 @@ impl RunnerBackend {
     #[cfg(feature = "gpu")]
     fn paging_shared(&self) -> Option<Arc<crate::gpu::GpuShared>> {
         match self {
-            RunnerBackend::Cpu(_) | RunnerBackend::Qwen4Exp(_) => None,
+            RunnerBackend::Cpu(_) | RunnerBackend::Qwen4Exp(_) | RunnerBackend::MinimaxM3(_) => {
+                None
+            }
             RunnerBackend::Gpu(g) => Some(g.shared_handle()),
             RunnerBackend::Hybrid(h) => Some(h.gpu.shared_handle()),
         }
@@ -657,7 +691,9 @@ impl RunnerBackend {
     #[cfg(feature = "gpu")]
     fn moe_shared(&self) -> Option<Arc<crate::gpu::GpuShared>> {
         match self {
-            RunnerBackend::Cpu(_) | RunnerBackend::Qwen4Exp(_) => None,
+            RunnerBackend::Cpu(_) | RunnerBackend::Qwen4Exp(_) | RunnerBackend::MinimaxM3(_) => {
+                None
+            }
             RunnerBackend::Gpu(g) => {
                 let shared = g.shared_handle();
                 if shared.moe_cache_stats().is_some() {
@@ -904,6 +940,9 @@ pub struct ModelInfo {
     /// Architecture-specific summary for `qwen4exp` checkpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qwen4exp: Option<crate::qwen4exp::Qwen4ExpSummary>,
+    /// Architecture-specific summary for `minimaxm31_sakura` checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimaxm3: Option<crate::minimaxm3::MinimaxM3Summary>,
     /// Source model format label: `"gguf"`, `"safetensors"`, `"torch_bin"`, or
     /// `"hf-dir"` (for SafeTensors or PyTorch weight directories).
     #[serde(default)]
@@ -1851,6 +1890,93 @@ fn qwen4exp_backends(
     Ok((runners, "cpu (qwen4exp)".to_string()))
 }
 
+fn minimaxm3_backends(
+    gguf: &Arc<GgufFile>,
+    cfg: &MinimaxM3Config,
+    capacity: usize,
+    slots: usize,
+    cache_mib: u64,
+) -> Result<(Vec<RunnerBackend>, String), EngineError> {
+    let model = Arc::new(MinimaxM3Model::new(
+        Arc::clone(gguf),
+        cfg.clone(),
+        cache_mib,
+    )?);
+    let mut runners = Vec::with_capacity(slots);
+    for _ in 0..slots {
+        runners.push(RunnerBackend::MinimaxM3(Box::new(MinimaxM3Runner::new(
+            Arc::clone(&model),
+            capacity,
+        )?)));
+    }
+    Ok((runners, "cpu (minimaxm3)".to_string()))
+}
+
+/// Reject options whose backend paths are not implemented for MiniMax-M3 yet.
+fn validate_minimaxm3_options(options: &EngineOptions) -> Result<(), EngineError> {
+    let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("minimaxm3: {msg}"));
+    if options.device == Device::Gpu {
+        return Err(unsupported(
+            "GPU execution is not implemented; use --device cpu or --device auto",
+        ));
+    }
+    if let GpuLayers::Fixed(n) = options.gpu_layers {
+        if n > 0 {
+            return Err(unsupported(
+                "hybrid/GPU layer offload is not implemented; omit --gpu-layers or pass --gpu-layers 0",
+            ));
+        }
+    }
+    if options.gpu_layers == GpuLayers::Auto {
+        return Err(unsupported(
+            "GPU layer planning is not implemented; omit --gpu-layers or pass --gpu-layers 0",
+        ));
+    }
+    if options.speculative != SpeculativeMode::Off || options.draft_model.is_some() {
+        return Err(unsupported(
+            "speculative decoding and DSpark drafting are not implemented; use --speculative off",
+        ));
+    }
+    if options.prompt_cache_dir.is_some() {
+        return Err(unsupported(
+            "persistent prompt-cache snapshots are not implemented; omit --prompt-cache-dir",
+        ));
+    }
+    if options.kv_page_dir.is_some()
+        || options.kv_pool_mib.is_some()
+        || options.kv_page_kib.is_some()
+    {
+        return Err(unsupported(
+            "paged KV cache is not implemented; omit --kv-page-dir",
+        ));
+    }
+    if options.kv_type != KvCacheType::F16 {
+        return Err(unsupported(
+            "minimaxm3 uses an f16 K/V cache with f32 indexer keys; the int8 KV option is not implemented",
+        ));
+    }
+    if options.moe_expert_format != MoeExpertFormat::Auto
+        || options.moe_fast_path != MoeFastPath::Auto
+    {
+        return Err(unsupported(
+            "GPU MoE expert format/fast-path options are not supported on the CPU backend",
+        ));
+    }
+    if let Some(mib) = options.moe_expert_cache_mib {
+        if mib > MAX_EXPERT_CACHE_MIB {
+            return Err(unsupported(&format!(
+                "expert cache budget {mib} MiB exceeds the supported maximum {MAX_EXPERT_CACHE_MIB} MiB"
+            )));
+        }
+    }
+    if options.vram_budget_mib.is_some() || options.gpu_weights != GpuWeightFormat::F16 {
+        return Err(unsupported(
+            "GPU memory/weight options are not supported on the CPU backend",
+        ));
+    }
+    Ok(())
+}
+
 /// Reject options whose backend paths are not implemented for `qwen4exp` yet.
 fn validate_qwen4exp_options(options: &EngineOptions) -> Result<(), EngineError> {
     let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("qwen4exp: {msg}"));
@@ -1930,6 +2056,12 @@ fn load_backends(
     let slots = slots.max(1);
     if gguf.architecture() == Some(QWEN4EXP_ARCH) {
         return qwen4exp_backends(gguf, capacity, slots);
+    }
+    if gguf.architecture() == Some(MINIMAXM3_ARCH) {
+        let cfg = MinimaxM3Config::from_gguf(gguf)?;
+        cfg.validate_tensors(gguf)?;
+        let cache_mib = moe_expert_cache_mib.unwrap_or(DEFAULT_EXPERT_CACHE_MIB);
+        return minimaxm3_backends(gguf, &cfg, capacity, slots, cache_mib);
     }
     // Validate an explicit VRAM budget up front (rejecting 0 and overflow) so
     // the CPU / 0-layer / disabled-cache early returns below validate budgets
@@ -3039,14 +3171,23 @@ impl Engine {
         let gguf = Arc::new(opened.gguf);
         let mut tokenizer = Tokenizer::from_gguf(&gguf)?;
         let qwen4exp = gguf.architecture() == Some(QWEN4EXP_ARCH);
-        let (config, qwen4exp_summary) = if qwen4exp {
+        let minimaxm3 = !qwen4exp && gguf.architecture() == Some(MINIMAXM3_ARCH);
+        let (config, qwen4exp_summary, minimaxm3_summary) = if qwen4exp {
             validate_qwen4exp_options(&options)?;
             let qcfg = Qwen4ExpConfig::from_gguf(&gguf)?;
             qcfg.validate_tensors(&gguf)?;
             tokenizer.add_eos_token_id(qcfg.endoftext_token_id);
-            (qcfg.to_model_config(), Some(qcfg.summary()))
+            (qcfg.to_model_config(), Some(qcfg.summary()), None)
+        } else if minimaxm3 {
+            validate_minimaxm3_options(&options)?;
+            let mcfg = MinimaxM3Config::from_gguf(&gguf)?;
+            mcfg.validate_tensors(&gguf)?;
+            let cache_mib = options
+                .moe_expert_cache_mib
+                .unwrap_or(DEFAULT_EXPERT_CACHE_MIB);
+            (mcfg.to_model_config(), None, Some(mcfg.summary(cache_mib)))
         } else {
-            (ModelConfig::from_gguf(&gguf)?, None)
+            (ModelConfig::from_gguf(&gguf)?, None, None)
         };
         let fingerprint = slot_cache::model_fingerprint(&gguf, &config, file_size);
         if tokenizer.vocab_size() != config.n_vocab {
@@ -3183,6 +3324,8 @@ impl Engine {
             max_slots: slot_count,
             kv_type: if qwen4exp {
                 "f32".to_string()
+            } else if minimaxm3 {
+                "f16".to_string()
             } else {
                 options.kv_type.to_string()
             },
@@ -3190,6 +3333,7 @@ impl Engine {
             draft_model: draft.as_ref().map(|d| d.path.clone()),
             draft_max: options.draft_max,
             qwen4exp: qwen4exp_summary,
+            minimaxm3: minimaxm3_summary,
             format: format_label,
             warnings,
         };
@@ -3834,6 +3978,7 @@ impl Engine {
             .unwrap_or_else(|e| e.into_inner());
         match &*slot {
             RunnerBackend::Qwen4Exp(r) => Some(r.state_bytes_at(capacity)),
+            RunnerBackend::MinimaxM3(r) => Some(r.state_bytes_at(capacity)),
             _ => self
                 .inner
                 .config

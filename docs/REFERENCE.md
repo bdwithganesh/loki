@@ -17,7 +17,8 @@ model directory with `config.json` + tokenizer files) directly for
 single-file GGUF) into canonical GGUF; `loki inspect`
 also summarizes legacy GGML and ONNX files (inspect-only), legacy v3 containers for other
 architectures (inspect-only), split GGUF shard sets whose architecture adapter is still pending
-(for example `glm5-next` / MiniMax: merged tensors/bytes/shards with `loadable: false` hint), and
+(for example `glm5-next`: merged tensors/bytes/shards with `loadable: false` hint; MiniMax-M3.1
+split shards are loadable on the CPU `minimaxm3` backend), and
 uses a metadata-only PyTorch view (no storage decompression or tensor gathers). See
 [docs/PORTING.md](PORTING.md) for the feature and implementation status map and
 [docs/MODEL_FORMATS.md](MODEL_FORMATS.md) for the format matrix and mapping rules.
@@ -503,9 +504,11 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   invariants and measured IOCP-vs-threads numbers. The staging ring and `loki-io`
   container path also power the real paged/streamed KV cache above; see
   [docs/PAGED_KV.md](PAGED_KV.md).
-- **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, and `qwen4exp`
+- **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`
   (Qwen4-35B-A3B, CPU backend only; see the Qwen4exp note below and
-  [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md)).
+  [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md)), and `minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU
+  backend only, split GGUF shard sets supported; see the MiniMax-M3 note below and
+  [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md)).
 - **Tokenizers:** GPT-2 byte-level BPE (with GPT-2 / Llama-3 / Qwen pre-tokenizer patterns) and
   SentencePiece (`llama`) vocabularies, including streaming UTF-8-safe decode.
 - **Chat:** minijinja chat templates embedded in the GGUF (ChatML fallback), `thinking` reasoning
@@ -640,6 +643,29 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   deferred and rejected with clear `UnsupportedFeature` errors. Verification results, measured
   CPU throughput and the documented near-tie divergence are in
   [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md).
+- **MiniMax-M3.1-Flash (`minimaxm31_sakura`) CPU backend:** strict validation of the 25
+  `minimax-m3.*` keys (unknown keys rejected) and the 1188-tensor layout of the real 5-shard
+  Q3_K_M checkpoint (F32 595 / Q3_K 355 / Q4_K 232 / Q5_K 5 / Q6_K 1; tokenizer `minimax-m2`
+  + NFC, bos 200019 / eos 200020 / pad 200000 / vocab 200064, embedded 11,629-byte chat
+  template), 60 layers of MSA sparse indexed attention (64 Q / 4 KV heads x 128, partial RoPE
+  64 dims, per-layer 4x128 indexer with 128-token blocks, top-16 blocks + 1 local block),
+  3 leading dense SwiGLU-OAI layers + 57 MoE layers (128 experts, top-4 sigmoid selection with
+  `exp_probs_b.bias`, unbiased normalized weights scaled 2.0, one shared expert), untied Q6_K
+  200064-token output head, f16 K/V + f32 indexer per-slot state (153,600 B/token; default 8192
+  context = 1,258,291,200 B), 32768-token per-slot context cap and 64 GiB state cap, and a
+  shared raw routed-expert LRU cache controlled by `--moe-expert-cache-mib` (default 32 GiB,
+  `0` disables, bit-exact invariant, `ExpertCacheStats`). The CPU runner is backend
+  `cpu (minimaxm3)` with `kv_type="f16"`, a `minimaxm3` summary in `ModelInfo`/`/props`, and
+  `Engine::kv_cache_bytes_at` state accounting. Tokenizer pre-tokenizer `minimax-m2` is two
+  sequential regex stages with NFC; chat rendering runs the embedded MiniMax template in
+  minijinja with `preserve_order`, a reference-compatible `tojson` filter, Python string/map
+  method callbacks and tool-call argument normalization; `ThinkParser` handles
+  `<mm:think>`/`</mm:think>` and stray closing markers; serve `/v1/chat/completions` and
+  `/v1/messages` switch to the MiniMax XML tool-call parser for this architecture (streaming and
+  non-streaming). Deferred and rejected clearly: GPU/hybrid, DSpark drafting/speculation,
+  persistent prompt-cache snapshots, slot snapshots, paged KV, int8 KV, GPU MoE options, vision
+  `mmproj` (inspect-only not-loadable) and DSpark safetensors (inspect-only). Details, parity
+  tolerances and measured throughput are in [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md).
 
 ## Quick start
 
@@ -1551,7 +1577,9 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
 - **No CUDA backend.** The GPU path is portable wgpu/WGSL (Vulkan/DX12/Metal), supporting dense
   `llama`/`mistral`/`qwen2`/`qwen3` models and `qwen3moe`/`mixtral` MoE models (Phase 1 + Phase 2A
   raw experts) via host-orchestrated routing + a sharded expert cache; shared-expert tensors and
-  other MoE architectures are not yet supported. Dense weights are re-encoded at load time to
+  other MoE architectures are not yet supported. `qwen4exp` and `minimaxm31_sakura` are CPU-only
+  backends (DSpark drafting, vision `mmproj`, paged/int8 KV, snapshots and speculation are
+  deferred for MiniMax-M3; contexts above 32768 tokens per slot are rejected). Dense weights are re-encoded at load time to
   packed f16 (default), f32, or per-row Q8_0 (32-value blocks with a shared f32 scale, 9 bits/value)
   with dedicated WGSL kernels. MoE experts default (`--moe-expert-format auto`) to raw GGML block
   storage for 28 raw types (`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`Q4_0`/`Q5_0`, low-bit `Q2_K`/`Q3_K`/
@@ -1889,11 +1917,15 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   text, counting the decoded token text of each entry (including the echoed prompt when
   `echo:true`); stop-string truncation mid-token can make the triggering token entry extend past
   the truncated text. Zero-completion streaming chunks keep `logprobs: null`.
-- Models outside `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral`/`qwen4exp` are rejected
-  with an explicit `UnsupportedArchitecture` error (for example Gemma, DeepSeek, Mistral 3/5,
-  Flint, Inkling, or other Qwen4 geometries outside the validated `qwen4exp` layout).
+- Models outside `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral`/`qwen4exp`/
+  `minimaxm31_sakura` are rejected with an explicit `UnsupportedArchitecture` error (for example
+  Gemma, DeepSeek, Mistral 3/5, Flint, Inkling, or other Qwen4 geometries outside the validated
+  `qwen4exp` layout).
 - **Tool-call parsing covers `<tool_call>` blocks only:** markup from Qwen2.5/Qwen3/Hermes-style
-  templates is parsed into OpenAI `tool_calls` / Anthropic `tool_use`; bare JSON without tags,
+  templates is parsed into OpenAI `tool_calls` / Anthropic `tool_use`; for `minimaxm31_sakura`
+  the handlers instead dispatch to the MiniMax XML format (`]<]minimax[>[<tool_call>` with
+  `<invoke name="...">` / parameter elements; streaming and non-streaming, malformed blocks
+  passed through; see [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md)). Bare JSON without tags,
   Llama-3 `<|python_tag|>` / Mistral `[TOOL_CALLS]` native formats, code-fence-wrapped JSON, and
   grammar/`tool_choice` constraint enforcement are not implemented (`tool_choice: "none"` disables
   parsing; other `tool_choice` values do not constrain the model). Streaming holds tool-call payloads
@@ -1910,14 +1942,15 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (**770 unit/integration tests + 2 loki-io doctests = 772 passing test cases; 2 ignored
-helpers; RTX 4080 zero skips; 103 GPU/env no-adapter skip lines** — split GGUF + multi-format counts:
+Unit tests (**800 unit/integration tests + 2 loki-io doctests = 802 passing test cases; 2 ignored
+helpers; RTX 4080 zero skips; 104 GPU/env no-adapter skip lines** — split GGUF + multi-format + MiniMax-M3 counts:
 `loki-formats` 89 [22 lib unit tests + 4 `convert` + 16 `hf_mapping` + 10 `inspect` + 11
 `legacy_v3` + 9 `safetensors` + 7 `split_gguf` + 10 `torch_bin`], `loki-cli` 23 [14 lib + 9
-`formats_cli`], `loki-engine` 415 passed + 1 ignored [393 lib passed + 1 ignored helper, 15
-`formats`, 7 `qwen4exp`], `loki-gguf` 100 passed + 1 ignored helper [88 lib + 1 `simd_env` + 11
+`formats_cli`], `loki-engine` 440 passed + 1 ignored [411 lib passed + 1 ignored helper incl. 16
+`minimaxm3` unit tests and 2 MiniMax chat/template parser tests, 15 `formats`, 7 `qwen4exp`, 7
+`minimaxm3`], `loki-gguf` 100 passed + 1 ignored helper [88 lib + 1 `simd_env` + 11
 `split`], `loki-tokenizer`
-9, `loki-registry` 4, `loki-serve` 56, `loki-io` 74 + 2 doctests): the following historical
+10, `loki-registry` 4, `loki-serve` 60, `loki-io` 74 + 2 doctests): the following historical
 baseline summary records the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,
 parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512
 per-type fallback, subprocess `LOKI_SIMD` integration test, all 34 dot kernels on

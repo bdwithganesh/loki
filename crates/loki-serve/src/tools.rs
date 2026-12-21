@@ -223,6 +223,7 @@ fn find_close_tag_outside_string(text: &str, start: usize) -> Option<usize> {
 /// is found, surrounding whitespace of the remaining text is trimmed and the
 /// text is empty if only blocks were present; when no calls are found the
 /// original text is returned unchanged.
+#[allow(dead_code)]
 pub fn parse_tool_calls(text: &str) -> ParsedToolCalls {
     parse_tool_calls_with_prefix(text, "call_")
 }
@@ -549,6 +550,511 @@ impl StreamToolParser {
 impl Default for StreamToolParser {
     fn default() -> Self {
         Self::new("call_")
+    }
+}
+
+/// Namespace token emitted around MiniMax-M3 tool-call markup.
+pub const MINIMAX_NS_TOKEN: &str = "]<]minimax[>[";
+const MINIMAX_OPEN_TAG: &str = "<tool_call>";
+const MINIMAX_CLOSE_TAG: &str = "</tool_call>";
+
+/// Whether `arch` uses the MiniMax-M3 XML tool-call format.
+pub fn is_minimax_architecture(arch: Option<&str>) -> bool {
+    arch == Some("minimaxm31_sakura")
+}
+
+/// Parse generated text with the parser matching the model architecture.
+pub fn parse_tool_calls_for_arch(
+    arch: Option<&str>,
+    text: &str,
+    id_prefix: &str,
+) -> ParsedToolCalls {
+    if is_minimax_architecture(arch) {
+        parse_minimax_tool_calls_with_prefix(text, id_prefix)
+    } else {
+        parse_tool_calls_with_prefix(text, id_prefix)
+    }
+}
+
+/// Streaming parser selected by model architecture.
+pub enum ToolStreamParser {
+    Json(StreamToolParser),
+    MiniMax(MiniMaxStreamToolParser),
+}
+
+impl ToolStreamParser {
+    pub fn new(arch: Option<&str>, id_prefix: impl Into<String>) -> Self {
+        if is_minimax_architecture(arch) {
+            ToolStreamParser::MiniMax(MiniMaxStreamToolParser::new(id_prefix))
+        } else {
+            ToolStreamParser::Json(StreamToolParser::new(id_prefix))
+        }
+    }
+
+    pub fn feed(&mut self, delta: &str) -> Vec<StreamAction> {
+        match self {
+            ToolStreamParser::Json(p) => p.feed(delta),
+            ToolStreamParser::MiniMax(p) => p.feed(delta),
+        }
+    }
+
+    pub fn finish(self) -> StreamFinish {
+        match self {
+            ToolStreamParser::Json(p) => p.finish(),
+            ToolStreamParser::MiniMax(p) => p.finish(),
+        }
+    }
+}
+
+fn parse_xml_attr(attrs: &str, key: &str) -> Result<String, String> {
+    let mut rest = attrs.trim_start();
+    while !rest.is_empty() {
+        let Some(eq) = rest.find('=') else {
+            return Err("malformed XML attribute".to_string());
+        };
+        let name = rest[..eq].trim();
+        let after_eq = rest[eq + 1..].trim_start();
+        let quote = after_eq
+            .chars()
+            .next()
+            .ok_or_else(|| "missing attribute quote".to_string())?;
+        if quote != '"' && quote != '\'' {
+            return Err("attribute value must be quoted".to_string());
+        }
+        let value_start = &after_eq[quote.len_utf8()..];
+        let end = value_start
+            .find(quote)
+            .ok_or_else(|| "unterminated attribute value".to_string())?;
+        if name == key {
+            return Ok(value_start[..end].to_string());
+        }
+        rest = value_start[end + quote.len_utf8()..].trim_start();
+    }
+    Err(format!("missing attribute '{key}'"))
+}
+
+struct MiniMaxXmlCursor<'a> {
+    text: &'a str,
+    pos: usize,
+}
+
+impl<'a> MiniMaxXmlCursor<'a> {
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.text.as_bytes().get(self.pos) {
+            if b.is_ascii_whitespace() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_element(&mut self) -> Result<(String, Value), String> {
+        debug_assert!(self.text[self.pos..].starts_with('<'));
+        self.pos += 1;
+        let end = self.text[self.pos..]
+            .find('>')
+            .map(|i| self.pos + i)
+            .ok_or_else(|| "unterminated XML tag".to_string())?;
+        let tag = self.text[self.pos..end].trim();
+        if tag.is_empty()
+            || tag.starts_with('/')
+            || tag.contains('/')
+            || tag.contains(char::is_whitespace)
+        {
+            return Err(format!("invalid XML element name '{tag}'"));
+        }
+        let name = tag.to_string();
+        self.pos = end + 1;
+        let (children, text) = self.parse_nodes(Some(&name))?;
+        let value = match children.is_empty() {
+            // Leaf values keep their exact text so values with meaningful
+            // leading/trailing whitespace round-trip through the template's
+            // raw `<key>value</key>` rendering.
+            true => Value::String(text),
+            false if !text.trim().is_empty() => {
+                return Err("mixed text and child elements in XML value".to_string())
+            }
+            false if children.iter().all(|(tag, _)| tag == "item") => {
+                Value::Array(children.into_iter().map(|(_, value)| value).collect())
+            }
+            false => {
+                let mut map = Map::new();
+                for (tag, value) in children {
+                    map.insert(tag, value);
+                }
+                Value::Object(map)
+            }
+        };
+        Ok((name, value))
+    }
+
+    fn parse_nodes(
+        &mut self,
+        stop_tag: Option<&str>,
+    ) -> Result<(Vec<(String, Value)>, String), String> {
+        let mut children = Vec::new();
+        let mut text = String::new();
+        loop {
+            if self.pos >= self.text.len() {
+                if let Some(tag) = stop_tag {
+                    return Err(format!("missing closing tag </{tag}>"));
+                }
+                break;
+            }
+            if let Some(tag) = stop_tag {
+                let close = format!("</{tag}>");
+                if self.text[self.pos..].starts_with(&close) {
+                    self.pos += close.len();
+                    return Ok((children, text));
+                }
+            }
+            if self.text.as_bytes()[self.pos] == b'<' {
+                if self.text[self.pos..].starts_with("</") {
+                    return Err("unexpected closing XML tag".to_string());
+                }
+                let (name, value) = self.parse_element()?;
+                children.push((name, value));
+            } else {
+                let next = self.text[self.pos..]
+                    .find('<')
+                    .map(|i| self.pos + i)
+                    .unwrap_or(self.text.len());
+                text.push_str(&self.text[self.pos..next]);
+                self.pos = next;
+            }
+        }
+        Ok((children, text))
+    }
+}
+
+/// Parse the body of one MiniMax `<tool_call>...</tool_call>` block into one
+/// call per `<invoke name="...">` element. The body may contain namespace
+/// tokens between tags; they are ignored.
+fn parse_minimax_block_content(body: &str, id_prefix: &str) -> Result<Vec<ToolCall>, String> {
+    let cleaned = body.replace(MINIMAX_NS_TOKEN, "");
+    let mut cursor = MiniMaxXmlCursor {
+        text: &cleaned,
+        pos: 0,
+    };
+    let mut calls = Vec::new();
+    loop {
+        cursor.skip_ws();
+        if cursor.pos >= cleaned.len() {
+            break;
+        }
+        if !cleaned[cursor.pos..].starts_with("<invoke") {
+            return Err("expected <invoke> element".to_string());
+        }
+        let after = cursor.pos + "<invoke".len();
+        if let Some(b) = cleaned.as_bytes().get(after) {
+            if !b.is_ascii_whitespace() && *b != b'>' {
+                return Err("invalid <invoke> tag".to_string());
+            }
+        }
+        let tag_end = cleaned[after..]
+            .find('>')
+            .map(|i| after + i)
+            .ok_or_else(|| "unterminated <invoke> tag".to_string())?;
+        let name = parse_xml_attr(&cleaned[after..tag_end], "name")?;
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("invoke name is empty".to_string());
+        }
+        let name = name.to_string();
+        cursor.pos = tag_end + 1;
+        let (children, text) = cursor.parse_nodes(Some("invoke"))?;
+        if !text.trim().is_empty() {
+            return Err("unexpected text between <invoke> parameters".to_string());
+        }
+        let mut args = Map::new();
+        for (tag, value) in children {
+            args.insert(tag, value);
+        }
+        let input = Value::Object(args);
+        calls.push(ToolCall {
+            id: new_tool_id(id_prefix),
+            name,
+            arguments: input.to_string(),
+            input,
+        });
+    }
+    if calls.is_empty() {
+        return Err("tool_call block has no <invoke> elements".to_string());
+    }
+    Ok(calls)
+}
+
+/// Parse generated MiniMax-M3 text into tool calls plus remaining text.
+/// Namespace tokens are ignored inside valid blocks and stripped from the
+/// surrounding content when at least one call is parsed.
+pub fn parse_minimax_tool_calls_with_prefix(text: &str, id_prefix: &str) -> ParsedToolCalls {
+    let mut out_text = String::new();
+    let mut calls: Vec<ToolCall> = Vec::new();
+    let mut i = 0usize;
+    while i < text.len() {
+        let Some(rel) = text[i..].find(MINIMAX_OPEN_TAG) else {
+            out_text.push_str(&text[i..].replace(MINIMAX_NS_TOKEN, ""));
+            break;
+        };
+        let open_start = i + rel;
+        let block_start = if text[..open_start].ends_with(MINIMAX_NS_TOKEN) {
+            open_start - MINIMAX_NS_TOKEN.len()
+        } else {
+            open_start
+        };
+        out_text.push_str(&text[i..block_start].replace(MINIMAX_NS_TOKEN, ""));
+        let content_start = open_start + MINIMAX_OPEN_TAG.len();
+        match text[content_start..].find(MINIMAX_CLOSE_TAG) {
+            Some(rel_close) => {
+                let close_idx = content_start + rel_close;
+                let end = close_idx + MINIMAX_CLOSE_TAG.len();
+                match parse_minimax_block_content(&text[content_start..close_idx], id_prefix) {
+                    Ok(block_calls) if !block_calls.is_empty() => calls.extend(block_calls),
+                    // Malformed blocks stay literal (including namespace markup).
+                    _ => out_text.push_str(&text[block_start..end]),
+                }
+                i = end;
+            }
+            None => {
+                // Unterminated block: preserve it literally.
+                out_text.push_str(&text[block_start..]);
+                break;
+            }
+        }
+    }
+    if calls.is_empty() {
+        ParsedToolCalls {
+            text: out_text,
+            calls,
+        }
+    } else {
+        ParsedToolCalls {
+            text: out_text.trim().to_string(),
+            calls,
+        }
+    }
+}
+
+/// Incremental parser for the MiniMax-M3 XML tool-call format.
+pub struct MiniMaxStreamToolParser {
+    id_prefix: String,
+    pending: String,
+    pending_pos: usize,
+    in_block: bool,
+    block_prefix_ns: bool,
+    calls: Vec<ToolCall>,
+    leading_buffer: Option<String>,
+    emitted_non_ws: bool,
+    pending_ws: String,
+}
+
+impl MiniMaxStreamToolParser {
+    pub fn new(id_prefix: impl Into<String>) -> Self {
+        Self {
+            id_prefix: id_prefix.into(),
+            pending: String::new(),
+            pending_pos: 0,
+            in_block: false,
+            block_prefix_ns: false,
+            calls: Vec::new(),
+            leading_buffer: None,
+            emitted_non_ws: false,
+            pending_ws: String::new(),
+        }
+    }
+
+    fn pending_str(&self) -> &str {
+        &self.pending[self.pending_pos..]
+    }
+
+    fn consume_pending(&mut self, n: usize) {
+        debug_assert!(n <= self.pending.len() - self.pending_pos);
+        self.pending_pos += n;
+        if self.pending_pos == self.pending.len() {
+            self.pending.clear();
+            self.pending_pos = 0;
+        } else if self.pending_pos >= 4096
+            && self.pending_pos >= self.pending.len() - self.pending_pos
+        {
+            self.pending.drain(..self.pending_pos);
+            self.pending_pos = 0;
+        }
+    }
+
+    fn append_text(&mut self, fragment: &str, out: &mut Vec<StreamAction>) {
+        if fragment.is_empty() {
+            return;
+        }
+        if let Some(buf) = self.leading_buffer.as_mut() {
+            buf.push_str(fragment);
+            return;
+        }
+        if self.calls.is_empty()
+            && !self.emitted_non_ws
+            && self.pending_ws.is_empty()
+            && fragment.chars().next().is_some_and(char::is_whitespace)
+        {
+            self.leading_buffer = Some(fragment.to_string());
+            return;
+        }
+        self.append_live_text(fragment, out);
+    }
+
+    fn append_live_text(&mut self, fragment: &str, out: &mut Vec<StreamAction>) {
+        if fragment.is_empty() {
+            return;
+        }
+        let trimmed_end = fragment.trim_end().len();
+        let trimmed_start = fragment.len() - fragment.trim_start().len();
+        if trimmed_start >= trimmed_end {
+            self.pending_ws.push_str(fragment);
+            return;
+        }
+        let lead = &fragment[..trimmed_start];
+        let middle = &fragment[trimmed_start..trimmed_end];
+        let trail = &fragment[trimmed_end..];
+        if self.emitted_non_ws || self.calls.is_empty() {
+            self.pending_ws.push_str(lead);
+        } else {
+            self.pending_ws.clear();
+        }
+        let mut emitted = String::with_capacity(self.pending_ws.len() + middle.len());
+        emitted.push_str(&self.pending_ws);
+        emitted.push_str(middle);
+        self.pending_ws.clear();
+        self.pending_ws.push_str(trail);
+        self.emitted_non_ws = true;
+        out.push(StreamAction::Text(emitted));
+    }
+
+    fn flush_leading_buffer(&mut self, out: &mut Vec<StreamAction>) {
+        if let Some(buf) = self.leading_buffer.take() {
+            self.append_live_text(&buf, out);
+        }
+    }
+
+    pub fn feed(&mut self, delta: &str) -> Vec<StreamAction> {
+        let mut out = Vec::new();
+        self.pending.push_str(delta);
+        loop {
+            if self.in_block {
+                let Some(idx) = self.pending_str().find(MINIMAX_CLOSE_TAG) else {
+                    break;
+                };
+                let body = self.pending_str()[..idx].to_string();
+                let tag_end = idx + MINIMAX_CLOSE_TAG.len();
+                let prefix_ns = self.block_prefix_ns;
+                self.in_block = false;
+                self.block_prefix_ns = false;
+                match parse_minimax_block_content(&body, &self.id_prefix) {
+                    Ok(calls) if !calls.is_empty() => {
+                        self.consume_pending(tag_end);
+                        self.calls.extend(calls);
+                        self.flush_leading_buffer(&mut out);
+                    }
+                    _ => {
+                        let mut raw = String::new();
+                        if prefix_ns {
+                            raw.push_str(MINIMAX_NS_TOKEN);
+                        }
+                        raw.push_str(MINIMAX_OPEN_TAG);
+                        raw.push_str(&body);
+                        raw.push_str(MINIMAX_CLOSE_TAG);
+                        self.consume_pending(tag_end);
+                        self.append_text(&raw, &mut out);
+                    }
+                }
+                continue;
+            }
+            let pending = self.pending_str().to_string();
+            let open_idx = pending.find(MINIMAX_OPEN_TAG);
+            let ns_idx = pending.find(MINIMAX_NS_TOKEN);
+            if let Some(n) = ns_idx {
+                if open_idx.is_none_or(|o| n < o) {
+                    let after_ns = n + MINIMAX_NS_TOKEN.len();
+                    let rest = &pending[after_ns..];
+                    if rest.starts_with(MINIMAX_OPEN_TAG) {
+                        let text = pending[..n].to_string();
+                        self.append_text(&text, &mut out);
+                        self.consume_pending(after_ns + MINIMAX_OPEN_TAG.len());
+                        self.in_block = true;
+                        self.block_prefix_ns = true;
+                        continue;
+                    }
+                    if rest.len() < MINIMAX_OPEN_TAG.len() && MINIMAX_OPEN_TAG.starts_with(rest) {
+                        let text = pending[..n].to_string();
+                        self.append_text(&text, &mut out);
+                        self.consume_pending(n);
+                        break;
+                    }
+                    let text = pending[..n].to_string();
+                    self.append_text(&text, &mut out);
+                    self.consume_pending(after_ns);
+                    continue;
+                }
+            }
+            if let Some(o) = open_idx {
+                let text = pending[..o].to_string();
+                self.append_text(&text, &mut out);
+                self.consume_pending(o + MINIMAX_OPEN_TAG.len());
+                self.in_block = true;
+                self.block_prefix_ns = false;
+                continue;
+            }
+            let keep = longest_suffix_prefix(&pending, MINIMAX_OPEN_TAG)
+                .max(longest_suffix_prefix(&pending, MINIMAX_NS_TOKEN));
+            let safe_len = pending.len() - keep;
+            if safe_len > 0 {
+                let text = pending[..safe_len].to_string();
+                self.append_text(&text, &mut out);
+                self.consume_pending(safe_len);
+            }
+            break;
+        }
+        out
+    }
+
+    pub fn finish(mut self) -> StreamFinish {
+        let leftover = if self.in_block {
+            let mut raw = String::new();
+            if self.block_prefix_ns {
+                raw.push_str(MINIMAX_NS_TOKEN);
+            }
+            raw.push_str(MINIMAX_OPEN_TAG);
+            raw.push_str(self.pending_str());
+            raw
+        } else {
+            self.pending_str().to_string()
+        };
+        if self.leading_buffer.is_some() && self.calls.is_empty() {
+            let mut buf = self.leading_buffer.take().expect("checked above");
+            buf.push_str(&leftover);
+            return StreamFinish {
+                calls: self.calls,
+                text: buf,
+            };
+        }
+        let mut emitted = Vec::new();
+        if let Some(buf) = self.leading_buffer.take() {
+            self.append_live_text(&buf, &mut emitted);
+        }
+        if !leftover.is_empty() {
+            self.append_text(&leftover, &mut emitted);
+        }
+        let mut text = String::new();
+        for action in emitted {
+            match action {
+                StreamAction::Text(piece) => text.push_str(&piece),
+            }
+        }
+        if self.calls.is_empty() {
+            text.push_str(&self.pending_ws);
+        }
+        StreamFinish {
+            calls: self.calls,
+            text,
+        }
     }
 }
 
@@ -898,6 +1404,127 @@ mod tests {
         assert_eq!(parsed.text, many_malformed);
         let (text, finish) = run_stream_chunk_size(&many_malformed, 509);
         assert_stream_matches_non_stream(&many_malformed, &text, &finish);
+    }
+
+    #[test]
+    fn minimax_xml_parses_nested_args_and_multiple_invokes() {
+        let raw = format!(
+            "Let me check.\n{ns}<tool_call>\n{ns}<invoke name=\"get_weather\">{ns}<city>Paris{ns}</city>{ns}<opts>{ns}<unit>c{ns}</unit>{ns}<tags>{ns}<item>a{ns}</item>{ns}<item>b{ns}</item>{ns}</tags>{ns}<n>1{ns}</n>{ns}</opts>{ns}</invoke>\n{ns}<invoke name=\"get_time\">{ns}</invoke>\n{ns}</tool_call>\nDone",
+            ns = MINIMAX_NS_TOKEN,
+        );
+        let parsed = parse_minimax_tool_calls_with_prefix(&raw, "call_");
+        assert_eq!(parsed.calls.len(), 2);
+        assert_eq!(parsed.calls[0].name, "get_weather");
+        assert_eq!(
+            parsed.calls[0].input,
+            json!({
+                "city": "Paris",
+                "opts": {"unit": "c", "tags": ["a", "b"], "n": "1"}
+            })
+        );
+        assert_eq!(parsed.calls[1].name, "get_time");
+        assert_eq!(parsed.calls[1].input, json!({}));
+        assert_eq!(parsed.text, "Let me check.\n\nDone");
+        assert!(!parsed.text.contains(MINIMAX_NS_TOKEN));
+        // Dispatch by architecture routes MiniMax to the XML parser and keeps
+        // the JSON parser for other architectures.
+        let dispatched = parse_tool_calls_for_arch(Some("minimaxm31_sakura"), &raw, "call_");
+        assert_eq!(dispatched.calls.len(), 2);
+        let json_raw = "<tool_call>{\"name\":\"f\",\"arguments\":{\"x\":1}}</tool_call>";
+        assert_eq!(
+            parse_tool_calls_for_arch(Some("qwen3"), json_raw, "call_")
+                .calls
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn minimax_xml_malformed_blocks_pass_through() {
+        for raw in [
+            format!(
+                "pre {}<tool_call>{}<invoke name=\"x\">no close</tool_call> post",
+                MINIMAX_NS_TOKEN, MINIMAX_NS_TOKEN
+            ),
+            format!(
+                "pre {}<tool_call>not xml</tool_call> post",
+                MINIMAX_NS_TOKEN
+            ),
+            format!(
+                "pre {}<tool_call>{}<invoke>missing name</invoke></tool_call> post",
+                MINIMAX_NS_TOKEN, MINIMAX_NS_TOKEN
+            ),
+            format!(
+                "pre {}<tool_call>{}<invoke name=\"x\">{}<a>1</b></invoke></tool_call> post",
+                MINIMAX_NS_TOKEN, MINIMAX_NS_TOKEN, MINIMAX_NS_TOKEN
+            ),
+        ] {
+            let parsed = parse_minimax_tool_calls_with_prefix(&raw, "call_");
+            assert!(parsed.calls.is_empty(), "unexpected call for {raw:?}");
+            assert_eq!(parsed.text, raw);
+        }
+        // Valid blocks still parse alongside malformed ones.
+        let raw = format!(
+            "{ns}<tool_call>{ns}<invoke name=\"a\">{ns}</invoke>{ns}</tool_call>mid<tool_call>bad</tool_call>{ns}<tool_call>{ns}<invoke name=\"b\">{ns}<k>v{ns}</k>{ns}</invoke>{ns}</tool_call>",
+            ns = MINIMAX_NS_TOKEN,
+        );
+        let parsed = parse_minimax_tool_calls_with_prefix(&raw, "call_");
+        assert_eq!(parsed.calls.len(), 2);
+        assert_eq!(parsed.calls[0].name, "a");
+        assert_eq!(parsed.calls[1].input, json!({"k": "v"}));
+        assert!(parsed.text.contains("bad"));
+    }
+
+    fn run_minimax_stream(raw: &str, chunk_chars: usize) -> (String, StreamFinish) {
+        let mut parser = ToolStreamParser::new(Some("minimaxm31_sakura"), "call_");
+        let mut text = String::new();
+        let chars: Vec<char> = raw.chars().collect();
+        for chunk in chars.chunks(chunk_chars.max(1)) {
+            let delta: String = chunk.iter().collect();
+            for action in parser.feed(&delta) {
+                match action {
+                    StreamAction::Text(piece) => text.push_str(&piece),
+                }
+            }
+        }
+        let finish = parser.finish();
+        (text, finish)
+    }
+
+    #[test]
+    fn minimax_xml_streaming_matches_non_stream_across_chunkings() {
+        let raw = format!(
+            "Hi.\n{ns}<tool_call>\n{ns}<invoke name=\"get_weather\">{ns}<city>Paris{ns}</city>{ns}<opts>{ns}<a>1{ns}</a>{ns}<b>x{ns}</b>{ns}</opts>{ns}</invoke>\n{ns}<invoke name=\"get_time\">{ns}</invoke>\n{ns}</tool_call>\nBye {ns}<tool_call>{ns}<invoke name=\"f\">{ns}</invoke>{ns}</tool_call>!",
+            ns = MINIMAX_NS_TOKEN,
+        );
+        let expected = parse_minimax_tool_calls_with_prefix(&raw, "call_");
+        assert_eq!(expected.calls.len(), 3);
+        for chunk in [1usize, 2, 3, 5, 8, 13, 64, 1024] {
+            let (text, finish) = run_minimax_stream(&raw, chunk);
+            assert_eq!(finish.calls.len(), expected.calls.len(), "chunk {chunk}");
+            for (a, b) in finish.calls.iter().zip(expected.calls.iter()) {
+                assert_eq!(a.name, b.name);
+                assert_eq!(a.input, b.input);
+                assert_eq!(a.arguments, b.arguments);
+            }
+            let mut full = text;
+            full.push_str(&finish.text);
+            assert_eq!(full, expected.text, "chunk {chunk}");
+        }
+    }
+
+    #[test]
+    fn minimax_stream_malformed_passthrough_and_plain_text() {
+        let raw = format!(
+            "plain text {} no call and <tool_call>bad</tool_call> end",
+            MINIMAX_NS_TOKEN
+        );
+        let expected = parse_minimax_tool_calls_with_prefix(&raw, "call_");
+        assert!(expected.calls.is_empty());
+        let (mut text, finish) = run_minimax_stream(&raw, 3);
+        assert!(finish.calls.is_empty());
+        text.push_str(&finish.text);
+        assert_eq!(text, expected.text);
     }
 
     #[test]

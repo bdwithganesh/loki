@@ -19,7 +19,7 @@ pre-GGUF GGML and ONNX files (inspect-only).
 | Format | Detection | `loki inspect` | Direct load (`run`/`chat`/`bench`/`serve`/`info`/`tokenize`) | `loki convert` | Notes |
 |---|---|---|---|---|---|
 | **GGUF** (v1–v3, single file) | Yes (`.gguf`, `GGUF` magic) | Yes | **Yes** — unchanged native mmap parser | No (already GGUF; use `loki quantize`) | Existing GGUF parsing/validation/error behavior is byte-identical |
-| **Split GGUF** (`<prefix>-NNNNN-of-MMMMM.gguf`, `split.count > 1`) | Yes — any shard path or a directory containing the shard set | Yes — merged tensor/dtype/byte totals, shard list, architecture hint (e.g. `glm5-next` is inspect-only with `loadable: false`) | **Yes** for architectures with engine adapters (`llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`); unsupported architectures inspect with a clear hint | **Yes** — merges the shard set into one canonical GGUF (`copy` byte-identical tensors, casts/quant supported) | Zero-copy mmap per shard; global metadata from shard 0; validated `split.no`/`split.count`/`split.tensors.count`, unique tensor names, per-shard data bounds; missing/extra/truncated shard errors name the file; `*.incomplete` and non-matching companions ignored |
+| **Split GGUF** (`<prefix>-NNNNN-of-MMMMM.gguf`, `split.count > 1`) | Yes — any shard path or a directory containing the shard set | Yes — merged tensor/dtype/byte totals, shard list, architecture hint (e.g. `glm5-next` is inspect-only with `loadable: false`) | **Yes** for architectures with engine adapters (`llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`, `minimaxm31_sakura`); unsupported architectures inspect with a clear hint | **Yes** — merges the shard set into one canonical GGUF (`copy` byte-identical tensors, casts/quant supported) | Zero-copy mmap per shard; global metadata from shard 0; validated `split.no`/`split.count`/`split.tensors.count`, unique tensor names, per-shard data bounds; missing/extra/truncated shard errors name the file; `*.incomplete` and non-matching companions ignored |
 | **SafeTensors** single file | Yes (`.safetensors`, header sniff) | Yes | **Yes** for `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral` | **Yes** (`copy`, casts, quant types/recipes) | Zero-copy mmap-backed virtual GGUF view; `config.json` and tokenizer files are read from the same directory |
 | **SafeTensors** sharded / Hugging Face directory | Yes (`model.safetensors.index.json`, `model.safetensors`, or a single `*.safetensors`) | Yes | **Yes** (same architectures) | **Yes** | Index is cross-validated against every shard's header and tiling |
 | **PyTorch `.bin`** (zip archive: single, sharded, or HF directory) | Yes (`PK\x03\x04` + `data.pkl`; `pytorch_model.bin.index.json`, `pytorch_model.bin`, single `*.bin`/`*.pt`/`*.pth`) | Yes | **Yes** (same architectures; HF dirs prefer SafeTensors when both exist) | **Yes** | Hand-written ZIP + ZIP64 reader and restricted pickle VM; stored members zero-copy, deflate via pure-Rust `flate2` |
@@ -30,8 +30,9 @@ pre-GGUF GGML and ONNX files (inspect-only).
 
 > **Not loadable in this build:** legacy-v3 containers for architectures other than Qwen4-35B-A3B
 > (inspect-only; architecture adapter pending), split GGUF checkpoints whose `general.architecture`
-> has no engine adapter yet (for example `glm5-next` / MiniMax split shards inspect cleanly with
-> `loadable: false` and a hint; adapter pending) and component-only tables. Legacy non-zip PyTorch
+> has no engine adapter yet (for example `glm5-next` split shards inspect cleanly with
+> `loadable: false` and a hint; adapter pending; MiniMax-M3.1-Flash split shards load on the CPU
+> `minimaxm3` backend) and component-only tables. Legacy non-zip PyTorch
 > checkpoints (torch<1.6 pickle), big-endian `.bin` archives, encrypted zips, TorchScript (`code/`)
 > archives, GPTQ/AWQ/bitsandbytes/FP8 and quantized (`_rebuild_qtensor`) tensors are rejected with
 > explicit errors.
@@ -227,10 +228,11 @@ shard number and total shard count) and carry `split.no` (0-based shard index), 
   `Sakura-MiniMax-M3.1-Flash-Q3_K_M-00001-of-00005.gguf` (the `.incomplete` cache file is never
   auto-picked); once part 1 completed, the same inspect (directory, part 1 or part 2) reports 5
   shards, 1,188 tensors, 203,529,761,280 tensor bytes, 426.19B params, architecture
-  `minimaxm31_sakura` and `loadable: false` with the unsupported-architecture hint (ignoring the
-  single-file companion `mmproj-f16.gguf` and `.cache/` download directory; a split-named
-  projection companion would be treated as a second shard set).
-  Architecture adapters for these models are still pending (inspect-only for now).
+  `minimaxm31_sakura`, container `gguf-sharded` and `loadable: true` (ignoring the single-file
+  companion `mmproj-f16.gguf` and `.cache/` download directory; a split-named projection
+  companion would be treated as a second shard set). MiniMax-M3.1-Flash loads on the CPU
+  `cpu (minimaxm3)` backend; see [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md). `glm5-next` keeps
+  its inspect-only hint (architecture adapter pending).
 - **Fingerprints.** For split GGUF, `Engine::load` uses the summed shard bytes as `file_bytes`,
   shard 0's merged metadata and the per-shard tensor layout (names, dims, types, offsets, sizes).
   Paths are never hashed, so opening a different shard of the same model or renaming the shard
@@ -967,10 +969,12 @@ would also be rejected if the architecture checked out).
 
 - Legacy v3 architecture adapters beyond Qwen4-35B-A3B (for example DeepSeek V4.1 and Engram
   component tables) are inspect-only; vision towers and MTP drafting execution remain out of
-  scope. Engine architecture adapters for split/inspect-only GGUFs such as `glm5-next` and
-  MiniMax are still pending: their shard sets open and inspect (merged tensors/bytes/shards,
-  `loadable: false` hint) and can be merged with `loki convert`, but cannot run until adapters
-  exist. Legacy non-zip PyTorch checkpoints, big-endian archives, encrypted zips, TorchScript
+  scope. Engine architecture adapters for split/inspect-only GGUFs such as `glm5-next` are
+  still pending: the shard set opens and inspects (merged tensors/bytes/shards, `loadable:
+  false` hint) and can be merged with `loki convert`, but cannot run until an adapter exists.
+  MiniMax-M3.1-Flash split shards are implemented on the CPU `minimaxm3` backend (see
+  [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md)); its vision `mmproj` and DSpark draft remain
+  deferred/inspect-only. Legacy non-zip PyTorch checkpoints, big-endian archives, encrypted zips, TorchScript
   archives, GPTQ/AWQ/FP8/bitsandbytes checkpoints and HF MoE checkpoints whose gathers exceed the
   materialization budget are rejected with explicit hints (use `loki convert`).
 
