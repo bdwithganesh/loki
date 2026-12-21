@@ -1513,6 +1513,13 @@ mod tests {
 
     const MIMO_TEMPLATE: &str = include_str!("../tests/fixtures/mimo2_chat_template.jinja");
 
+    /// Normalize embedded `.jinja` fixture text to LF. `.gitattributes` pins
+    /// `*.jinja` to `eol=lf`, but normalizing defensively keeps the LF goldens
+    /// passing even if a checkout materializes CRLF on Windows.
+    fn lf_fixture(raw: &str) -> String {
+        raw.replace("\r\n", "\n")
+    }
+
     fn render_python_tojson(args: &str, value: &serde_json::Value) -> Result<String, EngineError> {
         let mut env = minijinja::Environment::new();
         env.add_filter("tojson", template_tojson);
@@ -1691,8 +1698,10 @@ mod tests {
             tools: Some(tools),
             ..ChatOptions::default()
         };
+        let template = lf_fixture(MIMO_TEMPLATE);
+        assert!(!template.contains('\r'));
         let rendered =
-            render_chat_template(Some(MIMO_TEMPLATE), &tiny_tokenizer(), &msgs, &opts).unwrap();
+            render_chat_template(Some(&template), &tiny_tokenizer(), &msgs, &opts).unwrap();
         let expected = "<|im_start|>system\nYou are provided with the following tools:\n\n<tools>\n{\"z\": 1, \"a\": \"café 世界\", \"nested\": {\"b\": [1, 2, {\"y\": true, \"x\": null}], \"a\": false}, \"esc\": \"quote\\\" slash\\\\ newline\\n tab\\t ctrl\\u0001\", \"html\": \"<>&'\", \"emoji\": \"😀\"}\n</tools><|im_end|><|im_start|>user\nhi<|im_end|><|im_start|>assistant\n";
         assert_eq!(rendered, expected);
         assert!(!rendered.contains("\\u003c") && !rendered.contains("\\u0026"));
@@ -1709,10 +1718,14 @@ mod tests {
     #[test]
     fn minimax_template_matches_python_reference_goldens() {
         let tok = tiny_tokenizer();
+        // `.gitattributes` pins `*.jinja` to LF; normalize defensively so a
+        // CRLF checkout still matches the LF Python/Jinja2 goldens.
+        let template = lf_fixture(MINIMAX_TEMPLATE);
+        assert!(!template.contains('\r'));
         // A: simple user turn with default system/developer prompts.
         let msgs = vec![ChatMessage::new("user", "Hi there")];
         let opts = ChatOptions::default();
-        let rendered = render_chat_template(Some(MINIMAX_TEMPLATE), &tok, &msgs, &opts).unwrap();
+        let rendered = render_chat_template(Some(&template), &tok, &msgs, &opts).unwrap();
         assert_eq!(rendered, minimax_golden("A_simple"));
 
         // B: root system, developer, tools, tool-call with JSON-string arguments
@@ -1743,7 +1756,7 @@ mod tests {
             "reasoning_effort".to_string(),
             serde_json::Value::String("high".into()),
         )]));
-        let rendered = render_chat_template(Some(MINIMAX_TEMPLATE), &tok, &msgs, &opts).unwrap();
+        let rendered = render_chat_template(Some(&template), &tok, &msgs, &opts).unwrap();
         assert_eq!(rendered, minimax_golden("B_full_tools"));
 
         // C: inline <mm:think> tags in assistant content are split with Python
@@ -1757,8 +1770,7 @@ mod tests {
             ChatMessage::new("user", "Again"),
         ];
         let rendered =
-            render_chat_template(Some(MINIMAX_TEMPLATE), &tok, &msgs, &ChatOptions::default())
-                .unwrap();
+            render_chat_template(Some(&template), &tok, &msgs, &ChatOptions::default()).unwrap();
         assert_eq!(rendered, minimax_golden("C_inline_think"));
 
         // D: top-level effort and model_identity pass through extra.
@@ -1774,13 +1786,13 @@ mod tests {
                 serde_json::Value::String("Custom identity.".into()),
             ),
         ]));
-        let rendered = render_chat_template(Some(MINIMAX_TEMPLATE), &tok, &msgs, &opts).unwrap();
+        let rendered = render_chat_template(Some(&template), &tok, &msgs, &opts).unwrap();
         assert_eq!(rendered, minimax_golden("D_extra"));
 
         // Tool message without a preceding tool call raises a template error.
         let msgs = vec![ChatMessage::new("tool", "orphan")];
         assert!(matches!(
-            render_chat_template(Some(MINIMAX_TEMPLATE), &tok, &msgs, &ChatOptions::default()),
+            render_chat_template(Some(&template), &tok, &msgs, &ChatOptions::default()),
             Err(EngineError::Template(_))
         ));
     }
