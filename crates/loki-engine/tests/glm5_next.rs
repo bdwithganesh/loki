@@ -268,7 +268,7 @@ fn glm5_tiny_runner_matches_transformers_reference_logits() {
     assert_eq!(runner.position(), 0);
     assert_eq!(runner.capacity(), 16);
     assert_eq!(runner.kv_type_label(), "f32");
-    assert_eq!(runner.kv_type(), KvCacheType::F16);
+    assert_eq!(runner.kv_type(), KvCacheType::F32);
     assert_eq!(runner.kv_bytes(), runner.state_bytes_at(16));
     assert!(runner.kv_bytes() > 0);
     assert_eq!(runner.config().text_layers, 4);

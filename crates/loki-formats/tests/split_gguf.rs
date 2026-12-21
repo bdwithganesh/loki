@@ -314,19 +314,29 @@ fn split_gguf_detection_inspect_and_open() {
 #[test]
 fn split_gguf_unsupported_arch_reports_hint() {
     let dir = TempDir::new("arch");
-    let (paths, _) = build_fixture(dir.path(), "unsupported-like", "minimaxm31_sakura", true);
+    // Synthetic architecture id with no engine adapter (MiniMax becomes
+    // loadable in its own branch, so it is not a stable unsupported probe).
+    let (paths, _) = build_fixture(
+        dir.path(),
+        "unsupported-like",
+        "unsupported-test-arch",
+        true,
+    );
     let report = inspect(&paths[0]).unwrap();
-    assert_eq!(report.architecture.as_deref(), Some("minimaxm31_sakura"));
+    assert_eq!(
+        report.architecture.as_deref(),
+        Some("unsupported-test-arch")
+    );
     assert_eq!(report.tensor_count, 5);
     assert_eq!(report.container, "gguf-sharded");
     assert_eq!(report.shards.len(), 3);
     assert!(!report.loadable);
     let hint = report.hint.as_deref().unwrap();
-    assert!(hint.contains("minimaxm31_sakura"), "{hint}");
+    assert!(hint.contains("unsupported-test-arch"), "{hint}");
     assert!(hint.contains("not supported"), "{hint}");
     // Opening is header/tensor-metadata-only; no adapter is required to inspect.
     let opened = open_model(&paths[1]).unwrap();
-    assert_eq!(opened.gguf.architecture(), Some("minimaxm31_sakura"));
+    assert_eq!(opened.gguf.architecture(), Some("unsupported-test-arch"));
     assert_eq!(opened.gguf.tensors().len(), 5);
 
     // `glm5-next` now has an engine adapter and inspects as loadable without a

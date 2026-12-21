@@ -278,6 +278,13 @@ def build_cases():
         [{"role": "user", "content": "u"}],
         tools=[],
     )
+    add(
+        "r15_clear_thinking_without_user_keeps_reasoning",
+        [
+            {"role": "assistant", "content": "answer", "reasoning_content": "kept"},
+        ],
+        clear_thinking=True,
+    )
     return cases
 
 

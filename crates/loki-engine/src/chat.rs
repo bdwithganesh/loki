@@ -830,39 +830,43 @@ fn glm5_tool_to_json(tool: &serde_json::Value) -> Result<String, EngineError> {
     Ok(out)
 }
 
-fn glm5_id_of_tool_call(tc: &serde_json::Value) -> Option<serde_json::Value> {
+/// The reference template compares `id_of(tc) == target` using Jinja's
+/// rendered string values, so numeric ids (`1`) match string result ids
+/// (`"1"`). Render both sides through the same string conversion.
+fn glm5_id_of_tool_call(tc: &serde_json::Value) -> Option<String> {
     let map = tc.as_object()?;
     for key in ["tool_call_id", "id"] {
         if let Some(value) = map.get(key) {
             if json_truthy(value) {
-                return Some(value.clone());
+                return Some(jinja_string_value(value));
             }
         }
     }
     None
 }
 
-fn glm5_id_of_message(message: &ChatMessage) -> Option<serde_json::Value> {
-    match &message.tool_call_id {
-        Some(id) if !id.is_empty() => Some(serde_json::Value::String(id.clone())),
-        _ => None,
-    }
+fn glm5_id_of_message(message: &ChatMessage) -> Option<String> {
+    message
+        .tool_call_id
+        .as_ref()
+        .filter(|id| !id.is_empty())
+        .cloned()
 }
 
-fn glm5_tc_id_exists(tcs: &[serde_json::Value], target: &serde_json::Value) -> bool {
+fn glm5_tc_id_exists(tcs: &[serde_json::Value], target: &str) -> bool {
     tcs.iter()
-        .any(|tc| glm5_id_of_tool_call(tc).as_ref() == Some(target))
+        .any(|tc| glm5_id_of_tool_call(tc).as_deref() == Some(target))
 }
 
 fn glm5_has_dup_tool_result_id(
     messages: &[ChatMessage],
     lo: usize,
     hi: usize,
-    target: &serde_json::Value,
+    target: &str,
 ) -> bool {
     let mut count = 0usize;
     for message in &messages[lo..=hi] {
-        if glm5_id_of_message(message).as_ref() == Some(target) {
+        if glm5_id_of_message(message).as_deref() == Some(target) {
             count += 1;
             if count > 1 {
                 return true;
@@ -889,14 +893,24 @@ fn glm5_render_tool_calls(tool_calls: &serde_json::Value) -> Result<String, Engi
                 "glm5-next tool call entries must be JSON objects".into(),
             ));
         }
-        let target = call
-            .get("function")
-            .filter(|v| json_truthy(v))
-            .unwrap_or(call);
+        let target = match call.get("function") {
+            Some(value) if json_truthy(value) => {
+                if !value.is_object() {
+                    return Err(EngineError::Template(
+                        "glm5-next tool call 'function' must be a JSON object".into(),
+                    ));
+                }
+                value
+            }
+            _ => call,
+        };
         let name = match target.get("name") {
             Some(serde_json::Value::String(s)) => s.clone(),
-            Some(serde_json::Value::Null) | None => String::new(),
-            Some(other) => jinja_string_value(other),
+            _ => {
+                return Err(EngineError::Template(
+                    "glm5-next tool call is missing a string name".into(),
+                ))
+            }
         };
         out.push_str("<tool_call>");
         out.push_str(&name);
@@ -1039,8 +1053,7 @@ fn render_glm5_template(
                         .unwrap_or("")
                         .to_string();
                 }
-                let keep_reasoning = (!clear_thinking
-                    || last_user_index.is_none_or(|u| index > u))
+                let keep_reasoning = (!clear_thinking || last_user_index.is_none_or(|u| index > u))
                     && reasoning.is_some();
                 if keep_reasoning {
                     out.push_str("<think>");
@@ -1104,7 +1117,7 @@ fn render_glm5_template(
                                 continue;
                             };
                             for other in tcs.iter().skip(i + 1) {
-                                if glm5_id_of_tool_call(other).as_ref() == Some(&tc_id) {
+                                if glm5_id_of_tool_call(other).as_deref() == Some(tc_id.as_str()) {
                                     can_sort = false;
                                 }
                             }
@@ -1115,7 +1128,10 @@ fn render_glm5_template(
                         for tc in tcs {
                             let tc_id = glm5_id_of_tool_call(tc);
                             for m in &messages[block_start..=block_end] {
-                                if tc_id.is_some() && glm5_id_of_message(m) == tc_id {
+                                if tc_id
+                                    .as_deref()
+                                    .is_some_and(|id| glm5_id_of_message(m).as_deref() == Some(id))
+                                {
                                     out.push_str(&glm5_tool_response(&m.content));
                                 }
                             }
@@ -1820,6 +1836,72 @@ mod tests {
         let expected = "<|im_start|>system\nYou are provided with the following tools:\n\n<tools>\n{\"z\": 1, \"a\": \"café 世界\", \"nested\": {\"b\": [1, 2, {\"y\": true, \"x\": null}], \"a\": false}, \"esc\": \"quote\\\" slash\\\\ newline\\n tab\\t ctrl\\u0001\", \"html\": \"<>&'\", \"emoji\": \"😀\"}\n</tools><|im_end|><|im_start|>user\nhi<|im_end|><|im_start|>assistant\n";
         assert_eq!(rendered, expected);
         assert!(!rendered.contains("\\u003c") && !rendered.contains("\\u0026"));
+    }
+
+    #[test]
+    fn glm5_native_renderer_numeric_ids_and_tool_call_edges() {
+        // Tool-call ids are compared as rendered Jinja strings, so numeric
+        // `id: 1` matches a tool result `tool_call_id: "1"`; results are then
+        // reordered to the assistant's call order.
+        let calls = serde_json::json!([
+            {"id": 1, "function": {"name": "f", "arguments": {"k": "v"}}},
+            {"id": "2", "function": {"name": "g", "arguments": {}}}
+        ]);
+        let mut assistant = ChatMessage::new("assistant", "");
+        assistant.tool_calls = Some(calls);
+        let mut result_two = ChatMessage::new("tool", "two");
+        result_two.tool_call_id = Some("2".into());
+        let mut result_one = ChatMessage::new("tool", "one");
+        result_one.tool_call_id = Some("1".into());
+        let msgs = vec![assistant, result_two, result_one];
+        let opts = ChatOptions {
+            add_generation_prompt: false,
+            ..ChatOptions::default()
+        };
+        let rendered = render_glm5_template(&msgs, &opts).unwrap();
+        assert!(rendered.contains(
+            "<|observation|><tool_response>one</tool_response><tool_response>two</tool_response>"
+        ));
+
+        // A truthy non-object `function` and a missing/non-string name raise
+        // like the reference Jinja template instead of emitting an empty call.
+        let mut bad = ChatMessage::new("assistant", "");
+        bad.tool_calls = Some(
+            serde_json::json!([{"id": "a", "function": "oops", "name": "x", "arguments": {}}]),
+        );
+        assert!(matches!(
+            render_glm5_template(&[bad], &opts),
+            Err(EngineError::Template(_))
+        ));
+        let mut bad = ChatMessage::new("assistant", "");
+        bad.tool_calls =
+            Some(serde_json::json!([{"id": "a", "function": {"arguments": {"k": "v"}}}]));
+        assert!(matches!(
+            render_glm5_template(&[bad], &opts),
+            Err(EngineError::Template(_))
+        ));
+        let mut bad = ChatMessage::new("assistant", "");
+        bad.tool_calls =
+            Some(serde_json::json!([{"id": "a", "function": {"name": 7, "arguments": {}}}]));
+        assert!(matches!(
+            render_glm5_template(&[bad], &opts),
+            Err(EngineError::Template(_))
+        ));
+
+        // The documented permissive extension still accepts missing/null or
+        // JSON-string arguments for OpenAI-style tool-call payloads.
+        let mut flexible = ChatMessage::new("assistant", "");
+        flexible.tool_calls = Some(serde_json::json!([
+            {"id": "a", "function": {"name": "f"}},
+            {"id": "b", "function": {"name": "g", "arguments": "{\"k\":1}"}}
+        ]));
+        let rendered = render_glm5_template(&[flexible], &opts).unwrap();
+        assert!(rendered.contains("<tool_call>f</tool_call>"), "{rendered}");
+        assert!(
+            rendered
+                .contains("<tool_call>g<arg_key>k</arg_key><arg_value>1</arg_value></tool_call>"),
+            "{rendered}"
+        );
     }
 
     fn tiny_tokenizer() -> Tokenizer {

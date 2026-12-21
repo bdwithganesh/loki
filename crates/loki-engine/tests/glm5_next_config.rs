@@ -249,6 +249,80 @@ fn glm5_config_accepts_real_metadata_and_summarizes() {
 }
 
 #[test]
+fn glm5_config_accepts_text_only_45_block_conversion() {
+    // A text-only conversion omits the 29-tensor NextN/MTP block (block 45):
+    // block_count/nextn_predict_layers become 45/0 and the per-block tables
+    // have 45 entries. The same 45 text layers run unchanged.
+    let mut meta = base_meta();
+    meta.insert("glm5-next.block_count".into(), Value::U32(45));
+    meta.insert("glm5-next.nextn_predict_layers".into(), Value::U32(0));
+    let kv: Vec<u32> = (0..45).map(|i| u32::from(i % 4 == 3)).collect();
+    meta.insert("glm5-next.attention.head_count_kv".into(), u32_array(&kv));
+    meta.insert(
+        "glm5-next.swiglu_clamp_exp".into(),
+        f32_array(&[DEFAULT_CLAMP; 45]),
+    );
+    meta.insert(
+        "glm5-next.swiglu_clamp_shexp".into(),
+        f32_array(&[DEFAULT_CLAMP; 45]),
+    );
+    let cfg = Glm5NextConfig::from_gguf(&meta_gguf(&meta)).unwrap();
+    assert_eq!(cfg.block_count, 45);
+    assert_eq!(cfg.text_layers, 45);
+    assert_eq!(cfg.nextn_layers, 0);
+    assert_eq!(cfg.mtp_layer, None);
+    assert_eq!(cfg.layer_types.len(), 45);
+    assert_eq!(cfg.clamp_exp.len(), 45);
+    assert_eq!(cfg.clamp_shexp.len(), 45);
+    cfg.validate_layout().unwrap();
+    assert_eq!(cfg.expected_tensor_count(), 1412 - 29);
+    let summary = cfg.summary();
+    assert_eq!(summary.nextn_blocks, 0);
+    assert_eq!(summary.text_layers, 45);
+    assert_eq!(summary.kda_layers, 34);
+    assert_eq!(summary.mla_layers, 11);
+
+    // The two NextN keys stay mutually consistent with block_count and the
+    // per-block tables: one changed without the others is rejected.
+    let mut bad = meta.clone();
+    bad.insert("glm5-next.nextn_predict_layers".into(), Value::U32(1));
+    assert!(matches!(
+        Glm5NextConfig::from_gguf(&meta_gguf(&bad)),
+        Err(EngineError::UnsupportedFeature(_))
+    ));
+    let mut bad = meta.clone();
+    bad.insert("glm5-next.nextn_predict_layers".into(), Value::U32(2));
+    assert!(matches!(
+        Glm5NextConfig::from_gguf(&meta_gguf(&bad)),
+        Err(EngineError::UnsupportedFeature(_))
+    ));
+    let mut bad = meta.clone();
+    bad.insert(
+        "glm5-next.attention.head_count_kv".into(),
+        u32_array(&vec![0u32; 46]),
+    );
+    assert!(matches!(
+        Glm5NextConfig::from_gguf(&meta_gguf(&bad)),
+        Err(EngineError::UnsupportedFeature(_))
+    ));
+    let mut bad = meta.clone();
+    bad.insert(
+        "glm5-next.swiglu_clamp_exp".into(),
+        f32_array(&[DEFAULT_CLAMP; 46]),
+    );
+    assert!(matches!(
+        Glm5NextConfig::from_gguf(&meta_gguf(&bad)),
+        Err(EngineError::UnsupportedFeature(_))
+    ));
+    let mut bad = base_meta();
+    bad.insert("glm5-next.block_count".into(), Value::U32(45));
+    assert!(matches!(
+        Glm5NextConfig::from_gguf(&meta_gguf(&bad)),
+        Err(EngineError::UnsupportedFeature(_))
+    ));
+}
+
+#[test]
 fn glm5_config_rejects_missing_unknown_and_mutated_metadata() {
     let base = base_meta();
     let check_err = |meta: &BTreeMap<String, Value>, what: &str| -> EngineError {

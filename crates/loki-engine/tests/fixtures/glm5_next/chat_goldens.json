@@ -573,6 +573,21 @@
    "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|user|>u<|assistant|><think>",
    "add_generation_prompt": true,
    "tools": []
+  },
+  {
+   "name": "r15_clear_thinking_without_user_keeps_reasoning",
+   "messages": [
+    {
+     "role": "assistant",
+     "content": "answer",
+     "reasoning_content": "kept"
+    }
+   ],
+   "expected": "[gMASK]<sop><|system|>Reasoning Effort: Max<|assistant|><think>kept</think>answer<|assistant|><think>",
+   "add_generation_prompt": true,
+   "extra": {
+    "clear_thinking": true
+   }
   }
  ]
 }

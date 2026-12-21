@@ -425,9 +425,23 @@ impl Glm5NextConfig {
             }
         }
 
-        // Core geometry.
-        let block_count = req_usize_exact(gguf, "glm5-next.block_count", BLOCK_COUNT)?;
-        let nextn_layers = req_usize_exact(gguf, "glm5-next.nextn_predict_layers", NEXTN_LAYERS)?;
+        // Core geometry. The NextN/MTP block is optional: text-only conversions
+        // of the 45-layer model use block_count 45 with nextn_predict_layers 0,
+        // while the original checkpoint keeps block 45 (block_count 46).
+        let nextn_raw = req_u64(gguf, "glm5-next.nextn_predict_layers")?;
+        let nextn_layers = usize::try_from(nextn_raw).map_err(|_| {
+            invalid(
+                "glm5-next.nextn_predict_layers",
+                "expected 0 or 1 (usize overflow)",
+            )
+        })?;
+        if nextn_layers > NEXTN_LAYERS {
+            return Err(unsupported(format!(
+                "glm5-next.nextn_predict_layers = {nextn_raw}; only 0 (45 text blocks) or 1 (46 blocks including the validated MTP block) are supported"
+            )));
+        }
+        let expected_blocks = TEXT_LAYERS + nextn_layers;
+        let block_count = req_usize_exact(gguf, "glm5-next.block_count", expected_blocks)?;
         let n_embd = req_usize_exact(gguf, "glm5-next.embedding_length", HIDDEN_SIZE)?;
         let n_vocab = req_usize_exact(gguf, "glm5-next.vocab_size", VOCAB_SIZE)?;
         let context_length = req_usize_exact(gguf, "glm5-next.context_length", CONTEXT_LENGTH)?;
@@ -438,11 +452,7 @@ impl Glm5NextConfig {
             LEADING_DENSE_LAYERS,
         )?;
         let text_layers = TEXT_LAYERS;
-        let mtp_layer = if nextn_layers == 1 {
-            Some(MTP_BLOCK)
-        } else {
-            None
-        };
+        let mtp_layer = (nextn_layers == 1).then_some(MTP_BLOCK);
 
         // Attention / MLA.
         let n_head = req_usize_exact(gguf, "glm5-next.attention.head_count", HEAD_COUNT)?;
@@ -466,15 +476,15 @@ impl Glm5NextConfig {
 
         // Mixer schedule: zeros are KDA, ones are MLA (NoPE + indexer).
         let kv_raw = req_u64_array(gguf, "glm5-next.attention.head_count_kv")?;
-        if kv_raw.len() != BLOCK_COUNT {
+        if kv_raw.len() != block_count {
             return Err(unsupported(format!(
-                "glm5-next.attention.head_count_kv has {} entries; expected {BLOCK_COUNT}",
+                "glm5-next.attention.head_count_kv has {} entries; expected {block_count}",
                 kv_raw.len()
             )));
         }
         let mut layer_types = Vec::with_capacity(text_layers);
         for (layer, &value) in kv_raw.iter().enumerate() {
-            let expected_mla = if layer == MTP_BLOCK {
+            let expected_mla = if mtp_layer == Some(layer) {
                 true
             } else {
                 layer < text_layers && layer % 4 == 3
@@ -568,9 +578,9 @@ impl Glm5NextConfig {
             ("glm5-next.swiglu_clamp_exp", &clamp_exp),
             ("glm5-next.swiglu_clamp_shexp", &clamp_shexp),
         ] {
-            if values.len() != BLOCK_COUNT {
+            if values.len() != block_count {
                 return Err(unsupported(format!(
-                    "{key} has {} entries; expected {BLOCK_COUNT}",
+                    "{key} has {} entries; expected {block_count}",
                     values.len()
                 )));
             }

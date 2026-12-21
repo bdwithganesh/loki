@@ -280,50 +280,38 @@ fn kda_layer(
     Ok(y)
 }
 
-/// NoPE MLA + DSA indexer layer forward for one token.
-#[allow(clippy::too_many_arguments)]
-fn mla_layer(
+fn mla_q_resid(
     gguf: &GgufFile,
     cfg: &Glm5NextConfig,
     weights: &MlaWeights,
     layer: usize,
     x: &[f32],
-    pos: usize,
-    state: &mut MlaLayerState,
 ) -> Result<Vec<f32>, EngineError> {
     let p = format!("blk.{layer}.");
-    let hidden = cfg.n_embd;
-    let heads = cfg.mla.heads;
     let q_lora = cfg.mla.q_lora;
-    let kv_lora = cfg.mla.kv_lora;
-    let nope = cfg.mla.nope_dim;
-    let vdim = cfg.mla.v_head_dim;
-    let idx_heads = cfg.indexer.heads;
-    let idx_dim = cfg.indexer.dim;
-    let kpool = cfg.indexer.kpool;
-    let eps = cfg.rms_eps;
-
-    // Query LoRA path.
     let mut q_a = vec![0.0f32; q_lora];
     mv0(gguf, &format!("{p}attn_q_a.weight"), x, &mut q_a)?;
     let mut q_resid = vec![0.0f32; q_lora];
-    rms_norm(&q_a, &weights.q_a_norm, eps, &mut q_resid);
-    let mut q = vec![0.0f32; heads * nope];
-    mv0(gguf, &format!("{p}attn_q_b.weight"), &q_resid, &mut q)?;
+    rms_norm(&q_a, &weights.q_a_norm, cfg.rms_eps, &mut q_resid);
+    Ok(q_resid)
+}
 
-    // KV latent path: norm, cache append (NoPE, no RoPE split).
-    let mut kv_a = vec![0.0f32; kv_lora];
-    mv0(gguf, &format!("{p}attn_kv_a_mqa.weight"), x, &mut kv_a)?;
-    let mut latent = vec![0.0f32; kv_lora];
-    rms_norm(&kv_a, &weights.kv_a_norm, eps, &mut latent);
-    state.latent.extend_from_slice(&latent);
-    if state.latent.len() / kv_lora != pos + 1 {
-        return Err(EngineError::Inference(format!(
-            "glm5-next layer {layer}: latent cache holds {} tokens at position {pos}",
-            state.latent.len() / kv_lora
-        )));
-    }
-
+/// Advance the DSA indexer state for one token and return the attended
+/// positions selected by the compressed-group top-k budget plus unfinished
+/// tail. Shared by `mla_layer` and the real-weight indexer parity probe.
+fn mla_indexer_attended(
+    gguf: &GgufFile,
+    cfg: &Glm5NextConfig,
+    weights: &MlaWeights,
+    layer: usize,
+    x: &[f32],
+    q_resid: &[f32],
+    state: &mut MlaLayerState,
+) -> Result<Vec<usize>, EngineError> {
+    let p = format!("blk.{layer}.");
+    let idx_heads = cfg.indexer.heads;
+    let idx_dim = cfg.indexer.dim;
+    let kpool = cfg.indexer.kpool;
     // Indexer: LayerNorm key, compressor gates, tail grouping and group compression.
     let mut k_raw = vec![0.0f32; idx_dim];
     mv0(gguf, &format!("{p}indexer.attn_k.weight"), x, &mut k_raw)?;
@@ -372,7 +360,7 @@ fn mla_layer(
     mv0(
         gguf,
         &format!("{p}indexer.attn_q_b.weight"),
-        &q_resid,
+        q_resid,
         &mut idx_q,
     )?;
     let mut idx_w = vec![0.0f32; idx_heads];
@@ -407,6 +395,47 @@ fn mla_layer(
             cfg.indexer.always_select_tail,
         )
     };
+    Ok(attended)
+}
+
+/// NoPE MLA + DSA indexer layer forward for one token.
+#[allow(clippy::too_many_arguments)]
+fn mla_layer(
+    gguf: &GgufFile,
+    cfg: &Glm5NextConfig,
+    weights: &MlaWeights,
+    layer: usize,
+    x: &[f32],
+    pos: usize,
+    state: &mut MlaLayerState,
+) -> Result<Vec<f32>, EngineError> {
+    let p = format!("blk.{layer}.");
+    let hidden = cfg.n_embd;
+    let heads = cfg.mla.heads;
+    let kv_lora = cfg.mla.kv_lora;
+    let nope = cfg.mla.nope_dim;
+    let vdim = cfg.mla.v_head_dim;
+    let eps = cfg.rms_eps;
+
+    // Query LoRA path.
+    let q_resid = mla_q_resid(gguf, cfg, weights, layer, x)?;
+    let mut q = vec![0.0f32; heads * nope];
+    mv0(gguf, &format!("{p}attn_q_b.weight"), &q_resid, &mut q)?;
+
+    // KV latent path: norm, cache append (NoPE, no RoPE split).
+    let mut kv_a = vec![0.0f32; kv_lora];
+    mv0(gguf, &format!("{p}attn_kv_a_mqa.weight"), x, &mut kv_a)?;
+    let mut latent = vec![0.0f32; kv_lora];
+    rms_norm(&kv_a, &weights.kv_a_norm, eps, &mut latent);
+    state.latent.extend_from_slice(&latent);
+    if state.latent.len() / kv_lora != pos + 1 {
+        return Err(EngineError::Inference(format!(
+            "glm5-next layer {layer}: latent cache holds {} tokens at position {pos}",
+            state.latent.len() / kv_lora
+        )));
+    }
+
+    let attended = mla_indexer_attended(gguf, cfg, weights, layer, x, &q_resid, state)?;
     if attended.is_empty() {
         return Err(EngineError::Inference(format!(
             "glm5-next layer {layer}: indexer selected no attended positions"
@@ -738,11 +767,10 @@ impl Glm5NextRunner {
         &self.cfg
     }
 
-    /// Legacy snapshot trait label. Snapshots are unsupported for `glm5-next`;
-    /// the actual cache is stored and reported as `f32` (see
-    /// [`Self::kv_type_label`]).
+    /// Actual cache element type for this runner's f32 recurrent/latent state;
+    /// snapshots remain unsupported and are rejected explicitly.
     pub fn kv_type(&self) -> KvCacheType {
-        KvCacheType::F16
+        KvCacheType::F32
     }
 
     /// Actual KV-cache element type reported to callers and `/props`.
@@ -951,5 +979,342 @@ impl Glm5NextRunner {
         self.pos = pos + 1;
         self.state.tokens.push(token);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod real_weight_parity_tests {
+    use super::*;
+    use crate::math_ops::top_k_indices;
+
+    const FIXTURE: &str = include_str!("../../tests/fixtures/glm5_next/real_weight_parity.json");
+    const TOL: f32 = 5e-5;
+
+    fn splitmix(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn uniform_vec(seed: u64, count: usize, scale: f32) -> Vec<f32> {
+        let mut state = seed;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let hi = (splitmix(&mut state) >> 40) as u32;
+            let unit = (hi as f32 / 16_777_216.0) * 2.0 - 1.0;
+            out.push(unit * scale);
+        }
+        out
+    }
+
+    fn f32s(value: &serde_json::Value) -> Vec<f32> {
+        value
+            .as_array()
+            .unwrap_or_else(|| panic!("expected array, got {value}"))
+            .iter()
+            .map(|v| v.as_f64().expect("number") as f32)
+            .collect()
+    }
+
+    fn expert_ids(value: &serde_json::Value) -> Vec<u32> {
+        value
+            .as_array()
+            .unwrap_or_else(|| panic!("expected array, got {value}"))
+            .iter()
+            .map(|v| v.as_u64().expect("id") as u32)
+            .collect()
+    }
+
+    fn assert_close(label: &str, got: &[f32], want: &[f32]) {
+        assert_eq!(got.len(), want.len(), "{label}: length");
+        let mut max_abs = 0.0f32;
+        let mut worst = 0usize;
+        let mut diff_sq = 0.0f64;
+        let mut want_sq = 0.0f64;
+        for (i, (&a, &e)) in got.iter().zip(want.iter()).enumerate() {
+            let diff = (a - e).abs();
+            if diff > max_abs {
+                max_abs = diff;
+                worst = i;
+            }
+            diff_sq += f64::from(diff) * f64::from(diff);
+            want_sq += f64::from(e) * f64::from(e);
+            let tol = TOL * e.abs().max(1.0);
+            assert!(
+                diff <= tol,
+                "{label}: index {i} got {a} want {e} (diff {diff} > tol {tol})"
+            );
+        }
+        let max_rel_l2 = (diff_sq / want_sq.max(1e-24)).sqrt();
+        eprintln!(
+            "glm5 parity {label}: {} values, max_abs={max_abs:.3e}, rel_l2={max_rel_l2:.3e}, worst_index={worst} got={} want={}",
+            got.len(),
+            got[worst],
+            want[worst]
+        );
+    }
+
+    fn assert_scalar_close(label: &str, got: f32, want: f32) {
+        assert_close(label, &[got], &[want]);
+    }
+
+    /// Real-weight parity probe against independent PyTorch/transformers math
+    /// pinned in `tests/fixtures/glm5_next/real_weight_parity.json`.
+    ///
+    /// The checkpoint is 137.4 GiB, so the reference cannot materialize the
+    /// whole model in float32. Instead every layer family is probed with real
+    /// dequantized shard weights on deterministic inputs:
+    /// - mHC attention (layer 0) and FFN (layer 3) projection/base/scale split;
+    /// - KDA layer 0 (conv tap layout, forget gate, delta state, gated norm);
+    /// - NoPE MLA layer 3 (q/kv LoRA norms, k_b/v_b transpose/absorption);
+    /// - DSA indexer sparse top-k (layer 3, real weights with lowered 2-group
+    ///   budget over 3 complete groups so tokens 8..11 are dropped at pos 11);
+    /// - MoE layer 3 (real router logits/top-8/weights and 8 real experts +
+    ///   shared expert) plus dense clamped MLP layer 0;
+    /// - final output RMSNorm and full 154,880-vocab output head (top-20 and
+    ///   sampled logits).
+    #[test]
+    fn glm5_real_weight_parity() {
+        let Some(model) = std::env::var_os("LOKI_GLM5_MODEL") else {
+            eprintln!("skipping glm5_real_weight_parity: LOKI_GLM5_MODEL is not set");
+            return;
+        };
+        let gguf = GgufFile::open(&model).unwrap();
+        let cfg = Glm5NextConfig::from_gguf(&gguf).unwrap();
+        let weights = RunnerWeights::load(&gguf, &cfg).unwrap();
+        let fixture: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+        let expected = &fixture["expected"];
+        let inputs = &fixture["inputs"];
+        let seed = |key: &str| inputs[key].as_u64().unwrap();
+
+        // 1. mHC real weights: layer 0 attention + layer 3 FFN.
+        let stack = uniform_vec(seed("mhc_attn_stack_seed"), 4 * cfg.n_embd, 0.5);
+        let (attn_in, plan) = hc_prepare(
+            &gguf,
+            &cfg,
+            "blk.0.hc_attn_fn.weight",
+            &weights.hc[0].attn_base,
+            &weights.hc[0].attn_scale,
+            &weights.attn_norm[0],
+            &stack,
+        )
+        .unwrap();
+        let comb: Vec<f32> = plan.comb.iter().flatten().copied().collect();
+        assert_close(
+            "mhc_attn.post",
+            &plan.post,
+            &f32s(&expected["mhc_attn"]["post"]),
+        );
+        assert_close("mhc_attn.comb", &comb, &f32s(&expected["mhc_attn"]["comb"]));
+        assert_close(
+            "mhc_attn.in",
+            &attn_in,
+            &f32s(&expected["mhc_attn"]["attn_in"]),
+        );
+
+        let stack3 = uniform_vec(seed("hc_ffn_stack_seed"), 4 * cfg.n_embd, 0.5);
+        let (ffn_in, plan3) = hc_prepare(
+            &gguf,
+            &cfg,
+            "blk.3.hc_ffn_fn.weight",
+            &weights.hc[3].ffn_base,
+            &weights.hc[3].ffn_scale,
+            &weights.ffn_norm[3],
+            &stack3,
+        )
+        .unwrap();
+        let comb3: Vec<f32> = plan3.comb.iter().flatten().copied().collect();
+        assert_close(
+            "hc_ffn.post",
+            &plan3.post,
+            &f32s(&expected["hc_ffn"]["post"]),
+        );
+        assert_close("hc_ffn.comb", &comb3, &f32s(&expected["hc_ffn"]["comb"]));
+        assert_close("hc_ffn.in", &ffn_in, &f32s(&expected["hc_ffn"]["ffn_in"]));
+
+        // 2. KDA layer 0 sequential (4 tokens; compare t0 and t3).
+        let kda_x = uniform_vec(seed("kda_x_seed"), 4 * cfg.n_embd, 0.4);
+        let mut slot = SlotState::new(&cfg);
+        let mut kda_out = Vec::with_capacity(4);
+        for t in 0..4 {
+            kda_out.push(
+                kda_layer(
+                    &gguf,
+                    &cfg,
+                    weights.kda[0].as_ref().unwrap(),
+                    0,
+                    &kda_x[t * cfg.n_embd..(t + 1) * cfg.n_embd],
+                    slot.kda[0].as_mut().unwrap(),
+                )
+                .unwrap(),
+            );
+        }
+        assert_close("kda.out_t0", &kda_out[0], &f32s(&expected["kda"]["out_t0"]));
+        assert_close("kda.out_t3", &kda_out[3], &f32s(&expected["kda"]["out_t3"]));
+
+        // 3. MLA layer 3 default geometry (6 tokens; t3 complete group, t5
+        // complete group + 2-token tail).
+        let mla_x = uniform_vec(seed("mla_x_seed"), 6 * cfg.n_embd, 0.5);
+        let mut slot = SlotState::new(&cfg);
+        let mut mla_out = Vec::with_capacity(6);
+        for t in 0..6 {
+            mla_out.push(
+                mla_layer(
+                    &gguf,
+                    &cfg,
+                    weights.mla[3].as_ref().unwrap(),
+                    3,
+                    &mla_x[t * cfg.n_embd..(t + 1) * cfg.n_embd],
+                    t,
+                    slot.mla[3].as_mut().unwrap(),
+                )
+                .unwrap(),
+            );
+        }
+        assert_close("mla.out_t3", &mla_out[3], &f32s(&expected["mla"]["out_t3"]));
+        assert_close("mla.out_t5", &mla_out[5], &f32s(&expected["mla"]["out_t5"]));
+
+        // 4. Sparse indexer probe with real layer-3 weights: lower the runtime
+        // top-k budget to 2 groups (top_k 8) and run 12 tokens so at position
+        // 11 three complete groups compete and only the best two survive.
+        let mut sparse_cfg = cfg.clone();
+        sparse_cfg.indexer.top_k = expected["sparse_mla"]["index_topk"].as_u64().unwrap() as usize;
+        assert_eq!(sparse_cfg.indexer_group_budget(), 2);
+        let sparse_tokens = expected["sparse_mla"]["tokens"].as_u64().unwrap() as usize;
+        assert_eq!(sparse_tokens, 12);
+        let sparse_x = uniform_vec(seed("sparse_x_seed"), sparse_tokens * cfg.n_embd, 0.5);
+        let mut slot = SlotState::new(&sparse_cfg);
+        let mut sparse_last = Vec::new();
+        for t in 0..sparse_tokens {
+            let y = mla_layer(
+                &gguf,
+                &sparse_cfg,
+                weights.mla[3].as_ref().unwrap(),
+                3,
+                &sparse_x[t * cfg.n_embd..(t + 1) * cfg.n_embd],
+                t,
+                slot.mla[3].as_mut().unwrap(),
+            )
+            .unwrap();
+            if t + 1 == sparse_tokens {
+                sparse_last = y;
+            }
+        }
+        assert_close(
+            "sparse_mla.out_t11",
+            &sparse_last,
+            &f32s(&expected["sparse_mla"]["out_t11"]),
+        );
+        let mut idx_slot = SlotState::new(&sparse_cfg);
+        let want_attended = expected["sparse_mla"]["attended"].as_array().unwrap();
+        assert_eq!(want_attended.len(), sparse_tokens);
+        for t in 0..sparse_tokens {
+            let xt = &sparse_x[t * cfg.n_embd..(t + 1) * cfg.n_embd];
+            let q_resid =
+                mla_q_resid(&gguf, &sparse_cfg, weights.mla[3].as_ref().unwrap(), 3, xt).unwrap();
+            let attended = mla_indexer_attended(
+                &gguf,
+                &sparse_cfg,
+                weights.mla[3].as_ref().unwrap(),
+                3,
+                xt,
+                &q_resid,
+                idx_slot.mla[3].as_mut().unwrap(),
+            )
+            .unwrap();
+            let want: Vec<usize> = expert_ids(&want_attended[t])
+                .into_iter()
+                .map(|v| v as usize)
+                .collect();
+            assert_eq!(attended, want, "sparse indexer attended positions at t={t}");
+        }
+        assert_eq!(
+            expert_ids(&want_attended[sparse_tokens - 1]),
+            vec![0, 1, 2, 3, 4, 5, 6, 7],
+            "position 11 must drop the third group (tokens 8..11)"
+        );
+        eprintln!(
+            "glm5 parity sparse indexer: 12/12 attended-position sets match; pos11 selected [0..7]"
+        );
+
+        // 5. MoE layer 3: router logits/top-8/weights + real expert rows + shared.
+        let moe_x = uniform_vec(seed("moe_x_seed"), cfg.n_embd, 0.5);
+        let gate_view = mat_view(&gguf, "blk.3.ffn_gate_inp.weight").unwrap();
+        let mut router_logits = vec![0.0f32; cfg.moe.experts];
+        matvec_view(&gate_view, 0, &moe_x, &mut router_logits).unwrap();
+        assert_close(
+            "moe.router_logits",
+            &router_logits,
+            &f32s(&expected["moe"]["router_logits"]),
+        );
+        let bias = weights.router_bias[3].as_ref().unwrap();
+        let (top_idx, top_w) = moe_route(
+            &router_logits,
+            bias,
+            cfg.moe.used,
+            cfg.moe.scale,
+            cfg.moe.weights_norm,
+        );
+        let mut actual_pairs: Vec<(usize, f32)> =
+            top_idx.iter().copied().zip(top_w.iter().copied()).collect();
+        actual_pairs.sort_unstable_by_key(|(e, _)| *e);
+        let want_pairs = expected["moe"]["router_pairs"].as_array().unwrap();
+        assert_eq!(actual_pairs.len(), want_pairs.len());
+        for (i, pair) in want_pairs.iter().enumerate() {
+            let want_e = pair[0].as_u64().unwrap() as usize;
+            let want_w = pair[1].as_f64().unwrap() as f32;
+            assert_eq!(actual_pairs[i].0, want_e, "router pair {i} expert id");
+            assert_scalar_close(
+                &format!("moe.router_pair[{i}].weight"),
+                actual_pairs[i].1,
+                want_w,
+            );
+        }
+        let moe_out = moe_layer(&gguf, &cfg, &weights, 3, &moe_x).unwrap();
+        assert_close("moe.out", &moe_out, &f32s(&expected["moe"]["out"]));
+
+        // 6. Dense clamped SwiGLU layer 0.
+        let dense_out = dense_mlp(&gguf, &cfg, 0, &moe_x).unwrap();
+        assert_close("dense.out", &dense_out, &f32s(&expected["dense"]["out"]));
+
+        // 7. Final output RMSNorm and untied output head.
+        let head_x = uniform_vec(seed("head_x_seed"), cfg.n_embd, 0.5);
+        let mut head_in = vec![0.0f32; cfg.n_embd];
+        rms_norm(&head_x, &weights.output_norm, cfg.rms_eps, &mut head_in);
+        assert_close("head.norm", &head_in, &f32s(&expected["head"]["norm_in"]));
+        let view = mat_view(&gguf, "output.weight").unwrap();
+        let mut logits = vec![0.0f32; cfg.n_vocab];
+        matvec_view(&view, 0, &head_in, &mut logits).unwrap();
+        let want_top = expected["head"]["top20"].as_array().unwrap();
+        let mut actual_top = top_k_indices(&logits, want_top.len());
+        let actual_ids: Vec<u32> = actual_top.iter().map(|&i| i as u32).collect();
+        let want_ids: Vec<u32> = want_top
+            .iter()
+            .map(|pair| pair[0].as_u64().unwrap() as u32)
+            .collect();
+        assert_eq!(actual_ids, want_ids, "head top-20 token ids");
+        let actual_top_logits: Vec<f32> = actual_top.iter().map(|&i| logits[i]).collect();
+        let want_top_logits: Vec<f32> = want_top
+            .iter()
+            .map(|pair| pair[1].as_f64().unwrap() as f32)
+            .collect();
+        assert_close("head.top20_logits", &actual_top_logits, &want_top_logits);
+        actual_top.clear();
+        let samples = expected["head"]["samples"].as_array().unwrap();
+        let want_sample_logits: Vec<f32> = samples
+            .iter()
+            .map(|pair| pair[1].as_f64().unwrap() as f32)
+            .collect();
+        let actual_sample_logits: Vec<f32> = samples
+            .iter()
+            .map(|pair| logits[pair[0].as_u64().unwrap() as usize])
+            .collect();
+        assert_close(
+            "head.sampled_logits",
+            &actual_sample_logits,
+            &want_sample_logits,
+        );
     }
 }

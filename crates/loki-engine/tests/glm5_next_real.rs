@@ -15,7 +15,7 @@ use loki_engine::glm5_next::config::Glm5NextConfig;
 use loki_engine::glm5_next::Glm5NextRunner;
 use loki_engine::sampler::SamplingParams;
 use loki_engine::speculative::SpeculativeMode;
-use loki_engine::EngineError;
+use loki_engine::{EngineError, LogprobsConfig};
 use loki_gguf::GgufFile;
 
 fn model_path(test: &str) -> Option<PathBuf> {
@@ -189,6 +189,7 @@ fn glm5_real_config_and_tensor_inventory_validate() {
     let runner = Glm5NextRunner::new(std::sync::Arc::new(gguf), cfg.clone(), 32).unwrap();
     assert_eq!(runner.capacity(), 32);
     assert_eq!(runner.kv_type_label(), "f32");
+    assert_eq!(runner.kv_type(), KvCacheType::F32);
     assert_eq!(runner.kv_bytes(), runner.state_bytes_at(32));
     assert_eq!(
         runner.state_bytes_at(8192),
@@ -495,24 +496,66 @@ fn glm5_real_short_cpu_generation_smoke() {
             context_size: Some(32),
             device: Device::Cpu,
             gpu_layers: GpuLayers::Fixed(0),
-            prompt_cache: false,
+            prompt_cache: true,
             ..EngineOptions::default()
         },
     )
     .unwrap();
-    let req = GenerateRequest::new("Hi", SamplingParams::greedy(1));
+    // Raw "Hi" is one token (13041). Without the model's `[gMASK]<sop>` chat
+    // prefix the model's overwhelming top prediction is the missing start
+    // marker `[gMASK]` (154822, logprob ~ -0.000108, p ~ 0.99989) rather than
+    // a continuation; this is real checkpoint behavior, and the proper chat
+    // template prompt uses the assistant/think-open tokens and generates "The user".
+    let mut req = GenerateRequest::new("Hi", SamplingParams::greedy(1));
+    req.parse_reasoning = false;
+    req.logprobs = Some(LogprobsConfig { top: 3 });
     let output = engine.generate_text(&req).expect("real CPU forward smoke");
+    assert_eq!(output.stats.prompt_tokens, 1);
     assert_eq!(output.stats.completion_tokens, 1);
     assert_eq!(
         output.stats.finish_reason,
         loki_engine::FinishReason::Length
     );
+    assert_eq!(output.tokens, vec![154_822], "verified greedy token id");
+    assert_eq!(output.content, "[gMASK]");
+    assert_eq!(output.token_logprobs.len(), 1);
+    let entry = &output.token_logprobs[0];
+    assert_eq!(entry.token_id, 154_822);
+    let top_ids: Vec<u32> = entry.top.iter().map(|t| t.token_id).collect();
+    assert_eq!(
+        top_ids,
+        vec![154_822, 315, 304],
+        "verified top-3 ranking for raw Hi"
+    );
     assert!(
-        !output.content.is_empty(),
-        "generated token text must be emitted"
+        entry.top[0].logprob > -0.01 && entry.top[0].logprob <= 0.0,
+        "expected near-certain [gMASK] probability, got {}",
+        entry.top[0].logprob
+    );
+    // Slot snapshots are rejected cleanly for the f32 glm5-next cache (no
+    // partial snapshot file is left behind).
+    let snap_path = std::env::temp_dir().join(format!(
+        "loki_glm5_snapshot_reject_{}.bin",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&snap_path);
+    match engine.save_slot_to(0, &snap_path) {
+        Err(EngineError::UnsupportedFeature(msg)) => {
+            assert!(msg.contains("glm5-next slot snapshots"), "{msg}");
+        }
+        other => panic!("expected unsupported glm5-next slot snapshot, got {other:?}"),
+    }
+    assert!(
+        !snap_path.exists(),
+        "rejected snapshot must not write a file"
     );
     eprintln!(
-        "glm5-next real smoke: prompt {} tok in {:.1} ms, generated {:?}",
-        output.stats.prompt_tokens, output.stats.prompt_ms, output.content
+        "glm5-next real smoke: prompt {} tok in {:.1} ms, tokens {:?}, content {:?}, top3 {:?} logprob {:.6}",
+        output.stats.prompt_tokens,
+        output.stats.prompt_ms,
+        output.tokens,
+        output.content,
+        top_ids,
+        entry.logprob
     );
 }

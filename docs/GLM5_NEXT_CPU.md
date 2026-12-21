@@ -14,14 +14,14 @@ silently ignoring them. Block 45 (the NextN/MTP block) is validated but never ex
 | Item | Value |
 |---|---|
 | Checkpoint geometry | hidden 4,096, vocab 154,880, context 1,048,576, RMS epsilon 1e-5, LayerNorm epsilon 1e-6 |
-| Blocks | 46 total: 45 text layers (0..44) + NextN/MTP block 45 (29 tensors, validated, not executed) |
+| Blocks | 46 total in the reference checkpoint: 45 text layers (0..44) + optional NextN/MTP block 45 (29 tensors, validated, not executed); text-only conversions may omit block 45 (`block_count = 45`, `nextn_predict_layers = 0`) |
 | Text mixer schedule | 34 KDA layers (layers `i % 4 != 3`) + 11 NoPE MLA/DSA layers at 3, 7, 11, ..., 43 |
 | KDA | 64 heads x 128 dims (= 8,192 projection width), depthwise causal conv kernel 4, gate lower bound -5.0 |
 | MLA | 64 query heads, `q_lora_rank` 1,536, `kv_lora_rank` 512, `qk_nope_head_dim` 256, `v_head_dim` 256, no positional rotation (`rope.dimension_count = 0`) |
 | Indexer | 32 heads x 128 dims, key pool 4 tokens per group, `top_k` 2,048 tokens = 512 complete groups, unfinished tail always selected outside the budget |
 | mHC hyper-connections | 4 residual streams (width 16,384), 24 projection outputs (4 pre + 4 post + 16 comb), Sinkhorn 20 iterations, epsilon 1e-6 |
 | Dense MLP | layers 0..2, width 12,288, clamped SwiGLU (`swiglu_clamp_exp`) |
-| MoE | layers 3..44 (and validated block 45): 288 routed experts, top-8, expert width 2,048, one shared expert width 2,048, sigmoid gating, unbiased-score weights normalized + scaled by 2.5, expert-group count 1, expert weight scale 2.5, clamp tables `swiglu_clamp_exp` / `swiglu_clamp_shexp` (46 entries each) |
+| MoE | layers 3..44 (and validated block 45): 288 routed experts, top-8, expert width 2,048, one shared expert width 2,048, sigmoid gating, unbiased-score weights normalized + scaled by 2.5, expert-group count 1, expert weight scale 2.5, clamp tables `swiglu_clamp_exp` / `swiglu_clamp_shexp` (`block_count` entries each: 46 reference / 45 text-only) |
 | Tokenizer | GPT-2 byte-level BPE, `tokenizer.ggml.pre = glm4`, 154,880 tokens; eos/pad/unk 154,820, bos 154,822, eot 154,827, eom 154,829; chat template 10,648 bytes |
 | Quantization observed | F32, Q8_0, Q6_K, Q4_K, Q3_K, IQ4_XS, IQ3_XXS for the text matrices; F32/Router/norm/conv tensors are F32-only |
 
@@ -33,13 +33,15 @@ and `general.quantization_version` (must be 2 when present) are validated; other
 namespaces (sampling/license/quantizer/split keys) are ignored. Any unknown `glm5-next.*` key is
 rejected because it may affect geometry or semantics. Geometry checks include:
 
-- `block_count = 46`, `nextn_predict_layers = 1` (text layers 45, MTP block 45), `embedding_length
-  = 4096`, `feed_forward_length = 12288`, `vocab_size = 154880`, `context_length = 1048576`;
+- `block_count = 45 + nextn_predict_layers` with `nextn_predict_layers` limited to `0` (45 text
+  blocks, no MTP tensors) or `1` (46 blocks including MTP block 45), `embedding_length = 4096`,
+  `feed_forward_length = 12288`, `vocab_size = 154880`, `context_length = 1048576`;
 - `attention.head_count = 64`, `q_lora_rank = 1536`, `kv_lora_rank = 512`, `key_length = 512`,
   `value_length = 512`, `key_length_mla = 256`, `value_length_mla = 256`,
   `rope.dimension_count = 0` (NoPE);
-- `attention.head_count_kv` (length 46) must be exactly 1 at `[3, 7, 11, 15, 19, 23, 27, 31, 35,
-  39, 43, 45]` and 0 elsewhere (KDA = 0, MLA = 1);
+- `attention.head_count_kv` (length `block_count`) must be exactly 1 at MLA slots (`3, 7, 11, 15,
+  19, 23, 27, 31, 35, 39, 43`, plus block 45 when `nextn_predict_layers = 1`) and 0 at KDA slots
+  (KDA = 0, MLA = 1);
 - `layer_norm_rms_epsilon` 1e-5 and `layer_norm_epsilon` 1e-6 (within float tolerance);
 - `kda.head_dim = 128`, `ssm.conv_kernel = 4`, `kda.gate_lower_bound` finite and negative;
 - `attention.indexer.head_count = 32`, `key_length = 128`, `top_k = 2048`, `kpool = 4`,
@@ -49,7 +51,8 @@ rejected because it may affect geometry or semantics. Geometry checks include:
   `expert_shared_feed_forward_length = 2048`, `expert_shared_count = 1`,
   `leading_dense_block_count = 3`, `expert_group_count = 1`, `expert_group_used_count = 1`,
   `expert_gating_func = 2` (sigmoid), `expert_weights_scale = 2.5`, `expert_weights_norm = true`,
-  `swiglu_clamp_exp` / `swiglu_clamp_shexp` arrays of 46 finite positive numbers;
+  `swiglu_clamp_exp` / `swiglu_clamp_shexp` arrays of `block_count` (46) finite positive numbers
+  (45 entries when `nextn_predict_layers = 0`);
 - tokenizer `model = gpt2`, `pre = glm4`, tokens/token_type lengths 154,880, non-empty merges,
   the expected control tokens at ids 154,820..154,842 (including the open/close reasoning tags
   at 154,841/154,842), the expected special token ids, absent/false `add_bos_token`/`add_eos_token`/
@@ -57,7 +60,8 @@ rejected because it may affect geometry or semantics. Geometry checks include:
 
 ### Tensor inventory
 
-The exact expected inventory has **1,412 tensors**:
+The exact expected inventory has **1,412 tensors** for the 46-block checkpoint (the text-only
+45-block conversion has **1,383**, dropping the 29 NextN/MTP tensors):
 
 | Group | Count |
 |---|---:|
@@ -180,15 +184,17 @@ produces the golden ids `[154822, 154824, 154826, 25062, 287, 29905, 371, 25, 74
 13041, 11, 220, 17, 10, 17, 30, 154828, 154841]`, matching an independent reference GPT-2 BPE +
 `glm4` regex oracle.
 
-The embedded 10,648-byte chat template uses `{% break %}` and Python string/dict methods
-(`strip`, `items`, `tojson(ensure_ascii=False)`) that generic Jinja engines do not provide, so
-`loki-engine` renders the GLM layout natively when the template markers are present. It supports
+The embedded 10,648-byte chat template calls Python string/dict methods
+(`str.strip`, `dict.items`, `tojson(ensure_ascii=False)`) that minijinja's value model does not
+provide, so `loki-engine` renders the GLM layout natively when the template markers are present.
+(`loop_controls` is enabled and supplies `{% break %}`; it is not a blocker for generic templates.)
+It supports
 `reasoning_effort` (`low`, `high`, default `max`, capitalized in the reasoning-effort system
 header), `clear_thinking`, system/user/assistant/tool messages, `<think>`/`</think>` assistant
 reasoning, tool definitions (omitting `defer_loading`/`strict` keys, skipping deferred tools),
 `<tool_call>` arguments with JSON values, grouped `<|observation|>` tool results and
 deterministic reordering of tool results to the preceding assistant tool-call order when ids
-match uniquely. The generation prompt ends with `<|assistant|><think>`; a 14-case golden suite
+match uniquely. The generation prompt ends with `<|assistant|><think>`; a 15-case golden suite
 matches Python Jinja (+ `loopcontrols`, `json.dumps`-based `tojson`) byte-for-byte. For generic
 templates, `render_chat_template` now enables minijinja `loop_controls` and installs a
 Python-`json.dumps`-compatible `tojson` filter (`ensure_ascii`, `sort_keys`, `separators`,
@@ -206,7 +212,8 @@ native renderer; the reference template would raise on those inputs.
 
 - `Engine::load` probes `general.architecture = glm5-next`, validates options, metadata and
   tensors, registers the extra stop tokens, and creates `Glm5NextRunner` slots with backend label
-  `cpu (glm5-next)` and `ModelInfo.kv_type = "f32"`. `ModelInfo.glm5_next` carries the summary
+  `cpu (glm5-next)` and `ModelInfo.kv_type = "f32"` (`Glm5NextRunner::kv_type()` returns
+  `KvCacheType::F32`). `ModelInfo.glm5_next` carries the summary
   (hidden/vocab, text layers, KDA/MLA/dense/MoE layer counts, nextn blocks, experts/top-k/shared,
   KDA heads/dims, MLA heads/LoRA/head dims, indexer heads/top-k/kpool, mHC streams, context
   length). `ModelInfo.warnings` notes that the validated NextN/MTP block is skipped.
@@ -240,16 +247,24 @@ and indexer group vectors grow on push and are never preallocated to the configu
 
 ## Verification
 
-Workspace totals with this backend: `cargo test --workspace` = **799 passed, 0 failed, 2
-ignored** (797 unit/integration + 2 `loki-io` doctests), and the no-adapter run passes the same
-799 tests with 108 skip lines. `cargo fmt --all -- --check` is clean, `cargo check --workspace
+Workspace totals: `cargo test --workspace` = **838 passed, 0 failed, 2 ignored** (836
+unit/integration + 2 `loki-io` doctests; RTX 4080 zero skips), and the no-adapter run passes the
+same 838 tests with **113 skip lines** (107 baseline GPU/env + 6 new env-gated GLM skips: 5
+`tests/glm5_next_real.rs` tests + 1 `glm5_real_weight_parity` lib unit test). Breakdown:
+`loki-formats` 89, `loki-cli` 24 (15 lib + 9 `formats_cli`), `loki-engine` 478 passed + 1 ignored
+(415 lib + 1 ignored helper, 15 `formats`, 15 `mimo2`, 7 `qwen4exp`, 6 `glm5_next`, 6
+`glm5_next_config`, 9 `glm5_next_ops`, 5 `glm5_next_real`), `loki-gguf` 101 passed + 1 ignored
+helper (89 lib + 1 `simd_env` + 11 `split`), `loki-tokenizer` 10, `loki-registry` 4, `loki-serve`
+56, `loki-io` 74 + 2 doctests. `cargo fmt --all -- --check` is clean, `cargo check --workspace
 --all-targets` / `cargo check -p loki-engine --features fixtures --all-targets` report zero
 warnings, and release `loki-cli` + `loki-engine --features fixtures --examples` builds succeed.
 
 CPU-only synthetic tests (always run):
 
-- `tests/glm5_next_config.rs` (5 tests): accepts real-shaped metadata and checks all summary /
-  `ModelConfig` values plus the 1,412-tensor count formula; rejects missing required keys, unknown
+- `tests/glm5_next_config.rs` (6 tests): accepts real-shaped metadata and checks all summary /
+  `ModelConfig` values plus the 1,412-tensor count formula; accepts a text-only 45-block
+  conversion (`block_count = 45`, `nextn_predict_layers = 0`, 45-entry KV/clamp tables, 1,383
+  expected tensors) and rejects inconsistent combinations; rejects missing required keys, unknown
   `glm5-next.*` keys, geometry/schedule/clamp/expert/tokenizer mutations and wrong layer mixer
   schedules; validates the 117-tensor tiny inventory and rejects missing/extra/wrong-shape
   tensors, F32-rule violations (norm, convolution, router), block-size-incompatible matrix
@@ -269,11 +284,37 @@ CPU-only synthetic tests (always run):
   for all 10 tokens, 4 autoregressive greedy steps, batch prefill, reset/rewind replay, position
   and capacity errors, and identical results when opened from the model directory, shard 1 or
   shard 2 of a synthetic 2-shard split GGUF (shard 1 metadata-only). Logits match within `1e-4`.
-  Also includes the 14-case chat-template golden suite matching Python Jinja renders byte-for-byte
+  Also includes the 15-case chat-template golden suite matching Python Jinja renders byte-for-byte
   and the `ThinkParser` initial-reasoning test.
 - `loki-tokenizer` adds `glm4` pre-tokenizer tests (digit groups of at most three, combining
   marks separated, atomic template/special tokens).
 - `loki-cli` adds a CPU-only guard test rejecting explicit GPU layer requests for `glm5-next`.
+- **Real-weight parity (`glm5_real_weight_parity` unit test in
+  `src/glm5_next/runner.rs`, env-gated by `LOKI_GLM5_MODEL`; pinned
+  `tests/fixtures/glm5_next/real_weight_parity.json`, 756 KB)**: independent PyTorch/transformers
+  5.27.1 reference math on real dequantized UD-Q3_K_XL weights (tolerance `5e-5 *
+  max(1, |expected|)`):
+  - mHC layer-0 attention and layer-3 FFN: post/comb/input RMSNorm max abs `8.94e-8` /
+    `2.10e-9` (layer 0) and `1.79e-7` / `9.31e-10` (layer 3), normalized collapsed input max abs
+    `7.45e-8` / `3.58e-7`, rel L2 `2.37e-7` / `3.11e-7`.
+  - KDA layer 0 (4 tokens, real `attn_q/k/v`, conv `q|k|v` tap layout, `ssm_a`, `f/g` projections,
+    deltas, gated norm): t0 max abs `5.36e-9`, t3 max abs `6.52e-9`, rel L2 `7.04e-7`.
+  - NoPE MLA layer 3 (6 tokens, q/kv LoRA norms, `attn_k_b`/`attn_v_b` head transposes,
+    absorption vs reference expansion): t3 max abs `1.03e-6`, t5 max abs `1.88e-6`, rel L2
+    `1.31e-6`.
+  - Sparse indexer on real layer-3 weights with runtime `index_topk` lowered to 8 (2-group
+    budget) over 12 tokens: all 12 attended-position sets match the reference; at position 11
+    (three complete groups) the top two groups are selected, positions `[0..7]`, dropping tokens
+    8-11 and matching sparse-attention output (max abs `5.07e-7`, rel L2 `6.80e-7`).
+  - MoE layer 3: real router logits max abs `1.61e-6`; top-8 expert ids/weights identical (all 8
+    weight diffs <= `5.96e-8`); full routed+shared MoE output using the 8 selected real expert
+    rows max abs `2.57e-7`, rel L2 `8.67e-7`. Dense layer-0 clamped MLP max abs `8.35e-7`.
+  - Final RMSNorm max abs `4.77e-7`; full 154,880-vocab output head logits max abs `8.58e-6`,
+    mean abs `8.37e-7`, rel L2 `5.29e-7`; top-20 token ids identical; sampled logits max abs
+    `1.91e-6`.
+  - All blueprint layout unknowns (`conv q|k|v` concatenation/tap order, `ssm_a` sign,
+    `attn_k_b`/`attn_v_b` transposes/absorption, expert-major rows, mHC `fn/base/scale` split)
+    were confirmed against real weights; no runner layout correction was required.
 
 Real-checkpoint tests in `tests/glm5_next_real.rs` run only when `LOKI_GLM5_MODEL` points to a
 split shard or the split directory (otherwise they print skip lines and return; the default
@@ -286,20 +327,36 @@ workspace run stays self-contained):
 - Metadata/tensor validation on the real split checkpoint, block counts (3 global, 26/26/26,
   31/31/31, 29 for MTP block 45 with no mHC tensors), storage-type spot checks, and state byte
   estimates.
-- Real tokenizer goldens (R1 prompt ids, digit grouping, Unicode text round-trips), all 14 chat
+- Real tokenizer goldens (R1 prompt ids, digit grouping, Unicode text round-trips), all 15 chat
   golden renders with the embedded 10,648-byte template, stop-token registration
   `[154820, 154827, 154829]`, `Engine::load` `ModelInfo` fields, summary equality, `kv_type =
   "f32"`, `kv_cache_bytes` 153,444,352 at capacity 32 and 348,762,112 at 8,192, and the MTP
   warning.
 - Deferred-option rejection for 13 option variants plus acceptance of `GpuLayers::Fixed(0)` and
-  the default `Device::Auto`/`GpuLayers::All` dispatch.
-- Heavy real forward smoke (`LOKI_GLM5_RUN_SMOKE=1`): loads the model, runs one raw prompt token
-  and generates one greedy token, asserting one completed token and finish-by-length.
+  the default `Device::Auto`/`GpuLayers::All` dispatch; slot snapshot save via
+  `Engine::save_slot_to` returns `UnsupportedFeature("glm5-next slot snapshots are not
+  implemented on the CPU backend")` and leaves no snapshot file behind.
+- Heavy real forward smoke (`LOKI_GLM5_RUN_SMOKE=1`): loads the model, runs raw prompt `Hi`
+  (one token, 13041) with top-3 logprobs, asserts the verified greedy output `[154822]` =
+  `"[gMASK]"`, finish-by-length, top-3 token ids `[154822, 315, 304]` (`[gMASK]`, ` of`, ` in`)
+  and top-1 logprob > -0.01 (measured `-0.000108`).
+- `[gMASK]` diagnosis: raw `Hi` lacks the `[gMASK]<sop>` chat prefix, so the model's top-1
+  prediction is the start marker `[gMASK]` at p=0.999892 with the runner-up `" of"` at logprob
+  -15.709. Prefixing `[gMASK]` (tokens `[154822, 13041]`) gives top-1 `","` (11, logprob
+  -2.117); the proper R1 chat-template prompt (`Hi, 2+2?`, 19 ids ending `[154828,154841]`)
+  generates greedy tokens `[785, 1196, 374, 10156]` = `"The user is asking"` (first-token
+  logprob -0.0535; alternatives `</think>` -3.054, `"This"` -6.177), and a 24-token France chat
+  prompt (`What is the capital of France? Answer in one word.`) produces the same four-token
+  prefix (first-token logprob -0.0159). Raw `[gMASK]` output is therefore genuine model behavior
+  for a prompt format mismatch, not a layout/norm/tokenizer bug. Raw CLI/API prompts should
+  include the model's markers or use chat mode.
 
-Real-model numerical parity is not asserted against an external full-model run (the 137 GiB
-checkpoint cannot be materialized in float32 on the test machine); numerical parity is covered
-by the reference tiny-model and operator goldens above. The real-checkpoint checks are structural
-(metadata, tensor inventory, tokenizer, template, state/option paths) plus the forward smoke.
+The full 137.4 GiB checkpoint cannot be materialized in float32 on the test machine, so full-model
+reference logits are not computed; numerical parity is covered by the independent real-weight
+layer/head probes above, the reference tiny-model full-forward oracle and operator goldens.
+The real-checkpoint integration tests cover structural metadata/inventory/tokenizer/template/
+state/option paths plus the strengthened raw smoke; the pinned real-weight probe runs as an
+env-gated library unit test.
 
 ## Measured CPU performance
 
@@ -309,14 +366,17 @@ Measured on the development machine (Windows 11, Ryzen 9 7950X, 96 GiB DDR5, NVM
 | Run | Result |
 |---|---|
 | `loki inspect <part1>` (warm header-only) | ~0.15 s; `loki tokenize` (includes `Engine::load` config/tensor validation and runner weight-vector load) ~1.6 s in a debug test run / 0.28 s load in release |
-| Release `loki run --device cpu --gpu-layers 0 --ctx-size 32 --max-tokens 1 --prompt "Hi"` | 10.9 s wall total: 0.28 s load + 7,292 ms for one prompt token (7.29 s/token); generated token emitted, finish length |
+| Release `loki run --device cpu --gpu-layers 0 --ctx-size 32 --max-tokens 1 --prompt "Hi"` | 10.9 s wall total: 0.28 s load + 7,292 ms for one prompt token (7.29 s/token); generated token is `[gMASK]` (154,822); finish length (diagnostic repeats measured 23.8 s cold-ish raw prefill, 16.3 s for `[gMASK]` + `Hi`) |
 | Release chat run (system + user prompt, 17 prompt tokens, 2 generated tokens, ctx 32) | 60.6 s wall total: 53,399 ms prefill (3.14 s/token average; page cache warms as experts repeat) + 1,377 ms decode for 2 tokens (one forward + sampling) |
+| Diagnostic chat-template runs (release, ctx 64, thinking on, 4 greedy tokens) | R1 19-token prompt `Hi, 2+2?`: 81.9 s prefill in one run and 36.3 s in a warm repeat; France 24-token prompt (`What is the capital of France? Answer in one word.`): 18.4 s prefill; both generated `[785,1196,374,10156]` = `The user is asking` (reasoning prefix, truncated at 4 tokens) |
 
 The checkpoint is 137.4 GiB and reads are demand-paged from the mmap; each token touches several
 GB of routed expert weights, so timings depend strongly on OS page cache and storage speed. The
 first token after a cold cache is slower than warm-cache tokens; these are single run
 measurements, not a benchmark suite. Prefill is deliberately sequential in this phase (no chunked
-KDA prefill or grouped expert batching yet).
+KDA prefill or grouped expert batching yet). `[gMASK]` on raw `Hi` is expected model behavior
+for a prompt without the `[gMASK]<sop>` chat prefix (see the diagnosis in Verification), not a
+load/forward defect.
 
 ## Limits and deviations
 
@@ -330,4 +390,10 @@ KDA prefill or grouped expert batching yet).
 - `SlotState` has no placeholder MTP state field (unused because block 45 is never executed), and
   `kda_decay` accepts the configured gate lower bound explicitly instead of hardcoding -5.0.
 - The native chat renderer is selected by embedded-template markers and supports the template's
-  message/tool/reasoning features; generic templates still go through minijinja.
+  message/tool/reasoning features; generic templates still go through minijinja. Tool-call ids
+  are compared as Jinja-rendered strings (`id: 1` matches tool result id `"1"`); a truthy
+  non-object `function` or missing/non-string tool-call `name` is rejected like the reference
+  template. The renderer keeps two documented permissive extensions for OpenAI-style history:
+  `arguments` may be a JSON-object string (parsed), and missing/null `arguments` renders as no
+  arguments. JSON number formatting uses serde_json, so Python exponent spellings may differ
+  (`1e-7` vs Python's `1e-07`) while values are numerically equivalent.

@@ -37,8 +37,8 @@ pre-GGUF GGML and ONNX files (inspect-only).
 > explicit errors.
 
 **GGUF direct-load architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`,
-`mixtral`, `qwen4exp` (CPU backend) and `mimo2` (hybrid sliding-window/full-attention MoE, CPU
-backend, GGUF-only). `loki inspect` marks a GGUF file loadable when its architecture is in this
+`mixtral`, `qwen4exp` (CPU backend), `mimo2` (hybrid sliding-window/full-attention MoE, CPU
+backend, GGUF-only) and `glm5-next` (GLM-5.3-Flash, CPU backend, split GGUF shard sets). `loki inspect` marks a GGUF file loadable when its architecture is in this
 list, all tensor storage types are supported, and `tokenizer.ggml.tokens` is present.
 
 ## CLI overview
@@ -1116,9 +1116,12 @@ deferred work are in `docs/MIMO2_CPU.md`.
   `tests/glm5_next_real.rs` cover the `glm5-next` CPU backend: tiny reference-model logits/greedy
   parity (including a 2-shard split copy), operator goldens (mHC/KDA/MLA absorption/indexer/MoE/
   clamp), metadata and 1,412-tensor inventory validation (real-shaped metadata),
-  14 Python-Jinja chat-template goldens, `ThinkParser` initial reasoning, state size formulas,
+  15 Python-Jinja chat-template goldens, `ThinkParser` initial reasoning, state size formulas,
   real split-checkpoint inspect (`LOKI_GLM5_MODEL`), real tokenizer ids and template goldens,
-  deferred-option rejection and the gated real forward smoke (`LOKI_GLM5_RUN_SMOKE=1`).
+  deferred-option rejection, independent real-weight parity pinned in
+  `tests/fixtures/glm5_next/real_weight_parity.json` (`glm5_real_weight_parity` unit test) and
+  the strengthened gated real forward smoke (`LOKI_GLM5_RUN_SMOKE=1`, asserts verified greedy
+  token ids/top-k; raw `Hi` yields `[gMASK]` while chat prompts generate `The user is asking`).
 - `crates/loki-cli/tests/formats_cli.rs`: `loki inspect` (JSON/human, GGUF/SafeTensors/PyTorch
   `.bin`/HF dirs/legacy GGML/ONNX/TFLite metadata), `loki info`, `loki tokenize`, `loki run` on
   SafeTensors and PyTorch `.bin` directories with stdout parity against the equivalent GGUF,
