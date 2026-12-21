@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use loki_gguf::quant_convert::encode_f32;
 use loki_gguf::{f32_to_f16, GgmlType, GgufBuilder, GgufError, GgufFile, SplitShardName, Value};
@@ -775,6 +776,193 @@ fn split_gguf_can_be_requantized_into_single_file() {
         assert_eq!(
             requant.tensor_f32(name).unwrap().len(),
             single.tensor_f32(name).unwrap().len(),
+            "{name}"
+        );
+    }
+}
+
+static CWD_LOCK: Mutex<()> = Mutex::new(());
+
+struct CwdGuard(PathBuf);
+
+impl Drop for CwdGuard {
+    fn drop(&mut self) {
+        let _ = std::env::set_current_dir(&self.0);
+    }
+}
+
+#[test]
+fn bare_relative_shard_filename_opens_from_inside_directory() {
+    let dir = TempDir::new("bare-relative");
+    let prefix = "bare-model";
+    let (paths, _) = build_split_fixture(dir.path(), prefix);
+    let _lock = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let original = std::env::current_dir().unwrap();
+    let _cwd = CwdGuard(original);
+    std::env::set_current_dir(dir.path()).unwrap();
+
+    let part1 = SplitShardName::file_name_for(prefix, 0, 3);
+    let part2 = SplitShardName::file_name_for(prefix, 1, 3);
+    let part3 = SplitShardName::file_name_for(prefix, 2, 3);
+    let single = GgufFile::open("single.gguf").unwrap();
+    for name in [part1.as_str(), part2.as_str(), part3.as_str()] {
+        let gguf = GgufFile::open(name).unwrap_or_else(|e| panic!("open({name}): {e}"));
+        assert!(gguf.is_sharded(), "{name}");
+        assert_eq!(gguf.shards().len(), 3, "{name}");
+        assert_eq!(gguf.tensors().len(), 5, "{name}");
+        let file_names: Vec<&str> = gguf
+            .shards()
+            .iter()
+            .map(|s| s.path.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(
+            file_names,
+            vec![part1.as_str(), part2.as_str(), part3.as_str()]
+        );
+        assert_eq!(
+            gguf.tensor_f32("m").unwrap(),
+            single.tensor_f32("m").unwrap(),
+            "{name}"
+        );
+        assert_eq!(
+            gguf.tensor_bytes("q").unwrap(),
+            single.tensor_bytes("q").unwrap(),
+            "{name}"
+        );
+    }
+
+    // Directory open with a bare relative directory name also works, and a
+    // bare relative path reports bare missing shard names.
+    let dir_gguf = GgufFile::open(".").unwrap();
+    assert!(dir_gguf.is_sharded());
+    assert_eq!(dir_gguf.shards().len(), 3);
+    assert_eq!(fs::remove_file(&paths[1]).is_ok(), true);
+    let err = GgufFile::open(&part1).unwrap_err();
+    match &err {
+        GgufError::SplitMissingShard { missing, .. } => {
+            assert!(missing.contains(&part2), "{missing}");
+            assert!(missing.contains("shard 2/3"), "{missing}");
+            assert!(
+                !missing.contains(&dir.path().display().to_string()),
+                "{missing}"
+            );
+        }
+        other => panic!("expected SplitMissingShard, got {other:?}"),
+    }
+}
+
+#[test]
+fn directory_discovery_ignores_single_file_companions_and_flags_split_companions() {
+    let dir = TempDir::new("one-of-one");
+    let prefix = "main-model";
+    let (paths, single_path) = build_split_fixture(dir.path(), prefix);
+    let companion = dir.path().join("solo-00001-of-00001.gguf");
+    fs::copy(&single_path, &companion).unwrap();
+
+    // A 1-of-1 companion is an ordinary single-file GGUF, not a shard set.
+    let gguf = GgufFile::open(dir.path()).unwrap();
+    assert!(gguf.is_sharded());
+    assert_eq!(gguf.shards().len(), 3);
+    assert_eq!(gguf.shards()[0].path, paths[0]);
+    assert_eq!(gguf.tensors().len(), 5);
+    let solo = GgufFile::open(&companion).unwrap();
+    assert!(!solo.is_sharded());
+    assert!(solo.shards().is_empty());
+    assert_eq!(solo.tensors().len(), 5);
+    let sets = loki_gguf::split_shard_sets_in_dir(dir.path()).unwrap();
+    assert_eq!(sets.len(), 1);
+    assert_eq!((sets[0].total, sets[0].present), (3, 3));
+    assert_eq!(
+        loki_gguf::discover_split_shards_in_dir(dir.path())
+            .unwrap()
+            .unwrap(),
+        paths
+    );
+
+    // A directory with only a 1-of-1 name has no split shard set.
+    let solo_dir = TempDir::new("solo-only");
+    fs::copy(
+        &single_path,
+        solo_dir.path().join("solo-00001-of-00001.gguf"),
+    )
+    .unwrap();
+    assert!(loki_gguf::discover_split_shards_in_dir(solo_dir.path())
+        .unwrap()
+        .is_none());
+    assert!(matches!(
+        GgufFile::open(solo_dir.path()),
+        Err(GgufError::SplitDiscovery { .. })
+    ));
+    // Opening that single file directly still takes the contiguous path.
+    let solo = GgufFile::open(solo_dir.path().join("solo-00001-of-00001.gguf")).unwrap();
+    assert!(!solo.is_sharded());
+
+    // A split-named companion (e.g. a sharded mmproj) is a second shard set:
+    // directory open is ambiguous, while opening a shard of the main set works.
+    let mm1 = dir.path().join("mmproj-f16-00001-of-00002.gguf");
+    let mm2 = dir.path().join("mmproj-f16-00002-of-00002.gguf");
+    fs::write(&mm1, b"companion").unwrap();
+    fs::write(&mm2, b"companion").unwrap();
+    let err = GgufFile::open(dir.path()).unwrap_err();
+    match &err {
+        GgufError::SplitDiscovery { detail, .. } => {
+            assert!(
+                detail.contains("multiple split GGUF shard sets"),
+                "{detail}"
+            );
+            assert!(detail.contains("mmproj-f16"), "{detail}");
+        }
+        other => panic!("expected SplitDiscovery, got {other:?}"),
+    }
+    assert_eq!(GgufFile::open(&paths[0]).unwrap().shards().len(), 3);
+    fs::remove_file(&mm1).unwrap();
+    fs::remove_file(&mm2).unwrap();
+    assert!(GgufFile::open(dir.path()).is_ok());
+}
+
+#[test]
+fn case_variant_prefixes_form_one_shard_set() {
+    let dir = TempDir::new("case-prefix");
+    let defs = tensor_defs();
+    let total = 2u32;
+    let names = [
+        "Model-Q4-00001-of-00002.gguf",
+        "MODEL-Q4-00002-of-00002.gguf",
+    ];
+    for (i, name) in names.iter().enumerate() {
+        let mut b = GgufBuilder::new();
+        if i == 0 {
+            for (k, v) in global_metadata() {
+                b.add_metadata(k, v);
+            }
+        }
+        for (k, v) in split_meta(i as u64, total as u64, Some(defs.len() as u64)) {
+            b.add_metadata(k, v);
+        }
+        let targets: &[usize] = if i == 0 { &[0, 1, 2] } else { &[3, 4] };
+        for &t_idx in targets {
+            let t = &defs[t_idx];
+            b.add_tensor(t.name, &t.dims, t.ty, t.bytes.clone());
+        }
+        fs::write(dir.path().join(name), b.build().unwrap()).unwrap();
+    }
+    let gguf = GgufFile::open(dir.path()).unwrap_or_else(|e| panic!("dir open: {e}"));
+    assert!(gguf.is_sharded());
+    assert_eq!(gguf.shards().len(), 2);
+    assert_eq!(gguf.tensors().len(), 5);
+    assert_eq!(
+        gguf.shards().iter().map(|s| s.split_no).collect::<Vec<_>>(),
+        vec![0, 1]
+    );
+    for name in names {
+        let gguf =
+            GgufFile::open(dir.path().join(name)).unwrap_or_else(|e| panic!("open {name}: {e}"));
+        assert!(gguf.is_sharded(), "{name}");
+        assert_eq!(gguf.shards().len(), 2, "{name}");
+        assert_eq!(gguf.tensors().len(), 5, "{name}");
+        assert_eq!(
+            gguf.tensor_f32("m").unwrap(),
+            vec![-2.0, -1.0, 0.0, 1.0, 2.0, 3.0],
             "{name}"
         );
     }

@@ -1910,12 +1910,12 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (**764 unit/integration tests + 2 loki-io doctests = 766 passing test cases; 2 ignored
+Unit tests (**770 unit/integration tests + 2 loki-io doctests = 772 passing test cases; 2 ignored
 helpers; RTX 4080 zero skips; 103 GPU/env no-adapter skip lines** — split GGUF + multi-format counts:
-`loki-formats` 88 [22 lib unit tests + 4 `convert` + 16 `hf_mapping` + 10 `inspect` + 11
-`legacy_v3` + 9 `safetensors` + 6 `split_gguf` + 10 `torch_bin`], `loki-cli` 23 [14 lib + 9
+`loki-formats` 89 [22 lib unit tests + 4 `convert` + 16 `hf_mapping` + 10 `inspect` + 11
+`legacy_v3` + 9 `safetensors` + 7 `split_gguf` + 10 `torch_bin`], `loki-cli` 23 [14 lib + 9
 `formats_cli`], `loki-engine` 415 passed + 1 ignored [393 lib passed + 1 ignored helper, 15
-`formats`, 7 `qwen4exp`], `loki-gguf` 95 passed + 1 ignored helper [86 lib + 1 `simd_env` + 8
+`formats`, 7 `qwen4exp`], `loki-gguf` 100 passed + 1 ignored helper [88 lib + 1 `simd_env` + 11
 `split`], `loki-tokenizer`
 9, `loki-registry` 4, `loki-serve` 56, `loki-io` 74 + 2 doctests): the following historical
 baseline summary records the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,

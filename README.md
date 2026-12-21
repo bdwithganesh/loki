@@ -46,8 +46,9 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   the merged view unchanged; `loki inspect` reports merged tensor/dtype/byte totals plus the shard
   list, and `loki convert` merges a split shard set into a single canonical GGUF. Split
   checkpoints whose architecture has no adapter yet inspect cleanly with `loadable: false` and a
-  clear hint; shard directories ignore non-matching companions, download caches and
-  `*.incomplete` files.
+  clear hint; shard directories ignore non-matching companions (such as single-file `mmproj-*.gguf`),
+  1-of-1 single-file names, download caches and `*.incomplete` files, group prefixes
+  case-insensitively, and reject split-named companion shard sets as ambiguous.
 - **Multi-format loading (`loki-formats`):** Hugging Face **SafeTensors** and **PyTorch `.bin`**
   checkpoints — a single file, indexed shards, or a model directory with `config.json` + tokenizer
   files — load directly for `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe` and `mixtral` by
@@ -353,7 +354,7 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 764 unit/integration + 2 doctests = 766 tests (2 ignored helpers; real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (103 skip lines)
+cargo test --workspace          # 770 unit/integration + 2 doctests = 772 tests (2 ignored helpers; real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (103 skip lines)
 LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior
 cargo build --release -p loki-cli
 ```

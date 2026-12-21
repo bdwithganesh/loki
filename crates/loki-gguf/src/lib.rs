@@ -22,7 +22,7 @@ pub use quantize::{
 };
 pub use split::{
     dir_has_split_shards, discover_split_shards_in_dir, is_split_file_name, parse_split_file_name,
-    split_shard_path, SplitShardName,
+    split_shard_path, split_shard_sets_in_dir, SplitShardName, SplitShardSetInfo,
 };
 pub use stream::GgufStreamBuilder;
 

@@ -1829,6 +1829,75 @@ fn cli_split_gguf_inspect_run_info_tokenize_and_convert() {
     assert_eq!(qv["tensor_count"], 27);
     assert_eq!(qv["loadable"], true);
 
+    // Bare relative shard filenames from inside the shard directory (cwd):
+    // inspect, info, run and convert must all resolve siblings correctly.
+    let bare1 = paths[0].file_name().unwrap().to_str().unwrap().to_string();
+    let bare2 = paths[1].file_name().unwrap().to_str().unwrap().to_string();
+    let bare3 = paths[2].file_name().unwrap().to_str().unwrap().to_string();
+    let run_in_split_dir = |args: &[&str]| {
+        Command::new(loki_bin())
+            .current_dir(&split_dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run_in_split_dir(&["inspect", &bare1, "--json"]);
+    assert!(
+        out.status.success(),
+        "bare inspect failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bv: Json = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(bv["format"], "gguf");
+    assert_eq!(bv["container"], "gguf-sharded");
+    assert_eq!(bv["architecture"], "qwen2");
+    assert_eq!(bv["tensor_count"], 27);
+    assert_eq!(bv["total_tensor_bytes"], single_v["total_tensor_bytes"]);
+    assert_eq!(bv["shards"].as_array().unwrap().len(), 3);
+    let out = run_in_split_dir(&["--device", "cpu", "--gpu-layers", "0", "info", &bare2]);
+    assert!(
+        out.status.success(),
+        "bare info failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let biv: Json = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(biv["format"], "gguf");
+    assert_eq!(biv["file_bytes"], shard_bytes_sum);
+    let out = run_in_split_dir(&[
+        "--device",
+        "cpu",
+        "--gpu-layers",
+        "0",
+        "run",
+        &bare2,
+        "--prompt",
+        "hello",
+        "--max-tokens",
+        "4",
+        "--greedy",
+    ]);
+    assert!(
+        out.status.success(),
+        "bare run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), single_text);
+    let out = run_in_split_dir(&["convert", &bare3, "-o", "bare-merged.gguf"]);
+    assert!(
+        out.status.success(),
+        "bare convert failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Done in"));
+    let bare_merged = split_dir.join("bare-merged.gguf");
+    assert!(bare_merged.is_file());
+    let bmv: Json =
+        serde_json::from_slice(&run(&["inspect", bare_merged.to_str().unwrap(), "--json"]).stdout)
+            .unwrap();
+    assert_eq!(bmv["container"], "gguf");
+    assert_eq!(bmv["tensor_count"], 27);
+    fs::remove_file(&bare_merged).unwrap();
+
     // Missing shard: CLI inspect/run/convert report the missing shard name.
     fs::remove_file(&paths[1]).unwrap();
     for args in [

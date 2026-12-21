@@ -175,13 +175,21 @@ shard number and total shard count) and carry `split.no` (0-based shard index), 
 
 - **Discovery (`loki-gguf/src/split.rs`, `GgufFile::open`).** A single-file GGUF takes the
   unchanged contiguous path (byte-identical parsing, validation, errors and fingerprints). When
-  `split.count > 1` is present, opening any standard-named shard resolves its siblings by replacing
-  the `-NNNNN-of-MMMMM.gguf` suffix, sorted by shard index; a directory argument scans top-level
-  files for the shard set (ignoring non-matching companions such as `mmproj-*.gguf`, download
-  cache subdirectories and `*.incomplete` files) and picks the `split.no == 0` shard. Shards whose
-  filename does not follow the convention cannot resolve siblings and fail with
-  `SplitDiscovery`. Public helpers: `parse_split_file_name`, `is_split_file_name`,
-  `discover_split_shards_in_dir`, `dir_has_split_shards`, `split_shard_path`, `SplitShardName`.
+  `split.count > 1` is present, opening any standard-named shard — including a bare relative file
+  name from inside the shard directory — resolves its siblings by replacing the
+  `-NNNNN-of-MMMMM.gguf` suffix, sorted by shard index (actual scanned sibling names are used, so
+  case-variant prefixes on case-insensitive filesystems still resolve); a directory argument scans
+  top-level files for the multi-shard set and picks the `split.no == 0` shard. Prefixes are grouped
+  case-insensitively; two files mapping to the same `(prefix, total, shard index)` are rejected as
+  duplicate split shards. Non-matching companions (for example a single-file `mmproj-*.gguf`),
+  download cache subdirectories, `*.incomplete` files and `*-00001-of-00001.gguf` single-file names
+  (which open directly as ordinary contiguous GGUFs) are ignored. A split-named companion set (for
+  example `mmproj-*-00001-of-00002.gguf` + `-00002-of-00002.gguf`) is a second shard set: directory
+  open fails as ambiguous (`SplitDiscovery`, multiple sets) while opening a shard of either set
+  directly still works. Shards whose filename does not follow the convention cannot resolve
+  siblings and fail with `SplitDiscovery`. Public helpers: `parse_split_file_name`,
+  `is_split_file_name`, `discover_split_shards_in_dir`, `split_shard_sets_in_dir`,
+  `dir_has_split_shards`, `split_shard_path`, `SplitShardName`, `SplitShardSetInfo`.
 - **Validation.** Every expected shard `0..split.count-1` must exist exactly once; each shard's
   filename index, `split.no` and `split.count` must agree; `split.tensors.count` must be consistent
   across shards (optional when absent everywhere) and equal the merged tensor total; tensor names
@@ -220,7 +228,8 @@ shard number and total shard count) and carry `split.no` (0-based shard index), 
   auto-picked); once part 1 completed, the same inspect (directory, part 1 or part 2) reports 5
   shards, 1,188 tensors, 203,529,761,280 tensor bytes, 426.19B params, architecture
   `minimaxm31_sakura` and `loadable: false` with the unsupported-architecture hint (ignoring the
-  companion `mmproj-f16.gguf` and `.cache/` download directory).
+  single-file companion `mmproj-f16.gguf` and `.cache/` download directory; a split-named
+  projection companion would be treated as a second shard set).
   Architecture adapters for these models are still pending (inspect-only for now).
 - **Fingerprints.** For split GGUF, `Engine::load` uses the summed shard bytes as `file_bytes`,
   shard 0's merged metadata and the per-shard tensor layout (names, dims, types, offsets, sizes).
@@ -975,15 +984,17 @@ would also be rejected if the architecture checked out).
   per-shard shard info and backing ranges, missing shard (all names listed), duplicate tensor,
   split.count/split.no/split.tensors.count mismatches, optional tensors count, truncated/empty
   shard, extra/conflicting shard sets, non-standard names, split.count=1 and single-file
-  behavior unchanged, and split→single `quantize_gguf` stripping `split.*`.
+  behavior unchanged, and split→single `quantize_gguf` stripping `split.*`. Also covers bare relative shard names opened from inside the shard directory, 1-of-1 single-file companions being ignored, split-named companion sets flagged as ambiguous, case-variant shard prefixes grouping into one set, and duplicate normalized `(prefix,total,index)` rejection.
 - `crates/loki-formats/tests/split_gguf.rs`: split detection from parts/dir, inspect merged
   totals/dtypes/shards/loadable/hint (supported and unsupported `glm5-next`-style architecture),
   `open_model`/`architecture_of` parity, missing-shard errors, `convert_to_gguf` copy parity from
   part and directory (metadata without `split.*`, byte-identical output) plus `--quant q8_0`
   fallback/convert rules, single-GGUF rejection unchanged, and env-gated real-model inspect tests
   (`LOKI_GLM_SPLIT_PART1`/`LOKI_GLM_SPLIT_DIR`: 1,412 tensors, `glm5-next`, 4 shards,
-  `loadable: false`; `LOKI_MINIMAX_SPLIT_DIR`/`LOKI_MINIMAX_SPLIT_PART1`: 5-shard inspect when
-  complete, otherwise `SplitMissingShard` naming part 1 without touching `.incomplete`).
+  `loadable: false`; `LOKI_MINIMAX_SPLIT_DIR`/`LOKI_MINIMAX_SPLIT_PART1`: prefix/total derived
+  from directory names, full shard-set inspect when complete, otherwise `SplitMissingShard`
+  naming the derived part 1 without touching `.incomplete`; a synthetic complete/missing-part-1
+  checker test covers both branches with a custom prefix).
 - `crates/loki-formats/tests/{safetensors,hf_mapping,inspect,torch_bin,convert}.rs` plus crate
   unit tests: SafeTensors parser/corruptions/index/shard rules; PyTorch handcrafted ZIP+pickle
   fixtures (stored/deflate/ZIP64, f32/f16/bf16/bool, tied/sliced/strided/parameter/v3 layouts,

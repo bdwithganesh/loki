@@ -186,9 +186,18 @@ fn split_gguf_detection_inspect_and_open() {
     let (paths, single_path) = build_fixture(dir.path(), prefix, "llama", true);
     let single = GgufFile::open(&single_path).unwrap();
     let single_inspect = inspect(&single_path).unwrap();
+    // A 1-of-1 single-file name beside the split set is ignored by directory
+    // discovery and opens directly as an ordinary contiguous GGUF.
+    let solo_name = "solo-00001-of-00001.gguf";
+    fs::copy(&single_path, dir.path().join(solo_name)).unwrap();
+    let solo = inspect(&dir.path().join(solo_name)).unwrap();
+    assert_eq!(solo.container, "gguf");
+    assert_eq!(solo.shards.len(), 1);
+    assert_eq!(solo.tensor_count, 5);
 
     // Detection from any shard and from the directory (which also contains
-    // single.gguf, a non-split companion that must not confuse the split set).
+    // single.gguf and a 1-of-1 companion, neither of which must confuse the
+    // split set).
     for (path, is_dir) in [
         (&paths[0], false),
         (&paths[1], false),
@@ -542,11 +551,13 @@ fn real_glm_split_inspect_env_gated() {
 }
 
 /// Real MiniMax-M3.1-Flash split GGUF check, gated by
-/// `LOKI_MINIMAX_SPLIT_DIR` or `LOKI_MINIMAX_SPLIT_PART1`. While part 1 is
-/// still downloading (`.incomplete` in `.cache`), inspecting the directory or
-/// any present part must fail with a clear missing-shard error naming part 1
-/// instead of silently using the incomplete cache file. Once part 1 is
-/// complete the same check expects a full 5-shard inspect.
+/// `LOKI_MINIMAX_SPLIT_DIR` or `LOKI_MINIMAX_SPLIT_PART1`. The shard prefix
+/// and total are derived from the directory's split file names (no checkpoint
+/// filename is hardcoded), so any quant/prefix directory works. While part 1
+/// is still downloading (`.incomplete` in `.cache`), inspecting the directory
+/// or any present part must fail with a clear missing-shard error naming part
+/// 1 instead of silently using the incomplete cache file. Once part 1 is
+/// complete the same check expects a full inspect across all shards.
 #[test]
 fn real_minimax_split_inspect_env_gated() {
     let Some(path) = env_path(&["LOKI_MINIMAX_SPLIT_DIR", "LOKI_MINIMAX_SPLIT_PART1"]) else {
@@ -557,13 +568,69 @@ fn real_minimax_split_inspect_env_gated() {
     } else {
         path.parent().unwrap().to_path_buf()
     };
-    let part1 = dir.join("Sakura-MiniMax-M3.1-Flash-Q3_K_M-00001-of-00005.gguf");
+    check_split_inspect_states(&dir);
+}
+
+/// Inspect a split shard directory (and every present shard file) derived
+/// solely from its file names: complete sets must merge all shards; sets
+/// missing part 1 must fail with `SplitMissingShard` naming the derived part 1
+/// file (and never pick up `.incomplete` cache files).
+fn check_split_inspect_states(dir: &Path) {
+    // Collect the multi-shard set(s) using the same filename convention.
+    let mut sets: std::collections::BTreeMap<(String, u32), Vec<(u32, String, PathBuf)>> =
+        std::collections::BTreeMap::new();
+    let entries = fs::read_dir(&dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()));
+    for entry in entries {
+        let entry = entry.unwrap();
+        let file_path = entry.path();
+        if !file_path.is_file() {
+            continue;
+        }
+        let Some(name) = file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let Some(parsed) = loki_gguf::parse_split_file_name(&name) else {
+            continue;
+        };
+        if parsed.total <= 1 {
+            continue;
+        }
+        sets.entry((parsed.prefix.to_lowercase(), parsed.total))
+            .or_default()
+            .push((parsed.index, name, file_path));
+    }
+    assert_eq!(
+        sets.len(),
+        1,
+        "expected one split shard set in {}",
+        dir.display()
+    );
+    let ((_, total), mut shards) = sets.into_iter().next().unwrap();
+    shards.sort_by_key(|(idx, _, _)| *idx);
+    let prefix = loki_gguf::parse_split_file_name(&shards[0].1)
+        .unwrap()
+        .prefix;
+    let part1_name = loki_gguf::SplitShardName::file_name_for(&prefix, 0, total);
+    let part1 = shards
+        .iter()
+        .find(|(idx, _, _)| *idx == 0)
+        .map(|(_, _, p)| p.clone())
+        .unwrap_or_else(|| dir.join(&part1_name));
     let part1_complete = part1.is_file();
+    let targets: Vec<PathBuf> = std::iter::once(dir.to_path_buf())
+        .chain(shards.iter().map(|(_, _, p)| p.clone()))
+        .collect();
     if part1_complete {
-        for target in [&dir, &part1] {
-            let report = inspect(target).unwrap();
+        for target in &targets {
+            let report =
+                inspect(target).unwrap_or_else(|e| panic!("inspect {}: {e}", target.display()));
             assert_eq!(report.container, "gguf-sharded");
-            assert_eq!(report.shards.len(), 5);
+            assert_eq!(report.shards.len(), total as usize);
+            assert_eq!(report.shards.len(), shards.len());
             assert!(report.tensor_count > 0);
             assert_eq!(
                 report.shards.iter().map(|s| s.tensors).sum::<usize>(),
@@ -571,24 +638,12 @@ fn real_minimax_split_inspect_env_gated() {
             );
         }
     } else {
-        let targets: Vec<PathBuf> = std::iter::once(dir.clone())
-            .chain((2..=5).map(|i| {
-                dir.join(format!(
-                    "Sakura-MiniMax-M3.1-Flash-Q3_K_M-{i:05}-of-00005.gguf"
-                ))
-            }))
-            .filter(|p| p.is_dir() || p.is_file())
-            .collect();
-        assert!(!targets.is_empty(), "no MiniMax split dir or parts found");
-        for target in targets {
-            let err = inspect(&target).unwrap_err();
+        for target in &targets {
+            let err = inspect(target).unwrap_err();
             match &err {
                 FormatError::Gguf(GgufError::SplitMissingShard { count, missing, .. }) => {
-                    assert_eq!(*count, 5);
-                    assert!(
-                        missing.contains("Sakura-MiniMax-M3.1-Flash-Q3_K_M-00001-of-00005.gguf"),
-                        "{missing}"
-                    );
+                    assert_eq!(*count, total);
+                    assert!(missing.contains(&part1_name), "{missing}");
                 }
                 other => panic!(
                     "expected SplitMissingShard for {}, got {other:?}",
@@ -596,8 +651,27 @@ fn real_minimax_split_inspect_env_gated() {
                 ),
             }
             let msg = err.to_string();
-            assert!(msg.contains("00001-of-00005.gguf"), "{msg}");
+            assert!(msg.contains(&part1_name), "{msg}");
             assert!(!msg.contains(".incomplete"), "{msg}");
         }
     }
+}
+
+/// Exercise the derivations used by the env-gated real test in both states
+/// (complete set and part 1 missing) with an arbitrary prefix/total, so the
+/// missing-part branch stays covered even after a checkpoint finishes
+/// downloading.
+#[test]
+fn split_inspect_state_checker_handles_complete_and_missing_part1() {
+    let dir = TempDir::new("checker-complete");
+    let prefix = "Other-Quant-Q4_K_M";
+    let (paths, _) = build_fixture(dir.path(), prefix, "llama", true);
+    check_split_inspect_states(dir.path());
+
+    // Same derived prefix/total with part 1 absent and only parts 2..N present.
+    let missing_dir = TempDir::new("checker-missing-part1");
+    for path in &paths[1..] {
+        fs::copy(path, missing_dir.path().join(path.file_name().unwrap())).unwrap();
+    }
+    check_split_inspect_states(missing_dir.path());
 }
