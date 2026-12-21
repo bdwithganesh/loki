@@ -43,10 +43,10 @@ in VRAM, PLE table/routing on CPU)`:
 | Tier | Contents | Measured on the reference checkpoint |
 |---|---|---|
 | VRAM - dense | token_embd (Q8_0), output head (Q8_0), hyper-connection down/up/inject, GDN qkv/beta/out, QSA q/k/v/out + indexer q/k (BF16 converted to F32), PLE key/value, shared expert, router weights, concatenated projections | **2.89 GiB** (`dense_vram_bytes = 3,105,206,784`) |
-| VRAM - routed expert cache | LRU slots holding complete gate+up+down expert slices per layer (largest layer slot 2,301,952 B) | default **8.21 GiB**, **3,731 slots**; configurable with `--moe-expert-cache-mib` / `--vram-budget-mib` |
-| VRAM - active experts | per-slot-tile staging buffer for the current layer's top-8 (single buffer so rank-batched kernels read one binding) | 18.4 MB |
-| VRAM - per-slot state | f32 GDN conv+delta state (2.09 MiB/layer x 30), f32 sparse KV cache + pooled indexer rows + tails, PLE conv history | 83.73 MiB at capacity 512 (63.09 MiB fixed + ~20.63 MiB sparse KV/indexer), same accounting as CPU (`state_bytes`) |
-| VRAM - scratch/uniform | activation arena, logits buffer, 32 MiB dynamic-uniform arena, bind-group cache | a few MiB |
+| VRAM - routed expert cache | LRU slots holding complete gate+up+down expert slices per layer (largest layer slot 2,301,952 B); chunks are 256 MiB targets with an exact-size final chunk, so allocation is always exactly `slots * slot_bytes` (no whole-chunk over-allocation) | default **8.00 GiB exact** (`8,588,582,912` B), **3,731 slots**; configurable with `--moe-expert-cache-mib` / `--vram-budget-mib`, validated against the 12,288 MiB default budget and adapter buffer limits |
+| VRAM - active experts | per-slot-tile staging buffer for the current layer's top-8 (single buffer so rank-batched kernels read one binding) | 18.4 MB (`top_k * slot_bytes`) |
+| VRAM - per-slot state | f32 GDN conv+delta state (2.09 MiB/layer x 30), f32 sparse KV cache + pooled indexer rows + tails, PLE conv history | 83.73 MiB at capacity 512 (63.09 MiB fixed + ~20.63 MiB sparse KV/indexer), same accounting as CPU (`state_bytes`) and reported as `state_vram_bytes_per_slot` |
+| VRAM - scratch/uniform/readback | activation+logits arena, per-runner readbacks (router/scores/logits), 32 MiB dynamic-uniform arena, bind-group cache | activation/logits arena reported as `scratch_vram_bytes_per_slot`; per-runner bind groups are purged when a runner is dropped |
 | Host RAM / mmap | routed expert weights (all 256 experts x 40 layers) | **19.08 GiB** checkpoint bytes, streamed on cache misses |
 | Host RAM / mmap | PLE n-gram table | **14.08 GB** (Q5_0 in this GGUF; Q8_0 from legacy v3 containers) |
 | Host | router/indexer control, cache LRU, sampling, logits readback | negligible |
@@ -56,8 +56,33 @@ layers: roughly 320 expert slices (~600 MB) per token. With the default cache
 (36% of all 10,240 experts) randomly distributed routing hits about a third of
 them; misses are limited by host-to-VRAM transfer and dominate the difference
 between the warm-cache and cold/miss rows below. Large `--moe-expert-cache-mib`
-values (up to 131,072 MiB accepted by validation, bounded by device limits and
-`--vram-budget-mib`) raise the hit rate; the reported slot count is exact.
+values (up to 131,072 MiB accepted by validation, bounded by the budget and
+adapter buffer limits) raise the hit rate; the reported slot count and byte
+total are exact (`slots * expert_slot_bytes`).
+
+**Budget accounting and failure behavior.** `--vram-budget-mib` bounds the
+whole GPU footprint: dense weights + aux/perm tables + 32 MiB uniform arena +
+`slots x (state_bytes(capacity) + scratch/logits arena + active expert buffer +
+readback buffers)` + exact expert-cache bytes. With no `--vram-budget-mib`, the
+same accounting uses a default **12,288 MiB** budget (`DEFAULT_QWEN4_VRAM_BUDGET_MIB`);
+the default 8,192 MiB expert-cache cap fits that budget on the reference model
+(8,190.7 MiB exact cache). If a configuration does not fit, loading fails with
+a clear `UnsupportedFeature` error naming every component before allocating
+buffers. Buffer/storage-binding limits (`max_buffer_size`,
+`max_storage_buffer_binding_size`) and u32 word-offset ranges are validated for
+dense tensors, expert slots/chunks, scratch, KV/indexer, GDN and PLE state;
+allocations run inside wgpu validation + out-of-memory error scopes, so VRAM
+exhaustion on a smaller card or an oversized cache surfaces as a clean
+`EngineError` (suggesting lower `--moe-expert-cache-mib`/`--vram-budget-mib` or
+`--device cpu`), never a wgpu uncaptured-error panic. Minimum VRAM for the
+default cache is roughly 11.5 GiB on the reference checkpoint; smaller cards
+should pass a smaller budget/cache. Context capacity is also validated: at
+`--ctx-size 131072` the two f32 KV buffers alone are ~2.7 GB each (over the
+2 GiB storage-binding limit measured on this adapter), so that request is
+rejected early with a clear error; use a capacity whose per-buffer KV/indexer
+state fits the adapter limits (the default min(context, 8192) fits easily).
+`Qwen4ExpGpuLayout` reports `configured_capacity`, `state_vram_bytes_per_slot`,
+`scratch_vram_bytes_per_slot` and `active_expert_bytes`.
 
 ## Options and validation
 
@@ -78,11 +103,23 @@ values (up to 131,072 MiB accepted by validation, bounded by device limits and
 - `--moe-expert-cache-mib M`: VRAM routed-expert cache budget (`M > 0`; `0` is
   rejected for the GPU runner because routed experts are executed on the GPU;
   maximum 131,072 MiB). Default 8,192 MiB. The number of slots is
-  `cache_bytes / max_layer_expert_slot_bytes` and must be at least `top_k` (8).
-- `--vram-budget-mib B`: total VRAM budget for dense weights + per-slot state x
-  slots + expert cache. The loader fails fast (before creating runners) when the
-  budget is smaller than dense weights + state + the minimum 8-slot cache, or
-  when an explicit `--moe-expert-cache-mib` exceeds the leftover VRAM.
+  `cache_bytes / max_layer_expert_slot_bytes`, the allocation is exact
+  `slots * slot_bytes` (last chunk sized to the remaining slots), and there
+  must be at least `top_k` (8) slots.
+- `--vram-budget-mib B`: total VRAM budget for dense weights, aux/arena,
+  per-slot state + scratch/logits + active-expert + readback buffers, and the
+  expert cache (default 12,288 MiB when omitted). The loader fails fast when
+  the budget is smaller than the fixed/per-slot footprint plus the minimum
+  8-slot cache, or when an explicit `--moe-expert-cache-mib` exceeds the
+  leftover VRAM.
+- Dense and routed-expert tensors must have 4-byte word-aligned row strides
+  (Q8_0/F32/Q4_K/Q5_K/Q6_K layouts are validated explicitly; e.g. Q8_0 cols=96
+  or Q6_K cols=256 are rejected instead of silently truncating row strides).
+- `loki info` / `loki tokenize` do their header/weight validation on the CPU
+  runner and clear GPU-only budget/cache/format flags first (so
+  `loki --vram-budget-mib N info model` works), and their `ModelInfo` reports
+  the CPU validation path (`qwen4exp.gpu` absent). The wgpu hybrid layout is
+  reported by `loki run`/`serve` (`/props`) through `ModelInfo.qwen4exp.gpu`.
 - Still rejected on both paths: `--kv-type int8` (the runner uses an f32 KV cache
   and reports `kv_type = "f32"`), paged KV (`--kv-page-dir*`), persistent prompt
   cache (`--prompt-cache-dir`), speculative decoding / draft models / MTP
@@ -105,7 +142,13 @@ values (up to 131,072 MiB accepted by validation, bounded by device limits and
   region of a 32 MiB uniform arena and uploaded with one `write_buffer` per
   batch; bind groups are cached by runner id + eight storage-buffer identities
   (per-runner buffer addresses are stable after construction). A batch encodes
-  all its dispatches into one compute pass.
+  all its dispatches into one compute pass. Buffers that exceed the batch
+  dispatch budget return an `EngineError` from `submit` instead of panicking;
+  the uniform cursor mutex is never held across `device.poll`. The bind-group
+  cache purges all entries for a runner in its `Drop`, so dropped slots release
+  their private VRAM even while other slots share the model. Generic `gemv_*`
+  kernels cover only Q8_0/F32 dense weights; K-quant decoders exist only in the
+  rank-batched routed/shared expert kernels (no dead K-quant GEMV pipelines).
 - **Weight concatenation**: related projections with identical input width and
   storage type are concatenated at load into one GPU buffer so one GEMV dispatch
   produces contiguous outputs: `attn_qkv_gate | ssm_beta_alpha` (GDN),
@@ -133,20 +176,39 @@ values (up to 131,072 MiB accepted by validation, bounded by device limits and
   token-for-token on France and the 16-token Eiffel prompt (including the
   near-tie token 16 " designed"). GPU runs are bit-deterministic across fresh
   runners.
-- **Rewind/reset**: mirrors the CPU runner semantics (reset zeroes GDN state,
-  indexer tails and PLE conv history on the GPU; rewind replays the retained
-  token prefix on the GPU; invalid positions error; replay failures leave the
-  runner reset).
+- **Rewind/reset/error rollback**: mirrors the CPU runner semantics (reset
+  zeroes GDN state, indexer tails and PLE conv history on the GPU; rewind
+  replays the retained token prefix on the GPU; invalid positions error; replay
+  failures leave the runner reset). If any error occurs after `forward_inner`
+  has started mutating GPU state (for example a readback failure or a missing
+  expert slice), `forward_token`/`prefill_batch` reset the slot so a retry
+  starts from position 0 instead of double-applying recurrence/convolution.
 
 ## Tests
 
-- `qwen4exp_synthetic_gpu_runner_matches_cpu` (always runs when an adapter is
-  visible; skips cleanly otherwise and under `LOKI_GPU_ADAPTER=__no_such_adapter__`):
-  builds the tiny synthetic two-layer GGUF (one GDN + one QSA/PLE layer, F32/f32
-  experts), compares first-token and 6-step greedy logits/argmax against the CPU
-  runner, checks determinism, reset/prefill/rewind parity, capacity overflow and
-  expert-cache budget errors (`moe-expert-cache-mib 0`, over maximum, impossible
-  VRAM budget).
+- `qwen4exp_synthetic_gpu_runner_matches_cpu`: builds the tiny synthetic
+  all-F32 two-layer GGUF (one GDN + one QSA/PLE layer), compares first-token and
+  6-step greedy logits/argmax against the CPU runner, checks determinism,
+  reset/prefill/rewind parity, capacity overflow and expert-cache budget errors.
+- `qwen4exp_synthetic_quantized_gpu_parity_and_cache_eviction`: builds a
+  block-aligned synthetic checkpoint with **Q8_0 dense weights**, **BF16**
+  indexer/PLE-conv tensors, a **Q5_0** PLE table, and routed experts exercising
+  **Q4_K/Q6_K** (layer 0) and **Q5_K/Q8_0** (layer 1), with a 2 MiB expert cache
+  (6 slots < 8 keys). Asserts CPU-vs-GPU logits parity across 8 varied tokens
+  (max abs diff ~0 in debug), hits+misses accounting, uploads (miss path),
+  evictions/reloads (unit-tested LRU), exact cache allocation, and that dropping
+  the runner purges its cached bind groups.
+- `qwen4exp_synthetic_gpu_budget_capacity_and_bounds`: rejects budgets below
+  fixed+arena+state+scratch, explicit caches over the leftover VRAM, and
+  capacities over adapter buffer limits; verifies a tight valid budget reports
+  exact cache bytes/slots and the new per-slot layout fields.
+- `qwen4exp_synthetic_gpu_runner_error_rolls_back_slot`: injects a readback
+  failure mid-forward and verifies the slot resets to position 0 and retrying
+  reproduces the first token exactly.
+- Unit tests in `qwen4exp/gpu.rs`: exact last-chunk sizing (3731 slots ->
+  last chunk 19 slots; exact bytes), unaligned expert row rejection (Q8_0
+  cols=96, Q6_K cols=256, Q4_K cols=64), capacity/limit validation, and
+  deterministic LRU eviction/reload with hit/miss stats.
 - `qwen4exp_rejects_gpu_and_deferred_options` (env-gated real checkpoint): CPU
   deferred rejections, `Device::Auto` resolving to GPU hybrid with layout/backend
   assertions when an adapter exists (CPU fallback label otherwise), reported
@@ -169,7 +231,7 @@ qwen4exp qwen4exp_gpu_real_smoke_and_speed`), one slot, context capacity 512,
 greedy, `prompt_cache` disabled. Checkpoint:
 `Qwen4-35B-A3B-v2-AD-Q4_K_M.gguf` (38.58 GB, 40 text layers, 256 experts top-8,
 PLE Q5_0 table). GPU load + VRAM upload: **3.0–4.7 s** (dense 2.89 GiB +
-8.21 GiB cache / 3731 slots). Single warm-OS-cache runs with no other GPU job
+8.00 GiB cache / 3731 slots). Single warm-OS-cache runs with no other GPU job
 running; two isolated clean runs are summarized (a second process sharing the
 RTX 4080 intermittently on this workstation produced much slower, noisy numbers,
 so these are one-to-two-run observations, not a controlled multi-run benchmark).
@@ -177,11 +239,11 @@ so these are one-to-two-run observations, not a controlled multi-run benchmark).
 | Workload | GPU hybrid | CPU | GPU/CPU |
 |---|---|---|---|
 | France prompt (35 tok) cold expert cache: prefill | 3,724–4,321 ms (8.1–9.4 tok/s) | ~4.6 s (7.7 tok/s, CPU doc) | ~1.1x |
-| France prompt warm (same prompt re-prefill): prefill | 941–1,083 ms (32–37 tok/s) | ~4.6 s | ~4.4x |
-| France decode token (warm cache) | 31–41 ms (**24–32 tok/s**) | ~106 ms (9.4 tok/s) | ~2.6–3.4x |
-| Eiffel prompt (33 tok) prefill (warm prefix from France run) | 1,764–2,259 ms (14.6–18.7 tok/s) | 2,780–3,883 ms (8.5–11.9 tok/s) | 1.6–1.7x |
-| Eiffel 15-token decode | 803–916 ms (**16.4–18.7 tok/s**, stats 17.5–19.9) | 1,601–1,913 ms (7.8–9.4 tok/s, stats 8.4–10.0) | 2.0x |
-| Eiffel total (16 tokens + prompt) | 2.57–3.18 s wall | 4.38–5.80 s wall | 1.7–1.8x |
+| France prompt warm (same prompt re-prefill): prefill | 874–1,083 ms (32–40 tok/s) | ~4.6 s | ~4.4x |
+| France decode token (warm cache) | 29–41 ms (**24–35 tok/s**) | ~106 ms (9.4 tok/s) | ~2.6–3.4x |
+| Eiffel prompt (33 tok) prefill (warm prefix from France run) | 1,710–2,259 ms (14.6–19.3 tok/s) | 2,780–3,883 ms (8.5–11.9 tok/s) | 1.6–1.7x |
+| Eiffel 15-token decode | 778–916 ms (**16.4–20.6 tok/s**, stats 17.5–20.6) | 1,601–1,913 ms (7.8–9.4 tok/s, stats 10.0–10.4) | 2.0x |
+| Eiffel total (16 tokens + prompt) | 2.49–3.18 s wall | 4.38–5.80 s wall | 1.7–1.8x |
 
 Outputs: France greedy `[57590]` -> `"Paris"` with stop on 248,046; Eiffel 16
 tokens identical GPU vs CPU: `[760, 242476, 300, 21262, 12965, 383, 279, 53723,
@@ -196,8 +258,8 @@ Honest reading of these numbers: on cache-hit tokens the workload is now
 GPU-compute/dispatch bound (~23–27 ms/token on the 40-layer stack, of which
 ~6–8 ms is host encode/submit and ~16 ms is GPU work including 41 router
 readbacks); cold-cache or miss-heavy rows add host-to-VRAM expert transfer and
-are limited by PCIe/upload throughput. Warm France decode reached **24–32
-tok/s** and the 15-token Eiffel decode averaged **~16–19 tok/s**, versus
+are limited by PCIe/upload throughput. Warm France decode reached **24–35
+tok/s** and the 15-token Eiffel decode averaged **~16–21 tok/s**, versus
 ~8–10 tok/s CPU. That is a real ~2–3x speedup and a large step toward the
 40–100 tok/s full-stack roofline, but the full target is **not yet reached**;
 the remaining gap and concrete next steps are listed below. Reported figures
@@ -218,12 +280,16 @@ RTX 4080 reduced observed Eiffel GPU decode to ~6.4 tok/s in one contended run).
   scheduling) and a faster Q8_0/K-quant GEMV layout (vectorized/repacked weight
   blocks instead of per-byte extraction) would reduce both host encode (~6 ms)
   and GPU time (~16 ms).
+- **Small precision drift**: the WGSL `softplus` uses a Taylor series for
+  `u = exp(x) < 1e-3` and `log(1+u)` otherwise (WGSL has no `log1p`), matching
+  CPU `exp(x).ln_1p()` closely but not bit-for-bit; remaining unused legacy op
+  kernels were removed from the WGSL/pipeline tables.
 - **Expert upload path**: misses use `queue.write_buffer` per slice; using the
   existing mapped upload ring (`moe_upload.rs`) or larger staging chunks could
   raise PCIe throughput, and a larger default cache or frequency-aware (LFU)
   replacement could raise the hit rate (currently capacity/total with LRU on
   near-uniform routing). Larger cache budgets require more VRAM; the default
-  8.21 GiB leaves headroom on 16 GB cards.
+  8.00 GiB leaves headroom on 16 GB cards.
 - **Batched prefill**: prompt tokens are processed sequentially (same as the CPU
   runner); batched prefill is not implemented, so prompt time is `n_tokens`
   decode-like steps (minus the skipped output head for non-final tokens).

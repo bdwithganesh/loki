@@ -253,6 +253,16 @@ pub struct Qwen4ExpGpuLayout {
     /// Total routed-expert weight bytes in the checkpoint (served from host
     /// mmap/RAM on cache misses and uploaded into a VRAM slot).
     pub routed_expert_bytes_total: u64,
+    /// KV/recurrent/indexer/PLE state bytes per runner slot at the configured
+    /// context capacity (same accounting as `state_bytes`).
+    pub state_vram_bytes_per_slot: u64,
+    /// Activation/logits scratch arena bytes per runner slot at the configured
+    /// context capacity (includes the `n_vocab` logits buffer).
+    pub scratch_vram_bytes_per_slot: u64,
+    /// Active-expert staging buffer bytes per runner slot (top-k slots).
+    pub active_expert_bytes: u64,
+    /// Context capacity these per-slot sizes were validated for.
+    pub configured_capacity: usize,
     /// Implementation-defined GPU kernels / data placement.
     pub gpu_ops: Vec<String>,
     /// Operations kept on the CPU (host orchestration or host-resident data).

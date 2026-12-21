@@ -7,8 +7,9 @@
 //   binding 3 (B2): output vector (f32 words)
 //   bindings 4..8: unused placeholders bound to a dummy buffer.
 //
-// Generic `gemv_<kind>` kernels use one warp per output row with a 2-D row
-// grid (`row = wg.x + wg.y * 65535`). The routed/shared expert kernels
+// Generic `gemv_<kind>` kernels (Q8_0 and F32 dense weights only) use one warp
+// per output row with a 2-D row grid (`row = wg.x + wg.y * 65535`). K-quant
+// decoders are exposed only through the rank-batched expert kernels. The routed/shared expert kernels
 // (`experts_gate_up_<kind>`, `experts_down_<kind>`) use `grid = (rows, ranks)`:
 // `rank = wg.y` selects an expert slot via `rank * rank_words`, so one
 // dispatch processes all top-k experts and fills the GPU.
@@ -240,20 +241,6 @@ fn q4k_row(rb: u32, cols: u32, xb: u32, lane: u32) -> f32 {
     return sum;
 }
 
-@compute @workgroup_size(32)
-fn gemv_q4k(
-    @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(local_invocation_index) lane: u32,
-) {
-    let row = wg.x + wg.y * 65535u;
-    if (row >= P.rows) {
-        return;
-    }
-    let chunks = P.cols >> 8u;
-    let rb = P.w_word_off + row * chunks * 36u;
-    let sum = q4k_row(rb, P.cols, P.x_off, lane);
-    warp_reduce_store(sum, lane, P.y_off + row);
-}
 
 // ---- Q5_K (176-byte super-block = 44 words) ----
 fn q5k_dot8(rb: u32, b: u32, lane: u32, xb: u32) -> f32 {
@@ -294,20 +281,6 @@ fn q5k_row(rb: u32, cols: u32, xb: u32, lane: u32) -> f32 {
     return sum;
 }
 
-@compute @workgroup_size(32)
-fn gemv_q5k(
-    @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(local_invocation_index) lane: u32,
-) {
-    let row = wg.x + wg.y * 65535u;
-    if (row >= P.rows) {
-        return;
-    }
-    let chunks = P.cols >> 8u;
-    let rb = P.w_word_off + row * chunks * 44u;
-    let sum = q5k_row(rb, P.cols, P.x_off, lane);
-    warp_reduce_store(sum, lane, P.y_off + row);
-}
 
 // ---- Q6_K (210-byte super-block) ----
 fn q6k_dot8(rb: u32, b: u32, lane: u32, xb: u32) -> f32 {
@@ -357,20 +330,6 @@ fn q6k_row(rb: u32, cols: u32, xb: u32, lane: u32) -> f32 {
     return sum;
 }
 
-@compute @workgroup_size(32)
-fn gemv_q6k(
-    @builtin(workgroup_id) wg: vec3<u32>,
-    @builtin(local_invocation_index) lane: u32,
-) {
-    let row = wg.x + wg.y * 65535u;
-    if (row >= P.rows) {
-        return;
-    }
-    let chunks = P.cols >> 8u;
-    let rb = P.w_word_off + row * (chunks * 210u / 4u);
-    let sum = q6k_row(rb, P.cols, P.x_off, lane);
-    warp_reduce_store(sum, lane, P.y_off + row);
-}
 
 // ---- Rank-batched expert kernels (grid = (rows, ranks)) ----
 // Gate+up product with fused SiLU(gate)*up output, one dispatch for all ranks.

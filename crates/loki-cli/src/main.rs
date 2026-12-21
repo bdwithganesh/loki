@@ -944,8 +944,7 @@ fn resolve_model(arg: &str, models_dir: &Path) -> Result<PathBuf> {
 fn cpu_only_arch_name(arch: Option<&str>) -> Option<&str> {
     match arch {
         Some(
-            arch @ ("mimo2" | "minimaxm31_sakura" | "glm5-next" | "muse-glimmer"
-            | "deepseek_v41"),
+            arch @ ("mimo2" | "minimaxm31_sakura" | "glm5-next" | "muse-glimmer" | "deepseek_v41"),
         ) => Some(arch),
         _ => None,
     }
@@ -1447,27 +1446,40 @@ fn cmd_convert(args: ConvertArgs, models_dir: &Path, rt: RuntimeFlags) -> Result
     Ok(())
 }
 
+/// CPU-only runtime used by `info`/`tokenize` validation loads. GPU-only
+/// budget/cache/format flags are cleared so `loki --vram-budget-mib ... info
+/// model` (or `--moe-expert-cache-mib`) does not fail the CPU-only engine
+/// option validation; the wgpu layout is reported by `run`/`serve` (and the
+/// `ModelInfo` returned by `Engine::load`), not by this header/metadata probe.
+fn cpu_validation_runtime(mut rt: RuntimeFlags) -> RuntimeFlags {
+    rt.device = Device::Cpu;
+    rt.gpu_layers = GpuLayers::Fixed(0);
+    rt.gpu_layers_explicit = false;
+    rt.gpu_weights = GpuWeightFormat::F16;
+    rt.vram_budget_mib = None;
+    rt.moe_expert_cache_mib = None;
+    rt.moe_expert_format = MoeExpertFormat::Auto;
+    rt.moe_fast_path = MoeFastPath::Auto;
+    rt.kv_page_dir = None;
+    rt.kv_pool_mib = None;
+    rt.kv_page_kib = None;
+    rt.spec = SpecArgs::off();
+    rt
+}
+
 fn cmd_info(args: InfoArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
     reject_explicit_gpu_layers_for_cpu_only(&path, rt.gpu_layers, rt.gpu_layers_explicit)?;
     // Load with a 1-token cache just to validate weights; report the default
     // capacity (min(context_length, 8192)) that `run`/`serve` use.
-    let cpu_rt = RuntimeFlags {
-        device: Device::Cpu,
-        gpu_layers: GpuLayers::Fixed(0),
-        gpu_layers_explicit: false,
-        kv_page_dir: None,
-        kv_pool_mib: None,
-        kv_page_kib: None,
-        spec: SpecArgs::off(),
-        ..rt
-    };
+    let kv_type = rt.kv_type;
+    let cpu_rt = cpu_validation_runtime(rt);
     let engine = load_model(&path, Some(1), cpu_rt, false)?;
     let mut info = engine.info().clone();
     let capacity = info.context_length.min(8192);
     info.context_capacity = capacity;
     info.kv_cache_bytes = engine
-        .kv_cache_bytes_at(capacity, rt.kv_type)
+        .kv_cache_bytes_at(capacity, kv_type)
         .context("KV cache size overflow")?;
     println!("{}", serde_json::to_string_pretty(&info)?);
     Ok(())
@@ -1476,16 +1488,7 @@ fn cmd_info(args: InfoArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
 fn cmd_tokenize(args: TokenizeArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
     reject_explicit_gpu_layers_for_cpu_only(&path, rt.gpu_layers, rt.gpu_layers_explicit)?;
-    let cpu_rt = RuntimeFlags {
-        device: Device::Cpu,
-        gpu_layers: GpuLayers::Fixed(0),
-        gpu_layers_explicit: false,
-        kv_page_dir: None,
-        kv_pool_mib: None,
-        kv_page_kib: None,
-        spec: SpecArgs::off(),
-        ..rt
-    };
+    let cpu_rt = cpu_validation_runtime(rt);
     let engine = load_model(&path, Some(1), cpu_rt, false)?;
     let text = match args.text {
         Some(t) => t,
@@ -2419,6 +2422,32 @@ mod tests {
         assert_eq!(cpu_only_arch_name(Some("qwen4exp")), None);
         assert_eq!(cpu_only_arch_name(Some("llama")), None);
         assert_eq!(cpu_only_arch_name(None), None);
+    }
+
+    #[test]
+    fn cpu_validation_runtime_clears_gpu_only_flags() {
+        let mut rt = test_runtime_flags();
+        rt.device = Device::Gpu;
+        rt.gpu_layers = GpuLayers::All;
+        rt.gpu_layers_explicit = true;
+        rt.vram_budget_mib = Some(8000);
+        rt.moe_expert_cache_mib = Some(4096);
+        rt.moe_expert_format = MoeExpertFormat::Raw;
+        rt.moe_fast_path = MoeFastPath::Off;
+        rt.kv_page_dir = Some(PathBuf::from("pages"));
+        rt.kv_pool_mib = Some(16);
+        rt.kv_page_kib = Some(64);
+        let cpu = cpu_validation_runtime(rt);
+        assert_eq!(cpu.device, Device::Cpu);
+        assert_eq!(cpu.gpu_layers, GpuLayers::Fixed(0));
+        assert!(!cpu.gpu_layers_explicit);
+        assert_eq!(cpu.vram_budget_mib, None);
+        assert_eq!(cpu.moe_expert_cache_mib, None);
+        assert_eq!(cpu.moe_expert_format, MoeExpertFormat::Auto);
+        assert_eq!(cpu.moe_fast_path, MoeFastPath::Auto);
+        assert_eq!(cpu.kv_page_dir, None);
+        assert_eq!(cpu.kv_pool_mib, None);
+        assert_eq!(cpu.kv_page_kib, None);
     }
 
     fn test_runtime_flags() -> RuntimeFlags {

@@ -651,12 +651,12 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   with an adapter) executes embedding, hyper-connections, GDN recurrence, QSA attention/indexer
   (except block selection), PLE projections/gating/convolution, shared expert and rank-batched
   raw Q4_K/Q5_K/Q6_K/Q8_0 routed experts on the GPU through VRAM-resident dense weights (2.89 GiB),
-  f32 state (83.73 MiB at capacity 512) and an LRU routed-expert VRAM cache (default 8.21 GiB /
+  f32 state (83.73 MiB at capacity 512) and an LRU routed-expert VRAM cache (default 8.00 GiB /
   3,731 slots via `--moe-expert-cache-mib` or `--vram-budget-mib`); the 14.08 GB PLE n-gram table
   stays in host RAM/mmap and is gathered on the CPU together with router top-k, indexer block
   selection and cache scheduling. `ModelInfo.qwen4exp.gpu` reports the layout honestly
   (`full_gpu: false`, `hybrid: true`, VRAM/host bytes and GPU/CPU op lists). Measured RTX 4080
-  release: warm France decode ~24-32 tok/s vs ~9.4 CPU, 15-token Eiffel decode ~16-19 vs
+  release: warm France decode ~24-35 tok/s vs ~9.4 CPU, 15-token Eiffel decode ~16-21 vs
   8-10 tok/s with identical greedy tokens (single-run range; shared-GPU caveat); details and
   remaining TODOs in [docs/QWEN4EXP_GPU.md](QWEN4EXP_GPU.md).
   Canonical Qwen4 legacy v3 `.ninfer` containers load directly through `loki-formats` into the
@@ -2131,15 +2131,15 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (**951 unit/integration tests + 2 loki-io doctests = 953 passing test cases; 2 ignored
-helpers; RTX 4080 zero GPU skips; 118 GPU/env no-adapter skip lines with real-model env vars
+Unit tests (**961 unit/integration tests + 2 loki-io doctests = 963 passing test cases; 2 ignored
+helpers; RTX 4080 zero GPU skips; 124 GPU/env no-adapter skip lines with real-model env vars
 unset** - split GGUF + multi-format + MiniMax-M3 + MiMo2 + GLM5-next + DeepSeek-V4.1 + Muse-Glimmer counts:
 `loki-formats` 101 [24 lib unit tests + 4 `convert` + 16 `hf_mapping` + 11 `inspect` + 11
 `legacy_v3` + 9 `legacy_v3_deepseek` + 9 `safetensors` + 7 `split_gguf` + 10 `torch_bin`],
-`loki-cli` 25 [16 lib + 9 `formats_cli`], `loki-engine` 566 passed + 1 ignored [467 lib passed +
+`loki-cli` 26 [17 lib + 9 `formats_cli`], `loki-engine` 575 passed + 1 ignored [471 lib passed +
 1 ignored helper (incl. GLM/DeepSeek/Muse unit tests and env-gated real-weight parity tests), 14
 `deepseek_v41`, 15 `formats`, 6 `glm5_next`, 6 `glm5_next_config`, 9 `glm5_next_ops`, 5
-`glm5_next_real`, 15 `mimo2`, 10 `minimaxm3`, 12 `muse_glimmer`, 7 `qwen4exp`], `loki-gguf` 101
+`glm5_next_real`, 15 `mimo2`, 10 `minimaxm3`, 12 `muse_glimmer`, 12 `qwen4exp`], `loki-gguf` 101
 passed + 1 ignored helper [89 lib + 1 `simd_env` + 11 `split`], `loki-tokenizer` 16 [13 lib + 3
 `llama4_pre`], `loki-registry` 4, `loki-serve` 64, `loki-io` 74 + 2 doctests): the following historical baseline summary records the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,
 parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512

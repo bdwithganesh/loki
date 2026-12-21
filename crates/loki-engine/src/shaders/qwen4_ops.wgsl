@@ -79,7 +79,13 @@ fn softplus(x: f32) -> f32 {
     if (x > 20.0) {
         return x;
     }
-    return log(1.0 + exp(x));
+    // Stable log1p(exp(x)) matching the CPU `exp(x).ln_1p()` closely: for
+    // small u the Taylor series avoids the log(1+u) cancellation error.
+    let u = exp(x);
+    if (u < 1.0e-3) {
+        return u * (1.0 + u * (-0.5 + u * (0.33333334 - 0.25 * u)));
+    }
+    return log(1.0 + u);
 }
 
 // Raw GGUF byte helpers on B0 (word-aligned base + byte offset).
@@ -218,20 +224,6 @@ fn embed_row_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// B0 = embedding f32, B1 = 4-stream stack. P.n = hidden, P.groups = streams,
-// P.off0 = emb offset, P.off1 = stack offset.
-@compute @workgroup_size(256)
-fn fill_stack(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    if (i >= P.n) {
-        return;
-    }
-    let v = r0(P.off0 + i);
-    for (var s: u32 = 0u; s < P.groups; s = s + 1u) {
-        w1(P.off1 + s * P.n + i, v);
-    }
-}
-
 // B0 = in, B1 = weight, B2 = out. P.groups = groups, P.group_size = gs,
 // P.off0/1/2 offsets, P.f0 = eps, P.a == 1 -> repeat weight per group else
 // full-length weight. One workgroup per group.
@@ -316,24 +308,6 @@ fn gdn_conv(@builtin(global_invocation_id) gid: vec3<u32>) {
     w1(hb + 1u, h2);
     w1(hb + 2u, x);
     w2(P.off2 + c, silu(y));
-}
-
-// B0 = beta_alpha_raw, B1 = ssm_a, B2 = dt_bias, B3 = perm u32,
-// B4 = out g, B5 = out beta. P.n = v_heads, P.off0 = beta_alpha offset,
-// P.off1 = ssm_a offset, P.off2 = dt_bias offset, P.off4 = g offset,
-// P.off5 = beta offset.
-@compute @workgroup_size(64)
-fn gdn_gates(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let h = gid.x;
-    if (h >= P.n) {
-        return;
-    }
-    let ph = B3[h];
-    let a = r0(P.off0 + P.n + ph);
-    let b = r0(P.off0 + ph);
-    let g = r1(P.off1 + h) * softplus(a + r2(P.off2 + h));
-    w4(P.off4 + h, g);
-    w5(P.off5 + h, sigmoid(b));
 }
 
 // B0 = scratch (q|k|v|beta_alpha), B1 = GDN state, B2 = aux (ssm_a, dt_bias),
@@ -795,50 +769,7 @@ fn qsa_attention(
     }
 }
 
-// ---- MoE helpers ----
-// B0 = gate, B1 = up, B2 = out. P.n = len, P.off0..2.
-@compute @workgroup_size(256)
-fn silu_mul(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    if (i >= P.n) {
-        return;
-    }
-    w2(P.off2 + i, silu(r0(P.off0 + i)) * r1(P.off1 + i));
-}
-
-// B0 = in, B1 = out. P.n = len, P.off0/1, P.f0 = factor.
-@compute @workgroup_size(256)
-fn scale_silu(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    if (i >= P.n) {
-        return;
-    }
-    w1(P.off1 + i, silu(r0(P.off0 + i) * fp(P.f0)));
-}
-
-// B0 = dst (y), B1 = src (shared expert down), B2 = dot scalar.
-// P.n = len, P.off0..2. dst = sigmoid(dot) * src (first MoE output term).
-@compute @workgroup_size(256)
-fn shared_add(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    if (i >= P.n) {
-        return;
-    }
-    let scale = sigmoid(r2(P.off2));
-    w0(P.off0 + i, scale * r1(P.off1 + i));
-}
-
-// B0 = dst (y), B1 = src (expert down). P.n = len, P.off0/1, P.f0 = weight.
-@compute @workgroup_size(256)
-fn axpy(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    if (i >= P.n) {
-        return;
-    }
-    let s = fp(P.f0);
-    w0(P.off0 + i, r0(P.off0 + i) + s * r1(P.off1 + i));
-}
-
+// ---- MoE combine ----
 // B0 = routed expert down outputs [ranks, hidden], B1 = shared expert down,
 // B2 = shared score dot scalar, B3 = routing weights [ranks], B4 = y out.
 // P.n = hidden, P.a = ranks, P.off0..4.
@@ -856,7 +787,7 @@ fn moe_combine(@builtin(global_invocation_id) gid: vec3<u32>) {
     w4(P.off4 + i, acc);
 }
 
-// B0 = src, B1 = dst. Zero-pad / copy helper (u32 words). P.n = words.
+// B0 = target, P.n = words, P.off0 = word offset. Zero fills f32 words.
 @compute @workgroup_size(256)
 fn zero_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = gid.x;
@@ -865,3 +796,4 @@ fn zero_f32(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     w0(P.off0 + i, 0.0);
 }
+

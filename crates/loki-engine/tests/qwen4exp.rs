@@ -556,6 +556,322 @@ fn argmax(logits: &[f32]) -> u32 {
     best
 }
 
+// ---------------------------------------------------------------------------
+// Synthetic quantized fixture (Q8_0 dense, Q4_K/Q5_K/Q6_K/Q8_0 routed experts,
+// BF16 indexer/PLE conv, Q5_0 PLE table) for GPU quant-path + eviction tests
+// ---------------------------------------------------------------------------
+
+fn quant_tiny_config() -> Qwen4ExpConfig {
+    Qwen4ExpConfig {
+        name: "tiny-quant-qwen4exp".into(),
+        n_vocab: 64,
+        n_embd: 256,
+        n_layer: 2,
+        block_count: 2,
+        n_head: 2,
+        n_head_kv: 1,
+        head_dim: 64,
+        nextn_predict_layers: 0,
+        context_length: 16,
+        rms_eps: 1e-6,
+        rope_theta: 10_000.0,
+        rope_dim: 16,
+        rope_sections: [4, 4, 0, 0],
+        full_attention_interval: 2,
+        recurrent_layers: vec![true, false],
+        compress_ratios: vec![0, 2],
+        layer_types: vec![MixerKind::GatedDeltaNet, MixerKind::SparseAttention],
+        gdn_k_heads: 2,
+        gdn_v_heads: 4,
+        gdn_head_dim: 32,
+        gdn_conv_kernel: 4,
+        gdn_groups: 2,
+        hc_count: 4,
+        hc_lowrank: 64,
+        indexer_heads: 1,
+        indexer_kv_heads: 1,
+        indexer_head_dim: 16,
+        indexer_budget: 4,
+        indexer_compress_ratio: 2,
+        n_expert: 4,
+        n_expert_used: 2,
+        n_ff_expert: 512,
+        n_ff_shared: 512,
+        ple_layers: vec![1],
+        ple_embed_dim: 256,
+        ple_ngram_size: 2,
+        ple_heads_per_ngram: 1,
+        ple_conv_kernel: 4,
+        ple_eos_token_id: 63,
+        ple_image_token_id: 62,
+        ngram: NgramConstants {
+            order: 2,
+            heads_per_order: 1,
+            multipliers: vec![3, 5],
+            head_vocab: vec![32],
+            head_offset: vec![0],
+            rows: 32,
+        },
+        eos_token_id: 63,
+        endoftext_token_id: 63,
+        file_type: None,
+        quantization_version: None,
+    }
+}
+
+fn quant_tiny_gguf() -> GgufFile {
+    let b = std::cell::RefCell::new(GgufBuilder::new());
+    let hidden = 256u64;
+    let width = 1024u64;
+    let vocab = 64u64;
+    let lowrank = 64u64;
+    let streams = 4u64;
+    let ff = 512u64;
+    let experts = 4u64;
+    let seed = std::cell::Cell::new(1u64);
+    let next_seed = || -> u64 {
+        let s = seed.get().wrapping_add(17);
+        seed.set(s);
+        s
+    };
+    let qadd = |name: &str, dims: &[u64], ty: GgmlType, scale: f32| {
+        let n: usize = dims.iter().product::<u64>() as usize;
+        let values = tiny_values(n, next_seed(), scale, 0.0);
+        b.borrow_mut()
+            .add_f32_tensor(name, dims, ty, &values)
+            .unwrap_or_else(|e| panic!("encode {name}: {e}"));
+    };
+    let f32add = |name: &str, dims: &[u64], values: Vec<f32>| {
+        b.borrow_mut()
+            .add_f32_tensor(name, dims, GgmlType::F32, &values)
+            .unwrap_or_else(|e| panic!("encode {name}: {e}"));
+    };
+    let raw = |name: &str, dims: &[u64], ty: GgmlType, values: &[f32]| {
+        b.borrow_mut()
+            .add_f32_tensor(name, dims, ty, values)
+            .unwrap_or_else(|e| panic!("encode {name}: {e}"));
+    };
+    let norm_vec = |n: usize, seed: u64| -> Vec<f32> { tiny_values(n, seed, 0.05, 1.0) };
+
+    // Globals.
+    qadd("token_embd.weight", &[hidden, vocab], GgmlType::Q8_0, 0.15);
+    qadd("output.weight", &[hidden, vocab], GgmlType::Q8_0, 0.05);
+    f32add(
+        "output_hc_norm.weight",
+        &[width],
+        norm_vec(width as usize, next_seed()),
+    );
+    qadd(
+        "output_hc_down.weight",
+        &[width, lowrank + streams],
+        GgmlType::Q8_0,
+        0.05,
+    );
+    qadd(
+        "output_hc_up.weight",
+        &[lowrank, width],
+        GgmlType::Q8_0,
+        0.05,
+    );
+    // PLE Q5_0 table: row width 256 (hidden), 32 rows.
+    qadd(
+        "per_layer_token_embd.weight",
+        &[hidden, 32],
+        GgmlType::Q5_0,
+        0.05,
+    );
+
+    for layer in 0..2u64 {
+        let p = |s: &str| format!("blk.{layer}.{s}");
+        let is_qsa = layer == 1;
+        f32add(
+            &p("hc_attn_norm.weight"),
+            &[width],
+            norm_vec(width as usize, next_seed()),
+        );
+        f32add(
+            &p("hc_ffn_norm.weight"),
+            &[width],
+            norm_vec(width as usize, next_seed()),
+        );
+        qadd(
+            &p("hc_attn_down_inject.weight"),
+            &[width, lowrank + streams],
+            GgmlType::Q8_0,
+            0.05,
+        );
+        qadd(
+            &p("hc_attn_up.weight"),
+            &[lowrank, width],
+            GgmlType::Q8_0,
+            0.05,
+        );
+        qadd(
+            &p("hc_ffn_down_inject.weight"),
+            &[width, lowrank + streams],
+            GgmlType::Q8_0,
+            0.05,
+        );
+        qadd(
+            &p("hc_ffn_up.weight"),
+            &[lowrank, width],
+            GgmlType::Q8_0,
+            0.05,
+        );
+        f32add(
+            &p("ffn_gate_inp.weight"),
+            &[hidden, experts],
+            tiny_values((hidden * experts) as usize, next_seed(), 0.1, 0.0),
+        );
+        f32add(
+            &p("ffn_gate_inp_shexp.weight"),
+            &[hidden],
+            tiny_values(hidden as usize, next_seed(), 0.1, 0.0),
+        );
+        qadd(
+            &p("ffn_gate_shexp.weight"),
+            &[hidden, ff],
+            GgmlType::Q8_0,
+            0.1,
+        );
+        qadd(
+            &p("ffn_up_shexp.weight"),
+            &[hidden, ff],
+            GgmlType::Q8_0,
+            0.1,
+        );
+        qadd(
+            &p("ffn_down_shexp.weight"),
+            &[ff, hidden],
+            GgmlType::Q8_0,
+            0.1,
+        );
+        // Routed experts: layer 0 = Q4_K gate/up + Q6_K down; layer 1 =
+        // Q5_K gate/up + Q8_0 down. Covers every quantized expert kernel.
+        let (gate_ty, down_ty) = if layer == 0 {
+            (GgmlType::Q4_K, GgmlType::Q6_K)
+        } else {
+            (GgmlType::Q5_K, GgmlType::Q8_0)
+        };
+        qadd(
+            &p("ffn_gate_exps.weight"),
+            &[hidden, ff, experts],
+            gate_ty,
+            0.08,
+        );
+        qadd(
+            &p("ffn_up_exps.weight"),
+            &[hidden, ff, experts],
+            gate_ty,
+            0.08,
+        );
+        qadd(
+            &p("ffn_down_exps.weight"),
+            &[ff, hidden, experts],
+            down_ty,
+            0.08,
+        );
+        if is_qsa {
+            qadd(
+                &p("attn_q.weight"),
+                &[hidden, 2 * (2 * 64)],
+                GgmlType::Q8_0,
+                0.08,
+            );
+            qadd(&p("attn_k.weight"), &[hidden, 64], GgmlType::Q8_0, 0.08);
+            qadd(&p("attn_v.weight"), &[hidden, 64], GgmlType::Q8_0, 0.08);
+            qadd(
+                &p("attn_output.weight"),
+                &[128, hidden],
+                GgmlType::Q8_0,
+                0.08,
+            );
+            f32add(&p("attn_q_norm.weight"), &[64], norm_vec(64, next_seed()));
+            f32add(&p("attn_k_norm.weight"), &[64], norm_vec(64, next_seed()));
+            // BF16 indexer projections (converted to F32 on GPU upload).
+            let n = (hidden * 16) as usize;
+            let iq = tiny_values(n, next_seed(), 0.08, 0.0);
+            raw(
+                &p("indexer.q_proj.weight"),
+                &[hidden, 16],
+                GgmlType::BF16,
+                &iq,
+            );
+            let ik = tiny_values(n, next_seed(), 0.08, 0.0);
+            raw(
+                &p("indexer.k_proj.weight"),
+                &[hidden, 16],
+                GgmlType::BF16,
+                &ik,
+            );
+            f32add(
+                &p("indexer.q_norm.weight"),
+                &[16],
+                norm_vec(16, next_seed()),
+            );
+            f32add(
+                &p("indexer.k_norm.weight"),
+                &[16],
+                norm_vec(16, next_seed()),
+            );
+            // PLE on block 1.
+            qadd(&p("ple_key.weight"), &[hidden, width], GgmlType::Q8_0, 0.05);
+            qadd(
+                &p("ple_value.weight"),
+                &[hidden, hidden],
+                GgmlType::Q8_0,
+                0.05,
+            );
+            f32add(
+                &p("ple_norm_key.weight"),
+                &[width],
+                norm_vec(width as usize, next_seed()),
+            );
+            f32add(
+                &p("ple_norm_query.weight"),
+                &[width],
+                norm_vec(width as usize, next_seed()),
+            );
+            f32add(
+                &p("ple_norm_conv.weight"),
+                &[width],
+                norm_vec(width as usize, next_seed()),
+            );
+            let conv = tiny_values((4 * width) as usize, next_seed(), 0.05, 0.0);
+            raw(&p("ple_conv1d.weight"), &[4, width], GgmlType::BF16, &conv);
+        } else {
+            // GDN layer 0: k_heads=2, v_heads=4, dim=32 -> kdim=64, vdim=128,
+            // channels=256, qkv+beta rows=256+128=384, beta_alpha rows=2*v=8.
+            qadd(
+                &p("attn_qkv_gate.weight"),
+                &[hidden, 384],
+                GgmlType::Q8_0,
+                0.08,
+            );
+            qadd(
+                &p("ssm_beta_alpha.weight"),
+                &[hidden, 8],
+                GgmlType::Q8_0,
+                0.1,
+            );
+            f32add(&p("ssm_a"), &[4], vec![-1.0, -0.5, -0.7, -0.2]);
+            f32add(
+                &p("ssm_dt.bias"),
+                &[4],
+                tiny_values(4, next_seed(), 0.05, 0.0),
+            );
+            f32add(
+                &p("ssm_conv1d.weight"),
+                &[4, 256],
+                tiny_values(1024, next_seed(), 0.05, 0.0),
+            );
+            f32add(&p("ssm_norm.weight"), &[32], norm_vec(32, next_seed()));
+            qadd(&p("ssm_out.weight"), &[128, hidden], GgmlType::Q8_0, 0.05);
+        }
+    }
+    GgufFile::from_bytes(b.into_inner().build().unwrap()).unwrap()
+}
+
 #[cfg(feature = "gpu")]
 fn gpu_available() -> bool {
     loki_engine::qwen4exp::gpu::gpu_available()
@@ -664,6 +980,216 @@ fn qwen4exp_synthetic_gpu_runner_matches_cpu() {
         small.forward_token(3, 2),
         Err(EngineError::ContextLengthExceeded { .. })
     ));
+}
+
+#[cfg(feature = "gpu")]
+fn expect_gpu_err(
+    res: Result<Arc<loki_engine::qwen4exp::Qwen4ExpGpuShared>, EngineError>,
+) -> EngineError {
+    match res {
+        Ok(_) => panic!("expected qwen4exp GPU setup error"),
+        Err(error) => error,
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn qwen4exp_synthetic_gpu_budget_capacity_and_bounds() {
+    use loki_engine::qwen4exp::Qwen4ExpGpuShared;
+    if !gpu_available() {
+        eprintln!("skipping qwen4exp_synthetic_gpu_budget_capacity_and_bounds: no GPU adapter");
+        return;
+    }
+    let gguf = Arc::new(tiny_gguf());
+    let cfg = tiny_config();
+    // Default budget is capped at 12 GiB including dense/arena/state/scratch;
+    // 1 MiB cannot even hold the 32 MiB uniform arena.
+    let err = expect_gpu_err(Qwen4ExpGpuShared::new(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        8,
+        1,
+        Some(1),
+        None,
+    ));
+    assert!(matches!(err, EngineError::UnsupportedFeature(_)));
+    assert!(err.to_string().contains("too small"), "{err}");
+    // Explicit expert cache above the budget left after fixed allocations.
+    let err = expect_gpu_err(Qwen4ExpGpuShared::new(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        8,
+        1,
+        Some(loki_engine::qwen4exp::gpu::DEFAULT_QWEN4_VRAM_BUDGET_MIB),
+        Some(20_000),
+    ));
+    assert!(matches!(err, EngineError::UnsupportedFeature(_)));
+    assert!(err.to_string().contains("exceeds the VRAM left"), "{err}");
+    // Context capacity beyond the adapter buffer/binding limit is rejected
+    // before any large buffer is created.
+    let err = expect_gpu_err(Qwen4ExpGpuShared::new(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        200_000_000,
+        1,
+        None,
+        Some(1),
+    ));
+    assert!(matches!(err, EngineError::UnsupportedFeature(_)));
+    let text = err.to_string();
+    assert!(text.contains("limit") || text.contains("u32"), "{text}");
+    // A tight but sufficient explicit budget accounts for dense + arena +
+    // state + scratch + active experts + cache; the allocated cache is exact
+    // (last-chunk sizing) and never rounds up over the budget.
+    let shared = Qwen4ExpGpuShared::new(Arc::clone(&gguf), cfg.clone(), 8, 1, Some(64), Some(1))
+        .expect("64 MiB budget fits the tiny fixture");
+    let layout = shared.layout();
+    assert_eq!(layout.configured_capacity, 8);
+    assert_eq!(
+        layout.state_vram_bytes_per_slot,
+        loki_engine::qwen4exp::state::state_bytes(&cfg, 8) as u64
+    );
+    assert!(layout.scratch_vram_bytes_per_slot >= (cfg.n_vocab as u64) * 4);
+    assert!(layout.state_vram_bytes_per_slot > 0);
+    assert_eq!(
+        layout.active_expert_bytes,
+        (cfg.n_expert_used as u64) * layout.expert_slot_bytes
+    );
+    let exact = (layout.expert_cache_slots as u64) * layout.expert_slot_bytes;
+    assert_eq!(layout.expert_cache_bytes, exact);
+    assert!(layout.expert_cache_bytes <= 1024 * 1024);
+    assert!(layout.expert_cache_slots >= cfg.n_expert_used);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn qwen4exp_synthetic_gpu_runner_error_rolls_back_slot() {
+    use loki_engine::qwen4exp::{Qwen4ExpGpuRunner, Qwen4ExpGpuShared};
+    if !gpu_available() {
+        eprintln!("skipping qwen4exp_synthetic_gpu_runner_error_rolls_back_slot: no GPU adapter");
+        return;
+    }
+    let gguf = Arc::new(tiny_gguf());
+    let cfg = tiny_config();
+    let shared =
+        Qwen4ExpGpuShared::new(Arc::clone(&gguf), cfg.clone(), 8, 1, None, Some(1)).unwrap();
+    let mut gpu = Qwen4ExpGpuRunner::from_shared(Arc::clone(&shared), 8).unwrap();
+    let first = gpu.forward_token(3, 0).unwrap().to_vec();
+    assert_eq!(gpu.position(), 1);
+    // Arm a mid-forward readback failure; the runner must roll the slot back
+    // (position 0, recurrent/conv/KV state zeroed) instead of leaving partial
+    // state that a retry would double-apply.
+    gpu.debug_arm_readback_failure();
+    let err = gpu
+        .forward_token(7, 1)
+        .expect_err("injected readback failure must surface");
+    assert!(matches!(err, EngineError::Inference(_)));
+    assert_eq!(gpu.position(), 0);
+    assert!(gpu.tokens().is_empty());
+    // Retrying from position 0 reproduces the first token exactly.
+    let retry = gpu.forward_token(3, 0).unwrap().to_vec();
+    assert_eq!(retry, first);
+    assert_eq!(gpu.position(), 1);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn qwen4exp_synthetic_quantized_gpu_parity_and_cache_eviction() {
+    use loki_engine::qwen4exp::{Qwen4ExpGpuRunner, Qwen4ExpGpuShared};
+    if !gpu_available() {
+        eprintln!(
+            "skipping qwen4exp_synthetic_quantized_gpu_parity_and_cache_eviction: no GPU adapter"
+        );
+        return;
+    }
+    let gguf = Arc::new(quant_tiny_gguf());
+    let cfg = quant_tiny_config();
+    let mut cpu = Qwen4ExpRunner::new(Arc::clone(&gguf), cfg.clone(), 8).unwrap();
+    // 2 MiB cache: 6 slots for the 319,488-byte layer-1 slot, fewer than the 8
+    // (layer, expert) keys, so varied tokens force misses, evictions and hits.
+    // The allocation is exact, not rounded up to whole 256 MiB chunks (H1).
+    let shared =
+        Qwen4ExpGpuShared::new(Arc::clone(&gguf), cfg.clone(), 8, 1, None, Some(2)).unwrap();
+    let layout = shared.layout();
+    let expected_slots = (2 * 1024 * 1024 / layout.expert_slot_bytes) as usize;
+    assert_eq!(layout.expert_slot_bytes, 319_488);
+    assert_eq!(layout.expert_cache_slots, expected_slots);
+    assert_eq!(expected_slots, 6);
+    assert!(layout.expert_cache_slots >= cfg.n_expert_used);
+    assert!(layout.expert_cache_slots < 8);
+    assert_eq!(layout.configured_capacity, 8);
+    assert_eq!(
+        layout.state_vram_bytes_per_slot,
+        loki_engine::qwen4exp::state::state_bytes(&cfg, 8) as u64
+    );
+    assert!(layout.scratch_vram_bytes_per_slot > 0);
+    assert_eq!(
+        layout.active_expert_bytes,
+        (cfg.n_expert_used as u64) * layout.expert_slot_bytes
+    );
+    assert_eq!(
+        layout.expert_cache_bytes,
+        (expected_slots as u64) * layout.expert_slot_bytes,
+        "cache allocation must be exact, not rounded up to whole chunks"
+    );
+    assert!(layout.expert_cache_bytes <= 2 * 1024 * 1024);
+    let mut gpu = Qwen4ExpGpuRunner::from_shared(Arc::clone(&shared), 8).unwrap();
+
+    let token_sequence = [5u32, 17, 23, 41, 7, 19, 31, 3];
+    let cpu_l0 = cpu.forward_token(token_sequence[0], 0).unwrap().to_vec();
+    let gpu_l0 = gpu.forward_token(token_sequence[0], 0).unwrap().to_vec();
+    let diff0 = max_abs_diff(&cpu_l0, &gpu_l0);
+    eprintln!("qwen4exp quantized synthetic first-token max abs logit diff = {diff0:.6}");
+    assert!(
+        diff0 < 5e-3,
+        "quantized first-token logits differ by {diff0}"
+    );
+    assert_eq!(argmax(&cpu_l0), argmax(&gpu_l0));
+
+    for step in 1..token_sequence.len() {
+        let t = token_sequence[step];
+        cpu.forward_token(t, step).unwrap();
+        gpu.forward_token(t, step).unwrap();
+        let diff = max_abs_diff(cpu.logits(), gpu.logits());
+        let ct = argmax(cpu.logits());
+        let gt = argmax(gpu.logits());
+        assert_eq!(gt, ct, "argmax divergence at position {step}");
+        assert!(
+            diff < 5e-3,
+            "quantized logits differ by {diff} at position {step}"
+        );
+    }
+    let final_diff = max_abs_diff(cpu.logits(), gpu.logits());
+    eprintln!("qwen4exp quantized synthetic final logits max abs diff = {final_diff:.6}");
+    assert!(
+        final_diff < 5e-3,
+        "quantized final logits differ by {final_diff}"
+    );
+    let (hits, misses, uploaded) = shared.cache_stats();
+    assert_eq!(
+        hits + misses,
+        (token_sequence.len() * 2 * 2) as u64,
+        "2 layers x top-2 x 8 tokens"
+    );
+    assert!(
+        hits > 0,
+        "warm/cached experts must be hit (hits={hits} misses={misses})"
+    );
+    assert!(
+        misses > 0,
+        "misses and evictions must occur (hits={hits} misses={misses})"
+    );
+    assert!(uploaded > 0, "misses must upload expert slices");
+    assert!(
+        shared.cached_bind_group_count() > 0,
+        "bind groups must be cached while the runner is alive"
+    );
+    drop(gpu);
+    assert_eq!(
+        shared.cached_bind_group_count(),
+        0,
+        "dropping a runner must purge its cached bind groups"
+    );
 }
 
 #[test]
@@ -1277,6 +1803,10 @@ fn qwen4exp_gpu_real_smoke_and_speed() {
         .expect("layout");
     assert_eq!(layout.full_gpu, false);
     assert_eq!(layout.hybrid, true);
+    assert_eq!(layout.configured_capacity, 512);
+    assert_eq!(layout.state_vram_bytes_per_slot, info.kv_cache_bytes as u64);
+    assert!(layout.scratch_vram_bytes_per_slot > 0);
+    assert_eq!(layout.active_expert_bytes, 8 * layout.expert_slot_bytes);
     assert_eq!(info.kv_type, "f32");
 
     // France greedy: cold expert cache (first request), then warm cache.
@@ -1332,17 +1862,24 @@ fn qwen4exp_gpu_real_smoke_and_speed() {
         cpu_out.stats.tokens_per_second,
         cpu_wall
     );
-    assert!(gpu_out.tokens.len() >= 15, "{:?}", gpu_out.tokens);
-    assert!(cpu_out.tokens.len() >= 15, "{:?}", cpu_out.tokens);
+    assert!(gpu_out.tokens.len() >= 16, "{:?}", gpu_out.tokens);
+    assert!(cpu_out.tokens.len() >= 16, "{:?}", cpu_out.tokens);
     assert_eq!(&gpu_out.tokens[..15], GOLDEN_EIFFEL_PREFIX);
     assert_eq!(&cpu_out.tokens[..15], GOLDEN_EIFFEL_PREFIX);
+    // Stronger than the 15-token prefix: the full 16-token Eiffel greedy
+    // stream (including the near-tie token 16 " designed") must match CPU
+    // token-for-token on this checkpoint/hardware (both f32 paths).
+    assert_eq!(
+        gpu_out.tokens, cpu_out.tokens,
+        "GPU and CPU 16-token Eiffel greedy streams diverged"
+    );
     let divergence = gpu_out
         .tokens
         .iter()
         .zip(cpu_out.tokens.iter())
         .position(|(a, b)| a != b);
     eprintln!(
-        "qwen4exp GPU-vs-CPU Eiffel16 first divergence index: {divergence:?} (near-tie tolerance documented)"
+        "qwen4exp GPU-vs-CPU Eiffel16 first divergence index: {divergence:?} (tokens matched in full)"
     );
 }
 

@@ -18,6 +18,7 @@
 //! experts live in the host mmap and move into an LRU-managed VRAM slot on a
 //! cache miss (`--moe-expert-cache-mib` / `--vram-budget-mib`).
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,6 +38,12 @@ use crate::EngineError;
 /// Default routed-expert VRAM cache budget (MiB) when neither
 /// `--moe-expert-cache-mib` nor `--vram-budget-mib` is given.
 pub const DEFAULT_QWEN4_EXPERT_CACHE_MIB: u64 = 8192;
+/// Default total VRAM budget (MiB) used when `--vram-budget-mib` is not given.
+/// It covers dense weights, per-slot state/scratch/readback/active-expert
+/// buffers, the 32 MiB uniform arena and the routed-expert cache. Machines
+/// with less VRAM pass a smaller `--vram-budget-mib`; allocation failures are
+/// reported as clean `EngineError`s (never wgpu panics).
+pub const DEFAULT_QWEN4_VRAM_BUDGET_MIB: u64 = 12_288;
 pub const MAX_QWEN4_EXPERT_CACHE_MIB: u64 = crate::qwen4exp::config::MAX_QWEN4_EXPERT_CACHE_MIB;
 /// True when at least one non-CPU wgpu adapter matches the optional
 /// `LOKI_GPU_ADAPTER` substring filter (same rule `pick_adapter` uses).
@@ -111,13 +118,14 @@ enum GemvKind {
 }
 
 impl GemvKind {
-    fn entry(self) -> &'static str {
+    /// Entry point for generic (dense/shared) GEMV. Only Q8_0 and F32 are
+    /// valid dense weight kinds; K-quants are exposed solely through the
+    /// rank-batched expert kernels.
+    fn dense_entry(self) -> Option<&'static str> {
         match self {
-            GemvKind::Q8_0 => "gemv_q8_0",
-            GemvKind::F32 => "gemv_f32",
-            GemvKind::Q4K => "gemv_q4k",
-            GemvKind::Q5K => "gemv_q5k",
-            GemvKind::Q6K => "gemv_q6k",
+            GemvKind::Q8_0 => Some("gemv_q8_0"),
+            GemvKind::F32 => Some("gemv_f32"),
+            GemvKind::Q4K | GemvKind::Q5K | GemvKind::Q6K => None,
         }
     }
 
@@ -240,6 +248,63 @@ struct ExpertTensor {
     total_bytes: u64,
 }
 
+/// Pure layout validation for a routed-expert tensor; `row_bytes` comes from
+/// the quant type (bytes per 32/256-value block) and must satisfy the shader
+/// row-stride contract: byte stride must be a multiple of 4 (`row_words`), not
+/// only the per-expert slice. Otherwise a GEMV kernel truncating
+/// `row * row_words` silently reads shifted rows.
+fn validate_expert_layout(
+    name: &str,
+    kind: GemvKind,
+    cols: usize,
+    n_expert: usize,
+    rows_per_expert: usize,
+    total_rows: usize,
+    total_bytes: u64,
+) -> Result<(usize, usize), EngineError> {
+    let expected_rows = n_expert
+        .checked_mul(rows_per_expert)
+        .ok_or_else(|| EngineError::Inference("expert row count overflow".into()))?;
+    if total_rows != expected_rows {
+        return Err(EngineError::Inference(format!(
+            "qwen4exp gpu: tensor '{name}' has {total_rows} rows, expected {expected_rows}"
+        )));
+    }
+    let row_bytes = kind.row_bytes(cols).map_err(|e| {
+        EngineError::Inference(format!(
+            "qwen4exp gpu: routed expert tensor '{name}' has invalid row geometry: {e}"
+        ))
+    })?;
+    if row_bytes == 0 || row_bytes % 4 != 0 {
+        return Err(EngineError::UnsupportedFeature(format!(
+            "qwen4exp gpu: routed expert tensor '{name}' row stride {row_bytes} bytes ({cols} values) is not 4-byte word-aligned; the {kind:?} kernels require a word-aligned row stride (use block-aligned dimensions)"
+        )));
+    }
+    // Keep row_words call in the contract: it rejects the same non-aligned
+    // shapes and documents the exact stride the WGSL kernels index with.
+    let row_words = kind.row_words(cols).map_err(EngineError::Inference)?;
+    if row_words == 0 {
+        return Err(EngineError::UnsupportedFeature(format!(
+            "qwen4exp gpu: routed expert tensor '{name}' has an empty row stride"
+        )));
+    }
+    let expected_bytes = (total_rows as u64).saturating_mul(row_bytes as u64);
+    if total_bytes != expected_bytes {
+        return Err(EngineError::Inference(format!(
+            "qwen4exp gpu: tensor '{name}' byte size {total_bytes} does not match {total_rows} rows x {row_bytes} bytes"
+        )));
+    }
+    let sub_bytes = rows_per_expert
+        .checked_mul(row_bytes)
+        .ok_or_else(|| EngineError::Inference("expert slice size overflow".into()))?;
+    if sub_bytes == 0 || sub_bytes % 4 != 0 {
+        return Err(EngineError::Inference(format!(
+            "qwen4exp gpu: tensor '{name}' per-expert slice {sub_bytes} is not word-aligned"
+        )));
+    }
+    Ok((row_words as usize, sub_bytes))
+}
+
 impl ExpertTensor {
     fn new(
         gguf: &GgufFile,
@@ -252,14 +317,6 @@ impl ExpertTensor {
             .ok_or_else(|| EngineError::MissingTensor(name.to_string()))?;
         let cols = info.ne(0) as usize;
         let total_rows = info.rows() as usize;
-        let expected_rows = n_expert
-            .checked_mul(rows_per_expert)
-            .ok_or_else(|| EngineError::Inference("expert row count overflow".into()))?;
-        if total_rows != expected_rows {
-            return Err(EngineError::Inference(format!(
-                "qwen4exp gpu: tensor '{name}' has {total_rows} rows, expected {expected_rows}"
-            )));
-        }
         let kind = match info.ty {
             GgmlType::Q8_0 => GemvKind::Q8_0,
             GgmlType::F32 => GemvKind::F32,
@@ -272,22 +329,16 @@ impl ExpertTensor {
                 )))
             }
         };
-        let expected_row_bytes = kind.row_bytes(cols).map_err(EngineError::Inference)?;
         let total_bytes = gguf.tensor_bytes(name)?.len() as u64;
-        if total_bytes != (total_rows as u64).saturating_mul(expected_row_bytes as u64) {
-            return Err(EngineError::Inference(format!(
-                "qwen4exp gpu: tensor '{name}' byte size {total_bytes} does not match {} rows x {expected_row_bytes} bytes",
-                total_rows
-            )));
-        }
-        let sub_bytes = rows_per_expert
-            .checked_mul(expected_row_bytes)
-            .ok_or_else(|| EngineError::Inference("expert slice size overflow".into()))?;
-        if sub_bytes == 0 || sub_bytes % 4 != 0 {
-            return Err(EngineError::Inference(format!(
-                "qwen4exp gpu: tensor '{name}' per-expert slice {sub_bytes} is not word-aligned"
-            )));
-        }
+        let (_row_words, sub_bytes) = validate_expert_layout(
+            name,
+            kind,
+            cols,
+            n_expert,
+            rows_per_expert,
+            total_rows,
+            total_bytes,
+        )?;
         Ok(Self {
             name: name.to_string(),
             kind,
@@ -365,6 +416,30 @@ fn bf16_to_f32(bits: u16) -> f32 {
 /// Expert cache entry key: (layer, expert).
 type ExpertKey = (usize, usize);
 
+/// Exact chunk sizes (in slots) for a routed-expert cache of `total_slots`
+/// slots packed into chunks of at most `chunk_target_bytes`: every chunk is
+/// full except the last, which holds exactly the remaining slots, so the
+/// allocated bytes equal `total_slots * slot_bytes` with no over-allocation.
+fn expert_cache_chunk_slots(
+    total_slots: usize,
+    slot_bytes: usize,
+    chunk_target_bytes: u64,
+) -> Vec<usize> {
+    if total_slots == 0 || slot_bytes == 0 {
+        return Vec::new();
+    }
+    let slots_per_chunk = ((chunk_target_bytes / slot_bytes as u64) as usize).max(1);
+    let chunk_count = total_slots.div_ceil(slots_per_chunk);
+    let mut out = Vec::with_capacity(chunk_count);
+    let mut remaining = total_slots;
+    while remaining > 0 {
+        let here = remaining.min(slots_per_chunk);
+        out.push(here);
+        remaining -= here;
+    }
+    out
+}
+
 struct ExpertCache {
     chunks: Vec<wgpu::Buffer>,
     slots_per_chunk: usize,
@@ -373,15 +448,35 @@ struct ExpertCache {
     stamps: Vec<u64>,
     map: HashMap<ExpertKey, usize>,
     tick: u64,
+    hits: u64,
+    misses: u64,
+    uploaded_bytes: u64,
 }
 
 impl ExpertCache {
-    fn new(device: &wgpu::Device, total_slots: usize, slot_bytes: usize) -> Self {
+    fn new(
+        device: &wgpu::Device,
+        total_slots: usize,
+        slot_bytes: usize,
+        max_buffer_bytes: u64,
+    ) -> Result<Self, EngineError> {
+        if total_slots == 0 || slot_bytes == 0 {
+            return Err(EngineError::Inference(
+                "qwen4exp gpu: empty expert cache request".into(),
+            ));
+        }
         let slots_per_chunk = ((CHUNK_TARGET_BYTES / slot_bytes as u64) as usize).max(1);
-        let chunk_bytes = (slots_per_chunk * slot_bytes) as u64;
-        let chunk_count = total_slots.div_ceil(slots_per_chunk);
-        let mut chunks = Vec::with_capacity(chunk_count);
-        for i in 0..chunk_count {
+        let chunk_slots = expert_cache_chunk_slots(total_slots, slot_bytes, CHUNK_TARGET_BYTES);
+        let mut chunks = Vec::with_capacity(chunk_slots.len());
+        for (i, slots_here) in chunk_slots.into_iter().enumerate() {
+            let chunk_bytes = (slots_here as u64)
+                .checked_mul(slot_bytes as u64)
+                .ok_or_else(|| EngineError::Inference("expert cache chunk size overflow".into()))?;
+            if chunk_bytes == 0 || chunk_bytes > max_buffer_bytes {
+                return Err(EngineError::UnsupportedFeature(format!(
+                    "qwen4exp gpu: expert cache chunk {i} needs {chunk_bytes} bytes, exceeding the adapter buffer limit {max_buffer_bytes}; lower --moe-expert-cache-mib or --vram-budget-mib"
+                )));
+            }
             chunks.push(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(&format!("loki-qwen4-expert-cache-{i}")),
                 size: chunk_bytes,
@@ -391,7 +486,7 @@ impl ExpertCache {
                 mapped_at_creation: false,
             }));
         }
-        Self {
+        Ok(Self {
             chunks,
             slots_per_chunk,
             slot_bytes,
@@ -399,13 +494,24 @@ impl ExpertCache {
             stamps: vec![0; total_slots],
             map: HashMap::new(),
             tick: 0,
-        }
+            hits: 0,
+            misses: 0,
+            uploaded_bytes: 0,
+        })
     }
 
     fn slot_location(&self, slot: usize) -> (usize, u64) {
         let chunk = slot / self.slots_per_chunk;
         let local = slot % self.slots_per_chunk;
         (chunk, (local * self.slot_bytes) as u64)
+    }
+
+    fn allocated_bytes(&self) -> u64 {
+        self.chunks.iter().map(|c| c.size()).sum()
+    }
+
+    fn stats(&self) -> (u64, u64, u64) {
+        (self.hits, self.misses, self.uploaded_bytes)
     }
 
     /// Claim a cache slot for `(layer, expert)`: returns `(slot, hit)`.
@@ -417,8 +523,10 @@ impl ExpertCache {
         let tick = self.tick;
         if let Some(&slot) = self.map.get(&key) {
             self.stamps[slot] = tick;
+            self.hits += 1;
             return (slot, true);
         }
+        self.misses += 1;
         let slot = if let Some(free) = self.keys.iter().position(|k| k.is_none()) {
             free
         } else {
@@ -553,6 +661,7 @@ struct Batch<'a> {
     uniform: Vec<u8>,
     records: Vec<DispatchRec>,
     encoder: wgpu::CommandEncoder,
+    error: Option<String>,
 }
 
 impl<'a> Batch<'a> {
@@ -569,6 +678,7 @@ impl<'a> Batch<'a> {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("loki-qwen4-gpu"),
                 }),
+            error: None,
         }
     }
 
@@ -582,10 +692,17 @@ impl<'a> Batch<'a> {
         if grid.0 == 0 || grid.1 == 0 {
             return;
         }
+        if self.error.is_some() {
+            return;
+        }
         let stride = self.shared.uniform_stride as usize;
         let slot = self.uniform.len();
         if slot + stride > BATCH_UNIFORM_SLOTS * stride {
-            panic!("qwen4exp gpu: batch uniform budget exceeded for '{entry}'");
+            self.error = Some(format!(
+                "qwen4exp gpu: batch dispatch budget exceeded at '{entry}' ({} dispatches; max {BATCH_UNIFORM_SLOTS})",
+                self.records.len()
+            ));
+            return;
         }
         self.uniform
             .extend_from_slice(bytemuck::cast_slice(uniform));
@@ -633,6 +750,11 @@ impl<'a> Batch<'a> {
         epilogue: u32,
         fval: f32,
     ) {
+        let Some(entry) = kind.dense_entry() else {
+            self.error
+                .get_or_insert_with(|| format!("qwen4exp gpu: {kind:?} is not a dense GEMV kind"));
+            return;
+        };
         let mut p = [0u32; GEMV_UNIFORM_WORDS];
         p[0] = rows as u32;
         p[1] = cols as u32;
@@ -643,7 +765,7 @@ impl<'a> Batch<'a> {
         p[6] = fval.to_bits();
         let d = &self.shared.dummy;
         self.dispatch(
-            kind.entry(),
+            entry,
             &p,
             [weight, x_buf, y_buf, d, d, d, d, d],
             row_grid(rows),
@@ -749,7 +871,10 @@ impl<'a> Batch<'a> {
         self.dispatch(entry, &params.0, buffers, grid);
     }
 
-    fn submit(&mut self) {
+    fn submit(&mut self) -> Result<(), EngineError> {
+        if let Some(error) = self.error.take() {
+            return Err(EngineError::Inference(error));
+        }
         if !self.records.is_empty() {
             self.shared
                 .queue
@@ -782,6 +907,7 @@ impl<'a> Batch<'a> {
         let finished = std::mem::replace(&mut self.encoder, next).finish();
         self.shared.queue.submit(Some(finished));
         self.base = self.shared.reserve_uniform_region();
+        Ok(())
     }
 }
 
@@ -904,6 +1030,131 @@ fn validate_gpu_geometry(cfg: &Qwen4ExpConfig) -> Result<(), EngineError> {
     Ok(())
 }
 
+/// Device-limit and byte-size accounting for one runner's GPU buffers.
+#[derive(Debug)]
+struct CapacitySizes {
+    scratch_bytes: u64,
+    state_bytes: u64,
+    readback_bytes: u64,
+    max_blocks: usize,
+}
+
+fn check_gpu_buffer_limit(
+    label: &str,
+    bytes: u64,
+    max_buffer_bytes: u64,
+    max_binding_bytes: u64,
+) -> Result<(), EngineError> {
+    let limit = max_buffer_bytes.min(max_binding_bytes);
+    if bytes == 0 || bytes > limit {
+        return Err(EngineError::UnsupportedFeature(format!(
+            "qwen4exp gpu: {label} needs {bytes} bytes, exceeding the adapter buffer/storage-binding limit {limit} bytes (max_buffer_size={max_buffer_bytes}, max_storage_buffer_binding_size={max_binding_bytes}); reduce --ctx-size / context capacity or the number of slots"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate that a context capacity fits the adapter's buffer/binding limits
+/// and the u32 word offsets used by the kernels, returning the exact per-slot
+/// byte sizes for budget accounting.
+fn validate_gpu_capacity(
+    cfg: &Qwen4ExpConfig,
+    capacity: usize,
+    max_buffer_bytes: u64,
+    max_binding_bytes: u64,
+) -> Result<CapacitySizes, EngineError> {
+    if capacity == 0 {
+        return Err(EngineError::Inference(
+            "qwen4exp context capacity must be positive".into(),
+        ));
+    }
+    let ratio = cfg.indexer_compress_ratio.max(1) as u64;
+    let cap = capacity as u64;
+    let blocks = cap / ratio + 1;
+    let qsa = cfg.qsa_layers() as u64;
+    let kvdim = cfg.kv_dim() as u64;
+    let idim = cfg.indexer_head_dim as u64;
+    let kv_words = qsa
+        .checked_mul(cap)
+        .and_then(|v| v.checked_mul(kvdim))
+        .ok_or_else(|| EngineError::Inference("KV cache word count overflow".into()))?;
+    let pooled_words = qsa
+        .checked_mul(blocks)
+        .and_then(|v| v.checked_mul(idim))
+        .ok_or_else(|| EngineError::Inference("indexer pool word count overflow".into()))?;
+    let tail_words = qsa
+        .checked_mul(idim)
+        .ok_or_else(|| EngineError::Inference("indexer tail word count overflow".into()))?;
+    let gdn_conv_len = (cfg.gdn_conv_channels() * 3) as u64;
+    let ssm_len = (cfg.gdn_v_heads as u64)
+        .checked_mul(cfg.gdn_head_dim as u64)
+        .and_then(|v| v.checked_mul(cfg.gdn_head_dim as u64))
+        .ok_or_else(|| EngineError::Inference("GDN state word count overflow".into()))?;
+    let gdn_words = (cfg.gdn_layers() as u64)
+        .checked_mul(gdn_conv_len + ssm_len)
+        .ok_or_else(|| EngineError::Inference("GDN state word count overflow".into()))?;
+    let ple_words = if cfg.ple_layers.contains(&PLE_LAYER) {
+        (cfg.hc_width() as u64)
+            .checked_mul((cfg.ple_conv_kernel - 1) as u64)
+            .and_then(|v| v.checked_mul(cfg.ple_ngram_size as u64))
+            .ok_or_else(|| EngineError::Inference("PLE history word count overflow".into()))?
+    } else {
+        0
+    };
+    for (label, words) in [
+        ("sparse KV cache (K or V)", kv_words),
+        ("indexer block pool", pooled_words),
+        ("indexer tail", tail_words),
+        ("GDN state", gdn_words),
+        ("PLE history", ple_words),
+    ] {
+        if words > u32::MAX as u64 {
+            return Err(EngineError::UnsupportedFeature(format!(
+                "qwen4exp gpu: {label} for context capacity {capacity} needs {words} words, exceeding u32 word offsets; reduce --ctx-size"
+            )));
+        }
+    }
+    // build_scratch validates u32 word offsets and all activation/logits sizes.
+    let so = build_scratch(cfg, capacity)?;
+    let scratch_bytes = so.total_words as u64 * 4;
+    check_gpu_buffer_limit(
+        "activation scratch/logits arena",
+        scratch_bytes,
+        max_buffer_bytes,
+        max_binding_bytes,
+    )?;
+    for (label, words) in [
+        ("sparse KV cache buffer", kv_words),
+        ("indexer block pool buffer", pooled_words),
+        ("indexer tail buffer", tail_words),
+        ("GDN state buffer", gdn_words),
+        ("PLE history buffer", ple_words),
+    ] {
+        let bytes = words.saturating_mul(4);
+        if bytes > 0 {
+            check_gpu_buffer_limit(label, bytes, max_buffer_bytes, max_binding_bytes)?;
+        }
+    }
+    let max_blocks = blocks as usize;
+    let router_rb_bytes = cfg.n_expert.max(4) as u64 * 4;
+    let scores_rb_bytes = max_blocks.max(4) as u64 * 4;
+    let logits_rb_bytes = cfg.n_vocab.max(4) as u64 * 4;
+    for (label, bytes) in [
+        ("router readback buffer", router_rb_bytes),
+        ("indexer score readback buffer", scores_rb_bytes),
+        ("logits readback buffer", logits_rb_bytes),
+    ] {
+        check_gpu_buffer_limit(label, bytes, max_buffer_bytes, max_binding_bytes)?;
+    }
+    let readback_bytes = router_rb_bytes + scores_rb_bytes + logits_rb_bytes;
+    Ok(CapacitySizes {
+        scratch_bytes,
+        state_bytes: state_bytes(cfg, capacity) as u64,
+        readback_bytes,
+        max_blocks,
+    })
+}
+
 impl Qwen4ExpGpuShared {
     /// Load the architecture's dense weights into VRAM, build the wgpu
     /// pipelines and allocate the routed-expert cache.
@@ -924,10 +1175,23 @@ impl Qwen4ExpGpuShared {
                 "qwen4exp context capacity must be positive".into(),
             ));
         }
+        if slots == 0 {
+            return Err(EngineError::Inference(
+                "qwen4exp GPU runner needs at least one slot".into(),
+            ));
+        }
         let (adapter, device, queue) = create_gpu_device()
             .map_err(|e| EngineError::Inference(format!("qwen4exp gpu: {e}")))?;
         let limits = device.limits();
+        let max_buffer_bytes = limits.max_buffer_size;
         let max_storage_bind = limits.max_storage_buffer_binding_size as u64;
+        let max_binding_bytes = max_buffer_bytes.min(max_storage_bind);
+        let cap_sizes = validate_gpu_capacity(&cfg, capacity, max_buffer_bytes, max_binding_bytes)?;
+        // Catch wgpu validation/OOM errors as clean EngineErrors instead of
+        // letting the uncaptured-error handler panic (e.g. VRAM exhaustion on
+        // a card smaller than the requested expert cache).
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let hidden = cfg.n_embd;
         let width = cfg.hc_width();
         let hd = cfg.gdn_head_dim;
@@ -1021,9 +1285,9 @@ impl Qwen4ExpGpuShared {
             }
             let kind =
                 kind.ok_or_else(|| EngineError::Inference("empty dense tensor list".into()))?;
-            if payload.len() as u64 > max_storage_bind {
+            if payload.len() as u64 > max_binding_bytes {
                 return Err(EngineError::UnsupportedFeature(format!(
-                    "qwen4exp gpu: dense tensor group '{}' ({} bytes) exceeds the adapter storage binding limit {max_storage_bind}",
+                    "qwen4exp gpu: dense tensor group '{}' ({} bytes) exceeds the adapter buffer/storage-binding limit {max_binding_bytes} (max_buffer_size={max_buffer_bytes}, max_storage_buffer_binding_size={max_storage_bind})",
                     names.join("+"),
                     payload.len()
                 )));
@@ -1279,11 +1543,12 @@ impl Qwen4ExpGpuShared {
             .max()
             .unwrap_or(0)
             .max(4);
-        if slot_bytes as u64 > max_storage_bind {
-            return Err(EngineError::UnsupportedFeature(
-                "qwen4exp gpu: expert slot exceeds adapter storage binding limit".into(),
-            ));
-        }
+        check_gpu_buffer_limit(
+            "routed expert slot",
+            slot_bytes as u64,
+            max_buffer_bytes,
+            max_storage_bind,
+        )?;
         let routed_total: u64 = layers
             .iter()
             .map(|l| {
@@ -1294,101 +1559,146 @@ impl Qwen4ExpGpuShared {
                     .saturating_add(l.moe.down_exps.total_bytes)
             })
             .sum();
-        let state_slot_bytes = state_bytes(&cfg, capacity) as u64;
-        let total_state = state_slot_bytes.saturating_mul(slots.max(1) as u64);
-        let min_cache = (cfg.n_expert_used.max(1) as u64).saturating_mul(slot_bytes as u64);
-        let cache_bytes = if let Some(budget_mib) = vram_budget_mib {
-            if budget_mib == 0 {
-                return Err(EngineError::UnsupportedFeature(
-                    "qwen4exp gpu: --vram-budget-mib must be positive".into(),
-                ));
-            }
-            let budget = budget_mib.checked_mul(1024 * 1024).ok_or_else(|| {
+        let top_k = cfg.n_expert_used.max(1) as u64;
+        let active_bytes = top_k
+            .checked_mul(slot_bytes as u64)
+            .ok_or_else(|| EngineError::Inference("active expert buffer size overflow".into()))?;
+        check_gpu_buffer_limit(
+            "active expert buffer",
+            active_bytes,
+            max_buffer_bytes,
+            max_storage_bind,
+        )?;
+        let min_align = device.limits().min_uniform_buffer_offset_alignment as u64;
+        let uniform_stride = (min_align.max(256) + 255) / 256 * 256;
+        let arena_slots = (UNIFORM_ARENA_BYTES / uniform_stride).max(BATCH_UNIFORM_SLOTS as u64);
+        let arena_bytes = arena_slots * uniform_stride;
+        if uniform_stride * BATCH_UNIFORM_SLOTS as u64 > arena_bytes {
+            return Err(EngineError::UnsupportedFeature(
+                "qwen4exp gpu: uniform alignment exceeds the uniform arena".into(),
+            ));
+        }
+        let state_slot_bytes = cap_sizes.state_bytes;
+        let scratch_bytes = cap_sizes.scratch_bytes;
+        let readback_bytes = cap_sizes.readback_bytes;
+        let per_slot = state_slot_bytes
+            .checked_add(scratch_bytes)
+            .and_then(|v| v.checked_add(active_bytes))
+            .and_then(|v| v.checked_add(readback_bytes))
+            .ok_or_else(|| EngineError::Inference("per-slot GPU memory size overflow".into()))?;
+        let slots_u64 = slots as u64;
+        let slots_total = per_slot
+            .checked_mul(slots_u64)
+            .ok_or_else(|| EngineError::Inference("slot GPU memory size overflow".into()))?;
+        let aux_bytes = (aux.words.len() as u64).saturating_mul(4);
+        let perm_bytes = (perm.len() as u64).saturating_mul(4);
+        let shared_fixed = dense_bytes
+            .checked_add(aux_bytes)
+            .and_then(|v| v.checked_add(perm_bytes))
+            .and_then(|v| v.checked_add(16)) // dummy buffer
+            .and_then(|v| v.checked_add(arena_bytes))
+            .ok_or_else(|| EngineError::Inference("shared GPU memory size overflow".into()))?;
+        let min_cache = top_k
+            .checked_mul(slot_bytes as u64)
+            .ok_or_else(|| EngineError::Inference("minimum expert cache size overflow".into()))?;
+        let effective_budget_mib = vram_budget_mib.unwrap_or(DEFAULT_QWEN4_VRAM_BUDGET_MIB);
+        if effective_budget_mib == 0 {
+            return Err(EngineError::UnsupportedFeature(
+                "qwen4exp gpu: --vram-budget-mib must be positive".into(),
+            ));
+        }
+        let budget = effective_budget_mib
+            .checked_mul(1024 * 1024)
+            .ok_or_else(|| {
                 EngineError::UnsupportedFeature(
                     "qwen4exp gpu: --vram-budget-mib overflows bytes".into(),
                 )
             })?;
-            let floor = dense_bytes
-                .saturating_add(total_state)
-                .saturating_add(min_cache);
-            if budget < floor {
-                return Err(EngineError::UnsupportedFeature(format!(
-                        "qwen4exp gpu: --vram-budget-mib {budget_mib} is too small: dense weights {:.1} MiB + per-slot state {:.1} MiB x {} slot(s) + minimum {}-slot expert cache {:.1} MiB = {:.1} MiB",
-                        dense_bytes as f64 / 1048576.0,
-                        state_slot_bytes as f64 / 1048576.0,
-                        slots.max(1),
-                        cfg.n_expert_used,
-                        min_cache as f64 / 1048576.0,
-                        floor as f64 / 1048576.0,
+        let floor = shared_fixed
+            .checked_add(slots_total)
+            .and_then(|v| v.checked_add(min_cache))
+            .ok_or_else(|| EngineError::Inference("GPU VRAM budget arithmetic overflow".into()))?;
+        if budget < floor {
+            let source = if vram_budget_mib.is_some() {
+                format!("--vram-budget-mib {effective_budget_mib}")
+            } else {
+                format!("the default VRAM budget {effective_budget_mib} MiB (--vram-budget-mib not set)")
+            };
+            return Err(EngineError::UnsupportedFeature(format!(
+                "qwen4exp gpu: {source} is too small: dense weights {:.1} MiB + uniform arena {:.1} MiB + {} slot(s) x (state {:.1} + scratch/logits {:.1} + active experts {:.1} + readback {:.1}) MiB + minimum {top_k}-slot expert cache {:.1} MiB = {:.1} MiB; raise --vram-budget-mib or lower --ctx-size / slots",
+                dense_bytes as f64 / 1048576.0,
+                arena_bytes as f64 / 1048576.0,
+                slots,
+                state_slot_bytes as f64 / 1048576.0,
+                scratch_bytes as f64 / 1048576.0,
+                active_bytes as f64 / 1048576.0,
+                readback_bytes as f64 / 1048576.0,
+                min_cache as f64 / 1048576.0,
+                floor as f64 / 1048576.0,
+            )));
+        }
+        let avail = budget - shared_fixed - slots_total;
+        let cache_bytes = match moe_cache_mib {
+            Some(0) => {
+                return Err(EngineError::UnsupportedFeature(
+                    "qwen4exp gpu: --moe-expert-cache-mib 0 disables the routed expert cache; use --device cpu or a positive cache budget".into(),
+                ))
+            }
+            Some(c) => {
+                if c > MAX_QWEN4_EXPERT_CACHE_MIB {
+                    return Err(EngineError::UnsupportedFeature(format!(
+                        "qwen4exp gpu: --moe-expert-cache-mib {c} exceeds the supported maximum {MAX_QWEN4_EXPERT_CACHE_MIB} MiB"
                     )));
-            }
-            let avail = budget - dense_bytes - total_state;
-            match moe_cache_mib {
-                Some(c) => {
-                    let requested = c.checked_mul(1024 * 1024).ok_or_else(|| {
-                        EngineError::UnsupportedFeature(
-                            "qwen4exp gpu: --moe-expert-cache-mib overflows bytes".into(),
-                        )
-                    })?;
-                    if requested > avail {
-                        return Err(EngineError::UnsupportedFeature(format!(
-                                "qwen4exp gpu: --moe-expert-cache-mib {c} exceeds the VRAM left by --vram-budget-mib {budget_mib} after dense weights and state ({:.1} MiB)",
-                                avail as f64 / 1048576.0
-                            )));
-                    }
-                    requested
                 }
-                None => avail.min(mib(DEFAULT_QWEN4_EXPERT_CACHE_MIB)),
-            }
-        } else {
-            match moe_cache_mib {
-                    Some(0) => {
-                        return Err(EngineError::UnsupportedFeature(
-                            "qwen4exp gpu: --moe-expert-cache-mib 0 disables the routed expert cache; use --device cpu or a positive cache budget".into(),
-                        ))
-                    }
-                    Some(c) => {
-                        if c > MAX_QWEN4_EXPERT_CACHE_MIB {
-                            return Err(EngineError::UnsupportedFeature(format!(
-                                "qwen4exp gpu: --moe-expert-cache-mib {c} exceeds the supported maximum {MAX_QWEN4_EXPERT_CACHE_MIB} MiB"
-                            )));
-                        }
-                        mib(c)
-                    }
-                    None => mib(DEFAULT_QWEN4_EXPERT_CACHE_MIB),
+                let requested = mib(c);
+                if requested > avail {
+                    let source = if vram_budget_mib.is_some() {
+                        format!("--vram-budget-mib {effective_budget_mib}")
+                    } else {
+                        format!("the default VRAM budget {effective_budget_mib} MiB")
+                    };
+                    return Err(EngineError::UnsupportedFeature(format!(
+                        "qwen4exp gpu: --moe-expert-cache-mib {c} exceeds the VRAM left by {source} after dense weights, arena, scratch and per-slot state ({:.1} MiB available for the expert cache)",
+                        avail as f64 / 1048576.0
+                    )));
                 }
+                requested
+            }
+            None => avail.min(mib(DEFAULT_QWEN4_EXPERT_CACHE_MIB)),
         };
         if cache_bytes < min_cache {
             return Err(EngineError::UnsupportedFeature(format!(
-                    "qwen4exp gpu: expert cache budget {:.1} MiB is too small for the {} slots required by top-{} routing ({:.1} MiB)",
-                    cache_bytes as f64 / 1048576.0,
-                    cfg.n_expert_used,
-                    cfg.n_expert_used,
-                    min_cache as f64 / 1048576.0
-                )));
+                "qwen4exp gpu: expert cache budget {:.1} MiB is too small for the {} slots required by top-{} routing ({:.1} MiB); lower --ctx-size / dense footprint or raise --vram-budget-mib",
+                cache_bytes as f64 / 1048576.0,
+                top_k,
+                top_k,
+                min_cache as f64 / 1048576.0
+            )));
         }
         let total_slots = (cache_bytes / slot_bytes as u64) as usize;
-        let cache = ExpertCache::new(&device, total_slots, slot_bytes);
-        let cache_alloc: u64 = cache.chunks.iter().map(|b| b.size()).sum();
+        let cache = ExpertCache::new(
+            &device,
+            total_slots,
+            slot_bytes,
+            max_buffer_bytes.min(max_storage_bind),
+        )?;
+        let cache_alloc = cache.allocated_bytes();
+        if cache_alloc != (total_slots as u64).saturating_mul(slot_bytes as u64) {
+            return Err(EngineError::Inference(
+                "qwen4exp gpu: expert cache allocated size mismatch".into(),
+            ));
+        }
 
         let aux_buf = storage_init(&device, "loki-qwen4-aux", bytemuck::cast_slice(&aux.words));
         let perm_u32: Vec<u32> = perm.iter().map(|&v| v as u32).collect();
         let perm_buf = storage_init(&device, "loki-qwen4-perm", bytemuck::cast_slice(&perm_u32));
         let dummy = storage_init(&device, "loki-qwen4-dummy", &[0u8; 16]);
-        let min_align = device.limits().min_uniform_buffer_offset_alignment as u64;
-        let uniform_stride = (min_align.max(256) + 255) / 256 * 256;
-        let arena_slots = (UNIFORM_ARENA_BYTES / uniform_stride).max(BATCH_UNIFORM_SLOTS as u64);
         let uniform_arena = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("loki-qwen4-uniform-arena"),
-            size: arena_slots * uniform_stride,
+            size: arena_bytes,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        if uniform_stride * BATCH_UNIFORM_SLOTS as u64 > uniform_arena.size() {
-            return Err(EngineError::UnsupportedFeature(
-                "qwen4exp gpu: uniform alignment exceeds the uniform arena".into(),
-            ));
-        }
 
         // ---- bind group layout + pipelines (shared universal layout) ----
         let mut bgl_entries: Vec<wgpu::BindGroupLayoutEntry> = Vec::with_capacity(9);
@@ -1435,9 +1745,6 @@ impl Qwen4ExpGpuShared {
         for entry in [
             "gemv_q8_0",
             "gemv_f32",
-            "gemv_q4k",
-            "gemv_q5k",
-            "gemv_q6k",
             "experts_gate_up_q8_0",
             "experts_gate_up_f32",
             "experts_gate_up_q4k",
@@ -1476,6 +1783,23 @@ impl Qwen4ExpGpuShared {
             pipes.insert(entry, make_pipe(&device, &layout, &ops_module, entry));
         }
 
+        // Resolve the allocation/validation error scopes: wgpu errors during
+        // buffer creation/shader compilation become clean EngineErrors here
+        // instead of hitting the uncaptured-error panic handler.
+        let _ = device.poll(wgpu::Maintain::Wait);
+        let oom_error = pollster::block_on(device.pop_error_scope());
+        let validation_error = pollster::block_on(device.pop_error_scope());
+        if let Some(error) = validation_error {
+            return Err(EngineError::Inference(format!(
+                "qwen4exp gpu: wgpu validation error while preparing the model: {error}"
+            )));
+        }
+        if let Some(error) = oom_error {
+            return Err(EngineError::UnsupportedFeature(format!(
+                "qwen4exp gpu: GPU VRAM allocation failed while uploading weights/expert cache ({error}); lower --moe-expert-cache-mib/--vram-budget-mib, lower --ctx-size, or use --device cpu"
+            )));
+        }
+
         let layout_info = Qwen4ExpGpuLayout {
                 backend: "wgpu hybrid".to_string(),
                 adapter: adapter.name.clone(),
@@ -1488,6 +1812,10 @@ impl Qwen4ExpGpuShared {
                 expert_cache_slots: total_slots,
                 expert_slot_bytes: slot_bytes as u64,
                 routed_expert_bytes_total: routed_total,
+                configured_capacity: capacity,
+                state_vram_bytes_per_slot: state_slot_bytes,
+                scratch_vram_bytes_per_slot: scratch_bytes,
+                active_expert_bytes: active_bytes,
                 gpu_ops: vec![
                     "dense Q8_0/F32 GEMV (embedding, hyper-connection, GDN/QSA/PLE projections, shared expert, router logits, output head)".into(),
                     "RMSNorm/L2Norm, partial RoPE, SiLU/sigmoid/gating".into(),
@@ -1547,14 +1875,45 @@ impl Qwen4ExpGpuShared {
         self.dense_bytes
     }
 
+    /// Routed-expert cache counters `(hits, misses, uploaded_bytes)` since load.
+    pub fn cache_stats(&self) -> (u64, u64, u64) {
+        let cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.stats()
+    }
+
+    /// Number of cached bind groups currently held (diagnostics/tests).
+    #[doc(hidden)]
+    pub fn cached_bind_group_count(&self) -> usize {
+        self.bg_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+    }
+
     fn reserve_uniform_region(&self) -> u64 {
         let reserve = self.uniform_stride * BATCH_UNIFORM_SLOTS as u64;
+        let arena_size = self.uniform_arena.size();
+        // Fast path: never hold the cursor mutex across a device wait.
+        {
+            let mut cur = self
+                .uniform_cursor
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *cur + reserve <= arena_size {
+                let base = *cur;
+                *cur += reserve;
+                return base;
+            }
+        }
+        let _ = self.device.poll(wgpu::Maintain::Wait);
         let mut cur = self
             .uniform_cursor
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *cur + reserve > self.uniform_arena.size() {
-            let _ = self.device.poll(wgpu::Maintain::Wait);
+        if *cur + reserve > arena_size {
             *cur = 0;
         }
         let base = *cur;
@@ -1656,7 +2015,7 @@ struct ScratchOffsets {
     total_words: u32,
 }
 
-fn build_scratch(cfg: &Qwen4ExpConfig, capacity: usize) -> ScratchOffsets {
+fn build_scratch(cfg: &Qwen4ExpConfig, capacity: usize) -> Result<ScratchOffsets, EngineError> {
     let hidden = cfg.n_embd;
     let width = cfg.hc_width();
     let vdim = cfg.gdn_value_dim();
@@ -1667,55 +2026,64 @@ fn build_scratch(cfg: &Qwen4ExpConfig, capacity: usize) -> ScratchOffsets {
     let idim = cfg.indexer_head_dim;
     let ratio = cfg.indexer_compress_ratio.max(1);
     let max_blocks = capacity / ratio + 1;
-    let mut cur: u32 = 0;
-    let mut alloc = |n: usize| -> u32 {
-        let off = cur;
-        cur = cur.wrapping_add(n as u32);
-        off
-    };
-    let stack = alloc(width);
-    let mixed = alloc(hidden);
-    let mixed2 = alloc(hidden);
-    let y = alloc(hidden);
-    let y2 = alloc(hidden);
-    let xnorm = alloc(width);
-    let hc_low = alloc(cfg.hc_lowrank);
-    let hc_mix = alloc(width);
-    let hc_raw = alloc(HC_STREAMS);
-    let qkv = alloc(channels + vdim);
-    let beta_alpha = alloc(2 * cfg.gdn_v_heads);
-    let conv = alloc(channels);
-    let core = alloc(vdim);
-    let x_tiled = alloc(vdim);
+    let mut cur: u64 = 0;
+    macro_rules! alloc {
+        ($n:expr) => {{
+            let off = cur;
+            cur = cur
+                .checked_add($n as u64)
+                .ok_or_else(|| EngineError::Inference("scratch arena size overflow".into()))?;
+            if cur > u32::MAX as u64 {
+                return Err(EngineError::UnsupportedFeature(format!(
+                    "qwen4exp gpu: activation scratch arena for context capacity {capacity} exceeds u32 word offsets"
+                )));
+            }
+            off as u32
+        }};
+    }
+    let stack = alloc!(width);
+    let mixed = alloc!(hidden);
+    let mixed2 = alloc!(hidden);
+    let y = alloc!(hidden);
+    let y2 = alloc!(hidden);
+    let xnorm = alloc!(width);
+    let hc_low = alloc!(cfg.hc_lowrank);
+    let hc_mix = alloc!(width);
+    let hc_raw = alloc!(HC_STREAMS);
+    let qkv = alloc!(channels + vdim);
+    let beta_alpha = alloc!(2 * cfg.gdn_v_heads);
+    let conv = alloc!(channels);
+    let core = alloc!(vdim);
+    let x_tiled = alloc!(vdim);
     // QSA fused-projection output rows must stay contiguous: q_gate|k|v and
     // iq|ik.
-    let q_gate_raw = alloc(2 * qdim);
-    let k_raw = alloc(kvdim);
-    let v_raw = alloc(kvdim);
-    let q_normed = alloc(qdim);
-    let gate_sig = alloc(qdim);
-    let iq_raw = alloc(iqdim);
-    let ik_raw = alloc(idim);
-    let iq = alloc(iqdim);
-    let scores = alloc(max_blocks);
-    let positions = alloc(MAX_ATTENDED);
-    let attn_out = alloc(qdim);
-    let router_logits = alloc(cfg.n_expert);
+    let q_gate_raw = alloc!(2 * qdim);
+    let k_raw = alloc!(kvdim);
+    let v_raw = alloc!(kvdim);
+    let q_normed = alloc!(qdim);
+    let gate_sig = alloc!(qdim);
+    let iq_raw = alloc!(iqdim);
+    let ik_raw = alloc!(idim);
+    let iq = alloc!(iqdim);
+    let scores = alloc!(max_blocks);
+    let positions = alloc!(MAX_ATTENDED);
+    let attn_out = alloc!(qdim);
+    let router_logits = alloc!(cfg.n_expert);
     let top_k = cfg.n_expert_used.max(1);
-    let sh_h = alloc(cfg.n_ff_shared);
-    let sh_down = alloc(hidden);
-    let dot = alloc(1);
-    let exp_h_all = alloc(top_k * cfg.n_ff_expert);
-    let exp_down_tmp = alloc(top_k * hidden);
-    let top_w = alloc(top_k);
-    let ple_emb = alloc(hidden);
-    let ple_key = alloc(width);
-    let ple_value = alloc(hidden);
-    let ple_gate = alloc(HC_STREAMS);
-    let ple_gated = alloc(width);
-    let ple_gated_normed = alloc(width);
-    let logits = alloc(cfg.n_vocab);
-    ScratchOffsets {
+    let sh_h = alloc!(cfg.n_ff_shared);
+    let sh_down = alloc!(hidden);
+    let dot = alloc!(1);
+    let exp_h_all = alloc!(top_k * cfg.n_ff_expert);
+    let exp_down_tmp = alloc!(top_k * hidden);
+    let top_w = alloc!(top_k);
+    let ple_emb = alloc!(hidden);
+    let ple_key = alloc!(width);
+    let ple_value = alloc!(hidden);
+    let ple_gate = alloc!(HC_STREAMS);
+    let ple_gated = alloc!(width);
+    let ple_gated_normed = alloc!(width);
+    let logits = alloc!(cfg.n_vocab);
+    Ok(ScratchOffsets {
         stack,
         mixed,
         mixed2,
@@ -1755,8 +2123,8 @@ fn build_scratch(cfg: &Qwen4ExpConfig, capacity: usize) -> ScratchOffsets {
         ple_gated,
         ple_gated_normed,
         logits,
-        total_words: cur,
-    }
+        total_words: cur as u32,
+    })
 }
 
 /// GPU/hybrid runner for one sequence slot of Qwen4-35B-A3B.
@@ -1781,6 +2149,18 @@ pub struct Qwen4ExpGpuRunner {
     logits_rb: wgpu::Buffer,
     so: ScratchOffsets,
     max_blocks: usize,
+    fail_next_readback: Cell<bool>,
+}
+
+impl Drop for Qwen4ExpGpuRunner {
+    fn drop(&mut self) {
+        // Bind groups cached for this runner pin its private buffers (scratch,
+        // state, KV, active experts, readbacks). Drop them so a finished slot
+        // releases its VRAM even while other slots share the same GpuShared.
+        if let Ok(mut cache) = self.shared.bg_cache.lock() {
+            cache.retain(|key, _| key[0] != self.gpu_id as usize);
+        }
+    }
 }
 
 impl Qwen4ExpGpuRunner {
@@ -1793,16 +2173,28 @@ impl Qwen4ExpGpuRunner {
                 "qwen4exp context capacity must be positive".into(),
             ));
         }
+        if capacity > shared.layout_info.configured_capacity {
+            return Err(EngineError::Inference(format!(
+                "qwen4exp gpu: runner capacity {capacity} exceeds the shared model capacity {} accounted for by the VRAM budget; reconstruct Qwen4ExpGpuShared for a larger capacity",
+                shared.layout_info.configured_capacity
+            )));
+        }
         let cfg = shared.cfg.clone();
-        let so = build_scratch(&cfg, capacity);
         let device = &shared.device;
+        let limits = device.limits();
+        let max_buffer_bytes = limits.max_buffer_size;
+        let max_storage_bind = limits.max_storage_buffer_binding_size as u64;
+        let max_binding_bytes = max_buffer_bytes.min(max_storage_bind);
+        let cap_sizes = validate_gpu_capacity(&cfg, capacity, max_buffer_bytes, max_binding_bytes)?;
+        let so = build_scratch(&cfg, capacity)?;
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let scratch = storage_buffer(device, "loki-qwen4-scratch", so.total_words as u64 * 4);
         let gdn_conv_len = cfg.gdn_conv_channels() * 3;
         let gdn_ssm_len = cfg.gdn_v_heads * cfg.gdn_head_dim * cfg.gdn_head_dim;
         let gdn_words = cfg.gdn_layers() * (gdn_conv_len + gdn_ssm_len);
         let gdn_state = storage_buffer(device, "loki-qwen4-gdn-state", gdn_words as u64 * 4);
-        let ratio = cfg.indexer_compress_ratio.max(1);
-        let max_blocks = capacity / ratio + 1;
+        let max_blocks = cap_sizes.max_blocks;
         let qsa = cfg.qsa_layers();
         let kv_words = qsa * capacity * cfg.kv_dim();
         let kv_k = storage_buffer(device, "loki-qwen4-kv-k", kv_words as u64 * 4);
@@ -1823,6 +2215,19 @@ impl Qwen4ExpGpuRunner {
         let router_rb = readback_buffer(device, "loki-qwen4-router-rb", cfg.n_expert);
         let scores_rb = readback_buffer(device, "loki-qwen4-scores-rb", max_blocks);
         let logits_rb = readback_buffer(device, "loki-qwen4-logits-rb", cfg.n_vocab);
+        let _ = device.poll(wgpu::Maintain::Wait);
+        let oom_error = pollster::block_on(device.pop_error_scope());
+        let validation_error = pollster::block_on(device.pop_error_scope());
+        if let Some(error) = validation_error {
+            return Err(EngineError::Inference(format!(
+                "qwen4exp gpu: wgpu validation error while allocating runner state: {error}"
+            )));
+        }
+        if let Some(error) = oom_error {
+            return Err(EngineError::UnsupportedFeature(format!(
+                "qwen4exp gpu: GPU VRAM allocation failed while creating runner state ({error}); lower --ctx-size / slots or use --device cpu"
+            )));
+        }
         let ngram_previous = vec![cfg.ple_eos_token_id as i32; cfg.ngram.context_len()];
         let logits = vec![0.0f32; cfg.n_vocab];
         let mut runner = Self {
@@ -1846,8 +2251,11 @@ impl Qwen4ExpGpuRunner {
             logits_rb,
             so,
             max_blocks,
+            fail_next_readback: Cell::new(false),
         };
-        runner.reset_state_gpu()?;
+        if let Err(error) = runner.reset_state_gpu() {
+            return Err(error);
+        }
         Ok(runner)
     }
 
@@ -1876,7 +2284,7 @@ impl Qwen4ExpGpuRunner {
             &self.ple_history,
             (self.ple_history.size() / 4) as usize,
         );
-        batch.submit();
+        batch.submit()?;
         self.pos = 0;
         self.tokens.clear();
         let eos = self.shared.cfg.ple_eos_token_id as i32;
@@ -1890,6 +2298,10 @@ impl Qwen4ExpGpuRunner {
 
     pub fn position(&self) -> usize {
         self.pos
+    }
+
+    pub fn tokens(&self) -> &[u32] {
+        &self.tokens
     }
 
     pub fn capacity(&self) -> usize {
@@ -1927,7 +2339,10 @@ impl Qwen4ExpGpuRunner {
                 self.pos
             )));
         }
-        self.forward_inner(token, pos, true)?;
+        if let Err(error) = self.forward_inner(token, pos, true) {
+            self.reset();
+            return Err(error);
+        }
         Ok(&self.logits)
     }
 
@@ -1962,7 +2377,10 @@ impl Qwen4ExpGpuRunner {
         }
         for (i, &token) in tokens.iter().enumerate() {
             let want = need_last_logits && i + 1 == tokens.len();
-            self.forward_inner(token, start_pos + i, want)?;
+            if let Err(error) = self.forward_inner(token, start_pos + i, want) {
+                self.reset();
+                return Err(error);
+            }
         }
         Ok(if need_last_logits {
             Some(self.logits.clone())
@@ -2004,6 +2422,13 @@ impl Qwen4ExpGpuRunner {
         Ok(())
     }
 
+    /// Diagnostics hook: force the next logits/router readback to fail so
+    /// callers can verify that a mid-forward error rolls the slot back.
+    #[doc(hidden)]
+    pub fn debug_arm_readback_failure(&mut self) {
+        self.fail_next_readback.set(true);
+    }
+
     fn read_words(
         &self,
         src: &wgpu::Buffer,
@@ -2011,6 +2436,11 @@ impl Qwen4ExpGpuRunner {
         count: usize,
         rb: &wgpu::Buffer,
     ) -> Result<Vec<f32>, EngineError> {
+        if self.fail_next_readback.replace(false) {
+            return Err(EngineError::Inference(
+                "qwen4exp gpu: injected readback failure".into(),
+            ));
+        }
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -2611,7 +3041,7 @@ impl Qwen4ExpGpuRunner {
                             ],
                             (complete_blocks as u32, 1),
                         );
-                        batch.submit();
+                        batch.submit()?;
                         let scores =
                             self.read_words(scratch, so.scores, complete_blocks, &self.scores_rb)?;
                         let selected = select_indexer_blocks(&scores, budget_blocks);
@@ -2678,7 +3108,7 @@ impl Qwen4ExpGpuRunner {
                 so.router_logits,
             );
 
-            batch.submit();
+            batch.submit()?;
             let mut router_logits =
                 self.read_words(scratch, so.router_logits, cfg.n_expert, &self.router_rb)?;
             let (top_idx, top_w) = moe_route(&mut router_logits, cfg.n_expert_used);
@@ -2742,6 +3172,7 @@ impl Qwen4ExpGpuRunner {
                             active_base + sub_off as u64,
                             slice,
                         );
+                        cache.uploaded_bytes += slice.len() as u64;
                     }
                     mbatch.copy_buffer(
                         &self.active_experts,
@@ -2850,7 +3281,7 @@ impl Qwen4ExpGpuRunner {
                 [scratch, scratch, scratch, dummy, dummy, dummy, dummy, dummy],
                 grid_1d(width, 256),
             );
-            mbatch.submit();
+            mbatch.submit()?;
             drop(cache_guard);
         }
 
@@ -2870,7 +3301,7 @@ impl Qwen4ExpGpuRunner {
                 so.logits,
             );
         }
-        batch.submit();
+        batch.submit()?;
         if need_logits {
             let logits = self.read_words(scratch, so.logits, cfg.n_vocab, &self.logits_rb)?;
             self.logits.copy_from_slice(&logits);
@@ -2898,4 +3329,122 @@ fn dispatch_zero(
         [target, d, d, d, d, d, d, d],
         grid_1d(words, 256),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::qwen4exp::config::tests::synthetic_config;
+
+    #[test]
+    fn expert_cache_chunk_sizes_are_exact_and_bounded() {
+        let slot_bytes = 2_301_952usize;
+        let total_slots = 3731usize;
+        let target = 256 * 1024 * 1024u64;
+        let chunks = expert_cache_chunk_slots(total_slots, slot_bytes, target);
+        assert_eq!(chunks.iter().sum::<usize>(), total_slots);
+        assert_eq!(chunks.last().copied(), Some(19));
+        assert!(chunks.iter().all(|&n| n > 0 && n <= 116));
+        let allocated: u64 = chunks.iter().map(|&n| n as u64 * slot_bytes as u64).sum();
+        assert_eq!(allocated, total_slots as u64 * slot_bytes as u64);
+        assert!(chunks
+            .iter()
+            .all(|&n| n as u64 * slot_bytes as u64 <= target));
+        // Small caches (fewer slots than one full chunk) fit in one exact chunk.
+        assert_eq!(expert_cache_chunk_slots(3, slot_bytes, target), vec![3]);
+        assert_eq!(
+            expert_cache_chunk_slots(0, slot_bytes, target),
+            Vec::<usize>::new()
+        );
+        // A single slot larger than the chunk target still gets one exact chunk.
+        let big = 300 * 1024 * 1024usize;
+        assert_eq!(expert_cache_chunk_slots(2, big, target), vec![1, 1]);
+    }
+
+    #[test]
+    fn expert_layout_rejects_unaligned_row_strides() {
+        // Q8_0 cols=96 -> 102-byte row stride (not a multiple of 4).
+        let err = validate_expert_layout("gate", GemvKind::Q8_0, 96, 2, 4, 8, 8 * 102)
+            .expect_err("Q8_0 row stride 102 must be rejected");
+        assert!(matches!(err, EngineError::UnsupportedFeature(_)));
+        assert!(err.to_string().contains("word-aligned"), "{err}");
+        // Q6_K cols=256 -> 210-byte row stride (not a multiple of 4).
+        let err = validate_expert_layout("down", GemvKind::Q6K, 256, 2, 4, 8, 8 * 210)
+            .expect_err("Q6_K row stride 210 must be rejected");
+        assert!(matches!(err, EngineError::UnsupportedFeature(_)));
+        // Q4_K cols=64 is not block-aligned at all.
+        assert!(validate_expert_layout("up", GemvKind::Q4K, 64, 2, 4, 8, 8 * 48).is_err());
+        // Block- and word-aligned shapes are accepted with exact slice bytes.
+        let (_, sub) = validate_expert_layout("g", GemvKind::Q8_0, 64, 2, 4, 8, 8 * 68).unwrap();
+        assert_eq!(sub, 4 * 68);
+        let (_, sub) = validate_expert_layout("d", GemvKind::Q6K, 512, 2, 4, 8, 8 * 420).unwrap();
+        assert_eq!(sub, 4 * 420);
+        assert!(validate_expert_layout("u", GemvKind::Q4K, 256, 2, 4, 8, 8 * 144).is_ok());
+        // Wrong total row count or byte size stays an error.
+        assert!(validate_expert_layout("g", GemvKind::Q8_0, 64, 2, 4, 7, 7 * 68).is_err());
+        assert!(validate_expert_layout("g", GemvKind::Q8_0, 64, 2, 4, 8, 8 * 67).is_err());
+    }
+
+    #[test]
+    fn capacity_limits_are_enforced_before_allocation() {
+        let cfg = synthetic_config();
+        let generous = 1u64 << 40;
+        let ok = validate_gpu_capacity(&cfg, 8, generous, generous).unwrap();
+        assert!(ok.scratch_bytes > 0);
+        assert_eq!(ok.state_bytes, state_bytes(&cfg, 8) as u64);
+        assert!(ok.readback_bytes > 0);
+        let err = validate_gpu_capacity(&cfg, 8, 1024, 1024)
+            .expect_err("tiny buffer limit must reject the scratch arena");
+        assert!(matches!(err, EngineError::UnsupportedFeature(_)));
+        assert!(err.to_string().contains("adapter buffer"), "{err}");
+        let err = validate_gpu_capacity(&cfg, 2_000_000_000, generous, generous)
+            .expect_err("huge context must be rejected before allocation");
+        assert!(matches!(err, EngineError::UnsupportedFeature(_)));
+        let text = err.to_string();
+        assert!(text.contains("u32") || text.contains("buffer"), "{text}");
+    }
+
+    #[test]
+    fn expert_cache_acquire_evicts_lru_and_reloads() {
+        // Pure metadata test (no device buffers needed): slots_per_chunk=2,
+        // slot_bytes=8, 3 slots, every key a different (layer, expert).
+        let mut cache = ExpertCache {
+            chunks: Vec::new(),
+            slots_per_chunk: 2,
+            slot_bytes: 8,
+            keys: vec![None; 3],
+            stamps: vec![0; 3],
+            map: HashMap::new(),
+            tick: 0,
+            hits: 0,
+            misses: 0,
+            uploaded_bytes: 0,
+        };
+        let (s0, hit) = cache.acquire(0, 0);
+        assert!(!hit && s0 < 3);
+        let (s1, hit) = cache.acquire(0, 1);
+        assert!(!hit && s1 != s0);
+        let (s2, hit) = cache.acquire(0, 2);
+        assert!(!hit && s2 != s0 && s2 != s1);
+        // Hit refreshes (0,0) so (0,1) becomes LRU.
+        assert_eq!(cache.acquire(0, 0), (s0, true));
+        let (victim, hit) = cache.acquire(0, 3);
+        assert!(!hit);
+        assert_eq!(victim, s1, "LRU slot (0,1) must be evicted");
+        assert_eq!(cache.map.get(&(0, 1)), None);
+        // Reloading (0,1) evicts the next-LRU slot (0,2) and is a miss.
+        let (reload, hit) = cache.acquire(0, 1);
+        assert!(!hit);
+        assert_eq!(reload, s2);
+        assert_eq!(cache.acquire(0, 1), (reload, true));
+        assert_eq!(cache.acquire(0, 0), (s0, true));
+        let (hits, misses, uploaded) = cache.stats();
+        assert_eq!(hits, 3);
+        assert_eq!(misses, 5);
+        assert_eq!(uploaded, 0);
+        // Slot locations are chunk-relative and cover exact final chunks.
+        assert_eq!(cache.slot_location(0), (0, 0));
+        assert_eq!(cache.slot_location(1), (0, 8));
+        assert_eq!(cache.slot_location(2), (1, 0));
+    }
 }
