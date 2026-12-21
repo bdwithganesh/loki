@@ -17,14 +17,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use loki_gguf::quant_convert::encode_f32;
 use loki_gguf::{
-    dequantize_row, tensor_byte_len, Backing, GgmlType, GgufStreamBuilder, QuantRecipe,
+    dequantize_row, tensor_byte_len, Backing, GgmlType, GgufFile, GgufStreamBuilder, QuantRecipe,
     QuantTarget, Value,
 };
 use rayon::prelude::*;
 
 use crate::detect::{detect_format, ModelFormat};
 use crate::error::{io_at, FormatError};
-use crate::hf::tensors::{ByteRange, PlannedData, TensorPlan};
+use crate::hf::tensors::{ByteRange, PlannedData, PlannedTensor, TensorPlan};
 use crate::synthesize::analyze_hf;
 use crate::weights::open_hf_weights;
 
@@ -503,15 +503,119 @@ fn prepare_conversion(
         other => Err(FormatError::UnsupportedFormat {
             detail: format!("format '{}' cannot be converted", other.as_str()),
             hint: Some(
-                "loki convert accepts SafeTensors, PyTorch .bin, Hugging Face model directories and Qwen4 legacy v3 containers"
+                "loki convert accepts SafeTensors, PyTorch .bin, Hugging Face model directories, split GGUF shard sets and Qwen4 legacy v3 containers"
                     .into(),
             ),
         }),
     }
 }
 
+fn already_gguf_error(input: &Path) -> FormatError {
+    FormatError::UnsupportedFormat {
+        detail: format!("{} is already a GGUF file", input.display()),
+        hint: Some(
+            "use `loki quantize` to re-quantize single GGUF files; `loki convert` also merges split GGUF shard sets (pass any shard or the shard directory), and accepts SafeTensors, PyTorch .bin, Qwen4 legacy v3 containers or Hugging Face model directories"
+                .into(),
+        ),
+    }
+}
+
+/// Build a streaming conversion plan for a validated split GGUF: global
+/// metadata comes from shard 0 with `split.*` keys removed, and every tensor
+/// is a zero-copy range in its owning shard's backing buffer.
+fn prepare_split_gguf(gguf: &GgufFile, input: &Path) -> Result<PreparedConversion, FormatError> {
+    let mut metadata = gguf.metadata().clone();
+    metadata.retain(|key, _| !key.starts_with("split."));
+    let shard_infos = gguf.shards();
+    let mut backings = Vec::with_capacity(shard_infos.len());
+    for shard in shard_infos {
+        let backing = Backing::open(&shard.path).map_err(|e| FormatError::Shard {
+            file: shard.path.clone(),
+            detail: e.to_string(),
+        })?;
+        if backing.len() as u64 != shard.file_len {
+            return Err(FormatError::Shard {
+                file: shard.path.clone(),
+                detail: format!(
+                    "shard size changed from {} to {} bytes while preparing conversion of {}",
+                    shard.file_len,
+                    backing.len(),
+                    input.display()
+                ),
+            });
+        }
+        backings.push(backing);
+    }
+    let mut tensors = Vec::with_capacity(gguf.tensors().len());
+    for t in gguf.tensors() {
+        let (shard, offset, len) =
+            gguf.tensor_backing_range(&t.name)
+                .ok_or_else(|| FormatError::CorruptTensor {
+                    name: t.name.clone(),
+                    detail: "split shard location not found".into(),
+                })?;
+        if shard >= backings.len() {
+            return Err(FormatError::CorruptTensor {
+                name: t.name.clone(),
+                detail: format!("shard index {shard} is out of range"),
+            });
+        }
+        if len != t.byte_len {
+            return Err(FormatError::CorruptTensor {
+                name: t.name.clone(),
+                detail: format!(
+                    "shard {} range length {} does not match tensor size {}",
+                    shard, len, t.byte_len
+                ),
+            });
+        }
+        tensors.push(PlannedTensor {
+            name: t.name.clone(),
+            dims: t.dims.clone(),
+            ty: t.ty,
+            source_ty: t.ty,
+            numel: t.numel,
+            byte_len: t.byte_len,
+            data: PlannedData::Range(ByteRange { shard, offset, len }),
+            source: format!("shard {shard}:{}", t.name),
+        });
+    }
+    let layer_count = gguf
+        .arch_u32("block_count")
+        .map(|n| n as usize)
+        .or_else(|| {
+            gguf.tensors()
+                .iter()
+                .filter_map(|t| {
+                    let rest = t.name.strip_prefix("blk.")?;
+                    let (layer, _) = rest.split_once('.')?;
+                    layer.parse::<usize>().ok()
+                })
+                .max()
+                .map(|max| max + 1)
+        })
+        .unwrap_or(0);
+    let source_bytes = gguf.file_len();
+    Ok(PreparedConversion {
+        input_format: ModelFormat::Gguf,
+        layer_count,
+        metadata,
+        plan: TensorPlan {
+            tensors,
+            materialize_bytes: 0,
+            warnings: Vec::new(),
+            tied_output: false,
+        },
+        backings,
+        source_bytes,
+        warnings: Vec::new(),
+        materialized_bytes: 0,
+    })
+}
+
 /// Convert a SafeTensors or PyTorch `.bin` checkpoint (file or Hugging Face
-/// directory) or a Qwen4 legacy v3 container to a canonical GGUF v3 file.
+/// directory), a split GGUF shard set (any shard or directory) or a Qwen4
+/// legacy v3 container to a canonical single-file GGUF v3.
 pub fn convert_to_gguf(
     input: &Path,
     output: &Path,
@@ -553,19 +657,26 @@ pub fn convert_to_gguf(
     }
 
     let detection = detect_format(input)?;
+    let mut split_gguf: Option<GgufFile> = None;
     match detection.format {
         ModelFormat::SafeTensors | ModelFormat::TorchBin | ModelFormat::LegacyV3 => {}
         ModelFormat::Gguf => {
-            return Err(FormatError::UnsupportedFormat {
-                detail: format!(
-                    "{} is already a GGUF file",
-                    input.display()
-                ),
-                hint: Some(
-                    "use `loki quantize` to re-quantize GGUF files; `loki convert` accepts SafeTensors, PyTorch .bin, Qwen4 legacy v3 containers or Hugging Face model directories"
-                        .into(),
-                ),
-            })
+            // Single-file GGUFs keep the existing rejection (without parsing,
+            // so malformed single GGUFs still report "already a GGUF"). Split
+            // GGUF shard sets are opened and merged into one canonical GGUF.
+            let split_candidate = detection.is_dir
+                || input
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(loki_gguf::is_split_file_name);
+            if !split_candidate {
+                return Err(already_gguf_error(input));
+            }
+            let gguf = GgufFile::open(input)?;
+            if !gguf.is_sharded() {
+                return Err(already_gguf_error(input));
+            }
+            split_gguf = Some(gguf);
         }
         ModelFormat::GgmlLegacy => {
             return Err(crate::ggml_legacy::GgmlHeader::parse(&detection.entry)?
@@ -579,14 +690,20 @@ pub fn convert_to_gguf(
             return Err(FormatError::UnsupportedFormat {
                 detail: format!("{} is not a convertible model format", input.display()),
                 hint: Some(
-                    "loki convert accepts SafeTensors, PyTorch .bin, Qwen4 legacy v3 containers or Hugging Face model directories"
+                    "loki convert accepts SafeTensors, PyTorch .bin, Qwen4 legacy v3 containers, split GGUF shard sets or Hugging Face model directories"
                         .into(),
                 ),
             })
         }
     }
 
-    let prepared = prepare_conversion(input, detection.format, opts.max_materialize_bytes)?;
+    let prepared = if let Some(gguf) = split_gguf.as_ref() {
+        prepare_split_gguf(gguf, input)?
+    } else {
+        prepare_conversion(input, detection.format, opts.max_materialize_bytes)?
+    };
+    // The split shard backings now live in the streaming plan.
+    drop(split_gguf);
     convert_prepared(input, output, opts, prepared)
 }
 

@@ -2,20 +2,24 @@
 
 Loki natively loads **GGUF** files and, through the `loki-formats` crate, loads dense and MoE
 Hugging Face **SafeTensors** and **PyTorch `.bin`** checkpoints directly through a read-only
-**virtual GGUF view**. **Legacy-v3 containers** (`.ninfer`) are also detected, inspected, and
+**virtual GGUF view**. **Split GGUF shard sets** (`<prefix>-NNNNN-of-MMMMM.gguf` with
+`split.no`/`split.count`/`split.tensors.count`) are opened zero-copy from any shard or from the
+shard directory, validated across shards and merged behind the same `GgufFile` API.
+**Legacy-v3 containers** (`.ninfer`) are also detected, inspected, and
 loaded directly for the canonical Qwen4-35B-A3B (`qwen4exp`) layout; other legacy-v3
 architectures are inspect-only. The engine, tokenizer, GPU/MoE execution paths, paged KV cache,
 autosave/persistence and slot-cache fingerprints all keep consuming `loki_gguf::GgufFile`; only
 the storage backing and tensor mapping are synthesized by `loki-formats`. **`loki convert`** writes
-a canonical GGUF from SafeTensors, PyTorch `.bin` or canonical Qwen4 `.ninfer` inputs with
-streaming, bounded-memory output, and **`loki inspect`** also reports legacy pre-GGUF GGML and ONNX
-files (inspect-only).
+a canonical GGUF from SafeTensors, PyTorch `.bin`, split GGUF shard sets or canonical Qwen4
+`.ninfer` inputs with streaming, bounded-memory output, and **`loki inspect`** also reports legacy
+pre-GGUF GGML and ONNX files (inspect-only).
 
 ## Supported-format matrix
 
 | Format | Detection | `loki inspect` | Direct load (`run`/`chat`/`bench`/`serve`/`info`/`tokenize`) | `loki convert` | Notes |
 |---|---|---|---|---|---|
-| **GGUF** (v1–v3) | Yes (`.gguf`, `GGUF` magic) | Yes | **Yes** — unchanged native mmap parser | No (already GGUF; use `loki quantize`) | Existing GGUF parsing/validation/error behavior is byte-identical |
+| **GGUF** (v1–v3, single file) | Yes (`.gguf`, `GGUF` magic) | Yes | **Yes** — unchanged native mmap parser | No (already GGUF; use `loki quantize`) | Existing GGUF parsing/validation/error behavior is byte-identical |
+| **Split GGUF** (`<prefix>-NNNNN-of-MMMMM.gguf`, `split.count > 1`) | Yes — any shard path or a directory containing the shard set | Yes — merged tensor/dtype/byte totals, shard list, architecture hint (e.g. `glm5-next` is inspect-only with `loadable: false`) | **Yes** for architectures with engine adapters (`llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`); unsupported architectures inspect with a clear hint | **Yes** — merges the shard set into one canonical GGUF (`copy` byte-identical tensors, casts/quant supported) | Zero-copy mmap per shard; global metadata from shard 0; validated `split.no`/`split.count`/`split.tensors.count`, unique tensor names, per-shard data bounds; missing/extra/truncated shard errors name the file; `*.incomplete` and non-matching companions ignored |
 | **SafeTensors** single file | Yes (`.safetensors`, header sniff) | Yes | **Yes** for `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral` | **Yes** (`copy`, casts, quant types/recipes) | Zero-copy mmap-backed virtual GGUF view; `config.json` and tokenizer files are read from the same directory |
 | **SafeTensors** sharded / Hugging Face directory | Yes (`model.safetensors.index.json`, `model.safetensors`, or a single `*.safetensors`) | Yes | **Yes** (same architectures) | **Yes** | Index is cross-validated against every shard's header and tiling |
 | **PyTorch `.bin`** (zip archive: single, sharded, or HF directory) | Yes (`PK\x03\x04` + `data.pkl`; `pytorch_model.bin.index.json`, `pytorch_model.bin`, single `*.bin`/`*.pt`/`*.pth`) | Yes | **Yes** (same architectures; HF dirs prefer SafeTensors when both exist) | **Yes** | Hand-written ZIP + ZIP64 reader and restricted pickle VM; stored members zero-copy, deflate via pure-Rust `flate2` |
@@ -25,7 +29,9 @@ files (inspect-only).
 | Other files (`.tflite`, `.pb`, `.h5`/`.hdf5`, `.npz`, `.msgpack`, Paddle) | Extension / HDF5/TFLite magic | Yes — kind + file size only, `loadable: false` | No | No | Clear unknown/not-loadable report |
 
 > **Not loadable in this build:** legacy-v3 containers for architectures other than Qwen4-35B-A3B
-> (inspect-only; architecture adapter pending) and component-only tables. Legacy non-zip PyTorch
+> (inspect-only; architecture adapter pending), split GGUF checkpoints whose `general.architecture`
+> has no engine adapter yet (for example `glm5-next` / MiniMax split shards inspect cleanly with
+> `loadable: false` and a hint; adapter pending) and component-only tables. Legacy non-zip PyTorch
 > checkpoints (torch<1.6 pickle), big-endian `.bin` archives, encrypted zips, TorchScript (`code/`)
 > archives, GPTQ/AWQ/bitsandbytes/FP8 and quantized (`_rebuild_qtensor`) tensors are rejected with
 > explicit errors.
@@ -35,6 +41,8 @@ files (inspect-only).
 ```powershell
 # Inspect any supported model without loading weights
 loki inspect path\to\model.gguf
+loki inspect path\to\split-model-00001-of-00004.gguf --json   # split GGUF: any shard or the shard dir
+loki inspect path\to\split-model-dir --json
 loki inspect path\to\hf-model-dir --json
 loki inspect path\to\pytorch_model.bin --json
 loki inspect path\to\old.ggml
@@ -60,6 +68,10 @@ loki inspect path\to\model.ninfer --json
 loki info path\to\qwen4.ninfer --device cpu
 loki run path\to\qwen4.ninfer --prompt "The capital of France is" --max-tokens 32 --temperature 0
 loki convert path\to\qwen4.ninfer -o qwen4.gguf --quant copy
+
+# Merge a split GGUF shard set (any shard path or the shard directory)
+loki convert path\to\split-model-dir -o merged.gguf
+loki convert path\to\split-model-00002-of-00004.gguf -o merged.gguf --quant q8_0
 
 # Materialization budget for PyTorch deflated storage / gathers, HF MoE gathers
 # and legacy v3 packed/reordered/cast tensors (MiB; default 16384 = 16 GiB;
@@ -93,7 +105,10 @@ complete; `-o/--output` is required.
 
 ```
 path → detect_format
-  ├─ GGUF → GgufFile::open (existing code path, errors unchanged)
+  ├─ GGUF (single file) → GgufFile::open (existing contiguous path, errors unchanged)
+  ├─ split GGUF (any shard path or shard dir) → GgufFile::open
+  │     └─ discover/validate shards → FileStorage::Sharded (one mmap per shard, zero-copy)
+  │           → same merged GgufFile accessors → Engine::load (unchanged)
   ├─ SafeTensors / HF dir → SafeTensorsModel ─┐
   ├─ PyTorch .bin / HF dir → TorchBinModel ───┴→ HfWeights → hf::{config,tensors,tokenizer}
   │     → virtual plan → GgufFile::from_virtual (zero-copy ranges + owned copies)
@@ -151,6 +166,74 @@ path → detect_format
   change snapshot identity while `ModelInfo.name` still shows the directory
   name. Contiguous GGUF fingerprints are unchanged (they still include the name).
   `/props` and `ModelInfo` report the source format.
+
+## Split GGUF shard sets
+
+Split GGUF files use the standard `<prefix>-NNNNN-of-MMMMM.gguf` naming (5-digit 1-based
+shard number and total shard count) and carry `split.no` (0-based shard index), `split.count` and
+`split.tensors.count` metadata.
+
+- **Discovery (`loki-gguf/src/split.rs`, `GgufFile::open`).** A single-file GGUF takes the
+  unchanged contiguous path (byte-identical parsing, validation, errors and fingerprints). When
+  `split.count > 1` is present, opening any standard-named shard resolves its siblings by replacing
+  the `-NNNNN-of-MMMMM.gguf` suffix, sorted by shard index; a directory argument scans top-level
+  files for the shard set (ignoring non-matching companions such as `mmproj-*.gguf`, download
+  cache subdirectories and `*.incomplete` files) and picks the `split.no == 0` shard. Shards whose
+  filename does not follow the convention cannot resolve siblings and fail with
+  `SplitDiscovery`. Public helpers: `parse_split_file_name`, `is_split_file_name`,
+  `discover_split_shards_in_dir`, `dir_has_split_shards`, `split_shard_path`, `SplitShardName`.
+- **Validation.** Every expected shard `0..split.count-1` must exist exactly once; each shard's
+  filename index, `split.no` and `split.count` must agree; `split.tensors.count` must be consistent
+  across shards (optional when absent everywhere) and equal the merged tensor total; tensor names
+  must be unique across (and within) shards; per-shard tensor offsets are bounds-checked against
+  that shard's own data section by the normal GGUF parser; all shards must share the GGUF version.
+  Missing shards report `SplitMissingShard` naming every absent file (`-NNNNN-of-MMMMM.gguf`,
+  shard k/N and `split.no`); extra/conflicting shard sets report `SplitDiscovery`; empty,
+  truncated or malformed shards report `SplitShard` with the shard path; invalid metadata reports
+  `SplitMetadata`; tensor-count mismatch reports `SplitTensorCount`.
+- **Storage and semantics.** `GgufFile` gains `FileStorage::Sharded { shards, tensor_shards }`:
+  one read-only mmap per shard plus a per-tensor shard index. `TensorInfo.offset` stays relative
+  to the tensor's owning shard's data section. Global metadata comes from shard 0 (general,
+  architecture, tokenizer, split keys); shard-specific keys in later shards (for example
+  `general.abliterated_by`) are ignored. `version()`, `alignment()`, and `data_offset()` report
+  shard 0; `file_len()` is the sum of all shard file lengths. `GgufFile::is_sharded()` is true,
+  `shards()` returns `GgufShardInfo { path, file_len, data_offset, tensor_count, tensor_bytes,
+  split_no }` per shard, and `tensor_backing_range(name)` maps a tensor to
+  `(shard_index, absolute_offset, byte_len)`. Every existing accessor (`tensors`,
+  `tensor_names`, `tensor_bytes`, `tensor_bytes_of`, `tensor_f32`, `tensor_row_f32`, `matrix`,
+  metadata getters) works unchanged on the merged view, so `Engine::load`, tokenizer, GPU/MoE,
+  paged KV and slot caches need no split-specific code.
+- **Inspect.** `loki inspect` (shard path or shard directory) opens all shards header-only and
+  reports merged `tensor_count`/`total_params`/`total_tensor_bytes`/`dtypes`, `container:
+  "gguf-sharded"`, and one `shards[]` entry per shard with file name, byte size, tensor count and
+  tensor bytes. Architecture loadability is unchanged: unsupported architectures (for example
+  `glm5-next`) report `loadable: false` with a hint, while still listing every tensor.
+- **Real split checkpoints verified header-only.** GLM-5.3-Flash UD-Q3_K_XL has 4 shards:
+  part 1 is a 9,430,112-byte header-only shard (0 tensors) with all global metadata, and parts
+  2–4 hold 496 + 469 + 447 = 1,412 tensors (147,526,401,400 tensor bytes; 320.76B params;
+  dtypes f32: 638, iq3_xxs: 82, iq4_xs: 41, q3_K: 2, q4_K: 1, q6_K: 4, q8_0: 644). Opening part 1,
+  part 2, or the directory reports the same 1,412 tensors, `glm5-next`, 4 shards and
+  `loadable: false` ("architecture 'glm5-next' is not supported ..."). MiniMax-M3.1-Flash
+  Q3_K_M has 5 shards; while part 1 was still downloading, inspecting the directory or any
+  present part (2–5) failed with `SplitMissingShard` naming
+  `Sakura-MiniMax-M3.1-Flash-Q3_K_M-00001-of-00005.gguf` (the `.incomplete` cache file is never
+  auto-picked); once part 1 completed, the same inspect (directory, part 1 or part 2) reports 5
+  shards, 1,188 tensors, 203,529,761,280 tensor bytes, 426.19B params, architecture
+  `minimaxm31_sakura` and `loadable: false` with the unsupported-architecture hint (ignoring the
+  companion `mmproj-f16.gguf` and `.cache/` download directory).
+  Architecture adapters for these models are still pending (inspect-only for now).
+- **Fingerprints.** For split GGUF, `Engine::load` uses the summed shard bytes as `file_bytes`,
+  shard 0's merged metadata and the per-shard tensor layout (names, dims, types, offsets, sizes).
+  Paths are never hashed, so opening a different shard of the same model or renaming the shard
+  directory/prefix yields the same slot-cache fingerprint; changing the shard layout, tensor
+  metadata or total bytes changes it.
+- **Conversion.** `loki convert` accepts any split shard path or the shard directory and streams
+  every tensor's zero-copy range from its owning shard into `GgufStreamBuilder`, writing one
+  canonical GGUF with `split.*` metadata removed, shard 0's other metadata preserved and tensor
+  order/types/bytes preserved for `--quant copy` (casts/quantization follow the same row rules as
+  other inputs). `loki quantize` on a split input also opens the full sharded view and writes a
+  single GGUF without `split.*` keys. Single-file GGUF inputs to `loki convert` keep their existing
+  "already a GGUF" rejection.
 
 ## Hugging Face configuration mapping
 
@@ -572,8 +655,9 @@ quantization = the Q8_0 PLE table, 143 small-row F32 casts) and the PLE tensor r
 ## Conversion (`loki convert`)
 
 `convert_to_gguf(input, output, opts)` (CLI `loki convert <src> -o out.gguf [--quant Q] [--to gguf]
-[--force]`) supports SafeTensors and PyTorch `.bin` files, Hugging Face directories and canonical
-Qwen4 legacy v3 (`.ninfer`) containers:
+[--force]`) supports SafeTensors and PyTorch `.bin` files, Hugging Face directories, split GGUF
+shard sets (any shard path or the shard directory, merged into one canonical single-file GGUF) and
+canonical Qwen4 legacy v3 (`.ninfer`) containers:
 
 - The synthesis plan is identical to direct loading. Planned tensor copies/casts/quantization are
   streamed into `GgufStreamBuilder` (no whole-tensor materialization), while container
@@ -621,7 +705,8 @@ Qwen4 legacy v3 (`.ninfer`) containers:
   target created concurrently after the pre-check is never overwritten (a filesystem without hard
   links returns a clear error instead of falling back to an overwriting rename). A failure removes
   the unique temp file via a drop guard. Converting a file onto itself (even with `--force`) and
-  converting GGUF inputs (use `loki quantize`) are rejected. Progress (`tensor i/N`, types, bytes,
+  converting single-file GGUF inputs (use `loki quantize`) are rejected; split GGUF shard sets are
+  accepted and merged into a single GGUF (see "Split GGUF shard sets" above). Progress (`tensor i/N`, types, bytes,
   cumulative GiB) goes to stderr.
 - `ConvertReport` records input format, quant label, tensor count, copied/converted counts,
   fallback records, source/output/tensor bytes, materialized bytes (decompressed + gathered) and
@@ -777,7 +862,9 @@ container test).
 `architecture_of()` (used by the CLI guard for explicit GPU-layer flags on
 `qwen4exp`) are header-only.
 
-- **GGUF**: format/container `"gguf"`, shards = the file.
+- **GGUF**: format `"gguf"`, container `"gguf"` with a single shard entry for a single file, or
+  container `"gguf-sharded"` with one shard entry per file for a split GGUF shard set (totals are
+  merged across all shards; `loadable`/`hint` follow the architecture and tokenizer checks).
 - **SafeTensors / PyTorch `.bin` / HF directories**: format `"hf-dir"` for directories or
   `"safetensors"`/`"torch_bin"` for single files; container `"safetensors"`
   (`"safetensors-sharded"`), `"torch_bin"` (`"torch_bin-sharded"`). Tensor counts/dtypes come from
@@ -871,7 +958,10 @@ would also be rejected if the architecture checked out).
 
 - Legacy v3 architecture adapters beyond Qwen4-35B-A3B (for example DeepSeek V4.1 and Engram
   component tables) are inspect-only; vision towers and MTP drafting execution remain out of
-  scope. Legacy non-zip PyTorch checkpoints, big-endian archives, encrypted zips, TorchScript
+  scope. Engine architecture adapters for split/inspect-only GGUFs such as `glm5-next` and
+  MiniMax are still pending: their shard sets open and inspect (merged tensors/bytes/shards,
+  `loadable: false` hint) and can be merged with `loki convert`, but cannot run until adapters
+  exist. Legacy non-zip PyTorch checkpoints, big-endian archives, encrypted zips, TorchScript
   archives, GPTQ/AWQ/FP8/bitsandbytes checkpoints and HF MoE checkpoints whose gathers exceed the
   materialization budget are rejected with explicit hints (use `loki convert`).
 
@@ -879,7 +969,21 @@ would also be rejected if the architecture checked out).
 
 - `crates/loki-gguf`: virtual backing tests (zero-copy slices, owned payloads,
   multi-buffer ranges, quantized rows/matrix, validation errors, contiguous-path
-  equivalence) and `GgufStreamBuilder` round-trips.
+  equivalence) and `GgufStreamBuilder` round-trips. Split GGUF tests (`tests/split.rs` +
+  `split.rs` unit tests): 3-shard and header-only-shard-0 fixtures with f32/f16/Q8_0/Q4_0
+  tensors, open from every shard and the directory matching single-file bytes/rows/f32/matrix,
+  per-shard shard info and backing ranges, missing shard (all names listed), duplicate tensor,
+  split.count/split.no/split.tensors.count mismatches, optional tensors count, truncated/empty
+  shard, extra/conflicting shard sets, non-standard names, split.count=1 and single-file
+  behavior unchanged, and split→single `quantize_gguf` stripping `split.*`.
+- `crates/loki-formats/tests/split_gguf.rs`: split detection from parts/dir, inspect merged
+  totals/dtypes/shards/loadable/hint (supported and unsupported `glm5-next`-style architecture),
+  `open_model`/`architecture_of` parity, missing-shard errors, `convert_to_gguf` copy parity from
+  part and directory (metadata without `split.*`, byte-identical output) plus `--quant q8_0`
+  fallback/convert rules, single-GGUF rejection unchanged, and env-gated real-model inspect tests
+  (`LOKI_GLM_SPLIT_PART1`/`LOKI_GLM_SPLIT_DIR`: 1,412 tensors, `glm5-next`, 4 shards,
+  `loadable: false`; `LOKI_MINIMAX_SPLIT_DIR`/`LOKI_MINIMAX_SPLIT_PART1`: 5-shard inspect when
+  complete, otherwise `SplitMissingShard` naming part 1 without touching `.incomplete`).
 - `crates/loki-formats/tests/{safetensors,hf_mapping,inspect,torch_bin,convert}.rs` plus crate
   unit tests: SafeTensors parser/corruptions/index/shard rules; PyTorch handcrafted ZIP+pickle
   fixtures (stored/deflate/ZIP64, f32/f16/bf16/bool, tied/sliced/strided/parameter/v3 layouts,
@@ -938,7 +1042,11 @@ would also be rejected if the architecture checked out).
   content and chosen/top log-probabilities are bit-exact; plus PyTorch `.bin` HF-dir parity for
   `qwen2` (F32 biases) and `qwen3` (BF16 QK-norm) and interleaved `qwen3moe` (materialization
   budget + parity); controlled padded-vocab / multi-EOS stop test, renamed-directory slot-cache
-  identity test, and an adapter-gated GPU virtual-GGUF parity test (skip line when no adapter).
+  identity test, split GGUF shard/directory `Engine::load` parity (ModelInfo fields, greedy
+  tokens/logprobs bits, missing-shard `EngineError::Gguf(SplitMissingShard)`), and an
+  adapter-gated GPU virtual-GGUF parity test (skip line when no adapter). Slot-cache unit tests
+  cover split-GGUF fingerprint stability across opening different shards and renaming the shard
+  directory/prefix, plus sensitivity to total bytes, config and shard layout.
   `tests/qwen4exp.rs` additionally covers the Q8_0 PLE table rule and row decode (`config.rs`,
   `ngram.rs` unit tests) and an env-gated (`LOKI_QWEN4EXP_NINFER`) real canonical Qwen4 legacy v3
   container load: `ModelInfo.format == "legacy_v3"`, embedded tokenizer/chat template goldens,
@@ -951,4 +1059,8 @@ would also be rejected if the architecture checked out).
   `--max-materialize-mib` budget enforcement for deflated PyTorch convert (budget 0 rejected with
   no output; sufficient budget converts; failed `--force` preserves the existing target), and
   `--max-materialize-mib` (zero-copy dense model plus an interleaved Qwen3-MoE fixture proving the
-  MiB budget is applied once, rejects under-budget loads, and rejects overflowing values).
+  MiB budget is applied once, rejects under-budget loads, and rejects overflowing values). Split
+  GGUF CLI test: `inspect` JSON/human from parts and directory (container `gguf-sharded`, 3
+  shards, merged counts/bytes/dtypes), `info`, `tokenize`, `run` stdout parity against the
+  single-file GGUF, `convert` from directory and from a mid-chain shard (copy and `--quant q8_0`)
+  with run parity, and missing-shard errors naming the absent file for inspect/convert.

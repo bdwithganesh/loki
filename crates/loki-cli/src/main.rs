@@ -419,7 +419,7 @@ enum Commands {
     Bench(BenchArgs),
     /// Re-quantize a GGUF model to another quantization type.
     Quantize(QuantizeArgs),
-    /// Convert a SafeTensors or PyTorch .bin checkpoint, canonical Qwen4 legacy v3 .ninfer container (or Hugging Face directory) to a single GGUF file.
+    /// Convert a SafeTensors or PyTorch .bin checkpoint, split GGUF shard set, canonical Qwen4 legacy v3 .ninfer container (or Hugging Face directory) to a single GGUF file.
     Convert(ConvertArgs),
 }
 
@@ -599,7 +599,7 @@ struct InfoArgs {
 
 #[derive(Args, Debug)]
 struct InspectArgs {
-    /// Model file (GGUF, SafeTensors, PyTorch .bin, legacy v3 .ninfer, legacy GGML, ONNX) or Hugging Face model directory.
+    /// Model file (GGUF, split GGUF shard, SafeTensors, PyTorch .bin, legacy v3 .ninfer, legacy GGML, ONNX) or Hugging Face / split-GGUF model directory.
     model: String,
     /// Print the inspection report as JSON.
     #[arg(long)]
@@ -608,7 +608,7 @@ struct InspectArgs {
 
 #[derive(Args, Debug)]
 struct ConvertArgs {
-    /// Source model: SafeTensors or PyTorch .bin file, Qwen4 legacy v3 .ninfer container, or a Hugging Face model directory.
+    /// Source model: SafeTensors or PyTorch .bin file, split GGUF shard/directory, Qwen4 legacy v3 .ninfer container, or a Hugging Face model directory.
     model: String,
     /// Output GGUF path.
     #[arg(long, short = 'o', value_name = "PATH")]

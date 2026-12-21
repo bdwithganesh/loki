@@ -6,15 +6,19 @@
 **A pure-Rust GGUF LLM inference engine, OpenAI/Anthropic/llama.cpp-compatible server, and CLI.**
 
 Loki is an original, pure-Rust GGUF LLM inference engine and server. It reads **GGUF** files
-natively on the CPU and GPU (wgpu/WGSL) without C++ or vendor SDK dependencies, and also loads
+natively on the CPU and GPU (wgpu/WGSL) without C++ or vendor SDK dependencies — single files and
+**split GGUF shard sets** (`<prefix>-NNNNN-of-MMMMM.gguf`, opened from any shard or the shard
+directory with one zero-copy mmap per shard) — and also loads
 Hugging Face **SafeTensors** and **PyTorch `.bin`** checkpoints (single file, indexed shards, or a
 model directory with `config.json` + tokenizer files) directly for
 `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral` via a read-only virtual GGUF view
 (`loki-formats`), plus canonical Qwen4-35B-A3B **legacy v3 containers** (`.ninfer`) directly for
-`qwen4exp`. `loki convert` streams those checkpoints into canonical GGUF; `loki inspect`
+`qwen4exp`. `loki convert` streams those checkpoints (and split GGUF shard sets, merged into one
+single-file GGUF) into canonical GGUF; `loki inspect`
 also summarizes legacy GGML and ONNX files (inspect-only), legacy v3 containers for other
-architectures (inspect-only), and uses a metadata-only PyTorch view (no storage decompression or
-tensor gathers). See
+architectures (inspect-only), split GGUF shard sets whose architecture adapter is still pending
+(for example `glm5-next` / MiniMax: merged tensors/bytes/shards with `loadable: false` hint), and
+uses a metadata-only PyTorch view (no storage decompression or tensor gathers). See
 [docs/PORTING.md](PORTING.md) for the feature and implementation status map and
 [docs/MODEL_FORMATS.md](MODEL_FORMATS.md) for the format matrix and mapping rules.
 
@@ -26,6 +30,21 @@ tensor gathers). See
   `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_NL`, `IQ4_XS`, `TQ1_0`, `TQ2_0`, `MXFP4`, `NVFP4`,
   `Q1_0`, `Q2_0`, and `PTQ1_0`. Only the legacy repacked ids (`Q4_0_4_4`/`4_8`/`8_8`,
   `IQ4_NL_4_4`/`4_8`/`8_8`, removed from current ggml/GGUF files) are rejected.
+- **Split GGUF shard sets** (`split.count > 1`): `GgufFile::open` resolves siblings from any
+  standard-named shard path or scans a directory for the shard set (ignoring non-matching
+  companions, cache subdirectories and `*.incomplete` files), validates `split.no`/`split.count`/
+  `split.tensors.count` consistency, unique tensor names and per-shard data bounds, and exposes
+  the merged view through the unchanged accessors backed by one mmap per shard
+  (`FileStorage::Sharded`, `is_sharded()`, `shards() -> &[GgufShardInfo]`,
+  `tensor_backing_range`). Missing shards report `SplitMissingShard` naming every absent
+  `-NNNNN-of-MMMMM.gguf` file; extra/conflicting sets report `SplitDiscovery`; truncated/empty
+  shards report `SplitShard` with the path; metadata/tensor-count problems report `SplitMetadata`/
+  `SplitTensorCount`. Single-file GGUF parsing, validation, errors and fingerprints are unchanged.
+  `loki inspect` reports merged totals plus one `shards[]` entry per shard (`container:
+  "gguf-sharded"`); `loki convert` merges a split shard set into one canonical GGUF and strips
+  `split.*` metadata; `loki quantize` on a split input also writes a single GGUF. Slot-cache
+  fingerprints are stable across which shard is opened and across shard directory/prefix renames
+  (metadata from shard 0 + per-shard tensor layout + summed shard bytes, never paths).
 - **Multi-format loading (`loki-formats`)** — Hugging Face **SafeTensors** and **PyTorch `.bin`**
   (single file, sharded with `model.safetensors.index.json` / `pytorch_model.bin.index.json`, or a
   model directory) for `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral` map
@@ -569,20 +588,24 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   Face downloader, and a GGUF re-quantizer (`loki quantize <model> --to <type|recipe> [--fallback
   TYPE] [--output PATH] [--force]`) covering every live GGML target type plus mixed recipes
   (`q4_k_m`, `q4_k_s`, `q5_k_m`, `q5_k_s`, `q3_k_m`, `q3_k_s`).
-  `run`/`serve`/`bench`/`info`/`tokenize`/`chat` accept a GGUF file, a SafeTensors file, a PyTorch
+  `run`/`serve`/`bench`/`info`/`tokenize`/`chat` accept a GGUF file (single or split shard path),
+  a split GGUF shard directory, a SafeTensors file, a PyTorch
   `.bin` file, a Qwen4 legacy v3 `.ninfer` container, or a Hugging Face model directory (plus
   catalog ids/file names for GGUF entries).
   `loki inspect <path> [--json]` prints a JSON-serializable `ModelReport` (format, container,
   architecture, name, tensor/param counts, dtype histogram, shards, resources, loadable, hint,
-  warnings) using headers only, including legacy v3 `.ninfer`, legacy GGML and ONNX report
-  variants.
+  warnings) using headers only, including split GGUF (`container: "gguf-sharded"`, shard list,
+  merged totals, `loadable: false` hint for architectures without adapters such as `glm5-next`),
+  legacy v3 `.ninfer`, legacy GGML and ONNX report variants.
   `loki convert <src> -o out.gguf [--to gguf] [--quant copy|f32|f16|bf16|q8_0|q4_k_m|...]
-  [--force]` converts SafeTensors/PyTorch `.bin` files, HF directories or canonical Qwen4
+  [--force]` converts SafeTensors/PyTorch `.bin` files, HF directories, split GGUF shard
+  sets/shard directories (merged into a single GGUF) or canonical Qwen4
   `.ninfer` containers into a single GGUF with streaming writes; `copy` is byte-identical, other
   targets cast/re-encode rows (rows whose source/target/f32 scratch exceed 8 MiB are rejected
   clearly), keep the block-aligned source quantization for incompatible quantized rows, fall back
   to F32 only for incompatible unquantized rows, and print preflight size/fallback estimates before
-  writing plus fallback records (`requested`/`actual`/`reason`).
+  writing plus fallback records (`requested`/`actual`/`reason`). Single-file GGUF inputs remain
+  rejected as already-GGUF (use `loki quantize`); split GGUF inputs are accepted and merged.
   Global `--max-materialize-mib MIB` sets the direct-load and convert budget for PyTorch deflated
   storage / non-contiguous gathers and legacy v3 materialized transforms (planned convert tensors
   stream without materializing).
@@ -1887,12 +1910,13 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (**746 unit/integration tests + 2 loki-io doctests = 748 passing test cases; 2 ignored
-helpers; RTX 4080 zero skips; 103 GPU/env no-adapter skip lines** — Phase C multi-format counts:
-`loki-formats` 82 [22 lib unit tests + 4 `convert` + 16 `hf_mapping` + 10 `inspect` + 11
-`legacy_v3` + 9 `safetensors` + 10 `torch_bin`], `loki-cli` 22 [14 lib + 8 `formats_cli`],
-`loki-engine` 413 passed + 1 ignored [392 lib passed + 1 ignored helper, 14 `formats`, 7
-`qwen4exp`], `loki-gguf` 86 passed + 1 ignored helper [85 lib + 1 `simd_env`], `loki-tokenizer`
+Unit tests (**764 unit/integration tests + 2 loki-io doctests = 766 passing test cases; 2 ignored
+helpers; RTX 4080 zero skips; 103 GPU/env no-adapter skip lines** — split GGUF + multi-format counts:
+`loki-formats` 88 [22 lib unit tests + 4 `convert` + 16 `hf_mapping` + 10 `inspect` + 11
+`legacy_v3` + 9 `safetensors` + 6 `split_gguf` + 10 `torch_bin`], `loki-cli` 23 [14 lib + 9
+`formats_cli`], `loki-engine` 415 passed + 1 ignored [393 lib passed + 1 ignored helper, 15
+`formats`, 7 `qwen4exp`], `loki-gguf` 95 passed + 1 ignored helper [86 lib + 1 `simd_env` + 8
+`split`], `loki-tokenizer`
 9, `loki-registry` 4, `loki-serve` 56, `loki-io` 74 + 2 doctests): the following historical
 baseline summary records the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,
 parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512

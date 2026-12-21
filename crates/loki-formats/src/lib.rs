@@ -162,6 +162,11 @@ pub fn open_model_with(path: &Path, opts: &OpenOptions) -> Result<OpenedModel, F
 pub fn architecture_of(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     if meta.is_dir() {
+        if loki_gguf::dir_has_split_shards(path) {
+            return GgufFile::open(path)
+                .ok()
+                .and_then(|g| g.architecture().map(str::to_string));
+        }
         let value = hf::config::read_config_lenient(path)?;
         return hf::config::arch_of_config_json(&value);
     }

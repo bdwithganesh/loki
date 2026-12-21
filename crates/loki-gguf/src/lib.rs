@@ -8,6 +8,7 @@ mod quant_simd;
 mod quant_simd_avx512;
 pub mod quant_tables;
 pub mod quantize;
+pub mod split;
 pub mod stream;
 
 pub use builder::GgufBuilder;
@@ -18,6 +19,10 @@ pub use quant::{
 pub use quantize::{
     quantize_gguf, IncompatibleTensor, QuantRecipe, QuantTarget, QuantizeOptions, QuantizeReport,
     TensorReport, TensorStatus,
+};
+pub use split::{
+    dir_has_split_shards, discover_split_shards_in_dir, is_split_file_name, parse_split_file_name,
+    split_shard_path, SplitShardName,
 };
 pub use stream::GgufStreamBuilder;
 
@@ -97,6 +102,24 @@ pub enum GgufError {
     BackingRange { name: String },
     #[error("virtual GGUF metadata is missing general.architecture")]
     MissingArchitecture,
+    #[error("invalid split GGUF metadata: {0}")]
+    SplitMetadata(String),
+    #[error("cannot resolve split GGUF shards for {}: {detail}", path.display())]
+    SplitDiscovery { path: PathBuf, detail: String },
+    #[error(
+        "incomplete split GGUF '{model}': missing shard(s) {missing} (expected {count} shards)"
+    )]
+    SplitMissingShard {
+        model: String,
+        count: u32,
+        missing: String,
+    },
+    #[error("split GGUF shard {}: {detail}", path.display())]
+    SplitShard { path: PathBuf, detail: String },
+    #[error(
+        "split GGUF tensor count mismatch: split.tensors.count={expected} but shards contain {actual} tensors"
+    )]
+    SplitTensorCount { expected: u64, actual: u64 },
 }
 
 /// A typed GGUF metadata value.
@@ -384,6 +407,28 @@ struct Segment {
     len: u64,
 }
 
+struct ShardBacking {
+    backing: Backing,
+    /// Start of this shard's tensor data section within `backing`.
+    data_offset: usize,
+}
+
+/// Per-shard summary of a split (multi-shard) GGUF file.
+#[derive(Debug, Clone)]
+pub struct GgufShardInfo {
+    pub path: PathBuf,
+    /// Shard file size in bytes.
+    pub file_len: u64,
+    /// Start of this shard's tensor data section.
+    pub data_offset: usize,
+    /// Number of tensors stored in this shard.
+    pub tensor_count: usize,
+    /// Sum of tensor payload sizes stored in this shard.
+    pub tensor_bytes: u64,
+    /// Zero-based `split.no` from the shard's metadata.
+    pub split_no: u32,
+}
+
 enum FileStorage {
     /// A regular GGUF file: tensor offsets are relative to `data_offset`.
     Contiguous(Backing),
@@ -393,6 +438,12 @@ enum FileStorage {
         buffers: Vec<Backing>,
         segments: Vec<Segment>,
     },
+    /// A split GGUF file: every tensor lives in one shard, with its offset
+    /// relative to that shard's own `data_offset`.
+    Sharded {
+        shards: Vec<ShardBacking>,
+        tensor_shards: Vec<u32>,
+    },
 }
 
 impl FileStorage {
@@ -400,6 +451,9 @@ impl FileStorage {
         match self {
             FileStorage::Contiguous(b) => b.len() as u64,
             FileStorage::Virtual { buffers, .. } => buffers.iter().map(|b| b.len() as u64).sum(),
+            FileStorage::Sharded { shards, .. } => {
+                shards.iter().map(|s| s.backing.len() as u64).sum()
+            }
         }
     }
 }
@@ -433,6 +487,8 @@ pub struct GgufFile {
     index: HashMap<String, usize>,
     data_offset: usize,
     alignment: usize,
+    /// Ordered shards for a split GGUF; empty for single-file and virtual views.
+    shards: Vec<GgufShardInfo>,
 }
 
 impl std::fmt::Debug for GgufFile {
@@ -443,6 +499,8 @@ impl std::fmt::Debug for GgufFile {
             .field("tensors", &self.tensors.len())
             .field("data_offset", &self.data_offset)
             .field("virtual", &self.is_virtual())
+            .field("sharded", &self.is_sharded())
+            .field("shards", &self.shards.len())
             .finish()
     }
 }
@@ -548,10 +606,121 @@ impl<'a> Cursor<'a> {
     }
 }
 
+fn split_meta_u64(metadata: &BTreeMap<String, Value>, key: &str) -> Result<Option<u64>, GgufError> {
+    match metadata.get(key) {
+        None => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+            GgufError::SplitMetadata(format!(
+                "metadata '{key}' must be a non-negative integer, got {v:?}"
+            ))
+        }),
+    }
+}
+
+/// Decide whether a parsed file starts a split GGUF open. `Ok(None)` keeps the
+/// existing single-file contiguous path byte-identical.
+fn split_count_for_open(
+    metadata: &BTreeMap<String, Value>,
+    path: &Path,
+) -> Result<Option<u32>, GgufError> {
+    let count = split_meta_u64(metadata, "split.count")?;
+    let no = split_meta_u64(metadata, "split.no")?;
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let file_split = parse_split_file_name(file_name);
+    match count {
+        None => {
+            if let Some(p) = file_split {
+                if p.total > 1 {
+                    return Err(GgufError::SplitMetadata(format!(
+                        "shard file name '{file_name}' declares {} shards but split.count metadata is missing",
+                        p.total
+                    )));
+                }
+            }
+            if let Some(no) = no {
+                if no != 0 {
+                    return Err(GgufError::SplitMetadata(format!(
+                        "split.no={no} without split.count metadata"
+                    )));
+                }
+            }
+            Ok(None)
+        }
+        Some(1) => {
+            if let Some(no) = no {
+                if no != 0 {
+                    return Err(GgufError::SplitMetadata(format!(
+                        "split.no={no} is out of range for split.count=1"
+                    )));
+                }
+            }
+            if let Some(p) = file_split {
+                if p.total > 1 {
+                    return Err(GgufError::SplitMetadata(format!(
+                        "shard file name '{file_name}' declares {} shards but split.count=1",
+                        p.total
+                    )));
+                }
+            }
+            Ok(None)
+        }
+        Some(raw) => {
+            let count = u32::try_from(raw)
+                .map_err(|_| GgufError::SplitMetadata(format!("split.count={raw} is too large")))?;
+            if count == 0 {
+                return Err(GgufError::SplitMetadata(
+                    "split.count must be at least 1".into(),
+                ));
+            }
+            let no = no.ok_or_else(|| {
+                GgufError::SplitMetadata(format!(
+                    "split.count={count} but split.no metadata is missing"
+                ))
+            })?;
+            if no >= count as u64 {
+                return Err(GgufError::SplitMetadata(format!(
+                    "split.no={no} is out of range for split.count={count}"
+                )));
+            }
+            if let Some(p) = file_split {
+                if p.total != count {
+                    return Err(GgufError::SplitMetadata(format!(
+                        "shard file name '{file_name}' declares {} shards but split.count={count}",
+                        p.total
+                    )));
+                }
+                if p.index as u64 != no {
+                    return Err(GgufError::SplitMetadata(format!(
+                        "shard file name '{file_name}' is shard {} but metadata split.no={no}",
+                        p.index + 1
+                    )));
+                }
+            }
+            Ok(Some(count))
+        }
+    }
+}
+
 impl GgufFile {
     /// Memory-map and parse a GGUF file from disk.
+    ///
+    /// Split GGUF models are opened transparently from any standard-named
+    /// shard (`<prefix>-NNNNN-of-MMMMM.gguf`), or from a directory containing
+    /// the split shard set. A single-file GGUF follows the unchanged
+    /// contiguous path.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, GgufError> {
-        let file = File::open(path.as_ref())?;
+        let path = path.as_ref();
+        if path.is_dir() {
+            let paths = split::discover_split_shards_in_dir(path)?.ok_or_else(|| {
+                GgufError::SplitDiscovery {
+                    path: path.to_path_buf(),
+                    detail: "directory contains no split GGUF shards named '<prefix>-NNNNN-of-MMMMM.gguf'"
+                        .into(),
+                }
+            })?;
+            return Self::open_split_paths(&paths, None);
+        }
+        let file = File::open(path)?;
         let len = file.metadata()?.len();
         if len == 0 {
             return Err(GgufError::UnexpectedEof("header"));
@@ -560,9 +729,206 @@ impl GgufFile {
         // undefined behaviour, as with any mmap-based reader.
         let mmap = unsafe { Mmap::map(&file)? };
         let mut gguf = Self::parse(&mmap)?;
+        if let Some(count) = split_count_for_open(&gguf.metadata, path)? {
+            let paths = split::resolve_split_shard_paths(path, count)?;
+            if !paths.iter().any(|p| p == path) {
+                return Err(GgufError::SplitDiscovery {
+                    path: path.to_path_buf(),
+                    detail: format!(
+                        "shard is not part of the resolved split set ({})",
+                        paths
+                            .iter()
+                            .filter_map(|p| p.file_name())
+                            .filter_map(|n| n.to_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                });
+            }
+            return Self::open_split_paths(&paths, Some((path.to_path_buf(), mmap, gguf)));
+        }
         // Keep the mapping alive by re-wrapping it as the storage.
         gguf.storage = FileStorage::Contiguous(Backing(Storage::Mmap(mmap)));
         Ok(gguf)
+    }
+
+    /// Open and validate a complete ordered set of split GGUF shards. When
+    /// `preopened` holds the already parsed shard that triggered discovery its
+    /// mmap and header parse are reused instead of parsed a second time.
+    fn open_split_paths(
+        paths: &[PathBuf],
+        mut preopened: Option<(PathBuf, Mmap, GgufFile)>,
+    ) -> Result<Self, GgufError> {
+        let count = u32::try_from(paths.len())
+            .map_err(|_| GgufError::SplitMetadata("too many shards".into()))?;
+        if count < 2 {
+            return Err(GgufError::SplitMetadata(format!(
+                "split GGUF needs at least 2 shards, got {count}"
+            )));
+        }
+        let mut shard_backings: Vec<ShardBacking> = Vec::with_capacity(paths.len());
+        let mut tensor_shards: Vec<u32> = Vec::new();
+        let mut shard_infos: Vec<GgufShardInfo> = Vec::with_capacity(paths.len());
+        let mut tensors: Vec<TensorInfo> = Vec::new();
+        let mut seen: HashMap<String, u32> = HashMap::new();
+        let mut expected_tensors: Option<u64> = None;
+        let mut global_metadata: Option<BTreeMap<String, Value>> = None;
+        let mut version = 0u32;
+        let mut alignment = 0usize;
+        let mut data_offset = 0usize;
+        for (i, shard_path) in paths.iter().enumerate() {
+            let i_u32 = i as u32;
+            let file_name = shard_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| GgufError::SplitDiscovery {
+                    path: shard_path.clone(),
+                    detail: "shard path has no UTF-8 file name".into(),
+                })?;
+            let parsed_name = parse_split_file_name(file_name).ok_or_else(|| {
+                GgufError::SplitMetadata(format!(
+                    "shard file name '{file_name}' does not follow the '-NNNNN-of-MMMMM.gguf' convention"
+                ))
+            })?;
+            if parsed_name.total != count || parsed_name.index != i_u32 {
+                return Err(GgufError::SplitMetadata(format!(
+                    "shard file name '{file_name}' is shard {} of {} but expected shard {} of {count}",
+                    parsed_name.index + 1,
+                    parsed_name.total,
+                    i + 1
+                )));
+            }
+            let (len, mmap, parsed) = if preopened.as_ref().is_some_and(|(p, _, _)| p == shard_path)
+            {
+                let (_, mmap, parsed) = preopened.take().expect("checked above");
+                (mmap.len() as u64, mmap, parsed)
+            } else {
+                let file = File::open(shard_path).map_err(|e| GgufError::SplitShard {
+                    path: shard_path.clone(),
+                    detail: e.to_string(),
+                })?;
+                let len = file
+                    .metadata()
+                    .map_err(|e| GgufError::SplitShard {
+                        path: shard_path.clone(),
+                        detail: e.to_string(),
+                    })?
+                    .len();
+                if len == 0 {
+                    return Err(GgufError::SplitShard {
+                        path: shard_path.clone(),
+                        detail: "empty shard file".into(),
+                    });
+                }
+                // SAFETY: read-only mapping; same caveat as the contiguous path.
+                let mmap = unsafe { Mmap::map(&file) }.map_err(|e| GgufError::SplitShard {
+                    path: shard_path.clone(),
+                    detail: e.to_string(),
+                })?;
+                let parsed = Self::parse(&mmap).map_err(|e| GgufError::SplitShard {
+                    path: shard_path.clone(),
+                    detail: e.to_string(),
+                })?;
+                (len, mmap, parsed)
+            };
+            let shard_count =
+                split_meta_u64(&parsed.metadata, "split.count")?.ok_or_else(|| {
+                    GgufError::SplitMetadata(format!(
+                        "shard '{}' is missing split.count metadata",
+                        shard_path.display()
+                    ))
+                })?;
+            if shard_count != count as u64 {
+                return Err(GgufError::SplitMetadata(format!(
+                    "shard '{}' declares split.count={shard_count}, expected {count}",
+                    shard_path.display()
+                )));
+            }
+            let shard_no = split_meta_u64(&parsed.metadata, "split.no")?.ok_or_else(|| {
+                GgufError::SplitMetadata(format!(
+                    "shard '{}' is missing split.no metadata",
+                    shard_path.display()
+                ))
+            })?;
+            if shard_no != i as u64 {
+                return Err(GgufError::SplitMetadata(format!(
+                    "shard '{}' has split.no={shard_no}, expected split.no={i}",
+                    shard_path.display()
+                )));
+            }
+            if let Some(tc) = split_meta_u64(&parsed.metadata, "split.tensors.count")? {
+                match expected_tensors {
+                    Some(prev) if prev != tc => {
+                        return Err(GgufError::SplitMetadata(format!(
+                            "inconsistent split.tensors.count: earlier shard declares {prev} but shard '{}' declares {tc}",
+                            shard_path.display()
+                        )));
+                    }
+                    _ => expected_tensors = Some(tc),
+                }
+            }
+            if i == 0 {
+                version = parsed.version;
+                alignment = parsed.alignment;
+                data_offset = parsed.data_offset;
+                global_metadata = Some(parsed.metadata);
+            } else if parsed.version != version {
+                return Err(GgufError::SplitMetadata(format!(
+                    "shard '{}' uses GGUF version {} but shard 0 uses version {version}",
+                    shard_path.display(),
+                    parsed.version
+                )));
+            }
+            let shard_data_offset = parsed.data_offset;
+            let shard_tensor_count = parsed.tensors.len();
+            let mut shard_tensor_bytes = 0u64;
+            for t in parsed.tensors {
+                if let Some(prev) = seen.insert(t.name.clone(), i_u32) {
+                    return Err(GgufError::SplitMetadata(format!(
+                        "duplicate tensor '{}' across shards {prev} and {i_u32}",
+                        t.name
+                    )));
+                }
+                shard_tensor_bytes = shard_tensor_bytes.saturating_add(t.byte_len);
+                tensor_shards.push(i_u32);
+                tensors.push(t);
+            }
+            shard_backings.push(ShardBacking {
+                backing: Backing(Storage::Mmap(mmap)),
+                data_offset: shard_data_offset,
+            });
+            shard_infos.push(GgufShardInfo {
+                path: shard_path.clone(),
+                file_len: len,
+                data_offset: shard_data_offset,
+                tensor_count: shard_tensor_count,
+                tensor_bytes: shard_tensor_bytes,
+                split_no: i_u32,
+            });
+        }
+        let actual = tensors.len() as u64;
+        if let Some(expected) = expected_tensors {
+            if expected != actual {
+                return Err(GgufError::SplitTensorCount { expected, actual });
+            }
+        }
+        let mut index = HashMap::with_capacity(tensors.len());
+        for (i, t) in tensors.iter().enumerate() {
+            index.insert(t.name.clone(), i);
+        }
+        Ok(Self {
+            storage: FileStorage::Sharded {
+                shards: shard_backings,
+                tensor_shards,
+            },
+            version,
+            metadata: global_metadata.unwrap_or_default(),
+            tensors,
+            index,
+            data_offset,
+            alignment,
+            shards: shard_infos,
+        })
     }
 
     /// Parse a GGUF file held in memory.
@@ -681,12 +1047,24 @@ impl GgufFile {
             index,
             data_offset: 0,
             alignment: 1,
+            shards: Vec::new(),
         })
     }
 
     /// True when this view was synthesized by [`GgufFile::from_virtual`].
     pub fn is_virtual(&self) -> bool {
         matches!(self.storage, FileStorage::Virtual { .. })
+    }
+
+    /// True when this file was opened as a split (multi-shard) GGUF.
+    pub fn is_sharded(&self) -> bool {
+        matches!(self.storage, FileStorage::Sharded { .. })
+    }
+
+    /// Ordered shard summaries for a split GGUF (empty for single-file and
+    /// virtual views).
+    pub fn shards(&self) -> &[GgufShardInfo] {
+        &self.shards
     }
 
     fn parse(bytes: &[u8]) -> Result<Self, GgufError> {
@@ -797,6 +1175,7 @@ impl GgufFile {
             index,
             data_offset,
             alignment,
+            shards: Vec::new(),
         })
     }
 
@@ -809,11 +1188,43 @@ impl GgufFile {
     }
 
     /// Total size in bytes of the mapped/owned file storage backing this GGUF,
-    /// or the sum of backing buffer bytes for a virtual view.
+    /// the sum of all shard file lengths for a split GGUF, or the sum of
+    /// backing buffer bytes for a virtual view.
     pub fn file_len(&self) -> u64 {
         self.storage.backing_bytes()
     }
 
+    /// Resolve a tensor to `(backing_index, absolute_offset, byte_len)` within
+    /// this file's backing buffers. For a split GGUF the backing index is the
+    /// shard index; for a single file it is 0; for a virtual view it is the
+    /// caller backing index.
+    pub fn tensor_backing_range(&self, name: &str) -> Option<(usize, u64, u64)> {
+        let &idx = self.index.get(name)?;
+        let info = &self.tensors[idx];
+        match &self.storage {
+            FileStorage::Contiguous(_) => {
+                let offset = (self.data_offset as u64).checked_add(info.offset)?;
+                Some((0, offset, info.byte_len))
+            }
+            FileStorage::Virtual { segments, .. } => {
+                let seg = segments.get(usize::try_from(info.offset).ok()?)?;
+                Some((seg.buffer as usize, seg.offset, seg.len))
+            }
+            FileStorage::Sharded {
+                shards,
+                tensor_shards,
+            } => {
+                let shard_idx = *tensor_shards.get(idx)? as usize;
+                let shard = shards.get(shard_idx)?;
+                let offset = (shard.data_offset as u64).checked_add(info.offset)?;
+                Some((shard_idx, offset, info.byte_len))
+            }
+        }
+    }
+
+    /// Start of the tensor data section. For a split GGUF this is shard 0's
+    /// data offset; each tensor's bytes live in its own shard (see
+    /// [`GgufFile::shards`] and [`GgufFile::tensor_backing_range`]).
     pub fn data_offset(&self) -> usize {
         self.data_offset
     }
@@ -965,6 +1376,41 @@ impl GgufFile {
                     .ok_or_else(|| GgufError::BackingRange {
                         name: info.name.clone(),
                     })
+            }
+            FileStorage::Sharded {
+                shards,
+                tensor_shards,
+            } => {
+                let idx = *self
+                    .index
+                    .get(&info.name)
+                    .ok_or_else(|| GgufError::TensorNotFound(info.name.clone()))?;
+                let shard_idx = *tensor_shards
+                    .get(idx)
+                    .ok_or_else(|| GgufError::BackingRange {
+                        name: info.name.clone(),
+                    })? as usize;
+                let shard = shards
+                    .get(shard_idx)
+                    .ok_or_else(|| GgufError::BackingRange {
+                        name: info.name.clone(),
+                    })?;
+                let offset = usize::try_from(info.offset)
+                    .map_err(|_| GgufError::BadTensorShape(info.name.clone()))?;
+                let len = usize::try_from(info.byte_len)
+                    .map_err(|_| GgufError::BadTensorShape(info.name.clone()))?;
+                let start = shard
+                    .data_offset
+                    .checked_add(offset)
+                    .ok_or_else(|| GgufError::BadTensorShape(info.name.clone()))?;
+                let end = start
+                    .checked_add(len)
+                    .ok_or_else(|| GgufError::BadTensorShape(info.name.clone()))?;
+                shard
+                    .backing
+                    .as_slice()
+                    .get(start..end)
+                    .ok_or_else(|| GgufError::BadTensorShape(info.name.clone()))
             }
         }
     }

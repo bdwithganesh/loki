@@ -152,6 +152,18 @@ fn detect_dir(dir: &Path) -> Result<Detection, FormatError> {
             notes,
         });
     }
+    // Split GGUF shard directories: standard `<prefix>-NNNNN-of-MMMMM.gguf`
+    // names at the top level. Companion files (for example mmproj-*.gguf),
+    // download caches and `*.incomplete` files are ignored.
+    if let Some(note) = split_gguf_dir_note(dir) {
+        notes.push(note);
+        return Ok(Detection {
+            format: ModelFormat::Gguf,
+            entry: dir.to_path_buf(),
+            is_dir: true,
+            notes,
+        });
+    }
     if dir.join("config.json").is_file() {
         return Err(FormatError::UnsupportedFormat {
             detail: format!(
@@ -167,6 +179,41 @@ fn detect_dir(dir: &Path) -> Result<Detection, FormatError> {
     Err(FormatError::MissingConfig {
         dir: dir.to_path_buf(),
     })
+}
+
+/// Describe a directory containing split GGUF shards, or `None` when no
+/// top-level file follows the split naming convention.
+fn split_gguf_dir_note(dir: &Path) -> Option<String> {
+    let mut sets: std::collections::BTreeMap<(String, u32), std::collections::BTreeSet<u32>> =
+        std::collections::BTreeMap::new();
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(parsed) = loki_gguf::parse_split_file_name(name) else {
+            continue;
+        };
+        sets.entry((parsed.prefix, parsed.total))
+            .or_default()
+            .insert(parsed.index);
+    }
+    if sets.is_empty() {
+        return None;
+    }
+    if sets.len() == 1 {
+        let ((prefix, total), present) = sets.iter().next().unwrap();
+        let present = present.len();
+        Some(format!(
+            "split GGUF shards: {prefix}-NNNNN-of-{total:05}.gguf ({present} of {total} shards present)"
+        ))
+    } else {
+        Some(format!("split GGUF shard sets: {} sets", sets.len()))
+    }
 }
 
 fn read_magic(path: &Path, buf: &mut [u8]) -> Result<usize, FormatError> {
