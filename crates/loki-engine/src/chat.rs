@@ -365,6 +365,25 @@ fn template_tojson(
     indent_arg: Option<minijinja::Value>,
     args: minijinja::value::Kwargs,
 ) -> Result<minijinja::Value, minijinja::Error> {
+    template_tojson_with_default(value, indent_arg, args, true)
+}
+
+/// MiniMax template variant: bare `tojson` uses the reference template's
+/// Python `ensure_ascii=False` default; explicit kwargs still override it.
+fn minimax_tojson(
+    value: &minijinja::Value,
+    indent_arg: Option<minijinja::Value>,
+    args: minijinja::value::Kwargs,
+) -> Result<minijinja::Value, minijinja::Error> {
+    template_tojson_with_default(value, indent_arg, args, false)
+}
+
+fn template_tojson_with_default(
+    value: &minijinja::Value,
+    indent_arg: Option<minijinja::Value>,
+    args: minijinja::value::Kwargs,
+    default_ensure_ascii: bool,
+) -> Result<minijinja::Value, minijinja::Error> {
     let ensure_ascii: Option<bool> = args.get("ensure_ascii")?;
     let sort_keys: Option<bool> = args.get("sort_keys")?;
     let separators: Option<minijinja::Value> = args.get("separators")?;
@@ -421,7 +440,7 @@ fn template_tojson(
         )
     })?;
     let style = PythonJsonStyle {
-        ensure_ascii: ensure_ascii.unwrap_or(true),
+        ensure_ascii: ensure_ascii.unwrap_or(default_ensure_ascii),
         indent,
         item_sep,
         key_sep,
@@ -818,6 +837,158 @@ fn render_qwen4_template(
     Ok(out)
 }
 
+/// Whether `template` is the MiniMax-M3 chat template family.
+fn is_minimax_template(template: &str) -> bool {
+    template.contains("]<]minimax[>[") || template.contains("<mm:think>")
+}
+
+/// Recursively remove `null`-valued keys from JSON objects.
+fn drop_null_object_keys(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.retain(|_, v| !v.is_null());
+            for v in map.values_mut() {
+                drop_null_object_keys(v);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                drop_null_object_keys(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Normalize one tool-call-like object in place: parse JSON-string
+/// `arguments` into a mapping/array and drop null-valued argument keys.
+fn normalize_minimax_arguments(obj: &mut serde_json::Map<String, serde_json::Value>) {
+    let Some(args) = obj.get_mut("arguments") else {
+        return;
+    };
+    if let Some(raw) = args.as_str() {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) {
+            if parsed.is_object() || parsed.is_array() {
+                *args = parsed;
+            }
+        }
+    }
+    if args.is_object() || args.is_array() {
+        drop_null_object_keys(args);
+    }
+}
+
+/// Normalize OpenAI-style tool calls in `messages` for the MiniMax template,
+/// which iterates `arguments` as a mapping.
+fn normalize_minimax_tool_calls(messages: &mut [serde_json::Value]) {
+    for message in messages {
+        let Some(calls) = message.get_mut("tool_calls").and_then(|v| v.as_array_mut()) else {
+            continue;
+        };
+        for call in calls {
+            if let Some(func) = call.get_mut("function").and_then(|v| v.as_object_mut()) {
+                normalize_minimax_arguments(func);
+            } else if let Some(obj) = call.as_object_mut() {
+                normalize_minimax_arguments(obj);
+            }
+        }
+    }
+}
+
+/// Python string/mapping methods used by the MiniMax template that minijinja
+/// does not provide natively.
+fn minimax_method_callback(
+    state: &mut minijinja::State,
+    value: &minijinja::Value,
+    method: &str,
+    args: &[minijinja::Value],
+) -> Result<minijinja::Value, minijinja::Error> {
+    use minijinja::value::ValueKind;
+    use minijinja::{Error, ErrorKind, Value};
+
+    if method == "items" {
+        if value.kind() == ValueKind::Map && args.is_empty() {
+            return state.apply_filter("items", &[value.clone()]);
+        }
+        return Err(Error::new(
+            ErrorKind::UnknownMethod,
+            "items() expects a mapping",
+        ));
+    }
+    let Some(text) = value.as_str() else {
+        return Err(Error::new(
+            ErrorKind::UnknownMethod,
+            format!("method '{method}' is only available on strings"),
+        ));
+    };
+    let arg_str = |idx: usize, name: &str| -> Result<String, Error> {
+        args.get(idx)
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidOperation,
+                    format!("{name}() argument {} must be a string", idx + 1),
+                )
+            })
+    };
+    let result = match method {
+        "split" => {
+            let sep = arg_str(0, "split")?;
+            if sep.is_empty() {
+                return Err(Error::new(
+                    ErrorKind::InvalidOperation,
+                    "split() separator must not be empty",
+                ));
+            }
+            let parts: Vec<Value> = text.split(sep.as_str()).map(Value::from).collect();
+            Value::from(parts)
+        }
+        "strip" | "lstrip" | "rstrip" => {
+            let chars = match args.first() {
+                None => None,
+                Some(v) => Some(
+                    v.as_str()
+                        .ok_or_else(|| {
+                            Error::new(
+                                ErrorKind::InvalidOperation,
+                                format!("{method}() argument must be a string"),
+                            )
+                        })?
+                        .to_string(),
+                ),
+            };
+            let stripped = match (method, &chars) {
+                ("strip", None) => text.trim().to_string(),
+                ("lstrip", None) => text.trim_start().to_string(),
+                ("rstrip", None) => text.trim_end().to_string(),
+                ("strip", Some(c)) => text.trim_matches(|ch| c.contains(ch)).to_string(),
+                ("lstrip", Some(c)) => text.trim_start_matches(|ch| c.contains(ch)).to_string(),
+                ("rstrip", Some(c)) => text.trim_end_matches(|ch| c.contains(ch)).to_string(),
+                _ => text.to_string(),
+            };
+            Value::from(stripped)
+        }
+        "replace" => {
+            let old = arg_str(0, "replace")?;
+            let new = arg_str(1, "replace")?;
+            Value::from(text.replace(old.as_str(), new.as_str()))
+        }
+        "startswith" => Value::from(text.starts_with(arg_str(0, "startswith")?.as_str())),
+        "endswith" => Value::from(text.ends_with(arg_str(0, "endswith")?.as_str())),
+        "lower" => Value::from(text.to_lowercase()),
+        "upper" => Value::from(text.to_uppercase()),
+        _ => {
+            return Err(Error::new(
+                ErrorKind::UnknownMethod,
+                format!("unknown string method '{method}'"),
+            ))
+        }
+    };
+    Ok(result)
+}
+
+/// Render chat messages with the model's Jinja template (or a ChatML fallback).
 // ---------------------------------------------------------------------------
 // Muse-Glimmer native chat template renderer
 // ---------------------------------------------------------------------------
@@ -1467,7 +1638,6 @@ fn render_muse_glimmer_with_bos(
     Ok(out)
 }
 
-/// Render chat messages with the model's Jinja template (or a ChatML fallback).
 pub fn render_chat_template(
     template: Option<&str>,
     tokenizer: &Tokenizer,
@@ -1495,6 +1665,7 @@ pub fn render_chat_template(
             .unwrap_or(MUSE_BOS_FALLBACK);
         return render_muse_glimmer_with_bos(messages, opts, bos_token);
     }
+    let minimax = is_minimax_template(template);
 
     let mut env = minijinja::Environment::new();
     env.add_function(
@@ -1509,12 +1680,24 @@ pub fn render_chat_template(
     env.add_function("strftime_now", |fmt: String| -> String {
         strftime_now(&fmt)
     });
-    // Deliberate global override for every minijinja chat template; see
-    // `template_tojson` for the Python json.dumps semantics and defaults.
-    env.add_filter("tojson", template_tojson);
+    if minimax {
+        // MiniMax templates keep the reference's Python json.dumps default
+        // (`ensure_ascii=False`) and use Python string/mapping methods.
+        env.add_filter("tojson", minimax_tojson);
+        env.set_unknown_method_callback(minimax_method_callback);
+    } else {
+        // Shared Python json.dumps override for every other minijinja chat
+        // template; see `template_tojson` for semantics and defaults.
+        env.add_filter("tojson", template_tojson);
+    }
 
-    let msgs = serde_json::to_value(messages)
+    let mut msgs = serde_json::to_value(messages)
         .map_err(|e| EngineError::Template(format!("failed to serialize messages: {e}")))?;
+    if minimax {
+        if let Some(items) = msgs.as_array_mut() {
+            normalize_minimax_tool_calls(items);
+        }
+    }
     let bos_token = tokenizer
         .bos_token_id()
         .and_then(|id| tokenizer.token(id))
@@ -1562,22 +1745,61 @@ pub enum ThinkChannel {
     Content,
 }
 
-/// Incremental parser that separates `<think>...</think>` reasoning from content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThinkMarker {
+    FlexOpen,
+    FlexClose,
+    ExactOpen,
+    ExactClose,
+}
+
+const THINK_MARKERS_OUT: &[(&str, ThinkMarker)] = &[
+    ("<think", ThinkMarker::FlexOpen),
+    ("<mm:think>", ThinkMarker::ExactOpen),
+];
+
+const THINK_MARKERS_OUT_MINIMAX: &[(&str, ThinkMarker)] = &[
+    ("<think", ThinkMarker::FlexOpen),
+    ("<mm:think>", ThinkMarker::ExactOpen),
+    // MiniMax non-thinking turns start with a stray closing marker.
+    ("</mm:think>", ThinkMarker::ExactClose),
+];
+
+const THINK_MARKERS_IN: &[(&str, ThinkMarker)] = &[
+    ("</think", ThinkMarker::FlexClose),
+    ("</mm:think>", ThinkMarker::ExactClose),
+];
+
+/// Incremental parser that separates `<think>...</think>` and
+/// `<mm:think>...</mm:think>` reasoning from content.
 ///
 /// Recognises both `<think>` and the `thinking`-style marker (tag followed by
-/// newline) used by Qwen3 templates.
+/// newline) used by Qwen3 templates, plus the exact MiniMax `<mm:think>` /
+/// `</mm:think>` markers. For MiniMax models ([`Self::with_minimax`]) a stray
+/// `</mm:think>` seen outside a reasoning span (the leading prefix of a
+/// non-thinking MiniMax turn) is dropped; for every other architecture stray
+/// closing tags such as `</think>` (or `</mm:think>`) are emitted literally.
 pub struct ThinkParser {
     enabled: bool,
     in_think: bool,
     buf: String,
+    /// MiniMax-only stray `</mm:think>` prefix dropping.
+    minimax: bool,
 }
 
 impl ThinkParser {
     pub fn new(enabled: bool) -> Self {
+        Self::with_minimax(enabled, false)
+    }
+
+    /// Construct a parser with architecture-specific marker handling
+    /// (`minimax = true` drops a stray leading `</mm:think>`).
+    pub fn with_minimax(enabled: bool, minimax: bool) -> Self {
         Self {
             enabled,
             in_think: false,
             buf: String::new(),
+            minimax,
         }
     }
 
@@ -1611,9 +1833,27 @@ impl ThinkParser {
         self.buf.push_str(delta);
 
         loop {
-            let tag = if self.in_think { "</think" } else { "<think" };
-            let Some(idx) = self.buf.find(tag) else {
-                let hold = longest_prefix_suffix_len(&self.buf, tag);
+            let markers = if self.in_think {
+                THINK_MARKERS_IN
+            } else if self.minimax {
+                THINK_MARKERS_OUT_MINIMAX
+            } else {
+                THINK_MARKERS_OUT
+            };
+            let mut best: Option<(usize, &str, ThinkMarker)> = None;
+            for &(lit, kind) in markers {
+                if let Some(idx) = self.buf.find(lit) {
+                    if best.is_none_or(|(best_idx, _, _)| idx < best_idx) {
+                        best = Some((idx, lit, kind));
+                    }
+                }
+            }
+            let Some((idx, lit, kind)) = best else {
+                let hold = markers
+                    .iter()
+                    .map(|(lit, _)| longest_prefix_suffix_len(&self.buf, lit))
+                    .max()
+                    .unwrap_or(0);
                 let end = self.buf.len() - hold;
                 if end > 0 {
                     let text: String = self.buf[..end].to_string();
@@ -1627,26 +1867,37 @@ impl ThinkParser {
                 self.emit(&mut out, text);
                 self.buf.drain(..idx);
             }
-            // `buf` now starts with the tag; inspect the follower byte.
-            let after = tag.len();
-            match self.buf.as_bytes().get(after).copied() {
-                None => break, // wait for one more byte to decide
-                Some(b) if b == b'>' || b == b'\n' || b == b'\r' || b == b' ' || b == b'\t' => {
-                    let mut consume = after;
-                    if self.buf.as_bytes().get(consume) == Some(&b'>') {
-                        consume += 1;
-                    }
-                    if self.buf.as_bytes().get(consume) == Some(&b'\n') {
-                        consume += 1;
-                    }
+            match kind {
+                ThinkMarker::ExactOpen | ThinkMarker::ExactClose => {
+                    let consume = lit.len();
                     self.buf.drain(..consume);
-                    self.in_think = !self.in_think;
+                    self.in_think = matches!(kind, ThinkMarker::ExactOpen);
                 }
-                Some(_) => {
-                    // Not actually a tag (e.g. "<thinking"); emit literally.
-                    let text: String = self.buf[..after].to_string();
-                    self.emit(&mut out, text);
-                    self.buf.drain(..after);
+                ThinkMarker::FlexOpen | ThinkMarker::FlexClose => {
+                    // `buf` now starts with the tag; inspect the follower byte.
+                    let after = lit.len();
+                    match self.buf.as_bytes().get(after).copied() {
+                        None => break, // wait for one more byte to decide
+                        Some(b)
+                            if b == b'>' || b == b'\n' || b == b'\r' || b == b' ' || b == b'\t' =>
+                        {
+                            let mut consume = after;
+                            if self.buf.as_bytes().get(consume) == Some(&b'>') {
+                                consume += 1;
+                            }
+                            if self.buf.as_bytes().get(consume) == Some(&b'\n') {
+                                consume += 1;
+                            }
+                            self.buf.drain(..consume);
+                            self.in_think = matches!(kind, ThinkMarker::FlexOpen);
+                        }
+                        Some(_) => {
+                            // Not actually a tag (e.g. "<thinking"); emit literally.
+                            let text: String = self.buf[..after].to_string();
+                            self.emit(&mut out, text);
+                            self.buf.drain(..after);
+                        }
+                    }
                 }
             }
         }
@@ -1816,8 +2067,8 @@ mod tests {
     }
 
     const GOLDEN_TOOLS_JSON: &str = r#"[
-        {"name": "get_weather", "description": "Get weather — café 世界", "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}, "required": ["city", "unit"], "additionalProperties": false}},
-        {"type": "function", "function": {"name": "搜索", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "default": 5}}, "required": ["query"]}}}
+        {"name": "get_weather", "description": "Get weather ΓÇö caf├⌐ Σ╕ûτòî", "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}, "required": ["city", "unit"], "additionalProperties": false}},
+        {"type": "function", "function": {"name": "µÉ£τ┤ó", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "default": 5}}, "required": ["query"]}}}
     ]"#;
 
     // Golden output of the embedded template for the tools/tool-call/result
@@ -1827,23 +2078,23 @@ mod tests {
         "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\n",
         "You may call one or more functions to assist with the user query.\n\n",
         "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
-        "{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get weather — café 世界\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\", \"unit\"], \"additionalProperties\": false}}}\n",
-        "{\"type\": \"function\", \"function\": {\"name\": \"搜索\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\", \"default\": 5}}, \"required\": [\"query\"]}}}\n",
+        "{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get weather ΓÇö caf├⌐ Σ╕ûτòî\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\", \"unit\"], \"additionalProperties\": false}}}\n",
+        "{\"type\": \"function\", \"function\": {\"name\": \"µÉ£τ┤ó\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\", \"default\": 5}}, \"required\": [\"query\"]}}}\n",
         "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n",
         "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
-        "</tool_call><|im_end|>\n<|im_start|>user\nWhat's the weather in Paris? 你好<|im_end|>\n",
+        "</tool_call><|im_end|>\n<|im_start|>user\nWhat's the weather in Paris? Σ╜áσÑ╜<|im_end|>\n",
         "<|im_start|>assistant\n<think>Need to call the tool.</think><tool_call>\n<function=get_weather>\n",
         "<parameter=unit>\ncelsius\n</parameter>\n<parameter=city>\nParis\n</parameter>\n<parameter=nested>\n",
-        "{\"b\": 2, \"a\": [1, 2, 3], \"note\": \"non-ASCII: café\"}\n</parameter>\n</function>\n</tool_call><|im_end|>\n",
+        "{\"b\": 2, \"a\": [1, 2, 3], \"note\": \"non-ASCII: caf├⌐\"}\n</parameter>\n</function>\n</tool_call><|im_end|>\n",
         "<|im_start|>tool\n{\"temp\": 21, \"unit\": \"celsius\"}\n<|im_end|>\n<|im_start|>assistant\n<think></think>",
     );
 
     const GOLDEN_CASE_B_CONTENT: &str = concat!(
-        "{\"z\": 1, \"a\": \"café 世界\", \"nested\": {\"b\": [1, 2, {\"y\": true, \"x\": null}], \"a\": false}, \"esc\": \"quote\\\" slash\\\\ newline\\n tab\\t ctrl\\u0001\"}",
+        "{\"z\": 1, \"a\": \"caf├⌐ Σ╕ûτòî\", \"nested\": {\"b\": [1, 2, {\"y\": true, \"x\": null}], \"a\": false}, \"esc\": \"quote\\\" slash\\\\ newline\\n tab\\t ctrl\\u0001\"}",
     );
 
     const GOLDEN_CASE_C_CONTENT: &str =
-        "hello café<|vision_start|><|image_pad|><|vision_end|> 世界";
+        "hello caf├⌐<|vision_start|><|image_pad|><|vision_end|> Σ╕ûτòî";
 
     const GOLDEN_CASE_E: &str = concat!(
         "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>assistant\n",
@@ -1856,7 +2107,7 @@ mod tests {
     fn qwen4_native_renderer_matches_golden_tools_and_tool_calls() {
         let tools: serde_json::Value = serde_json::from_str(GOLDEN_TOOLS_JSON).unwrap();
         let tool_calls: serde_json::Value = serde_json::from_str(
-            r#"[{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": {"unit": "celsius", "city": "Paris", "nested": {"b": 2, "a": [1, 2, 3], "note": "non-ASCII: café"}}}}]"#,
+            r#"[{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": {"unit": "celsius", "city": "Paris", "nested": {"b": 2, "a": [1, 2, 3], "note": "non-ASCII: caf├⌐"}}}}]"#,
         )
         .unwrap();
         let mut assistant = ChatMessage::new("assistant", "");
@@ -1865,7 +2116,7 @@ mod tests {
         let mut tool_result = ChatMessage::new("tool", "{\"temp\": 21, \"unit\": \"celsius\"}");
         tool_result.tool_call_id = Some("call_1".into());
         let msgs = vec![
-            ChatMessage::new("user", "What's the weather in Paris? 你好"),
+            ChatMessage::new("user", "What's the weather in Paris? Σ╜áσÑ╜"),
             assistant,
             tool_result,
         ];
@@ -1899,7 +2150,7 @@ mod tests {
         // feature) and serialize with `", "` / `": "` separators and literal
         // UTF-8 text, including standard escapes only.
         let value: serde_json::Value = serde_json::from_str(
-            r#"{"z": 1, "a": "café 世界", "nested": {"b": [1, 2, {"y": true, "x": null}], "a": false}, "esc": "quote\" slash\\ newline\n tab\t ctrl\u0001"}"#,
+            r#"{"z": 1, "a": "caf├⌐ Σ╕ûτòî", "nested": {"b": [1, 2, {"y": true, "x": null}], "a": false}, "esc": "quote\" slash\\ newline\n tab\t ctrl\u0001"}"#,
         )
         .unwrap();
         assert_eq!(qwen4_json(&value), GOLDEN_CASE_B_CONTENT);
@@ -1911,7 +2162,7 @@ mod tests {
         assert_eq!(qwen4_json(&ordered), r#"{"z": 1, "a": 2}"#);
         // Arrays of content parts keep the template's markers and text.
         let parts: serde_json::Value = serde_json::from_str(
-            r#"["hello ", {"type": "text", "text": "café"}, {"type": "image", "url": "x"}, " 世界"]"#,
+            r#"["hello ", {"type": "text", "text": "caf├⌐"}, {"type": "image", "url": "x"}, " Σ╕ûτòî"]"#,
         )
         .unwrap();
         assert_eq!(
@@ -1951,12 +2202,12 @@ mod tests {
     #[test]
     fn python_tojson_filter_matches_reference_json_semantics() {
         let value: serde_json::Value = serde_json::from_str(
-            r#"{"z":1,"a":"café 世界","nested":{"b":[1,2,{"y":true,"x":null}],"a":false},"esc":"quote\" slash\\ newline\n tab\t ctrl\u0001","html":"<>&'"}"#,
+            r#"{"z":1,"a":"caf├⌐ Σ╕ûτòî","nested":{"b":[1,2,{"y":true,"x":null}],"a":false},"esc":"quote\" slash\\ newline\n tab\t ctrl\u0001","html":"<>&'"}"#,
         )
         .unwrap();
         assert_eq!(
             render_python_tojson("ensure_ascii=False", &value).unwrap(),
-            "{\"z\": 1, \"a\": \"café 世界\", \"nested\": {\"b\": [1, 2, {\"y\": true, \"x\": null}], \"a\": false}, \"esc\": \"quote\\\" slash\\\\ newline\\n tab\\t ctrl\\u0001\", \"html\": \"<>&'\"}"
+            "{\"z\": 1, \"a\": \"caf├⌐ Σ╕ûτòî\", \"nested\": {\"b\": [1, 2, {\"y\": true, \"x\": null}], \"a\": false}, \"esc\": \"quote\\\" slash\\\\ newline\\n tab\\t ctrl\\u0001\", \"html\": \"<>&'\"}"
         );
         // Default ensure_ascii=true escapes non-ASCII and DEL but not HTML.
         let ascii = render_python_tojson("", &value).unwrap();
@@ -1965,7 +2216,7 @@ mod tests {
         assert_eq!(
             render_python_tojson(
                 "ensure_ascii=True",
-                &serde_json::Value::String("\u{7f}😀é".into())
+                &serde_json::Value::String("\u{7f}≡ƒÿÇ├⌐".into())
             )
             .unwrap(),
             "\"\\u007f\\ud83d\\ude00\\u00e9\""
@@ -1973,10 +2224,10 @@ mod tests {
         assert_eq!(
             render_python_tojson(
                 "ensure_ascii=False",
-                &serde_json::Value::String("\u{7f}😀é".into())
+                &serde_json::Value::String("\u{7f}≡ƒÿÇ├⌐".into())
             )
             .unwrap(),
-            "\"\u{7f}😀é\""
+            "\"\u{7f}≡ƒÿÇ├⌐\""
         );
         // sort_keys sorts recursively; insertion order is kept otherwise.
         let ordered: serde_json::Value = serde_json::from_str(r#"{"z":1,"a":2}"#).unwrap();
@@ -2058,7 +2309,7 @@ mod tests {
         // `<>&'` (no minijinja HTML-safe escaping), `", "`/`": "` separators
         // and insertion-order object keys.
         let tools = serde_json::json!([{
-            "name": "café",
+            "name": "caf├⌐",
             "html": "<>&'",
             "nested": {"z": 1, "a": 2}
         }]);
@@ -2088,7 +2339,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             rendered,
-            r#"[{"name": "café", "html": "<>&'", "nested": {"z": 1, "a": 2}}]"#
+            r#"[{"name": "caf├⌐", "html": "<>&'", "nested": {"z": 1, "a": 2}}]"#
         );
         // Positional indent keeps Python bool-as-int semantics.
         let rendered = render_chat_template(
@@ -2100,14 +2351,14 @@ mod tests {
         .unwrap();
         assert_eq!(
             rendered,
-            "[\n {\n  \"name\": \"café\",\n  \"html\": \"<>&'\",\n  \"nested\": {\n   \"z\": 1,\n   \"a\": 2\n  }\n }\n]"
+            "[\n {\n  \"name\": \"caf├⌐\",\n  \"html\": \"<>&'\",\n  \"nested\": {\n   \"z\": 1,\n   \"a\": 2\n  }\n }\n]"
         );
     }
 
     #[test]
     fn mimo_chat_template_uses_python_tojson_for_tools() {
         let tools: serde_json::Value = serde_json::from_str(
-            r#"[{"z": 1, "a": "café 世界", "nested": {"b": [1, 2, {"y": true, "x": null}], "a": false}, "esc": "quote\" slash\\ newline\n tab\t ctrl\u0001", "html": "<>&'", "emoji": "😀"}]"#,
+            r#"[{"z": 1, "a": "caf├⌐ Σ╕ûτòî", "nested": {"b": [1, 2, {"y": true, "x": null}], "a": false}, "esc": "quote\" slash\\ newline\n tab\t ctrl\u0001", "html": "<>&'", "emoji": "≡ƒÿÇ"}]"#,
         )
         .unwrap();
         let msgs = vec![ChatMessage::new("user", "hi")];
@@ -2117,9 +2368,209 @@ mod tests {
         };
         let rendered =
             render_chat_template(Some(MIMO_TEMPLATE), &tiny_tokenizer(), &msgs, &opts).unwrap();
-        let expected = "<|im_start|>system\nYou are provided with the following tools:\n\n<tools>\n{\"z\": 1, \"a\": \"café 世界\", \"nested\": {\"b\": [1, 2, {\"y\": true, \"x\": null}], \"a\": false}, \"esc\": \"quote\\\" slash\\\\ newline\\n tab\\t ctrl\\u0001\", \"html\": \"<>&'\", \"emoji\": \"😀\"}\n</tools><|im_end|><|im_start|>user\nhi<|im_end|><|im_start|>assistant\n";
+        let expected = "<|im_start|>system\nYou are provided with the following tools:\n\n<tools>\n{\"z\": 1, \"a\": \"caf├⌐ Σ╕ûτòî\", \"nested\": {\"b\": [1, 2, {\"y\": true, \"x\": null}], \"a\": false}, \"esc\": \"quote\\\" slash\\\\ newline\\n tab\\t ctrl\\u0001\", \"html\": \"<>&'\", \"emoji\": \"≡ƒÿÇ\"}\n</tools><|im_end|><|im_start|>user\nhi<|im_end|><|im_start|>assistant\n";
         assert_eq!(rendered, expected);
         assert!(!rendered.contains("\\u003c") && !rendered.contains("\\u0026"));
+    }
+
+    const MINIMAX_TEMPLATE: &str = include_str!("../tests/data/minimaxm3_chat_template.jinja");
+    const MINIMAX_GOLDENS: &str = include_str!("../tests/data/minimaxm3_chat_goldens.json");
+
+    fn minimax_golden(name: &str) -> String {
+        let values: serde_json::Value = serde_json::from_str(MINIMAX_GOLDENS).unwrap();
+        values[name].as_str().unwrap().to_string()
+    }
+
+    #[test]
+    fn minimax_template_matches_python_reference_goldens() {
+        let tok = tiny_tokenizer();
+        // A: simple user turn with default system/developer prompts.
+        let msgs = vec![ChatMessage::new("user", "Hi there")];
+        let opts = ChatOptions::default();
+        let rendered = render_chat_template(Some(MINIMAX_TEMPLATE), &tok, &msgs, &opts).unwrap();
+        assert_eq!(rendered, minimax_golden("A_simple"));
+
+        // B: root system, developer, tools, tool-call with JSON-string arguments
+        // and null keys, tool result, assistant without reasoning.
+        let tools: serde_json::Value = serde_json::from_str(
+            r#"[{"type":"function","function":{"name":"get_weather","description":"Get weather <caf├⌐> & more","parameters":{"type":"object","properties":{"city":{"type":"string"},"unit":{"type":"string"}},"required":["city"]}}}]"#,
+        )
+        .unwrap();
+        let mut assistant_call = ChatMessage::new("assistant", "");
+        assistant_call.reasoning_content = Some("Check tool.".into());
+        assistant_call.tool_calls = Some(serde_json::from_str(
+            r#"[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\": \"Paris\", \"unit\": null, \"opts\": {\"a\": 1, \"b\": null}}"}}]"#,
+        ).unwrap());
+        let mut tool_result = ChatMessage::new("tool", "{\"temp\": 21}");
+        tool_result.tool_call_id = Some("call_1".into());
+        let msgs = vec![
+            ChatMessage::new("root", "You are root system."),
+            ChatMessage::new("developer", "Be brief."),
+            ChatMessage::new("user", "Weather in Paris?"),
+            assistant_call,
+            tool_result,
+            ChatMessage::new("assistant", "It is 21C."),
+            ChatMessage::new("user", "Thanks"),
+        ];
+        let mut opts = ChatOptions::default();
+        opts.tools = Some(tools);
+        opts.extra = Some(serde_json::Map::from_iter([(
+            "reasoning_effort".to_string(),
+            serde_json::Value::String("high".into()),
+        )]));
+        let rendered = render_chat_template(Some(MINIMAX_TEMPLATE), &tok, &msgs, &opts).unwrap();
+        assert_eq!(rendered, minimax_golden("B_full_tools"));
+
+        // C: inline <mm:think> tags in assistant content are split with Python
+        // split/strip semantics and re-rendered as a think block.
+        let msgs = vec![
+            ChatMessage::new("user", "Question"),
+            ChatMessage::new(
+                "assistant",
+                "<mm:think>inner reasoning\n</mm:think>\nanswer text",
+            ),
+            ChatMessage::new("user", "Again"),
+        ];
+        let rendered =
+            render_chat_template(Some(MINIMAX_TEMPLATE), &tok, &msgs, &ChatOptions::default())
+                .unwrap();
+        assert_eq!(rendered, minimax_golden("C_inline_think"));
+
+        // D: top-level effort and model_identity pass through extra.
+        let msgs = vec![ChatMessage::new("user", "look now")];
+        let mut opts = ChatOptions::default();
+        opts.extra = Some(serde_json::Map::from_iter([
+            (
+                "effort".to_string(),
+                serde_json::Value::String("low".into()),
+            ),
+            (
+                "model_identity".to_string(),
+                serde_json::Value::String("Custom identity.".into()),
+            ),
+        ]));
+        let rendered = render_chat_template(Some(MINIMAX_TEMPLATE), &tok, &msgs, &opts).unwrap();
+        assert_eq!(rendered, minimax_golden("D_extra"));
+
+        // Tool message without a preceding tool call raises a template error.
+        let msgs = vec![ChatMessage::new("tool", "orphan")];
+        assert!(matches!(
+            render_chat_template(Some(MINIMAX_TEMPLATE), &tok, &msgs, &ChatOptions::default()),
+            Err(EngineError::Template(_))
+        ));
+    }
+
+    #[test]
+    fn think_parser_mm_think_markers_and_stray_closing_prefix() {
+        let mut p = ThinkParser::with_minimax(true, true);
+        let mut all = Vec::new();
+        for chunk in ["Hi <mm:thi", "nk>let me think</mm:th", "ink> there!"] {
+            all.extend(p.feed(chunk));
+        }
+        all.extend(p.finish());
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        for (ch, text) in all {
+            match ch {
+                ThinkChannel::Reasoning => reasoning.push_str(&text),
+                ThinkChannel::Content => content.push_str(&text),
+            }
+        }
+        assert_eq!(reasoning, "let me think");
+        assert_eq!(content, "Hi  there!");
+
+        // Non-thinking MiniMax turns start with a stray closing marker that
+        // must be dropped, including when split across deltas.
+        let mut p = ThinkParser::with_minimax(true, true);
+        let mut all = Vec::new();
+        for chunk in ["</mm:th", "ink>answer", " done"] {
+            all.extend(p.feed(chunk));
+        }
+        all.extend(p.finish());
+        let mut content = String::new();
+        for (ch, text) in all {
+            assert_eq!(ch, ThinkChannel::Content);
+            content.push_str(&text);
+        }
+        assert_eq!(content, "answer done");
+        assert!(!p.in_reasoning());
+
+        // Partial but invalid marker is emitted literally.
+        let mut p = ThinkParser::new(true);
+        let mut all = p.feed("a <mm");
+        all.extend(p.feed("x b"));
+        all.extend(p.finish());
+        let text: String = all.into_iter().map(|(_, t)| t).collect();
+        assert_eq!(text, "a <mmx b");
+    }
+
+    #[test]
+    fn think_parser_preserves_stray_closing_tags_for_non_minimax() {
+        for raw in [
+            "Use </think> in docs",
+            "literal </mm:think> marker",
+            "thinking\n\n</think\n\nAnswer",
+        ] {
+            let mut p = ThinkParser::new(true);
+            let mut all = p.feed(raw);
+            all.extend(p.finish());
+            let mut content = String::new();
+            for (ch, text) in all {
+                assert_eq!(ch, ThinkChannel::Content, "raw {raw:?}");
+                content.push_str(&text);
+            }
+            assert_eq!(content, raw);
+        }
+        // MiniMax still drops the leading stray marker.
+        let mut p = ThinkParser::with_minimax(true, true);
+        let mut all = p.feed("</mm:think>answer");
+        all.extend(p.finish());
+        let text: String = all.into_iter().map(|(_, t)| t).collect();
+        assert_eq!(text, "answer");
+    }
+
+    #[test]
+    fn minimax_tojson_default_is_arch_aware_and_explicit_kwargs_win() {
+        let tok = tiny_tokenizer();
+        let msgs = [ChatMessage::new("user", "caf├⌐")];
+        let mut opts = ChatOptions::default();
+        opts.add_generation_prompt = false;
+        // MiniMax bare `tojson` defaults to ensure_ascii=False (literal UTF-8).
+        let rendered = render_chat_template(
+            Some("{{ messages[0].content | tojson }}<mm:think>"),
+            &tok,
+            &msgs,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(rendered, "\"caf├⌐\"<mm:think>");
+        // Explicit kwargs still override the MiniMax default.
+        let rendered = render_chat_template(
+            Some("{{ messages[0].content | tojson(ensure_ascii=True) }}<mm:think>"),
+            &tok,
+            &msgs,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(rendered, "\"caf\\u00e9\"<mm:think>");
+        // Every other template keeps the Python json.dumps default
+        // ensure_ascii=True for bare `tojson`.
+        let rendered = render_chat_template(
+            Some("{{ messages[0].content | tojson }}"),
+            &tok,
+            &msgs,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(rendered, "\"caf\\u00e9\"");
+        let rendered = render_chat_template(
+            Some("{{ messages[0].content | tojson(ensure_ascii=False) }}"),
+            &tok,
+            &msgs,
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(rendered, "\"caf├⌐\"");
     }
 
     fn tiny_tokenizer() -> Tokenizer {

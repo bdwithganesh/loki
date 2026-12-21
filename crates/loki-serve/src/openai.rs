@@ -24,7 +24,7 @@ use crate::common::{
 };
 use crate::state::{openai_error, AppState, RequestId};
 use crate::stream::{collect_generation, guarded_stream, spawn_generation, GenMessage};
-use crate::tools::{self, ParsedToolCalls, StreamAction, StreamToolParser};
+use crate::tools::{self, ParsedToolCalls, StreamAction, ToolStreamParser};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct StreamOptions {
@@ -789,6 +789,7 @@ fn chat_sse_stream(
     model: String,
     include_usage: bool,
     parse_tools: bool,
+    arch: Option<&str>,
 ) -> Response {
     let first_json = chat_delta_chunk(
         &id,
@@ -804,7 +805,7 @@ fn chat_sse_stream(
     let id_rest = id.clone();
     let model_rest = model.clone();
     let mut parser = if parse_tools {
-        Some(StreamToolParser::new("call_"))
+        Some(ToolStreamParser::new(arch, "call_"))
     } else {
         None
     };
@@ -1078,6 +1079,7 @@ pub async fn chat_completions(
         tools::openai_tools_present(&req.tools),
         req.tool_choice.as_ref(),
     );
+    let arch = state.model_info().map(|i| i.architecture);
 
     if zero {
         let out = zero_output(prompt_ids.len(), params.seed.unwrap_or(0));
@@ -1108,12 +1110,25 @@ pub async fn chat_completions(
     state.begin_request(&rid.0, prompt_ids.len()).await;
     let (rx, guard) = spawn_generation(state.clone(), engine, gen_req);
     if streaming {
-        chat_sse_stream(rx, guard, id, created, model, include_usage, parse_tools)
+        chat_sse_stream(
+            rx,
+            guard,
+            id,
+            created,
+            model,
+            include_usage,
+            parse_tools,
+            arch.as_deref(),
+        )
     } else {
         match collect_generation(rx, guard).await {
             Ok(out) => {
                 let parsed = if parse_tools {
-                    Some(tools::parse_tool_calls(&out.content))
+                    Some(tools::parse_tool_calls_for_arch(
+                        arch.as_deref(),
+                        &out.content,
+                        "call_",
+                    ))
                 } else {
                     None
                 };
@@ -1862,6 +1877,7 @@ mod tests {
             "test-model".to_string(),
             include_usage,
             parse_tools,
+            None,
         );
         let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
             .await

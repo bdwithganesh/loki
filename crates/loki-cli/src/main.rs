@@ -91,7 +91,7 @@ struct Cli {
         value_name = "KIB"
     )]
     kv_page_kib: Option<u32>,
-    /// GPU MoE expert-cache pool budget in MiB (pool-only; 0 disables GPU MoE; default uses remaining VRAM budget after weights/KV/scratch). The mapped upload ring (min(pool slots,8) slots) is budgeted additionally within --vram-budget-mib.
+    /// MoE expert-cache budget in MiB: GPU MoE pool-only budget (0 disables GPU MoE; default uses remaining VRAM budget after weights/KV/scratch; the mapped upload ring of min(pool slots,8) slots is budgeted additionally within --vram-budget-mib), or the CPU MiniMax-M3 shared raw routed-expert LRU cache budget (0 disables the cache; default 32 GiB).
     #[arg(
         long = "moe-expert-cache-mib",
         global = true,
@@ -827,11 +827,18 @@ fn resolve_model(arg: &str, models_dir: &Path) -> Result<PathBuf> {
     )
 }
 
+fn cpu_only_arch_name(arch: Option<&str>) -> Option<&str> {
+    match arch {
+        Some(arch @ ("qwen4exp" | "mimo2" | "minimaxm31_sakura" | "muse-glimmer")) => Some(arch),
+        _ => None,
+    }
+}
+
 fn explicit_gpu_layers_guard(arch: Option<&str>, explicit: bool, layers: GpuLayers) -> Result<()> {
-    if let Some(name) = arch.filter(|a| matches!(*a, "qwen4exp" | "mimo2" | "muse-glimmer")) {
-        if explicit && layers != GpuLayers::Fixed(0) {
+    if explicit && layers != GpuLayers::Fixed(0) {
+        if let Some(arch) = cpu_only_arch_name(arch) {
             bail!(
-                "{name} uses the CPU backend only; omit --gpu-layers (or pass --gpu-layers 0): explicit --gpu-layers {layers} is not supported"
+                "{arch} uses the CPU backend only; omit --gpu-layers (or pass --gpu-layers 0): explicit --gpu-layers {layers} is not supported"
             );
         }
     }
@@ -839,8 +846,8 @@ fn explicit_gpu_layers_guard(arch: Option<&str>, explicit: bool, layers: GpuLaye
 }
 
 /// Reject explicit GPU-layer requests for CPU-only architectures
-/// (`qwen4exp`, `mimo2`, `muse-glimmer`) at the CLI boundary, where the implicit
-/// all-layers default is distinguishable from a flag.
+/// (`qwen4exp`, `mimo2`, `minimaxm31_sakura`, `muse-glimmer`) at the CLI boundary, where the
+/// implicit all-layers default is distinguishable from a flag.
 fn reject_explicit_gpu_layers_for_cpu_only(
     path: &Path,
     layers: GpuLayers,
@@ -2224,7 +2231,7 @@ mod tests {
 
     #[test]
     fn explicit_gpu_layers_guard_rejects_cpu_only_architectures() {
-        for arch in ["qwen4exp", "mimo2", "muse-glimmer"] {
+        for arch in ["qwen4exp", "mimo2", "minimaxm31_sakura"] {
             for layers in [GpuLayers::All, GpuLayers::Auto, GpuLayers::Fixed(4)] {
                 let err = explicit_gpu_layers_guard(Some(arch), true, layers)
                     .expect_err("explicit GPU layer request must be rejected");

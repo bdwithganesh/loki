@@ -20,7 +20,7 @@ use crate::common::{classify_engine_error, new_id};
 use crate::openai::apply_common_sampling;
 use crate::state::{anthropic_error, AppState, RequestId};
 use crate::stream::{collect_generation, guarded_stream, spawn_generation, GenMessage};
-use crate::tools::{self, ParsedToolCalls, StreamAction, StreamToolParser};
+use crate::tools::{self, ParsedToolCalls, StreamAction, ToolStreamParser};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AnthropicMessage {
@@ -563,12 +563,12 @@ struct StreamState {
     text_open: bool,
     text_index: usize,
     had_block: bool,
-    parser: Option<StreamToolParser>,
+    parser: Option<ToolStreamParser>,
     saw_content: bool,
 }
 
 impl StreamState {
-    fn new(parse_tools: bool) -> Self {
+    fn new(parse_tools: bool, arch: Option<&str>) -> Self {
         Self {
             next_index: 0,
             thinking_open: false,
@@ -577,7 +577,7 @@ impl StreamState {
             text_index: 0,
             had_block: false,
             parser: if parse_tools {
-                Some(StreamToolParser::new("toolu_"))
+                Some(ToolStreamParser::new(arch, "toolu_"))
             } else {
                 None
             },
@@ -790,6 +790,7 @@ fn anthropic_sse_stream(
     model: String,
     prompt_tokens: usize,
     parse_tools: bool,
+    arch: Option<&str>,
 ) -> Response {
     let start = json!({
         "type": "message_start",
@@ -806,7 +807,7 @@ fn anthropic_sse_stream(
     });
     let first = stream::once(async move { anthropic_sse_event("message_start", start) });
     let inner = Box::pin(guarded_stream(rx, guard));
-    let state = StreamState::new(parse_tools);
+    let state = StreamState::new(parse_tools, arch);
     let rest = stream::unfold((inner, state), |(mut inner, mut st)| async move {
         loop {
             match inner.next().await {
@@ -871,6 +872,7 @@ pub async fn messages(
         req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false),
         req.tool_choice.as_ref(),
     );
+    let arch = state.model_info().map(|i| i.architecture);
     let gen_req = GenerateRequest {
         prompt: prepared.prompt,
         prompt_tokens: Some(prepared.prompt_ids.clone()),
@@ -883,12 +885,24 @@ pub async fn messages(
     state.begin_request(&rid.0, prepared.prompt_ids.len()).await;
     let (rx, guard) = spawn_generation(state.clone(), engine, gen_req);
     if streaming {
-        anthropic_sse_stream(rx, guard, id, model, prepared.prompt_ids.len(), parse_tools)
+        anthropic_sse_stream(
+            rx,
+            guard,
+            id,
+            model,
+            prepared.prompt_ids.len(),
+            parse_tools,
+            arch.as_deref(),
+        )
     } else {
         match collect_generation(rx, guard).await {
             Ok(out) => {
                 let parsed = if parse_tools {
-                    Some(tools::parse_tool_calls_with_prefix(&out.content, "toolu_"))
+                    Some(tools::parse_tool_calls_for_arch(
+                        arch.as_deref(),
+                        &out.content,
+                        "toolu_",
+                    ))
                 } else {
                     None
                 };
@@ -1110,6 +1124,7 @@ mod tests {
             "test-model".to_string(),
             5,
             parse_tools,
+            None,
         );
         let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
             .await
