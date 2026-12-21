@@ -247,17 +247,24 @@ and indexer group vectors grow on push and are never preallocated to the configu
 
 ## Verification
 
-Workspace totals: `cargo test --workspace` = **838 passed, 0 failed, 2 ignored** (836
-unit/integration + 2 `loki-io` doctests; RTX 4080 zero skips), and the no-adapter run passes the
-same 838 tests with **113 skip lines** (107 baseline GPU/env + 6 new env-gated GLM skips: 5
-`tests/glm5_next_real.rs` tests + 1 `glm5_real_weight_parity` lib unit test). Breakdown:
-`loki-formats` 89, `loki-cli` 24 (15 lib + 9 `formats_cli`), `loki-engine` 478 passed + 1 ignored
-(415 lib + 1 ignored helper, 15 `formats`, 15 `mimo2`, 7 `qwen4exp`, 6 `glm5_next`, 6
-`glm5_next_config`, 9 `glm5_next_ops`, 5 `glm5_next_real`), `loki-gguf` 101 passed + 1 ignored
-helper (89 lib + 1 `simd_env` + 11 `split`), `loki-tokenizer` 10, `loki-registry` 4, `loki-serve`
-56, `loki-io` 74 + 2 doctests. `cargo fmt --all -- --check` is clean, `cargo check --workspace
---all-targets` / `cargo check -p loki-engine --features fixtures --all-targets` report zero
-warnings, and release `loki-cli` + `loki-engine --features fixtures --examples` builds succeed.
+Workspace totals on the merged master `41d779b` tree (including MiniMax-M3 `minimaxm31_sakura`,
+MiMo2, split GGUF and CRLF `.jinja` LF normalization): `cargo test --workspace` = **877 passed, 0
+failed, 2 ignored** (875 unit/integration + 2 `loki-io` doctests; RTX 4080 zero skips), and the
+no-adapter run passes the same 877 tests with **114 skip lines** (108 master baseline GPU/env +
+6 GLM env-gated skips: 5 `tests/glm5_next_real.rs` tests + 1 `glm5_real_weight_parity` lib unit
+test). Breakdown: `loki-formats` 89, `loki-cli` 23 (14 lib + 9 `formats_cli`), `loki-engine` 511
+passed + 1 ignored (438 lib + 1 ignored helper, 15 `formats`, 15 `mimo2`, 10 `minimaxm3`, 7
+`qwen4exp`, 6 `glm5_next`, 6 `glm5_next_config`, 9 `glm5_next_ops`, 5 `glm5_next_real`),
+`loki-gguf` 101 passed + 1 ignored helper (89 lib + 1 `simd_env` + 11 `split`), `loki-tokenizer`
+11, `loki-registry` 4, `loki-serve` 62, `loki-io` 74 + 2 doctests. `cargo fmt --all -- --check` is
+clean, `cargo check --workspace --all-targets` / `cargo check -p loki-engine --features fixtures
+--all-targets` report zero warnings, and release `loki-cli` + `loki-engine --features fixtures
+--examples` builds succeed. Merge/CRLF notes: master's arch-aware shared `template_tojson`
+(MiniMax bare default `ensure_ascii=false`, all other templates Python `ensure_ascii=true`,
+explicit kwargs win), MiniMax XML/tool/thinking handling and all MIMO2/GLM APIs coexist;
+`.gitattributes` pins `*.jinja text eol=lf`, and GLM tests/golden generator normalize
+`\r\n`?`\n` defensively (simulated CRLF working-copy template passed 6/6 GLM tests and the
+real tokenizer/template test).
 
 CPU-only synthetic tests (always run):
 

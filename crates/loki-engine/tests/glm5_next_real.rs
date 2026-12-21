@@ -44,6 +44,12 @@ fn skip_without_model(test: &str) -> Option<PathBuf> {
 const GLM5_TEMPLATE: &str = include_str!("fixtures/glm5_next_chat_template.jinja");
 const CHAT_GOLDENS: &str = include_str!("fixtures/glm5_next/chat_goldens.json");
 
+/// Normalize the embedded `.jinja` fixture to LF defensively even if a
+/// Windows checkout materializes CRLF (`.gitattributes` pins `eol=lf`).
+fn lf_glm5_template() -> String {
+    GLM5_TEMPLATE.replace("\r\n", "\n")
+}
+
 const R1_PROMPT_IDS: &[u32] = &[
     154_822, 154_824, 154_826, 25_062, 287, 29_905, 371, 25, 7487, 154_827, 13_041, 11, 220, 17,
     10, 17, 30, 154_828, 154_841,
@@ -205,8 +211,10 @@ fn glm5_real_tokenizer_chat_goldens_and_engine_load() {
     let gguf = GgufFile::open(&path).unwrap();
     let cfg = Glm5NextConfig::from_gguf(&gguf).unwrap();
     let template = gguf.get_str("tokenizer.chat_template").unwrap();
-    assert_eq!(template, GLM5_TEMPLATE);
+    let fixture_template = lf_glm5_template();
+    assert_eq!(template, fixture_template);
     assert_eq!(template.len(), 10_648);
+    assert!(!fixture_template.contains('\r'));
 
     let mut tok = loki_tokenizer::Tokenizer::from_gguf(&gguf).unwrap();
     assert_eq!(tok.pre_type(), "glm4");

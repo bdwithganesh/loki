@@ -349,6 +349,17 @@ fn split_gguf_unsupported_arch_reports_hint() {
     assert_eq!(report.container, "gguf-sharded");
     assert!(report.loadable, "hint: {:?}", report.hint);
     assert!(report.hint.is_none(), "{:?}", report.hint);
+
+    // `minimaxm31_sakura` also has a CPU adapter and inspects as loadable for
+    // synthetic split fixtures carrying tokenizer metadata and supported types.
+    let dir = TempDir::new("arch-minimax");
+    let (paths, _) = build_fixture(dir.path(), "minimax-like", "minimaxm31_sakura", true);
+    let report = inspect(&paths[0]).unwrap();
+    assert_eq!(report.architecture.as_deref(), Some("minimaxm31_sakura"));
+    assert_eq!(report.tensor_count, 5);
+    assert_eq!(report.container, "gguf-sharded");
+    assert!(report.loadable, "hint: {:?}", report.hint);
+    assert!(report.hint.is_none(), "{:?}", report.hint);
 }
 
 #[test]

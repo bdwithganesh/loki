@@ -292,7 +292,7 @@ def main():
     here = os.path.dirname(os.path.abspath(__file__))
     template = open(
         os.path.join(here, "..", "glm5_next_chat_template.jinja"), encoding="utf-8"
-    ).read()
+    ).read().replace("\r\n", "\n")
     env = jinja2.Environment(extensions=["jinja2.ext.loopcontrols"])
     env.filters["tojson"] = tojson
     cases = build_cases()

@@ -91,7 +91,7 @@ struct Cli {
         value_name = "KIB"
     )]
     kv_page_kib: Option<u32>,
-    /// GPU MoE expert-cache pool budget in MiB (pool-only; 0 disables GPU MoE; default uses remaining VRAM budget after weights/KV/scratch). The mapped upload ring (min(pool slots,8) slots) is budgeted additionally within --vram-budget-mib.
+    /// MoE expert-cache budget in MiB: GPU MoE pool-only budget (0 disables GPU MoE; default uses remaining VRAM budget after weights/KV/scratch; the mapped upload ring of min(pool slots,8) slots is budgeted additionally within --vram-budget-mib), or the CPU MiniMax-M3 shared raw routed-expert LRU cache budget (0 disables the cache; default 32 GiB).
     #[arg(
         long = "moe-expert-cache-mib",
         global = true,
@@ -827,23 +827,27 @@ fn resolve_model(arg: &str, models_dir: &Path) -> Result<PathBuf> {
     )
 }
 
-fn is_cpu_only_arch(arch: Option<&str>) -> bool {
-    matches!(arch, Some("qwen4exp" | "mimo2" | "glm5-next"))
+fn cpu_only_arch_name(arch: Option<&str>) -> Option<&str> {
+    match arch {
+        Some(arch @ ("qwen4exp" | "mimo2" | "minimaxm31_sakura" | "glm5-next")) => Some(arch),
+        _ => None,
+    }
 }
 
 fn explicit_gpu_layers_guard(arch: Option<&str>, explicit: bool, layers: GpuLayers) -> Result<()> {
-    if explicit && is_cpu_only_arch(arch) && layers != GpuLayers::Fixed(0) {
-        let arch = arch.unwrap_or("this architecture");
-        bail!(
-            "{arch} uses the CPU backend only; omit --gpu-layers (or pass --gpu-layers 0): explicit --gpu-layers {layers} is not supported"
-        );
+    if explicit && layers != GpuLayers::Fixed(0) {
+        if let Some(arch) = cpu_only_arch_name(arch) {
+            bail!(
+                "{arch} uses the CPU backend only; omit --gpu-layers (or pass --gpu-layers 0): explicit --gpu-layers {layers} is not supported"
+            );
+        }
     }
     Ok(())
 }
 
 /// Reject explicit GPU-layer requests for CPU-only architectures
-/// (`qwen4exp`, `mimo2`, `glm5-next`) at the CLI boundary, where the implicit
-/// all-layers default is distinguishable from a flag.
+/// (`qwen4exp`, `mimo2`, `minimaxm31_sakura`, `glm5-next`) at the CLI boundary,
+/// where the implicit all-layers default is distinguishable from a flag.
 fn reject_explicit_gpu_layers_for_cpu_only(
     path: &Path,
     layers: GpuLayers,
@@ -2227,7 +2231,7 @@ mod tests {
 
     #[test]
     fn explicit_gpu_layers_guard_rejects_cpu_only_architectures() {
-        for arch in ["qwen4exp", "mimo2"] {
+        for arch in ["qwen4exp", "mimo2", "minimaxm31_sakura", "glm5-next"] {
             for layers in [GpuLayers::All, GpuLayers::Auto, GpuLayers::Fixed(4)] {
                 let err = explicit_gpu_layers_guard(Some(arch), true, layers)
                     .expect_err("explicit GPU layer request must be rejected");
@@ -2238,21 +2242,10 @@ mod tests {
         }
         assert!(explicit_gpu_layers_guard(Some("llama"), true, GpuLayers::All).is_ok());
         assert!(explicit_gpu_layers_guard(None, true, GpuLayers::Auto).is_ok());
-    }
-
-    #[test]
-    fn explicit_gpu_layers_guard_rejects_glm5_next_non_cpu_requests() {
-        for layers in [GpuLayers::All, GpuLayers::Auto, GpuLayers::Fixed(4)] {
-            let err = explicit_gpu_layers_guard(Some("glm5-next"), true, layers)
-                .expect_err("explicit GPU layer request must be rejected for glm5-next");
-            assert!(err.to_string().contains("glm5-next"), "{err}");
-            assert!(err.to_string().contains("CPU backend only"), "{err}");
+        for arch in ["qwen4exp", "mimo2", "minimaxm31_sakura", "glm5-next"] {
+            assert_eq!(cpu_only_arch_name(Some(arch)), Some(arch));
         }
-        assert!(explicit_gpu_layers_guard(Some("glm5-next"), true, GpuLayers::Fixed(0)).is_ok());
-        assert!(explicit_gpu_layers_guard(Some("glm5-next"), false, GpuLayers::All).is_ok());
-        assert!(is_cpu_only_arch(Some("qwen4exp")));
-        assert!(is_cpu_only_arch(Some("glm5-next")));
-        assert!(!is_cpu_only_arch(Some("llama")));
-        assert!(!is_cpu_only_arch(None));
+        assert_eq!(cpu_only_arch_name(Some("llama")), None);
+        assert_eq!(cpu_only_arch_name(None), None);
     }
 }

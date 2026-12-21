@@ -436,13 +436,21 @@ fn dummy_tokenizer() -> loki_tokenizer::Tokenizer {
 const GLM5_TEMPLATE: &str = include_str!("fixtures/glm5_next_chat_template.jinja");
 const CHAT_GOLDENS: &str = include_str!("fixtures/glm5_next/chat_goldens.json");
 
+/// Normalize embedded `.jinja` fixture text to LF. `.gitattributes` pins
+/// `*.jinja` to `eol=lf`, but normalizing defensively keeps the LF goldens
+/// passing even if a checkout materializes CRLF on Windows.
+fn lf_fixture(raw: &str) -> String {
+    raw.replace("\r\n", "\n")
+}
+
 #[test]
 fn glm5_chat_template_native_renderer_matches_python_jinja_goldens() {
     // The native renderer runs only on the embedded GLM-5.3-Flash template;
     // the golden file was generated with Python Jinja2 + loopcontrols and
     // the reference json.dumps-based `tojson` filter (gen_chat_goldens.py).
-    assert_eq!(GLM5_TEMPLATE.len(), 10_648);
-    assert!(!GLM5_TEMPLATE.contains('\r'));
+    let template = lf_fixture(GLM5_TEMPLATE);
+    assert_eq!(template.len(), 10_648);
+    assert!(!template.contains('\r'));
     let goldens: serde_json::Value = serde_json::from_str(CHAT_GOLDENS).unwrap();
     let cases = goldens["cases"].as_array().unwrap();
     assert!(cases.len() >= 14);
@@ -454,12 +462,11 @@ fn glm5_chat_template_native_renderer_matches_python_jinja_goldens() {
         let opts = ChatOptions {
             add_generation_prompt: case["add_generation_prompt"].as_bool().unwrap(),
             enable_thinking: None,
-            template: Some(GLM5_TEMPLATE.to_string()),
+            template: Some(template.clone()),
             tools: case.get("tools").cloned().filter(|v| !v.is_null()),
             extra,
         };
-        let rendered =
-            render_chat_template(Some(GLM5_TEMPLATE), &tokenizer, &messages, &opts).unwrap();
+        let rendered = render_chat_template(Some(&template), &tokenizer, &messages, &opts).unwrap();
         let expected = case["expected"].as_str().unwrap();
         assert_eq!(rendered, expected, "case {name}");
     }
@@ -484,10 +491,13 @@ fn glm5_chat_template_golden_r1_has_expected_shape() {
     let suffix_len = suffix.len();
     assert_eq!(&expected[expected.len() - suffix_len..], suffix);
 
+    let template = lf_fixture(GLM5_TEMPLATE);
+    assert_eq!(template.len(), 10_648);
+    assert!(!template.contains('\r'));
     let tokenizer = dummy_tokenizer();
     let messages = vec![ChatMessage::new("user", "Hi, 2+2?")];
     let opts = ChatOptions::default();
-    let rendered = render_chat_template(Some(GLM5_TEMPLATE), &tokenizer, &messages, &opts).unwrap();
+    let rendered = render_chat_template(Some(&template), &tokenizer, &messages, &opts).unwrap();
     assert_eq!(rendered, expected);
 }
 
