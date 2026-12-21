@@ -348,7 +348,7 @@ host-routed path is otherwise unchanged.
 | **DeepSeek** (already downloaded) | inspect when ready | Earlier known blocker: DeepSeek-V4.1 / custom runtime artifact format needs inspection; do not claim support until metadata/format confirmed. |
 | **MiMo-V2.6-Flash** | downloading | Inspect arch, quant types, MoE layout, tokenizer, context length; GPU MoE Phase 1 + Phase 2A/2B-1 raw kernels/upload ring + bit-exact grouped/batched CPU MoE exist (synthetic-verified only). |
 | **MiniMax-M3.1-Flash** | downloading | Inspect arch, quant types, tokenizer, context length. |
-| **GLM-5.3-Flash** | downloading | Inspect arch, quant types, MoE layout, tokenizer, context length. |
+| **GLM-5.3-Flash** | **CPU backend implemented (`glm5-next`)** | Split GGUF loading, 41-key geometry + 12-key tokenizer validation, exact 1,412-tensor inventory (block 45 NextN/MTP validated but skipped), 34 KDA + 11 NoPE MLA/DSA indexer layers, 4-stream mHC, 3 dense + 42 MoE blocks (288 top-8 + shared, clamped SwiGLU), `glm4` pre-tokenizer, native chat rendering, `f32` recurrent/latent state reported as `f32` KV. CPU-only: GPU/hybrid, MTP, paged KV, snapshots, int8 KV, speculative and MoE cache options rejected cleanly. Structural real-model checks, a reference tiny-model logits oracle, op goldens and a real forward smoke are in `docs/GLM5_NEXT_CPU.md`. |
 | **Qwen4-35B-A3B** | **CPU backend implemented (`qwen4exp`)** | Required geometry/schedule/tokenizer metadata + 912-tensor inventory/byte-range validation (optional auxiliary/split keys ignored, unknown `qwen4exp.*` rejected), 30 GDN + 10 sparse attention, 4-stream HC, 16-head PLE, 256-expert top-8 + shared MoE, template-compatible JSON chat rendering, actual f32 KV reported; France greedy matches `Paris<|im_end|>`, Eiffel first 15 tokens match before a documented near-tie divergence; ~7 tok/s warm prefill / ~8.8 tok/s warm decode. GPU/hybrid, MTP drafting, paged KV, snapshots, int8 KV and vision deferred (rejected cleanly, including explicit `--gpu-layers all|auto|N>0`). See `docs/QWEN4EXP_CPU.md`. |
 
 ## First steps when files arrive
@@ -358,7 +358,7 @@ host-routed path is otherwise unchanged.
    (architecture, layers, experts, n_expert_used/top-k, shared experts, expert intermediate
    sizes, head dims, quant types, tokenizer, context).
 3. Map gaps against Loki's supported archs (`llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`,
-   `mixtral`) and quant types; plan new arch/quant/loader work only for actual observed formats.
+   `mixtral`, `qwen4exp`, `glm5-next`) and quant types; plan new arch/quant/loader work only for actual observed formats.
 4. Optimization priorities (all-MoE target set): **MoE hybrid GPU + expert cache tiering**
    (GPU-resident attention/router + expert weights in host RAM/`loki-io` disk pages, LRU/pinned
    hot experts, batched expert matmuls, prefetch overlapped with compute), paged KV cache,

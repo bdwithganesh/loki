@@ -1,0 +1,162 @@
+//! Per-slot recurrent, latent-cache and indexer state for the `glm5-next`
+//! CPU runner.
+
+use crate::glm5_next::config::{Glm5NextConfig, MixerKind};
+
+/// Recurrent state of one KDA layer.
+#[derive(Debug, Clone)]
+pub struct KdaLayerState {
+    /// Depthwise causal convolution history for the concatenated `q|k|v`
+    /// channels: one row of three previous inputs per channel, oldest first
+    /// (`[3 * qkv_dim, 3]` flattened as `channel * 3 + age`).
+    pub conv: Vec<f32>,
+    /// Delta-rule matrix state per head: `[heads, key_dim, value_dim]` with
+    /// the key dimension outer and the value dimension contiguous.
+    pub ssm: Vec<f32>,
+}
+
+impl KdaLayerState {
+    fn new(cfg: &Glm5NextConfig) -> Self {
+        let channels = 3 * cfg.kda.qkv_dim;
+        Self {
+            conv: vec![0.0; channels * 3],
+            ssm: vec![0.0; cfg.kda.heads * cfg.kda.head_dim * cfg.kda.head_dim],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.conv.fill(0.0);
+        self.ssm.fill(0.0);
+    }
+}
+
+/// Latent and indexer cache state of one MLA layer.
+#[derive(Debug, Clone)]
+pub struct MlaLayerState {
+    /// Compressed KV latents, `[tokens, kv_lora]` f32, appended once per token
+    /// and grown lazily (never preallocated to the full context capacity).
+    pub latent: Vec<f32>,
+    /// Compressed indexer keys for complete token groups, `[groups, index_dim]`.
+    pub idx_keys: Vec<f32>,
+    /// Incomplete indexer group keys `[kpool, index_dim]`.
+    pub tail_k: Vec<f32>,
+    /// Incomplete indexer group gates `[kpool, index_dim]`.
+    pub tail_gate: Vec<f32>,
+    /// Number of tokens currently in the incomplete tail group (`< kpool`).
+    pub tail_count: usize,
+}
+
+impl MlaLayerState {
+    fn new(cfg: &Glm5NextConfig) -> Self {
+        let tail = cfg.indexer.kpool * cfg.indexer.dim;
+        Self {
+            latent: Vec::new(),
+            idx_keys: Vec::new(),
+            tail_k: vec![0.0; tail],
+            tail_gate: vec![0.0; tail],
+            tail_count: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.latent.clear();
+        self.idx_keys.clear();
+        self.tail_k.fill(0.0);
+        self.tail_gate.fill(0.0);
+        self.tail_count = 0;
+    }
+
+    /// Cached token positions in this layer.
+    pub fn tokens(&self, cfg: &Glm5NextConfig) -> usize {
+        if cfg.mla.kv_lora == 0 {
+            0
+        } else {
+            self.latent.len() / cfg.mla.kv_lora
+        }
+    }
+
+    /// Complete compressed indexer groups.
+    pub fn complete_groups(&self, cfg: &Glm5NextConfig) -> usize {
+        if cfg.indexer.dim == 0 {
+            0
+        } else {
+            self.idx_keys.len() / cfg.indexer.dim
+        }
+    }
+}
+
+/// All state owned by one sequence slot.
+#[derive(Debug, Clone)]
+pub struct SlotState {
+    /// One entry per text layer: some for KDA layers, `None` for MLA layers.
+    pub kda: Vec<Option<Box<KdaLayerState>>>,
+    /// One entry per text layer: some for MLA layers, `None` for KDA layers.
+    pub mla: Vec<Option<Box<MlaLayerState>>>,
+    /// Tokens currently held by the slot, in order (used for rewind replay).
+    pub tokens: Vec<u32>,
+}
+
+impl SlotState {
+    pub fn new(cfg: &Glm5NextConfig) -> Self {
+        let mut kda = Vec::with_capacity(cfg.text_layers);
+        let mut mla = Vec::with_capacity(cfg.text_layers);
+        for layer in 0..cfg.text_layers {
+            match cfg.layer_types.get(layer) {
+                Some(MixerKind::Mla) => {
+                    kda.push(None);
+                    mla.push(Some(Box::new(MlaLayerState::new(cfg))));
+                }
+                _ => {
+                    kda.push(Some(Box::new(KdaLayerState::new(cfg))));
+                    mla.push(None);
+                }
+            }
+        }
+        Self {
+            kda,
+            mla,
+            tokens: Vec::new(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        for state in self.kda.iter_mut().flatten() {
+            state.reset();
+        }
+        for state in self.mla.iter_mut().flatten() {
+            state.reset();
+        }
+        self.tokens.clear();
+    }
+
+    /// Resident bytes for the state at `capacity` positions.
+    ///
+    /// KDA layers hold fixed recurrent matrices plus convolution history; MLA
+    /// layers hold `kv_lora` latent floats per position, one compressed
+    /// indexer key (`index_dim / kpool` per position amortized) for complete
+    /// groups and the fixed two-row incomplete group tail.
+    pub fn byte_size(&self, cfg: &Glm5NextConfig, capacity: usize) -> usize {
+        let kda_layer_bytes = {
+            let conv = 3usize.saturating_mul(cfg.kda.qkv_dim).saturating_mul(3);
+            let ssm = cfg
+                .kda
+                .heads
+                .saturating_mul(cfg.kda.head_dim)
+                .saturating_mul(cfg.kda.head_dim);
+            conv.saturating_add(ssm).saturating_mul(4)
+        };
+        let groups = capacity.div_ceil(cfg.indexer.kpool.max(1));
+        let mla_layer_bytes = capacity
+            .saturating_mul(cfg.mla.kv_lora)
+            .saturating_add(groups.saturating_mul(cfg.indexer.dim))
+            .saturating_add(
+                2usize
+                    .saturating_mul(cfg.indexer.kpool)
+                    .saturating_mul(cfg.indexer.dim),
+            )
+            .saturating_mul(4);
+        (cfg.kda_layers() as usize)
+            .saturating_mul(kda_layer_bytes)
+            .saturating_add((cfg.mla_layers() as usize).saturating_mul(mla_layer_bytes))
+    }
+}

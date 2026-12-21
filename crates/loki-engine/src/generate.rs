@@ -16,6 +16,11 @@ use crate::config::{
     Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig, MoeExpertFormat, MoeFastPath,
 };
 use crate::forward::Runner;
+use crate::glm5_next::config::{
+    Glm5NextConfig, ARCH as GLM5_NEXT_ARCH, ASSISTANT_TOKEN_ID as GLM5_ASSISTANT_TOKEN_ID,
+    THINK_OPEN_TOKEN_ID as GLM5_THINK_OPEN_TOKEN_ID,
+};
+use crate::glm5_next::runner::Glm5NextRunner;
 use crate::grammar::{JsonConstraint, JsonState, JsonTokenMasker};
 use crate::kv_page::{
     KvPagingRequest, KvPagingStats, RestoreKvFailure, MAX_PAGE_KIB, MIN_PAGE_KIB,
@@ -450,6 +455,7 @@ impl HybridRunner {
 enum RunnerBackend {
     Cpu(Runner),
     Qwen4Exp(Box<Qwen4ExpRunner>),
+    Glm5Next(Box<Glm5NextRunner>),
     #[cfg(feature = "gpu")]
     Gpu(crate::gpu::GpuRunner),
     #[cfg(feature = "gpu")]
@@ -461,6 +467,7 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.reset(),
             RunnerBackend::Qwen4Exp(r) => r.reset(),
+            RunnerBackend::Glm5Next(r) => r.reset(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.reset(),
             #[cfg(feature = "gpu")]
@@ -479,6 +486,11 @@ impl RunnerBackend {
                     r.reset();
                 }
             }
+            RunnerBackend::Glm5Next(r) => {
+                if r.rewind(pos).is_err() {
+                    r.reset();
+                }
+            }
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.rewind(pos),
             #[cfg(feature = "gpu")]
@@ -490,6 +502,7 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.position(),
             RunnerBackend::Qwen4Exp(r) => r.position(),
+            RunnerBackend::Glm5Next(r) => r.position(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.position(),
             #[cfg(feature = "gpu")]
@@ -501,6 +514,7 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.kv_bytes(),
             RunnerBackend::Qwen4Exp(r) => r.kv_bytes(),
+            RunnerBackend::Glm5Next(r) => r.kv_bytes(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.kv_bytes(),
             #[cfg(feature = "gpu")]
@@ -512,6 +526,7 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.kv_type(),
             RunnerBackend::Qwen4Exp(r) => r.kv_type(),
+            RunnerBackend::Glm5Next(r) => r.kv_type(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.kv_type(),
             #[cfg(feature = "gpu")]
@@ -521,7 +536,9 @@ impl RunnerBackend {
 
     fn snapshot_backend(&self) -> SnapshotBackend {
         match self {
-            RunnerBackend::Cpu(_) | RunnerBackend::Qwen4Exp(_) => SnapshotBackend::Cpu,
+            RunnerBackend::Cpu(_) | RunnerBackend::Qwen4Exp(_) | RunnerBackend::Glm5Next(_) => {
+                SnapshotBackend::Cpu
+            }
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(_) => SnapshotBackend::Gpu,
             #[cfg(feature = "gpu")]
@@ -533,7 +550,7 @@ impl RunnerBackend {
     fn snapshot_cpu_layers(&self) -> usize {
         match self {
             RunnerBackend::Cpu(r) => r.kv_layers(),
-            RunnerBackend::Qwen4Exp(_) => 0,
+            RunnerBackend::Qwen4Exp(_) | RunnerBackend::Glm5Next(_) => 0,
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(_) => 0,
             #[cfg(feature = "gpu")]
@@ -546,6 +563,9 @@ impl RunnerBackend {
             RunnerBackend::Cpu(r) => r.snapshot_kv_prefix(rows),
             RunnerBackend::Qwen4Exp(_) => Err(EngineError::UnsupportedFeature(
                 "qwen4exp slot snapshots are not implemented on the CPU backend".into(),
+            )),
+            RunnerBackend::Glm5Next(_) => Err(EngineError::UnsupportedFeature(
+                "glm5-next slot snapshots are not implemented on the CPU backend".into(),
             )),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.snapshot_kv_prefix(rows),
@@ -573,6 +593,12 @@ impl RunnerBackend {
                 ),
                 slot_invalidated: false,
             }),
+            RunnerBackend::Glm5Next(_) => Err(RestoreKvFailure {
+                error: EngineError::UnsupportedFeature(
+                    "glm5-next slot snapshots are not implemented on the CPU backend".into(),
+                ),
+                slot_invalidated: false,
+            }),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.restore_kv_prefix_checked(rows, payload),
             #[cfg(feature = "gpu")]
@@ -584,6 +610,7 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.forward_token(token, pos),
             RunnerBackend::Qwen4Exp(r) => r.forward_token(token, pos),
+            RunnerBackend::Glm5Next(r) => r.forward_token(token, pos),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => g.forward_token(token, pos),
             #[cfg(feature = "gpu")]
@@ -600,6 +627,7 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Cpu(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
             RunnerBackend::Qwen4Exp(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
+            RunnerBackend::Glm5Next(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => {
                 if g.has_embed_step() {
@@ -630,6 +658,9 @@ impl RunnerBackend {
             RunnerBackend::Qwen4Exp(_) => Err(EngineError::UnsupportedFeature(
                 "qwen4exp speculative verification is not implemented on the CPU backend".into(),
             )),
+            RunnerBackend::Glm5Next(_) => Err(EngineError::UnsupportedFeature(
+                "glm5-next speculative verification is not implemented on the CPU backend".into(),
+            )),
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(g) => {
                 if g.has_embed_step() {
@@ -648,7 +679,7 @@ impl RunnerBackend {
     #[cfg(feature = "gpu")]
     fn paging_shared(&self) -> Option<Arc<crate::gpu::GpuShared>> {
         match self {
-            RunnerBackend::Cpu(_) | RunnerBackend::Qwen4Exp(_) => None,
+            RunnerBackend::Cpu(_) | RunnerBackend::Qwen4Exp(_) | RunnerBackend::Glm5Next(_) => None,
             RunnerBackend::Gpu(g) => Some(g.shared_handle()),
             RunnerBackend::Hybrid(h) => Some(h.gpu.shared_handle()),
         }
@@ -657,7 +688,7 @@ impl RunnerBackend {
     #[cfg(feature = "gpu")]
     fn moe_shared(&self) -> Option<Arc<crate::gpu::GpuShared>> {
         match self {
-            RunnerBackend::Cpu(_) | RunnerBackend::Qwen4Exp(_) => None,
+            RunnerBackend::Cpu(_) | RunnerBackend::Qwen4Exp(_) | RunnerBackend::Glm5Next(_) => None,
             RunnerBackend::Gpu(g) => {
                 let shared = g.shared_handle();
                 if shared.moe_cache_stats().is_some() {
@@ -904,6 +935,9 @@ pub struct ModelInfo {
     /// Architecture-specific summary for `qwen4exp` checkpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qwen4exp: Option<crate::qwen4exp::Qwen4ExpSummary>,
+    /// Architecture-specific summary for `glm5-next` checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glm5_next: Option<crate::glm5_next::Glm5NextSummary>,
     /// Source model format label: `"gguf"`, `"safetensors"`, `"torch_bin"`, or
     /// `"hf-dir"` (for SafeTensors or PyTorch weight directories).
     #[serde(default)]
@@ -1851,6 +1885,82 @@ fn qwen4exp_backends(
     Ok((runners, "cpu (qwen4exp)".to_string()))
 }
 
+fn glm5_next_backends(
+    gguf: &Arc<GgufFile>,
+    capacity: usize,
+    slots: usize,
+) -> Result<(Vec<RunnerBackend>, String), EngineError> {
+    let cfg = Glm5NextConfig::from_gguf(gguf)?;
+    let mut runners = Vec::with_capacity(slots);
+    for _ in 0..slots {
+        runners.push(RunnerBackend::Glm5Next(Box::new(Glm5NextRunner::new(
+            Arc::clone(gguf),
+            cfg.clone(),
+            capacity,
+        )?)));
+    }
+    Ok((runners, "cpu (glm5-next)".to_string()))
+}
+
+/// Reject options whose backend paths are not implemented for `glm5-next` yet.
+fn validate_glm5_next_options(options: &EngineOptions) -> Result<(), EngineError> {
+    let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("glm5-next: {msg}"));
+    if options.device == Device::Gpu {
+        return Err(unsupported(
+            "GPU execution is not implemented; use --device cpu or --device auto",
+        ));
+    }
+    if let GpuLayers::Fixed(n) = options.gpu_layers {
+        if n > 0 {
+            return Err(unsupported(
+                "hybrid/GPU layer offload is not implemented; omit --gpu-layers or pass --gpu-layers 0",
+            ));
+        }
+    }
+    if options.gpu_layers == GpuLayers::Auto {
+        return Err(unsupported(
+            "GPU layer planning is not implemented; omit --gpu-layers or pass --gpu-layers 0",
+        ));
+    }
+    if options.speculative != SpeculativeMode::Off || options.draft_model.is_some() {
+        return Err(unsupported(
+            "speculative decoding and MTP/NextN drafting are not implemented; use --speculative off",
+        ));
+    }
+    if options.prompt_cache_dir.is_some() {
+        return Err(unsupported(
+            "persistent prompt-cache snapshots are not implemented; omit --prompt-cache-dir",
+        ));
+    }
+    if options.kv_page_dir.is_some()
+        || options.kv_pool_mib.is_some()
+        || options.kv_page_kib.is_some()
+    {
+        return Err(unsupported(
+            "paged KV cache is not implemented; omit --kv-page-dir",
+        ));
+    }
+    if options.kv_type != KvCacheType::F16 {
+        return Err(unsupported(
+            "glm5-next uses an f32 latent/recurrent cache; the int8 KV option is not implemented",
+        ));
+    }
+    if options.moe_expert_cache_mib.is_some()
+        || options.moe_expert_format != MoeExpertFormat::Auto
+        || options.moe_fast_path != MoeFastPath::Auto
+    {
+        return Err(unsupported(
+            "MoE expert cache options are not supported on the CPU backend",
+        ));
+    }
+    if options.vram_budget_mib.is_some() || options.gpu_weights != GpuWeightFormat::F16 {
+        return Err(unsupported(
+            "GPU memory/weight options are not supported on the CPU backend",
+        ));
+    }
+    Ok(())
+}
+
 /// Reject options whose backend paths are not implemented for `qwen4exp` yet.
 fn validate_qwen4exp_options(options: &EngineOptions) -> Result<(), EngineError> {
     let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("qwen4exp: {msg}"));
@@ -1930,6 +2040,9 @@ fn load_backends(
     let slots = slots.max(1);
     if gguf.architecture() == Some(QWEN4EXP_ARCH) {
         return qwen4exp_backends(gguf, capacity, slots);
+    }
+    if gguf.architecture() == Some(GLM5_NEXT_ARCH) {
+        return glm5_next_backends(gguf, capacity, slots);
     }
     // Validate an explicit VRAM budget up front (rejecting 0 and overflow) so
     // the CPU / 0-layer / disabled-cache early returns below validate budgets
@@ -3034,19 +3147,34 @@ impl Engine {
             other => EngineError::Format(other),
         })?;
         let format_label = opened.format_label().to_string();
-        let warnings = opened.warnings.clone();
+        let mut warnings = opened.warnings.clone();
         let file_size = opened.source_bytes;
         let gguf = Arc::new(opened.gguf);
         let mut tokenizer = Tokenizer::from_gguf(&gguf)?;
         let qwen4exp = gguf.architecture() == Some(QWEN4EXP_ARCH);
-        let (config, qwen4exp_summary) = if qwen4exp {
+        let glm5_next = gguf.architecture() == Some(GLM5_NEXT_ARCH);
+        let (config, qwen4exp_summary, glm5_next_summary) = if qwen4exp {
             validate_qwen4exp_options(&options)?;
             let qcfg = Qwen4ExpConfig::from_gguf(&gguf)?;
             qcfg.validate_tensors(&gguf)?;
             tokenizer.add_eos_token_id(qcfg.endoftext_token_id);
-            (qcfg.to_model_config(), Some(qcfg.summary()))
+            (qcfg.to_model_config(), Some(qcfg.summary()), None)
+        } else if glm5_next {
+            validate_glm5_next_options(&options)?;
+            let gcfg = Glm5NextConfig::from_gguf(&gguf)?;
+            gcfg.validate_tensors(&gguf)?;
+            tokenizer.add_eos_token_id(gcfg.eot_token_id);
+            tokenizer.add_eos_token_id(gcfg.eom_token_id);
+            if gcfg.nextn_layers > 0 {
+                warnings.push(format!(
+                    "glm5-next: validated {} MTP/NextN block(s) (block {}) but text-only CPU decoding skips them; MTP execution is not implemented",
+                    gcfg.nextn_layers,
+                    gcfg.mtp_layer.unwrap_or(gcfg.text_layers)
+                ));
+            }
+            (gcfg.to_model_config(), None, Some(gcfg.summary()))
         } else {
-            (ModelConfig::from_gguf(&gguf)?, None)
+            (ModelConfig::from_gguf(&gguf)?, None, None)
         };
         let fingerprint = slot_cache::model_fingerprint(&gguf, &config, file_size);
         if tokenizer.vocab_size() != config.n_vocab {
@@ -3181,7 +3309,7 @@ impl Engine {
             chat_template: chat_template.is_some(),
             backend: backend_label,
             max_slots: slot_count,
-            kv_type: if qwen4exp {
+            kv_type: if qwen4exp || glm5_next {
                 "f32".to_string()
             } else {
                 options.kv_type.to_string()
@@ -3190,6 +3318,7 @@ impl Engine {
             draft_model: draft.as_ref().map(|d| d.path.clone()),
             draft_max: options.draft_max,
             qwen4exp: qwen4exp_summary,
+            glm5_next: glm5_next_summary,
             format: format_label,
             warnings,
         };
@@ -3823,8 +3952,8 @@ impl Engine {
         &self.inner.config
     }
 
-    /// KV-cache size estimate for `capacity` positions. For `qwen4exp` this
-    /// includes the recurrent gated-delta and indexer state.
+    /// KV-cache size estimate for `capacity` positions. For `qwen4exp` and
+    /// `glm5-next` this includes recurrent and latent/indexer state.
     pub fn kv_cache_bytes_at(&self, capacity: usize, kv_type: KvCacheType) -> Option<usize> {
         let slot = self
             .inner
@@ -3834,6 +3963,7 @@ impl Engine {
             .unwrap_or_else(|e| e.into_inner());
         match &*slot {
             RunnerBackend::Qwen4Exp(r) => Some(r.state_bytes_at(capacity)),
+            RunnerBackend::Glm5Next(r) => Some(r.state_bytes_at(capacity)),
             _ => self
                 .inner
                 .config
@@ -4028,9 +4158,18 @@ impl Engine {
         for &id in &prompt_ids {
             counts[id as usize] = counts[id as usize].saturating_add(1);
         }
+        // GLM-5.3-Flash chat prompts end with `<|assistant|> thinking`, i.e.
+        // the generation prompt already opened the reasoning block; start the
+        // parser inside reasoning so the streamed tokens are split at the
+        // first `</think` without emitting the opening marker.
+        let starts_in_reasoning = inner.config.arch == GLM5_NEXT_ARCH
+            && prompt_ids.len() >= 2
+            && prompt_ids[prompt_ids.len() - 2] == GLM5_ASSISTANT_TOKEN_ID
+            && prompt_ids[prompt_ids.len() - 1] == GLM5_THINK_OPEN_TOKEN_ID;
         let mut sink = TokenSink::new(
             tok,
             req.parse_reasoning && constraint.is_none(),
+            starts_in_reasoning,
             constraint,
             &stop_ids,
             n_vocab,
@@ -4411,6 +4550,7 @@ impl<'a> TokenSink<'a> {
     fn new(
         tok: &'a Tokenizer,
         parse_reasoning: bool,
+        starts_in_reasoning: bool,
         constraint: Option<&'a JsonConstraint>,
         stop_ids: &[u32],
         n_vocab: usize,
@@ -4421,7 +4561,11 @@ impl<'a> TokenSink<'a> {
         Self {
             tok,
             decoder: tok.stream_decoder(),
-            parser: ThinkParser::new(parse_reasoning),
+            parser: if starts_in_reasoning {
+                ThinkParser::new_in_reasoning(parse_reasoning)
+            } else {
+                ThinkParser::new(parse_reasoning)
+            },
             content: String::new(),
             reasoning: String::new(),
             all_text: String::new(),

@@ -569,6 +569,563 @@ fn render_qwen4_template(
     Ok(out)
 }
 
+/// Escape a JSON string the way Python's `json.dumps` does with the requested
+/// `ensure_ascii` setting (literal UTF-8 when false, `\uXXXX` escapes when true).
+fn python_json_escape(s: &str, ensure_ascii: bool, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if ensure_ascii && (c as u32) > 0x7e => {
+                let mut buf = [0u16; 2];
+                for unit in c.encode_utf16(&mut buf) {
+                    out.push_str(&format!("\\u{:04x}", unit));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Python `json.dumps`-compatible serialization of a JSON value with the
+/// options exposed by the chat-template `tojson` filter.
+fn python_json_impl(
+    value: &serde_json::Value,
+    ensure_ascii: bool,
+    sort_keys: bool,
+    indent: Option<usize>,
+    item_sep: &str,
+    key_sep: &str,
+    depth: usize,
+    out: &mut String,
+) {
+    match value {
+        serde_json::Value::Null => out.push_str("null"),
+        serde_json::Value::Bool(true) => out.push_str("true"),
+        serde_json::Value::Bool(false) => out.push_str("false"),
+        serde_json::Value::Number(n) => out.push_str(&n.to_string()),
+        serde_json::Value::String(s) => python_json_escape(s, ensure_ascii, out),
+        serde_json::Value::Array(items) => {
+            if items.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(item_sep);
+                }
+                if let Some(width) = indent {
+                    out.push('\n');
+                    out.push_str(&" ".repeat(width * (depth + 1)));
+                }
+                python_json_impl(
+                    item,
+                    ensure_ascii,
+                    sort_keys,
+                    indent,
+                    item_sep,
+                    key_sep,
+                    depth + 1,
+                    out,
+                );
+            }
+            if let Some(width) = indent {
+                out.push('\n');
+                out.push_str(&" ".repeat(width * depth));
+            }
+            out.push(']');
+        }
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            let mut keys: Vec<&String> = map.keys().collect();
+            if sort_keys {
+                keys.sort();
+            }
+            out.push('{');
+            for (i, key) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(item_sep);
+                }
+                if let Some(width) = indent {
+                    out.push('\n');
+                    out.push_str(&" ".repeat(width * (depth + 1)));
+                }
+                python_json_escape(key, ensure_ascii, out);
+                out.push_str(key_sep);
+                python_json_impl(
+                    &map[*key],
+                    ensure_ascii,
+                    sort_keys,
+                    indent,
+                    item_sep,
+                    key_sep,
+                    depth + 1,
+                    out,
+                );
+            }
+            if let Some(width) = indent {
+                out.push('\n');
+                out.push_str(&" ".repeat(width * depth));
+            }
+            out.push('}');
+        }
+    }
+}
+
+/// Custom `tojson` filter: Python `json.dumps` semantics, accepting the
+/// keyword arguments exposed by Hugging Face chat templates (`ensure_ascii`,
+/// `sort_keys`, `separators`) plus an optional positional/keyword `indent`.
+fn chat_tojson_filter(
+    value: &minijinja::Value,
+    indent: Option<minijinja::Value>,
+    kwargs: minijinja::value::Kwargs,
+) -> Result<String, minijinja::Error> {
+    let ensure_ascii = kwargs.get::<Option<bool>>("ensure_ascii")?.unwrap_or(false);
+    let sort_keys = kwargs.get::<Option<bool>>("sort_keys")?.unwrap_or(false);
+    let separators = kwargs.get::<Option<minijinja::Value>>("separators")?;
+    let indent_value = match indent {
+        Some(v) => Some(v),
+        None => kwargs
+            .get::<Option<minijinja::Value>>("indent")
+            .ok()
+            .flatten(),
+    };
+    kwargs.assert_all_used()?;
+    let indent = match indent_value {
+        None => None,
+        Some(v) if v.is_none() || v.is_undefined() => None,
+        Some(v) => {
+            if let Ok(b) = bool::try_from(v.clone()) {
+                if !b {
+                    None
+                } else {
+                    Some(2)
+                }
+            } else if let Ok(n) = usize::try_from(v.clone()) {
+                if n == 0 {
+                    None
+                } else {
+                    Some(n)
+                }
+            } else {
+                return Err(minijinja::Error::new(
+                    minijinja::ErrorKind::InvalidOperation,
+                    "tojson indent must be a boolean or non-negative integer",
+                ));
+            }
+        }
+    };
+    let json_value = serde_json::to_value(value).map_err(|e| {
+        minijinja::Error::new(
+            minijinja::ErrorKind::InvalidOperation,
+            format!("tojson serialization failed: {e}"),
+        )
+    })?;
+    let mut item_sep = if indent.is_some() { "," } else { ", " }.to_string();
+    let mut key_sep = ": ".to_string();
+    if let Some(sep) = separators {
+        if !sep.is_none() && !sep.is_undefined() {
+            let sep_json = serde_json::to_value(&sep).map_err(|e| {
+                minijinja::Error::new(
+                    minijinja::ErrorKind::InvalidOperation,
+                    format!("tojson separators must be a pair of strings: {e}"),
+                )
+            })?;
+            let pair = sep_json
+                .as_array()
+                .filter(|a| a.len() == 2)
+                .ok_or_else(|| {
+                    minijinja::Error::new(
+                        minijinja::ErrorKind::InvalidOperation,
+                        "tojson separators must be a pair of strings",
+                    )
+                })?;
+            item_sep = pair[0]
+                .as_str()
+                .ok_or_else(|| {
+                    minijinja::Error::new(
+                        minijinja::ErrorKind::InvalidOperation,
+                        "tojson separators must be a pair of strings",
+                    )
+                })?
+                .to_string();
+            key_sep = pair[1]
+                .as_str()
+                .ok_or_else(|| {
+                    minijinja::Error::new(
+                        minijinja::ErrorKind::InvalidOperation,
+                        "tojson separators must be a pair of strings",
+                    )
+                })?
+                .to_string();
+        }
+    }
+    let mut out = String::new();
+    python_json_impl(
+        &json_value,
+        ensure_ascii,
+        sort_keys,
+        indent,
+        &item_sep,
+        &key_sep,
+        0,
+        &mut out,
+    );
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Native renderer for the GLM-5.3-Flash (`glm5-next`) embedded chat template
+// ---------------------------------------------------------------------------
+
+fn glm5_tool_to_json(tool: &serde_json::Value) -> Result<String, EngineError> {
+    let map = tool.as_object().ok_or_else(|| {
+        EngineError::Template("glm5-next tool definition must be a JSON object".into())
+    })?;
+    let mut out = String::from("{");
+    let mut first = true;
+    for (key, value) in map {
+        if key == "defer_loading" || key == "strict" {
+            continue;
+        }
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        out.push('"');
+        out.push_str(key);
+        out.push_str("\": ");
+        out.push_str(&qwen4_json(value));
+    }
+    out.push('}');
+    Ok(out)
+}
+
+fn glm5_id_of_tool_call(tc: &serde_json::Value) -> Option<serde_json::Value> {
+    let map = tc.as_object()?;
+    for key in ["tool_call_id", "id"] {
+        if let Some(value) = map.get(key) {
+            if json_truthy(value) {
+                return Some(value.clone());
+            }
+        }
+    }
+    None
+}
+
+fn glm5_id_of_message(message: &ChatMessage) -> Option<serde_json::Value> {
+    match &message.tool_call_id {
+        Some(id) if !id.is_empty() => Some(serde_json::Value::String(id.clone())),
+        _ => None,
+    }
+}
+
+fn glm5_tc_id_exists(tcs: &[serde_json::Value], target: &serde_json::Value) -> bool {
+    tcs.iter()
+        .any(|tc| glm5_id_of_tool_call(tc).as_ref() == Some(target))
+}
+
+fn glm5_has_dup_tool_result_id(
+    messages: &[ChatMessage],
+    lo: usize,
+    hi: usize,
+    target: &serde_json::Value,
+) -> bool {
+    let mut count = 0usize;
+    for message in &messages[lo..=hi] {
+        if glm5_id_of_message(message).as_ref() == Some(target) {
+            count += 1;
+            if count > 1 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn glm5_tool_response(text: &str) -> String {
+    format!("<tool_response>{text}</tool_response>")
+}
+
+/// Render the `tool_calls` of an assistant turn. The template emits one
+/// leading newline before the call list and one newline after every call.
+fn glm5_render_tool_calls(tool_calls: &serde_json::Value) -> Result<String, EngineError> {
+    let calls = tool_calls.as_array().ok_or_else(|| {
+        EngineError::Template("glm5-next assistant tool_calls must be a JSON array".into())
+    })?;
+    let mut out = String::from("\n");
+    for call in calls {
+        if !call.is_object() {
+            return Err(EngineError::Template(
+                "glm5-next tool call entries must be JSON objects".into(),
+            ));
+        }
+        let target = call
+            .get("function")
+            .filter(|v| json_truthy(v))
+            .unwrap_or(call);
+        let name = match target.get("name") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Null) | None => String::new(),
+            Some(other) => jinja_string_value(other),
+        };
+        out.push_str("<tool_call>");
+        out.push_str(&name);
+        // The reference template iterates `tc.arguments.items()`. Incoming
+        // OpenAI-style tool calls frequently carry `arguments` as a JSON
+        // string, so parse object strings and treat missing/null as empty.
+        let args_map: Option<serde_json::Map<String, serde_json::Value>> = match target
+            .get("arguments")
+        {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Object(map)) => Some(map.clone()),
+            Some(serde_json::Value::String(text)) => {
+                let parsed: serde_json::Value = serde_json::from_str(text).map_err(|e| {
+                    EngineError::Template(format!(
+                        "glm5-next tool call '{name}' has non-JSON string arguments: {e}"
+                    ))
+                })?;
+                match parsed {
+                        serde_json::Value::Object(map) => Some(map),
+                        _ => {
+                            return Err(EngineError::Template(format!(
+                                "glm5-next tool call '{name}' string arguments must decode to a JSON object"
+                            )))
+                        }
+                    }
+            }
+            Some(_) => {
+                return Err(EngineError::Template(format!(
+                    "glm5-next tool call '{name}' arguments must be a JSON object"
+                )))
+            }
+        };
+        if let Some(map) = args_map {
+            for (key, value) in &map {
+                out.push_str("<arg_key>");
+                out.push_str(key);
+                out.push_str("</arg_key><arg_value>");
+                match value {
+                    serde_json::Value::String(text) => out.push_str(text),
+                    other => out.push_str(&qwen4_json(other)),
+                }
+                out.push_str("</arg_value>");
+            }
+        }
+        out.push_str("</tool_call>");
+    }
+    out.push('\n');
+    Ok(out)
+}
+
+/// Native renderer for the GLM-5.3-Flash chat template embedded in the GGUF
+/// metadata. The template uses Python methods (`str.strip`, `dict.items`)
+/// that minijinja does not provide, so the exact text layout is reproduced
+/// directly here (matching the reference Python Jinja render byte-for-byte).
+fn render_glm5_template(
+    messages: &[ChatMessage],
+    opts: &ChatOptions,
+) -> Result<String, EngineError> {
+    let extra = opts.extra.as_ref();
+    let effort = match extra.and_then(|m| m.get("reasoning_effort")) {
+        Some(serde_json::Value::String(s)) if matches!(s.as_str(), "low" | "high") => s.as_str(),
+        _ => "max",
+    };
+    let capitalize = |s: &str| {
+        let mut chars = s.chars();
+        match chars.next() {
+            Some(first) => {
+                first.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase()
+            }
+            None => String::new(),
+        }
+    };
+    let clear_thinking = extra
+        .and_then(|m| m.get("clear_thinking"))
+        .is_some_and(json_truthy);
+
+    let mut out = String::from("[gMASK]<sop>");
+    out.push_str("<|system|>Reasoning Effort: ");
+    out.push_str(&capitalize(effort));
+
+    if let Some(tools) = opts.tools.as_ref().filter(|t| json_truthy(t)) {
+        let tools_arr = tools
+            .as_array()
+            .ok_or_else(|| EngineError::Template("glm5-next tools must be a JSON array".into()))?;
+        out.push_str(
+            "<|system|>\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+        );
+        for tool in tools_arr {
+            if !tool.is_object() {
+                return Err(EngineError::Template(
+                    "glm5-next tool definitions must be JSON objects".into(),
+                ));
+            }
+            let target = tool.get("function").unwrap_or(tool);
+            let defer = target
+                .get("defer_loading")
+                .map(json_truthy)
+                .unwrap_or(false);
+            if !defer {
+                out.push('\n');
+                out.push_str(&glm5_tool_to_json(target)?);
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+        out.push_str(
+            "\n</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value><arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>",
+        );
+    }
+
+    let last_user_index: Option<usize> = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, m)| m.role == "user")
+        .map(|(i, _)| i);
+
+    let mut index = 0usize;
+    while index < messages.len() {
+        let message = &messages[index];
+        match message.role.as_str() {
+            "user" => {
+                out.push_str("<|user|>");
+                out.push_str(&message.content);
+            }
+            "assistant" => {
+                out.push_str("<|assistant|>");
+                let mut content = message.content.clone();
+                let mut reasoning: Option<String> = message.reasoning_content.clone();
+                if reasoning.is_none() && content.contains("</think>") {
+                    let before = content.split("</think>").next().unwrap_or("");
+                    let extracted = before
+                        .rsplit_once("<think>")
+                        .map(|(_, after)| after)
+                        .unwrap_or(before);
+                    reasoning = Some(extracted.to_string());
+                    content = content
+                        .rsplit_once("</think>")
+                        .map(|(_, after)| after)
+                        .unwrap_or("")
+                        .to_string();
+                }
+                let keep_reasoning = (!clear_thinking
+                    || last_user_index.is_some_and(|u| index > u))
+                    && reasoning.is_some();
+                if keep_reasoning {
+                    out.push_str("<think>");
+                    out.push_str(reasoning.as_deref().unwrap_or(""));
+                    out.push_str("</think>");
+                } else {
+                    out.push_str("<think></think>");
+                }
+                let trimmed = content.trim();
+                if !trimmed.is_empty() {
+                    out.push_str(trimmed);
+                }
+                if let Some(calls) = message.tool_calls.as_ref().filter(|v| json_truthy(v)) {
+                    out.push_str(&glm5_render_tool_calls(calls)?);
+                }
+            }
+            "tool" => {
+                let starts_run = index == 0 || messages[index - 1].role != "tool";
+                if starts_run {
+                    out.push_str("<|observation|>");
+                    let block_start = index;
+                    let mut block_end = block_start;
+                    for (j, m) in messages.iter().enumerate().skip(block_start) {
+                        if m.role == "tool" {
+                            block_end = j;
+                        } else {
+                            break;
+                        }
+                    }
+                    let tool_calls: Option<&Vec<serde_json::Value>> =
+                        if block_start > 0 && messages[block_start - 1].role == "assistant" {
+                            messages[block_start - 1]
+                                .tool_calls
+                                .as_ref()
+                                .filter(|v| json_truthy(v))
+                                .and_then(|v| v.as_array())
+                        } else {
+                            None
+                        };
+                    let mut can_sort = tool_calls.is_some();
+                    if let Some(tcs) = tool_calls {
+                        for m in &messages[block_start..=block_end] {
+                            match glm5_id_of_message(m) {
+                                None => can_sort = false,
+                                Some(id) => {
+                                    if glm5_has_dup_tool_result_id(
+                                        messages,
+                                        block_start,
+                                        block_end,
+                                        &id,
+                                    ) || !glm5_tc_id_exists(tcs, &id)
+                                    {
+                                        can_sort = false;
+                                    }
+                                }
+                            }
+                        }
+                        for (i, tc) in tcs.iter().enumerate() {
+                            let Some(tc_id) = glm5_id_of_tool_call(tc) else {
+                                can_sort = false;
+                                continue;
+                            };
+                            for other in tcs.iter().skip(i + 1) {
+                                if glm5_id_of_tool_call(other).as_ref() == Some(&tc_id) {
+                                    can_sort = false;
+                                }
+                            }
+                        }
+                    }
+                    if can_sort {
+                        let tcs = tool_calls.expect("can_sort implies tool calls");
+                        for tc in tcs {
+                            let tc_id = glm5_id_of_tool_call(tc);
+                            for m in &messages[block_start..=block_end] {
+                                if tc_id.is_some() && glm5_id_of_message(m) == tc_id {
+                                    out.push_str(&glm5_tool_response(&m.content));
+                                }
+                            }
+                        }
+                    } else {
+                        for m in &messages[block_start..=block_end] {
+                            out.push_str(&glm5_tool_response(&m.content));
+                        }
+                    }
+                    // Skip the rest of this consecutive tool run.
+                    index = block_end;
+                }
+            }
+            "system" => {
+                out.push_str("<|system|>");
+                out.push_str(&message.content);
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    if opts.add_generation_prompt {
+        out.push_str("<|assistant|><think>");
+    }
+    Ok(out)
+}
+
 /// Render chat messages with the model's Jinja template (or a ChatML fallback).
 pub fn render_chat_template(
     template: Option<&str>,
@@ -586,8 +1143,17 @@ pub fn render_chat_template(
     {
         return render_qwen4_template(messages, opts);
     }
+    if template.contains("Reasoning Effort: ")
+        && template.contains("clear_thinking")
+        && template.contains("<|observation|>")
+    {
+        return render_glm5_template(messages, opts);
+    }
 
     let mut env = minijinja::Environment::new();
+    // Python-compatible `tojson` (keyword arguments such as `ensure_ascii`
+    // are rejected by minijinja's builtin filter).
+    env.add_filter("tojson", chat_tojson_filter);
     env.add_function(
         "raise_exception",
         |msg: String| -> Result<String, minijinja::Error> {
@@ -665,6 +1231,17 @@ impl ThinkParser {
         Self {
             enabled,
             in_think: false,
+            buf: String::new(),
+        }
+    }
+
+    /// Parser that starts inside a reasoning block (used when the rendered
+    /// chat generation prompt already ends with an open thinking marker such as
+    /// GLM-5.3-Flash's `<|assistant|> thinking`).
+    pub fn new_in_reasoning(enabled: bool) -> Self {
+        Self {
+            enabled,
+            in_think: enabled,
             buf: String::new(),
         }
     }
@@ -817,6 +1394,24 @@ mod tests {
         let msgs = vec![ChatMessage::new("user", "hi")];
         let s = chatml_fallback(&msgs, true);
         assert_eq!(s, "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n");
+
+        // Generic minijinja rendering: Python-compatible tojson accepts
+        // keyword arguments (ensure_ascii, indent, sort_keys, separators).
+        let msgs = vec![ChatMessage::new("user", "café")];
+        let opts = ChatOptions {
+            add_generation_prompt: false,
+            enable_thinking: None,
+            template: Some(
+                "{{ messages[0].content | tojson(ensure_ascii=False) }}|{{ messages[0].content | tojson(ensure_ascii=True) }}|{{ {'b': 1, 'a': [1, 2]} | tojson(indent=2) }}|{{ {'b': 1, 'a': 2} | tojson(sort_keys=True) }}".into(),
+            ),
+            tools: None,
+            extra: None,
+        };
+        let rendered = render_chat_template(None, &tiny_tokenizer(), &msgs, &opts).unwrap();
+        assert_eq!(
+            rendered,
+            "\"café\"|\"caf\\u00e9\"|{\n  \"b\": 1,\n  \"a\": [\n    1,\n    2\n  ]\n}|{\"a\": 2, \"b\": 1}"
+        );
     }
 
     fn qwen4_options(enable_thinking: Option<bool>) -> ChatOptions {

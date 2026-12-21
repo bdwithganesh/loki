@@ -827,18 +827,24 @@ fn resolve_model(arg: &str, models_dir: &Path) -> Result<PathBuf> {
     )
 }
 
+fn is_cpu_only_arch(arch: Option<&str>) -> bool {
+    matches!(arch, Some("qwen4exp" | "glm5-next"))
+}
+
 fn explicit_gpu_layers_guard(arch: Option<&str>, explicit: bool, layers: GpuLayers) -> Result<()> {
-    if explicit && arch == Some("qwen4exp") && layers != GpuLayers::Fixed(0) {
+    if explicit && is_cpu_only_arch(arch) && layers != GpuLayers::Fixed(0) {
+        let arch = arch.unwrap_or("model");
         bail!(
-            "qwen4exp uses the CPU backend only; omit --gpu-layers (or pass --gpu-layers 0): explicit --gpu-layers {layers} is not supported"
+            "{arch} uses the CPU backend only; omit --gpu-layers (or pass --gpu-layers 0): explicit --gpu-layers {layers} is not supported"
         );
     }
     Ok(())
 }
 
-/// Reject explicit GPU-layer requests for `qwen4exp` at the CLI boundary,
-/// where the implicit all-layers default is distinguishable from a flag.
-fn reject_explicit_gpu_layers_for_qwen4exp(
+/// Reject explicit GPU-layer requests for CPU-only architectures
+/// (`qwen4exp`, `glm5-next`) at the CLI boundary, where the implicit
+/// all-layers default is distinguishable from a flag.
+fn reject_explicit_gpu_layers_for_cpu_only(
     path: &Path,
     layers: GpuLayers,
     explicit: bool,
@@ -851,7 +857,7 @@ fn reject_explicit_gpu_layers_for_qwen4exp(
 }
 
 fn load_model(path: &Path, ctx: Option<usize>, rt: RuntimeFlags, announce: bool) -> Result<Engine> {
-    reject_explicit_gpu_layers_for_qwen4exp(path, rt.gpu_layers, rt.gpu_layers_explicit)?;
+    reject_explicit_gpu_layers_for_cpu_only(path, rt.gpu_layers, rt.gpu_layers_explicit)?;
     if announce {
         eprintln!("Loading {} ...", path.display());
     }
@@ -1046,7 +1052,7 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
 
 async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
-    reject_explicit_gpu_layers_for_qwen4exp(&path, rt.gpu_layers, rt.gpu_layers_explicit)?;
+    reject_explicit_gpu_layers_for_cpu_only(&path, rt.gpu_layers, rt.gpu_layers_explicit)?;
     let config = ServerConfig {
         host: args.host,
         port: args.port,
@@ -1305,7 +1311,7 @@ fn cmd_convert(args: ConvertArgs, models_dir: &Path, rt: RuntimeFlags) -> Result
 
 fn cmd_info(args: InfoArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
-    reject_explicit_gpu_layers_for_qwen4exp(&path, rt.gpu_layers, rt.gpu_layers_explicit)?;
+    reject_explicit_gpu_layers_for_cpu_only(&path, rt.gpu_layers, rt.gpu_layers_explicit)?;
     // Load with a 1-token cache just to validate weights; report the default
     // capacity (min(context_length, 8192)) that `run`/`serve` use.
     let cpu_rt = RuntimeFlags {
@@ -1331,7 +1337,7 @@ fn cmd_info(args: InfoArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
 
 fn cmd_tokenize(args: TokenizeArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
     let path = resolve_model(&args.model, models_dir)?;
-    reject_explicit_gpu_layers_for_qwen4exp(&path, rt.gpu_layers, rt.gpu_layers_explicit)?;
+    reject_explicit_gpu_layers_for_cpu_only(&path, rt.gpu_layers, rt.gpu_layers_explicit)?;
     let cpu_rt = RuntimeFlags {
         device: Device::Cpu,
         gpu_layers: GpuLayers::Fixed(0),
@@ -2230,5 +2236,21 @@ mod tests {
         assert!(explicit_gpu_layers_guard(Some("qwen4exp"), false, GpuLayers::All).is_ok());
         assert!(explicit_gpu_layers_guard(Some("llama"), true, GpuLayers::All).is_ok());
         assert!(explicit_gpu_layers_guard(None, true, GpuLayers::Auto).is_ok());
+    }
+
+    #[test]
+    fn explicit_gpu_layers_guard_rejects_glm5_next_non_cpu_requests() {
+        for layers in [GpuLayers::All, GpuLayers::Auto, GpuLayers::Fixed(4)] {
+            let err = explicit_gpu_layers_guard(Some("glm5-next"), true, layers)
+                .expect_err("explicit GPU layer request must be rejected for glm5-next");
+            assert!(err.to_string().contains("glm5-next"), "{err}");
+            assert!(err.to_string().contains("CPU backend only"), "{err}");
+        }
+        assert!(explicit_gpu_layers_guard(Some("glm5-next"), true, GpuLayers::Fixed(0)).is_ok());
+        assert!(explicit_gpu_layers_guard(Some("glm5-next"), false, GpuLayers::All).is_ok());
+        assert!(is_cpu_only_arch(Some("qwen4exp")));
+        assert!(is_cpu_only_arch(Some("glm5-next")));
+        assert!(!is_cpu_only_arch(Some("llama")));
+        assert!(!is_cpu_only_arch(None));
     }
 }

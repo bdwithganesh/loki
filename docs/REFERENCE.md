@@ -17,7 +17,7 @@ model directory with `config.json` + tokenizer files) directly for
 single-file GGUF) into canonical GGUF; `loki inspect`
 also summarizes legacy GGML and ONNX files (inspect-only), legacy v3 containers for other
 architectures (inspect-only), split GGUF shard sets whose architecture adapter is still pending
-(for example `glm5-next` / MiniMax: merged tensors/bytes/shards with `loadable: false` hint), and
+(for example MiniMax: merged tensors/bytes/shards with `loadable: false` hint), and
 uses a metadata-only PyTorch view (no storage decompression or tensor gathers). See
 [docs/PORTING.md](PORTING.md) for the feature and implementation status map and
 [docs/MODEL_FORMATS.md](MODEL_FORMATS.md) for the format matrix and mapping rules.
@@ -503,13 +503,17 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   invariants and measured IOCP-vs-threads numbers. The staging ring and `loki-io`
   container path also power the real paged/streamed KV cache above; see
   [docs/PAGED_KV.md](PAGED_KV.md).
-- **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, and `qwen4exp`
+- **Architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`
   (Qwen4-35B-A3B, CPU backend only; see the Qwen4exp note below and
-  [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md)).
-- **Tokenizers:** GPT-2 byte-level BPE (with GPT-2 / Llama-3 / Qwen pre-tokenizer patterns) and
-  SentencePiece (`llama`) vocabularies, including streaming UTF-8-safe decode.
-- **Chat:** minijinja chat templates embedded in the GGUF (ChatML fallback), `thinking` reasoning
-  parsing for Qwen3-style `...` output, and tool definitions passed to templates.
+  [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md)) and `glm5-next` (GLM-5.3-Flash, CPU backend only,
+  split GGUF shard sets; see the GLM5-next note below and [docs/GLM5_NEXT_CPU.md](GLM5_NEXT_CPU.md)).
+- **Tokenizers:** GPT-2 byte-level BPE (with GPT-2 / Llama-3 / Qwen / GLM-4 pre-tokenizer
+  patterns) and SentencePiece (`llama`) vocabularies, including streaming UTF-8-safe decode.
+- **Chat:** minijinja chat templates embedded in the GGUF (ChatML fallback) with a
+  Python-`json.dumps`-compatible `tojson` filter and loop controls, native rendering for the
+  Qwen4 and GLM-5.3-Flash templates, `ThinkParser` reasoning parsing for Qwen3-style think tags
+  and for GLM-5.3-Flash chat streams that begin inside an open reasoning block, and tool
+  definitions passed to templates.
 - **Tool calling (Qwen/Hermes `<tool_call>` markup):** parses generated
   `<tool_call>{"name": "...", "arguments": {...}}</tool_call>` blocks (one or more calls, pretty or
   compact JSON, nested braces, escaped quotes; malformed blocks stay literal text) into OpenAI
@@ -595,7 +599,8 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   `loki inspect <path> [--json]` prints a JSON-serializable `ModelReport` (format, container,
   architecture, name, tensor/param counts, dtype histogram, shards, resources, loadable, hint,
   warnings) using headers only, including split GGUF (`container: "gguf-sharded"`, shard list,
-  merged totals, `loadable: false` hint for architectures without adapters such as `glm5-next`),
+  merged totals, `loadable: false` hint for architectures without adapters such as
+  `minimaxm31_sakura`; `glm5-next` reports `loadable: true`),
   legacy v3 `.ninfer`, legacy GGML and ONNX report variants.
   `loki convert <src> -o out.gguf [--to gguf] [--quant copy|f32|f16|bf16|q8_0|q4_k_m|...]
   [--force]` converts SafeTensors/PyTorch `.bin` files, HF directories, split GGUF shard
@@ -640,6 +645,28 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   deferred and rejected with clear `UnsupportedFeature` errors. Verification results, measured
   CPU throughput and the documented near-tie divergence are in
   [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md).
+- **GLM5-next (`glm5-next`, GLM-5.3-Flash) CPU backend:** loads split or single-file GGUF
+  checkpoints through the split-aware `GgufFile`; validates 41 `glm5-next.*` geometry keys and
+  12 tokenizer keys (46 blocks, hidden 4,096, vocab 154,880, context 1,048,576, 45 text layers +
+  NextN/MTP block 45, layer mixer schedule 34 KDA / 11 MLA, KDA 64x128 conv kernel 4 lower bound
+  -5, MLA q-LoRA 1,536 / kv-LoRA 512 / NoPE 256+256, 32x128 indexer kpool 4 top-k 2,048, mHC
+  4 streams 20 Sinkhorn iterations eps 1e-6, 288 experts top-8 + 1 shared expert width 2,048,
+  gating function 2, scale 2.5, normalized weights, group count 1, 46-entry clamp tables; unknown
+  `glm5-next.*` keys rejected) and the exact 1,412-tensor inventory (F32-only norms/small
+  vectors/conv/router/aux tensors, supported matrix quantization with block-aligned columns,
+  expert gate/up same type, split-aware byte-range checks). The CPU runner executes 4-stream mHC
+  collapse/Sinkhorn/combine, KDA recurrent layers, absorbed NoPE MLA attention with the DSA
+  indexer (4-token learned key pooling, top-512 groups, always-selected unfinished tail), dense
+  clamped SwiGLU on layers 0–2 and MoE on layers 3–44; block 45 is validated but skipped and
+  reported in `warnings`. `loki info` adds a `glm5_next` summary, backend `cpu (glm5-next)` and
+  `f32` KV type for the per-slot f32 KDA/latent/indexer state; tokenizer pre-tokenizer `glm4`,
+  native chat template rendering (reasoning effort, `clear_thinking`, tools, tool-call history
+  sorting), thinking-aware streaming parser and stop ids 154,820 + 154,827 + 154,829 are wired
+  into the normal engine/CLI/serve paths. `--device gpu`, explicit GPU layers, `Auto`, int8 KV,
+  paged KV, snapshots, speculative/draft/MTP, MoE cache/fast-path, VRAM budget and GPU weight
+  formats are deferred and rejected with `UnsupportedFeature` errors prefixed `glm5-next:`.
+  Verification, reference tiny-model parity, state-size formulas and measured CPU timings are in
+  [docs/GLM5_NEXT_CPU.md](GLM5_NEXT_CPU.md).
 
 ## Quick start
 
@@ -1565,13 +1592,16 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   slots only (MD is disabled for MoE) and prompt prefill is batched only on the full-GPU path.
   Pure-Rust wgpu performance is below hand-tuned CUDA for large models.
 - **No DeepSeek-V4.1/Gemma4 runtime architectures; legacy-v3 support is limited to canonical
-  Qwen4-35B-A3B.** GGUF files for the supported architectures, SafeTensors/PyTorch `.bin`/HF
+  Qwen4-35B-A3B.** GGUF files for the supported architectures (including `glm5-next`, CPU-only),
+  SafeTensors/PyTorch `.bin`/HF
   directories for `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral`, and canonical Qwen4
   legacy v3 `.ninfer` containers (`qwen4exp`) are loadable by Loki today. Other legacy v3
-  architectures (e.g. DeepSeek V4.1 text containers, component-only Engram tables), legacy GGML
-  and ONNX files are inspect-only with clear hints; `loki convert` supports the same Qwen4 legacy
-  v3 containers. `qwen4exp` is supported on the CPU backend only; GPU/hybrid execution, MTP
-  drafting, paged KV, snapshots and vision are deferred and rejected at load.
+  architectures (e.g. DeepSeek V4.1 text containers, component-only Engram tables), legacy GGML,
+  ONNX files and split GGUF checkpoints without an adapter are inspect-only with clear hints;
+  `loki convert` supports the same Qwen4 legacy
+  v3 containers. `qwen4exp` and `glm5-next` are supported on the CPU backend only; GPU/hybrid
+  execution, MTP drafting (including the validated GLM-5.3-Flash block 45), paged KV, snapshots,
+  int8 KV, speculative decoding and vision are deferred and rejected at load.
 - **Continuous batching caveats:** full-GPU slots batch decode steps of up to 8 active slots into one
   multi-row step when `--max-concurrency > 1` and the shared KV pool fits device buffer limits
   (`pool_bytes ≤ min(max_buffer_size, max_storage_buffer_binding_size)`, `kv_words × slots ≤ u32::MAX`);
@@ -1889,9 +1919,10 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   text, counting the decoded token text of each entry (including the echoed prompt when
   `echo:true`); stop-string truncation mid-token can make the triggering token entry extend past
   the truncated text. Zero-completion streaming chunks keep `logprobs: null`.
-- Models outside `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral`/`qwen4exp` are rejected
-  with an explicit `UnsupportedArchitecture` error (for example Gemma, DeepSeek, Mistral 3/5,
-  Flint, Inkling, or other Qwen4 geometries outside the validated `qwen4exp` layout).
+- Models outside `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral`/`qwen4exp`/`glm5-next`
+  are rejected with an explicit `UnsupportedArchitecture` error (for example Gemma, DeepSeek,
+  Mistral 3/5, Flint, Inkling, other Qwen4 geometries outside the validated `qwen4exp` layout, or
+  other GLM geometries outside the validated `glm5-next` layout).
 - **Tool-call parsing covers `<tool_call>` blocks only:** markup from Qwen2.5/Qwen3/Hermes-style
   templates is parsed into OpenAI `tool_calls` / Anthropic `tool_use`; bare JSON without tags,
   Llama-3 `<|python_tag|>` / Mistral `[TOOL_CALLS]` native formats, code-fence-wrapped JSON, and
@@ -1910,14 +1941,14 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (**770 unit/integration tests + 2 loki-io doctests = 772 passing test cases; 2 ignored
-helpers; RTX 4080 zero skips; 103 GPU/env no-adapter skip lines** — split GGUF + multi-format counts:
-`loki-formats` 89 [22 lib unit tests + 4 `convert` + 16 `hf_mapping` + 10 `inspect` + 11
-`legacy_v3` + 9 `safetensors` + 7 `split_gguf` + 10 `torch_bin`], `loki-cli` 23 [14 lib + 9
-`formats_cli`], `loki-engine` 415 passed + 1 ignored [393 lib passed + 1 ignored helper, 15
-`formats`, 7 `qwen4exp`], `loki-gguf` 100 passed + 1 ignored helper [88 lib + 1 `simd_env` + 11
-`split`], `loki-tokenizer`
-9, `loki-registry` 4, `loki-serve` 56, `loki-io` 74 + 2 doctests): the following historical
+Unit tests (**797 unit/integration tests + 2 loki-io doctests = 799 passing test cases; 2 ignored
+helpers; RTX 4080 zero skips; 108 GPU/env no-adapter skip lines** — split GGUF + multi-format +
+GLM5-next CPU counts: `loki-formats` 89 [22 lib unit tests + 4 `convert` + 16 `hf_mapping` + 10
+`inspect` + 11 `legacy_v3` + 9 `safetensors` + 7 `split_gguf` + 10 `torch_bin`], `loki-cli` 24
+[15 lib + 9 `formats_cli`], `loki-engine` 440 passed + 1 ignored [393 lib passed + 1 ignored
+helper, 15 `formats`, 7 `qwen4exp`, 6 `glm5_next`, 9 `glm5_next_ops`, 5 `glm5_next_config`, 5
+`glm5_next_real`], `loki-gguf` 100 passed + 1 ignored helper [88 lib + 1 `simd_env` + 11
+`split`], `loki-tokenizer` 10, `loki-registry` 4, `loki-serve` 56, `loki-io` 74 + 2 doctests): the following historical
 baseline summary records the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,
 parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512
 per-type fallback, subprocess `LOKI_SIMD` integration test, all 34 dot kernels on
