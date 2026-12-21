@@ -1600,3 +1600,326 @@ fn legacy_v3_ninfer_inspect_info_and_convert_cli() {
     assert!(!out_gguf.exists());
     let _ = fs::remove_dir_all(root);
 }
+
+fn write_split_gguf(single: &Path, out_dir: &Path, prefix: &str, count: usize) -> Vec<PathBuf> {
+    fs::create_dir_all(out_dir).unwrap();
+    let g = loki::gguf::GgufFile::open(single).unwrap();
+    assert!(!g.is_sharded());
+    let metadata: Vec<(String, Value)> = g
+        .metadata()
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let tensors = g.tensors().to_vec();
+    let total = tensors.len();
+    let base = total / count;
+    let rem = total % count;
+    let mut idx = 0usize;
+    let mut paths = Vec::with_capacity(count);
+    for i in 0..count {
+        let n = base + usize::from(i < rem);
+        let mut b = GgufBuilder::new();
+        if i == 0 {
+            for (k, v) in &metadata {
+                b.add_metadata(k.clone(), v.clone());
+            }
+        } else {
+            b.add_metadata(
+                "general.abliterated_by".to_string(),
+                Value::String("shard-only".into()),
+            );
+        }
+        b.add_metadata("split.no", Value::U32(i as u32));
+        b.add_metadata("split.count", Value::U32(count as u32));
+        b.add_metadata("split.tensors.count", Value::U64(total as u64));
+        for t in &tensors[idx..idx + n] {
+            b.add_tensor(
+                t.name.clone(),
+                &t.dims,
+                t.ty,
+                g.tensor_bytes_of(t).unwrap().to_vec(),
+            );
+        }
+        idx += n;
+        let path = out_dir.join(format!("{prefix}-{:05}-of-{:05}.gguf", i + 1, count));
+        fs::write(&path, b.build().unwrap()).unwrap();
+        paths.push(path);
+    }
+    paths
+}
+
+#[test]
+fn cli_split_gguf_inspect_run_info_tokenize_and_convert() {
+    let (gguf_path, _hf_dir) = build_fixture("split-cli");
+    let root = gguf_path.parent().unwrap().to_path_buf();
+    let split_dir = root.join("split");
+    let paths = write_split_gguf(&gguf_path, &split_dir, "tiny-cli", 3);
+    let shard_bytes_sum: u64 = paths.iter().map(|p| fs::metadata(p).unwrap().len()).sum();
+
+    let single_out = run(&["inspect", gguf_path.to_str().unwrap(), "--json"]);
+    let single_v: Json = serde_json::from_slice(&single_out.stdout).unwrap();
+    assert_eq!(single_v["container"], "gguf");
+    assert_eq!(single_v["shards"].as_array().unwrap().len(), 1);
+
+    for target in [
+        paths[0].as_path(),
+        paths[1].as_path(),
+        paths[2].as_path(),
+        split_dir.as_path(),
+    ] {
+        let out = run(&["inspect", target.to_str().unwrap(), "--json"]);
+        let v: Json = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["format"], "gguf", "{}", target.display());
+        assert_eq!(v["container"], "gguf-sharded", "{}", target.display());
+        assert_eq!(v["architecture"], "qwen2");
+        assert_eq!(v["name"], "tiny-cli");
+        assert_eq!(v["tensor_count"], 27);
+        assert_eq!(v["total_tensor_bytes"], single_v["total_tensor_bytes"]);
+        assert_eq!(v["total_params"], single_v["total_params"]);
+        assert_eq!(v["dtypes"], single_v["dtypes"]);
+        assert_eq!(v["loadable"], true);
+        assert!(v["hint"].is_null());
+        let shards = v["shards"].as_array().unwrap();
+        assert_eq!(shards.len(), 3);
+        assert_eq!(
+            shards
+                .iter()
+                .map(|s| s["bytes"].as_u64().unwrap())
+                .sum::<u64>(),
+            shard_bytes_sum
+        );
+        assert_eq!(
+            shards
+                .iter()
+                .map(|s| s["tensors"].as_u64().unwrap())
+                .sum::<u64>(),
+            27
+        );
+        assert_eq!(
+            shards[0]["file"].as_str().unwrap(),
+            "tiny-cli-00001-of-00003.gguf"
+        );
+        assert_eq!(
+            shards[1]["file"].as_str().unwrap(),
+            "tiny-cli-00002-of-00003.gguf"
+        );
+        assert_eq!(
+            shards[2]["file"].as_str().unwrap(),
+            "tiny-cli-00003-of-00003.gguf"
+        );
+        for (i, shard) in shards.iter().enumerate() {
+            assert_eq!(
+                shard["bytes"].as_u64().unwrap(),
+                fs::metadata(&paths[i]).unwrap().len()
+            );
+        }
+    }
+
+    // Human-readable inspect shows the shard list and sharded container.
+    let human = run(&["inspect", paths[1].to_str().unwrap()]);
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains("Format: gguf (gguf-sharded)"), "{text}");
+    assert!(text.contains("Tensors: 27"), "{text}");
+    assert!(
+        text.contains("Shards: tiny-cli-00001-of-00003.gguf"),
+        "{text}"
+    );
+    assert!(text.contains("tiny-cli-00003-of-00003.gguf"), "{text}");
+    assert!(text.contains("Loadable: yes"), "{text}");
+
+    // `loki info` loads the split model from a shard or the directory.
+    for target in [paths[0].as_path(), split_dir.as_path()] {
+        let out = run(&[
+            "--device",
+            "cpu",
+            "--gpu-layers",
+            "0",
+            "info",
+            target.to_str().unwrap(),
+        ]);
+        let v: Json = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["format"], "gguf");
+        assert_eq!(v["architecture"], "qwen2");
+        assert_eq!(v["file_bytes"], shard_bytes_sum);
+    }
+
+    // Tokenization parity.
+    let single_tok = run(&["tokenize", gguf_path.to_str().unwrap(), "hello", "--json"]);
+    let split_tok = run(&["tokenize", paths[2].to_str().unwrap(), "hello", "--json"]);
+    assert_eq!(single_tok.stdout, split_tok.stdout);
+
+    // Generation parity across single GGUF, a split shard and the shard dir.
+    let run_args = |model: &str| {
+        vec![
+            "--device".to_string(),
+            "cpu".to_string(),
+            "--gpu-layers".to_string(),
+            "0".to_string(),
+            "run".to_string(),
+            model.to_string(),
+            "--prompt".to_string(),
+            "hello".to_string(),
+            "--max-tokens".to_string(),
+            "4".to_string(),
+            "--greedy".to_string(),
+        ]
+    };
+    let call_run = |model: &Path| {
+        let args = run_args(model.to_str().unwrap());
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run(&refs)
+    };
+    let single_run = call_run(&gguf_path);
+    let single_text = String::from_utf8_lossy(&single_run.stdout).to_string();
+    for target in [&paths[0], &paths[2], &split_dir] {
+        let out = call_run(target);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            single_text,
+            "{}",
+            target.display()
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("Loading"), "{stderr}");
+    }
+
+    // `loki convert` merges a split shard set (from directory or any part)
+    // into a single canonical GGUF with identical tensors and behavior.
+    let merged = root.join("merged.gguf");
+    let conv = run(&[
+        "convert",
+        split_dir.to_str().unwrap(),
+        "-o",
+        merged.to_str().unwrap(),
+    ]);
+    let conv_err = String::from_utf8_lossy(&conv.stderr);
+    assert!(conv_err.contains("Done in"), "{conv_err}");
+    let merged_inspect = run(&["inspect", merged.to_str().unwrap(), "--json"]);
+    let mv: Json = serde_json::from_slice(&merged_inspect.stdout).unwrap();
+    assert_eq!(mv["format"], "gguf");
+    assert_eq!(mv["container"], "gguf");
+    assert_eq!(mv["architecture"], "qwen2");
+    assert_eq!(mv["tensor_count"], 27);
+    assert_eq!(mv["total_tensor_bytes"], single_v["total_tensor_bytes"]);
+    assert_eq!(mv["dtypes"], single_v["dtypes"]);
+    assert_eq!(mv["loadable"], true);
+    assert_eq!(mv["shards"].as_array().unwrap().len(), 1);
+    let merged_run = call_run(&merged);
+    assert_eq!(
+        String::from_utf8_lossy(&merged_run.stdout),
+        single_text,
+        "converted split GGUF must generate identically"
+    );
+
+    // Convert from a mid-chain shard path with a quantization target.
+    let merged_q = root.join("merged-q8.gguf");
+    let conv_q = run(&[
+        "convert",
+        paths[2].to_str().unwrap(),
+        "-o",
+        merged_q.to_str().unwrap(),
+        "--quant",
+        "q8_0",
+    ]);
+    assert!(String::from_utf8_lossy(&conv_q.stderr).contains("Done in"));
+    let qv: Json =
+        serde_json::from_slice(&run(&["inspect", merged_q.to_str().unwrap(), "--json"]).stdout)
+            .unwrap();
+    assert_eq!(qv["container"], "gguf");
+    assert_eq!(qv["tensor_count"], 27);
+    assert_eq!(qv["loadable"], true);
+
+    // Bare relative shard filenames from inside the shard directory (cwd):
+    // inspect, info, run and convert must all resolve siblings correctly.
+    let bare1 = paths[0].file_name().unwrap().to_str().unwrap().to_string();
+    let bare2 = paths[1].file_name().unwrap().to_str().unwrap().to_string();
+    let bare3 = paths[2].file_name().unwrap().to_str().unwrap().to_string();
+    let run_in_split_dir = |args: &[&str]| {
+        Command::new(loki_bin())
+            .current_dir(&split_dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run_in_split_dir(&["inspect", &bare1, "--json"]);
+    assert!(
+        out.status.success(),
+        "bare inspect failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let bv: Json = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(bv["format"], "gguf");
+    assert_eq!(bv["container"], "gguf-sharded");
+    assert_eq!(bv["architecture"], "qwen2");
+    assert_eq!(bv["tensor_count"], 27);
+    assert_eq!(bv["total_tensor_bytes"], single_v["total_tensor_bytes"]);
+    assert_eq!(bv["shards"].as_array().unwrap().len(), 3);
+    let out = run_in_split_dir(&["--device", "cpu", "--gpu-layers", "0", "info", &bare2]);
+    assert!(
+        out.status.success(),
+        "bare info failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let biv: Json = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(biv["format"], "gguf");
+    assert_eq!(biv["file_bytes"], shard_bytes_sum);
+    let out = run_in_split_dir(&[
+        "--device",
+        "cpu",
+        "--gpu-layers",
+        "0",
+        "run",
+        &bare2,
+        "--prompt",
+        "hello",
+        "--max-tokens",
+        "4",
+        "--greedy",
+    ]);
+    assert!(
+        out.status.success(),
+        "bare run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), single_text);
+    let out = run_in_split_dir(&["convert", &bare3, "-o", "bare-merged.gguf"]);
+    assert!(
+        out.status.success(),
+        "bare convert failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Done in"));
+    let bare_merged = split_dir.join("bare-merged.gguf");
+    assert!(bare_merged.is_file());
+    let bmv: Json =
+        serde_json::from_slice(&run(&["inspect", bare_merged.to_str().unwrap(), "--json"]).stdout)
+            .unwrap();
+    assert_eq!(bmv["container"], "gguf");
+    assert_eq!(bmv["tensor_count"], 27);
+    fs::remove_file(&bare_merged).unwrap();
+
+    // Missing shard: CLI inspect/run/convert report the missing shard name.
+    fs::remove_file(&paths[1]).unwrap();
+    for args in [
+        vec!["inspect", split_dir.to_str().unwrap()],
+        vec!["inspect", paths[0].to_str().unwrap()],
+        vec![
+            "convert",
+            split_dir.to_str().unwrap(),
+            "-o",
+            root.join("never.gguf").to_str().unwrap(),
+        ],
+    ] {
+        let out = Command::new(loki_bin()).args(&args).output().unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("missing shard"), "{args:?}: {err}");
+        assert!(
+            err.contains("tiny-cli-00002-of-00003.gguf"),
+            "{args:?}: {err}"
+        );
+    }
+    assert!(!root.join("never.gguf").exists());
+
+    let _ = fs::remove_dir_all(&root);
+}

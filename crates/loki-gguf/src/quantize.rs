@@ -556,7 +556,11 @@ pub fn quantize_gguf(
     }
 
     let gguf = GgufFile::open(input)?;
-    let source_file_bytes = fs::metadata(input)?.len();
+    let source_file_bytes = if gguf.is_sharded() {
+        gguf.file_len()
+    } else {
+        fs::metadata(input)?.len()
+    };
     if same_file(input, output)? {
         return Err(GgufError::InputOutputSame(output.to_path_buf()));
     }
@@ -566,7 +570,13 @@ pub fn quantize_gguf(
 
     let layer_count = detect_layer_count(gguf.tensors());
     let mut builder = GgufBuilder::new().with_alignment(gguf.alignment() as u64);
+    let sharded = gguf.is_sharded();
     for (key, value) in gguf.metadata() {
+        // A split GGUF's `split.*` keys describe the shard layout, not the
+        // merged single-file output.
+        if sharded && key.starts_with("split.") {
+            continue;
+        }
         builder.add_metadata(key.clone(), value.clone());
     }
 

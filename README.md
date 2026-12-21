@@ -40,6 +40,16 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   MoE **`qwen3moe`, `mixtral`**, plus **`qwen4exp`** (Qwen4-35B-A3B, CPU backend) and **`mimo2`**
   (hybrid sliding-window/full-attention MoE, CPU backend). Unsupported architectures are rejected
   with clear errors.
+- **Split GGUF shard sets** (`<prefix>-NNNNN-of-MMMMM.gguf`): open zero-copy from any shard path or
+  a directory containing the shards, with validated `split.no`/`split.count`/`split.tensors.count`
+  metadata, duplicate-tensor and per-shard data-bounds checks, and clear missing/extra/truncated
+  shard errors naming the offending file. All existing `GgufFile` accessors and the engine consume
+  the merged view unchanged; `loki inspect` reports merged tensor/dtype/byte totals plus the shard
+  list, and `loki convert` merges a split shard set into a single canonical GGUF. Split
+  checkpoints whose architecture has no adapter yet inspect cleanly with `loadable: false` and a
+  clear hint; shard directories ignore non-matching companions (such as single-file `mmproj-*.gguf`),
+  1-of-1 single-file names, download caches and `*.incomplete` files, group prefixes
+  case-insensitively, and reject split-named companion shard sets as ambiguous.
 - **Multi-format loading (`loki-formats`):** Hugging Face **SafeTensors** and **PyTorch `.bin`**
   checkpoints — a single file, indexed shards, or a model directory with `config.json` + tokenizer
   files — load directly for `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe` and `mixtral` by
@@ -59,13 +69,15 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   checkpoints; raise the budget or run `loki convert`). GPTQ/AWQ/FP8/bitsandbytes checkpoints,
   sliding-window attention, RoPE scaling other than linear/yarn, shared experts and non-SiLU
   activations are rejected clearly.
-  **`loki inspect <file|dir> [--json]`** summarizes GGUF, SafeTensors, PyTorch `.bin`, legacy v3
+  **`loki inspect <file|dir> [--json]`** summarizes GGUF (single file or split shard set/shard
+  directory, including shard names/sizes/tensor counts), SafeTensors, PyTorch `.bin`, legacy v3
   (`.ninfer`) and HF directories from headers/metadata without loading weights, and inspects legacy
   pre-GGUF **GGML** (`ggml`/`ggmf`/`ggjt`/`ggla`) and **ONNX** models as inspect-only summaries
   (unknown STRING/sub-byte/external initializer sizes are excluded rather than fabricated);
   `run`/`chat`/`bench`/`serve`/`info`/`tokenize` accept files or directories. **`loki convert <src>
   -o out.gguf [--quant copy|f32|f16|bf16|q8_0|q4_k_m|...] [--force]`** streams SafeTensors,
-  PyTorch `.bin` and canonical Qwen4 `.ninfer` inputs into a canonical GGUF (byte-identical `copy`
+  PyTorch `.bin`, split GGUF shard sets and canonical Qwen4 `.ninfer` inputs into a canonical GGUF
+  (byte-identical `copy`
   or row-wise casts/quantization; block-incompatible already-quantized source rows keep their
   block-aligned source type, e.g. the Q8_0 PLE table under K-quant recipes, while unquantized
   rows fall back to F32, with fallbacks reported and a preflight size estimate printed before
@@ -262,11 +274,14 @@ cargo build --release
 .\target\release\loki.exe inspect .\models\qwen4.ninfer --json   # legacy v3: Qwen4 loads directly; other architectures inspect-only
 .\target\release\loki.exe run .\models\qwen4.ninfer --prompt "The capital of France is" --max-tokens 32 --temperature 0
 .\target\release\loki.exe convert .\models\qwen4.ninfer -o .\models\qwen4.gguf --quant copy
+.\target\release\loki.exe inspect .\models\split-model-00001-of-00004.gguf --json   # split GGUF shard set
+.\target\release\loki.exe run .\models\split-dir --prompt "The capital of France is" --max-tokens 32
+.\target\release\loki.exe convert .\models\split-dir -o .\models\split-merged.gguf
 ```
 
-Local GGUF paths, SafeTensors or PyTorch `.bin` files, canonical Qwen4 legacy v3 `.ninfer`
-containers and Hugging Face model directories all work
-(`loki run .\models\model.gguf ...`, `loki run .\models\hf-model ...`,
+Local GGUF paths (single files or split shard paths/directories), SafeTensors or PyTorch `.bin`
+files, canonical Qwen4 legacy v3 `.ninfer` containers and Hugging Face model directories all work
+(`loki run .\models\model.gguf ...`, `loki run .\models\split-dir ...`, `loki run .\models\hf-model ...`,
 `loki run .\models\pytorch_model.bin ...` or `loki run .\models\qwen4.ninfer ...`), and
 `--models-dir DIR` /
 `LOKI_MODELS_DIR` changes the model directory. On Linux/macOS use `./target/release/loki`.
@@ -321,8 +336,8 @@ flowchart LR
 
 | Crate | Role |
 |---|---|
-| `loki-gguf` | GGUF parser/builder, virtual GGUF backing, streaming writer, quantization encode/decode/dot kernels (AVX-512, AVX2, scalar) |
-| `loki-formats` | format detection/inspection, SafeTensors + PyTorch `.bin` readers (single/sharded/HF dir; ZIP/ZIP64 + restricted pickle + pure-Rust `flate2`), legacy v3 `.ninfer` reader + Qwen4 `qwen4exp` mapping, HF config/tensor/tokenizer → virtual GGUF synthesis, streaming `loki convert`, legacy GGML/ONNX inspect |
+| `loki-gguf` | GGUF parser/builder, split GGUF multi-shard discovery/mmap backing, virtual GGUF backing, streaming writer, quantization encode/decode/dot kernels (AVX-512, AVX2, scalar) |
+| `loki-formats` | format detection/inspection, split GGUF inspect/merge, SafeTensors + PyTorch `.bin` readers (single/sharded/HF dir; ZIP/ZIP64 + restricted pickle + pure-Rust `flate2`), legacy v3 `.ninfer` reader + Qwen4 `qwen4exp` mapping, HF config/tensor/tokenizer → virtual GGUF synthesis, streaming `loki convert`, legacy GGML/ONNX inspect |
 | `loki-tokenizer` | BPE (`gpt2`) and SentencePiece (`llama`) tokenizer + streaming decoder |
 | `loki-engine` | model config/validation, CPU/GPU forward pass, MoE runtime, KV cache, paged KV, sampler, grammar, speculative decoding |
 | `loki-io` | 4 KiB block I/O engine: aligned buffers, unbuffered files, wave batching, Windows IOCP/overlapped backend |
@@ -336,7 +351,7 @@ flowchart LR
 | Document | What's inside |
 |---|---|
 | [`docs/REFERENCE.md`](docs/REFERENCE.md) | Detailed feature, CLI, server API, and verification reference |
-| [`docs/MODEL_FORMATS.md`](docs/MODEL_FORMATS.md) | Multi-format support matrix, SafeTensors/PyTorch `.bin`/HF and legacy v3 `.ninfer` direct loading, virtual GGUF view, config/tensor/tokenizer mapping, `loki convert`, legacy GGML/ONNX inspect, limits, dependency/license notes |
+| [`docs/MODEL_FORMATS.md`](docs/MODEL_FORMATS.md) | Multi-format support matrix, split GGUF shard discovery/validation/inspect/merge, SafeTensors/PyTorch `.bin`/HF and legacy v3 `.ninfer` direct loading, virtual GGUF view, config/tensor/tokenizer mapping, `loki convert`, legacy GGML/ONNX inspect, limits, dependency/license notes |
 | [`docs/PORTING.md`](docs/PORTING.md) | Architecture mapping, supported features/limits, full verification history |
 | [`docs/MOE_GPU.md`](docs/MOE_GPU.md) | GPU MoE routing, raw expert cache, complete + layer-pinned partial fast paths, benchmarks, limits |
 | [`docs/MOE_PHASE2C_DESIGN.md`](docs/MOE_PHASE2C_DESIGN.md) | Phase 2C-1 layer-pinned partial fast path design and implementation record |
@@ -356,7 +371,7 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 776 unit/integration + 2 doctests = 778 tests (2 ignored helpers; real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (106 skip lines)
+cargo test --workspace          # 800 unit/integration + 2 doctests = 802 tests (2 ignored helpers; real-model tests are env-gated); GPU tests require an adapter (RTX 4080 verified, zero skips), otherwise skip (106 skip lines)
 LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace   # verify clean GPU-skip behavior
 cargo build --release -p loki-cli
 ```
@@ -372,8 +387,11 @@ GPU tests run on the real adapter when available and print skip messages when no
 - **Models:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`
   (Qwen4-35B-A3B, CPU backend only) and `mimo2` (hybrid sliding-window/full-attention MoE, CPU
   backend only) are supported. Additional MoE architectures need dedicated
-  adapters. SafeTensors and PyTorch `.bin` files/Hugging Face directories for the six dense/MoE
-  architectures load directly and convert to GGUF with `loki convert`; canonical Qwen4-35B-A3B
+  adapters; split GGUF checkpoints for architectures without an adapter still inspect cleanly
+  (merged tensors/dtypes/bytes, shard list, `loadable: false` with a hint) and can be merged to a
+  single GGUF with `loki convert`. SafeTensors and PyTorch `.bin` files/Hugging Face directories
+  for the six dense/MoE architectures load directly and convert to GGUF with `loki convert`;
+  canonical Qwen4-35B-A3B
   legacy v3 `.ninfer` containers load directly into the `qwen4exp` backend (13.61 GiB
   materialized inside the default 16 GiB budget; the embedded tokenizer/chat template reproduce
   the GGUF tokenizer) and convert to GGUF with `loki convert`; other legacy v3 architectures and

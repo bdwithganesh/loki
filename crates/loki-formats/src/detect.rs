@@ -152,6 +152,21 @@ fn detect_dir(dir: &Path) -> Result<Detection, FormatError> {
             notes,
         });
     }
+    // Split GGUF shard directories: standard `<prefix>-NNNNN-of-MMMMM.gguf`
+    // names at the top level, grouped case-insensitively. Non-matching
+    // companions (for example a single-file mmproj-*.gguf), download caches
+    // and `*.incomplete` files are ignored; 1-of-1 single-file names are
+    // ordinary GGUFs. A split-named companion forms a second shard set.
+    let split_sets = loki_gguf::split_shard_sets_in_dir(dir)?;
+    if let Some(note) = split_gguf_dir_note(&split_sets) {
+        notes.push(note);
+        return Ok(Detection {
+            format: ModelFormat::Gguf,
+            entry: dir.to_path_buf(),
+            is_dir: true,
+            notes,
+        });
+    }
     if dir.join("config.json").is_file() {
         return Err(FormatError::UnsupportedFormat {
             detail: format!(
@@ -167,6 +182,19 @@ fn detect_dir(dir: &Path) -> Result<Detection, FormatError> {
     Err(FormatError::MissingConfig {
         dir: dir.to_path_buf(),
     })
+}
+
+/// Describe split GGUF shard sets discovered by `loki-gguf`, or `None` when no
+/// multi-shard set is present.
+fn split_gguf_dir_note(sets: &[loki_gguf::SplitShardSetInfo]) -> Option<String> {
+    match sets {
+        [] => None,
+        [set] => Some(format!(
+            "split GGUF shards: {}-NNNNN-of-{:05}.gguf ({} of {} shards present)",
+            set.prefix, set.total, set.present, set.total
+        )),
+        many => Some(format!("split GGUF shard sets: {} sets", many.len())),
+    }
 }
 
 fn read_magic(path: &Path, buf: &mut [u8]) -> Result<usize, FormatError> {
