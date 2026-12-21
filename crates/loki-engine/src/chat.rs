@@ -991,7 +991,6 @@ fn minimax_method_callback(
     Ok(result)
 }
 
-/// Render chat messages with the model's Jinja template (or a ChatML fallback).
 // ---------------------------------------------------------------------------
 // Muse-Glimmer native chat template renderer
 // ---------------------------------------------------------------------------
@@ -1661,6 +1660,7 @@ fn render_muse_glimmer_with_bos(
     Ok(out)
 }
 
+/// Render chat messages with the model's Jinja template (or a ChatML fallback).
 pub fn render_chat_template(
     template: Option<&str>,
     tokenizer: &Tokenizer,
@@ -2090,8 +2090,8 @@ mod tests {
     }
 
     const GOLDEN_TOOLS_JSON: &str = r#"[
-        {"name": "get_weather", "description": "Get weather ΓÇö caf├⌐ Σ╕ûτòî", "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}, "required": ["city", "unit"], "additionalProperties": false}},
-        {"type": "function", "function": {"name": "µÉ£τ┤ó", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "default": 5}}, "required": ["query"]}}}
+        {"name": "get_weather", "description": "Get weather — café 世界", "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]}}, "required": ["city", "unit"], "additionalProperties": false}},
+        {"type": "function", "function": {"name": "搜索", "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "limit": {"type": "integer", "default": 5}}, "required": ["query"]}}}
     ]"#;
 
     // Golden output of the embedded template for the tools/tool-call/result
@@ -2101,23 +2101,23 @@ mod tests {
         "<|im_start|>system\nReasoning effort is set to off.\n\n# Tools\n\n",
         "You may call one or more functions to assist with the user query.\n\n",
         "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
-        "{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get weather ΓÇö caf├⌐ Σ╕ûτòî\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\", \"unit\"], \"additionalProperties\": false}}}\n",
-        "{\"type\": \"function\", \"function\": {\"name\": \"µÉ£τ┤ó\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\", \"default\": 5}}, \"required\": [\"query\"]}}}\n",
+        "{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get weather — café 世界\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\", \"description\": \"City name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"]}}, \"required\": [\"city\", \"unit\"], \"additionalProperties\": false}}}\n",
+        "{\"type\": \"function\", \"function\": {\"name\": \"搜索\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\"}, \"limit\": {\"type\": \"integer\", \"default\": 5}}, \"required\": [\"query\"]}}}\n",
         "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n",
         "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n",
-        "</tool_call><|im_end|>\n<|im_start|>user\nWhat's the weather in Paris? Σ╜áσÑ╜<|im_end|>\n",
+        "</tool_call><|im_end|>\n<|im_start|>user\nWhat's the weather in Paris? 你好<|im_end|>\n",
         "<|im_start|>assistant\n<think>Need to call the tool.</think><tool_call>\n<function=get_weather>\n",
         "<parameter=unit>\ncelsius\n</parameter>\n<parameter=city>\nParis\n</parameter>\n<parameter=nested>\n",
-        "{\"b\": 2, \"a\": [1, 2, 3], \"note\": \"non-ASCII: caf├⌐\"}\n</parameter>\n</function>\n</tool_call><|im_end|>\n",
+        "{\"b\": 2, \"a\": [1, 2, 3], \"note\": \"non-ASCII: café\"}\n</parameter>\n</function>\n</tool_call><|im_end|>\n",
         "<|im_start|>tool\n{\"temp\": 21, \"unit\": \"celsius\"}\n<|im_end|>\n<|im_start|>assistant\n<think></think>",
     );
 
     const GOLDEN_CASE_B_CONTENT: &str = concat!(
-        "{\"z\": 1, \"a\": \"caf├⌐ Σ╕ûτòî\", \"nested\": {\"b\": [1, 2, {\"y\": true, \"x\": null}], \"a\": false}, \"esc\": \"quote\\\" slash\\\\ newline\\n tab\\t ctrl\\u0001\"}",
+        "{\"z\": 1, \"a\": \"café 世界\", \"nested\": {\"b\": [1, 2, {\"y\": true, \"x\": null}], \"a\": false}, \"esc\": \"quote\\\" slash\\\\ newline\\n tab\\t ctrl\\u0001\"}",
     );
 
     const GOLDEN_CASE_C_CONTENT: &str =
-        "hello caf├⌐<|vision_start|><|image_pad|><|vision_end|> Σ╕ûτòî";
+        "hello café<|vision_start|><|image_pad|><|vision_end|> 世界";
 
     const GOLDEN_CASE_E: &str = concat!(
         "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>assistant\n",
@@ -2130,7 +2130,7 @@ mod tests {
     fn qwen4_native_renderer_matches_golden_tools_and_tool_calls() {
         let tools: serde_json::Value = serde_json::from_str(GOLDEN_TOOLS_JSON).unwrap();
         let tool_calls: serde_json::Value = serde_json::from_str(
-            r#"[{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": {"unit": "celsius", "city": "Paris", "nested": {"b": 2, "a": [1, 2, 3], "note": "non-ASCII: caf├⌐"}}}}]"#,
+            r#"[{"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": {"unit": "celsius", "city": "Paris", "nested": {"b": 2, "a": [1, 2, 3], "note": "non-ASCII: café"}}}}]"#,
         )
         .unwrap();
         let mut assistant = ChatMessage::new("assistant", "");
@@ -2139,7 +2139,7 @@ mod tests {
         let mut tool_result = ChatMessage::new("tool", "{\"temp\": 21, \"unit\": \"celsius\"}");
         tool_result.tool_call_id = Some("call_1".into());
         let msgs = vec![
-            ChatMessage::new("user", "What's the weather in Paris? Σ╜áσÑ╜"),
+            ChatMessage::new("user", "What's the weather in Paris? 你好"),
             assistant,
             tool_result,
         ];
@@ -2173,7 +2173,7 @@ mod tests {
         // feature) and serialize with `", "` / `": "` separators and literal
         // UTF-8 text, including standard escapes only.
         let value: serde_json::Value = serde_json::from_str(
-            r#"{"z": 1, "a": "caf├⌐ Σ╕ûτòî", "nested": {"b": [1, 2, {"y": true, "x": null}], "a": false}, "esc": "quote\" slash\\ newline\n tab\t ctrl\u0001"}"#,
+            r#"{"z": 1, "a": "café 世界", "nested": {"b": [1, 2, {"y": true, "x": null}], "a": false}, "esc": "quote\" slash\\ newline\n tab\t ctrl\u0001"}"#,
         )
         .unwrap();
         assert_eq!(qwen4_json(&value), GOLDEN_CASE_B_CONTENT);
@@ -2185,7 +2185,7 @@ mod tests {
         assert_eq!(qwen4_json(&ordered), r#"{"z": 1, "a": 2}"#);
         // Arrays of content parts keep the template's markers and text.
         let parts: serde_json::Value = serde_json::from_str(
-            r#"["hello ", {"type": "text", "text": "caf├⌐"}, {"type": "image", "url": "x"}, " Σ╕ûτòî"]"#,
+            r#"["hello ", {"type": "text", "text": "café"}, {"type": "image", "url": "x"}, " 世界"]"#,
         )
         .unwrap();
         assert_eq!(
@@ -2232,12 +2232,12 @@ mod tests {
     #[test]
     fn python_tojson_filter_matches_reference_json_semantics() {
         let value: serde_json::Value = serde_json::from_str(
-            r#"{"z":1,"a":"caf├⌐ Σ╕ûτòî","nested":{"b":[1,2,{"y":true,"x":null}],"a":false},"esc":"quote\" slash\\ newline\n tab\t ctrl\u0001","html":"<>&'"}"#,
+            r#"{"z":1,"a":"café 世界","nested":{"b":[1,2,{"y":true,"x":null}],"a":false},"esc":"quote\" slash\\ newline\n tab\t ctrl\u0001","html":"<>&'"}"#,
         )
         .unwrap();
         assert_eq!(
             render_python_tojson("ensure_ascii=False", &value).unwrap(),
-            "{\"z\": 1, \"a\": \"caf├⌐ Σ╕ûτòî\", \"nested\": {\"b\": [1, 2, {\"y\": true, \"x\": null}], \"a\": false}, \"esc\": \"quote\\\" slash\\\\ newline\\n tab\\t ctrl\\u0001\", \"html\": \"<>&'\"}"
+            "{\"z\": 1, \"a\": \"café 世界\", \"nested\": {\"b\": [1, 2, {\"y\": true, \"x\": null}], \"a\": false}, \"esc\": \"quote\\\" slash\\\\ newline\\n tab\\t ctrl\\u0001\", \"html\": \"<>&'\"}"
         );
         // Default ensure_ascii=true escapes non-ASCII and DEL but not HTML.
         let ascii = render_python_tojson("", &value).unwrap();
@@ -2246,7 +2246,7 @@ mod tests {
         assert_eq!(
             render_python_tojson(
                 "ensure_ascii=True",
-                &serde_json::Value::String("\u{7f}≡ƒÿÇ├⌐".into())
+                &serde_json::Value::String("\u{7f}😀é".into())
             )
             .unwrap(),
             "\"\\u007f\\ud83d\\ude00\\u00e9\""
@@ -2254,10 +2254,10 @@ mod tests {
         assert_eq!(
             render_python_tojson(
                 "ensure_ascii=False",
-                &serde_json::Value::String("\u{7f}≡ƒÿÇ├⌐".into())
+                &serde_json::Value::String("\u{7f}😀é".into())
             )
             .unwrap(),
-            "\"\u{7f}≡ƒÿÇ├⌐\""
+            "\"\u{7f}😀é\""
         );
         // sort_keys sorts recursively; insertion order is kept otherwise.
         let ordered: serde_json::Value = serde_json::from_str(r#"{"z":1,"a":2}"#).unwrap();
@@ -2339,7 +2339,7 @@ mod tests {
         // `<>&'` (no minijinja HTML-safe escaping), `", "`/`": "` separators
         // and insertion-order object keys.
         let tools = serde_json::json!([{
-            "name": "caf├⌐",
+            "name": "café",
             "html": "<>&'",
             "nested": {"z": 1, "a": 2}
         }]);
@@ -2369,7 +2369,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             rendered,
-            r#"[{"name": "caf├⌐", "html": "<>&'", "nested": {"z": 1, "a": 2}}]"#
+            r#"[{"name": "café", "html": "<>&'", "nested": {"z": 1, "a": 2}}]"#
         );
         // Positional indent keeps Python bool-as-int semantics.
         let rendered = render_chat_template(
@@ -2381,14 +2381,14 @@ mod tests {
         .unwrap();
         assert_eq!(
             rendered,
-            "[\n {\n  \"name\": \"caf├⌐\",\n  \"html\": \"<>&'\",\n  \"nested\": {\n   \"z\": 1,\n   \"a\": 2\n  }\n }\n]"
+            "[\n {\n  \"name\": \"café\",\n  \"html\": \"<>&'\",\n  \"nested\": {\n   \"z\": 1,\n   \"a\": 2\n  }\n }\n]"
         );
     }
 
     #[test]
     fn mimo_chat_template_uses_python_tojson_for_tools() {
         let tools: serde_json::Value = serde_json::from_str(
-            r#"[{"z": 1, "a": "caf├⌐ Σ╕ûτòî", "nested": {"b": [1, 2, {"y": true, "x": null}], "a": false}, "esc": "quote\" slash\\ newline\n tab\t ctrl\u0001", "html": "<>&'", "emoji": "≡ƒÿÇ"}]"#,
+            r#"[{"z": 1, "a": "café 世界", "nested": {"b": [1, 2, {"y": true, "x": null}], "a": false}, "esc": "quote\" slash\\ newline\n tab\t ctrl\u0001", "html": "<>&'", "emoji": "😀"}]"#,
         )
         .unwrap();
         let msgs = vec![ChatMessage::new("user", "hi")];
@@ -2429,7 +2429,7 @@ mod tests {
         // B: root system, developer, tools, tool-call with JSON-string arguments
         // and null keys, tool result, assistant without reasoning.
         let tools: serde_json::Value = serde_json::from_str(
-            r#"[{"type":"function","function":{"name":"get_weather","description":"Get weather <caf├⌐> & more","parameters":{"type":"object","properties":{"city":{"type":"string"},"unit":{"type":"string"}},"required":["city"]}}}]"#,
+            r#"[{"type":"function","function":{"name":"get_weather","description":"Get weather <café> & more","parameters":{"type":"object","properties":{"city":{"type":"string"},"unit":{"type":"string"}},"required":["city"]}}}]"#,
         )
         .unwrap();
         let mut assistant_call = ChatMessage::new("assistant", "");
@@ -2567,7 +2567,7 @@ mod tests {
     #[test]
     fn minimax_tojson_default_is_arch_aware_and_explicit_kwargs_win() {
         let tok = tiny_tokenizer();
-        let msgs = [ChatMessage::new("user", "caf├⌐")];
+        let msgs = [ChatMessage::new("user", "café")];
         let mut opts = ChatOptions::default();
         opts.add_generation_prompt = false;
         // MiniMax bare `tojson` defaults to ensure_ascii=False (literal UTF-8).
@@ -2578,7 +2578,7 @@ mod tests {
             &opts,
         )
         .unwrap();
-        assert_eq!(rendered, "\"caf├⌐\"<mm:think>");
+        assert_eq!(rendered, "\"café\"<mm:think>");
         // Explicit kwargs still override the MiniMax default.
         let rendered = render_chat_template(
             Some("{{ messages[0].content | tojson(ensure_ascii=True) }}<mm:think>"),
@@ -2605,7 +2605,7 @@ mod tests {
             &opts,
         )
         .unwrap();
-        assert_eq!(rendered, "\"caf├⌐\"");
+        assert_eq!(rendered, "\"café\"");
     }
 
     fn tiny_tokenizer() -> Tokenizer {
