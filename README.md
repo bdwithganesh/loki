@@ -2,10 +2,8 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/loki-banner-dark.svg">
-  <img src="assets/loki-banner-light.svg" alt="LOKI — Local Optimized Kernel Inference" width="860">
+  <img src="assets/loki-banner-light.svg" alt="LOKI" width="860">
 </picture>
-
-### **L**ocal **O**ptimized **K**ernel **I**nference
 
 **One native Rust binary for GGUF, SafeTensors, PyTorch, and legacy v3 LLM inference — AVX-512 CPU + wgpu/WGSL GPU + RAM + Gen5 NVMe.**
 
@@ -19,22 +17,11 @@ No Python, Node, C++ runtime, or vendor GPU SDK.
 [![Verified: Windows 11 · RTX 4080](https://img.shields.io/badge/verified-Windows%2011%20%C2%B7%20RTX%204080-0078d4?style=flat-square)](docs/STORAGE_KINGSTON_GEN5.md)
 [![GitHub stars](https://img.shields.io/github/stars/bdwithganesh/loki?style=flat-square&label=stars)](https://github.com/bdwithganesh/loki)
 
-[What LOKI Stands For](#what-loki-stands-for) · [Highlights](#highlights) · [Models](#supported-models) · [Performance](#performance) · [Quick Start](#quick-start) · [Server](#server) · [Offloading](#full-stack-offloading) · [Architecture](#architecture) · [Documentation](#documentation) · [Roadmap](#roadmap--honest-limits)
+[Highlights](#highlights) · [Models](#supported-models) · [Performance](#performance) · [Quick Start](#quick-start) · [Server](#server) · [Offloading](#full-stack-offloading) · [Architecture](#architecture) · [Documentation](#documentation) · [Roadmap](#roadmap--honest-limits)
 
 </div>
 
 ---
-
-## What LOKI Stands For
-
-**LOKI = Local Optimized Kernel Inference.**
-
-| Letter | Word | What it means in this project |
-|---|---|---|
-| **L** | **Local** | One native binary on your machine — no Python, Node, C++ runtime, vendor GPU SDK, or cloud dependency. Runs offline on consumer hardware. |
-| **O** | **Optimized** | Hand-written AVX-512/AVX2/scalar CPU kernels, wgpu/WGSL GPU kernels, warp-per-row matrix kernels, continuous batching, and a roofline-aware memory-tier planner. |
-| **K** | **Kernel** | Self-contained inference kernels for GGUF/SafeTensors/PyTorch/legacy-v3 weights, paged KV, raw MoE experts, host-RAM LRU tiers, NVMe record packs, and overlapped IOCP I/O. |
-| **I** | **Inference** | A CLI, an OpenAI- and Anthropic-compatible HTTP server, and local-inference APIs — from single-prompt completion to multi-slot serving. |
 
 LOKI runs dense and mixture-of-experts (MoE) transformer models from **GGUF** files, split GGUF shard
 sets, Hugging Face **SafeTensors** / PyTorch `.bin` checkpoints, and canonical legacy v3
