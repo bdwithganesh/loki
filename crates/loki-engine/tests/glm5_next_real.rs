@@ -417,6 +417,7 @@ fn glm5_real_engine_rejects_deferred_options() {
             EngineOptions {
                 device: Device::Cpu,
                 moe_expert_cache_mib: Some(1024),
+                host_expert_cache_mib: None,
                 ..EngineOptions::default()
             },
         ),

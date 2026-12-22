@@ -3,6 +3,8 @@
 pub mod config;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+#[cfg(feature = "gpu")]
+mod host_cache;
 pub mod ops;
 pub mod runner;
 pub mod state;
@@ -31,11 +33,31 @@ pub struct Mimo2GpuSummary {
     pub expert_cache_slot_bytes: u64,
     pub expert_cache_bytes: u64,
     pub expert_cache_shards: u32,
+    /// Host-RAM LRU cache capacity in slots (`0` disables the host tier).
+    #[serde(default)]
+    pub host_expert_cache_slots: u32,
+    /// Host-RAM LRU cache budget bytes (`host_expert_cache_slots * slot_bytes`).
+    #[serde(default)]
+    pub host_expert_cache_bytes: u64,
+    pub host_expert_cache_slot_bytes: u64,
+    /// Effective prompt prefill chunk size in tokens (GPU batched prefill;
+    /// `1` when batched prefill is unavailable or disabled by fallback).
+    #[serde(default)]
+    pub prefill_chunk: usize,
     pub vram_budget_mib: u64,
     pub prefetch: bool,
 }
 
 pub use config::{LayerKind, Mimo2Config, Mimo2Summary};
+
+/// Default host-RAM routed-expert LRU budget for the `mimo2` GPU backend.
+pub const DEFAULT_HOST_EXPERT_CACHE_MIB: u64 = 32_768;
+/// Maximum accepted host-RAM routed-expert LRU budget (1 TiB).
+pub const MAX_HOST_EXPERT_CACHE_MIB: u64 = 1_048_576;
+/// Default prompt prefill chunk size (tokens) for batched GPU prefill.
+pub const DEFAULT_MIMO2_PREFILL_CHUNK: usize = 16;
+/// Maximum supported prompt prefill chunk size.
+pub const MAX_MIMO2_PREFILL_CHUNK: usize = 32;
 #[cfg(feature = "gpu")]
 pub use gpu::{Mimo2ExpertCacheStats, Mimo2GpuOptions, Mimo2GpuRunner, Mimo2HybridRunner};
 pub use runner::Mimo2Runner;

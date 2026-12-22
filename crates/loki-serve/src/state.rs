@@ -59,6 +59,10 @@ pub struct ServerConfig {
     /// GPU MoE expert-cache budget in MiB (`--moe-expert-cache-mib`).
     /// `None` uses remaining VRAM budget; `Some(0)` disables GPU MoE.
     pub moe_expert_cache_mib: Option<u64>,
+    /// Host-RAM routed-expert LRU cache budget in MiB
+    /// (`--host-expert-cache-mib`) for the `mimo2` GPU backend (`None` uses
+    /// 32 GiB, `Some(0)` disables the explicit host heap tier).
+    pub host_expert_cache_mib: Option<u64>,
     /// GPU MoE expert storage format (`--moe-expert-format`): `Auto` uses raw
     /// GGML blocks when supported, else packed `gpu_weights`.
     pub moe_expert_format: MoeExpertFormat,
@@ -100,6 +104,7 @@ impl ServerConfig {
             kv_pool_mib: None,
             kv_page_kib: None,
             moe_expert_cache_mib: None,
+            host_expert_cache_mib: None,
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Auto,
             max_materialize_bytes: None,
@@ -523,6 +528,7 @@ pub fn spawn_model_load(
             kv_pool_mib: state.config().kv_pool_mib,
             kv_page_kib: state.config().kv_page_kib,
             moe_expert_cache_mib: state.config().moe_expert_cache_mib,
+            host_expert_cache_mib: state.config().host_expert_cache_mib,
             moe_expert_format: state.config().moe_expert_format,
             moe_fast_path: state.config().moe_fast_path,
             max_materialize_bytes: state.config().max_materialize_bytes,

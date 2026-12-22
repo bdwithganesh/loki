@@ -394,8 +394,9 @@ Chunked prefill/grouped MoE and an optional CPU expert LRU cache are deferred.
   [`MIMO2_GPU.md`](MIMO2_GPU.md) for the implemented GPU/hybrid path); on all
   backends, NextN/MTP execution and speculative verification, paged KV, slot
   snapshots and prompt-cache directory, int8 KV, packed GPU expert formats,
-  chunked prefill/grouped MoE CPU optimization and explicit host expert cache,
-  vision/audio input (media tokens render only as template placeholders, no
+  CPU chunked prefill/grouped MoE optimization (the GPU backend implements
+  chunked prefill and an explicit host expert cache; the CPU path defers
+  those), vision/audio input (media tokens render only as template placeholders, no
   mmproj support), and Hugging Face/SafeTensors conversion for `mimo2`.
 - **Open probes**: long-context sliding-window boundary parity against other
   engines (distance 128 vs 127; HF semantics implemented, `swa_prev` configurable);

@@ -741,6 +741,7 @@ fn engine_options(max_materialize_bytes: Option<u64>) -> EngineOptions {
         kv_pool_mib: None,
         kv_page_kib: None,
         moe_expert_cache_mib: None,
+        host_expert_cache_mib: None,
         moe_expert_format: MoeExpertFormat::Auto,
         moe_fast_path: MoeFastPath::Off,
         max_materialize_bytes,

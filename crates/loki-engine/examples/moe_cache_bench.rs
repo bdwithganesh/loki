@@ -515,6 +515,7 @@ fn run() -> Result<(), String> {
                 kv_pool_mib: None,
                 kv_page_kib: None,
                 moe_expert_cache_mib: Some(cache_mib),
+                host_expert_cache_mib: None,
                 moe_expert_format: format_mode,
                 moe_fast_path: if cli.fast_path == "off" {
                     MoeFastPath::Off

@@ -910,22 +910,46 @@ single-target types and heuristic mixed recipes/fallback).
 - **GPU/hybrid (implemented):** `crates/loki-engine/src/mimo2/gpu.rs` +
   `crates/loki-engine/src/shaders/mimo2_*.wgsl` implement the full 48-layer GPU forward
   (embeddings, raw Q8_0/F32 GEMV, RMSNorm, partial RoPE, V scaling, GPU f32 KV caches/rings,
-  full/SWA GQA attention with sinks, dense SwiGLU FFN, router matvec, raw Q3_K gate/up +
-  Q4_K/Q5_K down expert kernels over an active wave buffer, output head) and a prefix-hybrid
-  mode (`--gpu-layers N` = first N GPU layers + CPU tail). Non-expert weights are uploaded to
-  VRAM (~6.5 GB reference); routed experts use a sharded VRAM LRU cache (388 slots / 4801 MiB
-  by default at ctx 128 within a 12288 MiB budget with 10% headroom) plus parallel host mmap
-  staging; `ModelInfo.mimo2_gpu` reports the layout. Options: `--device gpu|auto`,
-  `--gpu-layers all|auto|N|0`, `--vram-budget-mib`, `--moe-expert-cache-mib`,
+  full/SWA GQA attention with sinks, dense SwiGLU FFN, router matvec + GPU top-8 selection
+  `mimo2_route.wgsl`, raw Q3_K gate/up + Q4_K/Q5_K down expert kernels over an active wave
+  buffer, output head), a prefix-hybrid mode (`--gpu-layers N` = first N GPU layers + CPU tail),
+  fused RoPE+KV store (`mimo2_rope_kv.wgsl`), and batched chunked prompt prefill (default
+  16-token chunks, `Mimo2GpuOptions::prefill_chunk` 1..=32; batched GEMV/attention/SwiGLU/
+  embedding/combine kernels, causal masks, SWA chunk-temp K/V committed to rings after
+  attention, grouped raw-expert token waves over union-of-experts active buffer; sequential
+  fallback for F32-expert fixtures, chunk 1, or tight budget/binding limits). Non-expert
+  weights are uploaded to VRAM (~6.5 GB reference); routed experts use a sharded VRAM LRU cache
+  (roughly 379 slots / ~4690 MiB by default at ctx 128 within a 12288 MiB budget with 10%
+  headroom after the doubled 16-slot active wave and batch scratch reservation; previously 388
+  slots / 4801 MiB), an explicit host-RAM packed-expert LRU cache (`--host-expert-cache-mib`,
+  default 32 GiB, fallible heap slots, background read-ahead worker) with parallel host mmap
+  staging fallback; `ModelInfo.mimo2_gpu` reports layout, host cache and effective
+  `prefill_chunk`. Options: `--device gpu|auto`, `--gpu-layers all|auto|N|0`,
+  `--vram-budget-mib`, `--moe-expert-cache-mib`, `--host-expert-cache-mib`,
   `--moe-expert-format auto|raw`, `--moe-fast-path auto|off`; packed formats, int8 KV,
   speculative/MTP, paged KV, snapshots/vision remain rejected. Parity: synthetic GPU vs CPU
-  2.68e-7 (tiny F32) / 4.47e-8 (quantized) max abs logits with bit-identical repeats; real
-  single-token GPU vs CPU cosine 0.9999999995 (max diff 7.95e-4); greedy France returns `Paris`
-  on full GPU, auto layers and hybrid 47. Measured RTX 4080 (151.6 GB file): load 3.3-9.5 s,
-  21-token prompt prefill 15.5-19.8 s warm / 33-44 s first-touch, decode CLI ~1.0 tok/s
-  (`--ignore-eos --max-tokens 5`) and 0.55-0.95 s/token in warm loops vs the recorded CPU
-  136.9 s cold prefill / ~0.2 tok/s. Full coverage, option validation, limits and measurement
-  labels: [docs/MIMO2_GPU.md](MIMO2_GPU.md).
+  2.68e-7 (tiny F32) / 4.47e-8 (quantized) max abs logits with bit-identical repeats; batched
+  prefill vs sequential GPU 1.49e-8 (CPU 2.98e-8; hybrid batch 0.0; F32-dense batch 7.45e-9)
+  across 24-token multi-chunk ring-wrap/rewind tests; GPU route selection ties/bias parity and
+  host cache bit-exact hit/LRU/prefetch tests; real single-token GPU vs CPU cosine
+  0.9999999995 (max diff 7.95e-4); greedy France returned `Paris` on full GPU, auto layers and
+  hybrid 47. Previous-pass RTX 4080 measurements on the 151.6 GB file (not re-run in pass 2
+  because the checkpoint was externally removed): load 3.3-9.5 s, 21-token prompt prefill
+  15.5-19.8 s warm / 33-44 s first-touch, decode CLI ~1.0 tok/s (`--ignore-eos --max-tokens 5`)
+  and 0.55-0.95 s/token in warm loops vs the recorded CPU 136.9 s cold prefill / ~0.2 tok/s.
+  Pass-2 synthetic 32-token microbench: release test binary sequential 14.45 ms (2,215 tok/s)
+  vs batched-16 1.95 ms (16,430 tok/s) = 7.42x (debug test binary 7.6-8.1x; max logit diff
+  1.49e-8). Full coverage, option validation, limits and
+  measurement labels: [docs/MIMO2_GPU.md](MIMO2_GPU.md).
+- **Pass-2 verification (merged master `e09a119`, branch `feat/mimo2-gpu-perf`):** `cargo fmt
+  --all -- --check` clean; `cargo check --workspace --all-targets` and `cargo check -p
+  loki-engine --features fixtures --all-targets` zero warnings; `cargo check -p loki-engine
+  --no-default-features --all-targets` zero warnings; `cargo test --workspace` = **982
+  unit/integration + 2 doctests = 984 passed, 0 failed, 2 ignored helpers** (RTX 4080 zero GPU
+  skips); no-adapter run passes the same 984 with 135 skip lines; release `loki-cli` +
+  `loki-engine --features fixtures --examples` builds succeed; dense/paged RTX regression
+  hashes unchanged (`0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30` /
+  `6545d742cf22510b7f176cc045175df25cdbaf4b67e0d4d6fe15d7b2c62da5d8`).
 - **Implemented (CPU):** `Mimo2Config::from_gguf` + `validate_tensors` (32 required keys: 22 `mimo2.*`
   architecture keys, 8 tokenizer keys, `general.architecture`/`general.type`; optional
   `general.name`/`file_type`/`quantization_version` and optional
