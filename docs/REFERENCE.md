@@ -667,7 +667,7 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   `UnsupportedFeature` errors. Measured RTX 4080 release (same-session before/after): warm France
   prefill **~58 tok/s** (597-600 ms vs 874-890 ms baseline, ~32% faster), warm France decode
   **~37 tok/s** (26.6-27.0 ms vs 28.5-30.0 ms baseline), Eiffel prefill ~23-25 tok/s (~22% faster),
-  15-token Eiffel decode ~20.6 tok/s (~unchanged, miss/upload-bound) with identical greedy tokens
+  15-token Eiffel decode ~20.6 tok/s uncontended (one contended 14.3 tok/s; overlapping/unchanged, miss/upload-bound) with identical greedy tokens
   (run range; shared-GPU caveat); details and remaining TODOs in
   [docs/QWEN4EXP_GPU.md](QWEN4EXP_GPU.md).
   Canonical Qwen4 legacy v3 `.ninfer` containers load directly through `loki-formats` into the
