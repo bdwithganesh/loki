@@ -58,6 +58,9 @@ impl LayerKv {
 #[derive(Debug, Clone)]
 pub struct SlotState {
     pub layers: Vec<LayerKv>,
+    /// First decoder layer owned by this state (0 for the full CPU runner;
+    /// the CPU tail of a hybrid runner owns only `layer_start..n_layer`).
+    pub layer_start: usize,
     /// Next position to generate; number of tokens currently in the KV cache.
     pub pos: usize,
     /// Highest position ever written plus one since the last reset. Rewinds
@@ -68,11 +71,25 @@ pub struct SlotState {
 
 impl SlotState {
     pub fn new(cfg: &MuseGlimmerConfig, capacity: usize) -> Self {
-        let layers = (0..cfg.n_layer)
+        Self::new_range(cfg, capacity, 0, cfg.n_layer)
+    }
+
+    /// Allocate state only for layers `start_layer..end_layer` (used by hybrid
+    /// runners so the CPU tail owns only its own layers).
+    pub fn new_range(
+        cfg: &MuseGlimmerConfig,
+        capacity: usize,
+        start_layer: usize,
+        end_layer: usize,
+    ) -> Self {
+        let start = start_layer.min(cfg.n_layer);
+        let end = end_layer.min(cfg.n_layer).max(start);
+        let layers = (start..end)
             .map(|layer| LayerKv::new(cfg, layer, capacity))
             .collect();
         Self {
             layers,
+            layer_start: start,
             pos: 0,
             high_water: 0,
         }
@@ -80,7 +97,10 @@ impl SlotState {
 
     /// Store `k`/`v` for `(pos, layer_idx)` in the proper table/ring row.
     pub fn store(&mut self, pos: usize, layer_idx: usize, k: &[f32], v: &[f32]) {
-        let layer = &mut self.layers[layer_idx];
+        let local = layer_idx
+            .checked_sub(self.layer_start)
+            .expect("muse-glimmer layer index below state layer_start");
+        let layer = &mut self.layers[local];
         let kv_dim = k.len();
         debug_assert_eq!(v.len(), kv_dim);
         debug_assert!(!layer.sliding || layer.ring_len > 0);
@@ -106,9 +126,22 @@ impl SlotState {
 
     /// Exact resident KV bytes for `capacity` positions (one slot).
     pub fn byte_size(cfg: &MuseGlimmerConfig, capacity: usize) -> usize {
+        Self::byte_size_range(cfg, capacity, 0, cfg.n_layer)
+    }
+
+    /// Exact resident KV bytes for layers `start_layer..end_layer` at
+    /// `capacity` positions (one slot).
+    pub fn byte_size_range(
+        cfg: &MuseGlimmerConfig,
+        capacity: usize,
+        start_layer: usize,
+        end_layer: usize,
+    ) -> usize {
         let kv_dim = cfg.kv_dim();
         let per_value = std::mem::size_of::<f32>();
-        (0..cfg.n_layer).fold(0usize, |acc, layer| {
+        let start = start_layer.min(cfg.n_layer);
+        let end = end_layer.min(cfg.n_layer).max(start);
+        (start..end).fold(0usize, |acc, layer| {
             let ring_len = if cfg.sliding[layer] {
                 capacity.min(cfg.sliding_window.saturating_add(RING_MARGIN))
             } else {
@@ -130,7 +163,8 @@ impl SlotState {
     /// refused when any sliding layer would need a position older than its
     /// retained ring (`high_water - ring_len > pos - (window - 1)`). On success
     /// `pos` is updated; later stores overwrite the rewound ring rows.
-    pub fn rewind(&mut self, pos: usize) -> Result<(), EngineError> {
+    /// Validate a rewind to `pos` without mutating the state.
+    pub fn check_rewind(&self, pos: usize) -> Result<(), EngineError> {
         let current = self.pos;
         let high_water = self.high_water;
         if pos > current {
@@ -138,11 +172,7 @@ impl SlotState {
                 "muse-glimmer rewind position {pos} exceeds current position {current}"
             )));
         }
-        if pos == current {
-            return Ok(());
-        }
-        if pos == 0 {
-            self.reset();
+        if pos == current || pos == 0 {
             return Ok(());
         }
         for layer in &self.layers {
@@ -156,6 +186,19 @@ impl SlotState {
                     "muse-glimmer rewind exceeds retained sliding window".into(),
                 ));
             }
+        }
+        Ok(())
+    }
+
+    pub fn rewind(&mut self, pos: usize) -> Result<(), EngineError> {
+        self.check_rewind(pos)?;
+        let current = self.pos;
+        if pos == current {
+            return Ok(());
+        }
+        if pos == 0 {
+            self.reset();
+            return Ok(());
         }
         self.pos = pos;
         Ok(())

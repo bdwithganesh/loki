@@ -7,11 +7,15 @@
 //! are deferred and rejected by the engine loader.
 
 pub mod config;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod ops;
 pub mod runner;
 pub mod state;
 
-pub use config::{MuseGlimmerConfig, MuseGlimmerSummary};
+pub use config::{MuseGlimmerConfig, MuseGlimmerGpuSummary, MuseGlimmerSummary};
+#[cfg(feature = "gpu")]
+pub use gpu::{MuseGlimmerGpuRunner, MuseGlimmerHybridRunner};
 pub use runner::MuseGlimmerRunner;
 
 pub const MUSE_GLIMMER_ARCH: &str = "muse-glimmer";

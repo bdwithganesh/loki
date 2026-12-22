@@ -15,6 +15,8 @@ use loki_engine::config::{Device, GpuLayers, GpuWeightFormat, KvCacheType, MoeEx
 use loki_engine::generate::{Engine, EngineOptions, FinishReason, GenerateRequest};
 use loki_engine::muse_glimmer::config::{MuseGlimmerConfig, POST_NORM_EPS};
 use loki_engine::muse_glimmer::runner::MuseGlimmerRunner;
+#[cfg(feature = "gpu")]
+use loki_engine::muse_glimmer::{MuseGlimmerGpuRunner, MuseGlimmerHybridRunner};
 use loki_engine::sampler::SamplingParams;
 use loki_engine::EngineError;
 use loki_gguf::{GgmlType, GgufBuilder, GgufFile, Value as GgufValue};
@@ -321,6 +323,107 @@ fn tiny_runner(spec: &TinySpec, capacity: usize) -> MuseGlimmerRunner {
     let gguf = Arc::new(tiny_gguf(spec));
     let cfg = MuseGlimmerConfig::from_gguf(&gguf).expect("tiny config");
     MuseGlimmerRunner::new(gguf, cfg, capacity).expect("tiny runner")
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic quantized tiny fixture (IQ4_XS / Q5_K / Q6_K / F32 kernels)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "gpu")]
+fn quant_spec() -> TinySpec {
+    TinySpec {
+        name: "tiny-muse-glimmer-quant",
+        n_vocab: 64,
+        n_embd: 256,
+        n_ff: 512,
+        n_layer: 4,
+        n_head: 2,
+        n_head_kv: 1,
+        head_dim: 128,
+        context_length: 128,
+        sliding_window: 4,
+        sliding: vec![true, true, true, false],
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn default_quant_type(name: &str, layer: usize) -> GgmlType {
+    if name.ends_with("norm.weight") {
+        GgmlType::F32
+    } else if name == "token_embd.weight" {
+        GgmlType::IQ4_XS
+    } else if name == "output.weight" {
+        GgmlType::Q6_K
+    } else {
+        match layer % 4 {
+            0 => GgmlType::IQ4_XS,
+            1 => GgmlType::Q5_K,
+            2 => GgmlType::Q6_K,
+            _ => GgmlType::F32,
+        }
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn quant_gguf_bytes_with(
+    spec: &TinySpec,
+    embed_ty: GgmlType,
+    head_ty: GgmlType,
+    mut matrix_type: impl FnMut(&str, usize) -> GgmlType,
+) -> Vec<u8> {
+    let mut b = GgufBuilder::new();
+    add_tiny_metadata(&mut b, spec);
+    for (name, dims) in tensor_specs(spec) {
+        let layer = name
+            .strip_prefix("blk.")
+            .and_then(|rest| rest.split('.').next())
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let ty = if name.ends_with("norm.weight") {
+            GgmlType::F32
+        } else if name == "token_embd.weight" {
+            embed_ty
+        } else if name == "output.weight" {
+            head_ty
+        } else {
+            matrix_type(&name, layer)
+        };
+        let values = tensor_values(&name, &dims);
+        let bytes = if ty == GgmlType::F32 {
+            let mut out = Vec::with_capacity(values.len() * 4);
+            for v in values {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        } else {
+            loki_gguf::quant_convert::encode_f32(&values, ty)
+                .unwrap_or_else(|e| panic!("encode {name} as {ty:?}: {e}"))
+        };
+        b.add_tensor(&name, &dims, ty, bytes);
+    }
+    b.build().unwrap()
+}
+
+#[cfg(feature = "gpu")]
+fn quant_gguf_bytes(spec: &TinySpec) -> Vec<u8> {
+    quant_gguf_bytes_with(spec, GgmlType::IQ4_XS, GgmlType::Q6_K, default_quant_type)
+}
+
+#[cfg(feature = "gpu")]
+fn is_gpu_unavailable(err: &EngineError) -> bool {
+    let msg = err.to_string();
+    msg.contains("no suitable GPU adapter")
+        || msg.contains("request_device failed")
+        || msg.contains("GPU support is not compiled")
+}
+
+#[cfg(feature = "gpu")]
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max)
 }
 
 fn argmax(logits: &[f32]) -> u32 {
@@ -966,6 +1069,7 @@ fn engine_prompt_cache_chained_rewind_uses_high_water() {
         &file.path,
         EngineOptions {
             context_size: Some(128),
+            device: Device::Cpu,
             prompt_cache: true,
             ..EngineOptions::default()
         },
@@ -975,6 +1079,7 @@ fn engine_prompt_cache_chained_rewind_uses_high_water() {
         &file.path,
         EngineOptions {
             context_size: Some(128),
+            device: Device::Cpu,
             prompt_cache: false,
             ..EngineOptions::default()
         },
@@ -1079,6 +1184,7 @@ fn engine_load_options_generation_and_prompt_cache_fallback() {
 
     let base = EngineOptions {
         context_size: Some(128),
+        device: Device::Cpu,
         prompt_cache: false,
         ..EngineOptions::default()
     };
@@ -1186,13 +1292,12 @@ fn engine_load_options_generation_and_prompt_cache_fallback() {
 
     // Explicit GPU / unsupported feature options are rejected clearly.
     let rejects: Vec<(&str, Box<dyn Fn(&mut EngineOptions)>)> = vec![
-        ("device gpu", Box::new(|o| o.device = Device::Gpu)),
         (
-            "gpu_layers fixed 1",
+            "cpu backend with gpu_layers fixed 1",
             Box::new(|o| o.gpu_layers = GpuLayers::Fixed(1)),
         ),
         (
-            "gpu_layers auto",
+            "cpu backend with gpu_layers auto",
             Box::new(|o| o.gpu_layers = GpuLayers::Auto),
         ),
         ("kv_type int8", Box::new(|o| o.kv_type = KvCacheType::Int8)),
@@ -1243,12 +1348,35 @@ fn engine_load_options_generation_and_prompt_cache_fallback() {
             other => panic!("{label}: expected UnsupportedFeature, got {other:?}"),
         }
     }
-    // Device::Auto with the default implicit All gpu-layers resolves to CPU.
+    // Device::Auto with the default implicit All gpu-layers selects the GPU
+    // runner when an adapter is present and falls back to CPU only when no
+    // adapter is available.
     let mut auto = base.clone();
     auto.device = Device::Auto;
     auto.gpu_layers = GpuLayers::All;
-    let auto_engine = Engine::load(&file.path, auto).expect("auto loads on cpu");
-    assert_eq!(auto_engine.info().backend, "cpu (muse-glimmer)");
+    let auto_engine = Engine::load(&file.path, auto).expect("auto loads");
+    let auto_backend = auto_engine.info().backend.clone();
+    if auto_backend.starts_with("gpu (muse-glimmer") {
+        let summary = auto_engine
+            .info()
+            .muse_glimmer
+            .as_ref()
+            .and_then(|s| s.gpu.clone())
+            .expect("GPU summary on auto GPU path");
+        assert_eq!(summary.backend, "gpu");
+        assert_eq!(summary.gpu_layers, 8);
+        assert_eq!(summary.cpu_layers, 0);
+        assert!(summary.output_head_on_gpu);
+        // GPU full-stack greedy parity on the tiny F32 fixture.
+        let (gpu_tokens, gpu_reason) = run_greedy(&auto_engine, &prompt, golden_greedy.len());
+        assert_eq!(gpu_tokens, golden_greedy);
+        assert_eq!(gpu_reason, FinishReason::Length);
+    } else {
+        assert_eq!(
+            auto_backend,
+            "cpu (muse-glimmer; auto: no GPU adapter available)"
+        );
+    }
 
     // Slot snapshots are explicitly unsupported on the CPU backend.
     let snap = temp_gguf(b"", "snapshot");
@@ -1256,6 +1384,7 @@ fn engine_load_options_generation_and_prompt_cache_fallback() {
         &file.path,
         EngineOptions {
             context_size: Some(128),
+            device: Device::Cpu,
             prompt_cache: true,
             ..EngineOptions::default()
         },
@@ -1284,6 +1413,7 @@ fn engine_load_options_generation_and_prompt_cache_fallback() {
         &file.path,
         EngineOptions {
             context_size: Some(128),
+            device: Device::Cpu,
             prompt_cache: true,
             ..EngineOptions::default()
         },
@@ -1298,6 +1428,629 @@ fn engine_load_options_generation_and_prompt_cache_fallback() {
     let (fresh_far_out, fresh_far_reason) = run_greedy(&fresh, &far_prompt, 6);
     assert_eq!(cached_far_out, fresh_far_out);
     assert_eq!(cached_far_reason, fresh_far_reason);
+}
+
+// ---------------------------------------------------------------------------
+// GPU/hybrid synthetic tests (skipped cleanly when no GPU adapter exists)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_f32_tiny_parity_engine_multislot_and_options() {
+    let spec = TinySpec::main();
+    let goldens: serde_json::Value = serde_json::from_str(TINY_GOLDENS).unwrap();
+    let prompt = json_u32s(&goldens["main"]["cases"]["prompt"]["prompt"]);
+    let golden_greedy = json_u32s(&goldens["main"]["cases"]["prompt"]["greedy"]);
+    let gguf = Arc::new(tiny_gguf(&spec));
+    let cfg = MuseGlimmerConfig::from_gguf(&gguf).unwrap();
+    let mut gpu =
+        match MuseGlimmerGpuRunner::new(Arc::clone(&gguf), cfg.clone(), 128, spec.n_layer, None) {
+            Ok(r) => r,
+            Err(e) if is_gpu_unavailable(&e) => {
+                eprintln!("skipping gpu_f32_tiny_parity_engine_multislot_and_options: {e}");
+                return;
+            }
+            Err(e) => panic!("tiny GPU runner init failed: {e}"),
+        };
+    let summary = gpu.summary();
+    assert_eq!(summary.backend, "gpu");
+    assert_eq!(summary.gpu_layers, spec.n_layer);
+    assert_eq!(summary.cpu_layers, 0);
+    assert!(summary.output_head_on_gpu);
+    assert_eq!(summary.kv_bytes_gpu_total, summary.kv_bytes_gpu);
+    assert_eq!(summary.kv_bytes_cpu, 0);
+    assert_eq!(summary.kv_bytes_total_per_slot, spec.state_bytes(128));
+    assert_eq!(gpu.kv_bytes(), spec.state_bytes(128));
+    assert_eq!(gpu.kv_bytes_at(128), spec.state_bytes(128));
+
+    // CPU reference on the short golden prompt.
+    let mut cpu = tiny_runner(&spec, 128);
+    let mut cpu_steps = Vec::new();
+    let mut gpu_steps = Vec::new();
+    for (pos, &token) in prompt.iter().enumerate() {
+        cpu_steps.push(cpu.forward_token(token, pos).unwrap().to_vec());
+        gpu_steps.push(gpu.forward_token(token, pos).unwrap().to_vec());
+    }
+    let mut max_diff = 0.0f32;
+    for (pos, (cpu_row, gpu_row)) in cpu_steps.iter().zip(gpu_steps.iter()).enumerate() {
+        let d = max_abs_diff(cpu_row, gpu_row);
+        max_diff = max_diff.max(d);
+        assert_eq!(argmax(cpu_row), argmax(gpu_row), "argmax at pos {pos}");
+        assert!(gpu_row.iter().all(|v| v.is_finite()));
+    }
+    eprintln!("muse tiny GPU F32 max abs logit diff vs CPU: {max_diff:e}");
+    assert!(max_diff < 5e-3, "tiny GPU F32 parity diff {max_diff}");
+
+    // GPU prefill_batch, reset and repeated runs are bitwise deterministic.
+    gpu.reset();
+    let batch = gpu.prefill_batch(&prompt, 0, true).unwrap().unwrap();
+    let last = gpu_steps.last().unwrap();
+    assert_eq!(
+        batch.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        last.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "GPU prefill_batch must equal sequential forward bit-for-bit"
+    );
+    let batch_bits: Vec<u32> = batch.iter().map(|v| v.to_bits()).collect();
+    gpu.reset();
+    let again = gpu.prefill_batch(&prompt, 0, true).unwrap().unwrap();
+    assert_eq!(
+        again.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        batch_bits,
+        "GPU output must be deterministic"
+    );
+
+    // Hybrid prefix parity across every split point, including the full KV
+    // accounting formula (GPU prefix + CPU tail == CPU full state bytes).
+    for split in 1..spec.n_layer {
+        let mut hybrid =
+            MuseGlimmerHybridRunner::new(Arc::clone(&gguf), cfg.clone(), 128, split, None)
+                .expect("hybrid runner");
+        let hsummary = hybrid.summary();
+        assert_eq!(hsummary.backend, "hybrid");
+        assert_eq!(hsummary.gpu_layers, split);
+        assert_eq!(hsummary.cpu_layers, spec.n_layer - split);
+        assert!(!hsummary.output_head_on_gpu);
+        assert_eq!(hsummary.kv_bytes_total_per_slot, spec.state_bytes(128));
+        assert_eq!(hybrid.kv_bytes(), spec.state_bytes(128));
+        assert_eq!(
+            hybrid.gpu_kv_bytes_at(128) + hybrid.cpu_kv_bytes_at(128),
+            spec.state_bytes(128)
+        );
+        let last_cpu = cpu_steps.last().unwrap();
+        let got = hybrid.prefill_batch(&prompt, 0, true).unwrap().unwrap();
+        let d = max_abs_diff(&got, last_cpu);
+        assert!(
+            d < 5e-3,
+            "hybrid split {split} max abs diff {d} (argmax {} vs {})",
+            argmax(&got),
+            argmax(last_cpu)
+        );
+        assert_eq!(argmax(&got), argmax(last_cpu), "hybrid split {split}");
+    }
+
+    // Engine integration: fixed hybrid, full GPU, auto planner, CPU path, and
+    // two concurrent slots sharing one GPU context.
+    let file = temp_gguf(&tiny_gguf_bytes(&spec), "gpu-engine");
+    let hybrid_engine = Engine::load(
+        &file.path,
+        EngineOptions {
+            context_size: Some(128),
+            device: Device::Gpu,
+            max_slots: 2,
+            gpu_layers: GpuLayers::Fixed(3),
+            prompt_cache: false,
+            ..EngineOptions::default()
+        },
+    )
+    .expect("load hybrid engine");
+    let hinfo = hybrid_engine.info();
+    assert!(
+        hinfo.backend.starts_with("hybrid (muse-glimmer,"),
+        "{}",
+        hinfo.backend
+    );
+    assert_eq!(hinfo.kv_type, "f32");
+    assert_eq!(hinfo.kv_cache_bytes, spec.state_bytes(128));
+    assert_eq!(
+        hybrid_engine.kv_cache_bytes_at(128, KvCacheType::F16),
+        Some(spec.state_bytes(128))
+    );
+    let hsum = hinfo
+        .muse_glimmer
+        .as_ref()
+        .and_then(|s| s.gpu.as_ref())
+        .expect("hybrid GPU summary");
+    assert_eq!(hsum.backend, "hybrid");
+    assert_eq!(hsum.gpu_layers, 3);
+    assert_eq!(hsum.cpu_layers, 5);
+    assert_eq!(hsum.slots, 2);
+    assert_eq!(hsum.kv_bytes_gpu_total, hsum.kv_bytes_gpu * 2);
+    assert_eq!(hsum.kv_bytes_cpu, spec.state_bytes(128) - hsum.kv_bytes_gpu);
+    assert_eq!(hsum.kv_bytes_total_per_slot, spec.state_bytes(128));
+    assert!(hsum.embedding_on_gpu);
+    assert!(!hsum.output_head_on_gpu);
+    assert!(hsum.dense_weight_bytes > 0);
+    assert!(hsum.scratch_vram_bytes_per_slot > 0);
+    assert!(!hsum.gpu_ops.is_empty() && !hsum.cpu_ops.is_empty());
+    let (ref_tokens, ref_reason) = run_greedy(&hybrid_engine, &prompt, golden_greedy.len());
+    assert_eq!(ref_tokens, golden_greedy);
+    assert_eq!(ref_reason, FinishReason::Length);
+
+    // Concurrent multi-slot requests on the shared GPU context must produce
+    // identical tokens (locks through submit, per-slot KV/scratch/bind groups).
+    let barrier = std::sync::Barrier::new(2);
+    let (t1, t2) = std::thread::scope(|scope| {
+        let engine = &hybrid_engine;
+        let prompt = &prompt;
+        let barrier = &barrier;
+        let steps = golden_greedy.len();
+        let h1 = scope.spawn(move || {
+            barrier.wait();
+            run_greedy(engine, prompt, steps)
+        });
+        let h2 = scope.spawn(move || {
+            barrier.wait();
+            run_greedy(engine, prompt, steps)
+        });
+        (h1.join().unwrap(), h2.join().unwrap())
+    });
+    assert_eq!(t1, (golden_greedy.clone(), FinishReason::Length));
+    assert_eq!(t2, (golden_greedy.clone(), FinishReason::Length));
+
+    let full_engine = Engine::load(
+        &file.path,
+        EngineOptions {
+            context_size: Some(128),
+            device: Device::Gpu,
+            gpu_layers: GpuLayers::All,
+            prompt_cache: false,
+            ..EngineOptions::default()
+        },
+    )
+    .expect("load full GPU engine");
+    let finfo = full_engine.info();
+    assert!(
+        finfo.backend.starts_with("gpu (muse-glimmer,"),
+        "{}",
+        finfo.backend
+    );
+    let fsum = finfo
+        .muse_glimmer
+        .as_ref()
+        .and_then(|s| s.gpu.as_ref())
+        .expect("full GPU summary");
+    assert_eq!(fsum.backend, "gpu");
+    assert_eq!(fsum.gpu_layers, spec.n_layer);
+    assert_eq!(fsum.cpu_layers, 0);
+    assert_eq!(fsum.kv_bytes_cpu, 0);
+    assert_eq!(fsum.kv_bytes_total_per_slot, spec.state_bytes(128));
+    assert!(fsum.output_head_on_gpu);
+    let (full_tokens, full_reason) = run_greedy(&full_engine, &prompt, golden_greedy.len());
+    assert_eq!(full_tokens, golden_greedy);
+    assert_eq!(full_reason, FinishReason::Length);
+
+    let auto_engine = Engine::load(
+        &file.path,
+        EngineOptions {
+            context_size: Some(128),
+            device: Device::Auto,
+            gpu_layers: GpuLayers::Auto,
+            prompt_cache: false,
+            ..EngineOptions::default()
+        },
+    )
+    .expect("load auto GPU engine");
+    let asum = auto_engine
+        .info()
+        .muse_glimmer
+        .as_ref()
+        .and_then(|s| s.gpu.as_ref())
+        .expect("auto GPU summary");
+    assert_eq!(
+        asum.gpu_layers, spec.n_layer,
+        "tiny model fits fully in default budget"
+    );
+
+    let cpu_engine = Engine::load(
+        &file.path,
+        EngineOptions {
+            context_size: Some(128),
+            device: Device::Cpu,
+            prompt_cache: false,
+            ..EngineOptions::default()
+        },
+    )
+    .expect("load CPU engine");
+    assert_eq!(cpu_engine.info().backend, "cpu (muse-glimmer)");
+    assert!(cpu_engine
+        .info()
+        .muse_glimmer
+        .as_ref()
+        .and_then(|s| s.gpu.as_ref())
+        .is_none());
+
+    // Option/budget rejections on the GPU path (not CPU fallbacks).
+    for (label, mutate) in [
+        (
+            "vram budget 0",
+            Box::new(|o: &mut EngineOptions| o.vram_budget_mib = Some(0))
+                as Box<dyn Fn(&mut EngineOptions)>,
+        ),
+        (
+            "vram budget tiny",
+            Box::new(|o: &mut EngineOptions| o.vram_budget_mib = Some(1)),
+        ),
+        (
+            "gpu layers too large",
+            Box::new(|o: &mut EngineOptions| o.gpu_layers = GpuLayers::Fixed(spec.n_layer + 1)),
+        ),
+    ] {
+        let mut opts = EngineOptions {
+            context_size: Some(128),
+            device: Device::Gpu,
+            prompt_cache: false,
+            ..EngineOptions::default()
+        };
+        mutate(&mut opts);
+        let err = Engine::load(&file.path, opts).err().expect(label);
+        assert!(
+            err.to_string().contains("muse-glimmer")
+                || err.to_string().contains("VRAM budget")
+                || err.to_string().contains("positive"),
+            "{label}: {err}"
+        );
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_f32_tiny_ring_wrap_rewind_full_and_hybrid() {
+    let spec = TinySpec::main();
+    let goldens: serde_json::Value = serde_json::from_str(TINY_GOLDENS).unwrap();
+    let long_prompt = json_u32s(&goldens["main"]["cases"]["long"]["prompt"]);
+    assert_eq!(long_prompt.len(), 80);
+    let gguf = Arc::new(tiny_gguf(&spec));
+    let cfg = MuseGlimmerConfig::from_gguf(&gguf).unwrap();
+    let mut gpu =
+        match MuseGlimmerGpuRunner::new(Arc::clone(&gguf), cfg.clone(), 128, spec.n_layer, None) {
+            Ok(r) => r,
+            Err(e) if is_gpu_unavailable(&e) => {
+                eprintln!("skipping gpu_f32_tiny_ring_wrap_rewind_full_and_hybrid: {e}");
+                return;
+            }
+            Err(e) => panic!("full GPU init failed: {e}"),
+        };
+    let mut originals = Vec::new();
+    for (pos, &token) in long_prompt.iter().enumerate() {
+        let logits = gpu.forward_token(token, pos).unwrap().to_vec();
+        if pos >= 60 {
+            originals.push((pos, logits));
+        }
+    }
+    assert_eq!(gpu.position(), 80);
+    // capacity 128, window 4 + margin 64 -> ring_len 68; avail_start 12.
+    let err = gpu.rewind(14).unwrap_err();
+    assert!(matches!(err, EngineError::UnsupportedFeature(_)), "{err:?}");
+    assert_eq!(gpu.position(), 80, "refused rewind keeps position");
+    assert!(gpu.rewind(20).is_ok());
+    assert_eq!(gpu.position(), 20);
+    for pos in 20..long_prompt.len() {
+        let logits = gpu.forward_token(long_prompt[pos], pos).unwrap().to_vec();
+        if let Some((_, want)) = originals.iter().find(|(p, _)| *p == pos) {
+            assert_eq!(
+                logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "full GPU rewind replay differs at pos {pos}"
+            );
+        }
+    }
+    assert!(gpu.rewind(15).is_ok());
+    assert!(matches!(gpu.rewind(81), Err(EngineError::Inference(_))));
+    assert!(gpu.rewind(0).is_ok());
+    assert_eq!(gpu.position(), 0);
+
+    // Hybrid split 3 wraps the same sliding rings; the GPU prefix and CPU tail
+    // must refuse/replay identically and reproduce the original final logits.
+    let mut hybrid = MuseGlimmerHybridRunner::new(Arc::clone(&gguf), cfg.clone(), 128, 3, None)
+        .expect("hybrid runner");
+    for (pos, &token) in long_prompt.iter().enumerate() {
+        hybrid.forward_token(token, pos).unwrap();
+    }
+    let want_last = hybrid.logits().to_vec();
+    assert_eq!(hybrid.position(), 80);
+    let err = hybrid.rewind(14).unwrap_err();
+    assert!(matches!(err, EngineError::UnsupportedFeature(_)), "{err:?}");
+    assert_eq!(hybrid.position(), 80);
+    assert!(hybrid.rewind(20).is_ok());
+    for pos in 20..long_prompt.len() {
+        hybrid.forward_token(long_prompt[pos], pos).unwrap();
+    }
+    assert_eq!(
+        hybrid
+            .logits()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        want_last.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "hybrid rewind replay final logits must be bitwise identical"
+    );
+    assert!(hybrid.rewind(0).is_ok());
+    assert_eq!(hybrid.position(), 0);
+
+    // Engine prompt-cache far-rewind fallback on the hybrid GPU+CPU path:
+    // the bounded sliding rings refuse the stale prefix and the engine falls
+    // back to a full prefill matching a fresh engine.
+    let file = temp_gguf(&tiny_gguf_bytes(&spec), "gpu-cache");
+    let cached = Engine::load(
+        &file.path,
+        EngineOptions {
+            context_size: Some(128),
+            device: Device::Gpu,
+            gpu_layers: GpuLayers::Fixed(3),
+            prompt_cache: true,
+            ..EngineOptions::default()
+        },
+    )
+    .expect("load cached hybrid engine");
+    let fresh = Engine::load(
+        &file.path,
+        EngineOptions {
+            context_size: Some(128),
+            device: Device::Gpu,
+            gpu_layers: GpuLayers::Fixed(3),
+            prompt_cache: false,
+            ..EngineOptions::default()
+        },
+    )
+    .expect("load fresh hybrid engine");
+    let run_one = |engine: &Engine, prompt: &[u32]| {
+        let mut params = SamplingParams::greedy(2);
+        params.ignore_eos = true;
+        let mut req = GenerateRequest::new("", params);
+        req.prompt_tokens = Some(prompt.to_vec());
+        engine.generate_text(&req).expect("hybrid generate")
+    };
+    let a = run_one(&cached, &long_prompt);
+    assert_eq!(a.stats.cached_prompt_tokens, 0);
+    let mut far_prompt = long_prompt[..15].to_vec();
+    far_prompt.extend((0..15).map(|i| ((i * 7 + 11) % 64) as u32));
+    let cached_far = run_one(&cached, &far_prompt);
+    let fresh_far = run_one(&fresh, &far_prompt);
+    assert_eq!(
+        cached_far.stats.cached_prompt_tokens, 0,
+        "stale sliding-ring rewind must fall back to a full prefill"
+    );
+    assert_eq!(cached_far.tokens, fresh_far.tokens);
+    assert_eq!(cached_far.finish_reason, fresh_far.finish_reason);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_quantized_synthetic_parity_all_kernels() {
+    let spec = quant_spec();
+    let bytes = quant_gguf_bytes(&spec);
+    let gguf = Arc::new(GgufFile::from_bytes(bytes).unwrap());
+    let cfg = MuseGlimmerConfig::from_gguf(&gguf).unwrap();
+    cfg.validate_tensors(&gguf).expect("quant inventory valid");
+    let tokens = [5u32, 12, 19, 26, 33, 40, 47, 54];
+    let mut cpu = MuseGlimmerRunner::new(Arc::clone(&gguf), cfg.clone(), 128).unwrap();
+    let mut cpu_steps = Vec::new();
+    for (pos, &token) in tokens.iter().enumerate() {
+        cpu_steps.push(cpu.forward_token(token, pos).unwrap().to_vec());
+    }
+    let mut gpu =
+        match MuseGlimmerGpuRunner::new(Arc::clone(&gguf), cfg.clone(), 128, spec.n_layer, None) {
+            Ok(r) => r,
+            Err(e) if is_gpu_unavailable(&e) => {
+                eprintln!("skipping gpu_quantized_synthetic_parity_all_kernels: {e}");
+                return;
+            }
+            Err(e) => panic!("quantized GPU runner init failed: {e}"),
+        };
+    let mut max_diff = 0.0f32;
+    let mut last_gpu = Vec::new();
+    for (pos, &token) in tokens.iter().enumerate() {
+        let got = gpu.forward_token(token, pos).unwrap().to_vec();
+        let d = max_abs_diff(&got, &cpu_steps[pos]);
+        max_diff = max_diff.max(d);
+        assert_eq!(argmax(&got), argmax(&cpu_steps[pos]), "argmax pos {pos}");
+        last_gpu = got;
+    }
+    eprintln!("muse quantized GPU vs CPU max abs logit diff: {max_diff:e}");
+    assert!(max_diff < 5e-2, "quantized GPU vs CPU max diff {max_diff}");
+    gpu.reset();
+    let batch = gpu.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+    assert_eq!(
+        batch.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        last_gpu.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "quantized GPU prefill_batch must equal sequential"
+    );
+    gpu.reset();
+    let again = gpu.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+    assert_eq!(
+        again.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        batch.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "quantized GPU output must be deterministic"
+    );
+    let gsum = gpu.summary();
+    assert_eq!(gsum.backend, "gpu");
+    assert_eq!(gsum.kv_bytes_total_per_slot, spec.state_bytes(128));
+
+    for split in 1..spec.n_layer {
+        let mut hybrid =
+            MuseGlimmerHybridRunner::new(Arc::clone(&gguf), cfg.clone(), 128, split, None)
+                .expect("quantized hybrid runner");
+        let got = hybrid.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+        let d = max_abs_diff(&got, cpu_steps.last().unwrap());
+        assert!(d < 5e-2, "quantized hybrid split {split} max abs diff {d}");
+        assert_eq!(
+            argmax(&got),
+            argmax(cpu_steps.last().unwrap()),
+            "quantized hybrid split {split} argmax"
+        );
+        assert_eq!(hybrid.kv_bytes_at(128), spec.state_bytes(128));
+        assert_eq!(hybrid.summary().backend, "hybrid");
+    }
+
+    // Mixed per-matrix quant types in one layer exercise the non-fused QKV /
+    // gate+up fallback paths (and all four dense matrix kernels together).
+    let mixed_spec = TinySpec {
+        name: "tiny-muse-glimmer-quant-mixed",
+        n_vocab: 64,
+        n_embd: 256,
+        n_ff: 512,
+        n_layer: 1,
+        n_head: 2,
+        n_head_kv: 1,
+        head_dim: 128,
+        context_length: 64,
+        sliding_window: 4,
+        sliding: vec![true],
+    };
+    let mixed_bytes = quant_gguf_bytes_with(
+        &mixed_spec,
+        GgmlType::IQ4_XS,
+        GgmlType::Q6_K,
+        |name, _layer| match name {
+            n if n.ends_with("attn_q.weight") => GgmlType::IQ4_XS,
+            n if n.ends_with("attn_k.weight") => GgmlType::Q5_K,
+            n if n.ends_with("attn_v.weight") => GgmlType::Q6_K,
+            n if n.ends_with("attn_output.weight") => GgmlType::F32,
+            n if n.ends_with("attn_gate.weight") => GgmlType::Q5_K,
+            n if n.ends_with("ffn_gate.weight") => GgmlType::Q6_K,
+            n if n.ends_with("ffn_up.weight") => GgmlType::IQ4_XS,
+            _ => GgmlType::F32,
+        },
+    );
+    let mixed_gguf = Arc::new(GgufFile::from_bytes(mixed_bytes).unwrap());
+    let mixed_cfg = MuseGlimmerConfig::from_gguf(&mixed_gguf).unwrap();
+    let mut mixed_cpu =
+        MuseGlimmerRunner::new(Arc::clone(&mixed_gguf), mixed_cfg.clone(), 32).unwrap();
+    let mut mixed_gpu = MuseGlimmerGpuRunner::new(Arc::clone(&mixed_gguf), mixed_cfg, 32, 1, None)
+        .expect("mixed-type GPU runner");
+    let mixed_summary = mixed_gpu.summary();
+    assert!(mixed_summary.dense_weight_bytes > 0);
+    let mut mixed_max = 0.0f32;
+    for (pos, &token) in [9u32, 21].iter().enumerate() {
+        let c = mixed_cpu.forward_token(token, pos).unwrap().to_vec();
+        let g = mixed_gpu.forward_token(token, pos).unwrap().to_vec();
+        mixed_max = mixed_max.max(max_abs_diff(&c, &g));
+        assert_eq!(argmax(&c), argmax(&g), "mixed-type pos {pos}");
+    }
+    eprintln!("muse mixed-type GPU vs CPU max logit diff: {mixed_max:e}");
+    assert!(mixed_max < 5e-2, "mixed-type diff {mixed_max}");
+
+    // Embedding + head type matrix: every supported storage type for the
+    // embedding lookup and untied output head kernels.
+    let one_spec = TinySpec {
+        name: "tiny-muse-glimmer-quant-embed",
+        n_vocab: 64,
+        n_embd: 256,
+        n_ff: 512,
+        n_layer: 1,
+        n_head: 2,
+        n_head_kv: 1,
+        head_dim: 128,
+        context_length: 64,
+        sliding_window: 4,
+        sliding: vec![true],
+    };
+    for (embed_ty, head_ty) in [
+        (GgmlType::F32, GgmlType::F32),
+        (GgmlType::IQ4_XS, GgmlType::Q6_K),
+        (GgmlType::Q5_K, GgmlType::Q5_K),
+        (GgmlType::Q6_K, GgmlType::IQ4_XS),
+    ] {
+        let bytes =
+            quant_gguf_bytes_with(
+                &one_spec,
+                embed_ty,
+                head_ty,
+                |_name, _layer| match embed_ty {
+                    GgmlType::F32 => GgmlType::F32,
+                    GgmlType::IQ4_XS => GgmlType::IQ4_XS,
+                    GgmlType::Q5_K => GgmlType::Q5_K,
+                    GgmlType::Q6_K => GgmlType::Q6_K,
+                    _ => unreachable!(),
+                },
+            );
+        let gguf = Arc::new(GgufFile::from_bytes(bytes).unwrap());
+        let cfg = MuseGlimmerConfig::from_gguf(&gguf).unwrap();
+        let mut cpu = MuseGlimmerRunner::new(Arc::clone(&gguf), cfg.clone(), 32).unwrap();
+        let mut gpu = MuseGlimmerGpuRunner::new(Arc::clone(&gguf), cfg, 32, 1, None)
+            .expect("embed/head type GPU runner");
+        let mut max_d = 0.0f32;
+        for (pos, &token) in [7u32, 13].iter().enumerate() {
+            let c = cpu.forward_token(token, pos).unwrap().to_vec();
+            let g = gpu.forward_token(token, pos).unwrap().to_vec();
+            max_d = max_d.max(max_abs_diff(&c, &g));
+            assert_eq!(
+                argmax(&c),
+                argmax(&g),
+                "embed {embed_ty:?} head {head_ty:?} pos {pos}"
+            );
+        }
+        eprintln!("muse embed {embed_ty:?} head {head_ty:?} max logit diff: {max_d:e}");
+        assert!(max_d < 5e-2, "{embed_ty:?}/{head_ty:?} diff {max_d}");
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_synthetic_budget_layer_and_type_validation() {
+    let spec = quant_spec();
+    let gguf = Arc::new(GgufFile::from_bytes(quant_gguf_bytes(&spec)).unwrap());
+    let cfg = MuseGlimmerConfig::from_gguf(&gguf).unwrap();
+    // These fail before any device allocation, so they run without an adapter.
+    for layers in [0usize, spec.n_layer + 1] {
+        let err = MuseGlimmerGpuRunner::new(Arc::clone(&gguf), cfg.clone(), 16, layers, None)
+            .err()
+            .expect("invalid layer count must error");
+        assert!(
+            err.to_string().contains("outside 1..="),
+            "layers {layers}: {err}"
+        );
+    }
+    let err = MuseGlimmerGpuRunner::new(Arc::clone(&gguf), cfg.clone(), 16, 1, Some(0))
+        .err()
+        .expect("zero budget must error");
+    assert!(err.to_string().contains("positive"), "{err}");
+    let err = MuseGlimmerGpuRunner::new(Arc::clone(&gguf), cfg.clone(), 16, 1, Some(1))
+        .err()
+        .expect("tiny budget must error");
+    let msg = err.to_string();
+    assert!(msg.contains("VRAM budget"), "{msg}");
+    assert!(msg.contains("exceeds"), "{msg}");
+    for split in [0usize, spec.n_layer] {
+        let err = MuseGlimmerHybridRunner::new(Arc::clone(&gguf), cfg.clone(), 16, split, None)
+            .err()
+            .expect("invalid hybrid split must error");
+        assert!(err.to_string().contains("must be in 1.."), "{err}");
+    }
+    // Unsupported dense storage type (Q8_0 is valid for CPU but not for the
+    // GPU kernels): needs an adapter to reach the matrix upload stage.
+    let bytes = quant_gguf_bytes_with(&spec, GgmlType::IQ4_XS, GgmlType::Q6_K, |name, layer| {
+        if name == "blk.0.attn_q.weight" {
+            GgmlType::Q8_0
+        } else {
+            default_quant_type(name, layer)
+        }
+    });
+    let q8_gguf = Arc::new(GgufFile::from_bytes(bytes).unwrap());
+    let q8_cfg = MuseGlimmerConfig::from_gguf(&q8_gguf).unwrap();
+    match MuseGlimmerGpuRunner::new(q8_gguf, q8_cfg, 16, 1, None) {
+        Ok(_) => panic!("Q8_0 GPU tensor must be rejected"),
+        Err(e) if is_gpu_unavailable(&e) => {
+            eprintln!("skipping GPU unsupported-type check: {e}");
+        }
+        Err(e) => {
+            assert!(
+                matches!(e, EngineError::UnsupportedFeature(_)),
+                "expected UnsupportedFeature, got {e:?}"
+            );
+            assert!(e.to_string().contains("Q8_0"), "{e}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1368,6 +2121,7 @@ fn real_muse_glimmer_inspect_info_and_tokenizer() {
         &path,
         EngineOptions {
             context_size: Some(512),
+            device: Device::Cpu,
             prompt_cache: false,
             ..EngineOptions::default()
         },
@@ -1501,6 +2255,7 @@ fn real_muse_glimmer_greedy_sanity() {
         &path,
         EngineOptions {
             context_size: Some(512),
+            device: Device::Cpu,
             prompt_cache: true,
             ..EngineOptions::default()
         },
@@ -1593,6 +2348,7 @@ fn real_muse_glimmer_chat_template_greedy_golden() {
         &path,
         EngineOptions {
             context_size: Some(512),
+            device: Device::Cpu,
             prompt_cache: true,
             ..EngineOptions::default()
         },
@@ -1632,4 +2388,169 @@ fn real_muse_glimmer_chat_template_greedy_golden() {
     let out = engine.generate_text(&req).expect("chat greedy generation");
     assert_eq!(out.tokens, REAL_FRANCE_CHAT_GREEDY_TOKENS);
     assert_eq!(out.finish_reason, FinishReason::Length);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn real_muse_glimmer_gpu_greedy_and_speed() {
+    let Some(path) = real_model_path("real_muse_glimmer_gpu_greedy_and_speed") else {
+        return;
+    };
+    let prompt_text = "What is the capital of France? Reply with only the city name.";
+
+    // CPU baseline engine (cheap to load; also provides the tokenizer prompt).
+    let cpu_started = std::time::Instant::now();
+    let cpu_engine = Engine::load(
+        &path,
+        EngineOptions {
+            context_size: Some(512),
+            device: Device::Cpu,
+            prompt_cache: false,
+            ..EngineOptions::default()
+        },
+    )
+    .expect("load real CPU muse model");
+    let cpu_load = cpu_started.elapsed();
+    let prompt_ids = cpu_engine.tokenizer().encode_raw(prompt_text);
+    assert_eq!(prompt_ids.len(), 15);
+    let mut cpu_req = GenerateRequest::new("", SamplingParams::greedy(8));
+    cpu_req.prompt_tokens = Some(prompt_ids.clone());
+    let cpu_run_started = std::time::Instant::now();
+    let cpu_out = cpu_engine.generate_text(&cpu_req).expect("real CPU greedy");
+    let cpu_run = cpu_run_started.elapsed();
+    assert_eq!(cpu_out.tokens, REAL_FRANCE_RAW_GREEDY_TOKENS);
+    assert_eq!(cpu_out.finish_reason, FinishReason::Stop);
+    eprintln!(
+        "muse real CPU: load {cpu_load:?}, France 15-tok prompt + 8 greedy {cpu_run:?}, prompt {:.1} ms ({:.1} tok/s), decode {:.1} ms ({:.3} tok/s)",
+        cpu_out.stats.prompt_ms,
+        cpu_out.stats.prompt_tokens as f64 * 1000.0 / cpu_out.stats.prompt_ms.max(1e-9),
+        cpu_out.stats.decode_ms,
+        cpu_out.stats.tokens_per_second
+    );
+
+    let gpu_started = std::time::Instant::now();
+    let gpu_engine = match Engine::load(
+        &path,
+        EngineOptions {
+            context_size: Some(512),
+            device: Device::Gpu,
+            gpu_layers: GpuLayers::Auto,
+            prompt_cache: true,
+            ..EngineOptions::default()
+        },
+    ) {
+        Ok(engine) => engine,
+        Err(e) if is_gpu_unavailable(&e) => {
+            eprintln!("skipping real_muse_glimmer_gpu_greedy_and_speed: {e}");
+            return;
+        }
+        Err(e) => panic!("real muse GPU load failed: {e}"),
+    };
+    let gpu_load = gpu_started.elapsed();
+    let info = gpu_engine.info();
+    let summary = info
+        .muse_glimmer
+        .as_ref()
+        .and_then(|s| s.gpu.as_ref())
+        .expect("real muse GPU summary");
+    eprintln!(
+        "muse real GPU: load {gpu_load:?}, backend {}, layers {}/{} ({}), weights {:.2} GiB VRAM, KV/slot {:.1} MiB, scratch/slot {:.2} MiB, budget {} MiB",
+        info.backend,
+        summary.gpu_layers,
+        summary.gpu_layers + summary.cpu_layers,
+        summary.backend,
+        summary.dense_weight_bytes as f64 / 1073741824.0,
+        summary.kv_bytes_gpu as f64 / (1024.0 * 1024.0),
+        summary.scratch_vram_bytes_per_slot as f64 / (1024.0 * 1024.0),
+        summary.vram_budget_mib
+    );
+    assert_eq!(summary.adapter.is_empty(), false);
+    assert!(summary.gpu_layers >= 1);
+    assert!(summary.embedding_on_gpu);
+    // Full-model KV accounting at ctx 512: every layer has 512-row ring/table.
+    let expected_512 = 13 * 512 * 2048 + 39 * 512 * 2048;
+    assert_eq!(summary.kv_bytes_total_per_slot, expected_512);
+    assert_eq!(
+        gpu_engine.kv_cache_bytes_at(512, KvCacheType::F16),
+        Some(expected_512)
+    );
+    assert_eq!(info.kv_cache_bytes, expected_512);
+
+    let mut req = GenerateRequest::new("", SamplingParams::greedy(8));
+    req.prompt_tokens = Some(prompt_ids.clone());
+    let first_started = std::time::Instant::now();
+    let first = gpu_engine.generate_text(&req).expect("real GPU greedy");
+    let first_elapsed = first_started.elapsed();
+    assert_eq!(first.tokens, REAL_FRANCE_RAW_GREEDY_TOKENS);
+    assert_eq!(first.finish_reason, FinishReason::Stop);
+    let decoded = gpu_engine.tokenizer().decode(&first.tokens, true);
+    assert!(decoded.contains("Paris"), "decoded {decoded:?}");
+    let second_started = std::time::Instant::now();
+    let second = gpu_engine
+        .generate_text(&req)
+        .expect("real GPU warm greedy");
+    let second_elapsed = second_started.elapsed();
+    assert_eq!(second.tokens, first.tokens);
+    assert_eq!(second.finish_reason, first.finish_reason);
+    eprintln!(
+        "muse real GPU ({} {}/{} layers, ctx 512): first cold prompt+8 greedy {first_elapsed:?} (prompt {:.1} ms = {:.1} tok/s, decode {:.1} ms = {:.3} tok/s); warm cached rerun {second_elapsed:?} (prompt {:.1} ms, decode {:.1} ms = {:.3} tok/s); decoded {decoded:?}",
+        summary.backend,
+        summary.gpu_layers,
+        summary.gpu_layers + summary.cpu_layers,
+        first.stats.prompt_ms,
+        first.stats.prompt_tokens as f64 * 1000.0 / first.stats.prompt_ms.max(1e-9),
+        first.stats.decode_ms,
+        first.stats.tokens_per_second,
+        second.stats.prompt_ms,
+        second.stats.decode_ms,
+        second.stats.tokens_per_second
+    );
+
+    if std::env::var_os("LOKI_MUSE_GLIMMER_CHAT_GREEDY").is_some() {
+        let fixture: serde_json::Value = serde_json::from_str(CHAT_GOLDENS).unwrap();
+        let simple = fixture["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "simple_user_france")
+            .expect("simple_user_france golden");
+        let prompt = simple["expected"].as_str().unwrap();
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            "current_date".into(),
+            serde_json::Value::String("2026-12-21".into()),
+        );
+        let opts = ChatOptions {
+            extra: Some(extra),
+            ..ChatOptions::default()
+        };
+        let rendered = gpu_engine
+            .render_chat(
+                &[ChatMessage::new(
+                    "user",
+                    "What is the capital of France? Reply with only the city name.",
+                )],
+                &opts,
+            )
+            .expect("render real chat template");
+        assert_eq!(rendered, prompt);
+        let chat_ids = gpu_engine.tokenizer().encode_raw(&rendered);
+        assert_eq!(chat_ids, REAL_FRANCE_PROMPT_IDS);
+        let mut chat_req = GenerateRequest::new("", SamplingParams::greedy(8));
+        chat_req.prompt_tokens = Some(chat_ids);
+        let chat_started = std::time::Instant::now();
+        let chat_out = gpu_engine
+            .generate_text(&chat_req)
+            .expect("real GPU chat greedy");
+        eprintln!(
+            "muse real GPU chat 166-tok prompt + 8 greedy: {:?} (prompt {:.1} ms = {:.1} tok/s, decode {:.1} ms = {:.3} tok/s)",
+            chat_started.elapsed(),
+            chat_out.stats.prompt_ms,
+            chat_out.stats.prompt_tokens as f64 * 1000.0 / chat_out.stats.prompt_ms.max(1e-9),
+            chat_out.stats.decode_ms,
+            chat_out.stats.tokens_per_second
+        );
+        assert_eq!(chat_out.tokens, REAL_FRANCE_CHAT_GREEDY_TOKENS);
+        assert_eq!(chat_out.finish_reason, FinishReason::Length);
+    }
 }

@@ -1,12 +1,17 @@
 # Muse-Glimmer 1.5 30B (`muse-glimmer`) CPU backend
 
-Status: **CPU-only text inference implemented** in `crates/loki-engine/src/muse_glimmer/`.
-The model loads from a GGUF checkpoint with `general.architecture = muse-glimmer`,
-validates the full metadata and tensor contract, and runs greedy/sampled text
-generation through the existing CPU quantization kernels and engine/CLI/serve
-paths. Vision (`mmproj`), the DFlash2 drafter, GPU/hybrid execution, paged KV,
-slot snapshots, persistent prompt caches, int8/F16 KV and speculative decoding
-are deferred and rejected by the loader.
+Status: **CPU and wgpu GPU/hybrid text inference implemented** in
+`crates/loki-engine/src/muse_glimmer/`. The model loads from a GGUF checkpoint
+with `general.architecture = muse-glimmer`, validates the full metadata and
+tensor contract, and runs greedy/sampled text generation through the existing
+CPU quantization kernels and engine/CLI/serve paths. The CPU runner is
+unchanged and bit-identical; a separate wgpu/WGSL GPU/hybrid runner executes
+GPU-resident IQ4_XS/Q5_K/Q6_K/F32 layers and hands the residual stream to the
+CPU tail when not all layers fit VRAM (see
+[`MUSE_GLIMMER_GPU.md`](MUSE_GLIMMER_GPU.md)). Vision (`mmproj`), the DFlash2
+drafter, batched prompt prefill, paged KV, slot snapshots, persistent prompt
+caches, int8/F16 KV and speculative decoding are deferred and rejected by the
+loader.
 
 ## Geometry and schedule
 
@@ -199,20 +204,25 @@ caches and paging are not implemented for this backend and report
   `ModelInfo.kv_type = "f32"` plus a `muse_glimmer` summary (`hidden_size`,
   `vocab_size`, `layers`, `sliding_layers`, `full_attention_layers`, `heads`,
   `kv_heads`, `head_dim`, `intermediate_size`, `sliding_window`,
-  `context_length`). `/props` and `loki info` expose the same summary.
+  `context_length`). `/props` and `loki info` expose the same summary; the GPU
+  path adds the optional `gpu` layout object documented in
+  [`MUSE_GLIMMER_GPU.md`](MUSE_GLIMMER_GPU.md).
 - `loki-formats` lists `muse-glimmer` among supported GGUF architectures, so
   `loki inspect` reports `architecture: muse-glimmer`, `loadable: true` and the
   tensor/type inventory for GGUF files. HF SafeTensors/PyTorch directory
   conversion for `muse_glimmer` is deferred; GGUF is the supported input.
-- Deferred options are rejected with `UnsupportedFeature("muse-glimmer: ...")`:
-  GPU device, `--gpu-layers N>0` / `auto` (the implicit `all` default stays
-  inert), speculative modes/draft models, persistent prompt-cache directories,
-  paged KV flags, int8 KV, MoE cache/format/fast-path options, VRAM budgets and
-  non-default GPU weight formats. Explicit `--gpu-layers all|auto|N>0` on
-  CPU-only architectures (`qwen4exp`, `mimo2`, `minimaxm31_sakura`, `glm5-next`, `muse-glimmer`) is rejected at the CLI
-  boundary by the generalized guard.
+- GPU/hybrid options (`--device gpu|auto`, `--gpu-layers N|auto|all`,
+  `--vram-budget-mib`) are documented in
+  [`MUSE_GLIMMER_GPU.md`](MUSE_GLIMMER_GPU.md); the CPU path (`--device cpu` or
+  `--gpu-layers 0`) keeps rejecting GPU-only layer/budget options. Deferred
+  options are rejected with `UnsupportedFeature("muse-glimmer: ...")` on both
+  paths: speculative modes/draft models, persistent prompt-cache directories,
+  paged KV flags, int8 KV, MoE cache/format/fast-path options and non-default
+  GPU weight formats. The CLI `--gpu-layers` CPU-only guard still rejects
+  `minimaxm31_sakura`, `glm5-next` and `deepseek_v41`; `muse-glimmer` (like
+  `mimo2`/`qwen4exp`) now passes explicit GPU-layer requests to the engine.
 - Slot snapshot save/restore and speculative verification return clear
-  unsupported errors.
+  unsupported errors on CPU, GPU and hybrid paths.
 
 ## Verification
 
@@ -249,26 +259,27 @@ Always-run tests (`cargo test --workspace`):
   greedy parity through `Engine::generate`, the full deferred-option rejection
   matrix, snapshot rejection, safe prompt-cache reuse and far-rewind fallback
   matching a fresh engine.
+- GPU/hybrid synthetic tests (feature-gated, clean skip when no adapter):
+  F32 and quantized IQ4_XS/Q5_K/Q6_K/F32 kernel parity, hybrid splits 1..all,
+  KV ring wrap/rewind, multi-slot concurrency, budget/validation negatives,
+  Engine integration/labels/summary fields, serve `/props` layout, and an
+  env-gated real-checkpoint GPU/CPU greedy + speed test. See
+  [`MUSE_GLIMMER_GPU.md`](MUSE_GLIMMER_GPU.md).
 - `loki-formats` inspect test reports `muse-glimmer` GGUF as loadable; CLI guard
-  unit test covers the CPU-only architectures.
+  unit test covers the CPU-only architectures (`minimaxm31_sakura`,
+  `glm5-next`, `deepseek_v41`) and accepts explicit GPU layers for `muse-glimmer`.
 
-Full workspace after merging master `bafca31` (DeepSeek-V4.1-Flash `deepseek_v41`,
-GLM-5.3-Flash `glm5-next`, MiniMax-M3.1, MiMo2, split GGUF and `.jinja` LF
-enforcement): `cargo test --workspace` (with `LOKI_MUSE_GLIMMER_MODEL` set) =
-**953 passed, 0 failed, 2 ignored** (951 unit/integration + 2 `loki-io` doctests;
-RTX 4080 zero GPU skips): `loki-engine` 566 passed + 1 ignored (467 lib + 1
-ignored helper, 14 `deepseek_v41`, 15 `formats`, 6 `glm5_next`, 6
-`glm5_next_config`, 9 `glm5_next_ops`, 5 `glm5_next_real`, 15 `mimo2`, 10
-`minimaxm3`, 12 `muse_glimmer`, 7 `qwen4exp`), `loki-formats` 101, `loki-gguf`
-101 + 1 ignored, `loki-io` 74 + 2 doctests, `loki-serve` 64, `loki-cli` 25,
-`loki-tokenizer` 16, `loki-registry` 4. No-adapter
-(`LOKI_GPU_ADAPTER=__no_such_adapter__`, env unset, `-- --nocapture`) passes the
-same 953 tests with **118 skip lines** (96 GPU-adapter + 22 env-gated, incl. 2
-Muse, 6 GLM and 2 DeepSeek real-checkpoint skips; 20 when
-`LOKI_MUSE_GLIMMER_MODEL` is set). Release builds (`loki-cli`, `loki-engine
---features fixtures --examples`), dense/paged regression hashes and real IQ4_XS
-release tests (12/12, including the env-gated chat greedy golden) pass on the
-merged tree.
+Full workspace after merging master (with Muse GPU/hybrid tests, env unset):
+`cargo test --workspace` = **1001 unit/integration + 2 doctests = 1003 passed,
+2 ignored** (RTX 4080 zero GPU skips; `loki-engine` 614 passed + 1 ignored
+including 17 `muse_glimmer`, `loki-serve` 65 including the Muse `/props` test).
+No-adapter (`LOKI_GPU_ADAPTER=__no_such_adapter__`, env unset, `--nocapture`)
+passes the same 1003 tests with clean GPU/env skip lines (149 total: 143 prior
++ 4 Muse GPU test skips + Muse unsupported-type/real-GPU skips and 1 serve
+`/props` skip). Release builds
+(`loki-cli`, `loki-engine --features fixtures --examples`), dense/paged
+regression hashes and real IQ4_XS release tests (including the env-gated chat
+greedy golden and the GPU/hybrid real test) pass on the merged tree.
 
 Real-checkpoint tests (`crates/loki-engine/tests/muse_glimmer.rs`) run only
 when the `LOKI_MUSE_GLIMMER_MODEL` environment variable points to the GGUF
@@ -281,7 +292,13 @@ goldens, greedy generation matching the recorded raw-prompt token sequence
 deterministic reruns, and short token-by-token/prefill parity. Setting
 `LOKI_MUSE_GLIMMER_CHAT_GREEDY=1` additionally runs the heavier 166-token
 chat-prefill golden asserting `[328, 19669, 200023, 2991, 1657, 328, 3168, 38]`
-with finish `Length`.
+with finish `Length`. The GPU/hybrid real test
+(`real_muse_glimmer_gpu_greedy_and_speed`, feature-gated and also gated on an
+adapter) loads the same artifact with `--device gpu --gpu-layers auto`, asserts
+identical raw France/chat greedy tokens against the CPU baseline, checks
+ctx-512 KV accounting and prints GPU/hybrid vs CPU timings; see
+[`MUSE_GLIMMER_GPU.md`](MUSE_GLIMMER_GPU.md). No workstation path is committed
+for either test.
 
 **Measured on the complete IQ4_XS artifact (15,218,454,464 bytes, byte-exact
 final size; release `loki-cli` / release test binary, Windows 11, Ryzen 9
@@ -315,27 +332,37 @@ final size; release `loki-cli` / release test binary, Windows 11, Ryzen 9
   check rather than a numerical parity claim; tokenizer and chat-template
   goldens are exact against offline reference oracles.
 - Release CLI smoke on the complete artifact: `loki inspect --json` 1.37 s,
-  `loki info` 1.66 s, `loki tokenize ... --json` 572 ms; explicit
-  `--gpu-layers all` / `--gpu-layers 2` on `run`/`serve` rejected by the CLI
-  CPU-only guard; `loki run <gguf> --prompt "What is the capital of France?
-  Reply with only the city name." --max-tokens 8 --temperature 0 --ctx-size 512`
-  reported 15-token prefill 5.89 s (2.5 tok/s) and 7-token decode 1.85 s
-  (3.78 tok/s), finished on stop, and printed `Paris` after the raw ATEM
-  prefix `<|eom|><|start|>assistant to=user<|message|>` (special tokens still
-  appear in raw CLI output because the native ATEM output parser is deferred).
+  `loki info` 1.66 s, `loki tokenize ... --json` 572 ms; `loki --device gpu
+  --gpu-layers 4 --vram-budget-mib 12000 info <gguf>` keeps the CPU
+  validation-probe path (`backend = "cpu (muse-glimmer)"`, `kv_type = "f32"`,
+  `kv_cache_bytes = 386,793,472`, no `gpu` layout) while accepting the GPU
+  flags; `loki run <gguf> --prompt "What is the capital of France? ..."
+  --max-tokens 8 --temperature 0 --ctx-size 512` (CPU) reported 15-token
+  prefill 5.89 s (2.5 tok/s) and 7-token decode 1.85 s (3.78 tok/s), finished
+  on stop, and printed `Paris` after the raw ATEM prefix
+  `<|eom|><|start|>assistant to=user<|message|>` (special tokens still appear
+  in raw CLI output because the native ATEM output parser is deferred). The
+  same CLI with `--device gpu --gpu-layers auto --ctx-size 512` loaded the
+  hybrid runner (50/52 layers) in 11.28 s and reported prompt 15 tok in 3.04 s
+  (4.9 tok/s) / 7 decode tokens in 0.529 s (13.25 tok/s), stdout
+  `<|eom|><|start|>assistant to=user<|message|>Paris`. See
+  [`MUSE_GLIMMER_GPU.md`](MUSE_GLIMMER_GPU.md) for GPU coverage and measured
+  ranges.
 
 ## Deferred / limits
 
 - Vision tower and `mmproj` projectors, DFlash2 drafter/speculative decoding,
-  adapter/LoRA files, MTP.
-- GPU and hybrid execution, GPU kernels for Muse-Glimmer, batched/parallel
-  prefill (token loop is sequential; each token streams the full ~14.2 GiB
-  weights from the mmap/OS cache), F16/int8 KV, paged KV, slot snapshots,
-  persistent prompt caches.
+  adapter/LoRA files, MTP, batched prompt prefill/GEMM.
+- GPU/hybrid execution is implemented in
+  [`MUSE_GLIMMER_GPU.md`](MUSE_GLIMMER_GPU.md); the CPU path described here is
+  unchanged. F16/int8 KV, paged KV, slot snapshots and persistent prompt caches
+  remain deferred.
+- The CPU token loop is sequential; each token streams the full ~14.2 GiB
+  weights from the mmap/OS cache. Full-model logit reference is not available
+  locally; synthetic HF oracle parity, tokenizer and chat goldens are exact.
 - Native ATEM output parser/tool-call extraction in engine/serve; raw decoded
   markup until that lands.
 - Hugging Face SafeTensors / PyTorch `.bin` directory loading or conversion for
   `muse_glimmer`; only GGUF is supported.
-- Real-model numbers in `docs/MUSE_GLIMMER_CPU.md` are from a single measured
-  CPU run on the complete IQ4_XS artifact; no full-model logit reference was
-  available locally.
+- Real-model numbers in `docs/MUSE_GLIMMER_CPU.md` are from single measured
+  CPU runs on the complete IQ4_XS artifact under variable shared-machine load.
