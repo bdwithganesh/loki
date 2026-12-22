@@ -649,19 +649,27 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   f32 per-slot GDN conv/delta state, f32 sparse KV + indexer block pools and PLE history.
   The wgpu hybrid runner (`--device gpu|auto`, `--gpu-layers all|auto|N>=40`; default on machines
   with an adapter) executes embedding, hyper-connections, GDN recurrence, QSA attention/indexer
-  (except block selection), PLE projections/gating/convolution, shared expert and rank-batched
-  raw Q4_K/Q5_K/Q6_K/Q8_0 routed experts on the GPU through VRAM-resident dense weights (2.89 GiB),
-  f32 state (83.73 MiB at capacity 512) and an LRU routed-expert VRAM cache (default exact
-  8.00 GiB / 3,731 slots via `--moe-expert-cache-mib` or `--vram-budget-mib`; default budget
-  12,288 MiB); the 14.08 GB PLE n-gram table stays in host RAM/mmap and is gathered on the CPU
-  together with router top-k, indexer block selection and cache scheduling. `ModelInfo.qwen4exp.gpu`
-  reports the layout honestly (`full_gpu: false`, `hybrid: true`, exact VRAM/host bytes, per-slot
-  state/scratch/active-expert bytes and GPU/CPU op lists). Exact-size cache chunks, full budget
-  accounting, device buffer/binding/u32-limit validation and wgpu error-scope handling convert
-  oversize/invalid configurations into clean `UnsupportedFeature` errors. Measured RTX 4080
-  release: warm France decode ~24-36 tok/s vs ~9.4 CPU, 15-token Eiffel decode ~16-21 vs
-  8-10 tok/s with identical greedy tokens (single-run range; shared-GPU caveat); details and
-  remaining TODOs in [docs/QWEN4EXP_GPU.md](QWEN4EXP_GPU.md).
+  (including GPU top-k block selection and attended-position construction), PLE projections/gating/
+  convolution, shared expert and rank-batched raw Q4_K/Q5_K/Q6_K/Q8_0 routed experts on the GPU
+  through VRAM-resident dense weights (2.89 GiB), f32 state (83.73 MiB at capacity 512), an LRU
+  routed-expert VRAM cache (default exact 8.00 GiB / 3,731 slots via `--moe-expert-cache-mib` or
+  `--vram-budget-mib`; default budget 12,288 MiB) and a batched-prefill expert buffer
+  (`batch_active_expert_bytes`, 147.3 MB at 8 tokens x top-8). Router softmax/top-k/renormalization
+  runs on the GPU with only a compact top-k index readback per layer; batched prompt prefill
+  processes up to 8-token chunks with batched dense GEMMs, batched hyper-connection/GDN/QSA/
+  attention/combine kernels and batched routed-expert ranks (dense indexer budget only; sparse
+  positions fall back to the sequential path). The 14.08 GB PLE n-gram table stays in host
+  RAM/mmap and is gathered on the CPU together with expert-cache staging decisions.
+  `ModelInfo.qwen4exp.gpu` reports the layout honestly (`full_gpu: false`, `hybrid: true`, exact
+  VRAM/host bytes, per-slot state/scratch/active-expert/batch-active-expert bytes and GPU/CPU op
+  lists). Exact-size cache chunks, full budget accounting, device buffer/binding/u32-limit
+  validation and wgpu error-scope handling convert oversize/invalid configurations into clean
+  `UnsupportedFeature` errors. Measured RTX 4080 release (same-session before/after): warm France
+  prefill **~58 tok/s** (597-600 ms vs 874-890 ms baseline, ~32% faster), warm France decode
+  **~37 tok/s** (26.6-27.0 ms vs 28.5-30.0 ms baseline), Eiffel prefill ~23-25 tok/s (~22% faster),
+  15-token Eiffel decode ~20.6 tok/s (~unchanged, miss/upload-bound) with identical greedy tokens
+  (run range; shared-GPU caveat); details and remaining TODOs in
+  [docs/QWEN4EXP_GPU.md](QWEN4EXP_GPU.md).
   Canonical Qwen4 legacy v3 `.ninfer` containers load directly through `loki-formats` into the
   same validated `qwen4exp` backend (`ModelInfo.format = "legacy_v3"`, 13.61 GiB materialized;
   measured release parity with the Q5_0 GGUF checkpoint: identical greedy France `Paris` + stop
@@ -2149,15 +2157,15 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (**973 unit/integration tests + 2 loki-io doctests = 975 passing test cases; 2 ignored
+Unit tests (**974 unit/integration tests + 2 loki-io doctests = 976 passing test cases; 2 ignored
 helpers; RTX 4080 zero GPU adapter skips; 131 GPU/env no-adapter skip lines with real-model env vars
 unset** - split GGUF + multi-format + MiniMax-M3 + MiMo2 CPU/GPU + GLM5-next + DeepSeek-V4.1 + Muse-Glimmer + Qwen4exp CPU/GPU counts:
 `loki-formats` 101 [24 lib unit tests + 4 `convert` + 16 `hf_mapping` + 11 `inspect` + 11
 `legacy_v3` + 9 `legacy_v3_deepseek` + 9 `safetensors` + 7 `split_gguf` + 10 `torch_bin`],
-`loki-cli` 26 [17 lib + 9 `formats_cli`], `loki-engine` 587 passed + 1 ignored [477 lib passed +
+`loki-cli` 26 [17 lib + 9 `formats_cli`], `loki-engine` 588 passed + 1 ignored [477 lib passed +
 1 ignored helper (incl. GLM/DeepSeek/Muse/Qwen4 GPU unit tests and env-gated real-weight parity tests), 14
 `deepseek_v41`, 15 `formats`, 6 `glm5_next`, 6 `glm5_next_config`, 9 `glm5_next_ops`, 5
-`glm5_next_real`, 21 `mimo2`, 10 `minimaxm3`, 12 `muse_glimmer`, 12 `qwen4exp`], `loki-gguf` 101
+`glm5_next_real`, 21 `mimo2`, 10 `minimaxm3`, 12 `muse_glimmer`, 13 `qwen4exp`], `loki-gguf` 101
 passed + 1 ignored helper [89 lib + 1 `simd_env` + 11 `split`], `loki-tokenizer` 16 [13 lib + 3
 `llama4_pre`], `loki-registry` 4, `loki-serve` 64, `loki-io` 74 + 2 doctests): the following historical baseline summary records the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,
 parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512

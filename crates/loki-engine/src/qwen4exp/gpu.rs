@@ -29,9 +29,7 @@ use wgpu::util::DeviceExt;
 use crate::gpu::create_gpu_device;
 use crate::qwen4exp::config::{Qwen4ExpConfig, Qwen4ExpGpuLayout, HC_STREAMS, PLE_LAYER};
 use crate::qwen4exp::ngram::lookup_rows;
-use crate::qwen4exp::ops::{
-    indexer_attended_positions, moe_route, rope_inv_freq, select_indexer_blocks,
-};
+use crate::qwen4exp::ops::rope_inv_freq;
 use crate::qwen4exp::state::state_bytes;
 use crate::EngineError;
 
@@ -64,6 +62,8 @@ const OPS_UNIFORM_WORDS: usize = 32;
 /// Uniform slots reserved per `Batch` (each slot is `shared.uniform_stride`
 /// bytes; 256 slots cover the largest per-layer batch with headroom).
 const BATCH_UNIFORM_SLOTS: usize = 256;
+/// Maximum prompt tokens processed per batched prefill chunk.
+pub const PREFILL_CHUNK_TOKENS: usize = 8;
 /// Total uniform arena size per model (32 MiB, wrapped after a device wait).
 const UNIFORM_ARENA_BYTES: u64 = 32 * 1024 * 1024;
 /// Process-unique runner ids so bind-group cache keys never collide between
@@ -634,6 +634,12 @@ impl OpParams {
     fn e(self, v: u32) -> Self {
         self.set(16, v)
     }
+    fn g(self, v: u32) -> Self {
+        self.set(18, v)
+    }
+    fn h(self, v: u32) -> Self {
+        self.set(19, v)
+    }
     fn f0(self, v: f32) -> Self {
         self.set(20, v.to_bits())
     }
@@ -772,6 +778,167 @@ impl<'a> Batch<'a> {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_epi_rows(
+        &mut self,
+        kind: GemvKind,
+        weight: &wgpu::Buffer,
+        rows: usize,
+        cols: usize,
+        w_word_off: u32,
+        x_buf: &wgpu::Buffer,
+        x_off: u32,
+        y_buf: &wgpu::Buffer,
+        y_off: u32,
+        epilogue: u32,
+        fval: f32,
+        epi_rows: u32,
+    ) {
+        let Some(entry) = kind.dense_entry() else {
+            self.error
+                .get_or_insert_with(|| format!("qwen4exp gpu: {kind:?} is not a dense GEMV kind"));
+            return;
+        };
+        let mut p = [0u32; GEMV_UNIFORM_WORDS];
+        p[0] = rows as u32;
+        p[1] = cols as u32;
+        p[2] = w_word_off;
+        p[3] = x_off;
+        p[4] = y_off;
+        p[5] = epilogue;
+        p[6] = fval.to_bits();
+        p[11] = epi_rows;
+        let d = &self.shared.dummy;
+        self.dispatch(
+            entry,
+            &p,
+            [weight, x_buf, y_buf, d, d, d, d, d],
+            row_grid(rows),
+        );
+    }
+
+    /// Batched dense GEMM over `tokens` (<= 8) sharing each weight row read
+    /// across tokens; per-token results match `gemv_*` bit-for-bit.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm(
+        &mut self,
+        kind: GemvKind,
+        weight: &wgpu::Buffer,
+        rows: usize,
+        cols: usize,
+        w_word_off: u32,
+        buf: &wgpu::Buffer,
+        x_off: u32,
+        y_off: u32,
+        token_stride: u32,
+        tokens: usize,
+    ) {
+        self.gemm_epi(
+            kind,
+            weight,
+            rows,
+            cols,
+            w_word_off,
+            buf,
+            x_off,
+            y_off,
+            token_stride,
+            tokens,
+            0,
+            0.0,
+            0,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_epi(
+        &mut self,
+        kind: GemvKind,
+        weight: &wgpu::Buffer,
+        rows: usize,
+        cols: usize,
+        w_word_off: u32,
+        buf: &wgpu::Buffer,
+        x_off: u32,
+        y_off: u32,
+        token_stride: u32,
+        tokens: usize,
+        epilogue: u32,
+        fval: f32,
+        epi_rows: u32,
+    ) {
+        let entry = match kind {
+            GemvKind::Q8_0 => "gemm_q8_0",
+            GemvKind::F32 => "gemm_f32",
+            _ => {
+                self.error.get_or_insert_with(|| {
+                    format!("qwen4exp gpu: {kind:?} is not a dense GEMM kind")
+                });
+                return;
+            }
+        };
+        let mut p = [0u32; GEMV_UNIFORM_WORDS];
+        p[0] = rows as u32;
+        p[1] = cols as u32;
+        p[2] = w_word_off;
+        p[3] = x_off;
+        p[4] = y_off;
+        p[5] = epilogue;
+        p[6] = fval.to_bits();
+        p[9] = token_stride;
+        p[10] = token_stride;
+        p[11] = epi_rows;
+        p[12] = tokens as u32;
+        let d = &self.shared.dummy;
+        self.dispatch(entry, &p, [weight, buf, buf, d, d, d, d, d], row_grid(rows));
+    }
+
+    /// Fused hyper-connection up projection + sigmoid + stream mixing.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_up_mix(
+        &mut self,
+        kind: GemvKind,
+        weight: &wgpu::Buffer,
+        rows: usize,
+        cols: usize,
+        x_buf: &wgpu::Buffer,
+        x_off: u32,
+        xn_buf: &wgpu::Buffer,
+        xn_off: u32,
+        y_buf: &wgpu::Buffer,
+        y_off: u32,
+        streams: usize,
+        token_stride: u32,
+        tokens: usize,
+    ) {
+        let entry = match kind {
+            GemvKind::Q8_0 => "hc_up_mix_q8_0",
+            GemvKind::F32 => "hc_up_mix_f32",
+            _ => {
+                self.error.get_or_insert_with(|| {
+                    format!("qwen4exp gpu: {kind:?} is not a hyper-connection up kind")
+                });
+                return;
+            }
+        };
+        let mut p = [0u32; GEMV_UNIFORM_WORDS];
+        p[0] = rows as u32;
+        p[1] = cols as u32;
+        p[3] = x_off;
+        p[4] = y_off;
+        p[7] = xn_off;
+        p[8] = streams as u32;
+        p[9] = token_stride;
+        p[12] = tokens as u32;
+        let d = &self.shared.dummy;
+        self.dispatch(
+            entry,
+            &p,
+            [weight, x_buf, xn_buf, y_buf, d, d, d, d],
+            (rows as u32, tokens as u32),
+        );
+    }
+
     /// Rank-batched gate+up expert GEMV with fused SiLU(gate)*up output.
     #[allow(clippy::too_many_arguments)]
     fn experts_gate_up(
@@ -837,6 +1004,93 @@ impl<'a> Batch<'a> {
         p[8] = rank_words;
         p[9] = x_rank_stride;
         p[10] = y_rank_stride;
+        let d = &self.shared.dummy;
+        self.dispatch(
+            kind.expert_down_entry(),
+            &p,
+            [weight, x_buf, y_buf, d, d, d, d, d],
+            (rows as u32, ranks),
+        );
+    }
+
+    /// Batched routed-experts gate+up across `top_k * tokens` rank slots
+    /// (rank = token * top_k + rank_in_token), with per-token input/output
+    /// slices and fused SiLU(gate)*up.
+    #[allow(clippy::too_many_arguments)]
+    fn experts_gate_up_batched(
+        &mut self,
+        kind: GemvKind,
+        weight: &wgpu::Buffer,
+        ranks: u32,
+        top_k: u32,
+        rows: usize,
+        cols: usize,
+        gate_word_off: u32,
+        up_word_off: u32,
+        rank_words: u32,
+        x_buf: &wgpu::Buffer,
+        x_off: u32,
+        x_token_stride: u32,
+        y_buf: &wgpu::Buffer,
+        y_off: u32,
+        y_token_stride: u32,
+        y_inner_stride: u32,
+    ) {
+        let mut p = [0u32; GEMV_UNIFORM_WORDS];
+        p[0] = rows as u32;
+        p[1] = cols as u32;
+        p[2] = gate_word_off;
+        p[3] = x_off;
+        p[4] = y_off;
+        p[7] = up_word_off;
+        p[8] = rank_words;
+        p[9] = x_token_stride;
+        p[10] = y_token_stride;
+        p[12] = top_k;
+        p[13] = 0;
+        p[14] = y_inner_stride;
+        let d = &self.shared.dummy;
+        self.dispatch(
+            kind.expert_gate_up_entry(),
+            &p,
+            [weight, x_buf, y_buf, d, d, d, d, d],
+            (rows as u32, ranks),
+        );
+    }
+
+    /// Batched routed-experts down across `top_k * tokens` rank slots.
+    #[allow(clippy::too_many_arguments)]
+    fn experts_down_batched(
+        &mut self,
+        kind: GemvKind,
+        weight: &wgpu::Buffer,
+        ranks: u32,
+        top_k: u32,
+        rows: usize,
+        cols: usize,
+        down_word_off: u32,
+        rank_words: u32,
+        x_buf: &wgpu::Buffer,
+        x_off: u32,
+        x_token_stride: u32,
+        x_inner_stride: u32,
+        y_buf: &wgpu::Buffer,
+        y_off: u32,
+        y_token_stride: u32,
+        y_inner_stride: u32,
+    ) {
+        let mut p = [0u32; GEMV_UNIFORM_WORDS];
+        p[0] = rows as u32;
+        p[1] = cols as u32;
+        p[2] = down_word_off;
+        p[3] = x_off;
+        p[4] = y_off;
+        p[8] = rank_words;
+        p[9] = x_token_stride;
+        p[10] = y_token_stride;
+        p[12] = top_k;
+        p[13] = x_inner_stride;
+        p[14] = y_inner_stride;
         let d = &self.shared.dummy;
         self.dispatch(
             kind.expert_down_entry(),
@@ -936,6 +1190,18 @@ fn validate_gpu_geometry(cfg: &Qwen4ExpConfig) -> Result<(), EngineError> {
     let unsupported = |msg: String| EngineError::UnsupportedFeature(format!("qwen4exp gpu: {msg}"));
     if cfg.n_embd == 0 || cfg.n_layer == 0 || cfg.n_vocab == 0 {
         return Err(unsupported("zero hidden/layer/vocab dimension".into()));
+    }
+    if cfg.n_expert == 0 || cfg.n_expert > 2056 {
+        return Err(unsupported(format!(
+            "expert count {} is outside the 1..=2056 routing kernel range",
+            cfg.n_expert
+        )));
+    }
+    if cfg.n_expert_used == 0 || cfg.n_expert_used > cfg.n_expert {
+        return Err(unsupported(format!(
+            "expert_used_count {} is outside 1..=expert_count {}",
+            cfg.n_expert_used, cfg.n_expert
+        )));
     }
     if cfg.hc_count != HC_STREAMS {
         return Err(unsupported(format!(
@@ -1116,7 +1382,7 @@ fn validate_gpu_capacity(
     }
     // build_scratch validates u32 word offsets and all activation/logits sizes.
     let so = build_scratch(cfg, capacity)?;
-    let scratch_bytes = so.total_words as u64 * 4;
+    let scratch_bytes = so.total_words as u64 * 4 * PREFILL_CHUNK_TOKENS as u64;
     check_gpu_buffer_limit(
         "activation scratch/logits arena",
         scratch_bytes,
@@ -1136,17 +1402,15 @@ fn validate_gpu_capacity(
         }
     }
     let max_blocks = blocks as usize;
-    let router_rb_bytes = cfg.n_expert.max(4) as u64 * 4;
-    let scores_rb_bytes = max_blocks.max(4) as u64 * 4;
+    let router_rb_bytes = (cfg.n_expert_used.max(1) * PREFILL_CHUNK_TOKENS).max(4) as u64 * 4;
     let logits_rb_bytes = cfg.n_vocab.max(4) as u64 * 4;
     for (label, bytes) in [
         ("router readback buffer", router_rb_bytes),
-        ("indexer score readback buffer", scores_rb_bytes),
         ("logits readback buffer", logits_rb_bytes),
     ] {
         check_gpu_buffer_limit(label, bytes, max_buffer_bytes, max_binding_bytes)?;
     }
-    let readback_bytes = router_rb_bytes + scores_rb_bytes + logits_rb_bytes;
+    let readback_bytes = router_rb_bytes + logits_rb_bytes;
     Ok(CapacitySizes {
         scratch_bytes,
         state_bytes: state_bytes(cfg, capacity) as u64,
@@ -1563,12 +1827,17 @@ impl Qwen4ExpGpuShared {
         let active_bytes = top_k
             .checked_mul(slot_bytes as u64)
             .ok_or_else(|| EngineError::Inference("active expert buffer size overflow".into()))?;
-        check_gpu_buffer_limit(
-            "active expert buffer",
-            active_bytes,
-            max_buffer_bytes,
-            max_storage_bind,
-        )?;
+        let batch_active_bytes = active_bytes
+            .checked_mul(PREFILL_CHUNK_TOKENS as u64)
+            .ok_or_else(|| {
+                EngineError::Inference("batched active expert buffer size overflow".into())
+            })?;
+        for (label, bytes) in [
+            ("active expert buffer", active_bytes),
+            ("batched active expert buffer", batch_active_bytes),
+        ] {
+            check_gpu_buffer_limit(label, bytes, max_buffer_bytes, max_storage_bind)?;
+        }
         let min_align = device.limits().min_uniform_buffer_offset_alignment as u64;
         let uniform_stride = (min_align.max(256) + 255) / 256 * 256;
         let arena_slots = (UNIFORM_ARENA_BYTES / uniform_stride).max(BATCH_UNIFORM_SLOTS as u64);
@@ -1584,6 +1853,7 @@ impl Qwen4ExpGpuShared {
         let per_slot = state_slot_bytes
             .checked_add(scratch_bytes)
             .and_then(|v| v.checked_add(active_bytes))
+            .and_then(|v| v.checked_add(batch_active_bytes))
             .and_then(|v| v.checked_add(readback_bytes))
             .ok_or_else(|| EngineError::Inference("per-slot GPU memory size overflow".into()))?;
         let slots_u64 = slots as u64;
@@ -1625,13 +1895,14 @@ impl Qwen4ExpGpuShared {
                 format!("the default VRAM budget {effective_budget_mib} MiB (--vram-budget-mib not set)")
             };
             return Err(EngineError::UnsupportedFeature(format!(
-                "qwen4exp gpu: {source} is too small: dense weights {:.1} MiB + uniform arena {:.1} MiB + {} slot(s) x (state {:.1} + scratch/logits {:.1} + active experts {:.1} + readback {:.1}) MiB + minimum {top_k}-slot expert cache {:.1} MiB = {:.1} MiB; raise --vram-budget-mib or lower --ctx-size / slots",
+                "qwen4exp gpu: {source} is too small: dense weights {:.1} MiB + uniform arena {:.1} MiB + {} slot(s) x (state {:.1} + scratch/logits {:.1} + active experts {:.1} + prefill experts {:.1} + readback {:.1}) MiB + minimum {top_k}-slot expert cache {:.1} MiB = {:.1} MiB; raise --vram-budget-mib or lower --ctx-size / slots",
                 dense_bytes as f64 / 1048576.0,
                 arena_bytes as f64 / 1048576.0,
                 slots,
                 state_slot_bytes as f64 / 1048576.0,
                 scratch_bytes as f64 / 1048576.0,
                 active_bytes as f64 / 1048576.0,
+                batch_active_bytes as f64 / 1048576.0,
                 readback_bytes as f64 / 1048576.0,
                 min_cache as f64 / 1048576.0,
                 floor as f64 / 1048576.0,
@@ -1745,6 +2016,8 @@ impl Qwen4ExpGpuShared {
         for entry in [
             "gemv_q8_0",
             "gemv_f32",
+            "gemm_q8_0",
+            "gemm_f32",
             "experts_gate_up_q8_0",
             "experts_gate_up_f32",
             "experts_gate_up_q4k",
@@ -1755,6 +2028,8 @@ impl Qwen4ExpGpuShared {
             "experts_down_q4k",
             "experts_down_q5k",
             "experts_down_q6k",
+            "hc_up_mix_q8_0",
+            "hc_up_mix_f32",
         ] {
             pipes.insert(entry, make_pipe(&device, &layout, &gemv_module, entry));
         }
@@ -1766,8 +2041,7 @@ impl Qwen4ExpGpuShared {
             "gdn_conv",
             "gdn_delta",
             "gdn_out_norm",
-            "hc_mix",
-            "hc_write",
+            "hc_write_norm",
             "ple_norm_gate",
             "ple_gate_rmsnorm",
             "ple_conv_write",
@@ -1776,8 +2050,10 @@ impl Qwen4ExpGpuShared {
             "indexer_q_norm_rope",
             "indexer_tail_pool",
             "indexer_scores",
+            "indexer_select_attended",
             "qsa_attention",
-            "moe_combine",
+            "moe_route_select",
+            "moe_combine_hc_norm",
             "zero_f32",
         ] {
             pipes.insert(entry, make_pipe(&device, &layout, &ops_module, entry));
@@ -1816,20 +2092,21 @@ impl Qwen4ExpGpuShared {
                 state_vram_bytes_per_slot: state_slot_bytes,
                 scratch_vram_bytes_per_slot: scratch_bytes,
                 active_expert_bytes: active_bytes,
+                batch_active_expert_bytes: batch_active_bytes,
                 gpu_ops: vec![
-                    "dense Q8_0/F32 GEMV (embedding, hyper-connection, GDN/QSA/PLE projections, shared expert, router logits, output head)".into(),
-                    "RMSNorm/L2Norm, partial RoPE, SiLU/sigmoid/gating".into(),
-                    "hyper-connection mixing/injection/write".into(),
+                    "dense Q8_0/F32 GEMV with fused epilogues plus batched dense GEMM (embedding, hyper-connection, GDN/QSA/PLE projections, shared expert, router logits, output head)".into(),
+                    "GPU router softmax, top-k selection and weight renormalization (compact top-k index readback only)".into(),
+                    "RMSNorm/L2Norm, partial RoPE, SiLU/sigmoid/gating (batched across prefill chunk tokens)".into(),
+                    "hyper-connection mixing/injection/write (fused down|inject GEMV, up+mix kernel, write+norm)".into(),
                     "GDN depthwise convolution, gated delta-rule recurrence, gated output norm".into(),
-                    "QSA attention, indexer q/k RoPE, block pooling and block scoring".into(),
+                    "QSA attention, indexer q/k RoPE, block pooling, block scoring, GPU top-k block selection and attended-position construction (batched attention across prefill chunk tokens)".into(),
                     "PLE key/value projections, stream gate, dilated convolution and injection".into(),
-                    "routed and shared MoE experts via fused weight-concatenated/rank-batched raw Q4_K/Q5_K/Q6_K/Q8_0/F32 GEMV kernels over VRAM-cached expert slots (GPU copy on hits, host mmap upload on misses)".into(),
+                    "routed and shared MoE experts via fused weight-concatenated/rank-batched raw Q4_K/Q5_K/Q6_K/Q8_0/F32 GEMV kernels (single-token staging into the active buffer; batched chunk staging + batched expert ranks into the prefill buffer; GPU copy on hits, host mmap upload on misses)".into(),
                 ],
                 cpu_ops: vec![
                     "PLE n-gram id hashing and 14 GiB table row gather (lookup_rows on host mmap/RAM)".into(),
-                    "MoE router softmax/top-k selection and weight renormalization".into(),
-                    "indexer top-k block selection and attended-position list construction".into(),
-                    "expert cache LRU/upload decisions and host-to-VRAM expert staging".into(),
+                    "expert cache LRU decision and host-to-VRAM expert staging (miss uploads via host slices; hit slots copied GPU-side into the active/batched buffer)".into(),
+                    "compact top-k router index readback to drive expert-cache staging (one 8-word readback per layer in both decode and batched prefill)".into(),
                     "sampling and the final logits readback".into(),
                 ],
             };
@@ -1977,10 +2254,8 @@ struct ScratchOffsets {
     mixed: u32,
     mixed2: u32,
     y: u32,
-    y2: u32,
     xnorm: u32,
     hc_low: u32,
-    hc_mix: u32,
     hc_raw: u32,
     qkv: u32,
     beta_alpha: u32,
@@ -1999,6 +2274,7 @@ struct ScratchOffsets {
     positions: u32,
     attn_out: u32,
     router_logits: u32,
+    top_idx: u32,
     sh_h: u32,
     sh_down: u32,
     dot: u32,
@@ -2012,7 +2288,57 @@ struct ScratchOffsets {
     ple_gated: u32,
     ple_gated_normed: u32,
     logits: u32,
+    batch_route_idx: u32,
     total_words: u32,
+}
+
+impl ScratchOffsets {
+    /// View of the same single-token layout shifted to another token slot in
+    /// the batched prefill scratch arena.
+    fn shifted(&self, delta: u32) -> Self {
+        Self {
+            stack: self.stack + delta,
+            mixed: self.mixed + delta,
+            mixed2: self.mixed2 + delta,
+            y: self.y + delta,
+            xnorm: self.xnorm + delta,
+            hc_low: self.hc_low + delta,
+            hc_raw: self.hc_raw + delta,
+            qkv: self.qkv + delta,
+            beta_alpha: self.beta_alpha + delta,
+            conv: self.conv + delta,
+            core: self.core + delta,
+            x_tiled: self.x_tiled + delta,
+            q_gate_raw: self.q_gate_raw + delta,
+            q_normed: self.q_normed + delta,
+            gate_sig: self.gate_sig + delta,
+            k_raw: self.k_raw + delta,
+            v_raw: self.v_raw + delta,
+            iq_raw: self.iq_raw + delta,
+            iq: self.iq + delta,
+            ik_raw: self.ik_raw + delta,
+            scores: self.scores + delta,
+            positions: self.positions + delta,
+            attn_out: self.attn_out + delta,
+            router_logits: self.router_logits + delta,
+            top_idx: self.top_idx + delta,
+            sh_h: self.sh_h + delta,
+            sh_down: self.sh_down + delta,
+            dot: self.dot + delta,
+            exp_h_all: self.exp_h_all + delta,
+            exp_down_tmp: self.exp_down_tmp + delta,
+            top_w: self.top_w + delta,
+            ple_emb: self.ple_emb + delta,
+            ple_key: self.ple_key + delta,
+            ple_value: self.ple_value + delta,
+            ple_gate: self.ple_gate + delta,
+            ple_gated: self.ple_gated + delta,
+            ple_gated_normed: self.ple_gated_normed + delta,
+            logits: self.logits + delta,
+            batch_route_idx: self.batch_route_idx + delta,
+            total_words: self.total_words,
+        }
+    }
 }
 
 fn build_scratch(cfg: &Qwen4ExpConfig, capacity: usize) -> Result<ScratchOffsets, EngineError> {
@@ -2041,15 +2367,17 @@ fn build_scratch(cfg: &Qwen4ExpConfig, capacity: usize) -> Result<ScratchOffsets
             off as u32
         }};
     }
+    let streams = cfg.hc_count;
     let stack = alloc!(width);
     let mixed = alloc!(hidden);
     let mixed2 = alloc!(hidden);
     let y = alloc!(hidden);
-    let y2 = alloc!(hidden);
     let xnorm = alloc!(width);
-    let hc_low = alloc!(cfg.hc_lowrank);
-    let hc_mix = alloc!(width);
-    let hc_raw = alloc!(HC_STREAMS);
+    let lowrank = cfg.hc_lowrank;
+    // The concatenated down|inject projection writes low-rank outputs followed
+    // by the `streams` injection rows in one GEMV.
+    let hc_low = alloc!(lowrank + streams);
+    let hc_raw = hc_low + lowrank as u32;
     let qkv = alloc!(channels + vdim);
     let beta_alpha = alloc!(2 * cfg.gdn_v_heads);
     let conv = alloc!(channels);
@@ -2070,6 +2398,7 @@ fn build_scratch(cfg: &Qwen4ExpConfig, capacity: usize) -> Result<ScratchOffsets
     let attn_out = alloc!(qdim);
     let router_logits = alloc!(cfg.n_expert);
     let top_k = cfg.n_expert_used.max(1);
+    let top_idx = alloc!(top_k);
     let sh_h = alloc!(cfg.n_ff_shared);
     let sh_down = alloc!(hidden);
     let dot = alloc!(1);
@@ -2083,15 +2412,16 @@ fn build_scratch(cfg: &Qwen4ExpConfig, capacity: usize) -> Result<ScratchOffsets
     let ple_gated = alloc!(width);
     let ple_gated_normed = alloc!(width);
     let logits = alloc!(cfg.n_vocab);
+    // Contiguous top-k index slots for one batched prefill chunk (one row per
+    // token); live in the base token slot and are not shifted per token.
+    let batch_route_idx = alloc!(PREFILL_CHUNK_TOKENS * top_k);
     Ok(ScratchOffsets {
         stack,
         mixed,
         mixed2,
         y,
-        y2,
         xnorm,
         hc_low,
-        hc_mix,
         hc_raw,
         qkv,
         beta_alpha,
@@ -2110,6 +2440,7 @@ fn build_scratch(cfg: &Qwen4ExpConfig, capacity: usize) -> Result<ScratchOffsets
         positions,
         attn_out,
         router_logits,
+        top_idx,
         sh_h,
         sh_down,
         dot,
@@ -2123,6 +2454,7 @@ fn build_scratch(cfg: &Qwen4ExpConfig, capacity: usize) -> Result<ScratchOffsets
         ple_gated,
         ple_gated_normed,
         logits,
+        batch_route_idx,
         total_words: cur as u32,
     })
 }
@@ -2136,6 +2468,8 @@ pub struct Qwen4ExpGpuRunner {
     tokens: Vec<u32>,
     logits: Vec<f32>,
     ngram_previous: Vec<i32>,
+    ple_rows: Vec<u64>,
+    ple_emb: Vec<f32>,
     scratch: wgpu::Buffer,
     gdn_state: wgpu::Buffer,
     kv_k: wgpu::Buffer,
@@ -2144,8 +2478,8 @@ pub struct Qwen4ExpGpuRunner {
     tail: wgpu::Buffer,
     ple_history: wgpu::Buffer,
     active_experts: wgpu::Buffer,
+    batch_experts: wgpu::Buffer,
     router_rb: wgpu::Buffer,
-    scores_rb: wgpu::Buffer,
     logits_rb: wgpu::Buffer,
     so: ScratchOffsets,
     max_blocks: usize,
@@ -2189,7 +2523,11 @@ impl Qwen4ExpGpuRunner {
         let so = build_scratch(&cfg, capacity)?;
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        let scratch = storage_buffer(device, "loki-qwen4-scratch", so.total_words as u64 * 4);
+        let scratch = storage_buffer(
+            device,
+            "loki-qwen4-scratch",
+            so.total_words as u64 * 4 * PREFILL_CHUNK_TOKENS as u64,
+        );
         let gdn_conv_len = cfg.gdn_conv_channels() * 3;
         let gdn_ssm_len = cfg.gdn_v_heads * cfg.gdn_head_dim * cfg.gdn_head_dim;
         let gdn_words = cfg.gdn_layers() * (gdn_conv_len + gdn_ssm_len);
@@ -2212,8 +2550,16 @@ impl Qwen4ExpGpuRunner {
         let top_k = cfg.n_expert_used.max(1);
         let active_bytes = (top_k as u64).saturating_mul(shared.layout_info.expert_slot_bytes);
         let active_experts = storage_buffer(device, "loki-qwen4-active-experts", active_bytes);
-        let router_rb = readback_buffer(device, "loki-qwen4-router-rb", cfg.n_expert);
-        let scores_rb = readback_buffer(device, "loki-qwen4-scores-rb", max_blocks);
+        let batch_experts = storage_buffer(
+            device,
+            "loki-qwen4-batch-experts",
+            active_bytes * PREFILL_CHUNK_TOKENS as u64,
+        );
+        let router_rb = readback_buffer(
+            device,
+            "loki-qwen4-router-rb",
+            (cfg.n_expert_used.max(1) * PREFILL_CHUNK_TOKENS).max(4),
+        );
         let logits_rb = readback_buffer(device, "loki-qwen4-logits-rb", cfg.n_vocab);
         let _ = device.poll(wgpu::Maintain::Wait);
         let oom_error = pollster::block_on(device.pop_error_scope());
@@ -2229,6 +2575,8 @@ impl Qwen4ExpGpuRunner {
             )));
         }
         let ngram_previous = vec![cfg.ple_eos_token_id as i32; cfg.ngram.context_len()];
+        let ple_rows = vec![0u64; cfg.ngram_heads()];
+        let ple_emb = vec![0.0f32; cfg.n_embd];
         let logits = vec![0.0f32; cfg.n_vocab];
         let mut runner = Self {
             gpu_id: NEXT_RUNNER_ID.fetch_add(1, Ordering::Relaxed),
@@ -2238,6 +2586,8 @@ impl Qwen4ExpGpuRunner {
             tokens: Vec::new(),
             logits,
             ngram_previous,
+            ple_rows,
+            ple_emb,
             scratch,
             gdn_state,
             kv_k,
@@ -2246,8 +2596,8 @@ impl Qwen4ExpGpuRunner {
             tail,
             ple_history,
             active_experts,
+            batch_experts,
             router_rb,
-            scores_rb,
             logits_rb,
             so,
             max_blocks,
@@ -2375,12 +2725,33 @@ impl Qwen4ExpGpuRunner {
                 capacity: self.capacity,
             });
         }
-        for (i, &token) in tokens.iter().enumerate() {
-            let want = need_last_logits && i + 1 == tokens.len();
-            if let Err(error) = self.forward_inner(token, start_pos + i, want) {
+        let ratio = self.shared.cfg.indexer_compress_ratio.max(1);
+        let budget_blocks = self.shared.cfg.indexer_budget / ratio;
+        let mut offset = 0usize;
+        while offset < tokens.len() {
+            let pos = start_pos + offset;
+            let max_m = (tokens.len() - offset).min(PREFILL_CHUNK_TOKENS);
+            let mut dense = 0usize;
+            while dense < max_m && ((pos + dense + 1) / ratio) <= budget_blocks {
+                dense += 1;
+            }
+            if dense >= 2 {
+                let want = need_last_logits && offset + dense == tokens.len();
+                if let Err(error) =
+                    self.forward_batch_chunk(&tokens[offset..offset + dense], pos, want)
+                {
+                    self.reset();
+                    return Err(error);
+                }
+                offset += dense;
+                continue;
+            }
+            let want = need_last_logits && offset + 1 == tokens.len();
+            if let Err(error) = self.forward_inner(tokens[offset], pos, want) {
                 self.reset();
                 return Err(error);
             }
+            offset += 1;
         }
         Ok(if need_last_logits {
             Some(self.logits.clone())
@@ -2429,18 +2800,53 @@ impl Qwen4ExpGpuRunner {
         self.fail_next_readback.set(true);
     }
 
-    fn read_words(
-        &self,
-        src: &wgpu::Buffer,
-        src_word: u32,
-        count: usize,
-        rb: &wgpu::Buffer,
-    ) -> Result<Vec<f32>, EngineError> {
+    /// Map an already-queued copy into a readback buffer, wait for the GPU
+    /// submission, and return the raw u32 words. The first call after
+    /// `debug_arm_readback_failure` fails to exercise rollback paths.
+    fn map_read_u32(&self, rb: &wgpu::Buffer, count: usize) -> Result<Vec<u32>, EngineError> {
         if self.fail_next_readback.replace(false) {
             return Err(EngineError::Inference(
                 "qwen4exp gpu: injected readback failure".into(),
             ));
         }
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let bytes = (count * 4) as u64;
+        if bytes > rb.size() {
+            return Err(EngineError::Inference(format!(
+                "qwen4exp gpu: readback of {bytes} bytes exceeds buffer {} bytes",
+                rb.size()
+            )));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        rb.slice(0..bytes)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+        let _ = self.shared.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|_| EngineError::Inference("qwen4exp gpu: readback callback dropped".into()))?
+            .map_err(|e| {
+                EngineError::Inference(format!("qwen4exp gpu: readback map failed: {e}"))
+            })?;
+        let out: Vec<u32> = {
+            let view = rb.slice(0..bytes).get_mapped_range();
+            view.chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        };
+        rb.unmap();
+        Ok(out)
+    }
+
+    fn read_u32(
+        &self,
+        src: &wgpu::Buffer,
+        src_word: u32,
+        count: usize,
+        rb: &wgpu::Buffer,
+    ) -> Result<Vec<u32>, EngineError> {
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -2459,40 +2865,37 @@ impl Qwen4ExpGpuRunner {
                 });
         encoder.copy_buffer_to_buffer(src, src_word as u64 * 4, rb, 0, bytes);
         self.shared.queue.submit(Some(encoder.finish()));
-        let (tx, rx) = std::sync::mpsc::channel();
-        rb.slice(0..bytes)
-            .map_async(wgpu::MapMode::Read, move |res| {
-                let _ = tx.send(res);
-            });
-        let _ = self.shared.device.poll(wgpu::Maintain::Wait);
-        rx.recv()
-            .map_err(|_| EngineError::Inference("qwen4exp gpu: readback callback dropped".into()))?
-            .map_err(|e| {
-                EngineError::Inference(format!("qwen4exp gpu: readback map failed: {e}"))
-            })?;
-        let out: Vec<f32> = {
-            let view = rb.slice(0..bytes).get_mapped_range();
-            view.chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect()
-        };
-        rb.unmap();
-        Ok(out)
+        self.map_read_u32(rb, count)
+    }
+
+    fn read_words(
+        &self,
+        src: &wgpu::Buffer,
+        src_word: u32,
+        count: usize,
+        rb: &wgpu::Buffer,
+    ) -> Result<Vec<f32>, EngineError> {
+        Ok(self
+            .read_u32(src, src_word, count, rb)?
+            .into_iter()
+            .map(f32::from_bits)
+            .collect())
     }
 
     #[allow(clippy::too_many_arguments)]
     fn hc_read(
         &self,
         batch: &mut Batch<'_>,
+        so: &ScratchOffsets,
         down_idx: usize,
         up_idx: usize,
         norm_off: u32,
         out_mixed: u32,
         out_raw: Option<u32>,
+        skip_norm: bool,
     ) -> Result<(), EngineError> {
         let shared = &self.shared;
         let cfg = &shared.cfg;
-        let so = &self.so;
         let scratch = &self.scratch;
         let aux = &shared.aux;
         let d = &shared.dummy;
@@ -2500,92 +2903,186 @@ impl Qwen4ExpGpuRunner {
         let width = cfg.hc_width();
         let streams = cfg.hc_count;
         let lowrank = cfg.hc_lowrank;
-        let p = OpParams::new()
-            .n(width)
-            .groups(streams)
-            .gs(hidden)
-            .off(0, so.stack)
-            .off(1, norm_off)
-            .off(2, so.xnorm)
-            .f0(cfg.rms_eps)
-            .a(0);
-        batch.ops(
-            "rms_norm_groups",
-            p,
-            [scratch, aux, scratch, d, d, d, d, d],
-            (streams as u32, 1),
-        );
-        let down = &shared.weights[down_idx];
-        batch.gemv_epi(
-            down.kind,
-            &down.buf,
-            lowrank,
-            down.cols,
-            0,
-            scratch,
-            so.xnorm,
-            scratch,
-            so.hc_low,
-            1,
-            1.0 / streams as f32,
-        );
-        let up = &shared.weights[up_idx];
-        // Sigmoid epilogue produces the stream mixing weights directly.
-        batch.gemv_epi(
-            up.kind, &up.buf, up.rows, up.cols, 0, scratch, so.hc_low, scratch, so.hc_mix, 2, 0.0,
-        );
-        let p = OpParams::new()
-            .n(hidden)
-            .groups(streams)
-            .off(0, so.xnorm)
-            .off(1, so.hc_mix)
-            .off(2, out_mixed);
-        batch.ops(
-            "hc_mix",
-            p,
-            [scratch, scratch, scratch, d, d, d, d, d],
-            grid_1d(hidden, 256),
-        );
-        if let Some(raw) = out_raw {
-            let rw = down
-                .kind
-                .row_words(down.cols)
-                .map_err(EngineError::Inference)?;
-            let woff = (lowrank as u32).checked_mul(rw).ok_or_else(|| {
-                EngineError::Inference("qwen4exp gpu: inject offset overflow".into())
-            })?;
-            batch.gemv(
-                down.kind, &down.buf, streams, down.cols, woff, scratch, so.xnorm, scratch, raw,
+        if !skip_norm {
+            let p = OpParams::new()
+                .n(width)
+                .groups(streams)
+                .gs(hidden)
+                .off(0, so.stack)
+                .off(1, norm_off)
+                .off(2, so.xnorm)
+                .f0(cfg.rms_eps)
+                .a(0);
+            batch.ops(
+                "rms_norm_groups",
+                p,
+                [scratch, aux, scratch, d, d, d, d, d],
+                (streams as u32, 1),
             );
         }
+        let down = &shared.weights[down_idx];
+        let inv_streams = 1.0 / streams as f32;
+        // One GEMV produces both the low-rank rows and the trailing injection
+        // rows: epilogue 3 applies SiLU(x/streams) only to rows < epi_rows
+        // (here lowrank), leaving the raw injection values untouched.
+        if out_raw.is_some() {
+            batch.gemv_epi_rows(
+                down.kind,
+                &down.buf,
+                lowrank + streams,
+                down.cols,
+                0,
+                scratch,
+                so.xnorm,
+                scratch,
+                so.hc_low,
+                3,
+                inv_streams,
+                lowrank as u32,
+            );
+        } else {
+            batch.gemv_epi(
+                down.kind,
+                &down.buf,
+                lowrank,
+                down.cols,
+                0,
+                scratch,
+                so.xnorm,
+                scratch,
+                so.hc_low,
+                1,
+                inv_streams,
+            );
+        }
+        let up = &shared.weights[up_idx];
+        batch.hc_up_mix(
+            up.kind, &up.buf, hidden, up.cols, scratch, so.hc_low, scratch, so.xnorm, scratch,
+            out_mixed, streams, 0, 1,
+        );
         Ok(())
     }
 
+    /// Batched variant of `hc_read` over `tokens` tokens in consecutive scratch
+    /// slots starting at `so`: the grouped norm, concatenated down|inject GEMM
+    /// and fused up+mix each run as one dispatch across tokens.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_read_batched(
+        &self,
+        batch: &mut Batch<'_>,
+        so: &ScratchOffsets,
+        token_stride: u32,
+        tokens: usize,
+        down_idx: usize,
+        up_idx: usize,
+        norm_off: u32,
+        out_mixed: u32,
+        out_raw: Option<u32>,
+        skip_norm: bool,
+    ) -> Result<(), EngineError> {
+        let shared = &self.shared;
+        let cfg = &shared.cfg;
+        let scratch = &self.scratch;
+        let aux = &shared.aux;
+        let d = &shared.dummy;
+        let hidden = cfg.n_embd;
+        let width = cfg.hc_width();
+        let streams = cfg.hc_count;
+        let lowrank = cfg.hc_lowrank;
+        if !skip_norm {
+            let p = OpParams::new()
+                .n(width)
+                .groups(streams)
+                .gs(hidden)
+                .off(0, so.stack)
+                .off(1, norm_off)
+                .off(2, so.xnorm)
+                .f0(cfg.rms_eps)
+                .a(0)
+                .h(token_stride);
+            batch.ops(
+                "rms_norm_groups",
+                p,
+                [scratch, aux, scratch, d, d, d, d, d],
+                (streams as u32, tokens as u32),
+            );
+        }
+        let down = &shared.weights[down_idx];
+        let inv_streams = 1.0 / streams as f32;
+        if out_raw.is_some() {
+            batch.gemm_epi(
+                down.kind,
+                &down.buf,
+                lowrank + streams,
+                down.cols,
+                0,
+                scratch,
+                so.xnorm,
+                so.hc_low,
+                token_stride,
+                tokens,
+                3,
+                inv_streams,
+                lowrank as u32,
+            );
+        } else {
+            batch.gemm_epi(
+                down.kind,
+                &down.buf,
+                lowrank,
+                down.cols,
+                0,
+                scratch,
+                so.xnorm,
+                so.hc_low,
+                token_stride,
+                tokens,
+                1,
+                inv_streams,
+                0,
+            );
+        }
+        let up = &shared.weights[up_idx];
+        batch.hc_up_mix(
+            up.kind,
+            &up.buf,
+            hidden,
+            up.cols,
+            scratch,
+            so.hc_low,
+            scratch,
+            so.xnorm,
+            scratch,
+            out_mixed,
+            streams,
+            token_stride,
+            tokens,
+        );
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_attention(
         &self,
         batch: &mut Batch<'_>,
-        attended: &[usize],
+        so: &ScratchOffsets,
+        n_attended: usize,
         kv_layer_off: u32,
+        indirect_positions: bool,
+        tokens: usize,
+        token_stride: u32,
     ) -> Result<(), EngineError> {
-        if attended.len() > MAX_ATTENDED {
+        if n_attended + tokens.saturating_sub(1) > MAX_ATTENDED {
             return Err(EngineError::Inference(format!(
-                "qwen4exp gpu: {} attended positions exceed kernel capacity {MAX_ATTENDED}",
-                attended.len()
+                "qwen4exp gpu: up to {} attended positions exceed kernel capacity {MAX_ATTENDED}",
+                n_attended + tokens.saturating_sub(1)
             )));
         }
         let shared = &self.shared;
         let cfg = &shared.cfg;
-        let so = &self.so;
-        let bytes: Vec<u8> = attended
-            .iter()
-            .flat_map(|&p| (p as u32).to_le_bytes())
-            .collect();
-        shared
-            .queue
-            .write_buffer(&self.scratch, so.positions as u64 * 4, &bytes);
         let hd = cfg.head_dim;
         let p = OpParams::new()
-            .n(attended.len())
+            .n(n_attended)
             .k(hd)
             .a(cfg.n_head as u32)
             .b(cfg.n_head_kv as u32)
@@ -2596,7 +3093,9 @@ impl Qwen4ExpGpuRunner {
             .off(3, kv_layer_off)
             .off(4, so.positions)
             .off(5, so.attn_out)
-            .f0(1.0 / (hd as f32).sqrt());
+            .f0(1.0 / (hd as f32).sqrt())
+            .f1(if indirect_positions { 1.0 } else { 0.0 })
+            .h(token_stride);
         let d = &shared.dummy;
         batch.ops(
             "qsa_attention",
@@ -2611,7 +3110,7 @@ impl Qwen4ExpGpuRunner {
                 d,
                 d,
             ],
-            (cfg.n_head as u32, 1),
+            (cfg.n_head as u32, tokens as u32),
         );
         Ok(())
     }
@@ -2692,30 +3191,29 @@ impl Qwen4ExpGpuRunner {
         for layer in 0..cfg.n_layer {
             if layer == PLE_LAYER {
                 if let Some(ple_w) = shared.ple.as_ref() {
-                    let mut rows = vec![0u64; cfg.ngram_heads()];
                     cfg.ngram
                         .row_ids(
                             &mut self.ngram_previous,
                             token,
                             cfg.ple_eos_token_id as i32,
                             cfg.n_vocab as u32,
-                            &mut rows,
+                            &mut self.ple_rows,
                         )
                         .map_err(|e| {
                             EngineError::Inference(format!("qwen4exp n-gram hash: {e}"))
                         })?;
-                    let mut ple_emb = vec![0.0f32; hidden];
+                    self.ple_emb.fill(0.0);
                     lookup_rows(
                         &shared.gguf,
                         "per_layer_token_embd.weight",
-                        &rows,
-                        &mut ple_emb,
+                        &self.ple_rows,
+                        &mut self.ple_emb,
                     )
                     .map_err(|e| EngineError::Inference(format!("qwen4exp n-gram table: {e}")))?;
                     shared.queue.write_buffer(
                         scratch,
                         so.ple_emb as u64 * 4,
-                        bytemuck::cast_slice(&ple_emb),
+                        bytemuck::cast_slice(&self.ple_emb),
                     );
                     let kv = &shared.weights[ple_w.keyvalue];
                     batch.gemv(
@@ -2782,13 +3280,19 @@ impl Qwen4ExpGpuRunner {
             }
 
             let layer_w = &shared.layers[layer];
+            // Layer 0 (fresh embedding) and the PLE layer (which injects into
+            // the stack just above) need a fresh grouped RMS norm; every other
+            // layer consumes the norm produced by the previous fused FFN write.
+            let skip_attn_norm = layer != 0 && layer != PLE_LAYER;
             self.hc_read(
                 &mut batch,
+                &self.so,
                 layer_w.hc_attn_down,
                 layer_w.hc_attn_up,
                 layer_w.attn_hc_norm,
                 so.mixed,
                 Some(so.hc_raw),
+                skip_attn_norm,
             )?;
 
             match &layer_w.mixer {
@@ -3041,20 +3545,42 @@ impl Qwen4ExpGpuRunner {
                             ],
                             (complete_blocks as u32, 1),
                         );
-                        batch.submit()?;
-                        let scores =
-                            self.read_words(scratch, so.scores, complete_blocks, &self.scores_rb)?;
-                        let selected = select_indexer_blocks(&scores, budget_blocks);
-                        let attended = indexer_attended_positions(
-                            complete_blocks,
-                            tail_after,
-                            ratio,
-                            &selected,
+                        let tail_start = (complete_blocks * ratio) as u32;
+                        let p = OpParams::new()
+                            .n(complete_blocks)
+                            .k(budget_blocks)
+                            .a(ratio as u32)
+                            .b(tail_after as u32)
+                            .c(tail_start)
+                            .off(0, so.scores)
+                            .off(1, so.positions);
+                        batch.ops(
+                            "indexer_select_attended",
+                            p,
+                            [scratch, scratch, dummy, dummy, dummy, dummy, dummy, dummy],
+                            (1, 1),
                         );
-                        self.dispatch_attention(&mut batch, &attended, kv_layer_off)?;
+                        let attended_len = budget_blocks * ratio + tail_after;
+                        self.dispatch_attention(
+                            &mut batch,
+                            &self.so,
+                            attended_len,
+                            kv_layer_off,
+                            true,
+                            1,
+                            0,
+                        )?;
                     } else {
-                        let attended: Vec<usize> = (0..=pos).collect();
-                        self.dispatch_attention(&mut batch, &attended, kv_layer_off)?;
+                        let attended_len = pos + 1;
+                        self.dispatch_attention(
+                            &mut batch,
+                            &self.so,
+                            attended_len,
+                            kv_layer_off,
+                            false,
+                            1,
+                            0,
+                        )?;
                     }
                     let wo = &shared.weights[w.attn_out];
                     batch.gemv(
@@ -3072,28 +3598,34 @@ impl Qwen4ExpGpuRunner {
                 }
             }
 
-            // Hyper-connection write of the mixer output.
+            // Hyper-connection write of the mixer output + the grouped RMS
+            // norm of the FFN input in one fused dispatch.
             let p = OpParams::new()
                 .n(hidden)
                 .groups(streams)
                 .off(0, so.stack)
                 .off(1, so.y)
-                .off(2, so.hc_raw);
+                .off(2, so.xnorm)
+                .off(3, so.hc_raw)
+                .off(4, layer_w.ffn_hc_norm)
+                .f0(cfg.rms_eps);
             batch.ops(
-                "hc_write",
+                "hc_write_norm",
                 p,
-                [scratch, scratch, scratch, dummy, dummy, dummy, dummy, dummy],
-                grid_1d(width, 256),
+                [scratch, scratch, aux, scratch, scratch, dummy, dummy, dummy],
+                (streams as u32, 1),
             );
 
             // FFN hyper-connection read + MoE router logits.
             self.hc_read(
                 &mut batch,
+                &self.so,
                 layer_w.hc_ffn_down,
                 layer_w.hc_ffn_up,
                 layer_w.ffn_hc_norm,
                 so.mixed2,
                 Some(so.hc_raw),
+                true,
             )?;
             let rw = &shared.weights[layer_w.moe.gate_inp];
             batch.gemv(
@@ -3108,22 +3640,75 @@ impl Qwen4ExpGpuRunner {
                 so.router_logits,
             );
 
+            // GPU-side router softmax/top-k; only the compact top-k expert
+            // indices are read back for cache staging.
+            let top_k = cfg.n_expert_used;
+            let pr = OpParams::new()
+                .n(cfg.n_expert)
+                .a(top_k as u32)
+                .off(0, so.router_logits)
+                .off(1, so.top_idx)
+                .off(2, so.top_w);
+            batch.ops(
+                "moe_route_select",
+                pr,
+                [scratch, scratch, scratch, dummy, dummy, dummy, dummy, dummy],
+                (1, 1),
+            );
+            let moe = &layer_w.moe;
+            // Shared expert gate+up (fused SiLU(gate)*up), down, score dot.
+            // Encoded into the same batch as the router so the shared expert
+            // does not add a submission.
+            let mg = &shared.weights[moe.sh_gateup];
+            let mg_rw = mg.kind.row_words(mg.cols).map_err(EngineError::Inference)?;
+            let shared_up_word = (ff_shared as u32) * mg_rw;
+            batch.experts_gate_up(
+                mg.kind,
+                &mg.buf,
+                1,
+                ff_shared,
+                mg.cols,
+                0,
+                shared_up_word,
+                0,
+                scratch,
+                so.mixed2,
+                0,
+                scratch,
+                so.sh_h,
+                ff_shared as u32,
+            );
+            let gd = &shared.weights[moe.sh_down];
+            batch.gemv(
+                gd.kind, &gd.buf, gd.rows, gd.cols, 0, scratch, so.sh_h, scratch, so.sh_down,
+            );
+            batch.gemv(
+                GemvKind::F32,
+                aux,
+                1,
+                hidden,
+                moe.shexp_score_off,
+                scratch,
+                so.mixed2,
+                scratch,
+                so.dot,
+            );
             batch.submit()?;
-            let mut router_logits =
-                self.read_words(scratch, so.router_logits, cfg.n_expert, &self.router_rb)?;
-            let (top_idx, top_w) = moe_route(&mut router_logits, cfg.n_expert_used);
-
-            // Routing weights live in the scratch arena for the combine kernel.
-            let top_bytes: Vec<u8> = top_w.iter().flat_map(|w| w.to_le_bytes()).collect();
-            shared
-                .queue
-                .write_buffer(scratch, so.top_w as u64 * 4, &top_bytes);
+            let top_idx_words = self.read_u32(scratch, so.top_idx, top_k, &self.router_rb)?;
+            let top_idx: Vec<usize> = top_idx_words.iter().map(|&v| v as usize).collect();
+            for &expert in &top_idx {
+                if expert >= cfg.n_expert {
+                    return Err(EngineError::Inference(format!(
+                        "qwen4exp gpu: router selected expert {expert} outside 0..{}",
+                        cfg.n_expert
+                    )));
+                }
+            }
 
             // Resolve the routed experts in the VRAM cache, stage every expert
             // for this layer into the single active-expert buffer (host upload
             // on a miss, GPU copy on a hit; misses are mirrored into the cache
-            // by a GPU copy), then encode the whole MoE block in one batch.
-            let moe = &layer_w.moe;
+            // by a GPU copy), then encode the routed MoE block.
             let slot_bytes_u64 = shared.layout_info.expert_slot_bytes;
             let rank_words = (slot_bytes_u64 / 4) as u32;
             let gate_off = moe.gate_off();
@@ -3132,16 +3717,14 @@ impl Qwen4ExpGpuRunner {
             let gate_word_off = (gate_off / 4) as u32;
             let up_word_off = (up_off / 4) as u32;
             let down_word_off = (down_off / 4) as u32;
-            let top_k = top_idx.len();
             let mut cache_guard = shared.cache.lock().map_err(|_| EngineError::LockPoisoned)?;
             let cache = &mut *cache_guard;
-            let mut mbatch = Batch::new(&shared, self.gpu_id);
             for (rank, &expert) in top_idx.iter().enumerate() {
                 let (slot, hit) = cache.acquire(layer, expert);
                 let (chunk_idx, slot_byte) = cache.slot_location(slot);
                 let active_base = (rank as u64) * slot_bytes_u64;
                 if hit {
-                    mbatch.copy_buffer(
+                    batch.copy_buffer(
                         &cache.chunks[chunk_idx],
                         slot_byte,
                         &self.active_experts,
@@ -3174,7 +3757,7 @@ impl Qwen4ExpGpuRunner {
                         );
                         cache.uploaded_bytes += slice.len() as u64;
                     }
-                    mbatch.copy_buffer(
+                    batch.copy_buffer(
                         &self.active_experts,
                         active_base,
                         &cache.chunks[chunk_idx],
@@ -3183,46 +3766,11 @@ impl Qwen4ExpGpuRunner {
                     );
                 }
             }
-
-            // Shared expert gate+up (fused SiLU(gate)*up), down, score dot.
-            let mg = &shared.weights[moe.sh_gateup];
-            let mg_rw = mg.kind.row_words(mg.cols).map_err(EngineError::Inference)?;
-            let shared_up_word = (ff_shared as u32) * mg_rw;
-            mbatch.experts_gate_up(
-                mg.kind,
-                &mg.buf,
-                1,
-                ff_shared,
-                mg.cols,
-                0,
-                shared_up_word,
-                0,
-                scratch,
-                so.mixed2,
-                0,
-                scratch,
-                so.sh_h,
-                ff_shared as u32,
-            );
-            let gd = &shared.weights[moe.sh_down];
-            mbatch.gemv(
-                gd.kind, &gd.buf, gd.rows, gd.cols, 0, scratch, so.sh_h, scratch, so.sh_down,
-            );
-            mbatch.gemv(
-                GemvKind::F32,
-                aux,
-                1,
-                hidden,
-                moe.shexp_score_off,
-                scratch,
-                so.mixed2,
-                scratch,
-                so.dot,
-            );
+            drop(cache_guard);
             // All top-k routed experts in two rank-batched dispatches.
             let ge = &moe.gate_exps;
             let de = &moe.down_exps;
-            mbatch.experts_gate_up(
+            batch.experts_gate_up(
                 ge.kind,
                 &self.active_experts,
                 top_k as u32,
@@ -3238,7 +3786,7 @@ impl Qwen4ExpGpuRunner {
                 so.exp_h_all,
                 ge.rows_per_expert as u32,
             );
-            mbatch.experts_down(
+            batch.experts_down(
                 de.kind,
                 &self.active_experts,
                 top_k as u32,
@@ -3253,46 +3801,48 @@ impl Qwen4ExpGpuRunner {
                 so.exp_down_tmp,
                 de.rows_per_expert as u32,
             );
+            // Fused combine + FFN hyper-connection write + next grouped RMS
+            // norm (next layer's attention norm, or the final output norm).
+            let next_norm_off = if layer + 1 < cfg.n_layer {
+                shared.layers[layer + 1].attn_hc_norm
+            } else {
+                shared.out_hc_norm
+            };
             let p = OpParams::new()
                 .n(hidden)
+                .groups(streams)
                 .a(top_k as u32)
                 .off(0, so.exp_down_tmp)
                 .off(1, so.sh_down)
                 .off(2, so.dot)
                 .off(3, so.top_w)
-                .off(4, so.y2);
-            mbatch.ops(
-                "moe_combine",
+                .off(4, so.stack)
+                .off(5, so.xnorm)
+                .off(6, next_norm_off)
+                .off(7, so.hc_raw)
+                .f0(cfg.rms_eps);
+            batch.ops(
+                "moe_combine_hc_norm",
                 p,
                 [
-                    scratch, scratch, scratch, scratch, scratch, dummy, dummy, dummy,
+                    scratch, scratch, scratch, scratch, scratch, scratch, aux, dummy,
                 ],
-                grid_1d(hidden, 256),
+                (streams as u32, 1),
             );
-            let p = OpParams::new()
-                .n(hidden)
-                .groups(streams)
-                .off(0, so.stack)
-                .off(1, so.y2)
-                .off(2, so.hc_raw);
-            mbatch.ops(
-                "hc_write",
-                p,
-                [scratch, scratch, scratch, dummy, dummy, dummy, dummy, dummy],
-                grid_1d(width, 256),
-            );
-            mbatch.submit()?;
-            drop(cache_guard);
+            batch.submit()?;
         }
 
-        // Final collapse and output head.
+        // Final collapse and output head. The last layer's fused FFN write
+        // already produced the output-normed `xnorm`.
         self.hc_read(
             &mut batch,
+            &self.so,
             shared.out_hc_down,
             shared.out_hc_up,
             shared.out_hc_norm,
             so.mixed,
             None,
+            true,
         )?;
         if need_logits {
             let outw = &shared.weights[shared.output];
@@ -3309,6 +3859,769 @@ impl Qwen4ExpGpuRunner {
         self.pos = pos + 1;
         self.tokens.push(token);
         Ok(())
+    }
+
+    /// Process a prompt chunk (2..=PREFILL_CHUNK_TOKENS tokens, all inside the
+    /// dense indexer budget) layer-major: dense projections use batched GEMMs
+    /// that read each weight row once for all tokens, the router is selected
+    /// on the GPU for the whole chunk with one compact readback per layer, and
+    /// per-token stateful stages (GDN recurrence, indexer tail pooling,
+    /// attention, routed experts) run in token order. Per-token arithmetic
+    /// matches the sequential path bit-for-bit.
+    fn forward_batch_chunk(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        need_logits: bool,
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        let shared = Arc::clone(&self.shared);
+        let cfg = &shared.cfg;
+        let m = tokens.len();
+        if m == 0 || m > PREFILL_CHUNK_TOKENS {
+            return Err(EngineError::Inference(format!(
+                "qwen4exp gpu: batched prefill chunk size {m} outside 1..={PREFILL_CHUNK_TOKENS}"
+            )));
+        }
+        for (t, &token) in tokens.iter().enumerate() {
+            if token as usize >= cfg.n_vocab {
+                return Err(EngineError::InvalidToken(token));
+            }
+            if start_pos + t >= self.capacity {
+                return Err(EngineError::ContextLengthExceeded {
+                    needed: start_pos + t + 1,
+                    capacity: self.capacity,
+                });
+            }
+        }
+        let so = self.so;
+        let stride = so.total_words;
+        let so_at = |t: usize| so.shifted((t as u32) * stride);
+        let hidden = cfg.n_embd;
+        let width = cfg.hc_width();
+        let streams = cfg.hc_count;
+        let kdim = cfg.gdn_key_dim();
+        let vdim = cfg.gdn_value_dim();
+        let channels = cfg.gdn_conv_channels();
+        let kvdim = cfg.kv_dim();
+        let idim = cfg.indexer_head_dim;
+        let qsa_hd = cfg.head_dim;
+        let n_head = cfg.n_head;
+        let n_head_kv = cfg.n_head_kv;
+        let gdn_hd = cfg.gdn_head_dim;
+        let k_heads = cfg.gdn_k_heads;
+        let v_heads = cfg.gdn_v_heads;
+        let ff_shared = cfg.n_ff_shared;
+        let ratio = cfg.indexer_compress_ratio.max(1);
+        let top_k = cfg.n_expert_used;
+        let scratch = &self.scratch;
+        let aux = &shared.aux;
+        let dummy = &shared.dummy;
+
+        // Token embeddings (one dispatch per token into its own scratch slot).
+        {
+            let mut batch = Batch::new(&shared, self.gpu_id);
+            let emb_w = &shared.weights[shared.embed];
+            let embed_entry = if emb_w.kind == GemvKind::Q8_0 {
+                "embed_row_q8_0"
+            } else {
+                "embed_row_f32"
+            };
+            for t in 0..m {
+                let s = so_at(t);
+                let p = OpParams::new()
+                    .n(hidden)
+                    .a(tokens[t])
+                    .groups(streams)
+                    .off(0, 0)
+                    .off(1, s.stack);
+                batch.ops(
+                    embed_entry,
+                    p,
+                    [
+                        &emb_w.buf, scratch, dummy, dummy, dummy, dummy, dummy, dummy,
+                    ],
+                    grid_1d(hidden, 256),
+                );
+            }
+            batch.submit()?;
+        }
+
+        let gdn_conv_len = channels * 3;
+        let gdn_ssm_len = v_heads * gdn_hd * gdn_hd;
+        let gdn_layer_stride = gdn_conv_len + gdn_ssm_len;
+        let mut gdn_idx = 0usize;
+        let mut qsa_idx = 0usize;
+
+        for layer in 0..cfg.n_layer {
+            let mut batch = Batch::new(&shared, self.gpu_id);
+            if layer == PLE_LAYER {
+                if let Some(ple_w) = shared.ple.as_ref() {
+                    // Host n-gram lookup is sequential in token order because
+                    // it advances the retained predecessor context.
+                    for t in 0..m {
+                        cfg.ngram
+                            .row_ids(
+                                &mut self.ngram_previous,
+                                tokens[t],
+                                cfg.ple_eos_token_id as i32,
+                                cfg.n_vocab as u32,
+                                &mut self.ple_rows,
+                            )
+                            .map_err(|e| {
+                                EngineError::Inference(format!("qwen4exp n-gram hash: {e}"))
+                            })?;
+                        self.ple_emb.fill(0.0);
+                        lookup_rows(
+                            &shared.gguf,
+                            "per_layer_token_embd.weight",
+                            &self.ple_rows,
+                            &mut self.ple_emb,
+                        )
+                        .map_err(|e| {
+                            EngineError::Inference(format!("qwen4exp n-gram table: {e}"))
+                        })?;
+                        let s = so_at(t);
+                        shared.queue.write_buffer(
+                            scratch,
+                            s.ple_emb as u64 * 4,
+                            bytemuck::cast_slice(&self.ple_emb),
+                        );
+                    }
+                    for t in 0..m {
+                        let s = so_at(t);
+                        let kv = &shared.weights[ple_w.keyvalue];
+                        batch.gemv(
+                            kv.kind, &kv.buf, kv.rows, kv.cols, 0, scratch, s.ple_emb, scratch,
+                            s.ple_key,
+                        );
+                        let p = OpParams::new()
+                            .n(hidden)
+                            .groups(streams)
+                            .off(0, s.ple_key)
+                            .off(1, ple_w.norm_key)
+                            .off(2, s.stack)
+                            .off(3, ple_w.norm_query)
+                            .off(4, s.ple_gate)
+                            .f0(cfg.rms_eps)
+                            .f1(1.0 / (hidden as f32).sqrt());
+                        batch.ops(
+                            "ple_norm_gate",
+                            p,
+                            [scratch, aux, scratch, aux, scratch, dummy, dummy, dummy],
+                            (streams as u32, 1),
+                        );
+                        let p = OpParams::new()
+                            .n(hidden)
+                            .groups(streams)
+                            .off(0, s.ple_value)
+                            .off(1, s.ple_gate)
+                            .off(2, ple_w.norm_conv)
+                            .off(3, s.ple_gated)
+                            .off(4, s.ple_gated_normed)
+                            .f0(cfg.rms_eps);
+                        batch.ops(
+                            "ple_gate_rmsnorm",
+                            p,
+                            [scratch, scratch, aux, scratch, scratch, dummy, dummy, dummy],
+                            (streams as u32, 1),
+                        );
+                        let hlen = (cfg.ple_conv_kernel - 1) * cfg.ple_ngram_size;
+                        let p = OpParams::new()
+                            .n(width)
+                            .a(cfg.ple_ngram_size as u32)
+                            .c(hlen as u32)
+                            .off(0, s.ple_gated_normed)
+                            .off(1, s.ple_gated)
+                            .off(2, ple_w.conv_taps)
+                            .off(3, 0)
+                            .off(4, s.stack);
+                        batch.ops(
+                            "ple_conv_write",
+                            p,
+                            [
+                                scratch,
+                                scratch,
+                                aux,
+                                &self.ple_history,
+                                scratch,
+                                dummy,
+                                dummy,
+                                dummy,
+                            ],
+                            grid_1d(width, 256),
+                        );
+                    }
+                }
+            }
+
+            let layer_w = &shared.layers[layer];
+            let skip_attn_norm = layer != 0 && layer != PLE_LAYER;
+            self.hc_read_batched(
+                &mut batch,
+                &so,
+                stride,
+                m,
+                layer_w.hc_attn_down,
+                layer_w.hc_attn_up,
+                layer_w.attn_hc_norm,
+                so.mixed,
+                Some(so.hc_raw),
+                skip_attn_norm,
+            )?;
+
+            match &layer_w.mixer {
+                MixerW::Gdn(w) => {
+                    let qkv = &shared.weights[w.qkv_beta];
+                    batch.gemm(
+                        qkv.kind, &qkv.buf, qkv.rows, qkv.cols, 0, scratch, so.mixed, so.qkv,
+                        stride, m,
+                    );
+                    let base = gdn_idx * gdn_layer_stride;
+                    let p = OpParams::new()
+                        .n(channels)
+                        .a((2 * kdim) as u32)
+                        .b(gdn_hd as u32)
+                        .off(0, so.qkv)
+                        .off(1, base as u32)
+                        .off(2, so.conv)
+                        .off(3, w.conv_taps_off)
+                        .off(4, 0)
+                        .g(m as u32)
+                        .h(stride);
+                    batch.ops(
+                        "gdn_conv",
+                        p,
+                        [
+                            scratch,
+                            &self.gdn_state,
+                            scratch,
+                            aux,
+                            &shared.perm,
+                            dummy,
+                            dummy,
+                            dummy,
+                        ],
+                        grid_1d(channels, 256),
+                    );
+                    let koff = so.conv + kdim as u32;
+                    let p = OpParams::new()
+                        .n(2 * k_heads)
+                        .k(gdn_hd)
+                        .b(k_heads as u32)
+                        .off(0, so.conv)
+                        .off(1, so.conv)
+                        .f0(1e-6)
+                        .f1(1.0 / (gdn_hd as f32).sqrt())
+                        .h(stride);
+                    batch.ops(
+                        "l2norm_heads",
+                        p,
+                        [scratch, scratch, dummy, dummy, dummy, dummy, dummy, dummy],
+                        ((2 * k_heads) as u32, m as u32),
+                    );
+                    let per_key = (v_heads / k_heads.max(1)) as u32;
+                    let p = OpParams::new()
+                        .n(v_heads)
+                        .k(gdn_hd)
+                        .a(per_key)
+                        .off(0, so.conv)
+                        .off(1, koff)
+                        .off(2, so.conv + (2 * kdim) as u32)
+                        .off(3, so.beta_alpha)
+                        .off(4, (base + gdn_conv_len) as u32)
+                        .off(5, so.core)
+                        .off(6, w.ssma_off)
+                        .off(7, w.dt_bias_off)
+                        .g(m as u32)
+                        .h(stride);
+                    batch.ops(
+                        "gdn_delta",
+                        p,
+                        [
+                            scratch,
+                            &self.gdn_state,
+                            aux,
+                            &shared.perm,
+                            dummy,
+                            dummy,
+                            dummy,
+                            dummy,
+                        ],
+                        (v_heads as u32, 1),
+                    );
+                    let z_start = (2 * kdim + vdim) as u32;
+                    let p = OpParams::new()
+                        .n(v_heads)
+                        .k(gdn_hd)
+                        .a(k_heads as u32)
+                        .c(z_start)
+                        .off(0, so.core)
+                        .off(1, so.qkv)
+                        .off(2, w.ssm_norm_off)
+                        .off(4, so.x_tiled)
+                        .f0(cfg.rms_eps)
+                        .h(stride);
+                    batch.ops(
+                        "gdn_out_norm",
+                        p,
+                        [
+                            scratch,
+                            scratch,
+                            aux,
+                            &shared.perm,
+                            scratch,
+                            dummy,
+                            dummy,
+                            dummy,
+                        ],
+                        (v_heads as u32, m as u32),
+                    );
+                    let outw = &shared.weights[w.ssm_out];
+                    batch.gemm(
+                        outw.kind, &outw.buf, outw.rows, outw.cols, 0, scratch, so.x_tiled, so.y,
+                        stride, m,
+                    );
+                    gdn_idx += 1;
+                }
+                MixerW::Qsa(w) => {
+                    let wqkv = &shared.weights[w.attn_qkv];
+                    batch.gemm(
+                        wqkv.kind,
+                        &wqkv.buf,
+                        wqkv.rows,
+                        wqkv.cols,
+                        0,
+                        scratch,
+                        so.mixed,
+                        so.q_gate_raw,
+                        stride,
+                        m,
+                    );
+                    let wiqk = &shared.weights[w.indexer_qk];
+                    batch.gemm(
+                        wiqk.kind, &wiqk.buf, wiqk.rows, wiqk.cols, 0, scratch, so.mixed,
+                        so.iq_raw, stride, m,
+                    );
+                    let kv_layer_off = (qsa_idx * self.capacity * kvdim) as u32;
+                    let pool_layer_off = (qsa_idx * self.max_blocks * idim) as u32;
+                    let tail_layer_off = (qsa_idx * idim) as u32;
+                    let budget_blocks = cfg.indexer_budget / ratio;
+                    let p = OpParams::new()
+                        .n(n_head)
+                        .k(qsa_hd)
+                        .a(cfg.rope_dim as u32)
+                        .b(start_pos as u32)
+                        .off(0, so.q_gate_raw)
+                        .off(1, w.q_norm_off)
+                        .off(2, shared.inv_freq_off)
+                        .off(3, so.q_normed)
+                        .off(4, so.gate_sig)
+                        .f0(cfg.rms_eps)
+                        .h(stride);
+                    batch.ops(
+                        "qsa_q_norm_rope_gate",
+                        p,
+                        [scratch, aux, aux, scratch, scratch, dummy, dummy, dummy],
+                        (n_head as u32, m as u32),
+                    );
+                    let p = OpParams::new()
+                        .n(n_head_kv)
+                        .k(qsa_hd)
+                        .a(cfg.rope_dim as u32)
+                        .b(start_pos as u32)
+                        .c(kvdim as u32)
+                        .off(0, so.k_raw)
+                        .off(1, so.v_raw)
+                        .off(2, w.k_norm_off)
+                        .off(3, shared.inv_freq_off)
+                        .off(4, kv_layer_off)
+                        .off(5, kv_layer_off)
+                        .f0(cfg.rms_eps)
+                        .h(stride);
+                    batch.ops(
+                        "qsa_k_norm_rope_store",
+                        p,
+                        [
+                            scratch, scratch, aux, aux, &self.kv_k, &self.kv_v, dummy, dummy,
+                        ],
+                        (n_head_kv as u32, m as u32),
+                    );
+                    let p = OpParams::new()
+                        .n(cfg.indexer_heads)
+                        .k(idim)
+                        .a(cfg.rope_dim as u32)
+                        .b(start_pos as u32)
+                        .off(0, so.iq_raw)
+                        .off(1, w.iq_norm_off)
+                        .off(2, shared.inv_freq_off)
+                        .off(3, so.iq)
+                        .f0(cfg.rms_eps)
+                        .h(stride);
+                    batch.ops(
+                        "indexer_q_norm_rope",
+                        p,
+                        [scratch, aux, aux, scratch, dummy, dummy, dummy, dummy],
+                        (cfg.indexer_heads as u32, m as u32),
+                    );
+                    // The block-pool state advances sequentially in token order;
+                    // dense attention itself is batched across the chunk.
+                    for t in 0..m {
+                        let s = so_at(t);
+                        let pos = start_pos + t;
+                        let total_tokens = pos + 1;
+                        let complete_blocks = total_tokens / ratio;
+                        if complete_blocks > budget_blocks {
+                            return Err(EngineError::Inference(format!(
+                                "qwen4exp gpu: batched prefill token {pos} crossed the sparse indexer budget"
+                            )));
+                        }
+                        let tail_after = total_tokens % ratio;
+                        let write_block = tail_after == 0;
+                        let block_start = if write_block {
+                            (pos + 1 - ratio) as u32
+                        } else {
+                            (pos + 1) as u32
+                        };
+                        let block_index = if write_block {
+                            (complete_blocks - 1) as u32
+                        } else {
+                            0
+                        };
+                        let p = OpParams::new()
+                            .k(idim)
+                            .a(cfg.rope_dim as u32)
+                            .b(block_start)
+                            .c(if write_block { 1 } else { 0 })
+                            .d(ratio as u32)
+                            .e(block_index)
+                            .off(0, s.ik_raw)
+                            .off(1, tail_layer_off)
+                            .off(2, w.ik_norm_off)
+                            .off(3, shared.inv_freq_off)
+                            .off(4, pool_layer_off)
+                            .f0(cfg.rms_eps);
+                        batch.ops(
+                            "indexer_tail_pool",
+                            p,
+                            [
+                                scratch,
+                                &self.tail,
+                                aux,
+                                aux,
+                                &self.pooled,
+                                dummy,
+                                dummy,
+                                dummy,
+                            ],
+                            (1, 1),
+                        );
+                    }
+                    self.dispatch_attention(
+                        &mut batch,
+                        &so,
+                        start_pos + 1,
+                        kv_layer_off,
+                        false,
+                        m,
+                        stride,
+                    )?;
+                    let wo = &shared.weights[w.attn_out];
+                    batch.gemm(
+                        wo.kind,
+                        &wo.buf,
+                        wo.rows,
+                        wo.cols,
+                        0,
+                        scratch,
+                        so.attn_out,
+                        so.y,
+                        stride,
+                        m,
+                    );
+                    qsa_idx += 1;
+                }
+            }
+
+            let p = OpParams::new()
+                .n(hidden)
+                .groups(streams)
+                .off(0, so.stack)
+                .off(1, so.y)
+                .off(2, so.xnorm)
+                .off(3, so.hc_raw)
+                .off(4, layer_w.ffn_hc_norm)
+                .f0(cfg.rms_eps)
+                .h(stride);
+            batch.ops(
+                "hc_write_norm",
+                p,
+                [scratch, scratch, aux, scratch, scratch, dummy, dummy, dummy],
+                (streams as u32, m as u32),
+            );
+            self.hc_read_batched(
+                &mut batch,
+                &so,
+                stride,
+                m,
+                layer_w.hc_ffn_down,
+                layer_w.hc_ffn_up,
+                layer_w.ffn_hc_norm,
+                so.mixed2,
+                Some(so.hc_raw),
+                true,
+            )?;
+            let rw = &shared.weights[layer_w.moe.gate_inp];
+            batch.gemm(
+                rw.kind,
+                &rw.buf,
+                rw.rows,
+                rw.cols,
+                0,
+                scratch,
+                so.mixed2,
+                so.router_logits,
+                stride,
+                m,
+            );
+            let p = OpParams::new()
+                .n(cfg.n_expert)
+                .a(top_k as u32)
+                .off(0, so.router_logits)
+                .off(1, so.batch_route_idx)
+                .off(2, so.top_w)
+                .h(stride);
+            batch.ops(
+                "moe_route_select",
+                p,
+                [scratch, scratch, scratch, dummy, dummy, dummy, dummy, dummy],
+                (1, m as u32),
+            );
+            let moe = &layer_w.moe;
+            let mg = &shared.weights[moe.sh_gateup];
+            let mg_rw = mg.kind.row_words(mg.cols).map_err(EngineError::Inference)?;
+            let shared_up_word = (ff_shared as u32) * mg_rw;
+            let gd = &shared.weights[moe.sh_down];
+            batch.experts_gate_up(
+                mg.kind,
+                &mg.buf,
+                m as u32,
+                ff_shared,
+                mg.cols,
+                0,
+                shared_up_word,
+                0,
+                scratch,
+                so.mixed2,
+                stride,
+                scratch,
+                so.sh_h,
+                stride,
+            );
+            batch.gemm(
+                gd.kind, &gd.buf, gd.rows, gd.cols, 0, scratch, so.sh_h, so.sh_down, stride, m,
+            );
+            batch.gemm(
+                GemvKind::F32,
+                aux,
+                1,
+                hidden,
+                moe.shexp_score_off,
+                scratch,
+                so.mixed2,
+                so.dot,
+                stride,
+                m,
+            );
+            batch.submit()?;
+
+            let idx_words =
+                self.read_u32(scratch, so.batch_route_idx, m * top_k, &self.router_rb)?;
+            let mut top_ids = vec![vec![0usize; top_k]; m];
+            for t in 0..m {
+                for r in 0..top_k {
+                    let expert = idx_words[t * top_k + r] as usize;
+                    if expert >= cfg.n_expert {
+                        return Err(EngineError::Inference(format!(
+                            "qwen4exp gpu: router selected expert {expert} outside 0..{}",
+                            cfg.n_expert
+                        )));
+                    }
+                    top_ids[t][r] = expert;
+                }
+            }
+
+            let slot_bytes_u64 = shared.layout_info.expert_slot_bytes;
+            let rank_words = (slot_bytes_u64 / 4) as u32;
+            let gate_off = moe.gate_off();
+            let up_off = moe.up_off();
+            let down_off = moe.down_off();
+            let gate_word_off = (gate_off / 4) as u32;
+            let up_word_off = (up_off / 4) as u32;
+            let down_word_off = (down_off / 4) as u32;
+            let next_norm_off = if layer + 1 < cfg.n_layer {
+                shared.layers[layer + 1].attn_hc_norm
+            } else {
+                shared.out_hc_norm
+            };
+            // Stage all tokens' top-k experts into the batched active-expert
+            // buffer and run the whole layer's routed MoE (copies, gate+up,
+            // down, combine/write/norm) in one submission.
+            let mut rb = Batch::new(&shared, self.gpu_id);
+            {
+                let mut cache_guard = shared.cache.lock().map_err(|_| EngineError::LockPoisoned)?;
+                let cache = &mut *cache_guard;
+                for t in 0..m {
+                    for (rank, &expert) in top_ids[t].iter().enumerate() {
+                        let slot_index = t * top_k + rank;
+                        let active_base = (slot_index as u64) * slot_bytes_u64;
+                        let (slot, hit) = cache.acquire(layer, expert);
+                        let (chunk_idx, slot_byte) = cache.slot_location(slot);
+                        if hit {
+                            rb.copy_buffer(
+                                &cache.chunks[chunk_idx],
+                                slot_byte,
+                                &self.batch_experts,
+                                active_base,
+                                moe.slot_need as u64,
+                            );
+                        } else {
+                            for (tensor, sub_off) in [
+                                (&moe.gate_exps, gate_off),
+                                (&moe.up_exps, up_off),
+                                (&moe.down_exps, down_off),
+                            ] {
+                                let bytes = shared.gguf.tensor_bytes(&tensor.name)?;
+                                let start =
+                                    expert.checked_mul(tensor.sub_bytes).ok_or_else(|| {
+                                        EngineError::Inference("expert byte offset overflow".into())
+                                    })?;
+                                let end = start.checked_add(tensor.sub_bytes).ok_or_else(|| {
+                                    EngineError::Inference("expert byte offset overflow".into())
+                                })?;
+                                let slice = bytes.get(start..end).ok_or_else(|| {
+                                    EngineError::Inference(format!(
+                                        "qwen4exp gpu: expert {expert} slice {start}..{end} out of range for '{}'",
+                                        tensor.name
+                                    ))
+                                })?;
+                                shared.queue.write_buffer(
+                                    &self.batch_experts,
+                                    active_base + sub_off as u64,
+                                    slice,
+                                );
+                                cache.uploaded_bytes += slice.len() as u64;
+                            }
+                            rb.copy_buffer(
+                                &self.batch_experts,
+                                active_base,
+                                &cache.chunks[chunk_idx],
+                                slot_byte,
+                                moe.slot_need as u64,
+                            );
+                        }
+                    }
+                }
+            }
+            let ge = &moe.gate_exps;
+            let de = &moe.down_exps;
+            let ranks = (m * top_k) as u32;
+            rb.experts_gate_up_batched(
+                ge.kind,
+                &self.batch_experts,
+                ranks,
+                top_k as u32,
+                ge.rows_per_expert,
+                ge.cols,
+                gate_word_off,
+                up_word_off,
+                rank_words,
+                scratch,
+                so.mixed2,
+                stride,
+                scratch,
+                so.exp_h_all,
+                stride,
+                ge.rows_per_expert as u32,
+            );
+            rb.experts_down_batched(
+                de.kind,
+                &self.batch_experts,
+                ranks,
+                top_k as u32,
+                de.rows_per_expert,
+                de.cols,
+                down_word_off,
+                rank_words,
+                scratch,
+                so.exp_h_all,
+                stride,
+                ge.rows_per_expert as u32,
+                scratch,
+                so.exp_down_tmp,
+                stride,
+                de.rows_per_expert as u32,
+            );
+            let p = OpParams::new()
+                .n(hidden)
+                .groups(streams)
+                .a(top_k as u32)
+                .off(0, so.exp_down_tmp)
+                .off(1, so.sh_down)
+                .off(2, so.dot)
+                .off(3, so.top_w)
+                .off(4, so.stack)
+                .off(5, so.xnorm)
+                .off(6, next_norm_off)
+                .off(7, so.hc_raw)
+                .f0(cfg.rms_eps)
+                .h(stride);
+            rb.ops(
+                "moe_combine_hc_norm",
+                p,
+                [
+                    scratch, scratch, scratch, scratch, scratch, scratch, aux, dummy,
+                ],
+                (streams as u32, m as u32),
+            );
+            rb.submit()?;
+        }
+
+        if need_logits {
+            let last = so_at(m - 1);
+            let mut out_batch = Batch::new(&shared, self.gpu_id);
+            self.hc_read(
+                &mut out_batch,
+                &last,
+                shared.out_hc_down,
+                shared.out_hc_up,
+                shared.out_hc_norm,
+                last.mixed,
+                None,
+                true,
+            )?;
+            let outw = &shared.weights[shared.output];
+            out_batch.gemv(
+                outw.kind,
+                &outw.buf,
+                outw.rows,
+                outw.cols,
+                0,
+                scratch,
+                last.mixed,
+                scratch,
+                last.logits,
+            );
+            out_batch.submit()?;
+            let logits = self.read_words(scratch, last.logits, cfg.n_vocab, &self.logits_rb)?;
+            self.logits.copy_from_slice(&logits);
+        }
+        self.pos = start_pos + m;
+        self.tokens.extend_from_slice(tokens);
+        Ok(if need_logits {
+            Some(self.logits.clone())
+        } else {
+            None
+        })
     }
 }
 

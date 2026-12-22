@@ -1065,6 +1065,52 @@ fn qwen4exp_synthetic_gpu_budget_capacity_and_bounds() {
 
 #[cfg(feature = "gpu")]
 #[test]
+fn qwen4exp_synthetic_gpu_batched_prefill_parity() {
+    use loki_engine::qwen4exp::gpu::PREFILL_CHUNK_TOKENS;
+    use loki_engine::qwen4exp::{Qwen4ExpGpuRunner, Qwen4ExpGpuShared};
+    if !gpu_available() {
+        eprintln!("skipping qwen4exp_synthetic_gpu_batched_prefill_parity: no GPU adapter");
+        return;
+    }
+    let gguf = Arc::new(quant_tiny_gguf());
+    let cfg = quant_tiny_config();
+    let shared =
+        Qwen4ExpGpuShared::new(Arc::clone(&gguf), cfg.clone(), 12, 1, None, Some(2)).unwrap();
+    let layout = shared.layout();
+    assert_eq!(
+        layout.batch_active_expert_bytes,
+        PREFILL_CHUNK_TOKENS as u64 * layout.active_expert_bytes
+    );
+    let tokens = [5u32, 17, 23, 41, 7, 19, 31, 3];
+    // Batched dense-budget chunk (5 tokens) followed by the sequential sparse
+    // fallback (3 tokens) must match token-by-token decode bit-for-bit.
+    let mut batched = Qwen4ExpGpuRunner::from_shared(Arc::clone(&shared), 12).unwrap();
+    let logits = batched
+        .prefill_batch(&tokens, 0, true)
+        .unwrap()
+        .expect("final logits");
+    let mut sequential = Qwen4ExpGpuRunner::from_shared(Arc::clone(&shared), 12).unwrap();
+    for (i, &token) in tokens.iter().enumerate() {
+        sequential.forward_token(token, i).unwrap();
+    }
+    let diff = max_abs_diff(&logits, sequential.logits());
+    eprintln!("qwen4exp batched prefill max abs logit diff = {diff:.6}");
+    assert!(diff < 1e-6, "batched prefill differs by {diff}");
+    assert_eq!(argmax(&logits), argmax(sequential.logits()));
+    assert_eq!(batched.position(), tokens.len());
+    assert_eq!(batched.tokens(), &tokens);
+    // Subsequent decode continues in lockstep with the sequential runner.
+    batched.forward_token(11, tokens.len()).unwrap();
+    sequential.forward_token(11, tokens.len()).unwrap();
+    let decode_diff = max_abs_diff(batched.logits(), sequential.logits());
+    assert!(
+        decode_diff < 1e-6,
+        "post-prefill decode differs by {decode_diff}"
+    );
+}
+
+#[cfg(feature = "gpu")]
+#[test]
 fn qwen4exp_synthetic_gpu_runner_error_rolls_back_slot() {
     use loki_engine::qwen4exp::{Qwen4ExpGpuRunner, Qwen4ExpGpuShared};
     if !gpu_available() {

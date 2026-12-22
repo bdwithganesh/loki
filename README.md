@@ -153,14 +153,20 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   tools/tool calls, and f32 per-slot recurrent/KV/indexer/PLE state reported as `f32` KV.
   The wgpu/WGSL **hybrid GPU runner** (`--device gpu|auto`, `--gpu-layers all|auto|N>=40`, default
   on machines with an adapter) executes embedding, hyper-connections, GDN recurrence, QSA
-  attention/indexer, PLE projections, shared expert and rank-batched raw Q4_K/Q5_K/Q6_K/Q8_0
+  attention/indexer (including GPU top-k indexer block selection and attended-position
+  construction), PLE projections, shared expert and rank-batched raw Q4_K/Q5_K/Q6_K/Q8_0
   routed experts on the GPU through VRAM-resident dense weights, f32 state and an
-  LRU routed-expert VRAM cache (`--moe-expert-cache-mib` / `--vram-budget-mib`); the 14.08 GB
-  PLE n-gram table stays in host RAM/mmap and is gathered on the CPU together with router
-  top-k selection, indexer block selection and cache scheduling. Measured on the RTX 4080:
-  warm France decode **~24-36 tok/s** vs ~9.4 CPU, 15-token Eiffel decode **~16-21 tok/s** vs
-  8-10 CPU, with identical greedy tokens (single-run range; isolated clean runs vs shared-GPU
-  caveat); full coverage, layout, caveats and limits are in
+  LRU routed-expert VRAM cache (`--moe-expert-cache-mib` / `--vram-budget-mib`).
+  Router softmax/top-k/renormalization also runs on the GPU with only a compact top-k index
+  readback per layer; batched prompt prefill processes up to 8-token chunks with batched dense
+  GEMMs, hyper-connection/GDN/QSA/attention/combine dispatches and batched routed-expert ranks
+  (dense indexer budget only; sparse positions fall back sequentially). The 14.08 GB PLE n-gram
+  table stays in host RAM/mmap and is gathered on the CPU together with the expert-cache staging
+  decisions. Measured on the RTX 4080 (same-session before/after, release):
+  warm France decode **~37 tok/s** (26.6-27.0 ms; baseline 33-35 tok/s) vs ~9.4 CPU, warm France
+  prefill **~58 tok/s** (597-600 ms; baseline 874-890 ms, ~32% faster), Eiffel prefill ~23-25 tok/s
+  (~22% faster), 15-token Eiffel decode ~20.6 tok/s (~unchanged, miss/upload-bound), with identical
+  greedy tokens (run range; shared-GPU caveat); full coverage, layout, caveats and limits are in
   [`docs/QWEN4EXP_GPU.md`](docs/QWEN4EXP_GPU.md). `--device cpu` keeps this CPU backend
   unchanged. MTP drafting, partial per-layer offload (`N < 40`), paged KV, snapshots, int8
   KV and vision remain deferred and rejected with clear errors; see
@@ -318,7 +324,7 @@ context, and host load. Full tables and methodology are in [`docs/`](docs/).
 | Paged KV 4 KiB pages (Auto → `IoLink`) | **957 / 1,136 MiB/s** container read/write | restores single-block pipeline (vs 523 / 178 MiB/s multi-block-only) |
 | Gen5 NVMe (64 KiB paged I/O) | **up to 5.9×** over the 4 KiB wave baseline | 1 MiB × 4-thread sequential read **13.7 GiB/s** |
 | Qwen4-35B-A3B (`qwen4exp`) CPU, 40 layers, 64-token greedy | **~8.8 tok/s decode · ~7.0 tok/s prefill** (warm OS cache; cold first touch ~1 tok/s) | single slot, f32 state, sequential prefill; MTP deferred; details in [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) |
-| Qwen4-35B-A3B (`qwen4exp`) **wgpu hybrid GPU** (RTX 4080 16 GB, 40 layers), single-run warm-OS-cache | France warm cache: prefill **~32-40 tok/s**, decode **~24-36 tok/s** (29-41 ms); Eiffel 15-token decode **~16-21 tok/s** (51-61 ms/tok) vs **~8-10 tok/s** CPU; France cold cache: prefill ~8-9 tok/s, decode ~14-15 tok/s | dense 2.89 GiB + 8.00 GiB exact expert cache (3731 slots) in VRAM, 19.08 GiB routed experts host mmap, 14.08 GB PLE table host RAM; output tokens identical to CPU (16/16); GPU only, no full-GPU claim; single-run range and shared-GPU caveat in [`docs/QWEN4EXP_GPU.md`](docs/QWEN4EXP_GPU.md) |
+| Qwen4-35B-A3B (`qwen4exp`) **wgpu hybrid GPU** (RTX 4080 16 GB, 40 layers), single-session before/after | France warm cache: prefill **~58 tok/s** (597-600 ms, ~32% faster than baseline 874-890 ms), decode **~37 tok/s** (26.6-27.0 ms vs 28.5-30.0 ms baseline); Eiffel 16-token decode **~20.6 tok/s** (~unchanged, miss/upload-bound); France cold cache prefill ~11 tok/s (~10% faster) | dense 2.89 GiB + 8.00 GiB exact expert cache (3731 slots) + 147 MB batched-prefill expert buffer in VRAM, 19.08 GiB routed experts host mmap, 14.08 GB PLE table host RAM; GPU routing/indexer selection with compact index readback; output tokens identical to CPU (16/16); GPU only, no full-GPU claim; run range and shared-GPU caveat in [`docs/QWEN4EXP_GPU.md`](docs/QWEN4EXP_GPU.md) |
 | Muse-Glimmer 1.5 30B (`muse-glimmer`) CPU, ctx 512, release | **Chat 166-token prompt + 8 greedy: 63.94 s first run, 2.89 s cached rerun (3.17 tok/s decode stat) · Raw 15-token prompt: 5.89 s prefill / 1.85 s decode (3.78 tok/s), output `Paris`** | single slot, f32 KV, sequential prefill; ATEM output parser deferred; synthetic HF oracle parity ≤1.8e-6; see [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md) |
 | GLM-5.3-Flash (`glm5-next`) CPU, 45 layers, 137.4 GiB split Q3_K_XL | load **0.26-0.28 s**; raw 1-token prompt forward **6.3-7.3 s** warm (23.8 s one diagnostic); 17-token chat prefill **53.4 s** (3.1 s/token avg), following warm forward ~**0.7-1.4 s**; 19-token R1 chat prompt **81.9 s** cold / **36.3 s** warm prefill and 24-token France prompt **18.4 s** warm (4-token reasoning prefix `The user is asking`) | single slot, f32 recurrent/latent state, sequential prefill, demand-paged split GGUF shards; MTP/GPU deferred; raw `Hi` predicts `[gMASK]` while chat prompts generate `The user is asking`; real-weight parity and single-run measurements in [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md) |
 | `minimaxm31_sakura` (MiniMax-M3.1-Flash) Q3_K_M split (203.5 GB), CPU, 5-token prompt + greedy decode | **13.7 s warm / 60.1 s cold-ish** total; decode **~1.2 tok/s warm (~0.36 tok/s cold-ish)** from 7.7 s/48.9 s prompt | single slot, f16 K/V, raw expert cache disabled (`--moe-expert-cache-mib 0`); ~13.3 GB active reads/token, 203.5 GB disk-bound; first 3 greedy tokens ` a ___ of` match pinned reference runtime; details in [`docs/MINIMAX_M3_CPU.md`](docs/MINIMAX_M3_CPU.md) |
@@ -476,8 +482,8 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 973 unit/integration + 2 doctests = 975 passed (2 ignored helpers; real-model tests are env-gated, incl. LOKI_MUSE_GLIMMER_MODEL and the qwen4exp wgpu hybrid smoke/speed test via LOKI_QWEN4EXP_MODEL); GPU tests require an adapter (RTX 4080 verified, zero GPU adapter skips), otherwise skip (131 skip lines with real-model env vars unset and --nocapture)
-LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture   # verify clean GPU-skip behavior (same 975 pass, 131 skip lines)
+cargo test --workspace          # 974 unit/integration + 2 doctests = 976 passed (2 ignored helpers; real-model tests are env-gated, incl. LOKI_MUSE_GLIMMER_MODEL and the qwen4exp wgpu hybrid smoke/speed test via LOKI_QWEN4EXP_MODEL); GPU tests require an adapter (RTX 4080 verified, zero GPU adapter skips), otherwise skip (131 skip lines with real-model env vars unset and --nocapture)
+LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture   # verify clean GPU-skip behavior (same 976 pass, 132 skip lines)
 cargo build --release -p loki-cli
 ```
 
@@ -514,8 +520,9 @@ GPU tests run on the real adapter when available and print skip messages when no
   HF→GGUF mapping. Output commits use a unique temp file and atomic replace (force) / no-replace
   hard link (without force). For
   `qwen4exp`, GPU/hybrid execution is implemented as the wgpu hybrid runner (dense weights,
-  f32 state and an LRU routed-expert VRAM cache on the GPU; PLE n-gram table and small
-  routing/selection steps on the CPU - see
+  f32 state, batched dense GEMMs and batched routed-expert ranks with an LRU routed-expert
+  VRAM cache on the GPU; GPU-side router/indexer selection with compact index readback, PLE
+  n-gram table gather and cache staging on the CPU - see
   [`docs/QWEN4EXP_GPU.md`](docs/QWEN4EXP_GPU.md)); MTP/next-token drafting, partial per-layer
   offload (`--gpu-layers N` with `1 <= N < 40`), paged KV, snapshots, int8 KV and vision
   remain deferred and rejected cleanly at load. For `mimo2` (GGUF-only, no
