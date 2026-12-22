@@ -49,7 +49,19 @@ use crate::minimaxm3::config::{
     MinimaxM3Config, ARCH as MINIMAXM3_ARCH, DEFAULT_EXPERT_CACHE_MIB, MAX_EXPERT_CACHE_MIB,
 };
 use crate::minimaxm3::runner::{MinimaxM3Model, MinimaxM3Runner};
+#[cfg(feature = "gpu")]
+use crate::muse_glimmer::config::MuseGlimmerGpuSummary;
 use crate::muse_glimmer::config::{MuseGlimmerConfig, ARCH as MUSE_GLIMMER_ARCH};
+#[cfg(feature = "gpu")]
+use crate::muse_glimmer::gpu::{
+    create_shared as muse_gpu_create_shared, gpu_available as muse_gpu_available,
+    is_out_of_memory_error as muse_gpu_is_oom, plan_layers as muse_gpu_plan_layers,
+    reduced_prefix_layers as muse_gpu_reduced_prefix,
+    shared_create_runner as muse_gpu_shared_create_runner, shared_full_gpu as muse_gpu_shared_full,
+    shared_label as muse_gpu_shared_label, shared_layers as muse_gpu_shared_layers,
+    storage_limit as muse_gpu_storage_limit, MuseGlimmerGpuRunner, MuseGlimmerHybridRunner,
+    DEFAULT_MUSE_VRAM_BUDGET_MIB,
+};
 use crate::muse_glimmer::runner::MuseGlimmerRunner;
 use crate::offload::{geometry_from_gguf, plan_offload, OffloadMode, OffloadPolicy, TierPlan};
 use crate::planner::{plan_gpu_layers, DEFAULT_VRAM_BUDGET_MIB, MIB};
@@ -564,6 +576,10 @@ enum RunnerBackend {
     Glm5Next(Box<Glm5NextRunner>),
     MuseGlimmer(Box<MuseGlimmerRunner>),
     #[cfg(feature = "gpu")]
+    MuseGlimmerGpu(Box<MuseGlimmerGpuRunner>),
+    #[cfg(feature = "gpu")]
+    MuseGlimmerHybrid(Box<MuseGlimmerHybridRunner>),
+    #[cfg(feature = "gpu")]
     Mimo2Gpu(Box<Mimo2GpuRunner>),
     #[cfg(feature = "gpu")]
     Mimo2Hybrid(Box<Mimo2HybridRunner>),
@@ -587,6 +603,10 @@ impl RunnerBackend {
             RunnerBackend::DeepSeekV41Gpu(r) => r.reset(),
             RunnerBackend::Glm5Next(r) => r.reset(),
             RunnerBackend::MuseGlimmer(r) => r.reset(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerGpu(r) => r.reset(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerHybrid(r) => r.reset(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Mimo2Gpu(r) => r.reset(),
             #[cfg(feature = "gpu")]
@@ -620,6 +640,18 @@ impl RunnerBackend {
             // resets to position 0 and the engine falls back to a full prefill
             // after checking the resulting position.
             RunnerBackend::MuseGlimmer(r) => {
+                if r.rewind(pos).is_err() {
+                    r.reset();
+                }
+            }
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerGpu(r) => {
+                if r.rewind(pos).is_err() {
+                    r.reset();
+                }
+            }
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerHybrid(r) => {
                 if r.rewind(pos).is_err() {
                     r.reset();
                 }
@@ -683,6 +715,10 @@ impl RunnerBackend {
             RunnerBackend::Glm5Next(r) => r.position(),
             RunnerBackend::MuseGlimmer(r) => r.position(),
             #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerGpu(r) => r.position(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerHybrid(r) => r.position(),
+            #[cfg(feature = "gpu")]
             RunnerBackend::Mimo2Gpu(r) => r.position(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Mimo2Hybrid(r) => r.position(),
@@ -706,6 +742,10 @@ impl RunnerBackend {
             RunnerBackend::DeepSeekV41Gpu(r) => r.kv_bytes(),
             RunnerBackend::Glm5Next(r) => r.kv_bytes(),
             RunnerBackend::MuseGlimmer(r) => r.kv_bytes(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerGpu(r) => r.kv_bytes(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerHybrid(r) => r.kv_bytes(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Mimo2Gpu(r) => r.kv_bytes(),
             #[cfg(feature = "gpu")]
@@ -731,6 +771,10 @@ impl RunnerBackend {
             RunnerBackend::Glm5Next(r) => r.kv_type(),
             RunnerBackend::MuseGlimmer(r) => r.kv_type(),
             #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerGpu(r) => r.kv_type(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerHybrid(r) => r.kv_type(),
+            #[cfg(feature = "gpu")]
             RunnerBackend::Mimo2Gpu(r) => r.kv_type(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Mimo2Hybrid(r) => r.kv_type(),
@@ -755,6 +799,10 @@ impl RunnerBackend {
             #[cfg(feature = "gpu")]
             RunnerBackend::Qwen4ExpGpu(_) => SnapshotBackend::Cpu,
             #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerGpu(_) | RunnerBackend::MuseGlimmerHybrid(_) => {
+                SnapshotBackend::Cpu
+            }
+            #[cfg(feature = "gpu")]
             RunnerBackend::Mimo2Gpu(_) | RunnerBackend::Mimo2Hybrid(_) => SnapshotBackend::Cpu,
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(_) => SnapshotBackend::Gpu,
@@ -778,6 +826,8 @@ impl RunnerBackend {
             #[cfg(feature = "gpu")]
             RunnerBackend::Qwen4ExpGpu(_) => 0,
             #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerGpu(_) | RunnerBackend::MuseGlimmerHybrid(_) => 0,
+            #[cfg(feature = "gpu")]
             RunnerBackend::Mimo2Gpu(_) | RunnerBackend::Mimo2Hybrid(_) => 0,
             #[cfg(feature = "gpu")]
             RunnerBackend::Gpu(_) => 0,
@@ -799,6 +849,12 @@ impl RunnerBackend {
             RunnerBackend::MuseGlimmer(_) => Err(EngineError::UnsupportedFeature(
                 "muse-glimmer slot snapshots are not implemented on the CPU backend".into(),
             )),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerGpu(_) | RunnerBackend::MuseGlimmerHybrid(_) => {
+                Err(EngineError::UnsupportedFeature(
+                    "muse-glimmer slot snapshots are not implemented on the GPU backend".into(),
+                ))
+            }
             RunnerBackend::MinimaxM3(_) => Err(EngineError::UnsupportedFeature(
                 "minimaxm3 slot snapshots are not implemented on the CPU backend".into(),
             )),
@@ -858,6 +914,15 @@ impl RunnerBackend {
                 ),
                 slot_invalidated: false,
             }),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerGpu(_) | RunnerBackend::MuseGlimmerHybrid(_) => {
+                Err(RestoreKvFailure {
+                    error: EngineError::UnsupportedFeature(
+                        "muse-glimmer slot snapshots are not implemented on the GPU backend".into(),
+                    ),
+                    slot_invalidated: false,
+                })
+            }
             RunnerBackend::MinimaxM3(_) => Err(RestoreKvFailure {
                 error: EngineError::UnsupportedFeature(
                     "minimaxm3 slot snapshots are not implemented on the CPU backend".into(),
@@ -917,6 +982,10 @@ impl RunnerBackend {
             RunnerBackend::Glm5Next(r) => r.forward_token(token, pos),
             RunnerBackend::MuseGlimmer(r) => r.forward_token(token, pos),
             #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerGpu(r) => r.forward_token(token, pos),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerHybrid(r) => r.forward_token(token, pos),
+            #[cfg(feature = "gpu")]
             RunnerBackend::Mimo2Gpu(r) => r.forward_token(token, pos),
             #[cfg(feature = "gpu")]
             RunnerBackend::Mimo2Hybrid(r) => r.forward_token(token, pos),
@@ -947,6 +1016,14 @@ impl RunnerBackend {
             }
             RunnerBackend::Glm5Next(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
             RunnerBackend::MuseGlimmer(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerGpu(r) => {
+                r.prefill_batch(tokens, start_pos, need_last_logits)
+            }
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerHybrid(r) => {
+                r.prefill_batch(tokens, start_pos, need_last_logits)
+            }
             #[cfg(feature = "gpu")]
             RunnerBackend::Mimo2Gpu(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
             #[cfg(feature = "gpu")]
@@ -989,6 +1066,13 @@ impl RunnerBackend {
                 "muse-glimmer speculative verification is not implemented on the CPU backend"
                     .into(),
             )),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerGpu(_) | RunnerBackend::MuseGlimmerHybrid(_) => {
+                Err(EngineError::UnsupportedFeature(
+                    "muse-glimmer speculative verification is not implemented on the GPU backend"
+                        .into(),
+                ))
+            }
             RunnerBackend::MinimaxM3(_) => Err(EngineError::UnsupportedFeature(
                 "minimaxm3 speculative verification is not implemented on the CPU backend".into(),
             )),
@@ -1042,9 +1126,17 @@ impl RunnerBackend {
             RunnerBackend::Gpu(g) => g.num_layers(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Hybrid(h) => h.gpu.num_layers(),
-            RunnerBackend::Cpu(_) | RunnerBackend::DeepSeekV41(_) => 0,
+            RunnerBackend::Cpu(_)
+            | RunnerBackend::DeepSeekV41(_)
+            | RunnerBackend::MuseGlimmer(_) => 0,
             #[cfg(feature = "gpu")]
             RunnerBackend::DeepSeekV41Gpu(_) => total_layers,
+            // Muse-Glimmer reports the actual GPU prefix (0 on the CPU
+            // runner, full count on a full-GPU runner, split on hybrid).
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerGpu(r) => r.summary().gpu_layers,
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerHybrid(r) => r.summary().gpu_layers,
             _ => total_layers,
         }
     }
@@ -1063,6 +1155,8 @@ impl RunnerBackend {
             RunnerBackend::Qwen4ExpGpu(_) => None,
             #[cfg(feature = "gpu")]
             RunnerBackend::DeepSeekV41Gpu(_) => None,
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerGpu(_) | RunnerBackend::MuseGlimmerHybrid(_) => None,
             #[cfg(feature = "gpu")]
             RunnerBackend::Mimo2Gpu(_) | RunnerBackend::Mimo2Hybrid(_) => None,
             RunnerBackend::Gpu(g) => Some(g.shared_handle()),
@@ -1084,6 +1178,8 @@ impl RunnerBackend {
             RunnerBackend::Qwen4ExpGpu(_) => None,
             #[cfg(feature = "gpu")]
             RunnerBackend::DeepSeekV41Gpu(_) => None,
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerGpu(_) | RunnerBackend::MuseGlimmerHybrid(_) => None,
             #[cfg(feature = "gpu")]
             RunnerBackend::Mimo2Gpu(_) | RunnerBackend::Mimo2Hybrid(_) => None,
             RunnerBackend::Gpu(g) => {
@@ -1110,6 +1206,15 @@ impl RunnerBackend {
         match self {
             RunnerBackend::Mimo2Gpu(r) => Some(r.summary()),
             RunnerBackend::Mimo2Hybrid(r) => Some(r.summary()),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    fn muse_glimmer_gpu_summary(&self) -> Option<MuseGlimmerGpuSummary> {
+        match self {
+            RunnerBackend::MuseGlimmerGpu(r) => Some(r.summary()),
+            RunnerBackend::MuseGlimmerHybrid(r) => Some(r.summary()),
             _ => None,
         }
     }
@@ -2936,41 +3041,187 @@ pub fn validate_glm5_next_options(options: &EngineOptions) -> Result<(), EngineE
     Ok(())
 }
 
+fn muse_glimmer_cpu_runners(
+    gguf: Arc<GgufFile>,
+    cfg: &MuseGlimmerConfig,
+    capacity: usize,
+    slots: usize,
+) -> Result<Vec<RunnerBackend>, EngineError> {
+    let mut runners = Vec::with_capacity(slots);
+    for _ in 0..slots {
+        runners.push(RunnerBackend::MuseGlimmer(Box::new(
+            MuseGlimmerRunner::new(Arc::clone(&gguf), cfg.clone(), capacity)?,
+        )));
+    }
+    Ok(runners)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn muse_glimmer_backends(
     gguf: &Arc<GgufFile>,
     capacity: usize,
     slots: usize,
+    device: Device,
+    gpu_layers: GpuLayers,
+    vram_budget_mib: Option<u64>,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let cfg = MuseGlimmerConfig::from_gguf(gguf)?;
-    let mut runners = Vec::with_capacity(slots);
-    for _ in 0..slots {
-        runners.push(RunnerBackend::MuseGlimmer(Box::new(
-            MuseGlimmerRunner::new(Arc::clone(gguf), cfg.clone(), capacity)?,
-        )));
+    let cpu_path = device == Device::Cpu || gpu_layers == GpuLayers::Fixed(0);
+    if cpu_path {
+        let runners = muse_glimmer_cpu_runners(Arc::clone(gguf), &cfg, capacity, slots)?;
+        return Ok((runners, "cpu (muse-glimmer)".to_string()));
     }
-    Ok((runners, "cpu (muse-glimmer)".to_string()))
-}
-
-/// Reject options whose backend paths are not implemented for `muse-glimmer` yet.
-fn validate_muse_options(options: &EngineOptions) -> Result<(), EngineError> {
-    let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("muse-glimmer: {msg}"));
-    if options.device == Device::Gpu {
-        return Err(unsupported(
-            "GPU execution is not implemented; use --device cpu or --device auto",
-        ));
-    }
-    if let GpuLayers::Fixed(n) = options.gpu_layers {
-        if n > 0 {
-            return Err(unsupported(
-                "hybrid/GPU layer offload is not implemented; omit --gpu-layers or pass --gpu-layers 0",
+    #[cfg(not(feature = "gpu"))]
+    {
+        let _ = (device, gpu_layers, vram_budget_mib);
+        if device == Device::Gpu {
+            return Err(EngineError::Inference(
+                "muse-glimmer GPU runner requested but GPU support is not compiled in (build loki-engine with the `gpu` feature); use --device cpu".to_string(),
             ));
         }
-    }
-    if options.gpu_layers == GpuLayers::Auto {
-        return Err(unsupported(
-            "GPU layer planning is not implemented; omit --gpu-layers or pass --gpu-layers 0",
+        let runners = muse_glimmer_cpu_runners(Arc::clone(gguf), &cfg, capacity, slots)?;
+        return Ok((
+            runners,
+            "cpu (muse-glimmer; auto: GPU support is not compiled in)".to_string(),
         ));
     }
+    #[cfg(feature = "gpu")]
+    {
+        let budget_mib = vram_budget_mib.unwrap_or(DEFAULT_MUSE_VRAM_BUDGET_MIB);
+        crate::planner::budget_bytes_from_mib(budget_mib)?;
+        let resolved = match gpu_layers {
+            GpuLayers::Fixed(n) => {
+                if n == 0 || n > cfg.n_layer {
+                    return Err(EngineError::Inference(format!(
+                        "muse-glimmer GPU layer count {n} is outside 1..={}",
+                        cfg.n_layer
+                    )));
+                }
+                n
+            }
+            GpuLayers::All | GpuLayers::Auto => {
+                if !muse_gpu_available() {
+                    if device == Device::Gpu {
+                        return Err(EngineError::Inference(
+                            "muse-glimmer GPU runner requested but no suitable GPU adapter is available (set LOKI_GPU_ADAPTER or use --device cpu)".into(),
+                        ));
+                    }
+                    let runners =
+                        muse_glimmer_cpu_runners(Arc::clone(gguf), &cfg, capacity, slots)?;
+                    return Ok((
+                        runners,
+                        "cpu (muse-glimmer; auto: no GPU adapter available)".to_string(),
+                    ));
+                }
+                let kv_limit = match muse_gpu_storage_limit() {
+                    Ok(limit) => limit,
+                    Err(error) => {
+                        if device == Device::Gpu {
+                            return Err(error);
+                        }
+                        let runners =
+                            muse_glimmer_cpu_runners(Arc::clone(gguf), &cfg, capacity, slots)?;
+                        return Ok((
+                            runners,
+                            format!("cpu (muse-glimmer; auto: GPU unavailable: {error})"),
+                        ));
+                    }
+                };
+                let planned = muse_gpu_plan_layers(
+                    gguf.as_ref(),
+                    &cfg,
+                    capacity,
+                    slots,
+                    budget_mib,
+                    kv_limit,
+                )?;
+                if planned == 0 {
+                    return Err(EngineError::Inference(format!(
+                        "muse-glimmer GPU planner selected 0/{0} layers within the {budget_mib} MiB VRAM budget (after headroom, {slots} slot(s), per-layer KV buffer limit {kv_limit} MiB); lower --ctx-size/--max-slots, use --device cpu or --gpu-layers 0, or raise --vram-budget-mib",
+                        cfg.n_layer,
+                        kv_limit = kv_limit / MIB
+                    )));
+                }
+                planned
+            }
+        };
+        let auto_layers = matches!(gpu_layers, GpuLayers::All | GpuLayers::Auto);
+        let mut attempt_layers = resolved;
+        let shared = loop {
+            match muse_gpu_create_shared(
+                Arc::clone(gguf),
+                cfg.clone(),
+                capacity,
+                slots,
+                attempt_layers,
+                budget_mib,
+            ) {
+                Ok(shared) => break shared,
+                Err(error)
+                    if device == Device::Auto
+                        && auto_layers
+                        && vram_budget_mib.is_none()
+                        && muse_gpu_is_oom(&error)
+                        && muse_gpu_reduced_prefix(attempt_layers).is_some() =>
+                {
+                    // The default 14,336 MiB budget assumes a 16 GB card; on a
+                    // smaller adapter the automatic plan can exceed what the
+                    // driver/user can allocate. Drop the failed shared context
+                    // (already released) and retry with a halved GPU prefix.
+                    attempt_layers = muse_gpu_reduced_prefix(attempt_layers).unwrap_or(1);
+                }
+                Err(error) if device == Device::Auto => {
+                    let text = error.to_string();
+                    if text.contains("no suitable GPU adapter")
+                        || text.contains("request_device failed")
+                    {
+                        let runners =
+                            muse_glimmer_cpu_runners(Arc::clone(gguf), &cfg, capacity, slots)?;
+                        return Ok((
+                            runners,
+                            format!("cpu (muse-glimmer; auto: GPU unavailable: {error})"),
+                        ));
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let label = muse_gpu_shared_label(&shared);
+        let full = muse_gpu_shared_full(&shared);
+        let mut runners = Vec::with_capacity(slots);
+        if full {
+            for _ in 0..slots {
+                let gpu = muse_gpu_shared_create_runner(&shared)?;
+                runners.push(RunnerBackend::MuseGlimmerGpu(Box::new(gpu)));
+            }
+        } else {
+            let layers = muse_gpu_shared_layers(&shared);
+            for _ in 0..slots {
+                let gpu = muse_gpu_shared_create_runner(&shared)?;
+                let cpu =
+                    MuseGlimmerRunner::new_range(Arc::clone(gguf), cfg.clone(), capacity, layers)?;
+                runners.push(RunnerBackend::MuseGlimmerHybrid(Box::new(
+                    MuseGlimmerHybridRunner::from_parts(gpu, cpu, capacity),
+                )));
+            }
+        }
+        Ok((runners, label))
+    }
+}
+
+/// Reject options whose backend paths are not implemented for `muse-glimmer`.
+///
+/// GPU/hybrid execution accepts `--device gpu|auto`, `--gpu-layers
+/// all|auto|N` (prefix hybrid for `1 <= N < n_layer`, full GPU for `N >=
+/// n_layer`; `all`/omitted/`auto` all use the VRAM planner) and
+/// `--vram-budget-mib`. The CPU path (`--device cpu` or `--gpu-layers 0`)
+/// accepts the default-compatible `--gpu-layers all` no-op but rejects
+/// `Fixed(N > 0)`, `Auto` and `--vram-budget-mib`. Paged KV, persistent
+/// prompt caches, speculative decoding, int8 KV, MoE expert-cache flags and
+/// non-default GPU weight formats stay rejected on both paths.
+fn validate_muse_options(options: &EngineOptions) -> Result<(), EngineError> {
+    let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("muse-glimmer: {msg}"));
     if options.speculative != SpeculativeMode::Off || options.draft_model.is_some() {
         return Err(unsupported(
             "speculative decoding, DFlash2 drafting and MTP are not implemented; use --speculative off",
@@ -2999,12 +3250,43 @@ fn validate_muse_options(options: &EngineOptions) -> Result<(), EngineError> {
         || options.moe_fast_path != MoeFastPath::Auto
     {
         return Err(unsupported(
-            "MoE expert cache options are not supported on the CPU backend",
+            "MoE expert cache options are not supported by the dense muse-glimmer backend",
         ));
     }
-    if options.vram_budget_mib.is_some() || options.gpu_weights != GpuWeightFormat::F16 {
+    if options.gpu_weights != GpuWeightFormat::F16 {
         return Err(unsupported(
-            "GPU memory/weight options are not supported on the CPU backend",
+            "GPU weight-format selection is not supported; muse-glimmer executes the stored F32/IQ4_XS/Q5_K/Q6_K weights directly",
+        ));
+    }
+    let gpu_enabled = options.device != Device::Cpu && options.gpu_layers != GpuLayers::Fixed(0);
+    if gpu_enabled {
+        if let Some(mib) = options.vram_budget_mib {
+            crate::planner::budget_bytes_from_mib(mib)?;
+        }
+        if let GpuLayers::Fixed(n) = options.gpu_layers {
+            if n > 0 && n > crate::muse_glimmer::config::MAX_LAYERS {
+                return Err(unsupported(&format!(
+                    "--gpu-layers {n} exceeds the supported layer count"
+                )));
+            }
+        }
+        return Ok(());
+    }
+    if let GpuLayers::Fixed(n) = options.gpu_layers {
+        if n > 0 {
+            return Err(unsupported(
+                "hybrid/GPU layer offload is not implemented on the CPU backend; use --device auto|gpu or omit --gpu-layers",
+            ));
+        }
+    }
+    if options.gpu_layers == GpuLayers::Auto {
+        return Err(unsupported(
+            "GPU layer planning is not implemented on the CPU backend; use --device auto|gpu",
+        ));
+    }
+    if options.vram_budget_mib.is_some() {
+        return Err(unsupported(
+            "GPU memory options are not supported on the CPU backend",
         ));
     }
     Ok(())
@@ -3429,7 +3711,7 @@ fn load_backends(
         return minimaxm3_backends(gguf, &cfg, capacity, slots, cache_mib);
     }
     if gguf.architecture() == Some(MUSE_GLIMMER_ARCH) {
-        return muse_glimmer_backends(gguf, capacity, slots);
+        return muse_glimmer_backends(gguf, capacity, slots, device, gpu_layers, vram_budget_mib);
     }
     if kv_type == KvCacheType::F32 {
         return Err(EngineError::UnsupportedFeature(
@@ -4852,13 +5134,20 @@ impl Engine {
                     options.kv_type,
                     options.gpu_weights,
                 ) {
-                    if let Ok(mut plan) = plan_offload(&geom, &OffloadPolicy::default()) {
-                        plan.executed = false;
-                        plan.notes.push(
-                            "advisory geometry/roofline plan only: dedicated backend does not execute the standard offload policy"
-                                .to_string(),
-                        );
-                        offload_plan = Some(plan);
+                    // Muse-Glimmer has its own layer-prefix VRAM planner
+                    // (prefix split, 14,336 MiB default, GPU embedding/head
+                    // accounting). A generic advisory TierPlan would report
+                    // a different layer split/budget, so leave `offload: None`
+                    // and let `muse_glimmer.gpu` be the single layout source.
+                    if !muse_glimmer {
+                        if let Ok(mut plan) = plan_offload(&geom, &OffloadPolicy::default()) {
+                            plan.executed = false;
+                            plan.notes.push(
+                                "advisory geometry/roofline plan only: dedicated backend does not execute the standard offload policy"
+                                    .to_string(),
+                            );
+                            offload_plan = Some(plan);
+                        }
                     }
                 }
             } else {
@@ -5221,6 +5510,16 @@ impl Engine {
             let mut summary = qwen4exp_summary;
             if let Some(s) = summary.as_mut() {
                 if let Some(layout) = runners.first().and_then(|r| r.qwen4exp_gpu_layout()) {
+                    s.gpu = Some(layout);
+                }
+            }
+            summary
+        };
+        #[cfg(feature = "gpu")]
+        let muse_glimmer_summary = {
+            let mut summary = muse_glimmer_summary;
+            if let Some(s) = summary.as_mut() {
+                if let Some(layout) = runners.first().and_then(|r| r.muse_glimmer_gpu_summary()) {
                     s.gpu = Some(layout);
                 }
             }
@@ -5967,6 +6266,10 @@ impl Engine {
             #[cfg(feature = "gpu")]
             RunnerBackend::Qwen4ExpGpu(r) => Some(r.state_bytes_at(capacity)),
             RunnerBackend::MuseGlimmer(r) => Some(r.state_bytes_at(capacity)),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerGpu(r) => Some(r.kv_bytes_at(capacity)),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerHybrid(r) => Some(r.kv_bytes_at(capacity)),
             RunnerBackend::MinimaxM3(r) => Some(r.state_bytes_at(capacity)),
             RunnerBackend::Mimo2(r) => Some(r.state_bytes_at(capacity)),
             RunnerBackend::DeepSeekV41(r) => Some(r.state_bytes_at(capacity)),

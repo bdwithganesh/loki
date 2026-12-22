@@ -36,8 +36,9 @@ pre-GGUF GGML and ONNX files (inspect-only).
 > component-only tables. Legacy non-zip PyTorch
 > checkpoints (torch<1.6 pickle), big-endian `.bin` archives, encrypted zips, TorchScript (`code/`)
 > archives, GPTQ/AWQ/bitsandbytes/FP8 and quantized (`_rebuild_qtensor`) tensors are rejected with
-> explicit errors. GGUF `muse-glimmer` checkpoints load through the dedicated CPU backend
-> (`docs/MUSE_GLIMMER_CPU.md`); SafeTensors/PyTorch conversion for `muse_glimmer` is not yet
+> explicit errors. GGUF `muse-glimmer` checkpoints load through the dedicated CPU + wgpu
+> GPU/hybrid backend (`docs/MUSE_GLIMMER_CPU.md`, `docs/MUSE_GLIMMER_GPU.md`);
+> SafeTensors/PyTorch conversion for `muse_glimmer` is not yet
 > synthesized (inspect-only / deferred) and vision `mmproj` / DFlash2 draft GGUFs are not loaded.
 
 **GGUF direct-load architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`,
@@ -46,7 +47,8 @@ GPU/hybrid backend, GGUF-only), `glm5-next` (GLM-5.3-Flash, CPU backend, split G
 `minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU backend, split GGUF shard sets),
 `deepseek_v41` (DeepSeek-V4.1-Flash CPU and wgpu hybrid GPU backends; the real model is loaded from legacy v3
 `.ninfer` main + Engram companion containers, GGUF metadata/tensor validation follows the same
-strict inventory) and `muse-glimmer` (Muse-Glimmer 1.5 30B dense text, CPU backend, GGUF-only).
+strict inventory) and `muse-glimmer` (Muse-Glimmer 1.5 30B dense text, CPU + wgpu GPU/hybrid
+prefix backend, GGUF-only; see `docs/MUSE_GLIMMER_GPU.md`).
 `loki inspect` marks a GGUF file loadable when its architecture is in this
 list, all tensor storage types are supported, and `tokenizer.ggml.tokens` is present.
 
@@ -691,7 +693,14 @@ quantization = the Q8_0 PLE table, 143 small-row F32 casts) and the PLE tensor r
 ## Muse-Glimmer (`muse-glimmer`) GGUF checkpoints
 
 Muse-Glimmer 1.5 30B GGUF files (`general.architecture = muse-glimmer`) bypass the generic
-`ModelConfig` path and load through `loki_engine::muse_glimmer` (`docs/MUSE_GLIMMER_CPU.md`).
+`ModelConfig` path and load through `loki_engine::muse_glimmer` (`docs/MUSE_GLIMMER_CPU.md`,
+`docs/MUSE_GLIMMER_GPU.md`). The CPU runner is unchanged; the wgpu client optionally runs a
+GPU prefix (raw IQ4_XS/Q5_K/Q6_K/F32 GEMV kernels, f32 GPU KV tables/rings, attention, norms,
+RoPE/gate/SwiGLU, planner with per-buffer matrix/head limits, bounded 256 MiB upload staging,
+error-scoped shared/per-slot/forward GPU work, and hybrid CPU tail) with `--device gpu|auto` and
+`--gpu-layers N|auto|all`, `--vram-budget-mib`. `ModelInfo.offload` stays `None` for Muse
+(`muse_glimmer.gpu` carries the layout); `--gpu-layers all`/omitted/`auto` all use the planner
+and `--device cpu --gpu-layers all` remains a valid CPU no-op.
 `loki-formats` includes `muse-glimmer` in the GGUF supported-architecture list, so `loki inspect`
 reports the architecture, 731-tensor/quantization histogram and `loadable: true`.
 `MuseGlimmerConfig::from_gguf` + `validate_tensors` strictly require the 14 architecture keys
@@ -710,7 +719,8 @@ renderer lives in `loki-engine/src/chat.rs`. The complete IQ4_XS file (15,218,45
 inspects in 1.37 s as 731 tensors (`f32` 313, `iq4_xs` 365, `q5_K` 52, `q6_K` 1, loadable),
 loads with `kv_type = "f32"` and 386,793,472 KV bytes at 8,192 context, tokenizes the rendered
 823-char France chat prompt to the expected 166 ids, and passes greedy sanity (raw CLI prompt
-returns `Paris`); real-model timing and test details are in `docs/MUSE_GLIMMER_CPU.md`.
+returns `Paris`); real-model CPU timing and test details are in `docs/MUSE_GLIMMER_CPU.md`
+and the RTX 4080 GPU/hybrid coverage/measurements are in `docs/MUSE_GLIMMER_GPU.md`.
 
 ### DeepSeek-V4.1-Flash-1214 (`deepseek_v41`) mapping
 
@@ -1118,7 +1128,7 @@ deferred work are in `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`.
 - Legacy v3 architecture adapters beyond Qwen4-35B-A3B and the DeepSeek-V4.1-Flash main +
   Engram companion pair are inspect-only; vision towers and MTP/DSpark execution remain out of
   scope. Hugging Face SafeTensors/PyTorch conversion for `muse_glimmer` is not mapped yet
-  (`muse-glimmer` GGUF files load directly through the dedicated CPU backend). Engine
+  (`muse-glimmer` GGUF files load directly through the dedicated CPU + GPU/hybrid backend). Engine
   architecture adapters for remaining split/inspect-only GGUFs (other families) are still
   pending: their shard sets open and inspect (merged tensors/bytes/shards, `loadable: false`
   hint) and can be merged with `loki convert`, but cannot run until adapters exist.

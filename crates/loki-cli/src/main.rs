@@ -25,7 +25,7 @@ struct Cli {
     /// Directory holding downloaded GGUF models.
     #[arg(long, global = true, env = "LOKI_MODELS_DIR", default_value = "models")]
     models_dir: PathBuf,
-    /// Compute device: auto (GPU when available), cpu, or gpu.
+    /// Compute device: auto (GPU/hybrid when available; CPU fallback only when no adapter is available), cpu, or gpu.
     #[arg(
         long,
         global = true,
@@ -43,13 +43,13 @@ struct Cli {
         default_value = "f16"
     )]
     gpu_weights: CliGpuWeights,
-    /// GPU layer offload: last N transformer layers (+ output head) on the GPU; 0 = CPU only, omit for all layers, 'auto' picks the most layers fitting --vram-budget-mib.
+    /// GPU layer offload: N layers on the GPU (standard dense models: last N + head; muse-glimmer: GPU prefix 0..N + CPU tail); 0 = CPU only. Omit for all layers on standard models; on muse-glimmer omitted/'all'/'auto' all run the VRAM planner (full GPU when it fits, else the largest prefix fitting --vram-budget-mib). 'auto' picks the most layers fitting --vram-budget-mib.
     #[arg(
         long = "gpu-layers",
         global = true,
         env = "LOKI_GPU_LAYERS",
         value_parser = parse_gpu_layers,
-        value_name = "N|auto"
+        value_name = "N|auto|all"
     )]
     gpu_layers: Option<GpuLayers>,
     /// KV cache element format: f16 (default) or int8 (roughly half the KV memory; symmetric per-head scales).
@@ -61,7 +61,7 @@ struct Cli {
         default_value = "f16"
     )]
     kv_type: CliKvType,
-    /// VRAM budget in MiB used by `--gpu-layers auto` (default 12288; override for your GPU/VRAM budget).
+    /// VRAM budget in MiB used by the automatic GPU layer planner (default 12288; muse-glimmer default 14336 on 16 GB cards; override for your GPU/VRAM budget).
     #[arg(
         long = "vram-budget-mib",
         global = true,
@@ -1094,7 +1094,7 @@ fn resolve_model(arg: &str, models_dir: &Path) -> Result<PathBuf> {
 
 fn cpu_only_arch_name(arch: Option<&str>) -> Option<&str> {
     match arch {
-        Some(arch @ ("minimaxm31_sakura" | "glm5-next" | "muse-glimmer")) => Some(arch),
+        Some(arch @ ("minimaxm31_sakura" | "glm5-next")) => Some(arch),
         _ => None,
     }
 }
@@ -1111,9 +1111,9 @@ fn explicit_gpu_layers_guard(arch: Option<&str>, explicit: bool, layers: GpuLaye
 }
 
 /// Reject explicit GPU-layer requests for CPU-only architectures
-/// (`minimaxm31_sakura`, `glm5-next`, `muse-glimmer`) at the CLI boundary,
+/// (`minimaxm31_sakura`, `glm5-next`) at the CLI boundary,
 /// where the implicit all-layers default is distinguishable from a flag.
-/// `qwen4exp`, `mimo2` and `deepseek_v41` implement GPU/hybrid backends, so
+/// `qwen4exp`, `mimo2`, `muse-glimmer` and `deepseek_v41` implement GPU/hybrid backends, so
 /// their explicit GPU-layer requests reach `Engine::load` for validation.
 fn reject_explicit_gpu_layers_for_cpu_only(
     path: &Path,
@@ -2589,7 +2589,7 @@ mod tests {
 
     #[test]
     fn explicit_gpu_layers_guard_rejects_cpu_only_architectures() {
-        for arch in ["minimaxm31_sakura", "glm5-next", "muse-glimmer"] {
+        for arch in ["minimaxm31_sakura", "glm5-next"] {
             for layers in [GpuLayers::All, GpuLayers::Auto, GpuLayers::Fixed(4)] {
                 let err = explicit_gpu_layers_guard(Some(arch), true, layers)
                     .expect_err("explicit GPU layer request must be rejected");
@@ -2602,21 +2602,23 @@ mod tests {
         for layers in [GpuLayers::All, GpuLayers::Auto, GpuLayers::Fixed(4)] {
             assert!(explicit_gpu_layers_guard(Some("mimo2"), true, layers).is_ok());
         }
-        // qwen4exp, mimo2 and deepseek_v41 have GPU/hybrid runners, so
-        // explicit GPU layers pass the CLI guard and are validated by the engine.
-        for arch in ["qwen4exp", "mimo2", "deepseek_v41"] {
+        // qwen4exp, mimo2, muse-glimmer and deepseek_v41 have GPU/hybrid
+        // runners, so explicit GPU layers pass the CLI guard and are validated
+        // by the engine.
+        for arch in ["qwen4exp", "mimo2", "muse-glimmer", "deepseek_v41"] {
             for layers in [GpuLayers::All, GpuLayers::Auto, GpuLayers::Fixed(4)] {
                 assert!(explicit_gpu_layers_guard(Some(arch), true, layers).is_ok());
             }
         }
         assert!(explicit_gpu_layers_guard(Some("llama"), true, GpuLayers::All).is_ok());
         assert!(explicit_gpu_layers_guard(None, true, GpuLayers::Auto).is_ok());
-        for arch in ["minimaxm31_sakura", "glm5-next", "muse-glimmer"] {
+        for arch in ["minimaxm31_sakura", "glm5-next"] {
             assert_eq!(cpu_only_arch_name(Some(arch)), Some(arch));
         }
         assert_eq!(cpu_only_arch_name(Some("deepseek_v41")), None);
         assert_eq!(cpu_only_arch_name(Some("qwen4exp")), None);
         assert_eq!(cpu_only_arch_name(Some("mimo2")), None);
+        assert_eq!(cpu_only_arch_name(Some("muse-glimmer")), None);
         assert_eq!(cpu_only_arch_name(Some("llama")), None);
         assert_eq!(cpu_only_arch_name(None), None);
     }

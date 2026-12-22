@@ -151,6 +151,9 @@ pub async fn props(State(state): State<AppState>) -> Response {
         if let Some(minimax) = info.minimaxm3 {
             body["minimaxm3"] = serde_json::to_value(minimax).unwrap_or(serde_json::Value::Null);
         }
+        if let Some(muse) = info.muse_glimmer {
+            body["muse_glimmer"] = serde_json::to_value(muse).unwrap_or(serde_json::Value::Null);
+        }
         if let Some(plan) = &info.offload {
             if let Ok(value) = serde_json::to_value(plan) {
                 body["offload"] = value;
