@@ -92,7 +92,7 @@ loki convert path\to\split-model-dir -o merged.gguf
 loki convert path\to\split-model-00002-of-00004.gguf -o merged.gguf --quant q8_0
 
 # Materialization budget for PyTorch deflated storage / gathers, HF MoE gathers
-# and legacy v3 packed/reordered/cast tensors (MiB; default 16384 = 16 GiB;
+# and legacy v3 packed/reordered/cast tensors (MiB; RAM-aware default min(2 GiB, RAM/4), 1 GiB low-memory; explicit 16384 = 16 GiB allowed;
 # applies to direct loading and convert)
 loki --max-materialize-mib 4096 run path\to\qwen4.ninfer --prompt "Hello"
 # or LOKI_MAX_MATERIALIZE_MIB=4096
@@ -158,8 +158,8 @@ path → detect_format
   `MaterializationRequired { needed, budget }` and allocates no partial extras. After the container
   opens, planned HF gathers are summed and checked against the same budget (the hint points to
   raising `--max-materialize-mib` or running `loki convert <src> -o model.gguf`). The default
-  budget is 16 GiB. The CLI parses the MiB value once with checked overflow arithmetic, so huge
-  values are rejected instead of wrapping. `loki convert` applies the same budget (default 16 GiB,
+  budget is RAM-aware: min(2 GiB, RAM/4), 1 GiB in low-memory mode, 1 GiB fallback when RAM is unknown. The CLI parses the MiB value once with checked overflow arithmetic, so huge
+  values are rejected instead of wrapping. `loki convert` applies the same budget (RAM-aware default, explicit 16 GiB allowed,
   or the global `--max-materialize-mib` value) to PyTorch deflated storage / non-contiguous gathers;
   its planned tensor copies/casts/quantization are streamed into the GGUF writer without
   materializing whole tensors, so large MoE checkpoints convert in bounded memory once the gather
@@ -168,7 +168,7 @@ path → detect_format
   `experts.{e}.{proj}` tensors interleaved per expert (not grouped by projection), so expert
   ranges are not adjacent and do not coalesce zero-copy; their gate/up/down stacks are
   materialized within the budget. Large BF16 MoE checkpoints can therefore exceed the default
-  16 GiB and be rejected with `MaterializationRequired` (raise `--max-materialize-mib` or use
+  the RAM-aware default and be rejected with `MaterializationRequired` (raise `--max-materialize-mib` or use
   `loki convert` with an adequate budget).
 - **Virtual view invariants.** `GgufFile::is_virtual() == true`, `version() == 3`,
   `alignment() == 1`, `data_offset() == 0`, `file_len()` is the sum of backing
@@ -501,7 +501,7 @@ rejected for loading with `UnsupportedDType`). Pre-quantized tensor suffixes (`.
   partial extras). The metadata-only view (`open_metadata`, used by `loki inspect`) computes the
   same required bytes and synthetic buffer ids without decompressing or gathering payloads and adds
   `metadata-only inspection: ... require decompression/gathering to load` warnings; if the
-  required bytes exceed the default 16 GiB budget `inspect` reports `loadable: false` with the
+  required bytes exceed the RAM-aware default budget `inspect` reports `loadable: false` with the
   raise-budget/convert hint. Larger single gathers fail with `UnsupportedLayout`.
 - Sharded `pytorch_model.bin.index.json` uses the same validation as SafeTensors (`weight_map`,
   relative shard names confined to the model directory, exact per-shard tensor sets, optional
@@ -675,7 +675,7 @@ many-to-one expert bindings): 912 GGUF tensors, **14,611,213,824 bytes (13.61 Gi
 (12.41 GiB gate/up de-interleave, 0.74 GiB GDN `attn_qkv_gate` head reorder, 0.18 GiB
 `attn_q` head reorder, 0.17 GiB HC `down+inject` concats, MTP `eh_proj` interleave and casts),
 while the PLE table (21.76 GiB Q8_0), routed `down` experts (7.47 GiB), embeddings/head and the
-remaining tensors stay zero-copy mmap slices. The default 16 GiB `--max-materialize-mib` budget
+remaining tensors stay zero-copy mmap slices. The RAM-aware `--max-materialize-mib` default budget
 covers it; lowering the budget below 13.61 GiB fails with `MaterializationRequired` (hint: raise
 the budget or run `loki convert <src> -o model.gguf`). With the container's Q8_0 PLE table the
 greedy France answer is `Paris` + stop 248046; PLE row values differ from Q5_0 GGUF files by
@@ -775,7 +775,7 @@ canonical Qwen4 legacy v3 (`.ninfer`) containers:
   streamed into `GgufStreamBuilder` (no whole-tensor materialization), while container
   materialization (PyTorch deflated storage decompression + non-contiguous gathers) is charged
   against `ConvertOptions.max_materialize_bytes` (CLI: global `--max-materialize-mib`, default
-  16 GiB) before each allocation; over-budget inputs fail with `MaterializationRequired` and no
+  RAM-aware default) before each allocation; over-budget inputs fail with `MaterializationRequired` and no
   output/temp file. Metadata (config + tokenizer), tensor names, dims, order and payloads are
   copied. For legacy v3 inputs, legacy transforms (row/block reorders, casts, `+1`, `-exp`,
   convolution reorder, gate/up de-interleave) are streamed or computed per small tensor without
@@ -986,7 +986,7 @@ container test).
   HF synthesis validation (config, tokenizer, tensor mapping, dtype, pre-quantization, materialize
   budget). PyTorch inspection is metadata-only: ZIP headers + `data.pkl`, no storage decompression
   or gathers; required decompression/gather bytes are reported through metadata-only warnings, and
-  if they plus planned gathers exceed the default 16 GiB budget the report is `loadable: false`
+  if they plus planned gathers exceed the RAM-aware default budget the report is `loadable: false`
   with the raise-budget/convert hint. Container warnings are included exactly once. `resources`
   lists present sidecar files.
 - **Legacy v3 (`.ninfer`)**: format/container `"legacy_v3"`; architecture `"qwen4exp"` only when
@@ -996,7 +996,7 @@ container test).
   `total_tensor_bytes`/`dtypes` count the container's tensor objects (resources excluded);
   `resources` lists referenced resource object ids; `shards` has one entry for the container
   file. For Qwen4 the full adapter plan is validated without materializing weights: the report
-  is loadable when the plan succeeds and `materialize_bytes` fits the default 16 GiB budget
+  is loadable when the plan succeeds and `materialize_bytes` fits the RAM-aware default budget
   (the adapter warning reports the **consumed** container binding count, the **ignored**
   vision/proposal binding count, the output GGUF tensor count (e.g. `consumed 32491 container
   bindings (443 vision/proposal bindings ignored) -> 912 GGUF tensors`) and exact materialization
@@ -1105,7 +1105,7 @@ deferred work are in `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`.
   rank 1–4); only `text` components for the canonical Qwen4-35B-A3B layout load or convert, and
   only self-contained single-payload containers (`files` with one inline entry) are loadable.
   Direct loading a real Qwen4 `.ninfer` materializes 14,611,213,824 bytes (13.61 GiB) inside the
-  default 16 GiB budget; `loki convert` streams the same transforms without materializing whole
+  RAM-aware default budget; `loki convert` streams the same transforms without materializing whole
   tensors. Other legacy v3 architectures remain inspect-only until an architecture adapter is
   added.
 - Vision towers/mmproj, shared-expert MoE, sliding-window attention, non-SiLU

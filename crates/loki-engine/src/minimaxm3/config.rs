@@ -579,6 +579,15 @@ impl MinimaxM3Config {
                 "minimaxm3 state needs {bytes} bytes for {capacity} positions, exceeding the 64 GiB per-slot state cap"
             )));
         }
+        // RAM-aware guard: reject state that would exceed the safe anonymous
+        // host-state budget on this machine (for example 32K state on 12 GB).
+        crate::memory::check_host_state_budget(
+            &crate::memory::HostMemory::cached(),
+            false,
+            bytes as u64,
+            &format!("minimaxm3 state at {capacity} tokens"),
+        )
+        .map_err(EngineError::Inference)?;
         Ok(bytes)
     }
 

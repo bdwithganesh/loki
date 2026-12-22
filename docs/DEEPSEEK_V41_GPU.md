@@ -53,8 +53,8 @@ The layout is computed from the checkpoint at load and reported in
 | VRAM - per-slot state | f32 window rings (`40 x 128 x 512`), compressed KV caches (capacity/ratio+1 rows), index-key caches, compressor partial groups; ids + expert intermediate + readback buffers | exact formula in `state_bytes_at(capacity)`; reported as `state_vram_bytes_per_slot`, scales with capacity |
 | VRAM - scratch | Reusable activation scratch arena (stack, xin, q/kv/attention/output, MoE/shared/Engram scratch, logits) | reported as `scratch_vram_bytes_per_slot` |
 | VRAM - active expert slots | `top_k` (6) complete packed expert slots (`gate_up` + `down`) for the current layer, slot size 10,240,000 bytes (exact uniform max across layers) | 61,440,000 bytes (**~58.6 MiB**); reported as `active_expert_bytes` |
-| Host RAM / mmap | Routed expert weights (all 384 experts x 40 layers); explicit host-RAM LRU heap cache of packed expert slots with a RAM-aware automatic default: **min(57,344 MiB, physical RAM / 2)**, never below one packed slot, conservative **8,192 MiB** fallback when physical RAM cannot be queried (on the 96 GiB reference workstation this resolved to **4,904 slots / 47,890 MiB**); `0` disables the heap tier and uses mmap demand paging | 141 GiB container expert bytes; explicit override configurable `0..=1,048,576` MiB (opt-in above the safe RAM fraction) |
-| Host RAM / mmap | Engram table companion (110.6 GB mmap; IQ4_NL rows) | 110.6 GB; hot-row raw cache default 2048 MiB (`--engram-cache-mib`, eager seeding capped at 131,072 rows as on CPU) |
+| Host RAM / mmap | Routed expert weights (all 384 experts x 40 layers); explicit host-RAM LRU heap cache of packed expert slots with a unified RAM-aware automatic default: **min(57,344 MiB, physical RAM / 8)**, capped at **1 GiB** in the low-memory profile / on <= 12 GiB systems, never below one packed slot, conservative **1 GiB** fallback when physical RAM cannot be queried (on the 96 GiB reference workstation this resolves to **12,288 MiB / ~1,200 slots**); `0` disables the heap tier and uses mmap demand paging | 141 GiB container expert bytes; explicit override configurable `0..=1,048,576` MiB (opt-in above the safe RAM fraction) |
+| Host RAM / mmap | Engram table companion (110.6 GB mmap; IQ4_NL rows) | 110.6 GB; hot-row raw cache RAM-aware default min(2048 MiB, RAM/16) = 256 MiB low-memory / 2048 MiB on 96 GiB (`--engram-cache-mib`, eager seeding capped at 131,072 rows as on CPU) |
 
 - **VRAM budget (preflight before allocation):** `--vram-budget-mib` (default
   **12,288 MiB**) must cover all dense weights + aux table + raw expert lookup
@@ -117,10 +117,11 @@ The layout is computed from the checkpoint at load and reported in
 - `--host-expert-cache-mib M` (shared with MiMo2 GPU; `LOKI_HOST_EXPERT_CACHE_MIB`)
   or `--expert-cache-mib M` (`LOKI_EXPERT_CACHE_MIB`) override the host-RAM expert
   LRU budget. When both are present, `--host-expert-cache-mib` takes precedence;
-  on the CPU path `--expert-cache-mib` is still the recorded-only budget (default
-  57,344 MiB). On the GPU path, omitting both uses the RAM-aware default
-  `min(57,344 MiB, physical RAM / 2)` (at least one packed slot; 8,192 MiB when
-  RAM is unknown); `0` disables the host heap cache and reads expert slices
+  on the CPU path `--expert-cache-mib` is still the recorded-only budget
+  (RAM-aware default `min(57,344 MiB, RAM/8)`). On the GPU path, omitting both
+  uses the unified RAM-aware default `min(57,344 MiB, physical RAM / 8)` (at
+  least one packed slot; 1 GiB low-memory cap / 1 GiB fallback when RAM is
+  unknown); `0` disables the host heap cache and reads expert slices
   directly from the container on demand. Explicit positive values up to
   1,048,576 MiB are accepted as an opt-in override of the safe fraction and must
   fit at least one packed expert slot. The shared flag is accepted only for MiMo2

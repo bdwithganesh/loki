@@ -195,6 +195,11 @@ pub(crate) fn attach_architecture_sections(
             body["offload"] = value;
         }
     }
+    if let Some(memory) = &info.memory {
+        if let Ok(value) = serde_json::to_value(memory) {
+            body["memory"] = value;
+        }
+    }
 }
 
 pub async fn metrics(State(state): State<AppState>) -> Response {

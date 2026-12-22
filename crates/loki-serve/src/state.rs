@@ -60,12 +60,14 @@ pub struct ServerConfig {
     /// `None` uses remaining VRAM budget; `Some(0)` disables GPU MoE.
     pub moe_expert_cache_mib: Option<u64>,
     /// Host-RAM routed-expert LRU cache budget in MiB
-    /// (`--host-expert-cache-mib`) for the `mimo2` GPU backend (`None` uses
-    /// `min(32 GiB, physical RAM / 8)`, 8 GiB fallback when unqueryable;
+    /// (`--host-expert-cache-mib`) for the `mimo2`/`deepseek_v41`/`glm5-next`
+    /// GPU backends (`None` uses the unified RAM-aware default
+    /// `min(cap, physical RAM / 8)`, 1 GiB fallback / low-memory cap;
     /// `Some(0)` disables the explicit host heap tier).
     pub host_expert_cache_mib: Option<u64>,
     /// MiMo-V2.6-Flash (`mimo2`) GPU batched-prefill chunk size in tokens
-    /// (`--mimo2-prefill-chunk`, `1..=32`; `None` uses the 16-token default).
+    /// (`--mimo2-prefill-chunk`, `1..=32`; `None` uses 16, or 4 in the
+    /// low-memory profile).
     pub mimo2_prefill_chunk: Option<usize>,
     /// GPU MoE expert storage format (`--moe-expert-format`): `Auto` uses raw
     /// GGML blocks when supported, else packed `gpu_weights`.
@@ -77,7 +79,8 @@ pub struct ServerConfig {
     /// disables partial pinning/preload.
     pub moe_fast_path: MoeFastPath,
     /// Materialization budget for Hugging Face SafeTensors synthesis
-    /// (`--max-materialize-mib`); `None` uses the 16 GiB default.
+    /// (`--max-materialize-mib`); `None` uses the RAM-aware default
+    /// `min(2 GiB, RAM/4)` (1 GiB in the low-memory profile).
     pub max_materialize_bytes: Option<u64>,
     /// Unified offload tiering mode (`--offload-mode`).
     pub offload_mode: OffloadMode,
@@ -90,6 +93,8 @@ pub struct ServerConfig {
     pub moe_expert_dir: Option<PathBuf>,
     /// Disk prefetch ring depth (`--prefetch-slots`; 0 = default 2).
     pub prefetch_slots: u32,
+    /// Explicit low-memory budget profile (`--low-memory` / `LOKI_LOW_MEMORY`).
+    pub low_memory: bool,
     /// DeepSeek-V4.1 load extras (Engram companion path, cache budgets,
     /// prefill chunk, degraded mode); defaults auto-discover the sibling table.
     pub deepseek: loki_engine::DeepSeekLoadExtras,
@@ -129,6 +134,7 @@ impl ServerConfig {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
             deepseek: loki_engine::DeepSeekLoadExtras::default(),
         }
     }
@@ -559,6 +565,7 @@ pub fn spawn_model_load(
             moe_host_cache_mib: state.config().moe_host_cache_mib,
             moe_expert_dir: state.config().moe_expert_dir.clone(),
             prefetch_slots: state.config().prefetch_slots,
+            low_memory: state.config().low_memory,
         };
         let extras = state.config().deepseek.clone();
         match Engine::load_with_engram(&model_path, options, &extras) {
@@ -631,6 +638,20 @@ pub fn anthropic_error(
 
 fn is_anthropic_path(path: &str) -> bool {
     path.contains("/v1/messages")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_config_low_memory_defaults_and_roundtrip() {
+        let mut config = ServerConfig::new("model.gguf");
+        assert!(!config.low_memory);
+        config.low_memory = true;
+        assert!(config.low_memory);
+        assert_eq!(config.max_concurrency, 1);
+    }
 }
 
 /// Global middleware: request id, readiness gate, API-key auth and version headers.

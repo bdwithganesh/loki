@@ -251,7 +251,7 @@ impl Mimo2Runner {
         let inv_freq_full = rope_inv_freq(cfg.rope_theta, cfg.rope_dim);
         let inv_freq_swa = rope_inv_freq(cfg.rope_theta_swa, cfg.rope_dim);
         let logits = vec![0.0f32; cfg.n_vocab];
-        let state = SlotState::new_for_capacity(&cfg, capacity);
+        let state = SlotState::try_new_for_capacity(&cfg, capacity)?;
         Ok(Self {
             gguf,
             cfg,

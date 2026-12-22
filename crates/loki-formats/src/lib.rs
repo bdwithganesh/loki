@@ -28,6 +28,7 @@ pub mod inspect;
 pub mod legacy_v3;
 pub mod legacy_v3_deepseek;
 pub mod legacy_v3_map;
+pub mod memory;
 pub mod onnx;
 pub mod pickle;
 pub mod safetensors;
@@ -49,9 +50,14 @@ pub use safetensors::{SafeDType, SafeTensorsFile, SafeTensorsModel};
 pub use torch_bin::{TorchBinModel, TorchBinTensor, TorchShardFile};
 pub use weights::{HfWeights, WeightShardRef};
 
-/// Default materialization budget (16 GiB) for gathers such as MoE expert
-/// stacking when the source tensors are not adjacent in a shard.
-pub const DEFAULT_MAX_MATERIALIZE_BYTES: u64 = 16 << 30;
+/// Default materialization cap (2 GiB) for gathers such as MoE expert stacking
+/// when source tensors are not adjacent in a shard. The effective default is
+/// RAM-aware via [`memory::default_materialize_bytes_for`] (`min(2 GiB,
+/// RAM/4)`, `1 GiB` low-memory cap, conservative fallback when RAM is
+/// unknown); this constant is the normal-profile cap and remains available for
+/// callers that want a fixed budget. Explicit `--max-materialize-mib` overrides
+/// remain allowed.
+pub const DEFAULT_MAX_MATERIALIZE_BYTES: u64 = memory::DEFAULT_MATERIALIZE_CAP_BYTES;
 
 #[derive(Debug, Clone, Copy)]
 pub struct OpenOptions {
@@ -61,7 +67,7 @@ pub struct OpenOptions {
 impl Default for OpenOptions {
     fn default() -> Self {
         Self {
-            max_materialize_bytes: DEFAULT_MAX_MATERIALIZE_BYTES,
+            max_materialize_bytes: memory::default_materialize_bytes(false),
         }
     }
 }

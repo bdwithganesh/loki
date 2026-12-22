@@ -176,6 +176,11 @@ impl SlotState {
     /// indexer key (`index_dim / kpool` per position amortized) for complete
     /// groups and the fixed two-row incomplete group tail.
     pub fn byte_size(&self, cfg: &Glm5NextConfig, capacity: usize) -> usize {
+        Self::state_bytes_at(cfg, capacity)
+    }
+
+    /// Exact resident bytes for one slot at `capacity` without allocating.
+    pub fn state_bytes_at(cfg: &Glm5NextConfig, capacity: usize) -> usize {
         (0..cfg.text_layers)
             .map(|layer| Self::layer_byte_size(cfg, capacity, layer))
             .fold(0usize, |acc, v| acc.saturating_add(v))

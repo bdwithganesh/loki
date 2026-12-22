@@ -357,10 +357,10 @@ impl std::fmt::Debug for TorchBinModel {
 
 impl TorchBinModel {
     /// Open a standalone `.bin`/`.pt`/`.pth` file or a Hugging Face model
-    /// directory containing PyTorch weights with the default materialization
-    /// budget (16 GiB).
+    /// directory containing PyTorch weights with the RAM-aware default
+    /// materialization budget (`min(2 GiB, RAM/4)`).
     pub fn open(path: &Path) -> Result<Self, FormatError> {
-        Self::open_with_budget(path, crate::DEFAULT_MAX_MATERIALIZE_BYTES)
+        Self::open_with_budget(path, crate::memory::default_materialize_bytes(false))
     }
 
     /// Open a PyTorch checkpoint under an explicit materialization budget.

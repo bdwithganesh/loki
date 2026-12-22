@@ -56,7 +56,7 @@ uses a metadata-only PyTorch view (no storage decompression or tensor gathers). 
   by the unchanged engine/tokenizer/GPU/MoE/slot-cache code. Dense weights are zero-copy mmap
   slices; non-adjacent MoE expert stacking, fused `gate_up_proj` splits and non-contiguous PyTorch
   views (gathered up to 256 MiB per tensor) materialize within `--max-materialize-mib`
-  (`LOKI_MAX_MATERIALIZE_MIB`, default 16384 MiB). PyTorch deflated storage decompression and
+  (`LOKI_MAX_MATERIALIZE_MIB`, RAM-aware default min(2 GiB, RAM/4); 1 GiB low-memory cap; explicit 16384 MiB remains allowed). PyTorch deflated storage decompression and
   non-contiguous gathers are charged against the remaining budget **before** each allocation
   (cumulative decompressed + gathered bytes across shards) and fail immediately with
   `MaterializationRequired` without partial extras; the hint points to `--max-materialize-mib` or
@@ -101,8 +101,8 @@ uses a metadata-only PyTorch view (no storage decompression or tensor gathers). 
   query/gate head reorders, beta/alpha row permutation, `a_log` de-interleave + `-exp`, `dt_bias`
   de-interleave, GDN conv channel/tap reorder, HC `down+inject` concats, gate/up expert
   de-interleave, MTP `eh_proj` row interleave, BF16→F32 casts and `+1` gain offsets),
-  materializing 14,611,213,824 bytes (13.61 GiB) inside the default 16 GiB `--max-materialize-mib`
-  budget while the Q8_0 PLE table (21.76 GiB) and routed down experts stay zero-copy. `loki
+  materializing 14,611,213,824 bytes (13.61 GiB) inside an explicit `--max-materialize-mib 16384`
+  budget (the RAM-aware default is 1–2 GiB) while the Q8_0 PLE table (21.76 GiB) and routed down experts stay zero-copy. `loki
   inspect` reports components/objects/bindings/resources, adapter plan (consumed bindings,
   ignored vision/proposal bindings, output GGUF tensor count, materialization), loadability and
   warnings for every `.ninfer` (including the digest `(recorded, not verified)` caveat and a
@@ -941,7 +941,7 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   softmax/top-k and indexer candidate/top-k selection stay on the host from compact readbacks,
   the Engram table is gathered on the host (companion mmap + hot-row cache) and routed experts
   are staged per layer from the host mmap/LRU heap cache (RAM-aware default
-  min(57,344 MiB, physical RAM/2), 8,192 MiB fallback, explicit opt-in override;
+  min(57,344 MiB, physical RAM/8), 1 GiB fallback / low-memory cap, explicit opt-in override;
   positioned container reads on misses) into a per-runner VRAM active buffer.
   `ModelInfo` adds `deepseek_v41_gpu` (`DeepSeekV41GpuSummary`: adapter/API, dense/state/scratch/active
   bytes, host cache slots/bytes, budget headroom, prefill chunk, GPU/CPU op lists) and the
@@ -978,8 +978,8 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   `loki inspect` on a standalone companion validates its table/hot profile and keeps
   `loadable: false`. `--device gpu|auto` selects the explicit wgpu hybrid runner
   (`--gpu-layers all|auto`, `--vram-budget-mib`, `--host-expert-cache-mib`/`--expert-cache-mib`,
-  GPU host cache RAM-aware default min(57,344 MiB, RAM/2) / 8,192 MiB fallback; CPU
-  `--expert-cache-mib` default 57,344 MiB recorded); `--device cpu`/`--gpu-layers 0` keep this CPU
+  GPU host cache RAM-aware default min(57,344 MiB, RAM/8) / 1 GiB fallback / 1 GiB low-memory cap; CPU
+  `--expert-cache-mib` default min(57,344 MiB, RAM/8) recorded); `--device cpu`/`--gpu-layers 0` keep this CPU
   runner bit-identical. Partial `--gpu-layers 1..39`, `--kv-type int8`, paged KV,
   `--prompt-cache-dir`/snapshots, speculative/DSpark options, `--moe-expert-cache-mib`,
   `--moe-fast-path off`, packed `--moe-expert-format`, non-default `--gpu-weights` and vision
@@ -1000,8 +1000,8 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   `exp_probs_b.bias`, unbiased normalized weights scaled 2.0, one shared expert), untied Q6_K
   200064-token output head, f16 K/V + f32 indexer per-slot state (153,600 B/token; default 8192
   context = 1,258,291,200 B), 32768-token per-slot context cap and 64 GiB state cap, and a
-  shared raw routed-expert LRU cache controlled by `--moe-expert-cache-mib` (default 32 GiB,
-  `0` disables, bit-exact invariant, `ExpertCacheStats`). The CPU runner is backend
+  shared raw routed-expert LRU cache controlled by `--moe-expert-cache-mib` (RAM-aware default
+  min(32 GiB, RAM/8), 1 GiB low-memory cap, `0` disables, bit-exact invariant, `ExpertCacheStats`). The CPU runner is backend
   `cpu (minimaxm3)` with `kv_type="f16"`, a `minimaxm3` summary in `ModelInfo`/`/props`, and
   `Engine::kv_cache_bytes_at` state accounting. Tokenizer pre-tokenizer `minimax-m2` is two
   sequential regex stages with NFC; chat rendering runs the embedded MiniMax template in
@@ -1133,7 +1133,8 @@ Custom files can be downloaded with
 #           --prompt-cache-dir DIR --slot-save-path DIR
 #           --kv-page-dir DIR --kv-pool-mib MIB --kv-page-kib KIB
 #           --moe-expert-cache-mib MIB   (pool-only; upload ring budgeted additionally; 0 disables GPU MoE; default uses remaining VRAM budget)
-#           --host-expert-cache-mib MIB  (MiMo2/DeepSeek-V4.1 GPU host-RAM packed-expert LRU; omitted = RAM-aware default: MiMo2 min(32768, RAM/8), DeepSeek min(57344, RAM/2), 8192 fallback; 0 disables heap tier)
+#           --host-expert-cache-mib MIB  (MiMo2/DeepSeek-V4.1/GLM-5 GPU host-RAM packed-expert LRU; omitted = unified RAM-aware default min(cap, RAM/8), 1 GiB fallback / 1 GiB low-memory cap; 0 disables heap tier)
+#           --low-memory                 (12 GB baseline profile: <=1 GiB host/Engram caches, <=1 GiB materialization, <=8 GiB default VRAM, smaller prefill chunks; auto on <=12 GiB RAM; env LOKI_LOW_MEMORY)
 #           --mimo2-prefill-chunk N      (mimo2 GPU batched-prefill chunk 1..=32; default 16; 1 = sequential)
 #           --moe-fast-path auto|off     (auto: device-routed complete fast path or layer-pinned partial prefix; off: legacy host routing, no pinning/preload)
 #           --moe-expert-format auto|raw|f16|f32|q8_0   (auto: raw expert blocks when supported)
@@ -1142,7 +1143,7 @@ Custom files can be downloaded with
 
 Global flags (`--device`, `--gpu-weights`, `--gpu-layers`, `--kv-type`, `--vram-budget-mib`,
 `--speculative`, `--draft-model`, `--draft-max`, `--kv-page-dir`, `--kv-pool-mib`,
-`--kv-page-kib`, `--moe-expert-cache-mib`, `--host-expert-cache-mib`, `--mimo2-prefill-chunk`, `--moe-expert-format`) also read `LOKI_DEVICE`,
+`--kv-page-kib`, `--moe-expert-cache-mib`, `--host-expert-cache-mib`, `--mimo2-prefill-chunk`, `--moe-expert-format`, `--low-memory`, `--max-materialize-mib`) also read `LOKI_DEVICE`,
 `LOKI_GPU_WEIGHTS`, `LOKI_GPU_LAYERS`, `LOKI_KV_TYPE`, `LOKI_VRAM_BUDGET_MIB`,
 `LOKI_SPECULATIVE`, `LOKI_DRAFT_MODEL`, `LOKI_DRAFT_MAX`, `LOKI_KV_PAGE_DIR`, `LOKI_KV_POOL_MIB`,
 `LOKI_KV_PAGE_KIB`, `LOKI_MOE_EXPERT_CACHE_MIB`, `LOKI_HOST_EXPERT_CACHE_MIB`, `LOKI_MIMO2_PREFILL_CHUNK`, `LOKI_MOE_EXPERT_FORMAT`; `--draft-model` accepts
@@ -2361,19 +2362,19 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (**1078 unit/integration tests + 2 loki-io doctests = 1080 passing test cases; 2 ignored
+Unit tests (**1086 unit/integration tests + 2 loki-io doctests = 1088 passing test cases; 2 ignored
 helpers; RTX 4080 zero GPU adapter skips; 174 GPU/env no-adapter skip lines with real-model env vars
 unset** - split GGUF + multi-format + MiniMax-M3 + MiMo2 CPU/GPU + GLM5-next CPU/GPU + DeepSeek-V4.1 CPU/GPU + Muse-Glimmer CPU/GPU + Qwen4exp CPU/GPU counts:
-`loki-formats` 101 [24 lib unit tests + 4 `convert` + 16 `hf_mapping` + 11 `inspect` + 11
+`loki-formats` 106 [29 lib unit tests + 4 `convert` + 16 `hf_mapping` + 11 `inspect` + 11
 `legacy_v3` + 9 `legacy_v3_deepseek` + 9 `safetensors` + 7 `split_gguf` + 10 `torch_bin`],
-`loki-cli` 27 [18 lib + 9 `formats_cli`], `loki-engine` 689 passed + 1 ignored [552 lib passed +
+`loki-cli` 28 [19 lib + 9 `formats_cli`], `loki-engine` 690 passed + 1 ignored [553 lib passed +
 1 ignored helper (incl. GLM/DeepSeek/Muse/Qwen4 GPU unit tests, 6 GLM-5 GPU kernel units, GLM
 auto-fallback validation, Muse error-scope/OOM unit tests,
 fullstack offload planner/host LRU/disk prefetch ring/expert-tier tests, and env-gated real-weight parity tests), 16
 `deepseek_v41`, 16 `formats`, 12 `glm5_next`, 6 `glm5_next_config`, 9 `glm5_next_ops`, 6
 `glm5_next_real`, 1 `glm5_next_real_hybrid`, 27 `mimo2`, 10 `minimaxm3`, 21 `muse_glimmer`, 13 `qwen4exp`], `loki-gguf` 101
 passed + 1 ignored helper [89 lib + 1 `simd_env` + 11 `split`], `loki-tokenizer` 16 [13 lib + 3
-`llama4_pre`], `loki-registry` 4, `loki-serve` 66, `loki-io` 74 + 2 doctests): the following historical baseline summary records the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,
+`llama4_pre`], `loki-registry` 4, `loki-serve` 67, `loki-io` 74 + 2 doctests): the following historical baseline summary records the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,
 parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512
 per-type fallback, subprocess `LOKI_SIMD` integration test, all 34 dot kernels on
 encoded/edge/zero-scale rows, 5 bit-exact dequant kernels, F16/BF16 special values,

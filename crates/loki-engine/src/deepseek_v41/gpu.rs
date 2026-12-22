@@ -39,32 +39,40 @@ use crate::EngineError;
 pub const DEFAULT_DEEPSEEK_V41_VRAM_BUDGET_MIB: u64 = 12_288;
 /// Upper cap for the automatic host-RAM routed-expert LRU cache.
 pub const DEFAULT_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB: u64 = 57_344;
-/// Automatic host-cache default when physical host RAM cannot be queried.
-pub const FALLBACK_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB: u64 = 8_192;
+/// Automatic host-cache default when physical host RAM cannot be queried
+/// (1 GiB; 512 MiB in the low-memory profile).
+pub const FALLBACK_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB: u64 = 1_024;
 
-/// Automatic DeepSeek-V4.1 host-cache budget: at most half of physical host
-/// RAM, capped at [`DEFAULT_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB`], never below
-/// one packed expert slot, with a conservative fallback when RAM is unknown.
-/// Explicit `--host-expert-cache-mib`/`--expert-cache-mib` values remain an
-/// opt-in override (up to the 1 TiB validation maximum).
+/// Automatic DeepSeek-V4.1 host-cache budget: unified RAM-aware policy
+/// (`min(cap, physical RAM / 8)`, low-memory cap 1 GiB, fallback 1 GiB),
+/// never below one packed expert slot. Explicit
+/// `--host-expert-cache-mib`/`--expert-cache-mib` values remain an opt-in
+/// override (up to the 1 TiB validation maximum).
+#[cfg(test)]
 pub(crate) fn default_deepseek_v41_host_expert_cache_mib_for_ram(
     physical_ram_bytes: Option<u64>,
     slot_bytes: u64,
 ) -> u64 {
     let one_slot_mib = slot_bytes.max(1).div_ceil(MIB).max(1);
-    let cap = DEFAULT_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB.max(one_slot_mib);
-    match physical_ram_bytes {
-        Some(bytes) if bytes > 0 => ((bytes / 2) / MIB).clamp(one_slot_mib, cap),
-        _ => FALLBACK_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB
-            .max(one_slot_mib)
-            .min(cap),
-    }
+    crate::memory::default_host_expert_cache_mib_for(
+        &crate::memory::HostMemory::from_total_bytes(physical_ram_bytes),
+        DEFAULT_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB,
+        false,
+        one_slot_mib,
+    )
 }
 
-pub(crate) fn default_deepseek_v41_host_expert_cache_mib(slot_bytes: u64) -> u64 {
-    default_deepseek_v41_host_expert_cache_mib_for_ram(
-        crate::mimo2::host_cache::physical_memory_bytes(),
-        slot_bytes,
+/// Automatic default honoring the explicit low-memory profile.
+pub(crate) fn default_deepseek_v41_host_expert_cache_mib_with(
+    slot_bytes: u64,
+    low_memory: bool,
+) -> u64 {
+    let one_slot_mib = slot_bytes.max(1).div_ceil(MIB).max(1);
+    crate::memory::default_host_expert_cache_mib_for(
+        &crate::memory::HostMemory::cached(),
+        DEFAULT_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB,
+        low_memory,
+        one_slot_mib,
     )
 }
 
@@ -163,12 +171,16 @@ pub fn gpu_available() -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct DeepSeekV41GpuOptions {
     pub vram_budget_mib: Option<u64>,
-    /// `None` uses a RAM-aware default (at most half physical RAM, capped at
-    /// 57,344 MiB, fallback 8,192 MiB); `Some(0)` disables the host heap tier.
+    /// `None` uses the unified RAM-aware default (`min(57,344 MiB, RAM/8)`,
+    /// 1 GiB fallback, 1 GiB low-memory cap); `Some(0)` disables the host heap
+    /// tier.
     pub host_expert_cache_mib: Option<u64>,
     /// Main container path used for direct positioned reads of routed-expert
     /// slices on host-cache misses (falls back to mmap packing when absent).
     pub container_path: Option<PathBuf>,
+    /// Low-memory profile: caps the automatic host cache at 1 GiB and the
+    /// default VRAM budget at 8 GiB.
+    pub low_memory: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1472,9 +1484,9 @@ impl DeepSeekV41GpuShared {
             .saturating_add(readback_bytes)
             .saturating_add(active_expert_bytes);
 
-        let host_cache_mib = options
-            .host_expert_cache_mib
-            .unwrap_or_else(|| default_deepseek_v41_host_expert_cache_mib(slot_bytes));
+        let host_cache_mib = options.host_expert_cache_mib.unwrap_or_else(|| {
+            default_deepseek_v41_host_expert_cache_mib_with(slot_bytes, options.low_memory)
+        });
         if host_cache_mib > MAX_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB {
             return Err(unsupported(format!(
                 "host expert cache budget {host_cache_mib} MiB exceeds the supported maximum {MAX_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB} MiB"
@@ -1494,9 +1506,12 @@ impl DeepSeekV41GpuShared {
             }
             cache
         };
-        let vram_budget_mib = options
-            .vram_budget_mib
-            .unwrap_or(DEFAULT_DEEPSEEK_V41_VRAM_BUDGET_MIB);
+        let vram_budget_mib = options.vram_budget_mib.unwrap_or_else(|| {
+            crate::memory::default_vram_budget_mib_for(
+                DEFAULT_DEEPSEEK_V41_VRAM_BUDGET_MIB,
+                options.low_memory,
+            )
+        });
         if vram_budget_mib == 0 {
             return Err(unsupported("VRAM budget must be positive"));
         }
@@ -3071,13 +3086,16 @@ impl DeepSeekV41GpuRunner {
                 "GPU VRAM allocation failed while allocating runner buffers ({error}); lower --ctx-size/--max-slots or use --device cpu"
             )));
         }
-        let staging = vec![0u8; shared.max_topk * shared.slot_bytes as usize];
-        let read_temps = vec![
-            0u8;
-            shared
-                .max_topk
-                .saturating_mul(shared.max_expert_slice_bytes)
-        ];
+        let staging_len = shared.max_topk * shared.slot_bytes as usize;
+        let staging =
+            crate::host_cache::try_zeroed_bytes(staging_len, "deepseek_v41 expert staging")
+                .map_err(|e| gpu_err(e.to_string()))?;
+        let read_temp_len = shared
+            .max_topk
+            .saturating_mul(shared.max_expert_slice_bytes);
+        let read_temps =
+            crate::host_cache::try_zeroed_bytes(read_temp_len, "deepseek_v41 expert read temps")
+                .map_err(|e| gpu_err(e.to_string()))?;
         let logits = vec![0.0f32; cfg.n_vocab];
         let host_emb = vec![0.0f32; cfg.n_embd];
         let hash_cols = cfg.engram_hash_cols();
@@ -3996,21 +4014,26 @@ mod tests {
     fn host_cache_default_is_bounded_by_physical_ram() {
         const GIB: u64 = 1024 * 1024 * 1024;
         let slot = 10_240_000u64;
+        // Unified RAM/8 policy (12 GB auto low-memory caps at 1 GiB).
         assert_eq!(
             default_deepseek_v41_host_expert_cache_mib_for_ram(Some(96 * GIB), slot),
-            49_152
+            12_288
         );
         assert_eq!(
             default_deepseek_v41_host_expert_cache_mib_for_ram(Some(64 * GIB), slot),
-            32_768
+            8_192
         );
         assert_eq!(
             default_deepseek_v41_host_expert_cache_mib_for_ram(Some(32 * GIB), slot),
-            16_384
+            4_096
         );
         assert_eq!(
             default_deepseek_v41_host_expert_cache_mib_for_ram(Some(16 * GIB), slot),
-            8_192
+            2_048
+        );
+        assert_eq!(
+            default_deepseek_v41_host_expert_cache_mib_for_ram(Some(12 * GIB), slot),
+            1_024
         );
         assert_eq!(
             default_deepseek_v41_host_expert_cache_mib_for_ram(Some(512 * GIB), slot),
@@ -4060,6 +4083,7 @@ mod tests {
                 vram_budget_mib: None,
                 host_expert_cache_mib: Some(0),
                 container_path: None,
+                low_memory: false,
             },
         )
         .unwrap();
@@ -4154,6 +4178,7 @@ mod tests {
                 vram_budget_mib: None,
                 host_expert_cache_mib: Some(0),
                 container_path: None,
+                low_memory: false,
             },
         )
         .unwrap();
@@ -4471,6 +4496,7 @@ mod tests {
                 vram_budget_mib: None,
                 host_expert_cache_mib: Some(256),
                 container_path: None,
+                low_memory: false,
             },
         )
         .expect("gpu shared quant");
@@ -4483,6 +4509,7 @@ mod tests {
                 vram_budget_mib: None,
                 host_expert_cache_mib: Some(0),
                 container_path: None,
+                low_memory: false,
             },
         )
         .expect("gpu shared quant nocache");
@@ -4628,6 +4655,7 @@ mod tests {
                 vram_budget_mib: None,
                 host_expert_cache_mib: Some(0),
                 container_path: None,
+                low_memory: false,
             },
         )
         .unwrap();
@@ -4758,6 +4786,7 @@ mod tests {
             vram_budget_mib: vram,
             host_expert_cache_mib: host,
             container_path: None,
+            low_memory: false,
         };
         let err = match DeepSeekV41GpuShared::new(
             Arc::clone(&gguf),
@@ -4879,6 +4908,7 @@ mod tests {
                 vram_budget_mib: None,
                 host_expert_cache_mib: Some(0),
                 container_path: None,
+                low_memory: false,
             },
         )
         .expect("gpu shared");

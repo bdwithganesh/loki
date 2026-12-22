@@ -101,7 +101,7 @@ reports the effective `prefill_chunk = 1` on fallback).
 - **Budget:** `--host-expert-cache-mib N` / `LOKI_HOST_EXPERT_CACHE_MIB`
   (also `Mimo2GpuOptions::host_expert_cache_mib`, and `EngineOptions::
   host_expert_cache_mib`) sets the explicit host-heap LRU budget for packed
-  expert slots. `None` uses `min(32 GiB, physical host RAM / 8)` (12 GiB on a
+  expert slots. `None` uses RAM-aware `min(32 GiB, physical host RAM / 8)` (1 GiB fallback; low-memory cap 1 GiB; 12 GiB on a
   96 GiB host, capped at 32 GiB; 8 GiB conservative fallback when physical RAM
   cannot be queried), so multiple models or smaller hosts do not blindly
   reserve 32 GiB each; explicit budgets can opt in up to the 1 TiB maximum
@@ -212,7 +212,7 @@ Q3_K 94 / Q4_K 45 / Q5_K 2) on an RTX 4080 16 GB + 96 GB RAM.
   VRAM-to-VRAM; misses are materialized on the host and uploaded once, then
   copied into the cache shard if a slot was assigned.
 - **Host RAM (explicit heap LRU):** packed slots live in the fallible heap
-  cache described above (default `min(32 GiB, physical RAM / 8)`); misses materialize from the
+  cache described above (RAM-aware default `min(32 GiB, physical RAM / 8)`, low-memory cap 1 GiB); misses materialize from the
   mmap-backed GGUF tensors into a reusable host staging slab (parallel rayon
   when prefetch is on). OS page cache still backs the mmap reads on a host
   cache miss. Thus hot experts do not fault mmap pages on repeated accesses,
@@ -261,7 +261,7 @@ Q3_K 94 / Q4_K 45 / Q5_K 2) on an RTX 4080 16 GB + 96 GB RAM.
   planner prefix that cannot fit the requested cache). Maximum accepted value
   matches the 256 GiB option bound.
 - `--host-expert-cache-mib N`: explicit host-RAM packed-expert LRU budget in
-  MiB (`0` disables the heap tier; omitted = `min(32768, physical RAM / 8)`;
+  MiB (`0` disables the heap tier; omitted = RAM-aware `min(32768, physical RAM / 8)`, 1 GiB low-memory cap/fallback;
   maximum 1048576 MiB; explicit positive budget below one packed expert slot
   or for a model without raw MoE experts errors). Independent of the VRAM
   budget; rejected on the CPU `mimo2` backend and on non-`mimo2` architectures.
@@ -486,7 +486,7 @@ Added/updated in this branch:
 - `mimo2/host_cache.rs` unit tests: bit-exact hits/LRU eviction, disabled or
   too-small/overflowing budgets, rejection of wrong-sized data, fallible
   allocation failure leaving the cache empty, automatic default cap from
-  physical RAM (`min(32 GiB, RAM/8)`, 8 GiB unknown-RAM fallback), and the
+  physical RAM (`min(32 GiB, RAM/8)`, 1 GiB low-memory cap/unknown-RAM fallback), and the
   condvar waiter handshake on prefetch finish/failure (deterministic
   blocked-waiter observation, no fixed sleep).
 - `tests/formats.rs`: non-`mimo2` architecture rejects

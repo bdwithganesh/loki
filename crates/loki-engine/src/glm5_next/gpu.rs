@@ -36,7 +36,7 @@ use crate::glm5_next::config::{
 use crate::glm5_next::runner::Glm5NextCpuTailRunner;
 use crate::glm5_next::state::SlotState;
 use crate::gpu::create_gpu_device;
-use crate::mimo2::host_cache::{default_host_expert_cache_mib, HostCacheStats, HostSlotCache};
+use crate::mimo2::host_cache::{default_host_expert_cache_mib_with, HostCacheStats, HostSlotCache};
 use crate::mimo2::MAX_HOST_EXPERT_CACHE_MIB;
 use crate::EngineError;
 
@@ -802,6 +802,9 @@ pub struct Glm5NextGpuOptions {
     pub expert_cache_mib: Option<u64>,
     pub host_expert_cache_mib: Option<u64>,
     pub prefetch: bool,
+    /// Low-memory profile: caps the automatic host cache at 1 GiB and the
+    /// default VRAM budget at 8 GiB.
+    pub low_memory: bool,
 }
 
 impl Default for Glm5NextGpuOptions {
@@ -811,6 +814,7 @@ impl Default for Glm5NextGpuOptions {
             expert_cache_mib: None,
             host_expert_cache_mib: None,
             prefetch: true,
+            low_memory: false,
         }
     }
 }
@@ -2575,9 +2579,12 @@ impl Glm5NextGpuShared {
             max_storage_bind,
         )?;
         // ---- budget and cache sizing ----
-        let effective_budget_mib = options
-            .vram_budget_mib
-            .unwrap_or(DEFAULT_GLM5_VRAM_BUDGET_MIB);
+        let effective_budget_mib = options.vram_budget_mib.unwrap_or_else(|| {
+            crate::memory::default_vram_budget_mib_for(
+                DEFAULT_GLM5_VRAM_BUDGET_MIB,
+                options.low_memory,
+            )
+        });
         if effective_budget_mib == 0 {
             return Err(EngineError::UnsupportedFeature(
                 "glm5-next gpu: --vram-budget-mib must be positive".into(),
@@ -2740,7 +2747,7 @@ impl Glm5NextGpuShared {
             let budget_mib = match options.host_expert_cache_mib {
                 Some(0) => 0,
                 Some(m) => m,
-                None => default_host_expert_cache_mib(),
+                None => default_host_expert_cache_mib_with(options.low_memory),
             };
             if budget_mib == 0 {
                 None
@@ -3809,7 +3816,11 @@ impl Glm5NextGpuRunner {
         }
         drop(scopes);
         let staging = if shared.layout_info.active_expert_bytes_per_slot > 0 {
-            vec![0u8; top_k * shared.slot_bytes]
+            crate::host_cache::try_zeroed_bytes(
+                top_k * shared.slot_bytes,
+                "glm5-next expert staging",
+            )
+            .map_err(|e| EngineError::Inference(format!("glm5-next gpu: {e}")))?
         } else {
             Vec::new()
         };

@@ -529,6 +529,7 @@ fn run() -> Result<(), String> {
                 moe_host_cache_mib: None,
                 moe_expert_dir: None,
                 prefetch_slots: 0,
+                low_memory: false,
             };
             let engine = Engine::load(&model_path, options)
                 .map_err(|e| format!("load synthetic fixture: {e}"))?;

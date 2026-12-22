@@ -42,6 +42,10 @@ use crate::grammar::{JsonConstraint, JsonState, JsonTokenMasker};
 use crate::kv_page::{
     KvPagingRequest, KvPagingStats, RestoreKvFailure, MAX_PAGE_KIB, MIN_PAGE_KIB,
 };
+use crate::memory::{
+    default_engram_cache_mib_for, default_host_expert_cache_mib_for, default_materialize_bytes_for,
+    default_vram_budget_mib_for, effective_low_memory, explicit_budget_warning, HostMemory,
+};
 use crate::mimo2::config::{Mimo2Config, ARCH as MIMO2_ARCH, TEXT_LAYERS as MIMO2_TEXT_LAYERS};
 #[cfg(feature = "gpu")]
 use crate::mimo2::gpu::{
@@ -90,13 +94,19 @@ use crate::EngineError;
 /// Default KV-cache capacity when `context_size` is not given explicitly.
 pub const DEFAULT_CONTEXT_CAP: usize = 8192;
 
-/// Default Engram hot-row cache budget (MiB) for DeepSeek-V4.1.
+/// Cap for the automatic Engram hot-row cache budget (MiB) for DeepSeek-V4.1.
+/// The effective default is RAM-aware (`min(2048, RAM/16)`, low-memory cap
+/// 256 MiB) via `loki_engine::memory::default_engram_cache_mib_for`.
 pub const DEFAULT_DEEPSEEK_V41_ENGRAM_CACHE_MIB: u64 = 2048;
-/// Default routed-expert cache budget (MiB) for DeepSeek-V4.1. Recorded and
-/// reported; v1 reads experts via direct mmap demand paging.
+/// Cap for the automatic routed-expert cache budget (MiB) for DeepSeek-V4.1.
+/// CPU: recorded/reported (effective default is RAM-aware, `min(57344,
+/// RAM/8)`); GPU: host-RAM LRU cap (`min(57344, RAM/8)`).
 pub const DEFAULT_DEEPSEEK_V41_EXPERT_CACHE_MIB: u64 = 57_344;
-/// Default prefill chunk size (tokens) for DeepSeek-V4.1.
+/// Default prefill chunk size (tokens) for DeepSeek-V4.1 (low-memory profile
+/// uses 128).
 pub const DEFAULT_DEEPSEEK_V41_PREFILL_CHUNK: usize = 512;
+/// DeepSeek-V4.1 prefill chunk size in the low-memory profile.
+pub const LOW_MEMORY_DEEPSEEK_V41_PREFILL_CHUNK: usize = 128;
 /// Default DeepSeek-V4.1 expert I/O worker count (recorded; mmap path).
 pub const DEFAULT_DEEPSEEK_V41_EXPERT_IO_THREADS: usize = 8;
 
@@ -109,15 +119,17 @@ pub struct DeepSeekLoadExtras {
     /// Explicit Engram companion table container. `None` auto-discovers the
     /// deterministic sibling match next to the text container.
     pub engram_table: Option<PathBuf>,
-    /// Engram hot-row cache budget in MiB (`None` uses 2048).
+    /// Engram hot-row cache budget in MiB (`None` uses the RAM-aware default
+    /// `min(2048, RAM/16)`, low-memory cap 256 MiB).
     pub engram_cache_mib: Option<u64>,
     /// Routed-expert cache budget in MiB. CPU: recorded/reported (`None` uses
-    /// 57344; experts are read via v1 mmap demand paging). GPU: host-RAM LRU
-    /// override (`None` uses the RAM-aware default; 0 disables the heap tier).
+    /// the RAM-aware default `min(57344, RAM/8)`; experts are read via v1 mmap
+    /// demand paging). GPU: host-RAM LRU override (`None` uses the RAM-aware
+    /// default; 0 disables the heap tier).
     pub expert_cache_mib: Option<u64>,
     /// Disable Engram contributions (degraded zero-contribution text path).
     pub no_engram: bool,
-    /// Prefill chunk size in tokens (`None` uses 512).
+    /// Prefill chunk size in tokens (`None` uses 512, or 128 in low-memory mode).
     pub prefill_chunk: Option<usize>,
     /// Expert I/O worker count (`None` uses 8; v1 mmap path).
     pub expert_io_threads: Option<usize>,
@@ -180,11 +192,12 @@ pub struct EngineOptions {
     /// MiniMax-M3 backend this is the shared raw routed-expert LRU cache
     /// budget: `None` uses 32 GiB, `Some(0)` disables the cache.
     pub moe_expert_cache_mib: Option<u64>,
-    /// Host-RAM routed-expert LRU cache budget in MiB for the GPU `mimo2`
-    /// backend: `None` uses `min(32 GiB, physical RAM / 8)` (8 GiB fallback
-    /// when physical RAM cannot be queried), `Some(0)` disables the explicit
-    /// host heap tier (mmap staging only); explicit positive values must fit
-    /// at least one packed expert slot.
+    /// Host-RAM routed-expert LRU cache budget in MiB for the `mimo2`,
+    /// `deepseek_v41` and `glm5-next` GPU backends: `None` uses the RAM-aware
+    /// default `min(cap, physical RAM / 8)` (1 GiB fallback when RAM cannot be
+    /// queried; the low-memory profile caps defaults at 1 GiB), `Some(0)`
+    /// disables the explicit host heap tier (mmap staging only); explicit
+    /// positive values must fit at least one packed expert slot.
     pub host_expert_cache_mib: Option<u64>,
     /// MiMo2 GPU batched-prefill chunk size in tokens (`None` uses the
     /// backend default 16; `Some(1)` forces sequential prefill; valid range
@@ -202,7 +215,8 @@ pub struct EngineOptions {
     pub moe_fast_path: MoeFastPath,
     /// Materialization budget for gathered tensors (e.g. non-adjacent MoE
     /// expert stacking from Hugging Face SafeTensors checkpoints). `None`
-    /// uses `loki_formats::DEFAULT_MAX_MATERIALIZE_BYTES` (16 GiB).
+    /// uses the RAM-aware default `min(2 GiB, RAM/4)` (`min(1 GiB, RAM/8)` in
+    /// the low-memory profile; conservative fallback when RAM is unknown).
     pub max_materialize_bytes: Option<u64>,
     /// Unified offload tiering mode (`--offload-mode`). `Auto` (default) keeps
     /// the existing device/layer behavior and only enables the host/disk expert
@@ -221,6 +235,12 @@ pub struct EngineOptions {
     /// Prefetch ring depth for disk expert streaming (`--prefetch-slots`,
     /// `0` = default 2; allowed 2..=4).
     pub prefetch_slots: u32,
+    /// Use the explicit low-memory profile: caps RAM-aware host default budgets
+    /// at their low-memory limits, lowers default VRAM budgets to <= 8 GiB and
+    /// uses smaller prefill chunks. Also enabled automatically on systems with
+    /// at most 12 GiB physical RAM. Explicit overrides remain allowed with
+    /// warnings/errors.
+    pub low_memory: bool,
 }
 
 impl Default for EngineOptions {
@@ -252,6 +272,7 @@ impl Default for EngineOptions {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
         }
     }
 }
@@ -1493,6 +1514,29 @@ impl GenerateRequest {
     }
 }
 
+/// RAM/VRAM/disk memory plan estimate recorded at load time.
+///
+/// `estimated_host_ram_bytes` covers anonymous host allocations (per-slot
+/// state/KV, scratch, and configured host expert/Engram cache budgets); mmap
+/// page cache and file-backed weights are reported through `disk_bytes`
+/// instead. `vram_budget_bytes`/`estimated_vram_bytes` reflect the active GPU
+/// backend's planned budget (0 on CPU-only backends).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct MemoryPlan {
+    pub total_ram_bytes: Option<u64>,
+    pub available_ram_bytes: Option<u64>,
+    pub low_memory: bool,
+    pub slots: usize,
+    pub state_bytes_per_slot: u64,
+    pub host_state_bytes: u64,
+    pub host_cache_bytes: u64,
+    pub materialize_budget_bytes: u64,
+    pub estimated_host_ram_bytes: u64,
+    pub vram_budget_bytes: u64,
+    pub estimated_vram_bytes: u64,
+    pub disk_bytes: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub name: String,
@@ -1580,6 +1624,10 @@ pub struct ModelInfo {
     /// bandwidth roofline estimates. `None` only if planning was unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offload: Option<TierPlan>,
+    /// RAM/VRAM/disk memory plan estimate (RAM-aware defaults, low-memory
+    /// profile, configured host caches and per-slot state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemoryPlan>,
 }
 
 struct SlotPool {
@@ -2382,6 +2430,7 @@ fn load_gpu_backends(
     moe_fast_path: MoeFastPath,
     tier_spec: Option<&ExpertTierSpec>,
     tier_out: &mut Option<Arc<crate::expert_tier::ExpertTier>>,
+    low_memory: bool,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let total_layers = config.n_layer;
     let count = match gpu_layers {
@@ -2413,7 +2462,8 @@ fn load_gpu_backends(
                 gpu_weights,
             )?);
         }
-        let budget_mib = vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB);
+        let budget_mib = vram_budget_mib
+            .unwrap_or_else(|| default_vram_budget_mib_for(DEFAULT_VRAM_BUDGET_MIB, low_memory));
         moe_cache_bytes = match planned_moe_cache_bytes {
             Some(bytes) => bytes,
             None => crate::planner::plan_moe_cache_bytes_with_format(
@@ -2541,6 +2591,7 @@ fn load_gpu_backends(
     _moe_fast_path: MoeFastPath,
     _tier_spec: Option<&ExpertTierSpec>,
     _tier_out: &mut Option<Arc<crate::expert_tier::ExpertTier>>,
+    _low_memory: bool,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     if paging.is_some() {
         return Err(EngineError::KvPaging(
@@ -2576,6 +2627,7 @@ fn qwen4exp_cpu_backends(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn qwen4exp_backends(
     gguf: &Arc<GgufFile>,
     cfg: &Qwen4ExpConfig,
@@ -2585,6 +2637,7 @@ fn qwen4exp_backends(
     gpu_layers: GpuLayers,
     vram_budget_mib: Option<u64>,
     moe_expert_cache_mib: Option<u64>,
+    low_memory: bool,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let use_cpu = device == Device::Cpu || gpu_layers == GpuLayers::Fixed(0);
     if use_cpu {
@@ -2612,12 +2665,20 @@ fn qwen4exp_backends(
                 "qwen4exp GPU runner requested but no suitable GPU adapter is available (set LOKI_GPU_ADAPTER or use --device cpu)".into(),
             ));
         }
+        let effective_vram = vram_budget_mib.or_else(|| {
+            low_memory.then(|| {
+                default_vram_budget_mib_for(
+                    crate::qwen4exp::gpu::DEFAULT_QWEN4_VRAM_BUDGET_MIB,
+                    true,
+                )
+            })
+        });
         let shared = match crate::qwen4exp::gpu::Qwen4ExpGpuShared::new(
             Arc::clone(gguf),
             cfg.clone(),
             capacity,
             slots,
-            vram_budget_mib,
+            effective_vram,
             moe_expert_cache_mib,
         ) {
             Ok(shared) => shared,
@@ -2658,7 +2719,7 @@ fn qwen4exp_backends(
     }
     #[cfg(not(feature = "gpu"))]
     {
-        let _ = (vram_budget_mib, moe_expert_cache_mib);
+        let _ = (vram_budget_mib, moe_expert_cache_mib, low_memory);
         if device == Device::Auto {
             let (runners, _) = qwen4exp_cpu_backends(gguf, cfg, capacity, slots)?;
             return Ok((
@@ -2670,6 +2731,11 @@ fn qwen4exp_backends(
             "qwen4exp GPU runner requested but GPU support is not compiled in (build loki-engine with the `gpu` feature); use --device cpu".into(),
         ))
     }
+}
+
+/// RAM-aware default for the shared MiniMax-M3 CPU raw-expert LRU budget.
+fn default_minimaxm3_expert_cache_mib(memory: &HostMemory, low_memory: bool) -> u64 {
+    default_host_expert_cache_mib_for(memory, DEFAULT_EXPERT_CACHE_MIB, low_memory, 1)
 }
 
 fn minimaxm3_backends(
@@ -2789,6 +2855,7 @@ fn mimo2_backends(
     mimo2_prefill_chunk: Option<usize>,
     moe_expert_format: MoeExpertFormat,
     moe_fast_path: MoeFastPath,
+    low_memory: bool,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let cfg = Mimo2Config::from_gguf(gguf)?;
     let cpu_path = device == Device::Cpu || gpu_layers == GpuLayers::Fixed(0);
@@ -2806,6 +2873,7 @@ fn mimo2_backends(
             moe_expert_format,
             moe_fast_path,
             gpu_layers,
+            low_memory,
         );
         if device == Device::Gpu {
             return Err(EngineError::Inference(
@@ -2817,7 +2885,8 @@ fn mimo2_backends(
     }
     #[cfg(feature = "gpu")]
     {
-        let budget_mib = vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB);
+        let budget_mib = vram_budget_mib
+            .unwrap_or_else(|| default_vram_budget_mib_for(DEFAULT_VRAM_BUDGET_MIB, low_memory));
         // Probe adapter limits up front. Falling back to the CPU backend is
         // reserved for genuine adapter unavailability; option/budget/init
         // errors below surface clearly to the caller instead of silently
@@ -2898,8 +2967,11 @@ fn mimo2_backends(
         } else {
             0
         };
-        let prefill_chunk =
-            mimo2_prefill_chunk.unwrap_or(crate::mimo2::DEFAULT_MIMO2_PREFILL_CHUNK);
+        let prefill_chunk = mimo2_prefill_chunk.unwrap_or(if low_memory {
+            crate::mimo2::LOW_MEMORY_PREFILL_CHUNK
+        } else {
+            crate::mimo2::DEFAULT_MIMO2_PREFILL_CHUNK
+        });
         let shared = mimo2_gpu_create_shared(
             Arc::clone(gguf),
             cfg.clone(),
@@ -2912,6 +2984,7 @@ fn mimo2_backends(
             cpu_kv_bytes,
             host_expert_cache_mib,
             prefill_chunk,
+            low_memory,
         )
         .map_err(|e| {
             EngineError::Inference(format!("mimo2 GPU backend failed to initialize: {e}"))
@@ -3086,6 +3159,7 @@ fn glm5_next_backends(
     host_expert_cache_mib: Option<u64>,
     moe_fast_path: MoeFastPath,
     options: &EngineOptions,
+    low_memory: bool,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let cpu_path = device == Device::Cpu || gpu_layers == GpuLayers::Fixed(0);
     if cpu_path {
@@ -3100,6 +3174,7 @@ fn glm5_next_backends(
             host_expert_cache_mib,
             moe_fast_path,
             gpu_layers,
+            low_memory,
         );
         if device == Device::Gpu {
             return Err(EngineError::Inference(
@@ -3112,7 +3187,9 @@ fn glm5_next_backends(
     }
     #[cfg(feature = "gpu")]
     {
-        let budget_mib = vram_budget_mib.unwrap_or(DEFAULT_GLM5_VRAM_BUDGET_MIB);
+        let budget_mib = vram_budget_mib.unwrap_or_else(|| {
+            default_vram_budget_mib_for(DEFAULT_GLM5_VRAM_BUDGET_MIB, low_memory)
+        });
         if let Err(e) = glm5_gpu_storage_limit() {
             if device == Device::Gpu {
                 return Err(EngineError::Inference(format!(
@@ -3173,10 +3250,11 @@ fn glm5_next_backends(
             return Ok((runners, "cpu (glm5-next)".to_string()));
         }
         let options = Glm5NextGpuOptions {
-            vram_budget_mib,
+            vram_budget_mib: vram_budget_mib.or_else(|| low_memory.then_some(budget_mib)),
             expert_cache_mib: moe_expert_cache_mib,
             host_expert_cache_mib,
             prefetch: moe_fast_path == MoeFastPath::Auto,
+            low_memory,
         };
         let shared = Glm5NextGpuShared::new(
             Arc::clone(gguf),
@@ -3361,6 +3439,7 @@ fn muse_glimmer_backends(
     device: Device,
     gpu_layers: GpuLayers,
     vram_budget_mib: Option<u64>,
+    low_memory: bool,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let cfg = MuseGlimmerConfig::from_gguf(gguf)?;
     let cpu_path = device == Device::Cpu || gpu_layers == GpuLayers::Fixed(0);
@@ -3370,7 +3449,7 @@ fn muse_glimmer_backends(
     }
     #[cfg(not(feature = "gpu"))]
     {
-        let _ = (device, gpu_layers, vram_budget_mib);
+        let _ = (device, gpu_layers, vram_budget_mib, low_memory);
         if device == Device::Gpu {
             return Err(EngineError::Inference(
                 "muse-glimmer GPU runner requested but GPU support is not compiled in (build loki-engine with the `gpu` feature); use --device cpu".to_string(),
@@ -3384,7 +3463,9 @@ fn muse_glimmer_backends(
     }
     #[cfg(feature = "gpu")]
     {
-        let budget_mib = vram_budget_mib.unwrap_or(DEFAULT_MUSE_VRAM_BUDGET_MIB);
+        let budget_mib = vram_budget_mib.unwrap_or_else(|| {
+            default_vram_budget_mib_for(DEFAULT_MUSE_VRAM_BUDGET_MIB, low_memory)
+        });
         crate::planner::budget_bytes_from_mib(budget_mib)?;
         let resolved = match gpu_layers {
             GpuLayers::Fixed(n) => {
@@ -3813,10 +3894,14 @@ fn deepseek_v41_backends(
     companion: Option<&loki_formats::engram_companion::EngramCompanionInfo>,
     options: &EngineOptions,
     container_path: Option<&Path>,
+    memory: &HostMemory,
+    low_memory: bool,
 ) -> Result<(Vec<RunnerBackend>, String, DeepSeekRuntime), EngineError> {
-    let prefill_chunk = extras
-        .prefill_chunk
-        .unwrap_or(DEFAULT_DEEPSEEK_V41_PREFILL_CHUNK);
+    let prefill_chunk = extras.prefill_chunk.unwrap_or(if low_memory {
+        LOW_MEMORY_DEEPSEEK_V41_PREFILL_CHUNK
+    } else {
+        DEFAULT_DEEPSEEK_V41_PREFILL_CHUNK
+    });
     if prefill_chunk == 0 {
         return Err(EngineError::UnsupportedFeature(
             "deepseek_v41: prefill_chunk must be positive".into(),
@@ -3832,11 +3917,16 @@ fn deepseek_v41_backends(
     }
     let engram_cache_mib = extras
         .engram_cache_mib
-        .unwrap_or(DEFAULT_DEEPSEEK_V41_ENGRAM_CACHE_MIB);
+        .unwrap_or_else(|| default_engram_cache_mib_for(memory, low_memory));
     #[allow(unused_mut)]
-    let mut expert_cache_mib = extras
-        .expert_cache_mib
-        .unwrap_or(DEFAULT_DEEPSEEK_V41_EXPERT_CACHE_MIB);
+    let mut expert_cache_mib = extras.expert_cache_mib.unwrap_or_else(|| {
+        default_host_expert_cache_mib_for(
+            memory,
+            DEFAULT_DEEPSEEK_V41_EXPERT_CACHE_MIB,
+            low_memory,
+            1,
+        )
+    });
     let engram_enabled = !extras.no_engram && cfg.table_attached;
     let table = if engram_enabled {
         let info = companion.ok_or_else(|| {
@@ -3875,9 +3965,17 @@ fn deepseek_v41_backends(
                 capacity,
                 slots,
                 DeepSeekV41GpuOptions {
-                    vram_budget_mib: options.vram_budget_mib,
+                    vram_budget_mib: options.vram_budget_mib.or_else(|| {
+                        low_memory.then(|| {
+                            default_vram_budget_mib_for(
+                                crate::deepseek_v41::DEFAULT_DEEPSEEK_V41_VRAM_BUDGET_MIB,
+                                true,
+                            )
+                        })
+                    }),
                     host_expert_cache_mib: host_cache_mib,
                     container_path: container_path.map(|p| p.to_path_buf()),
+                    low_memory,
                 },
             )?;
             for _ in 0..slots {
@@ -3888,8 +3986,9 @@ fn deepseek_v41_backends(
             let mut s = shared.summary().clone();
             s.prefill_chunk = prefill_chunk;
             expert_cache_mib = host_cache_mib.unwrap_or_else(|| {
-                crate::deepseek_v41::gpu::default_deepseek_v41_host_expert_cache_mib(
+                crate::deepseek_v41::gpu::default_deepseek_v41_host_expert_cache_mib_with(
                     s.expert_slot_bytes,
+                    low_memory,
                 )
             });
             label = format!(
@@ -3970,6 +4069,8 @@ fn load_backends(
     tier_spec: Option<&ExpertTierSpec>,
     tier_out: &mut Option<Arc<crate::expert_tier::ExpertTier>>,
     options: &EngineOptions,
+    memory: &HostMemory,
+    low_memory: bool,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let slots = slots.max(1);
     if gguf.architecture() == Some(MIMO2_ARCH) {
@@ -3985,6 +4086,7 @@ fn load_backends(
             mimo2_prefill_chunk,
             moe_expert_format,
             moe_fast_path,
+            low_memory,
         );
     }
     if gguf.architecture() == Some(QWEN4EXP_ARCH) {
@@ -3998,6 +4100,7 @@ fn load_backends(
             gpu_layers,
             vram_budget_mib,
             moe_expert_cache_mib,
+            low_memory,
         );
     }
     if gguf.architecture() == Some(GLM5_NEXT_ARCH) {
@@ -4015,16 +4118,26 @@ fn load_backends(
             effective_host_cache,
             moe_fast_path,
             options,
+            low_memory,
         );
     }
     if gguf.architecture() == Some(MINIMAXM3_ARCH) {
         let cfg = MinimaxM3Config::from_gguf(gguf)?;
         cfg.validate_tensors(gguf)?;
-        let cache_mib = moe_expert_cache_mib.unwrap_or(DEFAULT_EXPERT_CACHE_MIB);
+        let cache_mib = moe_expert_cache_mib
+            .unwrap_or_else(|| default_minimaxm3_expert_cache_mib(memory, low_memory));
         return minimaxm3_backends(gguf, &cfg, capacity, slots, cache_mib);
     }
     if gguf.architecture() == Some(MUSE_GLIMMER_ARCH) {
-        return muse_glimmer_backends(gguf, capacity, slots, device, gpu_layers, vram_budget_mib);
+        return muse_glimmer_backends(
+            gguf,
+            capacity,
+            slots,
+            device,
+            gpu_layers,
+            vram_budget_mib,
+            low_memory,
+        );
     }
     if kv_type == KvCacheType::F32 {
         return Err(EngineError::UnsupportedFeature(
@@ -4052,7 +4165,9 @@ fn load_backends(
     let mut planned_moe_storage: Option<crate::moe_cache::ExpertStorageMode> = None;
     let resolved = match gpu_layers {
         GpuLayers::Auto => {
-            let budget_mib = vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB);
+            let budget_mib = vram_budget_mib.unwrap_or_else(|| {
+                default_vram_budget_mib_for(DEFAULT_VRAM_BUDGET_MIB, low_memory)
+            });
             let p = if config.is_moe() {
                 if moe_expert_cache_mib == Some(0) {
                     if paging.is_some() {
@@ -4174,7 +4289,9 @@ fn load_backends(
                 )?);
             }
             if planned_moe_cache_bytes.is_none() {
-                let budget_mib = vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB);
+                let budget_mib = vram_budget_mib.unwrap_or_else(|| {
+                    default_vram_budget_mib_for(DEFAULT_VRAM_BUDGET_MIB, low_memory)
+                });
                 planned_moe_cache_bytes = Some(crate::planner::plan_moe_cache_bytes_with_format(
                     gguf.as_ref(),
                     config,
@@ -4212,6 +4329,7 @@ fn load_backends(
             moe_fast_path,
             tier_spec,
             tier_out,
+            low_memory,
         ),
         Device::Auto => {
             match load_gpu_backends(
@@ -4234,6 +4352,7 @@ fn load_backends(
                 moe_fast_path,
                 tier_spec,
                 tier_out,
+                low_memory,
             ) {
                 Ok(gpu) => Ok(gpu),
                 Err(e) if paging.is_some() => Err(e),
@@ -5145,6 +5264,96 @@ fn validate_paging_options(
     }
 }
 
+fn push_host_budget_warnings(
+    warnings: &mut Vec<String>,
+    options: &EngineOptions,
+    extras: &DeepSeekLoadExtras,
+    memory: &HostMemory,
+    low_memory: bool,
+    materialize_budget: u64,
+    materialize_explicit: bool,
+) {
+    let mut check = |name: &str, bytes: u64| {
+        if let Some(warning) = explicit_budget_warning(memory, low_memory, bytes, name) {
+            warnings.push(warning);
+        }
+    };
+    for (mib, name) in [
+        (options.moe_expert_cache_mib, "expert cache budget"),
+        (options.host_expert_cache_mib, "host expert cache budget"),
+        (options.ram_budget_mib, "RAM budget"),
+        (options.moe_host_cache_mib, "MoE host cache budget"),
+        (extras.expert_cache_mib, "DeepSeek expert cache budget"),
+        (extras.engram_cache_mib, "DeepSeek Engram cache budget"),
+    ] {
+        if let Some(mib) = mib {
+            check(name, mib.saturating_mul(MIB));
+        }
+    }
+    if materialize_explicit {
+        check("materialization budget", materialize_budget);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn estimate_slot_state_bytes(
+    qwen4exp: bool,
+    muse_glimmer: bool,
+    minimaxm3: bool,
+    mimo2: bool,
+    glm5_next: bool,
+    deepseek_v41: bool,
+    deepseek_cfg: Option<&DeepSeekV41Config>,
+    gguf: &GgufFile,
+    config: &ModelConfig,
+    capacity: usize,
+    kv_type: KvCacheType,
+) -> Result<u64, EngineError> {
+    if qwen4exp {
+        let cfg = Qwen4ExpConfig::from_gguf(gguf)?;
+        return u64::try_from(crate::qwen4exp::state::state_bytes(&cfg, capacity))
+            .map_err(|_| EngineError::Inference("qwen4exp state size overflow".into()));
+    }
+    if muse_glimmer {
+        let cfg = MuseGlimmerConfig::from_gguf(gguf)?;
+        return u64::try_from(crate::muse_glimmer::state::SlotState::byte_size(
+            &cfg, capacity,
+        ))
+        .map_err(|_| EngineError::Inference("muse-glimmer state size overflow".into()));
+    }
+    if minimaxm3 {
+        let cfg = MinimaxM3Config::from_gguf(gguf)?;
+        let bytes = cfg.validate_capacity(capacity)?;
+        return u64::try_from(bytes)
+            .map_err(|_| EngineError::Inference("minimaxm3 state size overflow".into()));
+    }
+    if mimo2 {
+        let cfg = Mimo2Config::from_gguf(gguf)?;
+        return u64::try_from(crate::mimo2::state::state_bytes_for(&cfg, capacity))
+            .map_err(|_| EngineError::Inference("mimo2 state size overflow".into()));
+    }
+    if glm5_next {
+        let cfg = Glm5NextConfig::from_gguf(gguf)?;
+        return u64::try_from(crate::glm5_next::state::SlotState::state_bytes_at(
+            &cfg, capacity,
+        ))
+        .map_err(|_| EngineError::Inference("glm5-next state size overflow".into()));
+    }
+    if deepseek_v41 {
+        let cfg = deepseek_cfg.ok_or_else(|| {
+            EngineError::Inference("deepseek_v41 config unavailable for state estimate".into())
+        })?;
+        return u64::try_from(crate::deepseek_v41::state::SlotState::state_bytes_at(
+            &cfg, capacity,
+        ))
+        .map_err(|_| EngineError::Inference("deepseek_v41 state size overflow".into()));
+    }
+    config
+        .kv_cache_bytes(capacity, config.n_layer, kv_type)
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .ok_or_else(|| EngineError::Inference("KV cache size overflow".into()))
+}
+
 impl Engine {
     pub fn load(path: impl AsRef<Path>, options: EngineOptions) -> Result<Self, EngineError> {
         Self::load_with_engram(path, options, &DeepSeekLoadExtras::default())
@@ -5159,10 +5368,13 @@ impl Engine {
         extras: &DeepSeekLoadExtras,
     ) -> Result<Self, EngineError> {
         let path = path.as_ref();
+        let memory = HostMemory::cached();
+        let low_memory = effective_low_memory(&memory, options.low_memory);
+        let materialize_budget = options
+            .max_materialize_bytes
+            .unwrap_or_else(|| default_materialize_bytes_for(&memory, low_memory));
         let open_options = loki_formats::OpenOptions {
-            max_materialize_bytes: options
-                .max_materialize_bytes
-                .unwrap_or(loki_formats::DEFAULT_MAX_MATERIALIZE_BYTES),
+            max_materialize_bytes: materialize_budget,
         };
         let opened = loki_formats::open_model_with_engram_opt(
             path,
@@ -5176,6 +5388,15 @@ impl Engine {
         })?;
         let format_label = opened.format_label().to_string();
         let mut warnings = opened.warnings.clone();
+        push_host_budget_warnings(
+            &mut warnings,
+            &options,
+            extras,
+            &memory,
+            low_memory,
+            materialize_budget,
+            options.max_materialize_bytes.is_some(),
+        );
         let file_size = opened.source_bytes;
         // The Engram companion was resolved and fully validated (including the
         // hot-profile row-id scan) while opening the main container; reuse that
@@ -5254,7 +5475,7 @@ impl Engine {
             mcfg.validate_tensors(&gguf)?;
             let cache_mib = options
                 .moe_expert_cache_mib
-                .unwrap_or(DEFAULT_EXPERT_CACHE_MIB);
+                .unwrap_or_else(|| default_minimaxm3_expert_cache_mib(&memory, low_memory));
             (
                 mcfg.to_model_config(),
                 None,
@@ -5365,6 +5586,31 @@ impl Engine {
         let capacity = options
             .context_size
             .unwrap_or_else(|| config.context_length.min(DEFAULT_CONTEXT_CAP));
+        let requested_slots = options.max_slots.max(1);
+        let slot_state_estimate = estimate_slot_state_bytes(
+            qwen4exp,
+            muse_glimmer,
+            minimaxm3,
+            mimo2,
+            glm5_next,
+            deepseek_v41,
+            deepseek_cfg.as_ref(),
+            &gguf,
+            &config,
+            capacity,
+            options.kv_type,
+        )?;
+        let total_state_estimate = slot_state_estimate.saturating_mul(requested_slots as u64);
+        crate::memory::check_host_state_budget(
+            &memory,
+            low_memory,
+            total_state_estimate,
+            &format!(
+                "{} state for {requested_slots} slot(s) at {capacity} tokens",
+                config.arch
+            ),
+        )
+        .map_err(EngineError::Inference)?;
         if options.draft_max == 0 || options.draft_max > SPEC_MAX_DRAFTS {
             return Err(EngineError::InvalidSpeculative(format!(
                 "draft_max must be between 1 and {SPEC_MAX_DRAFTS}, got {}",
@@ -5497,9 +5743,12 @@ impl Engine {
                     crate::host_cache::host_budget_bytes_from_mib(m)
                         .map_err(|e| EngineError::Inference(e.to_string()))?;
                 }
+                let effective_vram_for_plan = options.vram_budget_mib.or_else(|| {
+                    low_memory.then(|| default_vram_budget_mib_for(DEFAULT_VRAM_BUDGET_MIB, true))
+                });
                 let mut policy = OffloadPolicy {
                     mode: options.offload_mode,
-                    vram_budget_mib: options.vram_budget_mib,
+                    vram_budget_mib: effective_vram_for_plan,
                     ram_budget_mib: options.ram_budget_mib,
                     moe_host_cache_mib: options.moe_host_cache_mib,
                     disk_dir: options.moe_expert_dir.clone(),
@@ -5735,6 +5984,8 @@ impl Engine {
                 companion,
                 &options,
                 Some(path),
+                &memory,
+                low_memory,
             )?;
             deepseek_runtime = Some(runtime);
             (runners, label)
@@ -5760,6 +6011,8 @@ impl Engine {
                 tier_spec.as_ref(),
                 &mut offload_tier,
                 &options,
+                &memory,
+                low_memory,
             )?
         };
         // Reconcile the analytic plan with the backend that actually loaded
@@ -5878,13 +6131,63 @@ impl Engine {
         #[cfg(feature = "gpu")]
         let mimo2_gpu = runners.iter().find_map(|r| r.mimo2_gpu_summary());
         #[cfg(not(feature = "gpu"))]
-        let mimo2_gpu = None;
+        let mimo2_gpu: Option<Mimo2GpuSummary> = None;
 
         let tokenizer_kind = match tokenizer.kind() {
             ModelKind::Bpe => "gpt2",
             ModelKind::SentencePiece => "llama",
         }
         .to_string();
+        let host_cache_bytes = if let Some(runtime) = deepseek_runtime.as_ref() {
+            runtime.expert_cache_mib.saturating_mul(MIB)
+                + if runtime.engram_disabled {
+                    0
+                } else {
+                    runtime.engram_cache_mib.saturating_mul(MIB)
+                }
+        } else if let Some(summary) = mimo2_gpu.as_ref() {
+            summary.host_expert_cache_bytes
+        } else if let Some(summary) = glm5_next_summary.as_ref() {
+            summary
+                .gpu
+                .as_ref()
+                .map(|g| g.host_expert_cache_bytes)
+                .unwrap_or(0)
+        } else if let Some(summary) = minimaxm3_summary.as_ref() {
+            summary.expert_cache_mib.saturating_mul(MIB)
+        } else if let Some(tier) = offload_tier.as_ref() {
+            tier.stats().host.budget_bytes
+        } else {
+            0
+        };
+        let gpu_active = backend_label.starts_with("gpu") || backend_label.starts_with("hybrid");
+        // Legacy per-backend default VRAM budgets (must compile without the
+        // GPU feature too): 14,336 MiB for muse-glimmer, 12,288 MiB otherwise.
+        let base_vram_mib = if muse_glimmer { 14_336 } else { 12_288 };
+        let vram_budget_bytes = if gpu_active {
+            options
+                .vram_budget_mib
+                .unwrap_or_else(|| default_vram_budget_mib_for(base_vram_mib, low_memory))
+                .saturating_mul(MIB)
+        } else {
+            0
+        };
+        let host_state_bytes = (kv_cache_bytes as u64).saturating_mul(slot_count as u64);
+        let estimated_host_ram_bytes = host_state_bytes.saturating_add(host_cache_bytes);
+        let memory_plan = MemoryPlan {
+            total_ram_bytes: memory.total_bytes(),
+            available_ram_bytes: memory.available_bytes(),
+            low_memory,
+            slots: slot_count,
+            state_bytes_per_slot: kv_cache_bytes as u64,
+            host_state_bytes,
+            host_cache_bytes,
+            materialize_budget_bytes: materialize_budget,
+            estimated_host_ram_bytes,
+            vram_budget_bytes,
+            estimated_vram_bytes: vram_budget_bytes,
+            disk_bytes: file_size,
+        };
         let info = ModelInfo {
             name: config.name.clone(),
             architecture: config.arch.clone(),
@@ -5940,6 +6243,7 @@ impl Engine {
             format: format_label,
             warnings,
             offload: offload_plan.clone(),
+            memory: Some(memory_plan),
         };
         let slots: Vec<Arc<Mutex<RunnerBackend>>> = runners
             .into_iter()
@@ -7699,9 +8003,63 @@ mod tests {
                 moe_host_cache_mib: None,
                 moe_expert_dir: None,
                 prefetch_slots: 0,
+                low_memory: false,
             },
         )
         .unwrap()
+    }
+
+    #[test]
+    fn small_model_memory_plan_and_low_memory_profile_are_bounded() {
+        let model = temp_test_path("low-memory-plan.gguf");
+        write_tiny_llama_model(&model);
+        let cached = HostMemory::cached();
+        let normal = tiny_engine(&model, 1, KvCacheType::F16, None);
+        let info = normal.info();
+        let plan = info.memory.as_ref().expect("memory plan reported");
+        assert_eq!(plan.slots, 1);
+        assert_eq!(plan.state_bytes_per_slot, info.kv_cache_bytes as u64);
+        assert_eq!(plan.host_state_bytes, info.kv_cache_bytes as u64);
+        assert_eq!(plan.disk_bytes, std::fs::metadata(&model).unwrap().len());
+        assert_eq!(plan.low_memory, cached.low_memory_by_default());
+        assert_eq!(
+            plan.materialize_budget_bytes,
+            default_materialize_bytes_for(&cached, false)
+        );
+        assert!(
+            plan.estimated_host_ram_bytes
+                < crate::memory::safe_host_state_budget_bytes(&cached, false).unwrap_or(u64::MAX),
+            "tiny model host RAM estimate {} should fit the safe budget",
+            plan.estimated_host_ram_bytes
+        );
+        assert_eq!(plan.vram_budget_bytes, 0);
+
+        let low = Engine::load(
+            &model,
+            EngineOptions {
+                context_size: Some(16),
+                device: Device::Cpu,
+                gpu_layers: GpuLayers::Fixed(0),
+                low_memory: true,
+                ..EngineOptions::default()
+            },
+        )
+        .unwrap();
+        let low_plan = low.info().memory.as_ref().unwrap();
+        assert!(low_plan.low_memory);
+        assert_eq!(
+            low_plan.materialize_budget_bytes,
+            default_materialize_bytes_for(&cached, true)
+        );
+        assert!(low_plan.estimated_host_ram_bytes > 0);
+        // Small model still generates within the low-memory profile.
+        let mut params = SamplingParams::greedy(2);
+        params.max_tokens = 2;
+        let out = low
+            .generate_text(&GenerateRequest::new("t1 t2", params))
+            .unwrap();
+        assert!(!out.tokens.is_empty());
+        let _ = std::fs::remove_file(&model);
     }
 
     #[test]
@@ -10097,6 +10455,7 @@ mod tests {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
         };
         let engine = match Engine::load(&model, options) {
             Ok(engine) => engine,
@@ -11176,6 +11535,7 @@ mod tests {
                 moe_host_cache_mib: None,
                 moe_expert_dir: None,
                 prefetch_slots: 0,
+                low_memory: false,
             };
             let err = match Engine::load(&model, options) {
                 Ok(_) => panic!("paging unexpectedly loaded for {device}/{gpu_layers}"),
@@ -11229,6 +11589,7 @@ mod tests {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
         };
         let engine = match Engine::load(&model, options) {
             Ok(engine) => engine,
@@ -11354,6 +11715,7 @@ mod tests {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
         };
         let err = match Engine::load(&model, options) {
             Ok(_) => panic!("--gpu-layers auto must be rejected with KV paging"),
@@ -11397,6 +11759,7 @@ mod tests {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
         };
         assert!(validate_paging_options(&fixed).unwrap().is_some());
         fixed.gpu_layers = GpuLayers::All;
@@ -11444,6 +11807,7 @@ mod tests {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
         }
     }
 

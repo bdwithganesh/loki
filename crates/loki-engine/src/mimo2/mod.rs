@@ -50,15 +50,19 @@ pub struct Mimo2GpuSummary {
 
 pub use config::{LayerKind, Mimo2Config, Mimo2Summary};
 
-/// Automatic host-cache cap (32 GiB); the effective default is
-/// `min(this, physical RAM / 8)`.
+/// Automatic host-cache cap (32 GiB); the effective default is RAM-aware:
+/// `min(this, physical RAM / 8)`, capped at 1 GiB in low-memory mode / on
+/// 12 GB systems by the shared policy.
 pub const DEFAULT_HOST_EXPERT_CACHE_MIB: u64 = 32_768;
-/// Automatic host-cache default used when physical host RAM cannot be queried.
-pub const FALLBACK_HOST_EXPERT_CACHE_MIB: u64 = 8_192;
+/// Automatic host-cache default used when physical host RAM cannot be queried
+/// (1 GiB; 512 MiB in the low-memory profile).
+pub const FALLBACK_HOST_EXPERT_CACHE_MIB: u64 = 1_024;
 /// Maximum accepted host-RAM routed-expert LRU budget (1 TiB).
 pub const MAX_HOST_EXPERT_CACHE_MIB: u64 = 1_048_576;
 /// Default prompt prefill chunk size (tokens) for batched GPU prefill.
 pub const DEFAULT_MIMO2_PREFILL_CHUNK: usize = 16;
+/// Low-memory profile prompt prefill chunk size (tokens).
+pub const LOW_MEMORY_PREFILL_CHUNK: usize = 4;
 /// Maximum supported prompt prefill chunk size.
 pub const MAX_MIMO2_PREFILL_CHUNK: usize = 32;
 #[cfg(feature = "gpu")]

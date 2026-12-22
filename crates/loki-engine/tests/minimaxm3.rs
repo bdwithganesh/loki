@@ -444,7 +444,12 @@ fn tiny_engine_loads_generates_and_rejects_deferred_options() {
     assert_eq!(summary.kv_state_bytes_per_token, 384);
     assert_eq!(
         summary.expert_cache_mib,
-        loki_engine::minimaxm3::DEFAULT_EXPERT_CACHE_MIB
+        loki_engine::memory::default_host_expert_cache_mib_for(
+            &loki_engine::memory::HostMemory::cached(),
+            loki_engine::minimaxm3::DEFAULT_EXPERT_CACHE_MIB,
+            false,
+            1,
+        )
     );
     assert!(info.chat_template);
     assert_eq!(engine.tokenizer().pre_type(), "minimax-m2");

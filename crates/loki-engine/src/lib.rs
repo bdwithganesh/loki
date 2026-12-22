@@ -44,6 +44,9 @@ pub mod synth_moe;
 mod test_support;
 pub mod weights;
 
+/// Shared RAM-aware host budget helpers (re-exported from `loki-formats`).
+pub use loki_formats::memory;
+
 pub use chat::{
     prompt_ends_with_open_think, render_chat_template, render_muse_glimmer_template,
     rendered_chat_starts_in_reasoning, ChatMessage, ChatOptions, RenderedChat, ThinkChannel,

@@ -11,80 +11,31 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 
-use crate::mimo2::{DEFAULT_HOST_EXPERT_CACHE_MIB, FALLBACK_HOST_EXPERT_CACHE_MIB};
+#[cfg(test)]
+use crate::memory::HostMemory;
+use crate::mimo2::DEFAULT_HOST_EXPERT_CACHE_MIB;
+#[cfg(test)]
+use crate::mimo2::FALLBACK_HOST_EXPERT_CACHE_MIB;
+#[cfg(test)]
 use crate::planner::MIB;
 
 /// Automatic host-cache default: at most 1/8 of physical host RAM, capped at
-/// [`DEFAULT_HOST_EXPERT_CACHE_MIB`] (32 GiB), with a conservative fallback
-/// when physical memory cannot be queried.
+/// [`DEFAULT_HOST_EXPERT_CACHE_MIB`] (32 GiB; 1 GiB in the low-memory
+/// profile/on 12 GB systems), with a conservative fallback when physical
+/// memory cannot be queried. Delegates to the shared unified policy.
+#[cfg(test)]
 pub(crate) fn default_host_expert_cache_mib_for_ram(physical_ram_bytes: Option<u64>) -> u64 {
-    match physical_ram_bytes {
-        Some(bytes) if bytes > 0 => {
-            let from_ram = (bytes / 8) / MIB;
-            from_ram.clamp(1, DEFAULT_HOST_EXPERT_CACHE_MIB)
-        }
-        _ => FALLBACK_HOST_EXPERT_CACHE_MIB,
-    }
+    crate::memory::default_host_expert_cache_mib_for(
+        &HostMemory::from_total_bytes(physical_ram_bytes),
+        DEFAULT_HOST_EXPERT_CACHE_MIB,
+        false,
+        1,
+    )
 }
 
-pub(crate) fn default_host_expert_cache_mib() -> u64 {
-    default_host_expert_cache_mib_for_ram(physical_memory_bytes())
-}
-
-#[cfg(windows)]
-pub(crate) fn physical_memory_bytes() -> Option<u64> {
-    #[repr(C)]
-    struct MemoryStatusEx {
-        dw_length: u32,
-        dw_memory_load: u32,
-        ull_total_phys: u64,
-        ull_avail_phys: u64,
-        ull_total_page_file: u64,
-        ull_avail_page_file: u64,
-        ull_total_virtual: u64,
-        ull_avail_virtual: u64,
-        ull_avail_extended_virtual: u64,
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
-    }
-    let mut status = MemoryStatusEx {
-        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
-        dw_memory_load: 0,
-        ull_total_phys: 0,
-        ull_avail_phys: 0,
-        ull_total_page_file: 0,
-        ull_avail_page_file: 0,
-        ull_total_virtual: 0,
-        ull_avail_virtual: 0,
-        ull_avail_extended_virtual: 0,
-    };
-    // SAFETY: `status` is a properly initialized, correctly sized
-    // MEMORYSTATUSEX buffer owned for the duration of the call.
-    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
-    if ok != 0 && status.ull_total_phys > 0 {
-        Some(status.ull_total_phys)
-    } else {
-        None
-    }
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn physical_memory_bytes() -> Option<u64> {
-    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return kb.checked_mul(1024);
-        }
-    }
-    None
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
-pub(crate) fn physical_memory_bytes() -> Option<u64> {
-    None
+/// RAM-aware default honoring the explicit low-memory profile.
+pub(crate) fn default_host_expert_cache_mib_with(low_memory: bool) -> u64 {
+    crate::memory::default_host_expert_cache_mib(DEFAULT_HOST_EXPERT_CACHE_MIB, low_memory)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -529,6 +480,7 @@ mod tests {
             12_288
         );
         assert_eq!(default_host_expert_cache_mib_for_ram(Some(16 * gib)), 2_048);
+        assert_eq!(default_host_expert_cache_mib_for_ram(Some(12 * gib)), 1_024);
         assert_eq!(
             default_host_expert_cache_mib_for_ram(Some(512 * gib)),
             DEFAULT_HOST_EXPERT_CACHE_MIB
@@ -537,6 +489,6 @@ mod tests {
             default_host_expert_cache_mib_for_ram(None),
             FALLBACK_HOST_EXPERT_CACHE_MIB
         );
-        assert_eq!(default_host_expert_cache_mib_for_ram(Some(0)), 8_192);
+        assert_eq!(default_host_expert_cache_mib_for_ram(Some(0)), 1_024);
     }
 }

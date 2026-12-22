@@ -99,6 +99,11 @@ impl SlotState {
     /// Approximate resident bytes for the slot at `capacity` positions,
     /// including the runner's logits and scratch buffers.
     pub fn byte_size(&self, cfg: &DeepSeekV41Config, capacity: usize) -> usize {
+        Self::state_bytes_at(cfg, capacity)
+    }
+
+    /// Exact resident bytes for one slot at `capacity` without allocating.
+    pub fn state_bytes_at(cfg: &DeepSeekV41Config, capacity: usize) -> usize {
         let f32b = std::mem::size_of::<f32>();
         let mut bytes = 0usize;
         bytes = bytes.saturating_add(

@@ -109,6 +109,12 @@ pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
         }
         _ => String::new(),
     };
+    let low_memory =
+        if config.low_memory || loki_engine::memory::HostMemory::cached().low_memory_by_default() {
+            ", low-memory profile"
+        } else {
+            ""
+        };
     let paging = match &config.kv_page_dir {
         Some(dir) => {
             let mut s = format!(", kv paging dir {}", dir.display());
@@ -135,12 +141,13 @@ pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
         (None, None) => String::new(),
     };
     tracing::info!(
-        "loki serve listening on http://{local_addr} (loading {}, device {}, slots {}{}{}{}, speculative {}{}{})",
+        "loki serve listening on http://{local_addr} (loading {}, device {}, slots {}{}{}{}{}, speculative {}{}{})",
         config.model_path.display(),
         config.device,
         config.max_concurrency.max(1),
         gpu_layers,
         kv_type,
+        low_memory,
         paging,
         config.speculative,
         draft,
@@ -260,6 +267,7 @@ pub fn load_engine(
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
         },
     )
 }
@@ -306,6 +314,7 @@ mod tests {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
         })
     }
 
@@ -609,6 +618,7 @@ mod tests {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
         }
     }
 
@@ -652,6 +662,7 @@ mod tests {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
         };
         let engine = Engine::load(&model, options).unwrap();
         let cfg = ServerConfig {
@@ -816,6 +827,7 @@ mod tests {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
         };
         let cpu_engine = Engine::load(&model, cpu_options).unwrap();
         let cpu_cfg = ServerConfig {
@@ -895,6 +907,7 @@ mod tests {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
         };
         match Engine::load(&model, gpu_options) {
             Ok(gpu_engine) => {
@@ -1465,6 +1478,7 @@ mod tests {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
         };
 
         // CPU MoE engine: /props has no moe_cache (and no kv_paging).
@@ -1487,6 +1501,7 @@ mod tests {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
             ..config_for_test(&model, Device::Cpu)
         };
         let cpu_state = AppState::new(cpu_cfg);
@@ -1547,6 +1562,7 @@ mod tests {
                     moe_host_cache_mib: None,
                     moe_expert_dir: None,
                     prefetch_slots: 0,
+                    low_memory: false,
                     ..config_for_test(&model, Device::Gpu)
                 };
                 let gpu_state = AppState::new(gpu_cfg);
@@ -1637,6 +1653,7 @@ mod tests {
                     moe_host_cache_mib: None,
                     moe_expert_dir: None,
                     prefetch_slots: 0,
+                    low_memory: false,
                     ..config_for_test(&model, Device::Gpu)
                 };
                 let partial_state = AppState::new(partial_cfg);
@@ -1738,6 +1755,7 @@ mod tests {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
         };
         let engine = Engine::load(&model, options).expect("raw MoE engine load");
         let stats = engine
@@ -1764,6 +1782,7 @@ mod tests {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
             ..config_for_test(&model, Device::Gpu)
         };
         let state = AppState::new(cfg);
