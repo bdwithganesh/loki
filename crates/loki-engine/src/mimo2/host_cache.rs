@@ -226,6 +226,23 @@ impl HostSlotCache {
         st.misses += 1;
     }
 
+    /// Borrow the cached bytes of `key` for the duration of `f`, updating the
+    /// LRU stamp and hit counter. Returns `None` on a miss. Used to upload a
+    /// hit directly into VRAM without an intermediate host staging copy.
+    pub(crate) fn with_slot<R>(&self, key: u32, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let &idx = st.map.get(&key)?;
+        if st.slots[idx].data.len() != self.slot_bytes {
+            return None;
+        }
+        let clock = st.clock;
+        st.clock = st.clock.wrapping_add(1);
+        st.hits += 1;
+        st.slots[idx].last_used = clock;
+        let data: &[u8] = &st.slots[idx].data;
+        Some(f(data))
+    }
+
     /// If a background prefetch is currently materializing `key`, wait until
     /// it finishes and return `true` so the caller can retry `try_copy`.
     pub(crate) fn wait_if_pending(&self, key: u32) -> bool {
@@ -375,7 +392,12 @@ fn ensure_slot_alloc(slot: &mut HostSlot, slot_bytes: usize) -> bool {
     if slot.data.try_reserve_exact(slot_bytes).is_err() {
         return false;
     }
-    slot.data.resize(slot_bytes, 0);
+    // SAFETY: every caller writes the complete slot contents with
+    // `copy_from_slice` immediately after allocation, before the slot is
+    // published or read; skipping the zero-fill halves first-touch page faults.
+    unsafe {
+        slot.data.set_len(slot_bytes);
+    }
     true
 }
 

@@ -2050,9 +2050,27 @@ tests (object-mode/schema subset, union types, numbers/integers, enum/const, esc
   Engram hot cache disabled), chat no-thinking -> `Paris.` stop and thinking -> reasoning-channel
   `"The user asks"` prefix; env-gated release tests with `LOKI_DEEPSEEK_V41_RUN_REAL=1` pin
   `[11111, 16]` -> `" Paris."` (5-token prompt ~5.8-6.2 s, 2-token decode ~0.84-0.97 s; near-tie
-  caveat documented in the test). DSpark/vision/GPU/hybrid/speculative/paged/snapshots/int8/
-  persistent caches/batched prefill/bounded expert LRU remain deferred. Details in
-  [DEEPSEEK_V41_CPU.md](DEEPSEEK_V41_CPU.md).
+  caveat documented in the test).
+- **GPU (`deepseek_v41/gpu.rs` + `shaders/deepseek_v41.wgsl`):** explicit wgpu hybrid runner
+  (`--device gpu|auto`, `--gpu-layers all|auto`; CPU runner unchanged for `--device cpu`/
+  `--gpu-layers 0`). Uploads all dense `f32`/`Q8_0`/`Q5_K` weights once (6.16 GiB), runs dense
+  GEMVs, mHC Sinkhorn mixes, RMSNorm, plain/YaRN RoPE, FP8/FP4 quant-dequant, compressors,
+  indexer scoring, sparse attention with sinks, raw `IQ1_M`/`IQ2_XXS`/`IQ2_XS` (clamped SwiGLU)
+  and F32 routed experts, shared expert, Engram projection/gate and the output head in WGSL;
+  router softmax/top-k and indexer candidate/top-k selection stay on the host from compact
+  readbacks; the Engram companion table is gathered on the host and routed experts are staged
+  per layer from the host mmap/RAM LRU cache (default 57,344 MiB; positioned container reads on
+  misses) into a per-runner VRAM active buffer. `ModelInfo.deepseek_v41_gpu` reports the layout
+  and `kv_cache_bytes_at` returns the exact GPU per-slot state formula. Synthetic tests cover
+  primitive kernel parity, tiny F32 and block-aligned quantized fixtures (logit diff 6.1e-5,
+  host-cache invariance, rollback/multi-slot, budgets) and synthetic Engine layout/generate;
+  the real env-gated test verifies `[11111, 16]` -> `" Paris."` and measures load ~4.2-5.1 s,
+  warm host-cache 3.72 tok/s prefill / 4.67 tok/s reported decode (~0.29 s per decode forward)
+  vs cold 0.48 / 1.66 tok/s reported (~0.80 s per forward) and CPU ~0.63 tok/s decode. Remaining
+  limits: no VRAM expert LRU/prefetch overlap, no batched prefill, ~49 syncs/~2000 dispatches
+  per token, scalar GGML decode loops (below the 5-11 tok/s target); DSpark/vision/speculative/
+  paged/snapshots/int8/partial layer offload remain deferred. Details in
+  [DEEPSEEK_V41_GPU.md](DEEPSEEK_V41_GPU.md).
 
 ## Notes on upstream compatibility
 

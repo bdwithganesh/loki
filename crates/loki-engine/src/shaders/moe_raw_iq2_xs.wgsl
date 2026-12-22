@@ -310,7 +310,14 @@ fn gate_up_dev(
     if (lane == 0u && valid) {
         let gv = red_g[r * 32u];
         let uv = red_u[r * 32u];
-        moe_act[dp.out_off + pair * dp.rows + row] = (gv / (1.0 + exp(-gv))) * uv;
+        let limit = bitcast<f32>(dp._p0);
+        var g2 = gv;
+        var u2 = uv;
+        if (limit > 0.0) {
+            g2 = min(gv, limit);
+            u2 = clamp(uv, -limit, limit);
+        }
+        moe_act[dp.out_off + pair * dp.rows + row] = (g2 / (1.0 + exp(-g2))) * u2;
     }
 }
 

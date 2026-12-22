@@ -41,8 +41,8 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   **`mimo2`** (hybrid sliding-window/full-attention MoE, CPU + GPU/hybrid backend), **`glm5-next`**
   (GLM-5.3-Flash, CPU backend; split GGUF shard sets), **`minimaxm31_sakura`**
   (MiniMax-M3.1-Flash, CPU backend, including split GGUF shard sets), **`deepseek_v41`**
-  (DeepSeek-V4.1-Flash CPU backend from two legacy v3 `.ninfer` containers: main text model plus
-  Engram table companion; DSpark/vision/GPU deferred) and **`muse-glimmer`** (Muse-Glimmer 1.5
+  (DeepSeek-V4.1-Flash CPU and wgpu hybrid GPU backends from two legacy v3 `.ninfer`
+  containers: main text model plus Engram table companion; DSpark/vision deferred) and **`muse-glimmer`** (Muse-Glimmer 1.5
   30B dense text, CPU backend). Unsupported architectures are rejected with clear errors.
 - **Split GGUF shard sets** (`<prefix>-NNNNN-of-MMMMM.gguf`): open zero-copy from any shard path or
   a directory containing the shards, with validated `split.no`/`split.count`/`split.tensors.count`
@@ -228,7 +228,7 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   paged KV, snapshots, int8 KV, packed expert formats, vision/audio input and Hugging
   Face/SafeTensors conversion are deferred and rejected with clear errors; see
   [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md) and [`docs/MIMO2_GPU.md`](docs/MIMO2_GPU.md).
-- **DeepSeek-V4.1-Flash-1214 (`deepseek_v41`) CPU backend:** two-container legacy v3 loading
+- **DeepSeek-V4.1-Flash-1214 (`deepseek_v41`) CPU + wgpu hybrid GPU backends:** two-container legacy v3 loading
   (main 40-layer text model + DSpark + ignored vision, and the ~103 GiB Engram table companion),
   zero-copy virtual GGUF with 1039 tensors and 0 bytes materialized, strict geometry/schedule/
   Engram-hash validation, per-token identity-reset mHC 4-stream Sinkhorn blocks, sparse compressed
@@ -238,9 +238,19 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   (ambiguity/digest-enforcing companion resolution; `--no-engram` skips it entirely), shared
   multi-regex DeepSeek pre-tokenizer, generic minijinja chat rendering with method-callback
   `.items()` support (no template rewrite) and chat-gated `ThinkParser` initial reasoning.
-  The Engram companion requirement, GPU/hybrid, DSpark execution, paged KV, snapshots, int8 KV,
-  persistent caches, batched dense prefill/expert grouping and an explicit expert LRU are deferred
-  and rejected/recorded cleanly; see [`docs/DEEPSEEK_V41_CPU.md`](docs/DEEPSEEK_V41_CPU.md).
+  The explicit wgpu hybrid backend (`--device gpu|auto`, `--gpu-layers all|auto`) runs the full
+  text forward on the GPU with dense raw/F32 GEMVs, mHC, norms/RoPE, FP8/FP4 quant-dequant,
+  compressors, indexer scoring, sparse attention with sinks, raw `IQ1_M`/`IQ2_XXS`/`IQ2_XS`
+  routed expert kernels, shared expert, Engram projection/gate and output head; router/indexer
+  candidate-topk selection run on the host from compact readbacks, the Engram table is gathered
+  on the host and expert weights are staged through a host-RAM LRU cache (default 57 GiB,
+  positioned container reads on misses); measured warm host-cache ~4.7 tok/s reported decode /
+  ~3.7 tok/s prefill vs ~0.63 tok/s CPU decode on the real pair. The CPU path is unchanged.
+  The Engram companion requirement, DSpark execution, vision, speculative decoding, paged KV,
+  snapshots, int8 KV, persistent caches, partial layer offload, batched dense prefill/expert
+  grouping, VRAM-resident expert LRU and `loki convert` remain deferred and rejected/recorded
+  cleanly; see [`docs/DEEPSEEK_V41_CPU.md`](docs/DEEPSEEK_V41_CPU.md) and
+  [`docs/DEEPSEEK_V41_GPU.md`](docs/DEEPSEEK_V41_GPU.md).
 - **GLM-5.3-Flash (`glm5-next`) CPU backend:** loads split (or single-file) GGUF shard sets with
   strict validation of the 41 `glm5-next.*` geometry keys and 12 tokenizer keys (reference
   46-block checkpoint: hidden 4,096, vocab 154,880, context 1,048,576; text-only 45-block
@@ -484,6 +494,7 @@ flowchart LR
 | [`docs/MIMO2_GPU.md`](docs/MIMO2_GPU.md) | `mimo2` GPU/hybrid backend: WGSL dense/attention + raw Q3_K/Q4_K/Q5_K expert kernels, batched chunked prefill, GPU router selection, fused RoPE+KV, VRAM LRU expert cache + explicit host-RAM cache/read-ahead, option validation, parity and measured RTX 4080 performance |
 | [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md) | GLM-5.3-Flash (`glm5-next`) CPU backend: split-shard metadata/tensor validation, KDA/MLA/indexer/mHC/MoE math, state, tokenizer/chat goldens, real-weight parity and measured performance |
 | [`docs/DEEPSEEK_V41_CPU.md`](docs/DEEPSEEK_V41_CPU.md) | DeepSeek-V4.1-Flash (`deepseek_v41`) CPU backend: two-container `.ninfer` + Engram companion mapping, math, tokenizer/chat goldens, state, memory/streaming, real-run validation and measured performance |
+| [`docs/DEEPSEEK_V41_GPU.md`](docs/DEEPSEEK_V41_GPU.md) | DeepSeek-V4.1-Flash (`deepseek_v41`) wgpu/hybrid GPU backend: coverage table, raw/F32 WGSL dense + raw IQ expert kernels, VRAM/host-tier layout and budget, host expert LRU + positioned reads, options, parity tests, measured cold/warm RTX 4080 speed and limits |
 | [`docs/ROADMAP_MODELS.md`](docs/ROADMAP_MODELS.md) | Roadmap: MoE models, installers, platform support |
 
 ## Development
@@ -491,8 +502,8 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 995 unit/integration + 2 doctests = 997 passed (2 ignored helpers; real-model tests are env-gated, incl. LOKI_MUSE_GLIMMER_MODEL and the qwen4exp wgpu hybrid smoke/speed test via LOKI_QWEN4EXP_MODEL); GPU tests require an adapter (RTX 4080 verified, zero GPU adapter skips), otherwise skip (143 skip lines with real-model env vars unset and --nocapture)
-LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture   # verify clean GPU-skip behavior (same 997 pass, 143 skip lines)
+cargo test --workspace          # 1002 unit/integration + 2 doctests = 1004 passed (2 ignored helpers; real-model tests are env-gated, incl. LOKI_MUSE_GLIMMER_MODEL, the qwen4exp wgpu hybrid smoke/speed test via LOKI_QWEN4EXP_MODEL, and the deepseek_v41 wgpu hybrid smoke/speed test via LOKI_DEEPSEEK_V41_MODEL/LOKI_DEEPSEEK_V41_ENGRAM); GPU tests require an adapter (RTX 4080 verified, zero GPU adapter skips), otherwise skip (150 skip lines with real-model env vars unset and --nocapture)
+LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture   # verify clean GPU-skip behavior (same 1004 pass, 150 skip lines)
 cargo build --release -p loki-cli
 ```
 
@@ -509,7 +520,7 @@ GPU tests run on the real adapter when available and print skip messages when no
   GPU/hybrid backend), `glm5-next` (GLM-5.3-Flash, CPU backend only, split GGUF shard sets),
   `minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU backend only, split GGUF shard sets),
   `deepseek_v41` (DeepSeek-V4.1-Flash from legacy v3 `.ninfer` main + Engram companion
-  containers, CPU backend only) and `muse-glimmer` (Muse-Glimmer 1.5 30B dense text, CPU backend
+  containers, CPU and wgpu hybrid GPU backends) and `muse-glimmer` (Muse-Glimmer 1.5 30B dense text, CPU backend
   only) are supported. Additional MoE architectures need dedicated adapters; split GGUF
   checkpoints for architectures without an adapter still inspect cleanly (merged
   tensors/dtypes/bytes, shard list, `loadable: false` with a hint) and can be merged to a single
@@ -568,13 +579,19 @@ GPU tests run on the real adapter when available and print skip messages when no
   container is required for non-degraded loading (strict sibling discovery rejecting ambiguity and
   digest mismatches, `--engram-table`, or `LOKI_ENGRAM_TABLE`/`LOKI_DEEPSEEK_V41_ENGRAM` only for
   DeepSeek mains; `--no-engram` skips companion resolution and runs degraded with zero
-  contributions); DSpark
-  execution, vision, GPU/hybrid execution, speculative decoding, paged KV, snapshots, int8 KV and
-  the bounded routed-expert LRU are deferred (rejected/recorded cleanly; routed experts use mmap
-  demand paging in v1). Real-model tests are env-gated (`LOKI_DEEPSEEK_V41_MODEL`,
+  contributions); for `deepseek_v41`, GPU/hybrid execution is implemented as an explicit
+  wgpu hybrid runner (`--device gpu|auto`, `--gpu-layers all|auto`, `--vram-budget-mib`,
+  `--host-expert-cache-mib`/`--expert-cache-mib`; full 40-layer GPU text forward with
+  host Engram gather, host router/indexer selection readbacks and host expert LRU/mmap staging;
+  see [`docs/DEEPSEEK_V41_GPU.md`](docs/DEEPSEEK_V41_GPU.md)). DSpark
+  execution, vision, partial layer offload, speculative decoding, paged KV, snapshots, int8 KV,
+  batched prefill and a VRAM-resident expert LRU are deferred (rejected/recorded cleanly; the
+  CPU path keeps mmap demand paging). Real-model tests are env-gated (`LOKI_DEEPSEEK_V41_MODEL`,
   `LOKI_DEEPSEEK_V41_ENGRAM`); the release CLI inspect/info/tokenize/run smoke and measured
-  low-tokens-per-second demand-paging numbers are in
-  [`docs/DEEPSEEK_V41_CPU.md`](docs/DEEPSEEK_V41_CPU.md), not a production-speed claim.
+  low-tokens-per-second CPU demand-paging numbers are in
+  [`docs/DEEPSEEK_V41_CPU.md`](docs/DEEPSEEK_V41_CPU.md), and the GPU hybrid coverage, cold/warm
+  measured speed and roofline limits are in
+  [`docs/DEEPSEEK_V41_GPU.md`](docs/DEEPSEEK_V41_GPU.md), not a full-GPU claim.
 - **MoE fast path** runs all layers device-routed when the complete expert keyspace is resident in
   a layer-aligned cache, or a deterministic prefix of GPU layers when a partial cache (or a
   complete key space that cannot be layer-aligned) fits at least one whole layer plus one dynamic

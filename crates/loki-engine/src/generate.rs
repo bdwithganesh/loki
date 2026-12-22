@@ -16,10 +16,16 @@ use crate::config::{
     Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig, MoeExpertFormat, MoeFastPath,
 };
 use crate::deepseek_v41::config::{
-    DeepSeekV41Config, DeepSeekV41Summary, ARCH as DEEPSEEK_V41_ARCH,
+    DeepSeekV41Config, DeepSeekV41Summary, ARCH as DEEPSEEK_V41_ARCH, CANONICAL_GEOMETRY_LAYERS,
 };
 use crate::deepseek_v41::engram::EngramTable;
+#[cfg(feature = "gpu")]
+use crate::deepseek_v41::gpu::{
+    gpu_available as deepseek_v41_gpu_available, DeepSeekV41GpuOptions, DeepSeekV41GpuRunner,
+    DeepSeekV41GpuShared,
+};
 use crate::deepseek_v41::runner::DeepSeekV41Runner;
+use crate::deepseek_v41::{DeepSeekV41GpuSummary, MAX_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB};
 use crate::forward::Runner;
 use crate::glm5_next::config::{
     Glm5NextConfig, ARCH as GLM5_NEXT_ARCH, ASSISTANT_TOKEN_ID as GLM5_ASSISTANT_TOKEN_ID,
@@ -528,6 +534,8 @@ enum RunnerBackend {
     MinimaxM3(Box<MinimaxM3Runner>),
     Mimo2(Box<Mimo2Runner>),
     DeepSeekV41(Box<DeepSeekV41Runner>),
+    #[cfg(feature = "gpu")]
+    DeepSeekV41Gpu(Box<DeepSeekV41GpuRunner>),
     Glm5Next(Box<Glm5NextRunner>),
     MuseGlimmer(Box<MuseGlimmerRunner>),
     #[cfg(feature = "gpu")]
@@ -550,6 +558,8 @@ impl RunnerBackend {
             RunnerBackend::MinimaxM3(r) => r.reset(),
             RunnerBackend::Mimo2(r) => r.reset(),
             RunnerBackend::DeepSeekV41(r) => r.reset(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::DeepSeekV41Gpu(r) => r.reset(),
             RunnerBackend::Glm5Next(r) => r.reset(),
             RunnerBackend::MuseGlimmer(r) => r.reset(),
             #[cfg(feature = "gpu")]
@@ -610,6 +620,12 @@ impl RunnerBackend {
                 }
             }
             #[cfg(feature = "gpu")]
+            RunnerBackend::DeepSeekV41Gpu(r) => {
+                if r.rewind(pos).is_err() {
+                    r.reset();
+                }
+            }
+            #[cfg(feature = "gpu")]
             RunnerBackend::Mimo2Gpu(r) => {
                 if r.rewind(pos).is_err() {
                     r.reset();
@@ -637,6 +653,8 @@ impl RunnerBackend {
             RunnerBackend::MinimaxM3(r) => r.position(),
             RunnerBackend::Mimo2(r) => r.position(),
             RunnerBackend::DeepSeekV41(r) => r.position(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::DeepSeekV41Gpu(r) => r.position(),
             RunnerBackend::Glm5Next(r) => r.position(),
             RunnerBackend::MuseGlimmer(r) => r.position(),
             #[cfg(feature = "gpu")]
@@ -659,6 +677,8 @@ impl RunnerBackend {
             RunnerBackend::MinimaxM3(r) => r.kv_bytes(),
             RunnerBackend::Mimo2(r) => r.kv_bytes(),
             RunnerBackend::DeepSeekV41(r) => r.kv_bytes(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::DeepSeekV41Gpu(r) => r.kv_bytes(),
             RunnerBackend::Glm5Next(r) => r.kv_bytes(),
             RunnerBackend::MuseGlimmer(r) => r.kv_bytes(),
             #[cfg(feature = "gpu")]
@@ -681,6 +701,8 @@ impl RunnerBackend {
             RunnerBackend::MinimaxM3(r) => r.kv_type(),
             RunnerBackend::Mimo2(r) => r.kv_type(),
             RunnerBackend::DeepSeekV41(r) => r.kv_type(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::DeepSeekV41Gpu(r) => r.kv_type(),
             RunnerBackend::Glm5Next(r) => r.kv_type(),
             RunnerBackend::MuseGlimmer(r) => r.kv_type(),
             #[cfg(feature = "gpu")]
@@ -704,6 +726,8 @@ impl RunnerBackend {
             | RunnerBackend::MuseGlimmer(_)
             | RunnerBackend::DeepSeekV41(_) => SnapshotBackend::Cpu,
             #[cfg(feature = "gpu")]
+            RunnerBackend::DeepSeekV41Gpu(_) => SnapshotBackend::Cpu,
+            #[cfg(feature = "gpu")]
             RunnerBackend::Qwen4ExpGpu(_) => SnapshotBackend::Cpu,
             #[cfg(feature = "gpu")]
             RunnerBackend::Mimo2Gpu(_) | RunnerBackend::Mimo2Hybrid(_) => SnapshotBackend::Cpu,
@@ -724,6 +748,8 @@ impl RunnerBackend {
             | RunnerBackend::Glm5Next(_)
             | RunnerBackend::MuseGlimmer(_)
             | RunnerBackend::DeepSeekV41(_) => 0,
+            #[cfg(feature = "gpu")]
+            RunnerBackend::DeepSeekV41Gpu(_) => 0,
             #[cfg(feature = "gpu")]
             RunnerBackend::Qwen4ExpGpu(_) => 0,
             #[cfg(feature = "gpu")]
@@ -756,6 +782,10 @@ impl RunnerBackend {
             )),
             RunnerBackend::DeepSeekV41(_) => Err(EngineError::UnsupportedFeature(
                 "deepseek_v41 slot snapshots are not implemented on the CPU backend".into(),
+            )),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::DeepSeekV41Gpu(_) => Err(EngineError::UnsupportedFeature(
+                "deepseek_v41 slot snapshots are not implemented on the GPU runner".into(),
             )),
             RunnerBackend::Glm5Next(_) => Err(EngineError::UnsupportedFeature(
                 "glm5-next slot snapshots are not implemented on the CPU backend".into(),
@@ -821,6 +851,13 @@ impl RunnerBackend {
                 ),
                 slot_invalidated: false,
             }),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::DeepSeekV41Gpu(_) => Err(RestoreKvFailure {
+                error: EngineError::UnsupportedFeature(
+                    "deepseek_v41 slot snapshots are not implemented on the GPU runner".into(),
+                ),
+                slot_invalidated: false,
+            }),
             RunnerBackend::Glm5Next(_) => Err(RestoreKvFailure {
                 error: EngineError::UnsupportedFeature(
                     "glm5-next slot snapshots are not implemented on the CPU backend".into(),
@@ -850,6 +887,8 @@ impl RunnerBackend {
             RunnerBackend::MinimaxM3(r) => r.forward_token(token, pos),
             RunnerBackend::Mimo2(r) => r.forward_token(token, pos),
             RunnerBackend::DeepSeekV41(r) => r.forward_token(token, pos),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::DeepSeekV41Gpu(r) => r.forward_token(token, pos),
             RunnerBackend::Glm5Next(r) => r.forward_token(token, pos),
             RunnerBackend::MuseGlimmer(r) => r.forward_token(token, pos),
             #[cfg(feature = "gpu")]
@@ -877,6 +916,10 @@ impl RunnerBackend {
             RunnerBackend::MinimaxM3(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
             RunnerBackend::Mimo2(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
             RunnerBackend::DeepSeekV41(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::DeepSeekV41Gpu(r) => {
+                r.prefill_batch(tokens, start_pos, need_last_logits)
+            }
             RunnerBackend::Glm5Next(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
             RunnerBackend::MuseGlimmer(r) => r.prefill_batch(tokens, start_pos, need_last_logits),
             #[cfg(feature = "gpu")]
@@ -931,6 +974,10 @@ impl RunnerBackend {
                 "deepseek_v41 speculative verification is not implemented on the CPU backend"
                     .into(),
             )),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::DeepSeekV41Gpu(_) => Err(EngineError::UnsupportedFeature(
+                "deepseek_v41 speculative verification is not implemented on the GPU runner".into(),
+            )),
             RunnerBackend::Glm5Next(_) => Err(EngineError::UnsupportedFeature(
                 "glm5-next speculative verification is not implemented on the CPU backend".into(),
             )),
@@ -976,6 +1023,8 @@ impl RunnerBackend {
             #[cfg(feature = "gpu")]
             RunnerBackend::Qwen4ExpGpu(_) => None,
             #[cfg(feature = "gpu")]
+            RunnerBackend::DeepSeekV41Gpu(_) => None,
+            #[cfg(feature = "gpu")]
             RunnerBackend::Mimo2Gpu(_) | RunnerBackend::Mimo2Hybrid(_) => None,
             RunnerBackend::Gpu(g) => Some(g.shared_handle()),
             RunnerBackend::Hybrid(h) => Some(h.gpu.shared_handle()),
@@ -994,6 +1043,8 @@ impl RunnerBackend {
             | RunnerBackend::DeepSeekV41(_) => None,
             #[cfg(feature = "gpu")]
             RunnerBackend::Qwen4ExpGpu(_) => None,
+            #[cfg(feature = "gpu")]
+            RunnerBackend::DeepSeekV41Gpu(_) => None,
             #[cfg(feature = "gpu")]
             RunnerBackend::Mimo2Gpu(_) | RunnerBackend::Mimo2Hybrid(_) => None,
             RunnerBackend::Gpu(g) => {
@@ -1275,6 +1326,9 @@ pub struct ModelInfo {
     /// Architecture-specific summary for `deepseek_v41` checkpoints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deepseek_v41: Option<DeepSeekV41Summary>,
+    /// GPU/hybrid layout for `deepseek_v41` when the wgpu backend is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deepseek_v41_gpu: Option<crate::deepseek_v41::DeepSeekV41GpuSummary>,
     /// Source model format label: `"gguf"`, `"safetensors"`, `"torch_bin"`, or
     /// `"hf-dir"` (for SafeTensors or PyTorch weight directories).
     #[serde(default)]
@@ -2948,30 +3002,15 @@ fn validate_qwen4exp_options(options: &EngineOptions) -> Result<(), EngineError>
 }
 
 /// Reject engine options whose backend paths are not implemented for
-/// `deepseek_v41` (CPU-first text path; GPU/hybrid/speculative/paged/snapshot/
-/// int8/MoE-cache options deferred).
+/// `deepseek_v41` (speculative/paged/snapshot/int8 options are deferred; the
+/// CPU backend rejects GPU-only flags, the wgpu hybrid backend is selected for
+/// `--device gpu`/`auto` with `--gpu-layers all|auto` and supports an explicit
+/// host-RAM expert cache and VRAM budget).
 ///
 /// Public so tooling and header-only real-checkpoint tests can verify option
 /// rejection without materializing tensor payloads.
 pub fn validate_deepseek_v41_options(options: &EngineOptions) -> Result<(), EngineError> {
     let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("deepseek_v41: {msg}"));
-    if options.device == Device::Gpu {
-        return Err(unsupported(
-            "GPU execution is not implemented; use --device cpu or --device auto",
-        ));
-    }
-    if let GpuLayers::Fixed(n) = options.gpu_layers {
-        if n > 0 {
-            return Err(unsupported(
-                "hybrid/GPU layer offload is not implemented; omit --gpu-layers or pass --gpu-layers 0",
-            ));
-        }
-    }
-    if options.gpu_layers == GpuLayers::Auto {
-        return Err(unsupported(
-            "GPU layer planning is not implemented; omit --gpu-layers or pass --gpu-layers 0",
-        ));
-    }
     if options.speculative != SpeculativeMode::Off || options.draft_model.is_some() {
         return Err(unsupported(
             "speculative decoding and DSpark drafting are not implemented; use --speculative off",
@@ -2995,18 +3034,73 @@ pub fn validate_deepseek_v41_options(options: &EngineOptions) -> Result<(), Engi
             "deepseek_v41 uses an f32 latent KV cache; the int8 KV option is not implemented",
         ));
     }
-    if options.moe_expert_cache_mib.is_some()
-        || options.moe_expert_format != MoeExpertFormat::Auto
-        || options.moe_fast_path != MoeFastPath::Auto
+    let cpu_backend = options.device == Device::Cpu || options.gpu_layers == GpuLayers::Fixed(0);
+    if cpu_backend {
+        if options.device == Device::Cpu {
+            if let GpuLayers::Fixed(n) = options.gpu_layers {
+                if n > 0 {
+                    return Err(unsupported(
+                        "hybrid/GPU layer offload is not implemented for the CPU backend; omit --gpu-layers or pass --gpu-layers 0",
+                    ));
+                }
+            }
+            if options.gpu_layers == GpuLayers::Auto {
+                return Err(unsupported(
+                    "GPU layer planning is not implemented for the CPU backend; omit --gpu-layers or pass --gpu-layers 0",
+                ));
+            }
+        }
+        if options.moe_expert_cache_mib.is_some()
+            || options.host_expert_cache_mib.is_some()
+            || options.moe_expert_format != MoeExpertFormat::Auto
+            || options.moe_fast_path != MoeFastPath::Auto
+        {
+            return Err(unsupported(
+                "GPU MoE expert cache options are not supported on the CPU backend",
+            ));
+        }
+        if options.vram_budget_mib.is_some() || options.gpu_weights != GpuWeightFormat::F16 {
+            return Err(unsupported(
+                "GPU memory/weight options are not supported on the CPU backend",
+            ));
+        }
+        return Ok(());
+    }
+    // GPU/hybrid path (selected for --device gpu or --device auto when an
+    // adapter is available; --gpu-layers 0/--device cpu remain the CPU path).
+    if let GpuLayers::Fixed(n) = options.gpu_layers {
+        if n > 0 && n < CANONICAL_GEOMETRY_LAYERS {
+            return Err(unsupported(&format!(
+                "partial layer offload (--gpu-layers {n}) is not implemented; use --gpu-layers all, auto, 0, or a value >= {CANONICAL_GEOMETRY_LAYERS}"
+            )));
+        }
+    }
+    if options.moe_expert_format != MoeExpertFormat::Auto
+        && options.moe_expert_format != MoeExpertFormat::Raw
     {
         return Err(unsupported(
-            "GPU MoE expert cache options are not supported on the CPU backend",
+            "GPU MoE expert cache options: packed --moe-expert-format values are not supported; container raw blocks are executed directly",
         ));
     }
-    if options.vram_budget_mib.is_some() || options.gpu_weights != GpuWeightFormat::F16 {
+    if options.moe_fast_path != MoeFastPath::Auto || options.moe_expert_cache_mib.is_some() {
         return Err(unsupported(
-            "GPU memory/weight options are not supported on the CPU backend",
+            "GPU MoE expert cache options: VRAM expert caching and fast-path staging flags are not implemented; use --host-expert-cache-mib / --expert-cache-mib for the host-RAM expert tier",
         ));
+    }
+    if options.vram_budget_mib == Some(0) {
+        return Err(unsupported("--vram-budget-mib must be positive"));
+    }
+    if options.gpu_weights != GpuWeightFormat::F16 {
+        return Err(unsupported(
+            "GPU memory/weight options: container weights are executed directly; --gpu-weights must remain the default",
+        ));
+    }
+    if let Some(mib) = options.host_expert_cache_mib {
+        if mib > MAX_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB {
+            return Err(unsupported(&format!(
+                "--host-expert-cache-mib {mib} exceeds the supported maximum {MAX_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB} MiB"
+            )));
+        }
     }
     Ok(())
 }
@@ -3019,8 +3113,10 @@ struct DeepSeekRuntime {
     expert_cache_mib: u64,
     prefill_chunk: usize,
     expert_io_threads: usize,
+    gpu_summary: Option<DeepSeekV41GpuSummary>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn deepseek_v41_backends(
     gguf: &Arc<GgufFile>,
     cfg: &DeepSeekV41Config,
@@ -3028,6 +3124,8 @@ fn deepseek_v41_backends(
     slots: usize,
     extras: &DeepSeekLoadExtras,
     companion: Option<&loki_formats::engram_companion::EngramCompanionInfo>,
+    options: &EngineOptions,
+    container_path: Option<&Path>,
 ) -> Result<(Vec<RunnerBackend>, String, DeepSeekRuntime), EngineError> {
     let prefill_chunk = extras
         .prefill_chunk
@@ -3048,7 +3146,8 @@ fn deepseek_v41_backends(
     let engram_cache_mib = extras
         .engram_cache_mib
         .unwrap_or(DEFAULT_DEEPSEEK_V41_ENGRAM_CACHE_MIB);
-    let expert_cache_mib = extras
+    #[allow(unused_mut)]
+    let mut expert_cache_mib = extras
         .expert_cache_mib
         .unwrap_or(DEFAULT_DEEPSEEK_V41_EXPERT_CACHE_MIB);
     let engram_enabled = !extras.no_engram && cfg.table_attached;
@@ -3073,16 +3172,76 @@ fn deepseek_v41_backends(
     };
     let stats = table.as_ref().map(|t| t.stats());
     let mut runners = Vec::with_capacity(slots);
-    for _ in 0..slots {
-        runners.push(RunnerBackend::DeepSeekV41(Box::new(
-            DeepSeekV41Runner::new(
+    let mut label = "cpu (deepseek_v41)".to_string();
+    #[allow(unused_mut)]
+    let mut gpu_summary: Option<DeepSeekV41GpuSummary> = None;
+    #[cfg(not(feature = "gpu"))]
+    let _ = container_path;
+    let gpu_selected = options.device != Device::Cpu && options.gpu_layers != GpuLayers::Fixed(0);
+    #[cfg(feature = "gpu")]
+    if gpu_selected {
+        if deepseek_v41_gpu_available() {
+            let host_cache_mib = options.host_expert_cache_mib.or(extras.expert_cache_mib);
+            let shared = DeepSeekV41GpuShared::new(
                 Arc::clone(gguf),
                 cfg.clone(),
                 capacity,
-                table.clone(),
-                prefill_chunk,
-            )?,
-        )));
+                slots,
+                DeepSeekV41GpuOptions {
+                    vram_budget_mib: options.vram_budget_mib,
+                    host_expert_cache_mib: host_cache_mib,
+                    container_path: container_path.map(|p| p.to_path_buf()),
+                },
+            )?;
+            for _ in 0..slots {
+                runners.push(RunnerBackend::DeepSeekV41Gpu(Box::new(
+                    shared.create_runner(table.clone(), prefill_chunk)?,
+                )));
+            }
+            let mut s = shared.summary().clone();
+            s.prefill_chunk = prefill_chunk;
+            expert_cache_mib = host_cache_mib
+                .unwrap_or(crate::deepseek_v41::gpu::DEFAULT_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB);
+            label = format!(
+                "gpu (deepseek_v41 hybrid: {} {}; {} GPU layers / 0 CPU layers, dense {:.2} GiB VRAM, experts {}, host cache {} slots / {} MiB, kv f32 latent)",
+                s.adapter,
+                s.api,
+                s.gpu_layers,
+                s.dense_weight_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                s.expert_format,
+                s.host_expert_cache_slots,
+                s.host_expert_cache_bytes / MIB,
+            );
+            gpu_summary = Some(s);
+        } else if options.device == Device::Gpu {
+            return Err(EngineError::UnsupportedFeature(
+                "deepseek_v41: --device gpu requested but no GPU adapter is available; set LOKI_GPU_ADAPTER or use --device cpu (the wgpu GPU feature must be enabled)".into(),
+            ));
+        } else {
+            label = "cpu (deepseek_v41; auto: GPU unavailable)".to_string();
+        }
+    }
+    #[cfg(not(feature = "gpu"))]
+    if gpu_selected {
+        if options.device == Device::Gpu {
+            return Err(EngineError::UnsupportedFeature(
+                "deepseek_v41: the wgpu GPU backend is not compiled in (enable the gpu feature) or use --device cpu".into(),
+            ));
+        }
+        label = "cpu (deepseek_v41; auto: GPU unavailable: gpu feature disabled)".to_string();
+    }
+    if runners.is_empty() {
+        for _ in 0..slots {
+            runners.push(RunnerBackend::DeepSeekV41(Box::new(
+                DeepSeekV41Runner::new(
+                    Arc::clone(gguf),
+                    cfg.clone(),
+                    capacity,
+                    table.clone(),
+                    prefill_chunk,
+                )?,
+            )));
+        }
     }
     let runtime = DeepSeekRuntime {
         engram_cache_mib,
@@ -3092,8 +3251,9 @@ fn deepseek_v41_backends(
         expert_cache_mib,
         prefill_chunk,
         expert_io_threads,
+        gpu_summary,
     };
-    Ok((runners, "cpu (deepseek_v41)".to_string(), runtime))
+    Ok((runners, label, runtime))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4305,11 +4465,11 @@ impl Engine {
             && !mimo2
             && !glm5_next
             && gguf.architecture() == Some(DEEPSEEK_V41_ARCH);
-        if !mimo2
-            && (options.host_expert_cache_mib.is_some() || options.mimo2_prefill_chunk.is_some())
+        if options.mimo2_prefill_chunk.is_some()
+            || (options.host_expert_cache_mib.is_some() && !mimo2 && !deepseek_v41)
         {
             return Err(EngineError::UnsupportedFeature(
-                "--host-expert-cache-mib and --mimo2-prefill-chunk are only supported by the mimo2 GPU/hybrid backend"
+                "--host-expert-cache-mib and --mimo2-prefill-chunk are only supported by the mimo2 GPU/hybrid backend (deepseek_v41 also accepts --host-expert-cache-mib)"
                     .into(),
             ));
         }
@@ -4532,8 +4692,16 @@ impl Engine {
             } else {
                 None
             };
-            let (runners, label, runtime) =
-                deepseek_v41_backends(&gguf, dcfg, capacity, max_slots, extras, companion)?;
+            let (runners, label, runtime) = deepseek_v41_backends(
+                &gguf,
+                dcfg,
+                capacity,
+                max_slots,
+                extras,
+                companion,
+                &options,
+                Some(path),
+            )?;
             deepseek_runtime = Some(runtime);
             (runners, label)
         } else {
@@ -4563,8 +4731,14 @@ impl Engine {
             summary.engram_cache_rows = runtime.engram_cache_rows;
             summary.engram_disabled = runtime.engram_disabled;
             summary.expert_cache_mib = runtime.expert_cache_mib;
-            summary.expert_execution =
-                "mmap demand paging (expert cache deferred in v1)".to_string();
+            summary.expert_execution = if let Some(g) = runtime.gpu_summary.as_ref() {
+                format!(
+                    "wgpu hybrid: dense weights GPU + routed expert raw/F32 GPU kernels; host LRU/mmap staging ({} slots x {} bytes, {} MiB host cache); Engram table host gather",
+                    g.host_expert_cache_slots, g.host_expert_cache_slot_bytes, g.host_expert_cache_bytes / MIB
+                )
+            } else {
+                "mmap demand paging (expert cache deferred in v1)".to_string()
+            };
             summary.prefill_chunk = runtime.prefill_chunk;
             summary.expert_io_threads = runtime.expert_io_threads;
             if runtime.engram_seeded_rows > 0 {
@@ -4667,6 +4841,9 @@ impl Engine {
             mimo2_gpu,
             glm5_next: glm5_next_summary,
             deepseek_v41: deepseek_summary,
+            deepseek_v41_gpu: deepseek_runtime
+                .as_ref()
+                .and_then(|runtime| runtime.gpu_summary.clone()),
             format: format_label,
             warnings,
         };
@@ -5319,6 +5496,8 @@ impl Engine {
             RunnerBackend::MinimaxM3(r) => Some(r.state_bytes_at(capacity)),
             RunnerBackend::Mimo2(r) => Some(r.state_bytes_at(capacity)),
             RunnerBackend::DeepSeekV41(r) => Some(r.state_bytes_at(capacity)),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::DeepSeekV41Gpu(r) => Some(r.state_bytes_at(capacity)),
             RunnerBackend::Glm5Next(r) => Some(r.state_bytes_at(capacity)),
             #[cfg(feature = "gpu")]
             RunnerBackend::Mimo2Gpu(r) => Some(r.kv_bytes_at(capacity)),

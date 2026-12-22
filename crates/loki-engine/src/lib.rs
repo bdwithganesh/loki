@@ -49,7 +49,9 @@ pub use config::{
     kv_cache_bytes, Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig, MoeExpertFormat,
     MoeFastPath, RopeScaling, SUPPORTED_ARCHITECTURES,
 };
-pub use deepseek_v41::{DeepSeekV41Config, DeepSeekV41Runner, DeepSeekV41Summary, EngramTable};
+pub use deepseek_v41::{
+    DeepSeekV41Config, DeepSeekV41GpuSummary, DeepSeekV41Runner, DeepSeekV41Summary, EngramTable,
+};
 pub use forward::{KvCache, Runner};
 pub use generate::{
     validate_deepseek_v41_options, DeepSeekLoadExtras, Engine, EngineOptions, FinishReason,

@@ -44,7 +44,7 @@ pre-GGUF GGML and ONNX files (inspect-only).
 `mixtral`, `qwen4exp` (CPU and wgpu hybrid GPU backend with GPU routing/indexer selection and batched prompt prefill), `mimo2` (hybrid sliding-window/full-attention MoE, CPU +
 GPU/hybrid backend, GGUF-only), `glm5-next` (GLM-5.3-Flash, CPU backend, split GGUF shard sets),
 `minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU backend, split GGUF shard sets),
-`deepseek_v41` (DeepSeek-V4.1-Flash CPU backend; the real model is loaded from legacy v3
+`deepseek_v41` (DeepSeek-V4.1-Flash CPU and wgpu hybrid GPU backends; the real model is loaded from legacy v3
 `.ninfer` main + Engram companion containers, GGUF metadata/tensor validation follows the same
 strict inventory) and `muse-glimmer` (Muse-Glimmer 1.5 30B dense text, CPU backend, GGUF-only).
 `loki inspect` marks a GGUF file loadable when its architecture is in this
@@ -744,8 +744,11 @@ Without a companion the main container is still inspectable (`loadable: false` w
 hint); a degraded direct load is possible through `Engine::load_with_engram` with `no_engram`
 (`--no-engram`), which skips companion discovery and validation entirely (even an explicit table
 path is ignored). `loki convert` rejects these containers with a clear two-container hint.
-Engine/CLI usage, forward math, state, streaming memory and measured performance are documented in
-[`DEEPSEEK_V41_CPU.md`](DEEPSEEK_V41_CPU.md).
+Engine/CLI usage, forward math, state, streaming memory and measured CPU performance are
+documented in [`DEEPSEEK_V41_CPU.md`](DEEPSEEK_V41_CPU.md); the explicit wgpu hybrid GPU
+backend (full GPU text forward, host Engram gather, host router/indexer selection readbacks,
+host expert staging, measured cold/warm speed and limits) is documented in
+[`DEEPSEEK_V41_GPU.md`](DEEPSEEK_V41_GPU.md).
 
 ## Conversion (`loki convert`)
 

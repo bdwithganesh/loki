@@ -17,8 +17,9 @@ use loki_engine::deepseek_v41::runner::DeepSeekV41Runner;
 use loki_engine::deepseek_v41::state::SlotState;
 use loki_engine::EngineError;
 use loki_engine::{
-    validate_deepseek_v41_options, DeepSeekLoadExtras, Device, Engine, EngineOptions, GpuLayers,
-    GpuWeightFormat, KvCacheType, MoeExpertFormat, MoeFastPath, SpeculativeMode,
+    validate_deepseek_v41_options, DeepSeekLoadExtras, Device, Engine, EngineOptions,
+    GenerateRequest, GpuLayers, GpuWeightFormat, KvCacheType, MoeExpertFormat, MoeFastPath,
+    SamplingParams, SpeculativeMode,
 };
 use loki_gguf::{GgufBuilder, GgufFile, Value};
 use serde_json::json;
@@ -655,6 +656,48 @@ fn deepseek_v41_options_reject_deferred_backends_and_formats() {
         ..base.clone()
     };
     assert!(validate_deepseek_v41_options(&auto).is_ok());
+    // GPU/hybrid paths are accepted on the wgpu runner (adapter availability
+    // is checked at load); explicit partial layer offload is rejected.
+    for opts in [
+        EngineOptions {
+            device: Device::Gpu,
+            gpu_layers: GpuLayers::All,
+            ..base.clone()
+        },
+        EngineOptions {
+            device: Device::Gpu,
+            gpu_layers: GpuLayers::Auto,
+            ..base.clone()
+        },
+        EngineOptions {
+            device: Device::Auto,
+            gpu_layers: GpuLayers::All,
+            ..base.clone()
+        },
+        EngineOptions {
+            device: Device::Gpu,
+            gpu_layers: GpuLayers::Fixed(40),
+            ..base.clone()
+        },
+        EngineOptions {
+            device: Device::Gpu,
+            gpu_layers: GpuLayers::Fixed(0),
+            ..base.clone()
+        },
+        EngineOptions {
+            device: Device::Gpu,
+            gpu_layers: GpuLayers::All,
+            host_expert_cache_mib: Some(4096),
+            vram_budget_mib: Some(12288),
+            moe_expert_format: MoeExpertFormat::Raw,
+            ..base.clone()
+        },
+    ] {
+        assert!(
+            validate_deepseek_v41_options(&opts).is_ok(),
+            "{opts:?} should be accepted"
+        );
+    }
     let reject = |opts: EngineOptions, needle: &str| match validate_deepseek_v41_options(&opts) {
         Err(EngineError::UnsupportedFeature(msg)) => {
             assert!(msg.starts_with("deepseek_v41:"), "{msg}");
@@ -664,13 +707,6 @@ fn deepseek_v41_options_reject_deferred_backends_and_formats() {
     };
     reject(
         EngineOptions {
-            device: Device::Gpu,
-            ..base.clone()
-        },
-        "GPU execution",
-    );
-    reject(
-        EngineOptions {
             gpu_layers: GpuLayers::Fixed(1),
             ..base.clone()
         },
@@ -678,10 +714,19 @@ fn deepseek_v41_options_reject_deferred_backends_and_formats() {
     );
     reject(
         EngineOptions {
+            device: Device::Cpu,
             gpu_layers: GpuLayers::Auto,
             ..base.clone()
         },
         "GPU layer planning",
+    );
+    reject(
+        EngineOptions {
+            device: Device::Gpu,
+            gpu_layers: GpuLayers::Fixed(39),
+            ..base.clone()
+        },
+        "partial layer offload",
     );
     reject(
         EngineOptions {
@@ -765,9 +810,55 @@ fn deepseek_v41_options_reject_deferred_backends_and_formats() {
     reject(
         EngineOptions {
             gpu_weights: GpuWeightFormat::F32,
-            ..base
+            ..base.clone()
         },
         "GPU memory/weight",
+    );
+    // GPU-path deferred/unsupported option combinations.
+    reject(
+        EngineOptions {
+            device: Device::Gpu,
+            gpu_layers: GpuLayers::All,
+            vram_budget_mib: Some(0),
+            ..base.clone()
+        },
+        "--vram-budget-mib must be positive",
+    );
+    reject(
+        EngineOptions {
+            device: Device::Gpu,
+            gpu_layers: GpuLayers::All,
+            gpu_weights: GpuWeightFormat::F32,
+            ..base.clone()
+        },
+        "GPU memory/weight",
+    );
+    reject(
+        EngineOptions {
+            device: Device::Gpu,
+            gpu_layers: GpuLayers::All,
+            moe_expert_cache_mib: Some(512),
+            ..base.clone()
+        },
+        "GPU MoE expert cache",
+    );
+    reject(
+        EngineOptions {
+            device: Device::Gpu,
+            gpu_layers: GpuLayers::All,
+            moe_fast_path: MoeFastPath::Off,
+            ..base.clone()
+        },
+        "GPU MoE expert cache",
+    );
+    reject(
+        EngineOptions {
+            device: Device::Gpu,
+            gpu_layers: GpuLayers::All,
+            host_expert_cache_mib: Some(1_048_577),
+            ..base
+        },
+        "exceeds the supported maximum",
     );
 }
 
@@ -859,6 +950,235 @@ fn deepseek_v41_chat_template_renders_official_goldens() {
     assert!(!p.in_reasoning());
     let out = p.feed("plain");
     assert_eq!(out, vec![(ThinkChannel::Content, "plain".to_string())]);
+}
+
+#[test]
+fn synthetic_gpu_engine_loads_generates_and_reports_layout() {
+    if !loki_engine::deepseek_v41::gpu_available() {
+        eprintln!(
+            "skipping synthetic_gpu_engine_loads_generates_and_reports_layout: no GPU adapter"
+        );
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "loki-ds41-gpu-engine-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gpu-quant.gguf");
+    std::fs::write(&path, gpu_quant_gguf_bytes()).unwrap();
+    let extras = DeepSeekLoadExtras {
+        engram_cache_mib: Some(0),
+        no_engram: true,
+        prefill_chunk: Some(2),
+        ..DeepSeekLoadExtras::default()
+    };
+    let gpu_options = EngineOptions {
+        device: Device::Gpu,
+        gpu_layers: GpuLayers::All,
+        context_size: Some(16),
+        max_slots: 2,
+        prompt_cache: false,
+        ..EngineOptions::default()
+    };
+    let engine = Engine::load_with_engram(&path, gpu_options, &extras)
+        .expect("synthetic quant GPU engine load");
+    let info = engine.info();
+    assert_eq!(info.architecture, "deepseek_v41");
+    assert!(
+        info.backend.starts_with("gpu (deepseek_v41 hybrid:"),
+        "backend: {}",
+        info.backend
+    );
+    assert_eq!(info.kv_type, "f32");
+    let summary = info.deepseek_v41.as_ref().expect("deepseek summary");
+    assert!(summary.expert_execution.starts_with("wgpu hybrid:"));
+    let layout = info.deepseek_v41_gpu.as_ref().expect("deepseek gpu layout");
+    assert_eq!(layout.gpu_layers, 2);
+    assert_eq!(layout.cpu_layers, 0);
+    assert_eq!(layout.slots, 2);
+    assert_eq!(layout.configured_capacity, 16);
+    assert_eq!(layout.prefill_chunk, 2);
+    assert!(layout.dense_weight_bytes > 0);
+    assert!(layout.host_expert_cache_enabled);
+    assert!(layout.host_expert_cache_slots > 0);
+    assert!(layout.state_vram_bytes_per_slot > 0);
+    assert!(layout.scratch_vram_bytes_per_slot > 0);
+    assert!(layout.active_expert_bytes > 0);
+    assert_eq!(
+        info.kv_cache_bytes,
+        engine.kv_cache_bytes_at(16, KvCacheType::F16).unwrap()
+    );
+    assert_eq!(
+        layout.state_vram_bytes_per_slot + layout.scratch_vram_bytes_per_slot,
+        info.kv_cache_bytes as u64
+    );
+
+    let cpu_engine = Engine::load_with_engram(
+        &path,
+        EngineOptions {
+            device: Device::Cpu,
+            gpu_layers: GpuLayers::Fixed(0),
+            context_size: Some(16),
+            max_slots: 1,
+            prompt_cache: false,
+            ..EngineOptions::default()
+        },
+        &extras,
+    )
+    .unwrap();
+    assert!(cpu_engine.info().deepseek_v41_gpu.is_none());
+    let req = || {
+        let params = SamplingParams {
+            max_tokens: 3,
+            temperature: 0.0,
+            ..SamplingParams::default()
+        };
+        let mut req = GenerateRequest::new("", params);
+        req.prompt_tokens = Some(vec![3, 7, 11, 5]);
+        req
+    };
+    let out_gpu = engine.generate_text(&req()).unwrap();
+    let out_cpu = cpu_engine.generate_text(&req()).unwrap();
+    assert_eq!(out_gpu.tokens, out_cpu.tokens, "gpu vs cpu tokens");
+    assert_eq!(out_gpu.stats.prompt_tokens, 4);
+    assert_eq!(out_gpu.stats.completion_tokens, 3);
+
+    // Option rejections through the engine path.
+    let bad = EngineOptions {
+        device: Device::Gpu,
+        gpu_layers: GpuLayers::Fixed(1),
+        ..EngineOptions::default()
+    };
+    assert!(matches!(
+        Engine::load_with_engram(&path, bad, &extras),
+        Err(EngineError::UnsupportedFeature(_))
+    ));
+    let bad = EngineOptions {
+        device: Device::Cpu,
+        gpu_layers: GpuLayers::Fixed(0),
+        host_expert_cache_mib: Some(1),
+        ..EngineOptions::default()
+    };
+    assert!(matches!(
+        Engine::load_with_engram(&path, bad, &extras),
+        Err(EngineError::UnsupportedFeature(_))
+    ));
+    let bad = EngineOptions {
+        device: Device::Gpu,
+        gpu_layers: GpuLayers::All,
+        vram_budget_mib: Some(1),
+        ..EngineOptions::default()
+    };
+    let err = match Engine::load_with_engram(&path, bad, &extras) {
+        Ok(_) => panic!("tiny VRAM budget must be rejected"),
+        Err(e) => e.to_string(),
+    };
+    assert!(
+        err.contains("VRAM budget") || err.contains("too small"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn real_deepseek_v41_gpu_greedy_and_speed() {
+    let Some(model) = env_path(
+        "LOKI_DEEPSEEK_V41_MODEL",
+        "real_deepseek_v41_gpu_greedy_and_speed",
+    ) else {
+        return;
+    };
+    let Some(engram) = env_path(
+        "LOKI_DEEPSEEK_V41_ENGRAM",
+        "real_deepseek_v41_gpu_greedy_and_speed",
+    ) else {
+        eprintln!(
+            "skipping real_deepseek_v41_gpu_greedy_and_speed: LOKI_DEEPSEEK_V41_ENGRAM is not set"
+        );
+        return;
+    };
+    if !loki_engine::deepseek_v41::gpu_available() {
+        eprintln!("skipping real_deepseek_v41_gpu_greedy_and_speed: no GPU adapter");
+        return;
+    }
+    let extras = DeepSeekLoadExtras {
+        engram_table: Some(engram),
+        engram_cache_mib: Some(0),
+        ..DeepSeekLoadExtras::default()
+    };
+    let options = EngineOptions {
+        device: Device::Gpu,
+        gpu_layers: GpuLayers::All,
+        context_size: Some(64),
+        max_slots: 1,
+        prompt_cache: false,
+        ..EngineOptions::default()
+    };
+    let load_started = std::time::Instant::now();
+    let engine = Engine::load_with_engram(&model, options, &extras).expect("real GPU load");
+    let load_elapsed = load_started.elapsed();
+    let info = engine.info();
+    assert_eq!(info.architecture, "deepseek_v41");
+    assert_eq!(info.format, "legacy_v3");
+    assert!(
+        info.backend.starts_with("gpu (deepseek_v41 hybrid:"),
+        "backend: {}",
+        info.backend
+    );
+    assert_eq!(info.kv_type, "f32");
+    assert_eq!(info.n_layer, 40);
+    assert_eq!(info.n_embd, 5120);
+    assert_eq!(info.n_expert, 384);
+    let summary = info.deepseek_v41.as_ref().expect("deepseek summary");
+    assert!(summary.expert_execution.starts_with("wgpu hybrid:"));
+    let layout = info.deepseek_v41_gpu.as_ref().expect("deepseek gpu layout");
+    assert_eq!(layout.gpu_layers, 40);
+    assert_eq!(layout.cpu_layers, 0);
+    assert_eq!(layout.configured_capacity, 64);
+    assert!(layout.dense_weight_bytes > 6_000_000_000);
+    assert!(layout.host_expert_cache_slots > 0);
+    assert_eq!(
+        info.kv_cache_bytes,
+        engine.kv_cache_bytes_at(64, KvCacheType::F16).unwrap()
+    );
+
+    let run = |label: &str| {
+        let params = SamplingParams {
+            max_tokens: 4,
+            temperature: 0.0,
+            ..SamplingParams::default()
+        };
+        let req = GenerateRequest::new("The capital of France is", params);
+        let started = std::time::Instant::now();
+        let out = engine.generate_text(&req).expect("real GPU generate");
+        let elapsed = started.elapsed();
+        eprintln!(
+            "real deepseek_v41 gpu {label}: tokens={:?} content={:?} stats={:?} wall={:?}",
+            out.tokens, out.content, out.stats, elapsed
+        );
+        out
+    };
+    let cold = run("cold-host-cache");
+    assert_eq!(cold.tokens[..2], [11111, 16], "tokens changed: {cold:?}");
+    assert!(
+        cold.content.starts_with(" Paris."),
+        "content changed: {:?}",
+        cold.content
+    );
+    assert_eq!(cold.stats.prompt_tokens, 5);
+    assert_eq!(cold.stats.completion_tokens, 4);
+    let warm = run("warm-host-cache");
+    assert_eq!(cold.tokens, warm.tokens);
+    assert_eq!(cold.content, warm.content);
+    eprintln!(
+        "real deepseek_v41 gpu load={:?} (cold/warm timings above; CPU baseline ~0.63 tok/s decode documented in docs/DEEPSEEK_V41_CPU.md)",
+        load_elapsed
+    );
 }
 
 fn env_path(key: &str, test: &str) -> Option<std::path::PathBuf> {
@@ -1150,6 +1470,7 @@ fn real_deepseek_v41_engine_load_summary_tokenizer_and_chat_goldens() {
     // Explicitly rejected deferred option through the real engine load path.
     let bad = EngineOptions {
         device: Device::Gpu,
+        gpu_layers: GpuLayers::Fixed(1),
         ..options.clone()
     };
     assert!(matches!(
