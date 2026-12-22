@@ -93,7 +93,9 @@ pub struct DeepSeekLoadExtras {
     pub engram_table: Option<PathBuf>,
     /// Engram hot-row cache budget in MiB (`None` uses 2048).
     pub engram_cache_mib: Option<u64>,
-    /// Routed-expert cache budget in MiB (`None` uses 57344; v1 mmap path).
+    /// Routed-expert cache budget in MiB. CPU: recorded/reported (`None` uses
+    /// 57344; experts are read via v1 mmap demand paging). GPU: host-RAM LRU
+    /// override (`None` uses the RAM-aware default; 0 disables the heap tier).
     pub expert_cache_mib: Option<u64>,
     /// Disable Engram contributions (degraded zero-contribution text path).
     pub no_engram: bool,
@@ -3201,6 +3203,16 @@ pub fn validate_deepseek_v41_options(options: &EngineOptions) -> Result<(), Engi
     Ok(())
 }
 
+/// Validate the CPU-cloned options used when `--device auto` falls back to
+/// the CPU runner because no GPU adapter is available (explicit GPU-only
+/// flags must be rejected rather than silently ignored).
+fn validate_deepseek_v41_auto_cpu_fallback(options: &EngineOptions) -> Result<(), EngineError> {
+    let mut cpu = options.clone();
+    cpu.device = Device::Cpu;
+    cpu.gpu_layers = GpuLayers::Fixed(0);
+    validate_deepseek_v41_options(&cpu)
+}
+
 struct DeepSeekRuntime {
     engram_cache_mib: u64,
     engram_cache_rows: u64,
@@ -3296,8 +3308,11 @@ fn deepseek_v41_backends(
             }
             let mut s = shared.summary().clone();
             s.prefill_chunk = prefill_chunk;
-            expert_cache_mib = host_cache_mib
-                .unwrap_or(crate::deepseek_v41::gpu::DEFAULT_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB);
+            expert_cache_mib = host_cache_mib.unwrap_or_else(|| {
+                crate::deepseek_v41::gpu::default_deepseek_v41_host_expert_cache_mib(
+                    s.expert_slot_bytes,
+                )
+            });
             label = format!(
                 "gpu (deepseek_v41 hybrid: {} {}; {} GPU layers / 0 CPU layers, dense {:.2} GiB VRAM, experts {}, host cache {} slots / {} MiB, kv f32 latent)",
                 s.adapter,
@@ -3314,6 +3329,7 @@ fn deepseek_v41_backends(
                 "deepseek_v41: --device gpu requested but no GPU adapter is available; set LOKI_GPU_ADAPTER or use --device cpu (the wgpu GPU feature must be enabled)".into(),
             ));
         } else {
+            validate_deepseek_v41_auto_cpu_fallback(options)?;
             label = "cpu (deepseek_v41; auto: GPU unavailable)".to_string();
         }
     }
@@ -3324,6 +3340,7 @@ fn deepseek_v41_backends(
                 "deepseek_v41: the wgpu GPU backend is not compiled in (enable the gpu feature) or use --device cpu".into(),
             ));
         }
+        validate_deepseek_v41_auto_cpu_fallback(options)?;
         label = "cpu (deepseek_v41; auto: GPU unavailable: gpu feature disabled)".to_string();
     }
     if runners.is_empty() {
@@ -12871,5 +12888,34 @@ mod moe_raw_audit_tests {
             o.kv_type = KvCacheType::Int8;
             reject(o, "f32 KV cache");
         }
+    }
+
+    #[test]
+    fn deepseek_auto_cpu_fallback_validates_gpu_only_options() {
+        let base = EngineOptions {
+            device: Device::Auto,
+            gpu_layers: GpuLayers::All,
+            ..EngineOptions::default()
+        };
+        assert!(validate_deepseek_v41_auto_cpu_fallback(&base).is_ok());
+        let reject = |opts: EngineOptions, needle: &str| {
+            let err = validate_deepseek_v41_auto_cpu_fallback(&opts)
+                .expect_err("GPU-only option must be rejected on the CPU fallback");
+            let msg = err.to_string();
+            assert!(msg.contains("deepseek_v41:"), "{msg}");
+            assert!(msg.contains(needle), "{msg} missing {needle:?}");
+        };
+        let mut o = base.clone();
+        o.host_expert_cache_mib = Some(1);
+        reject(o, "GPU MoE expert cache options");
+        let mut o = base.clone();
+        o.moe_expert_format = MoeExpertFormat::Raw;
+        reject(o, "GPU MoE expert cache options");
+        let mut o = base.clone();
+        o.vram_budget_mib = Some(1);
+        reject(o, "GPU memory/weight options");
+        let mut o = base.clone();
+        o.moe_expert_cache_mib = Some(1);
+        reject(o, "GPU MoE expert cache options");
     }
 }

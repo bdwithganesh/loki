@@ -744,7 +744,7 @@ fn indexer_scores(
     let out_off = P.p6;
     let warp = tid >> 5u;
     let lane = tid & 31u;
-    let row = wg.x * 8u + warp;
+    let row = (wg.x + wg.y * 65535u) * 8u + warp;
     var total: f32 = 0.0;
     if (row < n_idx && lane < ih) {
         let qb = q_off + lane * id;

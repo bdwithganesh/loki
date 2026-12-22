@@ -16,7 +16,7 @@ use std::fs::File;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 use bytemuck::{Pod, Zeroable};
 use loki_gguf::quant::dequantize_row;
@@ -37,7 +37,36 @@ use crate::planner::MIB;
 use crate::EngineError;
 
 pub const DEFAULT_DEEPSEEK_V41_VRAM_BUDGET_MIB: u64 = 12_288;
+/// Upper cap for the automatic host-RAM routed-expert LRU cache.
 pub const DEFAULT_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB: u64 = 57_344;
+/// Automatic host-cache default when physical host RAM cannot be queried.
+pub const FALLBACK_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB: u64 = 8_192;
+
+/// Automatic DeepSeek-V4.1 host-cache budget: at most half of physical host
+/// RAM, capped at [`DEFAULT_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB`], never below
+/// one packed expert slot, with a conservative fallback when RAM is unknown.
+/// Explicit `--host-expert-cache-mib`/`--expert-cache-mib` values remain an
+/// opt-in override (up to the 1 TiB validation maximum).
+pub(crate) fn default_deepseek_v41_host_expert_cache_mib_for_ram(
+    physical_ram_bytes: Option<u64>,
+    slot_bytes: u64,
+) -> u64 {
+    let one_slot_mib = slot_bytes.max(1).div_ceil(MIB).max(1);
+    let cap = DEFAULT_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB.max(one_slot_mib);
+    match physical_ram_bytes {
+        Some(bytes) if bytes > 0 => ((bytes / 2) / MIB).clamp(one_slot_mib, cap),
+        _ => FALLBACK_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB
+            .max(one_slot_mib)
+            .min(cap),
+    }
+}
+
+pub(crate) fn default_deepseek_v41_host_expert_cache_mib(slot_bytes: u64) -> u64 {
+    default_deepseek_v41_host_expert_cache_mib_for_ram(
+        crate::mimo2::host_cache::physical_memory_bytes(),
+        slot_bytes,
+    )
+}
 
 const PARAM_WORDS: usize = 64;
 const BATCH_SLOTS: usize = 256;
@@ -52,6 +81,10 @@ const ROUTE_WORD_OFF: u32 = 1024;
 const IDS_WORDS: usize = 1088;
 
 static NEXT_RUNNER_ID: AtomicU64 = AtomicU64::new(1);
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_RUNNER_ALLOC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 fn gpu_err(msg: impl Into<String>) -> EngineError {
     EngineError::Inference(format!("deepseek_v41 gpu: {}", msg.into()))
@@ -117,13 +150,10 @@ fn readback_buffer(device: &wgpu::Device, label: &str, words: usize) -> wgpu::Bu
 /// True when a non-CPU wgpu adapter matches the optional `LOKI_GPU_ADAPTER`
 /// substring filter (same rule adapter selection uses).
 pub fn gpu_available() -> bool {
-    let needle = std::env::var("LOKI_GPU_ADAPTER")
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
+    let filter = std::env::var("LOKI_GPU_ADAPTER").unwrap_or_default();
     crate::gpu::list_adapters()
         .iter()
-        .any(|a| needle.is_empty() || a.name.to_ascii_lowercase().contains(&needle))
+        .any(|a| crate::gpu::adapter_name_matches_filter(&a.name, &filter))
 }
 
 // Structured GPU/hybrid layout struct lives in `deepseek_v41::mod.rs` so
@@ -133,7 +163,8 @@ pub fn gpu_available() -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct DeepSeekV41GpuOptions {
     pub vram_budget_mib: Option<u64>,
-    /// `None` uses 57,344 MiB; `Some(0)` disables the host heap tier.
+    /// `None` uses a RAM-aware default (at most half physical RAM, capped at
+    /// 57,344 MiB, fallback 8,192 MiB); `Some(0)` disables the host heap tier.
     pub host_expert_cache_mib: Option<u64>,
     /// Main container path used for direct positioned reads of routed-expert
     /// slices on host-cache misses (falls back to mmap packing when absent).
@@ -699,8 +730,7 @@ fn raw_iq_tables(device: &wgpu::Device) -> wgpu::Buffer {
     const IQ1S_HI: usize = 5664;
     const IQ3XXS_OFF: usize = 7712;
     const IQ3S_OFF: usize = 7968;
-    const TABLE_WORDS: usize = 8480;
-    let mut words = vec![0u32; TABLE_WORDS];
+    let mut words = vec![0u32; RAW_IQ_TABLE_WORDS];
     for (i, chunk) in KSIGNS_IQ2XS.chunks(4).enumerate() {
         let mut w = 0u32;
         for (b, &v) in chunk.iter().enumerate() {
@@ -1058,6 +1088,264 @@ fn build_expert_meta(
     Ok((metas, slot_words, slot_bytes, total_keys))
 }
 
+const RAW_IQ_TABLE_WORDS: usize = 8480;
+const DUMMY_BYTES: u64 = 16;
+
+fn raw_iq_tables_bytes() -> u64 {
+    align_up((RAW_IQ_TABLE_WORDS * 4) as u64, 16).max(16)
+}
+
+struct DensePlanEntry {
+    name: String,
+    kind: DenseKind,
+    rows: usize,
+    cols: usize,
+    data_bytes: u64,
+    size: u64,
+}
+
+struct DensePlan {
+    entries: Vec<DensePlanEntry>,
+    layers: Vec<LayerW>,
+    output: u32,
+    total_bytes: u64,
+}
+
+fn buffer_size(bytes: u64) -> u64 {
+    align_up(bytes.max(16), 16)
+}
+
+fn readback_size(words: usize) -> u64 {
+    (words.max(4) * 4) as u64
+}
+
+/// Plan every dense GPU tensor from GGUF metadata (no device allocation and
+/// no payload copy) so the VRAM budget can be validated before the device is
+/// touched and before any buffer is created.
+fn build_dense_plan(
+    gguf: &GgufFile,
+    cfg: &DeepSeekV41Config,
+    aux: &AuxLayout,
+) -> Result<DensePlan, EngineError> {
+    let mut entries: Vec<DensePlanEntry> = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut push = |name: &str| -> Result<u32, EngineError> {
+        let info = gguf
+            .tensor(name)
+            .ok_or_else(|| EngineError::MissingTensor(name.to_string()))?;
+        if info.dims.len() < 2 {
+            return Err(gpu_err(format!("tensor '{name}' is not a matrix")));
+        }
+        let kind = DenseKind::from_ty(info.ty)?;
+        let rows = usize::try_from(info.rows())
+            .map_err(|_| gpu_err(format!("tensor '{name}' row count overflows usize")))?;
+        let cols = usize::try_from(info.cols())
+            .map_err(|_| gpu_err(format!("tensor '{name}' column count overflows usize")))?;
+        let row_bytes = kind.row_bytes(cols)?;
+        let expected = rows
+            .checked_mul(row_bytes)
+            .ok_or_else(|| gpu_err(format!("dense tensor '{name}' byte size overflow")))?;
+        let data_bytes = usize::try_from(info.byte_len).map_err(|_| {
+            gpu_err(format!(
+                "tensor '{name}' byte length {} overflows usize",
+                info.byte_len
+            ))
+        })?;
+        if data_bytes != expected {
+            return Err(gpu_err(format!(
+                "tensor '{name}' has {data_bytes} bytes, expected {expected} ({rows} rows x {cols} cols, {kind:?})"
+            )));
+        }
+        if data_bytes % 4 != 0 {
+            return Err(gpu_err(format!(
+                "tensor '{name}' byte size {data_bytes} is not 4-byte aligned for staging upload"
+            )));
+        }
+        let size = buffer_size(data_bytes as u64);
+        let id = u32::try_from(entries.len())
+            .map_err(|_| gpu_err("too many dense tensors for u32 ids"))?;
+        entries.push(DensePlanEntry {
+            name: name.to_string(),
+            kind,
+            rows,
+            cols,
+            data_bytes: data_bytes as u64,
+            size,
+        });
+        total_bytes = total_bytes.saturating_add(size);
+        Ok(id)
+    };
+
+    let mut layers = Vec::with_capacity(cfg.n_layer);
+    for layer in 0..cfg.n_layer {
+        let p = format!("blk.{layer}.");
+        let hc_attn_fn = push(&format!("{p}hc_attn_fn.weight"))?;
+        let hc_ffn_fn = push(&format!("{p}hc_ffn_fn.weight"))?;
+        let q_a = push(&format!("{p}attn_q_a.weight"))?;
+        let kv = push(&format!("{p}attn_kv.weight"))?;
+        let q_b = push(&format!("{p}attn_q_b.weight"))?;
+        let o_a = push(&format!("{p}attn_output_a.weight"))?;
+        let o_b = push(&format!("{p}attn_output_b.weight"))?;
+        let router = push(&format!("{p}ffn_gate_inp.weight"))?;
+        let sh_gate = push(&format!("{p}ffn_gate_shexp.weight"))?;
+        let sh_up = push(&format!("{p}ffn_up_shexp.weight"))?;
+        let sh_down = push(&format!("{p}ffn_down_shexp.weight"))?;
+        let comp_kv = if cfg.is_kv_source(layer) && cfg.compress_ratios[layer] > 0 {
+            Some(push(&format!("{p}attn_compressor_kv.weight"))?)
+        } else {
+            None
+        };
+        let comp_gate = if cfg.is_kv_source(layer) && cfg.compress_ratios[layer] > 1 {
+            Some(push(&format!("{p}attn_compressor_gate.weight"))?)
+        } else {
+            None
+        };
+        let idx_q_b = if cfg.is_index_source(layer) {
+            Some(push(&format!("{p}indexer.attn_q_b.weight"))?)
+        } else {
+            None
+        };
+        let idx_proj = if cfg.is_index_source(layer) {
+            Some(push(&format!("{p}indexer.proj.weight"))?)
+        } else {
+            None
+        };
+        let idx_k = if cfg.owns_index_key(layer) {
+            Some(push(&format!("{p}indexer.attn_k.weight"))?)
+        } else {
+            None
+        };
+        let engram_kv = if cfg.engram_layers.contains(&layer) {
+            Some(push(&format!("{p}engram_kv.weight"))?)
+        } else {
+            None
+        };
+        let la = &aux.layers[layer];
+        layers.push(LayerW {
+            hc_attn_fn,
+            hc_ffn_fn,
+            q_a,
+            q_a_norm: la.q_a_norm,
+            kv,
+            kv_norm: la.kv_norm,
+            q_b,
+            o_a,
+            o_b,
+            router,
+            router_bias: la.router_bias,
+            sh_gate,
+            sh_up,
+            sh_down,
+            attn_norm: la.attn_norm,
+            ffn_norm: la.ffn_norm,
+            hc_attn_base: la.hc_attn_base,
+            hc_attn_scale: la.hc_attn_scale,
+            hc_ffn_base: la.hc_ffn_base,
+            hc_ffn_scale: la.hc_ffn_scale,
+            sinks: la.sinks,
+            inv_freq: la.inv_freq,
+            comp_kv,
+            comp_gate,
+            comp_norm: la.comp_norm,
+            idx_q_b,
+            idx_proj,
+            idx_k,
+            idx_knorm: la.idx_knorm,
+            engram_kv,
+            engram_gate: la.engram_gate,
+        });
+    }
+    let output = push("output.weight")?;
+    Ok(DensePlan {
+        entries,
+        layers,
+        output,
+        total_bytes,
+    })
+}
+
+/// Test-only process-wide device for DeepSeek unit tests. Kept separate from
+/// the generic `gpu` module test device so error scopes from other concurrent
+/// test modules cannot interleave on the same wgpu device error-sink stack.
+#[cfg(test)]
+fn test_shared_device() -> Result<
+    (
+        crate::gpu::GpuAdapterInfo,
+        Arc<wgpu::Device>,
+        Arc<wgpu::Queue>,
+    ),
+    String,
+> {
+    use std::sync::OnceLock;
+    static SHARED: OnceLock<
+        Result<
+            (
+                crate::gpu::GpuAdapterInfo,
+                Arc<wgpu::Device>,
+                Arc<wgpu::Queue>,
+            ),
+            String,
+        >,
+    > = OnceLock::new();
+    SHARED.get_or_init(crate::gpu::create_gpu_device).clone()
+}
+
+#[cfg(test)]
+fn test_scope_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+struct ScopeErrors {
+    validation: Option<wgpu::Error>,
+    oom: Option<wgpu::Error>,
+}
+
+/// RAII guard for a paired wgpu Validation + OutOfMemory error-scope pair.
+/// `finish()` polls and returns both errors; `Drop` pops any still-active
+/// scopes so an early `?` can never leak scopes on a shared/test device.
+/// wgpu's error-scope stack is device-global, so unit tests sharing a device
+/// hold a process-wide test lock for the whole scope.
+struct ErrorScopeGuard<'a> {
+    device: &'a wgpu::Device,
+    active: bool,
+    #[cfg(test)]
+    _scope_lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl<'a> ErrorScopeGuard<'a> {
+    fn new(device: &'a wgpu::Device) -> Self {
+        #[cfg(test)]
+        let scope_lock = test_scope_lock();
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        Self {
+            device,
+            active: true,
+            #[cfg(test)]
+            _scope_lock: scope_lock,
+        }
+    }
+
+    fn finish(mut self) -> ScopeErrors {
+        self.active = false;
+        let _ = self.device.poll(wgpu::Maintain::Wait);
+        let oom = pollster::block_on(self.device.pop_error_scope());
+        let validation = pollster::block_on(self.device.pop_error_scope());
+        ScopeErrors { validation, oom }
+    }
+}
+
+impl Drop for ErrorScopeGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.device.poll(wgpu::Maintain::Wait);
+            let _ = pollster::block_on(self.device.pop_error_scope());
+            let _ = pollster::block_on(self.device.pop_error_scope());
+        }
+    }
+}
+
 pub struct DeepSeekV41GpuShared {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
@@ -1088,11 +1376,21 @@ pub struct DeepSeekV41GpuShared {
     summary: DeepSeekV41GpuSummary,
     uniform_arena: wgpu::Buffer,
     uniform_stride: u64,
-    uniform_cursor: Mutex<u64>,
+    uniform_state: Mutex<UniformArenaState>,
+    uniform_cv: Condvar,
     bg_cache: Mutex<HashMap<[usize; 9], Arc<wgpu::BindGroup>>>,
     capacity: usize,
     scratch_layout: ScratchLayout,
     state_layout: StateLayout,
+}
+
+#[derive(Default)]
+struct UniformArenaState {
+    cursor: u64,
+    /// Reservations handed to live `Batch` values (submitted or not yet
+    /// submitted). The arena cursor may only wrap when this reaches zero,
+    /// after a device wait proves all earlier submitted work has completed.
+    outstanding: usize,
 }
 
 fn mib_to_bytes(mib: u64) -> Result<u64, EngineError> {
@@ -1143,9 +1441,11 @@ impl DeepSeekV41GpuShared {
         if max_topk == 0 || max_topk > MAX_TOPK {
             return Err(unsupported("invalid MoE top-k"));
         }
-        let active_expert_bytes = slot_bytes
-            .checked_mul(max_topk as u64)
-            .ok_or_else(|| gpu_err("active expert buffer size overflow"))?;
+        let active_expert_bytes = buffer_size(
+            slot_bytes
+                .checked_mul(max_topk as u64)
+                .ok_or_else(|| gpu_err("active expert buffer size overflow"))?,
+        );
         let exp_tmp_off = max_topk
             .checked_mul(cfg.moe_inter)
             .ok_or_else(|| gpu_err("expert intermediate offset overflow"))?;
@@ -1155,16 +1455,16 @@ impl DeepSeekV41GpuShared {
         let exp_act_words = max_topk
             .checked_mul(cfg.moe_inter.saturating_add(cfg.n_embd))
             .ok_or_else(|| gpu_err("expert intermediate size overflow"))?;
-        let scratch_bytes_per_slot = (scratch_layout.total_words as u64) * 4;
-        let state_bytes_per_slot = (state_layout.total_words as u64) * 4;
-        let ids_bytes = (IDS_WORDS as u64) * 4;
-        let exp_act_bytes = (exp_act_words as u64) * 4;
+        let scratch_bytes_per_slot = buffer_size((scratch_layout.total_words as u64) * 4);
+        let state_bytes_per_slot = buffer_size((state_layout.total_words as u64) * 4);
+        let ids_bytes = buffer_size((IDS_WORDS as u64) * 4);
+        let exp_act_bytes = buffer_size((exp_act_words as u64) * 4);
         let readback_words = cfg
             .n_vocab
             .max(cfg.n_expert)
             .max(capacity.saturating_add(2))
             .max(4);
-        let readback_bytes = (readback_words as u64) * 4;
+        let readback_bytes = readback_size(readback_words);
         let per_slot_vram = state_bytes_per_slot
             .saturating_add(scratch_bytes_per_slot)
             .saturating_add(ids_bytes)
@@ -1174,7 +1474,7 @@ impl DeepSeekV41GpuShared {
 
         let host_cache_mib = options
             .host_expert_cache_mib
-            .unwrap_or(DEFAULT_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB);
+            .unwrap_or_else(|| default_deepseek_v41_host_expert_cache_mib(slot_bytes));
         if host_cache_mib > MAX_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB {
             return Err(unsupported(format!(
                 "host expert cache budget {host_cache_mib} MiB exceeds the supported maximum {MAX_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB} MiB"
@@ -1202,10 +1502,42 @@ impl DeepSeekV41GpuShared {
         }
         let vram_budget = mib_to_bytes(vram_budget_mib)?;
 
+        // Metadata-only preflight: every GPU buffer size is known before the
+        // adapter/device is even created, so an undersized budget fails cleanly
+        // without uploading dense weights or touching GPU memory.
+        let aux_layout = build_aux(&gguf, &cfg)?;
+        let aux_bytes = buffer_size(aux_layout.bytes);
+        let raw_tables_bytes = raw_iq_tables_bytes();
+        let dense_plan = build_dense_plan(&gguf, &cfg, &aux_layout)?;
+        let dense_budget_bytes = dense_plan.total_bytes;
+        let vram_fixed = dense_budget_bytes
+            .saturating_add(aux_bytes)
+            .saturating_add(raw_tables_bytes)
+            .saturating_add(DUMMY_BYTES)
+            .saturating_add(UNIFORM_ARENA_BYTES)
+            .saturating_add(per_slot_vram.saturating_mul(slots as u64));
+        if vram_fixed > vram_budget {
+            return Err(unsupported(format!(
+                "VRAM budget {vram_budget_mib} MiB ({vram_budget} bytes) is too small: dense weights {} MiB + aux table {} MiB + raw expert tables {} KiB + dummy {} B + uniform arena {} MiB + {slots} slot(s) x (state {} MiB + scratch {} MiB + ids {} KiB + expert intermediate {} KiB + readback {} KiB + active experts {} MiB) = {} MiB; raise --vram-budget-mib or lower --ctx-size/slots",
+                dense_budget_bytes / MIB,
+                aux_bytes / MIB,
+                raw_tables_bytes / 1024,
+                DUMMY_BYTES,
+                UNIFORM_ARENA_BYTES / MIB,
+                state_bytes_per_slot / MIB,
+                scratch_bytes_per_slot / MIB,
+                ids_bytes / 1024,
+                exp_act_bytes / 1024,
+                readback_bytes / 1024,
+                active_expert_bytes / MIB,
+                vram_fixed / MIB
+            )));
+        }
+
         let (adapter, device, queue) = {
             #[cfg(test)]
             {
-                crate::gpu::test_shared_device()
+                test_shared_device()
             }
             #[cfg(not(test))]
             {
@@ -1220,9 +1552,20 @@ impl DeepSeekV41GpuShared {
         check_storage_limit("active expert buffer", active_expert_bytes, &limits)?;
         check_storage_limit("expert intermediate buffer", exp_act_bytes, &limits)?;
         check_storage_limit("ids buffer", ids_bytes, &limits)?;
+        check_storage_limit("aux table", aux_bytes, &limits)?;
+        check_storage_limit("raw expert tables", raw_tables_bytes, &limits)?;
+        check_storage_limit("dummy buffer", DUMMY_BYTES, &limits)?;
+        for entry in &dense_plan.entries {
+            check_storage_limit(&entry.name, entry.size, &limits)?;
+        }
+        if readback_bytes > limits.max_buffer_size {
+            return Err(unsupported(format!(
+                "readback buffer requires {readback_bytes} bytes, above the adapter max_buffer_size {} bytes",
+                limits.max_buffer_size
+            )));
+        }
 
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
-        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let scope = ErrorScopeGuard::new(&device);
 
         let std_bgl = std_bind_group_layout(&device);
         let std_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1258,159 +1601,55 @@ impl DeepSeekV41GpuShared {
         }
         let raw_tables = raw_iq_tables(&device);
 
-        let aux_layout = build_aux(&gguf, &cfg)?;
-        let aux_bytes = bytemuck::cast_slice(&aux_layout.values);
-        check_storage_limit("aux table", aux_layout.bytes, &limits)?;
-        let aux = storage_init(&device, "loki-ds41-aux", aux_bytes);
+        let aux_values = bytemuck::cast_slice(&aux_layout.values);
+        let aux = storage_init(&device, "loki-ds41-aux", aux_values);
 
-        let mut dense: Vec<DenseWeight> = Vec::new();
+        let mut dense: Vec<DenseWeight> = Vec::with_capacity(dense_plan.entries.len());
         let mut dense_bytes = 0u64;
         let mut added_since_flush = 0u64;
-        let mut upload = |name: &str| -> Result<u32, EngineError> {
+        for entry in &dense_plan.entries {
             let (info, bytes, rows, cols) = gguf
-                .matrix(name)
-                .map_err(|e| gpu_err(format!("tensor '{name}': {e}")))?;
+                .matrix(&entry.name)
+                .map_err(|e| gpu_err(format!("tensor '{}': {e}", entry.name)))?;
             let kind = DenseKind::from_ty(info.ty)?;
-            let row_bytes = kind.row_bytes(cols)?;
-            let expected = rows
-                .checked_mul(row_bytes)
-                .ok_or_else(|| gpu_err("dense tensor byte size overflow"))?;
-            if bytes.len() != expected {
+            if kind != entry.kind
+                || rows != entry.rows
+                || cols != entry.cols
+                || bytes.len() as u64 != entry.data_bytes
+            {
                 return Err(gpu_err(format!(
-                    "tensor '{name}' has {} bytes, expected {expected} ({rows} rows x {cols} cols, {kind:?})",
-                    bytes.len()
+                    "tensor '{}' changed between preflight and upload",
+                    entry.name
                 )));
             }
-            let size = align_up(bytes.len() as u64, 16).max(16);
-            check_storage_limit(name, size, &limits)?;
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(name),
-                size,
+                label: Some(&entry.name),
+                size: entry.size,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
             queue.write_buffer(&buffer, 0, bytes);
-            let id = dense.len() as u32;
             dense.push(DenseWeight {
                 buffer,
                 kind,
                 rows,
                 cols,
             });
-            dense_bytes = dense_bytes.saturating_add(size);
-            added_since_flush = added_since_flush.saturating_add(size);
+            dense_bytes = dense_bytes.saturating_add(entry.size);
+            added_since_flush = added_since_flush.saturating_add(entry.size);
             if added_since_flush >= 256 * 1024 * 1024 {
                 queue.submit(None::<wgpu::CommandBuffer>);
                 added_since_flush = 0;
             }
-            Ok(id)
-        };
-
-        let hidden = cfg.n_embd;
-        let hc = cfg.hc_mult;
-        let mix = cfg.hc_mix_count();
-        let mut layers = Vec::with_capacity(cfg.n_layer);
-        for layer in 0..cfg.n_layer {
-            let p = format!("blk.{layer}.");
-            let ratio = cfg.compress_ratios[layer];
-            let hc_attn_fn = upload(&format!("{p}hc_attn_fn.weight"))?;
-            let hc_ffn_fn = upload(&format!("{p}hc_ffn_fn.weight"))?;
-            let q_a = upload(&format!("{p}attn_q_a.weight"))?;
-            let kv = upload(&format!("{p}attn_kv.weight"))?;
-            let q_b = upload(&format!("{p}attn_q_b.weight"))?;
-            let o_a = upload(&format!("{p}attn_output_a.weight"))?;
-            let o_b = upload(&format!("{p}attn_output_b.weight"))?;
-            let router = upload(&format!("{p}ffn_gate_inp.weight"))?;
-            let sh_gate = upload(&format!("{p}ffn_gate_shexp.weight"))?;
-            let sh_up = upload(&format!("{p}ffn_up_shexp.weight"))?;
-            let sh_down = upload(&format!("{p}ffn_down_shexp.weight"))?;
-            let comp_kv = if cfg.is_kv_source(layer) && cfg.compress_ratios[layer] > 0 {
-                Some(upload(&format!("{p}attn_compressor_kv.weight"))?)
-            } else {
-                None
-            };
-            let comp_gate = if cfg.is_kv_source(layer) && cfg.compress_ratios[layer] > 1 {
-                Some(upload(&format!("{p}attn_compressor_gate.weight"))?)
-            } else {
-                None
-            };
-            let idx_q_b = if cfg.is_index_source(layer) {
-                Some(upload(&format!("{p}indexer.attn_q_b.weight"))?)
-            } else {
-                None
-            };
-            let idx_proj = if cfg.is_index_source(layer) {
-                Some(upload(&format!("{p}indexer.proj.weight"))?)
-            } else {
-                None
-            };
-            let idx_k = if cfg.owns_index_key(layer) {
-                Some(upload(&format!("{p}indexer.attn_k.weight"))?)
-            } else {
-                None
-            };
-            let engram_kv = if cfg.engram_layers.contains(&layer) {
-                Some(upload(&format!("{p}engram_kv.weight"))?)
-            } else {
-                None
-            };
-            let _ = ratio;
-            let la = &aux_layout.layers[layer];
-            layers.push(LayerW {
-                hc_attn_fn,
-                hc_ffn_fn,
-                q_a,
-                q_a_norm: la.q_a_norm,
-                kv,
-                kv_norm: la.kv_norm,
-                q_b,
-                o_a,
-                o_b,
-                router,
-                router_bias: la.router_bias,
-                sh_gate,
-                sh_up,
-                sh_down,
-                attn_norm: la.attn_norm,
-                ffn_norm: la.ffn_norm,
-                hc_attn_base: la.hc_attn_base,
-                hc_attn_scale: la.hc_attn_scale,
-                hc_ffn_base: la.hc_ffn_base,
-                hc_ffn_scale: la.hc_ffn_scale,
-                sinks: la.sinks,
-                inv_freq: la.inv_freq,
-                comp_kv,
-                comp_gate,
-                comp_norm: la.comp_norm,
-                idx_q_b,
-                idx_proj,
-                idx_k,
-                idx_knorm: la.idx_knorm,
-                engram_kv,
-                engram_gate: la.engram_gate,
-            });
         }
-        let output = upload("output.weight")?;
         queue.submit(None::<wgpu::CommandBuffer>);
-        let _ = (mix, hidden, hc);
-
-        let vram_fixed = dense_bytes
-            .saturating_add(UNIFORM_ARENA_BYTES)
-            .saturating_add(per_slot_vram.saturating_mul(slots as u64));
-        if vram_fixed > vram_budget {
-            return Err(unsupported(format!(
-                "VRAM budget {vram_budget_mib} MiB ({vram_budget} bytes) is too small: dense weights {} MiB + uniform arena {} MiB + {slots} slot(s) x (state {} MiB + scratch {} MiB + ids {} KiB + expert intermediate {} KiB + readback {} KiB + active experts {} MiB) = {} MiB; raise --vram-budget-mib or lower --ctx-size/slots",
-                dense_bytes / MIB,
-                UNIFORM_ARENA_BYTES / MIB,
-                state_bytes_per_slot / MIB,
-                scratch_bytes_per_slot / MIB,
-                ids_bytes / 1024,
-                exp_act_bytes / 1024,
-                readback_bytes / 1024,
-                active_expert_bytes / MIB,
-                vram_fixed / MIB
+        if dense_bytes != dense_budget_bytes {
+            return Err(gpu_err(format!(
+                "dense upload size {dense_bytes} differs from preflight total {dense_budget_bytes}"
             )));
         }
+        let layers = dense_plan.layers;
+        let output = dense_plan.output;
 
         let uniform_arena = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("loki-ds41-uniform-arena"),
@@ -1426,17 +1665,15 @@ impl DeepSeekV41GpuShared {
             }
             s
         };
-        let dummy = storage_buffer(&device, "loki-ds41-dummy", 16);
+        let dummy = storage_buffer(&device, "loki-ds41-dummy", DUMMY_BYTES);
 
-        let _ = device.poll(wgpu::Maintain::Wait);
-        let oom_error = pollster::block_on(device.pop_error_scope());
-        let validation_error = pollster::block_on(device.pop_error_scope());
-        if let Some(error) = validation_error {
+        let scope_errors = scope.finish();
+        if let Some(error) = scope_errors.validation {
             return Err(gpu_err(format!(
                 "wgpu validation error while preparing the model: {error}"
             )));
         }
-        if let Some(error) = oom_error {
+        if let Some(error) = scope_errors.oom {
             return Err(unsupported(format!(
                 "GPU VRAM allocation failed while uploading weights ({error}); lower --ctx-size/--max-slots or use --device cpu"
             )));
@@ -1545,7 +1782,8 @@ impl DeepSeekV41GpuShared {
             summary,
             uniform_arena,
             uniform_stride,
-            uniform_cursor: Mutex::new(0),
+            uniform_state: Mutex::new(UniformArenaState::default()),
+            uniform_cv: Condvar::new(),
             bg_cache: Mutex::new(HashMap::new()),
             capacity,
             scratch_layout,
@@ -1574,28 +1812,38 @@ impl DeepSeekV41GpuShared {
     fn reserve_uniform_region(&self) -> u64 {
         let reserve = self.uniform_stride * BATCH_SLOTS as u64;
         let arena_size = self.uniform_arena.size();
-        {
-            let mut cur = self
-                .uniform_cursor
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            if *cur + reserve <= arena_size {
-                let base = *cur;
-                *cur += reserve;
+        assert!(
+            reserve > 0 && reserve <= arena_size,
+            "DeepSeek uniform batch reservation ({reserve} B) must fit the arena ({arena_size} B)"
+        );
+        let mut st = self.uniform_state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if st.cursor + reserve <= arena_size {
+                let base = st.cursor;
+                st.cursor += reserve;
+                st.outstanding += 1;
                 return base;
             }
+            if st.outstanding == 0 {
+                // No live (submitted or unsubmitted) batch references the
+                // arena; wait for every earlier submission to finish before
+                // wrapping the cursor onto regions that GPU work read.
+                let _ = self.device.poll(wgpu::Maintain::Wait);
+                st.cursor = reserve;
+                st.outstanding = 1;
+                return 0;
+            }
+            // A batch reserved a region but has not submitted yet (e.g. a
+            // slow host Engram lookup); wait for it to submit/abort instead
+            // of overwriting its unsubmitted uniform words.
+            st = self.uniform_cv.wait(st).unwrap_or_else(|p| p.into_inner());
         }
-        let _ = self.device.poll(wgpu::Maintain::Wait);
-        let mut cur = self
-            .uniform_cursor
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if *cur + reserve > arena_size {
-            *cur = 0;
-        }
-        let base = *cur;
-        *cur += reserve;
-        base
+    }
+
+    fn release_uniform_region(&self) {
+        let mut st = self.uniform_state.lock().unwrap_or_else(|p| p.into_inner());
+        st.outstanding = st.outstanding.saturating_sub(1);
+        self.uniform_cv.notify_all();
     }
 
     fn bind_group_for(
@@ -1743,6 +1991,12 @@ struct Batch<'a> {
     records: Vec<Rec>,
     post_copies: Vec<PostCopy>,
     error: Option<String>,
+}
+
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        self.shared.release_uniform_region();
+    }
 }
 
 impl<'a> Batch<'a> {
@@ -2198,8 +2452,8 @@ impl<'a> Batch<'a> {
         p[4] = k_off;
         p[5] = w_off;
         p[6] = out_off;
-        let grid = ((n_idx.div_ceil(8)).max(1) as u32, 1, 1);
-        self.ops("indexer_scores", &p, grid)
+        let grid = row_grid(n_idx.div_ceil(8).max(1));
+        self.ops("indexer_scores", &p, (grid.0, grid.1, 1))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2634,6 +2888,7 @@ fn gpu_state_bytes_at(
     capacity: usize,
 ) -> Result<usize, EngineError> {
     let st = StateLayout::new(&shared.cfg, capacity)?;
+    let sc = ScratchLayout::new(&shared.cfg, capacity)?;
     let exp_act_words = shared
         .max_topk
         .saturating_mul(shared.cfg.moe_inter.saturating_add(shared.cfg.n_embd));
@@ -2643,12 +2898,12 @@ fn gpu_state_bytes_at(
         .max(shared.cfg.n_expert)
         .max(capacity.saturating_add(2))
         .max(4);
-    let words = (st.total_words as usize)
-        .saturating_add(shared.scratch_layout.total_words as usize)
-        .saturating_add(IDS_WORDS)
-        .saturating_add(exp_act_words)
-        .saturating_add(readback_words);
-    Ok(words.saturating_mul(4))
+    let bytes = buffer_size((st.total_words as u64) * 4)
+        .saturating_add(buffer_size((sc.total_words as u64) * 4))
+        .saturating_add(buffer_size((IDS_WORDS as u64) * 4))
+        .saturating_add(buffer_size((exp_act_words as u64) * 4))
+        .saturating_add(readback_size(readback_words));
+    usize::try_from(bytes).map_err(|_| gpu_err("per-slot state bytes overflow usize"))
 }
 
 pub struct DeepSeekV41GpuRunner {
@@ -2743,6 +2998,17 @@ impl DeepSeekV41GpuRunner {
             }
         }
         let device = &shared.device;
+        let scope = ErrorScopeGuard::new(device);
+        #[cfg(test)]
+        if FAIL_NEXT_RUNNER_ALLOC.with(|flag| flag.replace(false)) {
+            // Deterministic validation error captured by the runner error
+            // scope (empty entries cannot satisfy the standard bind layout).
+            let _ = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("loki-ds41-injected-runner-alloc-error"),
+                layout: &shared.std_bgl,
+                entries: &[],
+            });
+        }
         let runner_id = NEXT_RUNNER_ID.fetch_add(1, Ordering::Relaxed);
         let scratch = Arc::new(storage_buffer(
             device,
@@ -2794,6 +3060,17 @@ impl DeepSeekV41GpuRunner {
             ROUTE_WORD_OFF as u64 * 4,
             bytemuck::cast_slice(&route_ids),
         );
+        let scope_errors = scope.finish();
+        if let Some(error) = scope_errors.validation {
+            return Err(gpu_err(format!(
+                "wgpu validation error while allocating runner buffers: {error}"
+            )));
+        }
+        if let Some(error) = scope_errors.oom {
+            return Err(gpu_err(format!(
+                "GPU VRAM allocation failed while allocating runner buffers ({error}); lower --ctx-size/--max-slots or use --device cpu"
+            )));
+        }
         let staging = vec![0u8; shared.max_topk * shared.slot_bytes as usize];
         let read_temps = vec![
             0u8;
@@ -3715,6 +3992,128 @@ mod tests {
         }
     }
 
+    #[test]
+    fn host_cache_default_is_bounded_by_physical_ram() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let slot = 10_240_000u64;
+        assert_eq!(
+            default_deepseek_v41_host_expert_cache_mib_for_ram(Some(96 * GIB), slot),
+            49_152
+        );
+        assert_eq!(
+            default_deepseek_v41_host_expert_cache_mib_for_ram(Some(64 * GIB), slot),
+            32_768
+        );
+        assert_eq!(
+            default_deepseek_v41_host_expert_cache_mib_for_ram(Some(32 * GIB), slot),
+            16_384
+        );
+        assert_eq!(
+            default_deepseek_v41_host_expert_cache_mib_for_ram(Some(16 * GIB), slot),
+            8_192
+        );
+        assert_eq!(
+            default_deepseek_v41_host_expert_cache_mib_for_ram(Some(512 * GIB), slot),
+            DEFAULT_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB
+        );
+        assert_eq!(
+            default_deepseek_v41_host_expert_cache_mib_for_ram(None, slot),
+            FALLBACK_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB
+        );
+        // Tiny RAM still reserves at least one packed slot.
+        assert_eq!(
+            default_deepseek_v41_host_expert_cache_mib_for_ram(Some(4 * MIB), slot),
+            slot.div_ceil(MIB)
+        );
+        let big_slot = 40 * MIB;
+        assert_eq!(
+            default_deepseek_v41_host_expert_cache_mib_for_ram(Some(4 * MIB), big_slot),
+            40
+        );
+        assert_eq!(
+            default_deepseek_v41_host_expert_cache_mib_for_ram(None, big_slot),
+            FALLBACK_DEEPSEEK_V41_HOST_EXPERT_CACHE_MIB
+        );
+        let huge_slot = 10_000 * MIB;
+        assert_eq!(
+            default_deepseek_v41_host_expert_cache_mib_for_ram(None, huge_slot),
+            10_000
+        );
+    }
+
+    #[test]
+    fn gpu_uniform_arena_wrap_waits_for_unsubmitted_reservations() {
+        if !gpu_available() {
+            eprintln!(
+                "skipping gpu_uniform_arena_wrap_waits_for_unsubmitted_reservations: no GPU adapter"
+            );
+            return;
+        }
+        let gguf = Arc::new(tiny_gguf());
+        let cfg = small_config();
+        let shared = DeepSeekV41GpuShared::new(
+            Arc::clone(&gguf),
+            cfg,
+            16,
+            1,
+            DeepSeekV41GpuOptions {
+                vram_budget_mib: None,
+                host_expert_cache_mib: Some(0),
+                container_path: None,
+            },
+        )
+        .unwrap();
+        let per_batch = shared.uniform_stride * BATCH_SLOTS as u64;
+        let n = (shared.uniform_arena.size() / per_batch) as usize;
+        assert!(n >= 2, "arena must hold at least two batches, holds {n}");
+        let held = shared.reserve_uniform_region();
+        assert_eq!(held, 0);
+        for _ in 1..n {
+            let _ = shared.reserve_uniform_region();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let waiter_shared = Arc::clone(&shared);
+            let handle = s.spawn(move || {
+                let base = waiter_shared.reserve_uniform_region();
+                let _ = tx.send(base);
+                waiter_shared.release_uniform_region();
+            });
+            // Arena is full and a live unsubmitted reservation exists: the
+            // waiter must not wrap/overwrite the held region.
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(80))
+                    .is_err(),
+                "reservation wrapped while an unsubmitted batch held the arena"
+            );
+            // Release every other reservation but keep the original held one.
+            for _ in 1..n {
+                shared.release_uniform_region();
+            }
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(80))
+                    .is_err(),
+                "reservation wrapped while the held batch was still unsubmitted"
+            );
+            // Releasing the final outstanding reservation lets the waiter poll
+            // the device and wrap cleanly to base 0.
+            shared.release_uniform_region();
+            let base = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("waiter should wake after final reservation release");
+            assert_eq!(base, 0);
+            handle.join().unwrap();
+        });
+        assert_eq!(
+            shared
+                .uniform_state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .outstanding,
+            0
+        );
+    }
+
     fn write_f32(shared: &DeepSeekV41GpuShared, buf: &wgpu::Buffer, off: u32, vals: &[f32]) {
         shared
             .queue
@@ -3932,6 +4331,126 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(diff < 1e-3, "hc_pre_norm diff {diff}");
+
+        // Indexer score 2D grid (M7): >65535 x-workgroups must dispatch
+        // without wgpu validation errors and produce correct boundary rows.
+        let device = &shared.device;
+        let queue = &shared.queue;
+        let n_idx = 65535usize * 8 + 9;
+        let ih = 1usize;
+        let id = 8usize;
+        let out_off = 0usize;
+        let q_off = n_idx;
+        let w_off = n_idx + ih * id;
+        let scratch_words = w_off + ih;
+        let state_words = n_idx * id;
+        let scratch_buf =
+            storage_buffer(device, "test-indexer-scratch", (scratch_words * 4) as u64);
+        let state_buf = storage_buffer(device, "test-indexer-state", (state_words * 4) as u64);
+        let dummy_buf = storage_buffer(device, "test-indexer-dummy", 16);
+        let mut scratch_init = vec![0.0f32; scratch_words];
+        for v in &mut scratch_init[q_off..q_off + ih * id] {
+            *v = 1.0;
+        }
+        for v in &mut scratch_init[w_off..w_off + ih] {
+            *v = 2.0;
+        }
+        write_f32(&shared, &scratch_buf, 0, &scratch_init);
+        let state_init = vec![1.0f32; state_words];
+        write_f32(&shared, &state_buf, 0, &state_init);
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test-indexer-uniform"),
+            size: shared.uniform_stride,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut p = [0u32; PARAM_WORDS];
+        p[0] = n_idx as u32;
+        p[1] = ih as u32;
+        p[2] = id as u32;
+        p[3] = q_off as u32;
+        p[4] = 0;
+        p[5] = w_off as u32;
+        p[6] = out_off as u32;
+        let mut uniform_bytes = vec![0u8; shared.uniform_stride as usize];
+        uniform_bytes[..PARAM_WORDS * 4].copy_from_slice(bytemuck::cast_slice(&p));
+        queue.write_buffer(&uniform_buf, 0, &uniform_bytes);
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("test-indexer-bg"),
+            layout: &shared.std_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &uniform_buf,
+                        offset: 0,
+                        size: NonZeroU64::new(shared.uniform_stride),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: dummy_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: scratch_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: state_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: dummy_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: dummy_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: dummy_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: dummy_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: dummy_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let pipeline = make_pipe(
+            device,
+            &shared._std_layout,
+            "test-indexer-pipe",
+            include_str!("../shaders/deepseek_v41.wgsl"),
+            "indexer_scores",
+        );
+        let grid = row_grid(n_idx.div_ceil(8));
+        assert_eq!(grid, (65535, 2));
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test-indexer-enc"),
+        });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("test-indexer-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[0]);
+            pass.dispatch_workgroups(grid.0, grid.1, 1);
+        }
+        queue.submit(Some(enc.finish()));
+        for &row in &[0usize, 65535 * 8, n_idx - 1] {
+            let got = read_f32(&shared, &runner, &scratch_buf, row as u32, 1);
+            assert!(
+                (got[0] - 16.0).abs() < 1e-4,
+                "indexer row {row} got {}",
+                got[0]
+            );
+        }
     }
 
     #[test]
@@ -3979,6 +4498,54 @@ mod tests {
         let mut gpu_nc = shared_nocache
             .create_runner(Some(Arc::clone(&table)), 2)
             .unwrap();
+        // Direct dense Q8_0 and Q5_K GEMV parity (fixture layer-0 q_a is
+        // Q8_0, q_b is Q5_K) against the CPU matvec reference.
+        {
+            let bufs_g = bufs_of(&gpu);
+            for (label, id, name) in [
+                ("Q8_0", shared.layers[0].q_a, "blk.0.attn_q_a.weight"),
+                ("Q5_K", shared.layers[0].q_b, "blk.0.attn_q_b.weight"),
+            ] {
+                let w = &shared.dense[id as usize];
+                let cols = w.cols;
+                let rows = w.rows;
+                let x: Vec<f32> = (0..cols)
+                    .map(|i| ((i as f32) * 0.017).sin() * 0.5)
+                    .collect();
+                write_f32(&shared, &gpu.scratch, 0, &x);
+                let out_off = cols as u32;
+                {
+                    let mut b = Batch::new(&shared, gpu.runner_id, &bufs_g);
+                    b.gemv(id, rows, cols, 0, 0, out_off).unwrap();
+                    b.submit().unwrap();
+                }
+                let rb = readback_buffer(&shared.device, "test-gemv-readback", rows);
+                let mut enc =
+                    shared
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("test-gemv-read"),
+                        });
+                enc.copy_buffer_to_buffer(
+                    &gpu.scratch,
+                    out_off as u64 * 4,
+                    &rb,
+                    0,
+                    rows as u64 * 4,
+                );
+                shared.queue.submit(Some(enc.finish()));
+                let gpu_out = gpu.map_readback(&rb, rows).unwrap();
+                let view = mat_view(&gguf, name).unwrap();
+                let mut cpu_out = vec![0.0f32; rows];
+                crate::forward::matvec_view(&view, 0, &x, &mut cpu_out).unwrap();
+                let diff = gpu_out
+                    .iter()
+                    .zip(cpu_out.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(diff < 2e-4, "{label} gemv max diff {diff}");
+            }
+        }
         let prompt = [3u32, 7, 11, 5, 9, 2];
         let mut max_diff = 0.0f32;
         for (i, &tok) in prompt.iter().enumerate() {
@@ -3999,7 +4566,10 @@ mod tests {
             assert!(lc.iter().all(|v| v.is_finite()) && lg.iter().all(|v| v.is_finite()));
             assert_eq!(argmax(&lc), argmax(&lg), "quant argmax mismatch at {i}");
         }
-        assert!(max_diff < 5e-2, "quant max logit diff {max_diff}");
+        assert!(
+            max_diff < 1e-4,
+            "quant max logit diff {max_diff} (previously measured ~6.1e-5)"
+        );
         let mut tok = argmax(cpu.logits());
         for step in 0..3 {
             let pos = prompt.len() + step;
@@ -4018,7 +4588,10 @@ mod tests {
             );
             tok = argmax(cpu.logits());
         }
-        assert!(max_diff < 5e-2, "quant decode max logit diff {max_diff}");
+        assert!(
+            max_diff < 1e-4,
+            "quant decode max logit diff {max_diff} (previously measured ~6.1e-5)"
+        );
         // Host cache stats should show hits after the prompt repeat.
         let stats = shared.host_cache_stats().unwrap();
         assert!(stats.hits > 0, "host cache had no hits: {stats:?}");
@@ -4034,7 +4607,7 @@ mod tests {
             .zip(lg.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert!(diff < 5e-2, "quant rewind diff {diff}");
+        assert!(diff < 1e-4, "quant rewind diff {diff}");
     }
 
     #[test]
@@ -4068,6 +4641,17 @@ mod tests {
             2,
         )
         .unwrap();
+        // Runner buffer allocation failures must return a clean EngineError
+        // and leave the shared device's error scopes balanced.
+        FAIL_NEXT_RUNNER_ALLOC.with(|flag| flag.set(true));
+        let err = match shared.create_runner(Some(Arc::clone(&table)), 2) {
+            Ok(_) => panic!("injected runner allocation error must be reported"),
+            Err(err) => err.to_string(),
+        };
+        assert!(
+            err.contains("wgpu validation error while allocating runner buffers"),
+            "{err}"
+        );
         let mut gpu = shared.create_runner(Some(Arc::clone(&table)), 2).unwrap();
         gpu.debug_arm_readback_failure();
         let err = gpu.forward_token(3, 0).unwrap_err();
@@ -4186,19 +4770,23 @@ mod tests {
             Err(e) => e.to_string(),
         };
         assert!(
-            err.contains("VRAM budget") || err.contains("too small"),
+            err.contains("VRAM budget") && err.contains("too small"),
             "{err}"
         );
-        // Explicitly requesting a zero-slot host cache budget for a model
-        // whose single slot exceeds it is rejected; exercise the unit-level
-        // rule with the real-slot-size calculation via a 1 MiB budget only on
-        // fixtures smaller than one slot (skipped when the fixture slot fits).
-        if DeepSeekV41GpuShared::new(Arc::clone(&gguf), cfg.clone(), 16, 1, opts(None, Some(0)))
-            .expect("zero host cache")
-            .summary()
-            .expert_slot_bytes
-            > MIB
-        {
+        assert!(
+            err.contains("aux table")
+                && err.contains("raw expert tables")
+                && err.contains("dummy")
+                && err.contains("uniform arena"),
+            "budget error must account for all preflight buffers: {err}"
+        );
+        let shared0 =
+            DeepSeekV41GpuShared::new(Arc::clone(&gguf), cfg.clone(), 16, 1, opts(None, Some(0)))
+                .expect("zero host cache");
+        let summary0 = shared0.summary().clone();
+        // Explicitly requesting a budget smaller than one packed expert slot
+        // is rejected; exercise this when the fixture slot exceeds 1 MiB.
+        if summary0.expert_slot_bytes > MIB {
             let err = match DeepSeekV41GpuShared::new(
                 Arc::clone(&gguf),
                 cfg.clone(),
@@ -4211,6 +4799,35 @@ mod tests {
             };
             assert!(err.contains("smaller than one packed expert slot"), "{err}");
         }
+        // Preflight budget is checked from metadata before any device buffer
+        // allocation: one byte below vram_fixed must fail, and ceiling MiB fits.
+        let fixed = summary0.vram_fixed_bytes;
+        let below_mib = fixed.saturating_sub(1) / MIB;
+        assert!(below_mib > 0);
+        let err = match DeepSeekV41GpuShared::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            16,
+            1,
+            opts(Some(below_mib), Some(0)),
+        ) {
+            Ok(_) => panic!("budget {below_mib} MiB must be rejected as too small"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("VRAM budget") && err.contains("too small") && err.contains("aux table"),
+            "{err}"
+        );
+        let exact_mib = fixed.div_ceil(MIB);
+        let shared_exact = DeepSeekV41GpuShared::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            16,
+            1,
+            opts(Some(exact_mib), Some(0)),
+        )
+        .expect("ceiling-MiB budget must cover vram_fixed");
+        assert_eq!(shared_exact.summary().vram_fixed_bytes, fixed);
         let err = match DeepSeekV41GpuShared::new(
             Arc::clone(&gguf),
             cfg.clone(),
@@ -4274,6 +4891,27 @@ mod tests {
         )
         .unwrap();
         let mut gpu = shared.create_runner(Some(Arc::clone(&table)), 4).unwrap();
+        // Per-slot state accounting must recompute scratch for the queried
+        // capacity (idx_scores is capacity-dependent), not reuse the
+        // configured capacity layout.
+        let st16 = StateLayout::new(&cfg, 16).unwrap();
+        let sc16 = ScratchLayout::new(&cfg, 16).unwrap();
+        let exp_act_words = cfg
+            .n_expert_used
+            .min(cfg.n_expert)
+            .saturating_mul(cfg.moe_inter.saturating_add(cfg.n_embd));
+        let rb16 = cfg
+            .n_vocab
+            .max(cfg.n_expert)
+            .max(16usize.saturating_add(2))
+            .max(4);
+        let expected16 = buffer_size((st16.total_words as u64) * 4)
+            + buffer_size((sc16.total_words as u64) * 4)
+            + buffer_size((IDS_WORDS as u64) * 4)
+            + buffer_size((exp_act_words as u64) * 4)
+            + readback_size(rb16);
+        assert_eq!(gpu.state_bytes_at(16) as u64, expected16);
+        assert_ne!(gpu.state_bytes_at(16), gpu.state_bytes_at(32));
         let prompt = [3u32, 7, 11, 5, 9, 2];
         let mut max_diff = 0.0f32;
         for (i, &tok) in prompt.iter().enumerate() {
@@ -4306,7 +4944,7 @@ mod tests {
                 .fold(0.0f32, f32::max);
             deg_diff = deg_diff.max(diff);
         }
-        assert!(deg_diff < 5e-3, "degraded max diff {deg_diff}");
+        assert!(deg_diff < 1e-6, "degraded max diff {deg_diff}");
         let mut tok = argmax(cpu.logits());
         for step in 0..4 {
             let pos = prompt.len() + step;
@@ -4325,7 +4963,7 @@ mod tests {
             );
             tok = argmax(cpu.logits());
         }
-        assert!(max_diff < 5e-3, "max logit diff {max_diff}");
+        assert!(max_diff < 1e-6, "max logit diff {max_diff}");
         // Chunked prefill equivalence: chunk sizes cannot change the
         // token-sequential state machine outputs.
         let mut g1 = shared.create_runner(Some(Arc::clone(&table)), 1).unwrap();
@@ -4347,6 +4985,6 @@ mod tests {
             .zip(lg.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        assert!(diff < 5e-3, "rewind diff {diff}");
+        assert!(diff < 1e-6, "rewind diff {diff}");
     }
 }

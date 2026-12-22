@@ -889,26 +889,35 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   per-layer SwiGLU clamp, shared expert, Engram projection/gate and the output head. Router
   softmax/top-k and indexer candidate/top-k selection stay on the host from compact readbacks,
   the Engram table is gathered on the host (companion mmap + hot-row cache) and routed experts
-  are staged per layer from the host mmap/LRU heap cache (default 57,344 MiB host budget,
-  positioned container reads on misses) into a per-runner VRAM active buffer. `ModelInfo`
-  adds `deepseek_v41_gpu` (`DeepSeekV41GpuSummary`: adapter/API, dense/state/scratch/active
+  are staged per layer from the host mmap/LRU heap cache (RAM-aware default
+  min(57,344 MiB, physical RAM/2), 8,192 MiB fallback, explicit opt-in override;
+  positioned container reads on misses) into a per-runner VRAM active buffer.
+  `ModelInfo` adds `deepseek_v41_gpu` (`DeepSeekV41GpuSummary`: adapter/API, dense/state/scratch/active
   bytes, host cache slots/bytes, budget headroom, prefill chunk, GPU/CPU op lists) and the
   backend label starts with `gpu (deepseek_v41 hybrid:`; `kv_type` stays `f32` and
-  `kv_cache_bytes_at` returns the exact per-slot state formula (state + scratch + ids +
-  expert intermediate + readback). Options: `--vram-budget-mib` (default 12,288),
-  `--host-expert-cache-mib`/`--expert-cache-mib` (0 disables, max 1 TiB; explicit budgets
-  below one packed slot rejected), `--gpu-layers 1..39` rejected (no partial tail), deferred
-  speculative/paged/snapshot/int8 and GPU MoE-cache/packed-format/non-default weight flags
-  rejected. Tests cover primitive WGSL-vs-CPU parity, a tiny F32 fixture and a block-aligned
-  `Q5_K`/`Q8_0`/`IQ1_M`/`IQ2_XXS`/`IQ2_XS` quantized fixture (max logit diff 6.1e-5, cache
-  enabled/disabled bit-identical, rollback + concurrent slots), synthetic Engine load/generate
-  layout checks and an env-gated real GPU greedy/speed test (`The capital of France is` ->
-  `[11111, 16]` / `" Paris."`; measured load ~4.2-5.1 s, warm host-cache decode 4.67 tok/s
-  reported / ~0.29 s per forward, cold host-cache decode 1.66 tok/s reported / ~0.80 s per
-  forward vs CPU ~0.63 tok/s reported decode). Matching this GPU path is not full-GPU: no
-  VRAM-resident expert LRU/prefetch overlap, no batched prefill, ~2000 dispatches/~49 syncs per
-  token and scalar GGML block decode loops leave it below the 5-11 tok/s target; see
-  [docs/DEEPSEEK_V41_GPU.md](DEEPSEEK_V41_GPU.md). Chat uses generic minijinja
+  `kv_cache_bytes_at` returns the exact per-slot state formula recomputed for the queried
+  capacity (state + capacity-specific scratch + ids + expert intermediate + readback).
+  VRAM budget is preflight-checked from metadata before device/buffer allocation and includes
+  dense + aux + raw tables + dummy + arena + slots; shared and per-runner allocations run under
+  RAII wgpu validation/OOM scopes. Options: `--vram-budget-mib` (default 12,288),
+  `--host-expert-cache-mib`/`--expert-cache-mib` (RAM-aware default; 0 disables, max 1 TiB;
+  explicit budgets below one packed slot rejected), `--gpu-layers 1..39` rejected (no partial
+  tail), deferred speculative/paged/snapshot/int8 and GPU MoE-cache/packed-format/non-default
+  weight flags rejected; explicit fullstack offload flags rejected with advisory-only/absent
+  `ModelInfo.offload` (`executed=false`). Tests cover primitive WGSL-vs-CPU parity (including
+  indexer 2D grid at 524,289 positions and direct Q8_0/Q5_K GEMV), a tiny F32 fixture and a
+  block-aligned `Q5_K`/`Q8_0`/`IQ1_M`/`IQ2_XXS`/`IQ2_XS` quantized fixture (measured <=6.1e-5,
+  test bound <1e-4; tiny (<1e-6); cache enabled/disabled bit-identical, rollback + concurrent
+  slots, arena-wrap wait, budget preflight boundary, capacity != configured scratch, runner
+  allocation scope error, RAM-aware host-cache default), synthetic Engine load/generate layout
+  checks and an env-gated real GPU greedy/speed test (`The capital of France is` ->
+  `[11111, 16]` / `" Paris."` pinned; 4-token run pinned `[11111, 16, 455, 6102]` /
+  `" Paris. The capital"`; measured load ~7.49 s latest / 4.2-7.5 s range, warm host-cache
+  decode 4.77 tok/s reported / ~0.28 s per forward, cold host-cache decode 1.68 tok/s reported
+  / ~0.79 s per forward vs CPU ~0.63 tok/s reported decode). Matching this GPU path is not
+  full-GPU: no VRAM-resident expert LRU/prefetch overlap, no batched prefill, ~2000
+  dispatches/~49 syncs per token and scalar GGML block decode loops leave it below the
+  5-11 tok/s target; see [docs/DEEPSEEK_V41_GPU.md](DEEPSEEK_V41_GPU.md). Chat uses generic minijinja
   rendering with shared Python `tojson` semantics and a generic unknown-method callback for
   mapping `.items()`/Python string methods (no textual template rewrite; literal `.items()`
   preserved); `Engine::render_chat_for_generation` returns `RenderedChat { prompt,
@@ -917,7 +926,8 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   `loki inspect` on a standalone companion validates its table/hot profile and keeps
   `loadable: false`. `--device gpu|auto` selects the explicit wgpu hybrid runner
   (`--gpu-layers all|auto`, `--vram-budget-mib`, `--host-expert-cache-mib`/`--expert-cache-mib`,
-  default `--expert-cache-mib` 57,344 MiB); `--device cpu`/`--gpu-layers 0` keep this CPU
+  GPU host cache RAM-aware default min(57,344 MiB, RAM/2) / 8,192 MiB fallback; CPU
+  `--expert-cache-mib` default 57,344 MiB recorded); `--device cpu`/`--gpu-layers 0` keep this CPU
   runner bit-identical. Partial `--gpu-layers 1..39`, `--kv-type int8`, paged KV,
   `--prompt-cache-dir`/snapshots, speculative/DSpark options, `--moe-expert-cache-mib`,
   `--moe-fast-path off`, packed `--moe-expert-format`, non-default `--gpu-weights` and vision
@@ -1071,7 +1081,7 @@ Custom files can be downloaded with
 #           --prompt-cache-dir DIR --slot-save-path DIR
 #           --kv-page-dir DIR --kv-pool-mib MIB --kv-page-kib KIB
 #           --moe-expert-cache-mib MIB   (pool-only; upload ring budgeted additionally; 0 disables GPU MoE; default uses remaining VRAM budget)
-#           --host-expert-cache-mib MIB  (mimo2 host-RAM packed-expert LRU; default min(32768, RAM/8); 0 disables heap tier)
+#           --host-expert-cache-mib MIB  (MiMo2/DeepSeek-V4.1 GPU host-RAM packed-expert LRU; omitted = RAM-aware default: MiMo2 min(32768, RAM/8), DeepSeek min(57344, RAM/2), 8192 fallback; 0 disables heap tier)
 #           --mimo2-prefill-chunk N      (mimo2 GPU batched-prefill chunk 1..=32; default 16; 1 = sequential)
 #           --moe-fast-path auto|off     (auto: device-routed complete fast path or layer-pinned partial prefix; off: legacy host routing, no pinning/preload)
 #           --moe-expert-format auto|raw|f16|f32|q8_0   (auto: raw expert blocks when supported)

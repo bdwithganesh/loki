@@ -154,6 +154,36 @@ fn synthetic_config_rejects_invalid_engram_and_geometry_metadata() {
         },
     );
     assert!(DeepSeekV41Config::from_gguf(&bad).is_err());
+    // SwiGLU clamps must be finite and strictly positive; zero/negative/NaN
+    // would make CPU/F32-GPU vs raw-GPU experts diverge (the raw kernels
+    // treat a zero limit as "no clamp" for legacy consumers).
+    for bad_val in [0.0f32, -1.0] {
+        let value = Value::Array {
+            ty: 6,
+            values: vec![Value::F32(bad_val); LAYERS],
+        };
+        for key in [
+            "deepseek_v41.swiglu_clamp_exp",
+            "deepseek_v41.swiglu_clamp_shexp",
+        ] {
+            let gguf = mutated(key, value.clone());
+            match DeepSeekV41Config::from_gguf(&gguf).unwrap_err() {
+                EngineError::UnsupportedFeature(msg) => {
+                    assert!(msg.contains("swiglu clamp"), "{key}: {msg}")
+                }
+                other => panic!("{key}: expected UnsupportedFeature, got {other:?}"),
+            }
+        }
+    }
+    // Non-finite clamp metadata is rejected by the finite-number metadata
+    // parser (or by the clamp check, depending on path).
+    let nan_clamp = Value::Array {
+        ty: 6,
+        values: vec![Value::F32(f32::NAN); LAYERS],
+    };
+    assert!(
+        DeepSeekV41Config::from_gguf(&mutated("deepseek_v41.swiglu_clamp_exp", nan_clamp)).is_err()
+    );
     // Missing metadata key.
     let mut b = GgufBuilder::new();
     tiny_metadata(&mut b, None);
@@ -1003,6 +1033,20 @@ fn synthetic_gpu_engine_loads_generates_and_reports_layout() {
     assert_eq!(layout.slots, 2);
     assert_eq!(layout.configured_capacity, 16);
     assert_eq!(layout.prefill_chunk, 2);
+    // The standard fullstack offload policy is advisory-only (or omitted when
+    // geometry cannot be expressed with the generic F16 size rules) for
+    // dedicated DeepSeek backends and must never claim execution.
+    if let Some(plan) = info.offload.as_ref() {
+        assert!(
+            !plan.executed,
+            "deepseek advisory offload must not claim execution"
+        );
+        assert!(
+            plan.notes.iter().any(|n| n.contains("advisory")),
+            "advisory note missing: {:?}",
+            plan.notes
+        );
+    }
     assert!(layout.dense_weight_bytes > 0);
     assert!(layout.host_expert_cache_enabled);
     assert!(layout.host_expert_cache_slots > 0);
@@ -1164,12 +1208,12 @@ fn real_deepseek_v41_gpu_greedy_and_speed() {
         out
     };
     let cold = run("cold-host-cache");
-    assert_eq!(cold.tokens[..2], [11111, 16], "tokens changed: {cold:?}");
-    assert!(
-        cold.content.starts_with(" Paris."),
-        "content changed: {:?}",
-        cold.content
+    assert_eq!(
+        cold.tokens,
+        vec![11111, 16, 455, 6102],
+        "tokens changed: {cold:?}"
     );
+    assert_eq!(cold.content, " Paris. The capital");
     assert_eq!(cold.stats.prompt_tokens, 5);
     assert_eq!(cold.stats.completion_tokens, 4);
     let warm = run("warm-host-cache");

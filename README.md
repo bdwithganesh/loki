@@ -243,9 +243,11 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   compressors, indexer scoring, sparse attention with sinks, raw `IQ1_M`/`IQ2_XXS`/`IQ2_XS`
   routed expert kernels, shared expert, Engram projection/gate and output head; router/indexer
   candidate-topk selection run on the host from compact readbacks, the Engram table is gathered
-  on the host and expert weights are staged through a host-RAM LRU cache (default 57 GiB,
-  positioned container reads on misses); measured warm host-cache ~4.7 tok/s reported decode /
-  ~3.7 tok/s prefill vs ~0.63 tok/s CPU decode on the real pair. The CPU path is unchanged.
+  on the host and expert weights are staged through a host-RAM LRU cache (RAM-aware default
+  min(57,344 MiB, physical RAM/2), 8,192 MiB fallback; explicit opt-in override above that
+  fraction; positioned container reads on misses); measured warm host-cache ~4.77 tok/s
+  reported decode / ~3.43 tok/s prefill vs ~0.63 tok/s CPU decode on the real pair (cold
+  0.55 / 1.68 tok/s reported). The CPU path is unchanged.
   The Engram companion requirement, DSpark execution, vision, speculative decoding, paged KV,
   snapshots, int8 KV, persistent caches, partial layer offload, batched dense prefill/expert
   grouping, VRAM-resident expert LRU and `loki convert` remain deferred and rejected/recorded

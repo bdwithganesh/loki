@@ -53,29 +53,38 @@ The layout is computed from the checkpoint at load and reported in
 | VRAM - per-slot state | f32 window rings (`40 x 128 x 512`), compressed KV caches (capacity/ratio+1 rows), index-key caches, compressor partial groups; ids + expert intermediate + readback buffers | exact formula in `state_bytes_at(capacity)`; reported as `state_vram_bytes_per_slot`, scales with capacity |
 | VRAM - scratch | Reusable activation scratch arena (stack, xin, q/kv/attention/output, MoE/shared/Engram scratch, logits) | reported as `scratch_vram_bytes_per_slot` |
 | VRAM - active expert slots | `top_k` (6) complete packed expert slots (`gate_up` + `down`) for the current layer, slot size 10,240,000 bytes (exact uniform max across layers) | 61,440,000 bytes (**~58.6 MiB**); reported as `active_expert_bytes` |
-| Host RAM / mmap | Routed expert weights (all 384 experts x 40 layers); explicit host-RAM LRU heap cache of packed expert slots, default **57,344 MiB** (5,872 slots at the reference slot size), or mmap demand paging when disabled | 141 GiB container expert bytes; host cache configurable `0..=1,048,576` MiB |
+| Host RAM / mmap | Routed expert weights (all 384 experts x 40 layers); explicit host-RAM LRU heap cache of packed expert slots with a RAM-aware automatic default: **min(57,344 MiB, physical RAM / 2)**, never below one packed slot, conservative **8,192 MiB** fallback when physical RAM cannot be queried (on the 96 GiB reference workstation this resolved to **4,904 slots / 47,890 MiB**); `0` disables the heap tier and uses mmap demand paging | 141 GiB container expert bytes; explicit override configurable `0..=1,048,576` MiB (opt-in above the safe RAM fraction) |
 | Host RAM / mmap | Engram table companion (110.6 GB mmap; IQ4_NL rows) | 110.6 GB; hot-row raw cache default 2048 MiB (`--engram-cache-mib`, eager seeding capped at 131,072 rows as on CPU) |
 
-- **VRAM budget:** `--vram-budget-mib` (default **12,288 MiB**) must cover dense
-  weights + 32 MiB arena + `slots x (state + scratch + ids + expert intermediate +
-  readback + active experts)`. Loading fails with a clear `UnsupportedFeature`
-  error naming every component when the budget is smaller. Allocation errors are
-  caught inside wgpu validation/OOM error scopes and reported as `EngineError`s,
-  never wgpu panics. Buffer sizes are checked against the adapter's
-  `max_buffer_size` / `max_storage_buffer_binding_size` before allocation.
-  The leftover `vram_headroom_bytes` is reported in the summary; a VRAM-resident
-  expert LRU is not implemented in this pass (see limits).
+- **VRAM budget (preflight before allocation):** `--vram-budget-mib` (default
+  **12,288 MiB**) must cover all dense weights + aux table + raw expert lookup
+  tables + dummy buffer + 32 MiB uniform arena + `slots x (state + scratch + ids +
+  expert intermediate + readback + active experts)`. Every size is computed from
+  GGUF metadata and `DeepSeekV41GpuConfig` before the adapter/device is requested
+  or any GPU buffer is allocated; an undersized budget fails immediately with a
+  clear `UnsupportedFeature` error naming every component. Buffer sizes are
+  checked against the adapter's `max_buffer_size` /
+  `max_storage_buffer_binding_size` before allocation. Both shared-model
+  allocation/upload and per-runner allocation are wrapped in an RAII wgpu
+  Validation + OutOfMemory error-scope guard, so errors (including early `?`
+  returns) are reported as `EngineError`s and never leak scopes or panic on the
+  shared test device. The leftover `vram_headroom_bytes` is reported in the
+  summary; a VRAM-resident expert LRU is not implemented in this pass (see limits).
 - **Read-only shared model:** one `DeepSeekV41GpuShared` per engine holds the
   device/queue, pipelines, uniform arena, dense weights, aux table, raw-expert
   lookup tables and the shared host cache; every engine slot owns its own
   scratch/state/ids/active-expert/readback buffers and bind groups. Bind groups are
-  cached per runner id and purged when the runner is dropped; uniform arena regions
-  are reserved atomically and wraps wait for the device. The host cache mutex is
+  cached per runner id and purged when the runner is dropped. Uniform-arena
+  reservation tracks outstanding (submitted or unsubmitted) batch regions; the
+  cursor only wraps after all outstanding reservations have been released and a
+  device wait has completed, so a stalled host lookup cannot have its reserve
+  overwritten by another slot. The host cache mutex is
   held while copying a hit into the GPU staging path so residency metadata is
   serialized across slots; read/write staging is independent per slot.
 - **Multi-slot:** `Engine::kv_cache_bytes_at(capacity, _)` returns the exact
-  per-slot state bytes `state_bytes_at(capacity)` (reported also in
-  `state_vram_bytes_per_slot` at the configured capacity), and
+  per-slot state bytes `state_bytes_at(capacity)`, recomputing both `StateLayout`
+  and `ScratchLayout` for the queried capacity (the capacity-dependent
+  `idx_scores` scratch is not reused from the configured capacity), and
   `ModelInfo.kv_cache_bytes` matches it; `layout.slots` reports the engine slot
   count (the summary is per-model; multiply state/scratch bytes by `slots` for the
   total state VRAM).
@@ -89,19 +98,37 @@ The layout is computed from the checkpoint at load and reported in
 - `--device auto` (CLI default): selects the wgpu hybrid runner when an adapter is
   available and falls back to the CPU runner with label
   `cpu (deepseek_v41; auto: GPU unavailable)` when no adapter is available.
-  Budget/format/validation errors are returned as errors (no silent CPU fallback).
+  Before falling back, the CPU-cloned options (`Device::Cpu`, `Fixed(0)`) are
+  validated through the same DeepSeek option validator, so explicit GPU-only flags
+  such as `--host-expert-cache-mib`, `--moe-expert-format raw` or
+  `--vram-budget-mib` are rejected instead of silently ignored. Budget/format/
+  validation errors are returned as errors (no silent CPU fallback). Adapter
+  availability uses the same PRIMARY backend enumeration/filter as device creation.
 - `--gpu-layers all` (default), `auto`, `0`, or a value `>= 40` select the full
   40-layer GPU hybrid path (or CPU for `0`). Explicit partial offload
   `1..39` is rejected with an explicit message (no CPU layer tail is implemented
   for this architecture). The CLI no longer blocks explicit `--gpu-layers` for
-  `deepseek_v41`.
-- `--host-expert-cache-mib M` or `--expert-cache-mib M` (`LOKI_HOST_EXPERT_CACHE_MIB`
-  / `LOKI_EXPERT_CACHE_MIB`, default 57,344 MiB; `0` disables the host heap cache
-  and reads expert slices directly from the container on demand; maximum
-  1,048,576 MiB). An explicit positive budget smaller than one packed expert slot
-  is an error. When both are present, `--host-expert-cache-mib` takes precedence.
-- `--vram-budget-mib B` (positive; default 12,288 MiB; final buffer allocations
-  are checked by wgpu error scopes).
+  `deepseek_v41`. Explicit fullstack offload flags (`--offload-mode`,
+  `--ram-budget-mib`, `--moe-host-cache-mib`, `--moe-expert-dir`,
+  `--prefetch-slots`) are rejected on this dedicated backend; when the generic
+  geometry rules admit one, `ModelInfo.offload` carries only an advisory plan
+  (`executed = false`) and never claims the standard offload policy ran.
+- `--host-expert-cache-mib M` (shared with MiMo2 GPU; `LOKI_HOST_EXPERT_CACHE_MIB`)
+  or `--expert-cache-mib M` (`LOKI_EXPERT_CACHE_MIB`) override the host-RAM expert
+  LRU budget. When both are present, `--host-expert-cache-mib` takes precedence;
+  on the CPU path `--expert-cache-mib` is still the recorded-only budget (default
+  57,344 MiB). On the GPU path, omitting both uses the RAM-aware default
+  `min(57,344 MiB, physical RAM / 2)` (at least one packed slot; 8,192 MiB when
+  RAM is unknown); `0` disables the host heap cache and reads expert slices
+  directly from the container on demand. Explicit positive values up to
+  1,048,576 MiB are accepted as an opt-in override of the safe fraction and must
+  fit at least one packed expert slot. The shared flag is accepted only for MiMo2
+  and DeepSeek-V4.1 GPU (per-architecture validation rejects it on CPU or other
+  architectures); `--moe-host-cache-mib` remains the separate CPU/standard-MoE
+  expert-tier flag.
+- `--vram-budget-mib B` (positive; default 12,288 MiB; preflight-checked from
+  metadata before device creation, then per-allocation errors are caught by
+  wgpu error scopes).
 - `--engram-table`, `--no-engram`, `--engram-cache-mib`, `--prefill-chunk`,
   `--expert-io-threads` keep their CPU-path meanings; GPU `prefill_batch` processes
   tokens sequentially in `prefill_chunk`-sized chunks, so chunk sizes are
@@ -152,13 +179,17 @@ The layout is computed from the checkpoint at load and reported in
   pre-mix at layer 0.
 - **Numerics:** f32 activations/accumulation on the GPU; Q5_K/Q8_0/F32 dense
   decoding and raw IQ expert decoding mirror the GGML block layouts and the CPU
-  reference (with the clamped SwiGLU fused into the raw/F32 `gate_up` kernel);
-  FP8/FP4 quant-dequant and mHC Sinkhorn use the same RNE/E4M3/E2M1 tables and
-  iteration order as `ops.rs`. Parallel GPU reduction order differs from the CPU
-  scalar loops, so parity tests use tolerances; measured synthetic logit
-  differences are <= 6.1e-5 on the quantized fixture and <= ~1e-7 on the tiny F32
-  fixture (argmax identical across all tested positions including the real
-  checkpoint).
+  reference (with the clamped SwiGLU fused into the raw/F32 `gate_up` kernel).
+  DeepSeek config validation requires all `swiglu_clamp_exp`/`swiglu_clamp_shexp`
+  entries to be finite and strictly positive, so the legacy raw kernels' zero
+  "clamp disabled" sentinel is never reached on DeepSeek and CPU/F32-GPU/raw-GPU
+  paths agree. FP8/FP4 quant-dequant and mHC Sinkhorn use the same RNE/E4M3/E2M1
+  tables and iteration order as `ops.rs`. Parallel GPU reduction order differs from
+  the CPU scalar loops, so parity tests assert tightened bounds: measured synthetic
+  logit differences are <= 6.1e-5 on the quantized fixture (test bound `< 1e-4`)
+  and <= ~1e-7 on the tiny F32 fixture (test bound `< 1e-6`), with argmax identical
+  across all tested positions including the real checkpoint; direct Q8_0 and Q5_K
+  GEMV parity is also asserted against `matvec_view`.
 - **Host cache / container reads:** the host heap cache stores complete packed
   expert slots (the exact VRAM slot byte layout, 4-byte-padded rows for raw
   quant). Hits stream directly from the cache slot into `wgpu::Queue::write_buffer`
@@ -166,8 +197,14 @@ The layout is computed from the checkpoint at load and reported in
   `seek_read`/`read_at` from the main container when the virtual GGUF exposes a
   file-backed backing-0 tensor range (the real two-container path), falling back
   to parallel mmap packing for synthetic/in-memory fixtures; unaligned IQ2 down
-  rows are row-repacked. The host cache is a pure performance tier: tests assert
-  cache-enabled and cache-disabled runs produce bit-identical logits.
+  rows are row-repacked. Slot allocation writes the complete payload into spare
+  capacity and only then publishes the vector length (no uninitialized-byte
+  `set_len`; shared by MiMo2/DeepSeek). The host cache is a pure performance tier:
+  tests assert cache-enabled and cache-disabled runs produce bit-identical logits.
+- **Indexer dispatch grid:** `indexer_scores` uses a 2D workgroup grid
+  (`row = (wg.x + wg.y * 65535) * 8 + warp`), so positions beyond the 65,535
+  x-workgroup limit (tested at 524,289 positions / `(65535, 2)` dispatch) never
+  trigger wgpu validation errors.
 - **No silent fallbacks:** every stage is either implemented in the kernel list
   above or listed in `cpu_ops`; unsupported geometry (e.g. `head_dim > 1024`,
   `window + index_topk > 1024`, `hc > 4`, `index_heads > 32`, `expert_used > 16`,
@@ -185,32 +222,43 @@ companion 110.94 GB, 137.93 GiB + 103.32 GiB), passed via
 
 Outputs (real model, GPU vs CPU): greedy `The capital of France is` produces
 tokens `[11111, 16]` -> `" Paris."` on both the CPU runner and the wgpu hybrid
-runner (`[11111, 16, 455, 6102]` -> `" Paris. The capital"` for a 4-token run),
-matching the pinned CPU golden in `docs/DEEPSEEK_V41_CPU.md`. Load + upload +
-shader compilation: **~4.2-5.1 s** (dense 6.16 GiB upload plus pipeline creation).
+runner (`[11111, 16, 455, 6102]` -> `" Paris. The capital"` for a 4-token run,
+now pinned exactly by the env-gated GPU/CPU tests), matching the pinned CPU
+golden in `docs/DEEPSEEK_V41_CPU.md`. Load + upload + shader compilation:
+**~4.2-7.5 s** across runs (latest release run 7.49 s; dense 6.16 GiB upload
+plus pipeline creation, shared-workstation variance).
 
 Measurements from the env-gated release engine test (`real_deepseek_v41_gpu_greedy_and_speed`,
-single run, 4 completion tokens = 5 prompt forwards + 3 decode forwards; timing
-labelled by cache state; `GenerationStats` reports completion_tokens / decode_ms,
-which includes the first token sampled from prefill logits, so per-forward decode
-time is `decode_ms / 3`):
+latest single run, 4 completion tokens = 5 prompt forwards + 3 decode forwards;
+timing labelled by cache state; `GenerationStats` reports completion_tokens /
+decode_ms, which includes the first token sampled from prefill logits, so
+per-forward decode time is `decode_ms / 3`; default RAM-aware host cache
+resolved to 4,904 slots / 47,890 MiB on the 96 GiB host):
 
 | Workload | Measured wall | Reported stats | Per-forward |
 |---|---|---|---|
-| Cold host-heap cache, first generation in a fresh process (OS page cache warm from previous runs; 240 expert misses per token) | load 4.45 s; prompt 10.41 s; decode 2.41 s | prompt 5 tok 0.48 tok/s; decode 1.66 tok/s (4 completion tok / 2.41 s) | prefill ~2.08 s/tok; decode ~0.80 s/forward |
-| Warm host-heap cache, same prompt repeated in the same process (all routed expert slots resident in the 56 GiB host LRU) | prompt 1.35 s; decode 0.86 s | prompt 5 tok 3.72 tok/s; decode 4.67 tok/s | prefill ~0.27 s/tok; decode ~0.29 s/forward |
+| Cold host-heap cache, first generation in a fresh process (OS page cache warm from previous runs; 240 expert misses per token) | load 7.49 s; prompt 9.16 s; decode 2.38 s | prompt 5 tok 0.55 tok/s; decode 1.68 tok/s (4 completion tok / 2.38 s) | prefill ~1.83 s/tok; decode ~0.79 s/forward |
+| Warm host-heap cache, same prompt repeated in the same process (routed expert slots resident in the ~47.9 GiB host LRU) | prompt 1.46 s; decode 0.84 s | prompt 5 tok 3.43 tok/s; decode 4.77 tok/s | prefill ~0.29 s/tok; decode ~0.28 s/forward |
 | CPU runner (existing baseline, same machine/checkpoint, unchanged) | — | prefill ~0.3 tok/s; decode **~0.63 tok/s** (documented in `DEEPSEEK_V41_CPU.md`) | ~1.6 s/forward |
+
+Earlier runs on the same machine measured load 4.2-5.1 s, cold prompt 10.41 s /
+decode 2.41 s, warm prompt 1.35 s / decode 0.86 s, so run-to-run variance on
+this shared workstation (GPU clocks and background load) is substantial; use
+the labelled same-session ranges. The unchanged CPU runner baseline remains
+prefill ~0.3 tok/s / decode ~0.63 tok/s (~1.6 s/forward), documented in
+`DEEPSEEK_V41_CPU.md` and re-verified in release (`LOKI_DEEPSEEK_V41_RUN_REAL=1`:
+tokens `[11111, 16]`, `" Paris."`).
 
 Earlier release CLI smoke (`loki run --device gpu --engram-cache-mib 0 --greedy
 --max-tokens 2`, fresh process) printed `" Paris."` with load ~4.4-6.2 s, prompt
-5 tokens ~7.8-10.1 s, decode 2 tokens ~0.87-1.12 s (1.8-2.3 tok/s reported) — overlapping
+5 tokens ~6.9-10.1 s, decode 2 tokens ~0.79-1.12 s (1.8-2.55 tok/s reported) — overlapping
 the cold row above; run-to-run variance on this shared workstation (GPU clocks and
 background load) is substantial, so use the labelled same-session ranges. The
 unchanged CPU path was also re-checked with the release CLI (`--device cpu`, same
 prompt): backend `cpu (deepseek_v41)` printed `" Paris."` as before.
 
 **Honest reading / roofline:** this is a real, correct speedup over the CPU runner
-(~2.6x reported warm decode throughput; ~5x per-forward warm vs CPU ~0.63 tok/s)
+(~7.6x reported warm decode throughput, ~5.7x per-forward warm vs CPU ~0.63 tok/s)
 but it does **not** reach the 5-11 tok/s reference-class target yet. The measured
 cost breakdown (release, warm and cold) is:
 
@@ -240,32 +288,51 @@ cost breakdown (release, warm and cold) is:
 - Unit tests in `deepseek_v41/gpu.rs` (skip cleanly with `skipping ...: no GPU
   adapter` when no adapter matches):
   - `gpu_primitive_kernels_match_cpu`: F32 GEMV vs `matvec_view`, RMSNorm, RoPE,
-    FP8 quant-dequant and mHC Sinkhorn mixes vs `ops.rs` (all <= ~1e-7).
+    FP8 quant-dequant and mHC Sinkhorn mixes vs `ops.rs` (all <= ~1e-7), plus a
+    standalone `indexer_scores` dispatch at 524,289 positions using the 2D grid
+    `(65535, 2)` verifying boundary rows.
   - `gpu_tiny_fixture_matches_cpu_runner`: full 4-layer tiny F32 runner parity with
-    Engram and degraded no-Engram modes (max logit diff 0.000000, identical
-    argmax over prompt + decode), deterministic reset, rewind replay, chunked
-    prefill bit-identity.
+    Engram and degraded no-Engram modes (measured max logit diff <= ~1e-7, test
+    bound `< 1e-6`, identical argmax over prompt + decode), deterministic reset,
+    rewind replay, chunked prefill bit-identity, and `state_bytes_at(16)` recomputes
+    capacity-specific scratch (differs from configured capacity 32).
   - `gpu_quantized_fixture_matches_cpu_and_host_cache_is_invariant`: block-aligned
     quantized fixture (`Q5_K`/`Q8_0` dense, `IQ1_M`/`IQ2_XXS`/`IQ2_XS` routed
-    experts, F32 vectors, Engram) parity vs CPU (max diff 6.1e-5, argmax
-    identical), cache-enabled vs cache-disabled bit-identical logits, host cache
-    hit/miss counters, rewind replay.
-  - `gpu_runner_rollback_and_multislot_safety`: injected readback failure resets
-    the slot to position 0 and a retry matches CPU; two concurrent slots sharing
-    weights/Engram table/cache reproduce isolated CPU outputs.
-  - `gpu_budget_and_geometry_validation_rejects_cleanly`: tiny VRAM budget,
-    oversized capacity, oversized host cache and zero capacity errors.
+    experts, F32 vectors, Engram) parity vs CPU (measured max diff ~6.1e-5, test
+    bound `< 1e-4`, argmax identical), direct Q8_0 and Q5_K GEMV parity vs
+    `matvec_view`, cache-enabled vs cache-disabled bit-identical logits, host
+    cache hit/miss counters, rewind replay.
+  - `gpu_runner_rollback_and_multislot_safety`: injected runner allocation failure
+    returns a clean `EngineError` with balanced device error scopes and the next
+    runner succeeds; injected readback failure resets the slot to position 0 and a
+    retry matches CPU; two concurrent slots sharing weights/Engram table/cache
+    reproduce isolated CPU outputs.
+  - `gpu_uniform_arena_wrap_waits_for_unsubmitted_reservations`: fills the arena
+    while one batch region is held unsubmitted and proves a concurrent reservation
+    blocks until the final reservation is released, then wraps to base 0.
+  - `gpu_budget_and_geometry_validation_rejects_cleanly`: tiny VRAM budget with
+    error naming dense/aux/raw-tables/dummy/uniform/slot components, exact
+    `vram_fixed_bytes` boundary (`fixed-1` rejected, ceiling MiB accepted),
+    oversized capacity, oversized host cache, explicit below-one-slot host cache
+    and zero capacity errors; `host_cache_default_is_bounded_by_physical_ram`
+    covers the RAM-aware default/cap/fallback/one-slot floor.
+  - `adapter_name_matches_filter` / `deepseek_auto_cpu_fallback_validates_gpu_only_options`
+    cover the shared PRIMARY adapter filter and rejection of GPU-only flags on an
+    Auto→CPU fallback; config tests reject zero/negative/non-finite SwiGLU clamps
+    on both exp/shexp arrays.
 - `loki-engine` integration (`tests/deepseek_v41.rs`):
   - synthetic GPU engine load/generate/layout test using the quantized fixture
     (backend label, `ModelInfo.deepseek_v41_gpu`, `kv_cache_bytes_at` equality,
-    `kv_type = "f32"`, CPU-vs-GPU generated token equality, partial/CPU-host-cache/
-    VRAM-budget rejections), clean `skipping ...: no GPU adapter` without an
-    adapter;
+    `kv_type = "f32"`, advisory-only/absent `info.offload`, CPU-vs-GPU generated
+    token equality, partial/CPU-host-cache/VRAM-budget rejections), clean
+    `skipping ...: no GPU adapter` without an adapter;
   - real env-gated test `real_deepseek_v41_gpu_greedy_and_speed` (requires
     `LOKI_DEEPSEEK_V41_MODEL` + `LOKI_DEEPSEEK_V41_ENGRAM`, skips cleanly with a
     skip line when unset or without an adapter): checks the real backend/layout,
-    greedy `[11111, 16]` -> `" Paris."`, 4-token prefix, load time, cold/warm
-    host-cache timings and identical cold/warm tokens.
+    exact greedy tokens `[11111, 16, 455, 6102]` and content `" Paris. The capital"`,
+    load time, cold/warm host-cache timings and identical cold/warm tokens; the
+    real CPU test also pins exact `[11111, 16]` / `" Paris."` with
+    `LOKI_DEEPSEEK_V41_RUN_REAL=1`.
   - existing option-rejection tests extended for GPU-path acceptance and
     deferred/unsupported option rejections; existing CPU golden/quantized/
     tokenizer/chat tests are unchanged.

@@ -332,16 +332,22 @@ entirely. The default context capacity is `min(context_length, 8192)`.
   and VRAM/weight options are rejected and `--gpu-layers auto`/positive counts
   are rejected with `deepseek_v41: ...` errors. The GPU path accepts
   `--device gpu|auto` with `--gpu-layers all|auto|0|>=40`, `--host-expert-cache-mib`
-  / `--expert-cache-mib` and `--vram-budget-mib`, and rejects partial offload
-  `1..39`, `--moe-expert-cache-mib`, `--moe-fast-path off`, packed
-  `--moe-expert-format` values and non-default `--gpu-weights`. Explicit
-  `--gpu-layers` for `deepseek_v41` is allowed at the CLI boundary and validated
-  by the engine.
+  (RAM-aware default min(57,344 MiB, physical RAM/2), 8,192 MiB fallback) /
+  `--expert-cache-mib` (explicit override; CPU default 57,344 MiB recorded) and
+  `--vram-budget-mib`, and rejects partial offload `1..39`,
+  `--moe-expert-cache-mib`, `--moe-fast-path off`, packed `--moe-expert-format`
+  values and non-default `--gpu-weights`; explicit fullstack offload flags are
+  rejected on this dedicated backend, while `ModelInfo.offload` (when generic
+  geometry admits one) is advisory with `executed = false`. Auto→CPU fallback
+  validates the CPU-cloned options so GPU-only flags are not silently ignored.
+  Explicit `--gpu-layers` for `deepseek_v41` is allowed at the CLI boundary and
+  validated by the engine.
 * Global CLI flags: `--engram-table <PATH>` (env `LOKI_ENGRAM_TABLE`, plus
   `LOKI_DEEPSEEK_V41_ENGRAM` fallback, both env vars only for DeepSeek-V4.1),
   `--no-engram` (`LOKI_NO_ENGRAM=1`), `--engram-cache-mib <N>` (default 2048),
-  `--expert-cache-mib <N>` (default 57344, recorded), `--prefill-chunk <N>`
-  (default 512), `--expert-io-threads <N>` (default 8, recorded).
+  `--expert-cache-mib <N>` (CPU default 57344, recorded; optional GPU override of
+  the RAM-aware host cache), `--prefill-chunk <N>` (default 512),
+  `--expert-io-threads <N>` (default 8, recorded).
   `loki inspect`, `info`, `tokenize`, `run`, `chat`, `bench` and `serve` all
   pass the extras through; `serve` exposes them on `ServerConfig.deepseek`.
   Ambient env is ignored for non-DeepSeek architectures; an explicit

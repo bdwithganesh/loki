@@ -88,7 +88,7 @@ struct Cli {
         value_name = "MIB"
     )]
     ram_budget_mib: Option<u64>,
-    /// Host RAM LRU cache budget in MiB for standard llama-family MoE routed experts (0 disables the cache; overrides --ram-budget-mib for the expert tier). MiMo2 uses --host-expert-cache-mib.
+    /// Host-RAM LRU cache budget in MiB for standard llama-family MoE routed experts (0 disables the cache; overrides --ram-budget-mib for the expert tier). MiMo2 and DeepSeek-V4.1 GPU use --host-expert-cache-mib.
     #[arg(
         long = "moe-host-cache-mib",
         global = true,
@@ -145,9 +145,10 @@ struct Cli {
     )]
     moe_expert_cache_mib: Option<u64>,
     /// Host-RAM routed-expert LRU cache budget in MiB for the `mimo2` and `deepseek_v41` GPU
-    /// backends (`mimo2`: `None` uses `min(32 GiB, physical RAM / 8)`; `deepseek_v41`: `None` uses 57344 MiB).
-    /// `Some(0)` disables the host heap tier; explicit positive values must fit at least
-    /// one packed expert slot.
+    /// backends. Omitted derives a safe default from physical RAM (`mimo2`: min(32 GiB, RAM/8);
+    /// `deepseek_v41`: min(57344 MiB, RAM/2); both fall back to 8192 MiB when RAM is unknown);
+    /// `Some(0)` disables the host heap tier; explicit positive values (up to 1 TiB) are an
+    /// opt-in override and must fit at least one packed expert slot.
     #[arg(
         long = "host-expert-cache-mib",
         global = true,
@@ -232,15 +233,15 @@ struct Cli {
         value_name = "MIB"
     )]
     engram_cache_mib: u64,
-    /// DeepSeek-V4.1 routed-expert cache budget in MiB. With the wgpu hybrid backend this is the host-RAM expert LRU budget (0 disables it; omitted uses 57344); the CPU backend records the budget only (experts are read via direct mmap demand paging).
+    /// DeepSeek-V4.1 routed-expert cache budget in MiB. CPU backend: recorded/reported (default 57344 MiB; experts are read via direct mmap demand paging). wgpu hybrid backend: optional override for the host-RAM expert LRU budget (same as --host-expert-cache-mib, which takes precedence; 0 disables it; omitted uses the RAM-aware default).
     #[arg(
         long = "expert-cache-mib",
         global = true,
         env = "LOKI_EXPERT_CACHE_MIB",
-        default_value_t = loki::engine::DEFAULT_DEEPSEEK_V41_EXPERT_CACHE_MIB,
+        value_parser = parse_moe_expert_cache_mib,
         value_name = "MIB"
     )]
-    expert_cache_mib: u64,
+    expert_cache_mib: Option<u64>,
     /// DeepSeek-V4.1 prefill chunk size in tokens.
     #[arg(
         long = "prefill-chunk",
@@ -448,7 +449,7 @@ struct RuntimeFlags {
     deepseek_engram_table: Option<PathBuf>,
     deepseek_no_engram: bool,
     deepseek_engram_cache_mib: u64,
-    deepseek_expert_cache_mib: u64,
+    deepseek_expert_cache_mib: Option<u64>,
     deepseek_prefill_chunk: usize,
     deepseek_expert_io_threads: usize,
 }
@@ -496,7 +497,7 @@ impl RuntimeFlags {
         loki::engine::DeepSeekLoadExtras {
             engram_table,
             engram_cache_mib: Some(self.deepseek_engram_cache_mib),
-            expert_cache_mib: Some(self.deepseek_expert_cache_mib),
+            expert_cache_mib: self.deepseek_expert_cache_mib,
             no_engram,
             prefill_chunk: Some(self.deepseek_prefill_chunk),
             expert_io_threads: Some(self.deepseek_expert_io_threads),
@@ -2675,7 +2676,7 @@ mod tests {
             deepseek_engram_table: None,
             deepseek_no_engram: false,
             deepseek_engram_cache_mib: 64,
-            deepseek_expert_cache_mib: 1024,
+            deepseek_expert_cache_mib: Some(1024),
             deepseek_prefill_chunk: 128,
             deepseek_expert_io_threads: 4,
         }
@@ -2843,7 +2844,7 @@ mod tests {
         );
         assert!(cli.no_engram);
         assert_eq!(cli.engram_cache_mib, 64);
-        assert_eq!(cli.expert_cache_mib, 1024);
+        assert_eq!(cli.expert_cache_mib, Some(1024));
         assert_eq!(cli.prefill_chunk, 128);
         assert_eq!(cli.expert_io_threads, 4);
 
@@ -2852,7 +2853,7 @@ mod tests {
         assert_eq!(defaults.engram_table, None);
         assert!(!defaults.no_engram);
         assert_eq!(defaults.engram_cache_mib, 2048);
-        assert_eq!(defaults.expert_cache_mib, 57_344);
+        assert_eq!(defaults.expert_cache_mib, None);
         assert_eq!(defaults.prefill_chunk, 512);
         assert_eq!(defaults.expert_io_threads, 8);
     }
