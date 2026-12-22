@@ -24,7 +24,7 @@ to the previous release ([`QWEN4EXP_CPU.md`](QWEN4EXP_CPU.md)).
 | QSA sparse attention layer | Yes | - | concatenated `q|k|v` and `indexer q|k` GEMVs/GEMMs, q/k RMSNorm + partial RoPE + sigmoid gate (batched across prefill tokens), indexer q norm/RoPE, indexer block pooling, indexer block scoring, f32-KV attention with gate (batched across prefill tokens), output GEMV/GEMM |
 | Indexer top-k block selection / attended positions | Yes | - | `indexer_select_attended` radix-selects the top `budget_blocks` scores with lower-index tie-breaking and emits the ascending attended-position list on the GPU; no score readback. Dense context uses direct positions with no list write |
 | Hyper-connection FFN read | Yes | - | same fused kernels as the attention read |
-| MoE router logits + softmax/top-k | Yes | index staging | router GEMV/GEMM on GPU; `moe_route_select` computes softmax, top-k (ties prefer lower expert indices) and renormalized weights on GPU; only the compact top-k **indices** (`8 u32` per layer for decode, `chunk * 8` for batched prefill) are read back to drive cache staging |
+| MoE router logits + softmax/top-k | Yes | index staging | router GEMV/GEMM on GPU; `moe_route_select` computes softmax, top-k (total-order keys; ties prefer lower expert indices) and renormalized weights on GPU, flags non-finite logits (host rejects with `EngineError::Inference`), and only the compact top-k **indices + 1 flag word** (`9 u32` per layer for decode, `chunk * 9` for batched prefill) are read back to drive cache staging |
 | Shared expert | Yes | - | concatenated gate+up rank-batched kernel (one dispatch for all prefill chunk tokens), batched down GEMV/GEMM, batched score dot, combined in the fused combine/write/norm kernel |
 | Routed experts (top-8, 256/layer) | Yes | - | raw Q4_K / Q5_K / Q6_K / Q8_0 (or F32 in synthetic fixtures) rank-batched `gate_up` + `down` GEMVs over the active-expert buffer; batched prefill stages all chunk tokens' ranks into the prefill active buffer and runs one rank-batched `gate_up`/`down` using (token, rank-in-token) strides |
 | Expert cache lookup / upload | - | Yes | LRU slot choice and host-slice extraction from the mmap; misses copy host slices into the active/batched buffer and mirror GPU-side into the cache slot; hits are GPU copies from the cache slot into the active/batched buffer |
@@ -40,7 +40,7 @@ split, and `ModelInfo.qwen4exp.gpu` reports the layout and both operation lists.
 Reported by `loki info` / `ModelInfo.qwen4exp.gpu` (`Qwen4ExpGpuLayout` in
 `qwen4exp/config.rs`) and summarized in the backend label
 `gpu (qwen4exp hybrid: <adapter> <api>; dense X GiB + expert cache N slots/Y GiB
-in VRAM, PLE table/routing on CPU)`:
+in VRAM, PLE table gather on CPU; GPU routing)`:
 
 | Tier | Contents | Measured on the reference checkpoint |
 |---|---|---|
@@ -49,7 +49,7 @@ in VRAM, PLE table/routing on CPU)`:
 | VRAM - active experts | per-slot-tile staging buffer for the current layer's top-8 (single-token path; one buffer so rank-batched kernels read one binding) | 18.4 MB (`top_k * slot_bytes`, reported as `active_expert_bytes`) |
 | VRAM - batched prefill experts | per-slot staging buffer for `PREFILL_CHUNK_TOKENS (8) * top_k` expert slices, so a batched prefill chunk stages and executes a whole layer's routed experts in one submission | 147.3 MB (`8 * top_k * slot_bytes`, reported as `batch_active_expert_bytes`) |
 | VRAM - per-slot state | f32 GDN conv+delta state (2.09 MiB/layer x 30), f32 sparse KV cache + pooled indexer rows + tails, PLE conv history | 83.73 MiB at capacity 512 (63.09 MiB fixed + ~20.63 MiB sparse KV/indexer), same accounting as CPU (`state_bytes`) and reported as `state_vram_bytes_per_slot` |
-| VRAM - scratch/uniform/readback | 8-token activation+logits scratch arena (`PREFILL_CHUNK_TOKENS` token slots for batched prefill), per-runner compact router-index readback (`max(top_k * 8, 4)` words) and logits readback (`n_vocab`), 32 MiB dynamic-uniform arena, bind-group cache | scratch arena reported as `scratch_vram_bytes_per_slot` (single-token layout multiplied by 8); readback is now ~1 MiB dominated by logits (the old full-`n_expert` router and indexer-score readbacks were removed); per-runner bind groups are purged when a runner is dropped |
+| VRAM - scratch/uniform/readback | 8-token activation+logits scratch arena (`PREFILL_CHUNK_TOKENS` token slots for batched prefill), per-runner compact router-index readback (`max((top_k + 1) * 8, 4)` words) and logits readback (`n_vocab`), 32 MiB dynamic-uniform arena, bind-group cache | scratch arena reported as `scratch_vram_bytes_per_slot` (single-token layout multiplied by 8); readback is now ~1 MiB dominated by logits (the old full-`n_expert` router and indexer-score readbacks were removed); per-runner bind groups are purged when a runner is dropped |
 | Host RAM / mmap | routed expert weights (all 256 experts x 40 layers) | **19.08 GiB** checkpoint bytes, streamed on cache misses |
 | Host RAM / mmap | PLE n-gram table | **14.08 GB** (Q5_0 in this GGUF; Q8_0 from legacy v3 containers) |
 | Host | expert cache LRU, compact index readback, sampling, logits readback | negligible |
@@ -167,8 +167,12 @@ min(context, 8192) fits easily). `Qwen4ExpGpuLayout` reports
   `sigmoid` (HC up), with a row-split epilogue mode that lets one GEMV produce
   both the low-rank rows (`silu(x/streams)`) and the trailing raw injection rows
   of `hc_*_down_inject`; `hc_up_mix_*` fuses the up GEMV + sigmoid + stream mix
-  with 8-lane per-stream segments and the same reduction tree as the single-row
-  GEMV; `hc_write_norm` fuses the hyper-connection write with the next grouped
+  with an 8-lane per-stream segmented reduction (4/2/1 tree, block partition
+  `b=sub; b+=8`) instead of the single-row GEMV's 32-lane 16/8/4/2/1 tree
+  (`b=lane; b+=32`): mathematically equivalent up to f32 summation order; it
+  gives identical values on the real lowrank=256/Q8_0 shape (8 blocks) and tiny
+  fixtures (synthetic tests report 0.000000 diff) but is not guaranteed
+  bit-identical to the previous release/CPU for arbitrary lowrank widths; `hc_write_norm` fuses the hyper-connection write with the next grouped
   RMS norm; `moe_combine_hc_norm` fuses MoE combine + FFN hyper-connection write
   + next grouped RMS norm. The GDN recurrence computes its decay/beta gates
   inline from the `beta_alpha` rows; the combined q/k L2 norm handles both head
@@ -207,16 +211,26 @@ min(context, 8192) fits easily). `Qwen4ExpGpuLayout` reports
   by monotonic stamp. Hits copy the slot into the active/batched buffer on the
   GPU; misses write the mmap slice into the active/batched buffer (host-to-VRAM)
   and mirror it into the cache slot with a GPU copy. The active/batched buffer
-  is bound as a single weight buffer for the rank-batched expert kernels.
+  is bound as a single weight buffer for the rank-batched expert kernels. Host
+  slice validation happens before any cache entry is acquired, and the shared
+  `cache` mutex is held through encoding **and** `queue.submit` so residency
+  metadata/eviction order is serialized with the GPU copy commands across slots
+  sharing one `Qwen4ExpGpuShared`; if staging or submit fails, the cache
+  residency metadata is invalidated so a retry cannot mistake a partially
+  populated slot for a hit.
 - **Numerics**: f32 activations and f32 accumulation on the GPU; Q8_0/K-quant
   weights are decoded inline with the same GGML block layouts as the CPU kernels
   (`moe_raw_*.wgsl` / `quant.rs`). Parallel reduction order differs from CPU
-  float summation, so synthetic parity tests use tolerances (first-token max abs
-  logit diff ~4e-8 on the tiny fixture; the synthetic GPU tests report
-  `0.000000` for forward and batched-prefill parity due to matching reduction
-  trees); greedy real-checkpoint runs matched CPU token-for-token on France and
-  the 16-token Eiffel prompt (including the near-tie token 16 " designed"). GPU
-  runs are bit-deterministic across fresh runners.
+  float summation, so synthetic parity tests use tolerances where needed; the
+  F32/quantized synthetic GPU tests and the batched-prefill parity test currently
+  measure `0.000000` max abs logit diff (the batched test asserts exact equality
+  and the tiny F32 test asserts `< 2e-3`, the quantized test `< 5e-3`); the GPU
+  route-selection unit test asserts exact top-k indices and weights within
+  `2e-5` against CPU `moe_route`, and the indexer-selection unit test asserts
+  exact positions against CPU for ties/tails/bounds. Greedy real-checkpoint runs
+  matched CPU token-for-token on France and the 16-token Eiffel prompt
+  (including the near-tie token 16 " designed"). GPU runs are bit-deterministic
+  across fresh runners.
 - **Rewind/reset/error rollback**: mirrors the CPU runner semantics (reset
   zeroes GDN state, indexer tails and PLE conv history on the GPU; rewind
   replays the retained token prefix on the GPU; invalid positions error; replay
@@ -241,14 +255,26 @@ min(context, 8192) fits easily). `Qwen4ExpGpuLayout` reports
   (6 slots < 8 keys). Asserts CPU-vs-GPU logits parity across 8 varied tokens
   (max abs diff 0.000000), hits+misses accounting, uploads (miss path),
   evictions/reloads (unit-tested LRU), exact cache allocation and that dropping
-  the runner purges its cached bind groups. Its 8-token trajectory also
-  exercises GPU-side indexer selection past the tiny synthetic budget
-  (`indexer_budget=4`, ratio 2) with bit-exact CPU parity.
+  the runner purges its cached bind groups. Its 8-token trajectory exercises the
+  GPU-side indexer selection past the tiny synthetic budget (`indexer_budget=4`,
+  ratio 2) with measured `0.000000` logit diff within the test's `5e-3`
+  tolerance; the direct kernel unit test asserts exact positions.
 - `qwen4exp_synthetic_gpu_batched_prefill_parity`: quantized synthetic fixture
   checks `layout.batch_active_expert_bytes == PREFILL_CHUNK_TOKENS *
   active_expert_bytes`, prefills 8 tokens (5-token batched dense chunk + 3-token
-  sequential sparse fallback), asserts bit-exact logits/argmax vs
-  token-by-token decode and continued decode parity after the chunked prefill.
+  sequential sparse fallback) with exact logits/argmax equality vs
+  token-by-token decode and continued decode parity; an 8-token full dense chunk
+  and an 11-token multi-chunk prompt with `start_pos > 0` are also asserted
+  exactly; readback-failure rollback, injected staging-failure cache
+  invalidation, `Batch::submit` error-state clearing, and two concurrent runner
+  slots sharing one 6-slot cache (forced evictions) matching an isolated
+  reference exactly are covered in the same test.
+- GPU kernel unit tests in `qwen4exp/gpu.rs` (skip cleanly without an adapter):
+  `gpu_route_select_matches_cpu_semantics_on_ties_extremes_and_nonfinite`
+  (ties, all-zero, extreme negative finite logits, NaN/+inf rejection flag) and
+  `gpu_indexer_select_matches_cpu_on_ties_tails_and_bounds` (radix top-k ties,
+  tails, ratios and bounds against CPU `select_indexer_blocks` +
+  `indexer_attended_positions`).
 - `qwen4exp_synthetic_gpu_budget_capacity_and_bounds`: rejects budgets below
   fixed+arena+state+scratch, explicit caches over the leftover VRAM, and
   capacities over adapter buffer limits; verifies a tight valid budget reports
@@ -287,8 +313,9 @@ upload: **3.0-4.4 s** (dense
 2.89 GiB + 8.00 GiB cache / 3731 slots + 8-token scratch + batched expert
 buffer). Measurements below are two alternating warm-OS-cache runs of this
 build and two of the master `e09a119` build in the same session (the workstation
-had variable background load, so use the same-session before/after pairs rather
-than absolute times; one Eiffel decode run with a contended GPU was excluded).
+had variable background load, so use the same-session before/after ranges; the
+second new-build Eiffel decode run saw GPU contention and is listed explicitly
+rather than omitted).
 
 | Workload | This build | Baseline `e09a119` | Change |
 |---|---|---|---|
@@ -296,8 +323,8 @@ than absolute times; one Eiffel decode run with a contended GPU was excluded).
 | France prompt warm (same prompt re-prefill, batched chunks) | **597-600 ms (58.3-58.6 tok/s)** | 874-890 ms (39.3-40.0 tok/s) | **~32% faster** |
 | France decode token (warm cache) | **26.6-27.0 ms (37.1-37.6 tok/s)** | 28.5-30.0 ms (33.3-35.1 tok/s) | ~7-9% faster |
 | Eiffel prompt (33 tok) prefill (warm prefix from France run) | 1,346-1,442 ms (22.9-24.5 tok/s) | 1,743-1,777 ms (18.6-18.9 tok/s) | ~22% faster |
-| Eiffel 16-token decode | 777 ms (20.6 tok/s; one run 776.6 ms) | 766-785 ms (20.4-20.9 tok/s) | ~unchanged (miss/upload-bound) |
-| Eiffel total (16 tokens + prompt) | 2.12 s wall (one run; slow run 2.56 s) | 2.51-2.56 s wall | ~15-17% faster |
+| Eiffel 16-token decode | 776.6 ms (20.6 tok/s) uncontended; 1,119.9 ms (14.3 tok/s) contended | 765.8-784.5 ms (20.4-20.9 tok/s) | ~unchanged / overlapping (miss/upload-bound) |
+| Eiffel total (16 tokens + prompt) | 2.12-2.56 s wall (contended second run 2.56 s) | 2.51-2.56 s wall | overlapping ranges; no robust total-time gain |
 
 Outputs: France greedy `[57590]` -> `"Paris"` with stop on 248,046; Eiffel
 16 tokens identical GPU vs CPU: `[760, 242476, 300, 21262, 12965, 383, 279,
@@ -312,8 +339,11 @@ Honest reading of these numbers: what changed measurably is the **prompt
 path** (batched prefill: ~32% faster warm France prefill, ~22% faster Eiffel
 prefill, ~10% faster cold France prefill) and a modest **warm decode** gain
 (~7-9%, 35 -> 37 tok/s on France) from GPU routing, compact readbacks and
-dispatch fusion; Eiffel decode is dominated by cache misses/host uploads and is
-essentially unchanged. Warm France decode is now **~37 tok/s** (27 ms/token)
+dispatch fusion; Eiffel decode is dominated by cache misses/host uploads and
+overlaps the baseline (one contended run observed 1,119.9 ms / 14.3 tok/s).
+Eiffel total wall time also overlaps the baseline (2.12 s uncontended vs
+2.51-2.56 s baseline, but 2.56 s in the contended run), so no total-time speedup
+is claimed. Warm France decode is now **~37 tok/s** (27 ms/token)
 versus ~8-10 tok/s CPU. The 40-100 tok/s full-stack target is still **not
 reached**: on cache-hit tokens the remaining time is GPU expert staging copies
 plus raw-quant expert GEMV, the per-layer router-index readback drain, and
@@ -343,12 +373,13 @@ runs; expect variation with GPU clocks and with other processes sharing the GPU.
   across tokens (a repeated expert is still staged/read once per token), and
   PLE table gathers stay on the CPU. Grouped/deduplicated expert execution and
   larger chunks are the next prefill wins.
-- **Dispatch count / host overhead**: the decode path dropped from ~1,000 to
-  ~790 compute dispatches per token via kernel fusion and GPU routing/indexer
-  selection (single-token decode) and to ~one main + one routed batch per layer
-  per prefill chunk; a still-significant number of small dispatches and host
-  encodes remain (~6-7 ms/token order), and raw Q8_0/K-quant GEMV decoding is
-  not vectorized/repacked (byte extraction per block).
+- **Dispatch count / host overhead**: kernel fusion and GPU routing/indexer
+  selection remove separate hc_mix/inject/combine/HC-write/norm and indexer
+  selection dispatches (single-token decode) and batched prefill uses ~one main +
+  one routed batch per layer per chunk; a still-significant number of small
+  dispatches and host encodes remain, and raw Q8_0/K-quant GEMV decoding is not
+  vectorized/repacked (byte extraction per block). The earlier draft's exact
+  "~790 dispatches/token" figure was an unmeasured estimate and is removed.
 - **PLE host path**: row hashing/table gather still runs on the CPU over the
   14.08 GB mmap table; the GPU runner now reuses row/embedding scratch buffers,
   but SIMD dequant, prefetching and overlap with GPU compute remain open.

@@ -1095,7 +1095,8 @@ fn qwen4exp_synthetic_gpu_batched_prefill_parity() {
     }
     let diff = max_abs_diff(&logits, sequential.logits());
     eprintln!("qwen4exp batched prefill max abs logit diff = {diff:.6}");
-    assert!(diff < 1e-6, "batched prefill differs by {diff}");
+    assert_eq!(diff, 0.0, "batched prefill differs by {diff}");
+    assert_eq!(logits, sequential.logits());
     assert_eq!(argmax(&logits), argmax(sequential.logits()));
     assert_eq!(batched.position(), tokens.len());
     assert_eq!(batched.tokens(), &tokens);
@@ -1103,10 +1104,103 @@ fn qwen4exp_synthetic_gpu_batched_prefill_parity() {
     batched.forward_token(11, tokens.len()).unwrap();
     sequential.forward_token(11, tokens.len()).unwrap();
     let decode_diff = max_abs_diff(batched.logits(), sequential.logits());
-    assert!(
-        decode_diff < 1e-6,
+    assert_eq!(
+        decode_diff, 0.0,
         "post-prefill decode differs by {decode_diff}"
     );
+    assert_eq!(batched.logits(), sequential.logits());
+
+    // Full 8-token dense chunk and multi-chunk prompts with start_pos > 0.
+    let mut dense_cfg = cfg.clone();
+    dense_cfg.indexer_budget = 64;
+    let dense_shared =
+        Qwen4ExpGpuShared::new(Arc::clone(&gguf), dense_cfg.clone(), 16, 1, None, Some(2)).unwrap();
+    let eight = [5u32, 17, 23, 41, 7, 19, 31, 3];
+    let mut chunked = Qwen4ExpGpuRunner::from_shared(Arc::clone(&dense_shared), 16).unwrap();
+    let chunk_logits = chunked
+        .prefill_batch(&eight, 0, true)
+        .unwrap()
+        .expect("8-token chunk logits");
+    let mut sequential8 = Qwen4ExpGpuRunner::from_shared(Arc::clone(&dense_shared), 16).unwrap();
+    for (i, &token) in eight.iter().enumerate() {
+        sequential8.forward_token(token, i).unwrap();
+    }
+    assert_eq!(chunk_logits, sequential8.logits());
+
+    let eleven = [5u32, 17, 23, 41, 7, 19, 31, 3, 11, 29, 13];
+    let mut multi = Qwen4ExpGpuRunner::from_shared(Arc::clone(&dense_shared), 16).unwrap();
+    multi.prefill_batch(&eleven[..3], 0, false).unwrap();
+    let multi_logits = multi
+        .prefill_batch(&eleven[3..], 3, true)
+        .unwrap()
+        .expect("multi-chunk final logits");
+    let mut sequential11 = Qwen4ExpGpuRunner::from_shared(Arc::clone(&dense_shared), 16).unwrap();
+    for (i, &token) in eleven.iter().enumerate() {
+        sequential11.forward_token(token, i).unwrap();
+    }
+    assert_eq!(multi_logits, sequential11.logits());
+    assert_eq!(multi.position(), eleven.len());
+
+    // Diagnostics + rollback: a readback failure during a batched chunk resets
+    // the slot; a staging failure after cache acquire invalidates the shared
+    // cache so a retry cannot treat unpopulated slots as hits.
+    let mut rollback = Qwen4ExpGpuRunner::from_shared(Arc::clone(&shared), 12).unwrap();
+    rollback.forward_token(5, 0).unwrap();
+    rollback.debug_arm_readback_failure();
+    assert!(rollback.prefill_batch(&[17, 23], 1, false).is_err());
+    assert_eq!(rollback.position(), 0);
+    assert!(rollback.tokens().is_empty());
+    let retry_logits = rollback
+        .prefill_batch(&[5, 17, 23, 41], 0, true)
+        .unwrap()
+        .expect("retry logits");
+    let mut fresh = Qwen4ExpGpuRunner::from_shared(Arc::clone(&shared), 12).unwrap();
+    for (i, &token) in [5u32, 17, 23, 41].iter().enumerate() {
+        fresh.forward_token(token, i).unwrap();
+    }
+    assert_eq!(retry_logits, fresh.logits());
+
+    let mut staging = Qwen4ExpGpuRunner::from_shared(Arc::clone(&shared), 12).unwrap();
+    staging.debug_arm_staging_failure();
+    assert!(staging.forward_token(5, 0).is_err());
+    assert_eq!(staging.position(), 0);
+    let after_staging = staging.forward_token(5, 0).unwrap().to_vec();
+    let mut fresh_staging = Qwen4ExpGpuRunner::from_shared(Arc::clone(&shared), 12).unwrap();
+    let expected = fresh_staging.forward_token(5, 0).unwrap().to_vec();
+    assert_eq!(after_staging, expected);
+    assert!(staging.debug_batch_error_clears_pending().unwrap());
+
+    // Two slots sharing one cache (6 slots < 8 expert keys, so evictions are
+    // forced) staging/evicting concurrently must still produce the same logits
+    // as an isolated reference: the cache lock is held through batch submit.
+    let seq = [5u32, 17, 23, 41, 7, 19, 31, 3];
+    let reference_shared =
+        Qwen4ExpGpuShared::new(Arc::clone(&gguf), cfg.clone(), 12, 1, None, Some(2)).unwrap();
+    let mut reference = Qwen4ExpGpuRunner::from_shared(Arc::clone(&reference_shared), 12).unwrap();
+    for (i, &token) in seq.iter().enumerate() {
+        reference.forward_token(token, i).unwrap();
+    }
+    let expected = reference.logits().to_vec();
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let shared_slot = Arc::clone(&shared);
+        let seq = seq;
+        handles.push(std::thread::spawn(move || {
+            let mut runner = Qwen4ExpGpuRunner::from_shared(shared_slot, 12).unwrap();
+            for (i, &token) in seq.iter().enumerate() {
+                runner.forward_token(token, i).unwrap();
+            }
+            runner.logits().to_vec()
+        }));
+    }
+    for handle in handles {
+        let got = handle.join().expect("slot thread must not panic");
+        let diff = max_abs_diff(&got, &expected);
+        assert_eq!(
+            diff, 0.0,
+            "concurrent two-slot cache logits differ by {diff}"
+        );
+    }
 }
 
 #[cfg(feature = "gpu")]

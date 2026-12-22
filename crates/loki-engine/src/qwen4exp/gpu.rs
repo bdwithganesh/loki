@@ -6,13 +6,16 @@
 //!   indexer q/k projections, PLE key/value projections, shared expert,
 //!   router logits and the output head), RMS/L2 norms, partial RoPE,
 //!   hyper-connection mixing/write, GDN depthwise convolution and gated
-//!   delta-rule recurrence, QSA attention and indexer scoring/pooling, PLE
-//!   gating/convolution/injection, SiLU/gating/epilogues, and routed MoE
-//!   experts through VRAM-cached raw Q4_K/Q5_K/Q6_K/Q8_0/F32 weights.
+//!   delta-rule recurrence, QSA attention and indexer scoring/pooling/top-k
+//!   block selection/attended-position construction, router softmax/top-k
+//!   selection and weight renormalization, batched dense GEMMs and batched
+//!   chunk kernels for prompt prefill, PLE gating/convolution/injection,
+//!   SiLU/gating/epilogues, and routed MoE experts through VRAM-cached raw
+//!   Q4_K/Q5_K/Q6_K/Q8_0/F32 weights.
 //! - On the CPU (host orchestrated): the 14 GiB PLE n-gram table row gather
-//!   (`lookup_rows` on the mmap), n-gram id hashing, router softmax/top-k
-//!   selection, indexer top-k block selection and attended-position list
-//!   construction, expert-cache LRU/upload decisions and the logits readback.
+//!   (`lookup_rows` on the mmap), n-gram id hashing, compact router-index
+//!   readback driving expert-cache LRU/upload staging decisions, and the
+//!   final logits readback.
 //!
 //! The GPU never allocates expert tensors for every layer in VRAM: routed
 //! experts live in the host mmap and move into an LRU-managed VRAM slot on a
@@ -547,6 +550,20 @@ impl ExpertCache {
         self.map.insert(key, slot);
         self.stamps[slot] = tick;
         (slot, false)
+    }
+
+    /// Drop all residency metadata after a failed staging/submit so a retry
+    /// cannot treat a partially populated slot as a cache hit. Allocation and
+    /// cumulative counters are kept.
+    fn invalidate(&mut self) {
+        for key in self.keys.iter_mut() {
+            *key = None;
+        }
+        for stamp in self.stamps.iter_mut() {
+            *stamp = 0;
+        }
+        self.map.clear();
+        self.tick = 0;
     }
 }
 
@@ -1127,6 +1144,11 @@ impl<'a> Batch<'a> {
 
     fn submit(&mut self) -> Result<(), EngineError> {
         if let Some(error) = self.error.take() {
+            // Leave the batch clean and reusable after a failed submit: stale
+            // records/uniform words must not be encoded with a later submit.
+            self.records.clear();
+            self.uniform.clear();
+            self.base = self.shared.reserve_uniform_region();
             return Err(EngineError::Inference(error));
         }
         if !self.records.is_empty() {
@@ -1402,7 +1424,7 @@ fn validate_gpu_capacity(
         }
     }
     let max_blocks = blocks as usize;
-    let router_rb_bytes = (cfg.n_expert_used.max(1) * PREFILL_CHUNK_TOKENS).max(4) as u64 * 4;
+    let router_rb_bytes = ((cfg.n_expert_used.max(1) + 1) * PREFILL_CHUNK_TOKENS).max(4) as u64 * 4;
     let logits_rb_bytes = cfg.n_vocab.max(4) as u64 * 4;
     for (label, bytes) in [
         ("router readback buffer", router_rb_bytes),
@@ -2398,7 +2420,7 @@ fn build_scratch(cfg: &Qwen4ExpConfig, capacity: usize) -> Result<ScratchOffsets
     let attn_out = alloc!(qdim);
     let router_logits = alloc!(cfg.n_expert);
     let top_k = cfg.n_expert_used.max(1);
-    let top_idx = alloc!(top_k);
+    let top_idx = alloc!(top_k + 1);
     let sh_h = alloc!(cfg.n_ff_shared);
     let sh_down = alloc!(hidden);
     let dot = alloc!(1);
@@ -2414,7 +2436,7 @@ fn build_scratch(cfg: &Qwen4ExpConfig, capacity: usize) -> Result<ScratchOffsets
     let logits = alloc!(cfg.n_vocab);
     // Contiguous top-k index slots for one batched prefill chunk (one row per
     // token); live in the base token slot and are not shifted per token.
-    let batch_route_idx = alloc!(PREFILL_CHUNK_TOKENS * top_k);
+    let batch_route_idx = alloc!(PREFILL_CHUNK_TOKENS * (top_k + 1));
     Ok(ScratchOffsets {
         stack,
         mixed,
@@ -2484,6 +2506,7 @@ pub struct Qwen4ExpGpuRunner {
     so: ScratchOffsets,
     max_blocks: usize,
     fail_next_readback: Cell<bool>,
+    fail_next_staging: Cell<bool>,
 }
 
 impl Drop for Qwen4ExpGpuRunner {
@@ -2558,7 +2581,7 @@ impl Qwen4ExpGpuRunner {
         let router_rb = readback_buffer(
             device,
             "loki-qwen4-router-rb",
-            (cfg.n_expert_used.max(1) * PREFILL_CHUNK_TOKENS).max(4),
+            ((cfg.n_expert_used.max(1) + 1) * PREFILL_CHUNK_TOKENS).max(4),
         );
         let logits_rb = readback_buffer(device, "loki-qwen4-logits-rb", cfg.n_vocab);
         let _ = device.poll(wgpu::Maintain::Wait);
@@ -2602,6 +2625,7 @@ impl Qwen4ExpGpuRunner {
             so,
             max_blocks,
             fail_next_readback: Cell::new(false),
+            fail_next_staging: Cell::new(false),
         };
         if let Err(error) = runner.reset_state_gpu() {
             return Err(error);
@@ -2798,6 +2822,43 @@ impl Qwen4ExpGpuRunner {
     #[doc(hidden)]
     pub fn debug_arm_readback_failure(&mut self) {
         self.fail_next_readback.set(true);
+    }
+
+    /// Diagnostics hook: force the next expert staging pass to fail after it
+    /// has acquired cache slots so callers can verify cache invalidation.
+    #[doc(hidden)]
+    pub fn debug_arm_staging_failure(&mut self) {
+        self.fail_next_staging.set(true);
+    }
+
+    /// Diagnostics hook: verify a failed `Batch::submit` clears pending records
+    /// and uniform bytes and leaves the batch reusable.
+    #[doc(hidden)]
+    pub fn debug_batch_error_clears_pending(&self) -> Result<bool, EngineError> {
+        let shared = Arc::clone(&self.shared);
+        let mut batch = Batch::new(&shared, self.gpu_id);
+        let d = &shared.dummy;
+        let p = OpParams::new().n(1).off(0, 0);
+        batch.ops("zero_f32", p, [&self.scratch, d, d, d, d, d, d, d], (1, 1));
+        // Q4K is not a dense GEMV kind; this records a batch error.
+        batch.gemv_epi(
+            GemvKind::Q4K,
+            &shared.dummy,
+            1,
+            1,
+            0,
+            &self.scratch,
+            0,
+            &self.scratch,
+            0,
+            0,
+            0.0,
+        );
+        let failed = batch.submit().is_err();
+        let clean = batch.records.is_empty() && batch.uniform.is_empty() && batch.error.is_none();
+        // A second submit must succeed with no stale records.
+        let reusable = batch.submit().is_ok();
+        Ok(failed && clean && reusable)
     }
 
     /// Map an already-queued copy into a readback buffer, wait for the GPU
@@ -3694,8 +3755,13 @@ impl Qwen4ExpGpuRunner {
                 so.dot,
             );
             batch.submit()?;
-            let top_idx_words = self.read_u32(scratch, so.top_idx, top_k, &self.router_rb)?;
-            let top_idx: Vec<usize> = top_idx_words.iter().map(|&v| v as usize).collect();
+            let top_idx_words = self.read_u32(scratch, so.top_idx, top_k + 1, &self.router_rb)?;
+            if top_idx_words[top_k] != 0 {
+                return Err(EngineError::Inference(
+                    "qwen4exp gpu: non-finite router logits".into(),
+                ));
+            }
+            let top_idx: Vec<usize> = top_idx_words[..top_k].iter().map(|&v| v as usize).collect();
             for &expert in &top_idx {
                 if expert >= cfg.n_expert {
                     return Err(EngineError::Inference(format!(
@@ -3717,21 +3783,14 @@ impl Qwen4ExpGpuRunner {
             let gate_word_off = (gate_off / 4) as u32;
             let up_word_off = (up_off / 4) as u32;
             let down_word_off = (down_off / 4) as u32;
-            let mut cache_guard = shared.cache.lock().map_err(|_| EngineError::LockPoisoned)?;
-            let cache = &mut *cache_guard;
-            for (rank, &expert) in top_idx.iter().enumerate() {
-                let (slot, hit) = cache.acquire(layer, expert);
-                let (chunk_idx, slot_byte) = cache.slot_location(slot);
-                let active_base = (rank as u64) * slot_bytes_u64;
-                if hit {
-                    batch.copy_buffer(
-                        &cache.chunks[chunk_idx],
-                        slot_byte,
-                        &self.active_experts,
-                        active_base,
-                        moe.slot_need as u64,
-                    );
-                } else {
+            // Validate every host slice before touching the cache so a bad
+            // slice cannot leave entries marked resident, then hold the shared
+            // cache lock through encoding AND submit: host residency metadata
+            // must stay ordered with GPU copy commands that read/write slots.
+            let expert_slices: Vec<Vec<(&[u8], usize)>> = top_idx
+                .iter()
+                .map(|&expert| -> Result<Vec<(&[u8], usize)>, EngineError> {
+                    let mut parts = Vec::with_capacity(3);
                     for (tensor, sub_off) in [
                         (&moe.gate_exps, gate_off),
                         (&moe.up_exps, up_off),
@@ -3750,86 +3809,119 @@ impl Qwen4ExpGpuRunner {
                                 tensor.name
                             ))
                         })?;
-                        shared.queue.write_buffer(
-                            &self.active_experts,
-                            active_base + sub_off as u64,
-                            slice,
-                        );
-                        cache.uploaded_bytes += slice.len() as u64;
+                        parts.push((slice, sub_off));
                     }
-                    batch.copy_buffer(
-                        &self.active_experts,
-                        active_base,
-                        &cache.chunks[chunk_idx],
-                        slot_byte,
-                        moe.slot_need as u64,
-                    );
-                }
-            }
-            drop(cache_guard);
-            // All top-k routed experts in two rank-batched dispatches.
+                    Ok(parts)
+                })
+                .collect::<Result<_, _>>()?;
             let ge = &moe.gate_exps;
             let de = &moe.down_exps;
-            batch.experts_gate_up(
-                ge.kind,
-                &self.active_experts,
-                top_k as u32,
-                ge.rows_per_expert,
-                ge.cols,
-                gate_word_off,
-                up_word_off,
-                rank_words,
-                scratch,
-                so.mixed2,
-                0,
-                scratch,
-                so.exp_h_all,
-                ge.rows_per_expert as u32,
-            );
-            batch.experts_down(
-                de.kind,
-                &self.active_experts,
-                top_k as u32,
-                de.rows_per_expert,
-                de.cols,
-                down_word_off,
-                rank_words,
-                scratch,
-                so.exp_h_all,
-                ge.rows_per_expert as u32,
-                scratch,
-                so.exp_down_tmp,
-                de.rows_per_expert as u32,
-            );
-            // Fused combine + FFN hyper-connection write + next grouped RMS
-            // norm (next layer's attention norm, or the final output norm).
             let next_norm_off = if layer + 1 < cfg.n_layer {
                 shared.layers[layer + 1].attn_hc_norm
             } else {
                 shared.out_hc_norm
             };
-            let p = OpParams::new()
-                .n(hidden)
-                .groups(streams)
-                .a(top_k as u32)
-                .off(0, so.exp_down_tmp)
-                .off(1, so.sh_down)
-                .off(2, so.dot)
-                .off(3, so.top_w)
-                .off(4, so.stack)
-                .off(5, so.xnorm)
-                .off(6, next_norm_off)
-                .off(7, so.hc_raw)
-                .f0(cfg.rms_eps);
-            batch.ops(
-                "moe_combine_hc_norm",
-                p,
-                [
-                    scratch, scratch, scratch, scratch, scratch, scratch, aux, dummy,
-                ],
-                (streams as u32, 1),
-            );
-            batch.submit()?;
+            let mut cache_guard = shared.cache.lock().map_err(|_| EngineError::LockPoisoned)?;
+            let staged_result: Result<(), EngineError> = (|| {
+                let cache = &mut *cache_guard;
+                for (rank, &expert) in top_idx.iter().enumerate() {
+                    if self.fail_next_staging.replace(false) {
+                        return Err(EngineError::Inference(
+                            "qwen4exp gpu: injected staging failure".into(),
+                        ));
+                    }
+                    let (slot, hit) = cache.acquire(layer, expert);
+                    let (chunk_idx, slot_byte) = cache.slot_location(slot);
+                    let active_base = (rank as u64) * slot_bytes_u64;
+                    if hit {
+                        batch.copy_buffer(
+                            &cache.chunks[chunk_idx],
+                            slot_byte,
+                            &self.active_experts,
+                            active_base,
+                            moe.slot_need as u64,
+                        );
+                    } else {
+                        for &(slice, sub_off) in &expert_slices[rank] {
+                            shared.queue.write_buffer(
+                                &self.active_experts,
+                                active_base + sub_off as u64,
+                                slice,
+                            );
+                            cache.uploaded_bytes += slice.len() as u64;
+                        }
+                        batch.copy_buffer(
+                            &self.active_experts,
+                            active_base,
+                            &cache.chunks[chunk_idx],
+                            slot_byte,
+                            moe.slot_need as u64,
+                        );
+                    }
+                }
+                // All top-k routed experts in two rank-batched dispatches.
+                batch.experts_gate_up(
+                    ge.kind,
+                    &self.active_experts,
+                    top_k as u32,
+                    ge.rows_per_expert,
+                    ge.cols,
+                    gate_word_off,
+                    up_word_off,
+                    rank_words,
+                    scratch,
+                    so.mixed2,
+                    0,
+                    scratch,
+                    so.exp_h_all,
+                    ge.rows_per_expert as u32,
+                );
+                batch.experts_down(
+                    de.kind,
+                    &self.active_experts,
+                    top_k as u32,
+                    de.rows_per_expert,
+                    de.cols,
+                    down_word_off,
+                    rank_words,
+                    scratch,
+                    so.exp_h_all,
+                    ge.rows_per_expert as u32,
+                    scratch,
+                    so.exp_down_tmp,
+                    de.rows_per_expert as u32,
+                );
+                // Fused combine + FFN hyper-connection write + next grouped RMS
+                // norm (next layer's attention norm, or the final output norm).
+                let p = OpParams::new()
+                    .n(hidden)
+                    .groups(streams)
+                    .a(top_k as u32)
+                    .off(0, so.exp_down_tmp)
+                    .off(1, so.sh_down)
+                    .off(2, so.dot)
+                    .off(3, so.top_w)
+                    .off(4, so.stack)
+                    .off(5, so.xnorm)
+                    .off(6, next_norm_off)
+                    .off(7, so.hc_raw)
+                    .f0(cfg.rms_eps);
+                batch.ops(
+                    "moe_combine_hc_norm",
+                    p,
+                    [
+                        scratch, scratch, scratch, scratch, scratch, scratch, aux, dummy,
+                    ],
+                    (streams as u32, 1),
+                );
+                batch.submit()?;
+                Ok(())
+            })();
+            if staged_result.is_err() {
+                cache_guard.invalidate();
+            }
+            drop(cache_guard);
+            staged_result?;
         }
 
         // Final collapse and output head. The last layer's fused FFN write
@@ -4434,12 +4526,22 @@ impl Qwen4ExpGpuRunner {
             );
             batch.submit()?;
 
-            let idx_words =
-                self.read_u32(scratch, so.batch_route_idx, m * top_k, &self.router_rb)?;
+            let idx_words = self.read_u32(
+                scratch,
+                so.batch_route_idx,
+                m * (top_k + 1),
+                &self.router_rb,
+            )?;
             let mut top_ids = vec![vec![0usize; top_k]; m];
             for t in 0..m {
+                let base = t * (top_k + 1);
+                if idx_words[base + top_k] != 0 {
+                    return Err(EngineError::Inference(
+                        "qwen4exp gpu: non-finite router logits".into(),
+                    ));
+                }
                 for r in 0..top_k {
-                    let expert = idx_words[t * top_k + r] as usize;
+                    let expert = idx_words[base + r] as usize;
                     if expert >= cfg.n_expert {
                         return Err(EngineError::Inference(format!(
                             "qwen4exp gpu: router selected expert {expert} outside 0..{}",
@@ -4466,12 +4568,50 @@ impl Qwen4ExpGpuRunner {
             // Stage all tokens' top-k experts into the batched active-expert
             // buffer and run the whole layer's routed MoE (copies, gate+up,
             // down, combine/write/norm) in one submission.
+            // Validate every slice before touching the cache, then hold the
+            // shared cache lock through encoding AND submit so residency
+            // metadata stays ordered with GPU copy commands across slots.
             let mut rb = Batch::new(&shared, self.gpu_id);
-            {
-                let mut cache_guard = shared.cache.lock().map_err(|_| EngineError::LockPoisoned)?;
+            let mut staging_plans: Vec<Vec<(&[u8], usize)>> = Vec::with_capacity(m * top_k);
+            for t in 0..m {
+                for &expert in &top_ids[t] {
+                    let mut parts = Vec::with_capacity(3);
+                    for (tensor, sub_off) in [
+                        (&moe.gate_exps, gate_off),
+                        (&moe.up_exps, up_off),
+                        (&moe.down_exps, down_off),
+                    ] {
+                        let bytes = shared.gguf.tensor_bytes(&tensor.name)?;
+                        let start = expert.checked_mul(tensor.sub_bytes).ok_or_else(|| {
+                            EngineError::Inference("expert byte offset overflow".into())
+                        })?;
+                        let end = start.checked_add(tensor.sub_bytes).ok_or_else(|| {
+                            EngineError::Inference("expert byte offset overflow".into())
+                        })?;
+                        let slice = bytes.get(start..end).ok_or_else(|| {
+                            EngineError::Inference(format!(
+                                "qwen4exp gpu: expert {expert} slice {start}..{end} out of range for '{}'",
+                                tensor.name
+                            ))
+                        })?;
+                        parts.push((slice, sub_off));
+                    }
+                    staging_plans.push(parts);
+                }
+            }
+            let ge = &moe.gate_exps;
+            let de = &moe.down_exps;
+            let ranks = (m * top_k) as u32;
+            let mut cache_guard = shared.cache.lock().map_err(|_| EngineError::LockPoisoned)?;
+            let staged_result: Result<(), EngineError> = (|| {
                 let cache = &mut *cache_guard;
                 for t in 0..m {
                     for (rank, &expert) in top_ids[t].iter().enumerate() {
+                        if self.fail_next_staging.replace(false) {
+                            return Err(EngineError::Inference(
+                                "qwen4exp gpu: injected staging failure".into(),
+                            ));
+                        }
                         let slot_index = t * top_k + rank;
                         let active_base = (slot_index as u64) * slot_bytes_u64;
                         let (slot, hit) = cache.acquire(layer, expert);
@@ -4485,25 +4625,7 @@ impl Qwen4ExpGpuRunner {
                                 moe.slot_need as u64,
                             );
                         } else {
-                            for (tensor, sub_off) in [
-                                (&moe.gate_exps, gate_off),
-                                (&moe.up_exps, up_off),
-                                (&moe.down_exps, down_off),
-                            ] {
-                                let bytes = shared.gguf.tensor_bytes(&tensor.name)?;
-                                let start =
-                                    expert.checked_mul(tensor.sub_bytes).ok_or_else(|| {
-                                        EngineError::Inference("expert byte offset overflow".into())
-                                    })?;
-                                let end = start.checked_add(tensor.sub_bytes).ok_or_else(|| {
-                                    EngineError::Inference("expert byte offset overflow".into())
-                                })?;
-                                let slice = bytes.get(start..end).ok_or_else(|| {
-                                    EngineError::Inference(format!(
-                                        "qwen4exp gpu: expert {expert} slice {start}..{end} out of range for '{}'",
-                                        tensor.name
-                                    ))
-                                })?;
+                            for &(slice, sub_off) in &staging_plans[slot_index] {
                                 shared.queue.write_buffer(
                                     &self.batch_experts,
                                     active_base + sub_off as u64,
@@ -4521,69 +4643,72 @@ impl Qwen4ExpGpuRunner {
                         }
                     }
                 }
+                rb.experts_gate_up_batched(
+                    ge.kind,
+                    &self.batch_experts,
+                    ranks,
+                    top_k as u32,
+                    ge.rows_per_expert,
+                    ge.cols,
+                    gate_word_off,
+                    up_word_off,
+                    rank_words,
+                    scratch,
+                    so.mixed2,
+                    stride,
+                    scratch,
+                    so.exp_h_all,
+                    stride,
+                    ge.rows_per_expert as u32,
+                );
+                rb.experts_down_batched(
+                    de.kind,
+                    &self.batch_experts,
+                    ranks,
+                    top_k as u32,
+                    de.rows_per_expert,
+                    de.cols,
+                    down_word_off,
+                    rank_words,
+                    scratch,
+                    so.exp_h_all,
+                    stride,
+                    ge.rows_per_expert as u32,
+                    scratch,
+                    so.exp_down_tmp,
+                    stride,
+                    de.rows_per_expert as u32,
+                );
+                let p = OpParams::new()
+                    .n(hidden)
+                    .groups(streams)
+                    .a(top_k as u32)
+                    .off(0, so.exp_down_tmp)
+                    .off(1, so.sh_down)
+                    .off(2, so.dot)
+                    .off(3, so.top_w)
+                    .off(4, so.stack)
+                    .off(5, so.xnorm)
+                    .off(6, next_norm_off)
+                    .off(7, so.hc_raw)
+                    .f0(cfg.rms_eps)
+                    .h(stride);
+                rb.ops(
+                    "moe_combine_hc_norm",
+                    p,
+                    [
+                        scratch, scratch, scratch, scratch, scratch, scratch, aux, dummy,
+                    ],
+                    (streams as u32, m as u32),
+                );
+                rb.submit()?;
+                Ok(())
+            })();
+            if staged_result.is_err() {
+                cache_guard.invalidate();
             }
-            let ge = &moe.gate_exps;
-            let de = &moe.down_exps;
-            let ranks = (m * top_k) as u32;
-            rb.experts_gate_up_batched(
-                ge.kind,
-                &self.batch_experts,
-                ranks,
-                top_k as u32,
-                ge.rows_per_expert,
-                ge.cols,
-                gate_word_off,
-                up_word_off,
-                rank_words,
-                scratch,
-                so.mixed2,
-                stride,
-                scratch,
-                so.exp_h_all,
-                stride,
-                ge.rows_per_expert as u32,
-            );
-            rb.experts_down_batched(
-                de.kind,
-                &self.batch_experts,
-                ranks,
-                top_k as u32,
-                de.rows_per_expert,
-                de.cols,
-                down_word_off,
-                rank_words,
-                scratch,
-                so.exp_h_all,
-                stride,
-                ge.rows_per_expert as u32,
-                scratch,
-                so.exp_down_tmp,
-                stride,
-                de.rows_per_expert as u32,
-            );
-            let p = OpParams::new()
-                .n(hidden)
-                .groups(streams)
-                .a(top_k as u32)
-                .off(0, so.exp_down_tmp)
-                .off(1, so.sh_down)
-                .off(2, so.dot)
-                .off(3, so.top_w)
-                .off(4, so.stack)
-                .off(5, so.xnorm)
-                .off(6, next_norm_off)
-                .off(7, so.hc_raw)
-                .f0(cfg.rms_eps)
-                .h(stride);
-            rb.ops(
-                "moe_combine_hc_norm",
-                p,
-                [
-                    scratch, scratch, scratch, scratch, scratch, scratch, aux, dummy,
-                ],
-                (streams as u32, m as u32),
-            );
-            rb.submit()?;
+            drop(cache_guard);
+            staged_result?;
         }
 
         if need_logits {
@@ -4648,6 +4773,346 @@ fn dispatch_zero(
 mod tests {
     use super::*;
     use crate::qwen4exp::config::tests::synthetic_config;
+
+    fn ops_pipeline(
+        device: &wgpu::Device,
+        entry: &'static str,
+    ) -> (wgpu::BindGroupLayout, wgpu::ComputePipeline) {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("loki-qwen4-ops-test"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/qwen4_ops.wgsl").into()),
+        });
+        let mut entries = Vec::with_capacity(9);
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        });
+        for binding in 1..=8u32 {
+            entries.push(wgpu::BindGroupLayoutEntry {
+                binding,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            });
+        }
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("loki-qwen4-ops-test-bgl"),
+            entries: &entries,
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("loki-qwen4-ops-test-layout"),
+            bind_group_layouts: &[&bgl],
+            push_constant_ranges: &[],
+        });
+        let pipe = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&layout),
+            module: &module,
+            entry_point: entry,
+            compilation_options: Default::default(),
+        });
+        (bgl, pipe)
+    }
+
+    fn read_back(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        src: &wgpu::Buffer,
+        bytes: u64,
+    ) -> Vec<u8> {
+        let rb = readback_buffer(device, "loki-qwen4-test-rb", (bytes / 4) as usize);
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("loki-qwen4-test-read"),
+        });
+        enc.copy_buffer_to_buffer(src, 0, &rb, 0, bytes);
+        queue.submit(Some(enc.finish()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        rb.slice(0..bytes)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+        let _ = device.poll(wgpu::Maintain::Wait);
+        rx.recv().unwrap().unwrap();
+        let view = rb.slice(0..bytes).get_mapped_range();
+        let out = view.to_vec();
+        drop(view);
+        rb.unmap();
+        out
+    }
+
+    fn gpu_route_select(logits: &[f32], top_k: usize) -> Option<(Vec<u32>, Vec<f32>, u32)> {
+        let (_, device, queue) = create_gpu_device().ok()?;
+        let (bgl, pipe) = ops_pipeline(&device, "moe_route_select");
+        let mut p = [0u32; 32];
+        p[0] = logits.len() as u32; // n
+        p[12] = top_k as u32; // a
+        p[4] = 0; // off0
+        p[5] = 0; // off1
+        p[6] = 0; // off2
+        let pbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("test-route-p"),
+            contents: bytemuck::cast_slice(&p),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let b0 = storage_init(&device, "test-route-logits", bytemuck::cast_slice(logits));
+        let b1 = storage_buffer(&device, "test-route-idx", ((top_k + 1) * 4) as u64);
+        let b2 = storage_buffer(&device, "test-route-w", (top_k.max(1) * 4) as u64);
+        let dummy = storage_init(&device, "test-dummy", &[0u8; 16]);
+        let entries = [
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: pbuf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: b0.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: b1.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: b2.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: dummy.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: dummy.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: dummy.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: dummy.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: dummy.as_entire_binding(),
+            },
+        ];
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("test-route-bg"),
+            layout: &bgl,
+            entries: &entries,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test-route-enc"),
+        });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("test-route-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipe);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        queue.submit(Some(enc.finish()));
+        let idx_raw = read_back(&device, &queue, &b1, ((top_k + 1) * 4) as u64);
+        let w_raw = read_back(&device, &queue, &b2, (top_k.max(1) * 4) as u64);
+        let idx: Vec<u32> = idx_raw
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let w: Vec<f32> = w_raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        Some((idx[..top_k].to_vec(), w[..top_k].to_vec(), idx[top_k]))
+    }
+
+    fn gpu_indexer_select(
+        scores: &[f32],
+        budget_blocks: usize,
+        ratio: usize,
+        tail_count: usize,
+        tail_start: u32,
+        out_words: usize,
+    ) -> Option<Vec<u32>> {
+        let (_, device, queue) = create_gpu_device().ok()?;
+        let (bgl, pipe) = ops_pipeline(&device, "indexer_select_attended");
+        let mut p = [0u32; 32];
+        p[0] = scores.len() as u32; // n
+        p[1] = budget_blocks as u32; // k
+        p[12] = ratio as u32; // a
+        p[13] = tail_count as u32; // b
+        p[14] = tail_start; // c
+        p[4] = 0;
+        p[5] = 0;
+        let pbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("test-indexer-p"),
+            contents: bytemuck::cast_slice(&p),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let b0 = storage_init(&device, "test-indexer-scores", bytemuck::cast_slice(scores));
+        let b1 = storage_buffer(&device, "test-indexer-pos", (out_words * 4) as u64);
+        let dummy = storage_init(&device, "test-dummy", &[0u8; 16]);
+        let entries = [
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: pbuf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: b0.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: b1.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: dummy.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: dummy.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: dummy.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: dummy.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: dummy.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: dummy.as_entire_binding(),
+            },
+        ];
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("test-indexer-bg"),
+            layout: &bgl,
+            entries: &entries,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test-indexer-enc"),
+        });
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("test-indexer-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&pipe);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        queue.submit(Some(enc.finish()));
+        let raw = read_back(&device, &queue, &b1, (out_words * 4) as u64);
+        Some(
+            raw.chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn gpu_route_select_matches_cpu_semantics_on_ties_extremes_and_nonfinite() {
+        use crate::qwen4exp::ops::moe_route;
+        let Some(_) = gpu_route_select(&[0.0], 1) else {
+            eprintln!("skipping gpu_route_select_matches_cpu_semantics_on_ties_extremes_and_nonfinite: no GPU adapter");
+            return;
+        };
+        let mut cases: Vec<Vec<f32>> = vec![
+            vec![0.0; 16],
+            vec![1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 0.0, 0.0],
+            (0..256)
+                .map(|i| ((i * 37 + 11) % 97) as f32 * 0.125 - 6.0)
+                .collect(),
+        ];
+        let mut extreme: Vec<f32> = vec![-1.0e35; 12];
+        extreme[7] = -0.5e35;
+        extreme[3] = -2.0e35;
+        cases.push(extreme);
+        for logits in cases {
+            let (idx, weights, flag) = gpu_route_select(&logits, 8).unwrap();
+            assert_eq!(flag, 0);
+            let mut cpu_logits = logits.clone();
+            let (cpu_idx, cpu_w) = moe_route(&mut cpu_logits, 8);
+            assert_eq!(idx, cpu_idx.iter().map(|&i| i as u32).collect::<Vec<_>>());
+            for (g, c) in weights.iter().zip(cpu_w.iter()) {
+                assert!(
+                    (g - c).abs() < 2.0e-5,
+                    "route weight mismatch GPU {g} CPU {c} (logits {logits:?})"
+                );
+            }
+        }
+        // Non-finite logits are flagged instead of producing a silent selection.
+        let bad_nan = vec![0.0, f32::NAN, 1.0, 2.0];
+        let (_, _, flag) = gpu_route_select(&bad_nan, 2).unwrap();
+        assert_eq!(flag, 1, "NaN router logits must set the non-finite flag");
+        let bad_inf = vec![0.0, f32::INFINITY, 1.0, 2.0];
+        let (_, _, flag) = gpu_route_select(&bad_inf, 2).unwrap();
+        assert_eq!(flag, 1, "+inf router logits must set the non-finite flag");
+    }
+
+    #[test]
+    fn gpu_indexer_select_matches_cpu_on_ties_tails_and_bounds() {
+        use crate::qwen4exp::ops::{indexer_attended_positions, select_indexer_blocks};
+        let Some(_) = gpu_indexer_select(&[0.0, 1.0], 1, 4, 0, 8, 8) else {
+            eprintln!(
+                "skipping gpu_indexer_select_matches_cpu_on_ties_tails_and_bounds: no GPU adapter"
+            );
+            return;
+        };
+        let cases: Vec<(Vec<f32>, usize, usize, usize)> = vec![
+            (vec![0.0; 12], 5, 4, 0),
+            ((0..20).map(|i| (i % 4) as f32).collect(), 3, 4, 2),
+            (
+                (0..64).map(|i| ((i * 29 + 5) % 17) as f32 - 8.0).collect(),
+                7,
+                3,
+                1,
+            ),
+            (
+                (0..300)
+                    .map(|i| ((i * 13 + 7) % 23) as f32 * -0.25)
+                    .collect(),
+                128,
+                4,
+                3,
+            ),
+        ];
+        for (scores, budget, ratio, tail) in cases {
+            let n = scores.len();
+            let tail_start = (n * ratio) as u32;
+            let out_len = budget * ratio + tail;
+            let gpu =
+                gpu_indexer_select(&scores, budget, ratio, tail, tail_start, out_len).unwrap();
+            let cpu_sel = select_indexer_blocks(&scores, budget);
+            let cpu_pos = indexer_attended_positions(n, tail, ratio, &cpu_sel);
+            assert_eq!(gpu.len(), out_len);
+            let gpu_pos: Vec<u32> = gpu.iter().copied().take(cpu_pos.len()).collect();
+            assert_eq!(
+                gpu_pos,
+                cpu_pos.iter().map(|&p| p as u32).collect::<Vec<_>>(),
+                "indexer selection mismatch (budget {budget}, ratio {ratio}, tail {tail})"
+            );
+            assert!(gpu_pos.windows(2).all(|w| w[0] < w[1]));
+            assert!(gpu_pos.iter().all(|&p| p < tail_start + tail as u32));
+        }
+    }
 
     #[test]
     fn expert_cache_chunk_sizes_are_exact_and_bounded() {

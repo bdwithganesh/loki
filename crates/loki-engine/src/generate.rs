@@ -2282,7 +2282,7 @@ fn qwen4exp_backends(
             )));
         }
         let label = format!(
-            "gpu (qwen4exp hybrid: {} {}; dense {:.2} GiB + expert cache {} slots/{:.2} GiB in VRAM, PLE table/routing on CPU)",
+            "gpu (qwen4exp hybrid: {} {}; dense {:.2} GiB + expert cache {} slots/{:.2} GiB in VRAM, PLE table gather on CPU; GPU routing)",
             layout.adapter,
             layout.api,
             layout.dense_vram_bytes as f64 / 1073741824.0,

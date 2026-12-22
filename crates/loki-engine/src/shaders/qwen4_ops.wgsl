@@ -795,10 +795,23 @@ fn qsa_attention(
 }
 
 // ---- MoE ----
-// B0 = router logits [n], B1 = top expert indices u32 [k], B2 = top weights f32 [k].
-// P.n = n_expert, P.a = top_k, P.off0..2. Single workgroup: softmax over all
-// experts then top-k with normalized weights (ties prefer lower expert indices),
-// matching the CPU `moe_route`. n must fit sh_f (validated in Rust).
+// Map an f32 score to an order-preserving u32 key matching Rust `f32::total_cmp`
+// (used for deterministic top-k tie/NaN ordering).
+fn f32_key(v: f32) -> u32 {
+    let b = bitcast<u32>(v);
+    if ((b >> 31u) != 0u) {
+        return b ^ 0xffffffffu;
+    }
+    return b ^ 0x80000000u;
+}
+
+// B0 = router logits [n], B1 = [k indices, 1 non-finite flag] u32 per token,
+// B2 = top weights f32 [k]. P.n = n_expert, P.a = top_k, P.off0..2, P.h = token
+// stride (0 for single token). Single workgroup per token (grid.y = token):
+// softmax over all experts then top-k with normalized weights (ties prefer
+// lower expert indices; non-finite logits set the flag so the host rejects
+// them instead of producing an undefined selection), matching CPU `moe_route`
+// for all finite inputs.
 @compute @workgroup_size(256)
 fn moe_route_select(
     @builtin(workgroup_id) wg: vec3<u32>,
@@ -807,49 +820,67 @@ fn moe_route_select(
     let n = P.n;
     let k = P.a;
     let td = wg.y * P.h;
-    let idx_base = P.off1 + wg.y * k;
+    let idx_base = P.off1 + wg.y * (k + 1u);
     let w_base = P.off2 + td;
-    var local_max: f32 = -1.0e30;
+    var local_max: f32 = bitcast<f32>(0xff800000u);
+    var local_bad: f32 = 0.0;
     for (var i: u32 = tid; i < n; i = i + 256u) {
-        local_max = max(local_max, r0(P.off0 + td + i));
+        let v = r0(P.off0 + td + i);
+        if (v > local_max) {
+            local_max = v;
+        }
+        let bits = bitcast<u32>(v);
+        if (((bits >> 23u) & 0xffu) == 0xffu) {
+            local_bad = 1.0;
+        }
     }
     let maxv = reduce_max_256(local_max, tid);
+    let any_bad = reduce_max_256(local_bad, tid);
     var local_sum: f32 = 0.0;
     for (var i: u32 = tid; i < n; i = i + 256u) {
         local_sum = local_sum + exp(r0(P.off0 + td + i) - maxv);
     }
     let sumv = reduce_sum_256(local_sum, tid);
     let inv_sum = select(0.0, 1.0 / sumv, sumv > 0.0);
-    // Unnormalized exp values are recomputed so the normalization matches the
-    // CPU softmax (multiply by 1/sum once) before top-k selection.
     for (var i: u32 = tid; i < n; i = i + 256u) {
-        sh_f[i] = exp(r0(P.off0 + td + i) - maxv) * inv_sum;
+        let e = exp(r0(P.off0 + td + i) - maxv);
+        sh_f[i] = select(e, e * inv_sum, sumv > 0.0);
     }
     workgroupBarrier();
     if (tid == 0u) {
-        var wsum: f32 = 0.0;
-        // Top-k over the shared probabilities: mark each selected slot with a
-        // sentinel (-1.0, below every probability) so the scan stays in
-        // workgroup shared memory instead of probing output buffers.
-        for (var rr: u32 = 0u; rr < k; rr = rr + 1u) {
-            var best: f32 = 0.0;
-            var best_i: u32 = n;
-            for (var i: u32 = 0u; i < n; i = i + 1u) {
-                let v = sh_f[i];
-                if (best_i == n || v > best || (v == best && i < best_i)) {
-                    best = v;
-                    best_i = i;
-                }
-            }
-            B1[idx_base + rr] = best_i;
-            w2(w_base + rr, best);
-            wsum = wsum + best;
-            sh_f[best_i] = -1.0;
-        }
-        if (wsum > 0.0) {
-            let inv = 1.0 / wsum;
+        B1[idx_base + k] = select(0u, 1u, any_bad > 0.5);
+        if (any_bad > 0.5) {
             for (var rr: u32 = 0u; rr < k; rr = rr + 1u) {
-                w2(w_base + rr, r2(w_base + rr) * inv);
+                B1[idx_base + rr] = 0u;
+                w2(w_base + rr, 0.0);
+            }
+        } else {
+            var wsum: f32 = 0.0;
+            // Top-k over the shared probabilities with total-order keys and a
+            // sentinel (-1.0, below every probability) for selected slots.
+            for (var rr: u32 = 0u; rr < k; rr = rr + 1u) {
+                var best: f32 = 0.0;
+                var best_key: u32 = 0u;
+                var best_i: u32 = n;
+                for (var i: u32 = 0u; i < n; i = i + 1u) {
+                    let v = sh_f[i];
+                    let vk = f32_key(v);
+                    if (best_i == n || vk > best_key || (vk == best_key && i < best_i)) {
+                        best = v;
+                        best_key = vk;
+                        best_i = i;
+                    }
+                }
+                B1[idx_base + rr] = best_i;
+                w2(w_base + rr, best);
+                wsum = wsum + best;
+                sh_f[best_i] = -1.0;
+            }
+            if (wsum > 0.0) {
+                let inv = 1.0 / wsum;
+                for (var rr: u32 = 0u; rr < k; rr = rr + 1u) {
+                    w2(w_base + rr, r2(w_base + rr) * inv);
+                }
             }
         }
     }
@@ -892,15 +923,6 @@ fn moe_combine_hc_norm(
         let v = r4(P.off4 + td + base + i);
         w5(P.off5 + td + base + i, v * inv * r6(P.off6 + base + i));
     }
-}
-
-// Map an f32 score to an order-preserving u32 key for radix selection.
-fn f32_key(v: f32) -> u32 {
-    let b = bitcast<u32>(v);
-    if ((b >> 31u) != 0u) {
-        return b ^ 0xffffffffu;
-    }
-    return b ^ 0x80000000u;
 }
 
 // GPU-side indexer block selection + attended-position construction.

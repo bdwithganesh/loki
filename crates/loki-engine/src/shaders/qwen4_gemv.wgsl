@@ -1,15 +1,19 @@
 // Qwen4 (`qwen4exp`) raw-quantized GEMV kernels.
 //
-// Shared bind-group layout of the Qwen4 GPU backend:
-//   binding 0: uniform GemvParams (24 u32 words)
-//   binding 1 (B0): weights (raw GGUF quant bytes or f32 words)
-//   binding 2 (B1): input activation vector (f32 words)
-//   binding 3 (B2): output vector (f32 words)
-//   bindings 4..8: unused placeholders bound to a dummy buffer.
+// Shared bind-group layout of the Qwen4 GPU backend (all kernels share it):
+//   binding 0: uniform parameters (GemvParams 24 u32 words for GEMV/GEMM/expert
+//              kernels, OpsParams 32 u32 words for elementwise/state kernels)
+//   bindings 1..8 (B0..B7): eight storage buffers whose roles are per-kernel:
+//              GEMV/GEMM: B0 = weights, B1 = input, B2 = output;
+//              experts: B0 = rank-batched active expert weights, B1 = input,
+//              B2 = output (rank = wg.y selects slot via `rank * rank_words`);
+//              hc_up_mix: B0 = up weight, B1 = low-rank input, B2 = xnorm,
+//              B3 = mixed output; unused bindings are bound to a dummy buffer.
 //
 // Generic `gemv_<kind>` kernels (Q8_0 and F32 dense weights only) use one warp
-// per output row with a 2-D row grid (`row = wg.x + wg.y * 65535`). K-quant
-// decoders are exposed only through the rank-batched expert kernels. The routed/shared expert kernels
+// per output row with a 2-D row grid (`row = wg.x + wg.y * 65535`); `gemm_*`
+// share a weight row across up to 8 tokens. K-quant decoders are exposed only
+// through the routed/shared expert kernels. The routed/shared expert kernels
 // (`experts_gate_up_<kind>`, `experts_down_<kind>`) use `grid = (rows, ranks)`:
 // `rank = wg.y` selects an expert slot via `rank * rank_words`, so one
 // dispatch processes all top-k experts and fills the GPU.
@@ -117,22 +121,6 @@ fn warp_reduce_store(sum: f32, lane: u32, dst: u32, row: u32) {
         }
         B2[dst] = bitcast<u32>(v);
     }
-}
-
-// Broadcast-reducing warp sum (same 16..1 tree order as warp_reduce_store)
-// for kernels that need the reduced value on every lane.
-fn warp_reduce_bcast(sum: f32, lane: u32) -> f32 {
-    red[lane] = sum;
-    workgroupBarrier();
-    for (var stride: u32 = 16u; stride > 0u; stride = stride >> 1u) {
-        if (lane < stride) {
-            red[lane] = red[lane] + red[lane + stride];
-        }
-        workgroupBarrier();
-    }
-    let r = red[0];
-    workgroupBarrier();
-    return r;
 }
 
 fn warp_reduce_pair_store(g: f32, u: f32, lane: u32, dst: u32) {

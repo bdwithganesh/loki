@@ -223,11 +223,12 @@ pub const MAX_QWEN4_EXPERT_CACHE_MIB: u64 = 131_072;
 
 /// Reported GPU/hybrid memory layout of the `qwen4exp` wgpu runner.
 ///
-/// The runner is a hybrid: Q8_0/F32 dense weights, recurrent/attention state
-/// and a VRAM-resident routed-expert cache live on the GPU, while the 14 GiB
-/// PLE n-gram table stays in host RAM/mmap and is gathered by the CPU; router
-/// top-k selection, indexer block selection and expert cache eviction are
-/// host-orchestrated. Nothing here claims full-GPU execution.
+/// The runner is a hybrid: Q8_0/F32 dense weights, recurrent/attention state,
+/// GPU-side router softmax/top-k and indexer block selection, and a
+/// VRAM-resident routed-expert cache live on the GPU, while the 14 GiB PLE
+/// n-gram table stays in host RAM/mmap and is gathered by the CPU; expert
+/// cache eviction and host staging stay host-orchestrated using a compact
+/// router-index readback. Nothing here claims full-GPU execution.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Qwen4ExpGpuLayout {
     /// `"wgpu hybrid"`.
