@@ -1287,7 +1287,10 @@ pub(crate) struct GpuShared {
 pub struct GpuRunner {
     /// Pre-encoded single-token decode command buffer (reuses the same bind
     /// groups; the per-token position/token uniform is written before submit).
-    /// Encoded while the previous token's GPU work is in flight.
+    /// Encoded while the previous token's GPU work is in flight and consumed
+    /// by the next solo decode call; a prefetch is also encoded for the final
+    /// token of a sequence (unsubmitted and dropped with the runner) because
+    /// the runner cannot know in advance which call is last.
     prefetch_cmd: Option<wgpu::CommandBuffer>,
     shared: Arc<GpuShared>,
     act: wgpu::Buffer,
@@ -5301,37 +5304,14 @@ impl GpuRunner {
         Ok(())
     }
 
-    fn dispatch_step<'a>(pass: &mut wgpu::ComputePass<'a>, shared: &'a GpuShared, step: &'a Step) {
-        let pipeline = match step.kind {
-            StepKind::Matvec { .. } => &shared.pipelines.matvec,
-            StepKind::Qkv { .. } => &shared.pipelines.qkv,
-            StepKind::RmsNorm { .. } => &shared.pipelines.rmsnorm,
-            StepKind::QkNorm { .. } => &shared.pipelines.qk_norm,
-            StepKind::Embed { .. } => &shared.pipelines.embed,
-            StepKind::RopeKv { .. } => &shared.pipelines.rope_kv,
-            StepKind::Attn { .. } => &shared.pipelines.attn,
-            StepKind::GateUp { .. } => &shared.pipelines.gate_up,
-            StepKind::ResNorm { .. } => &shared.pipelines.residual_rmsnorm,
-        };
-        let (gx, gy) = match step.kind {
-            StepKind::Matvec { gx, gy }
-            | StepKind::Qkv { gx, gy }
-            | StepKind::GateUp { gx, gy } => (gx, gy),
-            StepKind::RmsNorm { gx }
-            | StepKind::QkNorm { gx }
-            | StepKind::Embed { gx }
-            | StepKind::RopeKv { gx }
-            | StepKind::Attn { gx }
-            | StepKind::ResNorm { gx } => (gx, 1),
-        };
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &step.bg, &[]);
-        pass.dispatch_workgroups(gx.max(1), gy.max(1), 1);
-    }
-
-    fn encode_step(encoder: &mut wgpu::CommandEncoder, shared: &GpuShared, step: &Step) {
+    /// Shared dispatch resolver for single-pass (`dispatch_step`) and
+    /// per-step (`encode_step`) encoders, including paged-KV pipeline choice.
+    fn resolve_step_pipeline<'a>(
+        shared: &'a GpuShared,
+        step: &Step,
+    ) -> (&'a wgpu::ComputePipeline, u32, u32) {
         let paged = shared.paged.as_ref();
-        let (pipeline, gx, gy) = match step.kind {
+        match step.kind {
             StepKind::Matvec { gx, gy } => (&shared.pipelines.matvec, gx, gy),
             StepKind::Qkv { gx, gy } => (&shared.pipelines.qkv, gx, gy),
             StepKind::RmsNorm { gx } => (&shared.pipelines.rmsnorm, gx, 1),
@@ -5363,7 +5343,18 @@ impl GpuRunner {
             ),
             StepKind::GateUp { gx, gy } => (&shared.pipelines.gate_up, gx, gy),
             StepKind::ResNorm { gx } => (&shared.pipelines.residual_rmsnorm, gx, 1),
-        };
+        }
+    }
+
+    fn dispatch_step<'a>(pass: &mut wgpu::ComputePass<'a>, shared: &'a GpuShared, step: &'a Step) {
+        let (pipeline, gx, gy) = Self::resolve_step_pipeline(shared, step);
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &step.bg, &[]);
+        pass.dispatch_workgroups(gx.max(1), gy.max(1), 1);
+    }
+
+    fn encode_step(encoder: &mut wgpu::CommandEncoder, shared: &GpuShared, step: &Step) {
+        let (pipeline, gx, gy) = Self::resolve_step_pipeline(shared, step);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: None,
             timestamp_writes: None,
@@ -5998,9 +5989,14 @@ impl GpuRunner {
             ));
         }
         self.write_state(pos, token);
-        let cb = match self.prefetch_cmd.take() {
-            Some(cb) if need_logits => cb,
-            _ => self.encode_decode_cb(need_logits),
+        let cb = if need_logits {
+            match self.prefetch_cmd.take() {
+                Some(cb) => cb,
+                None => self.encode_decode_cb(true),
+            }
+        } else {
+            // Keep any prefetched logits command buffer for the next decode call.
+            self.encode_decode_cb(false)
         };
         self.shared.queue.submit(Some(cb));
         if need_logits {
@@ -6008,7 +6004,9 @@ impl GpuRunner {
             // current one. The command buffer only binds buffers and static
             // params; the per-token position/token uniform is written by
             // `write_state` immediately before the next submit, so one
-            // pre-encoded buffer can run any decode position.
+            // pre-encoded buffer can run any decode position. It stays valid
+            // across prefill/verify/reset because those only change buffer
+            // contents (KV/state), not bind groups or static params.
             self.prefetch_cmd = Some(self.encode_decode_cb(true));
         }
         self.pos = pos + 1;
@@ -6025,8 +6023,13 @@ impl GpuRunner {
 
     /// Encode one single-token decode step (embedding -> layers -> optional
     /// vocabulary head + logits copy) as one compute pass. One pass avoids
-    /// per-step pass setup/validation overhead (~3x cheaper host encoding);
-    /// wgpu still inserts the required storage barriers between dispatches.
+    /// per-step pass setup/validation overhead (~3x cheaper host encoding).
+    /// Correctness relies on wgpu-core's per-dispatch bind-group tracker
+    /// emitting storage barriers between dependent dispatches (verified on the
+    /// pinned wgpu-core 0.21.1: `flush_states`/`drain_barriers` before every
+    /// dispatch); this is not a WGSL/WebGPU language guarantee, so re-verify
+    /// on wgpu upgrades or other backends. Paged KV keeps the per-step
+    /// `encode_step` path.
     fn encode_decode_cb(&self, need_logits: bool) -> wgpu::CommandBuffer {
         let mut encoder =
             self.shared
@@ -6647,26 +6650,9 @@ mod tests {
     #[test]
     fn matvec_grid_maps_every_row_once() {
         for &rows in &[1usize, 7, 8, 9, 15, 16, 151936, 524281, 1_000_000] {
-            let (gx, gy) = matvec_grid(rows);
             let blocks = rows.div_ceil(MATVEC_ROWS_PER_WG);
-            assert!(
-                u64::from(gx) * u64::from(gy) >= blocks as u64,
-                "rows={rows}"
-            );
-            let mut hit = vec![false; rows];
-            for y in 0..gy {
-                for x in 0..gx {
-                    let base = ((x + y * 65535) as usize) * MATVEC_ROWS_PER_WG;
-                    for k in 0..MATVEC_ROWS_PER_WG {
-                        let row = base + k;
-                        if row < rows {
-                            assert!(!hit[row], "row {row} visited twice");
-                            hit[row] = true;
-                        }
-                    }
-                }
-            }
-            assert!(hit.into_iter().all(|seen| seen), "rows={rows}");
+            let expected = (blocks.min(65535) as u32, blocks.div_ceil(65535) as u32);
+            assert_eq!(matvec_grid(rows), expected, "rows={rows}");
         }
     }
 
@@ -7130,12 +7116,20 @@ mod tests {
         key_len: usize,
         value_len: usize,
     ) -> (PathBuf, Arc<GgufFile>, ModelConfig) {
-        const N_VOCAB: usize = 64;
+        write_tiny_paged_model_shapes(tag, key_len, value_len, 128, 64)
+    }
+
+    fn write_tiny_paged_model_shapes(
+        tag: &str,
+        key_len: usize,
+        value_len: usize,
+        n_ff: usize,
+        n_vocab: usize,
+    ) -> (PathBuf, Arc<GgufFile>, ModelConfig) {
         const E: usize = 64;
         const N_LAYER: usize = 3;
         const N_HEAD: usize = 2;
         const N_HEAD_KV: usize = 2;
-        const N_FF: usize = 128;
         const ROPE_DIM: usize = 32;
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -7159,7 +7153,7 @@ mod tests {
         );
         b.add_metadata("llama.attention.key_length", Value::U32(key_len as u32));
         b.add_metadata("llama.attention.value_length", Value::U32(value_len as u32));
-        b.add_metadata("llama.feed_forward_length", Value::U32(N_FF as u32));
+        b.add_metadata("llama.feed_forward_length", Value::U32(n_ff as u32));
         b.add_metadata("llama.context_length", Value::U32(64));
         b.add_metadata("llama.rope.dimension_count", Value::U32(ROPE_DIM as u32));
         let add = |b: &mut GgufBuilder, name: &str, dims: &[u64], values: Vec<f32>| {
@@ -7181,15 +7175,15 @@ mod tests {
         add(
             &mut b,
             "token_embd.weight",
-            &[E as u64, N_VOCAB as u64],
-            vals(E * N_VOCAB, 1),
+            &[E as u64, n_vocab as u64],
+            vals(E * n_vocab, 1),
         );
         add(&mut b, "output_norm.weight", &[E as u64], vec![1.0; E]);
         add(
             &mut b,
             "output.weight",
-            &[E as u64, N_VOCAB as u64],
-            vals(E * N_VOCAB, 2),
+            &[E as u64, n_vocab as u64],
+            vals(E * n_vocab, 2),
         );
         for l in 0..N_LAYER {
             let pfx = |s: &str| format!("blk.{l}.{s}");
@@ -7223,20 +7217,20 @@ mod tests {
             add(
                 &mut b,
                 &pfx("ffn_gate.weight"),
-                &[E as u64, N_FF as u64],
-                lv(E * N_FF, 7),
+                &[E as u64, n_ff as u64],
+                lv(E * n_ff, 7),
             );
             add(
                 &mut b,
                 &pfx("ffn_up.weight"),
-                &[E as u64, N_FF as u64],
-                lv(E * N_FF, 8),
+                &[E as u64, n_ff as u64],
+                lv(E * n_ff, 8),
             );
             add(
                 &mut b,
                 &pfx("ffn_down.weight"),
-                &[N_FF as u64, E as u64],
-                lv(N_FF * E, 9),
+                &[n_ff as u64, E as u64],
+                lv(n_ff * E, 9),
             );
         }
         let bytes = b.build().unwrap();
@@ -7267,6 +7261,7 @@ mod tests {
     fn new_test_shared(
         gguf: &Arc<GgufFile>,
         cfg: &ModelConfig,
+        weight_format: GpuWeightFormat,
         kv_type: KvCacheType,
         slots: usize,
         gpu_layers: usize,
@@ -7277,7 +7272,7 @@ mod tests {
                 gguf,
                 cfg.clone(),
                 64,
-                GpuWeightFormat::F16,
+                weight_format,
                 gpu_layers,
                 kv_type,
                 slots,
@@ -7311,7 +7306,15 @@ mod tests {
         prompt: &[u32],
         decode: &[u32],
     ) -> (Vec<f32>, Vec<Vec<f32>>) {
-        let shared = new_test_shared(gguf, cfg, kv_type, 1, cfg.n_layer, None);
+        let shared = new_test_shared(
+            gguf,
+            cfg,
+            GpuWeightFormat::F16,
+            kv_type,
+            1,
+            cfg.n_layer,
+            None,
+        );
         let mut runner = shared.create_runner(0).unwrap();
         let prefill = runner.prefill_tokens(prompt, 0, true).unwrap().unwrap();
         let mut decode_logits = Vec::with_capacity(decode.len());
@@ -7320,6 +7323,111 @@ mod tests {
             decode_logits.push(runner.forward_token(tok, pos).unwrap().to_vec());
         }
         (prefill, decode_logits)
+    }
+
+    /// Dense vs paged parity and CPU-reference accuracy for every GPU weight
+    /// format, including row counts that are not multiples of the 8-row
+    /// decode workgroup tile. F16/F32 use n_ff=130 and n_vocab=67 (both
+    /// non-multiples of 8); Q8_0 requires inner widths divisible by 32, so it
+    /// uses n_ff=128 while n_vocab=67 still exercises the partial output-head
+    /// workgroup.
+    #[test]
+    fn dense_gpu_weight_formats_and_row_tails_match_reference() {
+        if skip_paged_gpu_test("dense_gpu_weight_formats_and_row_tails_match_reference") {
+            return;
+        }
+        let cases = [
+            (GpuWeightFormat::F16, 130usize, 67usize, 1.5e-2f32),
+            (GpuWeightFormat::F32, 130usize, 67usize, 1.0e-4f32),
+            (GpuWeightFormat::Q8_0, 128usize, 67usize, 8.0e-2f32),
+        ];
+        for (weight_format, n_ff, n_vocab, tol) in cases {
+            let tag = format!("fmt-{weight_format:?}").to_lowercase();
+            let (dir, gguf, cfg) = write_tiny_paged_model_shapes(&tag, 32, 32, n_ff, n_vocab);
+            assert_eq!(cfg.n_ff, n_ff);
+            assert_eq!(cfg.n_vocab, n_vocab);
+            assert_ne!(n_vocab % 8, 0);
+            if weight_format != GpuWeightFormat::Q8_0 {
+                assert_ne!(n_ff % 8, 0);
+            }
+            let kv_type = KvCacheType::F16;
+            let prompt: Vec<u32> = (0..6).map(|i| ((i * 11 + 3) % n_vocab) as u32).collect();
+            let decode: Vec<u32> = (0..8).map(|i| ((i * 13 + 5) % n_vocab) as u32).collect();
+
+            // CPU f32 reference (sequential forward).
+            let mut cpu =
+                crate::forward::Runner::new(Arc::clone(&gguf), cfg.clone(), 64, kv_type).unwrap();
+            let mut cpu_pre = Vec::new();
+            for (pos, &tok) in prompt.iter().enumerate() {
+                let logits = cpu.forward_token(tok, pos).unwrap().to_vec();
+                if pos + 1 == prompt.len() {
+                    cpu_pre = logits;
+                }
+            }
+            let mut cpu_dec = Vec::new();
+            for (i, &tok) in decode.iter().enumerate() {
+                cpu_dec.push(cpu.forward_token(tok, prompt.len() + i).unwrap().to_vec());
+            }
+
+            let check = |gpu: &[f32], cpu_ref: &[f32], what: &str| {
+                assert_eq!(gpu.len(), cpu_ref.len(), "{what}: length");
+                assert_eq!(gpu.len(), n_vocab, "{what}: vocab");
+                let mut max_diff = 0.0f32;
+                for (idx, (&g, &c)) in gpu.iter().zip(cpu_ref.iter()).enumerate() {
+                    assert!(g.is_finite(), "{what}: non-finite GPU logit {idx}: {g}");
+                    assert!(c.is_finite(), "{what}: non-finite CPU logit {idx}: {c}");
+                    max_diff = max_diff.max((g - c).abs());
+                }
+                assert!(max_diff <= tol, "{what}: max |GPU-CPU| {max_diff} > {tol}");
+            };
+            let what = |stage: &str| format!("{weight_format:?} {stage}");
+
+            // Non-paged dense runner: single-pass decode + prefetch path.
+            let dense_shared =
+                new_test_shared(&gguf, &cfg, weight_format, kv_type, 1, cfg.n_layer, None);
+            let mut dense = dense_shared.create_runner(0).unwrap();
+            let dense_pre = dense.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
+            check(&dense_pre, &cpu_pre, &what("dense prefill"));
+            let mut dense_dec = Vec::with_capacity(decode.len());
+            for (i, &tok) in decode.iter().enumerate() {
+                let logits = dense.forward_token(tok, prompt.len() + i).unwrap().to_vec();
+                check(&logits, &cpu_dec[i], &what(&format!("dense decode {i}")));
+                dense_dec.push(logits);
+            }
+
+            // Paged runner: per-step encoding must match dense bit-exactly and
+            // stay within tolerance of the CPU reference too.
+            let req = paging_req(&dir, 8, 4);
+            let paged_shared = new_test_shared(
+                &gguf,
+                &cfg,
+                weight_format,
+                kv_type,
+                1,
+                cfg.n_layer,
+                Some(&req),
+            );
+            let mut paged = paged_shared.create_runner(0).unwrap();
+            let paged_pre = paged.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
+            assert_logits_eq(&paged_pre, &dense_pre, &what("paged vs dense prefill"));
+            check(&paged_pre, &cpu_pre, &what("paged prefill"));
+            for (i, &tok) in decode.iter().enumerate() {
+                let logits = paged.forward_token(tok, prompt.len() + i).unwrap().to_vec();
+                assert_logits_eq(
+                    &logits,
+                    &dense_dec[i],
+                    &what(&format!("paged vs dense decode {i}")),
+                );
+                check(&logits, &cpu_dec[i], &what(&format!("paged decode {i}")));
+            }
+            drop(paged);
+            drop(paged_shared);
+            drop(dense);
+            drop(dense_shared);
+            drop(cpu);
+            drop(gguf);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
@@ -7336,7 +7444,15 @@ mod tests {
             let (pre0_ref, dec0_ref) = nonpaged_reference(&gguf, &cfg, kv_type, &p0, &d0);
             let (pre1_ref, dec1_ref) = nonpaged_reference(&gguf, &cfg, kv_type, &p1, &d1);
             let req = paging_req(&dir, 8, 4);
-            let shared = new_test_shared(&gguf, &cfg, kv_type, 2, cfg.n_layer, Some(&req));
+            let shared = new_test_shared(
+                &gguf,
+                &cfg,
+                GpuWeightFormat::F16,
+                kv_type,
+                2,
+                cfg.n_layer,
+                Some(&req),
+            );
             assert!(
                 shared.md.is_none(),
                 "MD/coordinator must stay disabled in paged mode"
@@ -7393,7 +7509,15 @@ mod tests {
             let (pre0_ref, dec0_ref) = nonpaged_reference(&gguf, &cfg, kv_type, &p0, &d0);
             let (pre1_ref, dec1_ref) = nonpaged_reference(&gguf, &cfg, kv_type, &p1, &d1);
             let req = paging_req(&dir, 4, 4);
-            let shared = new_test_shared(&gguf, &cfg, kv_type, 2, cfg.n_layer, Some(&req));
+            let shared = new_test_shared(
+                &gguf,
+                &cfg,
+                GpuWeightFormat::F16,
+                kv_type,
+                2,
+                cfg.n_layer,
+                Some(&req),
+            );
             let mut r0 = shared.create_runner(0).unwrap();
             let mut r1 = shared.create_runner(1).unwrap();
             let pre0 = r0.prefill_tokens(&p0, 0, true).unwrap().unwrap();
@@ -7440,7 +7564,15 @@ mod tests {
         let prompt: Vec<u32> = (0..40).map(|i| (i * 9 + 5) % 64).collect();
         let verify_toks: Vec<u32> = vec![7, 13, 21, 34, 55];
         let after_tok = 42u32;
-        let ref_shared = new_test_shared(&gguf, &cfg, kv_type, 1, cfg.n_layer, None);
+        let ref_shared = new_test_shared(
+            &gguf,
+            &cfg,
+            GpuWeightFormat::F16,
+            kv_type,
+            1,
+            cfg.n_layer,
+            None,
+        );
         let mut reference = ref_shared.create_runner(0).unwrap();
         let ref_prefill = reference.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
         let ref_verify = reference.verify_tokens(&verify_toks, 40).unwrap();
@@ -7448,7 +7580,15 @@ mod tests {
         let ref_after = reference.forward_token(after_tok, 43).unwrap().to_vec();
 
         let req = paging_req(&dir, 12, 4);
-        let shared = new_test_shared(&gguf, &cfg, kv_type, 1, cfg.n_layer, Some(&req));
+        let shared = new_test_shared(
+            &gguf,
+            &cfg,
+            GpuWeightFormat::F16,
+            kv_type,
+            1,
+            cfg.n_layer,
+            Some(&req),
+        );
         let mut runner = shared.create_runner(0).unwrap();
         let prefill = runner.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
         assert_logits_eq(&prefill, &ref_prefill, "paged multi-chunk prefill");
@@ -7463,7 +7603,15 @@ mod tests {
         drop(runner);
         drop(shared);
         let req_stream = paging_req(&dir, 4, 4);
-        let shared_s = new_test_shared(&gguf, &cfg, kv_type, 1, cfg.n_layer, Some(&req_stream));
+        let shared_s = new_test_shared(
+            &gguf,
+            &cfg,
+            GpuWeightFormat::F16,
+            kv_type,
+            1,
+            cfg.n_layer,
+            Some(&req_stream),
+        );
         let mut runner_s = shared_s.create_runner(0).unwrap();
         let prefill_s = runner_s.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
         assert_logits_eq(
@@ -7479,7 +7627,15 @@ mod tests {
         drop(shared_s);
         // Capacity boundary on a fresh runner at pos == capacity.
         let req_cap = paging_req(&dir, 12, 4);
-        let shared_cap = new_test_shared(&gguf, &cfg, kv_type, 1, cfg.n_layer, Some(&req_cap));
+        let shared_cap = new_test_shared(
+            &gguf,
+            &cfg,
+            GpuWeightFormat::F16,
+            kv_type,
+            1,
+            cfg.n_layer,
+            Some(&req_cap),
+        );
         let mut runner_cap = shared_cap.create_runner(0).unwrap();
         let full: Vec<u32> = vec![1; 64];
         runner_cap.prefill_tokens(&full, 0, false).unwrap();
@@ -7506,7 +7662,15 @@ mod tests {
             let prompt: Vec<u32> = vec![3, 5, 7, 9, 11, 13];
             let decode: Vec<u32> = (0..10).map(|i| (19 + i * 3) % 64).collect();
             let cont: Vec<u32> = (0..4).map(|i| (47 + i * 5) % 64).collect();
-            let ref_shared = new_test_shared(&gguf, &cfg, kv_type, 1, cfg.n_layer, None);
+            let ref_shared = new_test_shared(
+                &gguf,
+                &cfg,
+                GpuWeightFormat::F16,
+                kv_type,
+                1,
+                cfg.n_layer,
+                None,
+            );
             let mut reference = ref_shared.create_runner(0).unwrap();
             let _ = reference.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
             for (i, &t) in decode.iter().enumerate() {
@@ -7520,7 +7684,15 @@ mod tests {
             }
 
             let req = paging_req(&dir, 8, 4);
-            let shared = new_test_shared(&gguf, &cfg, kv_type, 1, cfg.n_layer, Some(&req));
+            let shared = new_test_shared(
+                &gguf,
+                &cfg,
+                GpuWeightFormat::F16,
+                kv_type,
+                1,
+                cfg.n_layer,
+                Some(&req),
+            );
             let mut paged = shared.create_runner(0).unwrap();
             let _ = paged.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
             for (i, &t) in decode.iter().enumerate() {
@@ -7569,8 +7741,15 @@ mod tests {
             drop(paged);
             drop(shared);
             let req_tight = paging_req(&dir, 4, 4);
-            let shared_tight =
-                new_test_shared(&gguf, &cfg, kv_type, 1, cfg.n_layer, Some(&req_tight));
+            let shared_tight = new_test_shared(
+                &gguf,
+                &cfg,
+                GpuWeightFormat::F16,
+                kv_type,
+                1,
+                cfg.n_layer,
+                Some(&req_tight),
+            );
             let mut paged_tight = shared_tight.create_runner(0).unwrap();
             paged_tight.restore_kv_prefix(16, &snap_paged).unwrap();
             for (i, &t) in cont.iter().enumerate() {
@@ -7597,9 +7776,25 @@ mod tests {
         let (dir, gguf, cfg) = write_tiny_paged_model("hybrid");
         let kv_type = KvCacheType::F16;
         let gpu_layers = cfg.n_layer - 1; // first layer simulated CPU prefix
-        let nonpaged = new_test_shared(&gguf, &cfg, kv_type, 1, gpu_layers, None);
+        let nonpaged = new_test_shared(
+            &gguf,
+            &cfg,
+            GpuWeightFormat::F16,
+            kv_type,
+            1,
+            gpu_layers,
+            None,
+        );
         let req = paging_req(&dir, 4, 4);
-        let paged_shared = new_test_shared(&gguf, &cfg, kv_type, 1, gpu_layers, Some(&req));
+        let paged_shared = new_test_shared(
+            &gguf,
+            &cfg,
+            GpuWeightFormat::F16,
+            kv_type,
+            1,
+            gpu_layers,
+            Some(&req),
+        );
         let mut ref_runner = nonpaged.create_runner(0).unwrap();
         let mut paged_runner = paged_shared.create_runner(0).unwrap();
         for pos in 0..40usize {
@@ -7710,7 +7905,15 @@ mod tests {
             let total_rows = 40usize; // not a multiple of P (P=16 f16, P=32 int8)
             let p = cfg.key_len + cfg.value_len;
 
-            let ref_shared = new_test_shared(&gguf, &cfg, kv_type, 1, cfg.n_layer, None);
+            let ref_shared = new_test_shared(
+                &gguf,
+                &cfg,
+                GpuWeightFormat::F16,
+                kv_type,
+                1,
+                cfg.n_layer,
+                None,
+            );
             let mut reference = ref_shared.create_runner(0).unwrap();
             let ref_prefill = reference.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
             let mut ref_decode = Vec::with_capacity(decode.len());
@@ -7736,7 +7939,15 @@ mod tests {
             }
 
             let req = paging_req(&dir, 12, 4);
-            let shared = new_test_shared(&gguf, &cfg, kv_type, 1, cfg.n_layer, Some(&req));
+            let shared = new_test_shared(
+                &gguf,
+                &cfg,
+                GpuWeightFormat::F16,
+                kv_type,
+                1,
+                cfg.n_layer,
+                Some(&req),
+            );
             let mut paged = shared.create_runner(0).unwrap();
             let prefill = paged.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
             assert_logits_eq(&prefill, &ref_prefill, &format!("asym {kv_type:?} prefill"));
@@ -7792,7 +8003,15 @@ mod tests {
         let cont: Vec<u32> = (0..4).map(|i| (47 + i * 7) % 64).collect();
         let total_rows = 20usize;
 
-        let ref_shared = new_test_shared(&gguf, &cfg, KvCacheType::Int8, 1, cfg.n_layer, None);
+        let ref_shared = new_test_shared(
+            &gguf,
+            &cfg,
+            GpuWeightFormat::F16,
+            KvCacheType::Int8,
+            1,
+            cfg.n_layer,
+            None,
+        );
         let mut reference = ref_shared.create_runner(0).unwrap();
         let ref_prefill = reference.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
         let mut ref_decode = Vec::new();
@@ -7816,7 +8035,15 @@ mod tests {
         }
 
         let req = paging_req(&dir, 12, 4);
-        let shared = new_test_shared(&gguf, &cfg, KvCacheType::Int8, 1, cfg.n_layer, Some(&req));
+        let shared = new_test_shared(
+            &gguf,
+            &cfg,
+            GpuWeightFormat::F16,
+            KvCacheType::Int8,
+            1,
+            cfg.n_layer,
+            Some(&req),
+        );
         let mut paged = shared.create_runner(0).unwrap();
         let _ = paged.prefill_tokens(&prompt, 0, true).unwrap().unwrap();
         for (i, &tok) in decode.iter().enumerate() {
@@ -7922,7 +8149,15 @@ mod tests {
         }
         let (dir, gguf, cfg) = write_tiny_paged_model("poison");
         let req = paging_req(&dir, 12, 4);
-        let shared = new_test_shared(&gguf, &cfg, KvCacheType::F16, 1, cfg.n_layer, Some(&req));
+        let shared = new_test_shared(
+            &gguf,
+            &cfg,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            1,
+            cfg.n_layer,
+            Some(&req),
+        );
         let paged = shared.paged.as_ref().unwrap();
         let data_path = paged.data_path.clone();
         let meta_path = paged.meta_path.clone();
@@ -7966,7 +8201,15 @@ mod tests {
         // A raw mutex poison (without a PagedLock guard Drop) is detected by
         // stats()/lock() through TryLockError::Poisoned and marks the manager.
         let req2 = paging_req(&dir, 12, 4);
-        let shared2 = new_test_shared(&gguf, &cfg, KvCacheType::F16, 1, cfg.n_layer, Some(&req2));
+        let shared2 = new_test_shared(
+            &gguf,
+            &cfg,
+            GpuWeightFormat::F16,
+            KvCacheType::F16,
+            1,
+            cfg.n_layer,
+            Some(&req2),
+        );
         let paged2 = shared2.paged.as_ref().unwrap();
         paged2.test_poison_io_mutex();
         let st = shared2.paged_stats().unwrap();

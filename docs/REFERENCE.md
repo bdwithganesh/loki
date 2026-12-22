@@ -138,13 +138,17 @@ uses a metadata-only PyTorch view (no storage decompression or tensor gathers). 
   than unfused decode and ~1.15–1.40× faster full-GPU decode. **Small-model dense decode speed:**
   the dense solo decode step is encoded as one compute pass and the next token's command buffer
   is prefetched while the current token runs on the GPU (the per-token position/token uniform is
-  written just before submit), hiding host encoding; decode matvec, fused QKV and fused
-  gate+up+SwiGLU kernels compute 8 rows per workgroup (one warp per row, 32-lane partial sums,
-  5 shared-memory reduction steps) for f16/f32/Q8_0. On the RTX 4080 this moves warm 64-token
-  decode (ctx 512, greedy, `f16`) from ~216→~692 tok/s (SmolLM2-135M), ~189→~385 tok/s
-  (Qwen2.5-0.5B) and ~146→~325 tok/s (Qwen3-0.6B), with outputs/hashes unchanged; measurements,
-  roofline speed target matrix and limits are in
-  [docs/DENSE_GPU_SPEED.md](DENSE_GPU_SPEED.md). **Batched GPU prompt prefill (full-GPU path)** processes up to 32 prompt
+  written just before submit), hiding host encoding; single-pass ordering relies on wgpu-core's
+  per-dispatch tracker barriers (pinned wgpu-core 0.21.1; re-verify on upgrades/backends). Decode
+  matvec, fused QKV and fused gate+up+SwiGLU kernels compute 8 rows per workgroup (one warp per
+  row, 32-lane partial sums, 5 shared-memory reduction steps) for f16/f32/Q8_0; these shaders and
+  `matvec_grid` are installed in the shared runner builder, so dense/router steps of paged KV,
+  hybrid suffixes and GPU MoE runners use the new reduction order too while keeping their
+  per-step encoding; only multi-slot `md_*` and batched prefill/verify keep the old 256-lane
+  reduction. On the RTX 4080 this moves warm 64-token decode (ctx 512, greedy, `f16`) from
+  ~216→~692 tok/s (SmolLM2-135M), ~189→~385 tok/s (Qwen2.5-0.5B) and ~146→~325 tok/s
+  (Qwen3-0.6B), with outputs/hashes unchanged; measurements, roofline speed target matrix and
+  limits are in [docs/DENSE_GPU_SPEED.md](DENSE_GPU_SPEED.md). **Batched GPU prompt prefill (full-GPU path)** processes up to 32 prompt
   tokens per chunk with 8-token weight-reuse tiles in the batched matvec, gate+up+SwiGLU, embedding,
   RMSNorm, RoPE and KV kernels; attention still runs per token and only the last prompt token runs
   the vocabulary head. Dense CPU prefill is also batched in 32-token chunks (row-reuse matmuls with
@@ -1427,10 +1431,10 @@ so medians/ranges; baseline `c8ca8ed` vs fused `a805ea7`):
   layout sizes); at that commit workspace 195 tests passed with grammar and speculative decoding
   included.
 
-Dense GPU small-model decode speed (branch `feat/dense-gpu-speed`, based on master `e09a119`;
-RTX 4080 Vulkan release, shared machine, warm medians over two alternating trials of 3 runs after
-1 discarded warm-up run each, ctx 512, greedy, 64 tokens, `The capital of France is`, `f16`
-weights):
+Dense GPU small-model decode speed (branch `feat/dense-gpu-speed`, based on merged master
+`dbf72bf`; RTX 4080 Vulkan release, shared machine, warm medians over two alternating trials of
+3 runs after 1 discarded warm-up run each, ctx 512, greedy, 64 tokens,
+`The capital of France is`, `f16` weights):
 - Full-GPU paired before→after: SmolLM2-135M **216.2→691.5 tok/s** (3.20×, range 642.9–800.5),
   Qwen2.5-0.5B **188.6→385.5 tok/s** (2.04×, range 345.7–404.0), Qwen3-0.6B **145.9→325.1 tok/s**
   (2.23×, range 308.1–341.6). Separate warm runs reached ~850 / ~450 / ~345 tok/s; 128-token
@@ -1438,15 +1442,20 @@ weights):
   477.7 / 436.8 tok/s. Prefill batch kernels were not changed: 43-token prompt prefill measured
   ~1,020 tok/s (SmolLM2), ~1,050 tok/s (Qwen2.5), ~810 tok/s (Qwen3) warm; 5-token prompts are
   fixed-overhead dominated (~10–18 ms).
-- What changed: (1) all decode dispatches in one compute pass (host encode ~1.2–1.4 ms → ~0.45–0.62
-  ms/token) plus next-token command-buffer prefetch hidden under GPU execution, with per-token
-  `ForwardState` written before submit; (2) warp-per-row 8-rows-per-workgroup decode
-  matvec/QKV/gate-up kernels for f16/f32/Q8_0 (`matvec_grid`). Shader per-element arithmetic is
-  unchanged; the reduction order changed to deterministic 32-lane warp trees, and greedy
-  regression hashes/outputs were re-verified. Paged KV, multi-slot `md_*`, hybrid suffix and MoE
-  paths keep their existing encoding/reduction paths (paged 16-token hash unchanged and
-  byte-identical to dense; multi-slot `md_*` shaders retain the pre-change 256-lane reduction
-  order).
+- What changed: (1) dense solo decode dispatches in one compute pass (host encode ~1.2–1.4 ms →
+  ~0.45–0.62 ms/token; correctness relies on wgpu-core per-dispatch tracker barriers, not a
+  WGSL/WebGPU guarantee) plus next-token command-buffer prefetch hidden under GPU execution,
+  with per-token `ForwardState` written before submit; (2) warp-per-row 8-rows-per-workgroup
+  decode matvec/QKV/gate-up kernels for f16/f32/Q8_0 (`matvec_grid`), installed in the shared
+  runner builder. Shader per-element arithmetic is unchanged; the reduction order changed to
+  deterministic 32-lane warp trees wherever that shared builder is used — solo decode, paged KV
+  (`forward_paged`/`encode_step`), hybrid GPU suffixes (`forward_from_hidden`) and dense/router
+  steps of GPU MoE runners — so future bit-exact comparisons/tolerances against pre-change
+  logits must account for it. Paged KV, multi-slot `md_*`, hybrid and MoE keep their existing
+  multi-pass/per-step encoding (only solo decode is single-pass + prefetched); only multi-slot
+  `md_*` shaders and batched prefill/verify kernels retain the pre-change 256-lane reduction
+  order (paged 16-token hash unchanged and byte-identical to dense; paged vs non-paged GPU
+  logits remain bit-exact because both use the new shared kernels).
 - Honest limits: small dense models <=~2B fully VRAM-resident can reach 300+ tok/s; dense 7–14B
   is bandwidth-limited below 300, dense 30–70B and >70B are physically impossible at 300 tok/s
   on the RTX 4080 (~0.72 TB/s; 4-bit 35B is ~18 GB/token → 5.4 TB/s needed), and 150–200 tok/s

@@ -1062,9 +1062,13 @@ This section records the full verification history.
   `prefetch_cmd`, `write_state` before submit) and warp-per-row 8-rows-per-workgroup decode kernels
   for f16/f32/Q8_0 `matvec`, `qkv_fused`, `gate_up_silu` (one warp per row, 32-lane partials,
   5 shared-memory reduction steps) with `matvec_grid` applied to every decode `Matvec`/`Qkv`/
-  `GateUp` step (including vocabulary head and GPU-MoE dense/router steps); shader binding/param
-  layouts, per-element arithmetic, embeddings, attention, RoPE, RMSNorm, int8 KV, paged KV,
-  multi-slot `md_*` shaders, batched prefill/verify and MoE kernels unchanged. Perf (RTX 4080
+  `GateUp` step (including vocabulary head, paged/hybrid shared-builder steps and GPU-MoE
+  dense/router steps); shader binding/param layouts, per-element arithmetic, embeddings,
+  attention, RoPE, RMSNorm, int8 KV, multi-slot `md_*` shaders, batched prefill/verify and MoE
+  expert kernels unchanged. Single-pass + prefetch encoding is solo dense decode only; paged KV,
+  hybrid, `md_*` and MoE keep per-step/multi-pass encoding, but paged/hybrid/MoE dense/router
+  steps use the new 32-lane shaders/grid (only `md_*` and batched prefill/verify retain the old
+  256-lane reduction order; future bit-exact comparisons need reduction-order caveats). Perf (RTX 4080
   Vulkan release, shared machine, ctx 512, greedy, 64 tokens, `f16` weights, warm medians over
   two alternating trials × 3 runs after 1 discarded warm-up run per invocation; baseline master
   `e09a119` release binary): SmolLM2-135M **216.2→691.5 tok/s** (3.20×, range 642.9–800.5),

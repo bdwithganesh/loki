@@ -1,6 +1,6 @@
 # Dense GPU Decode Speed (Small Models, RTX 4080)
 
-Status: implemented on branch `feat/dense-gpu-speed` (based on master `e09a119`), pure Rust +
+Status: implemented on branch `feat/dense-gpu-speed` (merged master `dbf72bf`), pure Rust +
 wgpu/WGSL, no new dependencies, no vendor compute SDKs. This document covers the small-model
 dense GPU decode path (`llama`/`mistral`/`qwen2`/`qwen3` architectures on the full-GPU runner),
 the host/kernel optimizations that made 300+ tok/s reachable on the local models, honest
@@ -17,10 +17,13 @@ before/after measurements, and the physical speed ceilings by model class.
   paged 16-token stdout SHA-256 stay
   `6545d742cf22510b7f176cc045175df25cdbaf4b67e0d4d6fe15d7b2c62da5d8` (158 bytes).
 - Two changes drove almost all of the gain:
-  1. **Host encoding + overlap:** all decode dispatches are encoded in a single compute pass, and
-     the next token's command buffer is pre-encoded while the current token's GPU work is in
-     flight (the position/token uniform is written just before submit). This cut host encode from
-     ~1.2 ms/token to ~0.45 ms/token and hid the rest behind GPU execution.
+  1. **Host encoding + overlap (dense solo decode path):** all dense solo decode dispatches are
+     encoded in a single compute pass, and the next token's command buffer is pre-encoded while
+     the current token's GPU work is in flight (the position/token uniform is written just before
+     submit). This cut host encode from ~1.2 ms/token to ~0.45 ms/token and hid the rest behind
+     GPU execution. Paged KV, multi-slot coordinated decode, hybrid `forward_from_hidden`, MoE
+     host-orchestrated paths and batched prefill/verify keep their previous multi-pass/per-step
+     encoding.
   2. **Warp-per-row decode kernels:** f16/f32/Q8_0 `matvec`, fused QKV, and fused gate+up+SwiGLU
      now compute 8 rows per workgroup (one row per warp, 32-lane partial sums + 5 shared-memory
      barriers) instead of one row per 256-thread workgroup (8 barriers). This removes most of the
@@ -112,17 +115,26 @@ Changes:
 - `GpuRunner::encode_decode_cb` encodes the entire decode step (embedding, layer steps, optional
   output head and logits copy) inside **one** compute pass. wgpu-core still inserts the required
   storage-buffer barriers between dispatches with hazard tracking; only per-pass setup/validation
-  overhead is removed. Measured encode dropped to ~0.45-0.62 ms/token.
+  overhead is removed. Measured encode dropped to ~0.45-0.62 ms/token. This ordering safety relies
+  on wgpu-core's per-dispatch bind-group tracker (`flush_states`/`drain_barriers` before every
+  dispatch, verified in the pinned wgpu-core 0.21.1), not on a WGSL/WebGPU language guarantee;
+  re-verify on wgpu upgrades or other backends (WebGPU/Dawn). Paged KV keeps the per-step
+  `encode_step` path.
 - `GpuRunner::forward_solo` keeps a `prefetch_cmd: Option<wgpu::CommandBuffer>`. After submitting
   the current token it immediately encodes the next token's command buffer while the GPU is busy,
   before blocking on the logits readback. The command buffer only binds static buffers/params;
   the per-token `ForwardState { pos, token }` uniform is written with `write_buffer` immediately
   before each submit, so one pre-encoded buffer serves any token/position. The encode cost is
-  hidden behind GPU execution (and for very small models it overlaps almost entirely).
+  hidden behind GPU execution (and for very small models it overlaps almost entirely). A prefetch
+  is encoded for the last token of a sequence too (the runner cannot know which call is last); it
+  is simply never submitted and drops with the runner. A `need_logits == false` call keeps any
+  pending prefetch for the next logits decode.
 
-This path is used by single-stream decode and solo slots in the dense full-GPU runner. Paged KV,
-multi-slot coordinated batching, hybrid `forward_from_hidden`, MoE, and batched prefill keep their
-existing encoding paths.
+Scope of the encoding change: single-stream decode and solo slots in the dense full-GPU runner.
+Paged KV (`forward_paged`), multi-slot coordinated batching, hybrid `forward_from_hidden` (also
+reached from CPU-prefix hybrid), MoE host-orchestrated paths, and batched prefill/verify keep
+their previous multi-pass/per-step encoding. The **shader/grid change applies more broadly**,
+because it is installed in the shared runner builder (see next section).
 
 ### 2. Warp-per-row decode kernels (`crates/loki-engine/src/shaders/`)
 
@@ -144,9 +156,18 @@ New kernels (f16, f32 and Q8_0 variants of `matvec_*`, `qkv_fused_*`, `gate_up_s
   parenthesization changes (deterministic 32-lane warp tree instead of 256-lane tree), which is
   why greedy regression hashes and outputs are re-verified below.
 
-Multi-slot decode (`md_*` shaders), batched prefill/verify kernels, embeddings, attention, RoPE,
-RMSNorm, and int8 KV shaders are unchanged. The new kernels are also used by hybrid GPU suffixes
-and dense-layer parts of GPU MoE runners (same builder), while their separate kernels remain.
+Scope of the reduction-order change: the new 8-row/32-lane `matvec`/`qkv_fused`/`gate_up_silu`
+shaders and `matvec_grid` are used everywhere the shared runner builder builds dense
+`StepKind::{Matvec,Qkv,GateUp}` steps. That includes dense solo decode, **paged KV**
+(`forward_paged` through `encode_step`), **hybrid GPU suffixes** (`forward_from_hidden` through
+`encode_layers`), and the dense/router steps of **GPU MoE** runners. Therefore those paths no
+longer have the pre-change 256-lane reduction order either; future bit-exact comparisons or
+parity tolerances against pre-change logits/snapshots must account for the new deterministic
+32-lane warp-tree rounding. Only multi-slot coordinated decode (`md_*` shaders) and the batched
+prefill/verify kernels still use the old 256-lane reduction order. Their separate kernels
+(embeddings, attention, RoPE, RMSNorm, int8 KV, MoE expert kernels, batch prefill/verify) are
+otherwise unchanged. Paged vs non-paged parity remains bit-exact because both use the same new
+shared decode kernels.
 
 ## Correctness and verification
 
@@ -220,14 +241,19 @@ Important caveats for the matrix:
   remains necessary for CPU sampling and stop/grammar handling. A GPU argmax fast path for plain
   greedy decoding was not added; the measured copy+sample cost is small (~0.03-0.05 ms) relative
   to GPU compute at these sizes.
-- **Path scope:** single-pass + prefetch is applied to the dense full-GPU solo decode path.
+- **Path scope:** single-pass encoding + prefetch applies to the dense full-GPU solo decode path.
   Paged KV (`--kv-page-dir`), multi-slot coordinated `md_*` decode, hybrid `--gpu-layers N|auto`
-  CPU prefix + GPU suffix, and MoE host-orchestrated paths keep their existing encoding and are
-  not covered by these speed claims. Paged KV still passes the unchanged dense/paged regression
-  hash.
-- **Numeric contract:** kernel arithmetic is unchanged per element, but reduction order changed;
-  CPU/GPU logits are not claimed bit-identical to each other, and greedy outputs are verified
-  against the baseline on the local models. Paged vs non-paged GPU outputs remain bit-exact in
-  the engine tests.
+  CPU prefix + GPU suffix, and MoE host-orchestrated paths keep their existing multi-pass/per-step
+  encoding and are not covered by these speed claims. They do share the new 8-row/32-lane decode
+  matvec/QKV/gate-up shaders and `matvec_grid` through the shared builder (so their dense/router
+  steps use the new reduction order); only `md_*` and batched prefill/verify keep the old 256-lane
+  reduction. Paged KV still passes the unchanged dense/paged regression hash.
+- **Numeric contract:** kernel arithmetic is unchanged per element, but reduction order changed
+  in the shared decode matvec/QKV/gate-up shaders (solo, paged, hybrid suffix, GPU-MoE dense/router
+  steps); `md_*` and batched prefill/verify keep the old order. CPU/GPU logits are not claimed
+  bit-identical to each other, and greedy outputs are verified against the baseline on the local
+  models. Paged vs non-paged GPU outputs remain bit-exact in the engine tests, and the new
+  weight-format test covers F16/F32/Q8_0 with non-multiple-of-8 vocabulary/FFN rows against a CPU
+  f32 reference plus dense-vs-paged bit-exact parity.
 - **Prefill:** batched prefill/verify kernels were not optimized; measured prefill is reported
   above for completeness and was unchanged by this work.

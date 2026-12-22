@@ -17,16 +17,23 @@ param(
     [string]$Prompt = "The capital of France is",
     [string]$PrefillPrompt = "The capital of France is Paris. It is the largest city in France and one of the most visited cities in the world. Paris sits on the Seine river and has many famous museums, parks and historic buildings.",
     [int]$PrefillMaxTokens = 4,
+    [int]$PrefillRuns = -1,
+    [int]$PrefillWarmupRuns = -1,
     [string]$JsonOut = ""
 )
 
 $ErrorActionPreference = "Stop"
+
+if ($PrefillRuns -lt 0) { $PrefillRuns = $Runs }
+if ($PrefillWarmupRuns -lt 0) { $PrefillWarmupRuns = $WarmupRuns }
 
 if (-not (Test-Path -LiteralPath $Loki)) {
     throw "loki binary not found: $Loki (build with: cargo build --release -p loki-cli)"
 }
 if ($Runs -lt 1) { throw "-Runs must be at least 1" }
 if ($WarmupRuns -lt 0) { throw "-WarmupRuns must be >= 0" }
+if ($PrefillRuns -lt 1) { throw "-PrefillRuns must be at least 1" }
+if ($PrefillWarmupRuns -lt 0) { throw "-PrefillWarmupRuns must be >= 0" }
 
 function Get-Median {
     param([double[]]$Values)
@@ -75,10 +82,13 @@ function Invoke-LokiBench {
     if ($exitCode -ne 0) {
         throw "loki bench exited with code $exitCode for $ModelPath ($Device):`n$errText"
     }
-    $start = $raw.IndexOf("{")
-    if ($start -lt 0) {
+    # The JSON report is the trailing object whose opening brace starts a line;
+    # log lines before it may themselves contain braces.
+    $jsonMatches = [regex]::Matches($raw, "(?m)^\{")
+    if ($jsonMatches.Count -eq 0) {
         throw "loki bench produced no JSON for $ModelPath ($Device):`n$errText"
     }
+    $start = $jsonMatches[$jsonMatches.Count - 1].Index
     return ($raw.Substring($start) | ConvertFrom-Json)
 }
 
@@ -104,8 +114,8 @@ foreach ($device in $Devices) {
         $promptTokens = [int]$decodeRuns[0].prompt_tokens
 
         # Longer-prompt prefill measurement with a short decode tail.
-        $prefill = Invoke-LokiBench -ModelPath $modelPath -Device $device -PromptText $PrefillPrompt -Tokens $PrefillMaxTokens -TotalRuns 3
-        $prefillRuns = @($prefill.runs | Select-Object -Skip 1)
+        $prefill = Invoke-LokiBench -ModelPath $modelPath -Device $device -PromptText $PrefillPrompt -Tokens $PrefillMaxTokens -TotalRuns ($PrefillRuns + $PrefillWarmupRuns)
+        $prefillRuns = @($prefill.runs | Select-Object -Skip $PrefillWarmupRuns)
         if ($prefillRuns.Count -eq 0) { $prefillRuns = @($prefill.runs) }
         $prefillMs = @($prefillRuns | ForEach-Object { [double]$_.prompt_ms })
         $prefillTokens = [int]$prefillRuns[0].prompt_tokens
@@ -131,6 +141,9 @@ foreach ($device in $Devices) {
             ShortPromptMsMedian = [math]::Round($shortPrefillMedianMs, 2)
             ShortPromptTokPerSec = [math]::Round($shortPrefillTps, 1)
             WarmRuns = $decodeRuns.Count
+            WarmupRuns = $WarmupRuns
+            PrefillWarmRuns = $prefillRuns.Count
+            PrefillWarmupRuns = $PrefillWarmupRuns
             RunTokPerSec = @($decodeTps | ForEach-Object { [math]::Round($_, 1) })
         }
         [void]$results.Add($row)
@@ -149,7 +162,10 @@ if ($JsonOut) {
         warmup_runs = $WarmupRuns
         gpu_weights = $GpuWeights
         prompt = $Prompt
-        prefill_prompt_tokens = if ($results.Count -gt 0) { $results[0].PrefillPromptTokens } else { 0 }
+        prefill_prompt = $PrefillPrompt
+        prefill_tokens = $PrefillMaxTokens
+        prefill_runs = $PrefillRuns
+        prefill_warmup_runs = $PrefillWarmupRuns
         results = $results
     }
     $payload | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $JsonOut -Encoding UTF8
