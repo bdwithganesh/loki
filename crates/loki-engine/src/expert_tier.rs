@@ -20,16 +20,25 @@
 //! on one mutex (a single NVMe queue is the bottleneck) while host-cache hits
 //! only touch the cache's own lock.
 //!
-//! Pack format (little-endian):
-//! * block 0 (4096 bytes): magic `LOKIEXP1`, version `u32`, `n_layer` `u32`,
-//!   `n_expert` `u32`, reserved `u32`, `record_bytes` `u64`, then per layer
-//!   `gate_len`, `up_len`, `down_len` as `u64` triples;
+//! Pack format (little-endian, version 2):
+//! * block 0 (4096 bytes): magic `LOKIEXP1`, version `u32` (2), `n_layer`
+//!   `u32`, `n_expert` `u32`, reserved `u32`, `record_bytes` `u64`,
+//!   `source_identity [u8; 32]` (content hash of model metadata, tensor
+//!   layout/quant types and routed-expert bytes), `payload_checksum [u8; 32]`
+//!   (content hash of all record payload bytes), 32 reserved bytes, then per
+//!   layer `gate_len`/`up_len`/`down_len` as `u32` triples and `gate_ty`/
+//!   `up_ty`/`down_ty` as `u8` GGML type ids (16 bytes per layer; at most
+//!   [`MAX_PACK_LAYERS`] layers);
 //! * blocks `1..`: one fixed `record_bytes` record per `(layer, expert)` in
 //!   layer-major order; each record is `gate | up | down` followed by zero
 //!   padding to `record_bytes` (a multiple of 4096).
+//!
+//! The pack is validated on every reuse for model/quant identity, per-layer
+//! types/lengths and the payload checksum; a foreign/stale/corrupted pack is
+//! rejected with a clear error instead of being silently misinterpreted.
 
-use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,15 +47,91 @@ use loki_gguf::{GgmlType, GgufFile};
 use serde::{Deserialize, Serialize};
 
 use crate::config::ModelConfig;
-use crate::disk_stream::{PrefetchRing, PrefetchStats, RecordStore};
+use crate::disk_stream::{DiskStreamError, PrefetchRing, PrefetchStats, RecordStore};
 use crate::host_cache::{try_alloc_packed, HostBytes, HostCache, HostCacheStats};
 use crate::EngineError;
 
 pub const EXPERT_PACK_MAGIC: &[u8; 8] = b"LOKIEXP1";
-pub const EXPERT_PACK_VERSION: u32 = 1;
+pub const EXPERT_PACK_VERSION: u32 = 2;
 pub const EXPERT_PACK_HEADER_BYTES: usize = 4096;
+pub const EXPERT_PACK_HEADER_PREFIX_BYTES: usize = 128;
+pub const EXPERT_PACK_LAYER_ENTRY_BYTES: usize = 16;
+/// Maximum transformer layers representable in the fixed 4096-byte header.
+pub const MAX_PACK_LAYERS: usize =
+    (EXPERT_PACK_HEADER_BYTES - EXPERT_PACK_HEADER_PREFIX_BYTES) / EXPERT_PACK_LAYER_ENTRY_BYTES;
 pub const EXPERT_PACK_FILE_NAME: &str = "loki-experts.lokipack";
 const BLOCK: usize = 4096;
+static PACK_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Deterministic 256-bit content hash (four independent 64-bit FNV-1a lanes
+/// with distinct offset bases, folding 8-byte chunks plus the tail). Used for
+/// pack source identity and payload corruption detection; it is an integrity
+/// hash, not a cryptographic signature.
+#[derive(Clone)]
+struct Hasher256 {
+    lanes: [u64; 4],
+}
+
+impl Hasher256 {
+    fn new() -> Self {
+        Self {
+            lanes: [
+                0xcbf2_9ce4_8422_2325,
+                0x9e37_79b9_7f4a_7c15,
+                0x8422_2325_cbf2_9ce4,
+                0xd1b5_4a32_d192_ed03,
+            ],
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        const PRIMES: [u64; 4] = [
+            0x0000_0100_0000_01b3,
+            0x0000_0100_0000_01b5,
+            0x0000_0100_0000_01b9,
+            0x0000_0100_0000_01bb,
+        ];
+        let mut chunks = data.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+            for (lane, prime) in self.lanes.iter_mut().zip(PRIMES.iter()) {
+                *lane ^= word;
+                *lane = lane.wrapping_mul(*prime);
+                *lane ^= *lane >> 29;
+            }
+        }
+        for &byte in chunks.remainder() {
+            for (lane, prime) in self.lanes.iter_mut().zip(PRIMES.iter()) {
+                *lane ^= byte as u64;
+                *lane = lane.wrapping_mul(*prime);
+            }
+        }
+    }
+
+    fn update_u64(&mut self, value: u64) {
+        self.update(&value.to_le_bytes());
+    }
+
+    fn update_str(&mut self, value: &str) {
+        self.update_u64(value.len() as u64);
+        self.update(value.as_bytes());
+    }
+
+    fn finish(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (i, lane) in self.lanes.iter().enumerate() {
+            // Final avalanche so the four lanes are well separated.
+            let mut x = *lane;
+            x ^= x >> 30;
+            x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x ^= x >> 27;
+            x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^= x >> 31;
+            out[i * 8..(i + 1) * 8].copy_from_slice(&x.to_le_bytes());
+        }
+        out
+    }
+}
 
 #[derive(Debug, Clone)]
 struct LayerLayout {
@@ -154,6 +239,8 @@ pub struct ExpertTier {
     mmap_records: AtomicU64,
     disk_records: AtomicU64,
     disk_bytes_read: AtomicU64,
+    #[cfg(test)]
+    test_fail_next_record: AtomicU64,
 }
 
 impl std::fmt::Debug for ExpertTier {
@@ -185,6 +272,12 @@ fn parse_layout(
             "expert tier requires an MoE model with routed experts".to_string(),
         ));
     }
+    if cfg.n_layer > MAX_PACK_LAYERS {
+        return Err(EngineError::Inference(format!(
+            "expert pack header supports at most {MAX_PACK_LAYERS} layers ({} bytes per layer entry in a {EXPERT_PACK_HEADER_BYTES}-byte header), but the model has {} layers",
+            EXPERT_PACK_LAYER_ENTRY_BYTES, cfg.n_layer
+        )));
+    }
     let ne = cfg.n_expert;
     let mut layouts = Vec::with_capacity(cfg.n_layer);
     let mut max_record = 0usize;
@@ -206,6 +299,11 @@ fn parse_layout(
             if per == 0 {
                 return Err(EngineError::Inference(format!(
                     "expert tensor '{name}' has zero-sized expert slices"
+                )));
+            }
+            if per > u32::MAX as usize {
+                return Err(EngineError::Inference(format!(
+                    "expert tensor '{name}' expert slice size {per} exceeds the 32-bit pack header limit"
                 )));
             }
             if !info.ty.is_supported() {
@@ -237,7 +335,20 @@ fn header_bytes(
     layouts: &[LayerLayout],
     n_expert: usize,
     record_bytes: usize,
+    source_identity: &[u8; 32],
+    payload_checksum: &[u8; 32],
 ) -> Result<Vec<u8>, EngineError> {
+    if layouts.len() > MAX_PACK_LAYERS {
+        return Err(EngineError::Inference(format!(
+            "expert pack header supports at most {MAX_PACK_LAYERS} layers, got {}",
+            layouts.len()
+        )));
+    }
+    if n_expert > u32::MAX as usize {
+        return Err(EngineError::Inference(format!(
+            "expert count {n_expert} exceeds the 32-bit pack header limit"
+        )));
+    }
     let mut h = vec![0u8; EXPERT_PACK_HEADER_BYTES];
     h[0..8].copy_from_slice(EXPERT_PACK_MAGIC);
     h[8..12].copy_from_slice(&EXPERT_PACK_VERSION.to_le_bytes());
@@ -245,46 +356,63 @@ fn header_bytes(
     h[16..20].copy_from_slice(&(n_expert as u32).to_le_bytes());
     h[20..24].copy_from_slice(&0u32.to_le_bytes());
     h[24..32].copy_from_slice(&(record_bytes as u64).to_le_bytes());
-    let need = 32 + layouts.len() * 24;
-    if need > EXPERT_PACK_HEADER_BYTES {
-        return Err(EngineError::Inference(format!(
-            "expert pack header needs {need} bytes for {} layers, above the {EXPERT_PACK_HEADER_BYTES}-byte header block",
-            layouts.len()
-        )));
-    }
-    let mut off = 32;
+    h[32..64].copy_from_slice(source_identity);
+    h[64..96].copy_from_slice(payload_checksum);
+    let mut off = EXPERT_PACK_HEADER_PREFIX_BYTES;
     for l in layouts {
-        h[off..off + 8].copy_from_slice(&(l.gate_len as u64).to_le_bytes());
-        h[off + 8..off + 16].copy_from_slice(&(l.up_len as u64).to_le_bytes());
-        h[off + 16..off + 24].copy_from_slice(&(l.down_len as u64).to_le_bytes());
-        off += 24;
+        let gl = u32::try_from(l.gate_len).map_err(|_| {
+            EngineError::Inference(format!("gate slice length {} exceeds u32", l.gate_len))
+        })?;
+        let ul = u32::try_from(l.up_len).map_err(|_| {
+            EngineError::Inference(format!("up slice length {} exceeds u32", l.up_len))
+        })?;
+        let dl = u32::try_from(l.down_len).map_err(|_| {
+            EngineError::Inference(format!("down slice length {} exceeds u32", l.down_len))
+        })?;
+        h[off..off + 4].copy_from_slice(&gl.to_le_bytes());
+        h[off + 4..off + 8].copy_from_slice(&ul.to_le_bytes());
+        h[off + 8..off + 12].copy_from_slice(&dl.to_le_bytes());
+        h[off + 12] = l.gate_ty as u8;
+        h[off + 13] = l.up_ty as u8;
+        h[off + 14] = l.down_ty as u8;
+        h[off + 15] = 0;
+        off += EXPERT_PACK_LAYER_ENTRY_BYTES;
     }
     Ok(h)
 }
+
+type PayloadChecksum = [u8; 32];
 
 fn validate_header(
     header: &[u8],
     layouts: &[LayerLayout],
     n_expert: usize,
     record_bytes: usize,
+    source_identity: &[u8; 32],
     path: &Path,
-) -> Result<(), EngineError> {
-    if header.len() < EXPERT_PACK_HEADER_BYTES || &header[0..8] != EXPERT_PACK_MAGIC {
+) -> Result<PayloadChecksum, EngineError> {
+    if header.len() != EXPERT_PACK_HEADER_BYTES || &header[0..8] != EXPERT_PACK_MAGIC {
         return Err(EngineError::Inference(format!(
-            "disk expert pack '{}' is not a Loki expert pack (bad magic); remove it or choose another --moe-expert-dir",
+            "disk expert pack '{}' is not a Loki expert pack (bad magic/size); remove it or choose another --moe-expert-dir",
             path.display()
         )));
     }
     let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
     if version != EXPERT_PACK_VERSION {
         return Err(EngineError::Inference(format!(
-            "disk expert pack '{}' has unsupported version {version} (expected {EXPERT_PACK_VERSION})",
+            "disk expert pack '{}' has unsupported version {version} (expected {EXPERT_PACK_VERSION}); remove it or choose another --moe-expert-dir",
             path.display()
         )));
     }
     let h_layers = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
     let h_experts = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
     let h_record = u64::from_le_bytes(header[24..32].try_into().unwrap()) as usize;
+    if h_layers > MAX_PACK_LAYERS || layouts.len() > MAX_PACK_LAYERS {
+        return Err(EngineError::Inference(format!(
+            "disk expert pack '{}' has invalid layer count {h_layers} (max {MAX_PACK_LAYERS})",
+            path.display()
+        )));
+    }
     if h_layers != layouts.len() || h_experts != n_expert || h_record != record_bytes {
         return Err(EngineError::Inference(format!(
             "disk expert pack '{}' layout mismatch: pack has {h_layers} layers x {h_experts} experts, {h_record}-byte records; model needs {} layers x {n_expert} experts, {record_bytes}-byte records. Use a different --moe-expert-dir or remove the stale pack",
@@ -292,12 +420,46 @@ fn validate_header(
             layouts.len()
         )));
     }
-    let mut off = 32;
+    if &header[32..64] != source_identity {
+        return Err(EngineError::Inference(format!(
+            "disk expert pack '{}' belongs to a different model or quantization (source identity mismatch); use a different --moe-expert-dir or remove the stale pack",
+            path.display()
+        )));
+    }
+    let payload_checksum: PayloadChecksum = header[64..96].try_into().unwrap();
+    let mut off = EXPERT_PACK_HEADER_PREFIX_BYTES;
     for (layer, layout) in layouts.iter().enumerate() {
-        let gl = u64::from_le_bytes(header[off..off + 8].try_into().unwrap()) as usize;
-        let ul = u64::from_le_bytes(header[off + 8..off + 16].try_into().unwrap()) as usize;
-        let dl = u64::from_le_bytes(header[off + 16..off + 24].try_into().unwrap()) as usize;
-        off += 24;
+        if off + EXPERT_PACK_LAYER_ENTRY_BYTES > header.len() {
+            return Err(EngineError::Inference(format!(
+                "disk expert pack '{}' header is truncated for layer {layer}",
+                path.display()
+            )));
+        }
+        let gl = u32::from_le_bytes(header[off..off + 4].try_into().unwrap()) as usize;
+        let ul = u32::from_le_bytes(header[off + 4..off + 8].try_into().unwrap()) as usize;
+        let dl = u32::from_le_bytes(header[off + 8..off + 12].try_into().unwrap()) as usize;
+        let gate_ty = GgmlType::from_u32(header[off + 12] as u32).map_err(|_| {
+            EngineError::Inference(format!(
+                "disk expert pack '{}' layer {layer} has invalid gate type id {}",
+                path.display(),
+                header[off + 12]
+            ))
+        })?;
+        let up_ty = GgmlType::from_u32(header[off + 13] as u32).map_err(|_| {
+            EngineError::Inference(format!(
+                "disk expert pack '{}' layer {layer} has invalid up type id {}",
+                path.display(),
+                header[off + 13]
+            ))
+        })?;
+        let down_ty = GgmlType::from_u32(header[off + 14] as u32).map_err(|_| {
+            EngineError::Inference(format!(
+                "disk expert pack '{}' layer {layer} has invalid down type id {}",
+                path.display(),
+                header[off + 14]
+            ))
+        })?;
+        off += EXPERT_PACK_LAYER_ENTRY_BYTES;
         if gl != layout.gate_len || ul != layout.up_len || dl != layout.down_len {
             return Err(EngineError::Inference(format!(
                 "disk expert pack '{}' layer {layer} slice sizes mismatch: pack [{gl},{ul},{dl}], model [{},{},{}]. Use a different --moe-expert-dir or remove the stale pack",
@@ -307,8 +469,20 @@ fn validate_header(
                 layout.down_len
             )));
         }
+        if gate_ty != layout.gate_ty || up_ty != layout.up_ty || down_ty != layout.down_ty {
+            return Err(EngineError::Inference(format!(
+                "disk expert pack '{}' layer {layer} quant types mismatch: pack [{:?},{:?},{:?}], model [{:?},{:?},{:?}]. Use a different --moe-expert-dir or remove the stale pack",
+                path.display(),
+                gate_ty,
+                up_ty,
+                down_ty,
+                layout.gate_ty,
+                layout.up_ty,
+                layout.down_ty
+            )));
+        }
     }
-    Ok(())
+    Ok(payload_checksum)
 }
 
 fn layer_tensor_names(layer: usize) -> (String, String, String) {
@@ -319,11 +493,101 @@ fn layer_tensor_names(layer: usize) -> (String, String, String) {
     )
 }
 
+/// Path-independent source identity: model metadata/config, every tensor's
+/// name/type/dims/byte length (so quant-type changes are detected even when
+/// slice lengths coincide), and a content hash of all routed-expert slices.
+fn compute_source_identity(
+    gguf: &GgufFile,
+    cfg: &ModelConfig,
+    layouts: &[LayerLayout],
+) -> Result<[u8; 32], EngineError> {
+    let mut h = Hasher256::new();
+    h.update_str("loki-expert-source-v2");
+    h.update_str(&cfg.arch);
+    h.update_str(&cfg.name);
+    for value in [
+        cfg.n_vocab as u64,
+        cfg.n_embd as u64,
+        cfg.n_layer as u64,
+        cfg.n_ff as u64,
+        cfg.n_head as u64,
+        cfg.n_head_kv as u64,
+        cfg.key_len as u64,
+        cfg.value_len as u64,
+        cfg.n_expert as u64,
+        cfg.n_expert_used as u64,
+        cfg.n_ff_expert as u64,
+    ] {
+        h.update_u64(value);
+    }
+    for key in [
+        "general.name",
+        "general.architecture",
+        "general.file_type",
+        "general.quantization_version",
+    ] {
+        if let Some(value) = gguf.get(key) {
+            h.update_str(key);
+            h.update_str(&format!("{value:?}"));
+        }
+    }
+    if let Some(meta) = gguf.metadata().get("tokenizer.ggml.tokens") {
+        h.update_str("tokenizer.ggml.tokens");
+        h.update_str(&format!("{meta:?}"));
+    }
+    for info in gguf.tensors() {
+        h.update_str(&info.name);
+        h.update_u64(info.ty as u64);
+        h.update_u64(info.byte_len);
+        h.update_u64(info.dims.len() as u64);
+        for &dim in &info.dims {
+            h.update_u64(dim);
+        }
+    }
+    for layer in 0..layouts.len() {
+        let (gate_name, up_name, down_name) = layer_tensor_names(layer);
+        h.update(&gguf.tensor_bytes(&gate_name)?);
+        h.update(&gguf.tensor_bytes(&up_name)?);
+        h.update(&gguf.tensor_bytes(&down_name)?);
+    }
+    Ok(h.finish())
+}
+
+struct TempPackGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for TempPackGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn reject_symlink(path: &Path, what: &str) -> Result<(), EngineError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(EngineError::Inference(format!(
+            "refusing to use {what} '{}': symlinks are not allowed in the expert pack directory",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(EngineError::Inference(format!(
+            "failed to inspect {what} '{}': {e}",
+            path.display()
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_pack_file(
     gguf: &GgufFile,
     layouts: &[LayerLayout],
     n_expert: usize,
     record_bytes: usize,
+    source_identity: &[u8; 32],
     dir: &Path,
     path: &Path,
 ) -> Result<(), EngineError> {
@@ -333,58 +597,144 @@ fn build_pack_file(
             dir.display()
         ))
     })?;
-    let tmp = dir.join(format!("{EXPERT_PACK_FILE_NAME}.tmp"));
-    let header = header_bytes(layouts, n_expert, record_bytes)?;
-    let file = File::create(&tmp).map_err(|e| {
-        EngineError::Inference(format!(
-            "failed to create expert pack '{}': {e}",
-            tmp.display()
-        ))
-    })?;
-    let mut w = BufWriter::new(file);
+    reject_symlink(path, "expert pack")?;
+    let n = PACK_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        "{EXPERT_PACK_FILE_NAME}.tmp.{}.{}",
+        std::process::id(),
+        n
+    ));
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| {
+            EngineError::Inference(format!(
+                "failed to create unique expert pack temp file '{}': {e}",
+                tmp.display()
+            ))
+        })?;
+    let mut guard = TempPackGuard {
+        path: tmp.clone(),
+        armed: true,
+    };
     let io_err = |what: &str, e: std::io::Error| {
         EngineError::Inference(format!(
             "failed to write expert pack '{}' ({what}): {e}",
             tmp.display()
         ))
     };
-    w.write_all(&header).map_err(|e| io_err("header", e))?;
-    let pad = vec![0u8; BLOCK];
-    for layer in 0..layouts.len() {
-        let layout = &layouts[layer];
-        let (gate_name, up_name, down_name) = layer_tensor_names(layer);
-        let gate = gguf.tensor_bytes(&gate_name)?;
-        let up = gguf.tensor_bytes(&up_name)?;
-        let down = gguf.tensor_bytes(&down_name)?;
-        for expert in 0..n_expert {
-            let g = &gate[expert * layout.gate_len..(expert + 1) * layout.gate_len];
-            let u = &up[expert * layout.up_len..(expert + 1) * layout.up_len];
-            let d = &down[expert * layout.down_len..(expert + 1) * layout.down_len];
-            w.write_all(g).map_err(|e| io_err("gate slice", e))?;
-            w.write_all(u).map_err(|e| io_err("up slice", e))?;
-            w.write_all(d).map_err(|e| io_err("down slice", e))?;
-            let used = layout.record_len();
-            let mut remaining = record_bytes.saturating_sub(used);
-            while remaining > 0 {
-                let n = remaining.min(pad.len());
-                w.write_all(&pad[..n])
-                    .map_err(|e| io_err("record padding", e))?;
-                remaining -= n;
+    let payload_checksum = {
+        let mut w = BufWriter::new(file);
+        w.write_all(&vec![0u8; EXPERT_PACK_HEADER_BYTES])
+            .map_err(|e| io_err("header placeholder", e))?;
+        let mut payload_hasher = Hasher256::new();
+        let pad = vec![0u8; BLOCK];
+        for layer in 0..layouts.len() {
+            let layout = &layouts[layer];
+            let (gate_name, up_name, down_name) = layer_tensor_names(layer);
+            let gate = gguf.tensor_bytes(&gate_name)?;
+            let up = gguf.tensor_bytes(&up_name)?;
+            let down = gguf.tensor_bytes(&down_name)?;
+            for expert in 0..n_expert {
+                let g = &gate[expert * layout.gate_len..(expert + 1) * layout.gate_len];
+                let u = &up[expert * layout.up_len..(expert + 1) * layout.up_len];
+                let d = &down[expert * layout.down_len..(expert + 1) * layout.down_len];
+                payload_hasher.update(g);
+                payload_hasher.update(u);
+                payload_hasher.update(d);
+                w.write_all(g).map_err(|e| io_err("gate slice", e))?;
+                w.write_all(u).map_err(|e| io_err("up slice", e))?;
+                w.write_all(d).map_err(|e| io_err("down slice", e))?;
+                let used = layout.record_len();
+                let mut remaining = record_bytes.saturating_sub(used);
+                while remaining > 0 {
+                    let count = remaining.min(pad.len());
+                    w.write_all(&pad[..count])
+                        .map_err(|e| io_err("record padding", e))?;
+                    remaining -= count;
+                }
             }
         }
-    }
-    w.flush().map_err(|e| io_err("flush", e))?;
-    drop(w);
-    if path.exists() {
-        // A stale/foreign pack exists; replace only after successful build.
-        let _ = std::fs::remove_file(path);
-    }
+        let checksum = payload_hasher.finish();
+        w.flush().map_err(|e| io_err("flush", e))?;
+        let mut file = w
+            .into_inner()
+            .map_err(|e| io_err("flush buffer", e.into_error()))?;
+        let header = header_bytes(layouts, n_expert, record_bytes, source_identity, &checksum)?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| io_err("seek header", e))?;
+        file.write_all(&header).map_err(|e| io_err("header", e))?;
+        file.flush().map_err(|e| io_err("flush header", e))?;
+        file.sync_all().map_err(|e| io_err("sync", e))?;
+        checksum
+    };
+    let _ = payload_checksum;
+    reject_symlink(path, "expert pack")?;
     std::fs::rename(&tmp, path).map_err(|e| {
         EngineError::Inference(format!(
-            "failed to publish expert pack '{}': {e}",
+            "failed to atomically publish expert pack '{}' from '{}': {e}",
+            path.display(),
+            tmp.display()
+        ))
+    })?;
+    guard.armed = false;
+    if let Ok(dir_handle) = File::open(dir) {
+        // Best-effort directory metadata sync after rename (ignored on
+        // platforms where directories cannot be synced).
+        let _ = dir_handle.sync_all();
+    }
+    Ok(())
+}
+
+fn verify_payload_checksum(
+    ring: &PrefetchRing,
+    layouts: &[LayerLayout],
+    n_expert: usize,
+    expected: &[u8; 32],
+    path: &Path,
+) -> Result<(), EngineError> {
+    let records = (layouts.len() * n_expert) as u64;
+    let indices: Vec<u64> = (0..records).collect();
+    ring.prefetch(&indices).map_err(|e| {
+        EngineError::Inference(format!(
+            "failed to start payload verification for expert pack '{}': {e}",
             path.display()
         ))
     })?;
+    let mut hasher = Hasher256::new();
+    for _ in 0..records {
+        let record = ring.next_record().map_err(|e| {
+            EngineError::Inference(format!(
+                "failed to verify expert pack '{}': {e}",
+                path.display()
+            ))
+        })?;
+        let layer = (record.index() as usize) / n_expert;
+        let payload = layouts.get(layer).map(|l| l.record_len()).ok_or_else(|| {
+            EngineError::Inference(format!(
+                "expert pack '{}' record {} maps to invalid layer {layer}",
+                path.display(),
+                record.index()
+            ))
+        })?;
+        let raw = record.bytes();
+        if raw.len() < payload {
+            return Err(EngineError::Inference(format!(
+                "expert pack '{}' record {} is {} bytes, expected at least {payload}",
+                path.display(),
+                record.index(),
+                raw.len()
+            )));
+        }
+        hasher.update(&raw[..payload]);
+    }
+    if &hasher.finish() != expected {
+        return Err(EngineError::Inference(format!(
+            "disk expert pack '{}' payload checksum mismatch (corrupted or modified); remove it or choose another --moe-expert-dir",
+            path.display()
+        )));
+    }
     Ok(())
 }
 
@@ -428,6 +778,8 @@ impl ExpertTier {
                 ))
             })?;
             let pack_path = dir.join(EXPERT_PACK_FILE_NAME);
+            reject_symlink(&pack_path, "expert pack")?;
+            let source_identity = compute_source_identity(gguf.as_ref(), cfg, &layouts)?;
             let mut pack_built = false;
             if !pack_path.exists() {
                 build_pack_file(
@@ -435,17 +787,18 @@ impl ExpertTier {
                     &layouts,
                     n_expert,
                     record_bytes,
+                    &source_identity,
                     dir,
                     &pack_path,
                 )?;
                 pack_built = true;
             }
-            let store = RecordStore::open(&pack_path, 1, record_bytes).map_err(|e| {
+            let store = Arc::new(RecordStore::open(&pack_path, 1, record_bytes).map_err(|e| {
                 EngineError::Inference(format!(
                     "failed to open disk expert pack '{}': {e}",
                     pack_path.display()
                 ))
-            })?;
+            })?);
             let header = store
                 .read_blocks(0, 1)
                 .map_err(|e| {
@@ -456,7 +809,14 @@ impl ExpertTier {
                 })?
                 .as_slice()
                 .to_vec();
-            validate_header(&header, &layouts, n_expert, record_bytes, &pack_path)?;
+            let payload_checksum = validate_header(
+                &header,
+                &layouts,
+                n_expert,
+                record_bytes,
+                &source_identity,
+                &pack_path,
+            )?;
             let records = (layouts.len() * n_expert) as u64;
             if store.record_count() != records {
                 return Err(EngineError::Inference(format!(
@@ -466,12 +826,15 @@ impl ExpertTier {
                 )));
             }
             let pack_bytes = store.info().total_blocks * BLOCK as u64;
-            let ring = PrefetchRing::new(Arc::new(store), slots).map_err(|e| {
+            let ring = PrefetchRing::new(Arc::clone(&store), slots).map_err(|e| {
                 EngineError::Inference(format!(
                     "failed to start prefetch ring for '{}': {e}",
                     pack_path.display()
                 ))
             })?;
+            if !pack_built {
+                verify_payload_checksum(&ring, &layouts, n_expert, &payload_checksum, &pack_path)?;
+            }
             disk = Some(DiskTier {
                 pack_path,
                 pack_bytes,
@@ -496,7 +859,14 @@ impl ExpertTier {
             mmap_records: AtomicU64::new(0),
             disk_records: AtomicU64::new(0),
             disk_bytes_read: AtomicU64::new(0),
+            #[cfg(test)]
+            test_fail_next_record: AtomicU64::new(u64::MAX),
         })
+    }
+
+    #[cfg(test)]
+    fn fail_next_record(&self, index: u64) {
+        self.test_fail_next_record.store(index, Ordering::Relaxed);
     }
 
     pub fn n_layer(&self) -> usize {
@@ -624,14 +994,43 @@ impl ExpertTier {
             })?;
         }
         loop {
-            let prefetched = disk.ring.next_record().map_err(|e| {
-                fetch.requested.remove(&key);
-                EngineError::Inference(format!(
-                    "disk expert read failed (layer {layer} expert {expert}): {e}"
-                ))
-            })?;
+            let prefetched = match disk.ring.next_record() {
+                Ok(record) => record,
+                Err(DiskStreamError::ReadFailed { index, message }) => {
+                    // The failed record may have been prefetched ahead of the
+                    // requested key. Drop its requested marker so a later get
+                    // for it re-enqueues instead of waiting forever on an
+                    // empty ring.
+                    fetch.requested.remove(&index);
+                    if index == key {
+                        return Err(EngineError::Inference(format!(
+                            "disk expert read failed (layer {layer} expert {expert}): record {index}: {message}"
+                        )));
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    // Ring canceled/stopped: no queued record can complete;
+                    // clear all markers so callers can retry/report clearly.
+                    fetch.requested.clear();
+                    return Err(EngineError::Inference(format!(
+                        "disk expert read failed (layer {layer} expert {expert}): {e}"
+                    )));
+                }
+            };
             let idx = prefetched.index();
             fetch.requested.remove(&idx);
+            #[cfg(test)]
+            if self.test_fail_next_record.load(Ordering::Relaxed) == idx {
+                self.test_fail_next_record
+                    .store(u64::MAX, Ordering::Relaxed);
+                if idx == key {
+                    return Err(EngineError::Inference(format!(
+                        "disk expert read failed (layer {layer} expert {expert}): injected failure for record {idx}"
+                    )));
+                }
+                continue;
+            }
             let rec_layer = (idx / self.n_expert as u64) as usize;
             let payload = self
                 .layouts
@@ -924,5 +1323,164 @@ mod tests {
         assert!(tier.get(0, cfg.n_expert).is_err());
         assert!(tier.prefetch(0, &[cfg.n_expert as u32]).is_err());
         let _ = std::fs::remove_dir_all(model_path.parent().unwrap());
+    }
+
+    #[test]
+    fn rejects_pack_from_different_model_or_quant_or_corrupted_payload() {
+        let (model_path, gguf, cfg) = fixture();
+        let dir = temp_dir("foreign");
+        let _tier = ExpertTier::new(Arc::clone(&gguf), &cfg, 0, Some(&dir), 2).unwrap();
+        let pack = dir.join(EXPERT_PACK_FILE_NAME);
+
+        // Same geometry/quant, different weights (different model seed):
+        // must reject by source identity instead of reusing the pack.
+        let mut spec2 = crate::test_support::TinyMoeSpec::small("qwen3moe", GgmlType::F32);
+        spec2.seed ^= 0x55aa;
+        let (model2, gguf2, cfg2) = write_tiny_moe_model("tier-foreign", &spec2);
+        let gguf2 = Arc::new(gguf2);
+        let err = ExpertTier::new(Arc::clone(&gguf2), &cfg2, 0, Some(&dir), 2).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("different model or quantization"),
+            "expected source identity mismatch, got: {msg}"
+        );
+
+        // Quant-type change in the header (same lengths): must reject.
+        let mut data = std::fs::read(&pack).unwrap();
+        let type_off = EXPERT_PACK_HEADER_PREFIX_BYTES + 12; // layer 0 gate_ty
+        data[type_off] = GgmlType::F16 as u8;
+        std::fs::write(&pack, &data).unwrap();
+        let err = ExpertTier::new(Arc::clone(&gguf), &cfg, 0, Some(&dir), 2).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("quant types mismatch"),
+            "expected quant-type mismatch, got: {msg}"
+        );
+
+        // Restore valid header byte, then corrupt one payload byte: the
+        // stored payload checksum must reject it on reuse.
+        data[type_off] = GgmlType::F32 as u8;
+        data[EXPERT_PACK_HEADER_BYTES + 17] ^= 0xA5;
+        std::fs::write(&pack, &data).unwrap();
+        let err = ExpertTier::new(Arc::clone(&gguf), &cfg, 0, Some(&dir), 2).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("payload checksum mismatch"),
+            "expected payload checksum mismatch, got: {msg}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(model_path.parent().unwrap());
+        let _ = std::fs::remove_dir_all(model2.parent().unwrap());
+    }
+
+    #[test]
+    fn concurrent_first_use_pack_build_publishes_valid_pack_and_cleans_temps() {
+        let (model_path, gguf, cfg) = fixture();
+        let dir = temp_dir("concurrent");
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let gguf = Arc::clone(&gguf);
+            let cfg = cfg.clone();
+            let dir = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                ExpertTier::new(gguf, &cfg, 0, Some(&dir), 2).map(|t| t.stats())
+            }));
+        }
+        for handle in handles {
+            let stats = handle.join().unwrap().expect("concurrent tier build");
+            assert!(stats.disk_enabled);
+            assert!(stats.prefetch.slots == 2);
+        }
+        let entries: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            entries.iter().all(|n| !n.contains(".tmp.")),
+            "temp pack files leaked: {entries:?}"
+        );
+        assert!(entries.iter().any(|n| n == EXPERT_PACK_FILE_NAME));
+        // A fresh open reuses and validates the published pack.
+        let tier = ExpertTier::new(Arc::clone(&gguf), &cfg, 0, Some(&dir), 2).unwrap();
+        assert!(!tier.stats().pack_built_this_load);
+        let rec = tier.get(0, 0).unwrap();
+        assert!(!rec.gate().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(model_path.parent().unwrap());
+    }
+
+    #[test]
+    fn failed_ahead_record_is_dropped_from_requested_state_and_does_not_hang() {
+        let (model_path, gguf, cfg) = fixture();
+        let dir = temp_dir("fail-ahead");
+        let tier = ExpertTier::new(Arc::clone(&gguf), &cfg, 0, Some(&dir), 2).unwrap();
+        // Records are layer-major: key 0 = (layer 0, expert 0), key 1 = (0,1).
+        tier.fail_next_record(0);
+        tier.prefetch(0, &[0, 1]).unwrap();
+        // get(1) drains ahead-record 0 first; the injected failure must not
+        // leave key 0 marked requested, and get(1) must still succeed.
+        let rec1 = tier.get(0, 1).unwrap();
+        assert_eq!(rec1.expert, 1);
+        // A later get(0) must re-enqueue instead of blocking on stale state.
+        let rec0 = tier.get(0, 0).unwrap();
+        assert_eq!(rec0.layer, 0);
+        assert_eq!(rec0.expert, 0);
+        assert!(!rec0.gate().is_empty());
+        let st = tier.stats();
+        assert_eq!(st.prefetch.failed, 0, "ring itself did not fail");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(model_path.parent().unwrap());
+    }
+
+    #[test]
+    fn header_layer_capacity_and_crafted_headers_are_checked_without_panics() {
+        let dummy = [0u8; 32];
+        let layout = LayerLayout {
+            gate_ty: GgmlType::F32,
+            up_ty: GgmlType::F32,
+            down_ty: GgmlType::F32,
+            gate_len: 16,
+            up_len: 16,
+            down_len: 16,
+        };
+        assert_eq!(MAX_PACK_LAYERS, 248);
+        let too_many = vec![layout.clone(); MAX_PACK_LAYERS + 1];
+        let err = header_bytes(&too_many, 1, 4096, &dummy, &dummy).unwrap_err();
+        assert!(err.to_string().contains("at most 248"), "{err}");
+
+        let mut header = vec![0u8; EXPERT_PACK_HEADER_BYTES];
+        header[0..8].copy_from_slice(EXPERT_PACK_MAGIC);
+        header[8..12].copy_from_slice(&EXPERT_PACK_VERSION.to_le_bytes());
+        header[12..16].copy_from_slice(&(MAX_PACK_LAYERS as u32).to_le_bytes());
+        header[16..20].copy_from_slice(&1u32.to_le_bytes());
+        header[24..32].copy_from_slice(&4096u64.to_le_bytes());
+        // h_layers=248 with an empty model layout: clean layout error, no OOB panic.
+        let err = validate_header(&header, &[], 1, 4096, &dummy, Path::new("crafted.lokipack"))
+            .unwrap_err();
+        assert!(err.to_string().contains("layout mismatch"), "{err}");
+
+        // Absurd layer count and truncated header are rejected safely.
+        header[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        let err = validate_header(
+            &header,
+            &[layout.clone()],
+            1,
+            4096,
+            &dummy,
+            Path::new("crafted.lokipack"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid layer count"), "{err}");
+        let err = validate_header(
+            &header[..100],
+            &[layout],
+            1,
+            4096,
+            &dummy,
+            Path::new("crafted.lokipack"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("bad magic/size"), "{err}");
     }
 }

@@ -515,6 +515,8 @@ fn run() -> Result<(), String> {
                 kv_pool_mib: None,
                 kv_page_kib: None,
                 moe_expert_cache_mib: Some(cache_mib),
+                host_expert_cache_mib: None,
+                mimo2_prefill_chunk: None,
                 moe_expert_format: format_mode,
                 moe_fast_path: if cli.fast_path == "off" {
                     MoeFastPath::Off
@@ -524,7 +526,7 @@ fn run() -> Result<(), String> {
                 max_materialize_bytes: None,
                 offload_mode: loki_engine::OffloadMode::Auto,
                 ram_budget_mib: None,
-                host_expert_cache_mib: None,
+                moe_host_cache_mib: None,
                 moe_expert_dir: None,
                 prefetch_slots: 0,
             };

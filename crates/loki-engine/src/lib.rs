@@ -60,6 +60,7 @@ pub use disk_stream::{
 };
 pub use expert_tier::{
     ExpertRecord, ExpertTier, ExpertTierStats, EXPERT_PACK_FILE_NAME, EXPERT_PACK_HEADER_BYTES,
+    EXPERT_PACK_HEADER_PREFIX_BYTES, EXPERT_PACK_LAYER_ENTRY_BYTES, MAX_PACK_LAYERS,
 };
 pub use forward::{KvCache, Runner};
 pub use generate::{
@@ -80,10 +81,10 @@ pub use kv_page::KvPagingStats;
 pub use moe_cache::{ExpertStorageMode, MoeCacheStats, RawExpertKind, RawQuantType};
 pub use moe_perf::MoePerfStats;
 pub use offload::{
-    geometry_from_gguf, plan_offload, OffloadError, OffloadMode, OffloadPolicy, RooflineEstimate,
-    TierGeometry, TierPlan, DEFAULT_PREFETCH_SLOTS, GPU_PLANNING_HEADROOM_PERCENT,
-    GPU_PLANNING_SCRATCH_BYTES, TIER_DISK_BW_GBPS, TIER_PCIE_BW_GBPS, TIER_RAM_BW_GBPS,
-    TIER_VRAM_BW_GBPS,
+    geometry_from_gguf, plan_offload, reconcile_plan_with_backend, MoeGpuResidency, OffloadError,
+    OffloadMode, OffloadPolicy, RooflineEstimate, TierGeometry, TierPlan, DEFAULT_PREFETCH_SLOTS,
+    GPU_PLANNING_HEADROOM_PERCENT, GPU_PLANNING_SCRATCH_BYTES, TIER_DISK_BW_GBPS,
+    TIER_PCIE_BW_GBPS, TIER_RAM_BW_GBPS, TIER_VRAM_BW_GBPS,
 };
 #[cfg(feature = "gpu")]
 pub use page_cache::{

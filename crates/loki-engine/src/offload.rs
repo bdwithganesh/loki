@@ -151,7 +151,7 @@ pub struct OffloadPolicy {
     pub ram_budget_mib: Option<u64>,
     /// Routed-expert host RAM cache budget in MiB (overrides `ram_budget_mib`
     /// for the expert tier; `Some(0)` disables the expert cache).
-    pub host_expert_cache_mib: Option<u64>,
+    pub moe_host_cache_mib: Option<u64>,
     /// Directory for the on-disk expert record pack (`--moe-expert-dir`).
     pub disk_dir: Option<PathBuf>,
     /// Prefetch ring depth (0 = default 2).
@@ -163,14 +163,14 @@ pub struct OffloadPolicy {
 impl OffloadPolicy {
     /// Effective host RAM cache budget in MiB for the expert/weight tier.
     pub fn effective_ram_budget_mib(&self) -> Option<u64> {
-        self.host_expert_cache_mib.or(self.ram_budget_mib)
+        self.moe_host_cache_mib.or(self.ram_budget_mib)
     }
 
     /// True when the policy requests any offload feature beyond defaults.
     pub fn is_explicit(&self) -> bool {
         self.mode != OffloadMode::Auto
             || self.ram_budget_mib.is_some()
-            || self.host_expert_cache_mib.is_some()
+            || self.moe_host_cache_mib.is_some()
             || self.disk_dir.is_some()
             || self.prefetch_slots != 0
     }
@@ -419,29 +419,28 @@ pub fn geometry_from_gguf(
     slots: usize,
     kv_type: KvCacheType,
     gpu_weights: GpuWeightFormat,
-) -> TierGeometry {
+) -> Result<TierGeometry, OffloadError> {
     let mut layer_weight_bytes = vec![0u64; config.n_layer];
     let mut layer_expert_bytes = vec![0u64; config.n_layer];
     let mut layer_non_expert_bytes = vec![0u64; config.n_layer];
     let mut layer_gpu_bytes = vec![0u64; config.n_layer];
     let mut layer_expert_gpu_bytes = vec![0u64; config.n_layer];
     let mut expert_bytes = 0u64;
-    let expert_suffixes = [
-        "ffn_gate_exps.weight",
-        "ffn_up_exps.weight",
-        "ffn_down_exps.weight",
-    ];
     for info in gguf.tensors() {
         let bytes = info.byte_len;
-        let gpu_bytes = tensor_gpu_bytes(info, gpu_weights)
-            .unwrap_or_else(|_| align_up(info.numel.saturating_mul(2), 256));
+        let gpu_bytes = tensor_gpu_bytes(info, gpu_weights).map_err(|e| {
+            OffloadError::InvalidPolicy(format!(
+                "cannot size tensor '{}' for GPU weight format {}: {e}",
+                info.name, gpu_weights
+            ))
+        })?;
         if let Some(rest) = info.name.strip_prefix("blk.") {
             if let Some((layer_str, suffix)) = rest.split_once('.') {
                 if let Ok(layer) = layer_str.parse::<usize>() {
                     if layer < config.n_layer {
                         layer_weight_bytes[layer] = layer_weight_bytes[layer].saturating_add(bytes);
                         layer_gpu_bytes[layer] = layer_gpu_bytes[layer].saturating_add(gpu_bytes);
-                        let is_expert = expert_suffixes.iter().any(|s| *s == suffix);
+                        let is_expert = suffix.ends_with("_exps.weight");
                         if is_expert {
                             layer_expert_bytes[layer] =
                                 layer_expert_bytes[layer].saturating_add(bytes);
@@ -460,16 +459,38 @@ pub fn geometry_from_gguf(
         .tensor("output.weight")
         .or_else(|| gguf.tensor("token_embd.weight"));
     let head_bytes = head_tensor.map(|t| t.byte_len).unwrap_or(0);
-    let gpu_head_bytes = head_tensor
-        .map(|t| {
-            tensor_gpu_bytes(t, gpu_weights)
-                .unwrap_or_else(|_| align_up(t.numel.saturating_mul(2), 256))
-        })
-        .unwrap_or(0);
+    let gpu_head_bytes = match head_tensor {
+        Some(t) => tensor_gpu_bytes(t, gpu_weights).map_err(|e| {
+            OffloadError::InvalidPolicy(format!(
+                "cannot size output head '{}' for GPU weight format {}: {e}",
+                t.name, gpu_weights
+            ))
+        })?,
+        None => 0,
+    };
     let embed_bytes = gguf
         .tensor("token_embd.weight")
         .map(|t| t.byte_len)
         .unwrap_or(0);
+    let total_expert_bytes: u64 = layer_expert_bytes.iter().copied().sum();
+    let geom_is_moe = total_expert_bytes > 0;
+    if config.is_moe() != geom_is_moe {
+        return Err(OffloadError::InvalidPolicy(format!(
+            "routed-expert tensor layout is inconsistent with the model config (config is_moe={}, {} routed-expert bytes across {} layers)",
+            config.is_moe(),
+            total_expert_bytes,
+            config.n_layer
+        )));
+    }
+    if config.is_moe() {
+        for l in 0..config.n_layer {
+            if layer_expert_bytes[l] == 0 || layer_expert_gpu_bytes[l] == 0 {
+                return Err(OffloadError::InvalidPolicy(format!(
+                    "MoE layer {l} has no routed-expert tensors (expected blk.{l}.ffn_{{gate,up,down}}_exps.weight)"
+                )));
+            }
+        }
+    }
     let mut gpu_expert_bytes = 0u64;
     if config.n_expert > 0 {
         for l in 0..config.n_layer {
@@ -480,8 +501,10 @@ pub fn geometry_from_gguf(
         }
     }
     let kv_bytes_per_layer_per_slot =
-        config.kv_cache_bytes(capacity, 1, kv_type).unwrap_or(0) as u64;
-    TierGeometry {
+        config.kv_cache_bytes(capacity, 1, kv_type).ok_or_else(|| {
+            OffloadError::InvalidPolicy("KV cache size overflow while planning offload".into())
+        })? as u64;
+    Ok(TierGeometry {
         architecture: config.arch.clone(),
         n_layer: config.n_layer,
         n_expert: config.n_expert,
@@ -499,7 +522,7 @@ pub fn geometry_from_gguf(
         kv_bytes_per_layer_per_slot,
         slots: slots.max(1),
         context_capacity: capacity,
-    }
+    })
 }
 
 /// Bandwidth roofline estimate for a [`TierPlan`].
@@ -556,6 +579,18 @@ pub struct TierPlan {
     /// Bounded staging bytes for the prefetch ring (`slots * record_bytes`).
     pub staging_bytes: u64,
     pub prefetch_slots: u32,
+    /// GPU MoE expert-cache reserve (pool + upload ring) included in
+    /// `vram_resident_bytes` for GPU MoE modes (`0` for dense/CPU plans).
+    #[serde(default)]
+    pub moe_expert_cache_bytes: u64,
+    /// Upload-ring subset of `moe_expert_cache_bytes`.
+    #[serde(default)]
+    pub moe_upload_ring_bytes: u64,
+    /// True once the plan has been reconciled with an actually loaded backend
+    /// (layer count / MoE cache / CPU fallback). Pure planner output and
+    /// dedicated-architecture diagnostic plans carry `executed = false`.
+    #[serde(default)]
+    pub executed: bool,
     pub estimate: RooflineEstimate,
     pub notes: Vec<String>,
 }
@@ -583,7 +618,22 @@ pub fn expert_record_bytes(geom: &TierGeometry) -> u64 {
     align_up(geom.expert_bytes, 4096)
 }
 
-fn gpu_need_for_suffix(geom: &TierGeometry, k: usize, include_experts: bool) -> u64 {
+fn gpu_moe_min_cache_reserve(geom: &TierGeometry) -> u64 {
+    // The existing cache-aware GPU MoE planner needs room for at least one
+    // pool slot plus one upload-ring slot.
+    if geom.is_moe() {
+        geom.gpu_expert_bytes.saturating_mul(2)
+    } else {
+        0
+    }
+}
+
+fn gpu_need_for_suffix_kv(
+    geom: &TierGeometry,
+    k: usize,
+    include_experts: bool,
+    include_kv: bool,
+) -> u64 {
     if k == 0 {
         return 0;
     }
@@ -593,28 +643,68 @@ fn gpu_need_for_suffix(geom: &TierGeometry, k: usize, include_experts: bool) -> 
     for l in start..geom.n_layer {
         weights = weights.saturating_add(geom.gpu_layer_bytes(l, include_experts));
     }
-    let kv = geom
-        .kv_bytes_per_layer_per_slot
-        .saturating_mul(k as u64)
-        .saturating_mul(geom.slots.max(1) as u64);
+    if !include_experts {
+        weights = weights.saturating_add(gpu_moe_min_cache_reserve(geom));
+    }
+    let kv = if include_kv {
+        geom.kv_bytes_per_layer_per_slot
+            .saturating_mul(k as u64)
+            .saturating_mul(geom.slots.max(1) as u64)
+    } else {
+        0
+    };
     let base = weights
         .saturating_add(kv)
         .saturating_add(GPU_PLANNING_SCRATCH_BYTES);
     base.saturating_add(base.saturating_mul(GPU_PLANNING_HEADROOM_PERCENT) / 100)
 }
 
+fn gpu_need_for_suffix(geom: &TierGeometry, k: usize, include_experts: bool) -> u64 {
+    gpu_need_for_suffix_kv(geom, k, include_experts, true)
+}
+
 /// Pick the largest GPU suffix `k` in `0..=n_layer` whose planning need fits
 /// `vram_budget_bytes`.
 fn max_gpu_suffix(geom: &TierGeometry, vram_budget_bytes: u64, include_experts: bool) -> usize {
+    max_gpu_suffix_kv(geom, vram_budget_bytes, include_experts, true)
+}
+
+fn max_gpu_suffix_kv(
+    geom: &TierGeometry,
+    vram_budget_bytes: u64,
+    include_experts: bool,
+    include_kv: bool,
+) -> usize {
     let mut best = 0;
     for k in 1..=geom.n_layer {
-        if gpu_need_for_suffix(geom, k, include_experts) <= vram_budget_bytes {
+        if gpu_need_for_suffix_kv(geom, k, include_experts, include_kv) <= vram_budget_bytes {
             best = k;
         } else {
             break;
         }
     }
     best
+}
+
+fn active_gpu_suffix_parts(geom: &TierGeometry, gpu_layers: usize) -> (u64, u64) {
+    // Returns (non-expert GPU active bytes incl. head, active routed-expert
+    // GPU bytes) for the last `gpu_layers` layers.
+    let non_expert = geom.layer_non_expert_gpu_bytes();
+    let active = geom.active_gpu_layer_weights();
+    let exp_gpu = &geom.layer_expert_gpu_bytes;
+    let start = geom.n_layer.saturating_sub(gpu_layers);
+    let mut non_sum = geom.gpu_head_bytes;
+    let mut exp_sum = 0u64;
+    for l in start..geom.n_layer {
+        let layer_total = active.get(l).copied().unwrap_or(0);
+        let layer_non = non_expert.get(l).copied().unwrap_or(0);
+        let layer_exp_total = exp_gpu.get(l).copied().unwrap_or(0);
+        let layer_exp_active = layer_total.saturating_sub(layer_non);
+        let _ = layer_exp_total;
+        non_sum = non_sum.saturating_add(layer_non);
+        exp_sum = exp_sum.saturating_add(layer_exp_active);
+    }
+    (non_sum, exp_sum)
 }
 
 fn mib(bytes: u64) -> String {
@@ -697,15 +787,19 @@ pub fn plan_offload(geom: &TierGeometry, policy: &OffloadPolicy) -> Result<TierP
         policy.vram_budget_mib.unwrap_or(DEFAULT_VRAM_BUDGET_MIB),
         "VRAM",
     )?;
-    let ram_budget_bytes = match policy.effective_ram_budget_mib() {
-        Some(mib) => budget_bytes_from_mib(mib, "RAM/host-expert cache").or_else(|e| {
-            if mib == 0 {
-                Ok(0)
-            } else {
-                Err(e)
-            }
-        })?,
-        None => 0,
+    // `ram_budget_mib = 0` is invalid; only the MoE host-cache budget accepts
+    // an explicit 0 (disable the cache).
+    let ram_budget_bytes = match (policy.moe_host_cache_mib, policy.ram_budget_mib) {
+        (Some(0), _) => 0,
+        (Some(mib), _) => budget_bytes_from_mib(mib, "MoE host expert cache")?,
+        (None, Some(0)) => {
+            return Err(OffloadError::InvalidPolicy(
+                "RAM budget must be positive (got 0 MiB); omit --ram-budget-mib to disable it"
+                    .to_string(),
+            ));
+        }
+        (None, Some(mib)) => budget_bytes_from_mib(mib, "RAM")?,
+        (None, None) => 0,
     };
     let disk_dir = policy.disk_dir.as_ref();
     let is_moe = geom.is_moe();
@@ -716,11 +810,13 @@ pub fn plan_offload(geom: &TierGeometry, policy: &OffloadPolicy) -> Result<TierP
 
     let resolved = match policy.mode {
         OffloadMode::Auto => {
-            let fits_gpu = gpu_need_for_suffix(geom, geom.n_layer, true) <= vram_budget_bytes;
-            if fits_gpu {
-                OffloadMode::Gpu
-            } else if policy.paged_kv && !is_moe {
+            if policy.paged_kv
+                && !is_moe
+                && gpu_need_for_suffix_kv(geom, geom.n_layer, true, false) <= vram_budget_bytes
+            {
                 OffloadMode::GpuDisk
+            } else if gpu_need_for_suffix(geom, geom.n_layer, true) <= vram_budget_bytes {
+                OffloadMode::Gpu
             } else if is_moe && policy.disk_dir.is_some() {
                 OffloadMode::CpuDisk
             } else if max_gpu_suffix(geom, vram_budget_bytes, false) > 0 {
@@ -746,6 +842,8 @@ pub fn plan_offload(geom: &TierGeometry, policy: &OffloadPolicy) -> Result<TierP
     let mut ram_resident = 0u64;
     let mut disk_pack = 0u64;
     let mut staging = 0u64;
+    let mut moe_cache_bytes = 0u64;
+    let mut moe_ring_bytes = 0u64;
     let record_bytes = expert_record_bytes(geom);
 
     match resolved {
@@ -767,6 +865,9 @@ pub fn plan_offload(geom: &TierGeometry, policy: &OffloadPolicy) -> Result<TierP
             n_gpu_layers = geom.n_layer;
             vram_active = active_gpu;
             vram_resident = geom.total_gpu_weight_bytes();
+            if is_moe {
+                moe_cache_bytes = total_expert_gpu;
+            }
             notes.push(format!(
                 "all {} layers + output head resident in VRAM ({} GPU weights + {} KV + {}, {}% headroom)",
                 geom.n_layer,
@@ -842,10 +943,36 @@ pub fn plan_offload(geom: &TierGeometry, policy: &OffloadPolicy) -> Result<TierP
                 });
             }
             n_gpu_layers = k;
-            vram_active = active_gpu_suffix_and_head(geom, k);
             let prefix_layers = geom.n_layer - k;
             let prefix_active = active_prefix_sum(geom, prefix_layers);
-            if is_moe && ram_resident > 0 {
+            let mut gpu_missed = 0u64;
+            {
+                let mut w = geom.gpu_head_bytes;
+                for l in (geom.n_layer - k)..geom.n_layer {
+                    w = w.saturating_add(geom.gpu_layer_bytes(l, !is_moe));
+                }
+                vram_resident = w;
+                if is_moe {
+                    let (non_expert_active_gpu, expert_active_gpu) =
+                        active_gpu_suffix_parts(geom, k);
+                    let base = gpu_need_for_suffix(geom, k, false);
+                    let leftover = vram_budget_bytes.saturating_sub(base);
+                    let pool_capacity = gpu_moe_min_cache_reserve(geom)
+                        .saturating_add(leftover)
+                        .min(total_expert_gpu);
+                    let frac = expert_resident_fraction(total_expert_gpu, pool_capacity);
+                    let hot = (expert_active_gpu as f64 * frac).floor() as u64;
+                    gpu_missed = expert_active_gpu.saturating_sub(hot);
+                    vram_active = non_expert_active_gpu.saturating_add(hot);
+                    moe_cache_bytes = pool_capacity;
+                    moe_ring_bytes = geom.gpu_expert_bytes.min(pool_capacity);
+                    vram_resident = vram_resident.saturating_add(pool_capacity);
+                    pcie_transfer = gpu_missed;
+                } else {
+                    vram_active = active_gpu_suffix_and_head(geom, k);
+                }
+            }
+            if is_moe && ram_budget_bytes > 0 {
                 let prefix_expert_total: u64 =
                     geom.layer_expert_bytes.iter().take(prefix_layers).sum();
                 ram_resident = ram_budget_bytes.min(prefix_expert_total);
@@ -859,28 +986,29 @@ pub fn plan_offload(geom: &TierGeometry, policy: &OffloadPolicy) -> Result<TierP
             } else {
                 stream_active = prefix_active;
             }
-            {
-                let mut w = geom.gpu_head_bytes;
-                for l in (geom.n_layer - k)..geom.n_layer {
-                    w = w.saturating_add(geom.gpu_layer_bytes(l, !is_moe));
-                }
-                vram_resident = w;
-            }
+            stream_active = stream_active.saturating_add(gpu_missed);
             notes.push(format!(
                 "CPU+GPU layer split: last {} / {} layers + head on GPU, {} prefix layer(s) on CPU",
                 k, geom.n_layer, prefix_layers
             ));
             if is_moe {
-                notes.push(
-                    "GPU MoE layers keep their expert cache in VRAM; CPU prefix routed experts use the host tier when --host-expert-cache-mib/--ram-budget-mib is set".to_string(),
-                );
+                notes.push(format!(
+                    "GPU MoE layers reserve {} expert cache (incl. {} upload-ring estimate) in VRAM (active GPU expert residency {:.1}%); CPU prefix routed experts use the host tier when --moe-host-cache-mib/--ram-budget-mib is set",
+                    mib(moe_cache_bytes),
+                    mib(moe_ring_bytes),
+                    if total_expert_gpu > 0 {
+                        expert_resident_fraction(total_expert_gpu, moe_cache_bytes) * 100.0
+                    } else {
+                        0.0
+                    }
+                ));
             }
         }
         OffloadMode::GpuRam => {
             if policy.effective_ram_budget_mib().unwrap_or(0) == 0 {
                 return Err(OffloadError::Impossible {
                     mode: resolved,
-                    message: "gpu+ram requires a positive host RAM budget (--ram-budget-mib or --host-expert-cache-mib)".to_string(),
+                    message: "gpu+ram requires a positive host RAM budget (--ram-budget-mib or --moe-host-cache-mib)".to_string(),
                 });
             }
             let k = max_gpu_suffix(geom, vram_budget_bytes, !is_moe);
@@ -897,13 +1025,31 @@ pub fn plan_offload(geom: &TierGeometry, policy: &OffloadPolicy) -> Result<TierP
             }
             n_gpu_layers = k;
             let prefix_layers = geom.n_layer - k;
-            vram_active = active_gpu_suffix_and_head(geom, k);
             let prefix_active = active_prefix_sum(geom, prefix_layers);
             let mut vram_w = geom.gpu_head_bytes;
             for l in (geom.n_layer - k)..geom.n_layer {
                 vram_w = vram_w.saturating_add(geom.gpu_layer_bytes(l, !is_moe));
             }
             vram_resident = vram_w;
+            let mut gpu_missed = 0u64;
+            if is_moe {
+                let (non_expert_active_gpu, expert_active_gpu) = active_gpu_suffix_parts(geom, k);
+                let base = gpu_need_for_suffix(geom, k, false);
+                let leftover = vram_budget_bytes.saturating_sub(base);
+                let pool_capacity = gpu_moe_min_cache_reserve(geom)
+                    .saturating_add(leftover)
+                    .min(total_expert_gpu);
+                let gpu_frac = expert_resident_fraction(total_expert_gpu, pool_capacity);
+                let hot = (expert_active_gpu as f64 * gpu_frac).floor() as u64;
+                gpu_missed = expert_active_gpu.saturating_sub(hot);
+                vram_active = non_expert_active_gpu.saturating_add(hot);
+                moe_cache_bytes = pool_capacity;
+                moe_ring_bytes = geom.gpu_expert_bytes.min(pool_capacity);
+                vram_resident = vram_resident.saturating_add(pool_capacity);
+                pcie_transfer = gpu_missed;
+            } else {
+                vram_active = active_gpu_suffix_and_head(geom, k);
+            }
             if is_moe {
                 let prefix_expert_total: u64 =
                     geom.layer_expert_bytes.iter().take(prefix_layers).sum();
@@ -922,7 +1068,9 @@ pub fn plan_offload(geom: &TierGeometry, policy: &OffloadPolicy) -> Result<TierP
                     geom.layer_non_expert_bytes.iter().take(prefix_layers).sum();
                 let prefix_expert_active = prefix_active.saturating_sub(prefix_non_expert);
                 ram_active = (prefix_expert_active as f64 * frac).floor() as u64;
-                stream_active = prefix_active.saturating_sub(ram_active);
+                stream_active = prefix_active
+                    .saturating_sub(ram_active)
+                    .saturating_add(gpu_missed);
                 if disk_dir.is_some() {
                     disk_pack = align_up(
                         record_bytes.saturating_mul((geom.n_layer * geom.n_expert) as u64),
@@ -982,12 +1130,14 @@ pub fn plan_offload(geom: &TierGeometry, policy: &OffloadPolicy) -> Result<TierP
                         message: "paged KV is not supported for MoE models (Phase 1); use --moe-expert-dir for MoE expert streaming or an un-paged MoE plan".to_string(),
                     });
                 }
-                let need = gpu_need_for_suffix(geom, geom.n_layer, true);
+                // Paged KV lives on disk / in the bounded GPU pool; it does
+                // not reserve logical full-capacity KV in VRAM.
+                let need = gpu_need_for_suffix_kv(geom, geom.n_layer, true, false);
                 if need > vram_budget_bytes {
                     return Err(OffloadError::Impossible {
                         mode: resolved,
                         message: format!(
-                            "GPU weights + head need {} plus scratch, exceeding the VRAM budget {}; paged KV lives on disk but weights/scratch must fit VRAM",
+                            "GPU weights + head + scratch need {} (excluding paged KV, which lives on disk/pool), exceeding the VRAM budget {}",
                             mib(need),
                             mib(vram_budget_bytes)
                         ),
@@ -998,7 +1148,7 @@ pub fn plan_offload(geom: &TierGeometry, policy: &OffloadPolicy) -> Result<TierP
                 vram_resident = geom.total_gpu_weight_bytes();
                 disk_pack = geom.kv_bytes_total();
                 notes.push(format!(
-                    "GPU+disk: all layers resident in VRAM with paged KV disk tier ({} KV bytes streamed via IOCP/NVMe); KV latency is not modeled in the weight-bandwidth roofline",
+                    "GPU+disk: all layers resident in VRAM with paged KV disk tier ({} logical KV bytes streamed via IOCP/NVMe and limited by --kv-pool-mib); paged KV is excluded from the VRAM residency check and KV latency is not modeled in the weight-bandwidth roofline",
                     mib(disk_pack)
                 ));
             } else if is_moe {
@@ -1013,7 +1163,7 @@ pub fn plan_offload(geom: &TierGeometry, policy: &OffloadPolicy) -> Result<TierP
                     return Err(OffloadError::Impossible {
                         mode: resolved,
                         message: format!(
-                            "GPU attention/router layers + head + KV need {} (excl. experts), exceeding the VRAM budget {}; use a hybrid mode or raise --vram-budget-mib",
+                            "GPU attention/router layers + head + KV + minimum expert cache need {} (excl. full experts), exceeding the VRAM budget {}; use a hybrid mode or raise --vram-budget-mib",
                             mib(base_need),
                             mib(vram_budget_bytes)
                         ),
@@ -1044,8 +1194,13 @@ pub fn plan_offload(geom: &TierGeometry, policy: &OffloadPolicy) -> Result<TierP
                     base.saturating_add(base.saturating_mul(GPU_PLANNING_HEADROOM_PERCENT) / 100)
                 };
                 let leftover = vram_budget_bytes.saturating_sub(budget_without_experts);
+                let pool_capacity = gpu_moe_min_cache_reserve(geom)
+                    .saturating_add(leftover)
+                    .min(total_expert_gpu);
+                moe_cache_bytes = pool_capacity;
+                moe_ring_bytes = geom.gpu_expert_bytes.min(pool_capacity);
                 let hot_expert = (active_expert_gpu as f64
-                    * expert_resident_fraction(total_expert_gpu, leftover))
+                    * expert_resident_fraction(total_expert_gpu, pool_capacity))
                 .floor() as u64;
                 let hot_expert = hot_expert.min(active_expert_gpu);
                 vram_resident = geom
@@ -1053,7 +1208,7 @@ pub fn plan_offload(geom: &TierGeometry, policy: &OffloadPolicy) -> Result<TierP
                     .into_iter()
                     .sum::<u64>()
                     .saturating_add(geom.gpu_head_bytes)
-                    .saturating_add(leftover.min(total_expert_gpu));
+                    .saturating_add(pool_capacity);
                 vram_active = non_expert_active_gpu
                     .saturating_add(hot_expert)
                     .min(active_gpu);
@@ -1145,6 +1300,9 @@ pub fn plan_offload(geom: &TierGeometry, policy: &OffloadPolicy) -> Result<TierP
         disk_pack_bytes: disk_pack,
         staging_bytes: staging,
         prefetch_slots,
+        moe_expert_cache_bytes: moe_cache_bytes,
+        moe_upload_ring_bytes: moe_ring_bytes,
+        executed: false,
         estimate: RooflineEstimate {
             vram_bw_gbps: TIER_VRAM_BW_GBPS,
             ram_bw_gbps: TIER_RAM_BW_GBPS,
@@ -1158,6 +1316,226 @@ pub fn plan_offload(geom: &TierGeometry, policy: &OffloadPolicy) -> Result<TierP
     };
     plan.estimate = roofline(&plan, vram_active, ram_active, stream_active, pcie_transfer);
     Ok(plan)
+}
+
+/// Actual GPU MoE cache residency reported by the loaded backend.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MoeGpuResidency {
+    /// Sharded expert pool bytes (`slots * slot_bytes`).
+    pub pool_bytes: u64,
+    /// Mapped upload-ring bytes (additional to the pool).
+    pub upload_ring_bytes: u64,
+}
+
+/// Reconcile a pre-load advisory/analytic plan with the backend that actually
+/// loaded: actual GPU layer count, actual MoE pool/upload-ring residency, and
+/// CPU fallback. Returns a plan with `executed = true`, updated active-byte
+/// split/residency and recomputed roofline.
+pub fn reconcile_plan_with_backend(
+    geom: &TierGeometry,
+    plan: &TierPlan,
+    actual_gpu_layers: usize,
+    moe_residency: Option<MoeGpuResidency>,
+    disk_dir_present: bool,
+    paged_kv: bool,
+) -> TierPlan {
+    let is_moe = geom.is_moe();
+    let k = actual_gpu_layers.min(geom.n_layer);
+    let active_disk = geom.active_weight_bytes_per_token();
+    let total_expert_disk = geom.total_expert_bytes();
+    let total_expert_gpu: u64 = geom.layer_expert_gpu_bytes.iter().copied().sum();
+    let mut notes = plan.notes.clone();
+    let mut resolved = plan.resolved_mode;
+    let n_gpu_layers: usize;
+    let mut vram_active = 0u64;
+    let mut ram_active = 0u64;
+    let mut stream_active = 0u64;
+    let mut pcie_transfer = 0u64;
+    let mut vram_resident = 0u64;
+    let mut ram_resident = plan.ram_resident_bytes;
+    let mut moe_cache_bytes = plan.moe_expert_cache_bytes;
+    let mut moe_ring_bytes = plan.moe_upload_ring_bytes;
+
+    let cpu_split = || -> (u64, u64, u64) {
+        if !is_moe {
+            return (0, active_disk, 0);
+        }
+        let ram_res = plan.ram_resident_bytes.min(total_expert_disk);
+        let frac = expert_resident_fraction(total_expert_disk, ram_res);
+        let active_expert = active_disk
+            .saturating_sub(geom.layer_non_expert_bytes.iter().sum::<u64>() + geom.head_bytes);
+        let ram = (active_expert as f64 * frac).floor() as u64;
+        (ram, active_disk.saturating_sub(ram), ram_res)
+    };
+
+    if resolved == OffloadMode::GpuDisk && paged_kv {
+        // Dense paged-KV full-GPU path (weights in VRAM; KV on disk/pool).
+        n_gpu_layers = k.max(plan.n_gpu_layers);
+        vram_active = active_gpu_for_layers(geom, n_gpu_layers);
+        vram_resident = gpu_weight_bytes_for_layers(geom, n_gpu_layers, true);
+        notes.push(format!(
+            "reconciled with loaded backend: {n_gpu_layers} GPU layer(s), paged KV disk tier (logical KV excluded from VRAM residency)"
+        ));
+    } else if resolved == OffloadMode::CpuDisk && k == 0 {
+        let (ram, stream, ram_res) = cpu_split();
+        ram_active = ram;
+        stream_active = stream;
+        ram_resident = ram_res;
+        n_gpu_layers = 0;
+    } else if k == 0 {
+        resolved = if is_moe && (disk_dir_present || plan.disk_pack_bytes > 0) {
+            OffloadMode::CpuDisk
+        } else {
+            OffloadMode::Cpu
+        };
+        let (ram, stream, ram_res) = cpu_split();
+        ram_active = ram;
+        stream_active = stream;
+        ram_resident = ram_res;
+        n_gpu_layers = 0;
+        notes.push("reconciled with loaded backend: 0 GPU layers (CPU execution)".to_string());
+    } else if k == geom.n_layer {
+        resolved = if plan.resolved_mode == OffloadMode::GpuDisk {
+            OffloadMode::GpuDisk
+        } else {
+            OffloadMode::Gpu
+        };
+        n_gpu_layers = k;
+        if is_moe {
+            let default_pool = plan
+                .moe_expert_cache_bytes
+                .saturating_sub(plan.moe_upload_ring_bytes);
+            let pool_bytes = moe_residency.map(|m| m.pool_bytes).unwrap_or(default_pool);
+            let ring_bytes = moe_residency
+                .map(|m| m.upload_ring_bytes)
+                .unwrap_or(plan.moe_upload_ring_bytes);
+            let eff_pool = if plan.resolved_mode == OffloadMode::Gpu {
+                pool_bytes.max(total_expert_gpu).min(total_expert_gpu)
+            } else {
+                pool_bytes.min(total_expert_gpu)
+            };
+            let weights_non_expert = geom
+                .total_gpu_weight_bytes()
+                .saturating_sub(total_expert_gpu);
+            vram_resident = weights_non_expert
+                .saturating_add(eff_pool)
+                .saturating_add(ring_bytes);
+            moe_cache_bytes = eff_pool;
+            moe_ring_bytes = ring_bytes;
+            let (non_expert_active, expert_active) = active_gpu_suffix_parts(geom, k);
+            let frac = expert_resident_fraction(total_expert_gpu, eff_pool);
+            let hot = (expert_active as f64 * frac).floor() as u64;
+            vram_active = non_expert_active.saturating_add(hot);
+            stream_active = expert_active.saturating_sub(hot);
+            pcie_transfer = stream_active;
+        } else {
+            vram_active = active_gpu_for_layers(geom, k);
+            vram_resident = gpu_weight_bytes_for_layers(geom, k, true);
+        }
+        notes.push(format!(
+            "reconciled with loaded backend: {k}/{} GPU layers (full GPU offload), MoE cache {}{}",
+            geom.n_layer,
+            mib(moe_cache_bytes),
+            if moe_ring_bytes > 0 {
+                format!(" + {} upload ring", mib(moe_ring_bytes))
+            } else {
+                String::new()
+            }
+        ));
+    } else {
+        resolved = if plan.resolved_mode == OffloadMode::GpuRam {
+            OffloadMode::GpuRam
+        } else {
+            OffloadMode::CpuGpu
+        };
+        n_gpu_layers = k;
+        let prefix_layers = geom.n_layer - k;
+        let prefix_active = active_prefix_sum(geom, prefix_layers);
+        let vram_w = gpu_weight_bytes_for_layers(geom, k, !is_moe);
+        let mut gpu_missed = 0u64;
+        if is_moe {
+            let default_pool = plan
+                .moe_expert_cache_bytes
+                .saturating_sub(plan.moe_upload_ring_bytes);
+            let pool_bytes = moe_residency.map(|m| m.pool_bytes).unwrap_or(default_pool);
+            let ring_bytes = moe_residency
+                .map(|m| m.upload_ring_bytes)
+                .unwrap_or(plan.moe_upload_ring_bytes);
+            let pool_cap = pool_bytes.min(total_expert_gpu);
+            let (non_expert_active, expert_active) = active_gpu_suffix_parts(geom, k);
+            let frac = expert_resident_fraction(total_expert_gpu, pool_cap);
+            let hot = (expert_active as f64 * frac).floor() as u64;
+            gpu_missed = expert_active.saturating_sub(hot);
+            vram_active = non_expert_active.saturating_add(hot);
+            moe_cache_bytes = pool_bytes;
+            moe_ring_bytes = ring_bytes;
+            vram_resident = vram_w.saturating_add(pool_bytes).saturating_add(ring_bytes);
+            let prefix_expert_total: u64 = geom.layer_expert_bytes.iter().take(prefix_layers).sum();
+            ram_resident = plan.ram_resident_bytes.min(prefix_expert_total);
+            let pfrac = expert_resident_fraction(prefix_expert_total, ram_resident);
+            let prefix_non_expert: u64 =
+                geom.layer_non_expert_bytes.iter().take(prefix_layers).sum();
+            let prefix_expert_active = prefix_active.saturating_sub(prefix_non_expert);
+            ram_active = (prefix_expert_active as f64 * pfrac).floor() as u64;
+            stream_active = prefix_active
+                .saturating_sub(ram_active)
+                .saturating_add(gpu_missed);
+            pcie_transfer = gpu_missed;
+        } else {
+            vram_active = active_gpu_suffix_and_head(geom, k);
+            vram_resident = vram_w;
+            stream_active = prefix_active;
+            pcie_transfer = 0;
+        }
+        notes.push(format!(
+            "reconciled with loaded backend: {k} GPU layer(s) + {prefix_layers} CPU layer(s), MoE VRAM cache {} (pool+ring){}",
+            mib(moe_cache_bytes.saturating_add(moe_ring_bytes)),
+            if is_moe && gpu_missed > 0 {
+                format!(", {}/token GPU expert misses streamed via PCIe", mib(gpu_missed))
+            } else {
+                String::new()
+            }
+        ));
+    }
+
+    let mut out = plan.clone();
+    out.resolved_mode = resolved;
+    out.n_gpu_layers = n_gpu_layers;
+    out.vram_active_bytes = vram_active;
+    out.ram_active_bytes = ram_active;
+    out.stream_active_bytes = stream_active;
+    out.pcie_transfer_bytes = pcie_transfer;
+    out.active_bytes_per_token = vram_active
+        .saturating_add(ram_active)
+        .saturating_add(stream_active);
+    out.vram_resident_bytes = vram_resident;
+    out.ram_resident_bytes = ram_resident;
+    out.moe_expert_cache_bytes = moe_cache_bytes;
+    out.moe_upload_ring_bytes = moe_ring_bytes;
+    out.executed = true;
+    out.estimate = roofline(&out, vram_active, ram_active, stream_active, pcie_transfer);
+    out.notes = notes;
+    out
+}
+
+fn active_gpu_for_layers(geom: &TierGeometry, gpu_layers: usize) -> u64 {
+    active_gpu_suffix_and_head(geom, gpu_layers)
+}
+
+fn gpu_weight_bytes_for_layers(
+    geom: &TierGeometry,
+    gpu_layers: usize,
+    include_experts: bool,
+) -> u64 {
+    if gpu_layers == 0 {
+        return 0;
+    }
+    let k = gpu_layers.min(geom.n_layer);
+    let mut w = geom.gpu_head_bytes;
+    for l in (geom.n_layer - k)..geom.n_layer {
+        w = w.saturating_add(geom.gpu_layer_bytes(l, include_experts));
+    }
+    w
 }
 
 #[cfg(test)]
@@ -1261,14 +1639,14 @@ mod tests {
     fn gpu_ram_moe_splits_vram_and_host_ram_and_requires_ram_budget() {
         let geom = moe_geom();
         let mut p = policy(OffloadMode::GpuRam);
-        p.vram_budget_mib = Some(128);
+        p.vram_budget_mib = Some(160);
         let err = plan_offload(&geom, &p).unwrap_err();
         assert!(err
             .to_string()
             .contains("requires a positive host RAM budget"));
 
         p.ram_budget_mib = Some(2048);
-        p.host_expert_cache_mib = Some(1024);
+        p.moe_host_cache_mib = Some(1024);
         let plan = plan_offload(&geom, &p).unwrap();
         assert_eq!(plan.resolved_mode, OffloadMode::GpuRam);
         assert!(plan.n_gpu_layers >= 1 && plan.n_gpu_layers < 8);
@@ -1361,7 +1739,7 @@ mod tests {
             .sum::<u64>();
         assert!(active - active_expert < 2048 * MIB);
         let mut p = policy(OffloadMode::Cpu);
-        p.host_expert_cache_mib = Some(16384);
+        p.moe_host_cache_mib = Some(16384);
         let plan = plan_offload(&geom, &p).unwrap();
         // 16 GiB host cache vs ~40 GiB experts: only ~40% of active routed
         // experts are RAM-resident, and the rest are NVMe-limited. The honest
@@ -1448,10 +1826,177 @@ mod tests {
         let moe = moe_geom();
         let mut md = policy(OffloadMode::CpuDisk);
         md.disk_dir = Some(PathBuf::from("experts"));
-        md.host_expert_cache_mib = Some(0);
+        md.moe_host_cache_mib = Some(0);
         let plan = plan_offload(&moe, &md).unwrap();
         assert_eq!(plan.ram_resident_bytes, 0);
         assert_eq!(plan.ram_active_bytes, 0);
         assert_eq!(plan.stream_active_bytes, plan.active_bytes_per_token);
+
+        // `ram_budget_mib = 0` is always invalid; only the MoE host cache
+        // budget accepts 0 (disable cache).
+        let mut bad_ram = policy(OffloadMode::Cpu);
+        bad_ram.ram_budget_mib = Some(0);
+        assert!(plan_offload(&moe, &bad_ram).is_err());
+        bad_ram.ram_budget_mib = None;
+        bad_ram.moe_host_cache_mib = Some(0);
+        assert!(plan_offload(&moe, &bad_ram).is_ok());
+    }
+
+    #[test]
+    fn paged_kv_gpu_disk_excludes_logical_kv_from_vram_need() {
+        // 3 GiB dense weights/head + 2.1 GiB logical f16 KV; 4 GiB VRAM budget.
+        // In-memory full GPU needs ~5.6 GiB (fails), while paged KV only needs
+        // weights + scratch/headroom (~3.3 GiB) and must succeed.
+        let geom = TierGeometry::synthetic_dense(30, 100 * MIB, 0, 70 * MIB);
+        let mut p = policy(OffloadMode::GpuDisk);
+        p.paged_kv = true;
+        p.vram_budget_mib = Some(4096);
+        let plan = plan_offload(&geom, &p).unwrap();
+        assert_eq!(plan.resolved_mode, OffloadMode::GpuDisk);
+        assert_eq!(plan.n_gpu_layers, geom.n_layer);
+        assert_eq!(plan.vram_active_bytes, plan.active_bytes_per_token);
+        assert!(plan.notes.iter().any(|n| n.contains("paged KV")));
+        assert!(!plan.executed);
+
+        // Without paging, full GPU does not fit the heavy logical KV.
+        let mut full = policy(OffloadMode::Gpu);
+        full.vram_budget_mib = Some(4096);
+        let err = plan_offload(&geom, &full).unwrap_err();
+        assert!(err.to_string().contains("exceeding the VRAM budget"));
+
+        // Auto with paged KV resolves to GpuDisk (not an error/CPU plan).
+        let mut auto = policy(OffloadMode::Auto);
+        auto.paged_kv = true;
+        auto.vram_budget_mib = Some(4096);
+        let auto_plan = plan_offload(&geom, &auto).unwrap();
+        assert_eq!(auto_plan.resolved_mode, OffloadMode::GpuDisk);
+        assert_eq!(auto_plan.requested_mode, OffloadMode::Auto);
+        assert_eq!(auto_plan.n_gpu_layers, geom.n_layer);
+
+        // Weights themselves exceeding VRAM still fail clearly (excluding KV).
+        p.vram_budget_mib = Some(2048);
+        let err = plan_offload(&geom, &p).unwrap_err();
+        assert!(err.to_string().contains("excluding paged KV"));
+    }
+
+    #[test]
+    fn moe_gpu_plans_reserve_expert_pool_and_ring_and_track_active_experts() {
+        let geom = moe_geom();
+        let reserve = 2 * geom.gpu_expert_bytes;
+        let mut p = policy(OffloadMode::CpuGpu);
+        p.vram_budget_mib = Some(160);
+        let plan = plan_offload(&geom, &p).unwrap();
+        assert!(plan.n_gpu_layers >= 1 && plan.n_gpu_layers < geom.n_layer);
+        assert!(
+            plan.moe_expert_cache_bytes >= reserve,
+            "pool+ring reserve {} < minimum {}",
+            plan.moe_expert_cache_bytes,
+            reserve
+        );
+        assert!(plan.moe_upload_ring_bytes > 0);
+        assert!(plan.moe_expert_cache_bytes <= plan.vram_resident_bytes);
+        // Active bytes sum stays consistent and GPU-missed active experts are
+        // attributed to the PCIe/stream tier rather than free VRAM.
+        let sum = plan.vram_active_bytes + plan.ram_active_bytes + plan.stream_active_bytes;
+        assert_eq!(sum, plan.active_bytes_per_token);
+        assert!(plan.pcie_transfer_bytes > 0);
+        assert!(plan.pcie_transfer_bytes <= plan.stream_active_bytes);
+    }
+
+    #[test]
+    fn reconcile_plan_uses_actual_backend_layers_and_moe_residency() {
+        let geom = moe_geom();
+        let mut p = policy(OffloadMode::GpuRam);
+        p.vram_budget_mib = Some(160);
+        p.ram_budget_mib = Some(2048);
+        let advisory = plan_offload(&geom, &p).unwrap();
+        assert!(!advisory.executed);
+
+        // Actual hybrid backend put 5 GPU layers and allocated pool + ring.
+        let pool = 3 * geom.gpu_expert_bytes;
+        let ring = geom.gpu_expert_bytes;
+        let reconciled = reconcile_plan_with_backend(
+            &geom,
+            &advisory,
+            5,
+            Some(MoeGpuResidency {
+                pool_bytes: pool,
+                upload_ring_bytes: ring,
+            }),
+            false,
+            false,
+        );
+        assert!(reconciled.executed);
+        assert_eq!(reconciled.resolved_mode, OffloadMode::GpuRam);
+        assert_eq!(reconciled.n_gpu_layers, 5);
+        assert_eq!(reconciled.moe_expert_cache_bytes, pool);
+        assert_eq!(reconciled.moe_upload_ring_bytes, ring);
+        assert!(
+            reconciled.vram_resident_bytes >= pool + ring,
+            "vram residency must include pool+ring: {}",
+            reconciled.vram_resident_bytes
+        );
+        let sum = reconciled.vram_active_bytes
+            + reconciled.ram_active_bytes
+            + reconciled.stream_active_bytes;
+        assert_eq!(sum, reconciled.active_bytes_per_token);
+        assert!(reconciled.estimate.tokens_per_sec_upper > 0.0);
+
+        // Actual backend fell back to CPU (0 GPU layers): plan must say CPU,
+        // not keep the pre-load GPU/hybrid prediction.
+        let cpu = reconcile_plan_with_backend(&geom, &advisory, 0, None, false, false);
+        assert!(cpu.executed);
+        assert_eq!(cpu.resolved_mode, OffloadMode::Cpu);
+        assert_eq!(cpu.n_gpu_layers, 0);
+        assert_eq!(cpu.vram_active_bytes, 0);
+        assert_eq!(cpu.vram_resident_bytes, 0);
+        assert_eq!(
+            cpu.active_bytes_per_token,
+            cpu.ram_active_bytes + cpu.stream_active_bytes
+        );
+
+        // Actual full-GPU MoE includes expert pool + ring in residency and
+        // counts non-resident active experts as PCIe streamed.
+        let full = reconcile_plan_with_backend(
+            &geom,
+            &advisory,
+            geom.n_layer,
+            Some(MoeGpuResidency {
+                pool_bytes: geom.gpu_expert_bytes * 4,
+                upload_ring_bytes: ring,
+            }),
+            false,
+            false,
+        );
+        assert_eq!(full.resolved_mode, OffloadMode::Gpu);
+        assert_eq!(full.n_gpu_layers, geom.n_layer);
+        assert!(full.pcie_transfer_bytes > 0);
+        assert!(
+            full.vram_resident_bytes >= 4 * geom.gpu_expert_bytes + ring,
+            "full-GPU residency must include actual pool + ring: {}",
+            full.vram_resident_bytes
+        );
+    }
+
+    #[test]
+    fn geometry_from_gguf_rejects_mismatched_moe_layout_and_propagates_errors() {
+        use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
+        use loki_gguf::GgmlType;
+        let spec = TinyMoeSpec::small("qwen3moe", GgmlType::F32);
+        let (gguf, mut cfg) = write_tiny_moe_model_in_memory("offload-geom", &spec);
+        let geom =
+            geometry_from_gguf(&gguf, &cfg, 64, 1, KvCacheType::F16, GpuWeightFormat::F16).unwrap();
+        assert!(geom.is_moe());
+        assert!(geom.total_gpu_weight_bytes() > 0);
+        assert!(geom.head_bytes > 0 && geom.gpu_head_bytes > 0);
+        // Config claims dense while the GGUF has routed-expert tensors.
+        cfg.n_expert = 0;
+        cfg.n_expert_used = 0;
+        let err = geometry_from_gguf(&gguf, &cfg, 64, 1, KvCacheType::F16, GpuWeightFormat::F16)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("routed-expert tensor layout"),
+            "{err}"
+        );
     }
 }

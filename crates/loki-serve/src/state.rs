@@ -59,6 +59,14 @@ pub struct ServerConfig {
     /// GPU MoE expert-cache budget in MiB (`--moe-expert-cache-mib`).
     /// `None` uses remaining VRAM budget; `Some(0)` disables GPU MoE.
     pub moe_expert_cache_mib: Option<u64>,
+    /// Host-RAM routed-expert LRU cache budget in MiB
+    /// (`--host-expert-cache-mib`) for the `mimo2` GPU backend (`None` uses
+    /// `min(32 GiB, physical RAM / 8)`, 8 GiB fallback when unqueryable;
+    /// `Some(0)` disables the explicit host heap tier).
+    pub host_expert_cache_mib: Option<u64>,
+    /// MiMo-V2.6-Flash (`mimo2`) GPU batched-prefill chunk size in tokens
+    /// (`--mimo2-prefill-chunk`, `1..=32`; `None` uses the 16-token default).
+    pub mimo2_prefill_chunk: Option<usize>,
     /// GPU MoE expert storage format (`--moe-expert-format`): `Auto` uses raw
     /// GGML blocks when supported, else packed `gpu_weights`.
     pub moe_expert_format: MoeExpertFormat,
@@ -75,9 +83,9 @@ pub struct ServerConfig {
     pub offload_mode: OffloadMode,
     /// General host RAM tier budget in MiB (`--ram-budget-mib`).
     pub ram_budget_mib: Option<u64>,
-    /// Host RAM LRU routed-expert cache budget in MiB
-    /// (`--host-expert-cache-mib`).
-    pub host_expert_cache_mib: Option<u64>,
+    /// Host RAM LRU routed-expert cache budget in MiB for standard MoE
+    /// (`--moe-host-cache-mib`).
+    pub moe_host_cache_mib: Option<u64>,
     /// On-disk MoE expert record pack directory (`--moe-expert-dir`).
     pub moe_expert_dir: Option<PathBuf>,
     /// Disk prefetch ring depth (`--prefetch-slots`; 0 = default 2).
@@ -111,12 +119,14 @@ impl ServerConfig {
             kv_pool_mib: None,
             kv_page_kib: None,
             moe_expert_cache_mib: None,
+            host_expert_cache_mib: None,
+            mimo2_prefill_chunk: None,
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Auto,
             max_materialize_bytes: None,
             offload_mode: OffloadMode::Auto,
             ram_budget_mib: None,
-            host_expert_cache_mib: None,
+            moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
             deepseek: loki_engine::DeepSeekLoadExtras::default(),
@@ -539,12 +549,14 @@ pub fn spawn_model_load(
             kv_pool_mib: state.config().kv_pool_mib,
             kv_page_kib: state.config().kv_page_kib,
             moe_expert_cache_mib: state.config().moe_expert_cache_mib,
+            host_expert_cache_mib: state.config().host_expert_cache_mib,
+            mimo2_prefill_chunk: state.config().mimo2_prefill_chunk,
             moe_expert_format: state.config().moe_expert_format,
             moe_fast_path: state.config().moe_fast_path,
             max_materialize_bytes: state.config().max_materialize_bytes,
             offload_mode: state.config().offload_mode,
             ram_budget_mib: state.config().ram_budget_mib,
-            host_expert_cache_mib: state.config().host_expert_cache_mib,
+            moe_host_cache_mib: state.config().moe_host_cache_mib,
             moe_expert_dir: state.config().moe_expert_dir.clone(),
             prefetch_slots: state.config().prefetch_slots,
         };

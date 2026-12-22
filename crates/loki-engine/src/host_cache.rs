@@ -393,7 +393,8 @@ impl Drop for StagingSlab {
         if let Some(buffer) = self.buffer.take() {
             let mut free = self.pool.free.lock().unwrap_or_else(|p| p.into_inner());
             free.push(buffer);
-            self.pool.reuses.fetch_add(1, Ordering::Relaxed);
+            self.pool.returns.fetch_add(1, Ordering::Relaxed);
+            self.pool.returned.fetch_add(1, Ordering::Relaxed);
             self.pool.available.notify_one();
         }
     }
@@ -403,6 +404,8 @@ struct SlabPoolInner {
     free: Mutex<Vec<AlignedBuffer>>,
     available: std::sync::Condvar,
     allocations: AtomicU64,
+    returns: AtomicU64,
+    returned: AtomicU64,
     reuses: AtomicU64,
 }
 
@@ -414,7 +417,13 @@ pub struct SlabPoolStats {
     pub total_bytes: u64,
     pub free: u64,
     pub checked_out: u64,
+    /// Total checkout operations (`reuses` is the subset that re-issued a
+    /// previously returned slab).
     pub allocations: u64,
+    /// Number of slab drops that returned a buffer to the pool.
+    pub returns: u64,
+    /// Number of checkout operations that re-issued a previously returned
+    /// slab (counted when the slab is handed out, not when it is dropped).
     pub reuses: u64,
 }
 
@@ -423,6 +432,10 @@ pub struct SlabPoolStats {
 /// Every slab is allocated up front with [`AlignedBuffer::try_new_blocks`] so
 /// an over-sized budget fails cleanly at construction rather than aborting
 /// during inference.
+///
+/// Experimental reusable primitive: wiring this pool into the production
+/// dense/disk staging paths is deferred (the prefetch ring currently manages
+/// its own bounded aligned buffer pool; see `docs/OFFLOADING.md`).
 pub struct HostSlabPool {
     inner: Arc<SlabPoolInner>,
     slots: usize,
@@ -460,6 +473,8 @@ impl HostSlabPool {
                 free: Mutex::new(free),
                 available: std::sync::Condvar::new(),
                 allocations: AtomicU64::new(0),
+                returns: AtomicU64::new(0),
+                returned: AtomicU64::new(0),
                 reuses: AtomicU64::new(0),
             }),
             slots,
@@ -486,7 +501,7 @@ impl HostSlabPool {
                 .unwrap_or_else(|p| p.into_inner());
         }
         let buffer = free.pop().expect("free list checked non-empty");
-        self.inner.allocations.fetch_add(1, Ordering::Relaxed);
+        self.note_checkout();
         StagingSlab {
             pool: Arc::clone(&self.inner),
             buffer: Some(buffer),
@@ -497,11 +512,35 @@ impl HostSlabPool {
     pub fn try_checkout(&self) -> Option<StagingSlab> {
         let mut free = self.inner.free.lock().unwrap_or_else(|p| p.into_inner());
         let buffer = free.pop()?;
-        self.inner.allocations.fetch_add(1, Ordering::Relaxed);
+        self.note_checkout();
         Some(StagingSlab {
             pool: Arc::clone(&self.inner),
             buffer: Some(buffer),
         })
+    }
+
+    fn note_checkout(&self) {
+        self.inner.allocations.fetch_add(1, Ordering::Relaxed);
+        // A checkout born from a previously returned slab is a reuse; count
+        // it when re-issued rather than when dropped.
+        let mut current = self.inner.returned.load(Ordering::Relaxed);
+        loop {
+            if current == 0 {
+                break;
+            }
+            match self.inner.returned.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.inner.reuses.fetch_add(1, Ordering::Relaxed);
+                    break;
+                }
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     pub fn stats(&self) -> SlabPoolStats {
@@ -514,6 +553,7 @@ impl HostSlabPool {
             free: free_n,
             checked_out: self.slots as u64 - free_n,
             allocations: self.inner.allocations.load(Ordering::Relaxed),
+            returns: self.inner.returns.load(Ordering::Relaxed),
             reuses: self.inner.reuses.load(Ordering::Relaxed),
         }
     }

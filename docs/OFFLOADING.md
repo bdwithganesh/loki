@@ -35,18 +35,26 @@ host-RAM, disk-pack, and reloaded-pack modes in `moe_cpu_host_and_disk_expert_ti
 
 | Mode | What executes today | Requirements / notes |
 |---|---|---|
-| `cpu` | AVX-512 CPU forward pass, mmap weights. MoE routed experts use the shared host RAM LRU when `--host-expert-cache-mib`/`--ram-budget-mib` > 0 and/or the disk pack when `--moe-expert-dir` is set. | Dense CPU weights stay mmap-backed (OS page cache is the RAM tier). |
-| `gpu` | Existing full GPU offload: all layers + output head resident in VRAM. | Must fit `--vram-budget-mib` (default 12288 MiB, 10% headroom + 32 MiB planning scratch) using GPU-format weight sizes; impossible budgets return an explicit error. Rejects `--moe-expert-dir`/`--host-expert-cache-mib` because full-GPU mode does not consume a host tier. |
+| `cpu` | AVX-512 CPU forward pass, mmap weights. MoE routed experts use the shared host RAM LRU when `--moe-host-cache-mib`/`--ram-budget-mib` > 0 and/or the disk pack when `--moe-expert-dir` is set. | Dense CPU weights stay mmap-backed (OS page cache is the RAM tier). |
+| `gpu` | Existing full GPU offload: all layers + output head resident in VRAM. | Must fit `--vram-budget-mib` (default 12288 MiB, 10% headroom + 32 MiB planning scratch) using GPU-format weight sizes; impossible budgets return an explicit error. Rejects `--moe-expert-dir`/`--moe-host-cache-mib` because full-GPU mode does not consume a host tier. |
 | `cpu+gpu` | Existing hybrid layer split: last `N` layers + head on GPU, CPU prefix on CPU. With `--gpu-layers auto`/unspecified the existing GPU planner chooses `N` from `--vram-budget-mib`; explicit `--gpu-layers N` is honoured. | Requires GPU; conflicts with `--device cpu` / `--gpu-layers 0`. For MoE models the CPU prefix can also use the host/disk expert tier (shared `ExpertTier`). |
-| `gpu+ram` | GPU suffix in VRAM + host RAM tier for the CPU prefix: MoE CPU-prefix routed experts are cached in the shared host RAM LRU (and optionally the disk pack); dense models use the host RAM budget check for the mmap-backed CPU prefix. | Requires `--ram-budget-mib` or `--host-expert-cache-mib` > 0. Dense prefix weights + CPU KV must fit the RAM budget; MoE prefixes may stream remaining experts through mmap/disk when the cache is smaller than the expert set. |
-| `gpu+disk` | Dense models: existing GPU compute + paged/streamed KV disk tier (`--kv-page-dir`/`--kv-pool-mib`/`--kv-page-kib`, Windows IOCP). | Dense requires `--kv-page-dir`; MoE GPU+disk expert streaming is **not implemented** on the GPU MoE engine yet and is rejected with a clear error (use `cpu+disk` or the existing GPU MoE cache options). |
+| `gpu+ram` | GPU suffix in VRAM + host RAM tier for the CPU prefix: MoE CPU-prefix routed experts are cached in the shared host RAM LRU (and optionally the disk pack); dense models use the host RAM budget check for the mmap-backed CPU prefix. | Requires `--ram-budget-mib` or `--moe-host-cache-mib` > 0. Dense prefix weights + CPU KV must fit the RAM budget; MoE prefixes may stream remaining experts through mmap/disk when the cache is smaller than the expert set. |
+| `gpu+disk` | Dense models: existing GPU compute + paged/streamed KV disk tier (`--kv-page-dir`/`--kv-pool-mib`/`--kv-page-kib`, Windows IOCP). Planner excludes logical full-capacity KV from the VRAM need, so KV-heavy models fit; `auto` selects `GpuDisk` for dense paged-KV configs when weights+scratch fit. | Dense requires `--kv-page-dir`; MoE GPU+disk expert streaming is **not implemented** on the GPU MoE engine and is rejected up front (before budget/pack validation) with a clear unsupported-mode error (use `cpu+disk` or the existing GPU MoE cache options). |
 | `cpu+disk` | CPU forward pass + NVMe expert record pack (`--moe-expert-dir`), streamed through the double/triple-buffered overlapped prefetch ring, with an optional host RAM LRU in front. Dense models use the mmap page cache as their demand-paged disk tier. | MoE requires `--moe-expert-dir`. |
 | `auto` | No runtime override for default options (existing `--gpu-layers`/`--device` behavior is preserved). When explicit host/disk budgets are given, auto resolves to the best feasible plan (`gpu` if the whole model fits VRAM, otherwise `cpu+gpu`/`gpu+ram`, `cpu+disk` when a disk expert dir is set, or `cpu`). | Diagnostic plan is always recorded in `ModelInfo.offload`. |
 
 `--offload-mode auto` with only `--vram-budget-mib`/`--gpu-layers` keeps the
 previous semantic (the existing GPU planner decides layers); the new planner is
 advisory in that case. Explicit modes and explicit host/disk flags are
-validated strictly.
+validated strictly. Every standard-architecture `ModelInfo.offload` is
+**reconciled after backend load** with the actual GPU layer count, actual MoE
+pool/upload-ring residency and any CPU fallback (`executed = true`, notes
+describe the resolved backend); dedicated-architecture plans are marked
+`executed = false` with an advisory note. MoE GPU modes (`cpu+gpu`, `gpu+ram`)
+defer the exact layer split to the existing cache-aware GPU MoE planner and
+include the min two-slot expert-cache reserve in planning; the first-use expert
+pack is built lazily only if a CPU/hybrid prefix runner is actually created
+(never for a full-GPU outcome or a rejected configuration).
 
 Dedicated backends (`qwen4exp`, `mimo2`, `minimaxm31_sakura`, `glm5-next`,
 `muse-glimmer`, `deepseek_v41`) keep their own options and reject the new
@@ -59,15 +67,15 @@ contains a geometry/roofline plan for diagnostics.
 |---|---|---|---|
 | `--offload-mode` | `LOKI_OFFLOAD_MODE` | `auto` | Tier mode above. |
 | `--vram-budget-mib` | `LOKI_VRAM_BUDGET_MIB` | `12288` in planner/auto | Existing VRAM budget (MiB, must be >= 1). Used by the planner and existing GPU planner. |
-| `--ram-budget-mib` | `LOKI_RAM_BUDGET_MIB` | unset | General host RAM tier budget (MiB, must be >= 1). Also used as the expert cache budget when `--host-expert-cache-mib` is unset. |
-| `--host-expert-cache-mib` | `LOKI_HOST_EXPERT_CACHE_MIB` | unset | Host RAM LRU cache budget for routed MoE experts (MiB; `0` disables caching; overrides `--ram-budget-mib` for the expert tier). Rejected on dense models. |
+| `--ram-budget-mib` | `LOKI_RAM_BUDGET_MIB` | unset | General host RAM tier budget (MiB, must be >= 1). Also used as the expert cache budget when `--moe-host-cache-mib` is unset. |
+| `--moe-host-cache-mib` | `LOKI_MOE_HOST_CACHE_MIB` | unset | Host RAM LRU cache budget for **standard llama-family MoE** routed experts (MiB; `0` disables caching; overrides `--ram-budget-mib` for the expert tier). Rejected on dense models. Distinct from the pre-existing MiMo2-only `--host-expert-cache-mib` (`LOKI_HOST_EXPERT_CACHE_MIB`, GPU host packed-expert heap) and `--mimo2-prefill-chunk`; standard MoE rejects the MiMo2 flag and MiMo2 rejects the standard-MoE flags (each is validated by architecture, with reconciled 0/default/MAX semantics). |
 | `--moe-expert-dir` | `LOKI_MOE_EXPERT_DIR` | unset | Directory for the on-disk expert record pack `loki-experts.lokipack` (MoE only). Built on first use, validated/reused afterwards. |
 | `--prefetch-slots` | `LOKI_PREFETCH_SLOTS` | `2` | Prefetch ring depth (2 = double-buffered, 3/4 = triple/quad-buffered staging). Values outside 2..=4 are rejected. |
 | `--kv-page-dir`, `--kv-pool-mib`, `--kv-page-kib` | existing | - | Existing GPU paged-KV disk tier; satisfies the dense `gpu+disk` mode. |
 
 Validation failures are clean `EngineError::Inference`/`UnsupportedFeature`
 errors before any GPU/pack allocation (for example: `--moe-expert-dir requires
-an MoE model`, `--host-expert-cache-mib requires an MoE model`, `impossible
+an MoE model`, `--moe-host-cache-mib requires an MoE model`, `impossible
 offload plan (gpu): ... exceeding the VRAM budget ...`, `cpu+gpu conflicts with
 --device cpu`, `gpu+disk MoE expert streaming is not implemented`, invalid
 prefetch slots, zero budgets/overflow). Explicit CPU-only modes reject
@@ -90,7 +98,10 @@ prefetch slots, zero budgets/overflow). Explicit CPU-only modes reject
 * **Stats**: budget/used bytes, entries, hits, misses, inserts, evictions,
   evicted bytes, loaded bytes, oversize/disabled bypasses
   (`HostCacheStats`). `HostSlabPool` reports slots, free/checked-out, slab
-  size, allocations, reuses.
+  size, allocations, returns (drops that returned a slab), and reuses
+  (checkouts that re-issued a previously returned slab); the slab pool is an
+  experimental reusable primitive, not yet wired into the production
+  prefetch ring.
 * **Cache invariance**: cached bytes are exact copies; the thread-safe test
   searches/loads/validates identical bytes across 8 concurrent threads while
   remaining bounded by the 4 KiB budget (32 x 128-byte slots).
@@ -133,21 +144,48 @@ under key `layer * n_expert + expert`.
 `loki-experts.lokipack` is a single block-aligned file:
 
 * block 0 (4096 bytes, little-endian): magic `LOKIEXP1`, version `u32`
-  (`1`), `n_layer` `u32`, `n_expert` `u32`, reserved `u32`, `record_bytes`
-  `u64`, then per layer `gate_len`, `up_len`, `down_len` as `u64` triples
-  (up to 169 layers in one header block);
+  (`2`), `n_layer` `u32`, `n_expert` `u32`, reserved `u32`, `record_bytes`
+  `u64`, `source_identity [u8; 32]`, `payload_checksum [u8; 32]`, 32 reserved
+  bytes, then per layer `gate_len`/`up_len`/`down_len` as `u32` triples plus
+  `gate_ty`/`up_ty`/`down_ty` as `u8` GGML type ids (16 bytes per layer;
+  header capacity is **248 layers** [`MAX_PACK_LAYERS`], enforced with a
+  clear error in both layout parsing and header validation);
 * blocks `1..`: one `record_bytes` record per `(layer, expert)` in layer-major
   order; each record is the raw `ffn_gate_exps`, `ffn_up_exps`,
   `ffn_down_exps` expert slices concatenated and zero-padded to
   `record_bytes = align_up(max(gate+up+down), 4096)`.
 
-The pack is built on first use with buffered sequential writes to a temp file
-and atomic rename, then reopened through `OverlappedFile` (unbuffered + IOCP on
-Windows). Existing packs are validated (magic, version, layer/expert/record
-geometry, per-layer slice lengths, record count); a stale/foreign pack is
-rejected with an explicit message and is never silently reused. The build is
-synchronous and proportional to total routed-expert bytes -- expect the first
-load on a large MoE to write a large pack to NVMe.
+**Identity, types, and integrity (v2):**
+
+* `source_identity` is a deterministic 256-bit content hash (four FNV-1a
+  lanes, integrity hash -- not a cryptographic signature) over model
+  metadata/config, every tensor's name/type/dims/byte length (so quant-type
+  changes are detected even when slice lengths coincide), and all routed
+  expert bytes from the source GGUF. Packs from a different fine-tune,
+  different quant types, or different tensor layout are rejected with
+  `belongs to a different model or quantization (source identity mismatch)`.
+* `payload_checksum` is the same 256-bit hash over every record payload byte
+  in layer-major/expert-major order. On reuse the full payload is read through
+  the prefetch ring and verified; a modified/corrupted byte is rejected with
+  `payload checksum mismatch`. (Freshly built packs are trusted after
+  `sync_all`; subsequent loads always verify.)
+* Per-layer slice sizes **and quant types** are compared in
+  `validate_header`; malformed/crafted headers (wrong length, version,
+  invalid type ids, `n_layer > MAX_PACK_LAYERS`, out-of-range offsets) are
+  rejected without panicking.
+
+**Build/publish safety:** the pack is written on first use to a unique
+temporary file (`loki-experts.lokipack.tmp.<pid>.<counter>`, opened with
+`create_new`), header placeholder written first and rewritten after the
+payload checksum is computed, then `flush` + `sync_all` (plus best-effort
+directory sync) and an atomic rename-over (never delete-first). A drop guard
+removes the temp file on any error, symlinks at the pack/temp path are
+rejected, and concurrent first-use builders each write their own temp and
+publish a complete pack (one atomic rename wins; the other replaces with an
+identical validated pack). The build is synchronous and proportional to total
+routed-expert bytes; hashing/validating the source identity and payload adds
+one sequential read pass over the expert bytes/pack at load, so first/next
+loads on a large MoE should use the Gen5 volume (`docs/STORAGE_KINGSTON_GEN5.md`).
 
 `ExpertTier` flow for `(layer, expert)`:
 
@@ -170,7 +208,7 @@ prefill/verify (`cpu_moe::moe_batch_ffn`), and to the CPU prefix of hybrid
 NVMe queue); cache hits only touch the cache lock. `ExpertTier` is shared via
 `Arc` across all engine slots.
 
-`--host-expert-cache-mib 0` disables RAM caching while still using the disk
+`--moe-host-cache-mib 0` disables RAM caching while still using the disk
 stream (each expert is copied out of the staging buffer and the ring recycles
 it immediately); `--moe-expert-dir` without a host budget behaves the same
 (streaming). Setting both gives a cold disk fill followed by RAM hits.
@@ -203,7 +241,15 @@ active-byte weight roofline). Because a 4-bit Q4_K_M file expands to ~f16 on
 GPU, GPU-mode active bytes/rooflines are larger than the on-disk bytes; each
 row's `vram/ram/stream` split in `TierPlan` uses the matching format.
 GPU residency checks sum GPU-format layer weights, the GPU-format head, KV for
-the GPU layers, a 32 MiB scratch reserve and 10% headroom.
+the GPU layers (unless `--kv-page-dir` paged KV is active, in which case the
+logical full-capacity KV is excluded because paged KV lives on disk/in the
+bounded GPU pool), a 32 MiB scratch reserve, 10% headroom and -- for GPU MoE
+modes -- at least two expert-cache slots (pool + upload ring). `TierPlan` also
+records `moe_expert_cache_bytes` / `moe_upload_ring_bytes` included in
+`vram_resident_bytes`; after load these are replaced by the actual backend
+`slots * slot_bytes` pool and `upload_ring_bytes`, and active GPU-expert bytes
+beyond the pool's resident fraction are attributed to PCIe/stream bandwidth.
+`executed` distinguishes reconciled live plans from pure/advisory plans.
 
 Default bandwidth constants (GB/s, decimal):
 
@@ -292,29 +338,33 @@ planner with the stated `--vram-budget-mib`; `gpu+ram` additionally passes
 `--ram-budget-mib 8192` and uses the new planner's suffix count (dense host tier
 is mmap/OS page-cache backed, not an explicit pinning cache).
 
-| Model (Q4_K_M) | Mode / flags | Backend label (layers) | Median tok/s |
+| Model (Q4_K_M) | Mode / flags | Backend label (layers) | Median tok/s (merged tree, two runs) |
 |---|---|---|---:|
-| SmolLM2-135M | `--device cpu --offload-mode cpu` | `cpu` | 269.15 |
-| SmolLM2-135M | `--device gpu --gpu-weights f16` | `gpu` (30 layers) | 269.26 |
-| SmolLM2-135M | `--offload-mode cpu+gpu --vram-budget-mib 128` | `hybrid(auto): 4 GPU + 26 CPU` | 275.12 |
-| SmolLM2-135M | `--offload-mode gpu+ram --vram-budget-mib 128 --ram-budget-mib 8192` | `hybrid: 2 GPU + 28 CPU` | 276.47 |
-| Qwen2.5-0.5B | `--device cpu --offload-mode cpu` | `cpu` | 110.46 |
-| Qwen2.5-0.5B | `--device gpu --gpu-weights f16` | `gpu` (24 layers) | 239.84 |
-| Qwen2.5-0.5B | `--offload-mode cpu+gpu --vram-budget-mib 768` | `hybrid(auto): 13 GPU + 11 CPU` | 119.46 |
-| Qwen2.5-0.5B | `--offload-mode gpu+ram --vram-budget-mib 768 --ram-budget-mib 8192` | `hybrid: 12 GPU + 12 CPU` | 147.96 |
-| Qwen3-0.6B | `--device cpu --offload-mode cpu` | `cpu` | 85.93 |
-| Qwen3-0.6B | `--device gpu --gpu-weights f16` | `gpu` (28 layers) | 185.29 |
-| Qwen3-0.6B | `--offload-mode cpu+gpu --vram-budget-mib 896` | `hybrid(auto): 8 GPU + 20 CPU` | 112.74 |
-| Qwen3-0.6B | `--offload-mode gpu+ram --vram-budget-mib 896 --ram-budget-mib 8192` | `hybrid: 7 GPU + 21 CPU` | 114.25 |
+| SmolLM2-135M | `--device cpu --offload-mode cpu` | `cpu` | 124.7-261.9 |
+| SmolLM2-135M | `--device gpu --gpu-weights f16` | `gpu` (30 layers) | 745.7-852.2 |
+| SmolLM2-135M | `--offload-mode cpu+gpu --vram-budget-mib 128` | `hybrid(auto): 4 GPU + 26 CPU` | 158.5-232.9 |
+| SmolLM2-135M | `--offload-mode gpu+ram --vram-budget-mib 128 --ram-budget-mib 8192` | `hybrid: 2 GPU + 28 CPU` | 203.9-227.9 |
+| Qwen2.5-0.5B | `--device cpu --offload-mode cpu` | `cpu` | 48.6-57.3 |
+| Qwen2.5-0.5B | `--device gpu --gpu-weights f16` | `gpu` (24 layers) | 371.3-404.5 |
+| Qwen2.5-0.5B | `--offload-mode cpu+gpu --vram-budget-mib 768` | `hybrid(auto): 13 GPU + 11 CPU` | 56.6-140.5 |
+| Qwen2.5-0.5B | `--offload-mode gpu+ram --vram-budget-mib 768 --ram-budget-mib 8192` | `hybrid: 12 GPU + 12 CPU` | 68.7-118.6 |
+| Qwen3-0.6B | `--device cpu --offload-mode cpu` | `cpu` | 40.2-43.3 |
+| Qwen3-0.6B | `--device gpu --gpu-weights f16` | `gpu` (28 layers) | 341.7-353.4 |
+| Qwen3-0.6B | `--offload-mode cpu+gpu --vram-budget-mib 896` | `hybrid(auto): 8 GPU + 20 CPU` | 82.9-105.2 |
+| Qwen3-0.6B | `--offload-mode gpu+ram --vram-budget-mib 896 --ram-budget-mib 8192` | `hybrid: 7 GPU + 21 CPU` | 70.0-105.7 |
 
-These dense small models validate mode wiring and the layer split; they are far
-from the 70B targets. Full-GPU small models are kernel/launch-bound around
-185-240 tok/s (not bandwidth-bound); hybrid modes are slower than full GPU
-because the CPU prefix dominates (SmolLM2 is CPU-fast enough that hybrid matches
-CPU); `gpu+ram`'s planner picked a slightly different layer split than the
-existing auto planner (e.g. 12 vs 13 on Qwen2.5, 7 vs 8 on Qwen3), with similar
-or slightly better throughput on the `gpu+ram` rows. No numbers are
-extrapolated from these to large dense models. Regression smoke on
+Merged-tree measurements include master `a65211b`'s dense-GPU single-pass
+prefetched decode/warp-per-row kernels: full-GPU small models now run
+~342-852 tok/s (SmolLM2 ~0.75-0.85k, Qwen2.5 ~0.37-0.40k, Qwen3 ~0.34-0.35k;
+the master `docs/DENSE_GPU_SPEED.md` trials report ~845/449.6/369.5 tok/s).
+The host was under background contention (another VM/agent workload) during
+these offload spot runs, so CPU and hybrid rows swing widely; they validate
+mode wiring/layer splits, not peak CPU performance. Full-GPU small models are
+now launch/bandwidth-bound rather than strictly kernel-bound; hybrid modes are
+dominated by the CPU prefix; `gpu+ram`'s planner continued to use its own/auto
+layer split (e.g. 12 GPU + 12 CPU on Qwen2.5, 7 + 21 on Qwen3) with throughput
+in the same hybrid range. No numbers are extrapolated to large dense models.
+Regression smoke on
 Qwen2.5-0.5B GPU f16 ctx 512 greedy reproduced the exact saved baseline hashes
 (32-token stdout 296-byte UTF-16LE SHA-256
 `0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30`;
@@ -335,24 +385,26 @@ attention/router, raw Q4_K/Q6_K experts), **not** a real checkpoint. Command:
 <tokens> <host_mib>`. Every mode asserts identical greedy token ids to the
 baseline.
 
-Measured on the same workstation (release `offload_bench.exe`, single spot
-runs; `tiny`/`mid` presets as defined in `synth_moe.rs`; all runs greedy and
-token-identical to baseline):
+Measured on the merged tree (release `offload_bench.exe`, single spot runs;
+`tiny`/`mid` presets as defined in `synth_moe.rs`; all runs greedy and
+token-identical to baseline). The shared host was under background contention
+during these runs (wide variance); the same fixture/pattern held across the
+branch-base and merged runs:
 
-| Preset (GGUF) | Host cache | Mode | Decode tok/s | Notes |
+| Preset (GGUF) | Host cache | Mode | Decode tok/s (merged spot) | Notes |
 |---|---:|---|---:|---|
-| tiny (17 MiB, 4x16 top-2) | 32 MiB | CPU baseline (mmap) | 4000.5 | 16-token decode, 4.00 ms |
-| tiny | 32 MiB | CPU + host RAM LRU | 3827.7 | 51 entries / 13.0 MB used; small-fixture overhead |
-| tiny | 0 | CPU+disk pack, 3-slot ring, no RAM cache | 283.6 | 43.1 MB disk reads (88 IOCP batches) over 16 tokens |
-| tiny | 32 MiB | CPU+disk pack + host cache | cold 2501.1 / warm 4463.8 | cold = first request fills RAM; warm = second request hits |
-| mid (298 MiB, 8x32 top-4) | 64 MiB | CPU baseline (mmap) | 576.6 | 8-token decode, 13.87 ms |
-| mid | 64 MiB | CPU + host RAM LRU | 296.8 | cache smaller than working set (~256 MB) -> LRU thrash + copy |
-| mid | 0 | CPU+disk pack, 3-slot ring, no RAM cache | 67.4 | 117 ms decode; 1.02 MB records |
-| mid | 64 MiB | CPU+disk pack + host cache | cold 116.1 / warm 120.1 | working set exceeds 64 MiB cache |
-| mid | 512 MiB | CPU baseline (mmap) | 526.0 | 8-token decode, 15.21 ms |
-| mid | 512 MiB | CPU + host RAM LRU | 398.1 | 223 entries, 0 evictions, 657 hits |
-| mid | 0 | CPU+disk pack, 3-slot ring, no RAM cache | 68.3 | 117 ms decode |
-| mid | 512 MiB | CPU+disk pack + host cache | cold 373.5 / warm 508.0 | warm RAM tier recovers ~97% of warm mmap baseline |
+| tiny (17 MiB, 4x16 top-2) | 32 MiB | CPU baseline (mmap) | 2475.7 (branch-base 4000.5) | 16-token decode, 6.46 ms; small-fixture overhead |
+| tiny | 32 MiB | CPU + host RAM LRU | 1187.0 (branch-base 3827.7) | 51 entries; host is a copy+lookup on top of warm mmap |
+| tiny | 0 | CPU+disk pack, 3-slot ring, no RAM cache | 250.2 (branch-base 283.6) | 43 MB disk reads over 16 tokens |
+| tiny | 32 MiB | CPU+disk pack + host cache | cold 2557.5 / warm 4705.7 | cold fills RAM; warm hits; v2 pack builds atomically |
+| mid (298 MiB, 8x32 top-4) | 64 MiB | CPU baseline (mmap) | branch-base 576.6 | 8-token decode |
+| mid | 64 MiB | CPU + host RAM LRU | branch-base 296.8 | cache smaller than working set (~256 MB) -> LRU thrash |
+| mid | 0 | CPU+disk pack, 3-slot ring, no RAM cache | branch-base 67.4 / merged 56.2 | 1.02 MB records |
+| mid | 64 MiB | CPU+disk pack + host cache | branch-base cold 116.1 / warm 120.1 | working set exceeds 64 MiB cache |
+| mid | 512 MiB | CPU baseline (mmap) | merged 435.4 (branch-base 526.0) | 8-token decode, 18.38 ms |
+| mid | 512 MiB | CPU + host RAM LRU | merged 391.4 (branch-base 398.1) | 223 entries, 0 evictions, 657 hits |
+| mid | 0 | CPU+disk pack, 3-slot ring, no RAM cache | merged 56.2 (branch-base 68.3) | 142 ms decode |
+| mid | 512 MiB | CPU+disk pack + host cache | merged cold 396.5 / warm 329.0 (branch-base cold 373.5 / warm 508.0) | host contention made warm spot lower than cold in the merged run; branch-base warm recovers ~97% of warm mmap baseline |
 
 Honest interpretation: on these small synthetic fixtures the mmap baseline is
 already warm in the OS page cache and the expert matrices are tiny, so the host
@@ -360,14 +412,16 @@ RAM tier **does not beat the warm mmap baseline** (it adds a copy on first
 touch plus lookup/Arc overhead; for `mid` with a 64 MiB cache smaller than the
 working set, LRU thrash makes it clearly slower). The measured value of the
 tier is (a) when the source is the **NVMe pack**, where the 3-slot overlapped
-ring without caching is ~68-284 tok/s and adding a sufficient host RAM cache
-recovers warm-mmap-class throughput (mid 512 MiB: 68.3 -> 508.0 warm; tiny:
-283.6 -> 4463.8 warm), and (b) avoiding demand-paging misses/copy overhead for
-large models whose active working set exceeds the OS page cache (not
-representable with these small fixtures). The pack build/staging accounting is
-visible in the benchmark JSON (`pack_bytes`, `record_bytes`,
-`prefetch.staging_bound_bytes`, `native_iocp=true`). No claim of a speedup on
-warm mmap-resident checkpoints is made.
+ring without caching is ~56-284 tok/s and adding a sufficient host RAM cache
+recovers warm-mmap-class throughput (mid 512 MiB: 56-68 -> 396-508; tiny:
+250-284 -> 2557-4706 warm), and (b) avoiding demand-paging misses/copy
+overhead for large models whose active working set exceeds the OS page cache
+(not representable with these small fixtures). v2 source-identity hashing adds
+one sequential expert-byte pass at load (included in these load+decode spot
+runs). The pack build/staging accounting is visible in the benchmark JSON
+(`pack_bytes`, `record_bytes`, `prefetch.staging_bound_bytes`,
+`native_iocp=true`). No claim of a speedup on warm mmap-resident checkpoints is
+made.
 
 Cold/warm note: the host-RAM tier benchmark loads from the mmap-backed GGUF on
 its first request (the OS page cache may already be warm from model load) and
@@ -381,26 +435,37 @@ mechanics, not to predict real-model throughput.
 * `cargo fmt --all -- --check`
 * `cargo check --workspace --all-targets` and `--features fixtures` (zero
   warnings); `cargo check -p loki-engine --no-default-features --all-targets`
-* New unit tests (32 in `host_cache`/`disk_stream`/`offload`/`expert_tier`):
+* Unit tests (40 in `host_cache`/`disk_stream`/`offload`/`expert_tier`):
   LRU eviction/byte accounting/replace/bypass/overflow/thread-safety/slab
-  pool; record store layout/reads, prefetch ring exact records for 2/3/4 slots,
-  out-of-range/slot validation, cancel waking waiters + worker shutdown, drop
-  buffer recycling; planner modes, budget validation, roofline honesty, auto
-  selection; expert tier exact slices across mmap/cache/disk, prefetch+get drain,
-  pack reuse/stale-pack rejection, key bounds.
-* New engine tests: `moe_cpu_host_and_disk_expert_tiers_are_bit_exact` (host
-  RAM LRU shared across 2 slots, disk pack build/reload, zero-cache streaming,
-  3-slot ring, greedy token equality with baseline in all modes),
-  `offload_policy_validation_reports_clear_errors` (dense/MoE conflicts,
-  impossible budgets, zero budgets, invalid prefetch, rejected GPU+disk MoE
-  without creating a pack, explicit CPU mode override).
-* New CLI tests: `offload_flags_parse_and_validate` (modes incl. `+`/`-`
-  spellings, budgets, host cache `0`, prefetch slots 2..=4, invalid values).
-* Serve `/props` test now also asserts `offload.resolved_mode == "cpu"`,
-  roofline numeric fields, and absence of `offload_runtime` when no tier is
-  active.
-* Workspace `cargo test --workspace`: 1008 unit/integration + 2 doctests = 1010
-  passed, 0 failed, 2 ignored helpers; RTX 4080 default run zero GPU skips.
+  pool (reuse counted on re-issue); record store layout/reads, prefetch ring
+  exact records for 2/3/4 slots, out-of-range/slot validation, cancel waking
+  waiters + worker shutdown, drop buffer recycling; planner modes, budget
+  validation (`ram_budget 0` rejected, MoE host cache 0 allowed), roofline
+  honesty, auto selection, paged-KV `gpu+disk`/auto excluding logical KV from
+  VRAM, MoE pool+ring reserve/active split, post-load reconciliation and
+  `executed` flag, geometry MoE-layout mismatch; expert tier exact slices across
+  mmap/cache/disk, prefetch+get drain, pack reuse, stale/foreign/quant/corrupt
+  payload rejection (v2 source identity + types + checksum), concurrent
+  first-use build/temp cleanup, failed-ahead-record requested-state cleanup,
+  header 248-layer cap and crafted-header safety, key bounds.
+* Engine tests: `moe_cpu_host_and_disk_expert_tiers_are_bit_exact` (host RAM
+  LRU shared across 2 slots, disk pack build/reload, zero-cache streaming,
+  3-slot ring, greedy token equality with baseline in all modes, reconciled
+  plan), `offload_policy_validation_reports_clear_errors` (dense/MoE conflicts,
+  impossible budgets, zero budgets, invalid prefetch, MiMo2-only host flag
+  rejected on standard MoE, GPU+disk MoE unsupported reported before
+  budget/pack validation without creating a pack, explicit CPU mode override),
+  `moe_gpu_modes_defer_pack_build_and_reconcile_plan_with_actual_backend`
+  (full-GPU `cpu+gpu`/`gpu+ram` MoE never builds an unused pack; plan reports
+  actual full-GPU layers/resolved mode).
+* CLI tests: `offload_flags_parse_and_validate` (modes incl. `+`/`-`
+  spellings, budgets, `--moe-host-cache-mib` `0`, prefetch slots 2..=4,
+  invalid values) and the global help/flag test covers both
+  `--host-expert-cache-mib` (MiMo2) and `--moe-host-cache-mib` (standard MoE).
+* Serve `/props` test asserts `offload.resolved_mode == "cpu"`, roofline
+  numeric fields, and absence of `offload_runtime` when no tier is active.
+* Workspace `cargo test --workspace` (merged tree): 1039 unit/integration + 2 doctests = **1041 passed**, 0 failed, 2 ignored helpers (engine 652 +1 ignored, CLI 27, formats 101, gguf 101 +1 ignored, tokenizer 16, registry 4, serve 64, io 74 +2 doctests); RTX 4080
+  default run zero GPU skips; no-adapter run 1039 unit/integration + 2 doctests = 1041 passed, 0 failed, 2 ignored, **144** `skipping ...` lines.
 * Dense/paged regression hashes unchanged:
   `0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30` (dense
   32-token) and `6545d742cf22510b7f176cc045175df25cdbaf4b67e0d4d6fe15d7b2c62da5d8`
@@ -422,20 +487,29 @@ mechanics, not to predict real-model throughput.
   dense-weight overlapped prefetch ring (the prefetch ring currently stages
   MoE expert records). Prefetching dense CPU layers would require wiring
   `RecordStore`/`HostCache` into `forward.rs` dense matvecs and is deferred.
-* **Pack build** is synchronous and writes the full routed-expert payload on
-  first use; lazy per-record pack population and pack sharing/incremental
-  updates are not implemented. Only standard llama-family tensor naming
+* **Pack build/validation** is synchronous and writes/reads the full
+  routed-expert payload on first use/reuse (identity + payload checksum); lazy
+  per-record pack population and pack sharing/incremental updates are not
+  implemented. Foreign/stale/corrupted packs are rejected (not auto-rebuilt or
+  overwritten); the fixed 4096-byte header supports at most 248 layers and
+  slice lengths below 4 GiB. Only standard llama-family tensor naming
   (`blk.N.ffn_{gate,up,down}_exps.weight`) is supported; dedicated
   architectures have their own caches.
+* **HostSlabPool** is an experimental fallible aligned-slab primitive
+  (`host_cache.rs`); it is unit-tested but not yet wired into the production
+  prefetch ring (which manages its own bounded aligned buffer pool).
 * **Global host cache across models**: one `ExpertTier`/`HostCache` is created
   per loaded engine and shared across its slots; there is no process-wide cache
   shared across different loaded models.
-* **Planner vs exact GPU planner**: `TierPlan` is an analytic geometry/budget
-  plan (10% headroom, 32 MiB scratch reserve, active-weight roofline); the
-  existing `planner.rs` GPU planner remains authoritative for exact GPU
-  allocations and can pick a slightly different layer count for `auto` GPU
-  modes. `ModelInfo.backend` (printed by startup logs and available via
-  `loki info`/`/props`) reports the actual backend label.
+* **Planner vs exact GPU planner**: pre-load `TierPlan` is an analytic
+  geometry/budget plan (10% headroom, 32 MiB scratch reserve, 2-slot minimum
+  MoE expert-cache reserve, active-weight roofline); the existing
+  `planner.rs`/cache-aware GPU MoE planner remains authoritative for exact GPU
+  allocations. After load the plan is reconciled with the actual GPU layer
+  count, actual MoE pool/upload-ring bytes and any CPU fallback, and
+  `executed = true`; dedicated-architecture plans stay `executed = false` as
+  advisory diagnostics. `ModelInfo.backend` (startup logs, `loki info`,
+  `/props`) reports the actual backend label.
 * **Prefetch ring** reads fixed-size records in FIFO order with a single
   worker; multi-queue NVMe parallelism beyond `slots` (2-4) overlapped reads
   and concurrent rings are not implemented.

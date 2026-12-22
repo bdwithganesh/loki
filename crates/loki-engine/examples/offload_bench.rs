@@ -3,7 +3,7 @@
 //! Builds a deterministic synthetic `qwen3moe` fixture (tiny/mid/large preset),
 //! then measures greedy decode on:
 //! * CPU baseline (mmap demand paging, no tier);
-//! * CPU + host RAM LRU expert cache (`--host-expert-cache-mib`);
+//! * CPU + host RAM LRU expert cache (`--moe-host-cache-mib`);
 //! * CPU + disk expert pack (`--moe-expert-dir`, 3-slot prefetch ring), cold
 //!   and warm (with a host cache).
 //!
@@ -121,14 +121,14 @@ fn main() {
 
     let mut host_opts = make_options();
     host_opts.offload_mode = OffloadMode::Cpu;
-    host_opts.host_expert_cache_mib = Some(host_mib);
+    host_opts.moe_host_cache_mib = Some(host_mib);
     let (_, host_tokens, _, _, host_stats) = run("cpu_host_ram", &model, host_opts, tokens);
     assert_eq!(host_tokens, baseline_tokens, "host RAM tier changed tokens");
 
     let mut disk_opts = make_options();
     disk_opts.offload_mode = OffloadMode::CpuDisk;
     disk_opts.moe_expert_dir = Some(pack_dir.clone());
-    disk_opts.host_expert_cache_mib = Some(0);
+    disk_opts.moe_host_cache_mib = Some(0);
     disk_opts.prefetch_slots = 3;
     let (_, disk_cold_tokens, _, _, disk_cold_stats) =
         run("cpu_disk_nocache", &model, disk_opts.clone(), tokens);
@@ -138,7 +138,7 @@ fn main() {
     );
 
     let mut disk_warm_opts = disk_opts;
-    disk_warm_opts.host_expert_cache_mib = Some(host_mib);
+    disk_warm_opts.moe_host_cache_mib = Some(host_mib);
     let engine = Engine::load(&model, disk_warm_opts).expect("warm disk engine load");
     let cold = engine
         .generate_text(&request(tokens))
