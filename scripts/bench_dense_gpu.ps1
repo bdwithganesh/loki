@@ -113,12 +113,14 @@ foreach ($device in $Devices) {
         $decodePromptMs = @($decodeRuns | ForEach-Object { [double]$_.prompt_ms })
         $promptTokens = [int]$decodeRuns[0].prompt_tokens
 
-        # Longer-prompt prefill measurement with a short decode tail.
+        # Longer-prompt prefill measurement with a short decode tail. Use
+        # distinct local names: PowerShell variables are case-insensitive, so
+        # `$prefillRuns` would alias the typed `[int]$PrefillRuns` parameter.
         $prefill = Invoke-LokiBench -ModelPath $modelPath -Device $device -PromptText $PrefillPrompt -Tokens $PrefillMaxTokens -TotalRuns ($PrefillRuns + $PrefillWarmupRuns)
-        $prefillRuns = @($prefill.runs | Select-Object -Skip $PrefillWarmupRuns)
-        if ($prefillRuns.Count -eq 0) { $prefillRuns = @($prefill.runs) }
-        $prefillMs = @($prefillRuns | ForEach-Object { [double]$_.prompt_ms })
-        $prefillTokens = [int]$prefillRuns[0].prompt_tokens
+        $prefillSamples = @($prefill.runs | Select-Object -Skip $PrefillWarmupRuns)
+        if ($prefillSamples.Count -eq 0) { $prefillSamples = @($prefill.runs) }
+        $prefillMs = @($prefillSamples | ForEach-Object { [double]$_.prompt_ms })
+        $prefillTokens = [int]$prefillSamples[0].prompt_tokens
 
         $decodeMedian = Get-Median $decodeTps
         $prefillMedianMs = Get-Median $prefillMs
@@ -142,7 +144,7 @@ foreach ($device in $Devices) {
             ShortPromptTokPerSec = [math]::Round($shortPrefillTps, 1)
             WarmRuns = $decodeRuns.Count
             WarmupRuns = $WarmupRuns
-            PrefillWarmRuns = $prefillRuns.Count
+            PrefillWarmRuns = $prefillSamples.Count
             PrefillWarmupRuns = $PrefillWarmupRuns
             RunTokPerSec = @($decodeTps | ForEach-Object { [math]::Round($_, 1) })
         }

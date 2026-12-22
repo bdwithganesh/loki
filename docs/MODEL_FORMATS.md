@@ -41,7 +41,7 @@ pre-GGUF GGML and ONNX files (inspect-only).
 > synthesized (inspect-only / deferred) and vision `mmproj` / DFlash2 draft GGUFs are not loaded.
 
 **GGUF direct-load architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`,
-`mixtral`, `qwen4exp` (CPU and wgpu hybrid GPU backend), `mimo2` (hybrid sliding-window/full-attention MoE, CPU +
+`mixtral`, `qwen4exp` (CPU and wgpu hybrid GPU backend with GPU routing/indexer selection and batched prompt prefill), `mimo2` (hybrid sliding-window/full-attention MoE, CPU +
 GPU/hybrid backend, GGUF-only), `glm5-next` (GLM-5.3-Flash, CPU backend, split GGUF shard sets),
 `minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU backend, split GGUF shard sets),
 `deepseek_v41` (DeepSeek-V4.1-Flash CPU backend; the real model is loaded from legacy v3
@@ -1031,15 +1031,22 @@ norms/sinks/router). Fused `attn_qkv` rows are contiguous `[Q | K | V]`.
 Both runners report `kv_type = "f32"` (`Mimo2Runner::kv_type()` returns the internal
 `KvCacheType::F32` variant, not accepted by `--kv-type`; dense/GPU paths reject it) with 9 full
 caches + 39 fixed 129-row sliding rings per slot and add `ModelInfo.mimo2` summary fields; GPU
-and prefix-hybrid runs also populate `ModelInfo.mimo2_gpu` and report `gpu (mimo2, ...)` /
+and prefix-hybrid runs also populate `ModelInfo.mimo2_gpu` (including host expert cache
+capacity/bytes and effective prefetch chunk size) and report `gpu (mimo2, ...)` /
 `hybrid (mimo2, ...)` backend labels. CPU execution (`--device cpu` or `--gpu-layers 0`) rejects
 GPU/hybrid layers, VRAM/expert-cache options, speculative/MTP decoding, paged KV,
 prompt-cache/snapshots, int8 KV and non-default GPU weight formats. The GPU/hybrid backend
 (`--device gpu|auto`, `--gpu-layers all|auto|N|0`, `--vram-budget-mib`,
-`--moe-expert-cache-mib`, `--moe-expert-format auto|raw`, `--moe-fast-path auto|off`) uploads
+`--moe-expert-cache-mib`, `--host-expert-cache-mib`, `--mimo2-prefill-chunk`, `--moe-expert-format auto|raw`,
+`--moe-fast-path auto|off`) uploads
 raw Q8_0/F32 non-expert weights to VRAM, keeps the f32 KV on the GPU per slot, runs dense/QKV/
-attention/RoPE/dense-FFN and routed raw Q3_K/Q4_K/Q5_K expert kernels in WGSL, and streams
-experts from mmap through a sharded VRAM LRU cache plus parallel host staging; NextN/MTP,
+attention/RoPE/dense-FFN and routed raw Q3_K/Q4_K/Q5_K expert kernels in WGSL, batches prompt
+prefill in chunks (specific WGSL dense/attention/router/batch-combine kernels; raw expert
+kernels over contiguous 16-slot active waves; GPU top-k router selection; SWA chunk temp KV rows
+committed to rings after attention), streams experts from an explicit host-RAM LRU cache (default
+min(32 GiB, physical RAM / 8), fallible heap, threaded read-ahead) with parallel mmap staging
+fallback through a sharded VRAM LRU cache; only the `mimo2` backend accepts the host-cache and
+`--mimo2-prefill-chunk` options (other architectures reject them explicitly). NextN/MTP,
 speculative decoding, paged KV, snapshots, int8 KV, packed expert formats and vision/audio
 remain deferred and rejected. See `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`. The embedded chat
 template is rendered with minijinja using a Python-compatible `tojson`
@@ -1206,9 +1213,11 @@ deferred work are in `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`.
   cover split-GGUF fingerprint stability across opening different shards and renaming the shard
   directory/prefix, plus sensitivity to total bytes, config and shard layout.
   `tests/qwen4exp.rs` additionally covers the Q8_0 PLE table rule and row decode (`config.rs`,
-  `ngram.rs` unit tests) and an env-gated (`LOKI_QWEN4EXP_NINFER`) real canonical Qwen4 legacy v3
-  container load: `ModelInfo.format == "legacy_v3"`, embedded tokenizer/chat template goldens,
-  greedy France `Paris` + stop 248046 and the Eiffel prefix (compared with the Q5_0 GGUF run).
+  `ngram.rs` unit tests), synthetic GPU parity for the fused/batched kernels (including 8-token
+  batched prefill + sparse fallback bit-exact parity and GPU routing/indexer selection), and an
+  env-gated (`LOKI_QWEN4EXP_NINFER`) real canonical Qwen4 legacy v3 container load:
+  `ModelInfo.format == "legacy_v3"`, embedded tokenizer/chat template goldens, greedy France
+  `Paris` + stop 248046 and the Eiffel prefix (compared with the Q5_0 GGUF run).
   `tests/glm5_next.rs`, `tests/glm5_next_ops.rs`, `tests/glm5_next_config.rs` and the env-gated
   `tests/glm5_next_real.rs` cover the `glm5-next` CPU backend: tiny reference-model logits/greedy
   parity (including a 2-shard split copy), operator goldens (mHC/KDA/MLA absorption/indexer/MoE/

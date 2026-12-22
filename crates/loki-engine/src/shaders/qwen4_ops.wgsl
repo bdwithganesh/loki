@@ -54,6 +54,7 @@ struct OpsParams {
 var<workgroup> sh_g: array<f32, 256>;
 var<workgroup> sh_f: array<f32, 2056>;
 var<workgroup> sh_s: f32;
+var<workgroup> sh_u: array<u32, 256>;
 
 fn r0(i: u32) -> f32 { return bitcast<f32>(B0[i]); }
 fn r1(i: u32) -> f32 { return bitcast<f32>(B1[i]); }
@@ -238,17 +239,18 @@ fn rms_norm_groups(
     }
     let gs = P.group_size;
     let base = g * gs;
+    let td = wg.y * P.h;
     var ss: f32 = 0.0;
     for (var i: u32 = tid; i < gs; i = i + 256u) {
-        let x = r0(P.off0 + base + i);
+        let x = r0(P.off0 + td + base + i);
         ss = ss + x * x;
     }
     let total = reduce_sum_256(ss, tid);
     let inv = 1.0 / sqrt(total / f32(gs) + fp(P.f0));
     for (var i: u32 = tid; i < gs; i = i + 256u) {
-        let x = r0(P.off0 + base + i);
+        let x = r0(P.off0 + td + base + i);
         let w = select(r1(P.off1 + base + i), r1(P.off1 + i), P.a == 1u);
-        w2(P.off2 + base + i, x * inv * w);
+        w2(P.off2 + td + base + i, x * inv * w);
     }
 }
 
@@ -265,9 +267,10 @@ fn l2norm_heads(
     }
     let hd = P.k;
     let base = h * hd;
+    let td = wg.y * P.h;
     var ss: f32 = 0.0;
     for (var i: u32 = tid; i < hd; i = i + 256u) {
-        let x = r0(P.off0 + base + i);
+        let x = r0(P.off0 + td + base + i);
         ss = ss + x * x;
     }
     let total = reduce_sum_256(ss, tid);
@@ -276,7 +279,7 @@ fn l2norm_heads(
     // (GDN query heads normalized+scaled, key heads only normalized).
     let scale = select(select(1.0, fp(P.f1), P.b == 0u), fp(P.f1), h < P.b);
     for (var i: u32 = tid; i < hd; i = i + 256u) {
-        w1(P.off1 + base + i, r0(P.off0 + base + i) * inv * scale);
+        w1(P.off1 + td + base + i, r0(P.off0 + td + base + i) * inv * scale);
     }
 }
 
@@ -294,20 +297,24 @@ fn gdn_conv(@builtin(global_invocation_id) gid: vec3<u32>) {
         let r = c - P.a;
         raw_row = P.a + B4[r / P.b] * P.b + (r % P.b);
     }
-    let x = r0(P.off0 + raw_row);
-    let t0 = r3(P.off3 + c * 4u);
-    let t1 = r3(P.off3 + c * 4u + 1u);
-    let t2 = r3(P.off3 + c * 4u + 2u);
-    let t3 = r3(P.off3 + c * 4u + 3u);
-    let hb = P.off1 + c * 3u;
-    let h0 = r1(hb);
-    let h1 = r1(hb + 1u);
-    let h2 = r1(hb + 2u);
-    let y = t0 * h0 + t1 * h1 + t2 * h2 + t3 * x;
-    w1(hb, h1);
-    w1(hb + 1u, h2);
-    w1(hb + 2u, x);
-    w2(P.off2 + c, silu(y));
+    let nt = max(P.g, 1u);
+    for (var t: u32 = 0u; t < nt; t = t + 1u) {
+        let td = t * P.h;
+        let x = r0(P.off0 + td + raw_row);
+        let t0 = r3(P.off3 + c * 4u);
+        let t1 = r3(P.off3 + c * 4u + 1u);
+        let t2 = r3(P.off3 + c * 4u + 2u);
+        let t3 = r3(P.off3 + c * 4u + 3u);
+        let hb = P.off1 + c * 3u;
+        let h0 = r1(hb);
+        let h1 = r1(hb + 1u);
+        let h2 = r1(hb + 2u);
+        let y = t0 * h0 + t1 * h1 + t2 * h2 + t3 * x;
+        w1(hb, h1);
+        w1(hb + 1u, h2);
+        w1(hb + 2u, x);
+        w2(P.off2 + td + c, silu(y));
+    }
 }
 
 // B0 = scratch (q|k|v|beta_alpha), B1 = GDN state, B2 = aux (ssm_a, dt_bias),
@@ -329,33 +336,37 @@ fn gdn_delta(
     let hd = P.k;
     let kh = vh / P.a;
     let ph = B3[vh];
-    let a_raw = r0(P.off3 + P.n + ph);
-    let b_raw = r0(P.off3 + ph);
-    let g = r2(P.off6 + vh) * softplus(a_raw + r2(P.off7 + vh));
-    let beta_t = sigmoid(b_raw);
-    let decay = exp(g);
-    let qb = P.off0 + kh * hd;
-    let kb = P.off1 + kh * hd;
-    let vb = P.off2 + vh * hd;
     let sb = P.off4 + vh * hd * hd;
-    let ob = P.off5 + vh * hd;
-    for (var i: u32 = tid; i < hd; i = i + 128u) {
-        var kv: f32 = 0.0;
-        for (var d: u32 = 0u; d < hd; d = d + 1u) {
-            let idx = sb + d * hd + i;
-            let s = r1(idx) * decay;
-            w1(idx, s);
-            kv = kv + s * r0(kb + d);
+    let nt = max(P.g, 1u);
+    for (var t: u32 = 0u; t < nt; t = t + 1u) {
+        let td = t * P.h;
+        let a_raw = r0(P.off3 + td + P.n + ph);
+        let b_raw = r0(P.off3 + td + ph);
+        let g = r2(P.off6 + vh) * softplus(a_raw + r2(P.off7 + vh));
+        let beta_t = sigmoid(b_raw);
+        let decay = exp(g);
+        let qb = P.off0 + td + kh * hd;
+        let kb = P.off1 + td + kh * hd;
+        let vb = P.off2 + td + vh * hd;
+        let ob = P.off5 + td + vh * hd;
+        for (var i: u32 = tid; i < hd; i = i + 128u) {
+            var kv: f32 = 0.0;
+            for (var d: u32 = 0u; d < hd; d = d + 1u) {
+                let idx = sb + d * hd + i;
+                let s = r1(idx) * decay;
+                w1(idx, s);
+                kv = kv + s * r0(kb + d);
+            }
+            let delta = (r0(vb + i) - kv) * beta_t;
+            var o: f32 = 0.0;
+            for (var d: u32 = 0u; d < hd; d = d + 1u) {
+                let idx = sb + d * hd + i;
+                let ns = r1(idx) + r0(kb + d) * delta;
+                w1(idx, ns);
+                o = o + ns * r0(qb + d);
+            }
+            w0(ob + i, o);
         }
-        let delta = (r0(vb + i) - kv) * beta_t;
-        var o: f32 = 0.0;
-        for (var d: u32 = 0u; d < hd; d = d + 1u) {
-            let idx = sb + d * hd + i;
-            let ns = r1(idx) + r0(kb + d) * delta;
-            w1(idx, ns);
-            o = o + ns * r0(qb + d);
-        }
-        w0(ob + i, o);
     }
 }
 
@@ -371,10 +382,11 @@ fn gdn_out_norm(
     if (t >= P.n) {
         return;
     }
+    let td = wg.y * P.h;
     let hd = P.k;
     let per_key = P.n / P.a;
     let grouped = (t % P.a) * per_key + t / P.a;
-    let cbase = P.off0 + grouped * hd;
+    let cbase = P.off0 + td + grouped * hd;
     var ss: f32 = 0.0;
     for (var d: u32 = tid; d < hd; d = d + 256u) {
         let x = r0(cbase + d);
@@ -382,43 +394,45 @@ fn gdn_out_norm(
     }
     let total = reduce_sum_256(ss, tid);
     let inv = 1.0 / sqrt(total / f32(hd) + fp(P.f0));
-    let zbase = P.off1 + P.c + B3[grouped] * hd;
+    let zbase = P.off1 + td + P.c + B3[grouped] * hd;
     for (var d: u32 = tid; d < hd; d = d + 256u) {
         let x = r0(cbase + d);
         let z = r1(zbase + d);
-        w4(P.off4 + t * hd + d, x * inv * r2(P.off2 + d) * sigmoid(z));
+        w4(P.off4 + td + t * hd + d, x * inv * r2(P.off2 + d) * sigmoid(z));
     }
 }
 
 // ---- hyper-connection ----
-// B0 = xnorm, B1 = mix, B2 = out. P.n = hidden, P.groups = streams.
+// Fused hyper-connection write + grouped RMS norm of the updated stack:
+// replaces `hc_write` + `rms_norm_groups` with one workgroup per stream.
+// B0 = stack, B1 = y, B2 = norm weight (aux), B3 = xnorm, B4 = hc_raw.
+// P.n = hidden, P.groups = streams, P.off0 = stack, P.off1 = y,
+// P.off2 = xnorm, P.off3 = hc_raw, P.off4 = norm weight, P.f0 = eps.
 @compute @workgroup_size(256)
-fn hc_mix(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    if (i >= P.n) {
+fn hc_write_norm(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {
+    let s = wg.x;
+    if (s >= P.groups) {
         return;
     }
-    var acc: f32 = 0.0;
-    for (var s: u32 = 0u; s < P.groups; s = s + 1u) {
-        let idx = s * P.n + i;
-        // The up GEMV already applied the sigmoid epilogue.
-        acc = acc + r1(P.off1 + idx) * r0(P.off0 + idx);
+    let n = P.n;
+    let td = wg.y * P.h;
+    let base = s * n;
+    let scale = 2.0 * sigmoid(r4(P.off3 + td + s) / f32(P.groups));
+    var ss: f32 = 0.0;
+    for (var i: u32 = tid; i < n; i = i + 256u) {
+        let v = r0(P.off0 + td + base + i) + r1(P.off1 + td + i) * scale;
+        w0(P.off0 + td + base + i, v);
+        ss = ss + v * v;
     }
-    w2(P.off2 + i, acc / f32(P.groups));
-}
-
-// B0 = stack, B1 = y, B2 = raw injection values [streams].
-// P.n = hidden, P.groups = streams, P.off0..2.
-@compute @workgroup_size(256)
-fn hc_write(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    if (i >= P.n * P.groups) {
-        return;
+    let total = reduce_sum_256(ss, tid);
+    let inv = 1.0 / sqrt(total / f32(n) + fp(P.f0));
+    for (var i: u32 = tid; i < n; i = i + 256u) {
+        let v = r0(P.off0 + td + base + i);
+        w3(P.off2 + td + base + i, v * inv * r2(P.off4 + base + i));
     }
-    let s = i / P.n;
-    let d = i % P.n;
-    let scale = 2.0 * sigmoid(r2(P.off2 + s) / f32(P.groups));
-    w0(P.off0 + i, r0(P.off0 + i) + r1(P.off1 + d) * scale);
 }
 
 // ---- PLE (CPU table lookup, GPU projections / conv / injection) ----
@@ -534,8 +548,10 @@ fn qsa_q_norm_rope_gate(
     if (h >= P.n) {
         return;
     }
+    let td = wg.y * P.h;
+    let posf = f32(P.b + wg.y);
     let hd = P.k;
-    let src = P.off0 + h * 2u * hd;
+    let src = P.off0 + td + h * 2u * hd;
     var ss: f32 = 0.0;
     if (tid < hd) {
         let x = r0(src + tid);
@@ -548,9 +564,9 @@ fn qsa_q_norm_rope_gate(
     }
     workgroupBarrier();
     if (tid < hd) {
-        let v = rope_from_shared_b2(tid, hd, P.a, f32(P.b), P.off2);
-        w3(P.off3 + h * hd + tid, v);
-        w4(P.off4 + h * hd + tid, sigmoid(r0(src + hd + tid)));
+        let v = rope_from_shared_b2(tid, hd, P.a, posf, P.off2);
+        w3(P.off3 + td + h * hd + tid, v);
+        w4(P.off4 + td + h * hd + tid, sigmoid(r0(src + hd + tid)));
     }
     workgroupBarrier();
 }
@@ -567,23 +583,25 @@ fn qsa_k_norm_rope_store(
     if (h >= P.n) {
         return;
     }
+    let td = wg.y * P.h;
+    let pos = P.b + wg.y;
     let hd = P.k;
     var ss: f32 = 0.0;
     if (tid < hd) {
-        let x = r0(P.off0 + h * hd + tid);
+        let x = r0(P.off0 + td + h * hd + tid);
         ss = x * x;
     }
     let total = reduce_sum_256(ss, tid);
     let inv = 1.0 / sqrt(total / f32(hd) + fp(P.f0));
     if (tid < hd) {
-        sh_f[tid] = r0(P.off0 + h * hd + tid) * inv * r2(P.off2 + tid);
+        sh_f[tid] = r0(P.off0 + td + h * hd + tid) * inv * r2(P.off2 + tid);
     }
     workgroupBarrier();
     if (tid < hd) {
-        let v = rope_from_shared(tid, hd, P.a, f32(P.b), P.off3);
-        let dst = P.off4 + P.b * P.c + h * hd + tid;
+        let v = rope_from_shared(tid, hd, P.a, f32(pos), P.off3);
+        let dst = P.off4 + pos * P.c + h * hd + tid;
         w4(dst, v);
-        w5(P.off5 + P.b * P.c + h * hd + tid, r1(P.off1 + h * hd + tid));
+        w5(P.off5 + pos * P.c + h * hd + tid, r1(P.off1 + td + h * hd + tid));
     }
     workgroupBarrier();
 }
@@ -599,21 +617,23 @@ fn indexer_q_norm_rope(
     if (h >= P.n) {
         return;
     }
+    let td = wg.y * P.h;
+    let posf = f32(P.b + wg.y);
     let hd = P.k;
     var ss: f32 = 0.0;
     if (tid < hd) {
-        let x = r0(P.off0 + h * hd + tid);
+        let x = r0(P.off0 + td + h * hd + tid);
         ss = x * x;
     }
     let total = reduce_sum_256(ss, tid);
     let inv = 1.0 / sqrt(total / f32(hd) + fp(P.f0));
     if (tid < hd) {
-        sh_f[tid] = r0(P.off0 + h * hd + tid) * inv * r1(P.off1 + tid);
+        sh_f[tid] = r0(P.off0 + td + h * hd + tid) * inv * r1(P.off1 + tid);
     }
     workgroupBarrier();
     if (tid < hd) {
-        let v = rope_from_shared_b2(tid, hd, P.a, f32(P.b), P.off2);
-        w3(P.off3 + h * hd + tid, v);
+        let v = rope_from_shared_b2(tid, hd, P.a, posf, P.off2);
+        w3(P.off3 + td + h * hd + tid, v);
     }
     workgroupBarrier();
 }
@@ -692,7 +712,8 @@ fn indexer_scores(
 
 // B0 = q, B1 = gate_sig, B2 = kv_k, B3 = kv_v, B4 = attended positions u32,
 // B5 = out attn_out. P.n = n_attended, P.k = hd, P.a = n_head,
-// P.b = n_head_kv, P.c = kvdim, P.off0..5, P.f0 = 1/sqrt(hd).
+// P.b = n_head_kv, P.c = kvdim, P.off0..5, P.f0 = 1/sqrt(hd),
+// P.f1 != 0 selects indirect positions via B4, otherwise positions are 0..n-1.
 // One workgroup per query head; hd <= 256, n_attended <= 2056.
 @compute @workgroup_size(256)
 fn qsa_attention(
@@ -704,21 +725,25 @@ fn qsa_attention(
         return;
     }
     let hd = P.k;
-    let natt = P.n;
+    let td = wg.y * P.h;
+    let natt = P.n + wg.y;
     let group = P.a / P.b;
     let kvh = h / group;
-    let qb = P.off0 + h * hd;
+    let qb = P.off0 + td + h * hd;
     let kb = P.off2 + kvh * hd;
     let vb = P.off3 + kvh * hd;
+    let gate_b = P.off1 + td + h * hd;
+    let out_b = P.off5 + td + h * hd;
     let gid = tid >> 5u;
     let lane = tid & 31u;
+    let indirect = bitcast<u32>(P.f1) != 0u;
     // Phase 1: scores for 8 positions per iteration (one 32-lane group each).
     var base_j: u32 = 0u;
     for (; base_j < natt; base_j = base_j + 8u) {
         let j = base_j + gid;
         var part: f32 = 0.0;
         if (j < natt) {
-            let pos = B4[P.off4 + j];
+            let pos = select(j, B4[P.off4 + j], indirect);
             for (var m: u32 = 0u; m < 8u; m = m + 1u) {
                 let d = lane * 8u + m;
                 if (d < hd) {
@@ -762,29 +787,258 @@ fn qsa_attention(
     if (tid < hd) {
         var acc: f32 = 0.0;
         for (var j: u32 = 0u; j < natt; j = j + 1u) {
-            let pos = B4[P.off4 + j];
+            let pos = select(j, B4[P.off4 + j], indirect);
             acc = acc + sh_f[j] * r3(vb + pos * P.c + tid);
         }
-        w5(P.off5 + h * hd + tid, acc * r1(P.off1 + h * hd + tid));
+        w5(out_b + tid, acc * r1(gate_b + tid));
     }
 }
 
-// ---- MoE combine ----
-// B0 = routed expert down outputs [ranks, hidden], B1 = shared expert down,
-// B2 = shared score dot scalar, B3 = routing weights [ranks], B4 = y out.
-// P.n = hidden, P.a = ranks, P.off0..4.
+// ---- MoE ----
+// Map an f32 score to an order-preserving u32 key matching Rust `f32::total_cmp`
+// (used for deterministic top-k tie/NaN ordering).
+fn f32_key(v: f32) -> u32 {
+    let b = bitcast<u32>(v);
+    if ((b >> 31u) != 0u) {
+        return b ^ 0xffffffffu;
+    }
+    return b ^ 0x80000000u;
+}
+
+// B0 = router logits [n], B1 = [k indices, 1 non-finite flag] u32 per token,
+// B2 = top weights f32 [k]. P.n = n_expert, P.a = top_k, P.off0..2, P.h = token
+// stride (0 for single token). Single workgroup per token (grid.y = token):
+// softmax over all experts then top-k with normalized weights (ties prefer
+// lower expert indices; non-finite logits set the flag so the host rejects
+// them instead of producing an undefined selection), matching CPU `moe_route`
+// for all finite inputs.
 @compute @workgroup_size(256)
-fn moe_combine(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let i = gid.x;
-    if (i >= P.n) {
+fn moe_route_select(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {
+    let n = P.n;
+    let k = P.a;
+    let td = wg.y * P.h;
+    let idx_base = P.off1 + wg.y * (k + 1u);
+    let w_base = P.off2 + td;
+    var local_max: f32 = bitcast<f32>(0xff800000u);
+    var local_bad: f32 = 0.0;
+    for (var i: u32 = tid; i < n; i = i + 256u) {
+        let v = r0(P.off0 + td + i);
+        if (v > local_max) {
+            local_max = v;
+        }
+        let bits = bitcast<u32>(v);
+        if (((bits >> 23u) & 0xffu) == 0xffu) {
+            local_bad = 1.0;
+        }
+    }
+    let maxv = reduce_max_256(local_max, tid);
+    let any_bad = reduce_max_256(local_bad, tid);
+    var local_sum: f32 = 0.0;
+    for (var i: u32 = tid; i < n; i = i + 256u) {
+        local_sum = local_sum + exp(r0(P.off0 + td + i) - maxv);
+    }
+    let sumv = reduce_sum_256(local_sum, tid);
+    let inv_sum = select(0.0, 1.0 / sumv, sumv > 0.0);
+    for (var i: u32 = tid; i < n; i = i + 256u) {
+        let e = exp(r0(P.off0 + td + i) - maxv);
+        sh_f[i] = select(e, e * inv_sum, sumv > 0.0);
+    }
+    workgroupBarrier();
+    if (tid == 0u) {
+        B1[idx_base + k] = select(0u, 1u, any_bad > 0.5);
+        if (any_bad > 0.5) {
+            for (var rr: u32 = 0u; rr < k; rr = rr + 1u) {
+                B1[idx_base + rr] = 0u;
+                w2(w_base + rr, 0.0);
+            }
+        } else {
+            var wsum: f32 = 0.0;
+            // Top-k over the shared probabilities with total-order keys and a
+            // sentinel (-1.0, below every probability) for selected slots.
+            for (var rr: u32 = 0u; rr < k; rr = rr + 1u) {
+                var best: f32 = 0.0;
+                var best_key: u32 = 0u;
+                var best_i: u32 = n;
+                for (var i: u32 = 0u; i < n; i = i + 1u) {
+                    let v = sh_f[i];
+                    let vk = f32_key(v);
+                    if (best_i == n || vk > best_key || (vk == best_key && i < best_i)) {
+                        best = v;
+                        best_key = vk;
+                        best_i = i;
+                    }
+                }
+                B1[idx_base + rr] = best_i;
+                w2(w_base + rr, best);
+                wsum = wsum + best;
+                sh_f[best_i] = -1.0;
+            }
+            if (wsum > 0.0) {
+                let inv = 1.0 / wsum;
+                for (var rr: u32 = 0u; rr < k; rr = rr + 1u) {
+                    w2(w_base + rr, r2(w_base + rr) * inv);
+                }
+            }
+        }
+    }
+}
+
+// B0 = routed expert down outputs [ranks, hidden], B1 = shared expert down,
+// B2 = shared score dot scalar, B3 = routing weights [ranks], B4 = stack,
+// B5 = xnorm out, B6 = norm weight (aux). Fuses `moe_combine`, the FFN
+// hyper-connection write and the next grouped RMS norm into one dispatch per
+// stream. P.n = hidden, P.groups = streams, P.a = ranks,
+// P.off0..7 = exp_down_tmp, sh_down, dot, top_w, stack, xnorm, norm, hc_raw;
+// P.f0 = eps.
+@compute @workgroup_size(256)
+fn moe_combine_hc_norm(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(local_invocation_index) tid: u32,
+) {
+    let s = wg.x;
+    if (s >= P.groups) {
         return;
     }
-    let shared_scale = sigmoid(r2(P.off2));
-    var acc = shared_scale * r1(P.off1 + i);
-    for (var r: u32 = 0u; r < P.a; r = r + 1u) {
-        acc = acc + r3(P.off3 + r) * r0(P.off0 + r * P.n + i);
+    let n = P.n;
+    let td = wg.y * P.h;
+    let base = s * n;
+    let inj = 2.0 * sigmoid(r4(P.off7 + td + s) / f32(P.groups));
+    let shared_scale = sigmoid(r2(P.off2 + td));
+    var ss: f32 = 0.0;
+    for (var i: u32 = tid; i < n; i = i + 256u) {
+        var acc = shared_scale * r1(P.off1 + td + i);
+        for (var r: u32 = 0u; r < P.a; r = r + 1u) {
+            acc = acc + r3(P.off3 + td + r) * r0(P.off0 + td + r * n + i);
+        }
+        let v = r4(P.off4 + td + base + i) + acc * inj;
+        w4(P.off4 + td + base + i, v);
+        ss = ss + v * v;
     }
-    w4(P.off4 + i, acc);
+    let total = reduce_sum_256(ss, tid);
+    let inv = 1.0 / sqrt(total / f32(n) + fp(P.f0));
+    for (var i: u32 = tid; i < n; i = i + 256u) {
+        let v = r4(P.off4 + td + base + i);
+        w5(P.off5 + td + base + i, v * inv * r6(P.off6 + base + i));
+    }
+}
+
+// GPU-side indexer block selection + attended-position construction.
+// B0 = scores [complete_blocks], B1 = positions u32 output.
+// P.n = complete_blocks, P.k = budget_blocks, P.a = compress ratio,
+// P.b = tail_count, P.c = tail_start, P.off0/1. Emits the same ascending
+// attended positions as the CPU `select_indexer_blocks` +
+// `indexer_attended_positions` (top-k with ties preferring lower block
+// indices, then every token of selected blocks plus the trailing tokens).
+@compute @workgroup_size(256)
+fn indexer_select_attended(@builtin(local_invocation_index) tid: u32) {
+    let n = P.n;
+    let k = P.k;
+    let ratio = P.a;
+    let tail_count = P.b;
+    // Radix select the k-th largest score key.
+    var prefix: u32 = 0u;
+    var kleft: u32 = k;
+    for (var bi: i32 = 31; bi >= 0; bi = bi - 1) {
+        let sh = u32(bi);
+        let bit = 1u << sh;
+        let want = (prefix >> sh) | 1u;
+        var cnt: f32 = 0.0;
+        for (var i: u32 = tid; i < n; i = i + 256u) {
+            if ((f32_key(r0(P.off0 + i)) >> sh) == want) {
+                cnt = cnt + 1.0;
+            }
+        }
+        let ones = u32(reduce_sum_256(cnt, tid));
+        if (ones >= kleft) {
+            prefix = prefix | bit;
+        } else {
+            kleft = kleft - ones;
+        }
+    }
+    let thr = prefix;
+    var gt_cnt: f32 = 0.0;
+    for (var i: u32 = tid; i < n; i = i + 256u) {
+        if (f32_key(r0(P.off0 + i)) > thr) {
+            gt_cnt = gt_cnt + 1.0;
+        }
+    }
+    let gt = u32(reduce_sum_256(gt_cnt, tid));
+    let tie_quota = k - gt;
+    let chunk = (n + 255u) / 256u;
+    let start = tid * chunk;
+    let end = min(start + chunk, n);
+    var ties: u32 = 0u;
+    for (var i: u32 = start; i < end; i = i + 1u) {
+        if (f32_key(r0(P.off0 + i)) == thr) {
+            ties = ties + 1u;
+        }
+    }
+    sh_u[tid] = ties;
+    workgroupBarrier();
+    if (tid == 0u) {
+        var acc: u32 = 0u;
+        for (var t: u32 = 0u; t < 256u; t = t + 1u) {
+            let v = sh_u[t];
+            sh_u[t] = acc;
+            acc = acc + v;
+        }
+    }
+    workgroupBarrier();
+    let ties_before = sh_u[tid];
+    var sel: u32 = 0u;
+    var tie_local: u32 = 0u;
+    for (var i: u32 = start; i < end; i = i + 1u) {
+        let key = f32_key(r0(P.off0 + i));
+        if (key > thr) {
+            sel = sel + 1u;
+        } else if (key == thr) {
+            if (ties_before + tie_local < tie_quota) {
+                sel = sel + 1u;
+            }
+            tie_local = tie_local + 1u;
+        }
+    }
+    workgroupBarrier();
+    sh_u[tid] = sel;
+    workgroupBarrier();
+    if (tid == 0u) {
+        var acc: u32 = 0u;
+        for (var t: u32 = 0u; t < 256u; t = t + 1u) {
+            let v = sh_u[t];
+            sh_u[t] = acc;
+            acc = acc + v;
+        }
+    }
+    workgroupBarrier();
+    var out_idx = sh_u[tid] * ratio;
+    var tie_local2: u32 = 0u;
+    for (var i: u32 = start; i < end; i = i + 1u) {
+        let key = f32_key(r0(P.off0 + i));
+        var chosen = false;
+        if (key > thr) {
+            chosen = true;
+        } else if (key == thr) {
+            if (ties_before + tie_local2 < tie_quota) {
+                chosen = true;
+            }
+            tie_local2 = tie_local2 + 1u;
+        }
+        if (chosen) {
+            for (var r: u32 = 0u; r < ratio; r = r + 1u) {
+                B1[P.off1 + out_idx + r] = i * ratio + r;
+            }
+            out_idx = out_idx + ratio;
+        }
+    }
+    if (tid == 0u) {
+        let tail_base = k * ratio;
+        for (var r: u32 = 0u; r < tail_count; r = r + 1u) {
+            B1[P.off1 + tail_base + r] = P.c + r;
+        }
+    }
 }
 
 // B0 = target, P.n = words, P.off0 = word offset. Zero fills f32 words.

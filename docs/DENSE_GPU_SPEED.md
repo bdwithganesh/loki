@@ -1,6 +1,6 @@
 # Dense GPU Decode Speed (Small Models, RTX 4080)
 
-Status: implemented on branch `feat/dense-gpu-speed` (merged master `dbf72bf`), pure Rust +
+Status: implemented on branch `feat/dense-gpu-speed` (merged master `0497988`), pure Rust +
 wgpu/WGSL, no new dependencies, no vendor compute SDKs. This document covers the small-model
 dense GPU decode path (`llama`/`mistral`/`qwen2`/`qwen3` architectures on the full-GPU runner),
 the host/kernel optimizations that made 300+ tok/s reachable on the local models, honest
@@ -81,6 +81,12 @@ Baseline binary: master `e09a119` release build. New binary: this branch, releas
 Separate warm run after the final kernel update (5 runs, steady medians): SmolLM2-135M
 **~850 tok/s**, Qwen2.5-0.5B **~450 tok/s**, Qwen3-0.6B **~345 tok/s**. The shared GPU changes
 clocks/contention between runs; the paired table is the conservative same-session comparison.
+
+Final merged-tree confirmation (release binary after merging master `0497988`, 5 runs with the
+first run discarded): SmolLM2-135M **845.0 tok/s** (834.2-857.2), Qwen2.5-0.5B **449.6 tok/s**
+(420.1-451.9), Qwen3-0.6B **369.5 tok/s** (360.4-370.1) warm medians — at or above the
+conservative paired medians above, confirming the speedup survives the merge (first-run values on
+the shared GPU were 803.8 / 212.0 / 257.1 tok/s).
 
 ### Additional GPU measurements (new binary, f16 unless noted)
 
@@ -185,14 +191,28 @@ shared decode kernels.
   byte-identical to the baseline binary.
 - Engine/GPU tests cover paged vs non-paged bit-exact parity (single-pass + prefetch vs per-step
   paged encoding), int8 KV, multi-chunk prefill/verify, snapshots, and MoE synthetic paths.
+  The added `dense_gpu_weight_formats_and_row_tails_match_reference` test runs F16, F32 and
+  Q8_0 GPU weights on a tiny model with `n_vocab = 67` and (for F16/F32) `n_ff = 130` — rows not
+  divisible by the 8-row workgroup tile (Q8_0 requires inner widths divisible by 32, so its
+  `n_ff` stays 128 while `n_vocab = 67` still exercises the partial output-head workgroup) — and
+  asserts dense-vs-paged logits bit-exact plus finite logits within F32/F16/Q8_0 tolerances of a
+  CPU f32 `Runner` reference. `dispatch_step` and `encode_step` now share one
+  `resolve_step_pipeline` helper (including paged-KV pipeline selection), removing the duplicate
+  resolver that previously ignored `paged_kv`; prefetch lifetime and final-token behavior are
+  documented on `prefetch_cmd`, and `need_logits == false` no longer discards a pending prefetch.
+  `matvec_grid_maps_every_row_once` now asserts the exact `(gx, gy)` grid (and kernel row/tail
+  coverage relies on the GPU format test).
 - No new test-only shortcuts, hardcoded model paths, or placeholder code.
-- Verification run on the RTX 4080 Vulkan machine: `cargo fmt --all -- --check` clean;
-  `cargo check --workspace --all-targets` and `cargo check --workspace --all-targets --features
-  fixtures` zero warnings; `cargo test --workspace` = **976 passed, 0 failed, 2 ignored** (974
-  unit/integration tests + 2 `loki-io` doctests; RTX 4080 zero adapter skip lines; `loki-engine`
-  lib 478 passed + 1 ignored, including the new `matvec_grid_maps_every_row_once` grid coverage
-  test); `LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture` passes the
-  same 976 with **131 skip lines** (unchanged baseline skip count); release `loki-cli` and
+- Verification on merged master `0497988`: `cargo fmt --all -- --check` clean; `cargo check
+  --workspace --all-targets` and `cargo check --workspace --all-targets --features fixtures` zero
+  warnings; `cargo test --workspace` = **997 passed, 0 failed, 2 ignored** (995 unit/integration
+  tests + 2 `loki-io` doctests; RTX 4080 zero adapter skip lines; `loki-engine` lib 491 passed + 1
+  ignored, including `matvec_grid_maps_every_row_once` exact-grid test and
+  `dense_gpu_weight_formats_and_row_tails_match_reference` covering F16/F32/Q8_0 dense-vs-paged
+  bit-exact parity, non-multiple-of-8 n_vocab=67 (and n_ff=130 for F16/F32; Q8_0 keeps n_ff=128
+  because inner widths must be multiples of 32) row tails, and CPU f32 reference tolerances);
+  `LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture` passes the same
+  997 with **143 skip lines** (master 142 + new GPU format test); release `loki-cli` and
   `loki-engine --features fixtures --examples` builds succeed.
 
 ## Roofline and speed target matrix

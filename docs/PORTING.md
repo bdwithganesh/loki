@@ -601,12 +601,14 @@ Implemented (`loki-engine/src/config.rs`):
 - `qwen3` (per-head QK RMSNorm, explicit `attention.key_length`/`value_length`)
 - `qwen3moe` (top-k routed experts)
 - `mixtral` (top-k routed experts)
-- `qwen4exp` (Qwen4-35B-A3B; CPU backend only: 30 gated-delta-rule + 10 indexed sparse-attention
-  layers, 4-stream hyper-connections, 16-head n-gram PLE table, 256-expert top-8 + shared MoE,
-  required geometry/schedule/tokenizer metadata, full 912-tensor inventory and byte-range
-  validation, `qwen4` pre-tokenizer and native chat renderer; see
-  [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md)). GPU/hybrid execution, MTP drafting, paged KV,
-  snapshots, int8 KV and vision are deferred and rejected cleanly at load.
+- `qwen4exp` (Qwen4-35B-A3B; CPU backend plus wgpu hybrid GPU backend: 30 gated-delta-rule + 10 indexed
+  sparse-attention layers, 4-stream hyper-connections, 16-head n-gram PLE table,
+  256-expert top-8 + shared MoE, required geometry/schedule/tokenizer metadata, full 912-tensor
+  inventory and byte-range validation, `qwen4` pre-tokenizer and native chat renderer; see
+  [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md) and [docs/QWEN4EXP_GPU.md](QWEN4EXP_GPU.md)).
+  GPU/hybrid execution covers dense/batched prefill and rank-batched routed experts with a VRAM
+  expert cache, GPU routing/indexer selection and compact index readback; MTP drafting, partial
+  GPU layers, paged KV, snapshots, int8 KV and vision are deferred and rejected cleanly at load.
 - `muse-glimmer` (Muse-Glimmer 1.5 30B dense text; CPU backend only: strict 14-key geometry +
   tokenizer metadata and 731-tensor validation, 39 sliding-window RoPE layers + 13 full NoPE
   layers, GQA 32/2 × 128, gate, centered norms, SwiGLU, untied head with multiplier + softcap,
@@ -910,22 +912,47 @@ single-target types and heuristic mixed recipes/fallback).
 - **GPU/hybrid (implemented):** `crates/loki-engine/src/mimo2/gpu.rs` +
   `crates/loki-engine/src/shaders/mimo2_*.wgsl` implement the full 48-layer GPU forward
   (embeddings, raw Q8_0/F32 GEMV, RMSNorm, partial RoPE, V scaling, GPU f32 KV caches/rings,
-  full/SWA GQA attention with sinks, dense SwiGLU FFN, router matvec, raw Q3_K gate/up +
-  Q4_K/Q5_K down expert kernels over an active wave buffer, output head) and a prefix-hybrid
-  mode (`--gpu-layers N` = first N GPU layers + CPU tail). Non-expert weights are uploaded to
-  VRAM (~6.5 GB reference); routed experts use a sharded VRAM LRU cache (388 slots / 4801 MiB
-  by default at ctx 128 within a 12288 MiB budget with 10% headroom) plus parallel host mmap
-  staging; `ModelInfo.mimo2_gpu` reports the layout. Options: `--device gpu|auto`,
-  `--gpu-layers all|auto|N|0`, `--vram-budget-mib`, `--moe-expert-cache-mib`,
-  `--moe-expert-format auto|raw`, `--moe-fast-path auto|off`; packed formats, int8 KV,
+  full/SWA GQA attention with sinks, dense SwiGLU FFN, router matvec + GPU top-8 selection
+  `mimo2_route.wgsl`, raw Q3_K gate/up + Q4_K/Q5_K down expert kernels over an active wave
+  buffer, output head), a prefix-hybrid mode (`--gpu-layers N` = first N GPU layers + CPU tail),
+  fused RoPE+KV store (`mimo2_rope_kv.wgsl`), and batched chunked prompt prefill (default
+  16-token chunks, `Mimo2GpuOptions::prefill_chunk` 1..=32; batched GEMV/attention/SwiGLU/
+  embedding/combine kernels, causal masks, SWA chunk-temp K/V committed to rings after
+  attention, grouped raw-expert token waves over union-of-experts active buffer; sequential
+  fallback for F32-expert fixtures, chunk 1, or tight budget/binding limits). Non-expert
+  weights are uploaded to VRAM (~6.5 GB reference); routed experts use a sharded VRAM LRU cache
+  (roughly 379 slots / ~4690 MiB by default at ctx 128 within a 12288 MiB budget with 10%
+  headroom after the doubled 16-slot active wave and batch scratch reservation; previously 388
+  slots / 4801 MiB), an explicit host-RAM packed-expert LRU cache (`--host-expert-cache-mib`,
+  default min(32 GiB, physical RAM / 8), fallible heap slots, background read-ahead worker) with parallel host mmap
+  staging fallback; `ModelInfo.mimo2_gpu` reports layout, host cache and effective
+  `prefill_chunk`. Options: `--device gpu|auto`, `--gpu-layers all|auto|N|0`,
+  `--vram-budget-mib`, `--moe-expert-cache-mib`, `--host-expert-cache-mib`,
+  `--mimo2-prefill-chunk N`, `--moe-expert-format auto|raw`, `--moe-fast-path auto|off`
+  (other architectures reject the two mimo2-only options); packed formats, int8 KV,
   speculative/MTP, paged KV, snapshots/vision remain rejected. Parity: synthetic GPU vs CPU
-  2.68e-7 (tiny F32) / 4.47e-8 (quantized) max abs logits with bit-identical repeats; real
-  single-token GPU vs CPU cosine 0.9999999995 (max diff 7.95e-4); greedy France returns `Paris`
-  on full GPU, auto layers and hybrid 47. Measured RTX 4080 (151.6 GB file): load 3.3-9.5 s,
-  21-token prompt prefill 15.5-19.8 s warm / 33-44 s first-touch, decode CLI ~1.0 tok/s
-  (`--ignore-eos --max-tokens 5`) and 0.55-0.95 s/token in warm loops vs the recorded CPU
-  136.9 s cold prefill / ~0.2 tok/s. Full coverage, option validation, limits and measurement
-  labels: [docs/MIMO2_GPU.md](MIMO2_GPU.md).
+  2.68e-7 (tiny F32) / 4.47e-8 (quantized) max abs logits with bit-identical repeats; batched
+  prefill vs sequential GPU 1.49e-8 (CPU 2.98e-8; hybrid batch 0.0; F32-dense batch 7.45e-9)
+  across 24-token multi-chunk ring-wrap/rewind tests; GPU route selection ties/bias parity and
+  host cache bit-exact hit/LRU/prefetch tests; real single-token GPU vs CPU cosine
+  0.9999999995 (max diff 7.95e-4); greedy France returned `Paris` on full GPU, auto layers and
+  hybrid 47. Previous-pass RTX 4080 measurements on the 151.6 GB file (not re-run in pass 2
+  because the checkpoint was externally removed): load 3.3-9.5 s, 21-token prompt prefill
+  15.5-19.8 s warm / 33-44 s first-touch, decode CLI ~1.0 tok/s (`--ignore-eos --max-tokens 5`)
+  and 0.55-0.95 s/token in warm loops vs the recorded CPU 136.9 s cold prefill / ~0.2 tok/s.
+  Pass-2 synthetic 32-token microbench: release test binary sequential 14.45 ms (2,215 tok/s)
+  vs batched-16 1.95 ms (16,430 tok/s) = 7.42x (debug test binary 7.6-8.1x; max logit diff
+  1.49e-8). Full coverage, option validation, limits and
+  measurement labels: [docs/MIMO2_GPU.md](MIMO2_GPU.md).
+- **Pass-2 verification (merged master `e09a119`, branch `feat/mimo2-gpu-perf`):** `cargo fmt
+  --all -- --check` clean; `cargo check --workspace --all-targets` and `cargo check -p
+  loki-engine --features fixtures --all-targets` zero warnings; `cargo check -p loki-engine
+  --no-default-features --all-targets` zero warnings; `cargo test --workspace` = **990
+  unit/integration + 2 doctests = 992 passed, 0 failed, 2 ignored helpers** (RTX 4080 zero GPU
+  skips); no-adapter run passes the same 992 with 139 skip lines; release `loki-cli` +
+  `loki-engine --features fixtures --examples` builds succeed; dense/paged RTX regression
+  hashes unchanged (`0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30` /
+  `6545d742cf22510b7f176cc045175df25cdbaf4b67e0d4d6fe15d7b2c62da5d8`).
 - **Implemented (CPU):** `Mimo2Config::from_gguf` + `validate_tensors` (32 required keys: 22 `mimo2.*`
   architecture keys, 8 tokenizer keys, `general.architecture`/`general.type`; optional
   `general.name`/`file_type`/`quantization_version` and optional
@@ -1057,7 +1084,7 @@ single-target types and heuristic mixed recipes/fallback).
 
 This section records the full verification history.
 
-- Dense GPU small-model speed (`feat/dense-gpu-speed`, based on master `e09a119`): single-pass
+- Dense GPU small-model speed (`feat/dense-gpu-speed`, merged master `0497988`): single-pass
   decode encoding + next-token command-buffer prefetch in `gpu.rs` (`GpuRunner::encode_decode_cb`,
   `prefetch_cmd`, `write_state` before submit) and warp-per-row 8-rows-per-workgroup decode kernels
   for f16/f32/Q8_0 `matvec`, `qkv_fused`, `gate_up_silu` (one warp per row, 32-lane partials,
@@ -1073,7 +1100,10 @@ This section records the full verification history.
   two alternating trials × 3 runs after 1 discarded warm-up run per invocation; baseline master
   `e09a119` release binary): SmolLM2-135M **216.2→691.5 tok/s** (3.20×, range 642.9–800.5),
   Qwen2.5-0.5B **188.6→385.5 tok/s** (2.04×, 345.7–404.0), Qwen3-0.6B **145.9→325.1 tok/s**
-  (2.23×, 308.1–341.6); separate warm runs reached ~850 / ~450 / ~345 tok/s; 128-token medians
+  (2.23×, 308.1–341.6); separate warm runs reached ~850 / ~450 / ~345 tok/s; merged-tree
+  recheck (release, 5 runs, first discarded) medians 845.0 / 449.6 / 369.5 tok/s (ranges
+  834.2–857.2 / 420.1–451.9 / 360.4–370.1; first-run shared-GPU outliers 803.8 / 212.0 / 257.1);
+  128-token medians
   662.3 / 420.4 / 341.6 tok/s; `q8_0` 64-token medians 714.9 / 477.7 / 436.8 tok/s; 43-token
   prompt prefill warm ~1,020 / ~1,050 / ~810 tok/s (batch prefill path untouched; 5-token
   prompts fixed-overhead dominated ~10–18 ms); CPU path unchanged (shared-desktop run: SmolLM
@@ -1081,16 +1111,29 @@ This section records the full verification history.
   `0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30` (296 bytes) and
   dense/paged 16-token stdout SHA-256
   `6545d742cf22510b7f176cc045175df25cdbaf4b67e0d4d6fe15d7b2c62da5d8` (158 bytes, byte-identical)
-  unchanged; 32-token greedy stdout byte-identical to master `e09a119` on all three models for
-  f16 and q8_0 weights; hash/paged/engine tests cover single-pass + prefetch vs paged per-step
-  parity. Verification: `cargo fmt --all -- --check` clean; `cargo check --workspace
-  --all-targets` and `--features fixtures` zero warnings; `cargo test --workspace` = **976
-  passed, 0 failed, 2 ignored** (974 unit/integration + 2 `loki-io` doctests; RTX 4080 zero GPU
-  skips; `loki-engine` lib 478 passed + 1 ignored with new `matvec_grid_maps_every_row_once`
-  grid coverage test; per-crate counts in `docs/REFERENCE.md` Testing);
-  `LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture` passes the same
-  976 with **131 skip lines** (unchanged baseline count); release `loki-cli` and `loki-engine
-  --features fixtures --examples` builds succeed; README/REFERENCE counts and
+  unchanged; 32-token greedy stdout byte-identical to pre-change master `e09a119` on all three
+  models for f16 and q8_0 weights; merged master `0497988` (MiMo2 pass 2 + Qwen4 pass 2).
+  Audit fixes folded in: scope docs corrected (single-pass encoding/prefetch is solo dense
+  decode only; paged/hybrid/MoE keep per-step encoding, but shared-builder dense/router steps use
+  the new 32-lane shaders/grid; only `md_*` and batched prefill/verify keep 256-lane reduction);
+  `dispatch_step`/`encode_step` share `resolve_step_pipeline` (paged-KV pipeline selection no
+  longer ignored); `encode_decode_cb` documents reliance on wgpu-core per-dispatch tracker
+  barriers; prefetch lifecycle documented and `need_logits=false` keeps a pending prefetch;
+  `new_test_shared` parameterized over weight format and new
+  `dense_gpu_weight_formats_and_row_tails_match_reference` covers F16/F32/Q8_0 with n_vocab=67
+  (and n_ff=130 for F16/F32; Q8_0 requires inner widths divisible by 32 so n_ff=128), asserting
+  dense-vs-paged bit-exact parity, finite logits within F32/F16/Q8_0 tolerances of a CPU f32
+  `Runner` reference, and partial-workgroup row tails; `matvec_grid_maps_every_row_once` asserts
+  the exact grid; benchmark script honors prefill run/warmup params, emits per-row prefill
+  prompt/token fields, and parses the trailing JSON object. Verification: `cargo fmt --all --
+  --check` clean; `cargo check --workspace --all-targets` and `--features fixtures` zero
+  warnings; `cargo test --workspace` = **997 passed, 0 failed, 2 ignored** (995 unit/integration
+  + 2 `loki-io` doctests; RTX 4080 zero GPU skips; `loki-engine` 609 passed + 1 ignored,
+  `loki-engine` lib 491 passed + 1 ignored; formats 101, cli 26, gguf 101 + 1 ignored, tokenizer
+  16, registry 4, serve 64, io 74 + 2 doctests; per-crate counts in `docs/REFERENCE.md`
+  Testing); `LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture` passes
+  the same 997 with **143 skip lines** (master 142 + new GPU format test); release `loki-cli`
+  and `loki-engine --features fixtures --examples` builds succeed; README/REFERENCE counts and
   `docs/DENSE_GPU_SPEED.md` (methodology, roofline speed target matrix, limits) added;
   behavior-preserving benchmark reproduction script `scripts/bench_dense_gpu.ps1` added;
   dense/paged regression hashes and 28 raw types/2C/autosave/paged KV/multi-format/split facts
@@ -1314,6 +1357,7 @@ This section records the full verification history.
   arch-aware reference-compatible `tojson` override; per-slot context capped at 32,768 in addition
   to 64 GiB; greedy real-checkpoint parity is pinned on the 3-token prompt and carries the
   Q3_K_M requantization / near-tie caveat.
+- Qwen4exp GPU/hybrid performance + audit pass 2 (`feat/qwen4-gpu-perf`, based on `e09a119`, merged latest master `dbf72bf` with MiMo2 perf/audit): GPU-side `moe_route_select` (softmax/top-k/renormalize in shared memory, total-order keys + lower-index ties, `-inf` init, non-finite flag rejected by host, compact `top_k+1` u32 readback), GPU-side `indexer_select_attended` (radix-select top budget blocks + ascending attended positions; no score readback; dense attention uses direct positions), fused kernels (`hc_up_mix_q8_0/f32` up+sigmoid+mix with 8-lane per-stream 4/2/1 segmented reduction — equivalent up to f32 order, identical on real lowrank=256/8-block and tiny fixtures, not guaranteed bit-identical for arbitrary widths; row-split epilogue `gemv_epi`/`gemm`; `hc_write_norm`; `moe_combine_hc_norm`), and 8-token batched prompt prefill layer-major with `gemm_q8_0`/`gemm_f32` (per-token reduction order matches GEMV; tests assert exact equality for batched vs sequential on synthetic fixtures) plus batched hyper-connection/GDN/QSA-norm/attention/route/shared-expert/combine kernels, per-token stateful loops inside GDN conv/delta kernels, and batched routed-expert ranks staged into `batch_active_expert_bytes` (`PREFILL_CHUNK_TOKENS=8`; dense indexer budget only, sparse positions fall back sequentially); PLE host row/embedding buffers reused; CPU runner and `qwen4exp` CPU parity untouched. Audit fixes: shared expert-cache mutex now held through encoding **and** `queue.submit` in both decode and batched paths (multi-slot copy/eviction ordering), host slices prevalidated before acquire, cache residency metadata invalidated on staging/submit failure, `Batch::submit` error path clears pending records/uniform/base, stale labels/comments/docs updated, dead `warp_reduce_bcast` removed. Verification: `cargo fmt --all -- --check` clean; `cargo check --workspace --all-targets`, `-p loki-engine --features fixtures --all-targets` and `-p loki-engine --no-default-features --all-targets` zero warnings; `cargo test --workspace` **995 passed, 0 failed, 2 ignored** (993 unit/integration + 2 `loki-io` doctests; RTX 4080 zero adapter skips; merged breakdown: `loki-engine` 607 passed + 1 ignored [489 lib + 118 integration incl. 13 `qwen4exp`], `loki-formats` 101, `loki-cli` 26, `loki-gguf` 101 + 1 ignored, `loki-tokenizer` 16, `loki-registry` 4, `loki-serve` 64, `loki-io` 74 + 2 doctests; new/extended tests cover m=8 dense chunk, multi-chunk `start_pos>0`, sparse fallback, route ties/zeros/extreme/non-finite, indexer ties/tails/bounds, readback/staging rollback, batch-error clearing and concurrent two-slot cache/eviction exact equality); `LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture` same 995 pass with **142** skip lines (+3 new GPU test skips); real checkpoint `LOKI_QWEN4EXP_MODEL` release smoke France `Paris`, Eiffel 16/16 GPU-vs-CPU identical; same-session before/after release timings: warm France prefill 597-600 ms vs 874-890 ms baseline (~32% faster, ~58 tok/s), France warm decode 26.6-27.0 ms / 37.1-37.6 tok/s vs 28.5-30.0 ms / 33.3-35.1 (~7-9% faster), Eiffel prefill 1,346-1,442 ms vs 1,743-1,777 (~22% faster), Eiffel decode 776.6 ms uncontended vs 765.8-784.5 baseline with one contended 1,119.9 ms run (overlapping/unchanged, miss/upload-bound), Eiffel total wall 2.12-2.56 s vs 2.51-2.56 s (overlapping, no claim), cold France prefill ~3.15 s vs ~3.50 s (~10% faster); GPU load 3.0-4.4 s; dense/paged Qwen2.5 regression hashes re-verified unchanged (`0668393e...` 32-token dense, `6545d742...` 16-token paged == dense). Docs updated in `docs/QWEN4EXP_GPU.md`, README, REFERENCE, MODEL_FORMATS, PORTING; no hardcoded local paths in new code/docs; CPU runner unchanged; deferred MTP/partial layers/paged KV/snapshots/int8/vision remain rejected. Details/remaining bottlenecks in `docs/QWEN4EXP_GPU.md`.
 - Split GGUF support (`feat/split-gguf`, audit-fixed `a2a8c94` + follow-up): `cargo fmt --all -- --check` clean; `cargo check --workspace --all-targets` and `cargo check -p loki-engine --features fixtures --all-targets` zero warnings; `cargo test --workspace` = **772 passed, 0 failed, 2 ignored** (770 unit/integration + 2 `loki-io` doctests; RTX 4080 present with zero skip lines; env-gated real GLM/MiniMax tests ran with `LOKI_GLM_SPLIT_PART1`/`LOKI_MINIMAX_SPLIT_DIR`): `loki-gguf` 100 passed + 1 ignored (88 lib incl. 3 `split` unit tests, 1 `simd_env`, **11 `split`**), `loki-formats` 89 (22 lib, 4 `convert`, 16 `hf_mapping`, 10 `inspect`, 11 `legacy_v3`, 9 `safetensors`, **7 `split_gguf`**, 10 `torch_bin`), `loki-engine` 415 passed + 1 ignored (393 lib incl. split fingerprint test, 15 `formats` incl. split load parity, 7 `qwen4exp`), `loki-cli` 23 (14 lib + 9 `formats_cli` incl. split CLI test), `loki-tokenizer` 9, `loki-registry` 4, `loki-serve` 56, `loki-io` 74 + 2 doctests. `LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture` passes the same 772 tests with **103** skip lines (unchanged). Real artifacts (release `loki-cli` inspect, header-only): GLM-5.3-Flash part 1 / shard directory 0.13–0.15 s warm (1.28 s first cold), 1,412 tensors, 147,526,401,400 tensor bytes, 320.76B params, 4 shards (part 1 header-only 0 tensors, 9,430,112 bytes), `glm5-next`, `loadable: false` (historical: inspect-only before the GLM backend; now loadable via the CPU backend), `container: gguf-sharded`; MiniMax-M3.1-Flash shard directory 5 shards, 1,188 tensors, 203,529,761,280 tensor bytes, 426.19B params, `minimaxm31_sakura`, `loadable: false`, ignoring `mmproj-f16.gguf`/`.cache` (missing-part 1 path returns `SplitMissingShard` naming `...-00001-of-00005.gguf`, verified before the download completed and in env-gated tests when part 1 is absent). Dense/paged RTX 4080 regression unchanged: 32-token dense stdout SHA-256 `0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30` (296 bytes), 16-token dense and paged (`--kv-page-dir ... --kv-pool-mib 16`) stdout SHA-256 `6545d742cf22510b7f176cc045175df25cdbaf4b67e0d4d6fe15d7b2c62da5d8` (158 bytes, byte-identical). Release `loki-cli` and `loki-engine --features fixtures --examples` builds succeed. Audit follow-up fixed: H1 bare relative shard filenames from inside the shard directory (empty parent prefix + opened path reused verbatim, `open_split_paths` preopened match preserved; serialized cwd tests in `loki-gguf` and CLI child-process `current_dir` inspect/info/run/convert tests); L1 directory discovery ignores `*-00001-of-00001.gguf` single-file names and documents/tests split-named companion sets as an ambiguous second set; L2 case-insensitive prefix grouping with duplicate normalized `(prefix,total,index)` rejection and tests for case-variant prefixes; L3 env-gated MiniMax test derives prefix/total via `parse_split_file_name` and a synthetic complete/missing-part-1 checker covers both states with a custom prefix; L4 removed dead `groups`/`expected_dir` code, shared `split_shard_sets_in_dir` between `loki-gguf` and `loki-formats` detection, and corrected docs wording about hardcoded paths. Hygiene: banned project-name/path references 0 repo-wide, README forbidden names 0, MIT unchanged, README/REFERENCE local links valid. New real-model tests use only env-supplied paths (`LOKI_GLM_SPLIT_PART1`/`LOKI_GLM_SPLIT_DIR`, `LOKI_MINIMAX_SPLIT_PART1`/`LOKI_MINIMAX_SPLIT_DIR`) and add no hardcoded local machine paths to new code/tests (pre-existing docs retain historical local paths). Details in `docs/MODEL_FORMATS.md`.
 - `mimo2` GPU/hybrid audit fixes (merged master `0d16a9f`): **H1** added `Mimo2GpuRunner::kv_bytes_at`/`Mimo2HybridRunner::kv_bytes_at` (`gpu_kv_bytes_at`+`cpu_kv_bytes_at`) and `Engine::kv_cache_bytes_at` arms for `Mimo2Gpu`/`Mimo2Hybrid`; reconciled sliding-ring allocation to `min(capacity, swa_span)` rows on both CPU (`SlotState::new_for_capacity`) and GPU so CPU/GPU/hybrid accounting and actual allocations agree (reference ctx64 27.19 MiB, ctx128 54.38 MiB, ctx8192 409.1 MiB); **H2** pass `slots` through `Mimo2GpuShared::new` and the Auto planner, budget `kv_bytes_gpu * slots`, add `Mimo2GpuSummary.slots`/`kv_bytes_gpu_total` (per-slot `kv_bytes_gpu`/`kv_bytes_cpu`), multi-slot budget/planner tests; **M3** planner now takes slots, KV storage-binding limit (`crate::gpu::adapter_storage_limit`), exact per-layer aux count (restored router bias in aux + `aux_float_count` check), and explicit `--moe-expert-cache-mib` bytes; `--device auto` falls back to CPU only when adapter probing fails and returns clear errors for option/budget/init failures; **M4** added eviction (3-slot/3-shard), streaming (`moe-expert-cache-mib=0`), serial-vs-parallel staging bitwise, and hybrid real smoke (`--gpu-layers 47`) tests; **M5** shared `validate_runner_config` called by GPU/hybrid constructors with negative tests; **L7** cfg-gated GPU tests and fixed no-default-features compilation/zero warnings (`lib.rs` cfg_attr dead_code allow + master GPU-only test cfg gates); **L8** two-phase expert cache (read-only lookup, host staging, then touch/commit) with induced staging-failure/retry test; **L9** hybrid resets both tiers on CPU-tail error, `forward_hidden` rejects full runners; **L10** reject `--gpu-layers > 48`/out-of-range runner layers, route dense uploads/storage through checked allocator (`check_storage_size` pure test). Verification after audit: `cargo fmt --all -- --check` clean; `cargo check --workspace --all-targets`, `-p loki-engine --features fixtures --examples`, and `-p loki-engine --no-default-features --all-targets` zero warnings; `cargo test --workspace` **965 passed, 0 failed, 2 ignored** (963 unit/integration + 2 doctests; `loki-engine` lib 473 passed + 1 ignored, `tests/mimo2.rs` 21 passed, cli 16+9, serve 64, etc.; RTX 4080 zero adapter skips); `LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture` same 965 pass with 126 skip lines (5 no-adapter messages; CPU fallback only on adapter unavailability); release `loki-cli` and `loki-engine --features fixtures --examples` builds succeed; dense/paged hashes unchanged (values above); the local real MiMo artifact was externally removed, so env-gated real GPU/hybrid smoke skipped (prior measured RTX numbers retained in `docs/MIMO2_GPU.md`, hybrid smoke added to `mimo2_real_gpu_greedy_reports_speed`). Docs updated for multi-slot/KV formula/planner/options/tests. Details in `docs/MIMO2_GPU.md`.
 - `mimo2` GPU/hybrid backend (`feat/mimo2-gpu`, based on master `e1903d7`): full 48-layer wgpu/WGSL forward (embeddings, raw Q8_0/F32 GEMV, RMSNorm, partial RoPE, value scale, GPU f32 KV caches + 129-row sliding rings, full/SWA GQA attention with sinks, dense SwiGLU FFN, router matvec, raw Q3_K/Q4_K/Q5_K expert `gate_up_dev`/`down_dev` kernels over an active wave buffer, weighted combine, output norm + untied Q8_0 head) + prefix-hybrid `--gpu-layers N` (first N GPU layers + CPU tail) + `--gpu-layers auto` planner; `--device auto` falls back to unchanged CPU runner, `--device gpu` requires GPU; `ModelInfo.mimo2_gpu` structured summary and `gpu (mimo2, ...)`/`hybrid (mimo2, ...)` backend labels; options `--vram-budget-mib` (10% headroom), `--moe-expert-cache-mib` (sharded VRAM LRU cache; 388 slots / 4801 MiB in 3 shards at ctx 128 default 12288 MiB; `0` streaming), `--moe-expert-format auto|raw` (packed formats rejected), `--moe-fast-path auto|off` (parallel vs serial host mmap staging); CPU path option rejections preserved; CLI guard now only rejects `qwen4exp`/`minimaxm31_sakura`/`glm5-next`; deferred features (NextN/MTP execution, speculative, paged KV, snapshots, int8 KV, packed expert formats, vision/audio, HF conversion) remain rejected. Correctness: tiny fp32 GPU parity max abs 2.68e-7 + bit-deterministic prefill/reset/replay + hybrid 1.19e-7; quantized synthetic GPU vs CPU 4.47e-8 + hybrid splits 1.5e-8/3.0e-8; real checkpoint single-token GPU-vs-CPU max diff 7.95e-4 / cosine 0.9999999995 / identical top-5; greedy France returns `Paris` on full GPU, auto and hybrid 47. Measured RTX 4080 (151,608,437,152-byte file): load 3.3-9.5 s; 21-token prefill 15.5-19.8 s warm (1.1-1.4 tok/s) vs 33-44 s first-touch, compare CPU 136.9 s cold (~0.15 tok/s); decode `--ignore-eos --max-tokens 5` 5.02 s for 5 tokens (CLI 1.00 tok/s) and warm loop 0.55-0.95 s/token (1.1-1.8 tok/s), compare CPU ~0.2 tok/s. Verification: `cargo fmt --all -- --check` clean; `cargo check --workspace --all-targets` and `-p loki-engine --features fixtures --examples` zero warnings; `cargo test --workspace` **880 passed, 0 failed, 2 ignored** (878 unit/integration + 2 doctests; RTX 4080 zero adapter skips; added 3 integration tests: tiny GPU, quantized GPU, env-gated real GPU); `LOKI_GPU_ADAPTER=__no_such_adapter__` same 880 pass with 118 skip lines (CPU fallback for Auto verified); dense 32-token GPU SHA-256 `0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30` (296 bytes) and paged 16-token smoke SHA-256 `6545d742cf22510b7f176cc045175df25cdbaf4b67e0d4d6fe15d7b2c62da5d8` (158 bytes) re-measured unchanged with final release `loki.exe`; release `loki-cli` and `loki-engine --features fixtures --examples` builds succeed; 28 raw types/Phase 2C/autosave/multi-format/split-GGUF facts preserved; new docs `docs/MIMO2_GPU.md` with CPU/hybrid coverage, tiering, limits and open TODOs (no explicit host RAM LRU heap/IOCP async read-ahead, router readback per MoE layer, sequential per-token prefill, single-buffer 2 GiB KV cap, NextN deferred). Details in `docs/MIMO2_GPU.md` / `docs/MIMO2_CPU.md`.

@@ -741,6 +741,8 @@ fn engine_options(max_materialize_bytes: Option<u64>) -> EngineOptions {
         kv_pool_mib: None,
         kv_page_kib: None,
         moe_expert_cache_mib: None,
+        host_expert_cache_mib: None,
+        mimo2_prefill_chunk: None,
         moe_expert_format: MoeExpertFormat::Auto,
         moe_fast_path: MoeFastPath::Off,
         max_materialize_bytes,
@@ -932,6 +934,44 @@ fn parity_qwen2_f32_with_biases() {
         tie: false,
     };
     let (_gg, _hf, gguf_path, hf_dir, _) = run_parity(&f, "qwen2-f32");
+    cleanup(&gguf_path, &hf_dir);
+}
+
+#[test]
+fn mimo2_only_host_cache_and_prefill_chunk_options_are_rejected_for_other_architectures() {
+    let f = Fixture {
+        arch: "qwen2",
+        model_type: "qwen2",
+        class: "Qwen2ForCausalLM",
+        pre: "qwen2",
+        pre_json: qwen2_pre(),
+        dtype: Dtype::F32,
+        qkv_bias: true,
+        qk_norm: false,
+        moe: None,
+        tie: false,
+    };
+    let (gguf_path, hf_dir, _) = build_models(&f, "mimo2-options-other-arch");
+    for (label, mutate) in [
+        (
+            "host cache",
+            (|o: &mut EngineOptions| o.host_expert_cache_mib = Some(1)) as fn(&mut EngineOptions),
+        ),
+        ("prefill chunk", |o: &mut EngineOptions| {
+            o.mimo2_prefill_chunk = Some(8)
+        }),
+    ] {
+        let mut options = engine_options(None);
+        mutate(&mut options);
+        match Engine::load(&gguf_path, options) {
+            Err(EngineError::UnsupportedFeature(msg)) => {
+                assert!(msg.contains("mimo2"), "{label}: {msg}");
+                assert!(msg.contains("--host-expert-cache-mib"), "{label}: {msg}");
+            }
+            Err(other) => panic!("{label}: expected UnsupportedFeature, got {other:?}"),
+            Ok(_) => panic!("{label}: option must be rejected for non-mimo2 architectures"),
+        }
+    }
     cleanup(&gguf_path, &hf_dir);
 }
 
