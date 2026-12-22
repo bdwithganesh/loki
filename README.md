@@ -72,7 +72,7 @@ minimal Win32 kernel32 bindings.
 | `mimo2` | MiMo-V2.6-Flash | CPU + wgpu GPU/hybrid | Single GGUF (151.6 GB Q3_K_M); 48 text layers + 3 validated NextN blocks (execution deferred); full/SWA attention with sinks; 256-expert top-8; 16-token batched GPU prefill + host-RAM expert cache |
 | `muse-glimmer` | Muse-Glimmer 1.5 30B | CPU + wgpu GPU/hybrid | Dense 52-layer IQ4_XS/Q5_K/Q6_K/F32 GGUF; 39 sliding + 13 full NoPE layers; untied head + logit softcap; prefix-hybrid GPU/CPU split (50/52 layers on 16 GB) |
 | `deepseek_v41` | DeepSeek-V4.1-Flash-1214 | CPU + wgpu hybrid GPU | Legacy v3 `.ninfer` pair: main text model (137.9 GiB) + Engram table companion (103.3 GiB); sparse compressed attention + indexer, mHC, 384-expert top-6, Engram lookups; full 40-layer GPU forward with host expert/Engram tiers |
-| `glm5-next` | GLM-5.3-Flash | CPU (GPU/hybrid deferred) | Split GGUF (4 shards, 147.5 GB Q3_K_XL); 45 text layers: 34 KDA + 11 MLA/DSA indexer, mHC Sinkhorn, 288-expert top-8 MoE; MTP block 45 validated/skipped; real-weight PyTorch parity probes |
+| `glm5-next` | GLM-5.3-Flash | CPU + wgpu GPU/hybrid | Split GGUF (4 shards, 147.5 GB Q3_K_XL); 45 text layers: 34 KDA + 11 MLA/DSA indexer, mHC Sinkhorn, 288-expert top-8 MoE; MTP block 45 validated/skipped; sparse-prefix GPU/hybrid with VRAM + host-RAM expert caches; real-weight PyTorch parity probes |
 | `minimaxm31_sakura` | MiniMax-M3.1-Flash | CPU (GPU/hybrid deferred) | Split GGUF (5 shards, 203.5 GB Q3_K_M); 60-layer MSA sparse indexed attention, 3 dense + 57 MoE layers (128 experts top-4 + shared), f16 K/V + f32 indexer state; NFC tokenizer, XML tool parser |
 | `llama`, `mistral`, `qwen2`, `qwen3` | Dense transformer families | CPU + wgpu GPU/hybrid | GGUF; SafeTensors / PyTorch `.bin` / HF directories load directly via virtual GGUF; 34 quant types; paged KV; speculative decoding; offload tiers |
 | `qwen3moe`, `mixtral` | MoE families | CPU + wgpu GPU/hybrid | GGUF and SafeTensors/PyTorch/HF direct load; raw GPU expert cache (28 GGML types), pinned partial fast path, multi-row batch kernels, offload tiers |
@@ -420,7 +420,7 @@ normally and are never replaced. See [`docs/NATIVE_IO.md`](docs/NATIVE_IO.md) an
 | Dense **7–14B** | 300+ tok/s | Raw single-stream memory-bandwidth ceiling is below 300 tok/s on a 16 GB RTX 4080 at 4-bit; needs speculative/MTP drafting, lower-bit weights, or multi-token weight reuse |
 | Dense **30–70B** (e.g. `muse-glimmer` 30B) | 300+ tok/s | Not physically plausible on this card (~10–60 tok/s memory-bandwidth ceiling). `muse-glimmer` hybrid measured **~11.8–14.7 tok/s** decode across 50/52 GPU layers (15.2 GB weights/token) |
 | MoE **≤70B**, tiny active set (~1–3B) | 300+ tok/s stretch | `qwen4exp` hybrid measured **~37 tok/s** decode, **~58 tok/s** warm prefill; approaching ~300 tok/s needs a VRAM-resident active set, speculation, and further dispatch fusion |
-| MoE **>70B** local | **150–200 tok/s** stretch | Aspirational: requires active-parameter reduction/adaptive compute + speculative batching + full-stack cache/prefetch tiers. Current: `deepseek_v41` GPU warm **~3.5–4.8 tok/s** decode; `mimo2` GPU ~1–1.8 tok/s warm loop; `glm5-next` CPU ~0.7–1.4 s/forward; `minimaxm31_sakura` CPU ~1.2 tok/s warm decode |
+| MoE **>70B** local | **150-200 tok/s** stretch | Aspirational: requires active-parameter reduction/adaptive compute + speculative batching + full-stack cache/prefetch tiers. Current: `deepseek_v41` GPU warm **~3.5-4.8 tok/s** decode; `mimo2` GPU ~1-1.8 tok/s warm loop; `glm5-next` CPU ~0.7-1.4 s/forward (GPU ~0.74-1.18 tok/s warm decode); `minimaxm31_sakura` CPU ~1.2 tok/s warm decode |
 | Trillion-scale / 1.5 TB+ MoE (100B+ active) | 150–200 tok/s | Not local on this workstation: total weights exceed free disk, and active bytes/token cap a single Gen5 NVMe stream below 0.3 tok/s — multi-drive/multi-GPU cluster or API is the practical route |
 
 These are engineering targets, not claims: RTX 4080 ~600 GB/s effective VRAM bandwidth, DDR5 ~55 GB/s
@@ -697,8 +697,8 @@ GPU tests run on the real adapter when available and print skip messages when no
   dense models and is a stretch case for tiny-active MoE; dense 30–70B is physically
   bandwidth-limited well below 300, and >70B 150–200 requires active-parameter reduction/adaptive
   compute, speculative/MTP drafting, and full-stack caching. Dedicated GPU/hybrid paths currently
-  cover `qwen4exp`, `mimo2`, `muse-glimmer`, and `deepseek_v41`; `glm5-next` and
-  `minimaxm31_sakura` run on CPU today and reject GPU-only flags cleanly. Unified tiering
+  cover `qwen4exp`, `mimo2`, `muse-glimmer`, `deepseek_v41`, and `glm5-next`;
+  `minimaxm31_sakura` runs on CPU today and rejects GPU-only flags cleanly. Unified tiering
   (`--offload-mode`, host RAM LRU, `.lokipack` v2 expert packs, NVMe prefetch ring) covers standard
   dense/MoE engines and CPU MoE experts; MoE `gpu+disk` expert streaming and explicit dense host
   pinning are future work. See [`docs/OFFLOADING.md`](docs/OFFLOADING.md),
