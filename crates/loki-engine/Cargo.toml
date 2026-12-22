@@ -38,3 +38,7 @@ required-features = ["gpu"]
 [[example]]
 name = "moe_cache_bench"
 required-features = ["gpu", "fixtures"]
+
+[[example]]
+name = "offload_bench"
+required-features = ["fixtures"]

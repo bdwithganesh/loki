@@ -483,6 +483,7 @@ flowchart LR
 | [`docs/DENSE_GPU_SPEED.md`](docs/DENSE_GPU_SPEED.md) | Small-model dense GPU decode speed: single-pass + prefetch encoding, warp-per-row kernels, measured before/after numbers, roofline speed target matrix and limits |
 | [`docs/PAGED_KV.md`](docs/PAGED_KV.md) | Paged/streamed GPU KV with disk tier, snapshots, metrics, limits |
 | [`docs/NATIVE_IO.md`](docs/NATIVE_IO.md) | Windows IOCP/overlapped I/O, multi-block pages, affinity, benchmarks |
+| [`docs/OFFLOADING.md`](docs/OFFLOADING.md) | Unified tiered offload: `--offload-mode` (`cpu`, `gpu`, `gpu+ram`, `cpu+gpu`, `gpu+disk`, `cpu+disk`), host RAM LRU expert tier, NVMe expert record pack + prefetch ring, roofline planner, budgets, measured dense/synthetic benchmarks, limits |
 | [`docs/STORAGE_KINGSTON_GEN5.md`](docs/STORAGE_KINGSTON_GEN5.md) | Gen5 vs Gen4 NVMe measurements |
 | [`docs/PACKAGING.md`](docs/PACKAGING.md) | Native installer/Packaging builds, signing, notarization |
 | [`docs/RESEARCH_TRILLION_SCALE.md`](docs/RESEARCH_TRILLION_SCALE.md) | Feasibility of 150+ tok/s at trillion-parameter scale on consumer hardware |
@@ -502,8 +503,8 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 1002 unit/integration + 2 doctests = 1004 passed (2 ignored helpers; real-model tests are env-gated, incl. LOKI_MUSE_GLIMMER_MODEL, the qwen4exp wgpu hybrid smoke/speed test via LOKI_QWEN4EXP_MODEL, and the deepseek_v41 wgpu hybrid smoke/speed test via LOKI_DEEPSEEK_V41_MODEL/LOKI_DEEPSEEK_V41_ENGRAM); GPU tests require an adapter (RTX 4080 verified, zero GPU adapter skips), otherwise skip (150 skip lines with real-model env vars unset and --nocapture)
-LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture   # verify clean GPU-skip behavior (same 1004 pass, 150 skip lines)
+cargo test --workspace          # 1046 unit/integration + 2 doctests = 1048 passed (2 ignored helpers; real-model tests are env-gated, incl. LOKI_MUSE_GLIMMER_MODEL, the qwen4exp wgpu hybrid smoke/speed test via LOKI_QWEN4EXP_MODEL, and the deepseek_v41 wgpu hybrid smoke/speed test via LOKI_DEEPSEEK_V41_MODEL/LOKI_DEEPSEEK_V41_ENGRAM); GPU tests require an adapter (RTX 4080 verified, zero GPU adapter skips), otherwise skip (151 skip lines with real-model env vars unset and --nocapture)
+LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture   # verify clean GPU-skip behavior (same 1048 pass, 151 skip lines)
 cargo build --release -p loki-cli
 ```
 

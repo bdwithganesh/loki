@@ -6,6 +6,8 @@ pub mod chat;
 pub mod config;
 mod cpu_moe;
 pub mod deepseek_v41;
+pub mod disk_stream;
+pub mod expert_tier;
 pub mod forward;
 pub mod generate;
 pub mod glm5_next;
@@ -16,6 +18,7 @@ pub mod gpu_headless;
 #[cfg(feature = "gpu")]
 pub mod gpu_lru;
 pub mod grammar;
+pub mod host_cache;
 mod kv_page;
 mod math_ops;
 pub mod mimo2;
@@ -26,6 +29,7 @@ pub mod moe_perf;
 #[cfg(feature = "gpu")]
 mod moe_upload;
 pub mod muse_glimmer;
+pub mod offload;
 #[cfg(feature = "gpu")]
 pub mod page_cache;
 mod par;
@@ -52,6 +56,14 @@ pub use config::{
 pub use deepseek_v41::{
     DeepSeekV41Config, DeepSeekV41GpuSummary, DeepSeekV41Runner, DeepSeekV41Summary, EngramTable,
 };
+pub use disk_stream::{
+    write_record_file, DiskStreamError, PrefetchRing, PrefetchStats, PrefetchedRecord, RecordStore,
+    RecordStoreInfo, MAX_PREFETCH_SLOTS, MIN_PREFETCH_SLOTS,
+};
+pub use expert_tier::{
+    ExpertRecord, ExpertTier, ExpertTierStats, EXPERT_PACK_FILE_NAME, EXPERT_PACK_HEADER_BYTES,
+    EXPERT_PACK_HEADER_PREFIX_BYTES, EXPERT_PACK_LAYER_ENTRY_BYTES, MAX_PACK_LAYERS,
+};
 pub use forward::{KvCache, Runner};
 pub use generate::{
     validate_deepseek_v41_options, DeepSeekLoadExtras, Engine, EngineOptions, FinishReason,
@@ -63,9 +75,19 @@ pub use generate::{
 #[cfg(feature = "gpu")]
 pub use gpu_lru::{AccessResult, AccessResults, CpuLruRef, GpuLru, GpuLruError, LruView};
 pub use grammar::{JsonConstraint, JsonState, JsonTokenMasker};
+pub use host_cache::{
+    HostBytes, HostCache, HostCacheError, HostCacheStats, HostSlabPool, InsertOutcome,
+    SlabPoolStats, StagingSlab,
+};
 pub use kv_page::KvPagingStats;
 pub use moe_cache::{ExpertStorageMode, MoeCacheStats, RawExpertKind, RawQuantType};
 pub use moe_perf::MoePerfStats;
+pub use offload::{
+    geometry_from_gguf, plan_offload, reconcile_plan_with_backend, MoeGpuResidency, OffloadError,
+    OffloadMode, OffloadPolicy, RooflineEstimate, TierGeometry, TierPlan, DEFAULT_PREFETCH_SLOTS,
+    GPU_PLANNING_HEADROOM_PERCENT, GPU_PLANNING_SCRATCH_BYTES, TIER_DISK_BW_GBPS,
+    TIER_PCIE_BW_GBPS, TIER_RAM_BW_GBPS, TIER_VRAM_BW_GBPS,
+};
 #[cfg(feature = "gpu")]
 pub use page_cache::{
     BlockFetcherError, BlockFileFetcher, BlockWaveFetcher, GpuPagePool, MemoryPageFetcher,

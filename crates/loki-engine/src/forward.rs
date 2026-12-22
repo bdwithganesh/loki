@@ -678,6 +678,8 @@ pub struct Runner {
     tied_output: bool,
     scratch: Scratch,
     batch_scratch: Option<BatchScratch>,
+    /// Optional host-RAM/disk routed-expert tier (standard MoE models only).
+    expert_tier: Option<Arc<crate::expert_tier::ExpertTier>>,
 }
 
 impl Runner {
@@ -699,6 +701,18 @@ impl Runner {
         capacity: usize,
         kv_type: KvCacheType,
         kv_layers: usize,
+    ) -> Result<Self, EngineError> {
+        Self::new_with_expert_tier(gguf, cfg, capacity, kv_type, kv_layers, None)
+    }
+
+    /// Like [`Runner::new_with_kv_layers`] with an explicit shared expert tier.
+    pub(crate) fn new_with_expert_tier(
+        gguf: Arc<GgufFile>,
+        cfg: ModelConfig,
+        capacity: usize,
+        kv_type: KvCacheType,
+        kv_layers: usize,
+        expert_tier: Option<Arc<crate::expert_tier::ExpertTier>>,
     ) -> Result<Self, EngineError> {
         validate_model(&gguf, &cfg)?;
         let (rope_freqs, rope_attn_factor) = build_rope_freqs(&cfg);
@@ -758,6 +772,7 @@ impl Runner {
             tied_output,
             scratch,
             batch_scratch: None,
+            expert_tier,
         })
     }
 
@@ -854,6 +869,7 @@ impl Runner {
             &mut self.scratch,
             token,
             pos,
+            self.expert_tier.as_deref(),
         )?;
         Ok(self.scratch.x[..self.cfg.n_embd].to_vec())
     }
@@ -912,6 +928,7 @@ impl Runner {
             tied_output,
             scratch,
             batch_scratch,
+            expert_tier,
         } = self;
         if batch_scratch.is_none() {
             *batch_scratch = Some(BatchScratch::new(cfg, kv.capacity)?);
@@ -921,6 +938,7 @@ impl Runner {
         let cfg: &ModelConfig = cfg;
         let layers: &[Layer1D] = layers;
         let rope_freqs: &[f32] = rope_freqs;
+        let expert_tier = expert_tier.as_deref();
 
         let mut pos = start_pos;
         let mut idx = 0usize;
@@ -938,6 +956,7 @@ impl Runner {
                 &tokens[idx..idx + b],
                 pos,
                 false,
+                expert_tier,
             )?;
             pos += b;
             idx += b;
@@ -990,6 +1009,7 @@ impl Runner {
             rope_attn_factor,
             tied_output,
             batch_scratch,
+            expert_tier,
             ..
         } = self;
         if batch_scratch.is_none() {
@@ -1000,6 +1020,7 @@ impl Runner {
         let cfg: &ModelConfig = cfg;
         let layers: &[Layer1D] = layers;
         let rope_freqs: &[f32] = rope_freqs;
+        let expert_tier = expert_tier.as_deref();
         let is_moe = cfg.is_moe();
         let out_name = if *tied_output {
             "token_embd.weight"
@@ -1021,6 +1042,7 @@ impl Runner {
                 &tokens[idx..idx + b],
                 pos,
                 true,
+                expert_tier,
             )?;
             for j in 0..b {
                 let x = &bs.x[j * n_embd..(j + 1) * n_embd];
@@ -1091,6 +1113,7 @@ impl Runner {
             rope_freqs,
             rope_attn_factor,
             batch_scratch,
+            expert_tier,
             ..
         } = self;
         if batch_scratch.is_none() {
@@ -1100,6 +1123,7 @@ impl Runner {
         let gguf: &GgufFile = gguf;
         let cfg: &ModelConfig = cfg;
         let rope_freqs: &[f32] = rope_freqs;
+        let expert_tier = expert_tier.as_deref();
 
         let mut idx = 0usize;
         let mut pos = start_pos;
@@ -1116,6 +1140,7 @@ impl Runner {
                 &tokens[idx..idx + b],
                 pos,
                 false,
+                expert_tier,
             )?;
             out[idx * n_embd..(idx + b) * n_embd].copy_from_slice(&bs.x[..b * n_embd]);
             idx += b;
@@ -1163,6 +1188,7 @@ impl Runner {
             token,
             pos,
             need_logits,
+            self.expert_tier.as_deref(),
         )
     }
 }
@@ -2113,6 +2139,7 @@ fn forward_layers(
     scratch: &mut Scratch,
     token: u32,
     pos: usize,
+    expert_tier: Option<&crate::expert_tier::ExpertTier>,
 ) -> Result<(), EngineError> {
     let n_embd = cfg.n_embd;
     let embed = gguf.tensor_row_f32("token_embd.weight", token as usize)?;
@@ -2244,22 +2271,72 @@ fn forward_layers(
                 scratch.moe_pair_expert[p] = e;
                 scratch.moe_weights[p] = w;
             }
-            let gate_view = mat_view(gguf, &format!("{lp}ffn_gate_exps.weight"))?;
-            let up_view = mat_view(gguf, &format!("{lp}ffn_up_exps.weight"))?;
-            let down_view = mat_view(gguf, &format!("{lp}ffn_down_exps.weight"))?;
-            crate::cpu_moe::expert_pairs_ffn(
-                &gate_view,
-                &up_view,
-                &down_view,
-                n_embd,
-                ffe,
-                &scratch.norm[..n_embd],
-                1,
-                &scratch.moe_pair_expert[..pairs],
-                &scratch.moe_pair_token[..pairs],
-                &mut scratch.moe_act[..pairs * ffe],
-                &mut scratch.moe_tmp[..pairs * n_embd],
-            )?;
+            if let Some(tier) = expert_tier {
+                // Prefetch every routed expert of this layer, then compute
+                // each ranked pair from its exact raw slices in the host/disk
+                // tier (bit-identical to the full-tensor mmap path).
+                let mut experts: Vec<u32> = Vec::with_capacity(pairs);
+                for p in 0..pairs {
+                    let e = scratch.moe_pair_expert[p];
+                    if !experts.contains(&e) {
+                        experts.push(e);
+                    }
+                }
+                tier.prefetch(l, &experts)?;
+                let mut records = Vec::with_capacity(experts.len());
+                let mut slot_of_expert = std::collections::HashMap::with_capacity(experts.len());
+                for (slot, &e) in experts.iter().enumerate() {
+                    records.push(tier.get(l, e as usize)?);
+                    slot_of_expert.insert(e, slot);
+                }
+                let unique_views: Vec<(MatView<'_>, MatView<'_>, MatView<'_>)> = records
+                    .iter()
+                    .map(|rec| {
+                        Ok((
+                            mat_view_from_bytes(rec.gate_ty, n_embd, rec.gate())?,
+                            mat_view_from_bytes(rec.up_ty, n_embd, rec.up())?,
+                            mat_view_from_bytes(rec.down_ty, ffe, rec.down())?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>, EngineError>>()?;
+                let mut pair_views = Vec::with_capacity(pairs);
+                for p in 0..pairs {
+                    let e = scratch.moe_pair_expert[p];
+                    let slot = *slot_of_expert.get(&e).ok_or_else(|| {
+                        EngineError::Inference(format!(
+                            "MoE pair expert {e} missing from routed expert set"
+                        ))
+                    })?;
+                    pair_views.push(unique_views[slot]);
+                }
+                crate::cpu_moe::expert_pairs_ffn_views(
+                    &pair_views,
+                    n_embd,
+                    ffe,
+                    &scratch.norm[..n_embd],
+                    1,
+                    &scratch.moe_pair_token[..pairs],
+                    &mut scratch.moe_act[..pairs * ffe],
+                    &mut scratch.moe_tmp[..pairs * n_embd],
+                )?;
+            } else {
+                let gate_view = mat_view(gguf, &format!("{lp}ffn_gate_exps.weight"))?;
+                let up_view = mat_view(gguf, &format!("{lp}ffn_up_exps.weight"))?;
+                let down_view = mat_view(gguf, &format!("{lp}ffn_down_exps.weight"))?;
+                crate::cpu_moe::expert_pairs_ffn(
+                    &gate_view,
+                    &up_view,
+                    &down_view,
+                    n_embd,
+                    ffe,
+                    &scratch.norm[..n_embd],
+                    1,
+                    &scratch.moe_pair_expert[..pairs],
+                    &scratch.moe_pair_token[..pairs],
+                    &mut scratch.moe_act[..pairs * ffe],
+                    &mut scratch.moe_tmp[..pairs * n_embd],
+                )?;
+            }
             // Combine in ranked order (routes are ranked top-k; pair `p` is
             // route `p`), accumulating from 0 in ascending rank order.
             crate::cpu_moe::combine_ranked(
@@ -2354,6 +2431,7 @@ fn run_batch_chunk(
     tokens: &[u32],
     start_pos: usize,
     prefer_reuse: bool,
+    expert_tier: Option<&crate::expert_tier::ExpertTier>,
 ) -> Result<(), EngineError> {
     let batch = tokens.len();
     debug_assert!(batch > 0 && batch <= CPU_BATCH_MAX);
@@ -2514,7 +2592,16 @@ fn run_batch_chunk(
         if is_moe {
             let norm = &bs.norm[..batch * n_embd];
             let ffn_out = &mut bs.ffn_out[..batch * n_embd];
-            crate::cpu_moe::moe_batch_ffn(gguf, &lp, cfg, norm, batch, &mut bs.moe, ffn_out)?;
+            crate::cpu_moe::moe_batch_ffn(
+                gguf,
+                &lp,
+                cfg,
+                norm,
+                batch,
+                &mut bs.moe,
+                ffn_out,
+                expert_tier,
+            )?;
             for i in 0..batch * n_embd {
                 bs.x[i] += bs.ffn_out[i];
             }
@@ -2563,6 +2650,7 @@ fn forward_impl(
     token: u32,
     pos: usize,
     need_logits: bool,
+    expert_tier: Option<&crate::expert_tier::ExpertTier>,
 ) -> Result<(), EngineError> {
     forward_layers(
         gguf,
@@ -2574,6 +2662,7 @@ fn forward_impl(
         scratch,
         token,
         pos,
+        expert_tier,
     )?;
     if !need_logits {
         return Ok(());

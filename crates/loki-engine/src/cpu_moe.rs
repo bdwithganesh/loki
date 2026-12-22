@@ -25,7 +25,8 @@ use loki_gguf::quant::dot_row;
 use loki_gguf::GgufFile;
 
 use crate::forward::{
-    mat_view, matvec_view, silu, MatView, SendPtr, CPU_BATCH_MAX, PARALLEL_MIN_BYTES,
+    mat_view, mat_view_from_bytes, matvec_view, silu, MatView, SendPtr, CPU_BATCH_MAX,
+    PARALLEL_MIN_BYTES,
 };
 use crate::moe::{plan_layer_routes, MoeLayerRoutes};
 use crate::par::parallel_for;
@@ -414,6 +415,144 @@ pub(crate) fn expert_pairs_ffn(
     )
 }
 
+/// Per-pair single-expert view FFN for the tiered MoE path.
+///
+/// Same math/accumulation order as [`expert_pairs_ffn`], but each routed pair
+/// carries its own single-expert matrices (exact raw slices fetched from the
+/// host RAM/disk expert tier). All `pairs * ffe` / `pairs * n_embd` tasks are
+/// dispatched together so tiered decode keeps the same cross-pair parallelism
+/// as the mmap path and remains bit-identical to it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn expert_pairs_ffn_views(
+    views: &[(MatView<'_>, MatView<'_>, MatView<'_>)],
+    n_embd: usize,
+    ffe: usize,
+    norm: &[f32],
+    tokens: usize,
+    pair_token: &[u32],
+    act: &mut [f32],
+    tmp: &mut [f32],
+) -> Result<(), EngineError> {
+    if n_embd == 0 || ffe == 0 {
+        return Err(infer_err(
+            "MoE expert FFN requires non-zero n_embd and n_ff_expert",
+        ));
+    }
+    let pairs = views.len();
+    if pair_token.len() != pairs {
+        return Err(infer_err(format!(
+            "MoE pair views {} differ from token pair count {}",
+            pairs,
+            pair_token.len()
+        )));
+    }
+    if pairs == 0 {
+        return Ok(());
+    }
+    if tokens == 0 {
+        return Err(infer_err("MoE expert FFN requires at least one token"));
+    }
+    if norm.len() != tokens * n_embd {
+        return Err(infer_err(format!(
+            "MoE norm buffer has {} values, expected {tokens} tokens * {n_embd}",
+            norm.len()
+        )));
+    }
+    if act.len() < pairs * ffe {
+        return Err(infer_err(format!(
+            "MoE activation scratch has {} values, expected {}",
+            act.len(),
+            pairs * ffe
+        )));
+    }
+    if tmp.len() < pairs * n_embd {
+        return Err(infer_err(format!(
+            "MoE expert output scratch has {} values, expected {}",
+            tmp.len(),
+            pairs * n_embd
+        )));
+    }
+    for (p, (gate, up, down)) in views.iter().enumerate() {
+        if gate.cols != n_embd || up.cols != n_embd || down.cols != ffe {
+            return Err(infer_err(format!(
+                "tiered MoE view {p} has widths gate {}, up {}, down {} (expected {n_embd}/{n_embd}/{ffe})",
+                gate.cols, up.cols, down.cols
+            )));
+        }
+        if gate.rows != ffe || up.rows != ffe || down.rows != n_embd {
+            return Err(infer_err(format!(
+                "tiered MoE view {p} has rows gate {}, up {}, down {} (expected {ffe}/{ffe}/{n_embd})",
+                gate.rows, up.rows, down.rows
+            )));
+        }
+        if pair_token[p] as usize >= tokens {
+            return Err(infer_err(format!(
+                "MoE token index {} out of range for {tokens} tokens",
+                pair_token[p]
+            )));
+        }
+    }
+
+    let tasks1 = pairs
+        .checked_mul(ffe)
+        .ok_or_else(|| infer_err("MoE gate/up task size overflow"))?;
+    let work1: usize = views
+        .iter()
+        .map(|(g, u, _)| {
+            ffe.saturating_mul(g.row_bytes)
+                .saturating_add(ffe.saturating_mul(u.row_bytes))
+        })
+        .sum();
+    let act_ptr = SendPtr(act.as_mut_ptr());
+    let phase1 = |idx: usize| -> Result<(), EngineError> {
+        let p = idx / ffe;
+        let o = idx - p * ffe;
+        let (gate, up, _) = &views[p];
+        let t = pair_token[p] as usize;
+        let x = &norm[t * n_embd..(t + 1) * n_embd];
+        let g_rb = gate.row_bytes;
+        let g = dot_row(gate.ty, &gate.bytes[o * g_rb..(o + 1) * g_rb], x)?;
+        let u_rb = up.row_bytes;
+        let u = dot_row(up.ty, &up.bytes[o * u_rb..(o + 1) * u_rb], x)?;
+        // SAFETY: task index `idx = p * ffe + o` is unique in this call and
+        // below `pairs * ffe <= act.len()`.
+        unsafe { act_ptr.write(idx, silu(g) * u) };
+        Ok(())
+    };
+    run_tasks(
+        tasks1,
+        tasks1 > 1 && work1 >= MOE_PARALLEL_MIN_BYTES,
+        phase1,
+    )?;
+
+    let tasks2 = pairs
+        .checked_mul(n_embd)
+        .ok_or_else(|| infer_err("MoE down task size overflow"))?;
+    let work2: usize = views
+        .iter()
+        .map(|(_, _, d)| n_embd.saturating_mul(d.row_bytes))
+        .sum();
+    let tmp_ptr = SendPtr(tmp.as_mut_ptr());
+    let act_slice = &act[..pairs * ffe];
+    let phase2 = |idx: usize| -> Result<(), EngineError> {
+        let p = idx / n_embd;
+        let o = idx - p * n_embd;
+        let (_, _, down) = &views[p];
+        let a = &act_slice[p * ffe..(p + 1) * ffe];
+        let d_rb = down.row_bytes;
+        let v = dot_row(down.ty, &down.bytes[o * d_rb..(o + 1) * d_rb], a)?;
+        // SAFETY: task index `idx = p * n_embd + o` is unique in this call and
+        // below `pairs * n_embd <= tmp.len()`.
+        unsafe { tmp_ptr.write(idx, v) };
+        Ok(())
+    };
+    run_tasks(
+        tasks2,
+        tasks2 > 1 && work2 >= MOE_PARALLEL_MIN_BYTES,
+        phase2,
+    )
+}
+
 /// Combine per-pair expert outputs into per-token FFN outputs in ranked order.
 ///
 /// `weights` and `pair_of` are laid out `[tokens, topk]`; for token `t` the
@@ -584,6 +723,7 @@ pub(crate) fn moe_batch_ffn(
     batch: usize,
     moe: &mut MoeBatchScratch,
     ffn_out: &mut [f32],
+    expert_tier: Option<&crate::expert_tier::ExpertTier>,
 ) -> Result<(), EngineError> {
     let n_embd = cfg.n_embd;
     let ne = cfg.n_expert;
@@ -658,22 +798,73 @@ pub(crate) fn moe_batch_ffn(
                 "MoE batch expert scratch is smaller than routed pairs require",
             ));
         }
-        let gate_view = mat_view(gguf, &format!("{layer_prefix}ffn_gate_exps.weight"))?;
-        let up_view = mat_view(gguf, &format!("{layer_prefix}ffn_up_exps.weight"))?;
-        let down_view = mat_view(gguf, &format!("{layer_prefix}ffn_down_exps.weight"))?;
-        expert_pairs_ffn(
-            &gate_view,
-            &up_view,
-            &down_view,
-            n_embd,
-            ffe,
-            norm,
-            batch,
-            &moe.pair_expert[..pairs],
-            &routes.token_ids[..pairs],
-            &mut moe.act[..act_len],
-            &mut moe.tmp[..tmp_len],
-        )?;
+        if let Some(tier) = expert_tier {
+            let layer = layer_prefix
+                .strip_prefix("blk.")
+                .and_then(|s| s.strip_suffix('.'))
+                .and_then(|s| s.parse::<usize>().ok())
+                .ok_or_else(|| {
+                    infer_err(format!(
+                        "MoE batch expert tier could not parse layer from prefix '{layer_prefix}'"
+                    ))
+                })?;
+            let experts: Vec<u32> = routes.groups.iter().map(|g| g.expert).collect();
+            tier.prefetch(layer, &experts)?;
+            // Fetch each unique routed expert once, then dispatch all pairs
+            // together through per-pair single-expert views (same cross-pair
+            // task dispatch and bit-exact accumulation as the mmap path).
+            let mut records = Vec::with_capacity(experts.len());
+            let mut slot_of_expert = std::collections::HashMap::with_capacity(experts.len());
+            for (slot, &e) in experts.iter().enumerate() {
+                records.push(tier.get(layer, e as usize)?);
+                slot_of_expert.insert(e, slot);
+            }
+            let unique_views: Vec<(MatView<'_>, MatView<'_>, MatView<'_>)> = records
+                .iter()
+                .map(|rec| {
+                    Ok((
+                        mat_view_from_bytes(rec.gate_ty, n_embd, rec.gate())?,
+                        mat_view_from_bytes(rec.up_ty, n_embd, rec.up())?,
+                        mat_view_from_bytes(rec.down_ty, ffe, rec.down())?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, EngineError>>()?;
+            let mut pair_views = Vec::with_capacity(pairs);
+            for p in 0..pairs {
+                let e = moe.pair_expert[p];
+                let slot = *slot_of_expert.get(&e).ok_or_else(|| {
+                    infer_err(format!("MoE pair expert {e} missing from routing groups"))
+                })?;
+                pair_views.push(unique_views[slot]);
+            }
+            expert_pairs_ffn_views(
+                &pair_views,
+                n_embd,
+                ffe,
+                norm,
+                batch,
+                &routes.token_ids[..pairs],
+                &mut moe.act[..act_len],
+                &mut moe.tmp[..tmp_len],
+            )?;
+        } else {
+            let gate_view = mat_view(gguf, &format!("{layer_prefix}ffn_gate_exps.weight"))?;
+            let up_view = mat_view(gguf, &format!("{layer_prefix}ffn_up_exps.weight"))?;
+            let down_view = mat_view(gguf, &format!("{layer_prefix}ffn_down_exps.weight"))?;
+            expert_pairs_ffn(
+                &gate_view,
+                &up_view,
+                &down_view,
+                n_embd,
+                ffe,
+                norm,
+                batch,
+                &moe.pair_expert[..pairs],
+                &routes.token_ids[..pairs],
+                &mut moe.act[..act_len],
+                &mut moe.tmp[..tmp_len],
+            )?;
+        }
         combine_ranked(
             batch,
             n_embd,
