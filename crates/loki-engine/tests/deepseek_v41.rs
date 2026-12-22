@@ -1033,20 +1033,14 @@ fn synthetic_gpu_engine_loads_generates_and_reports_layout() {
     assert_eq!(layout.slots, 2);
     assert_eq!(layout.configured_capacity, 16);
     assert_eq!(layout.prefill_chunk, 2);
-    // The standard fullstack offload policy is advisory-only (or omitted when
-    // geometry cannot be expressed with the generic F16 size rules) for
-    // dedicated DeepSeek backends and must never claim execution.
-    if let Some(plan) = info.offload.as_ref() {
-        assert!(
-            !plan.executed,
-            "deepseek advisory offload must not claim execution"
-        );
-        assert!(
-            plan.notes.iter().any(|n| n.contains("advisory")),
-            "advisory note missing: {:?}",
-            plan.notes
-        );
-    }
+    // Dedicated DeepSeek backends expose their layout in
+    // `deepseek_v41_gpu`/`deepseek_v41` and never publish a generic advisory
+    // `ModelInfo.offload` plan (same policy as Muse-Glimmer).
+    assert!(
+        info.offload.is_none(),
+        "deepseek GPU must not publish a generic offload plan: {:?}",
+        info.offload
+    );
     assert!(layout.dense_weight_bytes > 0);
     assert!(layout.host_expert_cache_enabled);
     assert!(layout.host_expert_cache_slots > 0);

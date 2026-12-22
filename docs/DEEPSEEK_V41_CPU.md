@@ -337,8 +337,8 @@ entirely. The default context capacity is `min(context_length, 8192)`.
   `--vram-budget-mib`, and rejects partial offload `1..39`,
   `--moe-expert-cache-mib`, `--moe-fast-path off`, packed `--moe-expert-format`
   values and non-default `--gpu-weights`; explicit fullstack offload flags are
-  rejected on this dedicated backend, while `ModelInfo.offload` (when generic
-  geometry admits one) is advisory with `executed = false`. Auto→CPU fallback
+  rejected on this dedicated backend and `ModelInfo.offload` stays `None`
+  (layout in `deepseek_v41_gpu`/the DeepSeek summary). Auto-to-CPU fallback
   validates the CPU-cloned options so GPU-only flags are not silently ignored.
   Explicit `--gpu-layers` for `deepseek_v41` is allowed at the CLI boundary and
   validated by the engine.
@@ -413,22 +413,27 @@ That is **45 DeepSeek tests** over the 877-test master baseline: `loki-cli` +2 (
 --all-targets` and `cargo check -p loki-engine --features fixtures --all-targets` report zero
 warnings, and release `loki-cli` + `loki-engine --features fixtures --examples` builds succeed.
 
-Current branch (`feat/deepseek-gpu`, base master `a65211b` with the wgpu hybrid GPU
-backend): `cargo test --workspace` = **1004 passed, 0 failed, 2 ignored**
-(1002 unit/integration + 2 `loki-io` doctests; RTX 4080 default run with zero adapter
-skips, and 150 GPU/env skip lines with `LOKI_GPU_ADAPTER=__no_such_adapter__` and
-real-model env vars unset under `-- --nocapture`). That is **7 new GPU tests** over
-the previous 997-test workspace baseline: `loki-engine` lib 496 passed + 1 ignored
-(+5: primitive WGSL-vs-CPU parity, tiny F32 fixture parity, quantized
-Q5_K/Q8_0/IQ1_M/IQ2_XXS/IQ2_XS fixture parity + host-cache invariance, rollback and
-concurrent-slots safety, budget/geometry validation) and `tests/deepseek_v41.rs` 16
-(+2: synthetic quantized GPU Engine load/generate/layout, and the env-gated
-`real_deepseek_v41_gpu_greedy_and_speed`). The CPU path remains bit-compatible
-(`real_deepseek_v41_engine_load_summary_tokenizer_and_chat_goldens` and the
-`LOKI_DEEPSEEK_V41_RUN_REAL=1` greedy golden pass unchanged). `cargo fmt --all --
---check` is clean and `cargo check --workspace --all-targets`, `-p loki-engine
---features fixtures --all-targets` and `-p loki-engine --no-default-features
---all-targets` report zero warnings.
+Current branch (`feat/deepseek-gpu`, merged latest master `1e211d6` with Muse-Glimmer
+GPU/offload plus the wgpu hybrid DeepSeek GPU backend and audit fixes):
+`cargo test --workspace` = **1064 passed, 0 failed, 2 ignored**
+(1062 unit/integration + 2 `loki-io` doctests; RTX 4080 default run with zero adapter
+skips, and 162 GPU/env skip lines with `LOKI_GPU_ADAPTER=__no_such_adapter__` and
+real-model env vars unset under `-- --nocapture`). That includes **11 DeepSeek GPU
+tests** over the 1053-test master baseline: `loki-engine` lib 545 passed + 1 ignored
+(+9: primitive WGSL-vs-CPU parity with indexer 2D-grid and direct Q8_0/Q5_K GEMV,
+tiny F32 fixture parity + capacity-specific state accounting, quantized
+Q5_K/Q8_0/IQ1_M/IQ2_XXS/IQ2_XS fixture parity + host-cache invariance, rollback /
+concurrent slots / runner error-scope safety, budget preflight and geometry
+validation, uniform-arena wrap wait, RAM-aware host-cache default, Auto→CPU fallback
+option validation; plus the shared PRIMARY adapter-filter test) and
+`tests/deepseek_v41.rs` 16 (+2: synthetic quantized GPU Engine load/generate/layout,
+and the env-gated `real_deepseek_v41_gpu_greedy_and_speed`). The CPU path remains
+bit-compatible (`real_deepseek_v41_engine_load_summary_tokenizer_and_chat_goldens`
+and the `LOKI_DEEPSEEK_V41_RUN_REAL=1` greedy golden pass unchanged; release CLI CPU
+smoke also prints `" Paris."`). `cargo fmt --all -- --check` is clean and
+`cargo check --workspace --all-targets`, `-p loki-engine --features fixtures
+--all-targets` and `-p loki-engine --no-default-features --all-targets` report zero
+warnings.
 
 Env-gated real-artifact tests (never hardcode paths):
 

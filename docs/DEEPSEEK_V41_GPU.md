@@ -110,9 +110,10 @@ The layout is computed from the checkpoint at load and reported in
   for this architecture). The CLI no longer blocks explicit `--gpu-layers` for
   `deepseek_v41`. Explicit fullstack offload flags (`--offload-mode`,
   `--ram-budget-mib`, `--moe-host-cache-mib`, `--moe-expert-dir`,
-  `--prefetch-slots`) are rejected on this dedicated backend; when the generic
-  geometry rules admit one, `ModelInfo.offload` carries only an advisory plan
-  (`executed = false`) and never claims the standard offload policy ran.
+  `--prefetch-slots`) are rejected on this dedicated backend, and
+  `ModelInfo.offload` stays `None` (the layout source is
+  `deepseek_v41_gpu`/the DeepSeek summary, matching the Muse-Glimmer policy)
+  so no generic advisory plan misstates the dedicated raw-weight layout.
 - `--host-expert-cache-mib M` (shared with MiMo2 GPU; `LOKI_HOST_EXPERT_CACHE_MIB`)
   or `--expert-cache-mib M` (`LOKI_EXPERT_CACHE_MIB`) override the host-RAM expert
   LRU budget. When both are present, `--host-expert-cache-mib` takes precedence;
@@ -225,42 +226,43 @@ tokens `[11111, 16]` -> `" Paris."` on both the CPU runner and the wgpu hybrid
 runner (`[11111, 16, 455, 6102]` -> `" Paris. The capital"` for a 4-token run,
 now pinned exactly by the env-gated GPU/CPU tests), matching the pinned CPU
 golden in `docs/DEEPSEEK_V41_CPU.md`. Load + upload + shader compilation:
-**~4.2-7.5 s** across runs (latest release run 7.49 s; dense 6.16 GiB upload
-plus pipeline creation, shared-workstation variance).
+**~4.2-7.6 s** across runs (latest merged-release run 7.62 s; dense 6.16 GiB
+upload plus pipeline creation, shared-workstation variance).
 
 Measurements from the env-gated release engine test (`real_deepseek_v41_gpu_greedy_and_speed`,
-latest single run, 4 completion tokens = 5 prompt forwards + 3 decode forwards;
-timing labelled by cache state; `GenerationStats` reports completion_tokens /
-decode_ms, which includes the first token sampled from prefill logits, so
-per-forward decode time is `decode_ms / 3`; default RAM-aware host cache
-resolved to 4,904 slots / 47,890 MiB on the 96 GiB host):
+latest merged-release single run, 4 completion tokens = 5 prompt forwards + 3
+decode forwards; timing labelled by cache state; `GenerationStats` reports
+completion_tokens / decode_ms, which includes the first token sampled from
+prefill logits, so per-forward decode time is `decode_ms / 3`; default RAM-aware
+host cache resolved to 4,904 slots / 47,890 MiB on the 96 GiB host):
 
 | Workload | Measured wall | Reported stats | Per-forward |
 |---|---|---|---|
-| Cold host-heap cache, first generation in a fresh process (OS page cache warm from previous runs; 240 expert misses per token) | load 7.49 s; prompt 9.16 s; decode 2.38 s | prompt 5 tok 0.55 tok/s; decode 1.68 tok/s (4 completion tok / 2.38 s) | prefill ~1.83 s/tok; decode ~0.79 s/forward |
-| Warm host-heap cache, same prompt repeated in the same process (routed expert slots resident in the ~47.9 GiB host LRU) | prompt 1.46 s; decode 0.84 s | prompt 5 tok 3.43 tok/s; decode 4.77 tok/s | prefill ~0.29 s/tok; decode ~0.28 s/forward |
+| Cold host-heap cache, first generation in a fresh process (OS page cache warm from previous runs; 240 expert misses per token) | load 7.62 s; prompt 6.24 s; decode 2.28 s | prompt 5 tok 0.80 tok/s; decode 1.75 tok/s (4 completion tok / 2.28 s) | prefill ~1.25 s/tok; decode ~0.76 s/forward |
+| Warm host-heap cache, same prompt repeated in the same process (routed expert slots resident in the ~47.9 GiB host LRU) | prompt 1.88 s; decode 1.14 s | prompt 5 tok 2.66 tok/s; decode 3.49 tok/s | prefill ~0.38 s/tok; decode ~0.38 s/forward |
 | CPU runner (existing baseline, same machine/checkpoint, unchanged) | — | prefill ~0.3 tok/s; decode **~0.63 tok/s** (documented in `DEEPSEEK_V41_CPU.md`) | ~1.6 s/forward |
 
-Earlier runs on the same machine measured load 4.2-5.1 s, cold prompt 10.41 s /
-decode 2.41 s, warm prompt 1.35 s / decode 0.86 s, so run-to-run variance on
-this shared workstation (GPU clocks and background load) is substantial; use
-the labelled same-session ranges. The unchanged CPU runner baseline remains
-prefill ~0.3 tok/s / decode ~0.63 tok/s (~1.6 s/forward), documented in
-`DEEPSEEK_V41_CPU.md` and re-verified in release (`LOKI_DEEPSEEK_V41_RUN_REAL=1`:
-tokens `[11111, 16]`, `" Paris."`).
+Earlier runs on the same machine measured load 4.2-7.5 s, cold prompt 9.16-10.41 s /
+decode 2.38-2.41 s, warm prompt 1.35-1.88 s / decode 0.84-1.14 s, so run-to-run
+variance on this shared workstation (GPU clocks and background load) is
+substantial; use the labelled same-session ranges. The unchanged CPU runner
+baseline remains prefill ~0.3 tok/s / decode ~0.63 tok/s (~1.6 s/forward),
+documented in `DEEPSEEK_V41_CPU.md` and re-verified in release
+(`LOKI_DEEPSEEK_V41_RUN_REAL=1`: tokens `[11111, 16]`, `" Paris."`).
 
 Earlier release CLI smoke (`loki run --device gpu --engram-cache-mib 0 --greedy
---max-tokens 2`, fresh process) printed `" Paris."` with load ~4.4-6.2 s, prompt
-5 tokens ~6.9-10.1 s, decode 2 tokens ~0.79-1.12 s (1.8-2.55 tok/s reported) — overlapping
+--max-tokens 2`, fresh process) printed `" Paris."` with load ~4.4-6.5 s, prompt
+5 tokens ~6.9-10.1 s, decode 2 tokens ~0.53-1.12 s (1.8-3.8 tok/s reported; a
+2-token decode window is timing-noisy) — overlapping
 the cold row above; run-to-run variance on this shared workstation (GPU clocks and
 background load) is substantial, so use the labelled same-session ranges. The
 unchanged CPU path was also re-checked with the release CLI (`--device cpu`, same
 prompt): backend `cpu (deepseek_v41)` printed `" Paris."` as before.
 
 **Honest reading / roofline:** this is a real, correct speedup over the CPU runner
-(~7.6x reported warm decode throughput, ~5.7x per-forward warm vs CPU ~0.63 tok/s)
-but it does **not** reach the 5-11 tok/s reference-class target yet. The measured
-cost breakdown (release, warm and cold) is:
+(~5.5-7.6x reported warm decode throughput, ~4.2-5.7x per-forward warm vs CPU
+~0.63 tok/s) but it does **not** reach the 5-11 tok/s reference-class target yet.
+The measured cost breakdown (release, warm and cold) is:
 
 1. **Host-to-VRAM expert transfer:** each token stages 6 experts x 40 layers x
    10.24 MB slot size = **2.46 GB/token** through `wgpu::Queue::write_buffer`;
@@ -323,7 +325,7 @@ cost breakdown (release, warm and cold) is:
 - `loki-engine` integration (`tests/deepseek_v41.rs`):
   - synthetic GPU engine load/generate/layout test using the quantized fixture
     (backend label, `ModelInfo.deepseek_v41_gpu`, `kv_cache_bytes_at` equality,
-    `kv_type = "f32"`, advisory-only/absent `info.offload`, CPU-vs-GPU generated
+    `kv_type = "f32"`, `info.offload` is `None` (layout in `deepseek_v41_gpu`), CPU-vs-GPU generated
     token equality, partial/CPU-host-cache/VRAM-budget rejections), clean
     `skipping ...: no GPU adapter` without an adapter;
   - real env-gated test `real_deepseek_v41_gpu_greedy_and_speed` (requires
@@ -337,7 +339,7 @@ cost breakdown (release, warm and cold) is:
     deferred/unsupported option rejections; existing CPU golden/quantized/
     tokenizer/chat tests are unchanged.
 
-- **Workspace verification (this branch):** `cargo test --workspace` = **1004 passed, 0 failed, 2 ignored** (1002 unit/integration + 2 doctests, RTX 4080 default); with `LOKI_GPU_ADAPTER=__no_such_adapter__` and `-- --nocapture` = same 1004 pass and **150** skip lines (7 added by the DeepSeek-V4.1 GPU tests). `cargo fmt --all -- --check`, `cargo check --workspace --all-targets`, `cargo check -p loki-engine --features fixtures --all-targets` and `cargo check -p loki-engine --no-default-features --all-targets` are clean, and release `loki-cli` plus `loki-engine --features fixtures --examples` build. The real env-gated GPU test passed in release with tokens `[11111, 16, 455, 6102]` (`" Paris. The capital"`), and the release CLI GPU and CPU smokes both printed `" Paris."`.
+- **Workspace verification (this branch, merged master `1e211d6`):** `cargo test --workspace` = **1064 passed, 0 failed, 2 ignored** (1062 unit/integration + 2 doctests, RTX 4080 default); with `LOKI_GPU_ADAPTER=__no_such_adapter__` and `-- --nocapture` = same 1064 pass and **162** skip lines (DeepSeek GPU tests add 8 skip lines to master's 154). `cargo fmt --all -- --check`, `cargo check --workspace --all-targets`, `cargo check -p loki-engine --features fixtures --all-targets` and `cargo check -p loki-engine --no-default-features --all-targets` are clean, and release `loki-cli` plus `loki-engine --features fixtures --examples` build. The real env-gated GPU test passed in release with exact tokens `[11111, 16, 455, 6102]` (`" Paris. The capital"`), the real CPU test passed with `[11111, 16]` / `" Paris."`, and the release CLI GPU and CPU smokes both printed `" Paris."`; dense 32-token `0668393e…` and dense/paged 16-token `6545d742…` hashes are unchanged.
 
 ## Remaining limits / TODOs
 

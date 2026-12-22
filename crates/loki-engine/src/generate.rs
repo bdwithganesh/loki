@@ -5134,12 +5134,11 @@ impl Engine {
                     options.kv_type,
                     options.gpu_weights,
                 ) {
-                    // Muse-Glimmer has its own layer-prefix VRAM planner
-                    // (prefix split, 14,336 MiB default, GPU embedding/head
-                    // accounting). A generic advisory TierPlan would report
-                    // a different layer split/budget, so leave `offload: None`
-                    // and let `muse_glimmer.gpu` be the single layout source.
-                    if !muse_glimmer {
+                    // Dedicated backends with their own layout source
+                    // (Muse-Glimmer prefix planner; DeepSeek `deepseek_v41_gpu`
+                    // summary) do not execute the standard offload policy and
+                    // must not publish a misleading generic advisory plan.
+                    if !muse_glimmer && !deepseek_v41 {
                         if let Ok(mut plan) = plan_offload(&geom, &OffloadPolicy::default()) {
                             plan.executed = false;
                             plan.notes.push(

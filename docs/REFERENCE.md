@@ -934,8 +934,9 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   `--host-expert-cache-mib`/`--expert-cache-mib` (RAM-aware default; 0 disables, max 1 TiB;
   explicit budgets below one packed slot rejected), `--gpu-layers 1..39` rejected (no partial
   tail), deferred speculative/paged/snapshot/int8 and GPU MoE-cache/packed-format/non-default
-  weight flags rejected; explicit fullstack offload flags rejected with advisory-only/absent
-  `ModelInfo.offload` (`executed=false`). Tests cover primitive WGSL-vs-CPU parity (including
+  weight flags rejected; explicit fullstack offload flags rejected and `ModelInfo.offload` stays
+  `None` (dedicated layout in `deepseek_v41_gpu`/summary, matching Muse-Glimmer). Tests cover
+  primitive WGSL-vs-CPU parity (including
   indexer 2D grid at 524,289 positions and direct Q8_0/Q5_K GEMV), a tiny F32 fixture and a
   block-aligned `Q5_K`/`Q8_0`/`IQ1_M`/`IQ2_XXS`/`IQ2_XS` quantized fixture (measured <=6.1e-5,
   test bound <1e-4; tiny (<1e-6); cache enabled/disabled bit-identical, rollback + concurrent
@@ -943,9 +944,9 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   allocation scope error, RAM-aware host-cache default), synthetic Engine load/generate layout
   checks and an env-gated real GPU greedy/speed test (`The capital of France is` ->
   `[11111, 16]` / `" Paris."` pinned; 4-token run pinned `[11111, 16, 455, 6102]` /
-  `" Paris. The capital"`; measured load ~7.49 s latest / 4.2-7.5 s range, warm host-cache
-  decode 4.77 tok/s reported / ~0.28 s per forward, cold host-cache decode 1.68 tok/s reported
-  / ~0.79 s per forward vs CPU ~0.63 tok/s reported decode). Matching this GPU path is not
+  `" Paris. The capital"`; measured load ~4.2-7.6 s, warm host-cache 2.66-3.72 tok/s prompt /
+  3.49-4.77 tok/s reported decode (~0.28-0.38 s per forward), cold 0.48-0.80 / 1.68-1.75 tok/s
+  reported (~0.76-0.80 s per forward) vs CPU ~0.63 tok/s reported decode). Matching this GPU path is not
   full-GPU: no VRAM-resident expert LRU/prefetch overlap, no batched prefill, ~2000
   dispatches/~49 syncs per token and scalar GGML block decode loops leave it below the
   5-11 tok/s target; see [docs/DEEPSEEK_V41_GPU.md](DEEPSEEK_V41_GPU.md). Chat uses generic minijinja
