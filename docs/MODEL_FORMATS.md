@@ -1031,15 +1031,22 @@ norms/sinks/router). Fused `attn_qkv` rows are contiguous `[Q | K | V]`.
 Both runners report `kv_type = "f32"` (`Mimo2Runner::kv_type()` returns the internal
 `KvCacheType::F32` variant, not accepted by `--kv-type`; dense/GPU paths reject it) with 9 full
 caches + 39 fixed 129-row sliding rings per slot and add `ModelInfo.mimo2` summary fields; GPU
-and prefix-hybrid runs also populate `ModelInfo.mimo2_gpu` and report `gpu (mimo2, ...)` /
+and prefix-hybrid runs also populate `ModelInfo.mimo2_gpu` (including host expert cache
+capacity/bytes and effective prefetch chunk size) and report `gpu (mimo2, ...)` /
 `hybrid (mimo2, ...)` backend labels. CPU execution (`--device cpu` or `--gpu-layers 0`) rejects
 GPU/hybrid layers, VRAM/expert-cache options, speculative/MTP decoding, paged KV,
 prompt-cache/snapshots, int8 KV and non-default GPU weight formats. The GPU/hybrid backend
 (`--device gpu|auto`, `--gpu-layers all|auto|N|0`, `--vram-budget-mib`,
-`--moe-expert-cache-mib`, `--moe-expert-format auto|raw`, `--moe-fast-path auto|off`) uploads
+`--moe-expert-cache-mib`, `--host-expert-cache-mib`, `--mimo2-prefill-chunk`, `--moe-expert-format auto|raw`,
+`--moe-fast-path auto|off`) uploads
 raw Q8_0/F32 non-expert weights to VRAM, keeps the f32 KV on the GPU per slot, runs dense/QKV/
-attention/RoPE/dense-FFN and routed raw Q3_K/Q4_K/Q5_K expert kernels in WGSL, and streams
-experts from mmap through a sharded VRAM LRU cache plus parallel host staging; NextN/MTP,
+attention/RoPE/dense-FFN and routed raw Q3_K/Q4_K/Q5_K expert kernels in WGSL, batches prompt
+prefill in chunks (specific WGSL dense/attention/router/batch-combine kernels; raw expert
+kernels over contiguous 16-slot active waves; GPU top-k router selection; SWA chunk temp KV rows
+committed to rings after attention), streams experts from an explicit host-RAM LRU cache (default
+min(32 GiB, physical RAM / 8), fallible heap, threaded read-ahead) with parallel mmap staging
+fallback through a sharded VRAM LRU cache; only the `mimo2` backend accepts the host-cache and
+`--mimo2-prefill-chunk` options (other architectures reject them explicitly). NextN/MTP,
 speculative decoding, paged KV, snapshots, int8 KV, packed expert formats and vision/audio
 remain deferred and rejected. See `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`. The embedded chat
 template is rendered with minijinja using a Python-compatible `tojson`

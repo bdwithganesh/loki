@@ -100,6 +100,27 @@ struct Cli {
         value_name = "MIB"
     )]
     moe_expert_cache_mib: Option<u64>,
+    /// Host-RAM routed-expert LRU cache budget in MiB for the `mimo2` GPU
+    /// backend (`None` uses `min(32 GiB, physical RAM / 8)`; `Some(0)`
+    /// disables the host heap tier; explicit positive values must fit at least
+    /// one packed expert slot).
+    #[arg(
+        long = "host-expert-cache-mib",
+        global = true,
+        env = "LOKI_HOST_EXPERT_CACHE_MIB",
+        value_parser = parse_moe_expert_cache_mib,
+        value_name = "MIB"
+    )]
+    host_expert_cache_mib: Option<u64>,
+    /// MiMo-V2.6-Flash (`mimo2`) GPU batched-prefill chunk size in tokens (1..=32; default 16; 1 forces sequential prefill).
+    #[arg(
+        long = "mimo2-prefill-chunk",
+        global = true,
+        env = "LOKI_MIMO2_PREFILL_CHUNK",
+        value_parser = parse_mimo2_prefill_chunk,
+        value_name = "N"
+    )]
+    mimo2_prefill_chunk: Option<usize>,
     /// GPU MoE expert storage format: auto (raw GGML blocks when supported/block-aligned, else packed), raw (require raw), or f16/f32/q8_0 (force packed).
     #[arg(
         long = "moe-expert-format",
@@ -237,6 +258,19 @@ fn parse_moe_expert_cache_mib(s: &str) -> Result<u64, String> {
     Ok(v)
 }
 
+fn parse_mimo2_prefill_chunk(s: &str) -> Result<usize, String> {
+    let v: usize = s.trim().parse().map_err(|_| {
+        format!("invalid mimo2 prefill chunk size '{s}' (expected an integer in 1..=32)")
+    })?;
+    let max = loki::engine::mimo2::MAX_MIMO2_PREFILL_CHUNK;
+    if v == 0 || v > max {
+        return Err(format!(
+            "mimo2 prefill chunk size must be in 1..={max}, got {v}"
+        ));
+    }
+    Ok(v)
+}
+
 fn parse_max_materialize_mib(s: &str) -> Result<u64, String> {
     let v: u64 = s.trim().parse().map_err(|_| {
         format!("invalid materialization budget '{s}' (expected a non-negative integer in MiB)")
@@ -290,6 +324,8 @@ struct RuntimeFlags {
     kv_pool_mib: Option<u64>,
     kv_page_kib: Option<u32>,
     moe_expert_cache_mib: Option<u64>,
+    host_expert_cache_mib: Option<u64>,
+    mimo2_prefill_chunk: Option<usize>,
     moe_expert_format: MoeExpertFormat,
     moe_fast_path: MoeFastPath,
     max_materialize_bytes: Option<u64>,
@@ -1004,6 +1040,8 @@ fn load_model(path: &Path, ctx: Option<usize>, rt: RuntimeFlags, announce: bool)
             kv_pool_mib: rt.kv_pool_mib,
             kv_page_kib: rt.kv_page_kib,
             moe_expert_cache_mib: rt.moe_expert_cache_mib,
+            host_expert_cache_mib: rt.host_expert_cache_mib,
+            mimo2_prefill_chunk: rt.mimo2_prefill_chunk,
             moe_expert_format: rt.moe_expert_format,
             moe_fast_path: rt.moe_fast_path,
             max_materialize_bytes: rt.max_materialize_bytes,
@@ -1211,6 +1249,8 @@ async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Resu
         kv_pool_mib: rt.kv_pool_mib,
         kv_page_kib: rt.kv_page_kib,
         moe_expert_cache_mib: rt.moe_expert_cache_mib,
+        host_expert_cache_mib: rt.host_expert_cache_mib,
+        mimo2_prefill_chunk: rt.mimo2_prefill_chunk,
         moe_expert_format: rt.moe_expert_format,
         moe_fast_path: rt.moe_fast_path,
         max_materialize_bytes: rt.max_materialize_bytes,
@@ -1458,6 +1498,8 @@ fn cpu_validation_runtime(mut rt: RuntimeFlags) -> RuntimeFlags {
     rt.gpu_weights = GpuWeightFormat::F16;
     rt.vram_budget_mib = None;
     rt.moe_expert_cache_mib = None;
+    rt.host_expert_cache_mib = None;
+    rt.mimo2_prefill_chunk = None;
     rt.moe_expert_format = MoeExpertFormat::Auto;
     rt.moe_fast_path = MoeFastPath::Auto;
     rt.kv_page_dir = None;
@@ -1859,6 +1901,8 @@ async fn main() -> Result<()> {
         kv_pool_mib: cli.kv_pool_mib,
         kv_page_kib: cli.kv_page_kib,
         moe_expert_cache_mib: cli.moe_expert_cache_mib,
+        host_expert_cache_mib: cli.host_expert_cache_mib,
+        mimo2_prefill_chunk: cli.mimo2_prefill_chunk,
         moe_expert_format: cli.moe_expert_format.into(),
         moe_fast_path: cli.moe_fast_path.into(),
         max_materialize_bytes: cli.max_materialize_mib,
@@ -2202,6 +2246,26 @@ mod tests {
 
         let cli = Cli::try_parse_from(["loki", "run", "m"]).unwrap();
         assert_eq!(cli.moe_expert_cache_mib, None);
+        let cli =
+            Cli::try_parse_from(["loki", "--host-expert-cache-mib", "4096", "run", "m"]).unwrap();
+        assert_eq!(cli.host_expert_cache_mib, Some(4096));
+        let cli =
+            Cli::try_parse_from(["loki", "serve", "m", "--host-expert-cache-mib", "0"]).unwrap();
+        assert_eq!(cli.host_expert_cache_mib, Some(0));
+        for bad in ["lots", "-1", "18446744073709551615"] {
+            assert!(
+                Cli::try_parse_from(["loki", "--host-expert-cache-mib", bad, "run", "m"]).is_err(),
+                "host expert cache value '{bad}' should be rejected"
+            );
+        }
+        let cli = Cli::try_parse_from(["loki", "--mimo2-prefill-chunk", "32", "run", "m"]).unwrap();
+        assert_eq!(cli.mimo2_prefill_chunk, Some(32));
+        for bad in ["0", "33", "lots", "-1"] {
+            assert!(
+                Cli::try_parse_from(["loki", "--mimo2-prefill-chunk", bad, "run", "m"]).is_err(),
+                "mimo2 prefill chunk value '{bad}' should be rejected"
+            );
+        }
 
         for bad in ["lots", "1.5", "18446744073709551615"] {
             assert!(
@@ -2241,6 +2305,8 @@ mod tests {
             Cli::command().render_help().to_string()
         };
         assert!(help.contains("--moe-fast-path"), "{help}");
+        assert!(help.contains("--host-expert-cache-mib"), "{help}");
+        assert!(help.contains("--mimo2-prefill-chunk"), "{help}");
         assert!(help.contains("device-side routing"), "{help}");
     }
 
@@ -2448,6 +2514,8 @@ mod tests {
         assert!(!cpu.gpu_layers_explicit);
         assert_eq!(cpu.vram_budget_mib, None);
         assert_eq!(cpu.moe_expert_cache_mib, None);
+        assert_eq!(cpu.host_expert_cache_mib, None);
+        assert_eq!(cpu.mimo2_prefill_chunk, None);
         assert_eq!(cpu.moe_expert_format, MoeExpertFormat::Auto);
         assert_eq!(cpu.moe_fast_path, MoeFastPath::Auto);
         assert_eq!(cpu.kv_page_dir, None);
@@ -2467,6 +2535,8 @@ mod tests {
             kv_pool_mib: None,
             kv_page_kib: None,
             moe_expert_cache_mib: None,
+            host_expert_cache_mib: None,
+            mimo2_prefill_chunk: None,
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Auto,
             max_materialize_bytes: None,

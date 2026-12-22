@@ -214,12 +214,16 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   France/thinking-off/tools/assistant-history renders and token ids), f32 KV with full-attention
   caches + 129-row sliding rings reported as `f32` KV, and NextN warning on load. The GPU/hybrid
   backend (`--device gpu|auto`, `--gpu-layers all|auto|N|0`, `--vram-budget-mib`,
-  `--moe-expert-cache-mib`, `--moe-expert-format auto|raw`, `--moe-fast-path auto|off`) runs
-  embeddings, fused QKV, partial RoPE, full/SWA GQA attention with sinks, dense SwiGLU FFN,
-  router matvec, output head and routed raw Q3_K/Q4_K/Q5_K experts in wgpu/WGSL, with a sharded
-  VRAM LRU expert cache + parallel host mmap staging, and supports a prefix-hybrid mode where the
-  first N layers run on the GPU and the CPU tail finishes the model; `ModelInfo.mimo2_gpu`
-  reports the layout honestly (`gpu (mimo2, ...)` / `hybrid (mimo2, ...)`). The CPU path
+  `--moe-expert-cache-mib`, `--host-expert-cache-mib`, `--mimo2-prefill-chunk`, `--moe-expert-format auto|raw`,
+  `--moe-fast-path auto|off`) runs embeddings, fused QKV, partial RoPE, full/SWA GQA attention
+  with sinks, dense SwiGLU FFN, router matvec + GPU top-8 selection, output head and routed raw
+  Q3_K/Q4_K/Q5_K experts in wgpu/WGSL, with a sharded VRAM LRU expert cache + explicit host-RAM
+  packed-expert LRU cache (default min(32 GiB, physical RAM / 8), threaded read-ahead; misses fall back to parallel host
+  mmap staging), batched chunked prompt prefill (16-token default chunks, batched projections/
+  attention/dense FFN and grouped raw-expert waves), fused RoPE+KV store, and a prefix-hybrid
+  mode where the first N layers run on the GPU and the CPU tail finishes the model;
+  `ModelInfo.mimo2_gpu` reports the layout, host-cache and effective `prefill_chunk` honestly
+  (`gpu (mimo2, ...)` / `hybrid (mimo2, ...)`). The CPU path
   (`--device cpu` / `--gpu-layers 0`) is unchanged. NextN/MTP execution, speculative decoding,
   paged KV, snapshots, int8 KV, packed expert formats, vision/audio input and Hugging
   Face/SafeTensors conversion are deferred and rejected with clear errors; see
@@ -328,7 +332,7 @@ context, and host load. Full tables and methodology are in [`docs/`](docs/).
 | Muse-Glimmer 1.5 30B (`muse-glimmer`) CPU, ctx 512, release | **Chat 166-token prompt + 8 greedy: 63.94 s first run, 2.89 s cached rerun (3.17 tok/s decode stat) · Raw 15-token prompt: 5.89 s prefill / 1.85 s decode (3.78 tok/s), output `Paris`** | single slot, f32 KV, sequential prefill; ATEM output parser deferred; synthetic HF oracle parity ≤1.8e-6; see [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md) |
 | GLM-5.3-Flash (`glm5-next`) CPU, 45 layers, 137.4 GiB split Q3_K_XL | load **0.26-0.28 s**; raw 1-token prompt forward **6.3-7.3 s** warm (23.8 s one diagnostic); 17-token chat prefill **53.4 s** (3.1 s/token avg), following warm forward ~**0.7-1.4 s**; 19-token R1 chat prompt **81.9 s** cold / **36.3 s** warm prefill and 24-token France prompt **18.4 s** warm (4-token reasoning prefix `The user is asking`) | single slot, f32 recurrent/latent state, sequential prefill, demand-paged split GGUF shards; MTP/GPU deferred; raw `Hi` predicts `[gMASK]` while chat prompts generate `The user is asking`; real-weight parity and single-run measurements in [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md) |
 | `minimaxm31_sakura` (MiniMax-M3.1-Flash) Q3_K_M split (203.5 GB), CPU, 5-token prompt + greedy decode | **13.7 s warm / 60.1 s cold-ish** total; decode **~1.2 tok/s warm (~0.36 tok/s cold-ish)** from 7.7 s/48.9 s prompt | single slot, f16 K/V, raw expert cache disabled (`--moe-expert-cache-mib 0`); ~13.3 GB active reads/token, 203.5 GB disk-bound; first 3 greedy tokens ` a ___ of` match pinned reference runtime; details in [`docs/MINIMAX_M3_CPU.md`](docs/MINIMAX_M3_CPU.md) |
-| MiMo-V2.6-Flash (`mimo2`) 151.6 GB Q3_K_M, RTX 4080 16 GB, 48 GPU layers, ctx 128 | load **3.3-9.5 s**; 21-token chat prompt prefill **15.5-19.8 s warm** (1.1-1.4 tok/s; 33-44 s first-touch); decode **~1.0 tok/s** CLI-reported with `--ignore-eos --max-tokens 5` (warm loop **0.55-0.95 s/token**); CPU baseline recorded **136.9 s cold prefill (~0.15 tok/s) / ~0.2 tok/s** | sharded VRAM LRU expert cache (388 slots / 4801 MiB default) + host mmap parallel staging; 48/48 layers GPU, `--gpu-layers auto` and hybrid `--gpu-layers 47` all return `Paris`; synthetic parity 2.68e-7/4.47e-8, real single-token GPU-vs-CPU cosine 0.9999999995; details in [`docs/MIMO2_GPU.md`](docs/MIMO2_GPU.md) |
+| MiMo-V2.6-Flash (`mimo2`) 151.6 GB Q3_K_M, RTX 4080 16 GB, 48 GPU layers, ctx 128 | **previous-pass real measurement (checkpoint externally removed before pass 2; not re-measured):** load **3.3-9.5 s**; 21-token chat prompt prefill **15.5-19.8 s warm** (1.1-1.4 tok/s; 33-44 s first-touch); decode **~1.0 tok/s** CLI-reported with `--ignore-eos --max-tokens 5` (warm loop **0.55-0.95 s/token**); CPU baseline recorded **136.9 s cold prefill (~0.15 tok/s) / ~0.2 tok/s** | pass 1: sharded VRAM LRU expert cache (388 slots / 4801 MiB default) + host mmap parallel staging; 48/48 layers GPU, `--gpu-layers auto` and hybrid `--gpu-layers 47` returned `Paris`; synthetic parity 2.68e-7/4.47e-8, real single-token GPU-vs-CPU cosine 0.9999999995. **Pass 2 (batched 16-token prefill, GPU router selection, fused RoPE+KV, explicit default-32 GiB host-RAM expert cache + threaded prefetch):** synthetic 32-token microbench **release test binary sequential 14.45 ms (2,215 tok/s) vs batched-16 1.95 ms (16,430 tok/s), 7.42x** (debug test binary 7.6-8.1x; max logit diff 1.49e-8), batched parity vs sequential/CPU 1.49e-8/2.98e-8, F32-dense batch 7.45e-9, host cache and cache-disabled outputs bit-identical; real-model timing could not be re-run without the absent checkpoint; details in [`docs/MIMO2_GPU.md`](docs/MIMO2_GPU.md) |
 
 Synthetic fixtures are labeled as such: no real MoE checkpoints were on disk when those numbers
 were recorded. See [`docs/MOE_GPU.md`](docs/MOE_GPU.md), [`docs/MOE_CPU.md`](docs/MOE_CPU.md),
@@ -416,7 +420,8 @@ Also supported: SSE streaming (`"stream": true`), OpenAI `/v1/completions`, Anth
 --speculative off|auto|prompt|draft   --draft-model PATH|ID   --draft-max N
 --prompt-cache-dir DIR      --slot-save-path DIR
 --kv-page-dir DIR           --kv-pool-mib MIB              --kv-page-kib KIB
---moe-expert-cache-mib MIB  --moe-expert-format auto|raw|f16|f32|q8_0
+--moe-expert-cache-mib MIB  --host-expert-cache-mib MIB
+--mimo2-prefill-chunk N     --moe-expert-format auto|raw|f16|f32|q8_0
 --moe-fast-path auto|off    --max-materialize-mib MIB
 --max-concurrency N         --api-key SECRET
 ```
@@ -472,7 +477,7 @@ flowchart LR
 | [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md) | Muse-Glimmer 1.5 30B (`muse-glimmer`) CPU backend: geometry, tensor conventions, math, KV rings, tokenizer/chat, verification and deferred features |
 | [`docs/MINIMAX_M3_CPU.md`](docs/MINIMAX_M3_CPU.md) | `minimaxm31_sakura` (MiniMax-M3.1-Flash) CPU backend: split GGUF inventory, MSA/MoE math, state, expert cache, tokenizer/chat/tools, parity and measured performance |
 | [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md) | `mimo2` (hybrid sliding-window/full-attention MoE) CPU backend: metadata/tensor validation, math, state, chat/tokenizer goldens, limits |
-| [`docs/MIMO2_GPU.md`](docs/MIMO2_GPU.md) | `mimo2` GPU/hybrid backend: WGSL dense/attention + raw Q3_K/Q4_K/Q5_K expert kernels, VRAM LRU expert cache + host mmap staging, option validation, parity and measured RTX 4080 performance |
+| [`docs/MIMO2_GPU.md`](docs/MIMO2_GPU.md) | `mimo2` GPU/hybrid backend: WGSL dense/attention + raw Q3_K/Q4_K/Q5_K expert kernels, batched chunked prefill, GPU router selection, fused RoPE+KV, VRAM LRU expert cache + explicit host-RAM cache/read-ahead, option validation, parity and measured RTX 4080 performance |
 | [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md) | GLM-5.3-Flash (`glm5-next`) CPU backend: split-shard metadata/tensor validation, KDA/MLA/indexer/mHC/MoE math, state, tokenizer/chat goldens, real-weight parity and measured performance |
 | [`docs/DEEPSEEK_V41_CPU.md`](docs/DEEPSEEK_V41_CPU.md) | DeepSeek-V4.1-Flash (`deepseek_v41`) CPU backend: two-container `.ninfer` + Engram companion mapping, math, tokenizer/chat goldens, state, memory/streaming, real-run validation and measured performance |
 | [`docs/ROADMAP_MODELS.md`](docs/ROADMAP_MODELS.md) | Roadmap: MoE models, installers, platform support |
@@ -482,8 +487,8 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 974 unit/integration + 2 doctests = 976 passed (2 ignored helpers; real-model tests are env-gated, incl. LOKI_MUSE_GLIMMER_MODEL and the qwen4exp wgpu hybrid smoke/speed test via LOKI_QWEN4EXP_MODEL); GPU tests require an adapter (RTX 4080 verified, zero GPU adapter skips), otherwise skip (131 skip lines with real-model env vars unset and --nocapture)
-LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture   # verify clean GPU-skip behavior (same 976 pass, 132 skip lines)
+cargo test --workspace          # 993 unit/integration + 2 doctests = 995 passed (2 ignored helpers; real-model tests are env-gated, incl. LOKI_MUSE_GLIMMER_MODEL and the qwen4exp wgpu hybrid smoke/speed test via LOKI_QWEN4EXP_MODEL); GPU tests require an adapter (RTX 4080 verified, zero GPU adapter skips), otherwise skip (139 skip lines with real-model env vars unset and --nocapture)
+LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture   # verify clean GPU-skip behavior (same 995 pass, 142 skip lines)
 cargo build --release -p loki-cli
 ```
 

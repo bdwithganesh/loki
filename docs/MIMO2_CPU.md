@@ -235,7 +235,8 @@ unit tests.
 - `--device auto` resolves to `cpu (mimo2)` on this CPU path; `--device gpu` and
   `--gpu-layers all|auto|N` select the GPU/hybrid backend documented in
   [`MIMO2_GPU.md`](MIMO2_GPU.md). With `--device cpu` (or `--gpu-layers 0`) the CLI
-  rejects explicit GPU layer/VRAM/expert-cache options as before; explicit
+  rejects explicit GPU layer/VRAM/expert-cache options, `--host-expert-cache-mib`
+  and `--mimo2-prefill-chunk` as before; explicit
   non-CPU `--gpu-layers` is still rejected for `qwen4exp`, `minimaxm31_sakura` and
   `glm5-next`.
 - Deferred options fail fast with `EngineError::UnsupportedFeature` naming the
@@ -394,8 +395,9 @@ Chunked prefill/grouped MoE and an optional CPU expert LRU cache are deferred.
   [`MIMO2_GPU.md`](MIMO2_GPU.md) for the implemented GPU/hybrid path); on all
   backends, NextN/MTP execution and speculative verification, paged KV, slot
   snapshots and prompt-cache directory, int8 KV, packed GPU expert formats,
-  chunked prefill/grouped MoE CPU optimization and explicit host expert cache,
-  vision/audio input (media tokens render only as template placeholders, no
+  CPU chunked prefill/grouped MoE optimization (the GPU backend implements
+  chunked prefill and an explicit host expert cache; the CPU path defers
+  those), vision/audio input (media tokens render only as template placeholders, no
   mmproj support), and Hugging Face/SafeTensors conversion for `mimo2`.
 - **Open probes**: long-context sliding-window boundary parity against other
   engines (distance 128 vs 127; HF semantics implemented, `swa_prev` configurable);

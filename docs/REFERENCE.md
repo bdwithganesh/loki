@@ -747,15 +747,24 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   reference across all four experts (hidden 512 / expert width 256 row-stride check with
   per-expert perturbations); `Mimo2Runner::new` rejects invalid hand-built configs. The GPU/hybrid
   backend (`--device gpu|auto`, `--gpu-layers all|auto|N|0`, `--vram-budget-mib`,
-  `--moe-expert-cache-mib`, `--moe-expert-format auto|raw`, `--moe-fast-path auto|off`) runs
+  `--moe-expert-cache-mib`, `--host-expert-cache-mib`, `--mimo2-prefill-chunk`, `--moe-expert-format auto|raw`,
+  `--moe-fast-path auto|off`) runs
   embeddings, QKV/attention/RoPE/KV/dense FFN/output head in WGSL on raw Q8_0/F32 weights and
-  routed raw Q3_K gate/up + Q4_K/Q5_K down experts through a sharded VRAM LRU cache + chunked
-  host mmap staging; synthetic GPU parity is 2.68e-7 (tiny F32) / 4.47e-8 (quantized) max abs
-  logits, real single-token GPU vs CPU cosine 0.9999999995 (max diff 7.95e-4), and greedy France
-  returns `Paris` on full GPU, `--gpu-layers auto`, and hybrid `--gpu-layers 47`; measured on
-  RTX 4080: load 3.3-9.5 s, 21-token prompt prefill 15.5-19.8 s warm (33-44 s first-touch), decode
-  ~1.0 tok/s reported with `--ignore-eos --max-tokens 5` (warm loop 0.55-0.95 s/token),
-  vs the recorded CPU 136.9 s cold prefill / ~0.2 tok/s. `--kv-type int8`, paged KV,
+  routed raw Q3_K gate/up + Q4_K/Q5_K down experts through a sharded VRAM LRU cache + explicit
+  host-RAM packed-expert LRU cache (default min(32 GiB, physical RAM / 8), threaded read-ahead; misses fall back to
+  chunked parallel host mmap staging), with batched chunked prompt prefill (16-token default,
+  `prefill_chunk` 1..=32), GPU top-k router selection (`mimo2_route.wgsl`) and fused RoPE+KV
+  store; synthetic GPU parity is 2.68e-7 (tiny F32) / 4.47e-8 (quantized) max abs
+  logits, batched prefill matches sequential within 1.49e-8 (and CPU 2.98e-8; hybrid batch
+  0.0; F32-dense batch 7.45e-9), real single-token GPU vs CPU cosine 0.9999999995 (max diff
+  7.95e-4), and greedy France returns `Paris` on full GPU, `--gpu-layers auto`, and hybrid
+  `--gpu-layers 47`; previous-pass measured on RTX 4080: load 3.3-9.5 s, 21-token prompt
+  prefill 15.5-19.8 s warm (33-44 s first-touch), decode ~1.0 tok/s reported with
+  `--ignore-eos --max-tokens 5` (warm loop 0.55-0.95 s/token), vs the recorded CPU 136.9 s
+  cold prefill / ~0.2 tok/s (the real checkpoint was externally removed before the pass-2
+  batched-prefill/host-cache work, so pass-2 real-model timing was not re-run; pass-2
+  synthetic 32-token microbench is release-test-binary 14.45 ms (2,215 tok/s) sequential vs
+  1.95 ms (16,430 tok/s) batched-16 (7.42x; debug test binary 7.6-8.1x)). `--kv-type int8`, paged KV,
   `--prompt-cache-dir`/snapshots, speculative/draft options and vision/audio remain deferred and
   rejected with clear `UnsupportedFeature` errors; NextN/MTP blocks are validated but not
   executed. Real-checkpoint tests are env-gated by `LOKI_MIMO2_MODEL`: a header-only test runs on the final file or a header-complete
@@ -986,6 +995,8 @@ Custom files can be downloaded with
 #           --prompt-cache-dir DIR --slot-save-path DIR
 #           --kv-page-dir DIR --kv-pool-mib MIB --kv-page-kib KIB
 #           --moe-expert-cache-mib MIB   (pool-only; upload ring budgeted additionally; 0 disables GPU MoE; default uses remaining VRAM budget)
+#           --host-expert-cache-mib MIB  (mimo2 host-RAM packed-expert LRU; default min(32768, RAM/8); 0 disables heap tier)
+#           --mimo2-prefill-chunk N      (mimo2 GPU batched-prefill chunk 1..=32; default 16; 1 = sequential)
 #           --moe-fast-path auto|off     (auto: device-routed complete fast path or layer-pinned partial prefix; off: legacy host routing, no pinning/preload)
 #           --moe-expert-format auto|raw|f16|f32|q8_0   (auto: raw expert blocks when supported)
 #           --max-concurrency 6   --api-key secret   --model-id my-model   --host 127.0.0.1
@@ -993,10 +1004,10 @@ Custom files can be downloaded with
 
 Global flags (`--device`, `--gpu-weights`, `--gpu-layers`, `--kv-type`, `--vram-budget-mib`,
 `--speculative`, `--draft-model`, `--draft-max`, `--kv-page-dir`, `--kv-pool-mib`,
-`--kv-page-kib`, `--moe-expert-cache-mib`, `--moe-expert-format`) also read `LOKI_DEVICE`,
+`--kv-page-kib`, `--moe-expert-cache-mib`, `--host-expert-cache-mib`, `--mimo2-prefill-chunk`, `--moe-expert-format`) also read `LOKI_DEVICE`,
 `LOKI_GPU_WEIGHTS`, `LOKI_GPU_LAYERS`, `LOKI_KV_TYPE`, `LOKI_VRAM_BUDGET_MIB`,
 `LOKI_SPECULATIVE`, `LOKI_DRAFT_MODEL`, `LOKI_DRAFT_MAX`, `LOKI_KV_PAGE_DIR`, `LOKI_KV_POOL_MIB`,
-`LOKI_KV_PAGE_KIB`, `LOKI_MOE_EXPERT_CACHE_MIB`, `LOKI_MOE_EXPERT_FORMAT`; `--draft-model` accepts
+`LOKI_KV_PAGE_KIB`, `LOKI_MOE_EXPERT_CACHE_MIB`, `LOKI_HOST_EXPERT_CACHE_MIB`, `LOKI_MIMO2_PREFILL_CHUNK`, `LOKI_MOE_EXPERT_FORMAT`; `--draft-model` accepts
 a path, catalog id, or file name inside `--models-dir`
 (resolved before the server config is built). Serve-only `--prompt-cache-dir DIR` and
 `--slot-save-path DIR` read `LOKI_PROMPT_CACHE_DIR` and `LOKI_SLOT_SAVE_PATH`; the startup log
@@ -2157,15 +2168,15 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (**974 unit/integration tests + 2 loki-io doctests = 976 passing test cases; 2 ignored
-helpers; RTX 4080 zero GPU adapter skips; 131 GPU/env no-adapter skip lines with real-model env vars
+Unit tests (**993 unit/integration tests + 2 loki-io doctests = 995 passing test cases; 2 ignored
+helpers; RTX 4080 zero GPU adapter skips; 142 GPU/env no-adapter skip lines with real-model env vars
 unset** - split GGUF + multi-format + MiniMax-M3 + MiMo2 CPU/GPU + GLM5-next + DeepSeek-V4.1 + Muse-Glimmer + Qwen4exp CPU/GPU counts:
 `loki-formats` 101 [24 lib unit tests + 4 `convert` + 16 `hf_mapping` + 11 `inspect` + 11
 `legacy_v3` + 9 `legacy_v3_deepseek` + 9 `safetensors` + 7 `split_gguf` + 10 `torch_bin`],
-`loki-cli` 26 [17 lib + 9 `formats_cli`], `loki-engine` 588 passed + 1 ignored [477 lib passed +
+`loki-cli` 26 [17 lib + 9 `formats_cli`], `loki-engine` 607 passed + 1 ignored [489 lib passed +
 1 ignored helper (incl. GLM/DeepSeek/Muse/Qwen4 GPU unit tests and env-gated real-weight parity tests), 14
-`deepseek_v41`, 15 `formats`, 6 `glm5_next`, 6 `glm5_next_config`, 9 `glm5_next_ops`, 5
-`glm5_next_real`, 21 `mimo2`, 10 `minimaxm3`, 12 `muse_glimmer`, 13 `qwen4exp`], `loki-gguf` 101
+`deepseek_v41`, 16 `formats`, 6 `glm5_next`, 6 `glm5_next_config`, 9 `glm5_next_ops`, 5
+`glm5_next_real`, 27 `mimo2`, 10 `minimaxm3`, 12 `muse_glimmer`, 13 `qwen4exp`], `loki-gguf` 101
 passed + 1 ignored helper [89 lib + 1 `simd_env` + 11 `split`], `loki-tokenizer` 16 [13 lib + 3
 `llama4_pre`], `loki-registry` 4, `loki-serve` 64, `loki-io` 74 + 2 doctests): the following historical baseline summary records the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,
 parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512

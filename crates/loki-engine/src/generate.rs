@@ -1,4 +1,4 @@
-﻿//! High-level engine API: loading, chat rendering, generation and streaming.
+//! High-level engine API: loading, chat rendering, generation and streaming.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::io::Write as _;
@@ -38,7 +38,7 @@ use crate::mimo2::gpu::{
     Mimo2HybridRunner,
 };
 use crate::mimo2::runner::Mimo2Runner;
-use crate::mimo2::Mimo2GpuSummary;
+use crate::mimo2::{Mimo2GpuSummary, MAX_HOST_EXPERT_CACHE_MIB, MAX_MIMO2_PREFILL_CHUNK};
 use crate::minimaxm3::config::{
     MinimaxM3Config, ARCH as MINIMAXM3_ARCH, DEFAULT_EXPERT_CACHE_MIB, MAX_EXPERT_CACHE_MIB,
 };
@@ -153,6 +153,17 @@ pub struct EngineOptions {
     /// MiniMax-M3 backend this is the shared raw routed-expert LRU cache
     /// budget: `None` uses 32 GiB, `Some(0)` disables the cache.
     pub moe_expert_cache_mib: Option<u64>,
+    /// Host-RAM routed-expert LRU cache budget in MiB for the GPU `mimo2`
+    /// backend: `None` uses `min(32 GiB, physical RAM / 8)` (8 GiB fallback
+    /// when physical RAM cannot be queried), `Some(0)` disables the explicit
+    /// host heap tier (mmap staging only); explicit positive values must fit
+    /// at least one packed expert slot.
+    pub host_expert_cache_mib: Option<u64>,
+    /// MiMo2 GPU batched-prefill chunk size in tokens (`None` uses the
+    /// backend default 16; `Some(1)` forces sequential prefill; valid range
+    /// 1..=32). Only the `mimo2` GPU/hybrid backend accepts this option;
+    /// other architectures reject it explicitly.
+    pub mimo2_prefill_chunk: Option<usize>,
     /// GPU MoE expert storage format: `Auto` (default) uses raw GGML blocks
     /// when all layers are supported and block-aligned, else packed
     /// `gpu_weights`; `Raw` requires raw; `F16`/`F32`/`Q8_0` force packed.
@@ -187,6 +198,8 @@ impl Default for EngineOptions {
             kv_pool_mib: None,
             kv_page_kib: None,
             moe_expert_cache_mib: None,
+            host_expert_cache_mib: None,
+            mimo2_prefill_chunk: None,
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Auto,
             max_materialize_bytes: None,
@@ -2420,6 +2433,8 @@ fn mimo2_backends(
     gpu_layers: GpuLayers,
     vram_budget_mib: Option<u64>,
     moe_expert_cache_mib: Option<u64>,
+    host_expert_cache_mib: Option<u64>,
+    mimo2_prefill_chunk: Option<usize>,
     moe_expert_format: MoeExpertFormat,
     moe_fast_path: MoeFastPath,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
@@ -2434,6 +2449,8 @@ fn mimo2_backends(
         let _ = (
             vram_budget_mib,
             moe_expert_cache_mib,
+            host_expert_cache_mib,
+            mimo2_prefill_chunk,
             moe_expert_format,
             moe_fast_path,
             gpu_layers,
@@ -2529,6 +2546,8 @@ fn mimo2_backends(
         } else {
             0
         };
+        let prefill_chunk =
+            mimo2_prefill_chunk.unwrap_or(crate::mimo2::DEFAULT_MIMO2_PREFILL_CHUNK);
         let shared = mimo2_gpu_create_shared(
             Arc::clone(gguf),
             cfg.clone(),
@@ -2539,6 +2558,8 @@ fn mimo2_backends(
             moe_expert_cache_mib,
             moe_fast_path,
             cpu_kv_bytes,
+            host_expert_cache_mib,
+            prefill_chunk,
         )
         .map_err(|e| {
             EngineError::Inference(format!("mimo2 GPU backend failed to initialize: {e}"))
@@ -2632,11 +2653,17 @@ pub fn validate_mimo2_options(options: &EngineOptions) -> Result<(), EngineError
             ));
         }
         if options.moe_expert_cache_mib.is_some()
+            || options.host_expert_cache_mib.is_some()
             || options.moe_expert_format != MoeExpertFormat::Auto
             || options.moe_fast_path != MoeFastPath::Auto
         {
             return Err(unsupported(
                 "MoE expert cache options are not supported on the CPU backend",
+            ));
+        }
+        if options.mimo2_prefill_chunk.is_some() {
+            return Err(unsupported(
+                "GPU prefill chunk option is not supported on the CPU backend",
             ));
         }
         return Ok(());
@@ -2648,6 +2675,20 @@ pub fn validate_mimo2_options(options: &EngineOptions) -> Result<(), EngineError
         if mib > MAX_EXPERT_CACHE_MIB {
             return Err(unsupported(&format!(
                 "expert cache budget {mib} MiB exceeds the supported maximum {MAX_EXPERT_CACHE_MIB} MiB"
+            )));
+        }
+    }
+    if let Some(mib) = options.host_expert_cache_mib {
+        if mib > MAX_HOST_EXPERT_CACHE_MIB {
+            return Err(unsupported(&format!(
+                "host expert cache budget {mib} MiB exceeds the supported maximum {MAX_HOST_EXPERT_CACHE_MIB} MiB"
+            )));
+        }
+    }
+    if let Some(chunk) = options.mimo2_prefill_chunk {
+        if chunk == 0 || chunk > MAX_MIMO2_PREFILL_CHUNK {
+            return Err(unsupported(&format!(
+                "prefill chunk {chunk} is outside 1..={MAX_MIMO2_PREFILL_CHUNK}"
             )));
         }
     }
@@ -3069,6 +3110,8 @@ fn load_backends(
     paging: Option<&KvPagingRequest>,
     fingerprint: u64,
     moe_expert_cache_mib: Option<u64>,
+    host_expert_cache_mib: Option<u64>,
+    mimo2_prefill_chunk: Option<usize>,
     moe_expert_format: MoeExpertFormat,
     moe_fast_path: MoeFastPath,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
@@ -3082,6 +3125,8 @@ fn load_backends(
             gpu_layers,
             vram_budget_mib,
             moe_expert_cache_mib,
+            host_expert_cache_mib,
+            mimo2_prefill_chunk,
             moe_expert_format,
             moe_fast_path,
         );
@@ -4260,6 +4305,14 @@ impl Engine {
             && !mimo2
             && !glm5_next
             && gguf.architecture() == Some(DEEPSEEK_V41_ARCH);
+        if !mimo2
+            && (options.host_expert_cache_mib.is_some() || options.mimo2_prefill_chunk.is_some())
+        {
+            return Err(EngineError::UnsupportedFeature(
+                "--host-expert-cache-mib and --mimo2-prefill-chunk are only supported by the mimo2 GPU/hybrid backend"
+                    .into(),
+            ));
+        }
         let mut mimo2_nextn = 0usize;
         let mut deepseek_cfg: Option<DeepSeekV41Config> = None;
         let (
@@ -4497,6 +4550,8 @@ impl Engine {
                 paging.as_ref(),
                 fingerprint,
                 options.moe_expert_cache_mib,
+                options.host_expert_cache_mib,
+                options.mimo2_prefill_chunk,
                 options.moe_expert_format,
                 options.moe_fast_path,
             )?
@@ -6341,6 +6396,8 @@ mod tests {
                 kv_pool_mib: None,
                 kv_page_kib: None,
                 moe_expert_cache_mib: None,
+                host_expert_cache_mib: None,
+                mimo2_prefill_chunk: None,
                 moe_expert_format: MoeExpertFormat::Auto,
                 moe_fast_path: MoeFastPath::Off,
                 max_materialize_bytes: None,
@@ -8732,6 +8789,8 @@ mod tests {
             kv_pool_mib: None,
             kv_page_kib: None,
             moe_expert_cache_mib: None,
+            host_expert_cache_mib: None,
+            mimo2_prefill_chunk: None,
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Off,
             max_materialize_bytes: None,
@@ -9804,6 +9863,8 @@ mod tests {
                 kv_pool_mib: Some(1),
                 kv_page_kib: None,
                 moe_expert_cache_mib: None,
+                host_expert_cache_mib: None,
+                mimo2_prefill_chunk: None,
                 moe_expert_format: MoeExpertFormat::Auto,
                 moe_fast_path: MoeFastPath::Off,
                 max_materialize_bytes: None,
@@ -9850,6 +9911,8 @@ mod tests {
             kv_pool_mib: Some(1),
             kv_page_kib: Some(4),
             moe_expert_cache_mib: None,
+            host_expert_cache_mib: None,
+            mimo2_prefill_chunk: None,
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Off,
             max_materialize_bytes: None,
@@ -9968,6 +10031,8 @@ mod tests {
             kv_pool_mib: Some(1),
             kv_page_kib: None,
             moe_expert_cache_mib: None,
+            host_expert_cache_mib: None,
+            mimo2_prefill_chunk: None,
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Off,
             max_materialize_bytes: None,
@@ -10004,6 +10069,8 @@ mod tests {
             kv_pool_mib: Some(1),
             kv_page_kib: None,
             moe_expert_cache_mib: None,
+            host_expert_cache_mib: None,
+            mimo2_prefill_chunk: None,
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Off,
             max_materialize_bytes: None,
@@ -10044,6 +10111,8 @@ mod tests {
             kv_pool_mib: None,
             kv_page_kib: None,
             moe_expert_cache_mib: None,
+            host_expert_cache_mib: None,
+            mimo2_prefill_chunk: None,
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Off,
             max_materialize_bytes: None,
@@ -10324,6 +10393,8 @@ mod tests {
             &model,
             EngineOptions {
                 moe_expert_cache_mib: Some(1),
+                host_expert_cache_mib: None,
+                mimo2_prefill_chunk: None,
                 ..moe_test_options(Device::Gpu, 2, false, GpuWeightFormat::F32)
             },
         )
@@ -10356,6 +10427,8 @@ mod tests {
             &model,
             EngineOptions {
                 moe_expert_cache_mib: Some(2),
+                host_expert_cache_mib: None,
+                mimo2_prefill_chunk: None,
                 ..moe_test_options(Device::Gpu, 1, true, GpuWeightFormat::F16)
             },
         )
@@ -10413,6 +10486,8 @@ mod tests {
             &model,
             EngineOptions {
                 moe_expert_cache_mib: Some(2),
+                host_expert_cache_mib: None,
+                mimo2_prefill_chunk: None,
                 ..moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16)
             },
         )
@@ -10454,6 +10529,8 @@ mod moe_audit_tests {
         let options = EngineOptions {
             vram_budget_mib: Some(1),
             moe_expert_cache_mib: Some(2),
+            host_expert_cache_mib: None,
+            mimo2_prefill_chunk: None,
             ..base.clone()
         };
         let err = moe_load_err(&model, options);
@@ -10467,6 +10544,8 @@ mod moe_audit_tests {
         let options = EngineOptions {
             vram_budget_mib: Some(1),
             moe_expert_cache_mib: Some(1),
+            host_expert_cache_mib: None,
+            mimo2_prefill_chunk: None,
             ..base.clone()
         };
         let err = moe_load_err(&model, options);
@@ -10479,6 +10558,8 @@ mod moe_audit_tests {
         let options = EngineOptions {
             vram_budget_mib: Some(0),
             moe_expert_cache_mib: Some(1),
+            host_expert_cache_mib: None,
+            mimo2_prefill_chunk: None,
             ..base.clone()
         };
         let err = moe_load_err(&model, options);
@@ -10494,6 +10575,8 @@ mod moe_audit_tests {
             gpu_layers: GpuLayers::Auto,
             vram_budget_mib: Some(2),
             moe_expert_cache_mib: Some(8),
+            host_expert_cache_mib: None,
+            mimo2_prefill_chunk: None,
             ..base.clone()
         };
         let err = moe_load_err(&model, options);
@@ -10506,6 +10589,8 @@ mod moe_audit_tests {
             gpu_layers: GpuLayers::Fixed(1),
             vram_budget_mib: Some(1),
             moe_expert_cache_mib: Some(2),
+            host_expert_cache_mib: None,
+            mimo2_prefill_chunk: None,
             ..base.clone()
         };
         let err = moe_load_err(&model, options);
@@ -10527,6 +10612,8 @@ mod moe_audit_tests {
                     gpu_layers: GpuLayers::Fixed(1),
                     vram_budget_mib: Some(1),
                     moe_expert_cache_mib: Some(2),
+                    host_expert_cache_mib: None,
+                    mimo2_prefill_chunk: None,
                     ..base.clone()
                 },
                 vec![
@@ -10542,6 +10629,8 @@ mod moe_audit_tests {
                     gpu_layers: GpuLayers::Fixed(1),
                     vram_budget_mib: Some(1),
                     moe_expert_cache_mib: Some(1),
+                    host_expert_cache_mib: None,
+                    mimo2_prefill_chunk: None,
                     ..base.clone()
                 },
                 vec![
@@ -10559,6 +10648,8 @@ mod moe_audit_tests {
                     context_size: Some(4096),
                     vram_budget_mib: Some(1),
                     moe_expert_cache_mib: None,
+                    host_expert_cache_mib: None,
+                    mimo2_prefill_chunk: None,
                     ..base.clone()
                 },
                 vec![
@@ -10645,6 +10736,8 @@ mod moe_audit_tests {
                     device: Device::Auto,
                     gpu_layers: GpuLayers::Auto,
                     moe_expert_cache_mib: Some(0),
+                    host_expert_cache_mib: None,
+                    mimo2_prefill_chunk: None,
                     vram_budget_mib: Some(0),
                     ..base.clone()
                 },
@@ -10655,6 +10748,8 @@ mod moe_audit_tests {
                     device: Device::Auto,
                     gpu_layers: GpuLayers::Fixed(1),
                     moe_expert_cache_mib: Some(0),
+                    host_expert_cache_mib: None,
+                    mimo2_prefill_chunk: None,
                     vram_budget_mib: Some(0),
                     ..base.clone()
                 },
@@ -10695,6 +10790,8 @@ mod moe_audit_tests {
                     device: Device::Auto,
                     gpu_layers: GpuLayers::Auto,
                     moe_expert_cache_mib: Some(0),
+                    host_expert_cache_mib: None,
+                    mimo2_prefill_chunk: None,
                     vram_budget_mib: Some(u64::MAX),
                     ..base
                 },
@@ -10774,6 +10871,8 @@ mod moe_audit_tests {
             kv_type: KvCacheType::F16,
             vram_budget_mib: Some(budget1),
             moe_expert_cache_mib: None,
+            host_expert_cache_mib: None,
+            mimo2_prefill_chunk: None,
             ..moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16)
         };
         let hybrid = Engine::load(&model, options.clone()).unwrap();
@@ -10798,6 +10897,8 @@ mod moe_audit_tests {
             EngineOptions {
                 gpu_layers: GpuLayers::All,
                 moe_expert_cache_mib: Some(2),
+                host_expert_cache_mib: None,
+                mimo2_prefill_chunk: None,
                 vram_budget_mib: None,
                 ..moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16)
             },
@@ -10852,6 +10953,8 @@ mod moe_audit_tests {
                 kv_type: KvCacheType::F16,
                 vram_budget_mib: Some(4),
                 moe_expert_cache_mib: Some(1),
+                host_expert_cache_mib: None,
+                mimo2_prefill_chunk: None,
                 ..moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16)
             },
         )
@@ -10889,6 +10992,8 @@ mod moe_audit_tests {
             EngineOptions {
                 gpu_layers: GpuLayers::All,
                 moe_expert_cache_mib: Some(2),
+                host_expert_cache_mib: None,
+                mimo2_prefill_chunk: None,
                 ..moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16)
             },
         )
@@ -10899,6 +11004,8 @@ mod moe_audit_tests {
                 gpu_layers: GpuLayers::Fixed(1),
                 prompt_cache: true,
                 moe_expert_cache_mib: Some(2),
+                host_expert_cache_mib: None,
+                mimo2_prefill_chunk: None,
                 ..moe_test_options(Device::Gpu, 1, true, GpuWeightFormat::F16)
             },
         )
@@ -10964,6 +11071,8 @@ mod moe_audit_tests {
                 gpu_layers,
                 prompt_cache: false,
                 moe_expert_cache_mib: Some(2),
+                host_expert_cache_mib: None,
+                mimo2_prefill_chunk: None,
                 ..moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16)
             };
             let plain = Engine::load(
@@ -11017,6 +11126,8 @@ mod moe_audit_tests {
         let root = model.parent().unwrap().to_path_buf();
         let base = EngineOptions {
             moe_expert_cache_mib: Some(2),
+            host_expert_cache_mib: None,
+            mimo2_prefill_chunk: None,
             ..moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16)
         };
         // Default planner with explicit 2 MiB pool reserve fits the complete
@@ -11201,6 +11312,8 @@ mod moe_audit_tests {
         // 1 MiB pool / 49152 B slot = 21 slots of 24 keys -> P=2, D=5.
         let base = EngineOptions {
             moe_expert_cache_mib: Some(1),
+            host_expert_cache_mib: None,
+            mimo2_prefill_chunk: None,
             ..moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16)
         };
         let off = Engine::load(
@@ -11376,6 +11489,8 @@ mod moe_audit_tests {
             &model,
             EngineOptions {
                 moe_expert_cache_mib: Some(2),
+                host_expert_cache_mib: None,
+                mimo2_prefill_chunk: None,
                 ..moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16)
             },
         )
@@ -11439,6 +11554,8 @@ mod moe_raw_audit_tests {
                     moe_fast_path: MoeFastPath::Off,
                     max_materialize_bytes: None,
                     moe_expert_cache_mib: Some(2),
+                    host_expert_cache_mib: None,
+                    mimo2_prefill_chunk: None,
                     ..base.clone()
                 },
             ),
@@ -11451,6 +11568,8 @@ mod moe_raw_audit_tests {
                     moe_fast_path: MoeFastPath::Off,
                     max_materialize_bytes: None,
                     moe_expert_cache_mib: Some(2),
+                    host_expert_cache_mib: None,
+                    mimo2_prefill_chunk: None,
                     ..base.clone()
                 },
             ),
@@ -11463,6 +11582,8 @@ mod moe_raw_audit_tests {
                     moe_fast_path: MoeFastPath::Off,
                     max_materialize_bytes: None,
                     moe_expert_cache_mib: Some(2),
+                    host_expert_cache_mib: None,
+                    mimo2_prefill_chunk: None,
                     ..base.clone()
                 },
             ),
@@ -11515,6 +11636,8 @@ mod moe_raw_audit_tests {
             device: Device::Gpu,
             gpu_layers: GpuLayers::All,
             moe_expert_cache_mib: Some(2),
+            host_expert_cache_mib: None,
+            mimo2_prefill_chunk: None,
             ..moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16)
         };
         let req = moe_request(vec![3, 7, 11, 2, 5, 9], 4);
@@ -11625,6 +11748,8 @@ mod moe_raw_audit_tests {
             &f32_model,
             EngineOptions {
                 moe_expert_cache_mib: Some(2),
+                host_expert_cache_mib: None,
+                mimo2_prefill_chunk: None,
                 ..moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16)
             },
         )
@@ -11661,6 +11786,8 @@ mod moe_raw_audit_tests {
         gpu_auto.gpu_layers = GpuLayers::Auto;
         gpu_auto.vram_budget_mib = Some(8192);
         gpu_auto.moe_expert_cache_mib = Some(1024);
+        gpu_auto.host_expert_cache_mib = Some(4096);
+        gpu_auto.mimo2_prefill_chunk = Some(8);
         gpu_auto.moe_expert_format = MoeExpertFormat::Raw;
         gpu_auto.moe_fast_path = MoeFastPath::Off;
         assert!(
@@ -11696,6 +11823,12 @@ mod moe_raw_audit_tests {
         o.moe_expert_cache_mib = Some(1024);
         reject(o, "MoE expert cache");
         let mut o = base.clone();
+        o.host_expert_cache_mib = Some(1024);
+        reject(o, "MoE expert cache");
+        let mut o = base.clone();
+        o.mimo2_prefill_chunk = Some(8);
+        reject(o, "prefill chunk");
+        let mut o = base.clone();
         o.moe_expert_format = MoeExpertFormat::Raw;
         reject(o, "MoE expert cache");
         let mut o = base.clone();
@@ -11714,6 +11847,16 @@ mod moe_raw_audit_tests {
         o.device = Device::Gpu;
         o.gpu_weights = GpuWeightFormat::F32;
         reject(o, "GPU memory/weight");
+        let mut o = base.clone();
+        o.device = Device::Gpu;
+        o.host_expert_cache_mib = Some(crate::mimo2::MAX_HOST_EXPERT_CACHE_MIB + 1);
+        reject(o, "host expert cache budget");
+        for bad in [0usize, 33] {
+            let mut o = base.clone();
+            o.device = Device::Gpu;
+            o.mimo2_prefill_chunk = Some(bad);
+            reject(o, "prefill chunk");
+        }
         let mut o = base.clone();
         o.device = Device::Gpu;
         o.vram_budget_mib = Some(0);

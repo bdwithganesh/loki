@@ -313,18 +313,33 @@ fn mimo2_quantized_synthetic_gpu_parity_and_hybrid() {
         }
     };
     let mut max_diff = 0.0f32;
+    let mut last_seq = Vec::new();
     for (i, &tok) in tokens.iter().enumerate() {
         let got = gpu.forward_token(tok, i).expect("gpu token").to_vec();
         let cpu_step = &cpu_steps[i];
         let d = max_abs_diff(&got, cpu_step);
         max_diff = max_diff.max(d);
         assert_eq!(argmax(&got), argmax(cpu_step), "argmax at pos {i}");
+        if i + 1 == tokens.len() {
+            last_seq = got;
+        }
     }
     println!("mimo2 quantized GPU vs CPU max abs logit diff: {max_diff:e}");
     assert!(max_diff < 5e-2, "quantized GPU vs CPU max diff {max_diff}");
     // GPU determinism.
     gpu.reset();
     let batch = gpu.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+    let batch_vs_seq = max_abs_diff(&batch, &last_seq);
+    let batch_vs_cpu = max_abs_diff(&batch, cpu_steps.last().unwrap());
+    println!(
+        "mimo2 quantized batched prefill vs sequential GPU diff: {batch_vs_seq:e}, vs CPU: {batch_vs_cpu:e}"
+    );
+    assert!(
+        batch_vs_seq < 1e-4,
+        "batched prefill vs sequential {batch_vs_seq}"
+    );
+    assert!(batch_vs_cpu < 5e-2, "batched prefill vs CPU {batch_vs_cpu}");
+    assert_eq!(argmax(&batch), argmax(&last_seq));
     gpu.reset();
     let again = gpu.prefill_batch(&tokens, 0, true).unwrap().unwrap();
     assert_eq!(
@@ -360,6 +375,641 @@ fn skip_gpu_error<T>(result: Result<T, EngineError>, test: &str) -> Option<T> {
             }
         }
     }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn mimo2_gpu_batched_prefill_chunks_ring_cache_and_options() {
+    use loki_engine::mimo2::{Mimo2GpuOptions, Mimo2GpuRunner, Mimo2HybridRunner};
+    let cfg = quant_config(256);
+    let gguf = Arc::new(quant_gguf(&quant_tensors(256)));
+    cfg.validate_tensors(&gguf).expect("quant inventory valid");
+    let tokens: Vec<u32> = vec![
+        3, 7, 11, 13, 17, 19, 23, 3, 5, 9, 15, 21, 27, 29, 31, 2, 4, 6, 8, 10, 12, 14, 16, 18,
+    ];
+    let capacity = 64usize;
+    let Some(mut seq) = skip_gpu_error(
+        Mimo2GpuRunner::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            capacity,
+            cfg.text_layers,
+            None,
+            None,
+        ),
+        "mimo2_gpu_batched_prefill_chunks_ring_cache_and_options",
+    ) else {
+        return;
+    };
+    let mut last_seq = Vec::new();
+    for (i, &tok) in tokens.iter().enumerate() {
+        let got = seq.forward_token(tok, i).unwrap().to_vec();
+        if i + 1 == tokens.len() {
+            last_seq = got;
+        }
+    }
+    // Default chunk (16, two chunks crossing the 5-row sliding ring) and
+    // explicit chunk sizes 4/8/16 all match the sequential GPU output.
+    for chunk in [None, Some(4usize), Some(8), Some(16)] {
+        let mut runner = match skip_gpu_error(
+            Mimo2GpuRunner::new_with_options(
+                Arc::clone(&gguf),
+                cfg.clone(),
+                capacity,
+                cfg.text_layers,
+                Mimo2GpuOptions {
+                    prefill_chunk: chunk,
+                    host_expert_cache_mib: Some(0),
+                    ..Mimo2GpuOptions::default()
+                },
+            ),
+            "mimo2_gpu_batched_prefill_chunks_ring_cache_and_options",
+        ) {
+            Some(r) => r,
+            None => return,
+        };
+        let got = runner.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+        let diff = max_abs_diff(&got, &last_seq);
+        println!("mimo2 batched prefill chunk {chunk:?} vs sequential GPU diff: {diff:e}");
+        assert!(diff < 1e-4, "chunk {chunk:?} diff {diff}");
+        assert_eq!(argmax(&got), argmax(&last_seq));
+        // Continue with one decode token after batched prefill.
+        let pos = tokens.len();
+        let next = 9u32;
+        let batch_next = runner.forward_token(next, pos).unwrap().to_vec();
+        assert_eq!(argmax(&batch_next), {
+            seq.reset();
+            for (i, &tok) in tokens.iter().enumerate() {
+                seq.forward_token(tok, i).unwrap();
+            }
+            argmax(seq.forward_token(next, pos).unwrap())
+        });
+        if chunk == Some(8) {
+            // Mixed decode-replay prefix + batched tail (rewind resets KV and
+            // replays the retained prefix token-by-token on the decode path).
+            runner.rewind(8).unwrap();
+            let tail = runner
+                .prefill_batch(&tokens[8..], 8, true)
+                .unwrap()
+                .unwrap();
+            let diff = max_abs_diff(&tail, &last_seq);
+            assert!(diff < 1e-4, "rewind+batch diff {diff}");
+            assert_eq!(argmax(&tail), argmax(&last_seq));
+        }
+    }
+
+    // Host RAM cache invariance: enabled, eviction-prone, and disabled tiers
+    // produce bit-identical batched outputs.
+    let mut no_host = Mimo2GpuRunner::new_with_options(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        capacity,
+        cfg.text_layers,
+        Mimo2GpuOptions {
+            prefill_chunk: Some(8),
+            expert_cache_mib: Some(0),
+            host_expert_cache_mib: Some(0),
+            ..Mimo2GpuOptions::default()
+        },
+    )
+    .expect("no-host runner");
+    let out_nohost = no_host.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+    let st0 = no_host.expert_cache_stats();
+    assert_eq!(st0.host_slots, 0);
+    assert_eq!(st0.host_hits, 0);
+    assert_eq!(st0.host_misses, 0);
+
+    let mut with_host = Mimo2GpuRunner::new_with_options(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        capacity,
+        cfg.text_layers,
+        Mimo2GpuOptions {
+            prefill_chunk: Some(8),
+            expert_cache_mib: Some(0),
+            ..Mimo2GpuOptions::default()
+        },
+    )
+    .expect("host-cache runner");
+    let summary = with_host.summary();
+    assert!(summary.host_expert_cache_slots > 0, "{summary:?}");
+    assert!(summary.host_expert_cache_bytes > 0, "{summary:?}");
+    let out_first = with_host.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+    assert_eq!(
+        out_first.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        out_nohost.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    let st1 = with_host.expert_cache_stats();
+    assert!(st1.host_slots > 0, "{st1:?}");
+    assert!(st1.host_resident > 0, "{st1:?}");
+    assert!(st1.host_hits + st1.host_misses > 0, "{st1:?}");
+    with_host.reset();
+    let out_second = with_host.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+    assert_eq!(
+        out_second.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        out_nohost.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    let st2 = with_host.expert_cache_stats();
+    assert!(
+        st2.host_hits > 0,
+        "second run should hit host cache: {st2:?}"
+    );
+
+    // Hybrid GPU-prefix + CPU-tail shared cache across chunks matches the
+    // sequential hybrid path.
+    let Some(mut hyb_seq) = skip_gpu_error(
+        Mimo2HybridRunner::new(Arc::clone(&gguf), cfg.clone(), capacity, 1, None, None),
+        "mimo2_gpu_batched_prefill_chunks_ring_cache_and_options",
+    ) else {
+        return;
+    };
+    let mut hyb_last = Vec::new();
+    for (i, &tok) in tokens.iter().enumerate() {
+        let got = hyb_seq.forward_token(tok, i).unwrap().to_vec();
+        if i + 1 == tokens.len() {
+            hyb_last = got;
+        }
+    }
+    let mut hyb = Mimo2HybridRunner::new_with_options(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        capacity,
+        1,
+        Mimo2GpuOptions {
+            prefill_chunk: Some(8),
+            host_expert_cache_mib: Some(0),
+            ..Mimo2GpuOptions::default()
+        },
+    )
+    .expect("hybrid batched runner");
+    let got = hyb.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+    let diff = max_abs_diff(&got, &hyb_last);
+    println!("mimo2 hybrid batched prefill vs sequential hybrid diff: {diff:e}");
+    assert!(diff < 1e-4, "hybrid batched diff {diff}");
+    assert_eq!(argmax(&got), argmax(&hyb_last));
+    let full_batched = got.clone();
+    hyb.rewind(8).unwrap();
+    let tail = hyb.prefill_batch(&tokens[8..], 8, true).unwrap().unwrap();
+    let mixed_diff = max_abs_diff(&tail, &full_batched);
+    assert!(mixed_diff < 1e-4, "hybrid rewind+batch diff {mixed_diff}");
+    assert_eq!(argmax(&tail), argmax(&full_batched));
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn mimo2_gpu_batched_prefill_f32_dense_path_parity() {
+    use loki_engine::mimo2::{Mimo2GpuOptions, Mimo2GpuRunner};
+    let cfg = quant_config(256);
+    let mut table = quant_tensors(256);
+    for t in table.iter_mut() {
+        let dense = t.name == "token_embd.weight"
+            || t.name == "output.weight"
+            || t.name.ends_with("attn_qkv.weight")
+            || t.name.ends_with("attn_output.weight")
+            || t.name.ends_with("ffn_gate.weight")
+            || t.name.ends_with("ffn_up.weight")
+            || t.name.ends_with("ffn_down.weight");
+        if dense {
+            t.ty = GgmlType::F32;
+        }
+    }
+    let gguf = Arc::new(quant_gguf(&table));
+    cfg.validate_tensors(&gguf)
+        .expect("mixed f32 dense inventory valid");
+    let tokens = [3u32, 7, 11, 13, 17, 19, 23];
+    let Some(mut seq) = skip_gpu_error(
+        Mimo2GpuRunner::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            32,
+            cfg.text_layers,
+            None,
+            None,
+        ),
+        "mimo2_gpu_batched_prefill_f32_dense_path_parity",
+    ) else {
+        return;
+    };
+    let mut last = Vec::new();
+    for (i, &tok) in tokens.iter().enumerate() {
+        let got = seq.forward_token(tok, i).unwrap().to_vec();
+        if i + 1 == tokens.len() {
+            last = got;
+        }
+    }
+    let Some(mut batched) = skip_gpu_error(
+        Mimo2GpuRunner::new_with_options(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            32,
+            cfg.text_layers,
+            Mimo2GpuOptions {
+                prefill_chunk: Some(8),
+                host_expert_cache_mib: Some(0),
+                ..Mimo2GpuOptions::default()
+            },
+        ),
+        "mimo2_gpu_batched_prefill_f32_dense_path_parity",
+    ) else {
+        return;
+    };
+    let got = batched.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+    let diff = max_abs_diff(&got, &last);
+    println!("mimo2 f32-dense batched prefill vs sequential GPU diff: {diff:e}");
+    assert!(diff < 1e-4, "f32 dense batch diff {diff}");
+    assert_eq!(argmax(&got), argmax(&last));
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn mimo2_gpu_prefill_chunk_edges_multiwave_and_fallbacks() {
+    use loki_engine::mimo2::{Mimo2GpuOptions, Mimo2GpuRunner};
+    let cfg = quant_config(256);
+    let gguf = Arc::new(quant_gguf(&quant_tensors(256)));
+    cfg.validate_tensors(&gguf).expect("quant inventory valid");
+    let tokens: Vec<u32> = vec![
+        3, 7, 11, 13, 17, 19, 23, 3, 5, 9, 15, 21, 27, 29, 31, 2, 4, 6, 8, 10, 12, 14, 16, 18,
+    ];
+    let capacity = 64usize;
+    let Some(mut reference) = skip_gpu_error(
+        Mimo2GpuRunner::new_with_options(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            capacity,
+            cfg.text_layers,
+            Mimo2GpuOptions {
+                prefill_chunk: Some(1),
+                host_expert_cache_mib: Some(0),
+                ..Mimo2GpuOptions::default()
+            },
+        ),
+        "mimo2_gpu_prefill_chunk_edges_multiwave_and_fallbacks",
+    ) else {
+        return;
+    };
+    let last_seq = reference.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+
+    // Chunk sizes not divisible by the 4-token GEMV tile, chunk 32, default.
+    for chunk in [Some(2usize), Some(3), Some(5), Some(15), Some(32), None] {
+        let Some(mut runner) = skip_gpu_error(
+            Mimo2GpuRunner::new_with_options(
+                Arc::clone(&gguf),
+                cfg.clone(),
+                capacity,
+                cfg.text_layers,
+                Mimo2GpuOptions {
+                    prefill_chunk: chunk,
+                    host_expert_cache_mib: Some(0),
+                    ..Mimo2GpuOptions::default()
+                },
+            ),
+            "mimo2_gpu_prefill_chunk_edges_multiwave_and_fallbacks",
+        ) else {
+            return;
+        };
+        assert_ne!(runner.summary().prefill_chunk, 1, "chunk {chunk:?}");
+        let got = runner.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+        let diff = max_abs_diff(&got, &last_seq);
+        println!("mimo2 prefill chunk {chunk:?} vs sequential diff: {diff:e}");
+        assert!(diff < 1e-4, "chunk {chunk:?} diff {diff}");
+        assert_eq!(argmax(&got), argmax(&last_seq));
+    }
+
+    // `prefill_chunk == 1` reports the sequential fallback in the summary.
+    assert_eq!(reference.summary().prefill_chunk, 1);
+    reference.reset();
+    assert_eq!(
+        reference
+            .prefill_batch(&tokens, 0, true)
+            .unwrap()
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        last_seq.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+
+    // Start position > 0 continuation via a manually split batch prefill.
+    let Some(mut continued) = skip_gpu_error(
+        Mimo2GpuRunner::new_with_options(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            capacity,
+            cfg.text_layers,
+            Mimo2GpuOptions {
+                prefill_chunk: Some(7),
+                host_expert_cache_mib: Some(0),
+                ..Mimo2GpuOptions::default()
+            },
+        ),
+        "mimo2_gpu_prefill_chunk_edges_multiwave_and_fallbacks",
+    ) else {
+        return;
+    };
+    assert!(continued
+        .prefill_batch(&tokens[..8], 0, false)
+        .unwrap()
+        .is_none());
+    let tail = continued
+        .prefill_batch(&tokens[8..], 8, true)
+        .unwrap()
+        .unwrap();
+    let diff = max_abs_diff(&tail, &last_seq);
+    assert!(diff < 1e-4, "start_pos continuation diff {diff}");
+    assert_eq!(argmax(&tail), argmax(&last_seq));
+
+    // Cache-limited wave cap (2 slots < active wave slots 4) forces multiple
+    // MoE waves per chunk; output must remain identical to sequential decode.
+    let Some(mut multiwave) = skip_gpu_error(
+        Mimo2GpuRunner::new_with_options(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            capacity,
+            cfg.text_layers,
+            Mimo2GpuOptions {
+                prefill_chunk: Some(7),
+                max_cache_slots: Some(2),
+                shard_slot_limit: Some(1),
+                host_expert_cache_mib: Some(0),
+                ..Mimo2GpuOptions::default()
+            },
+        ),
+        "mimo2_gpu_prefill_chunk_edges_multiwave_and_fallbacks",
+    ) else {
+        return;
+    };
+    assert_eq!(multiwave.summary().expert_cache_slots, 2);
+    let got = multiwave.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+    let diff = max_abs_diff(&got, &last_seq);
+    println!("mimo2 multi-wave cache-limited prefill diff: {diff:e}");
+    assert!(diff < 1e-4, "multi-wave diff {diff}");
+    assert_eq!(argmax(&got), argmax(&last_seq));
+    let mw_stats = multiwave.expert_cache_stats();
+    assert_eq!(mw_stats.slots, 2);
+    assert!(mw_stats.uploads > 0 && mw_stats.hits + mw_stats.misses > 0);
+
+    // Streaming (no VRAM cache) statistics count unique keys per wave:
+    // misses and uploads agree one-for-one.
+    let Some(mut streaming) = skip_gpu_error(
+        Mimo2GpuRunner::new_with_options(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            capacity,
+            cfg.text_layers,
+            Mimo2GpuOptions {
+                prefill_chunk: Some(7),
+                expert_cache_mib: Some(0),
+                host_expert_cache_mib: Some(0),
+                ..Mimo2GpuOptions::default()
+            },
+        ),
+        "mimo2_gpu_prefill_chunk_edges_multiwave_and_fallbacks",
+    ) else {
+        return;
+    };
+    let got = streaming.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+    assert!(max_abs_diff(&got, &last_seq) < 1e-4);
+    let st = streaming.expert_cache_stats();
+    assert_eq!(st.slots, 0);
+    assert!(st.misses > 0, "{st:?}");
+    assert_eq!(st.uploads, st.misses, "{st:?}");
+    assert_eq!(st.uploaded_bytes, st.misses * st.slot_bytes, "{st:?}");
+
+    // Invalid chunk sizes are rejected by both the runner and option validation.
+    for bad in [0usize, 33] {
+        assert!(Mimo2GpuRunner::new_with_options(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            capacity,
+            cfg.text_layers,
+            Mimo2GpuOptions {
+                prefill_chunk: Some(bad),
+                ..Mimo2GpuOptions::default()
+            },
+        )
+        .is_err());
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn mimo2_gpu_mixed_raw_f32_experts_use_sequential_prefill_fallback() {
+    use loki_engine::mimo2::{Mimo2GpuOptions, Mimo2GpuRunner};
+    let cfg = quant_config(256);
+    let mut table = quant_tensors(256);
+    for t in table.iter_mut() {
+        if t.name.starts_with("blk.1.ffn_gate_exps.weight")
+            || t.name.starts_with("blk.1.ffn_up_exps.weight")
+            || t.name.starts_with("blk.1.ffn_down_exps.weight")
+        {
+            t.ty = GgmlType::F32;
+        }
+    }
+    let gguf = Arc::new(quant_gguf(&table));
+    cfg.validate_tensors(&gguf).expect("mixed inventory valid");
+    let tokens = [3u32, 7, 11, 13, 17, 19, 23];
+    let Some(mut mixed) = skip_gpu_error(
+        Mimo2GpuRunner::new_with_options(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            32,
+            cfg.text_layers,
+            Mimo2GpuOptions {
+                host_expert_cache_mib: Some(0),
+                ..Mimo2GpuOptions::default()
+            },
+        ),
+        "mimo2_gpu_mixed_raw_f32_experts_use_sequential_prefill_fallback",
+    ) else {
+        return;
+    };
+    assert_eq!(
+        mixed.summary().prefill_chunk,
+        1,
+        "mixed raw/F32 experts must fall back to sequential prefill"
+    );
+    assert!(mixed.summary().expert_cache_slots > 0);
+    let got = mixed.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+    mixed.reset();
+    let mut last = Vec::new();
+    for (i, &tok) in tokens.iter().enumerate() {
+        let out = mixed.forward_token(tok, i).unwrap().to_vec();
+        if i + 1 == tokens.len() {
+            last = out;
+        }
+    }
+    let diff = max_abs_diff(&got, &last);
+    println!("mixed raw/F32 sequential-parity diff: {diff:e}");
+    assert!(diff < 1e-4, "mixed sequential parity diff {diff}");
+    assert_eq!(argmax(&got), argmax(&last));
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn mimo2_gpu_budget_fallback_disables_batching_when_batch_scratch_does_not_fit() {
+    use loki_engine::mimo2::Mimo2GpuRunner;
+    let cfg = quant_config(256);
+    let gguf = Arc::new(quant_gguf(&quant_tensors(256)));
+    cfg.validate_tensors(&gguf).expect("quant inventory valid");
+    let tokens = [3u32, 7, 11, 13, 17, 19, 23];
+    let capacity = 8192usize;
+    // Probe adapter availability first (also exercises the batched configuration).
+    let Some(probe) = skip_gpu_error(
+        Mimo2GpuRunner::new_with_options(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            capacity,
+            cfg.text_layers,
+            loki_engine::mimo2::Mimo2GpuOptions {
+                vram_budget_mib: Some(48),
+                host_expert_cache_mib: Some(0),
+                ..loki_engine::mimo2::Mimo2GpuOptions::default()
+            },
+        ),
+        "mimo2_gpu_budget_fallback_disables_batching_when_batch_scratch_does_not_fit",
+    ) else {
+        return;
+    };
+    assert_eq!(probe.summary().prefill_chunk, 16);
+    drop(probe);
+    let mut fallback: Option<Mimo2GpuRunner> = None;
+    let mut saw_batched = false;
+    for budget in 1u64..=48 {
+        match Mimo2GpuRunner::new_with_options(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            capacity,
+            cfg.text_layers,
+            loki_engine::mimo2::Mimo2GpuOptions {
+                vram_budget_mib: Some(budget),
+                host_expert_cache_mib: Some(0),
+                ..loki_engine::mimo2::Mimo2GpuOptions::default()
+            },
+        ) {
+            Ok(runner) => {
+                let chunk = runner.summary().prefill_chunk;
+                if chunk == 16 {
+                    saw_batched = true;
+                } else {
+                    assert_eq!(chunk, 1, "unexpected effective chunk {chunk}");
+                    fallback = Some(runner);
+                    break;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    let Some(mut fallback) = fallback else {
+        panic!(
+            "expected a VRAM budget where sequential fallback fits but batched scratch does not"
+        );
+    };
+    assert_eq!(fallback.summary().prefill_chunk, 1);
+    let got = fallback.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+    assert!(got.iter().all(|v| v.is_finite()));
+    // Verify a larger budget genuinely re-enables batching (the early break
+    // above proves the fallback window exists below the batch-capable budget).
+    let batched = Mimo2GpuRunner::new_with_options(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        capacity,
+        cfg.text_layers,
+        loki_engine::mimo2::Mimo2GpuOptions {
+            vram_budget_mib: Some(48),
+            host_expert_cache_mib: Some(0),
+            ..loki_engine::mimo2::Mimo2GpuOptions::default()
+        },
+    );
+    if let Ok(batched) = batched {
+        assert_eq!(batched.summary().prefill_chunk, 16);
+        saw_batched = true;
+    }
+    assert!(saw_batched, "larger budget should enable batched prefill");
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn mimo2_gpu_batched_prefill_microbench() {
+    use loki_engine::mimo2::{Mimo2GpuOptions, Mimo2GpuRunner};
+    use std::time::Instant;
+    let cfg = quant_config(256);
+    let gguf = Arc::new(quant_gguf(&quant_tensors(256)));
+    cfg.validate_tensors(&gguf).expect("quant inventory valid");
+    let tokens: Vec<u32> = (0..32).map(|i| (((i * 7 + 3) % 31) + 1) as u32).collect();
+    let capacity = 64usize;
+    let Some(mut seq_runner) = skip_gpu_error(
+        Mimo2GpuRunner::new_with_options(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            capacity,
+            cfg.text_layers,
+            Mimo2GpuOptions {
+                prefill_chunk: Some(1),
+                ..Mimo2GpuOptions::default()
+            },
+        ),
+        "mimo2_gpu_batched_prefill_microbench",
+    ) else {
+        return;
+    };
+    let Some(mut batch_runner) = skip_gpu_error(
+        Mimo2GpuRunner::new_with_options(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            capacity,
+            cfg.text_layers,
+            Mimo2GpuOptions {
+                prefill_chunk: Some(16),
+                ..Mimo2GpuOptions::default()
+            },
+        ),
+        "mimo2_gpu_batched_prefill_microbench",
+    ) else {
+        return;
+    };
+    // Warm both runners once (VRAM/host caches + pipelines).
+    let _ = seq_runner.prefill_batch(&tokens, 0, true).unwrap();
+    let _ = batch_runner.prefill_batch(&tokens, 0, true).unwrap();
+    // Guard against silently measuring the sequential fallback for both.
+    assert_eq!(seq_runner.summary().prefill_chunk, 1);
+    assert_eq!(batch_runner.summary().prefill_chunk, 16);
+    let batch_summary = batch_runner.summary();
+    assert!(batch_summary.host_expert_cache_slots > 0);
+    let batch_cache = batch_runner.expert_cache_stats();
+    assert!(batch_cache.host_resident > 0, "{batch_cache:?}");
+    assert!(
+        batch_cache.host_hits + batch_cache.host_misses > 0,
+        "{batch_cache:?}"
+    );
+    let iters = 3u32;
+    let mut seq_ns = 0u128;
+    let mut batch_ns = 0u128;
+    let mut seq_logits = Vec::new();
+    let mut batch_logits = Vec::new();
+    for _ in 0..iters {
+        seq_runner.reset();
+        let t = Instant::now();
+        seq_logits = seq_runner.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+        seq_ns += t.elapsed().as_nanos();
+        batch_runner.reset();
+        let t = Instant::now();
+        batch_logits = batch_runner
+            .prefill_batch(&tokens, 0, true)
+            .unwrap()
+            .unwrap();
+        batch_ns += t.elapsed().as_nanos();
+    }
+    let diff = max_abs_diff(&seq_logits, &batch_logits);
+    let seq_ms = seq_ns as f64 / iters as f64 / 1e6;
+    let batch_ms = batch_ns as f64 / iters as f64 / 1e6;
+    println!(
+        "mimo2 synthetic 32-token prefill microbench: sequential {seq_ms:.2} ms ({:.1} tok/s), batched-16 {batch_ms:.2} ms ({:.1} tok/s), speedup {:.2}x, max logit diff {diff:e}",
+        tokens.len() as f64 / (seq_ms / 1000.0),
+        tokens.len() as f64 / (batch_ms / 1000.0),
+        seq_ms / batch_ms,
+    );
+    assert_eq!(argmax(&seq_logits), argmax(&batch_logits));
+    assert!(diff < 1e-4, "microbench batched diff {diff}");
 }
 
 #[cfg(feature = "gpu")]
@@ -467,6 +1117,7 @@ fn mimo2_gpu_cache_eviction_sharding_streaming_and_serial_staging() {
             Mimo2GpuOptions {
                 max_cache_slots: Some(3),
                 shard_slot_limit: Some(1),
+                prefill_chunk: Some(1),
                 ..Mimo2GpuOptions::default()
             },
         ),
