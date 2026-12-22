@@ -1,15 +1,9 @@
 <div align="center">
 
-<pre>
-██╗      ██████╗ ██╗  ██╗██╗
-██║     ██╔═══██╗██║ ██╔╝██║
-██║     ██║   ██║█████╔╝ ██║
-██║     ██║   ██║██╔═██╗ ██║
-███████╗╚██████╔╝██║  ██╗██║
-╚══════╝ ╚═════╝ ╚═╝  ╚═╝╚═╝
-</pre>
-
-# LOKI
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/loki-banner-dark.svg">
+  <img src="assets/loki-banner-light.svg" alt="LOKI — Local Optimized Kernel Inference" width="860">
+</picture>
 
 ### **L**ocal **O**ptimized **K**ernel **I**nference
 

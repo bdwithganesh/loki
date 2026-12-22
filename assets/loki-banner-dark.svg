@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 360" width="1200" height="360" role="img" aria-label="LOKI — Local Optimized Kernel Inference">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1200" y2="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#050811"/>
+      <stop offset="0.55" stop-color="#0A1228"/>
+      <stop offset="1" stop-color="#0D1022"/>
+    </linearGradient>
+    <radialGradient id="glowC" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(190 40) rotate(18) scale(420 240)">
+      <stop offset="0" stop-color="#22D3EE" stop-opacity="0.24"/>
+      <stop offset="1" stop-color="#22D3EE" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowV" cx="0" cy="0" r="1" gradientUnits="userSpaceOnUse" gradientTransform="translate(1010 320) rotate(-20) scale(460 260)">
+      <stop offset="0" stop-color="#8B5CF6" stop-opacity="0.26"/>
+      <stop offset="1" stop-color="#8B5CF6" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="word" x1="211" y1="78" x2="989" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5EEAD4"/>
+      <stop offset="0.38" stop-color="#38BDF8"/>
+      <stop offset="0.72" stop-color="#818CF8"/>
+      <stop offset="1" stop-color="#C084FC"/>
+    </linearGradient>
+    <linearGradient id="spark" x1="917" y1="32" x2="989" y2="104" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FDE68A"/>
+      <stop offset="1" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="rule" x1="300" y1="0" x2="900" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#22D3EE" stop-opacity="0"/>
+      <stop offset="0.5" stop-color="#38BDF8" stop-opacity="0.8"/>
+      <stop offset="1" stop-color="#A78BFA" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="border" x1="0" y1="0" x2="1200" y2="360" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#22D3EE" stop-opacity="0.55"/>
+      <stop offset="0.5" stop-color="#6366F1" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#A855F7" stop-opacity="0.55"/>
+    </linearGradient>
+    <pattern id="dots" width="34" height="34" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.2" fill="#94A3B8" fill-opacity="0.20"/>
+    </pattern>
+    <filter id="glow" x="-15%" y="-30%" width="130%" height="160%">
+      <feGaussianBlur stdDeviation="12" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <clipPath id="card"><rect x="1" y="1" width="1198" height="358" rx="26"/></clipPath>
+  </defs>
+  <g clip-path="url(#card)">
+    <rect x="0" y="0" width="1200" height="360" fill="url(#bg)"/>
+    <rect x="0" y="0" width="1200" height="360" fill="url(#dots)"/>
+    <rect x="0" y="0" width="1200" height="360" fill="url(#glowC)"/>
+    <rect x="0" y="0" width="1200" height="360" fill="url(#glowV)"/>
+    <g fill="none" stroke="#67E8F9" stroke-opacity="0.13" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M40 296 H214 L236 278 L256 312 L280 244 L306 330 L332 270 L352 296 H430"/>
+      <path d="M770 296 H848 L870 278 L888 310 L912 252 L938 326 L962 268 L984 296 H1160"/>
+      <path d="M70 80 H190" stroke-opacity="0.10"/>
+      <path d="M1010 240 H1140" stroke-opacity="0.10"/>
+    </g>
+    <g fill="none" stroke="#67E8F9" stroke-opacity="0.45" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M46 64 V46 H64"/>
+      <path d="M1154 64 V46 H1136"/>
+      <path d="M46 296 V314 H64"/>
+      <path d="M1154 296 V314 H1136"/>
+    </g>
+    <g fill="#67E8F9" fill-opacity="0.6">
+      <circle cx="110" cy="146" r="3"/>
+      <circle cx="110" cy="166" r="1.7"/>
+      <circle cx="1090" cy="128" r="2.4"/>
+      <circle cx="1090" cy="146" r="1.5"/>
+    </g>
+    <g filter="url(#glow)">
+      <path fill="url(#word)" d="M211 78 H263 V206 H307 L335 234 V256 H211 Z"/>
+      <path fill="url(#word)" fill-rule="evenodd" d="M417 78 H557 L595 116 V218 L557 256 H417 L379 218 V116 Z M437 122 H537 L551 136 V198 L537 212 H437 L423 198 V136 Z"/>
+      <path fill="url(#word)" d="M639 78 H693 V148 L793 78 H863 L751 166 L877 256 H807 L693 178 V256 H639 Z"/>
+      <path fill="url(#word)" d="M931 116 H975 V256 H931 Z"/>
+    </g>
+    <path fill="url(#spark)" d="M953 32 L964 57 L989 68 L964 79 L953 104 L942 79 L917 68 L942 57 Z"/>
+    <rect x="300" y="294" width="600" height="2" rx="1" fill="url(#rule)"/>
+    <text x="600" y="336" text-anchor="middle" font-family="ui-sans-serif, -apple-system, 'Segoe UI', Inter, Roboto, Arial, sans-serif" font-size="21" font-weight="600" letter-spacing="7" fill="#A5F3FC" fill-opacity="0.92">LOCAL · OPTIMIZED · KERNEL · INFERENCE</text>
+  </g>
+  <rect x="1" y="1" width="1198" height="358" rx="26" fill="none" stroke="url(#border)" stroke-width="2"/>
+</svg>
