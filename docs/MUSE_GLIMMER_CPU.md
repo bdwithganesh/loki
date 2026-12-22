@@ -214,7 +214,10 @@ caches and paging are not implemented for this backend and report
 - GPU/hybrid options (`--device gpu|auto`, `--gpu-layers N|auto|all`,
   `--vram-budget-mib`) are documented in
   [`MUSE_GLIMMER_GPU.md`](MUSE_GLIMMER_GPU.md); the CPU path (`--device cpu` or
-  `--gpu-layers 0`) keeps rejecting GPU-only layer/budget options. Deferred
+  `--gpu-layers 0`) accepts the default-compatible `--gpu-layers all` no-op and
+  rejects `--gpu-layers fixed N>0`, `--gpu-layers auto` and
+  `--vram-budget-mib`. `ModelInfo.offload` stays `None` for muse-glimmer (the
+  dedicated summary/GPU layout is authoritative). Deferred
   options are rejected with `UnsupportedFeature("muse-glimmer: ...")` on both
   paths: speculative modes/draft models, persistent prompt-cache directories,
   paged KV flags, int8 KV, MoE cache/format/fast-path options and non-default
@@ -260,24 +263,29 @@ Always-run tests (`cargo test --workspace`):
   matrix, snapshot rejection, safe prompt-cache reuse and far-rewind fallback
   matching a fresh engine.
 - GPU/hybrid synthetic tests (feature-gated, clean skip when no adapter):
-  F32 and quantized IQ4_XS/Q5_K/Q6_K/F32 kernel parity, hybrid splits 1..all,
-  KV ring wrap/rewind, multi-slot concurrency, budget/validation negatives,
-  Engine integration/labels/summary fields, serve `/props` layout, and an
-  env-gated real-checkpoint GPU/CPU greedy + speed test. See
+  F32 and quantized IQ4_XS/Q5_K/Q6_K/F32 kernel parity (tolerances tightened to
+  `< 1e-4`, measured ~5.9e-7 F32, ~2.2e-6 quantized, ~7.2e-7 mixed-type,
+  ~3.6e-7-9.5e-7 embed/head types), odd-row F32 (vocab 65/FFN 49) and
+  multi-block quantized odd-row embed/head (hidden 512, vocab 65) fixtures,
+  hybrid splits 1..all, KV ring wrap/rewind, multi-slot concurrency,
+  budget/validation negatives, planner matrix/head buffer-limit and `all`
+  alias (3 MiB -> 1-layer hybrid) tests, `ModelInfo.offload = None` checks,
+  unit tests for the RAII error-scope helper and card-mismatch OOM message /
+  retry schedule, Engine integration/labels/summary fields, serve `/props`
+  layout, and an env-gated real-checkpoint GPU/CPU greedy + speed test. See
   [`MUSE_GLIMMER_GPU.md`](MUSE_GLIMMER_GPU.md).
 - `loki-formats` inspect test reports `muse-glimmer` GGUF as loadable; CLI guard
   unit test covers the CPU-only architectures (`minimaxm31_sakura`,
   `glm5-next`, `deepseek_v41`) and accepts explicit GPU layers for `muse-glimmer`.
 
-Full workspace after merging master (with Muse GPU/hybrid tests, env unset):
-`cargo test --workspace` = **1001 unit/integration + 2 doctests = 1003 passed,
-2 ignored** (RTX 4080 zero GPU skips; `loki-engine` 614 passed + 1 ignored
-including 17 `muse_glimmer`, `loki-serve` 65 including the Muse `/props` test).
-No-adapter (`LOKI_GPU_ADAPTER=__no_such_adapter__`, env unset, `--nocapture`)
-passes the same 1003 tests with clean GPU/env skip lines (149 total: 143 prior
-+ 4 Muse GPU test skips + Muse unsupported-type/real-GPU skips and 1 serve
-`/props` skip). Release builds
-(`loki-cli`, `loki-engine --features fixtures --examples`), dense/paged
+Full workspace after merging master `55d6a77` and the GPU audit fixes (env
+unset): `cargo test --workspace` = **1051 unit/integration + 2 doctests = 1053
+passed, 2 ignored** (RTX 4080 zero GPU skips; `loki-engine` 663 passed + 1
+ignored including 21 `muse_glimmer`, `loki-serve` 65 including the Muse
+`/props` test). No-adapter (`LOKI_GPU_ADAPTER=__no_such_adapter__`, env unset,
+`--nocapture`) passes the same 1053 tests with clean GPU/env skip lines
+(**154** total: 150 after the master merge + 4 new GPU/skip lines). Release
+builds (`loki-cli`, `loki-engine --features fixtures --examples`), dense/paged
 regression hashes and real IQ4_XS release tests (including the env-gated chat
 greedy golden and the GPU/hybrid real test) pass on the merged tree.
 
@@ -330,7 +338,11 @@ final size; release `loki-cli` / release test binary, Windows 11, Ryzen 9
   `prefill_batch` logits are bitwise identical. No independent full-model logit
   oracle exists locally, so this is a load/tokenizer/template/greedy sanity
   check rather than a numerical parity claim; tokenizer and chat-template
-  goldens are exact against offline reference oracles.
+  goldens are exact against offline reference oracles. Latest audit-fix
+  release test single run (shared machine, 21/21 `muse_glimmer` tests):
+  CPU load 0.38 s, raw France 15-token prompt 6.65 s (2.3 tok/s) + 8 greedy
+  decode 2.46 s (2.85 tok/s), finish `Stop`; see
+  [`MUSE_GLIMMER_GPU.md`](MUSE_GLIMMER_GPU.md) for the same run's GPU numbers.
 - Release CLI smoke on the complete artifact: `loki inspect --json` 1.37 s,
   `loki info` 1.66 s, `loki tokenize ... --json` 572 ms; `loki --device gpu
   --gpu-layers 4 --vram-budget-mib 12000 info <gguf>` keeps the CPU

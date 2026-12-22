@@ -155,14 +155,6 @@ impl SlotState {
         })
     }
 
-    /// Rewind to `pos` without replaying tokens.
-    ///
-    /// Full-attention layers retain every position. Sliding ring layers retain
-    /// only the most recent `ring_len` positions since the last reset (tracked
-    /// by `high_water`, which never regresses on rewind), so a rewind is
-    /// refused when any sliding layer would need a position older than its
-    /// retained ring (`high_water - ring_len > pos - (window - 1)`). On success
-    /// `pos` is updated; later stores overwrite the rewound ring rows.
     /// Validate a rewind to `pos` without mutating the state.
     pub fn check_rewind(&self, pos: usize) -> Result<(), EngineError> {
         let current = self.pos;

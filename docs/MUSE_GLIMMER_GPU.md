@@ -74,38 +74,61 @@ accounts for:
   KV/slot). Both leave the remaining tail layers plus final norm/head to the
   CPU.
 
+The planner also checks every uploaded storage buffer against the adapter's
+`min(max_buffer_size, max_storage_buffer_binding_size)` limit: the embedding,
+each layer's matrices (including fused Q/K/V and gate/up buffers), per-layer
+KV, and `output.weight` only for the full-GPU candidate. A head or matrix
+buffer that does not fit falls through to a shorter hybrid prefix instead of
+failing after selection (e.g. between the ~715 MiB embedding and ~1.10 GB Q6_K
+head, 51/52 layers is selected rather than 52/52).
+
 `--vram-budget-mib` validates positive/non-overflowing values, rejects a
 budget that cannot fit even one GPU layer with a breakdown naming weights, aux,
 KV and scratch (and suggests lowering `--ctx-size`, `--max-slots`,
 `--gpu-layers`, or raising the budget / using `--device cpu`), and checks every
 storage buffer (matrix, KV layer, activation, aux, arena) against
 `max_buffer_size` / `max_storage_buffer_binding_size` before allocation.
-Allocations run inside wgpu validation/out-of-memory error scopes; VRAM
-exhaustion surfaces as a clean `EngineError` naming the layer/context/budget,
-never an uncaptured-error panic.
+
+The 14,336 MiB default assumes a 16 GB card. On `--device auto` with no
+explicit `--vram-budget-mib`, if an automatic plan (`all`/`auto`) hits a wgpu
+out-of-memory error during shared allocation, the loader drops the failed
+context and retries with a halved GPU prefix until it fits. An OOM that still
+remains (or one with an explicit layer count/budget) returns a clean
+card-mismatch `EngineError` stating that the default budget assumes a 16 GB
+card and that raising `--vram-budget-mib` cannot fix an allocation failure.
+
+All shared allocations, per-slot runner allocations/bind groups, and every
+forward encode + uniform `write_buffer` + `queue.submit` run inside wgpu
+validation/out-of-memory error scopes (RAII `DeviceErrorScopes`); VRAM
+exhaustion or validation failures surface as clean `EngineError`s naming the
+phase/layer/context, never an uncaptured-error panic.
 
 ## Options and validation
 
 `Engine::load` / `loki run` / `loki serve`:
 
 - `--device cpu`, or `--gpu-layers 0`: unchanged CPU runner, backend label
-  `cpu (muse-glimmer)`; output bytes/CPU behavior are unchanged. GPU-only
-  flags (explicit GPU layers, auto planning, `--vram-budget-mib`) are rejected
-  on this CPU-only path.
+  `cpu (muse-glimmer)`; output bytes/CPU behavior are unchanged. On this
+  CPU-only path `--gpu-layers fixed N>0`, `--gpu-layers auto` and
+  `--vram-budget-mib` are rejected; `--gpu-layers all` is the default-compatible
+  no-op and stays accepted (so `--device cpu --gpu-layers all` runs CPU).
 - `--device auto` (CLI default): selects the wgpu runner when an adapter is
   available. CPU fallback happens **only** when adapter probing/creation is
   unavailable (no matching adapter, `LOKI_GPU_ADAPTER` excludes all adapters,
   or the `gpu` feature is not compiled in), with label
   `cpu (muse-glimmer; auto: no GPU adapter available)` (or
   `...auto: GPU unavailable: <error>`). Budget, layer-count, OOM and feature
-  errors are returned as errors rather than silently running CPU.
+  errors are returned as errors rather than silently running CPU (except the
+  no-explicit-budget automatic-plan OOM prefix retry described above).
 - `--device gpu`: requires the wgpu runner and reports initialization errors.
-- `--gpu-layers all` (default) and `--gpu-layers auto`: run the automatic
-  planner and execute the largest GPU prefix `1..=n_layer` that fits the VRAM
-  budget and per-layer KV buffer limit; if all layers fit, this is **full GPU**
+- `--gpu-layers all` (the omitted CLI/`EngineOptions` default) and
+  `--gpu-layers auto`: for muse-glimmer both are the same automatic planner,
+  executed the largest GPU prefix `1..=n_layer` that fits the VRAM budget and
+  per-buffer storage limits; if all layers fit, this is **full GPU**
   (`gpu (muse-glimmer, ...)`), otherwise **hybrid**
-  (`hybrid (muse-glimmer, ...)`). A 0-layer plan is an error suggesting
-  `--device cpu`/`--gpu-layers 0`/a larger budget.
+  (`hybrid (muse-glimmer, ...)`). The CLI help states this explicitly; use an
+  explicit `--gpu-layers N` to force a specific prefix/full GPU. A 0-layer plan
+  is an error suggesting `--device cpu`/`--gpu-layers 0`/a larger budget.
 - `--gpu-layers N` (`1..=n_layer`): explicit **prefix hybrid** — GPU runs
   layers `0..N-1`, CPU tail runs `N..n_layer` plus final norm/head. `N =
   n_layer` is full GPU; `N > n_layer` (or `0`, handled as CPU) is rejected
@@ -137,8 +160,11 @@ never an uncaptured-error panic.
   `kv_bytes_gpu_total` (GPU KV × slots), `kv_bytes_cpu`,
   `kv_bytes_total_per_slot`, `scratch_vram_bytes_per_slot`, `aux_bytes`,
   `configured_capacity`, `vram_budget_mib`, `embedding_on_gpu`,
-  `output_head_on_gpu`, `gpu_ops`, `cpu_ops`). Serve `/props` includes the
-  `muse_glimmer` summary (including `gpu` layout when active);
+  `output_head_on_gpu`, `gpu_ops`, `cpu_ops`). `ModelInfo.offload` stays
+  `None` for muse-glimmer (the dedicated planner/summary is the single source
+  of truth; no generic advisory TierPlan is synthesized) and
+  `RunnerBackend::gpu_layers` reports the actual GPU prefix. Serve `/props`
+  includes the `muse_glimmer` summary (including `gpu` layout when active);
   `kv_type = "f32"`. `Engine::kv_cache_bytes_at(capacity, _)` returns the exact
   per-slot KV bytes (GPU prefix KV + CPU tail KV for hybrid, matching the CPU
   formula and allocations; GPU total scales with `slots` in the planner and
@@ -154,6 +180,12 @@ never an uncaptured-error panic.
   uniform arena and KV/scratch buffers are per-slot, so concurrent slots do not
   share mutable GPU state. Bind groups are dropped with their slot runner so
   private buffers are released.
+- **Bounded weight upload**: `queue.write_buffer` staging in wgpu 0.20 is held
+  until the next `queue.submit`; the loader flushes an empty
+  `queue.submit(None)` every 256 MiB and at build end/error-drop, and writes
+  fused matrices tensor-by-tensor into their row ranges. Transient staging is
+  therefore bounded to ~256 MiB + one tensor rather than the full ~12.65-15.2
+  GiB model.
 - **Dispatch encoding**: one compute pass per token (for the GPU-owned layers)
   with all dispatches encoded into a single command encoder and one
   `queue.submit`. Per-dispatch parameters are packed into a dynamic-offset
@@ -167,8 +199,10 @@ never an uncaptured-error panic.
   lane per 256-value block), decode IQ4_XS with a workgroup shared lookup table
   for the 16 `iq4nl` values, and fuse Q/K/V and gate/up buffers when storage
   types match. Parallel reduction/summation order differs from CPU; synthetic
-  parity measures ≤ ~2e-6 max absolute logit difference on quantized fixtures
-  and ~6e-7 on F32 fixtures (greedy tokens identical).
+  parity tests assert `< 1e-4` max absolute logit difference (measured
+  ~5.9e-7 F32, ~2.2e-6 quantized cycling fixture, ~7.2e-7 mixed-type,
+  ~1.7e-7 F32 odd-row, ~0.9-1.0e-6 multi-block quantized odd-row; greedy
+  tokens identical).
 - **Rewind/reset**: GPU metadata tracks `pos` and a high-water mark that never
   regresses on rewind; sliding ring retention refusal matches the CPU rule and
   leaves position unchanged. Hybrid rewind checks both GPU prefix and CPU tail
@@ -183,23 +217,43 @@ All synthetic GPU tests skip cleanly with an explicit `skipping ...` line when
 no adapter is present (never failing):
 
 - `gpu_f32_tiny_parity_engine_multislot_and_options`: F32 tiny model GPU full
-  vs CPU parity (max diff ~6e-7; identical argmax/greedy), deterministic
-  `prefill_batch`/reset, hybrid splits 1..7 matching CPU with exact GPU+CPU KV
-  formula, Engine hybrid/full/auto/CPU integration and `ModelInfo.muse_glimmer`
-  layout assertions, two concurrent slots sharing one GPU context, and
-  budget/layer-count negative validation.
+  vs CPU parity (max diff ~5.9e-7, asserted `< 1e-4`; identical argmax/greedy),
+  deterministic `prefill_batch`/reset, hybrid splits 1..7 matching CPU
+  (`< 1e-4`) with exact GPU+CPU KV formula, Engine hybrid/full/auto/CPU
+  integration and `ModelInfo.muse_glimmer` layout assertions (`offload =
+  None`), two concurrent slots sharing one GPU context, and budget/layer-count
+  negative validation.
 - `gpu_f32_tiny_ring_wrap_rewind_full_and_hybrid`: 80-token sliding-ring wrap,
   refused far rewind boundaries, retained rewind bit-exact replay for both
   full GPU and hybrid split, plus Engine prompt-cache far-rewind full-prefill
   fallback vs a fresh engine.
 - `gpu_quantized_synthetic_parity_all_kernels`: synthetic quantized model
   using IQ4_XS/Q5_K/Q6_K/F32 matrices across layers (fused and mixed non-fused
-  QKV/gate-up paths), GPU-vs-CPU parity (max diff ~2e-6), determinism and
-  hybrid splits; embedding/head kernel type matrix over all four storage types
-  (F32/IQ4_XS/Q5_K/Q6_K) with ≤~1e-6 logit diff.
+  QKV/gate-up paths), GPU-vs-CPU parity (max diff ~2.2e-6, asserted `< 1e-4`),
+  determinism and hybrid splits; embedding/head kernel type matrix over all
+  four storage types (F32/IQ4_XS/Q5_K/Q6_K) with ~3.6e-7-9.5e-7 logit diff.
+- `gpu_f32_odd_rows_and_ffn_tail_parity` and
+  `gpu_quantized_multiblock_odd_rows_embed_head_parity`: vocab 65 odd rows and
+  FFN 49 odd rows on F32, and hidden 512 multi-block quantized embeddings
+  (IQ4_XS/Q5_K/Q6_K) + Q6_K two-block/65-row head; full GPU and hybrid vs CPU
+  parity asserted `< 1e-4` (measured ~1.7e-7 F32, ~0.9-1.0e-6 quantized).
+- `gpu_planner_matrix_and_head_buffer_limits`: pure planner test (no adapter
+  needed) on a 2048-vocab fixture with an artificial 400 KB buffer limit:
+  the ~430 KB `output.weight` head fails the 4/4 candidate and the planner
+  returns 3/4; a 100 KB limit returns 0; a 150 KB limit on the 64-vocab fixture
+  stops the prefix at layer 0 because layer 1's fused Q5_K gate/up (~180 KB)
+  exceeds the limit.
+- `gpu_synthetic_all_alias_plans_hybrid_and_offload_none`: `--gpu-layers all`
+  (`GpuLayers::All`) with a 3 MiB budget on the tiny quantized model plans a
+  1/4-layer hybrid and reports `ModelInfo.offload = None`.
 - `gpu_synthetic_budget_layer_and_type_validation`: zero/too-small budgets,
   layer/split bounds, and rejection of unsupported Q8_0 GPU matrices (clean
   `UnsupportedFeature`).
+- Library unit tests `muse_glimmer::gpu::tests::{
+  error_scopes_capture_validation_errors_and_clean_ops,
+  oom_message_is_card_mismatch_and_retry_halves_prefix }`: the error-scope
+  helper captures an invalid copy submission cleanly, and the OOM message /
+  retry schedule (`50→25→12→6→3→1`) enforce the card-mismatch contract.
 - `props_reports_muse_glimmer_summary_and_gpu_layout` (`loki-serve`): `/props`
   exposes the `muse_glimmer` geometry summary on CPU and the `gpu` layout
   (`hybrid`, layer split, slots, `kv_type = f32`) on the GPU path.
@@ -210,7 +264,9 @@ no adapter is present (never failing):
   sequence `[200007, 200022, 140680, 328, 76976, 200023, 65811]` (`" Paris"`,
   stop at EOT), warm/cached rerun determinism, decoded text contains `Paris`,
   exact ctx-512 KV accounting, and optionally the 166-token chat golden
-  `[328, 19669, 200023, 2991, 1657, 328, 3168, 38]` (finish Length).
+  `[328, 19669, 200023, 2991, 1657, 328, 3168, 38]` (finish Length). The
+  `muse_glimmer` integration test file now runs 21 tests (17 original + 4 new
+  synthetic tests above).
 
 ## Measured performance (RTX 4080 16 GB, Vulkan, Windows 11, release)
 
@@ -222,11 +278,20 @@ artifact (15,218,454,464 bytes), context 512, greedy, one slot.
 
 | Run (single-run labels) | CPU baseline | GPU/hybrid | Output |
 |---|---|---|---|
-| Default budget 14,336 MiB: **50/52 GPU layers** (12.65 GiB weights, 50.0 MiB KV/slot, ~0.54 MiB scratch/slot); load | load ~0.4-0.6 s (CPU runner) | load **8.8-18.1 s** (upload + pipeline compile; varies with shared-machine load) | exact raw France tokens |
-| Raw France 15-token prompt + 8 greedy, first run (**cold** after load, shared GPU) | prompt 6.4-10.0 s / decode 2.3-4.7 s (1.5-3.0 tok/s decode in those runs) | prompt **2.91-3.78 s** (**4.0-5.1 tok/s**), decode **0.568-0.593 s** (**11.8-12.3 tok/s**) | `Paris`, stop |
-| Same request **warm** cached rerun | — | total 0.66-1.01 s (prompt 0.083-0.109 s; decode 0.575-0.901 s = **7.8-12.2 tok/s**; one contended 7.8 run) | identical tokens |
-| 166-token chat prompt + 8 greedy (optional chat golden) | earlier recorded CPU: 63.94 s first run / 2.89 s cached (3.17 tok/s decode stat) | prompt **9.44-9.85 s** (**16.9-17.6 tok/s**), decode **0.546-0.575 s** (**13.9-14.7 tok/s**) | chat golden tokens, Length |
+| Default budget 14,336 MiB: **50/52 GPU layers** (12.65 GiB weights, 50.0 MiB KV/slot, ~0.54 MiB scratch/slot); load | load ~0.4-0.6 s (CPU runner; latest 0.38 s) | load **8.8-18.1 s** (latest 12.85 s; upload + pipeline compile, varies with shared-machine load) | exact raw France tokens |
+| Raw France 15-token prompt + 8 greedy, first run (**cold** after load, shared GPU) | prompt 6.4-10.0 s (latest 6.65 s = 2.3 tok/s) / decode 2.3-4.7 s (1.5-3.0 tok/s decode in those runs; latest 2.46 s = 2.85 tok/s) | prompt **1.14-3.78 s** (**2.7-13.1 tok/s**), decode **0.568-0.595 s** (**11.8-12.3 tok/s**) | `Paris`, stop |
+| Same request **warm** cached rerun | — | total 0.63-1.01 s (prompt 0.081-0.109 s; decode 0.550-0.901 s = **7.8-12.7 tok/s**; one contended 7.8 run) | identical tokens |
+| 166-token chat prompt + 8 greedy (optional chat golden) | earlier recorded CPU: 63.94 s first run / 2.89 s cached (3.17 tok/s decode stat) | prompt **9.44-10.22 s** (**16.2-17.6 tok/s**), decode **0.546-0.625 s** (**12.8-14.7 tok/s**) | chat golden tokens, Length |
 | `--vram-budget-mib 12288`: **42/52 GPU layers** (10.73 GiB weights, 42 MiB KV/slot) | prompt 5.49-9.97 s, decode 3.0-3.7 tok/s | load 6.0-8.8 s; raw France first run decode **8.3-9.2 tok/s** (prompt 1.4-4.8 s warm-ish/3.6 s cold), chat prompt ~6-10 tok/s (contended runs), decode **9.1-9.4 tok/s** | same exact tokens |
+
+Latest single-run after the audit fixes (release `muse_glimmer` test binary on
+the same shared machine, env `LOKI_MUSE_GLIMMER_CHAT_GREEDY=1`, 21/21 tests):
+CPU load 0.38 s, raw France prompt 6.65 s (2.3 tok/s) / decode 2.46 s (2.85
+tok/s); GPU/hybrid load **12.85 s** (50/52 layers), raw France first cold run
+total 1.74 s (prompt 1.14 s = 13.1 tok/s, decode 0.595 s = **11.77 tok/s**),
+warm cached rerun 631 ms (prompt 80.7 ms, decode 550.5 ms = **12.72 tok/s**),
+166-token chat prompt 10.22 s (16.2 tok/s) / decode 625 ms (**12.79 tok/s**),
+with identical CPU/GPU greedy tokens.
 
 Honest reading / roofline:
 
@@ -250,7 +315,7 @@ Honest reading / roofline:
   ~12-17 tok/s in these single runs, full GPU on ≥24 GB cards expected
   modestly higher but unmeasured here.
 - Prompt prefill is sequential per token (no batched GEMM yet): 166-token chat
-  prompt ran 9.85 s (16.9 tok/s) vs CPU 63.94 s first run, with high variance
+  prompt ran 9.44-10.22 s (16.2-17.6 tok/s) vs CPU 63.94 s first run, with high variance
   (one contended chat prompt run took 26.8 s). Decode tokens match CPU exactly
   on the real checkpoint (recorded raw France and chat golden).
 

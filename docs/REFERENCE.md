@@ -756,16 +756,25 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   tail-layer KV and the unchanged CPU tail/final head. The automatic planner accounts padded
   weights + aux + KV for all slots + per-slot scratch with 10% headroom (default 14,336 MiB for
   Muse-Glimmer; real IQ4_XS artifact selects 50/52 layers ≈12.65 GiB weights on a 16 GB card;
-  `--vram-budget-mib 12288` selects 42/52), validates adapter buffer limits and reports a clean
-  `EngineError` on budget/OOM failures; CPU fallback for `--device auto` happens only on adapter
-  unavailability. `ModelInfo.muse_glimmer.gpu` reports the `gpu`/`hybrid` layout (`kv_bytes_gpu`
+  `--vram-budget-mib 12288` selects 42/52), checks per-buffer adapter limits for the embedding,
+  per-layer/fused matrices and the full-GPU head (falling back to a shorter prefix when the head
+  does not fit), flushes wgpu weight-upload staging every 256 MiB, and reports a clean
+  `EngineError` on budget/OOM failures via validation/OOM error scopes around shared, per-slot
+  and forward GPU work (omitted-budget `Device::Auto` automatic-plan OOM retries with a halved
+  prefix; persistent OOM names the 16 GB-card default mismatch); CPU fallback for `--device auto`
+  happens only on adapter unavailability. `ModelInfo.muse_glimmer.gpu` reports the `gpu`/`hybrid` layout (`kv_bytes_gpu`
   per slot, `kv_bytes_gpu_total` × slots, `kv_bytes_cpu`, scratch/aux, budget, ops) and serve
   `/props` includes it; `kv_cache_bytes_at` matches the exact GPU+CPU per-slot allocations.
+  `ModelInfo.offload` stays `None` for Muse and `RunnerBackend::gpu_layers` reports the actual
+  GPU prefix; `--gpu-layers all`/omitted/`auto` all use the Muse planner (`all` is the
+  default-compatible CPU no-op), while explicit `N` forces a prefix/full GPU.
   `loki info`/`tokenize` use the CPU validation probe (GPU flags cleared, no GPU layout);
   `loki-cli` removed `muse-glimmer` from the explicit `--gpu-layers` CPU-only guard (only
-  `minimaxm31_sakura`, `glm5-next`, `deepseek_v41` remain). Synthetic F32/quantized parity is
-  ≤~6e-6; real RTX 4080 release runs (single runs, ctx 512) measured hybrid 50/52 layers decode
-  ~11.8-12.3 tok/s cold / ~7.8-12.2 tok/s warm cached rerun, chat prompt 16.9-17.6 tok/s, exact
+  `minimaxm31_sakura`, `glm5-next`, `deepseek_v41` remain). Synthetic F32/quantized parity tests
+  assert `< 1e-4` (measured ~5.9e-7 F32 / ~2.2e-6 quantized; odd-row vocab-65/FFN-49 and
+  hidden-512 multi-block quantized embed/head fixtures; planner matrix/head buffer-limit test;
+  error-scope and card-mismatch OOM unit tests); real RTX 4080 release runs (single runs, ctx 512) measured hybrid 50/52 layers decode
+  ~11.8-12.3 tok/s cold / ~7.8-12.7 tok/s warm cached rerun, chat prompt 16.2-17.6 tok/s, exact
   CPU/GPU greedy tokens; see [docs/MUSE_GLIMMER_GPU.md](MUSE_GLIMMER_GPU.md). The `llama4` pre-tokenizer, BOS-literal dedup, EOS
   200001 + EOT 200008 stops (EOM 200007 is not a stop), and a native renderer for the embedded
   Muse-Glimmer chat template (reasoning strength 8/32/256/512 with `minimal`/`max` aliases,
@@ -2280,15 +2289,16 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (**1045 unit/integration tests + 2 loki-io doctests = 1047 passing test cases; 2 ignored
-helpers; RTX 4080 zero GPU adapter skips; 150 GPU/env no-adapter skip lines with real-model env vars
+Unit tests (**1051 unit/integration tests + 2 loki-io doctests = 1053 passing test cases; 2 ignored
+helpers; RTX 4080 zero GPU adapter skips; 154 GPU/env no-adapter skip lines with real-model env vars
 unset** - split GGUF + multi-format + MiniMax-M3 + MiMo2 CPU/GPU + GLM5-next + DeepSeek-V4.1 + Muse-Glimmer CPU/GPU + Qwen4exp CPU/GPU counts:
 `loki-formats` 101 [24 lib unit tests + 4 `convert` + 16 `hf_mapping` + 11 `inspect` + 11
 `legacy_v3` + 9 `legacy_v3_deepseek` + 9 `safetensors` + 7 `split_gguf` + 10 `torch_bin`],
-`loki-cli` 27 [18 lib + 9 `formats_cli`], `loki-engine` 657 passed + 1 ignored [539 lib passed +
-1 ignored helper (incl. GLM/DeepSeek/Muse/Qwen4 GPU unit tests, fullstack offload planner/host LRU/disk prefetch ring/expert-tier tests, and env-gated real-weight parity tests), 14
+`loki-cli` 27 [18 lib + 9 `formats_cli`], `loki-engine` 663 passed + 1 ignored [536 lib passed +
+1 ignored helper (incl. GLM/DeepSeek/Muse/Qwen4 GPU unit tests, Muse error-scope/OOM unit tests,
+fullstack offload planner/host LRU/disk prefetch ring/expert-tier tests, and env-gated real-weight parity tests), 14
 `deepseek_v41`, 16 `formats`, 6 `glm5_next`, 6 `glm5_next_config`, 9 `glm5_next_ops`, 5
-`glm5_next_real`, 27 `mimo2`, 10 `minimaxm3`, 17 `muse_glimmer`, 13 `qwen4exp`], `loki-gguf` 101
+`glm5_next_real`, 27 `mimo2`, 10 `minimaxm3`, 21 `muse_glimmer`, 13 `qwen4exp`], `loki-gguf` 101
 passed + 1 ignored helper [89 lib + 1 `simd_env` + 11 `split`], `loki-tokenizer` 16 [13 lib + 3
 `llama4_pre`], `loki-registry` 4, `loki-serve` 65, `loki-io` 74 + 2 doctests): the following historical baseline summary records the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,
 parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512

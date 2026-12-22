@@ -187,7 +187,7 @@ fn str_array(items: &[&str]) -> GgufValue {
     }
 }
 
-fn tiny_tokens() -> Vec<String> {
+fn tiny_tokens(n_vocab: usize) -> Vec<String> {
     let mut tokens: Vec<String> = vec![
         "<|begin_of_text|>".into(),
         "<|end_of_text|>".into(),
@@ -196,7 +196,8 @@ fn tiny_tokens() -> Vec<String> {
         "<|start|>".into(),
         "<|message|>".into(),
     ];
-    for i in tokens.len()..64 {
+    assert!(n_vocab >= tokens.len(), "tiny fixture vocab too small");
+    for i in tokens.len()..n_vocab {
         tokens.push(format!("tok{i}"));
     }
     tokens
@@ -269,7 +270,7 @@ fn add_tiny_metadata(b: &mut GgufBuilder, spec: &TinySpec) {
     );
     add("tokenizer.ggml.model", GgufValue::String("gpt2".into()));
     add("tokenizer.ggml.pre", GgufValue::String("llama4".into()));
-    let tokens = tiny_tokens();
+    let tokens = tiny_tokens(spec.n_vocab);
     add(
         "tokenizer.ggml.tokens",
         str_array(&tokens.iter().map(String::as_str).collect::<Vec<_>>()),
@@ -1251,6 +1252,10 @@ fn engine_load_options_generation_and_prompt_cache_fallback() {
     assert_eq!(summary.sliding_window, 4);
     assert_eq!(summary.context_length, 128);
     assert!(info.qwen4exp.is_none());
+    assert!(
+        info.offload.is_none(),
+        "muse-glimmer uses its own planner; no generic advisory offload plan"
+    );
 
     // Stop ids: EOS 1 and EOT 3 registered; EOM 2 must not stop generation.
     let eos_ids = engine.tokenizer().eos_token_ids();
@@ -1350,7 +1355,9 @@ fn engine_load_options_generation_and_prompt_cache_fallback() {
     }
     // Device::Auto with the default implicit All gpu-layers selects the GPU
     // runner when an adapter is present and falls back to CPU only when no
-    // adapter is available.
+    // adapter is available. On muse-glimmer All/omitted/Auto all use the VRAM
+    // planner.
+    assert_eq!(base.gpu_layers, GpuLayers::All);
     let mut auto = base.clone();
     auto.device = Device::Auto;
     auto.gpu_layers = GpuLayers::All;
@@ -1479,7 +1486,7 @@ fn gpu_f32_tiny_parity_engine_multislot_and_options() {
         assert!(gpu_row.iter().all(|v| v.is_finite()));
     }
     eprintln!("muse tiny GPU F32 max abs logit diff vs CPU: {max_diff:e}");
-    assert!(max_diff < 5e-3, "tiny GPU F32 parity diff {max_diff}");
+    assert!(max_diff < 1e-4, "tiny GPU F32 parity diff {max_diff}");
 
     // GPU prefill_batch, reset and repeated runs are bitwise deterministic.
     gpu.reset();
@@ -1520,7 +1527,7 @@ fn gpu_f32_tiny_parity_engine_multislot_and_options() {
         let got = hybrid.prefill_batch(&prompt, 0, true).unwrap().unwrap();
         let d = max_abs_diff(&got, last_cpu);
         assert!(
-            d < 5e-3,
+            d < 1e-4,
             "hybrid split {split} max abs diff {d} (argmax {} vs {})",
             argmax(&got),
             argmax(last_cpu)
@@ -1544,6 +1551,10 @@ fn gpu_f32_tiny_parity_engine_multislot_and_options() {
     )
     .expect("load hybrid engine");
     let hinfo = hybrid_engine.info();
+    assert!(
+        hinfo.offload.is_none(),
+        "Muse hybrid layout is reported by muse_glimmer.gpu, not generic offload"
+    );
     assert!(
         hinfo.backend.starts_with("hybrid (muse-glimmer,"),
         "{}",
@@ -1609,6 +1620,7 @@ fn gpu_f32_tiny_parity_engine_multislot_and_options() {
     )
     .expect("load full GPU engine");
     let finfo = full_engine.info();
+    assert!(finfo.offload.is_none());
     assert!(
         finfo.backend.starts_with("gpu (muse-glimmer,"),
         "{}",
@@ -1646,6 +1658,7 @@ fn gpu_f32_tiny_parity_engine_multislot_and_options() {
         .as_ref()
         .and_then(|s| s.gpu.as_ref())
         .expect("auto GPU summary");
+    assert!(auto_engine.info().offload.is_none());
     assert_eq!(
         asum.gpu_layers, spec.n_layer,
         "tiny model fits fully in default budget"
@@ -1662,6 +1675,7 @@ fn gpu_f32_tiny_parity_engine_multislot_and_options() {
     )
     .expect("load CPU engine");
     assert_eq!(cpu_engine.info().backend, "cpu (muse-glimmer)");
+    assert!(cpu_engine.info().offload.is_none());
     assert!(cpu_engine
         .info()
         .muse_glimmer
@@ -1857,7 +1871,7 @@ fn gpu_quantized_synthetic_parity_all_kernels() {
         last_gpu = got;
     }
     eprintln!("muse quantized GPU vs CPU max abs logit diff: {max_diff:e}");
-    assert!(max_diff < 5e-2, "quantized GPU vs CPU max diff {max_diff}");
+    assert!(max_diff < 1e-4, "quantized GPU vs CPU max diff {max_diff}");
     gpu.reset();
     let batch = gpu.prefill_batch(&tokens, 0, true).unwrap().unwrap();
     assert_eq!(
@@ -1882,7 +1896,7 @@ fn gpu_quantized_synthetic_parity_all_kernels() {
                 .expect("quantized hybrid runner");
         let got = hybrid.prefill_batch(&tokens, 0, true).unwrap().unwrap();
         let d = max_abs_diff(&got, cpu_steps.last().unwrap());
-        assert!(d < 5e-2, "quantized hybrid split {split} max abs diff {d}");
+        assert!(d < 1e-4, "quantized hybrid split {split} max abs diff {d}");
         assert_eq!(
             argmax(&got),
             argmax(cpu_steps.last().unwrap()),
@@ -1938,7 +1952,7 @@ fn gpu_quantized_synthetic_parity_all_kernels() {
         assert_eq!(argmax(&c), argmax(&g), "mixed-type pos {pos}");
     }
     eprintln!("muse mixed-type GPU vs CPU max logit diff: {mixed_max:e}");
-    assert!(mixed_max < 5e-2, "mixed-type diff {mixed_max}");
+    assert!(mixed_max < 1e-4, "mixed-type diff {mixed_max}");
 
     // Embedding + head type matrix: every supported storage type for the
     // embedding lookup and untied output head kernels.
@@ -1991,7 +2005,7 @@ fn gpu_quantized_synthetic_parity_all_kernels() {
             );
         }
         eprintln!("muse embed {embed_ty:?} head {head_ty:?} max logit diff: {max_d:e}");
-        assert!(max_d < 5e-2, "{embed_ty:?}/{head_ty:?} diff {max_d}");
+        assert!(max_d < 1e-4, "{embed_ty:?}/{head_ty:?} diff {max_d}");
     }
 }
 
@@ -2050,6 +2064,246 @@ fn gpu_synthetic_budget_layer_and_type_validation() {
             );
             assert!(e.to_string().contains("Q8_0"), "{e}");
         }
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_planner_matrix_and_head_buffer_limits() {
+    use loki_engine::muse_glimmer::gpu::plan_layers;
+
+    // 2048-vocab fixture: the Q6_K untied head (~430 KB) is larger than the
+    // 400 KB artificial buffer limit while the IQ4_XS embedding (~278 KB) and
+    // every per-layer matrix (<220 KB) fit, so full 4-layer GPU must fall back
+    // to a 3-layer hybrid prefix instead of failing later in shared.new.
+    let head_spec = TinySpec {
+        name: "tiny-muse-glimmer-planner-head",
+        n_vocab: 2048,
+        n_embd: 256,
+        n_ff: 512,
+        n_layer: 4,
+        n_head: 2,
+        n_head_kv: 1,
+        head_dim: 128,
+        context_length: 128,
+        sliding_window: 4,
+        sliding: vec![true, true, true, false],
+    };
+    let head_bytes = quant_gguf_bytes_with(
+        &head_spec,
+        GgmlType::IQ4_XS,
+        GgmlType::Q6_K,
+        |_name, layer| match layer % 3 {
+            0 => GgmlType::IQ4_XS,
+            1 => GgmlType::Q5_K,
+            _ => GgmlType::Q6_K,
+        },
+    );
+    let head_gguf = GgufFile::from_bytes(head_bytes).unwrap();
+    let head_cfg = MuseGlimmerConfig::from_gguf(&head_gguf).unwrap();
+    let embed_len = head_gguf.tensor("token_embd.weight").unwrap().byte_len;
+    let output_len = head_gguf.tensor("output.weight").unwrap().byte_len;
+    assert!(
+        embed_len > 270_000 && embed_len < 400_000,
+        "embed len {embed_len}"
+    );
+    assert!(
+        output_len > 430_000 && output_len < 500_000,
+        "head len {output_len}"
+    );
+    assert_eq!(
+        plan_layers(&head_gguf, &head_cfg, 16, 1, 1024, u64::MAX).unwrap(),
+        4
+    );
+    assert_eq!(
+        plan_layers(&head_gguf, &head_cfg, 16, 1, 1024, 400_000).unwrap(),
+        3,
+        "head buffer above limit must fall back to a 3-layer hybrid prefix"
+    );
+    assert_eq!(
+        plan_layers(&head_gguf, &head_cfg, 16, 1, 1024, 100_000).unwrap(),
+        0,
+        "embedding buffer above limit cannot fit any GPU prefix"
+    );
+
+    // Per-layer/fused matrix limit: layer 0 (IQ4_XS, fused gate+up ~139 KB)
+    // fits 150 KB, layer 1 (Q5_K, fused gate+up ~180 KB) does not.
+    let spec = quant_spec();
+    let bytes = quant_gguf_bytes(&spec);
+    let gguf = GgufFile::from_bytes(bytes).unwrap();
+    let cfg = MuseGlimmerConfig::from_gguf(&gguf).unwrap();
+    assert_eq!(
+        plan_layers(&gguf, &cfg, 16, 1, 1024, u64::MAX).unwrap(),
+        spec.n_layer
+    );
+    assert_eq!(
+        plan_layers(&gguf, &cfg, 16, 1, 1024, 150_000).unwrap(),
+        1,
+        "fused per-layer matrix above limit must stop the prefix at layer 0"
+    );
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_synthetic_all_alias_plans_hybrid_and_offload_none() {
+    // muse-glimmer treats --gpu-layers all/omitted/auto as the VRAM planner:
+    // with a 3 MiB budget the tiny quantized model fits exactly one GPU layer
+    // (2 MiB scratch reserve + one layer) and runs as a hybrid.
+    let spec = quant_spec();
+    let bytes = quant_gguf_bytes(&spec);
+    let file = temp_gguf(&bytes, "gpu-all-alias");
+    let engine = match Engine::load(
+        &file.path,
+        EngineOptions {
+            context_size: Some(16),
+            device: Device::Gpu,
+            gpu_layers: GpuLayers::All,
+            vram_budget_mib: Some(3),
+            prompt_cache: false,
+            ..EngineOptions::default()
+        },
+    ) {
+        Ok(engine) => engine,
+        Err(e) if is_gpu_unavailable(&e) => {
+            eprintln!("skipping gpu_synthetic_all_alias_plans_hybrid_and_offload_none: {e}");
+            return;
+        }
+        Err(e) => panic!("3 MiB planner load failed: {e}"),
+    };
+    let info = engine.info();
+    assert!(
+        info.offload.is_none(),
+        "Muse-Glimmer ModelInfo.offload must stay None"
+    );
+    assert!(
+        info.backend.starts_with("hybrid (muse-glimmer,"),
+        "all must plan the largest fitting prefix: {}",
+        info.backend
+    );
+    let summary = info
+        .muse_glimmer
+        .as_ref()
+        .and_then(|s| s.gpu.as_ref())
+        .expect("hybrid GPU summary");
+    assert_eq!(summary.backend, "hybrid");
+    assert_eq!(summary.gpu_layers, 1);
+    assert_eq!(summary.cpu_layers, spec.n_layer - 1);
+    assert_eq!(summary.vram_budget_mib, 3);
+    assert!(!summary.output_head_on_gpu);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_f32_odd_rows_and_ffn_tail_parity() {
+    // vocab 65 (odd embed/head rows) and n_ff 49 (odd FFN gate/up rows) cover
+    // the row-tail guards in the 8-row-per-workgroup kernels.
+    let spec = TinySpec {
+        name: "tiny-muse-glimmer-odd",
+        n_vocab: 65,
+        n_embd: 32,
+        n_ff: 49,
+        n_layer: 2,
+        n_head: 4,
+        n_head_kv: 2,
+        head_dim: 8,
+        context_length: 64,
+        sliding_window: 4,
+        sliding: vec![true, false],
+    };
+    let gguf = Arc::new(tiny_gguf(&spec));
+    let cfg = MuseGlimmerConfig::from_gguf(&gguf).unwrap();
+    let mut gpu =
+        match MuseGlimmerGpuRunner::new(Arc::clone(&gguf), cfg.clone(), 32, spec.n_layer, None) {
+            Ok(r) => r,
+            Err(e) if is_gpu_unavailable(&e) => {
+                eprintln!("skipping gpu_f32_odd_rows_and_ffn_tail_parity: {e}");
+                return;
+            }
+            Err(e) => panic!("odd-row GPU init failed: {e}"),
+        };
+    let tokens = [5u32, 64];
+    let mut cpu = MuseGlimmerRunner::new(Arc::clone(&gguf), cfg.clone(), 32).unwrap();
+    let mut cpu_steps = Vec::new();
+    for (pos, &token) in tokens.iter().enumerate() {
+        cpu_steps.push(cpu.forward_token(token, pos).unwrap().to_vec());
+    }
+    let mut max_diff = 0.0f32;
+    for (pos, &token) in tokens.iter().enumerate() {
+        let got = gpu.forward_token(token, pos).unwrap().to_vec();
+        max_diff = max_diff.max(max_abs_diff(&got, &cpu_steps[pos]));
+        assert_eq!(argmax(&got), argmax(&cpu_steps[pos]), "odd-row pos {pos}");
+    }
+    eprintln!("muse F32 odd-row GPU vs CPU max abs logit diff: {max_diff:e}");
+    assert!(max_diff < 1e-4, "odd-row F32 GPU vs CPU diff {max_diff}");
+
+    let mut hybrid = MuseGlimmerHybridRunner::new(Arc::clone(&gguf), cfg, 32, 1, None)
+        .expect("odd-row hybrid runner");
+    let got = hybrid.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+    let d = max_abs_diff(&got, cpu_steps.last().unwrap());
+    assert!(d < 1e-4, "odd-row hybrid diff {d}");
+    assert_eq!(argmax(&got), argmax(cpu_steps.last().unwrap()));
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_quantized_multiblock_odd_rows_embed_head_parity() {
+    // hidden 512 = two quant blocks per embedding/head row, vocab 65 = odd
+    // row tail, head stored as Q6_K (2 blocks/row x 65 rows).
+    let spec = TinySpec {
+        name: "tiny-muse-glimmer-quant-multiblock-odd",
+        n_vocab: 65,
+        n_embd: 512,
+        n_ff: 512,
+        n_layer: 2,
+        n_head: 2,
+        n_head_kv: 1,
+        head_dim: 128,
+        context_length: 64,
+        sliding_window: 4,
+        sliding: vec![true, false],
+    };
+    let tokens = [5u32, 64];
+    for embed_ty in [GgmlType::IQ4_XS, GgmlType::Q5_K, GgmlType::Q6_K] {
+        let bytes =
+            quant_gguf_bytes_with(&spec, embed_ty, GgmlType::Q6_K, |_name, _layer| embed_ty);
+        let gguf = Arc::new(GgufFile::from_bytes(bytes).unwrap());
+        let cfg = MuseGlimmerConfig::from_gguf(&gguf).unwrap();
+        let mut cpu = MuseGlimmerRunner::new(Arc::clone(&gguf), cfg.clone(), 16).unwrap();
+        let mut cpu_steps = Vec::new();
+        for (pos, &token) in tokens.iter().enumerate() {
+            cpu_steps.push(cpu.forward_token(token, pos).unwrap().to_vec());
+        }
+        let mut gpu =
+            match MuseGlimmerGpuRunner::new(Arc::clone(&gguf), cfg.clone(), 16, spec.n_layer, None)
+            {
+                Ok(r) => r,
+                Err(e) if is_gpu_unavailable(&e) => {
+                    eprintln!("skipping gpu_quantized_multiblock_odd_rows_embed_head_parity: {e}");
+                    return;
+                }
+                Err(e) => panic!("multiblock odd-row GPU init failed: {e}"),
+            };
+        let mut max_diff = 0.0f32;
+        for (pos, &token) in tokens.iter().enumerate() {
+            let got = gpu.forward_token(token, pos).unwrap().to_vec();
+            max_diff = max_diff.max(max_abs_diff(&got, &cpu_steps[pos]));
+            assert_eq!(
+                argmax(&got),
+                argmax(&cpu_steps[pos]),
+                "multiblock {embed_ty:?} pos {pos}"
+            );
+        }
+        eprintln!("muse multiblock embed {embed_ty:?} head Q6_K max logit diff: {max_diff:e}");
+        assert!(
+            max_diff < 1e-4,
+            "multiblock {embed_ty:?}/Q6_K diff {max_diff}"
+        );
+        let mut hybrid = MuseGlimmerHybridRunner::new(Arc::clone(&gguf), cfg, 16, 1, None)
+            .expect("multiblock odd-row hybrid runner");
+        let got = hybrid.prefill_batch(&tokens, 0, true).unwrap().unwrap();
+        let d = max_abs_diff(&got, cpu_steps.last().unwrap());
+        assert!(d < 1e-4, "multiblock {embed_ty:?} hybrid diff {d}");
+        assert_eq!(argmax(&got), argmax(cpu_steps.last().unwrap()));
     }
 }
 

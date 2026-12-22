@@ -185,15 +185,23 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   match), centered/weightless RMSNorm, per-head QK norm, interleaved RoPE on sliding layers
   only, f32 full/sliding-ring GQA attention, sigmoid gate, SwiGLU, post-norm residuals and
   final norm + untied Q6_K head + softcap in WGSL, with an automatic VRAM planner (default
-  14,336 MiB for 16 GB cards, 10% headroom, weights/KV for all slots/scratch; real IQ4_XS
-  artifact selects 50/52 GPU layers ≈12.65 GiB weights) and a **prefix-hybrid** CPU tail that
-  finishes remaining layers + final norm/head with the unchanged CPU kernels. Synthetic F32 and
-  quantized parity ≤~6e-6, hybrid split/ring-rewind/multi-slot/budget tests, serve `/props`
-  `muse_glimmer.gpu` layout and an env-gated real-checkpoint GPU/CPU greedy + speed test are
-  included. Measured on the RTX 4080 release runs (single runs, shared machine, ctx 512):
-  hybrid 50/52 layers load 8.8-18.1 s; raw France greedy first run prompt 2.91-3.78 s / decode
-  0.568-0.593 s (11.8-12.3 tok/s decode; warm cached rerun 7.8-12.2 tok/s) vs CPU ~1.5-3.7
-  tok/s decode; 166-token chat prompt 9.44-9.85 s (16.9-17.6 tok/s), decode 13.9-14.7 tok/s;
+  14,336 MiB for 16 GB cards, 10% headroom, weights/KV for all slots/scratch plus per-buffer
+  adapter-limit checks for embedding, per-layer/fused matrices and the full-GPU head; real
+  IQ4_XS artifact selects 50/52 GPU layers ~12.65 GiB weights) and a **prefix-hybrid** CPU tail
+  that finishes remaining layers + final norm/head with the unchanged CPU kernels. Loads use
+  bounded 256 MiB upload flushes (no multi-GiB write staging); shared, per-slot and forward GPU
+  work runs in validation/OOM error scopes returning clean `EngineError`s, `ModelInfo.offload`
+  stays `None` for Muse, and an omitted-budget `Device::Auto` OOM retries with a halved prefix
+  while a persistent/assigned OOM reports the 16 GB-card mismatch. Synthetic F32 and quantized
+  parity tests assert `< 1e-4` (measured ~5.9e-7 F32 / ~2.2e-6 quantized, including odd-row and
+  multi-block embed/head fixtures), plus hybrid split/ring-rewind/multi-slot/budget/planner
+  tests, serve `/props` `muse_glimmer.gpu` layout and an env-gated real-checkpoint GPU/CPU
+  greedy + speed test. Measured on the RTX 4080 release runs (single runs, shared machine,
+  ctx 512):
+  hybrid 50/52 layers load 8.8-18.1 s (latest 12.85 s); raw France greedy first run prompt
+  1.14-3.78 s (2.7-13.1 tok/s) / decode 0.568-0.595 s (11.8-12.3 tok/s decode; warm cached
+  rerun 7.8-12.7 tok/s) vs CPU ~1.5-3.7 tok/s decode (latest 2.85); 166-token chat prompt
+  9.44-10.22 s (16.2-17.6 tok/s), decode 12.8-14.7 tok/s;
   `--vram-budget-mib 12288` selects 42/52 layers and ran ~8.3-9.4 tok/s decode; honest limits
   and roofline in [`docs/MUSE_GLIMMER_GPU.md`](docs/MUSE_GLIMMER_GPU.md). The `llama4`
   (GPT-4o/o200k) pre-tokenizer, BOS dedup, EOS+`<|eot|>` stops (not `<|eom|>`) and a native
@@ -350,7 +358,7 @@ context, and host load. Full tables and methodology are in [`docs/`](docs/).
 | Qwen4-35B-A3B (`qwen4exp`) CPU, 40 layers, 64-token greedy | **~8.8 tok/s decode · ~7.0 tok/s prefill** (warm OS cache; cold first touch ~1 tok/s) | single slot, f32 state, sequential prefill; MTP deferred; details in [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) |
 | Qwen4-35B-A3B (`qwen4exp`) **wgpu hybrid GPU** (RTX 4080 16 GB, 40 layers), single-session before/after | France warm cache: prefill **~58 tok/s** (597-600 ms, ~32% faster than baseline 874-890 ms), decode **~37 tok/s** (26.6-27.0 ms vs 28.5-30.0 ms baseline); Eiffel 16-token decode **~20.6 tok/s** uncontended (one contended 14.3 tok/s; overlapping/unchanged, miss/upload-bound); France cold cache prefill ~11 tok/s (~10% faster) | dense 2.89 GiB + 8.00 GiB exact expert cache (3731 slots) + 147 MB batched-prefill expert buffer in VRAM, 19.08 GiB routed experts host mmap, 14.08 GB PLE table host RAM; GPU routing/indexer selection with compact index readback; output tokens identical to CPU (16/16); GPU only, no full-GPU claim; run range and shared-GPU caveat in [`docs/QWEN4EXP_GPU.md`](docs/QWEN4EXP_GPU.md) |
 | Muse-Glimmer 1.5 30B (`muse-glimmer`) CPU, ctx 512, release | **Chat 166-token prompt + 8 greedy: 63.94 s first run, 2.89 s cached rerun (3.17 tok/s decode stat) · Raw 15-token prompt: 5.89 s prefill / 1.85 s decode (3.78 tok/s), output `Paris`** | single slot, f32 KV, sequential prefill; ATEM output parser deferred; synthetic HF oracle parity ≤1.8e-6; see [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md) |
-| Muse-Glimmer 1.5 30B (`muse-glimmer`) **wgpu hybrid GPU**, RTX 4080 16 GB, ctx 512, release (single runs, shared machine) | Default 14,336 MiB: **50/52 GPU layers** (12.65 GiB weights, 50 MiB KV/slot), load 8.8-18.1 s; raw France first run prompt **2.91-3.78 s (4.0-5.1 tok/s)** / decode **0.568-0.593 s (11.8-12.3 tok/s)**, warm cached decode 7.8-12.2 tok/s; 166-token chat prompt **9.44-9.85 s (16.9-17.6 tok/s)** / decode 13.9-14.7 tok/s; `--vram-budget-mib 12288`: **42/52 layers**, ~8.3-9.4 tok/s decode | identical greedy tokens to CPU (`Paris`, chat golden); 2-layer CPU tail + final norm/head; sequential prefill (no batched GEMM); CPU baseline 1.5-3.7 tok/s in same runs; full coverage, roofline and single-run caveats in [`docs/MUSE_GLIMMER_GPU.md`](docs/MUSE_GLIMMER_GPU.md) |
+| Muse-Glimmer 1.5 30B (`muse-glimmer`) **wgpu hybrid GPU**, RTX 4080 16 GB, ctx 512, release (single runs, shared machine) | Default 14,336 MiB: **50/52 GPU layers** (12.65 GiB weights, 50 MiB KV/slot), load 8.8-18.1 s (latest 12.85 s); raw France first run prompt **1.14-3.78 s (2.7-13.1 tok/s)** / decode **0.568-0.595 s (11.8-12.3 tok/s)**, warm cached decode 7.8-12.7 tok/s; 166-token chat prompt **9.44-10.22 s (16.2-17.6 tok/s)** / decode 12.8-14.7 tok/s; `--vram-budget-mib 12288`: **42/52 layers**, ~8.3-9.4 tok/s decode | identical greedy tokens to CPU (`Paris`, chat golden); 2-layer CPU tail + final norm/head; sequential prefill (no batched GEMM); CPU baseline 1.5-3.7 tok/s in same runs; full coverage, roofline and single-run caveats in [`docs/MUSE_GLIMMER_GPU.md`](docs/MUSE_GLIMMER_GPU.md) |
 | GLM-5.3-Flash (`glm5-next`) CPU, 45 layers, 137.4 GiB split Q3_K_XL | load **0.26-0.28 s**; raw 1-token prompt forward **6.3-7.3 s** warm (23.8 s one diagnostic); 17-token chat prefill **53.4 s** (3.1 s/token avg), following warm forward ~**0.7-1.4 s**; 19-token R1 chat prompt **81.9 s** cold / **36.3 s** warm prefill and 24-token France prompt **18.4 s** warm (4-token reasoning prefix `The user is asking`) | single slot, f32 recurrent/latent state, sequential prefill, demand-paged split GGUF shards; MTP/GPU deferred; raw `Hi` predicts `[gMASK]` while chat prompts generate `The user is asking`; real-weight parity and single-run measurements in [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md) |
 | `minimaxm31_sakura` (MiniMax-M3.1-Flash) Q3_K_M split (203.5 GB), CPU, 5-token prompt + greedy decode | **13.7 s warm / 60.1 s cold-ish** total; decode **~1.2 tok/s warm (~0.36 tok/s cold-ish)** from 7.7 s/48.9 s prompt | single slot, f16 K/V, raw expert cache disabled (`--moe-expert-cache-mib 0`); ~13.3 GB active reads/token, 203.5 GB disk-bound; first 3 greedy tokens ` a ___ of` match pinned reference runtime; details in [`docs/MINIMAX_M3_CPU.md`](docs/MINIMAX_M3_CPU.md) |
 | MiMo-V2.6-Flash (`mimo2`) 151.6 GB Q3_K_M, RTX 4080 16 GB, 48 GPU layers, ctx 128 | **previous-pass real measurement (checkpoint externally removed before pass 2; not re-measured):** load **3.3-9.5 s**; 21-token chat prompt prefill **15.5-19.8 s warm** (1.1-1.4 tok/s; 33-44 s first-touch); decode **~1.0 tok/s** CLI-reported with `--ignore-eos --max-tokens 5` (warm loop **0.55-0.95 s/token**); CPU baseline recorded **136.9 s cold prefill (~0.15 tok/s) / ~0.2 tok/s** | pass 1: sharded VRAM LRU expert cache (388 slots / 4801 MiB default) + host mmap parallel staging; 48/48 layers GPU, `--gpu-layers auto` and hybrid `--gpu-layers 47` returned `Paris`; synthetic parity 2.68e-7/4.47e-8, real single-token GPU-vs-CPU cosine 0.9999999995. **Pass 2 (batched 16-token prefill, GPU router selection, fused RoPE+KV, explicit default-32 GiB host-RAM expert cache + threaded prefetch):** synthetic 32-token microbench **release test binary sequential 14.45 ms (2,215 tok/s) vs batched-16 1.95 ms (16,430 tok/s), 7.42x** (debug test binary 7.6-8.1x; max logit diff 1.49e-8), batched parity vs sequential/CPU 1.49e-8/2.98e-8, F32-dense batch 7.45e-9, host cache and cache-disabled outputs bit-identical; real-model timing could not be re-run without the absent checkpoint; details in [`docs/MIMO2_GPU.md`](docs/MIMO2_GPU.md) |
@@ -512,8 +520,8 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 1045 unit/integration + 2 doctests = 1047 passed (2 ignored helpers; real-model tests are env-gated, incl. LOKI_MUSE_GLIMMER_MODEL and the qwen4exp wgpu hybrid smoke/speed test via LOKI_QWEN4EXP_MODEL); GPU tests require an adapter (RTX 4080 verified, zero GPU adapter skips), otherwise skip (150 skip lines with real-model env vars unset and --nocapture)
-LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture   # verify clean GPU-skip behavior (same 1047 pass, 150 skip lines)
+cargo test --workspace          # 1051 unit/integration + 2 doctests = 1053 passed (2 ignored helpers; real-model tests are env-gated, incl. LOKI_MUSE_GLIMMER_MODEL and the qwen4exp wgpu hybrid smoke/speed test via LOKI_QWEN4EXP_MODEL); GPU tests require an adapter (RTX 4080 verified, zero GPU adapter skips), otherwise skip (154 skip lines with real-model env vars unset and --nocapture)
+LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture   # verify clean GPU-skip behavior (same 1053 pass, 154 skip lines)
 cargo build --release -p loki-cli
 ```
 
@@ -575,9 +583,9 @@ GPU tests run on the real adapter when available and print skip messages when no
   the 16 GB RTX 4080 cannot hold all 15.2 GB of weights + KV/scratch, so the default 14,336 MiB
   budget places a 50/52-layer prefix on the GPU and finishes the 2-layer tail + final norm/head
   with the unchanged CPU kernels (hybrid), while `--vram-budget-mib 12288` selects 42/52 layers.
-  Measured release runs (single runs, ctx 512): load 8.8-18.1 s, raw France prompt+8 greedy first
-  run prompt 2.91-3.78 s / decode 0.568-0.593 s (11.8-12.3 tok/s decode; warm cached rerun
-  7.8-12.2 tok/s), 166-token chat prompt 9.44-9.85 s (16.9-17.6 tok/s); exact CPU/GPU greedy
+  Measured release runs (single runs, ctx 512): load 8.8-18.1 s (latest 12.85 s), raw France
+  prompt+8 greedy first run prompt 1.14-3.78 s / decode 0.568-0.595 s (11.8-12.3 tok/s decode;
+  warm cached rerun 7.8-12.7 tok/s), 166-token chat prompt 9.44-10.22 s (16.2-17.6 tok/s); exact CPU/GPU greedy
   tokens (raw France `Paris`, chat golden). Prompt prefill is token-sequential (no batched GEMM
   yet), keeping the honest
   hybrid target around ~10-17 tok/s decode on this class of card — 300+ tok/s is not physically

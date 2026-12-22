@@ -62,6 +62,147 @@ fn gpu_matrix_buffer_bytes(raw_len: u64) -> u64 {
     align_up_u64(raw_len, 4).saturating_add(4)
 }
 
+/// Maximum bytes staged by `queue.write_buffer` before submitting an empty
+/// batch to release wgpu's growable staging buffers.
+const UPLOAD_FLUSH_BYTES: u64 = 256 * MIB;
+
+/// Bounded weight/table uploader: `queue.write_buffer` in wgpu 0.20 keeps the
+/// full allocation in `pending_writes` until the next `queue.submit`, so a
+/// 15 GB model load would otherwise retain ~15 GB of staging memory. Flush
+/// every `UPLOAD_FLUSH_BYTES` and at the end of (or error out of) the build.
+struct UploadQueue<'a> {
+    queue: &'a wgpu::Queue,
+    pending: u64,
+}
+
+impl<'a> UploadQueue<'a> {
+    fn new(queue: &'a wgpu::Queue) -> Self {
+        Self { queue, pending: 0 }
+    }
+
+    fn write(&mut self, buffer: &wgpu::Buffer, offset: u64, data: &[u8]) {
+        write_bytes(self.queue, buffer, offset, data);
+        self.pending = self
+            .pending
+            .saturating_add(align_up_u64(data.len() as u64, 4));
+        if self.pending >= UPLOAD_FLUSH_BYTES {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.pending > 0 {
+            self.queue.submit(None::<wgpu::CommandBuffer>);
+            self.pending = 0;
+        }
+    }
+}
+
+impl Drop for UploadQueue<'_> {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// Captured wgpu error-scope results (`pop_error_scope` blocks until the
+/// validation/out-of-memory scope completes).
+struct GpuScopeErrors {
+    oom: Option<wgpu::Error>,
+    validation: Option<wgpu::Error>,
+}
+
+fn scope_failure(
+    errors: GpuScopeErrors,
+    oom: impl FnOnce(&wgpu::Error) -> String,
+    validation: impl FnOnce(&wgpu::Error) -> String,
+) -> EngineError {
+    if let Some(err) = errors.oom {
+        gpu_err(oom(&err))
+    } else if let Some(err) = errors.validation {
+        gpu_err(validation(&err))
+    } else {
+        gpu_err("unknown GPU error")
+    }
+}
+
+/// RAII validation + out-of-memory error scopes: errors raised while the guard
+/// is open are captured instead of hitting wgpu's uncaptured-error handler
+/// (which panics). `finish` pops both scopes and returns them; dropping an
+/// unfinished guard closes the scopes so they never leak onto the device.
+struct DeviceErrorScopes<'a> {
+    device: &'a wgpu::Device,
+    open: bool,
+}
+
+impl<'a> DeviceErrorScopes<'a> {
+    fn new(device: &'a wgpu::Device) -> Self {
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        Self { device, open: true }
+    }
+
+    fn pop(&mut self) -> (Option<wgpu::Error>, Option<wgpu::Error>) {
+        if !self.open {
+            return (None, None);
+        }
+        self.open = false;
+        let oom = pollster::block_on(self.device.pop_error_scope());
+        let validation = pollster::block_on(self.device.pop_error_scope());
+        (oom, validation)
+    }
+
+    fn finish(mut self) -> Result<(), GpuScopeErrors> {
+        let (oom, validation) = self.pop();
+        if oom.is_none() && validation.is_none() {
+            Ok(())
+        } else {
+            Err(GpuScopeErrors { oom, validation })
+        }
+    }
+}
+
+impl Drop for DeviceErrorScopes<'_> {
+    fn drop(&mut self) {
+        let _ = self.pop();
+    }
+}
+
+fn oom_allocation_message(
+    layers: usize,
+    n_layer: usize,
+    capacity: usize,
+    budget_mib: u64,
+    err: &str,
+) -> String {
+    let card_hint = if budget_mib == DEFAULT_MUSE_VRAM_BUDGET_MIB {
+        "the default 14,336 MiB VRAM budget assumes a 16 GB card, but this adapter/driver could not satisfy the allocation"
+    } else {
+        "the selected layer/budget plan exceeds what this adapter/driver could allocate"
+    };
+    format!(
+        "out of memory while allocating GPU buffers for {layers}/{n_layer} layers at ctx {capacity} ({card_hint}): {err}; lower --gpu-layers/--ctx-size/--max-slots, use --device cpu, or on an automatic plan lower --vram-budget-mib so the planner selects a smaller prefix (raising --vram-budget-mib cannot fix an out-of-memory allocation)"
+    )
+}
+
+/// True for the clean out-of-memory error returned by the Muse GPU shared
+/// builder (used by the `Device::Auto` reduced-prefix retry).
+pub(crate) fn is_out_of_memory_error(error: &EngineError) -> bool {
+    error
+        .to_string()
+        .to_ascii_lowercase()
+        .contains("out of memory")
+}
+
+/// Next smaller prefix to try after an automatic-plan OOM (`None` once a
+/// single GPU layer was already attempted).
+pub(crate) fn reduced_prefix_layers(layers: usize) -> Option<usize> {
+    if layers <= 1 {
+        None
+    } else {
+        Some((layers / 2).max(1))
+    }
+}
+
 /// Number of KV rows for one Muse-Glimmer layer at `capacity` positions
 /// (sliding layers keep `min(capacity, window + 64)` ring rows).
 pub(crate) fn muse_glimmer_gpu_kv_rows(
@@ -484,16 +625,112 @@ fn max_kv_layer_bytes(cfg: &MuseGlimmerConfig, capacity: usize, layers: usize) -
         .unwrap_or(0)
 }
 
+fn planner_tensor_raw_len(gguf: &GgufFile, name: &str) -> Result<u64, EngineError> {
+    let info = gguf
+        .tensor(name)
+        .ok_or_else(|| EngineError::MissingTensor(name.to_string()))?;
+    Ok(info.byte_len)
+}
+
+/// True when `try_fuse_matrices` would concatenate these tensors into one GPU
+/// buffer (same supported storage type and column count).
+fn planner_fusable(gguf: &GgufFile, names: &[&str]) -> Result<bool, EngineError> {
+    let mut base: Option<(MatrixKind, u64)> = None;
+    for name in names {
+        let info = gguf
+            .tensor(name)
+            .ok_or_else(|| EngineError::MissingTensor((*name).to_string()))?;
+        let Some(kind) = MatrixKind::from_type(info.ty) else {
+            return Ok(false);
+        };
+        let cols = info.dims.first().copied().unwrap_or(0);
+        match base {
+            None => base = Some((kind, cols)),
+            Some((base_kind, base_cols)) => {
+                if base_kind != kind || base_cols != cols {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(base.is_some())
+}
+
+/// Check every storage buffer the planner's `layers` selection will upload:
+/// the embedding, each layer's (possibly fused QKV / gate+up) matrices, and
+/// `output.weight` only for full-GPU runs. Returns false when any single
+/// buffer exceeds `buffer_limit` so the planner can try a shorter prefix.
+fn matrix_buffers_fit(
+    gguf: &GgufFile,
+    cfg: &MuseGlimmerConfig,
+    layers: usize,
+    buffer_limit: u64,
+) -> Result<bool, EngineError> {
+    let tensor_fits = |name: &str| -> Result<bool, EngineError> {
+        Ok(gpu_matrix_buffer_bytes(planner_tensor_raw_len(gguf, name)?) <= buffer_limit)
+    };
+    if !tensor_fits("token_embd.weight")? {
+        return Ok(false);
+    }
+    if layers == cfg.n_layer && !tensor_fits("output.weight")? {
+        return Ok(false);
+    }
+    for layer in 0..layers {
+        let p = format!("blk.{layer}.");
+        let q = format!("{p}attn_q.weight");
+        let k = format!("{p}attn_k.weight");
+        let v = format!("{p}attn_v.weight");
+        let gate = format!("{p}ffn_gate.weight");
+        let up = format!("{p}ffn_up.weight");
+        let qkv = [q.as_str(), k.as_str(), v.as_str()];
+        if planner_fusable(gguf, &qkv)? {
+            let raw = planner_tensor_raw_len(gguf, &q)?
+                .saturating_add(planner_tensor_raw_len(gguf, &k)?)
+                .saturating_add(planner_tensor_raw_len(gguf, &v)?);
+            if gpu_matrix_buffer_bytes(raw) > buffer_limit {
+                return Ok(false);
+            }
+        } else {
+            for name in qkv {
+                if !tensor_fits(name)? {
+                    return Ok(false);
+                }
+            }
+        }
+        for suffix in ["attn_output.weight", "attn_gate.weight", "ffn_down.weight"] {
+            if !tensor_fits(&format!("{p}{suffix}"))? {
+                return Ok(false);
+            }
+        }
+        let gate_up = [gate.as_str(), up.as_str()];
+        if planner_fusable(gguf, &gate_up)? {
+            let raw = planner_tensor_raw_len(gguf, &gate)?
+                .saturating_add(planner_tensor_raw_len(gguf, &up)?);
+            if gpu_matrix_buffer_bytes(raw) > buffer_limit {
+                return Ok(false);
+            }
+        } else {
+            for name in gate_up {
+                if !tensor_fits(name)? {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Choose the largest GPU prefix `1..=cfg.n_layer` that fits the VRAM budget
-/// after 10% headroom and the adapter's per-layer KV buffer limit. Returns 0
-/// when not even one layer fits.
-pub(crate) fn plan_layers(
+/// after 10% headroom and the adapter's per-buffer storage limit (per-layer
+/// KV buffers, embedding, per-layer/fused matrices, and the untied head when
+/// all layers are selected). Returns 0 when not even one layer fits.
+pub fn plan_layers(
     gguf: &GgufFile,
     cfg: &MuseGlimmerConfig,
     capacity: usize,
     slots: usize,
     budget_mib: u64,
-    kv_buffer_limit: u64,
+    buffer_limit: u64,
 ) -> Result<usize, EngineError> {
     let budget_bytes = budget_bytes_from_mib(budget_mib)?;
     let allowed = budget_bytes
@@ -501,7 +738,10 @@ pub(crate) fn plan_layers(
         .checked_div(100 + VRAM_HEADROOM_PERCENT)
         .unwrap_or(0);
     for layers in (1..=cfg.n_layer).rev() {
-        if max_kv_layer_bytes(cfg, capacity, layers) > kv_buffer_limit {
+        if max_kv_layer_bytes(cfg, capacity, layers) > buffer_limit {
+            continue;
+        }
+        if !matrix_buffers_fit(gguf, cfg, layers, buffer_limit)? {
             continue;
         }
         let (weights, aux, kv, scratch) = estimate_fixed_bytes(gguf, cfg, capacity, slots, layers)?;
@@ -814,7 +1054,7 @@ fn write_bytes(queue: &wgpu::Queue, buffer: &wgpu::Buffer, offset: u64, data: &[
 
 fn load_matrix(
     device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    uploads: &mut UploadQueue<'_>,
     gguf: &GgufFile,
     name: &str,
     expect_cols: usize,
@@ -867,7 +1107,7 @@ fn load_matrix(
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     }));
-    write_bytes(queue, &buffer, 0, bytes);
+    uploads.write(&buffer, 0, bytes);
     Ok(GpuMatrix {
         buffer,
         kind,
@@ -883,7 +1123,7 @@ fn load_matrix(
 /// concatenated rows so one GEMV produces all their contiguous outputs.
 fn try_fuse_matrices(
     device: &wgpu::Device,
-    queue: &wgpu::Queue,
+    uploads: &mut UploadQueue<'_>,
     gguf: &GgufFile,
     specs: &[(&str, usize, usize)],
 ) -> Result<Option<GpuMatrix>, EngineError> {
@@ -947,17 +1187,22 @@ fn try_fuse_matrices(
         limits.max_buffer_size,
         limits.max_storage_buffer_binding_size as u64,
     )?;
-    let mut payload = Vec::with_capacity(raw_len);
-    for (name, _, _) in specs {
-        payload.extend_from_slice(gguf.tensor_bytes(name)?);
-    }
     let buffer = Arc::new(device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("muse-fused-matrix"),
         size: buffer_len,
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     }));
-    write_bytes(queue, &buffer, 0, &payload);
+    // Write each source tensor straight into its row range instead of
+    // materializing a second full concatenated copy on the host.
+    let mut offset = 0u64;
+    for (name, _, _) in specs {
+        let bytes = gguf.tensor_bytes(name)?;
+        uploads.write(&buffer, offset, bytes);
+        offset = offset
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| gpu_err("fused matrix byte offset overflow"))?;
+    }
     Ok(Some(GpuMatrix {
         buffer,
         kind,
@@ -1136,14 +1381,14 @@ impl MuseGlimmerGpuShared {
         let build_cfg = cfg.clone();
         let build_adapter = adapter_label.clone();
         let build_api = api.clone();
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
-        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let scopes = DeviceErrorScopes::new(&device);
         let build = || -> Result<Self, EngineError> {
             let cfg = build_cfg;
             let device = build_device;
             let queue = build_queue;
             let adapter_label = build_adapter;
             let api = build_api;
+            let mut uploads = UploadQueue::new(&queue);
             let layout = bind_group_layout(&device);
             let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("muse-pipeline-layout"),
@@ -1155,7 +1400,7 @@ impl MuseGlimmerGpuShared {
             let aux_layout = build_aux(&gguf, &cfg, layers)?;
             let aux_bytes = align_up_u64(aux_layout.values.len() as u64 * 4, 4);
             let aux = make_storage(&device, "muse-aux", aux_bytes, wgpu::BufferUsages::empty())?;
-            write_bytes(&queue, &aux, 0, bytemuck::cast_slice(&aux_layout.values));
+            uploads.write(&aux, 0, bytemuck::cast_slice(&aux_layout.values));
 
             let full_gpu = layers == cfg.n_layer;
             let act_layout = act_layout(&cfg, capacity, full_gpu)?;
@@ -1175,7 +1420,7 @@ impl MuseGlimmerGpuShared {
             let n_ff = cfg.n_ff;
             let embed = load_matrix(
                 &device,
-                &queue,
+                &mut uploads,
                 &gguf,
                 "token_embd.weight",
                 hidden,
@@ -1184,7 +1429,7 @@ impl MuseGlimmerGpuShared {
             let head = if full_gpu {
                 Some(load_matrix(
                     &device,
-                    &queue,
+                    &mut uploads,
                     &gguf,
                     "output.weight",
                     hidden,
@@ -1208,7 +1453,7 @@ impl MuseGlimmerGpuShared {
                 let up_name = format!("{p}ffn_up.weight");
                 let (q, k, v, qkv_fused) = match try_fuse_matrices(
                     &device,
-                    &queue,
+                    &mut uploads,
                     &gguf,
                     &[
                         (&q_name, hidden, q_dim),
@@ -1221,9 +1466,9 @@ impl MuseGlimmerGpuShared {
                         (fused.clone(), fused.clone(), fused.clone(), true)
                     }
                     None => {
-                        let q = load_matrix(&device, &queue, &gguf, &q_name, hidden, q_dim)?;
-                        let k = load_matrix(&device, &queue, &gguf, &k_name, hidden, kv_dim)?;
-                        let v = load_matrix(&device, &queue, &gguf, &v_name, hidden, kv_dim)?;
+                        let q = load_matrix(&device, &mut uploads, &gguf, &q_name, hidden, q_dim)?;
+                        let k = load_matrix(&device, &mut uploads, &gguf, &k_name, hidden, kv_dim)?;
+                        let v = load_matrix(&device, &mut uploads, &gguf, &v_name, hidden, kv_dim)?;
                         for m in [&q, &k, &v] {
                             weight_bytes = weight_bytes.saturating_add(m.buffer_len);
                         }
@@ -1232,7 +1477,7 @@ impl MuseGlimmerGpuShared {
                 };
                 let attn_output = load_matrix(
                     &device,
-                    &queue,
+                    &mut uploads,
                     &gguf,
                     &format!("{p}attn_output.weight"),
                     q_dim,
@@ -1240,7 +1485,7 @@ impl MuseGlimmerGpuShared {
                 )?;
                 let attn_gate = load_matrix(
                     &device,
-                    &queue,
+                    &mut uploads,
                     &gguf,
                     &format!("{p}attn_gate.weight"),
                     hidden,
@@ -1248,7 +1493,7 @@ impl MuseGlimmerGpuShared {
                 )?;
                 let (ffn_gate, ffn_up, gate_up_fused) = match try_fuse_matrices(
                     &device,
-                    &queue,
+                    &mut uploads,
                     &gguf,
                     &[(&gate_name, hidden, n_ff), (&up_name, hidden, n_ff)],
                 )? {
@@ -1257,8 +1502,9 @@ impl MuseGlimmerGpuShared {
                         (fused.clone(), fused.clone(), true)
                     }
                     None => {
-                        let g = load_matrix(&device, &queue, &gguf, &gate_name, hidden, n_ff)?;
-                        let u = load_matrix(&device, &queue, &gguf, &up_name, hidden, n_ff)?;
+                        let g =
+                            load_matrix(&device, &mut uploads, &gguf, &gate_name, hidden, n_ff)?;
+                        let u = load_matrix(&device, &mut uploads, &gguf, &up_name, hidden, n_ff)?;
                         weight_bytes = weight_bytes.saturating_add(g.buffer_len);
                         weight_bytes = weight_bytes.saturating_add(u.buffer_len);
                         (g, u, false)
@@ -1266,7 +1512,7 @@ impl MuseGlimmerGpuShared {
                 };
                 let ffn_down = load_matrix(
                     &device,
-                    &queue,
+                    &mut uploads,
                     &gguf,
                     &format!("{p}ffn_down.weight"),
                     n_ff,
@@ -1299,6 +1545,10 @@ impl MuseGlimmerGpuShared {
             let scratch_vram_bytes = align_up_u64(act_layout.bytes.max(4), 4)
                 .saturating_add(arena_bytes)
                 .saturating_add(align_up_u64(readback_elems(&cfg, full_gpu) * 4, 4).max(4));
+            // Release the final bounded upload batch before returning the
+            // shared context (Drop would also flush on error paths).
+            uploads.flush();
+            drop(uploads);
             Ok(Self {
                 cfg,
                 capacity,
@@ -1328,17 +1578,14 @@ impl MuseGlimmerGpuShared {
             })
         };
         let result = build();
-        let oom = pollster::block_on(device.pop_error_scope());
-        let validation = pollster::block_on(device.pop_error_scope());
-        if let Some(err) = oom {
-            return Err(gpu_err(format!(
-                "out of memory while allocating GPU buffers for {layers}/{n_layer} layers at ctx {capacity}: {err}; lower --gpu-layers/--ctx-size/--max-slots or raise --vram-budget-mib"
-            )));
-        }
-        if let Some(err) = validation {
-            return Err(gpu_err(format!(
-                "wgpu validation error while initializing GPU buffers: {err}"
-            )));
+        if let Err(errors) = scopes.finish() {
+            return Err(scope_failure(
+                errors,
+                |err| {
+                    oom_allocation_message(layers, n_layer, capacity, budget_mib, &err.to_string())
+                },
+                |err| format!("wgpu validation error while initializing GPU buffers: {err}"),
+            ));
         }
         result.map(Arc::new)
     }
@@ -1426,106 +1673,135 @@ impl MuseGlimmerGpuShared {
     }
 
     fn create_runner(self: &Arc<Self>) -> Result<MuseGlimmerGpuRunner, EngineError> {
-        let limits = self.device.limits();
-        let max_buffer = limits.max_buffer_size;
-        let max_binding = limits.max_storage_buffer_binding_size as u64;
-        let mut kv_layers = Vec::with_capacity(self.layers.len());
-        for layer in 0..self.layers.len() {
-            let bytes = muse_glimmer_gpu_kv_layer_bytes(&self.cfg, layer, self.capacity);
-            check_storage_size(
-                &format!("muse KV layer {layer}"),
-                bytes.max(4),
-                max_buffer,
-                max_binding,
+        // Per-slot allocations and bind-group creation can also hit wgpu
+        // validation/OOM; keep them in error scopes so VRAM exhaustion is a
+        // clean EngineError instead of an uncaptured-error panic.
+        let scopes = DeviceErrorScopes::new(&self.device);
+        let result = (|| -> Result<MuseGlimmerGpuRunner, EngineError> {
+            let limits = self.device.limits();
+            let max_buffer = limits.max_buffer_size;
+            let max_binding = limits.max_storage_buffer_binding_size as u64;
+            let mut kv_layers = Vec::with_capacity(self.layers.len());
+            for layer in 0..self.layers.len() {
+                let bytes = muse_glimmer_gpu_kv_layer_bytes(&self.cfg, layer, self.capacity);
+                check_storage_size(
+                    &format!("muse KV layer {layer}"),
+                    bytes.max(4),
+                    max_buffer,
+                    max_binding,
+                )?;
+                let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("muse-kv-layer"),
+                    size: align_up_u64(bytes.max(4), 4),
+                    usage: wgpu::BufferUsages::STORAGE
+                        | wgpu::BufferUsages::COPY_DST
+                        | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                });
+                kv_layers.push(buf);
+            }
+            let act = make_storage(
+                &self.device,
+                "muse-act",
+                align_up_u64(self.act_layout.bytes.max(4), 4),
+                wgpu::BufferUsages::COPY_SRC,
             )?;
-            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("muse-kv-layer"),
-                size: align_up_u64(bytes.max(4), 4),
-                usage: wgpu::BufferUsages::STORAGE
-                    | wgpu::BufferUsages::COPY_DST
-                    | wgpu::BufferUsages::COPY_SRC,
+            let uniform_bytes = (self.uniform_slots as u64)
+                .checked_mul(self.uniform_stride)
+                .ok_or_else(|| gpu_err("uniform arena size overflow"))?;
+            let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("muse-uniform-arena"),
+                size: uniform_bytes,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            kv_layers.push(buf);
-        }
-        let act = make_storage(
-            &self.device,
-            "muse-act",
-            align_up_u64(self.act_layout.bytes.max(4), 4),
-            wgpu::BufferUsages::COPY_SRC,
-        )?;
-        let uniform_bytes = (self.uniform_slots as u64)
-            .checked_mul(self.uniform_stride)
-            .ok_or_else(|| gpu_err("uniform arena size overflow"))?;
-        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("muse-uniform-arena"),
-            size: uniform_bytes,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let readback_bytes = align_up_u64(readback_elems(&self.cfg, self.full_gpu) * 4, 4).max(4);
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("muse-readback"),
-            size: readback_bytes,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let bg = |label: &str, weight: &wgpu::Buffer, kv: &wgpu::Buffer| {
-            make_bind_group(
-                &self.device,
-                &self.layout,
-                label,
-                &uniform,
-                &act,
-                &self.aux,
-                weight,
-                kv,
-            )
-        };
-        let embed_bg = bg("muse-embed-bg", &self.embed.buffer, &self.dummy_kv);
-        let rms_bg = bg("muse-rms-bg", &self.dummy_weight, &self.dummy_kv);
-        let qk_bg = bg("muse-qk-bg", &self.dummy_weight, &self.dummy_kv);
-        let rope_bg = bg("muse-rope-bg", &self.dummy_weight, &self.dummy_kv);
-        let elem_bg = bg("muse-elem-bg", &self.dummy_weight, &self.dummy_kv);
-        let mut layer_gemv = Vec::with_capacity(self.layers.len());
-        let mut layer_kv = Vec::with_capacity(self.layers.len());
-        for lw in &self.layers {
-            let mut gems = Vec::with_capacity(8);
-            for m in &lw.w {
-                gems.push(bg("muse-gemv-bg", &m.buffer, &self.dummy_kv));
+            let readback_bytes =
+                align_up_u64(readback_elems(&self.cfg, self.full_gpu) * 4, 4).max(4);
+            let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("muse-readback"),
+                size: readback_bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let bg = |label: &str, weight: &wgpu::Buffer, kv: &wgpu::Buffer| {
+                make_bind_group(
+                    &self.device,
+                    &self.layout,
+                    label,
+                    &uniform,
+                    &act,
+                    &self.aux,
+                    weight,
+                    kv,
+                )
+            };
+            let embed_bg = bg("muse-embed-bg", &self.embed.buffer, &self.dummy_kv);
+            let rms_bg = bg("muse-rms-bg", &self.dummy_weight, &self.dummy_kv);
+            let qk_bg = bg("muse-qk-bg", &self.dummy_weight, &self.dummy_kv);
+            let rope_bg = bg("muse-rope-bg", &self.dummy_weight, &self.dummy_kv);
+            let elem_bg = bg("muse-elem-bg", &self.dummy_weight, &self.dummy_kv);
+            let mut layer_gemv = Vec::with_capacity(self.layers.len());
+            let mut layer_kv = Vec::with_capacity(self.layers.len());
+            for lw in &self.layers {
+                let mut gems = Vec::with_capacity(8);
+                for m in &lw.w {
+                    gems.push(bg("muse-gemv-bg", &m.buffer, &self.dummy_kv));
+                }
+                layer_gemv.push(gems);
+                let kv = &kv_layers[layer_kv.len()];
+                let store = bg("muse-kv-store-bg", &self.dummy_weight, kv);
+                let attn = bg("muse-attn-bg", &self.dummy_weight, kv);
+                layer_kv.push((store, attn));
             }
-            layer_gemv.push(gems);
-            let kv = &kv_layers[layer_kv.len()];
-            let store = bg("muse-kv-store-bg", &self.dummy_weight, kv);
-            let attn = bg("muse-attn-bg", &self.dummy_weight, kv);
-            layer_kv.push((store, attn));
+            let head_bg = self
+                .head
+                .as_ref()
+                .map(|h| bg("muse-head-bg", &h.buffer, &self.dummy_kv));
+            Ok(MuseGlimmerGpuRunner {
+                shared: Arc::clone(self),
+                capacity: self.capacity,
+                pos: 0,
+                high_water: 0,
+                _kv_layers: kv_layers,
+                act,
+                uniform,
+                uniform_stride: self.uniform_stride,
+                uniform_slots: self.uniform_slots,
+                uniform_data: Vec::new(),
+                readback,
+                logits: vec![0.0f32; self.cfg.n_vocab],
+                embed_bg,
+                rms_bg,
+                qk_bg,
+                rope_bg,
+                elem_bg,
+                layer_gemv,
+                layer_kv,
+                head_bg,
+            })
+        })();
+        let scope_result = scopes.finish();
+        if let Err(errors) = scope_result {
+            return Err(scope_failure(
+                errors,
+                |err| {
+                    format!(
+                        "out of memory while allocating per-slot GPU buffers ({} GPU layers, ctx {}, {} slot(s) total): {err}; lower --ctx-size/--max-slots/--gpu-layers or use --device cpu (raising --vram-budget-mib cannot fix an out-of-memory allocation)",
+                        self.layers.len(),
+                        self.capacity,
+                        self.slots,
+                    )
+                },
+                |err| {
+                    format!(
+                        "wgpu validation error while allocating per-slot GPU buffers ({} GPU layers, ctx {}): {err}",
+                        self.layers.len(),
+                        self.capacity
+                    )
+                },
+            ));
         }
-        let head_bg = self
-            .head
-            .as_ref()
-            .map(|h| bg("muse-head-bg", &h.buffer, &self.dummy_kv));
-        Ok(MuseGlimmerGpuRunner {
-            shared: Arc::clone(self),
-            capacity: self.capacity,
-            pos: 0,
-            high_water: 0,
-            _kv_layers: kv_layers,
-            act,
-            uniform,
-            uniform_stride: self.uniform_stride,
-            uniform_slots: self.uniform_slots,
-            uniform_data: Vec::new(),
-            readback,
-            logits: vec![0.0f32; self.cfg.n_vocab],
-            embed_bg,
-            rms_bg,
-            qk_bg,
-            rope_bg,
-            elem_bg,
-            layer_gemv,
-            layer_kv,
-            head_bg,
-        })
+        result
     }
 }
 
@@ -2008,423 +2284,447 @@ impl MuseGlimmerGpuRunner {
         let scale = 1.0 / (hd as f32).sqrt();
         let act = &shared.act_layout;
         let full = shared.full_gpu;
-
-        let mut encoder = shared
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("muse-forward"),
-            });
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("muse-forward-pass"),
-                timestamp_writes: None,
-            });
-            // Embedding row lookup into `h`, then weightless RMSNorm into `x`.
+        let need_hidden_readback = !full;
+        // Capture validation/OOM errors from encoding, uniform upload and queue
+        // submission as clean EngineErrors (state only advances after success).
+        let scopes = DeviceErrorScopes::new(&shared.device);
+        let encode_result = (|| -> Result<(), EngineError> {
+            let mut encoder =
+                shared
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("muse-forward"),
+                    });
             {
-                let params = EmbedParams {
-                    token,
-                    out_off: act.h,
-                    hidden: hidden as u32,
-                    row_bytes: shared.embed.row_bytes as u32,
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                    _p3: 0,
-                };
-                let off = writer.push(&params)?;
-                pass.set_pipeline(&shared.pipelines.embed[shared.embed.kind.index()]);
-                pass.set_bind_group(0, &self.embed_bg, &[off]);
-                pass.dispatch_workgroups((hidden.div_ceil(256).max(1)) as u32, 1, 1);
-            }
-            encode_rmsnorm(
-                &mut pass,
-                &shared,
-                &mut writer,
-                &self.rms_bg,
-                hidden,
-                act.h,
-                act.x,
-                0,
-                false,
-                cfg.rms_eps,
-            )?;
-
-            for layer in 0..shared.gpu_layers {
-                let lw = &shared.layers[layer];
-                let gems = &self.layer_gemv[layer];
-                let (kv_store_bg, attn_bg) = &self.layer_kv[layer];
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("muse-forward-pass"),
+                    timestamp_writes: None,
+                });
+                // Embedding row lookup into `h`, then weightless RMSNorm into `x`.
+                {
+                    let params = EmbedParams {
+                        token,
+                        out_off: act.h,
+                        hidden: hidden as u32,
+                        row_bytes: shared.embed.row_bytes as u32,
+                        _p0: 0,
+                        _p1: 0,
+                        _p2: 0,
+                        _p3: 0,
+                    };
+                    let off = writer.push(&params)?;
+                    pass.set_pipeline(&shared.pipelines.embed[shared.embed.kind.index()]);
+                    pass.set_bind_group(0, &self.embed_bg, &[off]);
+                    pass.dispatch_workgroups((hidden.div_ceil(256).max(1)) as u32, 1, 1);
+                }
                 encode_rmsnorm(
                     &mut pass,
                     &shared,
                     &mut writer,
                     &self.rms_bg,
                     hidden,
-                    act.x,
                     act.h,
-                    lw.attn_norm,
-                    true,
+                    act.x,
+                    0,
+                    false,
                     cfg.rms_eps,
                 )?;
-                if lw.qkv_fused {
-                    encode_gemv(
+
+                for layer in 0..shared.gpu_layers {
+                    let lw = &shared.layers[layer];
+                    let gems = &self.layer_gemv[layer];
+                    let (kv_store_bg, attn_bg) = &self.layer_kv[layer];
+                    encode_rmsnorm(
                         &mut pass,
                         &shared,
                         &mut writer,
-                        &gems[0],
-                        &lw.w[0],
+                        &self.rms_bg,
+                        hidden,
+                        act.x,
                         act.h,
-                        act.q,
+                        lw.attn_norm,
+                        true,
+                        cfg.rms_eps,
                     )?;
-                } else {
-                    encode_gemv(
+                    if lw.qkv_fused {
+                        encode_gemv(
+                            &mut pass,
+                            &shared,
+                            &mut writer,
+                            &gems[0],
+                            &lw.w[0],
+                            act.h,
+                            act.q,
+                        )?;
+                    } else {
+                        encode_gemv(
+                            &mut pass,
+                            &shared,
+                            &mut writer,
+                            &gems[0],
+                            &lw.w[0],
+                            act.h,
+                            act.q,
+                        )?;
+                        encode_gemv(
+                            &mut pass,
+                            &shared,
+                            &mut writer,
+                            &gems[1],
+                            &lw.w[1],
+                            act.h,
+                            act.k,
+                        )?;
+                        encode_gemv(
+                            &mut pass,
+                            &shared,
+                            &mut writer,
+                            &gems[2],
+                            &lw.w[2],
+                            act.h,
+                            act.v,
+                        )?;
+                    }
+                    encode_qk_norm(
                         &mut pass,
                         &shared,
                         &mut writer,
-                        &gems[0],
-                        &lw.w[0],
-                        act.h,
-                        act.q,
-                    )?;
-                    encode_gemv(
-                        &mut pass,
-                        &shared,
-                        &mut writer,
-                        &gems[1],
-                        &lw.w[1],
-                        act.h,
-                        act.k,
-                    )?;
-                    encode_gemv(
-                        &mut pass,
-                        &shared,
-                        &mut writer,
-                        &gems[2],
-                        &lw.w[2],
-                        act.h,
-                        act.v,
-                    )?;
-                }
-                encode_qk_norm(
-                    &mut pass,
-                    &shared,
-                    &mut writer,
-                    &self.qk_bg,
-                    n_head,
-                    hd,
-                    act.q,
-                    act.q,
-                    lw.q_norm,
-                    cfg.rms_eps,
-                )?;
-                encode_qk_norm(
-                    &mut pass,
-                    &shared,
-                    &mut writer,
-                    &self.qk_bg,
-                    n_head_kv,
-                    hd,
-                    act.k,
-                    act.k,
-                    lw.k_norm,
-                    cfg.rms_eps,
-                )?;
-                if lw.sliding {
-                    encode_rope(
-                        &mut pass,
-                        &shared,
-                        &mut writer,
-                        &self.rope_bg,
-                        pos,
+                        &self.qk_bg,
                         n_head,
                         hd,
-                        half,
                         act.q,
-                        inv_off,
+                        act.q,
+                        lw.q_norm,
+                        cfg.rms_eps,
                     )?;
-                    encode_rope(
+                    encode_qk_norm(
                         &mut pass,
                         &shared,
                         &mut writer,
-                        &self.rope_bg,
-                        pos,
+                        &self.qk_bg,
                         n_head_kv,
                         hd,
-                        half,
                         act.k,
-                        inv_off,
+                        act.k,
+                        lw.k_norm,
+                        cfg.rms_eps,
                     )?;
-                }
-                let slot = if lw.sliding { pos % lw.ring_len } else { pos };
-                encode_kv_store(
-                    &mut pass,
-                    &shared,
-                    &mut writer,
-                    kv_store_bg,
-                    kv_dim,
-                    act.k,
-                    act.v,
-                    (slot * kv_dim) as u32,
-                    (lw.ring_len * kv_dim + slot * kv_dim) as u32,
-                )?;
-                encode_gemv(
-                    &mut pass,
-                    &shared,
-                    &mut writer,
-                    &gems[4],
-                    &lw.w[4],
-                    act.h,
-                    act.gate,
-                )?;
-                let start = if lw.sliding {
-                    window_start(pos, cfg.sliding_window)
-                } else {
-                    0
-                };
-                let attn_params = AttnParams {
-                    pos: pos as u32,
-                    start: start as u32,
-                    n_q_head: n_head as u32,
-                    n_kv_head: n_head_kv as u32,
-                    group: group as u32,
-                    head_dim: hd as u32,
-                    q_off: act.q,
-                    out_off: act.attn_out,
-                    scores_off: act.scores,
-                    score_stride: act.score_stride as u32,
-                    k_cache_off: 0,
-                    v_cache_off: (lw.ring_len * kv_dim) as u32,
-                    row_stride: kv_dim as u32,
-                    scale,
-                    is_ring: u32::from(lw.sliding),
-                    span: lw.ring_len as u32,
-                    _p0: 0,
-                    _p1: 0,
-                    _p2: 0,
-                    _p3: 0,
-                };
-                let off = writer.push(&attn_params)?;
-                pass.set_pipeline(&shared.pipelines.attn);
-                pass.set_bind_group(0, attn_bg, &[off]);
-                pass.dispatch_workgroups(n_head as u32, 1, 1);
-                encode_elem(
-                    &mut pass,
-                    &shared,
-                    &mut writer,
-                    &self.elem_bg,
-                    q_dim,
-                    act.attn_out,
-                    act.gate,
-                    act.attn_out,
-                    0,
-                    0.0,
-                    0.0,
-                )?;
-                encode_gemv(
-                    &mut pass,
-                    &shared,
-                    &mut writer,
-                    &gems[3],
-                    &lw.w[3],
-                    act.attn_out,
-                    act.proj,
-                )?;
-                encode_rmsnorm(
-                    &mut pass,
-                    &shared,
-                    &mut writer,
-                    &self.rms_bg,
-                    hidden,
-                    act.proj,
-                    act.h,
-                    lw.post_attn,
-                    true,
-                    cfg.post_norm_eps,
-                )?;
-                encode_elem(
-                    &mut pass,
-                    &shared,
-                    &mut writer,
-                    &self.elem_bg,
-                    hidden,
-                    act.x,
-                    act.h,
-                    act.x,
-                    2,
-                    0.0,
-                    0.0,
-                )?;
-                encode_rmsnorm(
-                    &mut pass,
-                    &shared,
-                    &mut writer,
-                    &self.rms_bg,
-                    hidden,
-                    act.x,
-                    act.h,
-                    lw.ffn_norm,
-                    true,
-                    cfg.rms_eps,
-                )?;
-                if lw.gate_up_fused {
+                    if lw.sliding {
+                        encode_rope(
+                            &mut pass,
+                            &shared,
+                            &mut writer,
+                            &self.rope_bg,
+                            pos,
+                            n_head,
+                            hd,
+                            half,
+                            act.q,
+                            inv_off,
+                        )?;
+                        encode_rope(
+                            &mut pass,
+                            &shared,
+                            &mut writer,
+                            &self.rope_bg,
+                            pos,
+                            n_head_kv,
+                            hd,
+                            half,
+                            act.k,
+                            inv_off,
+                        )?;
+                    }
+                    let slot = if lw.sliding { pos % lw.ring_len } else { pos };
+                    encode_kv_store(
+                        &mut pass,
+                        &shared,
+                        &mut writer,
+                        kv_store_bg,
+                        kv_dim,
+                        act.k,
+                        act.v,
+                        (slot * kv_dim) as u32,
+                        (lw.ring_len * kv_dim + slot * kv_dim) as u32,
+                    )?;
                     encode_gemv(
                         &mut pass,
                         &shared,
                         &mut writer,
-                        &gems[5],
-                        &lw.w[5],
+                        &gems[4],
+                        &lw.w[4],
                         act.h,
+                        act.gate,
+                    )?;
+                    let start = if lw.sliding {
+                        window_start(pos, cfg.sliding_window)
+                    } else {
+                        0
+                    };
+                    let attn_params = AttnParams {
+                        pos: pos as u32,
+                        start: start as u32,
+                        n_q_head: n_head as u32,
+                        n_kv_head: n_head_kv as u32,
+                        group: group as u32,
+                        head_dim: hd as u32,
+                        q_off: act.q,
+                        out_off: act.attn_out,
+                        scores_off: act.scores,
+                        score_stride: act.score_stride as u32,
+                        k_cache_off: 0,
+                        v_cache_off: (lw.ring_len * kv_dim) as u32,
+                        row_stride: kv_dim as u32,
+                        scale,
+                        is_ring: u32::from(lw.sliding),
+                        span: lw.ring_len as u32,
+                        _p0: 0,
+                        _p1: 0,
+                        _p2: 0,
+                        _p3: 0,
+                    };
+                    let off = writer.push(&attn_params)?;
+                    pass.set_pipeline(&shared.pipelines.attn);
+                    pass.set_bind_group(0, attn_bg, &[off]);
+                    pass.dispatch_workgroups(n_head as u32, 1, 1);
+                    encode_elem(
+                        &mut pass,
+                        &shared,
+                        &mut writer,
+                        &self.elem_bg,
+                        q_dim,
+                        act.attn_out,
+                        act.gate,
+                        act.attn_out,
+                        0,
+                        0.0,
+                        0.0,
+                    )?;
+                    encode_gemv(
+                        &mut pass,
+                        &shared,
+                        &mut writer,
+                        &gems[3],
+                        &lw.w[3],
+                        act.attn_out,
+                        act.proj,
+                    )?;
+                    encode_rmsnorm(
+                        &mut pass,
+                        &shared,
+                        &mut writer,
+                        &self.rms_bg,
+                        hidden,
+                        act.proj,
+                        act.h,
+                        lw.post_attn,
+                        true,
+                        cfg.post_norm_eps,
+                    )?;
+                    encode_elem(
+                        &mut pass,
+                        &shared,
+                        &mut writer,
+                        &self.elem_bg,
+                        hidden,
+                        act.x,
+                        act.h,
+                        act.x,
+                        2,
+                        0.0,
+                        0.0,
+                    )?;
+                    encode_rmsnorm(
+                        &mut pass,
+                        &shared,
+                        &mut writer,
+                        &self.rms_bg,
+                        hidden,
+                        act.x,
+                        act.h,
+                        lw.ffn_norm,
+                        true,
+                        cfg.rms_eps,
+                    )?;
+                    if lw.gate_up_fused {
+                        encode_gemv(
+                            &mut pass,
+                            &shared,
+                            &mut writer,
+                            &gems[5],
+                            &lw.w[5],
+                            act.h,
+                            act.ffn_gate,
+                        )?;
+                    } else {
+                        encode_gemv(
+                            &mut pass,
+                            &shared,
+                            &mut writer,
+                            &gems[5],
+                            &lw.w[5],
+                            act.h,
+                            act.ffn_gate,
+                        )?;
+                        encode_gemv(
+                            &mut pass,
+                            &shared,
+                            &mut writer,
+                            &gems[6],
+                            &lw.w[6],
+                            act.h,
+                            act.ffn_up,
+                        )?;
+                    }
+                    encode_elem(
+                        &mut pass,
+                        &shared,
+                        &mut writer,
+                        &self.elem_bg,
+                        n_ff,
                         act.ffn_gate,
-                    )?;
-                } else {
-                    encode_gemv(
-                        &mut pass,
-                        &shared,
-                        &mut writer,
-                        &gems[5],
-                        &lw.w[5],
-                        act.h,
-                        act.ffn_gate,
-                    )?;
-                    encode_gemv(
-                        &mut pass,
-                        &shared,
-                        &mut writer,
-                        &gems[6],
-                        &lw.w[6],
-                        act.h,
                         act.ffn_up,
+                        act.ffn_gate,
+                        1,
+                        0.0,
+                        0.0,
+                    )?;
+                    encode_gemv(
+                        &mut pass,
+                        &shared,
+                        &mut writer,
+                        &gems[7],
+                        &lw.w[7],
+                        act.ffn_gate,
+                        act.proj,
+                    )?;
+                    encode_rmsnorm(
+                        &mut pass,
+                        &shared,
+                        &mut writer,
+                        &self.rms_bg,
+                        hidden,
+                        act.proj,
+                        act.h,
+                        lw.post_ffw,
+                        true,
+                        cfg.post_norm_eps,
+                    )?;
+                    encode_elem(
+                        &mut pass,
+                        &shared,
+                        &mut writer,
+                        &self.elem_bg,
+                        hidden,
+                        act.x,
+                        act.h,
+                        act.x,
+                        2,
+                        0.0,
+                        0.0,
                     )?;
                 }
-                encode_elem(
-                    &mut pass,
-                    &shared,
-                    &mut writer,
-                    &self.elem_bg,
-                    n_ff,
-                    act.ffn_gate,
-                    act.ffn_up,
-                    act.ffn_gate,
-                    1,
-                    0.0,
-                    0.0,
-                )?;
-                encode_gemv(
-                    &mut pass,
-                    &shared,
-                    &mut writer,
-                    &gems[7],
-                    &lw.w[7],
-                    act.ffn_gate,
-                    act.proj,
-                )?;
-                encode_rmsnorm(
-                    &mut pass,
-                    &shared,
-                    &mut writer,
-                    &self.rms_bg,
-                    hidden,
-                    act.proj,
-                    act.h,
-                    lw.post_ffw,
-                    true,
-                    cfg.post_norm_eps,
-                )?;
-                encode_elem(
-                    &mut pass,
-                    &shared,
-                    &mut writer,
-                    &self.elem_bg,
-                    hidden,
-                    act.x,
-                    act.h,
-                    act.x,
-                    2,
-                    0.0,
-                    0.0,
-                )?;
+                if full && want_logits {
+                    let out_norm = shared
+                        .aux_layout
+                        .output_norm
+                        .ok_or_else(|| gpu_err("missing output_norm aux offset"))?;
+                    encode_rmsnorm(
+                        &mut pass,
+                        &shared,
+                        &mut writer,
+                        &self.rms_bg,
+                        hidden,
+                        act.x,
+                        act.h,
+                        out_norm,
+                        true,
+                        cfg.rms_eps,
+                    )?;
+                    let head = shared
+                        .head
+                        .as_ref()
+                        .ok_or_else(|| gpu_err("missing output head matrix"))?;
+                    let head_bg = self
+                        .head_bg
+                        .as_ref()
+                        .ok_or_else(|| gpu_err("missing output head bind group"))?;
+                    let logits_off = act
+                        .logits
+                        .ok_or_else(|| gpu_err("missing logits scratch offset"))?;
+                    encode_gemv(
+                        &mut pass,
+                        &shared,
+                        &mut writer,
+                        head_bg,
+                        head,
+                        act.h,
+                        logits_off,
+                    )?;
+                    encode_elem(
+                        &mut pass,
+                        &shared,
+                        &mut writer,
+                        &self.elem_bg,
+                        cfg.n_vocab,
+                        logits_off,
+                        logits_off,
+                        logits_off,
+                        3,
+                        cfg.logit_scale.unwrap_or(1.0),
+                        cfg.final_logit_softcap.unwrap_or(0.0),
+                    )?;
+                }
             }
+            // Copy the readback slice (logits for full-GPU logits steps, hidden
+            // state for hybrid prefix steps) after the compute pass.
             if full && want_logits {
-                let out_norm = shared
-                    .aux_layout
-                    .output_norm
-                    .ok_or_else(|| gpu_err("missing output_norm aux offset"))?;
-                encode_rmsnorm(
-                    &mut pass,
-                    &shared,
-                    &mut writer,
-                    &self.rms_bg,
-                    hidden,
-                    act.x,
-                    act.h,
-                    out_norm,
-                    true,
-                    cfg.rms_eps,
-                )?;
-                let head = shared
-                    .head
-                    .as_ref()
-                    .ok_or_else(|| gpu_err("missing output head matrix"))?;
-                let head_bg = self
-                    .head_bg
-                    .as_ref()
-                    .ok_or_else(|| gpu_err("missing output head bind group"))?;
                 let logits_off = act
                     .logits
                     .ok_or_else(|| gpu_err("missing logits scratch offset"))?;
-                encode_gemv(
-                    &mut pass,
-                    &shared,
-                    &mut writer,
-                    head_bg,
-                    head,
-                    act.h,
-                    logits_off,
-                )?;
-                encode_elem(
-                    &mut pass,
-                    &shared,
-                    &mut writer,
-                    &self.elem_bg,
-                    cfg.n_vocab,
-                    logits_off,
-                    logits_off,
-                    logits_off,
-                    3,
-                    cfg.logit_scale.unwrap_or(1.0),
-                    cfg.final_logit_softcap.unwrap_or(0.0),
-                )?;
+                encoder.copy_buffer_to_buffer(
+                    &self.act,
+                    logits_off as u64 * 4,
+                    &self.readback,
+                    0,
+                    (cfg.n_vocab * 4) as u64,
+                );
+            } else if need_hidden_readback {
+                encoder.copy_buffer_to_buffer(
+                    &self.act,
+                    act.x as u64 * 4,
+                    &self.readback,
+                    0,
+                    (hidden * 4) as u64,
+                );
             }
-        }
-        // Copy the readback slice (logits for full-GPU logits steps, hidden
-        // state for hybrid prefix steps) after the compute pass.
-        let need_hidden_readback = !full;
-        if full && want_logits {
-            let logits_off = act
-                .logits
-                .ok_or_else(|| gpu_err("missing logits scratch offset"))?;
-            encoder.copy_buffer_to_buffer(
-                &self.act,
-                logits_off as u64 * 4,
-                &self.readback,
-                0,
-                (cfg.n_vocab * 4) as u64,
-            );
-        } else if need_hidden_readback {
-            encoder.copy_buffer_to_buffer(
-                &self.act,
-                act.x as u64 * 4,
-                &self.readback,
-                0,
-                (hidden * 4) as u64,
-            );
-        }
-        if !writer.data.is_empty() {
-            shared.queue.write_buffer(&self.uniform, 0, &writer.data);
-        }
-        shared.queue.submit(Some(encoder.finish()));
+            if !writer.data.is_empty() {
+                shared.queue.write_buffer(&self.uniform, 0, &writer.data);
+            }
+            shared.queue.submit(Some(encoder.finish()));
+            Ok(())
+        })();
+        let scope_result = scopes.finish();
         let mut data = writer.data;
         data.clear();
         self.uniform_data = data;
+        if let Err(errors) = scope_result {
+            return Err(scope_failure(
+                errors,
+                |err| {
+                    format!(
+                        "out of memory during Muse-Glimmer forward at position {pos} (ctx {}, {} GPU layers): {err}; lower --ctx-size/--max-slots/--gpu-layers or use --device cpu",
+                        self.capacity, shared.gpu_layers
+                    )
+                },
+                |err| {
+                    format!(
+                        "wgpu validation error during Muse-Glimmer forward at position {pos}: {err}"
+                    )
+                },
+            ));
+        }
+        encode_result?;
         let result = if full && want_logits {
             let vals = map_readback_f32(&shared.device, &self.readback, cfg.n_vocab)?;
             self.logits.copy_from_slice(&vals);
@@ -2692,3 +2992,81 @@ const _: fn() = || {
     fn assert_serde<T: Serialize + for<'de> Deserialize<'de>>() {}
     assert_serde::<MuseGlimmerGpuSummary>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_scopes_capture_validation_errors_and_clean_ops() {
+        let Ok((_, device, queue)) = crate::gpu::test_shared_device() else {
+            eprintln!("skipping error_scopes_capture_validation_errors_and_clean_ops: no usable wgpu adapter");
+            return;
+        };
+        let scopes = DeviceErrorScopes::new(&device);
+        let src = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("muse-test-src"),
+            size: 4,
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dst = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("muse-test-dst"),
+            size: 4,
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("muse-test-bad-copy"),
+        });
+        encoder.copy_buffer_to_buffer(&src, 0, &dst, 0, 8);
+        queue.submit(Some(encoder.finish()));
+        let errors = scopes
+            .finish()
+            .expect_err("out-of-bounds copy validation must be captured");
+        let message = scope_failure(
+            errors,
+            |err| format!("out of memory: {err}"),
+            |err| format!("validation: {err}"),
+        )
+        .to_string();
+        assert!(message.contains("validation:"), "{message}");
+
+        let scopes = DeviceErrorScopes::new(&device);
+        let _small = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("muse-test-small"),
+            size: 4,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        assert!(
+            scopes.finish().is_ok(),
+            "valid device ops must leave scopes empty"
+        );
+    }
+
+    #[test]
+    fn oom_message_is_card_mismatch_and_retry_halves_prefix() {
+        let msg =
+            oom_allocation_message(50, 52, 512, DEFAULT_MUSE_VRAM_BUDGET_MIB, "Out of memory");
+        assert!(msg.contains("50/52 layers"), "{msg}");
+        assert!(msg.contains("14,336 MiB"), "{msg}");
+        assert!(msg.contains("16 GB card"), "{msg}");
+        assert!(
+            msg.contains("cannot fix an out-of-memory allocation"),
+            "{msg}"
+        );
+        assert!(!msg.contains("or raise --vram-budget-mib"), "{msg}");
+        assert!(is_out_of_memory_error(&gpu_err(msg)));
+
+        let mut seq = Vec::new();
+        let mut layers = 50usize;
+        while let Some(next) = reduced_prefix_layers(layers) {
+            seq.push(next);
+            layers = next;
+        }
+        assert_eq!(seq, vec![25, 12, 6, 3, 1]);
+        assert_eq!(reduced_prefix_layers(1), None);
+        assert_eq!(reduced_prefix_layers(0), None);
+    }
+}

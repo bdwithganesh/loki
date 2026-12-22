@@ -696,8 +696,11 @@ Muse-Glimmer 1.5 30B GGUF files (`general.architecture = muse-glimmer`) bypass t
 `ModelConfig` path and load through `loki_engine::muse_glimmer` (`docs/MUSE_GLIMMER_CPU.md`,
 `docs/MUSE_GLIMMER_GPU.md`). The CPU runner is unchanged; the wgpu client optionally runs a
 GPU prefix (raw IQ4_XS/Q5_K/Q6_K/F32 GEMV kernels, f32 GPU KV tables/rings, attention, norms,
-RoPE/gate/SwiGLU, planner and hybrid CPU tail) with `--device gpu|auto` and
-`--gpu-layers N|auto|all`, `--vram-budget-mib`.
+RoPE/gate/SwiGLU, planner with per-buffer matrix/head limits, bounded 256 MiB upload staging,
+error-scoped shared/per-slot/forward GPU work, and hybrid CPU tail) with `--device gpu|auto` and
+`--gpu-layers N|auto|all`, `--vram-budget-mib`. `ModelInfo.offload` stays `None` for Muse
+(`muse_glimmer.gpu` carries the layout); `--gpu-layers all`/omitted/`auto` all use the planner
+and `--device cpu --gpu-layers all` remains a valid CPU no-op.
 `loki-formats` includes `muse-glimmer` in the GGUF supported-architecture list, so `loki inspect`
 reports the architecture, 731-tensor/quantization histogram and `loadable: true`.
 `MuseGlimmerConfig::from_gguf` + `validate_tensors` strictly require the 14 architecture keys

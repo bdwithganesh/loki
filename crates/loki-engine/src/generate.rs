@@ -49,10 +49,12 @@ use crate::muse_glimmer::config::{MuseGlimmerConfig, ARCH as MUSE_GLIMMER_ARCH};
 #[cfg(feature = "gpu")]
 use crate::muse_glimmer::gpu::{
     create_shared as muse_gpu_create_shared, gpu_available as muse_gpu_available,
-    plan_layers as muse_gpu_plan_layers, shared_create_runner as muse_gpu_shared_create_runner,
-    shared_full_gpu as muse_gpu_shared_full, shared_label as muse_gpu_shared_label,
-    shared_layers as muse_gpu_shared_layers, storage_limit as muse_gpu_storage_limit,
-    MuseGlimmerGpuRunner, MuseGlimmerHybridRunner, DEFAULT_MUSE_VRAM_BUDGET_MIB,
+    is_out_of_memory_error as muse_gpu_is_oom, plan_layers as muse_gpu_plan_layers,
+    reduced_prefix_layers as muse_gpu_reduced_prefix,
+    shared_create_runner as muse_gpu_shared_create_runner, shared_full_gpu as muse_gpu_shared_full,
+    shared_label as muse_gpu_shared_label, shared_layers as muse_gpu_shared_layers,
+    storage_limit as muse_gpu_storage_limit, MuseGlimmerGpuRunner, MuseGlimmerHybridRunner,
+    DEFAULT_MUSE_VRAM_BUDGET_MIB,
 };
 use crate::muse_glimmer::runner::MuseGlimmerRunner;
 use crate::offload::{geometry_from_gguf, plan_offload, OffloadMode, OffloadPolicy, TierPlan};
@@ -1075,6 +1077,13 @@ impl RunnerBackend {
             RunnerBackend::Gpu(g) => g.num_layers(),
             #[cfg(feature = "gpu")]
             RunnerBackend::Hybrid(h) => h.gpu.num_layers(),
+            // Muse-Glimmer reports the actual GPU prefix (0 on the CPU
+            // runner, full count on a full-GPU runner, split on hybrid).
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerGpu(r) => r.summary().gpu_layers,
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerHybrid(r) => r.summary().gpu_layers,
+            RunnerBackend::MuseGlimmer(_) => 0,
             RunnerBackend::Cpu(_) => 0,
             _ => total_layers,
         }
@@ -3077,30 +3086,47 @@ fn muse_glimmer_backends(
                 planned
             }
         };
-        let shared = match muse_gpu_create_shared(
-            Arc::clone(gguf),
-            cfg.clone(),
-            capacity,
-            slots,
-            resolved,
-            budget_mib,
-        ) {
-            Ok(shared) => shared,
-            Err(error) if device == Device::Auto => {
-                let text = error.to_string();
-                if text.contains("no suitable GPU adapter")
-                    || text.contains("request_device failed")
+        let auto_layers = matches!(gpu_layers, GpuLayers::All | GpuLayers::Auto);
+        let mut attempt_layers = resolved;
+        let shared = loop {
+            match muse_gpu_create_shared(
+                Arc::clone(gguf),
+                cfg.clone(),
+                capacity,
+                slots,
+                attempt_layers,
+                budget_mib,
+            ) {
+                Ok(shared) => break shared,
+                Err(error)
+                    if device == Device::Auto
+                        && auto_layers
+                        && vram_budget_mib.is_none()
+                        && muse_gpu_is_oom(&error)
+                        && muse_gpu_reduced_prefix(attempt_layers).is_some() =>
                 {
-                    let runners =
-                        muse_glimmer_cpu_runners(Arc::clone(gguf), &cfg, capacity, slots)?;
-                    return Ok((
-                        runners,
-                        format!("cpu (muse-glimmer; auto: GPU unavailable: {error})"),
-                    ));
+                    // The default 14,336 MiB budget assumes a 16 GB card; on a
+                    // smaller adapter the automatic plan can exceed what the
+                    // driver/user can allocate. Drop the failed shared context
+                    // (already released) and retry with a halved GPU prefix.
+                    attempt_layers = muse_gpu_reduced_prefix(attempt_layers).unwrap_or(1);
                 }
-                return Err(error);
+                Err(error) if device == Device::Auto => {
+                    let text = error.to_string();
+                    if text.contains("no suitable GPU adapter")
+                        || text.contains("request_device failed")
+                    {
+                        let runners =
+                            muse_glimmer_cpu_runners(Arc::clone(gguf), &cfg, capacity, slots)?;
+                        return Ok((
+                            runners,
+                            format!("cpu (muse-glimmer; auto: GPU unavailable: {error})"),
+                        ));
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
         };
         let label = muse_gpu_shared_label(&shared);
         let full = muse_gpu_shared_full(&shared);
@@ -3129,10 +3155,12 @@ fn muse_glimmer_backends(
 ///
 /// GPU/hybrid execution accepts `--device gpu|auto`, `--gpu-layers
 /// all|auto|N` (prefix hybrid for `1 <= N < n_layer`, full GPU for `N >=
-/// n_layer`) and `--vram-budget-mib`. The CPU path (`--device cpu` or
-/// `--gpu-layers 0`) keeps rejecting GPU-only budget/layer options. Paged KV,
-/// persistent prompt caches, speculative decoding, int8 KV, MoE expert-cache
-/// flags and non-default GPU weight formats stay rejected on both paths.
+/// n_layer`; `all`/omitted/`auto` all use the VRAM planner) and
+/// `--vram-budget-mib`. The CPU path (`--device cpu` or `--gpu-layers 0`)
+/// accepts the default-compatible `--gpu-layers all` no-op but rejects
+/// `Fixed(N > 0)`, `Auto` and `--vram-budget-mib`. Paged KV, persistent
+/// prompt caches, speculative decoding, int8 KV, MoE expert-cache flags and
+/// non-default GPU weight formats stay rejected on both paths.
 fn validate_muse_options(options: &EngineOptions) -> Result<(), EngineError> {
     let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("muse-glimmer: {msg}"));
     if options.speculative != SpeculativeMode::Off || options.draft_model.is_some() {
@@ -4926,13 +4954,20 @@ impl Engine {
                     options.kv_type,
                     options.gpu_weights,
                 ) {
-                    if let Ok(mut plan) = plan_offload(&geom, &OffloadPolicy::default()) {
-                        plan.executed = false;
-                        plan.notes.push(
-                            "advisory geometry/roofline plan only: dedicated backend does not execute the standard offload policy"
-                                .to_string(),
-                        );
-                        offload_plan = Some(plan);
+                    // Muse-Glimmer has its own layer-prefix VRAM planner
+                    // (prefix split, 14,336 MiB default, GPU embedding/head
+                    // accounting). A generic advisory TierPlan would report
+                    // a different layer split/budget, so leave `offload: None`
+                    // and let `muse_glimmer.gpu` be the single layout source.
+                    if !muse_glimmer {
+                        if let Ok(mut plan) = plan_offload(&geom, &OffloadPolicy::default()) {
+                            plan.executed = false;
+                            plan.notes.push(
+                                "advisory geometry/roofline plan only: dedicated backend does not execute the standard offload policy"
+                                    .to_string(),
+                            );
+                            offload_plan = Some(plan);
+                        }
                     }
                 }
             } else {

@@ -43,13 +43,13 @@ struct Cli {
         default_value = "f16"
     )]
     gpu_weights: CliGpuWeights,
-    /// GPU layer offload: N layers on the GPU (standard dense models: last N + head; muse-glimmer: GPU prefix 0..N + CPU tail); 0 = CPU only, omit for all layers, 'auto' picks the most layers fitting --vram-budget-mib.
+    /// GPU layer offload: N layers on the GPU (standard dense models: last N + head; muse-glimmer: GPU prefix 0..N + CPU tail); 0 = CPU only. Omit for all layers on standard models; on muse-glimmer omitted/'all'/'auto' all run the VRAM planner (full GPU when it fits, else the largest prefix fitting --vram-budget-mib). 'auto' picks the most layers fitting --vram-budget-mib.
     #[arg(
         long = "gpu-layers",
         global = true,
         env = "LOKI_GPU_LAYERS",
         value_parser = parse_gpu_layers,
-        value_name = "N|auto"
+        value_name = "N|auto|all"
     )]
     gpu_layers: Option<GpuLayers>,
     /// KV cache element format: f16 (default) or int8 (roughly half the KV memory; symmetric per-head scales).
