@@ -481,8 +481,33 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   `IQ3_XXS`/`IQ3_S`, batch-3 `TQ1_0`/`TQ2_0`/`NVFP4`/`PTQ1_0`; gate/up same type + any supported down type) are copied directly from the GGUF
   mmap on misses when `--moe-expert-format auto` (or
   `raw`) selects raw storage, otherwise experts are packed into `f16`/`f32`/`q8_0` (`auto` fallback
-  or explicit packed format). Pinned host caches, disk expert tiers, and layer-pinned partial fast
-  paths are not yet implemented (tracked in `docs/PORTING.md` and `docs/MOE_GPU.md`).
+  or explicit packed format). Layer-pinned partial fast paths are implemented (Phase 2C-1); generic
+  host RAM/disk expert tiers for the standard CPU/hybrid backends are covered by the unified
+  offload layer below, while GPU+disk MoE expert streaming is not yet wired (tracked in
+  `docs/PORTING.md`, `docs/MOE_GPU.md`, and `docs/OFFLOADING.md`).
+- **Unified tiered offload (`--offload-mode`, host RAM LRU, NVMe expert pack):** `offload.rs`
+  provides `OffloadMode` (`auto|cpu|gpu|gpu+ram|cpu+gpu|gpu+disk|cpu+disk`), `OffloadPolicy`,
+  `TierGeometry`/`TierPlan` and a pure roofline planner (active-byte route split across VRAM / host
+  RAM / mmap-disk tiers, budget validation with clean `impossible offload plan (<mode>): ...`
+  errors, 600 GB/s VRAM / 55 GB/s RAM / 32 GB/s PCIe / 14.7 GB/s NVMe constants). Every
+  `ModelInfo` carries `offload: Option<TierPlan>` (also printed by `loki info`), and `serve
+  /props` exposes `offload` plus `offload_runtime` when a host/disk expert tier is active.
+  `host_cache.rs` adds a fallible byte-budgeted thread-safe LRU (`HostCache`, shared `Arc` entries,
+  hit/miss/eviction/bypass stats) and a fallibly pre-allocated 4 KiB-aligned `HostSlabPool`.
+  `disk_stream.rs` adds block-aligned fixed-record `RecordStore` over `loki-io::OverlappedFile` and
+  a bounded `PrefetchRing` (2–4 staging buffers, worker thread, batched overlapped IOCP reads, FIFO
+  delivery, recycle-on-drop, cancel/shutdown). `expert_tier.rs` composes them into a shared
+  `Arc<ExpertTier>` for standard MoE routed experts: exact raw `gate/up/down` slices from the host
+  RAM LRU, or from a block-aligned `loki-experts.lokipack` in `--moe-expert-dir` through the
+  prefetch ring, or from the GGUF mmap fallback. New global flags: `--offload-mode`
+  (`LOKI_OFFLOAD_MODE`), `--ram-budget-mib` (`LOKI_RAM_BUDGET_MIB`), `--host-expert-cache-mib`
+  (`LOKI_HOST_EXPERT_CACHE_MIB`, 0 disables), `--moe-expert-dir` (`LOKI_MOE_EXPERT_DIR`), and
+  `--prefetch-slots` (`LOKI_PREFETCH_SLOTS`, 2..=4). Explicit CPU-only modes reject `--device gpu`
+  and GPU modes reject `--device cpu`; `--moe-expert-dir`/`--host-expert-cache-mib` require MoE;
+  dense `gpu+disk` uses the existing paged-KV disk tier, and `gpu+disk` on MoE returns a clear
+  unsupported error. Both single-token decode and grouped batch prefill/verify (plus the CPU
+  prefix of hybrid runs) dispatch routed experts through the tier with bit-identical outputs. See
+  [docs/OFFLOADING.md](OFFLOADING.md) for modes, pack format, benchmarks and limits.
 - **GPU page-cache & concurrency primitives (MFlashKV-inspired, pure Rust/WGSL):** `loki-engine`
   adds `gpu_lru` (a single-dispatch, single-workgroup GPU LRU directory with a device-side count,
   full-`u32` keys, replayable persistent buffers, and a read-only `view()`, equivalent to

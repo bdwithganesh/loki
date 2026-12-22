@@ -1,4 +1,4 @@
-//! End-to-end parity between native GGUF fixtures and equivalent Hugging Face
+﻿//! End-to-end parity between native GGUF fixtures and equivalent Hugging Face
 //! SafeTensors directories synthesized through `loki-formats`.
 //!
 //! Every fixture is generated from one logical weight list and encoded both as
@@ -744,6 +744,11 @@ fn engine_options(max_materialize_bytes: Option<u64>) -> EngineOptions {
         moe_expert_format: MoeExpertFormat::Auto,
         moe_fast_path: MoeFastPath::Off,
         max_materialize_bytes,
+        offload_mode: loki_engine::OffloadMode::Auto,
+        ram_budget_mib: None,
+        host_expert_cache_mib: None,
+        moe_expert_dir: None,
+        prefetch_slots: 0,
     }
 }
 

@@ -11,7 +11,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use loki_engine::{
     Device, Engine, EngineOptions, GenerationStats, GpuLayers, GpuWeightFormat, KvCacheType,
-    ModelInfo, MoeExpertFormat, MoeFastPath, SpeculativeMode, DEFAULT_DRAFT_MAX,
+    ModelInfo, MoeExpertFormat, MoeFastPath, OffloadMode, SpeculativeMode, DEFAULT_DRAFT_MAX,
 };
 use serde_json::json;
 
@@ -71,6 +71,17 @@ pub struct ServerConfig {
     /// Materialization budget for Hugging Face SafeTensors synthesis
     /// (`--max-materialize-mib`); `None` uses the 16 GiB default.
     pub max_materialize_bytes: Option<u64>,
+    /// Unified offload tiering mode (`--offload-mode`).
+    pub offload_mode: OffloadMode,
+    /// General host RAM tier budget in MiB (`--ram-budget-mib`).
+    pub ram_budget_mib: Option<u64>,
+    /// Host RAM LRU routed-expert cache budget in MiB
+    /// (`--host-expert-cache-mib`).
+    pub host_expert_cache_mib: Option<u64>,
+    /// On-disk MoE expert record pack directory (`--moe-expert-dir`).
+    pub moe_expert_dir: Option<PathBuf>,
+    /// Disk prefetch ring depth (`--prefetch-slots`; 0 = default 2).
+    pub prefetch_slots: u32,
     /// DeepSeek-V4.1 load extras (Engram companion path, cache budgets,
     /// prefill chunk, degraded mode); defaults auto-discover the sibling table.
     pub deepseek: loki_engine::DeepSeekLoadExtras,
@@ -103,6 +114,11 @@ impl ServerConfig {
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Auto,
             max_materialize_bytes: None,
+            offload_mode: OffloadMode::Auto,
+            ram_budget_mib: None,
+            host_expert_cache_mib: None,
+            moe_expert_dir: None,
+            prefetch_slots: 0,
             deepseek: loki_engine::DeepSeekLoadExtras::default(),
         }
     }
@@ -526,6 +542,11 @@ pub fn spawn_model_load(
             moe_expert_format: state.config().moe_expert_format,
             moe_fast_path: state.config().moe_fast_path,
             max_materialize_bytes: state.config().max_materialize_bytes,
+            offload_mode: state.config().offload_mode,
+            ram_budget_mib: state.config().ram_budget_mib,
+            host_expert_cache_mib: state.config().host_expert_cache_mib,
+            moe_expert_dir: state.config().moe_expert_dir.clone(),
+            prefetch_slots: state.config().prefetch_slots,
         };
         let extras = state.config().deepseek.clone();
         match Engine::load_with_engram(&model_path, options, &extras) {

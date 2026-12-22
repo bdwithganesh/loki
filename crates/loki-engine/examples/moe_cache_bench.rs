@@ -522,6 +522,11 @@ fn run() -> Result<(), String> {
                     MoeFastPath::Auto
                 },
                 max_materialize_bytes: None,
+                offload_mode: loki_engine::OffloadMode::Auto,
+                ram_budget_mib: None,
+                host_expert_cache_mib: None,
+                moe_expert_dir: None,
+                prefetch_slots: 0,
             };
             let engine = Engine::load(&model_path, options)
                 .map_err(|e| format!("load synthetic fixture: {e}"))?;

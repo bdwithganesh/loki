@@ -9,7 +9,7 @@ use clap::{Args, Parser, Subcommand};
 use loki::engine::{
     ChatMessage, ChatOptions, Device, Engine, EngineOptions, GenerateRequest, GenerationOutput,
     GenerationStats, GpuLayers, GpuWeightFormat, KvCacheType, MoeExpertFormat, MoeFastPath,
-    SamplingParams, SpeculativeMode, StreamEvent, DEFAULT_DRAFT_MAX, SPEC_MAX_DRAFTS,
+    OffloadMode, SamplingParams, SpeculativeMode, StreamEvent, DEFAULT_DRAFT_MAX, SPEC_MAX_DRAFTS,
 };
 use loki::gguf::{quantize_gguf, GgmlType, QuantRecipe, QuantTarget, QuantizeOptions};
 use loki::registry;
@@ -70,6 +70,50 @@ struct Cli {
         value_name = "MIB"
     )]
     vram_budget_mib: Option<u64>,
+    /// Unified offload tiering mode: auto, cpu, gpu, gpu+ram, cpu+gpu, gpu+disk, or cpu+disk.
+    #[arg(
+        long = "offload-mode",
+        global = true,
+        env = "LOKI_OFFLOAD_MODE",
+        value_enum,
+        default_value = "auto"
+    )]
+    offload_mode: CliOffloadMode,
+    /// General host RAM tier budget in MiB (used by the offload planner and as the host-expert cache budget when --host-expert-cache-mib is unset).
+    #[arg(
+        long = "ram-budget-mib",
+        global = true,
+        env = "LOKI_RAM_BUDGET_MIB",
+        value_parser = parse_ram_budget_mib,
+        value_name = "MIB"
+    )]
+    ram_budget_mib: Option<u64>,
+    /// Host RAM LRU cache budget in MiB for routed MoE experts (0 disables the cache; overrides --ram-budget-mib for the expert tier).
+    #[arg(
+        long = "host-expert-cache-mib",
+        global = true,
+        env = "LOKI_HOST_EXPERT_CACHE_MIB",
+        value_parser = parse_host_expert_cache_mib,
+        value_name = "MIB"
+    )]
+    host_expert_cache_mib: Option<u64>,
+    /// Directory for the on-disk MoE expert record pack (loki-experts.lokipack) used by the NVMe expert tier.
+    #[arg(
+        long = "moe-expert-dir",
+        global = true,
+        env = "LOKI_MOE_EXPERT_DIR",
+        value_name = "DIR"
+    )]
+    moe_expert_dir: Option<PathBuf>,
+    /// Disk prefetch ring depth for expert streaming (2..=4; default 2 = double-buffered, 3 = triple-buffered).
+    #[arg(
+        long = "prefetch-slots",
+        global = true,
+        env = "LOKI_PREFETCH_SLOTS",
+        value_parser = parse_prefetch_slots,
+        value_name = "N"
+    )]
+    prefetch_slots: Option<u32>,
     /// Enable paged / streamed GPU KV cache with a disk tier in this directory.
     #[arg(long = "kv-page-dir", global = true, env = "LOKI_KV_PAGE_DIR")]
     kv_page_dir: Option<PathBuf>,
@@ -258,6 +302,71 @@ fn parse_vram_budget_mib(s: &str) -> Result<u64, String> {
     Ok(v)
 }
 
+fn parse_ram_budget_mib(s: &str) -> Result<u64, String> {
+    let v: u64 = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid RAM budget '{s}' (expected a positive integer in MiB)"))?;
+    if v == 0 {
+        return Err(
+            "RAM budget must be positive (>= 1 MiB); omit the flag to disable it".to_string(),
+        );
+    }
+    v.checked_mul(1024 * 1024)
+        .ok_or_else(|| format!("RAM budget {v} MiB is too large"))?;
+    Ok(v)
+}
+
+fn parse_host_expert_cache_mib(s: &str) -> Result<u64, String> {
+    let v: u64 = s.trim().parse().map_err(|_| {
+        format!("invalid host expert cache size '{s}' (expected a non-negative integer in MiB)")
+    })?;
+    v.checked_mul(1024 * 1024)
+        .ok_or_else(|| format!("host expert cache size {v} MiB is too large"))?;
+    Ok(v)
+}
+
+fn parse_prefetch_slots(s: &str) -> Result<u32, String> {
+    let v: u32 = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid prefetch slots '{s}' (expected 2..=4)"))?;
+    if !(2..=4).contains(&v) {
+        return Err(format!("prefetch slots must be between 2 and 4, got {v}"));
+    }
+    Ok(v)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
+enum CliOffloadMode {
+    #[default]
+    Auto,
+    Cpu,
+    Gpu,
+    #[value(name = "gpu+ram", alias = "gpu-ram")]
+    GpuRam,
+    #[value(name = "cpu+gpu", alias = "cpu-gpu", alias = "gpu+cpu")]
+    CpuGpu,
+    #[value(name = "gpu+disk", alias = "gpu-disk")]
+    GpuDisk,
+    #[value(name = "cpu+disk", alias = "cpu-disk")]
+    CpuDisk,
+}
+
+impl From<CliOffloadMode> for OffloadMode {
+    fn from(value: CliOffloadMode) -> Self {
+        match value {
+            CliOffloadMode::Auto => OffloadMode::Auto,
+            CliOffloadMode::Cpu => OffloadMode::Cpu,
+            CliOffloadMode::Gpu => OffloadMode::Gpu,
+            CliOffloadMode::GpuRam => OffloadMode::GpuRam,
+            CliOffloadMode::CpuGpu => OffloadMode::CpuGpu,
+            CliOffloadMode::GpuDisk => OffloadMode::GpuDisk,
+            CliOffloadMode::CpuDisk => OffloadMode::CpuDisk,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
 enum CliKvType {
     #[default]
@@ -293,6 +402,11 @@ struct RuntimeFlags {
     moe_expert_format: MoeExpertFormat,
     moe_fast_path: MoeFastPath,
     max_materialize_bytes: Option<u64>,
+    offload_mode: OffloadMode,
+    ram_budget_mib: Option<u64>,
+    host_expert_cache_mib: Option<u64>,
+    moe_expert_dir: Option<PathBuf>,
+    prefetch_slots: u32,
     spec: SpecArgs,
     /// DeepSeek-V4.1 Engram companion path (explicit or env).
     deepseek_engram_table: Option<PathBuf>,
@@ -1007,6 +1121,11 @@ fn load_model(path: &Path, ctx: Option<usize>, rt: RuntimeFlags, announce: bool)
             moe_expert_format: rt.moe_expert_format,
             moe_fast_path: rt.moe_fast_path,
             max_materialize_bytes: rt.max_materialize_bytes,
+            offload_mode: rt.offload_mode,
+            ram_budget_mib: rt.ram_budget_mib,
+            host_expert_cache_mib: rt.host_expert_cache_mib,
+            moe_expert_dir: rt.moe_expert_dir.clone(),
+            prefetch_slots: rt.prefetch_slots,
         },
         &extras,
     )
@@ -1214,6 +1333,11 @@ async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Resu
         moe_expert_format: rt.moe_expert_format,
         moe_fast_path: rt.moe_fast_path,
         max_materialize_bytes: rt.max_materialize_bytes,
+        offload_mode: rt.offload_mode,
+        ram_budget_mib: rt.ram_budget_mib,
+        host_expert_cache_mib: rt.host_expert_cache_mib,
+        moe_expert_dir: rt.moe_expert_dir.clone(),
+        prefetch_slots: rt.prefetch_slots,
         deepseek,
     };
     serve::serve(config).await
@@ -1463,6 +1587,11 @@ fn cpu_validation_runtime(mut rt: RuntimeFlags) -> RuntimeFlags {
     rt.kv_page_dir = None;
     rt.kv_pool_mib = None;
     rt.kv_page_kib = None;
+    rt.offload_mode = OffloadMode::Auto;
+    rt.ram_budget_mib = None;
+    rt.host_expert_cache_mib = None;
+    rt.moe_expert_dir = None;
+    rt.prefetch_slots = 0;
     rt.spec = SpecArgs::off();
     rt
 }
@@ -1862,6 +1991,11 @@ async fn main() -> Result<()> {
         moe_expert_format: cli.moe_expert_format.into(),
         moe_fast_path: cli.moe_fast_path.into(),
         max_materialize_bytes: cli.max_materialize_mib,
+        offload_mode: cli.offload_mode.into(),
+        ram_budget_mib: cli.ram_budget_mib,
+        host_expert_cache_mib: cli.host_expert_cache_mib,
+        moe_expert_dir: cli.moe_expert_dir,
+        prefetch_slots: cli.prefetch_slots.unwrap_or(0),
         spec: SpecArgs::off(),
         deepseek_engram_table: cli.engram_table,
         deepseek_no_engram: cli.no_engram,
@@ -2470,6 +2604,11 @@ mod tests {
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Auto,
             max_materialize_bytes: None,
+            offload_mode: OffloadMode::Auto,
+            ram_budget_mib: None,
+            host_expert_cache_mib: None,
+            moe_expert_dir: None,
+            prefetch_slots: 0,
             spec: SpecArgs::off(),
             deepseek_engram_table: None,
             deepseek_no_engram: false,
@@ -2654,5 +2793,93 @@ mod tests {
         assert_eq!(defaults.expert_cache_mib, 57_344);
         assert_eq!(defaults.prefill_chunk, 512);
         assert_eq!(defaults.expert_io_threads, 8);
+    }
+
+    #[test]
+    fn offload_flags_parse_and_validate() {
+        let cli = Cli::try_parse_from([
+            "loki",
+            "--offload-mode",
+            "cpu+disk",
+            "--ram-budget-mib",
+            "4096",
+            "--host-expert-cache-mib",
+            "1024",
+            "--moe-expert-dir",
+            "experts",
+            "--prefetch-slots",
+            "3",
+            "run",
+            "model.gguf",
+            "--prompt",
+            "hi",
+        ])
+        .unwrap();
+        assert_eq!(cli.offload_mode, CliOffloadMode::CpuDisk);
+        assert_eq!(OffloadMode::from(cli.offload_mode), OffloadMode::CpuDisk);
+        assert_eq!(cli.ram_budget_mib, Some(4096));
+        assert_eq!(cli.host_expert_cache_mib, Some(1024));
+        assert_eq!(cli.moe_expert_dir.as_deref(), Some(Path::new("experts")));
+        assert_eq!(cli.prefetch_slots, Some(3));
+
+        let defaults =
+            Cli::try_parse_from(["loki", "run", "model.gguf", "--prompt", "hi"]).unwrap();
+        assert_eq!(defaults.offload_mode, CliOffloadMode::Auto);
+        assert_eq!(defaults.ram_budget_mib, None);
+        assert_eq!(defaults.host_expert_cache_mib, None);
+        assert_eq!(defaults.moe_expert_dir, None);
+        assert_eq!(defaults.prefetch_slots, None);
+
+        for (mode, expected) in [
+            ("auto", CliOffloadMode::Auto),
+            ("cpu", CliOffloadMode::Cpu),
+            ("gpu", CliOffloadMode::Gpu),
+            ("gpu+ram", CliOffloadMode::GpuRam),
+            ("gpu-ram", CliOffloadMode::GpuRam),
+            ("cpu+gpu", CliOffloadMode::CpuGpu),
+            ("gpu+disk", CliOffloadMode::GpuDisk),
+            ("cpu-disk", CliOffloadMode::CpuDisk),
+        ] {
+            let cli = Cli::try_parse_from([
+                "loki",
+                "--offload-mode",
+                mode,
+                "run",
+                "model.gguf",
+                "--prompt",
+                "hi",
+            ])
+            .unwrap();
+            assert_eq!(cli.offload_mode, expected, "{mode}");
+        }
+        // Host expert cache explicitly accepts 0 (disable the cache).
+        let cli = Cli::try_parse_from([
+            "loki",
+            "--host-expert-cache-mib",
+            "0",
+            "run",
+            "model.gguf",
+            "--prompt",
+            "hi",
+        ])
+        .unwrap();
+        assert_eq!(cli.host_expert_cache_mib, Some(0));
+
+        for bad in [
+            vec!["--ram-budget-mib", "0"],
+            vec!["--ram-budget-mib", "lots"],
+            vec!["--host-expert-cache-mib", "-1"],
+            vec!["--prefetch-slots", "1"],
+            vec!["--prefetch-slots", "5"],
+            vec!["--offload-mode", "bogus"],
+        ] {
+            let mut args = vec!["loki"];
+            args.extend(bad.iter().copied());
+            args.extend(["run", "model.gguf", "--prompt", "hi"]);
+            assert!(
+                Cli::try_parse_from(&args).is_err(),
+                "expected parse failure for {bad:?}"
+            );
+        }
     }
 }
