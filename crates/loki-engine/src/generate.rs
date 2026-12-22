@@ -3085,6 +3085,7 @@ fn glm5_next_backends(
     moe_expert_cache_mib: Option<u64>,
     host_expert_cache_mib: Option<u64>,
     moe_fast_path: MoeFastPath,
+    options: &EngineOptions,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let cpu_path = device == Device::Cpu || gpu_layers == GpuLayers::Fixed(0);
     if cpu_path {
@@ -3105,6 +3106,7 @@ fn glm5_next_backends(
                 "GPU backend requested but support is not compiled in (build loki-engine with the `gpu` feature)".to_string(),
             ));
         }
+        validate_glm5_next_auto_cpu_fallback(options)?;
         let runners = glm5_next_cpu_runners(gguf, cfg, capacity, slots)?;
         Ok((runners, "cpu (glm5-next)".to_string()))
     }
@@ -3117,6 +3119,7 @@ fn glm5_next_backends(
                     "GPU backend requested but failed to initialize: {e}"
                 )));
             }
+            validate_glm5_next_auto_cpu_fallback(options)?;
             let runners = glm5_next_cpu_runners(gguf, cfg, capacity, slots)?;
             return Ok((
                 runners,
@@ -3150,6 +3153,7 @@ fn glm5_next_backends(
                                 budget_mib
                             )));
                         }
+                        validate_glm5_next_auto_cpu_fallback(options)?;
                         let runners = glm5_next_cpu_runners(gguf, cfg, capacity, slots)?;
                         return Ok((
                             runners,
@@ -3197,6 +3201,16 @@ fn glm5_next_backends(
         }
         Ok((runners, label))
     }
+}
+
+/// Validate the CPU-cloned options used when `--device auto` falls back to
+/// the CPU runner because no GPU adapter is available (explicit GPU-only
+/// budget/cache/format flags must be rejected rather than silently ignored).
+fn validate_glm5_next_auto_cpu_fallback(options: &EngineOptions) -> Result<(), EngineError> {
+    let mut cpu = options.clone();
+    cpu.device = Device::Cpu;
+    cpu.gpu_layers = GpuLayers::Fixed(0);
+    validate_glm5_next_options(&cpu)
 }
 
 /// Validate engine options for the `glm5-next` backend.
@@ -3955,6 +3969,7 @@ fn load_backends(
     moe_fast_path: MoeFastPath,
     tier_spec: Option<&ExpertTierSpec>,
     tier_out: &mut Option<Arc<crate::expert_tier::ExpertTier>>,
+    options: &EngineOptions,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let slots = slots.max(1);
     if gguf.architecture() == Some(MIMO2_ARCH) {
@@ -3999,6 +4014,7 @@ fn load_backends(
             moe_expert_cache_mib,
             effective_host_cache,
             moe_fast_path,
+            options,
         );
     }
     if gguf.architecture() == Some(MINIMAXM3_ARCH) {
@@ -5441,9 +5457,10 @@ impl Engine {
                 ) {
                     // Dedicated backends with their own layout source
                     // (Muse-Glimmer prefix planner; DeepSeek `deepseek_v41_gpu`
-                    // summary) do not execute the standard offload policy and
-                    // must not publish a misleading generic advisory plan.
-                    if !muse_glimmer && !deepseek_v41 {
+                    // summary; GLM-5 `glm5_next.gpu` summary) do not execute
+                    // the standard offload policy and must not publish a
+                    // misleading generic advisory plan.
+                    if !muse_glimmer && !deepseek_v41 && !glm5_next {
                         if let Ok(mut plan) = plan_offload(&geom, &OffloadPolicy::default()) {
                             plan.executed = false;
                             plan.notes.push(
@@ -5742,6 +5759,7 @@ impl Engine {
                 options.moe_fast_path,
                 tier_spec.as_ref(),
                 &mut offload_tier,
+                &options,
             )?
         };
         // Reconcile the analytic plan with the backend that actually loaded
@@ -13376,6 +13394,43 @@ mod moe_raw_audit_tests {
 
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(f32_model.parent().unwrap());
+    }
+
+    #[test]
+    fn glm5_auto_cpu_fallback_rejects_explicit_gpu_only_options() {
+        let base = EngineOptions {
+            device: Device::Auto,
+            context_size: Some(64),
+            max_slots: 1,
+            prompt_cache: false,
+            ..EngineOptions::default()
+        };
+        assert!(validate_glm5_next_auto_cpu_fallback(&base).is_ok());
+        let mut layers = base.clone();
+        layers.gpu_layers = GpuLayers::Fixed(4);
+        assert!(validate_glm5_next_auto_cpu_fallback(&layers).is_ok());
+        let mut auto_layers = base.clone();
+        auto_layers.gpu_layers = GpuLayers::Auto;
+        assert!(validate_glm5_next_auto_cpu_fallback(&auto_layers).is_ok());
+        for mutate in [
+            (|o: &mut EngineOptions| o.vram_budget_mib = Some(8192)) as fn(&mut EngineOptions),
+            |o: &mut EngineOptions| o.moe_expert_cache_mib = Some(1024),
+            |o: &mut EngineOptions| o.host_expert_cache_mib = Some(2048),
+            |o: &mut EngineOptions| o.moe_host_cache_mib = Some(2048),
+            |o: &mut EngineOptions| o.moe_expert_format = MoeExpertFormat::Raw,
+            |o: &mut EngineOptions| o.moe_fast_path = MoeFastPath::Off,
+        ] {
+            let mut o = base.clone();
+            mutate(&mut o);
+            match validate_glm5_next_auto_cpu_fallback(&o) {
+                Err(EngineError::UnsupportedFeature(msg)) => {
+                    assert!(msg.starts_with("glm5-next: "), "{msg}");
+                }
+                other => {
+                    panic!("explicit GPU-only option must be rejected on CPU fallback: {other:?}")
+                }
+            }
+        }
     }
 
     #[test]

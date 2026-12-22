@@ -574,7 +574,8 @@ Implemented on top of the unchanged single-file contiguous GGUF path:
   1,188 tensors, 203,529,761,280 tensor bytes, 426.19B params, `minimaxm31_sakura`,
   `loadable: true`, ignoring the single-file `mmproj-f16.gguf` companion and `.cache/`
   subdirectory; a split-named projection companion would be a second shard set). MiniMax now
-  has a CPU text backend (`minimaxm3`) and GLM-5.3-Flash has the `glm5-next` CPU text backend;
+  has a CPU text backend (`minimaxm3`) and GLM-5.3-Flash has the `glm5-next` CPU and wgpu
+  hybrid GPU backends;
   other split families remain pending an adapter.
 
 - **Tests.** `loki-gguf` unit (3 `split` tests incl. case-insensitive grouping, 1-of-1 exclusion and duplicate-normalized-index rejection) + `tests/split.rs` (11 tests: 3-shard and header-only-shard-0
@@ -651,9 +652,10 @@ Implemented (`loki-engine/src/config.rs`):
   required 41-key geometry + 12-key tokenizer metadata, full 1,412-tensor inventory (1,383 for
   text-only 45-block conversions with `nextn_predict_layers = 0`) and split-aware byte-range
   validation, `glm4` pre-tokenizer and native chat renderer; see
-  [docs/GLM5_NEXT_CPU.md](GLM5_NEXT_CPU.md)). The MTP block 45 is validated but skipped;
-  GPU/hybrid execution, MTP drafting, paged KV, snapshots, int8 KV, speculative decoding, MoE
-  cache options and vision are deferred and rejected cleanly at load.
+  [docs/GLM5_NEXT_CPU.md](GLM5_NEXT_CPU.md); GPU/hybrid backend details are in
+  [docs/GLM5_GPU.md](GLM5_GPU.md)). The MTP block 45 is validated but skipped;
+  MTP drafting, paged KV, snapshots, int8 KV, speculative decoding, packed GPU weight formats
+  and vision are deferred and rejected cleanly at load.
 
 Rejected at load time with `UnsupportedArchitecture` or `UnsupportedFeature`:
 
@@ -1113,21 +1115,33 @@ single-target types and heuristic mixed recipes/fallback).
   `--host-expert-cache-mib`/`--moe-host-cache-mib`, `--moe-expert-format auto|raw`,
   `--moe-fast-path auto|off`); GPU routing with top-8 index readback per MoE layer;
   `--gpu-layers all|auto|N|0` (first N layers GPU + unchanged CPU tail via
-  `Glm5NextCpuTailRunner`), `ModelInfo.glm5_next.gpu`, `gpu`/`hybrid (glm5-next ...)` labels,
-  `kv_cache_bytes_at`/state accounting, `--device auto` adapter fallback. Tests: synthetic tiny
-  F32 GPU/hybrid parity 0.000000, quantized 4-layer raw-block fixture covering all seven types
-  (GPU vs CPU max abs 3.2e-5, hybrid 3.3e-5; VRAM eviction, shared host-cache hits, two slots
-  sharing one context, prefetch-off, rewind, hybrid prefill, exact state sum),
-  budget/capacity/error-rollback/planner test, six GPU kernel unit tests (Sinkhorn, KDA
-  delta/decay, MLA dense/sparse, indexer ties/tails, MoE route ties/bias/extremes, clamped
-  SwiGLU expert gate/up), and env-gated real-checkpoint GPU-vs-CPU parity (`LOKI_GLM5_MODEL`):
+  `Glm5NextCpuTailRunner` allocating only tail-layer state), `ModelInfo.glm5_next.gpu`,
+  `ModelInfo.gpu_layers` reporting the real prefix, `gpu`/`hybrid (glm5-next ...)` labels,
+  `kv_cache_bytes_at`/state accounting, serve `/props` `glm5_next` (incl. nested `gpu`),
+  `ModelInfo.offload = None` (dedicated backend policy), `--device auto` adapter fallback
+  (explicit GPU-only flags rejected on CPU fallback). Exact-size per-submit uniform-arena
+  allocation under a serialized device lock (no 512 KiB per-batch over-reservation, drains only
+  on wrap); RAII validation/OOM error scopes wrap forward/reset/readback/init and roll back to
+  position 0 on error. Tests: synthetic tiny F32 GPU/hybrid parity 0.000000, quantized 6-layer
+  / 4-MoE-layer raw-block fixture covering all seven types incl. Q6_K/Q8_0/F32 routed experts
+  (GPU vs CPU max abs 5.6e-5, hybrid 5.6e-5; VRAM eviction, host-cache hits, two slots sharing
+  one context, concurrent wrapped-arena slots, error-scope rollback/retry, CPU tail partial state
+  allocation, prefetch-off, rewind, hybrid prefill, exact state sum), budget/capacity/error-
+  rollback/planner structural-error tests, non-env GPU option validation + auto-fallback tests,
+  serve `/props` synthetic test, six GPU kernel unit tests (Sinkhorn, KDA delta/decay, MLA
+  dense/sparse, indexer ties/tails, MoE route ties/bias/extremes, clamped SwiGLU expert
+  gate/up), and env-gated real-checkpoint GPU-vs-CPU parity (`LOKI_GLM5_MODEL`; separate hybrid
+  binary):
   raw `Hi` token `[154822]`/top-3 `[154822,315,304]`/logprob -0.000108 identical to CPU; R1
-  19-token prompt greedy prefix `[785,1196,374,10156]`. Measured RTX 4080 16 GB Vulkan release
-  (ctx 64, 2 GiB host cache, one slot): load 12.4-15.4 s; dense 8.82 GiB + aux 15.4 MiB + 195
-  VRAM expert slots/2.87 GiB (135 host slots/1.99 GiB) at the default 12 GiB VRAM budget; raw
-  `Hi` 5.6-7.8 s; R1 19-token prompt cold 49-78 s / warm 23-43 s prefill and 0.74-1.11 tok/s
-  warm decode (0.39-0.57 cold) — bandwidth/expert-streaming-bound at the tested host cache, no
-  full-GPU-resident claim; details in [docs/GLM5_GPU.md](GLM5_GPU.md).
+  19-token prompt greedy prefix `[785,1196,374,10156]`; hybrid 40-GPU/5-CPU-layer raw `Hi`
+  matches the same token/top-3/logprob and exact GPU+CPU state sum. Measured RTX 4080 16 GB
+  Vulkan release (ctx 64, 2 GiB host cache, one slot): load 9.7-15.8 s; dense 8.82 GiB + aux
+  15.4 MiB + 195 VRAM expert slots/2.87 GiB (135 host slots/1.99 GiB) at the default 12 GiB
+  VRAM budget; raw `Hi` 4.5-7.8 s; R1 19-token prompt cold 41-78 s / warm 23-43 s prefill and
+  0.74-0.96 tok/s warm decode (0.57-0.65 cold). Arena exact-size/scope fixes did not reach the
+  3-10 tok/s target: still bandwidth/expert-streaming-bound at the tested 2 GiB host cache and
+  not faster than the CPU page-cache path; no full-GPU-resident claim. Details in
+  [docs/GLM5_GPU.md](GLM5_GPU.md).
 - **Deferred / rejected:** MTP/NextN block 45 execution/drafting, speculative decoding, paged KV,
   slot snapshots/persistent prompt caches, int8 KV, packed GPU weight/expert formats, GPU+disk
   expert packs and multimodal inputs; on the CPU path (`--device cpu`/`--gpu-layers 0`) explicit
@@ -1140,24 +1154,37 @@ single-target types and heuristic mixed recipes/fallback).
 
 This section records the full verification history.
 
-- GLM-5.3-Flash wgpu GPU/hybrid backend (`feat/glm-gpu`): `cargo fmt --all -- --check` clean;
-  `cargo check --workspace --all-targets`, `cargo check -p loki-engine --features fixtures
-  --all-targets` and `cargo check -p loki-engine --no-default-features --all-targets` zero
-  warnings; `cargo test --workspace` = **1051 passed, 0 failed, 2 ignored** (1049
-  unit/integration + 2 `loki-io` doctests; RTX 4080 zero adapter skips; engine lib 540 passed + 1
-  ignored, formats 101, CLI 27, gguf 101 + 1 ignored, tokenizer 16, registry 4, serve 64, io 74 +
-  2 doctests; `loki-engine` integration `glm5_next` 9, `glm5_next_config` 6, `glm5_next_ops` 9,
-  `glm5_next_real` 6); `LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture`
-  passes the same 1051 with **154 skip lines** (baseline 144 + 9 GLM-5 adapter-skipped GPU tests
-  + 1 new env-gated real GPU test); release `loki-cli` and `loki-engine --features fixtures
+- GLM-5.3-Flash wgpu GPU/hybrid backend (`feat/glm-gpu` + audit fixes on merged master `c2bff82`):
+  `cargo fmt --all -- --check` clean; `cargo check --workspace --all-targets`,
+  `cargo check -p loki-engine --features fixtures --all-targets` and
+  `cargo check -p loki-engine --no-default-features --all-targets` zero warnings; `cargo test
+  --workspace` = **1080 passed, 0 failed, 2 ignored** (1078 unit/integration + 2 `loki-io`
+  doctests; RTX 4080 zero adapter skips; engine lib 552 passed + 1 ignored, engine 689 +1
+  ignored: 16 deepseek_v41, 16 formats, 12 glm5_next, 6 config, 9 ops, 6 real, 1 real_hybrid,
+  27 mimo2, 10 minimaxm3, 21 muse_glimmer, 13 qwen4exp; formats 101, CLI 27, gguf 101 + 1
+  ignored, tokenizer 16, registry 4, serve 66, io 74 + 2 doctests);
+  `LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture` passes the same
+  1080 with **174 skip lines** (master 162 + 6 GLM-5 GPU kernel unit tests + 4 GPU integration
+  tests + 2 env-gated real GPU tests); release `loki-cli` and `loki-engine --features fixtures
   --examples` builds succeed; dense/paged RTX 4080 regression hashes unchanged
   (`0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30` dense 32-token 296 bytes;
   `6545d742cf22510b7f176cc045175df25cdbaf4b67e0d4d6fe15d7b2c62da5d8` dense/paged 16-token 158
-  bytes). Env-gated real-checkpoint release test (`LOKI_GLM5_MODEL` set, RTX 4080 Vulkan): GPU raw
-  `Hi` token `[154822]`/top-3 `[154822,315,304]`/logprob -0.000108 identical to CPU same-session
-  run; R1 19-token prompt greedy prefix `[785,1196,374,10156]`; timings and tier layout in
-  `docs/GLM5_GPU.md`. Hygiene: banned project-name matches 0 repo-wide, no hardcoded local paths
-  in new code/tests/docs (checkpoint passed only via `LOKI_GLM5_MODEL`).
+  bytes). Audit fixes: exact-size per-submit uniform-arena allocation under a device-op lock
+  with wrap-only drains (no lifetime race / per-batch over-reservation), RAII validation/OOM
+  error scopes around init/forward/reset/readback with runner rollback, real-test capacity bug
+  fixed, serve `/props` `glm5_next` (+ synthetic test), `ModelInfo.offload = None` policy,
+  hybrid CPU-tail state allocated only for `N..45`, planner structural errors preserved, GPU
+  option validation + expert-type matrix tests. Env-gated release real tests (`LOKI_GLM5_MODEL`,
+  `LOKI_GLM5_RUN_SMOKE=1`, `LOKI_GLM5_GPU_CPU_CHAT=1`): 6 `glm5_next_real` passed (raw `Hi`
+  `[154822]`/top-3 `[154822,315,304]`/logprob -0.000108; CPU R1 tokens match
+  `[785,1196,374,10156]`; CPU same-session raw Hi 2.23 s / R1 prefill 15.0 s + 1.91 s decode)
+  and `glm5_next_real_hybrid` passed (40 GPU + 5 CPU layers load 4.3 s, raw `Hi` 3.73 s,
+  snapshot rejection).
+  Final full-GPU run: load 15.8 s, raw `Hi` 4.51 s, R1 cold prefill 38.7 s / 4-token decode
+  0.771 tok/s, warm prefill 21.2 s / 1.181 tok/s — slower than CPU page-cache path; 3-10 tok/s
+  target not reached (expert-streaming/PCIe-bound at 2 GiB host cache); timings and contention
+  caveat in `docs/GLM5_GPU.md`. Hygiene: banned project-name matches 0 repo-wide, no hardcoded
+  local paths in new code/tests/docs (checkpoint passed only via `LOKI_GLM5_MODEL`).
 - Dense GPU small-model speed (`feat/dense-gpu-speed`, merged master `0497988`): single-pass
   decode encoding + next-token command-buffer prefetch in `gpu.rs` (`GpuRunner::encode_decode_cb`,
   `prefetch_cmd`, `write_state` before submit) and warp-per-row 8-rows-per-workgroup decode kernels

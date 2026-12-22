@@ -881,9 +881,10 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   `SlotState::layer_byte_size` layout), VRAM expert LRU + host-RAM LRU with threaded prefetch,
   mmap cold fallback, GPU route selection with top-8 index readback per MoE layer, reported in
   `ModelInfo.glm5_next.gpu`, serve `/props` `glm5_next`, and the `gpu (glm5-next gpu: ...)` /
-  `hybrid (glm5-next ...)` labels; `ModelInfo.offload` is `None` for the dedicated GLM GPU
-  runner (matching Muse/DeepSeek); `--device auto` falls back to the CPU runner only when no
-  adapter is available. Real-checkpoint parity: GPU/CPU greedy raw `Hi` token `[154822]`,
+  `hybrid (glm5-next ...)` labels; `ModelInfo.offload` is `None` for `glm5-next` (matching
+  Muse/DeepSeek); `--device auto` falls back to the CPU runner only when no adapter is available
+  (rejecting explicit GPU-only budget/cache/format flags on fallback). Real-checkpoint parity:
+  GPU/CPU greedy raw `Hi` token `[154822]`,
   identical top-3 `[154822, 315, 304]` and logprob ≈ -0.000108; R1 19-token chat prompt greedy
   prefix `[785, 1196, 374, 10156]`. On the CPU path (`--device cpu` / `--gpu-layers 0`) explicit
   GPU layers, `Auto`, GPU budget/cache/format options and `--host-expert-cache-mib` are rejected
@@ -2360,18 +2361,19 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (**1062 unit/integration tests + 2 loki-io doctests = 1064 passing test cases; 2 ignored
-helpers; RTX 4080 zero GPU adapter skips; 162 GPU/env no-adapter skip lines with real-model env vars
-unset** - split GGUF + multi-format + MiniMax-M3 + MiMo2 CPU/GPU + GLM5-next + DeepSeek-V4.1 CPU/GPU + Muse-Glimmer CPU/GPU + Qwen4exp CPU/GPU counts:
+Unit tests (**1078 unit/integration tests + 2 loki-io doctests = 1080 passing test cases; 2 ignored
+helpers; RTX 4080 zero GPU adapter skips; 174 GPU/env no-adapter skip lines with real-model env vars
+unset** - split GGUF + multi-format + MiniMax-M3 + MiMo2 CPU/GPU + GLM5-next CPU/GPU + DeepSeek-V4.1 CPU/GPU + Muse-Glimmer CPU/GPU + Qwen4exp CPU/GPU counts:
 `loki-formats` 101 [24 lib unit tests + 4 `convert` + 16 `hf_mapping` + 11 `inspect` + 11
 `legacy_v3` + 9 `legacy_v3_deepseek` + 9 `safetensors` + 7 `split_gguf` + 10 `torch_bin`],
-`loki-cli` 27 [18 lib + 9 `formats_cli`], `loki-engine` 674 passed + 1 ignored [545 lib passed +
-1 ignored helper (incl. GLM/DeepSeek/Muse/Qwen4 GPU unit tests, Muse error-scope/OOM unit tests,
+`loki-cli` 27 [18 lib + 9 `formats_cli`], `loki-engine` 689 passed + 1 ignored [552 lib passed +
+1 ignored helper (incl. GLM/DeepSeek/Muse/Qwen4 GPU unit tests, 6 GLM-5 GPU kernel units, GLM
+auto-fallback validation, Muse error-scope/OOM unit tests,
 fullstack offload planner/host LRU/disk prefetch ring/expert-tier tests, and env-gated real-weight parity tests), 16
-`deepseek_v41`, 16 `formats`, 6 `glm5_next`, 6 `glm5_next_config`, 9 `glm5_next_ops`, 5
-`glm5_next_real`, 27 `mimo2`, 10 `minimaxm3`, 21 `muse_glimmer`, 13 `qwen4exp`], `loki-gguf` 101
+`deepseek_v41`, 16 `formats`, 12 `glm5_next`, 6 `glm5_next_config`, 9 `glm5_next_ops`, 6
+`glm5_next_real`, 1 `glm5_next_real_hybrid`, 27 `mimo2`, 10 `minimaxm3`, 21 `muse_glimmer`, 13 `qwen4exp`], `loki-gguf` 101
 passed + 1 ignored helper [89 lib + 1 `simd_env` + 11 `split`], `loki-tokenizer` 16 [13 lib + 3
-`llama4_pre`], `loki-registry` 4, `loki-serve` 65, `loki-io` 74 + 2 doctests): the following historical baseline summary records the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,
+`llama4_pre`], `loki-registry` 4, `loki-serve` 66, `loki-io` 74 + 2 doctests): the following historical baseline summary records the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,
 parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512
 per-type fallback, subprocess `LOKI_SIMD` integration test, all 34 dot kernels on
 encoded/edge/zero-scale rows, 5 bit-exact dequant kernels, F16/BF16 special values,

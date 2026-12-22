@@ -1031,7 +1031,7 @@ impl Glm5NextCpuTailRunner {
         }
         let weights = RunnerWeights::load(&gguf, &cfg)?;
         let logits = vec![0.0f32; cfg.n_vocab];
-        let state = SlotState::new(&cfg);
+        let state = SlotState::new_range(&cfg, start_layer);
         Ok(Self {
             gguf,
             cfg,
@@ -1069,6 +1069,13 @@ impl Glm5NextCpuTailRunner {
         (self.start_layer..self.cfg.text_layers)
             .map(|layer| SlotState::layer_byte_size(&self.cfg, capacity, layer))
             .fold(0usize, |acc, v| acc.saturating_add(v))
+    }
+
+    /// Number of layers for which this tail actually allocated state.
+    #[doc(hidden)]
+    pub fn allocated_state_layers(&self) -> usize {
+        self.state.kda.iter().filter(|slot| slot.is_some()).count()
+            + self.state.mla.iter().filter(|slot| slot.is_some()).count()
     }
 
     pub fn logits(&self) -> &[f32] {

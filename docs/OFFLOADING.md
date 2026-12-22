@@ -59,9 +59,11 @@ pack is built lazily only if a CPU/hybrid prefix runner is actually created
 Dedicated backends (`qwen4exp`, `mimo2`, `minimaxm31_sakura`, `glm5-next`,
 `muse-glimmer`, `deepseek_v41`) keep their own options and reject the new
 fullstack offload flags with a clear error (glm5-next additionally accepts
-`--moe-host-cache-mib` as its GPU host-RAM expert-cache alias); their
-`ModelInfo.offload` still
-contains a geometry/roofline plan for diagnostics.
+`--moe-host-cache-mib` as its GPU host-RAM expert-cache alias). Dedicated GPU
+layout backends (`muse-glimmer`, `deepseek_v41`, `glm5-next`) report
+`ModelInfo.offload = None` rather than synthesizing a misleading generic
+advisory plan; the remaining dedicated backends record the advisory
+geometry/roofline plan.
 
 ## 3. Flags and budgets
 
@@ -466,8 +468,8 @@ mechanics, not to predict real-model throughput.
   `--host-expert-cache-mib` (MiMo2) and `--moe-host-cache-mib` (standard MoE).
 * Serve `/props` test asserts `offload.resolved_mode == "cpu"`, roofline
   numeric fields, and absence of `offload_runtime` when no tier is active.
-* Workspace `cargo test --workspace` (merged tree + GLM-5 GPU): 1049 unit/integration + 2 doctests = **1051 passed**, 0 failed, 2 ignored helpers (engine 662 +1 ignored, CLI 27, formats 101, gguf 101 +1 ignored, tokenizer 16, registry 4, serve 64, io 74 +2 doctests); RTX 4080
-  default run zero GPU adapter skips; no-adapter run 1049 unit/integration + 2 doctests = 1051 passed, 0 failed, 2 ignored, **154** `skipping ...` lines (144 + 9 GLM-5 adapter-skipped GPU tests + 1 new env-gated real GPU test).
+* Workspace `cargo test --workspace` (merged master c2bff82 + GLM-5 GPU audit): 1078 unit/integration + 2 doctests = **1080 passed**, 0 failed, 2 ignored helpers (engine 689 +1 ignored, CLI 27, formats 101, gguf 101 +1 ignored, tokenizer 16, registry 4, serve 66, io 74 +2 doctests); RTX 4080
+  default run zero GPU adapter skips; no-adapter run 1078 unit/integration + 2 doctests = 1080 passed, 0 failed, 2 ignored, **174** `skipping ...` lines (master 162 + 6 GLM-5 GPU kernel unit tests + 4 GPU integration tests + 2 env-gated real GPU tests).
 * Dense/paged regression hashes unchanged:
   `0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30` (dense
   32-token) and `6545d742cf22510b7f176cc045175df25cdbaf4b67e0d4d6fe15d7b2c62da5d8`
@@ -510,7 +512,9 @@ mechanics, not to predict real-model throughput.
   allocations. After load the plan is reconciled with the actual GPU layer
   count, actual MoE pool/upload-ring bytes and any CPU fallback, and
   `executed = true`; dedicated-architecture plans stay `executed = false` as
-  advisory diagnostics. `ModelInfo.backend` (startup logs, `loki info`,
+  advisory diagnostics, except dedicated GPU layout backends (`muse-glimmer`,
+  `deepseek_v41`, `glm5-next`) which report `ModelInfo.offload = None`.
+  `ModelInfo.backend` (startup logs, `loki info`,
   `/props`) reports the actual backend label.
 * **Prefetch ring** reads fixed-size records in FIFO order with a single
   worker; multi-queue NVMe parallelism beyond `slots` (2-4) overlapped reads

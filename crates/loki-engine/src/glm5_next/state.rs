@@ -98,9 +98,22 @@ pub struct SlotState {
 
 impl SlotState {
     pub fn new(cfg: &Glm5NextConfig) -> Self {
+        Self::new_range(cfg, 0)
+    }
+
+    /// Allocate state only for layers `start_layer..cfg.text_layers` (prefix
+    /// entries stay `None` with no heap allocation). Used by the hybrid CPU
+    /// tail so its host RAM matches `state_bytes_at`/`Glm5NextGpuLayout`
+    /// instead of duplicating the GPU-resident prefix state.
+    pub fn new_range(cfg: &Glm5NextConfig, start_layer: usize) -> Self {
         let mut kda = Vec::with_capacity(cfg.text_layers);
         let mut mla = Vec::with_capacity(cfg.text_layers);
         for layer in 0..cfg.text_layers {
+            if layer < start_layer {
+                kda.push(None);
+                mla.push(None);
+                continue;
+            }
             match cfg.layer_types.get(layer) {
                 Some(MixerKind::Mla) => {
                     kda.push(None);

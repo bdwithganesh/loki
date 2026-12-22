@@ -74,6 +74,71 @@ fn mib(v: u64) -> u64 {
     v.saturating_mul(1024 * 1024)
 }
 
+struct GpuScopeErrors {
+    oom: Option<wgpu::Error>,
+    validation: Option<wgpu::Error>,
+}
+
+fn scope_failure(errors: GpuScopeErrors, context: &str) -> EngineError {
+    if let Some(err) = errors.oom {
+        return EngineError::Inference(format!(
+            "glm5-next gpu: {context}: wgpu out of memory: {err}"
+        ));
+    }
+    if let Some(err) = errors.validation {
+        return EngineError::Inference(format!(
+            "glm5-next gpu: {context}: wgpu validation error: {err}"
+        ));
+    }
+    EngineError::Inference(format!("glm5-next gpu: {context}: unknown GPU error"))
+}
+
+/// RAII validation + out-of-memory error scopes: errors raised while the guard
+/// is open are captured instead of hitting wgpu's uncaptured-error handler
+/// (which panics). `finish` pops both scopes and returns them; dropping an
+/// unfinished guard closes the scopes so they never leak onto the device.
+struct DeviceErrorScopes<'a> {
+    device: &'a wgpu::Device,
+    open: bool,
+}
+
+impl<'a> DeviceErrorScopes<'a> {
+    fn new(device: &'a wgpu::Device) -> Self {
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        Self { device, open: true }
+    }
+
+    fn pop(&mut self) -> (Option<wgpu::Error>, Option<wgpu::Error>) {
+        if !self.open {
+            return (None, None);
+        }
+        self.open = false;
+        let oom = pollster::block_on(self.device.pop_error_scope());
+        let validation = pollster::block_on(self.device.pop_error_scope());
+        (oom, validation)
+    }
+
+    fn check(&mut self) -> Result<(), GpuScopeErrors> {
+        let (oom, validation) = self.pop();
+        if oom.is_none() && validation.is_none() {
+            Ok(())
+        } else {
+            Err(GpuScopeErrors { oom, validation })
+        }
+    }
+
+    fn finish(mut self) -> Result<(), GpuScopeErrors> {
+        self.check()
+    }
+}
+
+impl Drop for DeviceErrorScopes<'_> {
+    fn drop(&mut self) {
+        let _ = self.pop();
+    }
+}
+
 fn align4(n: usize) -> usize {
     (n + 3) & !3
 }
@@ -1219,6 +1284,7 @@ impl GemvParams {
 struct DispatchRec {
     entry: &'static str,
     bg: Arc<wgpu::BindGroup>,
+    /// Byte offset inside the batch's uniform region (made absolute at submit).
     offset: u32,
     grid: (u32, u32),
 }
@@ -1227,7 +1293,6 @@ struct Batch<'a> {
     shared: &'a Glm5NextGpuShared,
     scratch: &'a wgpu::Buffer,
     gpu_id: u64,
-    base: u64,
     uniform: Vec<u8>,
     records: Vec<DispatchRec>,
     encoder: wgpu::CommandEncoder,
@@ -1236,12 +1301,10 @@ struct Batch<'a> {
 
 impl<'a> Batch<'a> {
     fn new(shared: &'a Glm5NextGpuShared, gpu_id: u64, scratch: &'a wgpu::Buffer) -> Self {
-        let base = shared.reserve_uniform_region();
         Self {
             shared,
             scratch,
             gpu_id,
-            base,
             uniform: Vec::new(),
             records: Vec::new(),
             encoder: shared
@@ -1295,11 +1358,10 @@ impl<'a> Batch<'a> {
             .extend_from_slice(bytemuck::cast_slice(uniform));
         self.uniform.resize(slot + stride, 0);
         let bg = self.shared.bind_group_for(self.gpu_id, buffers);
-        let offset = self.base + slot as u64;
         self.records.push(DispatchRec {
             entry,
             bg,
-            offset: offset as u32,
+            offset: slot as u32,
             grid,
         });
     }
@@ -1903,41 +1965,86 @@ impl<'a> Batch<'a> {
                     .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                         label: Some("loki-glm5-gpu"),
                     });
-            self.base = self.shared.reserve_uniform_region();
             return Err(EngineError::Inference(error));
         }
-        if !self.records.is_empty() {
-            self.shared
-                .queue
-                .write_buffer(&self.shared.uniform_arena, self.base, &self.uniform);
-            {
-                let mut pass = self
-                    .encoder
-                    .begin_compute_pass(&wgpu::ComputePassDescriptor {
-                        label: Some("loki-glm5-gpu"),
-                        timestamp_writes: None,
-                    });
-                for rec in &self.records {
-                    let pipeline = self.shared.pipes.get(rec.entry).unwrap_or_else(|| {
-                        panic!("glm5-next gpu: missing pipeline '{}'", rec.entry)
-                    });
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, rec.bg.as_ref(), &[rec.offset]);
-                    pass.dispatch_workgroups(rec.grid.0, rec.grid.1, 1);
+        // Allocate the uniform region here from the exact number of dispatches
+        // in this batch (never at Batch::new), holding the cursor mutex through
+        // queue.submit so the cursor cannot wrap and overwrite a region before
+        // that region's command buffer has been submitted. The surrounding
+        // forward/reset operation holds `device_op_lock` and an error scope, so
+        // when the arena is full poll(Wait) drains every prior submission before
+        // resetting the cursor.
+        let mut arena_cursor = self
+            .shared
+            .uniform_cursor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let stride = self.shared.uniform_stride;
+        let needed = self.records.len() as u64 * stride;
+        let arena_size = self.shared.uniform_arena.size();
+        let mut base = 0u64;
+        let result: Result<(), EngineError> = (|| {
+            if !self.records.is_empty() {
+                if needed > arena_size || needed == 0 {
+                    return Err(EngineError::Inference(format!(
+                        "glm5-next gpu: batch uniform region {needed} bytes exceeds the {arena_size}-byte uniform arena"
+                    )));
+                }
+                if *arena_cursor + needed > arena_size {
+                    let _ = self.shared.device.poll(wgpu::Maintain::Wait);
+                    *arena_cursor = 0;
+                }
+                base = *arena_cursor;
+                self.shared
+                    .queue
+                    .write_buffer(&self.shared.uniform_arena, base, &self.uniform);
+                {
+                    let mut pass = self
+                        .encoder
+                        .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                            label: Some("loki-glm5-gpu"),
+                            timestamp_writes: None,
+                        });
+                    for rec in &self.records {
+                        let pipeline = self.shared.pipes.get(rec.entry).unwrap_or_else(|| {
+                            panic!("glm5-next gpu: missing pipeline '{}'", rec.entry)
+                        });
+                        let offset = u32::try_from(base + rec.offset as u64).map_err(|_| {
+                            EngineError::Inference(
+                                "glm5-next gpu: dynamic uniform offset exceeds u32".into(),
+                            )
+                        })?;
+                        pass.set_pipeline(pipeline);
+                        pass.set_bind_group(0, rec.bg.as_ref(), &[offset]);
+                        pass.dispatch_workgroups(rec.grid.0, rec.grid.1, 1);
+                    }
                 }
             }
-            self.records.clear();
-            self.uniform.clear();
+            let next = self
+                .shared
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("loki-glm5-gpu"),
+                });
+            let finished = std::mem::replace(&mut self.encoder, next).finish();
+            self.shared.queue.submit(Some(finished));
+            if !self.records.is_empty() {
+                *arena_cursor += needed;
+            }
+            Ok(())
+        })();
+        drop(arena_cursor);
+        self.records.clear();
+        self.uniform.clear();
+        if let Err(error) = result {
+            self.encoder =
+                self.shared
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("loki-glm5-gpu"),
+                    });
+            return Err(error);
         }
-        let next = self
-            .shared
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("loki-glm5-gpu"),
-            });
-        let finished = std::mem::replace(&mut self.encoder, next).finish();
-        self.shared.queue.submit(Some(finished));
-        self.base = self.shared.reserve_uniform_region();
         Ok(())
     }
 }
@@ -2096,12 +2203,21 @@ fn estimate_prefix(
         let info = gguf
             .tensor(name)
             .ok_or_else(|| EngineError::MissingTensor(name.to_string()))?;
-        if DenseKind::from_ggml(info.ty).is_none() {
-            return Err(EngineError::UnsupportedFeature(format!(
+        let kind = DenseKind::from_ggml(info.ty).ok_or_else(|| {
+            EngineError::UnsupportedFeature(format!(
                 "glm5-next gpu: dense tensor '{name}' uses unsupported storage type {:?}",
                 info.ty
+            ))
+        })?;
+        let cols = info.dims.first().copied().unwrap_or(0) as usize;
+        if cols == 0 {
+            return Err(EngineError::Inference(format!(
+                "glm5-next gpu: dense tensor '{name}' has no columns"
             )));
         }
+        kind.row_words(cols).map_err(|e| {
+            EngineError::UnsupportedFeature(format!("glm5-next gpu: dense tensor '{name}': {e}"))
+        })?;
         dense_bytes = dense_bytes.saturating_add(info.byte_len as u64);
         Ok(())
     };
@@ -2221,6 +2337,7 @@ pub fn glm5_gpu_plan_layers(
     let slots = slots.max(1);
     let readback_full = ((cfg.n_vocab + cfg.moe.used + 4) * 4) as u64;
     let mut best = 0usize;
+    let mut first_structural_error: Option<EngineError> = None;
     for n in (1..=cfg.text_layers).rev() {
         let readback = if n == cfg.text_layers {
             readback_full
@@ -2229,7 +2346,16 @@ pub fn glm5_gpu_plan_layers(
         };
         let est = match estimate_prefix(gguf, cfg, capacity, n, readback) {
             Ok(e) => e,
-            Err(_) => continue,
+            Err(e) => {
+                // Missing/unsupported tensors or misaligned rows are real
+                // configuration errors, not "does not fit the budget": keep
+                // the first one for diagnostics instead of silently choosing a
+                // smaller prefix or reporting 0/45 layers fit.
+                if first_structural_error.is_none() {
+                    first_structural_error = Some(e);
+                }
+                continue;
+            }
         };
         let min_needed = match prefix_footprint(&est, cfg, slots, UNIFORM_ARENA_BYTES, 4096) {
             Some(v) => v,
@@ -2261,6 +2387,9 @@ pub fn glm5_gpu_plan_layers(
         }
         best = n;
         break;
+    }
+    if let Some(error) = first_structural_error {
+        return Err(error);
     }
     Ok(best)
 }
@@ -2321,7 +2450,12 @@ pub struct Glm5NextGpuShared {
     layout_info: Glm5NextGpuLayout,
     uniform_arena: wgpu::Buffer,
     uniform_stride: u64,
+    /// Byte cursor into the uniform arena; allocated inside `Batch::submit`
+    /// under `device_op_lock` from the exact batch size.
     uniform_cursor: Mutex<u64>,
+    /// Serializes scoped GPU submissions/readbacks across slots so error scopes
+    /// and uniform-region lifetime wrapping stay consistent.
+    device_op_lock: Mutex<()>,
     bg_cache: Mutex<HashMap<[usize; 9], Arc<wgpu::BindGroup>>>,
 }
 
@@ -2646,8 +2780,9 @@ impl Glm5NextGpuShared {
         };
 
         // ---- upload dense weights / aux tables / build pipelines ----
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
-        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        // RAII scopes avoid leaking on an early `?` return; `check()` below
+        // maps wgpu errors to clean EngineErrors.
+        let mut scopes = DeviceErrorScopes::new(&device);
         let hidden = cfg.n_embd;
         let qkv = cfg.kda.qkv_dim;
         let hd = cfg.kda.head_dim;
@@ -3026,17 +3161,14 @@ impl Glm5NextGpuShared {
             pipes.insert(entry, make_pipe(&device, &layout, &ops_module, entry));
         }
         let _ = device.poll(wgpu::Maintain::Wait);
-        let oom_error = pollster::block_on(device.pop_error_scope());
-        let validation_error = pollster::block_on(device.pop_error_scope());
-        if let Some(error) = validation_error {
-            return Err(EngineError::Inference(format!(
-                "glm5-next gpu: wgpu validation error while preparing the model: {error}"
-            )));
-        }
-        if let Some(error) = oom_error {
-            return Err(EngineError::UnsupportedFeature(format!(
-                "glm5-next gpu: GPU VRAM allocation failed while uploading weights/expert cache ({error}); lower --moe-expert-cache-mib/--vram-budget-mib, lower --ctx-size, or use --device cpu"
-            )));
+        if let Err(errors) = scopes.check() {
+            if errors.oom.is_some() {
+                return Err(EngineError::UnsupportedFeature(format!(
+                    "glm5-next gpu: GPU VRAM allocation failed while uploading weights/expert cache ({}); lower --moe-expert-cache-mib/--vram-budget-mib, lower --ctx-size, or use --device cpu",
+                    scope_failure(errors, "model upload")
+                )));
+            }
+            return Err(scope_failure(errors, "preparing the model"));
         }
         let cache_alloc = cache.allocated_bytes();
         if cache_alloc != (total_slots as u64).saturating_mul(slot_bytes as u64) && total_slots > 0
@@ -3128,6 +3260,7 @@ impl Glm5NextGpuShared {
             uniform_arena,
             uniform_stride,
             uniform_cursor: Mutex::new(0),
+            device_op_lock: Mutex::new(()),
             bg_cache: Mutex::new(HashMap::new()),
         });
         Ok(shared)
@@ -3145,31 +3278,26 @@ impl Glm5NextGpuShared {
         self.layers.len()
     }
 
-    fn reserve_uniform_region(&self) -> u64 {
-        let reserve = self.uniform_stride * BATCH_UNIFORM_SLOTS as u64;
-        let arena_size = self.uniform_arena.size();
-        {
-            let mut cur = self
-                .uniform_cursor
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if *cur + reserve <= arena_size {
-                let base = *cur;
-                *cur += reserve;
-                return base;
-            }
-        }
-        let _ = self.device.poll(wgpu::Maintain::Wait);
+    /// Test hook: place the arena cursor so the next non-empty submit wraps.
+    #[doc(hidden)]
+    pub fn force_uniform_arena_wrap(&self) {
         let mut cur = self
             .uniform_cursor
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *cur + reserve > arena_size {
-            *cur = 0;
-        }
-        let base = *cur;
-        *cur += reserve;
-        base
+        *cur = self
+            .uniform_arena
+            .size()
+            .saturating_sub(self.uniform_stride);
+    }
+
+    /// Test hook: current byte cursor into the uniform arena.
+    #[doc(hidden)]
+    pub fn uniform_cursor_bytes(&self) -> u64 {
+        *self
+            .uniform_cursor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn bind_group_for(&self, gpu_id: u64, buffers: [&wgpu::Buffer; 8]) -> Arc<wgpu::BindGroup> {
@@ -3285,13 +3413,29 @@ fn map_read_u32(
     bytes: u64,
 ) -> Result<Vec<u32>, EngineError> {
     let (tx, rx) = std::sync::mpsc::channel();
+    let scopes = DeviceErrorScopes::new(device);
     rb.slice(0..bytes)
         .map_async(wgpu::MapMode::Read, move |res| {
             let _ = tx.send(res);
         });
     let _ = device.poll(wgpu::Maintain::Wait);
-    rx.recv()
-        .map_err(|_| EngineError::Inference("glm5-next gpu: readback callback dropped".into()))?
+    let scope_result = scopes.finish();
+    if let Err(errors) = scope_result {
+        if let Ok(Ok(())) = rx.try_recv() {
+            rb.unmap();
+        }
+        return Err(scope_failure(errors, "readback map/poll"));
+    }
+    let map_result = match rx.try_recv() {
+        Ok(result) => result,
+        Err(_) => {
+            let _ = device.poll(wgpu::Maintain::Wait);
+            rx.recv().map_err(|_| {
+                EngineError::Inference("glm5-next gpu: readback callback dropped".into())
+            })?
+        }
+    };
+    map_result
         .map_err(|e| EngineError::Inference(format!("glm5-next gpu: readback map failed: {e}")))?;
     let out: Vec<u32> = {
         let view = rb.slice(0..bytes).get_mapped_range();
@@ -3303,7 +3447,7 @@ fn map_read_u32(
     Ok(out)
 }
 
-fn read_words_from(
+fn read_words_from_inner(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     src: &wgpu::Buffer,
@@ -3329,15 +3473,33 @@ fn read_words_from(
             src.size()
         )));
     }
+    let scopes = DeviceErrorScopes::new(device);
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("loki-glm5-readback"),
     });
     encoder.copy_buffer_to_buffer(src, src_off, rb, 0, bytes);
     queue.submit(Some(encoder.finish()));
+    let _ = device.poll(wgpu::Maintain::Wait);
+    let scope_result = scopes.finish();
+    if let Err(errors) = scope_result {
+        return Err(scope_failure(errors, "readback copy submit"));
+    }
     map_read_u32(device, rb, bytes)
 }
 
-fn read_f32_from(
+#[cfg(test)]
+fn read_words_from(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    src: &wgpu::Buffer,
+    src_word_off: u32,
+    count: usize,
+    rb: &wgpu::Buffer,
+) -> Result<Vec<u32>, EngineError> {
+    read_words_from_inner(device, queue, src, src_word_off, count, rb)
+}
+
+fn read_f32_from_inner(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     src: &wgpu::Buffer,
@@ -3346,7 +3508,7 @@ fn read_f32_from(
     rb: &wgpu::Buffer,
 ) -> Result<Vec<f32>, EngineError> {
     Ok(
-        read_words_from(device, queue, src, src_word_off, count, rb)?
+        read_words_from_inner(device, queue, src, src_word_off, count, rb)?
             .into_iter()
             .map(f32::from_bits)
             .collect(),
@@ -3565,6 +3727,7 @@ pub struct Glm5NextGpuRunner {
     staging: Vec<u8>,
     last_routes: Vec<u32>,
     fail_next_readback: Cell<bool>,
+    fail_next_gpu_op: Cell<bool>,
 }
 
 impl Drop for Glm5NextGpuRunner {
@@ -3619,8 +3782,7 @@ impl Glm5NextGpuRunner {
         }
         let top_k = cfg.moe.used.max(1);
         let width = cfg.hc_width();
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
-        device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let mut scopes = DeviceErrorScopes::new(device);
         let scratch = storage_rw(device, "loki-glm5-scratch", scratch_bytes);
         let state = storage_rw(device, "loki-glm5-state", state_words * 4);
         let active_experts = storage_rw(device, "loki-glm5-active-experts", active_bytes);
@@ -3636,18 +3798,16 @@ impl Glm5NextGpuRunner {
             },
         );
         let _ = device.poll(wgpu::Maintain::Wait);
-        let oom_error = pollster::block_on(device.pop_error_scope());
-        let validation_error = pollster::block_on(device.pop_error_scope());
-        if let Some(error) = validation_error {
-            return Err(EngineError::Inference(format!(
-                "glm5-next gpu: wgpu validation error while allocating runner state: {error}"
-            )));
+        if let Err(errors) = scopes.check() {
+            if errors.oom.is_some() {
+                return Err(EngineError::UnsupportedFeature(format!(
+                    "glm5-next gpu: GPU VRAM allocation failed while creating runner state ({}); lower --ctx-size / slots or use --device cpu",
+                    scope_failure(errors, "runner state allocation")
+                )));
+            }
+            return Err(scope_failure(errors, "allocating runner state"));
         }
-        if let Some(error) = oom_error {
-            return Err(EngineError::UnsupportedFeature(format!(
-                "glm5-next gpu: GPU VRAM allocation failed while creating runner state ({error}); lower --ctx-size / slots or use --device cpu"
-            )));
-        }
+        drop(scopes);
         let staging = if shared.layout_info.active_expert_bytes_per_slot > 0 {
             vec![0u8; top_k * shared.slot_bytes]
         } else {
@@ -3669,6 +3829,7 @@ impl Glm5NextGpuRunner {
             staging,
             last_routes: Vec::new(),
             fail_next_readback: Cell::new(false),
+            fail_next_gpu_op: Cell::new(false),
         };
         if let Err(error) = runner.reset_state_gpu() {
             return Err(error);
@@ -3680,42 +3841,65 @@ impl Glm5NextGpuRunner {
         self.fail_next_readback.set(true);
     }
 
+    /// Test hook: inject an invalid command-buffer copy into the next GPU
+    /// submission so the error scope / reset path is exercised.
+    #[doc(hidden)]
+    pub fn inject_gpu_validation_failure(&mut self) {
+        self.fail_next_gpu_op.set(true);
+    }
+
     pub fn reset(&mut self) {
         let _ = self.reset_state_gpu();
     }
 
     fn reset_state_gpu(&mut self) -> Result<(), EngineError> {
         let shared = Arc::clone(&self.shared);
-        let mut batch = Batch::new(&shared, self.gpu_id, &self.scratch);
-        let words = shared.state_words;
-        if words > 0 {
-            let n = u32::try_from(words).map_err(|_| {
-                EngineError::Inference("glm5-next gpu: state buffer exceeds u32 words".into())
-            })?;
-            let grid_x = (n.div_ceil(256)).min(1024).max(1);
-            let stride = grid_x * 256;
-            let p = OpParams::new().n(words as usize).a(stride).off(0, 0);
-            batch.ops(
-                "zero_f32",
-                p,
-                [
-                    &self.state,
-                    &shared.dummy,
-                    &shared.dummy,
-                    &shared.dummy,
-                    &shared.dummy,
-                    &shared.dummy,
-                    &shared.dummy,
-                    &shared.dummy,
-                ],
-                (grid_x, 1),
-            );
+        let op_guard = shared
+            .device_op_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let scopes = DeviceErrorScopes::new(&shared.device);
+        let result = (|| -> Result<(), EngineError> {
+            let mut batch = Batch::new(&shared, self.gpu_id, &self.scratch);
+            let words = shared.state_words;
+            if words > 0 {
+                let n = u32::try_from(words).map_err(|_| {
+                    EngineError::Inference("glm5-next gpu: state buffer exceeds u32 words".into())
+                })?;
+                let grid_x = (n.div_ceil(256)).min(1024).max(1);
+                let stride = grid_x * 256;
+                let p = OpParams::new().n(words as usize).a(stride).off(0, 0);
+                batch.ops(
+                    "zero_f32",
+                    p,
+                    [
+                        &self.state,
+                        &shared.dummy,
+                        &shared.dummy,
+                        &shared.dummy,
+                        &shared.dummy,
+                        &shared.dummy,
+                        &shared.dummy,
+                        &shared.dummy,
+                    ],
+                    (grid_x, 1),
+                );
+            }
+            batch.submit()?;
+            self.pos = 0;
+            self.tokens.clear();
+            self.last_routes.clear();
+            Ok(())
+        })();
+        let scope_result = scopes.finish();
+        drop(op_guard);
+        match result {
+            Err(error) => Err(error),
+            Ok(()) => match scope_result {
+                Ok(()) => Ok(()),
+                Err(errors) => Err(scope_failure(errors, "GPU state reset")),
+            },
         }
-        batch.submit()?;
-        self.pos = 0;
-        self.tokens.clear();
-        self.last_routes.clear();
-        Ok(())
     }
 
     pub fn config(&self) -> &Glm5NextConfig {
@@ -3905,6 +4089,31 @@ impl Glm5NextGpuRunner {
         want_stack: bool,
     ) -> Result<Option<Vec<f32>>, EngineError> {
         let shared = Arc::clone(&self.shared);
+        let op_guard = shared
+            .device_op_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let scopes = DeviceErrorScopes::new(&shared.device);
+        let result = self.forward_inner_unscoped(token, pos, need_logits, want_stack);
+        let scope_result = scopes.finish();
+        drop(op_guard);
+        match result {
+            Err(error) => Err(error),
+            Ok(value) => match scope_result {
+                Ok(()) => Ok(value),
+                Err(errors) => Err(scope_failure(errors, "GPU forward")),
+            },
+        }
+    }
+
+    fn forward_inner_unscoped(
+        &mut self,
+        token: u32,
+        pos: usize,
+        need_logits: bool,
+        want_stack: bool,
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        let shared = Arc::clone(&self.shared);
         let cfg = &shared.cfg;
         if token as usize >= cfg.n_vocab {
             return Err(EngineError::InvalidToken(token));
@@ -3931,6 +4140,9 @@ impl Glm5NextGpuRunner {
         let aux = &shared.aux;
         let d = &shared.dummy;
         let mut batch = Batch::new(&shared, self.gpu_id, scratch);
+        if self.fail_next_gpu_op.replace(false) {
+            batch.copy_before(scratch, 0, scratch, 0, scratch.size().saturating_add(4));
+        }
         let emb = &shared.dense[shared.embed];
         let embed_entry = if emb.kind == DenseKind::Q8_0 {
             "embed_q8_0"
@@ -3987,7 +4199,7 @@ impl Glm5NextGpuRunner {
                         "glm5-next gpu: injected router-index readback failure".into(),
                     ));
                 }
-                let ids = read_words_from(
+                let ids = read_words_from_inner(
                     &shared.device,
                     &shared.queue,
                     scratch,
@@ -4022,7 +4234,7 @@ impl Glm5NextGpuRunner {
                     "glm5-next gpu: injected stack readback failure".into(),
                 ));
             }
-            let stack = read_f32_from(
+            let stack = read_f32_from_inner(
                 &shared.device,
                 &shared.queue,
                 scratch,
@@ -4069,7 +4281,7 @@ impl Glm5NextGpuRunner {
                     "glm5-next gpu: injected logits readback failure".into(),
                 ));
             }
-            let logits = read_f32_from(
+            let logits = read_f32_from_inner(
                 &shared.device,
                 &shared.queue,
                 scratch,
@@ -4184,6 +4396,11 @@ impl Glm5NextHybridRunner {
 
     pub fn inject_readback_failure(&mut self) {
         self.gpu.inject_readback_failure();
+    }
+
+    #[doc(hidden)]
+    pub fn inject_gpu_validation_failure(&mut self) {
+        self.gpu.inject_gpu_validation_failure();
     }
 
     pub fn forward_token(&mut self, token: u32, pos: usize) -> Result<&[f32], EngineError> {

@@ -148,17 +148,7 @@ pub async fn props(State(state): State<AppState>) -> Response {
         "cors_proxy_enabled": false,
     });
     if let Some(info) = state.model_info() {
-        if let Some(minimax) = info.minimaxm3 {
-            body["minimaxm3"] = serde_json::to_value(minimax).unwrap_or(serde_json::Value::Null);
-        }
-        if let Some(muse) = info.muse_glimmer {
-            body["muse_glimmer"] = serde_json::to_value(muse).unwrap_or(serde_json::Value::Null);
-        }
-        if let Some(plan) = &info.offload {
-            if let Ok(value) = serde_json::to_value(plan) {
-                body["offload"] = value;
-            }
-        }
+        attach_architecture_sections(&mut body, &info);
     }
     if let Ok(engine) = state.require_engine() {
         if let Some(stats) = engine.kv_paging_stats() {
@@ -183,6 +173,28 @@ pub async fn props(State(state): State<AppState>) -> Response {
         }
     }
     Json(body).into_response()
+}
+
+/// Attach architecture-specific summaries and the advisory offload plan to a
+/// `/props` JSON body (shared by the endpoint and its unit tests).
+pub(crate) fn attach_architecture_sections(
+    body: &mut serde_json::Value,
+    info: &loki_engine::ModelInfo,
+) {
+    if let Some(minimax) = &info.minimaxm3 {
+        body["minimaxm3"] = serde_json::to_value(minimax).unwrap_or(serde_json::Value::Null);
+    }
+    if let Some(muse) = &info.muse_glimmer {
+        body["muse_glimmer"] = serde_json::to_value(muse).unwrap_or(serde_json::Value::Null);
+    }
+    if let Some(glm5) = &info.glm5_next {
+        body["glm5_next"] = serde_json::to_value(glm5).unwrap_or(serde_json::Value::Null);
+    }
+    if let Some(plan) = &info.offload {
+        if let Ok(value) = serde_json::to_value(plan) {
+            body["offload"] = value;
+        }
+    }
 }
 
 pub async fn metrics(State(state): State<AppState>) -> Response {
@@ -1298,7 +1310,7 @@ pub async fn fallback(Extension(rid): Extension<RequestId>) -> Response {
 
 #[cfg(test)]
 mod slot_tests {
-    use super::sanitize_slot_filename;
+    use super::{attach_architecture_sections, sanitize_slot_filename};
 
     #[test]
     fn slot_filename_sanitizer_accepts_safe_names() {
@@ -1336,5 +1348,103 @@ mod slot_tests {
         }
         let long = format!("{}.lokikv", "a".repeat(140));
         assert!(sanitize_slot_filename(&long).is_err());
+    }
+
+    #[test]
+    fn props_attach_includes_glm5_next_summary_and_gpu_layout_synthetic() {
+        let info: loki_engine::ModelInfo = serde_json::from_str(
+            r#"{
+            "name": "synthetic-glm5",
+            "architecture": "glm5-next",
+            "path": "synthetic.gguf",
+            "n_params": 1,
+            "n_vocab": 154880,
+            "n_embd": 4096,
+            "n_layer": 46,
+            "n_head": 64,
+            "n_head_kv": 32,
+            "key_length": 512,
+            "value_length": 512,
+            "n_ff": 12288,
+            "n_expert": 288,
+            "n_expert_used": 8,
+            "is_moe": true,
+            "context_length": 1048576,
+            "context_capacity": 64,
+            "rope_freq_base": 10000.0,
+            "rope_dim": 0,
+            "rope_scaling": "none",
+            "rms_eps": 0.00001,
+            "quantization": ["Q8_0"],
+            "tensor_bytes": 1,
+            "kv_cache_bytes": 123,
+            "tokenizer_kind": "gpt2",
+            "tokenizer_pre": "glm4",
+            "chat_template": true,
+            "backend": "hybrid (glm5-next ...)",
+            "kv_type": "f32",
+            "format": "gguf",
+            "glm5_next": {
+                "hidden_size": 4096,
+                "vocab_size": 154880,
+                "text_layers": 45,
+                "kda_layers": 34,
+                "mla_layers": 11,
+                "dense_layers": 3,
+                "moe_layers": 42,
+                "nextn_blocks": 0,
+                "experts": 288,
+                "experts_per_token": 8,
+                "shared_expert": true,
+                "kda_heads": 64,
+                "kda_head_dim": 128,
+                "mla_heads": 32,
+                "mla_q_lora": 1536,
+                "mla_kv_lora": 512,
+                "mla_head_dim": 256,
+                "indexer_heads": 32,
+                "indexer_top_k": 2048,
+                "indexer_kpool": 4,
+                "hyper_connection_streams": 4,
+                "context_length": 1048576,
+                "gpu": {
+                    "backend": "hybrid",
+                    "adapter": "Synthetic Adapter",
+                    "device_type": "DiscreteGpu",
+                    "api": "Vulkan",
+                    "gpu_layers": 2,
+                    "cpu_layers": 43,
+                    "slots": 1,
+                    "dense_vram_bytes": 1,
+                    "aux_vram_bytes": 2,
+                    "state_vram_bytes_per_slot": 3,
+                    "cpu_state_bytes_per_slot": 4,
+                    "scratch_vram_bytes_per_slot": 5,
+                    "active_expert_bytes_per_slot": 6,
+                    "expert_cache_slots": 0,
+                    "expert_cache_slot_bytes": 0,
+                    "expert_cache_bytes": 0,
+                    "expert_cache_shards": 0,
+                    "routed_expert_bytes_total": 0,
+                    "host_expert_cache_slot_bytes": 0,
+                    "vram_budget_mib": 12288,
+                    "configured_capacity": 64,
+                    "prefetch": true,
+                    "gpu_ops": ["ops"],
+                    "cpu_ops": ["tail"]
+                }
+            }
+        }"#,
+        )
+        .unwrap();
+        let mut body = serde_json::json!({"backend": "hybrid (glm5-next ...)"});
+        attach_architecture_sections(&mut body, &info);
+        assert_eq!(body["glm5_next"]["hidden_size"], 4096);
+        assert_eq!(body["glm5_next"]["text_layers"], 45);
+        assert_eq!(body["glm5_next"]["gpu"]["backend"], "hybrid");
+        assert_eq!(body["glm5_next"]["gpu"]["gpu_layers"], 2);
+        assert_eq!(body["glm5_next"]["gpu"]["cpu_layers"], 43);
+        assert_eq!(body["glm5_next"]["gpu"]["configured_capacity"], 64);
+        assert!(body.get("minimaxm3").is_none());
     }
 }

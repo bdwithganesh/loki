@@ -146,9 +146,10 @@ phase/layer/context, never an uncaptured-error panic.
   (`--kv-page-dir*`), persistent prompt caches (`--prompt-cache-dir`),
   speculative decoding / draft models / DFlash2, MoE expert-cache/format/
   fast-path flags, slot snapshots (`POST /slots/{id}?action=save|restore`),
-  vision `mmproj` extraction, and non-GGUF HF mapping. `loki-cli` removed
-  `muse-glimmer` from the explicit `--gpu-layers` CPU-only guard; the guard
-  still rejects `minimaxm31_sakura`, `glm5-next` and `deepseek_v41`.
+  vision `mmproj` extraction, and non-GGUF HF mapping. `loki-cli` removed all
+  GPU-capable architectures (`qwen4exp`, `mimo2`, `muse-glimmer`, `deepseek_v41`,
+  `glm5-next`) from the explicit `--gpu-layers` guard; only `minimaxm31_sakura`
+  remains CPU-only.
 - `loki info` / `loki tokenize` keep their CPU validation-probe behavior
   (clear GPU-only flags, do not upload weights) and therefore report
   `backend = "cpu (muse-glimmer)"` with no `muse_glimmer.gpu` layout; `loki

@@ -1238,9 +1238,12 @@ deferred work are in `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`.
   `Paris` + stop 248046 and the Eiffel prefix (compared with the Q5_0 GGUF run).
   `tests/glm5_next.rs`, `tests/glm5_next_ops.rs`, `tests/glm5_next_config.rs` and the env-gated
   `tests/glm5_next_real.rs` cover the `glm5-next` backend: tiny reference-model logits/greedy
-  parity (including a 2-shard split copy), quantized 4-layer GPU/hybrid parity (all seven storage
-  types, VRAM cache eviction, host-RAM hits, multi-slot, prefetch-off, rewind, hybrid prefill),
-  budget/capacity/error-rollback/planner tests, kernel units, operator goldens
+  parity (including a 2-shard split copy), quantized 6-layer/4-MoE-layer GPU/hybrid parity
+  (all seven storage types incl. Q6_K/Q8_0/F32 routed experts, VRAM cache eviction, host-RAM
+  hits, concurrent wrapped-arena slots, error-scope rollback/retry, hybrid CPU-tail partial
+  state allocation, prefetch-off, rewind, hybrid prefill), budget/capacity/error-rollback/
+  planner structural-error tests, GPU option validation and auto-fallback tests, kernel units,
+  operator goldens
   (mHC/KDA/MLA absorption/indexer/MoE/clamp), metadata and 1,412-tensor inventory validation
   (real-shaped metadata), 15 Python-Jinja chat-template goldens, `ThinkParser` initial
   reasoning, state size formulas, real split-checkpoint inspect (`LOKI_GLM5_MODEL`), real

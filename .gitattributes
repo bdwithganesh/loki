@@ -8,3 +8,6 @@ packaging/linux/deb-control text eol=lf
 # goldens; keep LF on every checkout (even with core.autocrlf=true on Windows).
 # Tests also normalize CRLF defensively so a misconfigured checkout cannot fail.
 *.jinja text eol=lf
+
+# README assets (SVG banners) are embedded by GitHub with exact LF line endings.
+*.svg text eol=lf

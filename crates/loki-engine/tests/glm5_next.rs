@@ -602,6 +602,207 @@ fn glm5_tiny_gpu_runner_smoke() {
 }
 
 #[cfg(feature = "gpu")]
+#[test]
+fn glm5_gpu_arena_wrap_concurrent_and_error_scope_recovery() {
+    use loki_engine::glm5_next::gpu::{
+        gpu_available, Glm5NextGpuOptions, Glm5NextGpuRunner, Glm5NextGpuShared,
+    };
+    if !gpu_available() {
+        eprintln!(
+            "skipping glm5_gpu_arena_wrap_concurrent_and_error_scope_recovery: no non-CPU GPU adapter"
+        );
+        return;
+    }
+    let oracle: serde_json::Value = serde_json::from_str(TINY_ORACLE).unwrap();
+    let cfg = tiny_config(&oracle);
+    let gguf = Arc::new(build_tiny_gguf(&oracle));
+    let input_ids: Vec<u32> = oracle["input_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    let expected = expected_rows(&oracle, "expected_logits");
+    let shared = Glm5NextGpuShared::new(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        16,
+        2,
+        4,
+        Glm5NextGpuOptions::default(),
+    )
+    .unwrap();
+    // Force the arena cursor to the last slot so concurrent slots wrap while
+    // encoding/submitting; exact-size reservations + the serialized submit
+    // lock must keep both slots' outputs identical to the CPU oracle.
+    shared.force_uniform_arena_wrap();
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let shared = Arc::clone(&shared);
+        let tokens = input_ids.clone();
+        let expected = expected.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut runner = Glm5NextGpuRunner::from_shared(shared, 16).unwrap();
+            for (pos, &token) in tokens.iter().enumerate() {
+                let logits = runner.forward_token(token, pos).unwrap().to_vec();
+                let d = logits
+                    .iter()
+                    .zip(expected[pos].iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(d < 2e-3, "wrapped-arena logits differ at pos {pos}: {d}");
+            }
+        }));
+    }
+    for handle in handles {
+        handle
+            .join()
+            .expect("concurrent wrapped-arena thread panicked");
+    }
+    // Error-scope recovery: an injected invalid copy is captured as an
+    // EngineError, the runner resets to position 0, and the next token works.
+    let mut runner = Glm5NextGpuRunner::from_shared(Arc::clone(&shared), 16).unwrap();
+    runner.inject_gpu_validation_failure();
+    let err = runner.forward_token(input_ids[0], 0).unwrap_err();
+    assert!(
+        err.to_string().contains("validation"),
+        "expected wgpu validation error, got {err}"
+    );
+    assert_eq!(runner.position(), 0);
+    let logits = runner.forward_token(input_ids[0], 0).unwrap().to_vec();
+    assert_row(&logits, &expected[0], "post-validation retry");
+}
+
+#[test]
+fn glm5_gpu_option_validation_accepts_and_rejects_expected_combinations() {
+    use loki_engine::config::{
+        Device, GpuLayers, GpuWeightFormat, KvCacheType, MoeExpertFormat, MoeFastPath,
+    };
+    use loki_engine::generate::validate_glm5_next_options;
+    use loki_engine::glm5_next::MAX_GLM5_EXPERT_CACHE_MIB;
+    use loki_engine::mimo2::MAX_HOST_EXPERT_CACHE_MIB;
+    use loki_engine::SpeculativeMode;
+    let base = loki_engine::EngineOptions {
+        device: Device::Auto,
+        gpu_layers: GpuLayers::All,
+        ..loki_engine::EngineOptions::default()
+    };
+    assert!(validate_glm5_next_options(&base).is_ok());
+    let mut gpu = base.clone();
+    gpu.device = Device::Gpu;
+    gpu.vram_budget_mib = Some(8192);
+    gpu.moe_expert_cache_mib = Some(1024);
+    gpu.host_expert_cache_mib = Some(2048);
+    gpu.moe_expert_format = MoeExpertFormat::Raw;
+    gpu.moe_fast_path = MoeFastPath::Off;
+    assert!(
+        validate_glm5_next_options(&gpu).is_ok(),
+        "GPU options must validate: {:?}",
+        validate_glm5_next_options(&gpu)
+    );
+    for layers in [GpuLayers::All, GpuLayers::Auto, GpuLayers::Fixed(4)] {
+        let mut o = base.clone();
+        o.device = Device::Gpu;
+        o.gpu_layers = layers;
+        assert!(validate_glm5_next_options(&o).is_ok());
+    }
+    // Alias agreement/conflict.
+    let mut alias_ok = gpu.clone();
+    alias_ok.host_expert_cache_mib = None;
+    alias_ok.moe_host_cache_mib = Some(2048);
+    assert!(validate_glm5_next_options(&alias_ok).is_ok());
+    let mut alias_conflict = gpu.clone();
+    alias_conflict.moe_host_cache_mib = Some(4096);
+    match validate_glm5_next_options(&alias_conflict) {
+        Err(EngineError::UnsupportedFeature(msg)) => {
+            assert!(msg.contains("disagree"), "{msg}");
+        }
+        other => panic!("expected alias conflict error, got {other:?}"),
+    }
+    // Cache caps.
+    let mut cap = gpu.clone();
+    cap.moe_expert_cache_mib = Some(MAX_GLM5_EXPERT_CACHE_MIB + 1);
+    match validate_glm5_next_options(&cap) {
+        Err(EngineError::UnsupportedFeature(msg)) => {
+            assert!(msg.contains("exceeds the supported maximum"), "{msg}");
+        }
+        other => panic!("expected expert cache cap error, got {other:?}"),
+    }
+    let mut host_cap = gpu.clone();
+    host_cap.host_expert_cache_mib = Some(MAX_HOST_EXPERT_CACHE_MIB + 1);
+    match validate_glm5_next_options(&host_cap) {
+        Err(EngineError::UnsupportedFeature(msg)) => {
+            assert!(msg.contains("exceeds the supported maximum"), "{msg}");
+        }
+        other => panic!("expected host cache cap error, got {other:?}"),
+    }
+    // Unsupported format / budget / layer count.
+    let mut packed = gpu.clone();
+    packed.moe_expert_format = MoeExpertFormat::F16;
+    match validate_glm5_next_options(&packed) {
+        Err(EngineError::UnsupportedFeature(msg)) => {
+            assert!(msg.contains("not supported"), "{msg}");
+        }
+        other => panic!("expected format rejection, got {other:?}"),
+    }
+    let mut zero_budget = gpu.clone();
+    zero_budget.vram_budget_mib = Some(0);
+    assert!(validate_glm5_next_options(&zero_budget).is_err());
+    let mut too_many_layers = gpu.clone();
+    too_many_layers.gpu_layers = GpuLayers::Fixed(46);
+    match validate_glm5_next_options(&too_many_layers) {
+        Err(EngineError::UnsupportedFeature(msg)) => {
+            assert!(msg.contains("exceeds glm5-next text layers"), "{msg}");
+        }
+        other => panic!("expected layer count rejection, got {other:?}"),
+    }
+    // Deferred features remain rejected.
+    for mutate in [
+        (|o: &mut loki_engine::EngineOptions| o.kv_type = KvCacheType::Int8)
+            as fn(&mut loki_engine::EngineOptions),
+        |o: &mut loki_engine::EngineOptions| o.gpu_weights = GpuWeightFormat::F32,
+        |o: &mut loki_engine::EngineOptions| o.speculative = SpeculativeMode::Prompt,
+        |o: &mut loki_engine::EngineOptions| o.mimo2_prefill_chunk = Some(8),
+    ] {
+        let mut o = gpu.clone();
+        mutate(&mut o);
+        assert!(
+            matches!(
+                validate_glm5_next_options(&o),
+                Err(EngineError::UnsupportedFeature(_))
+            ),
+            "deferred option must be rejected"
+        );
+    }
+    // CPU path rejects GPU/expert-cache options but accepts default and 0 layers.
+    let cpu = loki_engine::EngineOptions {
+        device: Device::Cpu,
+        gpu_layers: GpuLayers::Fixed(0),
+        ..loki_engine::EngineOptions::default()
+    };
+    assert!(validate_glm5_next_options(&cpu).is_ok());
+    for mutate in [
+        (|o: &mut loki_engine::EngineOptions| o.moe_expert_cache_mib = Some(64))
+            as fn(&mut loki_engine::EngineOptions),
+        |o: &mut loki_engine::EngineOptions| o.host_expert_cache_mib = Some(64),
+        |o: &mut loki_engine::EngineOptions| o.moe_host_cache_mib = Some(64),
+        |o: &mut loki_engine::EngineOptions| o.vram_budget_mib = Some(1024),
+        |o: &mut loki_engine::EngineOptions| o.gpu_layers = GpuLayers::Auto,
+        |o: &mut loki_engine::EngineOptions| o.gpu_layers = GpuLayers::Fixed(4),
+    ] {
+        let mut o = cpu.clone();
+        mutate(&mut o);
+        assert!(
+            matches!(
+                validate_glm5_next_options(&o),
+                Err(EngineError::UnsupportedFeature(_))
+            ),
+            "CPU path must reject GPU/expert-cache options"
+        );
+    }
+}
+
+#[cfg(feature = "gpu")]
 fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     a.iter()
         .zip(b.iter())
@@ -744,8 +945,8 @@ fn quant_glm5_fixture() -> (Glm5NextConfig, Arc<GgufFile>, Vec<u32>) {
         name: "quant-glm5-next".into(),
         n_vocab: vocab as usize,
         n_embd: hidden as usize,
-        block_count: 4,
-        text_layers: 4,
+        block_count: 6,
+        text_layers: 6,
         nextn_layers: 0,
         context_length: 64,
         rms_eps: 1e-5,
@@ -753,7 +954,14 @@ fn quant_glm5_fixture() -> (Glm5NextConfig, Arc<GgufFile>, Vec<u32>) {
         hc_eps: 1e-6,
         hc_iters: 20,
         gate_lower_bound: -5.0,
-        layer_types: vec![QMixer::Kda, QMixer::Kda, QMixer::Kda, QMixer::Mla],
+        layer_types: vec![
+            QMixer::Kda,
+            QMixer::Kda,
+            QMixer::Kda,
+            QMixer::Kda,
+            QMixer::Kda,
+            QMixer::Mla,
+        ],
         mtp_layer: None,
         dense_layers: 2,
         dense_ff: dense_ff as usize,
@@ -790,8 +998,8 @@ fn quant_glm5_fixture() -> (Glm5NextConfig, Arc<GgufFile>, Vec<u32>) {
             scale: 2.5,
             weights_norm: true,
         },
-        clamp_exp: vec![10.0; 4],
-        clamp_shexp: vec![10.0; 4],
+        clamp_exp: vec![10.0; 6],
+        clamp_shexp: vec![10.0; 6],
         eos_token_id: 31,
         eot_token_id: 30,
         eom_token_id: 29,
@@ -823,9 +1031,9 @@ fn quant_glm5_fixture() -> (Glm5NextConfig, Arc<GgufFile>, Vec<u32>) {
     qadd("output.weight", &[hidden, vocab], GgmlType::Q6_K, 0.05);
     f32add("output_norm.weight", &[hidden], norm(hidden as usize));
 
-    for layer in 0..4u64 {
+    for layer in 0..6u64 {
         let p = |s: &str| format!("blk.{layer}.{s}");
-        let is_mla = layer == 3;
+        let is_mla = layer == 5;
         let is_dense = layer < 2;
         f32add(&p("attn_norm.weight"), &[hidden], norm(hidden as usize));
         f32add(&p("ffn_norm.weight"), &[hidden], norm(hidden as usize));
@@ -1030,15 +1238,11 @@ fn quant_glm5_fixture() -> (Glm5NextConfig, Arc<GgufFile>, Vec<u32>) {
                 &[experts],
                 tiny_values(experts as usize, next_seed(), 0.03, 0.0),
             );
-            let shexp_ty = if layer == 2 {
-                GgmlType::IQ3_XXS
-            } else {
-                GgmlType::Q8_0
-            };
-            let shexp_down_ty = if layer == 2 {
-                GgmlType::IQ4_XS
-            } else {
-                GgmlType::Q8_0
+            let (shexp_ty, shexp_down_ty) = match layer {
+                2 => (GgmlType::IQ3_XXS, GgmlType::IQ4_XS),
+                3 => (GgmlType::Q8_0, GgmlType::Q8_0),
+                4 => (GgmlType::F32, GgmlType::F32),
+                _ => (GgmlType::Q6_K, GgmlType::Q8_0),
             };
             qadd(
                 &p("ffn_gate_shexp.weight"),
@@ -1058,10 +1262,11 @@ fn quant_glm5_fixture() -> (Glm5NextConfig, Arc<GgufFile>, Vec<u32>) {
                 shexp_down_ty,
                 0.04,
             );
-            let (gate_ty, down_ty) = if layer == 2 {
-                (GgmlType::IQ3_XXS, GgmlType::IQ4_XS)
-            } else {
-                (GgmlType::Q3_K, GgmlType::Q4_K)
+            let (gate_ty, down_ty) = match layer {
+                2 => (GgmlType::IQ3_XXS, GgmlType::IQ4_XS),
+                3 => (GgmlType::Q3_K, GgmlType::Q4_K),
+                4 => (GgmlType::Q6_K, GgmlType::Q8_0),
+                _ => (GgmlType::F32, GgmlType::F32),
             };
             qadd(
                 &p("ffn_gate_exps.weight"),
@@ -1117,17 +1322,20 @@ fn glm5_quantized_gpu_and_hybrid_parity_and_cache_eviction() {
         cfg.clone(),
         16,
         1,
-        4,
+        6,
         Glm5NextGpuOptions {
-            expert_cache_mib: Some(1),
-            host_expert_cache_mib: Some(2),
+            expert_cache_mib: Some(12),
+            host_expert_cache_mib: Some(6),
             ..Glm5NextGpuOptions::default()
         },
     )
     .unwrap();
     {
         let layout = shared.layout();
-        assert_eq!(layout.expert_cache_slots, 2, "1 MiB cache / slot size");
+        assert_eq!(
+            layout.expert_cache_slots, 4,
+            "12 MiB cache / 3 MiB slot size"
+        );
         assert!(layout.host_expert_cache_slots > 0);
         assert_eq!(
             layout.expert_cache_bytes,
@@ -1163,18 +1371,30 @@ fn glm5_quantized_gpu_and_hybrid_parity_and_cache_eviction() {
         assert!(max_abs_diff(&logits, &expected[pos]) < 5e-2);
     }
     assert!(gpu.rewind(tokens.len() + 1).is_err());
+    // Injected wgpu validation error is captured by the error scope, rolls the
+    // slot back to position 0, and a clean retry works.
+    gpu.reset();
+    gpu.inject_gpu_validation_failure();
+    let err = gpu.forward_token(tokens[0], 0).unwrap_err();
+    assert!(
+        err.to_string().contains("validation"),
+        "expected captured wgpu validation error, got {err}"
+    );
+    assert_eq!(gpu.position(), 0);
+    let logits = gpu.forward_token(tokens[0], 0).unwrap().to_vec();
+    assert!(max_abs_diff(&logits, &expected[0]) < 5e-2);
     drop(gpu);
-    // Two slots sharing one shared context (cache/lock invariance) plus a
-    // larger cache that produces VRAM cache hits.
+    // Two slots sharing one shared context (cache/lock invariance) plus host
+    // cache hits and concurrent wrapped-arena submissions.
     let shared_multi = Glm5NextGpuShared::new(
         Arc::clone(&gguf),
         cfg.clone(),
         16,
         2,
-        4,
+        6,
         Glm5NextGpuOptions {
-            expert_cache_mib: Some(1),
-            host_expert_cache_mib: Some(2),
+            expert_cache_mib: Some(12),
+            host_expert_cache_mib: Some(48),
             prefetch: true,
             ..Glm5NextGpuOptions::default()
         },
@@ -1184,12 +1404,16 @@ fn glm5_quantized_gpu_and_hybrid_parity_and_cache_eviction() {
         let layout = shared_multi.layout();
         assert_eq!(layout.slots, 2);
         assert_eq!(
-            layout.expert_cache_slots, 2,
-            "1 MiB cache holds 2 of 4 keys"
+            layout.expert_cache_slots, 4,
+            "12 MiB cache holds 4 of 8 keys"
         );
         assert_eq!(
             layout.expert_cache_bytes,
-            2 * layout.expert_cache_slot_bytes
+            4 * layout.expert_cache_slot_bytes
+        );
+        assert!(
+            layout.host_expert_cache_slots >= 8,
+            "48 MiB host cache must hold 8 keys: {layout:?}"
         );
     }
     let mut slot_a = Glm5NextGpuRunner::from_shared(Arc::clone(&shared_multi), 16).unwrap();
@@ -1207,11 +1431,39 @@ fn glm5_quantized_gpu_and_hybrid_parity_and_cache_eviction() {
         "expected shared host cache hits: {stats:?}"
     );
     assert_eq!(
-        stats.host_resident, 4,
-        "host cache holds all 4 keys: {stats:?}"
+        stats.host_resident, 8,
+        "host cache holds all 8 distinct keys: {stats:?}"
     );
     drop(slot_a);
     drop(slot_b);
+    // Concurrent slots with the uniform arena forced to wrap on the first
+    // submit: exact-size reservations and the submit lock must prevent a race.
+    shared_multi.force_uniform_arena_wrap();
+    let tokens_thread: Vec<u32> = tokens.clone();
+    let expected_thread = expected.clone();
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let shared = Arc::clone(&shared_multi);
+        let tokens = tokens_thread.clone();
+        let expected = expected_thread.clone();
+        handles.push(std::thread::spawn(move || {
+            let mut runner = Glm5NextGpuRunner::from_shared(shared, 16).unwrap();
+            let mut max = 0.0f32;
+            for (pos, &tok) in tokens.iter().enumerate() {
+                let logits = runner.forward_token(tok, pos).unwrap().to_vec();
+                max = max.max(max_abs_diff(&logits, &expected[pos]));
+                assert_eq!(argmax(&logits), argmax(&expected[pos]));
+            }
+            max
+        }));
+    }
+    for handle in handles {
+        let max = handle.join().expect("concurrent runner thread panicked");
+        assert!(
+            max < 5e-2,
+            "concurrent wrapped-arena parity diverged: {max}"
+        );
+    }
     drop(shared_multi);
     // Prefetch disabled produces identical tokens and no host prefetches.
     let shared_no_prefetch = Glm5NextGpuShared::new(
@@ -1219,10 +1471,10 @@ fn glm5_quantized_gpu_and_hybrid_parity_and_cache_eviction() {
         cfg.clone(),
         16,
         1,
-        4,
+        6,
         Glm5NextGpuOptions {
-            expert_cache_mib: Some(2),
-            host_expert_cache_mib: Some(2),
+            expert_cache_mib: Some(12),
+            host_expert_cache_mib: Some(6),
             prefetch: false,
             ..Glm5NextGpuOptions::default()
         },
@@ -1248,11 +1500,28 @@ fn glm5_quantized_gpu_and_hybrid_parity_and_cache_eviction() {
     {
         let l = shared_hybrid.layout();
         assert_eq!(l.gpu_layers, 2);
-        assert_eq!(l.cpu_layers, 2);
+        assert_eq!(l.cpu_layers, 4);
         assert_eq!(l.backend, "hybrid");
         assert_eq!(
             l.state_vram_bytes_per_slot + l.cpu_state_bytes_per_slot,
             SlotState::new(&cfg).byte_size(&cfg, 16) as u64
+        );
+        let tail = loki_engine::glm5_next::Glm5NextCpuTailRunner::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            16,
+            2,
+        )
+        .unwrap();
+        assert_eq!(tail.allocated_state_layers(), 4);
+        assert_eq!(
+            tail.state_bytes_at(16) as u64,
+            l.cpu_state_bytes_per_slot,
+            "hybrid CPU tail allocation must match reported CPU state bytes"
+        );
+        assert_eq!(
+            tail.state_bytes_at(16),
+            SlotState::byte_size_range(&cfg, 16, 2, cfg.text_layers)
         );
     }
     let mut hybrid = Glm5NextHybridRunner::new(Arc::clone(&shared_hybrid), 16).unwrap();
@@ -1288,6 +1557,74 @@ fn glm5_quantized_gpu_and_hybrid_parity_and_cache_eviction() {
             .unwrap()
             .state_bytes_at(16)
     );
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn glm5_gpu_planner_preserves_structural_errors() {
+    use loki_engine::glm5_next::gpu::glm5_gpu_plan_layers;
+    let oracle: serde_json::Value = serde_json::from_str(TINY_ORACLE).unwrap();
+    let cfg = tiny_config(&oracle);
+    let all = oracle_tensors(&oracle);
+    let build =
+        |skip: Option<&str>, override_ty: Option<(GgmlType, Vec<u64>, Vec<u8>)>| -> GgufFile {
+            let mut b = GgufBuilder::new();
+            for (name, dims, values) in &all {
+                if Some(name.as_str()) == skip {
+                    continue;
+                }
+                if name == "token_embd.weight" {
+                    if let Some((ty, dims, bytes)) = &override_ty {
+                        b.add_tensor(name, dims, *ty, bytes.clone());
+                        continue;
+                    }
+                }
+                b.add_tensor(name, dims, GgmlType::F32, f32_bytes(values));
+            }
+            GgufFile::from_bytes(b.build().unwrap()).unwrap()
+        };
+    let missing = build(Some("token_embd.weight"), None);
+    match glm5_gpu_plan_layers(&missing, &cfg, 16, 1, 64, None) {
+        Err(EngineError::MissingTensor(name)) => assert_eq!(name, "token_embd.weight"),
+        other => panic!("expected MissingTensor, got {other:?}"),
+    }
+    // Unsupported dense storage type must not silently select a smaller prefix
+    // or report "0 layers fit budget".
+    let q5 = {
+        let elems = cfg.n_embd * cfg.n_vocab;
+        let bytes = vec![0u8; (elems / GgmlType::Q5_K.block_size()) * GgmlType::Q5_K.type_size()];
+        build(
+            None,
+            Some((
+                GgmlType::Q5_K,
+                vec![cfg.n_embd as u64, cfg.n_vocab as u64],
+                bytes,
+            )),
+        )
+    };
+    match glm5_gpu_plan_layers(&q5, &cfg, 16, 1, 64, None) {
+        Err(EngineError::UnsupportedFeature(msg)) => {
+            assert!(msg.contains("token_embd.weight"), "{msg}");
+            assert!(msg.contains("Q5_K") || msg.contains("unsupported"), "{msg}");
+        }
+        other => panic!("expected UnsupportedFeature for Q5_K, got {other:?}"),
+    }
+    // Misaligned Q3_K row (cols=16, not a multiple of the 256-value block).
+    let q3_aligned = {
+        let elems = 16usize * 16usize;
+        let bytes = vec![0u8; (elems / GgmlType::Q3_K.block_size()) * GgmlType::Q3_K.type_size()];
+        build(None, Some((GgmlType::Q3_K, vec![16, 16], bytes)))
+    };
+    match glm5_gpu_plan_layers(&q3_aligned, &cfg, 16, 1, 64, None) {
+        Err(EngineError::UnsupportedFeature(msg)) => {
+            assert!(msg.contains("token_embd.weight"), "{msg}");
+            assert!(
+                msg.contains("multiple") || msg.contains("block size"),
+                "{msg}"
+            );
+        }
+        other => panic!("expected UnsupportedFeature for misaligned Q3_K, got {other:?}"),
+    }
 }
 
 #[cfg(feature = "gpu")]

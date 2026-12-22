@@ -470,6 +470,10 @@ fn glm5_real_engine_rejects_deferred_options() {
     )
     .expect("Fixed(0) must be accepted");
     assert_eq!(engine.info().backend, "cpu (glm5-next)");
+    assert!(
+        engine.info().offload.is_none(),
+        "dedicated glm5-next CPU backend must not publish a generic advisory offload plan"
+    );
     let engine = Engine::load(
         &path,
         EngineOptions {
@@ -506,9 +510,14 @@ fn glm5_real_engine_rejects_deferred_options() {
         assert_eq!(gpu.gpu_layers, 45);
         assert_eq!(gpu.cpu_layers, 0);
         assert_eq!(gpu.backend, "gpu");
+        assert!(
+            engine.info().offload.is_none(),
+            "dedicated GLM GPU backend must not publish a generic advisory offload plan"
+        );
+        assert_eq!(gpu.configured_capacity, 16);
         assert_eq!(engine.info().kv_type, "f32");
         assert_eq!(
-            engine.kv_cache_bytes_at(32, KvCacheType::F16),
+            engine.kv_cache_bytes_at(16, KvCacheType::F16),
             Some(engine.info().kv_cache_bytes)
         );
     } else {
