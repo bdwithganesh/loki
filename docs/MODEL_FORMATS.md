@@ -1037,15 +1037,16 @@ capacity/bytes and effective prefetch chunk size) and report `gpu (mimo2, ...)` 
 GPU/hybrid layers, VRAM/expert-cache options, speculative/MTP decoding, paged KV,
 prompt-cache/snapshots, int8 KV and non-default GPU weight formats. The GPU/hybrid backend
 (`--device gpu|auto`, `--gpu-layers all|auto|N|0`, `--vram-budget-mib`,
-`--moe-expert-cache-mib`, `--host-expert-cache-mib`, `--moe-expert-format auto|raw`,
+`--moe-expert-cache-mib`, `--host-expert-cache-mib`, `--mimo2-prefill-chunk`, `--moe-expert-format auto|raw`,
 `--moe-fast-path auto|off`) uploads
 raw Q8_0/F32 non-expert weights to VRAM, keeps the f32 KV on the GPU per slot, runs dense/QKV/
 attention/RoPE/dense-FFN and routed raw Q3_K/Q4_K/Q5_K expert kernels in WGSL, batches prompt
 prefill in chunks (specific WGSL dense/attention/router/batch-combine kernels; raw expert
 kernels over contiguous 16-slot active waves; GPU top-k router selection; SWA chunk temp KV rows
 committed to rings after attention), streams experts from an explicit host-RAM LRU cache (default
-32 GiB, fallible heap, threaded read-ahead) with parallel mmap staging fallback through a
-sharded VRAM LRU cache; NextN/MTP,
+min(32 GiB, physical RAM / 8), fallible heap, threaded read-ahead) with parallel mmap staging
+fallback through a sharded VRAM LRU cache; only the `mimo2` backend accepts the host-cache and
+`--mimo2-prefill-chunk` options (other architectures reject them explicitly). NextN/MTP,
 speculative decoding, paged KV, snapshots, int8 KV, packed expert formats and vision/audio
 remain deferred and rejected. See `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`. The embedded chat
 template is rendered with minijinja using a Python-compatible `tojson`

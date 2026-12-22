@@ -11,6 +11,82 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 
+use crate::mimo2::{DEFAULT_HOST_EXPERT_CACHE_MIB, FALLBACK_HOST_EXPERT_CACHE_MIB};
+use crate::planner::MIB;
+
+/// Automatic host-cache default: at most 1/8 of physical host RAM, capped at
+/// [`DEFAULT_HOST_EXPERT_CACHE_MIB`] (32 GiB), with a conservative fallback
+/// when physical memory cannot be queried.
+pub(crate) fn default_host_expert_cache_mib_for_ram(physical_ram_bytes: Option<u64>) -> u64 {
+    match physical_ram_bytes {
+        Some(bytes) if bytes > 0 => {
+            let from_ram = (bytes / 8) / MIB;
+            from_ram.clamp(1, DEFAULT_HOST_EXPERT_CACHE_MIB)
+        }
+        _ => FALLBACK_HOST_EXPERT_CACHE_MIB,
+    }
+}
+
+pub(crate) fn default_host_expert_cache_mib() -> u64 {
+    default_host_expert_cache_mib_for_ram(physical_memory_bytes())
+}
+
+#[cfg(windows)]
+fn physical_memory_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        dw_memory_load: 0,
+        ull_total_phys: 0,
+        ull_avail_phys: 0,
+        ull_total_page_file: 0,
+        ull_avail_page_file: 0,
+        ull_total_virtual: 0,
+        ull_avail_virtual: 0,
+        ull_avail_extended_virtual: 0,
+    };
+    // SAFETY: `status` is a properly initialized, correctly sized
+    // MEMORYSTATUSEX buffer owned for the duration of the call.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    if ok != 0 && status.ull_total_phys > 0 {
+        Some(status.ull_total_phys)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn physical_memory_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return kb.checked_mul(1024);
+        }
+    }
+    None
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn physical_memory_bytes() -> Option<u64> {
+    None
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct HostCacheStats {
     pub slots: u32,
@@ -48,6 +124,8 @@ struct HostState {
     evictions: u64,
     prefetches: u64,
     alloc_failures: u64,
+    #[cfg(test)]
+    waiters: usize,
 }
 
 pub(crate) struct HostSlotCache {
@@ -92,6 +170,8 @@ impl HostSlotCache {
                 evictions: 0,
                 prefetches: 0,
                 alloc_failures: 0,
+                #[cfg(test)]
+                waiters: 0,
             }),
             cv: Condvar::new(),
         }))
@@ -154,9 +234,38 @@ impl HostSlotCache {
             return false;
         }
         while st.pending.contains(&key) {
+            #[cfg(test)]
+            {
+                st.waiters += 1;
+                self.cv.notify_all();
+            }
             st = self.cv.wait(st).unwrap_or_else(|p| p.into_inner());
+            #[cfg(test)]
+            {
+                st.waiters = st.waiters.saturating_sub(1);
+            }
         }
         true
+    }
+
+    #[cfg(test)]
+    fn wait_for_blocked_waiter(&self, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if st.waiters > 0 {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, _) = self
+                .cv
+                .wait_timeout(st, remaining)
+                .unwrap_or_else(|p| p.into_inner());
+            st = guard;
+        }
     }
 
     /// Insert (or refresh) `key` from `data`. The copy is all-or-nothing; on
@@ -344,13 +453,19 @@ mod tests {
         assert!(cache.begin_prefetch(5));
         assert!(!cache.begin_prefetch(5));
         let c2 = Arc::clone(&cache);
+        let (waiter_tx, waiter_rx) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
+            waiter_tx.send(()).unwrap();
             let waited = c2.wait_if_pending(5);
             let mut out = vec![0u8; 64];
             let hit = c2.try_copy(5, &mut out);
             (waited, hit, out)
         });
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        waiter_rx.recv().unwrap();
+        assert!(
+            cache.wait_for_blocked_waiter(std::time::Duration::from_secs(5)),
+            "waiter did not block on the pending prefetch"
+        );
         let data = pattern(4, 64);
         cache.finish_prefetch(5, Some(&data));
         let (waited, hit, out) = waiter.join().unwrap();
@@ -363,5 +478,24 @@ mod tests {
         cache.finish_prefetch(6, None);
         assert!(!cache.wait_if_pending(6));
         assert_eq!(cache.stats().resident, 1);
+    }
+
+    #[test]
+    fn automatic_default_is_capped_by_physical_ram_fraction() {
+        let gib = 1024u64 * MIB;
+        assert_eq!(
+            default_host_expert_cache_mib_for_ram(Some(96 * gib)),
+            12_288
+        );
+        assert_eq!(default_host_expert_cache_mib_for_ram(Some(16 * gib)), 2_048);
+        assert_eq!(
+            default_host_expert_cache_mib_for_ram(Some(512 * gib)),
+            DEFAULT_HOST_EXPERT_CACHE_MIB
+        );
+        assert_eq!(
+            default_host_expert_cache_mib_for_ram(None),
+            FALLBACK_HOST_EXPERT_CACHE_MIB
+        );
+        assert_eq!(default_host_expert_cache_mib_for_ram(Some(0)), 8_192);
     }
 }

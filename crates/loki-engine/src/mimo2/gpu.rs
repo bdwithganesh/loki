@@ -23,12 +23,12 @@ use wgpu::util::DeviceExt;
 
 use crate::config::{KvCacheType, MoeFastPath};
 use crate::mimo2::config::Mimo2Config;
-use crate::mimo2::host_cache::HostSlotCache;
+use crate::mimo2::host_cache::{default_host_expert_cache_mib, HostSlotCache};
 use crate::mimo2::ops::rope_inv_freq;
 use crate::mimo2::runner::{validate_runner_config, Mimo2Runner};
 use crate::mimo2::{
-    Mimo2GpuSummary, DEFAULT_HOST_EXPERT_CACHE_MIB, DEFAULT_MIMO2_PREFILL_CHUNK,
-    MAX_HOST_EXPERT_CACHE_MIB, MAX_MIMO2_PREFILL_CHUNK,
+    Mimo2GpuSummary, DEFAULT_MIMO2_PREFILL_CHUNK, MAX_HOST_EXPERT_CACHE_MIB,
+    MAX_MIMO2_PREFILL_CHUNK,
 };
 use crate::planner::{budget_bytes_from_mib, DEFAULT_VRAM_BUDGET_MIB, MIB, VRAM_HEADROOM_PERCENT};
 use crate::EngineError;
@@ -50,8 +50,10 @@ fn align_up_u64(n: u64, align: u64) -> u64 {
 pub struct Mimo2GpuOptions {
     pub vram_budget_mib: Option<u64>,
     pub expert_cache_mib: Option<u64>,
-    /// Explicit host-RAM expert LRU budget in MiB (`None` uses 32 GiB, `Some(0)`
-    /// disables the host cache; GPU/hybrid only).
+    /// Explicit host-RAM expert LRU budget in MiB (`None` uses
+    /// `min(32 GiB, physical RAM / 8)` with an 8 GiB fallback; `Some(0)`
+    /// disables the host cache; explicit positive values must fit at least one
+    /// packed expert slot; GPU/hybrid only).
     pub host_expert_cache_mib: Option<u64>,
     /// Batched prompt prefill chunk size in tokens (`None` uses 16; `1`
     /// disables batched prefill, values above 32 are rejected).
@@ -157,19 +159,34 @@ pub struct Mimo2ExpertCacheStats {
     pub shards: u32,
     pub slot_bytes: u64,
     pub resident: u32,
+    /// Unique-key VRAM expert cache hits: decode counts each selected expert
+    /// once (top-k ids are distinct); batched prefill counts each unique
+    /// expert per MoE layer wave once even when multiple token/rank pairs share
+    /// it (the active wave is therefore reused by those pairs).
     pub hits: u64,
+    /// Unique-key VRAM expert cache misses (same per-wave deduplication as
+    /// `hits`; one miss is staged/uploaded once per unique key).
     pub misses: u64,
     pub evictions: u64,
+    /// Unique-key VRAM uploads (`misses` that were written to the active wave,
+    /// including streaming runs without a VRAM cache).
     pub uploads: u64,
     pub uploaded_bytes: u64,
+    /// Host-RAM packed-expert LRU cache capacity in slots (`0` = disabled).
     #[serde(default)]
     pub host_slots: u32,
+    /// Host cache entries currently resident (unique packed expert keys).
     #[serde(default)]
     pub host_resident: u32,
+    /// Bytes of lazy host slot buffers allocated so far.
     #[serde(default)]
     pub host_allocated_bytes: u64,
+    /// Foreground host-cache copy hits (unique keys; prefetch completions are
+    /// counted separately in `host_prefetches`).
     #[serde(default)]
     pub host_hits: u64,
+    /// Foreground host-cache misses after waiting for any pending prefetch
+    /// (unique keys per phase; each is packed from mmap and inserted).
     #[serde(default)]
     pub host_misses: u64,
     #[serde(default)]
@@ -569,13 +586,13 @@ impl BatchActLayout {
     }
 }
 
-fn batch_buffer_bytes(
+fn batch_buffer_sizes(
     cfg: &Mimo2Config,
     capacity: usize,
     layers: usize,
     batch_max: usize,
     topk: usize,
-) -> Result<u64, EngineError> {
+) -> Result<[u64; 10], EngineError> {
     let b = batch_max.max(1) as u64;
     let layout = BatchActLayout::new(cfg, batch_max.max(1))?;
     let mut max_k_row = 0u64;
@@ -589,25 +606,172 @@ fn batch_buffer_bytes(
         a.checked_mul(b)
             .ok_or_else(|| gpu_err("batch buffer byte estimate overflow"))
     };
-    let mut bytes = align_up_u64(mul(layout.total_floats as u64, 4)?, 256);
-    bytes = bytes
-        .saturating_add(align_up_u64(
+    let bp = mul(b, topk as u64)?;
+    let route_bytes = align_up_u64(mul(bp, 4)?, 256);
+    let sizes = [
+        align_up_u64(mul(layout.total_floats as u64, 4)?, 256),
+        align_up_u64(
             mul(mul(b, cfg.n_head as u64)?, mul(capacity as u64, 4)?)?,
             256,
-        ))
-        .saturating_add(align_up_u64(
-            mul(mul(b, topk as u64)?, mul(cfg.n_ff_expert as u64, 4)?)?,
-            256,
-        ))
-        .saturating_add(align_up_u64(
-            mul(mul(b, topk as u64)?, mul(cfg.n_embd as u64, 4)?)?,
-            256,
-        ))
-        .saturating_add(align_up_u64(mul(b, 4)?, 256))
-        .saturating_add(3 * align_up_u64(mul(mul(b, topk as u64)?, 4)?, 256))
-        .saturating_add(align_up_u64(mul(mul(b, max_k_row)?, 4)?, 256))
-        .saturating_add(align_up_u64(mul(mul(b, max_v_row)?, 4)?, 256));
-    Ok(bytes)
+        ),
+        align_up_u64(mul(bp, mul(cfg.n_ff_expert as u64, 4)?)?, 256),
+        align_up_u64(mul(bp, mul(cfg.n_embd as u64, 4)?)?, 256),
+        align_up_u64(mul(b, 4)?, 256),
+        route_bytes,
+        route_bytes,
+        route_bytes,
+        align_up_u64(mul(mul(b, max_k_row)?, 4)?, 256),
+        align_up_u64(mul(mul(b, max_v_row)?, 4)?, 256),
+    ];
+    let _ = layers;
+    Ok(sizes)
+}
+
+fn host_cache_slots_for_budget(
+    mib: u64,
+    slot_bytes: u64,
+    explicit: bool,
+) -> Result<u64, EngineError> {
+    if mib == 0 {
+        return Ok(0);
+    }
+    let bytes = mib
+        .checked_mul(MIB)
+        .ok_or_else(|| gpu_err("host expert cache budget overflow"))?;
+    if slot_bytes == 0 {
+        if explicit {
+            return Err(gpu_err(format!(
+                "--host-expert-cache-mib {mib} requested but these GPU layers contain no raw-cached MoE experts"
+            )));
+        }
+        return Ok(0);
+    }
+    let slots = bytes / slot_bytes;
+    if explicit && slots == 0 {
+        return Err(gpu_err(format!(
+            "--host-expert-cache-mib {mib} MiB is smaller than one packed expert slot ({:.2} MiB)",
+            slot_bytes as f64 / MIB as f64
+        )));
+    }
+    Ok(slots)
+}
+
+/// Upper bound on any single batch activation/scratch buffer allocation, used
+/// to fall back to sequential prefill before `make_storage` could fail on the
+/// adapter's storage buffer/binding limits.
+fn batch_buffer_max_bytes(
+    cfg: &Mimo2Config,
+    capacity: usize,
+    layers: usize,
+    batch_max: usize,
+    topk: usize,
+) -> Result<u64, EngineError> {
+    Ok(batch_buffer_sizes(cfg, capacity, layers, batch_max, topk)?
+        .into_iter()
+        .max()
+        .unwrap_or(0))
+}
+
+fn batch_scratch_fits_device(
+    cfg: &Mimo2Config,
+    capacity: usize,
+    layers: usize,
+    batch_max: usize,
+    topk: usize,
+    max_buffer: u64,
+    max_binding: u64,
+) -> Result<bool, EngineError> {
+    Ok(
+        batch_buffer_max_bytes(cfg, capacity, layers, batch_max, topk)?
+            <= max_buffer.min(max_binding),
+    )
+}
+
+fn batch_buffer_bytes(
+    cfg: &Mimo2Config,
+    capacity: usize,
+    layers: usize,
+    batch_max: usize,
+    topk: usize,
+) -> Result<u64, EngineError> {
+    let sizes = batch_buffer_sizes(cfg, capacity, layers, batch_max, topk)?;
+    let mut total = 0u64;
+    for size in sizes {
+        total = total.saturating_add(size);
+    }
+    Ok(total)
+}
+
+#[derive(Debug)]
+struct BatchWavePlan {
+    t0: usize,
+    t1: usize,
+    experts: Vec<u32>,
+    slots: Vec<u32>,
+}
+
+/// Greedily pack contiguous token waves whose union of selected experts fits
+/// `wave_cap` (which must be at least `topk` so one token always fits). Slots
+/// map every `(local_token, rank)` pair of the wave to its unique expert index.
+fn plan_batch_moe_waves(
+    route_ids: &[u32],
+    len: usize,
+    topk: usize,
+    wave_cap: usize,
+) -> Result<Vec<BatchWavePlan>, EngineError> {
+    if topk == 0 || wave_cap < topk {
+        return Err(gpu_err(format!(
+            "batch MoE wave cannot fit a single token ({topk} experts, {wave_cap} wave slots)"
+        )));
+    }
+    if route_ids.len() < len.saturating_mul(topk) {
+        return Err(gpu_err("batched MoE route ids are truncated"));
+    }
+    let mut plans: Vec<BatchWavePlan> = Vec::new();
+    let mut t0 = 0usize;
+    while t0 < len {
+        let mut union: Vec<u32> = Vec::new();
+        let mut t1 = t0;
+        while t1 < len {
+            let mut next = union.clone();
+            for r in 0..topk {
+                let expert = route_ids[t1 * topk + r];
+                if !next.contains(&expert) {
+                    next.push(expert);
+                }
+            }
+            if next.len() <= wave_cap {
+                union = next;
+                t1 += 1;
+            } else {
+                break;
+            }
+        }
+        if t1 == t0 {
+            return Err(gpu_err(format!(
+                "batch MoE wave cannot fit a single token ({topk} experts, {wave_cap} wave slots)"
+            )));
+        }
+        let mut slots = Vec::with_capacity((t1 - t0) * topk);
+        for t in t0..t1 {
+            for r in 0..topk {
+                let expert = route_ids[t * topk + r];
+                let pos = union
+                    .iter()
+                    .position(|&e| e == expert)
+                    .ok_or_else(|| gpu_err("missing expert in batch wave union"))?;
+                slots.push(pos as u32);
+            }
+        }
+        plans.push(BatchWavePlan {
+            t0,
+            t1,
+            experts: union,
+            slots,
+        });
+        t0 = t1;
+    }
+    Ok(plans)
 }
 
 struct BatchLayerOps {
@@ -1493,6 +1657,7 @@ struct RawSlotLayout {
     gate_row_words: u32,
     gate_mat_words: u32,
     raw_layer_count: usize,
+    moe_layer_count: usize,
     total_keys: u32,
 }
 
@@ -1502,6 +1667,7 @@ fn raw_slot_layout(
     layers: usize,
 ) -> Result<Option<RawSlotLayout>, EngineError> {
     let mut raw_layers = 0usize;
+    let mut moe_layers = 0usize;
     let mut gate_row_words = 0u32;
     let mut max_down_words = 0u32;
     let hidden = cfg.n_embd;
@@ -1510,6 +1676,7 @@ fn raw_slot_layout(
         if !cfg.is_moe(layer) {
             continue;
         }
+        moe_layers += 1;
         let p = format!("blk.{layer}.");
         let gate = gguf
             .tensor(&format!("{p}ffn_gate_exps.weight"))
@@ -1556,6 +1723,7 @@ fn raw_slot_layout(
         gate_row_words,
         gate_mat_words,
         raw_layer_count: raw_layers,
+        moe_layer_count: moe_layers,
         total_keys: (raw_layers as u32).saturating_mul(cfg.n_expert as u32),
     }))
 }
@@ -1706,7 +1874,43 @@ enum PrefetchMsg {
 /// in-flight key or materializes it itself.
 struct Prefetcher {
     tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<PrefetchMsg>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
     handle: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+/// RAII claim for one background prefetch key: if the worker panics or exits
+/// before publishing/failing the key, dropping the claim releases the pending
+/// marker and wakes foreground waiters instead of deadlocking them.
+struct PrefetchClaim {
+    cache: Arc<HostSlotCache>,
+    key: u32,
+    finished: bool,
+}
+
+impl PrefetchClaim {
+    fn begin(cache: Arc<HostSlotCache>, key: u32) -> Option<Self> {
+        if !cache.begin_prefetch(key) {
+            return None;
+        }
+        Some(Self {
+            cache,
+            key,
+            finished: false,
+        })
+    }
+
+    fn finish(mut self, data: Option<&[u8]>) {
+        self.finished = true;
+        self.cache.finish_prefetch(self.key, data);
+    }
+}
+
+impl Drop for PrefetchClaim {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.cache.abort_prefetch(self.key);
+        }
+    }
 }
 
 impl Prefetcher {
@@ -1718,6 +1922,8 @@ impl Prefetcher {
         slot_bytes: u64,
     ) -> Self {
         let (tx, rx) = std::sync::mpsc::channel::<PrefetchMsg>();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
         let handle = std::thread::Builder::new()
             .name("mimo2-host-prefetch".into())
             .spawn(move || {
@@ -1727,35 +1933,45 @@ impl Prefetcher {
                 if temp_ok {
                     temp.resize(stride, 0);
                 }
-                while let Ok(msg) = rx.recv() {
+                'worker: while let Ok(msg) = rx.recv() {
+                    if worker_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
                     match msg {
                         PrefetchMsg::Stop => break,
                         PrefetchMsg::Keys(keys) => {
                             for key in keys {
-                                if !cache.begin_prefetch(key) {
-                                    continue;
+                                if worker_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                                    break 'worker;
                                 }
+                                let Some(claim) = PrefetchClaim::begin(Arc::clone(&cache), key)
+                                else {
+                                    continue;
+                                };
                                 if !temp_ok || n_expert == 0 {
-                                    cache.abort_prefetch(key);
+                                    claim.finish(None);
                                     continue;
                                 }
                                 let layer = (key as usize) / n_expert;
                                 let expert = (key as usize) % n_expert;
                                 let Some(meta) = metas.get(layer).and_then(|m| m.as_ref()) else {
-                                    cache.abort_prefetch(key);
+                                    claim.finish(None);
                                     continue;
                                 };
-                                let packed = (|| -> Result<(), EngineError> {
-                                    let gate_bytes = gguf.tensor_bytes(&meta.gate_name)?;
-                                    let up_bytes = gguf.tensor_bytes(&meta.up_name)?;
-                                    let down_bytes = gguf.tensor_bytes(&meta.down_name)?;
-                                    pack_expert_slot(
-                                        &mut temp, meta, expert, gate_bytes, up_bytes, down_bytes,
-                                    )
-                                })();
+                                let packed = std::panic::catch_unwind(
+                                    std::panic::AssertUnwindSafe(|| -> Result<(), EngineError> {
+                                        let gate_bytes = gguf.tensor_bytes(&meta.gate_name)?;
+                                        let up_bytes = gguf.tensor_bytes(&meta.up_name)?;
+                                        let down_bytes = gguf.tensor_bytes(&meta.down_name)?;
+                                        pack_expert_slot(
+                                            &mut temp, meta, expert, gate_bytes, up_bytes,
+                                            down_bytes,
+                                        )
+                                    }),
+                                );
                                 match packed {
-                                    Ok(()) => cache.finish_prefetch(key, Some(&temp)),
-                                    Err(_) => cache.finish_prefetch(key, None),
+                                    Ok(Ok(())) => claim.finish(Some(&temp)),
+                                    Ok(Err(_)) | Err(_) => claim.finish(None),
                                 }
                             }
                         }
@@ -1765,12 +1981,13 @@ impl Prefetcher {
             .ok();
         Self {
             tx: std::sync::Mutex::new(Some(tx)),
+            stop,
             handle: std::sync::Mutex::new(handle),
         }
     }
 
     fn request(&self, keys: Vec<u32>) {
-        if keys.is_empty() {
+        if keys.is_empty() || self.stop.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         let guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
@@ -1782,6 +1999,7 @@ impl Prefetcher {
 
 impl Drop for Prefetcher {
     fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         {
             let guard = self.tx.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(tx) = guard.as_ref() {
@@ -1871,7 +2089,8 @@ impl Mimo2GpuShared {
                 cfg.n_expert_used
             )));
         }
-        let host_cache_mib = host_expert_cache_mib.unwrap_or(DEFAULT_HOST_EXPERT_CACHE_MIB);
+        let explicit_host_cache = host_expert_cache_mib.is_some();
+        let host_cache_mib = host_expert_cache_mib.unwrap_or_else(default_host_expert_cache_mib);
         if host_cache_mib > MAX_HOST_EXPERT_CACHE_MIB {
             return Err(gpu_err(format!(
                 "host expert cache budget {host_cache_mib} MiB exceeds the supported maximum {MAX_HOST_EXPERT_CACHE_MIB} MiB"
@@ -2034,7 +2253,25 @@ impl Mimo2GpuShared {
         let raw_layout = raw_slot_layout(&gguf, &cfg, layers)?;
         let slot_bytes = raw_layout.as_ref().map(|l| l.slot_bytes).unwrap_or(0);
         let topk_u = topk as u32;
-        let mut batch_enabled = raw_layout.is_some() && prefill_chunk > 1;
+        // Batched prefill only supports raw-expert MoE layers (F32-expert
+        // fixtures use the sequential fallback), and every batch scratch
+        // buffer must fit the adapter's storage buffer/binding limits.
+        let all_moe_raw = raw_layout
+            .as_ref()
+            .map(|l| l.raw_layer_count == l.moe_layer_count)
+            .unwrap_or(false);
+        let slot_limit = max_buffer.min(max_binding);
+        let mut batch_enabled = all_moe_raw
+            && prefill_chunk > 1
+            && batch_scratch_fits_device(
+                &cfg,
+                capacity,
+                layers,
+                prefill_chunk,
+                topk,
+                max_buffer,
+                max_binding,
+            )?;
         let active_base_bytes = raw_layout
             .as_ref()
             .map(|l| l.slot_bytes.saturating_mul(topk_u as u64))
@@ -2054,7 +2291,6 @@ impl Mimo2GpuShared {
             0
         };
         if let Some(layout) = raw_layout.as_ref() {
-            let slot_limit = max_buffer.min(max_binding);
             if layout.slot_bytes > slot_limit {
                 return Err(gpu_err(format!(
                     "expert slot ({} bytes) exceeds device storage binding limit {} bytes; use --gpu-layers 0 or another adapter",
@@ -3598,11 +3834,19 @@ impl Mimo2GpuShared {
         } else {
             Vec::new()
         };
-        let host_cache = if host_cache_mib > 0 && slot_bytes > 0 && raw_layout.is_some() {
+        let host_slots_planned =
+            host_cache_slots_for_budget(host_cache_mib, slot_bytes, explicit_host_cache)?;
+        let host_cache = if host_slots_planned > 0 {
             let budget = host_cache_mib
                 .checked_mul(MIB)
                 .ok_or_else(|| gpu_err("host expert cache budget overflow"))?;
-            HostSlotCache::new(budget, slot_bytes, total_keys.max(1) as usize)
+            let cache = HostSlotCache::new(budget, slot_bytes, total_keys.max(1) as usize);
+            if explicit_host_cache && cache.is_none() {
+                return Err(gpu_err(format!(
+                    "--host-expert-cache-mib {host_cache_mib} MiB could not allocate host cache metadata"
+                )));
+            }
+            cache
         } else {
             None
         };
@@ -4558,60 +4802,9 @@ impl Mimo2GpuRunner {
         };
         let slot_bytes = raw.slot_bytes;
         let stride = slot_bytes as usize;
+        let plans = plan_batch_moe_waves(route_ids, len, topk, wave_cap)?;
 
-        struct WavePlan {
-            t0: usize,
-            t1: usize,
-            experts: Vec<u32>,
-            slots: Vec<u32>,
-        }
-        let mut plans: Vec<WavePlan> = Vec::new();
-        let mut t0 = 0usize;
-        while t0 < len {
-            let mut union: Vec<u32> = Vec::new();
-            let mut t1 = t0;
-            while t1 < len {
-                let mut next = union.clone();
-                for r in 0..topk {
-                    let expert = route_ids[t1 * topk + r];
-                    if !next.contains(&expert) {
-                        next.push(expert);
-                    }
-                }
-                if next.len() <= wave_cap {
-                    union = next;
-                    t1 += 1;
-                } else {
-                    break;
-                }
-            }
-            if t1 == t0 {
-                return Err(gpu_err(format!(
-                    "batch MoE wave cannot fit a single token ({} experts, {wave_cap} wave slots)",
-                    topk
-                )));
-            }
-            let mut slots = Vec::with_capacity((t1 - t0) * topk);
-            for t in t0..t1 {
-                for r in 0..topk {
-                    let expert = route_ids[t * topk + r];
-                    let pos = union
-                        .iter()
-                        .position(|&e| e == expert)
-                        .ok_or_else(|| gpu_err("missing expert in batch wave union"))?;
-                    slots.push(pos as u32);
-                }
-            }
-            plans.push(WavePlan {
-                t0,
-                t1,
-                experts: union,
-                slots,
-            });
-            t0 = t1;
-        }
-
-        let request_prefetch = |plan: &WavePlan| {
+        let request_prefetch = |plan: &BatchWavePlan| {
             if let Some(pf) = shared.prefetcher.as_ref() {
                 let keys: Vec<u32> = plan
                     .experts
@@ -5720,7 +5913,11 @@ fn estimate_fixed_bytes(
         .ok_or_else(|| gpu_err("aux byte estimate overflow"))?;
     let kv_bytes = mimo2_kv_layers_bytes(cfg, capacity, 0, layers).saturating_mul(slots);
     let raw_layout = raw_slot_layout(gguf, cfg, layers)?;
-    let batch_enabled = raw_layout.is_some() && DEFAULT_MIMO2_PREFILL_CHUNK > 1;
+    let all_moe_raw = raw_layout
+        .as_ref()
+        .map(|l| l.raw_layer_count == l.moe_layer_count)
+        .unwrap_or(false);
+    let batch_enabled = all_moe_raw && DEFAULT_MIMO2_PREFILL_CHUNK > 1;
     let active_slots = if batch_enabled {
         topk.saturating_mul(2).max(topk)
     } else {
@@ -6105,6 +6302,7 @@ pub(crate) fn mimo2_gpu_create_shared(
     fast_path: MoeFastPath,
     cpu_kv_bytes: usize,
     host_expert_cache_mib: Option<u64>,
+    prefill_chunk: usize,
 ) -> Result<Arc<Mimo2GpuShared>, EngineError> {
     let prefetch = fast_path != MoeFastPath::Off;
     Mimo2GpuShared::new(
@@ -6120,7 +6318,7 @@ pub(crate) fn mimo2_gpu_create_shared(
         None,
         None,
         host_expert_cache_mib,
-        DEFAULT_MIMO2_PREFILL_CHUNK,
+        prefill_chunk,
     )
 }
 
@@ -6347,6 +6545,46 @@ mod tests {
         logits_tie[7] = 2.0;
         cases.push((logits_tie, bias_tie, 4));
         cases.push((vec![-200.0; 256], vec![0.0; 256], 8));
+        // Non-finite NaN inputs are outside the finite-logit parity contract
+        // for host libm vs WGSL NaN sign/payload, but the GPU kernel must stay
+        // deterministic and return sorted distinct valid expert ids.
+        let mut nan_logits = vec![0.5; 8];
+        nan_logits[1] = f32::NAN;
+        nan_logits[4] = f32::INFINITY;
+        nan_logits[6] = f32::NEG_INFINITY;
+        let mut nan_bias = vec![0.0; 8];
+        nan_bias[2] = f32::NAN;
+        nan_bias[5] = -0.0;
+        nan_logits[5] = 0.5; // score + -0.0 equals score; exercise -0/+0 order
+        cases.push((nan_logits, nan_bias, 4));
+        cases.push((
+            vec![
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                0.5,
+                0.5,
+                0.0,
+                0.25,
+                -0.25,
+                0.1,
+            ],
+            vec![0.0; 8],
+            4,
+        ));
+        cases.push((
+            vec![0.25; 8],
+            vec![
+                f32::NEG_INFINITY,
+                0.0,
+                f32::INFINITY,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
+            3,
+        ));
         for (case_idx, (logits, bias, topk)) in cases.iter().enumerate() {
             let n = logits.len();
             let act = make_storage(
@@ -6420,6 +6658,19 @@ mod tests {
             queue.submit(Some(enc.finish()));
             let gpu_ids: Vec<u32> = read_vec(&device, &queue, &ids, *topk);
             let gpu_w: Vec<f32> = read_vec(&device, &queue, &weights, *topk);
+            let has_nan = logits.iter().any(|v| v.is_nan()) || bias.iter().any(|v| v.is_nan());
+            if has_nan {
+                // NaN payload/sign canonicalization differs between host libm
+                // and WGSL `exp`; assert the kernel's own deterministic
+                // well-formed output instead of cross-engine NaN bit parity.
+                let mut sorted = gpu_ids.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                assert_eq!(sorted.len(), *topk, "case {case_idx} distinct ids");
+                assert_eq!(sorted, gpu_ids, "case {case_idx} ascending ids");
+                assert!(gpu_ids.iter().all(|&i| (i as usize) < n));
+                continue;
+            }
             let mut cpu_ids = vec![0usize; *topk];
             let mut cpu_w = vec![0.0f32; *topk];
             moe_route(logits, bias, *topk, &mut cpu_ids, &mut cpu_w);
@@ -6427,7 +6678,7 @@ mod tests {
             assert_eq!(got_ids, cpu_ids, "case {case_idx} ids");
             for (slot, (g, c)) in gpu_w.iter().zip(cpu_w.iter()).enumerate() {
                 assert!(
-                    (g - c).abs() < 1e-5,
+                    (g - c).abs() < 1e-5 || (g.is_nan() && c.is_nan()),
                     "case {case_idx} slot {slot}: {g} vs {c}"
                 );
             }
@@ -6736,5 +6987,107 @@ mod tests {
             Mimo2GpuRunner::new(Arc::clone(&gguf), cfg.clone(), 16, 2, None, None).unwrap();
         let err = full.forward_hidden(3, 0).unwrap_err();
         assert!(err.to_string().contains("produces logits"), "{err}");
+    }
+
+    #[test]
+    fn batch_scratch_host_cache_and_wave_helpers_validate_edges() {
+        let cfg = dense_cfg(2);
+        let max_buf = batch_buffer_max_bytes(&cfg, 64, 2, 16, 1).unwrap();
+        assert!(max_buf > 0);
+        assert!(batch_scratch_fits_device(&cfg, 64, 2, 16, 1, max_buf, max_buf).unwrap());
+        assert!(!batch_scratch_fits_device(&cfg, 64, 2, 16, 1, max_buf - 1, u64::MAX).unwrap());
+        assert!(!batch_scratch_fits_device(&cfg, 64, 2, 16, 1, u64::MAX, max_buf - 1).unwrap());
+
+        assert_eq!(host_cache_slots_for_budget(0, 1024, true).unwrap(), 0);
+        assert_eq!(host_cache_slots_for_budget(1, MIB, true).unwrap(), 1);
+        let small = host_cache_slots_for_budget(1, 2 * MIB, true).unwrap_err();
+        assert!(
+            small
+                .to_string()
+                .contains("smaller than one packed expert slot"),
+            "{small}"
+        );
+        assert_eq!(host_cache_slots_for_budget(1, 2 * MIB, false).unwrap(), 0);
+        let no_experts = host_cache_slots_for_budget(1, 0, true).unwrap_err();
+        assert!(
+            no_experts.to_string().contains("no raw-cached MoE experts"),
+            "{no_experts}"
+        );
+
+        let route_ids = [0u32, 1, 2, 3, 0, 1, 3, 2];
+        let plans = plan_batch_moe_waves(&route_ids, 4, 2, 2).unwrap();
+        assert!(plans.len() >= 2, "expected wave split: {plans:?}");
+        assert_eq!(plans.iter().map(|p| p.t1 - p.t0).sum::<usize>(), 4);
+        for plan in &plans {
+            assert!(plan.experts.len() <= 2);
+            assert_eq!(plan.slots.len(), (plan.t1 - plan.t0) * 2);
+            for (idx, &slot) in plan.slots.iter().enumerate() {
+                let token = plan.t0 + idx / 2;
+                let expert = route_ids[token * 2 + idx % 2];
+                assert_eq!(plan.experts[slot as usize], expert);
+            }
+        }
+        let merged = plan_batch_moe_waves(&route_ids, 4, 2, 4).unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].experts.len(), 4);
+        assert!(plan_batch_moe_waves(&route_ids, 4, 2, 1).is_err());
+        assert!(plan_batch_moe_waves(&route_ids, 5, 2, 4).is_err());
+    }
+
+    #[test]
+    fn prefetch_claim_drop_releases_pending_claim() {
+        let cache = HostSlotCache::new(64, 64, 4).unwrap();
+        let claim = PrefetchClaim::begin(Arc::clone(&cache), 7).unwrap();
+        assert!(!cache.begin_prefetch(7), "claim must mark key pending");
+        drop(claim);
+        let data = [9u8; 64];
+        let claim = PrefetchClaim::begin(Arc::clone(&cache), 7).unwrap();
+        claim.finish(Some(&data));
+        let mut out = [0u8; 64];
+        assert!(cache.try_copy(7, &mut out));
+        assert_eq!(out, data);
+    }
+
+    #[test]
+    fn explicit_host_cache_rejects_dense_only_model_and_bad_chunk() {
+        if !crate::gpu::gpu_test_available() {
+            eprintln!(
+                "skipping explicit_host_cache_rejects_dense_only_model_and_bad_chunk: no GPU adapter"
+            );
+            return;
+        }
+        let cfg = dense_cfg(2);
+        let gguf = Arc::new(tiny_dense_gguf(&cfg));
+        let err = Mimo2GpuRunner::new_with_options(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            16,
+            cfg.text_layers,
+            Mimo2GpuOptions {
+                host_expert_cache_mib: Some(1),
+                ..Mimo2GpuOptions::default()
+            },
+        )
+        .err()
+        .expect("dense model must reject an explicit host expert cache");
+        assert!(
+            err.to_string().contains("no raw-cached MoE experts"),
+            "{err}"
+        );
+        for bad in [0usize, 33] {
+            let err = Mimo2GpuRunner::new_with_options(
+                Arc::clone(&gguf),
+                cfg.clone(),
+                16,
+                cfg.text_layers,
+                Mimo2GpuOptions {
+                    prefill_chunk: Some(bad),
+                    ..Mimo2GpuOptions::default()
+                },
+            )
+            .err()
+            .expect("invalid prefill chunk must be rejected");
+            assert!(err.to_string().contains("prefill chunk"), "{err}");
+        }
     }
 }

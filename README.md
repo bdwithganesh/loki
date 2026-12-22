@@ -208,11 +208,11 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   France/thinking-off/tools/assistant-history renders and token ids), f32 KV with full-attention
   caches + 129-row sliding rings reported as `f32` KV, and NextN warning on load. The GPU/hybrid
   backend (`--device gpu|auto`, `--gpu-layers all|auto|N|0`, `--vram-budget-mib`,
-  `--moe-expert-cache-mib`, `--host-expert-cache-mib`, `--moe-expert-format auto|raw`,
+  `--moe-expert-cache-mib`, `--host-expert-cache-mib`, `--mimo2-prefill-chunk`, `--moe-expert-format auto|raw`,
   `--moe-fast-path auto|off`) runs embeddings, fused QKV, partial RoPE, full/SWA GQA attention
   with sinks, dense SwiGLU FFN, router matvec + GPU top-8 selection, output head and routed raw
   Q3_K/Q4_K/Q5_K experts in wgpu/WGSL, with a sharded VRAM LRU expert cache + explicit host-RAM
-  packed-expert LRU cache (default 32 GiB, threaded read-ahead; misses fall back to parallel host
+  packed-expert LRU cache (default min(32 GiB, physical RAM / 8), threaded read-ahead; misses fall back to parallel host
   mmap staging), batched chunked prompt prefill (16-token default chunks, batched projections/
   attention/dense FFN and grouped raw-expert waves), fused RoPE+KV store, and a prefix-hybrid
   mode where the first N layers run on the GPU and the CPU tail finishes the model;
@@ -415,7 +415,7 @@ Also supported: SSE streaming (`"stream": true`), OpenAI `/v1/completions`, Anth
 --prompt-cache-dir DIR      --slot-save-path DIR
 --kv-page-dir DIR           --kv-pool-mib MIB              --kv-page-kib KIB
 --moe-expert-cache-mib MIB  --host-expert-cache-mib MIB
---moe-expert-format auto|raw|f16|f32|q8_0
+--mimo2-prefill-chunk N     --moe-expert-format auto|raw|f16|f32|q8_0
 --moe-fast-path auto|off    --max-materialize-mib MIB
 --max-concurrency N         --api-key SECRET
 ```
@@ -481,8 +481,8 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 982 unit/integration + 2 doctests = 984 passed (2 ignored helpers; real-model tests are env-gated, incl. LOKI_MUSE_GLIMMER_MODEL and the qwen4exp wgpu hybrid smoke/speed test via LOKI_QWEN4EXP_MODEL); GPU tests require an adapter (RTX 4080 verified, zero GPU adapter skips), otherwise skip (135 skip lines with real-model env vars unset and --nocapture)
-LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture   # verify clean GPU-skip behavior (same 984 pass, 135 skip lines)
+cargo test --workspace          # 990 unit/integration + 2 doctests = 992 passed (2 ignored helpers; real-model tests are env-gated, incl. LOKI_MUSE_GLIMMER_MODEL and the qwen4exp wgpu hybrid smoke/speed test via LOKI_QWEN4EXP_MODEL); GPU tests require an adapter (RTX 4080 verified, zero GPU adapter skips), otherwise skip (139 skip lines with real-model env vars unset and --nocapture)
+LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture   # verify clean GPU-skip behavior (same 992 pass, 139 skip lines)
 cargo build --release -p loki-cli
 ```
 

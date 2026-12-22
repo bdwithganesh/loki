@@ -736,6 +736,7 @@ fn deepseek_v41_options_reject_deferred_backends_and_formats() {
         EngineOptions {
             moe_expert_cache_mib: Some(1),
             host_expert_cache_mib: None,
+            mimo2_prefill_chunk: None,
             ..base.clone()
         },
         "GPU MoE expert cache",

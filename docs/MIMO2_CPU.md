@@ -235,7 +235,8 @@ unit tests.
 - `--device auto` resolves to `cpu (mimo2)` on this CPU path; `--device gpu` and
   `--gpu-layers all|auto|N` select the GPU/hybrid backend documented in
   [`MIMO2_GPU.md`](MIMO2_GPU.md). With `--device cpu` (or `--gpu-layers 0`) the CLI
-  rejects explicit GPU layer/VRAM/expert-cache options as before; explicit
+  rejects explicit GPU layer/VRAM/expert-cache options, `--host-expert-cache-mib`
+  and `--mimo2-prefill-chunk` as before; explicit
   non-CPU `--gpu-layers` is still rejected for `qwen4exp`, `minimaxm31_sakura` and
   `glm5-next`.
 - Deferred options fail fast with `EngineError::UnsupportedFeature` naming the

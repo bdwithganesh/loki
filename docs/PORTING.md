@@ -922,11 +922,12 @@ single-target types and heuristic mixed recipes/fallback).
   (roughly 379 slots / ~4690 MiB by default at ctx 128 within a 12288 MiB budget with 10%
   headroom after the doubled 16-slot active wave and batch scratch reservation; previously 388
   slots / 4801 MiB), an explicit host-RAM packed-expert LRU cache (`--host-expert-cache-mib`,
-  default 32 GiB, fallible heap slots, background read-ahead worker) with parallel host mmap
+  default min(32 GiB, physical RAM / 8), fallible heap slots, background read-ahead worker) with parallel host mmap
   staging fallback; `ModelInfo.mimo2_gpu` reports layout, host cache and effective
   `prefill_chunk`. Options: `--device gpu|auto`, `--gpu-layers all|auto|N|0`,
   `--vram-budget-mib`, `--moe-expert-cache-mib`, `--host-expert-cache-mib`,
-  `--moe-expert-format auto|raw`, `--moe-fast-path auto|off`; packed formats, int8 KV,
+  `--mimo2-prefill-chunk N`, `--moe-expert-format auto|raw`, `--moe-fast-path auto|off`
+  (other architectures reject the two mimo2-only options); packed formats, int8 KV,
   speculative/MTP, paged KV, snapshots/vision remain rejected. Parity: synthetic GPU vs CPU
   2.68e-7 (tiny F32) / 4.47e-8 (quantized) max abs logits with bit-identical repeats; batched
   prefill vs sequential GPU 1.49e-8 (CPU 2.98e-8; hybrid batch 0.0; F32-dense batch 7.45e-9)
@@ -944,9 +945,9 @@ single-target types and heuristic mixed recipes/fallback).
 - **Pass-2 verification (merged master `e09a119`, branch `feat/mimo2-gpu-perf`):** `cargo fmt
   --all -- --check` clean; `cargo check --workspace --all-targets` and `cargo check -p
   loki-engine --features fixtures --all-targets` zero warnings; `cargo check -p loki-engine
-  --no-default-features --all-targets` zero warnings; `cargo test --workspace` = **982
-  unit/integration + 2 doctests = 984 passed, 0 failed, 2 ignored helpers** (RTX 4080 zero GPU
-  skips); no-adapter run passes the same 984 with 135 skip lines; release `loki-cli` +
+  --no-default-features --all-targets` zero warnings; `cargo test --workspace` = **990
+  unit/integration + 2 doctests = 992 passed, 0 failed, 2 ignored helpers** (RTX 4080 zero GPU
+  skips); no-adapter run passes the same 992 with 139 skip lines; release `loki-cli` +
   `loki-engine --features fixtures --examples` builds succeed; dense/paged RTX regression
   hashes unchanged (`0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30` /
   `6545d742cf22510b7f176cc045175df25cdbaf4b67e0d4d6fe15d7b2c62da5d8`).

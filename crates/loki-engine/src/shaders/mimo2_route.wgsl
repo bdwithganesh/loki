@@ -23,6 +23,15 @@ struct RouteParams {
 
 const MAX_TOPK: u32 = 256u;
 
+// IEEE-754 total order key matching Rust's `f32::total_cmp` (including NaN
+// payloads and signed zeroes): flipping the low 31 bits of negative values
+// maps ascending numeric order plus canonical NaN ordering to signed i32.
+fn total_order_key(x: f32) -> i32 {
+    let bits = bitcast<u32>(x);
+    let flip = select(0u, 0x7fffffffu, (bits & 0x80000000u) != 0u);
+    return bitcast<i32>(bits ^ flip);
+}
+
 @compute @workgroup_size(1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let token = gid.x;
@@ -37,7 +46,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var slot: u32 = 0u; slot < k; slot = slot + 1u) {
         var found = false;
         var best_idx: u32 = 0u;
-        var best_val: f32 = 0.0;
+        var best_key: i32 = 0;
         var best_score: f32 = 0.0;
         for (var i: u32 = 0u; i < n; i = i + 1u) {
             var used = false;
@@ -52,10 +61,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let x = act[logits_base + i];
             let score = 1.0 / (1.0 + exp(-x));
             let val = score + aux[p.bias_off + i];
-            if (!found || val > best_val || (val == best_val && i < best_idx)) {
+            let key = total_order_key(val);
+            if (!found || key > best_key || (key == best_key && i < best_idx)) {
                 found = true;
                 best_idx = i;
-                best_val = val;
+                best_key = key;
                 best_score = score;
             }
         }

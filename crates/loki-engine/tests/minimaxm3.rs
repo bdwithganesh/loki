@@ -467,6 +467,7 @@ fn tiny_engine_loads_generates_and_rejects_deferred_options() {
         EngineOptions {
             moe_expert_cache_mib: Some(0),
             host_expert_cache_mib: None,
+            mimo2_prefill_chunk: None,
             ..engine_options(128)
         },
     )
@@ -1218,6 +1219,7 @@ fn real_checkpoint_short_cpu_run() {
             gpu_layers: GpuLayers::Fixed(0),
             moe_expert_cache_mib: Some(0),
             host_expert_cache_mib: None,
+            mimo2_prefill_chunk: None,
             ..EngineOptions::default()
         },
     )

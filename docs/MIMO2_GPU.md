@@ -37,17 +37,26 @@ unbiased normalized weights directly in GPU storage (decode `expert_w`, batch
 (32 bytes for the reference top-8 vs. 1024 bytes of router logits before this
 pass; one readback per MoE layer per decode token or per prefill chunk). The
 selection kernel is unit-tested against host `moe_route` (including ties,
-bias promotion and very negative logits).
+bias promotion, finite infinities/signed zero and very negative logits).
+Ordering uses an IEEE-754 total-order key matching Rust's `f32::total_cmp`
+(including signed zero and NaN payload order). Router logits/bias are expected
+to be finite in normal operation; NaN payload/sign canonicalization differs
+between host libm and WGSL `exp`, so non-finite NaN inputs are outside the
+cross-engine bit-parity contract (the GPU kernel remains deterministic and
+still returns sorted distinct valid ids).
 
 ## Batched prompt prefill
 
 `prefill_batch` processes prompts in chunks of up to **16 tokens by default**
-(`Mimo2GpuOptions::prefill_chunk` accepts `1..=32`; `1` forces the original
-sequential per-token path). Batched prefill is enabled for raw-expert models
-only; F32-expert synthetic models, single-token requests, and configurations
-whose batch reservations cannot fit the VRAM budget or storage-binding limit
-fall back to the sequential decode path automatically (the summary reports
-the effective `prefill_chunk = 1` on fallback).
+(`Mimo2GpuOptions::prefill_chunk` / `--mimo2-prefill-chunk` accepts `1..=32`;
+`1` forces the original sequential per-token path). Batched prefill is enabled
+only when **every** MoE layer in the GPU prefix uses raw packed experts;
+F32-expert layers (including mixed raw + F32-expert synthetic models),
+single-token requests, prefill chunk 1, batch scratch buffers that do not fit
+the adapter's `max_buffer_size` / `max_storage_buffer_binding_size`, and
+configurations whose batch reservations cannot fit the VRAM budget or active
+storage-binding limit fall back to sequential decode automatically (the summary
+reports the effective `prefill_chunk = 1` on fallback).
 
 - **Dense/attention pass per chunk:** embedding, RMSNorm, QKV, batched GEMV
   for all projections, fused batched RoPE+KV, causal full/SWA attention with
@@ -80,27 +89,38 @@ the effective `prefill_chunk = 1` on fallback).
   returns one hidden vector per token; `Mimo2HybridRunner::prefill_batch`
   feeds those hidden vectors through the CPU tail in order. Mixed
   batched-prefix + decode/rewind replay is covered by tests.
-- **Wave splitting / fallback:** any memory-capacity or wave-count limit is
-  handled by splitting into smaller contiguous token waves; if the batch
-  reservations themselves would exceed the VRAM budget or active-wave storage
-  limit, the shared context disables batching and uses the sequential path.
+- **Wave splitting / fallback:** any capacity or wave-count limit is handled
+  by splitting into smaller contiguous token waves; if any batch scratch
+  buffer exceeds the adapter's buffer/binding limits or the batch reservations
+  would exceed the VRAM budget, the shared context disables batching and uses
+  the sequential path (the planner/loader check batch scratch sizes before
+  allocating them).
 
 ## Host-RAM expert cache and read-ahead
 
 - **Budget:** `--host-expert-cache-mib N` / `LOKI_HOST_EXPERT_CACHE_MIB`
   (also `Mimo2GpuOptions::host_expert_cache_mib`, and `EngineOptions::
   host_expert_cache_mib`) sets the explicit host-heap LRU budget for packed
-  expert slots. `None` uses **32 GiB (32768 MiB)**; `Some(0)` disables the
-  explicit heap tier (mmap staging only). Values above 1 TiB are rejected by
-  `validate_mimo2_options`; the CPU `mimo2` path rejects explicit host-cache
-  options like the other GPU expert-cache flags.
+  expert slots. `None` uses `min(32 GiB, physical host RAM / 8)` (12 GiB on a
+  96 GiB host, capped at 32 GiB; 8 GiB conservative fallback when physical RAM
+  cannot be queried), so multiple models or smaller hosts do not blindly
+  reserve 32 GiB each; explicit budgets can opt in up to the 1 TiB maximum
+  (`--host-expert-cache-mib`). `Some(0)` disables the explicit heap tier (mmap
+  staging only). Values above 1 TiB are rejected by `validate_mimo2_options`;
+  the CPU `mimo2` path rejects explicit host-cache options like the other GPU
+  expert-cache flags, and non-`mimo2` architectures reject
+  `--host-expert-cache-mib` / `--mimo2-prefill-chunk` explicitly.
+  An explicit positive budget smaller than one packed expert slot (or on a
+  model with no raw-cached MoE experts) is an error rather than a silent
+  disable.
 - **Storage:** each cache slot holds one complete packed expert slot (the
   exact same byte layout as the VRAM active wave / cache slot, 12,976,128 B
   for the reference checkpoint), allocated lazily with fallible
-  `try_reserve_exact`; allocation failure or a budget smaller than one slot
-  simply disables/degrades the host cache without panicking and never affects
-  inference correctness. Slots are capped by `total_keys` (raw MoE layers x
-  experts). LRU eviction reuses allocated slot buffers.
+  `try_reserve_exact`; allocation failure or a too-small automatic budget
+  simply degrades/disables the host cache without panicking and never affects
+  inference correctness (explicit undersized budgets are rejected earlier).
+  Slots are capped by `total_keys` (raw MoE layers x experts). LRU eviction
+  reuses allocated slot buffers.
 - **Hit/miss path:** foreground staging checks the host cache first and copies
   a hit directly into the staging slab. On a host miss it packs from the GGUF
   mmap into staging (parallel rayon staging with `--moe-fast-path auto`,
@@ -113,7 +133,11 @@ the effective `prefill_chunk = 1` on fallback).
   batched MoE wave while the current wave stages/runs, and previous-token
   routes on decode) and materializes missing slots into the host cache while
   the main thread/GPU continues. `--moe-fast-path off` disables the prefetch
-  worker as well as parallel staging. This is a threaded read-ahead over the
+  worker as well as parallel staging. Prefetch claims are RAII-guarded (a
+  worker panic/unwind releases the pending marker and wakes foreground
+  waiters), and shutdown sets an atomic stop flag checked between keys so a
+  dropping prefetcher does not drain queued hints before joining. This is a
+  threaded read-ahead over the
   GGUF mmap; `loki-io`'s block-container overlapped I/O is not used because
   GGUF expert tensors are non-contiguous slices of an mmap rather than a
   fixed-block container.
@@ -124,11 +148,17 @@ the effective `prefill_chunk = 1` on fallback).
   `host_expert_cache_bytes`, `host_expert_cache_slot_bytes` and
   `prefill_chunk`; the backend label appends
   `host cache <slots> slots / <MiB> MiB` (or `host cache disabled`).
+  Cache hit/miss/upload/eviction counters are **unique packed-expert key**
+  counts: decode top-k ids are distinct so this is per rank, while a batched
+  MoE wave deduplicates experts selected by multiple tokens/ranks and counts
+  each unique key once; host hit/miss counters similarly count unique keys per
+  foreground phase, and prefetch completions are counted in `host_prefetches`.
 - **Invariance:** host cache enabled/disabled, hit/miss/eviction and
   prefetch completion are pure performance tiers. Tests cover bit-exact cache
-  hits/LRU eviction in `mimo2/host_cache.rs`, bit-exact prefetcher output in
-  `mimo2/gpu.rs`, and bit-identical batched outputs across host cache
-  disabled/enabled/replayed runs in `tests/mimo2.rs`.
+  hits/LRU eviction and deterministic condvar handshakes in
+  `mimo2/host_cache.rs`, bit-exact prefetcher output in `mimo2/gpu.rs`, and
+  bit-identical batched outputs across host cache disabled/enabled/replayed
+  runs in `tests/mimo2.rs`.
 
 ## Memory tiering
 
@@ -182,7 +212,7 @@ Q3_K 94 / Q4_K 45 / Q5_K 2) on an RTX 4080 16 GB + 96 GB RAM.
   VRAM-to-VRAM; misses are materialized on the host and uploaded once, then
   copied into the cache shard if a slot was assigned.
 - **Host RAM (explicit heap LRU):** packed slots live in the fallible heap
-  cache described above (default 32 GiB); misses materialize from the
+  cache described above (default `min(32 GiB, physical RAM / 8)`); misses materialize from the
   mmap-backed GGUF tensors into a reusable host staging slab (parallel rayon
   when prefetch is on). OS page cache still backs the mmap reads on a host
   cache miss. Thus hot experts do not fault mmap pages on repeated accesses,
@@ -231,8 +261,14 @@ Q3_K 94 / Q4_K 45 / Q5_K 2) on an RTX 4080 16 GB + 96 GB RAM.
   planner prefix that cannot fit the requested cache). Maximum accepted value
   matches the 256 GiB option bound.
 - `--host-expert-cache-mib N`: explicit host-RAM packed-expert LRU budget in
-  MiB (`0` disables the heap tier; omitted = 32768 MiB; maximum 1048576 MiB).
-  Independent of the VRAM budget; rejected on the CPU `mimo2` backend.
+  MiB (`0` disables the heap tier; omitted = `min(32768, physical RAM / 8)`;
+  maximum 1048576 MiB; explicit positive budget below one packed expert slot
+  or for a model without raw MoE experts errors). Independent of the VRAM
+  budget; rejected on the CPU `mimo2` backend and on non-`mimo2` architectures.
+- `--mimo2-prefill-chunk N`: MiMo2 GPU batched-prefill chunk size in tokens
+  (`1..=32`; omitted = 16; `1` forces sequential prefill). Rejected on the CPU
+  `mimo2` backend and on non-`mimo2` architectures; parsed/validated in
+  `EngineOptions::mimo2_prefill_chunk`, CLI, and serve config.
 - `--moe-expert-format auto|raw`: raw GGUF expert storage is used. Forced
   `f16`/`f32`/`q8_0` packed expert formats are rejected for `mimo2`.
 - `--moe-fast-path auto|off`: `auto` = parallel host staging and background
@@ -369,8 +405,9 @@ than per token.
   prompt-cache persistence, int8/f16 KV selection (the GPU runner keeps the
   f32 KV semantics), packed GPU weight/expert formats, vision/audio input and
   Hugging Face/SafeTensors conversion remain rejected/deferred.
-- **Batched prefill scope:** raw-expert models only (F32-expert synthetic
-  models and `prefill_chunk = 1` use sequential per-token prefill); default
+- **Batched prefill scope:** all MoE layers in the GPU prefix must be raw
+  (F32-expert synthetic models, mixed raw/F32-expert models, and
+  `prefill_chunk = 1` use sequential per-token prefill); default
   chunk is 16 (option supports 1..32); wave grouping is limited to contiguous
   token ranges and the active-wave slot cap, so experts shared only across
   non-contiguous tokens or across waves are not deduplicated within a layer;
@@ -409,7 +446,16 @@ Added/updated in this branch:
   mixed replay, host cache disabled/enabled/replay bit-identity and stats,
   hybrid batched prefill and rewind),
   `mimo2_gpu_batched_prefill_f32_dense_path_parity`,
-  `mimo2_gpu_batched_prefill_microbench`,
+  `mimo2_gpu_batched_prefill_microbench` (asserts sequential summary chunk 1,
+  batched summary chunk 16 and host-cache residency/miss counters before timing),
+  `mimo2_gpu_prefill_chunk_edges_multiwave_and_fallbacks` (chunks
+  2/3/5/15/32/default, `prefill_chunk=1` summary, `start_pos>0` split
+  continuation, cache-limited multi-wave splitting with 2-slot cap, streaming
+  stats `uploads == misses`, invalid chunk rejection),
+  `mimo2_gpu_mixed_raw_f32_experts_use_sequential_prefill_fallback`,
+  `mimo2_gpu_budget_fallback_disables_batching_when_batch_scratch_does_not_fit`
+  (finds a budget where sequential fixed allocations fit but batch scratch
+  does not, asserts `prefill_chunk=1`, and a larger budget re-enables 16),
   `mimo2_gpu_kv_accounting_matches_cpu_for_capacities` (CPU/GPU/hybrid
   `kv_bytes_at` equality at ctx 3/4/5/16/64/128/8192 including
   capacity-below-ring), `mimo2_gpu_cache_eviction_sharding_streaming_and_serial_staging`
@@ -425,32 +471,43 @@ Added/updated in this branch:
   `gpu` feature. Option/guard helpers were updated for GPU/hybrid acceptance,
   `--gpu-layers 49` rejection and continued deferred-feature rejection.
 - `mimo2/gpu.rs` unit tests: storage-limit and exact aux-count helpers,
-  planner multi-slot KV / KV-binding / explicit-cache-budget checks, shared
-  multi-slot VRAM budget + summary totals on the GPU, induced staging failure
-  leaving the cache untouched before a successful retry, hybrid CPU-tail
-  error resetting both tiers (`forward_hidden` on a full runner errors), GPU
-  route-selection parity vs CPU `moe_route` on ties/bias/256-expert top-8/
-  extreme logits, and the host prefetch worker materializing slots bit-exactly.
+  batch scratch-size/device-limit and host-cache slot-budget helpers,
+  multi-wave planner splitting/mapping, raw/F32 completeness, prefetch claim
+  drop releasing pending keys, explicit host-cache rejection on dense-only
+  models and invalid `prefill_chunk` rejection, planner multi-slot KV /
+  KV-binding / explicit-cache-budget checks, shared multi-slot VRAM budget +
+  summary totals on the GPU, induced staging failure leaving the cache
+  untouched before a successful retry, hybrid CPU-tail error resetting both
+  tiers (`forward_hidden` on a full runner errors), GPU route-selection parity
+  vs CPU `moe_route` on ties/bias/256-expert top-8/extreme/infinite logits
+  (NaN inputs assert deterministic sorted distinct GPU ids; finite-logit
+  precondition documented), and the host prefetch worker materializing slots
+  bit-exactly.
 - `mimo2/host_cache.rs` unit tests: bit-exact hits/LRU eviction, disabled or
   too-small/overflowing budgets, rejection of wrong-sized data, fallible
-  allocation failure leaving the cache empty, and condvar waiter wake-up on
-  prefetch finish/failure.
-- `mimo2::state` unit test for capacity-shorter-than-window ring allocation and
-  byte accounting.
+  allocation failure leaving the cache empty, automatic default cap from
+  physical RAM (`min(32 GiB, RAM/8)`, 8 GiB unknown-RAM fallback), and the
+  condvar waiter handshake on prefetch finish/failure (deterministic
+  blocked-waiter observation, no fixed sleep).
+- `tests/formats.rs`: non-`mimo2` architecture rejects
+  `--host-expert-cache-mib` and `--mimo2-prefill-chunk` with a clear
+  `UnsupportedFeature` error before backend selection.
 - `generate.rs` unit test
   `validate_mimo2_options_accepts_gpu_hybrid_and_rejects_deferred_features`
-  (extended for host-cache acceptance/maximum and CPU-path rejection);
-  `loki-cli` guard/CLI parse tests cover `--host-expert-cache-mib`
-  (0/positive/overflow/bad values and help text) and the guard now rejects
-  only `qwen4exp`/`minimaxm31_sakura`/`glm5-next`/`muse-glimmer`/`deepseek_v41`
+  (extended for host-cache acceptance/maximum, `mimo2_prefill_chunk` accepted
+  in range and rejected out of range/on CPU); `loki-cli` guard/CLI parse tests
+  cover `--host-expert-cache-mib` (0/positive/overflow/bad values and help
+  text), `--mimo2-prefill-chunk` (1..=32 parse, 0/33/bad rejection, help text),
+  and the guard now rejects only
+  `qwen4exp`/`minimaxm31_sakura`/`glm5-next`/`muse-glimmer`/`deepseek_v41`
   and accepts explicit `--gpu-layers` for `mimo2`.
 - Existing CPU golden/quantized/chat parity tests are unchanged and still pass
   bit-for-bit; dense/paged GPU regression hashes remain unchanged
   (`0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30` /
   `6545d742cf22510b7f176cc045175df25cdbaf4b67e0d4d6fe15d7b2c62da5d8`).
 
-Workspace verification in this pass: `cargo test --workspace` = **982
-unit/integration + 2 doctests = 984 passed** (2 ignored helpers; RTX 4080
+Workspace verification in this pass: `cargo test --workspace` = **990
+unit/integration + 2 doctests = 992 passed** (2 ignored helpers; RTX 4080
 adapter, zero GPU skips), `cargo check --workspace --all-targets` and
 `cargo check -p loki-engine --features fixtures --all-targets` report zero
 warnings, `cargo check -p loki-engine --no-default-features --all-targets`

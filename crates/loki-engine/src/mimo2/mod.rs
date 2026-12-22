@@ -50,8 +50,11 @@ pub struct Mimo2GpuSummary {
 
 pub use config::{LayerKind, Mimo2Config, Mimo2Summary};
 
-/// Default host-RAM routed-expert LRU budget for the `mimo2` GPU backend.
+/// Automatic host-cache cap (32 GiB); the effective default is
+/// `min(this, physical RAM / 8)`.
 pub const DEFAULT_HOST_EXPERT_CACHE_MIB: u64 = 32_768;
+/// Automatic host-cache default used when physical host RAM cannot be queried.
+pub const FALLBACK_HOST_EXPERT_CACHE_MIB: u64 = 8_192;
 /// Maximum accepted host-RAM routed-expert LRU budget (1 TiB).
 pub const MAX_HOST_EXPERT_CACHE_MIB: u64 = 1_048_576;
 /// Default prompt prefill chunk size (tokens) for batched GPU prefill.
