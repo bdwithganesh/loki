@@ -350,13 +350,6 @@ fn glm5_real_engine_rejects_deferred_options() {
     };
     let cases: Vec<(&str, EngineOptions)> = vec![
         (
-            "GPU device",
-            EngineOptions {
-                device: Device::Gpu,
-                ..EngineOptions::default()
-            },
-        ),
-        (
             "hybrid layers",
             EngineOptions {
                 device: Device::Cpu,
@@ -485,8 +478,46 @@ fn glm5_real_engine_rejects_deferred_options() {
             ..EngineOptions::default()
         },
     )
-    .expect("Device::Auto + default GpuLayers::All dispatch to the CPU backend");
-    assert_eq!(engine.info().backend, "cpu (glm5-next)");
+    .expect("Device::Auto + default GpuLayers::All dispatch to the GPU backend (or CPU fallback)");
+    let backend = &engine.info().backend;
+    let gpu_available = {
+        #[cfg(feature = "gpu")]
+        {
+            loki_engine::glm5_next::gpu::gpu_available()
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            false
+        }
+    };
+    if gpu_available {
+        assert!(
+            backend.starts_with("gpu (glm5-next") || backend.starts_with("hybrid (glm5-next"),
+            "expected a glm5-next GPU/hybrid backend label, got {backend}"
+        );
+        let gpu = engine
+            .info()
+            .glm5_next
+            .as_ref()
+            .unwrap()
+            .gpu
+            .as_ref()
+            .unwrap();
+        assert_eq!(gpu.gpu_layers, 45);
+        assert_eq!(gpu.cpu_layers, 0);
+        assert_eq!(gpu.backend, "gpu");
+        assert_eq!(engine.info().kv_type, "f32");
+        assert_eq!(
+            engine.kv_cache_bytes_at(32, KvCacheType::F16),
+            Some(engine.info().kv_cache_bytes)
+        );
+    } else {
+        assert!(
+            backend.starts_with("cpu (glm5-next"),
+            "expected CPU fallback label, got {backend}"
+        );
+        assert!(engine.info().glm5_next.as_ref().unwrap().gpu.is_none());
+    }
 }
 
 #[test]
@@ -568,4 +599,208 @@ fn glm5_real_short_cpu_generation_smoke() {
         top_ids,
         entry.logprob
     );
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn glm5_real_gpu_greedy_parity_and_speed() {
+    let Some(path) = skip_without_model("glm5_real_gpu_greedy_parity_and_speed") else {
+        return;
+    };
+    if !loki_engine::glm5_next::gpu::gpu_available() {
+        eprintln!("skipping glm5_real_gpu_greedy_parity_and_speed: no non-CPU GPU adapter");
+        return;
+    }
+    // Tokenizer/chat/inspect checks (GPU test re-verifies the diagnostic
+    // prompt tokenization used for the greedy runs below).
+    let gguf = GgufFile::open(&path).unwrap();
+    let template = gguf.get_str("tokenizer.chat_template").unwrap();
+    assert_eq!(template, lf_glm5_template());
+    let tok = loki_tokenizer::Tokenizer::from_gguf(&gguf).unwrap();
+    assert_eq!(tok.encode_raw(&r1_prompt()), R1_PROMPT_IDS);
+    let report = loki_formats::inspect(&path).unwrap();
+    assert_eq!(report.architecture.as_deref(), Some("glm5-next"));
+    assert!(report.loadable);
+    drop(gguf);
+
+    let load_started = std::time::Instant::now();
+    let engine = Engine::load(
+        &path,
+        EngineOptions {
+            context_size: Some(64),
+            device: Device::Gpu,
+            gpu_layers: GpuLayers::All,
+            prompt_cache: false,
+            host_expert_cache_mib: Some(2048),
+            ..EngineOptions::default()
+        },
+    )
+    .expect("load real glm5-next GPU engine");
+    let load_ms = load_started.elapsed().as_secs_f64() * 1000.0;
+    let info = engine.info();
+    assert_eq!(info.architecture, "glm5-next");
+    assert!(
+        info.backend.starts_with("gpu (glm5-next") || info.backend.starts_with("hybrid (glm5-next"),
+        "expected GPU/hybrid backend label, got {}",
+        info.backend
+    );
+    let layout = info
+        .glm5_next
+        .as_ref()
+        .and_then(|s| s.gpu.as_ref())
+        .expect("ModelInfo.glm5_next.gpu layout");
+    assert_eq!(layout.gpu_layers, 45);
+    assert_eq!(layout.cpu_layers, 0);
+    assert_eq!(layout.backend, "gpu");
+    assert_eq!(layout.slots, 1);
+    assert!(layout.dense_vram_bytes > 8_000_000_000);
+    assert_eq!(info.kv_type, "f32");
+    assert_eq!(
+        engine.kv_cache_bytes_at(64, KvCacheType::F16),
+        Some(info.kv_cache_bytes)
+    );
+    assert_eq!(
+        layout.state_vram_bytes_per_slot as usize,
+        info.kv_cache_bytes
+    );
+    assert_eq!(layout.configured_capacity, 64);
+    eprintln!(
+        "glm5-next real GPU load {:.1} ms: backend={} dense={:.2} GiB cache={} slots/{:.2} GiB host_cache={} slots/{:.2} GiB",
+        load_ms,
+        info.backend,
+        layout.dense_vram_bytes as f64 / 1_073_741_824.0,
+        layout.expert_cache_slots,
+        layout.expert_cache_bytes as f64 / 1_073_741_824.0,
+        layout.host_expert_cache_slots,
+        layout.host_expert_cache_bytes as f64 / 1_073_741_824.0,
+    );
+
+    // Raw "Hi" prompt diagnostic (the model's genuine behavior on a prompt
+    // without the [gMASK]<sop> chat prefix is to predict [gMASK]).
+    let mut req = GenerateRequest::new("Hi", SamplingParams::greedy(1));
+    req.parse_reasoning = false;
+    req.logprobs = Some(LogprobsConfig { top: 3 });
+    let started = std::time::Instant::now();
+    let raw = engine.generate_text(&req).expect("GPU raw Hi greedy");
+    let raw_wall = started.elapsed();
+    assert_eq!(raw.stats.prompt_tokens, 1);
+    assert_eq!(raw.tokens, vec![154_822], "GPU greedy raw Hi token");
+    assert_eq!(raw.content, "[gMASK]");
+    let entry = &raw.token_logprobs[0];
+    assert_eq!(entry.token_id, 154_822);
+    let top_ids: Vec<u32> = entry.top.iter().map(|t| t.token_id).collect();
+    assert_eq!(top_ids, vec![154_822, 315, 304], "GPU raw Hi top-3");
+    assert!(
+        entry.top[0].logprob > -0.01 && entry.top[0].logprob <= 0.0,
+        "GPU raw Hi top-1 logprob {}",
+        entry.top[0].logprob
+    );
+    eprintln!(
+        "glm5-next real GPU raw Hi: prompt_ms={:.1} wall_ms={:.1} token={} top3={:?} logprob={:.6}",
+        raw.stats.prompt_ms,
+        raw_wall.as_secs_f64() * 1000.0,
+        raw.tokens[0],
+        top_ids,
+        entry.top[0].logprob
+    );
+
+    // R1 chat prompt greedy 4-token diagnostic (first-token logprob should be
+    // dominated by "The", prefix "The user is asking").
+    let r1_prompt = r1_prompt();
+    let run_r1 = |engine: &Engine| -> (Vec<u32>, f64, f64, f64, u64, u64) {
+        let mut params = SamplingParams::greedy(4);
+        params.ignore_eos = true;
+        let req = GenerateRequest {
+            prompt: r1_prompt.clone(),
+            prompt_tokens: Some(R1_PROMPT_IDS.to_vec()),
+            parse_reasoning: false,
+            ..GenerateRequest::new("", params)
+        };
+        let out = engine.generate_text(&req).expect("GPU R1 greedy decode");
+        (
+            out.tokens.clone(),
+            out.stats.prompt_ms,
+            out.stats.decode_ms,
+            out.stats.tokens_per_second,
+            out.stats.prompt_tokens as u64,
+            out.stats.completion_tokens as u64,
+        )
+    };
+    let (cold_tokens, cold_prompt_ms, cold_decode_ms, cold_tps, p_tok, c_tok) = run_r1(&engine);
+    assert_eq!(
+        cold_tokens,
+        vec![785, 1196, 374, 10156],
+        "GPU R1 greedy prefix"
+    );
+    let (warm_tokens, warm_prompt_ms, warm_decode_ms, warm_tps, _, _) = run_r1(&engine);
+    assert_eq!(warm_tokens, cold_tokens);
+    eprintln!(
+        "glm5-next real GPU R1 prompt ({} tok): cold prompt_ms={:.1} decode_ms={:.1} ({} tok, {:.3} tok/s); warm prompt_ms={:.1} decode_ms={:.1} ({:.3} tok/s); host_cache_stats={:?}",
+        p_tok,
+        cold_prompt_ms,
+        cold_decode_ms,
+        c_tok,
+        cold_tps,
+        warm_prompt_ms,
+        warm_decode_ms,
+        warm_tps,
+        engine.info().glm5_next.as_ref().and_then(|s| s.gpu.as_ref()).map(|l| (l.expert_cache_slots, l.host_expert_cache_slots)),
+    );
+    drop(engine);
+
+    // CPU parity for the raw one-token diagnostic (CPU path unchanged); the
+    // R1 CPU comparison is optional via LOKI_GLM5_GPU_CPU_CHAT=1 because the
+    // CPU prefill of 19 tokens takes tens of seconds.
+    let cpu_engine = Engine::load(
+        &path,
+        EngineOptions {
+            context_size: Some(64),
+            device: Device::Cpu,
+            gpu_layers: GpuLayers::Fixed(0),
+            prompt_cache: false,
+            ..EngineOptions::default()
+        },
+    )
+    .expect("load real glm5-next CPU engine");
+    let mut cpu_req = GenerateRequest::new("Hi", SamplingParams::greedy(1));
+    cpu_req.parse_reasoning = false;
+    cpu_req.logprobs = Some(LogprobsConfig { top: 3 });
+    let cpu_raw = cpu_engine
+        .generate_text(&cpu_req)
+        .expect("CPU raw Hi greedy");
+    assert_eq!(cpu_raw.tokens, raw.tokens, "GPU vs CPU raw Hi token");
+    let cpu_top: Vec<u32> = cpu_raw.token_logprobs[0]
+        .top
+        .iter()
+        .map(|t| t.token_id)
+        .collect();
+    assert_eq!(cpu_top, top_ids, "GPU vs CPU raw Hi top-3");
+    let cpu_lp = cpu_raw.token_logprobs[0].top[0].logprob;
+    assert!(
+        (cpu_lp - entry.top[0].logprob).abs() < 1e-2,
+        "GPU vs CPU raw Hi logprob difference: GPU {} CPU {cpu_lp}",
+        entry.top[0].logprob
+    );
+    eprintln!(
+        "glm5-next real CPU raw Hi parity: prompt_ms={:.1} token={} top3={:?} logprob={:.6}",
+        cpu_raw.stats.prompt_ms, cpu_raw.tokens[0], cpu_top, cpu_lp
+    );
+    if std::env::var("LOKI_GLM5_GPU_CPU_CHAT").as_deref() == Ok("1") {
+        let mut params = SamplingParams::greedy(4);
+        params.ignore_eos = true;
+        let req = GenerateRequest {
+            prompt: r1_prompt,
+            prompt_tokens: Some(R1_PROMPT_IDS.to_vec()),
+            parse_reasoning: false,
+            ..GenerateRequest::new("", params)
+        };
+        let out = cpu_engine
+            .generate_text(&req)
+            .expect("CPU R1 greedy decode");
+        assert_eq!(out.tokens, cold_tokens, "GPU vs CPU R1 greedy prefix");
+        eprintln!(
+            "glm5-next real CPU R1 parity: tokens={:?} prompt_ms={:.1} decode_ms={:.1} ({:.3} tok/s)",
+            out.tokens, out.stats.prompt_ms, out.stats.decode_ms, out.stats.tokens_per_second
+        );
+    }
 }

@@ -206,14 +206,16 @@ shared decode kernels.
 - Verification on merged tree `a65211b` + fullstack offload audit fixes: `cargo fmt --all -- --check`
   clean; `cargo check --workspace --all-targets` and `--features fixtures` and
   `-p loki-engine --no-default-features --all-targets` zero warnings; `cargo test --workspace` =
-  **1041 passed, 0 failed, 2 ignored** (1039 unit/integration tests + 2 `loki-io` doctests; RTX
-  4080 zero adapter skip lines; `loki-engine` lib 534 passed + 1 ignored, including
+  **1051 passed, 0 failed, 2 ignored** (1049 unit/integration tests + 2 `loki-io` doctests; RTX
+  4080 zero adapter skip lines; `loki-engine` lib 540 passed + 1 ignored, including the 6 GLM-5
+  GPU kernel unit tests plus
   `matvec_grid_maps_every_row_once` exact-grid test and
   `dense_gpu_weight_formats_and_row_tails_match_reference` covering F16/F32/Q8_0 dense-vs-paged
   bit-exact parity, non-multiple-of-8 n_vocab=67 (and n_ff=130 for F16/F32; Q8_0 keeps n_ff=128
   because inner widths must be multiples of 32) row tails, and CPU f32 reference tolerances);
   `LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture` passes the same
-  1041 with **144 skip lines** (master 143 + new deferred-pack/GPU-plan test); release `loki-cli`
+  1051 with **154 skip lines** (previous 144 + 9 GLM-5 adapter-skipped GPU tests + 1 new
+  env-gated real GPU test); release `loki-cli`
   and `loki-engine --features fixtures --examples` builds succeed. (Historical master `0497988`
   verification was 997 passed / 143 skip lines.)
 

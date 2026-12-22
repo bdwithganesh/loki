@@ -9,9 +9,9 @@ unsupported so the project can be judged honestly.
 
 | Area | Status |
 |---|---|
-| Native file format | Loki reads **GGUF v1–v3** natively with mmap (unchanged code path), loads Hugging Face **SafeTensors** and **PyTorch `.bin`** checkpoints (single files, indexed shards or directories) directly for `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral` via a read-only virtual GGUF view (`loki-formats`), loads canonical Qwen4-35B-A3B **legacy v3 containers** (`.ninfer`) directly into `qwen4exp`, and converts them to canonical GGUF with streaming `loki convert`. Native GGUF also loads `qwen4exp` (CPU and wgpu hybrid GPU backends) plus the CPU-only `glm5-next` and `minimaxm31_sakura`
+| Native file format | Loki reads **GGUF v1–v3** natively with mmap (unchanged code path), loads Hugging Face **SafeTensors** and **PyTorch `.bin`** checkpoints (single files, indexed shards or directories) directly for `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral` via a read-only virtual GGUF view (`loki-formats`), loads canonical Qwen4-35B-A3B **legacy v3 containers** (`.ninfer`) directly into `qwen4exp`, and converts them to canonical GGUF with streaming `loki convert`. Native GGUF also loads `qwen4exp` (CPU and wgpu hybrid GPU backends), `glm5-next` (CPU and wgpu hybrid GPU/prefix-hybrid backends) and `minimaxm31_sakura`
 architectures directly plus `mimo2` on CPU or GPU/hybrid (strict metadata/tensor validation;
-`mimo2` is GGUF-only). Dense weights and zero-copy legacy tensors are mmap slices; MoE expert stacking / fused `gate_up_proj` splits / non-contiguous PyTorch views / legacy v3 packed, reordered and cast tensors materialize within `--max-materialize-mib` (default 16 GiB; `loki convert` applies the same budget to deflated storage/non-contiguous gathers while streaming planned tensors and legacy transforms). `loki inspect` reports GGUF, SafeTensors, PyTorch `.bin`, legacy v3 `.ninfer` (all architectures; unsupported ones inspect-only) and HF directories, plus inspect-only legacy GGML (`ggml`/`ggmf`/`ggjt`/`ggla`) and ONNX summaries and file-size-only metadata for `.tflite`/`.pb`/HDF5/`.npz`/`.msgpack`. Split GGUF shard sets (`<prefix>-NNNNN-of-MMMMM.gguf`) open zero-copy from any shard or shard directory, inspect merged totals + shard list and merge into one canonical GGUF with `loki convert`; GLM-5.3-Flash split shards run on the `glm5-next` CPU backend and MiniMax-M3.1-Flash split shards load through `minimaxm31_sakura` - see `docs/MODEL_FORMATS.md`. |
+`mimo2` is GGUF-only). Dense weights and zero-copy legacy tensors are mmap slices; MoE expert stacking / fused `gate_up_proj` splits / non-contiguous PyTorch views / legacy v3 packed, reordered and cast tensors materialize within `--max-materialize-mib` (default 16 GiB; `loki convert` applies the same budget to deflated storage/non-contiguous gathers while streaming planned tensors and legacy transforms). `loki inspect` reports GGUF, SafeTensors, PyTorch `.bin`, legacy v3 `.ninfer` (all architectures; unsupported ones inspect-only) and HF directories, plus inspect-only legacy GGML (`ggml`/`ggmf`/`ggjt`/`ggla`) and ONNX summaries and file-size-only metadata for `.tflite`/`.pb`/HDF5/`.npz`/`.msgpack`. Split GGUF shard sets (`<prefix>-NNNNN-of-MMMMM.gguf`) open zero-copy from any shard or shard directory, inspect merged totals + shard list and merge into one canonical GGUF with `loki convert`; GLM-5.3-Flash split shards run on the `glm5-next` CPU and wgpu hybrid GPU backends and MiniMax-M3.1-Flash split shards load through `minimaxm31_sakura` - see `docs/MODEL_FORMATS.md`. |
 | Execution device | Upstream: custom CUDA/C++ engine with sm75–sm120a kernels and multi-GPU. Loki: **CPU** (Rayon + runtime-dispatched AVX-512/AVX2+FMA kernels with scalar fallback) and a **pure-Rust GPU backend via wgpu/WGSL** (Vulkan/DX12/Metal) for dense `llama`/`mistral`/`qwen2`/`qwen3` models and MoE `qwen3moe`/`mixtral` (Phase 1 + Phase 2A raw GGML experts) via host-orchestrated routing + a sharded GPU expert cache (`--moe-expert-cache-mib`, `--moe-expert-format`). Device selection: `--device auto|cpu|gpu` / `LOKI_DEVICE` / `LOKI_GPU_ADAPTER`, and `loki devices` lists adapters. MoE + paged KV (`--kv-page-dir`) is rejected in Phase 1; shared experts and real target MoE architectures remain unsupported. |
 | Multi-tier offload (GPU/CPU/RAM/disk) | **Partially ported.** CPU mode uses mmap so weights are demand-paged between disk and RAM and shared across CPU slots; GPU mode shares one f16/f32/Q8_0 weight copy per process across slots with per-slot packed f16 or int8 KV; `--gpu-layers N` keeps the last N layers + output head on the GPU and runs the first layers on the CPU via a hybrid runner (separate CPU/GPU KV in lockstep, same KV format); `--gpu-layers auto` + `--vram-budget-mib N` plans the most GPU layers fitting an explicit VRAM budget (default 12288 MiB, 10% headroom; wgpu has no VRAM query) and can choose full GPU, hybrid, or CPU; `--device auto` falls back to CPU when GPU init fails. **GPU MoE expert cache (Phase 1 + Phase 2A raw experts):** `qwen3moe`/`mixtral` GPU execution with host routing, an LRU `ExpertCache` in a sharded GPU pool, per-wave pinning, and misses packed from the GGUF mmap into `f16`/`f32`/`q8_0` slots (`--moe-expert-cache-mib` / `LOKI_MOE_EXPERT_CACHE_MIB`; `/props` `moe_cache`); bit-exact cache invariance, chunked prefill/verify, hybrid suffix, multi-slot (MD disabled), snapshots/prompt cache; Phase 2A adds raw GGML expert slots (`--moe-expert-format auto|raw|f16|f32|q8_0`; 28 raw types: Q4_K/Q5_K/Q6_K/Q8_0/Q4_0/Q5_0, low-bit Q2_K/Q3_K/MXFP4/IQ2_XXS/IQ2_XS/IQ2_S/IQ4_XS/IQ1_S/IQ1_M, batch-2 Q4_1/Q5_1/Q8_1/Q8_K/Q2_0/Q1_0/IQ4_NL/IQ3_XXS/IQ3_S, batch-3 TQ1_0/TQ2_0/NVFP4/PTQ1_0, gate/up same type + any supported down type, e.g. Q4_K_M or Q8_K/IQ4_NL) copied verbatim from the mmap with `moe_raw_*` WGSL host and device-routed kernels and raw-sized planner slots/stats; unsupported/mixed layouts fall back to packed, explicit raw errors, and raw kernels for remaining GGML types (legacy repacked layout variants + non-quant float/int) remain deferred (`docs/MOE_GPU.md`); **Unified full-stack offload (implemented for standard llama-family models):** `offload.rs` planner/policy/roofline (`--offload-mode auto|cpu|gpu|gpu+ram|cpu+gpu|gpu+disk|cpu+disk`, `ModelInfo.offload`, `/props.offload`), generic fallible byte-budgeted `HostCache`/`HostSlabPool` (`host_cache.rs`), block-aligned `RecordStore` + bounded 2–4-slot overlapped `PrefetchRing` (`disk_stream.rs`), and shared `ExpertTier` (`expert_tier.rs`) streaming exact raw routed-expert slices from the host RAM LRU (`--ram-budget-mib`/`--moe-host-cache-mib`) or an on-disk `loki-experts.lokipack` in `--moe-expert-dir` (first-use build, layout validation, prefetch overlap, cancellation, bit-exact single-token decode + grouped batch prefill/verify and hybrid CPU prefixes). Dense `gpu+disk` uses the existing paged-KV disk tier; GPU+disk MoE expert streaming and dense explicit host pinning remain deferred (`docs/OFFLOADING.md`); **Phase 2B-2 + 2C-1:** a layer-aligned complete cache runs device-routed fast path (single submit per token/chunk), and when the complete pool does not fit or cannot be layer-aligned, `--moe-fast-path auto` pins a deterministic prefix of GPU layers as eagerly preloaded static blocks (device-routed with no host sync/cache lock) while remaining layers stay host-routed; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_bytes` (2C-1; partial caches too small for one whole layer + one dynamic slot or `off` stay legacy; remaining GGML types are only legacy repacked layout variants and non-quant float/int; 2C-2 Scope A legacy host-routed multi-row batch kernels implemented (per-pair bit-exact on the tested RTX 4080 Vulkan adapter, `batch_*` counters; `docs/MOE_PHASE2C_DESIGN.md` §12); 2C-2b fast-path grouping, 2C-3 MoE MD batching and trace-driven hot-set/LFU remain deferred; `docs/MOE_PHASE2C_DESIGN.md`). **Paged KV disk tier (partially ported):** `--kv-page-dir`/`--kv-pool-mib`/`--kv-page-kib` (`LOKI_KV_PAGE_DIR`/`LOKI_KV_POOL_MIB`/`LOKI_KV_PAGE_KIB`) back GPU KV (f16/int8, full-GPU and hybrid GPU suffix) with a bounded GPU page pool, logical page table, host-authoritative LRU eviction/dirty write-back and a `loki-io` disk container; resident mode submits once per step when active layer-pages fit the pool, streamed per-layer mode otherwise; bit-exact greedy outputs, batched prefill/verify, snapshots and prompt-cache persistence are preserved; CPU KV paging is not implemented, `--device auto` does not fall back to CPU when paging is requested, MD/continuous batching is disabled in paged mode, and MoE + paging is rejected in Phase 1. **Not ported:** direct GGML-block GPU storage for dense weights (re-encoded at load time; MoE experts support raw GGML blocks), raw kernels for other GGML types, GPU+disk MoE expert streaming (the new host RAM/disk tier covers standard CPU/hybrid MoE), dense explicit host-RAM weight pinning. |
 Inference engine | Working dense + top-k MoE transformer forward pass, f16 (default) or symmetric per-head int8 KV cache (`--kv-type int8`), GQA, RoPE (none/linear/yarn), RMSNorm, SwiGLU, QK-norm, q/k/v/o biases, tied embeddings. |
@@ -566,7 +566,8 @@ Implemented on top of the unchanged single-file contiguous GGUF path:
 - **Real checkpoints (header-only inspect).** GLM-5.3-Flash UD-Q3_K_XL (4 shards; part 1
   9,430,112 bytes header-only with 0 tensors; parts 2-4 keep 496/469/447 = 1,412 tensors,
   147,526,401,400 tensor bytes, 320.76B params, `glm5-next`, `loadable: true`, no hint; loads
-  and runs on the `glm5-next` CPU backend, [`GLM5_NEXT_CPU.md`](GLM5_NEXT_CPU.md)) and
+  and runs on the `glm5-next` CPU and wgpu hybrid GPU backends, [`GLM5_NEXT_CPU.md`](GLM5_NEXT_CPU.md) /
+  [`GLM5_GPU.md`](GLM5_GPU.md)) and
   MiniMax-M3.1-Flash Q3_K_M (5 shards; while part 1 was downloading, directory/parts 2-5 errored
   with `SplitMissingShard` naming `Sakura-MiniMax-M3.1-Flash-Q3_K_M-00001-of-00005.gguf` and the
   `.incomplete` cache file was ignored; after part 1 completed the same inspect reports 5 shards,
@@ -639,7 +640,7 @@ Implemented (`loki-engine/src/config.rs`):
   formats, vision/audio and Hugging Face/SafeTensors conversion are deferred and rejected
   cleanly at load.
 
-- `glm5-next` (GLM-5.3-Flash; CPU backend only: split GGUF shards, 34 KDA linear-attention
+- `glm5-next` (GLM-5.3-Flash; CPU + wgpu hybrid GPU/prefix-hybrid backends: split GGUF shards, 34 KDA linear-attention
   layers + 11 NoPE MLA/DSA indexer layers, 4-stream mHC with 20-iteration Sinkhorn mixing,
   dense leading MLP + 288-expert top-8 sigmoid MoE with one shared expert and clamped SwiGLU,
   required 41-key geometry + 12-key tokenizer metadata, full 1,412-tensor inventory (1,383 for
@@ -1007,7 +1008,7 @@ single-target types and heuristic mixed recipes/fallback).
   cache/format/fast-path options, VRAM budget, non-default GPU weight formats, vision/audio input
   and Hugging Face/SafeTensors conversion (`loki convert` keeps rejecting GGUF inputs).
 
-## GLM5-next (`glm5-next`) CPU backend
+## GLM5-next (`glm5-next`) CPU + wgpu hybrid GPU backends
 
 - **Implemented:** `Glm5NextConfig::from_gguf` + `validate_tensors` (41 required
   `glm5-next.*` geometry keys, 12 tokenizer keys, optional general/quantizer keys validated when
@@ -1073,17 +1074,64 @@ single-target types and heuristic mixed recipes/fallback).
   generated tokens each; release raw `"Hi"` one-token run 7.29 s prompt forward + 1.38 s decode
   overhead in the shorter chat run. These are single runs on the development machine, not
   steady-state benchmarks; full tables/evidence are in [docs/GLM5_NEXT_CPU.md](GLM5_NEXT_CPU.md).
-- **Deferred / rejected:** GPU/hybrid execution (including explicit `--gpu-layers all|auto|N>0`
-  on CLI/serve commands while the implicit default stays inert), MTP/NextN drafting, speculative
-  decoding, paged KV, slot snapshots/persistent prompt caches, int8 KV, MoE expert-cache/fast-path
-  options, VRAM budget/GPU weight formats, and multimodal inputs. Tool-call arguments accept
-  JSON-object strings and missing/null as a documented permissive extension (the template errors);
-  JSON exponent formatting can differ from Python (`1e-7` vs `1e-07`).
+- **wgpu GPU/prefix-hybrid backend (`feat/glm-gpu`):** `crates/loki-engine/src/glm5_next/gpu.rs`
+  with self-contained shaders `glm5_gemv.wgsl` (raw `F32`/`Q8_0`/`Q3_K`/`Q4_K`/`Q6_K`/`IQ3_XXS`/
+  `IQ4_XS` GEMV, per-head MLA/head projections, rank-batched expert gate+up fused clamped SwiGLU
+  and down) and `glm5_ops.wgsl` (embedding, norms, mHC 20-pass Sinkhorn, KDA conv/gate/delta/
+  gated-norm, indexer compressor/scores/radix top-k + attended positions, absorbed MLA
+  attention, router selection, clamped SwiGLU, MoE combine); universal 32-word dynamic-offset
+  uniform arena + 8 storage bindings. Dense weights/aux tables, all compute and exact
+  `SlotState::layer_byte_size` per-slot state live in VRAM; routed experts stream from host
+  mmap/host-RAM LRU into a rank-8 staging/active buffer with a bounded sharded VRAM expert LRU
+  and threaded host prefetch (`--vram-budget-mib`, `--moe-expert-cache-mib`,
+  `--host-expert-cache-mib`/`--moe-host-cache-mib`, `--moe-expert-format auto|raw`,
+  `--moe-fast-path auto|off`); GPU routing with top-8 index readback per MoE layer;
+  `--gpu-layers all|auto|N|0` (first N layers GPU + unchanged CPU tail via
+  `Glm5NextCpuTailRunner`), `ModelInfo.glm5_next.gpu`, `gpu`/`hybrid (glm5-next ...)` labels,
+  `kv_cache_bytes_at`/state accounting, `--device auto` adapter fallback. Tests: synthetic tiny
+  F32 GPU/hybrid parity 0.000000, quantized 4-layer raw-block fixture covering all seven types
+  (GPU vs CPU max abs 3.2e-5, hybrid 3.3e-5; VRAM eviction, shared host-cache hits, two slots
+  sharing one context, prefetch-off, rewind, hybrid prefill, exact state sum),
+  budget/capacity/error-rollback/planner test, six GPU kernel unit tests (Sinkhorn, KDA
+  delta/decay, MLA dense/sparse, indexer ties/tails, MoE route ties/bias/extremes, clamped
+  SwiGLU expert gate/up), and env-gated real-checkpoint GPU-vs-CPU parity (`LOKI_GLM5_MODEL`):
+  raw `Hi` token `[154822]`/top-3 `[154822,315,304]`/logprob -0.000108 identical to CPU; R1
+  19-token prompt greedy prefix `[785,1196,374,10156]`. Measured RTX 4080 16 GB Vulkan release
+  (ctx 64, 2 GiB host cache, one slot): load 12.4-15.4 s; dense 8.82 GiB + aux 15.4 MiB + 195
+  VRAM expert slots/2.87 GiB (135 host slots/1.99 GiB) at the default 12 GiB VRAM budget; raw
+  `Hi` 5.6-7.8 s; R1 19-token prompt cold 49-78 s / warm 23-43 s prefill and 0.74-1.11 tok/s
+  warm decode (0.39-0.57 cold) — bandwidth/expert-streaming-bound at the tested host cache, no
+  full-GPU-resident claim; details in [docs/GLM5_GPU.md](GLM5_GPU.md).
+- **Deferred / rejected:** MTP/NextN block 45 execution/drafting, speculative decoding, paged KV,
+  slot snapshots/persistent prompt caches, int8 KV, packed GPU weight/expert formats, GPU+disk
+  expert packs and multimodal inputs; on the CPU path (`--device cpu`/`--gpu-layers 0`) explicit
+  GPU layers, `--gpu-layers auto`, GPU budget/cache/format/host-cache options are also rejected
+  with `glm5-next:` `UnsupportedFeature` errors. Tool-call arguments accept JSON-object strings
+  and missing/null as a documented permissive extension (the template errors); JSON exponent
+  formatting can differ from Python (`1e-7` vs `1e-07`).
 
 ## Verification
 
 This section records the full verification history.
 
+- GLM-5.3-Flash wgpu GPU/hybrid backend (`feat/glm-gpu`): `cargo fmt --all -- --check` clean;
+  `cargo check --workspace --all-targets`, `cargo check -p loki-engine --features fixtures
+  --all-targets` and `cargo check -p loki-engine --no-default-features --all-targets` zero
+  warnings; `cargo test --workspace` = **1051 passed, 0 failed, 2 ignored** (1049
+  unit/integration + 2 `loki-io` doctests; RTX 4080 zero adapter skips; engine lib 540 passed + 1
+  ignored, formats 101, CLI 27, gguf 101 + 1 ignored, tokenizer 16, registry 4, serve 64, io 74 +
+  2 doctests; `loki-engine` integration `glm5_next` 9, `glm5_next_config` 6, `glm5_next_ops` 9,
+  `glm5_next_real` 6); `LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture`
+  passes the same 1051 with **154 skip lines** (baseline 144 + 9 GLM-5 adapter-skipped GPU tests
+  + 1 new env-gated real GPU test); release `loki-cli` and `loki-engine --features fixtures
+  --examples` builds succeed; dense/paged RTX 4080 regression hashes unchanged
+  (`0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30` dense 32-token 296 bytes;
+  `6545d742cf22510b7f176cc045175df25cdbaf4b67e0d4d6fe15d7b2c62da5d8` dense/paged 16-token 158
+  bytes). Env-gated real-checkpoint release test (`LOKI_GLM5_MODEL` set, RTX 4080 Vulkan): GPU raw
+  `Hi` token `[154822]`/top-3 `[154822,315,304]`/logprob -0.000108 identical to CPU same-session
+  run; R1 19-token prompt greedy prefix `[785,1196,374,10156]`; timings and tier layout in
+  `docs/GLM5_GPU.md`. Hygiene: banned project-name matches 0 repo-wide, no hardcoded local paths
+  in new code/tests/docs (checkpoint passed only via `LOKI_GLM5_MODEL`).
 - Dense GPU small-model speed (`feat/dense-gpu-speed`, merged master `0497988`): single-pass
   decode encoding + next-token command-buffer prefetch in `gpu.rs` (`GpuRunner::encode_decode_cb`,
   `prefetch_cmd`, `write_state` before submit) and warp-per-row 8-rows-per-workgroup decode kernels

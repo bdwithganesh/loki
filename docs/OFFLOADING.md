@@ -58,7 +58,9 @@ pack is built lazily only if a CPU/hybrid prefix runner is actually created
 
 Dedicated backends (`qwen4exp`, `mimo2`, `minimaxm31_sakura`, `glm5-next`,
 `muse-glimmer`, `deepseek_v41`) keep their own options and reject the new
-fullstack offload flags with a clear error; their `ModelInfo.offload` still
+fullstack offload flags with a clear error (glm5-next additionally accepts
+`--moe-host-cache-mib` as its GPU host-RAM expert-cache alias); their
+`ModelInfo.offload` still
 contains a geometry/roofline plan for diagnostics.
 
 ## 3. Flags and budgets
@@ -464,8 +466,8 @@ mechanics, not to predict real-model throughput.
   `--host-expert-cache-mib` (MiMo2) and `--moe-host-cache-mib` (standard MoE).
 * Serve `/props` test asserts `offload.resolved_mode == "cpu"`, roofline
   numeric fields, and absence of `offload_runtime` when no tier is active.
-* Workspace `cargo test --workspace` (merged tree): 1039 unit/integration + 2 doctests = **1041 passed**, 0 failed, 2 ignored helpers (engine 652 +1 ignored, CLI 27, formats 101, gguf 101 +1 ignored, tokenizer 16, registry 4, serve 64, io 74 +2 doctests); RTX 4080
-  default run zero GPU skips; no-adapter run 1039 unit/integration + 2 doctests = 1041 passed, 0 failed, 2 ignored, **144** `skipping ...` lines.
+* Workspace `cargo test --workspace` (merged tree + GLM-5 GPU): 1049 unit/integration + 2 doctests = **1051 passed**, 0 failed, 2 ignored helpers (engine 662 +1 ignored, CLI 27, formats 101, gguf 101 +1 ignored, tokenizer 16, registry 4, serve 64, io 74 +2 doctests); RTX 4080
+  default run zero GPU adapter skips; no-adapter run 1049 unit/integration + 2 doctests = 1051 passed, 0 failed, 2 ignored, **154** `skipping ...` lines (144 + 9 GLM-5 adapter-skipped GPU tests + 1 new env-gated real GPU test).
 * Dense/paged regression hashes unchanged:
   `0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30` (dense
   32-token) and `6545d742cf22510b7f176cc045175df25cdbaf4b67e0d4d6fe15d7b2c62da5d8`

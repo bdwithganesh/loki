@@ -10,6 +10,8 @@ use loki_engine::config::KvCacheType;
 use loki_engine::glm5_next::config::{
     Glm5NextConfig, IndexerConfig, KdaConfig, MixerKind, MlaConfig, MoeConfig,
 };
+#[cfg(feature = "gpu")]
+use loki_engine::glm5_next::state::SlotState;
 use loki_engine::glm5_next::Glm5NextRunner;
 use loki_engine::EngineError;
 use loki_gguf::{GgmlType, GgufBuilder, GgufFile, Value};
@@ -527,4 +529,907 @@ fn glm5_think_parser_starts_in_reasoning_for_chat_generation_prompt() {
     let raw = format!("{opening} x");
     let text: String = disabled.feed(&raw).into_iter().map(|(_, t)| t).collect();
     assert_eq!(text, raw);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn glm5_tiny_gpu_runner_smoke() {
+    use loki_engine::glm5_next::gpu::{
+        gpu_available, Glm5NextGpuOptions, Glm5NextGpuRunner, Glm5NextGpuShared,
+        Glm5NextHybridRunner,
+    };
+    let oracle: serde_json::Value = serde_json::from_str(TINY_ORACLE).unwrap();
+    let cfg = tiny_config(&oracle);
+    let input_ids: Vec<u32> = oracle["input_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    let expected = expected_rows(&oracle, "expected_logits");
+    if !gpu_available() {
+        eprintln!("skipping glm5_tiny_gpu_runner_smoke: no non-CPU GPU adapter");
+        return;
+    }
+    let gguf = Arc::new(build_tiny_gguf(&oracle));
+    let shared = Glm5NextGpuShared::new(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        16,
+        1,
+        4,
+        Glm5NextGpuOptions::default(),
+    )
+    .unwrap();
+    let mut gpu = Glm5NextGpuRunner::from_shared(Arc::clone(&shared), 16).unwrap();
+    let mut max_diff = 0.0f32;
+    for (pos, &token) in input_ids.iter().enumerate() {
+        let logits = gpu.forward_token(token, pos).unwrap().to_vec();
+        for (i, (a, b)) in logits.iter().zip(expected[pos].iter()).enumerate() {
+            let d = (a - b).abs();
+            if d > max_diff {
+                max_diff = d;
+            }
+            assert!(
+                d <= 2e-3,
+                "gpu logits differ at pos {pos} idx {i}: got {a} want {b} (diff {d})"
+            );
+        }
+    }
+    eprintln!("glm5 tiny GPU max abs logit diff = {max_diff:.6}");
+    drop(gpu);
+    drop(shared);
+    // Hybrid GPU prefix: first 2 dense KDA layers on GPU + 2 CPU tail layers.
+    let shared_hybrid = Glm5NextGpuShared::new(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        16,
+        1,
+        2,
+        Glm5NextGpuOptions::default(),
+    )
+    .unwrap();
+    let mut hybrid = Glm5NextHybridRunner::new(shared_hybrid, 16).unwrap();
+    let mut hybrid_max = 0.0f32;
+    for (pos, &token) in input_ids.iter().enumerate() {
+        let logits = hybrid.forward_token(token, pos).unwrap().to_vec();
+        for (a, b) in logits.iter().zip(expected[pos].iter()) {
+            hybrid_max = hybrid_max.max((a - b).abs());
+        }
+    }
+    eprintln!("glm5 tiny hybrid max abs logit diff = {hybrid_max:.6}");
+    assert!(hybrid_max < 5e-3, "hybrid diff {hybrid_max}");
+}
+
+#[cfg(feature = "gpu")]
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max)
+}
+
+#[cfg(feature = "gpu")]
+fn quant_fixture_bytes(ty: GgmlType, dims: &[u64], seed: u64) -> Vec<u8> {
+    let n: usize = dims.iter().product::<u64>() as usize;
+    match ty {
+        GgmlType::F32 => {
+            let mut out = Vec::with_capacity(n * 4);
+            for i in 0..n {
+                let h = splitmix(
+                    seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        .wrapping_add(i as u64),
+                );
+                let u = ((h >> 40) as f32 / 16_777_216.0) * 2.0 - 1.0;
+                out.extend_from_slice(&(u * 0.04).to_le_bytes());
+            }
+            out
+        }
+        _ => {
+            let bs = ty.block_size();
+            let ts = ty.type_size();
+            assert_eq!(n % bs, 0, "{ty:?} dims {dims:?}");
+            let blocks = n / bs;
+            let mut out = vec![0u8; blocks * ts];
+            let put_f16 = |buf: &mut [u8], off: usize, v: f32| {
+                buf[off..off + 2].copy_from_slice(&loki_gguf::f32_to_f16(v).to_le_bytes());
+            };
+            for b in 0..blocks {
+                let buf = &mut out[b * ts..(b + 1) * ts];
+                let base = seed
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    .wrapping_add((b as u64).wrapping_mul(0x2545F4914F6CDD1D));
+                match ty {
+                    GgmlType::Q8_0 => {
+                        put_f16(buf, 0, 0.002);
+                        for k in 0..32 {
+                            let v = ((base.wrapping_add(k as u64 * 37) >> 8) & 0xff) as i32 - 128;
+                            buf[2 + k] = (v as i8) as u8;
+                        }
+                    }
+                    GgmlType::Q4_K => {
+                        put_f16(buf, 0, 0.002);
+                        put_f16(buf, 2, 0.0);
+                        for k in 4..16 {
+                            buf[k] = 0x11;
+                        }
+                        for k in 16..144 {
+                            buf[k] = ((base.wrapping_add(k as u64 * 23) >> 4) & 0xff) as u8;
+                        }
+                    }
+                    GgmlType::Q6_K => {
+                        for k in 0..128 {
+                            buf[k] = ((base.wrapping_add(k as u64 * 19) >> 3) & 0xff) as u8;
+                        }
+                        for k in 128..192 {
+                            buf[k] = ((base.wrapping_add(k as u64 * 29) >> 5) & 0xff) as u8;
+                        }
+                        for k in 192..208 {
+                            buf[k] = 1u8.wrapping_add(((base >> (k % 17)) & 3) as u8);
+                        }
+                        put_f16(buf, 208, 0.001);
+                    }
+                    GgmlType::Q3_K => {
+                        for k in 0..32 {
+                            buf[k] = ((base.wrapping_add(k as u64 * 13) >> 6) & 0xff) as u8;
+                        }
+                        for k in 32..96 {
+                            buf[k] = ((base.wrapping_add(k as u64 * 17) >> 2) & 0xff) as u8;
+                        }
+                        for k in 96..108 {
+                            buf[k] = ((base.wrapping_add(k as u64 * 7) >> 8) & 0xff) as u8 | 0x11;
+                        }
+                        put_f16(buf, 108, 0.0005);
+                    }
+                    GgmlType::IQ4_XS => {
+                        put_f16(buf, 0, 0.0005);
+                        buf[2] = 0;
+                        buf[3] = 0;
+                        for k in 4..8 {
+                            buf[k] = 0x88;
+                        }
+                        for k in 8..136 {
+                            buf[k] = ((base.wrapping_add(k as u64 * 31) >> 5) & 0xff) as u8;
+                        }
+                    }
+                    GgmlType::IQ3_XXS => {
+                        put_f16(buf, 0, 0.002);
+                        for k in 2..66 {
+                            buf[k] = ((base.wrapping_add(k as u64 * 41) >> 3) & 0xff) as u8;
+                        }
+                        for ib in 0..8u64 {
+                            let mut word = 2u32 << 28;
+                            for l in 0..4u64 {
+                                let idx = ((base.wrapping_add(ib * 97 + l * 53) >> 4) & 127) as u32;
+                                word |= idx << (7 * l);
+                            }
+                            let off = 66 + 4 * ib as usize;
+                            buf[off..off + 4].copy_from_slice(&word.to_le_bytes());
+                        }
+                    }
+                    other => panic!("unexpected fixture quant type {other:?}"),
+                }
+            }
+            out
+        }
+    }
+}
+
+#[cfg(feature = "gpu")]
+fn quant_glm5_fixture() -> (Glm5NextConfig, Arc<GgufFile>, Vec<u32>) {
+    use loki_engine::glm5_next::config::{
+        IndexerConfig, KdaConfig, MixerKind as QMixer, MlaConfig, MoeConfig,
+    };
+    let hidden = 512u64;
+    let vocab = 32u64;
+    let width = 4 * hidden;
+    let qkv = 512u64;
+    let kda_hd = 128u64;
+    let kda_heads = 4u64;
+    let dense_ff = 512u64;
+    let shared_ff = 512u64;
+    let exp_ff = 512u64;
+    let experts = 2u64;
+    let used = 2u64;
+    let q_lora = 512u64;
+    let kv_lora = 512u64;
+    let nope = 512u64;
+    let vdim = 512u64;
+    let mla_heads = 1u64;
+    let idx_heads = 2u64;
+    let idx_dim = 128u64;
+    let kpool = 2u64;
+    let top_k = 4u64;
+    let cfg = Glm5NextConfig {
+        name: "quant-glm5-next".into(),
+        n_vocab: vocab as usize,
+        n_embd: hidden as usize,
+        block_count: 4,
+        text_layers: 4,
+        nextn_layers: 0,
+        context_length: 64,
+        rms_eps: 1e-5,
+        layer_norm_eps: 1e-6,
+        hc_eps: 1e-6,
+        hc_iters: 20,
+        gate_lower_bound: -5.0,
+        layer_types: vec![QMixer::Kda, QMixer::Kda, QMixer::Kda, QMixer::Mla],
+        mtp_layer: None,
+        dense_layers: 2,
+        dense_ff: dense_ff as usize,
+        kda: KdaConfig {
+            heads: kda_heads as usize,
+            head_dim: kda_hd as usize,
+            conv_kernel: 4,
+            qkv_dim: qkv as usize,
+        },
+        mla: MlaConfig {
+            heads: mla_heads as usize,
+            q_lora: q_lora as usize,
+            kv_lora: kv_lora as usize,
+            nope_dim: nope as usize,
+            v_head_dim: vdim as usize,
+        },
+        indexer: IndexerConfig {
+            heads: idx_heads as usize,
+            dim: idx_dim as usize,
+            top_k: top_k as usize,
+            kpool: kpool as usize,
+            always_select_tail: true,
+            share_mtp: false,
+        },
+        moe: MoeConfig {
+            experts: experts as usize,
+            used: used as usize,
+            ff: exp_ff as usize,
+            shared_ff: shared_ff as usize,
+            shared_count: 1,
+            group_count: 1,
+            group_used: 1,
+            gating_func: 2,
+            scale: 2.5,
+            weights_norm: true,
+        },
+        clamp_exp: vec![10.0; 4],
+        clamp_shexp: vec![10.0; 4],
+        eos_token_id: 31,
+        eot_token_id: 30,
+        eom_token_id: 29,
+        bos_token_id: 0,
+        pad_token_id: 31,
+        unk_token_id: 31,
+        file_type: None,
+    };
+    let b = std::cell::RefCell::new(GgufBuilder::new());
+    let seed = std::cell::Cell::new(100u64);
+    let next_seed = || -> u64 {
+        let s = seed.get().wrapping_add(13);
+        seed.set(s);
+        s
+    };
+    let f32add = |name: &str, dims: &[u64], values: Vec<f32>| {
+        b.borrow_mut()
+            .add_f32_tensor(name, dims, GgmlType::F32, &values)
+            .unwrap_or_else(|e| panic!("encode {name}: {e}"));
+    };
+    let qadd = |name: &str, dims: &[u64], ty: GgmlType, _scale: f32| {
+        let seed = next_seed();
+        let bytes = quant_fixture_bytes(ty, dims, seed);
+        b.borrow_mut().add_tensor(name, dims, ty, bytes);
+    };
+    let norm = |n: usize| -> Vec<f32> { tiny_values(n, next_seed(), 0.04, 1.0) };
+
+    qadd("token_embd.weight", &[hidden, vocab], GgmlType::Q8_0, 0.08);
+    qadd("output.weight", &[hidden, vocab], GgmlType::Q6_K, 0.05);
+    f32add("output_norm.weight", &[hidden], norm(hidden as usize));
+
+    for layer in 0..4u64 {
+        let p = |s: &str| format!("blk.{layer}.{s}");
+        let is_mla = layer == 3;
+        let is_dense = layer < 2;
+        f32add(&p("attn_norm.weight"), &[hidden], norm(hidden as usize));
+        f32add(&p("ffn_norm.weight"), &[hidden], norm(hidden as usize));
+        let (hc_attn_ty, hc_ffn_ty) = match layer {
+            0 => (GgmlType::IQ3_XXS, GgmlType::Q6_K),
+            1 => (GgmlType::Q8_0, GgmlType::Q4_K),
+            2 => (GgmlType::Q8_0, GgmlType::Q8_0),
+            _ => (GgmlType::Q6_K, GgmlType::IQ4_XS),
+        };
+        qadd(&p("hc_attn_fn.weight"), &[width, 24], hc_attn_ty, 0.03);
+        f32add(
+            &p("hc_attn_base.weight"),
+            &[24],
+            tiny_values(24, next_seed(), 0.02, 0.0),
+        );
+        f32add(&p("hc_attn_scale.weight"), &[3], vec![0.5, 0.5, 0.5]);
+        qadd(&p("hc_ffn_fn.weight"), &[width, 24], hc_ffn_ty, 0.03);
+        f32add(
+            &p("hc_ffn_base.weight"),
+            &[24],
+            tiny_values(24, next_seed(), 0.02, 0.0),
+        );
+        f32add(&p("hc_ffn_scale.weight"), &[3], vec![0.5, 0.5, 0.5]);
+        if is_mla {
+            let (qa_ty, qb_ty, kva_ty, kb_ty, vb_ty, out_ty) = (
+                GgmlType::Q8_0,
+                GgmlType::Q3_K,
+                GgmlType::Q8_0,
+                GgmlType::Q4_K,
+                GgmlType::Q6_K,
+                GgmlType::IQ4_XS,
+            );
+            qadd(&p("attn_q_a.weight"), &[hidden, q_lora], qa_ty, 0.04);
+            f32add(&p("attn_q_a_norm.weight"), &[q_lora], norm(q_lora as usize));
+            qadd(
+                &p("attn_q_b.weight"),
+                &[q_lora, mla_heads * nope],
+                qb_ty,
+                0.04,
+            );
+            qadd(&p("attn_kv_a_mqa.weight"), &[hidden, kv_lora], kva_ty, 0.04);
+            f32add(
+                &p("attn_kv_a_norm.weight"),
+                &[kv_lora],
+                norm(kv_lora as usize),
+            );
+            qadd(
+                &p("attn_k_b.weight"),
+                &[nope, kv_lora, mla_heads],
+                kb_ty,
+                0.03,
+            );
+            qadd(
+                &p("attn_v_b.weight"),
+                &[kv_lora, vdim, mla_heads],
+                vb_ty,
+                0.03,
+            );
+            qadd(
+                &p("attn_output.weight"),
+                &[mla_heads * vdim, hidden],
+                out_ty,
+                0.04,
+            );
+            let (iq_ty, ik_ty, cg_ty) = (GgmlType::IQ3_XXS, GgmlType::Q8_0, GgmlType::Q8_0);
+            qadd(
+                &p("indexer.attn_q_b.weight"),
+                &[q_lora, idx_heads * idx_dim],
+                iq_ty,
+                0.04,
+            );
+            qadd(&p("indexer.attn_k.weight"), &[hidden, idx_dim], ik_ty, 0.04);
+            f32add(
+                &p("indexer.k_norm.weight"),
+                &[idx_dim],
+                norm(idx_dim as usize),
+            );
+            f32add(
+                &p("indexer.k_norm.bias"),
+                &[idx_dim],
+                tiny_values(idx_dim as usize, next_seed(), 0.02, 0.0),
+            );
+            f32add(
+                &p("indexer.proj.weight"),
+                &[hidden, idx_heads],
+                tiny_values((hidden * idx_heads) as usize, next_seed(), 0.04, 0.0),
+            );
+            qadd(
+                &p("indexer_compressor_gate.weight"),
+                &[hidden, idx_dim],
+                cg_ty,
+                0.04,
+            );
+            f32add(
+                &p("indexer_compressor_ape.weight"),
+                &[idx_dim, kpool],
+                tiny_values((idx_dim * kpool) as usize, next_seed(), 0.05, 0.0),
+            );
+        } else {
+            let (q_ty, k_ty, v_ty, out_ty) = match layer {
+                0 => (
+                    GgmlType::IQ3_XXS,
+                    GgmlType::IQ4_XS,
+                    GgmlType::Q3_K,
+                    GgmlType::Q4_K,
+                ),
+                1 => (
+                    GgmlType::Q6_K,
+                    GgmlType::Q8_0,
+                    GgmlType::F32,
+                    GgmlType::Q8_0,
+                ),
+                _ => (
+                    GgmlType::Q8_0,
+                    GgmlType::Q8_0,
+                    GgmlType::Q8_0,
+                    GgmlType::Q8_0,
+                ),
+            };
+            qadd(&p("attn_q.weight"), &[hidden, qkv], q_ty, 0.04);
+            qadd(&p("attn_k.weight"), &[hidden, qkv], k_ty, 0.04);
+            qadd(&p("attn_v.weight"), &[hidden, qkv], v_ty, 0.04);
+            qadd(&p("attn_output.weight"), &[qkv, hidden], out_ty, 0.04);
+            f32add(
+                &p("ssm_conv1d_q.weight"),
+                &[4, 1, qkv],
+                tiny_values((4 * qkv) as usize, next_seed(), 0.05, 0.0),
+            );
+            f32add(
+                &p("ssm_conv1d_k.weight"),
+                &[4, 1, qkv],
+                tiny_values((4 * qkv) as usize, next_seed(), 0.05, 0.0),
+            );
+            f32add(
+                &p("ssm_conv1d_v.weight"),
+                &[4, 1, qkv],
+                tiny_values((4 * qkv) as usize, next_seed(), 0.05, 0.0),
+            );
+            f32add(&p("ssm_a"), &[kda_heads], vec![-0.5, -0.8, -1.1, -0.3]);
+            f32add(
+                &p("ssm_dt.bias"),
+                &[qkv],
+                tiny_values(qkv as usize, next_seed(), 0.05, 0.0),
+            );
+            f32add(&p("ssm_norm.weight"), &[kda_hd], norm(kda_hd as usize));
+            let (fa_ty, fb_ty, ga_ty, gb_ty, beta_ty) = match layer {
+                0 => (
+                    GgmlType::IQ4_XS,
+                    GgmlType::Q8_0,
+                    GgmlType::IQ3_XXS,
+                    GgmlType::Q8_0,
+                    GgmlType::Q8_0,
+                ),
+                _ => (
+                    GgmlType::Q8_0,
+                    GgmlType::Q8_0,
+                    GgmlType::Q8_0,
+                    GgmlType::Q8_0,
+                    GgmlType::Q8_0,
+                ),
+            };
+            qadd(&p("ssm_beta.weight"), &[hidden, kda_heads], beta_ty, 0.04);
+            qadd(&p("ssm_f_a.weight"), &[hidden, kda_hd], fa_ty, 0.04);
+            qadd(&p("ssm_f_b.weight"), &[kda_hd, qkv], fb_ty, 0.04);
+            qadd(&p("ssm_g_a.weight"), &[hidden, kda_hd], ga_ty, 0.04);
+            qadd(&p("ssm_g_b.weight"), &[kda_hd, qkv], gb_ty, 0.04);
+        }
+        if is_dense {
+            let ty = match layer {
+                0 => GgmlType::Q6_K,
+                _ => GgmlType::Q8_0,
+            };
+            qadd(&p("ffn_gate.weight"), &[hidden, dense_ff], ty, 0.04);
+            qadd(
+                &p("ffn_up.weight"),
+                &[hidden, dense_ff],
+                if layer == 0 {
+                    GgmlType::IQ4_XS
+                } else {
+                    GgmlType::Q8_0
+                },
+                0.04,
+            );
+            qadd(
+                &p("ffn_down.weight"),
+                &[dense_ff, hidden],
+                if layer == 0 {
+                    GgmlType::Q3_K
+                } else {
+                    GgmlType::Q8_0
+                },
+                0.04,
+            );
+        } else {
+            f32add(
+                &p("ffn_gate_inp.weight"),
+                &[hidden, experts],
+                tiny_values((hidden * experts) as usize, next_seed(), 0.05, 0.0),
+            );
+            f32add(
+                &p("exp_probs_b.bias"),
+                &[experts],
+                tiny_values(experts as usize, next_seed(), 0.03, 0.0),
+            );
+            let shexp_ty = if layer == 2 {
+                GgmlType::IQ3_XXS
+            } else {
+                GgmlType::Q8_0
+            };
+            let shexp_down_ty = if layer == 2 {
+                GgmlType::IQ4_XS
+            } else {
+                GgmlType::Q8_0
+            };
+            qadd(
+                &p("ffn_gate_shexp.weight"),
+                &[hidden, shared_ff],
+                shexp_ty,
+                0.04,
+            );
+            qadd(
+                &p("ffn_up_shexp.weight"),
+                &[hidden, shared_ff],
+                shexp_ty,
+                0.04,
+            );
+            qadd(
+                &p("ffn_down_shexp.weight"),
+                &[shared_ff, hidden],
+                shexp_down_ty,
+                0.04,
+            );
+            let (gate_ty, down_ty) = if layer == 2 {
+                (GgmlType::IQ3_XXS, GgmlType::IQ4_XS)
+            } else {
+                (GgmlType::Q3_K, GgmlType::Q4_K)
+            };
+            qadd(
+                &p("ffn_gate_exps.weight"),
+                &[hidden, exp_ff, experts],
+                gate_ty,
+                0.03,
+            );
+            qadd(
+                &p("ffn_up_exps.weight"),
+                &[hidden, exp_ff, experts],
+                gate_ty,
+                0.03,
+            );
+            qadd(
+                &p("ffn_down_exps.weight"),
+                &[exp_ff, hidden, experts],
+                down_ty,
+                0.03,
+            );
+        }
+    }
+    let gguf = GgufFile::from_bytes(b.into_inner().build().unwrap()).unwrap();
+    cfg.validate_layout().unwrap();
+    cfg.validate_tensors(&gguf).unwrap();
+    let tokens = vec![1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    (cfg, Arc::new(gguf), tokens)
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn glm5_quantized_gpu_and_hybrid_parity_and_cache_eviction() {
+    use loki_engine::glm5_next::gpu::{
+        gpu_available, Glm5NextGpuOptions, Glm5NextGpuRunner, Glm5NextGpuShared,
+        Glm5NextHybridRunner,
+    };
+    if !gpu_available() {
+        eprintln!("skipping glm5_quantized_gpu_and_hybrid_parity: no non-CPU GPU adapter");
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    let (cfg, gguf, tokens) = quant_glm5_fixture();
+    eprintln!("fixture built in {:.2}s", t0.elapsed().as_secs_f64());
+    let t1 = std::time::Instant::now();
+    let mut cpu = Glm5NextRunner::new(Arc::clone(&gguf), cfg.clone(), 16).unwrap();
+    let mut expected: Vec<Vec<f32>> = Vec::new();
+    for (pos, &tok) in tokens.iter().enumerate() {
+        expected.push(cpu.forward_token(tok, pos).unwrap().to_vec());
+    }
+    eprintln!("cpu run in {:.2}s", t1.elapsed().as_secs_f64());
+    let mut max_diff = 0.0f32;
+    let shared = Glm5NextGpuShared::new(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        16,
+        1,
+        4,
+        Glm5NextGpuOptions {
+            expert_cache_mib: Some(1),
+            host_expert_cache_mib: Some(2),
+            ..Glm5NextGpuOptions::default()
+        },
+    )
+    .unwrap();
+    {
+        let layout = shared.layout();
+        assert_eq!(layout.expert_cache_slots, 2, "1 MiB cache / slot size");
+        assert!(layout.host_expert_cache_slots > 0);
+        assert_eq!(
+            layout.expert_cache_bytes,
+            layout.expert_cache_slots as u64 * layout.expert_cache_slot_bytes
+        );
+    }
+    let mut gpu = Glm5NextGpuRunner::from_shared(Arc::clone(&shared), 16).unwrap();
+    for (pos, &tok) in tokens.iter().enumerate() {
+        let logits = gpu.forward_token(tok, pos).unwrap().to_vec();
+        assert_eq!(logits.len(), cfg.n_vocab);
+        let d = max_abs_diff(&logits, &expected[pos]);
+        max_diff = max_diff.max(d);
+        assert_eq!(
+            argmax(&logits),
+            argmax(&expected[pos]),
+            "gpu argmax differs at pos {pos}"
+        );
+        assert!(
+            d < 5e-2,
+            "gpu logits differ at pos {pos}: max abs {d} (got {:?} want {:?})",
+            &logits[..4],
+            &expected[pos][..4]
+        );
+    }
+    let stats = gpu.expert_cache_stats();
+    eprintln!("quant gpu parity max_abs={max_diff:.6} stats={:?}", stats);
+    assert!(stats.vram_misses > 0 && stats.uploads > 0);
+    assert!(stats.host_misses > 0 || stats.host_hits > 0);
+    // Rewind replay parity.
+    gpu.rewind(6).unwrap();
+    for pos in 6..tokens.len() {
+        let logits = gpu.forward_token(tokens[pos], pos).unwrap().to_vec();
+        assert!(max_abs_diff(&logits, &expected[pos]) < 5e-2);
+    }
+    assert!(gpu.rewind(tokens.len() + 1).is_err());
+    drop(gpu);
+    // Two slots sharing one shared context (cache/lock invariance) plus a
+    // larger cache that produces VRAM cache hits.
+    let shared_multi = Glm5NextGpuShared::new(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        16,
+        2,
+        4,
+        Glm5NextGpuOptions {
+            expert_cache_mib: Some(1),
+            host_expert_cache_mib: Some(2),
+            prefetch: true,
+            ..Glm5NextGpuOptions::default()
+        },
+    )
+    .unwrap();
+    {
+        let layout = shared_multi.layout();
+        assert_eq!(layout.slots, 2);
+        assert_eq!(
+            layout.expert_cache_slots, 2,
+            "1 MiB cache holds 2 of 4 keys"
+        );
+        assert_eq!(
+            layout.expert_cache_bytes,
+            2 * layout.expert_cache_slot_bytes
+        );
+    }
+    let mut slot_a = Glm5NextGpuRunner::from_shared(Arc::clone(&shared_multi), 16).unwrap();
+    let mut slot_b = Glm5NextGpuRunner::from_shared(Arc::clone(&shared_multi), 16).unwrap();
+    for (pos, &tok) in tokens.iter().enumerate() {
+        let a = slot_a.forward_token(tok, pos).unwrap().to_vec();
+        let b = slot_b.forward_token(tok, pos).unwrap().to_vec();
+        assert!(max_abs_diff(&a, &expected[pos]) < 5e-2);
+        assert_eq!(a, b, "two shared-cache slots diverged at pos {pos}");
+    }
+    let stats = slot_a.expert_cache_stats();
+    assert!(stats.uploads > 0, "expected VRAM cache uploads: {stats:?}");
+    assert!(
+        stats.host_hits > 0,
+        "expected shared host cache hits: {stats:?}"
+    );
+    assert_eq!(
+        stats.host_resident, 4,
+        "host cache holds all 4 keys: {stats:?}"
+    );
+    drop(slot_a);
+    drop(slot_b);
+    drop(shared_multi);
+    // Prefetch disabled produces identical tokens and no host prefetches.
+    let shared_no_prefetch = Glm5NextGpuShared::new(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        16,
+        1,
+        4,
+        Glm5NextGpuOptions {
+            expert_cache_mib: Some(2),
+            host_expert_cache_mib: Some(2),
+            prefetch: false,
+            ..Glm5NextGpuOptions::default()
+        },
+    )
+    .unwrap();
+    let mut gpu_np = Glm5NextGpuRunner::from_shared(shared_no_prefetch, 16).unwrap();
+    for (pos, &tok) in tokens.iter().enumerate() {
+        let logits = gpu_np.forward_token(tok, pos).unwrap().to_vec();
+        assert!(max_abs_diff(&logits, &expected[pos]) < 5e-2);
+    }
+    assert_eq!(gpu_np.expert_cache_stats().host_prefetches, 0);
+    drop(gpu_np);
+    // Hybrid GPU prefix (layers 0..2 dense KDA) + CPU MoE tail.
+    let shared_hybrid = Glm5NextGpuShared::new(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        16,
+        1,
+        2,
+        Glm5NextGpuOptions::default(),
+    )
+    .unwrap();
+    {
+        let l = shared_hybrid.layout();
+        assert_eq!(l.gpu_layers, 2);
+        assert_eq!(l.cpu_layers, 2);
+        assert_eq!(l.backend, "hybrid");
+        assert_eq!(
+            l.state_vram_bytes_per_slot + l.cpu_state_bytes_per_slot,
+            SlotState::new(&cfg).byte_size(&cfg, 16) as u64
+        );
+    }
+    let mut hybrid = Glm5NextHybridRunner::new(Arc::clone(&shared_hybrid), 16).unwrap();
+    let mut hybrid_max = 0.0f32;
+    for (pos, &tok) in tokens.iter().enumerate() {
+        let logits = hybrid.forward_token(tok, pos).unwrap().to_vec();
+        hybrid_max = hybrid_max.max(max_abs_diff(&logits, &expected[pos]));
+        assert_eq!(argmax(&logits), argmax(&expected[pos]));
+    }
+    eprintln!("quant hybrid parity max_abs={hybrid_max:.6}");
+    assert!(hybrid_max < 5e-2);
+    hybrid.rewind(6).unwrap();
+    for pos in 6..tokens.len() {
+        let logits = hybrid.forward_token(tokens[pos], pos).unwrap().to_vec();
+        assert!(max_abs_diff(&logits, &expected[pos]) < 5e-2);
+    }
+    // Hybrid prefill_batch (only the final token requests logits).
+    let mut hybrid2 = Glm5NextHybridRunner::new(Arc::clone(&shared_hybrid), 16).unwrap();
+    let last = hybrid2
+        .prefill_batch(&tokens[..5], 0, true)
+        .unwrap()
+        .unwrap();
+    assert!(max_abs_diff(&last, &expected[4]) < 5e-2);
+    let rest = hybrid2
+        .prefill_batch(&tokens[5..], 5, true)
+        .unwrap()
+        .unwrap();
+    assert!(max_abs_diff(&rest, &expected[9]) < 5e-2);
+    assert_eq!(hybrid2.position(), 10);
+    assert_eq!(
+        hybrid.kv_bytes(),
+        Glm5NextRunner::new(Arc::clone(&gguf), cfg.clone(), 16)
+            .unwrap()
+            .state_bytes_at(16)
+    );
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn glm5_gpu_budget_capacity_and_multislot_validation() {
+    use loki_engine::glm5_next::gpu::{
+        gpu_available, Glm5NextGpuOptions, Glm5NextGpuRunner, Glm5NextGpuShared,
+        DEFAULT_GLM5_VRAM_BUDGET_MIB, MAX_GLM5_EXPERT_CACHE_MIB,
+    };
+    if !gpu_available() {
+        eprintln!(
+            "skipping glm5_gpu_budget_capacity_and_multislot_validation: no non-CPU GPU adapter"
+        );
+        return;
+    }
+    let oracle: serde_json::Value = serde_json::from_str(TINY_ORACLE).unwrap();
+    let cfg = tiny_config(&oracle);
+    let gguf = Arc::new(build_tiny_gguf(&oracle));
+    let full_state = SlotState::new(&cfg).byte_size(&cfg, 16) as u64;
+    // Budget below the 32 MiB uniform arena fails cleanly with a breakdown.
+    match Glm5NextGpuShared::new(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        16,
+        1,
+        4,
+        Glm5NextGpuOptions {
+            vram_budget_mib: Some(16),
+            ..Glm5NextGpuOptions::default()
+        },
+    ) {
+        Err(EngineError::UnsupportedFeature(msg)) => {
+            assert!(
+                msg.contains("too small") && msg.contains("dense weights"),
+                "{msg}"
+            );
+            assert!(msg.contains("uniform arena"), "{msg}");
+        }
+        Err(other) => panic!("expected budget error, got {other}"),
+        Ok(_) => panic!("expected budget error, got Ok"),
+    }
+    // Explicit cache budget over the supported maximum is rejected.
+    match Glm5NextGpuShared::new(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        16,
+        1,
+        4,
+        Glm5NextGpuOptions {
+            expert_cache_mib: Some(MAX_GLM5_EXPERT_CACHE_MIB + 1),
+            ..Glm5NextGpuOptions::default()
+        },
+    ) {
+        Err(EngineError::UnsupportedFeature(msg)) => {
+            assert!(msg.contains("exceeds the supported maximum"), "{msg}");
+        }
+        Err(other) => panic!("expected cache cap error, got {other}"),
+        Ok(_) => panic!("expected cache cap error, got Ok"),
+    }
+    // Dense-only GPU prefix rejects positive expert/host cache options.
+    for options in [
+        Glm5NextGpuOptions {
+            expert_cache_mib: Some(64),
+            ..Glm5NextGpuOptions::default()
+        },
+        Glm5NextGpuOptions {
+            host_expert_cache_mib: Some(64),
+            ..Glm5NextGpuOptions::default()
+        },
+    ] {
+        match Glm5NextGpuShared::new(Arc::clone(&gguf), cfg.clone(), 16, 1, 2, options) {
+            Err(EngineError::UnsupportedFeature(msg)) => {
+                assert!(msg.contains("dense layers only"), "{msg}");
+            }
+            Err(other) => panic!("expected dense-only cache rejection, got {other}"),
+            Ok(_) => panic!("expected dense-only cache rejection, got Ok"),
+        }
+    }
+    // Budget just above the arena fits the tiny model; default budget is used
+    // when omitted and cache streaming (0) disables the VRAM cache.
+    let shared = Glm5NextGpuShared::new(
+        Arc::clone(&gguf),
+        cfg.clone(),
+        16,
+        1,
+        4,
+        Glm5NextGpuOptions {
+            vram_budget_mib: Some(DEFAULT_GLM5_VRAM_BUDGET_MIB),
+            expert_cache_mib: Some(0),
+            host_expert_cache_mib: Some(0),
+            prefetch: false,
+        },
+    )
+    .unwrap();
+    let layout = shared.layout();
+    assert_eq!(layout.expert_cache_slots, 0);
+    assert_eq!(layout.expert_cache_bytes, 0);
+    assert_eq!(layout.host_expert_cache_slots, 0);
+    assert_eq!(layout.state_vram_bytes_per_slot, full_state);
+    assert_eq!(layout.cpu_state_bytes_per_slot, 0);
+    assert_eq!(layout.gpu_layers, 4);
+    assert_eq!(layout.cpu_layers, 0);
+    // Runner capacity is bounded by the shared capacity.
+    match Glm5NextGpuRunner::from_shared(Arc::clone(&shared), 32) {
+        Err(EngineError::Inference(msg)) => {
+            assert!(msg.contains("exceeds the shared model capacity"), "{msg}")
+        }
+        Err(other) => panic!("expected capacity error, got {other}"),
+        Ok(_) => panic!("expected capacity error, got Ok"),
+    }
+    assert!(Glm5NextGpuRunner::from_shared(Arc::clone(&shared), 0).is_err());
+    let mut runner = Glm5NextGpuRunner::from_shared(Arc::clone(&shared), 16).unwrap();
+    let input_ids: Vec<u32> = oracle["input_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    let expected = expected_rows(&oracle, "expected_logits");
+    for (pos, &tok) in input_ids.iter().enumerate() {
+        let logits = runner.forward_token(tok, pos).unwrap().to_vec();
+        assert_row(
+            &logits,
+            &expected[pos],
+            &format!("streaming-cache pos {pos}"),
+        );
+    }
+    // Injected readback failure rolls the slot back to position 0 and a retry
+    // reproduces the first token exactly.
+    runner.reset();
+    runner.inject_readback_failure();
+    assert!(runner.forward_token(input_ids[0], 0).is_err());
+    assert_eq!(runner.position(), 0);
+    let logits = runner.forward_token(input_ids[0], 0).unwrap().to_vec();
+    assert_row(&logits, &expected[0], "retry after readback failure");
+    // Pure planner: full tiny model fits a 64 MiB budget (arena included).
+    let plan =
+        loki_engine::glm5_next::gpu::glm5_gpu_plan_layers(gguf.as_ref(), &cfg, 16, 1, 64, None)
+            .unwrap();
+    assert_eq!(plan, 4);
+    let plan0 =
+        loki_engine::glm5_next::gpu::glm5_gpu_plan_layers(gguf.as_ref(), &cfg, 16, 1, 1, None)
+            .unwrap();
+    assert_eq!(plan0, 0);
 }

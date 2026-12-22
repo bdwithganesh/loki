@@ -1,13 +1,16 @@
 # GLM-5.3-Flash (`glm5-next`) CPU backend
 
-Status: **CPU-only text inference implemented** in `crates/loki-engine/src/glm5_next/` and
-loads from split (or single-file) GGUF checkpoints with `general.architecture = glm5-next`.
-The loader validates every metadata key and the exact 1,412-tensor inventory, then runs
-token-by-token text generation on the CPU quantization kernels through the normal engine,
-sampling, chat, streaming and stop-token paths. GPU execution, hybrid offload, NextN/MTP
-drafting, paged KV, slot snapshots, speculative decoding, int8 KV, MoE expert-cache options
-and multimodal inputs are deferred; the loader rejects those options explicitly instead of
-silently ignoring them. Block 45 (the NextN/MTP block) is validated but never executed.
+Status: **CPU text inference implemented** in `crates/loki-engine/src/glm5_next/`
+(`--device cpu`, `--gpu-layers 0`, or the CPU fallback of `--device auto`); the wgpu/WGSL
+GPU + prefix-hybrid backend is documented separately in [`docs/GLM5_GPU.md`](GLM5_GPU.md).
+The CPU backend loads from split (or single-file) GGUF checkpoints with
+`general.architecture = glm5-next`. The loader validates every metadata key and the exact
+1,412-tensor inventory, then runs token-by-token text generation on the CPU quantization kernels
+through the normal engine, sampling, chat, streaming and stop-token paths. NextN/MTP drafting,
+paged KV, slot snapshots, speculative decoding, int8 KV and multimodal inputs are deferred; the
+loader rejects those options explicitly instead of silently ignoring them. Block 45 (the
+NextN/MTP block) is validated but never executed. GPU and expert-cache options remain rejected
+on the CPU path.
 
 ## Geometry and schedule
 
@@ -212,23 +215,31 @@ native renderer; the reference template would raise on those inputs.
 
 - `Engine::load` probes `general.architecture = glm5-next`, validates options, metadata and
   tensors, registers the extra stop tokens, and creates `Glm5NextRunner` slots with backend label
-  `cpu (glm5-next)` and `ModelInfo.kv_type = "f32"` (`Glm5NextRunner::kv_type()` returns
-  `KvCacheType::F32`). `ModelInfo.glm5_next` carries the summary
+  `cpu (glm5-next)` on the CPU path (`cpu (glm5-next; auto: GPU unavailable: ...)` when
+  `--device auto` finds no adapter) and `ModelInfo.kv_type = "f32"` (`Glm5NextRunner::kv_type()`
+  returns `KvCacheType::F32`). `ModelInfo.glm5_next` carries the summary
   (hidden/vocab, text layers, KDA/MLA/dense/MoE layer counts, nextn blocks, experts/top-k/shared,
   KDA heads/dims, MLA heads/LoRA/head dims, indexer heads/top-k/kpool, mHC streams, context
-  length). `ModelInfo.warnings` notes that the validated NextN/MTP block is skipped.
+  length); the GPU/hybrid backend adds `ModelInfo.glm5_next.gpu` (see
+  [`docs/GLM5_GPU.md`](GLM5_GPU.md)). `ModelInfo.warnings` notes that the validated NextN/MTP
+  block is skipped.
 - `loki inspect <shard|dir>` reports `glm5-next` as loadable (`gguf-sharded`, 4 shards, 1,412
   tensors, dtype histogram and per-shard counts/bytes).
 - `loki run|chat|serve|bench|info|tokenize` accept a shard path or the split directory through the
-  split-aware `GgufFile` loader.
-- Deferred features fail fast with `EngineError::UnsupportedFeature` prefixed `glm5-next:`:
-  `--device gpu`, `--gpu-layers N` with `N > 0`, `--gpu-layers auto`, explicit
-  `--gpu-layers all` on the CLI (the implicit all-layers default is inert for the CPU backend),
-  `--kv-type int8`, `--kv-page-dir`/`--kv-pool-mib`/`--kv-page-kib`, `--prompt-cache-dir`,
-  `--speculative auto|prompt|draft` or `--draft-model`, MoE cache/format/fast-path options,
-  `--vram-budget-mib` and non-default GPU weight formats. `Fixed(0)` and the default options are
-  accepted. Slot snapshot APIs, speculative verification and paged KV return clear unsupported
-  errors.
+  split-aware `GgufFile` loader. `loki info`/`tokenize` keep the CPU validation path and clear
+  GPU-only budget/cache flags, so `loki --vram-budget-mib N info` still reports the CPU-probe
+  summary; `run`/`chat`/`serve`/`bench` report the loaded GPU/hybrid backend and layout.
+- On the CPU path (`--device cpu` or `--gpu-layers 0`), deferred features fail fast with
+  `EngineError::UnsupportedFeature` prefixed `glm5-next:`: `--gpu-layers N` with `N > 0`,
+  `--gpu-layers auto`, `--kv-type int8`, `--kv-page-dir`/`--kv-pool-mib`/`--kv-page-kib`,
+  `--prompt-cache-dir`, `--speculative auto|prompt|draft` or `--draft-model`, MoE
+  cache/format/fast-path options, `--vram-budget-mib`, non-default GPU weight formats and
+  `--host-expert-cache-mib`/`--mimo2-prefill-chunk`. `--gpu-layers all|auto|N` (1..=45),
+  `--device gpu`, `--vram-budget-mib`, `--moe-expert-cache-mib`, `--host-expert-cache-mib` /
+  `--moe-host-cache-mib`, `--moe-expert-format auto|raw` and `--moe-fast-path auto|off` are
+  accepted by the GPU/hybrid path. The CLI `--gpu-layers` guard no longer rejects `glm5-next`
+  (explicit GPU-layer requests reach engine validation). Slot snapshot APIs, speculative
+  verification and paged KV return clear unsupported errors on both paths.
 
 ## Slot state
 
@@ -277,7 +288,7 @@ skips); `loki-engine` 566 passed + 1 ignored (467 lib + 1 ignored helper, 14 `de
 passes the same 953 tests with **118 skip lines** (96 GPU + 22 env-gated, 20 with
 `LOKI_MUSE_GLIMMER_MODEL` set). See `docs/MUSE_GLIMMER_CPU.md` and `docs/PORTING.md`.
 
-CPU-only synthetic tests (always run):
+Synthetic tests (always run; GPU tests skip cleanly without an adapter):
 
 - `tests/glm5_next_config.rs` (6 tests): accepts real-shaped metadata and checks all summary /
   `ModelConfig` values plus the 1,412-tensor count formula; accepts a text-only 45-block
@@ -295,7 +306,7 @@ CPU-only synthetic tests (always run):
   against explicit expansion in float64; boundary tests cover dense-to-sparse indexer selection
   at 512 groups / 2,048 tokens, tail inclusion, tie-breaking, asymmetric clamp, KDA helpers, and
   per-slot state layout/lazy growth/exact byte-size formulas.
-- `tests/glm5_next.rs` (6 tests): a 4-layer tiny model (dense KDA, KDA MoE, MLA+indexer MoE;
+- `tests/glm5_next.rs` (9 tests): a 4-layer tiny model (dense KDA, KDA MoE, MLA+indexer MoE;
   hidden 16, 2 KDA/2 MLA heads, 4 experts top-2, kpool 2, top_k 4 so 10 tokens exercise dense,
   sparse and tail selection) generated by `tests/fixtures/glm5_next/gen_tiny_oracle.py` with the
   reference PyTorch model class in float32 (`tiny_oracle.json`, 117 tensors): per-position logits
@@ -303,10 +314,16 @@ CPU-only synthetic tests (always run):
   and capacity errors, and identical results when opened from the model directory, shard 1 or
   shard 2 of a synthetic 2-shard split GGUF (shard 1 metadata-only). Logits match within `1e-4`.
   Also includes the 15-case chat-template golden suite matching Python Jinja renders byte-for-byte
-  and the `ThinkParser` initial-reasoning test.
+  and the `ThinkParser` initial-reasoning test, plus the 3 GPU tests documented in
+  [`docs/GLM5_GPU.md`](GLM5_GPU.md) (tiny F32 full GPU + hybrid smoke, quantized 4-layer
+  GPU/hybrid parity with eviction/host-cache/multi-slot/prefetch/rewind/hybrid-prefill, and
+  budget/capacity/error-rollback/planner validation).
 - `loki-tokenizer` adds `glm4` pre-tokenizer tests (digit groups of at most three, combining
   marks separated, atomic template/special tokens).
-- `loki-cli` adds a CPU-only guard test rejecting explicit GPU layer requests for `glm5-next`.
+- `loki-cli` guard test now accepts explicit GPU layer requests for `glm5-next` (they are
+  validated by `Engine::load`) and rejects only `minimaxm31_sakura`/`muse-glimmer`/
+  `deepseek_v41`; `cpu_validation_runtime` clears GPU-only budget/cache flags for
+  `info`/`tokenize`.
 - **Real-weight parity (`glm5_real_weight_parity` unit test in
   `src/glm5_next/runner.rs`, env-gated by `LOKI_GLM5_MODEL`; pinned
   `tests/fixtures/glm5_next/real_weight_parity.json`, 756 KB)**: independent PyTorch/transformers
@@ -350,10 +367,15 @@ workspace run stays self-contained):
   `[154820, 154827, 154829]`, `Engine::load` `ModelInfo` fields, summary equality, `kv_type =
   "f32"`, `kv_cache_bytes` 153,444,352 at capacity 32 and 348,762,112 at 8,192, and the MTP
   warning.
-- Deferred-option rejection for 13 option variants plus acceptance of `GpuLayers::Fixed(0)` and
-  the default `Device::Auto`/`GpuLayers::All` dispatch; slot snapshot save via
+- Deferred-option rejection for the CPU-only variants plus acceptance of `GpuLayers::Fixed(0)`;
+  `Device::Auto` + default `GpuLayers::All` dispatches to the GPU/hybrid backend when an adapter
+  is available (`ModelInfo.glm5_next.gpu` populated, `kv_cache_bytes_at` consistent) or to
+  `cpu (glm5-next; auto: GPU unavailable: ...)` otherwise; slot snapshot save via
   `Engine::save_slot_to` returns `UnsupportedFeature("glm5-next slot snapshots are not
-  implemented on the CPU backend")` and leaves no snapshot file behind.
+  implemented on the CPU backend")` on the CPU path (`... on the GPU/hybrid backend` on the GPU
+  path) and leaves no snapshot file behind.
+- Env-gated real GPU parity/speed test `glm5_real_gpu_greedy_parity_and_speed` (requires
+  `LOKI_GLM5_MODEL` + a non-CPU adapter; see [`docs/GLM5_GPU.md`](GLM5_GPU.md)).
 - Heavy real forward smoke (`LOKI_GLM5_RUN_SMOKE=1`): loads the model, runs raw prompt `Hi`
   (one token, 13041) with top-3 logprobs, asserts the verified greedy output `[154822]` =
   `"[gMASK]"`, finish-by-length, top-3 token ids `[154822, 315, 304]` (`[gMASK]`, ` of`, ` in`)
@@ -400,8 +422,11 @@ load/forward defect.
 
 - MTP block 45 is validated (29 tensors) but skipped; `ModelInfo.warnings` reports this and
   `--speculative`/draft/MTP options are rejected.
-- No GPU or hybrid offload, no paged KV, no slot snapshots, no int8 KV, no MoE expert cache, no
-  multimodal projector path. Only the text stack is run.
+- No paged KV, no slot snapshots, no int8 KV, no multimodal projector path on the CPU backend.
+  Only the text stack is run. For the wgpu GPU/prefix-hybrid backend (dense/state compute and
+  GPU routing on the GPU, bounded VRAM + host-RAM expert LRU caches, `--gpu-layers all|auto|N`),
+  see [`docs/GLM5_GPU.md`](GLM5_GPU.md); it is bandwidth/expert-streaming-bound and does not
+  change the CPU path.
 - At 1M-token context the f32 latent + indexer state is ~23.5 GiB per slot; the estimate and
   lazy growth are documented above. Indexer scoring is linear in the number of complete groups
   per query token.

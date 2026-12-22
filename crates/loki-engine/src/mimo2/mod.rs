@@ -4,7 +4,7 @@ pub mod config;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 #[cfg(feature = "gpu")]
-mod host_cache;
+pub(crate) mod host_cache;
 pub mod ops;
 pub mod runner;
 pub mod state;
