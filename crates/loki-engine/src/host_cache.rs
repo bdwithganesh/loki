@@ -112,8 +112,14 @@ struct Inner {
 }
 
 /// Byte-budgeted thread-safe LRU cache for packed host bytes.
+///
+/// When `recycle_buffers > 0`, evicted entry buffers whose `Arc` is no longer
+/// shared are retained in a small bounded free list so callers can reuse their
+/// capacity for the next packed entry without re-faulting fresh pages.
 pub struct HostCache {
     budget_bytes: u64,
+    recycle_buffers: usize,
+    recycled: Mutex<Vec<Vec<u8>>>,
     inner: Mutex<Inner>,
 }
 
@@ -132,8 +138,16 @@ impl HostCache {
     /// Create a cache with a byte budget (`0` disables caching; every insert is
     /// bypassed and counted).
     pub fn new(budget_bytes: u64) -> Self {
+        Self::with_recycle(budget_bytes, 0)
+    }
+
+    /// Like [`HostCache::new`] but also retains up to `recycle_buffers` evicted
+    /// packed buffers for reuse through [`HostCache::take_buffer`].
+    pub fn with_recycle(budget_bytes: u64, recycle_buffers: usize) -> Self {
         Self {
             budget_bytes,
+            recycle_buffers,
+            recycled: Mutex::new(Vec::new()),
             inner: Mutex::new(Inner {
                 entries: HashMap::new(),
                 order: BTreeMap::new(),
@@ -149,6 +163,34 @@ impl HostCache {
     /// Create a cache from a MiB budget (checked for overflow).
     pub fn with_mib(mib: u64) -> Result<Self, HostCacheError> {
         Ok(Self::new(host_budget_bytes_from_mib(mib)?))
+    }
+
+    /// Take a cleared recycled buffer with at least `len` bytes of capacity,
+    /// if one is available. The buffer is meant to be filled with
+    /// `extend_from_slice` up to `len` bytes and inserted back into the cache.
+    pub fn take_buffer(&self, len: usize) -> Option<Vec<u8>> {
+        if self.recycle_buffers == 0 || len == 0 {
+            return None;
+        }
+        let mut pool = self.recycled.lock().unwrap_or_else(|p| p.into_inner());
+        let idx = pool.iter().position(|v| v.capacity() >= len)?;
+        let mut v = pool.swap_remove(idx);
+        drop(pool);
+        v.clear();
+        Some(v)
+    }
+
+    fn recycle_bytes(&self, bytes: HostBytes) {
+        if self.recycle_buffers == 0 {
+            return;
+        }
+        if let Ok(mut v) = Arc::try_unwrap(bytes) {
+            v.clear();
+            let mut pool = self.recycled.lock().unwrap_or_else(|p| p.into_inner());
+            if pool.len() < self.recycle_buffers {
+                pool.push(v);
+            }
+        }
     }
 
     pub fn budget_bytes(&self) -> u64 {
@@ -223,60 +265,69 @@ impl HostCache {
         packed: HostBytes,
     ) -> Result<InsertOutcome, HostCacheError> {
         let len = packed.len() as u64;
-        let mut inner = self.lock();
-        if self.budget_bytes == 0 {
-            inner.stats.bypassed_disabled += 1;
-            return Ok(InsertOutcome::Stored {
-                resident: false,
-                evicted: 0,
-            });
-        }
-        if len > self.budget_bytes {
-            inner.stats.bypassed_oversize += 1;
-            return Ok(InsertOutcome::Stored {
-                resident: false,
-                evicted: 0,
-            });
-        }
-        let mut evicted = 0u64;
-        // Replace an existing key first (frees its old budget).
-        if let Some(old) = inner.entries.remove(&key) {
-            inner.order.remove(&old.tick);
-            inner.stats.used_bytes = inner
-                .stats
-                .used_bytes
-                .saturating_sub(old.bytes.len() as u64);
-        }
-        while inner.stats.used_bytes.saturating_add(len) > self.budget_bytes {
-            let Some((&old_tick, &victim)) = inner.order.iter().next() else {
-                break;
-            };
-            inner.order.remove(&old_tick);
-            if let Some(old) = inner.entries.remove(&victim) {
-                let old_len = old.bytes.len() as u64;
-                inner.stats.used_bytes = inner.stats.used_bytes.saturating_sub(old_len);
-                inner.stats.evictions += 1;
-                inner.stats.evicted_bytes = inner.stats.evicted_bytes.saturating_add(old_len);
-                evicted += 1;
+        let mut dropped: Vec<HostBytes> = Vec::new();
+        let outcome = {
+            let mut inner = self.lock();
+            if self.budget_bytes == 0 {
+                inner.stats.bypassed_disabled += 1;
+                return Ok(InsertOutcome::Stored {
+                    resident: false,
+                    evicted: 0,
+                });
             }
+            if len > self.budget_bytes {
+                inner.stats.bypassed_oversize += 1;
+                return Ok(InsertOutcome::Stored {
+                    resident: false,
+                    evicted: 0,
+                });
+            }
+            let mut evicted = 0u64;
+            // Replace an existing key first (frees its old budget).
+            if let Some(old) = inner.entries.remove(&key) {
+                inner.order.remove(&old.tick);
+                inner.stats.used_bytes = inner
+                    .stats
+                    .used_bytes
+                    .saturating_sub(old.bytes.len() as u64);
+                dropped.push(old.bytes);
+            }
+            while inner.stats.used_bytes.saturating_add(len) > self.budget_bytes {
+                let Some((&old_tick, &victim)) = inner.order.iter().next() else {
+                    break;
+                };
+                inner.order.remove(&old_tick);
+                if let Some(old) = inner.entries.remove(&victim) {
+                    let old_len = old.bytes.len() as u64;
+                    inner.stats.used_bytes = inner.stats.used_bytes.saturating_sub(old_len);
+                    inner.stats.evictions += 1;
+                    inner.stats.evicted_bytes = inner.stats.evicted_bytes.saturating_add(old_len);
+                    evicted += 1;
+                    dropped.push(old.bytes);
+                }
+            }
+            let tick = inner.tick.wrapping_add(1);
+            inner.tick = tick;
+            inner.order.insert(tick, key);
+            inner.stats.used_bytes = inner.stats.used_bytes.saturating_add(len);
+            inner.stats.inserts += 1;
+            inner.stats.loaded_bytes = inner.stats.loaded_bytes.saturating_add(len);
+            inner.entries.insert(
+                key,
+                Entry {
+                    bytes: packed,
+                    tick,
+                },
+            );
+            InsertOutcome::Stored {
+                resident: true,
+                evicted,
+            }
+        };
+        for bytes in dropped {
+            self.recycle_bytes(bytes);
         }
-        let tick = inner.tick.wrapping_add(1);
-        inner.tick = tick;
-        inner.order.insert(tick, key);
-        inner.stats.used_bytes = inner.stats.used_bytes.saturating_add(len);
-        inner.stats.inserts += 1;
-        inner.stats.loaded_bytes = inner.stats.loaded_bytes.saturating_add(len);
-        inner.entries.insert(
-            key,
-            Entry {
-                bytes: packed,
-                tick,
-            },
-        );
-        Ok(InsertOutcome::Stored {
-            resident: true,
-            evicted,
-        })
+        Ok(outcome)
     }
 
     /// Return `key` from the cache, or run `loader` outside the lock and insert
@@ -313,25 +364,39 @@ impl HostCache {
 
     /// Remove one entry; returns true when it was present.
     pub fn remove(&self, key: u64) -> bool {
-        let mut inner = self.lock();
-        if let Some(old) = inner.entries.remove(&key) {
-            inner.order.remove(&old.tick);
-            inner.stats.used_bytes = inner
-                .stats
-                .used_bytes
-                .saturating_sub(old.bytes.len() as u64);
-            true
-        } else {
-            false
+        let mut dropped: Vec<HostBytes> = Vec::new();
+        let removed = {
+            let mut inner = self.lock();
+            if let Some(old) = inner.entries.remove(&key) {
+                inner.order.remove(&old.tick);
+                inner.stats.used_bytes = inner
+                    .stats
+                    .used_bytes
+                    .saturating_sub(old.bytes.len() as u64);
+                dropped.push(old.bytes);
+                true
+            } else {
+                false
+            }
+        };
+        for bytes in dropped {
+            self.recycle_bytes(bytes);
         }
+        removed
     }
 
     /// Drop every resident entry (counters are preserved; `used_bytes` -> 0).
     pub fn clear(&self) {
-        let mut inner = self.lock();
-        inner.entries.clear();
-        inner.order.clear();
-        inner.stats.used_bytes = 0;
+        let mut dropped: Vec<HostBytes> = Vec::new();
+        {
+            let mut inner = self.lock();
+            dropped.extend(inner.entries.drain().map(|(_, e)| e.bytes));
+            inner.order.clear();
+            inner.stats.used_bytes = 0;
+        }
+        for bytes in dropped {
+            self.recycle_bytes(bytes);
+        }
     }
 
     pub fn stats(&self) -> HostCacheStats {
@@ -819,5 +884,30 @@ mod tests {
         assert_send_sync::<HostCache>();
         assert_send_sync::<HostSlabPool>();
         assert_send_sync::<StagingSlab>();
+    }
+
+    #[test]
+    fn recycles_evicted_buffers_only_when_unshared() {
+        let cache = HostCache::with_recycle(8, 2);
+        cache.insert(1, vec![0u8; 4]).unwrap();
+        cache.insert(2, vec![1u8; 4]).unwrap();
+        // Evicts key 1; the dropped entry is retained for reuse.
+        cache.insert(3, vec![2u8; 4]).unwrap();
+        let mut reused = cache.take_buffer(4).expect("recycled buffer");
+        assert_eq!(reused.len(), 0);
+        assert!(reused.capacity() >= 4);
+        reused.extend_from_slice(&[7u8; 4]);
+
+        // A shared evicted entry is not pulled out from under a live handle.
+        let held = cache.get(2).unwrap();
+        let _ = cache.get(3).unwrap();
+        cache.insert(4, vec![3u8; 4]).unwrap();
+        assert!(cache.take_buffer(4).is_none());
+        drop(held);
+        // The default constructor does not retain evicted buffers.
+        let plain = HostCache::new(4);
+        plain.insert(1, vec![0u8; 4]).unwrap();
+        plain.insert(2, vec![1u8; 4]).unwrap();
+        assert!(plain.take_buffer(4).is_none());
     }
 }

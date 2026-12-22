@@ -81,8 +81,9 @@ pub use kv_page::KvPagingStats;
 pub use moe_cache::{ExpertStorageMode, MoeCacheStats, RawExpertKind, RawQuantType};
 pub use moe_perf::MoePerfStats;
 pub use offload::{
-    geometry_from_gguf, plan_offload, reconcile_plan_with_backend, MoeGpuResidency, OffloadError,
-    OffloadMode, OffloadPolicy, RooflineEstimate, TierGeometry, TierPlan, DEFAULT_PREFETCH_SLOTS,
+    geometry_from_gguf, geometry_from_gguf_with_dense_layers, plan_offload,
+    reconcile_plan_with_backend, MoeGpuResidency, OffloadError, OffloadMode, OffloadPolicy,
+    RooflineEstimate, TierGeometry, TierPlan, DEFAULT_PREFETCH_SLOTS,
     GPU_PLANNING_HEADROOM_PERCENT, GPU_PLANNING_SCRATCH_BYTES, TIER_DISK_BW_GBPS,
     TIER_PCIE_BW_GBPS, TIER_RAM_BW_GBPS, TIER_VRAM_BW_GBPS,
 };

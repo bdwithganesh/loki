@@ -13,7 +13,7 @@ use crate::minimaxm3::ops::{
     msa_attention, partial_rope_inplace, rms_norm, rms_norm_heads_inplace, rms_norm_inplace,
     rope_inv_freq, route_moe, select_blocks, swiglu_oai_value,
 };
-use crate::minimaxm3::state::{state_bytes, SlotState};
+use crate::minimaxm3::state::{state_bytes, MsaLayerState, SlotState};
 use crate::EngineError;
 
 /// Tokens processed per prefill chunk.
@@ -187,6 +187,315 @@ struct Scratch {
     route_w: Vec<f32>,
 }
 
+impl Scratch {
+    fn new(cfg: &MinimaxM3Config) -> Self {
+        Self {
+            blocks: vec![Vec::new(); cfg.indexer_heads],
+            route_idx: vec![0; cfg.n_expert_used],
+            route_w: vec![0.0; cfg.n_expert_used],
+        }
+    }
+}
+
+/// Run one decoder layer in place over `x` (`[t_len][hidden]`), using
+/// `layer_state` for this layer's K/V/indexer state. Shared by the full CPU
+/// runner and the hybrid CPU-tail runner so both execute identical math.
+#[allow(clippy::too_many_arguments)]
+fn run_layer(
+    model: &MinimaxM3Model,
+    layer: usize,
+    layer_state: &mut MsaLayerState,
+    x: &mut [f32],
+    t_len: usize,
+    start_pos: usize,
+    scratch: &mut Scratch,
+) -> Result<(), EngineError> {
+    let cfg = &model.cfg;
+    let gguf = &model.gguf;
+    let hidden = cfg.n_embd;
+    let q_dim = cfg.q_dim();
+    let kv_dim = cfg.kv_dim();
+    let idx_q_dim = cfg.indexer_q_dim();
+    let idx_dim = cfg.indexer_head_dim;
+    let hd = cfg.head_dim;
+    let eps = cfg.rms_eps;
+    let base = format!("blk.{layer}.");
+    let norms = &model.layer_norms[layer];
+    // Attn norm.
+    let mut hn = vec![0.0f32; t_len * hidden];
+    for t in 0..t_len {
+        rms_norm(
+            &x[t * hidden..(t + 1) * hidden],
+            &norms.attn_norm,
+            eps,
+            &mut hn[t * hidden..(t + 1) * hidden],
+        );
+    }
+    // Batched projections.
+    let mut q = vec![0.0f32; t_len * q_dim];
+    let mut k = vec![0.0f32; t_len * kv_dim];
+    let mut v = vec![0.0f32; t_len * kv_dim];
+    let mut iq = vec![0.0f32; t_len * idx_q_dim];
+    let mut ik = vec![0.0f32; t_len * idx_dim];
+    matmul_by_name(gguf, &format!("{base}attn_q.weight"), &hn, t_len, &mut q)?;
+    matmul_by_name(gguf, &format!("{base}attn_k.weight"), &hn, t_len, &mut k)?;
+    matmul_by_name(gguf, &format!("{base}attn_v.weight"), &hn, t_len, &mut v)?;
+    matmul_by_name(
+        gguf,
+        &format!("{base}indexer.q_proj.weight"),
+        &hn,
+        t_len,
+        &mut iq,
+    )?;
+    matmul_by_name(
+        gguf,
+        &format!("{base}indexer.k_proj.weight"),
+        &hn,
+        t_len,
+        &mut ik,
+    )?;
+
+    // Per-token Q/K/qk norms, partial RoPE, and cache stores.
+    for t in 0..t_len {
+        let pos = start_pos + t;
+        let q_row = &mut q[t * q_dim..(t + 1) * q_dim];
+        rms_norm_heads_inplace(q_row, &norms.q_norm, eps, hd);
+        partial_rope_inplace(q_row, pos, cfg.rope_dim, hd, &model.inv_freq);
+        let k_row = &mut k[t * kv_dim..(t + 1) * kv_dim];
+        rms_norm_heads_inplace(k_row, &norms.k_norm, eps, hd);
+        partial_rope_inplace(k_row, pos, cfg.rope_dim, hd, &model.inv_freq);
+        for h in 0..cfg.n_head_kv {
+            let k_slice = &k[t * kv_dim + h * hd..t * kv_dim + (h + 1) * hd];
+            let v_slice = &v[t * kv_dim + h * hd..t * kv_dim + (h + 1) * hd];
+            layer_state.store_k(pos, h, k_slice, cfg);
+            layer_state.store_v(pos, h, v_slice, cfg);
+        }
+        let iq_row = &mut iq[t * idx_q_dim..(t + 1) * idx_q_dim];
+        rms_norm_heads_inplace(iq_row, &norms.idx_q_norm, eps, idx_dim);
+        partial_rope_inplace(iq_row, pos, cfg.rope_dim, idx_dim, &model.inv_freq);
+        let ik_row = &mut ik[t * idx_dim..(t + 1) * idx_dim];
+        rms_norm_inplace(ik_row, &norms.idx_k_norm, eps);
+        partial_rope_inplace(ik_row, pos, cfg.rope_dim, idx_dim, &model.inv_freq);
+        layer_state.store_idx_k(pos, ik_row, cfg);
+    }
+    // MSA indexed attention per token.
+    let mut attn_out = vec![0.0f32; t_len * q_dim];
+    for t in 0..t_len {
+        let pos = start_pos + t;
+        let idx_visible = &layer_state.idx_k[..(pos + 1) * idx_dim];
+        select_blocks(
+            &iq[t * idx_q_dim..(t + 1) * idx_q_dim],
+            idx_visible,
+            pos,
+            cfg,
+            &mut scratch.blocks,
+        )?;
+        msa_attention(
+            &q[t * q_dim..(t + 1) * q_dim],
+            pos,
+            layer_state,
+            &scratch.blocks,
+            cfg,
+            &mut attn_out[t * q_dim..(t + 1) * q_dim],
+        )?;
+    }
+    let mut ao = vec![0.0f32; t_len * hidden];
+    matmul_by_name(
+        gguf,
+        &format!("{base}attn_output.weight"),
+        &attn_out,
+        t_len,
+        &mut ao,
+    )?;
+    for (dst, &add) in x.iter_mut().zip(ao.iter()) {
+        *dst += add;
+    }
+
+    // FFN norm.
+    let mut h2 = vec![0.0f32; t_len * hidden];
+    for t in 0..t_len {
+        rms_norm(
+            &x[t * hidden..(t + 1) * hidden],
+            &norms.ffn_norm,
+            eps,
+            &mut h2[t * hidden..(t + 1) * hidden],
+        );
+    }
+
+    if cfg.is_dense_layer(layer) {
+        let ff = cfg.n_ff;
+        let mut gate = vec![0.0f32; t_len * ff];
+        let mut up = vec![0.0f32; t_len * ff];
+        matmul_by_name(
+            gguf,
+            &format!("{base}ffn_gate.weight"),
+            &h2,
+            t_len,
+            &mut gate,
+        )?;
+        matmul_by_name(gguf, &format!("{base}ffn_up.weight"), &h2, t_len, &mut up)?;
+        swiglu_rows_in_place(&mut gate, &up, ff);
+        let mut down = vec![0.0f32; t_len * hidden];
+        matmul_by_name(
+            gguf,
+            &format!("{base}ffn_down.weight"),
+            &gate,
+            t_len,
+            &mut down,
+        )?;
+        for (dst, &add) in x.iter_mut().zip(down.iter()) {
+            *dst += add;
+        }
+    } else {
+        let ne = cfg.n_expert;
+        let ff_exp = cfg.n_ff_expert;
+        let topk = cfg.n_expert_used;
+        let mut router = vec![0.0f32; t_len * ne];
+        matmul_by_name(
+            gguf,
+            &format!("{base}ffn_gate_inp.weight"),
+            &h2,
+            t_len,
+            &mut router,
+        )?;
+        let bias = model.router_bias[layer].as_ref().ok_or_else(|| {
+            EngineError::Inference(format!("missing router bias for layer {layer}"))
+        })?;
+        let mut pairs: Vec<(usize, usize, f32)> = Vec::with_capacity(t_len * topk);
+        for t in 0..t_len {
+            route_moe(
+                &router[t * ne..(t + 1) * ne],
+                bias,
+                topk,
+                cfg.expert_weights_scale,
+                &mut scratch.route_idx,
+                &mut scratch.route_w,
+            )?;
+            for r in 0..topk {
+                pairs.push((scratch.route_idx[r], t, scratch.route_w[r]));
+            }
+        }
+        pairs.sort_by_key(|&(expert, token, _)| (expert, token));
+
+        // Shared expert (one expert, unscaled).
+        let mut shared_gate = vec![0.0f32; t_len * ff_exp];
+        let mut shared_up = vec![0.0f32; t_len * ff_exp];
+        matmul_by_name(
+            gguf,
+            &format!("{base}ffn_gate_shexp.weight"),
+            &h2,
+            t_len,
+            &mut shared_gate,
+        )?;
+        matmul_by_name(
+            gguf,
+            &format!("{base}ffn_up_shexp.weight"),
+            &h2,
+            t_len,
+            &mut shared_up,
+        )?;
+        swiglu_rows_in_place(&mut shared_gate, &shared_up, ff_exp);
+        let mut shared_out = vec![0.0f32; t_len * hidden];
+        matmul_by_name(
+            gguf,
+            &format!("{base}ffn_down_shexp.weight"),
+            &shared_gate,
+            t_len,
+            &mut shared_out,
+        )?;
+
+        // Routed experts grouped by ascending expert id.
+        let cache = &model.expert_cache;
+        let mut routed = vec![0.0f32; t_len * hidden];
+        let gate_name = format!("{base}ffn_gate_exps.weight");
+        let up_name = format!("{base}ffn_up_exps.weight");
+        let down_name = format!("{base}ffn_down_exps.weight");
+        let mut pos = 0usize;
+        while pos < pairs.len() {
+            let expert = pairs[pos].0;
+            let mut end = pos + 1;
+            while end < pairs.len() && pairs[end].0 == expert {
+                end += 1;
+            }
+            let group = &pairs[pos..end];
+            let count = group.len();
+            let mut rows = vec![0.0f32; count * hidden];
+            for (p, &(_, token, _)) in group.iter().enumerate() {
+                rows[p * hidden..(p + 1) * hidden]
+                    .copy_from_slice(&h2[token * hidden..(token + 1) * hidden]);
+            }
+            let mut gate_out = vec![0.0f32; count * ff_exp];
+            let mut up_out = vec![0.0f32; count * ff_exp];
+            let mut down_out = vec![0.0f32; count * hidden];
+            if cache.is_enabled() {
+                let weights = cache.get_or_load(gguf, cfg, layer, expert)?;
+                let types = model.expert_types[layer].ok_or_else(|| {
+                    EngineError::Inference(format!("missing expert tensor types for layer {layer}"))
+                })?;
+                let gate_view = mat_view_from_bytes(types.gate, hidden, &weights.gate)?;
+                let up_view = mat_view_from_bytes(types.up, hidden, &weights.up)?;
+                let down_view = mat_view_from_bytes(types.down, ff_exp, &weights.down)?;
+                matmul_batch_exact_view(&gate_view, 0, &rows, count, &mut gate_out)?;
+                matmul_batch_exact_view(&up_view, 0, &rows, count, &mut up_out)?;
+                swiglu_rows_in_place(&mut gate_out, &up_out, ff_exp);
+                matmul_batch_exact_view(&down_view, 0, &gate_out, count, &mut down_out)?;
+            } else {
+                let gate_view = mat_view(gguf, &gate_name)?;
+                let up_view = mat_view(gguf, &up_name)?;
+                let down_view = mat_view(gguf, &down_name)?;
+                let gate_row = expert
+                    .checked_mul(ff_exp)
+                    .ok_or_else(|| EngineError::Inference("expert row overflow".into()))?;
+                let down_row = expert
+                    .checked_mul(hidden)
+                    .ok_or_else(|| EngineError::Inference("expert row overflow".into()))?;
+                matmul_batch_exact_view(&gate_view, gate_row, &rows, count, &mut gate_out)?;
+                matmul_batch_exact_view(&up_view, gate_row, &rows, count, &mut up_out)?;
+                swiglu_rows_in_place(&mut gate_out, &up_out, ff_exp);
+                matmul_batch_exact_view(&down_view, down_row, &gate_out, count, &mut down_out)?;
+            }
+            for (p, &(_, token, weight)) in group.iter().enumerate() {
+                let src = &down_out[p * hidden..(p + 1) * hidden];
+                let dst = &mut routed[token * hidden..(token + 1) * hidden];
+                for (d, &value) in dst.iter_mut().zip(src.iter()) {
+                    *d += weight * value;
+                }
+            }
+            pos = end;
+        }
+        for i in 0..x.len() {
+            x[i] += routed[i] + shared_out[i];
+        }
+    }
+    Ok(())
+}
+
+/// Compute output norm + untied head logits for one hidden vector.
+fn compute_logits(
+    model: &MinimaxM3Model,
+    last: &[f32],
+    logits_out: &mut Vec<f32>,
+) -> Result<(), EngineError> {
+    let cfg = &model.cfg;
+    let gguf = &model.gguf;
+    let hidden = cfg.n_embd;
+    let eps = cfg.rms_eps;
+    let mut normed = vec![0.0f32; hidden];
+    rms_norm(last, &model.output_norm, eps, &mut normed);
+    let view = mat_view(gguf, "output.weight")?;
+    if view.rows != cfg.n_vocab {
+        return Err(EngineError::Inference(format!(
+            "output.weight has {} rows, expected vocabulary {}",
+            view.rows, cfg.n_vocab
+        )));
+    }
+    if logits_out.len() != cfg.n_vocab {
+        logits_out.resize(cfg.n_vocab, 0.0);
+    }
+    matvec_view(&view, 0, &normed, logits_out)?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn forward_chunk(
     model: &MinimaxM3Model,
@@ -224,17 +533,6 @@ fn forward_chunk(
         }
     }
     let hidden = cfg.n_embd;
-    let q_dim = cfg.q_dim();
-    let kv_dim = cfg.kv_dim();
-    let idx_q_dim = cfg.indexer_q_dim();
-    let idx_dim = cfg.indexer_head_dim;
-    let hd = cfg.head_dim;
-    let eps = cfg.rms_eps;
-    let mut scratch = Scratch {
-        blocks: vec![Vec::new(); cfg.indexer_heads],
-        route_idx: vec![0; cfg.n_expert_used],
-        route_w: vec![0.0; cfg.n_expert_used],
-    };
 
     let work = (|| -> Result<(), EngineError> {
         // 1. Embedding rows.
@@ -250,281 +548,22 @@ fn forward_chunk(
             x[i * hidden..(i + 1) * hidden].copy_from_slice(&row);
         }
 
+        let mut scratch = Scratch::new(cfg);
         for layer in 0..cfg.n_layer {
-            let base = format!("blk.{layer}.");
-            let norms = &model.layer_norms[layer];
-            // Attn norm.
-            let mut hn = vec![0.0f32; t_len * hidden];
-            for t in 0..t_len {
-                rms_norm(
-                    &x[t * hidden..(t + 1) * hidden],
-                    &norms.attn_norm,
-                    eps,
-                    &mut hn[t * hidden..(t + 1) * hidden],
-                );
-            }
-            // Batched projections.
-            let mut q = vec![0.0f32; t_len * q_dim];
-            let mut k = vec![0.0f32; t_len * kv_dim];
-            let mut v = vec![0.0f32; t_len * kv_dim];
-            let mut iq = vec![0.0f32; t_len * idx_q_dim];
-            let mut ik = vec![0.0f32; t_len * idx_dim];
-            matmul_by_name(gguf, &format!("{base}attn_q.weight"), &hn, t_len, &mut q)?;
-            matmul_by_name(gguf, &format!("{base}attn_k.weight"), &hn, t_len, &mut k)?;
-            matmul_by_name(gguf, &format!("{base}attn_v.weight"), &hn, t_len, &mut v)?;
-            matmul_by_name(
-                gguf,
-                &format!("{base}indexer.q_proj.weight"),
-                &hn,
+            run_layer(
+                model,
+                layer,
+                &mut state.layers[layer],
+                &mut x,
                 t_len,
-                &mut iq,
+                start_pos,
+                &mut scratch,
             )?;
-            matmul_by_name(
-                gguf,
-                &format!("{base}indexer.k_proj.weight"),
-                &hn,
-                t_len,
-                &mut ik,
-            )?;
-
-            let layer_state = &mut state.layers[layer];
-            // Per-token Q/K/qk norms, partial RoPE, and cache stores.
-            for t in 0..t_len {
-                let pos = start_pos + t;
-                let q_row = &mut q[t * q_dim..(t + 1) * q_dim];
-                rms_norm_heads_inplace(q_row, &norms.q_norm, eps, hd);
-                partial_rope_inplace(q_row, pos, cfg.rope_dim, hd, &model.inv_freq);
-                let k_row = &mut k[t * kv_dim..(t + 1) * kv_dim];
-                rms_norm_heads_inplace(k_row, &norms.k_norm, eps, hd);
-                partial_rope_inplace(k_row, pos, cfg.rope_dim, hd, &model.inv_freq);
-                for h in 0..cfg.n_head_kv {
-                    let k_slice = &k[t * kv_dim + h * hd..t * kv_dim + (h + 1) * hd];
-                    let v_slice = &v[t * kv_dim + h * hd..t * kv_dim + (h + 1) * hd];
-                    layer_state.store_k(pos, h, k_slice, cfg);
-                    layer_state.store_v(pos, h, v_slice, cfg);
-                }
-                let iq_row = &mut iq[t * idx_q_dim..(t + 1) * idx_q_dim];
-                rms_norm_heads_inplace(iq_row, &norms.idx_q_norm, eps, idx_dim);
-                partial_rope_inplace(iq_row, pos, cfg.rope_dim, idx_dim, &model.inv_freq);
-                let ik_row = &mut ik[t * idx_dim..(t + 1) * idx_dim];
-                rms_norm_inplace(ik_row, &norms.idx_k_norm, eps);
-                partial_rope_inplace(ik_row, pos, cfg.rope_dim, idx_dim, &model.inv_freq);
-                layer_state.store_idx_k(pos, ik_row, cfg);
-            }
-            // MSA indexed attention per token.
-            let mut attn_out = vec![0.0f32; t_len * q_dim];
-            for t in 0..t_len {
-                let pos = start_pos + t;
-                let idx_visible = &layer_state.idx_k[..(pos + 1) * idx_dim];
-                select_blocks(
-                    &iq[t * idx_q_dim..(t + 1) * idx_q_dim],
-                    idx_visible,
-                    pos,
-                    cfg,
-                    &mut scratch.blocks,
-                )?;
-                msa_attention(
-                    &q[t * q_dim..(t + 1) * q_dim],
-                    pos,
-                    layer_state,
-                    &scratch.blocks,
-                    cfg,
-                    &mut attn_out[t * q_dim..(t + 1) * q_dim],
-                )?;
-            }
-            let mut ao = vec![0.0f32; t_len * hidden];
-            matmul_by_name(
-                gguf,
-                &format!("{base}attn_output.weight"),
-                &attn_out,
-                t_len,
-                &mut ao,
-            )?;
-            for (dst, &add) in x.iter_mut().zip(ao.iter()) {
-                *dst += add;
-            }
-
-            // FFN norm.
-            let mut h2 = vec![0.0f32; t_len * hidden];
-            for t in 0..t_len {
-                rms_norm(
-                    &x[t * hidden..(t + 1) * hidden],
-                    &norms.ffn_norm,
-                    eps,
-                    &mut h2[t * hidden..(t + 1) * hidden],
-                );
-            }
-
-            if cfg.is_dense_layer(layer) {
-                let ff = cfg.n_ff;
-                let mut gate = vec![0.0f32; t_len * ff];
-                let mut up = vec![0.0f32; t_len * ff];
-                matmul_by_name(
-                    gguf,
-                    &format!("{base}ffn_gate.weight"),
-                    &h2,
-                    t_len,
-                    &mut gate,
-                )?;
-                matmul_by_name(gguf, &format!("{base}ffn_up.weight"), &h2, t_len, &mut up)?;
-                swiglu_rows_in_place(&mut gate, &up, ff);
-                let mut down = vec![0.0f32; t_len * hidden];
-                matmul_by_name(
-                    gguf,
-                    &format!("{base}ffn_down.weight"),
-                    &gate,
-                    t_len,
-                    &mut down,
-                )?;
-                for (dst, &add) in x.iter_mut().zip(down.iter()) {
-                    *dst += add;
-                }
-            } else {
-                let ne = cfg.n_expert;
-                let ff_exp = cfg.n_ff_expert;
-                let topk = cfg.n_expert_used;
-                let mut router = vec![0.0f32; t_len * ne];
-                matmul_by_name(
-                    gguf,
-                    &format!("{base}ffn_gate_inp.weight"),
-                    &h2,
-                    t_len,
-                    &mut router,
-                )?;
-                let bias = model.router_bias[layer].as_ref().ok_or_else(|| {
-                    EngineError::Inference(format!("missing router bias for layer {layer}"))
-                })?;
-                let mut pairs: Vec<(usize, usize, f32)> = Vec::with_capacity(t_len * topk);
-                for t in 0..t_len {
-                    route_moe(
-                        &router[t * ne..(t + 1) * ne],
-                        bias,
-                        topk,
-                        cfg.expert_weights_scale,
-                        &mut scratch.route_idx,
-                        &mut scratch.route_w,
-                    )?;
-                    for r in 0..topk {
-                        pairs.push((scratch.route_idx[r], t, scratch.route_w[r]));
-                    }
-                }
-                pairs.sort_by_key(|&(expert, token, _)| (expert, token));
-
-                // Shared expert (one expert, unscaled).
-                let mut shared_gate = vec![0.0f32; t_len * ff_exp];
-                let mut shared_up = vec![0.0f32; t_len * ff_exp];
-                matmul_by_name(
-                    gguf,
-                    &format!("{base}ffn_gate_shexp.weight"),
-                    &h2,
-                    t_len,
-                    &mut shared_gate,
-                )?;
-                matmul_by_name(
-                    gguf,
-                    &format!("{base}ffn_up_shexp.weight"),
-                    &h2,
-                    t_len,
-                    &mut shared_up,
-                )?;
-                swiglu_rows_in_place(&mut shared_gate, &shared_up, ff_exp);
-                let mut shared_out = vec![0.0f32; t_len * hidden];
-                matmul_by_name(
-                    gguf,
-                    &format!("{base}ffn_down_shexp.weight"),
-                    &shared_gate,
-                    t_len,
-                    &mut shared_out,
-                )?;
-
-                // Routed experts grouped by ascending expert id.
-                let cache = &model.expert_cache;
-                let mut routed = vec![0.0f32; t_len * hidden];
-                let gate_name = format!("{base}ffn_gate_exps.weight");
-                let up_name = format!("{base}ffn_up_exps.weight");
-                let down_name = format!("{base}ffn_down_exps.weight");
-                let mut pos = 0usize;
-                while pos < pairs.len() {
-                    let expert = pairs[pos].0;
-                    let mut end = pos + 1;
-                    while end < pairs.len() && pairs[end].0 == expert {
-                        end += 1;
-                    }
-                    let group = &pairs[pos..end];
-                    let count = group.len();
-                    let mut rows = vec![0.0f32; count * hidden];
-                    for (p, &(_, token, _)) in group.iter().enumerate() {
-                        rows[p * hidden..(p + 1) * hidden]
-                            .copy_from_slice(&h2[token * hidden..(token + 1) * hidden]);
-                    }
-                    let mut gate_out = vec![0.0f32; count * ff_exp];
-                    let mut up_out = vec![0.0f32; count * ff_exp];
-                    let mut down_out = vec![0.0f32; count * hidden];
-                    if cache.is_enabled() {
-                        let weights = cache.get_or_load(gguf, cfg, layer, expert)?;
-                        let types = model.expert_types[layer].ok_or_else(|| {
-                            EngineError::Inference(format!(
-                                "missing expert tensor types for layer {layer}"
-                            ))
-                        })?;
-                        let gate_view = mat_view_from_bytes(types.gate, hidden, &weights.gate)?;
-                        let up_view = mat_view_from_bytes(types.up, hidden, &weights.up)?;
-                        let down_view = mat_view_from_bytes(types.down, ff_exp, &weights.down)?;
-                        matmul_batch_exact_view(&gate_view, 0, &rows, count, &mut gate_out)?;
-                        matmul_batch_exact_view(&up_view, 0, &rows, count, &mut up_out)?;
-                        swiglu_rows_in_place(&mut gate_out, &up_out, ff_exp);
-                        matmul_batch_exact_view(&down_view, 0, &gate_out, count, &mut down_out)?;
-                    } else {
-                        let gate_view = mat_view(gguf, &gate_name)?;
-                        let up_view = mat_view(gguf, &up_name)?;
-                        let down_view = mat_view(gguf, &down_name)?;
-                        let gate_row = expert
-                            .checked_mul(ff_exp)
-                            .ok_or_else(|| EngineError::Inference("expert row overflow".into()))?;
-                        let down_row = expert
-                            .checked_mul(hidden)
-                            .ok_or_else(|| EngineError::Inference("expert row overflow".into()))?;
-                        matmul_batch_exact_view(&gate_view, gate_row, &rows, count, &mut gate_out)?;
-                        matmul_batch_exact_view(&up_view, gate_row, &rows, count, &mut up_out)?;
-                        swiglu_rows_in_place(&mut gate_out, &up_out, ff_exp);
-                        matmul_batch_exact_view(
-                            &down_view,
-                            down_row,
-                            &gate_out,
-                            count,
-                            &mut down_out,
-                        )?;
-                    }
-                    for (p, &(_, token, weight)) in group.iter().enumerate() {
-                        let src = &down_out[p * hidden..(p + 1) * hidden];
-                        let dst = &mut routed[token * hidden..(token + 1) * hidden];
-                        for (d, &value) in dst.iter_mut().zip(src.iter()) {
-                            *d += weight * value;
-                        }
-                    }
-                    pos = end;
-                }
-                for i in 0..x.len() {
-                    x[i] += routed[i] + shared_out[i];
-                }
-            }
         }
 
         if need_logits {
             let last = &x[(t_len - 1) * hidden..t_len * hidden];
-            let mut normed = vec![0.0f32; hidden];
-            rms_norm(last, &model.output_norm, eps, &mut normed);
-            let view = mat_view(gguf, "output.weight")?;
-            if view.rows != cfg.n_vocab {
-                return Err(EngineError::Inference(format!(
-                    "output.weight has {} rows, expected vocabulary {}",
-                    view.rows, cfg.n_vocab
-                )));
-            }
-            if logits_out.len() != cfg.n_vocab {
-                logits_out.resize(cfg.n_vocab, 0.0);
-            }
-            matvec_view(&view, 0, &normed, logits_out)?;
+            compute_logits(model, last, logits_out)?;
         }
         Ok(())
     })();
@@ -539,6 +578,151 @@ fn forward_chunk(
             // positions written before the failure are overwritten on retry.
             let _ = state.truncate(start_pos);
             Err(err)
+        }
+    }
+}
+
+/// CPU tail runner for hybrid execution: owns only the layers
+/// `start_layer..n_layer` (state and ops) and runs them from a hidden vector
+/// produced by the GPU prefix, plus the output norm/head.
+pub struct MinimaxM3TailRunner {
+    model: Arc<MinimaxM3Model>,
+    layers: Vec<MsaLayerState>,
+    start_layer: usize,
+    pos: usize,
+    capacity: usize,
+    logits: Vec<f32>,
+}
+
+impl MinimaxM3TailRunner {
+    pub(crate) fn new(
+        model: Arc<MinimaxM3Model>,
+        start_layer: usize,
+        capacity: usize,
+    ) -> Result<Self, EngineError> {
+        let cfg = model.config();
+        if start_layer > cfg.n_layer {
+            return Err(EngineError::Inference(format!(
+                "minimaxm3 CPU tail start layer {start_layer} exceeds layer count {}",
+                cfg.n_layer
+            )));
+        }
+        cfg.validate_capacity(capacity)?;
+        let mut layers = Vec::with_capacity(cfg.n_layer - start_layer);
+        for _ in start_layer..cfg.n_layer {
+            layers.push(MsaLayerState::new(cfg, capacity)?);
+        }
+        let logits = vec![0.0f32; cfg.n_vocab];
+        Ok(Self {
+            model,
+            layers,
+            start_layer,
+            pos: 0,
+            capacity,
+            logits,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.pos = 0;
+    }
+
+    pub fn rewind(&mut self, pos: usize) -> Result<(), EngineError> {
+        if pos > self.pos {
+            return Err(EngineError::Inference(format!(
+                "minimaxm3 rewind position {pos} exceeds current position {}",
+                self.pos
+            )));
+        }
+        self.pos = pos;
+        Ok(())
+    }
+
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn logits(&self) -> &[f32] {
+        &self.logits
+    }
+
+    /// Per-slot state bytes owned by the CPU tail layers.
+    pub fn state_bytes_at(&self, capacity: usize) -> usize {
+        let cfg = self.model.config();
+        match cfg.state_bytes(capacity) {
+            Some(total) if cfg.n_layer > 0 => total / cfg.n_layer * self.layers.len(),
+            _ => usize::MAX,
+        }
+    }
+
+    pub fn kv_bytes(&self) -> usize {
+        self.state_bytes_at(self.capacity)
+    }
+
+    /// Run tail layers from `hidden` at `pos`; optionally compute logits.
+    /// On error the position is restored and partial writes are overwritten
+    /// by any retry (state is purely position-indexed).
+    pub fn forward_from_hidden(
+        &mut self,
+        hidden: &[f32],
+        pos: usize,
+        need_logits: bool,
+    ) -> Result<Option<&[f32]>, EngineError> {
+        let cfg = self.model.config();
+        if pos != self.pos {
+            return Err(EngineError::Inference(format!(
+                "minimaxm3 tail position mismatch: expected {pos}, runner is at {}",
+                self.pos
+            )));
+        }
+        if pos >= self.capacity {
+            return Err(EngineError::ContextLengthExceeded {
+                needed: pos + 1,
+                capacity: self.capacity,
+            });
+        }
+        if hidden.len() != cfg.n_embd {
+            return Err(EngineError::Inference(format!(
+                "minimaxm3 tail hidden vector has {} values, expected {}",
+                hidden.len(),
+                cfg.n_embd
+            )));
+        }
+        let model = Arc::clone(&self.model);
+        let tail_start = self.start_layer;
+        let mut x = hidden.to_vec();
+        let mut scratch = Scratch::new(&model.cfg);
+        let result = (|| -> Result<(), EngineError> {
+            for layer in tail_start..model.cfg.n_layer {
+                run_layer(
+                    &model,
+                    layer,
+                    &mut self.layers[layer - tail_start],
+                    &mut x,
+                    1,
+                    pos,
+                    &mut scratch,
+                )?;
+            }
+            if need_logits {
+                compute_logits(&model, &x, &mut self.logits)?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.pos = pos + 1;
+                Ok(if need_logits {
+                    Some(&self.logits)
+                } else {
+                    None
+                })
+            }
+            Err(err) => Err(err),
         }
     }
 }

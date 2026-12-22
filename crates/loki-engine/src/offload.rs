@@ -412,6 +412,11 @@ impl TierGeometry {
 }
 
 /// Build [`TierGeometry`] from a parsed GGUF model.
+///
+/// `geometry_from_gguf` requires every layer of an MoE model to carry routed
+/// experts; [`geometry_from_gguf_with_dense_layers`] additionally accepts
+/// partial-MoE architectures (for example MiniMax-M3 leading dense blocks)
+/// where some layers have no routed-expert tensors.
 pub fn geometry_from_gguf(
     gguf: &GgufFile,
     config: &ModelConfig,
@@ -419,6 +424,32 @@ pub fn geometry_from_gguf(
     slots: usize,
     kv_type: KvCacheType,
     gpu_weights: GpuWeightFormat,
+) -> Result<TierGeometry, OffloadError> {
+    geometry_from_gguf_inner(gguf, config, capacity, slots, kv_type, gpu_weights, false)
+}
+
+/// Like [`geometry_from_gguf`] but tolerant of dense (expert-less) layers in
+/// an MoE model; at least one layer must still carry routed experts.
+pub fn geometry_from_gguf_with_dense_layers(
+    gguf: &GgufFile,
+    config: &ModelConfig,
+    capacity: usize,
+    slots: usize,
+    kv_type: KvCacheType,
+    gpu_weights: GpuWeightFormat,
+) -> Result<TierGeometry, OffloadError> {
+    geometry_from_gguf_inner(gguf, config, capacity, slots, kv_type, gpu_weights, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn geometry_from_gguf_inner(
+    gguf: &GgufFile,
+    config: &ModelConfig,
+    capacity: usize,
+    slots: usize,
+    kv_type: KvCacheType,
+    gpu_weights: GpuWeightFormat,
+    allow_dense_layers: bool,
 ) -> Result<TierGeometry, OffloadError> {
     let mut layer_weight_bytes = vec![0u64; config.n_layer];
     let mut layer_expert_bytes = vec![0u64; config.n_layer];
@@ -483,12 +514,29 @@ pub fn geometry_from_gguf(
         )));
     }
     if config.is_moe() {
+        let mut any_experts = false;
         for l in 0..config.n_layer {
+            if layer_expert_bytes[l] > 0 {
+                any_experts = true;
+            }
+            if layer_expert_bytes[l] == 0 && layer_expert_gpu_bytes[l] == 0 {
+                if allow_dense_layers {
+                    continue;
+                }
+                return Err(OffloadError::InvalidPolicy(format!(
+                    "MoE layer {l} has no routed-expert tensors (expected blk.{l}.ffn_{{gate,up,down}}_exps.weight)"
+                )));
+            }
             if layer_expert_bytes[l] == 0 || layer_expert_gpu_bytes[l] == 0 {
                 return Err(OffloadError::InvalidPolicy(format!(
                     "MoE layer {l} has no routed-expert tensors (expected blk.{l}.ffn_{{gate,up,down}}_exps.weight)"
                 )));
             }
+        }
+        if !any_experts {
+            return Err(OffloadError::InvalidPolicy(
+                "model has n_expert > 0 but no routed-expert tensors in any layer".into(),
+            ));
         }
     }
     let mut gpu_expert_bytes = 0u64;

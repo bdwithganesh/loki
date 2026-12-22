@@ -1093,9 +1093,7 @@ fn resolve_model(arg: &str, models_dir: &Path) -> Result<PathBuf> {
 
 fn cpu_only_arch_name(arch: Option<&str>) -> Option<&str> {
     match arch {
-        Some(arch @ ("minimaxm31_sakura" | "glm5-next" | "muse-glimmer" | "deepseek_v41")) => {
-            Some(arch)
-        }
+        Some(arch @ ("glm5-next" | "muse-glimmer" | "deepseek_v41")) => Some(arch),
         _ => None,
     }
 }
@@ -1112,10 +1110,10 @@ fn explicit_gpu_layers_guard(arch: Option<&str>, explicit: bool, layers: GpuLaye
 }
 
 /// Reject explicit GPU-layer requests for CPU-only architectures
-/// (`minimaxm31_sakura`, `glm5-next`, `muse-glimmer`, `deepseek_v41`) at the
-/// CLI boundary, where the implicit all-layers default is distinguishable from a flag.
-/// `qwen4exp` and `mimo2` implement GPU/hybrid backends, so their explicit GPU-layer
-/// requests reach `Engine::load` for validation.
+/// (`glm5-next`, `muse-glimmer`, `deepseek_v41`) at the CLI boundary, where the
+/// implicit all-layers default is distinguishable from a flag. `qwen4exp`,
+/// `mimo2` and `minimaxm31_sakura` implement GPU/hybrid backends, so their
+/// explicit GPU-layer requests reach `Engine::load` for validation.
 fn reject_explicit_gpu_layers_for_cpu_only(
     path: &Path,
     layers: GpuLayers,
@@ -2590,12 +2588,7 @@ mod tests {
 
     #[test]
     fn explicit_gpu_layers_guard_rejects_cpu_only_architectures() {
-        for arch in [
-            "minimaxm31_sakura",
-            "glm5-next",
-            "muse-glimmer",
-            "deepseek_v41",
-        ] {
+        for arch in ["glm5-next", "muse-glimmer", "deepseek_v41"] {
             for layers in [GpuLayers::All, GpuLayers::Auto, GpuLayers::Fixed(4)] {
                 let err = explicit_gpu_layers_guard(Some(arch), true, layers)
                     .expect_err("explicit GPU layer request must be rejected");
@@ -2605,28 +2598,17 @@ mod tests {
             assert!(explicit_gpu_layers_guard(Some(arch), false, GpuLayers::All).is_ok());
             assert_eq!(cpu_only_arch_name(Some(arch)), Some(arch));
         }
-        for layers in [GpuLayers::All, GpuLayers::Auto, GpuLayers::Fixed(4)] {
-            assert!(explicit_gpu_layers_guard(Some("mimo2"), true, layers).is_ok());
-        }
-        // qwen4exp and mimo2 have GPU/hybrid runners, so explicit GPU layers
-        // pass the CLI guard and are validated by the engine.
-        for arch in ["qwen4exp", "mimo2"] {
+        // qwen4exp, mimo2 and minimaxm31_sakura have GPU/hybrid runners, so
+        // explicit GPU layers pass the CLI guard and are validated by the
+        // engine.
+        for arch in ["qwen4exp", "mimo2", "minimaxm31_sakura"] {
             for layers in [GpuLayers::All, GpuLayers::Auto, GpuLayers::Fixed(4)] {
                 assert!(explicit_gpu_layers_guard(Some(arch), true, layers).is_ok());
             }
+            assert_eq!(cpu_only_arch_name(Some(arch)), None);
         }
         assert!(explicit_gpu_layers_guard(Some("llama"), true, GpuLayers::All).is_ok());
         assert!(explicit_gpu_layers_guard(None, true, GpuLayers::Auto).is_ok());
-        for arch in [
-            "minimaxm31_sakura",
-            "glm5-next",
-            "muse-glimmer",
-            "deepseek_v41",
-        ] {
-            assert_eq!(cpu_only_arch_name(Some(arch)), Some(arch));
-        }
-        assert_eq!(cpu_only_arch_name(Some("qwen4exp")), None);
-        assert_eq!(cpu_only_arch_name(Some("mimo2")), None);
         assert_eq!(cpu_only_arch_name(Some("llama")), None);
         assert_eq!(cpu_only_arch_name(None), None);
     }

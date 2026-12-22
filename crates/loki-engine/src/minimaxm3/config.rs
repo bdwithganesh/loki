@@ -168,6 +168,9 @@ pub struct MinimaxM3Summary {
     pub kv_state_bytes_per_token: usize,
     pub expert_cache_mib: u64,
     pub sharded: bool,
+    /// GPU/hybrid layout summary when the GPU backend is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<crate::minimaxm3::MinimaxM3GpuSummary>,
 }
 
 impl MinimaxM3Config {
@@ -600,6 +603,7 @@ impl MinimaxM3Config {
             kv_state_bytes_per_token: self.kv_state_bytes_per_token(),
             expert_cache_mib,
             sharded: self.sharded,
+            gpu: None,
         }
     }
 

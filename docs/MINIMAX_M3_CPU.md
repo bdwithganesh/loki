@@ -6,10 +6,12 @@ GGUF shard sets (`<prefix>-NNNNN-of-MMMMM.gguf`). The implementation follows the
 PyTorch `MiniMaxM3VLForCausalLM` reference and is validated against it on a tiny
 synthetic fixture plus the real 5-shard Q3_K_M checkpoint.
 
-Scope: **CPU text inference only.** DSpark drafting, the vision `mmproj`
-projector, GPU/hybrid execution, paged KV, int8 KV, slot snapshots, persistent
-prompt-cache snapshots and speculative verification are deferred and rejected
-with explicit errors.
+Scope of this document: **CPU text inference**. The wgpu/WGSL GPU/hybrid
+backend for the same checkpoints is documented in
+[MINIMAX_M3_GPU.md](MINIMAX_M3_GPU.md). DSpark drafting, the vision `mmproj`
+projector, paged KV, int8 KV, slot snapshots, persistent prompt-cache
+snapshots and speculative verification remain deferred and rejected with
+explicit errors on both paths.
 
 ## Usage
 
@@ -20,13 +22,19 @@ $part1 = "<model-dir>\Sakura-MiniMax-M3.1-Flash-Q3_K_M-00001-of-00005.gguf"
 .\target\release\loki.exe tokenize $part1 "Hello, world!"
 .\target\release\loki.exe run $part1 --device cpu --ctx-size 2048 --max-tokens 16 --temperature 0 --prompt "The capital of France is"
 .\target\release\loki.exe run $part1 --device cpu --ctx-size 2048 --moe-expert-cache-mib 32768 --prompt "..."
+# GPU / hybrid backend (see MINIMAX_M3_GPU.md)
+.\target\release\loki.exe run $part1 --device gpu --ctx-size 64 --max-tokens 3 --temperature 0 --raw --prompt "The capital of France is"
 ```
 
 The model directory itself is also accepted (first shard auto-discovery). CPU
 options: `--device cpu` (or default, which is inert for this architecture),
-`--gpu-layers 0` or omitted, `--kv-type f16` (default), `--moe-expert-cache-mib
-N` (default 32768, `0` disables the raw-expert cache), `--ctx-size` up to 32768.
-Explicit `--gpu-layers all|auto|N>0` is rejected at the CLI guard.
+`--gpu-layers 0` or omitted, `--kv-type f16` (default; reported as `f16+f32`
+because indexer keys are f32), `--moe-expert-cache-mib N` or its
+`--moe-host-cache-mib` alias (default 32768, `0` disables the raw-expert
+cache), `--ctx-size` up to 32768. Explicit `--gpu-layers all|auto|N>0` with
+`--device cpu` is rejected with a clear engine error; with `--device auto|gpu`
+it selects the GPU/hybrid backend (`--gpu-layers all|auto|N|0`, see
+[MINIMAX_M3_GPU.md](MINIMAX_M3_GPU.md)).
 
 ## Real checkpoint inventory (verified header-only and by load probe)
 
@@ -244,25 +252,33 @@ host RAM pinned outside the OS file cache.
 
 ## Engine / CLI / serve integration
 
-- `Engine::load` dispatches `minimaxm31_sakura` to `cpu (minimaxm3)`; `ModelInfo`
-  reports `kv_type="f16"`, `n_ff=12288`, `n_ff_expert=3072`, `is_moe=true`,
-  `kv_cache_bytes = 153600 * capacity`, and an optional `minimaxm3` summary
-  (`dense_layers`, `sparse_layers`, `hidden`, `vocab`, `experts`,
-  `experts_per_token`, `shared_expert`, indexer geometry, `rope_dim`,
-  `context_length`, `kv_state_bytes_per_token`, `expert_cache_mib`,
-  `sharded`). Serve `/props` includes `minimaxm3` when present; `/props`,
-  `info`, `run`, `chat`, `bench`, `serve`, `tokenize`, `inspect` and `convert`
-  all work through the standard paths; `loki inspect` adds `minimaxm31_sakura`
-  to its supported GGUF architectures and reports `container: "gguf-sharded"`
-  with 5 shard entries for the real model (the `mmproj` clip GGUF and DSpark
-  safetensors remain `loadable: false` with hints).
-- Rejected options (clear `minimaxm3:` errors): GPU device, GPU layer offload
-  or auto planner, speculative/DSpark drafting, persistent prompt-cache
-  snapshots (`--prompt-cache-dir`), paged KV options, int8 KV, GPU MoE
-  format/fast-path overrides, `--vram-budget-mib`, non-f16 GPU weights, and
-  oversized expert-cache budgets. In-memory prompt cache/rewind works; slot
-  snapshot save/restore reports `minimaxm3 slot snapshots are not implemented
-  on the CPU backend`.
+- `Engine::load` dispatches `minimaxm31_sakura` to `cpu (minimaxm3)` for
+  `--device cpu`/`--gpu-layers 0`, and to `gpu (minimaxm3: ...)` or
+  `hybrid (minimaxm3: ...)` for `--device auto|gpu` when the `gpu` feature and
+  an adapter are available (`--device auto` falls back to CPU with an
+  explanatory label). `ModelInfo` reports `kv_type="f16+f32"` on both paths
+  (f16 K/V plus f32 indexer keys), `n_ff=12288`, `n_ff_expert=3072`,
+  `is_moe=true`, `kv_cache_bytes = 153600 * capacity`, and an optional
+  `minimaxm3` summary (`dense_layers`, `sparse_layers`, `hidden`, `vocab`,
+  `experts`, `experts_per_token`, `shared_expert`, indexer geometry,
+  `rope_dim`, `context_length`, `kv_state_bytes_per_token`, `expert_cache_mib`,
+  `sharded`, and optional structured `gpu` layout/residency summary). Serve
+  `/props` includes `minimaxm3` when present; `/props`, `info`, `run`, `chat`,
+  `bench`, `serve`, `tokenize`, `inspect` and `convert` all work through the
+  standard paths; `loki inspect` adds `minimaxm31_sakura` to its supported GGUF
+  architectures and reports `container: "gguf-sharded"` with 5 shard entries
+  for the real model (the `mmproj` clip GGUF and DSpark safetensors remain
+  `loadable: false` with hints). See [MINIMAX_M3_GPU.md](MINIMAX_M3_GPU.md) for
+  GPU options, placement tiers and measured performance.
+- Rejected options (clear `minimaxm3:` errors): speculative/DSpark drafting,
+  persistent prompt-cache snapshots (`--prompt-cache-dir`), paged KV options,
+  int8 KV, GPU MoE format overrides and non-f16 GPU weight formats; on the CPU
+  path, positive `--gpu-layers`, `--gpu-layers auto`, `--vram-budget-mib` and
+  GPU-only overrides are rejected (use `--device auto|gpu` for GPU/hybrid).
+  `--host-expert-cache-mib` is MiMo2-specific and rejected; oversized
+  expert/host-cache budgets are rejected. In-memory prompt cache/rewind works;
+  slot snapshot save/restore reports `minimaxm3 slot snapshots are not
+  implemented`.
 
 ## Performance and memory
 
@@ -298,9 +314,23 @@ benchmark claim: the first prompt touches ~25 GB of routed experts across 57
 layers (5 tokens x 4 experts), so cold reads dominate; once the OS page cache
 holds those pages decode reaches ~1.2 tok/s. Enabling the default 32 GiB raw
 expert cache copies missed slices into host RAM (`26.8 MiB` each); it is
-correctness-verified bit-exact on synthetic and fixture models, not benchmarked
-on the 203.5 GB model here. Indexer/attention scalar loops are the next
-optimization target after the shared SIMD dot kernels.
+correctness-verified bit-exact on synthetic and fixture models. Indexer/attention
+scalar loops are the next CPU optimization target after the shared SIMD dot
+kernels.
+
+### GPU/hybrid backend
+
+The wgpu/WGSL backend keeps all dense weights (7.2 GiB) in VRAM, runs every
+MiniMax op on the GPU (including raw Q3_K/Q4_K/Q5_K/Q6_K GEMV and routed
+expert kernels), and tiers routed experts through the GGUF mmap, a host-RAM
+LRU cache (default `min(32 GiB, RAM/3)`; on the 96 GiB host ~31.2 GiB = 1247
+slots) and a sharded VRAM LRU cache (138 slots at the default 12288 MiB
+budget). On the RTX 4080 test host a cold full-GPU run (5 prompt + 3 generated
+`" a ___ of"` tokens) takes ~15-17 s and a warm repeat run ~4.6 s (~0.58 s per
+forward, ~1.7 tok/s), versus ~6.5 s for the measured CPU 6-forward run
+(~1.1 s/forward) in the same session. See
+[MINIMAX_M3_GPU.md](MINIMAX_M3_GPU.md) for coverage, options, cache layout,
+roofline and measured numbers.
 
 **Greedy parity against the pinned patched reference runtime (same GGUF, CPU
 `-ngl 0 -c 2048 -fa on --temp 0`):**
@@ -324,16 +354,18 @@ optimization target after the shared SIMD dot kernels.
 
 ## Validation
 
-- `cargo test -p loki-engine --lib minimaxm3` (19 tests): config/state bytes
+- `cargo test -p loki-engine --lib minimaxm3` (27 tests: 19 CPU + 8 GPU): config/state bytes
   for synthetic and real geometry, capacity guards, f16 saturation,
   RMSNorm/partial RoPE/SwiGLU-OAI clamp edges, router bias/tie/unbiased weights/
   scale/clamp, indexer dense/sparse/local/tie-break selection, dense-equivalent
   GQA attention and head mapping, cache hits/misses/evictions/exact bytes,
   derived-dimension overflow rejection (GGUF metadata and manual config),
-  fallible expert-slice allocation.
-- `cargo test -p loki-engine --test minimaxm3` (10 tests): tiny fixture config
-  and inventory, negative tensor validation (missing/extra/wrong shape/wrong
-  type), golden logits for all 12 positions against PyTorch
+  fallible expert-slice allocation; plus GPU layout/params, F32/quantized GEMV
+  and embedding, RMSNorm, RoPE, KV store, MSA attention, router, expert and
+  combine kernel parity and the real-geometry scratch layout regression test.
+- `cargo test -p loki-engine --test minimaxm3`: tiny fixture config and
+  inventory, negative tensor validation (missing/extra/wrong shape/wrong type),
+  golden logits for all 12 positions against PyTorch
   `MiniMaxM3VLForCausalLM` (max abs diff **7.019e-4**; reference uses f32 K/V
   while the runner stores f16 K/V; blueprint tolerance for F16-KV fixtures was
   ≤5e-3), chunked prefill/rewind/reset determinism, 70-token multi-chunk
@@ -344,6 +376,15 @@ optimization target after the shared SIMD dot kernels.
   Q3_K/Q4_K/Q5_K/Q6_K (F32 vs quantized max abs diff 2.64e-2 on reference max
   10.02) with cache invariance, and engine load/generation/chat/options/snapshot
   checks.
+- GPU/hybrid tests (`--features gpu`, default in workspace; skipped cleanly
+  when no adapter is present): kernel unit tests (F32/quantized GEMV, embedding,
+  RMSNorm, RoPE, KV store, MSA attention, router, experts/combine) and
+  integration tests for full/hybrid load+generate, kv_type/kv-accounting,
+  options validation, cache sharding/eviction bit-exactness, error rollback,
+  prefill retry, budget/planner edges and advisory offload geometry. The
+  env-gated real release test `real_checkpoint_gpu_hybrid_short_run` checks
+  full-GPU greedy tokens `[258, 92517, 300]`, warm repeat, CPU parity and
+  hybrid 59+1. See [MINIMAX_M3_GPU.md](MINIMAX_M3_GPU.md).
 - `cargo test -p loki-engine --lib chat::tests`: MiniMax template goldens
   (A: simple, B: full tools/tool-call with JSON-string arguments + null keys,
   C: inline `<mm:think>` split/strip, D: effort/model_identity, orphan tool
@@ -369,16 +410,17 @@ optimization target after the shared SIMD dot kernels.
 - Full verification: `cargo fmt --all -- --check` clean;
   `cargo check --workspace --all-targets` and
   `cargo check -p loki-engine --features fixtures --all-targets` zero warnings;
-  `cargo test --workspace` = **848 passed, 0 failed, 2 ignored** (846
-  unit/integration + 2 `loki-io` doctests; RTX 4080 zero skip lines;
-  `LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture`
-  passes the same 848 tests with 108 skip lines). Env-gated real test
-  (`LOKI_MINIMAX_M3_MODEL=<dir or part 1>`, `LOKI_MINIMAX_M3_RUN=1`) passes
-  **10/10** including the short CPU run asserting greedy tokens
-  `[258, 92517, 300]` (`" a ___ of"`, 142.9 s in the unoptimized debug test
-  build). Release `loki-cli` and `loki-engine --features fixtures --examples`
-  builds succeed; dense/paged RTX 4080 regression tests (recorded baseline
-  hashes) pass unchanged.
+  `cargo test --workspace` = **1057 passed, 0 failed, 2 ignored** (1055
+  unit/integration + 2 `loki-io` doctests; RTX 4080 zero GPU adapter skip
+  lines; `LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace --
+  --nocapture` passes the same 1057 tests with 154 skip lines).
+  Env-gated real tests (`LOKI_MINIMAX_M3_MODEL=<dir or part 1>`,
+  `LOKI_MINIMAX_M3_RUN=1`) pass all **17/17** `minimaxm3` integration tests,
+  including the short CPU run and the full-GPU/hybrid run asserting greedy
+  tokens `[258, 92517, 300]` (`" a ___ of"`) and hybrid 59+1 `[258]`. Release
+  `loki-cli` and `loki-engine --features fixtures --examples` builds succeed;
+  dense/paged RTX 4080 regression tests (recorded baseline hashes) pass
+  unchanged.
 
 Deviations from the original design notes:
 - The golden tiny fixture uses f16 K/V state (as specified for the real
@@ -408,5 +450,6 @@ Deviations from the original design notes:
   1280, heads 16, FF 5120, patch 14, spatial merge 2, projection dim 6144, 524
   tensors F16/F32, image/video token ids 200025/200026): text-only ignores it;
   inspect marks the projector GGUF not-loadable.
-- **GPU/hybrid, paged KV, int8 KV, snapshots, speculative verification** and
-  quantized indexer caching are deferred (see rejected options above).
+- **Paged KV, int8 KV, snapshots, speculative verification** and quantized
+  indexer caching are deferred (see rejected options above). GPU/hybrid
+  execution is implemented separately; see [MINIMAX_M3_GPU.md](MINIMAX_M3_GPU.md).

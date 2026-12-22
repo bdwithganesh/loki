@@ -59,7 +59,11 @@ pack is built lazily only if a CPU/hybrid prefix runner is actually created
 Dedicated backends (`qwen4exp`, `mimo2`, `minimaxm31_sakura`, `glm5-next`,
 `muse-glimmer`, `deepseek_v41`) keep their own options and reject the new
 fullstack offload flags with a clear error; their `ModelInfo.offload` still
-contains a geometry/roofline plan for diagnostics.
+contains a geometry/roofline plan for diagnostics. MiniMax-M3.1 additionally
+accepts `--moe-host-cache-mib` for its own host-RAM expert LRU tier and
+reconciles the advisory plan with the actual GPU prefix/cache residency
+(`executed=true` with a note that hybrid uses a GPU prefix and CPU tail); see
+[docs/MINIMAX_M3_GPU.md](MINIMAX_M3_GPU.md).
 
 ## 3. Flags and budgets
 
@@ -68,7 +72,7 @@ contains a geometry/roofline plan for diagnostics.
 | `--offload-mode` | `LOKI_OFFLOAD_MODE` | `auto` | Tier mode above. |
 | `--vram-budget-mib` | `LOKI_VRAM_BUDGET_MIB` | `12288` in planner/auto | Existing VRAM budget (MiB, must be >= 1). Used by the planner and existing GPU planner. |
 | `--ram-budget-mib` | `LOKI_RAM_BUDGET_MIB` | unset | General host RAM tier budget (MiB, must be >= 1). Also used as the expert cache budget when `--moe-host-cache-mib` is unset. |
-| `--moe-host-cache-mib` | `LOKI_MOE_HOST_CACHE_MIB` | unset | Host RAM LRU cache budget for **standard llama-family MoE** routed experts (MiB; `0` disables caching; overrides `--ram-budget-mib` for the expert tier). Rejected on dense models. Distinct from the pre-existing MiMo2-only `--host-expert-cache-mib` (`LOKI_HOST_EXPERT_CACHE_MIB`, GPU host packed-expert heap) and `--mimo2-prefill-chunk`; standard MoE rejects the MiMo2 flag and MiMo2 rejects the standard-MoE flags (each is validated by architecture, with reconciled 0/default/MAX semantics). |
+| `--moe-host-cache-mib` | `LOKI_MOE_HOST_CACHE_MIB` | unset | Host RAM LRU cache budget for **standard llama-family MoE** routed experts and for the MiniMax-M3.1 host expert tier (GPU default `min(32 GiB, RAM/3)`, CPU default 32 GiB; MiB; `0` disables caching; overrides `--ram-budget-mib` for the expert tier). Rejected on dense models. Distinct from the pre-existing MiMo2-only `--host-expert-cache-mib` (`LOKI_HOST_EXPERT_CACHE_MIB`, GPU host packed-expert heap) and `--mimo2-prefill-chunk`; standard MoE/MiniMax route it to their own tiers (each is validated by architecture, with reconciled 0/default/MAX semantics). |
 | `--moe-expert-dir` | `LOKI_MOE_EXPERT_DIR` | unset | Directory for the on-disk expert record pack `loki-experts.lokipack` (MoE only). Built on first use, validated/reused afterwards. |
 | `--prefetch-slots` | `LOKI_PREFETCH_SLOTS` | `2` | Prefetch ring depth (2 = double-buffered, 3/4 = triple/quad-buffered staging). Values outside 2..=4 are rejected. |
 | `--kv-page-dir`, `--kv-pool-mib`, `--kv-page-kib` | existing | - | Existing GPU paged-KV disk tier; satisfies the dense `gpu+disk` mode. |

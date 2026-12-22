@@ -425,7 +425,7 @@ fn tiny_engine_loads_generates_and_rejects_deferred_options() {
     let info = engine.info();
     assert_eq!(info.architecture, ARCH);
     assert_eq!(info.backend, "cpu (minimaxm3)");
-    assert_eq!(info.kv_type, "f16");
+    assert_eq!(info.kv_type, "f16+f32");
     assert_eq!(info.n_layer, 2);
     assert_eq!(info.n_vocab, 32);
     assert_eq!(info.n_embd, 64);
@@ -494,14 +494,23 @@ fn tiny_engine_loads_generates_and_rejects_deferred_options() {
         }
     };
     let mut o = engine_options(128);
-    o.device = Device::Gpu;
-    assert!(bad(o).contains("minimaxm3: GPU execution is not implemented"));
-    let mut o = engine_options(128);
     o.gpu_layers = GpuLayers::Fixed(1);
-    assert!(bad(o).contains("hybrid/GPU layer offload"));
+    assert!(bad(o).contains("--gpu-layers 1 on the CPU path is not supported"));
     let mut o = engine_options(128);
     o.gpu_layers = GpuLayers::Auto;
-    assert!(bad(o).contains("GPU layer planning"));
+    assert!(bad(o).contains("GPU layer planning requires --device auto|gpu"));
+    let mut o = engine_options(128);
+    o.vram_budget_mib = Some(1024);
+    assert!(bad(o).contains("--vram-budget-mib is only supported"));
+    let mut o = engine_options(128);
+    o.moe_expert_format = loki_engine::MoeExpertFormat::Raw;
+    assert!(bad(o).contains("GPU MoE expert format"));
+    let mut o = engine_options(128);
+    o.host_expert_cache_mib = Some(1);
+    assert!(bad(o).contains("--host-expert-cache-mib"));
+    let mut o = engine_options(128);
+    o.moe_host_cache_mib = Some(loki_engine::minimaxm3::MAX_HOST_EXPERT_CACHE_MIB + 1);
+    assert!(bad(o).contains("host expert cache budget"));
     let mut o = engine_options(128);
     o.kv_type = KvCacheType::Int8;
     assert!(bad(o).contains("int8 KV option is not implemented"));
@@ -529,6 +538,175 @@ fn tiny_engine_loads_generates_and_rejects_deferred_options() {
         "{err}"
     );
     let _ = std::fs::remove_file(&snap);
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn tiny_engine_gpu_and_hybrid_loads_generate_and_validates_options() {
+    if !loki_engine::minimaxm3::gpu::gpu_available() {
+        eprintln!("skipping tiny_engine_gpu_and_hybrid_loads_generate_and_validates_options: no GPU adapter");
+        return;
+    }
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("minimaxm3_tiny.gguf");
+    let (ids, _) = golden_logits();
+    let cpu_engine = Engine::load(&path, engine_options(128)).unwrap();
+    let req = GenerateRequest {
+        prompt_tokens: Some(ids.clone()),
+        ..GenerateRequest::new("", SamplingParams::greedy(4))
+    };
+    let cpu_tokens = cpu_engine.generate_text(&req).unwrap().tokens;
+
+    let mut o = engine_options(128);
+    o.device = Device::Gpu;
+    o.gpu_layers = GpuLayers::All;
+    o.moe_expert_cache_mib = Some(1);
+    o.moe_host_cache_mib = Some(1);
+    let engine = Engine::load(&path, o).expect("load tiny GPU engine");
+    let info = engine.info();
+    assert!(
+        info.backend.starts_with("gpu (minimaxm3:"),
+        "{}",
+        info.backend
+    );
+    assert_eq!(info.kv_type, "f16+f32");
+    assert_eq!(info.kv_cache_bytes, 128 * 384);
+    assert_eq!(
+        engine.kv_cache_bytes_at(8192, KvCacheType::F16),
+        Some(8192 * 384)
+    );
+    let g = info
+        .minimaxm3
+        .as_ref()
+        .unwrap()
+        .gpu
+        .as_ref()
+        .expect("gpu summary");
+    assert_eq!(g.backend, "gpu");
+    assert_eq!(g.gpu_layers, 2);
+    assert_eq!(g.cpu_layers, 0);
+    assert_eq!(g.slots, 2);
+    assert_eq!(g.kv_bytes_gpu, 128 * 384);
+    assert_eq!(g.kv_bytes_gpu_total, 2 * 128 * 384);
+    assert_eq!(g.kv_bytes_cpu, 0);
+    assert_eq!(g.expert_cache_slots, 4);
+    assert_eq!(g.host_expert_cache_slots, 4);
+    assert_eq!(g.prefill_chunk, 1);
+    assert!(g.expert_format.contains("raw"));
+    let out = engine.generate_text(&req).expect("tiny GPU generate");
+    assert_eq!(out.tokens, cpu_tokens);
+    // Second slot reuses the shared weights/expert cache.
+    let out2 = engine
+        .generate_text(&GenerateRequest {
+            prompt_tokens: Some(ids[..5].to_vec()),
+            ..GenerateRequest::new("", SamplingParams::greedy(2))
+        })
+        .unwrap();
+    assert!(!out2.tokens.is_empty());
+
+    // Hybrid prefix (GPU layer 0 + CPU tail layer 1) with explicit host cache
+    // disabled still runs (streaming from mmap).
+    let mut o = engine_options(128);
+    o.device = Device::Gpu;
+    o.gpu_layers = GpuLayers::Fixed(1);
+    o.moe_host_cache_mib = Some(0);
+    let hyb = Engine::load(&path, o).expect("load tiny hybrid engine");
+    let hinfo = hyb.info();
+    assert!(
+        hinfo.backend.starts_with("hybrid (minimaxm3:"),
+        "{}",
+        hinfo.backend
+    );
+    let hg = hinfo.minimaxm3.as_ref().unwrap().gpu.as_ref().unwrap();
+    assert_eq!(hg.backend, "hybrid");
+    assert_eq!(hg.gpu_layers, 1);
+    assert_eq!(hg.cpu_layers, 1);
+    assert_eq!(hg.kv_bytes_gpu, 128 * 192);
+    assert_eq!(hg.kv_bytes_cpu, 128 * 192);
+    assert_eq!(hinfo.kv_cache_bytes, 128 * 384);
+    assert_eq!(hg.host_expert_cache_slots, 0);
+    let hout = hyb.generate_text(&req).expect("tiny hybrid generate");
+    assert_eq!(hout.tokens, cpu_tokens);
+
+    // Device::Auto resolves to the GPU backend when an adapter is available.
+    let mut o = engine_options(128);
+    o.device = Device::Auto;
+    o.gpu_layers = GpuLayers::All;
+    let auto = Engine::load(&path, o).expect("load tiny auto engine");
+    assert!(
+        auto.info().backend.starts_with("gpu (minimaxm3:"),
+        "{}",
+        auto.info().backend
+    );
+    // Advisory offload plan is reconciled with the actual GPU layer count.
+    assert_eq!(g.gpu_layers, 2);
+    let plan = engine
+        .info()
+        .offload
+        .as_ref()
+        .expect("advisory offload plan");
+    assert!(plan.executed, "reconciled plan must be marked executed");
+    assert_eq!(plan.n_gpu_layers, 2);
+    let hplan = hyb.info().offload.as_ref().expect("hybrid offload plan");
+    assert!(hplan.executed);
+    assert_eq!(hplan.n_gpu_layers, 1);
+
+    // Auto planner selects the largest fitting prefix.
+    let mut o = engine_options(128);
+    o.device = Device::Gpu;
+    o.gpu_layers = GpuLayers::Auto;
+    o.vram_budget_mib = Some(1024);
+    let planned = Engine::load(&path, o).expect("auto plan load");
+    assert!(
+        planned.info().backend.starts_with("gpu (minimaxm3:"),
+        "{}",
+        planned.info().backend
+    );
+    assert_eq!(
+        planned
+            .info()
+            .minimaxm3
+            .as_ref()
+            .unwrap()
+            .gpu
+            .as_ref()
+            .unwrap()
+            .gpu_layers,
+        2
+    );
+
+    // Option/budget validation errors are explicit (no silent CPU fallback).
+    let err_of = |o: EngineOptions| -> String {
+        match Engine::load(&path, o) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("expected error"),
+        }
+    };
+    let mut o = engine_options(128);
+    o.device = Device::Gpu;
+    o.gpu_layers = GpuLayers::Fixed(3);
+    assert!(err_of(o).contains("outside 1..=2"));
+    let mut o = engine_options(128);
+    o.device = Device::Gpu;
+    o.gpu_layers = GpuLayers::All;
+    o.vram_budget_mib = Some(1);
+    let msg = err_of(o);
+    assert!(
+        msg.contains("VRAM budget") || msg.contains("needs"),
+        "{msg}"
+    );
+    let mut o = engine_options(128);
+    o.device = Device::Gpu;
+    o.gpu_layers = GpuLayers::All;
+    o.gpu_weights = loki_engine::GpuWeightFormat::F32;
+    assert!(err_of(o).contains("GPU memory/weight format"));
+    let mut o = engine_options(128);
+    o.device = Device::Gpu;
+    o.gpu_layers = GpuLayers::All;
+    o.moe_expert_cache_mib = Some(loki_engine::minimaxm3::config::MAX_EXPERT_CACHE_MIB + 1);
+    assert!(err_of(o).contains("expert cache budget"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1154,7 +1332,7 @@ fn real_checkpoint_inspect_config_tokenizer_and_chat() {
     let info = engine.info();
     assert_eq!(info.architecture, ARCH);
     assert_eq!(info.backend, "cpu (minimaxm3)");
-    assert_eq!(info.kv_type, "f16");
+    assert_eq!(info.kv_type, "f16+f32");
     assert_eq!(info.n_layer, 60);
     assert_eq!(info.n_expert, 128);
     assert_eq!(info.n_expert_used, 4);
@@ -1250,4 +1428,738 @@ fn real_checkpoint_short_cpu_run() {
         "content: {:?}",
         out.content
     );
+}
+
+// ---------------------------------------------------------------------------
+// GPU / hybrid backend tests (cfg gpu; skip cleanly when no adapter)
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "gpu")]
+mod gpu_tests {
+    use super::*;
+    use loki_engine::minimaxm3::gpu::{MinimaxM3GpuOptions, MinimaxM3GpuShared};
+
+    fn have_gpu(test: &str) -> bool {
+        if !loki_engine::minimaxm3::gpu::gpu_available() {
+            eprintln!("skipping {test}: no GPU adapter");
+            return false;
+        }
+        true
+    }
+
+    fn opts(vram: u64, cache: Option<u64>, host: Option<u64>) -> MinimaxM3GpuOptions {
+        MinimaxM3GpuOptions {
+            vram_budget_mib: Some(vram),
+            expert_cache_mib: cache,
+            host_expert_cache_mib: host,
+            ..MinimaxM3GpuOptions::default()
+        }
+    }
+
+    fn cpu_logits_trajectory(
+        gguf: &Arc<GgufFile>,
+        cfg: &MinimaxM3Config,
+        ids: &[u32],
+        capacity: usize,
+    ) -> Vec<Vec<f32>> {
+        let model = Arc::new(MinimaxM3Model::new(Arc::clone(gguf), cfg.clone(), 0).unwrap());
+        let mut runner = MinimaxM3Runner::new(model, capacity).unwrap();
+        let mut out = Vec::new();
+        for (pos, &t) in ids.iter().enumerate() {
+            out.push(runner.forward_token(t, pos).unwrap().to_vec());
+        }
+        out
+    }
+
+    #[test]
+    fn tiny_fixture_gpu_parity_hybrid_rewind() {
+        if !have_gpu("tiny_fixture_gpu_parity_hybrid_rewind") {
+            return;
+        }
+        let (gguf, cfg) = tiny_gguf();
+        let gguf = Arc::new(gguf);
+        let (ids, expected) = golden_logits();
+        let cpu_traj = cpu_logits_trajectory(&gguf, &cfg, &ids, 256);
+
+        let shared = MinimaxM3GpuShared::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            256,
+            1,
+            2,
+            opts(1024, Some(1), Some(1)),
+        )
+        .expect("gpu shared tiny");
+        let mut runner = shared.create_runner(256).expect("gpu runner tiny");
+        let summary = runner.summary();
+        assert_eq!(summary.backend, "gpu");
+        assert_eq!(summary.gpu_layers, 2);
+        assert_eq!(summary.cpu_layers, 0);
+        assert_eq!(summary.kv_bytes_gpu, 256 * 384);
+        assert_eq!(summary.kv_bytes_cpu, 0);
+        assert_eq!(runner.kv_bytes(), 256 * 384);
+        assert_eq!(runner.state_bytes_at(256), 256 * 384);
+        assert_eq!(runner.kv_type_label(), "f16+f32");
+        assert_eq!(runner.expert_cache_stats().host.hits.max(0), 0); // fresh
+        let mut gpu_traj = Vec::new();
+        let mut max_diff = 0.0f32;
+        for (pos, &token) in ids.iter().enumerate() {
+            let logits = runner.forward_token(token, pos).unwrap().to_vec();
+            max_diff = max_diff.max(assert_close(&logits, &cpu_traj[pos], 2.0e-3));
+            max_diff = max_diff.max(assert_close(&logits, &expected[pos], 2.5e-3));
+            gpu_traj.push(logits);
+        }
+        eprintln!("tiny GPU vs CPU max abs logit diff {max_diff:.3e}");
+        assert_eq!(runner.position(), ids.len());
+        // Palindromic token sequence so rewind+replay is comparable to the
+        // reference logits as well as the CPU trajectory.
+        let stats = runner.expert_cache_stats();
+        assert!(stats.vram_misses > 0, "expected expert misses: {stats:?}");
+        assert!(stats.host.misses > 0, "expected host misses: {stats:?}");
+
+        // Reset + replay determinism.
+        runner.reset();
+        assert_eq!(runner.position(), 0);
+        for (pos, &token) in ids.iter().enumerate() {
+            let logits = runner.forward_token(token, pos).unwrap();
+            assert_eq!(logits, gpu_traj[pos].as_slice(), "replay must be exact");
+        }
+
+        // Rewind to 6 and replay: position-indexed state overwritten in place.
+        runner.rewind(6).unwrap();
+        assert_eq!(runner.position(), 6);
+        assert!(runner.rewind(7).is_err());
+        for (i, &token) in ids[6..].iter().enumerate() {
+            let pos = 6 + i;
+            let logits = runner.forward_token(token, pos).unwrap();
+            assert_eq!(logits, gpu_traj[pos].as_slice(), "rewind replay exact");
+        }
+
+        // Prefill batch matches token-sequential GPU output.
+        let mut pf = shared.create_runner(256).unwrap();
+        let last = pf.prefill_batch(&ids, 0, true).unwrap().expect("logits");
+        assert_eq!(last, gpu_traj[ids.len() - 1]);
+        assert_eq!(pf.position(), ids.len());
+        assert_close(&last, &cpu_traj[ids.len() - 1], 2.0e-3);
+
+        // Position errors.
+        let mut pe = shared.create_runner(256).unwrap();
+        assert!(pe.forward_token(1, 1).is_err());
+        assert!(pe.forward_token(9999, 0).is_err());
+        assert!(pe.prefill_batch(&[], 0, true).is_err());
+        assert!(pe.prefill_batch(&[], 0, false).unwrap().is_none());
+
+        // Hybrid: GPU executes layer 0, CPU tail executes layer 1 + head.
+        let hybrid = MinimaxM3GpuShared::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            256,
+            1,
+            1,
+            opts(1024, None, None),
+        )
+        .expect("gpu shared hybrid");
+        let mut hr = hybrid.create_runner(256).unwrap();
+        let hs = hr.summary();
+        assert_eq!(hs.backend, "hybrid");
+        assert_eq!(hs.gpu_layers, 1);
+        assert_eq!(hs.cpu_layers, 1);
+        assert_eq!(hs.kv_bytes_gpu, 256 * 192);
+        assert_eq!(hs.kv_bytes_cpu, 256 * 192);
+        assert_eq!(hr.kv_bytes(), 256 * 384);
+        let mut hmax = 0.0f32;
+        let mut hybrid_traj = Vec::new();
+        for (pos, &token) in ids.iter().enumerate() {
+            let logits = hr.forward_token(token, pos).unwrap().to_vec();
+            hmax = hmax.max(assert_close(&logits, &cpu_traj[pos], 3.0e-3));
+            hybrid_traj.push(logits);
+        }
+        eprintln!("tiny hybrid vs CPU max abs logit diff {hmax:.3e}");
+        hr.rewind(6).unwrap();
+        for (i, &token) in ids[6..].iter().enumerate() {
+            let pos = 6 + i;
+            let logits = hr.forward_token(token, pos).unwrap();
+            assert_eq!(logits, hybrid_traj[pos].as_slice());
+        }
+        let mut hpf = hybrid.create_runner(256).unwrap();
+        let hlast = hpf.prefill_batch(&ids, 0, true).unwrap().unwrap();
+        assert_eq!(hlast, hybrid_traj[ids.len() - 1]);
+
+        // Invalid geometry/budget errors are clean.
+        let mut bad = opts(1024, Some(1), Some(1));
+        bad.vram_budget_mib = Some(0);
+        assert!(MinimaxM3GpuShared::new(Arc::clone(&gguf), cfg.clone(), 256, 1, 2, bad).is_err());
+        assert!(MinimaxM3GpuShared::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            256,
+            1,
+            0,
+            opts(1024, Some(1), Some(1))
+        )
+        .is_err());
+        assert!(MinimaxM3GpuShared::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            256,
+            1,
+            3,
+            opts(1024, Some(1), Some(1))
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn gpu_error_rollback_and_prefill_retry() {
+        if !have_gpu("gpu_error_rollback_and_prefill_retry") {
+            return;
+        }
+        let (gguf, cfg) = tiny_gguf();
+        let gguf = Arc::new(gguf);
+        let (ids, _) = golden_logits();
+        let shared = MinimaxM3GpuShared::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            128,
+            1,
+            2,
+            opts(1024, Some(1), Some(1)),
+        )
+        .unwrap();
+        let mut reference = shared.create_runner(128).unwrap();
+        let mut ref_logits = Vec::new();
+        for (pos, &t) in ids.iter().enumerate() {
+            ref_logits.push(reference.forward_token(t, pos).unwrap().to_vec());
+        }
+        let mut r = shared.create_runner(128).unwrap();
+        r.forward_token(ids[0], 0).unwrap();
+        assert_eq!(r.position(), 1);
+        // Router readback failure mid-token: position unchanged, retry exact.
+        r.debug_arm_readback_failure();
+        let err = r.forward_token(ids[1], 1).unwrap_err();
+        assert!(
+            err.to_string().contains("injected router readback failure"),
+            "{err}"
+        );
+        assert_eq!(r.position(), 1);
+        let logits = r.forward_token(ids[1], 1).unwrap();
+        assert_eq!(logits, ref_logits[1].as_slice());
+        // Expert staging failure: no stale cache hit, retry exact.
+        r.debug_arm_staging_failure();
+        let err = r.forward_token(ids[2], 2).unwrap_err();
+        assert!(
+            err.to_string().contains("injected expert staging failure"),
+            "{err}"
+        );
+        assert_eq!(r.position(), 2);
+        let logits = r.forward_token(ids[2], 2).unwrap();
+        assert_eq!(logits, ref_logits[2].as_slice());
+        // Prefill failure after a successful partial call rolls back to the
+        // pre-call position and retries identically.
+        let mut p = shared.create_runner(128).unwrap();
+        p.prefill_batch(&ids[..3], 0, false).unwrap();
+        assert_eq!(p.position(), 3);
+        p.debug_arm_readback_failure();
+        let err = p.prefill_batch(&ids[3..8], 3, true).unwrap_err();
+        assert!(
+            err.to_string().contains("injected router readback failure"),
+            "{err}"
+        );
+        assert_eq!(p.position(), 3);
+        let last = p.prefill_batch(&ids[3..8], 3, true).unwrap().unwrap();
+        assert_eq!(last, ref_logits[7]);
+        assert_eq!(p.position(), 8);
+        // Validation errors leave position untouched.
+        assert!(p.forward_token(9999, 8).is_err());
+        assert_eq!(p.position(), 8);
+        assert!(p.prefill_batch(&[ids[0], 9999], 8, true).is_err());
+        assert_eq!(p.position(), 8);
+        // Capacity rollback: fill to capacity then fail cleanly.
+        let mut small = shared.create_runner(6).unwrap_or_else(|_| {
+            // Shared capacity is fixed; a fresh shared with capacity 6 works.
+            let shared6 = MinimaxM3GpuShared::new(
+                Arc::clone(&gguf),
+                cfg.clone(),
+                6,
+                1,
+                2,
+                opts(1024, Some(1), Some(1)),
+            )
+            .unwrap();
+            shared6.create_runner(6).unwrap()
+        });
+        small.prefill_batch(&ids[..6], 0, false).unwrap();
+        assert_eq!(small.position(), 6);
+        let err = small.forward_token(ids[6], 6).unwrap_err();
+        assert!(
+            matches!(err, EngineError::ContextLengthExceeded { .. }),
+            "{err}"
+        );
+        assert_eq!(small.position(), 6);
+
+        // Hybrid hidden-readback failure: GPU prefix + CPU tail stay in sync.
+        let hybrid = MinimaxM3GpuShared::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            128,
+            1,
+            1,
+            opts(1024, None, None),
+        )
+        .unwrap();
+        let mut href = hybrid.create_runner(128).unwrap();
+        let mut href_logits = Vec::new();
+        for (pos, &t) in ids.iter().enumerate() {
+            href_logits.push(href.forward_token(t, pos).unwrap().to_vec());
+        }
+        let mut h = hybrid.create_runner(128).unwrap();
+        h.forward_token(ids[0], 0).unwrap();
+        h.debug_arm_hidden_readback_failure();
+        let err = h.forward_token(ids[1], 1).unwrap_err();
+        assert!(
+            err.to_string().contains("injected hidden readback failure"),
+            "{err}"
+        );
+        assert_eq!(h.position(), 1);
+        let logits = h.forward_token(ids[1], 1).unwrap();
+        assert_eq!(logits, href_logits[1].as_slice());
+        let mut hp = hybrid.create_runner(128).unwrap();
+        hp.prefill_batch(&ids[..2], 0, false).unwrap();
+        hp.debug_arm_hidden_readback_failure();
+        let err = hp.prefill_batch(&ids[2..5], 2, true).unwrap_err();
+        assert!(
+            err.to_string().contains("injected hidden readback failure"),
+            "{err}"
+        );
+        assert_eq!(hp.position(), 2);
+        let last = hp.prefill_batch(&ids[2..5], 2, true).unwrap().unwrap();
+        assert_eq!(last, href_logits[4]);
+        assert_eq!(hp.position(), 5);
+    }
+
+    #[test]
+    fn gpu_budget_cache_shard_and_planner_edges() {
+        if !have_gpu("gpu_budget_cache_shard_and_planner_edges") {
+            return;
+        }
+        let (gguf, cfg) = tiny_gguf();
+        let gguf = Arc::new(gguf);
+        // Pure planner: default large budget selects all layers; an explicit
+        // oversized cache budget fails; zero budget fails.
+        let plan_opts = MinimaxM3GpuOptions::default();
+        assert_eq!(
+            loki_engine::minimaxm3::plan_minimaxm3_gpu_layers(&gguf, &cfg, 64, 1, 1024, &plan_opts)
+                .unwrap(),
+            2
+        );
+        let mut huge = plan_opts;
+        huge.expert_cache_mib = Some(loki_engine::minimaxm3::config::MAX_EXPERT_CACHE_MIB);
+        assert!(
+            loki_engine::minimaxm3::plan_minimaxm3_gpu_layers(&gguf, &cfg, 64, 1, 1024, &huge)
+                .is_err()
+        );
+        assert!(loki_engine::minimaxm3::plan_minimaxm3_gpu_layers(
+            &gguf, &cfg, 64, 1, 0, &plan_opts
+        )
+        .is_err());
+
+        // Constructor validation.
+        assert!(MinimaxM3GpuShared::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            0,
+            1,
+            2,
+            opts(1024, Some(1), Some(1))
+        )
+        .is_err());
+        assert!(MinimaxM3GpuShared::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            64,
+            0,
+            2,
+            opts(1024, Some(1), Some(1))
+        )
+        .is_err());
+        assert!(MinimaxM3GpuShared::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            64,
+            1,
+            0,
+            opts(1024, Some(1), Some(1))
+        )
+        .is_err());
+        assert!(MinimaxM3GpuShared::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            64,
+            1,
+            3,
+            opts(1024, Some(1), Some(1))
+        )
+        .is_err());
+        let mut zero_budget = opts(1024, Some(1), Some(1));
+        zero_budget.vram_budget_mib = Some(0);
+        assert!(
+            MinimaxM3GpuShared::new(Arc::clone(&gguf), cfg.clone(), 64, 1, 2, zero_budget).is_err()
+        );
+        let err = MinimaxM3GpuShared::new(
+            Arc::clone(&gguf),
+            cfg.clone(),
+            64,
+            1,
+            2,
+            opts(1024, Some(2048), Some(1)),
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(err.contains("exceeds the usable"), "{err}");
+        let mut huge_cache = opts(1024, None, Some(1));
+        huge_cache.expert_cache_mib = Some(loki_engine::minimaxm3::config::MAX_EXPERT_CACHE_MIB);
+        assert!(
+            MinimaxM3GpuShared::new(Arc::clone(&gguf), cfg.clone(), 64, 1, 2, huge_cache).is_err()
+        );
+        // Dense-only GPU prefix rejects explicit expert-cache requests.
+        for (cache, host) in [(Some(1), None), (None, Some(1))] {
+            let err = MinimaxM3GpuShared::new(
+                Arc::clone(&gguf),
+                cfg.clone(),
+                64,
+                1,
+                1,
+                opts(1024, cache, host),
+            )
+            .err()
+            .unwrap()
+            .to_string();
+            assert!(err.contains("no MoE layers"), "{err}");
+        }
+
+        // Sharded/limited VRAM cache with forced evictions must not change
+        // outputs relative to a fully resident cache (quantized synthetic
+        // fixture has four routed experts selected across a longer token run).
+        let qgguf = Arc::new(build_synthetic_gguf(true));
+        let qcfg = MinimaxM3Config::from_gguf(&qgguf).unwrap();
+        let qids: Vec<u32> = (0..20).map(|i| ((i * 7 + 3) % 31 + 1) as u32).collect();
+        let full = MinimaxM3GpuShared::new(
+            Arc::clone(&qgguf),
+            qcfg.clone(),
+            64,
+            1,
+            2,
+            opts(1024, Some(1), Some(1)),
+        )
+        .unwrap();
+        let mut capped_opts = opts(1024, Some(1), Some(1));
+        capped_opts.max_cache_slots = Some(1);
+        capped_opts.shard_slot_limit = Some(1);
+        let capped =
+            MinimaxM3GpuShared::new(Arc::clone(&qgguf), qcfg.clone(), 64, 1, 2, capped_opts)
+                .unwrap();
+        let cs = capped.summary();
+        assert_eq!(cs.expert_cache_slots, 1);
+        assert_eq!(cs.expert_cache_shards, 1);
+        assert!(cs.host_expert_cache_slots > 0);
+        let mut r_full = full.create_runner(64).unwrap();
+        let mut r_cap = capped.create_runner(64).unwrap();
+        for (pos, &t) in qids.iter().enumerate() {
+            let a = r_full.forward_token(t, pos).unwrap().to_vec();
+            let b = r_cap.forward_token(t, pos).unwrap().to_vec();
+            assert_eq!(a, b, "cache tiering must be bit-exact");
+        }
+        let st = r_cap.expert_cache_stats();
+        assert!(st.vram_evictions > 0, "{st:?}");
+        assert!(st.host.hits > 0, "{st:?}");
+        assert_eq!(r_cap.position(), qids.len());
+    }
+    #[test]
+    fn quantized_synthetic_gpu_parity_cache_and_hybrid() {
+        if !have_gpu("quantized_synthetic_gpu_parity_cache_and_hybrid") {
+            return;
+        }
+        let q_gguf = Arc::new(build_synthetic_gguf(true));
+        let cfg = MinimaxM3Config::from_gguf(&q_gguf).unwrap();
+        cfg.validate_tensors(&q_gguf).unwrap();
+        // 20 tokens cross multiple indexer blocks (block_size 4, top_k 2,
+        // local 1) and wrap past the forced-local window.
+        let ids: Vec<u32> = (0..20).map(|i| ((i * 7 + 3) % 31 + 1) as u32).collect();
+        let cpu_traj = cpu_logits_trajectory(&q_gguf, &cfg, &ids, 64);
+
+        let shared = MinimaxM3GpuShared::new(
+            Arc::clone(&q_gguf),
+            cfg.clone(),
+            64,
+            1,
+            2,
+            opts(1024, Some(1), Some(1)),
+        )
+        .expect("gpu shared quant");
+        let mut runner = shared.create_runner(64).unwrap();
+        let mut gpu_traj = Vec::new();
+        let mut max_diff = 0.0f32;
+        let mut max_abs = 1.0f32;
+        for (pos, &token) in ids.iter().enumerate() {
+            let logits = runner.forward_token(token, pos).unwrap().to_vec();
+            max_abs = max_abs.max(logits.iter().fold(0.0f32, |m, v| m.max(v.abs())));
+            max_diff = max_diff.max(assert_close(&logits, &cpu_traj[pos], 5.0e-2));
+            gpu_traj.push(logits);
+        }
+        eprintln!(
+            "quantized synthetic GPU vs CPU max abs diff {max_diff:.3e} (max logit {max_abs:.3e})"
+        );
+        assert!(max_diff <= 5.0e-3 * max_abs.max(1.0), "{max_diff}");
+        let stats = runner.expert_cache_stats();
+        assert!(stats.vram_misses > 0 && stats.host.misses > 0, "{stats:?}");
+
+        // Streaming (VRAM + host cache disabled) must match cached output.
+        let stream_shared = MinimaxM3GpuShared::new(
+            Arc::clone(&q_gguf),
+            cfg.clone(),
+            64,
+            1,
+            2,
+            opts(1024, Some(0), Some(0)),
+        )
+        .unwrap();
+        let mut srunner = stream_shared.create_runner(64).unwrap();
+        for (pos, &token) in ids.iter().enumerate() {
+            let logits = srunner.forward_token(token, pos).unwrap();
+            assert_eq!(logits, gpu_traj[pos].as_slice(), "streaming exact");
+        }
+        assert_eq!(srunner.expert_cache_stats().vram_hits, 0);
+
+        // Hybrid prefix split=1: GPU executes dense layer 0 only.
+        let hybrid = MinimaxM3GpuShared::new(
+            Arc::clone(&q_gguf),
+            cfg.clone(),
+            64,
+            1,
+            1,
+            opts(1024, None, None),
+        )
+        .unwrap();
+        let mut hr = hybrid.create_runner(64).unwrap();
+        let hs = hr.summary();
+        assert_eq!(hs.backend, "hybrid");
+        assert_eq!(hs.gpu_layers, 1);
+        assert_eq!(hs.expert_cache_slots, 0, "GPU prefix has no MoE layers");
+        let mut hdiff = 0.0f32;
+        for (pos, &token) in ids.iter().enumerate() {
+            let logits = hr.forward_token(token, pos).unwrap().to_vec();
+            hdiff = hdiff.max(assert_close(&logits, &cpu_traj[pos], 5.0e-2));
+        }
+        eprintln!("quantized synthetic hybrid vs CPU max abs diff {hdiff:.3e}");
+        let last = hr.prefill_batch(&ids[..1], 1, false);
+        assert!(last.is_err(), "position mismatch must be rejected");
+
+        // Multi-slot runner state is independent and shares weight/cache.
+        let mut r0 = shared.create_runner(64).unwrap();
+        let mut r1 = shared.create_runner(64).unwrap();
+        for (pos, &token) in ids[..5].iter().enumerate() {
+            let a = r0.forward_token(token, pos).unwrap().to_vec();
+            let b = r1.forward_token(token, pos).unwrap().to_vec();
+            assert_eq!(a, b);
+        }
+    }
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn real_checkpoint_gpu_hybrid_short_run() {
+    if std::env::var("LOKI_MINIMAX_M3_RUN").ok().as_deref() != Some("1") {
+        eprintln!(
+            "skipping real_checkpoint_gpu_hybrid_short_run: set LOKI_MINIMAX_M3_RUN=1 to run"
+        );
+        return;
+    }
+    if !loki_engine::minimaxm3::gpu::gpu_available() {
+        eprintln!("skipping real_checkpoint_gpu_hybrid_short_run: no GPU adapter");
+        return;
+    }
+    let Some(path) = real_model_path("real_checkpoint_gpu_hybrid_short_run") else {
+        return;
+    };
+    let prompt = "The capital of France is";
+    let cpu_engine = Engine::load(
+        &path,
+        EngineOptions {
+            context_size: Some(64),
+            device: Device::Cpu,
+            max_slots: 1,
+            prompt_cache: false,
+            gpu_layers: GpuLayers::Fixed(0),
+            moe_expert_cache_mib: Some(0),
+            ..EngineOptions::default()
+        },
+    )
+    .expect("load real minimax CPU engine");
+    let prompt_ids = cpu_engine.tokenize(prompt, false);
+
+    let t_load = std::time::Instant::now();
+    let gpu_engine = Engine::load(
+        &path,
+        EngineOptions {
+            context_size: Some(64),
+            device: Device::Gpu,
+            max_slots: 1,
+            prompt_cache: false,
+            gpu_layers: GpuLayers::All,
+            ..EngineOptions::default()
+        },
+    )
+    .expect("load real minimax GPU engine");
+    let load_s = t_load.elapsed().as_secs_f64();
+    let info = gpu_engine.info();
+    assert!(
+        info.backend.starts_with("gpu (minimaxm3:"),
+        "{}",
+        info.backend
+    );
+    assert_eq!(info.kv_type, "f16+f32");
+    assert_eq!(info.kv_cache_bytes, 64 * 153_600);
+    assert_eq!(
+        gpu_engine.kv_cache_bytes_at(8192, KvCacheType::F16),
+        Some(1_258_291_200)
+    );
+    let g = info.minimaxm3.as_ref().unwrap().gpu.as_ref().unwrap();
+    assert_eq!(g.backend, "gpu");
+    assert_eq!(g.gpu_layers, 60);
+    assert_eq!(g.cpu_layers, 0);
+    assert_eq!(g.kv_bytes_gpu, 64 * 153_600);
+    assert_eq!(g.kv_bytes_gpu_total, 64 * 153_600);
+    assert_eq!(g.kv_bytes_cpu, 0);
+    assert!(g.expert_cache_slots > 0, "{g:?}");
+    eprintln!(
+        "real minimaxm3 GPU: load {load_s:.2}s; {}",
+        gpu_engine.info().backend
+    );
+
+    let req = || GenerateRequest {
+        prompt_tokens: Some(prompt_ids.clone()),
+        ..GenerateRequest::new("", SamplingParams::greedy(3))
+    };
+    let t_run = std::time::Instant::now();
+    let out = gpu_engine
+        .generate_text(&req())
+        .expect("real GPU generation");
+    let first_s = t_run.elapsed().as_secs_f64();
+    eprintln!(
+        "real minimaxm3 GPU run 1: {:.2}s tokens {:?} content {:?}",
+        first_s, out.tokens, out.content
+    );
+    assert_eq!(
+        out.tokens,
+        vec![258, 92517, 300],
+        "content {:?}",
+        out.content
+    );
+    let t_run2 = std::time::Instant::now();
+    let out2 = gpu_engine
+        .generate_text(&req())
+        .expect("real GPU generation 2");
+    let second_s = t_run2.elapsed().as_secs_f64();
+    assert_eq!(out2.tokens, out.tokens);
+    eprintln!(
+        "real minimaxm3 GPU run 2 (warm): {:.2}s ({:.2} tok/s incl. prompt); final stats {:?}",
+        second_s,
+        3.0 / second_s.max(1e-9),
+        gpu_engine.info().backend
+    );
+
+    // Short CPU greedy parity for the first token.
+    let cpu_req = GenerateRequest {
+        prompt_tokens: Some(prompt_ids.clone()),
+        ..GenerateRequest::new("", SamplingParams::greedy(1))
+    };
+    let t_cpu = std::time::Instant::now();
+    let cout = cpu_engine
+        .generate_text(&cpu_req)
+        .expect("real CPU generation");
+    let cpu_s = t_cpu.elapsed().as_secs_f64();
+    eprintln!(
+        "real minimaxm3 CPU 1-token run (warm pages): {:.2}s tokens {:?}",
+        cpu_s, cout.tokens
+    );
+    assert_eq!(cout.tokens, vec![258]);
+    assert_eq!(out.tokens[0], cout.tokens[0]);
+    // Release the full-GPU and CPU engines before loading a second GPU
+    // layout: two full dense weight sets would exceed 16 GiB of VRAM.
+    drop(gpu_engine);
+    drop(cpu_engine);
+
+    // Hybrid prefix: 59 GPU layers + CPU tail layer 59 + head.
+    let hyb = Engine::load(
+        &path,
+        EngineOptions {
+            context_size: Some(64),
+            device: Device::Gpu,
+            max_slots: 1,
+            prompt_cache: false,
+            gpu_layers: GpuLayers::Fixed(59),
+            ..EngineOptions::default()
+        },
+    )
+    .expect("load real minimax hybrid engine");
+    let hi = hyb.info();
+    assert!(
+        hi.backend.starts_with("hybrid (minimaxm3:"),
+        "{}",
+        hi.backend
+    );
+    let hg = hi.minimaxm3.as_ref().unwrap().gpu.as_ref().unwrap();
+    assert_eq!(hg.backend, "hybrid");
+    assert_eq!(hg.gpu_layers, 59);
+    assert_eq!(hg.cpu_layers, 1);
+    assert_eq!(hi.kv_cache_bytes, 64 * 153_600);
+    assert_eq!(hg.kv_bytes_gpu, 59 * 163_840);
+    assert_eq!(hg.kv_bytes_cpu, 163_840);
+    let t_hyb = std::time::Instant::now();
+    let hout = hyb
+        .generate_text(&GenerateRequest {
+            prompt_tokens: Some(prompt_ids.clone()),
+            ..GenerateRequest::new("", SamplingParams::greedy(1))
+        })
+        .expect("real hybrid generation");
+    let hyb_s = t_hyb.elapsed().as_secs_f64();
+    eprintln!(
+        "real minimaxm3 hybrid 59 GPU + 1 CPU token: {:.2}s tokens {:?}",
+        hyb_s, hout.tokens
+    );
+    assert_eq!(hout.tokens, vec![258]);
+}
+
+#[test]
+fn minimaxm3_advisory_offload_geometry_handles_leading_dense_layers() {
+    let (gguf, cfg) = tiny_gguf();
+    let config = cfg.to_model_config();
+    let geom = loki_engine::geometry_from_gguf_with_dense_layers(
+        &gguf,
+        &config,
+        64,
+        1,
+        KvCacheType::F16,
+        loki_engine::GpuWeightFormat::F16,
+    )
+    .expect("mixed dense/MoE minimax geometry");
+    assert!(geom.is_moe());
+    assert_eq!(geom.n_layer, 2);
+    assert_eq!(geom.layer_expert_bytes[0], 0);
+    assert!(geom.layer_expert_bytes[1] > 0);
+    // Strict geometry keeps rejecting expert-less MoE layers for standard
+    // architectures.
+    assert!(loki_engine::geometry_from_gguf(
+        &gguf,
+        &config,
+        64,
+        1,
+        KvCacheType::F16,
+        loki_engine::GpuWeightFormat::F16
+    )
+    .is_err());
+    let plan = loki_engine::plan_offload(&geom, &loki_engine::OffloadPolicy::default())
+        .expect("default advisory plan");
+    assert!(plan.estimate.tokens_per_sec_upper > 0.0);
 }

@@ -186,22 +186,32 @@ cache — all in safe-first Rust with only minimal Win32 kernel32 bindings.
   implemented. GPU/hybrid execution, vision (`mmproj`), DFlash2 drafting, paged KV, snapshots,
   persistent prompt caches, int8/F16 KV and the native ATEM output parser are deferred and
   rejected/deferred explicitly; see [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md).
-- **`minimaxm31_sakura` (MiniMax-M3.1-Flash) CPU backend:** split Q3_K_M GGUF support (1188
-  tensors across 5 shards; F32 595 / Q3_K 355 / Q4_K 232 / Q5_K 5 / Q6_K 1), strict
-  `minimax-m3.*` metadata and tensor-inventory validation, 60 layers of MSA sparse indexed
+- **`minimaxm31_sakura` (MiniMax-M3.1-Flash) CPU + wgpu GPU/hybrid backend:** split Q3_K_M
+  GGUF support (1188 tensors across 5 shards; F32 595 / Q3_K 355 / Q4_K 232 / Q5_K 5 / Q6_K 1),
+  strict `minimax-m3.*` metadata and tensor-inventory validation, 60 layers of MSA sparse indexed
   attention (64 Q / 4 KV heads x 128, partial RoPE 64, per-layer 4-head indexer with 128-token
   blocks, top-16 blocks total including 1 forced local block), 3 leading dense SwiGLU-OAI
-  layers + 57 layers of
-  128-expert top-4 sigmoid-routed MoE (selection bias, unbiased normalized weights scaled 2.0,
-  one shared expert), untied Q6_K 200064-token head, f16 K/V + f32 indexer state
-  (153,600 B/token; 8192-token default = 1,258,291,200 B per slot), a shared raw routed-expert
-  LRU cache (`--moe-expert-cache-mib`, default 32 GiB, bit-exact), `minimax-m2` two-stage
-  pre-tokenizer with NFC normalization, MiniMax chat-template compatibility
-  (tojson/Python string methods/OpenAI tool-call argument normalization),
+  layers + 57 layers of 128-expert top-4 sigmoid-routed MoE (selection bias, unbiased normalized
+  weights scaled 2.0, one shared expert), untied Q6_K 200064-token head, f16 K/V + f32 indexer
+  state (153,600 B/token; 8192-token default = 1,258,291,200 B per slot; `kv_type="f16+f32"`), a
+  shared raw routed-expert CPU LRU cache (`--moe-expert-cache-mib`, default 32 GiB, bit-exact),
+  `minimax-m2` two-stage pre-tokenizer with NFC normalization, MiniMax chat-template
+  compatibility (tojson/Python string methods/OpenAI tool-call argument normalization),
   `<mm:think>`/`</mm:think>` thinking parser and MiniMax XML tool-call parsing (streaming).
-  DSpark drafting, vision `mmproj`, GPU/hybrid, paged KV, slot snapshots, int8 KV, speculative
-  decoding and contexts above 32768 tokens per slot are deferred and rejected with clear errors;
-  see [`docs/MINIMAX_M3_CPU.md`](docs/MINIMAX_M3_CPU.md).
+  The wgpu/WGSL GPU backend (`--device gpu|auto`, `--gpu-layers all|auto|N|0`) executes
+  embedding, RMSNorm, raw Q3_K/Q4_K/Q5_K/Q6_K/F32 GEMV, partial RoPE, f16 K/V store, MSA
+  indexer scoring/top-k/local block selection, sparse GQA attention, SwiGLU-OAI MLP/shared
+  expert, router (sigmoid+bias selection, unbiased normalized weights x2) and raw routed-expert
+  gate/up/down + combine on the GPU, with a dense-weight VRAM residency, a sharded VRAM LRU
+  expert cache, a host-RAM LRU expert cache (`--moe-host-cache-mib`, default
+  `min(32 GiB, RAM/3)`) and hybrid GPU prefix + CPU tail (`--gpu-layers N`) plus
+  `--gpu-layers auto` planning. Measured on the RTX 4080 release build: load 8.2-9.2 s; cold
+  prompt 5 + 3 decode 15.3-17.0 s; warm repeat 4.60-4.63 s for 8 forwards (~0.58 s/token,
+  ~1.7 tok/s) with identical greedy tokens ` a ___ of` (`[258, 92517, 300]`); CPU same-session
+  1-token (5 prompt + 1 gen) 6.46-6.58 s. DSpark drafting, vision `mmproj`, paged/int8 KV, slot
+  snapshots, speculative decoding and contexts above 32768 tokens per slot remain deferred and
+  rejected with clear errors; see [`docs/MINIMAX_M3_CPU.md`](docs/MINIMAX_M3_CPU.md) and
+  [`docs/MINIMAX_M3_GPU.md`](docs/MINIMAX_M3_GPU.md).
 - **`mimo2` (hybrid sliding-window/full-attention MoE) CPU + GPU/hybrid backend:** strict validation of 22
   `mimo2.*` geometry/schedule keys, tokenizer metadata and the derived 508-tensor inventory
   including checked full-file byte-range bounds (51 blocks: 48 text layers + 3 validated,
@@ -481,6 +491,7 @@ flowchart LR
 | [`docs/QWEN4EXP_GPU.md`](docs/QWEN4EXP_GPU.md) | Qwen4-35B-A3B (`qwen4exp`) wgpu/WGSL hybrid GPU backend: coverage, VRAM/host layout, options, design, parity tests, measured speed and remaining TODOs |
 | [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md) | Muse-Glimmer 1.5 30B (`muse-glimmer`) CPU backend: geometry, tensor conventions, math, KV rings, tokenizer/chat, verification and deferred features |
 | [`docs/MINIMAX_M3_CPU.md`](docs/MINIMAX_M3_CPU.md) | `minimaxm31_sakura` (MiniMax-M3.1-Flash) CPU backend: split GGUF inventory, MSA/MoE math, state, expert cache, tokenizer/chat/tools, parity and measured performance |
+| [`docs/MINIMAX_M3_GPU.md`](docs/MINIMAX_M3_GPU.md) | `minimaxm31_sakura` wgpu/WGSL GPU/hybrid backend: coverage table, raw quantized GEMV/expert kernels, VRAM/host expert tiers, options, parity, measured RTX 4080 speed and roofline limits |
 | [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md) | `mimo2` (hybrid sliding-window/full-attention MoE) CPU backend: metadata/tensor validation, math, state, chat/tokenizer goldens, limits |
 | [`docs/MIMO2_GPU.md`](docs/MIMO2_GPU.md) | `mimo2` GPU/hybrid backend: WGSL dense/attention + raw Q3_K/Q4_K/Q5_K expert kernels, batched chunked prefill, GPU router selection, fused RoPE+KV, VRAM LRU expert cache + explicit host-RAM cache/read-ahead, option validation, parity and measured RTX 4080 performance |
 | [`docs/GLM5_NEXT_CPU.md`](docs/GLM5_NEXT_CPU.md) | GLM-5.3-Flash (`glm5-next`) CPU backend: split-shard metadata/tensor validation, KDA/MLA/indexer/mHC/MoE math, state, tokenizer/chat goldens, real-weight parity and measured performance |
@@ -492,8 +503,8 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 1039 unit/integration + 2 doctests = 1041 passed (2 ignored helpers; real-model tests are env-gated, incl. LOKI_MUSE_GLIMMER_MODEL and the qwen4exp wgpu hybrid smoke/speed test via LOKI_QWEN4EXP_MODEL); GPU tests require an adapter (RTX 4080 verified, zero GPU adapter skips), otherwise skip (144 skip lines with real-model env vars unset and --nocapture)
-LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture   # verify clean GPU-skip behavior (same 1041 pass, 144 skip lines)
+cargo test --workspace          # 1055 unit/integration + 2 doctests = 1057 passed (2 ignored helpers; real-model tests are env-gated, incl. LOKI_MUSE_GLIMMER_MODEL, the qwen4exp wgpu hybrid smoke/speed test via LOKI_QWEN4EXP_MODEL, and MiniMax GPU via LOKI_MINIMAX_M3_MODEL/LOKI_MINIMAX_M3_RUN); GPU tests require an adapter (RTX 4080 verified, zero GPU adapter skips)
+LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture   # verify clean GPU-skip behavior (same 1057 pass, 154 skip lines)
 cargo build --release -p loki-cli
 ```
 
@@ -508,7 +519,7 @@ GPU tests run on the real adapter when available and print skip messages when no
 - **Models:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`
   (Qwen4-35B-A3B, CPU and wgpu hybrid GPU backends), `mimo2` (hybrid sliding-window/full-attention MoE, CPU +
   GPU/hybrid backend), `glm5-next` (GLM-5.3-Flash, CPU backend only, split GGUF shard sets),
-  `minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU backend only, split GGUF shard sets),
+  `minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU + wgpu GPU/hybrid backend, split GGUF shard sets),
   `deepseek_v41` (DeepSeek-V4.1-Flash from legacy v3 `.ninfer` main + Engram companion
   containers, CPU backend only) and `muse-glimmer` (Muse-Glimmer 1.5 30B dense text, CPU backend
   only) are supported. Additional MoE architectures need dedicated adapters; split GGUF
