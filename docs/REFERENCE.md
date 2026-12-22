@@ -497,8 +497,33 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   `IQ3_XXS`/`IQ3_S`, batch-3 `TQ1_0`/`TQ2_0`/`NVFP4`/`PTQ1_0`; gate/up same type + any supported down type) are copied directly from the GGUF
   mmap on misses when `--moe-expert-format auto` (or
   `raw`) selects raw storage, otherwise experts are packed into `f16`/`f32`/`q8_0` (`auto` fallback
-  or explicit packed format). Pinned host caches, disk expert tiers, and layer-pinned partial fast
-  paths are not yet implemented (tracked in `docs/PORTING.md` and `docs/MOE_GPU.md`).
+  or explicit packed format). Layer-pinned partial fast paths are implemented (Phase 2C-1); generic
+  host RAM/disk expert tiers for the standard CPU/hybrid backends are covered by the unified
+  offload layer below, while GPU+disk MoE expert streaming is not yet wired (tracked in
+  `docs/PORTING.md`, `docs/MOE_GPU.md`, and `docs/OFFLOADING.md`).
+- **Unified tiered offload (`--offload-mode`, host RAM LRU, NVMe expert pack):** `offload.rs`
+  provides `OffloadMode` (`auto|cpu|gpu|gpu+ram|cpu+gpu|gpu+disk|cpu+disk`), `OffloadPolicy`,
+  `TierGeometry`/`TierPlan` and a pure roofline planner (active-byte route split across VRAM / host
+  RAM / mmap-disk tiers, budget validation with clean `impossible offload plan (<mode>): ...`
+  errors, 600 GB/s VRAM / 55 GB/s RAM / 32 GB/s PCIe / 14.7 GB/s NVMe constants). Every
+  `ModelInfo` carries `offload: Option<TierPlan>` (also printed by `loki info`), and `serve
+  /props` exposes `offload` plus `offload_runtime` when a host/disk expert tier is active.
+  `host_cache.rs` adds a fallible byte-budgeted thread-safe LRU (`HostCache`, shared `Arc` entries,
+  hit/miss/eviction/bypass stats) and a fallibly pre-allocated 4 KiB-aligned `HostSlabPool`.
+  `disk_stream.rs` adds block-aligned fixed-record `RecordStore` over `loki-io::OverlappedFile` and
+  a bounded `PrefetchRing` (2–4 staging buffers, worker thread, batched overlapped IOCP reads, FIFO
+  delivery, recycle-on-drop, cancel/shutdown). `expert_tier.rs` composes them into a shared
+  `Arc<ExpertTier>` for standard MoE routed experts: exact raw `gate/up/down` slices from the host
+  RAM LRU, or from a block-aligned `loki-experts.lokipack` in `--moe-expert-dir` through the
+  prefetch ring, or from the GGUF mmap fallback. New global flags: `--offload-mode`
+  (`LOKI_OFFLOAD_MODE`), `--ram-budget-mib` (`LOKI_RAM_BUDGET_MIB`), `--moe-host-cache-mib`
+  (`LOKI_MOE_HOST_CACHE_MIB`, 0 disables), `--moe-expert-dir` (`LOKI_MOE_EXPERT_DIR`), and
+  `--prefetch-slots` (`LOKI_PREFETCH_SLOTS`, 2..=4). Explicit CPU-only modes reject `--device gpu`
+  and GPU modes reject `--device cpu`; `--moe-expert-dir`/`--moe-host-cache-mib` require MoE;
+  dense `gpu+disk` uses the existing paged-KV disk tier, and `gpu+disk` on MoE returns a clear
+  unsupported error. Both single-token decode and grouped batch prefill/verify (plus the CPU
+  prefix of hybrid runs) dispatch routed experts through the tier with bit-identical outputs. See
+  [docs/OFFLOADING.md](OFFLOADING.md) for modes, pack format, benchmarks and limits.
 - **GPU page-cache & concurrency primitives (MFlashKV-inspired, pure Rust/WGSL):** `loki-engine`
   adds `gpu_lru` (a single-dispatch, single-workgroup GPU LRU directory with a device-side count,
   full-`u32` keys, replayable persistent buffers, and a read-only `view()`, equivalent to
@@ -1510,8 +1535,8 @@ Dense GPU small-model decode speed (branch `feat/dense-gpu-speed`, based on merg
   `0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30` (296 bytes) and dense/paged
   16-token SHA-256 `6545d742cf22510b7f176cc045175df25cdbaf4b67e0d4d6fe15d7b2c62da5d8` (158 bytes)
   unchanged; greedy 32-token outputs byte-identical to the pre-change master `e09a119` binary on all
-  three models with f16 and q8_0 weights; `cargo test --workspace` on merged master `0497988` =
-  **997 passed, 0 failed, 2 ignored** (995 unit/integration + 2 `loki-io` doctests; RTX 4080 zero
+  three models with f16 and q8_0 weights; `cargo test --workspace` on merged tree `a65211b` + fullstack offload/fixes =
+  **1041 passed, 0 failed, 2 ignored** (1039 unit/integration + 2 `loki-io` doctests; RTX 4080 zero
   GPU skips; `loki-engine` lib 491 passed + 1 ignored incl. new `matvec_grid_maps_every_row_once`
   and `dense_gpu_weight_formats_and_row_tails_match_reference`); no-adapter skip counts in
   [docs/PORTING.md](PORTING.md); release `loki-cli` and `loki-engine --features fixtures --examples`
@@ -2255,13 +2280,13 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (**1001 unit/integration tests + 2 loki-io doctests = 1003 passing test cases; 2 ignored
-helpers; RTX 4080 zero GPU adapter skips; 149 GPU/env no-adapter skip lines with real-model env vars
+Unit tests (**1045 unit/integration tests + 2 loki-io doctests = 1047 passing test cases; 2 ignored
+helpers; RTX 4080 zero GPU adapter skips; 150 GPU/env no-adapter skip lines with real-model env vars
 unset** - split GGUF + multi-format + MiniMax-M3 + MiMo2 CPU/GPU + GLM5-next + DeepSeek-V4.1 + Muse-Glimmer CPU/GPU + Qwen4exp CPU/GPU counts:
 `loki-formats` 101 [24 lib unit tests + 4 `convert` + 16 `hf_mapping` + 11 `inspect` + 11
 `legacy_v3` + 9 `legacy_v3_deepseek` + 9 `safetensors` + 7 `split_gguf` + 10 `torch_bin`],
-`loki-cli` 26 [17 lib + 9 `formats_cli`], `loki-engine` 614 passed + 1 ignored [491 lib passed +
-1 ignored helper (incl. GLM/DeepSeek/Muse/Qwen4 GPU unit tests and env-gated real-weight parity tests), 14
+`loki-cli` 27 [18 lib + 9 `formats_cli`], `loki-engine` 657 passed + 1 ignored [539 lib passed +
+1 ignored helper (incl. GLM/DeepSeek/Muse/Qwen4 GPU unit tests, fullstack offload planner/host LRU/disk prefetch ring/expert-tier tests, and env-gated real-weight parity tests), 14
 `deepseek_v41`, 16 `formats`, 6 `glm5_next`, 6 `glm5_next_config`, 9 `glm5_next_ops`, 5
 `glm5_next_real`, 27 `mimo2`, 10 `minimaxm3`, 17 `muse_glimmer`, 13 `qwen4exp`], `loki-gguf` 101
 passed + 1 ignored helper [89 lib + 1 `simd_env` + 11 `split`], `loki-tokenizer` 16 [13 lib + 3

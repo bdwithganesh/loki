@@ -746,6 +746,11 @@ fn engine_options(max_materialize_bytes: Option<u64>) -> EngineOptions {
         moe_expert_format: MoeExpertFormat::Auto,
         moe_fast_path: MoeFastPath::Off,
         max_materialize_bytes,
+        offload_mode: loki_engine::OffloadMode::Auto,
+        ram_budget_mib: None,
+        moe_host_cache_mib: None,
+        moe_expert_dir: None,
+        prefetch_slots: 0,
     }
 }
 

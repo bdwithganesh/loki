@@ -255,6 +255,11 @@ pub fn load_engine(
             moe_expert_format: loki_engine::MoeExpertFormat::Auto,
             moe_fast_path: loki_engine::MoeFastPath::Auto,
             max_materialize_bytes: None,
+            offload_mode: loki_engine::OffloadMode::Auto,
+            ram_budget_mib: None,
+            moe_host_cache_mib: None,
+            moe_expert_dir: None,
+            prefetch_slots: 0,
         },
     )
 }
@@ -296,6 +301,11 @@ mod tests {
             moe_expert_format: loki_engine::MoeExpertFormat::Auto,
             moe_fast_path: loki_engine::MoeFastPath::Auto,
             max_materialize_bytes: None,
+            offload_mode: loki_engine::OffloadMode::Auto,
+            ram_budget_mib: None,
+            moe_host_cache_mib: None,
+            moe_expert_dir: None,
+            prefetch_slots: 0,
         })
     }
 
@@ -594,6 +604,11 @@ mod tests {
             moe_expert_format: loki_engine::MoeExpertFormat::Auto,
             moe_fast_path: loki_engine::MoeFastPath::Auto,
             max_materialize_bytes: None,
+            offload_mode: loki_engine::OffloadMode::Auto,
+            ram_budget_mib: None,
+            moe_host_cache_mib: None,
+            moe_expert_dir: None,
+            prefetch_slots: 0,
         }
     }
 
@@ -632,6 +647,11 @@ mod tests {
             moe_expert_format: loki_engine::MoeExpertFormat::Auto,
             moe_fast_path: loki_engine::MoeFastPath::Auto,
             max_materialize_bytes: None,
+            offload_mode: loki_engine::OffloadMode::Auto,
+            ram_budget_mib: None,
+            moe_host_cache_mib: None,
+            moe_expert_dir: None,
+            prefetch_slots: 0,
         };
         let engine = Engine::load(&model, options).unwrap();
         let cfg = ServerConfig {
@@ -791,6 +811,11 @@ mod tests {
             moe_expert_format: loki_engine::MoeExpertFormat::Auto,
             moe_fast_path: loki_engine::MoeFastPath::Auto,
             max_materialize_bytes: None,
+            offload_mode: loki_engine::OffloadMode::Auto,
+            ram_budget_mib: None,
+            moe_host_cache_mib: None,
+            moe_expert_dir: None,
+            prefetch_slots: 0,
         };
         let cpu_engine = Engine::load(&model, cpu_options).unwrap();
         let cpu_cfg = ServerConfig {
@@ -829,6 +854,16 @@ mod tests {
         assert_eq!(v["moe_fast_path"], "auto");
         assert_eq!(v["format"], "gguf");
         assert_eq!(v["warnings"], serde_json::json!([]));
+        assert_eq!(
+            v["offload"]["resolved_mode"], "cpu",
+            "/props must expose the unified offload plan"
+        );
+        assert!(v["offload"]["estimate"]["tokens_per_sec_upper"].is_number());
+        assert!(v["offload"]["active_bytes_per_token"].is_number());
+        assert!(
+            v.get("offload_runtime").is_none(),
+            "/props must omit offload_runtime when no host/disk expert tier is active"
+        );
 
         // Paged GPU engine: /props includes kv_paging counters. Skips cleanly
         // when no GPU adapter is available.
@@ -855,6 +890,11 @@ mod tests {
             moe_expert_format: loki_engine::MoeExpertFormat::Auto,
             moe_fast_path: loki_engine::MoeFastPath::Auto,
             max_materialize_bytes: None,
+            offload_mode: loki_engine::OffloadMode::Auto,
+            ram_budget_mib: None,
+            moe_host_cache_mib: None,
+            moe_expert_dir: None,
+            prefetch_slots: 0,
         };
         match Engine::load(&model, gpu_options) {
             Ok(gpu_engine) => {
@@ -1123,6 +1163,7 @@ mod tests {
             moe_expert_format: loki_engine::MoeExpertFormat::Auto,
             moe_fast_path: loki_engine::MoeFastPath::Auto,
             max_materialize_bytes: None,
+            ..EngineOptions::default()
         };
         let cpu_engine = Engine::load(&model, cpu_options).unwrap();
         let cpu_state = AppState::new(ServerConfig {
@@ -1173,6 +1214,7 @@ mod tests {
             moe_expert_format: loki_engine::MoeExpertFormat::Auto,
             moe_fast_path: loki_engine::MoeFastPath::Auto,
             max_materialize_bytes: None,
+            ..EngineOptions::default()
         };
         match Engine::load(&model, child_options) {
             Ok(engine) => {
@@ -1418,6 +1460,11 @@ mod tests {
             moe_expert_format: loki_engine::MoeExpertFormat::Auto,
             moe_fast_path: loki_engine::MoeFastPath::Auto,
             max_materialize_bytes: None,
+            offload_mode: loki_engine::OffloadMode::Auto,
+            ram_budget_mib: None,
+            moe_host_cache_mib: None,
+            moe_expert_dir: None,
+            prefetch_slots: 0,
         };
 
         // CPU MoE engine: /props has no moe_cache (and no kv_paging).
@@ -1435,6 +1482,11 @@ mod tests {
             moe_expert_format: loki_engine::MoeExpertFormat::Auto,
             moe_fast_path: loki_engine::MoeFastPath::Auto,
             max_materialize_bytes: None,
+            offload_mode: loki_engine::OffloadMode::Auto,
+            ram_budget_mib: None,
+            moe_host_cache_mib: None,
+            moe_expert_dir: None,
+            prefetch_slots: 0,
             ..config_for_test(&model, Device::Cpu)
         };
         let cpu_state = AppState::new(cpu_cfg);
@@ -1490,6 +1542,11 @@ mod tests {
                     moe_expert_format: loki_engine::MoeExpertFormat::Auto,
                     moe_fast_path: loki_engine::MoeFastPath::Auto,
                     max_materialize_bytes: None,
+                    offload_mode: loki_engine::OffloadMode::Auto,
+                    ram_budget_mib: None,
+                    moe_host_cache_mib: None,
+                    moe_expert_dir: None,
+                    prefetch_slots: 0,
                     ..config_for_test(&model, Device::Gpu)
                 };
                 let gpu_state = AppState::new(gpu_cfg);
@@ -1575,6 +1632,11 @@ mod tests {
                     moe_expert_format: loki_engine::MoeExpertFormat::Auto,
                     moe_fast_path: loki_engine::MoeFastPath::Auto,
                     max_materialize_bytes: None,
+                    offload_mode: loki_engine::OffloadMode::Auto,
+                    ram_budget_mib: None,
+                    moe_host_cache_mib: None,
+                    moe_expert_dir: None,
+                    prefetch_slots: 0,
                     ..config_for_test(&model, Device::Gpu)
                 };
                 let partial_state = AppState::new(partial_cfg);
@@ -1671,6 +1733,11 @@ mod tests {
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: loki_engine::MoeFastPath::Auto,
             max_materialize_bytes: None,
+            offload_mode: loki_engine::OffloadMode::Auto,
+            ram_budget_mib: None,
+            moe_host_cache_mib: None,
+            moe_expert_dir: None,
+            prefetch_slots: 0,
         };
         let engine = Engine::load(&model, options).expect("raw MoE engine load");
         let stats = engine
@@ -1692,6 +1759,11 @@ mod tests {
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: loki_engine::MoeFastPath::Auto,
             max_materialize_bytes: None,
+            offload_mode: loki_engine::OffloadMode::Auto,
+            ram_budget_mib: None,
+            moe_host_cache_mib: None,
+            moe_expert_dir: None,
+            prefetch_slots: 0,
             ..config_for_test(&model, Device::Gpu)
         };
         let state = AppState::new(cfg);

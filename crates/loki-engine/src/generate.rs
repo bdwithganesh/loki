@@ -55,6 +55,7 @@ use crate::muse_glimmer::gpu::{
     MuseGlimmerGpuRunner, MuseGlimmerHybridRunner, DEFAULT_MUSE_VRAM_BUDGET_MIB,
 };
 use crate::muse_glimmer::runner::MuseGlimmerRunner;
+use crate::offload::{geometry_from_gguf, plan_offload, OffloadMode, OffloadPolicy, TierPlan};
 use crate::planner::{plan_gpu_layers, DEFAULT_VRAM_BUDGET_MIB, MIB};
 use crate::qwen4exp::config::{Qwen4ExpConfig, ARCH as QWEN4EXP_ARCH, MAX_QWEN4_EXPERT_CACHE_MIB};
 #[cfg(feature = "gpu")]
@@ -187,6 +188,23 @@ pub struct EngineOptions {
     /// expert stacking from Hugging Face SafeTensors checkpoints). `None`
     /// uses `loki_formats::DEFAULT_MAX_MATERIALIZE_BYTES` (16 GiB).
     pub max_materialize_bytes: Option<u64>,
+    /// Unified offload tiering mode (`--offload-mode`). `Auto` (default) keeps
+    /// the existing device/layer behavior and only enables the host/disk expert
+    /// tier when explicitly budgeted/configured.
+    pub offload_mode: OffloadMode,
+    /// General host RAM tier budget in MiB (`--ram-budget-mib`).
+    pub ram_budget_mib: Option<u64>,
+    /// Host RAM LRU routed-expert cache budget in MiB for standard
+    /// llama-family MoE models (`--moe-host-cache-mib`;
+    /// `LOKI_MOE_HOST_CACHE_MIB`; `Some(0)` disables the cache; overrides
+    /// `ram_budget_mib` for the expert tier). MiMo2's GPU host heap tier uses
+    /// [`EngineOptions::host_expert_cache_mib`] instead.
+    pub moe_host_cache_mib: Option<u64>,
+    /// Directory for the on-disk MoE expert record pack (`--moe-expert-dir`).
+    pub moe_expert_dir: Option<PathBuf>,
+    /// Prefetch ring depth for disk expert streaming (`--prefetch-slots`,
+    /// `0` = default 2; allowed 2..=4).
+    pub prefetch_slots: u32,
 }
 
 impl Default for EngineOptions {
@@ -213,6 +231,11 @@ impl Default for EngineOptions {
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Auto,
             max_materialize_bytes: None,
+            offload_mode: OffloadMode::Auto,
+            ram_budget_mib: None,
+            moe_host_cache_mib: None,
+            moe_expert_dir: None,
+            prefetch_slots: 0,
         }
     }
 }
@@ -1045,6 +1068,18 @@ impl RunnerBackend {
         }
     }
 
+    /// Number of transformer layers resident on the GPU in this backend.
+    fn gpu_layers(&self, total_layers: usize) -> usize {
+        match self {
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Gpu(g) => g.num_layers(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Hybrid(h) => h.gpu.num_layers(),
+            RunnerBackend::Cpu(_) => 0,
+            _ => total_layers,
+        }
+    }
+
     #[cfg(feature = "gpu")]
     fn paging_shared(&self) -> Option<Arc<crate::gpu::GpuShared>> {
         match self {
@@ -1378,6 +1413,10 @@ pub struct ModelInfo {
     /// output head, materialization fallbacks).
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Unified tiered-offload plan: budgets, active-byte route split and
+    /// bandwidth roofline estimates. `None` only if planning was unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offload: Option<TierPlan>,
 }
 
 struct SlotPool {
@@ -2030,6 +2069,8 @@ struct Inner {
     paging: Option<Arc<crate::gpu::GpuShared>>,
     #[cfg(feature = "gpu")]
     moe_shared: Option<Arc<crate::gpu::GpuShared>>,
+    /// Shared host-RAM/disk routed-expert tier, if enabled.
+    offload_tier: Option<Arc<crate::expert_tier::ExpertTier>>,
 }
 
 /// Thread-safe handle to a loaded model. Generation requests are serialized.
@@ -2081,20 +2122,64 @@ struct WeightStats {
     quantization: Vec<String>,
 }
 
+/// Deferred construction parameters for the standard-MoE host/disk expert
+/// tier. The tier (and any first-use pack build) is created lazily only when a
+/// CPU or hybrid prefix runner is actually constructed, after backend
+/// validation/GPU initialization.
+#[derive(Clone, Debug)]
+struct ExpertTierSpec {
+    host_cache_bytes: u64,
+    disk_dir: Option<PathBuf>,
+    prefetch_slots: u32,
+}
+
+fn build_expert_tier(
+    gguf: &Arc<GgufFile>,
+    config: &ModelConfig,
+    spec: Option<&ExpertTierSpec>,
+    tier_out: &mut Option<Arc<crate::expert_tier::ExpertTier>>,
+) -> Result<Option<Arc<crate::expert_tier::ExpertTier>>, EngineError> {
+    let Some(spec) = spec else {
+        return Ok(tier_out.clone());
+    };
+    if !config.is_moe() {
+        return Ok(tier_out.clone());
+    }
+    if spec.host_cache_bytes == 0 && spec.disk_dir.is_none() {
+        return Ok(tier_out.clone());
+    }
+    if tier_out.is_none() {
+        let tier = crate::expert_tier::ExpertTier::new(
+            Arc::clone(gguf),
+            config,
+            spec.host_cache_bytes,
+            spec.disk_dir.as_deref(),
+            spec.prefetch_slots,
+        )?;
+        *tier_out = Some(Arc::new(tier));
+    }
+    Ok(tier_out.clone())
+}
+
 fn cpu_backends(
     gguf: &Arc<GgufFile>,
     config: &ModelConfig,
     capacity: usize,
     slots: usize,
     kv_type: KvCacheType,
+    tier_spec: Option<&ExpertTierSpec>,
+    tier_out: &mut Option<Arc<crate::expert_tier::ExpertTier>>,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
+    let expert_tier = build_expert_tier(gguf, config, tier_spec, tier_out)?;
     let mut runners = Vec::with_capacity(slots);
     for _ in 0..slots {
-        runners.push(RunnerBackend::Cpu(Runner::new(
+        runners.push(RunnerBackend::Cpu(Runner::new_with_expert_tier(
             Arc::clone(gguf),
             config.clone(),
             capacity,
             kv_type,
+            config.n_layer,
+            expert_tier.clone(),
         )?));
     }
     let label = if kv_type == KvCacheType::Int8 {
@@ -2132,6 +2217,8 @@ fn load_gpu_backends(
     moe_expert_format: MoeExpertFormat,
     moe_storage: Option<crate::moe_cache::ExpertStorageMode>,
     moe_fast_path: MoeFastPath,
+    tier_spec: Option<&ExpertTierSpec>,
+    tier_out: &mut Option<Arc<crate::expert_tier::ExpertTier>>,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let total_layers = config.n_layer;
     let count = match gpu_layers {
@@ -2139,7 +2226,7 @@ fn load_gpu_backends(
         GpuLayers::Fixed(n) => n.min(total_layers),
     };
     if count == 0 {
-        return cpu_backends(gguf, config, capacity, slots, kv_type);
+        return cpu_backends(gguf, config, capacity, slots, kv_type, tier_spec, tier_out);
     }
     let mut moe_cache_bytes = 0u64;
     let mut moe_storage = moe_storage;
@@ -2228,14 +2315,19 @@ fn load_gpu_backends(
         )
         .and_then(|(gpu_runners, label)| {
             let cpu_layers = total_layers - count;
+            // Only now that the GPU suffix initialized successfully (and a CPU
+            // prefix actually exists) build the expert tier / first-use pack.
+            let expert_tier = build_expert_tier(gguf, config, tier_spec, tier_out)
+                .map_err(|e| e.to_string())?;
             let mut backends = Vec::with_capacity(gpu_runners.len());
             for gpu in gpu_runners {
-                let cpu = Runner::new_with_kv_layers(
+                let cpu = Runner::new_with_expert_tier(
                     Arc::clone(gguf),
                     config.clone(),
                     capacity,
                     kv_type,
                     cpu_layers,
+                    expert_tier.clone(),
                 )
                 .map_err(|e| e.to_string())?;
                 backends.push(RunnerBackend::Hybrid(HybridRunner::new(cpu, gpu)));
@@ -2284,6 +2376,8 @@ fn load_gpu_backends(
     _moe_expert_format: MoeExpertFormat,
     _moe_storage: Option<crate::moe_cache::ExpertStorageMode>,
     _moe_fast_path: MoeFastPath,
+    _tier_spec: Option<&ExpertTierSpec>,
+    _tier_out: &mut Option<Arc<crate::expert_tier::ExpertTier>>,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     if paging.is_some() {
         return Err(EngineError::KvPaging(
@@ -3367,6 +3461,8 @@ fn load_backends(
     mimo2_prefill_chunk: Option<usize>,
     moe_expert_format: MoeExpertFormat,
     moe_fast_path: MoeFastPath,
+    tier_spec: Option<&ExpertTierSpec>,
+    tier_out: &mut Option<Arc<crate::expert_tier::ExpertTier>>,
 ) -> Result<(Vec<RunnerBackend>, String), EngineError> {
     let slots = slots.max(1);
     if gguf.architecture() == Some(MIMO2_ARCH) {
@@ -3426,7 +3522,7 @@ fn load_backends(
                 "KV paging requires the GPU backend; CPU KV paging is not implemented".to_string(),
             ));
         }
-        return cpu_backends(gguf, config, capacity, slots, kv_type);
+        return cpu_backends(gguf, config, capacity, slots, kv_type, tier_spec, tier_out);
     }
     // Resolve `auto` before initializing the GPU so the plan is deterministic
     // and `Device::Gpu` can report a clear error when nothing fits.
@@ -3448,7 +3544,8 @@ fn load_backends(
                             "GPU MoE execution is disabled by --moe-expert-cache-mib 0; use --device cpu, --gpu-layers 0, or a positive cache budget".to_string(),
                         ));
                     }
-                    let (runners, _) = cpu_backends(gguf, config, capacity, slots, kv_type)?;
+                    let (runners, _) =
+                        cpu_backends(gguf, config, capacity, slots, kv_type, tier_spec, tier_out)?;
                     return Ok((
                         runners,
                         format!(
@@ -3495,7 +3592,8 @@ fn load_backends(
                         p.summary()
                     )));
                 }
-                let (runners, _) = cpu_backends(gguf, config, capacity, slots, kv_type)?;
+                let (runners, _) =
+                    cpu_backends(gguf, config, capacity, slots, kv_type, tier_spec, tier_out)?;
                 let next = p
                     .next_total_bytes
                     .map(|b| format!("{:.1} MiB", b as f64 / MIB as f64))
@@ -3536,7 +3634,8 @@ fn load_backends(
                         "GPU MoE execution is disabled by --moe-expert-cache-mib 0; use --device cpu, --gpu-layers 0, or a positive cache budget".to_string(),
                     ));
                 }
-                let (runners, _) = cpu_backends(gguf, config, capacity, slots, kv_type)?;
+                let (runners, _) =
+                    cpu_backends(gguf, config, capacity, slots, kv_type, tier_spec, tier_out)?;
                 return Ok((
                     runners,
                     format!(
@@ -3571,7 +3670,7 @@ fn load_backends(
         }
     }
     match device {
-        Device::Cpu => cpu_backends(gguf, config, capacity, slots, kv_type),
+        Device::Cpu => cpu_backends(gguf, config, capacity, slots, kv_type, tier_spec, tier_out),
         Device::Gpu => load_gpu_backends(
             gguf,
             config,
@@ -3590,6 +3689,8 @@ fn load_backends(
             moe_expert_format,
             planned_moe_storage,
             moe_fast_path,
+            tier_spec,
+            tier_out,
         ),
         Device::Auto => {
             match load_gpu_backends(
@@ -3610,13 +3711,32 @@ fn load_backends(
                 moe_expert_format,
                 planned_moe_storage,
                 moe_fast_path,
+                tier_spec,
+                tier_out,
             ) {
                 Ok(gpu) => Ok(gpu),
                 Err(e) if paging.is_some() => Err(e),
-                Err(_) => cpu_backends(gguf, config, capacity, slots, kv_type),
+                Err(_) => cpu_backends(gguf, config, capacity, slots, kv_type, tier_spec, tier_out),
             }
         }
     }
+}
+
+/// Actual GPU MoE pool/upload-ring residency of the loaded standard backend.
+#[cfg(feature = "gpu")]
+fn runner_moe_residency(runners: &[RunnerBackend]) -> Option<crate::offload::MoeGpuResidency> {
+    let shared = runners.first()?.moe_shared()?;
+    let stats = shared.moe_cache_stats()?;
+    let slot_bytes = stats.slot_bytes.unwrap_or(0);
+    Some(crate::offload::MoeGpuResidency {
+        pool_bytes: u64::from(stats.slots).saturating_mul(slot_bytes),
+        upload_ring_bytes: stats.upload_ring_bytes.unwrap_or(0),
+    })
+}
+
+#[cfg(not(feature = "gpu"))]
+fn runner_moe_residency(_runners: &[RunnerBackend]) -> Option<crate::offload::MoeGpuResidency> {
+    None
 }
 
 fn collect_weight_stats(gguf: &GgufFile) -> WeightStats {
@@ -4514,7 +4634,7 @@ impl Engine {
     /// For every other architecture the extras are ignored.
     pub fn load_with_engram(
         path: impl AsRef<Path>,
-        options: EngineOptions,
+        mut options: EngineOptions,
         extras: &DeepSeekLoadExtras,
     ) -> Result<Self, EngineError> {
         let path = path.as_ref();
@@ -4777,8 +4897,293 @@ impl Engine {
         let stats = collect_weight_stats(&gguf);
         let chat_template = extract_template(&gguf);
         let max_slots = options.max_slots.max(1);
+        // Unified tiered-offload policy: validate budgets/mode, produce the
+        // ModelInfo plan, and resolve runtime overrides + optional host/disk
+        // expert tier for standard llama-family models.
+        let mut offload_plan: Option<TierPlan> = None;
+        let mut offload_tier: Option<Arc<crate::expert_tier::ExpertTier>> = None;
+        let mut offload_geom: Option<crate::offload::TierGeometry> = None;
+        let mut tier_spec: Option<ExpertTierSpec> = None;
+        {
+            let explicit_policy = options.offload_mode != OffloadMode::Auto
+                || options.ram_budget_mib.is_some()
+                || options.moe_host_cache_mib.is_some()
+                || options.moe_expert_dir.is_some()
+                || options.prefetch_slots != 0;
+            let special_arch =
+                qwen4exp || muse_glimmer || minimaxm3 || mimo2 || glm5_next || deepseek_v41;
+            if special_arch {
+                if explicit_policy {
+                    return Err(EngineError::UnsupportedFeature(
+                        "fullstack offload flags (--offload-mode/--ram-budget-mib/--moe-host-cache-mib/--moe-expert-dir/--prefetch-slots) are implemented for standard llama/qwen2/qwen3/qwen3moe/mixtral models only; this architecture has dedicated backend options".into(),
+                    ));
+                }
+                if let Ok(geom) = geometry_from_gguf(
+                    &gguf,
+                    &config,
+                    capacity,
+                    max_slots,
+                    options.kv_type,
+                    options.gpu_weights,
+                ) {
+                    if let Ok(mut plan) = plan_offload(&geom, &OffloadPolicy::default()) {
+                        plan.executed = false;
+                        plan.notes.push(
+                            "advisory geometry/roofline plan only: dedicated backend does not execute the standard offload policy"
+                                .to_string(),
+                        );
+                        offload_plan = Some(plan);
+                    }
+                }
+            } else {
+                if options.offload_mode == OffloadMode::GpuDisk && config.is_moe() {
+                    return Err(EngineError::UnsupportedFeature(
+                        "GPU+disk MoE expert streaming is not implemented on the GPU MoE engine; use --offload-mode cpu-disk with --moe-expert-dir (AVX-512 CPU + NVMe expert tier) or dense --kv-page-dir paged KV".into(),
+                    ));
+                }
+                if options.moe_expert_dir.is_some() && !config.is_moe() {
+                    return Err(EngineError::Inference(
+                        "--moe-expert-dir requires an MoE model with routed experts; dense models use the mmap page cache for CPU and --kv-page-dir for GPU paged KV".into(),
+                    ));
+                }
+                if options.moe_host_cache_mib.is_some() && !config.is_moe() {
+                    return Err(EngineError::Inference(
+                        "--moe-host-cache-mib requires an MoE model with routed experts; use --ram-budget-mib for dense host-tier planning".into(),
+                    ));
+                }
+                if options.ram_budget_mib == Some(0) {
+                    return Err(EngineError::Inference(
+                        "RAM budget must be positive (got 0 MiB); omit --ram-budget-mib to disable it".into(),
+                    ));
+                }
+                let host_mib = options.moe_host_cache_mib.or(options.ram_budget_mib);
+                if let Some(m) = host_mib {
+                    crate::host_cache::host_budget_bytes_from_mib(m)
+                        .map_err(|e| EngineError::Inference(e.to_string()))?;
+                }
+                let mut policy = OffloadPolicy {
+                    mode: options.offload_mode,
+                    vram_budget_mib: options.vram_budget_mib,
+                    ram_budget_mib: options.ram_budget_mib,
+                    moe_host_cache_mib: options.moe_host_cache_mib,
+                    disk_dir: options.moe_expert_dir.clone(),
+                    prefetch_slots: options.prefetch_slots,
+                    paged_kv: paging.is_some(),
+                };
+                let prefetch_slots = policy
+                    .resolved_prefetch_slots()
+                    .map_err(|e| EngineError::Inference(e.to_string()))?;
+                if policy.mode == OffloadMode::Auto
+                    && options.device == Device::Cpu
+                    && explicit_policy
+                {
+                    policy.mode = if config.is_moe() && options.moe_expert_dir.is_some() {
+                        OffloadMode::CpuDisk
+                    } else {
+                        OffloadMode::Cpu
+                    };
+                } else if policy.mode == OffloadMode::Auto
+                    && (options.device == Device::Cpu || options.gpu_layers == GpuLayers::Fixed(0))
+                {
+                    policy.mode = OffloadMode::Cpu;
+                }
+                let geom = geometry_from_gguf(
+                    &gguf,
+                    &config,
+                    capacity,
+                    max_slots,
+                    options.kv_type,
+                    options.gpu_weights,
+                )
+                .map_err(|e| EngineError::Inference(e.to_string()))?;
+                offload_geom = Some(geom.clone());
+                let mut plan = match plan_offload(&geom, &policy) {
+                    Ok(p) => p,
+                    Err(e)
+                        if !explicit_policy
+                            && (options.device == Device::Cpu
+                                || options.gpu_layers == GpuLayers::Fixed(0)) =>
+                    {
+                        plan_offload(
+                            &geom,
+                            &OffloadPolicy {
+                                mode: OffloadMode::Cpu,
+                                ..OffloadPolicy::default()
+                            },
+                        )
+                        .map_err(|e2| {
+                            EngineError::Inference(format!(
+                                "offload planner failed: {e}; CPU fallback: {e2}"
+                            ))
+                        })?
+                    }
+                    Err(e) => return Err(EngineError::Inference(e.to_string())),
+                };
+                plan.requested_mode = options.offload_mode;
+                let mut override_gpu_layers: Option<GpuLayers> = None;
+                let mut force_cpu = false;
+                match options.offload_mode {
+                    OffloadMode::Auto => {
+                        if explicit_policy {
+                            match plan.resolved_mode {
+                                OffloadMode::CpuDisk | OffloadMode::Cpu => {
+                                    if options.device == Device::Gpu {
+                                        return Err(EngineError::Inference(format!(
+                                            "offload plan resolved to {} but --device gpu was requested; pass a GPU mode or --device cpu/auto",
+                                            plan.resolved_mode
+                                        )));
+                                    }
+                                    force_cpu = true;
+                                    override_gpu_layers = Some(GpuLayers::Fixed(0));
+                                }
+                                OffloadMode::GpuRam | OffloadMode::CpuGpu => {
+                                    if options.device == Device::Cpu {
+                                        return Err(EngineError::Inference(
+                                            "--device cpu conflicts with the GPU offload plan; pass --offload-mode cpu/cpu+disk or raise the CPU path".into(),
+                                        ));
+                                    }
+                                    override_gpu_layers = Some(if config.is_moe() {
+                                        GpuLayers::Auto
+                                    } else if plan.resolved_mode == OffloadMode::GpuRam {
+                                        GpuLayers::Fixed(plan.n_gpu_layers)
+                                    } else {
+                                        GpuLayers::Auto
+                                    });
+                                }
+                                OffloadMode::GpuDisk if paging.is_some() => {
+                                    if options.device == Device::Cpu {
+                                        return Err(EngineError::Inference(
+                                            "--device cpu conflicts with the GPU+disk paged-KV plan".into(),
+                                        ));
+                                    }
+                                    override_gpu_layers = Some(GpuLayers::All);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    OffloadMode::Cpu | OffloadMode::CpuDisk => {
+                        if options.device == Device::Gpu {
+                            return Err(EngineError::Inference(format!(
+                                "offload mode {} conflicts with --device gpu; use --device auto/cpu or a GPU mode",
+                                options.offload_mode
+                            )));
+                        }
+                        force_cpu = true;
+                        override_gpu_layers = Some(GpuLayers::Fixed(0));
+                    }
+                    OffloadMode::CpuGpu => {
+                        if options.device == Device::Cpu {
+                            return Err(EngineError::Inference(
+                                "offload mode cpu+gpu conflicts with --device cpu; use --device auto/gpu".into(),
+                            ));
+                        }
+                        override_gpu_layers = Some(match options.gpu_layers {
+                            GpuLayers::Fixed(0) => {
+                                return Err(EngineError::Inference(
+                                    "offload mode cpu+gpu conflicts with --gpu-layers 0; pass --gpu-layers N (1..n_layer) or auto".into(),
+                                ))
+                            }
+                            GpuLayers::Fixed(n) => GpuLayers::Fixed(n.min(config.n_layer)),
+                            _ => GpuLayers::Auto,
+                        });
+                    }
+                    OffloadMode::GpuRam => {
+                        if options.device == Device::Cpu {
+                            return Err(EngineError::Inference(
+                                "offload mode gpu+ram conflicts with --device cpu; use --device auto/gpu".into(),
+                            ));
+                        }
+                        if options.gpu_layers == GpuLayers::Fixed(0) {
+                            return Err(EngineError::Inference(
+                                "offload mode gpu+ram conflicts with --gpu-layers 0".into(),
+                            ));
+                        }
+                        // MoE GPU modes defer the exact layer count to the
+                        // existing cache-aware GPU MoE planner; dense mode
+                        // honours the host-RAM-budget-checked suffix.
+                        override_gpu_layers = Some(match options.gpu_layers {
+                            GpuLayers::Fixed(n) if n > 0 => GpuLayers::Fixed(n.min(config.n_layer)),
+                            _ if config.is_moe() => GpuLayers::Auto,
+                            _ => GpuLayers::Fixed(plan.n_gpu_layers),
+                        });
+                    }
+                    OffloadMode::Gpu => {
+                        if options.device == Device::Cpu {
+                            return Err(EngineError::Inference(
+                                "offload mode gpu conflicts with --device cpu".into(),
+                            ));
+                        }
+                        if options.gpu_layers == GpuLayers::Fixed(0) {
+                            return Err(EngineError::Inference(
+                                "offload mode gpu conflicts with --gpu-layers 0".into(),
+                            ));
+                        }
+                        if options.moe_expert_dir.is_some() || options.moe_host_cache_mib.is_some()
+                        {
+                            return Err(EngineError::Inference(
+                                "GPU-only offload does not consume --moe-expert-dir/--moe-host-cache-mib; use --offload-mode cpu-disk, cpu+gpu, or gpu+ram (or omit the flag)".into(),
+                            ));
+                        }
+                        override_gpu_layers = Some(GpuLayers::All);
+                    }
+                    OffloadMode::GpuDisk => {
+                        if options.device == Device::Cpu {
+                            return Err(EngineError::Inference(
+                                "offload mode gpu+disk conflicts with --device cpu".into(),
+                            ));
+                        }
+                        if config.is_moe() {
+                            return Err(EngineError::UnsupportedFeature(
+                                "GPU+disk MoE expert streaming is not implemented on the GPU MoE engine; use --offload-mode cpu-disk with --moe-expert-dir (AVX-512 CPU + NVMe expert tier) or dense --kv-page-dir paged KV".into(),
+                            ));
+                        }
+                        if options.gpu_layers == GpuLayers::Fixed(0) {
+                            return Err(EngineError::Inference(
+                                "offload mode gpu+disk conflicts with --gpu-layers 0".into(),
+                            ));
+                        }
+                        if paging.is_none() {
+                            return Err(EngineError::Inference(
+                                "gpu+disk requires --kv-page-dir for dense paged KV".into(),
+                            ));
+                        }
+                        override_gpu_layers = Some(GpuLayers::All);
+                    }
+                }
+                if let Some(gl) = override_gpu_layers {
+                    options.gpu_layers = gl;
+                }
+                if force_cpu {
+                    options.device = Device::Cpu;
+                }
+                let host_cache_bytes = match host_mib {
+                    Some(m) => crate::host_cache::host_budget_bytes_from_mib(m)
+                        .map_err(|e| EngineError::Inference(e.to_string()))?,
+                    None => 0,
+                };
+                if config.is_moe()
+                    && (options.moe_expert_dir.is_some() || host_mib.unwrap_or(0) > 0)
+                    && !matches!(
+                        options.offload_mode,
+                        OffloadMode::Gpu | OffloadMode::GpuDisk
+                    )
+                {
+                    // Tier construction (and any first-use pack build) is
+                    // deferred until a CPU/hybrid prefix runner is actually
+                    // constructed inside load_backends after backend
+                    // validation/GPU initialization.
+                    tier_spec = Some(ExpertTierSpec {
+                        host_cache_bytes,
+                        disk_dir: options.moe_expert_dir.clone(),
+                        prefetch_slots,
+                    });
+                }
+                offload_plan = Some(plan);
+            }
+        }
         let mut deepseek_runtime: Option<DeepSeekRuntime> = None;
-        let (runners, backend_label) = if deepseek_v41 {
+        let (runners, mut backend_label) = if deepseek_v41 {
             let dcfg = deepseek_cfg.as_ref().expect("deepseek config built above");
             let companion = if !extras.no_engram && dcfg.table_attached {
                 opened_companion.as_ref()
@@ -4807,8 +5212,45 @@ impl Engine {
                 options.mimo2_prefill_chunk,
                 options.moe_expert_format,
                 options.moe_fast_path,
+                tier_spec.as_ref(),
+                &mut offload_tier,
             )?
         };
+        // Reconcile the analytic plan with the backend that actually loaded
+        // (actual GPU layer count, actual MoE pool/upload-ring residency, CPU
+        // fallback when Device::Auto finds no GPU adapter).
+        if let (Some(plan), Some(geom)) = (offload_plan.take(), offload_geom.as_ref()) {
+            let actual_gpu_layers = runners
+                .first()
+                .map(|r| r.gpu_layers(config.n_layer))
+                .unwrap_or(0);
+            let moe_residency = runner_moe_residency(&runners);
+            let reconciled = crate::offload::reconcile_plan_with_backend(
+                geom,
+                &plan,
+                actual_gpu_layers,
+                moe_residency,
+                options.moe_expert_dir.is_some(),
+                paging.is_some(),
+            );
+            offload_plan = Some(reconciled);
+        }
+        if let (Some(tier), Some(plan)) = (&offload_tier, &offload_plan) {
+            let st = tier.stats();
+            backend_label.push_str(&format!(
+                ", offload tier {} (host expert cache {} MiB budget, {} entries / {} used; disk expert tier {}{})",
+                plan.resolved_mode,
+                st.host.budget_bytes / MIB,
+                st.host.entries,
+                st.host.used_bytes,
+                if st.disk_enabled { "on" } else { "off" },
+                if st.pack_built_this_load {
+                    ", pack built on this load"
+                } else {
+                    ""
+                }
+            ));
+        }
         if let (Some(summary), Some(runtime)) =
             (deepseek_summary.as_mut(), deepseek_runtime.as_ref())
         {
@@ -4932,6 +5374,7 @@ impl Engine {
             deepseek_v41: deepseek_summary,
             format: format_label,
             warnings,
+            offload: offload_plan.clone(),
         };
         let slots: Vec<Arc<Mutex<RunnerBackend>>> = runners
             .into_iter()
@@ -5044,6 +5487,7 @@ impl Engine {
             paging: paging_shared,
             #[cfg(feature = "gpu")]
             moe_shared,
+            offload_tier,
         };
         let engine = Self {
             inner: Arc::new(inner),
@@ -5152,6 +5596,17 @@ impl Engine {
         {
             None
         }
+    }
+
+    /// Snapshot of the unified offload plan recorded at load time.
+    pub fn offload_plan(&self) -> Option<&TierPlan> {
+        self.inner.info.offload.as_ref()
+    }
+
+    /// Snapshot of the host-RAM/disk routed-expert tier counters, if the
+    /// standard CPU/hybrid MoE backend is using the tier.
+    pub fn expert_tier_stats(&self) -> Option<crate::ExpertTierStats> {
+        self.inner.offload_tier.as_ref().map(|t| t.stats())
     }
 
     /// Wait until every queued or in-flight background prompt-cache autosave
@@ -6668,6 +7123,11 @@ mod tests {
                 moe_expert_format: MoeExpertFormat::Auto,
                 moe_fast_path: MoeFastPath::Off,
                 max_materialize_bytes: None,
+                offload_mode: OffloadMode::Auto,
+                ram_budget_mib: None,
+                moe_host_cache_mib: None,
+                moe_expert_dir: None,
+                prefetch_slots: 0,
             },
         )
         .unwrap()
@@ -9061,6 +9521,11 @@ mod tests {
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Off,
             max_materialize_bytes: None,
+            offload_mode: OffloadMode::Auto,
+            ram_budget_mib: None,
+            moe_host_cache_mib: None,
+            moe_expert_dir: None,
+            prefetch_slots: 0,
         };
         let engine = match Engine::load(&model, options) {
             Ok(engine) => engine,
@@ -10135,6 +10600,11 @@ mod tests {
                 moe_expert_format: MoeExpertFormat::Auto,
                 moe_fast_path: MoeFastPath::Off,
                 max_materialize_bytes: None,
+                offload_mode: OffloadMode::Auto,
+                ram_budget_mib: None,
+                moe_host_cache_mib: None,
+                moe_expert_dir: None,
+                prefetch_slots: 0,
             };
             let err = match Engine::load(&model, options) {
                 Ok(_) => panic!("paging unexpectedly loaded for {device}/{gpu_layers}"),
@@ -10183,6 +10653,11 @@ mod tests {
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Off,
             max_materialize_bytes: None,
+            offload_mode: OffloadMode::Auto,
+            ram_budget_mib: None,
+            moe_host_cache_mib: None,
+            moe_expert_dir: None,
+            prefetch_slots: 0,
         };
         let engine = match Engine::load(&model, options) {
             Ok(engine) => engine,
@@ -10303,6 +10778,11 @@ mod tests {
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Off,
             max_materialize_bytes: None,
+            offload_mode: OffloadMode::Auto,
+            ram_budget_mib: None,
+            moe_host_cache_mib: None,
+            moe_expert_dir: None,
+            prefetch_slots: 0,
         };
         let err = match Engine::load(&model, options) {
             Ok(_) => panic!("--gpu-layers auto must be rejected with KV paging"),
@@ -10341,6 +10821,11 @@ mod tests {
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Off,
             max_materialize_bytes: None,
+            offload_mode: OffloadMode::Auto,
+            ram_budget_mib: None,
+            moe_host_cache_mib: None,
+            moe_expert_dir: None,
+            prefetch_slots: 0,
         };
         assert!(validate_paging_options(&fixed).unwrap().is_some());
         fixed.gpu_layers = GpuLayers::All;
@@ -10383,6 +10868,11 @@ mod tests {
             moe_expert_format: MoeExpertFormat::Auto,
             moe_fast_path: MoeFastPath::Off,
             max_materialize_bytes: None,
+            offload_mode: OffloadMode::Auto,
+            ram_budget_mib: None,
+            moe_host_cache_mib: None,
+            moe_expert_dir: None,
+            prefetch_slots: 0,
         }
     }
 
@@ -10765,6 +11255,309 @@ mod tests {
         assert_eq!(out_ext.tokens, out_fresh.tokens);
         assert_eq!(out_ext.tokens.len(), 3);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn moe_cpu_host_and_disk_expert_tiers_are_bit_exact() {
+        use crate::test_support::{write_tiny_moe_model, TinyMoeSpec};
+        use loki_gguf::GgmlType;
+        let spec = TinyMoeSpec::small("qwen3moe", GgmlType::F32);
+        let (model, _gguf, _cfg) = write_tiny_moe_model("offload-tier", &spec);
+        let mut base = moe_test_options(Device::Cpu, 1, false, GpuWeightFormat::F16);
+        base.gpu_layers = GpuLayers::Fixed(0);
+        let baseline = Engine::load(&model, base.clone()).unwrap();
+        let req = moe_request(vec![1, 2, 3, 4, 5, 6], 8);
+        let out0 = baseline.generate_text(&req).unwrap();
+        assert!(out0.tokens.len() >= 2);
+        let plan0 = baseline
+            .info()
+            .offload
+            .as_ref()
+            .expect("default offload plan must be recorded");
+        assert_eq!(plan0.resolved_mode, OffloadMode::Cpu);
+        assert_eq!(plan0.n_gpu_layers, 0);
+
+        // Host RAM LRU tier shared across two slots.
+        let mut host_opts = base.clone();
+        host_opts.max_slots = 2;
+        host_opts.offload_mode = OffloadMode::Cpu;
+        host_opts.moe_host_cache_mib = Some(16);
+        let host_engine = Engine::load(&model, host_opts).unwrap();
+        assert!(host_engine.info().backend.contains("offload tier cpu"));
+        let out1 = host_engine.generate_text(&req).unwrap();
+        assert_eq!(
+            out1.tokens, out0.tokens,
+            "host-tier decode must be bit-exact"
+        );
+        let plan1 = host_engine
+            .info()
+            .offload
+            .as_ref()
+            .expect("host tier offload plan");
+        assert!(plan1.executed);
+        assert_eq!(plan1.n_gpu_layers, 0);
+        assert_eq!(plan1.resolved_mode, OffloadMode::Cpu);
+        let st1 = host_engine.expert_tier_stats().expect("host tier stats");
+        assert!(st1.host_enabled && !st1.disk_enabled);
+        assert!(st1.host.budget_bytes == 16 * MIB);
+        assert!(st1.host.entries > 0, "host cache should hold experts");
+        assert_eq!(st1.host.misses > 0, true);
+        let out1b = host_engine.generate_text(&req).unwrap();
+        assert_eq!(out1b.tokens, out0.tokens);
+        let st1b = host_engine.expert_tier_stats().unwrap();
+        assert!(
+            st1b.host.hits > st1.host.hits,
+            "second request should reuse the shared host cache: {} vs {}",
+            st1b.host.hits,
+            st1.host.hits
+        );
+
+        // CPU+disk tier: build the pack, stream through a 3-slot ring with no
+        // host cache, stay bit-exact.
+        let dir = model.parent().unwrap().join("expert-pack");
+        let mut disk_opts = base.clone();
+        disk_opts.offload_mode = OffloadMode::CpuDisk;
+        disk_opts.moe_expert_dir = Some(dir.clone());
+        disk_opts.moe_host_cache_mib = Some(0);
+        disk_opts.prefetch_slots = 3;
+        let disk_engine = Engine::load(&model, disk_opts.clone()).unwrap();
+        assert!(disk_engine.info().backend.contains("offload tier cpu+disk"));
+        let out2 = disk_engine.generate_text(&req).unwrap();
+        assert_eq!(
+            out2.tokens, out0.tokens,
+            "disk-tier decode must be bit-exact"
+        );
+        let st2 = disk_engine.expert_tier_stats().expect("disk tier stats");
+        assert!(st2.disk_enabled && st2.pack_built_this_load);
+        assert_eq!(st2.prefetch.slots, 3);
+        assert!(st2.disk_records > 0 && st2.disk_bytes_read > 0);
+        assert_eq!(st2.host.entries, 0);
+        assert!(!st2.host_enabled);
+        let pack_path = dir.join(crate::EXPERT_PACK_FILE_NAME);
+        assert!(pack_path.exists(), "disk expert pack must be created");
+        assert_eq!(std::fs::metadata(&pack_path).unwrap().len(), st2.pack_bytes);
+        let plan2 = disk_engine.info().offload.as_ref().unwrap();
+        assert_eq!(plan2.resolved_mode, OffloadMode::CpuDisk);
+        assert_eq!(plan2.prefetch_slots, 3);
+        assert!(plan2.staging_bytes > 0 && plan2.disk_pack_bytes > 0);
+
+        // Reload the same pack with a host cache and 2-slot ring: no rebuild,
+        // bit-exact, and reads populate the RAM LRU.
+        let mut reuse_opts = disk_opts.clone();
+        reuse_opts.moe_host_cache_mib = Some(4);
+        reuse_opts.prefetch_slots = 2;
+        let reuse_engine = Engine::load(&model, reuse_opts).unwrap();
+        let out3 = reuse_engine.generate_text(&req).unwrap();
+        assert_eq!(out3.tokens, out0.tokens);
+        let out3b = reuse_engine.generate_text(&req).unwrap();
+        assert_eq!(out3b.tokens, out0.tokens);
+        let st3 = reuse_engine.expert_tier_stats().unwrap();
+        assert!(!st3.pack_built_this_load);
+        assert!(st3.host_enabled && st3.host.entries > 0);
+        assert!(
+            st3.host.hits > 0,
+            "second request should hit the host cache"
+        );
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
+    }
+
+    #[test]
+    fn offload_policy_validation_reports_clear_errors() {
+        use crate::test_support::{write_tiny_moe_model, TinyMoeSpec};
+        use loki_gguf::GgmlType;
+        let dense_model = temp_test_path("offload-dense-validation.gguf");
+        write_tiny_llama_model(&dense_model);
+        let dense_opts = EngineOptions {
+            context_size: Some(32),
+            device: Device::Cpu,
+            gpu_layers: GpuLayers::Fixed(0),
+            ..EngineOptions::default()
+        };
+        let load_err = |path: &Path, options: EngineOptions| -> String {
+            match Engine::load(path, options) {
+                Ok(_) => panic!("Engine::load unexpectedly succeeded"),
+                Err(e) => e.to_string(),
+            }
+        };
+        // CPU-disk dense (no expert pack) works as mmap demand paging.
+        let mut o = dense_opts.clone();
+        o.offload_mode = OffloadMode::CpuDisk;
+        let engine = Engine::load(&dense_model, o).unwrap();
+        let plan = engine.info().offload.as_ref().unwrap();
+        assert_eq!(plan.resolved_mode, OffloadMode::CpuDisk);
+        assert_eq!(plan.n_gpu_layers, 0);
+
+        let mut o = dense_opts.clone();
+        o.moe_expert_dir = Some(PathBuf::from("experts"));
+        let msg = load_err(&dense_model, o);
+        assert!(
+            msg.contains("--moe-expert-dir requires an MoE model"),
+            "{msg}"
+        );
+
+        let mut o = dense_opts.clone();
+        o.moe_host_cache_mib = Some(8);
+        let msg = load_err(&dense_model, o);
+        assert!(
+            msg.contains("--moe-host-cache-mib requires an MoE model"),
+            "{msg}"
+        );
+
+        let mut o = dense_opts.clone();
+        o.offload_mode = OffloadMode::Cpu;
+        o.device = Device::Gpu;
+        let msg = load_err(&dense_model, o);
+        assert!(msg.contains("conflicts with --device gpu"), "{msg}");
+
+        let mut o = dense_opts.clone();
+        o.offload_mode = OffloadMode::GpuDisk;
+        o.device = Device::Auto;
+        let msg = load_err(&dense_model, o);
+        assert!(msg.contains("requires --kv-page-dir"), "{msg}");
+
+        let mut o = dense_opts;
+        o.offload_mode = OffloadMode::CpuGpu;
+        o.device = Device::Cpu;
+        let msg = load_err(&dense_model, o);
+        assert!(msg.contains("conflicts with --device cpu"), "{msg}");
+
+        // Tiny MoE validation cases.
+        let spec = TinyMoeSpec::small("qwen3moe", GgmlType::F32);
+        let (moe_model, _gguf, _cfg) = write_tiny_moe_model("offload-validation", &spec);
+        let mut base = moe_test_options(Device::Auto, 1, false, GpuWeightFormat::F16);
+        base.gpu_layers = GpuLayers::Fixed(0);
+
+        let mut o = base.clone();
+        o.offload_mode = OffloadMode::Gpu;
+        o.vram_budget_mib = Some(1);
+        let msg = load_err(&moe_model, o);
+        assert!(msg.contains("impossible offload plan (gpu)"), "{msg}");
+        assert!(msg.contains("exceeding the VRAM budget"), "{msg}");
+
+        // MiMo2-only host cache flag is rejected on standard MoE models, while
+        // the standard --moe-host-cache-mib field is accepted.
+        let mut o = base.clone();
+        o.host_expert_cache_mib = Some(8);
+        let msg = load_err(&moe_model, o);
+        assert!(
+            msg.contains("only supported by the mimo2 GPU/hybrid backend"),
+            "{msg}"
+        );
+
+        let mut o = base.clone();
+        o.offload_mode = OffloadMode::CpuDisk;
+        let msg = load_err(&moe_model, o);
+        assert!(msg.contains("requires --moe-expert-dir"), "{msg}");
+
+        let mut o = base.clone();
+        o.offload_mode = OffloadMode::GpuRam;
+        let msg = load_err(&moe_model, o);
+        assert!(msg.contains("requires a positive host RAM budget"), "{msg}");
+
+        let mut o = base.clone();
+        o.offload_mode = OffloadMode::Gpu;
+        let msg = load_err(&moe_model, o);
+        assert!(msg.contains("conflicts with --gpu-layers 0"), "{msg}");
+
+        let mut o = base.clone();
+        o.offload_mode = OffloadMode::Cpu;
+        o.prefetch_slots = 1;
+        let msg = load_err(&moe_model, o);
+        assert!(msg.contains("prefetch slots must be in 2..=4"), "{msg}");
+
+        let mut o = base.clone();
+        o.ram_budget_mib = Some(0);
+        let msg = load_err(&moe_model, o);
+        assert!(msg.contains("RAM budget must be positive"), "{msg}");
+
+        // gpu+disk on MoE reports the unsupported mode before budget/pack
+        // validation (L12 ordering: more VRAM cannot make it work).
+        let mut o = base.clone();
+        o.offload_mode = OffloadMode::GpuDisk;
+        o.device = Device::Auto;
+        o.vram_budget_mib = Some(512);
+        o.gpu_layers = GpuLayers::All;
+        let msg = load_err(&moe_model, o);
+        assert!(
+            msg.contains("GPU+disk MoE expert streaming is not implemented"),
+            "{msg}"
+        );
+
+        let dir = moe_model.parent().unwrap().join("unused-pack");
+        let mut o = base.clone();
+        o.offload_mode = OffloadMode::GpuDisk;
+        o.device = Device::Auto;
+        o.vram_budget_mib = Some(512);
+        o.gpu_layers = GpuLayers::All;
+        o.moe_expert_dir = Some(dir.clone());
+        let msg = load_err(&moe_model, o);
+        assert!(
+            msg.contains("GPU+disk MoE expert streaming is not implemented"),
+            "{msg}"
+        );
+        assert!(
+            !dir.exists(),
+            "rejected gpu+disk MoE must not build an expert pack"
+        );
+
+        // Explicit CPU mode overrides an implicit/all GPU layer default.
+        let mut o = base;
+        o.device = Device::Auto;
+        o.gpu_layers = GpuLayers::All;
+        o.offload_mode = OffloadMode::Cpu;
+        let engine = Engine::load(&moe_model, o).unwrap();
+        assert_eq!(
+            engine.info().offload.as_ref().unwrap().resolved_mode,
+            OffloadMode::Cpu
+        );
+        assert!(engine.info().backend.starts_with("cpu"));
+        let _ = std::fs::remove_dir_all(dense_model.parent().unwrap());
+        let _ = std::fs::remove_dir_all(moe_model.parent().unwrap());
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn moe_gpu_modes_defer_pack_build_and_reconcile_plan_with_actual_backend() {
+        use crate::test_support::{write_tiny_moe_model, TinyMoeSpec};
+        use loki_gguf::GgmlType;
+        let spec = TinyMoeSpec::small("qwen3moe", GgmlType::F32);
+        let (model, _gguf, _cfg) = write_tiny_moe_model("offload-gpu-deferred", &spec);
+        let root = model.parent().unwrap().to_path_buf();
+        for (mode, extra_ram) in [(OffloadMode::CpuGpu, false), (OffloadMode::GpuRam, true)] {
+            let dir = root.join(format!("unused-pack-{}", mode.as_str().replace('+', "_")));
+            let mut o = moe_test_options(Device::Gpu, 1, false, GpuWeightFormat::F16);
+            o.gpu_layers = GpuLayers::Auto;
+            o.offload_mode = mode;
+            o.vram_budget_mib = Some(2048);
+            o.moe_expert_dir = Some(dir.clone());
+            if extra_ram {
+                o.ram_budget_mib = Some(1024);
+            }
+            let engine = match Engine::load(&model, o) {
+                Ok(engine) => engine,
+                Err(e) => {
+                    eprintln!(
+                        "skipping moe_gpu_modes_defer_pack_build_and_reconcile_plan_with_actual_backend ({mode}): {e}"
+                    );
+                    let _ = std::fs::remove_dir_all(&root);
+                    return;
+                }
+            };
+            let plan = engine.info().offload.as_ref().expect("offload plan");
+            assert!(plan.executed, "{mode}: plan must be reconciled");
+            assert_eq!(plan.n_gpu_layers, engine.info().n_layer, "{mode}");
+            assert!(
+                matches!(plan.resolved_mode, OffloadMode::Gpu | OffloadMode::GpuDisk),
+                "{mode}: expected full-GPU reconciliation, got {:?}",
+                plan.resolved_mode
+            );
+            assert!(
+                !dir.exists(),
+                "{mode}: no CPU prefix -> eager pack build must be deferred/avoided (found {})",
+                dir.display()
+            );
+            assert!(engine.expert_tier_stats().is_none(), "{mode}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

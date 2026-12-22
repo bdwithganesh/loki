@@ -154,6 +154,11 @@ pub async fn props(State(state): State<AppState>) -> Response {
         if let Some(muse) = info.muse_glimmer {
             body["muse_glimmer"] = serde_json::to_value(muse).unwrap_or(serde_json::Value::Null);
         }
+        if let Some(plan) = &info.offload {
+            if let Ok(value) = serde_json::to_value(plan) {
+                body["offload"] = value;
+            }
+        }
     }
     if let Ok(engine) = state.require_engine() {
         if let Some(stats) = engine.kv_paging_stats() {
@@ -169,6 +174,11 @@ pub async fn props(State(state): State<AppState>) -> Response {
         if let Some(stats) = engine.moe_perf_stats() {
             if let Ok(value) = serde_json::to_value(stats) {
                 body["moe_perf"] = value;
+            }
+        }
+        if let Some(stats) = engine.expert_tier_stats() {
+            if let Ok(value) = serde_json::to_value(stats) {
+                body["offload_runtime"] = value;
             }
         }
     }

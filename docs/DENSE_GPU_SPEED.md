@@ -203,17 +203,19 @@ shared decode kernels.
   `matvec_grid_maps_every_row_once` now asserts the exact `(gx, gy)` grid (and kernel row/tail
   coverage relies on the GPU format test).
 - No new test-only shortcuts, hardcoded model paths, or placeholder code.
-- Verification on merged master `0497988`: `cargo fmt --all -- --check` clean; `cargo check
-  --workspace --all-targets` and `cargo check --workspace --all-targets --features fixtures` zero
-  warnings; `cargo test --workspace` = **997 passed, 0 failed, 2 ignored** (995 unit/integration
-  tests + 2 `loki-io` doctests; RTX 4080 zero adapter skip lines; `loki-engine` lib 491 passed + 1
-  ignored, including `matvec_grid_maps_every_row_once` exact-grid test and
+- Verification on merged tree `a65211b` + fullstack offload audit fixes: `cargo fmt --all -- --check`
+  clean; `cargo check --workspace --all-targets` and `--features fixtures` and
+  `-p loki-engine --no-default-features --all-targets` zero warnings; `cargo test --workspace` =
+  **1041 passed, 0 failed, 2 ignored** (1039 unit/integration tests + 2 `loki-io` doctests; RTX
+  4080 zero adapter skip lines; `loki-engine` lib 534 passed + 1 ignored, including
+  `matvec_grid_maps_every_row_once` exact-grid test and
   `dense_gpu_weight_formats_and_row_tails_match_reference` covering F16/F32/Q8_0 dense-vs-paged
   bit-exact parity, non-multiple-of-8 n_vocab=67 (and n_ff=130 for F16/F32; Q8_0 keeps n_ff=128
   because inner widths must be multiples of 32) row tails, and CPU f32 reference tolerances);
   `LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture` passes the same
-  997 with **143 skip lines** (master 142 + new GPU format test); release `loki-cli` and
-  `loki-engine --features fixtures --examples` builds succeed.
+  1041 with **144 skip lines** (master 143 + new deferred-pack/GPU-plan test); release `loki-cli`
+  and `loki-engine --features fixtures --examples` builds succeed. (Historical master `0497988`
+  verification was 997 passed / 143 skip lines.)
 
 ## Roofline and speed target matrix
 
