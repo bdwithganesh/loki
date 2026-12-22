@@ -16,7 +16,7 @@ description = "Loki crate loki-serve"
  axum = { workspace = true }
  futures-util.workspace = true
  tracing.workspace = true
+ loki-gguf.workspace = true
 
 [dev-dependencies]
  tower.workspace = true
-loki-gguf.workspace = true

@@ -18,6 +18,8 @@ pub enum GenMessage {
 /// Dropping the guard (e.g. client disconnect) cancels the generation loop.
 pub struct CancelGuard {
     cancel: Arc<AtomicBool>,
+    /// Admission permit held until the stream/generation guard is dropped.
+    _permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl Drop for CancelGuard {
@@ -31,6 +33,7 @@ impl CancelGuard {
     pub(crate) fn for_test() -> Self {
         Self {
             cancel: Arc::new(AtomicBool::new(false)),
+            _permit: None,
         }
     }
 }
@@ -41,6 +44,7 @@ pub fn spawn_generation(
     state: AppState,
     engine: Engine,
     request: GenerateRequest,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> (mpsc::Receiver<GenMessage>, CancelGuard) {
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_task = Arc::clone(&cancel);
@@ -49,13 +53,15 @@ pub fn spawn_generation(
 
     tokio::task::spawn_blocking(move || {
         let cancel_cb = Arc::clone(&cancel_task);
-        let result = engine.generate(&request, Some(&cancel_task), |ev| match ev {
-            StreamEvent::Delta { .. } | StreamEvent::TokenLogprob(_) => {
-                if tx_cb.blocking_send(GenMessage::Event(ev)).is_err() {
-                    cancel_cb.store(true, Ordering::Relaxed);
+        let result = catch_generation_panic(|| {
+            engine.generate(&request, Some(&cancel_task), |ev| match ev {
+                StreamEvent::Delta { .. } | StreamEvent::TokenLogprob(_) => {
+                    if tx_cb.blocking_send(GenMessage::Event(ev)).is_err() {
+                        cancel_cb.store(true, Ordering::Relaxed);
+                    }
                 }
-            }
-            StreamEvent::Done(_) => {}
+                StreamEvent::Done(_) => {}
+            })
         });
         let summary = match &result {
             Ok(out) => Ok(out.clone()),
@@ -65,7 +71,37 @@ pub fn spawn_generation(
         let _ = tx.blocking_send(GenMessage::Finished(result));
     });
 
-    (rx, CancelGuard { cancel })
+    (
+        rx,
+        CancelGuard {
+            cancel,
+            _permit: permit,
+        },
+    )
+}
+
+/// Convert a panic escaping the generation worker into an `EngineError` so the
+/// request counters are released and streaming clients receive an error instead
+/// of a silently dropped stream.
+fn catch_generation_panic<F>(
+    f: F,
+) -> Result<loki_engine::GenerationOutput, loki_engine::EngineError>
+where
+    F: FnOnce() -> Result<loki_engine::GenerationOutput, loki_engine::EngineError>,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(result) => result,
+        Err(payload) => {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".to_string());
+            Err(loki_engine::EngineError::Inference(format!(
+                "generation worker panicked: {detail}"
+            )))
+        }
+    }
 }
 
 /// Turn a receiver + cancel guard into a cancellable stream.
@@ -92,4 +128,26 @@ pub async fn collect_generation(
     Err(loki_engine::EngineError::Inference(
         "generation worker stopped unexpectedly".to_string(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panic_in_generation_worker_is_converted_to_engine_error() {
+        let result = catch_generation_panic(|| panic!("synthetic worker panic"));
+        match result {
+            Err(loki_engine::EngineError::Inference(msg)) => {
+                assert!(msg.contains("generation worker panicked"), "{msg}");
+                assert!(msg.contains("synthetic worker panic"), "{msg}");
+            }
+            other => panic!("expected Inference error, got {other:?}"),
+        }
+        // Non-panicking results pass through unchanged.
+        let ok = catch_generation_panic(|| {
+            Err::<loki_engine::GenerationOutput, _>(loki_engine::EngineError::EmptyPrompt)
+        });
+        assert!(matches!(ok, Err(loki_engine::EngineError::EmptyPrompt)));
+    }
 }

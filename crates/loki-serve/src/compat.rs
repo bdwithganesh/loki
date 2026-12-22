@@ -79,10 +79,18 @@ fn model_object(state: &AppState) -> Option<Value> {
 }
 
 pub async fn health(State(state): State<AppState>) -> Response {
+    let info = state.model_info();
+    let (_, _, _, _, _, _, _, _, active, max_slots) = state.counters_snapshot();
     Json(json!({
         "status": "ok",
         "version": SERVER_VERSION,
         "model": state.model_alias(),
+        "architecture": info.as_ref().map(|i| i.architecture.clone()),
+        "context_capacity": context_capacity(&state),
+        "max_slots": max_slots,
+        "slots_busy": active.min(max_slots),
+        "slots_total": max_slots,
+        "uptime_seconds": state.uptime_seconds(),
     }))
     .into_response()
 }
@@ -130,6 +138,8 @@ pub async fn props(State(state): State<AppState>) -> Response {
             },
         },
         "total_slots": state.max_concurrency(),
+        "max_slots": state.max_concurrency(),
+        "context_capacity": n_ctx,
         "model_alias": state.model_alias(),
         "model_path": state.config().model_path.display().to_string(),
         "format": state.model_info().map(|i| i.format.clone()).unwrap_or_else(|| "loading".to_string()),
@@ -149,6 +159,13 @@ pub async fn props(State(state): State<AppState>) -> Response {
     });
     if let Some(info) = state.model_info() {
         attach_architecture_sections(&mut body, &info);
+        let estimate = crate::memory::estimate_from_info(&info, state.config());
+        if let Some(warnings) = body.get_mut("warnings").and_then(Value::as_array_mut) {
+            for warning in &estimate.warnings {
+                warnings.push(Value::String(warning.clone()));
+            }
+        }
+        body["memory"] = estimate.to_json();
     }
     if let Ok(engine) = state.require_engine() {
         if let Some(stats) = engine.kv_paging_stats() {
@@ -181,14 +198,30 @@ pub(crate) fn attach_architecture_sections(
     body: &mut serde_json::Value,
     info: &loki_engine::ModelInfo,
 ) {
+    if let Some(qwen4exp) = &info.qwen4exp {
+        body["qwen4exp"] = serde_json::to_value(qwen4exp).unwrap_or(serde_json::Value::Null);
+    }
     if let Some(minimax) = &info.minimaxm3 {
         body["minimaxm3"] = serde_json::to_value(minimax).unwrap_or(serde_json::Value::Null);
     }
     if let Some(muse) = &info.muse_glimmer {
         body["muse_glimmer"] = serde_json::to_value(muse).unwrap_or(serde_json::Value::Null);
     }
+    if let Some(mimo2) = &info.mimo2 {
+        body["mimo2"] = serde_json::to_value(mimo2).unwrap_or(serde_json::Value::Null);
+    }
+    if let Some(mimo2_gpu) = &info.mimo2_gpu {
+        body["mimo2_gpu"] = serde_json::to_value(mimo2_gpu).unwrap_or(serde_json::Value::Null);
+    }
     if let Some(glm5) = &info.glm5_next {
         body["glm5_next"] = serde_json::to_value(glm5).unwrap_or(serde_json::Value::Null);
+    }
+    if let Some(deepseek) = &info.deepseek_v41 {
+        body["deepseek_v41"] = serde_json::to_value(deepseek).unwrap_or(serde_json::Value::Null);
+    }
+    if let Some(deepseek_gpu) = &info.deepseek_v41_gpu {
+        body["deepseek_v41_gpu"] =
+            serde_json::to_value(deepseek_gpu).unwrap_or(serde_json::Value::Null);
     }
     if let Some(plan) = &info.offload {
         if let Ok(value) = serde_json::to_value(plan) {
@@ -222,7 +255,22 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
     } else {
         0.0
     };
-    let busy_slots = if decode_rounds > 0 { 1.0 } else { 0.0 };
+    let busy_slots = active.min(max_concurrency) as f64;
+    let (kv_tokens, slots_busy) = state
+        .with_engine(|engine| {
+            let statuses = engine.slot_statuses();
+            let busy = statuses.iter().filter(|s| s.busy).count() as u64;
+            let tokens: u64 = statuses.iter().map(|s| s.cached_tokens as u64).sum();
+            (tokens, busy)
+        })
+        .unwrap_or((0, 0));
+    let n_ctx = context_capacity(&state) as f64;
+    let kv_capacity = (n_ctx * max_concurrency as f64).max(1.0);
+    let kv_usage_ratio = if kv_tokens > 0 {
+        (kv_tokens as f64 / kv_capacity).min(1.0)
+    } else {
+        0.0
+    };
     let uptime = state.uptime_seconds();
     let mut s = String::new();
     s.push_str("# HELP llamacpp:prompt_tokens_total Prompt tokens processed by prefill\n");
@@ -268,10 +316,13 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
     ));
     s.push_str("# HELP llamacpp:kv_cache_usage_ratio Retained KV-cache share\n");
     s.push_str("# TYPE llamacpp:kv_cache_usage_ratio gauge\n");
-    s.push_str("llamacpp:kv_cache_usage_ratio 0\n");
+    s.push_str(&format!(
+        "llamacpp:kv_cache_usage_ratio {:.6}\n",
+        kv_usage_ratio
+    ));
     s.push_str("# HELP llamacpp:kv_cache_tokens Tokens held in the KV cache\n");
     s.push_str("# TYPE llamacpp:kv_cache_tokens gauge\n");
-    s.push_str("llamacpp:kv_cache_tokens 0\n");
+    s.push_str(&format!("llamacpp:kv_cache_tokens {kv_tokens}\n"));
     s.push_str("# HELP llamacpp:requests_processing Requests occupying an execution lane\n");
     s.push_str("# TYPE llamacpp:requests_processing gauge\n");
     s.push_str(&format!("llamacpp:requests_processing {active}\n"));
@@ -322,6 +373,12 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
     s.push_str("# HELP loki:model_loaded Whether the model is ready\n");
     s.push_str("# TYPE loki:model_loaded gauge\n");
     s.push_str("loki:model_loaded 1\n");
+    s.push_str("# HELP loki:slots_busy Slots currently executing a request\n");
+    s.push_str("# TYPE loki:slots_busy gauge\n");
+    s.push_str(&format!("loki:slots_busy {slots_busy}\n"));
+    s.push_str("# HELP loki:slots_total Configured execution slots\n");
+    s.push_str("# TYPE loki:slots_total gauge\n");
+    s.push_str(&format!("loki:slots_total {max_concurrency}\n"));
 
     let mut resp = (
         StatusCode::OK,
@@ -340,6 +397,7 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
 pub async fn slots(State(state): State<AppState>) -> Response {
     let n_ctx = context_capacity(&state);
     if let Ok(engine) = state.require_engine() {
+        let (_, _, generated) = state.slot_snapshot();
         let arr: Vec<Value> = engine
             .slot_statuses()
             .into_iter()
@@ -350,7 +408,7 @@ pub async fn slots(State(state): State<AppState>) -> Response {
                     "n_ctx": n_ctx,
                     "n_prompt_tokens": s.cached_tokens,
                     "n_prompt_tokens_cache": s.cached_tokens,
-                    "n_predicted": 0,
+                    "n_predicted": if s.busy && s.id == 0 { generated } else { 0 },
                     "speculative": state.model_info().map(|i| i.speculative != "off").unwrap_or(false),
                     "retained": s.cached_tokens > 0,
                 })
@@ -812,7 +870,7 @@ pub async fn tokenize(
 ) -> Response {
     let req = match payload {
         Ok(Json(r)) => r,
-        Err(rej) => return bad_request("invalid_json", rej.body_text(), &rid),
+        Err(rej) => return crate::common::json_rejection_response(rej, false, &rid),
     };
     let Some(text) = req.content.or(req.prompt) else {
         return bad_request("invalid_request_error", "'content' is required", &rid);
@@ -858,7 +916,7 @@ pub async fn detokenize(
 ) -> Response {
     let req = match payload {
         Ok(Json(r)) => r,
-        Err(rej) => return bad_request("invalid_json", rej.body_text(), &rid),
+        Err(rej) => return crate::common::json_rejection_response(rej, false, &rid),
     };
     let engine = match state.require_engine() {
         Ok(e) => e,
@@ -885,7 +943,7 @@ pub async fn apply_template(
 ) -> Response {
     let req = match payload {
         Ok(Json(r)) => r,
-        Err(rej) => return bad_request("invalid_json", rej.body_text(), &rid),
+        Err(rej) => return crate::common::json_rejection_response(rej, false, &rid),
     };
     if let Err(resp) = ensure_model(&state, req.model.as_deref(), &rid) {
         return resp;
@@ -907,8 +965,8 @@ pub async fn apply_template(
         Err(msg) => return bad_request("invalid_request_error", msg, &rid),
     };
     let opts = build_chat_options(&req);
-    match engine.render_chat(&messages, &opts) {
-        Ok(prompt) => Json(json!({"prompt": prompt})).into_response(),
+    match crate::common::render_chat_compat_for_generation(&engine, &messages, &opts) {
+        Ok(rendered) => Json(json!({"prompt": rendered.prompt})).into_response(),
         Err(e) => engine_error(&e, &rid),
     }
 }
@@ -1127,7 +1185,7 @@ pub async fn completion(
 ) -> Response {
     let req = match payload {
         Ok(Json(r)) => r,
-        Err(rej) => return bad_request("invalid_json", rej.body_text(), &rid),
+        Err(rej) => return crate::common::json_rejection_response(rej, false, &rid),
     };
     if req
         .json_schema
@@ -1271,8 +1329,9 @@ pub async fn completion(
         logit_bias: Vec::new(),
         logprobs: None,
     };
+    let permit = state.acquire_slot_permit().await;
     state.begin_request(&rid.0, prompt_ids.len()).await;
-    let (rx, guard) = spawn_generation(state.clone(), engine, gen_req);
+    let (rx, guard) = spawn_generation(state.clone(), engine, gen_req, Some(permit));
     if streaming {
         let meta = LlamaStreamMeta {
             prompt_text,
@@ -1446,5 +1505,333 @@ mod slot_tests {
         assert_eq!(body["glm5_next"]["gpu"]["cpu_layers"], 43);
         assert_eq!(body["glm5_next"]["gpu"]["configured_capacity"], 64);
         assert!(body.get("minimaxm3").is_none());
+    }
+
+    #[test]
+    fn props_attach_includes_all_adapter_summaries_gpu_layouts_and_offload() {
+        let info: loki_engine::ModelInfo = serde_json::from_value(serde_json::json!({
+            "name": "synthetic-all",
+            "architecture": "llama",
+            "path": "synthetic.gguf",
+            "n_params": 1,
+            "n_vocab": 1024,
+            "n_embd": 32,
+            "n_layer": 2,
+            "n_head": 2,
+            "n_head_kv": 1,
+            "key_length": 8,
+            "value_length": 8,
+            "n_ff": 64,
+            "n_expert": 0,
+            "n_expert_used": 0,
+            "is_moe": false,
+            "context_length": 512,
+            "context_capacity": 64,
+            "rope_freq_base": 10000.0,
+            "rope_dim": 8,
+            "rope_scaling": "none",
+            "rms_eps": 0.00001,
+            "quantization": ["Q8_0"],
+            "tensor_bytes": 1,
+            "kv_cache_bytes": 123,
+            "tokenizer_kind": "gpt2",
+            "tokenizer_pre": "qwen2",
+            "chat_template": true,
+            "qwen4exp": {
+                "hidden_size": 4096,
+                "vocab_size": 151000,
+                "text_layers": 40,
+                "gated_delta_layers": 30,
+                "sparse_attention_layers": 10,
+                "nextn_blocks": 1,
+                "experts": 256,
+                "experts_per_token": 8,
+                "shared_expert": true,
+                "gdn_state_heads": 16,
+                "hyper_connection_streams": 4,
+                "hyper_connection_lowrank": 128,
+                "ple_layers": [0],
+                "ple_ngram_heads": 1,
+                "ple_table_rows": 10,
+                "indexer_heads": 1,
+                "indexer_budget": 2048,
+                "context_length": 32768,
+                "gpu": {
+                    "backend": "wgpu hybrid",
+                    "adapter": "Synthetic Adapter",
+                    "device_type": "DiscreteGpu",
+                    "api": "Vulkan",
+                    "full_gpu": false,
+                    "hybrid": true,
+                    "dense_vram_bytes": 100,
+                    "expert_cache_bytes": 200,
+                    "expert_cache_slots": 8,
+                    "expert_slot_bytes": 25,
+                    "routed_expert_bytes_total": 1000,
+                    "state_vram_bytes_per_slot": 10,
+                    "scratch_vram_bytes_per_slot": 11,
+                    "active_expert_bytes": 12,
+                    "batch_active_expert_bytes": 13,
+                    "configured_capacity": 64,
+                    "gpu_ops": ["gemv"],
+                    "cpu_ops": ["ple"]
+                }
+            },
+            "mimo2": {
+                "hidden_size": 4096,
+                "vocab_size": 152576,
+                "text_layers": 48,
+                "nextn_blocks": 3,
+                "dense_layers": 0,
+                "moe_layers": 48,
+                "full_attention_layers": 9,
+                "sliding_attention_layers": 39,
+                "kv_heads_full": 4,
+                "kv_heads_swa": 8,
+                "head_dim": 192,
+                "v_head_dim": 128,
+                "rotary_dim": 64,
+                "experts": 256,
+                "experts_per_token": 8,
+                "expert_ff": 2048,
+                "dense_ff": 16384,
+                "shared_expert": false,
+                "sliding_window_prev": 128,
+                "gating": "sigmoid",
+                "value_scale": 0.707,
+                "context_length": 131072,
+                "rope_theta_full": 10000000.0,
+                "rope_theta_swa": 10000.0
+            },
+            "mimo2_gpu": {
+                "backend": "hybrid",
+                "adapter": "Synthetic Adapter",
+                "gpu_layers": 47,
+                "cpu_layers": 1,
+                "slots": 1,
+                "kv_bytes_gpu": 100,
+                "kv_bytes_gpu_total": 100,
+                "kv_bytes_cpu": 10,
+                "dense_weight_bytes": 200,
+                "expert_format": "raw",
+                "expert_cache_slots": 8,
+                "expert_cache_slot_bytes": 25,
+                "expert_cache_bytes": 200,
+                "expert_cache_shards": 1,
+                "host_expert_cache_slots": 4,
+                "host_expert_cache_bytes": 100,
+                "host_expert_cache_slot_bytes": 25,
+                "prefill_chunk": 16,
+                "vram_budget_mib": 12288,
+                "prefetch": true
+            },
+            "minimaxm3": {
+                "dense_layers": 3,
+                "sparse_layers": 57,
+                "hidden": 4096,
+                "vocab": 200064,
+                "experts": 128,
+                "experts_per_token": 4,
+                "shared_expert": true,
+                "indexer_heads": 4,
+                "indexer_block_size": 128,
+                "indexer_topk_blocks": 16,
+                "indexer_local_blocks": 1,
+                "rope_dim": 64,
+                "context_length": 1048576,
+                "kv_state_bytes_per_token": 384,
+                "expert_cache_mib": 32768,
+                "sharded": true
+            },
+            "muse_glimmer": {
+                "hidden_size": 4096,
+                "vocab_size": 202048,
+                "layers": 52,
+                "sliding_layers": 39,
+                "full_attention_layers": 13,
+                "heads": 32,
+                "kv_heads": 2,
+                "head_dim": 128,
+                "intermediate_size": 19968,
+                "sliding_window": 2048,
+                "context_length": 1048576,
+                "gpu": {
+                    "backend": "hybrid",
+                    "adapter": "Synthetic Adapter",
+                    "api": "Vulkan",
+                    "gpu_layers": 50,
+                    "cpu_layers": 2,
+                    "slots": 1,
+                    "dense_weight_bytes": 100,
+                    "kv_bytes_gpu": 10,
+                    "kv_bytes_gpu_total": 10,
+                    "kv_bytes_cpu": 1,
+                    "kv_bytes_total_per_slot": 11,
+                    "scratch_vram_bytes_per_slot": 2,
+                    "aux_bytes": 3,
+                    "configured_capacity": 64,
+                    "vram_budget_mib": 14336,
+                    "embedding_on_gpu": true,
+                    "output_head_on_gpu": false,
+                    "gpu_ops": ["gemv"],
+                    "cpu_ops": ["head"]
+                }
+            },
+            "glm5_next": {
+                "hidden_size": 4096,
+                "vocab_size": 154880,
+                "text_layers": 45,
+                "kda_layers": 34,
+                "mla_layers": 11,
+                "dense_layers": 3,
+                "moe_layers": 42,
+                "nextn_blocks": 0,
+                "experts": 288,
+                "experts_per_token": 8,
+                "shared_expert": true,
+                "kda_heads": 64,
+                "kda_head_dim": 128,
+                "mla_heads": 32,
+                "mla_q_lora": 1536,
+                "mla_kv_lora": 512,
+                "mla_head_dim": 256,
+                "indexer_heads": 32,
+                "indexer_top_k": 2048,
+                "indexer_kpool": 4,
+                "hyper_connection_streams": 4,
+                "context_length": 1048576
+            },
+            "deepseek_v41": {
+                "hidden_size": 5120,
+                "vocab_size": 129280,
+                "text_layers": 40,
+                "context_length": 163840,
+                "heads": 64,
+                "head_dim": 512,
+                "rope_dim": 64,
+                "q_lora_rank": 1280,
+                "o_lora_rank": 1024,
+                "o_groups": 8,
+                "sliding_window": 128,
+                "moe_intermediate_size": 1024,
+                "experts": 384,
+                "experts_per_token": 6,
+                "shared_experts": 1,
+                "routed_scale": 1.5,
+                "swiglu_limit": 10.0,
+                "hc_streams": 4,
+                "hc_sinkhorn_iters": 20,
+                "compress_ratios": [0, 0, 2, 1],
+                "kv_source_layers": [2, 8],
+                "index_source_layers": [2, 8],
+                "candidate_source_layer": 20,
+                "index_heads": 32,
+                "index_head_dim": 128,
+                "index_topk": 512,
+                "candidate_block_size": 8,
+                "candidate_topk_blocks": 2048,
+                "engram_layers": [1, 14],
+                "engram_num_embeddings": [1, 2],
+                "engram_table_rows": 10,
+                "engram_max_ngram_size": 3,
+                "engram_n_heads": 1,
+                "engram_head_dim": 256,
+                "engram_compressed_vocab_size": 16,
+                "engram_table_attached": true,
+                "engram_hot_profile": true,
+                "engram_cache_mib": 2048,
+                "engram_cache_rows": 10,
+                "engram_disabled": false,
+                "expert_cache_mib": 57344,
+                "expert_execution": "host-mmap",
+                "prefill_chunk": 512,
+                "expert_io_threads": 8,
+                "dspark": null,
+                "dspark_tensors_mapped": 75,
+                "dspark_inert": true,
+                "vision_ignored": true
+            },
+            "deepseek_v41_gpu": {
+                "backend": "gpu (deepseek_v41 hybrid)",
+                "adapter": "Synthetic Adapter",
+                "device_type": "DiscreteGpu",
+                "api": "Vulkan",
+                "gpu_layers": 40,
+                "cpu_layers": 0,
+                "slots": 1,
+                "dense_weight_bytes": 100,
+                "dense_tensors": 1,
+                "expert_format": "raw",
+                "expert_slot_words": 16,
+                "expert_slot_bytes": 64,
+                "active_expert_bytes": 128,
+                "host_expert_cache_slots": 1,
+                "host_expert_cache_bytes": 64,
+                "host_expert_cache_slot_bytes": 64,
+                "host_expert_cache_enabled": true,
+                "configured_capacity": 64,
+                "state_vram_bytes_per_slot": 10,
+                "scratch_vram_bytes_per_slot": 11,
+                "vram_budget_mib": 12288,
+                "vram_fixed_bytes": 1000,
+                "vram_headroom_bytes": 100,
+                "prefill_chunk": 512,
+                "engram_gather_placement": "host",
+                "gpu_ops": ["gemv"],
+                "cpu_ops": ["engram"]
+            },
+            "offload": {
+                "requested_mode": "auto",
+                "resolved_mode": "cpu+gpu",
+                "architecture": "llama",
+                "is_moe": false,
+                "n_layer": 2,
+                "n_gpu_layers": 1,
+                "active_bytes_per_token": 10,
+                "total_weight_bytes": 100,
+                "vram_budget_bytes": 1000,
+                "ram_budget_bytes": 2000,
+                "vram_active_bytes": 5,
+                "ram_active_bytes": 3,
+                "stream_active_bytes": 2,
+                "pcie_transfer_bytes": 0,
+                "vram_resident_bytes": 50,
+                "ram_resident_bytes": 20,
+                "disk_pack_bytes": 0,
+                "staging_bytes": 0,
+                "prefetch_slots": 2,
+                "estimate": {
+                    "vram_bw_gbps": 600.0,
+                    "ram_bw_gbps": 55.0,
+                    "pcie_bw_gbps": 32.0,
+                    "disk_bw_gbps": 14.7,
+                    "tokens_per_sec_upper": 10.0,
+                    "tokens_per_sec_disk_bound": 1.0,
+                    "bound": "ram"
+                },
+                "notes": []
+            }
+        }))
+        .unwrap();
+        let mut body = serde_json::json!({"warnings": []});
+        attach_architecture_sections(&mut body, &info);
+        assert_eq!(body["qwen4exp"]["hidden_size"], 4096);
+        assert_eq!(body["qwen4exp"]["gpu"]["backend"], "wgpu hybrid");
+        assert_eq!(body["qwen4exp"]["gpu"]["configured_capacity"], 64);
+        assert_eq!(body["mimo2"]["hidden_size"], 4096);
+        assert_eq!(body["mimo2_gpu"]["backend"], "hybrid");
+        assert_eq!(body["mimo2_gpu"]["gpu_layers"], 47);
+        assert_eq!(body["minimaxm3"]["hidden"], 4096);
+        assert_eq!(body["muse_glimmer"]["layers"], 52);
+        assert_eq!(body["muse_glimmer"]["gpu"]["backend"], "hybrid");
+        assert_eq!(body["glm5_next"]["hidden_size"], 4096);
+        assert_eq!(body["deepseek_v41"]["hidden_size"], 5120);
+        assert_eq!(
+            body["deepseek_v41_gpu"]["backend"],
+            "gpu (deepseek_v41 hybrid)"
+        );
+        assert_eq!(body["offload"]["architecture"], "llama");
+        assert_eq!(body["offload"]["resolved_mode"], "cpu+gpu");
+        assert_eq!(body["offload"]["estimate"]["bound"], "ram");
     }
 }

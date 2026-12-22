@@ -701,6 +701,23 @@ fn sse_response(
     resp
 }
 
+/// Merge engine-level reasoning (for example `<think>` tags) with reasoning
+/// extracted from an architecture-specific output parser (for example Muse
+/// `to=self` messages).
+pub(crate) fn combined_reasoning(
+    output: &GenerationOutput,
+    parsed: Option<&ParsedToolCalls>,
+) -> String {
+    let extra = parsed.map(|p| p.reasoning.as_str()).unwrap_or("");
+    if extra.is_empty() {
+        output.reasoning.clone()
+    } else if output.reasoning.is_empty() {
+        extra.to_string()
+    } else {
+        format!("{}{}", output.reasoning, extra)
+    }
+}
+
 fn chat_completion_json(
     id: String,
     created: i64,
@@ -710,11 +727,9 @@ fn chat_completion_json(
     include_logprobs: bool,
 ) -> Value {
     let calls = parsed.map(|p| p.calls.as_slice()).unwrap_or(&[]);
-    let content = if calls.is_empty() {
-        output.content.as_str()
-    } else {
-        parsed.map(|p| p.text.as_str()).unwrap_or("")
-    };
+    let content = parsed
+        .map(|p| p.text.as_str())
+        .unwrap_or(output.content.as_str());
     let mut msg = Map::new();
     msg.insert("role".into(), Value::String("assistant".into()));
     if !calls.is_empty() && content.is_empty() {
@@ -722,11 +737,9 @@ fn chat_completion_json(
     } else {
         msg.insert("content".into(), Value::String(content.to_string()));
     }
-    if !output.reasoning.is_empty() {
-        msg.insert(
-            "reasoning_content".into(),
-            Value::String(output.reasoning.clone()),
-        );
+    let reasoning = combined_reasoning(output, parsed);
+    if !reasoning.is_empty() {
+        msg.insert("reasoning_content".into(), Value::String(reasoning));
     }
     if !calls.is_empty() {
         let tool_calls: Vec<Value> = calls
@@ -814,8 +827,12 @@ fn chat_sse_stream(
 
     let id_rest = id.clone();
     let model_rest = model.clone();
-    let mut parser = if parse_tools {
-        Some(ToolStreamParser::new(arch, "call_"))
+    let mut parser = if parse_tools || crate::output::is_muse_architecture(arch) {
+        Some(ToolStreamParser::new_with_tool_parsing(
+            arch,
+            "call_",
+            parse_tools,
+        ))
     } else {
         None
     };
@@ -841,20 +858,14 @@ fn chat_sse_stream(
                 } else if let Some(parser) = parser.as_mut() {
                     saw_content = true;
                     for action in parser.feed(&text) {
-                        match action {
-                            StreamAction::Text(piece) => {
-                                if !piece.is_empty() {
-                                    push_chat_delta(
-                                        &mut events,
-                                        &id_rest,
-                                        created,
-                                        &model_rest,
-                                        json!({"content": piece}),
-                                        &mut pending_logprobs,
-                                    );
-                                }
-                            }
-                        }
+                        push_stream_action(
+                            action,
+                            &mut events,
+                            &id_rest,
+                            created,
+                            &model_rest,
+                            &mut pending_logprobs,
+                        );
                     }
                 } else {
                     saw_content = true;
@@ -874,25 +885,29 @@ fn chat_sse_stream(
                 if let Some(active) = parser.as_mut() {
                     if !saw_content && !output.content.is_empty() {
                         for action in active.feed(&output.content) {
-                            match action {
-                                StreamAction::Text(piece) => {
-                                    if !piece.is_empty() {
-                                        push_chat_delta(
-                                            &mut events,
-                                            &id_rest,
-                                            created,
-                                            &model_rest,
-                                            json!({"content": piece}),
-                                            &mut pending_logprobs,
-                                        );
-                                    }
-                                }
-                            }
+                            push_stream_action(
+                                action,
+                                &mut events,
+                                &id_rest,
+                                created,
+                                &model_rest,
+                                &mut pending_logprobs,
+                            );
                         }
                     }
                 }
                 if let Some(active) = parser.take() {
                     let finish = active.finish();
+                    if !finish.reasoning.is_empty() {
+                        push_chat_delta(
+                            &mut events,
+                            &id_rest,
+                            created,
+                            &model_rest,
+                            json!({"reasoning_content": finish.reasoning}),
+                            &mut pending_logprobs,
+                        );
+                    }
                     if !finish.text.is_empty() {
                         push_chat_delta(
                             &mut events,
@@ -972,6 +987,42 @@ fn chat_sse_stream(
     sse_response(first.chain(rest))
 }
 
+fn push_stream_action(
+    action: StreamAction,
+    events: &mut Vec<Result<Event, Infallible>>,
+    id: &str,
+    created: i64,
+    model: &str,
+    pending_logprobs: &mut Vec<Value>,
+) {
+    match action {
+        StreamAction::Text(piece) => {
+            if !piece.is_empty() {
+                push_chat_delta(
+                    events,
+                    id,
+                    created,
+                    model,
+                    json!({"content": piece}),
+                    pending_logprobs,
+                );
+            }
+        }
+        StreamAction::Reasoning(piece) => {
+            if !piece.is_empty() {
+                push_chat_delta(
+                    events,
+                    id,
+                    created,
+                    model,
+                    json!({"reasoning_content": piece}),
+                    pending_logprobs,
+                );
+            }
+        }
+    }
+}
+
 fn push_chat_delta(
     events: &mut Vec<Result<Event, Infallible>>,
     id: &str,
@@ -1029,7 +1080,7 @@ pub async fn chat_completions(
 ) -> Response {
     let req = match payload {
         Ok(Json(r)) => r,
-        Err(rej) => return bad_request("invalid_json", rej.body_text(), &rid),
+        Err(rej) => return crate::common::json_rejection_response(rej, false, &rid),
     };
     if let Err(resp) = ensure_model(&state, req.model.as_deref(), &rid) {
         return resp;
@@ -1092,6 +1143,7 @@ pub async fn chat_completions(
         req.tool_choice.as_ref(),
     );
     let arch = state.model_info().map(|i| i.architecture);
+    let muse = crate::output::is_muse_architecture(arch.as_deref());
 
     if zero {
         let out = zero_output(prompt_ids.len(), params.seed.unwrap_or(0));
@@ -1114,14 +1166,15 @@ pub async fn chat_completions(
         prompt,
         prompt_tokens: Some(prompt_ids.clone()),
         params,
-        parse_reasoning: true,
-        starts_in_reasoning: rendered.starts_in_reasoning,
+        parse_reasoning: !muse,
+        starts_in_reasoning: rendered.starts_in_reasoning && !muse,
         json_constraint,
         logit_bias,
         logprobs: logprobs_top.map(|top| LogprobsConfig { top }),
     };
+    let permit = state.acquire_slot_permit().await;
     state.begin_request(&rid.0, prompt_ids.len()).await;
-    let (rx, guard) = spawn_generation(state.clone(), engine, gen_req);
+    let (rx, guard) = spawn_generation(state.clone(), engine, gen_req, Some(permit));
     if streaming {
         chat_sse_stream(
             rx,
@@ -1136,11 +1189,12 @@ pub async fn chat_completions(
     } else {
         match collect_generation(rx, guard).await {
             Ok(out) => {
-                let parsed = if parse_tools {
-                    Some(tools::parse_tool_calls_for_arch(
+                let parsed = if parse_tools || muse {
+                    Some(tools::parse_output_for_arch(
                         arch.as_deref(),
                         &out.content,
                         "call_",
+                        parse_tools,
                     ))
                 } else {
                     None
@@ -1398,7 +1452,7 @@ pub async fn completions(
 ) -> Response {
     let req = match payload {
         Ok(Json(r)) => r,
-        Err(rej) => return bad_request("invalid_json", rej.body_text(), &rid),
+        Err(rej) => return crate::common::json_rejection_response(rej, false, &rid),
     };
     if let Err(resp) = ensure_model(&state, req.model.as_deref(), &rid) {
         return resp;
@@ -1544,8 +1598,9 @@ pub async fn completions(
         logit_bias,
         logprobs: logprobs_top.map(|top| LogprobsConfig { top }),
     };
+    let permit = state.acquire_slot_permit().await;
     state.begin_request(&rid.0, prompt_ids.len()).await;
-    let (rx, guard) = spawn_generation(state.clone(), engine, gen_req);
+    let (rx, guard) = spawn_generation(state.clone(), engine, gen_req, Some(permit));
     if streaming {
         completion_sse_stream(rx, guard, id, created, model, include_usage, prompt_text)
     } else {
@@ -1930,10 +1985,11 @@ mod tests {
         }
     }
 
-    async fn run_chat_stream(
+    async fn run_chat_stream_arch(
         messages: Vec<GenMessage>,
         include_usage: bool,
         parse_tools: bool,
+        arch: Option<&str>,
     ) -> Vec<Value> {
         let (tx, rx) = tokio::sync::mpsc::channel(messages.len() + 4);
         for msg in messages {
@@ -1948,7 +2004,7 @@ mod tests {
             "test-model".to_string(),
             include_usage,
             parse_tools,
-            None,
+            arch,
         );
         let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
             .await
@@ -1965,6 +2021,14 @@ mod tests {
             }
         }
         out
+    }
+
+    async fn run_chat_stream(
+        messages: Vec<GenMessage>,
+        include_usage: bool,
+        parse_tools: bool,
+    ) -> Vec<Value> {
+        run_chat_stream_arch(messages, include_usage, parse_tools, None).await
     }
 
     fn content_delta(text: &str, reasoning: bool) -> GenMessage {
@@ -2235,6 +2299,215 @@ mod tests {
         }
         assert_eq!(text, content);
         assert_eq!(finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[tokio::test]
+    async fn stream_reasoning_deltas_map_to_reasoning_content() {
+        let output = test_output("answer", "thinking", FinishReason::Stop);
+        let messages = vec![
+            content_delta("think", true),
+            content_delta("ing", true),
+            content_delta("answer", false),
+            GenMessage::Finished(Ok(output)),
+        ];
+        let chunks = run_chat_stream(messages, false, false).await;
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        for chunk in &chunks {
+            if chunk == "[DONE]" {
+                continue;
+            }
+            if chunk["choices"]
+                .as_array()
+                .map(|a| a.is_empty())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let delta = &chunk["choices"][0]["delta"];
+            if let Some(piece) = delta["reasoning_content"].as_str() {
+                reasoning.push_str(piece);
+            }
+            if let Some(piece) = delta["content"].as_str() {
+                content.push_str(piece);
+            }
+        }
+        assert_eq!(reasoning, "thinking");
+        assert_eq!(content, "answer");
+    }
+
+    #[test]
+    fn muse_atem_non_stream_maps_reasoning_content_and_tool_calls() {
+        let raw = concat!(
+            " to=self<|message|>Need weather.<|eom|>",
+            "<|start|>assistant to=commentary<|message|>Checking.<|eom|>",
+            "<|start|>assistant to=get_weather<|message|>",
+            "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n",
+            "<atem:parameter name=\"city\">Oslo</atem:parameter>\n",
+            "<atem:parameter name=\"days\">3</atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls><|eot|>"
+        );
+        let output = test_output(raw, "", FinishReason::Stop);
+        let parsed = tools::parse_output_for_arch(Some("muse-glimmer"), &raw, "call_", true);
+        let json = chat_completion_json(
+            "chatcmpl-muse".into(),
+            1,
+            "muse",
+            &output,
+            Some(&parsed),
+            false,
+        );
+        let msg = &json["choices"][0]["message"];
+        assert_eq!(msg["reasoning_content"], "Need weather.");
+        assert_eq!(msg["content"], "Checking.");
+        assert_eq!(msg["tool_calls"][0]["function"]["name"], "get_weather");
+        assert_eq!(
+            msg["tool_calls"][0]["function"]["arguments"],
+            "{\"city\":\"Oslo\",\"days\":3}"
+        );
+        assert_eq!(json["choices"][0]["finish_reason"], "tool_calls");
+        assert!(!json.to_string().contains("<|start|>"));
+        assert!(!json.to_string().contains("<atem:"));
+    }
+
+    #[test]
+    fn muse_atem_without_tools_strips_framing_and_reasoning() {
+        let raw =
+            " to=self<|message|>Plan.<|eom|><|start|>assistant to=user<|message|>Answer.<|eot|>";
+        let parsed = tools::parse_output_for_arch(Some("muse-glimmer"), raw, "call_", false);
+        assert!(parsed.calls.is_empty());
+        assert_eq!(parsed.reasoning, "Plan.");
+        assert_eq!(parsed.text, "Answer.");
+        assert!(parsed.end_turn);
+    }
+
+    #[tokio::test]
+    async fn muse_atem_stream_chunk_boundary_parity_and_tool_calls() {
+        let raw = concat!(
+            " to=self<|message|>Need weather.<|eom|>",
+            "<|start|>assistant to=commentary<|message|>Checking.<|eom|>",
+            "<|start|>assistant to=get_weather<|message|>",
+            "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n",
+            "<atem:parameter name=\"city\">Oslo</atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls><|eot|>"
+        );
+        let output = test_output(raw, "", FinishReason::Stop);
+        let mut messages: Vec<GenMessage> = raw
+            .chars()
+            .map(|c| content_delta(&c.to_string(), false))
+            .collect();
+        messages.push(GenMessage::Finished(Ok(output)));
+        let chunks = run_chat_stream_arch(messages, true, true, Some("muse-glimmer")).await;
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut calls = Vec::new();
+        let mut finish = None;
+        let mut done = false;
+        for chunk in &chunks {
+            if chunk == "[DONE]" {
+                done = true;
+                continue;
+            }
+            if chunk["choices"]
+                .as_array()
+                .map(|a| a.is_empty())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let choice = &chunk["choices"][0];
+            if let Some(piece) = choice["delta"]["reasoning_content"].as_str() {
+                reasoning.push_str(piece);
+            }
+            if let Some(piece) = choice["delta"]["content"].as_str() {
+                content.push_str(piece);
+            }
+            if let Some(arr) = choice["delta"]["tool_calls"].as_array() {
+                calls.extend(arr.iter().cloned());
+            }
+            if let Some(reason) = choice["finish_reason"].as_str() {
+                finish = Some(reason.to_string());
+            }
+        }
+        assert_eq!(reasoning, "Need weather.");
+        assert_eq!(content, "Checking.");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        assert_eq!(calls[0]["function"]["arguments"], "{\"city\":\"Oslo\"}");
+        assert_eq!(finish.as_deref(), Some("tool_calls"));
+        assert!(done);
+        for chunk in &chunks {
+            let text = chunk.to_string();
+            assert!(!text.contains("<|start|>"), "{text}");
+            assert!(!text.contains("<atem:"), "{text}");
+        }
+    }
+
+    #[test]
+    fn deepseek_dsml_non_stream_parses_escaped_parameters() {
+        let raw = concat!(
+            "Checking.\n<\u{FF5C}DSML\u{FF5C} calls>\n",
+            "<\u{FF5C}DSML\u{FF5C} invoke name=\"get_weather\">\n",
+            "<\u{FF5C}DSML\u{FF5C} parameter name=\"city\" string=\"true\">A &amp; B</\u{FF5C}DSML\u{FF5C} parameter>\n",
+            "<\u{FF5C}DSML\u{FF5C} parameter name=\"days\" string=\"false\">3</\u{FF5C}DSML\u{FF5C} parameter>\n",
+            "</\u{FF5C}DSML\u{FF5C} invoke>\n</\u{FF5C}DSML\u{FF5C} calls>\nDone"
+        );
+        let parsed = tools::parse_tool_calls_for_arch(Some("deepseek_v41"), raw, "call_");
+        assert_eq!(parsed.text, "Checking.\n\nDone");
+        assert_eq!(parsed.calls.len(), 1);
+        assert_eq!(parsed.calls[0].name, "get_weather");
+        assert_eq!(parsed.calls[0].input, json!({"city": "A & B", "days": 3}));
+    }
+
+    #[tokio::test]
+    async fn deepseek_dsml_stream_matches_non_stream_across_chunks() {
+        let raw = concat!(
+            "Checking.\n<\u{FF5C}DSML\u{FF5C} calls>\n",
+            "<\u{FF5C}DSML\u{FF5C} invoke name=\"get_weather\">\n",
+            "<\u{FF5C}DSML\u{FF5C} parameter name=\"city\" string=\"true\">A &amp; B</\u{FF5C}DSML\u{FF5C} parameter>\n",
+            "<\u{FF5C}DSML\u{FF5C} parameter name=\"days\" string=\"false\">3</\u{FF5C}DSML\u{FF5C} parameter>\n",
+            "</\u{FF5C}DSML\u{FF5C} invoke>\n</\u{FF5C}DSML\u{FF5C} calls>\nDone"
+        );
+        let output = test_output(raw, "", FinishReason::Stop);
+        let mut messages: Vec<GenMessage> = raw
+            .chars()
+            .map(|c| content_delta(&c.to_string(), false))
+            .collect();
+        messages.push(GenMessage::Finished(Ok(output)));
+        let chunks = run_chat_stream_arch(messages, false, true, Some("deepseek_v41")).await;
+        let mut content = String::new();
+        let mut calls = Vec::new();
+        let mut finish = None;
+        for chunk in &chunks {
+            if chunk == "[DONE]" {
+                continue;
+            }
+            if chunk["choices"]
+                .as_array()
+                .map(|a| a.is_empty())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let choice = &chunk["choices"][0];
+            if let Some(piece) = choice["delta"]["content"].as_str() {
+                content.push_str(piece);
+            }
+            if let Some(arr) = choice["delta"]["tool_calls"].as_array() {
+                calls.extend(arr.iter().cloned());
+            }
+            if let Some(reason) = choice["finish_reason"].as_str() {
+                finish = Some(reason.to_string());
+            }
+        }
+        assert_eq!(content, "Checking.\n\nDone");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["function"]["name"], "get_weather");
+        assert_eq!(
+            calls[0]["function"]["arguments"],
+            "{\"city\":\"A & B\",\"days\":3}"
+        );
+        assert_eq!(finish.as_deref(), Some("tool_calls"));
     }
 
     fn lp_entry(

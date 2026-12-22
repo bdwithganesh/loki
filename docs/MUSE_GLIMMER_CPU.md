@@ -191,10 +191,16 @@ caches and paging are not implemented for this backend and report
   `render_timestamp` and `timestamp` fields for the template branches.
   `timestamp` is a display string only; non-string datetime objects and their
   `strftime` formatting are not representable in `ChatMessage`.
-- The native ATEM **output parser** (turning generated `to=self` /
-  `to=<tool>` messages into reasoning/content/tool-call events) is deferred:
-  generation currently emits the raw markup through the normal decoder. Serve
-  tool-call event conversion and the Qwen-style reasoning parser are unchanged.
+- The native ATEM **output parser** lives in `loki-serve` (`src/output.rs`):
+  generated `<|start|>assistant to=RECIPIENT<|message|>...<|eom|>/<|eot|>`
+  output is parsed incrementally into reasoning (`to=self`), content
+  (`to=commentary`/`to=user`/other recipients), `end_turn` (`<|eot|>`), and
+  `<atem:function_calls>`/`<atem:invoke>`/`<atem:parameter>` tool calls for
+  OpenAI and Anthropic responses. Streaming and non-streaming share the same
+  state machine (identical across arbitrary chunk boundaries), malformed frames
+  and blocks pass through literally, and buffers are bounded to 1 MiB per tool
+  block. The engine/CLI still emit the raw decoded markup; the Qwen-style
+  `ThinkParser` remains for `<think>`/`<mm:think>` models.
 
 ## Engine and CLI integration
 
@@ -333,8 +339,9 @@ final size; release `loki-cli` / release test binary, Windows 11, Ryzen 9
   **3.167 tok/s** decode; generated tokens
   `[328, 19669, 200023, 2991, 1657, 328, 3168, 38]` (decoded with specials
   skipped: `" to=selfWe need to answer:"`; the model starts a reasoning turn
-  `to=self<|message|>We need to answer:` and stops on the token budget because
-  the native ATEM output parser is deferred). Short 4-token token-by-token vs
+  `to=self<|message|>We need to answer:` and stops on the token budget in the
+  engine/CLI raw path; `loki serve` parses that ATEM turn into reasoning, content
+  and tool-call events). Short 4-token token-by-token vs
   `prefill_batch` logits are bitwise identical. No independent full-model logit
   oracle exists locally, so this is a load/tokenizer/template/greedy sanity
   check rather than a numerical parity claim; tokenizer and chat-template
@@ -353,7 +360,7 @@ final size; release `loki-cli` / release test binary, Windows 11, Ryzen 9
   prefill 5.89 s (2.5 tok/s) and 7-token decode 1.85 s (3.78 tok/s), finished
   on stop, and printed `Paris` after the raw ATEM prefix
   `<|eom|><|start|>assistant to=user<|message|>` (special tokens still appear
-  in raw CLI output because the native ATEM output parser is deferred). The
+  in raw CLI/engine output; `loki serve` strips the ATEM envelope). The
   same CLI with `--device gpu --gpu-layers auto --ctx-size 512` loaded the
   hybrid runner (50/52 layers) in 11.28 s and reported prompt 15 tok in 3.04 s
   (4.9 tok/s) / 7 decode tokens in 0.529 s (13.25 tok/s), stdout
@@ -372,8 +379,10 @@ final size; release `loki-cli` / release test binary, Windows 11, Ryzen 9
 - The CPU token loop is sequential; each token streams the full ~14.2 GiB
   weights from the mmap/OS cache. Full-model logit reference is not available
   locally; synthetic HF oracle parity, tokenizer and chat goldens are exact.
-- Native ATEM output parser/tool-call extraction in engine/serve; raw decoded
-  markup until that lands.
+- Engine/CLI-layer ATEM output parsing (raw decoded markup remains in `loki
+  run`/`loki chat` and `/completion`); `loki serve` OpenAI/Anthropic endpoints
+  parse ATEM output, reasoning content and tool calls. Also deferred:
+  `ThinkParser`-style raw-prompt splitting for ATEM on the engine stream path.
 - Hugging Face SafeTensors / PyTorch `.bin` directory loading or conversion for
   `muse_glimmer`; only GGUF is supported.
 - Real-model numbers in `docs/MUSE_GLIMMER_CPU.md` are from single measured

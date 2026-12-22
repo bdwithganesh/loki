@@ -28,16 +28,22 @@ pub struct ToolCall {
 /// Result of parsing a complete assistant message.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedToolCalls {
-    /// Remaining content outside valid `<tool_call>` blocks (trimmed when calls
+    /// Remaining content outside valid tool-call blocks (trimmed when calls
     /// were found; unchanged when none were found).
     pub text: String,
     pub calls: Vec<ToolCall>,
+    /// Reasoning extracted by architecture-specific output parsers (for example
+    /// Muse-Glimmer `to=self` messages). Empty for the generic parsers.
+    pub reasoning: String,
+    /// True when a parser observed an explicit end-of-turn marker.
+    pub end_turn: bool,
 }
 
 /// Incremental action emitted while streaming text outside tool-call blocks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamAction {
     Text(String),
+    Reasoning(String),
 }
 
 /// Result of finishing a [`StreamToolParser`].
@@ -47,12 +53,16 @@ pub struct StreamFinish {
     /// Leftover text held back at end of stream (e.g. an unclosed
     /// `<tool_call>` block or a partial opening tag).
     pub text: String,
+    /// Leftover reasoning held back at end of stream (Muse-Glimmer only).
+    pub reasoning: String,
+    /// True when an explicit end-of-turn marker was observed.
+    pub end_turn: bool,
 }
 
 static TOOL_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Generate a unique tool call id: `prefix` + 24 hex characters.
-pub fn new_tool_id(prefix: &str) -> String {
+pub(crate) fn new_tool_id(prefix: &str) -> String {
     let n = TOOL_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     let t = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -161,6 +171,9 @@ fn call_from_json(value: Value, id_prefix: &str) -> Result<ToolCall, String> {
 /// objects separated by whitespace. Any malformed value or invalid object
 /// rejects the whole block.
 fn parse_block_content(content: &str, id_prefix: &str) -> Result<Vec<ToolCall>, String> {
+    if content.len() > crate::output::MAX_PARSER_BLOCK_BYTES {
+        return Err("tool_call block exceeds the parser buffer limit".to_string());
+    }
     let mut values = Vec::new();
     for item in serde_json::Deserializer::from_str(content).into_iter::<Value>() {
         values.push(item.map_err(|e| e.to_string())?);
@@ -265,11 +278,15 @@ pub fn parse_tool_calls_with_prefix(text: &str, id_prefix: &str) -> ParsedToolCa
         ParsedToolCalls {
             text: text.to_string(),
             calls,
+            reasoning: String::new(),
+            end_turn: false,
         }
     } else {
         ParsedToolCalls {
             text: out_text.trim().to_string(),
             calls,
+            reasoning: String::new(),
+            end_turn: false,
         }
     }
 }
@@ -480,7 +497,27 @@ impl StreamToolParser {
                         }
                         continue;
                     }
-                    BlockScan::NeedMore => break,
+                    BlockScan::NeedMore => {
+                        if self.pending_str().len() > crate::output::MAX_PARSER_BLOCK_BYTES {
+                            let view = self.pending_str().to_string();
+                            let raw = if let Some(idx) = view.rfind(CLOSE_TAG) {
+                                let raw = format!("{OPEN_TAG}{}{CLOSE_TAG}", &view[..idx]);
+                                self.consume_pending(idx + CLOSE_TAG.len());
+                                raw
+                            } else {
+                                let raw = format!("{OPEN_TAG}{view}");
+                                self.consume_pending(view.len());
+                                raw
+                            };
+                            self.in_block = false;
+                            self.block_scan = 0;
+                            self.block_in_string = false;
+                            self.block_escape = false;
+                            self.append_text(&raw, &mut out);
+                            continue;
+                        }
+                        break;
+                    }
                 }
             }
 
@@ -520,6 +557,8 @@ impl StreamToolParser {
             return StreamFinish {
                 calls: self.calls,
                 text: buf,
+                reasoning: String::new(),
+                end_turn: false,
             };
         }
         let mut emitted = Vec::new();
@@ -533,6 +572,7 @@ impl StreamToolParser {
         for action in emitted {
             match action {
                 StreamAction::Text(piece) => text.push_str(&piece),
+                StreamAction::Reasoning(_) => {}
             }
         }
         if self.calls.is_empty() {
@@ -543,6 +583,8 @@ impl StreamToolParser {
         StreamFinish {
             calls: self.calls,
             text,
+            reasoning: String::new(),
+            end_turn: false,
         }
     }
 }
@@ -564,13 +606,40 @@ pub fn is_minimax_architecture(arch: Option<&str>) -> bool {
 }
 
 /// Parse generated text with the parser matching the model architecture.
+#[allow(dead_code)]
 pub fn parse_tool_calls_for_arch(
     arch: Option<&str>,
     text: &str,
     id_prefix: &str,
 ) -> ParsedToolCalls {
-    if is_minimax_architecture(arch) {
+    parse_output_for_arch(arch, text, id_prefix, true)
+}
+
+/// Parse generated output for `arch`, optionally extracting tool calls.
+///
+/// Muse-Glimmer always runs its ATEM output parser so reasoning/content
+/// framing is stripped even when the request supplies no tools; tool blocks are
+/// only extracted when `parse_tools` is true. Other architectures delegate to
+/// their tool-call parser when enabled, or return the input unchanged.
+pub fn parse_output_for_arch(
+    arch: Option<&str>,
+    text: &str,
+    id_prefix: &str,
+    parse_tools: bool,
+) -> ParsedToolCalls {
+    if crate::output::is_muse_architecture(arch) {
+        crate::output::parse_muse_output(text, id_prefix, parse_tools)
+    } else if !parse_tools {
+        ParsedToolCalls {
+            text: text.to_string(),
+            calls: Vec::new(),
+            reasoning: String::new(),
+            end_turn: false,
+        }
+    } else if is_minimax_architecture(arch) {
         parse_minimax_tool_calls_with_prefix(text, id_prefix)
+    } else if crate::output::is_deepseek_v41_architecture(arch) {
+        crate::output::parse_deepseek_dsml(text, id_prefix)
     } else {
         parse_tool_calls_with_prefix(text, id_prefix)
     }
@@ -580,12 +649,31 @@ pub fn parse_tool_calls_for_arch(
 pub enum ToolStreamParser {
     Json(StreamToolParser),
     MiniMax(MiniMaxStreamToolParser),
+    Muse(crate::output::MuseStreamParser),
+    DeepSeek(crate::output::DeepSeekDsmlStreamParser),
 }
 
 impl ToolStreamParser {
+    /// Parser with tool-call extraction enabled (used by tests and callers that
+    /// already decided parsing is enabled).
+    #[allow(dead_code)]
     pub fn new(arch: Option<&str>, id_prefix: impl Into<String>) -> Self {
-        if is_minimax_architecture(arch) {
+        Self::new_with_tool_parsing(arch, id_prefix, true)
+    }
+
+    /// Parser honoring whether tools should be extracted. Muse still parses its
+    /// output envelope when `parse_tools` is false.
+    pub fn new_with_tool_parsing(
+        arch: Option<&str>,
+        id_prefix: impl Into<String>,
+        parse_tools: bool,
+    ) -> Self {
+        if crate::output::is_muse_architecture(arch) {
+            ToolStreamParser::Muse(crate::output::MuseStreamParser::new(id_prefix, parse_tools))
+        } else if parse_tools && is_minimax_architecture(arch) {
             ToolStreamParser::MiniMax(MiniMaxStreamToolParser::new(id_prefix))
+        } else if parse_tools && crate::output::is_deepseek_v41_architecture(arch) {
+            ToolStreamParser::DeepSeek(crate::output::DeepSeekDsmlStreamParser::new(id_prefix))
         } else {
             ToolStreamParser::Json(StreamToolParser::new(id_prefix))
         }
@@ -595,6 +683,8 @@ impl ToolStreamParser {
         match self {
             ToolStreamParser::Json(p) => p.feed(delta),
             ToolStreamParser::MiniMax(p) => p.feed(delta),
+            ToolStreamParser::Muse(p) => p.feed(delta),
+            ToolStreamParser::DeepSeek(p) => p.feed(delta),
         }
     }
 
@@ -602,11 +692,13 @@ impl ToolStreamParser {
         match self {
             ToolStreamParser::Json(p) => p.finish(),
             ToolStreamParser::MiniMax(p) => p.finish(),
+            ToolStreamParser::Muse(p) => p.finish(),
+            ToolStreamParser::DeepSeek(p) => p.finish(),
         }
     }
 }
 
-fn parse_xml_attr(attrs: &str, key: &str) -> Result<String, String> {
+pub(crate) fn parse_xml_attr(attrs: &str, key: &str) -> Result<String, String> {
     let mut rest = attrs.trim_start();
     while !rest.is_empty() {
         let Some(eq) = rest.find('=') else {
@@ -745,6 +837,9 @@ impl<'a> MiniMaxXmlCursor<'a> {
 /// call per `<invoke name="...">` element. The body may contain namespace
 /// tokens between tags; they are ignored.
 fn parse_minimax_block_content(body: &str, id_prefix: &str) -> Result<Vec<ToolCall>, String> {
+    if body.len() > crate::output::MAX_PARSER_BLOCK_BYTES {
+        return Err("MiniMax tool_call block exceeds the parser buffer limit".to_string());
+    }
     let cleaned = body.replace(MINIMAX_NS_TOKEN, "");
     let mut cursor = MiniMaxXmlCursor {
         text: &cleaned,
@@ -841,11 +936,15 @@ pub fn parse_minimax_tool_calls_with_prefix(text: &str, id_prefix: &str) -> Pars
         ParsedToolCalls {
             text: out_text,
             calls,
+            reasoning: String::new(),
+            end_turn: false,
         }
     } else {
         ParsedToolCalls {
             text: out_text.trim().to_string(),
             calls,
+            reasoning: String::new(),
+            end_turn: false,
         }
     }
 }
@@ -954,6 +1053,27 @@ impl MiniMaxStreamToolParser {
         loop {
             if self.in_block {
                 let Some(idx) = self.pending_str().find(MINIMAX_CLOSE_TAG) else {
+                    if self.pending_str().len() > crate::output::MAX_PARSER_BLOCK_BYTES {
+                        let view = self.pending_str().to_string();
+                        let mut raw = String::new();
+                        if self.block_prefix_ns {
+                            raw.push_str(MINIMAX_NS_TOKEN);
+                        }
+                        if let Some(idx) = view.rfind(MINIMAX_CLOSE_TAG) {
+                            raw.push_str(MINIMAX_OPEN_TAG);
+                            raw.push_str(&view[..idx]);
+                            raw.push_str(MINIMAX_CLOSE_TAG);
+                            self.consume_pending(idx + MINIMAX_CLOSE_TAG.len());
+                        } else {
+                            raw.push_str(MINIMAX_OPEN_TAG);
+                            raw.push_str(&view);
+                            self.consume_pending(view.len());
+                        }
+                        self.in_block = false;
+                        self.block_prefix_ns = false;
+                        self.append_text(&raw, &mut out);
+                        continue;
+                    }
                     break;
                 };
                 let body = self.pending_str()[..idx].to_string();
@@ -1056,6 +1176,8 @@ impl MiniMaxStreamToolParser {
             return StreamFinish {
                 calls: self.calls,
                 text: buf,
+                reasoning: String::new(),
+                end_turn: false,
             };
         }
         let mut emitted = Vec::new();
@@ -1069,6 +1191,7 @@ impl MiniMaxStreamToolParser {
         for action in emitted {
             match action {
                 StreamAction::Text(piece) => text.push_str(&piece),
+                StreamAction::Reasoning(_) => {}
             }
         }
         if self.calls.is_empty() {
@@ -1077,6 +1200,8 @@ impl MiniMaxStreamToolParser {
         StreamFinish {
             calls: self.calls,
             text,
+            reasoning: String::new(),
+            end_turn: false,
         }
     }
 }
@@ -1219,6 +1344,7 @@ mod tests {
                 for action in parser.feed(&piece) {
                     match action {
                         StreamAction::Text(t) => text.push_str(&t),
+                        StreamAction::Reasoning(_) => {}
                     }
                 }
                 i = end;
@@ -1256,6 +1382,7 @@ mod tests {
             for action in parser.feed(piece) {
                 match action {
                     StreamAction::Text(t) => text.push_str(&t),
+                    StreamAction::Reasoning(_) => {}
                 }
             }
         }
@@ -1289,6 +1416,7 @@ mod tests {
         for action in parser.feed("a<tool_call>not json</tool_call>b") {
             match action {
                 StreamAction::Text(t) => text.push_str(&t),
+                StreamAction::Reasoning(_) => {}
             }
         }
         let finish = parser.finish();
@@ -1304,6 +1432,7 @@ mod tests {
             for action in parser.feed(chunk) {
                 match action {
                     StreamAction::Text(t) => text.push_str(&t),
+                    StreamAction::Reasoning(_) => {}
                 }
             }
         }
@@ -1430,6 +1559,33 @@ mod tests {
     }
 
     #[test]
+    fn oversized_json_block_is_bounded_and_streams_identically() {
+        let big = "x".repeat(crate::output::MAX_PARSER_BLOCK_BYTES + 4096);
+        let raw = format!(
+            "pre <tool_call>{{\"name\":\"f\",\"arguments\":{{\"x\":\"{big}\"}}}}</tool_call> post"
+        );
+        let parsed = parse_tool_calls(&raw);
+        assert!(parsed.calls.is_empty());
+        assert_eq!(parsed.text, raw);
+        let mut parser = ToolStreamParser::new(None, "call_");
+        let mut text = String::new();
+        let chars: Vec<char> = raw.chars().collect();
+        for chunk in chars.chunks(64 * 1024) {
+            let piece: String = chunk.iter().collect();
+            for action in parser.feed(&piece) {
+                match action {
+                    StreamAction::Text(t) => text.push_str(&t),
+                    StreamAction::Reasoning(_) => {}
+                }
+            }
+        }
+        let finish = parser.finish();
+        text.push_str(&finish.text);
+        assert!(finish.calls.is_empty());
+        assert_eq!(text, raw);
+    }
+
+    #[test]
     fn minimax_xml_parses_nested_args_and_multiple_invokes() {
         let raw = format!(
             "Let me check.\n{ns}<tool_call>\n{ns}<invoke name=\"get_weather\">{ns}<city>Paris{ns}</city>{ns}<opts>{ns}<unit>c{ns}</unit>{ns}<tags>{ns}<item>a{ns}</item>{ns}<item>b{ns}</item>{ns}</tags>{ns}<n>1{ns}</n>{ns}</opts>{ns}</invoke>\n{ns}<invoke name=\"get_time\">{ns}</invoke>\n{ns}</tool_call>\nDone",
@@ -1507,6 +1663,7 @@ mod tests {
             for action in parser.feed(&delta) {
                 match action {
                     StreamAction::Text(piece) => text.push_str(&piece),
+                    StreamAction::Reasoning(_) => {}
                 }
             }
         }

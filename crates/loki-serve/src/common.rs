@@ -3,12 +3,13 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::extract::rejection::JsonRejection;
 use axum::http::StatusCode;
 use axum::response::Response;
 use loki_engine::EngineError;
 use serde::Deserialize;
 
-use crate::state::{openai_error, RequestId};
+use crate::state::{anthropic_error, openai_error, RequestId};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
@@ -89,21 +90,105 @@ pub fn classify_engine_error(err: &EngineError) -> (StatusCode, &'static str, St
             "unsupported_feature",
             format!("Unsupported feature: {f}"),
         ),
-        other => (
+        EngineError::InvalidSpeculative(msg) => (
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!("Invalid speculative decoding configuration: {msg}"),
+        ),
+        EngineError::DraftModel(msg) => (
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!("Draft model error: {msg}"),
+        ),
+        EngineError::SlotOutOfRange { slot, slots } => (
+            StatusCode::NOT_FOUND,
+            "slot_not_found",
+            format!("Slot {slot} does not exist (engine has {slots} slots)."),
+        ),
+        EngineError::SlotBusy { slot } => (
+            StatusCode::CONFLICT,
+            "slot_busy",
+            format!("Slot {slot} is busy."),
+        ),
+        EngineError::SlotCacheEmpty { slot } => (
+            StatusCode::CONFLICT,
+            "slot_cache_empty",
+            format!("Slot {slot} has no cached state."),
+        ),
+        EngineError::SnapshotNotFound(name) => (
+            StatusCode::NOT_FOUND,
+            "snapshot_not_found",
+            format!("Slot snapshot not found: {name}"),
+        ),
+        EngineError::InvalidSnapshot(msg) => (
+            StatusCode::BAD_REQUEST,
+            "invalid_snapshot",
+            format!("Invalid slot snapshot: {msg}"),
+        ),
+        EngineError::SnapshotIo(msg) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "snapshot_io_error",
+            format!("Slot snapshot I/O error: {msg}"),
+        ),
+        _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
-            other.to_string(),
+            "The model failed to produce a response.".to_string(),
         ),
     }
 }
 
 pub fn engine_error(err: &EngineError, rid: &RequestId) -> Response {
     let (status, code, msg) = classify_engine_error(err);
+    if status.is_server_error() {
+        tracing::error!(request_id = %rid.0, error = %err, "generation request failed");
+    }
     let err_type = match status {
-        StatusCode::BAD_REQUEST => "invalid_request_error",
+        StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::CONFLICT => {
+            "invalid_request_error"
+        }
         _ => "server_error",
     };
     openai_error(status, err_type, code, msg, rid)
+}
+
+/// Map an Axum JSON extractor rejection to the API-compatible error shape while
+/// preserving meaningful HTTP statuses (413 body too large, 415 missing/wrong
+/// Content-Type, 400 malformed JSON). `anthropic` selects the Anthropic error
+/// envelope.
+pub fn json_rejection_response(rej: JsonRejection, anthropic: bool, rid: &RequestId) -> Response {
+    let text_lower = rej.body_text().to_ascii_lowercase();
+    let status = if text_lower.contains("length limit exceeded")
+        || text_lower.contains("failed to buffer the request body")
+        || text_lower.contains("request body is too large")
+    {
+        StatusCode::PAYLOAD_TOO_LARGE
+    } else {
+        match &rej {
+            JsonRejection::MissingJsonContentType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            _ => StatusCode::BAD_REQUEST,
+        }
+    };
+    let (code, msg) = match status {
+        StatusCode::PAYLOAD_TOO_LARGE => (
+            "payload_too_large",
+            "Request body is too large (maximum 2 MiB).".to_string(),
+        ),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => (
+            "unsupported_media_type",
+            "Content-Type must be application/json.".to_string(),
+        ),
+        _ => ("invalid_json", rej.body_text()),
+    };
+    if anthropic {
+        let kind = match status {
+            StatusCode::PAYLOAD_TOO_LARGE => "request_too_large",
+            _ => "invalid_request_error",
+        };
+        anthropic_error(status, kind, msg, rid)
+    } else {
+        openai_error(status, "invalid_request_error", code, msg, rid)
+    }
 }
 
 pub fn bad_request(code: &str, msg: impl Into<String>, rid: &RequestId) -> Response {

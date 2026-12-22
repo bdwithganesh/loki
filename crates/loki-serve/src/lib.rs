@@ -1,9 +1,13 @@
 //! Loki HTTP server: OpenAI, Anthropic and llama.cpp-compatible endpoints.
 
+#![recursion_limit = "512"]
+
 pub mod common;
 pub mod compat;
+mod memory;
 pub mod messages;
 pub mod openai;
+mod output;
 pub mod state;
 pub mod stream;
 mod tools;
@@ -82,6 +86,13 @@ pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
         addr.parse()
             .unwrap_or_else(|_| std::net::SocketAddr::from(([127, 0, 0, 1], 8080)))
     });
+    let preflight_warnings = match memory::preflight_server_config(&config) {
+        Ok(warnings) => warnings,
+        Err(msg) => anyhow::bail!(msg),
+    };
+    for warning in &preflight_warnings {
+        tracing::warn!("{warning}");
+    }
     let state = AppState::new(config.clone());
     let fail_rx = spawn_model_load(
         state.clone(),
@@ -188,6 +199,13 @@ pub async fn start_server(
         .await
         .with_context(|| format!("failed to bind {addr}"))?;
     let local_addr = listener.local_addr()?;
+    let preflight_warnings = match memory::preflight_server_config(&config) {
+        Ok(warnings) => warnings,
+        Err(msg) => anyhow::bail!(msg),
+    };
+    for warning in &preflight_warnings {
+        tracing::warn!("{warning}");
+    }
     let state = AppState::new(config.clone());
     let fail_rx = spawn_model_load(
         state.clone(),
@@ -1809,6 +1827,343 @@ mod tests {
         assert_eq!(mp["preload_bytes"], 0);
         drop(app);
         drop(state);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn slot_semaphore_bounds_concurrent_generation_admission() {
+        let cfg = ServerConfig {
+            deepseek: Default::default(),
+            max_concurrency: 2,
+            gpu_layers: GpuLayers::Fixed(0),
+            ..config_for_test(
+                std::path::Path::new("unused.gguf"),
+                loki_engine::Device::Cpu,
+            )
+        };
+        let state = AppState::new(cfg);
+        let p1 = state.acquire_slot_permit().await;
+        let p2 = state.acquire_slot_permit().await;
+        let st = state.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut third = tokio::spawn(async move {
+            let _permit = st.acquire_slot_permit().await;
+            let _ = tx.send(());
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(80), &mut third)
+                .await
+                .is_err(),
+            "third permit must wait while both slots are held"
+        );
+        drop(p1);
+        tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+            .await
+            .expect("third permit admitted after release")
+            .unwrap();
+        third.await.unwrap();
+        drop(p2);
+    }
+
+    #[tokio::test]
+    async fn ready_router_validates_requests_and_reports_admin_fields() {
+        use loki_engine::{
+            Device, Engine, EngineOptions, GpuLayers, GpuWeightFormat, KvCacheType, SpeculativeMode,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("loki-serve-api-{}-{}", std::process::id(), n));
+        std::fs::create_dir_all(&root).unwrap();
+        let model = root.join("tiny.gguf");
+        write_tiny_serve_model(&model);
+        let options = EngineOptions {
+            context_size: Some(32),
+            device: Device::Cpu,
+            max_slots: 1,
+            prompt_cache: true,
+            gpu_weights: GpuWeightFormat::F16,
+            gpu_layers: GpuLayers::Fixed(0),
+            kv_type: KvCacheType::F16,
+            vram_budget_mib: None,
+            speculative: SpeculativeMode::Off,
+            draft_model: None,
+            draft_max: loki_engine::DEFAULT_DRAFT_MAX,
+            prompt_cache_dir: None,
+            kv_page_dir: None,
+            kv_pool_mib: None,
+            kv_page_kib: None,
+            moe_expert_cache_mib: None,
+            host_expert_cache_mib: None,
+            mimo2_prefill_chunk: None,
+            moe_expert_format: loki_engine::MoeExpertFormat::Auto,
+            moe_fast_path: loki_engine::MoeFastPath::Auto,
+            max_materialize_bytes: None,
+            offload_mode: loki_engine::OffloadMode::Auto,
+            ram_budget_mib: None,
+            moe_host_cache_mib: None,
+            moe_expert_dir: None,
+            prefetch_slots: 0,
+        };
+        let engine = Engine::load(&model, options).unwrap();
+        let cfg = ServerConfig {
+            deepseek: Default::default(),
+            gpu_layers: GpuLayers::Fixed(0),
+            ..config_for_test(&model, Device::Cpu)
+        };
+        let state = AppState::new(cfg);
+        state.set_engine(engine.clone());
+        let app = router(state.clone());
+
+        // Malformed JSON and missing Content-Type keep clean statuses/shapes.
+        let (status, headers, body) = call(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from("{bad"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(headers.get("x-request-id").is_some());
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"]["code"], "invalid_json");
+
+        let (status, _, body) = call(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "text/plain")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"]["code"], "unsupported_media_type");
+
+        // Oversized bodies are rejected with 413 (2 MiB extractor limit).
+        let mut big = b"{}".to_vec();
+        big.resize((2 << 20) + 64, b' ');
+        let (status, _, body) = call(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from(big))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "unexpected oversized response: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["type"], "error");
+        assert_eq!(v["error"]["type"], "request_too_large");
+
+        // Anthropic malformed JSON uses its error envelope.
+        let (status, headers, body) = call(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/messages")
+                .header("content-type", "application/json")
+                .body(Body::from("{"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(headers.get("request-id").is_some());
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["type"], "error");
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+
+        // Model mismatch -> 404; /v1/models lists the single alias.
+        let (status, _, body) = call(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"model":"other","messages":[{"role":"user","content":"hi"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"]["code"], "model_not_found");
+
+        let (status, _, body) = call(
+            &app,
+            Request::builder()
+                .uri("/v1/models")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["data"][0]["id"], "test-model");
+        assert_eq!(v["data"][0]["max_model_len"], 32);
+
+        let (status, _, _) = call(
+            &app,
+            Request::builder()
+                .uri("/v1/models/other")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Invalid sampling/temperature returns a structured 400.
+        let (status, _, body) = call(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"model":"test-model","messages":[{"role":"user","content":"hi"}],"temperature":-1}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"]["code"], "invalid_request_error");
+
+        // Zero-token completion and /tokenize validation.
+        let (status, _, body) = call(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"model":"test-model","messages":[{"role":"user","content":"t0"}],"max_tokens":0}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "zero-token response: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["choices"][0]["finish_reason"], "length");
+        assert_eq!(v["usage"]["completion_tokens"], 0);
+
+        let (status, _, body) = call(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/tokenize")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"]["code"], "invalid_request_error");
+
+        // Admin endpoints report honest health/props/metrics fields.
+        let (status, _, body) = call(
+            &app,
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["status"], "ok");
+        assert_eq!(v["context_capacity"], 32);
+        assert_eq!(v["max_slots"], 1);
+
+        let (status, _, body) = call(
+            &app,
+            Request::builder()
+                .uri("/props")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["total_slots"], 1);
+        assert_eq!(v["context_capacity"], 32);
+        let memory = v
+            .get("memory")
+            .expect("/props must include memory estimate");
+        assert!(memory["kv_bytes_per_slot"].as_u64().unwrap() > 0);
+        assert_eq!(memory["total_slots"], 1);
+        assert!(memory["warnings"].is_array());
+
+        let (status, headers, body) = call(
+            &app,
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(headers
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/plain"));
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.contains("loki:model_loaded 1"));
+        assert!(text.contains("loki:slots_total 1"));
+        assert!(text.contains("llamacpp:kv_cache_usage_ratio"));
+
+        // Dropping a streaming generation cancels it and releases request state.
+        state.begin_request("req-cancel", 1).await;
+        let params = loki_engine::SamplingParams {
+            max_tokens: 64,
+            temperature: 0.0,
+            ..loki_engine::SamplingParams::default()
+        };
+        let gen_req = loki_engine::GenerateRequest {
+            prompt: "t0".to_string(),
+            prompt_tokens: Some(vec![2, 3]),
+            params,
+            parse_reasoning: false,
+            starts_in_reasoning: false,
+            json_constraint: None,
+            logit_bias: Vec::new(),
+            logprobs: None,
+        };
+        let (rx, guard) = crate::stream::spawn_generation(state.clone(), engine, gen_req, None);
+        drop(rx);
+        drop(guard);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while state.counters_snapshot().2 != 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            state.counters_snapshot().2,
+            0,
+            "dropped stream must release active request counters"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

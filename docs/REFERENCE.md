@@ -576,18 +576,35 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   tools/ATEM markup, `response_format`), Python method-callback mapping `.items()`/string methods
   without template rewriting, `ThinkParser` reasoning parsing for `...`, `<mm:think>...</mm:think>`
   and chat-gated initial reasoning (DeepSeek-V4.1 ` thinking`, GLM open thinking token), MiniMax
-  XML tool-call parsing, and tool definitions passed to templates. Muse-Glimmer ATEM output
-  parsing is deferred (raw markup is decoded).
-- **Tool calling (Qwen/Hermes `<tool_call>` markup):** parses generated
-  `<tool_call>{"name": "...", "arguments": {...}}</tool_call>` blocks (one or more calls, pretty or
-  compact JSON, nested braces, escaped quotes; malformed blocks stay literal text) into OpenAI
-  `message.tool_calls` with `finish_reason: "tool_calls"` and streaming `delta.tool_calls` chunks,
-  and Anthropic `tool_use` content blocks with `stop_reason: "tool_use"` and streaming
-  `content_block_start` / `input_json_delta` / `content_block_stop` events. Parsing only runs when
-  the request supplies non-empty `tools` and `tool_choice` is not `"none"`; assistant tool calls
-  plus `role:"tool"`/`tool_call_id` (OpenAI) and `tool_use`/`tool_result` (Anthropic) history
-  round-trips through the chat templates. Streaming and non-stream parsing produce the same
-  remaining text whitespace: interior whitespace around stripped blocks is preserved, outer
+  XML tool-call parsing, and tool definitions passed to templates. `loki serve` adds native
+  Muse-Glimmer ATEM output parsing (reasoning/content/end-turn/tool-call framing) and
+  DeepSeek-V4.1 DSML tool-call parsing; raw engine/CLI output remains markup.
+- **Tool calling (Qwen/Hermes `<tool_call>`, MiniMax XML, Muse ATEM, DeepSeek DSML):**
+  parses generated `<tool_call>{"name": "...", "arguments": {...}}</tool_call>` blocks (one or
+  more calls, pretty or compact JSON, nested braces, escaped quotes; malformed blocks stay literal
+  text) into OpenAI `message.tool_calls` with `finish_reason: "tool_calls"` and streaming
+  `delta.tool_calls` chunks, and Anthropic `tool_use` content blocks with `stop_reason:
+  "tool_use"` and streaming `content_block_start` / `input_json_delta` / `content_block_stop`
+  events. Architecture dispatch selects the format: `minimaxm31_sakura` uses the MiniMax XML
+  parser (`<invoke name="...">` parameter elements, nested XML depth capped at 64),
+  `deepseek_v41` uses the DSML parser (`<｜DSML｜ calls>`/`<｜DSML｜ function_calls>` with
+  `<｜DSML｜ invoke name="...">` and `<｜DSML｜ parameter name="..." string="true|false">`;
+  values are XML-entity unescaped, `string="true"` stays text and other parameters decode JSON
+  with string fallback; malformed/unclosed blocks stay literal), and `muse-glimmer` uses the native
+  ATEM output parser (`<|start|>assistant to=RECIPIENT<|message|>BODY<|eom|>/<|eot|>`):
+  `to=self` bodies become reasoning (`reasoning_content` / Anthropic `thinking` blocks),
+  other recipients become content, `<|eot|>` records end_turn, and valid
+  `<atem:function_calls>` blocks become tool calls (invokes and parameters parsed leniently;
+  malformed frames/blocks pass through literally; tools-disabled requests still strip ATEM
+  framing and reasoning while keeping ATEM markup as content). `src/output.rs` implements both
+  new parsers as one incremental state machine used for both streaming and non-streaming, so
+  results agree across arbitrary chunk boundaries; tool-call blocks are buffered up to 1 MiB
+  (larger blocks pass through literally), parameter/call counts are capped, and XML recursion is
+  depth-limited where applicable. Parsing only runs when the request supplies non-empty `tools`
+  and `tool_choice` is not `"none"` (except Muse envelope parsing, which always runs); assistant
+  tool calls plus `role:"tool"`/`tool_call_id` (OpenAI) and `tool_use`/`tool_result` (Anthropic)
+  history round-trips through the chat templates. Streaming and non-stream parsing produce the
+  same remaining text whitespace: interior whitespace around stripped blocks is preserved, outer
   whitespace is trimmed when calls are found, and malformed blocks stay literal. A serve-side
   compatibility fallback rewrites supported Python string-strip calls (`.strip`, `.lstrip`, or
   `.rstrip` with no argument or one literal `'\n'`, `"\n"`, `' '`, or `" "` argument, outside Jinja
@@ -785,7 +802,8 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   no-thinking level 8 with closed empty `to=self` message, system rewrite, tools/ATEM/namespaces,
   `response_format`, escaping, tool results) are implemented. Batched prompt prefill/GEMM,
   vision `mmproj`, DFlash2 drafting/speculation, paged KV, snapshots/persistent caches,
-  int8/F16 KV, HF SafeTensors/PyTorch mapping and the native ATEM output parser are deferred.
+  int8/F16 KV, HF SafeTensors/PyTorch mapping and raw CLI/engine ATEM output parsing are
+  deferred (`loki serve` parses ATEM output into reasoning/content/tool calls).
   Verification details, tiny-model HF parity, measured real-artifact timings and gated tests are
   in [docs/MUSE_GLIMMER_CPU.md](MUSE_GLIMMER_CPU.md) and
   [docs/MUSE_GLIMMER_GPU.md](MUSE_GLIMMER_GPU.md).
@@ -1195,9 +1213,9 @@ curl http://127.0.0.1:8080/completion \
 
 | Method & path | Behavior |
 |---|---|
-| `GET /health` | `{"status":"ok","version":...}` once ready |
-| `GET /props` | llama.cpp-shaped server properties and default sampling |
-| `GET /metrics` | Prometheus text (`llamacpp:` and `loki:` series) |
+| `GET /health` | `{"status":"ok","version":...,"model":...,"architecture":...,"context_capacity":...,"max_slots":...,"slots_busy":...,"uptime_seconds":...}` once ready (503 while loading/failed) |
+| `GET /props` | llama.cpp-shaped server properties, default sampling, `max_slots`/`context_capacity`, `memory` estimate (per-slot/total KV bytes, physical RAM, `gpu_backed`, `within_budget`, warnings), `warnings`, and per-adapter summaries: `qwen4exp` (with nested `gpu`), `mimo2`/`mimo2_gpu`, `minimaxm3`, `muse_glimmer` (with nested `gpu`), `glm5_next` (with nested `gpu`), `deepseek_v41`/`deepseek_v41_gpu`, and `offload` |
+| `GET /metrics` | Prometheus text (`llamacpp:` and `loki:` series), including live `kv_cache_usage_ratio`/`kv_cache_tokens`, `requests_processing`, `slots_busy`/`slots_total`, counters and uptime |
 | `GET /slots` | per-slot busy state, cached prefix token count and retained flag |
 | `POST /slots/{id}?action=save|restore|erase` | manual slot KV snapshot save/restore/erase under `--slot-save-path`; optional `{"filename":"name.lokikv"}` body or `filename` query parameter (default `slot-<id>.lokikv`); `200` JSON with slot/tokens/bytes, `400` invalid filename/snapshot/action or no save path, `404` unknown slot or missing snapshot, `409 slot_busy` for a request-owned slot or `409 slot_cache_empty` for an empty slot (a draining autosave slot is not immediately `409`: save waits for its queued/in-flight autosave, restore/erase cancel a queued autosave or wait for an in-flight one; a woken waiter can still return `409 slot_busy` if another request claims the slot first); filename sanitized to a single relative `[A-Za-z0-9._-]` name, checksum/model/backend/KV validation before restore (validation errors preserve pending autosaves); erase removes the slot's auto-persist file and a successful restore removes its stale auto-persist file |
 | `GET /v1/load`, `GET /stats` | load snapshot and last-generation stats |
@@ -1215,7 +1233,18 @@ curl http://127.0.0.1:8080/completion \
 Every `/v1/...` path also answers under a doubled `/v1/v1/...` prefix for clients that append
 `/v1` to an OpenAI-style base URL. Responses carry `x-request-id`; Anthropic endpoints also carry
 `request-id`. `Authorization: Bearer <key>` and `x-api-key: <key>` are accepted when `--api-key`
-is configured.
+is configured. Malformed JSON returns `400 invalid_json` in the endpoint's error envelope;
+oversized bodies (over Axum's 2 MiB JSON limit) return `413 payload_too_large` (Anthropic
+`request_too_large`) and missing/wrong `Content-Type` returns `415 unsupported_media_type`.
+Request admission is bounded by a slot semaphore matching `--max-slots` so excess requests wait
+instead of piling up blocking workers; a panicking generation worker is caught and converted to
+an error response while releasing request counters, and client disconnect/drop cancels the
+generation loop. Startup/runtime memory guardrails estimate per-slot KV/state against physical
+RAM (see the `/props` row above): >85% of physical RAM rejects CPU-path configs with a clear
+`--max-slots`/`--ctx-size` message (unless paged KV is enabled), >60% logs and reports warnings
+in `/props.warnings`/`memory`, and `--max-slots` is capped at 256. Internal engine failures are
+mapped to a generic API error rather than exposing backend details inline; slot/snapshot errors
+use 404/409/400 as documented above.
 
 `POST /v1/chat/completions` also supports constrained JSON via `response_format`
 (`json_object` or `json_schema` with the schema subset listed under Features); the constraint is
@@ -1979,7 +2008,8 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   wgpu hybrid GPU/prefix-hybrid backends). `minimaxm31_sakura` is CPU-only
   (DSpark/MTP/NextN drafting, vision `mmproj`, paged/int8 KV, snapshots
   and speculation are deferred; GLM-5.3-Flash block 45 and vision are skipped/deferred; MiniMax rejects contexts above
-  32768 tokens per slot; Muse-Glimmer ATEM output parsing is deferred). `muse-glimmer` has a
+  32768 tokens per slot; Muse-Glimmer ATEM output parsing is implemented in `loki serve`,
+  raw CLI/engine markup remains). `muse-glimmer` has a
   CPU backend and a wgpu GPU/hybrid prefix runner (see [docs/MUSE_GLIMMER_GPU.md](MUSE_GLIMMER_GPU.md)). Dense weights are re-encoded at load time to
   packed f16 (default), f32, or per-row Q8_0 (32-value blocks with a shared f32 scale, 9 bits/value)
   with dedicated WGSL kernels. MoE experts default (`--moe-expert-format auto`) to raw GGML block
@@ -2016,8 +2046,9 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   dedicated backends, MTP/NextN/DSpark drafting (including the validated GLM-5.3-Flash block
   45), batched Muse-Glimmer prompt prefill, paged KV, snapshots, int8 KV, partial per-layer
   offload for the non-prefix backends and vision are deferred and rejected at load
-  (`mimo2` and `muse-glimmer` are GGUF-only; `muse-glimmer` native ATEM output parsing is
-  deferred; MiniMax-M3 rejects contexts above 32768 tokens per slot).
+  (`mimo2` and `muse-glimmer` are GGUF-only; `muse-glimmer` serve-side ATEM output parsing is
+  implemented while raw CLI/engine markup remains; MiniMax-M3 rejects contexts above 32768 tokens
+  per slot).
 - **Continuous batching caveats:** full-GPU slots batch decode steps of up to 8 active slots into one
   multi-row step when `--max-concurrency > 1` and the shared KV pool fits device buffer limits
   (`pool_bytes ≤ min(max_buffer_size, max_storage_buffer_binding_size)`, `kv_words × slots ≤ u32::MAX`);
@@ -2340,18 +2371,22 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   are rejected with an explicit `UnsupportedArchitecture` error (for example Gemma, DeepSeek
   V2/V3, Mistral 3/5, Flint, Inkling, or other Qwen4/MiMo/GLM/MiniMax/DeepSeek/Muse geometries
   outside the validated layouts).
-- **Tool-call parsing covers `<tool_call>` blocks only:** markup from Qwen2.5/Qwen3/Hermes-style
-  templates is parsed into OpenAI `tool_calls` / Anthropic `tool_use`; for `minimaxm31_sakura`
-  the handlers instead dispatch to the MiniMax XML format (`]<]minimax[>[<tool_call>` with
-  `<invoke name="...">` / parameter elements; streaming and non-streaming, malformed blocks
-  passed through; see [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md)). Bare JSON without tags,
-  Llama-3 `<|python_tag|>` / Mistral `[TOOL_CALLS]` native formats, code-fence-wrapped JSON, and
-  grammar/`tool_choice` constraint enforcement are not implemented (`tool_choice: "none"` disables
-  parsing; other `tool_choice` values do not constrain the model). Streaming holds tool-call payloads
-  until the block/stream ends (text around calls streams live) and emits each call's arguments in a
-  single delta rather than incremental argument JSON deltas. Malformed blocks are returned as text;
-  unclosed blocks/partial tags are emitted at stream end, and streamed remaining text matches
-  non-stream parsing (interior whitespace preserved, outer whitespace trimmed when calls exist).
+- **Tool-call parsing covers `<tool_call>` JSON blocks, MiniMax XML, Muse ATEM and DeepSeek
+  DSML:** markup from Qwen2.5/Qwen3/Hermes-style templates is parsed into OpenAI `tool_calls` /
+  Anthropic `tool_use`; `minimaxm31_sakura` dispatches to the MiniMax XML format
+  (`]<]minimax[>[<tool_call>` with `<invoke name="...">` / parameter elements; see
+  [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md)), `deepseek_v41` to DSML blocks, and
+  `muse-glimmer` to native ATEM frames (see above; streaming and non-streaming, malformed blocks
+  passed through). Bare JSON without tags, Llama-3 `<|python_tag|>` / Mistral `[TOOL_CALLS]`
+  native formats, code-fence-wrapped JSON, and grammar/`tool_choice` constraint enforcement are
+  not implemented (`tool_choice: "none"` disables parsing; other `tool_choice` values do not
+  constrain the model). Streaming holds tool-call payloads until the block/stream ends (text
+  around calls streams live; Muse reasoning streams in the reasoning channel immediately) and
+  emits each call's arguments in a single delta rather than incremental argument JSON deltas.
+  Malformed blocks are returned as text; unclosed blocks/partial tags are emitted at stream end,
+  streamed remaining text matches non-stream parsing (interior whitespace preserved, outer
+  whitespace trimmed when calls exist), and parser buffers are bounded to 1 MiB per tool block so
+  pathological or unbounded markup cannot grow memory without limit.
 
 See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstream features.
 
@@ -2361,9 +2396,9 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (**1078 unit/integration tests + 2 loki-io doctests = 1080 passing test cases; 2 ignored
+Unit tests (**1103 unit/integration tests + 2 loki-io doctests = 1105 passing test cases; 2 ignored
 helpers; RTX 4080 zero GPU adapter skips; 174 GPU/env no-adapter skip lines with real-model env vars
-unset** - split GGUF + multi-format + MiniMax-M3 + MiMo2 CPU/GPU + GLM5-next CPU/GPU + DeepSeek-V4.1 CPU/GPU + Muse-Glimmer CPU/GPU + Qwen4exp CPU/GPU counts:
+unset** - split GGUF + multi-format + MiniMax-M3 + MiMo2 CPU/GPU + GLM5-next CPU/GPU + DeepSeek-V4.1 CPU/GPU + Muse-Glimmer CPU/GPU + Qwen4exp CPU/GPU + serving parsers counts:
 `loki-formats` 101 [24 lib unit tests + 4 `convert` + 16 `hf_mapping` + 11 `inspect` + 11
 `legacy_v3` + 9 `legacy_v3_deepseek` + 9 `safetensors` + 7 `split_gguf` + 10 `torch_bin`],
 `loki-cli` 27 [18 lib + 9 `formats_cli`], `loki-engine` 689 passed + 1 ignored [552 lib passed +
@@ -2373,7 +2408,11 @@ fullstack offload planner/host LRU/disk prefetch ring/expert-tier tests, and env
 `deepseek_v41`, 16 `formats`, 12 `glm5_next`, 6 `glm5_next_config`, 9 `glm5_next_ops`, 6
 `glm5_next_real`, 1 `glm5_next_real_hybrid`, 27 `mimo2`, 10 `minimaxm3`, 21 `muse_glimmer`, 13 `qwen4exp`], `loki-gguf` 101
 passed + 1 ignored helper [89 lib + 1 `simd_env` + 11 `split`], `loki-tokenizer` 16 [13 lib + 3
-`llama4_pre`], `loki-registry` 4, `loki-serve` 66, `loki-io` 74 + 2 doctests): the following historical baseline summary records the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,
+`llama4_pre`], `loki-registry` 4, `loki-serve` 91 [66 baseline + 25 serving tests: 11 output-parser
+tests (`output.rs`: ATEM/DSML streaming parity, malformed/oversized passthrough, XML unescape),
+stream panic conversion, memory guardrails, 2 lib API/admission tests, all-adapter `/props`,
+6 OpenAI Muse/DSML/reasoning tests, 2 Anthropic Muse tests, oversized JSON parser bound],
+`loki-io` 74 + 2 doctests): the following historical baseline summary records the earlier phase counts (627 at the time) and the AVX-512/SIMD dispatch,
 parity, dequant-exactness, masked-tail, and env-override tests** (auto vs forced AVX-512
 per-type fallback, subprocess `LOKI_SIMD` integration test, all 34 dot kernels on
 encoded/edge/zero-scale rows, 5 bit-exact dequant kernels, F16/BF16 special values,
