@@ -18,7 +18,6 @@ use crate::legacy_v3_map::{self, LegacyArchitecture};
 use crate::onnx::OnnxSummary;
 use crate::synthesize::analyze_hf;
 use crate::weights::open_hf_weights_metadata;
-use crate::DEFAULT_MAX_MATERIALIZE_BYTES;
 
 /// One weight file/shard in a [`ModelReport`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -325,10 +324,11 @@ fn inspect_hf(path: &Path, entry: &Path, is_dir: bool) -> Result<ModelReport, Fo
             name = Some(analysis.config.name.clone());
             // `analysis.warnings` already includes container warnings once.
             warnings = analysis.warnings;
-            if analysis.materialized_bytes > DEFAULT_MAX_MATERIALIZE_BYTES {
+            let default_budget = crate::default_max_materialize_bytes();
+            if analysis.materialized_bytes > default_budget {
                 warnings.push(format!(
-                    "requires materializing {} bytes, above the default {} byte budget",
-                    analysis.materialized_bytes, DEFAULT_MAX_MATERIALIZE_BYTES
+                    "requires materializing {} bytes, above the RAM-aware default {} byte budget",
+                    analysis.materialized_bytes, default_budget
                 ));
                 (
                     false,
@@ -346,6 +346,11 @@ fn inspect_hf(path: &Path, entry: &Path, is_dir: bool) -> Result<ModelReport, Fo
             warnings.extend(model.warnings().iter().cloned());
             let hint = error_hint(&err);
             warnings.push(format!("not loadable: {err}"));
+            if let Some(value) = &config_json {
+                if let Some(canonical) = crate::hf::config::arch_of_config_json(value) {
+                    architecture = Some(canonical);
+                }
+            }
             if let Some(peek) = &peek {
                 if architecture.is_none() {
                     architecture = peek.model_type.clone();
@@ -693,7 +698,7 @@ fn inspect_legacy_v3(entry: &Path, path: &Path) -> Result<ModelReport, FormatErr
                     legacy_v3_map::gib(needed)
                 ));
                 warnings.extend(plan.warnings.iter().cloned());
-                if needed > DEFAULT_MAX_MATERIALIZE_BYTES {
+                if needed > crate::default_max_materialize_bytes() {
                     hint = Some(format!(
                         "raise --max-materialize-mib to at least {} MiB for direct loading (materialization {needed} bytes), or run `loki convert <src> -o model.gguf`",
                         needed.div_ceil(1024 * 1024)

@@ -277,6 +277,12 @@ Always-run tests (`cargo test --workspace`):
 - `loki-formats` inspect test reports `muse-glimmer` GGUF as loadable; CLI guard
   unit test covers the CPU-only architectures (`minimaxm31_sakura`,
   `glm5-next`, `deepseek_v41`) and accepts explicit GPU layers for `muse-glimmer`.
+- Hugging Face Muse-Glimmer synthesis/convert coverage lives in
+  `crates/loki-formats/tests/muse_glimmer_hf.rs` (6 tests: metadata/tensor semantics,
+  F32/BF16/F16 and PyTorch `.bin` round-trips, multimodal vision-tensor skipping,
+  config/tokenizer/tensor rejections, dedicated-HF inspect hints) and
+  `crates/loki-engine/tests/muse_glimmer_hf.rs` (direct HF `Engine::load` vs converted
+  copy GGUF greedy/logprob parity, q8_0 converted GGUF load, materialization budget).
 
 Full workspace after merging master `55d6a77` and the GPU audit fixes (env
 unset): `cargo test --workspace` = **1051 unit/integration + 2 doctests = 1053

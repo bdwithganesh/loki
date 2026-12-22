@@ -1644,8 +1644,9 @@ impl<'a> Mapper<'a> {
         source: &str,
     ) -> Result<(), FormatError> {
         let expected_src = match op {
-            F32Op::Bf16AddOne | F32Op::GdnConv1d => GgmlType::BF16,
-            F32Op::F32NegExpDeinterleave => GgmlType::F32,
+            F32Op::Bf16AddOne | F32Op::Bf16ToF32 | F32Op::GdnConv1d => GgmlType::BF16,
+            F32Op::F16AddOne | F32Op::F16ToF32 => GgmlType::F16,
+            F32Op::F32AddOne | F32Op::F32NegExpDeinterleave => GgmlType::F32,
         };
         check_ty(s, expected_src, src)?;
         let numel = product(dims, name)?;
@@ -2728,6 +2729,7 @@ pub fn build_qwen4_plan(
         materialize_bytes: mapper.materialize_bytes,
         warnings,
         tied_output: false,
+        preserve_f32_norms: false,
     };
     Ok((metadata, plan))
 }

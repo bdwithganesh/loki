@@ -21,8 +21,8 @@ pre-GGUF GGML and ONNX files (inspect-only).
 |---|---|---|---|---|---|
 | **GGUF** (v1–v3, single file) | Yes (`.gguf`, `GGUF` magic) | Yes | **Yes** — unchanged native mmap parser | No (already GGUF; use `loki quantize`) | Existing GGUF parsing/validation/error behavior is byte-identical |
 | **Split GGUF** (`<prefix>-NNNNN-of-MMMMM.gguf`, `split.count > 1`) | Yes ? any shard path or a directory containing the shard set | Yes ? merged tensor/dtype/byte totals, shard list, architecture hint (unsupported architectures report `loadable: false` with a hint) | **Yes** for architectures with engine adapters (`llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`, `mimo2`, `glm5-next`, `minimaxm31_sakura`, `muse-glimmer`); unsupported architectures inspect with a clear hint | **Yes** ? merges the shard set into one canonical GGUF (`copy` byte-identical tensors, casts/quant supported) | Zero-copy mmap per shard; global metadata from shard 0; validated `split.no`/`split.count`/`split.tensors.count`, unique tensor names, per-shard data bounds; missing/extra/truncated shard errors name the file; `*.incomplete` and non-matching companions ignored |
-| **SafeTensors** single file | Yes (`.safetensors`, header sniff) | Yes | **Yes** for `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral` | **Yes** (`copy`, casts, quant types/recipes) | Zero-copy mmap-backed virtual GGUF view; `config.json` and tokenizer files are read from the same directory |
-| **SafeTensors** sharded / Hugging Face directory | Yes (`model.safetensors.index.json`, `model.safetensors`, or a single `*.safetensors`) | Yes | **Yes** (same architectures) | **Yes** | Index is cross-validated against every shard's header and tiling |
+| **SafeTensors** single file | Yes (`.safetensors`, header sniff) | Yes | **Yes** for `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `muse-glimmer`; other dedicated adapters (`mimo2`, `glm5-next`, `minimaxm31_sakura`, `qwen4exp` HF configs) inspect/identify but are rejected with an adapter-specific hint | **Yes** for the same directly loadable architectures (`copy`, casts, quant types/recipes) | Zero-copy mmap-backed virtual GGUF view; `config.json` and tokenizer files are read from the same directory |
+| **SafeTensors** sharded / Hugging Face directory | Yes (`model.safetensors.index.json`, `model.safetensors`, or a single `*.safetensors`) | Yes | **Yes** (same architectures) | **Yes** (same architectures) | Index is cross-validated against every shard's header and tiling; Muse-Glimmer text-only and multimodal wrappers are mapped (vision tower tensors skipped with a warning) |
 | **PyTorch `.bin`** (zip archive: single, sharded, or HF directory) | Yes (`PK\x03\x04` + `data.pkl`; `pytorch_model.bin.index.json`, `pytorch_model.bin`, single `*.bin`/`*.pt`/`*.pth`) | Yes | **Yes** (same architectures; HF dirs prefer SafeTensors when both exist) | **Yes** | Hand-written ZIP + ZIP64 reader and restricted pickle VM; stored members zero-copy, deflate via pure-Rust `flate2` |
 | **Legacy-v3 container** (`.ninfer`, magic `NINFER\0\x03`) | Yes (magic or `.ninfer` extension) | **Yes** - components, objects, bindings, resources, adapter plan/materialization estimate | **Yes** for canonical Qwen4-35B-A3B (`qwen4exp`, materialized transforms) and DeepSeek-V4.1-Flash main + Engram companion containers (`deepseek_v41`, zero-copy over two mmaps); other architectures are inspect-only with a clear hint | **Yes** for canonical Qwen4 (`copy`, casts, quant types/recipes); DeepSeek-V4.1 is rejected with a two-container hint (direct load only) | Header-only reader (JSON metadata capped at 64 MiB); embedded tokenizer/chat template resources; zero-copy for ~30 GiB of Qwen4 weights, ~13.61 GiB materialized for packed/reordered/cast tensors; DeepSeek-V4.1 maps 1039 tensors with 0 bytes materialized |
 | **Old GGML checkpoints** (`ggml`, `ggmf`, `ggjt`, `ggla` magics, either byte order) | Yes | **Yes** (inspect-only) | No | No | Bounded header/hparams/vocab/tensor-directory summary; hint to convert with its original toolchain |
@@ -38,9 +38,14 @@ pre-GGUF GGML and ONNX files (inspect-only).
 > checkpoints (torch<1.6 pickle), big-endian `.bin` archives, encrypted zips, TorchScript (`code/`)
 > archives, GPTQ/AWQ/bitsandbytes/FP8 and quantized (`_rebuild_qtensor`) tensors are rejected with
 > explicit errors. GGUF `muse-glimmer` checkpoints load through the dedicated CPU + wgpu
-> GPU/hybrid backend (`docs/MUSE_GLIMMER_CPU.md`, `docs/MUSE_GLIMMER_GPU.md`);
-> SafeTensors/PyTorch conversion for `muse_glimmer` is not yet
-> synthesized (inspect-only / deferred) and vision `mmproj` / DFlash2 draft GGUFs are not loaded.
+> GPU/hybrid backend (`docs/MUSE_GLIMMER_CPU.md`, `docs/MUSE_GLIMMER_GPU.md`); Hugging Face
+> SafeTensors/PyTorch checkpoints for `muse_glimmer_text` / `muse_glimmer` are synthsized into the
+> canonical `muse-glimmer` virtual GGUF view (Q/K row-interleave, centered-norm `+1`, synthesized
+> Q/K norm vectors) and convert with `loki convert`. Dedicated HF configs for `mimo_v2_flash`,
+> `glm5_next`, `minimax_m3_vl` and `qwen4_exp_text` are recognized by `loki inspect`
+> (`loadable: false` with an adapter-specific hint) but their tensor synthesis is not enabled.
+> Vision `mmproj` / DFlash2 draft GGUFs are not loaded; Muse-Glimmer vision-tower tensors in a
+> multimodal HF directory are skipped with a warning (text model only).
 
 **GGUF direct-load architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`,
 `mixtral`, `qwen4exp` (CPU and wgpu hybrid GPU backend with GPU routing/indexer selection and batched prompt prefill), `mimo2` (hybrid sliding-window/full-attention MoE, CPU +
@@ -50,9 +55,15 @@ split GGUF shard sets),
 `deepseek_v41` (DeepSeek-V4.1-Flash CPU and wgpu hybrid GPU backends; the real model is loaded from legacy v3
 `.ninfer` main + Engram companion containers, GGUF metadata/tensor validation follows the same
 strict inventory) and `muse-glimmer` (Muse-Glimmer 1.5 30B dense text, CPU + wgpu GPU/hybrid
-prefix backend, GGUF-only; see `docs/MUSE_GLIMMER_GPU.md`).
+prefix backend; GGUF plus Hugging Face SafeTensors/PyTorch text or multimodal-wrapper
+checkpoints with streaming conversion; see `docs/MUSE_GLIMMER_GPU.md`).
 `loki inspect` marks a GGUF file loadable when its architecture is in this
 list, all tensor storage types are supported, and `tokenizer.ggml.tokens` is present.
+Dedicated HF synthesis support matrix: `muse-glimmer` is directly loadable (SafeTensors/PyTorch
+single, sharded and HF directory), convertible and inspectable; `mimo2`, `glm5-next`,
+`minimaxm31_sakura` and `qwen4exp` HF configs are recognized and reported by `loki inspect`
+with `loadable: false` and explicit hints (GGUF / legacy v3 paths remain the supported
+direct/convert routes for those adapters).
 
 ## CLI overview
 
@@ -92,8 +103,9 @@ loki convert path\to\split-model-dir -o merged.gguf
 loki convert path\to\split-model-00002-of-00004.gguf -o merged.gguf --quant q8_0
 
 # Materialization budget for PyTorch deflated storage / gathers, HF MoE gathers
-# and legacy v3 packed/reordered/cast tensors (MiB; default 16384 = 16 GiB;
-# applies to direct loading and convert)
+# and legacy v3 packed/reordered/cast tensors (MiB; RAM-aware default
+# min(16 GiB, 25% physical RAM), ~3072 on a 12 GiB machine, max 16384;
+# applies to direct loading; `loki convert` streams planned row transforms)
 loki --max-materialize-mib 4096 run path\to\qwen4.ninfer --prompt "Hello"
 # or LOKI_MAX_MATERIALIZE_MIB=4096
 ```
@@ -158,17 +170,18 @@ path → detect_format
   `MaterializationRequired { needed, budget }` and allocates no partial extras. After the container
   opens, planned HF gathers are summed and checked against the same budget (the hint points to
   raising `--max-materialize-mib` or running `loki convert <src> -o model.gguf`). The default
-  budget is 16 GiB. The CLI parses the MiB value once with checked overflow arithmetic, so huge
-  values are rejected instead of wrapping. `loki convert` applies the same budget (default 16 GiB,
-  or the global `--max-materialize-mib` value) to PyTorch deflated storage / non-contiguous gathers;
+  budget is the RAM-aware default `min(16 GiB, 25% of physical RAM)` (512 MiB floor). The CLI
+  parses the MiB value once with checked overflow arithmetic, so huge
+  values are rejected instead of wrapping. `loki convert` applies the same budget (RAM-aware
+  default, or the global `--max-materialize-mib` value) to PyTorch deflated storage / non-contiguous gathers;
   its planned tensor copies/casts/quantization are streamed into the GGUF writer without
   materializing whole tensors, so large MoE checkpoints convert in bounded memory once the gather
   budget is satisfied.
   **Real-checkpoint note:** per-expert-interleaved Qwen3-MoE and Mixtral checkpoints store
   `experts.{e}.{proj}` tensors interleaved per expert (not grouped by projection), so expert
   ranges are not adjacent and do not coalesce zero-copy; their gate/up/down stacks are
-  materialized within the budget. Large BF16 MoE checkpoints can therefore exceed the default
-  16 GiB and be rejected with `MaterializationRequired` (raise `--max-materialize-mib` or use
+  materialized within the budget. Large BF16 MoE checkpoints can therefore exceed the RAM-aware
+  default and be rejected with `MaterializationRequired` (raise `--max-materialize-mib` or use
   `loki convert` with an adequate budget).
 - **Virtual view invariants.** `GgufFile::is_virtual() == true`, `version() == 3`,
   `alignment() == 1`, `data_offset() == 0`, `file_len()` is the sum of backing
@@ -282,6 +295,27 @@ shard number and total shard count) and carry `split.no` (0-based shard index), 
 | `qwen3` / `Qwen3ForCausalLM` | `qwen3` | Q/K RMSNorm (`q_norm`/`k_norm`) supported |
 | `qwen3_moe` / `Qwen3MoeForCausalLM` | `qwen3moe` | Top-k experts, Q/K RMSNorm |
 | `mixtral` / `MixtralForCausalLM` | `mixtral` | Top-k experts (`w1`/`w2`/`w3`) |
+| `muse_glimmer_text` / `MuseGlimmerTextModel` (or multimodal wrapper `muse_glimmer` / `MuseGlimmerForConditionalGeneration` with nested `text_config`) | `muse-glimmer` | Dense SwiGLU text model; centered norms, attention output gate, sliding/NoPE schedule, synthesized Q/K norm vectors, logit multiplier/softcap |
+
+`muse-glimmer` config fields: `hidden_size`, `num_hidden_layers`, `num_attention_heads`,
+`num_key_value_heads`, `head_dim`, `intermediate_size`, `vocab_size`,
+`max_position_embeddings`, `rms_norm_eps`, `post_norm_eps` (must be `1e-8`),
+`hidden_activation`/`hidden_act` (must be `silu`), `attention_bias: false`,
+`sliding_window`, `layer_types` (or the default full-attention every 4th layer counted from
+the end; the canonical 52-layer `[sliding, sliding, sliding, full] * 13` schedule is enforced),
+`rope_parameters` (`rope_type: default`, `rope_theta`) or top-level `rope_theta`,
+optional `layer_rope_theta` (`0` on full/NoPE layers, the global theta on sliding layers),
+`qk_scale_factor` (default `3.87`), `output_multiplier` -> `muse-glimmer.logit_scale`
+(default `0.19611613513818404`), `final_logit_softcapping` -> `muse-glimmer.final_logit_softcapping`
+(default `20.0`), `tie_word_embeddings: false` (an untied `lm_head.weight` is required), and
+token ids. Metadata emits `general.type=model`, the 14 required `muse-glimmer.*` keys and
+`tokenizer.ggml.pre=llama4`; the tokenizer must be the GPT-2 byte-level BPE / llama4 (GPT-4o
+o200k) pre-tokenizer (SentencePiece `tokenizer.model` is rejected for Muse-Glimmer) with
+`<|eot|>` emitted as `tokenizer.ggml.eot_token_id` when present. Vision tensors in a
+multimodal wrapper (`model.vision_tower.*`, `model.vision_adapter.*`, `model.vision_projection.*`)
+are skipped with a warning. `quantization_config` in `config.json` is rejected as
+`PreQuantized`; non-default RoPE scaling, `tie_word_embeddings: true`, biases, unknown tensors
+and mismatched shapes are rejected.
 
 Mapped fields: `hidden_size` → `embedding_length`, `num_hidden_layers` →
 `block_count`, `intermediate_size` / `moe_intermediate_size` →
@@ -368,6 +402,20 @@ a `.weight` suffix (Transformers v5 / raw-parameter style: `mlp.experts.gate_up_
 `down_proj.weight` (or both `gate_up_proj` and `gate_up_proj.weight`) is rejected as ambiguous.
 | Mixtral `block_sparse_moe.gate.weight` | `blk.l.ffn_gate_inp.weight` | `[E,H]` → `[H,E]` |
 | Mixtral `block_sparse_moe.experts.e.{w1,w3,w2}.weight` | `ffn_{gate,up,down}_exps.weight` (w1=gate, w3=up, w2=down) | `[H,ff,E]`, `[H,ff,E]`, `[ff,H,E]` |
+| Muse-Glimmer `embed_tokens.weight` / `lm_head.weight` | `token_embd.weight` / `output.weight` | `[V,H]` -> `[H,V]` |
+| Muse-Glimmer `norm.weight` | `output_norm.weight` | `[H]`, cast to F32 if BF16/F16 |
+| Muse-Glimmer `layers.l.input_layernorm.weight`, `post_attention_layernorm.weight`, `pre_feedforward_layernorm.weight`, `post_feedforward_layernorm.weight` | `blk.l.attn_norm.weight`, `post_attention_norm.weight`, `ffn_norm.weight`, `post_ffw_norm.weight` | `[H]` F32, centered weight `+1` (BF16/F16/F32 source) |
+| Muse-Glimmer `self_attn.{q,k}_proj.weight` | `blk.l.attn_{q,k}.weight` | `[H,q_dim]` / `[H,kv_dim]`; rows reordered from split-half `rotate_half` to interleaved GGML-NORM pairs per head |
+| Muse-Glimmer `self_attn.{v,o,gate}_proj.weight`, `mlp.{gate,up,down}_proj.weight` | `blk.l.attn_{v,output,gate}.weight`, `ffn_{gate,up,down}.weight` | reversed dims, raw bytes unchanged |
+| Muse-Glimmer synthesized Q/K norm gains | `blk.l.attn_q_norm.weight` (all `qk_scale_factor`), `attn_k_norm.weight` (all `1.0`) | `[head_dim]` F32 constants |
+
+The Muse-Glimmer mapping enforces exactly `3 + 14 * layers` tensors with the same names,
+shapes, and F32 norm rules as the GGUF loader (`MuseGlimmerConfig::validate_tensors`). Direct
+loading materializes the Q/K row-interleaved matrices and F32 norm transforms (about 3.0 GiB
+for a BF16 52-layer 30B checkpoint; bounded by `--max-materialize-mib` / the RAM-aware default),
+while `loki convert` streams every row reorder/norm transform with bounded row batches and no
+whole-model materialization. Quant conversion (`loki convert --quant ...`) keeps all `*_norm.weight`
+tensors F32 (reported as fallbacks) because the Muse-Glimmer loader requires F32 norms.
 
 Every mapped tensor is shape-checked against the config-derived geometry
 (embedding `[vocab_size, hidden]`, attention projection rows/columns, expert
@@ -501,7 +549,7 @@ rejected for loading with `UnsupportedDType`). Pre-quantized tensor suffixes (`.
   partial extras). The metadata-only view (`open_metadata`, used by `loki inspect`) computes the
   same required bytes and synthetic buffer ids without decompressing or gathering payloads and adds
   `metadata-only inspection: ... require decompression/gathering to load` warnings; if the
-  required bytes exceed the default 16 GiB budget `inspect` reports `loadable: false` with the
+  required bytes exceed the RAM-aware default budget `inspect` reports `loadable: false` with the
   raise-budget/convert hint. Larger single gathers fail with `UnsupportedLayout`.
 - Sharded `pytorch_model.bin.index.json` uses the same validation as SafeTensors (`weight_map`,
   relative shard names confined to the model directory, exact per-shard tensor sets, optional
@@ -675,8 +723,10 @@ many-to-one expert bindings): 912 GGUF tensors, **14,611,213,824 bytes (13.61 Gi
 (12.41 GiB gate/up de-interleave, 0.74 GiB GDN `attn_qkv_gate` head reorder, 0.18 GiB
 `attn_q` head reorder, 0.17 GiB HC `down+inject` concats, MTP `eh_proj` interleave and casts),
 while the PLE table (21.76 GiB Q8_0), routed `down` experts (7.47 GiB), embeddings/head and the
-remaining tensors stay zero-copy mmap slices. The default 16 GiB `--max-materialize-mib` budget
-covers it; lowering the budget below 13.61 GiB fails with `MaterializationRequired` (hint: raise
+remaining tensors stay zero-copy mmap slices. The RAM-aware default `--max-materialize-mib`
+budget (`min(16 GiB, 25% physical RAM)`) must cover it (on a 12 GiB machine use an explicit
+higher budget or `loki convert`); lowering the budget below 13.61 GiB fails with
+`MaterializationRequired` (hint: raise
 the budget or run `loki convert <src> -o model.gguf`). With the container's Q8_0 PLE table the
 greedy France answer is `Paris` + stop 248046; PLE row values differ from Q5_0 GGUF files by
 quantization noise only.
@@ -714,10 +764,19 @@ sliding window + boolean pattern, RoPE theta, logit scale and final softcap), to
 `3 + 14 * layer` tensor names/shapes and F32 norms with supported matrix types, plus checked
 full-file byte ranges; unknown `muse-glimmer.*` keys are rejected while `general.*` auxiliary,
 `atomic.*` ablation and `quantize.*` importance metadata are ignored because edits are already
-baked into the stored weights. Hugging Face SafeTensors/PyTorch input for `muse_glimmer` is not
-mapped by this build (a future conversion would need to invert the stored conventions: Q/K RoPE
-row un-permutation, `+1` centered norm gains, synthesized 3.87/1.0 Q/K norm vectors and interleaved
-RoPE). The `tokenizer.ggml.pre = llama4` byte-level BPE pre-tokenizer (GPT-4o/o200k regex,
+baked into the stored weights. Hugging Face SafeTensors/PyTorch input for Muse-Glimmer
+(`model_type = muse_glimmer_text`, or a multimodal `muse_glimmer` wrapper with `text_config`)
+is synthesized into the canonical `muse-glimmer` virtual GGUF view: the mapper inverts the
+stored conventions (per-head Q/K projection rows are reordered from split-half `rotate_half`
+to interleaved GGML-NORM pairs, centered layer norms gain `+1` as F32, Q/K norm gains are
+synthesized as constant F32 `3.87` / `1.0` vectors, and final `output_norm.weight` is cast to
+F32 without shifting). Vision tower/adapter/projection tensors in multimodal directories are
+skipped with a warning. `loki convert` streams the row permutations and norm transforms with
+bounded row batches; `--quant` recipes keep every `*_norm.weight` tensor F32 (reported as
+fallbacks) so the converted GGUF stays loadable by `MuseGlimmerConfig::validate_tensors`.
+HF tokenizers must classify as `tokenizer.ggml.pre = llama4` (GPT-2 byte-level BPE over the
+GPT-4o/o200k pre-tokenizer); `<|eot|>` is emitted as `tokenizer.ggml.eot_token_id` when present.
+The `tokenizer.ggml.pre = llama4` byte-level BPE pre-tokenizer (GPT-4o/o200k regex,
 aliases `gpt-4o`/`kanana2`/`talkie`) is implemented in `loki-tokenizer` and the native chat
 renderer lives in `loki-engine/src/chat.rs`. The complete IQ4_XS file (15,218,454,464 bytes)
 inspects in 1.37 s as 731 tensors (`f32` 313, `iq4_xs` 365, `q5_K` 52, `q6_K` 1, loadable),
@@ -758,6 +817,12 @@ Without a companion the main container is still inspectable (`loadable: false` w
 hint); a degraded direct load is possible through `Engine::load_with_engram` with `no_engram`
 (`--no-engram`), which skips companion discovery and validation entirely (even an explicit table
 path is ignored). `loki convert` rejects these containers with a clear two-container hint.
+Feasibility review: a canonical GGUF conversion would have to merge the ~138 GiB main+DSpark
+container and ~103 GiB Engram companion (~241 GiB total) through a streaming writer for the
+packed expert/Engram layouts and emit a single file larger than typical free disk/RAM budgets;
+the current adapter is a read-only zero-copy virtual view over two mmaps, so conversion stays
+deferred and the rejection explains both the two-container layout and the direct-load flags
+(`--engram-table` / sibling auto-discovery / `--no-engram`).
 Engine/CLI usage, forward math, state, streaming memory and measured CPU performance are
 documented in [`DEEPSEEK_V41_CPU.md`](DEEPSEEK_V41_CPU.md); the explicit wgpu hybrid GPU
 backend (full GPU text forward, host Engram gather, host router/indexer selection readbacks,
@@ -774,8 +839,8 @@ canonical Qwen4 legacy v3 (`.ninfer`) containers:
 - The synthesis plan is identical to direct loading. Planned tensor copies/casts/quantization are
   streamed into `GgufStreamBuilder` (no whole-tensor materialization), while container
   materialization (PyTorch deflated storage decompression + non-contiguous gathers) is charged
-  against `ConvertOptions.max_materialize_bytes` (CLI: global `--max-materialize-mib`, default
-  16 GiB) before each allocation; over-budget inputs fail with `MaterializationRequired` and no
+  against `ConvertOptions.max_materialize_bytes` (CLI: global `--max-materialize-mib`,
+  RAM-aware default `min(16 GiB, 25% physical RAM)`) before each allocation; over-budget inputs fail with `MaterializationRequired` and no
   output/temp file. Metadata (config + tokenizer), tensor names, dims, order and payloads are
   copied. For legacy v3 inputs, legacy transforms (row/block reorders, casts, `+1`, `-exp`,
   convolution reorder, gate/up de-interleave) are streamed or computed per small tensor without
@@ -986,7 +1051,7 @@ container test).
   HF synthesis validation (config, tokenizer, tensor mapping, dtype, pre-quantization, materialize
   budget). PyTorch inspection is metadata-only: ZIP headers + `data.pkl`, no storage decompression
   or gathers; required decompression/gather bytes are reported through metadata-only warnings, and
-  if they plus planned gathers exceed the default 16 GiB budget the report is `loadable: false`
+  if they plus planned gathers exceed the RAM-aware default budget the report is `loadable: false`
   with the raise-budget/convert hint. Container warnings are included exactly once. `resources`
   lists present sidecar files.
 - **Legacy v3 (`.ninfer`)**: format/container `"legacy_v3"`; architecture `"qwen4exp"` only when
@@ -996,7 +1061,7 @@ container test).
   `total_tensor_bytes`/`dtypes` count the container's tensor objects (resources excluded);
   `resources` lists referenced resource object ids; `shards` has one entry for the container
   file. For Qwen4 the full adapter plan is validated without materializing weights: the report
-  is loadable when the plan succeeds and `materialize_bytes` fits the default 16 GiB budget
+  is loadable when the plan succeeds and `materialize_bytes` fits the RAM-aware default budget
   (the adapter warning reports the **consumed** container binding count, the **ignored**
   vision/proposal binding count, the output GGUF tensor count (e.g. `consumed 32491 container
   bindings (443 vision/proposal bindings ignored) -> 912 GGUF tensors`) and exact materialization
@@ -1080,6 +1145,12 @@ deferred work are in `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`.
   views or deflated PyTorch storage can exceed RAM for large checkpoints; the budget error points
   at raising `--max-materialize-mib` or running `loki convert <src> -o model.gguf` (which applies
   the same materialization budget to container decode/gathers and streams planned tensors).
+  The default direct-load budget is RAM-aware: `min(16 GiB, 25% of physical RAM)` with a 512 MiB
+  floor (about 3 GiB on a 12 GiB workstation, preventing the old fixed 16 GiB default from
+  OOMing a 12 GiB machine); explicit `--max-materialize-mib` overrides it. `loki inspect` uses
+  the same RAM-aware default when deciding `loadable`. Muse-Glimmer HF direct loading charges
+  its Q/K row-interleave materialization (~3.0 GiB for a BF16 52-layer checkpoint) against this
+  budget, while `loki convert` streams it without charging row/transform memory.
   Per-expert-interleaved Qwen3-MoE/Mixtral checkpoints do not coalesce zero-copy.
 - PyTorch `.bin`: stored members stay mmap-backed; referenced stored payloads are CRC32-checked
   once before zero-copy use. Deflated members are decompressed once into owned buffers (CRC32 +
@@ -1104,14 +1175,18 @@ deferred work are in `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`.
   header-only (JSON metadata ≤64 MiB, ≤1M objects, ≤5M bindings, ≤4096 parts per binding, shape
   rank 1–4); only `text` components for the canonical Qwen4-35B-A3B layout load or convert, and
   only self-contained single-payload containers (`files` with one inline entry) are loadable.
-  Direct loading a real Qwen4 `.ninfer` materializes 14,611,213,824 bytes (13.61 GiB) inside the
-  default 16 GiB budget; `loki convert` streams the same transforms without materializing whole
-  tensors. Other legacy v3 architectures remain inspect-only until an architecture adapter is
+  Direct loading a real Qwen4 `.ninfer` materializes 14,611,213,824 bytes (13.61 GiB), so the
+  RAM-aware default (about 3 GiB on 12 GiB RAM) rejects it unless `--max-materialize-mib` is
+  raised explicitly; `loki convert` streams the same transforms without materializing whole
+  tensors and is the 12 GiB-safe path. Other legacy v3 architectures remain inspect-only until an architecture adapter is
   added.
 - Vision towers/mmproj, shared-expert MoE, sliding-window attention, non-SiLU
   activations, and pre-quantized GPTQ/AWQ/FP8/bitsandbytes checkpoints are not
-  supported by the Hugging Face synthesis path (dedicated GGUF architectures such as `qwen4exp`
-  and `mimo2` have their own validated loaders; `mimo2` is GGUF-only). Legacy non-zip PyTorch checkpoints (torch<1.6), big-endian `.bin` archives,
+  supported by the generic Hugging Face synthesis path (dedicated GGUF architectures such as
+  `qwen4exp` and `mimo2` have their own validated loaders; `muse-glimmer` HF text checkpoints
+  have a dedicated synthesis path with `llama4` tokenizer handling and vision tensors skipped;
+  `mimo2` remains GGUF-only, and `glm5-next`/`minimaxm31_sakura`/`qwen4exp` HF configs are
+  inspect-only with clear hints). Legacy non-zip PyTorch checkpoints (torch<1.6), big-endian `.bin` archives,
   encrypted zips and TorchScript archives are rejected.
 
 ## Dependencies and licenses
@@ -1131,8 +1206,17 @@ deferred work are in `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`.
 
 - Legacy v3 architecture adapters beyond Qwen4-35B-A3B and the DeepSeek-V4.1-Flash main +
   Engram companion pair are inspect-only; vision towers and MTP/DSpark execution remain out of
-  scope. Hugging Face SafeTensors/PyTorch conversion for `muse_glimmer` is not mapped yet
-  (`muse-glimmer` GGUF files load directly through the dedicated CPU + GPU/hybrid backend). Engine
+  scope. Hugging Face SafeTensors/PyTorch conversion is implemented for `muse-glimmer` (text
+  model); HF tensor synthesis for the other dedicated adapters (`mimo2` fused QKV/stacked expert
+  3-D tensors over the fixed 51-block geometry, `glm5-next` split MoE/KDA/MLA/mHC, `minimaxm31_sakura`
+  MSA/indexer/MoE, and `qwen4exp` PLE/hyper-connections/GDN/QSA) remains deferred: their HF
+  configs are recognized by `loki inspect` with `loadable: false` and an adapter-specific hint,
+  while their GGUF and legacy v3 container paths stay supported. DeepSeek-V4.1 `.ninfer` -> GGUF
+  conversion is also deferred after feasibility review: the ~241 GiB two-container (main+DSpark
+  plus Engram companion) model would need a new streaming writer that combines both containers'
+  packed expert/Engram layouts into one canonical GGUF; the current mapper is a read-only
+  zero-copy virtual view over two mmaps and already validates all 1039 tensors. `loki convert`
+  rejects it with a two-container hint pointing at direct loading. Engine
   architecture adapters for remaining split/inspect-only GGUFs (other families) are still
   pending: their shard sets open and inspect (merged tensors/bytes/shards, `loadable: false`
   hint) and can be merged with `loki convert`, but cannot run until adapters exist.
@@ -1166,6 +1250,22 @@ deferred work are in `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`.
   from directory names, full shard-set inspect when complete, otherwise `SplitMissingShard`
   naming the derived part 1 without touching `.incomplete`; a synthetic complete/missing-part-1
   checker test covers both branches with a custom prefix).
+- `crates/loki-formats/tests/muse_glimmer_hf.rs` (6 tests): tiny SafeTensors/PyTorch Muse-Glimmer
+  text and multimodal-wrapper fixtures verify `loki inspect` (architecture/count/loadable),
+  virtual GGUF metadata (general.type, all 14 `muse-glimmer.*` keys, sliding pattern, tokenizer
+  `gpt2`/`llama4`/`eot`/template), exact 31-tensor inventory for 2 layers, semantical `+1`
+  centered norms, synthesized 3.87/1.0 Q/K norms, per-head split-half -> interleaved Q/K row
+  reorder, F32/BF16/F16 round-trips, single-file and deflated PyTorch `.bin` dirs, vision-tensor
+  skipping, streaming copy and q8_0 conversion (F32 norms preserved as fallbacks), and explicit
+  rejection of GPT-2/SentencePiece tokenizers, config mutations (tie, softcap, multiplier,
+  qk scale, post-norm eps, activation, bias, RoPE scaling, layer types, layer theta,
+  `quantization_config`, wrapper missing `text_config`, vision-only model), missing/shaped/
+  extra/prequantized tensors, plus HF `inspect` recognition (`loadable: false` + hints) for
+  `mimo2` (`mimo_v2_flash`), `glm5-next`, and `minimaxm31_sakura` configs.
+- `crates/loki-engine/tests/muse_glimmer_hf.rs`: Engine::load of the tiny Muse-Glimmer HF dir
+  directly, streaming `loki convert` copy GGUF load/info/greedy+logprob bit parity with the
+  virtual load, q8_0 converted GGUF load (F32 norms kept), and MaterializationRequired budget
+  enforcement (tight open budget and tight engine budget).
 - `crates/loki-formats/tests/{safetensors,hf_mapping,inspect,torch_bin,convert}.rs` plus crate
   unit tests: (including a `muse-glimmer` GGUF inspect/loadable check) SafeTensors parser/corruptions/index/shard rules; PyTorch handcrafted ZIP+pickle
   fixtures (stored/deflate/ZIP64, f32/f16/bf16/bool, tied/sliced/strided/parameter/v3 layouts,

@@ -1138,7 +1138,12 @@ fn real_deepseek_v41_inspect_open_and_tokenizer_goldens() {
     match loki_formats::convert_to_gguf(&main_path, &out, &ConvertOptions::default()).unwrap_err() {
         FormatError::UnsupportedFormat { detail, hint } => {
             assert!(detail.contains("two containers"), "{detail}");
-            assert!(hint.unwrap().contains("directly"), "hint");
+            assert!(detail.contains("streaming writer"), "{detail}");
+            assert!(detail.contains("241 GiB"), "{detail}");
+            let hint = hint.unwrap_or_default();
+            assert!(hint.contains("directly"), "hint: {hint}");
+            assert!(hint.contains("--engram-table"), "hint: {hint}");
+            assert!(hint.contains("deferred"), "hint: {hint}");
         }
         other => panic!("expected UnsupportedFormat, got {other:?}"),
     }

@@ -50,8 +50,71 @@ pub use torch_bin::{TorchBinModel, TorchBinTensor, TorchShardFile};
 pub use weights::{HfWeights, WeightShardRef};
 
 /// Default materialization budget (16 GiB) for gathers such as MoE expert
-/// stacking when the source tensors are not adjacent in a shard.
+/// stacking when the source tensors are not adjacent in a shard. This is the
+/// hard upper bound used by [`default_max_materialize_bytes`].
 pub const DEFAULT_MAX_MATERIALIZE_BYTES: u64 = 16 << 30;
+
+/// RAM-aware default materialization budget: the smaller of
+/// [`DEFAULT_MAX_MATERIALIZE_BYTES`] (16 GiB) and one quarter of physical RAM,
+/// floored at 512 MiB. On a 12 GiB workstation this is ~3 GiB, keeping direct
+/// Hugging Face loading (gathers, row reorders, norm casts) from evicting the
+/// OS or tripping the OOM killer; `loki convert` streams transforms without
+/// charging this budget (only container materialization is charged). Callers
+/// can always override it explicitly with `--max-materialize-mib`.
+pub fn default_max_materialize_bytes() -> u64 {
+    const FLOOR: u64 = 512 << 20;
+    physical_ram_bytes()
+        .map(|ram| (ram / 4).clamp(FLOOR, DEFAULT_MAX_MATERIALIZE_BYTES))
+        .unwrap_or(DEFAULT_MAX_MATERIALIZE_BYTES)
+}
+
+#[cfg(windows)]
+fn physical_ram_bytes() -> Option<u64> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+    extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+    }
+    // SAFETY: `MemoryStatusEx` is a plain C struct whose size is passed in
+    // `dw_length`; the pointer is valid for the call and the API writes only
+    // within that struct.
+    unsafe {
+        let mut status: MemoryStatusEx = std::mem::zeroed();
+        status.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
+        if GlobalMemoryStatusEx(&mut status) != 0 && status.ull_total_phys > 0 {
+            Some(status.ull_total_phys)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn physical_ram_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return kib.checked_mul(1024).filter(|&v| v > 0);
+        }
+    }
+    None
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn physical_ram_bytes() -> Option<u64> {
+    None
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct OpenOptions {

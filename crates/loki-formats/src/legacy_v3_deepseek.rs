@@ -2720,6 +2720,7 @@ fn build_plan_inner(
         materialize_bytes: 0,
         warnings,
         tied_output: false,
+        preserve_f32_norms: false,
     };
     Ok(DeepSeekV41Analysis {
         metadata,

@@ -70,7 +70,7 @@ minimal Win32 kernel32 bindings.
 |---|---|---|---|
 | `qwen4exp` | Qwen4-35B-A3B | CPU + wgpu hybrid GPU | GGUF and canonical legacy v3 `.ninfer`; 35B total / ~3.3B active; 40 layers, PLE n-gram table, 256-expert top-8 + shared MoE; GPU path runs up to 8-token batched prefill and a VRAM expert LRU |
 | `mimo2` | MiMo-V2.6-Flash | CPU + wgpu GPU/hybrid | Single GGUF (151.6 GB Q3_K_M); 48 text layers + 3 validated NextN blocks (execution deferred); full/SWA attention with sinks; 256-expert top-8; 16-token batched GPU prefill + host-RAM expert cache |
-| `muse-glimmer` | Muse-Glimmer 1.5 30B | CPU + wgpu GPU/hybrid | Dense 52-layer IQ4_XS/Q5_K/Q6_K/F32 GGUF; 39 sliding + 13 full NoPE layers; untied head + logit softcap; prefix-hybrid GPU/CPU split (50/52 layers on 16 GB) |
+| `muse-glimmer` | Muse-Glimmer 1.5 30B | CPU + wgpu GPU/hybrid | Dense 52-layer IQ4_XS/Q5_K/Q6_K/F32 GGUF, plus Hugging Face SafeTensors/PyTorch text or multimodal-wrapper checkpoints (direct load + `loki convert`); 39 sliding + 13 full NoPE layers; untied head + logit softcap; prefix-hybrid GPU/CPU split (50/52 layers on 16 GB) |
 | `deepseek_v41` | DeepSeek-V4.1-Flash-1214 | CPU + wgpu hybrid GPU | Legacy v3 `.ninfer` pair: main text model (137.9 GiB) + Engram table companion (103.3 GiB); sparse compressed attention + indexer, mHC, 384-expert top-6, Engram lookups; full 40-layer GPU forward with host expert/Engram tiers |
 | `glm5-next` | GLM-5.3-Flash | CPU + wgpu GPU/hybrid | Split GGUF (4 shards, 147.5 GB Q3_K_XL); 45 text layers: 34 KDA + 11 MLA/DSA indexer, mHC Sinkhorn, 288-expert top-8 MoE; MTP block 45 validated/skipped; sparse-prefix GPU/hybrid with VRAM + host-RAM expert caches; real-weight PyTorch parity probes |
 | `minimaxm31_sakura` | MiniMax-M3.1-Flash | CPU (GPU/hybrid deferred) | Split GGUF (5 shards, 203.5 GB Q3_K_M); 60-layer MSA sparse indexed attention, 3 dense + 57 MoE layers (128 experts top-4 + shared), f16 K/V + f32 indexer state; NFC tokenizer, XML tool parser |
@@ -108,10 +108,17 @@ measured runs are in each model's document under [`docs/`](docs/).
   case-insensitively, and reject split-named companion shard sets as ambiguous.
 - **Multi-format loading (`loki-formats`):** Hugging Face **SafeTensors** and **PyTorch `.bin`**
   checkpoints — a single file, indexed shards, or a model directory with `config.json` + tokenizer
-  files — load directly for `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe` and `mixtral` by
-  synthesizing a read-only **virtual GGUF view** (dense weights are zero-copy mmap slices;
-  non-adjacent MoE expert stacking, fused `gate_up_proj` splits and non-contiguous PyTorch views
-  materialize within `--max-materialize-mib`, default 16 GiB). PyTorch `.bin` reading uses a
+  files — load directly for `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral` and
+  `muse-glimmer` by synthesizing a read-only **virtual GGUF view** (dense weights are zero-copy
+  mmap slices; non-adjacent MoE expert stacking, fused `gate_up_proj` splits, Muse-Glimmer Q/K
+  row interleave / centered-norm `+1` / synthesized Q/K norm vectors and non-contiguous PyTorch
+  views materialize within `--max-materialize-mib`, whose default is RAM-aware:
+  `min(16 GiB, 25% of physical RAM)`, about 3 GiB on a 12 GiB machine). Dedicated HF configs for
+  `mimo2`/`glm5-next`/`minimaxm31_sakura`/`qwen4exp` are recognized by `loki inspect`
+  (`loadable: false` with an adapter-specific hint; their GGUF/legacy-v3 paths stay supported).
+  Muse-Glimmer multimodal HF directories skip vision-tower tensors with a warning, map the
+  `llama4` tokenizer/chat template and convert with `loki convert` (norms stay F32 under
+  `--quant`). PyTorch `.bin` reading uses a
   hand-written ZIP/ZIP64 reader (stored zero-copy, deflate via pure-Rust `flate2`, lazy payload CRC32
   and zip-bomb guards) and a strict allowlisted arena-based pickle VM (no Python execution, O(1)
   DUP/memo with no clone amplification, shared/cyclic containers handled safely; quantized/
@@ -121,7 +128,7 @@ measured runs are in each model's document under [`docs/`](docs/).
   `loki convert`; `loki inspect` uses a metadata-only PyTorch view that never decompresses or gathers
   storage payloads (reports required bytes/loadability from metadata). Real
   per-expert-interleaved Qwen3-MoE/Mixtral checkpoints do not coalesce zero-copy: their
-  expert stacks are materialized within the budget (the default 16 GiB may reject large
+  expert stacks are materialized within the budget (the RAM-aware default may reject large
   checkpoints; raise the budget or run `loki convert`). GPTQ/AWQ/FP8/bitsandbytes checkpoints,
   sliding-window attention, RoPE scaling other than linear/yarn, shared experts and non-SiLU
   activations are rejected clearly.
@@ -145,8 +152,10 @@ measured runs are in each model's document under [`docs/`](docs/).
   containers load directly into the `qwen4exp` backend through the same virtual GGUF view: all 912
   GGUF tensors are mapped from the container's runtime layout (head/row reorderings, HC concats,
   BF16→F32 casts, `+1` gain offsets, `-exp` decay conversion, gate/up de-interleave, MTP
-  `eh_proj` row interleave) with 14,611,213,824 bytes (13.61 GiB) materialized inside the default
-  16 GiB budget while the 21.76 GiB Q8_0 PLE table and routed down experts stay zero-copy; the
+  `eh_proj` row interleave) with 14,611,213,824 bytes (13.61 GiB) materialized (an explicit
+  higher `--max-materialize-mib` is required on machines whose RAM-aware default is smaller; the
+  full budget is documented in MODEL_FORMATS.md) while the 21.76 GiB Q8_0 PLE table and routed
+  down experts stay zero-copy; the
   tokenizer and chat template come from the container resources and reproduce the GGUF tokenizer.
   DeepSeek-V4.1-Flash-1214 containers load directly into the `deepseek_v41` backend as a
   zero-copy two-mmap virtual GGUF (1037 consumed bindings -> 1039 tensors: 962 text, 2 virtual
@@ -255,7 +264,12 @@ measured runs are in each model's document under [`docs/`](docs/).
   rerun 7.8-12.7 tok/s) vs CPU ~1.5-3.7 tok/s decode (latest 2.85); 166-token chat prompt
   9.44-10.22 s (16.2-17.6 tok/s), decode 12.8-14.7 tok/s;
   `--vram-budget-mib 12288` selects 42/52 layers and ran ~8.3-9.4 tok/s decode; honest limits
-  and roofline in [`docs/MUSE_GLIMMER_GPU.md`](docs/MUSE_GLIMMER_GPU.md). The `llama4`
+  and roofline in [`docs/MUSE_GLIMMER_GPU.md`](docs/MUSE_GLIMMER_GPU.md). Muse-Glimmer Hugging
+  Face checkpoints (`muse_glimmer_text` or a multimodal `muse_glimmer` wrapper) also load directly
+  and convert through streaming virtual-GGUF synthesis (Q/K split-half -> interleaved row reorder,
+  centered norm `+1`, synthesized 3.87/1.0 Q/K norm vectors, F32 final norm, `llama4` tokenizer
+  pre-classification, vision tensors skipped with a warning); q8_0 conversion preserves F32 norms.
+  The `llama4`
   (GPT-4o/o200k) pre-tokenizer, BOS dedup, EOS+`<|eot|>` stops (not `<|eom|>`) and a native
   renderer for the embedded `<|start|>`/`to=RECIPIENT` template (reasoning strengths
   8/32/256/512, no-thinking low-strength closed self message, tools/ATEM markup,
@@ -679,8 +693,8 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 1078 unit/integration + 2 doctests = 1080 passed (2 ignored helpers; real-model tests are env-gated, incl. LOKI_MUSE_GLIMMER_MODEL, the qwen4exp wgpu hybrid smoke/speed test via LOKI_QWEN4EXP_MODEL, the deepseek_v41 wgpu hybrid smoke/speed test via LOKI_DEEPSEEK_V41_MODEL/LOKI_DEEPSEEK_V41_ENGRAM, and LOKI_GLM5_MODEL); GPU tests require an adapter (RTX 4080 verified, zero GPU adapter skips), otherwise skip (174 skip lines with real-model env vars unset and --nocapture)
-LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture   # verify clean GPU-skip behavior (same 1080 pass, 174 skip lines)
+cargo test --workspace          # 1085 unit/integration + 2 doctests = 1087 passed (2 ignored helpers; real-model tests are env-gated, incl. LOKI_MUSE_GLIMMER_MODEL, the qwen4exp wgpu hybrid smoke/speed test via LOKI_QWEN4EXP_MODEL, the deepseek_v41 wgpu hybrid smoke/speed test via LOKI_DEEPSEEK_V41_MODEL/LOKI_DEEPSEEK_V41_ENGRAM, and LOKI_GLM5_MODEL); GPU tests require an adapter (RTX 4080 verified, zero GPU adapter skips), otherwise skip (174 skip lines with real-model env vars unset and --nocapture)
+LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture   # verify clean GPU-skip behavior (same 1087 pass, 174 skip lines)
 cargo build --release -p loki-cli
 ```
 
@@ -714,17 +728,21 @@ GPU tests run on the real adapter when available and print skip messages when no
   GPU/hybrid prefix backend) are supported. Additional MoE architectures need dedicated adapters; split GGUF
   checkpoints for architectures without an adapter still inspect cleanly (merged
   tensors/dtypes/bytes, shard list, `loadable: false` with a hint) and can be merged to a single
-  GGUF with `loki convert`. SafeTensors and PyTorch `.bin` files/Hugging Face directories for the
-  six dense/MoE architectures load directly and convert to GGUF with `loki convert`; canonical
+  GGUF with `loki convert`; `muse-glimmer` Hugging Face SafeTensors/PyTorch checkpoints also
+  load directly and convert (multimodal vision tower skipped with a warning). Dedicated HF configs
+  for `mimo2`, `glm5-next`, `minimaxm31_sakura` and `qwen4exp` inspect with `loadable: false`
+  and adapter-specific hints (their tensor synthesis is deferred; GGUF/legacy-v3 paths remain
+  supported); canonical
   Qwen4-35B-A3B
   legacy v3 `.ninfer` containers load directly into the `qwen4exp` backend (13.61 GiB
-  materialized inside the default 16 GiB budget; the embedded tokenizer/chat template reproduce
+  materialized; use an explicit `--max-materialize-mib` where the RAM-aware default is smaller,
+  or stream `loki convert`; the embedded tokenizer/chat template reproduce
   the GGUF tokenizer) and convert to GGUF with `loki convert`; other legacy v3 architectures and
   component-only tables, legacy GGML and ONNX are inspect-only — see
   [`docs/MODEL_FORMATS.md`](docs/MODEL_FORMATS.md). `loki inspect` for PyTorch `.bin` is
   metadata-only (no payload decompression/gathers); direct loading and `loki convert` charge
   PyTorch deflated storage + non-contiguous gathers against `--max-materialize-mib` before each
-  allocation (default 16 GiB). `loki convert` casts/quants rows with F32 fallback when a row is
+  allocation (default `min(16 GiB, 25% physical RAM)`, floored at 512 MiB; ~3 GiB on 12 GiB). `loki convert` casts/quants rows with F32 fallback when a row is
   not block-aligned (reported per tensor) and rejects rows whose source/target/f32 scratch exceed
   8 MiB; `copy` is byte-identical but does not fuse or reorder tensors beyond the standard
   HF→GGUF mapping. Output commits use a unique temp file and atomic replace (force) / no-replace
