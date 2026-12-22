@@ -740,3 +740,509 @@ fn tiny_gguf_bytes_impl(extras: &[(&str, Value)], quant: bool) -> Vec<u8> {
     }
     b.build().unwrap()
 }
+
+// ---------------------------------------------------------------------------
+// Block-aligned quantized GPU parity fixture (Q5_K/Q8_0 dense, IQ1_M/IQ2_XXS/
+// IQ2_XS routed experts, F32 vectors/compressor/indexer).
+// ---------------------------------------------------------------------------
+
+pub const Q_HIDDEN: u64 = 256;
+pub const Q_VOCAB: u64 = 64;
+pub const Q_LAYERS: usize = 2;
+pub const Q_HEADS: u64 = 2;
+pub const Q_HEAD_DIM: u64 = 256;
+pub const Q_ROPE_DIM: u64 = 64;
+pub const Q_Q_LORA: u64 = 256;
+pub const Q_O_LORA: u64 = 256;
+pub const Q_O_GROUPS: u64 = 1;
+pub const Q_WINDOW: u64 = 4;
+pub const Q_HC: u64 = 2;
+pub const Q_MOE_INTER: u64 = 256;
+pub const Q_EXPERTS: u64 = 4;
+pub const Q_EXPERTS_USED: u64 = 2;
+pub const Q_INDEX_HEADS: u64 = 2;
+pub const Q_INDEX_HEAD_DIM: u64 = 128;
+pub const Q_ENGRAM_LAYER: u64 = 1;
+pub const Q_ENGRAM_NGRAM: u64 = 2;
+pub const Q_ENGRAM_HEADS: u64 = 2;
+pub const Q_ENGRAM_HEAD_DIM: u64 = 256;
+pub const Q_ENGRAM_TABLE_ROWS: u64 = 36;
+
+fn prng_next(state: &mut u64) -> u64 {
+    let mut x = *state;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *state = x;
+    x
+}
+
+fn fill_prng(buf: &mut [u8], state: &mut u64) {
+    for chunk in buf.chunks_mut(8) {
+        let v = prng_next(state).to_le_bytes();
+        chunk.copy_from_slice(&v[..chunk.len()]);
+    }
+}
+
+fn make_quant_payload(ty: GgmlType, numel: usize, seed: u64, dscale: f32) -> Vec<u8> {
+    use loki_gguf::quant::f32_to_f16;
+    let bs = ty.block_size();
+    let ts = ty.type_size();
+    assert!(numel % bs == 0, "fixture numel {numel} not block aligned");
+    let blocks = numel / bs;
+    let mut out = vec![0u8; blocks * ts];
+    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let dbits = f32_to_f16(dscale).to_le_bytes();
+    for bi in 0..blocks {
+        let blk = &mut out[bi * ts..(bi + 1) * ts];
+        match ty {
+            GgmlType::Q8_0 => {
+                blk[0..2].copy_from_slice(&dbits);
+                fill_prng(&mut blk[2..], &mut state);
+            }
+            GgmlType::Q5_K => {
+                blk[0..2].copy_from_slice(&dbits);
+                blk[2..4].copy_from_slice(&dbits);
+                fill_prng(&mut blk[4..], &mut state);
+            }
+            GgmlType::IQ1_M => {
+                fill_prng(&mut blk[0..48], &mut state);
+                let bits = u16::from_le_bytes(dbits) as u32;
+                let r0 = prng_next(&mut state) as u32;
+                let r1 = prng_next(&mut state) as u32;
+                let r2 = prng_next(&mut state) as u32;
+                let r3 = prng_next(&mut state) as u32;
+                let s0 = (((bits & 0x000f) << 12) | (r0 & 0x0fff)) as u16;
+                let s1 = (((bits & 0x00f0) << 8) | (r1 & 0x0fff)) as u16;
+                let s2 = (((bits & 0x0f00) << 4) | (r2 & 0x0fff)) as u16;
+                let s3 = ((bits & 0xf000) | (r3 & 0x0fff)) as u16;
+                blk[48..50].copy_from_slice(&s0.to_le_bytes());
+                blk[50..52].copy_from_slice(&s1.to_le_bytes());
+                blk[52..54].copy_from_slice(&s2.to_le_bytes());
+                blk[54..56].copy_from_slice(&s3.to_le_bytes());
+            }
+            GgmlType::IQ2_XXS | GgmlType::IQ2_XS | GgmlType::IQ4_NL => {
+                blk[0..2].copy_from_slice(&dbits);
+                fill_prng(&mut blk[2..], &mut state);
+            }
+            _ => panic!("unsupported fixture quant type {ty:?}"),
+        }
+    }
+    out
+}
+
+fn add_quant(b: &mut GgufBuilder, name: &str, dims: &[u64], seed: u64, ty: GgmlType, dscale: f32) {
+    let numel = dims.iter().product::<u64>() as usize;
+    let bytes = make_quant_payload(ty, numel, seed, dscale);
+    b.add_tensor(name, dims, ty, bytes);
+}
+
+pub fn gpu_quant_gguf_bytes() -> Vec<u8> {
+    let mut b = GgufBuilder::new();
+    tiny_metadata(&mut b, None);
+    macro_rules! set {
+        ($k:expr, $v:expr) => {
+            b.add_metadata($k, $v)
+        };
+    }
+    set!("deepseek_v41.block_count", Value::U32(Q_LAYERS as u32));
+    set!("deepseek_v41.embedding_length", Value::U32(Q_HIDDEN as u32));
+    set!(
+        "deepseek_v41.attention.head_count",
+        Value::U32(Q_HEADS as u32)
+    );
+    set!(
+        "deepseek_v41.attention.key_length",
+        Value::U32(Q_HEAD_DIM as u32)
+    );
+    set!(
+        "deepseek_v41.attention.value_length",
+        Value::U32(Q_HEAD_DIM as u32)
+    );
+    set!(
+        "deepseek_v41.rope.dimension_count",
+        Value::U32(Q_ROPE_DIM as u32)
+    );
+    set!(
+        "deepseek_v41.attention.sliding_window",
+        Value::U32(Q_WINDOW as u32)
+    );
+    set!(
+        "deepseek_v41.attention.compress_ratios",
+        Value::Array {
+            ty: 5,
+            values: vec![Value::I32(0), Value::I32(2)],
+        }
+    );
+    add_u32_array(&mut b, "deepseek_v41.kv_source_layer_ids", &[1]);
+    add_u32_array(&mut b, "deepseek_v41.index_source_layer_ids", &[1]);
+    set!(
+        "deepseek_v41.attention.indexer.head_count",
+        Value::U32(Q_INDEX_HEADS as u32)
+    );
+    set!(
+        "deepseek_v41.attention.indexer.key_length",
+        Value::U32(Q_INDEX_HEAD_DIM as u32)
+    );
+    set!("deepseek_v41.attention.indexer.top_k", Value::U32(4));
+    set!("deepseek_v41.attention.candidate_block_size", Value::U32(2));
+    set!(
+        "deepseek_v41.attention.candidate_topk_blocks",
+        Value::U32(4)
+    );
+    set!(
+        "deepseek_v41.attention.candidate_source_layer_id",
+        Value::U32(Q_ENGRAM_LAYER as u32)
+    );
+    set!(
+        "deepseek_v41.attention.q_lora_rank",
+        Value::U32(Q_Q_LORA as u32)
+    );
+    set!(
+        "deepseek_v41.attention.output_group_count",
+        Value::U32(Q_O_GROUPS as u32)
+    );
+    set!(
+        "deepseek_v41.attention.output_lora_rank",
+        Value::U32(Q_O_LORA as u32)
+    );
+    set!("deepseek_v41.expert_count", Value::U32(Q_EXPERTS as u32));
+    set!(
+        "deepseek_v41.expert_used_count",
+        Value::U32(Q_EXPERTS_USED as u32)
+    );
+    set!(
+        "deepseek_v41.expert_feed_forward_length",
+        Value::U32(Q_MOE_INTER as u32)
+    );
+    add_f32_array(&mut b, "deepseek_v41.swiglu_clamp_exp", &[10.0; Q_LAYERS]);
+    add_f32_array(&mut b, "deepseek_v41.swiglu_clamp_shexp", &[10.0; Q_LAYERS]);
+    set!(
+        "deepseek_v41.hyper_connection.count",
+        Value::U32(Q_HC as u32)
+    );
+    set!(
+        "deepseek_v41.hyper_connection.sinkhorn_iterations",
+        Value::U32(3)
+    );
+    add_u32_array(
+        &mut b,
+        "deepseek_v41.engram_layer_ids",
+        &[Q_ENGRAM_LAYER as u32],
+    );
+    add_u64_array(
+        &mut b,
+        "deepseek_v41.engram_num_embeddings",
+        &[Q_ENGRAM_TABLE_ROWS],
+    );
+    set!(
+        "deepseek_v41.engram_max_ngram_size",
+        Value::U32(Q_ENGRAM_NGRAM as u32)
+    );
+    set!(
+        "deepseek_v41.engram_n_heads",
+        Value::U32(Q_ENGRAM_HEADS as u32)
+    );
+    set!(
+        "deepseek_v41.engram_head_dim",
+        Value::U32(Q_ENGRAM_HEAD_DIM as u32)
+    );
+    add_u64_array(&mut b, "deepseek_v41.engram.multipliers", &[3, 5]);
+    add_u64_array(&mut b, "deepseek_v41.engram.primes", &[17, 19]);
+    add_u64_array(&mut b, "deepseek_v41.engram.offsets", &[0, 17]);
+
+    let mut seed = 1u64;
+    let mut next = || {
+        seed += 17;
+        seed
+    };
+    let q5k = GgmlType::Q5_K;
+    let q8 = GgmlType::Q8_0;
+    add_quant(
+        &mut b,
+        "token_embd.weight",
+        &[Q_HIDDEN, Q_VOCAB],
+        next(),
+        q5k,
+        0.002,
+    );
+    add_quant(
+        &mut b,
+        "output.weight",
+        &[Q_HIDDEN, Q_VOCAB],
+        next(),
+        q5k,
+        0.002,
+    );
+    add_f32(&mut b, "output_norm.weight", &[Q_HIDDEN], next(), 0.05, 1.0);
+    let mut map = Vec::with_capacity(Q_VOCAB as usize * 4);
+    for i in 0..Q_VOCAB as u32 {
+        map.extend_from_slice(&(i % 8).to_le_bytes());
+    }
+    b.add_tensor("engram_token_map", &[Q_VOCAB], GgmlType::I32, map);
+    add_quant(
+        &mut b,
+        "engram_table.weight",
+        &[Q_ENGRAM_HEAD_DIM, Q_ENGRAM_TABLE_ROWS],
+        next(),
+        GgmlType::IQ4_NL,
+        0.002,
+    );
+    for layer in 0..Q_LAYERS as u64 {
+        let p = |s: &str| format!("blk.{layer}.{s}");
+        let mix = (2 + Q_HC) * Q_HC;
+        let hc_width = Q_HC * Q_HIDDEN;
+        let q_rows = Q_HEADS * Q_HEAD_DIM;
+        let group_dim = q_rows / Q_O_GROUPS;
+        let o_rows = Q_O_GROUPS * Q_O_LORA;
+        add_f32(
+            &mut b,
+            &p("attn_norm.weight"),
+            &[Q_HIDDEN],
+            next(),
+            0.05,
+            1.0,
+        );
+        add_f32(
+            &mut b,
+            &p("ffn_norm.weight"),
+            &[Q_HIDDEN],
+            next(),
+            0.05,
+            1.0,
+        );
+        add_f32(
+            &mut b,
+            &p("hc_attn_fn.weight"),
+            &[hc_width, mix],
+            next(),
+            0.03,
+            0.0,
+        );
+        add_f32(&mut b, &p("hc_attn_base.weight"), &[mix], next(), 0.05, 0.0);
+        add_f32(&mut b, &p("hc_attn_scale.weight"), &[3], next(), 0.05, 0.5);
+        add_f32(
+            &mut b,
+            &p("hc_ffn_fn.weight"),
+            &[hc_width, mix],
+            next(),
+            0.03,
+            0.0,
+        );
+        add_f32(&mut b, &p("hc_ffn_base.weight"), &[mix], next(), 0.05, 0.0);
+        add_f32(&mut b, &p("hc_ffn_scale.weight"), &[3], next(), 0.05, 0.5);
+        add_quant(
+            &mut b,
+            &p("attn_q_a.weight"),
+            &[Q_HIDDEN, Q_Q_LORA],
+            next(),
+            q8,
+            0.002,
+        );
+        add_quant(
+            &mut b,
+            &p("attn_kv.weight"),
+            &[Q_HIDDEN, Q_HEAD_DIM],
+            next(),
+            q8,
+            0.002,
+        );
+        add_f32(
+            &mut b,
+            &p("attn_q_a_norm.weight"),
+            &[Q_Q_LORA],
+            next(),
+            0.05,
+            1.0,
+        );
+        add_f32(
+            &mut b,
+            &p("attn_kv_a_norm.weight"),
+            &[Q_HEAD_DIM],
+            next(),
+            0.05,
+            1.0,
+        );
+        add_quant(
+            &mut b,
+            &p("attn_q_b.weight"),
+            &[Q_Q_LORA, q_rows],
+            next(),
+            q5k,
+            0.002,
+        );
+        add_quant(
+            &mut b,
+            &p("attn_output_a.weight"),
+            &[group_dim, o_rows],
+            next(),
+            q5k,
+            0.002,
+        );
+        let ob_ty = q8;
+        add_quant(
+            &mut b,
+            &p("attn_output_b.weight"),
+            &[o_rows, Q_HIDDEN],
+            next(),
+            ob_ty,
+            0.002,
+        );
+        add_f32(
+            &mut b,
+            &p("attn_sinks.weight"),
+            &[Q_HEADS],
+            next(),
+            0.3,
+            0.0,
+        );
+        add_f32(
+            &mut b,
+            &p("ffn_gate_inp.weight"),
+            &[Q_HIDDEN, Q_EXPERTS],
+            next(),
+            0.2,
+            0.0,
+        );
+        add_f32(
+            &mut b,
+            &p("exp_probs_b.bias"),
+            &[Q_EXPERTS],
+            next(),
+            0.05,
+            0.0,
+        );
+        let gate_ty = if layer == 0 {
+            GgmlType::IQ1_M
+        } else {
+            GgmlType::IQ2_XS
+        };
+        let down_ty = if layer == 0 {
+            GgmlType::IQ2_XXS
+        } else {
+            GgmlType::IQ1_M
+        };
+        add_quant(
+            &mut b,
+            &p("ffn_gate_up_exps.weight"),
+            &[Q_HIDDEN, 2 * Q_MOE_INTER, Q_EXPERTS],
+            next(),
+            gate_ty,
+            0.002,
+        );
+        add_quant(
+            &mut b,
+            &p("ffn_down_exps.weight"),
+            &[Q_MOE_INTER, Q_HIDDEN, Q_EXPERTS],
+            next(),
+            down_ty,
+            0.002,
+        );
+        add_quant(
+            &mut b,
+            &p("ffn_gate_shexp.weight"),
+            &[Q_HIDDEN, Q_MOE_INTER],
+            next(),
+            q5k,
+            0.002,
+        );
+        add_quant(
+            &mut b,
+            &p("ffn_up_shexp.weight"),
+            &[Q_HIDDEN, Q_MOE_INTER],
+            next(),
+            q5k,
+            0.002,
+        );
+        let sd_ty = q5k;
+        add_quant(
+            &mut b,
+            &p("ffn_down_shexp.weight"),
+            &[Q_MOE_INTER, Q_HIDDEN],
+            next(),
+            sd_ty,
+            0.002,
+        );
+        if layer == 1 {
+            add_f32(
+                &mut b,
+                &p("attn_compressor_kv.weight"),
+                &[Q_HIDDEN, Q_HEAD_DIM],
+                next(),
+                0.03,
+                0.0,
+            );
+            add_f32(
+                &mut b,
+                &p("attn_compressor_gate.weight"),
+                &[Q_HIDDEN, Q_HEAD_DIM],
+                next(),
+                0.03,
+                0.0,
+            );
+            add_f32(
+                &mut b,
+                &p("attn_compressor_norm.weight"),
+                &[Q_HEAD_DIM],
+                next(),
+                0.05,
+                1.0,
+            );
+            add_f32(
+                &mut b,
+                &p("indexer.attn_q_b.weight"),
+                &[Q_Q_LORA, Q_INDEX_HEADS * Q_INDEX_HEAD_DIM],
+                next(),
+                0.03,
+                0.0,
+            );
+            add_f32(
+                &mut b,
+                &p("indexer.proj.weight"),
+                &[Q_HIDDEN, Q_INDEX_HEADS],
+                next(),
+                0.05,
+                0.0,
+            );
+            add_f32(
+                &mut b,
+                &p("indexer.attn_k.weight"),
+                &[Q_HEAD_DIM, Q_INDEX_HEAD_DIM],
+                next(),
+                0.03,
+                0.0,
+            );
+            add_f32(
+                &mut b,
+                &p("indexer.k_norm.weight"),
+                &[Q_INDEX_HEAD_DIM],
+                next(),
+                0.05,
+                1.0,
+            );
+            let hash_in = (Q_ENGRAM_NGRAM - 1) * Q_ENGRAM_HEADS * Q_ENGRAM_HEAD_DIM;
+            add_quant(
+                &mut b,
+                &p("engram_kv.weight"),
+                &[hash_in, (Q_HC + 1) * Q_HIDDEN],
+                next(),
+                q5k,
+                0.002,
+            );
+            add_f32(
+                &mut b,
+                &p("engram_gate.weight"),
+                &[Q_HIDDEN, Q_HC],
+                next(),
+                0.05,
+                0.0,
+            );
+        }
+    }
+    b.build().unwrap()
+}
+
+#[allow(dead_code)]
+pub fn gpu_quant_gguf() -> GgufFile {
+    GgufFile::from_bytes(gpu_quant_gguf_bytes()).unwrap()
+}

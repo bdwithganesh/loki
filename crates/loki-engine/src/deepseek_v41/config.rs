@@ -557,6 +557,15 @@ impl DeepSeekV41Config {
                 "swiglu clamp arrays must have one entry per layer ({n_layer})"
             )));
         }
+        if swiglu_clamp_exp
+            .iter()
+            .chain(swiglu_clamp_shexp.iter())
+            .any(|v| !v.is_finite() || *v <= 0.0)
+        {
+            return Err(unsupported(
+                "swiglu clamp values must be finite and positive (the routed-expert kernels use a positive limit; zero/negative/NaN would diverge between CPU, F32-GPU and raw-GPU paths)",
+            ));
+        }
         if hc_mult == 0 || hc_mult > 16 || hc_iters == 0 {
             return Err(unsupported(format!(
                 "invalid hyper-connection geometry hc_mult={hc_mult} iters={hc_iters}"

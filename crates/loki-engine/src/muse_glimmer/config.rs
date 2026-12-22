@@ -164,6 +164,42 @@ pub struct MuseGlimmerConfig {
     pub file_type: Option<u32>,
 }
 
+/// Reported GPU/hybrid memory layout of the Muse-Glimmer wgpu runner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MuseGlimmerGpuSummary {
+    /// `"gpu"` (all layers + head on GPU) or `"hybrid"` (GPU prefix + CPU tail).
+    pub backend: String,
+    pub adapter: String,
+    pub api: String,
+    pub gpu_layers: usize,
+    pub cpu_layers: usize,
+    pub slots: usize,
+    /// Bytes of GPU-resident weights (embedding, GPU-prefix layers, and the
+    /// untied output head only for full-GPU runs).
+    pub dense_weight_bytes: u64,
+    /// Per-slot GPU KV bytes (f32 full rows + bounded sliding rings for the
+    /// GPU-owned layers).
+    pub kv_bytes_gpu: usize,
+    /// Total GPU KV bytes across all slots (`kv_bytes_gpu * slots`).
+    pub kv_bytes_gpu_total: usize,
+    /// Per-slot CPU-tail KV bytes for hybrid runs (0 for full GPU).
+    pub kv_bytes_cpu: usize,
+    /// Per-slot total KV bytes (`kv_bytes_gpu + kv_bytes_cpu`), matching the
+    /// CPU runner formula and `Engine::kv_cache_bytes_at`.
+    pub kv_bytes_total_per_slot: usize,
+    /// Per-slot GPU scratch (activations, attention scores, uniform arena,
+    /// readback buffers).
+    pub scratch_vram_bytes_per_slot: u64,
+    /// Aux f32 table bytes on the GPU (norms + RoPE inverse frequencies).
+    pub aux_bytes: u64,
+    pub configured_capacity: usize,
+    pub vram_budget_mib: u64,
+    pub embedding_on_gpu: bool,
+    pub output_head_on_gpu: bool,
+    pub gpu_ops: Vec<String>,
+    pub cpu_ops: Vec<String>,
+}
+
 /// Condensed architecture summary included in engine model info.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MuseGlimmerSummary {
@@ -178,6 +214,9 @@ pub struct MuseGlimmerSummary {
     pub intermediate_size: usize,
     pub sliding_window: usize,
     pub context_length: usize,
+    /// GPU/hybrid layout when the wgpu backend is active (absent on CPU).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<MuseGlimmerGpuSummary>,
 }
 
 /// Expected storage rule for one tensor.
@@ -712,6 +751,7 @@ impl MuseGlimmerConfig {
             intermediate_size: self.n_ff,
             sliding_window: self.sliding_window,
             context_length: self.context_length,
+            gpu: None,
         }
     }
 

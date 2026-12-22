@@ -32,7 +32,7 @@ pub(crate) fn default_host_expert_cache_mib() -> u64 {
 }
 
 #[cfg(windows)]
-fn physical_memory_bytes() -> Option<u64> {
+pub(crate) fn physical_memory_bytes() -> Option<u64> {
     #[repr(C)]
     struct MemoryStatusEx {
         dw_length: u32,
@@ -71,7 +71,7 @@ fn physical_memory_bytes() -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn physical_memory_bytes() -> Option<u64> {
+pub(crate) fn physical_memory_bytes() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
@@ -83,7 +83,7 @@ fn physical_memory_bytes() -> Option<u64> {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn physical_memory_bytes() -> Option<u64> {
+pub(crate) fn physical_memory_bytes() -> Option<u64> {
     None
 }
 
@@ -226,6 +226,23 @@ impl HostSlotCache {
         st.misses += 1;
     }
 
+    /// Borrow the cached bytes of `key` for the duration of `f`, updating the
+    /// LRU stamp and hit counter. Returns `None` on a miss. Used to upload a
+    /// hit directly into VRAM without an intermediate host staging copy.
+    pub(crate) fn with_slot<R>(&self, key: u32, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let &idx = st.map.get(&key)?;
+        if st.slots[idx].data.len() != self.slot_bytes {
+            return None;
+        }
+        let clock = st.clock;
+        st.clock = st.clock.wrapping_add(1);
+        st.hits += 1;
+        st.slots[idx].last_used = clock;
+        let data: &[u8] = &st.slots[idx].data;
+        Some(f(data))
+    }
+
     /// If a background prefetch is currently materializing `key`, wait until
     /// it finishes and return `true` so the caller can retry `try_copy`.
     pub(crate) fn wait_if_pending(&self, key: u32) -> bool {
@@ -283,14 +300,18 @@ impl HostSlotCache {
         if let Some(&idx) = st.map.get(&key) {
             let clock = st.clock;
             st.clock = st.clock.wrapping_add(1);
-            let slot = &mut st.slots[idx];
-            if slot.data.len() != self.slot_bytes {
-                if !ensure_slot_alloc(slot, self.slot_bytes) {
-                    return false;
+            let ok = {
+                let slot = &mut st.slots[idx];
+                write_slot_data(slot, self.slot_bytes, data)
+            };
+            if !ok {
+                st.map.remove(&key);
+                if st.slots[idx].key == Some(key) {
+                    st.slots[idx].key = None;
                 }
+                return false;
             }
-            slot.data.copy_from_slice(data);
-            slot.last_used = clock;
+            st.slots[idx].last_used = clock;
             return true;
         }
         let mut victim: Option<usize> = None;
@@ -317,13 +338,16 @@ impl HostSlotCache {
         let clock = st.clock;
         st.clock = st.clock.wrapping_add(1);
         let old_key = st.slots[idx].key;
-        if !ensure_slot_alloc(&mut st.slots[idx], self.slot_bytes) {
+        if !write_slot_data(&mut st.slots[idx], self.slot_bytes, data) {
             st.alloc_failures += 1;
+            if let Some(old) = old_key {
+                st.map.remove(&old);
+                st.slots[idx].key = None;
+            }
             return false;
         }
         {
             let slot = &mut st.slots[idx];
-            slot.data.copy_from_slice(data);
             slot.key = Some(key);
             slot.last_used = clock;
         }
@@ -367,15 +391,32 @@ impl HostSlotCache {
     }
 }
 
-fn ensure_slot_alloc(slot: &mut HostSlot, slot_bytes: usize) -> bool {
+/// Store one complete slot payload, allocating lazily on first use.
+///
+/// The vector length is advanced only after every byte has been written into
+/// initialized spare capacity, so no `&[u8]` ever observes uninitialized
+/// memory (the previous `set_len`-before-copy approach was unsound under
+/// panic/unwind or Miri). Existing slots of the right size take the in-place
+/// copy path; first-touch allocation still skips a zero-fill pass.
+fn write_slot_data(slot: &mut HostSlot, slot_bytes: usize, data: &[u8]) -> bool {
+    if data.len() != slot_bytes {
+        return false;
+    }
     if slot.data.len() == slot_bytes {
+        slot.data.copy_from_slice(data);
         return true;
     }
     slot.data.clear();
-    if slot.data.try_reserve_exact(slot_bytes).is_err() {
+    if slot.data.capacity() < slot_bytes && slot.data.try_reserve_exact(slot_bytes).is_err() {
         return false;
     }
-    slot.data.resize(slot_bytes, 0);
+    // SAFETY: capacity is at least `slot_bytes` (checked above, or retained
+    // from a previous allocation of the fixed cache slot size), and the copy
+    // initializes exactly `slot_bytes` bytes before the length is published.
+    unsafe {
+        std::ptr::copy_nonoverlapping(data.as_ptr(), slot.data.as_mut_ptr(), slot_bytes);
+        slot.data.set_len(slot_bytes);
+    }
     true
 }
 

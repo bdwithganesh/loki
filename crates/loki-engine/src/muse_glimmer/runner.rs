@@ -112,10 +112,16 @@ fn mv(gguf: &GgufFile, name: &str, x: &[f32], out: &mut [f32]) -> Result<(), Eng
 }
 
 /// CPU runner for one sequence slot of a Muse-Glimmer model.
+///
+/// `new` executes every layer (the unchanged CPU path). `new_range` builds a
+/// CPU tail owning only layers `start_layer..n_layer` for a GPU-prefix hybrid
+/// runner; it advances in lockstep with the GPU tier and reads the hidden
+/// residual stream through [`Self::forward_from_hidden`].
 pub struct MuseGlimmerRunner {
     gguf: Arc<GgufFile>,
     cfg: MuseGlimmerConfig,
     capacity: usize,
+    start_layer: usize,
     state: SlotState,
     logits: Vec<f32>,
     inv_freq: Vec<f32>,
@@ -129,21 +135,40 @@ impl MuseGlimmerRunner {
         cfg: MuseGlimmerConfig,
         capacity: usize,
     ) -> Result<Self, EngineError> {
+        Self::new_range(gguf, cfg, capacity, 0)
+    }
+
+    /// Build a runner for layers `start_layer..n_layer`. `start_layer == 0`
+    /// is the full CPU runner (identical to [`Self::new`]); a positive value
+    /// is the CPU tail of a hybrid runner.
+    pub fn new_range(
+        gguf: Arc<GgufFile>,
+        cfg: MuseGlimmerConfig,
+        capacity: usize,
+        start_layer: usize,
+    ) -> Result<Self, EngineError> {
         if capacity == 0 {
             return Err(EngineError::Inference(
                 "muse-glimmer context capacity must be positive".into(),
             ));
         }
+        if start_layer > cfg.n_layer {
+            return Err(EngineError::Inference(format!(
+                "muse-glimmer CPU tail start layer {start_layer} exceeds layer count {}",
+                cfg.n_layer
+            )));
+        }
         cfg.validate_tensors(&gguf)?;
         let weights = RunnerWeights::load(&gguf, &cfg)?;
         let inv_freq = rope_inv_freq(cfg.rope_theta, cfg.rope_dim);
         let logits = vec![0.0f32; cfg.n_vocab];
-        let state = SlotState::new(&cfg, capacity);
+        let state = SlotState::new_range(&cfg, capacity, start_layer, cfg.n_layer);
         let scratch = Scratch::new(&cfg, capacity);
         Ok(Self {
             gguf,
             cfg,
             capacity,
+            start_layer,
             state,
             logits,
             inv_freq,
@@ -154,6 +179,11 @@ impl MuseGlimmerRunner {
 
     pub fn reset(&mut self) {
         self.state.reset();
+    }
+
+    /// Check whether a rewind to `pos` is accepted without mutating state.
+    pub(crate) fn check_rewind(&self, pos: usize) -> Result<(), EngineError> {
+        self.state.check_rewind(pos)
     }
 
     /// Rewind to `pos`, retaining the KV cache. Full-attention layers keep all
@@ -188,11 +218,11 @@ impl MuseGlimmerRunner {
     }
 
     pub fn kv_bytes(&self) -> usize {
-        SlotState::byte_size(&self.cfg, self.capacity)
+        SlotState::byte_size_range(&self.cfg, self.capacity, self.start_layer, self.cfg.n_layer)
     }
 
     pub fn state_bytes_at(&self, capacity: usize) -> usize {
-        SlotState::byte_size(&self.cfg, capacity)
+        SlotState::byte_size_range(&self.cfg, capacity, self.start_layer, self.cfg.n_layer)
     }
 
     pub fn logits(&self) -> &[f32] {
@@ -279,7 +309,62 @@ impl MuseGlimmerRunner {
             });
         }
         let gguf = Arc::clone(&self.gguf);
+        // Embedding lookup followed by a weightless RMS norm (no gain).
+        let embed = gguf
+            .tensor_row_f32("token_embd.weight", token as usize)
+            .map_err(|e| {
+                EngineError::Inference(format!(
+                    "muse-glimmer: embedding lookup for token {token} failed: {e}"
+                ))
+            })?;
+        if embed.len() != self.cfg.n_embd {
+            return Err(EngineError::Inference(format!(
+                "muse-glimmer: embedding row has {} values, expected {}",
+                embed.len(),
+                self.cfg.n_embd
+            )));
+        }
+        rms_norm_none(&embed, self.cfg.rms_eps, &mut self.scratch.x);
+        self.run_layers_from_x(pos, need_logits)?;
+        Ok(())
+    }
+
+    /// Execute the CPU-tail layers starting from a pre-computed residual
+    /// stream (the GPU prefix output in a hybrid runner). The runner must be
+    /// positioned at `pos`; on success the position advances to `pos + 1`.
+    pub(crate) fn forward_from_hidden(
+        &mut self,
+        hidden: &[f32],
+        pos: usize,
+        need_logits: bool,
+    ) -> Result<(), EngineError> {
+        if hidden.len() != self.cfg.n_embd {
+            return Err(EngineError::Inference(format!(
+                "muse-glimmer: hidden input has {} values, expected {}",
+                hidden.len(),
+                self.cfg.n_embd
+            )));
+        }
+        if pos != self.state.pos {
+            return Err(EngineError::Inference(format!(
+                "muse-glimmer position mismatch: expected {pos}, runner is at {}",
+                self.state.pos
+            )));
+        }
+        if pos >= self.capacity {
+            return Err(EngineError::ContextLengthExceeded {
+                needed: pos + 1,
+                capacity: self.capacity,
+            });
+        }
+        self.scratch.x.copy_from_slice(hidden);
+        self.run_layers_from_x(pos, need_logits)
+    }
+
+    fn run_layers_from_x(&mut self, pos: usize, need_logits: bool) -> Result<(), EngineError> {
+        let gguf = Arc::clone(&self.gguf);
         let cfg = &self.cfg;
+        let start_layer = self.start_layer;
         let state = &mut self.state;
         let weights = &self.weights;
         let logits = &mut self.logits;
@@ -308,23 +393,7 @@ impl MuseGlimmerRunner {
         let post_eps = cfg.post_norm_eps;
         let scale = 1.0 / (hd as f32).sqrt();
 
-        // Embedding lookup followed by a weightless RMS norm (no gain).
-        let embed = gguf
-            .tensor_row_f32("token_embd.weight", token as usize)
-            .map_err(|e| {
-                EngineError::Inference(format!(
-                    "muse-glimmer: embedding lookup for token {token} failed: {e}"
-                ))
-            })?;
-        if embed.len() != hidden {
-            return Err(EngineError::Inference(format!(
-                "muse-glimmer: embedding row has {} values, expected {hidden}",
-                embed.len()
-            )));
-        }
-        rms_norm_none(&embed, rms_eps, x);
-
-        for layer in 0..cfg.n_layer {
+        for layer in start_layer..cfg.n_layer {
             let p = format!("blk.{layer}.");
             let lw = &weights.layers[layer];
             let sliding = cfg.sliding[layer];
@@ -349,7 +418,7 @@ impl MuseGlimmerRunner {
             }
 
             state.store(pos, layer, k, v);
-            let layer_kv = &state.layers[layer];
+            let layer_kv = &state.layers[layer - start_layer];
 
             // Output gate projection from the pre-attention normed input.
             mv(&gguf, &format!("{p}attn_gate.weight"), h, gate)?;

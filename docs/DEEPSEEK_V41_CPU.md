@@ -1,15 +1,17 @@
 # DeepSeek-V4.1-Flash-1214 (`deepseek_v41`) CPU backend
 
-Status: **CPU-first text path implemented** in `loki-formats`, `loki-tokenizer`,
-`loki-engine` and the CLI. DeepSeek-V4.1-Flash-1214 is distributed as two
-legacy v3 containers (`.ninfer`): a main container with the 40-layer text model
-(plus a 3-stage DSpark drafter and an optional vision tower) and a separate
-Engram table companion (~138 GiB + ~103 GiB, ~241 GiB total). Both containers
-are mapped into one read-only virtual GGUF with **zero materialized bytes**.
+Status: **CPU and wgpu/hybrid GPU text paths implemented** in `loki-formats`,
+`loki-tokenizer`, `loki-engine` and the CLI. DeepSeek-V4.1-Flash-1214 is distributed
+as two legacy v3 containers (`.ninfer`): a main container with the 40-layer text
+model (plus a 3-stage DSpark drafter and an optional vision tower) and a separate
+Engram table companion (~138 GiB + ~103 GiB, ~241 GiB total). Both containers are
+mapped into one read-only virtual GGUF with **zero materialized bytes**.
 
 DSpark tensors are mapped, validated and reported as inert; the vision tower is
-ignored with a warning; GPU/hybrid execution, speculative decoding, paged KV,
-snapshots and persistent prompt caches are deferred and rejected cleanly.
+ignored with a warning; speculative decoding, paged KV, snapshots and persistent
+prompt caches are deferred and rejected cleanly. The CPU runner is unchanged and
+bit-compatible; the wgpu/hybrid GPU runner is documented separately in
+[`DEEPSEEK_V41_GPU.md`](DEEPSEEK_V41_GPU.md).
 
 ## Geometry and schedule
 
@@ -322,19 +324,30 @@ entirely. The default context capacity is `min(context_length, 8192)`.
   schedules, Engram table/cache state, DSpark mapped/inert, prefill chunk,
   expert execution mode). `loki info` prints the summary; `loki inspect`
   reports adapter counts/requirements without loading.
-* `validate_deepseek_v41_options` rejects `--device gpu`, `--gpu-layers auto`
-  or any positive count, speculative modes/draft models, `--prompt-cache-dir`,
-  paged KV options, non-f16 KV requests (the default `--kv-type f16` is accepted
-  while the backend always reports/uses its f32 latent cache, matching the
-  MiMo2/Qwen4 internal-F32 pattern; int8 is rejected), GPU MoE cache options
-  and VRAM/weight options with
-  `deepseek_v41: ...` errors. Explicit `--gpu-layers` for `deepseek_v41` is also
-  rejected at the CLI boundary.
+* `validate_deepseek_v41_options` rejects speculative modes/draft models,
+  `--prompt-cache-dir`, paged KV options and non-f16 KV requests (the default
+  `--kv-type f16` is accepted while the backend always reports/uses its f32
+  latent cache, matching the MiMo2/Qwen4 internal-F32 pattern; int8 is rejected).
+  On the CPU path (`--device cpu` or `--gpu-layers 0`) GPU MoE cache/host-cache
+  and VRAM/weight options are rejected and `--gpu-layers auto`/positive counts
+  are rejected with `deepseek_v41: ...` errors. The GPU path accepts
+  `--device gpu|auto` with `--gpu-layers all|auto|0|>=40`, `--host-expert-cache-mib`
+  (RAM-aware default min(57,344 MiB, physical RAM/2), 8,192 MiB fallback) /
+  `--expert-cache-mib` (explicit override; CPU default 57,344 MiB recorded) and
+  `--vram-budget-mib`, and rejects partial offload `1..39`,
+  `--moe-expert-cache-mib`, `--moe-fast-path off`, packed `--moe-expert-format`
+  values and non-default `--gpu-weights`; explicit fullstack offload flags are
+  rejected on this dedicated backend and `ModelInfo.offload` stays `None`
+  (layout in `deepseek_v41_gpu`/the DeepSeek summary). Auto-to-CPU fallback
+  validates the CPU-cloned options so GPU-only flags are not silently ignored.
+  Explicit `--gpu-layers` for `deepseek_v41` is allowed at the CLI boundary and
+  validated by the engine.
 * Global CLI flags: `--engram-table <PATH>` (env `LOKI_ENGRAM_TABLE`, plus
   `LOKI_DEEPSEEK_V41_ENGRAM` fallback, both env vars only for DeepSeek-V4.1),
   `--no-engram` (`LOKI_NO_ENGRAM=1`), `--engram-cache-mib <N>` (default 2048),
-  `--expert-cache-mib <N>` (default 57344, recorded), `--prefill-chunk <N>`
-  (default 512), `--expert-io-threads <N>` (default 8, recorded).
+  `--expert-cache-mib <N>` (CPU default 57344, recorded; optional GPU override of
+  the RAM-aware host cache), `--prefill-chunk <N>` (default 512),
+  `--expert-io-threads <N>` (default 8, recorded).
   `loki inspect`, `info`, `tokenize`, `run`, `chat`, `bench` and `serve` all
   pass the extras through; `serve` exposes them on `ServerConfig.deepseek`.
   Ambient env is ignored for non-DeepSeek architectures; an explicit
@@ -400,6 +413,28 @@ That is **45 DeepSeek tests** over the 877-test master baseline: `loki-cli` +2 (
 --all-targets` and `cargo check -p loki-engine --features fixtures --all-targets` report zero
 warnings, and release `loki-cli` + `loki-engine --features fixtures --examples` builds succeed.
 
+Current branch (`feat/deepseek-gpu`, merged latest master `1e211d6` with Muse-Glimmer
+GPU/offload plus the wgpu hybrid DeepSeek GPU backend and audit fixes):
+`cargo test --workspace` = **1064 passed, 0 failed, 2 ignored**
+(1062 unit/integration + 2 `loki-io` doctests; RTX 4080 default run with zero adapter
+skips, and 162 GPU/env skip lines with `LOKI_GPU_ADAPTER=__no_such_adapter__` and
+real-model env vars unset under `-- --nocapture`). That includes **11 DeepSeek GPU
+tests** over the 1053-test master baseline: `loki-engine` lib 545 passed + 1 ignored
+(+9: primitive WGSL-vs-CPU parity with indexer 2D-grid and direct Q8_0/Q5_K GEMV,
+tiny F32 fixture parity + capacity-specific state accounting, quantized
+Q5_K/Q8_0/IQ1_M/IQ2_XXS/IQ2_XS fixture parity + host-cache invariance, rollback /
+concurrent slots / runner error-scope safety, budget preflight and geometry
+validation, uniform-arena wrap wait, RAM-aware host-cache default, Auto→CPU fallback
+option validation; plus the shared PRIMARY adapter-filter test) and
+`tests/deepseek_v41.rs` 16 (+2: synthetic quantized GPU Engine load/generate/layout,
+and the env-gated `real_deepseek_v41_gpu_greedy_and_speed`). The CPU path remains
+bit-compatible (`real_deepseek_v41_engine_load_summary_tokenizer_and_chat_goldens`
+and the `LOKI_DEEPSEEK_V41_RUN_REAL=1` greedy golden pass unchanged; release CLI CPU
+smoke also prints `" Paris."`). `cargo fmt --all -- --check` is clean and
+`cargo check --workspace --all-targets`, `-p loki-engine --features fixtures
+--all-targets` and `-p loki-engine --no-default-features --all-targets` report zero
+warnings.
+
 Env-gated real-artifact tests (never hardcode paths):
 
 * `LOKI_DEEPSEEK_V41_MODEL` + `LOKI_DEEPSEEK_V41_ENGRAM` for
@@ -411,15 +446,19 @@ Env-gated real-artifact tests (never hardcode paths):
   companion inspect validation warnings, degraded open (`require_engram=false`)
   skipping the companion (no `engram_companion`, nonexistent explicit table
   ignored, degraded warning), and convert rejection.
-* Same env vars for `loki-engine/tests/deepseek_v41.rs`: full `Engine` load
+  * Same env vars for `loki-engine/tests/deepseek_v41.rs`: full `Engine` load
   (carrying the already-validated `OpenedModel.engram_companion`),
   `ModelInfo`/summary, warnings, tokenizer ids, chat template goldens
   (thinking/non-thinking/reasoning effort/tools/DSML tool call/multi-turn) and
   `render_chat_for_generation` initial-reasoning flags (true for thinking-mode
-  chat renders, false for no-thinking), rejected GPU option, degraded no-engram
-  load with a nonexistent explicit table path ignored, and an optional 2-token
-  greedy run when `LOKI_DEEPSEEK_V41_RUN_REAL=1` asserting pinned tokens
-  `[11111, 16]` -> `" Paris."` (near-tie caveat documented in the test).
+  chat renders, false for no-thinking), rejected GPU partial-offload option,
+  degraded no-engram load with a nonexistent explicit table path ignored, and an
+  optional 2-token greedy run when `LOKI_DEEPSEEK_V41_RUN_REAL=1` asserting pinned
+  tokens `[11111, 16]` -> `" Paris."` (near-tie caveat documented in the test).
+  The wgpu/hybrid GPU path has its own synthetic quantized fixture tests and
+  env-gated real test `real_deepseek_v41_gpu_greedy_and_speed` (same env vars;
+  skipped cleanly when unset or without an adapter) documented in
+  [`DEEPSEEK_V41_GPU.md`](DEEPSEEK_V41_GPU.md).
 
 Measured on the real containers after the audit fixes (release CLI, Windows 11,
 Ryzen 9 7950X, 93.6 GB DDR5, Gen5 NVMe; 64/128-token context, `--engram-cache-mib 0`
@@ -449,9 +488,13 @@ unless noted; disk page-cache state varies between runs):
   rendered 40 prompt tokens (prefill 42.6 s), put the first three generated
   tokens (`"The user asks"`) on the reasoning channel with empty stdout content
   (decode 3 tokens, 1.93 s), confirming the chat-gated initial-reasoning path.
-* This is honest demand-paging throughput (8.69 GB active weights per token,
-  no expert cache/prefetch, no batched prefill, no GPU/hybrid path) - it is
-  not advertised as a production-speed configuration.
+* This CPU path is honest demand-paging throughput (8.69 GB active weights per
+  token via mmap on the CPU, no expert cache/prefetch, no batched prefill, no
+  GPU usage) and is preserved unchanged bit-for-bit; it is not advertised as a
+  production-speed configuration. The optional wgpu/hybrid GPU path
+  (`--device gpu|auto`) executes the full text forward on the RTX 4080 with
+  routed-expert host staging; see [`DEEPSEEK_V41_GPU.md`](DEEPSEEK_V41_GPU.md)
+  for its coverage table, measured cold/warm speed and honest limits.
 
 ## Limits and deferred work
 
@@ -460,7 +503,18 @@ unless noted; disk page-cache state varies between runs):
   produced.
 * **Vision** (`vision/*`, 299 bindings, 267 objects, ~0.97 GiB) is ignored with
   a warning; image tokens are not processed.
-* **GPU/hybrid execution** is deferred; the backend is CPU-only.
+* **GPU/hybrid execution:** implemented as an explicit wgpu/WGSL hybrid runner in
+  `deepseek_v41/gpu.rs` (`--device gpu|auto` with `--gpu-layers all|auto`;
+  `--device cpu`/`--gpu-layers 0` stay on this unchanged CPU path). It executes the
+  full 40-layer text forward (dense raw/F32 GEMVs, mHC, norms/RoPE, FP8/FP4
+  quant-dequant, compressors, indexer scoring, sparse attention with sinks, raw
+  IQ1_M/IQ2_XXS/IQ2_XS routed experts, shared expert, Engram projection/gate and
+  output head) on the GPU, with host-canonical router/indexer selection readbacks,
+  host Engram table gather, and host expert staging through an optional host-RAM
+  LRU cache. See [`DEEPSEEK_V41_GPU.md`](DEEPSEEK_V41_GPU.md) for the coverage
+  table, layout/budget, measured real-checkpoint speed and remaining limits
+  (partial layer offload, VRAM expert cache, batched prefill, DSpark/vision,
+  paged KV/snapshots/int8 remain deferred).
 * **Execution batching/performance**: prefill chunks run through the same
   token-sequential state machine (no batched dense GEMMs or expert grouping),
   and routed experts use mmap demand paging rather than a bounded raw-expert

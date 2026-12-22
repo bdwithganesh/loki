@@ -104,8 +104,24 @@ checkpoint weights are stored here.
   500,000, full-attention NoPE layers 3 and 7, 4 query / 2 KV heads x 8) with
   a short prompt and an 80-token long prompt crossing the sliding-ring wrap;
   `edge`: 6 layers, FFN 40, window 3, full layers 1 and 5. Observed max abs
-  logit difference at most 1.8e-6 (test tolerance 1e-4); greedy sequences and
+  logit difference (test tolerance 1e-4); greedy sequences and
   prefill/rewind parity are checked.
+- GPU/hybrid synthetic tests (`crates/loki-engine/tests/muse_glimmer.rs`,
+  feature-gated with clean skip lines when no adapter is present) reuse the
+  same deterministic weights and also build an in-memory quantized tiny model
+  (hidden 256, FFN 512, 2 query / 1 KV head x 128, 4 layers, 64 vocab; layer
+  matrices cycling IQ4_XS/Q5_K/Q6_K/F32 plus a mixed-type layer and
+  embedding/head matrix over all four types), odd-row F32 (vocab 65, FFN 49)
+  and multi-block quantized odd-row embed/head (hidden 512, vocab 65, IQ4_XS/
+  Q5_K/Q6_K embeddings, Q6_K head). These need no golden JSON file: they
+  compare GPU/hybrid logits against the CPU runner with `< 1e-4` assertions
+  (measured ~5.9e-7 F32, ~2.2e-6 quantized, ~1.7e-7 F32 odd-row, ~0.9-1.0e-6
+  multi-block quantized odd-row; identical argmax), check hybrid splits/KV ring
+  wrap/rewind/multi-slot/budget validation, planner matrix/head buffer limits
+  (2048-vocab head-too-large falls back to 3/4 layers), `GpuLayers::All` with a
+  3 MiB budget planning a 1-layer hybrid with `ModelInfo.offload = None`, and
+  the env-gated real-checkpoint GPU/CPU test compares against the recorded CPU
+  greedy tokens. See `docs/MUSE_GLIMMER_GPU.md`.
 - `muse_glimmer_chat_goldens.json` - 34 cases (messages, options, expected
   rendered text or template error) rendered offline with Jinja2 3.1.6 from the
   checkpoint's 290-line chat template (generation tags stripped, fixed dates

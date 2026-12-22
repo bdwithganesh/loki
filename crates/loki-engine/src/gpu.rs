@@ -1500,11 +1500,20 @@ pub(crate) fn adapter_storage_limit() -> Result<u64, String> {
         .min(limits.max_storage_buffer_binding_size as u64))
 }
 
-/// Enumerate non-CPU graphics adapters visible to wgpu.
+/// Shared adapter-name filter rule used by `pick_adapter` and backend
+/// availability probes (`LOKI_GPU_ADAPTER`, case-insensitive substring).
+pub(crate) fn adapter_name_matches_filter(name: &str, filter: &str) -> bool {
+    let needle = filter.trim().to_ascii_lowercase();
+    needle.is_empty() || name.to_ascii_lowercase().contains(&needle)
+}
+
+/// Enumerate non-CPU graphics adapters visible to the same PRIMARY backend
+/// set used by `create_gpu_device` (so availability probes cannot succeed on
+/// a GL-only adapter that device creation would reject).
 pub fn list_adapters() -> Vec<GpuAdapterInfo> {
     let instance = create_instance();
     instance
-        .enumerate_adapters(wgpu::Backends::all())
+        .enumerate_adapters(wgpu::Backends::PRIMARY)
         .into_iter()
         .filter_map(|a| {
             let info = a.get_info();
@@ -1527,7 +1536,7 @@ pub fn list_adapters() -> Vec<GpuAdapterInfo> {
 fn pick_adapter() -> Result<(wgpu::Adapter, GpuAdapterInfo), String> {
     let instance = create_instance();
     let mut adapters: Vec<(wgpu::Adapter, GpuAdapterInfo)> = instance
-        .enumerate_adapters(wgpu::Backends::all())
+        .enumerate_adapters(wgpu::Backends::PRIMARY)
         .into_iter()
         .filter_map(|a| {
             let info = a.get_info();
@@ -1549,10 +1558,7 @@ fn pick_adapter() -> Result<(wgpu::Adapter, GpuAdapterInfo), String> {
         })
         .collect();
     if let Ok(filter) = std::env::var("LOKI_GPU_ADAPTER") {
-        let needle = filter.trim().to_ascii_lowercase();
-        if !needle.is_empty() {
-            adapters.retain(|(_, info)| info.name.to_ascii_lowercase().contains(&needle));
-        }
+        adapters.retain(|(_, info)| adapter_name_matches_filter(&info.name, &filter));
     }
     adapters.sort_by_key(|(a, info)| {
         let dt = match a.get_info().device_type {
@@ -8223,5 +8229,18 @@ mod tests {
         drop(lock);
         drop(shared2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adapter_filter_matches_case_insensitively_and_accepts_empty() {
+        assert!(adapter_name_matches_filter("NVIDIA GeForce RTX 4080", ""));
+        assert!(adapter_name_matches_filter(
+            "NVIDIA GeForce RTX 4080",
+            "  rtx 4080 "
+        ));
+        assert!(!adapter_name_matches_filter(
+            "NVIDIA GeForce RTX 4080",
+            "__no_such_adapter__"
+        ));
     }
 }
