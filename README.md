@@ -307,9 +307,11 @@ context, and host load. Full tables and methodology are in [`docs/`](docs/).
 
 | Workload | Result | Notes |
 |---|---:|---|
-| Qwen2.5-0.5B Q4_K_M, GPU `f16`, 64-token decode | **~180–235 tok/s** | `q8_0` ~186–240, `f32` ~129 tok/s |
-| 6 concurrent requests, Qwen2.5 GPU `f16` | **~880–930 tok/s aggregate** (~3.15× single-stream baseline) | continuous multi-slot batching; responses identical to baseline |
-| Speculative decoding, repeat-heavy greedy prompt | **~405–423 tok/s** (1.83–1.89×; K=8 **~490**) | `--speculative prompt|auto|draft`, default off |
+| SmolLM2-135M Q4_K_M, GPU `f16`, 64-token decode | **~690–850 tok/s** | paired median 692 (was ~216); `q8_0` ~715; details in [`docs/DENSE_GPU_SPEED.md`](docs/DENSE_GPU_SPEED.md) |
+| Qwen2.5-0.5B Q4_K_M, GPU `f16`, 64-token decode | **~385–450 tok/s** | paired median 385.5 (was ~189); `q8_0` ~478–514; 128-token ~420; details in [`docs/DENSE_GPU_SPEED.md`](docs/DENSE_GPU_SPEED.md) |
+| Qwen3-0.6B Q4_K_M, GPU `f16`, 64-token decode | **~325–352 tok/s** | paired median 325 (was ~146); `q8_0` ~437; 128-token ~342; details in [`docs/DENSE_GPU_SPEED.md`](docs/DENSE_GPU_SPEED.md) |
+| 6 concurrent requests, Qwen2.5 GPU `f16` | **~880–930 tok/s aggregate** (~3.15× single-stream baseline) | recorded before dense-solo speedups; continuous multi-slot batching (`md_*` path unchanged); responses identical to baseline |
+| Speculative decoding, repeat-heavy greedy prompt | **~405–423 tok/s** (1.83–1.89×; K=8 **~490**) | recorded before dense-solo speedups; `--speculative prompt|auto|draft`, default off |
 | Qwen2.5-0.5B CPU decode | **~87 → 107 tok/s** (AVX-512 auto vs baseline) | AVX2 fallback ~86 tok/s; bit-identical greedy outputs |
 | CPU MoE (synthetic Q4_K fixture) | **3.65× prefill / 2.69× decode** vs per-token baseline | bit-exact; synthetic fixture |
 | GPU MoE fast path (synthetic complete cache) | **1559 tok/s** (tiny, 1.34×) · **686 tok/s** (mid, 1.46×) | prefill 1.58×, multi-slot 1.69–1.75×; device-routed single-submit; synthetic |
@@ -326,8 +328,9 @@ context, and host load. Full tables and methodology are in [`docs/`](docs/).
 
 Synthetic fixtures are labeled as such: no real MoE checkpoints were on disk when those numbers
 were recorded. See [`docs/MOE_GPU.md`](docs/MOE_GPU.md), [`docs/MOE_CPU.md`](docs/MOE_CPU.md),
-[`docs/CPU_AVX512.md`](docs/CPU_AVX512.md), [`docs/PAGED_KV.md`](docs/PAGED_KV.md), and
-[`docs/PORTING.md`](docs/PORTING.md) for every recorded run.
+[`docs/CPU_AVX512.md`](docs/CPU_AVX512.md), [`docs/DENSE_GPU_SPEED.md`](docs/DENSE_GPU_SPEED.md),
+[`docs/PAGED_KV.md`](docs/PAGED_KV.md), and [`docs/PORTING.md`](docs/PORTING.md) for every recorded
+run and the small-model dense GPU speed roofline/target matrix.
 
 ## Quick start
 
@@ -456,6 +459,7 @@ flowchart LR
 | [`docs/MOE_PHASE2C_DESIGN.md`](docs/MOE_PHASE2C_DESIGN.md) | Phase 2C-1 layer-pinned partial fast path design and implementation record |
 | [`docs/MOE_CPU.md`](docs/MOE_CPU.md) | CPU MoE grouped batching/fused decode, parity, benchmarks |
 | [`docs/CPU_AVX512.md`](docs/CPU_AVX512.md) | AVX-512 kernels for all 34 types, auto fallback policy, microbenchmarks |
+| [`docs/DENSE_GPU_SPEED.md`](docs/DENSE_GPU_SPEED.md) | Small-model dense GPU decode speed: single-pass + prefetch encoding, warp-per-row kernels, measured before/after numbers, roofline speed target matrix and limits |
 | [`docs/PAGED_KV.md`](docs/PAGED_KV.md) | Paged/streamed GPU KV with disk tier, snapshots, metrics, limits |
 | [`docs/NATIVE_IO.md`](docs/NATIVE_IO.md) | Windows IOCP/overlapped I/O, multi-block pages, affinity, benchmarks |
 | [`docs/STORAGE_KINGSTON_GEN5.md`](docs/STORAGE_KINGSTON_GEN5.md) | Gen5 vs Gen4 NVMe measurements |
@@ -476,8 +480,8 @@ flowchart LR
 ```bash
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
-cargo test --workspace          # 973 unit/integration + 2 doctests = 975 passed (2 ignored helpers; real-model tests are env-gated, incl. LOKI_MUSE_GLIMMER_MODEL and the qwen4exp wgpu hybrid smoke/speed test via LOKI_QWEN4EXP_MODEL); GPU tests require an adapter (RTX 4080 verified, zero GPU adapter skips), otherwise skip (131 skip lines with real-model env vars unset and --nocapture)
-LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture   # verify clean GPU-skip behavior (same 975 pass, 131 skip lines)
+cargo test --workspace          # 974 unit/integration + 2 doctests = 976 passed (2 ignored helpers; real-model tests are env-gated, incl. LOKI_MUSE_GLIMMER_MODEL and the qwen4exp wgpu hybrid smoke/speed test via LOKI_QWEN4EXP_MODEL); GPU tests require an adapter (RTX 4080 verified, zero GPU adapter skips), otherwise skip (131 skip lines with real-model env vars unset and --nocapture)
+LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture   # verify clean GPU-skip behavior (same 976 pass, 131 skip lines)
 cargo build --release -p loki-cli
 ```
 

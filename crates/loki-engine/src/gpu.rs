@@ -1285,6 +1285,10 @@ pub(crate) struct GpuShared {
 
 /// Per-sequence GPU state: KV cache, activation scratch, uniform state and bind groups.
 pub struct GpuRunner {
+    /// Pre-encoded single-token decode command buffer (reuses the same bind
+    /// groups; the per-token position/token uniform is written before submit).
+    /// Encoded while the previous token's GPU work is in flight.
+    prefetch_cmd: Option<wgpu::CommandBuffer>,
     shared: Arc<GpuShared>,
     act: wgpu::Buffer,
     /// Per-runner KV buffer for hybrid / legacy runners; `None` when this
@@ -1466,6 +1470,15 @@ fn div_ceil(n: usize, d: usize) -> u32 {
 /// `row = wg.x + wg.y * 65535` convention.
 fn row_grid(rows: usize) -> (u32, u32) {
     (rows.min(65535) as u32, div_ceil(rows, 65535))
+}
+
+/// Rows computed per workgroup by the dense decode matvec/QKV/gate-up kernels
+/// (one warp per row, eight warps per workgroup).
+const MATVEC_ROWS_PER_WG: usize = 8;
+
+/// Grid `(gx, gy)` for the 8-rows-per-workgroup decode kernels.
+fn matvec_grid(rows: usize) -> (u32, u32) {
+    row_grid(rows.div_ceil(MATVEC_ROWS_PER_WG))
 }
 
 fn create_instance() -> wgpu::Instance {
@@ -4528,7 +4541,7 @@ impl GpuShared {
             macro_rules! matvec {
                 ($rows:expr, $cols:expr, $in_off:expr, $out_off:expr, $bias:expr, $name:expr) => {{
                     let rows: usize = $rows;
-                    let (gx, gy) = row_grid(rows);
+                    let (gx, gy) = matvec_grid(rows);
                     builder.push(
                         StepKind::Matvec { gx, gy },
                         MatvecParams {
@@ -4548,7 +4561,7 @@ impl GpuShared {
 
             // Fused Q/K/V projections from the already-normalized `norm` buffer.
             let qkv_rows = q_dim + kv_dim + v_dim;
-            let (qkv_gx, qkv_gy) = row_grid(qkv_rows);
+            let (qkv_gx, qkv_gy) = matvec_grid(qkv_rows);
             steps.push(builder.push3(
                 StepKind::Qkv {
                     gx: qkv_gx,
@@ -4812,7 +4825,7 @@ impl GpuShared {
                 // Router matvec writes `n_expert` logits into `act.router`;
                 // the host reads them back, routes, then runs the expert FFN.
                 let ne = cfg.n_expert;
-                let (r_gx, r_gy) = row_grid(ne);
+                let (r_gx, r_gy) = matvec_grid(ne);
                 steps.push(builder.push(
                     StepKind::Matvec { gx: r_gx, gy: r_gy },
                     MatvecParams {
@@ -4850,10 +4863,11 @@ impl GpuShared {
                 ));
             } else {
                 // Fused gate + up projections and SwiGLU activation.
+                let (gate_gx, gate_gy) = matvec_grid(ff);
                 steps.push(builder.push2(
                     StepKind::GateUp {
-                        gx: (ff as u32).min(65535),
-                        gy: div_ceil(ff, 65535),
+                        gx: gate_gx,
+                        gy: gate_gy,
                     },
                     GateUpParams {
                         rows: ff as u32,
@@ -4902,7 +4916,7 @@ impl GpuShared {
 
         // Vocabulary projection from the final `norm` produced by the last layer.
         let mut out_steps = Vec::with_capacity(1);
-        let (out_gx, out_gy) = row_grid(vocab);
+        let (out_gx, out_gy) = matvec_grid(vocab);
         out_steps.push(builder.push(
             StepKind::Matvec {
                 gx: out_gx,
@@ -4945,6 +4959,7 @@ impl GpuShared {
         };
 
         Ok(GpuRunner {
+            prefetch_cmd: None,
             shared: Arc::clone(self),
             act,
             _kv_own: kv_own,
@@ -5286,6 +5301,34 @@ impl GpuRunner {
         Ok(())
     }
 
+    fn dispatch_step<'a>(pass: &mut wgpu::ComputePass<'a>, shared: &'a GpuShared, step: &'a Step) {
+        let pipeline = match step.kind {
+            StepKind::Matvec { .. } => &shared.pipelines.matvec,
+            StepKind::Qkv { .. } => &shared.pipelines.qkv,
+            StepKind::RmsNorm { .. } => &shared.pipelines.rmsnorm,
+            StepKind::QkNorm { .. } => &shared.pipelines.qk_norm,
+            StepKind::Embed { .. } => &shared.pipelines.embed,
+            StepKind::RopeKv { .. } => &shared.pipelines.rope_kv,
+            StepKind::Attn { .. } => &shared.pipelines.attn,
+            StepKind::GateUp { .. } => &shared.pipelines.gate_up,
+            StepKind::ResNorm { .. } => &shared.pipelines.residual_rmsnorm,
+        };
+        let (gx, gy) = match step.kind {
+            StepKind::Matvec { gx, gy }
+            | StepKind::Qkv { gx, gy }
+            | StepKind::GateUp { gx, gy } => (gx, gy),
+            StepKind::RmsNorm { gx }
+            | StepKind::QkNorm { gx }
+            | StepKind::Embed { gx }
+            | StepKind::RopeKv { gx }
+            | StepKind::Attn { gx }
+            | StepKind::ResNorm { gx } => (gx, 1),
+        };
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &step.bg, &[]);
+        pass.dispatch_workgroups(gx.max(1), gy.max(1), 1);
+    }
+
     fn encode_step(encoder: &mut wgpu::CommandEncoder, shared: &GpuShared, step: &Step) {
         let paged = shared.paged.as_ref();
         let (pipeline, gx, gy) = match step.kind {
@@ -5331,8 +5374,7 @@ impl GpuRunner {
     }
 
     fn read_logits(&mut self) -> Result<(), EngineError> {
-        let n_vocab = self.shared.cfg.n_vocab;
-        let bytes = (n_vocab * 4) as u64;
+        let bytes = (self.shared.cfg.n_vocab * 4) as u64;
         let (tx, rx) = mpsc::channel();
         self.staging
             .slice(..bytes)
@@ -5956,17 +5998,19 @@ impl GpuRunner {
             ));
         }
         self.write_state(pos, token);
-        let mut encoder =
-            self.shared
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("loki-forward"),
-                });
-        if let Some(embed) = &self.embed_step {
-            Self::encode_step(&mut encoder, &self.shared, embed);
+        let cb = match self.prefetch_cmd.take() {
+            Some(cb) if need_logits => cb,
+            _ => self.encode_decode_cb(need_logits),
+        };
+        self.shared.queue.submit(Some(cb));
+        if need_logits {
+            // Encode the next step's command buffer while the GPU executes the
+            // current one. The command buffer only binds buffers and static
+            // params; the per-token position/token uniform is written by
+            // `write_state` immediately before the next submit, so one
+            // pre-encoded buffer can run any decode position.
+            self.prefetch_cmd = Some(self.encode_decode_cb(true));
         }
-        self.encode_layers(&mut encoder, need_logits);
-        self.shared.queue.submit(Some(encoder.finish()));
         self.pos = pos + 1;
         if need_logits {
             if let Err(e) = self.read_logits() {
@@ -5977,6 +6021,52 @@ impl GpuRunner {
             }
         }
         Ok(())
+    }
+
+    /// Encode one single-token decode step (embedding -> layers -> optional
+    /// vocabulary head + logits copy) as one compute pass. One pass avoids
+    /// per-step pass setup/validation overhead (~3x cheaper host encoding);
+    /// wgpu still inserts the required storage barriers between dispatches.
+    fn encode_decode_cb(&self, need_logits: bool) -> wgpu::CommandBuffer {
+        let mut encoder =
+            self.shared
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("loki-forward"),
+                });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("loki-forward-all"),
+                timestamp_writes: None,
+            });
+            if let Some(embed) = &self.embed_step {
+                Self::dispatch_step(&mut pass, &self.shared, embed);
+            }
+            for step in &self.pre_steps {
+                Self::dispatch_step(&mut pass, &self.shared, step);
+            }
+            for steps in &self.layer_steps {
+                for step in steps {
+                    Self::dispatch_step(&mut pass, &self.shared, step);
+                }
+            }
+            if need_logits {
+                for step in &self.out_steps {
+                    Self::dispatch_step(&mut pass, &self.shared, step);
+                }
+            }
+        }
+        if need_logits {
+            let bytes = (self.shared.cfg.n_vocab * 4) as u64;
+            encoder.copy_buffer_to_buffer(
+                &self.act,
+                self.shared.act_layout.logits as u64 * 4,
+                &self.staging,
+                0,
+                bytes,
+            );
+        }
+        encoder.finish()
     }
 
     /// Run one token at `pos`, returning logits for the next token.
@@ -6547,6 +6637,32 @@ mod tests {
                     if row < rows {
                         assert!(!hit[row], "row {row} visited twice");
                         hit[row] = true;
+                    }
+                }
+            }
+            assert!(hit.into_iter().all(|seen| seen), "rows={rows}");
+        }
+    }
+
+    #[test]
+    fn matvec_grid_maps_every_row_once() {
+        for &rows in &[1usize, 7, 8, 9, 15, 16, 151936, 524281, 1_000_000] {
+            let (gx, gy) = matvec_grid(rows);
+            let blocks = rows.div_ceil(MATVEC_ROWS_PER_WG);
+            assert!(
+                u64::from(gx) * u64::from(gy) >= blocks as u64,
+                "rows={rows}"
+            );
+            let mut hit = vec![false; rows];
+            for y in 0..gy {
+                for x in 0..gx {
+                    let base = ((x + y * 65535) as usize) * MATVEC_ROWS_PER_WG;
+                    for k in 0..MATVEC_ROWS_PER_WG {
+                        let row = base + k;
+                        if row < rows {
+                            assert!(!hit[row], "row {row} visited twice");
+                            hit[row] = true;
+                        }
                     }
                 }
             }

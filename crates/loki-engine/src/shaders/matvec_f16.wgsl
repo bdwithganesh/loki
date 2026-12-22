@@ -1,3 +1,10 @@
+// Decode matvec for f16-packed GPU weights.
+//
+// Grid mapping: one workgroup (8 warps, 256 threads) computes 8 rows; each
+// warp owns one row and reduces its 32 lane partials with 5 shared-memory
+// barriers (instead of 256 threads and 8 barriers per single row). Rows are
+// numbered `block * 8 + warp` where `block = wg.x + wg.y * 65535`.
+
 struct Params {
     rows: u32,
     cols: u32,
@@ -22,39 +29,41 @@ fn main(
     @builtin(local_invocation_id) lid3: vec3<u32>,
 ) {
     let lid = lid3.x;
-    let row = wg.x + wg.y * 65535u;
-    if (row >= p.rows) {
-        return;
-    }
+    let warp = lid >> 5u;
+    let lane = lid & 31u;
+    let row = (wg.x + wg.y * 65535u) * 8u + warp;
     let pairs = p.cols >> 1u;
-    let base_w = row * pairs;
     var sum: f32 = 0.0;
-    var i: u32 = lid;
-    loop {
-        if (i >= pairs) {
-            break;
+    if (row < p.rows) {
+        let base_w = row * pairs;
+        var i: u32 = lane;
+        loop {
+            if (i >= pairs) {
+                break;
+            }
+            let wp = unpack2x16float(weight[base_w + i]);
+            sum = sum
+                + act[p.in_off + 2u * i] * wp.x
+                + act[p.in_off + 2u * i + 1u] * wp.y;
+            i = i + 32u;
         }
-        let wp = unpack2x16float(weight[base_w + i]);
-        sum = sum
-            + act[p.in_off + 2u * i] * wp.x
-            + act[p.in_off + 2u * i + 1u] * wp.y;
-        i = i + 256u;
     }
     red[lid] = sum;
     workgroupBarrier();
-    var stride: u32 = 128u;
+    var stride: u32 = 16u;
     loop {
         if (stride == 0u) {
             break;
         }
-        if (lid < stride) {
-            red[lid] = red[lid] + red[lid + stride];
+        if (lane < stride) {
+            let base = warp * 32u + lane;
+            red[base] = red[base] + red[base + stride];
         }
         workgroupBarrier();
         stride = stride >> 1u;
     }
-    if (lid == 0u) {
-        var v = red[0];
+    if (lane == 0u && row < p.rows) {
+        var v = red[warp * 32u];
         if (p.bias_off != 0xffffffffu) {
             v = v + aux[p.bias_off + row];
         }

@@ -1057,6 +1057,44 @@ single-target types and heuristic mixed recipes/fallback).
 
 This section records the full verification history.
 
+- Dense GPU small-model speed (`feat/dense-gpu-speed`, based on master `e09a119`): single-pass
+  decode encoding + next-token command-buffer prefetch in `gpu.rs` (`GpuRunner::encode_decode_cb`,
+  `prefetch_cmd`, `write_state` before submit) and warp-per-row 8-rows-per-workgroup decode kernels
+  for f16/f32/Q8_0 `matvec`, `qkv_fused`, `gate_up_silu` (one warp per row, 32-lane partials,
+  5 shared-memory reduction steps) with `matvec_grid` applied to every decode `Matvec`/`Qkv`/
+  `GateUp` step (including vocabulary head and GPU-MoE dense/router steps); shader binding/param
+  layouts, per-element arithmetic, embeddings, attention, RoPE, RMSNorm, int8 KV, paged KV,
+  multi-slot `md_*` shaders, batched prefill/verify and MoE kernels unchanged. Perf (RTX 4080
+  Vulkan release, shared machine, ctx 512, greedy, 64 tokens, `f16` weights, warm medians over
+  two alternating trials × 3 runs after 1 discarded warm-up run per invocation; baseline master
+  `e09a119` release binary): SmolLM2-135M **216.2→691.5 tok/s** (3.20×, range 642.9–800.5),
+  Qwen2.5-0.5B **188.6→385.5 tok/s** (2.04×, 345.7–404.0), Qwen3-0.6B **145.9→325.1 tok/s**
+  (2.23×, 308.1–341.6); separate warm runs reached ~850 / ~450 / ~345 tok/s; 128-token medians
+  662.3 / 420.4 / 341.6 tok/s; `q8_0` 64-token medians 714.9 / 477.7 / 436.8 tok/s; 43-token
+  prompt prefill warm ~1,020 / ~1,050 / ~810 tok/s (batch prefill path untouched; 5-token
+  prompts fixed-overhead dominated ~10–18 ms); CPU path unchanged (shared-desktop run: SmolLM
+  ~94–105, Qwen2.5 ~40–45, Qwen3 ~35–39 tok/s). Correctness: dense 32-token stdout SHA-256
+  `0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30` (296 bytes) and
+  dense/paged 16-token stdout SHA-256
+  `6545d742cf22510b7f176cc045175df25cdbaf4b67e0d4d6fe15d7b2c62da5d8` (158 bytes, byte-identical)
+  unchanged; 32-token greedy stdout byte-identical to master `e09a119` on all three models for
+  f16 and q8_0 weights; hash/paged/engine tests cover single-pass + prefetch vs paged per-step
+  parity. Verification: `cargo fmt --all -- --check` clean; `cargo check --workspace
+  --all-targets` and `--features fixtures` zero warnings; `cargo test --workspace` = **976
+  passed, 0 failed, 2 ignored** (974 unit/integration + 2 `loki-io` doctests; RTX 4080 zero GPU
+  skips; `loki-engine` lib 478 passed + 1 ignored with new `matvec_grid_maps_every_row_once`
+  grid coverage test; per-crate counts in `docs/REFERENCE.md` Testing);
+  `LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture` passes the same
+  976 with **131 skip lines** (unchanged baseline count); release `loki-cli` and `loki-engine
+  --features fixtures --examples` builds succeed; README/REFERENCE counts and
+  `docs/DENSE_GPU_SPEED.md` (methodology, roofline speed target matrix, limits) added;
+  behavior-preserving benchmark reproduction script `scripts/bench_dense_gpu.ps1` added;
+  dense/paged regression hashes and 28 raw types/2C/autosave/paged KV/multi-format/split facts
+  preserved; repo-wide banned-name grep 0 and README/new files free of forbidden names;
+  `.gitattributes` unchanged. Limits documented in `docs/DENSE_GPU_SPEED.md`: <=~2B dense
+  VRAM-resident can reach 300+ tok/s; dense 7–14B is bandwidth-limited below 300; dense 30–70B
+  and >70B are physically impossible at 300 tok/s on the RTX 4080, and 150–200 tok/s for >70B
+  is only an aspirational tiny-active MoE case.
 - Merge master `bafca31` (DeepSeek-V4.1-Flash `deepseek_v41` on top of `e1903d7`, 922 master tests)
   into `feat/muse-glimmer-cpu` (Muse-Glimmer): conflict resolutions keep both backends and all
   earlier GLM/MiniMax/MiMo2/Muse/DeepSeek features: `generate.rs` 7-tuple `Engine::load` summaries

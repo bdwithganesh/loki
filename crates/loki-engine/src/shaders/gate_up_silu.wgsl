@@ -1,3 +1,7 @@
+// Fused gate/up projections + SwiGLU for f32 GPU weights.
+// One workgroup (8 warps) computes 8 rows; each warp owns one row and reduces
+// its 32 lane partials with shared memory.
+
 struct Params {
     rows: u32,
     cols: u32,
@@ -23,41 +27,43 @@ fn main(
     @builtin(local_invocation_id) lid3: vec3<u32>,
 ) {
     let lid = lid3.x;
-    let row = wg.x + wg.y * 65535u;
-    if (row >= p.rows) {
-        return;
-    }
-    let base = row * p.cols;
+    let warp = lid >> 5u;
+    let lane = lid & 31u;
+    let row = (wg.x + wg.y * 65535u) * 8u + warp;
     var sum_g: f32 = 0.0;
     var sum_u: f32 = 0.0;
-    var i: u32 = lid;
-    loop {
-        if (i >= p.cols) {
-            break;
+    if (row < p.rows) {
+        let base = row * p.cols;
+        var i: u32 = lane;
+        loop {
+            if (i >= p.cols) {
+                break;
+            }
+            let xv = act[p.in_off + i];
+            sum_g = sum_g + weight_gate[base + i] * xv;
+            sum_u = sum_u + weight_up[base + i] * xv;
+            i = i + 32u;
         }
-        let xv = act[p.in_off + i];
-        sum_g = sum_g + weight_gate[base + i] * xv;
-        sum_u = sum_u + weight_up[base + i] * xv;
-        i = i + 256u;
     }
     red_g[lid] = sum_g;
     red_u[lid] = sum_u;
     workgroupBarrier();
-    var stride: u32 = 128u;
+    var stride: u32 = 16u;
     loop {
         if (stride == 0u) {
             break;
         }
-        if (lid < stride) {
-            red_g[lid] = red_g[lid] + red_g[lid + stride];
-            red_u[lid] = red_u[lid] + red_u[lid + stride];
+        if (lane < stride) {
+            let base = warp * 32u + lane;
+            red_g[base] = red_g[base] + red_g[base + stride];
+            red_u[base] = red_u[base] + red_u[base + stride];
         }
         workgroupBarrier();
         stride = stride >> 1u;
     }
-    if (lid == 0u) {
-        let g = red_g[0];
-        let u = red_u[0];
+    if (lane == 0u && row < p.rows) {
+        let g = red_g[warp * 32u];
+        let u = red_u[warp * 32u];
         act[p.out_off + row] = (g / (1.0 + exp(-g))) * u;
     }
 }

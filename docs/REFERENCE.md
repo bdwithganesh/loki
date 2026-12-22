@@ -135,7 +135,16 @@ uses a metadata-only PyTorch view (no storage decompression or tensor gathers). 
   fused to cut dispatches and memory traffic: decode fuses Q+K+V projections into one dispatch,
   RoPE with KV store, Q/K RMSNorm (Qwen3), gate+up+SwiGLU, scores+softmax+weighted-V attention and
   residual-add+RMSNorm — 8 decode passes per layer (9 for Qwen3), 27–30% fewer dispatches per token
-  than unfused decode and ~1.15–1.40× faster full-GPU decode. **Batched GPU prompt prefill (full-GPU path)** processes up to 32 prompt
+  than unfused decode and ~1.15–1.40× faster full-GPU decode. **Small-model dense decode speed:**
+  the dense solo decode step is encoded as one compute pass and the next token's command buffer
+  is prefetched while the current token runs on the GPU (the per-token position/token uniform is
+  written just before submit), hiding host encoding; decode matvec, fused QKV and fused
+  gate+up+SwiGLU kernels compute 8 rows per workgroup (one warp per row, 32-lane partial sums,
+  5 shared-memory reduction steps) for f16/f32/Q8_0. On the RTX 4080 this moves warm 64-token
+  decode (ctx 512, greedy, `f16`) from ~216→~692 tok/s (SmolLM2-135M), ~189→~385 tok/s
+  (Qwen2.5-0.5B) and ~146→~325 tok/s (Qwen3-0.6B), with outputs/hashes unchanged; measurements,
+  roofline speed target matrix and limits are in
+  [docs/DENSE_GPU_SPEED.md](DENSE_GPU_SPEED.md). **Batched GPU prompt prefill (full-GPU path)** processes up to 32 prompt
   tokens per chunk with 8-token weight-reuse tiles in the batched matvec, gate+up+SwiGLU, embedding,
   RMSNorm, RoPE and KV kernels; attention still runs per token and only the last prompt token runs
   the vocabulary head. Dense CPU prefill is also batched in 32-token chunks (row-reuse matmuls with
@@ -461,8 +470,11 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
     same pass count as solo decode — and all rows share each weight read). Per-row metadata (token,
     position, slot KV word offset) drives multi-row RoPE+KV-store, attention (f16 and int8 KV) and Qwen3
     Q/K RMSNorm shaders, plus fused multi-row Q/K/V and 256-thread gate+up+SwiGLU kernels whose per-row
-    accumulation/reduction order matches solo decode, so batched greedy outputs are byte-identical to the
-    unbatched baseline. A lone active slot runs the existing solo fused path immediately; a leader waits
+    accumulation/reduction order retains the pre-`feat/dense-gpu-speed` 256-lane tree. Batched greedy
+    outputs are byte-identical to the pre-change unbatched baseline on recorded prompts (the
+    `md_*` shaders were not changed); solo decode now uses 32-lane warp-per-row reductions, so
+    multi-slot `md_*` and solo decode are each deterministic but not bit-identical to each other at
+    the logits level. A lone active slot runs the existing solo fused path immediately; a leader waits
     for a peer's in-flight solo step to finish so it joins the next batch, and peers that finish are aged
     out. Batching is enabled only for full-GPU runners when `--max-concurrency > 1` and the shared KV
     pool fits device buffer limits (`min(max_buffer_size, max_storage_buffer_binding_size)`,
@@ -1415,6 +1427,43 @@ so medians/ranges; baseline `c8ca8ed` vs fused `a805ea7`):
   layout sizes); at that commit workspace 195 tests passed with grammar and speculative decoding
   included.
 
+Dense GPU small-model decode speed (branch `feat/dense-gpu-speed`, based on master `e09a119`;
+RTX 4080 Vulkan release, shared machine, warm medians over two alternating trials of 3 runs after
+1 discarded warm-up run each, ctx 512, greedy, 64 tokens, `The capital of France is`, `f16`
+weights):
+- Full-GPU paired before→after: SmolLM2-135M **216.2→691.5 tok/s** (3.20×, range 642.9–800.5),
+  Qwen2.5-0.5B **188.6→385.5 tok/s** (2.04×, range 345.7–404.0), Qwen3-0.6B **145.9→325.1 tok/s**
+  (2.23×, range 308.1–341.6). Separate warm runs reached ~850 / ~450 / ~345 tok/s; 128-token
+  medians were 662.3 / 420.4 / 341.6 tok/s (all >300); `q8_0` 64-token medians were 714.9 /
+  477.7 / 436.8 tok/s. Prefill batch kernels were not changed: 43-token prompt prefill measured
+  ~1,020 tok/s (SmolLM2), ~1,050 tok/s (Qwen2.5), ~810 tok/s (Qwen3) warm; 5-token prompts are
+  fixed-overhead dominated (~10–18 ms).
+- What changed: (1) all decode dispatches in one compute pass (host encode ~1.2–1.4 ms → ~0.45–0.62
+  ms/token) plus next-token command-buffer prefetch hidden under GPU execution, with per-token
+  `ForwardState` written before submit; (2) warp-per-row 8-rows-per-workgroup decode
+  matvec/QKV/gate-up kernels for f16/f32/Q8_0 (`matvec_grid`). Shader per-element arithmetic is
+  unchanged; the reduction order changed to deterministic 32-lane warp trees, and greedy
+  regression hashes/outputs were re-verified. Paged KV, multi-slot `md_*`, hybrid suffix and MoE
+  paths keep their existing encoding/reduction paths (paged 16-token hash unchanged and
+  byte-identical to dense; multi-slot `md_*` shaders retain the pre-change 256-lane reduction
+  order).
+- Honest limits: small dense models <=~2B fully VRAM-resident can reach 300+ tok/s; dense 7–14B
+  is bandwidth-limited below 300, dense 30–70B and >70B are physically impossible at 300 tok/s
+  on the RTX 4080 (~0.72 TB/s; 4-bit 35B is ~18 GB/token → 5.4 TB/s needed), and 150–200 tok/s
+  for >70B is only an aspirational tiny-active MoE case (active set must fit in VRAM/cache).
+  Full methodology, q8/128-token results, target matrix and deferred work are in
+  [docs/DENSE_GPU_SPEED.md](DENSE_GPU_SPEED.md). Verification: `cargo fmt --all -- --check` clean;
+  `cargo check --workspace --all-targets` and `--features fixtures` zero warnings; `cargo test
+  --workspace` and no-adapter skip counts below; dense 32-token stdout SHA-256
+  `0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30` (296 bytes) and dense/paged
+  16-token SHA-256 `6545d742cf22510b7f176cc045175df25cdbaf4b67e0d4d6fe15d7b2c62da5d8` (158 bytes)
+  unchanged; greedy 32-token outputs byte-identical to the master `e09a119` binary on all three
+  models with f16 and q8_0 weights; `cargo test --workspace` = **976 passed, 0 failed, 2 ignored**
+  (974 unit/integration + 2 `loki-io` doctests; RTX 4080 zero GPU skips; `loki-engine` lib 478
+  passed + 1 ignored incl. new `matvec_grid_maps_every_row_once`); no-adapter skip counts in
+  [docs/PORTING.md](PORTING.md); release `loki-cli` and `loki-engine --features fixtures --examples`
+  builds succeed; behavior-preserving reproduction script added at `scripts/bench_dense_gpu.ps1`.
+
 Continuous multi-slot batched GPU decode was verified on branch `feat/continuous-batch` (release,
 RTX 4080 Vulkan; Qwen2.5-0.5B unless noted; shared machine, medians/ranges):
 - **Solo/prefill unchanged:** 64-token ctx-512 f16 bench (3 runs × 2 interleaved): baseline median
@@ -2149,12 +2198,12 @@ See [docs/PORTING.md](PORTING.md) for the full list of ported and unported upstr
 cargo test --workspace
 ```
 
-Unit tests (**973 unit/integration tests + 2 loki-io doctests = 975 passing test cases; 2 ignored
+Unit tests (**974 unit/integration tests + 2 loki-io doctests = 976 passing test cases; 2 ignored
 helpers; RTX 4080 zero GPU adapter skips; 131 GPU/env no-adapter skip lines with real-model env vars
 unset** - split GGUF + multi-format + MiniMax-M3 + MiMo2 CPU/GPU + GLM5-next + DeepSeek-V4.1 + Muse-Glimmer + Qwen4exp CPU/GPU counts:
 `loki-formats` 101 [24 lib unit tests + 4 `convert` + 16 `hf_mapping` + 11 `inspect` + 11
 `legacy_v3` + 9 `legacy_v3_deepseek` + 9 `safetensors` + 7 `split_gguf` + 10 `torch_bin`],
-`loki-cli` 26 [17 lib + 9 `formats_cli`], `loki-engine` 587 passed + 1 ignored [477 lib passed +
+`loki-cli` 26 [17 lib + 9 `formats_cli`], `loki-engine` 588 passed + 1 ignored [478 lib passed +
 1 ignored helper (incl. GLM/DeepSeek/Muse/Qwen4 GPU unit tests and env-gated real-weight parity tests), 14
 `deepseek_v41`, 15 `formats`, 6 `glm5_next`, 6 `glm5_next_config`, 9 `glm5_next_ops`, 5
 `glm5_next_real`, 21 `mimo2`, 10 `minimaxm3`, 12 `muse_glimmer`, 12 `qwen4exp`], `loki-gguf` 101
