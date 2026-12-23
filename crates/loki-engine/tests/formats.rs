@@ -1979,6 +1979,7 @@ fn split_gguf_shards_and_directory_load_match_single_gguf() {
         obj.remove("file_bytes");
         if let Some(memory) = obj.get_mut("memory").and_then(|v| v.as_object_mut()) {
             memory.remove("disk_bytes");
+            memory.remove("available_ram_bytes");
         }
     }
     for (label, eng) in [
@@ -1997,6 +1998,7 @@ fn split_gguf_shards_and_directory_load_match_single_gguf() {
             obj.remove("file_bytes");
             if let Some(memory) = obj.get_mut("memory").and_then(|v| v.as_object_mut()) {
                 memory.remove("disk_bytes");
+                memory.remove("available_ram_bytes");
             }
         }
         assert_eq!(v, single_cmp, "{label}: ModelInfo fields");
