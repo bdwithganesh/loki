@@ -21,7 +21,7 @@ use crate::multimodal;
 use crate::openai::apply_common_sampling;
 use crate::state::{anthropic_error, AppState, RequestId};
 use crate::stream::{collect_generation, guarded_stream, spawn_generation, GenMessage};
-use crate::tools::{self, ParsedToolCalls, StreamAction, ToolStreamParser};
+use crate::tools::{self, ParsedToolCalls, StreamAction, ToolSchemas, ToolStreamParser};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AnthropicMessage {
@@ -619,7 +619,7 @@ struct StreamState {
 }
 
 impl StreamState {
-    fn new(parse_tools: bool, arch: Option<&str>) -> Self {
+    fn new(tools: Option<ToolSchemas>, arch: Option<&str>) -> Self {
         Self {
             next_index: 0,
             thinking_open: false,
@@ -627,11 +627,9 @@ impl StreamState {
             text_open: false,
             text_index: 0,
             had_block: false,
-            parser: if parse_tools || crate::output::is_muse_architecture(arch) {
+            parser: if tools.is_some() || crate::output::is_muse_architecture(arch) {
                 Some(ToolStreamParser::new_with_tool_parsing(
-                    arch,
-                    "toolu_",
-                    parse_tools,
+                    arch, "toolu_", tools,
                 ))
             } else {
                 None
@@ -857,7 +855,7 @@ fn anthropic_sse_stream(
     id: String,
     model: String,
     prompt_tokens: usize,
-    parse_tools: bool,
+    tools: Option<ToolSchemas>,
     arch: Option<&str>,
 ) -> Response {
     let start = json!({
@@ -875,7 +873,7 @@ fn anthropic_sse_stream(
     });
     let first = stream::once(async move { anthropic_sse_event("message_start", start) });
     let inner = Box::pin(guarded_stream(rx, guard));
-    let state = StreamState::new(parse_tools, arch);
+    let state = StreamState::new(tools, arch);
     let rest = stream::unfold((inner, state), |(mut inner, mut st)| async move {
         loop {
             match inner.next().await {
@@ -945,6 +943,7 @@ pub async fn messages(
         req.tools.as_ref().map(|t| !t.is_empty()).unwrap_or(false),
         req.tool_choice.as_ref(),
     );
+    let schemas = parse_tools.then(|| ToolSchemas::new(req.tools.as_ref()));
     let arch = state.model_info().map(|i| i.architecture);
     let muse = crate::output::is_muse_architecture(arch.as_deref());
     let gen_req = GenerateRequest {
@@ -977,7 +976,7 @@ pub async fn messages(
             id,
             model,
             prepared.prompt_ids.len(),
-            parse_tools,
+            schemas,
             arch.as_deref(),
         )
     } else {
@@ -988,7 +987,7 @@ pub async fn messages(
                         arch.as_deref(),
                         &out.content,
                         "toolu_",
-                        parse_tools,
+                        schemas.as_ref(),
                     ))
                 } else {
                     None
@@ -1211,7 +1210,7 @@ mod tests {
             "msg_test".to_string(),
             "test-model".to_string(),
             5,
-            parse_tools,
+            parse_tools.then(ToolSchemas::default),
             arch,
         );
         let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
@@ -1446,7 +1445,12 @@ mod tests {
             "</atem:invoke></atem:function_calls><|eot|>"
         );
         let output = test_output(raw, "", FinishReason::Stop);
-        let parsed = tools::parse_output_for_arch(Some("muse-glimmer"), raw, "toolu_", true);
+        let parsed = tools::parse_output_for_arch(
+            Some("muse-glimmer"),
+            raw,
+            "toolu_",
+            Some(&ToolSchemas::default()),
+        );
         let json = anthropic_message_json("msg_muse", "muse", &output, Some(&parsed));
         assert_eq!(json["stop_reason"], "tool_use");
         let content = json["content"].as_array().unwrap();

@@ -110,6 +110,8 @@ pub struct Tokenizer {
     byte_token_ids: [Option<u32>; 256],
     merge_ranks: HashMap<String, HashMap<String, u32>>,
     specials: Vec<SpecialToken>,
+    /// First bytes of all special tokens; other positions need no comparison.
+    special_first_bytes: [bool; 256],
     /// Sequential pre-tokenizer split stages (empty for non-BPE tokenizers).
     pretok: Vec<Regex>,
     /// Apply NFC normalization to unmatched segments before pre-tokenizing.
@@ -288,6 +290,10 @@ impl Tokenizer {
         }
         // Longest match first for greedy special token scanning.
         specials.sort_by(|a, b| b.text.len().cmp(&a.text.len()).then(a.id.cmp(&b.id)));
+        let mut special_first_bytes = [false; 256];
+        for special in &specials {
+            special_first_bytes[usize::from(special.text.as_bytes()[0])] = true;
+        }
 
         let mut merge_ranks: HashMap<String, HashMap<String, u32>> = HashMap::new();
         if let Some(merges_val) = gguf.get("tokenizer.ggml.merges") {
@@ -360,6 +366,7 @@ impl Tokenizer {
             byte_token_ids,
             merge_ranks,
             specials,
+            special_first_bytes,
             pretok,
             nfc,
             byte_encoder,
@@ -650,8 +657,7 @@ impl Tokenizer {
             let mut seg_start = 0usize;
             let mut pos = 0usize;
             while pos < bytes.len() {
-                // Special tokens all start with ASCII punctuation; only attempt at those bytes.
-                if bytes[pos].is_ascii_graphic() {
+                if self.special_first_bytes[usize::from(bytes[pos])] {
                     if let Some(sp) = self.specials.iter().find(|sp| {
                         let sb = sp.text.as_bytes();
                         pos + sb.len() <= bytes.len() && &bytes[pos..pos + sb.len()] == sb
@@ -1543,8 +1549,11 @@ mod tests {
         let table = gpt2_byte_to_unicode();
         let mut tokens: Vec<String> = table.iter().map(|c| c.to_string()).collect();
         let mut types = vec![TOKEN_TYPE_NORMAL as i32; tokens.len()];
-        tokens.push("<｜User｜>".to_string());
-        types.push(TOKEN_TYPE_USER_DEFINED as i32);
+        // The tool-call marker does not start with ASCII punctuation.
+        for added in ["<｜User｜>", "｜DSML｜"] {
+            tokens.push(added.to_string());
+            types.push(TOKEN_TYPE_USER_DEFINED as i32);
+        }
         let mut b = GgufBuilder::new();
         b.add_metadata("tokenizer.ggml.model", Value::String("gpt2".into()));
         b.add_metadata("tokenizer.ggml.pre", Value::String("deepseek-v41".into()));
@@ -1570,6 +1579,9 @@ mod tests {
         let decoded = tok.decode(&ids, true);
         assert_eq!(decoded, "abcd");
         assert_eq!(tok.decode(&ids, false), "ab<｜User｜>cd");
+        let marker = tok.encode("<｜DSML｜ calls>");
+        assert_eq!(marker[1], 257);
+        assert_eq!(marker.len(), 9);
         for text in ["Hello, world! 12345 中文", "  hello\n\nworld!!  ", "é 12"] {
             let ids = tok.encode_ordinary(text);
             assert_eq!(tok.decode(&ids, true), text);

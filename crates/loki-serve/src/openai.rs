@@ -25,7 +25,7 @@ use crate::common::{
 use crate::multimodal;
 use crate::state::{openai_error, AppState, RequestId};
 use crate::stream::{collect_generation, guarded_stream, spawn_generation, GenMessage};
-use crate::tools::{self, ParsedToolCalls, StreamAction, ToolStreamParser};
+use crate::tools::{self, ParsedToolCalls, StreamAction, ToolSchemas, ToolStreamParser};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct StreamOptions {
@@ -837,7 +837,7 @@ fn chat_sse_stream(
     created: i64,
     model: String,
     include_usage: bool,
-    parse_tools: bool,
+    tools: Option<ToolSchemas>,
     arch: Option<&str>,
 ) -> Response {
     let first_json = chat_delta_chunk(
@@ -853,11 +853,9 @@ fn chat_sse_stream(
 
     let id_rest = id.clone();
     let model_rest = model.clone();
-    let mut parser = if parse_tools || crate::output::is_muse_architecture(arch) {
+    let mut parser = if tools.is_some() || crate::output::is_muse_architecture(arch) {
         Some(ToolStreamParser::new_with_tool_parsing(
-            arch,
-            "call_",
-            parse_tools,
+            arch, "call_", tools,
         ))
     } else {
         None
@@ -1174,6 +1172,8 @@ pub async fn chat_completions(
         tools::openai_tools_present(&req.tools),
         req.tool_choice.as_ref(),
     );
+    let schemas =
+        parse_tools.then(|| ToolSchemas::new(req.tools.as_ref().and_then(Value::as_array)));
     let arch = state.model_info().map(|i| i.architecture);
     let muse = crate::output::is_muse_architecture(arch.as_deref());
 
@@ -1219,7 +1219,7 @@ pub async fn chat_completions(
             created,
             model,
             include_usage,
-            parse_tools,
+            schemas,
             arch.as_deref(),
         )
     } else {
@@ -1230,7 +1230,7 @@ pub async fn chat_completions(
                         arch.as_deref(),
                         &out.content,
                         "call_",
-                        parse_tools,
+                        schemas.as_ref(),
                     ))
                 } else {
                     None
@@ -2039,7 +2039,7 @@ mod tests {
             123,
             "test-model".to_string(),
             include_usage,
-            parse_tools,
+            parse_tools.then(ToolSchemas::default),
             arch,
         );
         let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
@@ -2384,7 +2384,12 @@ mod tests {
             "</atem:invoke>\n</atem:function_calls><|eot|>"
         );
         let output = test_output(raw, "", FinishReason::Stop);
-        let parsed = tools::parse_output_for_arch(Some("muse-glimmer"), &raw, "call_", true);
+        let parsed = tools::parse_output_for_arch(
+            Some("muse-glimmer"),
+            &raw,
+            "call_",
+            Some(&ToolSchemas::default()),
+        );
         let json = chat_completion_json(
             "chatcmpl-muse".into(),
             1,
@@ -2410,7 +2415,7 @@ mod tests {
     fn muse_atem_without_tools_strips_framing_and_reasoning() {
         let raw =
             " to=self<|message|>Plan.<|eom|><|start|>assistant to=user<|message|>Answer.<|eot|>";
-        let parsed = tools::parse_output_for_arch(Some("muse-glimmer"), raw, "call_", false);
+        let parsed = tools::parse_output_for_arch(Some("muse-glimmer"), raw, "call_", None);
         assert!(parsed.calls.is_empty());
         assert_eq!(parsed.reasoning, "Plan.");
         assert_eq!(parsed.text, "Answer.");

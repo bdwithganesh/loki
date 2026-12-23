@@ -1,10 +1,12 @@
 //! Structured tool-call parsing for generated chat text.
 //!
 //! Qwen2.5/Qwen3/Hermes-style models emit tool calls in content as
-//! `<tool_call>{"name": "...", "arguments": {...}}</tool_call>` blocks.
+//! `<tool_call>{"name": "...", "arguments": {...}}</tool_call>` blocks. Qwen4,
+//! MiMo and GLM use the same block with tagged arguments instead of JSON.
 //! This module extracts valid blocks into structured calls while leaving
 //! malformed blocks (and text without tools) untouched.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -104,6 +106,98 @@ pub fn openai_tools_present(tools: &Option<Value>) -> bool {
     }
 }
 
+/// Parameter types that a request declares for its tools.
+///
+/// Some models write arguments as plain text between tags. Whether `5` is a
+/// number or a string then depends on the tool's schema.
+#[derive(Debug, Clone, Default)]
+pub struct ToolSchemas(HashMap<String, HashMap<String, Vec<String>>>);
+
+impl ToolSchemas {
+    /// Read the tools of an OpenAI or Anthropic request.
+    pub fn new(tools: Option<&Vec<Value>>) -> Self {
+        Self(
+            tools
+                .into_iter()
+                .flatten()
+                .filter_map(|tool| {
+                    let function = tool.get("function").unwrap_or(tool);
+                    let name = function.get("name")?.as_str()?.to_string();
+                    let schema = function
+                        .get("parameters")
+                        .or_else(|| function.get("input_schema"));
+                    let properties = schema
+                        .and_then(|schema| schema.get("properties"))
+                        .and_then(Value::as_object);
+                    let types = properties
+                        .into_iter()
+                        .flatten()
+                        .map(|(key, schema)| (key.clone(), declared_types(schema)))
+                        .collect();
+                    Some((name, types))
+                })
+                .collect(),
+        )
+    }
+
+    fn has_tool(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
+    /// The JSON value of an argument that was written as plain text.
+    fn argument(&self, tool: &str, key: &str, raw: &str) -> Value {
+        let text = raw.trim();
+        let parsed = match text {
+            "True" => Some(Value::Bool(true)),
+            "False" => Some(Value::Bool(false)),
+            "None" => Some(Value::Null),
+            _ => serde_json::from_str::<Value>(text).ok(),
+        };
+        let types = self.0.get(tool).and_then(|types| types.get(key));
+        let string = || Value::String(raw.to_string());
+        let Some(types) = types.filter(|types| !types.is_empty()) else {
+            return parsed.unwrap_or_else(string);
+        };
+        let matches = |value: &Value| {
+            types.iter().any(|ty| match ty.as_str() {
+                "number" => value.is_number(),
+                "integer" => value.is_i64() || value.is_u64(),
+                "boolean" => value.is_boolean(),
+                "array" => value.is_array(),
+                "object" => value.is_object(),
+                "null" => value.is_null(),
+                _ => false,
+            })
+        };
+        match parsed {
+            Some(value) if matches(&value) => value,
+            Some(value) if !types.iter().any(|ty| ty == "string") => value,
+            _ => string(),
+        }
+    }
+}
+
+/// The JSON types a parameter schema allows; empty when it does not say.
+fn declared_types(schema: &Value) -> Vec<String> {
+    let mut types = Vec::new();
+    match schema.get("type") {
+        Some(Value::String(ty)) => types.push(ty.clone()),
+        Some(Value::Array(list)) => {
+            types.extend(list.iter().filter_map(Value::as_str).map(str::to_string))
+        }
+        _ => {}
+    }
+    for key in ["anyOf", "oneOf"] {
+        let variants = schema.get(key).and_then(Value::as_array);
+        types.extend(variants.into_iter().flatten().flat_map(declared_types));
+    }
+    let choices = schema.get("enum").and_then(Value::as_array);
+    if types.is_empty() && choices.is_some_and(|list| list.iter().all(Value::is_string)) {
+        types.push("string".to_string());
+    }
+    types
+}
+
 /// Normalize the `arguments` field of a tool-call object.
 ///
 /// - missing/null/empty -> `{}`
@@ -157,23 +251,108 @@ fn call_from_json(value: Value, id_prefix: &str) -> Result<ToolCall, String> {
         .ok_or_else(|| "tool call is missing a non-empty 'name'".to_string())?
         .to_string();
     let args = normalize_arguments(obj.get("arguments"))?;
-    let input = Value::Object(args);
-    let arguments = input.to_string();
-    Ok(ToolCall {
+    Ok(new_call(&name, args, id_prefix))
+}
+
+/// Take `open`, the text up to `close`, and `close` from the front of `rest`.
+fn take_tagged<'a>(rest: &mut &'a str, open: &str, close: &str) -> Option<&'a str> {
+    let (inner, after) = rest.trim_start().strip_prefix(open)?.split_once(close)?;
+    *rest = after;
+    Some(inner)
+}
+
+fn new_call(name: &str, input: Map<String, Value>, id_prefix: &str) -> ToolCall {
+    let input = Value::Object(input);
+    ToolCall {
         id: new_tool_id(id_prefix),
-        name,
-        arguments,
+        name: name.to_string(),
+        arguments: input.to_string(),
         input,
-    })
+    }
+}
+
+/// Parse the tagged call formats, which carry argument values as plain text:
+///
+/// - `<function=NAME><parameter=KEY>VALUE</parameter>...</function>` (Qwen4, MiMo)
+/// - `NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>...` (GLM)
+fn parse_tagged_calls(
+    content: &str,
+    id_prefix: &str,
+    schemas: &ToolSchemas,
+) -> Result<Vec<ToolCall>, String> {
+    let content = content.trim();
+    let mut calls = Vec::new();
+    if !content.starts_with("<function=") {
+        let (name, mut rest) = content.split_at(content.find("<arg_key>").unwrap_or(content.len()));
+        let name = name.trim();
+        if name.is_empty() || name.contains(|c: char| c.is_whitespace() || c == '<') {
+            return Err("tool call has no name".to_string());
+        }
+        // Without arguments nothing but the name says that this is a call.
+        if rest.is_empty() && !schemas.has_tool(name) {
+            return Err(format!("'{name}' is not a tool of this request"));
+        }
+        let mut input = Map::new();
+        while !rest.trim().is_empty() {
+            let key = take_tagged(&mut rest, "<arg_key>", "</arg_key>").ok_or("missing arg_key")?;
+            let value =
+                take_tagged(&mut rest, "<arg_value>", "</arg_value>").ok_or("missing arg_value")?;
+            let key = key.trim();
+            input.insert(key.to_string(), schemas.argument(name, key, value));
+        }
+        calls.push(new_call(name, input, id_prefix));
+        return Ok(calls);
+    }
+    let mut rest = content;
+    while !rest.trim().is_empty() {
+        let name = take_tagged(&mut rest, "<function=", ">").ok_or("missing function tag")?;
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("tool call has no name".to_string());
+        }
+        let mut input = Map::new();
+        while let Some(parameter) = take_tagged(&mut rest, "<parameter=", "</parameter>") {
+            let (key, value) = parameter.split_once('>').ok_or("unclosed parameter tag")?;
+            // The templates put a value on lines of its own.
+            let value = value.strip_prefix('\n').unwrap_or(value);
+            let value = value.strip_suffix('\n').unwrap_or(value);
+            let key = key.trim();
+            input.insert(key.to_string(), schemas.argument(name, key, value));
+        }
+        take_tagged(&mut rest, "</function>", "").ok_or("missing closing function tag")?;
+        calls.push(new_call(name, input, id_prefix));
+    }
+    Ok(calls)
+}
+
+/// Whether a `<tool_call>` body holds JSON (as opposed to tagged arguments).
+/// `None` while only whitespace has been seen.
+fn body_is_json(body: &[u8]) -> Option<bool> {
+    let first = body.iter().find(|b| !b.is_ascii_whitespace())?;
+    Some(*first == b'{')
 }
 
 /// Parse one `<tool_call>...</tool_call>` body. Supports one or more JSON
-/// objects separated by whitespace. Any malformed value or invalid object
-/// rejects the whole block.
-fn parse_block_content(content: &str, id_prefix: &str) -> Result<Vec<ToolCall>, String> {
+/// objects separated by whitespace, or tagged calls. Any malformed value or
+/// invalid object rejects the whole block.
+fn parse_block_content(
+    content: &str,
+    id_prefix: &str,
+    schemas: &ToolSchemas,
+) -> Result<Vec<ToolCall>, String> {
     if content.len() > crate::output::MAX_PARSER_BLOCK_BYTES {
         return Err("tool_call block exceeds the parser buffer limit".to_string());
     }
+    if body_is_json(content.as_bytes()) == Some(false) {
+        return parse_tagged_calls(content, id_prefix, schemas);
+    }
+    // The Qwen2.5 template shows its example in doubled braces, and the model
+    // copies them.
+    let content = content.trim();
+    let content = match content.strip_prefix("{{").and(content.strip_suffix("}}")) {
+        Some(_) => &content[1..content.len() - 1],
+        None => content,
+    };
     let mut values = Vec::new();
     for item in serde_json::Deserializer::from_str(content).into_iter::<Value>() {
         values.push(item.map_err(|e| e.to_string())?);
@@ -202,9 +381,11 @@ fn longest_suffix_prefix(buf: &str, tag: &str) -> usize {
 /// Find the first `</tool_call>` in `text[start..]` that is outside a JSON
 /// string literal. Quotes and backslash escapes inside the block content are
 /// tracked so literal `</tool_call>` text inside JSON strings is ignored.
+/// Quotes mean nothing in tagged arguments, so those are not tracked.
 fn find_close_tag_outside_string(text: &str, start: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let tag = CLOSE_TAG.as_bytes();
+    let json = body_is_json(&bytes[start..]) == Some(true);
     let mut i = start;
     let mut in_string = false;
     let mut escape = false;
@@ -218,7 +399,7 @@ fn find_close_tag_outside_string(text: &str, start: usize) -> Option<usize> {
             } else if b == b'"' {
                 in_string = false;
             }
-        } else if b == b'"' {
+        } else if json && b == b'"' {
             in_string = true;
         } else if bytes[i..].starts_with(tag) {
             return Some(i);
@@ -242,7 +423,16 @@ pub fn parse_tool_calls(text: &str) -> ParsedToolCalls {
 }
 
 /// Like [`parse_tool_calls`] with a custom id prefix (`toolu_` for Anthropic).
+#[allow(dead_code)]
 pub fn parse_tool_calls_with_prefix(text: &str, id_prefix: &str) -> ParsedToolCalls {
+    parse_tool_calls_with_schemas(text, id_prefix, &ToolSchemas::default())
+}
+
+fn parse_tool_calls_with_schemas(
+    text: &str,
+    id_prefix: &str,
+    schemas: &ToolSchemas,
+) -> ParsedToolCalls {
     let mut out_text = String::new();
     let mut calls: Vec<ToolCall> = Vec::new();
     let mut i = 0usize;
@@ -257,7 +447,7 @@ pub fn parse_tool_calls_with_prefix(text: &str, id_prefix: &str) -> ParsedToolCa
         match find_close_tag_outside_string(text, content_start) {
             Some(idx) => {
                 let end = idx + CLOSE_TAG.len();
-                match parse_block_content(&text[content_start..idx], id_prefix) {
+                match parse_block_content(&text[content_start..idx], id_prefix, schemas) {
                     Ok(block_calls) if !block_calls.is_empty() => {
                         calls.extend(block_calls);
                     }
@@ -309,12 +499,15 @@ enum BlockScan {
 /// partial tag).
 pub struct StreamToolParser {
     id_prefix: String,
+    schemas: ToolSchemas,
     pending: String,
     /// Logical start of unprocessed data in `pending` (avoids O(n) front copies).
     pending_pos: usize,
     in_block: bool,
     /// Incremental close-tag scanner state relative to `pending[pending_pos..]`.
     block_scan: usize,
+    /// Whether the block holds JSON, once its first character has arrived.
+    block_json: Option<bool>,
     block_in_string: bool,
     block_escape: bool,
     calls: Vec<ToolCall>,
@@ -330,10 +523,12 @@ impl StreamToolParser {
     pub fn new(id_prefix: impl Into<String>) -> Self {
         Self {
             id_prefix: id_prefix.into(),
+            schemas: ToolSchemas::default(),
             pending: String::new(),
             pending_pos: 0,
             in_block: false,
             block_scan: 0,
+            block_json: None,
             block_in_string: false,
             block_escape: false,
             calls: Vec::new(),
@@ -426,6 +621,7 @@ impl StreamToolParser {
         let bytes = pending.as_bytes();
         let tag = CLOSE_TAG.as_bytes();
         let mut i = self.block_scan;
+        let json = self.block_json.or_else(|| body_is_json(&bytes[i..]));
         let mut in_string = self.block_in_string;
         let mut escape = self.block_escape;
         let result = loop {
@@ -444,7 +640,7 @@ impl StreamToolParser {
                 i += 1;
                 continue;
             }
-            if b == b'"' {
+            if b == b'"' && json == Some(true) {
                 in_string = true;
                 i += 1;
                 continue;
@@ -459,6 +655,7 @@ impl StreamToolParser {
             i += 1;
         };
         self.block_scan = i;
+        self.block_json = json;
         self.block_in_string = in_string;
         self.block_escape = escape;
         result
@@ -474,10 +671,12 @@ impl StreamToolParser {
                         let parsed = parse_block_content(
                             &self.pending[self.pending_pos..self.pending_pos + idx],
                             &self.id_prefix,
+                            &self.schemas,
                         );
                         let tag_end = idx + CLOSE_TAG.len();
                         self.in_block = false;
                         self.block_scan = 0;
+                        self.block_json = None;
                         self.block_in_string = false;
                         self.block_escape = false;
                         match parsed {
@@ -511,6 +710,7 @@ impl StreamToolParser {
                             };
                             self.in_block = false;
                             self.block_scan = 0;
+                            self.block_json = None;
                             self.block_in_string = false;
                             self.block_escape = false;
                             self.append_text(&raw, &mut out);
@@ -539,6 +739,7 @@ impl StreamToolParser {
             self.consume_pending(OPEN_TAG.len());
             self.in_block = true;
             self.block_scan = 0;
+            self.block_json = None;
             self.block_in_string = false;
             self.block_escape = false;
         }
@@ -612,36 +813,38 @@ pub fn parse_tool_calls_for_arch(
     text: &str,
     id_prefix: &str,
 ) -> ParsedToolCalls {
-    parse_output_for_arch(arch, text, id_prefix, true)
+    parse_output_for_arch(arch, text, id_prefix, Some(&ToolSchemas::default()))
 }
 
 /// Parse generated output for `arch`, optionally extracting tool calls.
 ///
 /// Muse-Glimmer always runs its ATEM output parser so reasoning/content
 /// framing is stripped even when the request supplies no tools; tool blocks are
-/// only extracted when `parse_tools` is true. Other architectures delegate to
-/// their tool-call parser when enabled, or return the input unchanged.
+/// only extracted when `tools` is given. Other architectures delegate to their
+/// tool-call parser when enabled, or return the input unchanged.
 pub fn parse_output_for_arch(
     arch: Option<&str>,
     text: &str,
     id_prefix: &str,
-    parse_tools: bool,
+    tools: Option<&ToolSchemas>,
 ) -> ParsedToolCalls {
     if crate::output::is_muse_architecture(arch) {
-        crate::output::parse_muse_output(text, id_prefix, parse_tools)
-    } else if !parse_tools {
-        ParsedToolCalls {
+        return crate::output::parse_muse_output(text, id_prefix, tools.is_some());
+    }
+    let Some(schemas) = tools else {
+        return ParsedToolCalls {
             text: text.to_string(),
             calls: Vec::new(),
             reasoning: String::new(),
             end_turn: false,
-        }
-    } else if is_minimax_architecture(arch) {
+        };
+    };
+    if is_minimax_architecture(arch) {
         parse_minimax_tool_calls_with_prefix(text, id_prefix)
     } else if crate::output::is_deepseek_v41_architecture(arch) {
         crate::output::parse_deepseek_dsml(text, id_prefix)
     } else {
-        parse_tool_calls_with_prefix(text, id_prefix)
+        parse_tool_calls_with_schemas(text, id_prefix, schemas)
     }
 }
 
@@ -658,16 +861,17 @@ impl ToolStreamParser {
     /// already decided parsing is enabled).
     #[allow(dead_code)]
     pub fn new(arch: Option<&str>, id_prefix: impl Into<String>) -> Self {
-        Self::new_with_tool_parsing(arch, id_prefix, true)
+        Self::new_with_tool_parsing(arch, id_prefix, Some(ToolSchemas::default()))
     }
 
-    /// Parser honoring whether tools should be extracted. Muse still parses its
-    /// output envelope when `parse_tools` is false.
+    /// Parser that extracts calls when the request has `tools`. Muse parses its
+    /// output envelope in any case.
     pub fn new_with_tool_parsing(
         arch: Option<&str>,
         id_prefix: impl Into<String>,
-        parse_tools: bool,
+        tools: Option<ToolSchemas>,
     ) -> Self {
+        let parse_tools = tools.is_some();
         if crate::output::is_muse_architecture(arch) {
             ToolStreamParser::Muse(crate::output::MuseStreamParser::new(id_prefix, parse_tools))
         } else if parse_tools && is_minimax_architecture(arch) {
@@ -675,7 +879,10 @@ impl ToolStreamParser {
         } else if parse_tools && crate::output::is_deepseek_v41_architecture(arch) {
             ToolStreamParser::DeepSeek(crate::output::DeepSeekDsmlStreamParser::new(id_prefix))
         } else {
-            ToolStreamParser::Json(StreamToolParser::new(id_prefix))
+            ToolStreamParser::Json(StreamToolParser {
+                schemas: tools.unwrap_or_default(),
+                ..StreamToolParser::new(id_prefix)
+            })
         }
     }
 
@@ -1423,6 +1630,94 @@ mod tests {
         assert!(finish.calls.is_empty());
         assert_eq!(text, "a<tool_call>not json</tool_call>b");
         assert_eq!(finish.text, "");
+    }
+
+    /// Qwen4/MiMo and GLM write arguments as text, typed by the tool's schema.
+    #[test]
+    fn tagged_calls_use_the_declared_types() {
+        let tools = json!([{"type": "function", "function": {"name": "book", "parameters": {
+            "type": "object",
+            "properties": {
+                "zip": {"type": "string"},
+                "guests": {"type": "integer"},
+                "late": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+                "tags": {"type": "array"},
+                "note": {"type": "string"}
+            }
+        }}}, {"type": "function", "function": {"name": "now"}}]);
+        let schemas = ToolSchemas::new(tools.as_array());
+        let input = json!({
+            "zip": "01234", "guests": 3, "late": true, "tags": ["a", "b"],
+            "note": "say \"hi\nthere", "extra": 1.5
+        });
+        let qwen = "Sure.\n<tool_call>\n<function=book>\n<parameter=zip>\n01234\n</parameter>\n\
+            <parameter=guests>\n3\n</parameter>\n<parameter=late>\nTrue\n</parameter>\n\
+            <parameter=tags>[\"a\", \"b\"]</parameter>\n\
+            <parameter=note>\nsay \"hi\nthere\n</parameter>\n<parameter=extra>1.5</parameter>\n\
+            </function>\n</tool_call>\n<tool_call><function=now></function></tool_call>";
+        let glm = "Sure.<tool_call>book<arg_key>zip</arg_key><arg_value>01234</arg_value>\n\
+            <arg_key>guests</arg_key><arg_value>3</arg_value>\
+            <arg_key>late</arg_key><arg_value>true</arg_value>\
+            <arg_key>tags</arg_key><arg_value>[\"a\", \"b\"]</arg_value>\
+            <arg_key>note</arg_key><arg_value>say \"hi\nthere</arg_value>\
+            <arg_key>extra</arg_key><arg_value>1.5</arg_value></tool_call>\
+            <tool_call>now</tool_call>";
+        for raw in [qwen, glm] {
+            let parsed = parse_output_for_arch(Some("any"), raw, "call_", Some(&schemas));
+            assert_eq!(parsed.text, "Sure.");
+            let calls = |calls: &[ToolCall]| -> Vec<(String, Value)> {
+                let call = |call: &ToolCall| (call.name.clone(), call.input.clone());
+                calls.iter().map(call).collect()
+            };
+            let expected = vec![
+                ("book".to_string(), input.clone()),
+                ("now".into(), json!({})),
+            ];
+            assert_eq!(calls(&parsed.calls), expected);
+            for size in [1, 2, 7, raw.len()] {
+                let mut parser = ToolStreamParser::new_with_tool_parsing(
+                    Some("any"),
+                    "call_",
+                    Some(schemas.clone()),
+                );
+                let mut text = String::new();
+                for chunk in raw.as_bytes().chunks(size) {
+                    for action in parser.feed(std::str::from_utf8(chunk).unwrap()) {
+                        let StreamAction::Text(piece) = action else {
+                            panic!("unexpected {action:?}")
+                        };
+                        text.push_str(&piece);
+                    }
+                }
+                let finish = parser.finish();
+                assert_eq!((text + &finish.text).as_str(), "Sure.", "chunk size {size}");
+                assert_eq!(calls(&finish.calls), expected, "chunk size {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_tagged_calls_stay_text() {
+        for raw in [
+            "<tool_call>unknown_name</tool_call>",
+            "<tool_call><function=f><parameter=a>1</function></tool_call>",
+            "<tool_call><function=f><parameter=a>1</parameter></tool_call>",
+            "<tool_call>f<arg_key>a</arg_key></tool_call>",
+            "<tool_call><function=></function></tool_call>",
+        ] {
+            let parsed = parse_tool_calls(raw);
+            assert!(parsed.calls.is_empty(), "{raw}");
+            assert_eq!(parsed.text, raw);
+        }
+    }
+
+    #[test]
+    fn doubled_braces_of_the_qwen25_template_are_accepted() {
+        let raw =
+            "<tool_call>\n{{\"name\": \"f\", \"arguments\": {\"a\": {\"b\": 1}}}}\n</tool_call>";
+        let parsed = parse_tool_calls(raw);
+        assert_eq!(parsed.calls.len(), 1);
+        assert_eq!(parsed.calls[0].input, json!({"a": {"b": 1}}));
     }
 
     fn run_stream_chunks(chunks: &[String]) -> (String, StreamFinish) {

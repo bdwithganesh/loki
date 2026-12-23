@@ -1523,8 +1523,18 @@ mod tests {
         rope_dim: usize,
         pos: usize,
         freqs: &[f32],
+        adjacent_pairs: bool,
     ) {
         let half = rope_dim / 2;
+        if adjacent_pairs {
+            for head in v.chunks_exact_mut(head_dim) {
+                let source = head.to_vec();
+                for i in 0..half {
+                    head[i] = source[2 * i];
+                    head[i + half] = source[2 * i + 1];
+                }
+            }
+        }
         for h in 0..n_heads {
             let base = h * head_dim;
             for i in 0..half {
@@ -1622,8 +1632,24 @@ mod tests {
                 matvec_view(&qv, 0, &norm, &mut q).unwrap();
                 matvec_view(&kv, 0, &norm, &mut k).unwrap();
                 matvec_view(&vv, 0, &norm, &mut v).unwrap();
-                ref_rope(&mut q, cfg.n_head, kd, cfg.rope_dim, pos, &freqs);
-                ref_rope(&mut k, cfg.n_head_kv, kd, cfg.rope_dim, pos, &freqs);
+                ref_rope(
+                    &mut q,
+                    cfg.n_head,
+                    kd,
+                    cfg.rope_dim,
+                    pos,
+                    &freqs,
+                    cfg.rope_adjacent_pairs,
+                );
+                ref_rope(
+                    &mut k,
+                    cfg.n_head_kv,
+                    kd,
+                    cfg.rope_dim,
+                    pos,
+                    &freqs,
+                    cfg.rope_adjacent_pairs,
+                );
                 k_cache[l].push(
                     k.iter()
                         .map(|&val| half::f16::from_f32(val).to_f32())
