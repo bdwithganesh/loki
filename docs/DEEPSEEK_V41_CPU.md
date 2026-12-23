@@ -174,7 +174,9 @@ first) and quant-dequant emulation where the reference does it:
   post (`2*sigmoid`), and comb (row softmax+eps, column normalize, then 19
   Sinkhorn row/column iterations, eps 1e-6). Each block computes attention mixes
   from the current stack, collapses with the previous layer's `pre_mix`, runs
-  the attention sub-block, expands via `hc_post`; FFN mixes come from the
+  the attention sub-block, expands via `hc_post`
+  (`out[dst] = post[dst]*v + sum_src comb[src][dst]*residual[src]`: rows of
+  `comb` are the streams read, columns the streams written); FFN mixes come from the
   updated stack, FFN input collapses with this layer's `attn_pre`, and the next
   layer's `pre_mix` is the FFN `pre`. Every token's forward starts from the
   identity pre-mix `[1,0,...]` at layer 0 (equivalent to the reference
@@ -533,8 +535,14 @@ unless noted; disk page-cache state varies between runs):
   (`<｜DSML｜ calls>`/`invoke`/`parameter`) with streaming/non-streaming parity,
   XML-entity unescaping, typed parameters and malformed-block passthrough.
   Prompt-aware special-token tokenization is deferred.
-* **Parity scope**: tokenizer/chat goldens and a short greedy coherence run
-  are verified; a full oracle perplexity/NLL parity sweep on the 2,145-token
+* **Parity scope**: every step of the forward was compared with the published
+  inference code, the container's 423 norm, bias, sink, gate, router-bias,
+  indexer and mHC coefficient tensors are bit-identical to the published
+  checkpoint, and the Engram token map, multipliers and primes equal the ones the
+  published code derives. That comparison found `hc_post` using `comb` transposed
+  on both backends, which kept answers fluent but broke tool-call markup and JSON;
+  it is fixed. Tokenizer/chat goldens and a short greedy coherence run are
+  verified; a full oracle perplexity/NLL parity sweep on the 2,145-token
   corpus was not run in this pass. Near-tie divergence from f32 CPU vs
   bf16/fp8/fp4 reference arithmetic is expected and accepted; quantized
   weights are read directly from the container's mixed IQ1_M/IQ2_XXS/IQ2_XS/

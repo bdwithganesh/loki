@@ -401,7 +401,11 @@ pub fn hc_pre(x: &[f32], hc: usize, hidden: usize, pre_mix: &[f32], out: &mut [f
 }
 
 /// Expand a sublayer output back into the `hc` streams:
-/// `out[s][d] = post[s]*v[d] + sum_k comb[s][k]*residual[k][d]`.
+/// `out[s][d] = post[s]*v[d] + sum_k comb[k][s]*residual[k][d]`.
+///
+/// A row of `comb` belongs to the stream that is read and a column to the
+/// stream that is written. The matrix is close to doubly stochastic, so using
+/// it transposed still yields fluent text, only of lower quality.
 #[allow(clippy::too_many_arguments)]
 pub fn hc_post(
     v: &[f32],
@@ -421,7 +425,7 @@ pub fn hc_post(
             dst[d] = p * v[d];
         }
         for k in 0..hc {
-            let c = comb[s * hc + k];
+            let c = comb[k * hc + s];
             let src = &residual[k * hidden..(k + 1) * hidden];
             for d in 0..hidden {
                 dst[d] += c * src[d];
@@ -893,9 +897,9 @@ mod tests {
         let comb = [0.2f32, 0.8, 0.6, 0.4];
         let mut post_out = [0.0f32; 6];
         hc_post(&v, &x, &post, &comb, hc, hidden, &mut post_out);
-        assert_eq!(post_out[0], 1.0 * 10.0 + 0.2 * 1.0 + 0.8 * 4.0);
-        assert_eq!(post_out[3], 2.0 * 10.0 + 0.6 * 1.0 + 0.4 * 4.0);
-        assert_eq!(post_out[5], 2.0 * 30.0 + 0.6 * 3.0 + 0.4 * 6.0);
+        assert_eq!(post_out[0], 1.0 * 10.0 + 0.2 * 1.0 + 0.6 * 4.0);
+        assert_eq!(post_out[3], 2.0 * 10.0 + 0.8 * 1.0 + 0.4 * 4.0);
+        assert_eq!(post_out[5], 2.0 * 30.0 + 0.8 * 3.0 + 0.4 * 6.0);
     }
 
     #[test]

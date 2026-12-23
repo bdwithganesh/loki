@@ -4888,6 +4888,10 @@ mod tests {
             }
         }
         let prompt = [3u32, 7, 11, 5, 9, 2];
+        // Relative to the largest logit: the fixture's reach ~364, where one
+        // f32 step is 3e-5, and the two backends differ by 1 to 4 steps.
+        let relative =
+            |diff: f32, logits: &[f32]| diff / logits.iter().fold(1.0f32, |m, v| m.max(v.abs()));
         let mut max_diff = 0.0f32;
         for (i, &tok) in prompt.iter().enumerate() {
             let lc = cpu.forward_token(tok, i).unwrap().to_vec();
@@ -4906,13 +4910,13 @@ mod tests {
                 .zip(lg.iter())
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
-            max_diff = max_diff.max(diff);
+            max_diff = max_diff.max(relative(diff, &lc));
             assert!(lc.iter().all(|v| v.is_finite()) && lg.iter().all(|v| v.is_finite()));
             assert_eq!(argmax(&lc), argmax(&lg), "quant argmax mismatch at {i}");
         }
         assert!(
-            max_diff < 1e-4,
-            "quant max logit diff {max_diff} (previously measured ~6.1e-5)"
+            max_diff < 1e-6,
+            "quant max relative logit diff {max_diff} (measured 2.6e-7)"
         );
         let mut tok = argmax(cpu.logits());
         for step in 0..3 {
@@ -4924,7 +4928,7 @@ mod tests {
                 .zip(lg.iter())
                 .map(|(a, b)| (a - b).abs())
                 .fold(0.0f32, f32::max);
-            max_diff = max_diff.max(diff);
+            max_diff = max_diff.max(relative(diff, &lc));
             assert_eq!(
                 argmax(&lc),
                 argmax(&lg),
@@ -4933,8 +4937,8 @@ mod tests {
             tok = argmax(cpu.logits());
         }
         assert!(
-            max_diff < 1e-4,
-            "quant decode max logit diff {max_diff} (previously measured ~6.1e-5)"
+            max_diff < 1e-6,
+            "quant decode max relative logit diff {max_diff} (measured 3.4e-7)"
         );
         // Experts were served from RAM and the used ones promoted to VRAM.
         let stats = shared.host_stats().unwrap();

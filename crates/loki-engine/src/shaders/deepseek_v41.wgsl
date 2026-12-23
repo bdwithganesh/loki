@@ -455,7 +455,7 @@ fn hc_pre_norm(@builtin(local_invocation_index) tid: u32) {
     }
 }
 
-// hc_post: stack[s][d] = post[s]*v[d] + sum_k comb[s][k]*stack_old[k][d]
+// hc_post: stack[s][d] = post[s]*v[d] + sum_k comb[k][s]*stack_old[k][d]
 // (in-place safe: each invocation owns one hidden index d).
 @compute @workgroup_size(256)
 fn hc_post(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -477,7 +477,7 @@ fn hc_post(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var s: u32 = 0u; s < hc; s = s + 1u) {
         var acc = f2(post_off + s) * v;
         for (var k: u32 = 0u; k < hc; k = k + 1u) {
-            acc = acc + f2(comb_off + s * hc + k) * old[k];
+            acc = acc + f2(comb_off + k * hc + s) * old[k];
         }
         w2(stack_off + s * hidden + d, acc);
     }
