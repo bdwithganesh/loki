@@ -1130,6 +1130,7 @@ impl RunnerBackend {
         start_pos: usize,
         need_last_logits: bool,
         embeds: &[(usize, &[f32])],
+        positions: &[[u32; 3]],
     ) -> Result<Option<Vec<f32>>, EngineError> {
         if embeds.is_empty() {
             return self.prefill_tokens(tokens, start_pos, need_last_logits);
@@ -1138,9 +1139,26 @@ impl RunnerBackend {
             RunnerBackend::MinimaxM3(r) => {
                 r.prefill_batch_with_embeddings(tokens, start_pos, need_last_logits, embeds)
             }
+            RunnerBackend::Qwen4Exp(r) => {
+                r.prefill_with_images(tokens, start_pos, need_last_logits, embeds, positions)
+            }
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(r) => {
+                r.prefill_with_images(tokens, start_pos, need_last_logits, embeds, positions)
+            }
+            RunnerBackend::Glm5Next(r) => {
+                r.prefill_with_images(tokens, start_pos, need_last_logits, embeds)
+            }
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Glm5NextGpu(r) => {
+                r.prefill_with_images(tokens, start_pos, need_last_logits, embeds)
+            }
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Glm5NextHybrid(r) => {
+                r.prefill_with_images(tokens, start_pos, need_last_logits, embeds)
+            }
             _ => Err(EngineError::UnsupportedFeature(
-                "multimodal image embeddings are only supported by the minimaxm31_sakura vision path"
-                    .into(),
+                "this backend does not take image embeddings".into(),
             )),
         }
     }
@@ -6858,9 +6876,9 @@ impl Engine {
         }
         .to_string();
         let vision_runtime = if let Some(mmproj_path) = options.mmproj.as_deref() {
-            if !minimaxm3 {
+            if !(minimaxm3 || qwen4exp || glm5_next) {
                 return Err(EngineError::UnsupportedFeature(format!(
-                    "vision: --mmproj/LOKI_MMPROJ image input is supported only for the minimaxm31_sakura architecture in this build (got '{}')",
+                    "vision: image input is supported for {MINIMAXM3_ARCH}, {QWEN4EXP_ARCH} and {GLM5_NEXT_ARCH}, not for '{}'",
                     config.arch
                 )));
             }
@@ -7954,6 +7972,7 @@ impl Engine {
         } else {
             let tail = &prompt_ids[reused..];
             let mut embed_pairs: Vec<(usize, &[f32])> = Vec::new();
+            let mut rope_positions = Vec::new();
             if let (Some(batch), Some(positions)) = (vision, vision_positions.as_ref()) {
                 if batch.text_hidden != inner.config.n_embd {
                     return Err(EngineError::Inference(format!(
@@ -7971,12 +7990,14 @@ impl Engine {
                     let start = row * batch.text_hidden;
                     embed_pairs.push((pos, &batch.embeddings[start..start + batch.text_hidden]));
                 }
+                rope_positions = batch.rope_positions(prompt_ids.len(), positions);
             }
             let last = slot.runner_mut().prefill_tokens_with_embeddings(
                 tail,
                 reused,
                 true,
                 &embed_pairs,
+                &rope_positions,
             )?;
             slot.kv_tokens.extend_from_slice(tail);
             if is_cancelled() {

@@ -9,7 +9,7 @@
 use std::io::Read;
 use std::path::Path;
 
-use loki_gguf::{GgmlType, GgufFile, TensorInfo};
+use loki_gguf::{GgmlType, GgufFile, TensorInfo, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -74,13 +74,16 @@ fn invalid(key: &str, reason: impl Into<String>) -> VisionError {
 pub enum VisionProjector {
     /// MiniMax-M3.1-Flash (`clip.projector_type = minimax_m3`).
     MinimaxM3,
-    /// Qwen3-VL / Qwen4 merger (`qwen3vl_merger`), inspected but not executed.
+    /// Qwen3-VL / Qwen4 merger (`qwen3vl_merger`).
     Qwen3VlMerger,
-    /// GLM-5 vision (`glm5v`), inspected but not executed.
+    /// GLM-5 vision (`glm5v`).
     Glm5V,
     /// Any other projector string.
     Other(String),
 }
+
+/// Projector types with an executable vision tower.
+pub const SUPPORTED_PROJECTORS: &str = "minimax_m3, qwen3vl_merger, glm5v";
 
 impl VisionProjector {
     pub fn parse(name: &str) -> Self {
@@ -124,6 +127,8 @@ pub struct MmprojConfig {
     pub image_max_pixels: u64,
     /// `clip.projector_hidden_size` style override when present in metadata.
     pub projector_hidden_size: Option<usize>,
+    /// Limit on the gated feed-forward activations (GLM-5 vision).
+    pub swiglu_clamp: Option<f32>,
 }
 
 /// Condensed summary exposed in engine `ModelInfo`.
@@ -295,13 +300,31 @@ impl MmprojConfig {
         let rope_theta = opt_f32(gguf, "clip.vision.rope.freq_base")?.unwrap_or(10_000.0);
         let image_mean = rgb3(gguf, "clip.vision.image_mean", [0.5, 0.5, 0.5])?;
         let image_std = rgb3(gguf, "clip.vision.image_std", [0.5, 0.5, 0.5])?;
-        let image_min_pixels = opt_usize(gguf, "clip.vision.image_min_pixels")?
-            .map(|v| v as u64)
-            .unwrap_or(4 * 28 * 28);
-        let image_max_pixels = opt_usize(gguf, "clip.vision.image_max_pixels")?
-            .map(|v| v as u64)
-            .unwrap_or(28 * 28 * 1280);
+        // Files of the Qwen family do not carry their limits: 8 to 4096 tokens.
+        let (min_pixels, max_pixels) = match projector_type {
+            VisionProjector::Qwen3VlMerger => {
+                let side = (patch_size * spatial_merge_size) as u64;
+                (8 * side * side, 4096 * side * side)
+            }
+            _ => (4 * 28 * 28, 28 * 28 * 1280),
+        };
+        let image_min_pixels =
+            opt_usize(gguf, "clip.vision.image_min_pixels")?.map_or(min_pixels, |v| v as u64);
+        let image_max_pixels =
+            opt_usize(gguf, "clip.vision.image_max_pixels")?.map_or(max_pixels, |v| v as u64);
         let projector_hidden_size = opt_usize(gguf, "clip.vision.projector_hidden_size")?;
+        let swiglu_clamp = opt_f32(gguf, "clip.vision.swiglu_clamp")?;
+        if swiglu_clamp.is_some_and(|limit| limit <= 0.0) {
+            return Err(invalid("clip.vision.swiglu_clamp", "must be positive"));
+        }
+        let deepstack = gguf
+            .get("clip.vision.is_deepstack_layers")
+            .and_then(Value::as_array);
+        if deepstack.is_some_and(|layers| layers.iter().any(|v| v.as_bool() == Some(true))) {
+            return Err(VisionError::UnsupportedProjector(
+                "clip.vision.is_deepstack_layers (DeepStack features are not supported)".into(),
+            ));
+        }
 
         if image_size == 0
             || patch_size == 0
@@ -381,6 +404,7 @@ impl MmprojConfig {
             image_min_pixels,
             image_max_pixels,
             projector_hidden_size,
+            swiglu_clamp,
         })
     }
 
@@ -411,16 +435,15 @@ impl MmprojConfig {
     /// clear error naming the supported projector otherwise.
     pub fn require_supported(&self) -> Result<(), VisionError> {
         match self.projector_type {
-            VisionProjector::MinimaxM3 => Ok(()),
-            ref other => Err(VisionError::UnsupportedProjector(format!(
-                "{} (supported: minimax_m3)",
-                other.as_str()
+            VisionProjector::Other(ref name) => Err(VisionError::UnsupportedProjector(format!(
+                "{name} (supported: {SUPPORTED_PROJECTORS})"
             ))),
+            _ => Ok(()),
         }
     }
 
     /// Validate the complete tensor inventory, shapes, quantized types and
-    /// mapped byte ranges for a supported MiniMax-M3 tower.
+    /// mapped byte ranges for a supported tower.
     pub fn validate_tensors(&self, gguf: &GgufFile) -> Result<MmprojTensorLayout, VisionError> {
         self.require_supported()?;
         if gguf.tensors().len() > MAX_MMPROJ_TENSORS {
@@ -468,126 +491,8 @@ impl MmprojConfig {
             }
         }
 
-        let hidden = self.hidden_size;
-        let inner = self.intermediate_size;
-        // MiniMax projector linear_1: hidden -> projector_hidden; linear_2:
-        // projector_hidden -> text hidden (projection_dim); merged fc1:
-        // text_hidden * merge^2 -> projector_hidden; fc2: projector_hidden ->
-        // text_hidden.
         let text = self.projection_dim;
-        let merged = self.merged_hidden_size()?;
-        let mut expected: Vec<(String, Vec<u64>, TensorKind)> = Vec::new();
-        let w2 = tensor_named(gguf, "mm.2.weight")?;
-        if w2.dims.len() != 2 || w2.dims[1] != text as u64 {
-            return Err(shape_err(w2, &[text as u64, text as u64]));
-        }
-        let proj_hidden = match self.projector_hidden_size {
-            Some(v) => v,
-            None => w2.dims[0] as usize,
-        };
-        if proj_hidden == 0 || proj_hidden > 65_536 {
-            return Err(VisionError::TensorLayout {
-                name: "mm.2.weight".into(),
-                detail: format!("invalid projector hidden size {proj_hidden}"),
-            });
-        }
-        expected.push((
-            "v.patch_embd.weight".into(),
-            vec![
-                self.patch_size as u64,
-                self.patch_size as u64,
-                3,
-                hidden as u64,
-            ],
-            TensorKind::Supported,
-        ));
-        expected.push((
-            "v.patch_embd.weight.1".into(),
-            vec![
-                self.patch_size as u64,
-                self.patch_size as u64,
-                3,
-                hidden as u64,
-            ],
-            TensorKind::Supported,
-        ));
-        expected.push((
-            "v.pre_ln.weight".into(),
-            vec![hidden as u64],
-            TensorKind::Supported,
-        ));
-        expected.push((
-            "v.pre_ln.bias".into(),
-            vec![hidden as u64],
-            TensorKind::Supported,
-        ));
-        for layer in 0..self.num_hidden_layers {
-            let base = format!("v.blk.{layer}.");
-            for (name, dims) in [
-                ("ln1.weight", vec![hidden as u64]),
-                ("ln1.bias", vec![hidden as u64]),
-                ("ln2.weight", vec![hidden as u64]),
-                ("ln2.bias", vec![hidden as u64]),
-                ("attn_q.weight", vec![hidden as u64, hidden as u64]),
-                ("attn_q.bias", vec![hidden as u64]),
-                ("attn_k.weight", vec![hidden as u64, hidden as u64]),
-                ("attn_k.bias", vec![hidden as u64]),
-                ("attn_v.weight", vec![hidden as u64, hidden as u64]),
-                ("attn_v.bias", vec![hidden as u64]),
-                ("attn_out.weight", vec![hidden as u64, hidden as u64]),
-                ("attn_out.bias", vec![hidden as u64]),
-                ("ffn_up.weight", vec![hidden as u64, inner as u64]),
-                ("ffn_up.bias", vec![inner as u64]),
-                ("ffn_down.weight", vec![inner as u64, hidden as u64]),
-                ("ffn_down.bias", vec![hidden as u64]),
-            ] {
-                expected.push((
-                    format!("{base}{name}"),
-                    dims,
-                    if name.ends_with(".weight") {
-                        TensorKind::Supported
-                    } else {
-                        TensorKind::Bias
-                    },
-                ));
-            }
-        }
-        expected.push((
-            "mm.1.weight".into(),
-            vec![hidden as u64, proj_hidden as u64],
-            TensorKind::Supported,
-        ));
-        expected.push((
-            "mm.1.bias".into(),
-            vec![proj_hidden as u64],
-            TensorKind::Bias,
-        ));
-        expected.push((
-            "mm.2.weight".into(),
-            vec![proj_hidden as u64, text as u64],
-            TensorKind::Supported,
-        ));
-        expected.push(("mm.2.bias".into(), vec![text as u64], TensorKind::Bias));
-        expected.push((
-            "mm.merger.fc1.weight".into(),
-            vec![merged as u64, proj_hidden as u64],
-            TensorKind::Supported,
-        ));
-        expected.push((
-            "mm.merger.fc1.bias".into(),
-            vec![proj_hidden as u64],
-            TensorKind::Bias,
-        ));
-        expected.push((
-            "mm.merger.fc2.weight".into(),
-            vec![proj_hidden as u64, text as u64],
-            TensorKind::Supported,
-        ));
-        expected.push((
-            "mm.merger.fc2.bias".into(),
-            vec![text as u64],
-            TensorKind::Bias,
-        ));
+        let (proj_hidden, merged, expected) = self.expected_tensors(gguf)?;
 
         let mut by_name = std::collections::BTreeMap::new();
         for info in gguf.tensors() {
@@ -616,8 +521,9 @@ impl MmprojConfig {
                 }
                 TensorKind::Supported => {}
             }
-            let row_len = if name.starts_with("v.patch_embd.weight") {
-                (3 * self.patch_size * self.patch_size) as u64
+            // Convolution kernels are read as matrices, one row per output.
+            let row_len = if info.dims.len() == 4 {
+                info.numel / info.ne(3)
             } else {
                 info.ne(0)
             };
@@ -668,6 +574,141 @@ impl MmprojConfig {
         Ok(opt_layout)
     }
 
+    /// Projector hidden size, width of a merged token before the projector, and
+    /// the complete tensor inventory of the tower.
+    #[allow(clippy::type_complexity)]
+    fn expected_tensors(
+        &self,
+        gguf: &GgufFile,
+    ) -> Result<(usize, usize, Vec<(String, Vec<u64>, TensorKind)>), VisionError> {
+        let [hidden, inner, text, patch, merge] = [
+            self.hidden_size,
+            self.intermediate_size,
+            self.projection_dim,
+            self.patch_size,
+            self.spatial_merge_size,
+        ]
+        .map(|v| v as u64);
+        // A projector matrix `[.., proj_hidden]` or `[proj_hidden, ..]` tells
+        // the hidden size, which the metadata need not repeat.
+        let proj_hidden = |name: &str, dim: usize| -> Result<u64, VisionError> {
+            let info = tensor_named(gguf, name)?;
+            let size = match self.projector_hidden_size {
+                Some(size) => size as u64,
+                None => info.dims.get(dim).copied().unwrap_or(0),
+            };
+            if size == 0 || size > 65_536 {
+                return Err(VisionError::TensorLayout {
+                    name: name.into(),
+                    detail: format!("invalid projector hidden size {size}"),
+                });
+            }
+            Ok(size)
+        };
+        let mut expected: Vec<(String, Vec<u64>, TensorKind)> = Vec::new();
+        let mut add = |name: &str, dims: &[u64]| {
+            let kind = if name.ends_with(".bias") {
+                TensorKind::Bias
+            } else {
+                TensorKind::Supported
+            };
+            expected.push((name.to_string(), dims.to_vec(), kind));
+        };
+        add("v.patch_embd.weight", &[patch, patch, 3, hidden]);
+        add("v.patch_embd.weight.1", &[patch, patch, 3, hidden]);
+        let fused_qkv = self.projector_type != VisionProjector::MinimaxM3;
+        let gated = self.projector_type == VisionProjector::Glm5V;
+        let norm_bias = self.projector_type != VisionProjector::Glm5V;
+        for layer in 0..self.num_hidden_layers {
+            let mut block = |name: &str, dims: &[u64]| add(&format!("v.blk.{layer}.{name}"), dims);
+            for norm in ["ln1", "ln2"] {
+                block(&format!("{norm}.weight"), &[hidden]);
+                if norm_bias {
+                    block(&format!("{norm}.bias"), &[hidden]);
+                }
+            }
+            let mut linear = |name: &str, cols: u64, rows: u64| {
+                block(&format!("{name}.weight"), &[cols, rows]);
+                block(&format!("{name}.bias"), &[rows]);
+            };
+            if fused_qkv {
+                linear("attn_qkv", hidden, 3 * hidden);
+            } else {
+                for name in ["attn_q", "attn_k", "attn_v"] {
+                    linear(name, hidden, hidden);
+                }
+            }
+            linear("attn_out", hidden, hidden);
+            linear("ffn_up", hidden, inner);
+            if gated {
+                linear("ffn_gate", hidden, inner);
+            }
+            linear("ffn_down", inner, hidden);
+            if gated {
+                block("attn_q_norm.weight", &[self.head_dim() as u64]);
+                block("attn_k_norm.weight", &[self.head_dim() as u64]);
+            }
+        }
+        let unit = merge * merge;
+        let (proj_hidden, merged) = match self.projector_type {
+            VisionProjector::MinimaxM3 => {
+                // hidden -> proj -> text per patch, then merged text rows
+                // -> proj -> text.
+                let w2 = tensor_named(gguf, "mm.2.weight")?;
+                if w2.dims.len() != 2 || w2.dims[1] != text {
+                    return Err(shape_err(w2, &[text, text]));
+                }
+                let proj = proj_hidden("mm.2.weight", 0)?;
+                let merged = self.merged_hidden_size()? as u64;
+                add("v.pre_ln.weight", &[hidden]);
+                add("v.pre_ln.bias", &[hidden]);
+                for (name, cols, rows) in [
+                    ("mm.1", hidden, proj),
+                    ("mm.2", proj, text),
+                    ("mm.merger.fc1", merged, proj),
+                    ("mm.merger.fc2", proj, text),
+                ] {
+                    add(&format!("{name}.weight"), &[cols, rows]);
+                    add(&format!("{name}.bias"), &[rows]);
+                }
+                (proj, merged)
+            }
+            VisionProjector::Qwen3VlMerger => {
+                let grid = (self.image_size / self.patch_size) as u64;
+                let merged = hidden * unit;
+                let proj = proj_hidden("mm.0.weight", 1)?;
+                add("v.patch_embd.bias", &[hidden]);
+                add("v.position_embd.weight", &[hidden, grid * grid]);
+                add("v.post_ln.weight", &[hidden]);
+                add("v.post_ln.bias", &[hidden]);
+                for (name, cols, rows) in [("mm.0", merged, proj), ("mm.2", proj, text)] {
+                    add(&format!("{name}.weight"), &[cols, rows]);
+                    add(&format!("{name}.bias"), &[rows]);
+                }
+                (proj, merged)
+            }
+            VisionProjector::Glm5V => {
+                let proj = proj_hidden("mm.up.weight", 1)?;
+                add("v.patch_embd.bias", &[hidden]);
+                add("v.post_ln.weight", &[hidden]);
+                add("mm.patch_merger.weight", &[merge, merge, hidden, text]);
+                add("mm.patch_merger.bias", &[text]);
+                add("mm.model.fc.weight", &[text, text]);
+                add("mm.post_norm.weight", &[text]);
+                add("mm.post_norm.bias", &[text]);
+                add("mm.up.weight", &[text, proj]);
+                add("mm.gate.weight", &[text, proj]);
+                add("mm.down.weight", &[proj, text]);
+                (proj, hidden * unit)
+            }
+            VisionProjector::Other(_) => {
+                self.require_supported()?;
+                unreachable!("require_supported rejects unknown projectors")
+            }
+        };
+        Ok((proj_hidden as usize, merged as usize, expected))
+    }
+
     /// Convenience: parse metadata and validate tensors in one call.
     pub fn from_gguf(gguf: &GgufFile) -> Result<(Self, MmprojTensorLayout), VisionError> {
         let cfg = Self::parse_metadata(gguf)?;
@@ -686,7 +727,7 @@ impl MmprojConfig {
         VisionSummary {
             mmproj_path: path.display().to_string(),
             projector_type: self.projector_type.as_str().to_string(),
-            supported: matches!(self.projector_type, VisionProjector::MinimaxM3),
+            supported: self.require_supported().is_ok(),
             hidden_size: self.hidden_size,
             num_hidden_layers: self.num_hidden_layers,
             num_attention_heads: self.num_attention_heads,
@@ -710,7 +751,7 @@ enum TensorKind {
     Bias,
 }
 
-/// Validated tensor geometry/projector dims of a MiniMax-M3 `mmproj`.
+/// Validated tensor geometry/projector dims of an `mmproj`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MmprojTensorLayout {
     pub projector_hidden_size: usize,
@@ -1140,8 +1181,8 @@ fn decode_png(bytes: &[u8]) -> Result<RgbImage, VisionError> {
     })
 }
 
-/// Bicubic (Keys a=-0.75, antialiased when downscaling) resize to RGB8.
-/// Coordinates use half-pixel centers matching torchvision/PIL resampling.
+/// Antialiased bicubic resize to RGB8 as in Pillow and torchvision: Keys kernel
+/// with a = -0.5, widened when downscaling, and half-pixel centers.
 pub fn resize_bicubic(src: &RgbImage, new_width: usize, new_height: usize) -> RgbImage {
     if src.width == 0 || src.height == 0 || new_width == 0 || new_height == 0 {
         return RgbImage {
@@ -1153,8 +1194,6 @@ pub fn resize_bicubic(src: &RgbImage, new_width: usize, new_height: usize) -> Rg
     if src.width == new_width && src.height == new_height {
         return src.clone();
     }
-    let src_w = src.width as f32;
-    let src_h = src.height as f32;
     let mut tmp = vec![0f32; new_width * src.height * 3];
     // Horizontal pass into f32.
     let wires_x = resample_weights(src.width, new_width);
@@ -1193,7 +1232,6 @@ pub fn resize_bicubic(src: &RgbImage, new_width: usize, new_height: usize) -> Rg
             }
         }
     }
-    let _ = (src_w, src_h);
     RgbImage {
         width: new_width,
         height: new_height,
@@ -1202,8 +1240,7 @@ pub fn resize_bicubic(src: &RgbImage, new_width: usize, new_height: usize) -> Rg
 }
 
 fn cubic_weight(x: f32) -> f32 {
-    // Keys cubic kernel with a = -0.75.
-    const A: f32 = -0.75;
+    const A: f32 = -0.5;
     let x = x.abs();
     if x <= 1.0 {
         ((A + 2.0) * x - (A + 3.0)) * x * x + 1.0
@@ -1215,11 +1252,9 @@ fn cubic_weight(x: f32) -> f32 {
 }
 
 fn resample_weights(in_len: usize, out_len: usize) -> Vec<(usize, Vec<f32>)> {
-    let scale = out_len as f32 / in_len as f32;
-    // When downscaling, widen the kernel by 1/scale (antialias).
-    let filter_scale = if scale < 1.0 { 1.0 / scale } else { 1.0 };
+    // When downscaling, one output pixel covers several input pixels.
+    let filter_scale = (in_len as f32 / out_len as f32).max(1.0);
     let support = 2.0 * filter_scale;
-    let inv_scale = if scale < 1.0 { 1.0 / scale } else { 1.0 };
     let mut out = Vec::with_capacity(out_len);
     for dst in 0..out_len {
         let center = (dst as f32 + 0.5) * (in_len as f32 / out_len as f32) - 0.5;
@@ -1231,7 +1266,7 @@ fn resample_weights(in_len: usize, out_len: usize) -> Vec<(usize, Vec<f32>)> {
         let mut sum = 0f32;
         for i in 0..count {
             let src = start as f32 + i as f32;
-            let w = cubic_weight((src - center) * inv_scale);
+            let w = cubic_weight((src - center) / filter_scale);
             weights.push(w);
             sum += w;
         }
@@ -1247,9 +1282,9 @@ fn resample_weights(in_len: usize, out_len: usize) -> Vec<(usize, Vec<f32>)> {
     out
 }
 
-/// Minimax `smart_resize`: round each axis to a multiple of `factor`, then
+/// `smart_resize` of MiniMax and Qwen: round each axis to a multiple of `factor`, then
 /// keep the pixel count within `[min_pixels, max_pixels]` preserving aspect.
-pub fn minimax_smart_resize(
+pub fn smart_resize(
     height: usize,
     width: usize,
     factor: usize,
@@ -1297,7 +1332,61 @@ pub fn minimax_smart_resize(
     Ok((rh, rw))
 }
 
-/// Preprocessed MiniMax-M3 image ready for the vision tower.
+/// Canvas `(height, width)` of a GLM-5 image: sides rounded up to `factor`, and
+/// the largest such canvas within the pixel limits.
+fn glm_canvas(height: u64, width: u64, factor: u64, min: u64, max: u64) -> (u64, u64) {
+    let align = |v: u64| v.max(1).div_ceil(factor) * factor;
+    let mut canvas = (align(height), align(width));
+    if canvas.0 * canvas.1 < min {
+        let scale = (min as f64 / (height * width) as f64).sqrt();
+        let grow = |v: u64| align((v as f64 * scale).ceil() as u64);
+        canvas = (grow(height), grow(width));
+    }
+    if canvas.0 * canvas.1 > max {
+        // Largest content height whose aligned canvas fits.
+        let fit = |h: u64| (align(h), align(width * h / height));
+        let (mut low, mut high) = (0, height);
+        while low < high {
+            let middle = (low + high).div_ceil(2);
+            let (h, w) = fit(middle);
+            if h * w <= max {
+                low = middle;
+            } else {
+                high = middle - 1;
+            }
+        }
+        canvas = fit(low);
+    }
+    canvas
+}
+
+/// GLM-5 keeps the size of an image that fits. It sits at the top left of a
+/// black canvas.
+fn glm_resize(image: &RgbImage, factor: usize, min: u64, max: u64) -> RgbImage {
+    let (height, width) = (image.height as u64, image.width as u64);
+    let (canvas_h, canvas_w) = glm_canvas(height, width, factor as u64, min, max);
+    let mut scale = (canvas_h as f64 / height as f64).min(canvas_w as f64 / width as f64);
+    if height * width >= min {
+        scale = scale.min(1.0);
+    }
+    let side = |v: u64, canvas: u64| ((v as f64 * scale).floor() as u64).clamp(1, canvas) as usize;
+    let content = resize_bicubic(image, side(width, canvas_w), side(height, canvas_h));
+    let (canvas_h, canvas_w) = (canvas_h as usize, canvas_w as usize);
+    let mut data = vec![0u8; canvas_h * canvas_w * 3];
+    for (row, pixels) in data
+        .chunks_exact_mut(canvas_w * 3)
+        .zip(content.data.chunks_exact(content.width * 3))
+    {
+        row[..pixels.len()].copy_from_slice(pixels);
+    }
+    RgbImage {
+        width: canvas_w,
+        height: canvas_h,
+        data,
+    }
+}
+
+/// Preprocessed image ready for the vision tower.
 #[derive(Debug, Clone)]
 pub struct PreparedImage {
     pub source_width: usize,
@@ -1312,9 +1401,9 @@ pub struct PreparedImage {
     pub merged_tokens: usize,
 }
 
-/// Preprocess a decoded RGB image for MiniMax-M3: smart resize, rescale,
+/// Preprocess a decoded RGB image: resize as the model expects, rescale,
 /// normalize and patchify (`[C,T,ps,ps]` per patch, merge-block order).
-pub fn preprocess_minimax(
+pub fn preprocess_image(
     image: &RgbImage,
     cfg: &MmprojConfig,
 ) -> Result<PreparedImage, VisionError> {
@@ -1332,14 +1421,19 @@ pub fn preprocess_minimax(
             limit: max_pixels,
         });
     }
-    let (resized_height, resized_width) = minimax_smart_resize(
-        image.height,
-        image.width,
-        factor,
-        cfg.image_min_pixels,
-        max_pixels,
-    )?;
-    let resized = resize_bicubic(image, resized_width, resized_height);
+    let resized = if cfg.projector_type == VisionProjector::Glm5V {
+        glm_resize(image, factor, cfg.image_min_pixels, max_pixels)
+    } else {
+        let (height, width) = smart_resize(
+            image.height,
+            image.width,
+            factor,
+            cfg.image_min_pixels,
+            max_pixels,
+        )?;
+        resize_bicubic(image, width, height)
+    };
+    let (resized_height, resized_width) = (resized.height, resized.width);
     let grid_h = resized_height / cfg.patch_size;
     let grid_w = resized_width / cfg.patch_size;
     let patch_count = grid_h
@@ -1492,21 +1586,15 @@ mod tests {
     #[test]
     fn smart_resize_matches_reference_formula() {
         // 56x56 is already 2x2 merge blocks at 28-pixel factor.
-        assert_eq!(
-            minimax_smart_resize(56, 56, 28, 3136, 200_704).unwrap(),
-            (56, 56)
-        );
+        assert_eq!(smart_resize(56, 56, 28, 3136, 200_704).unwrap(), (56, 56));
         // 112x56 -> 4x2 merge blocks.
-        assert_eq!(
-            minimax_smart_resize(112, 56, 28, 3136, 200_704).unwrap(),
-            (112, 56)
-        );
+        assert_eq!(smart_resize(112, 56, 28, 3136, 200_704).unwrap(), (112, 56));
         // Very wide input scales under the pixel cap preserving aspect.
-        let (h, w) = minimax_smart_resize(28, 2800, 28, 3136, 200_704).unwrap();
+        let (h, w) = smart_resize(28, 2800, 28, 3136, 200_704).unwrap();
         assert!(h * w <= 200_704);
         assert_eq!(h % 28, 0);
         assert_eq!(w % 28, 0);
-        assert!(minimax_smart_resize(10, 5000, 28, 3136, 200_704).is_err());
+        assert!(smart_resize(10, 5000, 28, 3136, 200_704).is_err());
     }
 
     fn minimax_cfg() -> MmprojConfig {
@@ -1529,6 +1617,7 @@ mod tests {
             image_min_pixels: 4 * 14 * 14,
             image_max_pixels: 28 * 28 * 4,
             projector_hidden_size: None,
+            swiglu_clamp: None,
         }
     }
 
@@ -1547,7 +1636,7 @@ mod tests {
             height: 28,
             data,
         };
-        let prep = preprocess_minimax(&img, &cfg).unwrap();
+        let prep = preprocess_image(&img, &cfg).unwrap();
         assert_eq!(prep.grid_thw, (1, 2, 2));
         assert_eq!(prep.merged_tokens, 1);
         let patch_dim = 3 * 2 * 14 * 14;
@@ -1583,5 +1672,52 @@ mod tests {
         assert_eq!((up.width, up.height, up.data.len()), (4, 4, 48));
         let down = resize_bicubic(&img, 1, 1);
         assert_eq!(down.data.len(), 3);
+    }
+
+    /// Downscaling averages all input pixels, so a fine pattern turns gray.
+    #[test]
+    fn downscaling_does_not_alias() {
+        let data = (0..64 * 64)
+            .flat_map(|i| [if (i / 64 + i % 64) % 2 == 0 { 255u8 } else { 0 }; 3])
+            .collect();
+        let img = RgbImage {
+            width: 64,
+            height: 64,
+            data,
+        };
+        let down = resize_bicubic(&img, 16, 16);
+        let off = down.data.iter().map(|&v| v.abs_diff(128)).max().unwrap();
+        assert!(off <= 12, "off by {off}");
+    }
+
+    #[test]
+    fn glm_canvas_stays_within_the_limits() {
+        // Fits: only the sides are rounded up.
+        assert_eq!(glm_canvas(300, 500, 28, 12_544, 6_272_000), (308, 504));
+        // Too small: scaled up to the minimum.
+        assert_eq!(glm_canvas(10, 10, 28, 12_544, 6_272_000), (112, 112));
+        // Too large: the largest canvas of that shape that fits.
+        let (h, w) = glm_canvas(3000, 4000, 28, 12_544, 200_704);
+        assert!(h * w <= 200_704 && h * w > 150_000 && h < w);
+    }
+
+    #[test]
+    fn glm_images_keep_their_size_at_the_top_left() {
+        let mut cfg = minimax_cfg();
+        cfg.projector_type = VisionProjector::Glm5V;
+        cfg.image_min_pixels = 28 * 28;
+        let img = RgbImage {
+            width: 30,
+            height: 20,
+            data: vec![255; 30 * 20 * 3],
+        };
+        let prep = preprocess_image(&img, &cfg).unwrap();
+        assert_eq!((prep.resized_height, prep.resized_width), (28, 56));
+        assert_eq!(prep.grid_thw, (1, 2, 4));
+        // White content ends after 30 columns and 20 rows; the rest is black.
+        let first_patch = &prep.pixels[..14 * 14];
+        assert!(first_patch.iter().all(|&v| v == 1.0));
+        let last_patch = &prep.pixels[prep.pixels.len() - 14 * 14..];
+        assert!(last_patch.iter().all(|&v| v == -1.0));
     }
 }

@@ -6,6 +6,7 @@ use loki_gguf::{quant::dequantize_row, GgufFile};
 
 use crate::config::KvCacheType;
 use crate::forward::{mat_view, matvec_view};
+use crate::prompt_images::PromptImages;
 use crate::qwen4exp::config::{Qwen4ExpConfig, HC_STREAMS, PLE_LAYER};
 use crate::qwen4exp::ngram::lookup_rows;
 use crate::qwen4exp::ops::{
@@ -388,10 +389,12 @@ fn qsa_layer(
     inv_freq: &[f32],
     layer: usize,
     mixed: &[f32],
+    images: &PromptImages,
     pos: usize,
     state: &mut QsaLayerState,
 ) -> Result<Vec<f32>, EngineError> {
     let p = format!("blk.{layer}.");
+    let rope = images.rope_position(pos);
     let hidden = cfg.n_embd;
     let hd = cfg.head_dim;
     let n_head = cfg.n_head;
@@ -444,7 +447,7 @@ fn qsa_layer(
             cfg.rms_eps,
             dst,
         );
-        rope_partial_inplace(dst, pos, inv_freq);
+        rope_partial_inplace(dst, rope, inv_freq);
         for d in 0..hd {
             gate[h * hd + d] = sigmoid(q_gate_raw[src + hd + d]);
         }
@@ -459,7 +462,7 @@ fn qsa_layer(
             cfg.rms_eps,
             dst,
         );
-        rope_partial_inplace(dst, pos, inv_freq);
+        rope_partial_inplace(dst, rope, inv_freq);
     }
     // Keys and values are appended before attention so the current token is
     // visible in its own block.
@@ -472,7 +475,7 @@ fn qsa_layer(
         let src = &iq_raw[h * idim..(h + 1) * idim];
         let dst = &mut iq[h * idim..(h + 1) * idim];
         rms_norm(src, &weights.index_q_norm, cfg.rms_eps, dst);
-        rope_partial_inplace(dst, pos, inv_freq);
+        rope_partial_inplace(dst, rope, inv_freq);
     }
 
     // Pool the raw indexer key over complete compression blocks: mean, then
@@ -490,7 +493,7 @@ fn qsa_layer(
             .collect();
         let mut pooled = vec![0.0f32; idim];
         rms_norm(&mean, &weights.index_k_norm, cfg.rms_eps, &mut pooled);
-        let block_start = pos + 1 - ratio;
+        let block_start = images.rope_position(pos + 1 - ratio);
         rope_partial_inplace(&mut pooled, block_start, inv_freq);
         state.pooled.extend_from_slice(&pooled);
         state.tail_sum.fill(0.0);
@@ -726,6 +729,7 @@ pub struct Qwen4ExpRunner {
     weights: RunnerWeights,
     perm: Vec<usize>,
     rope_inv_freq: Vec<f32>,
+    images: PromptImages,
 }
 
 impl Qwen4ExpRunner {
@@ -760,6 +764,7 @@ impl Qwen4ExpRunner {
             weights,
             perm,
             rope_inv_freq: inv_freq,
+            images: PromptImages::default(),
         })
     }
 
@@ -767,6 +772,7 @@ impl Qwen4ExpRunner {
         self.state.reset(&self.cfg);
         self.pos = 0;
         self.tokens.clear();
+        self.images = PromptImages::default();
     }
 
     /// Rewind to a previous position by replaying the retained token prefix.
@@ -797,7 +803,10 @@ impl Qwen4ExpRunner {
                 ))
             })?
             .to_vec();
+        let mut images = std::mem::take(&mut self.images);
+        images.truncate(pos);
         self.reset();
+        self.images = images;
         for (i, &token) in prefix.iter().enumerate() {
             if let Err(error) = self.forward_inner(token, i, false) {
                 self.reset();
@@ -852,6 +861,25 @@ impl Qwen4ExpRunner {
         }
         self.forward_inner(token, pos, true)?;
         Ok(&self.logits)
+    }
+
+    /// Start a prompt whose image tokens take `embeds` for their embeddings and
+    /// `positions` for the rotary embedding of all its tokens.
+    pub fn prefill_with_images(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        need_last_logits: bool,
+        embeds: &[(usize, &[f32])],
+        positions: &[[u32; 3]],
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        if start_pos != 0 || self.pos != 0 {
+            return Err(EngineError::Inference(
+                "qwen4exp images need a prompt that starts at position 0".into(),
+            ));
+        }
+        self.images = PromptImages::new(embeds, positions, self.cfg.n_embd)?;
+        self.prefill_batch(tokens, start_pos, need_last_logits)
     }
 
     pub fn prefill_batch(
@@ -966,12 +994,15 @@ impl Qwen4ExpRunner {
         let weights = &self.weights;
         let perm = &self.perm;
         let inv_freq = &self.rope_inv_freq;
+        let images = &self.images;
         let state = &mut self.state;
         let hidden = cfg.n_embd;
         let width = cfg.hc_width();
 
         let mut emb = vec![0.0f32; hidden];
-        {
+        if let Some(row) = images.row(pos) {
+            emb.copy_from_slice(row);
+        } else {
             let view = mat_view(&gguf, "token_embd.weight")?;
             let start = (token as usize)
                 .checked_mul(view.row_bytes)
@@ -1034,7 +1065,7 @@ impl Qwen4ExpRunner {
                 let st = state.qsa[layer]
                     .as_mut()
                     .ok_or_else(|| EngineError::Inference("missing qsa layer state".into()))?;
-                qsa_layer(&gguf, cfg, w, inv_freq, layer, &mixed, pos, st)?
+                qsa_layer(&gguf, cfg, w, inv_freq, layer, &mixed, images, pos, st)?
             } else {
                 let w = weights.gdn[layer]
                     .as_ref()

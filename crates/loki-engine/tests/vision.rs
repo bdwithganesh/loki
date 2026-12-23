@@ -6,13 +6,16 @@
 //!   LOKI_VISION_MMPROJ       path to a MiniMax-M3 `mmproj` GGUF
 //!   LOKI_VISION_PARITY_JSON  reference JSON produced by
 //!                            `scripts/vision_parity.py real --mmproj ... --out ...`
+//!   LOKI_VISION_IMAGE        image file encoded by the tower
+//!   LOKI_VISION_EMBEDDINGS   raw reference rows of that image: tokens and width
+//!                            as `i32`, then `f32` values (little endian)
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use loki_engine::minimaxm3::{MinimaxM3Config, MinimaxM3Model, MinimaxM3Runner};
 use loki_engine::vision::{VisionTower, IMAGE_PLACEHOLDER, MINIMAX_IMAGE_TOKEN};
-use loki_formats::vision::{preprocess_minimax, RgbImage};
+use loki_formats::vision::{preprocess_image, RgbImage};
 use loki_formats::{MmprojConfig, VisionError, VisionProjector};
 use loki_gguf::{GgmlType, GgufBuilder, GgufFile, Value};
 use serde_json::Value as JsonValue;
@@ -200,11 +203,37 @@ fn tiny_mmproj_bytes(cfg: &TinyCfg, ty: GgmlType, omit: Option<&str>) -> Vec<u8>
         if omit == Some(name.as_str()) {
             continue;
         }
-        let vals = gen_values(&name, &dims);
+        let mut vals = gen_values(&name, &dims);
+        if name.contains("attn_q.") || name.contains("attn_k.") {
+            vals = rotary_rows_by_axis(&vals, cfg);
+        }
         let dims_u64: Vec<u64> = dims.iter().map(|&d| d as u64).collect();
         b.add_f32_tensor(name, &dims_u64, ty, &vals).unwrap();
     }
     b.build().unwrap()
+}
+
+/// Reorder the rows of a query or key projection as MiniMax `mmproj` files have
+/// them: from time, row, column for the first and then again for the second half
+/// of the rotated pairs to both halves of one axis after the other.
+fn rotary_rows_by_axis(values: &[f32], cfg: &TinyCfg) -> Vec<f32> {
+    let cols = values.len() / cfg.hidden;
+    let head_dim = cfg.hidden / cfg.heads;
+    let freqs = head_dim / 3 / 2;
+    let mut out = values.to_vec();
+    for head in 0..cfg.heads {
+        for axis in 0..3 {
+            for half in 0..2 {
+                for i in 0..freqs {
+                    let from = head * head_dim + half * 3 * freqs + axis * freqs + i;
+                    let to = head * head_dim + axis * 2 * freqs + half * freqs + i;
+                    out[to * cols..(to + 1) * cols]
+                        .copy_from_slice(&values[from * cols..(from + 1) * cols]);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn build_tiny_mmproj(cfg: &TinyCfg, ty: GgmlType, omit: Option<&str>) -> GgufFile {
@@ -292,10 +321,7 @@ fn mmproj_validation_rejects_unsupported_and_malformed() {
     let mut b = GgufBuilder::new();
     b.add_metadata("general.architecture", Value::String("clip".into()));
     b.add_metadata("general.type", Value::String("mmproj".into()));
-    b.add_metadata(
-        "clip.projector_type",
-        Value::String("qwen3vl_merger".into()),
-    );
+    b.add_metadata("clip.projector_type", Value::String("other_tower".into()));
     b.add_metadata("clip.vision.image_size", Value::U64(768));
     b.add_metadata("clip.vision.patch_size", Value::U64(16));
     b.add_metadata("clip.vision.embedding_length", Value::U64(1152));
@@ -439,7 +465,7 @@ fn preprocessing_handles_synthetic_image_within_caps() {
         height: side,
         data,
     };
-    let prepared = preprocess_minimax(&img, &cfg).unwrap();
+    let prepared = preprocess_image(&img, &cfg).unwrap();
     assert_eq!(prepared.grid_thw, (1, 14, 14));
     assert_eq!(prepared.merged_tokens, 49);
     // 196 patches * 3 * 2 * 4 * 4 features.
@@ -494,6 +520,50 @@ fn real_mmproj_tower_matches_reference_env_gated() {
         "real mmproj max diff {max_diff} exceeds 2e-3 * {max_abs}"
     );
     assert!(cosine > 0.999);
+}
+
+/// The whole path from an image file to text-width rows, for any projector.
+#[test]
+fn real_image_embeddings_match_reference_env_gated() {
+    let var = |name: &str| std::env::var(name).ok();
+    let (Some(mmproj), Some(image), Some(reference)) = (
+        var("LOKI_VISION_MMPROJ"),
+        var("LOKI_VISION_IMAGE"),
+        var("LOKI_VISION_EMBEDDINGS"),
+    ) else {
+        eprintln!("skipping real image parity: LOKI_VISION_{{MMPROJ,IMAGE,EMBEDDINGS}} unset");
+        return;
+    };
+    let tower = VisionTower::open(Path::new(&mmproj)).unwrap();
+    let image = loki_formats::decode_image(&std::fs::read(image).unwrap()).unwrap();
+    let prepared = preprocess_image(&image, tower.config()).unwrap();
+    let started = std::time::Instant::now();
+    let rows = tower.encode(&prepared).unwrap();
+    let seconds = started.elapsed().as_secs_f32();
+
+    let bytes = std::fs::read(reference).unwrap();
+    let int = |at: usize| i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let (tokens, width) = (int(0), int(4));
+    let expected: Vec<f32> = bytes[8..]
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    assert_eq!(
+        (prepared.merged_tokens, tokens * width),
+        (tokens, rows.len())
+    );
+    let cosines: Vec<f32> = rows
+        .chunks_exact(width)
+        .zip(expected.chunks_exact(width))
+        .map(|(a, b)| {
+            let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
+            dot(a, b) / (dot(a, a) * dot(b, b)).sqrt()
+        })
+        .collect();
+    let worst = cosines.iter().copied().fold(1.0, f32::min);
+    let mean = cosines.iter().sum::<f32>() / cosines.len() as f32;
+    println!("{tokens} tokens in {seconds:.2} s: cosine mean {mean:.6}, worst {worst:.6}");
+    assert!(mean > 0.99 && worst > 0.95, "mean {mean}, worst {worst}");
 }
 
 const TINY_PNG: &[u8] = &[
@@ -673,7 +743,7 @@ fn tiny_vision_text_end_to_end_chat_matches_manual_injection() {
     let tower = VisionTower::open(&mmproj_path).unwrap();
     let img = loki_formats::decode_image(TINY_PNG).unwrap();
     assert_eq!((img.width, img.height), (8, 8));
-    let prepared = loki_formats::preprocess_minimax(&img, tower.config()).unwrap();
+    let prepared = loki_formats::preprocess_image(&img, tower.config()).unwrap();
     assert_eq!(prepared.grid_thw, (1, 2, 2));
     assert_eq!(prepared.merged_tokens, 1);
     let emb = tower.encode(&prepared).unwrap();

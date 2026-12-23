@@ -1014,6 +1014,22 @@ pub fn dequantize_block(ty: GgmlType, block: &[u8], out: &mut [f32]) -> Result<(
     Ok(())
 }
 
+/// Convert as many whole groups of 8 values as both slices hold, and return the
+/// number of converted values.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,f16c")]
+unsafe fn f16_row_f16c(data: &[u8], out: &mut [f32]) -> usize {
+    use std::arch::x86_64::*;
+    let groups = out.chunks_exact_mut(8).zip(data.chunks_exact(16));
+    let mut done = 0;
+    for (dst, src) in groups {
+        let half = _mm_loadu_si128(src.as_ptr() as *const __m128i);
+        _mm256_storeu_ps(dst.as_mut_ptr(), _mm256_cvtph_ps(half));
+        done += 8;
+    }
+    done
+}
+
 /// Dequantize a contiguous row/tensor of `ty` into `out`.
 pub fn dequantize_row(ty: GgmlType, data: &[u8], out: &mut [f32]) -> Result<(), QuantError> {
     if !ty.is_supported() {
@@ -1041,7 +1057,13 @@ pub fn dequantize_row(ty: GgmlType, data: &[u8], out: &mut [f32]) -> Result<(), 
             return Ok(());
         }
         GgmlType::F16 => {
-            for (dst, src) in out.iter_mut().zip(data.chunks_exact(2)) {
+            let mut done = 0;
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("f16c") {
+                // SAFETY: the CPU has F16C, which implies AVX.
+                done = unsafe { f16_row_f16c(data, out) };
+            }
+            for (dst, src) in out[done..].iter_mut().zip(data[done * 2..].chunks_exact(2)) {
                 *dst = f16_to_f32(u16::from_le_bytes([src[0], src[1]]));
             }
             return Ok(());

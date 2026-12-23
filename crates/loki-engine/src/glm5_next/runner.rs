@@ -19,6 +19,7 @@ use crate::glm5_next::ops::{
 };
 use crate::glm5_next::state::{KdaLayerState, MlaLayerState, SlotState};
 use crate::math_ops::{conv3_step_channel, rms_norm, sigmoid, silu};
+use crate::prompt_images::PromptImages;
 use crate::EngineError;
 
 fn mv(
@@ -670,6 +671,7 @@ pub struct Glm5NextRunner {
     state: SlotState,
     logits: Vec<f32>,
     weights: RunnerWeights,
+    images: PromptImages,
 }
 
 impl Glm5NextRunner {
@@ -708,12 +710,14 @@ impl Glm5NextRunner {
             state,
             logits,
             weights,
+            images: PromptImages::default(),
         })
     }
 
     pub fn reset(&mut self) {
         self.state.reset();
         self.pos = 0;
+        self.images = PromptImages::default();
     }
 
     /// Rewind to a previous position by replaying the retained token prefix.
@@ -745,7 +749,10 @@ impl Glm5NextRunner {
                 ))
             })?
             .to_vec();
+        let mut images = std::mem::take(&mut self.images);
+        images.truncate(pos);
         self.reset();
+        self.images = images;
         for (i, &token) in prefix.iter().enumerate() {
             if let Err(error) = self.forward_inner(token, i, false) {
                 self.reset();
@@ -804,6 +811,23 @@ impl Glm5NextRunner {
         }
         self.forward_inner(token, pos, true)?;
         Ok(&self.logits)
+    }
+
+    /// Start a prompt whose image tokens take `embeds` for their embeddings.
+    pub fn prefill_with_images(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        need_last_logits: bool,
+        embeds: &[(usize, &[f32])],
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        if start_pos != 0 || self.pos != 0 {
+            return Err(EngineError::Inference(
+                "glm5-next images need a prompt that starts at position 0".into(),
+            ));
+        }
+        self.images = PromptImages::new(embeds, &[], self.cfg.n_embd)?;
+        self.prefill_batch(tokens, start_pos, need_last_logits)
     }
 
     pub fn prefill_batch(
@@ -919,6 +943,7 @@ impl Glm5NextRunner {
             state,
             logits,
             weights,
+            images,
             ..
         } = self;
         let gguf = gguf.as_ref();
@@ -928,7 +953,9 @@ impl Glm5NextRunner {
 
         // Token embedding copied into every residual stream.
         let mut emb = vec![0.0f32; hidden];
-        {
+        if let Some(row) = images.row(pos) {
+            emb.copy_from_slice(row);
+        } else {
             let view = mat_view(gguf, "token_embd.weight")?;
             if view.cols != hidden || (token as usize) >= view.rows {
                 return Err(EngineError::Inference(format!(

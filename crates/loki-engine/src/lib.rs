@@ -41,6 +41,7 @@ pub mod offload;
 pub mod page_cache;
 mod par;
 pub mod planner;
+mod prompt_images;
 pub mod qwen4exp;
 pub mod ram_budget;
 pub mod sampler;

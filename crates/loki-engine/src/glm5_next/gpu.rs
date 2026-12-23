@@ -46,6 +46,7 @@ use crate::host_experts::{
     ExpertView, HostExperts, RoutedExpert, VramExperts,
 };
 use crate::mimo2::MAX_HOST_EXPERT_CACHE_MIB;
+use crate::prompt_images::PromptImages;
 use crate::EngineError;
 
 /// Default total VRAM budget (MiB) when `--vram-budget-mib` is not given.
@@ -3914,6 +3915,7 @@ pub struct Glm5NextGpuRunner {
     host_exec: HostExec,
     fail_next_readback: Cell<bool>,
     fail_next_gpu_op: Cell<bool>,
+    images: PromptImages,
 }
 
 impl Drop for Glm5NextGpuRunner {
@@ -4026,6 +4028,7 @@ impl Glm5NextGpuRunner {
             host_exec: HostExec::default(),
             fail_next_readback: Cell::new(false),
             fail_next_gpu_op: Cell::new(false),
+            images: PromptImages::default(),
         };
         if let Err(error) = runner.reset_state_gpu() {
             return Err(error);
@@ -4046,6 +4049,7 @@ impl Glm5NextGpuRunner {
 
     pub fn reset(&mut self) {
         let _ = self.reset_state_gpu();
+        self.images = PromptImages::default();
     }
 
     fn reset_state_gpu(&mut self) -> Result<(), EngineError> {
@@ -4195,6 +4199,23 @@ impl Glm5NextGpuRunner {
         }
     }
 
+    /// Start a prompt whose image tokens take `embeds` for their embeddings.
+    pub fn prefill_with_images(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        need_last_logits: bool,
+        embeds: &[(usize, &[f32])],
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        if start_pos != 0 || self.pos != 0 {
+            return Err(EngineError::Inference(
+                "glm5-next images need a prompt that starts at position 0".into(),
+            ));
+        }
+        self.images = PromptImages::new(embeds, &[], self.shared.cfg.n_embd)?;
+        self.prefill_batch(tokens, start_pos, need_last_logits)
+    }
+
     pub fn prefill_batch(
         &mut self,
         tokens: &[u32],
@@ -4267,7 +4288,10 @@ impl Glm5NextGpuRunner {
                 ))
             })?
             .to_vec();
+        let mut images = std::mem::take(&mut self.images);
+        images.truncate(pos);
         self.reset();
+        self.images = images;
         for (i, &token) in prefix.iter().enumerate() {
             if let Err(error) = self.forward_inner(token, i, false, false) {
                 self.reset();
@@ -4344,24 +4368,33 @@ impl Glm5NextGpuRunner {
         if self.fail_next_gpu_op.replace(false) {
             batch.copy_before(scratch, 0, scratch, 0, scratch.size().saturating_add(4));
         }
-        let emb = &shared.dense[shared.embed];
-        let embed_entry = if emb.kind == DenseKind::Q8_0 {
-            "embed_q8_0"
+        if let Some(row) = self.images.row(pos) {
+            // Nothing of this token is recorded yet, so the write comes first.
+            let stack = row.repeat(HC_COUNT);
+            let at = so.stack as u64 * 4;
+            shared
+                .queue
+                .write_buffer(scratch, at, bytemuck::cast_slice(&stack));
         } else {
-            "embed_f32"
-        };
-        let p = OpParams::new()
-            .n(hidden)
-            .a(token)
-            .groups(HC_COUNT)
-            .off(0, 0)
-            .off(1, so.stack);
-        batch.ops(
-            embed_entry,
-            p,
-            [&emb.buf, scratch, d, d, d, d, d, d],
-            (grid_ceil(hidden, 256), 1),
-        );
+            let emb = &shared.dense[shared.embed];
+            let embed_entry = if emb.kind == DenseKind::Q8_0 {
+                "embed_q8_0"
+            } else {
+                "embed_f32"
+            };
+            let p = OpParams::new()
+                .n(hidden)
+                .a(token)
+                .groups(HC_COUNT)
+                .off(0, 0)
+                .off(1, so.stack);
+            batch.ops(
+                embed_entry,
+                p,
+                [&emb.buf, scratch, d, d, d, d, d, d],
+                (grid_ceil(hidden, 256), 1),
+            );
+        }
         let mut out_stack: Option<Vec<f32>> = None;
         for layer in 0..shared.gpu_layers {
             let lw = &shared.layers[layer];
@@ -4686,6 +4719,23 @@ impl Glm5NextHybridRunner {
         }
     }
 
+    /// Start a prompt whose image tokens take `embeds` for their embeddings.
+    pub fn prefill_with_images(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        need_last_logits: bool,
+        embeds: &[(usize, &[f32])],
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        if start_pos != 0 || self.pos != 0 {
+            return Err(EngineError::Inference(
+                "glm5-next images need a prompt that starts at position 0".into(),
+            ));
+        }
+        self.gpu.images = PromptImages::new(embeds, &[], self.shared.cfg.n_embd)?;
+        self.prefill_batch(tokens, start_pos, need_last_logits)
+    }
+
     pub fn prefill_batch(
         &mut self,
         tokens: &[u32],
@@ -4764,7 +4814,10 @@ impl Glm5NextHybridRunner {
                 ))
             })?
             .to_vec();
+        let mut images = std::mem::take(&mut self.gpu.images);
+        images.truncate(pos);
         self.reset();
+        self.gpu.images = images;
         for (i, &token) in prefix.iter().enumerate() {
             if let Err(error) = self.forward_token(token, i) {
                 self.reset();

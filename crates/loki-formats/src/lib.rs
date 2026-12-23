@@ -50,7 +50,7 @@ pub use legacy_v3::LegacyV3File;
 pub use safetensors::{SafeDType, SafeTensorsFile, SafeTensorsModel};
 pub use torch_bin::{TorchBinModel, TorchBinTensor, TorchShardFile};
 pub use vision::{
-    decode_data_url, decode_image, preprocess_minimax, resize_bicubic, MmprojConfig,
+    decode_data_url, decode_image, preprocess_image, resize_bicubic, MmprojConfig,
     MmprojTensorLayout, PreparedImage, RgbImage, VisionError, VisionProjector, VisionSummary,
 };
 pub use weights::{HfWeights, WeightShardRef};

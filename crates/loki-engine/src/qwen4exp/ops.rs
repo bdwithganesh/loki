@@ -22,14 +22,15 @@ pub fn rope_inv_freq(theta: f32, rotary_dim: usize) -> Vec<f32> {
 /// Partial rotary embedding over the first `2 * inv_freq.len()` dimensions.
 ///
 /// Uses split-half pairing `(j, j + half)` with the duplicated cosine/sine
-/// table of the reference (equivalent to rotating those pairs directly).
-pub fn rope_partial_inplace(x: &mut [f32], pos: usize, inv_freq: &[f32]) {
+/// table of the reference (equivalent to rotating those pairs directly). The
+/// frequencies take turns with the time, row and column of `pos`, which are the
+/// same for text.
+pub fn rope_partial_inplace(x: &mut [f32], pos: [u32; 3], inv_freq: &[f32]) {
     let half = inv_freq.len();
     let rotary_dim = 2 * half;
     debug_assert!(x.len() >= rotary_dim);
-    let pos = pos as f32;
     for j in 0..half {
-        let angle = pos * inv_freq[j];
+        let angle = pos[j % 3] as f32 * inv_freq[j];
         let (sin, cos) = angle.sin_cos();
         let a = x[j];
         let b = x[j + half];
@@ -386,7 +387,7 @@ mod tests {
             .map(|i| ((i * 13) % 29) as f32 * 0.07 - 0.5)
             .collect();
         let before = q.clone();
-        rope_partial_inplace(&mut q, 37, &inv_freq);
+        rope_partial_inplace(&mut q, [37; 3], &inv_freq);
         for j in 0..32 {
             let angle = 37.0f32 * inv_freq[j];
             let (s, c) = angle.sin_cos();

@@ -173,8 +173,9 @@ fn reduce_max_256(v: f32, tid: u32) -> f32 {
 
 // RoPE partial rotation from a shared head-sized source row `sh_f[0..hd]`
 // into `dst_base + d`; `src` must be in sh_f. Only threads with tid < hd
-// write. Caller guarantees rope_dim <= hd.
-fn rope_from_shared(tid: u32, hd: u32, rope_dim: u32, pos: f32, inv_base: u32) -> f32 {
+// write. Caller guarantees rope_dim <= hd. B3 holds the frequencies, then the
+// time, row and column of every position, which take turns by frequency.
+fn rope_from_shared(tid: u32, hd: u32, rope_dim: u32, pos: u32) -> f32 {
     let half = rope_dim / 2u;
     let v = sh_f[tid];
     if (tid >= rope_dim) {
@@ -184,7 +185,7 @@ fn rope_from_shared(tid: u32, hd: u32, rope_dim: u32, pos: f32, inv_base: u32) -
     let j = select(tid - half, tid, is_lo);
     let partner = select(tid - half, tid + half, is_lo);
     let pv = sh_f[partner];
-    let angle = pos * r3(inv_base + j);
+    let angle = f32(B3[half + pos * 3u + j % 3u]) * r3(j);
     let c = cos(angle);
     let s = sin(angle);
     if (is_lo) {
@@ -193,9 +194,8 @@ fn rope_from_shared(tid: u32, hd: u32, rope_dim: u32, pos: f32, inv_base: u32) -
     return v * c + pv * s;
 }
 
-// Could not pass buffer selection to a helper; RoPE uses B3 as inv_freq in
-// all norm+rope kernels below. This variant reads inv_freq from B2.
-fn rope_from_shared_b2(tid: u32, hd: u32, rope_dim: u32, pos: f32, inv_base: u32) -> f32 {
+// The same with the table in B2: a helper cannot choose its buffer.
+fn rope_from_shared_b2(tid: u32, hd: u32, rope_dim: u32, pos: u32) -> f32 {
     let half = rope_dim / 2u;
     let v = sh_f[tid];
     if (tid >= rope_dim) {
@@ -205,7 +205,7 @@ fn rope_from_shared_b2(tid: u32, hd: u32, rope_dim: u32, pos: f32, inv_base: u32
     let j = select(tid - half, tid, is_lo);
     let partner = select(tid - half, tid + half, is_lo);
     let pv = sh_f[partner];
-    let angle = pos * r2(inv_base + j);
+    let angle = f32(B2[half + pos * 3u + j % 3u]) * r2(j);
     let c = cos(angle);
     let s = sin(angle);
     if (is_lo) {
@@ -629,7 +629,7 @@ fn ple_conv_write(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ---- sparse (QSA) attention ----
-// B0 = q_gate_raw, B1 = q_norm, B2 = inv_freq, B3 = out q, B4 = out gate.
+// B0 = q_gate_raw, B1 = q_norm, B2 = rotary table, B3 = out q, B4 = out gate.
 // P.n = n_head, P.k = hd, P.a = rope_dim, P.b = pos, P.off0..4, P.f0 = eps.
 // One workgroup per query head.
 @compute @workgroup_size(256)
@@ -642,7 +642,6 @@ fn qsa_q_norm_rope_gate(
         return;
     }
     let td = wg.y * P.h;
-    let posf = f32(P.b + wg.y);
     let hd = P.k;
     let src = P.off0 + td + h * 2u * hd;
     var ss: f32 = 0.0;
@@ -657,14 +656,14 @@ fn qsa_q_norm_rope_gate(
     }
     workgroupBarrier();
     if (tid < hd) {
-        let v = rope_from_shared_b2(tid, hd, P.a, posf, P.off2);
+        let v = rope_from_shared_b2(tid, hd, P.a, P.b + wg.y);
         w3(P.off3 + td + h * hd + tid, v);
         w4(P.off4 + td + h * hd + tid, sigmoid(r0(src + hd + tid)));
     }
     workgroupBarrier();
 }
 
-// B0 = k_raw, B1 = v_raw, B2 = k_norm, B3 = inv_freq, B4 = kv_k, B5 = kv_v.
+// B0 = k_raw, B1 = v_raw, B2 = k_norm, B3 = rotary table, B4 = kv_k, B5 = kv_v.
 // P.n = n_head_kv, P.k = hd, P.a = rope_dim, P.b = pos, P.c = kvdim,
 // P.off0..5, P.f0 = eps.
 @compute @workgroup_size(256)
@@ -691,7 +690,7 @@ fn qsa_k_norm_rope_store(
     }
     workgroupBarrier();
     if (tid < hd) {
-        let v = rope_from_shared(tid, hd, P.a, f32(pos), P.off3);
+        let v = rope_from_shared(tid, hd, P.a, pos);
         let dst = P.off4 + pos * P.c + h * hd + tid;
         w4(dst, v);
         w5(P.off5 + pos * P.c + h * hd + tid, r1(P.off1 + td + h * hd + tid));
@@ -699,7 +698,7 @@ fn qsa_k_norm_rope_store(
     workgroupBarrier();
 }
 
-// B0 = iq_raw, B1 = index_q_norm, B2 = inv_freq, B3 = out iq.
+// B0 = iq_raw, B1 = index_q_norm, B2 = rotary table, B3 = out iq.
 // P.n = iheads, P.k = idim, P.a = rope_dim, P.b = pos, P.off0..3, P.f0 = eps.
 @compute @workgroup_size(256)
 fn indexer_q_norm_rope(
@@ -711,7 +710,6 @@ fn indexer_q_norm_rope(
         return;
     }
     let td = wg.y * P.h;
-    let posf = f32(P.b + wg.y);
     let hd = P.k;
     var ss: f32 = 0.0;
     if (tid < hd) {
@@ -725,14 +723,14 @@ fn indexer_q_norm_rope(
     }
     workgroupBarrier();
     if (tid < hd) {
-        let v = rope_from_shared_b2(tid, hd, P.a, posf, P.off2);
+        let v = rope_from_shared_b2(tid, hd, P.a, P.b + wg.y);
         w3(P.off3 + td + h * hd + tid, v);
     }
     workgroupBarrier();
 }
 
 // B0 = ik_raw, B1 = ring of raw keys [P.e positions, idim], B2 = index_k_norm,
-// B3 = inv_freq, B4 = pooled. P.k = idim, P.a = rope_dim, P.b = first position,
+// B3 = rotary table, B4 = pooled. P.k = idim, P.a = rope_dim, P.b = first position,
 // P.d = compress ratio, P.off0..4, P.f0 = eps. One workgroup per token (y): the
 // token's key enters the ring, and the last token of a block writes the
 // normalized mean key of the block.
@@ -771,7 +769,7 @@ fn indexer_pool(
     }
     workgroupBarrier();
     if (tid < k) {
-        let v = rope_from_shared(tid, k, P.a, f32(start), P.off3);
+        let v = rope_from_shared(tid, k, P.a, start);
         w4(P.off4 + (pos / ratio) * k + tid, v);
     }
 }

@@ -35,6 +35,7 @@ use wgpu::util::DeviceExt;
 
 use crate::gpu::{create_gpu_device, QUANT_SEGMENTS_WGSL};
 use crate::lookahead::{Draft, Speculation, SpeculativeRunner};
+use crate::prompt_images::PromptImages;
 use crate::qwen4exp::config::{Qwen4ExpConfig, Qwen4ExpGpuLayout, HC_STREAMS, PLE_LAYER};
 use crate::qwen4exp::ngram::{lookup_rows, NgramError};
 use crate::qwen4exp::ops::rope_inv_freq;
@@ -1302,7 +1303,6 @@ pub struct Qwen4ExpGpuShared {
     out_hc_up: usize,
     ple: Option<PleW>,
     mtp: Option<MtpW>,
-    inv_freq_off: u32,
     experts: ExpertStore,
     layout_info: Qwen4ExpGpuLayout,
     dense_bytes: u64,
@@ -2134,6 +2134,8 @@ struct StateWords {
     gdn: u64,
     ple_ring: u64,
     draft: u64,
+    /// Rotary frequencies, then three axes per position.
+    rope: u64,
 }
 
 impl StateWords {
@@ -2169,11 +2171,12 @@ impl StateWords {
                 } else {
                     0
                 },
+            rope: product("rotary table", &[3, capacity])? + cfg.rope_dim as u64 / 2,
         })
     }
 
     /// Every buffer with its label; K and V are separate buffers.
-    fn buffers(&self) -> [(&'static str, u64); 7] {
+    fn buffers(&self) -> [(&'static str, u64); 8] {
         [
             ("sparse K cache", self.kv),
             ("sparse V cache", self.kv),
@@ -2182,6 +2185,7 @@ impl StateWords {
             ("GDN state", self.gdn),
             ("PLE ring", self.ple_ring),
             ("draft state", self.draft),
+            ("rotary table", self.rope),
         ]
     }
 
@@ -2669,7 +2673,6 @@ impl Qwen4ExpGpuShared {
         } else {
             None
         };
-        let inv_freq_off = aux.push_f32(&rope_inv_freq(cfg.rope_theta, cfg.rope_dim));
         let mut mtp = None;
         if draft {
             let p = format!("blk.{}.nextn.", cfg.n_layer);
@@ -3113,7 +3116,6 @@ impl Qwen4ExpGpuShared {
             out_hc_up,
             ple,
             mtp,
-            inv_freq_off,
             experts,
             layout_info,
             dense_bytes,
@@ -3515,6 +3517,8 @@ pub struct Qwen4ExpGpuRunner {
     index_ring: wgpu::Buffer,
     ple_ring: wgpu::Buffer,
     draft_state: wgpu::Buffer,
+    rope: wgpu::Buffer,
+    images: PromptImages,
     active_experts: wgpu::Buffer,
     batch_experts: wgpu::Buffer,
     router_rb: wgpu::Buffer,
@@ -3578,6 +3582,11 @@ impl Qwen4ExpGpuRunner {
         let index_ring = state_buffer("loki-qwen4-index-ring", state.index_ring);
         let ple_ring = state_buffer("loki-qwen4-ple-ring", state.ple_ring);
         let draft_state = state_buffer("loki-qwen4-draft-state", state.draft);
+        let rope = state_buffer("loki-qwen4-rope", state.rope);
+        let inv_freq = rope_inv_freq(cfg.rope_theta, cfg.rope_dim);
+        shared
+            .queue
+            .write_buffer(&rope, 0, bytemuck::cast_slice(&inv_freq));
         let active_bytes = shared.layout_info.active_expert_bytes;
         let active_experts = storage_buffer(device, "loki-qwen4-active-experts", active_bytes);
         let batch_experts = storage_buffer(
@@ -3625,6 +3634,8 @@ impl Qwen4ExpGpuRunner {
             index_ring,
             ple_ring,
             draft_state,
+            rope,
+            images: PromptImages::default(),
             active_experts,
             batch_experts,
             router_rb,
@@ -3634,12 +3645,32 @@ impl Qwen4ExpGpuRunner {
             fail_next_readback: Cell::new(false),
             fail_next_staging: Cell::new(false),
         };
+        runner.write_rope_positions(0);
         runner.reset_state_gpu()?;
         Ok(runner)
     }
 
     pub fn reset(&mut self) {
         let _ = self.reset_state_gpu();
+        if !self.images.is_empty() {
+            self.set_images(PromptImages::default());
+        }
+    }
+
+    fn set_images(&mut self, images: PromptImages) {
+        self.images = images;
+        self.write_rope_positions(0);
+    }
+
+    /// Update the rotary table for the tokens from position `from` on.
+    fn write_rope_positions(&self, from: usize) {
+        let table: Vec<[u32; 3]> = (from..self.capacity)
+            .map(|pos| self.images.rope_position(pos))
+            .collect();
+        let at = (self.shared.cfg.rope_dim / 2 + from * 3) * 4;
+        self.shared
+            .queue
+            .write_buffer(&self.rope, at as u64, bytemuck::cast_slice(&table));
     }
 
     fn reset_state_gpu(&mut self) -> Result<(), EngineError> {
@@ -3712,6 +3743,29 @@ impl Qwen4ExpGpuRunner {
     pub fn forward_token(&mut self, token: u32, pos: usize) -> Result<&[f32], EngineError> {
         self.forward_tokens(&[token], pos, pos + 1, LogitRows::Last)?;
         Ok(self.logits())
+    }
+
+    /// Start a prompt whose image tokens take `embeds` for their embeddings and
+    /// `positions` for the rotary embedding of all its tokens.
+    pub fn prefill_with_images(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        need_last_logits: bool,
+        embeds: &[(usize, &[f32])],
+        positions: &[[u32; 3]],
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        if start_pos != 0 || self.pos != 0 {
+            return Err(EngineError::Inference(
+                "qwen4exp images need a prompt that starts at position 0".into(),
+            ));
+        }
+        self.set_images(PromptImages::new(
+            embeds,
+            positions,
+            self.shared.cfg.n_embd,
+        )?);
+        self.prefill_batch(tokens, start_pos, need_last_logits)
     }
 
     pub fn prefill_batch(
@@ -3854,10 +3908,18 @@ impl Qwen4ExpGpuRunner {
             self.pos = pos;
             self.tokens.truncate(pos);
             self.draft_pos = self.draft_pos.min(pos);
+            if self.images.truncate(pos) {
+                self.write_rope_positions(pos);
+            }
             return Ok(());
         }
         let prefix = self.tokens[..pos].to_vec();
+        let mut images = std::mem::take(&mut self.images);
         self.reset();
+        if !images.is_empty() {
+            images.truncate(pos);
+            self.set_images(images);
+        }
         self.forward_tokens(&prefix, 0, pos, LogitRows::None)
     }
 
@@ -4043,14 +4105,18 @@ impl Qwen4ExpGpuRunner {
 
     /// Dequantize the embedding row of each token on the host and write it to
     /// every hyper-connection stream of the token's scratch slot.
-    fn write_embeddings(&self, tokens: &[u32]) -> Result<(), EngineError> {
+    fn write_embeddings(&self, start: usize, tokens: &[u32]) -> Result<(), EngineError> {
         let cfg = &self.shared.cfg;
         let hidden = cfg.n_embd;
         let mut stack = vec![0.0f32; cfg.hc_width()];
         for (t, &token) in tokens.iter().enumerate() {
             let (first, rest) = stack.split_at_mut(hidden);
-            lookup_rows(&self.shared.gguf, EMBEDDING, &[token as u64], first)
-                .map_err(|e| EngineError::Inference(format!("qwen4exp embedding: {e}")))?;
+            if let Some(row) = self.images.row(start + t) {
+                first.copy_from_slice(row);
+            } else {
+                lookup_rows(&self.shared.gguf, EMBEDDING, &[token as u64], first)
+                    .map_err(|e| EngineError::Inference(format!("qwen4exp embedding: {e}")))?;
+            }
             for stream in rest.chunks_exact_mut(hidden) {
                 stream.copy_from_slice(first);
             }
@@ -4444,7 +4510,7 @@ impl Qwen4ExpGpuRunner {
             Some(_) => Some(self.gather_ngram_rows(tokens)?),
             None => None,
         };
-        self.write_embeddings(tokens)?;
+        self.write_embeddings(start, tokens)?;
         self.write_draft_tokens(start, tokens);
         let commit = StateCommit {
             replayed: start - self.committed,
@@ -4834,6 +4900,7 @@ impl Qwen4ExpGpuRunner {
         let cfg = &shared.cfg;
         let so = &self.so;
         let (scratch, aux, d) = (&self.scratch, &shared.aux, &shared.dummy);
+        let rope = &self.rope;
         let stride = so.total_words;
         let m = pass.m as u32;
         let hd = cfg.head_dim;
@@ -4855,7 +4922,6 @@ impl Qwen4ExpGpuRunner {
             .off(0, so.k_raw)
             .off(1, so.v_raw)
             .off(2, w.k_norm_off)
-            .off(3, shared.inv_freq_off)
             .off(4, kv_off)
             .off(5, kv_off)
             .f0(cfg.rms_eps)
@@ -4863,7 +4929,7 @@ impl Qwen4ExpGpuRunner {
         batch.ops(
             "qsa_k_norm_rope_store",
             p,
-            [scratch, scratch, aux, aux, &self.kv_k, &self.kv_v, d, d],
+            [scratch, scratch, aux, rope, &self.kv_k, &self.kv_v, d, d],
             (cfg.n_head_kv as u32, m),
         );
         let p = OpParams::new()
@@ -4875,14 +4941,13 @@ impl Qwen4ExpGpuRunner {
             .off(0, so.ik_raw)
             .off(1, (index * index_ring_positions(cfg) * idim) as u32)
             .off(2, w.ik_norm_off)
-            .off(3, shared.inv_freq_off)
             .off(4, pooled_off)
             .f0(cfg.rms_eps)
             .h(stride);
         batch.ops(
             "indexer_pool",
             p,
-            [scratch, &self.index_ring, aux, aux, &self.pooled, d, d, d],
+            [scratch, &self.index_ring, aux, rope, &self.pooled, d, d, d],
             (1, m),
         );
 
@@ -4899,7 +4964,6 @@ impl Qwen4ExpGpuRunner {
             .b(pos as u32)
             .off(0, so.q_gate_raw)
             .off(1, w.q_norm_off)
-            .off(2, shared.inv_freq_off)
             .off(3, so.q_normed)
             .off(4, so.gate_sig)
             .f0(cfg.rms_eps)
@@ -4907,7 +4971,7 @@ impl Qwen4ExpGpuRunner {
         batch.ops(
             "qsa_q_norm_rope_gate",
             p,
-            [scratch, aux, aux, scratch, scratch, d, d, d],
+            [scratch, aux, rope, scratch, scratch, d, d, d],
             (cfg.n_head as u32, m),
         );
         // `pass_len` never mixes dense and sparse positions.
@@ -4922,14 +4986,13 @@ impl Qwen4ExpGpuRunner {
                 .b(pos as u32)
                 .off(0, so.iq_raw)
                 .off(1, w.iq_norm_off)
-                .off(2, shared.inv_freq_off)
                 .off(3, so.iq)
                 .f0(cfg.rms_eps)
                 .h(stride);
             batch.ops(
                 "indexer_q_norm_rope",
                 p,
-                [scratch, aux, aux, scratch, d, d, d, d],
+                [scratch, aux, rope, scratch, d, d, d, d],
                 (cfg.indexer_heads as u32, m),
             );
             let p = OpParams::new()

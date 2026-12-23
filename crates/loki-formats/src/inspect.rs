@@ -194,10 +194,7 @@ fn inspect_gguf(path: &Path) -> Result<ModelReport, FormatError> {
                     ));
                     match cfg.validate_tensors(&gguf) {
                         Ok(layout) => {
-                            let supported = matches!(
-                                cfg.projector_type,
-                                crate::vision::VisionProjector::MinimaxM3
-                            );
+                            let supported = cfg.require_supported().is_ok();
                             vision = Some(cfg.summary(&layout, path));
                             if supported {
                                 hint.get_or_insert_with(|| {
@@ -206,8 +203,9 @@ fn inspect_gguf(path: &Path) -> Result<ModelReport, FormatError> {
                             } else {
                                 hint.get_or_insert_with(|| {
                                     format!(
-                                        "vision projector '{}' is not supported for image input in this build (supported: minimax_m3)",
-                                        cfg.projector_type.as_str()
+                                        "vision projector '{}' is not supported for image input in this build (supported: {})",
+                                        cfg.projector_type.as_str(),
+                                        crate::vision::SUPPORTED_PROJECTORS
                                     )
                                 });
                             }
