@@ -22,6 +22,7 @@ use crate::common::{
     bad_request, classify_engine_error, engine_error, new_id, openai_finish_reason, parse_stop,
     unix_now, StopSeq,
 };
+use crate::multimodal;
 use crate::state::{openai_error, AppState, RequestId};
 use crate::stream::{collect_generation, guarded_stream, spawn_generation, GenMessage};
 use crate::tools::{self, ParsedToolCalls, StreamAction, ToolStreamParser};
@@ -146,10 +147,27 @@ pub fn content_to_text(content: &Option<Value>) -> Result<String, String> {
 
 /// Convert OpenAI messages to engine chat messages.
 pub fn build_chat_messages(req: &ChatCompletionRequest) -> Result<Vec<ChatMessage>, String> {
+    let (messages, _) = build_chat_messages_inner(req, false)?;
+    Ok(messages)
+}
+
+/// Convert OpenAI messages to engine chat messages, accepting image content
+/// parts (`image_url`, `input_image`, `image`) with validated sources.
+pub fn build_chat_messages_with_images(
+    req: &ChatCompletionRequest,
+) -> Result<(Vec<ChatMessage>, Vec<Vec<u8>>), String> {
+    build_chat_messages_inner(req, true)
+}
+
+fn build_chat_messages_inner(
+    req: &ChatCompletionRequest,
+    allow_images: bool,
+) -> Result<(Vec<ChatMessage>, Vec<Vec<u8>>), String> {
     if req.messages.is_empty() {
         return Err("'messages' must contain at least one message".to_string());
     }
     let mut out = Vec::with_capacity(req.messages.len());
+    let mut images: Vec<Vec<u8>> = Vec::new();
     for (idx, m) in req.messages.iter().enumerate() {
         let raw_role = m.role.trim().to_ascii_lowercase();
         let role = match raw_role.as_str() {
@@ -165,8 +183,15 @@ pub fn build_chat_messages(req: &ChatCompletionRequest) -> Result<Vec<ChatMessag
                 ))
             }
         };
-        let content =
-            content_to_text(&m.content).map_err(|e| format!("messages[{idx}].content: {e}"))?;
+        let content = if allow_images {
+            multimodal::extract_openai_content(
+                &m.content,
+                &format!("messages[{idx}].content"),
+                &mut images,
+            )?
+        } else {
+            content_to_text(&m.content).map_err(|e| format!("messages[{idx}].content: {e}"))?
+        };
         if !matches!(raw_role.as_str(), "assistant" | "tool" | "function") && content.is_empty() {
             return Err(format!(
                 "messages[{idx}].content must not be empty for role '{}'",
@@ -193,7 +218,8 @@ pub fn build_chat_messages(req: &ChatCompletionRequest) -> Result<Vec<ChatMessag
             timestamp: None,
         });
     }
-    Ok(out)
+    multimodal::validate_image_list(&images)?;
+    Ok((out, images))
 }
 
 /// Build chat template options (thinking mode, tools, extra kwargs).
@@ -1100,10 +1126,15 @@ pub async fn chat_completions(
     }
     let logprobs_top = chat_logprobs_top(&req);
     let include_logprobs = logprobs_top.is_some();
-    let messages = match build_chat_messages(&req) {
+    let (messages, images) = match build_chat_messages_with_images(&req) {
         Ok(m) => m,
         Err(msg) => return bad_request("invalid_request_error", msg, &rid),
     };
+    if !images.is_empty() {
+        if let Err(msg) = multimodal::ensure_vision_ready(&state) {
+            return bad_request("invalid_request_error", msg, &rid);
+        }
+    }
     let opts = build_chat_options(&req);
     let rendered = match crate::common::render_chat_compat_for_generation(&engine, &messages, &opts)
     {
@@ -1116,7 +1147,7 @@ pub async fn chat_completions(
         return engine_error(&EngineError::EmptyPrompt, &rid);
     }
     let capacity = engine.info().context_capacity;
-    if prompt_ids.len() > capacity {
+    if images.is_empty() && prompt_ids.len() > capacity {
         return engine_error(
             &EngineError::ContextLengthExceeded {
                 needed: prompt_ids.len(),
@@ -1129,6 +1160,7 @@ pub async fn chat_completions(
         Ok(v) => v,
         Err(e) => return engine_error(&e, &rid),
     };
+    let zero = zero && images.is_empty();
     let include_usage = req
         .stream_options
         .as_ref()
@@ -1164,7 +1196,11 @@ pub async fn chat_completions(
 
     let gen_req = GenerateRequest {
         prompt,
-        prompt_tokens: Some(prompt_ids.clone()),
+        prompt_tokens: if images.is_empty() {
+            Some(prompt_ids.clone())
+        } else {
+            None
+        },
         params,
         parse_reasoning: !muse,
         starts_in_reasoning: rendered.starts_in_reasoning && !muse,
@@ -1174,7 +1210,7 @@ pub async fn chat_completions(
     };
     let permit = state.acquire_slot_permit().await;
     state.begin_request(&rid.0, prompt_ids.len()).await;
-    let (rx, guard) = spawn_generation(state.clone(), engine, gen_req, Some(permit));
+    let (rx, guard) = spawn_generation(state.clone(), engine, gen_req, images, Some(permit));
     if streaming {
         chat_sse_stream(
             rx,
@@ -1600,7 +1636,7 @@ pub async fn completions(
     };
     let permit = state.acquire_slot_permit().await;
     state.begin_request(&rid.0, prompt_ids.len()).await;
-    let (rx, guard) = spawn_generation(state.clone(), engine, gen_req, Some(permit));
+    let (rx, guard) = spawn_generation(state.clone(), engine, gen_req, Vec::new(), Some(permit));
     if streaming {
         completion_sse_stream(rx, guard, id, created, model, include_usage, prompt_text)
     } else {

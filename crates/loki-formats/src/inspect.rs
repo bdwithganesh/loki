@@ -50,6 +50,9 @@ pub struct ModelReport {
     pub loadable: bool,
     pub hint: Option<String>,
     pub warnings: Vec<String>,
+    /// Multimodal projector summary for `clip` mmproj GGUFs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<crate::vision::VisionSummary>,
 }
 
 /// Alias matching the user-facing summary name.
@@ -157,6 +160,7 @@ fn inspect_gguf(path: &Path) -> Result<ModelReport, FormatError> {
     let mut warnings = Vec::new();
     let mut loadable = true;
     let mut hint: Option<String> = None;
+    let mut vision: Option<crate::vision::VisionSummary> = None;
 
     for t in gguf.tensors() {
         total_params = total_params.saturating_add(t.numel);
@@ -178,6 +182,48 @@ fn inspect_gguf(path: &Path) -> Result<ModelReport, FormatError> {
             loadable = false;
             hint.get_or_insert_with(|| "missing general.architecture metadata".to_string());
         }
+        Some("clip") => {
+            // Multimodal projector (mmproj) GGUF: summarize and validate the
+            // supported vision tower inventory without loading it as a text model.
+            loadable = false;
+            match crate::vision::MmprojConfig::parse_metadata(&gguf) {
+                Ok(cfg) => {
+                    warnings.push(format!(
+                        "multimodal projector (mmproj): projector_type '{}'",
+                        cfg.projector_type.as_str()
+                    ));
+                    match cfg.validate_tensors(&gguf) {
+                        Ok(layout) => {
+                            let supported = matches!(
+                                cfg.projector_type,
+                                crate::vision::VisionProjector::MinimaxM3
+                            );
+                            vision = Some(cfg.summary(&layout, path));
+                            if supported {
+                                hint.get_or_insert_with(|| {
+                                    "multimodal projector (mmproj) GGUF; load it with --mmproj PATH (or LOKI_MMPROJ) alongside a compatible text model".into()
+                                });
+                            } else {
+                                hint.get_or_insert_with(|| {
+                                    format!(
+                                        "vision projector '{}' is not supported for image input in this build (supported: minimax_m3)",
+                                        cfg.projector_type.as_str()
+                                    )
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            hint.get_or_insert_with(|| {
+                                format!("multimodal projector is not usable for image input: {e}")
+                            });
+                        }
+                    }
+                }
+                Err(e) => {
+                    hint.get_or_insert_with(|| format!("invalid multimodal projector: {e}"));
+                }
+            }
+        }
         Some(arch) if !GGUF_SUPPORTED_ARCHS.contains(&arch) => {
             loadable = false;
             hint.get_or_insert_with(|| {
@@ -189,7 +235,7 @@ fn inspect_gguf(path: &Path) -> Result<ModelReport, FormatError> {
         }
         Some(_) => {}
     }
-    if gguf.get("tokenizer.ggml.tokens").is_none() {
+    if architecture.as_deref() != Some("clip") && gguf.get("tokenizer.ggml.tokens").is_none() {
         loadable = false;
         warnings.push("missing tokenizer.ggml.tokens metadata".to_string());
         hint.get_or_insert_with(|| {
@@ -240,6 +286,7 @@ fn inspect_gguf(path: &Path) -> Result<ModelReport, FormatError> {
         loadable,
         hint,
         warnings,
+        vision,
     })
 }
 
@@ -386,6 +433,7 @@ fn inspect_hf(path: &Path, entry: &Path, is_dir: bool) -> Result<ModelReport, Fo
         loadable,
         hint,
         warnings,
+        vision: None,
     })
 }
 
@@ -446,6 +494,7 @@ fn inspect_ggml(entry: &Path, path: &Path) -> Result<ModelReport, FormatError> {
         loadable: false,
         hint: Some(hint),
         warnings,
+        vision: None,
     })
 }
 
@@ -559,6 +608,7 @@ fn inspect_onnx(entry: &Path, path: &Path) -> Result<ModelReport, FormatError> {
         loadable: false,
         hint: Some(summary.hint()),
         warnings,
+        vision: None,
     })
 }
 
@@ -837,6 +887,7 @@ fn inspect_legacy_v3(entry: &Path, path: &Path) -> Result<ModelReport, FormatErr
         loadable,
         hint,
         warnings,
+        vision: None,
     })
 }
 
@@ -898,5 +949,6 @@ fn inspect_known_nonloadable(path: &Path) -> Result<Option<ModelReport>, FormatE
         warnings: vec![format!(
             "unsupported container kind '{kind}': no parser is available (inspect-only metadata)"
         )],
+        vision: None,
     }))
 }

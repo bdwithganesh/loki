@@ -47,6 +47,7 @@ pub mod speculative;
 pub mod synth_moe;
 #[cfg(test)]
 mod test_support;
+pub mod vision;
 pub mod weights;
 
 pub use chat::{
@@ -117,6 +118,10 @@ pub use speculative::{
 };
 #[cfg(feature = "fixtures")]
 pub use synth_moe::{write_synthetic_moe, SyntheticMoeSpec};
+pub use vision::{
+    PreparedVisionBatch, VisionRuntime, VisionTower, IMAGE_PLACEHOLDER, MINIMAX_IMAGE_TOKEN,
+    MINIMAX_IMAGE_TOKEN_ID, MINIMAX_VISION_END_TOKEN, MINIMAX_VISION_START_TOKEN,
+};
 
 use thiserror::Error;
 
@@ -126,6 +131,8 @@ pub enum EngineError {
     Gguf(#[from] loki_gguf::GgufError),
     #[error("model format error: {0}")]
     Format(#[from] loki_formats::FormatError),
+    #[error("vision error: {0}")]
+    Vision(#[from] loki_formats::VisionError),
     #[error("tokenizer error: {0}")]
     Tokenizer(#[from] loki_tokenizer::TokenizerError),
     #[error("quantization error: {0}")]

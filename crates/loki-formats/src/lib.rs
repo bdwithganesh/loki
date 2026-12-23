@@ -34,6 +34,7 @@ pub mod safetensors;
 pub mod synthesize;
 pub mod torch_bin;
 pub mod torch_zip;
+pub mod vision;
 pub mod weights;
 
 use std::path::Path;
@@ -47,6 +48,10 @@ pub use inspect::{inspect, inspect_model, ModelReport, ModelSummary, ShardInfo};
 pub use legacy_v3::LegacyV3File;
 pub use safetensors::{SafeDType, SafeTensorsFile, SafeTensorsModel};
 pub use torch_bin::{TorchBinModel, TorchBinTensor, TorchShardFile};
+pub use vision::{
+    decode_data_url, decode_image, preprocess_minimax, resize_bicubic, MmprojConfig,
+    MmprojTensorLayout, PreparedImage, RgbImage, VisionError, VisionProjector, VisionSummary,
+};
 pub use weights::{HfWeights, WeightShardRef};
 
 /// Default materialization budget (16 GiB) for gathers such as MoE expert

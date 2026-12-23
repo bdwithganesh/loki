@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::common::{classify_engine_error, new_id};
+use crate::multimodal;
 use crate::openai::apply_common_sampling;
 use crate::state::{anthropic_error, AppState, RequestId};
 use crate::stream::{collect_generation, guarded_stream, spawn_generation, GenMessage};
@@ -149,10 +150,25 @@ fn extract_tool_result_content(value: Option<&Value>) -> Result<String, String> 
 }
 
 fn convert_anthropic_messages(req: &MessagesRequest) -> Result<Vec<ChatMessage>, String> {
+    let (messages, _) = convert_anthropic_messages_inner(req, false)?;
+    Ok(messages)
+}
+
+fn convert_anthropic_messages_multimodal(
+    req: &MessagesRequest,
+) -> Result<(Vec<ChatMessage>, Vec<Vec<u8>>), String> {
+    convert_anthropic_messages_inner(req, true)
+}
+
+fn convert_anthropic_messages_inner(
+    req: &MessagesRequest,
+    allow_images: bool,
+) -> Result<(Vec<ChatMessage>, Vec<Vec<u8>>), String> {
     if req.messages.is_empty() {
         return Err("'messages' must contain at least one message".to_string());
     }
     let mut out: Vec<ChatMessage> = Vec::new();
+    let mut images: Vec<Vec<u8>> = Vec::new();
     if let Some(system) = &req.system {
         let text = extract_text_blocks(system, "system")?;
         if !text.is_empty() {
@@ -208,9 +224,18 @@ fn convert_anthropic_messages(req: &MessagesRequest) -> Result<Vec<ChatMessage>,
                                     });
                                 }
                                 "image" => {
-                                    return Err(format!(
-                                        "messages[{idx}].content[{bi}]: image input is not supported by this build"
-                                    ))
+                                    if allow_images {
+                                        let ph = multimodal::anthropic_image_block(
+                                            block,
+                                            &format!("messages[{idx}].content[{bi}]"),
+                                            &mut images,
+                                        )?;
+                                        text.push_str(&ph);
+                                    } else {
+                                        return Err(format!(
+                                            "messages[{idx}].content[{bi}]: image input is not supported by this build"
+                                        ));
+                                    }
                                 }
                                 "" => {
                                     return Err(format!(
@@ -332,7 +357,8 @@ fn convert_anthropic_messages(req: &MessagesRequest) -> Result<Vec<ChatMessage>,
             }
         }
     }
-    Ok(out)
+    multimodal::validate_image_list(&images)?;
+    Ok((out, images))
 }
 
 fn convert_tools(tools: &Option<Vec<Value>>) -> Result<Option<Value>, String> {
@@ -419,10 +445,27 @@ struct AnthropicPrompt {
     prompt: String,
     prompt_ids: Vec<u32>,
     starts_in_reasoning: bool,
+    images: Vec<Vec<u8>>,
 }
 
 fn prepare_prompt(engine: &Engine, req: &MessagesRequest) -> Result<AnthropicPrompt, String> {
-    let mut messages = convert_anthropic_messages(req)?;
+    prepare_prompt_inner(engine, req, false)
+}
+
+fn prepare_prompt_mm(engine: &Engine, req: &MessagesRequest) -> Result<AnthropicPrompt, String> {
+    prepare_prompt_inner(engine, req, true)
+}
+
+fn prepare_prompt_inner(
+    engine: &Engine,
+    req: &MessagesRequest,
+    allow_images: bool,
+) -> Result<AnthropicPrompt, String> {
+    let (mut messages, images) = if allow_images {
+        convert_anthropic_messages_multimodal(req)?
+    } else {
+        (convert_anthropic_messages(req)?, Vec::new())
+    };
     let opts = build_anthropic_options(req)?;
     let mut prefill: Option<String> = None;
     if let Some(last) = messages.last() {
@@ -454,6 +497,7 @@ fn prepare_prompt(engine: &Engine, req: &MessagesRequest) -> Result<AnthropicPro
         prompt,
         prompt_ids,
         starts_in_reasoning,
+        images,
     })
 }
 
@@ -870,12 +914,17 @@ pub async fn messages(
             )
         }
     };
-    let prepared = match prepare_prompt(&engine, &req) {
+    let prepared = match prepare_prompt_mm(&engine, &req) {
         Ok(p) => p,
         Err(msg) => return anthropic_bad(msg, &rid),
     };
+    if !prepared.images.is_empty() {
+        if let Err(msg) = multimodal::ensure_vision_ready(&state) {
+            return anthropic_bad(msg, &rid);
+        }
+    }
     let capacity = engine.info().context_capacity;
-    if prepared.prompt_ids.len() > capacity {
+    if prepared.images.is_empty() && prepared.prompt_ids.len() > capacity {
         return engine_anthropic_error(
             &EngineError::ContextLengthExceeded {
                 needed: prepared.prompt_ids.len(),
@@ -900,7 +949,11 @@ pub async fn messages(
     let muse = crate::output::is_muse_architecture(arch.as_deref());
     let gen_req = GenerateRequest {
         prompt: prepared.prompt,
-        prompt_tokens: Some(prepared.prompt_ids.clone()),
+        prompt_tokens: if prepared.images.is_empty() {
+            Some(prepared.prompt_ids.clone())
+        } else {
+            None
+        },
         params,
         parse_reasoning: !muse,
         starts_in_reasoning: prepared.starts_in_reasoning && !muse,
@@ -910,7 +963,7 @@ pub async fn messages(
     };
     let permit = state.acquire_slot_permit().await;
     state.begin_request(&rid.0, prepared.prompt_ids.len()).await;
-    let (rx, guard) = spawn_generation(state.clone(), engine, gen_req, Some(permit));
+    let (rx, guard) = spawn_generation(state.clone(), engine, gen_req, prepared.images, Some(permit));
     if streaming {
         anthropic_sse_stream(
             rx,

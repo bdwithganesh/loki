@@ -639,6 +639,7 @@ fn forward_chunk(
     tokens: &[u32],
     start_pos: usize,
     need_logits: bool,
+    embeds: &[(usize, &[f32])],
 ) -> Result<(), EngineError> {
     let cfg = &model.cfg;
     let gguf = &model.gguf;
@@ -672,8 +673,13 @@ fn forward_chunk(
     }
 
     let work = (|| -> Result<(), EngineError> {
+        // Image rows replace the token embedding at their position.
         let mut x = Vec::with_capacity(t_len * hidden);
-        for &token in tokens {
+        for (i, &token) in tokens.iter().enumerate() {
+            if let Ok(e) = embeds.binary_search_by_key(&(start_pos + i), |&(p, _)| p) {
+                x.extend_from_slice(embeds[e].1);
+                continue;
+            }
             let row = gguf.tensor_row_f32("token_embd.weight", token as usize)?;
             if row.len() != hidden {
                 return Err(EngineError::Inference(format!(
@@ -799,6 +805,7 @@ impl MinimaxM3Runner {
             &[token],
             pos,
             true,
+            &[],
         )?;
         Ok(&self.logits)
     }
@@ -809,13 +816,39 @@ impl MinimaxM3Runner {
         start_pos: usize,
         need_last_logits: bool,
     ) -> Result<Option<Vec<f32>>, EngineError> {
+        self.prefill_batch_with_embeddings(tokens, start_pos, need_last_logits, &[])
+    }
+
+    /// Prompt prefill that replaces the token-embedding row at selected
+    /// absolute positions with externally computed embeddings (image tokens).
+    /// `embeds` must be sorted by absolute position; each embedding has
+    /// `n_embd` values.
+    pub fn prefill_batch_with_embeddings(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        need_last_logits: bool,
+        embeds: &[(usize, &[f32])],
+    ) -> Result<Option<Vec<f32>>, EngineError> {
         if start_pos != self.state.pos {
             return Err(EngineError::Inference(format!(
                 "minimaxm3 position mismatch: expected {start_pos}, runner is at {}",
                 self.state.pos
             )));
         }
+        for pair in embeds.windows(2) {
+            if pair[0].0 >= pair[1].0 {
+                return Err(EngineError::Inference(
+                    "minimaxm3 embedding overrides must have strictly ascending positions".into(),
+                ));
+            }
+        }
         if tokens.is_empty() {
+            if !embeds.is_empty() {
+                return Err(EngineError::Inference(
+                    "minimaxm3 embedding overrides provided for empty prefill".into(),
+                ));
+            }
             if need_last_logits {
                 return Err(EngineError::Inference(
                     "minimaxm3 prefill of zero tokens cannot produce logits".into(),
@@ -838,6 +871,20 @@ impl MinimaxM3Runner {
             }
             let _ = i;
         }
+        for &(pos, embed) in embeds {
+            if pos < start_pos || pos >= end {
+                return Err(EngineError::Inference(format!(
+                    "minimaxm3 embedding override position {pos} outside prefill {start_pos}..{end}"
+                )));
+            }
+            if embed.len() != self.model.config().n_embd {
+                return Err(EngineError::Inference(format!(
+                    "minimaxm3 embedding override at {pos} has {} values, expected {}",
+                    embed.len(),
+                    self.model.config().n_embd
+                )));
+            }
+        }
         let mut offset = 0usize;
         while offset < tokens.len() {
             let chunk_end = (offset + PREFILL_CHUNK).min(tokens.len());
@@ -850,6 +897,7 @@ impl MinimaxM3Runner {
                 &tokens[offset..chunk_end],
                 start_pos + offset,
                 want_logits,
+                embeds,
             ) {
                 let _ = self.state.truncate(start_pos);
                 self.state.pos = start_pos;

@@ -44,6 +44,7 @@ pub fn spawn_generation(
     state: AppState,
     engine: Engine,
     request: GenerateRequest,
+    images: Vec<Vec<u8>>,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> (mpsc::Receiver<GenMessage>, CancelGuard) {
     let cancel = Arc::new(AtomicBool::new(false));
@@ -53,15 +54,20 @@ pub fn spawn_generation(
 
     tokio::task::spawn_blocking(move || {
         let cancel_cb = Arc::clone(&cancel_task);
-        let result = catch_generation_panic(|| {
-            engine.generate(&request, Some(&cancel_task), |ev| match ev {
-                StreamEvent::Delta { .. } | StreamEvent::TokenLogprob(_) => {
-                    if tx_cb.blocking_send(GenMessage::Event(ev)).is_err() {
-                        cancel_cb.store(true, Ordering::Relaxed);
-                    }
+        let mut on_event = |ev: StreamEvent| match ev {
+            StreamEvent::Delta { .. } | StreamEvent::TokenLogprob(_) => {
+                if tx_cb.blocking_send(GenMessage::Event(ev)).is_err() {
+                    cancel_cb.store(true, Ordering::Relaxed);
                 }
-                StreamEvent::Done(_) => {}
-            })
+            }
+            StreamEvent::Done(_) => {}
+        };
+        let result = catch_generation_panic(|| {
+            if images.is_empty() {
+                engine.generate(&request, Some(&cancel_task), &mut on_event)
+            } else {
+                engine.generate_with_images(&request, &images, Some(&cancel_task), &mut on_event)
+            }
         });
         let summary = match &result {
             Ok(out) => Ok(out.clone()),

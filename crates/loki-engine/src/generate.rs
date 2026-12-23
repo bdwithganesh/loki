@@ -155,6 +155,9 @@ pub struct EngineOptions {
     /// Optional draft GGUF model used by `Auto` (when set) and `Draft` modes.
     /// Loaded on a CPU runner with its own KV cache.
     pub draft_model: Option<PathBuf>,
+    /// Optional multimodal-projection (`mmproj`) GGUF sidecar enabling image
+    /// input for supported architectures (currently `minimaxm31_sakura`).
+    pub mmproj: Option<PathBuf>,
     /// Maximum draft tokens proposed per speculative round (`1..=8`).
     pub draft_max: usize,
     /// Optional directory for automatic disk persistence of each slot's
@@ -236,6 +239,7 @@ impl Default for EngineOptions {
             vram_budget_mib: None,
             speculative: SpeculativeMode::default(),
             draft_model: None,
+            mmproj: None,
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             kv_page_dir: None,
@@ -1060,6 +1064,27 @@ impl RunnerBackend {
         }
     }
 
+    fn prefill_tokens_with_embeddings(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        need_last_logits: bool,
+        embeds: &[(usize, &[f32])],
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        if embeds.is_empty() {
+            return self.prefill_tokens(tokens, start_pos, need_last_logits);
+        }
+        match self {
+            RunnerBackend::MinimaxM3(r) => {
+                r.prefill_batch_with_embeddings(tokens, start_pos, need_last_logits, embeds)
+            }
+            _ => Err(EngineError::UnsupportedFeature(
+                "multimodal image embeddings are only supported by the minimaxm31_sakura vision path"
+                    .into(),
+            )),
+        }
+    }
+
     fn prefill_tokens(
         &mut self,
         tokens: &[u32],
@@ -1629,6 +1654,10 @@ pub struct ModelInfo {
     /// bandwidth roofline estimates. `None` only if planning was unavailable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offload: Option<TierPlan>,
+    /// Loaded multimodal vision tower summary when `--mmproj`/`LOKI_MMPROJ`
+    /// was supplied. `None` for text-only sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<loki_formats::VisionSummary>,
 }
 
 struct SlotPool {
@@ -2283,6 +2312,8 @@ struct Inner {
     moe_shared: Option<Arc<crate::gpu::GpuShared>>,
     /// Shared host-RAM/disk routed-expert tier, if enabled.
     offload_tier: Option<Arc<crate::expert_tier::ExpertTier>>,
+    /// Loaded multimodal vision runtime (`--mmproj`), if any.
+    vision: Option<crate::vision::VisionRuntime>,
 }
 
 /// Thread-safe handle to a loaded model. Generation requests are serialized.
@@ -4549,6 +4580,9 @@ struct SlotGuard<'a> {
     runner: Option<MutexGuard<'a, RunnerBackend>>,
     cached: Vec<u32>,
     kv_tokens: Vec<u32>,
+    /// Image-conditioned KV state must never be reused by token-id prefix
+    /// matching; its slot cache entry is cleared on release.
+    uncacheable: bool,
 }
 
 impl<'a> SlotGuard<'a> {
@@ -4561,7 +4595,11 @@ impl<'a> SlotGuard<'a> {
 
 impl Drop for SlotGuard<'_> {
     fn drop(&mut self) {
-        let tokens = std::mem::take(&mut self.kv_tokens);
+        let tokens = if self.uncacheable {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.kv_tokens)
+        };
         let mut runner = self.runner.take();
         let mut async_queued = false;
         let mut sync_persist = false;
@@ -5200,6 +5238,7 @@ fn acquire_slot<'a>(inner: &'a Inner, prompt_ids: &[u32]) -> SlotGuard<'a> {
                 runner: Some(runner),
                 cached,
                 kv_tokens: Vec::new(),
+                uncacheable: false,
             };
         }
         #[cfg(test)]
@@ -6044,6 +6083,22 @@ impl Engine {
             ModelKind::SentencePiece => "llama",
         }
         .to_string();
+        let vision_runtime = if let Some(mmproj_path) = options.mmproj.as_deref() {
+            if !minimaxm3 {
+                return Err(EngineError::UnsupportedFeature(format!(
+                    "vision: --mmproj/LOKI_MMPROJ image input is supported only for the minimaxm31_sakura architecture in this build (got '{}')",
+                    config.arch
+                )));
+            }
+            Some(crate::vision::VisionRuntime::open(
+                mmproj_path,
+                config.n_embd,
+                &tokenizer,
+            )?)
+        } else {
+            None
+        };
+        let vision_summary = vision_runtime.as_ref().map(|v| v.summary().clone());
         let info = ModelInfo {
             name: config.name.clone(),
             architecture: config.arch.clone(),
@@ -6099,6 +6154,7 @@ impl Engine {
             format: format_label,
             warnings,
             offload: offload_plan.clone(),
+            vision: vision_summary,
         };
         let slots: Vec<Arc<Mutex<RunnerBackend>>> = runners
             .into_iter()
@@ -6212,6 +6268,7 @@ impl Engine {
             #[cfg(feature = "gpu")]
             moe_shared,
             offload_tier,
+            vision: vision_runtime,
         };
         let engine = Self {
             inner: Arc::new(inner),
@@ -6844,11 +6901,80 @@ impl Engine {
         self.generate(req, None, |_| {})
     }
 
+    /// Whether a multimodal `mmproj` vision tower is loaded.
+    pub fn has_vision(&self) -> bool {
+        self.inner.vision.is_some()
+    }
+
+    /// Summary of the loaded vision tower, if any.
+    pub fn vision_summary(&self) -> Option<&loki_formats::VisionSummary> {
+        self.inner.vision.as_ref().map(|v| v.summary())
+    }
+
+    /// Non-streaming multimodal generation: `images` are raw encoded PNG/JPEG
+    /// byte buffers in the same order as the `U+FFFC` placeholders in
+    /// `req.prompt`.
+    pub fn generate_text_with_images(
+        &self,
+        req: &GenerateRequest,
+        images: &[Vec<u8>],
+    ) -> Result<GenerationOutput, EngineError> {
+        self.generate_with_images(req, images, None, |_| {})
+    }
+
+    /// Generate with image inputs. Requires a loaded `mmproj` vision tower
+    /// (`EngineOptions::mmproj`), a text prompt containing one `U+FFFC` image
+    /// placeholder per image, and `prompt_tokens == None`.
+    pub fn generate_with_images<F>(
+        &self,
+        req: &GenerateRequest,
+        images: &[Vec<u8>],
+        cancel: Option<&AtomicBool>,
+        on_event: F,
+    ) -> Result<GenerationOutput, EngineError>
+    where
+        F: FnMut(StreamEvent),
+    {
+        if images.is_empty() && !req.prompt.contains(crate::vision::IMAGE_PLACEHOLDER) {
+            return self.generate_impl(req, None, cancel, on_event);
+        }
+        let runtime = self.inner.vision.as_ref().ok_or_else(|| {
+            EngineError::UnsupportedFeature(
+                "image input requires a multimodal projector: pass --mmproj PATH (or set LOKI_MMPROJ)"
+                    .into(),
+            )
+        })?;
+        if req.prompt_tokens.is_some() {
+            return Err(EngineError::UnsupportedFeature(
+                "image requests require prompt text with U+FFFC placeholders; prompt_tokens is not supported with images"
+                    .into(),
+            ));
+        }
+        let batch = runtime.prepare_images(images)?;
+        let expanded = runtime.expand_prompt(&req.prompt, &batch.token_counts)?;
+        let mut expanded_req = req.clone();
+        expanded_req.prompt = expanded;
+        self.generate_impl(&expanded_req, Some(&batch), cancel, on_event)
+    }
+
     /// Run a full completion: prefill the prompt, then decode until a stop
     /// condition, the token budget, the KV-cache limit or cancellation.
     pub fn generate<F>(
         &self,
         req: &GenerateRequest,
+        cancel: Option<&AtomicBool>,
+        on_event: F,
+    ) -> Result<GenerationOutput, EngineError>
+    where
+        F: FnMut(StreamEvent),
+    {
+        self.generate_impl(req, None, cancel, on_event)
+    }
+
+    fn generate_impl<F>(
+        &self,
+        req: &GenerateRequest,
+        vision: Option<&crate::vision::PreparedVisionBatch>,
         cancel: Option<&AtomicBool>,
         mut on_event: F,
     ) -> Result<GenerationOutput, EngineError>
@@ -6885,6 +7011,10 @@ impl Engine {
                 capacity,
             });
         }
+        let vision_positions = match vision {
+            Some(batch) => Some(batch.image_positions(&prompt_ids)?),
+            None => None,
+        };
 
         let limit = if req.params.max_tokens == 0 {
             usize::MAX
@@ -6916,6 +7046,11 @@ impl Engine {
             && is_plain_greedy(&req.params);
 
         let mut slot = acquire_slot(inner, &prompt_ids);
+        if vision.is_some() {
+            // Image-conditioned KV state depends on the embeddings, not just
+            // the token ids: never reuse or advertise it for prefix caching.
+            slot.uncacheable = true;
+        }
         let mut look = (inner.speculative != SpeculativeMode::Off
             && slot.runner_mut().supports_lookahead())
         .then(|| Lookahead::new(inner.draft_max, !greedy_only));
@@ -6926,7 +7061,11 @@ impl Engine {
         };
         let runner_pos = slot.runner_mut().position();
         let mut reused = 0usize;
-        if inner.prompt_cache && !slot.cached.is_empty() && slot.cached.len() == runner_pos {
+        if inner.prompt_cache
+            && vision.is_none()
+            && !slot.cached.is_empty()
+            && slot.cached.len() == runner_pos
+        {
             let lcp = common_prefix_len(&slot.cached, &prompt_ids);
             reused = lcp.min(prompt_ids.len().saturating_sub(1));
         }
@@ -6964,7 +7103,31 @@ impl Engine {
             cancelled = true;
         } else {
             let tail = &prompt_ids[reused..];
-            let last = slot.runner_mut().prefill_tokens(tail, reused, true)?;
+            let mut embed_pairs: Vec<(usize, &[f32])> = Vec::new();
+            if let (Some(batch), Some(positions)) = (vision, vision_positions.as_ref()) {
+                if batch.text_hidden != inner.config.n_embd {
+                    return Err(EngineError::Inference(format!(
+                        "vision: embedding width {} does not match text hidden size {}",
+                        batch.text_hidden, inner.config.n_embd
+                    )));
+                }
+                for (row, &pos) in positions.iter().enumerate() {
+                    if pos < reused || pos >= prompt_ids.len() {
+                        return Err(EngineError::Inference(format!(
+                            "vision: image token position {pos} outside prefill tail {reused}..{}",
+                            prompt_ids.len()
+                        )));
+                    }
+                    let start = row * batch.text_hidden;
+                    embed_pairs.push((pos, &batch.embeddings[start..start + batch.text_hidden]));
+                }
+            }
+            let last = slot.runner_mut().prefill_tokens_with_embeddings(
+                tail,
+                reused,
+                true,
+                &embed_pairs,
+            )?;
             slot.kv_tokens.extend_from_slice(tail);
             if is_cancelled() {
                 cancelled = true;
@@ -7880,6 +8043,7 @@ mod tests {
                 vram_budget_mib: None,
                 speculative,
                 draft_model: None,
+                mmproj: None,
                 draft_max: DEFAULT_DRAFT_MAX,
                 prompt_cache_dir,
                 kv_page_dir: None,
@@ -10278,6 +10442,7 @@ mod tests {
             vram_budget_mib: None,
             speculative: SpeculativeMode::Off,
             draft_model: None,
+            mmproj: None,
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: Some(cache_dir.clone()),
             kv_page_dir: None,
@@ -11357,6 +11522,7 @@ mod tests {
                 vram_budget_mib: None,
                 speculative: SpeculativeMode::Off,
                 draft_model: None,
+                mmproj: None,
                 draft_max: DEFAULT_DRAFT_MAX,
                 prompt_cache_dir: None,
                 kv_page_dir: Some(page_dir.clone()),
@@ -11410,6 +11576,7 @@ mod tests {
             vram_budget_mib: None,
             speculative: SpeculativeMode::Off,
             draft_model: None,
+            mmproj: None,
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: Some(auto_dir.clone()),
             kv_page_dir: Some(page_dir),
@@ -11535,6 +11702,7 @@ mod tests {
             vram_budget_mib: None,
             speculative: SpeculativeMode::Off,
             draft_model: None,
+            mmproj: None,
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             kv_page_dir: Some(page_dir.clone()),
@@ -11578,6 +11746,7 @@ mod tests {
             vram_budget_mib: None,
             speculative: SpeculativeMode::Off,
             draft_model: None,
+            mmproj: None,
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             kv_page_dir: Some(page_dir),
@@ -11625,6 +11794,7 @@ mod tests {
             vram_budget_mib: None,
             speculative: SpeculativeMode::Off,
             draft_model: None,
+            mmproj: None,
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             kv_page_dir: None,
