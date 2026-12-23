@@ -1821,7 +1821,7 @@ fn quant_shader_source() -> String {
     const SOURCE: &str = include_str!("../shaders/qwen4_quant.wgsl");
     let mut sections = SOURCE.split("// ==== ").map(|part| {
         // Every section after the common part starts with the rest of its title.
-        part.split_once(" ====\n").map_or(part, |(_, body)| body)
+        part.split_once(" ====").map_or(part, |(_, body)| body)
     });
     let mut section = || {
         sections
