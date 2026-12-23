@@ -1566,6 +1566,199 @@ pub fn reconcile_plan_with_backend(
     out
 }
 
+/// Host-RAM expert cache budget split reported for a prefix-hybrid / full-GPU /
+/// CPU backend. `total_bytes` is the shared host-cache budget; `gpu_bytes` is
+/// the GPU host tier share and `cpu_tail_bytes` is the CPU tail share.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrefixHostCacheBudget {
+    pub total_bytes: u64,
+    pub gpu_bytes: u64,
+    pub cpu_tail_bytes: u64,
+}
+
+fn active_expert_bytes(geom: &TierGeometry, gpu_format: bool) -> Vec<u64> {
+    let non_expert = if gpu_format {
+        geom.layer_non_expert_gpu_bytes()
+    } else {
+        geom.layer_non_expert_bytes.clone()
+    };
+    let active = if gpu_format {
+        geom.active_gpu_layer_weights()
+    } else {
+        geom.active_layer_weights()
+    };
+    active
+        .into_iter()
+        .zip(non_expert)
+        .map(|(total, non)| total.saturating_sub(non))
+        .collect()
+}
+
+/// Reconcile a prefix-hybrid (GPU layers `0..k`, CPU tail `k..n_layer` plus
+/// CPU output head) backend with its actual GPU layer count, actual VRAM expert
+/// pool/upload-ring residency and actual host-RAM cache split. Unlike
+/// [`reconcile_plan_with_backend`] (designed for the standard suffix convention
+/// where the last `k` layers and output head run on the GPU), this function is
+/// prefix-aware and accounts for the GPU host tier, the CPU-tail expert cache,
+/// the actual VRAM budget passed through `plan`, and `pcie_transfer` bytes for
+/// VRAM resident-expert misses.
+pub fn reconcile_prefix_plan_with_backend(
+    geom: &TierGeometry,
+    plan: &TierPlan,
+    actual_gpu_layers: usize,
+    moe_residency: Option<MoeGpuResidency>,
+    host_cache: PrefixHostCacheBudget,
+) -> TierPlan {
+    let k = actual_gpu_layers.min(geom.n_layer);
+    let full_gpu = k == geom.n_layer;
+    let cpu_only = k == 0;
+    let mut notes = plan.notes.clone();
+
+    let (effective_gpu_host_bytes, effective_cpu_host_bytes) = if cpu_only {
+        (0, host_cache.total_bytes)
+    } else if full_gpu {
+        (host_cache.total_bytes, 0)
+    } else {
+        (host_cache.gpu_bytes, host_cache.cpu_tail_bytes)
+    };
+    let resolved_mode = if cpu_only {
+        OffloadMode::Cpu
+    } else if full_gpu {
+        OffloadMode::Gpu
+    } else if host_cache.total_bytes > 0 {
+        OffloadMode::GpuRam
+    } else {
+        OffloadMode::CpuGpu
+    };
+
+    let mut vram_active = 0u64;
+    let mut ram_active = 0u64;
+    let mut stream_active = 0u64;
+    let mut pcie_transfer = 0u64;
+    let mut vram_resident = 0u64;
+    let mut ram_resident = 0u64;
+    let mut moe_cache_bytes = 0u64;
+    let mut moe_ring_bytes = 0u64;
+
+    // GPU prefix (layers 0..k, plus output head only for full GPU).
+    if k > 0 {
+        let non_expert_gpu = geom.layer_non_expert_gpu_bytes();
+        let active_gpu = geom.active_gpu_layer_weights();
+        let active_total_layers: u64 = active_gpu.iter().take(k).sum();
+        let gpu_non_expert_active: u64 = non_expert_gpu.iter().take(k).sum();
+        let gpu_expert_active = active_total_layers.saturating_sub(gpu_non_expert_active);
+        let gpu_expert_total: u64 = geom.layer_expert_gpu_bytes.iter().take(k).sum();
+        let gpu_expert_source_total: u64 = geom.layer_expert_bytes.iter().take(k).sum();
+        let residency = moe_residency.unwrap_or_default();
+        let pool = if gpu_expert_total > 0 {
+            residency.pool_bytes
+        } else {
+            0
+        };
+        let ring = if gpu_expert_total > 0 || geom.is_moe() {
+            residency.upload_ring_bytes
+        } else {
+            0
+        };
+        let gpu_pool_frac = expert_resident_fraction(gpu_expert_total, pool);
+        let gpu_hot_active = (gpu_expert_active as f64 * gpu_pool_frac).floor() as u64;
+        let gpu_missed_active = gpu_expert_active.saturating_sub(gpu_hot_active);
+        // GPU active experts missing the VRAM cache are staged from the host
+        // tier (or mmap) over PCIe. Attribute the host-tier fraction to RAM
+        // active bytes and the remainder to streamed bytes.
+        let gpu_host_resident = effective_gpu_host_bytes.min(gpu_expert_source_total);
+        let gpu_host_frac = expert_resident_fraction(gpu_expert_source_total, gpu_host_resident);
+        let gpu_ram_active = (gpu_missed_active as f64 * gpu_host_frac).floor() as u64;
+        let gpu_stream_active = gpu_missed_active.saturating_sub(gpu_ram_active);
+        pcie_transfer = gpu_missed_active;
+
+        let gpu_non_expert_resident: u64 = non_expert_gpu.iter().take(k).sum();
+        let gpu_head_resident = if full_gpu { geom.gpu_head_bytes } else { 0 };
+        let vram_weights = gpu_non_expert_resident.saturating_add(gpu_head_resident);
+        vram_resident = vram_weights.saturating_add(pool).saturating_add(ring);
+        vram_active = gpu_non_expert_active
+            .saturating_add(gpu_hot_active)
+            .saturating_add(gpu_head_resident);
+        ram_active = ram_active.saturating_add(gpu_ram_active);
+        stream_active = stream_active.saturating_add(gpu_stream_active);
+        moe_cache_bytes = pool;
+        moe_ring_bytes = ring;
+        ram_resident = ram_resident.saturating_add(gpu_host_resident);
+        notes.push(format!(
+            "GPU prefix layers 0..{k}: {} dense/non-expert resident ({} active/token), {} VRAM expert cache pool + {} upload ring{}",
+            mib(vram_weights),
+            mib(gpu_non_expert_active),
+            mib(pool),
+            mib(ring),
+            if gpu_expert_total > 0 {
+                format!(
+                    ", routed-expert VRAM cache covers {:.1}% ({:.1} MiB/token active hit, {:.1} MiB/token PCIe misses)",
+                    gpu_pool_frac * 100.0,
+                    gpu_hot_active as f64 / MIB as f64,
+                    gpu_missed_active as f64 / MIB as f64
+                )
+            } else {
+                String::new()
+            }
+        ));
+    }
+
+    // CPU layers k..n_layer (and CPU output head when not full GPU).
+    if k < geom.n_layer {
+        let non_expert_cpu = &geom.layer_non_expert_bytes;
+        let active_expert_source = active_expert_bytes(geom, false);
+        let cpu_non_expert_active: u64 = non_expert_cpu.iter().skip(k).sum();
+        let cpu_expert_active: u64 = active_expert_source.iter().skip(k).sum();
+        let cpu_tail_expert_total: u64 = geom.layer_expert_bytes.iter().skip(k).sum();
+        let cpu_host_resident = effective_cpu_host_bytes.min(cpu_tail_expert_total);
+        let cpu_host_frac = expert_resident_fraction(cpu_tail_expert_total, cpu_host_resident);
+        let cpu_ram_active = (cpu_expert_active as f64 * cpu_host_frac).floor() as u64;
+        let cpu_stream_active = cpu_non_expert_active
+            .saturating_add(cpu_expert_active.saturating_sub(cpu_ram_active))
+            .saturating_add(geom.head_bytes);
+        ram_active = ram_active.saturating_add(cpu_ram_active);
+        stream_active = stream_active.saturating_add(cpu_stream_active);
+        ram_resident = ram_resident.saturating_add(cpu_host_resident);
+        let mode_name = if cpu_only { "CPU" } else { "CPU tail" };
+        notes.push(format!(
+            "{mode_name} layers {k}..{}: {} non-expert active/token + {} output-head active streamed from mmap/OS page cache + {:.1} MiB/token CPU-tail routed experts ({} host RAM cache covers {:.1}% of {} tail expert bytes; {} active/token)",
+            geom.n_layer,
+            mib(cpu_non_expert_active),
+            mib(geom.head_bytes),
+            cpu_expert_active as f64 / MIB as f64,
+            mib(cpu_host_resident),
+            cpu_host_frac * 100.0,
+            mib(cpu_tail_expert_total),
+            mib(cpu_ram_active),
+        ));
+    }
+
+    let active_bytes = vram_active
+        .saturating_add(ram_active)
+        .saturating_add(stream_active);
+    let mut out = plan.clone();
+    out.resolved_mode = resolved_mode;
+    out.n_gpu_layers = k;
+    out.active_bytes_per_token = active_bytes;
+    out.total_weight_bytes = geom.total_weight_bytes();
+    out.ram_budget_bytes = host_cache.total_bytes;
+    out.vram_active_bytes = vram_active;
+    out.ram_active_bytes = ram_active;
+    out.stream_active_bytes = stream_active;
+    out.pcie_transfer_bytes = pcie_transfer;
+    out.vram_resident_bytes = vram_resident;
+    out.ram_resident_bytes = ram_resident;
+    out.disk_pack_bytes = 0;
+    out.staging_bytes = 0;
+    out.prefetch_slots = 0;
+    out.moe_expert_cache_bytes = moe_cache_bytes;
+    out.moe_upload_ring_bytes = moe_ring_bytes;
+    out.executed = true;
+    out.estimate = roofline(&out, vram_active, ram_active, stream_active, pcie_transfer);
+    out.notes = notes;
+    out
+}
+
 fn active_gpu_for_layers(geom: &TierGeometry, gpu_layers: usize) -> u64 {
     active_gpu_suffix_and_head(geom, gpu_layers)
 }

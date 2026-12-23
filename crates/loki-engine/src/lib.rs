@@ -53,7 +53,9 @@ pub use config::{
     kv_cache_bytes, Device, GpuLayers, GpuWeightFormat, KvCacheType, ModelConfig, MoeExpertFormat,
     MoeFastPath, RopeScaling, SUPPORTED_ARCHITECTURES,
 };
-pub use deepseek_v41::{DeepSeekV41Config, DeepSeekV41Runner, DeepSeekV41Summary, EngramTable};
+pub use deepseek_v41::{
+    DeepSeekV41Config, DeepSeekV41GpuSummary, DeepSeekV41Runner, DeepSeekV41Summary, EngramTable,
+};
 pub use disk_stream::{
     write_record_file, DiskStreamError, PrefetchRing, PrefetchStats, PrefetchedRecord, RecordStore,
     RecordStoreInfo, MAX_PREFETCH_SLOTS, MIN_PREFETCH_SLOTS,

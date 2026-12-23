@@ -284,6 +284,73 @@ pub struct Glm5NextSummary {
     pub indexer_kpool: usize,
     pub hyper_connection_streams: usize,
     pub context_length: usize,
+    /// Present when the wgpu GPU/hybrid runner is active; absent for the CPU
+    /// runner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<Glm5NextGpuLayout>,
+}
+
+/// GPU/hybrid placement and memory layout reported in `ModelInfo.glm5_next.gpu`
+/// when the wgpu backend is active.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Glm5NextGpuLayout {
+    /// `"gpu"` (all 45 text layers on GPU) or `"hybrid"` (GPU prefix + CPU tail).
+    pub backend: String,
+    pub adapter: String,
+    pub device_type: String,
+    pub api: String,
+    /// Text layers executed on the GPU (layers `0..gpu_layers`).
+    pub gpu_layers: usize,
+    /// Text layers executed on the CPU tail (`gpu_layers..text_layers`).
+    pub cpu_layers: usize,
+    /// Engine slots sharing dense weights/expert caches; each slot owns its
+    /// own GPU state/scratch buffers.
+    pub slots: usize,
+    /// Raw dense (non-routed-expert) weight bytes resident in VRAM for the GPU
+    /// layer prefix (plus embedding and, for full GPU, output head).
+    pub dense_vram_bytes: u64,
+    /// Small f32 auxiliary table bytes (norms, biases, conv taps, router
+    /// biases, indexer APE) resident in VRAM.
+    pub aux_vram_bytes: u64,
+    /// GPU state bytes per slot (KDA conv+delta state and MLA latent/indexer
+    /// state for the GPU layers at `configured_capacity`).
+    pub state_vram_bytes_per_slot: u64,
+    /// CPU-tail state bytes per slot for hybrid runs (0 for full GPU).
+    pub cpu_state_bytes_per_slot: u64,
+    /// Activation/logits scratch arena bytes per slot.
+    pub scratch_vram_bytes_per_slot: u64,
+    /// Active routed-expert staging buffer bytes per slot (top-8 expert slots;
+    /// 0 when no MoE layer is on the GPU).
+    pub active_expert_bytes_per_slot: u64,
+    /// Routed-expert VRAM LRU cache slots (0 when caching is disabled or no
+    /// MoE layer is on the GPU).
+    pub expert_cache_slots: usize,
+    /// Uniform routed-expert slot bytes (gate + up + down for the largest GPU
+    /// MoE layer).
+    pub expert_cache_slot_bytes: u64,
+    /// Exact allocated VRAM expert-cache bytes (`slots * slot_bytes`).
+    pub expert_cache_bytes: u64,
+    pub expert_cache_shards: u32,
+    /// Total routed-expert tensor bytes in the GPU layer prefix (host mmap /
+    /// NVMe-backed on cache misses).
+    pub routed_expert_bytes_total: u64,
+    /// Host-RAM packed-expert LRU cache capacity in slots (0 = disabled).
+    #[serde(default)]
+    pub host_expert_cache_slots: usize,
+    /// Host-RAM cache bytes budgeted as `slots * slot_bytes`.
+    #[serde(default)]
+    pub host_expert_cache_bytes: u64,
+    pub host_expert_cache_slot_bytes: u64,
+    /// Effective `--vram-budget-mib` value used for validation.
+    pub vram_budget_mib: u64,
+    /// Context capacity these per-slot sizes were validated for.
+    pub configured_capacity: usize,
+    /// Threaded host-cache read-ahead enabled.
+    pub prefetch: bool,
+    /// Operations executed on the GPU (honest coverage list).
+    pub gpu_ops: Vec<String>,
+    /// Operations kept on the CPU (host orchestration / hybrid tail).
+    pub cpu_ops: Vec<String>,
 }
 
 /// Architecture metadata keys required by the strict checkpoint validator.
@@ -913,6 +980,7 @@ impl Glm5NextConfig {
             indexer_kpool: self.indexer.kpool,
             hyper_connection_streams: HC_COUNT,
             context_length: self.context_length,
+            gpu: None,
         }
     }
 

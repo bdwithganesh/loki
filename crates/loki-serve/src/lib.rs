@@ -940,6 +940,326 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    fn write_tiny_muse_serve_model(path: &std::path::Path) {
+        use loki_gguf::{GgmlType, GgufBuilder, Value};
+        const N_VOCAB: usize = 32;
+        const E: usize = 32;
+        const FF: usize = 48;
+        const N_LAYER: usize = 2;
+        const N_HEAD: usize = 4;
+        const N_HEAD_KV: usize = 2;
+        const HEAD_DIM: usize = 8;
+        let q_dim = N_HEAD * HEAD_DIM;
+        let kv_dim = N_HEAD_KV * HEAD_DIM;
+        let vals = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    let v = ((i * 17 + seed * 31 + 5) % 29) as f32 - 14.0;
+                    v * 0.005
+                })
+                .collect()
+        };
+        let add = |b: &mut GgufBuilder, name: &str, dims: &[u64], values: Vec<f32>| {
+            b.add_f32_tensor(name, dims, GgmlType::F32, &values)
+                .unwrap();
+        };
+        let mut b = GgufBuilder::new();
+        b.add_metadata("general.architecture", Value::String("muse-glimmer".into()));
+        b.add_metadata("general.type", Value::String("model".into()));
+        b.add_metadata("general.name", Value::String("tiny-muse-serve".into()));
+        b.add_metadata("general.file_type", Value::U32(0));
+        b.add_metadata("general.quantization_version", Value::U32(2));
+        b.add_metadata("muse-glimmer.block_count", Value::U32(N_LAYER as u32));
+        b.add_metadata("muse-glimmer.context_length", Value::U32(64));
+        b.add_metadata("muse-glimmer.embedding_length", Value::U32(E as u32));
+        b.add_metadata("muse-glimmer.feed_forward_length", Value::U32(FF as u32));
+        b.add_metadata(
+            "muse-glimmer.attention.head_count",
+            Value::U32(N_HEAD as u32),
+        );
+        b.add_metadata(
+            "muse-glimmer.attention.head_count_kv",
+            Value::U32(N_HEAD_KV as u32),
+        );
+        b.add_metadata(
+            "muse-glimmer.attention.key_length",
+            Value::U32(HEAD_DIM as u32),
+        );
+        b.add_metadata(
+            "muse-glimmer.attention.value_length",
+            Value::U32(HEAD_DIM as u32),
+        );
+        b.add_metadata(
+            "muse-glimmer.attention.layer_norm_rms_epsilon",
+            Value::F32(1e-5),
+        );
+        b.add_metadata("muse-glimmer.attention.sliding_window", Value::U32(4));
+        b.add_metadata(
+            "muse-glimmer.attention.sliding_window_pattern",
+            Value::Array {
+                ty: 7,
+                values: vec![Value::Bool(true), Value::Bool(false)],
+            },
+        );
+        b.add_metadata("muse-glimmer.rope.freq_base", Value::F32(500_000.0));
+        b.add_metadata("muse-glimmer.final_logit_softcapping", Value::F32(20.0));
+        b.add_metadata("muse-glimmer.logit_scale", Value::F32(0.196_116_13));
+        b.add_metadata("tokenizer.ggml.model", Value::String("gpt2".into()));
+        b.add_metadata("tokenizer.ggml.pre", Value::String("llama4".into()));
+        let tokens: Vec<Value> = (0..N_VOCAB)
+            .map(|i| Value::String(format!("tok{i}")))
+            .collect();
+        b.add_metadata(
+            "tokenizer.ggml.tokens",
+            Value::Array {
+                ty: 8,
+                values: tokens,
+            },
+        );
+        b.add_metadata(
+            "tokenizer.ggml.token_type",
+            Value::Array {
+                ty: 5,
+                values: (0..N_VOCAB).map(|_| Value::I32(1)).collect(),
+            },
+        );
+        b.add_metadata(
+            "tokenizer.ggml.merges",
+            Value::Array {
+                ty: 8,
+                values: Vec::new(),
+            },
+        );
+        add(
+            &mut b,
+            "token_embd.weight",
+            &[E as u64, N_VOCAB as u64],
+            vals(E * N_VOCAB, 1),
+        );
+        add(&mut b, "output_norm.weight", &[E as u64], vec![1.0; E]);
+        add(
+            &mut b,
+            "output.weight",
+            &[E as u64, N_VOCAB as u64],
+            vals(E * N_VOCAB, 2),
+        );
+        for l in 0..N_LAYER {
+            let p = |s: &str| format!("blk.{l}.{s}");
+            let lv = |n: usize, seed: usize| vals(n, seed + l * 37);
+            add(&mut b, &p("attn_norm.weight"), &[E as u64], vec![1.0; E]);
+            add(
+                &mut b,
+                &p("post_attention_norm.weight"),
+                &[E as u64],
+                vec![1.0; E],
+            );
+            add(&mut b, &p("ffn_norm.weight"), &[E as u64], vec![1.0; E]);
+            add(
+                &mut b,
+                &p("post_ffw_norm.weight"),
+                &[E as u64],
+                vec![1.0; E],
+            );
+            add(
+                &mut b,
+                &p("attn_q_norm.weight"),
+                &[HEAD_DIM as u64],
+                vec![3.87; HEAD_DIM],
+            );
+            add(
+                &mut b,
+                &p("attn_k_norm.weight"),
+                &[HEAD_DIM as u64],
+                vec![1.0; HEAD_DIM],
+            );
+            add(
+                &mut b,
+                &p("attn_q.weight"),
+                &[E as u64, q_dim as u64],
+                lv(E * q_dim, 3),
+            );
+            add(
+                &mut b,
+                &p("attn_k.weight"),
+                &[E as u64, kv_dim as u64],
+                lv(E * kv_dim, 4),
+            );
+            add(
+                &mut b,
+                &p("attn_v.weight"),
+                &[E as u64, kv_dim as u64],
+                lv(E * kv_dim, 5),
+            );
+            add(
+                &mut b,
+                &p("attn_output.weight"),
+                &[q_dim as u64, E as u64],
+                lv(q_dim * E, 6),
+            );
+            add(
+                &mut b,
+                &p("attn_gate.weight"),
+                &[E as u64, q_dim as u64],
+                lv(E * q_dim, 10),
+            );
+            add(
+                &mut b,
+                &p("ffn_gate.weight"),
+                &[E as u64, FF as u64],
+                lv(E * FF, 7),
+            );
+            add(
+                &mut b,
+                &p("ffn_up.weight"),
+                &[E as u64, FF as u64],
+                lv(E * FF, 8),
+            );
+            add(
+                &mut b,
+                &p("ffn_down.weight"),
+                &[FF as u64, E as u64],
+                lv(FF * E, 9),
+            );
+        }
+        let bytes = b.build().unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[tokio::test]
+    async fn props_reports_muse_glimmer_summary_and_gpu_layout() {
+        use loki_engine::{
+            Device, Engine, EngineOptions, GpuLayers, GpuWeightFormat, KvCacheType, SpeculativeMode,
+        };
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "loki-serve-muse-props-{}-{}",
+            std::process::id(),
+            n
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let model = root.join("tiny-muse.gguf");
+        write_tiny_muse_serve_model(&model);
+        let cpu_options = EngineOptions {
+            context_size: Some(32),
+            device: Device::Cpu,
+            max_slots: 1,
+            prompt_cache: false,
+            gpu_weights: GpuWeightFormat::F16,
+            gpu_layers: GpuLayers::Fixed(0),
+            kv_type: KvCacheType::F16,
+            vram_budget_mib: None,
+            speculative: SpeculativeMode::Off,
+            draft_model: None,
+            draft_max: loki_engine::DEFAULT_DRAFT_MAX,
+            prompt_cache_dir: None,
+            kv_page_dir: None,
+            kv_pool_mib: None,
+            kv_page_kib: None,
+            moe_expert_cache_mib: None,
+            host_expert_cache_mib: None,
+            mimo2_prefill_chunk: None,
+            moe_expert_format: loki_engine::MoeExpertFormat::Auto,
+            moe_fast_path: loki_engine::MoeFastPath::Auto,
+            max_materialize_bytes: None,
+            ..EngineOptions::default()
+        };
+        let cpu_engine = Engine::load(&model, cpu_options).unwrap();
+        let cpu_state = AppState::new(ServerConfig {
+            deepseek: Default::default(),
+            gpu_layers: GpuLayers::Fixed(0),
+            ..config_for_test(&model, Device::Cpu)
+        });
+        cpu_state.set_engine(cpu_engine);
+        let app = router(cpu_state.clone());
+        let (status, _, body) = call(
+            &app,
+            Request::builder()
+                .uri("/props")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["muse_glimmer"]["hidden_size"], 32);
+        assert_eq!(v["muse_glimmer"]["layers"], 2);
+        assert_eq!(v["muse_glimmer"]["sliding_layers"], 1);
+        assert_eq!(v["muse_glimmer"]["full_attention_layers"], 1);
+        assert!(v["muse_glimmer"].get("gpu").is_none());
+        assert_eq!(v["kv_type"], "f32");
+        drop(app);
+        drop(cpu_state);
+
+        let child_options = EngineOptions {
+            context_size: Some(32),
+            device: Device::Gpu,
+            max_slots: 1,
+            prompt_cache: false,
+            gpu_weights: GpuWeightFormat::F16,
+            gpu_layers: GpuLayers::Fixed(1),
+            kv_type: KvCacheType::F16,
+            vram_budget_mib: None,
+            speculative: SpeculativeMode::Off,
+            draft_model: None,
+            draft_max: loki_engine::DEFAULT_DRAFT_MAX,
+            prompt_cache_dir: None,
+            kv_page_dir: None,
+            kv_pool_mib: None,
+            kv_page_kib: None,
+            moe_expert_cache_mib: None,
+            host_expert_cache_mib: None,
+            mimo2_prefill_chunk: None,
+            moe_expert_format: loki_engine::MoeExpertFormat::Auto,
+            moe_fast_path: loki_engine::MoeFastPath::Auto,
+            max_materialize_bytes: None,
+            ..EngineOptions::default()
+        };
+        match Engine::load(&model, child_options) {
+            Ok(engine) => {
+                let state = AppState::new(ServerConfig {
+                    deepseek: Default::default(),
+                    gpu_layers: GpuLayers::Fixed(1),
+                    ..config_for_test(&model, Device::Gpu)
+                });
+                state.set_engine(engine);
+                let app = router(state.clone());
+                let (status, _, body) = call(
+                    &app,
+                    Request::builder()
+                        .uri("/props")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                let v: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(v["muse_glimmer"]["gpu"]["backend"], "hybrid");
+                assert_eq!(v["muse_glimmer"]["gpu"]["gpu_layers"], 1);
+                assert_eq!(v["muse_glimmer"]["gpu"]["cpu_layers"], 1);
+                assert_eq!(v["muse_glimmer"]["gpu"]["slots"], 1);
+                assert_eq!(v["kv_type"], "f32");
+                assert!(v["backend"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("hybrid (muse-glimmer,"));
+                drop(app);
+                drop(state);
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("no suitable GPU adapter") || msg.contains("request_device failed")
+                {
+                    eprintln!("skipping Muse /props GPU layout check: {msg}");
+                } else {
+                    panic!("unexpected Muse GPU load error: {msg}");
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn write_tiny_moe_serve_model(path: &std::path::Path) {
         write_tiny_moe_serve_model_with_expert_ty(path, loki_gguf::GgmlType::F32);
     }

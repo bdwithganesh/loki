@@ -32,21 +32,25 @@ pre-GGUF GGML and ONNX files (inspect-only).
 > **Not loadable in this build:** legacy-v3 containers for architectures other than Qwen4-35B-A3B
 > (inspect-only; architecture adapter pending), split GGUF checkpoints whose `general.architecture`
 > has no engine adapter yet (unsupported split shards inspect cleanly with `loadable: false`
-> and a hint; `glm5-next` and MiniMax-M3.1-Flash split shards load on their CPU/GPU backends) and
+> and a hint; `glm5-next` (CPU + wgpu hybrid GPU) and MiniMax-M3.1-Flash split shards load on
+> their backends) and
 > component-only tables. Legacy non-zip PyTorch
 > checkpoints (torch<1.6 pickle), big-endian `.bin` archives, encrypted zips, TorchScript (`code/`)
 > archives, GPTQ/AWQ/bitsandbytes/FP8 and quantized (`_rebuild_qtensor`) tensors are rejected with
-> explicit errors. GGUF `muse-glimmer` checkpoints load through the dedicated CPU backend
-> (`docs/MUSE_GLIMMER_CPU.md`); SafeTensors/PyTorch conversion for `muse_glimmer` is not yet
+> explicit errors. GGUF `muse-glimmer` checkpoints load through the dedicated CPU + wgpu
+> GPU/hybrid backend (`docs/MUSE_GLIMMER_CPU.md`, `docs/MUSE_GLIMMER_GPU.md`);
+> SafeTensors/PyTorch conversion for `muse_glimmer` is not yet
 > synthesized (inspect-only / deferred) and vision `mmproj` / DFlash2 draft GGUFs are not loaded.
 
 **GGUF direct-load architectures:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`,
 `mixtral`, `qwen4exp` (CPU and wgpu hybrid GPU backend with GPU routing/indexer selection and batched prompt prefill), `mimo2` (hybrid sliding-window/full-attention MoE, CPU +
-GPU/hybrid backend, GGUF-only), `glm5-next` (GLM-5.3-Flash, CPU backend, split GGUF shard sets),
-`minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU + wgpu GPU/hybrid backend, split GGUF shard sets),
-`deepseek_v41` (DeepSeek-V4.1-Flash CPU backend; the real model is loaded from legacy v3
+GPU/hybrid backend, GGUF-only), `glm5-next` (GLM-5.3-Flash, CPU + wgpu hybrid GPU backend,
+split GGUF shard sets),
+`minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU backend, split GGUF shard sets),
+`deepseek_v41` (DeepSeek-V4.1-Flash CPU and wgpu hybrid GPU backends; the real model is loaded from legacy v3
 `.ninfer` main + Engram companion containers, GGUF metadata/tensor validation follows the same
-strict inventory) and `muse-glimmer` (Muse-Glimmer 1.5 30B dense text, CPU backend, GGUF-only).
+strict inventory) and `muse-glimmer` (Muse-Glimmer 1.5 30B dense text, CPU + wgpu GPU/hybrid
+prefix backend, GGUF-only; see `docs/MUSE_GLIMMER_GPU.md`).
 `loki inspect` marks a GGUF file loadable when its architecture is in this
 list, all tensor storage types are supported, and `tokenizer.ggml.tokens` is present.
 
@@ -230,14 +234,15 @@ shard number and total shard count) and carry `split.no` (0-based shard index), 
   "gguf-sharded"`, and one `shards[]` entry per shard with file name, byte size, tensor count and
   tensor bytes. Architecture loadability is unchanged: unsupported architectures (for example a
   split set for an architecture without an adapter) report `loadable: false` with a hint, while
-  still listing every tensor; `glm5-next` and `minimaxm31_sakura` have adapters and report
+  still listing every tensor; `glm5-next` and `minimaxm31_sakura` have engine adapters and report
   `loadable: true` with no hint.
 - **Real split checkpoints verified header-only.** GLM-5.3-Flash UD-Q3_K_XL has 4 shards:
   part 1 is a 9,430,112-byte header-only shard (0 tensors) with all global metadata, and parts
   2–4 hold 496 + 469 + 447 = 1,412 tensors (147,526,401,400 tensor bytes; 320.76B params;
   dtypes f32: 638, iq3_xxs: 82, iq4_xs: 41, q3_K: 2, q4_K: 1, q6_K: 4, q8_0: 644). Opening part 1,
   part 2, or the directory reports the same 1,412 tensors, `glm5-next`, 4 shards and
-  `loadable: true`; the CPU text backend (`docs/GLM5_NEXT_CPU.md`) loads the split set directly
+  `loadable: true`; the CPU and wgpu hybrid GPU text backends (`docs/GLM5_NEXT_CPU.md`,
+  `docs/GLM5_GPU.md`) load the split set directly
   through `GgufFile` (shard 0 metadata, shard-local tensor byte-range validation). MiniMax-M3.1-Flash
   Q3_K_M has 5 shards; while part 1 was still downloading, inspecting the directory or any
   present part (2–5) failed with `SplitMissingShard` naming
@@ -246,10 +251,10 @@ shard number and total shard count) and carry `split.no` (0-based shard index), 
   shards, 1,188 tensors, 203,529,761,280 tensor bytes, 426.19B params, architecture
   `minimaxm31_sakura`, container `gguf-sharded` and `loadable: true` (ignoring the single-file
   companion `mmproj-f16.gguf` and `.cache/` download directory; a split-named projection
-  companion would be treated as a second shard set). MiniMax-M3.1-Flash loads on the `cpu (minimaxm3)`, `gpu (minimaxm3: ...)` and
-  `hybrid (minimaxm3: ...)` backends; GLM-5.3-Flash loads on `cpu (glm5-next)` (see
-  [docs/GLM5_NEXT_CPU.md](GLM5_NEXT_CPU.md), [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md) and
-  [docs/MINIMAX_M3_GPU.md](MINIMAX_M3_GPU.md)).
+  companion would be treated as a second shard set). MiniMax-M3.1-Flash loads on the CPU
+  `cpu (minimaxm3)` backend; GLM-5.3-Flash loads on `cpu (glm5-next)` or the wgpu
+  `gpu`/`hybrid (glm5-next ...)` backends (see [docs/GLM5_NEXT_CPU.md](GLM5_NEXT_CPU.md),
+  [docs/GLM5_GPU.md](GLM5_GPU.md) and [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md)).
   Other split families without adapters keep the inspect-only hint.
 - **Fingerprints.** For split GGUF, `Engine::load` uses the summed shard bytes as `file_bytes`,
   shard 0's merged metadata and the per-shard tensor layout (names, dims, types, offsets, sizes).
@@ -692,7 +697,14 @@ quantization = the Q8_0 PLE table, 143 small-row F32 casts) and the PLE tensor r
 ## Muse-Glimmer (`muse-glimmer`) GGUF checkpoints
 
 Muse-Glimmer 1.5 30B GGUF files (`general.architecture = muse-glimmer`) bypass the generic
-`ModelConfig` path and load through `loki_engine::muse_glimmer` (`docs/MUSE_GLIMMER_CPU.md`).
+`ModelConfig` path and load through `loki_engine::muse_glimmer` (`docs/MUSE_GLIMMER_CPU.md`,
+`docs/MUSE_GLIMMER_GPU.md`). The CPU runner is unchanged; the wgpu client optionally runs a
+GPU prefix (raw IQ4_XS/Q5_K/Q6_K/F32 GEMV kernels, f32 GPU KV tables/rings, attention, norms,
+RoPE/gate/SwiGLU, planner with per-buffer matrix/head limits, bounded 256 MiB upload staging,
+error-scoped shared/per-slot/forward GPU work, and hybrid CPU tail) with `--device gpu|auto` and
+`--gpu-layers N|auto|all`, `--vram-budget-mib`. `ModelInfo.offload` stays `None` for Muse
+(`muse_glimmer.gpu` carries the layout); `--gpu-layers all`/omitted/`auto` all use the planner
+and `--device cpu --gpu-layers all` remains a valid CPU no-op.
 `loki-formats` includes `muse-glimmer` in the GGUF supported-architecture list, so `loki inspect`
 reports the architecture, 731-tensor/quantization histogram and `loadable: true`.
 `MuseGlimmerConfig::from_gguf` + `validate_tensors` strictly require the 14 architecture keys
@@ -711,7 +723,8 @@ renderer lives in `loki-engine/src/chat.rs`. The complete IQ4_XS file (15,218,45
 inspects in 1.37 s as 731 tensors (`f32` 313, `iq4_xs` 365, `q5_K` 52, `q6_K` 1, loadable),
 loads with `kv_type = "f32"` and 386,793,472 KV bytes at 8,192 context, tokenizes the rendered
 823-char France chat prompt to the expected 166 ids, and passes greedy sanity (raw CLI prompt
-returns `Paris`); real-model timing and test details are in `docs/MUSE_GLIMMER_CPU.md`.
+returns `Paris`); real-model CPU timing and test details are in `docs/MUSE_GLIMMER_CPU.md`
+and the RTX 4080 GPU/hybrid coverage/measurements are in `docs/MUSE_GLIMMER_GPU.md`.
 
 ### DeepSeek-V4.1-Flash-1214 (`deepseek_v41`) mapping
 
@@ -745,8 +758,11 @@ Without a companion the main container is still inspectable (`loadable: false` w
 hint); a degraded direct load is possible through `Engine::load_with_engram` with `no_engram`
 (`--no-engram`), which skips companion discovery and validation entirely (even an explicit table
 path is ignored). `loki convert` rejects these containers with a clear two-container hint.
-Engine/CLI usage, forward math, state, streaming memory and measured performance are documented in
-[`DEEPSEEK_V41_CPU.md`](DEEPSEEK_V41_CPU.md).
+Engine/CLI usage, forward math, state, streaming memory and measured CPU performance are
+documented in [`DEEPSEEK_V41_CPU.md`](DEEPSEEK_V41_CPU.md); the explicit wgpu hybrid GPU
+backend (full GPU text forward, host Engram gather, host router/indexer selection readbacks,
+host expert staging, measured cold/warm speed and limits) is documented in
+[`DEEPSEEK_V41_GPU.md`](DEEPSEEK_V41_GPU.md).
 
 ## Conversion (`loki convert`)
 
@@ -1116,14 +1132,14 @@ deferred work are in `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`.
 - Legacy v3 architecture adapters beyond Qwen4-35B-A3B and the DeepSeek-V4.1-Flash main +
   Engram companion pair are inspect-only; vision towers and MTP/DSpark execution remain out of
   scope. Hugging Face SafeTensors/PyTorch conversion for `muse_glimmer` is not mapped yet
-  (`muse-glimmer` GGUF files load directly through the dedicated CPU backend). Engine
+  (`muse-glimmer` GGUF files load directly through the dedicated CPU + GPU/hybrid backend). Engine
   architecture adapters for remaining split/inspect-only GGUFs (other families) are still
   pending: their shard sets open and inspect (merged tensors/bytes/shards, `loadable: false`
   hint) and can be merged with `loki convert`, but cannot run until adapters exist.
-  GLM-5.3-Flash and MiniMax-M3.1-Flash split shards are implemented on the `glm5-next` CPU and
-  `minimaxm3` CPU + wgpu GPU/hybrid backends (see [docs/GLM5_NEXT_CPU.md](GLM5_NEXT_CPU.md),
-  [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md) and [docs/MINIMAX_M3_GPU.md](MINIMAX_M3_GPU.md));
-  MiniMax vision `mmproj` and DSpark draft remain
+  GLM-5.3-Flash and MiniMax-M3.1-Flash split shards are implemented on the
+  `glm5-next` (CPU + wgpu hybrid GPU) / `minimaxm3` backends (see
+  [docs/GLM5_NEXT_CPU.md](GLM5_NEXT_CPU.md), [docs/GLM5_GPU.md](GLM5_GPU.md) and
+  [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md)); MiniMax vision `mmproj` and DSpark draft remain
   deferred/inspect-only. Legacy non-zip PyTorch checkpoints, big-endian archives, encrypted zips,
   TorchScript
   archives, GPTQ/AWQ/FP8/bitsandbytes checkpoints and HF MoE checkpoints whose gathers exceed the
@@ -1221,21 +1237,26 @@ deferred work are in `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`.
   `ModelInfo.format == "legacy_v3"`, embedded tokenizer/chat template goldens, greedy France
   `Paris` + stop 248046 and the Eiffel prefix (compared with the Q5_0 GGUF run).
   `tests/glm5_next.rs`, `tests/glm5_next_ops.rs`, `tests/glm5_next_config.rs` and the env-gated
-  `tests/glm5_next_real.rs` cover the `glm5-next` CPU backend: tiny reference-model logits/greedy
-  parity (including a 2-shard split copy), operator goldens (mHC/KDA/MLA absorption/indexer/MoE/
-  clamp), metadata and 1,412-tensor inventory validation (real-shaped metadata),
-  15 Python-Jinja chat-template goldens, `ThinkParser` initial reasoning, state size formulas,
-  real split-checkpoint inspect (`LOKI_GLM5_MODEL`), real tokenizer ids and template goldens,
-  deferred-option rejection, independent real-weight parity pinned in
-  `tests/fixtures/glm5_next/real_weight_parity.json` (`glm5_real_weight_parity` unit test) and
-  the strengthened gated real forward smoke (`LOKI_GLM5_RUN_SMOKE=1`, asserts verified greedy
-  token ids/top-k; raw `Hi` yields `[gMASK]` while chat prompts generate `The user is asking`).
-  `tests/minimaxm3.rs` and 27 MiniMax unit tests cover the `minimaxm31_sakura` CPU and
-  GPU/hybrid backends (split GGUF 1,188-tensor validation, MSA sparse indexed attention,
-  MoE/expert cache, tokenizer NFC/pre-tokenizer, MiniMax chat/thinking/XML tool-call handling,
-  GPU/hybrid kernel parity, cache tiering/rollback/planner tests and env-gated real checkpoint
-  inspect/short/full/hybrid runs); details in [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md) and
-  [docs/MINIMAX_M3_GPU.md](MINIMAX_M3_GPU.md).
+  `tests/glm5_next_real.rs` cover the `glm5-next` backend: tiny reference-model logits/greedy
+  parity (including a 2-shard split copy), quantized 6-layer/4-MoE-layer GPU/hybrid parity
+  (all seven storage types incl. Q6_K/Q8_0/F32 routed experts, VRAM cache eviction, host-RAM
+  hits, concurrent wrapped-arena slots, error-scope rollback/retry, hybrid CPU-tail partial
+  state allocation, prefetch-off, rewind, hybrid prefill), budget/capacity/error-rollback/
+  planner structural-error tests, GPU option validation and auto-fallback tests, kernel units,
+  operator goldens
+  (mHC/KDA/MLA absorption/indexer/MoE/clamp), metadata and 1,412-tensor inventory validation
+  (real-shaped metadata), 15 Python-Jinja chat-template goldens, `ThinkParser` initial
+  reasoning, state size formulas, real split-checkpoint inspect (`LOKI_GLM5_MODEL`), real
+  tokenizer ids and template goldens, deferred-option rejection, independent real-weight parity
+  pinned in `tests/fixtures/glm5_next/real_weight_parity.json` (`glm5_real_weight_parity` unit
+  test), the strengthened gated real forward smoke (`LOKI_GLM5_RUN_SMOKE=1`, asserts verified
+  greedy token ids/top-k; raw `Hi` yields `[gMASK]` while chat prompts generate
+  `The user is asking`) and the env-gated real GPU parity/speed test (GPU vs CPU raw `Hi`
+  token/top-3/logprob and R1 chat prefix, layout assertions).
+  `tests/minimaxm3.rs` and 19 MiniMax unit tests cover the `minimaxm31_sakura` CPU backend
+  (split GGUF 1,188-tensor validation, MSA sparse indexed attention, MoE/expert cache, tokenizer
+  NFC/pre-tokenizer, MiniMax chat/thinking/XML tool-call handling, env-gated real checkpoint
+  inspect/short run); details in [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md).
 - `crates/loki-cli/tests/formats_cli.rs`: `loki inspect` (JSON/human, GGUF/SafeTensors/PyTorch
   `.bin`/HF dirs/legacy GGML/ONNX/TFLite metadata), `loki info`, `loki tokenize`, `loki run` on
   SafeTensors and PyTorch `.bin` directories with stdout parity against the equivalent GGUF,

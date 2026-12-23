@@ -9,9 +9,9 @@ unsupported so the project can be judged honestly.
 
 | Area | Status |
 |---|---|
-| Native file format | Loki reads **GGUF v1–v3** natively with mmap (unchanged code path), loads Hugging Face **SafeTensors** and **PyTorch `.bin`** checkpoints (single files, indexed shards or directories) directly for `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral` via a read-only virtual GGUF view (`loki-formats`), loads canonical Qwen4-35B-A3B **legacy v3 containers** (`.ninfer`) directly into `qwen4exp`, and converts them to canonical GGUF with streaming `loki convert`. Native GGUF also loads `qwen4exp` (CPU and wgpu hybrid GPU backends), `mimo2` and `minimaxm31_sakura` (CPU and wgpu GPU/hybrid backends), plus the CPU-only `glm5-next`
-architecture directly (strict metadata/tensor validation;
-`mimo2` is GGUF-only). Dense weights and zero-copy legacy tensors are mmap slices; MoE expert stacking / fused `gate_up_proj` splits / non-contiguous PyTorch views / legacy v3 packed, reordered and cast tensors materialize within `--max-materialize-mib` (default 16 GiB; `loki convert` applies the same budget to deflated storage/non-contiguous gathers while streaming planned tensors and legacy transforms). `loki inspect` reports GGUF, SafeTensors, PyTorch `.bin`, legacy v3 `.ninfer` (all architectures; unsupported ones inspect-only) and HF directories, plus inspect-only legacy GGML (`ggml`/`ggmf`/`ggjt`/`ggla`) and ONNX summaries and file-size-only metadata for `.tflite`/`.pb`/HDF5/`.npz`/`.msgpack`. Split GGUF shard sets (`<prefix>-NNNNN-of-MMMMM.gguf`) open zero-copy from any shard or shard directory, inspect merged totals + shard list and merge into one canonical GGUF with `loki convert`; GLM-5.3-Flash split shards run on the `glm5-next` CPU backend and MiniMax-M3.1-Flash split shards load through `minimaxm31_sakura` (CPU + GPU/hybrid) - see `docs/MODEL_FORMATS.md`. |
+| Native file format | Loki reads **GGUF v1–v3** natively with mmap (unchanged code path), loads Hugging Face **SafeTensors** and **PyTorch `.bin`** checkpoints (single files, indexed shards or directories) directly for `llama`/`mistral`/`qwen2`/`qwen3`/`qwen3moe`/`mixtral` via a read-only virtual GGUF view (`loki-formats`), loads canonical Qwen4-35B-A3B **legacy v3 containers** (`.ninfer`) directly into `qwen4exp`, and converts them to canonical GGUF with streaming `loki convert`. Native GGUF also loads `qwen4exp` (CPU and wgpu hybrid GPU backends), `glm5-next` (CPU and wgpu hybrid GPU/prefix-hybrid backends) and `minimaxm31_sakura`
+architectures directly plus `mimo2` on CPU or GPU/hybrid (strict metadata/tensor validation;
+`mimo2` is GGUF-only). Dense weights and zero-copy legacy tensors are mmap slices; MoE expert stacking / fused `gate_up_proj` splits / non-contiguous PyTorch views / legacy v3 packed, reordered and cast tensors materialize within `--max-materialize-mib` (default 16 GiB; `loki convert` applies the same budget to deflated storage/non-contiguous gathers while streaming planned tensors and legacy transforms). `loki inspect` reports GGUF, SafeTensors, PyTorch `.bin`, legacy v3 `.ninfer` (all architectures; unsupported ones inspect-only) and HF directories, plus inspect-only legacy GGML (`ggml`/`ggmf`/`ggjt`/`ggla`) and ONNX summaries and file-size-only metadata for `.tflite`/`.pb`/HDF5/`.npz`/`.msgpack`. Split GGUF shard sets (`<prefix>-NNNNN-of-MMMMM.gguf`) open zero-copy from any shard or shard directory, inspect merged totals + shard list and merge into one canonical GGUF with `loki convert`; GLM-5.3-Flash split shards run on the `glm5-next` CPU and wgpu hybrid GPU backends and MiniMax-M3.1-Flash split shards load through `minimaxm31_sakura` - see `docs/MODEL_FORMATS.md`. |
 | Execution device | Upstream: custom CUDA/C++ engine with sm75–sm120a kernels and multi-GPU. Loki: **CPU** (Rayon + runtime-dispatched AVX-512/AVX2+FMA kernels with scalar fallback) and a **pure-Rust GPU backend via wgpu/WGSL** (Vulkan/DX12/Metal) for dense `llama`/`mistral`/`qwen2`/`qwen3` models and MoE `qwen3moe`/`mixtral` (Phase 1 + Phase 2A raw GGML experts) via host-orchestrated routing + a sharded GPU expert cache (`--moe-expert-cache-mib`, `--moe-expert-format`). Device selection: `--device auto|cpu|gpu` / `LOKI_DEVICE` / `LOKI_GPU_ADAPTER`, and `loki devices` lists adapters. MoE + paged KV (`--kv-page-dir`) is rejected in Phase 1; shared experts and real target MoE architectures remain unsupported. |
 | Multi-tier offload (GPU/CPU/RAM/disk) | **Partially ported.** CPU mode uses mmap so weights are demand-paged between disk and RAM and shared across CPU slots; GPU mode shares one f16/f32/Q8_0 weight copy per process across slots with per-slot packed f16 or int8 KV; `--gpu-layers N` keeps the last N layers + output head on the GPU and runs the first layers on the CPU via a hybrid runner (separate CPU/GPU KV in lockstep, same KV format); `--gpu-layers auto` + `--vram-budget-mib N` plans the most GPU layers fitting an explicit VRAM budget (default 12288 MiB, 10% headroom; wgpu has no VRAM query) and can choose full GPU, hybrid, or CPU; `--device auto` falls back to CPU when GPU init fails. **GPU MoE expert cache (Phase 1 + Phase 2A raw experts):** `qwen3moe`/`mixtral` GPU execution with host routing, an LRU `ExpertCache` in a sharded GPU pool, per-wave pinning, and misses packed from the GGUF mmap into `f16`/`f32`/`q8_0` slots (`--moe-expert-cache-mib` / `LOKI_MOE_EXPERT_CACHE_MIB`; `/props` `moe_cache`); bit-exact cache invariance, chunked prefill/verify, hybrid suffix, multi-slot (MD disabled), snapshots/prompt cache; Phase 2A adds raw GGML expert slots (`--moe-expert-format auto|raw|f16|f32|q8_0`; 28 raw types: Q4_K/Q5_K/Q6_K/Q8_0/Q4_0/Q5_0, low-bit Q2_K/Q3_K/MXFP4/IQ2_XXS/IQ2_XS/IQ2_S/IQ4_XS/IQ1_S/IQ1_M, batch-2 Q4_1/Q5_1/Q8_1/Q8_K/Q2_0/Q1_0/IQ4_NL/IQ3_XXS/IQ3_S, batch-3 TQ1_0/TQ2_0/NVFP4/PTQ1_0, gate/up same type + any supported down type, e.g. Q4_K_M or Q8_K/IQ4_NL) copied verbatim from the mmap with `moe_raw_*` WGSL host and device-routed kernels and raw-sized planner slots/stats; unsupported/mixed layouts fall back to packed, explicit raw errors, and raw kernels for remaining GGML types (legacy repacked layout variants + non-quant float/int) remain deferred (`docs/MOE_GPU.md`); **Unified full-stack offload (implemented for standard llama-family models):** `offload.rs` planner/policy/roofline (`--offload-mode auto|cpu|gpu|gpu+ram|cpu+gpu|gpu+disk|cpu+disk`, `ModelInfo.offload`, `/props.offload`), generic fallible byte-budgeted `HostCache`/`HostSlabPool` (`host_cache.rs`), block-aligned `RecordStore` + bounded 2–4-slot overlapped `PrefetchRing` (`disk_stream.rs`), and shared `ExpertTier` (`expert_tier.rs`) streaming exact raw routed-expert slices from the host RAM LRU (`--ram-budget-mib`/`--moe-host-cache-mib`) or an on-disk `loki-experts.lokipack` in `--moe-expert-dir` (first-use build, layout validation, prefetch overlap, cancellation, bit-exact single-token decode + grouped batch prefill/verify and hybrid CPU prefixes). Dense `gpu+disk` uses the existing paged-KV disk tier; GPU+disk MoE expert streaming and dense explicit host pinning remain deferred (`docs/OFFLOADING.md`); **Phase 2B-2 + 2C-1:** a layer-aligned complete cache runs device-routed fast path (single submit per token/chunk), and when the complete pool does not fit or cannot be layer-aligned, `--moe-fast-path auto` pins a deterministic prefix of GPU layers as eagerly preloaded static blocks (device-routed with no host sync/cache lock) while remaining layers stay host-routed; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_bytes` (2C-1; partial caches too small for one whole layer + one dynamic slot or `off` stay legacy; remaining GGML types are only legacy repacked layout variants and non-quant float/int; 2C-2 Scope A legacy host-routed multi-row batch kernels implemented (per-pair bit-exact on the tested RTX 4080 Vulkan adapter, `batch_*` counters; `docs/MOE_PHASE2C_DESIGN.md` §12); 2C-2b fast-path grouping, 2C-3 MoE MD batching and trace-driven hot-set/LFU remain deferred; `docs/MOE_PHASE2C_DESIGN.md`). **Paged KV disk tier (partially ported):** `--kv-page-dir`/`--kv-pool-mib`/`--kv-page-kib` (`LOKI_KV_PAGE_DIR`/`LOKI_KV_POOL_MIB`/`LOKI_KV_PAGE_KIB`) back GPU KV (f16/int8, full-GPU and hybrid GPU suffix) with a bounded GPU page pool, logical page table, host-authoritative LRU eviction/dirty write-back and a `loki-io` disk container; resident mode submits once per step when active layer-pages fit the pool, streamed per-layer mode otherwise; bit-exact greedy outputs, batched prefill/verify, snapshots and prompt-cache persistence are preserved; CPU KV paging is not implemented, `--device auto` does not fall back to CPU when paging is requested, MD/continuous batching is disabled in paged mode, and MoE + paging is rejected in Phase 1. **Not ported:** direct GGML-block GPU storage for dense weights (re-encoded at load time; MoE experts support raw GGML blocks), raw kernels for other GGML types, GPU+disk MoE expert streaming (the new host RAM/disk tier covers standard CPU/hybrid MoE), dense explicit host-RAM weight pinning. |
 Inference engine | Working dense + top-k MoE transformer forward pass, f16 (default) or symmetric per-head int8 KV cache (`--kv-type int8`), GQA, RoPE (none/linear/yarn), RMSNorm, SwiGLU, QK-norm, q/k/v/o biases, tied embeddings. |
@@ -566,15 +566,16 @@ Implemented on top of the unchanged single-file contiguous GGUF path:
 - **Real checkpoints (header-only inspect).** GLM-5.3-Flash UD-Q3_K_XL (4 shards; part 1
   9,430,112 bytes header-only with 0 tensors; parts 2-4 keep 496/469/447 = 1,412 tensors,
   147,526,401,400 tensor bytes, 320.76B params, `glm5-next`, `loadable: true`, no hint; loads
-  and runs on the `glm5-next` CPU backend, [`GLM5_NEXT_CPU.md`](GLM5_NEXT_CPU.md)) and
+  and runs on the `glm5-next` CPU and wgpu hybrid GPU backends, [`GLM5_NEXT_CPU.md`](GLM5_NEXT_CPU.md) /
+  [`GLM5_GPU.md`](GLM5_GPU.md)) and
   MiniMax-M3.1-Flash Q3_K_M (5 shards; while part 1 was downloading, directory/parts 2-5 errored
   with `SplitMissingShard` naming `Sakura-MiniMax-M3.1-Flash-Q3_K_M-00001-of-00005.gguf` and the
   `.incomplete` cache file was ignored; after part 1 completed the same inspect reports 5 shards,
   1,188 tensors, 203,529,761,280 tensor bytes, 426.19B params, `minimaxm31_sakura`,
   `loadable: true`, ignoring the single-file `mmproj-f16.gguf` companion and `.cache/`
   subdirectory; a split-named projection companion would be a second shard set). MiniMax now
-  has CPU and wgpu GPU/hybrid text backends (`minimaxm3`) and GLM-5.3-Flash has the `glm5-next`
-  CPU text backend;
+  has a CPU text backend (`minimaxm3`) and GLM-5.3-Flash has the `glm5-next` CPU and wgpu
+  hybrid GPU backends;
   other split families remain pending an adapter.
 
 - **Tests.** `loki-gguf` unit (3 `split` tests incl. case-insensitive grouping, 1-of-1 exclusion and duplicate-normalized-index rejection) + `tests/split.rs` (11 tests: 3-shard and header-only-shard-0
@@ -610,29 +611,27 @@ Implemented (`loki-engine/src/config.rs`):
   GPU/hybrid execution covers dense/batched prefill and rank-batched routed experts with a VRAM
   expert cache, GPU routing/indexer selection and compact index readback; MTP drafting, partial
   GPU layers, paged KV, snapshots, int8 KV and vision are deferred and rejected cleanly at load.
-- `muse-glimmer` (Muse-Glimmer 1.5 30B dense text; CPU backend only: strict 14-key geometry +
+- `muse-glimmer` (Muse-Glimmer 1.5 30B dense text; CPU + wgpu GPU/hybrid prefix backend: strict 14-key geometry +
   tokenizer metadata and 731-tensor validation, 39 sliding-window RoPE layers + 13 full NoPE
   layers, GQA 32/2 × 128, gate, centered norms, SwiGLU, untied head with multiplier + softcap,
   `llama4` pre-tokenizer with BOS dedup, native Muse chat renderer with reasoning strengths,
   no-thinking mode, tools/ATEM markup and `response_format`; see
-  [docs/MUSE_GLIMMER_CPU.md](MUSE_GLIMMER_CPU.md)). GPU/hybrid execution, vision (`mmproj`),
-  DFlash2 drafting/speculation, paged KV, snapshots/persistent caches, int8/F16 KV and the native
-  ATEM output parser are deferred and rejected/deferred explicitly.
-- `minimaxm31_sakura` (MiniMax-M3.1-Flash; CPU + wgpu GPU/hybrid backend, split GGUF shard sets supported:
+  [docs/MUSE_GLIMMER_CPU.md](MUSE_GLIMMER_CPU.md) and
+  [docs/MUSE_GLIMMER_GPU.md](MUSE_GLIMMER_GPU.md)). GPU/hybrid now runs a raw
+  F32/IQ4_XS/Q5_K/Q6_K GEMV, f32 KV ring/table, attention, norm/RoPE/gate/SwiGLU,
+  full-GPU head/softcap and layer-prefix hybrid CPU tail with an automatic
+  VRAM planner (default 14,336 MiB; real IQ4_XS artifact 50/52 GPU layers on
+  16 GB RTX 4080); batched prompt prefill, vision (`mmproj`), DFlash2
+  drafting/speculation, paged KV, snapshots/persistent caches, int8/F16 KV and
+  the native ATEM output parser are deferred and rejected/deferred explicitly.
+- `minimaxm31_sakura` (MiniMax-M3.1-Flash; CPU backend only, split GGUF shard sets supported:
   60 layers of MSA sparse indexed attention with per-layer 4-head indexer, 3 dense SwiGLU-OAI
   layers, 57 layers of 128-expert top-4 sigmoid-routed MoE + shared expert, f16 K/V + f32
   indexer state 153,600 B/token, shared raw expert LRU cache default 32 GiB, two-stage
   `minimax-m2` pre-tokenizer with NFC, MiniMax chat template compatibility, `<mm:think>` parser
-  and XML tool-call parsing; optional `minimaxm3` summary in `ModelInfo`/`/props`). The wgpu/WGSL
-  GPU backend runs all MiniMax ops on the GPU including raw routed experts, with dense weights in
-  VRAM, a sharded VRAM LRU expert cache, a host-RAM LRU cache (default `min(32 GiB, RAM/3)`),
-  persistent mapped staging and full-GPU/prefix-hybrid (`--gpu-layers all|auto|N|0`) layouts;
-  both paths report `kv_type="f16+f32"`. Measured RTX 4080 release: load 8.2-9.2 s; cold 5 prompt
-  + 3 gen 15.3-17.0 s; warm 8 forwards 4.60-4.63 s (~0.58 s/token, ~1.7 tok/s) with tokens
-  `[258, 92517, 300]`; CPU same-session 5+1 gen 6.46-6.58 s. DSpark drafting, vision `mmproj`,
-  paged KV, snapshots, int8 KV and contexts >32768 tokens per slot are deferred and rejected
-  cleanly; see [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md) and
-  [docs/MINIMAX_M3_GPU.md](MINIMAX_M3_GPU.md).
+  and XML tool-call parsing; optional `minimaxm3` summary in `ModelInfo`/`/props`). DSpark
+  drafting, vision `mmproj`, GPU/hybrid, paged KV, snapshots, int8 KV and contexts >32768 tokens
+  per slot are deferred and rejected cleanly; see [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md).
 - `mimo2` (hybrid sliding-window/full-attention MoE; CPU + GPU/hybrid backend, GGUF-only:
   48 text layers + 3 validated NextN blocks, 9 full-attention + 39 main sliding-window layers,
   4/8 KV heads, 192/128 QK/V head dims, partial RoPE 64 dims with theta 1e7/1e4, attention
@@ -647,15 +646,16 @@ Implemented (`loki-engine/src/config.rs`):
   formats, vision/audio and Hugging Face/SafeTensors conversion are deferred and rejected
   cleanly at load.
 
-- `glm5-next` (GLM-5.3-Flash; CPU backend only: split GGUF shards, 34 KDA linear-attention
+- `glm5-next` (GLM-5.3-Flash; CPU + wgpu hybrid GPU/prefix-hybrid backends: split GGUF shards, 34 KDA linear-attention
   layers + 11 NoPE MLA/DSA indexer layers, 4-stream mHC with 20-iteration Sinkhorn mixing,
   dense leading MLP + 288-expert top-8 sigmoid MoE with one shared expert and clamped SwiGLU,
   required 41-key geometry + 12-key tokenizer metadata, full 1,412-tensor inventory (1,383 for
   text-only 45-block conversions with `nextn_predict_layers = 0`) and split-aware byte-range
   validation, `glm4` pre-tokenizer and native chat renderer; see
-  [docs/GLM5_NEXT_CPU.md](GLM5_NEXT_CPU.md)). The MTP block 45 is validated but skipped;
-  GPU/hybrid execution, MTP drafting, paged KV, snapshots, int8 KV, speculative decoding, MoE
-  cache options and vision are deferred and rejected cleanly at load.
+  [docs/GLM5_NEXT_CPU.md](GLM5_NEXT_CPU.md); GPU/hybrid backend details are in
+  [docs/GLM5_GPU.md](GLM5_GPU.md)). The MTP block 45 is validated but skipped;
+  MTP drafting, paged KV, snapshots, int8 KV, speculative decoding, packed GPU weight formats
+  and vision are deferred and rejected cleanly at load.
 
 Rejected at load time with `UnsupportedArchitecture` or `UnsupportedFeature`:
 
@@ -863,7 +863,7 @@ single-target types and heuristic mixed recipes/fallback).
   stays inert), MTP/nextn drafting, speculative decoding, paged KV, slot snapshots/persistent
   prompt caches, int8 KV, vision. The nextn block 40 tensors are validated but not executed.
 
-## Muse-Glimmer (`muse-glimmer`) CPU backend
+## Muse-Glimmer (`muse-glimmer`) CPU + GPU/hybrid backend
 
 - **Implemented:** `MuseGlimmerConfig::from_gguf` + `validate_tensors` (14 required
   `muse-glimmer.*` keys plus `general.architecture`/`general.type` and tokenizer keys, unknown
@@ -875,7 +875,8 @@ single-target types and heuristic mixed recipes/fallback).
   sliding window 2,048 or full context, sigmoid gate before output projection, post-attention
   norm eps 1e-8, SwiGLU MLP, post-FFN norm eps 1e-8, untied head with logit multiplier
   0.1961161345243454 and `20*tanh` softcap). `loki info` reports a `muse_glimmer` geometry
-  summary and actual `f32` KV type; backend label is `cpu (muse-glimmer)`.
+  summary and actual `f32` KV type; backend label is `cpu (muse-glimmer)` on the unchanged CPU
+  path and `gpu (muse-glimmer, ...)`/`hybrid (muse-glimmer, ...)` on the wgpu path.
 - **State:** one `SlotState` per slot with f32 KV (`[layer][pos][kv_head*head_dim]`), sliding
   rings of `min(capacity, 2048+64)` rows and full tables of `capacity` rows; ~369 MiB at 8,192
   context, ~3.41 GiB at 131,072, ~26.2 GiB at 1,048,576. Rewind keeps full rows and accepts only
@@ -909,11 +910,31 @@ single-target types and heuristic mixed recipes/fallback).
   and outputs `Paris` after the raw ATEM prefix. No independent full-model logit
   oracle was available locally; synthetic HF oracle parity, tokenizer and chat
   goldens are exact. Details in [docs/MUSE_GLIMMER_CPU.md](MUSE_GLIMMER_CPU.md).
-- **Deferred / rejected:** GPU/hybrid execution and kernels, vision `mmproj`, DFlash2
+- **GPU/hybrid (implemented):** `crates/loki-engine/src/muse_glimmer/gpu.rs` +
+  `crates/loki-engine/src/shaders/muse_{gemv,embed,rmsnorm,qk_norm,rope,kv_store,attn,elem}.wgsl`
+  implement dense GEMVs over raw F32/IQ4_XS/Q5_K/Q6_K weights (Q/K/V and gate/up fused when
+  storage types match), embedding/norms/per-head QK norm, interleaved RoPE on sliding layers
+  only, f32 full/sliding-ring GQA attention, gate/SwiGLU/residual epilogues and full-GPU final
+  norm + untied head + scale/softcap. A prefix-hybrid runner (`--gpu-layers N` = GPU layers
+  `0..N` + CPU tail with its own tail-layer KV) and an automatic planner (`--gpu-layers
+  all|auto`, default 14,336 MiB budget, 10% headroom, weights + aux + KV × slots + scratch;
+  `--vram-budget-mib`, validated per-buffer matrix/fused/head limit and card-mismatch OOM errors
+  with auto-plan reduced-prefix retry; bounded 256 MiB upload flushes; error scopes around
+  shared/per-slot/forward GPU work; `ModelInfo.offload = None`) place the largest fitting GPU
+  prefix; CPU fallback for `--device auto` happens only when no adapter is available.
+  `ModelInfo.muse_glimmer.gpu` and `/props` report backend `gpu`/`hybrid`, layer split, slots,
+  KV/scratch/aux, budget and op lists; `kv_cache_bytes_at` is the exact GPU+CPU per-slot KB
+  formula. Synthetic F32/quantized parity tests assert `< 1e-4` (measured ~5.9e-7 F32 /
+  ~2.2e-6 quantized; odd-row + multi-block embed/head fixtures); real IQ4_XS RTX 4080 release runs (single
+  runs) measured 50/52 GPU layers default (~12.65 GiB weights), decode ~11.8-12.3 tok/s cold /
+  ~7.8-12.7 tok/s warm cached rerun, chat prompt 16.2-17.6 tok/s with exact CPU/GPU greedy tokens; see
+  [docs/MUSE_GLIMMER_GPU.md](MUSE_GLIMMER_GPU.md).
+- **Deferred / rejected:** batched prompt prefill/GEMM, vision `mmproj`, DFlash2
   drafting/speculation, paged KV, snapshots/persistent prompt caches, int8/F16 KV, speculative
   verification, HF SafeTensors/PyTorch mapping/conversion for `muse_glimmer`, and native ATEM
   output parsing (raw markup currently decoded). Details and verification in
-  [docs/MUSE_GLIMMER_CPU.md](MUSE_GLIMMER_CPU.md).
+  [docs/MUSE_GLIMMER_CPU.md](MUSE_GLIMMER_CPU.md) and
+  [docs/MUSE_GLIMMER_GPU.md](MUSE_GLIMMER_GPU.md).
 
 ## Mimo2 (`mimo2`) CPU + GPU/hybrid backend
 
@@ -1015,7 +1036,7 @@ single-target types and heuristic mixed recipes/fallback).
   cache/format/fast-path options, VRAM budget, non-default GPU weight formats, vision/audio input
   and Hugging Face/SafeTensors conversion (`loki convert` keeps rejecting GGUF inputs).
 
-## GLM5-next (`glm5-next`) CPU backend
+## GLM5-next (`glm5-next`) CPU + wgpu hybrid GPU backends
 
 - **Implemented:** `Glm5NextConfig::from_gguf` + `validate_tensors` (41 required
   `glm5-next.*` geometry keys, 12 tokenizer keys, optional general/quantizer keys validated when
@@ -1081,17 +1102,89 @@ single-target types and heuristic mixed recipes/fallback).
   generated tokens each; release raw `"Hi"` one-token run 7.29 s prompt forward + 1.38 s decode
   overhead in the shorter chat run. These are single runs on the development machine, not
   steady-state benchmarks; full tables/evidence are in [docs/GLM5_NEXT_CPU.md](GLM5_NEXT_CPU.md).
-- **Deferred / rejected:** GPU/hybrid execution (including explicit `--gpu-layers all|auto|N>0`
-  on CLI/serve commands while the implicit default stays inert), MTP/NextN drafting, speculative
-  decoding, paged KV, slot snapshots/persistent prompt caches, int8 KV, MoE expert-cache/fast-path
-  options, VRAM budget/GPU weight formats, and multimodal inputs. Tool-call arguments accept
-  JSON-object strings and missing/null as a documented permissive extension (the template errors);
-  JSON exponent formatting can differ from Python (`1e-7` vs `1e-07`).
+- **wgpu GPU/prefix-hybrid backend (`feat/glm-gpu`):** `crates/loki-engine/src/glm5_next/gpu.rs`
+  with self-contained shaders `glm5_gemv.wgsl` (raw `F32`/`Q8_0`/`Q3_K`/`Q4_K`/`Q6_K`/`IQ3_XXS`/
+  `IQ4_XS` GEMV, per-head MLA/head projections, rank-batched expert gate+up fused clamped SwiGLU
+  and down) and `glm5_ops.wgsl` (embedding, norms, mHC 20-pass Sinkhorn, KDA conv/gate/delta/
+  gated-norm, indexer compressor/scores/radix top-k + attended positions, absorbed MLA
+  attention, router selection, clamped SwiGLU, MoE combine); universal 32-word dynamic-offset
+  uniform arena + 8 storage bindings. Dense weights/aux tables, all compute and exact
+  `SlotState::layer_byte_size` per-slot state live in VRAM; routed experts stream from host
+  mmap/host-RAM LRU into a rank-8 staging/active buffer with a bounded sharded VRAM expert LRU
+  and threaded host prefetch (`--vram-budget-mib`, `--moe-expert-cache-mib`,
+  `--host-expert-cache-mib`/`--moe-host-cache-mib`, `--moe-expert-format auto|raw`,
+  `--moe-fast-path auto|off`); GPU routing with top-8 index readback per MoE layer;
+  `--gpu-layers all|auto|N|0` (first N layers GPU + unchanged CPU tail via
+  `Glm5NextCpuTailRunner` allocating only tail-layer state), `ModelInfo.glm5_next.gpu`,
+  `ModelInfo.gpu_layers` reporting the real prefix, `gpu`/`hybrid (glm5-next ...)` labels,
+  `kv_cache_bytes_at`/state accounting, serve `/props` `glm5_next` (incl. nested `gpu`),
+  `ModelInfo.offload = None` (dedicated backend policy), `--device auto` adapter fallback
+  (explicit GPU-only flags rejected on CPU fallback). Exact-size per-submit uniform-arena
+  allocation under a serialized device lock (no 512 KiB per-batch over-reservation, drains only
+  on wrap); RAII validation/OOM error scopes wrap forward/reset/readback/init and roll back to
+  position 0 on error. Tests: synthetic tiny F32 GPU/hybrid parity 0.000000, quantized 6-layer
+  / 4-MoE-layer raw-block fixture covering all seven types incl. Q6_K/Q8_0/F32 routed experts
+  (GPU vs CPU max abs 5.6e-5, hybrid 5.6e-5; VRAM eviction, host-cache hits, two slots sharing
+  one context, concurrent wrapped-arena slots, error-scope rollback/retry, CPU tail partial state
+  allocation, prefetch-off, rewind, hybrid prefill, exact state sum), budget/capacity/error-
+  rollback/planner structural-error tests, non-env GPU option validation + auto-fallback tests,
+  serve `/props` synthetic test, six GPU kernel unit tests (Sinkhorn, KDA delta/decay, MLA
+  dense/sparse, indexer ties/tails, MoE route ties/bias/extremes, clamped SwiGLU expert
+  gate/up), and env-gated real-checkpoint GPU-vs-CPU parity (`LOKI_GLM5_MODEL`; separate hybrid
+  binary):
+  raw `Hi` token `[154822]`/top-3 `[154822,315,304]`/logprob -0.000108 identical to CPU; R1
+  19-token prompt greedy prefix `[785,1196,374,10156]`; hybrid 40-GPU/5-CPU-layer raw `Hi`
+  matches the same token/top-3/logprob and exact GPU+CPU state sum. Measured RTX 4080 16 GB
+  Vulkan release (ctx 64, 2 GiB host cache, one slot): load 9.7-15.8 s; dense 8.82 GiB + aux
+  15.4 MiB + 195 VRAM expert slots/2.87 GiB (135 host slots/1.99 GiB) at the default 12 GiB
+  VRAM budget; raw `Hi` 4.5-7.8 s; R1 19-token prompt cold 41-78 s / warm 23-43 s prefill and
+  0.74-0.96 tok/s warm decode (0.57-0.65 cold). Arena exact-size/scope fixes did not reach the
+  3-10 tok/s target: still bandwidth/expert-streaming-bound at the tested 2 GiB host cache and
+  not faster than the CPU page-cache path; no full-GPU-resident claim. Details in
+  [docs/GLM5_GPU.md](GLM5_GPU.md).
+- **Deferred / rejected:** MTP/NextN block 45 execution/drafting, speculative decoding, paged KV,
+  slot snapshots/persistent prompt caches, int8 KV, packed GPU weight/expert formats, GPU+disk
+  expert packs and multimodal inputs; on the CPU path (`--device cpu`/`--gpu-layers 0`) explicit
+  GPU layers, `--gpu-layers auto`, GPU budget/cache/format/host-cache options are also rejected
+  with `glm5-next:` `UnsupportedFeature` errors. Tool-call arguments accept JSON-object strings
+  and missing/null as a documented permissive extension (the template errors); JSON exponent
+  formatting can differ from Python (`1e-7` vs `1e-07`).
 
 ## Verification
 
 This section records the full verification history.
 
+- GLM-5.3-Flash wgpu GPU/hybrid backend (`feat/glm-gpu` + audit fixes on merged master `c2bff82`):
+  `cargo fmt --all -- --check` clean; `cargo check --workspace --all-targets`,
+  `cargo check -p loki-engine --features fixtures --all-targets` and
+  `cargo check -p loki-engine --no-default-features --all-targets` zero warnings; `cargo test
+  --workspace` = **1080 passed, 0 failed, 2 ignored** (1078 unit/integration + 2 `loki-io`
+  doctests; RTX 4080 zero adapter skips; engine lib 552 passed + 1 ignored, engine 689 +1
+  ignored: 16 deepseek_v41, 16 formats, 12 glm5_next, 6 config, 9 ops, 6 real, 1 real_hybrid,
+  27 mimo2, 10 minimaxm3, 21 muse_glimmer, 13 qwen4exp; formats 101, CLI 27, gguf 101 + 1
+  ignored, tokenizer 16, registry 4, serve 66, io 74 + 2 doctests);
+  `LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture` passes the same
+  1080 with **174 skip lines** (master 162 + 6 GLM-5 GPU kernel unit tests + 4 GPU integration
+  tests + 2 env-gated real GPU tests); release `loki-cli` and `loki-engine --features fixtures
+  --examples` builds succeed; dense/paged RTX 4080 regression hashes unchanged
+  (`0668393eb128cd8c33105d258ba8b60097a4aaeb238cdcd904ec939ecf459c30` dense 32-token 296 bytes;
+  `6545d742cf22510b7f176cc045175df25cdbaf4b67e0d4d6fe15d7b2c62da5d8` dense/paged 16-token 158
+  bytes). Audit fixes: exact-size per-submit uniform-arena allocation under a device-op lock
+  with wrap-only drains (no lifetime race / per-batch over-reservation), RAII validation/OOM
+  error scopes around init/forward/reset/readback with runner rollback, real-test capacity bug
+  fixed, serve `/props` `glm5_next` (+ synthetic test), `ModelInfo.offload = None` policy,
+  hybrid CPU-tail state allocated only for `N..45`, planner structural errors preserved, GPU
+  option validation + expert-type matrix tests. Env-gated release real tests (`LOKI_GLM5_MODEL`,
+  `LOKI_GLM5_RUN_SMOKE=1`, `LOKI_GLM5_GPU_CPU_CHAT=1`): 6 `glm5_next_real` passed (raw `Hi`
+  `[154822]`/top-3 `[154822,315,304]`/logprob -0.000108; CPU R1 tokens match
+  `[785,1196,374,10156]`; CPU same-session raw Hi 2.23 s / R1 prefill 15.0 s + 1.91 s decode)
+  and `glm5_next_real_hybrid` passed (40 GPU + 5 CPU layers load 4.3 s, raw `Hi` 3.73 s,
+  snapshot rejection).
+  Final full-GPU run: load 15.8 s, raw `Hi` 4.51 s, R1 cold prefill 38.7 s / 4-token decode
+  0.771 tok/s, warm prefill 21.2 s / 1.181 tok/s — slower than CPU page-cache path; 3-10 tok/s
+  target not reached (expert-streaming/PCIe-bound at 2 GiB host cache); timings and contention
+  caveat in `docs/GLM5_GPU.md`. Hygiene: banned project-name matches 0 repo-wide, no hardcoded
+  local paths in new code/tests/docs (checkpoint passed only via `LOKI_GLM5_MODEL`).
 - Dense GPU small-model speed (`feat/dense-gpu-speed`, merged master `0497988`): single-pass
   decode encoding + next-token command-buffer prefetch in `gpu.rs` (`GpuRunner::encode_decode_cb`,
   `prefetch_cmd`, `write_state` before submit) and warp-per-row 8-rows-per-workgroup decode kernels
@@ -2058,37 +2151,36 @@ tests (object-mode/schema subset, union types, numbers/integers, enum/const, esc
   Engram hot cache disabled), chat no-thinking -> `Paris.` stop and thinking -> reasoning-channel
   `"The user asks"` prefix; env-gated release tests with `LOKI_DEEPSEEK_V41_RUN_REAL=1` pin
   `[11111, 16]` -> `" Paris."` (5-token prompt ~5.8-6.2 s, 2-token decode ~0.84-0.97 s; near-tie
-  caveat documented in the test). DSpark/vision/GPU/hybrid/speculative/paged/snapshots/int8/
-  persistent caches/batched prefill/bounded expert LRU remain deferred. Details in
-  [DEEPSEEK_V41_CPU.md](DEEPSEEK_V41_CPU.md).
+  caveat documented in the test).
+- **GPU (`deepseek_v41/gpu.rs` + `shaders/deepseek_v41.wgsl`):** explicit wgpu hybrid runner
+  (`--device gpu|auto`, `--gpu-layers all|auto`; CPU runner unchanged for `--device cpu`/
+  `--gpu-layers 0`). Uploads all dense `f32`/`Q8_0`/`Q5_K` weights once (6.16 GiB), runs dense
+  GEMVs, mHC Sinkhorn mixes, RMSNorm, plain/YaRN RoPE, FP8/FP4 quant-dequant, compressors,
+  indexer scoring, sparse attention with sinks, raw `IQ1_M`/`IQ2_XXS`/`IQ2_XS` (clamped SwiGLU)
+  and F32 routed experts, shared expert, Engram projection/gate and the output head in WGSL;
+  router softmax/top-k and indexer candidate/top-k selection stay on the host from compact
+  readbacks; the Engram companion table is gathered on the host and routed experts are staged
+  per layer from the host mmap/RAM LRU cache (RAM-aware default min(57,344 MiB, physical
+  RAM/2), 8,192 MiB fallback, explicit opt-in override; positioned container reads on
+  misses) into a per-runner VRAM active buffer. `ModelInfo.deepseek_v41_gpu` reports the layout
+  and `kv_cache_bytes_at` returns the exact GPU per-slot state formula recomputed for the queried
+  capacity. Synthetic tests cover primitive kernel parity (plus indexer 2D grid and direct
+  Q8_0/Q5_K GEMV), tiny F32 and block-aligned quantized fixtures (measured <=6.1e-5, test bound
+  <1e-4; tiny <1e-6; host-cache invariance, rollback/multi-slot, arena wrap, budget preflight,
+  runner allocation scopes, RAM-aware default) and synthetic Engine layout/generate; the real
+  env-gated test verifies pinned `[11111, 16]` -> `" Paris."` and 4-token
+  `[11111, 16, 455, 6102]` -> `" Paris. The capital"` and measures release load 4.2-7.6 s,
+  warm host-cache 2.66-3.72 tok/s prefill / 3.49-4.77 tok/s reported decode (~0.28-0.38 s per
+  decode forward) vs cold 0.48-0.80 / 1.68-1.75 tok/s reported (~0.76-0.80 s per forward) and
+  CPU ~0.63 tok/s decode. Remaining
+  limits: no VRAM expert LRU/prefetch overlap, no batched prefill, ~49 syncs/~2000 dispatches
+  per token, scalar GGML decode loops (below the 5-11 tok/s target); DSpark/vision/speculative/
+  paged/snapshots/int8/partial layer offload remain deferred; explicit offload flags rejected
+  and `ModelInfo.offload` is `None` for this dedicated backend (layout in
+  `deepseek_v41_gpu`/summary). Details in
+  [DEEPSEEK_V41_GPU.md](DEEPSEEK_V41_GPU.md).
 
-- **MiniMax-M3.1-Flash GPU/hybrid backend (`feat/minimax-gpu`, based on master `55d6a77`):**
-  `minimaxm31_sakura` runs layers 0..N on the GPU (all 60 by default) through one WGSL module
-  (raw Q3_K/Q4_K/Q5_K/Q6_K/F32 GEMV and embeddings, RMSNorm, partial RoPE, f16 KV store, MSA
-  indexer scoring/selection/local forced block, sparse GQA attention, SwiGLU-OAI dense/shared
-  MLP, router sigmoid top-k/bias selection/weights, raw routed expert gate/up/down and combine)
-  plus optional CPU tail (`--gpu-layers N`, `--gpu-layers auto`, `--gpu-layers 0`). Dense weights
-  (7.20 GiB) are VRAM-resident; routed experts flow through a sharded VRAM LRU cache
-  (`--moe-expert-cache-mib`), a host-RAM LRU cache with bounded recycled-buffer pool
-  (`--moe-host-cache-mib`, default `min(32 GiB, RAM/3)` = 1247 slots on 96 GiB) and a persistent
-  mapped staging buffer; `--moe-fast-path auto|off` selects parallel/serial host staging;
-  `--vram-budget-mib` defaults to 12288 MiB (10% headroom, 138 VRAM slots at default; ~233 at
-  15000). Both paths report `kv_type="f16+f32"`, exact `kv_cache_bytes_at` accounting, optional
-  `ModelInfo.minimaxm3`/`.gpu` summary (serve `/props`, `loki info`), reconciled advisory offload
-  geometry/roofline, and explicit rejection of deferred DSpark/vision/paged/int8 KV/snapshots/
-  speculation. Fixed an MSA scratch-layout overlap (`sel`/`sel_scratch`/`attn_scores` sized by
-  `indexer_top_k`, not expert top-k); split MSA attention into score and value dispatches; added
-  GPU kernel/cache/rollback/planner unit+integration tests and an env-gated real release test
-  (`LOKI_MINIMAX_M3_MODEL`, `LOKI_MINIMAX_M3_RUN=1`). Real greedy tokens full GPU/CPU/hybrid
-  `[258, 92517, 300]` (` a ___ of`) for prompt `The capital of France is`; measured RTX 4080
-  release load 8.2-9.2 s, cold 5 prompt + 3 gen 15.3-17.0 s, warm repeat 4.60-4.63 s (~0.58 s/
-  token, ~1.7 tok/s) vs same-session CPU 5+1 gen 6.46-6.58 s; hybrid 59+1 `[258]` in 12.96 s.
-  Verification: `cargo fmt --all -- --check` clean; workspace/fixtures/no-default-features checks
-  zero warnings; `cargo test --workspace` 1057 passed, 0 failed, 2 ignored; no-adapter run same
-  1057 pass with 154 skip lines; dense 32-token SHA-256 `0668393e...59c30` (296 bytes) and
-  dense/paged 16-token `6545d742...da5d8` (158 bytes) unchanged; release `loki-cli` and
-  `loki-engine --features fixtures --examples` builds succeed. Details in
-  `docs/MINIMAX_M3_GPU.md` / `docs/MINIMAX_M3_CPU.md`.
+- Muse-Glimmer GPU/hybrid (`feat/muse-gpu`, merged master `55d6a77`): added `muse_glimmer/gpu.rs` + `shaders/muse_{gemv,embed,rmsnorm,qk_norm,rope,kv_store,attn,elem}.wgsl` and a layer-prefix hybrid runner (GPU layers + unchanged CPU tail with tail-only KV via `SlotState::new_range`/`forward_from_hidden`) for dense 30B IQ4_XS/Q5_K/Q6_K/F32. GPU kernels cover raw F32/IQ4_XS/Q5_K/Q6_K dense GEMV (8 rows/workgroup, 32-lane warp/row, IQ4NL shared table, fused Q/K/V and gate/up when compatible), embedding lookup, centered/weightless RMSNorm, per-head QK norm, sliding-only interleaved RoPE, f32 full/sliding-ring GQA attention, sigmoid gate, SwiGLU, post-norm residuals, and full-GPU final norm + untied head + logit scale/softcap. Automatic VRAM planner (default 14,336 MiB for Muse-Glimmer, 10% headroom, padded weights + aux + KV × slots + per-slot scratch/arena, per-layer KV plus matrix/head buffer-limit checks, bounded 256 MiB upload staging flushes, error scopes around shared/per-slot/forward GPU work, clean card-mismatch budget/OOM errors with Device::Auto automatic-plan reduced-prefix retry, `ModelInfo.offload = None`), `--device gpu|auto|cpu`, `--gpu-layers N|auto|all|0`, `--vram-budget-mib`; CPU fallback for auto only on adapter unavailability; hybrid rewinds check both tiers and fall back to full prefill on ring refusal; multi-slot-safe per-slot KV/scratch/uniform arena/bind groups; `RunnerBackend::{MuseGlimmerGpu,MuseGlimmerHybrid}` labels `gpu`/`hybrid (muse-glimmer, ...)`, `ModelInfo.muse_glimmer.gpu` layout, serve `/props` `muse_glimmer` (including `gpu`), exact `kv_cache_bytes_at` per-slot GPU+CPU formula, CLI guard removed `muse-glimmer` (kept minimax/glm/deepseek), `loki info`/`tokenize` CPU validation-probe behavior documented. Deferred rejections unchanged (int8 KV, paged KV, snapshots, spec/DFlash2, persistent cache, vision, MoE flags, non-default GPU weights); batched prompt prefill/GEMM deferred (sequential token prefill documented). Tests: new F32/quantized synthetic parity (`< 1e-4` asserted; max abs ~5.9e-7 F32, ~2.2e-6 quantized, ~7.2e-7 mixed non-fused layer, all four storage types, plus odd-row vocab-65/FFN-49 F32 and hidden-512 multi-block odd-row embed/head fixtures), planner matrix/head buffer-limit fallback test, `GpuLayers::All` 3 MiB -> 1-layer hybrid alias test, RAII error-scope and card-mismatch OOM/retry unit tests, hybrid splits/KV-ring wrap/rewind/prompt-cache fallback, budget/layer/type negatives, multi-slot concurrent Engine test, serve `/props` test, env-gated real GPU/CPU greedy + speed test (`LOKI_MUSE_GLIMMER_MODEL`, optional `LOKI_MUSE_GLIMMER_CHAT_GREEDY=1`; latest release run 21/21 `muse_glimmer` tests). Verification: `cargo fmt --all -- --check` clean; `cargo check --workspace --all-targets`, `-p loki-engine --features fixtures --all-targets`, `-p loki-engine --no-default-features --all-targets` zero warnings; `cargo test --workspace` **1051 unit/integration + 2 doctests = 1053 passed, 0 failed, 2 ignored** (RTX 4080 zero GPU adapter skips; `loki-engine` 663 passed + 1 ignored incl. 21 `muse_glimmer`, `loki-serve` 65); `LOKI_GPU_ADAPTER=__no_such_adapter__ cargo test --workspace -- --nocapture` same 1053 pass with **154 skip lines** (150 after merging master + 4 new GPU/skip lines); release builds `loki-cli` + `loki-engine --features fixtures --examples`; dense/paged regression hashes unchanged (`0668393e...` 296-byte dense 32-token, `6545d742...` 158-byte paged/dense 16-token). Real IQ4_XS artifact (15,218,454,464 B, ctx 512, release single runs, shared machine): default 14,336 MiB selects 50/52 GPU layers (12.65 GiB weights, 50 MiB KV/slot) load 8.8-18.1 s (latest 12.85 s); raw France greedy first run prompt 1.14-3.78 s (2.7-13.1 tok/s) / decode 0.568-0.595 s (11.8-12.3 tok/s), warm cached rerun decode 7.8-12.7 tok/s (latest 550.5 ms = 12.72 tok/s); 166-token chat prompt 9.44-10.22 s (16.2-17.6 tok/s) / decode 12.8-14.7 tok/s; CPU baseline 1.5-3.7 tok/s in same runs (latest 2.85); `--vram-budget-mib 12288` selects 42/52 layers and ran ~8.3-9.4 tok/s decode; raw France and chat golden tokens exact on both paths (`Paris`, stop EOT). Docs new `docs/MUSE_GLIMMER_GPU.md`; updates to `docs/MUSE_GLIMMER_CPU.md`, README, REFERENCE, MODEL_FORMATS, PORTING, ROADMAP_MODELS, fixtures README; neutral naming, no hardcoded local paths, README forbidden names 0. Remaining limits: batched prefill/GEMM, raw GEMV bandwidth utilization (~15-25% measured), full GPU on 16 GB not fit (weights+head+KV ~>14.5 GiB planned), 2-layer CPU tail, deferred features listed above.
 
 ## Notes on upstream compatibility
 

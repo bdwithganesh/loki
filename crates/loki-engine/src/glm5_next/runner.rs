@@ -982,6 +982,215 @@ impl Glm5NextRunner {
     }
 }
 
+/// CPU tail of a `glm5-next` hybrid run: executes text layers
+/// `start_layer..text_layers` plus the final collapse/output head from a
+/// 4-stream residual stack produced by the GPU prefix.
+///
+/// The full CPU runner above is unchanged; this tail reuses the same weight
+/// tables, layer kernels and slot-state layout so a `start_layer == 0` tail
+/// (given an embedding stack) reproduces the CPU path numerically.
+pub struct Glm5NextCpuTailRunner {
+    gguf: Arc<GgufFile>,
+    cfg: Glm5NextConfig,
+    capacity: usize,
+    start_layer: usize,
+    pos: usize,
+    state: SlotState,
+    logits: Vec<f32>,
+    weights: RunnerWeights,
+}
+
+impl Glm5NextCpuTailRunner {
+    pub fn new(
+        gguf: Arc<GgufFile>,
+        cfg: Glm5NextConfig,
+        capacity: usize,
+        start_layer: usize,
+    ) -> Result<Self, EngineError> {
+        if capacity == 0 {
+            return Err(EngineError::Inference(
+                "glm5-next context capacity must be positive".into(),
+            ));
+        }
+        cfg.validate_layout()?;
+        if HC_STREAMS != 4 || cfg.mla.heads == 0 {
+            return Err(EngineError::UnsupportedFeature(
+                "glm5-next runner requires the validated GLM-5.3-Flash geometry".into(),
+            ));
+        }
+        if cfg.clamp_exp.len() < cfg.text_layers || cfg.clamp_shexp.len() < cfg.text_layers {
+            return Err(EngineError::UnsupportedFeature(
+                "glm5-next clamp tables do not cover every text layer".into(),
+            ));
+        }
+        if start_layer >= cfg.text_layers {
+            return Err(EngineError::Inference(format!(
+                "glm5-next CPU tail start layer {start_layer} is outside 0..{}",
+                cfg.text_layers
+            )));
+        }
+        let weights = RunnerWeights::load(&gguf, &cfg)?;
+        let logits = vec![0.0f32; cfg.n_vocab];
+        let state = SlotState::new_range(&cfg, start_layer);
+        Ok(Self {
+            gguf,
+            cfg,
+            capacity,
+            start_layer,
+            pos: 0,
+            state,
+            logits,
+            weights,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.state.reset();
+        self.pos = 0;
+    }
+
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn start_layer(&self) -> usize {
+        self.start_layer
+    }
+
+    pub fn kv_bytes(&self) -> usize {
+        self.state_bytes_at(self.capacity)
+    }
+
+    pub fn state_bytes_at(&self, capacity: usize) -> usize {
+        (self.start_layer..self.cfg.text_layers)
+            .map(|layer| SlotState::layer_byte_size(&self.cfg, capacity, layer))
+            .fold(0usize, |acc, v| acc.saturating_add(v))
+    }
+
+    /// Number of layers for which this tail actually allocated state.
+    #[doc(hidden)]
+    pub fn allocated_state_layers(&self) -> usize {
+        self.state.kda.iter().filter(|slot| slot.is_some()).count()
+            + self.state.mla.iter().filter(|slot| slot.is_some()).count()
+    }
+
+    pub fn logits(&self) -> &[f32] {
+        &self.logits
+    }
+
+    /// Run the CPU tail layers on `stack` (4-stream residual, `[4, hidden]`).
+    pub fn forward_stack(
+        &mut self,
+        stack: &mut [f32],
+        pos: usize,
+        need_logits: bool,
+    ) -> Result<(), EngineError> {
+        let hidden = self.cfg.n_embd;
+        let width = self.cfg.hc_width();
+        if stack.len() != width {
+            return Err(EngineError::Inference(format!(
+                "glm5-next CPU tail stack has {} values, expected {width}",
+                stack.len()
+            )));
+        }
+        if pos != self.pos {
+            return Err(EngineError::Inference(format!(
+                "glm5-next CPU tail position mismatch: expected {pos}, runner is at {}",
+                self.pos
+            )));
+        }
+        if pos >= self.capacity {
+            return Err(EngineError::ContextLengthExceeded {
+                needed: pos + 1,
+                capacity: self.capacity,
+            });
+        }
+        for layer in self.start_layer..self.cfg.text_layers {
+            let gguf = self.gguf.as_ref();
+            let cfg = &self.cfg;
+            let weights = &self.weights;
+            let state = &mut self.state;
+            let p = format!("blk.{layer}.");
+            let (attn_in, plan) = hc_prepare(
+                gguf,
+                cfg,
+                &format!("{p}hc_attn_fn.weight"),
+                &weights.hc[layer].attn_base,
+                &weights.hc[layer].attn_scale,
+                &weights.attn_norm[layer],
+                stack,
+            )?;
+            let attn_out = if cfg.is_mla(layer) {
+                let w = weights.mla[layer].as_ref().ok_or_else(|| {
+                    EngineError::Inference(format!("missing MLA weights for layer {layer}"))
+                })?;
+                let st = state.mla[layer].as_mut().ok_or_else(|| {
+                    EngineError::Inference(format!("missing MLA state for layer {layer}"))
+                })?;
+                mla_layer(gguf, cfg, w, layer, &attn_in, pos, st)?
+            } else {
+                let w = weights.kda[layer].as_ref().ok_or_else(|| {
+                    EngineError::Inference(format!("missing KDA weights for layer {layer}"))
+                })?;
+                let st = state.kda[layer].as_mut().ok_or_else(|| {
+                    EngineError::Inference(format!("missing KDA state for layer {layer}"))
+                })?;
+                kda_layer(gguf, cfg, w, layer, &attn_in, st)?
+            };
+            hc_combine(stack, &attn_out, &plan.post, &plan.comb, hidden);
+
+            let (ffn_in, plan2) = hc_prepare(
+                gguf,
+                cfg,
+                &format!("{p}hc_ffn_fn.weight"),
+                &weights.hc[layer].ffn_base,
+                &weights.hc[layer].ffn_scale,
+                &weights.ffn_norm[layer],
+                stack,
+            )?;
+            let ffn_out = if cfg.is_dense(layer) {
+                dense_mlp(gguf, cfg, layer, &ffn_in)?
+            } else {
+                moe_layer(gguf, cfg, weights, layer, &ffn_in)?
+            };
+            hc_combine(stack, &ffn_out, &plan2.post, &plan2.comb, hidden);
+        }
+        if need_logits {
+            let mut collapsed = vec![0.0f32; hidden];
+            let inv_streams = 1.0 / HC_STREAMS as f32;
+            for (d, dst) in collapsed.iter_mut().enumerate() {
+                let mut sum = 0.0f32;
+                for s in 0..HC_STREAMS {
+                    sum += stack[s * hidden + d];
+                }
+                *dst = sum * inv_streams;
+            }
+            let mut head_in = vec![0.0f32; hidden];
+            rms_norm(
+                &collapsed,
+                &self.weights.output_norm,
+                self.cfg.rms_eps,
+                &mut head_in,
+            );
+            let view = mat_view(self.gguf.as_ref(), "output.weight")?;
+            if view.cols != hidden || view.rows != self.cfg.n_vocab {
+                return Err(EngineError::Inference(format!(
+                    "output.weight has {} rows x {} cols, expected {} rows x {hidden} cols",
+                    view.rows, view.cols, self.cfg.n_vocab
+                )));
+            }
+            self.logits.resize(self.cfg.n_vocab, 0.0);
+            matvec_view(&view, 0, &head_in, &mut self.logits)?;
+        }
+        self.pos = pos + 1;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod real_weight_parity_tests {
     use super::*;

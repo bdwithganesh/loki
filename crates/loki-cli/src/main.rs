@@ -25,7 +25,7 @@ struct Cli {
     /// Directory holding downloaded GGUF models.
     #[arg(long, global = true, env = "LOKI_MODELS_DIR", default_value = "models")]
     models_dir: PathBuf,
-    /// Compute device: auto (GPU when available), cpu, or gpu.
+    /// Compute device: auto (GPU/hybrid when available; CPU fallback only when no adapter is available), cpu, or gpu.
     #[arg(
         long,
         global = true,
@@ -43,13 +43,13 @@ struct Cli {
         default_value = "f16"
     )]
     gpu_weights: CliGpuWeights,
-    /// GPU layer offload: last N transformer layers (+ output head) on the GPU; 0 = CPU only, omit for all layers, 'auto' picks the most layers fitting --vram-budget-mib.
+    /// GPU layer offload: N layers on the GPU (standard dense models: last N + head; muse-glimmer: GPU prefix 0..N + CPU tail); 0 = CPU only. Omit for all layers on standard models; on muse-glimmer omitted/'all'/'auto' all run the VRAM planner (full GPU when it fits, else the largest prefix fitting --vram-budget-mib). 'auto' picks the most layers fitting --vram-budget-mib.
     #[arg(
         long = "gpu-layers",
         global = true,
         env = "LOKI_GPU_LAYERS",
         value_parser = parse_gpu_layers,
-        value_name = "N|auto"
+        value_name = "N|auto|all"
     )]
     gpu_layers: Option<GpuLayers>,
     /// KV cache element format: f16 (default) or int8 (roughly half the KV memory; symmetric per-head scales).
@@ -61,7 +61,7 @@ struct Cli {
         default_value = "f16"
     )]
     kv_type: CliKvType,
-    /// VRAM budget in MiB used by `--gpu-layers auto` (default 12288; override for your GPU/VRAM budget).
+    /// VRAM budget in MiB used by the automatic GPU layer planner (default 12288; muse-glimmer default 14336 on 16 GB cards; override for your GPU/VRAM budget).
     #[arg(
         long = "vram-budget-mib",
         global = true,
@@ -88,7 +88,7 @@ struct Cli {
         value_name = "MIB"
     )]
     ram_budget_mib: Option<u64>,
-    /// Host RAM LRU cache budget in MiB for standard llama-family MoE routed experts (0 disables the cache; overrides --ram-budget-mib for the expert tier). MiMo2 uses --host-expert-cache-mib.
+    /// Host-RAM LRU cache budget in MiB for standard llama-family MoE routed experts, glm5-next and MiniMax-M3.1 GPU/hybrid (0 disables the cache; overrides --ram-budget-mib for the expert tier). MiniMax-M3.1 defaults to min(32 GiB, RAM/8) (1 GiB fallback) shared between its GPU host tier and hybrid CPU tail; MiMo2 and DeepSeek-V4.1 GPU use --host-expert-cache-mib.
     #[arg(
         long = "moe-host-cache-mib",
         global = true,
@@ -135,7 +135,7 @@ struct Cli {
         value_name = "KIB"
     )]
     kv_page_kib: Option<u32>,
-    /// MoE expert-cache budget in MiB: GPU MoE pool-only budget (0 disables GPU MoE; default uses remaining VRAM budget after weights/KV/scratch; the mapped upload ring of min(pool slots,8) slots is budgeted additionally within --vram-budget-mib), or the CPU MiniMax-M3 shared raw routed-expert LRU cache budget (0 disables the cache; default 32 GiB).
+    /// MoE expert-cache budget in MiB: GPU MoE pool-only budget (0 disables GPU MoE; default uses remaining VRAM budget after weights/KV/scratch; the mapped upload ring of min(pool slots,8) slots is budgeted additionally within --vram-budget-mib), glm5-next GPU routed-expert VRAM LRU budget (0 streams every expert; omitted fills leftover VRAM up to 8 GiB), or the CPU MiniMax-M3 shared raw routed-expert LRU cache budget (0 disables the cache; default 32 GiB).
     #[arg(
         long = "moe-expert-cache-mib",
         global = true,
@@ -144,10 +144,11 @@ struct Cli {
         value_name = "MIB"
     )]
     moe_expert_cache_mib: Option<u64>,
-    /// Host-RAM routed-expert LRU cache budget in MiB for the `mimo2` GPU
-    /// backend (`None` uses `min(32 GiB, physical RAM / 8)`; `Some(0)`
-    /// disables the host heap tier; explicit positive values must fit at least
-    /// one packed expert slot).
+    /// Host-RAM routed-expert LRU cache budget in MiB for the `mimo2`, `deepseek_v41` and
+    /// `glm5-next` GPU backends. Omitted derives a safe default from physical RAM (`mimo2` and
+    /// `glm5-next`: min(32 GiB, RAM/8); `deepseek_v41`: min(57344 MiB, RAM/2); both fall back to
+    /// 8192 MiB when RAM is unknown); `Some(0)` disables the host heap tier; explicit positive
+    /// values (up to 1 TiB) are an opt-in override and must fit at least one packed expert slot.
     #[arg(
         long = "host-expert-cache-mib",
         global = true,
@@ -232,15 +233,15 @@ struct Cli {
         value_name = "MIB"
     )]
     engram_cache_mib: u64,
-    /// DeepSeek-V4.1 routed-expert cache budget in MiB (v1 reads routed experts via mmap demand paging; budget is recorded/reported).
+    /// DeepSeek-V4.1 routed-expert cache budget in MiB. CPU backend: recorded/reported (default 57344 MiB; experts are read via direct mmap demand paging). wgpu hybrid backend: optional override for the host-RAM expert LRU budget (same as --host-expert-cache-mib, which takes precedence; 0 disables it; omitted uses the RAM-aware default).
     #[arg(
         long = "expert-cache-mib",
         global = true,
         env = "LOKI_EXPERT_CACHE_MIB",
-        default_value_t = loki::engine::DEFAULT_DEEPSEEK_V41_EXPERT_CACHE_MIB,
+        value_parser = parse_moe_expert_cache_mib,
         value_name = "MIB"
     )]
-    expert_cache_mib: u64,
+    expert_cache_mib: Option<u64>,
     /// DeepSeek-V4.1 prefill chunk size in tokens.
     #[arg(
         long = "prefill-chunk",
@@ -448,7 +449,7 @@ struct RuntimeFlags {
     deepseek_engram_table: Option<PathBuf>,
     deepseek_no_engram: bool,
     deepseek_engram_cache_mib: u64,
-    deepseek_expert_cache_mib: u64,
+    deepseek_expert_cache_mib: Option<u64>,
     deepseek_prefill_chunk: usize,
     deepseek_expert_io_threads: usize,
 }
@@ -496,7 +497,7 @@ impl RuntimeFlags {
         loki::engine::DeepSeekLoadExtras {
             engram_table,
             engram_cache_mib: Some(self.deepseek_engram_cache_mib),
-            expert_cache_mib: Some(self.deepseek_expert_cache_mib),
+            expert_cache_mib: self.deepseek_expert_cache_mib,
             no_engram,
             prefill_chunk: Some(self.deepseek_prefill_chunk),
             expert_io_threads: Some(self.deepseek_expert_io_threads),
@@ -1091,11 +1092,13 @@ fn resolve_model(arg: &str, models_dir: &Path) -> Result<PathBuf> {
     )
 }
 
-fn cpu_only_arch_name(arch: Option<&str>) -> Option<&str> {
-    match arch {
-        Some(arch @ ("glm5-next" | "muse-glimmer" | "deepseek_v41")) => Some(arch),
-        _ => None,
-    }
+fn cpu_only_arch_name(_arch: Option<&str>) -> Option<&str> {
+    // No currently supported dedicated architecture is CPU-only: glm5-next,
+    // muse-glimmer, deepseek_v41, qwen4exp, mimo2 and minimaxm31_sakura all
+    // have wgpu GPU/hybrid backends. Keep this boundary guard for any future
+    // genuinely CPU-only architecture; explicit GPU-layer flags currently pass
+    // through to Engine::load for validation on every architecture.
+    None
 }
 
 fn explicit_gpu_layers_guard(arch: Option<&str>, explicit: bool, layers: GpuLayers) -> Result<()> {
@@ -1109,11 +1112,11 @@ fn explicit_gpu_layers_guard(arch: Option<&str>, explicit: bool, layers: GpuLaye
     Ok(())
 }
 
-/// Reject explicit GPU-layer requests for CPU-only architectures
-/// (`glm5-next`, `muse-glimmer`, `deepseek_v41`) at the CLI boundary, where the
-/// implicit all-layers default is distinguishable from a flag. `qwen4exp`,
-/// `mimo2` and `minimaxm31_sakura` implement GPU/hybrid backends, so their
-/// explicit GPU-layer requests reach `Engine::load` for validation.
+/// Reject explicit GPU-layer requests for genuinely CPU-only architectures at
+/// the CLI boundary, where the implicit all-layers default is distinguishable
+/// from a flag. Every currently supported dedicated architecture has a
+/// GPU/hybrid runner, so today this guard is empty and explicit GPU-layer
+/// requests reach `Engine::load` for validation.
 fn reject_explicit_gpu_layers_for_cpu_only(
     path: &Path,
     layers: GpuLayers,
@@ -2587,25 +2590,27 @@ mod tests {
     }
 
     #[test]
-    fn explicit_gpu_layers_guard_rejects_cpu_only_architectures() {
-        for arch in ["glm5-next", "muse-glimmer", "deepseek_v41"] {
+    fn explicit_gpu_layers_guard_is_empty_for_supported_architectures() {
+        // Every dedicated architecture now has CPU + wgpu GPU/hybrid support:
+        // the CPU-only guard must stay empty and explicit GPU-layer requests
+        // must pass through to Engine::load for each one.
+        for arch in [
+            "minimaxm31_sakura",
+            "qwen4exp",
+            "mimo2",
+            "muse-glimmer",
+            "deepseek_v41",
+            "glm5-next",
+        ] {
+            assert_eq!(cpu_only_arch_name(Some(arch)), None, "{arch}");
             for layers in [GpuLayers::All, GpuLayers::Auto, GpuLayers::Fixed(4)] {
-                let err = explicit_gpu_layers_guard(Some(arch), true, layers)
-                    .expect_err("explicit GPU layer request must be rejected");
-                assert!(err.to_string().contains(arch), "{err}");
+                assert!(
+                    explicit_gpu_layers_guard(Some(arch), true, layers).is_ok(),
+                    "{arch} {layers}"
+                );
             }
             assert!(explicit_gpu_layers_guard(Some(arch), true, GpuLayers::Fixed(0)).is_ok());
             assert!(explicit_gpu_layers_guard(Some(arch), false, GpuLayers::All).is_ok());
-            assert_eq!(cpu_only_arch_name(Some(arch)), Some(arch));
-        }
-        // qwen4exp, mimo2 and minimaxm31_sakura have GPU/hybrid runners, so
-        // explicit GPU layers pass the CLI guard and are validated by the
-        // engine.
-        for arch in ["qwen4exp", "mimo2", "minimaxm31_sakura"] {
-            for layers in [GpuLayers::All, GpuLayers::Auto, GpuLayers::Fixed(4)] {
-                assert!(explicit_gpu_layers_guard(Some(arch), true, layers).is_ok());
-            }
-            assert_eq!(cpu_only_arch_name(Some(arch)), None);
         }
         assert!(explicit_gpu_layers_guard(Some("llama"), true, GpuLayers::All).is_ok());
         assert!(explicit_gpu_layers_guard(None, true, GpuLayers::Auto).is_ok());
@@ -2668,7 +2673,7 @@ mod tests {
             deepseek_engram_table: None,
             deepseek_no_engram: false,
             deepseek_engram_cache_mib: 64,
-            deepseek_expert_cache_mib: 1024,
+            deepseek_expert_cache_mib: Some(1024),
             deepseek_prefill_chunk: 128,
             deepseek_expert_io_threads: 4,
         }
@@ -2836,7 +2841,7 @@ mod tests {
         );
         assert!(cli.no_engram);
         assert_eq!(cli.engram_cache_mib, 64);
-        assert_eq!(cli.expert_cache_mib, 1024);
+        assert_eq!(cli.expert_cache_mib, Some(1024));
         assert_eq!(cli.prefill_chunk, 128);
         assert_eq!(cli.expert_io_threads, 4);
 
@@ -2845,7 +2850,7 @@ mod tests {
         assert_eq!(defaults.engram_table, None);
         assert!(!defaults.no_engram);
         assert_eq!(defaults.engram_cache_mib, 2048);
-        assert_eq!(defaults.expert_cache_mib, 57_344);
+        assert_eq!(defaults.expert_cache_mib, None);
         assert_eq!(defaults.prefill_chunk, 512);
         assert_eq!(defaults.expert_io_threads, 8);
     }

@@ -98,9 +98,22 @@ pub struct SlotState {
 
 impl SlotState {
     pub fn new(cfg: &Glm5NextConfig) -> Self {
+        Self::new_range(cfg, 0)
+    }
+
+    /// Allocate state only for layers `start_layer..cfg.text_layers` (prefix
+    /// entries stay `None` with no heap allocation). Used by the hybrid CPU
+    /// tail so its host RAM matches `state_bytes_at`/`Glm5NextGpuLayout`
+    /// instead of duplicating the GPU-resident prefix state.
+    pub fn new_range(cfg: &Glm5NextConfig, start_layer: usize) -> Self {
         let mut kda = Vec::with_capacity(cfg.text_layers);
         let mut mla = Vec::with_capacity(cfg.text_layers);
         for layer in 0..cfg.text_layers {
+            if layer < start_layer {
+                kda.push(None);
+                mla.push(None);
+                continue;
+            }
             match cfg.layer_types.get(layer) {
                 Some(MixerKind::Mla) => {
                     kda.push(None);
@@ -129,6 +142,33 @@ impl SlotState {
         self.tokens.clear();
     }
 
+    /// Resident bytes of one text layer's state at `capacity` positions.
+    pub fn layer_byte_size(cfg: &Glm5NextConfig, capacity: usize, layer: usize) -> usize {
+        match cfg.layer_types.get(layer) {
+            Some(MixerKind::Mla) => {
+                let groups = capacity.div_ceil(cfg.indexer.kpool.max(1));
+                capacity
+                    .saturating_mul(cfg.mla.kv_lora)
+                    .saturating_add(groups.saturating_mul(cfg.indexer.dim))
+                    .saturating_add(
+                        2usize
+                            .saturating_mul(cfg.indexer.kpool)
+                            .saturating_mul(cfg.indexer.dim),
+                    )
+                    .saturating_mul(4)
+            }
+            _ => {
+                let conv = 3usize.saturating_mul(cfg.kda.qkv_dim).saturating_mul(3);
+                let ssm = cfg
+                    .kda
+                    .heads
+                    .saturating_mul(cfg.kda.head_dim)
+                    .saturating_mul(cfg.kda.head_dim);
+                conv.saturating_add(ssm).saturating_mul(4)
+            }
+        }
+    }
+
     /// Resident bytes for the state at `capacity` positions.
     ///
     /// KDA layers hold fixed recurrent matrices plus convolution history; MLA
@@ -136,27 +176,20 @@ impl SlotState {
     /// indexer key (`index_dim / kpool` per position amortized) for complete
     /// groups and the fixed two-row incomplete group tail.
     pub fn byte_size(&self, cfg: &Glm5NextConfig, capacity: usize) -> usize {
-        let kda_layer_bytes = {
-            let conv = 3usize.saturating_mul(cfg.kda.qkv_dim).saturating_mul(3);
-            let ssm = cfg
-                .kda
-                .heads
-                .saturating_mul(cfg.kda.head_dim)
-                .saturating_mul(cfg.kda.head_dim);
-            conv.saturating_add(ssm).saturating_mul(4)
-        };
-        let groups = capacity.div_ceil(cfg.indexer.kpool.max(1));
-        let mla_layer_bytes = capacity
-            .saturating_mul(cfg.mla.kv_lora)
-            .saturating_add(groups.saturating_mul(cfg.indexer.dim))
-            .saturating_add(
-                2usize
-                    .saturating_mul(cfg.indexer.kpool)
-                    .saturating_mul(cfg.indexer.dim),
-            )
-            .saturating_mul(4);
-        (cfg.kda_layers() as usize)
-            .saturating_mul(kda_layer_bytes)
-            .saturating_add((cfg.mla_layers() as usize).saturating_mul(mla_layer_bytes))
+        (0..cfg.text_layers)
+            .map(|layer| Self::layer_byte_size(cfg, capacity, layer))
+            .fold(0usize, |acc, v| acc.saturating_add(v))
+    }
+
+    /// Resident bytes for a layer range `start..end` at `capacity` positions.
+    pub fn byte_size_range(
+        cfg: &Glm5NextConfig,
+        capacity: usize,
+        start: usize,
+        end: usize,
+    ) -> usize {
+        (start..end.min(cfg.text_layers))
+            .map(|layer| Self::layer_byte_size(cfg, capacity, layer))
+            .fold(0usize, |acc, v| acc.saturating_add(v))
     }
 }
