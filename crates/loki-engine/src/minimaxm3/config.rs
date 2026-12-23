@@ -557,7 +557,9 @@ impl MinimaxM3Config {
         self.state_bytes(1).unwrap_or(usize::MAX)
     }
 
-    /// Validate that `capacity` fits the CPU state budget.
+    /// Validate that `capacity` fits the numeric CPU state limits (positive,
+    /// <= [`MAX_CONTEXT_CAP`], <= [`MAX_STATE_BYTES`]). RAM-aware admission is
+    /// enforced by the engine/backend with the effective host memory profile.
     pub fn validate_capacity(&self, capacity: usize) -> Result<usize, EngineError> {
         if capacity == 0 {
             return Err(EngineError::Inference(
@@ -579,15 +581,6 @@ impl MinimaxM3Config {
                 "minimaxm3 state needs {bytes} bytes for {capacity} positions, exceeding the 64 GiB per-slot state cap"
             )));
         }
-        // RAM-aware guard: reject state that would exceed the safe anonymous
-        // host-state budget on this machine (for example 32K state on 12 GB).
-        crate::memory::check_host_state_budget(
-            &crate::memory::HostMemory::cached(),
-            false,
-            bytes as u64,
-            &format!("minimaxm3 state at {capacity} tokens"),
-        )
-        .map_err(EngineError::Inference)?;
         Ok(bytes)
     }
 

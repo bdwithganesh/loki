@@ -2070,7 +2070,9 @@ impl MuseGlimmerGpuRunner {
         gpu_layers: usize,
         vram_budget_mib: Option<u64>,
     ) -> Result<Self, EngineError> {
-        let budget_mib = vram_budget_mib.unwrap_or(DEFAULT_MUSE_VRAM_BUDGET_MIB);
+        let budget_mib = vram_budget_mib.unwrap_or_else(|| {
+            crate::memory::default_vram_budget_mib(DEFAULT_MUSE_VRAM_BUDGET_MIB, false)
+        });
         let shared = MuseGlimmerGpuShared::new(gguf, cfg, capacity, 1, gpu_layers, budget_mib)?;
         shared.create_runner()
     }
@@ -2762,7 +2764,9 @@ impl MuseGlimmerHybridRunner {
                 cfg.n_layer
             )));
         }
-        let budget_mib = vram_budget_mib.unwrap_or(DEFAULT_MUSE_VRAM_BUDGET_MIB);
+        let budget_mib = vram_budget_mib.unwrap_or_else(|| {
+            crate::memory::default_vram_budget_mib(DEFAULT_MUSE_VRAM_BUDGET_MIB, false)
+        });
         let cpu =
             MuseGlimmerRunner::new_range(Arc::clone(&gguf), cfg.clone(), capacity, gpu_layers)?;
         let shared = MuseGlimmerGpuShared::new(gguf, cfg, capacity, 1, gpu_layers, budget_mib)?;

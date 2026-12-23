@@ -282,9 +282,16 @@ pub fn state_layers_bytes(
 /// Exact resident bytes for one slot's text-layer state at `capacity`
 /// positions without allocating the state.
 pub fn state_bytes_for(cfg: &Mimo2Config, capacity: usize) -> usize {
+    state_bytes_from_layer(cfg, capacity, 0)
+}
+
+/// Exact resident bytes for text layers `start_layer..cfg.text_layers` at
+/// `capacity` positions without allocating the state (hybrid CPU tail).
+pub fn state_bytes_from_layer(cfg: &Mimo2Config, capacity: usize, start_layer: usize) -> usize {
+    let start = start_layer.min(cfg.text_layers);
     let mut full_layers = 0usize;
     let mut swa_layers = 0usize;
-    for layer in 0..cfg.text_layers {
+    for layer in start..cfg.text_layers {
         if cfg.is_swa(layer) {
             swa_layers += 1;
         } else {

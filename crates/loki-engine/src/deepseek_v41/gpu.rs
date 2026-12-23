@@ -1507,7 +1507,7 @@ impl DeepSeekV41GpuShared {
             cache
         };
         let vram_budget_mib = options.vram_budget_mib.unwrap_or_else(|| {
-            crate::memory::default_vram_budget_mib_for(
+            crate::memory::default_vram_budget_mib(
                 DEFAULT_DEEPSEEK_V41_VRAM_BUDGET_MIB,
                 options.low_memory,
             )

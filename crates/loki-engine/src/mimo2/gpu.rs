@@ -4243,7 +4243,7 @@ impl Mimo2GpuRunner {
             )));
         }
         let budget_mib = options.vram_budget_mib.unwrap_or_else(|| {
-            crate::memory::default_vram_budget_mib_for(DEFAULT_VRAM_BUDGET_MIB, options.low_memory)
+            crate::memory::default_vram_budget_mib(DEFAULT_VRAM_BUDGET_MIB, options.low_memory)
         });
         let prefetch = options.fast_path != MoeFastPath::Off;
         let prefill_chunk = options.prefill_chunk.unwrap_or(if options.low_memory {
@@ -6010,7 +6010,7 @@ impl Mimo2HybridRunner {
             )));
         }
         let budget_mib = options.vram_budget_mib.unwrap_or_else(|| {
-            crate::memory::default_vram_budget_mib_for(DEFAULT_VRAM_BUDGET_MIB, options.low_memory)
+            crate::memory::default_vram_budget_mib(DEFAULT_VRAM_BUDGET_MIB, options.low_memory)
         });
         let prefetch = options.fast_path != MoeFastPath::Off;
         let cpu = Mimo2Runner::new(Arc::clone(&gguf), cfg.clone(), capacity)?;

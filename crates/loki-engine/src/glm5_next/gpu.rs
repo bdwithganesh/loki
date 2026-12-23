@@ -2580,10 +2580,7 @@ impl Glm5NextGpuShared {
         )?;
         // ---- budget and cache sizing ----
         let effective_budget_mib = options.vram_budget_mib.unwrap_or_else(|| {
-            crate::memory::default_vram_budget_mib_for(
-                DEFAULT_GLM5_VRAM_BUDGET_MIB,
-                options.low_memory,
-            )
+            crate::memory::default_vram_budget_mib(DEFAULT_GLM5_VRAM_BUDGET_MIB, options.low_memory)
         });
         if effective_budget_mib == 0 {
             return Err(EngineError::UnsupportedFeature(
@@ -4387,6 +4384,16 @@ impl Glm5NextHybridRunner {
         self.gpu
             .state_bytes_at(capacity)
             .saturating_add(self.cpu.state_bytes_at(capacity))
+    }
+
+    /// Per-slot GPU-prefix state bytes at the runner capacity.
+    pub fn gpu_state_bytes(&self) -> usize {
+        self.gpu.state_bytes_at(self.capacity)
+    }
+
+    /// Per-slot host CPU-tail state bytes at the runner capacity.
+    pub fn cpu_state_bytes(&self) -> usize {
+        self.cpu.state_bytes_at(self.capacity)
     }
 
     pub fn logits(&self) -> &[f32] {
