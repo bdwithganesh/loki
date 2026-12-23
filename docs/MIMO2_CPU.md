@@ -8,9 +8,10 @@ dense/attention kernels + existing raw Q3_K/Q4_K/Q5_K expert kernels, VRAM LRU
 expert cache + host mmap/parallel staging, full 48-layer GPU and prefix-hybrid
 CPU-tail modes) is implemented in `crates/loki-engine/src/mimo2/gpu.rs` and
 documented in [`MIMO2_GPU.md`](MIMO2_GPU.md); `--device cpu` (and `--gpu-layers 0`)
-keeps this CPU path unchanged. NextN/MTP drafting, speculative decoding, paged KV,
-slot snapshots, int8 KV and vision/audio input are deferred; the loader rejects
-those options explicitly instead of silently ignoring them.
+keeps this CPU path unchanged. CPU speculative decoding (prompt-lookup / draft GGUF) is
+supported; NextN/MTP execution, paged KV, slot snapshots, int8 KV and vision/audio input
+are deferred; the loader rejects those options explicitly instead of silently ignoring them.
+See [`SPECULATION.md`](SPECULATION.md).
 
 ## Geometry and schedule
 
@@ -240,11 +241,11 @@ unit tests.
   non-CPU `--gpu-layers` is still rejected for `qwen4exp`, `minimaxm31_sakura` and
   `glm5-next`.
 - Deferred options fail fast with `EngineError::UnsupportedFeature` naming the
-  architecture: speculative decoding/draft model, paged KV flags, prompt-cache
-  directory/snapshots, int8 KV ("mimo2 uses an f32 KV cache"), non-default GPU weight
-  formats and, on the CPU path, MoE expert cache/GPU layer/VRAM options. Snapshot and
-  speculative verification APIs also return clear unsupported errors. NextN/MTP
-  execution, vision/audio input, Hugging Face/SafeTensors conversion and (on the
+  architecture: paged KV flags, prompt-cache directory/snapshots, int8 KV ("mimo2 uses
+  an f32 KV cache"), non-default GPU weight formats and, on the CPU path, MoE expert
+  cache/GPU layer/VRAM options. Snapshot APIs return clear unsupported errors. CPU
+  speculative decoding (prompt-lookup / draft GGUF) is supported; NextN/MTP execution,
+  vision/audio input, Hugging Face/SafeTensors conversion and (on the
   GPU/hybrid backend) packed expert formats remain deferred; GPU/hybrid coverage,
   option validation and measured performance are in [`MIMO2_GPU.md`](MIMO2_GPU.md).
 
@@ -393,7 +394,7 @@ Chunked prefill/grouped MoE and an optional CPU expert LRU cache are deferred.
 
 - **Deferred**: on the CPU backend, GPU/hybrid execution (see
   [`MIMO2_GPU.md`](MIMO2_GPU.md) for the implemented GPU/hybrid path); on all
-  backends, NextN/MTP execution and speculative verification, paged KV, slot
+  backends, NextN/MTP execution, paged KV, slot
   snapshots and prompt-cache directory, int8 KV, packed GPU expert formats,
   CPU chunked prefill/grouped MoE optimization (the GPU backend implements
   chunked prefill and an explicit host expert cache; the CPU path defers

@@ -253,10 +253,7 @@ fn dedicated_option_validators_accept_defaults_and_reject_deferred_features() {
                 other => panic!("{arch}: expected UnsupportedFeature({needle}), got {other:?}"),
             }
         };
-        reject(
-            &|o| o.speculative = SpeculativeMode::Prompt,
-            "speculative decoding",
-        );
+        reject(&|o| o.speculative = SpeculativeMode::Mtp, "own draft block");
         reject(
             &|o| o.prompt_cache_dir = Some(PathBuf::from("cache")),
             "persistent prompt-cache",
@@ -417,11 +414,11 @@ fn fixed_geometry_headers_fail_with_clear_metadata_errors_and_clean_deferred_err
 
         // Deferred speculative option is rejected before metadata parsing.
         let mut bad = options.clone();
-        bad.speculative = SpeculativeMode::Prompt;
+        bad.speculative = SpeculativeMode::Mtp;
         match Engine::load(&path, bad) {
             Err(EngineError::UnsupportedFeature(msg)) => {
                 assert!(msg.starts_with(&format!("{arch}: ")), "{arch}: {msg}");
-                assert!(msg.contains("speculative"), "{arch}: {msg}");
+                assert!(msg.contains("own draft block"), "{arch}: {msg}");
             }
             Err(other) => panic!("{arch}: expected UnsupportedFeature, got {other:?}"),
             Ok(_) => panic!("{arch}: deferred option unexpectedly loaded"),

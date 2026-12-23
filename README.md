@@ -332,10 +332,12 @@ backend × format × command capability registry and deferred-option matrix is i
   mode where the first N layers run on the GPU and the CPU tail finishes the model;
   `ModelInfo.mimo2_gpu` reports the layout, host-cache and effective `prefill_chunk` honestly
   (`gpu (mimo2, ...)` / `hybrid (mimo2, ...)`). The CPU path
-  (`--device cpu` / `--gpu-layers 0`) is unchanged. NextN/MTP execution, speculative decoding,
-  paged KV, snapshots, int8 KV, packed expert formats, vision/audio input and Hugging
+  (`--device cpu` / `--gpu-layers 0`) is unchanged. CPU speculative decoding (prompt-lookup /
+  draft GGUF) is supported; GPU/hybrid backends fall back to standard decode. NextN/MTP
+  execution, paged KV, snapshots, int8 KV, packed expert formats, vision/audio input and Hugging
   Face/SafeTensors conversion are deferred and rejected with clear errors; see
-  [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md) and [`docs/MIMO2_GPU.md`](docs/MIMO2_GPU.md).
+  [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md), [`docs/MIMO2_GPU.md`](docs/MIMO2_GPU.md) and
+  [`docs/SPECULATION.md`](docs/SPECULATION.md).
 - **DeepSeek-V4.1-Flash-1214 (`deepseek_v41`) CPU + wgpu hybrid GPU backends:** two-container legacy v3 loading
   (main 40-layer text model + DSpark + ignored vision, and the ~103 GiB Engram table companion),
   zero-copy virtual GGUF with 1039 tensors and 0 bytes materialized, strict geometry/schedule/
@@ -354,7 +356,7 @@ backend × format × command capability registry and deferred-option matrix is i
   on the host and routed experts are evaluated by the CPU from a host-RAM tier or on the GPU from a
   VRAM cache; measured decode 7.5–9.1 tok/s ([`docs/DECODE_PERFORMANCE.md`](docs/DECODE_PERFORMANCE.md))
   vs ~0.63 tok/s on the CPU path, which is unchanged.
-  The Engram companion requirement, DSpark execution, vision, speculative decoding, paged KV,
+  The Engram companion requirement, DSpark execution, vision, speculative decoding on the GPU, paged KV,
   snapshots, int8 KV, persistent caches, partial layer offload, batched dense prefill/expert
   grouping and `loki convert` remain deferred and rejected/recorded
   cleanly; see [`docs/DEEPSEEK_V41_CPU.md`](docs/DEEPSEEK_V41_CPU.md) and
@@ -385,10 +387,11 @@ backend × format × command capability registry and deferred-option matrix is i
   (`--vram-budget-mib`, `--moe-expert-cache-mib`, `--host-expert-cache-mib` /
   `--moe-host-cache-mib`), reports layout in `ModelInfo.glm5_next.gpu`, and matches CPU greedy
   tokens top-3/logprob on the real checkpoint; it is bandwidth/expert-streaming-bound rather
-  than a full-GPU claim (see [`docs/GLM5_GPU.md`](docs/GLM5_GPU.md)). MTP/NextN block 45
-  execution/drafting, speculative decoding, paged KV, snapshots, int8 KV, packed GPU weight
+  than a full-GPU claim (see [`docs/GLM5_GPU.md`](docs/GLM5_GPU.md)). CPU speculative decoding
+  (prompt-lookup / draft GGUF) is supported; the GPU/hybrid runner falls back to standard
+  decode. MTP/NextN block 45 execution/drafting, paged KV, snapshots, int8 KV, packed GPU weight
   formats, GPU+disk expert packs and multimodal inputs remain deferred and rejected with clear
-  errors.
+  errors. See [`docs/SPECULATION.md`](docs/SPECULATION.md).
 
 ### Serving & structured output
 - **OpenAI:** `/v1/chat/completions`, `/v1/completions`, `/v1/models` (+ streaming SSE, tools,
@@ -693,6 +696,7 @@ flowchart LR
 | [`docs/REFERENCE.md`](docs/REFERENCE.md) | Detailed feature, CLI, server API, and verification reference |
 | [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md) | Engine compatibility registry: architecture × backend × format × CLI/HTTP command matrix, deferred-option acceptance/rejection per adapter, `ModelInfo`/`/props` consistency, and compatibility-gate tests |
 | [`docs/MODEL_FORMATS.md`](docs/MODEL_FORMATS.md) | Multi-format support matrix, split GGUF shard discovery/validation/inspect/merge, SafeTensors/PyTorch `.bin`/HF and legacy v3 `.ninfer` direct loading, virtual GGUF view, config/tensor/tokenizer mapping, `loki convert`, legacy GGML/ONNX inspect, limits, dependency/license notes |
+| [`docs/SPECULATION.md`](docs/SPECULATION.md) | Lossless greedy speculative decoding for dense/MoE and dedicated adapters: prompt-lookup, draft GGUF, verification coverage, rewind/gate semantics, MTP/NextN/DSpark/DFlash2 status and roadmap, 12 GB notes, measured synthetic benchmark |
 | [`docs/PORTING.md`](docs/PORTING.md) | Architecture mapping, supported features/limits, full verification history |
 | [`docs/MOE_GPU.md`](docs/MOE_GPU.md) | GPU MoE routing, raw expert cache, complete + layer-pinned partial fast paths, benchmarks, limits |
 | [`docs/MOE_PHASE2C_DESIGN.md`](docs/MOE_PHASE2C_DESIGN.md) | Phase 2C-1 layer-pinned partial fast path design and implementation record |
@@ -793,9 +797,10 @@ GPU tests run on the real adapter when available and print skip messages when no
   offload (`--gpu-layers N` with `1 <= N < 40`), paged KV, snapshots, int8 KV and vision
   remain deferred and rejected cleanly at load. For `mimo2` (GGUF-only, no
   Hugging Face conversion), GPU/hybrid execution is implemented (see
-  [`docs/MIMO2_GPU.md`](docs/MIMO2_GPU.md)); NextN/MTP execution, speculative decoding, paged KV,
-  snapshots, int8 KV, packed expert formats, vision/audio input and Hugging Face/SafeTensors
-  conversion remain deferred and rejected cleanly at load. Its real-checkpoint tests are
+  [`docs/MIMO2_GPU.md`](docs/MIMO2_GPU.md)); CPU speculative decoding (prompt-lookup / draft
+  GGUF) is supported with NextN/MTP execution, paged KV, snapshots, int8 KV, packed expert
+  formats, vision/audio input and Hugging Face/SafeTensors conversion deferred and rejected
+  cleanly at load. Its real-checkpoint tests are
   env-gated (`LOKI_MIMO2_MODEL`): the header-only check ran on the real header (including a
   partial download prefix) and the complete 151,608,437,152-byte file's greedy France check
   returns `Paris` (`[59604]`, stop) on both CPU and the GPU/hybrid backend, with release CLI
@@ -825,9 +830,10 @@ GPU tests run on the real adapter when available and print skip messages when no
   sanity tests (166-token prompt, 8-token greedy 63.94 s first run / 2.89 s cached rerun on CPU;
   see [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md)). For `glm5-next`, the wgpu hybrid GPU
   backend is implemented (dense/state/expert compute and GPU routing on the GPU, VRAM + host-RAM
-  expert LRU caches, `--gpu-layers all|auto|N`); MTP/NextN execution (block 45 validated but
-  skipped), speculative decoding, paged KV, snapshots, int8 KV, packed GPU weight formats,
-  GPU+disk expert packs and multimodal inputs are deferred and rejected cleanly; real-checkpoint
+  expert LRU caches, `--gpu-layers all|auto|N`); CPU speculative decoding is supported (GPU
+  falls back to standard decode), while MTP/NextN execution (block 45 validated but skipped),
+  paged KV, snapshots, int8 KV, packed GPU weight formats, GPU+disk expert packs and multimodal
+  inputs are deferred and rejected cleanly; real-checkpoint
   tests are env-gated (`LOKI_GLM5_MODEL` + `LOKI_GLM5_RUN_SMOKE=1`, optional
   `LOKI_GLM5_GPU_CPU_CHAT=1`) and pin independent real-weight layer parity plus the verified raw
   greedy token (`[gMASK]`), GPU-vs-CPU parity and chat-template behavior; details in
@@ -845,10 +851,11 @@ GPU tests run on the real adapter when available and print skip messages when no
   wgpu hybrid runner (`--device gpu|auto`, `--gpu-layers all|auto`, `--vram-budget-mib`,
   `--host-expert-cache-mib`/`--expert-cache-mib`; full 40-layer GPU text forward with
   host Engram gather, host router/indexer selection readbacks and host expert LRU/mmap staging;
-  see [`docs/DEEPSEEK_V41_GPU.md`](docs/DEEPSEEK_V41_GPU.md)). DSpark
-  execution, vision, partial layer offload, speculative decoding, paged KV, snapshots, int8 KV,
-  batched prefill and a VRAM-resident expert LRU are deferred (rejected/recorded cleanly; the
-  CPU path keeps mmap demand paging). Real-model tests are env-gated (`LOKI_DEEPSEEK_V41_MODEL`,
+  see [`docs/DEEPSEEK_V41_GPU.md`](docs/DEEPSEEK_V41_GPU.md)). CPU speculative decoding
+  (prompt-lookup / draft GGUF) is supported; GPU hybrid falls back to standard decode. DSpark
+  execution, vision, partial layer offload, paged KV, snapshots, int8 KV, batched prefill and a
+  VRAM-resident expert LRU are deferred (rejected/recorded cleanly; the CPU path keeps mmap
+  demand paging). Real-model tests are env-gated (`LOKI_DEEPSEEK_V41_MODEL`,
   `LOKI_DEEPSEEK_V41_ENGRAM`); the release CLI inspect/info/tokenize/run smoke and measured
   low-tokens-per-second CPU demand-paging numbers are in
   [`docs/DEEPSEEK_V41_CPU.md`](docs/DEEPSEEK_V41_CPU.md), and the GPU hybrid coverage, cold/warm

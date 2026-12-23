@@ -72,12 +72,12 @@ GPU/hybrid path, `Reject` = explicit `UnsupportedFeature`/validation error.
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `llama`/`mistral`/`qwen2`/`qwen3` | Yes | Yes | Yes (GPU) | Yes | Yes | n/a | n/a | Yes | Yes (MoE only for cache flags) | `--moe-host-cache-mib` yes | Reject | Yes | All/auto/N |
 | `qwen3moe`/`mixtral` | Yes | Yes | GPU only (rejected for MoE Phase 1) | Yes | Yes | Yes | Yes | Yes | Yes | `--moe-host-cache-mib` yes | Reject | Yes | All/auto/N |
-| `qwen4exp` | GPU path only (prompt lookup and built-in draft heads); `--draft-model` rejected | Reject | Reject | Reject | Reject | Reject | Reject | Reject | GPU path only (`>0`, max 131072 MiB) | Reject | Reject | GPU path only | All/Auto/0 or N >= 40 (partial rejected) |
-| `mimo2` | Reject | Reject | Reject | Reject | Reject | GPU: `auto`/`raw` only | GPU: `auto`/`off` | Reject | GPU path only | GPU: `--host-expert-cache-mib` only | GPU: 1..=32 | GPU path only | All/auto/N/0 |
-| `muse-glimmer` | Reject | Reject | Reject | Reject | Reject | Reject | Reject | Reject | Reject | Reject | Reject | GPU path only | GPU path only (all/auto/N) |
-| `deepseek_v41` | Reject | Reject | Reject | Reject | Reject | GPU: `auto`/`raw` only | Reject (`off`) | Reject | Reject | GPU: `--host-expert-cache-mib` (max 1048576 MiB); `--expert-cache-mib` override | Reject | GPU path only | All/Auto/0 or N >= 40 (partial rejected) |
-| `glm5-next` | Reject | Reject | Reject | Reject | Reject | GPU: `auto`/`raw` only | GPU: `auto`/`off` | Reject | GPU path only (max 131072 MiB) | GPU: either flag, must agree if both set | Reject | GPU path only | GPU prefix 1..=45, all/auto/0 (0 CPU) |
-| `minimaxm31_sakura` | Reject | Reject | Reject | Reject | Reject | Reject | Reject | Reject | Host-RAM expert budget (max 262144 MiB) | Reject | Reject | Reject | All or 0 (partial and auto rejected) |
+| `qwen4exp` | CPU: prompt lookup and draft GGUF; GPU: prompt lookup and the built-in draft block | Reject | Reject | Reject | Reject | Reject | Reject | Reject | GPU path only (`>0`, max 131072 MiB) | Reject | Reject | GPU path only | All/Auto/0 or N >= 40 (partial rejected) |
+| `mimo2` | CPU path; no effect on the GPU path (warning) | Reject | Reject | Reject | Reject | GPU: `auto`/`raw` only | GPU: `auto`/`off` | Reject | GPU path only | GPU: `--host-expert-cache-mib` only | GPU: 1..=32 | GPU path only | All/auto/N/0 |
+| `muse-glimmer` | CPU path; no effect on the GPU path (warning) | Reject | Reject | Reject | Reject | Reject | Reject | Reject | Reject | Reject | Reject | GPU path only | GPU path only (all/auto/N) |
+| `deepseek_v41` | CPU path; no effect on the GPU path (warning) | Reject | Reject | Reject | Reject | GPU: `auto`/`raw` only | Reject (`off`) | Reject | Reject | GPU: `--host-expert-cache-mib` (max 1048576 MiB); `--expert-cache-mib` override | Reject | GPU path only | All/Auto/0 or N >= 40 (partial rejected) |
+| `glm5-next` | CPU path; no effect on the GPU path (warning) | Reject | Reject | Reject | Reject | GPU: `auto`/`raw` only | GPU: `auto`/`off` | Reject | GPU path only (max 131072 MiB) | GPU: either flag, must agree if both set | Reject | GPU path only | GPU prefix 1..=45, all/auto/0 (0 CPU) |
+| `minimaxm31_sakura` | CPU path; no effect on the GPU path (warning) | Reject | Reject | Reject | Reject | Reject | Reject | Reject | Host-RAM expert budget (max 262144 MiB) | Reject | Reject | Reject | All or 0 (partial and auto rejected) |
 
 Additional rules enforced by the engine:
 

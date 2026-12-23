@@ -13,9 +13,10 @@ projections, attention/recurrent/MoE compute and GPU state live on the GPU, the
 routed experts are kept in a host-RAM tier and evaluated there by the CPU, the most
 used ones in a bounded VRAM cache, and the CPU host orchestrates loading, the compact router-index readback,
 sampling and readbacks. Block 45 (MTP) is validated but skipped. MTP drafting,
-paged KV, snapshots, int8 KV, speculative decoding, packed GPU weight formats,
+paged KV, snapshots, int8 KV, speculative decoding on the GPU, packed GPU weight formats,
 GPU+disk expert packs and multimodal input remain deferred and are rejected
-with clear `UnsupportedFeature` errors.
+with clear `UnsupportedFeature` errors. CPU speculative decoding is supported;
+the GPU/hybrid runner falls back to standard decode. See [`SPECULATION.md`](SPECULATION.md).
 
 ## Coverage (what runs where)
 
@@ -115,9 +116,11 @@ VRAM and 96 GB RAM.
   auto|off` (`off` disables the host-cache prefetch worker; staging still stages misses in
   parallel — outputs are identical).
 - Deferred on both paths: `--kv-type int8` (runner reports `kv_type = "f32"`),
-  paged KV (`--kv-page-dir*`), persistent prompt caches, snapshots, speculative /
-  draft models, MTP block 45 execution, non-default `--gpu-weights`, packed
-  expert formats, GPU+disk expert packs and vision. The CPU path keeps rejecting
+  paged KV (`--kv-page-dir*`), persistent prompt caches, snapshots,
+  MTP block 45 execution, non-default `--gpu-weights`, packed
+  expert formats, GPU+disk expert packs and vision. CPU speculative decoding is
+  supported; GPU/hybrid accepts speculative options and falls back to standard decode.
+  The CPU path keeps rejecting
   all GPU/expert-cache/VRAM options. `loki info`/`tokenize` keep using the CPU
   validation path and clear GPU-only flags, so `loki --vram-budget-mib N info`
   works and reports the CPU-probe `ModelInfo`; `run`/`chat`/`serve`/`bench`
@@ -303,9 +306,10 @@ controlled benchmark.
   (`SlotState::new_range`) and runs the unchanged CPU kernels for layers
   `N..45` plus the head; hybrid runs are meant for small-context
   testing/smaller GPUs.
-- **Deferred**: MTP block 45 execution/drafting, speculative decoding, paged KV,
+- **Deferred**: MTP block 45 execution/drafting, paged KV,
   slot snapshots/persistent prompt caches, int8/f16 KV selection, packed GPU
   weight/expert formats, on-disk expert packs for GPU streaming, and vision.
+  CPU speculative decoding is supported; GPU/hybrid falls back to standard decode.
 
 ## Verification (this pass)
 

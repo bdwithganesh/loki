@@ -428,7 +428,7 @@ runs; expect variation with GPU clocks and with other processes sharing the GPU.
   but SIMD dequant, prefetching and overlap with GPU compute remain open.
 - **Partial layer offload**: `--gpu-layers N` with `1 <= N < 40` is still
   rejected; only full-stack hybrid or CPU is supported.
-- **Deferred features unchanged**: MTP/nextn block 40 execution/drafting,
-  speculative decoding, paged KV, slot snapshots/persistent prompt caches, int8
-  KV, vision, and MTP-generated drafts are not implemented for this
-  architecture.
+- **Deferred features unchanged**: MTP/nextn block 40 execution/drafting, paged KV,
+  slot snapshots/persistent prompt caches, int8 KV, vision, and MTP-generated drafts
+  are not implemented for this architecture. CPU speculative decoding is supported;
+  the GPU hybrid runner falls back to standard decode.

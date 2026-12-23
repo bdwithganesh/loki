@@ -1259,17 +1259,12 @@ impl RunnerBackend {
     fn verify_tokens(&mut self, tokens: &[u32], start_pos: usize) -> Result<Vec<f32>, EngineError> {
         match self {
             RunnerBackend::Cpu(r) => r.verify_batch(tokens, start_pos),
-            RunnerBackend::Qwen4Exp(_) => Err(EngineError::UnsupportedFeature(
-                "qwen4exp speculative verification is not implemented on the CPU backend".into(),
-            )),
+            RunnerBackend::Qwen4Exp(r) => r.verify_batch(tokens, start_pos),
             #[cfg(feature = "gpu")]
             RunnerBackend::Qwen4ExpGpu(_) => Err(EngineError::UnsupportedFeature(
                 "the qwen4exp GPU runner speculates through `advance` only".into(),
             )),
-            RunnerBackend::MuseGlimmer(_) => Err(EngineError::UnsupportedFeature(
-                "muse-glimmer speculative verification is not implemented on the CPU backend"
-                    .into(),
-            )),
+            RunnerBackend::MuseGlimmer(r) => r.verify_batch(tokens, start_pos),
             #[cfg(feature = "gpu")]
             RunnerBackend::MuseGlimmerGpu(_) | RunnerBackend::MuseGlimmerHybrid(_) => {
                 Err(EngineError::UnsupportedFeature(
@@ -1277,23 +1272,14 @@ impl RunnerBackend {
                         .into(),
                 ))
             }
-            RunnerBackend::MinimaxM3(_) => Err(EngineError::UnsupportedFeature(
-                "minimaxm3 speculative verification is not implemented on the CPU backend".into(),
-            )),
-            RunnerBackend::Mimo2(_) => Err(EngineError::UnsupportedFeature(
-                "mimo2 speculative verification is not implemented on the CPU backend".into(),
-            )),
-            RunnerBackend::DeepSeekV41(_) => Err(EngineError::UnsupportedFeature(
-                "deepseek_v41 speculative verification is not implemented on the CPU backend"
-                    .into(),
-            )),
+            RunnerBackend::MinimaxM3(r) => r.verify_batch(tokens, start_pos),
+            RunnerBackend::Mimo2(r) => r.verify_batch(tokens, start_pos),
+            RunnerBackend::DeepSeekV41(r) => r.verify_batch(tokens, start_pos),
             #[cfg(feature = "gpu")]
             RunnerBackend::DeepSeekV41Gpu(_) => Err(EngineError::UnsupportedFeature(
                 "deepseek_v41 speculative verification is not implemented on the GPU runner".into(),
             )),
-            RunnerBackend::Glm5Next(_) => Err(EngineError::UnsupportedFeature(
-                "glm5-next speculative verification is not implemented on the CPU backend".into(),
-            )),
+            RunnerBackend::Glm5Next(r) => r.verify_batch(tokens, start_pos),
             #[cfg(feature = "gpu")]
             RunnerBackend::Glm5NextGpu(_) | RunnerBackend::Glm5NextHybrid(_) => {
                 Err(EngineError::UnsupportedFeature(
@@ -1304,7 +1290,8 @@ impl RunnerBackend {
             #[cfg(feature = "gpu")]
             RunnerBackend::Mimo2Gpu(_) | RunnerBackend::Mimo2Hybrid(_) => {
                 Err(EngineError::UnsupportedFeature(
-                    "mimo2 speculative verification is not implemented".into(),
+                    "mimo2 speculative verification is not implemented on the GPU/hybrid backend"
+                        .into(),
                 ))
             }
             #[cfg(feature = "gpu")]
@@ -1319,6 +1306,34 @@ impl RunnerBackend {
             }
             #[cfg(feature = "gpu")]
             RunnerBackend::Hybrid(h) => h.verify_tokens(tokens, start_pos),
+        }
+    }
+
+    /// Whether this backend can verify a draft batch exactly. Backends that
+    /// cannot (currently the dedicated GPU/hybrid adapters) fall back cleanly
+    /// to the non-speculative greedy decode loop instead of failing a request.
+    fn supports_verify(&self) -> bool {
+        match self {
+            RunnerBackend::Cpu(_)
+            | RunnerBackend::Qwen4Exp(_)
+            | RunnerBackend::Mimo2(_)
+            | RunnerBackend::DeepSeekV41(_)
+            | RunnerBackend::Glm5Next(_)
+            | RunnerBackend::MuseGlimmer(_) => true,
+            RunnerBackend::MinimaxM3(r) => !r.uses_gpu(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Gpu(g) => g.has_embed_step(),
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Hybrid(_) => true,
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Qwen4ExpGpu(_)
+            | RunnerBackend::DeepSeekV41Gpu(_)
+            | RunnerBackend::Glm5NextGpu(_)
+            | RunnerBackend::Glm5NextHybrid(_)
+            | RunnerBackend::MuseGlimmerGpu(_)
+            | RunnerBackend::MuseGlimmerHybrid(_)
+            | RunnerBackend::Mimo2Gpu(_)
+            | RunnerBackend::Mimo2Hybrid(_) => false,
         }
     }
 
@@ -3109,9 +3124,9 @@ pub fn validate_minimaxm3_options(options: &EngineOptions) -> Result<(), EngineE
             "GPU layer planning is not implemented; omit --gpu-layers or pass --gpu-layers 0",
         ));
     }
-    if options.speculative.is_requested() || options.draft_model.is_some() {
+    if options.speculative == SpeculativeMode::Mtp {
         return Err(unsupported(
-            "speculative decoding and DSpark drafting are not implemented; use --speculative off",
+            "the model's own draft blocks are not executed; use --speculative prompt or off",
         ));
     }
     if options.prompt_cache_dir.is_some() {
@@ -3389,9 +3404,9 @@ fn mimo2_backends(
 pub fn validate_mimo2_options(options: &EngineOptions) -> Result<(), EngineError> {
     let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("mimo2: {msg}"));
     reject_standard_offload_flags("mimo2", options, false)?;
-    if options.speculative.is_requested() || options.draft_model.is_some() {
+    if options.speculative == SpeculativeMode::Mtp {
         return Err(unsupported(
-            "speculative decoding and MTP drafting are not implemented; use --speculative off",
+            "the model's own draft blocks are not executed; use --speculative prompt or off",
         ));
     }
     if options.prompt_cache_dir.is_some() {
@@ -3741,9 +3756,9 @@ fn reject_standard_offload_flags(
 pub fn validate_glm5_next_options(options: &EngineOptions) -> Result<(), EngineError> {
     let unsupported = |msg: &str| EngineError::UnsupportedFeature(format!("glm5-next: {msg}"));
     reject_standard_offload_flags("glm5-next", options, true)?;
-    if options.speculative.is_requested() || options.draft_model.is_some() {
+    if options.speculative == SpeculativeMode::Mtp {
         return Err(unsupported(
-            "speculative decoding and MTP/NextN drafting are not implemented; use --speculative off",
+            "the model's own draft blocks are not executed; use --speculative prompt or off",
         ));
     }
     if options.prompt_cache_dir.is_some() {
@@ -4105,9 +4120,9 @@ pub fn validate_muse_options(options: &EngineOptions) -> Result<(), EngineError>
             "GPU prefill chunk option is only supported by the mimo2 backend",
         ));
     }
-    if options.speculative.is_requested() || options.draft_model.is_some() {
+    if options.speculative == SpeculativeMode::Mtp {
         return Err(unsupported(
-            "speculative decoding, DFlash2 drafting and MTP are not implemented; use --speculative off",
+            "the model's own draft blocks are not executed; use --speculative prompt or off",
         ));
     }
     if options.prompt_cache_dir.is_some() {
@@ -4206,15 +4221,15 @@ pub fn validate_qwen4exp_options(options: &EngineOptions) -> Result<(), EngineEr
             "GPU prefill chunk option is only supported by the mimo2 backend",
         ));
     }
-    if options.speculative == SpeculativeMode::Draft || options.draft_model.is_some() {
+    let on_cpu = options.device == Device::Cpu || options.gpu_layers == GpuLayers::Fixed(0);
+    if on_cpu && options.speculative == SpeculativeMode::Mtp {
         return Err(unsupported(
-            "a separate draft model is not implemented; use --speculative mtp or prompt",
+            "the model's own draft block needs the GPU backend; use --speculative prompt or off",
         ));
     }
-    let on_cpu = options.device == Device::Cpu || options.gpu_layers == GpuLayers::Fixed(0);
-    if on_cpu && options.speculative.is_requested() {
+    if !on_cpu && (options.speculative == SpeculativeMode::Draft || options.draft_model.is_some()) {
         return Err(unsupported(
-            "speculative decoding needs the GPU backend; use --speculative off",
+            "a separate draft model is only used by the CPU backend; use --speculative mtp or prompt",
         ));
     }
     if options.prompt_cache_dir.is_some() {
@@ -4320,9 +4335,9 @@ pub fn validate_deepseek_v41_options(options: &EngineOptions) -> Result<(), Engi
             "GPU prefill chunk option is only supported by the mimo2 backend",
         ));
     }
-    if options.speculative.is_requested() || options.draft_model.is_some() {
+    if options.speculative == SpeculativeMode::Mtp {
         return Err(unsupported(
-            "speculative decoding and DSpark drafting are not implemented; use --speculative off",
+            "the model's own draft blocks are not executed; use --speculative prompt or off",
         ));
     }
     if options.prompt_cache_dir.is_some() {
@@ -5151,6 +5166,12 @@ impl<'a> SlotGuard<'a> {
     fn runner_mut(&mut self) -> &mut RunnerBackend {
         self.runner
             .as_mut()
+            .expect("slot runner is only taken when the guard is dropped")
+    }
+
+    fn runner_ref(&self) -> &RunnerBackend {
+        self.runner
+            .as_ref()
             .expect("slot runner is only taken when the guard is dropped")
     }
 }
@@ -6672,10 +6693,13 @@ impl Engine {
             SpeculativeMode::Default if can_draft => mode = SpeculativeMode::Mtp,
             SpeculativeMode::Default => mode = SpeculativeMode::Off,
             SpeculativeMode::Auto if can_draft => mode = SpeculativeMode::Mtp,
-            SpeculativeMode::Auto | SpeculativeMode::Prompt if qwen4exp && !lookahead => {
-                warnings.push(
-                    "qwen4exp: speculative decoding needs the GPU backend; it is off".to_string(),
-                );
+            SpeculativeMode::Auto | SpeculativeMode::Prompt | SpeculativeMode::Draft
+                if !lookahead && !first.is_some_and(RunnerBackend::supports_verify) =>
+            {
+                warnings.push(format!(
+                    "{}: this backend cannot verify drafts; speculative decoding is off",
+                    config.arch
+                ));
                 mode = SpeculativeMode::Off;
             }
             SpeculativeMode::Mtp if !can_draft => {
@@ -7879,7 +7903,8 @@ impl Engine {
         let mut look = (inner.speculative != SpeculativeMode::Off
             && slot.runner_mut().supports_lookahead())
         .then(|| Lookahead::new(inner.draft_max, !greedy_only));
-        let spec_mode = if look.is_some() {
+        // Backends that cannot verify a draft batch decode normally.
+        let spec_mode = if look.is_some() || !slot.runner_ref().supports_verify() {
             SpeculativeMode::Off
         } else {
             spec_mode
@@ -8203,7 +8228,6 @@ impl Engine {
                 let rows = slot.runner_mut().verify_tokens(&drafts, pos)?;
                 let outcome =
                     verify_greedy(&mut logits, &counts, &drafts, &rows, &req.params, n_vocab)?;
-                let round_compute_ms = round_start.elapsed().as_secs_f64() * 1000.0;
                 let accepted = outcome.accepted;
                 let pending = outcome.tokens;
                 debug_assert_eq!(pending.len(), accepted + 1);
@@ -8215,6 +8239,16 @@ impl Engine {
                 // Keep the accepted draft rows in the KV cache; rejected rows
                 // are discarded by rewinding to `pos + accepted`.
                 slot.runner_mut().rewind(pos + accepted);
+                if slot.runner_mut().position() != pos + accepted {
+                    return Err(EngineError::Inference(format!(
+                        "speculative rewind failed: expected position {}, runner is at {}",
+                        pos + accepted,
+                        slot.runner_mut().position()
+                    )));
+                }
+                // The cost gate measures the full propose + verify + rewind
+                // round so replay-rewind adapters cannot look artificially cheap.
+                let round_compute_ms = round_start.elapsed().as_secs_f64() * 1000.0;
                 slot.kv_tokens.truncate(pos);
                 slot.kv_tokens.extend_from_slice(&drafts[..accepted]);
                 if let Some(d) = draft.as_deref_mut() {
@@ -8263,6 +8297,12 @@ impl Engine {
                     // the terminating step were forwarded into the KV cache.
                     let keep = pos + j;
                     slot.runner_mut().rewind(keep);
+                    if slot.runner_mut().position() != keep {
+                        return Err(EngineError::Inference(format!(
+                            "speculative rewind failed: expected position {keep}, runner is at {}",
+                            slot.runner_mut().position()
+                        )));
+                    }
                     slot.kv_tokens.truncate(keep);
                     if let Some(d) = draft.as_deref_mut() {
                         d.truncate_to(keep);
@@ -15056,7 +15096,9 @@ mod moe_raw_audit_tests {
         o.device = Device::Gpu;
         o.moe_expert_cache_mib = Some(MAX_EXPERT_CACHE_MIB + 1);
         reject(o, "expert cache budget");
-        // Deferred features are rejected on both CPU and GPU paths.
+        // Speculative decoding options are forwarded to the CPU runner (and
+        // fall back to standard decode on GPU/hybrid backends); other deferred
+        // features remain rejected on both CPU and GPU paths.
         for gpu in [false, true] {
             let mut base2 = base.clone();
             if gpu {
@@ -15064,11 +15106,17 @@ mod moe_raw_audit_tests {
             }
             let mut o = base2.clone();
             o.speculative = SpeculativeMode::Prompt;
-            reject(o, "speculative decoding");
+            assert!(
+                validate_mimo2_options(&o).is_ok(),
+                "speculative prompt must validate"
+            );
             let mut o = base2.clone();
             o.speculative = SpeculativeMode::Draft;
             o.draft_model = Some(PathBuf::from("draft.gguf"));
-            reject(o, "speculative decoding");
+            assert!(
+                validate_mimo2_options(&o).is_ok(),
+                "speculative draft options must validate"
+            );
             let mut o = base2.clone();
             o.prompt_cache_dir = Some(PathBuf::from("cache"));
             reject(o, "prompt-cache snapshots");
@@ -15084,6 +15132,77 @@ mod moe_raw_audit_tests {
             let mut o = base2;
             o.kv_type = KvCacheType::Int8;
             reject(o, "f32 KV cache");
+        }
+    }
+
+    #[test]
+    fn adapter_option_validators_accept_speculative_modes() {
+        let base = EngineOptions {
+            device: Device::Cpu,
+            gpu_layers: GpuLayers::Fixed(0),
+            context_size: Some(64),
+            max_slots: 1,
+            ..EngineOptions::default()
+        };
+        for mode in [SpeculativeMode::Prompt, SpeculativeMode::Auto] {
+            let opts = EngineOptions {
+                speculative: mode,
+                ..base.clone()
+            };
+            assert!(validate_minimaxm3_options(&opts).is_ok());
+            assert!(validate_mimo2_options(&opts).is_ok());
+            assert!(validate_glm5_next_options(&opts).is_ok());
+            assert!(validate_muse_options(&opts).is_ok());
+            assert!(validate_qwen4exp_options(&opts).is_ok());
+            assert!(validate_deepseek_v41_options(&opts).is_ok());
+        }
+        let draft = EngineOptions {
+            speculative: SpeculativeMode::Draft,
+            draft_model: Some(PathBuf::from("draft.gguf")),
+            ..base
+        };
+        assert!(validate_minimaxm3_options(&draft).is_ok());
+        assert!(validate_mimo2_options(&draft).is_ok());
+        assert!(validate_glm5_next_options(&draft).is_ok());
+        assert!(validate_muse_options(&draft).is_ok());
+        assert!(validate_qwen4exp_options(&draft).is_ok());
+        assert!(validate_deepseek_v41_options(&draft).is_ok());
+    }
+
+    #[test]
+    fn adapter_draft_model_rejects_incompatible_tokenizer_before_decode() {
+        use crate::test_support::{write_tiny_moe_model, TinyMoeSpec};
+        use loki_gguf::GgmlType;
+
+        let target = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("minimaxm3_tiny.gguf");
+        let spec = TinyMoeSpec::small("qwen3moe", GgmlType::F32);
+        let (draft_path, _gguf, _cfg) = write_tiny_moe_model("adapter-draft-vocab", &spec);
+        let opts = EngineOptions {
+            device: Device::Cpu,
+            context_size: Some(64),
+            max_slots: 1,
+            prompt_cache: false,
+            gpu_layers: GpuLayers::Fixed(0),
+            speculative: SpeculativeMode::Draft,
+            draft_model: Some(draft_path.clone()),
+            draft_max: 4,
+            ..EngineOptions::default()
+        };
+        match Engine::load(&target, opts) {
+            Err(EngineError::DraftModel(msg)) => {
+                assert!(
+                    msg.contains("vocabulary size 64 differs from target vocabulary size 32"),
+                    "{msg}"
+                );
+            }
+            Err(other) => panic!("expected DraftModel vocabulary mismatch, got {other}"),
+            Ok(_) => panic!("expected DraftModel vocabulary mismatch, got success"),
+        }
+        if let Some(root) = draft_path.parent() {
+            let _ = std::fs::remove_dir_all(root);
         }
     }
 

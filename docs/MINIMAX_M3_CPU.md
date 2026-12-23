@@ -264,7 +264,7 @@ counters.
   with 5 shard entries for the real model (the `mmproj` clip GGUF and DSpark
   safetensors remain `loadable: false` with hints).
 - Rejected options (clear `minimaxm31_sakura:` errors): partial GPU layer offload,
-  speculative/DSpark drafting, persistent prompt-cache
+  DSpark drafting, persistent prompt-cache
   snapshots (`--prompt-cache-dir`), paged KV options, int8 KV, GPU MoE
   format/fast-path overrides, non-f16 GPU weights, and
   oversized expert-cache budgets. In-memory prompt cache/rewind works; slot
@@ -415,5 +415,5 @@ Deviations from the original design notes:
   1280, heads 16, FF 5120, patch 14, spatial merge 2, projection dim 6144, 524
   tensors F16/F32, image/video token ids 200025/200026): text-only ignores it;
   inspect marks the projector GGUF not-loadable.
-- **Attention and routed experts on the GPU, paged KV, int8 KV, snapshots, speculative verification** and
+- **Attention and routed experts on the GPU, paged KV, int8 KV, snapshots, speculative verification on the GPU** and
   quantized indexer caching are deferred (see rejected options above).

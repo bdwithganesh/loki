@@ -6,11 +6,12 @@ GPU + prefix-hybrid backend is documented separately in [`docs/GLM5_GPU.md`](GLM
 The CPU backend loads from split (or single-file) GGUF checkpoints with
 `general.architecture = glm5-next`. The loader validates every metadata key and the exact
 1,412-tensor inventory, then runs token-by-token text generation on the CPU quantization kernels
-through the normal engine, sampling, chat, streaming and stop-token paths. NextN/MTP drafting,
-paged KV, slot snapshots, speculative decoding, int8 KV and multimodal inputs are deferred; the
+through the normal engine, sampling, chat, streaming and stop-token paths. CPU speculative
+decoding (prompt-lookup / draft GGUF) is supported; NextN/MTP execution,
+paged KV, slot snapshots, int8 KV and multimodal inputs are deferred; the
 loader rejects those options explicitly instead of silently ignoring them. Block 45 (the
 NextN/MTP block) is validated but never executed. GPU and expert-cache options remain rejected
-on the CPU path.
+on the CPU path. See [`SPECULATION.md`](SPECULATION.md).
 
 ## Geometry and schedule
 
@@ -232,14 +233,17 @@ native renderer; the reference template would raise on those inputs.
 - On the CPU path (`--device cpu` or `--gpu-layers 0`), deferred features fail fast with
   `EngineError::UnsupportedFeature` prefixed `glm5-next:`: `--gpu-layers N` with `N > 0`,
   `--gpu-layers auto`, `--kv-type int8`, `--kv-page-dir`/`--kv-pool-mib`/`--kv-page-kib`,
-  `--prompt-cache-dir`, `--speculative auto|prompt|draft` or `--draft-model`, MoE
+  `--prompt-cache-dir`, MoE
   cache/format/fast-path options, `--vram-budget-mib`, non-default GPU weight formats and
-  `--host-expert-cache-mib`/`--mimo2-prefill-chunk`. `--gpu-layers all|auto|N` (1..=45),
+  `--host-expert-cache-mib`/`--mimo2-prefill-chunk`. CPU speculative decoding
+  (`--speculative auto|prompt|draft` + `--draft-model`) is supported; GPU/hybrid accepts the
+  options and falls back to standard decode. `--gpu-layers all|auto|N` (1..=45),
   `--device gpu`, `--vram-budget-mib`, `--moe-expert-cache-mib`, `--host-expert-cache-mib` /
   `--moe-host-cache-mib`, `--moe-expert-format auto|raw` and `--moe-fast-path auto|off` are
   accepted by the GPU/hybrid path. The CLI `--gpu-layers` guard no longer rejects `glm5-next`
-  (explicit GPU-layer requests reach engine validation). Slot snapshot APIs, speculative
-  verification and paged KV return clear unsupported errors on both paths.
+  (explicit GPU-layer requests reach engine validation). Slot snapshot APIs and paged KV
+  return clear unsupported errors on both paths; speculative verification uses the CPU or
+  falls back on GPU/hybrid.
 
 ## Slot state
 
@@ -424,8 +428,9 @@ load/forward defect.
 
 ## Limits and deviations
 
-- MTP block 45 is validated (29 tensors) but skipped; `ModelInfo.warnings` reports this and
-  `--speculative`/draft/MTP options are rejected.
+- MTP block 45 is validated (29 tensors) but skipped; `ModelInfo.warnings` reports this.
+  CPU speculative decoding (prompt-lookup / draft GGUF) is supported; GPU/hybrid falls back
+  to standard decode; MTP block-45 execution/drafting is not implemented.
 - No paged KV, no slot snapshots, no int8 KV, no multimodal projector path on the CPU backend.
   Only the text stack is run. For the wgpu GPU/prefix-hybrid backend (dense/state compute and
   GPU routing on the GPU, bounded VRAM + host-RAM expert LRU caches, `--gpu-layers all|auto|N`),

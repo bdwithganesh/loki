@@ -322,10 +322,14 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   first are copied from repeated text. For all other models `default` means `off`.
 - **Speculative decoding for greedy requests (opt-in: `--speculative auto|prompt|draft`):** deterministic greedy
   requests (`temperature <= 0` or `top_k == 1`) draft tokens ahead and verify them with the target in
-  one batched forward pass. A draft is accepted only when it equals the target's greedy token under
+  one verification call. A draft is accepted only when it equals the target's greedy token under
   the exact same logits and penalties, so output text/tokens, streaming chunks, stop tokens/strings,
   finish reasons and usage are **identical** to non-speculative decoding; non-greedy requests take
-  the original decode loop byte-for-byte and never invoke a drafter. Drafters:
+  the original decode loop byte-for-byte and never invoke a drafter. This applies to standard
+  dense/MoE models and to the dedicated adapter CPU runners (`qwen4exp`, `mimo2`, `muse-glimmer`,
+  `deepseek_v41`, `glm5-next`, `minimaxm31_sakura`); dedicated GPU/hybrid runners accept the
+  options and fall back cleanly to standard greedy decode (`speculative_rounds: 0`). See
+  `docs/SPECULATION.md` for the coverage table, rewrite/replay semantics and 12 GB notes. Drafters:
   - `prompt` (model-agnostic): **prompt-lookup n-gram** drafter — finds the most recent earlier
     occurrence of the last 2–4 accepted tokens (prompt + generated history, never matching the tail
     against itself) and proposes up to K following tokens (default K = 6, `--draft-max 1..8`).
@@ -348,17 +352,24 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
     automatically disabled for JSON-constrained requests (`response_format`), which always run the
     masked non-speculative decode loop byte-identically to `--speculative off` with zero speculative
     rounds.
-  - Verification feeds the K drafts from the current position in one batched pass and returns logits
-    for every row: CPU (`Runner::verify_batch`: batched output RMSNorm + batched output-head matmul;
+  - Verification feeds the K drafts from the current position and returns logits for every row:
+    CPU dense/MoE (`Runner::verify_batch`: batched output RMSNorm + batched output-head matmul;
     the row-reuse path runs on the low-latency decode pool with a thread-local dequantized row and
     AVX-512/AVX2 dequant wideners for Q4_0/Q5_0/Q8_0/Q4_K/Q6_K, and uses the active KV type — f16 or int8 —
     through the same attention helpers as batched prefill), full GPU (`GpuRunner::verify_tokens`: the
     existing batch kernels with the batch KV/attention shaders and KV layout selected for the active
     `--kv-type` (f16 or int8), plus a batched vocabulary-head matvec into a batch logits region and
-    one staging readback of the K rows, for f16/f32/q8_0 weights), and hybrid (`--gpu-layers N`:
-    batched CPU prefix layers + token-by-token GPU suffix rows, f16 or int8 KV). Rejected KV rows
-    are discarded by rewinding the target runner (and draft runner) to `pos + accepted`. Speculation
-    combines with `--gpu-layers N|auto`, `--vram-budget-mib` and `--kv-type f16|int8`.
+    one staging readback of the K rows, for f16/f32/q8_0 weights), hybrid (`--gpu-layers N`:
+    batched CPU prefix layers + token-by-token GPU suffix rows, f16 or int8 KV), and dedicated
+    adapter CPUs (per-runner `verify_batch`: sequential validated rows for `qwen4exp`, `mimo2`,
+    `muse-glimmer`, `deepseek_v41`, `glm5-next`; one true batched forward with all-row output
+    projection for `minimaxm31_sakura`). Rejected KV rows
+    are discarded by rewinding the target runner (and draft runner) to `pos + accepted`, and the
+    decode loop checks the runner position; rewind time is included in the cost-gate measurement
+    (all-accepted rounds skip replay rewinds). Speculation
+    combines with `--gpu-layers N|auto`, `--vram-budget-mib` and `--kv-type f16|int8` on the
+    standard dense/MoE path. MTP/NextN, DSpark and DFlash2 block execution remain deferred and
+    validated tensors stay inert; the roadmap is in `docs/SPECULATION.md`.
   - Counters: `GenerationStats` / CLI stats line / `loki bench` (`speculative_rounds`,
     `draft_tokens_offered`, `draft_tokens_accepted`), `/stats` (`last_generation`), `/metrics`
     (`loki:speculative_rounds_total`, `loki:draft_tokens_offered_total`,
@@ -773,7 +784,7 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   ids 248,046 + 248,044. `--device cpu` keeps the CPU path (backend label `cpu (qwen4exp)`);
   `--device auto` selects the wgpu hybrid runner when an adapter is visible and falls back to
   CPU otherwise. `--kv-type int8`, paged KV, `--prompt-cache-dir`/snapshots,
-  separate draft models, speculative decoding on the CPU, MoE expert format/fast-path and
+  separate draft models on the GPU, MoE expert format/fast-path and
   non-default GPU weight-format flags, partial GPU offload (`--gpu-layers N` with `1 <= N < 40`)
   and vision remain deferred and rejected with clear `UnsupportedFeature` errors. `loki info`/
   `loki tokenize` validate on CPU and clear GPU-only flags; the hybrid layout is reported by
@@ -828,7 +839,7 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   Muse-Glimmer chat template (reasoning strength 8/32/256/512 with `minimal`/`max` aliases,
   no-thinking level 8 with closed empty `to=self` message, system rewrite, tools/ATEM/namespaces,
   `response_format`, escaping, tool results) are implemented. Batched prompt prefill/GEMM,
-  vision `mmproj`, DFlash2 drafting/speculation, paged KV, snapshots/persistent caches,
+  vision `mmproj`, DFlash2 drafting, speculation on the GPU, paged KV, snapshots/persistent caches,
   int8/F16 KV, HF SafeTensors/PyTorch mapping and raw CLI/engine ATEM output parsing are
   deferred (`loki serve` parses ATEM output into reasoning/content/tool calls).
   Verification details, tiny-model HF parity, measured real-artifact timings and gated tests are
@@ -885,9 +896,10 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   batched-prefill/host-cache work, so pass-2 real-model timing was not re-run; pass-2
   synthetic 32-token microbench is release-test-binary 14.45 ms (2,215 tok/s) sequential vs
   1.95 ms (16,430 tok/s) batched-16 (7.42x; debug test binary 7.6-8.1x)). `--kv-type int8`, paged KV,
-  `--prompt-cache-dir`/snapshots, speculative/draft options and vision/audio remain deferred and
-  rejected with clear `UnsupportedFeature` errors; NextN/MTP blocks are validated but not
-  executed. Real-checkpoint tests are env-gated by `LOKI_MIMO2_MODEL`: a header-only test runs on the final file or a header-complete
+  `--prompt-cache-dir`/snapshots and vision/audio remain deferred and rejected with clear
+  `UnsupportedFeature` errors; CPU speculative decoding (prompt-lookup / draft GGUF) is
+  supported while GPU/hybrid falls back to standard decode. NextN/MTP blocks are validated but
+  not executed. Real-checkpoint tests are env-gated by `LOKI_MIMO2_MODEL`: a header-only test runs on the final file or a header-complete
   `.incomplete` download (raw 22-key metadata/values, 508-tensor directory, real tokenizer/chat
   goldens, option rejection; verified on a partial prefix during download and on the complete
   file), while complete-file tests require the exact 151,608,437,152-byte file (Engine load,
@@ -933,8 +945,9 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   prefix `[785, 1196, 374, 10156]`. On the CPU path (`--device cpu` / `--gpu-layers 0`) explicit
   GPU layers, `Auto`, GPU budget/cache/format options and `--host-expert-cache-mib` are rejected
   with `UnsupportedFeature` errors prefixed `glm5-next:`. Deferred on both paths: int8 KV, paged
-  KV, snapshots, speculative/draft/MTP block 45 execution, packed GPU weight formats, GPU+disk
-  expert packs and vision. Verification, reference tiny-model parity, operator goldens, synthetic
+  KV, snapshots, MTP/NextN block 45 execution/drafting, packed GPU weight formats, GPU+disk
+  expert packs and vision. CPU speculative decoding (prompt-lookup / draft GGUF) is supported;
+  the GPU/hybrid runner falls back to standard decode. Verification, reference tiny-model parity, operator goldens, synthetic
   quantized GPU/hybrid parity, kernel-unit tests, budget/eviction/rewind tests, **independent
   real-weight parity** (pinned fixture `tests/fixtures/glm5_next/real_weight_parity.json`;
   layer-0 mHC/KDA, layer-3 MLA absorption + sparse indexer selection + MoE router/8 experts,
@@ -996,8 +1009,9 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   RAII wgpu validation/OOM scopes. Options: `--vram-budget-mib` (default 14,336),
   `--host-expert-cache-mib`/`--expert-cache-mib` (RAM-aware default; 0 disables, max 1 TiB;
   explicit budgets below one packed slot rejected), `--gpu-layers 1..39` rejected (no partial
-  tail), deferred speculative/paged/snapshot/int8 and GPU MoE-cache/packed-format/non-default
-  weight flags rejected; explicit fullstack offload flags rejected and `ModelInfo.offload` stays
+  tail), deferred paged/snapshot/int8 and GPU MoE-cache/packed-format/non-default
+  weight flags rejected; CPU speculative decoding (prompt-lookup / draft GGUF) is supported
+  while the hybrid GPU runner falls back to standard decode; explicit fullstack offload flags rejected and `ModelInfo.offload` stays
   `None` (dedicated layout in `deepseek_v41_gpu`/summary, matching Muse-Glimmer). Tests cover
   primitive WGSL-vs-CPU parity (including
   indexer 2D grid at 524,289 positions and direct Q8_0/Q5_K GEMV), a tiny F32 fixture and a
@@ -1024,9 +1038,10 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   GPU host tier defaults to the available RAM minus a reserve / 1 GiB low-memory cap; CPU
   `--expert-cache-mib` default min(57,344 MiB, RAM/8) recorded); `--device cpu`/`--gpu-layers 0` keep this CPU
   runner bit-identical. Partial `--gpu-layers 1..39`, `--kv-type int8`, paged KV,
-  `--prompt-cache-dir`/snapshots, speculative/DSpark options, `--moe-expert-cache-mib`,
+  `--prompt-cache-dir`/snapshots, DSpark execution, `--moe-expert-cache-mib`,
   `--moe-fast-path off`, packed `--moe-expert-format`, non-default `--gpu-weights` and vision
-  remain rejected; `loki convert` rejects DeepSeek-V4.1 with a two-container hint. Verification
+  remain rejected; CPU speculative decoding (prompt-lookup / draft GGUF) is supported and the
+  hybrid GPU runner falls back to standard decode. `loki convert` rejects DeepSeek-V4.1 with a two-container hint. Verification
   results, CPU post-fix real output (` Paris. The capital` for the France prompt, greedy 4
   tokens; `[11111, 16]` -> `" Paris."` pinned for 2 tokens; warm demand-paging timings) and CPU
   limits are in [docs/DEEPSEEK_V41_CPU.md](DEEPSEEK_V41_CPU.md); GPU coverage, real measured
@@ -2049,7 +2064,7 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   routed experts, `muse-glimmer` has a wgpu GPU/hybrid prefix runner, and `glm5-next` has CPU +
   wgpu hybrid GPU/prefix-hybrid backends). `minimaxm31_sakura` is CPU-only
   (vision `mmproj` image input via the `minimax_m3` tower is supported; DSpark/MTP/NextN drafting,
-  paged/int8 KV, snapshots and speculation are deferred; GLM-5.3-Flash block 45 and vision are skipped/deferred; MiniMax rejects contexts above
+  paged/int8 KV, snapshots and speculation on the GPU (except Qwen4) are deferred; GLM-5.3-Flash block 45 and vision are skipped/deferred; MiniMax rejects contexts above
   raw CLI/engine markup remains). `muse-glimmer` has a
   CPU backend and a wgpu GPU/hybrid prefix runner (see [docs/MUSE_GLIMMER_GPU.md](MUSE_GLIMMER_GPU.md)). Dense weights are re-encoded at load time to
   packed f16 (default), f32, or per-row Q8_0 (32-value blocks with a shared f32 scale, 9 bits/value)
@@ -2449,10 +2464,10 @@ unset** - split GGUF + multi-format + MiniMax-M3 + MiMo2 CPU/GPU + GLM5-next CPU
 `legacy_v3` + 9 `legacy_v3_deepseek` + 9 `safetensors` + 7 `split_gguf` + 10 `torch_bin`],
 `loki-cli` 28 [19 lib + 9 `formats_cli`], `loki-engine` 690 passed + 1 ignored [553 lib passed +
 1 ignored helper (incl. GLM/DeepSeek/Muse/Qwen4 GPU unit tests, 6 GLM-5 GPU kernel units, GLM
-auto-fallback validation, Muse error-scope/OOM unit tests,
-fullstack offload planner/host LRU/disk prefetch ring/expert-tier tests, and env-gated real-weight parity tests), 4 `compat_matrix`, 16
-`deepseek_v41`, 16 `formats`, 12 `glm5_next`, 6 `glm5_next_config`, 9 `glm5_next_ops`, 6
-`glm5_next_real`, 1 `glm5_next_real_hybrid`, 27 `mimo2`, 10 `minimaxm3`, 21 `muse_glimmer`, 13 `qwen4exp`], `loki-gguf` 101
+auto-fallback validation, Muse error-scope/OOM unit tests, adapter option/draft validation,
+fullstack offload planner/host LRU/disk prefetch ring/expert-tier tests, and env-gated real-weight parity tests), 17
+`deepseek_v41`, 16 `formats`, 13 `glm5_next`, 6 `glm5_next_config`, 9 `glm5_next_ops`, 6
+`glm5_next_real`, 1 `glm5_next_real_hybrid`, 28 `mimo2`, 12 `minimaxm3`, 23 `muse_glimmer`, 14 `qwen4exp`], `loki-gguf` 101
 passed + 1 ignored helper [89 lib + 1 `simd_env` + 11 `split`], `loki-tokenizer` 16 [13 lib + 3
 `llama4_pre`], `loki-registry` 4, `loki-serve` 91 [66 baseline + 25 serving tests: 11 output-parser
 tests (`output.rs`: ATEM/DSML streaming parity, malformed/oversized passthrough, XML unescape),

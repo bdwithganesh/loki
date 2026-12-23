@@ -2610,17 +2610,24 @@ fn check_mimo2_rejected_cases(validate: impl Fn(&EngineOptions) -> Result<(), En
     o.device = Device::Gpu;
     o.gpu_weights = GpuWeightFormat::F32;
     reject(o, "GPU memory/weight", "gpu weights gpu path");
-    // Deferred features fail on both CPU and GPU paths.
+    // Speculative decoding/draft options are accepted for the adapter now;
+    // other deferred features fail on both CPU and GPU paths.
     for device in [Device::Cpu, Device::Gpu] {
         let mut o = base.clone();
         o.device = device;
         o.speculative = loki_engine::SpeculativeMode::Prompt;
-        reject(o, "speculative decoding", "speculative prompt");
+        assert!(
+            loki_engine::generate::validate_mimo2_options(&o).is_ok(),
+            "speculative prompt must be accepted"
+        );
         let mut o = base.clone();
         o.device = device;
         o.speculative = loki_engine::SpeculativeMode::Draft;
         o.draft_model = Some(PathBuf::from("draft.gguf"));
-        reject(o, "speculative decoding", "draft model");
+        assert!(
+            loki_engine::generate::validate_mimo2_options(&o).is_ok(),
+            "speculative draft options must be accepted"
+        );
         let mut o = base.clone();
         o.device = device;
         o.prompt_cache_dir = Some(PathBuf::from("unused-cache-dir"));
@@ -3400,4 +3407,60 @@ fn mimo2_rejects_gpu_and_deferred_options() {
         engine.kv_cache_bytes_at(64, KvCacheType::F16).unwrap(),
         info.kv_cache_bytes
     );
+}
+
+#[test]
+fn mimo2_verify_batch_matches_sequential_and_rewinds() {
+    let g = parse_tiny_golden();
+    let gguf = Arc::new(tiny_gguf(&g));
+    let n_vocab = g.cfg.n_vocab;
+    let prompt = &g.tokens[..3];
+    let drafts = &g.tokens[3..6];
+
+    let mut seq = Mimo2Runner::new(Arc::clone(&gguf), g.cfg.clone(), 16).unwrap();
+    seq.prefill_batch(prompt, 0, false).unwrap();
+    let mut rows = Vec::new();
+    for (i, &d) in drafts.iter().enumerate() {
+        rows.extend_from_slice(seq.forward_token(d, prompt.len() + i).unwrap());
+    }
+    assert_eq!(seq.position(), prompt.len() + drafts.len());
+
+    let mut batched = Mimo2Runner::new(Arc::clone(&gguf), g.cfg.clone(), 16).unwrap();
+    batched.prefill_batch(prompt, 0, false).unwrap();
+    let got = batched.verify_batch(drafts, prompt.len()).unwrap();
+    assert_eq!(got.len(), drafts.len() * n_vocab);
+    assert_eq!(
+        got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        rows.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+    assert_eq!(batched.position(), prompt.len() + drafts.len());
+
+    // Rewind replays the retained token prefix (including ring history) and
+    // the replayed suffix is bit-identical to the sequential forward rows.
+    batched.rewind(prompt.len() + 2).unwrap();
+    assert_eq!(batched.position(), prompt.len() + 2);
+    let next = batched
+        .forward_token(drafts[2], prompt.len() + 2)
+        .unwrap()
+        .to_vec();
+    assert_eq!(
+        next.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        rows[2 * n_vocab..3 * n_vocab]
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    );
+
+    let pos = batched.position();
+    assert!(batched.verify_batch(&[], 0).is_err());
+    assert!(batched.verify_batch(&[], pos).unwrap().is_empty());
+    assert!(matches!(
+        batched.verify_batch(&[n_vocab as u32], pos),
+        Err(EngineError::InvalidToken(_))
+    ));
+    let mut small = Mimo2Runner::new(Arc::clone(&gguf), g.cfg, 2).unwrap();
+    assert!(matches!(
+        small.verify_batch(&[1, 2, 3], 0),
+        Err(EngineError::ContextLengthExceeded { .. })
+    ));
 }

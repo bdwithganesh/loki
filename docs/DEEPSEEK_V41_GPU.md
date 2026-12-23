@@ -136,8 +136,8 @@ The layout is computed from the checkpoint at load and reported in
   tokens sequentially in `prefill_chunk`-sized chunks, so chunk sizes are
   bit-identical (no batched GEMM prefill yet). `--expert-io-threads` is recorded
   only.
-- Rejected on both paths with `deepseek_v41:` errors: speculative decoding/DSpark
-  drafting, persistent prompt caches (`--prompt-cache-dir`), paged KV
+- Rejected on both paths with `deepseek_v41:` errors: DSpark
+  drafting/execution, persistent prompt caches (`--prompt-cache-dir`), paged KV
   (`--kv-page-dir`/`--kv-pool-mib`/`--kv-page-kib`), non-f16 KV requests (`--kv-type
   int8`; the runner always uses/reports its internal f32 latent cache), and on the
   GPU path `--moe-expert-cache-mib`, `--moe-fast-path off`, packed
@@ -356,9 +356,11 @@ The measured cost breakdown (release, warm and cold) is:
   unless a GPU-resident pool/indirect gather is added).
 - **Partial layer offload:** `--gpu-layers 1..39` is rejected; only full 40-layer
   hybrid or CPU is supported.
-- **Deferred features unchanged:** DSpark drafting / speculative decoding, vision,
+- **Deferred features unchanged:** DSpark drafting/execution, vision,
   paged KV, slot snapshots/persistent prompt caches, int8 KV and next-token
-  batching are not implemented and remain explicit rejections. `loki convert` for
+  batching are not implemented and remain explicit rejections. CPU speculative
+  decoding (prompt-lookup / draft GGUF) is supported; GPU/hybrid falls back to
+  standard decode. `loki convert` for
   legacy v3 DeepSeek containers remains deferred.
 - **Geometry limits:** GPU path supports `f32`/`Q8_0`/`Q5_K` dense tensors and
   `F32`/`IQ1_M`/`IQ2_XXS`/`IQ2_XS` routed experts with 4-byte-word-aligned rows,

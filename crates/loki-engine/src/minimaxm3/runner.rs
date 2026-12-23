@@ -498,13 +498,14 @@ fn feed_forward(
 }
 
 /// Layers on the CPU, from the embedded tokens `x`; fills the logits of the last
-/// token if they are wanted.
+/// token (or of every token with `all_logits`) if they are wanted.
 fn forward_cpu(
     model: &MinimaxM3Model,
     state: &mut SlotState,
     mut x: Vec<f32>,
     start_pos: usize,
     logits: Option<&mut Vec<f32>>,
+    all_logits: bool,
 ) -> Result<(), EngineError> {
     let (cfg, gguf) = (&model.cfg, &model.gguf);
     let hidden = cfg.n_embd;
@@ -571,9 +572,14 @@ fn forward_cpu(
     }
 
     if let Some(logits) = logits {
-        let last = &x[(tokens - 1) * hidden..];
-        let mut normed = vec![0.0f32; hidden];
-        rms_norm(last, &model.output_norm, cfg.rms_eps, &mut normed);
+        let rows = if all_logits { tokens } else { 1 };
+        let mut normed = vec![0.0f32; rows * hidden];
+        for (dst, src) in normed
+            .chunks_exact_mut(hidden)
+            .zip(x[(tokens - rows) * hidden..].chunks_exact(hidden))
+        {
+            rms_norm(src, &model.output_norm, cfg.rms_eps, dst);
+        }
         let view = mat_view(gguf, "output.weight")?;
         if view.rows != cfg.n_vocab {
             return Err(EngineError::Inference(format!(
@@ -581,8 +587,12 @@ fn forward_cpu(
                 view.rows, cfg.n_vocab
             )));
         }
-        logits.resize(cfg.n_vocab, 0.0);
-        matvec_view(&view, 0, &normed, logits)?;
+        logits.resize(rows * cfg.n_vocab, 0.0);
+        if rows == 1 {
+            matvec_view(&view, 0, &normed, logits)?;
+        } else {
+            matmul_by_name(gguf, "output.weight", &normed, rows, logits)?;
+        }
     }
     Ok(())
 }
@@ -644,6 +654,7 @@ fn forward_chunk(
     start_pos: usize,
     need_logits: bool,
     embeds: &[(usize, &[f32])],
+    all_logits: bool,
 ) -> Result<(), EngineError> {
     let cfg = &model.cfg;
     let gguf = &model.gguf;
@@ -698,7 +709,7 @@ fn forward_chunk(
         if let Some(dense) = &model.dense {
             return forward_gpu(model, dense, state, &x, start_pos, logits);
         }
-        forward_cpu(model, state, x, start_pos, logits)
+        forward_cpu(model, state, x, start_pos, logits, all_logits)
     })();
 
     match work {
@@ -810,6 +821,7 @@ impl MinimaxM3Runner {
             pos,
             true,
             &[],
+            false,
         )?;
         Ok(&self.logits)
     }
@@ -902,6 +914,7 @@ impl MinimaxM3Runner {
                 start_pos + offset,
                 want_logits,
                 embeds,
+                false,
             ) {
                 let _ = self.state.truncate(start_pos);
                 self.state.pos = start_pos;
@@ -914,5 +927,77 @@ impl MinimaxM3Runner {
         } else {
             Ok(None)
         }
+    }
+
+    /// Whether the dense layers run on the GPU, which returns the logits of the
+    /// last position only.
+    pub fn uses_gpu(&self) -> bool {
+        #[cfg(feature = "gpu")]
+        {
+            self.model.dense.is_some()
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            false
+        }
+    }
+
+    /// Greedy-verification batch: feed `tokens` at `start_pos..` in one
+    /// batched forward pass and return the target logits for every token
+    /// position as a row-major `[tokens.len(), n_vocab]` buffer. Validation
+    /// happens before any KV mutation; the runner is left at
+    /// `start_pos + tokens.len()` and the caller rewinds to the accepted
+    /// prefix.
+    pub fn verify_batch(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+    ) -> Result<Vec<f32>, EngineError> {
+        if start_pos != self.state.pos {
+            return Err(EngineError::Inference(format!(
+                "minimaxm3 position mismatch: expected {start_pos}, runner is at {}",
+                self.state.pos
+            )));
+        }
+        if tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let end = start_pos
+            .checked_add(tokens.len())
+            .ok_or_else(|| EngineError::Inference("minimaxm3 position overflow".into()))?;
+        if end > self.capacity {
+            return Err(EngineError::ContextLengthExceeded {
+                needed: end,
+                capacity: self.capacity,
+            });
+        }
+        for &token in tokens {
+            if token as usize >= self.model.config().n_vocab {
+                return Err(EngineError::InvalidToken(token));
+            }
+        }
+        if self.uses_gpu() {
+            return Err(EngineError::UnsupportedFeature(
+                "minimaxm3 speculative verification is not implemented on the GPU backend".into(),
+            ));
+        }
+        let n_vocab = self.model.config().n_vocab;
+        let out_len = tokens
+            .len()
+            .checked_mul(n_vocab)
+            .ok_or_else(|| EngineError::Inference("minimaxm3 verify size overflow".into()))?;
+        let mut rows = vec![0.0f32; out_len];
+        forward_chunk(
+            &self.model,
+            &mut self.state,
+            &mut rows,
+            self.capacity,
+            tokens,
+            start_pos,
+            true,
+            &[],
+            true,
+        )?;
+        Ok(rows)
     }
 }

@@ -345,7 +345,7 @@ fn fixed_geometry_architectures_report_clear_errors_and_reject_deferred_options(
             "--device",
             "cpu",
             "--speculative",
-            "prompt",
+            "mtp",
             "run",
             model,
             "--prompt",
@@ -354,7 +354,7 @@ fn fixed_geometry_architectures_report_clear_errors_and_reject_deferred_options(
             "1",
         ]);
         assert!(stderr.contains(arch), "{arch}: {stderr}");
-        assert!(stderr.contains("speculative decoding"), "{arch}: {stderr}");
+        assert!(stderr.contains("own draft block"), "{arch}: {stderr}");
 
         // `convert` on an already-GGUF single-file input is rejected cleanly.
         let out_path = dir.join(format!("{arch}-out.gguf"));

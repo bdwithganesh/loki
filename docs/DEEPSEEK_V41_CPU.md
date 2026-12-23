@@ -8,8 +8,9 @@ Engram table companion (~138 GiB + ~103 GiB, ~241 GiB total). Both containers ar
 mapped into one read-only virtual GGUF with **zero materialized bytes**.
 
 DSpark tensors are mapped, validated and reported as inert; the vision tower is
-ignored with a warning; speculative decoding, paged KV, snapshots and persistent
-prompt caches are deferred and rejected cleanly. The CPU runner is unchanged and
+ignored with a warning; paged KV, snapshots and persistent prompt caches are deferred and
+rejected cleanly. CPU speculative decoding (prompt-lookup / draft GGUF) is supported; the
+GPU hybrid runner falls back to standard decode. The CPU runner is unchanged and
 bit-compatible; the wgpu/hybrid GPU runner is documented separately in
 [`DEEPSEEK_V41_GPU.md`](DEEPSEEK_V41_GPU.md).
 
@@ -324,7 +325,8 @@ entirely. The default context capacity is `min(context_length, 8192)`.
   schedules, Engram table/cache state, DSpark mapped/inert, prefill chunk,
   expert execution mode). `loki info` prints the summary; `loki inspect`
   reports adapter counts/requirements without loading.
-* `validate_deepseek_v41_options` rejects speculative modes/draft models,
+* `validate_deepseek_v41_options` accepts speculative modes/draft-model options
+  (CPU prompt-lookup/draft GGUF supported; GPU hybrid falls back to standard decode) and rejects
   `--prompt-cache-dir`, paged KV options and non-f16 KV requests (the default
   `--kv-type f16` is accepted while the backend always reports/uses its f32
   latent cache, matching the MiMo2/Qwen4 internal-F32 pattern; int8 is rejected).
@@ -499,8 +501,8 @@ unless noted; disk page-cache state varies between runs):
 ## Limits and deferred work
 
 * **DSpark** (3-stage drafter, 75 tensors) is mapped/validated but not
-  executed; speculative decoding is rejected. Target-layer hidden taps are not
-  produced.
+  executed; CPU speculative decoding (prompt-lookup / draft GGUF) is supported while
+  DSpark-based speculation is not. Target-layer hidden taps are not produced.
 * **Vision** (`vision/*`, 299 bindings, 267 objects, ~0.97 GiB) is ignored with
   a warning; image tokens are not processed.
 * **GPU/hybrid execution:** implemented as an explicit wgpu/WGSL hybrid runner in
@@ -524,7 +526,8 @@ unless noted; disk page-cache state varies between runs):
   seeding capped at the 131,072 hottest rows and lazy growth for the rest of
   the budget).
 * **Engine features**: persistent prompt-cache directories, slot snapshots,
-  paged KV, int8 KV, speculative decoding and GPU MoE options are rejected.
+  paged KV, int8 KV and GPU MoE options are rejected; CPU speculative decoding is
+  supported and the GPU hybrid runner falls back to standard decode.
 * **Chat/tools**: generic minijinja rendering + reasoning split are implemented;
   `loki serve` parses DeepSeek-V4.1 DSML tool-call blocks
   (`<｜DSML｜ calls>`/`invoke`/`parameter`) with streaming/non-streaming parity,

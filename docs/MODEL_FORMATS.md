@@ -1118,8 +1118,9 @@ caches + 39 fixed 129-row sliding rings per slot and add `ModelInfo.mimo2` summa
 and prefix-hybrid runs also populate `ModelInfo.mimo2_gpu` (including host expert cache
 capacity/bytes and effective prefetch chunk size) and report `gpu (mimo2, ...)` /
 `hybrid (mimo2, ...)` backend labels. CPU execution (`--device cpu` or `--gpu-layers 0`) rejects
-GPU/hybrid layers, VRAM/expert-cache options, speculative/MTP decoding, paged KV,
-prompt-cache/snapshots, int8 KV and non-default GPU weight formats. The GPU/hybrid backend
+GPU/hybrid layers, VRAM/expert-cache options, paged KV, prompt-cache/snapshots, int8 KV and
+non-default GPU weight formats; CPU speculative decoding (prompt-lookup / draft GGUF) is
+supported while GPU/hybrid falls back cleanly to standard decode. The GPU/hybrid backend
 (`--device gpu|auto`, `--gpu-layers all|auto|N|0`, `--vram-budget-mib`,
 `--moe-expert-cache-mib`, `--host-expert-cache-mib`, `--mimo2-prefill-chunk`, `--moe-expert-format auto|raw`,
 `--moe-fast-path auto|off`) uploads
@@ -1130,9 +1131,12 @@ kernels over contiguous 16-slot active waves; GPU top-k router selection; SWA ch
 committed to rings after attention), streams experts from an explicit host-RAM LRU cache (default
 min(32 GiB, physical RAM / 8), fallible heap, threaded read-ahead) with parallel mmap staging
 fallback through a sharded VRAM LRU cache; only the `mimo2` backend accepts the host-cache and
-`--mimo2-prefill-chunk` options (other architectures reject them explicitly). NextN/MTP,
-speculative decoding, paged KV, snapshots, int8 KV, packed expert formats and vision/audio
-remain deferred and rejected. See `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`. The embedded chat
+`--mimo2-prefill-chunk` options (other architectures reject them explicitly). CPU speculative
+decoding (prompt-lookup / draft GGUF) is supported with per-token rewind replay included in the
+cost gate; GPU/hybrid falls back cleanly to standard decode. NextN/MTP execution,
+paged KV, snapshots, int8 KV, packed expert formats and vision/audio
+remain deferred and rejected. See `docs/MIMO2_CPU.md`, `docs/MIMO2_GPU.md` and
+`docs/SPECULATION.md`. The embedded chat
 template is rendered with minijinja using a Python-compatible `tojson`
 filter registered for all templates (defaults follow Python `json.dumps` `ensure_ascii=true`
 for non-MiniMax templates; MiniMax-M3 templates default bare `tojson` to `ensure_ascii=false`
