@@ -1384,3 +1384,17 @@ deferred work are in `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`.
   shards, merged counts/bytes/dtypes), `info`, `tokenize`, `run` stdout parity against the
   single-file GGUF, `convert` from directory and from a mid-chain shard (copy and `--quant q8_0`)
   with run parity, and missing-shard errors naming the absent file for inspect/convert.
+
+## Row order of Q/K projections
+
+GGUF files of `llama`, `mistral`, `mixtral` and `muse-glimmer` store the rows of `attn_q` and
+`attn_k` so that adjacent values form a rotation pair; the Hugging Face checkpoints of the same
+models pair value `i` with value `i + head_dim / 2`. Loki reads both:
+
+- A GGUF file is taken in its canonical order.
+- A directly loaded checkpoint stays zero-copy; the virtual GGUF view carries
+  `<arch>.source_rotary_split_half = true` and the engine accounts for it.
+- `loki convert` writes the canonical order and does not write that key.
+
+GGUF files of `llama`, `mistral` and `mixtral` models that were written by `loki convert` before
+this rule have the checkpoint order without the key. They have to be converted again.

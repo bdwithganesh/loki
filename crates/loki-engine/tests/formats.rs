@@ -19,8 +19,8 @@ use loki_engine::generate::{Engine, EngineOptions, GenerateRequest, LogprobsConf
 use loki_engine::sampler::SamplingParams;
 use loki_engine::speculative::SpeculativeMode;
 use loki_engine::{EngineError, DEFAULT_DRAFT_MAX};
-use loki_formats::FormatError;
-use loki_gguf::{GgmlType, GgufBuilder, Value};
+use loki_formats::{open_model, FormatError};
+use loki_gguf::{GgmlType, GgufBuilder, GgufFile, Value};
 use serde_json::{json, Value as Json};
 
 const E: usize = 16;
@@ -584,6 +584,22 @@ fn build_models(f: &Fixture, tag: &str) -> (PathBuf, PathBuf, Vec<HfTensor>) {
         "tokenizer.chat_template",
         Value::String(CHAT_TEMPLATE.into()),
     );
+    // GGUF files of the Llama family order the Q/K rows (and biases) of a head
+    // in adjacent rotation pairs, the checkpoint in split halves.
+    if matches!(f.arch, "llama" | "mistral" | "mixtral") {
+        for t in &mut pb.gguf {
+            if t.name.contains("attn_q.") || t.name.contains("attn_k.") {
+                let rows = *t.dims.last().unwrap() as usize;
+                let row = t.data.len() / rows;
+                let source = t.data.clone();
+                for (r, dst) in t.data.chunks_exact_mut(row).enumerate() {
+                    let (head, i) = (r / HEAD_DIM, r % HEAD_DIM);
+                    let from = head * HEAD_DIM + i / 2 + (i % 2) * HEAD_DIM / 2;
+                    dst.copy_from_slice(&source[from * row..(from + 1) * row]);
+                }
+            }
+        }
+    }
     for t in &pb.gguf {
         b.add_tensor(&t.name, &t.dims, t.ty, t.data.clone());
     }
@@ -991,12 +1007,78 @@ fn parity_llama_f32_custom_pre() {
         pre: "llama-bpe",
         pre_json: llama3_pre(),
         dtype: Dtype::F32,
+        qkv_bias: true,
+        qk_norm: false,
+        moe: None,
+        tie: false,
+    };
+    let (_gg, hf, gguf_path, hf_dir, _) = run_parity(&f, "llama-f32");
+
+    // `loki convert` writes the row order that every GGUF reader expects.
+    let converted = hf_dir.with_file_name("converted.gguf");
+    let options = loki_formats::ConvertOptions::default();
+    loki_formats::convert_to_gguf(&hf_dir, &converted, &options).unwrap();
+    let written = GgufFile::open(&converted).unwrap();
+    let expected = GgufFile::open(&gguf_path).unwrap();
+    for name in [
+        "attn_q.weight",
+        "attn_k.weight",
+        "attn_q.bias",
+        "attn_k.bias",
+    ] {
+        let name = format!("blk.1.{name}");
+        assert_eq!(
+            written.tensor_f32(&name).unwrap(),
+            expected.tensor_f32(&name).unwrap(),
+            "{name}"
+        );
+    }
+    assert_generation_parity(
+        &Engine::load(&converted, engine_options(None)).unwrap(),
+        &hf,
+    );
+    cleanup(&gguf_path, &hf_dir);
+}
+
+/// The rotation itself, against a model whose rows were reordered by hand: the
+/// parity tests above would also pass if every path used the same wrong pairs.
+#[test]
+fn llama_family_gguf_rotates_adjacent_pairs() {
+    let f = Fixture {
+        arch: "llama",
+        model_type: "llama",
+        class: "LlamaForCausalLM",
+        pre: "llama-bpe",
+        pre_json: llama3_pre(),
+        dtype: Dtype::F32,
         qkv_bias: false,
         qk_norm: false,
         moe: None,
         tie: false,
     };
-    let (_gg, _hf, gguf_path, hf_dir, _) = run_parity(&f, "llama-f32");
+    let (gguf_path, hf_dir, _) = build_models(&f, "llama-pairs");
+    let as_qwen = hf_dir.with_file_name("as-qwen.gguf");
+    // Qwen2 rotates split halves, so the checkpoint order is right for it.
+    let source = open_model(&hf_dir).unwrap().gguf;
+    let mut b = GgufBuilder::new();
+    for (key, value) in source.metadata() {
+        if key.ends_with("source_rotary_split_half") {
+            continue;
+        }
+        let value = match key.as_str() {
+            "general.architecture" => Value::String("qwen2".into()),
+            _ => value.clone(),
+        };
+        b.add_metadata(key.replacen("llama.", "qwen2.", 1), value);
+    }
+    for t in source.tensors() {
+        let bytes = source.tensor_bytes(&t.name).unwrap().to_vec();
+        b.add_tensor(t.name.clone(), &t.dims, t.ty, bytes);
+    }
+    fs::write(&as_qwen, b.build().unwrap()).unwrap();
+    let llama = Engine::load(&gguf_path, engine_options(None)).unwrap();
+    let qwen = Engine::load(&as_qwen, engine_options(None)).unwrap();
+    assert_generation_parity(&llama, &qwen);
     cleanup(&gguf_path, &hf_dir);
 }
 
@@ -1575,10 +1657,16 @@ fn gpu_virtual_gguf_matches_gguf_for_dense_hf_dir() {
         );
         return;
     }
+    for (arch, class) in [("qwen2", "Qwen2ForCausalLM"), ("llama", "LlamaForCausalLM")] {
+        gpu_virtual_gguf_matches_gguf(arch, class);
+    }
+}
+
+fn gpu_virtual_gguf_matches_gguf(arch: &'static str, class: &'static str) {
     let f = Fixture {
-        arch: "qwen2",
-        model_type: "qwen2",
-        class: "Qwen2ForCausalLM",
+        arch,
+        model_type: arch,
+        class,
         pre: "qwen2",
         pre_json: qwen2_pre(),
         dtype: Dtype::F32,

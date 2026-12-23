@@ -145,7 +145,7 @@ pub fn open_hf_model(
         .any(|t| matches!(t.data, PlannedData::RotaryRowInterleave { .. }))
     {
         metadata.insert(
-            "muse-glimmer.source_rotary_split_half".to_string(),
+            format!("{}.source_rotary_split_half", analysis.config.arch),
             Value::Bool(true),
         );
     }

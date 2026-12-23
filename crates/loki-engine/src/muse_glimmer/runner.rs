@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use loki_gguf::GgufFile;
 
-use crate::config::KvCacheType;
+use crate::config::{join_rotary_pairs, KvCacheType};
 use crate::forward::{mat_view, matvec_view};
 use crate::muse_glimmer::config::MuseGlimmerConfig;
 use crate::muse_glimmer::ops::{
@@ -451,6 +451,11 @@ impl MuseGlimmerRunner {
             mv(&gguf, &format!("{p}attn_q.weight"), h, q)?;
             mv(&gguf, &format!("{p}attn_k.weight"), h, k)?;
             mv(&gguf, &format!("{p}attn_v.weight"), h, v)?;
+            if cfg.source_rotary_split_half {
+                for head in q.chunks_exact_mut(hd).chain(k.chunks_exact_mut(hd)) {
+                    join_rotary_pairs(head, 1);
+                }
+            }
 
             // Per-head scaleless QK norm with stored gain vectors (the query
             // gain absorbs qk_scale_factor = 3.87; the key gain is 1.0).

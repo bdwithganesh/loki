@@ -421,6 +421,28 @@ fn plan_vector(
     plan_matrix(model, src, &[expected_len], gguf_name)
 }
 
+/// Mark the Q/K rows (or bias values) of an architecture whose GGUF files order
+/// them in adjacent rotation pairs, while the checkpoint has split halves.
+fn rotary_rows(
+    mut tensor: PlannedTensor,
+    heads: u64,
+    head_dim: u64,
+) -> Result<PlannedTensor, FormatError> {
+    let PlannedData::Range(range) = tensor.data else {
+        return Err(layout_err(format!(
+            "'{}' is not one contiguous matrix",
+            tensor.name
+        )));
+    };
+    tensor.data = PlannedData::RotaryRowInterleave {
+        row_bytes: range.len / (heads * head_dim),
+        range,
+        heads,
+        head_dim,
+    };
+    Ok(tensor)
+}
+
 fn check_shape_only(
     src: &SourceTensor,
     expected_hf_shape: &[u64],
@@ -1446,9 +1468,18 @@ pub fn plan_tensors(cfg: &HfConfig, model: &dyn HfWeights) -> Result<TensorPlan,
         planned.push(plan_vector(model, &ffn_norm, e, &p("ffn_norm.weight"))?);
 
         let q = take_required(&mut lm, "self_attn.q_proj.weight", &p("attn_q.weight"))?;
-        planned.push(plan_matrix(model, &q, &[qd, e], &p("attn_q.weight"))?);
+        let rotary = |planned: PlannedTensor, heads: usize| {
+            if matches!(cfg.arch.as_str(), "llama" | "mistral" | "mixtral") {
+                rotary_rows(planned, heads as u64, cfg.key_len as u64)
+            } else {
+                Ok(planned)
+            }
+        };
+        let q = plan_matrix(model, &q, &[qd, e], &p("attn_q.weight"))?;
+        planned.push(rotary(q, cfg.n_head)?);
         let k = take_required(&mut lm, "self_attn.k_proj.weight", &p("attn_k.weight"))?;
-        planned.push(plan_matrix(model, &k, &[kvd, e], &p("attn_k.weight"))?);
+        let k = plan_matrix(model, &k, &[kvd, e], &p("attn_k.weight"))?;
+        planned.push(rotary(k, cfg.n_head_kv)?);
         let v = take_required(&mut lm, "self_attn.v_proj.weight", &p("attn_v.weight"))?;
         planned.push(plan_matrix(model, &v, &[vd, e], &p("attn_v.weight"))?);
         let o = take_required(&mut lm, "self_attn.o_proj.weight", &p("attn_output.weight"))?;
@@ -1461,7 +1492,12 @@ pub fn plan_tensors(cfg: &HfConfig, model: &dyn HfWeights) -> Result<TensorPlan,
             ("self_attn.o_proj.bias", "attn_output.bias", e),
         ] {
             if let Some(src) = lm.remove(hf_key) {
-                planned.push(plan_vector(model, &src, len, &p(gguf_suffix))?);
+                let bias = plan_vector(model, &src, len, &p(gguf_suffix))?;
+                planned.push(match gguf_suffix {
+                    "attn_q.bias" => rotary(bias, cfg.n_head)?,
+                    "attn_k.bias" => rotary(bias, cfg.n_head_kv)?,
+                    _ => bias,
+                });
             }
         }
         for (hf_key, gguf_suffix) in [

@@ -2978,7 +2978,7 @@ fn qwen4exp_backends(
         let _ = (
             vram_budget_mib,
             moe_expert_cache_mib,
-            speculative,
+            options,
             memory,
             low_memory,
         );

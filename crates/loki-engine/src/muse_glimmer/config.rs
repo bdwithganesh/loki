@@ -173,6 +173,17 @@ pub struct MuseGlimmerConfig {
 /// Optional metadata accepted by the loader alongside the required keys.
 const OPTIONAL_METADATA_KEYS: &[&str] = &["muse-glimmer.source_rotary_split_half"];
 
+/// Whether the Q/K rows still have the split-half order of the Hugging Face
+/// checkpoint they are read from.
+pub(crate) fn source_rotary_split_half(gguf: &GgufFile) -> Result<bool, EngineError> {
+    let key = "muse-glimmer.source_rotary_split_half";
+    gguf.get(key).map_or(Ok(false), |value| {
+        value
+            .as_bool()
+            .ok_or_else(|| invalid(key, "expected a boolean"))
+    })
+}
+
 /// Reported GPU/hybrid memory layout of the Muse-Glimmer wgpu runner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MuseGlimmerGpuSummary {
@@ -334,15 +345,7 @@ impl MuseGlimmerConfig {
                 )));
             }
         }
-        let source_rotary_split_half = match gguf.get("muse-glimmer.source_rotary_split_half") {
-            None => false,
-            Some(value) => value.as_bool().ok_or_else(|| {
-                invalid(
-                    "muse-glimmer.source_rotary_split_half",
-                    "expected a boolean",
-                )
-            })?,
-        };
+        let source_rotary_split_half = source_rotary_split_half(gguf)?;
 
         if gguf.get_str("general.type") != Some("model") {
             return Err(invalid("general.type", "expected \"model\""));
@@ -795,6 +798,7 @@ impl MuseGlimmerConfig {
             context_length: self.context_length,
             rope_freq_base: self.rope_theta,
             rope_dim: self.rope_dim,
+            rope_adjacent_pairs: false,
             rope_scaling: RopeScaling::None,
             n_expert: 0,
             n_expert_used: 0,

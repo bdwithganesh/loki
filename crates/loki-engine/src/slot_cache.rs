@@ -784,6 +784,10 @@ pub(crate) fn model_fingerprint(gguf: &GgufFile, cfg: &ModelConfig, file_size: u
             .unwrap_or(0),
     );
     hash_u64(&mut hash, cfg.file_type.unwrap_or(0) as u64);
+    // Snapshots written before these rows were reordered hold unusable keys.
+    if cfg.rope_adjacent_pairs {
+        hash_str(&mut hash, "rope-adjacent-pairs");
+    }
 
     hash_u64(&mut hash, gguf.metadata().len() as u64);
     for (key, value) in gguf.metadata() {
@@ -842,6 +846,7 @@ mod tests {
             context_length: 32,
             rope_freq_base: 10000.0,
             rope_dim: 8,
+            rope_adjacent_pairs: false,
             rope_scaling: RopeScaling::None,
             n_expert: 0,
             n_expert_used: 0,

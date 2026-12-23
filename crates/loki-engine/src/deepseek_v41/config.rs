@@ -922,6 +922,7 @@ impl DeepSeekV41Config {
             context_length: self.context_length,
             rope_freq_base: self.rope_theta,
             rope_dim: self.rope_dim,
+            rope_adjacent_pairs: false,
             rope_scaling: RopeScaling::Yarn {
                 factor: self.rope_factor,
                 original_context_length: self.rope_orig_ctx,

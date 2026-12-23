@@ -1002,6 +1002,7 @@ impl Glm5NextConfig {
             context_length: self.context_length,
             rope_freq_base: 10_000.0,
             rope_dim: ROPE_DIM,
+            rope_adjacent_pairs: false,
             rope_scaling: RopeScaling::None,
             n_expert: self.moe.experts,
             n_expert_used: self.moe.used,

@@ -21,7 +21,7 @@ use loki_gguf::GgufFile;
 use rayon::prelude::*;
 use wgpu::util::DeviceExt;
 
-use crate::config::{GpuWeightFormat, KvCacheType, ModelConfig};
+use crate::config::{split_rotary_pairs, GpuWeightFormat, KvCacheType, ModelConfig};
 use crate::forward::build_rope_freqs;
 use crate::kv_page::{KvPagingRequest, KvPagingStats, RestoreKvFailure};
 use crate::weights::{layer_flags, load_optional_vector, load_vector, validate_model};
@@ -2969,9 +2969,19 @@ impl GpuShared {
                 &mut aux,
                 &load_vector(gguf, &p("ffn_norm.weight"), e).map_err(|e| e.to_string())?,
             );
-            let q_bias = load_optional_aux(gguf, &mut aux, &p("attn_q.bias"), q_dim, flags.q_bias)?;
-            let k_bias =
-                load_optional_aux(gguf, &mut aux, &p("attn_k.bias"), kv_dim, flags.k_bias)?;
+            let mut rotary_bias = |name: String, len, present| -> Result<Option<u32>, String> {
+                let bias = load_optional_vector(gguf, &name, len, present);
+                Ok(bias.map_err(|e| e.to_string())?.map(|mut bias| {
+                    if cfg.has_rotary_pair_rows(&name) {
+                        for head in bias.chunks_exact_mut(cfg.key_len) {
+                            split_rotary_pairs(head, 1, cfg.rope_dim);
+                        }
+                    }
+                    push_aux(&mut aux, &bias)
+                }))
+            };
+            let q_bias = rotary_bias(p("attn_q.bias"), q_dim, flags.q_bias)?;
+            let k_bias = rotary_bias(p("attn_k.bias"), kv_dim, flags.k_bias)?;
             let v_bias = load_optional_aux(gguf, &mut aux, &p("attn_v.bias"), v_dim, flags.v_bias)?;
             let o_bias =
                 load_optional_aux(gguf, &mut aux, &p("attn_output.bias"), e, flags.o_bias)?;
@@ -3029,9 +3039,14 @@ impl GpuShared {
         let mut weight_buffers: Vec<wgpu::Buffer> = Vec::with_capacity(weight_names.len());
         let mut weight_index: HashMap<String, usize> = HashMap::with_capacity(weight_names.len());
         for name in &weight_names {
-            let values = gguf
+            let mut values = gguf
                 .tensor_f32(name)
                 .map_err(|e| format!("failed to dequantize '{name}' for GPU upload: {e}"))?;
+            if cfg.has_rotary_pair_rows(name) {
+                values
+                    .par_chunks_exact_mut(cfg.key_len * e)
+                    .for_each(|head| split_rotary_pairs(head, e, cfg.rope_dim));
+            }
             let (buf, bytes) = if weight_f16 {
                 let info = gguf
                     .tensor(name)

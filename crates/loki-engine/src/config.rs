@@ -362,6 +362,11 @@ pub struct ModelConfig {
     pub rope_freq_base: f32,
     pub rope_dim: usize,
     pub rope_scaling: RopeScaling,
+    /// Whether the rows of the Q/K projections are ordered so that adjacent
+    /// values form a rotation pair, as in GGUF files of the Llama family. The
+    /// engine rotates value `i` with `i + rope_dim / 2`, so it puts such rows
+    /// into that order first ([`split_rotary_pairs`]).
+    pub rope_adjacent_pairs: bool,
     pub n_expert: usize,
     pub n_expert_used: usize,
     pub n_ff_expert: usize,
@@ -370,7 +375,52 @@ pub struct ModelConfig {
     pub file_type: Option<u32>,
 }
 
+/// Reorder one head of Q/K rows from adjacent rotation pairs (`2i`, `2i + 1`) to
+/// split halves (`i`, `i + rope_dim / 2`). A row has `row_len` values; rows that
+/// are not rotated keep their place.
+pub(crate) fn split_rotary_pairs<T: Copy>(head: &mut [T], row_len: usize, rope_dim: usize) {
+    let rotated = &mut head[..rope_dim * row_len];
+    let source = rotated.to_vec();
+    let (low, high) = rotated.split_at_mut(rope_dim / 2 * row_len);
+    for ((pair, low), high) in source
+        .chunks_exact(2 * row_len)
+        .zip(low.chunks_exact_mut(row_len))
+        .zip(high.chunks_exact_mut(row_len))
+    {
+        low.copy_from_slice(&pair[..row_len]);
+        high.copy_from_slice(&pair[row_len..]);
+    }
+}
+
+/// Inverse of [`split_rotary_pairs`] over a whole head, for matrices and vectors.
+pub(crate) fn join_rotary_pairs<T: Copy>(head: &mut [T], row_len: usize) {
+    let source = head.to_vec();
+    let (low, high) = source.split_at(source.len() / 2);
+    for ((pair, low), high) in head
+        .chunks_exact_mut(2 * row_len)
+        .zip(low.chunks_exact(row_len))
+        .zip(high.chunks_exact(row_len))
+    {
+        pair[..row_len].copy_from_slice(low);
+        pair[row_len..].copy_from_slice(high);
+    }
+}
+
 impl ModelConfig {
+    /// Whether the GGUF tensor `name` holds Q/K projection rows (weights or
+    /// biases) that need [`split_rotary_pairs`].
+    pub(crate) fn has_rotary_pair_rows(&self, name: &str) -> bool {
+        self.rope_adjacent_pairs
+            && [
+                "attn_q.weight",
+                "attn_k.weight",
+                "attn_q.bias",
+                "attn_k.bias",
+            ]
+            .iter()
+            .any(|suffix| name.ends_with(suffix))
+    }
+
     pub fn is_moe(&self) -> bool {
         self.n_expert > 0
     }
@@ -744,6 +794,13 @@ impl ModelConfig {
             }
         }
 
+        // Hugging Face checkpoints keep split halves; the direct loader says so.
+        let rope_adjacent_pairs = matches!(arch.as_str(), "llama" | "mistral" | "mixtral")
+            && !matches!(
+                gguf.get(&format!("{arch}.source_rotary_split_half")),
+                Some(Value::Bool(true))
+            );
+
         Ok(ModelConfig {
             arch,
             name,
@@ -759,6 +816,7 @@ impl ModelConfig {
             context_length,
             rope_freq_base,
             rope_dim,
+            rope_adjacent_pairs,
             rope_scaling,
             n_expert,
             n_expert_used,
@@ -896,6 +954,7 @@ mod tests {
             context_length: 1024,
             rope_freq_base: 10000.0,
             rope_dim: 64,
+            rope_adjacent_pairs: false,
             rope_scaling: RopeScaling::None,
             n_expert: 0,
             n_expert_used: 0,

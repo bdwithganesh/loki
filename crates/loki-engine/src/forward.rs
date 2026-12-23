@@ -8,7 +8,7 @@ use loki_gguf::quant::{dequantize_row, dot_row, dot_simd_supported, simd_backend
 use loki_gguf::{GgmlType, GgufFile};
 use rayon::prelude::*;
 
-use crate::config::{KvCacheType, ModelConfig, RopeScaling};
+use crate::config::{split_rotary_pairs, KvCacheType, ModelConfig, RopeScaling};
 use crate::dense_tier::DenseHostTier;
 use crate::moe::{route_logits, softmax_in_place};
 use crate::weights::{layer_flags, load_optional_vector, load_vector, validate_model, LayerFlags};
@@ -2062,10 +2062,14 @@ fn apply_rope(
     pos: usize,
     freqs: &[f32],
     attn_factor: f32,
+    adjacent_pairs: bool,
 ) {
     let half = rope_dim / 2;
     for h in 0..n_heads {
         let base = h * head_dim;
+        if adjacent_pairs {
+            split_rotary_pairs(&mut v[base..base + head_dim], 1, rope_dim);
+        }
         for i in 0..half {
             let theta = pos as f64 * freqs[i] as f64;
             let (sin, cos) = theta.sin_cos();
@@ -2359,6 +2363,7 @@ fn forward_layers(
             pos,
             rope_freqs,
             rope_attn_factor,
+            cfg.rope_adjacent_pairs,
         );
         apply_rope(
             &mut scratch.k[..k_len],
@@ -2368,6 +2373,7 @@ fn forward_layers(
             pos,
             rope_freqs,
             rope_attn_factor,
+            cfg.rope_adjacent_pairs,
         );
 
         kv.store_kv(l, pos, &scratch.k[..k_len], &scratch.v[..v_len]);
@@ -2700,6 +2706,7 @@ fn run_batch_chunk(
                 pos,
                 rope_freqs,
                 rope_attn_factor,
+                cfg.rope_adjacent_pairs,
             );
             apply_rope(
                 &mut bs.k[b * k_len..(b + 1) * k_len],
@@ -2709,6 +2716,7 @@ fn run_batch_chunk(
                 pos,
                 rope_freqs,
                 rope_attn_factor,
+                cfg.rope_adjacent_pairs,
             );
             kv.store_kv(
                 l,
@@ -3068,6 +3076,7 @@ mod tests {
             context_length: 64,
             rope_freq_base: 10000.0,
             rope_dim: 2,
+            rope_adjacent_pairs: false,
             rope_scaling: RopeScaling::None,
             n_expert: 0,
             n_expert_used: 0,

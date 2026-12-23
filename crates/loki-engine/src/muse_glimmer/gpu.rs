@@ -14,15 +14,18 @@
 //! `split..n_layer` plus the output head with the unchanged CPU kernels. The
 //! pure CPU runner is untouched.
 
+use std::borrow::Cow;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use loki_gguf::{GgmlType, GgufFile};
+use loki_gguf::{GgmlType, GgufFile, Value};
 use serde::{Deserialize, Serialize};
 
-use crate::config::KvCacheType;
-use crate::muse_glimmer::config::{MuseGlimmerConfig, MuseGlimmerGpuSummary, RING_MARGIN};
+use crate::config::{join_rotary_pairs, KvCacheType};
+use crate::muse_glimmer::config::{
+    source_rotary_split_half, MuseGlimmerConfig, MuseGlimmerGpuSummary, RING_MARGIN,
+};
 use crate::muse_glimmer::ops::{rms_norm_none, rope_inv_freq, window_start};
 use crate::muse_glimmer::runner::MuseGlimmerRunner;
 use crate::planner::{budget_bytes_from_mib, MIB};
@@ -1102,7 +1105,7 @@ fn load_matrix(
     let expected = rows
         .checked_mul(row_bytes)
         .ok_or_else(|| gpu_err(format!("tensor '{name}' byte size overflow")))?;
-    let bytes = gguf.tensor_bytes(name)?;
+    let bytes = matrix_bytes(gguf, name, rows)?;
     if bytes.len() != expected {
         return Err(gpu_err(format!(
             "tensor '{name}' has {} bytes, expected {expected}",
@@ -1123,7 +1126,7 @@ fn load_matrix(
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     }));
-    uploads.write(&buffer, 0, bytes);
+    uploads.write(&buffer, 0, &bytes);
     Ok(GpuMatrix {
         buffer,
         kind,
@@ -1133,6 +1136,30 @@ fn load_matrix(
         blocks: kind.blocks_per_row(cols),
         buffer_len,
     })
+}
+
+/// Raw bytes of a matrix. Q/K rows of a directly loaded Hugging Face checkpoint
+/// are put into the adjacent-pair order that the rotation shader expects.
+fn matrix_bytes<'a>(
+    gguf: &'a GgufFile,
+    name: &str,
+    rows: usize,
+) -> Result<Cow<'a, [u8]>, EngineError> {
+    let bytes = gguf.tensor_bytes(name)?;
+    let rotary = name.ends_with("attn_q.weight") || name.ends_with("attn_k.weight");
+    if !rotary || !source_rotary_split_half(gguf)? {
+        return Ok(Cow::Borrowed(bytes));
+    }
+    let head_dim =
+        gguf.get("muse-glimmer.attention.key_length")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| gpu_err("missing muse-glimmer.attention.key_length"))? as usize;
+    let mut bytes = bytes.to_vec();
+    let row_len = bytes.len() / rows;
+    for head in bytes.chunks_exact_mut(head_dim * row_len) {
+        join_rotary_pairs(head, row_len);
+    }
+    Ok(Cow::Owned(bytes))
 }
 
 /// Fuse matrices that share storage type/columns/row stride into one buffer of
@@ -1212,9 +1239,9 @@ fn try_fuse_matrices(
     // Write each source tensor straight into its row range instead of
     // materializing a second full concatenated copy on the host.
     let mut offset = 0u64;
-    for (name, _, _) in specs {
-        let bytes = gguf.tensor_bytes(name)?;
-        uploads.write(&buffer, offset, bytes);
+    for (name, _, rows) in specs {
+        let bytes = matrix_bytes(gguf, name, *rows)?;
+        uploads.write(&buffer, offset, &bytes);
         offset = offset
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| gpu_err("fused matrix byte offset overflow"))?;

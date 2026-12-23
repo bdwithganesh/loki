@@ -620,6 +620,7 @@ impl MinimaxM3Config {
             context_length: self.context_length,
             rope_freq_base: self.rope_theta,
             rope_dim: self.rope_dim,
+            rope_adjacent_pairs: false,
             rope_scaling: RopeScaling::None,
             n_expert: self.n_expert,
             n_expert_used: self.n_expert_used,

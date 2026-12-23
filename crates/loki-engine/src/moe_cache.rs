@@ -2250,6 +2250,7 @@ pub(crate) fn test_moe_cfg(n_embd: usize, n_ff_expert: usize, n_expert: usize) -
         context_length: 64,
         rope_freq_base: 10_000.0,
         rope_dim: 32,
+        rope_adjacent_pairs: false,
         rope_scaling: crate::config::RopeScaling::None,
         n_expert,
         n_expert_used: 2,

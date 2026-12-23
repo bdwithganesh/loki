@@ -1078,6 +1078,7 @@ mod tests {
             context_length: 8192,
             rope_freq_base: 10000.0,
             rope_dim: 32,
+            rope_adjacent_pairs: false,
             rope_scaling: RopeScaling::None,
             n_expert: 0,
             n_expert_used: 0,

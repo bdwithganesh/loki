@@ -1407,7 +1407,8 @@ fn convert_prepared(
                     });
                     builder.write_tensor_chunks(&mut writer, i, chunks)?;
                 } else {
-                    let row_len = t.dims[0];
+                    // The rows of a bias vector are its values.
+                    let row_len = if t.dims.len() == 1 { 1 } else { t.dims[0] };
                     if row_len == 0 {
                         return Err(FormatError::CorruptTensor {
                             name: t.name.clone(),
