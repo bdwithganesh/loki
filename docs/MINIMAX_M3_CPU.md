@@ -219,10 +219,8 @@ counters.
   mapping `.items()`, and tool-call normalization (JSON-string `arguments`
   parsed into mappings/arrays; null-valued argument keys dropped recursively).
   The template is left untouched: its explicit `tojson(ensure_ascii=False)`
-  calls work through the shared kwargs filter, and for MiniMax templates bare
-  `| tojson` uses the reference default `ensure_ascii=False` (the filter is
-  arch-aware: every other architecture keeps Python's bare default
-  `ensure_ascii=True`; explicit kwargs win for both). `reasoning_effort`,
+  calls work through the shared kwargs filter, and bare `| tojson` uses the
+  reference default `ensure_ascii=False`. `reasoning_effort`,
   `effort` and `model_identity` pass through `ChatOptions.extra`. Golden renders
   match the Python/Jinja2 reference byte-for-byte for
   system/developer/tools/tool-call/tool-result/inline-think/effort/
@@ -356,9 +354,8 @@ on the 203.5 GB model here.
 - `cargo test -p loki-engine --lib chat::tests`: MiniMax template goldens
   (A: simple, B: full tools/tool-call with JSON-string arguments + null keys,
   C: inline `<mm:think>` split/strip, D: effort/model_identity, orphan tool
-  error), arch-aware `tojson` default tests (MiniMax bare `| tojson` literal
-  UTF-8 vs Python default `ensure_ascii=True` for other templates; explicit
-  kwargs override both), and ThinkParser `<mm:think>`/stray-closing streaming
+  error), `tojson` default tests (bare `| tojson` writes literal UTF-8; explicit
+  kwargs override it), and ThinkParser `<mm:think>`/stray-closing streaming
   tests plus non-MiniMax literal preservation of stray `</think>` / `</mm:think>`.
 - `cargo test -p loki-tokenizer`: NFC + two-stage `minimax-m2` pre-tokenizer +
   special token tests. Fixture provenance: `tests/fixtures/README.md` documents
@@ -396,9 +393,7 @@ Deviations from the original design notes:
 - Minijinja's built-in `tojson` HTML-escapes strings and sorts keys without
   `preserve_order`; the implementation enables `preserve_order` and uses the
   shared Python-`json.dumps`-compatible `tojson` filter for all templates with
-  an arch-aware bare default: MiniMax templates default to
-  `ensure_ascii=False` (literal UTF-8), while MiMo2 and every other template
-  keep Python's `ensure_ascii=True`; explicit kwargs override both and the
+  the bare default `ensure_ascii=False` (literal UTF-8); explicit kwargs override it and the
   MiniMax template text is no longer rewritten.
 - Per-slot context is capped at 32,768 tokens in addition to the 64 GiB state
   cap, so the 1M-token training context is rejected with a clear error.

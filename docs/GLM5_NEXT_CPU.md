@@ -275,8 +275,7 @@ passed + 1 ignored (438 lib + 1 ignored helper, 15 `formats`, 15 `mimo2`, 10 `mi
 clean, `cargo check --workspace --all-targets` / `cargo check -p loki-engine --features fixtures
 --all-targets` report zero warnings, and release `loki-cli` + `loki-engine --features fixtures
 --examples` builds succeed. Merge/CRLF notes: master's arch-aware shared `template_tojson`
-(MiniMax bare default `ensure_ascii=false`, all other templates Python `ensure_ascii=true`,
-explicit kwargs win), MiniMax XML/tool/thinking handling and all MIMO2/GLM APIs coexist;
+(bare default `ensure_ascii=false`, explicit kwargs win), MiniMax XML/tool/thinking handling and all MIMO2/GLM APIs coexist;
 `.gitattributes` pins `*.jinja text eol=lf`, and GLM tests/golden generator normalize
 `\r\n`?`\n` defensively (simulated CRLF working-copy template passed 6/6 GLM tests and the
 real tokenizer/template test).

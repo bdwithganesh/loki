@@ -676,8 +676,9 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   value is complete; standalone structural whitespace tokens are also masked so models cannot stall
   on newlines/indentation, and generation stops immediately with `finish_reason: "stop"` once the
   top-level value completes (`length` if the token budget truncates before completion). Structured
-  requests cannot be combined with `tools`, non-empty `stop`, or `max_tokens: 0` (all `400`); the
-  reasoning parser is disabled while constrained. Both non-stream and SSE streaming are supported.
+  requests cannot be combined with `tools`, non-empty `stop`, or `max_tokens: 0` (all `400`). Muse-Glimmer and
+  DeepSeek-V4.1 also read the schema in their system message; other models only follow the
+  constraint, so name the wanted fields in the prompt. Both non-stream and SSE streaming are supported.
   Constrained requests ignore the prompt-lookup and draft-model drafters (they take the masked non-speculative loop, so
   `--speculative prompt|auto|draft` still works transparently and produces the same output as
   `--speculative off`, with `speculative_rounds: 0`).
@@ -1292,6 +1293,11 @@ curl http://127.0.0.1:8080/completion \
 | `POST /v1/messages/count_tokens` | token count of the rendered Anthropic prompt |
 | `POST /tokenize`, `POST /detokenize` | tokenizer in llama.cpp shape |
 | `POST /apply-template` | renders a chat body to `{"prompt": ...}` |
+
+Earlier tool calls may carry their arguments as JSON text, as OpenAI clients send them, or as an
+object. `reasoning_effort` (Anthropic: `output_config.effort`) takes `none`, `minimal`, `low`,
+`medium`, `high`, `xhigh` and `max`; for Qwen4 and DeepSeek-V4.1 a level that the model does not
+know counts as the next higher one, and an effort is ignored when thinking is off.
 
 Every `/v1/...` path also answers under a doubled `/v1/v1/...` prefix for clients that append
 `/v1` to an OpenAI-style base URL. Responses carry `x-request-id`; Anthropic endpoints also carry

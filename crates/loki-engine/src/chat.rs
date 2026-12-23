@@ -349,43 +349,14 @@ fn parse_tojson_indent(value: Option<minijinja::Value>) -> Result<Option<usize>,
     Ok(Some(width))
 }
 
-/// Custom `tojson` filter accepting the Python keyword arguments used by chat
-/// templates (`ensure_ascii`, `indent`, `separators`, `sort_keys`).
-///
-/// This filter is deliberately registered for **all** minijinja chat templates
-/// (not only `mimo2`): the embedded `mimo2` template calls
-/// `tojson(ensure_ascii=False)`, which minijinja's builtin rejects, and Python
-/// `json.dumps` semantics are used as the single consistent behavior. Compared
-/// with minijinja's builtin this changes defaults for templates that call
-/// `tojson` without arguments: `ensure_ascii` defaults to `true` (escaping
-/// non-ASCII code points), `<`, `>`, `&`, `'` are emitted literally (no HTML
-/// escaping), separators are Python's `", "` / `": "`, and `indent` accepts
-/// `none`, booleans-as-integers and widths. No other template in the tree used
-/// `tojson` before this override; the default-argument behavior is pinned by a
-/// regression test.
+/// `tojson` filter with the keyword arguments and the output of the one that
+/// Python chat templates are written for: `json.dumps` with `ensure_ascii` off by
+/// default, no HTML escaping, `", "` and `": "` between values, and `indent` as
+/// `none`, a boolean or a width. It serves all minijinja chat templates.
 fn template_tojson(
     value: &minijinja::Value,
     indent_arg: Option<minijinja::Value>,
     args: minijinja::value::Kwargs,
-) -> Result<minijinja::Value, minijinja::Error> {
-    template_tojson_with_default(value, indent_arg, args, true)
-}
-
-/// MiniMax template variant: bare `tojson` uses the reference template's
-/// Python `ensure_ascii=False` default; explicit kwargs still override it.
-fn minimax_tojson(
-    value: &minijinja::Value,
-    indent_arg: Option<minijinja::Value>,
-    args: minijinja::value::Kwargs,
-) -> Result<minijinja::Value, minijinja::Error> {
-    template_tojson_with_default(value, indent_arg, args, false)
-}
-
-fn template_tojson_with_default(
-    value: &minijinja::Value,
-    indent_arg: Option<minijinja::Value>,
-    args: minijinja::value::Kwargs,
-    default_ensure_ascii: bool,
 ) -> Result<minijinja::Value, minijinja::Error> {
     let ensure_ascii: Option<bool> = args.get("ensure_ascii")?;
     let sort_keys: Option<bool> = args.get("sort_keys")?;
@@ -443,7 +414,7 @@ fn template_tojson_with_default(
         )
     })?;
     let style = PythonJsonStyle {
-        ensure_ascii: ensure_ascii.unwrap_or(default_ensure_ascii),
+        ensure_ascii: ensure_ascii.unwrap_or(false),
         indent,
         item_sep,
         key_sep,
@@ -1274,6 +1245,14 @@ fn python_method_callback(
             "items() expects a mapping",
         ));
     }
+    if let ("get", ValueKind::Map, [key, default @ ..]) = (method, value.kind(), args) {
+        let found = value.get_item(key)?;
+        return Ok(match default.first() {
+            _ if !found.is_undefined() => found,
+            Some(default) => default.clone(),
+            None => Value::from(()),
+        });
+    }
     let Some(text) = value.as_str() else {
         return Err(Error::new(
             ErrorKind::UnknownMethod,
@@ -2016,6 +1995,90 @@ fn render_muse_glimmer_with_bos(
     Ok(out)
 }
 
+/// Clients name more levels of reasoning effort than some templates accept: use the
+/// same or the next higher one of `known` (from low to high), else its highest.
+/// `none` and `off` turn thinking off. Other names are left to the template.
+fn use_known_effort(opts: &mut ChatOptions, known: &[&str]) {
+    const LEVELS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+    let level = |name: &str| LEVELS.iter().position(|l| *l == name);
+    let Some(extra) = opts.extra.as_mut() else {
+        return;
+    };
+    let Some(effort) = extra.get("reasoning_effort").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let effort = effort.to_ascii_lowercase();
+    if matches!(effort.as_str(), "none" | "off") && opts.enable_thinking != Some(true) {
+        opts.enable_thinking = Some(false);
+        extra.remove("reasoning_effort");
+    } else if let Some(wanted) = level(&effort) {
+        let enough = known.iter().find(|name| level(name) >= Some(wanted));
+        if let Some(name) = enough.or(known.last()) {
+            extra.insert("reasoning_effort".into(), (*name).into());
+        }
+    }
+}
+
+/// Whether a template reads the arguments of a tool call as a mapping, and does
+/// not write a JSON string of them as it is.
+fn reads_argument_mappings(template: &str) -> bool {
+    let template: String = template.split_whitespace().collect();
+    let has = |text: &str| template.contains(text);
+    has("arguments.items()")
+        || has("arguments|items")
+        || has("arguments|tojson") && !has("argumentsisstring")
+}
+
+/// Turn the JSON strings in which clients send the arguments of tool calls into
+/// the objects they stand for. Other strings stay as they are.
+fn parse_tool_arguments(message: &mut ChatMessage) {
+    let calls = message.tool_calls.as_mut().and_then(|v| v.as_array_mut());
+    for call in calls.into_iter().flatten() {
+        let holder = match call.get("function") {
+            Some(function) if function.is_object() => &mut call["function"],
+            _ => call,
+        };
+        let Some(arguments) = holder.get_mut("arguments") else {
+            continue;
+        };
+        let parsed = match arguments.as_str() {
+            Some(text) if text.trim().is_empty() => Some(serde_json::json!({})),
+            Some(text) => serde_json::from_str(text).ok(),
+            None => None,
+        };
+        if let Some(object @ serde_json::Value::Object(_)) = parsed {
+            *arguments = object;
+        }
+    }
+}
+
+/// DeepSeek-V4.1 reads the JSON schema of its answer in the leading system
+/// message, or in a new empty one. Some of its templates write it themselves.
+fn attach_response_schema(
+    messages: &mut serde_json::Value,
+    extra: Option<&serde_json::Map<String, serde_json::Value>>,
+    in_template: bool,
+) {
+    let schema = extra
+        .and_then(|extra| extra.get("response_format"))
+        .and_then(|format| format.pointer("/json_schema/schema"));
+    let (Some(schema), Some(messages)) = (schema, messages.as_array_mut()) else {
+        return;
+    };
+    if messages.first().is_none_or(|m| m["role"] != "system") {
+        messages.insert(0, serde_json::json!({"role": "system", "content": ""}));
+    }
+    if in_template {
+        messages[0]["response_format"] = schema.clone();
+        return;
+    }
+    let text = messages[0]["content"].as_str().unwrap_or_default();
+    messages[0]["content"] = serde_json::Value::String(format!(
+        "{text}\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{}",
+        muse_tojson(schema)
+    ));
+}
+
 /// Render chat messages with the model's Jinja template (or a ChatML fallback).
 pub fn render_chat_template(
     template: Option<&str>,
@@ -2027,10 +2090,28 @@ pub fn render_chat_template(
     let Some(template) = template else {
         return Ok(chatml_fallback(messages, opts.add_generation_prompt));
     };
-    if template.contains("Reasoning effort is set to ")
+    let deepseek = template.contains("DeepSeek-V4.1") || template.contains("<｜DSML｜ calls>");
+    let qwen4 = template.contains("Reasoning effort is set to ")
         && template.contains("preserve_thinking")
-        && template.contains("enable_thinking")
-    {
+        && template.contains("enable_thinking");
+    let glm5 = template.contains("Reasoning Effort: ")
+        && template.contains("clear_thinking")
+        && template.contains("<|observation|>");
+
+    let mut opts = opts.clone();
+    if qwen4 {
+        use_known_effort(&mut opts, &["low", "high", "xhigh"]);
+    } else if deepseek {
+        use_known_effort(&mut opts, &["low", "high", "max"]);
+    }
+    let opts = &opts;
+    let mut messages = messages.to_vec();
+    if qwen4 || reads_argument_mappings(template) {
+        messages.iter_mut().for_each(parse_tool_arguments);
+    }
+    let messages = &messages[..];
+
+    if qwen4 {
         return render_qwen4_template(messages, opts);
     }
     if template.contains("atem:function_calls")
@@ -2044,10 +2125,7 @@ pub fn render_chat_template(
             .unwrap_or(MUSE_BOS_FALLBACK);
         return render_muse_glimmer_with_bos(messages, opts, bos_token);
     }
-    if template.contains("Reasoning Effort: ")
-        && template.contains("clear_thinking")
-        && template.contains("<|observation|>")
-    {
+    if glm5 {
         return render_glm5_template(messages, opts);
     }
     let minimax = is_minimax_template(template);
@@ -2065,15 +2143,7 @@ pub fn render_chat_template(
     env.add_function("strftime_now", |fmt: String| -> String {
         strftime_now(&fmt)
     });
-    if minimax {
-        // MiniMax templates keep the reference's Python json.dumps default
-        // (`ensure_ascii=False`) and use Python string/mapping methods.
-        env.add_filter("tojson", minimax_tojson);
-    } else {
-        // Shared Python json.dumps override for every other minijinja chat
-        // template; see `template_tojson` for semantics and defaults.
-        env.add_filter("tojson", template_tojson);
-    }
+    env.add_filter("tojson", template_tojson);
     // Python string/mapping method compatibility (for example `.items()` on
     // mappings, used by the DeepSeek-V4.1 template, and `.split()`/`.strip()`
     // used by templates such as MiniMax). Registered as a method callback
@@ -2087,6 +2157,10 @@ pub fn render_chat_template(
         if let Some(items) = msgs.as_array_mut() {
             normalize_minimax_tool_calls(items);
         }
+    }
+    if deepseek {
+        let in_template = template.contains("response_format");
+        attach_response_schema(&mut msgs, opts.extra.as_ref(), in_template);
     }
     let bos_token = tokenizer
         .bos_token_id()
@@ -2673,8 +2747,12 @@ mod tests {
             render_python_tojson("ensure_ascii=False", &value).unwrap(),
             "{\"z\": 1, \"a\": \"café 世界\", \"nested\": {\"b\": [1, 2, {\"y\": true, \"x\": null}], \"a\": false}, \"esc\": \"quote\\\" slash\\\\ newline\\n tab\\t ctrl\\u0001\", \"html\": \"<>&'\"}"
         );
-        // Default ensure_ascii=true escapes non-ASCII and DEL but not HTML.
-        let ascii = render_python_tojson("", &value).unwrap();
+        assert_eq!(
+            render_python_tojson("", &value).unwrap(),
+            render_python_tojson("ensure_ascii=False", &value).unwrap()
+        );
+        // ensure_ascii=True escapes non-ASCII and DEL but not HTML.
+        let ascii = render_python_tojson("ensure_ascii=True", &value).unwrap();
         assert!(ascii.contains("\"caf\\u00e9 \\u4e16\\u754c\""), "{ascii}");
         assert!(ascii.contains("\"html\": \"<>&'\""), "{ascii}");
         assert_eq!(
@@ -2768,10 +2846,9 @@ mod tests {
     #[test]
     fn tojson_default_arguments_and_non_mimo_templates_use_python_semantics() {
         // The `tojson` override is deliberately global for all minijinja chat
-        // templates. With no arguments it follows Python json.dumps defaults:
-        // ensure_ascii=true (non-ASCII escaped with lowercase \uXXXX), literal
-        // `<>&'` (no minijinja HTML-safe escaping), `", "`/`": "` separators
-        // and insertion-order object keys.
+        // templates. With no arguments it writes literal UTF-8 and `<>&'` (no
+        // minijinja HTML-safe escaping), `", "`/`": "` separators and
+        // insertion-order object keys.
         let tools = serde_json::json!([{
             "name": "café",
             "html": "<>&'",
@@ -2791,11 +2868,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             rendered,
-            r#"[{"name": "caf\u00e9", "html": "<>&'", "nested": {"z": 1, "a": 2}}]"#
+            r#"[{"name": "café", "html": "<>&'", "nested": {"z": 1, "a": 2}}]"#
         );
-        // Explicit ensure_ascii=False emits literal UTF-8 and still no HTML escapes.
+        // Explicit ensure_ascii=True escapes with lowercase \uXXXX, still no HTML escapes.
         let rendered = render_chat_template(
-            Some("{{ tools | tojson(ensure_ascii=False) }}"),
+            Some("{{ tools | tojson(ensure_ascii=True) }}"),
             &tiny_tokenizer(),
             &msgs,
             &opts,
@@ -2803,7 +2880,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             rendered,
-            r#"[{"name": "café", "html": "<>&'", "nested": {"z": 1, "a": 2}}]"#
+            r#"[{"name": "caf\u00e9", "html": "<>&'", "nested": {"z": 1, "a": 2}}]"#
         );
         // Positional indent keeps Python bool-as-int semantics.
         let rendered = render_chat_template(
@@ -3065,47 +3142,162 @@ mod tests {
     }
 
     #[test]
-    fn minimax_tojson_default_is_arch_aware_and_explicit_kwargs_win() {
+    fn tojson_keeps_text_unless_told_to_escape_it() {
         let tok = tiny_tokenizer();
-        let msgs = [ChatMessage::new("user", "café")];
-        let mut opts = ChatOptions::default();
-        opts.add_generation_prompt = false;
-        // MiniMax bare `tojson` defaults to ensure_ascii=False (literal UTF-8).
-        let rendered = render_chat_template(
-            Some("{{ messages[0].content | tojson }}<mm:think>"),
-            &tok,
-            &msgs,
-            &opts,
-        )
-        .unwrap();
-        assert_eq!(rendered, "\"café\"<mm:think>");
-        // Explicit kwargs still override the MiniMax default.
-        let rendered = render_chat_template(
-            Some("{{ messages[0].content | tojson(ensure_ascii=True) }}<mm:think>"),
-            &tok,
-            &msgs,
-            &opts,
-        )
-        .unwrap();
-        assert_eq!(rendered, "\"caf\\u00e9\"<mm:think>");
-        // Every other template keeps the Python json.dumps default
-        // ensure_ascii=True for bare `tojson`.
-        let rendered = render_chat_template(
-            Some("{{ messages[0].content | tojson }}"),
-            &tok,
-            &msgs,
-            &opts,
-        )
-        .unwrap();
-        assert_eq!(rendered, "\"caf\\u00e9\"");
-        let rendered = render_chat_template(
-            Some("{{ messages[0].content | tojson(ensure_ascii=False) }}"),
-            &tok,
-            &msgs,
-            &opts,
-        )
-        .unwrap();
-        assert_eq!(rendered, "\"café\"");
+        let msgs = [ChatMessage::new("user", "caf\u{e9} <b>")];
+        for (filter, expected) in [
+            ("tojson", "\"caf\u{e9} <b>\""),
+            ("tojson(ensure_ascii=False)", "\"caf\u{e9} <b>\""),
+            ("tojson(ensure_ascii=True)", "\"caf\\u00e9 <b>\""),
+        ] {
+            let template = format!("{{{{ messages[0].content | {filter} }}}}");
+            let opts = ChatOptions::default();
+            let rendered = render_chat_template(Some(&template), &tok, &msgs, &opts).unwrap();
+            assert_eq!(rendered, expected);
+        }
+    }
+
+    #[test]
+    fn mappings_have_the_get_method() {
+        let tok = tiny_tokenizer();
+        let msgs = [ChatMessage::new("user", "Hi")];
+        let template = r#"{% set m = messages[0] %}{{ m.get("role") }} {{ m.get("x") is none }} {{ m.get("x", 3) }}"#;
+        let opts = ChatOptions::default();
+        let rendered = render_chat_template(Some(template), &tok, &msgs, &opts).unwrap();
+        assert_eq!(rendered, "user True 3");
+    }
+
+    #[test]
+    fn tool_arguments_sent_as_json_text_reach_templates_as_mappings() {
+        let tok = tiny_tokenizer();
+        let render = |template: &str, arguments: &str| {
+            let mut call = ChatMessage::new("assistant", "");
+            call.tool_calls = Some(serde_json::json!([
+                {"id": "c", "type": "function", "function": {"name": "f", "arguments": arguments}}
+            ]));
+            let messages = [ChatMessage::new("user", "Hi"), call];
+            let opts = ChatOptions::default();
+            render_chat_template(Some(template), &tok, &messages, &opts).unwrap()
+        };
+        let head = "{% set a = messages[1].tool_calls[0].function.arguments %}";
+        let args = "messages[1].tool_calls[0].function.arguments";
+        let items =
+            format!("{{% for k, v in {args}.items() %}}{{{{ k }}}}={{{{ v }}}};{{% endfor %}}");
+        assert_eq!(render(&items, r#"{"b":1,"a":"x"}"#), "b=1;a=x;");
+        assert_eq!(render(&items, " "), "");
+        let json = format!("{{{{ {args} | tojson }}}}");
+        assert_eq!(render(&json, r#"{"b":1}"#), r#"{"b": 1}"#);
+        assert_eq!(render(&json, "oops"), r#""oops""#);
+        // Templates that write the string themselves get it unchanged.
+        let text = format!("{head}{{{{ a }}}}");
+        assert_eq!(render(&text, r#"{"b":1}"#), r#"{"b":1}"#);
+        let either = format!(
+            "{{% if {args} is string %}}{{{{ {args} }}}}{{% else %}}{{{{ {args} | tojson }}}}{{% endif %}}"
+        );
+        assert_eq!(render(&either, r#"{"b":1}"#), r#"{"b":1}"#);
+
+        let qwen4 = "{# Reasoning effort is set to preserve_thinking enable_thinking #}";
+        let rendered = render(qwen4, r#"{"city":"Paris"}"#);
+        assert!(
+            rendered.contains("<function=f>\n<parameter=city>\nParis\n</parameter>\n</function>"),
+            "{rendered}"
+        );
+        render(qwen4, "");
+    }
+
+    #[test]
+    fn clients_may_name_efforts_that_a_template_does_not_know() {
+        let resolve = |effort: &str, thinking: Option<bool>, known: &[&str]| {
+            let mut opts = ChatOptions {
+                enable_thinking: thinking,
+                extra: Some(
+                    [("reasoning_effort".to_string(), effort.into())]
+                        .into_iter()
+                        .collect(),
+                ),
+                ..ChatOptions::default()
+            };
+            use_known_effort(&mut opts, known);
+            let effort = opts.extra.unwrap().get("reasoning_effort").cloned();
+            (
+                effort.map(|e| e.as_str().unwrap().to_string()),
+                opts.enable_thinking,
+            )
+        };
+        let some = |name: &str| (Some(name.to_string()), None);
+        let deepseek = ["low", "high", "max"];
+        assert_eq!(resolve("minimal", None, &deepseek), some("low"));
+        assert_eq!(resolve("low", None, &deepseek), some("low"));
+        assert_eq!(resolve("medium", None, &deepseek), some("high"));
+        assert_eq!(resolve("xhigh", None, &deepseek), some("max"));
+        assert_eq!(
+            resolve("max", None, &["low", "high", "xhigh"]),
+            some("xhigh")
+        );
+        assert_eq!(resolve("odd", None, &deepseek), some("odd"));
+        assert_eq!(resolve("none", None, &deepseek), (None, Some(false)));
+        assert_eq!(resolve("off", Some(false), &deepseek), (None, Some(false)));
+        // Asking for both is a conflict that the template reports.
+        let both = (Some("off".to_string()), Some(true));
+        assert_eq!(resolve("off", Some(true), &deepseek), both);
+
+        let qwen4 = "{# Reasoning effort is set to preserve_thinking enable_thinking #}";
+        for effort in ["none", "medium", "max"] {
+            let opts = ChatOptions {
+                extra: Some(
+                    [("reasoning_effort".to_string(), effort.into())]
+                        .into_iter()
+                        .collect(),
+                ),
+                ..ChatOptions::default()
+            };
+            let messages = [ChatMessage::new("user", "Hi")];
+            render_chat_template(Some(qwen4), &tiny_tokenizer(), &messages, &opts).unwrap();
+        }
+    }
+
+    #[test]
+    fn answer_schema_reaches_the_system_message() {
+        let tok = tiny_tokenizer();
+        let schema = serde_json::json!({"type": "object"});
+        let format = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": {"name": "out", "schema": schema},
+        });
+        let opts = ChatOptions {
+            extra: Some(
+                [("response_format".to_string(), format)]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..ChatOptions::default()
+        };
+        let system = ChatMessage::new("system", "Be brief.");
+        let user = ChatMessage::new("user", "Hi");
+        let heading = "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n";
+        let plain =
+            "{# DeepSeek-V4.1 #}{% for m in messages %}[{{ m.role }}:{{ m.content }}]{% endfor %}";
+        let own = format!(
+            "{{# <｜DSML｜ calls> #}}{{% for m in messages %}}[{{{{ m.role }}}}:{{{{ m.content }}}}{{% if m.get('response_format') %}}{}{{{{ m.response_format | tojson }}}}{{% endif %}}]{{% endfor %}}",
+            heading
+        );
+        for template in [plain, &own] {
+            let render = |messages: &[ChatMessage], opts: &ChatOptions| {
+                render_chat_template(Some(template), &tok, messages, opts).unwrap()
+            };
+            assert_eq!(
+                render(&[system.clone(), user.clone()], &opts),
+                format!("[system:Be brief.{heading}{{\"type\": \"object\"}}][user:Hi]")
+            );
+            assert_eq!(
+                render(&[user.clone()], &opts),
+                format!("[system:{heading}{{\"type\": \"object\"}}][user:Hi]")
+            );
+            assert_eq!(
+                render(&[user.clone()], &ChatOptions::default()),
+                "[user:Hi]"
+            );
+        }
     }
 
     #[test]

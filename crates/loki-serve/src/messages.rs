@@ -424,9 +424,11 @@ fn build_anthropic_options(req: &MessagesRequest) -> Result<ChatOptions, String>
             Value::String(display.to_string()),
         );
     }
+    // An effort says nothing when thinking is off, and templates reject both.
     if let Some(effort) = req
         .output_config
         .as_ref()
+        .filter(|_| enable_thinking != Some(false))
         .and_then(|o| o.get("effort"))
         .and_then(Value::as_str)
     {

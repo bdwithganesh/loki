@@ -196,11 +196,11 @@ literal UTF-8 when `ensure_ascii=false`, no HTML escaping, lowercase
 `\uXXXX`/surrogate escapes when `ensure_ascii=true`, Python bool-as-int indent
 `true` -> 1 space / `false` -> 0 spaces, `none`/`undefined` -> compact). The
 `tojson` override is registered for **all** minijinja chat templates (not only
-`mimo2`): `mimo2` and every non-MiniMax template keep Python `json.dumps`
-no-argument defaults (`ensure_ascii=true`, literal `<>&'` with no HTML escaping,
-Python separators), pinned by a regression test; MiniMax-M3 templates use the
-same filter with their reference bare default `ensure_ascii=false` and explicit
-kwargs always win. The `minijinja` `preserve_order` feature keeps object key
+`mimo2`) with the no-argument defaults of Python chat template renderers
+(`ensure_ascii=false`, literal `<>&'` with no HTML escaping, Python separators),
+pinned by a regression test; explicit kwargs always win. Tool-call arguments that
+arrive as JSON text, as OpenAI clients send them, are parsed first, so that they
+render as `<parameter=…>` blocks. The `minijinja` `preserve_order` feature keeps object key
 insertion order. The template renders
 `<|im_start|>role\n...<|im_end|>` turns, a leading system tools block
 (`<tools>\n{json}\n</tools>`), assistant `<think>reasoning</think>content` plus
@@ -312,7 +312,7 @@ Always-run tests (no real checkpoint required):
   UTF-8, ASCII escaping, surrogate pairs, control characters, no HTML escaping,
   sort_keys, separators, `none`/bool-as-int/positional indent, unknown kwargs),
   the deliberate no-argument Python defaults on a non-mimo
-  template (`ensure_ascii=true`, literal `<>&'`), and template tools rendering.
+  template (`ensure_ascii=false`, literal `<>&'`), and template tools rendering.
 - `generate.rs` unit tests cover `mimo2` option validation (GPU/hybrid acceptance
   plus deferred-feature rejection on CPU and GPU paths).
 - `loki-cli` unit test covers the explicit `--gpu-layers` guard for the remaining

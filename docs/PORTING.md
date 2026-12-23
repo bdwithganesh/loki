@@ -1021,9 +1021,8 @@ single-target types and heuristic mixed recipes/fallback).
   templates (`ensure_ascii`, `indent` with Python bool-as-int semantics and none/undefined
   compact, `separators`, `sort_keys`; insertion-order keys via minijinja `preserve_order`;
   literal UTF-8 and no HTML escaping for `ensure_ascii=false`; lowercase `\uXXXX`/surrogates for
-  true; no-argument defaults `ensure_ascii=true` and Python separators for non-MiniMax
-  templates, while MiniMax-M3 templates default bare `tojson` to `ensure_ascii=false`; explicit
-  kwargs win for both; pinned by regression tests).
+  true; no-argument defaults `ensure_ascii=false` and Python separators; explicit kwargs win; pinned
+  by regression tests).
   Golden renders and exact token ids match: France 19, France thinking-off 21, tools 92,
   assistant history 36. `ThinkParser` handles the `<think></think>` template forms.
 - **Parity evidence:** committed tiny fp32 reference golden (2 layers full dense + sliding MoE

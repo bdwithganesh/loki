@@ -231,11 +231,6 @@ pub fn build_chat_options(req: &ChatCompletionRequest) -> ChatOptions {
             extra.insert(k.clone(), v.clone());
         }
     }
-    if let Some(effort) = &req.reasoning_effort {
-        extra
-            .entry("reasoning_effort".to_string())
-            .or_insert_with(|| Value::String(effort.clone()));
-    }
     // Expose the JSON-schema response format to templates (Muse-Glimmer's
     // template adds a schema instruction to its system message). Other
     // response_format variants (text/json_object) stay grammar-only.
@@ -259,6 +254,14 @@ pub fn build_chat_options(req: &ChatCompletionRequest) -> ChatOptions {
     } else {
         None
     };
+    // An effort says nothing when thinking is off, and templates reject both.
+    if let (Some(effort), true) = (&req.reasoning_effort, enable_thinking != Some(false)) {
+        if !matches!(effort.to_ascii_lowercase().as_str(), "default" | "auto") {
+            extra
+                .entry("reasoning_effort".to_string())
+                .or_insert_with(|| Value::String(effort.clone()));
+        }
+    }
     let tools = req
         .tools
         .clone()
@@ -1803,6 +1806,7 @@ mod tests {
         assert_eq!(build_chat_options(&req).enable_thinking, Some(true));
         req.reasoning_effort = Some("none".into());
         assert_eq!(build_chat_options(&req).enable_thinking, Some(false));
+        assert!(build_chat_options(&req).extra.is_none());
         req.enable_thinking = Some(true);
         assert_eq!(build_chat_options(&req).enable_thinking, Some(true));
         let mut kwargs = Map::new();
