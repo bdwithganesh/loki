@@ -427,7 +427,7 @@ fn denseROWS_f32_LANESxTOKENS(
     let xt = P.x_rank_stride >> 2u;
     var sums: array<vec4<f32>, COLUMNS>;
     for (var k: u32 = lane; k < vecs; k = k + LANESu) {
-        var x: array<vec4<f32>, TOKENS>;
+        var x = array<vec4<f32>, TOKENS>();
         for (var t: u32 = 0u; t < TOKENSu; t = t + 1u) {
             x[t] = X[xb + t * xt + k];
         }
@@ -462,7 +462,7 @@ fn denseROWS_bf16_LANESxTOKENS(
     let xt = P.x_rank_stride >> 2u;
     var sums: array<vec4<f32>, COLUMNS>;
     for (var k: u32 = lane; k < vecs; k = k + LANESu) {
-        var x: array<vec4<f32>, TOKENS>;
+        var x = array<vec4<f32>, TOKENS>();
         for (var t: u32 = 0u; t < TOKENSu; t = t + 1u) {
             x[t] = X[xb + t * xt + k];
         }
@@ -503,7 +503,8 @@ fn head_MODE_xTOKENS(
     var sums: array<vec4<f32>, TOKENS>;
     for (var s: u32 = lane; s < segs; s = s + 32u) {
         let at = (row0 >> 2u) * segs + s;
-        var acc: array<vec4<f32>, TOKENS>;
+        // The compiler sets the implied zeros of a variable only once, not per round.
+        var acc = array<vec4<f32>, TOKENS>();
         for (var k: u32 = 0u; k < 4u; k = k + 1u) {
             let hi = Q8[P.w_word_off + at * 4u + k];
             let lo = LOWER;

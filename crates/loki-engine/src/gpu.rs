@@ -6812,6 +6812,44 @@ mod tests {
         out
     }
 
+    /// WGSL sets a variable without an initial value to zero whenever its
+    /// declaration runs, but the shader compiler does so only once per call. In a
+    /// loop, such a variable would keep the values of the previous round.
+    #[test]
+    fn shader_variables_in_loops_have_initial_values() {
+        let shaders = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shaders");
+        let mut checked = 0;
+        for file in std::fs::read_dir(shaders).unwrap() {
+            let path = file.unwrap().path();
+            let source = std::fs::read_to_string(&path).unwrap();
+            // Whether each open block belongs to a loop.
+            let mut blocks: Vec<bool> = Vec::new();
+            for (number, line) in source.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or_default().trim();
+                let looping = ["for ", "for(", "loop ", "loop{", "while "]
+                    .iter()
+                    .any(|start| code.starts_with(start));
+                assert!(
+                    !(code.starts_with("var ") && code.ends_with(';') && !code.contains('='))
+                        || !blocks.contains(&true),
+                    "{}:{}: `{code}` needs an initial value",
+                    path.display(),
+                    number + 1
+                );
+                for symbol in code.chars() {
+                    match symbol {
+                        '{' => blocks.push(looping),
+                        '}' => {
+                            blocks.pop();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            checked += 1;
+        }
+        assert!(checked > 100, "only {checked} shaders found");
+    }
     #[test]
     fn row_grid_maps_every_row_once() {
         for &(rows, expected_gx, expected_gy) in &[

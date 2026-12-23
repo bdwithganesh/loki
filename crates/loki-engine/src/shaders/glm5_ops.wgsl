@@ -855,7 +855,7 @@ fn hc_plan(
     }
     var comb: array<f32, 16>;
     for (var r: u32 = 0u; r < 4u; r = r + 1u) {
-        var row: array<f32, 4>;
+        var row = array<f32, 4>();
         var mx: f32 = -1.0e30;
         for (var c: u32 = 0u; c < 4u; c = c + 1u) {
             let idx = 8u + r * 4u + c;

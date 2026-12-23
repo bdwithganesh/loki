@@ -375,8 +375,8 @@ fn gdn_step(
         let replayed = s < P.b;
         let td = (s - P.b) * P.h;
         let entry = (P.e >> 2u) + (((P.d + s) % RECENT_POSITIONS) * P.n + vh) * entry_vecs;
-        var k: array<vec4<f32>, 4>;
-        var q: array<vec4<f32>, 4>;
+        var k = array<vec4<f32>, 4>();
+        var q = array<vec4<f32>, 4>();
         var v = vec4<f32>(0.0);
         var gates = vec2<f32>(0.0);
         if (replayed) {

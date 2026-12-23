@@ -118,7 +118,7 @@ fn lru_access(@builtin(local_invocation_index) tid: u32) {
         }
 
         // Phase 1: load order[j + 1] for j in [lo, hi - 1) into per-thread registers.
-        var tmp: array<u32, MAX_PER_THREAD>;
+        var tmp = array<u32, MAX_PER_THREAD>();
         var n_local = 0u;
         var j = lo + tid;
         loop {
@@ -142,7 +142,7 @@ fn lru_access(@builtin(local_invocation_index) tid: u32) {
         if (tid == 0u) {
             order[hi - 1u] = slot;
             slot_keys[slot] = key;
-            var res: AccessResult;
+            var res = AccessResult();
             res.slot = slot;
             res.missed = select(0u, 1u, !hit);
             res.evicted_valid = evicted_valid;

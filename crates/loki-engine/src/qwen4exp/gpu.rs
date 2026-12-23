@@ -1850,7 +1850,7 @@ fn quant_shader_source() -> String {
         };
         format!(
             "{}for (var k: u32 = 0u; k < 8u; k = k + 1u) {{\n\
-             var x: array<vec4<f32>, TOKENS>;\n\
+             var x = array<vec4<f32>, TOKENS>();\n\
              for (var t: u32 = 0u; t < TOKENSu; t = t + 1u) {{\n\
              x[t] = X[xb + t * xt + s * 8u + k];\n}}\n{}}}\n{}",
             each(load),
@@ -6193,7 +6193,7 @@ mod tests {
     #[test]
     fn gpu_head_refines_every_row_that_may_be_best() {
         const ROWS: usize = 9001; // Three spans, the last row group is short.
-        const COLS: usize = 96;
+        const COLS: usize = 1120; // More than one round of the loop over blocks.
         const TOKENS: usize = 2;
         let Ok((_, device, queue)) = create_gpu_device() else {
             return;
