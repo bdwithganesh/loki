@@ -55,6 +55,14 @@ mod test_support;
 pub mod vision;
 pub mod weights;
 
+/// Whether the GPU driver has dropped a device of this process.
+pub fn gpu_device_lost() -> bool {
+    #[cfg(feature = "gpu")]
+    return gpu::device_lost();
+    #[cfg(not(feature = "gpu"))]
+    false
+}
+
 /// Shared RAM-aware host budget helpers (re-exported from `loki-formats`).
 pub use loki_formats::memory;
 

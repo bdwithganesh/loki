@@ -15,6 +15,16 @@ use loki_engine::{
 };
 use serde_json::json;
 
+use crate::guard::{self, RequestScope};
+
+/// Largest accepted request body unless configured: room for the images one
+/// request may carry (64 MiB, a third more as base64) and a long conversation.
+pub const DEFAULT_MAX_BODY_MIB: usize = 96;
+/// Requests that may wait for a slot unless configured.
+pub const DEFAULT_MAX_QUEUE: usize = 128;
+/// Consecutive internal errors after which `/health` reports a failing server.
+const FAILING_AFTER: u64 = 3;
+
 pub const SERVER_VERSION: &str = concat!("loki ", env!("CARGO_PKG_VERSION"));
 
 /// Runtime configuration for a `loki serve` instance.
@@ -102,6 +112,15 @@ pub struct ServerConfig {
     pub mmproj: Option<PathBuf>,
     /// Pixels an input image is scaled down to; `None` chooses by model.
     pub image_max_pixels: Option<u64>,
+    /// Requests that may wait for a slot (`--max-queue`); more get a 503.
+    pub max_queue: usize,
+    /// Largest accepted request body in MiB (`--max-body-mib`).
+    pub max_body_mib: usize,
+    /// Host names that browsers may use without an API key
+    /// (`--allowed-hosts`), besides addresses and local names.
+    pub allowed_hosts: Vec<String>,
+    /// Open the chat page in the default browser (`--open`).
+    pub open_browser: bool,
 }
 
 impl ServerConfig {
@@ -142,7 +161,24 @@ impl ServerConfig {
             deepseek: loki_engine::DeepSeekLoadExtras::default(),
             mmproj: None,
             image_max_pixels: None,
+            max_queue: DEFAULT_MAX_QUEUE,
+            max_body_mib: DEFAULT_MAX_BODY_MIB,
+            allowed_hosts: Vec::new(),
+            open_browser: false,
         }
+    }
+}
+
+/// Every slot is taken and the queue is full.
+#[derive(Debug)]
+pub struct ServerBusy;
+
+/// Counts a request as waiting until it is dropped, also when the client leaves.
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -243,6 +279,10 @@ struct InnerState {
     /// Bounds in-flight generations to the configured slot count so waiting
     /// requests do not pile up blocking-pool threads / prompt buffers.
     slot_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Requests waiting for a slot.
+    waiting: AtomicUsize,
+    /// Internal errors since the last request that succeeded.
+    failures_in_a_row: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -277,6 +317,8 @@ impl AppState {
                 last_stats: Mutex::new(None),
                 admission: tokio::sync::Mutex::new(()),
                 slot_semaphore: Arc::new(tokio::sync::Semaphore::new(config_slots.max(1))),
+                waiting: AtomicUsize::new(0),
+                failures_in_a_row: AtomicU64::new(0),
             }),
         }
     }
@@ -376,14 +418,16 @@ impl AppState {
         self.inner.config.max_concurrency.max(1)
     }
 
-    pub fn is_authorized(&self, req: &Request) -> bool {
-        let Some(expected) = self
-            .inner
+    pub fn api_key(&self) -> Option<&str> {
+        self.inner
             .config
             .api_key
             .as_deref()
             .filter(|k| !k.is_empty())
-        else {
+    }
+
+    pub fn is_authorized(&self, req: &Request) -> bool {
+        let Some(expected) = self.api_key() else {
             return true;
         };
         let headers = req.headers();
@@ -395,13 +439,13 @@ impl AppState {
                 .strip_prefix("Bearer ")
                 .or_else(|| v.strip_prefix("bearer "))
             {
-                if token.trim() == expected {
+                if guard::same_key(token.trim(), expected) {
                     return true;
                 }
             }
         }
         if let Some(v) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
-            if v.trim() == expected {
+            if guard::same_key(v.trim(), expected) {
                 return true;
             }
         }
@@ -415,13 +459,49 @@ impl AppState {
     /// Wait for one of the configured generation slots before spawning a
     /// blocking worker. The returned permit is held by the generation guard (or
     /// request scope) and released when the stream completes or is dropped.
-    pub async fn acquire_slot_permit(&self) -> tokio::sync::OwnedSemaphorePermit {
-        self.inner
-            .slot_semaphore
-            .clone()
+    /// Fails at once when `max_queue` requests are waiting already.
+    pub async fn acquire_slot_permit(
+        &self,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, ServerBusy> {
+        let slots = self.inner.slot_semaphore.clone();
+        if let Ok(permit) = slots.clone().try_acquire_owned() {
+            return Ok(permit);
+        }
+        let ahead = self.inner.waiting.fetch_add(1, Ordering::Relaxed);
+        let _waiting = Waiting(&self.inner.waiting);
+        if ahead >= self.inner.config.max_queue {
+            return Err(ServerBusy);
+        }
+        Ok(slots
             .acquire_owned()
             .await
-            .expect("slot semaphore is never closed")
+            .expect("slot semaphore is never closed"))
+    }
+
+    /// Requests waiting for a slot.
+    pub fn waiting_requests(&self) -> usize {
+        self.inner.waiting.load(Ordering::Relaxed)
+    }
+
+    /// Note whether the engine served a request or broke down on it. Requests
+    /// that were at fault themselves count as served.
+    pub fn note_engine_outcome(&self, served: bool) {
+        if served {
+            self.inner.failures_in_a_row.store(0, Ordering::Relaxed);
+        } else {
+            self.inner.failures_in_a_row.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Why the server cannot be expected to serve the next request, if so.
+    pub fn failing(&self) -> Option<&'static str> {
+        if loki_engine::gpu_device_lost() {
+            Some("the GPU device was lost; restart the server")
+        } else if self.inner.failures_in_a_row.load(Ordering::Relaxed) >= FAILING_AFTER {
+            Some("the last requests all failed with internal errors; see the server log")
+        } else {
+            None
+        }
     }
 
     /// Mark a request as running on the single execution lane. Serialized against
@@ -665,6 +745,26 @@ fn is_anthropic_path(path: &str) -> bool {
     path.contains("/v1/messages")
 }
 
+/// The answer to a request that finds every slot taken and the queue full.
+pub fn busy_response(anthropic: bool, rid: &RequestId) -> Response {
+    let msg = "The server is busy: all slots are taken and the queue is full. Retry shortly.";
+    let mut resp = if anthropic {
+        let overloaded = StatusCode::from_u16(529).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+        anthropic_error(overloaded, "overloaded_error", msg, rid)
+    } else {
+        openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            "server_busy",
+            msg,
+            rid,
+        )
+    };
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+    resp
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -689,8 +789,31 @@ pub async fn guard_middleware(
     let path = req.uri().path().to_string();
     let anthropic = is_anthropic_path(&path);
     req.extensions_mut().insert(rid.clone());
+    let config = state.config();
+    let scope = RequestScope::of(&req, config.max_body_mib);
+    let page = crate::page::file(&req);
+    let foreign = match state.api_key() {
+        None if path != "/health" => {
+            guard::check_browser_origin(req.headers(), &config.host, &config.allowed_hosts).err()
+        }
+        _ => None,
+    };
 
-    let mut resp = if !state.is_ready() {
+    let mut resp = if let Some(msg) = foreign {
+        if anthropic {
+            anthropic_error(StatusCode::FORBIDDEN, "permission_error", msg, &rid)
+        } else {
+            openai_error(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "host_not_allowed",
+                msg,
+                &rid,
+            )
+        }
+    } else if let Some(page) = page {
+        page
+    } else if !state.is_ready() {
         if let Some(err) = state.load_error() {
             let msg = format!("The model failed to load: {err}");
             if anthropic {
@@ -746,7 +869,7 @@ pub async fn guard_middleware(
         );
         resp
     } else {
-        next.run(req).await
+        scope.run(next.run(req)).await
     };
 
     if let Ok(v) = HeaderValue::from_str(&rid.0) {

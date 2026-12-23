@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>Loki</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="chat.css">
+<script src="chat.js" defer></script>
+</head>
+<body>
+<svg width="0" height="0" class="defs" aria-hidden="true">
+  <defs><g id="mark">
+    <path d="M309 62H341V182H421V214H309Z"/>
+    <path d="M655 62H687V128L767 62H809L710 138L814 214H768L687 145V214H655Z"/>
+    <path d="M859 62H891V214H859Z"/>
+  </g></defs>
+</svg>
+
+<aside id="rail" aria-label="Chats">
+  <svg class="mark" viewBox="305 58 590 160" role="img" aria-label="Loki">
+    <use href="#mark"/>
+    <circle class="track" cx="537" cy="138" r="60.5"/>
+    <circle class="gauge" cx="537" cy="138" r="60.5" pathLength="100"/>
+  </svg>
+  <p id="fill" class="quiet"></p>
+  <button id="new-chat" type="button">New chat</button>
+  <ul id="chats"></ul>
+</aside>
+
+<main>
+  <header>
+    <button id="open-rail" type="button" aria-expanded="false" aria-controls="rail">Chats</button>
+    <h1 id="model">Loki</h1>
+    <button id="open-settings" type="button">Settings</button>
+  </header>
+
+  <div id="scroll" tabindex="-1">
+    <section id="welcome">
+      <svg class="mark" viewBox="305 58 590 160" aria-hidden="true">
+        <use href="#mark"/>
+        <circle class="track" cx="537" cy="138" r="60.5"/>
+        <circle class="gauge" cx="537" cy="138" r="60.5" pathLength="100"/>
+      </svg>
+      <p id="state" role="status">Connecting to the server…</p>
+      <p id="facts" class="quiet"></p>
+      <p id="connect" class="quiet" hidden>Other apps can use this model at <code id="endpoint"></code> <button id="copy-endpoint" type="button">Copy</button></p>
+    </section>
+    <div id="turns"></div>
+  </div>
+
+  <form id="composer">
+    <p id="editing" hidden>Sending replaces this message and everything after it. <button id="cancel-edit" type="button">Cancel</button></p>
+    <ul id="attached"></ul>
+    <textarea id="prompt" rows="1" placeholder="Write a message" aria-label="Message" dir="auto"></textarea>
+    <div class="actions">
+      <button id="attach" type="button" hidden>Add image</button>
+      <input id="files" type="file" accept="image/*" multiple hidden>
+      <button id="send" type="submit" disabled>Send</button>
+    </div>
+  </form>
+</main>
+
+<dialog id="settings" aria-labelledby="settings-title">
+  <form method="dialog">
+    <h2 id="settings-title">Settings</h2>
+    <p id="key-needed" hidden>This server needs its API key.</p>
+    <label for="set-system">Instructions for the model</label>
+    <textarea id="set-system" rows="4" dir="auto" placeholder="For example: answer briefly and in Hindi."></textarea>
+    <label for="set-effort">Thinking</label>
+    <select id="set-effort">
+      <option value="">Let the model decide</option>
+      <option value="none">Off</option>
+      <option value="low">Low</option>
+      <option value="medium">Medium</option>
+      <option value="high">High</option>
+    </select>
+    <label for="set-temperature">Temperature</label>
+    <input id="set-temperature" type="number" min="0" max="2" step="0.1" placeholder="Server default">
+    <label for="set-max">Longest answer, in tokens</label>
+    <input id="set-max" type="number" min="1" step="1" placeholder="4096">
+    <label for="set-theme">Appearance</label>
+    <select id="set-theme">
+      <option value="">Same as the system</option>
+      <option value="dark">Dark</option>
+      <option value="light">Light</option>
+    </select>
+    <label for="set-key">API key</label>
+    <input id="set-key" type="password" autocomplete="off" placeholder="Only if the server asks for one">
+    <p class="quiet">Chats and settings are kept in this browser only.</p>
+    <button id="close-settings" type="submit">Done</button>
+  </form>
+</dialog>
+
+<div id="toast" role="status" hidden><span></span> <button type="button">Undo</button></div>
+<noscript>This page needs JavaScript. The API works without it.</noscript>
+</body>
+</html>

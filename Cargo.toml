@@ -17,7 +17,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
-repository = "https://github.com/loki-infer/loki"
+repository = "https://github.com/bdwithganesh/loki"
 
 [workspace.dependencies]
 loki-gguf = { path = "crates/loki-gguf", version = "0.1.0" }
@@ -50,6 +50,7 @@ axum = { version = "0.8", features = ["http1", "json", "tokio"] }
 tower = { version = "0.5", features = ["util"] }
 futures-util = "0.3"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "json", "http2", "charset"] }
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
@@ -58,7 +59,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+# The server and the engine turn a panic into an error of the request that hit
+# it; aborting would end every other request with it.
+panic = "unwind"
 strip = "debuginfo"
 
 [profile.dev.package."*"]

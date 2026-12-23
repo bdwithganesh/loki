@@ -29,7 +29,7 @@ Version:        %{loki_version}
 Release:        %{loki_release}%{?dist}
 Summary:        Pure-Rust GGUF LLM inference engine, server and CLI
 License:        MIT
-URL:            https://github.com/loki-infer/loki
+URL:            https://github.com/bdwithganesh/loki
 
 %description
 Loki is a pure-Rust GGUF large language model inference engine with an

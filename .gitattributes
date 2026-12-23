@@ -11,3 +11,6 @@ packaging/linux/deb-control text eol=lf
 
 # README assets (SVG banners) are embedded by GitHub with exact LF line endings.
 *.svg text eol=lf
+
+# The chat page is embedded in the binary: the same bytes from every checkout.
+crates/loki-serve/src/page/* text eol=lf

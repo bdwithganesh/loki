@@ -172,7 +172,10 @@ pub fn json_rejection_response(rej: JsonRejection, anthropic: bool, rid: &Reques
     let (code, msg) = match status {
         StatusCode::PAYLOAD_TOO_LARGE => (
             "payload_too_large",
-            "Request body is too large (maximum 2 MiB).".to_string(),
+            format!(
+                "Request body is too large (maximum {} MiB, see --max-body-mib).",
+                crate::guard::body_limit_mib()
+            ),
         ),
         StatusCode::UNSUPPORTED_MEDIA_TYPE => (
             "unsupported_media_type",

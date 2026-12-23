@@ -962,7 +962,9 @@ pub async fn messages(
         logit_bias: Vec::new(),
         logprobs: None,
     };
-    let permit = state.acquire_slot_permit().await;
+    let Ok(permit) = state.acquire_slot_permit().await else {
+        return crate::state::busy_response(true, &rid);
+    };
     state.begin_request(&rid.0, prepared.prompt_ids.len()).await;
     let (rx, guard) = spawn_generation(
         state.clone(),

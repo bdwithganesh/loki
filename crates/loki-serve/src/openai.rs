@@ -1211,7 +1211,9 @@ pub async fn chat_completions(
         logit_bias,
         logprobs: logprobs_top.map(|top| LogprobsConfig { top }),
     };
-    let permit = state.acquire_slot_permit().await;
+    let Ok(permit) = state.acquire_slot_permit().await else {
+        return crate::state::busy_response(false, &rid);
+    };
     state.begin_request(&rid.0, prompt_ids.len()).await;
     let (rx, guard) = spawn_generation(state.clone(), engine, gen_req, images, Some(permit));
     if streaming {
@@ -1637,7 +1639,9 @@ pub async fn completions(
         logit_bias,
         logprobs: logprobs_top.map(|top| LogprobsConfig { top }),
     };
-    let permit = state.acquire_slot_permit().await;
+    let Ok(permit) = state.acquire_slot_permit().await else {
+        return crate::state::busy_response(false, &rid);
+    };
     state.begin_request(&rid.0, prompt_ids.len()).await;
     let (rx, guard) = spawn_generation(state.clone(), engine, gen_req, Vec::new(), Some(permit));
     if streaming {

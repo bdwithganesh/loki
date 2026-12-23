@@ -14,7 +14,7 @@
     wix build -arch x64 ^
       -d Version=0.1.0 ^
       -d StagingDir=C:\absolute\path\to\staging ^
-      -d ProjectUrl=https://github.com/loki-infer/loki ^
+      -d ProjectUrl=https://github.com/bdwithganesh/loki ^
       -d Manufacturer="Loki Contributors" ^
       -o dist\loki-0.1.0-x64.msi packaging\windows\loki.wxs
 
@@ -33,7 +33,7 @@
     <?define StagingDir = "$(sys.SOURCEFILEDIR)..\..\target\package-staging\windows\loki-$(var.Version)-x64" ?>
   <?endif ?>
   <?ifndef ProjectUrl ?>
-    <?define ProjectUrl = "https://github.com/loki-infer/loki" ?>
+    <?define ProjectUrl = "https://github.com/bdwithganesh/loki" ?>
   <?endif ?>
   <?ifndef Manufacturer ?>
     <?define Manufacturer = "Loki Contributors" ?>

@@ -3,7 +3,7 @@
 ; Normal use (from the repository root; build-windows.ps1 -Nsis does this for you):
 ;   makensis /V2 /DVERSION=0.1.0 /DVERSION4=0.1.0.0 ^
 ;     /DSTAGING_DIR=C:\abs\staging /DOUTFILE=C:\abs\dist\loki-0.1.0-x64-setup.exe ^
-;     /DPROJECT_URL=https://github.com/loki-infer/loki /DMANUFACTURER="Loki Contributors" ^
+;     /DPROJECT_URL=https://github.com/bdwithganesh/loki /DMANUFACTURER="Loki Contributors" ^
 ;     /DESTIMATED_SIZE_KB=18000 packaging\windows\loki.nsi
 ;
 ; STAGING_DIR must contain loki.exe, README.md, LICENSE and docs\PACKAGING.md.
@@ -36,7 +36,7 @@ Unicode true
   !define OUTFILE "dist\loki-${VERSION}-x64-setup.exe"
 !endif
 !ifndef PROJECT_URL
-  !define PROJECT_URL "https://github.com/loki-infer/loki"
+  !define PROJECT_URL "https://github.com/bdwithganesh/loki"
 !endif
 !ifndef MANUFACTURER
   !define MANUFACTURER "Loki Contributors"

@@ -31,6 +31,11 @@ pub fn load_image_source(source: &str) -> Result<Vec<u8>, String> {
     }
     let bytes = if source.starts_with("data:") {
         loki_formats::decode_data_url(source).map_err(|e| e.to_string())?
+    } else if !crate::guard::local_files_allowed() {
+        return Err(
+            "image file paths are only accepted from this computer; send the image as a data: URL"
+                .into(),
+        );
     } else {
         let raw_path = source.strip_prefix("file://").unwrap_or(source);
         // Normalize `file:///C:/...` on Windows to `C:/...`.

@@ -872,6 +872,18 @@ struct ServeArgs {
     /// Directory for manual slot snapshots saved/restored via POST /slots/{id}?action=save|restore.
     #[arg(long = "slot-save-path", env = "LOKI_SLOT_SAVE_PATH")]
     slot_save_path: Option<PathBuf>,
+    /// Open the chat page in the default browser.
+    #[arg(long)]
+    open: bool,
+    /// Requests that may wait for a slot; further ones are told to retry later.
+    #[arg(long, value_name = "N", default_value_t = serve::DEFAULT_MAX_QUEUE)]
+    max_queue: usize,
+    /// Largest accepted request body in MiB, images included.
+    #[arg(long, value_name = "MIB", default_value_t = serve::DEFAULT_MAX_BODY_MIB)]
+    max_body_mib: usize,
+    /// Host names that browsers may use to reach the server without an API key, separated by commas. Addresses and local names always work; `*` allows any.
+    #[arg(long, value_name = "NAMES", value_delimiter = ',')]
+    allowed_hosts: Vec<String>,
 }
 
 #[derive(Args, Debug)]
@@ -1444,6 +1456,10 @@ async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Resu
         prefetch_slots: rt.prefetch_slots,
         low_memory: rt.low_memory,
         deepseek,
+        max_queue: args.max_queue,
+        max_body_mib: args.max_body_mib.max(1),
+        allowed_hosts: args.allowed_hosts,
+        open_browser: args.open,
     };
     serve::serve(config).await
 }

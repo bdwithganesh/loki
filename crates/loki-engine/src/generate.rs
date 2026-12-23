@@ -106,6 +106,9 @@ pub const DEFAULT_DEEPSEEK_V41_EXPERT_CACHE_MIB: u64 = 57_344;
 /// Default prefill chunk size (tokens) for DeepSeek-V4.1 (low-memory profile
 /// uses 128).
 pub const DEFAULT_DEEPSEEK_V41_PREFILL_CHUNK: usize = 512;
+/// Prompt tokens between two looks at the cancel flag: a multiple of the batch
+/// of every backend, so that the pieces give the result of a single prefill.
+const PREFILL_PIECE: usize = 32;
 /// DeepSeek-V4.1 prefill chunk size in the low-memory profile.
 pub const LOW_MEMORY_DEEPSEEK_V41_PREFILL_CHUNK: usize = 128;
 /// Default DeepSeek-V4.1 expert I/O worker count (recorded; mmap path).
@@ -1125,6 +1128,52 @@ impl RunnerBackend {
             #[cfg(feature = "gpu")]
             RunnerBackend::Hybrid(h) => h.forward_token(token, pos),
         }
+    }
+
+    /// Prefill in pieces, so that a cancelled request frees its slot soon. A
+    /// cancelled prefill returns no logits; `position` tells how far it came.
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_unless(
+        &mut self,
+        cancelled: impl Fn() -> bool,
+        tokens: &[u32],
+        start_pos: usize,
+        embeds: &[(usize, &[f32])],
+        positions: &[[u32; 3]],
+        router_bias: &[f32],
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        let mut pos = start_pos;
+        let end = start_pos + tokens.len();
+        while !cancelled() {
+            let next = end.min(pos + PREFILL_PIECE);
+            let piece = &tokens[pos - start_pos..next - start_pos];
+            let logits = if embeds.is_empty() {
+                self.prefill_tokens(piece, pos, next == end)?
+            } else if matches!(self, RunnerBackend::MinimaxM3(_)) {
+                // Takes the rows of the tokens at hand; the other backends keep
+                // those of the whole prompt from the first piece on.
+                let from = embeds.partition_point(|(at, _)| *at < pos);
+                let to = embeds.partition_point(|(at, _)| *at < next);
+                let rows = &embeds[from..to];
+                self.prefill_tokens_with_embeddings(piece, pos, next == end, rows, &[], &[])?
+            } else if pos == start_pos {
+                self.prefill_tokens_with_embeddings(
+                    piece,
+                    pos,
+                    next == end,
+                    embeds,
+                    positions,
+                    router_bias,
+                )?
+            } else {
+                self.prefill_tokens(piece, pos, next == end)?
+            };
+            if next == end {
+                return Ok(logits);
+            }
+            pos = next;
+        }
+        Ok(None)
     }
 
     fn prefill_tokens_with_embeddings(
@@ -5211,6 +5260,10 @@ struct SlotGuard<'a> {
     /// Image-conditioned KV state must never be reused by token-id prefix
     /// matching; its slot cache entry is cleared on release.
     uncacheable: bool,
+    /// Set once the request has run to its end. A request that fails or panics
+    /// midway can leave recurrent state that no longer matches `kv_tokens`, so
+    /// its slot is not offered as a cached prefix.
+    finished: bool,
 }
 
 impl<'a> SlotGuard<'a> {
@@ -5229,7 +5282,7 @@ impl<'a> SlotGuard<'a> {
 
 impl Drop for SlotGuard<'_> {
     fn drop(&mut self) {
-        let tokens = if self.uncacheable {
+        let tokens = if self.uncacheable || !self.finished {
             Vec::new()
         } else {
             std::mem::take(&mut self.kv_tokens)
@@ -5873,6 +5926,7 @@ fn acquire_slot<'a>(inner: &'a Inner, prompt_ids: &[u32]) -> SlotGuard<'a> {
                 cached,
                 kv_tokens: Vec::new(),
                 uncacheable: false,
+                finished: false,
             };
         }
         #[cfg(test)]
@@ -7861,7 +7915,11 @@ impl Engine {
                     .into(),
             ));
         }
-        let batch = runtime.prepare_images(images)?;
+        let is_cancelled = || cancel.is_some_and(|c| c.load(AtomicOrdering::Relaxed));
+        let Some(batch) = runtime.prepare_images(images, is_cancelled)? else {
+            // The flag also ends this call before it computes anything.
+            return self.generate_impl(req, None, cancel, on_event);
+        };
         let expanded = runtime.expand_prompt(&req.prompt, &batch.token_counts)?;
         let mut expanded_req = req.clone();
         expanded_req.prompt = expanded;
@@ -8036,15 +8094,16 @@ impl Engine {
                 }
                 rope_positions = batch.rope_positions(prompt_ids.len(), positions);
             }
-            let last = slot.runner_mut().prefill_tokens_with_embeddings(
+            let last = slot.runner_mut().prefill_unless(
+                is_cancelled,
                 tail,
                 reused,
-                true,
                 &embed_pairs,
                 &rope_positions,
                 vision.map_or(&[], |batch| &batch.router_bias),
             )?;
-            slot.kv_tokens.extend_from_slice(tail);
+            let done = slot.runner_ref().position();
+            slot.kv_tokens.extend_from_slice(&prompt_ids[reused..done]);
             if is_cancelled() {
                 cancelled = true;
             } else if let Some(l) = last {
@@ -8460,6 +8519,7 @@ impl Engine {
             token_logprobs,
             ..
         } = sink;
+        slot.finished = true;
         drop(slot);
 
         let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
@@ -9614,6 +9674,75 @@ mod tests {
         }
         assert!(SlotOpGuard::reserve(inner, 0, ReserveMode::WaitPersistence).is_ok());
 
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
+    }
+
+    #[test]
+    fn a_long_prefill_stops_soon_after_it_is_cancelled() {
+        let model = temp_test_path("tiny-cancel-prefill.gguf");
+        write_tiny_llama_model(&model);
+        let load = || {
+            Engine::load(
+                &model,
+                EngineOptions {
+                    context_size: Some(256),
+                    device: Device::Cpu,
+                    max_slots: 1,
+                    gpu_layers: GpuLayers::Fixed(0),
+                    ..EngineOptions::default()
+                },
+            )
+            .unwrap()
+        };
+        let engine = load();
+        let prompt: Vec<u32> = (0..200).map(|i| 3 + i % 7).collect();
+        let mut slot = acquire_slot(&engine.inner, &prompt);
+        let looks = std::cell::Cell::new(0);
+        let stop_at_third_look = || {
+            looks.set(looks.get() + 1);
+            looks.get() == 3
+        };
+        let logits = slot
+            .runner_mut()
+            .prefill_unless(stop_at_third_look, &prompt, 0, &[], &[], &[])
+            .unwrap();
+        assert!(logits.is_none());
+        assert_eq!(slot.runner_ref().position(), 2 * PREFILL_PIECE);
+        // What it computed can be continued, and the pieces change nothing.
+        let rest = &prompt[2 * PREFILL_PIECE..];
+        let pieces = slot
+            .runner_mut()
+            .prefill_unless(|| false, rest, 2 * PREFILL_PIECE, &[], &[], &[])
+            .unwrap();
+        drop(slot);
+        let whole = load();
+        let mut slot = acquire_slot(&whole.inner, &prompt);
+        let expected = slot.runner_mut().prefill_tokens(&prompt, 0, true).unwrap();
+        assert_eq!(pieces.unwrap(), expected.unwrap());
+        drop(slot);
+        let _ = std::fs::remove_dir_all(model.parent().unwrap());
+    }
+
+    #[test]
+    fn a_request_that_panics_midway_leaves_no_cached_prefix() {
+        let model = temp_test_path("tiny-panic-midway.gguf");
+        write_tiny_llama_model(&model);
+        let engine = tiny_engine(&model, 1, KvCacheType::F16, None);
+        let request = tiny_request(vec![3, 4, 5, 6]);
+        let expected = engine.generate_text(&request).unwrap().tokens;
+        assert_eq!(engine.slot_statuses()[0].cached_tokens, 7);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine.generate(&tiny_request(vec![7, 8, 9]), None, |_| {
+                panic!("synthetic panic while decoding")
+            })
+        }));
+        assert!(panicked.is_err());
+        let status = &engine.slot_statuses()[0];
+        assert!(!status.busy, "the slot must be free again");
+        assert_eq!(status.cached_tokens, 0, "half-finished state must go");
+
+        assert_eq!(engine.generate_text(&request).unwrap().tokens, expected);
         let _ = std::fs::remove_dir_all(model.parent().unwrap());
     }
 

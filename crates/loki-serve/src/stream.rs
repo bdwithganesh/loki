@@ -7,6 +7,7 @@ use futures_util::Stream;
 use loki_engine::{Engine, GenerateRequest, StreamEvent};
 use tokio::sync::mpsc;
 
+use crate::common::classify_engine_error;
 use crate::state::AppState;
 
 /// Messages produced by a background generation task.
@@ -74,6 +75,10 @@ pub fn spawn_generation(
             Err(err) => Err(err.to_string()),
         };
         state.finish_request(&summary);
+        state.note_engine_outcome(match &result {
+            Ok(_) => true,
+            Err(err) => !classify_engine_error(err).0.is_server_error(),
+        });
         let _ = tx.blocking_send(GenMessage::Finished(result));
     });
 

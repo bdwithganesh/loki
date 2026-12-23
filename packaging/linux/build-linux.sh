@@ -228,7 +228,7 @@ write_debian_copyright() {
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: Loki
 Upstream-Contact: Loki Contributors
-Source: https://github.com/loki-infer/loki
+Source: https://github.com/bdwithganesh/loki
 
 Files: *
 Copyright: Loki Contributors

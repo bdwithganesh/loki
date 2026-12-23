@@ -1279,6 +1279,7 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "reqwest",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

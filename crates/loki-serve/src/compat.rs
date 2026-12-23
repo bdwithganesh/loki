@@ -83,8 +83,14 @@ fn model_object(state: &AppState) -> Option<Value> {
 pub async fn health(State(state): State<AppState>) -> Response {
     let info = state.model_info();
     let (_, _, _, _, _, _, _, _, active, max_slots) = state.counters_snapshot();
-    Json(json!({
-        "status": "ok",
+    let failing = state.failing();
+    let status = match failing {
+        Some(_) => StatusCode::SERVICE_UNAVAILABLE,
+        None => StatusCode::OK,
+    };
+    let body = json!({
+        "status": if failing.is_some() { "failing" } else { "ok" },
+        "reason": failing,
         "version": SERVER_VERSION,
         "model": state.model_alias(),
         "architecture": info.as_ref().map(|i| i.architecture.clone()),
@@ -92,9 +98,10 @@ pub async fn health(State(state): State<AppState>) -> Response {
         "max_slots": max_slots,
         "slots_busy": active.min(max_slots),
         "slots_total": max_slots,
+        "requests_waiting": state.waiting_requests(),
         "uptime_seconds": state.uptime_seconds(),
-    }))
-    .into_response()
+    });
+    (status, Json(body)).into_response()
 }
 
 pub async fn props(State(state): State<AppState>) -> Response {
@@ -344,7 +351,10 @@ pub async fn metrics(State(state): State<AppState>) -> Response {
     s.push_str(&format!("llamacpp:requests_processing {active}\n"));
     s.push_str("# HELP llamacpp:requests_deferred Requests waiting for admission\n");
     s.push_str("# TYPE llamacpp:requests_deferred gauge\n");
-    s.push_str("llamacpp:requests_deferred 0\n");
+    s.push_str(&format!(
+        "llamacpp:requests_deferred {}\n",
+        state.waiting_requests()
+    ));
     s.push_str("# HELP loki:requests_total Completed requests\n");
     s.push_str("# TYPE loki:requests_total counter\n");
     s.push_str(&format!("loki:requests_total {requests_total}\n"));
@@ -1345,7 +1355,9 @@ pub async fn completion(
         logit_bias: Vec::new(),
         logprobs: None,
     };
-    let permit = state.acquire_slot_permit().await;
+    let Ok(permit) = state.acquire_slot_permit().await else {
+        return crate::state::busy_response(false, &rid);
+    };
     state.begin_request(&rid.0, prompt_ids.len()).await;
     let (rx, guard) = spawn_generation(state.clone(), engine, gen_req, Vec::new(), Some(permit));
     if streaming {

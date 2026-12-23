@@ -4,11 +4,13 @@
 
 pub mod common;
 pub mod compat;
+mod guard;
 mod memory;
 pub mod messages;
 pub mod multimodal;
 pub mod openai;
 mod output;
+mod page;
 pub mod state;
 pub mod stream;
 mod tools;
@@ -17,11 +19,15 @@ use std::future::IntoFuture;
 use std::path::PathBuf;
 
 use anyhow::Context;
+use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use axum::{middleware, Router};
 use loki_engine::{GpuLayers, KvCacheType, DEFAULT_VRAM_BUDGET_MIB};
 
-pub use state::{spawn_model_load, wait_ready, AppState, ServerConfig, SERVER_VERSION};
+pub use state::{
+    spawn_model_load, wait_ready, AppState, ServerConfig, DEFAULT_MAX_BODY_MIB, DEFAULT_MAX_QUEUE,
+    SERVER_VERSION,
+};
 
 /// Build the full Axum router around a (possibly still loading) state.
 pub fn router(state: AppState) -> Router {
@@ -62,6 +68,9 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/v1/messages/count_tokens", post(messages::count_tokens))
         .route("/v1/v1/apply-template", post(compat::apply_template))
         .fallback(compat::fallback)
+        .layer(DefaultBodyLimit::max(
+            state.config().max_body_mib.saturating_mul(1 << 20),
+        ))
         .layer(middleware::from_fn_with_state(
             layer_state,
             state::guard_middleware,
@@ -69,15 +78,76 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+/// Resolves when the user, the console or the service manager asks to stop.
+async fn stop_requested() {
+    let ctrl_c = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => tokio::select! {
+                _ = ctrl_c => {}
+                _ = terminate.recv() => {}
+            },
+            Err(_) => drop(ctrl_c.await),
+        }
+    }
+    #[cfg(windows)]
+    {
+        use tokio::signal::windows;
+        match (
+            windows::ctrl_break(),
+            windows::ctrl_close(),
+            windows::ctrl_shutdown(),
+        ) {
+            (Ok(mut brk), Ok(mut close), Ok(mut shutdown)) => tokio::select! {
+                _ = ctrl_c => {}
+                _ = brk.recv() => {}
+                _ = close.recv() => {}
+                _ = shutdown.recv() => {}
+            },
+            _ => drop(ctrl_c.await),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    drop(ctrl_c.await);
+}
+
+/// Wait for a stop request. Requests in progress finish after it; a second
+/// request ends the process at once, and so does the first while the model is
+/// loading, which cannot be interrupted.
+async fn shutdown_signal(state: AppState) {
+    stop_requested().await;
+    if !state.is_ready() {
+        tracing::info!("stopped while the model was loading");
+        std::process::exit(0);
+    }
+    let unfinished = state.counters_snapshot().2 as usize + state.waiting_requests();
+    if unfinished > 0 {
+        tracing::info!(
+            "stopping after {unfinished} unfinished request(s); press Ctrl+C again to stop now"
+        );
+    }
+    tokio::spawn(async {
+        stop_requested().await;
+        std::process::exit(130);
+    });
+}
+
+/// Resolves once the GPU driver has dropped the device the model runs on.
+async fn gpu_lost() {
+    while !loki_engine::gpu_device_lost() {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
 }
 
 /// Bind the listener, start loading the model in the background, then serve.
 ///
 /// The port is bound before weights load so address conflicts fail fast. If
 /// loading fails the server exits with an error; while loading every request
-/// receives HTTP 503 (`model_loading`) with `Retry-After: 2`.
+/// receives HTTP 503 (`model_loading`) with `Retry-After: 2`. The function ends
+/// the process itself in the cases named in `shutdown_signal`, and returns an
+/// error when the GPU is lost, so that a service manager can start it again.
 pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
     let addr = format!("{}:{}", config.host, config.port);
     let listener = tokio::net::TcpListener::bind(&addr)
@@ -165,9 +235,23 @@ pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
         draft,
         slot_caches
     );
-    let app = router(state);
+    if config.api_key.as_deref().unwrap_or("").is_empty() && !guard::is_loopback_bind(&config.host)
+    {
+        tracing::warn!(
+            "{} can be reached from other computers and no --api-key is set: anyone on the network can use the model",
+            config.host
+        );
+    }
+    let page = page::url(local_addr);
+    tracing::info!("chat page: {page}");
+    if config.open_browser {
+        if let Err(err) = page::open_in_browser(&page) {
+            tracing::warn!("could not open the browser: {err}");
+        }
+    }
+    let app = router(state.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
     let server = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(state))
         .into_future();
     tokio::pin!(server);
 
@@ -188,6 +272,9 @@ pub async fn serve(config: ServerConfig) -> anyhow::Result<()> {
             if let Some(msg) = err {
                 anyhow::bail!("failed to load model '{}': {msg}", config.model_path.display());
             }
+        }
+        () = gpu_lost() => {
+            anyhow::bail!("the GPU driver dropped the device; start the server again");
         }
     }
     Ok(())
@@ -221,7 +308,7 @@ pub async fn start_server(
         config.context_size,
         config.device,
     );
-    let app = router(state);
+    let app = router(state).into_make_service_with_connect_info::<std::net::SocketAddr>();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let handle = tokio::spawn(async move {
         let server = axum::serve(listener, app)
@@ -338,6 +425,7 @@ mod tests {
             moe_expert_dir: None,
             prefetch_slots: 0,
             low_memory: false,
+            ..ServerConfig::new("nonexistent.gguf")
         })
     }
 
@@ -409,6 +497,43 @@ mod tests {
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["error"]["code"], "model_loading");
+    }
+
+    #[tokio::test]
+    async fn the_chat_page_is_served_while_loading_and_without_a_key() {
+        let state = AppState::new(ServerConfig {
+            api_key: Some("secret".to_string()),
+            ..ServerConfig::new("nonexistent.gguf")
+        });
+        let app = router(state);
+        let get = |method: &str, uri: &str, host: &str| {
+            Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("host", host)
+                .body(Body::empty())
+                .unwrap()
+        };
+        for (uri, kind) in [
+            ("/", "text/html"),
+            ("/chat.css", "text/css"),
+            ("/chat.js", "text/javascript"),
+            ("/favicon.svg", "image/svg+xml"),
+        ] {
+            let (status, headers, body) = call(&app, get("GET", uri, "127.0.0.1")).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert!(headers["content-type"].to_str().unwrap().starts_with(kind));
+            assert!(headers.contains_key("content-security-policy"));
+            assert!(!body.is_empty());
+        }
+        let (status, _, _) = call(&app, get("POST", "/", "127.0.0.1")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+        let app = router(AppState::new(ServerConfig::new("nonexistent.gguf")));
+        let (status, _, body) = call(&app, get("GET", "/", "evil.example")).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"]["code"], "host_not_allowed");
     }
 
     #[tokio::test]
@@ -644,6 +769,7 @@ mod tests {
             moe_expert_dir: None,
             prefetch_slots: 0,
             low_memory: false,
+            ..ServerConfig::new(model)
         }
     }
 
@@ -1973,6 +2099,7 @@ mod tests {
         let cfg = ServerConfig {
             deepseek: Default::default(),
             max_concurrency: 2,
+            max_queue: 1,
             gpu_layers: GpuLayers::Fixed(0),
             ..config_for_test(
                 std::path::Path::new("unused.gguf"),
@@ -1980,12 +2107,12 @@ mod tests {
             )
         };
         let state = AppState::new(cfg);
-        let p1 = state.acquire_slot_permit().await;
-        let p2 = state.acquire_slot_permit().await;
+        let p1 = state.acquire_slot_permit().await.unwrap();
+        let p2 = state.acquire_slot_permit().await.unwrap();
         let st = state.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let mut third = tokio::spawn(async move {
-            let _permit = st.acquire_slot_permit().await;
+            let _permit = st.acquire_slot_permit().await.unwrap();
             let _ = tx.send(());
         });
         assert!(
@@ -1994,12 +2121,19 @@ mod tests {
                 .is_err(),
             "third permit must wait while both slots are held"
         );
+        assert_eq!(state.waiting_requests(), 1);
+        assert!(
+            state.acquire_slot_permit().await.is_err(),
+            "the queue has room for one request"
+        );
+        assert_eq!(state.waiting_requests(), 1);
         drop(p1);
         tokio::time::timeout(std::time::Duration::from_secs(2), rx)
             .await
             .expect("third permit admitted after release")
             .unwrap();
         third.await.unwrap();
+        assert_eq!(state.waiting_requests(), 0);
         drop(p2);
     }
 
@@ -2031,6 +2165,7 @@ mod tests {
         let engine = Engine::load(&model, options).unwrap();
         let cfg = ServerConfig {
             deepseek: Default::default(),
+            max_body_mib: 3,
             gpu_layers: GpuLayers::Fixed(0),
             ..config_for_test(&model, Device::Cpu)
         };
@@ -2068,9 +2203,22 @@ mod tests {
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["error"]["code"], "unsupported_media_type");
 
-        // Oversized bodies are rejected with 413 (2 MiB extractor limit).
-        let mut big = b"{}".to_vec();
-        big.resize((2 << 20) + 64, b' ');
+        // Oversized bodies are rejected with 413; one with images may pass 2 MiB.
+        let mut big = b"{\"messages\":[]}".to_vec();
+        big.resize((3 << 20) - 64, b' ');
+        let (status, _, body) = call(
+            &app,
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(big.clone()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(!String::from_utf8_lossy(&body).contains("too large"));
+        big.resize((3 << 20) + 64, b' ');
         let (status, _, body) = call(
             &app,
             Request::builder()
@@ -2090,6 +2238,10 @@ mod tests {
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["type"], "error");
         assert_eq!(v["error"]["type"], "request_too_large");
+        assert!(v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("maximum 3 MiB"));
 
         // Anthropic malformed JSON uses its error envelope.
         let (status, headers, body) = call(

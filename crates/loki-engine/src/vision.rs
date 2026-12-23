@@ -17,7 +17,7 @@
 use std::cell::RefCell;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use loki_formats::{
     decode_image, preprocess_image, MmprojConfig, MmprojTensorLayout, PreparedImage,
@@ -1193,6 +1193,42 @@ pub struct VisionRuntime {
     image_token_id: u32,
     around_token_ids: Option<(u32, u32)>,
     tokens: ImageTokens,
+    recent: Mutex<RecentImages>,
+}
+
+/// An encoded image: merged-token rows and columns, and one embedding per token.
+struct EncodedImage {
+    grid: (usize, usize),
+    tokens: usize,
+    embeddings: Vec<f32>,
+}
+
+/// The images encoded last, newest at the end. A chat sends its images again
+/// with every message, and encoding one takes seconds.
+#[derive(Default)]
+struct RecentImages(Vec<(Vec<u8>, Arc<EncodedImage>)>);
+
+impl RecentImages {
+    const MAX_BYTES: usize = 256 << 20;
+
+    fn get(&mut self, bytes: &[u8]) -> Option<Arc<EncodedImage>> {
+        let at = self.0.iter().position(|(known, _)| known == bytes)?;
+        let entry = self.0.remove(at);
+        let encoded = Arc::clone(&entry.1);
+        self.0.push(entry);
+        Some(encoded)
+    }
+
+    fn insert(&mut self, bytes: &[u8], encoded: Arc<EncodedImage>) {
+        self.0.push((bytes.to_vec(), encoded));
+        let size = |(bytes, encoded): &(Vec<u8>, Arc<EncodedImage>)| {
+            bytes.len() + encoded.embeddings.len() * size_of::<f32>()
+        };
+        let mut total: usize = self.0.iter().map(size).sum();
+        while total > Self::MAX_BYTES {
+            total -= size(&self.0.remove(0));
+        }
+    }
 }
 
 impl VisionRuntime {
@@ -1236,6 +1272,7 @@ impl VisionRuntime {
             image_token_id,
             around_token_ids,
             tokens,
+            recent: Mutex::default(),
         })
     }
 
@@ -1311,34 +1348,57 @@ impl VisionRuntime {
         Ok((prepared, embeddings))
     }
 
+    fn encode_or_recall(&self, bytes: &[u8]) -> Result<Arc<EncodedImage>, EngineError> {
+        let recent = || self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(encoded) = recent().get(bytes) {
+            return Ok(encoded);
+        }
+        let (prepared, embeddings) = self.encode_image(bytes)?;
+        let text_hidden = self.tower.layout().text_hidden_size;
+        if embeddings.len() != prepared.merged_tokens * text_hidden {
+            return Err(inference(format!(
+                "tower returned {} values, expected {} rows * {text_hidden}",
+                embeddings.len(),
+                prepared.merged_tokens
+            )));
+        }
+        let merge = self.tower.config().spatial_merge_size;
+        let encoded = Arc::new(EncodedImage {
+            grid: (prepared.grid_thw.1 / merge, prepared.grid_thw.2 / merge),
+            tokens: prepared.merged_tokens,
+            embeddings,
+        });
+        recent().insert(bytes, Arc::clone(&encoded));
+        Ok(encoded)
+    }
+
     /// Decode, preprocess and encode all images, concatenating their rows.
-    pub fn prepare_images(&self, images: &[Vec<u8>]) -> Result<PreparedVisionBatch, EngineError> {
+    /// Returns `None` once `cancelled` does so between two images.
+    pub fn prepare_images(
+        &self,
+        images: &[Vec<u8>],
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<PreparedVisionBatch>, EngineError> {
         let text_hidden = self.tower.layout().text_hidden_size;
         let mut token_counts = Vec::with_capacity(images.len());
         let mut grids = Vec::with_capacity(images.len());
-        let merge = self.tower.config().spatial_merge_size;
         let mut rows = 0usize;
         let mut embeddings = Vec::new();
         for (idx, bytes) in images.iter().enumerate() {
-            let (prepared, encoded) = self
-                .encode_image(bytes)
-                .map_err(|e| EngineError::Inference(format!("vision image {}: {e}", idx + 1)))?;
-            if encoded.len() != prepared.merged_tokens * text_hidden {
-                return Err(inference(format!(
-                    "vision image {}: tower returned {} values, expected {} rows * {text_hidden}",
-                    idx + 1,
-                    encoded.len(),
-                    prepared.merged_tokens
-                )));
+            if cancelled() {
+                return Ok(None);
             }
-            token_counts.push(prepared.merged_tokens);
-            grids.push((prepared.grid_thw.1 / merge, prepared.grid_thw.2 / merge));
+            let encoded = self
+                .encode_or_recall(bytes)
+                .map_err(|e| EngineError::Inference(format!("vision image {}: {e}", idx + 1)))?;
+            token_counts.push(encoded.tokens);
+            grids.push(encoded.grid);
             rows = rows
-                .checked_add(prepared.merged_tokens)
+                .checked_add(encoded.tokens)
                 .ok_or_else(|| inference("vision: merged token count overflow"))?;
-            embeddings.extend_from_slice(&encoded);
+            embeddings.extend_from_slice(&encoded.embeddings);
         }
-        Ok(PreparedVisionBatch {
+        Ok(Some(PreparedVisionBatch {
             image_token_id: self.image_token_id,
             around_token_ids: self.around_token_ids,
             text_hidden,
@@ -1347,13 +1407,33 @@ impl VisionRuntime {
             token_counts,
             grids,
             router_bias: self.tower.router_bias().to_vec(),
-        })
+        }))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_images_forget_the_oldest_first() {
+        let image = |mib: usize| {
+            Arc::new(EncodedImage {
+                grid: (1, 1),
+                tokens: 1,
+                embeddings: vec![0.0; (mib << 20) / 4],
+            })
+        };
+        let mut recent = RecentImages::default();
+        recent.insert(b"a", image(100));
+        recent.insert(b"b", image(100));
+        assert!(recent.get(b"a").is_some(), "a is now the newest");
+        recent.insert(b"c", image(100));
+        assert!(recent.get(b"b").is_none());
+        assert!(recent.get(b"a").is_some() && recent.get(b"c").is_some());
+        recent.insert(b"d", image(300));
+        assert!(recent.0.is_empty(), "too large to keep");
+    }
 
     #[test]
     fn blank_lines_separate_images_from_text() {

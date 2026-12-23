@@ -135,7 +135,22 @@ pub(crate) fn create_gpu_device(
         None,
     ))
     .map_err(|e| format!("request_device failed on {}: {e}", adapter_info.name))?;
+    device.set_device_lost_callback(|reason, message| {
+        // The other reasons follow from dropping the device on purpose.
+        if reason == wgpu::DeviceLostReason::Unknown {
+            DEVICE_LOST.store(true, std::sync::atomic::Ordering::Release);
+            eprintln!("loki: the GPU driver dropped the device: {message}");
+        }
+    });
     Ok((adapter_info, Arc::new(device), Arc::new(queue)))
+}
+
+static DEVICE_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the GPU driver has dropped a device of this process (a driver reset,
+/// update or crash). Nothing on that device works again until a restart.
+pub fn device_lost() -> bool {
+    DEVICE_LOST.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// Test-only process-wide shared wgpu device/queue. Creating one device per
