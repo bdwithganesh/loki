@@ -217,6 +217,23 @@ struct DiskTier {
     ring: PrefetchRing,
 }
 
+struct DeferredDisk {
+    dir: PathBuf,
+    slots: usize,
+    config: ModelConfig,
+}
+
+/// Disk-tier construction state. Eager construction populates `Ready`
+/// immediately (CPU paths preserve the historical "pack built on this load"
+/// stats); the GPU offload paths use `Deferred` so the first-use pack
+/// build/validation happens only when a disk fetch/prefetch actually occurs.
+enum DiskSlot {
+    Disabled,
+    Deferred(Box<DeferredDisk>),
+    Ready(Arc<DiskTier>),
+    Failed(String),
+}
+
 struct FetchState {
     /// Disk record indices requested but not yet consumed by `get`.
     requested: std::collections::HashSet<u64>,
@@ -233,7 +250,7 @@ pub struct ExpertTier {
     payload_record_bytes: usize,
     cache: HostCache,
     cache_enabled: bool,
-    disk: Option<DiskTier>,
+    disk: Mutex<DiskSlot>,
     source: Arc<GgufFile>,
     fetch: Mutex<FetchState>,
     mmap_records: AtomicU64,
@@ -250,7 +267,7 @@ impl std::fmt::Debug for ExpertTier {
             .field("n_layer", &self.n_layer)
             .field("n_expert", &self.n_expert)
             .field("host_enabled", &self.cache_enabled)
-            .field("disk_enabled", &self.disk.is_some())
+            .field("disk_enabled", &self.disk_enabled())
             .field("pack_bytes", &stats.pack_bytes)
             .finish()
     }
@@ -738,6 +755,88 @@ fn verify_payload_checksum(
     Ok(())
 }
 
+fn open_disk_tier(
+    gguf: &GgufFile,
+    cfg: &ModelConfig,
+    layouts: &[LayerLayout],
+    n_expert: usize,
+    record_bytes: usize,
+    slots: usize,
+    dir: &Path,
+) -> Result<DiskTier, EngineError> {
+    std::fs::create_dir_all(dir).map_err(|e| {
+        EngineError::Inference(format!(
+            "failed to create --moe-expert-dir '{}': {e}",
+            dir.display()
+        ))
+    })?;
+    let pack_path = dir.join(EXPERT_PACK_FILE_NAME);
+    reject_symlink(&pack_path, "expert pack")?;
+    let source_identity = compute_source_identity(gguf, cfg, layouts)?;
+    let mut pack_built = false;
+    if !pack_path.exists() {
+        build_pack_file(
+            gguf,
+            layouts,
+            n_expert,
+            record_bytes,
+            &source_identity,
+            dir,
+            &pack_path,
+        )?;
+        pack_built = true;
+    }
+    let store = Arc::new(RecordStore::open(&pack_path, 1, record_bytes).map_err(|e| {
+        EngineError::Inference(format!(
+            "failed to open disk expert pack '{}': {e}",
+            pack_path.display()
+        ))
+    })?);
+    let header = store
+        .read_blocks(0, 1)
+        .map_err(|e| {
+            EngineError::Inference(format!(
+                "failed to read disk expert pack header '{}': {e}",
+                pack_path.display()
+            ))
+        })?
+        .as_slice()
+        .to_vec();
+    let payload_checksum = validate_header(
+        &header,
+        layouts,
+        n_expert,
+        record_bytes,
+        &source_identity,
+        &pack_path,
+    )?;
+    let records = (layouts.len() * n_expert) as u64;
+    if store.record_count() != records {
+        return Err(EngineError::Inference(format!(
+            "disk expert pack '{}' holds {} records, expected {records}",
+            pack_path.display(),
+            store.record_count()
+        )));
+    }
+    let pack_bytes = store.info().total_blocks * BLOCK as u64;
+    let ring = PrefetchRing::new(Arc::clone(&store), slots).map_err(|e| {
+        EngineError::Inference(format!(
+            "failed to start prefetch ring for '{}': {e}",
+            pack_path.display()
+        ))
+    })?;
+    if !pack_built {
+        verify_payload_checksum(&ring, layouts, n_expert, &payload_checksum, &pack_path)?;
+    }
+    Ok(DiskTier {
+        pack_path,
+        pack_bytes,
+        pack_built,
+        record_bytes,
+        ring,
+    })
+}
+
 impl ExpertTier {
     /// Construct an expert tier.
     ///
@@ -748,12 +847,41 @@ impl ExpertTier {
     ///   on later loads.
     /// * `prefetch_slots`: ring depth (`0` uses default 2; must be 2..=4 when a
     ///   disk tier is configured).
+    ///
+    /// This eager constructor builds/validates the disk pack immediately (CPU
+    /// paths). Use [`ExpertTier::new_deferred_disk`] to defer the pack
+    /// build/validation until the first disk fetch/prefetch (GPU tiers).
     pub fn new(
         gguf: Arc<GgufFile>,
         cfg: &ModelConfig,
         host_cache_bytes: u64,
         disk_dir: Option<&Path>,
         prefetch_slots: u32,
+    ) -> Result<Self, EngineError> {
+        Self::new_impl(gguf, cfg, host_cache_bytes, disk_dir, prefetch_slots, false)
+    }
+
+    /// Like [`ExpertTier::new`], but a configured disk pack is opened/built
+    /// lazily on the first disk prefetch/fetch. Until then
+    /// `pack_built_this_load` is false and the directory is untouched, so a
+    /// full-GPU run whose cache never misses never builds a pack.
+    pub fn new_deferred_disk(
+        gguf: Arc<GgufFile>,
+        cfg: &ModelConfig,
+        host_cache_bytes: u64,
+        disk_dir: Option<&Path>,
+        prefetch_slots: u32,
+    ) -> Result<Self, EngineError> {
+        Self::new_impl(gguf, cfg, host_cache_bytes, disk_dir, prefetch_slots, true)
+    }
+
+    fn new_impl(
+        gguf: Arc<GgufFile>,
+        cfg: &ModelConfig,
+        host_cache_bytes: u64,
+        disk_dir: Option<&Path>,
+        prefetch_slots: u32,
+        defer_disk: bool,
     ) -> Result<Self, EngineError> {
         let (layouts, max_record, n_expert) = parse_layout(gguf.as_ref(), cfg)?;
         let record_bytes = align_up(max_record, BLOCK);
@@ -764,85 +892,42 @@ impl ExpertTier {
         }
         let cache = HostCache::new(host_cache_bytes);
         let cache_enabled = cache.is_enabled();
-        let mut disk = None;
-        if let Some(dir) = disk_dir {
+        let disk = if let Some(dir) = disk_dir {
             let slots = if prefetch_slots == 0 {
                 crate::offload::DEFAULT_PREFETCH_SLOTS
             } else {
                 prefetch_slots
             } as usize;
-            std::fs::create_dir_all(dir).map_err(|e| {
-                EngineError::Inference(format!(
-                    "failed to create --moe-expert-dir '{}': {e}",
-                    dir.display()
-                ))
-            })?;
-            let pack_path = dir.join(EXPERT_PACK_FILE_NAME);
-            reject_symlink(&pack_path, "expert pack")?;
-            let source_identity = compute_source_identity(gguf.as_ref(), cfg, &layouts)?;
-            let mut pack_built = false;
-            if !pack_path.exists() {
-                build_pack_file(
+            if !(crate::disk_stream::MIN_PREFETCH_SLOTS..=crate::disk_stream::MAX_PREFETCH_SLOTS)
+                .contains(&slots)
+            {
+                return Err(EngineError::Inference(format!(
+                    "disk expert prefetch slots must be in {}..={} (got {slots})",
+                    crate::disk_stream::MIN_PREFETCH_SLOTS,
+                    crate::disk_stream::MAX_PREFETCH_SLOTS
+                )));
+            }
+            if defer_disk {
+                DiskSlot::Deferred(Box::new(DeferredDisk {
+                    dir: dir.to_path_buf(),
+                    slots,
+                    config: cfg.clone(),
+                }))
+            } else {
+                let tier = open_disk_tier(
                     gguf.as_ref(),
+                    cfg,
                     &layouts,
                     n_expert,
                     record_bytes,
-                    &source_identity,
+                    slots,
                     dir,
-                    &pack_path,
                 )?;
-                pack_built = true;
+                DiskSlot::Ready(Arc::new(tier))
             }
-            let store = Arc::new(RecordStore::open(&pack_path, 1, record_bytes).map_err(|e| {
-                EngineError::Inference(format!(
-                    "failed to open disk expert pack '{}': {e}",
-                    pack_path.display()
-                ))
-            })?);
-            let header = store
-                .read_blocks(0, 1)
-                .map_err(|e| {
-                    EngineError::Inference(format!(
-                        "failed to read disk expert pack header '{}': {e}",
-                        pack_path.display()
-                    ))
-                })?
-                .as_slice()
-                .to_vec();
-            let payload_checksum = validate_header(
-                &header,
-                &layouts,
-                n_expert,
-                record_bytes,
-                &source_identity,
-                &pack_path,
-            )?;
-            let records = (layouts.len() * n_expert) as u64;
-            if store.record_count() != records {
-                return Err(EngineError::Inference(format!(
-                    "disk expert pack '{}' holds {} records, expected {records}",
-                    pack_path.display(),
-                    store.record_count()
-                )));
-            }
-            let pack_bytes = store.info().total_blocks * BLOCK as u64;
-            let ring = PrefetchRing::new(Arc::clone(&store), slots).map_err(|e| {
-                EngineError::Inference(format!(
-                    "failed to start prefetch ring for '{}': {e}",
-                    pack_path.display()
-                ))
-            })?;
-            if !pack_built {
-                verify_payload_checksum(&ring, &layouts, n_expert, &payload_checksum, &pack_path)?;
-            }
-            disk = Some(DiskTier {
-                pack_path,
-                pack_bytes,
-                pack_built,
-                record_bytes,
-                ring,
-            });
-        }
+        } else {
+            DiskSlot::Disabled
+        };
         Ok(Self {
             n_layer: layouts.len(),
             n_expert,
@@ -850,7 +935,7 @@ impl ExpertTier {
             payload_record_bytes: max_record,
             cache,
             cache_enabled,
-            disk,
+            disk: Mutex::new(disk),
             source: gguf,
             fetch: Mutex::new(FetchState {
                 requested: std::collections::HashSet::new(),
@@ -862,6 +947,42 @@ impl ExpertTier {
             #[cfg(test)]
             test_fail_next_record: AtomicU64::new(u64::MAX),
         })
+    }
+
+    /// Ensure a deferred disk tier is open/built, returning it (or `None` when
+    /// no disk tier is configured). Failed initialization is cached and
+    /// reported on every subsequent call.
+    fn ensure_disk(&self) -> Result<Option<Arc<DiskTier>>, EngineError> {
+        let mut slot = self.disk.lock().unwrap_or_else(|p| p.into_inner());
+        match &*slot {
+            DiskSlot::Disabled => Ok(None),
+            DiskSlot::Ready(tier) => Ok(Some(Arc::clone(tier))),
+            DiskSlot::Failed(message) => Err(EngineError::Inference(message.clone())),
+            DiskSlot::Deferred(spec) => {
+                let record_bytes = align_up(self.payload_record_bytes, BLOCK);
+                let result = open_disk_tier(
+                    self.source.as_ref(),
+                    &spec.config,
+                    &self.layouts,
+                    self.n_expert,
+                    record_bytes,
+                    spec.slots,
+                    &spec.dir,
+                );
+                match result {
+                    Ok(tier) => {
+                        let tier = Arc::new(tier);
+                        *slot = DiskSlot::Ready(Arc::clone(&tier));
+                        Ok(Some(tier))
+                    }
+                    Err(err) => {
+                        let message = err.to_string();
+                        *slot = DiskSlot::Failed(message);
+                        Err(err)
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -882,7 +1003,8 @@ impl ExpertTier {
     }
 
     pub fn disk_enabled(&self) -> bool {
-        self.disk.is_some()
+        let slot = self.disk.lock().unwrap_or_else(|p| p.into_inner());
+        matches!(&*slot, DiskSlot::Deferred(_) | DiskSlot::Ready(_))
     }
 
     /// Prefetch routed experts for a layer whose slices are not yet in the host
@@ -903,7 +1025,10 @@ impl ExpertTier {
                 )));
             }
         }
-        let Some(disk) = &self.disk else {
+        if experts.is_empty() {
+            return Ok(());
+        }
+        let Some(disk) = self.ensure_disk()? else {
             return Ok(());
         };
         let mut fetch = self.fetch.lock().unwrap_or_else(|p| p.into_inner());
@@ -973,7 +1098,9 @@ impl ExpertTier {
     }
 
     fn load_from_disk(&self, layer: usize, expert: usize) -> Result<HostBytes, EngineError> {
-        let disk = self.disk.as_ref().expect("disk tier present");
+        let disk = self.ensure_disk()?.ok_or_else(|| {
+            EngineError::Inference("disk expert tier is not configured".to_string())
+        })?;
         let key = (layer * self.n_expert + expert) as u64;
         let mut fetch = self.fetch.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(hit) = self.cache.peek(key) {
@@ -1103,7 +1230,7 @@ impl ExpertTier {
                 return Ok(self.split_record(layer, expert, hit));
             }
         }
-        let loaded = if self.disk.is_some() {
+        let loaded = if self.disk_configured() {
             self.load_from_disk(layer, expert)?
         } else {
             self.load_from_mmap(layer, expert)?
@@ -1116,29 +1243,68 @@ impl ExpertTier {
         Ok(self.split_record(layer, expert, bytes))
     }
 
+    fn disk_configured(&self) -> bool {
+        let slot = self.disk.lock().unwrap_or_else(|p| p.into_inner());
+        !matches!(&*slot, DiskSlot::Disabled)
+    }
+
     pub fn stats(&self) -> ExpertTierStats {
         let host = self.cache.stats();
-        let prefetch = self
-            .disk
-            .as_ref()
-            .map(|d| d.ring.stats())
-            .unwrap_or_default();
+        let payload_record = align_up(self.payload_record_bytes, BLOCK) as u64;
+        let slot = self.disk.lock().unwrap_or_else(|p| p.into_inner());
+        let (disk_enabled, pack_path, pack_bytes, pack_built, record_bytes, prefetch) = match &*slot
+        {
+            DiskSlot::Disabled => (
+                false,
+                None,
+                0,
+                false,
+                payload_record,
+                PrefetchStats::default(),
+            ),
+            DiskSlot::Deferred(spec) => {
+                let prefetch = PrefetchStats {
+                    slots: spec.slots as u64,
+                    record_bytes: payload_record,
+                    staging_bound_bytes: payload_record.saturating_mul(spec.slots as u64),
+                    ..PrefetchStats::default()
+                };
+                (
+                    true,
+                    Some(spec.dir.join(EXPERT_PACK_FILE_NAME).display().to_string()),
+                    0,
+                    false,
+                    payload_record,
+                    prefetch,
+                )
+            }
+            DiskSlot::Ready(tier) => (
+                true,
+                Some(tier.pack_path.display().to_string()),
+                tier.pack_bytes,
+                tier.pack_built,
+                tier.record_bytes as u64,
+                tier.ring.stats(),
+            ),
+            DiskSlot::Failed(_) => (
+                false,
+                None,
+                0,
+                false,
+                payload_record,
+                PrefetchStats::default(),
+            ),
+        };
+        drop(slot);
         ExpertTierStats {
             host_enabled: self.cache_enabled,
             host,
-            disk_enabled: self.disk.is_some(),
-            pack_path: self
-                .disk
-                .as_ref()
-                .map(|d| d.pack_path.display().to_string()),
-            pack_bytes: self.disk.as_ref().map(|d| d.pack_bytes).unwrap_or(0),
+            disk_enabled,
+            pack_path,
+            pack_bytes,
             pack_records: (self.n_layer * self.n_expert) as u64,
-            pack_built_this_load: self.disk.as_ref().map(|d| d.pack_built).unwrap_or(false),
-            record_bytes: self
-                .disk
-                .as_ref()
-                .map(|d| d.record_bytes as u64)
-                .unwrap_or_else(|| align_up(self.payload_record_bytes, BLOCK) as u64),
+            pack_built_this_load: pack_built,
+            record_bytes,
             record_payload_bytes: self.payload_record_bytes as u64,
             mmap_records: self.mmap_records.load(Ordering::Relaxed),
             disk_records: self.disk_records.load(Ordering::Relaxed),
@@ -1407,6 +1573,59 @@ mod tests {
         let rec = tier.get(0, 0).unwrap();
         assert!(!rec.gate().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(model_path.parent().unwrap());
+    }
+
+    #[test]
+    fn deferred_disk_tier_builds_pack_only_on_first_disk_use() {
+        let (model_path, gguf, cfg) = fixture();
+        let dir = temp_dir("deferred");
+        let tier =
+            ExpertTier::new_deferred_disk(Arc::clone(&gguf), &cfg, 1024 * 1024, Some(&dir), 3)
+                .unwrap();
+        assert!(tier.disk_enabled());
+        let st = tier.stats();
+        assert!(!st.pack_built_this_load);
+        assert_eq!(st.pack_bytes, 0);
+        assert_eq!(st.prefetch.slots, 3);
+        assert!(
+            !dir.join(EXPERT_PACK_FILE_NAME).exists(),
+            "deferred tier must not build the pack at load"
+        );
+        // First fetch initializes the pack (built now) and returns exact data.
+        let rec = tier.get(1, 2).unwrap();
+        assert!(!rec.gate().is_empty());
+        let st = tier.stats();
+        assert!(st.pack_built_this_load);
+        assert!(st.pack_bytes > 0);
+        assert!(dir.join(EXPERT_PACK_FILE_NAME).exists());
+        // A second deferred tier validates/reuses the pack on first use only.
+        let tier2 =
+            ExpertTier::new_deferred_disk(Arc::clone(&gguf), &cfg, 0, Some(&dir), 2).unwrap();
+        assert!(!tier2.stats().pack_built_this_load);
+        let rec2 = tier2.get(0, 0).unwrap();
+        assert_eq!(rec2.layer, 0);
+        let st2 = tier2.stats();
+        assert!(!st2.pack_built_this_load);
+        assert!(st2.disk_records > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(model_path.parent().unwrap());
+    }
+
+    #[test]
+    fn deferred_disk_init_failure_is_clear_and_sticky() {
+        let (model_path, gguf, cfg) = fixture();
+        let root = temp_dir("deferred-fail");
+        let bad_dir = root.join("not-a-directory");
+        std::fs::write(&bad_dir, b"file").unwrap();
+        let tier =
+            ExpertTier::new_deferred_disk(Arc::clone(&gguf), &cfg, 0, Some(&bad_dir), 2).unwrap();
+        for _ in 0..2 {
+            let err = tier.get(0, 0).unwrap_err().to_string();
+            assert!(err.contains("--moe-expert-dir"), "{err}");
+            assert!(err.contains("failed to create"), "{err}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(model_path.parent().unwrap());
     }
 

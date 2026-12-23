@@ -90,6 +90,9 @@ pub struct ServerConfig {
     pub moe_expert_dir: Option<PathBuf>,
     /// Disk prefetch ring depth (`--prefetch-slots`; 0 = default 2).
     pub prefetch_slots: u32,
+    /// Low-memory profile (`--low-memory`): tighter RAM-aware host-tier
+    /// defaults and explicit-budget caps.
+    pub low_memory: bool,
     /// DeepSeek-V4.1 load extras (Engram companion path, cache budgets,
     /// prefill chunk, degraded mode); defaults auto-discover the sibling table.
     pub deepseek: loki_engine::DeepSeekLoadExtras,
@@ -129,6 +132,7 @@ impl ServerConfig {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
             deepseek: loki_engine::DeepSeekLoadExtras::default(),
         }
     }
@@ -559,6 +563,7 @@ pub fn spawn_model_load(
             moe_host_cache_mib: state.config().moe_host_cache_mib,
             moe_expert_dir: state.config().moe_expert_dir.clone(),
             prefetch_slots: state.config().prefetch_slots,
+            low_memory: state.config().low_memory,
         };
         let extras = state.config().deepseek.clone();
         match Engine::load_with_engram(&model_path, options, &extras) {

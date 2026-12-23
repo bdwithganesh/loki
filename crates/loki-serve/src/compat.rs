@@ -171,6 +171,11 @@ pub async fn props(State(state): State<AppState>) -> Response {
                 body["offload_runtime"] = value;
             }
         }
+        if let Some(stats) = engine.dense_tier_stats() {
+            if let Ok(value) = serde_json::to_value(stats) {
+                body["dense_tier"] = value;
+            }
+        }
     }
     Json(body).into_response()
 }

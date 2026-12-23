@@ -1316,9 +1316,16 @@ impl ExpertCache {
         }
     }
 
+    /// True when `key` is currently resident in the GPU expert cache
+    /// (read-only probe used to prefetch only genuine GPU misses from the
+    /// host/disk tier).
+    pub(crate) fn contains_resident_key(&self, key: u32) -> bool {
+        self.key_slot.get(key as usize).is_some_and(|&s| s != NONE)
+    }
+
     #[cfg(test)]
     pub(crate) fn is_resident(&self, key: u32) -> bool {
-        self.key_slot.get(key as usize).is_some_and(|&s| s != NONE)
+        self.contains_resident_key(key)
     }
 
     #[cfg(test)]
@@ -1817,6 +1824,234 @@ pub(crate) fn copy_expert_raw(
     gate.copy_expert_rows(expert, gate_stride, dst, gate_base)?;
     up.copy_expert_rows(expert, gate_stride, dst, up_base)?;
     down.copy_expert_rows(expert, down_stride, dst, down_base)?;
+    Ok(())
+}
+
+/// Per-expert raw source slices (gate/up/down for one expert) independent of
+/// the full-tensor mmap view. Used by the host/disk expert tier so GPU expert
+/// loads consume exact `ExpertTier` record bytes instead of re-slicing the
+/// full source tensor.
+#[derive(Clone, Copy)]
+pub(crate) struct ExpertSliceTensors<'a> {
+    pub gate: &'a [u8],
+    pub up: &'a [u8],
+    pub down: &'a [u8],
+    pub gate_ty: GgmlType,
+    pub up_ty: GgmlType,
+    pub down_ty: GgmlType,
+}
+
+fn expert_row_bytes(name: &str, ty: GgmlType, cols: usize) -> Result<usize, EngineError> {
+    if !ty.is_supported() {
+        return Err(EngineError::UnsupportedTensorType {
+            name: name.to_string(),
+            ty: format!("{ty:?}"),
+        });
+    }
+    if cols == 0 || cols % ty.block_size() != 0 {
+        return Err(EngineError::Inference(format!(
+            "MoE source slice '{name}' row width {cols} is not a positive multiple of {} block size {}",
+            ty as u8,
+            ty.block_size()
+        )));
+    }
+    (cols / ty.block_size())
+        .checked_mul(ty.type_size())
+        .ok_or_else(|| {
+            EngineError::Inference(format!("MoE source slice '{name}' row size overflow"))
+        })
+}
+
+fn validate_expert_slices(
+    cfg: &ModelConfig,
+    expert: usize,
+    slices: &ExpertSliceTensors<'_>,
+) -> Result<(usize, usize, usize, usize, usize), EngineError> {
+    let e = cfg.n_embd;
+    let ffe = cfg.n_ff_expert;
+    let ne = cfg.n_expert;
+    if expert >= ne {
+        return Err(EngineError::Inference(format!(
+            "MoE expert index {expert} out of range for {ne} experts"
+        )));
+    }
+    let gate_row = expert_row_bytes("gate", slices.gate_ty, e)?;
+    let up_row = expert_row_bytes("up", slices.up_ty, e)?;
+    let down_row = expert_row_bytes("down", slices.down_ty, ffe)?;
+    let gate_expect = ffe
+        .checked_mul(gate_row)
+        .ok_or_else(|| EngineError::Inference("MoE gate expert slice size overflow".into()))?;
+    let up_expect = ffe
+        .checked_mul(up_row)
+        .ok_or_else(|| EngineError::Inference("MoE up expert slice size overflow".into()))?;
+    let down_expect = e
+        .checked_mul(down_row)
+        .ok_or_else(|| EngineError::Inference("MoE down expert slice size overflow".into()))?;
+    if slices.gate.len() != gate_expect {
+        return Err(EngineError::Inference(format!(
+            "MoE gate expert {expert} slice has {} bytes, expected {gate_expect} ({ffe} rows x {gate_row})",
+            slices.gate.len()
+        )));
+    }
+    if slices.up.len() != up_expect {
+        return Err(EngineError::Inference(format!(
+            "MoE up expert {expert} slice has {} bytes, expected {up_expect} ({ffe} rows x {up_row})",
+            slices.up.len()
+        )));
+    }
+    if slices.down.len() != down_expect {
+        return Err(EngineError::Inference(format!(
+            "MoE down expert {expert} slice has {} bytes, expected {down_expect} ({e} rows x {down_row})",
+            slices.down.len()
+        )));
+    }
+    Ok((e, ffe, gate_row, up_row, down_row))
+}
+
+/// Slice-based counterpart of [`copy_expert_raw`]: copies one expert's raw
+/// gate/up/down rows from per-expert slices into `dst`.
+pub(crate) fn copy_expert_raw_slices(
+    cfg: &ModelConfig,
+    layout: &ExpertSlotLayout,
+    expert: usize,
+    slices: &ExpertSliceTensors<'_>,
+    dst: &mut [u8],
+) -> Result<(), EngineError> {
+    let kind = match layout.storage {
+        ExpertStorageMode::Raw(kind) => kind,
+        ExpertStorageMode::Packed(_) => {
+            return Err(EngineError::Inference(
+                "raw expert copy requires a raw ExpertSlotLayout".to_string(),
+            ));
+        }
+    };
+    if slices.gate_ty != kind.gate_ty.ggml()
+        || slices.up_ty != kind.gate_ty.ggml()
+        || slices.down_ty != kind.down_ty.ggml()
+    {
+        return Err(EngineError::Inference(format!(
+            "raw expert slice types {:?}/{:?}/{:?} do not match slot layout {}/{}",
+            slices.gate_ty,
+            slices.up_ty,
+            slices.down_ty,
+            kind.gate_ty.name(),
+            kind.down_ty.name()
+        )));
+    }
+    if dst.len() != layout.slot_bytes as usize {
+        return Err(EngineError::Inference(format!(
+            "MoE expert slot buffer has {} bytes, expected {}",
+            dst.len(),
+            layout.slot_bytes
+        )));
+    }
+    let (e, ffe, gate_row, up_row, down_row) = validate_expert_slices(cfg, expert, slices)?;
+    let gate_stride = layout.row_words_embd as usize * 4;
+    let down_stride = layout.row_words_ff as usize * 4;
+    if gate_row > gate_stride || up_row > gate_stride || down_row > down_stride {
+        return Err(EngineError::Inference(format!(
+            "raw MoE row bytes (gate {gate_row}, up {up_row}, down {down_row}) exceed slot row strides ({gate_stride} / {down_stride})"
+        )));
+    }
+    dst.fill(0);
+    let gate_base = 0usize;
+    let up_base = layout.gate_words as usize * 4;
+    let down_base = (layout.gate_words as usize + layout.up_words as usize) * 4;
+    copy_raw_rows(dst, slices.gate, ffe, gate_row, gate_stride, gate_base);
+    copy_raw_rows(dst, slices.up, ffe, up_row, gate_stride, up_base);
+    copy_raw_rows(dst, slices.down, e, down_row, down_stride, down_base);
+    Ok(())
+}
+
+fn copy_raw_rows(
+    dst: &mut [u8],
+    src: &[u8],
+    rows: usize,
+    row_bytes: usize,
+    stride: usize,
+    dst_base: usize,
+) {
+    for r in 0..rows {
+        let src_row = &src[r * row_bytes..(r + 1) * row_bytes];
+        let dst_start = dst_base + r * stride;
+        dst[dst_start..dst_start + row_bytes].copy_from_slice(src_row);
+    }
+}
+
+fn dequant_expert_row(
+    name: &str,
+    ty: GgmlType,
+    raw: &[u8],
+    cols: usize,
+    out: &mut Vec<f32>,
+) -> Result<(), EngineError> {
+    out.resize(cols, 0.0);
+    if !dequantize_row_simd(ty, raw, out) {
+        dequantize_row(ty, raw, out).map_err(|e: QuantError| {
+            EngineError::Inference(format!(
+                "failed to dequantize MoE source slice '{name}': {e}"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Slice-based counterpart of [`pack_expert`]: packs one expert's gate/up/down
+/// rows from per-expert slices into `dst` in the target GPU weight format.
+pub(crate) fn pack_expert_slices(
+    cfg: &ModelConfig,
+    fmt: GpuWeightFormat,
+    layout: &ExpertSlotLayout,
+    expert: usize,
+    slices: &ExpertSliceTensors<'_>,
+    dst: &mut [u8],
+) -> Result<(), EngineError> {
+    if dst.len() != layout.slot_bytes as usize {
+        return Err(EngineError::Inference(format!(
+            "MoE expert slot buffer has {} bytes, expected {}",
+            dst.len(),
+            layout.slot_bytes
+        )));
+    }
+    let (e, ffe, gate_row, up_row, down_row) = validate_expert_slices(cfg, expert, slices)?;
+    let row_words_embd = layout.row_words_embd as usize;
+    let row_words_ff = layout.row_words_ff as usize;
+    let mut row_f32: Vec<f32> = Vec::new();
+    let mut row_words: Vec<u32> = vec![0u32; row_words_embd.max(row_words_ff)];
+
+    let gate_base = 0usize;
+    let up_base = layout.gate_words as usize;
+    let down_base = (layout.gate_words as usize) + (layout.up_words as usize);
+    for r in 0..ffe {
+        let g = &slices.gate[r * gate_row..(r + 1) * gate_row];
+        dequant_expert_row("gate", slices.gate_ty, g, e, &mut row_f32)?;
+        pack_row(&row_f32, fmt, &mut row_words[..row_words_embd])
+            .map_err(EngineError::Inference)?;
+        store_words(
+            dst,
+            gate_base + r * row_words_embd,
+            &row_words[..row_words_embd],
+        );
+        let u = &slices.up[r * up_row..(r + 1) * up_row];
+        dequant_expert_row("up", slices.up_ty, u, e, &mut row_f32)?;
+        pack_row(&row_f32, fmt, &mut row_words[..row_words_embd])
+            .map_err(EngineError::Inference)?;
+        store_words(
+            dst,
+            up_base + r * row_words_embd,
+            &row_words[..row_words_embd],
+        );
+    }
+    for r in 0..e {
+        let d = &slices.down[r * down_row..(r + 1) * down_row];
+        dequant_expert_row("down", slices.down_ty, d, ffe, &mut row_f32)?;
+        pack_row(&row_f32, fmt, &mut row_words[..row_words_ff]).map_err(EngineError::Inference)?;
+        store_words(
+            dst,
+            down_base + r * row_words_ff,
+            &row_words[..row_words_ff],
+        );
+    }
     Ok(())
 }
 
@@ -2866,6 +3101,126 @@ mod tests {
         assert!(matches!(err, EngineError::TensorShape { .. }), "{err}");
         // Missing layer tensors.
         assert!(expert_tensors(&gguf, 99).is_err());
+    }
+
+    #[test]
+    fn expert_slice_copy_and_pack_match_full_tensor_paths_and_reject_bad_slices() {
+        use crate::test_support::{write_tiny_moe_model_in_memory, TinyMoeSpec};
+        // Packed paths over F32 and Q4_K sources (all GPU formats).
+        for spec in [
+            TinyMoeSpec::small_for_graph(GgmlType::F32, 64, 128, 4),
+            TinyMoeSpec::q4k("qwen3moe"),
+        ] {
+            let (gguf, cfg) = write_tiny_moe_model_in_memory("slice-pack", &spec);
+            let tensors = expert_tensors(&gguf, 0).unwrap();
+            let e = cfg.n_embd;
+            let ffe = cfg.n_ff_expert;
+            let ne = cfg.n_expert;
+            let gate_slice = tensors.gate.1.len() / ne;
+            let up_slice = tensors.up.1.len() / ne;
+            let down_slice = tensors.down.1.len() / ne;
+            for expert in [0usize, ne - 1] {
+                let slices = ExpertSliceTensors {
+                    gate: &tensors.gate.1[expert * gate_slice..(expert + 1) * gate_slice],
+                    up: &tensors.up.1[expert * up_slice..(expert + 1) * up_slice],
+                    down: &tensors.down.1[expert * down_slice..(expert + 1) * down_slice],
+                    gate_ty: tensors.gate.0.ty,
+                    up_ty: tensors.up.0.ty,
+                    down_ty: tensors.down.0.ty,
+                };
+                for fmt in [F32, F16, Q8_0] {
+                    let layout = ExpertSlotLayout::new(&cfg, fmt).unwrap();
+                    let mut full = vec![0xA5u8; layout.slot_bytes as usize];
+                    let mut sliced = vec![0x5Au8; layout.slot_bytes as usize];
+                    pack_expert(&cfg, fmt, &layout, expert, &tensors, &mut full).unwrap();
+                    pack_expert_slices(&cfg, fmt, &layout, expert, &slices, &mut sliced).unwrap();
+                    assert_eq!(
+                        full, sliced,
+                        "packed slice mismatch fmt={fmt:?} expert={expert}"
+                    );
+                }
+            }
+            // Raw path (uniform/all-supported Q4_K+Q6_K; F32 has no raw GPU
+            // storage and is covered only by the packed loop above).
+            let raw_storage = resolve_expert_storage(
+                &gguf,
+                &cfg,
+                crate::config::MoeExpertFormat::Raw,
+                GpuWeightFormat::F16,
+            );
+            let Ok(storage) = raw_storage else {
+                continue;
+            };
+            let layout = ExpertSlotLayout::from_storage(&cfg, storage).unwrap();
+            for expert in [0usize, 3] {
+                let slices = ExpertSliceTensors {
+                    gate: &tensors.gate.1[expert * gate_slice..(expert + 1) * gate_slice],
+                    up: &tensors.up.1[expert * up_slice..(expert + 1) * up_slice],
+                    down: &tensors.down.1[expert * down_slice..(expert + 1) * down_slice],
+                    gate_ty: tensors.gate.0.ty,
+                    up_ty: tensors.up.0.ty,
+                    down_ty: tensors.down.0.ty,
+                };
+                let mut full = vec![0xA5u8; layout.slot_bytes as usize];
+                let mut sliced = vec![0x5Au8; layout.slot_bytes as usize];
+                copy_expert_raw(&cfg, &layout, expert, &tensors, &mut full).unwrap();
+                copy_expert_raw_slices(&cfg, &layout, expert, &slices, &mut sliced).unwrap();
+                assert_eq!(full, sliced, "raw slice mismatch expert={expert}");
+            }
+            // Error paths: out-of-range expert, truncated slice, type mismatch,
+            // wrong destination size.
+            let expert = 0usize;
+            let mut dst = vec![0u8; layout.slot_bytes as usize];
+            let good = ExpertSliceTensors {
+                gate: &tensors.gate.1[..gate_slice],
+                up: &tensors.up.1[..up_slice],
+                down: &tensors.down.1[..down_slice],
+                gate_ty: tensors.gate.0.ty,
+                up_ty: tensors.up.0.ty,
+                down_ty: tensors.down.0.ty,
+            };
+            assert!(copy_expert_raw_slices(&cfg, &layout, cfg.n_expert, &good, &mut dst).is_err());
+            let bad_type = ExpertSliceTensors {
+                gate_ty: GgmlType::F32,
+                ..good
+            };
+            if tensors.gate.0.ty != GgmlType::F32 {
+                assert!(
+                    copy_expert_raw_slices(&cfg, &layout, expert, &bad_type, &mut dst).is_err()
+                );
+            }
+            let truncated = ExpertSliceTensors {
+                gate: &good.gate[..good.gate.len() - 1],
+                ..good
+            };
+            assert!(copy_expert_raw_slices(&cfg, &layout, expert, &truncated, &mut dst).is_err());
+            let dst_len = dst.len();
+            assert!(
+                copy_expert_raw_slices(&cfg, &layout, expert, &good, &mut dst[..dst_len - 4])
+                    .is_err()
+            );
+            let fmt = GpuWeightFormat::F32;
+            let pack_layout = ExpertSlotLayout::new(&cfg, fmt).unwrap();
+            let mut pdst = vec![0u8; pack_layout.slot_bytes as usize];
+            let pdst_len = pdst.len();
+            assert!(
+                pack_expert_slices(&cfg, fmt, &pack_layout, cfg.n_expert, &good, &mut pdst)
+                    .is_err()
+            );
+            assert!(
+                pack_expert_slices(&cfg, fmt, &pack_layout, expert, &truncated, &mut pdst).is_err()
+            );
+            assert!(pack_expert_slices(
+                &cfg,
+                fmt,
+                &pack_layout,
+                expert,
+                &good,
+                &mut pdst[..pdst_len - 4]
+            )
+            .is_err());
+            let _ = (e, ffe);
+        }
     }
 
     #[test]

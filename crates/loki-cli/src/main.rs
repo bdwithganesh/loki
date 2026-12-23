@@ -114,6 +114,9 @@ struct Cli {
         value_name = "N"
     )]
     prefetch_slots: Option<u32>,
+    /// Low-memory profile: tighten RAM-aware automatic host-tier budgets (1/16 of physical RAM, capped at 2 GiB; e.g. 768 MiB on 12 GB) and explicit host-budget caps (25% of physical RAM), keeping the default 2-slot prefetch ring.
+    #[arg(long = "low-memory", global = true, env = "LOKI_LOW_MEMORY")]
+    low_memory: bool,
     /// Enable paged / streamed GPU KV cache with a disk tier in this directory.
     #[arg(long = "kv-page-dir", global = true, env = "LOKI_KV_PAGE_DIR")]
     kv_page_dir: Option<PathBuf>,
@@ -444,6 +447,7 @@ struct RuntimeFlags {
     moe_host_cache_mib: Option<u64>,
     moe_expert_dir: Option<PathBuf>,
     prefetch_slots: u32,
+    low_memory: bool,
     spec: SpecArgs,
     /// DeepSeek-V4.1 Engram companion path (explicit or env).
     deepseek_engram_table: Option<PathBuf>,
@@ -1163,6 +1167,7 @@ fn load_model(path: &Path, ctx: Option<usize>, rt: RuntimeFlags, announce: bool)
             moe_host_cache_mib: rt.moe_host_cache_mib,
             moe_expert_dir: rt.moe_expert_dir.clone(),
             prefetch_slots: rt.prefetch_slots,
+            low_memory: rt.low_memory,
         },
         &extras,
     )
@@ -1377,6 +1382,7 @@ async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Resu
         moe_host_cache_mib: rt.moe_host_cache_mib,
         moe_expert_dir: rt.moe_expert_dir.clone(),
         prefetch_slots: rt.prefetch_slots,
+        low_memory: rt.low_memory,
         deepseek,
     };
     serve::serve(config).await
@@ -1634,6 +1640,7 @@ fn cpu_validation_runtime(mut rt: RuntimeFlags) -> RuntimeFlags {
     rt.moe_host_cache_mib = None;
     rt.moe_expert_dir = None;
     rt.prefetch_slots = 0;
+    rt.low_memory = false;
     rt.spec = SpecArgs::off();
     rt
 }
@@ -2040,6 +2047,7 @@ async fn main() -> Result<()> {
         moe_host_cache_mib: cli.moe_host_cache_mib,
         moe_expert_dir: cli.moe_expert_dir,
         prefetch_slots: cli.prefetch_slots.unwrap_or(0),
+        low_memory: cli.low_memory,
         spec: SpecArgs::off(),
         deepseek_engram_table: cli.engram_table,
         deepseek_no_engram: cli.no_engram,
@@ -2441,6 +2449,7 @@ mod tests {
         assert!(help.contains("--moe-fast-path"), "{help}");
         assert!(help.contains("--host-expert-cache-mib"), "{help}");
         assert!(help.contains("--moe-host-cache-mib"), "{help}");
+        assert!(help.contains("--low-memory"), "{help}");
         assert!(help.contains("--mimo2-prefill-chunk"), "{help}");
         assert!(help.contains("device-side routing"), "{help}");
     }
@@ -2681,6 +2690,7 @@ mod tests {
             moe_host_cache_mib: None,
             moe_expert_dir: None,
             prefetch_slots: 0,
+            low_memory: false,
             spec: SpecArgs::off(),
             deepseek_engram_table: None,
             deepseek_no_engram: false,
@@ -2881,6 +2891,7 @@ mod tests {
             "experts",
             "--prefetch-slots",
             "3",
+            "--low-memory",
             "run",
             "model.gguf",
             "--prompt",
@@ -2893,6 +2904,7 @@ mod tests {
         assert_eq!(cli.moe_host_cache_mib, Some(1024));
         assert_eq!(cli.moe_expert_dir.as_deref(), Some(Path::new("experts")));
         assert_eq!(cli.prefetch_slots, Some(3));
+        assert!(cli.low_memory);
 
         let defaults =
             Cli::try_parse_from(["loki", "run", "model.gguf", "--prompt", "hi"]).unwrap();
@@ -2901,6 +2913,7 @@ mod tests {
         assert_eq!(defaults.moe_host_cache_mib, None);
         assert_eq!(defaults.moe_expert_dir, None);
         assert_eq!(defaults.prefetch_slots, None);
+        assert!(!defaults.low_memory);
 
         for (mode, expected) in [
             ("auto", CliOffloadMode::Auto),

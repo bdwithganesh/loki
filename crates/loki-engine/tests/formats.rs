@@ -751,6 +751,7 @@ fn engine_options(max_materialize_bytes: Option<u64>) -> EngineOptions {
         moe_host_cache_mib: None,
         moe_expert_dir: None,
         prefetch_slots: 0,
+        low_memory: false,
     }
 }
 

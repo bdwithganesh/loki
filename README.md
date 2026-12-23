@@ -44,9 +44,9 @@ minimal Win32 kernel32 bindings.
 
 - **One binary, zero runtime zoo.** Pure Rust (MSRV 1.89), MIT licensed, single `loki` CLI and
   server. No Python, Node, C++ runtime, or vendor SDK dependency.
-- **Full native hardware stack.** AVX-512/AVX2 CPU kernels, wgpu/WGSL GPU compute, 96 GiB RAM
-  tiering, and Gen5 NVMe streaming through 4 KiB-aligned unbuffered I/O and Windows overlapped
-  IOCP — with a roofline-aware planner that picks the best tier mix.
+- **Full native hardware stack.** AVX-512/AVX2 CPU kernels, wgpu/WGSL GPU compute, RAM-aware
+  host-RAM tiering, and Gen5 NVMe streaming through 4 KiB-aligned unbuffered I/O and Windows
+  overlapped IOCP - with a roofline-aware planner that picks the best tier mix.
 - **Speed by design.** Small dense models run at **300+ tok/s** on the RTX 4080
   (SmolLM2-135M **~690–850**, Qwen2.5-0.5B **~385–450**, Qwen3-0.6B **~325–370 tok/s**);
   GPU/hybrid backends accelerate large sparse models; batched prefill, fused kernels,
@@ -552,6 +552,7 @@ Also supported: SSE streaming (`"stream": true`), OpenAI `/v1/completions`, Anth
 --offload-mode auto|cpu|gpu|gpu+ram|cpu+gpu|gpu+disk|cpu+disk
 --ram-budget-mib MIB        --moe-host-cache-mib MIB
 --moe-expert-dir DIR        --prefetch-slots N
+--low-memory
 --mimo2-prefill-chunk N     --moe-expert-format auto|raw|f16|f32|q8_0
 --moe-fast-path auto|off    --max-materialize-mib MIB
 --max-concurrency N         --api-key SECRET
@@ -569,10 +570,10 @@ forcing a model to fit one device.
 | `auto` | Roofline-aware planner picks a valid placement from geometry and budgets |
 | `cpu` | AVX-512/AVX2/scalar CPU weights and compute |
 | `gpu` | Full-GPU path when weights/state fit the VRAM budget |
-| `gpu+ram` | GPU-resident weights plus host-RAM LRU expert tier (dedicated GPU backends use their own host caches) |
-| `cpu+gpu` | GPU prefix/suffix layers with the remaining layers on the CPU |
-| `gpu+disk` | GPU compute with paged-KV/disk tiers; MoE disk streaming is planner-only today and returns a clear unsupported-mode error |
-| `cpu+disk` | CPU compute with mmap and NVMe-backed expert pack streaming |
+| `gpu+ram` | GPU-resident weights plus explicit host-RAM tier: MoE expert LRU (full-GPU or hybrid prefix) and dense host weight LRU with budget accounting |
+| `cpu+gpu` | GPU prefix/suffix layers with the remaining layers on the CPU (shared host/disk expert tier for MoE) |
+| `gpu+disk` | GPU compute with paged-KV disk tier (dense) or NVMe MoE expert streaming through the overlapped prefetch ring into GPU expert slots (hot pool in leftover VRAM, optional host LRU) |
+| `cpu+disk` | CPU compute with mmap and NVMe-backed expert pack streaming (dense explicit host LRU when budgeted) |
 
 **Building blocks**
 
@@ -582,14 +583,23 @@ forcing a model to fit one device.
   `ModelInfo.offload`, `loki info`, and serve `/props.offload`.
 - **`host_cache.rs`** — fallible byte-budgeted host-RAM LRU tier with shared `Arc` entries,
   bypass/eviction stats, thread-safe `get_or_load`, and 4 KiB-aligned staging slabs.
+- **`dense_tier.rs`** — explicit bounded host-RAM LRU for dense weight tensors (fallible exact-byte
+  copies, shared across slots, oversize bypass without copy, prefetch API) wired into dense
+  decode/prefill/output-head matvecs for `gpu+ram`/`cpu+disk` budgets; `/props.dense_tier` reports
+  counters.
+- **`ram_budget.rs`** — physical-RAM detection (Windows/Linux/macOS), RAM-aware automatic host
+  budgets (`RAM/8` normal, `RAM/16` `--low-memory`, capped 16 GiB / 2 GiB; 1536 / 768 MiB on 12 GB),
+  explicit-budget safety caps (50% / 25% of RAM) and a process-wide `GlobalHostBudget` claim
+  coordinator with RAII release on engine drop.
 - **`disk_stream.rs`** — block-aligned NVMe `RecordStore` over `loki-io::OverlappedFile`
   (IOCP/unbuffered where available) and a bounded 2–4-slot `PrefetchRing` worker with batched
   overlapped reads, FIFO delivery, cancellation/shutdown, and bounded staging bytes.
-- **`expert_tier.rs`** — shared `Arc<ExpertTier>` for CPU MoE routed experts: host-RAM LRU,
+- **`expert_tier.rs`** — shared `Arc<ExpertTier>` for standard MoE routed experts: host-RAM LRU,
   on-disk `loki-experts.lokipack` v2 (built on first use; carries model source identity, per-tensor
   quant types, and payload checksum; stale/foreign/corrupt packs are rejected), and mmap fallback.
-  Wired into single-token decode, grouped batch prefill/verify, and hybrid CPU prefixes with
-  token-identical outputs.
+  Wired into CPU single-token/grouped batch, hybrid CPU prefixes and the standard GPU MoE engine
+  (`gpu+disk` streaming, full-GPU host cache, deferred first-use pack build) with bit-identical
+  tokens vs the mmap CPU/GPU paths.
 - **Per-architecture tiers** — dedicated GPU/hybrid backends add their own caches and planners:
   `qwen4exp` VRAM expert LRU + 8-token batched prefill; `mimo2` sharded VRAM expert LRU + explicit
   host-RAM expert cache/read-ahead + prefix hybrid; `muse-glimmer` prefix-hybrid planner (50/52
@@ -603,12 +613,16 @@ forcing a model to fit one device.
 (see [Performance](#performance)); the synthetic MoE `offload_bench` shows disk+host-cache reads
 recovering warm-mmap-class throughput on tiny fixtures (NVMe no-cache ~250–284 tok/s → ~2,500–4,700
 tok/s with a 32 MiB host cache) and durable gains on larger working sets (mid fixture with 512 MiB
-host cache: disk-only ~56–68 tok/s → disk+host ~330–508 tok/s warm vs ~435–526 tok/s mmap). Shared
-machine variance is documented; the host tier adds copy overhead over warm mmap for tiny
-fixtures. Limits: `gpu+disk` MoE expert streaming is planner-only with an explicit error today;
-full-GPU MoE uses the hybrid CPU prefix for host tiering; dense host tiering rides on mmap/OS page
-cache; expert pack first-use build is synchronous and uses standard llama-family MoE tensor
-names. Full design, flags, budgets, benchmarks, and limits:
+host cache: disk-only ~56–68 tok/s → disk+host ~330–508 tok/s warm vs ~435–526 tok/s mmap), and now
+also measures GPU+disk MoE expert streaming versus the full-GPU mmap baseline and the
+`--low-memory` automatic host-cache default (fresh measured tables in
+[`docs/OFFLOADING.md`](docs/OFFLOADING.md)). Shared machine variance is documented; the host tier
+adds copy overhead over warm mmap for tiny fixtures. Remaining limits: GPU+disk MoE streaming
+covers the standard llama-family MoE GPU engine; expert pack first-use build/validation is
+synchronous (deferred until first disk use on GPU paths) and standard tensor naming only; dense
+host tiering is an explicit lazy LRU with no background overlapped dense prefetch worker or
+hardware pinning; global host-RAM coordination is in-process across loaded engines. Full design,
+flags, RAM-aware budgets, minimum-memory table, benchmarks, and limits:
 [`docs/OFFLOADING.md`](docs/OFFLOADING.md).
 
 ## Architecture
@@ -636,7 +650,7 @@ flowchart LR
 | `loki-gguf` | GGUF parser/builder, split GGUF multi-shard discovery/mmap backing, virtual GGUF backing, streaming writer, 34 GGML quantization encode/decode/dot kernels (AVX-512, AVX2, scalar) |
 | `loki-formats` | format detection/inspection, split GGUF inspect/merge, SafeTensors + PyTorch `.bin` readers (single/sharded/HF dir; ZIP/ZIP64 + restricted pickle + pure-Rust `flate2`), legacy v3 `.ninfer` reader + Qwen4/DeepSeek-V4.1 virtual GGUF mapping + Engram companion, HF config/tensor/tokenizer → virtual GGUF synthesis, streaming `loki convert`, legacy GGML/ONNX inspect |
 | `loki-tokenizer` | BPE (`gpt2`) and SentencePiece (`llama`) tokenizers, `qwen2`/`qwen4`/`llama4`/`glm4` pre-tokenizers, two-stage `minimax-m2` + NFC, DeepSeek-V4.1 three-stage split, streaming decoder |
-| `loki-engine` | model config/validation, CPU/GPU forward pass, dedicated architecture adapters, unified tiered offload (`offload`, `host_cache`, `disk_stream`, `expert_tier`), MoE runtime, KV cache, paged KV, sampler, grammar, speculative decoding |
+| `loki-engine` | model config/validation, CPU/GPU forward pass, dedicated architecture adapters, unified tiered offload (`offload`, `host_cache`, `dense_tier`, `ram_budget`, `disk_stream`, `expert_tier`), MoE runtime, KV cache, paged KV, sampler, grammar, speculative decoding |
 | `loki-io` | 4 KiB block I/O engine: aligned buffers, unbuffered files, wave batching, Windows IOCP/overlapped backend |
 | `loki-registry` | model catalog + resumable Hugging Face downloader |
 | `loki-serve` | HTTP server, SSE streaming, OpenAI/Anthropic/local API handlers, slot API |
@@ -657,7 +671,7 @@ flowchart LR
 | [`docs/DENSE_GPU_SPEED.md`](docs/DENSE_GPU_SPEED.md) | Small-model dense GPU decode speed: single-pass + prefetch encoding, warp-per-row kernels, measured before/after numbers, roofline speed target matrix and limits |
 | [`docs/PAGED_KV.md`](docs/PAGED_KV.md) | Paged/streamed GPU KV with disk tier, snapshots, metrics, limits |
 | [`docs/NATIVE_IO.md`](docs/NATIVE_IO.md) | Windows IOCP/overlapped I/O, multi-block pages, affinity, benchmarks |
-| [`docs/OFFLOADING.md`](docs/OFFLOADING.md) | Unified tiered offload: `--offload-mode` (`cpu`, `gpu`, `gpu+ram`, `cpu+gpu`, `gpu+disk`, `cpu+disk`), host RAM LRU expert tier, NVMe expert record pack + prefetch ring, roofline planner, budgets, measured dense/synthetic benchmarks, limits |
+| [`docs/OFFLOADING.md`](docs/OFFLOADING.md) | Unified tiered offload: `--offload-mode` (`cpu`, `gpu`, `gpu+ram`, `cpu+gpu`, `gpu+disk`, `cpu+disk`), MoE host RAM LRU/disk pack + prefetch ring and GPU+disk expert streaming, dense host LRU, RAM-aware/`--low-memory` budgets and global coordination, roofline planner, minimum-memory table, measured dense/synthetic benchmarks, limits |
 | [`docs/STORAGE_KINGSTON_GEN5.md`](docs/STORAGE_KINGSTON_GEN5.md) | Gen5 vs Gen4 NVMe measurements |
 | [`docs/PACKAGING.md`](docs/PACKAGING.md) | Native installer/Packaging builds, signing, notarization |
 | [`docs/RESEARCH_TRILLION_SCALE.md`](docs/RESEARCH_TRILLION_SCALE.md) | Feasibility of 150+ tok/s at trillion-parameter scale on consumer hardware |
@@ -699,9 +713,11 @@ GPU tests run on the real adapter when available and print skip messages when no
   compute, speculative/MTP drafting, and full-stack caching. Dedicated GPU/hybrid paths currently
   cover `qwen4exp`, `mimo2`, `muse-glimmer`, `deepseek_v41`, and `glm5-next`;
   `minimaxm31_sakura` runs on CPU today and rejects GPU-only flags cleanly. Unified tiering
-  (`--offload-mode`, host RAM LRU, `.lokipack` v2 expert packs, NVMe prefetch ring) covers standard
-  dense/MoE engines and CPU MoE experts; MoE `gpu+disk` expert streaming and explicit dense host
-  pinning are future work. See [`docs/OFFLOADING.md`](docs/OFFLOADING.md),
+  (`--offload-mode`, host RAM LRU, `.lokipack` v2 expert packs, NVMe prefetch ring, `--low-memory`
+  RAM-aware budgets, global multi-engine host coordinator) covers standard dense/MoE engines,
+  including GPU+disk MoE expert streaming and full-GPU MoE host tiers; remaining work is bounded
+  denser prefetch overlap/pinning and background/incremental pack builds. See
+  [`docs/OFFLOADING.md`](docs/OFFLOADING.md),
   [`docs/DENSE_GPU_SPEED.md`](docs/DENSE_GPU_SPEED.md), and
   [`docs/RESEARCH_TRILLION_SCALE.md`](docs/RESEARCH_TRILLION_SCALE.md).
 - **Models:** `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`, `qwen4exp`
