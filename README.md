@@ -57,11 +57,12 @@ minimal Win32 kernel32 bindings.
 - **Deep model coverage.** Dedicated adapters for `qwen4exp`, `mimo2`, `muse-glimmer`,
   `deepseek_v41`, `glm5-next`, and `minimaxm31_sakura`, plus dense/MoE families
   (`llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`). See [Supported Models](#supported-models).
-- **Multimodal image input.** `--mmproj PATH` / `LOKI_MMPROJ` loads a validated `clip`
-  projection GGUF for `minimaxm31_sakura`; `--image` and OpenAI/Anthropic image content
-  (`data:` URL or local PNG/JPEG path) run the pure-Rust CPU MiniMax-M3 vision tower with
-  bounded 12 GB-friendly limits and inject projected embeddings at image-token positions;
-  other towers and video remain deferred. See [`docs/VISION.md`](docs/VISION.md).
+- **Image input.** Qwen4, GLM-5.3-Flash, MiniMax-M3.1-Flash, MiMo-V2.6-Flash and Muse-Glimmer
+  read PNG and JPEG images:
+  `--mmproj PATH` / `LOKI_MMPROJ` loads the vision projector of the model, and images come from
+  `--image` or OpenAI/Anthropic image content (`data:` URL or local path). The tower runs in Rust
+  on the CPU; `--image-max-pixels` sets how much detail an image keeps. Other towers, video and
+  audio are rejected. See [`docs/VISION.md`](docs/VISION.md).
 - **Serving built in.** OpenAI `/v1/chat/completions`, `/v1/completions`, Anthropic `/v1/messages`,
   SSE streaming, tools, JSON-schema constrained decoding, `logprobs`, `logit_bias`, slots,
   snapshots, prompt autosave, metrics, and health endpoints.
@@ -238,8 +239,8 @@ backend × format × command capability registry and deferred-option matrix is i
   (~22% faster), 15-token Eiffel decode ~20.6 tok/s uncontended (one contended 14.3 tok/s; overlapping/unchanged, miss/upload-bound), with identical
   greedy tokens (run range; shared-GPU caveat); full coverage, layout, caveats and limits are in
   [`docs/QWEN4EXP_GPU.md`](docs/QWEN4EXP_GPU.md). `--device cpu` keeps this CPU backend
-  unchanged. Partial per-layer offload (`N < 40`), paged KV, snapshots, int8
-  KV and vision remain deferred and rejected with clear errors; see
+  unchanged. Partial per-layer offload (`N < 40`), paged KV, snapshots and int8
+  KV remain deferred and rejected with clear errors; see
   [`docs/QWEN4EXP_CPU.md`](docs/QWEN4EXP_CPU.md) and
   [`docs/QWEN4EXP_GPU.md`](docs/QWEN4EXP_GPU.md).
 - **Muse-Glimmer 1.5 30B (`muse-glimmer`) CPU + wgpu GPU/hybrid backend:** strict validation of the 14 required
@@ -285,7 +286,7 @@ backend × format × command capability registry and deferred-option matrix is i
   `response_format`, escaping) are implemented, and `loki serve` parses native Muse ATEM
   output (reasoning/content recipients, end-turn, ATEM tool calls into OpenAI/Anthropic
   tool calls, malformed passthrough) in streaming and non-streaming modes. Batched prompt
-  prefill/GEMM, vision (`mmproj`), DFlash2 drafting, paged KV, snapshots, persistent prompt
+  prefill/GEMM, DFlash2 drafting, paged KV, snapshots, persistent prompt
   caches and int8/F16 KV are deferred and rejected explicitly; raw CLI/engine output still
   shows the ATEM markup; see
   [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md) and
@@ -304,13 +305,9 @@ backend × format × command capability registry and deferred-option matrix is i
   pre-tokenizer with NFC normalization, MiniMax chat-template compatibility
   (tojson/Python string methods/OpenAI tool-call argument normalization),
   `<mm:think>`/`</mm:think>` thinking parser and MiniMax XML tool-call parsing (streaming).
-  Multimodal image input is implemented through the `minimax_m3` vision tower loaded from a
-  `--mmproj`/`LOKI_MMPROJ` sidecar (`--image`, OpenAI `image_url`/`input_image`, Anthropic image
-  blocks; CPU-first, PNG/JPEG, bounded 12 GB-safe limits, core/projector parity tested against
-  the transformers reference; see [`docs/VISION.md`](docs/VISION.md)). DSpark drafting,
-  GPU/hybrid, paged KV, slot snapshots, int8 KV, speculative decoding, video input and other
-  vision towers are deferred and rejected with clear errors;
-  see [`docs/MINIMAX_M3_CPU.md`](docs/MINIMAX_M3_CPU.md).
+  Image input works through a `--mmproj` sidecar ([`docs/VISION.md`](docs/VISION.md)). DSpark
+  drafting, paged KV, slot snapshots, int8 KV and video input are deferred and rejected with
+  clear errors; see [`docs/MINIMAX_M3_CPU.md`](docs/MINIMAX_M3_CPU.md).
 - **`mimo2` (hybrid sliding-window/full-attention MoE) CPU + GPU/hybrid backend:** strict validation of 22
   `mimo2.*` geometry/schedule keys, tokenizer metadata and the derived 508-tensor inventory
   including checked full-file byte-range bounds (51 blocks: 48 text layers + 3 validated,
@@ -334,7 +331,7 @@ backend × format × command capability registry and deferred-option matrix is i
   (`gpu (mimo2, ...)` / `hybrid (mimo2, ...)`). The CPU path
   (`--device cpu` / `--gpu-layers 0`) is unchanged. CPU speculative decoding (prompt-lookup /
   draft GGUF) is supported; GPU/hybrid backends fall back to standard decode. NextN/MTP
-  execution, paged KV, snapshots, int8 KV, packed expert formats, vision/audio input and Hugging
+  execution, paged KV, snapshots, int8 KV, packed expert formats, audio input and Hugging
   Face/SafeTensors conversion are deferred and rejected with clear errors; see
   [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md), [`docs/MIMO2_GPU.md`](docs/MIMO2_GPU.md) and
   [`docs/SPECULATION.md`](docs/SPECULATION.md).
@@ -715,7 +712,7 @@ flowchart LR
 | [`docs/QWEN4EXP_GPU.md`](docs/QWEN4EXP_GPU.md) | Qwen4-35B-A3B (`qwen4exp`) wgpu/WGSL hybrid GPU backend: coverage, VRAM/host layout, options, design, parity tests, measured speed and remaining TODOs |
 | [`docs/MUSE_GLIMMER_CPU.md`](docs/MUSE_GLIMMER_CPU.md) | Muse-Glimmer 1.5 30B (`muse-glimmer`) CPU backend: geometry, tensor conventions, math, KV rings, tokenizer/chat, verification and deferred features |
 | [`docs/MUSE_GLIMMER_GPU.md`](docs/MUSE_GLIMMER_GPU.md) | Muse-Glimmer 1.5 30B (`muse-glimmer`) wgpu/WGSL GPU/hybrid backend: coverage table, VRAM/planner layout, options, parity tests, measured RTX 4080 speed, roofline and remaining limits |
-| [`docs/VISION.md`](docs/VISION.md) | Multimodal vision `mmproj`: MiniMax-M3 tower coverage/limits, PNG/JPEG decoding, preprocessing, embedding injection, CLI/HTTP usage and parity tests |
+| [`docs/VISION.md`](docs/VISION.md) | Image input: supported models, CLI/HTTP usage, image size limits, accuracy, speed and tests |
 | [`docs/MINIMAX_M3_CPU.md`](docs/MINIMAX_M3_CPU.md) | `minimaxm31_sakura` (MiniMax-M3.1-Flash) CPU backend: split GGUF inventory, MSA/MoE math, state, expert cache, tokenizer/chat/tools, parity and measured performance |
 | [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md) | `mimo2` (hybrid sliding-window/full-attention MoE) CPU backend: metadata/tensor validation, math, state, chat/tokenizer goldens, limits |
 | [`docs/MIMO2_GPU.md`](docs/MIMO2_GPU.md) | `mimo2` GPU/hybrid backend: WGSL dense/attention + raw Q3_K/Q4_K/Q5_K expert kernels, batched chunked prefill, GPU router selection, fused RoPE+KV, VRAM LRU expert cache + explicit host-RAM cache/read-ahead, option validation, parity and measured RTX 4080 performance |
@@ -764,7 +761,7 @@ GPU tests run on the real adapter when available and print skip messages when no
   (Qwen4-35B-A3B, CPU and wgpu hybrid GPU backends), `mimo2` (hybrid sliding-window/full-attention MoE, CPU +
   GPU/hybrid backend), `glm5-next` (GLM-5.3-Flash, CPU + wgpu hybrid GPU backend, split GGUF
   shard sets),
-  `minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU backend only, split GGUF shard sets),
+  `minimaxm31_sakura` (MiniMax-M3.1-Flash, CPU and GPU hybrid, split GGUF shard sets),
   `deepseek_v41` (DeepSeek-V4.1-Flash from legacy v3 `.ninfer` main + Engram companion
   containers, CPU and wgpu hybrid GPU backends) and `muse-glimmer` (Muse-Glimmer 1.5 30B dense text, CPU + wgpu
   GPU/hybrid prefix backend) are supported. Additional MoE architectures need dedicated adapters; split GGUF
@@ -794,12 +791,12 @@ GPU tests run on the real adapter when available and print skip messages when no
   VRAM cache on the GPU; GPU-side router/indexer selection with compact index readback, PLE
   n-gram table gather and cache staging on the CPU - see
   [`docs/QWEN4EXP_GPU.md`](docs/QWEN4EXP_GPU.md)); partial per-layer
-  offload (`--gpu-layers N` with `1 <= N < 40`), paged KV, snapshots, int8 KV and vision
+  offload (`--gpu-layers N` with `1 <= N < 40`), paged KV, snapshots and int8 KV
   remain deferred and rejected cleanly at load. For `mimo2` (GGUF-only, no
   Hugging Face conversion), GPU/hybrid execution is implemented (see
   [`docs/MIMO2_GPU.md`](docs/MIMO2_GPU.md)); CPU speculative decoding (prompt-lookup / draft
   GGUF) is supported with NextN/MTP execution, paged KV, snapshots, int8 KV, packed expert
-  formats, vision/audio input and Hugging Face/SafeTensors conversion deferred and rejected
+  formats, audio input and Hugging Face/SafeTensors conversion deferred and rejected
   cleanly at load. Its real-checkpoint tests are
   env-gated (`LOKI_MIMO2_MODEL`): the header-only check ran on the real header (including a
   partial download prefix) and the complete 151,608,437,152-byte file's greedy France check
@@ -822,7 +819,7 @@ GPU tests run on the real adapter when available and print skip messages when no
   tokens (raw France `Paris`, chat golden). Prompt prefill is token-sequential (no batched GEMM
   yet), keeping the honest
   hybrid target around ~10-17 tok/s decode on this class of card — 300+ tok/s is not physically
-  plausible for dense 30B. Vision (`mmproj`), DFlash2 drafting, batched prefill, paged KV,
+  plausible for dense 30B. DFlash2 drafting, batched prefill, paged KV,
   snapshots, persistent prompt caches and int8/F16 KV remain deferred (serve-side ATEM output
   parsing is implemented; raw CLI output remains); coverage table/roofline in
   [`docs/MUSE_GLIMMER_GPU.md`](docs/MUSE_GLIMMER_GPU.md).

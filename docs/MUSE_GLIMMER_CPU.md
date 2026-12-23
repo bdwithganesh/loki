@@ -8,8 +8,8 @@ CPU quantization kernels and engine/CLI/serve paths. The CPU runner is
 unchanged and bit-identical; a separate wgpu/WGSL GPU/hybrid runner executes
 GPU-resident IQ4_XS/Q5_K/Q6_K/F32 layers and hands the residual stream to the
 CPU tail when not all layers fit VRAM (see
-[`MUSE_GLIMMER_GPU.md`](MUSE_GLIMMER_GPU.md)). Vision (`mmproj`), the DFlash2
-drafter/execution, batched prompt prefill, paged KV, slot snapshots, persistent prompt
+[`MUSE_GLIMMER_GPU.md`](MUSE_GLIMMER_GPU.md)). Image input takes an `mmproj` file
+([`VISION.md`](VISION.md)). The DFlash2 drafter/execution, batched prompt prefill, paged KV, slot snapshots, persistent prompt
 caches and int8/F16 KV are deferred and rejected by the loader. CPU speculative decoding
 (prompt-lookup / draft GGUF) is supported; GPU/hybrid falls back to standard decode. See
 [`SPECULATION.md`](SPECULATION.md).
@@ -380,7 +380,7 @@ final size; release `loki-cli` / release test binary, Windows 11, Ryzen 9
 
 ## Deferred / limits
 
-- Vision tower and `mmproj` projectors, DFlash2 drafter/speculative execution,
+- DFlash2 drafter/speculative execution,
   adapter/LoRA files, MTP, batched prompt prefill/GEMM. CPU prompt-lookup/draft-GGUF
   speculative decoding is supported; GPU/hybrid falls back to standard decode.
 - GPU/hybrid execution is implemented in

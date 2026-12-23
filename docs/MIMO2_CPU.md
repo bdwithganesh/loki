@@ -9,8 +9,9 @@ expert cache + host mmap/parallel staging, full 48-layer GPU and prefix-hybrid
 CPU-tail modes) is implemented in `crates/loki-engine/src/mimo2/gpu.rs` and
 documented in [`MIMO2_GPU.md`](MIMO2_GPU.md); `--device cpu` (and `--gpu-layers 0`)
 keeps this CPU path unchanged. CPU speculative decoding (prompt-lookup / draft GGUF) is
-supported; NextN/MTP execution, paged KV, slot snapshots, int8 KV and vision/audio input
+supported; NextN/MTP execution, paged KV, slot snapshots, int8 KV and audio input
 are deferred; the loader rejects those options explicitly instead of silently ignoring them.
+Images need an `mmproj` file ([`VISION.md`](VISION.md)).
 See [`SPECULATION.md`](SPECULATION.md).
 
 ## Geometry and schedule
@@ -152,8 +153,8 @@ vectors loaded, but never executed; `ModelInfo.warnings` reports this on load. A
   the GGUF value 1e-6, not the older published config's 1e-5.
 - **Unknown architecture keys**: the reference header has exactly 22 `mimo2.*`
   keys; unknown `mimo2.*` keys (including would-be `mimo2.vision.*`/audio geometry)
-  are rejected so future architecture semantics are never silently misread. Vision
-  and audio tokens remain template placeholders (text-only support).
+  are rejected so future architecture semantics are never silently misread. Image
+  tokens take the rows of the `mmproj` tower; audio tokens remain template placeholders.
 - **Value scale placement**: multiplied into V before cache store (reference
   placement); mathematically equivalent to scaling after the output projection for
   f32 KV, but fixed here so future quantized KV matches the reference.
@@ -245,7 +246,7 @@ unit tests.
   an f32 KV cache"), non-default GPU weight formats and, on the CPU path, MoE expert
   cache/GPU layer/VRAM options. Snapshot APIs return clear unsupported errors. CPU
   speculative decoding (prompt-lookup / draft GGUF) is supported; NextN/MTP execution,
-  vision/audio input, Hugging Face/SafeTensors conversion and (on the
+  audio input, Hugging Face/SafeTensors conversion and (on the
   GPU/hybrid backend) packed expert formats remain deferred; GPU/hybrid coverage,
   option validation and measured performance are in [`MIMO2_GPU.md`](MIMO2_GPU.md).
 
@@ -398,8 +399,7 @@ Chunked prefill/grouped MoE and an optional CPU expert LRU cache are deferred.
   snapshots and prompt-cache directory, int8 KV, packed GPU expert formats,
   CPU chunked prefill/grouped MoE optimization (the GPU backend implements
   chunked prefill and an explicit host expert cache; the CPU path defers
-  those), vision/audio input (media tokens render only as template placeholders, no
-  mmproj support), and Hugging Face/SafeTensors conversion for `mimo2`.
+  those), audio input (its tokens render only as template placeholders), and Hugging Face/SafeTensors conversion for `mimo2`.
 - **Open probes**: long-context sliding-window boundary parity against other
   engines (distance 128 vs 127; HF semantics implemented, `swa_prev` configurable);
   rope theta 1e7 vs the older 5e6 upstream config default; NextN/MTP drafting

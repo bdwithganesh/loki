@@ -10,7 +10,7 @@ routing/selection steps on the CPU) and is documented in
 [`QWEN4EXP_GPU.md`](QWEN4EXP_GPU.md); `--device cpu` preserves this CPU path
 bit-identically. CPU speculative decoding (prompt-lookup / draft GGUF) is supported;
 MTP/next-token block-40 drafting/execution, partial per-layer offload, paged KV, slot
-snapshots, and vision are still deferred; the loader rejects those options explicitly
+and snapshots are still deferred; the loader rejects those options explicitly
 instead of silently ignoring them. See [`SPECULATION.md`](SPECULATION.md).
 
 ## Geometry and schedule
@@ -313,7 +313,7 @@ in [`QWEN4EXP_GPU.md`](QWEN4EXP_GPU.md).
 - MTP/nextn block 40 is parsed and validated but not executed; CPU speculative decoding
   (prompt-lookup / draft GGUF) is supported while the GPU hybrid runner falls back to
   standard decode.
-- Vision/mmproj input and image tokens are ignored (vision is deferred).
+- Image input needs `--mmproj`; see [VISION.md](VISION.md).
 - Paged KV, slot snapshots/persistent prompt caches and int8 KV are not implemented for this
   architecture; the runners use an in-memory f32 KV cache.
 - Sparse indexer selection beyond the 2048-token dense-equivalent range is covered by unit

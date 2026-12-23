@@ -291,28 +291,45 @@ fn tiny_tower_matches_transformers_reference_projection() {
     );
 }
 
-/// A tiny Qwen4 or GLM-5 `mmproj`, the same as in `scripts/vision_reference.py`.
+/// A tiny `mmproj`, the same as in `scripts/vision_reference.py`.
 fn tiny_reference_mmproj(projector: &str) -> GgufFile {
     let (hidden, inner, patch, text, proj, table) = (16, 24, 4, 12, 10, 5);
-    let glm = projector == "glm5v";
+    let (glm, mimo) = (projector == "glm5v", projector == "mimovl");
+    let muse = projector == "muse-glimmer";
+    let layers = [2, 3, 5][usize::from(mimo) + 2 * usize::from(muse)];
     let mut tensors: Vec<(String, Vec<usize>)> = Vec::new();
     let mut add = |name: String, dims: &[usize]| tensors.push((name, dims.to_vec()));
     add("v.patch_embd.weight".into(), &[patch, patch, 3, hidden]);
     add("v.patch_embd.weight.1".into(), &[patch, patch, 3, hidden]);
-    add("v.patch_embd.bias".into(), &[hidden]);
+    if !mimo && !muse {
+        add("v.patch_embd.bias".into(), &[hidden]);
+    }
     let mut norms = vec!["v.post_ln".to_string()];
     let mut linears = Vec::new();
-    for layer in 0..2 {
+    for layer in 0..layers {
         let name = |part: &str| format!("v.blk.{layer}.{part}");
         norms.extend([name("ln1"), name("ln2")]);
-        linears.push((name("attn_qkv"), hidden, 3 * hidden));
-        linears.push((name("attn_out"), hidden, hidden));
+        // MiMo has 4 heads of queries and 2 of keys and values, of 8 values.
+        let queries = if mimo { 32 } else { hidden };
+        if muse {
+            for part in ["attn_q", "attn_k", "attn_v"] {
+                linears.push((name(part), hidden, hidden));
+            }
+        } else {
+            linears.push((name("attn_qkv"), hidden, if mimo { 64 } else { 3 * hidden }));
+        }
+        linears.push((name("attn_out"), queries, hidden));
         linears.push((name("ffn_up"), hidden, inner));
         linears.push((name("ffn_down"), inner, hidden));
-        if glm {
+        if glm || mimo {
             linears.push((name("ffn_gate"), hidden, inner));
+        }
+        if glm {
             add(name("attn_q_norm.weight"), &[hidden / 2]);
             add(name("attn_k_norm.weight"), &[hidden / 2]);
+        }
+        if mimo && layer > 0 {
+            add(name("attn_sinks"), &[4]);
         }
     }
     if glm {
@@ -324,6 +341,17 @@ fn tiny_reference_mmproj(projector: &str) -> GgufFile {
         add("mm.up.weight".into(), &[text, proj]);
         add("mm.gate.weight".into(), &[text, proj]);
         add("mm.down.weight".into(), &[proj, text]);
+    } else if mimo {
+        add("mm.0.weight".into(), &[4 * hidden, proj]);
+        add("mm.2.weight".into(), &[proj, text]);
+        // The audio tower of the same file is not used.
+        add("a.blk.0.ln1.weight".into(), &[hidden]);
+    } else if muse {
+        norms.push("v.pre_ln".into());
+        add("v.position_embd.weight".into(), &[hidden, 3 * 3]);
+        add("mm.0.weight".into(), &[4 * hidden, proj]);
+        add("mm.1.weight".into(), &[proj, proj]);
+        add("mm.2.weight".into(), &[proj, text]);
     } else {
         add("v.position_embd.weight".into(), &[hidden, table * table]);
         linears.push(("mm.0".into(), 4 * hidden, proj));
@@ -331,7 +359,7 @@ fn tiny_reference_mmproj(projector: &str) -> GgufFile {
     }
     for norm in norms {
         add(format!("{norm}.weight"), &[hidden]);
-        if !glm {
+        if !glm && !mimo {
             add(format!("{norm}.bias"), &[hidden]);
         }
     }
@@ -343,14 +371,19 @@ fn tiny_reference_mmproj(projector: &str) -> GgufFile {
     let mut b = GgufBuilder::new();
     b.add_metadata("general.architecture", Value::String("clip".into()));
     b.add_metadata("general.type", Value::String("mmproj".into()));
-    b.add_metadata("clip.projector_type", Value::String(projector.into()));
+    let key = if mimo || muse {
+        "clip.vision.projector_type"
+    } else {
+        "clip.projector_type"
+    };
+    b.add_metadata(key, Value::String(projector.into()));
     for (key, value) in [
         ("image_size", table * patch),
         ("patch_size", patch),
         ("embedding_length", hidden),
         ("feed_forward_length", inner),
-        ("block_count", 2),
-        ("attention.head_count", 2),
+        ("block_count", layers),
+        ("attention.head_count", if mimo { 4 } else { 2 }),
         ("projection_dim", text),
         ("spatial_merge_size", 2),
     ] {
@@ -359,6 +392,19 @@ fn tiny_reference_mmproj(projector: &str) -> GgufFile {
     b.add_metadata("clip.vision.attention.layer_norm_epsilon", Value::F32(1e-5));
     if glm {
         b.add_metadata("clip.vision.swiglu_clamp", Value::F32(0.25));
+    }
+    if mimo {
+        b.add_metadata("clip.has_audio_encoder", Value::Bool(true));
+        b.add_metadata("clip.vision.attention.head_count_kv", Value::U64(2));
+        b.add_metadata("clip.vision.window_size", Value::U64(5));
+        let modes = [-1, 0, 1].map(Value::I32).to_vec();
+        b.add_metadata(
+            "clip.vision.wa_pattern_mode",
+            Value::Array {
+                ty: 5,
+                values: modes,
+            },
+        );
     }
     for (name, dims) in tensors {
         let values = gen_values(&name, &dims);
@@ -370,11 +416,11 @@ fn tiny_reference_mmproj(projector: &str) -> GgufFile {
 }
 
 #[test]
-fn tiny_qwen_and_glm_towers_match_the_float64_reference() {
+fn tiny_towers_match_the_float64_reference() {
     let text = std::fs::read_to_string(data_path("vision_tiny_reference.json")).unwrap();
     let golden: JsonValue = serde_json::from_str(&text).unwrap();
     let pixels = gen_pixels("pixels", 4 * 6 * 3 * 2 * 4 * 4);
-    for projector in ["qwen3vl_merger", "glm5v"] {
+    for projector in ["qwen3vl_merger", "glm5v", "mimovl", "muse-glimmer"] {
         let gguf = tiny_reference_mmproj(projector);
         let (cfg, layout) = MmprojConfig::from_gguf(&gguf).unwrap();
         let tower = VisionTower::from_parts(gguf, cfg, layout).unwrap();
@@ -384,10 +430,7 @@ fn tiny_qwen_and_glm_towers_match_the_float64_reference() {
         let largest = expected.iter().fold(0f32, |m, v| m.max(v.abs()));
         for (i, (got, want)) in rows.iter().zip(&expected).enumerate() {
             let off = (got - want).abs();
-            assert!(
-                off <= 2e-5 * largest.max(1.0),
-                "{projector} {i}: {got} {want}"
-            );
+            assert!(off <= 2e-5 * largest, "{projector} {i}: {got} {want}");
         }
     }
 }

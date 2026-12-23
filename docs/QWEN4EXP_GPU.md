@@ -168,7 +168,8 @@ min(context, 8192) fits easily). `Qwen4ExpGpuLayout` reports
   cache (`--prompt-cache-dir`), separate draft models, speculative decoding on the
   CPU, `--moe-expert-format` / `--moe-fast-path` flags, non-default
   `--gpu-weights` (raw Q8_0/Q4_K/Q5_K/Q6_K/F32 weights are executed directly),
-  snapshots. The CPU runner skips nextn block 40; vision is deferred.
+  snapshots. The CPU runner skips nextn block 40; image input is described in
+  [VISION.md](VISION.md).
 - `loki-cli` no longer lists `qwen4exp` in the CPU-only explicit `--gpu-layers`
   guard; after merging the `mimo2` GPU work the guard rejects only
   `minimaxm31_sakura`, `glm5-next`, `muse-glimmer` and `deepseek_v41`, and accepts
@@ -429,6 +430,6 @@ runs; expect variation with GPU clocks and with other processes sharing the GPU.
 - **Partial layer offload**: `--gpu-layers N` with `1 <= N < 40` is still
   rejected; only full-stack hybrid or CPU is supported.
 - **Deferred features unchanged**: MTP/nextn block 40 execution/drafting, paged KV,
-  slot snapshots/persistent prompt caches, int8 KV, vision, and MTP-generated drafts
+  slot snapshots/persistent prompt caches, int8 KV, and MTP-generated drafts
   are not implemented for this architecture. CPU speculative decoding is supported;
   the GPU hybrid runner falls back to standard decode.

@@ -7,6 +7,9 @@
 //! Real-checkpoint tests run only when the `LOKI_MUSE_GLIMMER_MODEL`
 //! environment variable names a GGUF file; no workstation path is committed.
 
+mod image_rows;
+use image_rows::assert_image_rows_act_like_token;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -2916,4 +2919,26 @@ fn muse_gpu_adapter_speculative_falls_back_to_standard_decode() {
         out.stats.speculative_rounds, 0,
         "GPU adapter without speculative verification must run standard decode"
     );
+}
+
+#[test]
+fn image_rows_take_the_place_of_token_embeddings() {
+    let spec = TinySpec::main();
+    let gguf = Arc::new(tiny_gguf(&spec));
+    let prompt = [3, 5, 7, 7, 11, 2];
+    let mut cpu = tiny_runner(&spec, 32);
+    assert_image_rows_act_like_token!(cpu, gguf, &prompt, 13);
+    #[cfg(feature = "gpu")]
+    {
+        let cfg = MuseGlimmerConfig::from_gguf(&gguf).unwrap();
+        let gpu = MuseGlimmerGpuRunner::new(Arc::clone(&gguf), cfg.clone(), 32, spec.n_layer, None);
+        let mut gpu = match gpu {
+            Ok(gpu) => gpu,
+            Err(e) if is_gpu_unavailable(&e) => return eprintln!("skipping the GPU part: {e}"),
+            Err(e) => panic!("{e}"),
+        };
+        assert_image_rows_act_like_token!(gpu, gguf, &prompt, 13);
+        let mut hybrid = MuseGlimmerHybridRunner::new(Arc::clone(&gguf), cfg, 32, 2, None).unwrap();
+        assert_image_rows_act_like_token!(hybrid, gguf, &prompt, 13);
+    }
 }

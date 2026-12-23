@@ -3,6 +3,9 @@
 //! `tests/fixtures/glm5_next/gen_tiny_oracle.py` using the reference
 //! transformers `Glm5NextTextModel` in float32.
 
+mod image_rows;
+use image_rows::assert_image_rows_act_like_token;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -1885,4 +1888,31 @@ fn glm5_verify_batch_matches_sequential_rows_and_rewinds() {
         small.verify_batch(&[1, 2, 3], 0),
         Err(EngineError::ContextLengthExceeded { .. })
     ));
+}
+
+#[test]
+fn image_rows_take_the_place_of_token_embeddings() {
+    let oracle: serde_json::Value = serde_json::from_str(TINY_ORACLE).unwrap();
+    let cfg = tiny_config(&oracle);
+    let gguf = Arc::new(build_tiny_gguf(&oracle));
+    let prompt = [3, 5, 7, 7, 11, 2];
+    let mut cpu = Glm5NextRunner::new(Arc::clone(&gguf), cfg.clone(), 16).unwrap();
+    assert_image_rows_act_like_token!(cpu, gguf, &prompt, 13);
+    #[cfg(feature = "gpu")]
+    {
+        use loki_engine::glm5_next::gpu::{
+            Glm5NextGpuOptions, Glm5NextGpuRunner, Glm5NextGpuShared, Glm5NextHybridRunner,
+        };
+        if !loki_engine::glm5_next::gpu::gpu_available() {
+            return eprintln!("skipping the GPU part: no GPU adapter");
+        }
+        let shared = |layers| {
+            let options = Glm5NextGpuOptions::default();
+            Glm5NextGpuShared::new(Arc::clone(&gguf), cfg.clone(), 16, 1, layers, options).unwrap()
+        };
+        let mut gpu = Glm5NextGpuRunner::from_shared(shared(4), 16).unwrap();
+        assert_image_rows_act_like_token!(gpu, gguf, &prompt, 13);
+        let mut hybrid = Glm5NextHybridRunner::new(shared(2), 16).unwrap();
+        assert_image_rows_act_like_token!(hybrid, gguf, &prompt, 13);
+    }
 }

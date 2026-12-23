@@ -12,6 +12,7 @@ use crate::mimo2::ops::{
     swiglu,
 };
 use crate::mimo2::state::SlotState;
+use crate::prompt_images::PromptImages;
 use crate::EngineError;
 
 fn mv(
@@ -233,6 +234,8 @@ pub struct Mimo2Runner {
     weights: RunnerWeights,
     inv_freq_full: Vec<f32>,
     inv_freq_swa: Vec<f32>,
+    /// Image rows of the current prompt.
+    images: PromptImages,
 }
 
 impl Mimo2Runner {
@@ -263,6 +266,7 @@ impl Mimo2Runner {
             weights,
             inv_freq_full,
             inv_freq_swa,
+            images: PromptImages::default(),
         })
     }
 
@@ -270,6 +274,7 @@ impl Mimo2Runner {
         self.state.reset();
         self.pos = 0;
         self.tokens.clear();
+        self.images = PromptImages::default();
     }
 
     /// Rewind to a previous position by replaying the retained token prefix.
@@ -300,7 +305,10 @@ impl Mimo2Runner {
                 ))
             })?
             .to_vec();
+        let mut images = std::mem::take(&mut self.images);
+        images.truncate(pos);
         self.reset();
+        self.images = images;
         for (i, &token) in prefix.iter().enumerate() {
             if let Err(error) = self.forward_inner(token, i, false) {
                 self.reset();
@@ -381,6 +389,23 @@ impl Mimo2Runner {
         }
         self.forward_inner(token, pos, true)?;
         Ok(&self.logits)
+    }
+
+    /// Start a prompt whose image tokens take `embeds` for their embeddings.
+    pub fn prefill_with_images(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        need_last_logits: bool,
+        embeds: &[(usize, &[f32])],
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        if start_pos != 0 || self.pos != 0 {
+            return Err(EngineError::Inference(
+                "mimo2 images need a prompt that starts at position 0".into(),
+            ));
+        }
+        self.images = PromptImages::new(embeds, &[], self.cfg.n_embd)?;
+        self.prefill_batch(tokens, start_pos, need_last_logits)
     }
 
     pub fn prefill_batch(
@@ -510,6 +535,9 @@ impl Mimo2Runner {
                 .get(start..start + view.row_bytes)
                 .ok_or_else(|| EngineError::Inference("embedding row out of range".into()))?;
             dequantize_row(view.ty, row, &mut h)?;
+        }
+        if let Some(row) = self.images.row(pos) {
+            h.copy_from_slice(row);
         }
         self.forward_layers(h, token, pos, 0, need_logits)
     }

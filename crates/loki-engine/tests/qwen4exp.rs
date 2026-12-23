@@ -2533,3 +2533,66 @@ fn qwen4exp_verify_batch_matches_sequential_rows_and_rewinds() {
         Err(EngineError::ContextLengthExceeded { .. })
     ));
 }
+
+#[cfg(feature = "gpu")]
+#[test]
+fn image_rows_and_positions_match_between_cpu_and_gpu() {
+    use loki_engine::qwen4exp::{Qwen4ExpGpuRunner, Qwen4ExpGpuShared};
+    if !gpu_available() {
+        return eprintln!("skipping: no GPU adapter");
+    }
+    let gguf = Arc::new(tiny_gguf());
+    let cfg = tiny_config();
+    let mut cpu = Qwen4ExpRunner::new(Arc::clone(&gguf), cfg.clone(), 16).unwrap();
+    let shared =
+        Qwen4ExpGpuShared::new(Arc::clone(&gguf), cfg.clone(), 16, 1, None, Some(1), false)
+            .unwrap();
+    let mut gpu = Qwen4ExpGpuRunner::from_shared(shared, 16).unwrap();
+    // One text token, an image of 2 x 2 tokens, two text tokens.
+    let prompt = [1, 2, 2, 2, 2, 3, 4];
+    let positions = [
+        [0; 3],
+        [1, 1, 1],
+        [1, 1, 2],
+        [1, 2, 1],
+        [1, 2, 2],
+        [3; 3],
+        [4; 3],
+    ];
+    let row = |seed: usize| -> Vec<f32> {
+        let at = |i: usize| ((i * 7 + seed * 13) % 17) as f32 / 17.0 - 0.5;
+        (0..cfg.n_embd).map(at).collect()
+    };
+    let rows: Vec<Vec<f32>> = (1..5).map(row).collect();
+    let rows: Vec<(usize, &[f32])> = (1..5).zip(rows.iter().map(Vec::as_slice)).collect();
+    let far = |a: &[f32], b: &[f32]| {
+        let off = a.iter().zip(b).map(|(a, b)| (a - b).abs());
+        off.fold(0f32, f32::max)
+    };
+    let plain = cpu.prefill_batch(&prompt, 0, true).unwrap().unwrap();
+    cpu.reset();
+    let flat: Vec<[u32; 3]> = (0..7).map(|i| [i; 3]).collect();
+    let flat = cpu
+        .prefill_with_images(&prompt, 0, true, &rows, &flat)
+        .unwrap()
+        .unwrap();
+    cpu.reset();
+    let want = cpu
+        .prefill_with_images(&prompt, 0, true, &rows, &positions)
+        .unwrap()
+        .unwrap();
+    assert!(far(&want, &plain) > 1e-2, "rows must matter");
+    assert!(far(&want, &flat) > 1e-4, "positions must matter");
+    let got = gpu
+        .prefill_with_images(&prompt, 0, true, &rows, &positions)
+        .unwrap()
+        .unwrap();
+    assert!(far(&got, &want) < 2e-3, "{}", far(&got, &want));
+    let want = cpu.forward_token(5, 7).unwrap().to_vec();
+    let got = gpu.forward_token(5, 7).unwrap().to_vec();
+    assert!(far(&got, &want) < 2e-3, "{}", far(&got, &want));
+    gpu.rewind(6).unwrap();
+    gpu.forward_token(4, 6).unwrap();
+    let got = gpu.forward_token(5, 7).unwrap().to_vec();
+    assert!(far(&got, &want) < 2e-3, "{}", far(&got, &want));
+}

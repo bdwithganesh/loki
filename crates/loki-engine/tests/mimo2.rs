@@ -5,6 +5,9 @@
 //! complete 151,608,437,152-byte GGUF checkpoint; otherwise they print a skip
 //! line and return so the default workspace test run stays self-contained.
 
+mod image_rows;
+use image_rows::assert_image_rows_act_like_token;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -3463,4 +3466,46 @@ fn mimo2_verify_batch_matches_sequential_and_rewinds() {
         small.verify_batch(&[1, 2, 3], 0),
         Err(EngineError::ContextLengthExceeded { .. })
     ));
+}
+
+#[test]
+fn image_rows_take_the_place_of_token_embeddings() {
+    let cfg = quant_config(256);
+    let gguf = Arc::new(quant_gguf(&quant_tensors(256)));
+    let prompt = [3, 7, 11, 11, 17, 19, 23];
+    let mut cpu = Mimo2Runner::new(Arc::clone(&gguf), cfg.clone(), 32).unwrap();
+    assert_image_rows_act_like_token!(cpu, gguf, &prompt, 29);
+    #[cfg(feature = "gpu")]
+    {
+        use loki_engine::mimo2::{Mimo2GpuOptions, Mimo2GpuRunner, Mimo2HybridRunner};
+        // A chunk of one token at a time, of a part of the prompt, and of all of it.
+        for chunk in [1, 3, 16] {
+            let options = || Mimo2GpuOptions {
+                prefill_chunk: Some(chunk),
+                host_expert_cache_mib: Some(0),
+                ..Mimo2GpuOptions::default()
+            };
+            let layers = cfg.text_layers;
+            let gpu = Mimo2GpuRunner::new_with_options(
+                Arc::clone(&gguf),
+                cfg.clone(),
+                32,
+                layers,
+                options(),
+            );
+            let Some(mut gpu) = skip_gpu_error(gpu, "image_rows") else {
+                return;
+            };
+            assert_image_rows_act_like_token!(gpu, gguf, &prompt, 29);
+            let mut hybrid = Mimo2HybridRunner::new_with_options(
+                Arc::clone(&gguf),
+                cfg.clone(),
+                32,
+                1,
+                options(),
+            )
+            .unwrap();
+            assert_image_rows_act_like_token!(hybrid, gguf, &prompt, 29);
+        }
+    }
 }

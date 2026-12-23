@@ -12,6 +12,7 @@ use crate::muse_glimmer::ops::{
     sigmoid_mul_inplace, softcap_logits, swiglu_inplace, window_start,
 };
 use crate::muse_glimmer::state::SlotState;
+use crate::prompt_images::PromptImages;
 use crate::qwen4exp::ops::{rms_norm, softmax_inplace};
 use crate::EngineError;
 
@@ -127,6 +128,8 @@ pub struct MuseGlimmerRunner {
     inv_freq: Vec<f32>,
     weights: RunnerWeights,
     scratch: Scratch,
+    /// Image rows of the current prompt.
+    images: PromptImages,
 }
 
 impl MuseGlimmerRunner {
@@ -174,11 +177,13 @@ impl MuseGlimmerRunner {
             inv_freq,
             weights,
             scratch,
+            images: PromptImages::default(),
         })
     }
 
     pub fn reset(&mut self) {
         self.state.reset();
+        self.images = PromptImages::default();
     }
 
     /// Check whether a rewind to `pos` is accepted without mutating state.
@@ -190,7 +195,9 @@ impl MuseGlimmerRunner {
     /// positions; sliding layers refuse rewinds older than their retained ring
     /// (`UnsupportedFeature`). On error the position is unchanged.
     pub fn rewind(&mut self, pos: usize) -> Result<(), EngineError> {
-        self.state.rewind(pos)
+        self.state.rewind(pos)?;
+        self.images.truncate(pos);
+        Ok(())
     }
 
     pub fn position(&self) -> usize {
@@ -238,6 +245,23 @@ impl MuseGlimmerRunner {
         }
         self.forward_inner(token, pos, true)?;
         Ok(&self.logits)
+    }
+
+    /// Start a prompt whose image tokens take `embeds` for their embeddings.
+    pub fn prefill_with_images(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        need_last_logits: bool,
+        embeds: &[(usize, &[f32])],
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        if start_pos != 0 || self.state.pos != 0 {
+            return Err(EngineError::Inference(
+                "muse-glimmer images need a prompt that starts at position 0".into(),
+            ));
+        }
+        self.images = PromptImages::new(embeds, &[], self.cfg.n_embd)?;
+        self.prefill_batch(tokens, start_pos, need_last_logits)
     }
 
     pub fn prefill_batch(
@@ -370,7 +394,8 @@ impl MuseGlimmerRunner {
                 self.cfg.n_embd
             )));
         }
-        rms_norm_none(&embed, self.cfg.rms_eps, &mut self.scratch.x);
+        let embed = self.images.row(pos).unwrap_or(&embed);
+        rms_norm_none(embed, self.cfg.rms_eps, &mut self.scratch.x);
         self.run_layers_from_x(pos, need_logits)?;
         Ok(())
     }

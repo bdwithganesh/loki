@@ -37,6 +37,7 @@ use crate::mimo2::{
     MAX_MIMO2_PREFILL_CHUNK,
 };
 use crate::planner::{budget_bytes_from_mib, DEFAULT_VRAM_BUDGET_MIB, MIB, VRAM_HEADROOM_PERCENT};
+use crate::prompt_images::PromptImages;
 use crate::EngineError;
 
 fn gpu_err(msg: impl Into<String>) -> EngineError {
@@ -4071,6 +4072,7 @@ impl Mimo2GpuShared {
             capacity: self.capacity,
             layers: self.layers,
             logits: vec![0.0f32; self.cfg.n_vocab],
+            images: PromptImages::default(),
         })
     }
 }
@@ -4106,6 +4108,8 @@ pub struct Mimo2GpuRunner {
     capacity: usize,
     layers: usize,
     logits: Vec<f32>,
+    /// Image rows of the current prompt.
+    images: PromptImages,
 }
 
 impl Mimo2GpuRunner {
@@ -4174,6 +4178,7 @@ impl Mimo2GpuRunner {
     pub fn reset(&mut self) {
         self.pos = 0;
         self.tokens.clear();
+        self.images = PromptImages::default();
     }
 
     pub fn rewind(&mut self, pos: usize) -> Result<(), EngineError> {
@@ -4199,7 +4204,10 @@ impl Mimo2GpuRunner {
                 ))
             })?
             .to_vec();
+        let mut images = std::mem::take(&mut self.images);
+        images.truncate(pos);
         self.reset();
+        self.images = images;
         for (i, &token) in prefix.iter().enumerate() {
             if let Err(error) = self.forward_gpu_inner(token, i, false) {
                 self.reset();
@@ -4279,6 +4287,23 @@ impl Mimo2GpuRunner {
         }
         self.forward_gpu_inner(token, pos, true)?;
         Ok(&self.logits)
+    }
+
+    /// Start a prompt whose image tokens take `embeds` for their embeddings.
+    pub fn prefill_with_images(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        need_last_logits: bool,
+        embeds: &[(usize, &[f32])],
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        if start_pos != 0 || self.pos != 0 {
+            return Err(EngineError::Inference(
+                "mimo2 images need a prompt that starts at position 0".into(),
+            ));
+        }
+        self.images = PromptImages::new(embeds, &[], self.shared.cfg.n_embd)?;
+        self.prefill_batch(tokens, start_pos, need_last_logits)
     }
 
     pub fn prefill_batch(
@@ -4465,6 +4490,13 @@ impl Mimo2GpuRunner {
                 pass.dispatch_workgroups((cfg.n_embd as u32).div_ceil(256), len as u32, 1);
             }
             queue.submit(Some(encoder.finish()));
+        }
+        // These writes take effect after the embedding pass.
+        for i in 0..len {
+            if let Some(row) = self.images.row(start_pos + i) {
+                let at = batch.layout.h as usize + i * cfg.n_embd;
+                queue.write_buffer(&batch.act, at as u64 * 4, bytemuck::cast_slice(row));
+            }
         }
 
         for layer in 0..self.layers {
@@ -4932,21 +4964,29 @@ impl Mimo2GpuRunner {
         let _awake = shared.awake.as_ref().map(GpuKeepAwake::hold);
         exec.cpu_experts.clear();
 
-        // Embedding.
-        write_param(
-            queue,
-            &shared.embed.param,
-            &EmbedParams {
-                token,
-                out_off: act_layout.h,
-                hidden: cfg.n_embd as u32,
-                _p0: 0,
-            },
-        );
+        // Embedding, or the row of an image token.
+        let image_row = self.images.row(pos);
+        match image_row {
+            Some(row) => queue.write_buffer(
+                &shared.act,
+                u64::from(act_layout.h) * 4,
+                bytemuck::cast_slice(row),
+            ),
+            None => write_param(
+                queue,
+                &shared.embed.param,
+                &EmbedParams {
+                    token,
+                    out_off: act_layout.h,
+                    hidden: cfg.n_embd as u32,
+                    _p0: 0,
+                },
+            ),
+        }
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("mimo2-gpu-token"),
         });
-        {
+        if image_row.is_none() {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("mimo2-embed-pass"),
                 timestamp_writes: None,
@@ -6244,7 +6284,10 @@ impl Mimo2HybridRunner {
                 ))
             })?
             .to_vec();
+        let mut images = std::mem::take(&mut self.gpu.images);
+        images.truncate(pos);
         self.reset();
+        self.gpu.images = images;
         for (i, &token) in tokens.iter().enumerate() {
             if let Err(error) = self.forward_inner(token, i, false) {
                 self.reset();
@@ -6360,6 +6403,23 @@ impl Mimo2HybridRunner {
         }
         self.forward_inner(token, pos, true)?;
         Ok(self.cpu.logits())
+    }
+
+    /// Start a prompt whose image tokens take `embeds` for their embeddings.
+    pub fn prefill_with_images(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        need_last_logits: bool,
+        embeds: &[(usize, &[f32])],
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        if start_pos != 0 || self.position() != 0 {
+            return Err(EngineError::Inference(
+                "mimo2 images need a prompt that starts at position 0".into(),
+            ));
+        }
+        self.gpu.images = PromptImages::new(embeds, &[], self.gpu.config().n_embd)?;
+        self.prefill_batch(tokens, start_pos, need_last_logits)
     }
 
     pub fn prefill_batch(

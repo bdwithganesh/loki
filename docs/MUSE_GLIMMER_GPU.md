@@ -143,7 +143,7 @@ phase/layer/context, never an uncaptured-error panic.
   (`--kv-page-dir*`), persistent prompt caches (`--prompt-cache-dir`),
   DFlash2, MoE expert-cache/format/
   fast-path flags, slot snapshots (`POST /slots/{id}?action=save|restore`),
-  vision `mmproj` extraction, and non-GGUF HF mapping. Speculative options are
+  and non-GGUF HF mapping. Speculative options are
   accepted on GPU/hybrid and fall back to standard decode (CPU implements them). `loki-cli` removed all
   GPU-capable architectures (`qwen4exp`, `mimo2`, `muse-glimmer`, `deepseek_v41`,
   `glm5-next`) from the explicit `--gpu-layers` guard; only `minimaxm31_sakura`
@@ -331,7 +331,7 @@ Honest reading / roofline:
   follow-up.
 - **Smaller budgets**: every layer that does not fit runs on the CPU and costs far more
   than on the GPU; a smaller `--ctx-size` frees KV memory for layers.
-- **Deferred features unchanged**: vision `mmproj`, DFlash2 drafting,
+- **Deferred features unchanged**: DFlash2 drafting,
   speculative verification on the GPU, paged KV, slot snapshots/persistent prompt caches,
   int8/F16 KV, HF SafeTensors/PyTorch mapping and raw CLI/engine ATEM output
   parsing (serve-side ATEM output parsing is implemented) remain

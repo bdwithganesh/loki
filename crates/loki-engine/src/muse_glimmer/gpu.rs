@@ -29,6 +29,7 @@ use crate::muse_glimmer::config::{
 use crate::muse_glimmer::ops::{rms_norm_none, rope_inv_freq, window_start};
 use crate::muse_glimmer::runner::MuseGlimmerRunner;
 use crate::planner::{budget_bytes_from_mib, MIB};
+use crate::prompt_images::PromptImages;
 use crate::EngineError;
 
 fn gpu_err(msg: impl Into<String>) -> EngineError {
@@ -1782,6 +1783,7 @@ impl MuseGlimmerGpuShared {
                 uniform_data: Vec::new(),
                 readback,
                 logits: vec![0.0f32; self.cfg.n_vocab],
+                images: PromptImages::default(),
                 rms_bg,
                 qk_bg,
                 rope_bg,
@@ -2071,6 +2073,8 @@ pub struct MuseGlimmerGpuRunner {
     layer_gemv: Vec<Vec<wgpu::BindGroup>>,
     layer_kv: Vec<(wgpu::BindGroup, wgpu::BindGroup)>,
     head_bg: Option<wgpu::BindGroup>,
+    /// Image rows of the current prompt.
+    images: PromptImages,
 }
 
 impl MuseGlimmerGpuRunner {
@@ -2100,6 +2104,7 @@ impl MuseGlimmerGpuRunner {
     pub fn reset(&mut self) {
         self.pos = 0;
         self.high_water = 0;
+        self.images = PromptImages::default();
     }
 
     pub(crate) fn check_rewind(&self, pos: usize) -> Result<(), EngineError> {
@@ -2136,6 +2141,7 @@ impl MuseGlimmerGpuRunner {
             self.reset();
             return Ok(());
         }
+        self.images.truncate(pos);
         self.pos = pos;
         Ok(())
     }
@@ -2193,6 +2199,23 @@ impl MuseGlimmerGpuRunner {
         }
         self.run_forward(token, pos, true)?;
         Ok(&self.logits)
+    }
+
+    /// Start a prompt whose image tokens take `embeds` for their embeddings.
+    pub fn prefill_with_images(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        need_last_logits: bool,
+        embeds: &[(usize, &[f32])],
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        if start_pos != 0 || self.pos != 0 {
+            return Err(EngineError::Inference(
+                "muse-glimmer images need a prompt that starts at position 0".into(),
+            ));
+        }
+        self.images = PromptImages::new(embeds, &[], self.shared.cfg.n_embd)?;
+        self.prefill_batch(tokens, start_pos, need_last_logits)
     }
 
     pub fn prefill_batch(
@@ -2293,7 +2316,8 @@ impl MuseGlimmerGpuRunner {
             )));
         }
         let mut x0 = vec![0.0f32; cfg.n_embd];
-        rms_norm_none(&embed, cfg.rms_eps, &mut x0);
+        let embed = self.images.row(pos).unwrap_or(&embed);
+        rms_norm_none(embed, cfg.rms_eps, &mut x0);
         let data = std::mem::take(&mut self.uniform_data);
         let mut writer = ParamWriter::new(data, self.uniform_stride, self.uniform_slots);
         let hidden = cfg.n_embd;
@@ -2879,6 +2903,23 @@ impl MuseGlimmerHybridRunner {
         }
         self.forward_inner(token, pos, true)?;
         Ok(self.cpu.logits())
+    }
+
+    /// Start a prompt whose image tokens take `embeds` for their embeddings.
+    pub fn prefill_with_images(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        need_last_logits: bool,
+        embeds: &[(usize, &[f32])],
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        if start_pos != 0 || self.position() != 0 {
+            return Err(EngineError::Inference(
+                "muse-glimmer images need a prompt that starts at position 0".into(),
+            ));
+        }
+        self.gpu.images = PromptImages::new(embeds, &[], self.gpu.config().n_embd)?;
+        self.prefill_batch(tokens, start_pos, need_last_logits)
     }
 
     pub fn prefill_batch(

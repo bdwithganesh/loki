@@ -118,7 +118,7 @@ VRAM and 96 GB RAM.
 - Deferred on both paths: `--kv-type int8` (runner reports `kv_type = "f32"`),
   paged KV (`--kv-page-dir*`), persistent prompt caches, snapshots,
   MTP block 45 execution, non-default `--gpu-weights`, packed
-  expert formats, GPU+disk expert packs and vision. CPU speculative decoding is
+  expert formats and GPU+disk expert packs. CPU speculative decoding is
   supported; GPU/hybrid accepts speculative options and falls back to standard decode.
   The CPU path keeps rejecting
   all GPU/expert-cache/VRAM options. `loki info`/`tokenize` keep using the CPU
@@ -308,7 +308,8 @@ controlled benchmark.
   testing/smaller GPUs.
 - **Deferred**: MTP block 45 execution/drafting, paged KV,
   slot snapshots/persistent prompt caches, int8/f16 KV selection, packed GPU
-  weight/expert formats, on-disk expert packs for GPU streaming, and vision.
+  weight/expert formats, and on-disk expert packs for GPU streaming. Image input is
+  described in [VISION.md](VISION.md).
   CPU speculative decoding is supported; GPU/hybrid falls back to standard decode.
 
 ## Verification (this pass)

@@ -8,16 +8,19 @@
 //! - `minimax_m3` (MiniMax-M3.1-Flash)
 //! - `qwen3vl_merger` (Qwen4)
 //! - `glm5v` (GLM-5.3-Flash)
+//! - `mimovl` (MiMo-V2.6-Flash)
+//! - `muse-glimmer` (Muse-Glimmer 1.5)
 //!
 //! Other projectors are rejected with a clear error.
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
 use loki_formats::{
-    decode_image, preprocess_image, MmprojConfig, MmprojTensorLayout, PreparedImage, VisionError,
-    VisionProjector, VisionSummary,
+    decode_image, preprocess_image, MmprojConfig, MmprojTensorLayout, PreparedImage,
+    VisionAttention, VisionError, VisionProjector, VisionSummary,
 };
 use loki_gguf::quant::dequantize_row;
 use loki_gguf::GgufFile;
@@ -88,18 +91,21 @@ fn add_in_place(values: &mut [f32], other: &[f32]) {
     }
 }
 
-/// LayerNorm, or RMSNorm where the tower has no bias.
+/// LayerNorm, or RMSNorm without `center`: towers that use it have no bias.
 struct Norm {
     weight: Vec<f32>,
     bias: Option<Vec<f32>>,
+    center: bool,
     eps: f32,
 }
 
 impl Norm {
     fn load(gguf: &GgufFile, name: &str, eps: f32) -> Result<Self, EngineError> {
+        let bias = optional_vector(gguf, &format!("{name}.bias"))?;
         Ok(Self {
             weight: gguf.tensor_f32(&format!("{name}.weight"))?,
-            bias: optional_vector(gguf, &format!("{name}.bias"))?,
+            center: bias.is_some(),
+            bias,
             eps,
         })
     }
@@ -108,9 +114,10 @@ impl Norm {
     fn apply(&self, x: &mut [f32]) {
         x.par_chunks_exact_mut(self.weight.len()).for_each(|row| {
             let n = row.len() as f32;
-            let mean = match self.bias {
-                Some(_) => row.iter().sum::<f32>() / n,
-                None => 0.0,
+            let mean = if self.center {
+                row.iter().sum::<f32>() / n
+            } else {
+                0.0
             };
             let variance = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
             let inv = 1.0 / (variance + self.eps).sqrt();
@@ -264,21 +271,21 @@ enum Qkv {
 }
 
 impl Qkv {
-    fn apply(&self, pass: &Pass, x: &[f32]) -> Result<[Vec<f32>; 3], EngineError> {
+    /// `kv` is the width of the keys and of the values.
+    fn apply(&self, pass: &Pass, x: &[f32], kv: usize) -> Result<[Vec<f32>; 3], EngineError> {
         match self {
             Qkv::Split([q, k, v]) => Ok([q.apply(pass, x)?, k.apply(pass, x)?, v.apply(pass, x)?]),
             Qkv::Fused(qkv) => {
                 let all = qkv.apply(pass, x)?;
-                let part = qkv.rows / 3;
-                let parts = [0, 1, 2].map(|i| {
-                    let mut out = pass.take(all.len() / 3);
-                    out.par_chunks_exact_mut(part)
+                let queries = qkv.rows - 2 * kv;
+                let part = |from: usize, width: usize| {
+                    let mut out = pass.take(all.len() / qkv.rows * width);
+                    out.par_chunks_exact_mut(width)
                         .zip(all.par_chunks_exact(qkv.rows))
-                        .for_each(|(out, row)| {
-                            out.copy_from_slice(&row[i * part..(i + 1) * part]);
-                        });
+                        .for_each(|(out, row)| out.copy_from_slice(&row[from..from + width]));
                     out
-                });
+                };
+                let parts = [part(0, queries), part(queries, kv), part(queries + kv, kv)];
                 pass.give(all);
                 Ok(parts)
             }
@@ -294,6 +301,9 @@ struct Block {
     out: Linear,
     ln2: Norm,
     ffn: FeedForward,
+    attention: VisionAttention,
+    /// Score of a key without a value, per head.
+    sinks: Option<Vec<f32>>,
 }
 
 /// Rotation angles of every patch. A head starts with `groups` groups of
@@ -307,24 +317,32 @@ struct Rotary {
 
 impl Rotary {
     fn new(cfg: &MmprojConfig, coords: &[(usize, usize)]) -> Self {
-        let head_dim = cfg.head_dim();
+        let head_dim = cfg.head_dim;
+        // Position of a patch on every axis, frequencies per axis and groups.
         // MiniMax files keep the values of one axis together, and the first of
-        // its three axes is time, which is 0 in images. The other models rotate
-        // the first half of a head, rows then columns, with the second half.
-        let (axes, freqs, groups) = match cfg.projector_type {
-            VisionProjector::MinimaxM3 => (3, head_dim / 3 / 2, 3),
-            _ => (2, head_dim / 4, 1),
+        // its three axes is time, which is 0 in images. Muse rotates neighbours,
+        // counts from 1 and starts with the column. The other models rotate the
+        // first half of a head, rows then columns, with the second half.
+        type Axes = fn((usize, usize)) -> Vec<usize>;
+        let (axes, freqs, groups): (Axes, _, _) = match cfg.projector_type {
+            VisionProjector::MinimaxM3 => (|(row, col)| vec![0, row, col], head_dim / 3 / 2, 3),
+            VisionProjector::MuseGlimmer => (
+                |(row, col)| vec![col + 1, row + 1],
+                head_dim / 4,
+                head_dim / 2,
+            ),
+            _ => (|(row, col)| vec![row, col], head_dim / 4, 1),
         };
         let angles: Vec<f32> = coords
             .iter()
-            .flat_map(|&(row, col)| [0.0, row as f32, col as f32].into_iter().skip(3 - axes))
+            .flat_map(|&at| axes(at))
             .flat_map(|at| {
-                (0..freqs).map(move |i| at / cfg.rope_theta.powf(i as f32 / freqs as f32))
+                (0..freqs).map(move |i| at as f32 / cfg.rope_theta.powf(i as f32 / freqs as f32))
             })
             .collect();
         Self {
             groups,
-            pairs: axes * freqs / groups,
+            pairs: angles.len() / coords.len() / groups,
             cos: angles.iter().map(|a| a.cos()).collect(),
             sin: angles.iter().map(|a| a.sin()).collect(),
         }
@@ -358,36 +376,87 @@ impl Rotary {
 /// Queries of one head that a task handles at a time.
 const ATTENTION_QUERIES: usize = 48;
 
-/// Every patch attends to every patch.
+/// Patches in the order of an attention pattern, in which every patch attends to
+/// a range of places.
+struct Reach {
+    /// Patch at every place.
+    order: Vec<usize>,
+    /// Places that the patch at a place attends to.
+    ranges: Vec<Range<usize>>,
+}
+
+impl Reach {
+    /// `None` if every patch attends to every patch.
+    fn new(attention: VisionAttention, coords: &[(usize, usize)], merge: usize) -> Option<Self> {
+        let n = coords.len();
+        let mut order: Vec<usize> = (0..n).collect();
+        let near = |by: usize| {
+            (0..n)
+                .map(|p| p.saturating_sub(by)..(p + by + 1).min(n))
+                .collect()
+        };
+        let ranges = match attention {
+            VisionAttention::Full => return None,
+            VisionAttention::Rows(by) => near(by),
+            VisionAttention::Columns(by) => {
+                // The sort is stable, so patches of a merged token stay together.
+                order.sort_by_key(|&p| (coords[p].1 / merge, coords[p].0 / merge));
+                near(by)
+            }
+            VisionAttention::Window(side) => {
+                let window = |p: usize| (coords[p].0 / side, coords[p].1 / side);
+                order.sort_by_key(|&p| window(p));
+                let mut ranges: Vec<Range<usize>> = Vec::with_capacity(n);
+                for group in order.chunk_by(|&a, &b| window(a) == window(b)) {
+                    let first = ranges.len();
+                    ranges.resize(first + group.len(), first..first + group.len());
+                }
+                ranges
+            }
+        };
+        let limited = ranges.iter().any(|range| *range != (0..n));
+        limited.then_some(Self { order, ranges })
+    }
+}
+
+/// Heads of queries, heads of keys and values, and their size.
+#[derive(Clone, Copy)]
+struct Heads {
+    queries: usize,
+    kv: usize,
+    dim: usize,
+}
+
+/// Every patch attends to the patches in its `reach`, or to all.
 fn attention(
     pass: &Pass,
-    q: &[f32],
-    k: &[f32],
-    v: &[f32],
-    width: usize,
-    head_dim: usize,
+    [q, k, v]: [&[f32]; 3],
+    heads: Heads,
+    reach: Option<&Reach>,
+    sinks: Option<&[f32]>,
 ) -> Vec<f32> {
+    let dim = heads.dim;
+    let width = heads.queries * dim;
     let n = q.len() / width;
+    let patch = |place: usize| reach.map_or(place, |reach| reach.order[place]);
     // One matrix per head: queries and keys by patch, values by dimension.
     let split = |x: &[f32], by_patch: bool| {
+        let width = x.len() / n;
         let mut out = pass.take(x.len());
-        out.par_chunks_exact_mut(n * head_dim)
+        out.par_chunks_exact_mut(n * dim)
             .enumerate()
             .for_each(|(head, out)| {
-                for (p, row) in x.chunks_exact(width).enumerate() {
-                    for (d, value) in row[head * head_dim..][..head_dim].iter().enumerate() {
-                        out[if by_patch {
-                            p * head_dim + d
-                        } else {
-                            d * n + p
-                        }] = *value;
+                for p in 0..n {
+                    let row = &x[patch(p) * width + head * dim..][..dim];
+                    for (d, value) in row.iter().enumerate() {
+                        out[if by_patch { p * dim + d } else { d * n + p }] = *value;
                     }
                 }
             });
         out
     };
     let (queries, keys, values) = (split(q, true), split(k, true), split(v, false));
-    let scale = 1.0 / (head_dim as f32).sqrt();
+    let scale = 1.0 / (dim as f32).sqrt();
     let mut out = pass.take(q.len());
     let to = Output {
         ptr: out.as_mut_ptr(),
@@ -395,43 +464,81 @@ fn attention(
         input_stride: width,
     };
     let tasks_per_head = n.div_ceil(ATTENTION_QUERIES);
-    (0..width / head_dim * tasks_per_head)
+    (0..heads.queries * tasks_per_head)
         .into_par_iter()
         .for_each_init(
-            || vec![0f32; ATTENTION_QUERIES * n],
-            |scores, task| {
+            || (vec![0f32; ATTENTION_QUERIES * n], Vec::new()),
+            |(scores, near_values), task| {
                 let (head, first) = (task / tasks_per_head, task % tasks_per_head);
                 let first = first * ATTENTION_QUERIES;
                 let last = (first + ATTENTION_QUERIES).min(n);
-                let of_head = head * n * head_dim..(head + 1) * n * head_dim;
-                let queries = &queries[of_head.clone()][first * head_dim..last * head_dim];
-                let scores = &mut scores[..(last - first) * n];
+                let of_head = |head: usize| head * n * dim..(head + 1) * n * dim;
+                let kv_head = head * heads.kv / heads.queries;
+                let queries = &queries[of_head(head)][first * dim..last * dim];
+                let keys = &keys[of_head(kv_head)];
+                let mut values = &values[of_head(kv_head)];
+                // Keys that any query of this task attends to.
+                let near = match reach {
+                    None => 0..n,
+                    Some(reach) => {
+                        let ranges = &reach.ranges[first..last];
+                        let start = ranges.iter().map(|r| r.start).min().unwrap_or(0);
+                        start..ranges.iter().map(|r| r.end).max().unwrap_or(n)
+                    }
+                };
+                if near.len() < n {
+                    near_values.clear();
+                    for row in values.chunks_exact(n) {
+                        near_values.extend_from_slice(&row[near.clone()]);
+                    }
+                    values = near_values;
+                }
+                let scores = &mut scores[..(last - first) * near.len()];
                 let score = Output {
                     ptr: scores.as_mut_ptr(),
                     row_stride: 1,
-                    input_stride: n,
+                    input_stride: near.len(),
                 };
-                // SAFETY: `scores` holds `n` values per query of this task.
-                unsafe { products(&keys[of_head.clone()], queries, head_dim, score) };
-                for scores in scores.chunks_exact_mut(n) {
-                    softmax(scores, scale);
+                // SAFETY: `scores` holds a value per key and query of this task.
+                unsafe { products(&keys[near.start * dim..near.end * dim], queries, dim, score) };
+                let sink = sinks.map(|sinks| sinks[head]);
+                for (query, scores) in scores.chunks_exact_mut(near.len()).enumerate() {
+                    let allowed = match reach {
+                        None => 0..n,
+                        Some(reach) => {
+                            let range = &reach.ranges[first + query];
+                            range.start - near.start..range.end - near.start
+                        }
+                    };
+                    scores[..allowed.start].fill(0.0);
+                    scores[allowed.end..].fill(0.0);
+                    softmax(&mut scores[allowed], scale, sink);
                 }
                 // SAFETY: `out` holds `width` values per query, and every task
                 // writes the part of its head in the rows of its queries.
-                unsafe { products(&values[of_head], scores, n, to.at(head * head_dim, first)) };
+                unsafe { products(values, scores, near.len(), to.at(head * dim, first)) };
             },
         );
+    if let Some(reach) = reach {
+        let mut by_patch = pass.take(out.len());
+        for (&patch, row) in reach.order.iter().zip(out.chunks_exact(width)) {
+            by_patch[patch * width..][..width].copy_from_slice(row);
+        }
+        pass.give(std::mem::replace(&mut out, by_patch));
+    }
     for buffer in [queries, keys, values] {
         pass.give(buffer);
     }
     out
 }
 
-fn softmax(scores: &mut [f32], scale: f32) {
-    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut sum = 0.0;
+/// Softmax of `scores * scale`. A `sink` takes its share without a value.
+fn softmax(scores: &mut [f32], scale: f32, sink: Option<f32>) {
+    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max) * scale;
+    let max = max.max(sink.unwrap_or(f32::NEG_INFINITY));
+    let mut sum = sink.map_or(0.0, |sink| (sink - max).exp());
     for score in scores.iter_mut() {
-        *score = ((*score - max) * scale).exp();
+        *score = (*score * scale - max).exp();
         sum += *score;
     }
     let inv = 1.0 / sum;
@@ -455,6 +562,12 @@ enum Projector {
         post_norm: Norm,
         ffn: FeedForward,
     },
+    /// Normalize, then fuse merged patches by channel with three matrices.
+    Muse {
+        norm: Norm,
+        fuse: FeedForward,
+        out: Linear,
+    },
 }
 
 /// Vision tower bound to a mapped `mmproj` GGUF.
@@ -462,10 +575,11 @@ pub struct VisionTower {
     gguf: GgufFile,
     cfg: MmprojConfig,
     layout: MmprojTensorLayout,
-    patch_embed: [Linear; 2],
+    /// One kernel per temporal slice, or their sum.
+    patch_embed: Vec<Linear>,
     patch_bias: Option<Vec<f32>>,
-    /// Learned position table `[grid * grid, hidden]` and `grid`.
-    positions: Option<(Vec<f32>, usize)>,
+    /// Learned position table `[grid * grid, hidden]`.
+    positions: Option<Vec<f32>>,
     pre_norm: Option<Norm>,
     blocks: Vec<Block>,
     projector: Projector,
@@ -509,8 +623,9 @@ impl VisionTower {
                 ),
             }));
         }
-        let head_dim = cfg.head_dim();
+        let head_dim = cfg.head_dim;
         let minimax = cfg.projector_type == VisionProjector::MinimaxM3;
+        let muse = cfg.projector_type == VisionProjector::MuseGlimmer;
         if head_dim < 6 || (!minimax && head_dim % 4 != 0) {
             return unsupported(format!(
                 "vision: head_dim {head_dim} does not fit the axial rotary embedding"
@@ -534,12 +649,13 @@ impl VisionTower {
             _ => gelu_exact,
         };
         let glm = cfg.projector_type == VisionProjector::Glm5V;
+        let gated = glm || cfg.projector_type == VisionProjector::MimoVl;
         let mut blocks = Vec::with_capacity(cfg.num_hidden_layers);
         for layer in 0..cfg.num_hidden_layers {
             let name = |part: &str| format!("v.blk.{layer}.{part}");
             blocks.push(Block {
                 ln1: norm(&name("ln1"))?,
-                qkv: if minimax {
+                qkv: if minimax || muse {
                     Qkv::Split([
                         linear(&name("attn_q"))?,
                         linear(&name("attn_k"))?,
@@ -557,10 +673,12 @@ impl VisionTower {
                 ln2: norm(&name("ln2"))?,
                 ffn: feed_forward(
                     &name("ffn_up"),
-                    glm.then(|| name("ffn_gate")).as_deref(),
+                    gated.then(|| name("ffn_gate")).as_deref(),
                     &name("ffn_down"),
                     activation,
                 )?,
+                attention: cfg.attention[layer],
+                sinks: optional_vector(&gguf, &name("attn_sinks"))?,
             });
         }
         let projector = match cfg.projector_type {
@@ -575,6 +693,18 @@ impl VisionTower {
                 post_norm: Norm::load(&gguf, "mm.post_norm", 1e-5)?,
                 ffn: feed_forward("mm.up", Some("mm.gate"), "mm.down", gelu_exact)?,
             },
+            VisionProjector::MimoVl => Projector::Qwen {
+                norm: Norm {
+                    center: true,
+                    ..Norm::load(&gguf, "v.post_ln", 1e-6)?
+                },
+                fuse: feed_forward("mm.0", None, "mm.2", gelu_exact)?,
+            },
+            VisionProjector::MuseGlimmer => Projector::Muse {
+                norm: norm("v.post_ln")?,
+                fuse: feed_forward("mm.0", None, "mm.1", gelu_exact)?,
+                out: linear("mm.2")?,
+            },
             _ => Projector::Minimax {
                 patch: feed_forward("mm.1", None, "mm.2", gelu_exact)?,
                 fuse: feed_forward("mm.merger.fc1", None, "mm.merger.fc2", gelu_exact)?,
@@ -584,12 +714,15 @@ impl VisionTower {
             // The bias belongs to the sum of both kernels.
             Linear::load_tensor(&gguf, format!("v.patch_embd.weight{suffix}"), "")
         };
-        let positions = optional_vector(&gguf, "v.position_embd.weight")?;
+        let mut patch_embed = vec![kernel("")?];
+        if gguf.tensor("v.patch_embd.weight.1").is_some() {
+            patch_embed.push(kernel(".1")?);
+        }
         Ok(Self {
-            patch_embed: [kernel("")?, kernel(".1")?],
+            patch_embed,
             patch_bias: optional_vector(&gguf, "v.patch_embd.bias")?,
-            positions: positions.map(|table| (table, cfg.image_size / cfg.patch_size)),
-            pre_norm: if minimax {
+            positions: optional_vector(&gguf, "v.position_embd.weight")?,
+            pre_norm: if minimax || muse {
                 Some(norm("v.pre_ln")?)
             } else {
                 None
@@ -678,26 +811,43 @@ impl VisionTower {
             spare: RefCell::default(),
         };
         let mut x = self.embed_patches(pass, pixels, n)?;
-        if let Some((table, grid)) = &self.positions {
-            add_positions(&mut x, table, *grid, (gh, gw), &coords);
+        if let Some(table) = &self.positions {
+            let corners = self.cfg.projector_type != VisionProjector::MuseGlimmer;
+            let grid = self.cfg.position_grid;
+            add_positions(&mut x, table, grid, (gh, gw), &coords, corners);
         }
         if let Some(norm) = &self.pre_norm {
             norm.apply(&mut x);
         }
-        let head_dim = self.cfg.head_dim();
+        let heads = Heads {
+            queries: self.cfg.num_attention_heads,
+            kv: self.cfg.num_kv_heads,
+            dim: self.cfg.head_dim,
+        };
+        let (q_width, kv_width) = (heads.queries * heads.dim, heads.kv * heads.dim);
         let rotary = Rotary::new(&self.cfg, &coords);
+        let mut reaches: Vec<(VisionAttention, Option<Reach>)> = Vec::new();
+        for &attention in &self.cfg.attention {
+            if reaches.iter().all(|(known, _)| *known != attention) {
+                reaches.push((attention, Reach::new(attention, &coords, merge)));
+            }
+        }
         for block in &self.blocks {
             let mut h = pass.take(x.len());
             h.copy_from_slice(&x);
             block.ln1.apply(&mut h);
-            let [mut q, mut k, v] = block.qkv.apply(pass, &h)?;
+            let [mut q, mut k, v] = block.qkv.apply(pass, &h, kv_width)?;
             if let Some((q_norm, k_norm)) = &block.qk_norm {
                 q_norm.apply(&mut q);
                 k_norm.apply(&mut k);
             }
-            rotary.apply(&mut q, hidden, head_dim);
-            rotary.apply(&mut k, hidden, head_dim);
-            let mixed = attention(pass, &q, &k, &v, hidden, head_dim);
+            rotary.apply(&mut q, q_width, heads.dim);
+            rotary.apply(&mut k, kv_width, heads.dim);
+            let reach = reaches
+                .iter()
+                .find(|(attention, _)| *attention == block.attention)
+                .and_then(|(_, reach)| reach.as_ref());
+            let mixed = attention(pass, [&q, &k, &v], heads, reach, block.sinks.as_deref());
             let attended = block.out.apply(pass, &mixed)?;
             add_in_place(&mut x, &attended);
             h.copy_from_slice(&x);
@@ -711,7 +861,8 @@ impl VisionTower {
         self.project(pass, x)
     }
 
-    /// Convolution over patch and time: one kernel per temporal slice.
+    /// Convolution over patch and time. Both temporal slices of an image are the
+    /// same, so the sum of the kernels takes the first one.
     fn embed_patches(
         &self,
         pass: &Pass,
@@ -725,7 +876,7 @@ impl VisionTower {
             let slice: Vec<f32> = pixels
                 .chunks_exact(area)
                 .skip(t)
-                .step_by(self.patch_embed.len())
+                .step_by(self.cfg.temporal_patch_size)
                 .flatten()
                 .copied()
                 .collect();
@@ -756,39 +907,54 @@ impl VisionTower {
                 ffn,
             } => {
                 norm.apply(&mut x);
-                // The convolution kernel runs over the patches of a channel first.
-                let hidden = self.cfg.hidden_size;
-                let unit = merge.cols / hidden;
-                let mut channels = vec![0f32; x.len()];
-                for (to, from) in channels
-                    .chunks_exact_mut(merge.cols)
-                    .zip(x.chunks_exact(merge.cols))
-                {
-                    for (i, value) in to.iter_mut().enumerate() {
-                        *value = from[i % unit * hidden + i / unit];
-                    }
-                }
+                let channels = self.patches_by_channel(&x, merge.cols);
                 let mut merged = fc.apply(pass, &merge.apply(pass, &channels)?)?;
                 post_norm.apply(&mut merged);
                 map_in_place(&mut merged, gelu_exact);
                 ffn.apply(pass, &merged)
             }
+            Projector::Muse { norm, fuse, out } => {
+                norm.apply(&mut x);
+                let channels = self.patches_by_channel(&x, fuse.up.cols);
+                let mut merged = fuse.apply(pass, &channels)?;
+                map_in_place(&mut merged, gelu_exact);
+                out.apply(pass, &merged)
+            }
         }
+    }
+
+    /// Rows of `width` values, one per merged token, with the values of its
+    /// patches side by side for every channel.
+    fn patches_by_channel(&self, x: &[f32], width: usize) -> Vec<f32> {
+        let hidden = self.cfg.hidden_size;
+        let unit = width / hidden;
+        let mut out = vec![0f32; x.len()];
+        for (to, from) in out.chunks_exact_mut(width).zip(x.chunks_exact(width)) {
+            for (i, value) in to.iter_mut().enumerate() {
+                *value = from[i % unit * hidden + i / unit];
+            }
+        }
+        out
     }
 }
 
-/// Add the learned position table, resized bilinearly so that the corners of
-/// the image take the corners of the table.
+/// Add the learned position table, resized bilinearly. With `corners` the corners
+/// of the image take the corners of the table, otherwise both have the same edges.
 fn add_positions(
     x: &mut [f32],
     table: &[f32],
     grid: usize,
     (gh, gw): (usize, usize),
     coords: &[(usize, usize)],
+    corners: bool,
 ) {
     let hidden = x.len() / coords.len();
     let sample = |at: usize, len: usize| {
-        let at = at as f32 * (grid - 1) as f32 / (len.max(2) - 1) as f32;
+        let at = if corners {
+            at as f32 * (grid - 1) as f32 / (len.max(2) - 1) as f32
+        } else {
+            ((at as f32 + 0.5) * grid as f32 / len as f32 - 0.5).max(0.0)
+        };
         let low = (at as usize).min(grid - 1);
         (low, (low + 1).min(grid - 1), at - low as f32)
     };
@@ -842,6 +1008,16 @@ impl ImageTokens {
                 start: "<|begin_of_image|>",
                 image: "<|image|>",
                 end: "<|end_of_image|>",
+            },
+            VisionProjector::MimoVl => Self {
+                start: "<|vision_start|>",
+                image: "<|image_pad|>",
+                end: "<|vision_end|>",
+            },
+            VisionProjector::MuseGlimmer => Self {
+                start: "<|image_start|>",
+                image: "<|patch|>",
+                end: "<|image_end|>",
             },
             _ => Self {
                 start: MINIMAX_VISION_START_TOKEN,

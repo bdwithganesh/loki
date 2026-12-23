@@ -81,12 +81,16 @@ pub enum VisionProjector {
     Qwen3VlMerger,
     /// GLM-5 vision (`glm5v`).
     Glm5V,
+    /// MiMo-V2.6 vision (`mimovl`).
+    MimoVl,
+    /// Muse-Glimmer (`muse-glimmer` or `muse-glimmer-1.5`).
+    MuseGlimmer,
     /// Any other projector string.
     Other(String),
 }
 
 /// Projector types with an executable vision tower.
-pub const SUPPORTED_PROJECTORS: &str = "minimax_m3, qwen3vl_merger, glm5v";
+pub const SUPPORTED_PROJECTORS: &str = "minimax_m3, qwen3vl_merger, glm5v, mimovl, muse-glimmer";
 
 impl VisionProjector {
     pub fn parse(name: &str) -> Self {
@@ -94,6 +98,8 @@ impl VisionProjector {
             "minimax_m3" => VisionProjector::MinimaxM3,
             "qwen3vl_merger" => VisionProjector::Qwen3VlMerger,
             "glm5v" => VisionProjector::Glm5V,
+            "mimovl" => VisionProjector::MimoVl,
+            "muse-glimmer" | "muse-glimmer-1.5" => VisionProjector::MuseGlimmer,
             other => VisionProjector::Other(other.to_string()),
         }
     }
@@ -103,9 +109,25 @@ impl VisionProjector {
             VisionProjector::MinimaxM3 => "minimax_m3",
             VisionProjector::Qwen3VlMerger => "qwen3vl_merger",
             VisionProjector::Glm5V => "glm5v",
+            VisionProjector::MimoVl => "mimovl",
+            VisionProjector::MuseGlimmer => "muse-glimmer",
             VisionProjector::Other(s) => s,
         }
     }
+}
+
+/// Patches that a patch attends to in one block of the tower.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VisionAttention {
+    /// All of them.
+    Full,
+    /// Those at most so many places away, with the merged tokens row by row.
+    Rows(usize),
+    /// Those at most so many places away, with the merged tokens column by column.
+    Columns(usize),
+    /// Those in the same square, with so many patches per side.
+    Window(usize),
 }
 
 /// Parsed `clip`/`mmproj` GGUF metadata.
@@ -120,8 +142,15 @@ pub struct MmprojConfig {
     pub intermediate_size: usize,
     pub num_hidden_layers: usize,
     pub num_attention_heads: usize,
+    /// Heads of keys and values; each serves as many query heads.
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    /// One entry per block.
+    pub attention: Vec<VisionAttention>,
     pub projection_dim: usize,
     pub spatial_merge_size: usize,
+    /// Side of the learned position table, for towers that have one.
+    pub position_grid: usize,
     pub layer_norm_eps: f32,
     pub rope_theta: f32,
     pub image_mean: [f32; 3],
@@ -239,7 +268,65 @@ const KNOWN_VISION_KEYS: &[&str] = &[
     "clip.vision.image_max_pixels",
     "clip.vision.swiglu_clamp",
     "clip.vision.projector_hidden_size",
+    "clip.vision.projector_type",
+    "clip.vision.window_size",
+    "clip.vision.wa_pattern_mode",
 ];
+
+/// Tensors of an audio tower in the same file, which are not used.
+fn is_audio_tensor(name: &str) -> bool {
+    name.starts_with("a.") || name.starts_with("mm.a.")
+}
+
+/// Head size of a MiMo tower, which is not the hidden size divided by the heads.
+fn mimo_head_dim(gguf: &GgufFile, heads: usize, kv_heads: usize) -> Result<usize, VisionError> {
+    let qkv = tensor_named(gguf, "v.blk.0.attn_qkv.weight")?;
+    let rows = qkv.dims.get(1).copied().unwrap_or(0) as usize;
+    let parts = heads + 2 * kv_heads;
+    if parts == 0 || rows == 0 || rows % parts != 0 {
+        return Err(VisionError::TensorLayout {
+            name: qkv.name.clone(),
+            detail: format!("{rows} rows do not split into {parts} heads"),
+        });
+    }
+    Ok(rows / parts)
+}
+
+/// Side of the position table of Muse, which is smaller than the largest image.
+fn muse_position_grid(gguf: &GgufFile) -> Result<usize, VisionError> {
+    let table = tensor_named(gguf, "v.position_embd.weight")?;
+    let rows = table.dims.get(1).copied().unwrap_or(0) as usize;
+    let side = rows.isqrt();
+    if side == 0 || side * side != rows {
+        return Err(VisionError::TensorLayout {
+            name: table.name.clone(),
+            detail: format!("{rows} positions are not a square"),
+        });
+    }
+    Ok(side)
+}
+
+/// Attention of every MiMo block: -1 is full, 0 by rows and 1 by columns.
+fn mimo_attention(gguf: &GgufFile, layers: usize) -> Result<Vec<VisionAttention>, VisionError> {
+    let window = req_usize(gguf, "clip.vision.window_size")?;
+    let key = "clip.vision.wa_pattern_mode";
+    let modes = gguf
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid(key, "expected an array"))?;
+    if modes.len() != layers {
+        return Err(invalid(key, format!("expected {layers} values")));
+    }
+    modes
+        .iter()
+        .map(|mode| match mode.as_i64() {
+            Some(-1) => Ok(VisionAttention::Full),
+            Some(0) => Ok(VisionAttention::Rows(window)),
+            Some(1) => Ok(VisionAttention::Columns(window)),
+            _ => Err(invalid(key, "expected -1, 0 or 1")),
+        })
+        .collect()
+}
 
 impl MmprojConfig {
     /// Parse and validate `mmproj` metadata without touching tensor payloads.
@@ -267,11 +354,6 @@ impl MmprojConfig {
                     .into(),
             ));
         }
-        if gguf.get_bool("clip.has_audio_encoder") == Some(true) {
-            return Err(VisionError::UnsupportedProjector(
-                "clip.has_audio_encoder (audio towers are not supported)".into(),
-            ));
-        }
         if gguf.get_bool("clip.has_vision_encoder") == Some(false) {
             return Err(VisionError::UnsupportedProjector(
                 "mmproj has no vision encoder".into(),
@@ -286,6 +368,7 @@ impl MmprojConfig {
         }
         let projector_name = gguf
             .get_str("clip.projector_type")
+            .or_else(|| gguf.get_str("clip.vision.projector_type"))
             .ok_or_else(|| invalid("clip.projector_type", "missing required metadata"))?
             .to_string();
         let projector_type = VisionProjector::parse(&projector_name);
@@ -306,11 +389,11 @@ impl MmprojConfig {
         let image_mean = rgb3(gguf, "clip.vision.image_mean", [0.5, 0.5, 0.5])?;
         let image_std = rgb3(gguf, "clip.vision.image_std", [0.5, 0.5, 0.5])?;
         // Files of the Qwen family do not carry their limits: 8 to 4096 tokens.
+        // Files of Muse do not either: 1 to 4096 tokens.
+        let token_pixels = (patch_size * spatial_merge_size).pow(2) as u64;
         let (min_pixels, max_pixels) = match projector_type {
-            VisionProjector::Qwen3VlMerger => {
-                let side = (patch_size * spatial_merge_size) as u64;
-                (8 * side * side, 4096 * side * side)
-            }
+            VisionProjector::Qwen3VlMerger => (8 * token_pixels, 4096 * token_pixels),
+            VisionProjector::MuseGlimmer => (token_pixels, 4096 * token_pixels),
             _ => (4 * 28 * 28, 28 * 28 * 1280),
         };
         let pixel_limit = match projector_type {
@@ -368,6 +451,36 @@ impl MmprojConfig {
                 "embedding_length is not divisible by head_count",
             ));
         }
+        let num_kv_heads = match opt_usize(gguf, "clip.vision.attention.head_count_kv")? {
+            Some(heads) if projector_type == VisionProjector::MimoVl => heads,
+            _ => num_attention_heads,
+        };
+        if num_kv_heads == 0 || num_attention_heads % num_kv_heads != 0 {
+            return Err(invalid(
+                "clip.vision.attention.head_count_kv",
+                "head_count is not divisible by head_count_kv",
+            ));
+        }
+        let head_dim = match projector_type {
+            VisionProjector::MimoVl => mimo_head_dim(gguf, num_attention_heads, num_kv_heads)?,
+            _ => hidden_size / num_attention_heads,
+        };
+        let position_grid = match projector_type {
+            VisionProjector::MuseGlimmer => muse_position_grid(gguf)?,
+            _ => image_size / patch_size,
+        };
+        let attention = match projector_type {
+            VisionProjector::MimoVl => mimo_attention(gguf, num_hidden_layers)?,
+            // Every fourth block and the last one see the whole image.
+            VisionProjector::MuseGlimmer => (1..=num_hidden_layers)
+                .map(|block| match block % 4 {
+                    0 => VisionAttention::Full,
+                    _ if block == num_hidden_layers => VisionAttention::Full,
+                    _ => VisionAttention::Window(position_grid),
+                })
+                .collect(),
+            _ => vec![VisionAttention::Full; num_hidden_layers],
+        };
         if !(layer_norm_eps > 0.0 && layer_norm_eps <= 1e-2) {
             return Err(invalid(
                 "clip.vision.attention.layer_norm_epsilon",
@@ -404,8 +517,12 @@ impl MmprojConfig {
             intermediate_size,
             num_hidden_layers,
             num_attention_heads,
+            num_kv_heads,
+            head_dim,
+            attention,
             projection_dim,
             spatial_merge_size,
+            position_grid,
             layer_norm_eps,
             rope_theta,
             image_mean,
@@ -416,10 +533,6 @@ impl MmprojConfig {
             pixel_limit,
             swiglu_clamp,
         })
-    }
-
-    pub fn head_dim(&self) -> usize {
-        self.hidden_size / self.num_attention_heads
     }
 
     pub fn patch_dim(&self) -> Result<usize, VisionError> {
@@ -568,7 +681,7 @@ impl MmprojConfig {
             }
             let _ = info;
         }
-        for info in gguf.tensors() {
+        for info in gguf.tensors().iter().filter(|t| !is_audio_tensor(&t.name)) {
             if !expected.iter().any(|(name, _, _)| name == &info.name) {
                 return Err(VisionError::UnexpectedTensor(info.name.clone()));
             }
@@ -625,10 +738,18 @@ impl MmprojConfig {
             expected.push((name.to_string(), dims.to_vec(), kind));
         };
         add("v.patch_embd.weight", &[patch, patch, 3, hidden]);
-        add("v.patch_embd.weight.1", &[patch, patch, 3, hidden]);
-        let fused_qkv = self.projector_type != VisionProjector::MinimaxM3;
-        let gated = self.projector_type == VisionProjector::Glm5V;
-        let norm_bias = self.projector_type != VisionProjector::Glm5V;
+        // Some Muse files hold the sum of both kernels, which is all an image needs.
+        let muse = self.projector_type == VisionProjector::MuseGlimmer;
+        if !muse || gguf.tensor("v.patch_embd.weight.1").is_some() {
+            add("v.patch_embd.weight.1", &[patch, patch, 3, hidden]);
+        }
+        let mimo = self.projector_type == VisionProjector::MimoVl;
+        let glm = self.projector_type == VisionProjector::Glm5V;
+        let fused_qkv = !muse && self.projector_type != VisionProjector::MinimaxM3;
+        let gated = glm || mimo;
+        let norm_bias = !gated;
+        let queries = (self.num_attention_heads * self.head_dim) as u64;
+        let kv = (self.num_kv_heads * self.head_dim) as u64;
         for layer in 0..self.num_hidden_layers {
             let mut block = |name: &str, dims: &[u64]| add(&format!("v.blk.{layer}.{name}"), dims);
             for norm in ["ln1", "ln2"] {
@@ -642,21 +763,24 @@ impl MmprojConfig {
                 block(&format!("{name}.bias"), &[rows]);
             };
             if fused_qkv {
-                linear("attn_qkv", hidden, 3 * hidden);
+                linear("attn_qkv", hidden, queries + 2 * kv);
             } else {
                 for name in ["attn_q", "attn_k", "attn_v"] {
                     linear(name, hidden, hidden);
                 }
             }
-            linear("attn_out", hidden, hidden);
+            linear("attn_out", queries, hidden);
             linear("ffn_up", hidden, inner);
             if gated {
                 linear("ffn_gate", hidden, inner);
             }
             linear("ffn_down", inner, hidden);
-            if gated {
-                block("attn_q_norm.weight", &[self.head_dim() as u64]);
-                block("attn_k_norm.weight", &[self.head_dim() as u64]);
+            if self.attention[layer] != VisionAttention::Full && mimo {
+                block("attn_sinks", &[self.num_attention_heads as u64]);
+            }
+            if glm {
+                block("attn_q_norm.weight", &[self.head_dim as u64]);
+                block("attn_k_norm.weight", &[self.head_dim as u64]);
             }
         }
         let unit = merge * merge;
@@ -684,7 +808,7 @@ impl MmprojConfig {
                 (proj, merged)
             }
             VisionProjector::Qwen3VlMerger => {
-                let grid = (self.image_size / self.patch_size) as u64;
+                let grid = self.position_grid as u64;
                 let merged = hidden * unit;
                 let proj = proj_hidden("mm.0.weight", 1)?;
                 add("v.patch_embd.bias", &[hidden]);
@@ -710,6 +834,28 @@ impl MmprojConfig {
                 add("mm.gate.weight", &[text, proj]);
                 add("mm.down.weight", &[proj, text]);
                 (proj, hidden * unit)
+            }
+            VisionProjector::MimoVl => {
+                let merged = hidden * unit;
+                let proj = proj_hidden("mm.0.weight", 1)?;
+                add("v.post_ln.weight", &[hidden]);
+                add("mm.0.weight", &[merged, proj]);
+                add("mm.2.weight", &[proj, text]);
+                (proj, merged)
+            }
+            VisionProjector::MuseGlimmer => {
+                let grid = self.position_grid as u64;
+                let merged = hidden * unit;
+                let proj = proj_hidden("mm.0.weight", 1)?;
+                add("v.position_embd.weight", &[hidden, grid * grid]);
+                for norm in ["v.pre_ln", "v.post_ln"] {
+                    add(&format!("{norm}.weight"), &[hidden]);
+                    add(&format!("{norm}.bias"), &[hidden]);
+                }
+                add("mm.0.weight", &[merged, proj]);
+                add("mm.1.weight", &[proj, proj]);
+                add("mm.2.weight", &[proj, text]);
+                (proj, merged)
             }
             VisionProjector::Other(_) => {
                 self.require_supported()?;
@@ -741,7 +887,7 @@ impl MmprojConfig {
             hidden_size: self.hidden_size,
             num_hidden_layers: self.num_hidden_layers,
             num_attention_heads: self.num_attention_heads,
-            head_dim: self.head_dim(),
+            head_dim: self.head_dim,
             intermediate_size: self.intermediate_size,
             patch_size: self.patch_size,
             temporal_patch_size: self.temporal_patch_size,
@@ -1194,10 +1340,32 @@ fn decode_png(bytes: &[u8]) -> Result<RgbImage, VisionError> {
 /// Fractional bits of the resize weights.
 const RESIZE_WEIGHT_BITS: u32 = 22;
 
-/// Bicubic resize to the same bytes as Pillow, which the reference image
-/// processors use: Keys kernel with a = -0.5, widened when downscaling, one pass
-/// per axis with 8-bit results.
+/// Weight of an input pixel by its distance, and the distance where it ends.
+#[derive(Clone, Copy)]
+struct ResizeKernel {
+    weight: fn(f64) -> f64,
+    radius: f64,
+}
+
+const BICUBIC: ResizeKernel = ResizeKernel {
+    weight: cubic_weight,
+    radius: 2.0,
+};
+
+const LANCZOS: ResizeKernel = ResizeKernel {
+    weight: lanczos_weight,
+    radius: 3.0,
+};
+
+/// Bicubic (a = -0.5) [`resize`].
 pub fn resize_bicubic(src: &RgbImage, new_width: usize, new_height: usize) -> RgbImage {
+    resize(src, new_width, new_height, BICUBIC)
+}
+
+/// Resize to the same bytes as Pillow, which the reference image processors use:
+/// the kernel is widened when downscaling, and each of the two passes has 8-bit
+/// results.
+fn resize(src: &RgbImage, new_width: usize, new_height: usize, kernel: ResizeKernel) -> RgbImage {
     if src.width == 0 || src.height == 0 || new_width == 0 || new_height == 0 {
         return RgbImage {
             width: 0,
@@ -1207,7 +1375,7 @@ pub fn resize_bicubic(src: &RgbImage, new_width: usize, new_height: usize) -> Rg
     }
     let mut image = src.clone();
     if new_width != src.width {
-        let windows = resize_windows(src.width, new_width);
+        let windows = resize_windows(src.width, new_width, kernel);
         let mut data = Vec::with_capacity(new_width * src.height * 3);
         for row in src.data.chunks_exact(src.width * 3) {
             for (start, weights) in &windows {
@@ -1220,7 +1388,7 @@ pub fn resize_bicubic(src: &RgbImage, new_width: usize, new_height: usize) -> Rg
     if new_height != src.height {
         let stride = new_width * 3;
         let mut data = Vec::with_capacity(stride * new_height);
-        for (start, weights) in resize_windows(src.height, new_height) {
+        for (start, weights) in resize_windows(src.height, new_height, kernel) {
             let rows = &image.data[start * stride..];
             for x in 0..new_width {
                 data.extend(weighted_pixel(&rows[x * 3..], stride, &weights));
@@ -1244,18 +1412,18 @@ fn weighted_pixel(pixels: &[u8], stride: usize, weights: &[i32]) -> [u8; 3] {
 }
 
 /// First input pixel and weights of the input pixels for every output pixel.
-fn resize_windows(in_len: usize, out_len: usize) -> Vec<(usize, Vec<i32>)> {
+fn resize_windows(in_len: usize, out_len: usize, kernel: ResizeKernel) -> Vec<(usize, Vec<i32>)> {
     let scale = in_len as f64 / out_len as f64;
     // When downscaling, one output pixel covers several input pixels.
     let filter_scale = scale.max(1.0);
-    let support = 2.0 * filter_scale;
+    let support = kernel.radius * filter_scale;
     (0..out_len)
         .map(|at| {
             let center = (at as f64 + 0.5) * scale;
             let start = (center - support + 0.5).max(0.0) as usize;
             let end = ((center + support + 0.5) as usize).min(in_len);
             let weights: Vec<f64> = (start..end)
-                .map(|from| cubic_weight((from as f64 - center + 0.5) / filter_scale))
+                .map(|from| (kernel.weight)((from as f64 - center + 0.5) / filter_scale))
                 .collect();
             let sum: f64 = weights.iter().sum();
             let fixed = |w: f64| (w / sum * f64::from(1u32 << RESIZE_WEIGHT_BITS)).round() as i32;
@@ -1276,7 +1444,48 @@ fn cubic_weight(x: f64) -> f64 {
     }
 }
 
-/// `smart_resize` of MiniMax and Qwen: round each axis to a multiple of `factor`, then
+fn lanczos_weight(x: f64) -> f64 {
+    let sinc = |x: f64| match x * std::f64::consts::PI {
+        0.0 => 1.0,
+        x => x.sin() / x,
+    };
+    if (-3.0..3.0).contains(&x) {
+        sinc(x) * sinc(x / 3.0)
+    } else {
+        0.0
+    }
+}
+
+/// Size `(height, width)` of a Muse image: of the grids next to the exact size,
+/// within the pixel limit, the one closest to the shape of the image.
+fn muse_size(height: usize, width: usize, factor: usize, max_pixels: u64) -> (usize, usize) {
+    let max_tokens = (max_pixels / (factor * factor) as u64).max(1) as usize;
+    let side = |v: usize| v as f64 / factor as f64;
+    let (mut rows, mut cols) = (side(height), side(width));
+    if rows * cols > max_tokens as f64 {
+        let ratio = cols / rows;
+        rows = (max_tokens as f64 / ratio).sqrt();
+        cols = rows * ratio;
+    }
+    let shape = height as f64 / width as f64;
+    let mut best: Option<(f64, usize, usize)> = None;
+    for r in [rows.floor() as usize, rows.ceil() as usize] {
+        for c in [cols.floor() as usize, cols.ceil() as usize] {
+            if r == 0 || c == 0 || r * c > max_tokens {
+                continue;
+            }
+            let off = (r as f64 / c as f64 - shape).abs();
+            if best.is_none_or(|(b, br, bc)| off < b || (off == b && r * c > br * bc)) {
+                best = Some((off, r, c));
+            }
+        }
+    }
+    let nearest = |v: f64| (v.round() as usize).clamp(1, max_tokens);
+    let (rows, cols) = best.map_or((nearest(rows), nearest(cols)), |(_, r, c)| (r, c));
+    (rows * factor, cols * factor)
+}
+
+/// `smart_resize` of MiniMax, Qwen and MiMo: round each axis to a multiple of `factor`, then
 /// keep the pixel count within `[min_pixels, max_pixels]` preserving aspect.
 pub fn smart_resize(
     height: usize,
@@ -1410,17 +1619,22 @@ pub fn preprocess_image(
             limit: max_pixels,
         });
     }
-    let resized = if cfg.projector_type == VisionProjector::Glm5V {
-        glm_resize(image, factor, cfg.image_min_pixels, max_pixels)
-    } else {
-        let (height, width) = smart_resize(
-            image.height,
-            image.width,
-            factor,
-            cfg.image_min_pixels,
-            max_pixels,
-        )?;
-        resize_bicubic(image, width, height)
+    let resized = match cfg.projector_type {
+        VisionProjector::Glm5V => glm_resize(image, factor, cfg.image_min_pixels, max_pixels),
+        VisionProjector::MuseGlimmer => {
+            let (height, width) = muse_size(image.height, image.width, factor, max_pixels);
+            resize(image, width, height, LANCZOS)
+        }
+        _ => {
+            let (height, width) = smart_resize(
+                image.height,
+                image.width,
+                factor,
+                cfg.image_min_pixels,
+                max_pixels,
+            )?;
+            resize_bicubic(image, width, height)
+        }
     };
     let (resized_height, resized_width) = (resized.height, resized.width);
     let grid_h = resized_height / cfg.patch_size;
@@ -1597,8 +1811,12 @@ mod tests {
             intermediate_size: 16,
             num_hidden_layers: 1,
             num_attention_heads: 2,
+            num_kv_heads: 2,
+            head_dim: 4,
+            attention: vec![VisionAttention::Full],
             projection_dim: 8,
             spatial_merge_size: 2,
+            position_grid: 1,
             layer_norm_eps: 1e-5,
             rope_theta: 10_000.0,
             image_mean: [0.5, 0.5, 0.5],
@@ -1662,6 +1880,38 @@ mod tests {
         assert_eq!((up.width, up.height, up.data.len()), (4, 4, 48));
         let down = resize_bicubic(&img, 1, 1);
         assert_eq!(down.data.len(), 3);
+    }
+
+    /// The expected bytes come from a separate implementation of the same
+    /// fixed-point arithmetic.
+    #[test]
+    fn lanczos_resize_matches_reference_bytes() {
+        let at = |x: usize, y: usize, c: usize| ((x * 37 + y * 91 + c * 53) % 256) as u8;
+        let data = (0..7 * 9 * 3)
+            .map(|i| at(i / 3 % 9, i / 27, i % 3))
+            .collect();
+        let img = RgbImage {
+            width: 9,
+            height: 7,
+            data,
+        };
+        let expected = [
+            65, 112, 160, 127, 175, 125, 163, 153, 152, 109, 98, 109, 76, 116, 171, 131, 122, 107,
+            87, 115, 131, 125, 153, 122, 135, 156, 167, 140, 120, 117, 114, 154, 169, 142, 128,
+            126, 87, 116, 117, 127, 150, 123, 127, 143, 176, 134, 128, 115, 91, 124, 175, 141, 151,
+            151, 105, 125, 95, 133, 133, 119,
+        ];
+        assert_eq!(resize(&img, 5, 4, LANCZOS).data, expected);
+    }
+
+    #[test]
+    fn muse_grid_keeps_the_shape_within_the_limit() {
+        let most = 4096 * 28 * 28;
+        assert_eq!(muse_size(563, 900, 28, most), (560, 896));
+        assert_eq!(muse_size(563, 900, 28, 256 * 28 * 28), (336, 560));
+        assert_eq!(muse_size(4000, 4000, 28, most), (1792, 1792));
+        assert_eq!(muse_size(30, 5000, 28, most), (28, 4984));
+        assert_eq!(muse_size(10, 10, 28, most), (28, 28));
     }
 
     /// Downscaling averages all input pixels, so a fine pattern turns gray.

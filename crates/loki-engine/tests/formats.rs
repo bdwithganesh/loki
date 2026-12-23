@@ -1663,6 +1663,7 @@ fn gpu_virtual_gguf_matches_gguf_for_dense_hf_dir() {
     }
 }
 
+#[cfg(feature = "gpu")]
 fn gpu_virtual_gguf_matches_gguf(arch: &'static str, class: &'static str) {
     let f = Fixture {
         arch,

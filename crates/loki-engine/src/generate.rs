@@ -1160,6 +1160,28 @@ impl RunnerBackend {
             RunnerBackend::Glm5NextHybrid(r) => {
                 r.prefill_with_images(tokens, start_pos, need_last_logits, embeds)
             }
+            RunnerBackend::MuseGlimmer(r) => {
+                r.prefill_with_images(tokens, start_pos, need_last_logits, embeds)
+            }
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerGpu(r) => {
+                r.prefill_with_images(tokens, start_pos, need_last_logits, embeds)
+            }
+            #[cfg(feature = "gpu")]
+            RunnerBackend::MuseGlimmerHybrid(r) => {
+                r.prefill_with_images(tokens, start_pos, need_last_logits, embeds)
+            }
+            RunnerBackend::Mimo2(r) => {
+                r.prefill_with_images(tokens, start_pos, need_last_logits, embeds)
+            }
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Mimo2Gpu(r) => {
+                r.prefill_with_images(tokens, start_pos, need_last_logits, embeds)
+            }
+            #[cfg(feature = "gpu")]
+            RunnerBackend::Mimo2Hybrid(r) => {
+                r.prefill_with_images(tokens, start_pos, need_last_logits, embeds)
+            }
             _ => Err(EngineError::UnsupportedFeature(
                 "this backend does not take image embeddings".into(),
             )),
@@ -6879,9 +6901,9 @@ impl Engine {
         }
         .to_string();
         let vision_runtime = if let Some(mmproj_path) = options.mmproj.as_deref() {
-            if !(minimaxm3 || qwen4exp || glm5_next) {
+            if !(minimaxm3 || qwen4exp || glm5_next || muse_glimmer || mimo2) {
                 return Err(EngineError::UnsupportedFeature(format!(
-                    "vision: image input is supported for {MINIMAXM3_ARCH}, {QWEN4EXP_ARCH} and {GLM5_NEXT_ARCH}, not for '{}'",
+                    "vision: image input is supported for {MINIMAXM3_ARCH}, {QWEN4EXP_ARCH}, {GLM5_NEXT_ARCH}, {MUSE_GLIMMER_ARCH} and {MIMO2_ARCH}, not for '{}'",
                     config.arch
                 )));
             }

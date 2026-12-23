@@ -616,13 +616,17 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   XML tool-call parsing, and tool definitions passed to templates. `loki serve` adds native
   Muse-Glimmer ATEM output parsing (reasoning/content/end-turn/tool-call framing) and
   DeepSeek-V4.1 DSML tool-call parsing; raw engine/CLI output remains markup.
-- **Tool calling (Qwen/Hermes `<tool_call>`, MiniMax XML, Muse ATEM, DeepSeek DSML):**
+- **Tool calling (Qwen/Hermes JSON, Qwen4/MiMo/GLM tagged arguments, MiniMax XML, Muse ATEM, DeepSeek DSML):**
   parses generated `<tool_call>{"name": "...", "arguments": {...}}</tool_call>` blocks (one or
   more calls, pretty or compact JSON, nested braces, escaped quotes; malformed blocks stay literal
   text) into OpenAI `message.tool_calls` with `finish_reason: "tool_calls"` and streaming
   `delta.tool_calls` chunks, and Anthropic `tool_use` content blocks with `stop_reason:
   "tool_use"` and streaming `content_block_start` / `input_json_delta` / `content_block_stop`
-  events. Architecture dispatch selects the format: `minimaxm31_sakura` uses the MiniMax XML
+  events. The same block is accepted with tagged arguments, as Qwen4 and MiMo
+  (`<function=NAME><parameter=KEY>VALUE</parameter></function>`) and GLM
+  (`NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>`) write it, and with the doubled outer
+  braces that Qwen2.5 copies from its template; values take the type of the tool's JSON schema.
+  Architecture dispatch selects the other formats: `minimaxm31_sakura` uses the MiniMax XML
   parser (`<invoke name="...">` parameter elements, nested XML depth capped at 64),
   `deepseek_v41` uses the DSML parser (`<｜DSML｜ calls>`/`<｜DSML｜ function_calls>` with
   `<｜DSML｜ invoke name="...">` and `<｜DSML｜ parameter name="..." string="true|false">`;
@@ -665,7 +669,10 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   more than 64 properties or required keys per object, property or `required` names longer than
   256 UTF-8 bytes, `enum`/`const` literals longer than 4096 canonical bytes (or `enum` literals
   totaling more than 64 KiB of canonical bytes in one schema), and nesting beyond 32 levels return
-  `400 invalid_request_error` listing the supported keywords. EOS/stop tokens are masked until the
+  `400 invalid_request_error` listing the supported keywords. A thinking model thinks first:
+  the constraint starts after its closing thinking tag, the thinking is returned as
+  `reasoning_content` and counts towards `max_tokens`; `enable_thinking: false` answers at
+  once. EOS/stop tokens are masked until the
   value is complete; standalone structural whitespace tokens are also masked so models cannot stall
   on newlines/indentation, and generation stops immediately with `finish_reason: "stop"` once the
   top-level value completes (`length` if the token budget truncates before completion). Structured
@@ -785,8 +792,8 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   `--device auto` selects the wgpu hybrid runner when an adapter is visible and falls back to
   CPU otherwise. `--kv-type int8`, paged KV, `--prompt-cache-dir`/snapshots,
   separate draft models on the GPU, MoE expert format/fast-path and
-  non-default GPU weight-format flags, partial GPU offload (`--gpu-layers N` with `1 <= N < 40`)
-  and vision remain deferred and rejected with clear `UnsupportedFeature` errors. `loki info`/
+  non-default GPU weight-format flags, and partial GPU offload (`--gpu-layers N` with `1 <= N < 40`)
+  remain deferred and rejected with clear `UnsupportedFeature` errors. `loki info`/
   `loki tokenize` validate on CPU and clear GPU-only flags; the hybrid layout is reported by
   `run`/`serve` `/props`. Verification results, measured CPU throughput and the documented
   near-tie divergence are in [docs/QWEN4EXP_CPU.md](QWEN4EXP_CPU.md); the hybrid GPU coverage
@@ -839,7 +846,7 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   Muse-Glimmer chat template (reasoning strength 8/32/256/512 with `minimal`/`max` aliases,
   no-thinking level 8 with closed empty `to=self` message, system rewrite, tools/ATEM/namespaces,
   `response_format`, escaping, tool results) are implemented. Batched prompt prefill/GEMM,
-  vision `mmproj`, DFlash2 drafting, speculation on the GPU, paged KV, snapshots/persistent caches,
+  DFlash2 drafting, speculation on the GPU, paged KV, snapshots/persistent caches,
   int8/F16 KV, HF SafeTensors/PyTorch mapping and raw CLI/engine ATEM output parsing are
   deferred (`loki serve` parses ATEM output into reasoning/content/tool calls).
   Verification details, tiny-model HF parity, measured real-artifact timings and gated tests are
@@ -896,7 +903,7 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   batched-prefill/host-cache work, so pass-2 real-model timing was not re-run; pass-2
   synthetic 32-token microbench is release-test-binary 14.45 ms (2,215 tok/s) sequential vs
   1.95 ms (16,430 tok/s) batched-16 (7.42x; debug test binary 7.6-8.1x)). `--kv-type int8`, paged KV,
-  `--prompt-cache-dir`/snapshots and vision/audio remain deferred and rejected with clear
+  `--prompt-cache-dir`/snapshots and audio remain deferred and rejected with clear
   `UnsupportedFeature` errors; CPU speculative decoding (prompt-lookup / draft GGUF) is
   supported while GPU/hybrid falls back to standard decode. NextN/MTP blocks are validated but
   not executed. Real-checkpoint tests are env-gated by `LOKI_MIMO2_MODEL`: a header-only test runs on the final file or a header-complete
@@ -945,8 +952,8 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   prefix `[785, 1196, 374, 10156]`. On the CPU path (`--device cpu` / `--gpu-layers 0`) explicit
   GPU layers, `Auto`, GPU budget/cache/format options and `--host-expert-cache-mib` are rejected
   with `UnsupportedFeature` errors prefixed `glm5-next:`. Deferred on both paths: int8 KV, paged
-  KV, snapshots, MTP/NextN block 45 execution/drafting, packed GPU weight formats, GPU+disk
-  expert packs and vision. CPU speculative decoding (prompt-lookup / draft GGUF) is supported;
+  KV, snapshots, MTP/NextN block 45 execution/drafting, packed GPU weight formats and GPU+disk
+  expert packs. CPU speculative decoding (prompt-lookup / draft GGUF) is supported;
   the GPU/hybrid runner falls back to standard decode. Verification, reference tiny-model parity, operator goldens, synthetic
   quantized GPU/hybrid parity, kernel-unit tests, budget/eviction/rewind tests, **independent
   real-weight parity** (pinned fixture `tests/fixtures/glm5_next/real_weight_parity.json`;
@@ -1068,15 +1075,13 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   method callbacks and tool-call argument normalization; `ThinkParser` handles
   `<mm:think>`/`</mm:think>` and stray closing markers; serve `/v1/chat/completions` and
   `/v1/messages` switch to the MiniMax XML tool-call parser for this architecture (streaming and
-  non-streaming). Multimodal image input is implemented through a `clip` `mmproj` sidecar
-  with `clip.projector_type = minimax_m3`: `--mmproj PATH`/`LOKI_MMPROJ` validates the tower
-  inventory and the text-width match at load; `--image`/OpenAI `image_url`/`input_image` or
-  Anthropic image blocks (data: URL or local PNG/JPEG path, strict size/pixel/request caps)
-  preprocess and encode images on the CPU and inject projected rows at the prompt's image-token
-  positions; `ModelInfo.vision` and `/props` report the vision summary and `modalities.vision`.
-  `loki inspect` parses/validates `clip` mmproj GGUFs and reports the summary + support hint
-  (inspect-only as a standalone model). Other projector families (`qwen3vl_merger`, `glm5v`)
-  and video are rejected/deferred with clear errors. Deferred and rejected clearly: GPU/hybrid,
+  non-streaming). Image input for this model, Qwen4, GLM-5.3-Flash, MiMo-V2.6-Flash and Muse-Glimmer goes through a
+  `clip` `mmproj` sidecar: `--mmproj PATH`/`LOKI_MMPROJ` validates the tower and its width
+  against the text model at load; `--image`, OpenAI `image_url`/`input_image` and Anthropic image
+  blocks (data: URL or local PNG/JPEG path, strict size/pixel/request caps) are encoded on the CPU
+  and replace the embeddings of the prompt's image tokens; `ModelInfo.vision` and `/props` report
+  the tower and `modalities.vision`, and `loki inspect` validates a projector file. Other projector
+  types and video are rejected with clear errors. Deferred and rejected clearly:
   DSpark drafting/speculation, persistent prompt-cache snapshots, slot snapshots, paged KV,
   int8 KV, GPU MoE options and DSpark safetensors (inspect-only). Details, parity tolerances,
   limits and measured throughput are in [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md) and
@@ -1197,7 +1202,8 @@ Custom files can be downloaded with
 .\target\release\loki.exe serve smollm2-135m-instruct --port 8080 --ctx-size 2048
 # optional: --device auto|cpu|gpu   --gpu-weights f16|f32|q8_0   --gpu-layers N|auto
 #           --kv-type f16|int8     --vram-budget-mib 12288
-#           --mmproj PATH          (multimodal projector for minimaxm31_sakura; LOKI_MMPROJ)
+#           --mmproj PATH          (vision projector of the model, see VISION.md; LOKI_MMPROJ)
+#           --image-max-pixels N   (scale larger images down to N pixels; default 1003520 for Qwen4, 200704 otherwise; LOKI_IMAGE_MAX_PIXELS)
 #           --speculative default|off|mtp|auto|prompt|draft   --draft-model PATH|ID   --draft-max N
 #           --prompt-cache-dir DIR --slot-save-path DIR
 #           --kv-page-dir DIR --kv-pool-mib MIB --kv-page-kib KIB
@@ -1212,10 +1218,10 @@ Custom files can be downloaded with
 
 Global flags (`--device`, `--gpu-weights`, `--gpu-layers`, `--kv-type`, `--vram-budget-mib`,
 `--speculative`, `--draft-model`, `--draft-max`, `--kv-page-dir`, `--kv-pool-mib`,
-`--kv-page-kib`, `--moe-expert-cache-mib`, `--host-expert-cache-mib`, `--mimo2-prefill-chunk`, `--moe-expert-format`, `--mmproj`) also read `LOKI_DEVICE`,
+`--kv-page-kib`, `--moe-expert-cache-mib`, `--host-expert-cache-mib`, `--mimo2-prefill-chunk`, `--moe-expert-format`, `--mmproj`, `--image-max-pixels`) also read `LOKI_DEVICE`,
 `LOKI_GPU_WEIGHTS`, `LOKI_GPU_LAYERS`, `LOKI_KV_TYPE`, `LOKI_VRAM_BUDGET_MIB`,
 `LOKI_SPECULATIVE`, `LOKI_DRAFT_MODEL`, `LOKI_DRAFT_MAX`, `LOKI_KV_PAGE_DIR`, `LOKI_KV_POOL_MIB`,
-`LOKI_KV_PAGE_KIB`, `LOKI_MOE_EXPERT_CACHE_MIB`, `LOKI_HOST_EXPERT_CACHE_MIB`, `LOKI_MIMO2_PREFILL_CHUNK`, `LOKI_MOE_EXPERT_FORMAT`, `LOKI_MMPROJ`; `loki run` also accepts repeatable `--image PATH` (PNG/JPEG; one `U+FFFC` placeholder per image; placeholders are prepended when omitted); `--draft-model` accepts
+`LOKI_KV_PAGE_KIB`, `LOKI_MOE_EXPERT_CACHE_MIB`, `LOKI_HOST_EXPERT_CACHE_MIB`, `LOKI_MIMO2_PREFILL_CHUNK`, `LOKI_MOE_EXPERT_FORMAT`, `LOKI_MMPROJ`, `LOKI_IMAGE_MAX_PIXELS`; `loki run` also accepts repeatable `--image PATH` (PNG/JPEG; one `U+FFFC` placeholder per image; placeholders are prepended when omitted); `--draft-model` accepts
 a path, catalog id, or file name inside `--models-dir`
 (resolved before the server config is built). Serve-only `--prompt-cache-dir DIR` and
 `--slot-save-path DIR` read `LOKI_PROMPT_CACHE_DIR` and `LOKI_SLOT_SAVE_PATH`; the startup log
@@ -2062,9 +2068,9 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   hybrid runner documented below, `mimo2` has CPU + full-GPU/prefix-hybrid backends,
   `deepseek_v41` has an explicit wgpu hybrid runner with host-gathered Engram and host-staged
   routed experts, `muse-glimmer` has a wgpu GPU/hybrid prefix runner, and `glm5-next` has CPU +
-  wgpu hybrid GPU/prefix-hybrid backends). `minimaxm31_sakura` is CPU-only
-  (vision `mmproj` image input via the `minimax_m3` tower is supported; DSpark/MTP/NextN drafting,
-  paged/int8 KV, snapshots and speculation on the GPU (except Qwen4) are deferred; GLM-5.3-Flash block 45 and vision are skipped/deferred; MiniMax rejects contexts above
+  wgpu hybrid GPU/prefix-hybrid backends). `minimaxm31_sakura` runs on the CPU or as a wgpu hybrid
+  (image input through an `mmproj` works with every dedicated backend except DeepSeek-V4.1; DSpark/MTP/NextN drafting,
+  paged/int8 KV, snapshots and speculation on the GPU (except Qwen4) are deferred; GLM-5.3-Flash block 45 is skipped; MiniMax rejects contexts above
   raw CLI/engine markup remains). `muse-glimmer` has a
   CPU backend and a wgpu GPU/hybrid prefix runner (see [docs/MUSE_GLIMMER_GPU.md](MUSE_GLIMMER_GPU.md)). Dense weights are re-encoded at load time to
   packed f16 (default), f32, or per-row Q8_0 (32-value blocks with a shared f32 scale, 9 bits/value)
@@ -2089,8 +2095,8 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   tables or non-DeepSeek text containers), legacy GGML and ONNX files and split GGUF checkpoints
   without an adapter are inspect-only with clear hints; `loki convert` supports the same Qwen4
   legacy v3 containers and rejects the DeepSeek two-container pair with a clear hint.
-  `minimaxm31_sakura` is supported on the CPU backend only (with optional CPU vision
-  `mmproj` sidecar for image input, [docs/VISION.md](VISION.md)); `qwen4exp` adds
+  `minimaxm31_sakura` keeps its dense weights in VRAM and shares the routed experts between a
+  VRAM cache and the CPU, or runs on the CPU alone; `qwen4exp` adds
   the wgpu hybrid runner (dense weights/state/routed-expert cache in VRAM, PLE table/routing on
   the CPU, no full-GPU claim), `mimo2` supports CPU and GPU/hybrid execution, `deepseek_v41` adds
   an explicit wgpu hybrid runner (GPU dense/attention/indexer/mHC/raw-expert/Engram projection +
@@ -2102,7 +2108,7 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   [docs/MUSE_GLIMMER_GPU.md](MUSE_GLIMMER_GPU.md)); GPU/hybrid execution for the other
   dedicated backends, MTP/NextN/DSpark drafting (including the validated GLM-5.3-Flash block
   45), batched Muse-Glimmer prompt prefill, paged KV, snapshots, int8 KV, partial per-layer
-  offload for the non-prefix backends and other-model vision/video are deferred and rejected at load
+  offload for the non-prefix backends and video are deferred and rejected at load
   (`mimo2` and `muse-glimmer` are GGUF-only; `muse-glimmer` serve-side ATEM output parsing is
   implemented while raw CLI/engine markup remains; MiniMax-M3 rejects contexts above 32768 tokens
   per slot).
@@ -2388,9 +2394,9 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   `GpuShared::new`).
 - No KV quantization beyond f16/int8 (no fp8/fp4/KIVI), slot save/restore, speculative decoding,
   LoRA, reranking, video/audio, Responses API, embeddings, multi-model router, or WebUI.
-  Image input is limited to the MiniMax-M3 `minimax_m3` vision tower (`--mmproj`/`--image`,
-  OpenAI/Anthropic image content); other towers and the llama-compatible completion endpoint
-  remain text-only.
+  Image input covers Qwen4, GLM-5.3-Flash, MiniMax-M3.1, MiMo-V2.6 and Muse-Glimmer (`--mmproj`/`--image`,
+  OpenAI/Anthropic image content); other models and the llama-compatible completion endpoint
+  are text-only.
 - **Structured output is a constrained-decoding subset (OpenAI `/v1/chat/completions` only):**
   `response_format` supports `json_object` and the JSON Schema subset listed under Features.
   General context-free grammars/regex, banned scripts/words, `$ref`/`$defs`, `pattern`, `format`,
@@ -2432,8 +2438,8 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   are rejected with an explicit `UnsupportedArchitecture` error (for example Gemma, DeepSeek
   V2/V3, Mistral 3/5, Flint, Inkling, or other Qwen4/MiMo/GLM/MiniMax/DeepSeek/Muse geometries
   outside the validated layouts).
-- **Tool-call parsing covers `<tool_call>` JSON blocks, MiniMax XML, Muse ATEM and DeepSeek
-  DSML:** markup from Qwen2.5/Qwen3/Hermes-style templates is parsed into OpenAI `tool_calls` /
+- **Tool-call parsing covers `<tool_call>` blocks with JSON or tagged arguments, MiniMax XML,
+  Muse ATEM and DeepSeek DSML:** markup from Qwen2.5/Qwen3/Qwen4/MiMo/GLM/Hermes-style templates is parsed into OpenAI `tool_calls` /
   Anthropic `tool_use`; `minimaxm31_sakura` dispatches to the MiniMax XML format
   (`]<]minimax[>[<tool_call>` with `<invoke name="...">` / parameter elements; see
   [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md)), `deepseek_v41` to DSML blocks, and
