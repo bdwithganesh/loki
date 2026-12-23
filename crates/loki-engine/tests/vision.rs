@@ -296,11 +296,14 @@ fn tiny_reference_mmproj(projector: &str) -> GgufFile {
     let (hidden, inner, patch, text, proj, table) = (16, 24, 4, 12, 10, 5);
     let (glm, mimo) = (projector == "glm5v", projector == "mimovl");
     let muse = projector == "muse-glimmer";
+    let deepseek = projector == "deepseek_v41";
     let layers = [2, 3, 5][usize::from(mimo) + 2 * usize::from(muse)];
     let mut tensors: Vec<(String, Vec<usize>)> = Vec::new();
     let mut add = |name: String, dims: &[usize]| tensors.push((name, dims.to_vec()));
     add("v.patch_embd.weight".into(), &[patch, patch, 3, hidden]);
-    add("v.patch_embd.weight.1".into(), &[patch, patch, 3, hidden]);
+    if !deepseek {
+        add("v.patch_embd.weight.1".into(), &[patch, patch, 3, hidden]);
+    }
     if !mimo && !muse {
         add("v.patch_embd.bias".into(), &[hidden]);
     }
@@ -319,6 +322,12 @@ fn tiny_reference_mmproj(projector: &str) -> GgufFile {
             linears.push((name("attn_qkv"), hidden, if mimo { 64 } else { 3 * hidden }));
         }
         linears.push((name("attn_out"), queries, hidden));
+        if deepseek {
+            add(name("ffn_gate.weight"), &[hidden, inner]);
+            add(name("ffn_up.weight"), &[hidden, inner]);
+            add(name("ffn_down.weight"), &[inner, hidden]);
+            continue;
+        }
         linears.push((name("ffn_up"), hidden, inner));
         linears.push((name("ffn_down"), inner, hidden));
         if glm || mimo {
@@ -352,6 +361,13 @@ fn tiny_reference_mmproj(projector: &str) -> GgufFile {
         add("mm.0.weight".into(), &[4 * hidden, proj]);
         add("mm.1.weight".into(), &[proj, proj]);
         add("mm.2.weight".into(), &[proj, text]);
+    } else if deepseek {
+        linears.push(("mm.0".into(), 9 * hidden, proj));
+        linears.push(("mm.2".into(), proj, text));
+        for name in ["mm.image_start", "mm.image_newline", "mm.image_end"] {
+            add(name.into(), &[text]);
+        }
+        add("mm.router_bias".into(), &[6, 4]);
     } else {
         add("v.position_embd.weight".into(), &[hidden, table * table]);
         linears.push(("mm.0".into(), 4 * hidden, proj));
@@ -359,7 +375,7 @@ fn tiny_reference_mmproj(projector: &str) -> GgufFile {
     }
     for norm in norms {
         add(format!("{norm}.weight"), &[hidden]);
-        if !glm && !mimo {
+        if !glm && !mimo && !deepseek {
             add(format!("{norm}.bias"), &[hidden]);
         }
     }
@@ -385,7 +401,8 @@ fn tiny_reference_mmproj(projector: &str) -> GgufFile {
         ("block_count", layers),
         ("attention.head_count", if mimo { 4 } else { 2 }),
         ("projection_dim", text),
-        ("spatial_merge_size", 2),
+        ("spatial_merge_size", if deepseek { 3 } else { 2 }),
+        ("temporal_patch_size", if deepseek { 1 } else { 2 }),
     ] {
         b.add_metadata(&format!("clip.vision.{key}"), Value::U64(value as u64));
     }
@@ -420,11 +437,23 @@ fn tiny_towers_match_the_float64_reference() {
     let text = std::fs::read_to_string(data_path("vision_tiny_reference.json")).unwrap();
     let golden: JsonValue = serde_json::from_str(&text).unwrap();
     let pixels = gen_pixels("pixels", 4 * 6 * 3 * 2 * 4 * 4);
-    for projector in ["qwen3vl_merger", "glm5v", "mimovl", "muse-glimmer"] {
+    for projector in [
+        "qwen3vl_merger",
+        "glm5v",
+        "mimovl",
+        "muse-glimmer",
+        "deepseek_v41",
+    ] {
         let gguf = tiny_reference_mmproj(projector);
         let (cfg, layout) = MmprojConfig::from_gguf(&gguf).unwrap();
         let tower = VisionTower::from_parts(gguf, cfg, layout).unwrap();
-        let rows = tower.encode_pixels(&pixels, (1, 4, 6)).unwrap();
+        // DeepSeek takes grids that its 3x3 squares do not fill.
+        let (pixels, grid) = match projector {
+            "deepseek_v41" => (&pixels[..4 * 5 * 3 * 4 * 4], (1, 4, 5)),
+            _ => (&pixels[..], (1, 4, 6)),
+        };
+        let rows = tower.encode_pixels(pixels, grid).unwrap();
+        assert_eq!(tower.router_bias().is_empty(), projector != "deepseek_v41");
         let expected = json_f32_array(&golden[projector]);
         assert_eq!(rows.len(), expected.len());
         let largest = expected.iter().fold(0f32, |m, v| m.max(v.abs()));

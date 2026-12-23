@@ -22,7 +22,7 @@ use loki_formats::legacy_v3_deepseek::{
 use loki_formats::legacy_v3_map::{classify, LegacyArchitecture};
 use loki_formats::{
     inspect, open_model_with_engram, open_model_with_engram_opt, ConvertOptions, FormatError,
-    OpenOptions,
+    MmprojConfig, OpenOptions, VisionProjector,
 };
 use loki_gguf::GgmlType;
 use loki_tokenizer::Tokenizer;
@@ -822,6 +822,158 @@ fn deepseek_v41_degraded_open_skips_companion_resolution_entirely() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A container with a tiny vision tower: every value of the text model is
+/// missing, which the projector does not need.
+fn write_vision_container(dir: &std::path::Path, name: &str, edit: impl Fn(&mut Value)) -> PathBuf {
+    let (hidden, inner, patch, text, layers) = (16, 24, 4, 12, 2);
+    let mut shapes: Vec<(String, Vec<usize>)> = vec![
+        ("patch_embedding".into(), vec![hidden, 3 * patch * patch]),
+        ("patch_bias".into(), vec![hidden]),
+        ("final_norm".into(), vec![hidden]),
+        ("aligner/up".into(), vec![text, 9 * hidden]),
+        ("aligner/up_bias".into(), vec![text]),
+        ("aligner/out".into(), vec![text, text]),
+        ("aligner/out_bias".into(), vec![text]),
+        ("image_start".into(), vec![text]),
+        ("image_end".into(), vec![text]),
+        ("image_newline".into(), vec![text]),
+        ("image_router_bias".into(), vec![4, 6]),
+    ];
+    for layer in 0..layers {
+        for (part, shape) in [
+            ("attention_norm", vec![hidden]),
+            ("attention/qkv", vec![3 * hidden, hidden]),
+            ("attention/qkv_bias", vec![3 * hidden]),
+            ("attention/output", vec![hidden, hidden]),
+            ("attention/output_bias", vec![hidden]),
+            ("mlp_norm", vec![hidden]),
+            ("mlp/gate", vec![inner, hidden]),
+            ("mlp/up", vec![inner, hidden]),
+            ("mlp/down", vec![hidden, inner]),
+        ] {
+            shapes.push((format!("layers/{layer}/{part}"), shape));
+        }
+    }
+    let mut payload: Vec<u8> = Vec::new();
+    let mut objects = Vec::new();
+    let mut bindings = serde_json::Map::new();
+    for (i, (part, shape)) in shapes.iter().enumerate() {
+        // Every tensor holds its own number.
+        payload.resize(payload.len().next_multiple_of(64), 0);
+        let offset = payload.len();
+        for _ in 0..shape.iter().product::<usize>() {
+            payload.extend_from_slice(&(i as f32).to_le_bytes());
+        }
+        objects.push(json!({
+            "id": format!("tensor/{part}"),
+            "kind": "tensor",
+            "shape": shape,
+            "format": "fp32",
+            "layout": "contiguous_le_v1",
+            "offset": offset,
+            "bytes": payload.len() - offset,
+        }));
+        bindings.insert(
+            format!("vision/{part}"),
+            json!({ "object": format!("tensor/{part}") }),
+        );
+    }
+    let mut meta = json!({
+        "components": {"vision": {"config": {
+            "architectures": ["DeepseekV41VisionModel"],
+            "model_type": "deepseek_v41_vision",
+            "num_hidden_layers": layers,
+            "hidden_size": hidden,
+            "num_attention_heads": 2,
+            "intermediate_size": inner,
+            "patch_size": patch,
+            "downsample_ratio": 3,
+            "max_image_tokens": 64,
+            "min_pixels": 144,
+            "rope_theta": 10000.0,
+            "max_wh_ratio": null,
+            "image_token_id": 7,
+            "projection_dim": text,
+            "rms_norm_eps": 1e-6,
+        }, "resources": {}}},
+        "objects": objects,
+        "bindings": bindings,
+        "files": [{"path": null, "payload_bytes": payload.len()}]
+    });
+    edit(&mut meta);
+    let path = dir.join(name);
+    fs::write(
+        &path,
+        build_container_bytes(meta.to_string().as_bytes(), &payload),
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn deepseek_v41_vision_component_opens_as_a_projector() {
+    let dir = temp_dir("vision");
+    let path = write_vision_container(&dir, "tower.ninfer", |_| {});
+    let (gguf, cfg, layout) = MmprojConfig::open(&path).unwrap();
+    assert_eq!(cfg.projector_type, VisionProjector::DeepSeekV41);
+    assert_eq!((cfg.patch_size, cfg.spatial_merge_size), (4, 3));
+    assert_eq!(cfg.temporal_patch_size, 1);
+    assert_eq!(cfg.image_min_pixels, 144);
+    assert_eq!(cfg.image_max_pixels, 64 * 12 * 12);
+    assert_eq!(cfg.layer_norm_eps, 1e-6);
+    assert_eq!((layout.text_hidden_size, layout.tensor_count), (12, 29));
+    // Names point at the bytes of the right bindings.
+    let kernel = gguf.tensor("v.patch_embd.weight").unwrap();
+    assert_eq!(kernel.dims, vec![4, 4, 3, 16]);
+    for (name, value) in [
+        ("v.patch_embd.weight", 0.0),
+        ("mm.2.weight", 5.0),
+        ("mm.image_newline", 9.0),
+        ("mm.router_bias", 10.0),
+        ("v.blk.0.ffn_gate.weight", 17.0),
+        ("v.blk.0.ffn_up.weight", 18.0),
+        ("v.blk.1.ffn_down.weight", 28.0),
+    ] {
+        let values = gguf.tensor_f32(name).unwrap();
+        assert!(values.iter().all(|&v| v == value), "{name}: {}", values[0]);
+    }
+
+    type Edit = fn(&mut Value);
+    let broken: [(&str, Edit, &str); 4] = [
+        (
+            "shape",
+            |m| m["components"]["vision"]["config"]["intermediate_size"] = json!(23),
+            "ffn_gate",
+        ),
+        (
+            "key",
+            |m| m["components"]["vision"]["config"]["patch_size"] = json!("4"),
+            "patch_size",
+        ),
+        (
+            "count",
+            |m| {
+                m["bindings"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("vision/image_end");
+            },
+            "28 tensors instead of 29",
+        ),
+        (
+            "other",
+            |m| m["components"]["vision"]["config"]["model_type"] = json!("other"),
+            "no DeepSeek-V4.1 vision tower",
+        ),
+    ];
+    for (name, edit, message) in broken {
+        let path = write_vision_container(&dir, name, edit);
+        let err = MmprojConfig::open(&path).unwrap_err().to_string();
+        assert!(err.contains(message), "{name}: {err}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn env_path(key: &str, test: &str) -> Option<PathBuf> {
     match std::env::var_os(key) {
         Some(v) if !v.is_empty() => Some(PathBuf::from(v)),
@@ -867,7 +1019,7 @@ fn real_deepseek_v41_inspect_open_and_tokenizer_goldens() {
     assert_eq!(report.tensor_count, 1218);
     assert_eq!(report.resources.len(), 6);
     assert!(
-        report.warnings.iter().any(|w| w.contains("deepseek_v41 adapter: consumed 1037 container bindings (299 vision bindings ignored) -> 1039 GGUF tensors; direct loading materializes 0 bytes")),
+        report.warnings.iter().any(|w| w.contains("deepseek_v41 adapter: consumed 1037 container bindings (299 vision bindings apart) -> 1039 GGUF tensors; direct loading materializes 0 bytes")),
         "{:?}",
         report.warnings
     );

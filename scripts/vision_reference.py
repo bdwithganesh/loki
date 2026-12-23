@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Reference rows for the tiny vision towers of the tests: Qwen4, GLM-5, MiMo, Muse.
+"""Reference rows for the tiny vision towers of the tests: Qwen4, GLM-5, MiMo, Muse,
+DeepSeek.
 
 Computes the towers in float64 with NumPy, independently of the engine, on the
 weights that `crates/loki-engine/tests/vision.rs` generates:
@@ -34,7 +35,7 @@ def tensor(name, *dims):
     """The generated tensor with GGUF `dims`, as an array of reversed shape."""
     raw = random(name)
     values = np.array([next(raw) for _ in range(math.prod(dims))])
-    if name.endswith((".bias", ".attn_sinks")):
+    if name.endswith((".bias", ".attn_sinks")) or name.startswith("mm.image_"):
         values = 0.05 * values
     elif len(dims) == 1:
         values = 1.0 + 0.1 * values
@@ -279,12 +280,54 @@ def muse(side=3):
     return linear(x, "mm.2", PROJ, TEXT, False)
 
 
+def deepseek(rows=4, cols=5, side=3):
+    """Patches row by row, in a grid that squares of 3x3 patches do not fill."""
+    coords = [(r, c) for r in range(rows) for c in range(cols)]
+    n, head = len(coords), HIDDEN // HEADS
+    raw = random("pixels")
+    pixels = [next(raw) for _ in range(n * 3 * PATCH * PATCH)]
+    pixels = np.array(pixels, np.float32).astype(np.float64).reshape(n, -1)
+    kernel = tensor("v.patch_embd.weight", PATCH, PATCH, 3, HIDDEN).reshape(HIDDEN, -1)
+    x = pixels @ kernel.T + tensor("v.patch_embd.bias", HIDDEN)
+
+    freqs = THETA ** (-np.arange(head // 4) / (head // 4))
+    turn = np.array([np.concatenate([r * freqs, c * freqs]) for r, c in coords])
+    turn = np.exp(1j * turn)[:, None]
+
+    def rotate(v):
+        pairs = (v[..., : head // 2] + 1j * v[..., head // 2 :]) * turn
+        return np.concatenate([pairs.real, pairs.imag], -1)
+
+    for layer in range(LAYERS):
+        block = f"v.blk.{layer}."
+        qkv = linear(rms_norm(x, f"{block}ln1"), f"{block}attn_qkv", HIDDEN, 3 * HIDDEN)
+        q, k, v = (part.reshape(n, HEADS, head) for part in np.split(qkv, 3, -1))
+        mixed = masked_attention(rotate(q), rotate(k), v, np.ones((n, n), bool))
+        x = x + linear(mixed, f"{block}attn_out", HIDDEN, HIDDEN)
+        h = rms_norm(x, f"{block}ln2")
+        gate = linear(h, f"{block}ffn_gate", HIDDEN, INNER, False)
+        up = linear(h, f"{block}ffn_up", HIDDEN, INNER, False)
+        h = gate / (1 + np.exp(-gate)) * up
+        x = x + linear(h, f"{block}ffn_down", INNER, HIDDEN, False)
+    x = rms_norm(x, "v.post_ln").reshape(rows, cols, HIDDEN)
+    x = np.pad(x, ((0, -rows % side), (0, -cols % side), (0, 0)))
+    out = [tensor("mm.image_start", TEXT)]
+    for r in range(0, len(x), side):
+        for c in range(0, x.shape[1], side):
+            token = x[r : r + side, c : c + side].transpose(2, 0, 1).reshape(1, -1)
+            token = gelu(linear(token, "mm.0", side * side * HIDDEN, PROJ))
+            out.append(linear(token, "mm.2", PROJ, TEXT)[0])
+        out.append(tensor("mm.image_newline", TEXT))
+    return np.array(out + [tensor("mm.image_end", TEXT)])
+
+
 if __name__ == "__main__":
     towers = {
         "qwen3vl_merger": tower(False),
         "glm5v": tower(True),
         "mimovl": mimo(),
         "muse-glimmer": muse(),
+        "deepseek_v41": deepseek(),
     }
     golden = {
         name: [float(f"{v:.9g}") for v in rows.ravel()] for name, rows in towers.items()

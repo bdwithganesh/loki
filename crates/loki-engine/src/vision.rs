@@ -10,6 +10,7 @@
 //! - `glm5v` (GLM-5.3-Flash)
 //! - `mimovl` (MiMo-V2.6-Flash)
 //! - `muse-glimmer` (Muse-Glimmer 1.5)
+//! - `deepseek_v41` (DeepSeek-V4.1-Flash, from its own container)
 //!
 //! Other projectors are rejected with a clear error.
 
@@ -27,6 +28,7 @@ use loki_gguf::GgufFile;
 use loki_tokenizer::Tokenizer;
 use rayon::prelude::*;
 
+use crate::chat::ChatMessage;
 use crate::matmul::{products, Output};
 use crate::EngineError;
 
@@ -568,6 +570,15 @@ enum Projector {
         fuse: FeedForward,
         out: Linear,
     },
+    /// Normalize, then fuse squares of patches by channel. Learned rows stand
+    /// before the image, after each of its rows and after the image.
+    DeepSeek {
+        norm: Norm,
+        fuse: FeedForward,
+        start: Vec<f32>,
+        newline: Vec<f32>,
+        end: Vec<f32>,
+    },
 }
 
 /// Vision tower bound to a mapped `mmproj` GGUF.
@@ -583,6 +594,8 @@ pub struct VisionTower {
     pre_norm: Option<Norm>,
     blocks: Vec<Block>,
     projector: Projector,
+    /// Router bias of the text model for image tokens, `[layer, expert]`.
+    router_bias: Vec<f32>,
 }
 
 impl VisionTower {
@@ -608,9 +621,11 @@ impl VisionTower {
         if let Err(e) = cfg.require_supported() {
             return unsupported(format!("vision: {e}"));
         }
-        if cfg.temporal_patch_size != 2 {
+        let deepseek = cfg.projector_type == VisionProjector::DeepSeekV41;
+        let frames = if deepseek { 1 } else { 2 };
+        if cfg.temporal_patch_size != frames {
             return unsupported(format!(
-                "vision: the tower requires temporal_patch_size 2, got {}",
+                "vision: the tower requires temporal_patch_size {frames}, got {}",
                 cfg.temporal_patch_size
             ));
         }
@@ -649,7 +664,7 @@ impl VisionTower {
             _ => gelu_exact,
         };
         let glm = cfg.projector_type == VisionProjector::Glm5V;
-        let gated = glm || cfg.projector_type == VisionProjector::MimoVl;
+        let gated = glm || deepseek || cfg.projector_type == VisionProjector::MimoVl;
         let mut blocks = Vec::with_capacity(cfg.num_hidden_layers);
         for layer in 0..cfg.num_hidden_layers {
             let name = |part: &str| format!("v.blk.{layer}.{part}");
@@ -705,6 +720,13 @@ impl VisionTower {
                 fuse: feed_forward("mm.0", None, "mm.1", gelu_exact)?,
                 out: linear("mm.2")?,
             },
+            VisionProjector::DeepSeekV41 => Projector::DeepSeek {
+                norm: norm("v.post_ln")?,
+                fuse: feed_forward("mm.0", None, "mm.2", gelu_exact)?,
+                start: gguf.tensor_f32("mm.image_start")?,
+                newline: gguf.tensor_f32("mm.image_newline")?,
+                end: gguf.tensor_f32("mm.image_end")?,
+            },
             _ => Projector::Minimax {
                 patch: feed_forward("mm.1", None, "mm.2", gelu_exact)?,
                 fuse: feed_forward("mm.merger.fc1", None, "mm.merger.fc2", gelu_exact)?,
@@ -729,6 +751,7 @@ impl VisionTower {
             },
             blocks,
             projector,
+            router_bias: optional_vector(&gguf, "mm.router_bias")?.unwrap_or_default(),
             gguf,
             cfg,
             layout,
@@ -745,6 +768,12 @@ impl VisionTower {
 
     pub fn summary(&self, path: &Path) -> VisionSummary {
         self.cfg.summary(&self.layout, path)
+    }
+
+    /// Router bias `[layer, expert]` that replaces the one of the text model for
+    /// image tokens. Empty if they use the same.
+    pub fn router_bias(&self) -> &[f32] {
+        &self.router_bias
     }
 
     /// Encode a preprocessed image (merged text-aligned rows, row-major
@@ -765,7 +794,7 @@ impl VisionTower {
                 "vision: encode requires a single-frame image grid (t=1, h>0, w>0)".into(),
             ));
         }
-        let merge = self.cfg.spatial_merge_size;
+        let merge = self.cfg.patch_block();
         if gh % merge != 0 || gw % merge != 0 {
             return Err(inference(format!(
                 "vision: grid {gh}x{gw} is not divisible by spatial merge size {merge}"
@@ -796,7 +825,7 @@ impl VisionTower {
                 pixels.len()
             )));
         }
-        // Patches come in merge-block order.
+        // Patches come in squares that are merged later, or row by row.
         let coords: Vec<(usize, usize)> = (0..gh * gw)
             .map(|p| {
                 let (block, inner) = (p / (merge * merge), p % (merge * merge));
@@ -858,7 +887,7 @@ impl VisionTower {
                 pass.give(buffer);
             }
         }
-        self.project(pass, x)
+        self.project(pass, x, gw)
     }
 
     /// Convolution over patch and time. Both temporal slices of an image are the
@@ -890,8 +919,9 @@ impl VisionTower {
         Ok(x)
     }
 
-    /// Map the final patch states to one text-width row per merged token.
-    fn project(&self, pass: &Pass, mut x: Vec<f32>) -> Result<Vec<f32>, EngineError> {
+    /// Map the final patch states to one text-width row per prompt token. `gw`
+    /// is the width of the image in patches.
+    fn project(&self, pass: &Pass, mut x: Vec<f32>, gw: usize) -> Result<Vec<f32>, EngineError> {
         // Patches of one merged token are adjacent, so fusing them is a reshape.
         match &self.projector {
             Projector::Minimax { patch, fuse } => fuse.apply(pass, &patch.apply(pass, &x)?),
@@ -920,7 +950,42 @@ impl VisionTower {
                 map_in_place(&mut merged, gelu_exact);
                 out.apply(pass, &merged)
             }
+            Projector::DeepSeek {
+                norm,
+                fuse,
+                start,
+                newline,
+                end,
+            } => {
+                norm.apply(&mut x);
+                let squares = self.patch_squares(&x, gw);
+                let merged = fuse.apply(pass, &self.patches_by_channel(&squares, fuse.up.cols))?;
+                let row = gw.div_ceil(self.cfg.spatial_merge_size) * start.len();
+                let mut out = start.clone();
+                for row in merged.chunks_exact(row) {
+                    out.extend_from_slice(row);
+                    out.extend_from_slice(newline);
+                }
+                out.extend_from_slice(end);
+                Ok(out)
+            }
         }
+    }
+
+    /// Patches given row by row in the order of the squares that become one
+    /// token. Squares that reach over the edge of the image end in zeros.
+    fn patch_squares(&self, x: &[f32], gw: usize) -> Vec<f32> {
+        let (hidden, side) = (self.cfg.hidden_size, self.cfg.spatial_merge_size);
+        let gh = x.len() / hidden / gw;
+        let cols = gw.div_ceil(side);
+        let mut out = vec![0f32; gh.div_ceil(side) * cols * side * side * hidden];
+        for (p, patch) in x.chunks_exact(hidden).enumerate() {
+            let (row, col) = (p / gw, p % gw);
+            let square = row / side * cols + col / side;
+            let at = square * side * side + row % side * side + col % side;
+            out[at * hidden..][..hidden].copy_from_slice(patch);
+        }
+        out
     }
 
     /// Rows of `width` values, one per merged token, with the values of its
@@ -985,45 +1050,43 @@ pub const IMAGE_PLACEHOLDER: &str = "\u{FFFC}";
 pub const MINIMAX_IMAGE_TOKEN: &str = "]<]image[>[";
 pub const MINIMAX_VISION_START_TOKEN: &str = "]<]start of image[>[";
 pub const MINIMAX_VISION_END_TOKEN: &str = "]<]end of image[>[";
+/// DeepSeek-V4.1 token at every position of an image.
+pub const DEEPSEEK_IMAGE_TOKEN: &str = "<\u{ff5c}deepseek_image\u{ff5c}>";
 /// MiniMax-M3 image token id in the real vocabulary.
 pub const MINIMAX_IMAGE_TOKEN_ID: u32 = 200_025;
 
 /// Special tokens around and in place of an image.
 #[derive(Debug, Clone, Copy)]
 struct ImageTokens {
-    start: &'static str,
     image: &'static str,
-    end: &'static str,
+    /// Tokens before and after the image, if it has any.
+    around: Option<(&'static str, &'static str)>,
 }
 
 impl ImageTokens {
     fn of(projector: &VisionProjector) -> Self {
-        match projector {
-            VisionProjector::Qwen3VlMerger => Self {
-                start: "<|vision_start|>",
-                image: "<|image_pad|>",
-                end: "<|vision_end|>",
-            },
-            VisionProjector::Glm5V => Self {
-                start: "<|begin_of_image|>",
-                image: "<|image|>",
-                end: "<|end_of_image|>",
-            },
-            VisionProjector::MimoVl => Self {
-                start: "<|vision_start|>",
-                image: "<|image_pad|>",
-                end: "<|vision_end|>",
-            },
-            VisionProjector::MuseGlimmer => Self {
-                start: "<|image_start|>",
-                image: "<|patch|>",
-                end: "<|image_end|>",
-            },
-            _ => Self {
-                start: MINIMAX_VISION_START_TOKEN,
-                image: MINIMAX_IMAGE_TOKEN,
-                end: MINIMAX_VISION_END_TOKEN,
-            },
+        let (image, start, end) = match projector {
+            VisionProjector::Qwen3VlMerger | VisionProjector::MimoVl => {
+                ("<|image_pad|>", "<|vision_start|>", "<|vision_end|>")
+            }
+            VisionProjector::Glm5V => ("<|image|>", "<|begin_of_image|>", "<|end_of_image|>"),
+            VisionProjector::MuseGlimmer => ("<|patch|>", "<|image_start|>", "<|image_end|>"),
+            // The rows around the image come from the tower.
+            VisionProjector::DeepSeekV41 => {
+                return Self {
+                    image: DEEPSEEK_IMAGE_TOKEN,
+                    around: None,
+                }
+            }
+            _ => (
+                MINIMAX_IMAGE_TOKEN,
+                MINIMAX_VISION_START_TOKEN,
+                MINIMAX_VISION_END_TOKEN,
+            ),
+        };
+        Self {
+            image,
+            around: Some((start, end)),
         }
     }
 }
@@ -1032,8 +1095,8 @@ impl ImageTokens {
 #[derive(Debug, Clone)]
 pub struct PreparedVisionBatch {
     pub image_token_id: u32,
-    pub vision_start_token_id: u32,
-    pub vision_end_token_id: u32,
+    /// Tokens before and after every image, if the model has them.
+    pub around_token_ids: Option<(u32, u32)>,
     pub text_hidden: usize,
     /// Number of image tokens (rows in `embeddings`).
     pub rows: usize,
@@ -1043,6 +1106,8 @@ pub struct PreparedVisionBatch {
     pub token_counts: Vec<usize>,
     /// Merged-token rows and columns per input image, in image order.
     pub grids: Vec<(usize, usize)>,
+    /// See [`VisionTower::router_bias`].
+    pub router_bias: Vec<f32>,
 }
 
 impl PreparedVisionBatch {
@@ -1055,10 +1120,9 @@ impl PreparedVisionBatch {
         for (idx, &id) in prompt_ids.iter().enumerate() {
             if id == self.image_token_id {
                 positions.push(idx);
-            } else if id == self.vision_start_token_id {
-                starts += 1;
-            } else if id == self.vision_end_token_id {
-                ends += 1;
+            } else if let Some((start, end)) = self.around_token_ids {
+                starts += usize::from(id == start);
+                ends += usize::from(id == end);
             }
         }
         if positions.len() != self.rows {
@@ -1068,10 +1132,10 @@ impl PreparedVisionBatch {
                 self.rows
             )));
         }
-        if starts != self.token_counts.len() || ends != self.token_counts.len() {
+        let images = self.token_counts.len();
+        if self.around_token_ids.is_some() && (starts != images || ends != images) {
             return Err(inference(format!(
-                "vision: prompt has {starts} vision-start and {ends} vision-end tokens, expected {} images",
-                self.token_counts.len()
+                "vision: prompt has {starts} vision-start and {ends} vision-end tokens, expected {images} images"
             )));
         }
         Ok(positions)
@@ -1108,14 +1172,26 @@ impl PreparedVisionBatch {
     }
 }
 
+fn blank_lines_around_images(content: &str) -> String {
+    let mut parts = Vec::new();
+    for (i, text) in content.split(IMAGE_PLACEHOLDER).enumerate() {
+        if i > 0 {
+            parts.push(IMAGE_PLACEHOLDER);
+        }
+        if !text.is_empty() {
+            parts.push(text);
+        }
+    }
+    parts.join("\n\n")
+}
+
 /// Engine-held vision runtime: the loaded tower plus the model's image-token
 /// contract.
 pub struct VisionRuntime {
     tower: Arc<VisionTower>,
     summary: VisionSummary,
     image_token_id: u32,
-    vision_start_token_id: u32,
-    vision_end_token_id: u32,
+    around_token_ids: Option<(u32, u32)>,
     tokens: ImageTokens,
 }
 
@@ -1149,15 +1225,16 @@ impl VisionRuntime {
         };
         let tokens = ImageTokens::of(&tower.config().projector_type);
         let image_token_id = token_id(tokens.image)?;
-        let vision_start_token_id = token_id(tokens.start)?;
-        let vision_end_token_id = token_id(tokens.end)?;
+        let around_token_ids = match tokens.around {
+            Some((start, end)) => Some((token_id(start)?, token_id(end)?)),
+            None => None,
+        };
         let summary = tower.summary(path);
         Ok(Self {
             tower: Arc::new(tower),
             summary,
             image_token_id,
-            vision_start_token_id,
-            vision_end_token_id,
+            around_token_ids,
             tokens,
         })
     }
@@ -1178,22 +1255,29 @@ impl VisionRuntime {
         self.tokens.image
     }
 
-    pub fn vision_start_token_text(&self) -> &'static str {
-        self.tokens.start
-    }
-
-    pub fn vision_end_token_text(&self) -> &'static str {
-        self.tokens.end
-    }
-
     /// Count placeholders in prompt text.
     pub fn placeholder_count(prompt: &str) -> usize {
         prompt.matches(IMAGE_PLACEHOLDER).count()
     }
 
-    /// Expand each `U+FFFC` placeholder in `prompt` into the model's vision
-    /// start token, the required number of image tokens, and the vision end
-    /// token. `token_counts` has one merged-token count per image in order.
+    /// The messages in the layout that the model expects, if that is not theirs:
+    /// DeepSeek separates images from the text around them with blank lines.
+    pub fn separate_images(&self, messages: &[ChatMessage]) -> Option<Vec<ChatMessage>> {
+        let deepseek = self.tower.config().projector_type == VisionProjector::DeepSeekV41;
+        let has_image = |m: &ChatMessage| m.content.contains(IMAGE_PLACEHOLDER);
+        if !deepseek || !messages.iter().any(has_image) {
+            return None;
+        }
+        let mut messages = messages.to_vec();
+        for message in messages.iter_mut().filter(|m| has_image(m)) {
+            message.content = blank_lines_around_images(&message.content);
+        }
+        Some(messages)
+    }
+
+    /// Expand each `U+FFFC` placeholder in `prompt` into the required number of
+    /// image tokens, between the start and end tokens of the model if it has
+    /// them. `token_counts` has one count per image in order.
     pub fn expand_prompt(
         &self,
         prompt: &str,
@@ -1208,13 +1292,12 @@ impl VisionRuntime {
             )));
         }
         let mut out = String::with_capacity(prompt.len() + token_counts.len() * 64);
+        let (start, end) = self.tokens.around.unwrap_or_default();
         for (i, count) in token_counts.iter().enumerate() {
             out.push_str(parts[i]);
-            out.push_str(self.tokens.start);
-            for _ in 0..*count {
-                out.push_str(self.tokens.image);
-            }
-            out.push_str(self.tokens.end);
+            out.push_str(start);
+            out.push_str(&self.tokens.image.repeat(*count));
+            out.push_str(end);
         }
         out.push_str(parts[token_counts.len()]);
         Ok(out)
@@ -1257,13 +1340,55 @@ impl VisionRuntime {
         }
         Ok(PreparedVisionBatch {
             image_token_id: self.image_token_id,
-            vision_start_token_id: self.vision_start_token_id,
-            vision_end_token_id: self.vision_end_token_id,
+            around_token_ids: self.around_token_ids,
             text_hidden,
             rows,
             embeddings,
             token_counts,
             grids,
+            router_bias: self.tower.router_bias().to_vec(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_lines_separate_images_from_text() {
+        let image = IMAGE_PLACEHOLDER;
+        for (content, expected) in [
+            (
+                format!("{image}What is it?"),
+                format!("{image}\n\nWhat is it?"),
+            ),
+            (
+                format!("One:{image}{image}Two"),
+                format!("One:\n\n{image}\n\n{image}\n\nTwo"),
+            ),
+            (image.to_string(), image.to_string()),
+        ] {
+            assert_eq!(blank_lines_around_images(&content), expected);
+        }
+    }
+
+    #[test]
+    fn images_without_start_and_end_tokens_have_positions() {
+        let mut batch = PreparedVisionBatch {
+            image_token_id: 7,
+            around_token_ids: None,
+            text_hidden: 1,
+            rows: 3,
+            embeddings: vec![0.0; 3],
+            token_counts: vec![3],
+            grids: vec![(1, 1)],
+            router_bias: Vec::new(),
+        };
+        assert_eq!(batch.image_positions(&[1, 7, 7, 7, 2]).unwrap(), [1, 2, 3]);
+        assert!(batch.image_positions(&[1, 7, 7, 2]).is_err());
+        batch.around_token_ids = Some((1, 2));
+        assert_eq!(batch.image_positions(&[1, 7, 7, 7, 2]).unwrap(), [1, 2, 3]);
+        assert!(batch.image_positions(&[7, 7, 7, 2]).is_err());
     }
 }

@@ -2619,7 +2619,7 @@ impl<'a> Mapper<'a> {
         }
         if vision_bindings > 0 {
             self.warnings.push(format!(
-                "ignored {vision_bindings} bindings from the vision component (vision tower weights are not loaded)"
+                "{vision_bindings} bindings of the vision component are not part of the text model; image input reads them separately"
             ));
         }
         Ok(self)
@@ -2637,7 +2637,7 @@ pub struct DeepSeekV41Analysis {
     pub plan: TensorPlan,
     pub source_bytes: u64,
     pub bindings_consumed: usize,
-    pub vision_bindings_ignored: usize,
+    pub vision_bindings: usize,
     pub dspark_tensors: usize,
     pub table_attached: bool,
     pub hot_profile: bool,
@@ -2727,7 +2727,7 @@ fn build_plan_inner(
         plan,
         source_bytes: file.file_len(),
         bindings_consumed: mapper.used.len(),
-        vision_bindings_ignored: mapper
+        vision_bindings: mapper
             .file
             .bindings()
             .keys()

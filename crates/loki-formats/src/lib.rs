@@ -28,6 +28,7 @@ pub mod inspect;
 pub mod legacy_v3;
 pub mod legacy_v3_deepseek;
 pub mod legacy_v3_map;
+pub mod legacy_v3_vision;
 pub mod memory;
 pub mod onnx;
 pub mod pickle;

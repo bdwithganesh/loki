@@ -8,6 +8,9 @@ use crate::EngineError;
 /// tokens do not simply count up. Empty for a prompt without images.
 #[derive(Debug, Clone, Default)]
 pub struct PromptImages {
+    /// Expert routing bias of image tokens, `[layer, expert]`, for models that
+    /// have one.
+    router_bias: Vec<f32>,
     /// Row per prompt position, in place of the embedding of its token.
     rows: BTreeMap<usize, Vec<f32>>,
     /// Time, row and column of the first prompt tokens. Those after them count
@@ -33,7 +36,30 @@ impl PromptImages {
                 .map(|&(pos, row)| (pos, row.to_vec()))
                 .collect(),
             positions: positions.to_vec(),
+            router_bias: Vec::new(),
         })
+    }
+
+    /// Route image tokens with this bias, `[layer, expert]`.
+    pub fn with_router_bias(
+        mut self,
+        bias: &[f32],
+        layers: usize,
+        experts: usize,
+    ) -> Result<Self, EngineError> {
+        if bias.len() != layers * experts {
+            return Err(EngineError::Inference(format!(
+                "the router bias of image tokens has {} values instead of {layers} * {experts}",
+                bias.len()
+            )));
+        }
+        self.router_bias = bias.to_vec();
+        Ok(self)
+    }
+
+    /// See [`Self::with_router_bias`].
+    pub fn router_bias(&self) -> &[f32] {
+        &self.router_bias
     }
 
     pub fn is_empty(&self) -> bool {

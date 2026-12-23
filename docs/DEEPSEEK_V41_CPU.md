@@ -3,12 +3,12 @@
 Status: **CPU and wgpu/hybrid GPU text paths implemented** in `loki-formats`,
 `loki-tokenizer`, `loki-engine` and the CLI. DeepSeek-V4.1-Flash-1214 is distributed
 as two legacy v3 containers (`.ninfer`): a main container with the 40-layer text
-model (plus a 3-stage DSpark drafter and an optional vision tower) and a separate
+model (plus a 3-stage DSpark drafter and a vision tower) and a separate
 Engram table companion (~138 GiB + ~103 GiB, ~241 GiB total). Both containers are
 mapped into one read-only virtual GGUF with **zero materialized bytes**.
 
-DSpark tensors are mapped, validated and reported as inert; the vision tower is
-ignored with a warning; paged KV, snapshots and persistent prompt caches are deferred and
+DSpark tensors are mapped, validated and reported as inert; the vision tower
+serves [image input](#image-input); paged KV, snapshots and persistent prompt caches are deferred and
 rejected cleanly. CPU speculative decoding (prompt-lookup / draft GGUF) is supported; the
 GPU hybrid runner falls back to standard decode. The CPU runner is unchanged and
 bit-compatible; the wgpu/hybrid GPU runner is documented separately in
@@ -79,8 +79,8 @@ is a zero-copy range over one of two mmaps.
 
 Counts for the real main container: **1037 consumed bindings** (962 text + 75
 DSpark) plus 2 virtual tensors (`engram_token_map`, `engram_table.weight`) =
-**1039 GGUF tensors**; **299 vision bindings ignored** with a warning; **0 bytes
-materialized**. `source_bytes` is `main.len + engram.len`.
+**1039 GGUF tensors**; **0 bytes materialized**. The 299 vision bindings become a
+second virtual file for [image input](#image-input). `source_bytes` is `main.len + engram.len`.
 
 Synthesized `deepseek_v41.*` metadata mirrors the validated geometry
 (`block_count`, `context_length`, `embedding_length`, `vocab_size`,
@@ -257,13 +257,15 @@ minijinja exposes mapping iteration as a filter while Python-Jinja templates
 call `.items()`, the renderer registers a generic unknown-method callback
 providing mapping `.items()` (plus Python string methods) instead of textually
 rewriting template source, so literal `.items()` text and string literals are
-preserved. Python-compatible `tojson` (shared default `ensure_ascii=true`,
+preserved. Python-compatible `tojson` (shared default `ensure_ascii=false`,
 literal `<>&'`, `", "`/`": "` separators; explicit kwargs override) and
 `raise_exception` are wired by the engine. Rendered prompts match the official
 encoder byte-for-byte for system/reasoning-effort headers, multi-turn assistant
 `</think>` handling, tool schemas and DSML tool calls (assistant
-`function.arguments` should be a JSON object to render parameters; pass-through
-of an OpenAI JSON-string argument is a documented template limitation).
+`function.arguments` may be a JSON object or, as OpenAI clients send it, the JSON
+text of one). The JSON schema of `response_format` is written into the system
+message in the words of the official encoder. `reasoning_effort` `minimal`, `medium`
+and `xhigh` count as `low`, `high` and `max`; `none` turns thinking off.
 
 `ThinkParser::with_initial_reasoning(enabled, in_think)` (and the combined
 `with_options(enabled, minimax, in_think)` carrying master's MiniMax marker
@@ -443,7 +445,7 @@ Env-gated real-artifact tests (never hardcode paths):
 
 * `LOKI_DEEPSEEK_V41_MODEL` + `LOKI_DEEPSEEK_V41_ENGRAM` for
   `loki-formats/tests/legacy_v3_deepseek.rs`: inspect timing/loadability, 1039
-  tensors, 0 materialized bytes, warnings (299 vision ignored, 75 DSpark inert,
+  tensors, 0 materialized bytes, warnings (299 vision bindings apart, 75 DSpark inert,
   Engram attached), metadata keys, dims/types spot checks, sampled zero-copy
   byte equality against container binding offsets, tokenizer goldens, companion
   sibling discovery/digest validation/hot-profile validation/prefix read,
@@ -500,13 +502,33 @@ unless noted; disk page-cache state varies between runs):
   routed-expert host staging; see [`DEEPSEEK_V41_GPU.md`](DEEPSEEK_V41_GPU.md)
   for its coverage table, measured cold/warm speed and honest limits.
 
+## Image input
+
+The container holds the vision tower (`vision/*`, 299 bindings, ~0.97 GiB: 32
+blocks of width 1024). `loki-formats::legacy_v3_vision` opens it as a virtual
+projector file over the same map, so `--image` and image content work without
+`--mmproj`. [`VISION.md`](VISION.md) covers the tower, image sizes and usage.
+
+In the text model a position of an image differs from a text token in three ways,
+on the CPU and on the GPU:
+
+* its embedding is a row of the tower: `start`, then per row of the image its
+  tokens and `newline`, then `end`. All positions carry the token
+  `<｜deepseek_image｜>` (129264);
+* the router picks its experts with the bias of the vision component (`[40, 384]`)
+  instead of `exp_probs_b`;
+* it gets no Engram contribution, and no n-gram reaches over an image.
+
+Attention treats all positions alike, so an image is read token by token like
+text. `scripts/vision_reference.py` checks the tower; the tests
+`image_rows_take_the_place_of_token_embeddings` and
+`gpu_image_rows_match_the_cpu_runner` check the three points.
+
 ## Limits and deferred work
 
 * **DSpark** (3-stage drafter, 75 tensors) is mapped/validated but not
   executed; CPU speculative decoding (prompt-lookup / draft GGUF) is supported while
   DSpark-based speculation is not. Target-layer hidden taps are not produced.
-* **Vision** (`vision/*`, 299 bindings, 267 objects, ~0.97 GiB) is ignored with
-  a warning; image tokens are not processed.
 * **GPU/hybrid execution:** implemented as an explicit wgpu/WGSL hybrid runner in
   `deepseek_v41/gpu.rs` (`--device gpu|auto` with `--gpu-layers all|auto`;
   `--device cpu`/`--gpu-layers 0` stay on this unchanged CPU path). It executes the
@@ -517,7 +539,7 @@ unless noted; disk page-cache state varies between runs):
   host Engram table gather, and host expert staging through an optional host-RAM
   LRU cache. See [`DEEPSEEK_V41_GPU.md`](DEEPSEEK_V41_GPU.md) for the coverage
   table, layout/budget, measured real-checkpoint speed and remaining limits
-  (partial layer offload, VRAM expert cache, batched prefill, DSpark/vision,
+  (partial layer offload, VRAM expert cache, batched prefill, DSpark,
   paged KV/snapshots/int8 remain deferred).
 * **Execution batching/performance**: prefill chunks run through the same
   token-sequential state machine (no batched dense GEMMs or expert grouping),

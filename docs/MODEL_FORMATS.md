@@ -44,7 +44,7 @@ pre-GGUF GGML and ONNX files (inspect-only).
 > Q/K norm vectors) and convert with `loki convert`. Dedicated HF configs for `mimo_v2_flash`,
 > `glm5_next`, `minimax_m3_vl` and `qwen4_exp_text` are recognized by `loki inspect`
 > (`loadable: false` with an adapter-specific hint) but their tensor synthesis is not enabled.
-> Vision `mmproj` sidecars for the MiniMax-M3 tower load via `--mmproj`/`LOKI_MMPROJ` (see
+> Vision `mmproj` sidecars of the supported towers load via `--mmproj`/`LOKI_MMPROJ` (see
 > [docs/VISION.md](VISION.md)); other vision towers are inspect-only and DFlash2 draft GGUFs are
 > not loaded. Muse-Glimmer vision-tower tensors in a
 > multimodal HF directory are skipped with a warning (text model only).
@@ -799,7 +799,8 @@ that sum to 384,006,168 + 384,016,682 rows, RoPE theta 10000 / compressed 160000
 orig 65536 beta 32/1, rms eps 1e-20, hc eps 1e-6, swiglu clamp 10, routed scale 1.5, untied
 head). Optional `dspark` component (`DeepseekV41DSpark`: 3 stages, block 5, markov 256, 128
 experts top-3, noise 128799, target layers 37/38/39) adds 75 `dspark.*` tensors mapped and
-validated but inert; `vision/*` bindings (299 in the real container) are ignored with a warning.
+validated but inert; `vision/*` bindings (299 in the real container) are not part of the text model;
+image input opens them as a projector file ([docs/VISION.md](VISION.md)).
 
 The mapper consumes 962 text bindings + 75 DSpark bindings and adds two virtual tensors
 (`engram_token_map` I32 `[129280]` over the embedded resource bytes, `engram_table.weight` IQ4_NL
@@ -1138,11 +1139,8 @@ paged KV, snapshots, int8 KV, packed expert formats and vision/audio
 remain deferred and rejected. See `docs/MIMO2_CPU.md`, `docs/MIMO2_GPU.md` and
 `docs/SPECULATION.md`. The embedded chat
 template is rendered with minijinja using a Python-compatible `tojson`
-filter registered for all templates (defaults follow Python `json.dumps` `ensure_ascii=true`
-for non-MiniMax templates; MiniMax-M3 templates default bare `tojson` to `ensure_ascii=false`
-with explicit kwargs winning for both,
-literal `<>&'`, no HTML escaping, Python separators; insertion order, literal UTF-8 for
-`ensure_ascii=false`; `indent` accepts none/bools-as-int/widths). Details, golden fixtures and
+filter registered for all templates (bare `tojson` writes literal UTF-8, `ensure_ascii=false`, and explicit kwargs win;
+literal `<>&'`, no HTML escaping, Python separators; insertion order; `indent` accepts none/bools-as-int/widths). Details, golden fixtures and
 deferred work are in `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`.
 
 ## Limits and caveats
@@ -1192,8 +1190,8 @@ deferred work are in `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`.
   `qwen4exp` and `mimo2` have their own validated loaders; `muse-glimmer` HF text checkpoints
   have a dedicated synthesis path with `llama4` tokenizer handling and vision tensors skipped;
   `mimo2` remains GGUF-only, and `glm5-next`/`minimaxm31_sakura`/`qwen4exp` HF configs are
-  inspect-only with clear hints; `clip` `mmproj` GGUFs are parsed/validated and the `minimax_m3`
-  tower executes via `--mmproj`). Legacy non-zip PyTorch checkpoints (torch<1.6), big-endian `.bin` archives,
+  inspect-only with clear hints; `clip` `mmproj` GGUFs are parsed/validated and the
+  supported towers execute via `--mmproj`). Legacy non-zip PyTorch checkpoints (torch<1.6), big-endian `.bin` archives,
   encrypted zips and TorchScript archives are rejected.
 
 ## Dependencies and licenses
@@ -1217,8 +1215,8 @@ deferred work are in `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`.
 ## Remaining work (not in this commit)
 
 - Legacy v3 architecture adapters beyond Qwen4-35B-A3B and the DeepSeek-V4.1-Flash main +
-  Engram companion pair are inspect-only; vision towers and MTP/DSpark execution remain out of
-  scope. Hugging Face SafeTensors/PyTorch conversion is implemented for `muse-glimmer` (text
+  Engram companion pair are inspect-only; the vision tower of other containers and DSpark
+  execution remain out of scope. Hugging Face SafeTensors/PyTorch conversion is implemented for `muse-glimmer` (text
   model); HF tensor synthesis for the other dedicated adapters (`mimo2` fused QKV/stacked expert
   3-D tensors over the fixed 51-block geometry, `glm5-next` split MoE/KDA/MLA/mHC, `minimaxm31_sakura`
   MSA/indexer/MoE, and `qwen4exp` PLE/hyper-connections/GDN/QSA) remains deferred: their HF
@@ -1235,10 +1233,8 @@ deferred work are in `docs/MIMO2_CPU.md` and `docs/MIMO2_GPU.md`.
   GLM-5.3-Flash and MiniMax-M3.1-Flash split shards are implemented on the
   `glm5-next` (CPU + wgpu hybrid GPU) / `minimaxm3` backends (see
   [docs/GLM5_NEXT_CPU.md](GLM5_NEXT_CPU.md), [docs/GLM5_GPU.md](GLM5_GPU.md) and
-  [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md)); MiniMax vision `mmproj` (`minimax_m3`
-  projector) is supported for image input on the CPU via `--mmproj`/`--image` and
-  OpenAI/Anthropic image content ([docs/VISION.md](VISION.md)); Qwen4/GLM/Muse vision towers
-  and video remain deferred/inspect-only. Legacy non-zip PyTorch checkpoints, big-endian archives, encrypted zips,
+  [docs/MINIMAX_M3_CPU.md](MINIMAX_M3_CPU.md)); image input works via `--mmproj`/`--image` and
+  OpenAI/Anthropic image content ([docs/VISION.md](VISION.md)); video remains deferred. Legacy non-zip PyTorch checkpoints, big-endian archives, encrypted zips,
   TorchScript
   archives, GPTQ/AWQ/FP8/bitsandbytes checkpoints and HF MoE checkpoints whose gathers exceed the
   materialization budget are rejected with explicit hints (use `loki convert`).

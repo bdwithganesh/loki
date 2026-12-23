@@ -40,6 +40,7 @@ use crate::host_experts::{
     ExpertMatrix, ExpertView, HostExperts, RoutedExpert, VramExperts,
 };
 use crate::planner::MIB;
+use crate::prompt_images::PromptImages;
 use crate::EngineError;
 
 pub const DEFAULT_DEEPSEEK_V41_VRAM_BUDGET_MIB: u64 = 14_336;
@@ -3227,6 +3228,7 @@ pub struct DeepSeekV41GpuRunner {
     engram_rows: Vec<u64>,
     engram_emb: Vec<f32>,
     prefill_chunk: usize,
+    images: PromptImages,
     #[cfg(test)]
     fail_next_readback: std::cell::Cell<bool>,
 }
@@ -3414,6 +3416,7 @@ impl DeepSeekV41GpuRunner {
             engram_rows,
             engram_emb,
             prefill_chunk: prefill_chunk.max(1),
+            images: PromptImages::default(),
             #[cfg(test)]
             fail_next_readback: std::cell::Cell::new(false),
         })
@@ -3432,6 +3435,7 @@ impl DeepSeekV41GpuRunner {
     pub fn reset(&mut self) {
         self.pos = 0;
         self.tokens.clear();
+        self.images = PromptImages::default();
         self.engram_history = [self.pad_compressed; 3];
         self.shared_topk.clear();
         self.shared_candidates.clear();
@@ -3456,7 +3460,10 @@ impl DeepSeekV41GpuRunner {
             .get(..pos)
             .ok_or_else(|| gpu_err(format!("rewind prefix of {pos} tokens is unavailable")))?
             .to_vec();
+        let mut images = std::mem::take(&mut self.images);
+        images.truncate(pos);
         self.reset();
+        self.images = images;
         for (i, &token) in prefix.iter().enumerate() {
             if let Err(error) = self.forward_inner(token, i, false) {
                 self.reset();
@@ -3512,6 +3519,30 @@ impl DeepSeekV41GpuRunner {
         }
         self.forward_inner(token, pos, true)?;
         Ok(&self.logits)
+    }
+
+    /// Start a prompt whose image tokens take `embeds` for their embeddings and
+    /// `router_bias` (`[layer, expert]`) for the choice of their experts.
+    pub fn prefill_with_images(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        need_last_logits: bool,
+        embeds: &[(usize, &[f32])],
+        router_bias: &[f32],
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        if start_pos != 0 || self.pos != 0 {
+            return Err(EngineError::Inference(
+                "deepseek_v41 images need a prompt that starts at position 0".into(),
+            ));
+        }
+        let cfg = &self.shared.cfg;
+        self.images = PromptImages::new(embeds, &[], cfg.n_embd)?.with_router_bias(
+            router_bias,
+            cfg.n_layer,
+            cfg.n_expert,
+        )?;
+        self.prefill_batch(tokens, start_pos, need_last_logits)
     }
 
     pub fn prefill_batch(
@@ -3841,8 +3872,12 @@ impl DeepSeekV41GpuRunner {
         let max_ngram = cfg.engram_max_ngram;
         let n_expert = cfg.n_expert;
 
-        // Token embedding row dequantized on the host from the container mmap.
-        {
+        // Token embedding row dequantized on the host from the container mmap, or
+        // the row of an image.
+        let image = self.images.row(pos).is_some();
+        if let Some(row) = self.images.row(pos) {
+            self.host_emb.copy_from_slice(row);
+        } else {
             let view = mat_view(&shared.gguf, "token_embd.weight")?;
             if token as usize >= view.rows {
                 return Err(EngineError::InvalidToken(token));
@@ -3853,12 +3888,12 @@ impl DeepSeekV41GpuRunner {
                 .get(start..start + view.row_bytes)
                 .ok_or_else(|| gpu_err("embedding row out of range"))?;
             dequantize_row(view.ty, row, &mut self.host_emb)?;
-            shared.queue.write_buffer(
-                bufs.scratch.as_ref(),
-                sc.xin as u64 * 4,
-                bytemuck::cast_slice(&self.host_emb),
-            );
         }
+        shared.queue.write_buffer(
+            bufs.scratch.as_ref(),
+            sc.xin as u64 * 4,
+            bytemuck::cast_slice(&self.host_emb),
+        );
         let c_new = if self.token_map.is_empty() {
             0
         } else {
@@ -3889,7 +3924,7 @@ impl DeepSeekV41GpuRunner {
                 batch.embed_expand(hidden, hc, sc.xin, sc.stack)?;
             }
             if let Some(li) = engram_idx {
-                if let Some(table) = &self.engram {
+                if let Some(table) = self.engram.as_ref().filter(|_| !image) {
                     let layer_base: u64 = cfg.engram_num_embeddings[..li].iter().sum();
                     let hash_cols = cfg.engram_hash_cols();
                     let m_start = li * max_ngram;
@@ -4220,10 +4255,12 @@ impl DeepSeekV41GpuRunner {
             let (router, x) = routed.split_at(n_expert);
             let mut scores = vec![0.0f32; n_expert];
             sqrt_softplus_scores(router, &mut scores);
-            let bias_start = lw.router_bias as usize;
-            let bias = shared
-                .aux_layout
-                .values
+            let (values, bias_start) = if image {
+                (self.images.router_bias(), layer * n_expert)
+            } else {
+                (&shared.aux_layout.values[..], lw.router_bias as usize)
+            };
+            let bias = values
                 .get(bias_start..bias_start + n_expert)
                 .ok_or_else(|| gpu_err("router bias slice out of range"))?;
             let selected = select_experts(&scores, bias, cfg.n_expert_used);
@@ -4274,11 +4311,12 @@ impl DeepSeekV41GpuRunner {
         }
         if !cfg.engram_layers.is_empty() && max_ngram > 1 {
             let hist = self.engram_history;
-            let mut next = [self.pad_compressed; 3];
-            next[0] = c_new;
-            next[1] = hist[0];
-            next[2] = hist[1];
-            self.engram_history = next;
+            self.engram_history = if image {
+                // No n-gram reaches over an image.
+                [self.pad_compressed; 3]
+            } else {
+                [c_new, hist[0], hist[1]]
+            };
         }
         Ok(())
     }
@@ -4351,7 +4389,6 @@ mod tests {
             engram_hot_profile: false,
             table_attached: true,
             dspark: None,
-            vision_ignored: false,
         }
     }
 
@@ -5212,6 +5249,62 @@ mod tests {
             Err(e) => e.to_string(),
         };
         assert!(err.contains("capacity must be positive"), "{err}");
+    }
+
+    #[test]
+    fn gpu_image_rows_match_the_cpu_runner() {
+        if !gpu_available() {
+            eprintln!("skipping gpu_image_rows_match_the_cpu_runner: no GPU adapter");
+            return;
+        }
+        let gguf = Arc::new(tiny_gguf());
+        let cfg = small_config();
+        let table = Arc::new(EngramTable::new(Arc::clone(&gguf), &cfg, 0, None).unwrap());
+        let options = DeepSeekV41GpuOptions {
+            host_expert_cache_mib: Some(0),
+            ..DeepSeekV41GpuOptions::default()
+        };
+        let shared =
+            DeepSeekV41GpuShared::new(Arc::clone(&gguf), cfg.clone(), 16, 1, options).unwrap();
+        let mut gpu = shared.create_runner(Some(Arc::clone(&table)), 4).unwrap();
+        let mut cpu = DeepSeekV41Runner::new(gguf, cfg.clone(), 16, Some(table), 4).unwrap();
+        let rows: Vec<Vec<f32>> = (0..2)
+            .map(|r| {
+                (0..cfg.n_embd)
+                    .map(|i| ((i * 7 + r * 3) as f32).sin() * 0.3)
+                    .collect()
+            })
+            .collect();
+        let rows = [(2, &rows[0][..]), (3, &rows[1][..])];
+        let near = |a: &[f32], b: &[f32]| {
+            let off = a.iter().zip(b).map(|(a, b)| (a - b).abs());
+            off.fold(0.0f32, f32::max) < 1e-4
+        };
+        let prompt = [3u32, 7, 11, 11, 5, 9];
+        let mut seen: Vec<Vec<f32>> = Vec::new();
+        for favored in 0..2 {
+            let bias: Vec<f32> = (0..cfg.n_layer * cfg.n_expert)
+                .map(|i| if i % 2 == favored { 1e3 } else { 0.0 })
+                .collect();
+            cpu.reset();
+            gpu.reset();
+            let want = cpu.prefill_with_images(&prompt, 0, true, &rows, &bias);
+            let want = want.unwrap().unwrap();
+            let got = gpu.prefill_with_images(&prompt, 0, true, &rows, &bias);
+            assert!(near(&got.unwrap().unwrap(), &want), "bias {favored}");
+            gpu.rewind(4).unwrap();
+            assert_eq!(gpu.engram_history, [gpu.pad_compressed; 3]);
+            gpu.prefill_batch(&prompt[4..5], 4, false).unwrap();
+            assert!(near(gpu.forward_token(prompt[5], 5).unwrap(), &want));
+            assert!(seen.iter().all(|other| !near(other, &want)));
+            seen.push(want);
+        }
+        // The rows are gone after a reset.
+        gpu.reset();
+        cpu.reset();
+        let want = cpu.prefill_batch(&prompt, 0, true).unwrap().unwrap();
+        let got = gpu.prefill_batch(&prompt, 0, true).unwrap().unwrap();
+        assert!(near(&got, &want));
     }
 
     #[test]

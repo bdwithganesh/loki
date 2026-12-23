@@ -24,8 +24,11 @@ pub const DEFAULT_VISION_PIXELS: u64 = 200_704;
 /// The same for Qwen4, which reads its 980 tokens in a few seconds. Text in a
 /// screenshot stays legible.
 pub const DEFAULT_QWEN_VISION_PIXELS: u64 = 1_003_520;
+/// The same for DeepSeek-V4.1: up to 341 tokens. It enlarges every image to at
+/// least half of this.
+pub const DEFAULT_DEEPSEEK_VISION_PIXELS: u64 = 602_112;
 /// Maximum vision patches accepted by one tower forward pass.
-pub const MAX_VISION_PATCHES: usize = 4096;
+pub const MAX_VISION_PATCHES: usize = 9216;
 /// Maximum f32 elements in one tower activation buffer (64 MiB); caps
 /// `patches * hidden_size` for pathological synthetic geometries.
 pub const MAX_VISION_ACTIVATION_VALUES: usize = 16 * 1024 * 1024;
@@ -60,6 +63,8 @@ pub enum VisionError {
     Io(#[from] std::io::Error),
     #[error("GGUF error: {0}")]
     Gguf(#[from] loki_gguf::GgufError),
+    #[error("{0}")]
+    Container(Box<crate::FormatError>),
     #[error("unsupported or corrupt image: {0}")]
     Image(String),
 }
@@ -85,12 +90,15 @@ pub enum VisionProjector {
     MimoVl,
     /// Muse-Glimmer (`muse-glimmer` or `muse-glimmer-1.5`).
     MuseGlimmer,
+    /// DeepSeek-V4.1, whose tower is inside its container (`deepseek_v41`).
+    DeepSeekV41,
     /// Any other projector string.
     Other(String),
 }
 
 /// Projector types with an executable vision tower.
-pub const SUPPORTED_PROJECTORS: &str = "minimax_m3, qwen3vl_merger, glm5v, mimovl, muse-glimmer";
+pub const SUPPORTED_PROJECTORS: &str =
+    "minimax_m3, qwen3vl_merger, glm5v, mimovl, muse-glimmer, deepseek_v41";
 
 impl VisionProjector {
     pub fn parse(name: &str) -> Self {
@@ -100,6 +108,7 @@ impl VisionProjector {
             "glm5v" => VisionProjector::Glm5V,
             "mimovl" => VisionProjector::MimoVl,
             "muse-glimmer" | "muse-glimmer-1.5" => VisionProjector::MuseGlimmer,
+            "deepseek_v41" => VisionProjector::DeepSeekV41,
             other => VisionProjector::Other(other.to_string()),
         }
     }
@@ -111,6 +120,7 @@ impl VisionProjector {
             VisionProjector::Glm5V => "glm5v",
             VisionProjector::MimoVl => "mimovl",
             VisionProjector::MuseGlimmer => "muse-glimmer",
+            VisionProjector::DeepSeekV41 => "deepseek_v41",
             VisionProjector::Other(s) => s,
         }
     }
@@ -398,6 +408,7 @@ impl MmprojConfig {
         };
         let pixel_limit = match projector_type {
             VisionProjector::Qwen3VlMerger => DEFAULT_QWEN_VISION_PIXELS,
+            VisionProjector::DeepSeekV41 => DEFAULT_DEEPSEEK_VISION_PIXELS,
             _ => DEFAULT_VISION_PIXELS,
         };
         let image_min_pixels =
@@ -552,6 +563,26 @@ impl MmprojConfig {
             self.spatial_merge_size,
         )?;
         checked_mul("clip.vision.projection_dim", self.projection_dim, unit)
+    }
+
+    /// Side of the squares of patches that follow each other in the pixels.
+    /// DeepSeek takes its patches row by row and merges them after the blocks.
+    pub fn patch_block(&self) -> usize {
+        match self.projector_type {
+            VisionProjector::DeepSeekV41 => 1,
+            _ => self.spatial_merge_size,
+        }
+    }
+
+    /// Prompt tokens of an image with this grid of patches. DeepSeek adds one at
+    /// the end of every row, one before the image and one after it.
+    pub fn image_tokens(&self, grid_h: usize, grid_w: usize) -> usize {
+        let merge = self.spatial_merge_size;
+        let (rows, cols) = (grid_h.div_ceil(merge), grid_w.div_ceil(merge));
+        match self.projector_type {
+            VisionProjector::DeepSeekV41 => rows * (cols + 1) + 2,
+            _ => rows * cols,
+        }
     }
 
     /// Validate that the projector is executable by this build and return a
@@ -740,13 +771,14 @@ impl MmprojConfig {
         add("v.patch_embd.weight", &[patch, patch, 3, hidden]);
         // Some Muse files hold the sum of both kernels, which is all an image needs.
         let muse = self.projector_type == VisionProjector::MuseGlimmer;
-        if !muse || gguf.tensor("v.patch_embd.weight.1").is_some() {
+        let deepseek = self.projector_type == VisionProjector::DeepSeekV41;
+        if !(muse || deepseek) || gguf.tensor("v.patch_embd.weight.1").is_some() {
             add("v.patch_embd.weight.1", &[patch, patch, 3, hidden]);
         }
         let mimo = self.projector_type == VisionProjector::MimoVl;
         let glm = self.projector_type == VisionProjector::Glm5V;
         let fused_qkv = !muse && self.projector_type != VisionProjector::MinimaxM3;
-        let gated = glm || mimo;
+        let gated = glm || mimo || deepseek;
         let norm_bias = !gated;
         let queries = (self.num_attention_heads * self.head_dim) as u64;
         let kv = (self.num_kv_heads * self.head_dim) as u64;
@@ -770,11 +802,17 @@ impl MmprojConfig {
                 }
             }
             linear("attn_out", queries, hidden);
-            linear("ffn_up", hidden, inner);
-            if gated {
-                linear("ffn_gate", hidden, inner);
+            if deepseek {
+                block("ffn_gate.weight", &[hidden, inner]);
+                block("ffn_up.weight", &[hidden, inner]);
+                block("ffn_down.weight", &[inner, hidden]);
+            } else {
+                linear("ffn_up", hidden, inner);
+                if gated {
+                    linear("ffn_gate", hidden, inner);
+                }
+                linear("ffn_down", inner, hidden);
             }
-            linear("ffn_down", inner, hidden);
             if self.attention[layer] != VisionAttention::Full && mimo {
                 block("attn_sinks", &[self.num_attention_heads as u64]);
             }
@@ -857,6 +895,26 @@ impl MmprojConfig {
                 add("mm.2.weight", &[proj, text]);
                 (proj, merged)
             }
+            VisionProjector::DeepSeekV41 => {
+                let merged = hidden * unit;
+                let proj = proj_hidden("mm.0.weight", 1)?;
+                add("v.patch_embd.bias", &[hidden]);
+                add("v.post_ln.weight", &[hidden]);
+                for (name, cols, rows) in [("mm.0", merged, proj), ("mm.2", proj, text)] {
+                    add(&format!("{name}.weight"), &[cols, rows]);
+                    add(&format!("{name}.bias"), &[rows]);
+                }
+                for name in ["mm.image_start", "mm.image_end", "mm.image_newline"] {
+                    add(name, &[text]);
+                }
+                // One value per expert and layer, which only the text model knows.
+                let router = tensor_named(gguf, "mm.router_bias")?;
+                match router.dims[..] {
+                    [experts, layers] => add("mm.router_bias", &[experts, layers]),
+                    _ => return Err(shape_err(router, &[0, 0])),
+                }
+                (proj, merged)
+            }
             VisionProjector::Other(_) => {
                 self.require_supported()?;
                 unreachable!("require_supported rejects unknown projectors")
@@ -872,9 +930,17 @@ impl MmprojConfig {
         Ok((cfg, layout))
     }
 
-    /// Open and validate an `mmproj` GGUF from disk.
+    /// Open and validate an `mmproj` GGUF from disk, or the vision tower inside
+    /// a DeepSeek-V4.1 container.
     pub fn open(path: &Path) -> Result<(GgufFile, Self, MmprojTensorLayout), VisionError> {
-        let gguf = GgufFile::open(path)?;
+        let container = crate::detect_format(path)
+            .is_ok_and(|found| found.format == crate::ModelFormat::LegacyV3);
+        let gguf = if container {
+            crate::legacy_v3_vision::open_deepseek_v41_vision(path)
+                .map_err(|e| VisionError::Container(Box::new(e)))?
+        } else {
+            GgufFile::open(path)?
+        };
         let (cfg, layout) = Self::from_gguf(&gguf)?;
         Ok((gguf, cfg, layout))
     }
@@ -1580,6 +1646,71 @@ fn glm_resize(image: &RgbImage, factor: usize, min: u64, max: u64) -> RgbImage {
     }
 }
 
+/// Size `(height, width)` of a DeepSeek image with at most `max_tokens` tokens:
+/// the sides rounded up to patches, or the largest that fits in the same shape.
+fn deepseek_size(
+    height: usize,
+    width: usize,
+    cfg: &MmprojConfig,
+    max_tokens: usize,
+) -> (usize, usize) {
+    let (patch, cell) = (cfg.patch_size, cfg.patch_size * cfg.spatial_merge_size);
+    let (mut height, mut width) = (height, width);
+    let (pixels, min_pixels) = ((height * width) as f64, cfg.image_min_pixels as f64);
+    if pixels < min_pixels {
+        let scale = (min_pixels / pixels).sqrt();
+        height = (height as f64 * scale) as usize;
+        width = (width as f64 * scale) as usize;
+    }
+    let (rows, cols) = (height.div_ceil(patch), width.div_ceil(patch));
+    if cfg.image_tokens(rows, cols) <= max_tokens {
+        return (rows * patch, cols * patch);
+    }
+    let shape = height as f64 / width as f64;
+    let cols = ((max_tokens - 2) as f64 / shape + 0.25).sqrt() - 0.5;
+    let rows = cols * shape;
+    if cols < 1.0 {
+        return ((max_tokens - 2) / 2 * cell, cell);
+    }
+    if rows < 1.0 {
+        return (cell, (max_tokens - 3) * cell);
+    }
+    let fit = |cells: f64, side: usize| cells.floor() * cell as f64 / side as f64;
+    let scale = fit(cols, width).min(fit(rows, height));
+    let side = |v: usize| (v as f64 * scale / patch as f64).floor() as usize * patch;
+    (side(height), side(width))
+}
+
+/// Resize without changing the shape, in the middle of a gray canvas.
+fn resize_with_border(image: &RgbImage, height: usize, width: usize) -> RgbImage {
+    let (source_h, source_w) = (image.height as f64, image.width as f64);
+    let shape = source_w / source_h;
+    let canvas_shape = width as f64 / height as f64;
+    let side = |v: f64| (v.round_ties_even() as usize).max(1);
+    let (mut content_h, mut content_w) = (height, width);
+    if shape > canvas_shape {
+        content_h = side(source_h / source_w * width as f64);
+    } else if shape < canvas_shape {
+        content_w = side(source_w / source_h * height as f64);
+    }
+    let content = resize_bicubic(image, content_w, content_h);
+    let middle = |free: usize| (free as f64 * 0.5).round_ties_even() as usize;
+    let (top, left) = (middle(height - content_h), middle(width - content_w));
+    let mut data = vec![127u8; height * width * 3];
+    for (row, pixels) in data
+        .chunks_exact_mut(width * 3)
+        .skip(top)
+        .zip(content.data.chunks_exact(content_w * 3))
+    {
+        row[left * 3..][..pixels.len()].copy_from_slice(pixels);
+    }
+    RgbImage {
+        width,
+        height,
+        data,
+    }
+}
+
 /// Preprocessed image ready for the vision tower.
 #[derive(Debug, Clone)]
 pub struct PreparedImage {
@@ -1589,14 +1720,15 @@ pub struct PreparedImage {
     pub resized_height: usize,
     /// Patch grid `(t, h, w)`; images use `t = 1`.
     pub grid_thw: (usize, usize, usize),
-    /// Normalized patches in merge-block token order, each `patch_dim()` wide.
+    /// Normalized patches in squares of [`MmprojConfig::patch_block`], each
+    /// `patch_dim()` wide.
     pub pixels: Vec<f32>,
-    /// Number of merged text tokens this image produces.
+    /// Number of prompt tokens this image produces.
     pub merged_tokens: usize,
 }
 
 /// Preprocess a decoded RGB image: resize as the model expects, rescale,
-/// normalize and patchify (`[C,T,ps,ps]` per patch, merge-block order).
+/// normalize and patchify (`[C,T,ps,ps]` per patch).
 pub fn preprocess_image(
     image: &RgbImage,
     cfg: &MmprojConfig,
@@ -1613,7 +1745,8 @@ pub fn preprocess_image(
         .image_max_pixels
         .min(cfg.pixel_limit)
         .min(MAX_VISION_PATCHES as u64 * patch_pixels);
-    if cfg.image_min_pixels > max_pixels {
+    let deepseek = cfg.projector_type == VisionProjector::DeepSeekV41;
+    if cfg.image_min_pixels > max_pixels && !deepseek {
         return Err(VisionError::Limit {
             what: "vision image pixels".into(),
             limit: max_pixels,
@@ -1624,6 +1757,12 @@ pub fn preprocess_image(
         VisionProjector::MuseGlimmer => {
             let (height, width) = muse_size(image.height, image.width, factor, max_pixels);
             resize(image, width, height, LANCZOS)
+        }
+        VisionProjector::DeepSeekV41 => {
+            // Fewer than 4 tokens do not fit an image.
+            let max_tokens = (max_pixels / (factor * factor) as u64).max(4) as usize;
+            let (height, width) = deepseek_size(image.height, image.width, cfg, max_tokens);
+            resize_with_border(image, height, width)
         }
         _ => {
             let (height, width) = smart_resize(
@@ -1648,7 +1787,7 @@ pub fn preprocess_image(
             limit: MAX_VISION_PATCHES as u64,
         });
     }
-    let merge = cfg.spatial_merge_size;
+    let merge = cfg.patch_block();
     if grid_h % merge != 0 || grid_w % merge != 0 {
         return Err(VisionError::Image(
             "resized grid is not divisible by spatial merge size".into(),
@@ -1688,7 +1827,6 @@ pub fn preprocess_image(
             }
         }
     }
-    let merged_tokens = (grid_h / merge) * (grid_w / merge);
     Ok(PreparedImage {
         source_width: image.width,
         source_height: image.height,
@@ -1696,7 +1834,7 @@ pub fn preprocess_image(
         resized_height,
         grid_thw: (1, grid_h, grid_w),
         pixels,
-        merged_tokens,
+        merged_tokens: cfg.image_tokens(grid_h, grid_w),
     })
 }
 
@@ -1959,5 +2097,105 @@ mod tests {
         assert!(first_patch.iter().all(|&v| v == 1.0));
         let last_patch = &prep.pixels[prep.pixels.len() - 14 * 14..];
         assert!(last_patch.iter().all(|&v| v == -1.0));
+    }
+
+    fn deepseek_cfg() -> MmprojConfig {
+        MmprojConfig {
+            projector_type: VisionProjector::DeepSeekV41,
+            temporal_patch_size: 1,
+            spatial_merge_size: 3,
+            image_min_pixels: 544 * 544,
+            image_max_pixels: 1024 * 42 * 42,
+            pixel_limit: DEFAULT_DEEPSEEK_VISION_PIXELS,
+            ..minimax_cfg()
+        }
+    }
+
+    /// The expected sizes come from the image processor of the model.
+    #[test]
+    fn deepseek_sizes_match_the_reference() {
+        let cfg = deepseek_cfg();
+        for (height, width, max_tokens, expected) in [
+            (720, 1280, 1024, (728, 1288, 578)),
+            (720, 1280, 341, (546, 966, 314)),
+            (50, 100, 1024, (392, 770, 202)),
+            (544, 544, 1024, (546, 546, 184)),
+            (3000, 4000, 1024, (1134, 1512, 1001)),
+            (1777, 333, 341, (1568, 294, 306)),
+            (9000, 20, 341, (7098, 42, 340)),
+            (20, 9000, 341, (28, 11550, 278)),
+            (3000, 3000, 8, (84, 84, 8)),
+            (1, 1, 1024, (546, 546, 184)),
+        ] {
+            let (h, w) = deepseek_size(height, width, &cfg, max_tokens);
+            let tokens = cfg.image_tokens(h / 14, w / 14);
+            assert_eq!((h, w, tokens), expected, "{height}x{width}, {max_tokens}");
+        }
+    }
+
+    /// The expected bytes come from Pillow's `ImageOps.pad`.
+    #[test]
+    fn a_border_keeps_the_shape_like_the_reference() {
+        let data = (0..4usize)
+            .flat_map(|y| (0..7usize).map(move |x| (x, y)))
+            .flat_map(|(x, y)| [x * 37 + y * 11, x * x * 9 + y * 50, 200 - x * 20 + y * 13])
+            .map(|v| (v % 256) as u8)
+            .collect();
+        let image = RgbImage {
+            width: 7,
+            height: 4,
+            data,
+        };
+        let expected = [
+            127, 127, 127, 127, 127, 127, 0, 0, 200, 22, 2, 187, 53, 17, 170, 82, 42, 155, 111, 79,
+            139, 140, 125, 123, 169, 209, 108, 200, 186, 91, 224, 58, 78, 127, 127, 127, 127, 127,
+            127, 127, 127, 127, 6, 32, 209, 29, 36, 196, 60, 51, 179, 89, 76, 164, 118, 113, 148,
+            147, 173, 132, 176, 119, 117, 207, 74, 100, 231, 102, 87, 127, 127, 127, 127, 127, 127,
+            127, 127, 127, 14, 75, 221, 39, 79, 208, 70, 94, 191, 99, 119, 176, 128, 156, 160, 157,
+            236, 144, 186, 114, 129, 217, 50, 112, 241, 149, 99, 127, 127, 127, 127, 127, 127, 127,
+            127, 127, 24, 118, 232, 48, 122, 219, 79, 137, 202, 108, 163, 187, 137, 199, 171, 166,
+            199, 155, 195, 124, 140, 226, 111, 123, 249, 191, 110, 127, 127, 127, 127, 127, 127,
+            127, 127, 127, 31, 152, 241, 55, 156, 228, 86, 171, 211, 115, 201, 196, 144, 233, 180,
+            173, 59, 164, 202, 64, 149, 233, 160, 132, 255, 225, 119, 127, 127, 127,
+        ];
+        let padded = resize_with_border(&image, 5, 12);
+        assert_eq!((padded.width, padded.height), (12, 5));
+        assert_eq!(padded.data, expected);
+        let tall = resize_with_border(&image, 9, 9);
+        let gray = |row: usize| tall.data[row * 27..][..27].iter().all(|&v| v == 127);
+        let rows: Vec<bool> = (0..9).map(gray).collect();
+        assert_eq!(
+            rows,
+            [true, true, false, false, false, false, false, true, true]
+        );
+    }
+
+    #[test]
+    fn deepseek_patches_go_row_by_row() {
+        let cfg = deepseek_cfg();
+        let image = RgbImage {
+            width: 560,
+            height: 546,
+            data: (0..560 * 546)
+                .flat_map(|i| [(i % 560 / 14) as u8, (i / 560 / 14) as u8, 0])
+                .collect(),
+        };
+        let prepared = preprocess_image(&image, &cfg).unwrap();
+        assert_eq!(prepared.grid_thw, (1, 39, 40));
+        // 13 rows of 14 tokens, the last of which covers one column of patches.
+        assert_eq!(prepared.merged_tokens, 13 * 15 + 2);
+        let patch_dim = 3 * 14 * 14;
+        assert_eq!(prepared.pixels.len(), 39 * 40 * patch_dim);
+        for (patch, pixels) in prepared.pixels.chunks_exact(patch_dim).enumerate() {
+            let value = |v: usize| (v as f32 / 255.0 - 0.5) / 0.5;
+            assert_eq!(pixels[0], value(patch % 40));
+            assert_eq!(pixels[14 * 14], value(patch / 40));
+        }
+        // A limit below the smallest size still gives an image.
+        let small = MmprojConfig {
+            pixel_limit: 64 * 42 * 42,
+            ..cfg
+        };
+        assert!(preprocess_image(&image, &small).unwrap().merged_tokens <= 64);
     }
 }

@@ -57,9 +57,10 @@ minimal Win32 kernel32 bindings.
 - **Deep model coverage.** Dedicated adapters for `qwen4exp`, `mimo2`, `muse-glimmer`,
   `deepseek_v41`, `glm5-next`, and `minimaxm31_sakura`, plus dense/MoE families
   (`llama`, `mistral`, `qwen2`, `qwen3`, `qwen3moe`, `mixtral`). See [Supported Models](#supported-models).
-- **Image input.** Qwen4, GLM-5.3-Flash, MiniMax-M3.1-Flash, MiMo-V2.6-Flash and Muse-Glimmer
-  read PNG and JPEG images:
-  `--mmproj PATH` / `LOKI_MMPROJ` loads the vision projector of the model, and images come from
+- **Image input.** Qwen4, GLM-5.3-Flash, MiniMax-M3.1-Flash, MiMo-V2.6-Flash, Muse-Glimmer and
+  DeepSeek-V4.1-Flash read PNG and JPEG images:
+  `--mmproj PATH` / `LOKI_MMPROJ` loads the vision projector of the model (DeepSeek has it in its
+  own container and needs no option), and images come from
   `--image` or OpenAI/Anthropic image content (`data:` URL or local path). The tower runs in Rust
   on the CPU; `--image-max-pixels` sets how much detail an image keeps. Other towers, video and
   audio are rejected. See [`docs/VISION.md`](docs/VISION.md).
@@ -101,7 +102,7 @@ backend × format × command capability registry and deferred-option matrix is i
   (GLM-5.3-Flash, CPU + wgpu hybrid GPU backend; split GGUF shard sets), **`minimaxm31_sakura`**
   (MiniMax-M3.1-Flash, CPU backend, including split GGUF shard sets), **`deepseek_v41`**
   (DeepSeek-V4.1-Flash CPU and wgpu hybrid GPU backends from two legacy v3 `.ninfer`
-  containers: main text model plus Engram table companion; DSpark/vision deferred) and
+  containers: main text model plus Engram table companion; image input; DSpark deferred) and
   **`muse-glimmer`** (Muse-Glimmer 1.5 30B dense text, CPU + wgpu GPU/hybrid prefix backend).
   Unsupported architectures are rejected with clear errors.
 - **Split GGUF shard sets** (`<prefix>-NNNNN-of-MMMMM.gguf`): open zero-copy from any shard path or
@@ -167,7 +168,7 @@ backend × format × command capability registry and deferred-option matrix is i
   tokenizer and chat template come from the container resources and reproduce the GGUF tokenizer.
   DeepSeek-V4.1-Flash-1214 containers load directly into the `deepseek_v41` backend as a
   zero-copy two-mmap virtual GGUF (1037 consumed bindings -> 1039 tensors: 962 text, 2 virtual
-  Engram table/token-map, 75 inert DSpark; 299 vision bindings ignored) with a companion Engram
+  Engram table/token-map, 75 inert DSpark; 299 vision bindings open apart, for image input) with a companion Engram
   table container resolved once by strict sibling discovery (ambiguous matches rejected, declared
   `table_sha256` must match) or `--engram-table`/env (env applies only to DeepSeek mains, and
   `--no-engram` skips companion resolution entirely); other legacy-v3 text
@@ -336,7 +337,7 @@ backend × format × command capability registry and deferred-option matrix is i
   [`docs/MIMO2_CPU.md`](docs/MIMO2_CPU.md), [`docs/MIMO2_GPU.md`](docs/MIMO2_GPU.md) and
   [`docs/SPECULATION.md`](docs/SPECULATION.md).
 - **DeepSeek-V4.1-Flash-1214 (`deepseek_v41`) CPU + wgpu hybrid GPU backends:** two-container legacy v3 loading
-  (main 40-layer text model + DSpark + ignored vision, and the ~103 GiB Engram table companion),
+  (main 40-layer text model + DSpark + vision tower, and the ~103 GiB Engram table companion),
   zero-copy virtual GGUF with 1039 tensors and 0 bytes materialized, strict geometry/schedule/
   Engram-hash validation, per-token identity-reset mHC 4-stream Sinkhorn blocks, sparse compressed
   attention with a two-level indexer/candidate-block prefilter and attention sinks, 384-expert
@@ -353,7 +354,7 @@ backend × format × command capability registry and deferred-option matrix is i
   on the host and routed experts are evaluated by the CPU from a host-RAM tier or on the GPU from a
   VRAM cache; measured decode 7.5–9.1 tok/s ([`docs/DECODE_PERFORMANCE.md`](docs/DECODE_PERFORMANCE.md))
   vs ~0.63 tok/s on the CPU path, which is unchanged.
-  The Engram companion requirement, DSpark execution, vision, speculative decoding on the GPU, paged KV,
+  The Engram companion requirement, DSpark execution, speculative decoding on the GPU, paged KV,
   snapshots, int8 KV, persistent caches, partial layer offload, batched dense prefill/expert
   grouping and `loki convert` remain deferred and rejected/recorded
   cleanly; see [`docs/DEEPSEEK_V41_CPU.md`](docs/DEEPSEEK_V41_CPU.md) and
@@ -850,7 +851,7 @@ GPU tests run on the real adapter when available and print skip messages when no
   host Engram gather, host router/indexer selection readbacks and host expert LRU/mmap staging;
   see [`docs/DEEPSEEK_V41_GPU.md`](docs/DEEPSEEK_V41_GPU.md)). CPU speculative decoding
   (prompt-lookup / draft GGUF) is supported; GPU hybrid falls back to standard decode. DSpark
-  execution, vision, partial layer offload, paged KV, snapshots, int8 KV, batched prefill and a
+  execution, partial layer offload, paged KV, snapshots, int8 KV, batched prefill and a
   VRAM-resident expert LRU are deferred (rejected/recorded cleanly; the CPU path keeps mmap
   demand paging). Real-model tests are env-gated (`LOKI_DEEPSEEK_V41_MODEL`,
   `LOKI_DEEPSEEK_V41_ENGRAM`); the release CLI inspect/info/tokenize/run smoke and measured

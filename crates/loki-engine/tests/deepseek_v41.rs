@@ -27,6 +27,8 @@ use serde_json::json;
 #[path = "../src/deepseek_v41/test_fixture.rs"]
 mod test_fixture;
 use test_fixture::*;
+mod image_rows;
+use image_rows::assert_image_rows_act_like_token;
 
 fn small_config() -> DeepSeekV41Config {
     DeepSeekV41Config {
@@ -84,7 +86,6 @@ fn small_config() -> DeepSeekV41Config {
         engram_hot_profile: false,
         table_attached: true,
         dspark: None,
-        vision_ignored: false,
     }
 }
 
@@ -295,6 +296,48 @@ fn synthetic_empty_engram_layers_still_validates_ngram_size() {
     assert_eq!(cfg.engram_hash_cols(), 0);
     let runner = DeepSeekV41Runner::new(gguf, cfg, 8, None, 2).unwrap();
     assert!(runner.engram_table().is_none());
+}
+
+#[test]
+fn image_rows_take_the_place_of_token_embeddings() {
+    let gguf = Arc::new(tiny_gguf());
+    let cfg = small_config();
+    let bias = |layer: usize| {
+        gguf.tensor_f32(&format!("blk.{layer}.exp_probs_b.bias"))
+            .unwrap()
+    };
+    let bias: Vec<f32> = (0..LAYERS).flat_map(bias).collect();
+    // Without the Engram table an image token differs from others in nothing but
+    // its embedding, as long as it is routed with the same bias.
+    let prompt = [3, 7, 11, 11, 5, 9, 2];
+    let mut runner = DeepSeekV41Runner::new(Arc::clone(&gguf), cfg.clone(), 16, None, 4).unwrap();
+    assert_image_rows_act_like_token!(runner, gguf, &prompt, 29, &bias);
+
+    // With the table, the id under an image row says nothing, to the image or to
+    // the tokens after it.
+    let table = Arc::new(EngramTable::new(Arc::clone(&gguf), &cfg, 0, None).unwrap());
+    let row = gguf.tensor_row_f32("token_embd.weight", 29).unwrap();
+    let rows = [(2, &row[..]), (3, &row[..])];
+    let mut runner = DeepSeekV41Runner::new(gguf, cfg, 16, Some(table), 4).unwrap();
+    let mut answer = |prompt: &[u32], bias: &[f32]| {
+        runner.reset();
+        let logits = runner.prefill_with_images(prompt, 0, true, &rows, bias);
+        logits.map(Option::unwrap)
+    };
+    let logits = answer(&prompt, &bias).unwrap();
+    assert_eq!(logits, answer(&[3, 7, 13, 17, 5, 9, 2], &bias).unwrap());
+    assert_ne!(logits, answer(&[3, 7, 11, 11, 6, 9, 2], &bias).unwrap());
+    // The bias decides on the experts, and it must cover all of them.
+    let favor = |parity: usize| -> Vec<f32> {
+        let bias = |i: usize| if i % 2 == parity { 1e3 } else { 0.0 };
+        (0..LAYERS * EXPERTS as usize).map(bias).collect()
+    };
+    assert_ne!(
+        answer(&prompt, &favor(0)).unwrap(),
+        answer(&prompt, &favor(1)).unwrap()
+    );
+    let err = answer(&prompt, &bias[1..]).unwrap_err().to_string();
+    assert!(err.contains("router bias"), "{err}");
 }
 
 #[test]
@@ -1323,7 +1366,7 @@ fn real_deepseek_v41_engine_load_summary_tokenizer_and_chat_goldens() {
             .info()
             .warnings
             .iter()
-            .any(|w| w.contains("ignored 299 bindings from the vision component")),
+            .any(|w| w.contains("299 bindings of the vision component")),
         "{:?}",
         engine.info().warnings
     );

@@ -966,7 +966,7 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   (`DeepseekV41EngramTable`/`deepseek_v41_engram`, IQ4_NL 768,022,850 rows x 256, `NFNGHOT1`
   hot profile) synthesize one read-only virtual GGUF over two mmaps: 1037 consumed bindings
   (962 text + 75 inert DSpark) + 2 virtual Engram tensors = 1039 tensors, 0 bytes materialized,
-  299 vision bindings ignored. Container/engine validation enforces canonical geometry (40
+  the 299 vision bindings open apart, for image input. Container/engine validation enforces canonical geometry (40
   layers, hidden 5120, vocab 129,280, 64 heads x 512 with rope tail 64, q/o LoRA 1280/1024 with
   8 groups, window 128, ratios `[0,0,2x18,1x20]`, KV sources 2/8/14/20, index sources
   2/8/14/20/24/28/32/36, candidate source 20 / 2048 blocks of 8, indexer 32x128 top-512, 384
@@ -1076,7 +1076,7 @@ slots; `/props.moe_perf` reports startup `preload_ns`/`preload_slots`/`preload_b
   `<mm:think>`/`</mm:think>` and stray closing markers; serve `/v1/chat/completions` and
   `/v1/messages` switch to the MiniMax XML tool-call parser for this architecture (streaming and
   non-streaming). Image input for this model, Qwen4, GLM-5.3-Flash, MiMo-V2.6-Flash and Muse-Glimmer goes through a
-  `clip` `mmproj` sidecar: `--mmproj PATH`/`LOKI_MMPROJ` validates the tower and its width
+  `clip` `mmproj` sidecar (DeepSeek-V4.1-Flash has its tower in its container): `--mmproj PATH`/`LOKI_MMPROJ` validates the tower and its width
   against the text model at load; `--image`, OpenAI `image_url`/`input_image` and Anthropic image
   blocks (data: URL or local PNG/JPEG path, strict size/pixel/request caps) are encoded on the CPU
   and replace the embeddings of the prompt's image tokens; `ModelInfo.vision` and `/props` report
@@ -1203,7 +1203,7 @@ Custom files can be downloaded with
 # optional: --device auto|cpu|gpu   --gpu-weights f16|f32|q8_0   --gpu-layers N|auto
 #           --kv-type f16|int8     --vram-budget-mib 12288
 #           --mmproj PATH          (vision projector of the model, see VISION.md; LOKI_MMPROJ)
-#           --image-max-pixels N   (scale larger images down to N pixels; default 1003520 for Qwen4, 200704 otherwise; LOKI_IMAGE_MAX_PIXELS)
+#           --image-max-pixels N   (scale larger images down to N pixels; default 1003520 for Qwen4, 602112 for DeepSeek, 200704 otherwise; LOKI_IMAGE_MAX_PIXELS)
 #           --speculative default|off|mtp|auto|prompt|draft   --draft-model PATH|ID   --draft-max N
 #           --prompt-cache-dir DIR --slot-save-path DIR
 #           --kv-page-dir DIR --kv-pool-mib MIB --kv-page-kib KIB
@@ -1285,10 +1285,10 @@ curl http://127.0.0.1:8080/completion \
 | `POST /v1/cache/clear` | serialized against request admission and run on `spawn_blocking`; returns `409 cache_busy` while a request is running; enters a clearing epoch, cancels queued autosaves, waits out an in-flight snapshot, clears all slot prefix caches and (when `--prompt-cache-dir` is set) removes the model's auto-persist files |
 | `GET /v1/models`, `GET /v1/models/{id}` | model alias, context limits, modalities, `meta`, backend, architecture name, `format`, `kv_type`, `warnings` |
 | `GET /v1/models/{id}/residency` | reports the model as `resident` (suspend unsupported) |
-| `POST /v1/chat/completions` | OpenAI chat, JSON or SSE, `stream_options.include_usage`, `logprobs`/`top_logprobs`, `logit_bias`, `response_format` JSON subset; `image_url`/`input_image`/`image` content parts (data URL or local path) when the server has a vision `--mmproj` |
+| `POST /v1/chat/completions` | OpenAI chat, JSON or SSE, `stream_options.include_usage`, `logprobs`/`top_logprobs`, `logit_bias`, `response_format` JSON subset; `image_url`/`input_image`/`image` content parts (data URL or local path) when the model has a vision tower |
 | `POST /v1/completions` | OpenAI legacy completions (`echo`, stop, legacy `logprobs`, `logit_bias`, SSE) |
 | `POST /completion`, `/completions` | llama.cpp native completion (string or token prompt, SSE) |
-| `POST /v1/messages` | Anthropic Messages (text/thinking/image blocks, SSE, stop sequences); image blocks accept base64/url data URLs or local paths when the server has a vision `--mmproj` |
+| `POST /v1/messages` | Anthropic Messages (text/thinking/image blocks, SSE, stop sequences); image blocks accept base64/url data URLs or local paths when the model has a vision tower |
 | `POST /v1/messages/count_tokens` | token count of the rendered Anthropic prompt |
 | `POST /tokenize`, `POST /detokenize` | tokenizer in llama.cpp shape |
 | `POST /apply-template` | renders a chat body to `{"prompt": ...}` |
@@ -2069,7 +2069,7 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   `deepseek_v41` has an explicit wgpu hybrid runner with host-gathered Engram and host-staged
   routed experts, `muse-glimmer` has a wgpu GPU/hybrid prefix runner, and `glm5-next` has CPU +
   wgpu hybrid GPU/prefix-hybrid backends). `minimaxm31_sakura` runs on the CPU or as a wgpu hybrid
-  (image input through an `mmproj` works with every dedicated backend except DeepSeek-V4.1; DSpark/MTP/NextN drafting,
+  (image input through an `mmproj` works with every dedicated backend, and DeepSeek-V4.1 needs none; DSpark/MTP/NextN drafting,
   paged/int8 KV, snapshots and speculation on the GPU (except Qwen4) are deferred; GLM-5.3-Flash block 45 is skipped; MiniMax rejects contexts above
   raw CLI/engine markup remains). `muse-glimmer` has a
   CPU backend and a wgpu GPU/hybrid prefix runner (see [docs/MUSE_GLIMMER_GPU.md](MUSE_GLIMMER_GPU.md)). Dense weights are re-encoded at load time to
@@ -2394,7 +2394,7 @@ OpenAI logprobs + `logit_bias` were live-verified on CPU (release, Qwen2.5-0.5B-
   `GpuShared::new`).
 - No KV quantization beyond f16/int8 (no fp8/fp4/KIVI), slot save/restore, speculative decoding,
   LoRA, reranking, video/audio, Responses API, embeddings, multi-model router, or WebUI.
-  Image input covers Qwen4, GLM-5.3-Flash, MiniMax-M3.1, MiMo-V2.6 and Muse-Glimmer (`--mmproj`/`--image`,
+  Image input covers Qwen4, GLM-5.3-Flash, MiniMax-M3.1, MiMo-V2.6, Muse-Glimmer (`--mmproj`/`--image`) and DeepSeek-V4.1 (`--image`,
   OpenAI/Anthropic image content); other models and the llama-compatible completion endpoint
   are text-only.
 - **Structured output is a constrained-decoding subset (OpenAI `/v1/chat/completions` only):**

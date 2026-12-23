@@ -233,7 +233,6 @@ pub struct DeepSeekV41Summary {
     pub dspark: Option<DSparkConfig>,
     pub dspark_tensors_mapped: usize,
     pub dspark_inert: bool,
-    pub vision_ignored: bool,
 }
 
 /// Validated DeepSeek-V4.1-Flash configuration.
@@ -293,7 +292,6 @@ pub struct DeepSeekV41Config {
     pub engram_hot_profile: bool,
     pub table_attached: bool,
     pub dspark: Option<DSparkConfig>,
-    pub vision_ignored: bool,
 }
 
 impl DeepSeekV41Config {
@@ -842,9 +840,6 @@ impl DeepSeekV41Config {
             engram_hot_profile,
             table_attached,
             dspark,
-            vision_ignored: gguf
-                .get_str("general.source_format")
-                .is_some_and(|s| s == "legacy_v3"),
         })
     }
 
@@ -990,7 +985,6 @@ impl DeepSeekV41Config {
             dspark: self.dspark.clone(),
             dspark_tensors_mapped: if self.dspark.is_some() { 75 } else { 0 },
             dspark_inert: self.dspark.is_some(),
-            vision_ignored: self.vision_ignored,
         }
     }
 

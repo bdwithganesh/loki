@@ -1766,8 +1766,7 @@ mod slot_tests {
                 "expert_io_threads": 8,
                 "dspark": null,
                 "dspark_tensors_mapped": 75,
-                "dspark_inert": true,
-                "vision_ignored": true
+                "dspark_inert": true
             },
             "deepseek_v41_gpu": {
                 "backend": "gpu (deepseek_v41 hybrid)",

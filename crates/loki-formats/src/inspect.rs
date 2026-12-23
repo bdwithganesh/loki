@@ -768,14 +768,14 @@ fn inspect_legacy_v3(entry: &Path, path: &Path) -> Result<ModelReport, FormatErr
                 Ok(analysis) => {
                     let plan = &analysis.plan;
                     warnings.push(format!(
-                        "deepseek_v41 adapter: consumed {} container bindings ({} vision bindings ignored) -> {} GGUF tensors; direct loading materializes 0 bytes (0.00 GiB) and keeps every tensor zero-copy",
+                        "deepseek_v41 adapter: consumed {} container bindings ({} vision bindings apart) -> {} GGUF tensors; direct loading materializes 0 bytes (0.00 GiB) and keeps every tensor zero-copy",
                         analysis.bindings_consumed,
-                        analysis.vision_bindings_ignored,
+                        analysis.vision_bindings,
                         plan.tensors.len()
                     ));
                     if let Some(info) = table {
                         warnings.push(format!(
-                            "deepseek_v41 requirements: Engram companion attached ({} rows x {}, {} bytes, {}){}; CPU-first text path; DSpark ({} tensors mapped, inert), vision (deferred) and GPU execution are deferred",
+                            "deepseek_v41 requirements: Engram companion attached ({} rows x {}, {} bytes, {}){}; DSpark ({} tensors mapped, inert) is not executed",
                             info.rows,
                             info.row_width,
                             info.table_bytes,
@@ -791,7 +791,7 @@ fn inspect_legacy_v3(entry: &Path, path: &Path) -> Result<ModelReport, FormatErr
                         ));
                     } else {
                         warnings.push(format!(
-                            "deepseek_v41 requirements: Engram companion table NOT attached; CPU-first text path needs the sibling Engram container (or --engram-table / LOKI_DEEPSEEK_V41_ENGRAM); degraded --no-engram runs are possible; DSpark ({} tensors mapped, inert), vision (deferred) and GPU execution are deferred",
+                            "deepseek_v41 requirements: Engram companion table NOT attached; the text model needs the sibling Engram container (or --engram-table / LOKI_DEEPSEEK_V41_ENGRAM); degraded --no-engram runs are possible; DSpark ({} tensors mapped, inert) is not executed",
                             analysis.dspark_tensors
                         ));
                     }

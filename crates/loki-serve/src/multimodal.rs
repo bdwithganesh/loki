@@ -255,7 +255,7 @@ pub fn ensure_vision_ready(state: &AppState) -> Result<(), String> {
     };
     if info.vision.is_none() {
         return Err(
-            "image input requires a multimodal projector: start the server with --mmproj PATH (or set LOKI_MMPROJ)"
+            "image input requires a vision tower: start the server with --mmproj PATH (or set LOKI_MMPROJ)"
                 .into(),
         );
     }

@@ -273,8 +273,9 @@ struct Cli {
         value_name = "N"
     )]
     expert_io_threads: usize,
-    /// Multimodal vision projector (`mmproj`) GGUF sidecar; enables `--image`
-    /// prompts for Qwen4, GLM-5.3 and MiniMax-M3.1.
+    /// Multimodal vision projector (`mmproj`) GGUF of the model; enables images
+    /// for Qwen4, GLM-5.3, MiniMax-M3.1, MiMo-V2.6 and Muse-Glimmer. The
+    /// DeepSeek-V4.1 container brings its own.
     #[arg(
         long = "mmproj",
         global = true,
@@ -283,7 +284,8 @@ struct Cli {
     )]
     mmproj: Option<PathBuf>,
     /// Scale input images down to this many pixels. More pixels show finer
-    /// detail and take longer [default: 1003520 for Qwen4, else 200704].
+    /// detail and take longer [default: 1003520 for Qwen4, 602112 for DeepSeek,
+    /// else 200704].
     #[arg(long, global = true, env = "LOKI_IMAGE_MAX_PIXELS", value_name = "N")]
     image_max_pixels: Option<u64>,
     #[command(subcommand)]
@@ -1312,7 +1314,7 @@ fn cmd_run(args: RunArgs, models_dir: &Path, rt: RuntimeFlags) -> Result<()> {
         .map(|p| std::fs::read(p).with_context(|| format!("failed to read image {}", p.display())))
         .collect::<Result<Vec<_>>>()?;
     if !images.is_empty() && !engine.has_vision() {
-        bail!("--image requires a multimodal projector: pass --mmproj PATH (or set LOKI_MMPROJ) for a supported vision model");
+        bail!("--image requires a vision tower: pass --mmproj PATH (or set LOKI_MMPROJ) for a supported vision model");
     }
     let sentinels = || loki::engine::IMAGE_PLACEHOLDER.repeat(images.len());
 

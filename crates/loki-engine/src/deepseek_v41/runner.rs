@@ -25,6 +25,7 @@ use crate::deepseek_v41::ops::{
 };
 use crate::deepseek_v41::state::SlotState;
 use crate::forward::{mat_view, matvec_view};
+use crate::prompt_images::PromptImages;
 use crate::EngineError;
 
 fn mv(
@@ -365,6 +366,7 @@ pub struct DeepSeekV41Runner {
     engram: Option<Arc<EngramTable>>,
     token_map: Vec<u32>,
     prefill_chunk: usize,
+    images: PromptImages,
 }
 
 impl DeepSeekV41Runner {
@@ -440,6 +442,7 @@ impl DeepSeekV41Runner {
             engram,
             token_map,
             prefill_chunk: prefill_chunk.max(1),
+            images: PromptImages::default(),
         })
     }
 
@@ -447,6 +450,7 @@ impl DeepSeekV41Runner {
         self.state.reset(&self.cfg, self.weights.pad_compressed);
         self.pos = 0;
         self.tokens.clear();
+        self.images = PromptImages::default();
     }
 
     pub fn rewind(&mut self, pos: usize) -> Result<(), EngineError> {
@@ -472,7 +476,10 @@ impl DeepSeekV41Runner {
                 ))
             })?
             .to_vec();
+        let mut images = std::mem::take(&mut self.images);
+        images.truncate(pos);
         self.reset();
+        self.images = images;
         for (i, &token) in prefix.iter().enumerate() {
             if let Err(error) = self.forward_inner(token, i, false) {
                 self.reset();
@@ -527,6 +534,30 @@ impl DeepSeekV41Runner {
         }
         self.forward_inner(token, pos, true)?;
         Ok(&self.logits)
+    }
+
+    /// Start a prompt whose image tokens take `embeds` for their embeddings and
+    /// `router_bias` (`[layer, expert]`) for the choice of their experts.
+    pub fn prefill_with_images(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        need_last_logits: bool,
+        embeds: &[(usize, &[f32])],
+        router_bias: &[f32],
+    ) -> Result<Option<Vec<f32>>, EngineError> {
+        if start_pos != 0 || self.pos != 0 {
+            return Err(EngineError::Inference(
+                "deepseek_v41 images need a prompt that starts at position 0".into(),
+            ));
+        }
+        let cfg = &self.cfg;
+        self.images = PromptImages::new(embeds, &[], cfg.n_embd)?.with_router_bias(
+            router_bias,
+            cfg.n_layer,
+            cfg.n_expert,
+        )?;
+        self.prefill_batch(tokens, start_pos, need_last_logits)
     }
 
     pub fn prefill_batch(
@@ -661,6 +692,9 @@ impl DeepSeekV41Runner {
             &mut self.scratch,
             self.engram.as_deref(),
             token,
+            self.images
+                .row(pos)
+                .map(|row| (row, self.images.router_bias())),
             c_new,
             pos,
             need_logits,
@@ -997,6 +1031,8 @@ fn sparse_attend(
 }
 
 /// Run one token through the whole network (single-token sequential state).
+/// An `image` token brings its embedding and router bias (`[layer, expert]`). It
+/// takes no part in the n-grams of the Engram table.
 #[allow(clippy::too_many_arguments)]
 fn forward_core(
     gguf: &GgufFile,
@@ -1006,6 +1042,7 @@ fn forward_core(
     scratch: &mut Scratch,
     engram: Option<&EngramTable>,
     token: u32,
+    image: Option<(&[f32], &[f32])>,
     c_new: u32,
     pos: usize,
     need_logits: bool,
@@ -1018,7 +1055,10 @@ fn forward_core(
     let eps = cfg.rms_eps;
 
     // Embedding row -> stack (identity copy in all streams).
-    {
+    let emb = &mut scratch.xin;
+    if let Some((row, _)) = image {
+        emb.copy_from_slice(row);
+    } else {
         let view = mat_view(gguf, "token_embd.weight")?;
         if token as usize >= view.rows {
             return Err(EngineError::InvalidToken(token));
@@ -1028,11 +1068,10 @@ fn forward_core(
             .bytes
             .get(start..start + view.row_bytes)
             .ok_or_else(|| EngineError::Inference("embedding row out of range".into()))?;
-        let emb = &mut scratch.xin;
         dequantize_row(view.ty, row, emb)?;
-        for s in 0..hc {
-            scratch.stack[s * hidden..(s + 1) * hidden].copy_from_slice(emb);
-        }
+    }
+    for s in 0..hc {
+        scratch.stack[s * hidden..(s + 1) * hidden].copy_from_slice(emb);
     }
     // Official `Transformer.forward` starts every token's mHC collapse from
     // the identity stream mix `[1, 0, ...]`; a previous token's final FFN pre
@@ -1050,7 +1089,7 @@ fn forward_core(
     for layer in 0..cfg.n_layer {
         // Engram injection before this layer's attention.
         if let Some(li) = cfg.engram_layer_index(layer) {
-            if let Some(table) = engram {
+            if let Some(table) = engram.filter(|_| image.is_none()) {
                 engram_forward(
                     gguf,
                     cfg,
@@ -1329,7 +1368,11 @@ fn forward_core(
             &mut scratch.router,
         )?;
         sqrt_softplus_scores(&scratch.router, &mut scratch.scores);
-        let selected = select_experts(&scratch.scores, &lw.router_bias, cfg.n_expert_used);
+        let bias = match image {
+            Some((_, bias)) => &bias[layer * cfg.n_expert..(layer + 1) * cfg.n_expert],
+            None => &lw.router_bias,
+        };
+        let selected = select_experts(&scratch.scores, bias, cfg.n_expert_used);
         let route_w = route_weights(&scratch.scores, &selected, cfg.routed_scale);
         let inter = cfg.moe_inter;
         let lim = lw.swiglu_exp;
@@ -1439,11 +1482,11 @@ fn forward_core(
     }
     if !cfg.engram_layers.is_empty() && max_ngram > 1 {
         let hist = state.engram_history;
-        let mut next = [weights.pad_compressed; 3];
-        next[0] = c_new;
-        next[1] = hist[0];
-        next[2] = hist[1];
-        state.engram_history = next;
+        state.engram_history = match image {
+            // No n-gram reaches over an image.
+            Some(_) => [weights.pad_compressed; 3],
+            None => [c_new, hist[0], hist[1]],
+        };
     }
     Ok(())
 }
@@ -1511,7 +1554,6 @@ mod tests {
             engram_hot_profile: false,
             table_attached: true,
             dspark: None,
-            vision_ignored: false,
         }
     }
 

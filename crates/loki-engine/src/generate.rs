@@ -1134,6 +1134,7 @@ impl RunnerBackend {
         need_last_logits: bool,
         embeds: &[(usize, &[f32])],
         positions: &[[u32; 3]],
+        router_bias: &[f32],
     ) -> Result<Option<Vec<f32>>, EngineError> {
         if embeds.is_empty() {
             return self.prefill_tokens(tokens, start_pos, need_last_logits);
@@ -1181,6 +1182,13 @@ impl RunnerBackend {
             #[cfg(feature = "gpu")]
             RunnerBackend::Mimo2Hybrid(r) => {
                 r.prefill_with_images(tokens, start_pos, need_last_logits, embeds)
+            }
+            RunnerBackend::DeepSeekV41(r) => {
+                r.prefill_with_images(tokens, start_pos, need_last_logits, embeds, router_bias)
+            }
+            #[cfg(feature = "gpu")]
+            RunnerBackend::DeepSeekV41Gpu(r) => {
+                r.prefill_with_images(tokens, start_pos, need_last_logits, embeds, router_bias)
             }
             _ => Err(EngineError::UnsupportedFeature(
                 "this backend does not take image embeddings".into(),
@@ -6060,6 +6068,7 @@ impl Engine {
         // hot-profile row-id scan) while opening the main container; reuse that
         // result instead of re-opening and re-scanning it here.
         let opened_companion = opened.engram_companion.clone();
+        let container = opened.format == loki_formats::ModelFormat::LegacyV3;
         let gguf = Arc::new(opened.gguf);
         let mut tokenizer = Tokenizer::from_gguf(&gguf)?;
         let qwen4exp = gguf.architecture() == Some(QWEN4EXP_ARCH);
@@ -6900,19 +6909,23 @@ impl Engine {
             ModelKind::SentencePiece => "llama",
         }
         .to_string();
+        let open_vision = |path: &Path| {
+            let max_pixels = options.image_max_pixels;
+            crate::vision::VisionRuntime::open(path, config.n_embd, &tokenizer, max_pixels)
+        };
         let vision_runtime = if let Some(mmproj_path) = options.mmproj.as_deref() {
-            if !(minimaxm3 || qwen4exp || glm5_next || muse_glimmer || mimo2) {
+            if !(minimaxm3 || qwen4exp || glm5_next || muse_glimmer || mimo2 || deepseek_v41) {
                 return Err(EngineError::UnsupportedFeature(format!(
-                    "vision: image input is supported for {MINIMAXM3_ARCH}, {QWEN4EXP_ARCH}, {GLM5_NEXT_ARCH}, {MUSE_GLIMMER_ARCH} and {MIMO2_ARCH}, not for '{}'",
+                    "vision: image input is supported for {MINIMAXM3_ARCH}, {QWEN4EXP_ARCH}, {GLM5_NEXT_ARCH}, {MUSE_GLIMMER_ARCH}, {MIMO2_ARCH} and {DEEPSEEK_V41_ARCH}, not for '{}'",
                     config.arch
                 )));
             }
-            Some(crate::vision::VisionRuntime::open(
-                mmproj_path,
-                config.n_embd,
-                &tokenizer,
-                options.image_max_pixels,
-            )?)
+            Some(open_vision(mmproj_path)?)
+        } else if deepseek_v41 && container {
+            // The container brings its own tower. Text works without it.
+            open_vision(path)
+                .map_err(|e| warnings.push(format!("no image input: {e}")))
+                .ok()
         } else {
             None
         };
@@ -7775,10 +7788,15 @@ impl Engine {
         messages: &[ChatMessage],
         opts: &ChatOptions,
     ) -> Result<crate::chat::RenderedChat, EngineError> {
+        let separated = self
+            .inner
+            .vision
+            .as_ref()
+            .and_then(|vision| vision.separate_images(messages));
         let prompt = render_chat_template(
             self.inner.chat_template.as_deref(),
             &self.inner.tokenizer,
-            messages,
+            separated.as_deref().unwrap_or(messages),
             opts,
         )?;
         let starts_in_reasoning =
@@ -7815,8 +7833,8 @@ impl Engine {
         self.generate_with_images(req, images, None, |_| {})
     }
 
-    /// Generate with image inputs. Requires a loaded `mmproj` vision tower
-    /// (`EngineOptions::mmproj`), a text prompt containing one `U+FFFC` image
+    /// Generate with image inputs. Requires a vision tower
+    /// (`EngineOptions::mmproj`, or inside a DeepSeek container), a text prompt containing one `U+FFFC` image
     /// placeholder per image, and `prompt_tokens == None`.
     pub fn generate_with_images<F>(
         &self,
@@ -7833,7 +7851,7 @@ impl Engine {
         }
         let runtime = self.inner.vision.as_ref().ok_or_else(|| {
             EngineError::UnsupportedFeature(
-                "image input requires a multimodal projector: pass --mmproj PATH (or set LOKI_MMPROJ)"
+                "image input requires a vision tower: pass --mmproj PATH (or set LOKI_MMPROJ)"
                     .into(),
             )
         })?;
@@ -8024,6 +8042,7 @@ impl Engine {
                 true,
                 &embed_pairs,
                 &rope_positions,
+                vision.map_or(&[], |batch| &batch.router_bias),
             )?;
             slot.kv_tokens.extend_from_slice(tail);
             if is_cancelled() {

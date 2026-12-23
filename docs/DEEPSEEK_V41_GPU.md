@@ -356,7 +356,7 @@ The measured cost breakdown (release, warm and cold) is:
   unless a GPU-resident pool/indirect gather is added).
 - **Partial layer offload:** `--gpu-layers 1..39` is rejected; only full 40-layer
   hybrid or CPU is supported.
-- **Deferred features unchanged:** DSpark drafting/execution, vision,
+- **Deferred features unchanged:** DSpark drafting/execution,
   paged KV, slot snapshots/persistent prompt caches, int8 KV and next-token
   batching are not implemented and remain explicit rejections. CPU speculative
   decoding (prompt-lookup / draft GGUF) is supported; GPU/hybrid falls back to
