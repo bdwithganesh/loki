@@ -247,6 +247,265 @@ pub fn qwen4_pre_tokenizer() -> Value {
     })
 }
 
+/// GPT-4o / Llama-4 (o200k) pre-tokenizer used by Muse-Glimmer (`tokenizer.ggml.pre = llama4`).
+pub fn llama4_pre_tokenizer() -> Value {
+    json!({
+        "type": "Sequence",
+        "pretokenizers": [
+            {
+                "type": "Split",
+                "pattern": {
+                    "Regex": r"(?:[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*)(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+                },
+                "behavior": "isolated",
+                "invert": false
+            },
+            {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false}
+        ]
+    })
+}
+
+pub const MUSE_VOCAB: usize = 259;
+pub const MUSE_E: usize = 32;
+pub const MUSE_LAYERS: usize = 2;
+pub const MUSE_FF: usize = 48;
+pub const MUSE_HEADS: usize = 4;
+pub const MUSE_HEADS_KV: usize = 2;
+pub const MUSE_HEAD_DIM: usize = 8;
+pub const MUSE_SLIDING_WINDOW: usize = 4;
+pub const MUSE_QK_SCALE: f32 = 3.87;
+pub const MUSE_EOS: u32 = 256;
+pub const MUSE_EOT: u32 = 257;
+
+/// Build a tiny Muse-Glimmer Hugging Face directory (`MuseGlimmerTextConfig`
+/// shape, or the multimodal `MuseGlimmerConfig` wrapper with ignored vision
+/// tensors). Returns `(dir, source_tensors)`.
+pub fn write_tiny_muse_glimmer_hf_dir(
+    tag: &str,
+    dtype: &str,
+    wrapper: bool,
+) -> (PathBuf, Vec<StTensor>) {
+    let dir = temp_dir(tag);
+    let text_cfg = json!({
+        "model_type": "muse_glimmer_text",
+        "vocab_size": MUSE_VOCAB,
+        "hidden_size": MUSE_E,
+        "intermediate_size": MUSE_FF,
+        "num_hidden_layers": MUSE_LAYERS,
+        "num_attention_heads": MUSE_HEADS,
+        "num_key_value_heads": MUSE_HEADS_KV,
+        "head_dim": MUSE_HEAD_DIM,
+        "hidden_activation": "silu",
+        "max_position_embeddings": 64,
+        "rms_norm_eps": 1e-5,
+        "post_norm_eps": 1e-8,
+        "final_logit_softcapping": 20.0,
+        "qk_scale_factor": MUSE_QK_SCALE,
+        "output_multiplier": 0.19611613513818404,
+        "attention_bias": false,
+        "sliding_window": MUSE_SLIDING_WINDOW,
+        "layer_types": ["sliding_attention", "full_attention"],
+        "rope_parameters": {"rope_type": "default", "rope_theta": 500000.0},
+        "layer_rope_theta": [500000.0, 0],
+        "tie_word_embeddings": false,
+        "bos_token_id": null,
+        "eos_token_id": MUSE_EOS,
+        "pad_token_id": null,
+    });
+    let cfg = if wrapper {
+        json!({
+            "model_type": "muse_glimmer",
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "_name_or_path": "tiny-muse-glimmer",
+            "text_config": text_cfg,
+            "vision_config": {"model_type": "muse_glimmer_vision"},
+            "image_token_id": 258,
+        })
+    } else {
+        let mut c = text_cfg;
+        c["architectures"] = json!(["MuseGlimmerTextModel"]);
+        c["_name_or_path"] = json!("tiny-muse-glimmer");
+        c
+    };
+    write_file(
+        &dir,
+        "config.json",
+        serde_json::to_string_pretty(&cfg).unwrap().as_bytes(),
+    );
+    let (tok, _) = tiny_bpe_tokenizer_json(
+        &[],
+        &[
+            ("</s>", true),
+            ("<|eot|>", true),
+            ("<|begin_of_text|>", true),
+        ],
+        llama4_pre_tokenizer(),
+    );
+    write_file(&dir, "tokenizer.json", &tok);
+    let tok_cfg = json!({
+        "eos_token": "</s>",
+        "bos_token": null,
+        "pad_token": null,
+        "unk_token": null,
+        "add_bos_token": false,
+        "add_eos_token": false,
+        "chat_template": "{% for m in messages %}<|begin_of_text|>{{ m['role'] }}: {{ m['content'] }}<|eot|>{% endfor %}{% if add_generation_prompt %}<|begin_of_text|>assistant: {% endif %}"
+    });
+    write_file(
+        &dir,
+        "tokenizer_config.json",
+        serde_json::to_string(&tok_cfg).unwrap().as_bytes(),
+    );
+
+    let e = MUSE_E;
+    let vocab = MUSE_VOCAB;
+    let q_dim = MUSE_HEADS * MUSE_HEAD_DIM;
+    let kv_dim = MUSE_HEADS_KV * MUSE_HEAD_DIM;
+    let ff = MUSE_FF;
+    let mut seed = 1usize;
+    let mut vals = |n: usize| -> Vec<f32> {
+        let out: Vec<f32> = (0..n)
+            .map(|i| {
+                let x = ((i * 2654435761usize + seed * 40503 + 17) % 1009) as f32 / 1009.0;
+                (x - 0.5) * 0.16
+            })
+            .collect();
+        seed += 1;
+        out
+    };
+    let mut tensors: Vec<StTensor> = Vec::new();
+    let add = |tensors: &mut Vec<StTensor>, name: &str, shape: &[u64], values: &[f32]| match dtype {
+        "F32" => tensors.push(StTensor::f32(name, shape, values)),
+        "BF16" => tensors.push(StTensor::bf16(name, shape, values)),
+        "F16" => tensors.push(StTensor::f16(name, shape, values)),
+        other => panic!("unsupported dtype {other}"),
+    };
+    let prefix = if wrapper {
+        "model.language_model."
+    } else {
+        "model."
+    };
+    add(
+        &mut tensors,
+        &format!("{prefix}embed_tokens.weight"),
+        &[vocab as u64, e as u64],
+        &vals(e * vocab),
+    );
+    // Ordinary final RMSNorm gain (no +1 shift).
+    add(
+        &mut tensors,
+        &format!("{prefix}norm.weight"),
+        &[e as u64],
+        &vals(e).iter().map(|v| 1.0 + v).collect::<Vec<_>>(),
+    );
+    add(
+        &mut tensors,
+        "lm_head.weight",
+        &[vocab as u64, e as u64],
+        &vals(e * vocab),
+    );
+    for l in 0..MUSE_LAYERS {
+        let p = |s: &str| format!("{prefix}layers.{l}.{s}");
+        // Centered norms whose HF weights are zero-centered (GGUF stores 1+w).
+        add(
+            &mut tensors,
+            &p("input_layernorm.weight"),
+            &[e as u64],
+            &vals(e),
+        );
+        add(
+            &mut tensors,
+            &p("post_attention_layernorm.weight"),
+            &[e as u64],
+            &vals(e),
+        );
+        add(
+            &mut tensors,
+            &p("pre_feedforward_layernorm.weight"),
+            &[e as u64],
+            &vals(e),
+        );
+        add(
+            &mut tensors,
+            &p("post_feedforward_layernorm.weight"),
+            &[e as u64],
+            &vals(e),
+        );
+        add(
+            &mut tensors,
+            &p("self_attn.q_proj.weight"),
+            &[q_dim as u64, e as u64],
+            &vals(q_dim * e),
+        );
+        add(
+            &mut tensors,
+            &p("self_attn.k_proj.weight"),
+            &[kv_dim as u64, e as u64],
+            &vals(kv_dim * e),
+        );
+        add(
+            &mut tensors,
+            &p("self_attn.v_proj.weight"),
+            &[kv_dim as u64, e as u64],
+            &vals(kv_dim * e),
+        );
+        add(
+            &mut tensors,
+            &p("self_attn.o_proj.weight"),
+            &[e as u64, q_dim as u64],
+            &vals(e * q_dim),
+        );
+        add(
+            &mut tensors,
+            &p("self_attn.gate_proj.weight"),
+            &[q_dim as u64, e as u64],
+            &vals(q_dim * e),
+        );
+        add(
+            &mut tensors,
+            &p("mlp.gate_proj.weight"),
+            &[ff as u64, e as u64],
+            &vals(ff * e),
+        );
+        add(
+            &mut tensors,
+            &p("mlp.up_proj.weight"),
+            &[ff as u64, e as u64],
+            &vals(ff * e),
+        );
+        add(
+            &mut tensors,
+            &p("mlp.down_proj.weight"),
+            &[e as u64, ff as u64],
+            &vals(e * ff),
+        );
+    }
+    if wrapper {
+        // Vision tensors ignored by the text-only synthesis, exercising the
+        // multimodal checkpoint skip path.
+        add(
+            &mut tensors,
+            "model.vision_tower.layers.0.attn.q_proj.weight",
+            &[4, 4],
+            &vals(16),
+        );
+        add(
+            &mut tensors,
+            "model.vision_adapter.fc1.weight",
+            &[4, 4],
+            &vals(16),
+        );
+        add(
+            &mut tensors,
+            "model.vision_projection.weight",
+            &[4, 4],
+            &vals(16),
+        );
+    }
+    write_safetensors(&dir.join("model.safetensors"), &tensors);
+    (dir, tensors)
+}
+
 pub fn classic_gpt2_pre_tokenizer() -> Value {
     json!({
         "type": "Sequence",

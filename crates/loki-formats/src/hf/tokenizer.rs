@@ -561,8 +561,14 @@ fn has_bare_number_class(pattern: &str) -> bool {
 /// classes, or `None` if it is not recognized.
 fn classify_regex(pattern: &str) -> Option<&'static str> {
     let p = pattern.trim();
-    if p.contains("\\p{M}") {
+    if p.contains("\\p{M}") && p.contains("\\p{N}") && !p.contains("\\p{Lu}") {
         return Some("qwen4");
+    }
+    // GPT-4o / Llama-4 o200k pattern: case-aware word runs over \p{Lu}/\p{Ll}
+    // with 1-3 digit groups and combining marks. Check before llama-bpe/qwen4
+    // because it shares their digit/combining-mark subsets.
+    if p.contains("\\p{Lu}") && p.contains("\\p{N}{1,3}") && p.contains("\\p{M}") {
+        return Some("llama4");
     }
     if p.contains("\\p{N}{1,3}") {
         return Some("llama-bpe");
@@ -1520,6 +1526,10 @@ pub fn synthesize_tokenizer_from_resources(
 
     let final_vocab = builder.finalize()?;
     let vocab_len = final_vocab.tokens.len();
+    // Muse-Glimmer's turn-end token is stored as `tokenizer.ggml.eot_token_id`
+    // when the HF tokenizer carries `<|eot|>` (the engine falls back to the
+    // canonical default when absent).
+    let eot_token_id = final_vocab.by_token.get("<|eot|>").copied();
 
     let resolve_tokens = |names: &[String], field: &str, warnings: &mut Vec<String>| -> Vec<u32> {
         let mut ids = Vec::new();
@@ -1683,6 +1693,9 @@ pub fn synthesize_tokenizer_from_resources(
             "tokenizer.ggml.padding_token_id".to_string(),
             Value::U32(pad),
         );
+    }
+    if let Some(eot) = eot_token_id {
+        metadata.insert("tokenizer.ggml.eot_token_id".to_string(), Value::U32(eot));
     }
     metadata.insert(
         "tokenizer.ggml.add_bos_token".to_string(),

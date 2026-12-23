@@ -201,7 +201,8 @@ pub struct EngineOptions {
     pub moe_fast_path: MoeFastPath,
     /// Materialization budget for gathered tensors (e.g. non-adjacent MoE
     /// expert stacking from Hugging Face SafeTensors checkpoints). `None`
-    /// uses `loki_formats::DEFAULT_MAX_MATERIALIZE_BYTES` (16 GiB).
+    /// uses the RAM-aware default
+    /// [`loki_formats::default_max_materialize_bytes`] (min(16 GiB, RAM/4)).
     pub max_materialize_bytes: Option<u64>,
     /// Unified offload tiering mode (`--offload-mode`). `Auto` (default) keeps
     /// the existing device/layer behavior and only enables the host/disk expert
@@ -5286,7 +5287,7 @@ impl Engine {
         let open_options = loki_formats::OpenOptions {
             max_materialize_bytes: options
                 .max_materialize_bytes
-                .unwrap_or(loki_formats::DEFAULT_MAX_MATERIALIZE_BYTES),
+                .unwrap_or_else(loki_formats::default_max_materialize_bytes),
         };
         let opened = loki_formats::open_model_with_engram_opt(
             path,

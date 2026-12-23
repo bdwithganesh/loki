@@ -29,6 +29,14 @@ pub struct ByteRange {
 pub enum F32Op {
     /// BF16 vector -> F32 with +1.0 added to every element (normalized gains).
     Bf16AddOne,
+    /// F16 vector -> F32 with +1.0 added to every element (centered HF norms).
+    F16AddOne,
+    /// F32 vector -> F32 with +1.0 added to every element (centered HF norms).
+    F32AddOne,
+    /// BF16 vector -> F32 with no change in value (norm cast).
+    Bf16ToF32,
+    /// F16 vector -> F32 with no change in value (norm cast).
+    F16ToF32,
     /// 32-value F32 vector: read even positions first, then odd positions, and
     /// compute `-exp(x)` in F32 for each value.
     F32NegExpDeinterleave,
@@ -36,6 +44,28 @@ pub enum F32Op {
     /// (`channel * 4 + tap`) with the value-channel permutation applied to
     /// channels `4096..8192`.
     GdnConv1d,
+}
+
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) as u32) << 31;
+    let exp = ((bits >> 10) & 0x1f) as u32;
+    let frac = (bits & 0x3ff) as u32;
+    let out = match exp {
+        0 if frac == 0 => sign,
+        0 => {
+            let mut e = -14i32;
+            let mut m = frac;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x3ff;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+        0x1f => sign | 0x7f80_0000 | (frac << 13),
+        _ => sign | (((exp + 112) as u32) << 23) | (frac << 13),
+    };
+    f32::from_bits(out)
 }
 
 impl F32Op {
@@ -54,6 +84,62 @@ impl F32Op {
                 for chunk in input.chunks_exact(2) {
                     let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
                     out.push(f32::from_bits((bits as u32) << 16) + 1.0);
+                }
+                Ok(out)
+            }
+            F32Op::F16AddOne => {
+                if input.len() % 2 != 0 {
+                    return Err(format!(
+                        "F16 input length {} is not a multiple of 2 bytes",
+                        input.len()
+                    ));
+                }
+                let mut out = Vec::with_capacity(input.len() / 2);
+                for chunk in input.chunks_exact(2) {
+                    let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    out.push(f16_bits_to_f32(bits) + 1.0);
+                }
+                Ok(out)
+            }
+            F32Op::F32AddOne => {
+                if input.len() % 4 != 0 {
+                    return Err(format!(
+                        "F32 input length {} is not a multiple of 4 bytes",
+                        input.len()
+                    ));
+                }
+                let mut out = Vec::with_capacity(input.len() / 4);
+                for chunk in input.chunks_exact(4) {
+                    let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    out.push(v + 1.0);
+                }
+                Ok(out)
+            }
+            F32Op::Bf16ToF32 => {
+                if input.len() % 2 != 0 {
+                    return Err(format!(
+                        "BF16 input length {} is not a multiple of 2 bytes",
+                        input.len()
+                    ));
+                }
+                let mut out = Vec::with_capacity(input.len() / 2);
+                for chunk in input.chunks_exact(2) {
+                    let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    out.push(f32::from_bits((bits as u32) << 16));
+                }
+                Ok(out)
+            }
+            F32Op::F16ToF32 => {
+                if input.len() % 2 != 0 {
+                    return Err(format!(
+                        "F16 input length {} is not a multiple of 2 bytes",
+                        input.len()
+                    ));
+                }
+                let mut out = Vec::with_capacity(input.len() / 2);
+                for chunk in input.chunks_exact(2) {
+                    let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    out.push(f16_bits_to_f32(bits));
                 }
                 Ok(out)
             }
@@ -134,19 +220,40 @@ pub enum PlannedData {
     Copy(Vec<ByteRange>),
     /// Materialized F32 output computed by an element-level operation.
     F32Op(F32OpPlan),
+    /// Synthesized constant F32 vector (for example Muse-Glimmer's
+    /// `attn_q_norm.weight = 3.87` and `attn_k_norm.weight = 1.0`).
+    ConstF32 { value: f32, len: u64 },
+    /// A 2-D matrix whose rows must be reordered from HF split-half rotary
+    /// order to the interleaved adjacent-pair GGML-NORM layout. `row_bytes`
+    /// is the source and output row byte length, `heads * head_dim` rows.
+    RotaryRowInterleave {
+        range: ByteRange,
+        row_bytes: u64,
+        heads: u64,
+        head_dim: u64,
+    },
 }
 
 impl PlannedData {
     pub fn is_copy(&self) -> bool {
-        matches!(self, PlannedData::Copy(_) | PlannedData::F32Op(_))
+        matches!(
+            self,
+            PlannedData::Copy(_)
+                | PlannedData::F32Op(_)
+                | PlannedData::ConstF32 { .. }
+                | PlannedData::RotaryRowInterleave { .. }
+        )
     }
 
-    /// Source byte ranges consumed by this tensor (in order).
+    /// Source byte ranges consumed by this tensor (in order). Synthesized
+    /// constants have no source ranges.
     pub fn ranges(&self) -> &[ByteRange] {
         match self {
             PlannedData::Range(r) => std::slice::from_ref(r),
             PlannedData::Copy(v) => v,
             PlannedData::F32Op(p) => std::slice::from_ref(&p.range),
+            PlannedData::ConstF32 { .. } => &[],
+            PlannedData::RotaryRowInterleave { range, .. } => std::slice::from_ref(range),
         }
     }
 }
@@ -175,6 +282,10 @@ pub struct TensorPlan {
     pub materialize_bytes: u64,
     pub warnings: Vec<String>,
     pub tied_output: bool,
+    /// Dedicated layouts whose norm tensors must remain F32 even when a
+    /// `loki convert --quant` target would otherwise quantize a block-aligned
+    /// row (Muse-Glimmer validates every norm tensor as F32).
+    pub preserve_f32_norms: bool,
 }
 
 fn layout_err(detail: impl Into<String>) -> FormatError {
@@ -566,6 +677,565 @@ fn plan_fused_gate_up(
     Ok((gate, up))
 }
 
+/// Plan one F32 vector derived by an element-level operation from one source
+/// vector (norm gains: centered `+1` or plain cast to F32).
+fn plan_f32op_vector(
+    model: &dyn HfWeights,
+    src: &SourceTensor,
+    expected_len: u64,
+    op: F32Op,
+    gguf_name: &str,
+    materialize_bytes: &mut u64,
+) -> Result<PlannedTensor, FormatError> {
+    if src.info.shape.as_slice() != [expected_len] {
+        return Err(corrupt(
+            &src.raw,
+            format!(
+                "shape {:?} does not match expected [{expected_len}] for {gguf_name}",
+                src.info.shape
+            ),
+        ));
+    }
+    let source_ty = ggml_type_for(src.info.dtype, &src.raw)?;
+    let expected_src = match op {
+        F32Op::Bf16AddOne | F32Op::Bf16ToF32 => GgmlType::BF16,
+        F32Op::F16AddOne | F32Op::F16ToF32 => GgmlType::F16,
+        F32Op::F32AddOne => GgmlType::F32,
+        F32Op::F32NegExpDeinterleave | F32Op::GdnConv1d => {
+            return Err(layout_err(format!(
+                "internal error: {gguf_name} uses an unrelated element transform"
+            )))
+        }
+    };
+    if source_ty != expected_src {
+        return Err(FormatError::UnsupportedDType {
+            tensor: src.raw.clone(),
+            dtype: format!(
+                "{} (expected {} for F32 transform on {gguf_name})",
+                src.info.dtype.name(),
+                expected_src.name()
+            ),
+        });
+    }
+    let src_bytes = expected_bytes(source_ty, expected_len, &src.raw)?;
+    let (start, end) = absolute_range(model, src)?;
+    if end - start != src_bytes || src.info.byte_len != src_bytes {
+        return Err(corrupt(
+            &src.raw,
+            format!(
+                "byte length {} does not match expected {src_bytes} for {gguf_name}",
+                end - start
+            ),
+        ));
+    }
+    let byte_len = expected_bytes(GgmlType::F32, expected_len, &src.raw)?;
+    *materialize_bytes = materialize_bytes
+        .checked_add(byte_len)
+        .ok_or_else(|| layout_err("materialization byte count overflows u64"))?;
+    Ok(PlannedTensor {
+        name: gguf_name.to_string(),
+        dims: vec![expected_len],
+        ty: GgmlType::F32,
+        source_ty,
+        numel: expected_len,
+        byte_len,
+        data: PlannedData::F32Op(F32OpPlan {
+            op,
+            range: ByteRange {
+                shard: src.shard,
+                offset: start,
+                len: src_bytes,
+            },
+        }),
+        source: src.raw.clone(),
+    })
+}
+
+fn plan_muse_glimmer_tensors(
+    cfg: &HfConfig,
+    model: &dyn HfWeights,
+    all_tensors: &[(usize, &SafeTensorInfo)],
+) -> Result<TensorPlan, FormatError> {
+    struct Norm<'a> {
+        raw: String,
+        shard: usize,
+        info: &'a SafeTensorInfo,
+        rel: String,
+    }
+    let mut normalized: Vec<Norm> = Vec::with_capacity(all_tensors.len());
+    let mut skipped_vision = 0usize;
+    let mut skipped_rotary = 0usize;
+    for &(shard, info) in all_tensors {
+        let raw = info.name.as_str();
+        let base = raw.strip_prefix("module.").unwrap_or(raw);
+        if base.ends_with(".rotary_emb.inv_freq")
+            || base.ends_with(".rotary_emb.cos_cached")
+            || base.ends_with(".rotary_emb.sin_cached")
+        {
+            skipped_rotary += 1;
+            continue;
+        }
+        // Multimodal Muse-Glimmer checkpoints carry a vision tower/projection
+        // next to the language model; this build converts the text model only.
+        let vis = base
+            .strip_prefix("model.")
+            .unwrap_or(base)
+            .strip_prefix("language_model.")
+            .unwrap_or_else(|| base.strip_prefix("model.").unwrap_or(base));
+        if vis.starts_with("vision_tower.")
+            || vis == "vision_tower"
+            || vis.starts_with("vision_adapter.")
+            || vis.starts_with("vision_projection.")
+            || vis.starts_with("perception_emb_norm")
+        {
+            skipped_vision += 1;
+            continue;
+        }
+        let mut rest = base;
+        for w in ["model.language_model.", "language_model.", "model."] {
+            if let Some(r) = rest.strip_prefix(w) {
+                rest = r;
+                if !rest.starts_with("language_model.") && !rest.starts_with("model.") {
+                    break;
+                }
+            }
+        }
+        // Handle nested wrappers such as `model.language_model.model.layers...`.
+        for _ in 0..2 {
+            if let Some(r) = rest.strip_prefix("model.") {
+                rest = r;
+            } else if let Some(r) = rest.strip_prefix("language_model.") {
+                rest = r;
+            } else {
+                break;
+            }
+        }
+        normalized.push(Norm {
+            raw: raw.to_string(),
+            shard,
+            info,
+            rel: rest.to_string(),
+        });
+    }
+
+    let mut globals: BTreeMap<String, SourceTensor> = BTreeMap::new();
+    let mut layers: BTreeMap<usize, BTreeMap<String, SourceTensor>> = BTreeMap::new();
+    for n in normalized {
+        let src = SourceTensor {
+            raw: n.raw,
+            shard: n.shard,
+            info: n.info,
+        };
+        if matches!(
+            n.rel.as_str(),
+            "embed_tokens.weight" | "norm.weight" | "lm_head.weight"
+        ) {
+            if let Some(prev) = globals.insert(n.rel.clone(), src) {
+                return Err(layout_err(format!(
+                    "duplicate tensor mapping for '{}' ('{}')",
+                    n.rel, prev.raw
+                )));
+            }
+            continue;
+        }
+        if let Some(rest) = n.rel.strip_prefix("layers.") {
+            let Some((idx_str, sub)) = rest.split_once('.') else {
+                return Err(layout_err(format!(
+                    "unrecognized Muse-Glimmer tensor name '{}'",
+                    src.raw
+                )));
+            };
+            let Ok(l) = idx_str.parse::<usize>() else {
+                return Err(layout_err(format!(
+                    "unrecognized Muse-Glimmer tensor name '{}'",
+                    src.raw
+                )));
+            };
+            if l >= cfg.n_layer {
+                return Err(layout_err(format!(
+                    "tensor '{}' references layer {l}, but the model has {} layers",
+                    src.raw, cfg.n_layer
+                )));
+            }
+            if let Some(prev) = layers.entry(l).or_default().insert(sub.to_string(), src) {
+                return Err(layout_err(format!(
+                    "duplicate tensor in layer {l}: '{}' and '{}'",
+                    prev.raw, n.rel
+                )));
+            }
+            continue;
+        }
+        return Err(layout_err(format!(
+            "unsupported Muse-Glimmer tensor '{}' (unrecognized model tensor name)",
+            src.raw
+        )));
+    }
+
+    const MAX_MUSE_LAYERS: usize = 512;
+    if cfg.n_layer > MAX_MUSE_LAYERS {
+        return Err(layout_err(format!(
+            "Muse-Glimmer block_count {} exceeds the supported maximum {MAX_MUSE_LAYERS}",
+            cfg.n_layer
+        )));
+    }
+    let expected_count = cfg
+        .n_layer
+        .checked_mul(14)
+        .and_then(|v| v.checked_add(3))
+        .ok_or_else(|| layout_err("Muse-Glimmer tensor inventory size overflows usize"))?;
+    let hidden = u64::try_from(cfg.n_embd)
+        .map_err(|_| layout_err("Muse-Glimmer embedding_length exceeds u64"))?;
+    let vocab = u64::try_from(cfg.vocab_size)
+        .map_err(|_| layout_err("Muse-Glimmer vocab_size exceeds u64"))?;
+    let n_head =
+        u64::try_from(cfg.n_head).map_err(|_| layout_err("Muse-Glimmer head_count exceeds u64"))?;
+    let n_head_kv = u64::try_from(cfg.n_head_kv)
+        .map_err(|_| layout_err("Muse-Glimmer head_count_kv exceeds u64"))?;
+    let head_dim =
+        u64::try_from(cfg.key_len).map_err(|_| layout_err("Muse-Glimmer head_dim exceeds u64"))?;
+    let q_dim = n_head
+        .checked_mul(head_dim)
+        .ok_or_else(|| layout_err("Muse-Glimmer query projection dimension overflows u64"))?;
+    let kv_dim = n_head_kv
+        .checked_mul(head_dim)
+        .ok_or_else(|| layout_err("Muse-Glimmer key/value projection dimension overflows u64"))?;
+    let ff = u64::try_from(cfg.n_ff)
+        .map_err(|_| layout_err("Muse-Glimmer feed_forward_length exceeds u64"))?;
+    let qk_scale = cfg
+        .muse_qk_scale
+        .ok_or_else(|| layout_err("Muse-Glimmer config is missing qk_scale_factor metadata"))?;
+
+    let mut planned: Vec<PlannedTensor> = Vec::new();
+    planned.try_reserve_exact(expected_count).map_err(|_| {
+        layout_err(format!(
+            "cannot allocate Muse-Glimmer tensor plan for {expected_count} tensors"
+        ))
+    })?;
+    let mut materialize_bytes = 0u64;
+    let mut warnings = Vec::new();
+
+    let embed = globals
+        .remove("embed_tokens.weight")
+        .ok_or_else(|| FormatError::MissingTensor("token_embd.weight".into()))?;
+    planned.push(plan_matrix(
+        model,
+        &embed,
+        &[vocab, hidden],
+        "token_embd.weight",
+    )?);
+    let norm = globals
+        .remove("norm.weight")
+        .ok_or_else(|| FormatError::MissingTensor("output_norm.weight".into()))?;
+    // `output_norm.weight` is an ordinary RMSNorm gain (no +1 shift) and the
+    // loader requires F32 storage.
+    let norm_ty = ggml_type_for(norm.info.dtype, &norm.raw)?;
+    match norm_ty {
+        GgmlType::F32 => planned.push(plan_vector(model, &norm, hidden, "output_norm.weight")?),
+        GgmlType::BF16 => planned.push(plan_f32op_vector(
+            model,
+            &norm,
+            hidden,
+            F32Op::Bf16ToF32,
+            "output_norm.weight",
+            &mut materialize_bytes,
+        )?),
+        GgmlType::F16 => planned.push(plan_f32op_vector(
+            model,
+            &norm,
+            hidden,
+            F32Op::F16ToF32,
+            "output_norm.weight",
+            &mut materialize_bytes,
+        )?),
+        other => {
+            return Err(FormatError::UnsupportedDType {
+                tensor: norm.raw.clone(),
+                dtype: format!(
+                    "{} (Muse-Glimmer norms must be BF16, F16 or F32, not {})",
+                    norm.info.dtype.name(),
+                    other.name()
+                ),
+            })
+        }
+    }
+    let lm_head = globals
+        .remove("lm_head.weight")
+        .ok_or_else(|| FormatError::MissingTensor("output.weight".into()))?;
+    planned.push(plan_matrix(
+        model,
+        &lm_head,
+        &[vocab, hidden],
+        "output.weight",
+    )?);
+
+    let centered_norm_op = |ty: GgmlType| -> Option<F32Op> {
+        match ty {
+            GgmlType::BF16 => Some(F32Op::Bf16AddOne),
+            GgmlType::F16 => Some(F32Op::F16AddOne),
+            GgmlType::F32 => Some(F32Op::F32AddOne),
+            _ => None,
+        }
+    };
+
+    for l in 0..cfg.n_layer {
+        let mut lm = layers.remove(&l).ok_or_else(|| {
+            FormatError::MissingTensor(format!("blk.{l}.* (layer {l} tensors are missing)"))
+        })?;
+        let p = |s: &str| format!("blk.{l}.{s}");
+        let centered = |lm: &mut BTreeMap<String, SourceTensor>,
+                        key: &str,
+                        out_suffix: &str,
+                        materialize_bytes: &mut u64|
+         -> Result<PlannedTensor, FormatError> {
+            let src = take_required(lm, key, &p(out_suffix))?;
+            let ty = ggml_type_for(src.info.dtype, &src.raw)?;
+            let op = centered_norm_op(ty).ok_or_else(|| FormatError::UnsupportedDType {
+                tensor: src.raw.clone(),
+                dtype: format!(
+                    "{} (centered Muse-Glimmer norms must be BF16, F16 or F32, not {})",
+                    src.info.dtype.name(),
+                    ty.name()
+                ),
+            })?;
+            plan_f32op_vector(model, &src, hidden, op, &p(out_suffix), materialize_bytes)
+        };
+
+        planned.push(centered(
+            &mut lm,
+            "input_layernorm.weight",
+            "attn_norm.weight",
+            &mut materialize_bytes,
+        )?);
+        planned.push(centered(
+            &mut lm,
+            "post_attention_layernorm.weight",
+            "post_attention_norm.weight",
+            &mut materialize_bytes,
+        )?);
+        planned.push(centered(
+            &mut lm,
+            "pre_feedforward_layernorm.weight",
+            "ffn_norm.weight",
+            &mut materialize_bytes,
+        )?);
+        planned.push(centered(
+            &mut lm,
+            "post_feedforward_layernorm.weight",
+            "post_ffw_norm.weight",
+            &mut materialize_bytes,
+        )?);
+
+        // Q/K projections: the HF checkpoint stores split-half rotate_half
+        // rows. Direct HF loading keeps the source bytes zero-copy and marks
+        // `muse-glimmer.source_rotary_split_half` so the engine applies the
+        // interleave to projection outputs; `loki convert` streams row
+        // reordering into the canonical interleaved GGML-NORM layout.
+        let rotary_matrix = |lm: &mut BTreeMap<String, SourceTensor>,
+                             key: &str,
+                             out_name: String,
+                             rows: u64,
+                             heads: u64|
+         -> Result<PlannedTensor, FormatError> {
+            let src = take_required(lm, key, &out_name)?;
+            if src.info.shape.as_slice() != [rows, hidden] {
+                return Err(corrupt(
+                    &src.raw,
+                    format!(
+                        "shape {:?} does not match expected [{rows}, {hidden}] for {out_name}",
+                        src.info.shape
+                    ),
+                ));
+            }
+            let ty = ggml_type_for(src.info.dtype, &src.raw)?;
+            let row_bytes = src
+                .info
+                .dtype
+                .size()
+                .checked_mul(hidden)
+                .ok_or_else(|| layout_err("Muse-Glimmer projection row bytes overflow"))?;
+            let byte_len = rows
+                .checked_mul(row_bytes)
+                .ok_or_else(|| layout_err("Muse-Glimmer projection bytes overflow"))?;
+            let (start, end) = absolute_range(model, &src)?;
+            if end - start != byte_len || src.info.byte_len != byte_len {
+                return Err(corrupt(
+                    &src.raw,
+                    format!(
+                        "byte length {} does not match expected {byte_len} for {out_name}",
+                        end - start
+                    ),
+                ));
+            }
+            Ok(PlannedTensor {
+                name: out_name,
+                dims: vec![hidden, rows],
+                ty,
+                source_ty: ty,
+                numel: rows * hidden,
+                byte_len,
+                data: PlannedData::RotaryRowInterleave {
+                    range: ByteRange {
+                        shard: src.shard,
+                        offset: start,
+                        len: byte_len,
+                    },
+                    row_bytes,
+                    heads,
+                    head_dim,
+                },
+                source: src.raw.clone(),
+            })
+        };
+        planned.push(rotary_matrix(
+            &mut lm,
+            "self_attn.q_proj.weight",
+            p("attn_q.weight"),
+            q_dim,
+            n_head,
+        )?);
+        planned.push(rotary_matrix(
+            &mut lm,
+            "self_attn.k_proj.weight",
+            p("attn_k.weight"),
+            kv_dim,
+            n_head_kv,
+        )?);
+
+        let v = take_required(&mut lm, "self_attn.v_proj.weight", &p("attn_v.weight"))?;
+        planned.push(plan_matrix(
+            model,
+            &v,
+            &[kv_dim, hidden],
+            &p("attn_v.weight"),
+        )?);
+        let o = take_required(&mut lm, "self_attn.o_proj.weight", &p("attn_output.weight"))?;
+        planned.push(plan_matrix(
+            model,
+            &o,
+            &[hidden, q_dim],
+            &p("attn_output.weight"),
+        )?);
+        let gate = take_required(
+            &mut lm,
+            "self_attn.gate_proj.weight",
+            &p("attn_gate.weight"),
+        )?;
+        planned.push(plan_matrix(
+            model,
+            &gate,
+            &[q_dim, hidden],
+            &p("attn_gate.weight"),
+        )?);
+
+        // Synthesized Q/K normalization gain vectors. The runner applies a
+        // scaleless per-head RMSNorm followed by these plain multiplicative
+        // gains: query qk_scale_factor (3.87), key 1.0.
+        for (value, suffix) in [
+            (qk_scale, "attn_q_norm.weight"),
+            (1.0f32, "attn_k_norm.weight"),
+        ] {
+            let byte_len = expected_bytes(GgmlType::F32, head_dim, suffix)?;
+            materialize_bytes = materialize_bytes
+                .checked_add(byte_len)
+                .ok_or_else(|| layout_err("materialization byte count overflows u64"))?;
+            planned.push(PlannedTensor {
+                name: p(suffix),
+                dims: vec![head_dim],
+                ty: GgmlType::F32,
+                source_ty: GgmlType::F32,
+                numel: head_dim,
+                byte_len,
+                data: PlannedData::ConstF32 {
+                    value,
+                    len: head_dim,
+                },
+                source: format!("synthesized Muse-Glimmer {suffix} = {value}"),
+            });
+        }
+
+        let mlp_gate = take_required(&mut lm, "mlp.gate_proj.weight", &p("ffn_gate.weight"))?;
+        planned.push(plan_matrix(
+            model,
+            &mlp_gate,
+            &[ff, hidden],
+            &p("ffn_gate.weight"),
+        )?);
+        let mlp_up = take_required(&mut lm, "mlp.up_proj.weight", &p("ffn_up.weight"))?;
+        planned.push(plan_matrix(
+            model,
+            &mlp_up,
+            &[ff, hidden],
+            &p("ffn_up.weight"),
+        )?);
+        let mlp_down = take_required(&mut lm, "mlp.down_proj.weight", &p("ffn_down.weight"))?;
+        planned.push(plan_matrix(
+            model,
+            &mlp_down,
+            &[hidden, ff],
+            &p("ffn_down.weight"),
+        )?);
+
+        if let Some((_, src)) = lm.iter().next() {
+            return Err(reject_feature_or_layout(
+                &src.raw,
+                &format!(
+                    "unsupported Muse-Glimmer tensor '{}' in layer {l}: only the dense text layout (no biases, MoE or extra norms) is implemented",
+                    src.raw
+                ),
+            ));
+        }
+    }
+    if let Some((l, lm)) = layers.iter().next() {
+        let src = lm.values().next().map(|s| s.raw.as_str()).unwrap_or("?");
+        return Err(layout_err(format!(
+            "tensor '{src}' belongs to out-of-range layer {l}"
+        )));
+    }
+    if let Some((_, src)) = globals.iter().next() {
+        return Err(layout_err(format!(
+            "unsupported Muse-Glimmer tensor '{}' (unrecognized model tensor name)",
+            src.raw
+        )));
+    }
+
+    if skipped_vision > 0 {
+        warnings.push(format!(
+            "ignored {skipped_vision} Muse-Glimmer vision/audio tower tensors; only the text language model is converted"
+        ));
+    }
+    if skipped_rotary > 0 {
+        warnings.push(format!(
+            "ignored {skipped_rotary} non-persistent rotary embedding buffers"
+        ));
+    }
+
+    if planned.len() != expected_count {
+        return Err(layout_err(format!(
+            "Muse-Glimmer tensor plan has {} tensors, expected {expected_count} (3 + 14 * {})",
+            planned.len(),
+            cfg.n_layer
+        )));
+    }
+    let mut seen = HashSet::new();
+    seen.try_reserve(planned.len())
+        .map_err(|_| layout_err("cannot allocate Muse-Glimmer duplicate-name set"))?;
+    for t in &planned {
+        if !seen.insert(t.name.clone()) {
+            return Err(layout_err(format!(
+                "duplicate GGUF tensor name '{}' produced by mapping",
+                t.name
+            )));
+        }
+    }
+    Ok(TensorPlan {
+        tensors: planned,
+        materialize_bytes,
+        warnings,
+        tied_output: false,
+        preserve_f32_norms: true,
+    })
+}
+
 /// Plan the complete GGUF tensor set for a validated HF config and weights.
 pub fn plan_tensors(cfg: &HfConfig, model: &dyn HfWeights) -> Result<TensorPlan, FormatError> {
     let mut warnings = Vec::new();
@@ -582,6 +1252,9 @@ pub fn plan_tensors(cfg: &HfConfig, model: &dyn HfWeights) -> Result<TensorPlan,
                 ),
             });
         }
+    }
+    if cfg.arch == "muse-glimmer" {
+        return plan_muse_glimmer_tensors(cfg, model, &all_tensors);
     }
 
     struct Norm<'a> {
@@ -1031,5 +1704,6 @@ pub fn plan_tensors(cfg: &HfConfig, model: &dyn HfWeights) -> Result<TensorPlan,
         materialize_bytes,
         warnings,
         tied_output,
+        preserve_f32_norms: false,
     })
 }

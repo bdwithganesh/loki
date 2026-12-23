@@ -491,10 +491,9 @@ fn prepare_conversion(
                 == crate::legacy_v3_map::LegacyArchitecture::DeepseekV41
             {
                 return Err(FormatError::UnsupportedFormat {
-                    detail: "converting a DeepSeek-V4.1-Flash legacy v3 container to GGUF is not supported: the model is split across two containers (main text+DSpark ~138 GiB plus the Engram table companion ~103 GiB, ~241 GiB total) and direct loading keeps both zero-copy".to_string(),
+                    detail: "converting a DeepSeek-V4.1-Flash legacy v3 container to GGUF is not supported: the model is split across two containers (main text+DSpark ~138 GiB plus the Engram table companion ~103 GiB, ~241 GiB total) that the loader keeps as a zero-copy two-mmap virtual view; a single canonical GGUF would require a streaming writer over both containers' Engram/NextN layouts, which is not implemented".to_string(),
                     hint: Some(
-                        "load the .ninfer containers directly with Loki (auto-discovered sibling Engram table, --engram-table <path>, or LOKI_DEEPSEEK_V41_ENGRAM); legacy v3 -> GGUF conversion is deferred for DeepSeek-V4.1"
-                            .into(),
+                        "load the .ninfer containers directly with Loki (auto-discovered sibling Engram table, --engram-table <path>, or LOKI_DEEPSEEK_V41_ENGRAM; --no-engram allows a degraded load); DeepSeek-V4.1 legacy v3 -> GGUF conversion is deferred".into(),
                     ),
                 });
             }
@@ -617,6 +616,7 @@ fn prepare_split_gguf(gguf: &GgufFile, input: &Path) -> Result<PreparedConversio
             materialize_bytes: 0,
             warnings: Vec::new(),
             tied_output: false,
+            preserve_f32_norms: false,
         },
         backings,
         source_bytes,
@@ -858,6 +858,7 @@ fn plan_output_tensors(
     let mut fallback: Vec<ConvertFallback> = Vec::new();
     let mut copied_tensors = 0usize;
     let mut converted_tensors = 0usize;
+    let preserve_f32_norms = plan.preserve_f32_norms;
     for t in plan.tensors {
         let requested = match quant {
             ConvertQuant::Copy => t.ty,
@@ -868,7 +869,19 @@ fn plan_output_tensors(
         let src_bs = t.source_ty.block_size() as u64;
         let source_quantized_aligned =
             t.source_ty == t.ty && src_bs > 1 && row_len > 0 && row_len % src_bs == 0;
-        let dst_ty = if requested == t.ty {
+        let dst_ty = if preserve_f32_norms
+            && t.ty == GgmlType::F32
+            && requested != GgmlType::F32
+            && t.name.ends_with("_norm.weight")
+        {
+            fallback.push(ConvertFallback {
+                name: t.name.clone(),
+                requested: requested.name().to_string(),
+                actual: GgmlType::F32.name().to_string(),
+                reason: "norm tensor must stay F32 for the dedicated layout".to_string(),
+            });
+            GgmlType::F32
+        } else if requested == t.ty {
             t.ty
         } else if block_ok {
             requested
@@ -916,8 +929,8 @@ fn plan_output_tensors(
                 name: t.name.clone(),
                 detail: format!("cannot compute {} tensor size: {e}", dst_ty.name()),
             })?;
-        let raw_copy =
-            !matches!(t.data, PlannedData::F32Op(_)) && dst_ty == t.ty && t.source_ty == t.ty;
+        let copy_source = matches!(t.data, PlannedData::Range(_) | PlannedData::Copy(_));
+        let raw_copy = copy_source && dst_ty == t.ty && t.source_ty == t.ty;
         if !raw_copy {
             validate_row_limits(&t.name, row_len, t.source_ty, dst_ty)?;
             converted_tensors += 1;
@@ -925,8 +938,7 @@ fn plan_output_tensors(
             copied_tensors += 1;
         }
         let src_byte_len = match &t.data {
-            PlannedData::F32Op(_) => t.byte_len,
-            _ => t
+            PlannedData::Range(_) | PlannedData::Copy(_) => t
                 .data
                 .ranges()
                 .iter()
@@ -935,6 +947,26 @@ fn plan_output_tensors(
                     name: t.name.clone(),
                     detail: "source byte count overflows u64".into(),
                 })?,
+            PlannedData::F32Op(_) => t.byte_len,
+            PlannedData::ConstF32 { len, .. } => {
+                len.checked_mul(4)
+                    .ok_or_else(|| FormatError::CorruptTensor {
+                        name: t.name.clone(),
+                        detail: "synthesized constant tensor byte count overflows u64".into(),
+                    })?
+            }
+            PlannedData::RotaryRowInterleave { range, .. } => {
+                if range.len != t.byte_len {
+                    return Err(FormatError::CorruptTensor {
+                        name: t.name.clone(),
+                        detail: format!(
+                            "row-interleave source range {} bytes does not match tensor bytes {}",
+                            range.len, t.byte_len
+                        ),
+                    });
+                }
+                range.len
+            }
         };
         out_tensors.push(OutTensor {
             name: t.name,
@@ -1111,6 +1143,12 @@ fn convert_prepared(
                     PlannedData::F32Op(_) => {
                         unreachable!("raw_copy excludes element-transform tensors")
                     }
+                    PlannedData::ConstF32 { .. } => {
+                        unreachable!("raw_copy excludes synthesized constant tensors")
+                    }
+                    PlannedData::RotaryRowInterleave { .. } => {
+                        unreachable!("raw_copy excludes row-interleave tensors")
+                    }
                 }
             } else if let PlannedData::F32Op(op) = &t.data {
                 let range = &op.range;
@@ -1201,6 +1239,258 @@ fn convert_prepared(
                     });
                 }
                 builder.write_tensor(&mut writer, i, &bytes)?;
+            } else if let PlannedData::ConstF32 { value, len } = &t.data {
+                let expected = len.checked_mul(4).ok_or_else(|| FormatError::Limits {
+                    what: "synthesized constant tensor bytes".into(),
+                    limit: u64::MAX,
+                })?;
+                if expected != t.byte_len || t.numel != *len {
+                    return Err(FormatError::CorruptTensor {
+                        name: t.name.clone(),
+                        detail: format!(
+                            "synthesized constant tensor has inconsistent size (len {len}, numel {}, byte_len {})",
+                            t.numel, t.byte_len
+                        ),
+                    });
+                }
+                if t.dst_ty == GgmlType::F32 {
+                    let n = usize::try_from(*len).map_err(|_| FormatError::Limits {
+                        what: format!("constant tensor '{}' length", t.name),
+                        limit: usize::MAX as u64,
+                    })?;
+                    let mut bytes = Vec::with_capacity(n * 4);
+                    for _ in 0..n {
+                        bytes.extend_from_slice(&value.to_le_bytes());
+                    }
+                    builder.write_tensor(&mut writer, i, &bytes)?;
+                } else {
+                    let row_len = usize::try_from(t.dims[0]).map_err(|_| FormatError::Limits {
+                        what: format!("row length of tensor '{}'", t.name),
+                        limit: usize::MAX as u64,
+                    })?;
+                    if row_len == 0 || (*len as usize) % row_len != 0 {
+                        return Err(FormatError::CorruptTensor {
+                            name: t.name.clone(),
+                            detail: "synthesized constant tensor element count is not a multiple of its row length".into(),
+                        });
+                    }
+                    let n = usize::try_from(*len).map_err(|_| FormatError::Limits {
+                        what: format!("constant tensor '{}' length", t.name),
+                        limit: usize::MAX as u64,
+                    })?;
+                    let values = vec![*value; n];
+                    let encoded: Result<Vec<Vec<u8>>, String> = values
+                        .par_chunks(row_len)
+                        .map(|row| {
+                            encode_f32(row, t.dst_ty)
+                                .map_err(|e| format!("encode {} row failed: {e}", t.dst_ty.name()))
+                        })
+                        .collect();
+                    let parts = encoded.map_err(|e| FormatError::CorruptTensor {
+                        name: t.name.clone(),
+                        detail: e,
+                    })?;
+                    let mut bytes = Vec::with_capacity(usize::try_from(t.byte_len).unwrap_or(0));
+                    for p in parts {
+                        bytes.extend_from_slice(&p);
+                    }
+                    if bytes.len() as u64 != t.byte_len {
+                        return Err(FormatError::CorruptTensor {
+                            name: t.name.clone(),
+                            detail: format!(
+                                "encoded constant tensor is {} bytes but expected {}",
+                                bytes.len(),
+                                t.byte_len
+                            ),
+                        });
+                    }
+                    builder.write_tensor(&mut writer, i, &bytes)?;
+                }
+            } else if let PlannedData::RotaryRowInterleave {
+                range,
+                row_bytes,
+                heads,
+                head_dim,
+            } = &t.data
+            {
+                let backing =
+                    backings
+                        .get(range.shard)
+                        .ok_or_else(|| FormatError::CorruptTensor {
+                            name: t.name.clone(),
+                            detail: "source backing index out of range".into(),
+                        })?;
+                let start = usize::try_from(range.offset).map_err(|_| FormatError::Limits {
+                    what: format!("offset of tensor '{}'", t.name),
+                    limit: usize::MAX as u64,
+                })?;
+                let len = usize::try_from(range.len).map_err(|_| FormatError::Limits {
+                    what: format!("length of tensor '{}'", t.name),
+                    limit: usize::MAX as u64,
+                })?;
+                let end = start
+                    .checked_add(len)
+                    .ok_or_else(|| FormatError::CorruptTensor {
+                        name: t.name.clone(),
+                        detail: "source range overflow".into(),
+                    })?;
+                let slice = backing.as_slice().get(start..end).ok_or_else(|| {
+                    FormatError::CorruptTensor {
+                        name: t.name.clone(),
+                        detail: "source range is outside its backing buffer".into(),
+                    }
+                })?;
+                if *head_dim == 0 || head_dim % 2 != 0 || *row_bytes == 0 {
+                    return Err(FormatError::CorruptTensor {
+                        name: t.name.clone(),
+                        detail: "invalid rotary row-interleave geometry".into(),
+                    });
+                }
+                let rows = heads
+                    .checked_mul(*head_dim)
+                    .ok_or_else(|| FormatError::Limits {
+                        what: "row-interleave row count".into(),
+                        limit: u64::MAX,
+                    })?;
+                let rb = usize::try_from(*row_bytes).map_err(|_| FormatError::Limits {
+                    what: "row bytes".into(),
+                    limit: usize::MAX as u64,
+                })?;
+                let rows_usize = usize::try_from(rows).map_err(|_| FormatError::Limits {
+                    what: "row count".into(),
+                    limit: usize::MAX as u64,
+                })?;
+                let expected = rows
+                    .checked_mul(*row_bytes)
+                    .ok_or_else(|| FormatError::Limits {
+                        what: "row-interleave byte length".into(),
+                        limit: u64::MAX,
+                    })?;
+                if expected != slice.len() as u64 {
+                    return Err(FormatError::CorruptTensor {
+                        name: t.name.clone(),
+                        detail: format!(
+                            "row-interleave needs {expected} source bytes but source range has {}",
+                            slice.len()
+                        ),
+                    });
+                }
+                if t.dst_ty == t.src_ty && expected != t.byte_len {
+                    return Err(FormatError::CorruptTensor {
+                        name: t.name.clone(),
+                        detail: format!(
+                            "row-interleave source bytes {expected} do not match output bytes {}",
+                            t.byte_len
+                        ),
+                    });
+                }
+                let half = (*head_dim / 2) as usize;
+                let hd = *head_dim as usize;
+                let src_row_for = |r: usize| -> usize {
+                    let head = r / hd;
+                    let within = r % hd;
+                    let i = within / 2;
+                    head * hd + if within % 2 == 0 { i } else { half + i }
+                };
+                if t.dst_ty == t.src_ty {
+                    let mut out_row = 0usize;
+                    let chunks = std::iter::from_fn(|| {
+                        if out_row >= rows_usize {
+                            return None;
+                        }
+                        let r = out_row;
+                        out_row += 1;
+                        let src_row = src_row_for(r);
+                        let off = src_row * rb;
+                        let row = slice[off..off + rb].to_vec();
+                        Some(Ok::<Vec<u8>, std::io::Error>(row))
+                    });
+                    builder.write_tensor_chunks(&mut writer, i, chunks)?;
+                } else {
+                    let row_len = t.dims[0];
+                    if row_len == 0 {
+                        return Err(FormatError::CorruptTensor {
+                            name: t.name.clone(),
+                            detail: "row-interleave tensor has zero row length".into(),
+                        });
+                    }
+                    let row_src_bytes = tensor_byte_len(t.src_ty, row_len).map_err(|e| {
+                        FormatError::CorruptTensor {
+                            name: t.name.clone(),
+                            detail: format!("source row size invalid for {}: {e}", t.src_ty.name()),
+                        }
+                    })?;
+                    let row_dst_bytes = tensor_byte_len(t.dst_ty, row_len).map_err(|e| {
+                        FormatError::CorruptTensor {
+                            name: t.name.clone(),
+                            detail: format!("target row size invalid for {}: {e}", t.dst_ty.name()),
+                        }
+                    })?;
+                    if row_src_bytes != *row_bytes {
+                        return Err(FormatError::CorruptTensor {
+                            name: t.name.clone(),
+                            detail: format!(
+                                "row-interleave row size {row_bytes} does not match source {} row size {row_src_bytes}",
+                                t.src_ty.name()
+                            ),
+                        });
+                    }
+                    let row_len_usize =
+                        usize::try_from(row_len).map_err(|_| FormatError::Limits {
+                            what: format!("row length of tensor '{}'", t.name),
+                            limit: usize::MAX as u64,
+                        })?;
+                    let row_dst_bytes_usize =
+                        usize::try_from(row_dst_bytes).map_err(|_| FormatError::Limits {
+                            what: format!("target row length of tensor '{}'", t.name),
+                            limit: usize::MAX as u64,
+                        })?;
+                    let batch_rows = ((CONVERT_CHUNK_BYTES / rb.max(1))
+                        .min(CONVERT_CHUNK_BYTES / row_dst_bytes_usize.max(1))
+                        .max(1)) as usize;
+                    let mut rows_left = rows_usize;
+                    let mut next_row = 0usize;
+                    let mut batch_src: Vec<u8> = Vec::new();
+                    let mut chunks = std::iter::from_fn(|| {
+                        if rows_left == 0 {
+                            return None;
+                        }
+                        let n = batch_rows.min(rows_left);
+                        let need = n * rb;
+                        batch_src.resize(need, 0);
+                        for slot in 0..n {
+                            let src_row = src_row_for(next_row + slot);
+                            let off = src_row * rb;
+                            batch_src[slot * rb..(slot + 1) * rb]
+                                .copy_from_slice(&slice[off..off + rb]);
+                        }
+                        next_row += n;
+                        rows_left -= n;
+                        let encoded: Result<Vec<Vec<u8>>, String> = batch_src[..need]
+                            .par_chunks_exact(rb)
+                            .map(|row| {
+                                let mut f = vec![0f32; row_len_usize];
+                                dequantize_row(t.src_ty, row, &mut f).map_err(|e| {
+                                    format!("dequantize {} row failed: {e}", t.src_ty.name())
+                                })?;
+                                encode_f32(&f, t.dst_ty).map_err(|e| {
+                                    format!("encode {} row failed: {e}", t.dst_ty.name())
+                                })
+                            })
+                            .collect();
+                        match encoded {
+                            Ok(parts) => {
+                                let mut out = Vec::with_capacity(parts.len() * row_dst_bytes_usize);
+                                for p in parts {
+                                    out.extend_from_slice(&p);
+                                }
+                                Some(Ok::<Vec<u8>, std::io::Error>(out))
+                            }
+                            Err(e) => Some(Err(io_invalid(format!("tensor '{}': {e}", t.name)))),
+                        }
+                    });
+                    builder.write_tensor_chunks(&mut writer, i, &mut chunks)?;
+                }
             } else {
                 let ranges: &[ByteRange] = t.data.ranges();
                 let row_len = t.dims[0];
@@ -1591,6 +1881,7 @@ mod tests {
                 materialize_bytes: 0,
                 warnings: Vec::new(),
                 tied_output: false,
+                preserve_f32_norms: false,
             },
         )
     }
@@ -1801,6 +2092,7 @@ mod tests {
                 materialize_bytes: 0,
                 warnings: Vec::new(),
                 tied_output: false,
+                preserve_f32_norms: false,
             },
         )
     }

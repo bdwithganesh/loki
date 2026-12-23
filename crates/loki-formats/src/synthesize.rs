@@ -12,7 +12,7 @@ use loki_gguf::{
 use crate::error::{io_at, FormatError};
 use crate::hf::config::{load_config, HfConfig};
 use crate::hf::tensors::{plan_tensors, ByteRange, PlannedData, PlannedTensor, TensorPlan};
-use crate::hf::tokenizer::{synthesize_tokenizer, SynthTokenizer};
+use crate::hf::tokenizer::{synthesize_tokenizer, SynthTokenizer, SynthTokenizerKind};
 use crate::weights::{open_hf_weights, HfWeights};
 use crate::{OpenOptions, OpenedModel};
 
@@ -38,6 +38,30 @@ pub fn analyze_hf(model: &dyn HfWeights) -> Result<HfAnalysis, FormatError> {
         Value::String(model.format().as_str().to_string()),
     );
     let mut tok = synthesize_tokenizer(dir, &cfg)?;
+    if cfg.arch == "muse-glimmer" {
+        if tok.kind != SynthTokenizerKind::Gpt2Bpe {
+            return Err(FormatError::UnsupportedFormat {
+                detail: format!(
+                    "muse-glimmer requires a GPT-2 byte-level BPE tokenizer.json (found model '{}')",
+                    tok.kind.as_str()
+                ),
+                hint: Some(
+                    "provide a tokenizer.json with the llama4 / GPT-4o pre-tokenizer; SentencePiece tokenizer.model is not supported for muse-glimmer".into(),
+                ),
+            });
+        }
+        if tok.pre_type.as_deref() != Some("llama4") {
+            return Err(FormatError::UnsupportedFormat {
+                detail: format!(
+                    "muse-glimmer requires tokenizer.ggml.pre=llama4 but the tokenizer.json pre-tokenizer classified as {:?}",
+                    tok.pre_type
+                ),
+                hint: Some(
+                    "use the checkpoint's llama4 / GPT-4o (o200k) pre-tokenizer (tokenizer.json Split regex), not GPT-2 or llama-bpe".into(),
+                ),
+            });
+        }
+    }
     if tok.vocab_size > cfg.vocab_size {
         return Err(FormatError::InvalidConfig {
             path: cfg.config_path.clone(),
@@ -107,13 +131,24 @@ pub fn open_hf_model(
         });
     }
 
-    let metadata: BTreeMap<String, Value> = analysis
+    let mut metadata: BTreeMap<String, Value> = analysis
         .config
         .metadata
         .iter()
         .chain(analysis.tokenizer.metadata.iter())
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    if analysis
+        .plan
+        .tensors
+        .iter()
+        .any(|t| matches!(t.data, PlannedData::RotaryRowInterleave { .. }))
+    {
+        metadata.insert(
+            "muse-glimmer.source_rotary_split_half".to_string(),
+            Value::Bool(true),
+        );
+    }
     let warnings = analysis.warnings;
 
     // `analysis.warnings` already includes the container's own warnings
@@ -385,6 +420,114 @@ pub fn materialize_tensors(
                         }
                     })?;
                 VirtualTensorData::Owned(bytes)
+            }
+            PlannedData::ConstF32 { value, len } => {
+                if t.ty != GgmlType::F32 || t.numel != *len || tensor_numel(t)? != *len {
+                    return Err(FormatError::CorruptTensor {
+                        name: t.name.clone(),
+                        detail: format!(
+                            "synthesized constant has {len} elements but tensor expects {} {} values",
+                            t.numel,
+                            t.ty.name()
+                        ),
+                    });
+                }
+                let expected = len.checked_mul(4).ok_or_else(|| FormatError::Limits {
+                    what: "constant tensor byte length".into(),
+                    limit: u64::MAX,
+                })?;
+                if expected != t.byte_len {
+                    return Err(FormatError::CorruptTensor {
+                        name: t.name.clone(),
+                        detail: format!(
+                            "constant tensor byte length {expected} does not match expected {}",
+                            t.byte_len
+                        ),
+                    });
+                }
+                let n = usize::try_from(*len).map_err(|_| FormatError::Limits {
+                    what: format!("constant tensor '{}' length", t.name),
+                    limit: usize::MAX as u64,
+                })?;
+                let mut bytes = Vec::with_capacity(n * 4);
+                for _ in 0..n {
+                    bytes.extend_from_slice(&value.to_le_bytes());
+                }
+                *materialized_bytes =
+                    materialized_bytes.checked_add(t.byte_len).ok_or_else(|| {
+                        FormatError::Limits {
+                            what: "materialized byte count".into(),
+                            limit: u64::MAX,
+                        }
+                    })?;
+                VirtualTensorData::Owned(bytes)
+            }
+            PlannedData::RotaryRowInterleave {
+                range,
+                row_bytes,
+                heads,
+                head_dim,
+            } => {
+                if t.source_ty != t.ty {
+                    return Err(FormatError::CorruptTensor {
+                        name: t.name.clone(),
+                        detail: format!(
+                            "row-interleave transform requires equal source/target types ({} vs {})",
+                            t.source_ty.name(),
+                            t.ty.name()
+                        ),
+                    });
+                }
+                if *head_dim == 0 || head_dim % 2 != 0 || *row_bytes == 0 {
+                    return Err(FormatError::CorruptTensor {
+                        name: t.name.clone(),
+                        detail: "invalid rotary row-interleave geometry".into(),
+                    });
+                }
+                let rows = heads
+                    .checked_mul(*head_dim)
+                    .ok_or_else(|| FormatError::Limits {
+                        what: "row-interleave row count".into(),
+                        limit: u64::MAX,
+                    })?;
+                let expected = rows
+                    .checked_mul(*row_bytes)
+                    .ok_or_else(|| FormatError::Limits {
+                        what: "row-interleave byte length".into(),
+                        limit: u64::MAX,
+                    })?;
+                if expected != t.byte_len || range.len != expected {
+                    return Err(FormatError::CorruptTensor {
+                        name: t.name.clone(),
+                        detail: format!(
+                            "row-interleave needs {expected} bytes but plan has {} (range {})",
+                            t.byte_len, range.len
+                        ),
+                    });
+                }
+                if range.len != expected || t.source_ty != t.ty {
+                    return Err(FormatError::CorruptTensor {
+                        name: t.name.clone(),
+                        detail: format!(
+                            "row-interleave needs {expected} bytes with matching source/target types but plan has {} ({}) / {}",
+                            range.len,
+                            t.byte_len,
+                            t.source_ty.name()
+                        ),
+                    });
+                }
+                let buffer = u32::try_from(range.shard).map_err(|_| FormatError::Limits {
+                    what: "shard index".into(),
+                    limit: u32::MAX as u64,
+                })?;
+                // Zero-copy direct load: preserve the source split-half rows and
+                // let the backend interleave projection outputs. Converted GGUF
+                // files stream the actual row reorder into interleaved bytes.
+                VirtualTensorData::Range {
+                    buffer,
+                    offset: range.offset,
+                    len: range.len,
+                }
             }
         };
         specs.push(VirtualTensorSpec {
