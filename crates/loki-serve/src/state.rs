@@ -100,6 +100,8 @@ pub struct ServerConfig {
     pub deepseek: loki_engine::DeepSeekLoadExtras,
     /// Optional multimodal-projection (`mmproj`) GGUF sidecar.
     pub mmproj: Option<PathBuf>,
+    /// Pixels an input image is scaled down to; `None` chooses by model.
+    pub image_max_pixels: Option<u64>,
 }
 
 impl ServerConfig {
@@ -139,6 +141,7 @@ impl ServerConfig {
             low_memory: false,
             deepseek: loki_engine::DeepSeekLoadExtras::default(),
             mmproj: None,
+            image_max_pixels: None,
         }
     }
 }
@@ -570,6 +573,7 @@ pub fn spawn_model_load(
             speculative: state.config().speculative,
             draft_model: state.config().draft_model.clone(),
             mmproj: state.config().mmproj.clone(),
+            image_max_pixels: state.config().image_max_pixels,
             draft_max: state.config().draft_max,
             prompt_cache_dir: state.config().prompt_cache_dir.clone(),
             kv_page_dir: state.config().kv_page_dir.clone(),

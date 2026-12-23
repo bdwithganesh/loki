@@ -28,6 +28,7 @@ mod host_experts;
 mod kv_page;
 pub mod lookahead;
 mod math_ops;
+mod matmul;
 pub mod mimo2;
 pub mod minimaxm3;
 mod moe;

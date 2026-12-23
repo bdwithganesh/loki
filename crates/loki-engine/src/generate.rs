@@ -171,6 +171,8 @@ pub struct EngineOptions {
     /// Optional multimodal-projection (`mmproj`) GGUF sidecar enabling image
     /// input for supported architectures (currently `minimaxm31_sakura`).
     pub mmproj: Option<PathBuf>,
+    /// Pixels an input image is scaled down to; `None` chooses by model.
+    pub image_max_pixels: Option<u64>,
     /// Maximum draft tokens proposed per speculative round (`1..=8`).
     pub draft_max: usize,
     /// Optional directory for automatic disk persistence of each slot's
@@ -259,6 +261,7 @@ impl Default for EngineOptions {
             speculative: SpeculativeMode::default(),
             draft_model: None,
             mmproj: None,
+            image_max_pixels: None,
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             kv_page_dir: None,
@@ -6886,6 +6889,7 @@ impl Engine {
                 mmproj_path,
                 config.n_embd,
                 &tokenizer,
+                options.image_max_pixels,
             )?)
         } else {
             None
@@ -8930,6 +8934,7 @@ mod tests {
                 speculative,
                 draft_model: None,
                 mmproj: None,
+                image_max_pixels: None,
                 draft_max: DEFAULT_DRAFT_MAX,
                 prompt_cache_dir,
                 kv_page_dir: None,
@@ -11383,6 +11388,7 @@ mod tests {
             speculative: SpeculativeMode::Off,
             draft_model: None,
             mmproj: None,
+            image_max_pixels: None,
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: Some(cache_dir.clone()),
             kv_page_dir: None,
@@ -12464,6 +12470,7 @@ mod tests {
                 speculative: SpeculativeMode::Off,
                 draft_model: None,
                 mmproj: None,
+                image_max_pixels: None,
                 draft_max: DEFAULT_DRAFT_MAX,
                 prompt_cache_dir: None,
                 kv_page_dir: Some(page_dir.clone()),
@@ -12519,6 +12526,7 @@ mod tests {
             speculative: SpeculativeMode::Off,
             draft_model: None,
             mmproj: None,
+            image_max_pixels: None,
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: Some(auto_dir.clone()),
             kv_page_dir: Some(page_dir),
@@ -12646,6 +12654,7 @@ mod tests {
             speculative: SpeculativeMode::Off,
             draft_model: None,
             mmproj: None,
+            image_max_pixels: None,
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             kv_page_dir: Some(page_dir.clone()),
@@ -12691,6 +12700,7 @@ mod tests {
             speculative: SpeculativeMode::Off,
             draft_model: None,
             mmproj: None,
+            image_max_pixels: None,
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             kv_page_dir: Some(page_dir),
@@ -12740,6 +12750,7 @@ mod tests {
             speculative: SpeculativeMode::Off,
             draft_model: None,
             mmproj: None,
+            image_max_pixels: None,
             draft_max: DEFAULT_DRAFT_MAX,
             prompt_cache_dir: None,
             kv_page_dir: None,

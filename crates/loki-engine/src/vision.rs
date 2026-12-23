@@ -19,12 +19,12 @@ use loki_formats::{
     decode_image, preprocess_image, MmprojConfig, MmprojTensorLayout, PreparedImage, VisionError,
     VisionProjector, VisionSummary,
 };
-use loki_gguf::quant::{dequantize_row, simd_backend, SimdBackend};
+use loki_gguf::quant::dequantize_row;
 use loki_gguf::GgufFile;
 use loki_tokenizer::Tokenizer;
 use rayon::prelude::*;
 
-use crate::forward::dot_f32;
+use crate::matmul::{products, Output};
 use crate::EngineError;
 
 fn inference(msg: impl Into<String>) -> EngineError {
@@ -192,44 +192,36 @@ impl Linear {
             )));
         }
         // Decode a few weight rows at a time and run all inputs through them.
-        let dot = dot_f32();
         let block = (LINEAR_BLOCK_VALUES / self.cols).max(1);
-        let mut by_row = pass.take(self.rows * batch);
-        by_row
-            .par_chunks_mut(block * batch)
-            .zip(weight.par_chunks(block * row_bytes))
+        let mut out = pass.take(batch * self.rows);
+        let to = Output {
+            ptr: out.as_mut_ptr(),
+            row_stride: 1,
+            input_stride: self.rows,
+        };
+        weight
+            .par_chunks(block * row_bytes)
+            .enumerate()
             .try_for_each_init(
                 || vec![0f32; block * self.cols],
-                |decoded, (out, rows)| -> Result<(), EngineError> {
+                |decoded, (i, bytes)| -> Result<(), EngineError> {
+                    let decoded = &mut decoded[..bytes.len() / row_bytes * self.cols];
                     for (row, bytes) in decoded
                         .chunks_exact_mut(self.cols)
-                        .zip(rows.chunks_exact(row_bytes))
+                        .zip(bytes.chunks_exact(row_bytes))
                     {
                         dequantize_row(info.ty, bytes, row)?;
                     }
-                    for (b, x) in x.chunks_exact(self.cols).enumerate() {
-                        for (out, row) in out
-                            .chunks_exact_mut(batch)
-                            .zip(decoded.chunks_exact(self.cols))
-                        {
-                            out[b] = dot(row, x);
-                        }
-                    }
+                    // SAFETY: `out` holds `batch` rows of `self.rows` values,
+                    // and every task writes the columns of its own weight rows.
+                    unsafe { products(decoded, x, self.cols, to.at(i * block, 0)) };
                     Ok(())
                 },
             )?;
-        let mut out = pass.take(batch * self.rows);
-        out.par_chunks_exact_mut(self.rows)
-            .enumerate()
-            .for_each(|(b, out)| {
-                for (value, row) in out.iter_mut().zip(by_row.chunks_exact(batch)) {
-                    *value = row[b];
-                }
-                if let Some(bias) = &self.bias {
-                    add_in_place(out, bias);
-                }
-            });
-        pass.give(by_row);
+        if let Some(bias) = &self.bias {
+            out.par_chunks_exact_mut(self.rows)
+                .for_each(|row| add_in_place(row, bias));
+        }
         Ok(out)
     }
 }
@@ -363,8 +355,10 @@ impl Rotary {
     }
 }
 
-/// Every patch attends to every patch. Rows are independent, so memory beyond
-/// the inputs stays at one score row per thread.
+/// Queries of one head that a task handles at a time.
+const ATTENTION_QUERIES: usize = 48;
+
+/// Every patch attends to every patch.
 fn attention(
     pass: &Pass,
     q: &[f32],
@@ -374,99 +368,74 @@ fn attention(
     head_dim: usize,
 ) -> Vec<f32> {
     let n = q.len() / width;
-    // Keys as `[width, n]`: the scores of one query then add up whole rows.
-    let mut columns = pass.take(k.len());
-    columns
-        .par_chunks_exact_mut(n)
-        .enumerate()
-        .for_each(|(d, column)| {
-            for (value, key) in column.iter_mut().zip(k.chunks_exact(width)) {
-                *value = key[d];
-            }
-        });
-    let attend: AttendFn = match simd_backend() {
-        #[cfg(target_arch = "x86_64")]
-        SimdBackend::Avx512 => attend_avx512,
-        #[cfg(target_arch = "x86_64")]
-        SimdBackend::Avx2 => attend_avx2,
-        _ => attend,
+    // One matrix per head: queries and keys by patch, values by dimension.
+    let split = |x: &[f32], by_patch: bool| {
+        let mut out = pass.take(x.len());
+        out.par_chunks_exact_mut(n * head_dim)
+            .enumerate()
+            .for_each(|(head, out)| {
+                for (p, row) in x.chunks_exact(width).enumerate() {
+                    for (d, value) in row[head * head_dim..][..head_dim].iter().enumerate() {
+                        out[if by_patch {
+                            p * head_dim + d
+                        } else {
+                            d * n + p
+                        }] = *value;
+                    }
+                }
+            });
+        out
     };
+    let (queries, keys, values) = (split(q, true), split(k, true), split(v, false));
+    let scale = 1.0 / (head_dim as f32).sqrt();
     let mut out = pass.take(q.len());
-    out.par_chunks_exact_mut(width)
-        .zip(q.par_chunks_exact(width))
+    let to = Output {
+        ptr: out.as_mut_ptr(),
+        row_stride: 1,
+        input_stride: width,
+    };
+    let tasks_per_head = n.div_ceil(ATTENTION_QUERIES);
+    (0..width / head_dim * tasks_per_head)
+        .into_par_iter()
         .for_each_init(
-            || vec![0f32; n],
-            // SAFETY: `attend` was selected for the features of this CPU.
-            |scores, (out, query)| unsafe { attend(query, &columns, v, head_dim, scores, out) },
+            || vec![0f32; ATTENTION_QUERIES * n],
+            |scores, task| {
+                let (head, first) = (task / tasks_per_head, task % tasks_per_head);
+                let first = first * ATTENTION_QUERIES;
+                let last = (first + ATTENTION_QUERIES).min(n);
+                let of_head = head * n * head_dim..(head + 1) * n * head_dim;
+                let queries = &queries[of_head.clone()][first * head_dim..last * head_dim];
+                let scores = &mut scores[..(last - first) * n];
+                let score = Output {
+                    ptr: scores.as_mut_ptr(),
+                    row_stride: 1,
+                    input_stride: n,
+                };
+                // SAFETY: `scores` holds `n` values per query of this task.
+                unsafe { products(&keys[of_head.clone()], queries, head_dim, score) };
+                for scores in scores.chunks_exact_mut(n) {
+                    softmax(scores, scale);
+                }
+                // SAFETY: `out` holds `width` values per query, and every task
+                // writes the part of its head in the rows of its queries.
+                unsafe { products(&values[of_head], scores, n, to.at(head * head_dim, first)) };
+            },
         );
-    pass.give(columns);
+    for buffer in [queries, keys, values] {
+        pass.give(buffer);
+    }
     out
 }
 
-type AttendFn = unsafe fn(&[f32], &[f32], &[f32], usize, &mut [f32], &mut [f32]);
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-unsafe fn attend_avx512(
-    query: &[f32],
-    keys: &[f32],
-    values: &[f32],
-    head_dim: usize,
-    scores: &mut [f32],
-    out: &mut [f32],
-) {
-    attend(query, keys, values, head_dim, scores, out)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn attend_avx2(
-    query: &[f32],
-    keys: &[f32],
-    values: &[f32],
-    head_dim: usize,
-    scores: &mut [f32],
-    out: &mut [f32],
-) {
-    attend(query, keys, values, head_dim, scores, out)
-}
-
-/// Attention of one patch: `keys` is `[width, n]`, `values` is `[n, width]`.
-/// Plain loops, compiled for each instruction set by its callers.
-#[inline(always)]
-fn attend(
-    query: &[f32],
-    keys: &[f32],
-    values: &[f32],
-    head_dim: usize,
-    scores: &mut [f32],
-    out: &mut [f32],
-) {
-    let (n, width) = (scores.len(), query.len());
-    let scale = 1.0 / (head_dim as f32).sqrt();
-    for (head, out) in out.chunks_exact_mut(head_dim).enumerate() {
-        let first = head * head_dim;
-        out.fill(0.0);
-        scores.fill(0.0);
-        for d in first..first + head_dim {
-            let q = query[d] * scale;
-            for (score, key) in scores.iter_mut().zip(&keys[d * n..(d + 1) * n]) {
-                *score += q * key;
-            }
-        }
-        let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let mut sum = 0.0;
-        for score in scores.iter_mut() {
-            *score = (*score - max).exp();
-            sum += *score;
-        }
-        for (score, value) in scores.iter().zip(values.chunks_exact(width)) {
-            let weight = score / sum;
-            for (out, value) in out.iter_mut().zip(&value[first..first + head_dim]) {
-                *out += weight * value;
-            }
-        }
+fn softmax(scores: &mut [f32], scale: f32) {
+    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0;
+    for score in scores.iter_mut() {
+        *score = ((*score - max) * scale).exp();
+        sum += *score;
     }
+    let inv = 1.0 / sum;
+    scores.iter_mut().for_each(|score| *score *= inv);
 }
 
 /// The layers between the last block and the text model.
@@ -980,8 +949,12 @@ impl VisionRuntime {
         path: &Path,
         text_hidden: usize,
         tokenizer: &Tokenizer,
+        max_pixels: Option<u64>,
     ) -> Result<Self, EngineError> {
-        let tower = VisionTower::open(path)?;
+        let mut tower = VisionTower::open(path)?;
+        if let Some(max_pixels) = max_pixels {
+            tower.cfg.pixel_limit = max_pixels;
+        }
         if tower.layout().text_hidden_size != text_hidden {
             return Err(EngineError::UnsupportedFeature(format!(
                 "vision: mmproj projection_dim {} does not match text model hidden size {text_hidden}",

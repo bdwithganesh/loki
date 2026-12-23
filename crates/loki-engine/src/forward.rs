@@ -1699,16 +1699,6 @@ fn select_dot_f32_fn() -> DotF32Fn {
     select_dot_f32_fn_for(simd_backend())
 }
 
-/// The fastest dot product of two equally long slices on this CPU.
-pub(crate) fn dot_f32() -> impl Fn(&[f32], &[f32]) -> f32 + Copy + Send + Sync {
-    let dot = select_dot_f32_fn();
-    move |a, b| {
-        assert_eq!(a.len(), b.len());
-        // SAFETY: `dot` was selected for the features of this CPU.
-        unsafe { dot(a, b) }
-    }
-}
-
 /// Batched matrix-vector product over `batch` tokens sharing one weight read.
 ///
 /// `x` is laid out as `[batch, cols]`, and `out` as `[batch, out_rows]` where

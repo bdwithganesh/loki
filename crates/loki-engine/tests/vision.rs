@@ -7,6 +7,7 @@
 //!   LOKI_VISION_PARITY_JSON  reference JSON produced by
 //!                            `scripts/vision_parity.py real --mmproj ... --out ...`
 //!   LOKI_VISION_IMAGE        image file encoded by the tower
+//!   LOKI_IMAGE_MAX_PIXELS    pixel limit of that image (default: by projector)
 //!   LOKI_VISION_EMBEDDINGS   raw reference rows of that image: tokens and width
 //!                            as `i32`, then `f32` values (little endian)
 
@@ -536,7 +537,11 @@ fn real_image_embeddings_match_reference_env_gated() {
     };
     let tower = VisionTower::open(Path::new(&mmproj)).unwrap();
     let image = loki_formats::decode_image(&std::fs::read(image).unwrap()).unwrap();
-    let prepared = preprocess_image(&image, tower.config()).unwrap();
+    let mut config = tower.config().clone();
+    if let Some(pixels) = var("LOKI_IMAGE_MAX_PIXELS") {
+        config.pixel_limit = pixels.parse().unwrap();
+    }
+    let prepared = preprocess_image(&image, &config).unwrap();
     let started = std::time::Instant::now();
     let rows = tower.encode(&prepared).unwrap();
     let seconds = started.elapsed().as_secs_f32();

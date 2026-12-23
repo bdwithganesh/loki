@@ -274,7 +274,7 @@ struct Cli {
     )]
     expert_io_threads: usize,
     /// Multimodal vision projector (`mmproj`) GGUF sidecar; enables `--image`
-    /// prompts for supported architectures (currently `minimaxm31_sakura`).
+    /// prompts for Qwen4, GLM-5.3 and MiniMax-M3.1.
     #[arg(
         long = "mmproj",
         global = true,
@@ -282,6 +282,10 @@ struct Cli {
         value_name = "PATH"
     )]
     mmproj: Option<PathBuf>,
+    /// Scale input images down to this many pixels. More pixels show finer
+    /// detail and take longer [default: 1003520 for Qwen4, else 200704].
+    #[arg(long, global = true, env = "LOKI_IMAGE_MAX_PIXELS", value_name = "N")]
+    image_max_pixels: Option<u64>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -488,6 +492,8 @@ struct RuntimeFlags {
     spec: SpecArgs,
     /// Optional multimodal `mmproj` vision projector path.
     mmproj: Option<PathBuf>,
+    /// Pixels an input image is scaled down to.
+    image_max_pixels: Option<u64>,
     /// DeepSeek-V4.1 Engram companion path (explicit or env).
     deepseek_engram_table: Option<PathBuf>,
     deepseek_no_engram: bool,
@@ -1163,6 +1169,7 @@ fn load_model(path: &Path, ctx: Option<usize>, rt: RuntimeFlags, announce: bool)
             speculative: rt.spec.mode,
             draft_model: rt.spec.draft_model.clone(),
             mmproj: rt.mmproj.clone(),
+            image_max_pixels: rt.image_max_pixels,
             draft_max: rt.spec.draft_max,
             prompt_cache_dir: None,
             kv_page_dir: rt.kv_page_dir.clone(),
@@ -1415,6 +1422,7 @@ async fn cmd_serve(args: ServeArgs, models_dir: &Path, rt: RuntimeFlags) -> Resu
         speculative: rt.spec.mode,
         draft_model: rt.spec.draft_model.clone(),
         mmproj: rt.mmproj.clone(),
+        image_max_pixels: rt.image_max_pixels,
         draft_max: rt.spec.draft_max,
         prompt_cache_dir: args.prompt_cache_dir,
         slot_save_path: args.slot_save_path,
@@ -2115,6 +2123,7 @@ async fn main() -> Result<()> {
         low_memory: cli.low_memory || truthy_env("LOKI_LOW_MEMORY"),
         spec: SpecArgs::off(),
         mmproj: cli.mmproj,
+        image_max_pixels: cli.image_max_pixels,
         deepseek_engram_table: cli.engram_table,
         deepseek_no_engram: cli.no_engram,
         deepseek_engram_cache_mib: cli.engram_cache_mib,
@@ -2727,6 +2736,7 @@ mod tests {
             low_memory: false,
             spec: SpecArgs::off(),
             mmproj: None,
+            image_max_pixels: None,
             deepseek_engram_table: None,
             deepseek_no_engram: false,
             deepseek_engram_cache_mib: Some(64),

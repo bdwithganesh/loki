@@ -18,9 +18,12 @@ pub const MAX_IMAGE_FILE_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum decoded source image dimensions (pixels); larger images are rejected
 /// before any pixel buffer is allocated.
 pub const MAX_IMAGE_PIXELS: u64 = 16 * 1024 * 1024;
-/// Maximum pixels the vision preprocessor resizes an image to (bounded for a
-/// 12 GB host: at patch size 14 this is 1024 patches / 256 merged tokens).
-pub const MAX_VISION_PIXELS: u64 = 200_704;
+/// Default limit on the pixels of a resized image. At patch size 14 this is
+/// 1024 patches or 256 tokens, which the large models read in about 30 seconds.
+pub const DEFAULT_VISION_PIXELS: u64 = 200_704;
+/// The same for Qwen4, which reads its 980 tokens in a few seconds. Text in a
+/// screenshot stays legible.
+pub const DEFAULT_QWEN_VISION_PIXELS: u64 = 1_003_520;
 /// Maximum vision patches accepted by one tower forward pass.
 pub const MAX_VISION_PATCHES: usize = 4096;
 /// Maximum f32 elements in one tower activation buffer (64 MiB); caps
@@ -35,7 +38,7 @@ pub const MAX_MMPROJ_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub enum VisionError {
     #[error("invalid mmproj metadata '{key}': {reason}")]
     InvalidMetadata { key: String, reason: String },
-    #[error("unsupported vision projector '{0}' (supported: minimax_m3)")]
+    #[error("unsupported vision projector '{0}'")]
     UnsupportedProjector(String),
     #[error("missing mmproj tensor '{0}'")]
     MissingTensor(String),
@@ -127,6 +130,8 @@ pub struct MmprojConfig {
     pub image_max_pixels: u64,
     /// `clip.projector_hidden_size` style override when present in metadata.
     pub projector_hidden_size: Option<usize>,
+    /// Limit on the pixels of a resized image, besides `image_max_pixels`.
+    pub pixel_limit: u64,
     /// Limit on the gated feed-forward activations (GLM-5 vision).
     pub swiglu_clamp: Option<f32>,
 }
@@ -308,6 +313,10 @@ impl MmprojConfig {
             }
             _ => (4 * 28 * 28, 28 * 28 * 1280),
         };
+        let pixel_limit = match projector_type {
+            VisionProjector::Qwen3VlMerger => DEFAULT_QWEN_VISION_PIXELS,
+            _ => DEFAULT_VISION_PIXELS,
+        };
         let image_min_pixels =
             opt_usize(gguf, "clip.vision.image_min_pixels")?.map_or(min_pixels, |v| v as u64);
         let image_max_pixels =
@@ -404,6 +413,7 @@ impl MmprojConfig {
             image_min_pixels,
             image_max_pixels,
             projector_hidden_size,
+            pixel_limit,
             swiglu_clamp,
         })
     }
@@ -1181,8 +1191,12 @@ fn decode_png(bytes: &[u8]) -> Result<RgbImage, VisionError> {
     })
 }
 
-/// Antialiased bicubic resize to RGB8 as in Pillow and torchvision: Keys kernel
-/// with a = -0.5, widened when downscaling, and half-pixel centers.
+/// Fractional bits of the resize weights.
+const RESIZE_WEIGHT_BITS: u32 = 22;
+
+/// Bicubic resize to the same bytes as Pillow, which the reference image
+/// processors use: Keys kernel with a = -0.5, widened when downscaling, one pass
+/// per axis with 8-bit results.
 pub fn resize_bicubic(src: &RgbImage, new_width: usize, new_height: usize) -> RgbImage {
     if src.width == 0 || src.height == 0 || new_width == 0 || new_height == 0 {
         return RgbImage {
@@ -1191,95 +1205,75 @@ pub fn resize_bicubic(src: &RgbImage, new_width: usize, new_height: usize) -> Rg
             data: Vec::new(),
         };
     }
-    if src.width == new_width && src.height == new_height {
-        return src.clone();
-    }
-    let mut tmp = vec![0f32; new_width * src.height * 3];
-    // Horizontal pass into f32.
-    let wires_x = resample_weights(src.width, new_width);
-    for y in 0..src.height {
-        for x in 0..new_width {
-            let (start, weights) = &wires_x[x];
-            let mut acc = [0f32; 3];
-            for (k, &w) in weights.iter().enumerate() {
-                let sx = (*start + k).min(src.width - 1);
-                let p = src.pixel(sx, y);
-                acc[0] += p[0] as f32 * w;
-                acc[1] += p[1] as f32 * w;
-                acc[2] += p[2] as f32 * w;
-            }
-            let idx = (y * new_width + x) * 3;
-            tmp[idx..idx + 3].copy_from_slice(&acc);
-        }
-    }
-    // Vertical pass.
-    let wires_y = resample_weights(src.height, new_height);
-    let mut data = vec![0u8; new_width * new_height * 3];
-    for y in 0..new_height {
-        let (start, weights) = &wires_y[y];
-        for x in 0..new_width {
-            let mut acc = [0f32; 3];
-            for (k, &w) in weights.iter().enumerate() {
-                let sy = (*start + k).min(src.height - 1);
-                let idx = (sy * new_width + x) * 3;
-                acc[0] += tmp[idx] * w;
-                acc[1] += tmp[idx + 1] * w;
-                acc[2] += tmp[idx + 2] * w;
-            }
-            let idx = (y * new_width + x) * 3;
-            for c in 0..3 {
-                data[idx + c] = acc[c].round().clamp(0.0, 255.0) as u8;
+    let mut image = src.clone();
+    if new_width != src.width {
+        let windows = resize_windows(src.width, new_width);
+        let mut data = Vec::with_capacity(new_width * src.height * 3);
+        for row in src.data.chunks_exact(src.width * 3) {
+            for (start, weights) in &windows {
+                data.extend(weighted_pixel(&row[start * 3..], 3, weights));
             }
         }
+        image.width = new_width;
+        image.data = data;
     }
-    RgbImage {
-        width: new_width,
-        height: new_height,
-        data,
+    if new_height != src.height {
+        let stride = new_width * 3;
+        let mut data = Vec::with_capacity(stride * new_height);
+        for (start, weights) in resize_windows(src.height, new_height) {
+            let rows = &image.data[start * stride..];
+            for x in 0..new_width {
+                data.extend(weighted_pixel(&rows[x * 3..], stride, &weights));
+            }
+        }
+        image.height = new_height;
+        image.data = data;
     }
+    image
 }
 
-fn cubic_weight(x: f32) -> f32 {
-    const A: f32 = -0.5;
+/// Weighted sum of RGB pixels that are `stride` bytes apart.
+fn weighted_pixel(pixels: &[u8], stride: usize, weights: &[i32]) -> [u8; 3] {
+    let mut sum = [1i32 << (RESIZE_WEIGHT_BITS - 1); 3];
+    for (pixel, weight) in pixels.chunks(stride).zip(weights) {
+        for (sum, &value) in sum.iter_mut().zip(pixel) {
+            *sum += i32::from(value) * weight;
+        }
+    }
+    sum.map(|v| (v >> RESIZE_WEIGHT_BITS).clamp(0, 255) as u8)
+}
+
+/// First input pixel and weights of the input pixels for every output pixel.
+fn resize_windows(in_len: usize, out_len: usize) -> Vec<(usize, Vec<i32>)> {
+    let scale = in_len as f64 / out_len as f64;
+    // When downscaling, one output pixel covers several input pixels.
+    let filter_scale = scale.max(1.0);
+    let support = 2.0 * filter_scale;
+    (0..out_len)
+        .map(|at| {
+            let center = (at as f64 + 0.5) * scale;
+            let start = (center - support + 0.5).max(0.0) as usize;
+            let end = ((center + support + 0.5) as usize).min(in_len);
+            let weights: Vec<f64> = (start..end)
+                .map(|from| cubic_weight((from as f64 - center + 0.5) / filter_scale))
+                .collect();
+            let sum: f64 = weights.iter().sum();
+            let fixed = |w: f64| (w / sum * f64::from(1u32 << RESIZE_WEIGHT_BITS)).round() as i32;
+            (start, weights.into_iter().map(fixed).collect())
+        })
+        .collect()
+}
+
+fn cubic_weight(x: f64) -> f64 {
+    const A: f64 = -0.5;
     let x = x.abs();
-    if x <= 1.0 {
+    if x < 1.0 {
         ((A + 2.0) * x - (A + 3.0)) * x * x + 1.0
     } else if x < 2.0 {
-        ((A * x - 5.0 * A) * x + 8.0 * A) * x - 4.0 * A
+        (((x - 5.0) * x + 8.0) * x - 4.0) * A
     } else {
         0.0
     }
-}
-
-fn resample_weights(in_len: usize, out_len: usize) -> Vec<(usize, Vec<f32>)> {
-    // When downscaling, one output pixel covers several input pixels.
-    let filter_scale = (in_len as f32 / out_len as f32).max(1.0);
-    let support = 2.0 * filter_scale;
-    let mut out = Vec::with_capacity(out_len);
-    for dst in 0..out_len {
-        let center = (dst as f32 + 0.5) * (in_len as f32 / out_len as f32) - 0.5;
-        let left = ((center - support).ceil() as i64).max(0);
-        let right = ((center + support).floor() as i64).min(in_len as i64 - 1);
-        let start = left as usize;
-        let count = (right - left + 1).max(0) as usize;
-        let mut weights = Vec::with_capacity(count);
-        let mut sum = 0f32;
-        for i in 0..count {
-            let src = start as f32 + i as f32;
-            let w = cubic_weight((src - center) / filter_scale);
-            weights.push(w);
-            sum += w;
-        }
-        if sum.abs() > 1e-8 {
-            for w in &mut weights {
-                *w /= sum;
-            }
-        } else if count > 0 {
-            weights.fill(1.0 / count as f32);
-        }
-        out.push((start, weights));
-    }
-    out
 }
 
 /// `smart_resize` of MiniMax and Qwen: round each axis to a multiple of `factor`, then
@@ -1320,15 +1314,6 @@ pub fn smart_resize(
         ));
     }
     let (rh, rw) = (h_bar as usize, w_bar as usize);
-    let px = (rh as u64)
-        .checked_mul(rw as u64)
-        .ok_or_else(|| VisionError::Image("resized image size overflow".into()))?;
-    if px > MAX_VISION_PIXELS {
-        return Err(VisionError::Limit {
-            what: "resized vision pixels".into(),
-            limit: MAX_VISION_PIXELS,
-        });
-    }
     Ok((rh, rw))
 }
 
@@ -1414,7 +1399,11 @@ pub fn preprocess_image(
         .patch_size
         .checked_mul(cfg.spatial_merge_size)
         .ok_or(VisionError::Image("resize factor overflow".into()))?;
-    let max_pixels = cfg.image_max_pixels.min(MAX_VISION_PIXELS);
+    let patch_pixels = (cfg.patch_size * cfg.patch_size) as u64;
+    let max_pixels = cfg
+        .image_max_pixels
+        .min(cfg.pixel_limit)
+        .min(MAX_VISION_PATCHES as u64 * patch_pixels);
     if cfg.image_min_pixels > max_pixels {
         return Err(VisionError::Limit {
             what: "vision image pixels".into(),
@@ -1617,6 +1606,7 @@ mod tests {
             image_min_pixels: 4 * 14 * 14,
             image_max_pixels: 28 * 28 * 4,
             projector_hidden_size: None,
+            pixel_limit: DEFAULT_VISION_PIXELS,
             swiglu_clamp: None,
         }
     }
